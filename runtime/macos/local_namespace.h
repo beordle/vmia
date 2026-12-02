@@ -1,0 +1,21 @@
+#ifndef ELF_RUNTIME_LOCAL_NAMESPACE_H
+#define ELF_RUNTIME_LOCAL_NAMESPACE_H
+
+#include "rootfs.h"
+#include <stdint.h>
+
+typedef struct LocalName LocalName;
+struct LocalNamespace {
+    char directory[64];
+    LocalName *names;
+    uint64_t next_id;
+};
+
+int local_namespace_init(LocalNamespace *local);
+void local_namespace_destroy(LocalNamespace *local);
+int local_namespace_query(LocalNamespace *local, const Rootfs *root, enum RootfsQuery query,
+                          const char *path, int socket, RootfsReply *response);
+int local_namespace_stat(LocalNamespace *local, const Rootfs *root, const char *path, struct stat *status);
+int local_namespace_chmod(LocalNamespace *local, const Rootfs *root, const char *path, mode_t mode);
+
+#endif

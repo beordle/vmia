@@ -1,0 +1,119 @@
+#ifndef ELF_RUNTIME_GUEST_H
+#define ELF_RUNTIME_GUEST_H
+
+#include <stddef.h>
+#include <stdint.h>
+#include "fd_table.h"
+#include "fd_events.h"
+
+typedef struct { uint64_t value; } GuestAddress;
+typedef enum { GUEST_X86_64 = 62, GUEST_AARCH64 = 183 } GuestMachine;
+enum { GUEST_EXEC = 1, GUEST_WRITE = 2, GUEST_READ = 4 };
+enum { GUEST_ANONYMOUS = 8, GUEST_SHADOW_EXEC = 16 };
+
+typedef struct {
+    GuestAddress start;
+    uint64_t size;
+    unsigned permissions;
+} GuestRegion;
+
+typedef struct {
+    GuestRegion *regions;
+    size_t region_count;
+    GuestRegion stack;
+    size_t page_size;
+    // Fixed-address ELF pages share one reserved host span at a different address.
+    // Other mappings use the same address on both sides.
+    uint64_t fixed_start, fixed_end;
+    unsigned char *fixed_backing;
+} GuestMemory;
+
+typedef struct {
+    GuestAddress entry;
+    GuestAddress phdr;
+    char *interpreter;
+    uint16_t phnum;
+    int fixed;
+    uint16_t phentsize;
+    GuestRegion *regions;
+    struct ElfFileSegment {
+        uint64_t offset;
+        uint64_t size;
+    } *file_segments;
+    size_t region_count;
+} ElfImage;
+
+const char *elf_plan(const unsigned char *bytes, size_t size, GuestMachine machine, ElfImage *image);
+const char *elf_plan_executable(const unsigned char *bytes, size_t size, GuestMachine machine, ElfImage *image);
+const char *elf_plan_library(const unsigned char *bytes, size_t size, GuestMachine machine, ElfImage *image);
+void elf_plan_destroy(ElfImage *image);
+int guest_initial_stack(const ElfImage *image, GuestRegion stack, unsigned char *storage,
+                        size_t page_size, GuestAddress interpreter_base, GuestAddress vdso, uint64_t hwcap,
+                        const unsigned char random[16],
+                        const char *execfn, size_t argc, char *const argv[],
+                        size_t envc, char *const envp[], GuestAddress *sp);
+
+typedef struct {
+    uint64_t number;
+    uint64_t args[6];
+} GuestSyscall;
+
+typedef struct {
+    int64_t value;
+    int exited;
+} GuestSyscallResult;
+enum { GUEST_EXIT_PROCESS = 1, GUEST_EXIT_THREAD = 2 };
+enum { GUEST_DEFAULT_UID = 1000, GUEST_DEFAULT_GID = 1000 };
+
+typedef struct {
+    GuestAddress base;
+    uint64_t length;
+} GuestIOVec;
+
+typedef enum {
+    GUEST_OPENAT, GUEST_FSTAT, GUEST_STATAT, GUEST_STATX, GUEST_FCHMOD, GUEST_LSEEK, GUEST_FCNTL, GUEST_IOCTL,
+    GUEST_MMAP, GUEST_MPROTECT, GUEST_MUNMAP, GUEST_BRK, GUEST_GETPID, GUEST_GETRANDOM,
+    GUEST_CLOCK_GETTIME, GUEST_CLOCK_GETRES, GUEST_GETTIMEOFDAY, GUEST_TIME,
+    GUEST_NANOSLEEP, GUEST_CLOCK_NANOSLEEP, GUEST_MADVISE,
+    GUEST_PIPE, GUEST_FORK, GUEST_EXECVE, GUEST_WAIT,
+    GUEST_GETPPID, GUEST_SIGACTION, GUEST_SIGMASK,
+    GUEST_GETCWD, GUEST_CHDIR, GUEST_GETDENTS, GUEST_ACCESSAT,
+    GUEST_SETPGID, GUEST_GETPGID, GUEST_GETSID, GUEST_SETSID,
+    GUEST_ARCH_PRCTL, GUEST_CLONE_THREAD, GUEST_GETTID, GUEST_SET_TID_ADDRESS, GUEST_FUTEX, GUEST_YIELD,
+    GUEST_TIMERFD_CREATE, GUEST_TIMERFD_SET, GUEST_TIMERFD_GET,
+    GUEST_MEMFD_CREATE, GUEST_FTRUNCATE, GUEST_POLL_NOW, GUEST_UNLINKAT,
+    GUEST_MKDIRAT, GUEST_UMASK, GUEST_RENAMEAT, GUEST_SYMLINKAT, GUEST_READLINKAT, GUEST_FCHMODAT, GUEST_UTIMENSAT, GUEST_FSYNC, GUEST_FCHDIR,
+    GUEST_SOCKET, GUEST_BIND, GUEST_LISTEN, GUEST_CONNECT, GUEST_ACCEPT4, GUEST_GETSOCKNAME,
+    GUEST_GETPEERNAME, GUEST_SENDTO, GUEST_RECVFROM, GUEST_SHUTDOWN, GUEST_SETSOCKOPT, GUEST_GETSOCKOPT,
+    GUEST_SOCKETPAIR, GUEST_SENDMSG, GUEST_RECVMSG,
+} GuestOperation;
+
+typedef struct {
+    GuestFdTable *files;
+    int64_t (*rw)(GuestFdResource resource, GuestAddress start, size_t size, int writing);
+    int64_t (*writev)(GuestFdResource resource, const GuestIOVec *vectors, size_t count);
+    int64_t (*readv)(GuestFdResource resource, const GuestIOVec *vectors, size_t count);
+    int64_t (*operation)(GuestOperation operation, const uint64_t args[6]);
+    const GuestFdEventOps *events;
+    uint64_t (*exchange_signal_mask)(uint64_t new_mask);
+} GuestHost;
+
+// Callers validate the guest span and permissions before accessing the backing.
+static inline void *guest_memory_data(const GuestMemory *memory, uint64_t address) {
+    if (memory->fixed_backing && address >= memory->fixed_start && address < memory->fixed_end)
+        return memory->fixed_backing + (address - memory->fixed_start);
+    return (void *)(uintptr_t)address;
+}
+
+size_t guest_memory_prefix(const GuestMemory *memory, GuestAddress start, size_t size, unsigned required);
+int guest_copy_string(const GuestMemory *memory, uint64_t address, char *out, size_t capacity);
+int guest_copy_string_vector(const GuestMemory *memory, uint64_t address, char **vector, size_t slots,
+                             char **cursor, size_t *remaining, size_t *count);
+int64_t linux_clock_operation(const GuestMemory *memory, GuestOperation op, const uint64_t args[6],
+                              int (*sample)(uint32_t clock, int resolution, int64_t value[2]));
+GuestSyscallResult linux_aarch64_syscall(const GuestMemory *memory, const GuestHost *host,
+                                       const GuestSyscall *call);
+GuestSyscallResult linux_x86_64_syscall(const GuestMemory *memory, const GuestHost *host,
+                                      const GuestSyscall *call);
+
+#endif
