@@ -44,3 +44,5 @@ For AArch64 integer pairs, a separate TLB tag records which pages admit the fast
 An interleaved Apple Silicon macOS comparison with the same Bun 1.3.10 ARM64 musl ELF and 18 runs per worker measured a median of 99.9 ns per warmed loop iteration before pair lowering and 91.2 ns with it. The workload checks the checksum, completed DFG compilation and Wasm result. [Bun workload and instructions](../tests/elf-runtime/README.md)
 
 Profile cold entry, JIT warmup and steady execution separately. In one diagnostic sample of the fixed worker running Bun's already optimized loop, 299 of 985 samples in generated code fell in software TLB probes, 225 in block entry prefixes, 141 in other engine-state loads and stores, and 104 in post-access exit checks. The sampled build emitted disassembly records for attribution. Timed comparisons use regular workers and the fixture checks that the DFG compilation count stays constant during the measured loop.
+
+The [performance handoff](PERFORMANCE_HANDOFF.md) records the post-pair benchmark, unresolved attribution questions, and independent validation tasks.
