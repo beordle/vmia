@@ -41,6 +41,7 @@
 #include "../core/sys_file.h"
 #include "../core/sys_task.h"
 #include "../core/sys_signal.h"
+#include "../core/vfork.h"
 #include "../core/task.h"
 #include "../core/vdso.h"
 #include "../core/vfs.h"
@@ -107,7 +108,6 @@ static struct {
     pthread_mutex_t lock;
     WorkerThread main_thread;
     unsigned live_threads; // the process ends when the last one does
-    struct VforkParent *vfork; // set while a vfork child runs in this process (start_vfork)
 } worker = {.lock = PTHREAD_MUTEX_INITIALIZER};
 
 static GuestMemory *memory(void) { return &worker.space.memory; }
@@ -445,49 +445,28 @@ static pid_t fork_host(void) {
     return fork();
 }
 
-// A process started with vfork (CLONE_VM and CLONE_VFORK) runs first inside this one, on the
-// calling thread and in the same memory, while its parent waits, as on Linux: what it writes
-// before execve, such as posix_spawn's error, is the parent's to see. What the parent must find
-// as it left it is kept here. When the child calls execve or exits, the host forks; the new host
-// process goes on as the child, and this one becomes the parent again, its clone returning the
-// child's pid (finish_vfork). Until then the child sees its parent's pid.
-typedef struct VforkParent {
-    struct VforkParent *outer; // the parent was itself a vfork child
-    GuestContext regs;         // the parent's registers at its clone call
+// vfork (core/vfork.h): the child runs in this worker until it calls execve or exits; then the
+// host forks, the new host process goes on as the child, and this one becomes the parent again.
+// What the parent keeps of the worker's own state, the core keeps the rest.
+typedef struct {
     uint64_t guest_fs;
     uint32_t *clear_child_tid;
-    uint64_t signal_mask;
-    LinuxSigAction actions[64];
-    GuestFdTable files;
     char cwd[KERNEL_PATH_MAX];
     uint32_t umask;
-} VforkParent;
-
-static void free_vfork_parent(VforkParent *parent) {
-    free(parent->regs.xsave);
-    free(parent);
-}
+} VforkHost;
 
 static int64_t start_vfork(KernelTask *task, const KernelCloneArgs *request) {
     LinuxGuestThread *thread = &task_thread(task)->guest;
-    const GuestContext *regs = task->regs;
-    VforkParent *parent = calloc(1, sizeof(*parent));
-    if (!parent) return -LINUX_ENOMEM;
-    size_t xsave_bytes = (regs->xsave_size + 63) & ~(size_t)63;
-    if (regs->xsave && !(parent->regs.xsave = aligned_alloc(64, xsave_bytes))) {
-        free(parent);
-        return -LINUX_ENOMEM;
+    VforkHost *host = malloc(sizeof(*host));
+    if (!host) return -LINUX_ENOMEM;
+    *host = (VforkHost){.guest_fs = thread->guest_fs, .clear_child_tid = thread->clear_child_tid,
+                        .umask = worker.kernel_files.umask};
+    strcpy(host->cwd, worker.kernel_files.cwd.path);
+    int error = kernel_vfork_start(task, &worker.files, host);
+    if (error) {
+        free(host);
+        return error;
     }
-    guest_context_copy(&parent->regs, regs);
-    parent->guest_fs = thread->guest_fs;
-    parent->clear_child_tid = thread->clear_child_tid;
-    guest_fd_table_copy(&worker.files, &parent->files);
-    strcpy(parent->cwd, worker.kernel_files.cwd.path);
-    parent->umask = worker.kernel_files.umask;
-    parent->signal_mask = task->signal_mask;
-    memcpy(parent->actions, worker.process.actions, sizeof(parent->actions));
-    parent->outer = worker.vfork;
-    worker.vfork = parent;
     if (request->flags & KERNEL_CLONE_SETTLS) thread->guest_fs = request->tls;
     thread->clear_child_tid = request->flags & KERNEL_CLONE_CHILD_CLEARTID ?
         (uint32_t *)(uintptr_t)request->child_tid : NULL;
@@ -499,29 +478,13 @@ static int64_t start_vfork(KernelTask *task, const KernelCloneArgs *request) {
 // parent again, and the parent's clone returns `pid`.
 static int64_t finish_vfork(KernelTask *task, int64_t pid) {
     LinuxGuestThread *thread = &task_thread(task)->guest;
-    VforkParent *parent = worker.vfork;
-    worker.vfork = parent->outer;
-    guest_fd_table_restore(&worker.files, &parent->files);
-    if (strcmp(worker.kernel_files.cwd.path, parent->cwd)) kernel_files_chdir(&worker.kernel_files, parent->cwd);
-    worker.kernel_files.umask = parent->umask;
-    memcpy(worker.process.actions, parent->actions, sizeof(parent->actions));
-    kernel_signal_route_all(&worker.process); // the child shared the host's dispositions
-    task->signal_mask = parent->signal_mask;
-    thread->guest_fs = parent->guest_fs;
-    thread->clear_child_tid = parent->clear_child_tid;
-    guest_context_copy(task->regs, &parent->regs);
-    free_vfork_parent(parent);
+    VforkHost *host = kernel_vfork_finish(task, &worker.files);
+    if (strcmp(worker.kernel_files.cwd.path, host->cwd)) kernel_files_chdir(&worker.kernel_files, host->cwd);
+    worker.kernel_files.umask = host->umask;
+    thread->guest_fs = host->guest_fs;
+    thread->clear_child_tid = host->clear_child_tid;
+    free(host);
     return pid;
-}
-
-// In a new host process: the vfork parents waiting in the old one are not this process's.
-static void forget_vfork_parents(void) {
-    while (worker.vfork) {
-        VforkParent *parent = worker.vfork;
-        worker.vfork = parent->outer;
-        guest_fd_table_close_all(&parent->files);
-        free_vfork_parent(parent);
-    }
 }
 
 // The calling thread is now the only one of a new host process.
@@ -529,7 +492,7 @@ static void become_child_process(KernelTask *task) {
     task_thread(task)->guest.tid = (uint32_t)gettid();
     worker.process.pid = getpid();
     worker.live_threads = 1;
-    forget_vfork_parents();
+    kernel_vfork_forget(&worker.process, free);
     kernel_signal_on_fork(task);
 }
 
@@ -570,11 +533,11 @@ static int64_t exec_program(KernelTask *task, const uint64_t args[6]) {
     LinuxGuestThread *thread = &task_thread(task)->guest;
     // Linux ends the other threads first; this worker cannot stop a host thread in the middle of
     // a host call yet (90-known-defects.md). A vfork child is alone in the process it becomes.
-    if (worker.live_threads > 1 && !worker.vfork) return -LINUX_ENOSYS;
+    if (worker.live_threads > 1 && !kernel_vfork_active(&worker.process)) return -LINUX_ENOSYS;
     LinuxPreparedProgram prepared = {0};
     int error = kernel_exec_copy(&worker.kernel_files, memory(), args[0], args[1], args[2], &prepared.exec);
     if (!error) error = linux_program_prepare(&worker.kernel_files, &prepared);
-    if (!error && worker.vfork) {
+    if (!error && kernel_vfork_active(&worker.process)) {
         // The vfork child becomes a process of its own, which runs the new program.
         pid_t pid = fork_host();
         if (pid < 0) error = -errno;
@@ -655,7 +618,7 @@ static void handle_syscall(LinuxGuestThread *thread, GuestSyscall *call) {
     KernelTask *task = &worker_thread(thread)->task;
     pthread_mutex_lock(&worker.lock);
     GuestSyscallResult result = linux_x86_64_syscall(task, &host, call);
-    if (result.exited && worker.vfork) {
+    if (result.exited && kernel_vfork_active(&worker.process)) {
         // A vfork child that exits becomes a process only to end with its status.
         pid_t pid = fork_host();
         if (!pid) _exit((int)result.value);
