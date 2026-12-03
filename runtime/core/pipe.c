@@ -434,8 +434,7 @@ int kernel_socketpair_create(GuestFdTable *table, int sock_type, uint64_t flags,
 // ---- Unified blocking/nonblocking read & write over KernelFileOps + WaiterQueue ----
 
 int64_t kernel_file_read(GuestFdResource resource, void *buf, size_t len, const KernelBlockHooks *hooks) {
-    if (resource.kind != GUEST_FILE_KERNEL || !resource.ops || !resource.ops->read)
-        return -LINUX_EBADF;
+    if (!resource.ops || !resource.ops->read) return -LINUX_EBADF;
     unsigned flags = resource.ops->get_flags ? (unsigned)resource.ops->get_flags(resource.metadata) : 0;
     int64_t res = resource.ops->read(resource.metadata, buf, len, flags);
     if (res != -LINUX_EAGAIN || (flags & KOPEN_NONBLOCK)) return res;
@@ -475,8 +474,7 @@ int64_t kernel_file_read(GuestFdResource resource, void *buf, size_t len, const 
 }
 
 int64_t kernel_file_write(GuestFdResource resource, const void *buf, size_t len, const KernelBlockHooks *hooks) {
-    if (resource.kind != GUEST_FILE_KERNEL || !resource.ops || !resource.ops->write)
-        return -LINUX_EBADF;
+    if (!resource.ops || !resource.ops->write) return -LINUX_EBADF;
     unsigned flags = resource.ops->get_flags ? (unsigned)resource.ops->get_flags(resource.metadata) : 0;
     int64_t res = resource.ops->write(resource.metadata, buf, len, flags);
     if (res != -LINUX_EAGAIN || (flags & KOPEN_NONBLOCK)) return res;

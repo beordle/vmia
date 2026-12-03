@@ -87,7 +87,11 @@
 | 进程 | `linux/worker.c` | `GuestHost` 的实现。标准流和管道是宿主描述符，阻塞调用（读写、futex、睡眠）把 guest 的指针直接交给宿主内核：地址相同，坏指针由宿主内核报 `EFAULT`，与 Linux 一致 |
 | 验证 | `tests/linux/run.sh`，`check_build.sh` 的检查 L | 同一个测试程序编成 `ET_EXEC` 和静态 PIE，先在宿主内核上原生运行确认预期就是 Linux 的行为，再经 worker 运行 |
 
-还没有做的，按顺序：根文件系统（上面第 2 条）和动态链接程序；线程（`clone` 时每个宿主线程调用引擎的 `attach`）；guest 信号投递（信号帧在 `abi/` 里，阶段 2.5）；`fork` 和 `execve`（`execve` 重置翻译，再以新的入口和栈调用 `enter`）。这些都只改 `linux/`，`core/` 的改动只有缺陷修复。
+**根文件系统和动态链接（已完成）。** 第 2 条的目录文件系统是 `host/posix/dir_fs.c`，打开的宿主文件是 `host/posix/host_file.c`（`KernelFileOps`）；Linux 与 macOS 共用，现在只有 Linux worker 用它。没有用 `openat2` 的 `RESOLVE_IN_ROOT`：macOS 没有它，而且它把绝对符号链接解析到宿主目录本身，与挂载表无关。解析逐级进行：目录描述符组成栈，`..` 出栈而不问宿主，符号链接由这里读出展开，绝对目标回到根；起点被宿主移出根之外时，往上走之前先确认它仍在根内。根就是宿主 `/` 时不做逐级解析，整个路径交给宿主。
+
+worker 的装配：`ELFRUN_ROOT`（默认 `/`）挂在 `/`，`/proc`、`/dev`、`/sys` 是 core 的虚拟文件系统，宿主 `/dev` 作 devfs 的后备，etc 默认文件作 `/` 的后备（rootfs 里没有 `resolv.conf` 时）。所有文件 syscall 经 `core/sys_file.c`（`GuestHost.kernel_files`），worker 不再处理任何文件操作。程序和 `PT_INTERP` 指名的解释器都经挂载表读入，解释器的基址经 `AT_BASE` 交给它，AOT 模式下两个镜像都预翻译并缓存。`tests/linux/run.sh` 用宿主的 glibc 动态链接程序（smoke、`/bin/echo`、`/bin/ls`）、受限根和可选的 Alpine minirootfs（`ELFRUN_TEST_ROOTFS`）验证。
+
+还没有做的，按顺序：线程（`clone` 时每个宿主线程调用引擎的 `attach`）；guest 信号投递（信号帧在 `abi/` 里，阶段 2.5）；`fork` 和 `execve`（`execve` 重置翻译，再以新的入口和栈调用 `enter`）。这些都只改 `linux/`，`core/` 的改动只有缺陷修复。
 
 **原地执行引擎。** 阶段 5.5 之后 native 引擎的宿主相关部分只剩可执行内存的写入开关、故障捕获和进入返回的汇编。Linux aarch64 宿主上它只需要 `host/linux/` 提供这几项，是 Linux 宿主上最先能跑起来的引擎；x86-64 宿主同理。它不是本步骤的完成条件，但前置探针里 x18 的结论同样适用于它。
 

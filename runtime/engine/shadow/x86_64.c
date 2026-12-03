@@ -6,6 +6,7 @@
 #include "../../core/exec_hooks.h"
 #include "../../core/host_sync.h"
 
+#include <cpuid.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -28,6 +29,7 @@ static X86BlockEntry x86_shadow_table[X86_TABLE_SIZE];
 static struct {
     X86ShadowHost host;
     KernelMutex lock;
+    uint64_t xsave_mask; // the guest vector state threads keep (guest_vector_state)
 
     unsigned char *banks[X86_MAX_BANKS];
     size_t bank_used[X86_MAX_BANKS];
@@ -214,9 +216,33 @@ static void invalidate_range(uint64_t start, size_t size);
 static void no_op(void) {}
 static int no_signal(void) { return 0; }
 
+// The XSAVE components the engine keeps for guest code while its own C code runs: x87, SSE, AVX
+// and AVX-512, as far as the host's OS has enabled them (XCR0). 0 without XSAVEOPT (which skips
+// what the guest left alone since it was restored), or when they do not fit in X86ThreadState.
+static uint64_t guest_vector_state(void) {
+    enum { X87_SSE_AVX = 0x7, AVX512 = 0xe0, OSXSAVE = 1u << 27, XSAVEOPT = 1 };
+    unsigned eax, ebx, ecx, edx;
+    if (!__get_cpuid(1, &eax, &ebx, &ecx, &edx) || !(ecx & OSXSAVE)) return 0;
+    __cpuid_count(0xd, 1, eax, ebx, ecx, edx);
+    if (!(eax & XSAVEOPT)) return 0;
+    uint32_t low, high;
+    __asm__ volatile("xgetbv" : "=a"(low), "=d"(high) : "c"(0));
+    uint64_t mask = (((uint64_t)high << 32) | low) & (X87_SSE_AVX | AVX512);
+    size_t end = 512 + 64; // the legacy area and the XSAVE header
+    for (unsigned component = 2; component < 8; ++component) {
+        if (!(mask & (UINT64_C(1) << component))) continue;
+        __cpuid_count(0xd, component, eax, ebx, ecx, edx);
+        if ((size_t)ebx + eax > end) end = (size_t)ebx + eax; // offset + size
+    }
+    return end <= X86_XSAVE_BYTES ? mask : 0;
+}
+
 int x86_shadow_init(const X86ShadowHost *host) {
     if (!x86_insn_policy_supported(&host->policy, &host->insn)) return -1;
+    uint64_t xsave_mask = guest_vector_state();
+    if (!xsave_mask) return -1;
     memset(&engine, 0, sizeof(engine));
+    engine.xsave_mask = xsave_mask;
     clear_table();
     engine.host = *host;
     kernel_mutex_init(&engine.lock);
@@ -235,6 +261,11 @@ void x86_shadow_thread_init(X86ThreadState *state, void *dispatch_sp, uint64_t r
     memset(state, 0, sizeof(*state));
     state->dispatch_sp = dispatch_sp;
     state->saved_rflags = 0x202;
+    // Vector state starts in its initial state (XSTATE_BV 0), except MXCSR, which XRSTOR loads
+    // from the legacy area regardless.
+    state->xsave_mask = engine.xsave_mask;
+    uint32_t mxcsr = 0x1f80;
+    memcpy(x86_xsave_area(state) + 24, &mxcsr, sizeof(mxcsr));
     state->saved_rip = rip;
     state->saved_rsp = rsp;
 }

@@ -3,7 +3,10 @@
 #
 #   sh tests/linux/run.sh [OUT_DIR]
 #
-# Needs an x86-64 Linux host, and zig to build the static musl guest programs (ZIG, default: zig on PATH). CC selects the compiler for the worker.
+# Needs an x86-64 Linux host, and zig to build the static musl guest programs (ZIG, default: zig on PATH).
+# CC selects the compiler for the worker and for the dynamically linked guest programs, which use the
+# host's own C library and dynamic linker. ELFRUN_TEST_ROOTFS names an x86-64 Linux root file system
+# (an unpacked Alpine minirootfs, for one) to also run its programs under ELFRUN_ROOT.
 set -eu
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -24,6 +27,8 @@ worker=$out/elfrun-linux
 # Two link forms of the same program: a fixed-address executable and a static PIE.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/smoke.c" -o "$out/smoke"
 "$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$here/smoke.c" -o "$out/smoke_pie"
+# And one the host's dynamic linker loads, with the host's C library.
+"${CC:-cc}" -O1 "$here/smoke.c" -o "$out/smoke_dynamic"
 
 # Translated images go to a cache of this run's own, which starts empty.
 rm -rf "$out/cache"
@@ -58,14 +63,14 @@ expect_line() { # name stdout|stderr pattern
 }
 
 # The program's expectations are Linux's: check them on the host kernel first.
-for program in smoke smoke_pie; do
+for program in smoke smoke_pie smoke_dynamic; do
     expect "$program-host" 0 env SMOKE_ENV=yes "$out/$program"
 done
 
 # Every engine runs the same programs (runtime/linux/engine.h).
 for engine in shadow aot; do
     run() { env ELFRUN_ENGINE=$engine "$@"; }
-    for program in smoke smoke_pie; do
+    for program in smoke smoke_pie smoke_dynamic; do
         test_name=$engine-$program
         expect "$test_name" 0 run SMOKE_ENV=yes "$worker" "$out/$program"
         if ! grep -qx PASSED "$out/$test_name.out" || ! grep -qx 'smoke stderr' "$out/$test_name.err"; then
@@ -90,6 +95,52 @@ for program in smoke smoke_pie; do
         expect_line "$test_name" stdout PASSED
     done
 done
+
+# A dynamically linked program is two images, the program and its interpreter, and both are cached.
+rm -rf "$ELFRUN_CACHE_DIR"
+for round in translate load; do
+    test_name=aot-cache-smoke_dynamic-$round
+    expect "$test_name" 0 env ELFRUN_ENGINE=aot ELFRUN_SHADOW_TRACE=1 SMOKE_ENV=yes "$worker" "$out/smoke_dynamic"
+    if [ "$round" = translate ]; then state='translated ahead of time'; else state='loaded from the cache'; fi
+    if [ "$(grep -c "^elfrun-x86-shadow: image .* blocks $state\$" "$out/$test_name.err")" -eq 2 ]; then
+        passed=$((passed + 1))
+    else
+        printf '%s: FAILED (not two images %s)\n' "$test_name" "$state"
+        failed="$failed $test_name-images"
+    fi
+done
+
+# The host's own programs, through its dynamic linker.
+for engine in shadow aot; do
+    expect "$engine-host-echo" 0 env ELFRUN_ENGINE=$engine "$worker" /bin/echo dynamic echo
+    expect_line "$engine-host-echo" stdout 'dynamic echo'
+    expect "$engine-host-ls" 0 env ELFRUN_ENGINE=$engine "$worker" /bin/ls -a "$here"
+    expect_line "$engine-host-ls" stdout 'smoke.c'
+done
+
+# A root file system of the guest's own, which its paths, ".." and symbolic links cannot leave.
+root=$out/root
+rm -rf "$root"
+mkdir -p "$root/bin" "$root/tmp"
+cp "$out/smoke" "$root/bin/smoke"
+for engine in shadow aot; do
+    expect "$engine-confined-root" 0 env ELFRUN_ENGINE=$engine ELFRUN_ROOT=$root SMOKE_ENV=yes "$worker" /bin/smoke
+    expect_line "$engine-confined-root" stdout PASSED
+done
+expect confined-root-missing 125 env ELFRUN_ROOT=$root "$worker" "$out/smoke"
+
+if [ -n "${ELFRUN_TEST_ROOTFS:-}" ]; then
+    for engine in shadow aot; do
+        rootfs() { env ELFRUN_ENGINE=$engine ELFRUN_ROOT=$ELFRUN_TEST_ROOTFS "$worker" "$@"; }
+        expect "$engine-rootfs-sh" 0 rootfs /bin/sh -c 'cd /etc/../.. && pwd && echo $((6 * 7))'
+        expect_line "$engine-rootfs-sh" stdout /
+        expect_line "$engine-rootfs-sh" stdout 42
+        expect "$engine-rootfs-ls" 0 rootfs /bin/ls /
+        expect_line "$engine-rootfs-ls" stdout etc
+        expect "$engine-rootfs-cat" 0 rootfs /bin/cat /etc/os-release
+        expect_line "$engine-rootfs-cat" stdout 'ID=.*'
+    done
+fi
 
 # The instruction policy: emulated instructions see what the policy says, forbidden ones raise
 # SIGILL. RDRAND is only ever emulated here, so the host CPU need not have it.

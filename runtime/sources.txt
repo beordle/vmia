@@ -28,6 +28,7 @@ core/fs/tmpfs.c
 core/netlink.c
 core/fd_table.c
 core/fs.c
+core/sys_file.c
 core/file_io.c
 core/fd_events.c
 core/socket.c
@@ -48,6 +49,8 @@ host/posix/content_cache.c
 include host/posix
 host/linux/host_sync.c
 host/posix/content_cache.c
+host/posix/host_file.c
+host/posix/dir_fs.c
 
 [host-win32]
 include host/win32

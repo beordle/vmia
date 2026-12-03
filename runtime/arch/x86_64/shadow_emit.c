@@ -142,7 +142,7 @@ typedef struct {
     size_t imm_pos;      // index of imm (if imm_size > 0)
     uint8_t rex;
     uint8_t has_rex;
-    uint8_t has_vex;
+    uint8_t has_vex;     // 2 or 3: a VEX prefix of that many bytes; 4: EVEX (62 P0 P1 P2)
     uint8_t has_66;
     uint8_t has_67;
     uint8_t has_fs;
@@ -195,6 +195,23 @@ static int decode_x86(const unsigned char *buf, size_t max_len, X86Decoded *d) {
         d->opcode = buf[pos++];
         if (d->map == 1) flags = op2_flags[d->opcode];
         else if (d->map == 2) flags = F_MODRM;
+        else if (d->map == 3) flags = F_MODRM | F_IMM8;
+        else return -1;
+    } else if (buf[pos] == 0x62 && pos + 4 < max_len) {
+        // EVEX (AVX-512): 62 is never BOUND in 64-bit mode. P0 is R X B R' 0 m m m, with the
+        // register bits inverted as in VEX; P1 holds W, vvvv and pp, P2 masking and vector
+        // length. A disp8 is scaled by the operand size, but it is still one byte.
+        uint8_t p0 = buf[pos + 1], p1 = buf[pos + 2];
+        if ((p0 & 0x08u) || !(p1 & 0x04u)) return -1; // APX's extended EVEX, or not EVEX
+        // An fs: operand would need its displacement unscaled (emit_fs_rewritten): not supported.
+        if (d->has_fs) return -1;
+        d->has_vex = 4;
+        d->map = p0 & 7u;
+        pos += 4;
+        d->opcode_pos = pos;
+        d->opcode = buf[pos++];
+        if (d->map == 1) flags = op2_flags[d->opcode];
+        else if (d->map == 2 || d->map == 5 || d->map == 6) flags = F_MODRM; // 0F38, and the FP16 maps
         else if (d->map == 3) flags = F_MODRM | F_IMM8;
         else return -1;
     } else {
@@ -722,11 +739,11 @@ static void emit_far_rip_rel(X86Emit *e, const unsigned char *raw, const X86Deco
     if (d->has_vex == 2) {
         unsigned vvvv = ((unsigned)(~raw[d->prefix_end + 1]) >> 3) & 15u;
         avoid |= 1u << vvvv;
-    } else if (d->has_vex == 3) {
+    } else if (d->has_vex >= 3) {
         unsigned vvvv = ((unsigned)(~raw[d->prefix_end + 2]) >> 3) & 15u;
         avoid |= 1u << vvvv;
     }
-    int allow_high = d->has_rex || d->has_vex == 3;
+    int allow_high = d->has_rex || d->has_vex >= 3;
     unsigned tmp = pick_free_tmp(avoid, allow_high);
     int32_t rsp_delta = 0;
     if (!d->has_vex && d->map == 0 && d->opcode == 0xffu && ((d->modrm >> 3) & 7u) == 6u) rsp_delta = -8;
@@ -737,12 +754,14 @@ static void emit_far_rip_rel(X86Emit *e, const unsigned char *raw, const X86Deco
     if (d->has_vex == 2) {
         eb(e, raw[d->prefix_end]);
         eb(e, raw[d->prefix_end + 1]);
-    } else if (d->has_vex == 3) {
+    } else if (d->has_vex >= 3) {
+        // VEX's second byte and EVEX's P0 hold ~X and ~B at the same bits: no index, base tmp.
         uint8_t b1 = raw[d->prefix_end + 1];
         b1 = (uint8_t)((b1 & 0x9fu) | 0x40u | (((tmp >> 3) ^ 1u) << 5));
-        eb(e, 0xc4u);
+        eb(e, raw[d->prefix_end]);
         eb(e, b1);
         eb(e, raw[d->prefix_end + 2]);
+        if (d->has_vex == 4) eb(e, raw[d->prefix_end + 3]);
     } else if (d->has_rex) {
         eb(e, (d->rex & ~3u) | (tmp >> 3));
     } else if (tmp >= 8) {

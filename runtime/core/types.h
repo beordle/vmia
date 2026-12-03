@@ -13,6 +13,23 @@ typedef struct { uint32_t value; } GuestGid;
 
 typedef enum { GUEST_X86_64 = 62, GUEST_AARCH64 = 183 } GuestMachine;
 
+// Linux ioctl requests that core/ answers itself or passes to an open file's KernelFileOps.ioctl,
+// which takes them by these numbers. They are the same on x86-64 and AArch64.
+enum {
+    KERNEL_TCGETS = 0x5401u,
+    KERNEL_TCSETS = 0x5402u,
+    KERNEL_TCSETSW = 0x5403u,
+    KERNEL_TCSETSF = 0x5404u,
+    KERNEL_TIOCGPGRP = 0x540Fu,
+    KERNEL_TIOCSPGRP = 0x5410u,
+    KERNEL_TIOCGWINSZ = 0x5413u,
+    KERNEL_TIOCSWINSZ = 0x5414u,
+    KERNEL_FIONREAD = 0x541Bu,
+    KERNEL_FIONBIO = 0x5421u,
+    KERNEL_FIONCLEX = 0x5450u,
+    KERNEL_FIOCLEX = 0x5451u,
+};
+
 // Canonical OS- and architecture-independent open/status flags.
 // All syscall entries normalize arch-specific O_* bits into KernelOpenFlags,
 // and F_GETFL re-encodes them back to the target architecture ABI.

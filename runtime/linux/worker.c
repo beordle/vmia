@@ -7,20 +7,30 @@
 // what the engines do with host-revealing instructions (x86_insn_policy_parse), for
 // example ELFRUN_INSN_POLICY=cpuid=emulate,rdtsc=emulate,rdrand=forbid.
 //
-// The Linux host is for development and verification, not a product: there is no launcher and
-// no sandbox (refactor/06-hosts.md). Its descriptors are the host's: standard streams and pipes
-// are host descriptors, and system calls on them go to the host kernel with the guest's own
-// pointers, which is sound because guest addresses are host addresses.
+// ELFRUN_ROOT is the host directory that is the guest's root file system, the host's own root
+// when unset. The guest cannot leave it (host/posix/dir_fs.h). /proc, /sys and /dev are the
+// kernel's (core/fs/kernfs.h); /dev falls back to the host's devices, such as terminals, and
+// /etc to default resolv.conf and hosts. With the host's root, the guest starts in the worker's
+// working directory, otherwise at "/". A dynamically linked program starts in its interpreter
+// (PT_INTERP), loaded from the guest's root.
 //
-// Not implemented yet: a root filesystem (open fails with ENOENT), dynamic ELF, threads, fork,
-// execve, and guest signal delivery (a guest fault ends the process with that signal).
+// The Linux host is for development and verification, not a product: there is no launcher and
+// no sandbox beyond the root directory (refactor/06-hosts.md). Open files are host files
+// (host/posix/host_file.h); core/ answers every file system call (core/sys_file.h).
+//
+// Not implemented yet: threads, fork, execve, and guest signal delivery (a guest fault ends the
+// process with that signal).
 
 #include "memory.h"
 #include "engine.h"
 #include "../core/abi_wire.h"
 #include "../core/errno_map.h"
 #include "../core/guest.h"
+#include "../core/sys_file.h"
 #include "../core/vdso.h"
+#include "../core/vfs.h"
+#include "../host/posix/dir_fs.h"
+#include "../host/posix/host_file.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -30,12 +40,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/auxv.h>
-#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/random.h>
-#include <sys/stat.h>
 #include <sys/syscall.h>
-#include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -63,11 +70,15 @@ typedef struct {
 static struct {
     LinuxAddressSpace space;
     GuestFdTable files;
+    KernelFiles kernel_files;
+    KernelVfs vfs;
+    DirFs root;    // the guest's root file system
+    DirFs devices; // the host's /dev, below the kernel's devices
+    KernelMount host_devices;
     pthread_mutex_t lock;
     LinuxGuestThread main_thread;
     GuestSigaction actions[SIGNAL_COUNT];
-    uint32_t umask;
-} worker = {.lock = PTHREAD_MUTEX_INITIALIZER, .umask = 022};
+} worker = {.lock = PTHREAD_MUTEX_INITIALIZER};
 
 static GuestMemory *memory(void) { return &worker.space.memory; }
 
@@ -79,114 +90,14 @@ static _Noreturn void fail(const char *message) {
 // The process lock is held while a system call runs, and dropped while it blocks in the host.
 static void block_begin(void) { pthread_mutex_unlock(&worker.lock); }
 static void block_end(void) { pthread_mutex_lock(&worker.lock); }
+static void unlock_process(void *context) { (void)context, block_begin(); }
+static void lock_process(void *context) { (void)context, block_end(); }
+static const KernelBlockHooks block_hooks = {.unlock_before_sleep = unlock_process, .lock_after_sleep = lock_process};
 
 static int64_t host_result(int64_t result) { return result < 0 ? -(int64_t)errno : result; }
 
 static int writable(uint64_t address, size_t size) {
     return guest_memory_prefix(memory(), (GuestAddress){address}, size, GUEST_WRITE) == size;
-}
-
-static void close_native(GuestFdResource resource) { close((int)resource.handle); }
-
-static GuestFdResource native_resource(int fd) {
-    return (GuestFdResource){.handle = (uintptr_t)fd, .kind = GUEST_FILE_NATIVE, .close = close_native};
-}
-
-// The host descriptor behind a guest descriptor, or -1.
-static int native_fd(int guest_fd) {
-    const GuestFdResource *resource = guest_fd_get(&worker.files, guest_fd);
-    return resource && resource->kind == GUEST_FILE_NATIVE ? (int)resource->handle : -1;
-}
-
-static int64_t stream_rw(GuestFdResource resource, GuestAddress address, size_t size, int writing) {
-    if (resource.kind != GUEST_FILE_NATIVE) return -LINUX_EBADF;
-    void *buffer = (void *)(uintptr_t)address.value;
-    block_begin();
-    ssize_t count = writing ? write((int)resource.handle, buffer, size) : read((int)resource.handle, buffer, size);
-    int error = errno;
-    block_end();
-    return count < 0 ? -(int64_t)error : count;
-}
-
-_Static_assert(sizeof(GuestIOVec) == sizeof(struct iovec), "GuestIOVec matches struct iovec");
-
-static int64_t stream_vectors(GuestFdResource resource, const GuestIOVec *vectors, size_t count, int writing) {
-    if (resource.kind != GUEST_FILE_NATIVE) return -LINUX_EBADF;
-    const struct iovec *host = (const struct iovec *)(const void *)vectors;
-    block_begin();
-    ssize_t total = writing ? writev((int)resource.handle, host, (int)count) : readv((int)resource.handle, host, (int)count);
-    int error = errno;
-    block_end();
-    return total < 0 ? -(int64_t)error : total;
-}
-
-static int64_t stream_writev(GuestFdResource resource, const GuestIOVec *vectors, size_t count) {
-    return stream_vectors(resource, vectors, count, 1);
-}
-
-static int64_t stream_readv(GuestFdResource resource, const GuestIOVec *vectors, size_t count) {
-    return stream_vectors(resource, vectors, count, 0);
-}
-
-static KernelTimespec timespec_of(struct timespec time) {
-    return (KernelTimespec){time.tv_sec, time.tv_nsec};
-}
-
-static int64_t file_status(int guest_fd, uint64_t output) {
-    int fd = native_fd(guest_fd);
-    if (fd < 0) return guest_fd_get(&worker.files, guest_fd) ? -LINUX_EINVAL : -LINUX_EBADF;
-    if (!writable(output, sizeof(LinuxStatX86_64))) return -LINUX_EFAULT;
-    struct stat host;
-    if (fstat(fd, &host)) return -errno;
-    KernelStat status = {
-        .dev = host.st_dev, .ino = host.st_ino, .nlink = host.st_nlink, .mode = host.st_mode,
-        .uid = guest_effective_uid(), .gid = guest_effective_gid(), .rdev = host.st_rdev,
-        .size = host.st_size, .blksize = host.st_blksize, .blocks = host.st_blocks,
-        .atime = timespec_of(host.st_atim), .mtime = timespec_of(host.st_mtim), .ctime = timespec_of(host.st_ctim),
-    };
-    LinuxStatX86_64 wire;
-    abi_encode_stat_x86_64(&status, &wire);
-    memcpy((void *)(uintptr_t)output, &wire, sizeof(wire));
-    return 0;
-}
-
-// The terminal requests a native descriptor answers, with the size of their argument. The host
-// kernel reads and writes the guest's argument directly: both use the same layouts.
-static int64_t terminal_control(const uint64_t args[6]) {
-    static const struct { uint32_t request, size; int output; } requests[] = {
-        {0x5401, 36, 1}, // TCGETS
-        {0x5402, 36, 0}, {0x5403, 36, 0}, {0x5404, 36, 0}, // TCSETS, TCSETSW, TCSETSF
-        {0x540f, 4, 1},  // TIOCGPGRP
-        {0x5413, 8, 1},  // TIOCGWINSZ
-        {0x5414, 8, 0},  // TIOCSWINSZ
-    };
-    int fd = native_fd((int)(uint32_t)args[0]);
-    if (fd < 0) return guest_fd_get(&worker.files, (int)(uint32_t)args[0]) ? -LINUX_ENOTTY : -LINUX_EBADF;
-    for (size_t i = 0; i < sizeof(requests) / sizeof(requests[0]); ++i) {
-        if (requests[i].request != (uint32_t)args[1]) continue;
-        unsigned access = requests[i].output ? GUEST_WRITE : GUEST_READ;
-        if (guest_memory_prefix(memory(), (GuestAddress){args[2]}, requests[i].size, access) != requests[i].size)
-            return -LINUX_EFAULT;
-        return host_result(ioctl(fd, requests[i].request, (void *)(uintptr_t)args[2]));
-    }
-    return -LINUX_ENOTTY;
-}
-
-static int64_t file_control(const uint64_t args[6]) {
-    enum { F_GETFL_ = 3, F_SETFL_ = 4 };
-    int fd = native_fd((int)(uint32_t)args[0]);
-    if (fd < 0) return -LINUX_EBADF;
-    if (args[1] == F_GETFL_) {
-        int flags = fcntl(fd, F_GETFL);
-        if (flags < 0) return -errno;
-        return (flags & O_ACCMODE) | (flags & O_APPEND ? KOPEN_APPEND : 0) |
-               (flags & O_NONBLOCK ? KOPEN_NONBLOCK : 0);
-    }
-    if (args[1] == F_SETFL_) {
-        int flags = (args[2] & KOPEN_APPEND ? O_APPEND : 0) | (args[2] & KOPEN_NONBLOCK ? O_NONBLOCK : 0);
-        return host_result(fcntl(fd, F_SETFL, flags));
-    }
-    return -LINUX_EINVAL;
 }
 
 static int64_t make_pipe(uint64_t output, uint64_t flags) {
@@ -195,13 +106,23 @@ static int64_t make_pipe(uint64_t output, uint64_t flags) {
     int host[2];
     if (pipe2(host, O_CLOEXEC | (flags & KOPEN_NONBLOCK ? O_NONBLOCK : 0))) return -errno;
     unsigned fd_flags = flags & KOPEN_CLOEXEC ? GUEST_FD_CLOEXEC : 0;
-    int32_t guest[2];
-    guest[0] = guest_fd_add(&worker.files, native_resource(host[0]), fd_flags);
-    if (guest[0] < 0) {
+    GuestFdResource ends[2];
+    int error = host_file_open(host[0], NULL, &block_hooks, &ends[0]);
+    if (error) {
         close(host[1]);
+        return error;
+    }
+    if ((error = host_file_open(host[1], NULL, &block_hooks, &ends[1]))) {
+        guest_resource_close(ends[0]);
+        return error;
+    }
+    int32_t guest[2];
+    guest[0] = guest_fd_add(&worker.files, ends[0], fd_flags);
+    if (guest[0] < 0) {
+        guest_resource_close(ends[1]);
         return guest[0];
     }
-    guest[1] = guest_fd_add(&worker.files, native_resource(host[1]), fd_flags);
+    guest[1] = guest_fd_add(&worker.files, ends[1], fd_flags);
     if (guest[1] < 0) {
         guest_fd_close(&worker.files, guest[0]);
         return guest[1];
@@ -213,8 +134,9 @@ static int64_t make_pipe(uint64_t output, uint64_t flags) {
 static int64_t map(const uint64_t args[6]) {
     int fd = -1;
     if (!(args[3] & MAP_ANONYMOUS)) {
-        fd = native_fd((int)(uint32_t)args[4]);
-        if (fd < 0) return guest_fd_get(&worker.files, (int)(uint32_t)args[4]) ? -LINUX_ENODEV : -LINUX_EBADF;
+        const GuestFdResource *file = guest_fd_get(&worker.files, (int)(uint32_t)args[4]);
+        if (!file) return -LINUX_EBADF;
+        if ((fd = host_file_fd(file)) < 0) return -LINUX_ENODEV;
     }
     return linux_memory_map(&worker.space, args, fd);
 }
@@ -278,14 +200,6 @@ static int sample_clock(uint32_t clock, int resolution, int64_t value[2]) {
     return 0;
 }
 
-static int64_t current_directory(uint64_t output, uint64_t size) {
-    static const char root[] = "/";
-    if (size < sizeof(root)) return -LINUX_ERANGE;
-    if (!writable(output, sizeof(root))) return -LINUX_EFAULT;
-    memcpy((void *)(uintptr_t)output, root, sizeof(root));
-    return sizeof(root);
-}
-
 // Calls that wait in the host kernel on guest memory: the host reads and writes the guest's
 // pointers itself and reports EFAULT for a bad one, as Linux would.
 static int64_t blocking_syscall(long number, const uint64_t args[6]) {
@@ -314,21 +228,6 @@ static int64_t operation(GuestOperation op, const uint64_t args[6]) {
     case GUEST_GETTID: return thread->tid;
     case GUEST_GETPID: return getpid();
     case GUEST_GETPPID: return getppid();
-    case GUEST_FSTAT: return file_status((int)(uint32_t)args[0], args[1]);
-    case GUEST_STATAT:
-        if (args[3] & KERNEL_AT_EMPTY_PATH) {
-            char empty;
-            if (guest_copy_string(memory(), args[1], &empty, 1) == 0) return file_status((int)(uint32_t)args[0], args[2]);
-        }
-        return -LINUX_ENOENT;
-    case GUEST_OPENAT: case GUEST_ACCESSAT: case GUEST_READLINKAT: case GUEST_STATX:
-        return -LINUX_ENOENT; // no root filesystem yet
-    case GUEST_IOCTL: return terminal_control(args);
-    case GUEST_FCNTL: return file_control(args);
-    case GUEST_LSEEK: {
-        int fd = native_fd((int)(uint32_t)args[0]);
-        return fd < 0 ? -LINUX_EBADF : host_result(lseek(fd, (off_t)args[1], (int)args[2]));
-    }
     case GUEST_PIPE: return make_pipe(args[0], args[1]);
     case GUEST_CLOCK_GETTIME: case GUEST_CLOCK_GETRES: case GUEST_GETTIMEOFDAY: case GUEST_TIME:
         return linux_clock_operation(memory(), op, args, sample_clock);
@@ -339,12 +238,6 @@ static int64_t operation(GuestOperation op, const uint64_t args[6]) {
     case GUEST_YIELD: return host_result(sched_yield());
     case GUEST_SIGACTION: return signal_action(args);
     case GUEST_SIGMASK: return signal_mask(thread, args);
-    case GUEST_GETCWD: return current_directory(args[0], args[1]);
-    case GUEST_UMASK: {
-        uint32_t previous = worker.umask;
-        worker.umask = (uint32_t)args[0] & 0777;
-        return previous;
-    }
     default:
         return -LINUX_ENOSYS;
     }
@@ -352,9 +245,7 @@ static int64_t operation(GuestOperation op, const uint64_t args[6]) {
 
 static const GuestHost host = {
     .files = &worker.files,
-    .rw = stream_rw,
-    .writev = stream_writev,
-    .readv = stream_readv,
+    .kernel_files = &worker.kernel_files,
     .operation = operation,
 };
 
@@ -366,28 +257,6 @@ static int64_t handle_syscall(LinuxGuestThread *thread, const GuestSyscall *call
     // There is one guest thread, so a thread exit is the process exit.
     if (result.exited) _exit((int)result.value);
     return result.value;
-}
-
-static unsigned char *read_file(const char *path, size_t *size) {
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return NULL;
-    struct stat status;
-    unsigned char *data = NULL;
-    if (!fstat(fd, &status) && status.st_size > 0 && (data = malloc((size_t)status.st_size))) {
-        size_t done = 0;
-        while (done < (size_t)status.st_size) {
-            ssize_t count = read(fd, data + done, (size_t)status.st_size - done);
-            if (count <= 0) break;
-            done += (size_t)count;
-        }
-        if (done == (size_t)status.st_size) *size = done;
-        else {
-            free(data);
-            data = NULL;
-        }
-    }
-    close(fd);
-    return data;
 }
 
 // Maps an ELF image planned by elf_plan: one reservation for its whole span, segments copied in,
@@ -447,13 +316,86 @@ static GuestAddress install_vdso(void) {
 }
 
 static void install_standard_streams(void) {
-    guest_fd_table_init(&worker.files);
     for (int fd = 0; fd < 3; ++fd) {
         int copy = fcntl(fd, F_DUPFD_CLOEXEC, 3);
         if (copy < 0) continue; // a closed standard stream stays closed in the guest
-        if (guest_fd_install(&worker.files, fd, native_resource(copy), 0) < 0)
+        GuestFdResource stream;
+        if (host_file_open(copy, NULL, &block_hooks, &stream) || guest_fd_install(&worker.files, fd, stream, 0) < 0)
             fail("cannot install the standard streams");
     }
+}
+
+static int random_bytes(void *buffer, size_t length) {
+    for (size_t done = 0; done < length;) {
+        ssize_t count = getrandom((unsigned char *)buffer + done, length - done, 0);
+        if (count < 0 && errno != EINTR) return -LINUX_EIO;
+        if (count > 0) done += (size_t)count;
+    }
+    return 0;
+}
+
+static int64_t process_id(void) { return getpid(); }
+static int64_t parent_process_id(void) { return getppid(); }
+
+// The guest path of an open host file, for /proc/self/fd.
+static int describe_host_file(GuestFdResource resource, char *out, size_t cap) {
+    if (!dir_fs_describe_file(&worker.root, &resource, out, cap)) return 0;
+    char inside[KERNEL_PATH_MAX];
+    if (dir_fs_describe_file(&worker.devices, &resource, inside, sizeof(inside))) return -LINUX_ENOENT;
+    int length = snprintf(out, cap, "%s%s", worker.host_devices.prefix, strcmp(inside, "/") ? inside : "");
+    return length < 0 || (size_t)length >= cap ? -LINUX_ENAMETOOLONG : 0;
+}
+
+// The guest's mount table: its root directory, the kernel's file systems, and the lower layers
+// below / and /dev.
+static void mount_file_systems(void) {
+    KernelFiles *files = &worker.kernel_files;
+    kernel_files_init(files, &worker.files, GUEST_X86_64, &block_hooks);
+    const char *root = getenv("ELFRUN_ROOT");
+    if (!root || !*root) root = "/";
+    if (dir_fs_init(&worker.root, root, &block_hooks) ||
+        !kernel_files_mount(files, "/", &dir_fs_ops, &worker.root, dir_fs_root(&worker.root), 0))
+        fail("cannot open the root directory (ELFRUN_ROOT)");
+    kernel_vfs_init(&worker.vfs, GUEST_X86_64, KERNEL_VFS_MOUNT_PROC | KERNEL_VFS_MOUNT_DEV | KERNEL_VFS_MOUNT_SYS,
+                    memory(), &worker.files, random_bytes, process_id, parent_process_id);
+    worker.vfs.proc.describe_host_fd = describe_host_file;
+    if (kernel_vfs_mount(&worker.vfs, files)) fail("cannot mount the kernel's file systems");
+    if (dir_fs_init(&worker.devices, "/dev", &block_hooks)) fail("cannot open the host's /dev");
+    worker.host_devices = (KernelMount){
+        .prefix = "/dev", .ops = &dir_fs_ops, .fs = &worker.devices, .root = dir_fs_root(&worker.devices)};
+    for (unsigned i = 0; i < files->mount_count; ++i) {
+        KernelMount *mount = &files->mounts[i];
+        if (!strcmp(mount->prefix, "/")) mount->fallback = &worker.vfs.etc;
+        else if (!strcmp(mount->prefix, worker.host_devices.prefix)) mount->fallback = &worker.host_devices;
+    }
+    // core/ applies the guest's umask to what the guest creates.
+    umask(0);
+    char directory[KERNEL_PATH_MAX];
+    if (!worker.root.confined && getcwd(directory, sizeof(directory))) kernel_files_chdir(files, directory);
+}
+
+static void load_file(const char *path, unsigned char **data, size_t *size) {
+    int error = kernel_files_load(&worker.kernel_files, path, data, size);
+    if (error) {
+        fprintf(stderr, "elfrun-linux: cannot read %s: %s\n", path, strerror(-error));
+        _exit(EXIT_WORKER_FAILURE);
+    }
+}
+
+// An image loaded with `bias`, as the engines see it: its code and its entry points, for engines
+// that translate ahead of time.
+static GuestCodeImage code_image(const unsigned char *data, size_t size, const ElfImage *image, uint64_t bias) {
+    size_t count = 0;
+    uint64_t *entries = elf_function_addresses(data, size, bias, &count);
+    uint64_t *grown = realloc(entries, (count + 1) * sizeof(*entries));
+    if (!grown) fail("out of memory");
+    grown[count] = image->entry.value;
+    return (GuestCodeImage){
+        .start = (image->regions[0].start.value + bias) & ~(memory()->page_size - 1),
+        .end = program_end(image, bias),
+        .entries = grown,
+        .entry_count = count + 1,
+    };
 }
 
 // The lowest address any mapping of this process starts at. The worker (a PIE), its heap,
@@ -500,9 +442,19 @@ int main(int argc, char **argv) {
     linux_memory_init(&worker.space, GUEST_BASE, guest_limit);
     if ((size_t)sysconf(_SC_PAGESIZE) != memory()->page_size) fail("the host page size is not 4 KiB");
 
+    // Setting up the process takes the process lock, as system calls do: opening files can drop it.
+    pthread_mutex_lock(&worker.lock);
+    guest_fd_table_init(&worker.files);
+    mount_file_systems();
+    install_standard_streams();
+    char program_path[KERNEL_PATH_MAX];
+    if (kernel_path_normalize(worker.kernel_files.cwd.path, argv[1], program_path, sizeof(program_path), NULL))
+        fail("the program path is too long");
+    kernel_vfs_set_process_info(&worker.vfs, program_path, (size_t)argc - 1, argv + 1);
+
     size_t size = 0;
-    unsigned char *data = read_file(argv[1], &size);
-    if (!data) fail("cannot read the guest program");
+    unsigned char *data = NULL;
+    load_file(argv[1], &data, &size);
     LinuxEngineConfig config = {
         .handler = handle_syscall,
         .memory = memory(),
@@ -514,31 +466,37 @@ int main(int argc, char **argv) {
     ElfImage image = {0};
     error = elf_plan_executable(data, size, GUEST_X86_64, &image);
     if (error) fail(error);
-    if (image.interpreter) fail("dynamically linked programs need a root filesystem, which is not implemented yet");
     // The layout Linux uses: the stack at the top, a position-independent program two thirds of
-    // the way up with the heap (brk) growing above it, other mappings top-down below the stack.
+    // the way up with the heap (brk) growing above it, other mappings, the interpreter among them,
+    // top-down below the stack.
     int64_t stack = linux_memory_map_stack(&worker.space, STACK_BYTES);
     if (stack < 0) fail("cannot map the guest stack");
     uint64_t window = worker.space.high - worker.space.low;
     uint64_t program_base = (worker.space.low + window / 3 * 2) & ~(memory()->page_size - 1);
     int64_t bias = load_elf(data, &image, program_base);
     if (bias < 0) fail("cannot map the guest program");
-    // The program's code and its entry points, for engines that translate ahead of time.
-    size_t function_count = 0;
-    uint64_t *entries = elf_function_addresses(data, size, (uint64_t)bias, &function_count);
-    uint64_t *grown = realloc(entries, (function_count + 1) * sizeof(*entries));
-    if (!grown) fail("out of memory");
-    grown[function_count] = image.entry.value;
-    const GuestCodeImage program = {
-        .start = (image.regions[0].start.value + (uint64_t)bias) & ~(memory()->page_size - 1),
-        .end = program_end(&image, (uint64_t)bias),
-        .entries = grown,
-        .entry_count = function_count + 1,
-    };
-    config.images = &program;
+    GuestCodeImage images[2] = {code_image(data, size, &image, (uint64_t)bias)};
     config.image_count = 1;
     free(data);
     worker.space.brk_start = worker.space.brk = program_end(&image, (uint64_t)bias);
+
+    // A dynamically linked program starts in its interpreter, which loads the rest.
+    uint64_t entry = image.entry.value;
+    GuestAddress interpreter_base = {0};
+    if (image.interpreter) {
+        load_file(image.interpreter, &data, &size);
+        ElfImage interpreter = {0};
+        if ((error = elf_plan_library(data, size, GUEST_X86_64, &interpreter))) fail(error);
+        int64_t interpreter_bias = load_elf(data, &interpreter, 0);
+        if (interpreter_bias < 0) fail("cannot map the program's interpreter");
+        images[config.image_count] = code_image(data, size, &interpreter, (uint64_t)interpreter_bias);
+        interpreter_base.value = images[config.image_count++].start;
+        entry = interpreter.entry.value;
+        free(data);
+        elf_plan_destroy(&interpreter);
+    }
+    config.images = images;
+
     GuestAddress vdso = install_vdso();
     unsigned char random[16];
     if (getrandom(random, sizeof(random), 0) != sizeof(random)) fail("cannot generate AT_RANDOM bytes");
@@ -546,14 +504,14 @@ int main(int argc, char **argv) {
     while (environ[envc]) ++envc;
     GuestAddress sp;
     if (guest_initial_stack(&image, memory()->stack, (unsigned char *)(uintptr_t)stack, memory()->page_size,
-                            (GuestAddress){0}, vdso, getauxval(AT_HWCAP), random, argv[1],
+                            interpreter_base, vdso, getauxval(AT_HWCAP), random, argv[1],
                             (size_t)argc - 1, argv + 1, envc, environ, &sp))
         fail("guest arguments exceed the stack");
-    install_standard_streams();
+    pthread_mutex_unlock(&worker.lock);
 
     LinuxGuestThread *thread = &worker.main_thread;
     thread->tid = (uint32_t)gettid();
     const LinuxEngine *engine = select_engine(&config, thread);
-    engine->enter(thread, image.entry.value, sp.value);
+    engine->enter(thread, entry, sp.value);
     abort(); // enter does not return
 }

@@ -1,6 +1,7 @@
 // Guest program for tests/linux/run.sh: exercises the system calls the Linux worker answers and,
 // for the engines that translate, code the guest writes at run time. Built as a static musl
-// x86-64 executable, both ET_EXEC and static PIE.
+// x86-64 executable, both ET_EXEC and static PIE, and as a dynamically linked host program. The
+// file system checks work in a new directory below /tmp, which the guest's root must have.
 //
 //   smoke            run every check, print "ok NAME" or "FAIL NAME: ...", exit 0 if all pass
 //   smoke exit N     exit with status N
@@ -9,6 +10,7 @@
 //                    RDRAND) and print what they return, for tests/linux/run.sh to compare
 
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -20,6 +22,7 @@
 #include <sys/mman.h>
 #include <sys/random.h>
 #include <sys/stat.h>
+#include <sys/statfs.h>
 #include <sys/syscall.h>
 #include <sys/utsname.h>
 #include <time.h>
@@ -166,6 +169,79 @@ static void check_files(void) {
     report("write-stderr", write(2, "smoke stderr\n", 13) == 13, "write to standard error");
 }
 
+static int count_entries(const char *path) {
+    DIR *directory = opendir(path);
+    if (!directory) return -1;
+    int count = 0;
+    while (readdir(directory)) ++count;
+    closedir(directory);
+    return count;
+}
+
+// The root file system: paths, directories, links, metadata and the kernel's own file systems.
+static void check_filesystem(void) {
+    char base[] = "/tmp/smoke.XXXXXX", cwd[4096], fd_path[64];
+    report("mkdtemp", mkdtemp(base) != NULL, "mkdtemp below /tmp");
+    report("chdir", chdir(base) == 0 && getcwd(cwd, sizeof(cwd)) && !strcmp(cwd, base), "getcwd after chdir");
+
+    int fd = open("file", O_RDWR | O_CREAT | O_EXCL, 0640);
+    report("create", fd >= 0 && write(fd, "hello world", 11) == 11, "create and write");
+    char buffer[32] = {0};
+    report("pread", pread(fd, buffer, 5, 6) == 5 && !memcmp(buffer, "world", 5), "pread");
+    report("pwrite", pwrite(fd, "W", 1, 6) == 1 && lseek(fd, 0, SEEK_SET) == 0 &&
+                     read(fd, buffer, 11) == 11 && !memcmp(buffer, "hello World", 11), "pwrite");
+    struct stat status;
+    report("ftruncate", ftruncate(fd, 5) == 0 && fstat(fd, &status) == 0 && status.st_size == 5, "ftruncate");
+    report("create-mode", (status.st_mode & 0777) == 0640 && S_ISREG(status.st_mode), "mode of a new file");
+    report("fchmod", fchmod(fd, 0600) == 0 && stat("file", &status) == 0 && (status.st_mode & 0777) == 0600,
+           "fchmod");
+    snprintf(fd_path, sizeof(fd_path), "/proc/self/fd/%d", fd);
+    char target[4096] = {0}, expected[4096];
+    snprintf(expected, sizeof(expected), "%s/file", base);
+    report("proc-fd", readlink(fd_path, target, sizeof(target) - 1) > 0 && !strcmp(target, expected), target);
+    errno = 0;
+    report("create-exclusive", open("file", O_RDWR | O_CREAT | O_EXCL, 0600) == -1 && errno == EEXIST,
+           "expected EEXIST");
+
+    report("mkdir", mkdir("dir", 0755) == 0 && stat("dir", &status) == 0 && S_ISDIR(status.st_mode), "mkdir");
+    report("symlink", symlink("../file", "dir/link") == 0 && readlink("dir/link", target, sizeof(target)) == 7 &&
+                      !memcmp(target, "../file", 7), "symlink and readlink");
+    report("follow", stat("dir/link", &status) == 0 && S_ISREG(status.st_mode) && status.st_size == 5 &&
+                     lstat("dir/link", &status) == 0 && S_ISLNK(status.st_mode), "stat follows, lstat does not");
+    int directory = open("dir", O_RDONLY | O_DIRECTORY);
+    int inside = directory >= 0 ? openat(directory, "link", O_RDONLY) : -1;
+    report("openat", inside >= 0 && read(inside, buffer, 5) == 5 && !memcmp(buffer, "hello", 5), "openat(dirfd)");
+    if (inside >= 0) close(inside);
+    report("fchdir", directory >= 0 && fchdir(directory) == 0 && getcwd(cwd, sizeof(cwd)) &&
+                     !strcmp(cwd + strlen(base), "/dir") && chdir("..") == 0, "fchdir");
+    if (directory >= 0) close(directory);
+    report("link", link("file", "hard") == 0 && stat("hard", &status) == 0 && status.st_nlink == 2, "link");
+    report("rename", rename("hard", "dir/moved") == 0 && access("dir/moved", F_OK) == 0 &&
+                     access("hard", F_OK) == -1 && errno == ENOENT, "rename");
+    report("readdir", count_entries(".") == 4 && count_entries("dir") == 4, "entries of the directories");
+    struct timespec times[2] = {{1000000000, 0}, {1234567890, 500}};
+    report("utimensat", utimensat(AT_FDCWD, "file", times, 0) == 0 && stat("file", &status) == 0 &&
+                        status.st_mtim.tv_sec == 1234567890 && status.st_mtim.tv_nsec == 500, "times");
+    report("access", access("file", R_OK | W_OK) == 0 && access(".", X_OK) == 0, "access");
+    errno = 0;
+    report("rmdir-nonempty", rmdir("dir") == -1 && (errno == ENOTEMPTY || errno == EEXIST), "expected ENOTEMPTY");
+    errno = 0;
+    report("unlink-directory", unlink("dir") == -1 && errno == EISDIR, "expected EISDIR");
+    errno = 0;
+    report("trailing-slash", open("file/", O_RDONLY) == -1 && errno == ENOTDIR, "expected ENOTDIR");
+    report("cleanup", unlink("dir/link") == 0 && unlink("dir/moved") == 0 && rmdir("dir") == 0 &&
+                      unlink("file") == 0 && chdir("/") == 0 && rmdir(base) == 0, "removing the files");
+    if (fd >= 0) close(fd);
+
+    struct statfs proc;
+    report("proc-exe", readlink("/proc/self/exe", target, sizeof(target)) > 0 && target[0] == '/', "/proc/self/exe");
+    report("proc-statfs", statfs("/proc", &proc) == 0 && proc.f_type == 0x9fa0, "statfs of /proc");
+    int null = open("/dev/null", O_WRONLY);
+    report("dev-null", null >= 0 && write(null, "x", 1) == 1, "/dev/null");
+    if (null >= 0) close(null);
+    report("dotdot-root", chdir("/../..") == 0 && getcwd(cwd, sizeof(cwd)) && !strcmp(cwd, "/"), ".. above /");
+}
+
 static void check_time(void) {
     struct timespec start, end, rest = {0, 10 * 1000 * 1000};
     report("clock-gettime", clock_gettime(CLOCK_MONOTONIC, &start) == 0, "vDSO clock_gettime");
@@ -225,6 +301,7 @@ int main(int argc, char **argv) {
     check_memory();
     check_code();
     check_files();
+    check_filesystem();
     check_time();
     check_process();
     printf("%s\n", failures ? "FAILED" : "PASSED");

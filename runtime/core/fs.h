@@ -80,8 +80,9 @@ typedef struct KernelMount {
     void *fs;
     KernelFsNode root;
     unsigned flags;
-    // Asked by open and stat when this mount answers ENOENT: a read-only lower layer, for example
-    // default /etc files under a root file system that lacks them.
+    // Asked by open and stat when this mount answers ENOENT for a path at or below the fallback's
+    // own prefix: a read-only lower layer, such as default /etc files under a root file system
+    // that lacks them, or the host's devices under the kernel's /dev. Not in the mount table.
     const struct KernelMount *fallback;
 } KernelMount;
 
@@ -129,6 +130,11 @@ enum { KERNEL_PATH_EMPTY_OK = 1 }; // AT_EMPTY_PATH: "" names dirfd itself
 const KernelMount *kernel_files_find_mount(const KernelFiles *files, const char *path, const char **rest);
 // The absolute guest path of the directory open as `fd`.
 int kernel_files_directory_path(KernelFiles *files, int fd, char *out, size_t cap);
+// Makes directory `node` of `mount` the working directory, recording its path as the file system
+// describes it; takes `node` in every case when `owned`. Returns 0 or a negative errno.
+int kernel_files_set_cwd(KernelFiles *files, const KernelMount *mount, KernelFsNode node, int owned);
+// Makes the directory open as `fd` the working directory.
+int kernel_files_fchdir(KernelFiles *files, int fd);
 // Gives what open produced the lowest free descriptor (O_CLOEXEC from kflags), taking it over
 // in every case. Returns the descriptor or a negative errno.
 int kernel_files_install(GuestFdTable *table, KernelOpened *opened, uint64_t kflags);

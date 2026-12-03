@@ -1,0 +1,526 @@
+// A directory of a POSIX host as a guest file system (dir_fs.h).
+
+#include "dir_fs.h"
+#include "host_file.h"
+#include "../../core/errno_map.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <unistd.h>
+#ifdef __linux__
+#include <sys/syscall.h>
+#endif
+
+// How a walk opens the directories it passes through: without needing read permission where the
+// host can.
+#ifdef O_PATH
+#define DIRECTORY_FLAGS (O_PATH | O_DIRECTORY | O_CLOEXEC)
+#else
+#define DIRECTORY_FLAGS (O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+#endif
+
+enum { MAX_LINKS = 40 }; // Linux's MAXSYMLINKS
+
+static int failure(void) { return -linux_errno_from_posix(errno); }
+
+static void block_begin(const DirFs *fs) {
+    if (fs->block && fs->block->unlock_before_sleep) fs->block->unlock_before_sleep(fs->block->ctx);
+}
+
+static void block_end(const DirFs *fs) {
+    if (fs->block && fs->block->lock_after_sleep) fs->block->lock_after_sleep(fs->block->ctx);
+}
+
+// ---- Walking a path inside the root ------------------------------------------------------------
+
+// The directories a walk went through, as a stack of descriptors: ".." pops one instead of asking
+// the host, so a path cannot climb above the root. fds[0] is where the walk started; above a
+// start below the root, ".." climbs with the host's ".." until it reaches the root, once the start
+// is known to still be below it (below_root).
+typedef struct {
+    int fds[KERNEL_PATH_MAX / 2];
+    size_t depth;      // fds[0..depth] are the walk's directories
+    int bottom_owned;  // fds[0] was opened by climbing, and is closed with the walk
+    int bottom_is_root;
+    // Where the walk ended: `name` relative to fds[depth], "." for that directory itself. The
+    // host call must not follow `name` when `nofollow` is set.
+    const char *name;
+    int nofollow;
+    char component[NAME_MAX + 1];
+} Walk;
+
+static int walk_top(const Walk *walk) { return walk->fds[walk->depth]; }
+
+static void walk_reset(const DirFs *fs, Walk *walk) {
+    while (walk->depth) close(walk->fds[walk->depth--]);
+    if (walk->bottom_owned) close(walk->fds[0]);
+    walk->fds[0] = fs->root;
+    walk->bottom_owned = 0;
+    walk->bottom_is_root = 1;
+}
+
+static void walk_close(Walk *walk) {
+    while (walk->depth) close(walk->fds[walk->depth--]);
+    if (walk->bottom_owned) close(walk->fds[0]);
+    walk->bottom_owned = 0;
+}
+
+static int same_file(const struct stat *status, dev_t dev, ino_t ino) {
+    return status->st_dev == dev && status->st_ino == ino;
+}
+
+// Whether host directory `dir` is still below the root: a guest directory node can be moved out of
+// it on the host, and climbing from there must not reach the host's files. Returns 0 when it is
+// below, -LINUX_ENOENT when it no longer is in this file system.
+static int below_root(const DirFs *fs, int dir) {
+    int here = dup(dir);
+    if (here < 0) return failure();
+    int error = -LINUX_ENOENT;
+    for (;;) {
+        struct stat status, above;
+        if (fstat(here, &status)) {
+            error = failure();
+            break;
+        }
+        if (same_file(&status, fs->root_dev, fs->root_ino)) {
+            error = 0;
+            break;
+        }
+        int parent = openat(here, "..", DIRECTORY_FLAGS);
+        if (parent < 0) {
+            error = failure();
+            break;
+        }
+        close(here);
+        here = parent;
+        if (fstat(here, &above)) {
+            error = failure();
+            break;
+        }
+        if (same_file(&above, status.st_dev, status.st_ino)) break; // the host's root
+    }
+    close(here);
+    return error;
+}
+
+static int walk_up(const DirFs *fs, Walk *walk) {
+    if (walk->depth) {
+        close(walk->fds[walk->depth--]);
+        return 0;
+    }
+    if (walk->bottom_is_root) return 0;
+    if (!walk->bottom_owned) {
+        // Climbing above where the walk started: only once it is known to be below the root.
+        int error = below_root(fs, walk->fds[0]);
+        if (error) return error;
+    }
+    struct stat here, above;
+    if (fstat(walk->fds[0], &here)) return failure();
+    if (same_file(&here, fs->root_dev, fs->root_ino)) {
+        walk_reset(fs, walk);
+        return 0;
+    }
+    int parent = openat(walk->fds[0], "..", DIRECTORY_FLAGS);
+    if (parent < 0) return failure();
+    if (fstat(parent, &above)) {
+        int error = failure();
+        close(parent);
+        return error;
+    }
+    if (same_file(&above, here.st_dev, here.st_ino)) {
+        // The host's root, never passing this one: the start left it while the walk climbed.
+        close(parent);
+        return -LINUX_ENOENT;
+    }
+    if (walk->bottom_owned) close(walk->fds[0]);
+    walk->fds[0] = parent;
+    walk->bottom_owned = 1;
+    if (same_file(&above, fs->root_dev, fs->root_ino)) walk_reset(fs, walk);
+    return 0;
+}
+
+// Replaces what is left of the path, `rest`, by `target` followed by `rest`.
+static int walk_expand(const DirFs *fs, Walk *walk, const char *target, size_t size, char *pending,
+                       const char **cursor) {
+    char joined[KERNEL_PATH_MAX];
+    size_t rest = strlen(*cursor);
+    if (size + rest + 1 > sizeof(joined)) return -LINUX_ENAMETOOLONG;
+    memcpy(joined, target, size);
+    memcpy(joined + size, *cursor, rest + 1);
+    memcpy(pending, joined, size + rest + 1);
+    *cursor = pending;
+    if (target[0] == '/') walk_reset(fs, walk);
+    return 0;
+}
+
+// Walks `path` from `dir`. With `follow`, a symbolic link in the last component is followed too.
+// Release the walk with walk_close whatever this returns.
+static int walk_path(const DirFs *fs, KernelFsNode dir, const char *path, int follow, Walk *walk) {
+    walk->fds[0] = (int)dir.handle;
+    walk->depth = 0;
+    walk->bottom_owned = 0;
+    walk->bottom_is_root = walk->fds[0] == fs->root;
+    walk->nofollow = 0;
+    if (!fs->confined) {
+        // The host's own root: the host resolves the path as Linux would.
+        walk->name = *path ? path : ".";
+        walk->nofollow = !follow;
+        return 0;
+    }
+
+    char pending[KERNEL_PATH_MAX];
+    if (strlen(path) >= sizeof(pending)) return -LINUX_ENAMETOOLONG;
+    strcpy(pending, path);
+    const char *cursor = pending;
+    unsigned links = 0;
+    for (;;) {
+        while (*cursor == '/') ++cursor;
+        if (!*cursor) {
+            walk->name = ".";
+            return 0;
+        }
+        size_t count = strcspn(cursor, "/");
+        if (count >= sizeof(walk->component)) return -LINUX_ENAMETOOLONG;
+        memcpy(walk->component, cursor, count);
+        walk->component[count] = 0;
+        cursor += count;
+        int final = !cursor[strspn(cursor, "/")];
+        if (!strcmp(walk->component, ".")) continue;
+        if (!strcmp(walk->component, "..")) {
+            int error = walk_up(fs, walk);
+            if (error) return error;
+            continue;
+        }
+        walk->name = walk->component;
+        walk->nofollow = 1;
+        if (final && !follow) return 0;
+
+        int parent = walk_top(walk);
+        int error = 0;
+        if (!final) {
+            int fd = openat(parent, walk->component, DIRECTORY_FLAGS | O_NOFOLLOW);
+            if (fd >= 0) {
+                if (walk->depth + 1 == sizeof(walk->fds) / sizeof(walk->fds[0])) {
+                    close(fd);
+                    return -LINUX_ENAMETOOLONG;
+                }
+                walk->fds[++walk->depth] = fd;
+                continue;
+            }
+            // A symbolic link fails as not a directory (or a loop, by host).
+            if (errno != ENOTDIR && errno != ELOOP && errno != EMLINK) return failure();
+            error = failure();
+        }
+        char target[KERNEL_PATH_MAX];
+        ssize_t size = readlinkat(parent, walk->component, target, sizeof(target));
+        if (size < 0) {
+            // Not a link: the last component is what the walk ends at, missing or not.
+            if (final && (errno == EINVAL || errno == ENOENT)) return 0;
+            return error ? error : failure();
+        }
+        if ((size_t)size == sizeof(target)) return -LINUX_ENAMETOOLONG;
+        if (!size) return -LINUX_ENOENT;
+        if (++links > MAX_LINKS) return -LINUX_ELOOP;
+        if ((error = walk_expand(fs, walk, target, (size_t)size, pending, &cursor))) return error;
+    }
+}
+
+// ---- File system operations -----------------------------------------------------------------
+
+static int fs_open(void *opaque, KernelFsNode dir, const char *path, uint64_t kflags, uint32_t mode,
+                   KernelOpened *out) {
+    DirFs *fs = opaque;
+    *out = (KernelOpened){0};
+    int flags = host_open_flags(kflags);
+    if (flags < 0) return -LINUX_EOPNOTSUPP;
+    int exclusive = (kflags & (KOPEN_CREAT | KOPEN_EXCL)) == (KOPEN_CREAT | KOPEN_EXCL);
+    Walk walk;
+    int error = walk_path(fs, dir, path, !(kflags & KOPEN_NOFOLLOW) && !exclusive, &walk);
+    if (!error) {
+        if (walk.nofollow) flags |= O_NOFOLLOW;
+        // Opening a FIFO waits for the other end.
+        block_begin(fs);
+        int fd = openat(walk_top(&walk), walk.name, flags, (mode_t)(mode & 07777));
+        error = fd < 0 ? failure() : 0;
+        block_end(fs);
+        if (!error) error = host_file_open(fd, fs, fs->block, &out->resource);
+    }
+    walk_close(&walk);
+    return error;
+}
+
+static int fs_stat(void *opaque, KernelFsNode dir, const char *path, int nofollow, KernelStat *out) {
+    DirFs *fs = opaque;
+    Walk walk;
+    int error = walk_path(fs, dir, path, !nofollow, &walk);
+    struct stat status;
+    if (!error && fstatat(walk_top(&walk), walk.name, &status, walk.nofollow ? AT_SYMLINK_NOFOLLOW : 0))
+        error = failure();
+    if (!error) host_stat_to_kernel(&status, out);
+    walk_close(&walk);
+    return error;
+}
+
+static int fs_statfs(void *opaque, KernelFsNode dir, const char *path, KernelStatfs *out) {
+    DirFs *fs = opaque;
+    Walk walk;
+    int error = walk_path(fs, dir, path, 1, &walk);
+    if (!error) {
+        int fd = openat(walk_top(&walk), walk.name, host_open_flags(KOPEN_PATH | KOPEN_NONBLOCK) |
+                                                        (walk.nofollow ? O_NOFOLLOW : 0));
+        struct statvfs status;
+        if (fd < 0) error = failure();
+        else if (fstatvfs(fd, &status)) error = failure();
+        else host_statfs_to_kernel(&status, out);
+        if (fd >= 0) close(fd);
+    }
+    walk_close(&walk);
+    return error;
+}
+
+static int64_t fs_readlink(void *opaque, KernelFsNode dir, const char *path, char *out, size_t cap) {
+    DirFs *fs = opaque;
+    Walk walk;
+    int64_t result = walk_path(fs, dir, path, 0, &walk);
+    if (!result) {
+        ssize_t size = readlinkat(walk_top(&walk), walk.name, out, cap);
+        result = size < 0 ? failure() : size;
+    }
+    walk_close(&walk);
+    return result;
+}
+
+static int fs_mkdir(void *opaque, KernelFsNode dir, const char *path, uint32_t mode) {
+    DirFs *fs = opaque;
+    Walk walk;
+    int error = walk_path(fs, dir, path, 0, &walk);
+    if (!error && mkdirat(walk_top(&walk), walk.name, (mode_t)(mode & 07777))) error = failure();
+    walk_close(&walk);
+    return error;
+}
+
+static int fs_mknod(void *opaque, KernelFsNode dir, const char *path, uint32_t mode, uint64_t device) {
+    (void)device;
+    DirFs *fs = opaque;
+    if (!S_ISFIFO(mode) && !S_ISSOCK(mode)) return -LINUX_EPERM;
+    Walk walk;
+    int error = walk_path(fs, dir, path, 0, &walk);
+#ifdef __linux__
+    if (!error && mknodat(walk_top(&walk), walk.name, (mode_t)mode, 0)) error = failure();
+#else
+    if (!error && !S_ISFIFO(mode)) error = -LINUX_EPERM;
+    if (!error && mkfifoat(walk_top(&walk), walk.name, (mode_t)(mode & 07777))) error = failure();
+#endif
+    walk_close(&walk);
+    return error;
+}
+
+static int fs_unlink(void *opaque, KernelFsNode dir, const char *path, int remove_directory) {
+    DirFs *fs = opaque;
+    Walk walk;
+    int error = walk_path(fs, dir, path, 0, &walk);
+    if (!error && unlinkat(walk_top(&walk), walk.name, remove_directory ? AT_REMOVEDIR : 0)) {
+        error = failure();
+#ifdef __APPLE__
+        // Darwin refuses to unlink a directory with EPERM; Linux says EISDIR, which callers use
+        // to retry with AT_REMOVEDIR.
+        struct stat status;
+        if (error == -LINUX_EPERM && !remove_directory &&
+            !fstatat(walk_top(&walk), walk.name, &status, AT_SYMLINK_NOFOLLOW) && S_ISDIR(status.st_mode))
+            error = -LINUX_EISDIR;
+#endif
+    }
+    walk_close(&walk);
+    return error;
+}
+
+static int rename_entries(int from, const char *from_name, int to, const char *to_name, unsigned flags) {
+    if (!flags) return renameat(from, from_name, to, to_name);
+#if defined(__linux__) && defined(SYS_renameat2)
+    // Linux's flags are KERNEL_RENAME_*.
+    return (int)syscall(SYS_renameat2, from, from_name, to, to_name, flags);
+#elif defined(__APPLE__)
+    unsigned host = (flags & KERNEL_RENAME_NOREPLACE ? RENAME_EXCL : 0) | (flags & KERNEL_RENAME_EXCHANGE ? RENAME_SWAP : 0);
+    return renameatx_np(from, from_name, to, to_name, host);
+#else
+    (void)from, (void)from_name, (void)to, (void)to_name;
+    errno = EINVAL;
+    return -1;
+#endif
+}
+
+static int fs_rename(void *opaque, KernelFsNode from, const char *from_path, KernelFsNode to, const char *to_path,
+                     unsigned flags) {
+    DirFs *fs = opaque;
+    Walk source, target;
+    int error = walk_path(fs, from, from_path, 0, &source);
+    int target_error = walk_path(fs, to, to_path, 0, &target);
+    if (!error) error = target_error;
+    if (!error && rename_entries(walk_top(&source), source.name, walk_top(&target), target.name, flags))
+        error = failure();
+    walk_close(&target);
+    walk_close(&source);
+    return error;
+}
+
+static int fs_link(void *opaque, KernelFsNode from, const char *from_path, KernelFsNode to, const char *to_path,
+                   int follow) {
+    DirFs *fs = opaque;
+    Walk source, target;
+    int error = walk_path(fs, from, from_path, follow, &source);
+    int target_error = walk_path(fs, to, to_path, 0, &target);
+    if (!error) error = target_error;
+    if (!error && linkat(walk_top(&source), source.name, walk_top(&target), target.name,
+                         source.nofollow ? 0 : AT_SYMLINK_FOLLOW))
+        error = failure();
+    walk_close(&target);
+    walk_close(&source);
+    return error;
+}
+
+static int fs_symlink(void *opaque, const char *target, KernelFsNode dir, const char *path) {
+    DirFs *fs = opaque;
+    Walk walk;
+    int error = walk_path(fs, dir, path, 0, &walk);
+    if (!error && symlinkat(target, walk_top(&walk), walk.name)) error = failure();
+    walk_close(&walk);
+    return error;
+}
+
+static int fs_chmod(void *opaque, KernelFsNode dir, const char *path, uint32_t mode, int nofollow) {
+    DirFs *fs = opaque;
+    Walk walk;
+    int error = walk_path(fs, dir, path, !nofollow, &walk);
+    struct stat status;
+    // Linux cannot change a symbolic link's mode; hosts that can would follow it with flags 0.
+    if (!error && walk.nofollow && !fstatat(walk_top(&walk), walk.name, &status, AT_SYMLINK_NOFOLLOW) &&
+        S_ISLNK(status.st_mode))
+        error = -LINUX_EOPNOTSUPP;
+    if (!error && fchmodat(walk_top(&walk), walk.name, (mode_t)(mode & 07777), 0)) error = failure();
+    walk_close(&walk);
+    return error;
+}
+
+static int fs_utimens(void *opaque, KernelFsNode dir, const char *path, const KernelTimespec times[2],
+                      int nofollow) {
+    DirFs *fs = opaque;
+    struct timespec host[2];
+    host_times_from_kernel(times, host);
+    Walk walk;
+    int error = walk_path(fs, dir, path, !nofollow, &walk);
+    if (!error && utimensat(walk_top(&walk), walk.name, host, walk.nofollow ? AT_SYMLINK_NOFOLLOW : 0))
+        error = failure();
+    walk_close(&walk);
+    return error;
+}
+
+// The host path of an open descriptor.
+static int host_path_of(int fd, char *out, size_t cap) {
+#if defined(__linux__)
+    char link[32];
+    snprintf(link, sizeof(link), "/proc/self/fd/%d", fd);
+    ssize_t size = readlink(link, out, cap);
+    if (size < 0) return failure();
+    if ((size_t)size == cap) return -LINUX_ENAMETOOLONG;
+    out[size] = 0;
+    return out[0] == '/' ? 0 : -LINUX_ENOENT;
+#elif defined(__APPLE__)
+    char path[PATH_MAX];
+    if (fcntl(fd, F_GETPATH, path)) return failure();
+    if (strlen(path) >= cap) return -LINUX_ENAMETOOLONG;
+    strcpy(out, path);
+    return 0;
+#else
+    (void)fd, (void)out, (void)cap;
+    return -LINUX_ENOENT;
+#endif
+}
+
+static int describe_fd(const DirFs *fs, int fd, char *out, size_t cap) {
+    char path[KERNEL_PATH_MAX];
+    int error = host_path_of(fd, path, sizeof(path));
+    if (error) return error;
+    const char *inside = kernel_path_below(path, fs->host_path);
+    if (!inside) return -LINUX_ENOENT; // moved out of the root
+    if (strlen(inside) + 2 > cap) return -LINUX_ENAMETOOLONG;
+    out[0] = '/';
+    strcpy(out + 1, inside);
+    return 0;
+}
+
+static int fs_describe(void *opaque, KernelFsNode node, char *out, size_t cap) {
+    return describe_fd(opaque, (int)node.handle, out, cap);
+}
+
+static int fs_node_of(void *opaque, const GuestFdResource *file, KernelFsNode *out) {
+    if (host_file_owner(file) != opaque) return -LINUX_ENOTDIR;
+    int fd = host_file_fd(file);
+    struct stat status;
+    if (fstat(fd, &status)) return failure();
+    if (!S_ISDIR(status.st_mode)) return -LINUX_ENOTDIR;
+    int copy = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+    if (copy < 0) return failure();
+    *out = (KernelFsNode){.handle = (uintptr_t)copy};
+    return 0;
+}
+
+static void fs_node_release(void *opaque, KernelFsNode node) {
+    if ((int)node.handle != ((DirFs *)opaque)->root) close((int)node.handle);
+}
+
+const KernelFsOps dir_fs_ops = {
+    .open = fs_open,
+    .stat = fs_stat,
+    .statfs = fs_statfs,
+    .readlink = fs_readlink,
+    .mkdir = fs_mkdir,
+    .mknod = fs_mknod,
+    .unlink = fs_unlink,
+    .rename = fs_rename,
+    .link = fs_link,
+    .symlink = fs_symlink,
+    .chmod = fs_chmod,
+    .utimens = fs_utimens,
+    .describe = fs_describe,
+    .node_of = fs_node_of,
+    .node_release = fs_node_release,
+};
+
+int dir_fs_init(DirFs *fs, const char *host_path, const KernelBlockHooks *block) {
+    memset(fs, 0, sizeof(*fs));
+    fs->block = block;
+    char resolved[PATH_MAX];
+    if (!realpath(host_path, resolved)) return failure();
+    if (strlen(resolved) >= sizeof(fs->host_path)) return -LINUX_ENAMETOOLONG;
+    strcpy(fs->host_path, resolved);
+    fs->root = open(resolved, DIRECTORY_FLAGS);
+    if (fs->root < 0) return failure();
+    struct stat status;
+    if (fstat(fs->root, &status)) {
+        int error = failure();
+        close(fs->root);
+        return error;
+    }
+    fs->root_dev = status.st_dev;
+    fs->root_ino = status.st_ino;
+    fs->confined = strcmp(resolved, "/") != 0;
+    return 0;
+}
+
+void dir_fs_destroy(DirFs *fs) {
+    if (fs->root >= 0) close(fs->root);
+    fs->root = -1;
+}
+
+KernelFsNode dir_fs_root(const DirFs *fs) { return (KernelFsNode){.handle = (uintptr_t)fs->root}; }
+
+int dir_fs_describe_file(const DirFs *fs, const GuestFdResource *file, char *out, size_t cap) {
+    if (host_file_owner(file) != fs) return -LINUX_ENOENT;
+    return describe_fd(fs, host_file_fd(file), out, cap);
+}

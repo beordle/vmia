@@ -129,3 +129,18 @@
 | 间接分支的剩余开销 | 内联查表、8 字节压返回地址、每个跳转点的格子之后（05-engine.md，翻译器第 5 版），qsort 是宿主的 1.5 倍，函数指针调用约 2 倍，直接调用加返回约 2 倍。剩下的是每次 `ret` 和间接跳转十几条指令，以及经内存的 `jmp [rsp - 160]` | (1) 返回地址栈：针对多态的 `ret`（被很多地方调用的函数），`call` 时记下（guest 返回地址，影子返回点），`ret` 先比对栈顶；(2) 改写代码的内联缓存（命中时直接 `jmp rel32`）：要处理跨核改写代码的同步和 AOT 补丁表，收益只在单一目标的跳转点，先用真实负载（rootfs 里的 busybox、python）的 perf 数据确认值得再做 |
 | 动态加载的库也做 AOT | `x86_shadow_translate_image` 以镜像为单位，但目前只对启动时的主程序调用；`ld.so` 之后 `mmap` 的库在首次跳入时按影子方式翻译 | 随根文件系统和动态链接（06-hosts.md 6.3）：可执行的文件映射建立时调用 |
 | vDSO 的 AOT | vDSO 在首次调用时翻译 | 低优先级 |
+
+## 文件系统和动态链接待办（根文件系统之后）
+
+| 待办 | 现状 | 处理 |
+| --- | --- | --- |
+| 绝对符号链接经挂载表解析 | `dir_fs` 把绝对目标解析在它自己之内，不经 guest 的挂载表；rootfs 里指向 `/proc/...` 的链接因此找不到 | core 的路径解析遇到符号链接时由 `KernelFsOps` 报告目标，core 从挂载表的根重新解析 |
+| `/proc/self/fd/N` 的描述 | 宿主文件的路径经 worker 的回调（`describe_host_file`）取得 | `KernelFileOps` 加 `describe` 槽位，打开它的文件系统负责 |
+| 打开时阻塞期间的当前目录 | `dir_fs` 的 `open` 阻塞时会释放进程锁，此时另一个线程 `chdir` 可能释放起点目录的描述符 | 起点节点带引用计数，或打开前复制描述符 |
+| `fork`、`execve` | 未实现；`sh` 只能跑内建命令 | 06-hosts.md 6.3 的后续步骤 |
+| 文件锁 | `flock`、`fcntl` 的 `F_SETLK*` 返回成功但不加锁，`F_GETLK` 总是 `F_UNLCK` | 单进程内记账；多进程时交给宿主的 OFD 锁 |
+| `fallocate` | 返回 `EOPNOTSUPP` | 宿主有 `fallocate`/`F_PREALLOCATE` 时转交 |
+| 带 fs 前缀的 EVEX | 翻译器拒绝 | 有实际程序用到再做 |
+| VEX 指令的 fs 改写 | 用的是 `d->rex`，VEX/EVEX 的寄存器扩展位不在那里（此前就有） | 改为从解码出的扩展位取 |
+| macOS 的 rootfs 遍历 | `macos/rootfs.c` 有自己的一套逐级解析 | macOS worker 改用 `dir_fs` 时删除 |
+| macOS 的 ioctl 请求号 | `macos/darwin_guest.c` 仍写数字，core 的名字在 `core/types.h`（`KERNEL_TCGETS` 等） | 同上 |

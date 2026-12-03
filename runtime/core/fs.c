@@ -209,6 +209,26 @@ int kernel_files_directory_path(KernelFiles *files, int fd, char *out, size_t ca
     return error;
 }
 
+int kernel_files_set_cwd(KernelFiles *files, const KernelMount *mount, KernelFsNode node, int owned) {
+    char path[KERNEL_PATH_MAX];
+    int error = absolute_path(mount, node, path, sizeof(path));
+    if (error) {
+        if (owned) release_node(mount, node);
+        return error;
+    }
+    if (files->cwd.node_owned) release_node(files->cwd.mount, files->cwd.node);
+    files->cwd = (KernelCwd){.mount = mount, .node = node, .node_owned = owned};
+    strcpy(files->cwd.path, path);
+    return 0;
+}
+
+int kernel_files_fchdir(KernelFiles *files, int fd) {
+    const KernelMount *mount;
+    KernelFsNode node;
+    int error = directory_of(files, fd, &mount, &node);
+    return error ? error : kernel_files_set_cwd(files, mount, node, 1);
+}
+
 int kernel_files_install(GuestFdTable *table, KernelOpened *opened, uint64_t kflags) {
     unsigned flags = (kflags & KOPEN_CLOEXEC) ? GUEST_FD_CLOEXEC : 0;
     return opened->existing ? guest_fd_add_file(table, opened->existing, flags)

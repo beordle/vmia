@@ -105,12 +105,16 @@ The common ELF builder publishes a versioned RX image through `AT_SYSINFO_EHDR` 
 
 `linux/` runs x86-64 Linux programs on an x86-64 Linux host, with one of two engines (`linux/engine.h`): the shadow engine translates guest code block by block into a code bank as it runs, and the AOT engine translates the program before it starts. Both keep the guest's code and data at the guest's own addresses. It exists for development and verification, so the regression suite and syscall tests can run in any container and in CI. It is not a product: there is no launcher and no sandbox, and the guest's standard streams and pipes are host descriptors.
 
+The guest's root is the host directory `ELFRUN_ROOT` (default `/`), which its paths, `..` and symbolic links cannot leave (`host/posix/dir_fs.c`). `/proc`, `/dev` and `/sys` are the runtime's own file systems, and every file system call goes through `core/sys_file.c`. Dynamically linked programs run through the interpreter their `PT_INTERP` names, read from that root: the host's own glibc programs with the default root, or an unpacked Alpine minirootfs. `fork` and `execve` are not implemented yet, so a shell runs only its builtins.
+
 Guest memory lives below the lowest host mapping, so the worker must be a position-independent executable. There is no engine that runs guest instructions directly on the host CPU: it would see them unfiltered, so it could enforce no instruction policy and stop at no safe point. Translation costs nothing measurable on straight-line code. Indirect jumps, calls through pointers and returns check the block their site last went to, then the engine's table, inline and without switching stacks or saving RFLAGS; they remain 1.5 to 2 times slower than on the host ([measurements](refactor/05-engine.md), [what is left](refactor/90-known-defects.md#引擎待办aot-与指令策略之后)).
 
 ```sh
 sh runtime/linux/build.sh "$build"
-"$build/elfrun-linux" ./static-program arg...
+"$build/elfrun-linux" /bin/ls -la                       # a host program, dynamically linked
+ELFRUN_ROOT=$rootfs "$build/elfrun-linux" /bin/busybox ls / # a program of another root file system
 sh tests/linux/run.sh            # builds the worker and the guest programs (needs zig), runs them under both engines
+ELFRUN_TEST_ROOTFS=$rootfs sh tests/linux/run.sh   # also runs programs of an x86-64 root file system
 ```
 
 The shadow engine is the one the Windows x64 shadow build uses (`engine/shadow/x86_64.c`, with the translator in `arch/x86_64/`); `linux/shadow.c` supplies its host primitives. Translated code finds its per-thread state through the GS base, which points to the guest thread's block (`LinuxGuestThread`, the same shape as the Windows TEB at `X86_THREAD_BLOCK_SELF` and `X86_THREAD_BLOCK_STATE`); the FS base stays the host's, and translated code reads the guest's from its thread state. Write watches on writable guest code are `mprotect` plus `SIGSEGV`; `linux/memory.c` invalidates translations before every guest `mmap(MAP_FIXED)`, `munmap`, `mprotect`, `mremap` and discarding `madvise`. `ELFRUN_ENGINE=shadow|aot` selects the engine; the default is `aot`.

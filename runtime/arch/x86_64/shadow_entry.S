@@ -3,7 +3,7 @@
 .intel_syntax noprefix
 .text
 
-// Macro: save guest GPRs + XMMs into X86ThreadState pointed to by rdx.
+// Macro: save guest GPRs and vector state (XSAVEOPT) into X86ThreadState pointed to by rdx.
 // Assumes:
 //   [rdx + X86_SCRATCH0] holds guest rax
 //   [rdx + X86_SCRATCH1] holds guest rdx
@@ -29,22 +29,13 @@
     mov [rdx + X86_SAVED_R13], r13
     mov [rdx + X86_SAVED_R14], r14
     mov [rdx + X86_SAVED_R15], r15
-    movdqa [rdx + X86_SAVED_XMM +  0 * 16], xmm0
-    movdqa [rdx + X86_SAVED_XMM +  1 * 16], xmm1
-    movdqa [rdx + X86_SAVED_XMM +  2 * 16], xmm2
-    movdqa [rdx + X86_SAVED_XMM +  3 * 16], xmm3
-    movdqa [rdx + X86_SAVED_XMM +  4 * 16], xmm4
-    movdqa [rdx + X86_SAVED_XMM +  5 * 16], xmm5
-    movdqa [rdx + X86_SAVED_XMM +  6 * 16], xmm6
-    movdqa [rdx + X86_SAVED_XMM +  7 * 16], xmm7
-    movdqa [rdx + X86_SAVED_XMM +  8 * 16], xmm8
-    movdqa [rdx + X86_SAVED_XMM +  9 * 16], xmm9
-    movdqa [rdx + X86_SAVED_XMM + 10 * 16], xmm10
-    movdqa [rdx + X86_SAVED_XMM + 11 * 16], xmm11
-    movdqa [rdx + X86_SAVED_XMM + 12 * 16], xmm12
-    movdqa [rdx + X86_SAVED_XMM + 13 * 16], xmm13
-    movdqa [rdx + X86_SAVED_XMM + 14 * 16], xmm14
-    movdqa [rdx + X86_SAVED_XMM + 15 * 16], xmm15
+    mov rcx, rdx
+    lea r8, [rcx + X86_XSAVE_BUFFER + 63]
+    and r8, -64
+    mov eax, [rcx + X86_XSAVE_MASK]
+    mov edx, [rcx + X86_XSAVE_MASK + 4]
+    xsaveopt64 [r8]
+    mov rdx, rcx
 .endm
 
 // Restore all guest state from rbx (X86ThreadState*) and jump to shadow PC in rax.
@@ -53,22 +44,11 @@
 L_x86_restore_and_go:
     mov [rbx + X86_SCRATCH3], rax        // target shadow_pc
     mov rsp, [rbx + X86_DISPATCH_SP]
-    movdqa xmm0,  [rbx + X86_SAVED_XMM +  0 * 16]
-    movdqa xmm1,  [rbx + X86_SAVED_XMM +  1 * 16]
-    movdqa xmm2,  [rbx + X86_SAVED_XMM +  2 * 16]
-    movdqa xmm3,  [rbx + X86_SAVED_XMM +  3 * 16]
-    movdqa xmm4,  [rbx + X86_SAVED_XMM +  4 * 16]
-    movdqa xmm5,  [rbx + X86_SAVED_XMM +  5 * 16]
-    movdqa xmm6,  [rbx + X86_SAVED_XMM +  6 * 16]
-    movdqa xmm7,  [rbx + X86_SAVED_XMM +  7 * 16]
-    movdqa xmm8,  [rbx + X86_SAVED_XMM +  8 * 16]
-    movdqa xmm9,  [rbx + X86_SAVED_XMM +  9 * 16]
-    movdqa xmm10, [rbx + X86_SAVED_XMM + 10 * 16]
-    movdqa xmm11, [rbx + X86_SAVED_XMM + 11 * 16]
-    movdqa xmm12, [rbx + X86_SAVED_XMM + 12 * 16]
-    movdqa xmm13, [rbx + X86_SAVED_XMM + 13 * 16]
-    movdqa xmm14, [rbx + X86_SAVED_XMM + 14 * 16]
-    movdqa xmm15, [rbx + X86_SAVED_XMM + 15 * 16]
+    lea rcx, [rbx + X86_XSAVE_BUFFER + 63]
+    and rcx, -64
+    mov eax, [rbx + X86_XSAVE_MASK]
+    mov edx, [rbx + X86_XSAVE_MASK + 4]
+    xrstor64 [rcx]
     push qword ptr [rbx + X86_SAVED_RFLAGS]
     popfq                                // restore guest RFLAGS while still on host dispatch_sp!
     mov rax, [rbx + X86_SAVED_RAX]
@@ -114,7 +94,7 @@ X86_SYM(x86_64_shadow_enter_asm):
 //   rdx = X86ThreadState *state
 //   [rdx + X86_SCRATCH0] = guest rax
 //   [rdx + X86_SCRATCH1] = guest rdx
-//   All other GPRs + RFLAGS + XMMs are LIVE guest state!
+//   All other GPRs, RFLAGS and vector registers are LIVE guest state!
 .p2align 4
 .globl X86_SYM(x86_64_shadow_dispatch_indirect)
 X86_SYM(x86_64_shadow_dispatch_indirect):
@@ -190,7 +170,7 @@ X86_SYM(x86_64_shadow_trap_trampoline):
 // Entry contract (set up by emitter for `syscall` at guest_rip):
 //   rcx = next_guest_rip (Linux syscall ABI sets RCX = RIP + 2)
 //   r11 = clobbered (Linux syscall ABI sets R11 = RFLAGS)
-//   All other GPRs + RSP + RFLAGS + XMMs are LIVE guest state!
+//   All other GPRs, RSP, RFLAGS and vector registers are LIVE guest state!
 .p2align 4
 .globl X86_SYM(x86_64_shadow_syscall_trampoline)
 X86_SYM(x86_64_shadow_syscall_trampoline):

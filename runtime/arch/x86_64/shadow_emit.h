@@ -45,8 +45,9 @@ typedef struct X86ThreadState {
     uint64_t saved_r14;
     uint64_t saved_r15;
     uint64_t saved_rflags;
-    _Alignas(16) unsigned char saved_xmm[16][16];
+    uint64_t xsave_mask;
     uint64_t saved_rip;
+    unsigned char xsave_buffer[X86_XSAVE_BYTES + 63]; // see x86_xsave_area
 } X86ThreadState;
 
 _Static_assert(offsetof(X86ThreadState, fs_base) == X86_FS_BASE, "X86_FS_BASE");
@@ -56,11 +57,18 @@ _Static_assert(offsetof(X86ThreadState, saved_rax) == X86_SAVED_RAX, "X86_SAVED_
 _Static_assert(offsetof(X86ThreadState, saved_rsp) == X86_SAVED_RSP, "X86_SAVED_RSP");
 _Static_assert(offsetof(X86ThreadState, saved_r15) == X86_SAVED_R15, "X86_SAVED_R15");
 _Static_assert(offsetof(X86ThreadState, saved_rflags) == X86_SAVED_RFLAGS, "X86_SAVED_RFLAGS");
-_Static_assert(offsetof(X86ThreadState, saved_xmm) == X86_SAVED_XMM, "X86_SAVED_XMM");
+_Static_assert(offsetof(X86ThreadState, xsave_mask) == X86_XSAVE_MASK, "X86_XSAVE_MASK");
+_Static_assert(offsetof(X86ThreadState, xsave_buffer) == X86_XSAVE_BUFFER, "X86_XSAVE_BUFFER");
+
+// Where in its buffer a thread's XSAVE area is: XSAVE needs 64-byte alignment, which the thread
+// state itself need not have.
+static inline unsigned char *x86_xsave_area(X86ThreadState *state) {
+    return (unsigned char *)(((uintptr_t)state->xsave_buffer + 63) & ~(uintptr_t)63);
+}
 
 // Bump whenever the code the translator emits for the same request changes: translations saved
 // to disk (engine/shadow/x86_64_image.c) are only reused by the same translator.
-#define X86_TRANSLATOR_VERSION 5
+#define X86_TRANSLATOR_VERSION 6
 
 typedef struct {
     const unsigned char *bytes; // Guest bytes starting at guest_rip

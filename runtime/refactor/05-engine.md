@@ -55,6 +55,8 @@
 > **每个跳转点的格子（翻译器第 5 版）。** 每个间接分支点在代码银行末端有一个 8 字节格子，指向该点上次去的块的块头；每个块的代码前有 16 字节块头，存它的 key。跳转点先比对格子所指块头的 key，不中再查全局表，全局表命中时把块头地址写进格子。格子只用一次 8 字节写更新，读者看到的要么是旧块头要么是新块头；块被逐出时块头 key 置空，指向它的格子自然不命中，不需要反查。格子和代码至少隔一页，更新格子不会被 CPU 当作改写正在执行的代码。代码不在运行时改写，AOT 镜像里格子一律从空开始（镜像格式第 2 版）。`tests/linux/smoke.c` 的 `check_code` 经同一个调用点反复调用被改写的代码，覆盖这条失效路径。
 >
 > 结果：函数指针调用 0.24 → 0.19，直接调用加返回 0.14 → 0.11，单一目标的函数指针调用 0.26 → 0.18（宿主 0.10）；qsort 不变（0.90）。格子的另一个好处在微基准里看不出：全局表 1 MB，大程序里常不在 L2，格子挨着它的代码所在的银行。
+>
+> **EVEX 和完整的向量状态（翻译器第 6 版）。** 动态链接后 guest 用的是宿主的 glibc，它在 AVX-512 机器上选 EVEX 编码的字符串函数。解码器认 EVEX（`0x62`，映射 1、2、3、5、6），远距离 RIP 相对改写按 VEX3 的方式处理 EVEX 的 P0；APX 和带 fs 前缀的 EVEX 拒绝翻译。进出 guest 时原来只保存 XMM0–15，宿主代码（同样是 glibc）会改掉 guest 的 YMM 高半、ZMM 和掩码寄存器，所以改为 `XSAVEOPT`/`XRSTOR` 保存 XCR0 中 x87、SSE、AVX、opmask、ZMM 各分量（`X86ThreadState.xsave_buffer`，运行时 64 字节对齐）。没有 OSXSAVE 或 XSAVEOPT 的 CPU 上引擎初始化失败。代价：每次系统调用约多 35 ns（113 → 148 ns；普通 `XSAVE` 是 55 ns）。
 
 `windows/x86_shadow.c`（现 `engine/shadow/x86_64.c`）原来的形态最接近目标：它已经是一个独立模块，对外只有 `x86_shadow_init`、`x86_shadow_lookup_or_translate`、`x86_shadow_reset_all`、`x86_shadow_handle_veh`、`x86_shadow_stats` 五个函数，失效经 1.2 的 `ExecHooks`。但它直接调用 Win32 接口，并且它的进入汇编 `arch/x86_64/shadow_entry.S:120`、`210` 用 `gs:[0x30]` 取 Windows 的 TEB 来找线程状态。
 

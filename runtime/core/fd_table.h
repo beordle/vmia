@@ -37,6 +37,10 @@ typedef struct KernelFileOps {
     int (*get_flags)(void *obj);
     int (*stat)(void *obj, KernelStat *out);
     int (*statfs)(void *obj, KernelStatfs *out);
+    int (*fsync)(void *obj, int data_only);
+    int (*chmod)(void *obj, uint32_t mode);
+    // As KernelFsOps.utimens: UTIME_NOW already replaced, KERNEL_UTIME_OMIT kept.
+    int (*utimens)(void *obj, const KernelTimespec times[2]);
     int (*shutdown)(void *obj, int how);
     int (*sendto)(void *obj, const void *buf, size_t len, uint32_t flags,
                   const void *addr, uint32_t addrlen);

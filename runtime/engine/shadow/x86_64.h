@@ -56,7 +56,8 @@ typedef struct {
 } X86ShadowHost;
 
 // Also registers this engine's ExecHooks (core/exec_hooks.h); invalidation goes through them.
-// Fails when the host lacks what the instruction policy needs.
+// Fails when the host lacks what the instruction policy needs, or XSAVE (the guest's vector
+// state is kept with it).
 int x86_shadow_init(const X86ShadowHost *host);
 // Translates an image (core/guest.h) ahead of time into a code bank of its own: every block in its
 // read-only executable memory reachable from its entries through direct branches and call returns, with the direct branches between them

@@ -60,8 +60,12 @@
 #define X86_SAVED_R14 160
 #define X86_SAVED_R15 168
 #define X86_SAVED_RFLAGS 176
-// 16-byte aligned XMM0..XMM15 save area (16 * 16 = 256 bytes -> ends at 448), after 8 bytes of padding.
-#define X86_SAVED_XMM 192
+// The guest's x87, SSE, AVX and AVX-512 state, saved with XSAVEOPT while the engine's C code runs
+// (which may use any of it): the components in the requested-feature mask (edx:eax for XSAVE),
+// stored in the buffer from its first 64-byte aligned byte.
+#define X86_XSAVE_MASK 184
+#define X86_XSAVE_BUFFER 200
+#define X86_XSAVE_BYTES 3072
 
 #define X86_TABLE_EMPTY_KEY 1
 

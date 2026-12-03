@@ -10,7 +10,8 @@ permissions:
 jobs:
   check:
     # Cross-compile checks for macOS and Windows, runtime/core unit tests on Linux, and guest
-    # programs run in place by the Linux x86-64 worker (check L).
+    # programs run by the Linux x86-64 worker (check L), with the host's dynamically linked programs
+    # and an Alpine root file system.
     # macOS and Windows jobs that run the regression suite are not enabled yet: the suite
     # needs prepared rootfs images (see runtime/refactor/00-baseline.md, 0.9).
     runs-on: ubuntu-latest
@@ -23,6 +24,14 @@ jobs:
         run: |
           python -m pip install --target "$RUNNER_TEMP/zigpkg" ziglang==0.15.2
           echo "ZIG=$RUNNER_TEMP/zigpkg/ziglang/zig" >> "$GITHUB_ENV"
+      - name: Alpine x86-64 root file system for the Linux worker
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/alpine.tar.gz" \
+            https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/x86_64/alpine-minirootfs-3.21.3-x86_64.tar.gz
+          echo "1a694899e406ce55d32334c47ac0b2efb6c06d7e878102d1840892ad44cd5239  $RUNNER_TEMP/alpine.tar.gz" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/alpine"
+          tar -xzf "$RUNNER_TEMP/alpine.tar.gz" -C "$RUNNER_TEMP/alpine"
+          echo "ELFRUN_TEST_ROOTFS=$RUNNER_TEMP/alpine" >> "$GITHUB_ENV"
       - name: Build checks and unit tests
         run: sh runtime/tools/check_build.sh "$RUNNER_TEMP/check"
       - name: Unit tests with clang

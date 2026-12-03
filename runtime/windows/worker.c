@@ -1336,7 +1336,7 @@ static int64_t operation(GuestOperation op, const uint64_t args[6]) {
         if (!fd) return -LINUX_EBADF;
         if (windows_events_is_virtual(*fd))
             return windows_kernel_fd_ioctl(&worker.image.memory, *fd, (uint32_t)args[1], args[2]);
-        if (args[1] != 0x5421 || windows_rootfs_is_file(*fd)) return -LINUX_ENOTTY;
+        if (args[1] != KERNEL_FIONBIO || windows_rootfs_is_file(*fd)) return -LINUX_ENOTTY;
         int setting;
         if (!mapped(args[2], sizeof(setting), GUEST_READ)) return -LINUX_EFAULT;
         memcpy(&setting, (const void *)(uintptr_t)args[2], sizeof(setting));

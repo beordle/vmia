@@ -116,8 +116,13 @@ enum {
     TRACE_CAT_ALL  = 0x7fu,
 };
 
+struct KernelFiles;
+
 typedef struct {
     GuestFdTable *files;
+    // When set, the process's files are on the mount table: core/ answers every file operation
+    // itself (core/sys_file.h), and rw, readv and writev are not used.
+    struct KernelFiles *kernel_files;
     int64_t (*rw)(GuestFdResource resource, GuestAddress start, size_t size, int writing);
     int64_t (*writev)(GuestFdResource resource, const GuestIOVec *vectors, size_t count);
     int64_t (*readv)(GuestFdResource resource, const GuestIOVec *vectors, size_t count);

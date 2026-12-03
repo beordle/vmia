@@ -150,7 +150,7 @@ int64_t windows_kernel_fd_fcntl(GuestFdResource resource, unsigned command, uint
 int64_t windows_kernel_fd_ioctl(const GuestMemory *memory, GuestFdResource resource,
                                 uint32_t req, uint64_t arg_addr) {
     if (resource.kind != GUEST_FILE_KERNEL || !resource.ops) return -LINUX_ENOTTY;
-    if (req == 0x5421u) { // FIONBIO
+    if (req == KERNEL_FIONBIO) {
         int setting = 0;
         if (guest_memory_prefix(memory, (GuestAddress){arg_addr}, sizeof(setting), GUEST_READ) != sizeof(setting))
             return -LINUX_EFAULT;
