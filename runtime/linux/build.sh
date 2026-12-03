@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds the Linux x86-64 worker, which runs x86-64 Linux programs with its native or shadow
+# Builds the Linux x86-64 worker, which runs x86-64 Linux programs with its native, shadow or AOT
 # engine (linux/engine.h).
 #
 #   sh runtime/linux/build.sh BUILD_DIR

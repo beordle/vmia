@@ -51,21 +51,45 @@ _Static_assert(offsetof(X86ThreadState, saved_r15) == X86_SAVED_R15, "X86_SAVED_
 _Static_assert(offsetof(X86ThreadState, saved_rflags) == X86_SAVED_RFLAGS, "X86_SAVED_RFLAGS");
 _Static_assert(offsetof(X86ThreadState, saved_xmm) == X86_SAVED_XMM, "X86_SAVED_XMM");
 
+// Bump whenever the code the translator emits for the same request changes: translations saved
+// to disk (engine/shadow/x86_64_image.c) are only reused by the same translator.
+#define X86_TRANSLATOR_VERSION 2
+
 typedef struct {
     const unsigned char *bytes; // Guest bytes starting at guest_rip
     size_t max_bytes;           // Valid executable bytes available starting at guest_rip
     uint64_t guest_rip;         // Logical guest entry RIP
     uintptr_t shadow_base;      // Target host address where emitted block will be placed
-    uintptr_t indirect_tramp;   // Address of x86_64_shadow_dispatch_indirect
-    uintptr_t direct_tramp;     // Address of x86_64_shadow_direct_trampoline
-    uintptr_t syscall_tramp;    // Address of x86_64_shadow_syscall_trampoline
+    // Where the block's exits jump: x86_64_shadow_dispatch_indirect, _direct_trampoline,
+    // _syscall_trampoline and _trap_trampoline, or stubs that jump to them.
+    uintptr_t indirect_tramp;
+    uintptr_t direct_tramp;
+    uintptr_t syscall_tramp;
+    uintptr_t trap_tramp;
+    // X86InsnAction for each X86InsnClass (arch/x86_64/insn_policy.h); NULL runs every instruction.
+    const uint8_t *insn_actions;
     int immutable;              // Non-zero for read-only RX code (allows direct jump patching)
 } X86TranslateRequest;
+
+enum { X86_MAX_BLOCK_EXITS = 4 };
+
+// A branch out of the block to a known guest address.
+typedef struct {
+    uint64_t target_rip;
+    // For an immutable block: the offset in the block of the `jmp rel32` that
+    // x86_64_shadow_resolve_direct patches to reach the target's translation directly.
+    size_t patch_offset;
+    int patchable;
+} X86BlockExit;
 
 typedef struct {
     unsigned char *code;        // Emitted x86-64 shadow block (caller frees)
     size_t code_bytes;
     size_t guest_bytes;         // Guest byte span covered [guest_rip, guest_rip + guest_bytes)
+    X86BlockExit exits[X86_MAX_BLOCK_EXITS];
+    size_t exit_count;
+    // When the block ends in a call: the address the callee returns to; otherwise 0.
+    uint64_t return_rip;
 } X86TranslateResult;
 
 // Assembly entrypoints in shadow_entry.S
@@ -73,11 +97,15 @@ extern void x86_64_shadow_enter_asm(X86ThreadState *state, uintptr_t shadow_pc) 
 extern void x86_64_shadow_dispatch_indirect(void);
 extern void x86_64_shadow_direct_trampoline(void);
 extern void x86_64_shadow_syscall_trampoline(void);
+extern void x86_64_shadow_trap_trampoline(void);
 
 // Host callbacks implemented by Windows (or other OS) worker
 uintptr_t x86_64_shadow_resolve_indirect(X86ThreadState *state, uint64_t guest_rip);
 uintptr_t x86_64_shadow_resolve_direct(X86ThreadState *state, uintptr_t patch_site, uint64_t target_rip);
 uintptr_t x86_64_shadow_handle_syscall(X86ThreadState *state, uint64_t next_rip);
+// A policed instruction at guest_rip that does not run as it is (insn_policy.h). `info` is
+// x86_trap_info. Returns the shadow PC to continue at, normally that of the next instruction.
+uintptr_t x86_64_shadow_handle_trap(X86ThreadState *state, uint64_t guest_rip, uint64_t info);
 
 int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *out);
 

@@ -1,0 +1,153 @@
+#include "insn_policy.h"
+
+#include <cpuid.h>
+#include <stdlib.h>
+#include <string.h>
+
+static const char *const class_names[X86_INSN_CLASS_COUNT] = {"cpuid", "rdtsc", "rdtscp", "rdrand", "rdseed"};
+static const char *const action_names[] = {"run", "emulate", "forbid"};
+static const char *const register_names[] = {"eax", "ebx", "ecx", "edx"};
+
+static int lookup(const char *const *names, size_t count, const char *word, size_t length) {
+    for (size_t i = 0; i < count; ++i)
+        if (strlen(names[i]) == length && !memcmp(names[i], word, length)) return (int)i;
+    return -1;
+}
+
+// LEAF:SUBLEAF:REG:MASK
+static int parse_override(const char *text, size_t length, int set, X86CpuidOverride *out) {
+    char buffer[96];
+    if (length >= sizeof(buffer)) return -1;
+    memcpy(buffer, text, length);
+    buffer[length] = 0;
+    char *cursor = buffer, *end;
+    unsigned long long leaf = strtoull(cursor, &end, 0);
+    if (end == cursor || *end != ':' || leaf > UINT32_MAX) return -1;
+    cursor = end + 1;
+    unsigned long long subleaf = strtoull(cursor, &end, 0);
+    if (end == cursor || *end != ':' || subleaf > UINT32_MAX) return -1;
+    cursor = end + 1;
+    char *colon = strchr(cursor, ':');
+    if (!colon) return -1;
+    int reg = lookup(register_names, 4, cursor, (size_t)(colon - cursor));
+    if (reg < 0) return -1;
+    cursor = colon + 1;
+    unsigned long long mask = strtoull(cursor, &end, 0);
+    if (end == cursor || *end || mask > UINT32_MAX) return -1;
+    *out = (X86CpuidOverride){.leaf = (uint32_t)leaf, .subleaf = (uint32_t)subleaf, .reg = (uint8_t)reg,
+                              .clear = set ? 0 : (uint32_t)mask, .set = set ? (uint32_t)mask : 0};
+    return 0;
+}
+
+const char *x86_insn_policy_parse(const char *text, X86InsnPolicy *policy) {
+    memset(policy, 0, sizeof(*policy));
+    while (text && *text) {
+        const char *comma = strchr(text, ',');
+        size_t length = comma ? (size_t)(comma - text) : strlen(text);
+        const char *equals = memchr(text, '=', length);
+        if (!equals) return "an instruction policy item has no '='";
+        size_t key = (size_t)(equals - text), value = length - key - 1;
+        int cls = lookup(class_names, X86_INSN_CLASS_COUNT, text, key);
+        if (cls >= 0) {
+            int action = lookup(action_names, 3, equals + 1, value);
+            if (action < 0) return "an instruction policy action must be run, emulate or forbid";
+            policy->actions[cls] = (uint8_t)action;
+        } else if ((key == 11 && !memcmp(text, "cpuid-clear", 11)) || (key == 9 && !memcmp(text, "cpuid-set", 9))) {
+            if (policy->cpuid_count == X86_CPUID_OVERRIDES) return "too many CPUID overrides";
+            if (parse_override(equals + 1, value, key == 9, &policy->cpuid[policy->cpuid_count]))
+                return "a CPUID override must be LEAF:SUBLEAF:REG:MASK";
+            ++policy->cpuid_count;
+        } else {
+            return "unknown instruction class in the instruction policy";
+        }
+        text = comma ? comma + 1 : NULL;
+    }
+    // Overrides change what emulated CPUID reports: they need CPUID emulated.
+    if (policy->cpuid_count && policy->actions[X86_INSN_CPUID] == X86_INSN_RUN)
+        policy->actions[X86_INSN_CPUID] = X86_INSN_EMULATE;
+    return NULL;
+}
+
+int x86_insn_policy_is_default(const X86InsnPolicy *policy) {
+    for (size_t i = 0; i < X86_INSN_CLASS_COUNT; ++i)
+        if (policy->actions[i] != X86_INSN_RUN) return 0;
+    return 1;
+}
+
+int x86_insn_policy_supported(const X86InsnPolicy *policy, const X86InsnHost *host) {
+    const uint8_t *a = policy->actions;
+    if ((a[X86_INSN_RDTSC] == X86_INSN_EMULATE || a[X86_INSN_RDTSCP] == X86_INSN_EMULATE) && !host->read_tsc)
+        return 0;
+    if ((a[X86_INSN_RDRAND] == X86_INSN_EMULATE || a[X86_INSN_RDSEED] == X86_INSN_EMULATE) && !host->random)
+        return 0;
+    return 1;
+}
+
+int x86_insn_classify(unsigned map, unsigned opcode, int has_modrm, unsigned modrm) {
+    if (map != 1) return -1;
+    switch (opcode) {
+    case 0xa2: return X86_INSN_CPUID;
+    case 0x31: return X86_INSN_RDTSC;
+    case 0x01: return has_modrm && modrm == 0xf9 ? X86_INSN_RDTSCP : -1;
+    case 0xc7: // register forms of group 9: /6 RDRAND, /7 RDSEED
+        if (!has_modrm || modrm >> 6 != 3) return -1;
+        if (((modrm >> 3) & 7) == 6) return X86_INSN_RDRAND;
+        if (((modrm >> 3) & 7) == 7) return X86_INSN_RDSEED;
+        return -1;
+    default: return -1;
+    }
+}
+
+// The saved general registers are in encoding order: RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI, R8..R15.
+static uint64_t *saved_register(X86ThreadState *state, unsigned index) { return &state->saved_rax + index; }
+
+static void set_edx_eax(X86ThreadState *state, uint64_t value) {
+    state->saved_rax = (uint32_t)value;
+    state->saved_rdx = value >> 32;
+}
+
+static int emulate_cpuid(const X86InsnPolicy *policy, X86ThreadState *state) {
+    uint32_t leaf = (uint32_t)state->saved_rax, subleaf = (uint32_t)state->saved_rcx;
+    unsigned out[4] = {0};
+    __cpuid_count(leaf, subleaf, out[0], out[1], out[2], out[3]);
+    for (size_t i = 0; i < policy->cpuid_count; ++i) {
+        const X86CpuidOverride *o = &policy->cpuid[i];
+        if (o->leaf != leaf || o->subleaf != subleaf) continue;
+        out[o->reg] = (out[o->reg] & ~o->clear) | o->set;
+    }
+    state->saved_rax = out[0];
+    state->saved_rbx = out[1];
+    state->saved_rcx = out[2];
+    state->saved_rdx = out[3];
+    return 0;
+}
+
+static int emulate_random(const X86InsnHost *host, uint64_t info, X86ThreadState *state) {
+    uint64_t value = 0;
+    unsigned width = (info >> 20) & 3u;
+    size_t bytes = width == X86_TRAP_WIDTH_64 ? 8 : width == X86_TRAP_WIDTH_16 ? 2 : 4;
+    if (host->random(&value, bytes)) return -1;
+    uint64_t *reg = saved_register(state, (info >> 16) & 15u);
+    if (width == X86_TRAP_WIDTH_16) *reg = (*reg & ~UINT64_C(0xffff)) | value;
+    else *reg = value; // a 32-bit destination is zero-extended
+    // CF=1 (a value is ready); OF, SF, ZF, AF and PF are cleared.
+    state->saved_rflags = (state->saved_rflags & ~(uint64_t)0x8d5) | 1u;
+    return 0;
+}
+
+int x86_insn_emulate(const X86InsnPolicy *policy, const X86InsnHost *host, uint64_t info,
+                     X86ThreadState *state) {
+    unsigned cls = x86_trap_class(info);
+    if (cls >= X86_INSN_CLASS_COUNT || policy->actions[cls] != X86_INSN_EMULATE) return -1;
+    switch (cls) {
+    case X86_INSN_CPUID: return emulate_cpuid(policy, state);
+    case X86_INSN_RDTSC: set_edx_eax(state, host->read_tsc()); return 0;
+    case X86_INSN_RDTSCP:
+        set_edx_eax(state, host->read_tsc());
+        state->saved_rcx = 0; // IA32_TSC_AUX: processor 0
+        return 0;
+    case X86_INSN_RDRAND:
+    case X86_INSN_RDSEED: return emulate_random(host, info, state);
+    default: return -1;
+    }
+}

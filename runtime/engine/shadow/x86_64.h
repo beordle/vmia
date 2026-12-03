@@ -8,16 +8,30 @@
 // A host supplies the few primitives it needs in X86ShadowHost, reports write faults on watched
 // pages with x86_shadow_write_fault, and answers system calls (x86_64_shadow_handle_syscall).
 //
+// The same engine is the AOT engine when the host calls x86_shadow_translate_image before the
+// guest starts: the whole image is translated up front (or read back from a cache), with its
+// direct branches linked, and only code the guest makes at run time is translated later. Either
+// way no guest instruction runs untranslated, so the instruction policy (insn_policy.h) holds for
+// all of them, and every guest register is in the engine's X86ThreadState whenever the engine's
+// own code runs (system calls, traps, lookups): the safe points a snapshot stops threads at.
+//
 // Each guest thread has an X86ThreadState. Translated code finds it through the GS segment: the
 // GS base is a thread block with a pointer to itself at X86_THREAD_BLOCK_SELF and the state at
 // X86_THREAD_BLOCK_STATE (arch/x86_64/shadow_abi.h). Windows' TEB has this shape; other hosts
 // give each guest thread such a block.
 
+#include "../../arch/x86_64/insn_policy.h"
 #include "../../arch/x86_64/shadow_emit.h"
 #include "../../core/guest.h"
 
 #include <stddef.h>
 #include <stdint.h>
+
+typedef enum {
+    X86_SHADOW_FAULT_SEGV,     // the guest jumped to memory it cannot execute: SIGSEGV
+    X86_SHADOW_FAULT_ILLEGAL,  // a forbidden instruction (insn_policy.h): SIGILL
+    X86_SHADOW_FAULT_INTERNAL, // the engine could not translate a block
+} X86ShadowFault;
 
 typedef struct {
     const GuestMemory *memory;
@@ -29,9 +43,15 @@ typedef struct {
     // Held around translation, so the guest memory map does not change meanwhile. Optional.
     void (*lock_memory)(void);
     void (*unlock_memory)(void);
-    // The guest jumped to an address it cannot execute (the process dies of SIGSEGV), or a
-    // block could not be translated. Does not return.
-    void (*fault)(uint64_t guest_rip, int translation_failed);
+    // A fault the guest has no handler for: the process dies of it. Does not return.
+    void (*fault)(uint64_t guest_rip, X86ShadowFault fault);
+    // The instruction policy, and what emulating it needs; all-zero runs every instruction.
+    X86InsnPolicy policy;
+    X86InsnHost insn;
+    // A store for translated images, keyed by content (x86_shadow_translate_image). Optional.
+    // cache_load returns 0 with a malloc'ed copy of what cache_store stored under the key.
+    int (*cache_load)(const unsigned char key[32], void **data, size_t *size);
+    void (*cache_store)(const unsigned char key[32], const void *data, size_t size);
     int trace;
 } X86ShadowHost;
 
@@ -39,7 +59,13 @@ typedef struct {
 extern X86BlockEntry x86_shadow_table[X86_TABLE_SIZE];
 
 // Also registers this engine's ExecHooks (core/exec_hooks.h); invalidation goes through them.
+// Fails when the host lacks what the instruction policy needs.
 int x86_shadow_init(const X86ShadowHost *host);
+// Translates an image (core/guest.h) ahead of time into a code bank of its own: every block in its
+// read-only executable memory reachable from its entries through direct branches and call returns, with the direct branches between them
+// linked. Uses the host's cache when it holds this image, fills it otherwise. Call before the
+// guest runs the image. Returns the number of blocks translated or loaded.
+size_t x86_shadow_translate_image(const GuestCodeImage *image);
 // The translation of the block at guest_rip, translating it first if needed.
 uintptr_t x86_shadow_lookup_or_translate(uint64_t guest_rip);
 // Drops every translation (execve).
@@ -57,6 +83,10 @@ typedef struct {
     uint64_t invalidations;
     uint64_t write_watch_faults;
     uint64_t shadow_bytes_used;
+    uint64_t traps;
+    uint64_t image_blocks;     // translated ahead of time
+    uint64_t image_cache_hits; // images loaded from the cache
+    uint64_t image_cache_stores;
 } X86ShadowStats;
 
 X86ShadowStats x86_shadow_stats(void);

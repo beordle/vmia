@@ -183,6 +183,33 @@ X86_SYM(x86_64_shadow_direct_trampoline):
     add rsp, X86_CALL_SPACE
     jmp L_x86_restore_and_go
 
+// A policed instruction the engine emulates or forbids (insn_policy.h).
+// Entry contract (set up by the emitter's trap exit):
+//   rax = guest RIP of the instruction
+//   rdx = X86ThreadState *state
+//   [rdx + X86_SCRATCH0] = guest rax
+//   [rdx + X86_SCRATCH1] = guest rdx
+//   [rdx + X86_SCRATCH3] = trap info (x86_trap_info)
+.p2align 4
+.globl X86_SYM(x86_64_shadow_trap_trampoline)
+X86_SYM(x86_64_shadow_trap_trampoline):
+    mov [rdx + X86_SCRATCH2], rsp
+    mov rsp, [rdx + X86_DISPATCH_SP]
+    pushfq
+    pop qword ptr [rdx + X86_SAVED_RFLAGS]
+    push rax                             // guest RIP
+    push qword ptr [rdx + X86_SCRATCH3]  // trap info; two pushes keep rsp 16-byte aligned
+    x86_save_body
+    mov rbx, rdx                         // callee-saved state ptr
+    pop X86_ARG3                         // uint64_t info (may be rdx: after the copy above)
+    pop X86_ARG2                         // uint64_t guest_rip
+    mov X86_ARG1, rbx                    // X86ThreadState *state
+    sub rsp, X86_CALL_SPACE
+    cld
+    call X86_SYM(x86_64_shadow_handle_trap)
+    add rsp, X86_CALL_SPACE
+    jmp L_x86_restore_and_go
+
 // Linux x86-64 SYSCALL trampoline: no host trap, no red-zone access.
 // Entry contract (set up by emitter for `syscall` at guest_rip):
 //   rcx = next_guest_rip (Linux syscall ABI sets RCX = RIP + 2)

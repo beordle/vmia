@@ -75,6 +75,8 @@ void linux_native_signal(int signal, siginfo_t *info, void *context) {
 }
 
 static const char *native_init(const LinuxEngineConfig *config) {
+    if (!x86_insn_policy_is_default(&config->insn_policy))
+        return "guest code runs in place, so its instructions cannot be emulated or forbidden";
     if (!(getauxval(AT_HWCAP2) & HWCAP2_FSGSBASE))
         return "the CPU or kernel does not allow FSGSBASE instructions in user mode";
     engine.guest_limit = config->guest_high;

@@ -26,6 +26,11 @@ worker=$out/elfrun-linux
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/smoke.c" -o "$out/smoke"
 "$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$here/smoke.c" -o "$out/smoke_pie"
 
+# Translated images go to a cache of this run's own, which starts empty.
+rm -rf "$out/cache"
+ELFRUN_CACHE_DIR=$out/cache
+export ELFRUN_CACHE_DIR
+
 failed=
 passed=0
 expect() { # name expected-status command...
@@ -42,6 +47,16 @@ expect() { # name expected-status command...
         failed="$failed $name"
     fi
 }
+# Checks that the last run of test NAME wrote a line matching PATTERN to stdout or stderr.
+expect_line() { # name stdout|stderr pattern
+    if grep -qx -- "$3" "$out/$1.$(test "$2" = stdout && echo out || echo err)"; then
+        passed=$((passed + 1))
+    else
+        printf '%s: FAILED (no %s line "%s")\n' "$1" "$2" "$3"
+        sed 's/^/    /' "$out/$1.out" "$out/$1.err" | tail -n 30
+        failed="$failed $1-$2"
+    fi
+}
 
 # The program's expectations are Linux's: check them on the host kernel first.
 for program in smoke smoke_pie; do
@@ -49,7 +64,7 @@ for program in smoke smoke_pie; do
 done
 
 # Every engine runs the same programs (runtime/linux/engine.h).
-for engine in native shadow; do
+for engine in native shadow aot; do
     run() { env ELFRUN_ENGINE=$engine "$@"; }
     for program in smoke smoke_pie; do
         test_name=$engine-$program
@@ -63,6 +78,38 @@ for engine in native shadow; do
         expect "$test_name-fault" 139 sh -c 'ELFRUN_ENGINE=$1 "$2" "$3" fault; exit $?' sh "$engine" "$worker" "$out/$program"
     done
 done
+
+# The AOT engine translates the program before it starts, and the next run loads that translation
+# from the cache (the guest layout is the same on every run).
+for program in smoke smoke_pie; do
+    rm -rf "$ELFRUN_CACHE_DIR"
+    for round in translate load; do
+        test_name=aot-cache-$program-$round
+        expect "$test_name" 0 env ELFRUN_ENGINE=aot ELFRUN_SHADOW_TRACE=1 SMOKE_ENV=yes "$worker" "$out/$program"
+        if [ "$round" = translate ]; then state='translated ahead of time'; else state='loaded from the cache'; fi
+        expect_line "$test_name" stderr "elfrun-x86-shadow: image 0x[0-9a-f]*-0x[0-9a-f]*: [0-9]* blocks $state"
+        expect_line "$test_name" stdout PASSED
+    done
+done
+
+# The instruction policy: emulated instructions see what the policy says, forbidden ones raise
+# SIGILL. RDRAND is only ever emulated here, so the host CPU need not have it.
+emulate='rdtsc=emulate,rdtscp=emulate,rdrand=emulate,cpuid-clear=1:0:ecx:0xffffffff'
+for engine in shadow aot; do
+    test_name=$engine-policy-emulate
+    expect "$test_name" 0 env ELFRUN_ENGINE=$engine ELFRUN_INSN_POLICY=$emulate "$worker" "$out/smoke" insn
+    expect_line "$test_name" stdout 'cpuid-1-ecx 0'
+    expect_line "$test_name" stdout 'tsc advances'
+    expect_line "$test_name" stdout 'rdrand ready'
+    expect "$engine-policy-forbid" 132 sh -c 'ELFRUN_ENGINE=$1 ELFRUN_INSN_POLICY=rdtsc=forbid "$2" "$3" insn; exit $?' \
+        sh "$engine" "$worker" "$out/smoke"
+done
+# Without ELFRUN_ENGINE a policy selects a translating engine; the native engine refuses one.
+expect default-engine-policy 0 env ELFRUN_INSN_POLICY=$emulate "$worker" "$out/smoke" insn
+expect_line default-engine-policy stdout 'cpuid-1-ecx 0'
+expect native-policy 125 env ELFRUN_ENGINE=native ELFRUN_INSN_POLICY=rdtsc=emulate "$worker" "$out/smoke" insn
+expect bad-policy 125 env ELFRUN_INSN_POLICY=rdtsc=sometimes "$worker" "$out/smoke" insn
+
 expect worker-usage 2 "$worker"
 expect worker-missing-program 125 "$worker" "$out/does-not-exist"
 

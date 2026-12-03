@@ -1,4 +1,5 @@
 #include "shadow_emit.h"
+#include "insn_policy.h"
 
 #include <limits.h>
 #include <stdlib.h>
@@ -289,6 +290,7 @@ typedef struct {
     uintptr_t indirect_tramp;
     uintptr_t direct_tramp;
     uintptr_t syscall_tramp;
+    uintptr_t trap_tramp;
     int immutable;
     int overflow;
 } X86Emit;
@@ -434,6 +436,21 @@ static void emit_direct_exit_stub(X86Emit *e, DirectExit ex) {
     emit_store_mem_disp8(e, 2, X86_SCRATCH3, 0);
     emit_movabs(e, 0, ex.target_rip);
     emit_jmp_abs_via_disp_tramp(e, e->direct_tramp);
+}
+
+// Leaves the block for x86_64_shadow_handle_trap at a policed instruction, with every guest
+// register intact: the same hand-over as a direct exit, with the trap's info in place of the
+// patch site.
+static void emit_trap_exit(X86Emit *e, uint64_t guest_rip, uint64_t info) {
+    emit_save_reg_redzone(e, 2, -136);
+    emit_load_teb_state(e, 2);
+    emit_store_mem_disp8(e, 2, X86_SCRATCH0, 0);
+    emit_load_reg_redzone(e, 0, -136);
+    emit_store_mem_disp8(e, 2, X86_SCRATCH1, 0);
+    emit_movabs(e, 0, info);
+    emit_store_mem_disp8(e, 2, X86_SCRATCH3, 0);
+    emit_movabs(e, 0, guest_rip);
+    emit_jmp_abs_via_disp_tramp(e, e->trap_tramp);
 }
 
 static unsigned pick_free_tmp(uint32_t avoid_mask, int allow_r8_r11) {
@@ -717,12 +734,14 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
         .indirect_tramp = req->indirect_tramp,
         .direct_tramp = req->direct_tramp,
         .syscall_tramp = req->syscall_tramp,
+        .trap_tramp = req->trap_tramp,
         .immutable = req->immutable,
         .overflow = 0,
     };
 
-    DirectExit exits[4];
+    DirectExit exits[X86_MAX_BLOCK_EXITS];
     size_t exit_count = 0;
+    uint64_t return_rip = 0;
 
     size_t pos = 0;
     size_t insn_count = 0;
@@ -754,6 +773,16 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
             break;
         }
 
+        // 1b. An instruction the policy emulates or forbids: the engine takes over.
+        int policed = x86_insn_classify(d.map, d.opcode, d.has_modrm, d.modrm);
+        if (policed >= 0 && !d.has_vex && req->insn_actions && req->insn_actions[policed] != X86_INSN_RUN) {
+            unsigned width = d.rex & 8u ? X86_TRAP_WIDTH_64 : d.has_66 ? X86_TRAP_WIDTH_16 : X86_TRAP_WIDTH_32;
+            unsigned reg = (d.modrm & 7u) | (d.rex & 1u) << 3;
+            emit_trap_exit(&e, g_rip, x86_trap_info((unsigned)policed, (unsigned)d.len, reg, width));
+            terminated = 1;
+            break;
+        }
+
         // 2. Unconditional direct JMP rel8 (EB) / rel32 (E9)
         if (d.map == 0 && (d.opcode == 0xebu || d.opcode == 0xe9u) && !d.has_vex) {
             int64_t rel = d.opcode == 0xebu ? (int8_t)raw[d.imm_pos]
@@ -772,6 +801,7 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
             memcpy(&rel32, raw + d.imm_pos, 4);
             uint64_t target = g_next + (uint64_t)(int64_t)rel32;
             emit_push_guest_ret(&e, g_next);
+            return_rip = g_next;
             exits[exit_count++] = (DirectExit){.jmp_pos = e.len, .target_rip = target};
             eb(&e, 0xe9u); eu32(&e, 0);
             terminated = 1;
@@ -837,6 +867,7 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
         if (!d.has_vex && d.map == 0 && d.opcode == 0xffu && d.has_modrm) {
             uint8_t ext = (d.modrm >> 3) & 7u;
             if (ext == 2u || ext == 4u) {
+                if (ext == 2u) return_rip = g_next;
                 emit_indirect_rm(&e, raw, &d, g_next, ext == 2u);
                 terminated = 1;
                 break;
@@ -889,6 +920,11 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
         .code = buf,
         .code_bytes = e.len,
         .guest_bytes = pos,
+        .exit_count = exit_count,
+        .return_rip = return_rip,
     };
+    for (size_t i = 0; i < exit_count; ++i)
+        out->exits[i] = (X86BlockExit){.target_rip = exits[i].target_rip, .patch_offset = exits[i].jmp_pos,
+                                       .patchable = req->immutable};
     return 0;
 }

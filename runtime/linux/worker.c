@@ -3,7 +3,9 @@
 //
 //   elfrun-linux PROGRAM [ARG...]
 //
-// ELFRUN_ENGINE=native|shadow chooses the engine; see select_engine.
+// ELFRUN_ENGINE=native|shadow|aot chooses the engine; see select_engine. ELFRUN_INSN_POLICY sets
+// what the translating engines do with host-revealing instructions (x86_insn_policy_parse), for
+// example ELFRUN_INSN_POLICY=cpuid=emulate,rdtsc=emulate,rdrand=forbid.
 //
 // The Linux host is for development and verification, not a product: there is no launcher and
 // no sandbox (refactor/06-hosts.md). Its descriptors are the host's: standard streams and pipes
@@ -47,6 +49,11 @@ enum {
     EXIT_WORKER_FAILURE = 125,
 };
 static const uint64_t GUEST_BASE = 0x10000; // the usual vm.mmap_min_addr
+// The top of guest memory when the worker lies above it, as a PIE normally does (at 0x55... and
+// up, wherever ASLR puts it). A fixed top gives the guest the same layout on every run: the
+// stack, the program and every mapping land at the same addresses, so translated images stay
+// valid in the cache and a run can be reproduced.
+static const uint64_t GUEST_TOP = UINT64_C(1) << 46;
 
 // struct sigaction as the x86-64 kernel sees it (rt_sigaction).
 typedef struct {
@@ -469,7 +476,9 @@ static uint64_t lowest_mapping(void) {
 //   ELFRUN_ENGINE   host                                   engine
 //   native          any                                    native, or an error if unsupported
 //   shadow          any                                    shadow
-//   unset           FSGSBASE and Syscall User Dispatch     native
+//   aot             any                                    aot
+//   unset           FSGSBASE and Syscall User Dispatch,    native
+//                   and no instruction policy
 //   unset           otherwise                              shadow
 //
 // The choice is made before the guest starts; init has already installed the engine's signal
@@ -477,7 +486,7 @@ static uint64_t lowest_mapping(void) {
 // the probe for the default.
 static const LinuxEngine *select_engine(const LinuxEngineConfig *config, LinuxGuestThread *thread) {
     const char *wanted = getenv("ELFRUN_ENGINE");
-    const LinuxEngine *engines[] = {&linux_native_engine, &linux_shadow_engine};
+    const LinuxEngine *engines[] = {&linux_native_engine, &linux_shadow_engine, &linux_aot_engine};
     for (size_t i = 0; i < sizeof(engines) / sizeof(engines[0]); ++i) {
         const LinuxEngine *engine = engines[i];
         if (wanted && *wanted && strcmp(wanted, engine->name)) continue;
@@ -488,7 +497,7 @@ static const LinuxEngine *select_engine(const LinuxEngineConfig *config, LinuxGu
         if (!error) return engine;
         if (wanted && *wanted) fail(error);
     }
-    if (wanted && *wanted) fail("ELFRUN_ENGINE must be native or shadow");
+    if (wanted && *wanted) fail("ELFRUN_ENGINE must be native, shadow or aot");
     fail("no engine can run on this host");
 }
 
@@ -500,14 +509,23 @@ int main(int argc, char **argv) {
     linux_trace_set_mask(linux_trace_parse_env(getenv("ELFRUN_TRACE")));
     uint64_t guest_limit = lowest_mapping() & ~((UINT64_C(1) << 30) - 1);
     if (guest_limit < (UINT64_C(1) << 32)) fail("the worker must be a position-independent executable loaded high");
+    if (guest_limit > GUEST_TOP) guest_limit = GUEST_TOP;
     linux_memory_init(&worker.space, GUEST_BASE, guest_limit);
     if ((size_t)sysconf(_SC_PAGESIZE) != memory()->page_size) fail("the host page size is not 4 KiB");
 
     size_t size = 0;
     unsigned char *data = read_file(argv[1], &size);
     if (!data) fail("cannot read the guest program");
+    LinuxEngineConfig config = {
+        .handler = handle_syscall,
+        .memory = memory(),
+        .guest_low = worker.space.low,
+        .guest_high = worker.space.high,
+    };
+    const char *error = x86_insn_policy_parse(getenv("ELFRUN_INSN_POLICY"), &config.insn_policy);
+    if (error) fail(error);
     ElfImage image = {0};
-    const char *error = elf_plan_executable(data, size, GUEST_X86_64, &image);
+    error = elf_plan_executable(data, size, GUEST_X86_64, &image);
     if (error) fail(error);
     if (image.interpreter) fail("dynamically linked programs need a root filesystem, which is not implemented yet");
     // The layout Linux uses: the stack at the top, a position-independent program two thirds of
@@ -518,6 +536,20 @@ int main(int argc, char **argv) {
     uint64_t program_base = (worker.space.low + window / 3 * 2) & ~(memory()->page_size - 1);
     int64_t bias = load_elf(data, &image, program_base);
     if (bias < 0) fail("cannot map the guest program");
+    // The program's code and its entry points, for engines that translate ahead of time.
+    size_t function_count = 0;
+    uint64_t *entries = elf_function_addresses(data, size, (uint64_t)bias, &function_count);
+    uint64_t *grown = realloc(entries, (function_count + 1) * sizeof(*entries));
+    if (!grown) fail("out of memory");
+    grown[function_count] = image.entry.value;
+    const GuestCodeImage program = {
+        .start = (image.regions[0].start.value + (uint64_t)bias) & ~(memory()->page_size - 1),
+        .end = program_end(&image, (uint64_t)bias),
+        .entries = grown,
+        .entry_count = function_count + 1,
+    };
+    config.images = &program;
+    config.image_count = 1;
     free(data);
     worker.space.brk_start = worker.space.brk = program_end(&image, (uint64_t)bias);
     GuestAddress vdso = install_vdso();
@@ -534,12 +566,6 @@ int main(int argc, char **argv) {
 
     LinuxGuestThread *thread = &worker.main_thread;
     thread->tid = (uint32_t)gettid();
-    const LinuxEngineConfig config = {
-        .handler = handle_syscall,
-        .memory = memory(),
-        .guest_low = worker.space.low,
-        .guest_high = worker.space.high,
-    };
     const LinuxEngine *engine = select_engine(&config, thread);
     engine->enter(thread, image.entry.value, sp.value);
     abort(); // enter does not return

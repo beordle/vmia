@@ -6,24 +6,10 @@
 
 enum { ARM_SIGRETURN = 3, MAX_EXPORTS = 4, STUB_BYTES = 16, FAST_CLOCK_WORDS = 48, DYNAMIC_ENTRIES = 10 };
 enum { SH_TEXT = 1, SH_STRINGS, SH_SYMBOLS, SH_HASH, SH_VERSIONS, SH_DEFINITIONS, SH_DYNAMIC, SH_NAMES, SH_COUNT };
-enum { SHT_PROGBITS = 1, SHT_STRTAB = 3, SHT_HASH = 5, SHT_DYNAMIC = 6, SHT_DYNSYM = 11,
-       SHT_VERDEF = 0x6ffffffd, SHT_VERSYM = 0x6fffffff, SHF_ALLOC = 2, SHF_EXEC = 4 };
+enum { SHT_PROGBITS = 1, SHT_STRTAB = 3, SHT_HASH = 5, SHT_DYNAMIC = 6,
+       SHT_VERDEF = 0x6ffffffd, SHT_VERSYM = 0x6fffffff };
 enum { DT_NULL, DT_HASH = 4, DT_STRTAB, DT_SYMTAB, DT_STRSZ = 10, DT_SYMENT, DT_SONAME = 14,
        DT_VERSYM = 0x6ffffff0, DT_VERDEF = 0x6ffffffc, DT_VERDEFNUM };
-
-typedef struct {
-    uint32_t name, type;
-    uint64_t flags, addr, offset, size;
-    uint32_t link, info;
-    uint64_t align, entsize;
-} Section;
-
-typedef struct {
-    uint32_t name;
-    uint8_t info, other;
-    uint16_t section;
-    uint64_t value, size;
-} Symbol;
 
 typedef struct {
     uint16_t version, flags, index, count;
@@ -39,16 +25,16 @@ typedef struct {
     unsigned char code[MAX_EXPORTS][STUB_BYTES];
     uint32_t fast_clock[FAST_CLOCK_WORDS];
     char strings[160];
-    Symbol symbols[MAX_EXPORTS + 1];
+    ElfSymbol symbols[MAX_EXPORTS + 1];
     uint32_t hash[3 + MAX_EXPORTS + 1];
     uint16_t versions[MAX_EXPORTS + 1];
     VersionDefinition definitions[2];
     Dynamic dynamic[DYNAMIC_ENTRIES];
     char section_names[96];
-    Section sections[SH_COUNT];
+    ElfSectionHeader sections[SH_COUNT];
 } Vdso;
 
-_Static_assert(sizeof(Section) == 64 && sizeof(Symbol) == 24 && sizeof(VersionDefinition) == 28,
+_Static_assert(sizeof(VersionDefinition) == 28,
                "vDSO ELF table layout");
 _Static_assert(sizeof(Vdso) <= VDSO_VVAR_OFFSET, "vDSO metadata fits before VDSO_VVAR_OFFSET");
 _Static_assert(VDSO_VVAR_OFFSET + sizeof(VdsoClockData) <= 4096, "vDSO + vvar fits in one 4 KiB page");
@@ -176,7 +162,7 @@ int guest_vdso_build(void *page, size_t page_size, GuestMachine machine, uint32_
     elf->header = (ElfHeader){.ident = {0x7f, 'E', 'L', 'F', 2, 1, 1}, .type = ELF_DYN,
         .machine = machine, .version = 1, .phoff = OFFSET(program), .shoff = OFFSET(sections),
         .ehsize = sizeof(ElfHeader), .phentsize = sizeof(ElfProgramHeader), .phnum = 2,
-        .shentsize = sizeof(Section), .shnum = SH_COUNT, .shstrndx = SH_NAMES};
+        .shentsize = sizeof(ElfSectionHeader), .shnum = SH_COUNT, .shstrndx = SH_NAMES};
     elf->program[0] = (ElfProgramHeader){.type = PT_LOAD, .flags = GUEST_READ | GUEST_EXEC,
         .filesz = VDSO_VVAR_OFFSET + sizeof(VdsoClockData),
         .memsz = VDSO_VVAR_OFFSET + sizeof(VdsoClockData), .align = page_size};
@@ -216,15 +202,15 @@ int guest_vdso_build(void *page, size_t page_size, GuestMachine machine, uint32_
         }
         uint64_t sym_val = (arm && i == 0) ? OFFSET(fast_clock) : (OFFSET(code) + i * STUB_BYTES);
         uint64_t sym_sz = (arm && i == 0) ? fast_clock_size : stub_size;
-        elf->symbols[i + 1] = (Symbol){.name = add_string(elf->strings, &strings, names[i]),
-            .info = 0x12, .section = SH_TEXT, .value = sym_val, .size = sym_sz};
+        elf->symbols[i + 1] = (ElfSymbol){.name = add_string(elf->strings, &strings, names[i]),
+            .info = 0x12, .shndx = SH_TEXT, .value = sym_val, .size = sym_sz};
         elf->versions[i + 1] = 2;
         elf->hash[4 + i] = i + 1 == count ? 0 : (uint32_t)i + 2;
     }
     elf->definitions[0] = (VersionDefinition){1, 1, 1, 1, elf_hash(soname), 20, sizeof(VersionDefinition), soname_offset, 0};
     elf->definitions[1] = (VersionDefinition){1, 0, 2, 1, elf_hash(version), 20, 0, version_offset, 0};
     const Dynamic dynamic[] = {{DT_HASH, OFFSET(hash)}, {DT_STRTAB, OFFSET(strings)}, {DT_STRSZ, strings},
-        {DT_SYMTAB, OFFSET(symbols)}, {DT_SYMENT, sizeof(Symbol)}, {DT_SONAME, soname_offset},
+        {DT_SYMTAB, OFFSET(symbols)}, {DT_SYMENT, sizeof(ElfSymbol)}, {DT_SONAME, soname_offset},
         {DT_VERSYM, OFFSET(versions)}, {DT_VERDEF, OFFSET(definitions)}, {DT_VERDEFNUM, 2}, {DT_NULL, 0}};
     _Static_assert(sizeof(dynamic) == sizeof(elf->dynamic), "vDSO dynamic entries");
     memcpy(elf->dynamic, dynamic, sizeof(dynamic));
@@ -232,10 +218,10 @@ int guest_vdso_build(void *page, size_t page_size, GuestMachine machine, uint32_
     size_t text_bytes = count * STUB_BYTES + (arm ? sizeof(elf->fast_clock) : 0);
 #define SECTION(kind, member, bytes, attrs, linked, extra, alignment, entsize) \
     {0, kind, attrs, OFFSET(member), OFFSET(member), bytes, linked, extra, alignment, entsize}
-    Section sections[] = {{0},
+    ElfSectionHeader sections[] = {{0},
         SECTION(SHT_PROGBITS, code, text_bytes, SHF_ALLOC | SHF_EXEC, 0, 0, 4, 0),
         SECTION(SHT_STRTAB, strings, strings, SHF_ALLOC, 0, 0, 1, 0),
-        SECTION(SHT_DYNSYM, symbols, (count + 1) * sizeof(Symbol), SHF_ALLOC, SH_STRINGS, 1, 8, sizeof(Symbol)),
+        SECTION(SHT_DYNSYM, symbols, (count + 1) * sizeof(ElfSymbol), SHF_ALLOC, SH_STRINGS, 1, 8, sizeof(ElfSymbol)),
         SECTION(SHT_HASH, hash, (4 + count) * sizeof(uint32_t), SHF_ALLOC, SH_SYMBOLS, 0, 4, 4),
         SECTION(SHT_VERSYM, versions, (1 + count) * sizeof(uint16_t), SHF_ALLOC, SH_SYMBOLS, 0, 2, 2),
         SECTION(SHT_VERDEF, definitions, sizeof(elf->definitions), SHF_ALLOC, SH_STRINGS, 2, 4, 0),

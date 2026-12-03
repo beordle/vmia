@@ -5,6 +5,8 @@
 //   smoke            run every check, print "ok NAME" or "FAIL NAME: ...", exit 0 if all pass
 //   smoke exit N     exit with status N
 //   smoke fault      dereference a null pointer
+//   smoke insn       run the instructions an instruction policy covers (CPUID, RDTSC, RDTSCP,
+//                    RDRAND) and print what they return, for tests/linux/run.sh to compare
 
 #define _GNU_SOURCE
 #include <errno.h>
@@ -181,8 +183,28 @@ static void check_process(void) {
     report("getcwd", getcwd(cwd, sizeof(cwd)) && cwd[0] == '/', "getcwd");
 }
 
+static int run_policed_instructions(void) {
+    unsigned eax = 1, ebx, ecx = 0, edx;
+    __asm__ volatile("cpuid" : "+a"(eax), "=b"(ebx), "+c"(ecx), "=d"(edx));
+    printf("cpuid-1-ecx %#x\n", ecx);
+    unsigned lo, hi, aux;
+    __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
+    uint64_t first = (uint64_t)hi << 32 | lo;
+    __asm__ volatile("rdtscp" : "=a"(lo), "=d"(hi), "=c"(aux));
+    uint64_t second = (uint64_t)hi << 32 | lo;
+    printf("tsc %s\n", second >= first ? "advances" : "goes back");
+    unsigned long long wide = 0;
+    unsigned narrow = 0;
+    unsigned char wide_ok = 0, narrow_ok = 0;
+    __asm__ volatile("rdrand %0\n\tsetc %1" : "=r"(wide), "=qm"(wide_ok) : : "cc");
+    __asm__ volatile("rdrand %0\n\tsetc %1" : "=r"(narrow), "=qm"(narrow_ok) : : "cc");
+    printf("rdrand %s\n", wide_ok && narrow_ok ? "ready" : "not ready");
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[1], "exit")) return atoi(argv[2]);
+    if (argc == 2 && !strcmp(argv[1], "insn")) return run_policed_instructions();
     if (argc == 2 && !strcmp(argv[1], "fault")) {
         volatile int *null = NULL;
         return *null;

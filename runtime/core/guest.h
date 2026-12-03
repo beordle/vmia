@@ -46,6 +46,19 @@ const char *elf_plan(const unsigned char *bytes, size_t size, GuestMachine machi
 const char *elf_plan_executable(const unsigned char *bytes, size_t size, GuestMachine machine, ElfImage *image);
 const char *elf_plan_library(const unsigned char *bytes, size_t size, GuestMachine machine, ElfImage *image);
 void elf_plan_destroy(ElfImage *image);
+// The code of one loaded image (a program or library): its executable memory lies in
+// [start, end), and `entries` are known entry points into it, such as the ELF entry and the
+// addresses elf_function_addresses finds. Engines that translate ahead of time start there.
+typedef struct {
+    uint64_t start, end;
+    const uint64_t *entries;
+    size_t entry_count;
+} GuestCodeImage;
+
+// The addresses of the functions the image's symbol tables (.symtab, .dynsym) define, plus `bias`:
+// entry points of its code for engines that translate ahead of time. Returns a malloc'ed array
+// with *count entries, or NULL when there are none (stripped images have only .dynsym, or none).
+uint64_t *elf_function_addresses(const unsigned char *bytes, size_t size, uint64_t bias, size_t *count);
 int guest_initial_stack(const ElfImage *image, GuestRegion stack, unsigned char *storage,
                         size_t page_size, GuestAddress interpreter_base, GuestAddress vdso, uint64_t hwcap,
                         const unsigned char random[16],

@@ -5,34 +5,19 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { SECTION_SYMTAB = 2, SECTION_RELA = 4, SECTION_NOBITS = 8,
-       SECTION_INIT_ARRAY = 14, SECTION_FINI_ARRAY = 15, SECTION_PREINIT_ARRAY = 16,
-       SECTION_ALLOC = 2, ARM64_ABS64 = 257, MAX_REBASE_PATCHES = 1 << 20 };
-
-typedef struct {
-    uint32_t name, type;
-    uint64_t flags, address, offset, size;
-    uint32_t link, info;
-    uint64_t alignment, entry_size;
-} Section;
-
-typedef struct {
-    uint32_t name;
-    unsigned char info, other;
-    uint16_t section;
-    uint64_t value, size;
-} Symbol;
+enum { SHT_RELA = 4, SHT_INIT_ARRAY = 14, SHT_FINI_ARRAY = 15, SHT_PREINIT_ARRAY = 16,
+       ARM64_ABS64 = 257, MAX_REBASE_PATCHES = 1 << 20 };
 
 typedef struct { uint64_t address, info; int64_t addend; } Rela;
 
-_Static_assert(sizeof(Section) == 64 && sizeof(Symbol) == 24 && sizeof(Rela) == 24, "ELF rebase records");
+_Static_assert(sizeof(Rela) == 24, "ELF rebase records");
 
 static bool fits(uint64_t start, uint64_t size, uint64_t address, uint64_t width) {
     return address >= start && address - start <= size && width <= size - (address - start);
 }
 
-static Section read_section(const unsigned char *table, size_t index) {
-    Section result;
+static ElfSectionHeader read_section(const unsigned char *table, size_t index) {
+    ElfSectionHeader result;
     memcpy(&result, table + index * sizeof(result), sizeof(result));
     return result;
 }
@@ -72,15 +57,15 @@ static bool add_patch(ElfRebasePlan *plan, size_t *capacity, uint64_t address, u
 }
 
 static const char *scan_relocations(const unsigned char *bytes, size_t size, const ElfImage *image,
-                                    const unsigned char *table, size_t sections, Section relocs,
+                                    const unsigned char *table, size_t sections, ElfSectionHeader relocs,
                                     ElfRebasePlan *plan, size_t *capacity) {
     if (relocs.info >= sections || relocs.link >= sections) return "invalid static relocation section indexes";
-    Section destination = read_section(table, relocs.info);
-    if (!(destination.flags & SECTION_ALLOC)) return NULL;
-    Section symbols = read_section(table, relocs.link);
-    if (symbols.type != SECTION_SYMTAB || symbols.entry_size != sizeof(Symbol) ||
-        symbols.size % sizeof(Symbol) || !fits(0, size, symbols.offset, symbols.size) ||
-        relocs.entry_size != sizeof(Rela) || relocs.size % sizeof(Rela) || !fits(0, size, relocs.offset, relocs.size))
+    ElfSectionHeader destination = read_section(table, relocs.info);
+    if (!(destination.flags & SHF_ALLOC)) return NULL;
+    ElfSectionHeader symbols = read_section(table, relocs.link);
+    if (symbols.type != SHT_SYMTAB || symbols.entsize != sizeof(ElfSymbol) ||
+        symbols.size % sizeof(ElfSymbol) || !fits(0, size, symbols.offset, symbols.size) ||
+        relocs.entsize != sizeof(Rela) || relocs.size % sizeof(Rela) || !fits(0, size, relocs.offset, relocs.size))
         return "invalid static relocation or symbol table";
     for (size_t offset = 0; offset < relocs.size; offset += sizeof(Rela)) {
         Rela r;
@@ -90,14 +75,14 @@ static const char *scan_relocations(const unsigned char *bytes, size_t size, con
             return "narrow absolute relocation needs instruction or data rewriting";
         if (kind != ARM64_ABS64) continue;
         size_t index = r.info >> 32;
-        if (index >= symbols.size / sizeof(Symbol) || destination.type == SECTION_NOBITS ||
-            !fits(destination.address, destination.size, r.address, sizeof(uint64_t)))
+        if (index >= symbols.size / sizeof(ElfSymbol) || destination.type == SHT_NOBITS ||
+            !fits(destination.addr, destination.size, r.address, sizeof(uint64_t)))
             return "absolute relocation is outside its section";
-        Symbol symbol;
-        memcpy(&symbol, bytes + symbols.offset + index * sizeof(Symbol), sizeof(symbol));
-        if (symbol.section == 0xfff1) continue; // SHN_ABS names a constant.
-        if (!symbol.section || symbol.section >= sections ||
-            !(read_section(table, symbol.section).flags & SECTION_ALLOC))
+        ElfSymbol symbol;
+        memcpy(&symbol, bytes + symbols.offset + index * sizeof(ElfSymbol), sizeof(symbol));
+        if (symbol.shndx == SHN_ABS) continue; // SHN_ABS names a constant.
+        if (!symbol.shndx || symbol.shndx >= sections ||
+            !(read_section(table, symbol.shndx).flags & SHF_ALLOC))
             return "absolute relocation does not name a loaded symbol";
         uint64_t target = symbol.value + (uint64_t)r.addend;
         uint64_t stored;
@@ -147,25 +132,25 @@ const char *elf_rebase_plan(const unsigned char *bytes, size_t size, const ElfIm
         if (segment.type == PT_DYNAMIC) return "native rebase requires a static fixed ELF";
     }
     if (!header.shoff && !header.shnum) return NULL;
-    if (!header.shnum || header.shentsize != sizeof(Section) ||
-        !fits(0, size, header.shoff, (uint64_t)header.shnum * sizeof(Section)))
+    if (!header.shnum || header.shentsize != sizeof(ElfSectionHeader) ||
+        !fits(0, size, header.shoff, (uint64_t)header.shnum * sizeof(ElfSectionHeader)))
         return "invalid ELF section table for rebase";
     const unsigned char *table = bytes + header.shoff;
     size_t capacity = 0;
     const char *error = NULL;
     for (size_t i = 1; i < header.shnum && !error; ++i) {
-        Section section = read_section(table, i);
-        if (section.type == SECTION_RELA) {
+        ElfSectionHeader section = read_section(table, i);
+        if (section.type == SHT_RELA) {
             error = scan_relocations(bytes, size, image, table, header.shnum, section, plan, &capacity);
-        } else if (section.type == SECTION_INIT_ARRAY || section.type == SECTION_FINI_ARRAY ||
-                   section.type == SECTION_PREINIT_ARRAY) {
-            if (!(section.flags & SECTION_ALLOC) || section.address > UINT64_MAX - section.size ||
+        } else if (section.type == SHT_INIT_ARRAY || section.type == SHT_FINI_ARRAY ||
+                   section.type == SHT_PREINIT_ARRAY) {
+            if (!(section.flags & SHF_ALLOC) || section.addr > UINT64_MAX - section.size ||
                 section.size % sizeof(uint64_t) || !fits(0, size, section.offset, section.size)) {
                 error = "invalid ELF constructor or destructor table";
                 break;
             }
             for (uint64_t at = 0; at < section.size; at += sizeof(uint64_t)) {
-                uint64_t target, address = section.address + at;
+                uint64_t target, address = section.addr + at;
                 if (!read_slot(bytes, image, address, &target)) {
                     error = "unmapped constructor or destructor slot";
                     break;

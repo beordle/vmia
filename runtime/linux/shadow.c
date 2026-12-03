@@ -1,5 +1,7 @@
-// The shadow engine on a Linux x86-64 host (linux/engine.h): the host side of
-// engine/shadow/x86_64.h.
+// The shadow and AOT engines on a Linux x86-64 host (linux/engine.h): the host side of
+// engine/shadow/x86_64.h. They differ only in that the AOT engine translates the program before
+// it starts (x86_shadow_translate_image), with translated images kept in the content cache
+// (host/posix/content_cache.h, kind "x86-64-image").
 //
 // Translated code reaches the thread's X86ThreadState through the GS base, which points to the
 // thread's LinuxGuestThread (its `self` and `engine_state` fields). The FS base stays the host's:
@@ -13,12 +15,16 @@
 #include "../arch/x86_64/shadow_abi.h"
 #include "../core/errno_map.h"
 #include "../engine/shadow/x86_64.h"
+#include "../host/posix/content_cache.h"
 
 #include <asm/prctl.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <time.h>
 #include <sys/mman.h>
+#include <sys/random.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -34,7 +40,11 @@ enum {
 static struct {
     LinuxSyscallHandler handler;
     uint64_t guest_low, guest_high;
+    const GuestCodeImage *images; // AOT: what x86_shadow_translate_image translates
+    size_t image_count;
 } engine;
+
+static const char cache_kind[] = "x86-64-image";
 
 // Each guest thread's translator state and the host stack its engine code runs on. The state is
 // first: the thread block's engine_state points to both.
@@ -61,13 +71,33 @@ static void protect_page(uint64_t page, int writable) {
     mprotect((void *)(uintptr_t)page, PAGE_BYTES, PROT_READ | PROT_EXEC | (writable ? PROT_WRITE : 0));
 }
 
-static _Noreturn void fault(uint64_t guest_rip, int translation_failed) {
+static _Noreturn void fault(uint64_t guest_rip, X86ShadowFault kind) {
     (void)guest_rip;
-    if (translation_failed) _exit(EXIT_WORKER_FAILURE);
-    // Executing memory that is not executable: SIGSEGV, with no guest handler to run.
-    signal(SIGSEGV, SIG_DFL);
-    raise(SIGSEGV);
-    _exit(128 + SIGSEGV);
+    if (kind == X86_SHADOW_FAULT_INTERNAL) _exit(EXIT_WORKER_FAILURE);
+    // There is no guest handler to run: the process ends with the signal, as on Linux.
+    int signal_number = kind == X86_SHADOW_FAULT_ILLEGAL ? SIGILL : SIGSEGV;
+    signal(signal_number, SIG_DFL);
+    raise(signal_number);
+    _exit(128 + signal_number);
+}
+
+// The counter emulated RDTSC reads: monotonic nanoseconds.
+static uint64_t read_tsc(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (uint64_t)now.tv_sec * 1000000000u + (uint64_t)now.tv_nsec;
+}
+
+static int random_bytes(void *buffer, size_t size) {
+    return getrandom(buffer, size, 0) == (ssize_t)size ? 0 : -1;
+}
+
+static int cache_load(const unsigned char key[32], void **data, size_t *size) {
+    return posix_content_cache_load(cache_kind, key, data, size);
+}
+
+static void cache_store(const unsigned char key[32], const void *data, size_t size) {
+    posix_content_cache_store(cache_kind, key, data, size);
 }
 
 static void on_fault(int signal, siginfo_t *info, void *context) {
@@ -88,6 +118,10 @@ static const char *shadow_init(const LinuxEngineConfig *config) {
         .allocate_code = allocate_code,
         .protect_page = protect_page,
         .fault = fault,
+        .policy = config->insn_policy,
+        .insn = {.read_tsc = read_tsc, .random = random_bytes},
+        .cache_load = cache_load,
+        .cache_store = cache_store,
         .trace = getenv("ELFRUN_SHADOW_TRACE") != NULL,
     };
     if (x86_shadow_init(&host)) return "cannot start the shadow engine";
@@ -103,6 +137,14 @@ static uint64_t fs_base(void) {
     uint64_t value = 0;
     syscall(SYS_arch_prctl, ARCH_GET_FS, &value);
     return value;
+}
+
+static const char *aot_init(const LinuxEngineConfig *config) {
+    const char *error = shadow_init(config);
+    if (error) return error;
+    engine.images = config->images;
+    engine.image_count = config->image_count;
+    return NULL;
 }
 
 static int shadow_attach(LinuxGuestThread *thread) {
@@ -146,9 +188,21 @@ uintptr_t x86_64_shadow_handle_syscall(X86ThreadState *state, uint64_t next_rip)
     return x86_shadow_lookup_or_translate(state->saved_rip);
 }
 
+static _Noreturn void aot_enter(LinuxGuestThread *thread, uint64_t entry, uint64_t sp) {
+    for (size_t i = 0; i < engine.image_count; ++i) x86_shadow_translate_image(&engine.images[i]);
+    shadow_enter(thread, entry, sp);
+}
+
 const LinuxEngine linux_shadow_engine = {
     .name = "shadow",
     .init = shadow_init,
     .attach = shadow_attach,
     .enter = shadow_enter,
+};
+
+const LinuxEngine linux_aot_engine = {
+    .name = "aot",
+    .init = aot_init,
+    .attach = shadow_attach,
+    .enter = aot_enter,
 };

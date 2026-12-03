@@ -130,3 +130,37 @@ const char *elf_plan_executable(const unsigned char *bytes, size_t size, GuestMa
 const char *elf_plan_library(const unsigned char *bytes, size_t size, GuestMachine machine, ElfImage *image) {
     return plan_image(bytes, size, machine, image, 1, 0);
 }
+
+uint64_t *elf_function_addresses(const unsigned char *bytes, size_t size, uint64_t bias, size_t *count) {
+    *count = 0;
+    ElfHeader header;
+    if (size < sizeof(header)) return NULL;
+    memcpy(&header, bytes, sizeof(header));
+    if (header.shentsize != sizeof(ElfSectionHeader) || header.shoff > size ||
+        (uint64_t)header.shnum * sizeof(ElfSectionHeader) > size - header.shoff)
+        return NULL;
+    uint64_t *addresses = NULL;
+    size_t capacity = 0;
+    for (uint16_t i = 0; i < header.shnum; ++i) {
+        ElfSectionHeader section;
+        memcpy(&section, bytes + header.shoff + (uint64_t)i * sizeof(section), sizeof(section));
+        if ((section.type != SHT_SYMTAB && section.type != SHT_DYNSYM) || section.entsize != sizeof(ElfSymbol) ||
+            section.offset > size || section.size > size - section.offset)
+            continue;
+        for (uint64_t offset = 0; offset + sizeof(ElfSymbol) <= section.size; offset += sizeof(ElfSymbol)) {
+            ElfSymbol symbol;
+            memcpy(&symbol, bytes + section.offset + offset, sizeof(symbol));
+            unsigned type = symbol.info & 0xfu;
+            if ((type != STT_FUNC && type != STT_GNU_IFUNC) || !symbol.shndx || !symbol.value) continue;
+            if (*count == capacity) {
+                size_t grown = capacity ? capacity * 2 : 64;
+                uint64_t *larger = realloc(addresses, grown * sizeof(*larger));
+                if (!larger) return addresses; // what was found so far
+                addresses = larger;
+                capacity = grown;
+            }
+            addresses[(*count)++] = symbol.value + bias;
+        }
+    }
+    return addresses;
+}

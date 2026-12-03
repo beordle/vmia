@@ -33,6 +33,15 @@
 
 > **进度（x86-64）。** 5.2 第 1 步已完成，并比原计划多走一步：`windows/x86_shadow.c` 移到 `engine/shadow/x86_64.c`，宿主原语经 `X86ShadowHost`（分配代码、保护页、可选的内存锁、故障），Windows（`windows/worker.c`）和 Linux（`linux/shadow.c`）共用同一份。每线程指针没有采用下文的 `shadow_host.inc` 宏方案，而是定成一个跨宿主的约定：GS 基址指向一个线程块，`X86_THREAD_BLOCK_SELF`（0x30）是块自身，`X86_THREAD_BLOCK_STATE`（0x28）是 `X86ThreadState*`。Windows 的 TEB 天然是这个形状；Linux 给每个 guest 线程一个 `LinuxGuestThread`；macOS x86-64 若需要也同样提供。调用约定差异由 `X86_ARG1..3`、`X86_CALL_SPACE` 宏吸收。这样汇编里没有宿主名字，也不需要按宿主选择的包含文件。
 
+> **进度（AOT）。** AOT 引擎不是第三份实现，而是影子引擎的预翻译模式，翻译器和代码银行完全共用：
+>
+> - **整镜像预翻译**（`engine/shadow/x86_64_image.c`，`x86_shadow_translate_image`）：输入是 `core/guest.h` 的 `GuestCodeImage`（镜像的代码范围加入口点：ELF 入口、`elf_function_addresses` 找到的函数符号）。从入口沿直接分支和调用返回地址递归下降，翻译进镜像自己的代码银行，结束后把镜像内的直接分支全部链接。只经指针可达的代码和运行期生成的代码在第一次跳到时翻译，任何 guest 指令都不会未经翻译就执行。
+> - **磁盘缓存**：键是 SHA-256（`core/sha256.c`），覆盖翻译器版本（`X86_TRANSLATOR_VERSION`）、指令策略、入口点、镜像代码区的地址、权限和内容。每个银行开头有一组跳板桩（`X86_STUB_*`），块经桩到达跳板，所以代码只依赖银行地址和 guest 地址；下次运行在同一地址映射银行即可原样使用，地址拿不到就当未命中。宿主只提供按键存取字节块（`X86ShadowHost.cache_load/cache_store`；POSIX 的实现是 `host/posix/content_cache.c`）。缓存条目整体校验（格式、键、载荷摘要、每个块和补丁的边界）后才使用。
+> - **指令策略**（`arch/x86_64/insn_policy.c`）：CPUID、RDTSC、RDTSCP、RDRAND、RDSEED 各自放行、模拟或禁止（SIGILL）。翻译器在这类指令处结束块，经 `x86_64_shadow_trap_trampoline` 交给引擎，此时全部 guest 寄存器都在 `X86ThreadState` 里。影子模式和 AOT 模式都执行同一张表；原地引擎拒绝非默认策略（以后可以用 Linux 的 `ARCH_SET_CPUID`、`PR_SET_TSC` 让原地引擎也拦截 CPUID 和 RDTSC，RDRAND 仍然拦不住）。
+> - **快照的安全点**：系统调用、陷入、间接分支未命中三处入口都已把全部 guest 寄存器存进 `X86ThreadState`，引擎持有线程状态；快照在这些点停住线程，由 core 序列化内存映射和 fd 表（尚未实现）。Linux worker 把 guest 地址空间上限固定在 2^46，guest 布局每次运行都相同，这既是缓存命中的前提，也是快照和重放的前提。
+>
+> Linux 上三个引擎（`ELFRUN_ENGINE=native|shadow|aot`）跑同一组测试（`tests/linux/run.sh`），另有缓存命中、策略模拟和禁止的测试。Windows 的 x64 影子构建用同一份引擎，但还没有接缓存和策略的宿主部分；Windows 的模式 (i)（构建期 profile 改写）以后可以由 AOT 模式取代。
+
 `windows/x86_shadow.c`（现 `engine/shadow/x86_64.c`）原来的形态最接近目标：它已经是一个独立模块，对外只有 `x86_shadow_init`、`x86_shadow_lookup_or_translate`、`x86_shadow_reset_all`、`x86_shadow_handle_veh`、`x86_shadow_stats` 五个函数，失效经 1.2 的 `ExecHooks`。但它直接调用 Win32 接口，并且它的进入汇编 `arch/x86_64/shadow_entry.S:120`、`210` 用 `gs:[0x30]` 取 Windows 的 TEB 来找线程状态。
 
 `fixed_native.c` 里除了引擎适配，还有三类不属于引擎的内容。它们在阶段 4 已经迁走，这里列出来是为了确认本阶段开始时它们确实不在了：

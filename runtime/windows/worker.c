@@ -482,9 +482,10 @@ static void shadow_protect_page(uint64_t page, int writable) {
 static void shadow_lock_memory(void) { AcquireSRWLockShared(&worker.memory_lock); }
 static void shadow_unlock_memory(void) { ReleaseSRWLockShared(&worker.memory_lock); }
 
-static _Noreturn void shadow_fault(uint64_t guest_rip, int translation_failed) {
+static _Noreturn void shadow_fault(uint64_t guest_rip, X86ShadowFault fault) {
     (void)guest_rip;
-    ExitProcess(translation_failed ? 125 : 139);
+    // The exit statuses of the signals Linux would kill the process with.
+    ExitProcess(fault == X86_SHADOW_FAULT_INTERNAL ? 125 : fault == X86_SHADOW_FAULT_ILLEGAL ? 132 : 139);
 }
 
 static LONG WINAPI shadow_write_watch(EXCEPTION_POINTERS *exception) {

@@ -7,6 +7,12 @@
 //           Dispatch, the guest owns the FS base (linux/native.c, Linux 5.11, FSGSBASE)
 //   shadow  guest code is translated block by block and runs from a code bank; system calls
 //           and the FS base are the translator's (engine/shadow/x86_64.c, linux/shadow.c)
+//   aot     the shadow engine with the program's code translated before it starts, or read back
+//           from the translation cache (engine/shadow/x86_64_image.c); later code, such as a
+//           JIT's, is translated as the shadow engine does
+//
+// The translating engines enforce an instruction policy (arch/x86_64/insn_policy.h); the native
+// engine refuses any policy but running every instruction.
 //
 // The worker picks one per process (worker.c, select_engine); the kernel layer behind the
 // LinuxSyscallHandler is the same for every engine.
@@ -14,6 +20,7 @@
 #include <signal.h>
 #include <stdint.h>
 
+#include "../arch/x86_64/insn_policy.h"
 #include "../core/guest.h"
 
 // One guest thread. While it runs, the GS base points here: the native engine's signal stub reads
@@ -39,6 +46,11 @@ typedef struct {
     const GuestMemory *memory;
     // Guest memory lies in [guest_low, guest_high); host memory lies above it.
     uint64_t guest_low, guest_high;
+    // The images loaded before the guest starts (the program), for engines that translate ahead
+    // of time. Valid until enter.
+    const GuestCodeImage *images;
+    size_t image_count;
+    X86InsnPolicy insn_policy;
 } LinuxEngineConfig;
 
 typedef struct {
@@ -55,6 +67,7 @@ typedef struct {
 
 extern const LinuxEngine linux_native_engine;
 extern const LinuxEngine linux_shadow_engine;
+extern const LinuxEngine linux_aot_engine;
 
 // Shared by the engines' attach: makes `thread` this host thread's guest thread, records the host
 // FS base and gives the thread a signal stack. Returns 0 or a negative Linux errno.
