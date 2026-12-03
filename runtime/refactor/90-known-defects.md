@@ -208,8 +208,12 @@ Guest sockets are host sockets. Those on the guest's own addresses (loopback, th
 | IPv6 SOCKS5 server for an `AF_INET` socket | the handshake runs on the guest's own host socket, which is IPv4: `EAFNOSUPPORT` | a separate host socket for the server, or an IPv6 one for every proxied socket |
 | Options lost after a failed proxied `connect` | the next `connect` takes a new host socket (`renew_handle`) | replay the options the guest set |
 | UDP association waits | the first proxied datagram of a nonblocking socket waits for the association with the locks dropped | an association state that `poll` reports |
-| DNS hook sees UDP only | a TCP query (`connect` to port 53) can only be routed, not answered | a stream answer path on the socket |
-| Configured handler has no DNS strategy | `KernelEgressConfig` leaves `dns_query` NULL | a handler with one of the strategies in 10-network.md |
+| ~~DNS hook sees UDP only~~ | ~~a TCP query (`connect` to port 53) can only be routed, not answered~~ | Done: the stream answer path (`core/socket.c`): with a DNS hook, a TCP connection to port 53 outside is answered by the kernel, each framed message through the hook |
+| ~~Configured handler has no DNS strategy~~ | ~~`KernelEgressConfig` leaves `dns_query` NULL~~ | Done: DNS rules (`ELFRUN_DNS`, `--dns`; `core/net/dns.h`) with fake-ip, remote, direct, static answers and blocks; fake-ip's names are the instance's (`core/net/dns_map.h`) and are in a snapshot |
+| DNS rules are fixed for the instance's life | the rules are read once, from the worker's setting | replace them through the broker; the rules hold no state, so swapping the value is enough |
+| No asynchronous DNS upstream | the hook must not block; `remote` and `direct` forward the query, and a TCP exchange waits with the locks dropped | a DoH/DoT strategy with an asynchronous completion of the queued answer |
+| fake-ip table of 4096 names | the name used longest ago gives its address up; a guest that kept that address gets `EHOSTUNREACH` | a larger table, or one that grows |
+| No launcher sets the egress audit callback | `KernelEgressConfig.audit` is a core interface | a log or broker sink in the launcher |
 | Credentials in the worker's memory | in-process engines share the address space with the guest | an out-of-process relay, or isolated host memory |
 | Windows AppContainer and a loopback SOCKS5 server | the container needs `--network` and blocks loopback | a server on another address; the engine-test build has no container |
 | Linux worker has no `AF_UNIX` sockets | `GuestSockets.local_path` is not set: names would be the host's, outside the guest's root | resolve names through the mount table |
