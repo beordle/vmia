@@ -116,3 +116,16 @@
 - `arch/x86_64/shadow_entry.S:92-94` 有一段像草稿的注释（"Wait: … No, gs:[0x28] is state!"），整理成对最终结论的说明。
 - `PERFORMANCE_HANDOFF.md:60` 把 `build_aarch64.sh` 写成了 `build_aarch64.py`。阶段 0.6。
 - native rebase 在代码里不依赖 Unicorn（`worker.c:1196`），但 `README.md:85` 和 `suite.py:1969-1971` 说它依赖。阶段 1.3 改正 `README.md` 和 `suite.py` 的说法。
+
+## 引擎待办（AOT 与指令策略之后）
+
+这些是已知没做完的部分，不是缺陷回归。
+
+| 待办 | 现状 | 处理 |
+| --- | --- | --- |
+| Windows x64 影子构建接入翻译缓存和指令策略 | `windows/worker.c` 的 `X86ShadowHost` 没有设 `cache_load`/`cache_store`、`policy`、`insn`；也没有调用 `x86_shadow_translate_image` | 单独立项：Win32 版内容缓存（`%LOCALAPPDATA%\elfrun`，`MoveFileEx` 原子替换），worker 增加 `aot` 模式 |
+| Windows 模式 (i)（构建期 profile 改写）改由 AOT 模式取代 | 仍是独立实现，见 05-engine.md | 阶段 5 |
+| 快照 | 安全点已具备（系统调用、陷入、查找未命中时 guest 寄存器都在 `X86ThreadState`）；core 尚不能序列化内存映射和 fd 表，也没有"请求所有线程停在安全点"的机制 | 单独立项 |
+| 原地引擎执行指令策略 | 原地引擎拒绝非默认策略。Linux 的 `ARCH_SET_CPUID`、`PR_SET_TSC` 可以让 CPUID、RDTSC 产生故障后由引擎模拟；RDRAND/RDSEED 无法拦截 | 单独立项 |
+| 动态加载的库也做 AOT | `x86_shadow_translate_image` 以镜像为单位，但目前只对启动时的主程序调用；`ld.so` 之后 `mmap` 的库在首次跳入时按影子方式翻译 | 随根文件系统和动态链接（06-hosts.md 6.3）：可执行的文件映射建立时调用 |
+| vDSO 的 AOT | vDSO 在首次调用时翻译 | 低优先级 |
