@@ -1,0 +1,90 @@
+# 路径解析：按节点查找和目录项缓存
+
+`kernel_path_resolve`（`core/fs.c`）把 guest 的路径解析成“哪个挂载、哪个目录节点、剩下的最后一个分量”。原来的实现每个分量都从文件系统根按整条路径重新问一遍（`ask_stat` 加 `host/posix/dir_fs.c:walk_path`），路径越深越慢（平方级）；overlay 在每一层再重复一遍；每次 stat 都调 `getuid`/`getgid`；权限检查对每个前缀再 stat 一次。`io.walk` 跑出原生的 14 倍以上，每个 guest 路径约 80 次 host 打开。
+
+## 1. 按节点查找
+
+`KernelFsOps` 新增三个操作（`core/fs.h`）：
+
+- `lookup(fs, dir, name, &stat, &child)`：在目录节点 `dir` 里查一个名字，像 Linux 的 `inode_operations.lookup`。返回它的 stat（不跟随链接）；是目录时还返回它的节点（host 上是 `O_PATH` 描述符，tmpfs 上是 inode）。一次调用只走一个分量。
+- `cache_policy(fs)`：这个文件系统的条目能缓存到什么程度（第 3 节）。
+- `revalidate(fs, dir, name, &cached)`：REVALIDATE 策略下，命中的条目是否还是同一个文件、没有变过。
+
+有 `lookup` 的文件系统，解析器按节点走：保留一个层级栈（`ResolveLevel`：节点、目录项、身份 `KernelNodeId {dev, ino}`、stat），每个分量从上一层的节点往下查；`..` 弹出一层，栈底之上才退回原来的 `describe`。搜索权限用 lookup 返回的属性检查，不再 stat 每个前缀。没有 `lookup` 的文件系统（procfs、overlay 等）照旧按路径问。
+
+挂载根和工作目录的身份（`KernelMount.root_id`、`KernelCwd.id`）第一次用到时 stat 一次，记在挂载和 cwd 里。
+
+最后一个分量**永远问文件系统本身**（打开、stat、创建都由 fs 的按路径操作完成），缓存只回答中间目录和链接的目标。所以缓存出错的后果只限于“走到哪个目录”，不会让一个已经删掉的文件被打开。
+
+实现了 `lookup` 的：`host/posix/dir_fs.c`、`windows/dir_fs.c`、`core/fs/imagefs.c`、`core/fs/tmpfs.c`。
+
+## 2. 目录项缓存（`core/dcache.h`、`core/dcache.c`）
+
+- 键：（文件系统指针，父目录的 `KernelNodeId`，名字）。按目录身份而不是路径做键：从不同 cwd 走到同一目录共用条目；目录改名后它下面的条目仍然正确。
+- 值：lookup 的 stat、链接目标（读过一次后）、目录的节点。负条目表示名字不存在。
+- 条目有引用计数；LRU 淘汰没有引用的条目（最多 16384 个），持有的打开节点最多 256 个（超出时只放掉节点，条目留着，下次用到再 lookup 一次取回节点）。
+- 缓存是本 host 进程的状态：所有线程共享，一个自旋锁保护；host fork 把它（连同描述符）复制给子进程，`kernel_dcache_forked` 在子进程里重置锁。
+
+## 3. 一致性和各文件系统的策略
+
+| 策略 | 含义 | 谁用 |
+| --- | --- | --- |
+| `NONE` | 不缓存（默认） | procfs、sysfs、devfs、`/dev` 的 host 目录、overlay、tmpfs、Windows 的 host 目录 |
+| `IMMUTABLE` | 名字和权限永远不变，永久保留 | imagefs（打包的 rootfs，Windows 和其他用 imagefs 的 rootfs） |
+| `TRUST` | 只有本实例会改它；本实例的修改通过日志通知所有进程 | Linux worker 的受限根（`ELFRUN_ROOT`）及其 upper 层，默认 |
+| `REVALIDATE` | 外部可能改它；命中时先 `revalidate` 一次（dev、ino、ctime 到纳秒、类型都相同才用），不存负条目 | Linux worker 的 host 根 `/`（没有 `ELFRUN_ROOT` 时），默认；`dir_fs_init` 的默认 |
+
+Linux worker 的策略可以用 `ELFRUN_ROOT_CACHE=trust|revalidate|none` 覆盖（`linux/worker.c:root_cache_policy`）。没有实例共享内存（没有日志）时 TRUST 按 REVALIDATE 处理。macOS 的 worker 用 `host/posix/dir_fs.c`，同一套代码和策略。
+
+**不用 inotify/fanotify。** 外部修改的处理只有两种：挂载声明信任（实例拥有的 rootfs），或者命中时廉价地按（dev, ino, ctime 纳秒）复核。TRUST 挂载上，外部对中间目录的修改（改名、删除、新建一个之前查过不存在的名字）在本实例下一次修改同一名字之前可能看不到；这是选择 TRUST 的代价，测试 `paths-external` 和 `test_dcache` 的外部修改部分记录了这一行为。
+
+### 本实例的修改
+
+每个改名字或权限的调用（创建、unlink、rename、link、symlink、mkdir、rmdir、mknod、chmod、chown、unix socket 的 bind 和删除）在文件系统完成之后调 `kernel_path_changed`（按目录加名字）或 `kernel_files_file_changed`（fchmod、fchown，按 inode）。它们失效本进程的条目，并写进实例共享内存里的日志（`KernelInstanceShared.dcache`，512 个事件的环）。事件有三种：NAME（目录的 dev、ino 和名字的哈希）、INODE（dev、ino：这个文件的所有条目和它里面的所有条目）、FLUSH。
+
+每次解析之前读日志（`kernel_dcache_sync`）。顺序保证：修改先完成再发布，读者先同步再解析，所以一个进程通过管道、wait 等得知另一个进程改了什么之后再解析路径，一定看得到。每个事件槽有序号（写时为 0，写完为序号加一，类似 seqlock）；读者落后超过 512 个事件，或读到正在被覆盖的槽，就清空整个缓存。
+
+改目录权限（chmod 一个目录）发 INODE 事件，权限检查读的属性立刻更新。guest 的 xattr 不影响缓存（属主 xattr guest 不能写）。
+
+## 4. host 目录：`dir_fs` 的快速路径
+
+`host/posix/dir_fs.c` 在一个调用里走自己的路径时（按路径的操作，以及没有缓存的挂载），用 `openat2` 一次打开前缀：从文件系统根开始用 `RESOLVE_IN_ROOT`，从别的目录开始用 `RESOLVE_BENEATH`，都加 `RESOLVE_NO_MAGICLINKS`。内核不支持时（`ENOSYS`）记住并退回逐个分量走。
+
+**只在一个挂载之内、且这个挂载下面没有子挂载时用。** dir_fs 拿到的路径都已经由 core 按挂载切开（core 在路上的每个挂载点都切换文件系统，`core/fs.h`），所以前缀里的一切都属于这个 dir_fs，一次 `openat2` 就够；core 给的前缀里也没有符号链接（core 自己跟随链接）。万一前缀里出现链接（外部刚改过），`openat2` 的处理和逐个分量的走法一样：`RESOLVE_IN_ROOT` 把绝对链接和 `..` 限制在 dir_fs 的根，`RESOLVE_BENEATH` 下越界返回 `EXDEV`，再由逐个分量的走法接手。这条规则写在 `walk_beneath` 的注释里。
+
+不用 `RESOLVE_CACHED`：它只在内核 dcache 全部命中时成功，否则返回 `EAGAIN`，冷路径上就多一次系统调用；而我们自己的缓存已经覆盖了热路径。
+
+最后一个分量的符号链接惰性处理：先用 `O_NOFOLLOW` 打开或 stat，是链接（`ELOOP` 或 `S_ISLNK`）才再走一遍。
+
+其他 host 侧的改动：`host_uid`/`host_gid` 缓存在原子变量里；属主 xattr 在 Linux 6.13 以上用 `getxattrat`（系统调用 464）直接按目录描述符读，不再拼 `/proc/self/fd/N` 路径，内核不支持时退回原来的方式。
+
+## 5. 快照
+
+缓存不进快照：`kernel_snapshot_restore` 一开始就清空缓存（`kernel_dcache_flush`），恢复的进程、Windows fork 的子进程、新 worker 都从空缓存开始。挂载根和 cwd 的身份在恢复后第一次用到时重新取得。
+
+## 6. 测试
+
+- `tests/core/test_dcache.c`：命中统计；rename、unlink、exchange 后的一致性；负条目；chmod、fchmod 后权限立即生效；`..` 不出根、符号链接循环；跨挂载；另一个进程（fork）的修改，包括日志溢出；TRUST 和 REVALIDATE 下的外部修改。
+- `tests/linux/smoke.c` 的 `paths` 和 `external`（`tests/linux/run.sh` 里的 `*-paths-*`）：三种策略下 guest 里父子进程互相看到对方的修改；REVALIDATE 下看到 host 在实例之外的改名。
+
+## 7. 测量
+
+`strace -f -c` 下运行 `micro -b 0 io.walk`（受限根，TRUST）：建 2201 个条目、走两遍、再删掉，约 11800 次 guest 路径调用。
+
+| host 系统调用 | 之前 | 之后 |
+| --- | --- | --- |
+| openat | 131250 | 2815 |
+| close | 131852 | 3414 |
+| newfstatat | 56627 | 10809 |
+| lgetxattr | 52627 | 0 |
+| getuid、getgid | 各 53231 | 0 |
+| readlinkat | 4604 | 0 |
+| 合计 | 496141 | 31150 |
+
+每次 guest 路径调用的 host 系统调用从约 42 次降到约 2.6 次，其中打开从约 11 次降到 0.24 次。
+
+## 8. 尚未完成
+
+- **overlay 还没有 `lookup`**，仍按路径解析、每层各走一遍（每层的 dir_fs 已经用上 openat2 快速路径，所以比原来便宜）。按节点查找并缓存层、whiteout 和 opaque 目录需要先解决一个问题：目录 copy-up 之后，持有旧节点（cwd、打开的目录、缓存的条目）的合并信息会过期。做法应当是像 Linux 的 ovl 那样让 overlay 的节点持有每层的节点，copy-up 时发 INODE 事件；那时 overlay 的策略取各层策略里最弱的一个。Windows worker 的 rootfs（tmpfs upper 加 imagefs lower）和 Linux 的 `ELFRUN_ROOT_UPPER` 都受这一点影响。
+- tmpfs 有 `lookup`，但策略是 NONE：共享 tmpfs（`/dev/shm`）的工作正在进行，等它稳定后 tmpfs 可以用 TRUST（它的所有修改都经过 core）。
+- Windows 的 host 目录（`windows/dir_fs.c`）有 `lookup`，策略是 NONE；要用 REVALIDATE，需要一个按 FileId 和 ChangeTime 的 `revalidate`。

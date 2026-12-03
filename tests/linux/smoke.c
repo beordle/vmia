@@ -285,7 +285,7 @@ static int make_overlay_lower(const char *top) {
     return 0;
 }
 
-// Path resolution through the directory entry cache (runtime/refactor/17-path-resolution.md): what
+// Path resolution through the directory entry cache (runtime/refactor/18-path-resolution.md): what
 // this process and its children change is seen at once, by both, whatever was resolved before.
 static int exists(const char *path) {
     struct stat status;
