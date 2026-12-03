@@ -354,7 +354,8 @@ static int64_t map_file(const WindowsLoader *loader, WindowsImage *image, const 
     return windows_mmap(&image->memory, &image->allocations, args);
 }
 
-// A shared mapping of the file open as `fd` (windows/memory.h): a host file's own pages; the
+// A shared mapping of the file open as `fd` (windows/memory.h): a host file's own pages, the
+// open's or the one that does its I/O (guest_resource_host_file: a FUSE passthrough's); the
 // bytes of an image file, which never changes; nothing else (ENODEV), since a copy of a file that
 // changes would not see the changes, nor make its own.
 static int64_t map_shared_file(WindowsImage *image, GuestFdTable *files, int fd, const uint64_t args[6]) {
@@ -366,11 +367,13 @@ static int64_t map_shared_file(WindowsImage *image, GuestFdTable *files, int fd,
         MmSource copy = {.host_file = -1, .contents = bytes, .length = size, .file = file};
         return windows_mmap_file(&image->memory, &image->allocations, args, &copy);
     }
+    // The host file behind the open file: itself, or a FUSE passthrough open's backing file.
+    const GuestFdResource *host = guest_resource_host_file(file);
     KernelStat status;
-    void *handle = windows_file_handle(file);
+    void *handle = windows_file_handle(host);
     int flags = handle && file->ops->get_flags ? file->ops->get_flags(file->metadata) : 0;
     if (flags & KOPEN_PATH) return -LINUX_EBADF;
-    if (!handle || file->ops->stat(file->metadata, &status) || (status.mode & 0170000) != 0100000)
+    if (!handle || host->ops->stat(host->metadata, &status) || (status.mode & 0170000) != 0100000)
         return -LINUX_ENODEV;
     // As Linux: the file must be open for reading, and for writing too to be written through.
     if ((flags & KOPEN_ACCMODE) == KOPEN_WRONLY) return -LINUX_EACCES;
