@@ -47,8 +47,15 @@ static inline int32_t windows_thread_tid(const KernelTask *task) {
 void windows_threads_for_each(void (*visit)(KernelTask *task, void *context), void *context);
 
 // A signal was posted that `task` may take: its interruptible wait, kernel (core/waiter.h) or host
-// (windows_wait_interruptible), ends.
+// (windows_wait_interruptible), ends, and guest code it runs stops at a safe point where the
+// engine can deliver signals (windows_threads_set_kick). Called with the registry locked, so the
+// thread stays.
 void windows_thread_interrupt(KernelTask *task);
+
+// The engine's part of windows_thread_interrupt: brings a thread that runs guest code to a safe
+// point. Called with the registry locked, from another thread or the thread itself. Optional:
+// without it, a thread takes its signals when its current system call ends.
+void windows_threads_set_kick(void (*kick)(WindowsGuestThread *thread));
 
 // Waits like WaitForMultipleObjects for any of `objects` (at most 63), or until a signal the
 // calling guest thread can take is posted: the index of the object, -LINUX_ETIMEDOUT once
