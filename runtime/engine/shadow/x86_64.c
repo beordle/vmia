@@ -24,6 +24,9 @@ typedef struct X86Block {
     uintptr_t shadow_pc; // the entry; the block's code starts X86_BLOCK_HEADER_BYTES before it
     size_t code_bytes;   // its header included
     int immutable;
+    // A block that is only run this once, by the thread it was translated for: its page could
+    // not be watched (translate), so the engine neither keeps nor links it.
+    int transient;
     struct X86Block *next_bucket;
     struct X86Block *next_all;
 } X86Block;
@@ -93,11 +96,13 @@ static struct {
     DirectPatch *patches;
     WatchPage *watch[X86_WATCH_BUCKETS];
     size_t watched_count;
-    // Pages made writable again after a watch, the latest 16 of them: a write another
-    // thread made at the same time faulted too, and is retried (x86_shadow_write_fault). A new
+    // Pages made writable again after a watch: a write another thread made at the same time
+    // faulted too, and is retried (x86_shadow_write_fault), however long ago that was. A new
     // watch or a change of the page (invalidate_range_locked) takes a page out.
-    uint64_t released[16];
-    size_t released_next;
+    WatchPage *released[X86_WATCH_BUCKETS];
+    size_t released_count;
+    // What translate hands out for a block it does not keep (X86Block.transient).
+    X86Block transient;
     uint64_t min_block_rip;
     uint64_t max_block_end;
     LoadedImage *images;
@@ -382,49 +387,75 @@ static void clear_table(void) {
         __atomic_store_n(&x86_shadow_table[i], (uintptr_t)empty_header, __ATOMIC_RELAXED);
 }
 
-// Takes the released pages in [start, end) out of engine.released.
-static void forget_released_locked(uint64_t start, uint64_t end) {
-    for (size_t i = 0; i < sizeof(engine.released) / sizeof(engine.released[0]); ++i)
-        if (engine.released[i] && engine.released[i] >= start && engine.released[i] < end) engine.released[i] = 0;
+// Sets of pages (the watched ones, the released ones): a hash of WatchPage records.
+static WatchPage **page_slot(WatchPage **set, uint64_t page) {
+    WatchPage **slot = &set[watch_bucket(page)];
+    while (*slot && (*slot)->page != page) slot = &(*slot)->next;
+    return slot;
 }
 
-// 0 marks a free entry: page 0, which no guest code is on, is never released.
-static int released_locked(uint64_t page) {
-    if (!page) return 0;
-    for (size_t i = 0; i < sizeof(engine.released) / sizeof(engine.released[0]); ++i)
-        if (engine.released[i] == page) return 1;
-    return 0;
-}
-
-static void watch_page_locked(uint64_t page) {
-    forget_released_locked(page, page + X86_PAGE_SIZE);
-    size_t b = watch_bucket(page);
-    for (WatchPage *w = engine.watch[b]; w; w = w->next)
-        if (w->page == page) return;
+// 1 when the page was not in the set and is now, 0 when it was, -1 without memory.
+static int page_add(WatchPage **set, size_t *count, uint64_t page) {
+    WatchPage **slot = page_slot(set, page);
+    if (*slot) return 0;
     WatchPage *w = new_record(sizeof(*w));
-    if (!w) return;
+    if (!w) return -1;
     w->page = page;
-    w->next = engine.watch[b];
-    engine.watch[b] = w;
-    ++engine.watched_count;
-    engine.host.protect_page(page, 0);
+    w->next = NULL;
+    *slot = w;
+    ++*count;
+    return 1;
 }
 
-static int unwatch_page_locked(uint64_t page) {
-    size_t b = watch_bucket(page);
-    WatchPage **slot = &engine.watch[b];
-    while (*slot) {
-        if ((*slot)->page == page) {
-            WatchPage *victim = *slot;
-            *slot = victim->next;
-            free_record(victim, sizeof(*victim));
-            --engine.watched_count;
-            return 1;
-        }
-        slot = &(*slot)->next;
-    }
-    return 0;
+// Whether the page was in the set.
+static int page_remove(WatchPage **set, size_t *count, uint64_t page) {
+    WatchPage **slot = page_slot(set, page);
+    WatchPage *victim = *slot;
+    if (!victim) return 0;
+    *slot = victim->next;
+    free_record(victim, sizeof(*victim));
+    --*count;
+    return 1;
 }
+
+// Takes the pages of [start, end) out of the set, in O(its size), calling `each` (when not NULL)
+// for each.
+static void page_remove_range(WatchPage **set, size_t *count, uint64_t start, uint64_t end, void (*each)(uint64_t)) {
+    if (!*count || end <= start) return;
+    uint64_t p0 = start & ~(uint64_t)(X86_PAGE_SIZE - 1), p1 = (end - 1) & ~(uint64_t)(X86_PAGE_SIZE - 1);
+    for (size_t b = 0; b < X86_WATCH_BUCKETS; ++b) {
+        WatchPage **slot = &set[b];
+        while (*slot) {
+            WatchPage *w = *slot;
+            if (w->page >= p0 && w->page <= p1) {
+                if (each) each(w->page);
+                *slot = w->next;
+                free_record(w, sizeof(*w));
+                --*count;
+            } else {
+                slot = &w->next;
+            }
+        }
+    }
+}
+
+static void page_remove_all(WatchPage **set, size_t *count) { page_remove_range(set, count, 0, UINT64_MAX, NULL); }
+
+// Watches a page for writes: 1 when it is watched now and was not, 0 when it was already, -1 when
+// it cannot be (no memory for the record, or the host could not make the page read-only).
+static int watch_page_locked(uint64_t page) {
+    page_remove(engine.released, &engine.released_count, page);
+    int added = page_add(engine.watch, &engine.watched_count, page);
+    if (added > 0 && engine.host.protect_page(page, 0)) {
+        page_remove(engine.watch, &engine.watched_count, page);
+        if (engine.host.trace)
+            fprintf(stderr, "elfrun-x86-shadow: cannot watch page %#llx for writes\n", (unsigned long long)page);
+        return -1;
+    }
+    return added;
+}
+
+static int unwatch_page_locked(uint64_t page) { return page_remove(engine.watch, &engine.watched_count, page); }
 
 // Whether guest_rip is in executable guest memory, and how much of it follows.
 static int exec_region(uint64_t guest_rip, size_t *avail_bytes, unsigned *perms_out) {
@@ -443,6 +474,12 @@ static int exec_region(uint64_t guest_rip, size_t *avail_bytes, unsigned *perms_
 }
 
 static void invalidate_range(uint64_t start, size_t size);
+
+// A page the engine no longer watches: writable again, as the guest's memory is.
+static void make_writable(uint64_t page) {
+    if (engine.host.protect_page(page, 1) && engine.host.trace)
+        fprintf(stderr, "elfrun-x86-shadow: cannot make page %#llx writable again\n", (unsigned long long)page);
+}
 static void no_op(void) {}
 
 // The XSAVE components the engine keeps for guest code while its own C code runs: x87, SSE, AVX
@@ -636,6 +673,7 @@ static X86Block *record_block(uint64_t guest_rip, size_t guest_bytes, uintptr_t 
     b->shadow_pc = shadow_pc;
     b->code_bytes = code_bytes;
     b->immutable = immutable;
+    b->transient = 0;
 
     size_t bkt = block_bucket(guest_rip);
     b->next_bucket = engine.buckets[bkt];
@@ -693,10 +731,27 @@ static X86Block *translate(uint64_t guest_rip, int *full) {
     int immutable = !(perms & GUEST_WRITE);
     // The translator needs the block's address before it emits it: the end of the bank's code.
     if (!bank_fits(bank_idx, X86_MAX_BLOCK_BYTES, 8 * X86_MAX_BLOCK_CELLS)) return NULL;
+    // Code that may change is watched before its bytes are read: a write after that faults and
+    // drops the block (x86_shadow_write_fault, which waits for the lock), and one before it is in
+    // the bytes read. The block may span the next page too (avail is at most 1024 bytes); that one
+    // is watched only for as long as the block turns out to need it. A page that cannot be
+    // watched leaves the block transient: run once, never kept or linked.
+    uint64_t first_page = guest_rip & ~(uint64_t)(X86_PAGE_SIZE - 1);
+    uint64_t last_page = (guest_rip + avail - 1) & ~(uint64_t)(X86_PAGE_SIZE - 1);
+    int watched[2] = {0, 0}, transient = 0;
+    for (uint64_t p = first_page; !immutable && p <= last_page; p += X86_PAGE_SIZE) {
+        watched[p != first_page] = watch_page_locked(p);
+        transient |= watched[p != first_page] < 0;
+    }
     unsigned char *bank = engine.banks[bank_idx], *dst = bank + engine.bank_used[bank_idx];
     X86TranslateRequest req = block_request(bank_idx, (uintptr_t)dst, guest_rip, avail, immutable);
     X86TranslateResult res = {0};
-    if (x86_64_translate_block(&req, &res)) return NULL;
+    int failed = x86_64_translate_block(&req, &res);
+    // A page it watched for nothing.
+    if (watched[1] > 0 && (failed || ((guest_rip + res.guest_bytes - 1) & ~(uint64_t)(X86_PAGE_SIZE - 1)) == first_page) &&
+        unwatch_page_locked(last_page))
+        engine.host.protect_page(last_page, 1);
+    if (failed) return NULL;
 
     // The block goes where it was translated for, which bank_fits made sure has room.
     size_t code_bytes = (res.code_bytes + 15u) & ~(size_t)15u, cell_bytes = 8 * res.cell_count;
@@ -713,13 +768,16 @@ static X86Block *translate(uint64_t guest_rip, int *full) {
     memcpy(dst, res.code, res.code_bytes);
     free(res.code);
 
-    if (!immutable) {
-        uint64_t p0 = guest_rip & ~(uint64_t)(X86_PAGE_SIZE - 1);
-        uint64_t p1 = (guest_rip + res.guest_bytes - 1) & ~(uint64_t)(X86_PAGE_SIZE - 1);
-        for (uint64_t p = p0; p <= p1; p += X86_PAGE_SIZE)
-            watch_page_locked(p);
+    if (transient) {
+        // No lookup finds it: its key matches no RIP.
+        uint64_t key = X86_TABLE_EMPTY_KEY;
+        memcpy(dst, &key, sizeof(key));
+        engine.transient = (X86Block){.guest_rip = guest_rip, .guest_bytes = res.guest_bytes,
+                                      .shadow_pc = (uintptr_t)dst + X86_BLOCK_HEADER_BYTES,
+                                      .code_bytes = res.code_bytes, .transient = 1};
+        ++engine.stats.blocks_translated;
+        return &engine.transient;
     }
-
     X86Block *b = record_block(guest_rip, res.guest_bytes, (uintptr_t)dst + X86_BLOCK_HEADER_BYTES,
                                res.code_bytes, immutable);
     if (b) ++engine.stats.blocks_translated;
@@ -1001,10 +1059,10 @@ static uintptr_t continue_at(X86ThreadState *state, uintptr_t patch_site) {
             x86_shadow_unlock();
             continue;
         }
-        publish_table_slot(rip, b->shadow_pc);
         // The branch is in code the thread ran since it last left the engine, which may have been
         // emptied for reuse since (recycle_locked).
-        if (patch_site && state->epoch > engine.retired_epoch) link_block(patch_site, b);
+        if (!b->transient) publish_table_slot(rip, b->shadow_pc);
+        if (patch_site && state->epoch > engine.retired_epoch && !b->transient) link_block(patch_site, b);
         uintptr_t pc = b->shadow_pc;
         leave_locked(state);
         x86_shadow_unlock();
@@ -1294,27 +1352,9 @@ static void invalidate_range_locked(uint64_t start, uint64_t size) {
         }
     }
 
-    forget_released_locked(start, end);
+    page_remove_range(engine.released, &engine.released_count, start, end, NULL);
     // 3. Remove any write-watched pages in [start, end) in O(watched_count), NOT O(size/4096)!
-    if (engine.watched_count) {
-        uint64_t p0 = start & ~(uint64_t)(X86_PAGE_SIZE - 1);
-        uint64_t p1 = (end - 1) & ~(uint64_t)(X86_PAGE_SIZE - 1);
-        for (size_t b = 0; b < X86_WATCH_BUCKETS; ++b) {
-            WatchPage **slot = &engine.watch[b];
-            while (*slot) {
-                uint64_t p = (*slot)->page;
-                if (p >= p0 && p <= p1) {
-                    engine.host.protect_page(p, 1);
-                    WatchPage *victim = *slot;
-                    *slot = victim->next;
-                    free_record(victim, sizeof(*victim));
-                    --engine.watched_count;
-                } else {
-                    slot = &(*slot)->next;
-                }
-            }
-        }
-    }
+    page_remove_range(engine.watch, &engine.watched_count, start, end, make_writable);
 }
 
 // Whether [start, start + size) holds executable guest memory. The callers of the hook (core/mm.c)
@@ -1355,15 +1395,8 @@ void x86_shadow_reset_all(void) {
         free_record(engine.patches, sizeof(DirectPatch));
         engine.patches = next;
     }
-    for (size_t i = 0; i < X86_WATCH_BUCKETS; ++i) {
-        while (engine.watch[i]) {
-            WatchPage *next = engine.watch[i]->next;
-            free_record(engine.watch[i], sizeof(WatchPage));
-            engine.watch[i] = next;
-        }
-    }
-    engine.watched_count = 0;
-    memset(engine.released, 0, sizeof(engine.released));
+    page_remove_all(engine.watch, &engine.watched_count);
+    page_remove_all(engine.released, &engine.released_count);
     engine.min_block_rip = 0;
     engine.max_block_end = 0;
     for (size_t i = 0; i < engine.bank_count; ++i) {
@@ -1387,11 +1420,13 @@ int x86_shadow_write_fault(uint64_t address) {
     int watched = unwatch_page_locked(page);
     if (watched) {
         invalidate_range_locked(page, X86_PAGE_SIZE);
-        engine.host.protect_page(page, 1);
         ++engine.stats.write_watch_faults;
-        engine.released[engine.released_next++ % (sizeof(engine.released) / sizeof(engine.released[0]))] = page;
+        // A page the host cannot make writable again: the write faults for the guest, which is
+        // what the page is like now, rather than forever.
+        if (engine.host.protect_page(page, 1)) watched = 0;
+        else page_add(engine.released, &engine.released_count, page);
     } else {
-        watched = released_locked(page);
+        watched = page_slot(engine.released, page)[0] != NULL;
     }
     kernel_mutex_unlock(&engine.lock);
     return watched;

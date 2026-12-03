@@ -115,7 +115,8 @@ typedef struct {
     // -1 when the memory is not available. Optional.
     int (*commit_code)(void *address, size_t size);
     // Makes one guest page read-only while code translated from it is live, and writable again.
-    void (*protect_page)(uint64_t page, int writable);
+    // Returns 0, or -1 when the host could not (Linux: the map count limit).
+    int (*protect_page)(uint64_t page, int writable);
     // Held around translation, so the guest memory map does not change meanwhile. Optional.
     void (*lock_memory)(void);
     void (*unlock_memory)(void);

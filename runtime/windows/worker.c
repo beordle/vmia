@@ -270,9 +270,9 @@ static int shadow_commit_code(void *address, size_t size) {
     return VirtualAlloc(address, size, MEM_COMMIT, PAGE_EXECUTE_READWRITE) == address ? 0 : -1;
 }
 
-static void shadow_protect_page(uint64_t page, int writable) {
+static int shadow_protect_page(uint64_t page, int writable) {
     DWORD old;
-    VirtualProtect((void *)(uintptr_t)page, 4096, writable ? PAGE_READWRITE : PAGE_READONLY, &old);
+    return VirtualProtect((void *)(uintptr_t)page, 4096, writable ? PAGE_READWRITE : PAGE_READONLY, &old) ? 0 : -1;
 }
 
 // The engine translates guest code under the address space's lock, read side: the lock the

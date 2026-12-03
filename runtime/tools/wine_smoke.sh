@@ -311,8 +311,9 @@ for engine in shadow aot; do
         problems=1
     fi
     # A storm of guest signals, each a kick of the thread (SuspendThread, SetThreadContext) anywhere
-    # in its translations. Fewer kicks than tests/linux/run.sh: each takes wine milliseconds.
-    for mode in 'kicks 1000'; do
+    # in its translations, and code another thread rewrites while three run it. Fewer kicks than
+    # tests/linux/run.sh: each takes wine milliseconds.
+    for mode in 'kicks 1000' 'smc 20000'; do
         jit_command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='$prefix' WINEDEBUG=-all ELFRUN_CACHE_DIR='$cache'"
         jit_command="$jit_command '$wine' '$worker' run --engine $engine '$(windows_path "$out/jit")' $mode"
         status=0
