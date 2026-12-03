@@ -7,10 +7,10 @@
 // the mask, alternate stack and thread-directed signals the thread's (KernelTask).
 //
 // Signals come in through kernel_signal_post, which a host signal handler may call: the host
-// catches every signal the guest does not ignore (HostProc.route_signal), and the kernel decides
-// as they arrive what they do, by the disposition and the receiving thread's mask. Signals the
-// guest sends go out through the host (HostProc.send_signal). They are delivered at the
-// end of a system call (kernel_syscall_exit), where the engine hands core/ the guest's registers:
+// catches every signal the guest does not ignore or a thread blocks (HostProc.route_signal), and
+// the kernel decides as they arrive what they do, by the disposition and the receiving thread's
+// mask. Signals the guest sends go out through the host (HostProc.send_signal). They are
+// delivered at the end of a system call (kernel_syscall_exit), where the engine hands core/ the guest's registers:
 // the call is restarted or fails with EINTR, and a frame for each handler goes on the guest's
 // stack (GuestAbi.signal_frame_push), which rt_sigreturn takes off again.
 //
@@ -112,8 +112,8 @@ typedef enum {
 // left (KERNEL_STOP_END) or is parked or ending (KERNEL_STOP_PARK); -EINTR when another thread's
 // execve ends `task` meanwhile: the dispatcher then ends it.
 int kernel_signal_stop_others(KernelTask *task, KernelStopHow how);
-// A thread left the list or parked: a kernel_signal_stop_others waiting looks again. Under the
-// thread list's locks.
+// A thread left the list or parked: every kernel_signal_stop_others waiting looks again (two wait
+// at once when an execve's begins during a freeze's). Under the thread list's locks.
 void kernel_signal_stop_woken(KernelProcess *process);
 
 // Snapshots (core/snapshot.h): kernel_signal_stop_others(freezer, KERNEL_STOP_PARK), after which
