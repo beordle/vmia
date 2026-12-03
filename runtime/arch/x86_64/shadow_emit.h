@@ -6,15 +6,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-typedef struct {
-    uint64_t key; // x86_table_key(guest RIP), or X86_TABLE_EMPTY_KEY
-    uintptr_t shadow_pc;
-} X86BlockEntry;
-
-_Static_assert(sizeof(X86BlockEntry) == 16, "X86BlockEntry size");
 _Static_assert(X86_TABLE_BITS == 16, "translated code indexes the table with 16-bit movzx");
-_Static_assert(offsetof(X86BlockEntry, key) == X86_ENTRY_KEY, "X86_ENTRY_KEY");
-_Static_assert(offsetof(X86BlockEntry, shadow_pc) == X86_ENTRY_SHADOW, "X86_ENTRY_SHADOW");
 
 // The lookup table's index and key for a guest RIP (shadow_abi.h); translated code computes the
 // same (shadow_emit.c, emit_indirect_jump).
@@ -51,6 +43,13 @@ typedef struct X86ThreadState {
     // Non-zero when a safe point is wanted (x86_shadow_request_safe_point): the dispatcher stops
     // there before it enters translated code again (shadow_entry.S, L_x86_restore_and_go).
     uint32_t safe_point;
+    // Non-zero from when the engine hands the thread a translation to run until it is back in the
+    // engine's code (shadow_entry.S clears it there): while it is set, the thread may run code
+    // the engine had when it was set (epoch, below), which the engine does not reuse meanwhile.
+    uint32_t running;
+    // Guest registers that translated code keeps aside while a guest instruction runs that uses
+    // RSP, so that they are never below it (shadow_emit.c, emit_scratch_save).
+    uint64_t stage[2];
     // The engine's own (engine/shadow/x86_64.c): whether the thread single-steps toward a safe
     // point, and a fault of translated code it is to report, at host PC fault_pc (0: none).
     uint32_t stepping;
@@ -58,6 +57,11 @@ typedef struct X86ThreadState {
     int32_t fault_signal, fault_code;
     uint64_t fault_address;
     int fault_after;
+    // The engine's list of threads (x86_shadow_thread_exit), and the engine's epoch when the
+    // thread last left it (running).
+    struct X86ThreadState *next_thread;
+    int listed;
+    uint64_t epoch;
     // The guest's PKRU, which RDPKRU and WRPKRU read and write when the guest's CPU has PKU
     // (engine/shadow/x86_64_system.c): the host's is never the guest's.
     uint32_t pkru;
@@ -73,6 +77,8 @@ _Static_assert(offsetof(X86ThreadState, saved_rflags) == X86_SAVED_RFLAGS, "X86_
 _Static_assert(offsetof(X86ThreadState, xsave_mask) == X86_XSAVE_MASK, "X86_XSAVE_MASK");
 _Static_assert(offsetof(X86ThreadState, xsave_buffer) == X86_XSAVE_BUFFER, "X86_XSAVE_BUFFER");
 _Static_assert(offsetof(X86ThreadState, safe_point) == X86_SAFE_POINT, "X86_SAFE_POINT");
+_Static_assert(offsetof(X86ThreadState, running) == X86_RUNNING, "X86_RUNNING");
+_Static_assert(offsetof(X86ThreadState, stage) == X86_STAGE, "X86_STAGE");
 
 // Where in its buffer a thread's XSAVE area is: XSAVE needs 64-byte alignment, which the thread
 // state itself need not have.
@@ -82,7 +88,7 @@ static inline unsigned char *x86_xsave_area(X86ThreadState *state) {
 
 // Bump whenever the code the translator emits for the same request changes: translations saved
 // to disk (engine/shadow/x86_64_image.c) are only reused by the same translator.
-#define X86_TRANSLATOR_VERSION 11
+#define X86_TRANSLATOR_VERSION 16
 
 typedef struct {
     const unsigned char *bytes; // Guest bytes starting at guest_rip
@@ -107,6 +113,11 @@ typedef struct {
     // The instruction set the guest is held to (abi/isa_policy.h); NULL holds it to none.
     const struct GuestIsaPolicy *isa;
     int immutable;              // Non-zero for read-only RX code (allows direct jump patching)
+    // Non-zero when the host builds exception frames (for faults and single steps) on the
+    // thread's own stack, right below the guest's red zone or even in it (Windows): translated
+    // code then keeps nothing it still needs below RSP (x86_64_staging_jump). Elsewhere it keeps
+    // guest registers below the red zone while it needs them, which costs less.
+    int frames_on_stack;
     // A position-independent translation (an AOT image's, engine/shadow/x86_64_image.c) when not
     // NULL: room for X86_MAX_BLOCK_RELOCATIONS, where the translator lists every place in the code
     // that depends on the guest's or the bank's address (X86Relocation) but the block's header.
@@ -216,5 +227,14 @@ uintptr_t x86_64_shadow_handle_trap(X86ThreadState *state, uint64_t guest_rip, u
 uintptr_t x86_64_shadow_safe_point(X86ThreadState *state);
 
 int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *out);
+
+// With frames_on_stack, translated code keeps nothing it still needs below the guest's RSP, except
+// across the last two instructions of an indirect branch, which raise RSP back to the guest's and
+// then jump through the slot just below it (`lea rsp, [rsp + 160]; jmp [rsp - 160]`; the
+// dispatcher's return into translated code ends the same way). Whoever single-steps translated
+// code must not step those (x86_shadow_steer): when `pc` is at either of them, this sets *rip to
+// where the jump goes and *rsp to the guest's RSP after it, reading the slot, and returns 1;
+// otherwise it returns 0. Without frames_on_stack the jump alone ends an indirect branch.
+int x86_64_staging_jump(const unsigned char *pc, uint64_t *rip, uint64_t *rsp);
 
 #endif
