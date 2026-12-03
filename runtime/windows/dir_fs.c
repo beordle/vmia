@@ -194,6 +194,29 @@ static int fs_stat(void *opaque, KernelFsNode dir, const char *path, int nofollo
     return error;
 }
 
+// One step of a walk (KernelFsOps.lookup): `name` opened relative to the directory's handle, as
+// NtCreateFile takes it, and kept open when it is a directory the walk goes on in.
+static int fs_lookup(void *opaque, KernelFsNode dir, const char *name, KernelStat *out, KernelFsNode *child) {
+    (void)opaque;
+    wchar_t leaf[NT_NAME_MAX];
+    int length = nt_encode_name(name, strlen(name), leaf);
+    if (length < 0) return length;
+    HANDLE parent = (HANDLE)dir.handle, handle;
+    NtStatus status = nt_open(parent, leaf, (size_t)length, FILE_READ_ATTRIBUTES | FILE_READ_EA, 0, NT_FILE_OPEN, 0,
+                              &handle);
+    if (status < 0 && nt_errno(status) == LINUX_EACCES)
+        status = nt_open(parent, leaf, (size_t)length, FILE_READ_ATTRIBUTES, 0, NT_FILE_OPEN, 0, &handle);
+    if (status < 0) return -nt_errno(status);
+    int error = nt_stat(handle, FILE_TYPE_DISK, out);
+    CloseHandle(handle);
+    if (error || !child || (out->mode & 0170000) != 0040000) return error;
+    // The node a walk goes on from, opened as walk_path opens the directories it passes through.
+    status = nt_open(parent, leaf, (size_t)length, FILE_TRAVERSE, 0, NT_FILE_OPEN, NT_FILE_DIRECTORY_FILE, &handle);
+    if (status < 0) return -nt_errno(status);
+    *child = (KernelFsNode){.handle = (uintptr_t)handle};
+    return 0;
+}
+
 static int fs_statfs(void *opaque, KernelFsNode dir, const char *path, KernelStatfs *out) {
     (void)opaque;
     HANDLE handle;
@@ -410,6 +433,7 @@ static int fs_snapshot(void *opaque, KernelFsSnapshot *out) {
 const KernelFsOps windows_dir_fs_ops = {
     .open = fs_open,
     .stat = fs_stat,
+    .lookup = fs_lookup,
     .statfs = fs_statfs,
     .readlink = fs_readlink,
     .mkdir = fs_mkdir,

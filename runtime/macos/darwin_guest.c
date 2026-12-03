@@ -1140,6 +1140,7 @@ static int sysv_open_backing(size_t total_size) {
         error = mount->ops->open
                     ? mount->ops->open(mount->fs, path.node, path.rest, KOPEN_RDWR | KOPEN_CREAT, 0600, &opened)
                     : -LINUX_EROFS;
+        if (!error) kernel_path_changed(&path);
         kernel_path_release(&path);
         if (error) return error;
         int host = darwin_file_mappable(kernel_opened_resource(&opened));

@@ -3,6 +3,7 @@
 // the host's memory.
 
 #include "instance.h"
+#include "dcache.h"
 #include "errno_map.h"
 #include "net/unix_socket.h"
 
@@ -51,6 +52,7 @@ int kernel_local_instance_init(KernelLocalInstance *local, KernelInstanceShared 
         memset(&shared->fuse, 0, sizeof(shared->fuse));
         memset(&shared->wake, 0, sizeof(shared->wake));
         memset(&shared->keepers, 0, sizeof(shared->keepers));
+        memset(&shared->dcache, 0, sizeof(shared->dcache));
         kernel_unix_format(&shared->unix_sockets);
         kernel_lease_format(&shared->leases);
         kernel_tmpfs_store_format(&shared->tmpfs);
@@ -62,7 +64,8 @@ int kernel_local_instance_init(KernelLocalInstance *local, KernelInstanceShared 
         .instance = {.processes = &local->processes, .loopback = local_loopback, .dns_map = &local->dns_map,
                      .channels = &local->channels, .mounts = &shared->mounts, .fuse = &shared->fuse,
                      .unix_sockets = &local->unix_sockets, .wake = &local->wake, .keepers = &shared->keepers,
-                     .leases = &shared->leases, .tmpfs = &shared->tmpfs},
+                     .leases = &shared->leases, .dcache = &shared->dcache,
+                     .tmpfs = &shared->tmpfs},
         .shared = shared,
         .dns_map = {.apply = local_dns_map}};
     kernel_ptable_attach(&local->processes, &shared->processes, host, context);
@@ -79,6 +82,7 @@ void kernel_local_instance_destroy(KernelLocalInstance *local) { kernel_wake_des
 void kernel_local_instance_forked(KernelLocalInstance *local) {
     kernel_wake_forked(&local->wake);
     kernel_unix_forked(&local->unix_sockets);
+    kernel_dcache_forked();
 }
 
 // ---- Keepers (core/instance.h) ------------------------------------------------------------------

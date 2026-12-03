@@ -53,6 +53,7 @@ core/net/unix_socket.c
 core/fd_table.c
 core/file_lock.c
 core/fs.c
+core/dcache.c
 core/sys_file.c
 core/sys_task.c
 core/sys_exec.c

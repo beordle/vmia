@@ -16,6 +16,7 @@
 // core/ follows the links of the paths it resolves, through the guest's mount table (core/fs.h);
 // this walk is what keeps a path inside the directory whatever the host changes under it.
 
+#include "../../core/dcache.h"
 #include "../../core/fs.h"
 #include "../../core/waiter.h"
 
@@ -28,6 +29,10 @@ typedef struct {
     ino_t root_ino;
     char host_path[KERNEL_PATH_MAX]; // where the directory is on the host, for describe
     const KernelBlockHooks *block;
+    // What the directory entry cache keeps of its names (KernelFsCachePolicy, core/dcache.h):
+    // KERNEL_FS_CACHE_REVALIDATE unless the worker says the instance owns the directory, and
+    // nothing outside it changes it (KERNEL_FS_CACHE_TRUST).
+    int cache;
 } DirFs;
 
 extern const KernelFsOps dir_fs_ops;
