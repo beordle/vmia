@@ -4,3 +4,10 @@
 # MAP_SHARED anonymous memory fails with ENOSYS on the Windows worker, so no mutex can be shared
 # with a fork child (refactor/90-known-defects.md).
 robust-mutex-process
+
+# Windows cannot stop a process (windows/signals.c default_action): SIGSTOP does nothing, so the
+# child never reads T.
+proc-child-stopped
+# The program a Windows worker runs is a host file that no guest mount names: a program exec'd
+# through /proc/self/exe is shown by that path, not by the file it leads to.
+proc-child-exe

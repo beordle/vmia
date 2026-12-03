@@ -2,7 +2,7 @@
 
 目的：把一个运行中的 guest 进程写成一个与宿主无关的文件，之后在同一台或另一台机器上的新 worker 里从停下的地方继续运行。guest 看不出自己被停过：寄存器、内存、打开的文件、信号状态、pid 和 tid、单调时钟都接得上。
 
-代码：`core/snapshot.{h,c}`（流格式、保存和恢复的全部逻辑）、`core/clock.{h,c}`（guest 时钟）、`core/sys_signal.c` 的 `kernel_signal_freeze`、`kernel_signal_park`、`kernel_signal_wait_parked`（冻结）、`abi/*/signal_frame.c` 的 `context_encode`/`context_decode`（寄存器记录）、各文件对象的 `KernelFileOps.snapshot` 和各文件系统的 `KernelFsOps.snapshot`，以及 Linux worker 里的接线（`linux/worker.c` 的"Snapshots"一节）。测试：`tests/core/test_snapshot.c`（流）、`tests/core/test_process_table.c`（进程表的字节往返）、`tests/linux/run.sh` 的快照部分（端到端，`tests/linux/snapshot.c`）。
+代码：`core/snapshot.{h,c}`（流格式、保存和恢复的全部逻辑）、`core/clock.{h,c}`（guest 时钟）、`core/sys_signal.c` 的 `kernel_signal_stop_others`（与 `execve` 共用的停线程原语）和它之上的 `kernel_signal_freeze`、`kernel_signal_park`、`kernel_signal_thaw`（冻结）、`abi/*/signal_frame.c` 的 `context_encode`/`context_decode`（寄存器记录）、各文件对象的 `KernelFileOps.snapshot` 和各文件系统的 `KernelFsOps.snapshot`，以及 Linux worker 里的接线（`linux/worker.c` 的"Snapshots"一节）。测试：`tests/core/test_snapshot.c`（流）、`tests/core/test_process_table.c`（进程表的字节往返）、`tests/linux/run.sh` 的快照部分（端到端，`tests/linux/snapshot.c`）、`tests/windows/test_thread_stop.c`（Windows 线程的冻结和放行）。
 
 ## 用法
 
@@ -97,10 +97,12 @@ guest 的 `CLOCK_MONOTONIC`、`_RAW`、`_COARSE` 和 `CLOCK_BOOTTIME` 等于宿�
 
 控制线程（`linux/worker.c` 的 `take_snapshot`）：
 
-1. 取 `KSYS_LOCK_SIGNAL`，调用 `kernel_signal_freeze(process, 1)`。它设 `process->freezing`，此后 `kernel_signal_deliverable` 对每个线程都报告一个 SIGSTOP 位，所以正在睡眠的等待以 `EINTR` 结束，之后经 `GuestAbi.syscall_restart` 重做；正在运行 guest 代码的线程被宿主信号打断，停到安全点。
-2. `kernel_signal_wait_parked` 等所有线程都停下，每 10 ms 再打断一次还在跑的线程（打断可能早于宿主调用开始睡眠）。
+1. 取 `KSYS_LOCK_SIGNAL`，调用 `kernel_signal_freeze(&control_task)`，即 `kernel_signal_stop_others(task, KERNEL_STOP_PARK)`。它设 `process->freezing`，此后 `kernel_signal_deliverable` 对每个线程都报告一个 SIGSTOP 位，所以正在睡眠的等待以 `EINTR` 结束，之后经 `GuestAbi.syscall_restart` 重做；正在运行 guest 代码的线程经 `HostThread.interrupt` 被打断，停到安全点。
+2. 同一个调用放下锁（`kernel_block_begin`）等所有线程都停下或正在结束：线程停下（`kernel_signal_park`）或离开线程表（`kernel_task_unlink`）时经 `kernel_signal_stop_woken` 叫醒它，每 10 ms 再打断一次还在跑的线程（打断可能早于宿主调用开始睡眠），返回前重新持锁。
 3. 线程在两个地方停下（`kernel_signal_park`）：`handle_syscall` 在系统调用退出之后，以及 `safe_point` 在投递信号之后。停下时 guest 寄存器完整地在 `task->regs` 里，线程不持有任何内核锁。
-4. 写快照，然后 `kernel_signal_freeze(process, 0)` 放行（`snapshot-exit` 则直接退出）。
+4. 写快照，然后 `kernel_signal_thaw(process)` 放行（`snapshot-exit` 则直接退出）。
+
+**与 `execve` 共用一个原语。** "让本进程的其他线程都离开 guest 代码并等它们做到"只有一份实现，`kernel_signal_stop_others(task, how)`（core/sys_signal.h）：标记线程、经 `HostThread.interrupt` 打断、等待时放锁和重新持锁、10 ms 的再打断、线程停下或离开时的唤醒都在这里。两个调用者只差处置：`execve` 的 `kernel_exec_end_threads` 用 `KERNEL_STOP_END`（标为 `exiting` 并挂 SIGKILL，线程到达内核时结束，等它们离开线程表），快照用 `KERNEL_STOP_PARK`（设 `freezing`，线程停在 `kernel_signal_park` 直到 `kernel_signal_thaw`）。宿主只需提供 `HostThread.interrupt`、在系统调用退出和安全点调用 `kernel_signal_park`、在线程结束时 `kernel_task_unlink`。Windows x64 worker 三者都有：`HostThread.interrupt` 是 `windows_thread_interrupt`（引擎的 kick、线程的中断事件、内核等待），`handle_syscall` 在 `kernel_syscall_exit` 之后、`shadow_safe_point` 在投递信号之后调用 `kernel_signal_park`，所以它的线程可以冻结和放行；`tests/windows/test_thread_stop.c`（Wine 下由 `tests/windows/run.sh` 运行）用真实的 Windows 线程验证：在 guest 代码里计算（经 kick 到安全点）、睡在 `windows_wait_interruptible`、睡在内核等待的线程都停下、冻结期间不动、放行后继续，第二次冻结照样停下，最后 `kernel_exec_end_threads` 用同一原语结束它们。Windows 上还没有触发冻结的控制通道，也没有保存和恢复（见下面的 Windows 一节）。
 
 控制线程有自己的 `KernelTask`（不链入进程），它屏蔽全部信号，用 `read()` 读 FIFO 而不用 stdio：`fork` 前的 `fflush(NULL)` 会等待它正在读的 stdio 流。
 
@@ -151,4 +153,4 @@ Windows 不需要恢复。`windows/fork.c` 的 fork 本质上也是快照（父�
 | 其他线程状态 | 间隔定时器（`setitimer`、POSIX 定时器）不保存（robust list 的头在进程表里，随表保存和恢复）；rlimit（fd 上限除外）和凭据取新 worker 的 |
 | AOT | 恢复后镜像按影子方式在首次跳入时翻译，不重新做 AOT |
 | 进程表的字节 | 按宿主字节序写入（所有支持的宿主都是小端序） |
-| macOS 和 Windows worker | 尚未接入保存和恢复 |
+| macOS 和 Windows worker | 尚未接入保存和恢复；Windows x64 worker 的线程已能冻结和放行（`kernel_signal_park`），但没有触发拍摄的控制通道；Windows ARM64 worker 没有线程表，不能冻结；静态配置的 x64 worker 没有 kick，在 guest 代码里计算的线程要等它进入内核才停下 |

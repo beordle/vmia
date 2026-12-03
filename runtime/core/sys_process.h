@@ -11,6 +11,7 @@
 
 #include "fd_table.h"
 #include "process_table.h"
+#include "sys_exec.h"
 #include "sys_task.h"
 #include "task.h"
 
@@ -18,9 +19,17 @@
 KernelProcessTable *kernel_process_table(const KernelProcess *process);
 
 // The instance's first process: `task` is its first thread, `host` and `host_thread` what the
-// host knows them by, `program` the path of what it runs. Gives the process its pid (1 in a new
-// instance) and the thread its tid. 0 or a negative errno.
-int kernel_process_start(KernelTask *task, int64_t host, int64_t host_thread, const char *program);
+// host knows them by, `program` what it runs (kernel_process_show), or NULL when the host chooses
+// it later. Gives the process its pid (1 in a new instance) and the thread its tid. 0 or a
+// negative errno.
+int kernel_process_start(KernelTask *task, int64_t host, int64_t host_thread, const KernelExec *program);
+
+// The process runs `program` now: its name, executable and arguments go to the table, where
+// other processes' /proc/PID reads them (kernel_ptable_set_program); its own /proc/self shows
+// them from its own memory (kernel_program_show). kernel_process_start and kernel_process_exec
+// call it; a host calls it itself for a first program it chooses after kernel_process_start.
+// Nothing without a table.
+void kernel_process_show(KernelProcess *process, const KernelExec *program);
 
 // In a new process that fork made of its parent, which handed it `pid` (the clone's
 // KernelCloneArgs.pid): `task`, the thread that forked, is its only thread now.
@@ -35,18 +44,15 @@ int64_t kernel_clone_task(KernelTask *task, const KernelCloneArgs *request, int 
                           void *context);
 
 // execve, once the new program is known to be loadable: every other thread of the process ends,
-// as Linux's de_thread ends them. Each is marked exiting, gets SIGKILL and is interrupted
-// (kernel_signal_end_others), and the host ends it where it next reaches the kernel: a system
-// call's entry or end (the dispatcher returns GUEST_EXIT_THREAD for it), or a safe point of its
-// engine. Meanwhile `task` lets go of its locks (kernel_block_begin) and waits for each to leave
-// the thread list (kernel_task_unlink), interrupting the ones left again now and then; it holds
-// its locks again on return. 0 once `task` is the only thread, or -EINTR when another thread's
-// execve ends `task` first: the dispatcher then ends it.
+// as Linux's de_thread ends them: kernel_signal_stop_others(task, KERNEL_STOP_END)
+// (core/sys_signal.h). The thread holds its call's locks again on return. 0 once `task` is the
+// only thread, or -EINTR when another thread's execve ends `task` first: the dispatcher then ends
+// it.
 int kernel_exec_end_threads(KernelTask *task);
 
-// execve went past the point of no return in `task`: the process runs `program` now, and the
-// thread is its first one, whose tid is the pid.
-void kernel_process_exec(KernelTask *task, const char *program);
+// execve went past the point of no return in `task`: the process runs `program` now
+// (kernel_process_show), and the thread is its first one, whose tid is the pid.
+void kernel_process_exec(KernelTask *task, const KernelExec *program);
 
 // A thread ends, its process's last one too: the futexes its robust list holds are released
 // (kernel_futex_exit_robust_list), and a thread other than the first leaves the table. The host

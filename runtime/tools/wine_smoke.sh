@@ -1,16 +1,20 @@
 #!/bin/sh
 # Runs the guest smoke test (tests/linux/smoke.c) with the Windows x64 shadow worker under wine,
-# and compares the checks that fail with the list of known failures.
+# with each of its engines (--engine shadow, then aot), and compares the checks that fail with the
+# list of known failures.
 #
 #   sh runtime/tools/wine_smoke.sh [OUT_DIR]
 #
 # The worker is the engine-test build (windows/build_x86_64_shadow.sh --engine-test), which runs
 # the guest without an AppContainer, since wine has none. The run fails when a check fails that
 # is not in tests/windows/smoke_expected_failures.txt, or when the guest does not finish, and it
-# names the listed checks that pass now so that they can be taken off the list. It then runs the
-# smoke test's instruction set checks (smoke isa) on an x86-64-v2 guest CPU, as tests/linux/run.sh
-# does with the Linux worker, and its overlay checks with the root an overlay over a rootfs pack
-# (--rootfs-writable), when python3 is there to pack it.
+# names the listed checks that pass now so that they can be taken off the list. The AOT pass starts
+# with an empty translation cache (ELFRUN_CACHE_DIR=OUT_DIR/cache), which its fork children and
+# execve already read from; a later run must then find the program there ("aot cache hit"). It
+# then runs the smoke test's instruction set checks (smoke isa) on an x86-64-v2 guest CPU, as
+# tests/linux/run.sh does with the Linux worker, and its overlay checks with the root an overlay
+# over a rootfs pack (--rootfs-writable), when python3 is there to pack it, and the FUSE test
+# (tests/linux/fuse.c): a daemon and its clients in separate guest processes.
 #
 # Environment:
 #   ZIG         zig executable (default: zig on PATH)
@@ -51,66 +55,117 @@ guest=$(windows_path "$out/smoke_pie")
 # guest, and the smoke test checks that SMOKE_ENV arrives. The worker's /tmp is a tmpfs of each
 # process, which a fork child does not see: the checks of files that several processes open
 # (file locks) use a host directory mounted at /shared instead (SMOKE_SHARED_DIR).
-rm -rf "$out/shared"
-mkdir -p "$out/shared"
-shared=$(windows_path "$out/shared")
-command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='$prefix' WINEDEBUG=-all SMOKE_ENV=yes"
-command="$command SMOKE_SHARED_DIR=/shared '$wine' '$worker' run --mount '/shared=$shared' '$guest'"
-status=0
-(cd "$out" && timeout "${TIMEOUT:-300}" script -qfc "$command" /dev/null) >"$out/smoke.raw" 2>&1 </dev/null || status=$?
-# The terminal's output has carriage returns and wine's cursor escapes; the checks print a line each.
-escape=$(printf '\033')
-tr -d '\r' <"$out/smoke.raw" | sed "s/$escape\\[[0-9;?]*[A-Za-z]//g" >"$out/smoke.out"
-
+# ELFRUN_TEST_HOOKS=1 tells the guest that the worker's test-only ioctls must answer (the
+# engine-test build has them), so that the broker checks run rather than skip.
 sed -e 's/#.*//' -e 's/[[:space:]]//g' -e '/^$/d' "$expected_list" | sort -u >"$out/expected"
-# A check prints "ok NAME" or "FAIL NAME: DETAIL". Output of the guest's child processes can land
-# inside a FAIL line before its colon (the worker does not keep a guest write in one piece yet);
-# such a line names the longest listed check it starts with.
-awk -v list="$out/expected" '
-    BEGIN { while ((getline name < list) > 0) known[name] = 1 }
-    /^ok / { print "ok", $2; next }
-    /^FAIL / {
-        name = substr($0, 6)
-        if (index(name, ":")) name = substr(name, 1, index(name, ":") - 1)
-        else for (k in known) if (index(name, k) == 1 && length(k) > length(best)) best = k
-        if (best != "") name = best
-        best = ""
-        print "FAIL", name
-    }' "$out/smoke.out" >"$out/results"
-sed -n 's/^FAIL //p' "$out/results" | sort -u >"$out/failed"
-sed -n 's/^ok //p' "$out/results" | sort -u >"$out/passed"
-
+rm -rf "$out/cache"
+cache=$(windows_path "$out/cache")
 problems=0
-if ! grep -qx 'PASSED\|FAILED' "$out/smoke.out"; then
-    printf 'wine smoke: the guest did not finish (status %s); last output:\n' "$status"
-    tail -n 20 "$out/smoke.out" | sed 's/^/    /'
+total_passed=0
+total_failed=0
+total_known=0
+for engine in shadow aot; do
+    rm -rf "$out/shared"
+    mkdir -p "$out/shared"
+    shared=$(windows_path "$out/shared")
+    command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='$prefix' WINEDEBUG=-all SMOKE_ENV=yes"
+    command="$command ELFRUN_TEST_HOOKS=1 ELFRUN_CACHE_DIR='$cache' SMOKE_SHARED_DIR=/shared"
+    command="$command '$wine' '$worker' run --engine $engine --mount '/shared=$shared' '$guest'"
+    status=0
+    (cd "$out" && timeout "${TIMEOUT:-300}" script -qfc "$command" /dev/null) >"$out/smoke-$engine.raw" 2>&1 </dev/null ||
+        status=$?
+    # The terminal's output has carriage returns and wine's cursor escapes; the checks print a line each.
+    escape=$(printf '\033')
+    tr -d '\r' <"$out/smoke-$engine.raw" | sed "s/$escape\\[[0-9;?]*[A-Za-z]//g" >"$out/smoke-$engine.out"
+
+    # A check prints "ok NAME" or "FAIL NAME: DETAIL". Output of the guest's child processes can land
+    # inside a FAIL line before its colon (the worker does not keep a guest write in one piece yet);
+    # such a line names the longest listed check it starts with.
+    awk -v list="$out/expected" '
+        BEGIN { while ((getline name < list) > 0) known[name] = 1 }
+        /^ok / { print "ok", $2; next }
+        /^FAIL / {
+            name = substr($0, 6)
+            if (index(name, ":")) name = substr(name, 1, index(name, ":") - 1)
+            else for (k in known) if (index(name, k) == 1 && length(k) > length(best)) best = k
+            if (best != "") name = best
+            best = ""
+            print "FAIL", name
+        }' "$out/smoke-$engine.out" >"$out/results-$engine"
+    sed -n 's/^FAIL //p' "$out/results-$engine" | sort -u >"$out/failed-$engine"
+    sed -n 's/^ok //p' "$out/results-$engine" | sort -u >"$out/passed-$engine"
+
+    if ! grep -qx 'PASSED\|FAILED' "$out/smoke-$engine.out"; then
+        printf 'wine smoke (%s): the guest did not finish (status %s); last output:\n' "$engine" "$status"
+        tail -n 20 "$out/smoke-$engine.out" | sed 's/^/    /'
+        problems=1
+    fi
+    for name in $(comm -23 "$out/failed-$engine" "$out/expected"); do
+        printf 'wine smoke (%s): %s fails and is not a known failure:\n' "$engine" "$name"
+        grep "^FAIL $name:" "$out/smoke-$engine.out" | sed 's/^/    /'
+        problems=1
+    done
+    for name in $(comm -12 "$out/passed-$engine" "$out/expected"); do
+        printf 'wine smoke (%s): %s passes now; remove it from %s\n' "$engine" "$name" "${expected_list#"$repository"/}"
+    done
+    for name in $(comm -23 "$out/expected" "$out/failed-$engine" | comm -23 - "$out/passed-$engine"); do
+        printf 'wine smoke (%s): %s is a known failure but did not run\n' "$engine" "$name"
+    done
+    total_passed=$((total_passed + $(wc -l <"$out/passed-$engine")))
+    total_failed=$((total_failed + $(wc -l <"$out/failed-$engine")))
+    total_known=$((total_known + $(comm -12 "$out/failed-$engine" "$out/expected" | wc -l)))
+done
+
+# The AOT pass left the program's translation in the cache (engine/shadow/x86_64_image.c), which
+# the next run loads instead of translating it again.
+hit_command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='$prefix' WINEDEBUG=-all ELFRUN_CACHE_DIR='$cache'"
+hit_command="$hit_command '$wine' '$worker' run --engine aot --trace=1 '$guest' isa"
+status=0
+(cd "$out" && timeout "${TIMEOUT:-300}" sh -c "$hit_command") >"$out/cache-hit.raw" 2>&1 </dev/null || status=$?
+tr -d '\r' <"$out/cache-hit.raw" >"$out/cache-hit.out"
+if [ "$status" -ne 0 ] || ! grep -q '^elfrun-x86-shadow: image 0x400000000000-.* blocks loaded from the cache$' \
+        "$out/cache-hit.out"; then
+    printf 'wine smoke: the AOT engine did not load the program from the cache (status %s):\n' "$status"
+    grep 'elfrun-x86-shadow' "$out/cache-hit.out" | sed 's/^/    /'
     problems=1
+else
+    printf 'wine smoke: aot cache hit (%d entries)\n' "$(ls "$out/cache/x86-64-image" | wc -l)"
 fi
-for name in $(comm -23 "$out/failed" "$out/expected"); do
-    printf 'wine smoke: %s fails and is not a known failure:\n' "$name"
-    grep "^FAIL $name:" "$out/smoke.out" | sed 's/^/    /'
-    problems=1
-done
-for name in $(comm -12 "$out/passed" "$out/expected"); do
-    printf 'wine smoke: %s passes now; remove it from %s\n' "$name" "${expected_list#"$repository"/}"
-done
-for name in $(comm -23 "$out/expected" "$out/failed" | comm -23 - "$out/passed"); do
-    printf 'wine smoke: %s is a known failure but did not run\n' "$name"
-done
+
 # The instruction set (arch/x86_64/insn_isa.h): what x86-64-v2 lacks raises SIGILL at the
 # instruction, with the registers before it, whose handler leaves by siglongjmp or returns past it
-# with the red zone below RSP kept.
-isa_command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='$prefix' WINEDEBUG=-all"
-isa_command="$isa_command '$wine' '$worker' run --cpu=x86-64-v2 '$guest' isa"
+# with the red zone below RSP kept. The AOT engine translates the program for this baseline
+# (its own cache entry).
+for engine in shadow aot; do
+    isa_command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='$prefix' WINEDEBUG=-all ELFRUN_CACHE_DIR='$cache'"
+    isa_command="$isa_command '$wine' '$worker' run --engine $engine --cpu=x86-64-v2 '$guest' isa"
+    status=0
+    (cd "$out" && timeout "${TIMEOUT:-300}" sh -c "$isa_command") >"$out/isa-$engine.raw" 2>&1 </dev/null || status=$?
+    tr -d '\r' <"$out/isa-$engine.raw" >"$out/isa-$engine.out"
+    for line in 'isa avx2 sigill' 'isa bmi2 sigill' 'isa movbe sigill' 'isa avx512 sigill' 'isa avx512-fp16 sigill' \
+            'isa lzcnt 7' 'isa skip red zone 16'; do
+        grep -qx "$line" "$out/isa-$engine.out" && continue
+        printf 'wine smoke (%s): smoke isa on x86-64-v2 did not print "%s" (status %s):\n' "$engine" "$line" "$status"
+        sed 's/^/    /' "$out/isa-$engine.out"
+        problems=1
+    done
+done
+
+# FUSE inside the guest (refactor/12-fuse.md): a daemon on /dev/fuse and its clients, all guest
+# processes; the mount point is in the host directory every process sees (/shared).
+"$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$repository/tests/linux/fuse.c" -o "$out/fuse"
+fuse_command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='$prefix' WINEDEBUG=-all"
+fuse_command="$fuse_command '$wine' '$worker' run --mount '/shared=$shared' '$(windows_path "$out/fuse")' all /shared"
 status=0
-(cd "$out" && timeout "${TIMEOUT:-300}" sh -c "$isa_command") >"$out/isa.raw" 2>&1 </dev/null || status=$?
-tr -d '\r' <"$out/isa.raw" >"$out/isa.out"
-for line in 'isa avx2 sigill' 'isa bmi2 sigill' 'isa movbe sigill' 'isa avx512 sigill' 'isa avx512-fp16 sigill' \
-        'isa lzcnt 7' 'isa skip red zone 16'; do
-    grep -qx "$line" "$out/isa.out" && continue
-    printf 'wine smoke: smoke isa on x86-64-v2 did not print "%s" (status %s):\n' "$line" "$status"
-    sed 's/^/    /' "$out/isa.out"
+(cd "$out" && timeout "${TIMEOUT:-300}" sh -c "$fuse_command") >"$out/fuse.raw" 2>&1 </dev/null || status=$?
+tr -d '\r' <"$out/fuse.raw" >"$out/fuse.out"
+for line in 'client files checked' 'client daemon death checked' 'client umount checked' \
+        'daemon passthrough checked' 'daemon read ends: ENODEV' PASSED; do
+    grep -qx "$line" "$out/fuse.out" && continue
+    printf 'wine smoke: fuse did not print "%s" (status %s):\n' "$line" "$status"
+    tail -n 20 "$out/fuse.out" | sed 's/^/    /'
     problems=1
+    break
 done
 
 # The root as an overlay of a tmpfs on a pack of the lower layer "smoke overlay" expects, which
@@ -124,7 +179,7 @@ pack_rootfs(Path(sys.argv[2]), Path(sys.argv[3]).resolve(), (".",))' "$runtime/w
     rootfs=$(windows_path "$out/rootfs.bin")
     status=0
     (cd "$out" && timeout "${TIMEOUT:-300}" env -i HOME="$HOME" PATH=/usr/bin:/bin WINEPREFIX="$prefix" WINEDEBUG=-all \
-        ELFRUN_FAKEROOT=1 "$wine" "$worker" run --rootfs "$rootfs" --rootfs-writable "$guest" overlay) \
+        ELFRUN_FAKEROOT=1 ELFRUN_CACHE_DIR="$cache" "$wine" "$worker" run --rootfs "$rootfs" --rootfs-writable "$guest" overlay) \
         >"$out/overlay.raw" 2>&1 </dev/null || status=$?
     tr -d '\r' <"$out/overlay.raw" >"$out/overlay.out"
     if [ "$status" -ne 0 ] || ! grep -qx PASSED "$out/overlay.out"; then
@@ -137,6 +192,6 @@ pack_rootfs(Path(sys.argv[2]), Path(sys.argv[3]).resolve(), (".",))' "$runtime/w
 else
     printf 'wine smoke: overlay checks skipped (no python3 to pack a rootfs)\n'
 fi
-printf 'wine smoke: %d checks passed, %d failed (%d known)\n' "$(wc -l <"$out/passed")" \
-    "$(wc -l <"$out/failed")" "$(comm -12 "$out/failed" "$out/expected" | wc -l)"
+printf 'wine smoke: %d checks passed, %d failed (%d known), with both engines\n' "$total_passed" "$total_failed" \
+    "$total_known"
 exit "$problems"

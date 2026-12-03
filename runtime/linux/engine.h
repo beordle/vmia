@@ -1,17 +1,18 @@
 #ifndef ELF_RUNTIME_LINUX_ENGINE_H
 #define ELF_RUNTIME_LINUX_ENGINE_H
 
-// Execution engines of the Linux x86-64 worker, and the per-thread block they share.
+// The execution engine of the Linux x86-64 worker, and the per-thread block it uses: the x86-64
+// translation engine (engine/shadow/x86_64.h, linux/shadow.c) in either of its modes
+// (LinuxEngineConfig.mode, which the worker reads from ELFRUN_ENGINE with x86_shadow_configure):
 //
 //   shadow  guest code is translated block by block and runs from a code bank; system calls
-//           and the FS base are the translator's (engine/shadow/x86_64.c, linux/shadow.c)
-//   aot     the shadow engine with the program's code translated before it starts, or read back
-//           from the translation cache (engine/shadow/x86_64_image.c); later code, such as a
-//           JIT's, is translated as the shadow engine does
+//           and the FS base are the translator's
+//   aot     the same, with the program's code translated before it starts, or read back from the
+//           translation cache (engine/shadow/x86_64_image.c); later code, such as a JIT's, is
+//           translated as the shadow engine does
 //
 // Both keep guest code and data at the guest's own addresses and enforce an instruction policy
-// (arch/x86_64/insn_policy.h). The worker picks one per process (worker.c, select_engine); the
-// kernel layer behind the LinuxSyscallHandler is the same for both.
+// (arch/x86_64/insn_policy.h); the kernel layer behind the LinuxSyscallHandler is the same for both.
 //
 // Safe points: another thread kicks a guest thread (LinuxEngine.kick) to have it out of guest code
 // soon, where the worker delivers its signals or ends it (LinuxEngineConfig.safe_point). The kick
@@ -30,6 +31,7 @@
 #include "../abi/x86_64/context.h"
 #include "../arch/x86_64/shadow_abi.h"
 #include "../core/guest.h"
+#include "../engine/shadow/x86_64.h"
 #include "memory.h"
 
 // One guest thread. While it runs, the GS base points here, and translated code finds the engine's
@@ -82,6 +84,7 @@ typedef struct {
     // Guest memory lies in [space->low, space->high); host memory lies above it.
     LinuxAddressSpace *space;
     X86InsnPolicy insn_policy;
+    X86ShadowMode mode;
     LinuxSafePoint safe_point;
     // The worker's handler for the host signals the engine keeps for faults (SIGSEGV, SIGBUS,
     // SIGILL, SIGFPE, SIGTRAP) when a process sent one rather than a fault raised it.
@@ -131,7 +134,6 @@ typedef struct {
 } LinuxEngine;
 
 extern const LinuxEngine linux_shadow_engine;
-extern const LinuxEngine linux_aot_engine;
 
 // Shared by the engines' attach: makes `thread` this host thread's guest thread and gives it a
 // signal stack. Returns 0 or a negative Linux errno.
