@@ -1,7 +1,9 @@
 // Process creation under load: many rounds of fork, fork+exec, vfork+exec and posix_spawn, nested,
 // from a process with threads, and with a process-shared robust mutex whose owner, a child that
 // mapped the shared memory only after its execve, is killed (the mutex reads EOWNERDEAD as soon as
-// the parent's wait returns). Prints PASSED, or each check that failed.
+// the parent's wait returns). A vfork child is a process of its own while it runs on its parent's
+// thread: the parent's other threads keep the parent's pid, children, descriptors and
+// dispositions meanwhile (vfork-sibling). Prints PASSED, or each check that failed.
 //
 //   spawn [ROUNDS]           the checks, ROUNDS rounds of each kind (default 200)
 //   spawn child CODE         exits with CODE
@@ -12,13 +14,16 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <spawn.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 extern char **environ;
@@ -126,6 +131,117 @@ static void *fork_on_thread(void *rounds) {
     return (void *)(intptr_t)(forks((int)(intptr_t)rounds) && fork_execs((int)(intptr_t)rounds / 4, "child"));
 }
 
+// ---- A vfork child beside its parent's other threads --------------------------------------------
+//
+// The main thread vforks, and each child, before its execve, waits until the parent's other
+// thread has done whole rounds of its own while the child runs: a fork and a wait for that child,
+// getpid, an open of /proc/self/stat, a read through a descriptor of the parent's, and a real-time
+// signal to its own process. The child meanwhile ignores that signal and closes that descriptor;
+// neither touches the parent's. Each round checks what the other thread saw, and in the end the
+// parent's handler has taken every signal (as on Linux, one may wait for the vforking thread).
+
+// How long a wait that should end goes on before the check fails: 10 s.
+static int64_t now_ns(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (int64_t)now.tv_sec * 1000000000 + now.tv_nsec;
+}
+enum { SIBLING_PATIENCE_NS = 10 * 1000 * 1000 * 1000LL };
+static pid_t parent_pid;
+static int shared_fd = -1;
+static atomic_int in_child, stop_sibling, sibling_rounds, sibling_failed, signals_sent, signals_taken;
+static char sibling_problem[160];
+
+static void take_signal(int signal) {
+    (void)signal;
+    atomic_fetch_add(&signals_taken, 1);
+}
+
+static void sibling_fails(const char *what, int value) {
+    if (atomic_exchange(&sibling_failed, 1)) return;
+    snprintf(sibling_problem, sizeof(sibling_problem), "the other thread: %s (%d, errno %d)", what, value, errno);
+}
+
+static void *sibling(void *unused) {
+    (void)unused;
+    while (!atomic_load(&stop_sibling)) {
+        int during = atomic_load(&in_child);
+        if (getpid() != parent_pid) sibling_fails("getpid is not the parent's", getpid());
+        pid_t pid = fork();
+        if (pid == 0) _exit(7);
+        int status = -1;
+        pid_t got;
+        while ((got = waitpid(pid, &status, 0)) < 0 && errno == EINTR) {}
+        if (pid < 0 || got != pid || !WIFEXITED(status) || WEXITSTATUS(status) != 7)
+            sibling_fails("its child's wait", got);
+        int fd = open("/proc/self/stat", O_RDONLY | O_CLOEXEC);
+        char text[64] = {0};
+        if (fd < 0 || read(fd, text, sizeof(text) - 1) <= 0 || atoi(text) != parent_pid)
+            sibling_fails("/proc/self/stat is not the parent's", atoi(text));
+        if (fd >= 0) close(fd);
+        char byte;
+        if (pread(shared_fd, &byte, 1, 0) != 1) sibling_fails("a descriptor of the parent's is gone", shared_fd);
+        if (kill(getpid(), SIGRTMIN + 1)) sibling_fails("kill of its own process", errno);
+        else atomic_fetch_add(&signals_sent, 1);
+        if (during && atomic_load(&in_child)) atomic_fetch_add(&sibling_rounds, 1);
+    }
+    return NULL;
+}
+
+static const char *vfork_beside_sibling(int rounds) {
+    parent_pid = getpid();
+    shared_fd = open("/proc/self/exe", O_RDONLY | O_CLOEXEC);
+    struct sigaction handler = {.sa_handler = take_signal};
+    sigaction(SIGRTMIN + 1, &handler, NULL);
+    pthread_t thread;
+    if (shared_fd < 0 || pthread_create(&thread, NULL, sibling, NULL)) return "no thread";
+    const char *failed = NULL;
+    for (int i = 0; i < rounds && !failed && !atomic_load(&sibling_failed); ++i) {
+        char code[16];
+        snprintf(code, sizeof(code), "%d", i & 0x7f);
+        char *argv[] = {(char *)self, "child", code, NULL};
+        int before = atomic_load(&sibling_rounds);
+        pid_t pid = vfork();
+        if (pid == 0) {
+            // The child's own: its pid, a disposition, and a descriptor table it closes one of.
+            if (getpid() == parent_pid || getppid() != parent_pid) _exit(120);
+            signal(SIGRTMIN + 1, SIG_IGN);
+            close(shared_fd);
+            atomic_store(&in_child, 1);
+            int64_t start = now_ns();
+            while (atomic_load(&sibling_rounds) < before + 2 && !atomic_load(&sibling_failed)) {
+                if (now_ns() - start > SIBLING_PATIENCE_NS) {
+                    atomic_store(&in_child, 0);
+                    _exit(121);
+                }
+                sched_yield();
+            }
+            atomic_store(&in_child, 0);
+            execve(self, argv, environ);
+            _exit(127);
+        }
+        int status = exit_status(pid);
+        if (status == 120) failed = "the vfork child's pid is its parent's";
+        else if (status == 121) failed = "the other thread did no round while the vfork child ran";
+        else if (status != (i & 0x7f)) failed = "a vfork child's status was lost";
+        struct sigaction now;
+        if (!failed && (sigaction(SIGRTMIN + 1, NULL, &now) || now.sa_handler != take_signal))
+            failed = "the vfork child's disposition is the parent's";
+    }
+    atomic_store(&stop_sibling, 1);
+    pthread_join(thread, NULL);
+    close(shared_fd);
+    // Each signal is taken by now, or as soon as this thread looks for it.
+    int64_t start = now_ns();
+    while (atomic_load(&signals_taken) != atomic_load(&signals_sent) && now_ns() - start < SIBLING_PATIENCE_NS)
+        sched_yield();
+    if (!failed && atomic_load(&signals_taken) != atomic_load(&signals_sent))
+        failed = "a signal to the parent while a vfork child ran was lost";
+    signal(SIGRTMIN + 1, SIG_DFL);
+    if (atomic_load(&sibling_failed)) return sibling_problem;
+    return failed;
+}
+
 static const char *owner_killed_after_exec(void) {
     char path[] = "/tmp/spawn-robust.XXXXXX";
     int fd = mkstemp(path);
@@ -216,15 +332,17 @@ int main(int argc, char **argv) {
     report("posix-spawn", spawns(rounds), "a child's output or status was lost");
     report("fork-exec-nested", fork_execs(rounds / 4, "nested"), "a grandchild's status was lost");
 
-    // The same from a process with threads: two threads fork at once. (Not vfork: a vfork child
-    // takes over its parent's process identity while it runs, which the other threads see;
-    // refactor/90-known-defects.md.)
+    // The same from a process with threads: one thread forks while the other forks, vforks and
+    // spawns.
     pthread_t thread;
     void *result = NULL;
     int created = !pthread_create(&thread, NULL, fork_on_thread, (void *)(intptr_t)(rounds / 2));
-    int ours = forks(rounds / 2) && fork_execs(rounds / 8, "child");
+    int ours = forks(rounds / 2) && fork_execs(rounds / 8, "child") && vfork_execs(rounds / 4) && spawns(rounds / 4);
     if (created) pthread_join(thread, &result);
     report("threads", created && ours && result, "a child's status was lost");
+
+    const char *beside = vfork_beside_sibling(rounds / 4 < 20 ? 20 : rounds / 4);
+    report("vfork-sibling", !beside, beside ? beside : "");
 
     const char *failed = owner_killed_after_exec();
     report("robust-mutex-after-exec", !failed, failed ? failed : "");

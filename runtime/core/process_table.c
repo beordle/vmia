@@ -340,8 +340,13 @@ int kernel_ptable_set_host(KernelProcessTable *table, int32_t id, int64_t host, 
         // A process's parent and its first thread both tell its host (kernel_clone_task,
         // kernel_process_forked), in either order: the parent's word, which has no host thread,
         // keeps the thread's.
-        if (host && host != record->host) record->host_thread = host_thread;
-        else if (host_thread) record->host_thread = host_thread;
+        // A vfork child that gets a host process of its own no longer runs on its parent's.
+        if (host && host != record->host) {
+            record->host_thread = host_thread;
+            record->flags &= (uint8_t)~KERNEL_PID_VFORK;
+        } else if (host_thread) {
+            record->host_thread = host_thread;
+        }
         if (host) record->host = host;
         else host = record->host;
         record->flags &= (uint8_t)~KERNEL_PID_HOST_GONE;
@@ -880,7 +885,8 @@ static KernelSignalTarget target_of(KernelPidTable *records, const KernelPidReco
                                 .zombie = record->state == KERNEL_PID_ZOMBIE ||
                                           (record->flags & KERNEL_PID_HOST_GONE),
                                 .uid = record->cred.uid, .suid = record->cred.suid,
-                                .sid = process ? process->sid : 0, .tgid = process ? process->id : record->id};
+                                .sid = process ? process->sid : 0, .tgid = process ? process->id : record->id,
+                                .vfork = record->kind == KERNEL_PID_PROCESS && (record->flags & KERNEL_PID_VFORK)};
 }
 
 int kernel_ptable_kill_targets(KernelProcessTable *table, int32_t caller_id, int32_t pid, KernelSignalTarget *out,

@@ -70,8 +70,15 @@ static void drop(KernelLocks *locks, unsigned set) {
     if ((set & KERNEL_HELD_HOST) && locks->host->unlock_before_sleep) locks->host->unlock_before_sleep(locks->host->ctx);
 }
 
+// The locks a task's system calls take: its process's, or for a vfork child its parent's, whose
+// memory it runs in (KernelProcess.shared_locks).
+static KernelLocks *locks_of(const KernelTask *task) {
+    KernelProcess *process = task->process;
+    return process->shared_locks ? process->shared_locks : &process->locks;
+}
+
 void kernel_lock_acquire(KernelTask *task, KernelLockClass cls) {
-    KernelLocks *locks = &task->process->locks;
+    KernelLocks *locks = locks_of(task);
     unsigned held = task->locks_held;
     if (task->block_depth) lock_bug("acquire while blocked", held, cls);
     unsigned wanted = class_locks(locks->mode, cls);
@@ -87,7 +94,7 @@ void kernel_lock_acquire(KernelTask *task, KernelLockClass cls) {
 }
 
 void kernel_lock_host(KernelTask *task) {
-    KernelLocks *locks = &task->process->locks;
+    KernelLocks *locks = locks_of(task);
     if (locks->mode != KERNEL_LOCKS_HOST || !locks->host || task->locks_held) return;
     if (task->block_depth) lock_bug("acquire while blocked", task->locks_held, KERNEL_HELD_HOST);
     take(locks, KERNEL_HELD_HOST);
@@ -95,7 +102,7 @@ void kernel_lock_host(KernelTask *task) {
 }
 
 void kernel_locks_after_fork(KernelTask *task) {
-    KernelLocks *locks = &task->process->locks;
+    KernelLocks *locks = locks_of(task);
     if (task->block_depth) lock_bug("fork while blocked", task->locks_held, 0);
     kernel_locks_init(locks, locks->mode);
     take(locks, task->locks_held);
@@ -105,7 +112,7 @@ void kernel_lock_release(KernelTask *task) {
     if (task->block_depth) lock_bug("release while blocked", task->locks_held, 0);
     unsigned held = task->locks_held;
     task->locks_held = 0;
-    drop(&task->process->locks, held);
+    drop(locks_of(task), held);
 }
 
 // The engine hears of the sleep while the task still holds its locks (ExecHooks.host_block), and
@@ -117,7 +124,7 @@ void kernel_block_begin(KernelTask *task) {
     if (!held) return;
     exec_host_block();
     task->locks_held = 0;
-    drop(&task->process->locks, held);
+    drop(locks_of(task), held);
 }
 
 void kernel_block_end(KernelTask *task) {
@@ -125,7 +132,7 @@ void kernel_block_end(KernelTask *task) {
     unsigned slept = task->locks_slept;
     task->locks_slept = 0;
     if (!slept) return;
-    take(&task->process->locks, slept);
+    take(locks_of(task), slept);
     task->locks_held = slept;
     exec_host_unblock();
 }

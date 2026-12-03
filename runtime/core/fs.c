@@ -6,6 +6,7 @@
 #include "instance.h"
 #include "mount_space.h"
 #include "sys_cred.h"
+#include "sys_file.h"
 #include "task.h"
 
 #include <stdio.h>
@@ -873,4 +874,75 @@ int kernel_walk_follow(KernelWalk *walk, const char *target, size_t length) {
     memcpy(walk->pending, target, length);
     walk->cursor = walk->pending;
     return target[0] == '/';
+}
+
+// ---- A process's own copy: a vfork child's (core/vfork.h) ---------------------------------------
+
+// `entry`, a pointer into `from`'s mount table, as the same entry of `to`'s; NULL for one that
+// `to` does not have. A pointer elsewhere (a lower layer outside the table) stays as it is.
+static const KernelMount *same_entry(const KernelFiles *from, KernelFiles *to, const KernelMount *entry) {
+    uintptr_t at = (uintptr_t)entry, first = (uintptr_t)from->mounts;
+    if (!entry || at < first || at >= (uintptr_t)(from->mounts + KERNEL_MOUNT_MAX)) return entry;
+    const KernelMount *own = &from->mounts[(at - first) / sizeof(KernelMount)];
+    for (unsigned i = 0; i < to->mount_count; ++i)
+        if (!strcmp(to->mounts[i].prefix, own->prefix) && to->mounts[i].fs == own->fs) return &to->mounts[i];
+    return NULL;
+}
+
+// Lets go of what the working directory holds.
+static void drop_cwd(KernelFiles *files) {
+    if (files->cwd.dentry) kernel_dcache_put(files->cwd.dentry);
+    else if (files->cwd.node_owned) release_node(files->cwd.mount, files->cwd.node);
+    files->cwd.dentry = NULL;
+    files->cwd.node_owned = 0;
+}
+
+void kernel_files_copy(const KernelFiles *files, KernelFiles *copy, GuestFdTable *table) {
+    *copy = *files;
+    copy->table = table;
+    // The mounts the instance's namespace made are each attached by the table that has them: the
+    // copy attaches its own as it next resolves a path (kernel_files_sync).
+    copy->mount_count = 0;
+    for (unsigned i = 0; i < files->mount_count; ++i)
+        if (!files->mounts[i].runtime_id) copy->mounts[copy->mount_count++] = files->mounts[i];
+    copy->space_seen = 0;
+    for (unsigned i = 0; i < copy->mount_count; ++i)
+        copy->mounts[i].fallback = same_entry(files, copy, copy->mounts[i].fallback);
+    copy->cwd.mount = same_entry(files, copy, files->cwd.mount);
+    if (copy->cwd.mount && files->cwd.dentry) {
+        kernel_dcache_hold(files->cwd.dentry);
+    } else if (!copy->cwd.mount || files->cwd.node_owned) {
+        // A node only its file system can copy, or a mount the copy attaches anew: the same
+        // directory found again by its path, from the root (where the copy stays if it is gone).
+        const char *rest;
+        const KernelMount *root = kernel_files_find_mount(copy, "/", &rest);
+        copy->cwd = (KernelCwd){.mount = root, .node = root ? root->root : (KernelFsNode){0}};
+        strcpy(copy->cwd.path, "/");
+        if (root && strcmp(files->cwd.path, "/")) kernel_files_chdir(copy, files->cwd.path);
+    }
+}
+
+void kernel_files_release(KernelFiles *files) {
+    drop_cwd(files);
+    for (unsigned i = 0; i < files->mount_count; ++i) {
+        KernelMount *mount = &files->mounts[i];
+        if (mount->runtime_id && mount->type && mount->type->detach) mount->type->detach(mount->fs);
+    }
+    files->mount_count = 0;
+    files->cwd.mount = NULL;
+}
+
+void kernel_files_move(KernelFiles *to, KernelFiles *from) {
+    GuestFdTable *table = to->table;
+    kernel_files_release(to);
+    *to = *from;
+    to->table = table;
+    for (unsigned i = 0; i < to->mount_count; ++i) {
+        uintptr_t at = (uintptr_t)to->mounts[i].fallback, first = (uintptr_t)from->mounts;
+        if (at >= first && at < (uintptr_t)(from->mounts + KERNEL_MOUNT_MAX))
+            to->mounts[i].fallback = &to->mounts[(at - first) / sizeof(KernelMount)];
+    }
+    if (from->cwd.mount) to->cwd.mount = &to->mounts[from->cwd.mount - from->mounts];
+    from->mount_count = 0;
+    from->cwd = (KernelCwd){0};
 }

@@ -44,8 +44,11 @@ typedef enum {
 // Who a signal the guest sends goes to: a process (kill, rt_sigqueueinfo: the target is a pid,
 // 0 for the sender's process group, -1 for every process it may signal, or a negated process
 // group) or a thread (tkill, tgkill, rt_tgsigqueueinfo: the target is a tid, in thread group
-// `group` unless that is 0).
-typedef enum { HOST_SIGNAL_PROCESS, HOST_SIGNAL_THREAD } HostSignalTarget;
+// `group` unless that is 0). A process that is a vfork child running on a thread of its parent's
+// host process (core/vfork.h, kernel_vfork_split) is reached at that thread, as the process it runs
+// (HOST_SIGNAL_VFORK: host thread `target` of host process `group`); only a host whose vfork
+// children are processes of their own is sent those.
+typedef enum { HOST_SIGNAL_PROCESS, HOST_SIGNAL_THREAD, HOST_SIGNAL_VFORK } HostSignalTarget;
 
 typedef struct HostProc {
     // What becomes of signal `signal` when the host delivers it to this process, from another
