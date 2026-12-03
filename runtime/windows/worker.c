@@ -1,13 +1,12 @@
 #include "worker.h"
 #include "memory.h"
-#include "rootfs.h"
 #include "fd_events.h"
-#include "host_dir.h"
 #include "children.h"
+#include "dir_fs.h"
 #include "fork.h"
 #include "host_pipe.h"
+#include "host_file.h"
 #include "signals.h"
-#include "stream.h"
 #include "threads.h"
 #include "win_hal.h"
 #include "../abi/guest_abi.h"
@@ -17,10 +16,14 @@
 #include "../core/errno_map.h"
 #include "../core/exec_hooks.h"
 #include "../core/file_io.h"
+#include "../core/fs/filemount.h"
+#include "../core/fs/imagefs.h"
 #include "../core/futex.h"
 #include "../core/guest.h"
 #include "../core/pipe.h"
+#include "../core/program.h"
 #include "../core/signal.h"
+#include "../core/sys_file.h"
 #include "../core/sys_task.h"
 #include "../core/sys_signal.h"
 #include "../core/signalfd.h"
@@ -70,7 +73,7 @@ typedef struct {
 #include "static_profile.h"
 #endif
 
-enum { GUEST_STACK_BYTES = 1 << 20, DISPATCH_STACK_BYTES = 1 << 16, EXEC_PATH_MAX = 4096 };
+enum { GUEST_STACK_BYTES = 1 << 20, DISPATCH_STACK_BYTES = 1 << 16 };
 
 typedef struct {
     unsigned char *base;
@@ -79,7 +82,7 @@ typedef struct {
 #ifndef ELF_RUNTIME_X86_SHADOW
     const RewriteProfile *profile;
 #endif
-    const unsigned char *file;
+    const GuestFileDescription *file; // the open file a library was mapped from, which identifies it
     ElfImage segments;
     uint64_t file_mapped, bss_mapped;
 } MappedElf;
@@ -110,23 +113,44 @@ typedef struct WindowsThread {
 static _Thread_local WindowsThread *active;
 static WindowsThread main_thread;
 
+// A host file the worker was handed for a guest path (--interp, --exec): mounted there by itself
+// (core/fs/filemount.h). A sandboxed worker cannot open host paths, only use the handles it gets.
+typedef struct {
+    HANDLE handle;
+    char path[sizeof(((KernelMount *)0)->prefix)];
+    KernelFileMount mount;
+} BoundFile;
+
+enum { BOUND_FILES = 2 };
+
+// What the guest's file systems are made of (mount_file_systems): host handles and settings that
+// a fork child inherits, to mount the same ones.
+typedef struct {
+    HANDLE rootfs; // the read-only rootfs pack, or NULL: "/" is then an empty tmpfs
+    BoundFile bound[BOUND_FILES];
+    size_t bound_count;
+    // Mounted from them.
+    const unsigned char *rootfs_view;
+    KernelImageFs image;
+    KernelTmpFs empty_root;
+    WindowsDirFs host; // ELFRUN_MOUNT
+    char host_prefix[sizeof(((KernelMount *)0)->prefix)];
+    KernelVfs vfs;
+} WindowsMounts;
+
 static struct {
     KernelProcess process; // its memory is image.memory
     WindowsImage image;
     GuestFdTable files;
+    KernelFiles kernel_files; // the mount table, working directory and umask over `files`
+    WindowsMounts mounts;
+    KernelProgram program; // the program that runs now: /proc/self shows it
     int trace;
     int stats;
-    HANDLE replacement;
-    char *replacement_path;
-    HANDLE rootfs; // the read-only rootfs pack, which fork children open again
-    HANDLE executable; // the running program's ELF: /proc/self/exe for execve
 #ifndef ELF_RUNTIME_X86_SHADOW
     CONTEXT initial;
 #endif
     KernelFutexTable futex;
-    KernelVfs vfs;
-    WindowsHostMount host_mount;
-    char cwd[EXEC_PATH_MAX];
     SRWLOCK fd_lock;
     SRWLOCK memory_lock;
 } worker;
@@ -134,29 +158,6 @@ static struct {
 static int reject(const char *message) {
     fprintf(stderr, "elfrun: %s\n", message);
     return 125;
-}
-
-static unsigned char *read_elf(HANDLE input, size_t *size) {
-    LARGE_INTEGER length;
-    if (GetFileType(input) != FILE_TYPE_DISK || !GetFileSizeEx(input, &length) || length.QuadPart <= 0 ||
-        (uint64_t)length.QuadPart > UINT32_MAX)
-        return NULL;
-    *size = (size_t)length.QuadPart;
-    unsigned char *data = malloc(*size);
-    if (!data) return NULL;
-    size_t position = 0;
-    while (position < *size) {
-        DWORD requested = *size - position > (1u << 20) ? 1u << 20 : (DWORD)(*size - position);
-        DWORD count;
-        // At an offset: a fork child shares the handle, and with it the file position.
-        OVERLAPPED at = {.Offset = (DWORD)position};
-        if (!ReadFile(input, data + position, requested, &count, &at) || !count) {
-            free(data);
-            return NULL;
-        }
-        position += count;
-    }
-    return data;
 }
 
 #ifndef ELF_RUNTIME_X86_SHADOW
@@ -312,27 +313,18 @@ static int install_vdso(WindowsImage *image) {
     return 0;
 }
 
-static int load_image(HANDLE file, WindowsImage *output, ElfImage *elf, GuestAddress *bias) {
-    size_t size;
-    unsigned char *data = read_elf(file, &size);
-    if (!data) return -8;
-    int result = -8;
+// Maps an ELF file the program's preparation planned (core/program.h) into `output`: the program,
+// or its interpreter with `bias` for its load bias. 0 or a negative Linux errno.
+static int map_program_file(const unsigned char *data, size_t size, ElfImage *plan, WindowsImage *output,
+                            GuestAddress *bias) {
 #ifdef ELF_RUNTIME_X86_SHADOW
-    if (!elf_plan(data, size, GUEST_X86_64, elf))
-        result = map_elf(data, elf, output, bias);
+    (void)size;
+    return map_elf(data, plan, output, bias) ? -LINUX_ENOEXEC : 0;
 #else
     const RewriteProfile *profile = find_profile(data, size);
-    if (profile && (!bias || profile->interpreter) && !elf_plan(data, size, GUEST_X86_64, elf))
-        result = map_elf(data, elf, profile, output, bias);
+    if (!profile || (bias && !profile->interpreter)) return -LINUX_ENOEXEC;
+    return map_elf(data, plan, profile, output, bias) ? -LINUX_ENOEXEC : 0;
 #endif
-    free(data);
-    return result;
-}
-
-static int initialize_streams(void) {
-    guest_fd_table_init(&worker.files);
-    windows_events_init(&worker.files, &worker.fd_lock, &worker.memory_lock);
-    return windows_streams_install_standard(&worker.files);
 }
 
 static int mapped(uint64_t address, size_t size, unsigned permissions);
@@ -366,46 +358,6 @@ static const KernelBlockHooks io_block_hooks = {
     .lock_after_sleep = lock_after_io_ctx,
     .ctx = NULL,
 };
-
-static int64_t stream_io(GuestFdResource resource, GuestAddress address, size_t size, int writing) {
-    if (guest_socket_resource(resource)) return guest_socket_rw(&sockets, resource, address, size, writing);
-    if (windows_rootfs_is_file(resource))
-        return writing ? -9 : windows_rootfs_read(resource, (void *)(uintptr_t)address.value, size);
-    if (windows_events_is_virtual(resource))
-        return windows_events_io(resource, address, size, writing, &worker.image.memory);
-    int64_t count = windows_stream_rw(&worker.image.memory, resource, address, size, writing, &io_block_hooks);
-    if (writing && count > 0) windows_events_notify();
-    return count;
-}
-
-static int64_t stream_vectors(GuestFdResource resource, const GuestIOVec *vectors, size_t count) {
-    if (guest_socket_resource(resource)) return guest_socket_writev(&sockets, resource, vectors, count);
-    if (windows_rootfs_is_file(resource)) return -LINUX_EBADF;
-    if (windows_events_is_virtual(resource))
-        return windows_kernel_fd_iov(&worker.image.memory, resource, vectors, count, 1, &io_block_hooks);
-    int64_t result = windows_stream_writev(&worker.image.memory, resource, vectors, count, &io_block_hooks);
-    if (result > 0) windows_events_notify();
-    return result;
-}
-
-static int64_t stream_read_vectors(GuestFdResource resource, const GuestIOVec *vectors, size_t count) {
-    if (guest_socket_resource(resource)) return guest_socket_readv(&sockets, resource, vectors, count);
-    if (windows_rootfs_is_file(resource)) {
-        int64_t total = 0;
-        for (size_t i = 0; i < count; ++i) {
-            if (!vectors[i].length) continue;
-            int64_t n = windows_rootfs_read(resource, (void *)(uintptr_t)vectors[i].base.value,
-                                            (size_t)vectors[i].length);
-            if (n < 0) return total ? total : n;
-            total += n;
-            if ((uint64_t)n < vectors[i].length) break;
-        }
-        return total;
-    }
-    if (windows_events_is_virtual(resource))
-        return windows_kernel_fd_iov(&worker.image.memory, resource, vectors, count, 0, &io_block_hooks);
-    return windows_stream_readv(&worker.image.memory, resource, vectors, count, &io_block_hooks);
-}
 
 #ifdef ELF_RUNTIME_X86_SHADOW
 static void set_entry_state(X86ThreadState *state, GuestAddress entry, GuestAddress sp) {
@@ -453,83 +405,78 @@ static void set_entry_context(CONTEXT *context, GuestAddress entry, GuestAddress
 }
 #endif
 
-// The programs execve can run: the one running now (/proc/self/exe) and the one the worker was
-// handed for it (--exec). NULL for any other.
-static HANDLE exec_file(const char *path) {
-    if (!strcmp(path, "/proc/self/exe")) return worker.executable;
-    if (worker.replacement_path && !strcmp(path, worker.replacement_path)) return worker.replacement;
-    return NULL;
+// Builds a prepared program in `candidate`, a process image with its stack and nothing else: the
+// ELF file, its interpreter, the vDSO, and the initial stack, written to `stack` (the stack's
+// contents, which the caller puts in place). The program starts at *entry with *sp.
+static int build_program(KernelProgram *program, WindowsImage *candidate, unsigned char *stack,
+                         GuestAddress *entry, GuestAddress *sp) {
+    const KernelExec *exec = &program->exec;
+    int error = map_program_file(exec->data, exec->size, &program->image, candidate, NULL);
+    GuestAddress interpreter_base = {0};
+    *entry = program->image.entry;
+    if (!error && program->image.interpreter) {
+        error = map_program_file(program->interpreter_data, program->interpreter_size, &program->interpreter,
+                                 candidate, &interpreter_base);
+        *entry = program->interpreter.entry;
+    }
+    if (!error) error = install_vdso(candidate);
+    unsigned char random[16];
+    if (!error && BCryptGenRandom(NULL, random, sizeof(random), BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0)
+        error = -LINUX_EIO;
+    if (!error && guest_initial_stack(&program->image, candidate->memory.stack, stack, candidate->memory.page_size,
+                                      interpreter_base, candidate->vdso, 0, random, exec->path, exec->argc,
+                                      exec->argv, exec->envc, exec->envp, sp))
+        error = -LINUX_E2BIG;
+    return error;
 }
 
 static int64_t become_vfork_child(KernelTask *task, uint64_t number);
 
+// execve: everything that can fail is done before the old program goes.
 static int64_t exec_guest(KernelTask *task, const uint64_t args[6]) {
-    if (active != &main_thread || windows_thread_count() != 1)
-        return -16;
+    int vforked = kernel_vfork_active(&worker.process);
+    if (!vforked && (active != &main_thread || windows_thread_count() != 1))
+        return -LINUX_EBUSY; // Linux ends the other threads; this worker cannot yet
     const GuestMemory *memory = &worker.image.memory;
-    char path[EXEC_PATH_MAX];
-    int result = guest_copy_string(memory, args[0], path, sizeof(path));
-    if (result) return result;
-    HANDLE program = exec_file(path);
-    if (!program) return -LINUX_ENOENT;
-    if (kernel_vfork_active(&worker.process)) return become_vfork_child(task, 59);
-
-    size_t remaining = 128 * 1024;
-    char *strings = malloc(remaining);
-    if (!strings) return -12;
-    char *cursor = strings;
-    char *argv[256], *envp[256];
-    size_t argc, envc;
-    result = guest_copy_string_vector(memory, args[1], argv, 256, &cursor, &remaining, &argc);
-    if (!result)
-        result = guest_copy_string_vector(memory, args[2], envp, 256, &cursor, &remaining, &envc);
-    if (result) {
-        free(strings);
-        return result;
+    KernelProgram program = {0};
+    int error = kernel_exec_copy(&worker.kernel_files, memory, args[0], args[1], args[2], &program.exec);
+    if (!error) error = kernel_program_prepare(&worker.kernel_files, GUEST_X86_64, &program);
+    if (!error && vforked) {
+        // The vfork child becomes a process of its own, which makes this call again.
+        kernel_program_release(&program);
+        return become_vfork_child(task, 59);
     }
-    if (!argc) argv[argc++] = "";
-
     WindowsImage candidate = {.memory = {.page_size = memory->page_size, .stack = memory->stack}};
-    ElfImage elf = {0};
-    result = load_image(program, &candidate, &elf, NULL);
-    if (!result && elf.interpreter) result = -8;
-    if (!result) result = install_vdso(&candidate);
-    unsigned char *stack = NULL;
-    unsigned char random[16];
-    GuestAddress sp;
-    if (!result) {
-        stack = calloc(1, (size_t)candidate.memory.stack.size);
-        if (!stack) result = -12;
-        else if (BCryptGenRandom(NULL, random, sizeof(random), BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0)
-            result = -5;
-        else if (guest_initial_stack(&elf, candidate.memory.stack, stack, candidate.memory.page_size,
-                                     (GuestAddress){0}, candidate.vdso, 0, random, path, argc, argv, envc, envp, &sp))
-            result = -7;
-    }
-    free(strings);
-    if (!result) {
-        memcpy((void *)(uintptr_t)candidate.memory.stack.start.value, stack, (size_t)candidate.memory.stack.size);
-#ifdef ELF_RUNTIME_X86_SHADOW
-        x86_shadow_reset_all();
-#endif
-        release_image(&worker.image);
-        worker.image = candidate;
-        worker.executable = program;
-        guest_fd_close_on_exec(&worker.files);
-        kernel_signal_on_exec(&active->guest.task);
-        active->fs_base = 0;
-        active->guest.clear_tid = 0;
-#ifdef ELF_RUNTIME_X86_SHADOW
-        set_entry_state(&active->shadow, elf.entry, sp);
-#else
-        set_entry_context(&active->saved, elf.entry, sp);
-#endif
-    } else {
+    unsigned char *stack = error ? NULL : calloc(1, (size_t)memory->stack.size);
+    if (!error && !stack) error = -LINUX_ENOMEM;
+    GuestAddress entry, sp;
+    if (!error) error = build_program(&program, &candidate, stack, &entry, &sp);
+    if (error) {
         release_image(&candidate);
+        free(stack);
+        kernel_program_release(&program);
+        return error;
     }
-    elf_plan_destroy(&elf);
+    memcpy((void *)(uintptr_t)memory->stack.start.value, stack, (size_t)memory->stack.size);
     free(stack);
-    return result;
+#ifdef ELF_RUNTIME_X86_SHADOW
+    x86_shadow_reset_all();
+#endif
+    release_image(&worker.image);
+    worker.image = candidate;
+    kernel_program_release(&worker.program);
+    worker.program = program;
+    kernel_program_show(&worker.mounts.vfs, &worker.program);
+    guest_fd_close_on_exec(&worker.files);
+    kernel_signal_on_exec(task);
+    active->fs_base = 0;
+    active->guest.clear_tid = 0;
+#ifdef ELF_RUNTIME_X86_SHADOW
+    set_entry_state(&active->shadow, entry, sp);
+#else
+    set_entry_context(&active->saved, entry, sp);
+#endif
+    return 0;
 }
 
 static int mapped(uint64_t address, size_t size, unsigned permissions) {
@@ -693,43 +640,72 @@ static unsigned linux_protection(unsigned protection) {
            (protection & GUEST_EXEC ? 4 : 0);
 }
 
-static int64_t mmap_guest(const uint64_t args[6]) {
-    enum { FILE_PRIVATE = 0x02, FILE_FIXED = 0x12, BSS_FIXED = 0x32 };
+enum { MAP_FILE_PRIVATE = 0x02, MAP_FILE_FIXED = 0x12, MAP_BSS_FIXED = 0x32 };
+
+// What a private file mapping copies from: an image file's own bytes (core/fs/imagefs.h), else a
+// copy read with pread, in `owned`.
+typedef struct {
+    const GuestFileDescription *identity;
+    const unsigned char *bytes;
+    size_t size;
+    void *owned;
+} FileContents;
+
+static int file_contents(int fd, FileContents *out) {
+    *out = (FileContents){0};
+    const GuestFdResource *file = guest_fd_get(&worker.files, fd);
+    if (!file) return -LINUX_EBADF;
+    out->identity = guest_fd_file(&worker.files, fd);
+    const void *bytes;
+    if (!kernel_imagefs_contents(file, &bytes, &out->size)) {
+        out->bytes = bytes;
+        return 0;
+    }
+    KernelStat status;
+    if (!file->ops || !file->ops->stat || !file->ops->pread || file->ops->stat(file->metadata, &status))
+        return -LINUX_ENODEV;
+    if ((status.mode & 0170000) != 0100000) return -LINUX_ENODEV;
+    unsigned char *copy = malloc(status.size ? (size_t)status.size : 1);
+    if (!copy) return -LINUX_ENOMEM;
+    size_t done = 0;
+    while (done < (size_t)status.size) {
+        int64_t count = file->ops->pread(file->metadata, copy + done, (size_t)status.size - done, (int64_t)done);
+        if (count < 0) {
+            free(copy);
+            return (int)count;
+        }
+        if (!count) break;
+        done += (size_t)count;
+    }
+    *out = (FileContents){.identity = out->identity, .bytes = copy, .size = done, .owned = copy};
+    return 0;
+}
+
+// The private file mappings an ELF loader makes: a whole library at once (map_elf), then the
+// MAP_FIXED segments and bss it asks for, which are already there.
+static int64_t map_file(const uint64_t args[6], const FileContents *file) {
     WindowsImage *image = &worker.image;
     uint64_t flags = args[3];
-    if (flags != FILE_PRIVATE && flags != FILE_FIXED && flags != BSS_FIXED) {
-        if ((flags & 0x10) && args[0] && args[1])
-            exec_invalidate(args[0], args[1]);
-        return windows_mmap(&image->memory, &image->allocations, args);
-    }
-
-    WindowsRootFile file = {0};
-    if (flags != BSS_FIXED) {
-        const GuestFdResource *fd = guest_fd_get(&worker.files, (int)(uint32_t)args[4]);
-        if (!fd || !windows_rootfs_is_file(*fd)) return -9;
-        file = windows_rootfs_file(*fd);
-        if (file.directory) return -19;
-    }
     uint64_t mask = image->memory.page_size - 1;
     if (!args[1] || args[1] > SIZE_MAX - mask || (args[5] & mask)) return -22;
     uint64_t size = (args[1] + mask) & ~mask;
-    if (flags == FILE_PRIVATE) {
-        if ((args[2] & ~UINT64_C(3)) || args[5] >= file.size) return -13;
+    if (flags == MAP_FILE_PRIVATE) {
+        if ((args[2] & ~UINT64_C(3)) || args[5] >= file->size) return -13;
 #ifdef ELF_RUNTIME_X86_SHADOW
-        int is_elf = !args[0] && !args[5] && file.size >= 4 && !memcmp(file.bytes, "\177ELF", 4);
+        int is_elf = !args[0] && !args[5] && file->size >= 4 && !memcmp(file->bytes, "\177ELF", 4);
         if (is_elf) {
             ElfImage plan;
-            const char *error = elf_plan_library(file.bytes, file.size, GUEST_X86_64, &plan);
+            const char *error = elf_plan_library(file->bytes, file->size, GUEST_X86_64, &plan);
             if (!error) {
                 GuestRegion first = plan.regions[0], last = plan.regions[plan.region_count - 1];
                 uint64_t high = last.start.value + last.size;
                 if (plan.region_count < 64 && !first.start.value && !plan.file_segments[0].offset &&
                     args[2] == linux_protection(first.permissions) && high <= UINT64_MAX - mask &&
                     size == ((high + mask) & ~mask)) {
-                    int result = map_elf(file.bytes, &plan, image, NULL);
+                    int result = map_elf(file->bytes, &plan, image, NULL);
                     if (result) { elf_plan_destroy(&plan); return result; }
                     MappedElf *library = &image->mapped[image->mapped_count - 1];
-                    library->file = file.bytes;
+                    library->file = file->identity;
                     library->segments = plan;
                     return (uintptr_t)library->base;
                 }
@@ -737,21 +713,21 @@ static int64_t mmap_guest(const uint64_t args[6]) {
             }
         }
 #else
-        const RewriteProfile *profile = !args[0] && !args[5] && file.size >= 4 &&
-            !memcmp(file.bytes, "\177ELF", 4) ? find_profile(file.bytes, file.size) : NULL;
+        const RewriteProfile *profile = !args[0] && !args[5] && file->size >= 4 &&
+            !memcmp(file->bytes, "\177ELF", 4) ? find_profile(file->bytes, file->size) : NULL;
         if (profile) {
             ElfImage plan;
-            const char *error = elf_plan_library(file.bytes, file.size, GUEST_X86_64, &plan);
+            const char *error = elf_plan_library(file->bytes, file->size, GUEST_X86_64, &plan);
             if (error) return -8;
             GuestRegion first = plan.regions[0], last = plan.regions[plan.region_count - 1];
             uint64_t high = last.start.value + last.size;
             if (plan.region_count < 64 && !first.start.value && !plan.file_segments[0].offset &&
                 args[2] == linux_protection(first.permissions) && high <= UINT64_MAX - mask &&
                 size == ((high + mask) & ~mask)) {
-                int result = map_elf(file.bytes, &plan, profile, image, NULL);
+                int result = map_elf(file->bytes, &plan, profile, image, NULL);
                 if (result) { elf_plan_destroy(&plan); return result; }
                 MappedElf *library = &image->mapped[image->mapped_count - 1];
-                library->file = file.bytes;
+                library->file = file->identity;
                 library->segments = plan;
                 return (uintptr_t)library->base;
             }
@@ -761,8 +737,8 @@ static int64_t mmap_guest(const uint64_t args[6]) {
         uint64_t request[6] = {args[0], size, 3, 0x22, 0, 0};
         int64_t address = windows_mmap(&image->memory, &image->allocations, request);
         if (address < 0) return address;
-        size_t available = file.size - args[5];
-        memcpy((void *)(uintptr_t)address, file.bytes + args[5], size < available ? size : available);
+        size_t available = file->size - args[5];
+        memcpy((void *)(uintptr_t)address, file->bytes + args[5], size < available ? size : available);
         image->memory.regions[image->memory.region_count - 1].permissions &= ~GUEST_ANONYMOUS;
         int result = windows_mprotect(&image->memory, address, size, args[2]);
         if (!result) return address;
@@ -773,7 +749,7 @@ static int64_t mmap_guest(const uint64_t args[6]) {
         MappedElf *library = &image->mapped[index];
         uint64_t base = (uintptr_t)library->base;
         if (!library->file || args[0] - base >= library->size) continue;
-        if (flags == FILE_FIXED && library->file != file.bytes) return -13;
+        if (flags == MAP_FILE_FIXED && library->file != file->identity) return -13;
         ElfImage *plan = &library->segments;
         for (size_t segment = 1; segment < plan->region_count; ++segment) {
             GuestRegion region = plan->regions[segment];
@@ -784,7 +760,7 @@ static int64_t mmap_guest(const uint64_t args[6]) {
             uint64_t offset = contents.offset & ~mask;
             uint64_t bit = UINT64_C(1) << segment;
             uint64_t *done = &library->file_mapped;
-            if (flags == BSS_FIXED) {
+            if (flags == MAP_BSS_FIXED) {
                 if (!(library->file_mapped & bit) || !(region.permissions & GUEST_WRITE)) continue;
                 start = (region.start.value + contents.size + mask) & ~mask;
                 offset = 0;
@@ -798,142 +774,26 @@ static int64_t mmap_guest(const uint64_t args[6]) {
         }
         return -13;
     }
-    if (flags != BSS_FIXED) return -13;
+    if (flags != MAP_BSS_FIXED) return -13;
     exec_invalidate(args[0], size);
     return windows_mmap(&image->memory, &image->allocations, args);
 }
 
-static int path_argument_norm(uint64_t dir, uint64_t address, char abs_path[EXEC_PATH_MAX], int *dir_req) {
-    char raw[EXEC_PATH_MAX];
-    int error = guest_copy_string(&worker.image.memory, address, raw, sizeof(raw));
-    if (error) return error;
-    if (!*raw) return -LINUX_ENOENT;
-    if (*raw != '/' && (int)(uint32_t)dir != KERNEL_AT_FDCWD) return -LINUX_EBADF;
-    return kernel_path_normalize(worker.cwd[0] ? worker.cwd : "/", raw, abs_path, EXEC_PATH_MAX, dir_req);
-}
-
-static int path_argument(uint64_t dir, uint64_t address, char *path) {
-    return path_argument_norm(dir, address, path, NULL);
-}
-
-static int fill_kernel_stat_fd(int fd_num, KernelStat *ks) {
-    *ks = (KernelStat){.nlink = 1, .uid = guest_effective_uid(), .gid = guest_effective_gid(), .blksize = 4096};
-    const GuestFdResource *fd = guest_fd_get(&worker.files, fd_num);
-    if (!fd) return -LINUX_EBADF;
-    WindowsRootFile file = {0};
-    if (windows_rootfs_is_file(*fd)) file = windows_rootfs_file(*fd);
-    else if (windows_events_is_virtual(*fd)) {
-        if (fd->ops && fd->ops->stat) return fd->ops->stat(fd->metadata, ks);
-        ks->mode = 0600u;
+static int64_t mmap_guest(const uint64_t args[6]) {
+    uint64_t flags = args[3];
+    if (flags != MAP_FILE_PRIVATE && flags != MAP_FILE_FIXED && flags != MAP_BSS_FIXED) {
+        if ((flags & 0x10) && args[0] && args[1])
+            exec_invalidate(args[0], args[1]);
+        return windows_mmap(&worker.image.memory, &worker.image.allocations, args);
     }
-    else if (guest_socket_resource(*fd)) ks->mode = 0140777u;
-    else {
-        HANDLE handle = (HANDLE)fd->handle;
-        DWORD type = GetFileType(handle);
-        ks->mode = (type == FILE_TYPE_PIPE ? 0010000u : type == FILE_TYPE_CHAR ? 0020000u : 0100000u) | 0600u;
-        LARGE_INTEGER bytes;
-        if (type == FILE_TYPE_DISK && GetFileSizeEx(handle, &bytes)) ks->size = bytes.QuadPart;
+    FileContents file = {0};
+    if (flags != MAP_BSS_FIXED) {
+        int error = file_contents((int)(uint32_t)args[4], &file);
+        if (error) return error;
     }
-    if (file.directory) {
-        ks->ino = file.file_offset;
-        ks->mode = 0040555u;
-        ks->nlink = 2;
-    } else if (file.bytes) {
-        ks->ino = file.file_offset;
-        ks->mode = 0100444u;
-        ks->size = (int64_t)file.size;
-    }
-    ks->blocks = ks->size / 512 + (ks->size % 512 != 0);
-    return 0;
-}
-
-static int fill_kernel_stat_path(uint64_t dir, uint64_t path_addr, uint64_t flags, KernelStat *ks) {
-    char path[EXEC_PATH_MAX];
-    int error = guest_copy_string(&worker.image.memory, path_addr, path, sizeof(path));
-    if (error) return error;
-    if (!*path && (flags & KERNEL_AT_EMPTY_PATH)) {
-        if ((int)(uint32_t)dir == KERNEL_AT_FDCWD) strcpy(path, "/");
-        else return fill_kernel_stat_fd((int)(uint32_t)dir, ks);
-    } else {
-        if (!*path) return -LINUX_ENOENT;
-        if (*path != '/' && (int)(uint32_t)dir != KERNEL_AT_FDCWD) return -LINUX_EBADF;
-    }
-    char abs_path[EXEC_PATH_MAX];
-    error = kernel_path_normalize(worker.cwd[0] ? worker.cwd : "/", path, abs_path, sizeof(abs_path), NULL);
-    if (error) return error;
-    int64_t vr = kernel_vfs_try_stat(&worker.vfs, abs_path, (flags & KERNEL_AT_SYMLINK_NOFOLLOW) != 0, ks);
-    if (vr != KERNEL_VFS_PASSTHROUGH) return (int)vr;
-    int64_t mr = windows_host_mount_stat(&worker.host_mount, abs_path, ks);
-    if (mr != KERNEL_VFS_PASSTHROUGH) return (int)mr;
-    WindowsRootFile file = {0};
-    error = windows_rootfs_lookup(abs_path, &file);
-    if (error == -LINUX_ENOENT) {
-        int64_t fb = kernel_vfs_try_etc_fallback_stat(&worker.vfs, abs_path, ks);
-        if (fb != KERNEL_VFS_PASSTHROUGH) return (int)fb;
-    }
-    if (error) return error;
-    *ks = (KernelStat){.nlink = 1, .uid = guest_effective_uid(), .gid = guest_effective_gid(), .blksize = 4096};
-    if (file.directory) {
-        ks->ino = file.file_offset;
-        ks->mode = 0040555u;
-        ks->nlink = 2;
-    } else {
-        ks->ino = file.file_offset;
-        ks->mode = 0100444u;
-        ks->size = (int64_t)file.size;
-    }
-    ks->blocks = ks->size / 512 + (ks->size % 512 != 0);
-    return 0;
-}
-
-static int64_t file_status(GuestOperation op, const uint64_t args[6]) {
-    uint64_t output = op == GUEST_FSTAT ? args[1] : args[2];
-    if (!mapped(output, sizeof(LinuxStatX86_64), GUEST_WRITE)) return -LINUX_EFAULT;
-    KernelStat ks;
-    int error = op == GUEST_FSTAT
-                    ? fill_kernel_stat_fd((int)(uint32_t)args[0], &ks)
-                    : fill_kernel_stat_path(args[0], args[1], args[3], &ks);
-    if (error) return error;
-    LinuxStatX86_64 wire;
-    abi_encode_stat_x86_64(&ks, &wire);
-    memcpy((void *)(uintptr_t)output, &wire, sizeof(wire));
-    return 0;
-}
-
-static int64_t file_statx(const uint64_t args[6]) {
-    uint64_t flags = args[2], mask = args[3], output = args[4];
-    if ((flags & ~(uint64_t)(KERNEL_AT_EMPTY_PATH | KERNEL_AT_SYMLINK_NOFOLLOW |
-                             KERNEL_AT_NO_AUTOMOUNT | KERNEL_AT_STATX_SYNC_TYPE)) ||
-        (flags & KERNEL_AT_STATX_SYNC_TYPE) == KERNEL_AT_STATX_SYNC_TYPE ||
-        (mask & UINT64_C(0x80000000)))
-        return -LINUX_EINVAL;
-    if (!mapped(output, sizeof(LinuxStatx), GUEST_WRITE)) return -LINUX_EFAULT;
-    KernelStat ks;
-    int error = fill_kernel_stat_path(args[0], args[1], flags, &ks);
-    if (error) return error;
-    LinuxStatx wire;
-    abi_encode_statx(&ks, &wire);
-    memcpy((void *)(uintptr_t)output, &wire, sizeof(wire));
-    return 0;
-}
-
-static int64_t emit_windows_statfs(uint64_t output) {
-    if (!mapped(output, sizeof(LinuxStatfs), GUEST_WRITE)) return -LINUX_EFAULT;
-    KernelStatfs fs = {
-        .f_type = LINUX_SQUASHFS_MAGIC,
-        .f_bsize = 4096,
-        .f_blocks = 262144,
-        .f_bfree = 0,
-        .f_bavail = 0,
-        .f_files = 65536,
-        .f_ffree = 0,
-        .f_namelen = 255,
-        .f_frsize = 4096,
-    };
-    LinuxStatfs wire;
-    abi_encode_statfs(&fs, &wire);
-    memcpy((void *)(uintptr_t)output, &wire, sizeof(wire));
-    return 0;
+    int64_t result = map_file(args, &file);
+    free(file.owned);
+    return result;
 }
 
 static int64_t guest_random(const uint64_t args[6]) {
@@ -950,7 +810,7 @@ static int64_t guest_random(const uint64_t args[6]) {
 static int64_t guest_pipe(const uint64_t args[6]) {
     int fds[2];
     if (!mapped(args[0], sizeof(fds), GUEST_WRITE)) return -LINUX_EFAULT;
-    int err = windows_pipe_create(&worker.files, args[1], fds);
+    int err = windows_pipe_create(&worker.files, args[1], &io_block_hooks, fds);
     if (err) return err;
     memcpy((void *)(uintptr_t)args[0], fds, sizeof(fds));
     return 0;
@@ -970,38 +830,6 @@ static int64_t guest_socketpair(const uint64_t args[6]) {
     return 0;
 }
 
-static int64_t poll_now(uint64_t address, uint64_t count) {
-    if (!count) return 0;
-    if (count > GUEST_FD_LIMIT) return -22;
-    size_t size = (size_t)count * sizeof(GuestPollFd);
-    if (!mapped(address, size, GUEST_READ | GUEST_WRITE)) return -LINUX_EFAULT;
-    GuestPollFd stack_entries[64];
-    GuestPollFd *entries = count <= 64 ? stack_entries : malloc(size);
-    if (!entries) return -LINUX_ENOMEM;
-    memcpy(entries, (const void *)(uintptr_t)address, size);
-    int ready = 0;
-    for (size_t index = 0; index < count; ++index) {
-        GuestPollFd *entry = &entries[index];
-        const GuestFdResource *fd = guest_fd_get(&worker.files, entry->fd);
-        entry->revents = 0;
-        if (!fd) entry->revents = entry->fd < 0 ? 0 : 32;
-        else if (windows_rootfs_is_file(*fd)) entry->revents = entry->events & 5;
-        else if (guest_socket_resource(*fd))
-            entry->revents = (uint16_t)guest_socket_poll(*fd, entry->events & 7);
-        else if (windows_events_is_virtual(*fd)) {
-            if (entries != stack_entries) free(entries);
-            return -LINUX_ENOSYS;
-        }
-        else
-            entry->revents = (uint16_t)(windows_stream_poll(*fd) &
-                                        (entry->events | GUEST_EVENT_ERR | GUEST_EVENT_HUP));
-        ready += entry->revents != 0;
-    }
-    memcpy((void *)(uintptr_t)address, entries, size);
-    if (entries != stack_entries) free(entries);
-    return ready;
-}
-
 static int64_t guest_nanosleep(uint64_t address, uint64_t left) {
     KernelBlockHooks hooks = {
         .unlock_before_sleep = futex_unlock_memory,
@@ -1011,6 +839,116 @@ static int64_t guest_nanosleep(uint64_t address, uint64_t left) {
     return windows_nanosleep_guest(&worker.image.memory, address, left, &hooks);
 }
 
+// ---- Files -------------------------------------------------------------------------------------
+//
+// The guest's files are on core's mount table (core/fs.h), and core answers every file system
+// call (core/sys_file.h): the worker only says what is mounted where.
+
+static int64_t win_vfs_pid(void) { return (int64_t)GetCurrentProcessId(); }
+static int64_t win_vfs_ppid(void) { return windows_parent_pid(); }
+
+static int open_bound_file(void *source, uint64_t kflags, GuestFdResource *out) {
+    const BoundFile *file = source;
+    if ((kflags & KOPEN_ACCMODE) != KOPEN_RDONLY || (kflags & KOPEN_TRUNC)) return -LINUX_EROFS;
+    // A duplicate shares the handle's file pointer: read() through two opens of a bound file moves
+    // one position. Loading programs and mapping them reads at offsets.
+    HANDLE process = GetCurrentProcess(), copy;
+    if (!DuplicateHandle(process, file->handle, process, &copy, 0, FALSE, DUPLICATE_SAME_ACCESS)) return -LINUX_EMFILE;
+    return windows_file_open(copy, kflags, 0, NULL, &io_block_hooks, out);
+}
+
+// readlink("/proc/self/fd/N") of a file of the host directory mount.
+static int describe_host_file(GuestFdResource resource, char *out, size_t cap) {
+    const WindowsMounts *mounts = &worker.mounts;
+    char inside[KERNEL_PATH_MAX];
+    if (!mounts->host_prefix[0] || windows_dir_fs_describe_file(&mounts->host, &resource, inside, sizeof(inside)))
+        return -LINUX_ENOENT;
+    int length = snprintf(out, cap, "%s%s", mounts->host_prefix, strcmp(inside, "/") ? inside : "");
+    return length < 0 || (size_t)length >= cap ? -LINUX_ENAMETOOLONG : 0;
+}
+
+// The host directory ELFRUN_MOUNT names, "/guest=HOST" or "/guest=HOST:ro", mounted at /guest.
+// Returns 0 when there is none, 1 when it is mounted, or a negative errno.
+static int mount_host_directory(void) {
+    WindowsMounts *mounts = &worker.mounts;
+    wchar_t setting[1024];
+    DWORD length = GetEnvironmentVariableW(L"ELFRUN_MOUNT", setting, sizeof(setting) / sizeof(setting[0]));
+    if (!length || length >= sizeof(setting) / sizeof(setting[0])) return 0;
+    wchar_t *equals = wcschr(setting, L'=');
+    if (!equals || setting[0] != L'/') return -LINUX_EINVAL;
+    *equals = 0;
+    wchar_t *host = equals + 1;
+    unsigned flags = 0;
+    size_t host_length = wcslen(host);
+    if (host_length > 3 && !wcscmp(host + host_length - 3, L":ro")) {
+        host[host_length - 3] = 0;
+        flags = KERNEL_MOUNT_READ_ONLY;
+    }
+    char prefix[KERNEL_PATH_MAX], normalized[KERNEL_PATH_MAX];
+    if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, setting, -1, prefix, sizeof(prefix), NULL, NULL) ||
+        kernel_path_normalize("/", prefix, normalized, sizeof(normalized), NULL) ||
+        strlen(normalized) >= sizeof(mounts->host_prefix))
+        return -LINUX_EINVAL;
+    int error = windows_dir_fs_init(&mounts->host, host, &io_block_hooks);
+    if (error) return error;
+    if (!kernel_files_mount(&worker.kernel_files, normalized, &windows_dir_fs_ops, &mounts->host,
+                            windows_dir_fs_root(&mounts->host), flags))
+        return -LINUX_ENOMEM;
+    strcpy(mounts->host_prefix, normalized);
+    return 1;
+}
+
+// The guest's mount table: "/" is the rootfs pack, or an empty tmpfs without one, with the default
+// /etc files below it; then the kernel's file systems, the host directory ELFRUN_MOUNT names, and
+// each file the worker was handed at its guest path. worker.mounts says what to mount: a fork
+// child inherits the same. Returns NULL, or what failed.
+static const char *mount_file_systems(void) {
+    WindowsMounts *mounts = &worker.mounts;
+    KernelFiles *files = &worker.kernel_files;
+    kernel_files_init(files, &worker.files, GUEST_X86_64, &io_block_hooks);
+    KernelMount *root;
+    if (mounts->rootfs) {
+        LARGE_INTEGER size;
+        HANDLE section = GetFileSizeEx(mounts->rootfs, &size)
+                             ? CreateFileMappingW(mounts->rootfs, NULL, PAGE_READONLY, 0, 0, NULL) : NULL;
+        mounts->rootfs_view = section ? MapViewOfFile(section, FILE_MAP_READ, 0, 0, 0) : NULL;
+        if (section) CloseHandle(section);
+        if (!mounts->rootfs_view ||
+            kernel_imagefs_init(&mounts->image, mounts->rootfs_view, (size_t)size.QuadPart))
+            return "invalid read-only Linux rootfs pack";
+        root = kernel_files_mount(files, "/", &kernel_imagefs_ops, &mounts->image,
+                                  kernel_imagefs_root(&mounts->image), KERNEL_MOUNT_READ_ONLY);
+    } else {
+        if (kernel_tmpfs_init(&mounts->empty_root)) return "cannot make the root file system";
+        root = kernel_files_mount(files, "/", &kernel_tmpfs_ops, &mounts->empty_root, (KernelFsNode){0}, 0);
+    }
+    if (!root) return "cannot mount the root file system";
+    kernel_vfs_init(&mounts->vfs, GUEST_X86_64,
+                    KERNEL_VFS_MOUNT_PROC | KERNEL_VFS_MOUNT_DEV | KERNEL_VFS_MOUNT_SYS | KERNEL_VFS_MOUNT_TMP,
+                    &worker.image.memory, &worker.files, windows_get_random, win_vfs_pid, win_vfs_ppid);
+    mounts->vfs.proc.describe_host_fd = describe_host_file;
+    if (kernel_vfs_mount(&mounts->vfs, files)) return "cannot mount the kernel's file systems";
+    // kernel_files_mount keeps the table sorted: find the root again.
+    for (unsigned index = 0; index < files->mount_count; ++index)
+        if (!strcmp(files->mounts[index].prefix, "/")) files->mounts[index].fallback = &mounts->vfs.etc;
+    if (mount_host_directory() < 0) return "cannot mount the host directory ELFRUN_MOUNT names";
+    for (size_t index = 0; index < mounts->bound_count; ++index) {
+        BoundFile *file = &mounts->bound[index];
+        file->mount = (KernelFileMount){.open = open_bound_file, .source = file};
+        if (!kernel_files_mount(files, file->path, &kernel_filemount_ops, &file->mount, (KernelFsNode){0},
+                                KERNEL_MOUNT_READ_ONLY))
+            return "cannot mount a file the worker was handed";
+    }
+    return NULL;
+}
+
+// The guest's descriptor table, with the worker's standard handles as 0, 1 and 2 unless a fork
+// child adopts its parent's.
+static void open_descriptor_table(void) {
+    guest_fd_table_init(&worker.files);
+    windows_events_init(&worker.files, &worker.fd_lock, &worker.memory_lock);
+}
+
 // ---- fork ---------------------------------------------------------------------------------------
 //
 // A child process is a new worker started from a snapshot of this one (windows/fork.h): the
@@ -1018,18 +956,25 @@ static int64_t guest_nanosleep(uint64_t address, uint64_t left) {
 // process, the signal dispositions, and what the worker keeps about them. The calling thread is
 // the child's only one.
 
-enum { PART_PROCESS = 1, PART_THREAD, PART_FILES, PART_ALLOCATIONS };
+enum { PART_PROCESS = 1, PART_THREAD, PART_FILES, PART_ALLOCATIONS, PART_ARGV };
 
 typedef struct {
     int32_t parent;
     uint32_t trace, stats;
     uint64_t brk, vdso, vdso_sigreturn;
-    uint64_t replacement, rootfs, executable; // inherited handles, or 0
+    // What the file systems are made of (WindowsMounts): inherited handles, or 0.
+    uint64_t rootfs;
+    uint64_t bound_count;
+    struct { uint64_t handle; char path[sizeof(((BoundFile *)0)->path)]; } bound[BOUND_FILES];
+    char cwd[KERNEL_PATH_MAX];
+    uint32_t umask;
+    // The program: its paths, and its file when that is a host file (else opened again by path).
+    uint32_t executable_inherited;
+    WindowsFileRecord executable;
+    char exec_path[KERNEL_PATH_MAX], program_path[KERNEL_PATH_MAX];
     uint64_t mapped_count;
     struct { uint64_t base, low, size; } mapped[128];
     LinuxSigAction actions[64];
-    char cwd[EXEC_PATH_MAX];
-    char replacement_path[EXEC_PATH_MAX];
 } ForkProcess;
 
 enum { FORK_XSAVE_BYTES = 4096 };
@@ -1045,7 +990,7 @@ typedef struct {
 typedef struct {
     int32_t fd;
     uint32_t flags; // GUEST_FD_CLOEXEC
-    WindowsStreamRecord stream;
+    WindowsFileRecord file;
 } ForkFile;
 
 // The descriptors that can live in another process, each with an inheritable copy of its handle
@@ -1057,18 +1002,22 @@ static int snapshot_files(WindowsSnapshot *snapshot, ForkFile **files, size_t *c
     for (int fd = 0; fd < GUEST_FD_LIMIT; ++fd) {
         const GuestFdResource *resource = guest_fd_get(&worker.files, fd);
         ForkFile *file = &(*files)[*count];
-        if (!resource || !windows_stream_inherit(*resource, &file->stream)) continue;
+        int inherited = resource ? windows_file_inherit(resource, &file->file) : 0;
+        if (inherited <= 0) {
+            if (inherited < 0) return inherited;
+            continue;
+        }
         file->fd = fd;
         file->flags = (uint32_t)guest_fd_get_flags(&worker.files, fd);
         ++*count;
-        int error = windows_snapshot_inherit(snapshot, (HANDLE)(uintptr_t)file->stream.handle);
+        int error = windows_snapshot_inherit(snapshot, (HANDLE)(uintptr_t)file->file.handle);
         if (error) return error;
     }
     return 0;
 }
 
 static void close_file_copies(ForkFile *files, size_t count) {
-    for (size_t index = 0; index < count; ++index) CloseHandle((HANDLE)(uintptr_t)files[index].stream.handle);
+    for (size_t index = 0; index < count; ++index) CloseHandle((HANDLE)(uintptr_t)files[index].file.handle);
     free(files);
 }
 
@@ -1080,10 +1029,17 @@ static int64_t spawn_child(KernelTask *task, const GuestContext *regs, uint64_t 
     process = (ForkProcess){
         .parent = worker.process.pid, .trace = (uint32_t)worker.trace, .stats = (uint32_t)worker.stats,
         .brk = worker.image.brk, .vdso = worker.image.vdso.value, .vdso_sigreturn = worker.process.vdso_sigreturn,
-        .replacement = worker.replacement != INVALID_HANDLE_VALUE ? (uintptr_t)worker.replacement : 0,
-        .rootfs = (uintptr_t)worker.rootfs, .executable = (uintptr_t)worker.executable,
-        .mapped_count = worker.image.mapped_count,
+        .rootfs = (uintptr_t)worker.mounts.rootfs, .bound_count = worker.mounts.bound_count,
+        .umask = worker.kernel_files.umask, .mapped_count = worker.image.mapped_count,
     };
+    for (size_t index = 0; index < worker.mounts.bound_count; ++index) {
+        process.bound[index].handle = (uintptr_t)worker.mounts.bound[index].handle;
+        strcpy(process.bound[index].path, worker.mounts.bound[index].path);
+    }
+    const KernelExec *exec = &worker.program.exec;
+    strcpy(process.exec_path, exec->path);
+    strcpy(process.program_path, exec->program);
+    strcpy(process.cwd, worker.kernel_files.cwd.path);
     for (size_t index = 0; index < worker.image.mapped_count; ++index) {
         const MappedElf *elf = &worker.image.mapped[index];
         process.mapped[index].base = (uintptr_t)elf->base;
@@ -1091,8 +1047,6 @@ static int64_t spawn_child(KernelTask *task, const GuestContext *regs, uint64_t 
         process.mapped[index].size = elf->size;
     }
     memcpy(process.actions, worker.process.actions, sizeof(process.actions));
-    strcpy(process.cwd, worker.cwd);
-    if (worker.replacement_path) strcpy(process.replacement_path, worker.replacement_path);
 
     static ForkThread thread;
     thread = (ForkThread){.regs = *regs, .fs_base = fs_base, .clear_tid = clear_tid,
@@ -1105,26 +1059,43 @@ static int64_t spawn_child(KernelTask *task, const GuestContext *regs, uint64_t 
     WindowsSnapshot *snapshot = windows_snapshot_new();
     ForkFile *files = NULL;
     size_t file_count = 0;
-    int error = !allocations || !snapshot ? -LINUX_ENOMEM : 0;
+    size_t argv_size = 0;
+    for (size_t index = 0; index < exec->argc; ++index) argv_size += strlen(exec->argv[index]) + 1;
+    char *argv = malloc(argv_size ? argv_size : 1);
+    int error = !allocations || !snapshot || !argv ? -LINUX_ENOMEM : 0;
+    for (size_t index = 0, at = 0; argv && index < exec->argc; ++index) {
+        size_t length = strlen(exec->argv[index]) + 1;
+        memcpy(argv + at, exec->argv[index], length);
+        at += length;
+    }
     if (!error) {
         windows_allocations_list(worker.image.allocations, allocations, allocation_count);
         error = snapshot_files(snapshot, &files, &file_count);
     }
+    if (!error && exec->file) {
+        int inherited = windows_file_inherit(guest_file_resource(exec->file), &process.executable);
+        if (inherited < 0) error = inherited;
+        else if ((process.executable_inherited = (uint32_t)inherited))
+            error = windows_snapshot_inherit(snapshot, (HANDLE)(uintptr_t)process.executable.handle);
+    }
+    if (!error) error = windows_snapshot_add(snapshot, PART_ARGV, argv, argv_size);
     if (!error) error = windows_snapshot_add(snapshot, PART_PROCESS, &process, sizeof(process));
     if (!error) error = windows_snapshot_add(snapshot, PART_THREAD, &thread, sizeof(thread));
     if (!error) error = windows_snapshot_add(snapshot, PART_FILES, files, file_count * sizeof(*files));
     if (!error) error = windows_snapshot_add(snapshot, PART_ALLOCATIONS, allocations,
                                              allocation_count * sizeof(*allocations));
     if (!error) error = windows_snapshot_add_memory(snapshot, &worker.image.memory);
-    if (!error && process.replacement) error = windows_snapshot_inherit(snapshot, worker.replacement);
-    if (!error && process.rootfs) error = windows_snapshot_inherit(snapshot, worker.rootfs);
-    if (!error && process.executable) error = windows_snapshot_inherit(snapshot, worker.executable);
+    for (size_t index = 0; !error && index < worker.mounts.bound_count; ++index)
+        error = windows_snapshot_inherit(snapshot, worker.mounts.bound[index].handle);
+    if (!error && process.rootfs) error = windows_snapshot_inherit(snapshot, worker.mounts.rootfs);
     HANDLE child = NULL;
     int32_t pid = 0;
     if (!error) error = windows_snapshot_spawn(snapshot, &child, &pid);
     if (!error) error = windows_child_add(child, pid);
     if (files) close_file_copies(files, file_count);
+    if (process.executable_inherited) CloseHandle((HANDLE)(uintptr_t)process.executable.handle);
     windows_snapshot_free(snapshot);
+    free(argv);
     free(allocations);
     return error ? error : pid;
 }
@@ -1134,14 +1105,16 @@ static int64_t spawn_child(KernelTask *task, const GuestContext *regs, uint64_t 
 // its parent again. What the parent keeps of the worker's own state; the core keeps the rest.
 typedef struct {
     uint64_t fs_base, clear_tid;
-    char cwd[EXEC_PATH_MAX];
+    uint32_t umask;
+    char cwd[KERNEL_PATH_MAX];
 } VforkHost;
 
 static int64_t start_vfork(KernelTask *task, const KernelCloneArgs *request) {
     VforkHost *host = malloc(sizeof(*host));
     if (!host) return -LINUX_ENOMEM;
-    *host = (VforkHost){.fs_base = active->fs_base, .clear_tid = active->guest.clear_tid};
-    strcpy(host->cwd, worker.cwd);
+    *host = (VforkHost){.fs_base = active->fs_base, .clear_tid = active->guest.clear_tid,
+                        .umask = worker.kernel_files.umask};
+    strcpy(host->cwd, worker.kernel_files.cwd.path);
     int error = kernel_vfork_start(task, &worker.files, host);
     if (error) {
         free(host);
@@ -1165,7 +1138,8 @@ static int64_t become_vfork_child(KernelTask *task, uint64_t number) {
         free(again);
     }
     VforkHost *host = kernel_vfork_finish(task, &worker.files);
-    strcpy(worker.cwd, host->cwd);
+    if (strcmp(worker.kernel_files.cwd.path, host->cwd)) kernel_files_chdir(&worker.kernel_files, host->cwd);
+    worker.kernel_files.umask = host->umask;
     set_fs_base(host->fs_base);
     active->guest.clear_tid = host->clear_tid;
     free(host);
@@ -1207,25 +1181,45 @@ static const char *restore_fork(const WindowsSnapshotView *view, const ForkThrea
                                                  .size = (size_t)process->mapped[index].size};
     const uint64_t (*allocations)[2] = windows_snapshot_find(view, PART_ALLOCATIONS, &size);
     worker.image.allocations = allocations ? windows_allocations_adopt(allocations, size / sizeof(*allocations)) : NULL;
-    strcpy(worker.cwd, process->cwd);
-    worker.replacement = process->replacement ? (HANDLE)(uintptr_t)process->replacement : INVALID_HANDLE_VALUE;
-    if (process->replacement_path[0] && !(worker.replacement_path = _strdup(process->replacement_path)))
-        return "cannot allocate the exec path";
-    worker.executable = (HANDLE)(uintptr_t)process->executable;
-    if (process->rootfs) {
-        worker.rootfs = (HANDLE)(uintptr_t)process->rootfs;
-        if (windows_rootfs_init(worker.rootfs)) return "invalid read-only Linux rootfs pack";
-    }
 
-    guest_fd_table_init(&worker.files);
-    windows_events_init(&worker.files, &worker.fd_lock, &worker.memory_lock);
+    open_descriptor_table();
     const ForkFile *files = windows_snapshot_find(view, PART_FILES, &size);
     for (size_t index = 0; files && index < size / sizeof(*files); ++index) {
         GuestFdResource resource;
-        if (windows_stream_adopt(&files[index].stream, &resource) ||
+        if (windows_file_adopt(&files[index].file, &io_block_hooks, &resource) ||
             guest_fd_install(&worker.files, files[index].fd, resource, files[index].flags) < 0)
             return "cannot adopt a file descriptor";
     }
+    WindowsMounts *mounts = &worker.mounts;
+    mounts->rootfs = (HANDLE)(uintptr_t)process->rootfs;
+    mounts->bound_count = process->bound_count < BOUND_FILES ? (size_t)process->bound_count : BOUND_FILES;
+    for (size_t index = 0; index < mounts->bound_count; ++index) {
+        mounts->bound[index].handle = (HANDLE)(uintptr_t)process->bound[index].handle;
+        memcpy(mounts->bound[index].path, process->bound[index].path, sizeof(mounts->bound[index].path));
+    }
+    const char *failure = mount_file_systems();
+    if (failure) return failure;
+    kernel_files_chdir(&worker.kernel_files, process->cwd);
+    worker.kernel_files.umask = process->umask;
+
+    // The program, as /proc/self shows it.
+    KernelExec *exec = &worker.program.exec;
+    memcpy(exec->path, process->exec_path, sizeof(exec->path));
+    memcpy(exec->program, process->program_path, sizeof(exec->program));
+    if (process->executable_inherited) {
+        GuestFdResource resource;
+        if (!windows_file_adopt(&process->executable, &io_block_hooks, &resource))
+            exec->file = guest_file_create(&worker.files, resource);
+    } else {
+        kernel_files_open(&worker.kernel_files, exec->program, KOPEN_RDONLY, &exec->file);
+    }
+    const char *argv = windows_snapshot_find(view, PART_ARGV, &size);
+    size_t argc = 0;
+    for (size_t at = 0; argv && at < size; at += strlen(argv + at) + 1) ++argc;
+    if (!(exec->argv = calloc(argc + 1, sizeof(*exec->argv)))) return "cannot allocate the arguments";
+    for (size_t at = 0; exec->argc < argc; at += strlen(argv + at) + 1)
+        if (!(exec->argv[exec->argc++] = _strdup(argv + at))) return "cannot allocate the arguments";
+    kernel_program_show(&mounts->vfs, &worker.program);
 
     windows_children_init(process->parent);
     worker.process = (KernelProcess){.machine = GUEST_X86_64, .pid = (int32_t)GetCurrentProcessId(),
@@ -1254,234 +1248,10 @@ static int64_t operation(KernelTask *task, GuestOperation op, const uint64_t arg
     }
     if (op >= GUEST_SOCKET && op <= GUEST_RECVMSG) return guest_socket_operation(&sockets, op, args);
     switch (op) {
-    case GUEST_OPENAT: case GUEST_ACCESSAT: {
-        char path[EXEC_PATH_MAX];
-        int dir_req = 0;
-        int error = path_argument_norm(args[0], args[1], path, &dir_req);
-        if (error) return error;
-        if (op == GUEST_OPENAT) {
-            int64_t vfd = kernel_vfs_try_open(&worker.vfs, path, dir_req, args[2], (uint32_t)args[3]);
-            if (vfd != KERNEL_VFS_PASSTHROUGH) return vfd;
-            int64_t mfd = windows_host_mount_open(&worker.host_mount, &worker.files, path, dir_req, args[2], (uint32_t)args[3]);
-            if (mfd != KERNEL_VFS_PASSTHROUGH) return mfd;
-            int64_t rfd = windows_rootfs_open(&worker.files, path, args[2]);
-            if (rfd == -LINUX_ENOENT) {
-                int64_t fb = kernel_vfs_try_etc_fallback_open(&worker.vfs, path, args[2]);
-                if (fb != KERNEL_VFS_PASSTHROUGH) return fb;
-            }
-            return rfd;
-        }
-        int64_t va = kernel_vfs_try_access(&worker.vfs, path, (uint32_t)args[2]);
-        if (va != KERNEL_VFS_PASSTHROUGH) return va;
-        KernelStat mks;
-        int64_t ma = windows_host_mount_stat(&worker.host_mount, path, &mks);
-        if (ma != KERNEL_VFS_PASSTHROUGH) return ma;
-        WindowsRootFile file;
-        error = windows_rootfs_lookup(path, &file);
-        if (error == -LINUX_ENOENT) {
-            KernelStat ks;
-            int64_t fb = kernel_vfs_try_etc_fallback_stat(&worker.vfs, path, &ks);
-            if (fb != KERNEL_VFS_PASSTHROUGH) return fb;
-        }
-        return error ? error : (args[2] & 3) ? -LINUX_EACCES : 0;
-    }
-    case GUEST_MKDIRAT: {
-        char path[EXEC_PATH_MAX];
-        int error = path_argument(args[0], args[1], path);
-        if (error) return error;
-        int64_t vr = kernel_vfs_try_mkdir(&worker.vfs, path, (uint32_t)args[2]);
-        if (vr != KERNEL_VFS_PASSTHROUGH) return vr;
-        int64_t mr = windows_host_mount_mkdir(&worker.host_mount, path);
-        return mr != KERNEL_VFS_PASSTHROUGH ? mr : -LINUX_EROFS;
-    }
-    case GUEST_UNLINKAT: {
-        char path[EXEC_PATH_MAX];
-        int error = path_argument(args[0], args[1], path);
-        if (error) return error;
-        int64_t vr = kernel_vfs_try_unlink(&worker.vfs, path, (args[2] & KERNEL_AT_REMOVEDIR) != 0);
-        if (vr != KERNEL_VFS_PASSTHROUGH) return vr;
-        int64_t mr = windows_host_mount_unlink(&worker.host_mount, path, (args[2] & KERNEL_AT_REMOVEDIR) != 0);
-        return mr != KERNEL_VFS_PASSTHROUGH ? mr : -LINUX_EROFS;
-    }
-    case GUEST_RENAMEAT: {
-        char p1[EXEC_PATH_MAX], p2[EXEC_PATH_MAX];
-        int e1 = path_argument(args[0], args[1], p1);
-        int e2 = e1 ? e1 : path_argument(args[2], args[3], p2);
-        if (e2) return e2;
-        int64_t vr = kernel_vfs_try_rename(&worker.vfs, p1, p2);
-        return vr != KERNEL_VFS_PASSTHROUGH ? vr : -LINUX_EROFS;
-    }
-    case GUEST_SYMLINKAT: {
-        char target[EXEC_PATH_MAX], linkp[EXEC_PATH_MAX];
-        int e1 = guest_copy_string(&worker.image.memory, args[0], target, sizeof(target));
-        int e2 = e1 ? e1 : path_argument(args[1], args[2], linkp);
-        if (e2) return e2;
-        int64_t vr = kernel_vfs_try_symlink(&worker.vfs, target, linkp);
-        return vr != KERNEL_VFS_PASSTHROUGH ? vr : -LINUX_EROFS;
-    }
-    case GUEST_READLINKAT: {
-        if (!args[3]) return -LINUX_EINVAL;
-        char path[EXEC_PATH_MAX];
-        int error = path_argument(args[0], args[1], path);
-        if (error) return error;
-        char out[EXEC_PATH_MAX];
-        int64_t vr = kernel_vfs_try_readlink(&worker.vfs, path, out, sizeof(out));
-        if (vr == KERNEL_VFS_PASSTHROUGH) return -LINUX_EINVAL;
-        if (vr < 0) return vr;
-        size_t n = (size_t)vr < args[3] ? (size_t)vr : (size_t)args[3];
-        if (!mapped(args[2], n, GUEST_WRITE)) return -LINUX_EFAULT;
-        if (n) memcpy((void *)(uintptr_t)args[2], out, n);
-        return (int64_t)n;
-    }
-    case GUEST_FTRUNCATE: {
-        const GuestFdResource *fd = guest_fd_get(&worker.files, (int)(uint32_t)args[0]);
-        if (!fd) return -LINUX_EBADF;
-        if (fd->kind == GUEST_FILE_KERNEL && fd->ops && fd->ops->ftruncate)
-            return fd->ops->ftruncate(fd->metadata, (int64_t)args[1]);
-        return -LINUX_EINVAL;
-    }
-    case GUEST_CHDIR: {
-        char path[EXEC_PATH_MAX];
-        int error = path_argument(KERNEL_AT_FDCWD, args[0], path);
-        if (error) return error;
-        KernelStat ks;
-        int64_t vr = kernel_vfs_try_stat(&worker.vfs, path, 0, &ks);
-        if (vr != KERNEL_VFS_PASSTHROUGH) {
-            if (vr < 0) return vr;
-            if ((ks.mode & 0170000u) != 0040000u) return -LINUX_ENOTDIR;
-        } else {
-            WindowsRootFile f;
-            error = windows_rootfs_lookup(path, &f);
-            if (error) return error;
-            if (!f.directory) return -LINUX_ENOTDIR;
-        }
-        strcpy(worker.cwd, path);
-        return 0;
-    }
-    case GUEST_FSTAT: case GUEST_STATAT: return file_status(op, args);
-    case GUEST_STATX: return file_statx(args);
-    case GUEST_STATFS: {
-        char path[EXEC_PATH_MAX];
-        int error = path_argument(KERNEL_AT_FDCWD, args[0], path);
-        if (error) return error;
-        KernelStatfs kfs;
-        int64_t vr = kernel_vfs_try_statfs(&worker.vfs, path, &kfs);
-        if (vr != KERNEL_VFS_PASSTHROUGH) {
-            if (vr < 0) return vr;
-            if (!mapped(args[1], sizeof(LinuxStatfs), GUEST_WRITE)) return -LINUX_EFAULT;
-            LinuxStatfs wire;
-            abi_encode_statfs(&kfs, &wire);
-            memcpy((void *)(uintptr_t)args[1], &wire, sizeof(wire));
-            return 0;
-        }
-        WindowsRootFile file;
-        error = windows_rootfs_lookup(path, &file);
-        return error ? error : emit_windows_statfs(args[1]);
-    }
-    case GUEST_FSTATFS: {
-        const GuestFdResource *fd = guest_fd_get(&worker.files, (int)(uint32_t)args[0]);
-        if (!fd) return -LINUX_EBADF;
-        if (fd->kind == GUEST_FILE_KERNEL && fd->ops && fd->ops->statfs) {
-            if (!mapped(args[1], sizeof(LinuxStatfs), GUEST_WRITE)) return -LINUX_EFAULT;
-            KernelStatfs kfs;
-            int err = fd->ops->statfs(fd->metadata, &kfs);
-            if (err) return err;
-            LinuxStatfs wire;
-            abi_encode_statfs(&kfs, &wire);
-            memcpy((void *)(uintptr_t)args[1], &wire, sizeof(wire));
-            return 0;
-        }
-        return emit_windows_statfs(args[1]);
-    }
-    case GUEST_PREAD: {
-        const GuestFdResource *fd = guest_fd_get(&worker.files, (int)(uint32_t)args[0]);
-        if (!fd) return -LINUX_EBADF;
-        if (fd->kind == GUEST_FILE_KERNEL && fd->ops && fd->ops->pread)
-            return fd->ops->pread(fd->metadata, (void *)(uintptr_t)args[1], (size_t)args[2], (int64_t)args[3]);
-        if (windows_rootfs_is_file(*fd))
-            return windows_rootfs_pread(*fd, (void *)(uintptr_t)args[1], (size_t)args[2], args[3]);
-        return -LINUX_ESPIPE;
-    }
-    case GUEST_PWRITE: {
-        const GuestFdResource *fd = guest_fd_get(&worker.files, (int)(uint32_t)args[0]);
-        if (!fd) return -LINUX_EBADF;
-        if (fd->kind == GUEST_FILE_KERNEL && fd->ops && fd->ops->pwrite)
-            return fd->ops->pwrite(fd->metadata, (const void *)(uintptr_t)args[1], (size_t)args[2], (int64_t)args[3]);
-        return windows_rootfs_is_file(*fd) ? -LINUX_EROFS : -LINUX_ESPIPE;
-    }
-    case GUEST_FSYNC: {
-        const GuestFdResource *fd = guest_fd_get(&worker.files, (int)(uint32_t)args[0]);
-        return fd ? 0 : -LINUX_EBADF;
-    }
-    case GUEST_FLOCK: {
-        const GuestFdResource *fd = guest_fd_get(&worker.files, (int)(uint32_t)args[0]);
-        return fd ? 0 : -LINUX_EBADF;
-    }
-    case GUEST_GETDENTS: {
-        const GuestFdResource *fd = guest_fd_get(&worker.files, (int)(uint32_t)args[0]);
-        if (!fd) return -LINUX_EBADF;
-        size_t capacity = args[2] > INT32_MAX ? INT32_MAX : (size_t)args[2];
-        size_t available = guest_memory_prefix(&worker.image.memory, (GuestAddress){args[1]},
-                                               capacity, GUEST_WRITE);
-        if (capacity && !available) return -LINUX_EFAULT;
-        if (fd->kind == GUEST_FILE_KERNEL && fd->ops) {
-            if (!fd->ops->getdents) return -LINUX_ENOTDIR;
-            return fd->ops->getdents(fd->metadata, (void *)(uintptr_t)args[1], available);
-        }
-        if (!windows_rootfs_is_file(*fd) || !windows_rootfs_file(*fd).directory) return -LINUX_ENOTDIR;
-        int64_t result = windows_rootfs_getdents(*fd, (void *)(uintptr_t)args[1], available);
-        return result == -LINUX_EINVAL && available < capacity ? -LINUX_EFAULT : result;
-    }
-    case GUEST_LSEEK: {
-        const GuestFdResource *fd = guest_fd_get(&worker.files, (int)(uint32_t)args[0]);
-        if (!fd) return -LINUX_EBADF;
-        if (fd->kind == GUEST_FILE_KERNEL && fd->ops)
-            return fd->ops->lseek ? fd->ops->lseek(fd->metadata, (int64_t)args[1], (int)args[2]) : -LINUX_ESPIPE;
-        return windows_rootfs_is_file(*fd) ? windows_rootfs_seek(*fd, args[1], args[2]) : -LINUX_ESPIPE;
-    }
-    case GUEST_FCNTL: {
-        const GuestFdResource *fd = guest_fd_get(&worker.files, (int)(uint32_t)args[0]);
-        if (args[1] == 5 || args[1] == 6 || args[1] == 7 ||
-            args[1] == 36 || args[1] == 37 || args[1] == 38) {
-            if (!mapped(args[2], 32, GUEST_READ)) return -LINUX_EFAULT;
-            if (args[1] == 5 || args[1] == 36) {
-                if (!mapped(args[2], 32, GUEST_WRITE)) return -LINUX_EFAULT;
-                int16_t unlck = 2; // F_UNLCK
-                memcpy((void *)(uintptr_t)args[2], &unlck, sizeof(unlck));
-            }
-            return 0;
-        }
-        if (guest_socket_resource(*fd)) return guest_socket_fcntl(*fd, args[1], args[2]);
-        if (windows_events_is_virtual(*fd)) return windows_events_fcntl(*fd, args[1], args[2]);
-        if (windows_rootfs_is_file(*fd))
-            return args[1] == 3 ? (windows_rootfs_file(*fd).directory ? KOPEN_DIRECTORY : 0) : -LINUX_EINVAL;
-        return windows_stream_fcntl(*fd, (unsigned)args[1], args[2]);
-    }
-    case GUEST_IOCTL: {
-        const GuestFdResource *fd = guest_fd_get(&worker.files, (int)(uint32_t)args[0]);
-        if (!fd) return -LINUX_EBADF;
-        if (windows_events_is_virtual(*fd))
-            return windows_kernel_fd_ioctl(&worker.image.memory, *fd, (uint32_t)args[1], args[2]);
-        if (args[1] != KERNEL_FIONBIO || windows_rootfs_is_file(*fd)) return -LINUX_ENOTTY;
-        int setting;
-        if (!mapped(args[2], sizeof(setting), GUEST_READ)) return -LINUX_EFAULT;
-        memcpy(&setting, (const void *)(uintptr_t)args[2], sizeof(setting));
-        if (guest_socket_resource(*fd)) return guest_socket_fcntl(*fd, 4, setting ? GUEST_EVENT_NONBLOCK : 0);
-        return windows_stream_set_flags(*fd, setting ? GUEST_EVENT_NONBLOCK : 0);
-    }
     case GUEST_PIPE: return guest_pipe(args);
     case GUEST_TIMERFD_CREATE: return kernel_timerfd_create(&worker.files, (int)(uint32_t)args[0], (unsigned)args[1]);
     case GUEST_TIMERFD_SET: return windows_timerfd_settime_guest(&worker.files, &worker.image.memory, args);
     case GUEST_TIMERFD_GET: return windows_timerfd_gettime_guest(&worker.files, &worker.image.memory, args);
-    case GUEST_POLL_NOW: return poll_now(args[0], args[1]);
-    case GUEST_GETCWD: {
-        const char *dir = worker.cwd[0] ? worker.cwd : "/";
-        size_t len = strlen(dir) + 1;
-        if (args[1] < len) return -LINUX_ERANGE;
-        if (!mapped(args[0], len, GUEST_WRITE)) return -LINUX_EFAULT;
-        memcpy((void *)(uintptr_t)args[0], dir, len);
-        return (int64_t)len;
-    }
     case GUEST_GETPPID: return windows_parent_pid();
     case GUEST_FORK: return fork_process(task, args);
     case GUEST_WAIT: return windows_children_wait(&worker.image.memory, args, &signal_wait_hooks);
@@ -1524,8 +1294,8 @@ static int64_t operation(KernelTask *task, GuestOperation op, const uint64_t arg
 }
 
 static const GuestHost windows_host = {
-    .files = &worker.files, .rw = stream_io, .writev = stream_vectors, .readv = stream_read_vectors,
-    .operation = operation, .events = &windows_fd_events,
+    .files = &worker.files, .kernel_files = &worker.kernel_files, .operation = operation,
+    .events = &windows_fd_events,
 };
 
 static void dump_shadow_stats_if_enabled(void) {
@@ -1848,9 +1618,6 @@ static LONG WINAPI handle_trap(EXCEPTION_POINTERS *exception) {
 }
 #endif
 
-static int64_t win_vfs_pid(void) { return (int64_t)GetCurrentProcessId(); }
-static int64_t win_vfs_ppid(void) { return windows_parent_pid(); }
-
 // The process and its first thread, as a guest program starts (start_guest) or a fork child
 // (windows_run_fork) does: worker.process is filled in. The thread's registers are its caller's
 // to set; the dispatch stack is on the caller's frame, which never returns.
@@ -1897,8 +1664,8 @@ static int enter_guest(void) {
     return reject("guest context did not take control");
 }
 
-static int start_guest(const ElfImage *image, GuestAddress entry, GuestAddress interpreter_base,
-                       size_t argc, char **argv) {
+// Runs worker.program, prepared, as the process's first program. Returns only if it cannot.
+static int start_guest(void) {
     _Alignas(16) unsigned char dispatch_stack[DISPATCH_STACK_BYTES];
 #ifdef ELF_RUNTIME_X86_SHADOW
     // The guest's stack is memory of its own, which a fork child can have at the same address:
@@ -1912,19 +1679,13 @@ static int start_guest(const ElfImage *image, GuestAddress entry, GuestAddress i
 #endif
     GuestMemory *memory = &worker.image.memory;
     memory->stack = (GuestRegion){{(uintptr_t)guest_stack}, GUEST_STACK_BYTES, GUEST_READ | GUEST_WRITE};
+    GuestAddress entry, sp;
+    int error = build_program(&worker.program, &worker.image, guest_stack, &entry, &sp);
+    if (error == -LINUX_E2BIG) return reject("guest arguments exceed stack capacity");
+    if (error) return reject("cannot load the program into the x86-64 guest");
     worker.process = (KernelProcess){.machine = GUEST_X86_64, .pid = (int32_t)GetCurrentProcessId(),
                                      .abi = &guest_abi_x86_64, .memory = &worker.image.memory};
-    int error = open_process(dispatch_stack + sizeof(dispatch_stack));
-    if (error) return error;
-    unsigned char random[16];
-    if (BCryptGenRandom(NULL, random, sizeof(random), BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0)
-        return reject("cannot generate ELF auxiliary random bytes");
-    GuestAddress sp;
-    char *environment[] = {"PATH=/usr/bin:/bin", "HOME=/root"};
-    size_t envc = interpreter_base.value ? sizeof(environment) / sizeof(environment[0]) : 0;
-    if (guest_initial_stack(image, memory->stack, guest_stack, memory->page_size,
-                            interpreter_base, worker.image.vdso, 0, random, argv[0], argc, argv, envc, environment, &sp))
-        return reject("guest arguments exceed stack capacity");
+    if ((error = open_process(dispatch_stack + sizeof(dispatch_stack)))) return error;
     if ((error = start_engine())) return error;
 #ifdef ELF_RUNTIME_X86_SHADOW
     set_entry_state(&active->shadow, entry, sp);
@@ -1945,12 +1706,6 @@ int windows_run_fork(HANDLE section) {
     const ForkThread *thread;
     const char *failure = restore_fork(&view, &thread);
     if (failure) return reject(failure);
-    kernel_vfs_init(&worker.vfs, GUEST_X86_64,
-                    KERNEL_VFS_MOUNT_PROC | KERNEL_VFS_MOUNT_DEV | KERNEL_VFS_MOUNT_SYS |
-                    KERNEL_VFS_MOUNT_TMP | KERNEL_VFS_ETC_FALLBACK,
-                    &worker.image.memory, &worker.files,
-                    windows_get_random, win_vfs_pid, win_vfs_ppid);
-    (void)windows_host_mount_init_env(&worker.host_mount);
     int error = open_process(dispatch_stack + sizeof(dispatch_stack));
     if (error) return error;
     KernelTask *task = &active->guest.task;
@@ -1986,6 +1741,21 @@ static char *utf8(const wchar_t *text) {
 }
 
 
+// A file the worker was handed for guest path `path` (UTF-16), to mount there. NULL, or what failed.
+static const char *bind_file(HANDLE handle, const wchar_t *path) {
+    WindowsMounts *mounts = &worker.mounts;
+    if (handle == INVALID_HANDLE_VALUE) return NULL;
+    BoundFile *file = &mounts->bound[mounts->bound_count];
+    char *name = utf8(path);
+    // A relative path is as the guest sees it from its first working directory, "/".
+    int fits = name && !kernel_path_normalize("/", name, file->path, sizeof(file->path), NULL);
+    free(name);
+    if (!fits) return "invalid guest path for a file the worker was handed";
+    file->handle = handle;
+    ++mounts->bound_count;
+    return NULL;
+}
+
 int windows_run_elf(HANDLE input, HANDLE interpreter, const wchar_t *interpreter_path,
                     HANDLE replacement, const wchar_t *replacement_path,
                     HANDLE rootfs, size_t argc, wchar_t **arguments) {
@@ -1998,55 +1768,40 @@ int windows_run_elf(HANDLE input, HANDLE interpreter, const wchar_t *interpreter
     worker.trace = trace_len == 1 && trace_buf[0] == L'1';
     worker.stats = GetEnvironmentVariableW(L"ELFRUN_STATS", NULL, 0) != 0;
     kernel_futex_init(&worker.futex);
-    strcpy(worker.cwd, "/");
-    kernel_vfs_init(&worker.vfs, GUEST_X86_64,
-                    KERNEL_VFS_MOUNT_PROC | KERNEL_VFS_MOUNT_DEV | KERNEL_VFS_MOUNT_SYS |
-                    KERNEL_VFS_MOUNT_TMP | KERNEL_VFS_ETC_FALLBACK,
-                    &worker.image.memory, &worker.files,
-                    windows_get_random, win_vfs_pid, win_vfs_ppid);
-    (void)windows_host_mount_init_env(&worker.host_mount);
     SYSTEM_INFO system;
     GetSystemInfo(&system);
     worker.image.memory.page_size = system.dwPageSize;
     if (worker.image.memory.page_size != 4096) return reject("x86-64 worker requires 4 KiB native pages");
-    if (rootfs != INVALID_HANDLE_VALUE) {
-        int error = windows_rootfs_init(rootfs);
-        if (error) return reject("invalid read-only Linux rootfs pack");
-        worker.rootfs = rootfs;
-    }
-    ElfImage image = {0};
-    int error = load_image(input, &worker.image, &image, NULL);
-    worker.executable = input;
-    if (error) return reject("cannot load ELF from the x86-64 rewrite profiles");
-    GuestAddress entry = image.entry, interpreter_base = {0};
-    if (image.interpreter) {
-        char *path = interpreter != INVALID_HANDLE_VALUE ? utf8(interpreter_path) : NULL;
-        int matches = path && !strcmp(image.interpreter, path);
-        free(path);
-        if (!matches) return reject("ELF PT_INTERP has no matching read-only handle");
-        ElfImage loader = {0};
-        error = load_image(interpreter, &worker.image, &loader, &interpreter_base);
-        CloseHandle(interpreter);
-        if (error || loader.interpreter) return reject("cannot load the supplied ELF interpreter");
-        entry = loader.entry;
-        elf_plan_destroy(&loader);
-    } else if (interpreter != INVALID_HANDLE_VALUE) {
-        return reject("unexpected interpreter for static ELF");
-    }
-    if (install_vdso(&worker.image)) return reject("cannot map the Linux vDSO");
-    worker.replacement = replacement;
-    if (replacement != INVALID_HANDLE_VALUE) {
-        worker.replacement_path = utf8(replacement_path);
-        if (!worker.replacement_path || strlen(worker.replacement_path) >= EXEC_PATH_MAX)
-            return reject("invalid exec guest path");
-    }
+
+    worker.mounts.rootfs = rootfs != INVALID_HANDLE_VALUE ? rootfs : NULL;
+    const char *failure = bind_file(interpreter, interpreter_path);
+    if (!failure) failure = bind_file(replacement, replacement_path);
+    open_descriptor_table();
+    if (!failure) failure = mount_file_systems();
+    if (failure) return reject(failure);
+    if (windows_files_install_standard(&worker.files, &io_block_hooks))
+        return reject("cannot duplicate worker standard streams");
+
     char **argv = calloc(argc, sizeof(*argv));
     if (!argv) return reject("cannot allocate guest argument table");
     for (size_t index = 0; index < argc; ++index) {
         argv[index] = utf8(arguments[index]);
         if (!argv[index]) return reject("cannot convert guest argument to UTF-8");
     }
-    if (initialize_streams()) return reject("cannot duplicate worker standard streams");
-    kernel_vfs_set_process_info(&worker.vfs, argv[0], argc, argv);
-    return start_guest(&image, entry, interpreter_base, argc, argv);
+    // The program, which the worker was handed open, runs as execveat(fd, "") runs one.
+    char *environment[] = {"PATH=/usr/bin:/bin", "HOME=/root"};
+    GuestFdResource resource;
+    int error = windows_file_open(input, KOPEN_RDONLY, 0, NULL, &io_block_hooks, &resource);
+    GuestFileDescription *program = error ? NULL : guest_file_create(&worker.files, resource);
+    if (!program) return reject("cannot open the guest program");
+    error = kernel_exec_file(&worker.kernel_files, program, argv[0], argc, argv,
+                             sizeof(environment) / sizeof(environment[0]), environment, &worker.program.exec);
+    if (!error) error = kernel_program_prepare(&worker.kernel_files, GUEST_X86_64, &worker.program);
+    if (error) {
+        char message[64];
+        snprintf(message, sizeof(message), "cannot run the guest program (Linux errno %d)", -error);
+        return reject(message);
+    }
+    kernel_program_show(&worker.mounts.vfs, &worker.program);
+    return start_guest();
 }

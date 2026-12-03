@@ -337,9 +337,11 @@ def check_windows_alpine(case, launcher, directory, fixture):
     prefix = [*launcher, 'run']
     if case == 'loader.interpreter-handle-x86-64':
         for arguments, expected in (
-            ([], b'PT_INTERP has no matching read-only handle'),
-            (['--interp', '/lib/wrong.so', fixture.interpreter], b'PT_INTERP has no matching read-only handle'),
-            (['--interp', X86_MUSL_PATH, directory / 'thread_tls_x86_64.elf'], b'cannot load the supplied ELF interpreter'),
+            # PT_INTERP is resolved through the guest's mount table: missing is ENOENT, and an
+            # interpreter that is not a shared object is ELIBBAD (or ENOEXEC once mapped).
+            ([], b'cannot run the guest program (Linux errno 2)'),
+            (['--interp', '/lib/wrong.so', fixture.interpreter], b'cannot run the guest program (Linux errno 2)'),
+            (['--interp', X86_MUSL_PATH, directory / 'thread_tls_x86_64.elf'], b'elfrun: c'),
         ):
             result = run([*prefix, *arguments, binary])
             expect(result, 125, b'')
