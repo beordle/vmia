@@ -25,6 +25,7 @@ import resource
 import select
 import shutil
 import signal
+import stat
 import statistics
 import subprocess
 import sys
@@ -167,10 +168,13 @@ def build(out, zig, cc, rootfs, wine):
     return built
 
 
-class MountedRoots:
-    """Lends the host's /dev and /proc to the bench and alpine roots for the run, so that native
-    programs chrooted there see them (the worker, runsc and QEMU bring their own or look past the
-    root)."""
+class RootDevices:
+    """Gives the bench and alpine roots what native programs chrooted there need: device nodes
+    of their own (made with mknod, never a bind mount of the host's /dev: removing a run
+    directory with `rm -rf` while a bind mount is in it would empty the host's /dev) and a /proc
+    mounted for the run. The worker, runsc and QEMU bring their own or look past the root."""
+    DEVICES = {'null': (1, 3), 'zero': (1, 5), 'full': (1, 7), 'random': (1, 8), 'urandom': (1, 9),
+               'tty': (5, 0)}
 
     def __init__(self, directories):
         self.directories = directories
@@ -178,12 +182,21 @@ class MountedRoots:
 
     def __enter__(self):
         for directory in self.directories:
-            for name, argv in (('dev', ['mount', '--bind', '/dev']), ('proc', ['mount', '-t', 'proc', 'proc'])):
-                target = Path(directory) / name
-                target.mkdir(exist_ok=True)
-                if not os.path.ismount(target):
-                    subprocess.run([*argv, str(target)], check=True)
-                    self.mounted.append(target)
+            dev = Path(directory) / 'dev'
+            dev.mkdir(exist_ok=True)
+            if os.path.ismount(dev):
+                raise SystemExit(f'bench: {dev} is a mount point (a bind mount left by an older run?); unmount it')
+            for name, (major, minor) in self.DEVICES.items():
+                node = dev / name
+                if not node.is_char_device():
+                    node.unlink(missing_ok=True)
+                    os.mknod(node, 0o666 | stat.S_IFCHR, os.makedev(major, minor))
+                    node.chmod(0o666)
+            proc = Path(directory) / 'proc'
+            proc.mkdir(exist_ok=True)
+            if not os.path.ismount(proc):
+                subprocess.run(['mount', '-t', 'proc', 'proc', str(proc)], check=True)
+                self.mounted.append(proc)
         return self
 
     def __exit__(self, *exc):
@@ -592,7 +605,7 @@ class Session:
         after every PROBE_EVERY cases; a drift between two probes marks the results measured
         between them noisy."""
         results, pending = [], []
-        with MountedRoots([self.roots[name] for name in ('bench', 'alpine') if name in self.roots]):
+        with RootDevices([self.roots[name] for name in ('bench', 'alpine') if name in self.roots]):
             previous = self.probe.take('before')
             for index, case in enumerate(cases):
                 records = run_case(case, configs_for(case, self.main, self.extra), self.ctx, self.args, self.log)
@@ -933,7 +946,7 @@ def main():
             na = '; '.join(f'{k}: {v}' for k, v in case.na.items())
             print(f'{case.name:24} {case.root:7} {case.timing:7} {case.unit:16} {na}')
         return 0
-    # A terminated run still unmounts what it lent the roots (MountedRoots) and closes runners.
+    # A terminated run still unmounts the roots' /proc (RootDevices) and closes runners.
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     if args.command == 'report':
         text = report(json.loads(Path(args.results).read_text()))
