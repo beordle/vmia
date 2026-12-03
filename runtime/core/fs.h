@@ -62,6 +62,16 @@ typedef struct KernelFsOps {
     // fchdir. Returns 0 with an owned node, or -LINUX_ENOTDIR.
     int (*node_of)(void *fs, const GuestFdResource *file, KernelFsNode *out);
     void (*node_release)(void *fs, KernelFsNode node);
+    // The path inside this file system of `file`, any open file, for readlink("/proc/self/fd/N"):
+    // "/" for its root, else "/a/b", the name it was opened by (or renamed to since). A file
+    // whose name was removed answers its last path followed by " (deleted)", as Linux does.
+    // Returns -LINUX_ENOENT for a file this file system did not open.
+    int (*describe_file)(void *fs, const GuestFdResource *file, char *out, size_t cap);
+    // open(O_TMPFILE): a new regular file with no name in directory `path`, which open then
+    // treats as open would a file it created (kflags without KOPEN_TMPFILE_BIT; mode has umask
+    // applied). NULL when the file system has no unnamed files: EOPNOTSUPP, as Linux.
+    int (*tmpfile)(void *fs, KernelFsNode dir, const char *path, uint64_t kflags, uint32_t mode,
+                   KernelOpened *out);
 } KernelFsOps;
 
 // What stat returns, instead of 0 or an errno, for a magic link that it is asked to follow: the
@@ -125,6 +135,10 @@ typedef struct {
 
 enum { KERNEL_PATH_EMPTY_OK = 1 }; // AT_EMPTY_PATH: "" names dirfd itself
 
+// The absolute guest path of `file`, an open file of any mount's file system that describes its
+// files (KernelFsOps.describe_file). Returns 0, or -LINUX_ENOENT when no mount knows the file.
+int kernel_files_describe_file(const KernelFiles *files, const GuestFdResource *file, char *out, size_t cap);
+
 // The mount a normalized absolute path is in, with the path below the mount's prefix; NULL when
 // no mount holds it.
 const KernelMount *kernel_files_find_mount(const KernelFiles *files, const char *path, const char **rest);
@@ -152,5 +166,56 @@ int kernel_path_normalize(const char *cwd, const char *path, char *out, size_t c
 // The part of normalized `path` below `prefix` ("" for the prefix itself), or NULL when `path` is
 // not at or below it.
 const char *kernel_path_below(const char *path, const char *prefix);
+
+
+// ---- Helpers for file systems -----------------------------------------------------------------
+
+// Whether a file whose st_mode, owner and group are `mode`, `uid` and `gid` grants the guest's
+// user every access in `access` (KERNEL_ACCESS_*), as Linux decides without capabilities but
+// root's: root may do anything, except execute a file no one may execute. Returns 0 or
+// -LINUX_EACCES.
+enum { KERNEL_ACCESS_EXECUTE = 1, KERNEL_ACCESS_WRITE = 2, KERNEL_ACCESS_READ = 4 };
+int kernel_fs_permitted(uint32_t mode, uint32_t uid, uint32_t gid, unsigned access);
+
+// Walking a path inside a file system, the part every file system that follows symbolic links
+// shares (KernelFsOps: links are the file system's to follow). The walk hands out the
+// components of the path one at a time; when one names a symbolic link that is to be followed,
+// kernel_walk_follow puts the link's target in front of what is left. The file system keeps
+// track of the directory it is in.
+enum { KERNEL_NAME_MAX = 255, KERNEL_LINKS_MAX = 40 }; // Linux's NAME_MAX and MAXSYMLINKS
+
+typedef enum {
+    KERNEL_WALK_END,    // no component is left
+    KERNEL_WALK_NAME,   // `name` is the next component
+    KERNEL_WALK_DOT,    // "." (only a link's target has one: core removes them from paths)
+    KERNEL_WALK_DOTDOT, // ".." (likewise)
+} KernelWalkStep;
+
+typedef struct {
+    char name[KERNEL_NAME_MAX + 1]; // the component kernel_walk_next returned, NUL-terminated
+    size_t length;
+    // Set with each step: no component follows the one returned. A file system follows a
+    // symbolic link in the last component only when the operation asks to.
+    int last;
+    // Set at KERNEL_WALK_END: the path ended in a slash (a link's target did), so what it names
+    // must be a directory.
+    int trailing_slash;
+    unsigned links; // symbolic links followed so far
+    const char *cursor;
+    char pending[KERNEL_PATH_MAX];
+} KernelWalk;
+
+// Starts walking `path`, a path relative to where the file system starts. Returns 0 or
+// -LINUX_ENAMETOOLONG.
+int kernel_walk_init(KernelWalk *walk, const char *path);
+// The next component (KernelWalkStep), or -LINUX_ENAMETOOLONG for a name longer than NAME_MAX.
+// Every step but KERNEL_WALK_END needs the walk to be in a directory: ENOTDIR otherwise.
+int kernel_walk_next(KernelWalk *walk);
+// Continues the walk with `target` (`length` bytes, the target of the symbolic link the last
+// step named) in front of what is left of the path. Returns 1 when the target is absolute (the
+// walk goes on from the root), 0 when it is relative (from the directory that holds the link),
+// -LINUX_ELOOP past KERNEL_LINKS_MAX links, -LINUX_ENOENT for an empty target, or
+// -LINUX_ENAMETOOLONG.
+int kernel_walk_follow(KernelWalk *walk, const char *target, size_t length);
 
 #endif

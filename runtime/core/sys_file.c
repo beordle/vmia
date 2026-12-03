@@ -157,9 +157,28 @@ static int stat_at(KernelFiles *files, const GuestMemory *memory, uint64_t dirfd
 
 // ---- Calls by path ------------------------------------------------------------------------------
 
+// open(O_TMPFILE): an unnamed file in the directory the path names (KernelFsOps.tmpfile).
+static int64_t open_tmpfile(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
+    uint64_t kflags = args[2];
+    // As Linux: O_DIRECTORY is part of it, O_CREAT may not be, and the file is opened to write.
+    if ((kflags & (KOPEN_TMPFILE | KOPEN_CREAT)) != KOPEN_TMPFILE || (kflags & KOPEN_ACCMODE) == KOPEN_RDONLY)
+        return -LINUX_EINVAL;
+    KernelPath path;
+    int error = resolve_at(files, memory, args[0], args[1], 0, &path);
+    if (error) return error;
+    const KernelMount *mount = path.mount;
+    KernelOpened opened;
+    error = read_only(&path)        ? -LINUX_EROFS
+            : !mount->ops->tmpfile ? -LINUX_EOPNOTSUPP
+                                   : mount->ops->tmpfile(mount->fs, path.node, path.rest, kflags & ~(uint64_t)KOPEN_TMPFILE,
+                                                         (uint32_t)args[3] & 07777 & ~files->umask, &opened);
+    kernel_path_release(&path);
+    return error ? error : kernel_files_install(files->table, &opened, kflags);
+}
+
 static int64_t sys_openat(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
     uint64_t kflags = args[2];
-    if (kflags & KOPEN_TMPFILE_BIT) return -LINUX_EOPNOTSUPP;
+    if (kflags & KOPEN_TMPFILE_BIT) return open_tmpfile(files, memory, args);
     if (kflags & KOPEN_PATH) kflags &= KOPEN_PATH | KOPEN_DIRECTORY | KOPEN_NOFOLLOW | KOPEN_CLOEXEC;
     uint32_t mode = kflags & KOPEN_CREAT ? (uint32_t)args[3] & 07777 & ~files->umask : 0;
     KernelPath path;
@@ -221,17 +240,10 @@ static int64_t sys_fstat(KernelFiles *files, const GuestMemory *memory, const ui
 
 enum { ACCESS_EXECUTE = 1, ACCESS_WRITE = 2, ACCESS_READ = 4 };
 
-// Whether the guest's user may access a file with `status` as `mode` (ACCESS_*) asks.
+// Whether the guest's user may access a file with `status` as `mode` (ACCESS_*, which are
+// KERNEL_ACCESS_*) asks.
 static int permitted(const KernelStat *status, unsigned mode) {
-    uint32_t uid = guest_effective_uid();
-    if (!uid) {
-        // root: everything but executing a file that no one may execute
-        int executable = is_directory(status) || (status->mode & 0111);
-        return (mode & ACCESS_EXECUTE) && !executable ? -LINUX_EACCES : 0;
-    }
-    uint32_t granted = status->uid == uid ? status->mode >> 6 : status->gid == guest_effective_gid() ? status->mode >> 3
-                                                                                                  : status->mode;
-    return (granted & mode) == mode ? 0 : -LINUX_EACCES;
+    return kernel_fs_permitted(status->mode, status->uid, status->gid, mode);
 }
 
 static int64_t sys_accessat(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
