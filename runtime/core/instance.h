@@ -28,6 +28,28 @@
 
 struct KernelEgress;
 
+// ---- Keepers ------------------------------------------------------------------------------------
+//
+// A keeper is a host process that keeps the memory of a member host process after that process
+// ends (the Linux worker's, which shares its address space: linux/host_process.h), so that what the
+// process left in its memory can still be done: its robust futex lists walked when SIGKILL or a
+// crash ended it (core/sys_process.h, "Who walks a robust list"). The process registers its keeper
+// here as it starts (kernel_instance_keep); the keeper says when its walk is done
+// (kernel_instance_kept); whoever reaps the process waits for that before it reaps
+// (kernel_instance_process_ending), so the walk ends before the parent's wait returns, and before
+// the process's tids and its host process's id can be handed out again. Keepers are host state:
+// a snapshot saves none, and a restored process registers a new one.
+typedef struct {
+    _Atomic int64_t host;   // the member's host process; 0 for a free entry
+    // Its keeper's host process; negated while the keeper walks (kernel_instance_keeping); 0 once
+    // the keeper is done, or gone.
+    _Atomic int64_t keeper;
+} KernelKeeper;
+
+typedef struct {
+    KernelKeeper entries[KERNEL_PID_SLOTS]; // at most one per process, as the table holds them
+} KernelKeepers;
+
 typedef struct Instance Instance;
 struct Instance {
     // The process table (core/process_table.h, core/sys_process.h). NULL where the worker keeps
@@ -54,6 +76,9 @@ struct Instance {
     KernelChannels *channels;
     KernelMountSpace *mounts;
     KernelFuseShared *fuse;
+    // The keepers of the instance's host processes (above). NULL where the instance has no shared
+    // memory: nothing keeps a process's memory then.
+    KernelKeepers *keepers;
     // Served by the instance broker (refactor/13-broker.md): makes the host handle `handle`, open
     // in the host process of guest process `from_guest_pid`, a handle of this process (*out):
     // close-on-exec, not inheritable, the same open file (shared offset and status flags), but
@@ -113,6 +138,7 @@ typedef struct {
     KernelWakeArea wake;
     KernelUnixArea unix_sockets;
     KernelUnixData unix_data;
+    KernelKeepers keepers; // host state, which no snapshot saves
     // Transient, and last: see above.
     KernelChannelPayloads payloads;
 } KernelInstanceShared;
@@ -148,9 +174,27 @@ void kernel_local_instance_forked(KernelLocalInstance *local);
 // holds and messages, core/channel.h), then the channels' users (the FUSE open files it held,
 // core/fs/fuse/conn.h), then its AF_UNIX sockets (core/net/unix.h) and its doorbell
 // (core/wake.h). Workers call this, never the table alone. A host process that was not one
-// of the instance's is ignored.
+// of the instance's is ignored, but for its part as a keeper: a keeper that is gone keeps nothing.
 void kernel_instance_process_gone(Instance *instance, int64_t host, int status, uint64_t user_ns,
                                   uint64_t system_ns);
+
+// Host process `keeper` keeps the memory of host process `host`, which calls this as it starts,
+// before it runs guest code. 0, or -ENOSPC (no entry left: the process goes without a keeper).
+int kernel_instance_keep(Instance *instance, int64_t host, int64_t keeper);
+
+// The keeper `keeper` of host process `host`, which is gone, starts on what its memory still holds
+// (kernel_instance_keeping), and is done with it (kernel_instance_kept): the process's reaper may
+// go on. kernel_process_robust_gone calls both. kernel_instance_keeping answers whether the keeper
+// may walk: not once the reaper went on without it (the process left nothing to walk, and its host
+// id may be another's by now), nor when another keeper keeps that host id.
+int kernel_instance_keeping(Instance *instance, int64_t host, int64_t keeper);
+void kernel_instance_kept(Instance *instance, int64_t host, int64_t keeper);
+
+// Host process `host` ended, and its reaper is about to reap it: returns once its keeper has done
+// its walk, is gone, or has nothing to walk. A host whose reaping frees its host process's id
+// calls it first, then reaps, then reports the death (kernel_instance_process_gone): until then
+// the id stays the dead process's, so nothing the keeper reads is another's.
+void kernel_instance_process_ending(Instance *instance, int64_t host);
 
 // The host process of live guest process `pid` (not a zombie, its host process not gone), as a
 // broker request names it: 0 with *host, or -ESRCH. What every import_handle starts with.

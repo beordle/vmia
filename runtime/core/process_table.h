@@ -69,6 +69,10 @@ enum {
     KERNEL_PID_REPORT_CONT = 8,  // continued, not yet reported to a WCONTINUED wait
     KERNEL_PID_NOCLDWAIT = 16,   // ignores SIGCHLD (or SA_NOCLDWAIT): its children leave no zombie
     KERNEL_PID_HOST_GONE = 32,   // the host process behind it ended
+    // A zombie whose parent's SIGCHLD is still on its way (sent once the lock is let go): no wait
+    // returns it until the notice is out, as Linux's parent has the signal pending by the time its
+    // wait sees the zombie.
+    KERNEL_PID_NOTICE_PENDING = 64,
 };
 
 // One process or thread. A process record stands for the thread group and for its first
@@ -93,7 +97,8 @@ typedef struct {
     uint64_t start_ns;  // when it was created, on the monotonic clock
     char comm[KERNEL_PID_COMM]; // process: the program's name (/proc/PID/comm)
     // The thread's robust futex list (set_robust_list): the guest address of its head, 0 for none.
-    // Its process walks it when the thread ends (core/sys_process.h, kernel_task_exit), and
+    // Its process walks it when the thread ends (core/sys_process.h, kernel_task_exit), or the
+    // keeper of its host process when the process could not (killed by SIGKILL, a crash), and
     // get_robust_list reads it for any thread of the instance.
     uint64_t robust_list;
     // The thread's credentials (core/cred.h; refactor/15-credentials.md): a process record holds
@@ -164,8 +169,14 @@ typedef struct KernelProcessTableHost {
     // that a host signal killed: kernel_ptable_host_exited), before a wait looks.
     void (*collect)(void *context);
     // Wakes the waits of process `notice->pid` on notice->events and sends it the signal. Called
-    // with the lock released.
+    // with the lock released. A child whose end sends a signal becomes waitable once its notice
+    // went out (KERNEL_PID_NOTICE_PENDING).
     void (*notify)(void *context, const KernelPidNotice *notice);
+    // Hands this process's kernel the signals that other processes sent it and that the host still
+    // holds (the Windows worker's mailbox), before a wait returns the child it found: the child's
+    // SIGCHLD, which went out before the child became waitable, is then pending, as on Linux.
+    // NULL where the host hands signals over as they arrive.
+    void (*receive)(void *context);
     // Sends `signal` from the kernel (si_code SI_KERNEL, no sender) to host process `host`: what a
     // terminal sends a group (a typed ^C, ^\ or ^Z; a hangup's SIGHUP and SIGCONT) and what an
     // orphaned group with stopped members gets. Called with the lock released.
@@ -290,10 +301,16 @@ void kernel_ptable_identity(const KernelProcessTable *table, KernelIdentity *out
 // Sets the robust list head of thread `tid` (set_robust_list). 0, or -ESRCH.
 int kernel_ptable_set_robust_list(KernelProcessTable *table, int32_t tid, uint64_t head);
 
-// Calls `each` with the tid and the robust list head of every thread of process `pid` that has
-// one. Takes no lock: callable from a signal handler, when a fatal signal ends the process.
-void kernel_ptable_each_robust_list(const KernelProcessTable *table, int32_t pid,
-                                    void (*each)(void *context, int32_t tid, uint64_t head), void *context);
+// Takes the robust list heads of the threads of process `pid` (`host` 0), or of every thread whose
+// host process is `host` (`pid` 0), and calls `each` with each tid and head: the lists a process
+// leaves as it ends, each walked once, by whoever takes it first (core/sys_process.h, "Who walks a
+// robust list"). A head taken reads 0 afterwards. Takes no lock: callable from a signal handler,
+// when a fatal signal ends the process, and from a host process that keeps a dead one's memory.
+void kernel_ptable_take_robust_lists(KernelProcessTable *table, int32_t pid, int64_t host,
+                                     void (*each)(void *context, int32_t tid, uint64_t head), void *context);
+
+// Whether a thread whose host process is `host` still has a robust list that nobody took.
+int kernel_ptable_host_has_robust_lists(const KernelProcessTable *table, int64_t host);
 
 // ---- Signals ------------------------------------------------------------------------------------
 
@@ -338,13 +355,15 @@ typedef struct {
 
 // One look for a child of `caller` that `pid` selects (as wait4's: >0, -1, 0, -pgid) in a state
 // `options` asks for (KERNEL_WEXITED for ended ones; wait4 always asks for it). A zombie found is
-// reaped unless KERNEL_WNOWAIT. Returns the child's pid, 0 when children qualify but none is
-// ready, or -ECHILD. `*events` (may be NULL) is the caller's event counter as it was before the
-// look, for kernel_ptable_wait.
+// reaped unless KERNEL_WNOWAIT; one whose SIGCHLD is still on its way (KERNEL_PID_NOTICE_PENDING)
+// is not ready yet. Returns the child's pid, 0 when children qualify but none is ready, or -ECHILD.
+// `*events` (may be NULL) is the caller's event counter as it was before the look, for
+// kernel_ptable_wait.
 int32_t kernel_ptable_wait_once(KernelProcessTable *table, int32_t caller, int32_t pid, int options,
                                 KernelWaitResult *out, uint32_t *events);
 // The same, sleeping until a child is ready unless KERNEL_WNOHANG: -EINTR when a signal `task`
-// can take arrives first.
+// can take arrives first. Before it returns a child, the host hands over the signals it holds for
+// this process (KernelProcessTableHost.receive).
 int32_t kernel_ptable_wait(KernelProcessTable *table, struct KernelTask *task, int32_t caller, int32_t pid,
                            int options, KernelWaitResult *out);
 

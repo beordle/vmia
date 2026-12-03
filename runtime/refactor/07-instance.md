@@ -179,10 +179,13 @@ Futex words that hold tids (PI futexes, robust lists) and terminal job control a
 too, in guest ids (core/sys_process.h, "Futexes whose words hold tids" and "Terminals"): the
 Linux worker no longer hands them to the host kernel, which would read them as host ids.
 
-**Not done.** See 90-known-defects.md, "The process table": a process SIGKILL ends leaves its
-robust futexes held; terminal job control has the gaps listed there (a worker that leads its host
-session cannot stop, no SIGWINCH from a guest pseudo-terminal, none on Windows); Windows ARM64
-has no table yet.
+A process that SIGKILL or a crash of its worker ends has its robust lists walked by its keeper
+(core/instance.h, "Keepers"; linux/host_process.h) before its parent's wait can return it.
+
+**Not done.** See 90-known-defects.md, "The process table": terminal job control has the gaps
+listed there (a worker that leads its host session cannot stop, no SIGWINCH from a guest
+pseudo-terminal, none on Windows); Windows ARM64 has no table yet; a Windows worker that another
+program terminates leaves its robust lists unwalked.
 
 ## 本阶段完成后的状态
 

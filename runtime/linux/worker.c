@@ -49,7 +49,9 @@
 // so one that a host signal ends leaves a zombie in the table, not a ghost. Before the first guest
 // process starts, elfrun-linux forks the instance's broker (linux/broker.h), which stays what the
 // caller started: it is the host's child subreaper, so host orphans come to it and it reports
-// them, and it opens one member's descriptors in another (Instance.import_handle).
+// them, and it opens one member's descriptors in another (Instance.import_handle). Each worker has
+// a keeper (linux/host_process.h): a host process in its address space that walks the robust futex
+// lists SIGKILL or a crash of the worker left, which its reaper waits for before it reaps.
 //
 // Signals go through the host: it ignores the ones the guest ignores (route_signal), and its
 // handler posts the others to the kernel (core/sys_signal.h), which carries out default actions
@@ -67,6 +69,7 @@
 
 #include "broker.h"
 #include "engine.h"
+#include "host_process.h"
 #include "memory.h"
 #include "program.h"
 #include "../abi/guest_abi.h"
@@ -689,11 +692,6 @@ static void inherit_dispositions(KernelProcess *process) {
 
 // ---- The process table (core/process_table.h) ---------------------------------------------------
 
-static int host_alive(void *context, int64_t host) {
-    (void)context;
-    return !kill((pid_t)host, 0) || errno == EPERM;
-}
-
 static void yield_host(void) { sched_yield(); }
 
 // A wait sleeps on the counter in shared memory: a futex that other workers wake. A kick or a
@@ -744,7 +742,7 @@ static void reap_host_children(void *context) {
     for (;;) {
         int status;
         struct rusage usage;
-        pid_t pid = wait4(-1, &status, WNOHANG | WUNTRACED | WCONTINUED | __WALL, &usage);
+        pid_t pid = linux_reap_child(&worker.instance.instance, &status, &usage);
         if (pid <= 0) break;
         if (WIFSTOPPED(status) || WIFCONTINUED(status))
             kernel_ptable_stopped(processes(), kernel_ptable_pid_of_host(processes(), pid),
@@ -839,7 +837,7 @@ static void send_kernel_signal(void *context, int64_t host, int signal) {
 }
 
 static const KernelProcessTableHost table_host = {
-    .yield = yield_host, .alive = host_alive, .wait = wait_children, .collect = reap_host_children,
+    .yield = yield_host, .alive = linux_host_alive, .wait = wait_children, .collect = reap_host_children,
     .notify = notify_parent, .signal = send_kernel_signal};
 
 // Instance.open_handle (FUSE passthrough, a host file received in SCM_RIGHTS): a descriptor is a
@@ -865,6 +863,7 @@ static void open_instance(void) {
     worker.instance.instance.open_handle = open_handle;
     worker.process.instance = &worker.instance.instance;
     worker.process.futex_words = &host_words;
+    linux_keeper_start(&worker.process);
 }
 
 // ---- Threads and processes ----------------------------------------------------------------------
@@ -1005,7 +1004,8 @@ static void become_child_process(KernelTask *task, int32_t pid) {
     task_thread(task)->guest.tid = (uint32_t)gettid();
     worker.live_threads = 1;
     kernel_task_alone(task);
-    linux_broker_watch(); // threads do not survive fork
+    linux_broker_watch(); // threads do not survive fork, nor does the keeper
+    linux_keeper_start(&worker.process);
     async_watch.tid = 0;
     pthread_mutex_init(&async_watch.lock, NULL);
     kernel_vfork_forget(&worker.process, free);
