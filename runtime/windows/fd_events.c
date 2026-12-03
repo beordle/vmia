@@ -77,10 +77,6 @@ void windows_events_init(GuestFdTable *files, SRWLOCK *fd_lock, SRWLOCK *memory_
     windows_events_init_hooks(files, hooks);
 }
 
-int windows_events_is_virtual(GuestFdResource resource) {
-    return resource.kind == GUEST_FILE_KERNEL;
-}
-
 void windows_events_notify(void) {
     // WaiterQueue notifications happen directly at the source object (Level 7).
 }

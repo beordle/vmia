@@ -32,13 +32,16 @@ int kernel_clone_decode(GuestMachine machine, const uint64_t raw[6], KernelClone
     // Linux's own rules (kernel/fork.c, copy_process).
     if ((flags & KERNEL_CLONE_THREAD) && !(flags & KERNEL_CLONE_SIGHAND)) return -LINUX_EINVAL;
     if ((flags & KERNEL_CLONE_SIGHAND) && !(flags & KERNEL_CLONE_VM)) return -LINUX_EINVAL;
+    // What this kernel does not carry out fails as what a Linux kernel built without it fails:
+    // EINVAL, as copy_namespaces answers a namespace the configuration lacks. clone itself exists,
+    // so ENOSYS would be wrong.
     if (flags & KERNEL_CLONE_THREAD) {
         if ((flags & THREAD_REQUIRED) != THREAD_REQUIRED || (flags & ~(uint64_t)THREAD_ALLOWED))
-            return -LINUX_ENOSYS;
+            return -LINUX_EINVAL;
         return KERNEL_TASK_THREAD;
     }
-    if (flags & ~(uint64_t)PROCESS_ALLOWED) return -LINUX_ENOSYS;
-    if ((flags & KERNEL_CLONE_VM) && !(flags & KERNEL_CLONE_VFORK)) return -LINUX_ENOSYS;
+    if (flags & ~(uint64_t)PROCESS_ALLOWED) return -LINUX_EINVAL;
+    if ((flags & KERNEL_CLONE_VM) && !(flags & KERNEL_CLONE_VFORK)) return -LINUX_EINVAL;
     return KERNEL_TASK_PROCESS;
 }
 
