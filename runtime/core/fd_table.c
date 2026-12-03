@@ -123,6 +123,12 @@ void guest_resource_close(GuestFdResource resource) {
     else if (resource.ops && resource.ops->close) resource.ops->close(resource.metadata);
 }
 
+const GuestFdResource *guest_resource_host_file(const GuestFdResource *resource) {
+    const KernelFileOps *ops = resource->ops;
+    const GuestFdResource *host = ops && ops->host_file ? ops->host_file(resource->metadata) : NULL;
+    return host ? host : resource;
+}
+
 void guest_file_release(GuestFileDescription *file) {
     if (--file->references) return;
     kernel_file_locks_release(file);

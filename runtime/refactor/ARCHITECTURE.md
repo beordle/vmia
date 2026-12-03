@@ -117,7 +117,7 @@ typedef struct GuestAbi {
 
 `GuestContext` 是一个按架构定义的寄存器结构（通用寄存器、PC、SP、标志、浮点和向量寄存器、TLS 基址）。它由 abi 层定义，engine 负责在自己的线程状态和它之间转换。
 
-已落地的部分在 `abi/guest_abi.h`（信号帧、syscall 的返回和重启，见 [04-kernel.md](04-kernel.md) 4b 的进展），x86-64 的实现在 `abi/x86_64/`。guest 看到的 CPU（具名基线、CPUID 和 ID 寄存器的视图、auxv 的 AT_HWCAP、快照的记录和检查）在 `abi/cpu_model.h`，见 [05-engine.md](05-engine.md)"guest 的 CPU 模型"。
+已落地的部分在 `abi/guest_abi.h`（信号帧、syscall 的返回和重启，见 [04-kernel.md](04-kernel.md) 4b 的进展），x86-64 的实现在 `abi/x86_64/`。guest 看到的 CPU（具名基线、CPUID 和 ID 寄存器的视图、auxv 的 AT_HWCAP、快照的记录和检查）在 `abi/cpu_model.h`，见 [05-engine.md](05-engine.md)"guest 的 CPU 模型"；信号帧的布局和 `AT_MINSIGSTKSZ` 由同一个模型导出（`abi/signal_layout.h`）。
 
 ### syscall 描述表
 

@@ -2,6 +2,11 @@
 
 #include <string.h>
 
+#if defined(__x86_64__)
+#include <cpuid.h>
+#include <immintrin.h>
+#endif
+
 static const uint32_t round_constants[64] = {
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
     0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
@@ -15,7 +20,7 @@ static const uint32_t round_constants[64] = {
 
 static uint32_t rotate(uint32_t value, unsigned bits) { return value >> bits | value << (32 - bits); }
 
-static void compress(uint32_t state[8], const unsigned char block[64]) {
+static void compress_block(uint32_t state[8], const unsigned char block[64]) {
     uint32_t w[64];
     for (int i = 0; i < 16; ++i)
         w[i] = (uint32_t)block[4 * i] << 24 | (uint32_t)block[4 * i + 1] << 16 |
@@ -38,6 +43,69 @@ static void compress(uint32_t state[8], const unsigned char block[64]) {
     state[4] += e; state[5] += f; state[6] += g; state[7] += h;
 }
 
+static void compress_portable(uint32_t state[8], const unsigned char *blocks, size_t count) {
+    for (size_t i = 0; i < count; ++i) compress_block(state, blocks + 64 * i);
+}
+
+#if defined(__x86_64__)
+// The same with the processor's SHA extensions, which content keys of large images and the
+// checks of the entries cached for them (engine/shadow/x86_64_image.c) spend their time in. The
+// state is kept as the instructions want it: ABEF and CDGH.
+__attribute__((target("sha,sse4.1"))) static void compress_sha(uint32_t state[8], const unsigned char *blocks,
+                                                              size_t count) {
+    const __m128i big_endian = _mm_set_epi64x(0x0c0d0e0f08090a0bll, 0x0405060700010203ll);
+    __m128i dcba = _mm_shuffle_epi32(_mm_loadu_si128((const __m128i *)&state[0]), 0xb1); // CDAB
+    __m128i hgfe = _mm_shuffle_epi32(_mm_loadu_si128((const __m128i *)&state[4]), 0x1b); // EFGH
+    __m128i abef = _mm_alignr_epi8(dcba, hgfe, 8);
+    __m128i cdgh = _mm_blend_epi16(hgfe, dcba, 0xf0);
+    for (size_t b = 0; b < count; ++b) {
+        const unsigned char *block = blocks + 64 * b;
+        __m128i saved_abef = abef, saved_cdgh = cdgh, w[4];
+        for (int i = 0; i < 4; ++i) w[i] = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(block + 16 * i)), big_endian);
+        // Four rounds a step; w[i & 3] holds the step's message words, and then those of step i + 4.
+        for (int i = 0; i < 16; ++i) {
+            __m128i words = _mm_add_epi32(w[i & 3], _mm_loadu_si128((const __m128i *)&round_constants[4 * i]));
+            cdgh = _mm_sha256rnds2_epu32(cdgh, abef, words);
+            abef = _mm_sha256rnds2_epu32(abef, cdgh, _mm_shuffle_epi32(words, 0x0e));
+            if (i < 12) {
+                __m128i next = _mm_sha256msg1_epu32(w[i & 3], w[(i + 1) & 3]);
+                next = _mm_add_epi32(next, _mm_alignr_epi8(w[(i + 3) & 3], w[(i + 2) & 3], 4));
+                w[i & 3] = _mm_sha256msg2_epu32(next, w[(i + 3) & 3]);
+            }
+        }
+        abef = _mm_add_epi32(abef, saved_abef);
+        cdgh = _mm_add_epi32(cdgh, saved_cdgh);
+    }
+    __m128i feba = _mm_shuffle_epi32(abef, 0x1b);
+    __m128i dchg = _mm_shuffle_epi32(cdgh, 0xb1);
+    _mm_storeu_si128((__m128i *)&state[0], _mm_blend_epi16(feba, dchg, 0xf0)); // DCBA
+    _mm_storeu_si128((__m128i *)&state[4], _mm_alignr_epi8(dchg, feba, 8));    // HGFE
+}
+
+static int has_sha_extensions(void) {
+    enum { SSSE3 = 1u << 9, SSE41 = 1u << 19, SHA = 1u << 29 };
+    unsigned eax, ebx, ecx, edx;
+    if (!__get_cpuid(1, &eax, &ebx, &ecx, &edx) || (ecx & (SSSE3 | SSE41)) != (SSSE3 | SSE41)) return 0;
+    if (__get_cpuid_max(0, NULL) < 7) return 0;
+    __cpuid_count(7, 0, eax, ebx, ecx, edx);
+    return (ebx & SHA) != 0;
+}
+#endif
+
+// Compresses `count` whole blocks into the state, with the fastest way the processor has.
+static void compress(uint32_t state[8], const unsigned char *blocks, size_t count) {
+#if defined(__x86_64__)
+    static int sha = -1; // 1 when the processor has the SHA extensions; any thread may find out
+    int known = __atomic_load_n(&sha, __ATOMIC_RELAXED);
+    if (known < 0) __atomic_store_n(&sha, known = has_sha_extensions(), __ATOMIC_RELAXED);
+    if (known) {
+        compress_sha(state, blocks, count);
+        return;
+    }
+#endif
+    compress_portable(state, blocks, count);
+}
+
 void sha256_init(Sha256 *hash) {
     static const uint32_t initial[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
                                         0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
@@ -49,17 +117,20 @@ void sha256_init(Sha256 *hash) {
 void sha256_update(Sha256 *hash, const void *data, size_t size) {
     const unsigned char *bytes = data;
     hash->length += size;
-    while (size) {
+    if (hash->used) { // fill the block begun before
         size_t take = 64 - hash->used < size ? 64 - hash->used : size;
         memcpy(hash->block + hash->used, bytes, take);
         hash->used += take;
         bytes += take;
         size -= take;
-        if (hash->used == 64) {
-            compress(hash->state, hash->block);
-            hash->used = 0;
-        }
+        if (hash->used < 64) return;
+        compress(hash->state, hash->block, 1);
+        hash->used = 0;
     }
+    compress(hash->state, bytes, size / 64); // whole blocks straight from the data
+    bytes += size / 64 * 64;
+    memcpy(hash->block, bytes, size % 64);
+    hash->used = size % 64;
 }
 
 void sha256_final(Sha256 *hash, unsigned char digest[SHA256_DIGEST_BYTES]) {

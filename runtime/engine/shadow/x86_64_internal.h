@@ -28,45 +28,91 @@ enum {
     X86_BANK_EMPTY_HEADER = X86_BANK_TABLE_SLOT + 8,
     X86_BANK_HEADER_BYTES = X86_BANK_EMPTY_HEADER + 8,
     X86_BANK_CELL_GAP = X86_PAGE_SIZE,
+    // Banks are only ever added (x86_shadow_steer reads them without the lock). Each image
+    // translated ahead of time takes one; the last X86_RUNTIME_BANKS are left to code translated
+    // at run time.
+    X86_MAX_BANKS = 256,
+    X86_RUNTIME_BANKS = 16,
 };
-
-typedef struct X86Block {
-    uint64_t guest_rip;
-    size_t guest_bytes;
-    uintptr_t shadow_pc; // the entry; the block's code starts X86_BLOCK_HEADER_BYTES before it
-    size_t code_bytes;   // its header included
-    int immutable;
-    struct X86Block *next_bucket;
-    struct X86Block *next_all;
-} X86Block;
-
-typedef struct X86DirectPatch {
-    uintptr_t patch_site;
-    int32_t orig_rel32;
-    uint64_t target_rip;
-    size_t target_bytes;
-    struct X86DirectPatch *next;
-} X86DirectPatch;
 
 const X86ShadowHost *x86_shadow_host(void);
 
+// What makes a bank, also for a bank built apart from the engine (x86_64_image.c) that it adopts
+// later (x86_shadow_adopt_bank). None needs the lock.
+//
+// Address space for a bank, preferably near guest address `hint` (0: anywhere); NULL when there
+// is none.
+void *x86_shadow_allocate_bank(uintptr_t hint);
+// Points the cells at [from, to) from the bank's start to its empty header, which no key matches.
+void x86_shadow_empty_cells(unsigned char *bank, size_t from, size_t to);
+// Commits what a bank needs to hold `code` bytes of code and `cells` bytes of cells, in steps of
+// X86_CODE_COMMIT_STEP, given that [0, *committed_low) and the last *committed_high bytes are
+// committed already, and updates those; the gap between the two parts stays reserved only.
+// Returns 0, or -1 when the host cannot commit the memory.
+int x86_shadow_commit(unsigned char *bank, size_t *committed_low, size_t *committed_high, size_t code, size_t cells);
+// Whether a bank with `used` bytes of code and `cells` bytes of cells has room for `code` more
+// bytes of code and `more_cells` more bytes of cells.
+static inline int x86_shadow_fits(size_t used, size_t cells, size_t code, size_t more_cells) {
+    return used + code + X86_BANK_CELL_GAP + cells + more_cells <= X86_BANK_BYTES;
+}
+// The request that translates the block at guest_rip, whose bytes are at `bytes` (`avail` of
+// them), to `shadow_base` in `bank`, which has `cell_bytes` of cells.
+X86TranslateRequest x86_shadow_request(const unsigned char *bank, size_t cell_bytes, uintptr_t shadow_base,
+                                       uint64_t guest_rip, const unsigned char *bytes, size_t avail, int immutable);
+// The rel32 that points the `jmp rel32` at `site`, which runs at site_address, to `target`, and the
+// one it has now: 1 when they differ and the jump reaches, 0 when it is not to be patched.
+int x86_shadow_rel32(const unsigned char *site, uintptr_t site_address, uintptr_t target, int32_t *orig_rel32,
+                     int32_t *rel32);
+
+// The engine's lock without the host's memory lock, for code that runs while the guest's memory
+// is locked for writing (ExecHooks).
+void x86_shadow_lock_engine(void);
+void x86_shadow_unlock_engine(void);
+
+// Images the guest maps (x86_64_image.c). The hook (ExecHooks.image_mapped) notes the image;
+// x86_shadow_translate_mapped, which needs no lock held, translates the noted images;
+// x86_shadow_forget_mapped_locked, under the engine's lock, drops them (execve).
+void x86_shadow_image_mapped(const GuestCodeImage *image);
+void x86_shadow_translate_mapped(void);
+void x86_shadow_forget_mapped_locked(void);
+
+// An image translated ahead of time: a bank of blocks translated from read-only code, and the
+// direct branches between them already linked. The records are those of a cached entry (the
+// format is x86_64_image.c's).
+typedef struct {
+    uint64_t guest_rip;
+    uint64_t code_offset; // of the block's header, from the bank's start
+    uint32_t guest_bytes;
+    uint32_t code_bytes; // its header included
+} X86ImageBlock;
+
+typedef struct {
+    uint64_t site_offset; // of the linked `jmp rel32`, from the bank's start
+    uint64_t target_rip;
+    uint32_t target_bytes;
+    int32_t orig_rel32; // what undoes the link
+} X86ImagePatch;
+
+typedef struct {
+    uint64_t start, end; // the image's code
+    unsigned char *bank;
+    const X86ImageBlock *blocks; // by guest RIP, each in [start, end)
+    size_t block_count;
+    const X86ImagePatch *patches;
+    size_t patch_count;
+    // Frees what blocks and patches point to, once the engine is done with them.
+    void (*release)(void *owner);
+    void *owner;
+} X86Image;
+
 // Everything below needs the lock.
-X86Block *x86_shadow_find_block(uint64_t guest_rip);
-// Translates the block at guest_rip into the newest bank whose home is nearest it, or into a new
-// bank next to that one when it has no room; `info` receives the translator's result without its
-// code.
-X86Block *x86_shadow_translate(uint64_t guest_rip, X86TranslateResult *info);
-// Translates the block at guest_rip into bank `index`. NULL when that bank has no room.
-X86Block *x86_shadow_translate_in(size_t index, uint64_t guest_rip, X86TranslateResult *info);
-// Whether guest_rip is in executable guest memory, and how much of it follows.
-int x86_shadow_exec_region(uint64_t guest_rip, size_t *avail_bytes, unsigned *permissions);
-// Points the `jmp rel32` at patch_site to `target`, remembering how to undo it.
-void x86_shadow_link(uintptr_t patch_site, const X86Block *target);
-// Records a block or a link whose code is already in a bank (a cached image).
-X86Block *x86_shadow_add_block(uint64_t guest_rip, size_t guest_bytes, uintptr_t shadow_pc, size_t code_bytes);
-int x86_shadow_add_patch(uintptr_t patch_site, int32_t orig_rel32, uint64_t target_rip, size_t target_bytes);
-const X86DirectPatch *x86_shadow_patches(void);
-const X86Block *x86_shadow_blocks(void);
+//
+// Adds an image whose bank the engine adopts (x86_shadow_adopt_bank) before it lets go of the
+// lock. The engine records
+// each of its blocks only when it first looks for it: installing an image costs the same however
+// large it is, and memory for the records only the blocks the guest runs. Returns 0, or -1 without
+// memory, after which the caller still owns what `image` points to.
+int x86_shadow_add_image(const X86Image *image);
 
 // Banks. Each has a home, the guest address it was opened for: a block goes into the bank whose
 // home is nearest its guest address, so that blocks which branch to each other, which are usually
@@ -81,9 +127,6 @@ typedef struct {
 } X86BankUse;
 
 size_t x86_shadow_bank_count(void);
-int x86_shadow_bank(size_t index, X86BankUse *use);
-// Adds a new, empty bank whose home is `hint`, preferably near it. Returns its index, or -1.
-long x86_shadow_open_bank(uintptr_t hint);
 // Adds use->base (X86_BANK_BYTES from host.allocate_code) as a bank with
 // use->code_bytes of code and use->cell_bytes of cells: commits that much memory, writes its
 // header and empties the cells. The code after the header is the caller's to fill.

@@ -2,6 +2,7 @@
 #include "control.h"
 #include "broker.h"
 #include "dir_fs.h"
+#include "../core/net/dns.h"
 
 #include <aclapi.h>
 #include <objbase.h>
@@ -593,6 +594,7 @@ static void close_request(RunRequest *request) {
     free((char *)worker->mount.guest_path);
     free((char *)worker->trace);
     free((char *)worker->egress);
+    free((char *)worker->dns);
     free((char *)worker->cpu);
     free((char *)worker->engine);
     free((char *)worker->insn_policy);
@@ -602,8 +604,43 @@ static void close_request(RunRequest *request) {
     list_free(&request->environment);
 }
 
+// The DNS setting of --dns: the rules themselves, or, for rules:FILE, the file's text, which the
+// worker cannot open from its sandbox. Returns 0, or the status to exit with.
+static int parse_dns(const wchar_t *value, WindowsWorkerOptions *worker) {
+    enum { RULES_MAX = 1 << 20 };
+    if (worker->dns) return report("expected one --dns", ERROR_INVALID_PARAMETER);
+    char *setting = windows_utf8_from_wide(value);
+    if (!setting) return report("DNS setting has no UTF-8 form", ERROR_NO_UNICODE_TRANSLATION);
+    const char *utf8_path = kernel_dns_rules_file(setting);
+    if (!utf8_path) {
+        worker->dns = setting;
+        return 0;
+    }
+    wchar_t *path = windows_wide_from_utf8(utf8_path);
+    free(setting);
+    HANDLE file = path ? open_readonly(path, FALSE) : INVALID_HANDLE_VALUE;
+    free(path);
+    if (file == INVALID_HANDLE_VALUE) return report("open the DNS rules file", GetLastError());
+    LARGE_INTEGER size;
+    char *text = NULL;
+    DWORD read = 0, error = ERROR_SUCCESS;
+    if (!GetFileSizeEx(file, &size)) error = GetLastError();
+    else if (size.QuadPart > RULES_MAX) error = ERROR_FILE_TOO_LARGE;
+    else if (!(text = malloc((size_t)size.QuadPart + 1))) error = ERROR_NOT_ENOUGH_MEMORY;
+    else if (!ReadFile(file, text, (DWORD)size.QuadPart, &read, NULL)) error = GetLastError();
+    else if (read != (DWORD)size.QuadPart || memchr(text, 0, read)) error = ERROR_INVALID_DATA;
+    CloseHandle(file);
+    if (error) {
+        free(text);
+        return report("read the DNS rules file", error);
+    }
+    text[read] = 0;
+    worker->dns = text;
+    return 0;
+}
+
 static const char USAGE[] =
-    "usage: elfrun run [--network] [--egress SETTING] [--cpu=BASELINE] [--engine aot|shadow]\n"
+    "usage: elfrun run [--network] [--egress SETTING] [--dns RULES] [--cpu=BASELINE] [--engine aot|shadow]\n"
     "                  [--insn-policy POLICY] [--rootfs PACK [--rootfs-writable | --rootfs-upper HOST_DIR]]\n"
     "                  [--interp GUEST_PATH HOST_ELF] [--argv0 NAME] [--exec GUEST_PATH HOST_ELF] [--env-clear]\n"
     "                  [--env NAME[=VALUE]]... [--mount /GUEST=HOST_DIR[:ro]] [--trace[=CATEGORIES]] [--stats]\n"
@@ -614,13 +651,16 @@ static const char USAGE[] =
     "Windows values; --env-clear starts it empty, and each --env sets or passes one variable.\n"
     "--egress says where the guest's network traffic goes: direct (the default), deny, or\n"
     "socks5://[USER[:PASSWORD]@]HOST:PORT; the worker reaches a SOCKS5 server only with --network.\n"
+    "--dns says what becomes of the guest's DNS queries: rules such as\n"
+    "'*.ads.example nxdomain; fake-ip:198.18.0.0/15' (fake-ip and remote need a socks5 --egress),\n"
+    "or rules:FILE; without it, queries go out as any other traffic.\n"
     "--cpu shows the guest a CPU baseline (host, x86-64-v1 to x86-64-v4) and holds it to its\n"
     "instruction set; the default is the host's CPU.\n"
-    "--engine chooses how the x86-64 engine translates: aot (the default) translates the program and its\n"
-    "interpreter when they load, and keeps the translation in %LOCALAPPDATA%\\vmia\\cache (or in\n"
-    "%ELFRUN_CACHE_DIR%; set and empty, no cache) for the next run; shadow translates each block when the\n"
-    "guest reaches it. --insn-policy says what the guest's CPUID, RDTSC, RDTSCP, RDRAND, RDSEED and XGETBV\n"
-    "do, for example cpuid=emulate,rdtsc=emulate,rdrand=forbid.\n"
+    "--engine chooses how the x86-64 engine translates: aot (the default) translates the program, its\n"
+    "interpreter and each library as they load, and keeps the translation in %LOCALAPPDATA%\\vmia\\cache\n"
+    "(or in %ELFRUN_CACHE_DIR%; set and empty, no cache) for the next run; shadow translates each block\n"
+    "when the guest reaches it. --insn-policy says what the guest's CPUID, RDTSC, RDTSCP, RDRAND, RDSEED\n"
+    "and XGETBV do, for example cpuid=emulate,rdtsc=emulate,rdrand=forbid.\n"
     "--rootfs-writable lets the guest change the rootfs: the changes stay in memory, over the pack,\n"
     "and are gone when the guest exits; --rootfs-upper keeps them in HOST_DIR instead, for later runs.\n"
     "--control NAME takes commands on the named pipe NAME, which `elfrun control` sends: snapshot\n"
@@ -668,12 +708,14 @@ static int parse_run(RunRequest *request, int argc, wchar_t **argv) {
         } else if (!wcscmp(option, L"--env-clear")) {
             clear_environment = 1;
         } else if (!wcscmp(option, L"--env") || !wcscmp(option, L"--mount") || !wcscmp(option, L"--argv0") ||
-                   !wcscmp(option, L"--rootfs") || !wcscmp(option, L"--egress") || !wcscmp(option, L"--restore") ||
-                   !wcscmp(option, L"--remap") || !wcscmp(option, L"--control") ||
+                   !wcscmp(option, L"--rootfs") || !wcscmp(option, L"--egress") || !wcscmp(option, L"--dns") ||
+                   !wcscmp(option, L"--restore") || !wcscmp(option, L"--remap") || !wcscmp(option, L"--control") ||
                    !wcscmp(option, L"--rootfs-upper") || !wcscmp(option, L"--engine") ||
                    !wcscmp(option, L"--insn-policy")) {
             if (program == argc) {
                 error = report("option expects a value", ERROR_INVALID_PARAMETER);
+            } else if (!wcscmp(option, L"--dns")) {
+                error = parse_dns(argv[program++], worker);
             } else if (!wcscmp(option, L"--restore")) {
                 if (worker->snapshot != INVALID_HANDLE_VALUE) error = report("expected one --restore", ERROR_INVALID_PARAMETER);
                 else if ((worker->snapshot = open_readonly(argv[program++], TRUE)) == INVALID_HANDLE_VALUE)

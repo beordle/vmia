@@ -54,20 +54,23 @@ elfrun run --mount /=C:\vm\root --restore C:\vm\app.snap
 | FILE | 8 | 一个打开文件描述：种类和该种类的记录 |
 | DESCRIPTOR | 9 | 一个 fd：编号、指向哪个 FILE、`FD_CLOEXEC` |
 | THREAD | 10 | 一个线程：tid、TLS、`clear_child_tid`、寄存器记录、信号掩码、备用栈、线程级待决信号 |
+| DNS_MAP | 11 | 实例的 fake-ip 名字表（`core/net/dns_map.h`）：两个地址池，然后每个名字的编号和名字，以编号 0 结尾；只在表有地址池时写；必需节 |
 
-保存顺序：HEADER、CLOCK、REGION/PAGES、PROCESS、PROCESS_TABLE、MOUNT、FILE、DESCRIPTOR、THREAD、END。恢复时按依赖顺序处理：内存先以可写方式映射并填入内容，最后才设成记录的权限；文件全部建好后再处理 epoll 之类引用其他文件的对象（`link`）。
+保存顺序：HEADER、CLOCK、REGION/PAGES、PROCESS、PROCESS_TABLE、DNS_MAP、MOUNT、FILE、DESCRIPTOR、THREAD、END。恢复时按依赖顺序处理：内存先以可写方式映射并填入内容，最后才设成记录的权限；文件全部建好后再处理 epoll 之类引用其他文件的对象（`link`）。
 
 ## 保存什么
 
 **内存。** 每个映射写一个 REGION。内容只写碰过且不全为零的页：Linux worker 用 `/proc/self/pagemap` 判断哪些页从未碰过（`linux_memory_untouched`，第 62、63 位），这些页和全零页都不写。保存时暂时给不可读的页加上读权限。私有文件映射按内容保存，恢复成匿名内存；**共享文件映射会被拒绝**（"a shared file mapping at 0x...: shared file mappings are not saved"：文件的内容不在快照里，而恢复的映射必须仍是那个文件的视图，写入要到达文件）。共享匿名映射（`MAP_SHARED|MAP_ANONYMOUS`、SysV 共享内存）按内容保存，恢复成共享映射（`MM_SHARED`）：Linux 上是共享的匿名内存，Windows 上是页文件 section 的视图（`windows/memory.c`）。Windows 的视图以 64 KiB 粒度为单位、占满它碰到的粒度，所以一个被 guest 切开的共享映射（`mprotect` 一部分、`munmap` 中间一页）的几段 REGION 若落在同样的粒度里，恢复时合成一次映射（`core/snapshot.c` 的 `shared_run_end`：后面的 REGION 只要是共享的、起点在已映射的粒度里，就并入），段之间的空隙在所有页写入后再 `unmap`；快照里只有一个进程，这几段原来是不是同一个对象看不出来。Linux worker 上 `MAP_FIXED` 放进共享映射粒度里的私有映射，Windows 放不下（`windows/memory.h`），恢复报 "cannot map guest memory at 0x...: its address is taken, or this host cannot place it there"。
 
-**线程。** 寄存器按 guest 架构自己的布局编码（`GuestAbi.context_encode`）。x86-64 记录（格式 1）包含通用寄存器、一个特性字、512 字节的传统 FXSAVE 区，以及 XSAVE 的 2、5、6、7 号分量（AVX、AVX-512），分量位置按 CPUID 0xd 决定。aarch64 有自己的记录格式。另外保存信号掩码、线程级待决信号（含 `siginfo`，按原顺序重新排队）、备用栈、TLS（`fs` 基址）和 `clear_child_tid`。引擎的翻译不保存：新宿主会重新翻译（AOT 缓存里已有的直接加载）。
+**线程。** 寄存器按 guest 架构自己的布局编码（`GuestAbi.context_encode`）。x86-64 记录（格式 1）包含通用寄存器、一个特性字、512 字节的传统 FXSAVE 区，以及 XSAVE 的 2、5、6、7 号分量（AVX、AVX-512），分量位置按 CPUID 0xd 决定。aarch64 有自己的记录格式。guest 栈上未返回的信号帧随内存保存；帧的布局由记录的 CPU 模型决定（`kernel_signal_set_cpu`，恢复时按记录重设），具名基线的帧用标准格式的分量位置，所以在另一台宿主上 `rt_sigreturn` 读得回来。另外保存信号掩码、线程级待决信号（含 `siginfo`，按原顺序重新排队）、备用栈、TLS（`fs` 基址）和 `clear_child_tid`。引擎的翻译不保存：新宿主会重新翻译（AOT 缓存里已有的直接加载）。
 
 **进程。** 信号处置、进程级待决信号、cwd、umask、brk、comm、exe、cmdline、fd 软上限。
 
 **进程表和身份。** guest 的 pid 和 tid 是进程表的编号（07-instance.md 7.5），从 1 开始。表本身是一块无指针、固定大小的内存，它的字节就是快照：恢复时 `kernel_ptable_check` 检查魔数、版本和大小，然后原样拷回，进程保留原来的 pid，每个线程保留原来的 tid。worker 启动每个线程时用 `kernel_ptable_set_host` 告诉表新的宿主身份。表是第 2 版（`KERNEL_PID_TABLE_VERSION`）：104 字节的记录带线程的 robust list 头（`set_robust_list`，`KernelPidRecord.robust_list`），每个进程记录同一槽位有 `KernelPidProgram`（别的进程在 `/proc/PID` 看到的 exe 和 cmdline），所以两者都随表恢复：恢复的线程结束时照样走它的 robust list（`kernel_task_exit`），`get_robust_list` 读得到原来的头。版本、记录大小或表的大小不同的快照（例如第 2 版定稿之前、记录还是 96 字节的构建写的）被拒绝："the snapshot's process table is of another version, or damaged"。
 
-**实例的共享状态。** 实例的进程都映射同一个 `KernelInstanceShared`（`core/instance.h`）：进程表，以及 loopback 网络的表和它的锁字（10-network.md）。快照只保存其中的进程表。loopback 表不保存：恢复后的 worker 照常格式化一张新表，只含它自己的 `ELFRUN_PUBLISH` 端口。这是正确的，因为 socket 本来就不跨恢复存在（见下面的 CLOSED），表里原先的每一项都属于已经关闭的 socket；guest 关闭的端口在恢复后可以重新绑定（`tests/linux/snapshot.c` 检查这一点）。
+**实例的共享状态。** 实例的进程都映射同一个 `KernelInstanceShared`（`core/instance.h`）：进程表，loopback 网络的表和它的锁字，以及 DNS 的 fake-ip 表和它的锁字（10-network.md）。快照保存其中的进程表和 fake-ip 表。loopback 表不保存：恢复后的 worker 照常格式化一张新表，只含它自己的 `ELFRUN_PUBLISH` 端口。这是正确的，因为 socket 本来就不跨恢复存在（见下面的 CLOSED），表里原先的每一项都属于已经关闭的 socket；guest 关闭的端口在恢复后可以重新绑定（`tests/linux/snapshot.c` 检查这一点）。
+
+**fake-ip 名字表。** 共享状态里还有 DNS 的 fake-ip 表（10-network.md 的"DNS 策略"）。它和 loopback 表不同，必须保存：guest 的内存里可能留着解析得到的假地址（例如 glibc 或程序自己的缓存），恢复后连接这些地址时，出口处理要能把地址映射回同一个名字。所以表有地址池时写 DNS_MAP 一节：地址池，加上每个名字和它的编号（编号决定 IPv4 和 IPv6 地址）。恢复时要求这个 worker 的 DNS 设置给实例配置了相同的地址池（`KERNEL_DNS_MAP_POOLS` 取得，`KERNEL_DNS_MAP_CONFIGURE` 比较），再用 `KERNEL_DNS_MAP_INSERT` 把每个名字放回原编号；否则拒绝："the guest holds fake-ip addresses: restore it with the DNS setting it ran with (the same fake-ip pools)"。没有 fake-ip 的实例不写这一节。
 
 **挂载。** 每个挂载点按种类和身份记录，恢复时要求新 worker 在同一前缀有同种、同身份的文件系统：
 
@@ -138,6 +141,7 @@ guest 的 `CLOCK_MONOTONIC`、`_RAW`、`_COARSE` 和 `CLOCK_BOOTTIME` 等于宿�
 - guest 架构和页大小相同。
 - 记录的 CPU 模型能在这台机器上运行（`guest_cpu_model_check`，引擎能模拟的特性算作有）；指令集强制与否与记录相同。新 worker 照记录的 CPU 模型向 guest 展示 CPUID、auxv 和 `/proc/cpuinfo`。
 - 挂载点种类和身份相同（`dir` 和只由 `dir` 组成的 `overlay` 可以换到别的宿主路径），cwd 存在，路径文件能重新打开。恢复的 worker 在 `/` 上没有 overlay 时报 "/ is not a file system of kind overlay here"。
+- 快照有 DNS_MAP 一节时，这个 worker 的 fake-ip 地址池与记录的相同（同一个 DNS 设置：Linux worker 的 `ELFRUN_DNS`，Windows worker 的 `--dns`）。
 - 每个映射都能回到原地址：`core/mm.h` 的布局规则在所有宿主上相同，所以这一点在 Linux worker 上总是成立。Windows worker 的 guest 地址都在 arena（`MM_ARENA` 起）里，所以位置无关的程序（PIE、动态链接的程序和它的库）都能回到原地址，**固定地址的程序（`ET_EXEC`）不能**：Linux worker 把它放在低地址，Windows worker 把它放在别处再映射（`WindowsLoader.place_fixed`），恢复时报 "a mapping of the snapshot lies outside the guest's window"。
 
 ## 跨主机迁移
@@ -157,7 +161,11 @@ Linux x86-64 worker 和 Windows x64 影子 worker 写同一种快照，互相恢
 
 Windows worker 的根是宿主目录（`--mount /=DIR`）时没有 `/tmp` 的 tmpfs，和 Linux worker 一样由那个目录提供，所以这样运行的进程可以拍，路径也和 Linux 上一致。
 
-**CPU。** 两个 worker 给恢复同样的宿主 CPU（`guest_cpu_host`）和同一个翻译器描述（`x86_isa_translator`）；core 检查记录的模型能否在这里运行（翻译器能模拟的特性算作有），并给出照记录持有的指令集（`KernelSnapshotRestore.isa`），worker 用 `x86_insn_policy_set_cpu` 装上，guest 看到的仍是记录的模型。跨主机请用具名基线（`--cpu=x86-64-v2`、`ELFRUN_CPU=x86-64-v2`）。
+**CPU。** 两个 worker 给恢复同样的宿主 CPU（`guest_cpu_host`）和同一个翻译器描述（`x86_isa_translator`）；core 检查记录的模型能否在这里运行（翻译器能模拟的特性算作有），并给出照记录持有的指令集（`KernelSnapshotRestore.isa`），worker 用 `x86_insn_policy_set_cpu` 装上，guest 看到的仍是记录的模型。跨主机请用具名基线（`--cpu=x86-64-v2`、`ELFRUN_CPU=x86-64-v2`）。信号帧也跟随记录的模型：core 的 `restore_header` 对恢复的进程调用 `kernel_signal_set_cpu`，两个 worker 都不再按自己的 `--cpu`/`ELFRUN_CPU` 或宿主重设，所以拍摄时 guest 正在处理函数里（帧在栈上）也能在另一个宿主上经 `rt_sigreturn` 返回，之后新的信号帧也是同一布局（`tests/migrate/run.sh` 的 `*-signal`，x86-64-v3）。
+
+**fake-ip 名字。** DNS_MAP 一节两边相同：恢复的 worker 要有同样的 DNS 设置（Linux 的 `ELFRUN_EGRESS`/`ELFRUN_DNS`，Windows 的 `--egress`/`--dns`），否则拒绝（`*-names`）。
+
+**共享文件映射。** 两个 worker 都在拍摄时拒绝（core 的 `put_memory`："shared file mappings are not saved"），Windows 上这样的映射是文件 section 的视图，同样拒绝，guest 照常运行（`windows-shared-file`，Linux 上是 `tests/linux/run.sh` 的 `snapshot-shared-file`）。
 
 **翻译。** 引擎的翻译不在快照里。恢复的线程从记录的 RIP 起按影子方式翻译（两个 worker 都是）：AOT 以镜像为单位翻译和查缓存（`x86_shadow_translate_image`），而恢复的进程只有内存，没有镜像的装入信息，所以不查缓存，懒翻译；恢复后 `execve` 的新程序照常 AOT。
 

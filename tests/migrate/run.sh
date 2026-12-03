@@ -2,7 +2,9 @@
 # Snapshots that cross hosts (runtime/refactor/11-snapshot.md, "跨主机迁移"): a guest frozen by
 # the Linux x86-64 worker goes on in the Windows x64 shadow worker under wine, and one frozen there
 # goes on in the Linux worker, with its count, its monotonic clock, its pid and tids, its pipes,
-# eventfd, timerfd, epoll instance and a thread blocked in read().
+# eventfd, timerfd, epoll instance and a thread blocked in read(), and a signal handler it was in,
+# whose frame keeps the layout of the CPU model it was saved with; and the fake-ip names it
+# resolved. A shared file mapping is refused.
 #
 #   sh tests/migrate/run.sh OUT_DIR
 #
@@ -76,13 +78,17 @@ fail_case() { # name why
     failed="$failed $1"
 }
 
+# The CPU baseline the guests are shown (cpu=BASELINE before a freeze sets another).
+cpu=x86-64-v2
+
 # Runs the Linux worker command `[VAR=VALUE...] WORKER ARG...` until it prints READY, then has it
 # write its snapshot to NAME.snap and exit (snapshot-exit on its control FIFO).
 freeze_linux() { # name ready [VAR=VALUE...] worker arguments...
     name=$1 ready=$2
     shift 2
-    rm -f "$out/$name.snap" "$out/$name.ctl"
-    env ELFRUN_ENGINE=shadow ELFRUN_CPU=x86-64-v2 ELFRUN_CONTROL="$out/$name.ctl" "$@" \
+    # A run.out left by an earlier run must not answer wait_line before this guest starts.
+    rm -f "$out/$name.snap" "$out/$name.ctl" "$out/$name-run.out" "$out/$name-run.err"
+    env ELFRUN_ENGINE=shadow ELFRUN_CPU="$cpu" ELFRUN_CONTROL="$out/$name.ctl" "$@" \
         >"$out/$name-run.out" 2>"$out/$name-run.err" </dev/null &
     guest=$!
     wait_line "$out/$name-run.out" "$ready" &&
@@ -96,8 +102,8 @@ freeze_linux() { # name ready [VAR=VALUE...] worker arguments...
 freeze_windows() { # name ready run-arguments...
     name=$1 ready=$2
     shift 2
-    rm -f "$out/$name.snap"
-    on_wine run --cpu=x86-64-v2 --control "vmia-migrate-$name-$$" "$@" >"$out/$name-run.out" 2>"$out/$name-run.err" \
+    rm -f "$out/$name.snap" "$out/$name-run.out" "$out/$name-run.err"
+    on_wine run --cpu="$cpu" --control "vmia-migrate-$name-$$" "$@" >"$out/$name-run.out" 2>"$out/$name-run.err" \
         </dev/null &
     guest=$!
     wait_line "$out/$name-run.out" "$ready" &&
@@ -144,6 +150,31 @@ check_state() { # name
     printf '%s: ok\n' "$1"
 }
 
+# The handler the snapshot caught returns through its frame, which has the saved CPU model's
+# layout, and a later signal's frame has it too (the program checks).
+check_signal() { # name
+    if grep -qx PASSED "$out/$1.out"; then
+        passed=$((passed + 1))
+        printf '%s: ok\n' "$1"
+    else
+        fail_case "$1" "no line \"PASSED\""
+    fi
+}
+
+# A name the guest resolved to a fake-ip address before the snapshot has it after, and a new name
+# gets another (the program exits 0 only then); the restoring worker is given the same DNS rules.
+check_names() { # name
+    before=$(sed -n 's/^before //p' "$out/$1-run.out")
+    if [ -z "$before" ] || ! grep -qx "again $before" "$out/$1.out"; then
+        fail_case "$1" "the name's address ${before:-(none)} did not stay"
+    elif ! grep -qx done "$out/$1.out"; then
+        fail_case "$1" "the restored counter did not finish"
+    else
+        passed=$((passed + 1))
+        printf '%s: ok\n' "$1"
+    fi
+}
+
 restore_windows() { # name run-arguments...
     name=$1
     shift
@@ -154,10 +185,13 @@ restore_windows() { # name run-arguments...
     [ "$status" -eq 0 ] || { fail_case "$name" "the Windows worker's restore exited with $status"; return 1; }
 }
 
-restore_linux() { # name
+restore_linux() { # name [VAR=VALUE...]
+    name=$1
+    shift
     status=0
-    timeout 60 "$linux_worker" --restore "$out/$1.snap" >"$out/$1.out" 2>"$out/$1.err" </dev/null || status=$?
-    [ "$status" -eq 0 ] || { fail_case "$1" "the Linux worker's restore exited with $status"; return 1; }
+    timeout 60 env "$@" "$linux_worker" --restore "$out/$name.snap" >"$out/$name.out" 2>"$out/$name.err" </dev/null ||
+        status=$?
+    [ "$status" -eq 0 ] || { fail_case "$name" "the Linux worker's restore exited with $status"; return 1; }
 }
 
 # The guest's root is a host directory on both: the Linux worker's "/", which wine's Z:\ is.
@@ -193,6 +227,78 @@ if freeze_windows "$name" ready --mount "$root" "$(windows_path "$guest_dir/snap
     restore_linux "$name" && check_state "$name"
 else
     fail_case "$name" "the Windows worker wrote no snapshot"
+fi
+
+# The instance's fake-ip names (DNS_MAP): the egress is a SOCKS5 server that is never reached, since
+# the guest only resolves names. A restore without the rules is refused.
+egress=socks5://127.0.0.1:9
+rules='.test fake-ip:198.18.0.0/16'
+name=linux-to-windows-names
+if freeze_linux "$name" 'count 10' ELFRUN_EGRESS="$egress" ELFRUN_DNS="$rules" "$linux_worker" "$guest_dir/snapshot" names 60
+then
+    status=0
+    timeout 120 env -i HOME="$HOME" PATH=/usr/bin:/bin WINEPREFIX="$prefix" WINEDEBUG=-all "$wine" "$windows_worker" \
+        run --mount "$root" --restore "$(windows_path "$out/$name.snap")" >"$out/$name-no-rules.out" \
+        2>"$out/$name-no-rules.err" </dev/null || status=$?
+    if [ "$status" -eq 0 ]; then
+        fail_case "$name" "the Windows worker restored fake-ip names without the DNS rules"
+    elif ! grep -q 'restore it with the DNS setting it ran with' "$out/$name-no-rules.err"; then
+        fail_case "$name" "the Windows worker's refusal does not say why"
+    else
+        restore_windows "$name" --mount "$root" --egress "$egress" --dns "$rules" && check_names "$name"
+    fi
+else
+    fail_case "$name" "the Linux worker wrote no snapshot"
+fi
+
+name=windows-to-linux-names
+if freeze_windows "$name" 'count 10' --egress "$egress" --dns "$rules" --mount "$root" \
+        "$(windows_path "$guest_dir/snapshot")" names 60; then
+    restore_linux "$name" ELFRUN_EGRESS="$egress" ELFRUN_DNS="$rules" && check_names "$name"
+else
+    fail_case "$name" "the Windows worker wrote no snapshot"
+fi
+
+# A shared file mapping is refused at the snapshot, on the Windows worker too (where it is a view
+# of the file's section), and the guest goes on.
+name=windows-shared-file
+if freeze_windows "$name" 'count 5' --mount "$root" "$(windows_path "$guest_dir/snapshot")" mapped "$guest_dir/$name.map"
+then
+    fail_case "$name" "the Windows worker took a snapshot of a shared file mapping"
+elif ! grep -q 'a shared file mapping at 0x[0-9a-f]*: shared file mappings are not saved' "$out/$name-run.err"; then
+    fail_case "$name" "the Windows worker's refusal does not say why"
+elif ! grep -qx done "$out/$name-run.out"; then
+    fail_case "$name" "the guest did not go on after the refusal"
+else
+    passed=$((passed + 1))
+    printf '%s: ok\n' "$name"
+fi
+
+# A guest in its signal handler, on an x86-64-v3 CPU model (whose frames differ from v2's), where
+# the host has it.
+if grep -qw avx2 /proc/cpuinfo && grep -qw fma /proc/cpuinfo && grep -qw movbe /proc/cpuinfo; then
+    cpu=x86-64-v3
+    name=linux-to-windows-signal
+    rm -f "$guest_dir/$name.go"
+    if freeze_linux "$name" 'in handler' "$linux_worker" "$guest_dir/snapshot" signal "$guest_dir/$name.go"; then
+        touch "$guest_dir/$name.go"
+        restore_windows "$name" --mount "$root" && check_signal "$name"
+    else
+        fail_case "$name" "the Linux worker wrote no snapshot"
+    fi
+
+    name=windows-to-linux-signal
+    rm -f "$guest_dir/$name.go"
+    if freeze_windows "$name" 'in handler' --mount "$root" "$(windows_path "$guest_dir/snapshot")" signal \
+            "$guest_dir/$name.go"; then
+        touch "$guest_dir/$name.go"
+        restore_linux "$name" && check_signal "$name"
+    else
+        fail_case "$name" "the Windows worker wrote no snapshot"
+    fi
+    cpu=x86-64-v2
+else
+    printf 'linux-to-windows-signal, windows-to-linux-signal: skipped (the host is not x86-64-v3)\n'
 fi
 
 # An Alpine busybox sh loop on an overlay root: the Linux worker's ELFRUN_ROOT under a host upper

@@ -1,6 +1,6 @@
 // The AArch64 Linux ABI for core/ (abi/guest_abi.h): system call return and restart, and the
 // signal frame, laid out as Linux's struct rt_sigframe (arch/arm64/kernel/signal.c) with the
-// frame record above it.
+// frame record above it, and the records of the guest's CPU model in it (abi/signal_layout.h).
 
 #include "context.h"
 #include "../guest_abi.h"
@@ -16,7 +16,8 @@ enum {
     PAGE_SIZE = 16384, // the page size macOS hosts have (guest_abi.h)
     NZCV = 0xf0000000u,
     FPSIMD_MAGIC = 0x46508001u,
-    RESERVED_BYTES = 4096,
+    ESR_MAGIC = 0x45535201u,
+    RESERVED_BYTES = GUEST_AARCH64_RESERVED_BYTES,
 };
 
 // struct fpsimd_context, the first record of the reserved area; a zero header ends the list.
@@ -45,14 +46,23 @@ typedef struct {
     UContext uc;
 } RtSigFrame;
 
+// struct esr_context: the syndrome of the fault the signal reports.
+typedef struct {
+    uint32_t magic, size;
+    uint64_t esr;
+} EsrContext;
+
 // What the handler's x29 points at: the interrupted code's frame pointer and return address.
 typedef struct {
     uint64_t fp, lr;
 } FrameRecord;
 
-_Static_assert(sizeof(FpsimdContext) == 528, "struct fpsimd_context");
-_Static_assert(offsetof(RtSigFrame, uc.mcontext) == 304 && offsetof(RtSigFrame, uc.mcontext.reserved) == 592 &&
-               sizeof(RtSigFrame) == 4688, "struct rt_sigframe");
+_Static_assert(sizeof(FpsimdContext) == GUEST_AARCH64_FPSIMD_BYTES, "struct fpsimd_context");
+_Static_assert(sizeof(EsrContext) == GUEST_AARCH64_ESR_BYTES, "struct esr_context");
+_Static_assert(sizeof(FrameRecord) == GUEST_AARCH64_FRAME_RECORD_BYTES, "struct frame_record");
+_Static_assert(offsetof(RtSigFrame, uc.mcontext) == 304 &&
+               offsetof(RtSigFrame, uc.mcontext.reserved) == GUEST_AARCH64_RESERVED_OFFSET &&
+               sizeof(RtSigFrame) == GUEST_AARCH64_RT_SIGFRAME_BYTES, "struct rt_sigframe");
 _Static_assert(offsetof(struct GuestContext, pstate) == 33 * sizeof(uint64_t), "sigcontext order");
 
 static uint64_t stack_pointer(const GuestContext *regs) { return regs->sp; }
@@ -109,9 +119,15 @@ static int frame_push(const GuestMemory *memory, GuestContext *regs, const Kerne
     context->sp = regs->sp;
     context->pc = regs->pc;
     context->pstate = regs->pstate & NZCV;
+    // The records Linux writes for a CPU of the model: fpsimd_context, esr_context after a fault,
+    // and the zeroed terminator. No model has SVE or SME (guest_signal_layout), so nothing else.
     FpsimdContext fpsimd = {.magic = FPSIMD_MAGIC, .size = sizeof(fpsimd), .fpsr = regs->fpsr, .fpcr = regs->fpcr};
     if (regs->v) memcpy(fpsimd.vregs, regs->v, sizeof(fpsimd.vregs));
     memcpy(context->reserved, &fpsimd, sizeof(fpsimd));
+    if (delivery->fault_esr) {
+        EsrContext esr = {.magic = ESR_MAGIC, .size = sizeof(esr), .esr = delivery->fault_esr};
+        memcpy(context->reserved + sizeof(fpsimd), &esr, sizeof(esr));
+    }
     if (delivery->action.flags & LINUX_SA_SIGINFO) kernel_siginfo_encode(&delivery->info, &frame.info);
     FrameRecord link = {.fp = regs->x[29], .lr = regs->x[30]};
     if (guest_copy_out(memory, sp, &frame, sizeof(frame)) || guest_copy_out(memory, record, &link, sizeof(link)))
@@ -128,7 +144,9 @@ static int frame_push(const GuestMemory *memory, GuestContext *regs, const Kerne
     return 0;
 }
 
-static int frame_pop(const GuestMemory *memory, GuestContext *regs, uint64_t *mask, LinuxStackT *altstack) {
+static int frame_pop(const GuestMemory *memory, const GuestSignalLayout *layout, GuestContext *regs, uint64_t *mask,
+                     LinuxStackT *altstack) {
+    (void)layout; // fpsimd_context is the only state a frame of any model gives back
     if (regs->sp & 15) return -LINUX_EFAULT; // as Linux's rt_sigreturn
     RtSigFrame frame;
     if (guest_copy_in(memory, regs->sp, &frame, sizeof(frame))) return -LINUX_EFAULT;

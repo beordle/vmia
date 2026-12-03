@@ -93,6 +93,10 @@ typedef struct KernelFileOps {
     // kernel_file_anon_name). Returns 0 or a negative Linux errno; NULL or an error leaves the
     // file without a name of its own.
     int (*describe)(void *obj, char *out, size_t cap);
+    // The host file that does this file's I/O, for a kernel file that keeps one (a FUSE
+    // passthrough open, core/fs/fuse/fusefs.c): what a mapping of the file maps
+    // (guest_resource_host_file). Optional: NULL, or NULL returned, when there is none.
+    const struct GuestFdResource *(*host_file)(void *obj);
     void (*close)(void *obj);
 } KernelFileOps;
 
@@ -141,6 +145,8 @@ int kernel_file_inode_name(int (*stat)(void *obj, KernelStat *out), void *obj, c
 int kernel_file_anon_name(const char *name, char *out, size_t cap);
 // Closes a resource that is not (or no longer) in an open file.
 void guest_resource_close(GuestFdResource resource);
+// The resource whose host file does `resource`'s I/O: its KernelFileOps.host_file, else itself.
+const GuestFdResource *guest_resource_host_file(const GuestFdResource *resource);
 // Install and add take ownership even on failure.
 int guest_fd_install(GuestFdTable *table, int fd, GuestFdResource resource, unsigned flags);
 int guest_fd_add(GuestFdTable *table, GuestFdResource resource, unsigned flags);

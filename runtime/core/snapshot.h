@@ -51,6 +51,7 @@ enum {
     SNAPSHOT_FILE = 8,          // an open file description
     SNAPSHOT_DESCRIPTOR = 9,    // a descriptor: its number, its description, its flags
     SNAPSHOT_THREAD = 10,       // a thread: registers, signal mask, pending signals, TLS
+    SNAPSHOT_DNS_MAP = 11,      // the instance's fake-ip names (core/net/dns_map.h): pools, then names
 };
 
 enum { SNAPSHOT_REQUIRED = 1 };

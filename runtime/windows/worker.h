@@ -37,7 +37,10 @@ typedef struct {
     // "socks5://[USER[:PASSWORD]@]HOST:PORT"; NULL: directly. It may hold credentials, which the
     // guest never sees.
     const char *egress;
-    int stats;                     // print system call statistics when the guest exits
+    // The DNS rules (kernel_egress_set_dns, core/net/dns.h), as text: the launcher reads a rules
+    // file (--dns rules:FILE) and passes its contents. NULL: no query is intercepted.
+    const char *dns;
+    int stats;                    // print system call statistics when the guest exits
     const char *cpu;               // the CPU baseline the guest is shown (abi/cpu_model.h), such as
                                    // "x86-64-v3"; NULL: the worker's default
     // The instance the guest's first process starts (windows/broker.h): the section of its shared

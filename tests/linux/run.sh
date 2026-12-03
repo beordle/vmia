@@ -8,6 +8,12 @@
 # host's own C library and dynamic linker. ELFRUN_TEST_ROOTFS names an x86-64 Linux root file system
 # (an unpacked Alpine minirootfs, for one) to also run its programs under ELFRUN_ROOT, and with it
 # as the lower layer of an overlay (ELFRUN_ROOT_UPPER).
+#
+# The tests run as three parts at once, each a run of this script in OUT_DIR/part-NAME on the one
+# build: shadow (the tests named shadow-*), aot (aot-*) and shared (the others). A test's name says
+# its part, so a new test needs nothing more, as long as it reads only files its own part wrote; a
+# check written out by hand asks `selected NAME` first. LINUX_TEST_PARTS=all runs every test in one
+# process.
 set -eu
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -22,9 +28,15 @@ else
 fi
 out=$(CDPATH= cd -- "$out" && pwd)
 
+part=${LINUX_TEST_PART:-}
+built=$out
+if [ -n "$part" ]; then
+    built=$LINUX_TEST_BUILT
+    for file in elfrun-linux smoke smoke_pie smoke_dynamic loopback loopback_host broker; do
+        ln -sf "$built/$file" "$out/$file"
+    done
+else
 sh "$runtime/linux/build.sh" "$out"
-worker=$out/elfrun-linux
-
 # Two link forms of the same program: a fixed-address executable and a static PIE.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/smoke.c" -o "$out/smoke"
 "$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$here/smoke.c" -o "$out/smoke_pie"
@@ -39,6 +51,43 @@ worker=$out/elfrun-linux
 "${CC:-cc}" -std=c11 -D_GNU_SOURCE -O1 -Wall -Wextra -Werror -I "$runtime" \
     $(runtime_cflags "$runtime" core host-linux abi-x86_64) $(runtime_sources "$runtime" core host-linux abi-x86_64) \
     "$runtime/linux/broker.c" "$here/broker.c" -lpthread -o "$out/broker"
+fi
+worker=$built/elfrun-linux
+
+# The run that built starts the parts, each in its own directory and with its own cache, and reports
+# them together.
+if [ -z "$part" ] && [ "${LINUX_TEST_PARTS:-}" != all ]; then
+    parts=${LINUX_TEST_PARTS:-shadow aot shared}
+    for name in $parts; do
+        LINUX_TEST_PART=$name LINUX_TEST_BUILT=$out sh "$0" "$out/part-$name" >"$out/part-$name.log" 2>&1 &
+        eval "pid_$name=\$!"
+    done
+    total=0 failed=
+    for name in $parts; do
+        eval "wait \$pid_$name" || failed="$failed part-$name"
+        grep -v '^linux engine tests' "$out/part-$name.log" || true
+        count=$(sed -n 's/^linux engine tests: \([0-9]*\) passed$/\1/p' "$out/part-$name.log")
+        total=$((total + ${count:-0}))
+        sed -n 's/^linux engine tests failed://p' "$out/part-$name.log" | tr ' ' '\n' | sed '/^$/d' >>"$out/failed.list"
+    done
+    if [ -n "$failed" ]; then
+        # A part that stopped before its verdict names no test, so the parts that failed are named too.
+        printf 'linux engine tests failed:%s%s\n' "$failed" "$(tr '\n' ' ' <"$out/failed.list" | sed 's/^/ /;s/ $//')"
+        exit 1
+    fi
+    printf 'linux engine tests: %d passed\n' "$total"
+    exit 0
+fi
+[ -n "$part" ] || part=all
+# Whether this run's part has the test NAME.
+selected() { # name
+    case $part in all) return 0 ;; esac
+    case $1 in
+        shadow-*) test "$part" = shadow ;;
+        aot-*) test "$part" = aot ;;
+        *) test "$part" = shared ;;
+    esac
+}
 
 # Translated images go to a cache of this run's own, which starts empty.
 rm -rf "$out/cache"
@@ -48,6 +97,7 @@ export ELFRUN_CACHE_DIR
 failed=
 passed=0
 expect() { # name expected-status command...
+    selected "$1" || return 0
     name=$1 expected=$2
     shift 2
     status=0
@@ -63,6 +113,7 @@ expect() { # name expected-status command...
 }
 # Checks that the last run of test NAME wrote a line matching PATTERN to stdout or stderr.
 expect_line() { # name stdout|stderr pattern
+    selected "$1" || return 0
     if grep -qx -- "$3" "$out/$1.$(test "$2" = stdout && echo out || echo err)"; then
         passed=$((passed + 1))
     else
@@ -84,7 +135,7 @@ for engine in shadow aot; do
         test_name=$engine-$program
         # The broker checks import a sibling's descriptor through the worker's test-only ioctls.
         expect "$test_name" 0 run SMOKE_ENV=yes ELFRUN_TEST_HOOKS=1 "$worker" "$out/$program"
-        if ! grep -qx PASSED "$out/$test_name.out" || ! grep -qx 'smoke stderr' "$out/$test_name.err"; then
+        if selected "$test_name" && { ! grep -qx PASSED "$out/$test_name.out" || ! grep -qx 'smoke stderr' "$out/$test_name.err"; }; then
             printf '%s: FAILED (output)\n' "$test_name"
             failed="$failed $test_name-output"
         fi
@@ -107,20 +158,64 @@ for program in smoke smoke_pie; do
     done
 done
 
-# A dynamically linked program is two images, the program and its interpreter, and both are cached.
+# A dynamically linked program is an image for each ELF file mapped executable: the program, its
+# interpreter, the vDSO and the libraries the dynamic linker maps. All of them are cached.
 rm -rf "$ELFRUN_CACHE_DIR"
+images=
 for round in translate load; do
     test_name=aot-cache-smoke_dynamic-$round
+    selected "$test_name" || continue
     expect "$test_name" 0 env ELFRUN_ENGINE=aot ELFRUN_SHADOW_TRACE=1 SMOKE_ENV=yes "$worker" "$out/smoke_dynamic"
     if [ "$round" = translate ]; then state='translated ahead of time'; else state='loaded from the cache'; fi
     # The smoke test's own child processes run it again, so each image may be reported more than once.
-    if [ "$(grep "^elfrun-x86-shadow: image .* blocks $state\$" "$out/$test_name.err" | sort -u | wc -l)" -eq 2 ]; then
+    count=$(grep "^elfrun-x86-shadow: image .* blocks $state\$" "$out/$test_name.err" | sort -u | wc -l)
+    if [ "$count" -ge 4 ] && [ "$count" = "${images:-$count}" ] &&
+        ! grep -q '^elfrun-x86-shadow: image .* not installed$' "$out/$test_name.err"; then
         passed=$((passed + 1))
     else
-        printf '%s: FAILED (not two images %s)\n' "$test_name" "$state"
+        printf '%s: FAILED (%s images %s, expected at least 4, as many as before)\n' "$test_name" "$count" "$state"
         failed="$failed $test_name-images"
     fi
+    images=$count
 done
+
+# A library the program loads with dlopen is translated when the dynamic linker maps it: none of its
+# blocks waits for its first run, not even one only a pointer reaches. The next run loads it from
+# the cache, and a library of the same name and address with other contents is another entry.
+"${CC:-cc}" -O1 "$here/dlopen.c" -o "$out/dlopen" -ldl
+# Checks that the last run of test NAME mapped the library at the image whose state is STATE, and
+# translated none of its blocks at run time.
+expect_library() { # name state
+    selected "$1" || return 0
+    function=$(sed -n 's/^function \(0x[0-9a-f]*\)$/\1/p' "$out/$1.out")
+    range=
+    for line in $(sed -n "s/^elfrun-x86-shadow: image \(0x[0-9a-f]*-0x[0-9a-f]*\): [0-9]* blocks $2\$/\1/p" "$out/$1.err"); do
+        if [ -n "$function" ] && [ $((function >= ${line%-*})) = 1 ] && [ $((function < ${line#*-})) = 1 ]; then range=$line; fi
+    done
+    late=0
+    for block in $(sed -n 's/^elfrun-x86-shadow: block \(0x[0-9a-f]*\) translated at run time$/\1/p' "$out/$1.err"); do
+        if [ -n "$range" ] && [ $((block >= ${range%-*})) = 1 ] && [ $((block < ${range#*-})) = 1 ]; then late=$((late + 1)); fi
+    done
+    if [ -n "$range" ] && [ "$late" = 0 ]; then
+        passed=$((passed + 1))
+    else
+        printf '%s: FAILED (library %s at %s %s, %s of its blocks translated at run time)\n' "$1" "$function" "${range:-no image}" "$2" "$late"
+        sed 's/^/    /' "$out/$1.out" "$out/$1.err" | tail -n 30
+        failed="$failed $1-library"
+    fi
+}
+rm -rf "$ELFRUN_CACHE_DIR"
+for round in 1-translate 1-load 2-translate 2-load; do
+    value=${round%-*}
+    "${CC:-cc}" -O1 -shared -fPIC -DLIBRARY_VALUE="$value" "$here/dlopen.c" -o "$out/libdlopen.so"
+    [ "${round#*-}" = translate ] && state='translated ahead of time' || state='loaded from the cache'
+    test_name=aot-dlopen-$round
+    expect "$test_name" 0 env ELFRUN_ENGINE=aot ELFRUN_SHADOW_TRACE=1 "$worker" "$out/dlopen" "$out/libdlopen.so"
+    expect_line "$test_name" stdout "value $value"
+    expect_library "$test_name" "$state"
+done
+expect shadow-dlopen 0 env ELFRUN_ENGINE=shadow "$worker" "$out/dlopen" "$out/libdlopen.so"
+expect_line shadow-dlopen stdout 'value 2'
 
 # The host's own programs, through its dynamic linker.
 for engine in shadow aot; do
@@ -366,6 +461,51 @@ for engine in shadow aot; do
     fi
 done
 
+# The signal frame follows the guest's CPU (abi/signal_layout.h): its fpstate holds the components
+# the guest's XCR0 has, where its CPUID puts them, and AT_MINSIGSTKSZ is Linux's for that CPU. The
+# program checks the frame against CPUID itself; the lines are the baselines' sizes. A 2048-byte
+# sigaltstack holds a v3 frame but not a v4 one (SIGSEGV, as on Linux). The host baseline gives
+# what the host kernel gives.
+expect xstate-host 0 "$out/smoke" xstate
+host_v4=0
+env ELFRUN_CPU=x86-64-v4 "$worker" "$out/smoke" exit 0 >/dev/null 2>&1 && host_v4=1
+for engine in shadow aot; do
+    test_name=$engine-xstate-v2
+    expect "$test_name" 0 env ELFRUN_ENGINE=$engine ELFRUN_CPU=x86-64-v2 "$worker" "$out/smoke" xstate
+    expect_line "$test_name" stdout 'xstate minsigstksz 1440'
+    expect_line "$test_name" stdout 'xstate fxsave 512'
+    expect_line "$test_name" stdout 'xstate restored xmm'
+    expect_line "$test_name" stdout 'xstate altstack 2048 ran'
+    if [ "$host_v3" = 1 ]; then
+        test_name=$engine-xstate-v3
+        expect "$test_name" 0 env ELFRUN_ENGINE=$engine ELFRUN_CPU=x86-64-v3 "$worker" "$out/smoke" xstate
+        expect_line "$test_name" stdout 'xstate minsigstksz 1776'
+        expect_line "$test_name" stdout 'xstate xfeatures 0x7 size 832'
+        expect_line "$test_name" stdout 'xstate restored ymm'
+        expect_line "$test_name" stdout 'xstate altstack 2048 ran'
+    fi
+    if [ "$host_v4" = 1 ]; then
+        test_name=$engine-xstate-v4
+        expect "$test_name" 0 env ELFRUN_ENGINE=$engine ELFRUN_CPU=x86-64-v4 "$worker" "$out/smoke" xstate
+        expect_line "$test_name" stdout 'xstate minsigstksz 3632'
+        expect_line "$test_name" stdout 'xstate xfeatures 0xe7 size 2688'
+        expect_line "$test_name" stdout 'xstate restored ymm'
+        expect_line "$test_name" stdout 'xstate altstack 2048 sigsegv'
+    fi
+    test_name=$engine-xstate-host
+    expect "$test_name" 0 env ELFRUN_ENGINE=$engine ELFRUN_CPU=host "$worker" "$out/smoke" xstate
+    # The host kernel's answer, from this run's own native run: a test reads only what its part wrote.
+    if ! selected "$test_name"; then
+        :
+    elif "$out/smoke" xstate >"$out/$test_name.expected" 2>&1 && cmp -s "$out/$test_name.expected" "$out/$test_name.out"; then
+        passed=$((passed + 1))
+    else
+        printf '%s: FAILED (not what the host kernel gives)\n' "$test_name"
+        diff "$out/$test_name.expected" "$out/$test_name.out" | sed 's/^/    /'
+        failed="$failed $test_name-output"
+    fi
+done
+
 # AOT translations differ between baselines, and so do their cache entries.
 rm -rf "$out/cache-isa"
 for run in first second; do
@@ -377,10 +517,13 @@ for run in first second; do
         expect_line "$test_name" stderr "elfrun-x86-shadow: image .*: [0-9]* blocks $how"
     done
 done
-if [ "$(ls "$out/cache-isa/x86-64-image" | wc -l)" -eq 2 ]; then
+# The program and the vDSO, for each baseline.
+if ! selected aot-cache-entries; then
+    :
+elif [ "$(ls "$out/cache-isa/x86-64-image" | wc -l)" -eq 4 ]; then
     passed=$((passed + 1))
 else
-    printf 'aot-cache-entries: FAILED (expected one entry per baseline)\n'
+    printf 'aot-cache-entries: FAILED (expected two entries per baseline)\n'
     failed="$failed aot-cache-entries"
 fi
 # Without ELFRUN_ENGINE the AOT engine runs the program.
@@ -416,9 +559,10 @@ wait_line() { # file pattern
 # Runs a guest until it prints READY, asks for a snapshot in $out/NAME.snap, and kills it once the
 # snapshot is whole, or once it said why it took none (NAME-run.err).
 snapshot_run() { # name ready command...
+    selected "$1" || return 0
     name=$1 ready=$2
     shift 2
-    rm -f "$out/$name.snap" "$out/$name.ctl"
+    rm -f "$out/$name.snap" "$out/$name.ctl" "$out/$name-run.out" "$out/$name-run.err"
     env ELFRUN_CONTROL="$out/$name.ctl" "$@" >"$out/$name-run.out" 2>"$out/$name-run.err" </dev/null &
     guest=$!
     wait_line "$out/$name-run.out" "$ready" &&
@@ -454,20 +598,43 @@ for engine in shadow aot; do
             'shared kept' 'shared after fork' 'robust list kept' PASSED; do
         expect_line "$test_name" stdout "$line"
     done
+    # A signal frame on the stack at the snapshot: the restored process returns through it with the
+    # layout of the CPU it was saved with, not the restoring worker's (the host's).
+    [ "$host_v3" = 1 ] || continue
+    test_name=$engine-snapshot-signal
+    rm -f "$out/$test_name.go"
+    snapshot_run "$test_name" 'in handler' env ELFRUN_ENGINE=$engine ELFRUN_CPU=x86-64-v3 "$worker" "$out/snapshot" signal "$out/$test_name.go"
+    touch "$out/$test_name.go"
+    expect "$test_name" 0 env ELFRUN_ENGINE=$engine "$worker" --restore "$out/$test_name.snap"
+    expect_line "$test_name" stdout PASSED
 done
-# What a snapshot cannot hold is refused, and the guest goes on: another process, and the host's
-# own CPU unless the snapshot may restore only on this CPU.
+# What a snapshot cannot hold is refused, and the guest goes on: another process, a shared file
+# mapping, and the host's own CPU unless the snapshot may restore only on this CPU.
 test_name=snapshot-other-process
 snapshot_run "$test_name" started env ELFRUN_CPU=x86-64-v2 "$worker" /bin/sh -c 'sleep 2 & echo started; wait'
 expect_line "$test_name-run" stderr 'elfrun-linux: no snapshot: the instance has another process (pid [0-9]*): .*'
 test_name=snapshot-host-cpu
 snapshot_run "$test_name" 'count 5' env ELFRUN_CPU=host "$worker" "$out/snapshot" counter 60
 expect_line "$test_name-run" stderr 'elfrun-linux: no snapshot: the guest sees the host.s own CPU: .*'
+test_name=snapshot-shared-file
+snapshot_run "$test_name" 'count 5' env ELFRUN_CPU=x86-64-v2 "$worker" "$out/snapshot" mapped "$out/$test_name.map"
+expect_line "$test_name-run" stderr 'elfrun-linux: no snapshot: a shared file mapping at 0x[0-9a-f]*: shared file mappings are not saved'
 test_name=snapshot-same-cpu
 snapshot_run "$test_name" 'count 5' env ELFRUN_CPU=host ELFRUN_SNAPSHOT_SAME_CPU=1 "$worker" "$out/snapshot" counter 60
 expect "$test_name" 0 "$worker" --restore "$out/$test_name.snap"
 expect_line "$test_name" stdout done
 expect snapshot-missing 125 "$worker" --restore "$out/does-not-exist.snap"
+# The instance's fake-ip names are in a snapshot: a name keeps its address across the restore, which
+# needs the DNS rules the guest ran with. The proxy is never reached: no connection is made.
+test_name=snapshot-fake-ip
+fake_ip() { env ELFRUN_EGRESS=socks5://127.0.0.1:9 ELFRUN_DNS='.test fake-ip:198.18.0.0/16' "$@"; }
+snapshot_run "$test_name" 'count 10' env ELFRUN_EGRESS=socks5://127.0.0.1:9 \
+    ELFRUN_DNS='.test fake-ip:198.18.0.0/16' ELFRUN_CPU=x86-64-v2 "$worker" "$out/snapshot" names 60
+expect "$test_name-no-rules" 125 "$worker" --restore "$out/$test_name.snap"
+expect_line "$test_name-no-rules" stderr '.*restore it with the DNS setting it ran with.*'
+expect "$test_name" 0 fake_ip "$worker" --restore "$out/$test_name.snap"
+expect_line "$test_name" stdout "again $(sed -n 's/^before //p' "$out/$test_name-run.out")"
+expect_line "$test_name" stdout 'after 198\.18\..*'
 # An overlay root of host directories is saved as its layers; the restoring worker is given them
 # again, and refuses without an overlay there.
 test_name=snapshot-overlay
@@ -493,6 +660,7 @@ for engine in shadow aot; do
     expect_line "$engine-fuse" stdout 'client daemon death checked'
     expect_line "$engine-fuse" stdout 'client umount checked'
     expect_line "$engine-fuse" stdout 'daemon passthrough checked'
+    expect_line "$engine-fuse" stdout 'client passthrough checked'
     expect_line "$engine-fuse" stdout 'daemon destroy'
     expect_line "$engine-fuse" stdout 'daemon read ends: ENODEV'
     expect_line "$engine-fuse" stdout 'daemon getxattr requests 1'
