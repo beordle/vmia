@@ -124,6 +124,10 @@ static int keeper_main(void *argument) {
     _exit(0);
 }
 
+void linux_keeper_forked(void) {
+    keeper.worker = 0;
+}
+
 // The thread that makes the keeper and lends it its thread-local storage, which therefore must
 // stay: it never ends.
 static void *spawn_keeper(void *argument) {
@@ -148,6 +152,7 @@ static void *spawn_keeper(void *argument) {
 }
 
 void linux_keeper_start(KernelProcess *process) {
+    if (keeper.worker) return;
     keeper.process = process;
     keeper.worker = getpid();
     keeper.pidfd = (int)syscall(SYS_pidfd_open, keeper.worker, 0);
