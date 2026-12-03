@@ -355,7 +355,11 @@ static int64_t sys_openat(KernelFiles *files, const GuestMemory *memory, const u
     if (!error) error = open_resolved(&path, kflags, mode, &opened);
     if (!error && creating) stamp_owner(&path, 1, &dir, have_dir);
     kernel_path_release(&path);
-    return error ? error : kernel_files_install(files->table, &opened, kflags);
+    if (error) return error;
+    // A session leader without a controlling terminal takes the terminal it opens.
+    if (!opened.existing && !(kflags & (KOPEN_NOCTTY | KOPEN_PATH)))
+        kernel_terminal_opened(kernel_current, &opened.resource);
+    return kernel_files_install(files->table, &opened, kflags);
 }
 
 static int64_t sys_statat(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
@@ -1375,8 +1379,11 @@ int64_t kernel_files_operation(KernelFiles *files, const GuestMemory *memory, Gu
 static int64_t stream_transfer(const void *context, GuestFdResource resource, void *buffer, size_t count,
                                int writing) {
     const KernelFiles *files = context;
-    return writing ? kernel_file_write(resource, buffer, count, files->block)
-                   : kernel_file_read(resource, buffer, count, files->block);
+    if (!writing) return kernel_file_read(resource, buffer, count, files->block);
+    int64_t written = kernel_file_write(resource, buffer, count, files->block);
+    // What a pseudo-terminal's master types may signal its foreground group.
+    if (written > 0) kernel_terminal_typed(kernel_current, &resource, buffer, (size_t)written);
+    return written;
 }
 
 int64_t kernel_files_transfer(KernelFiles *files, const GuestMemory *memory, GuestFdResource resource,

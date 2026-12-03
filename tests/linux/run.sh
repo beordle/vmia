@@ -32,8 +32,10 @@ part=${LINUX_TEST_PART:-}
 built=$out
 if [ -n "$part" ]; then
     built=$LINUX_TEST_BUILT
-    for file in elfrun-linux smoke smoke_pie smoke_dynamic loopback loopback_host broker cred; do
-        ln -sf "$built/$file" "$out/$file"
+    # Every program the build made, so a new one needs no list. The parts' own logs are not the build's.
+    for file in "$built"/*; do
+        case $file in "$built"/part-*) continue ;; esac
+        if [ -f "$file" ]; then ln -sf "$file" "$out/${file##*/}"; fi
     done
 else
 sh "$runtime/linux/build.sh" "$out"
@@ -42,6 +44,9 @@ sh "$runtime/linux/build.sh" "$out"
 "$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$here/smoke.c" -o "$out/smoke_pie"
 # And one the host's dynamic linker loads, with the host's C library.
 "${CC:-cc}" -O1 -pthread "$here/smoke.c" -o "$out/smoke_dynamic"
+# Terminal job control on pseudo-terminals, for the guest and, to check its expectations, the host.
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/tty.c" -o "$out/tty"
+"${CC:-cc}" -O1 "$here/tty.c" -o "$out/tty_host"
 # The loopback and identity program, for the guest, and for the host to play a host process outside the instance.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/loopback.c" -o "$out/loopback"
 "${CC:-cc}" -O1 "$here/loopback.c" -o "$out/loopback_host"
@@ -231,6 +236,27 @@ for engine in shadow aot; do
     expect_line "$engine-host-sh" stdout done
 done
 
+# Terminal job control (core/sys_process.h, "Terminals"): on pseudo-terminals the guest makes
+# (tests/linux/tty.c), and on the terminal the worker runs on, which pty_expect.py makes the
+# controlling terminal of a login shell's job: ^C and ^Z typed at it reach the guest's foreground
+# job, not its parent. Linux's answers first.
+terminal() { python3 "$here/pty_expect.py" 30 expect:ready "send:\x03" expect:ready "send:\x1a" expect:done -- "$@" foreground; }
+expect tty-host 0 "$out/tty_host"
+expect_line tty-host stdout PASSED
+if command -v python3 >/dev/null 2>&1; then
+    expect tty-host-terminal 0 terminal "$out/tty_host"
+fi
+for engine in shadow aot; do
+    expect "$engine-tty" 0 env ELFRUN_ENGINE=$engine "$worker" "$out/tty"
+    expect_line "$engine-tty" stdout PASSED
+    if command -v python3 >/dev/null 2>&1; then
+        expect "$engine-tty-terminal" 0 terminal env ELFRUN_ENGINE=$engine "$worker" "$out/tty"
+        for check in terminal-sigint terminal-sigtstp terminal-foreground-only; do
+            expect_line "$engine-tty-terminal" stdout ".*ok $check" # after the echo of what was typed
+        done
+    fi
+done
+
 # A root file system of the guest's own, which its paths, ".." and symbolic links cannot leave.
 root=$out/root
 rm -rf "$root"
@@ -326,6 +352,27 @@ if [ -n "${ELFRUN_TEST_ROOTFS:-}" ]; then
         expect "$engine-rootfs-sh" 0 rootfs /bin/sh -c 'cd /etc/../.. && pwd && echo $((6 * 7))'
         expect_line "$engine-rootfs-sh" stdout /
         expect_line "$engine-rootfs-sh" stdout 42
+        # An interactive busybox sh with job control, on the terminal the worker runs on and on a
+        # pseudo-terminal the guest makes (tty.c, from an overlay over the rootfs): ^C ends its
+        # foreground "sleep 100", and the shell prompts again and runs the next command; ^Z stops it.
+        # The job says when it runs, in the foreground ("25ready", which the shell's echo of the
+        # line does not show).
+        if command -v python3 >/dev/null 2>&1; then
+            expect "$engine-rootfs-tty-interrupt" 0 env ELFRUN_ENGINE=$engine ELFRUN_ROOT=$ELFRUN_TEST_ROOTFS \
+                python3 "$here/pty_expect.py" 30 'expect:[#$] ' 'send:(echo $((5*5))ready; exec sleep 100)\n' expect:25ready 'send:\x03' 'expect:[#$] ' \
+                'send:echo alive$((40+2))\n' expect:alive42 'send:exit\n' -- "$worker" /bin/sh -i
+            expect "$engine-rootfs-tty-stop" 0 env ELFRUN_ENGINE=$engine ELFRUN_ROOT=$ELFRUN_TEST_ROOTFS \
+                python3 "$here/pty_expect.py" 30 'expect:[#$] ' 'send:(echo $((5*5))ready; exec sleep 100)\n' expect:25ready 'send:\x1a' expect:Stopped \
+                'expect:[#$] ' 'send:kill -9 %1; wait; echo gone$((1+1))\n' expect:gone2 'send:exit\n' sleep:1 \
+                'send:exit\n' -- "$worker" /bin/sh -i
+        fi
+        upper=$out/rootfs-tty-$engine
+        rm -rf "$upper"
+        mkdir -p "$upper"
+        cp "$out/tty" "$upper/tty"
+        expect "$engine-rootfs-tty-shell" 0 env ELFRUN_ENGINE=$engine ELFRUN_ROOT=$ELFRUN_TEST_ROOTFS \
+            ELFRUN_ROOT_UPPER=$upper "$worker" /tty shell /bin/sh
+        expect_line "$engine-rootfs-tty-shell" stdout 'ok shell-survives-interrupt'
         expect "$engine-rootfs-ls" 0 rootfs /bin/ls /
         expect_line "$engine-rootfs-ls" stdout etc
         expect "$engine-rootfs-cat" 0 rootfs /bin/cat /etc/os-release

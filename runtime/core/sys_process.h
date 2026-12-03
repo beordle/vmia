@@ -134,7 +134,28 @@ void kernel_process_robust_exit(KernelProcess *process);
 // group, the session it controls, and the checks that stop a background group. A host terminal's
 // own groups never change: every guest process stays in its worker's host group and session, which
 // stays the terminal's foreground, so the host stops none of them and the guest's ids never reach
-// it. The host boundary needs no translation of a group or session id.
+// it. The host boundary needs no translation of a group or session id. A host never makes a
+// terminal the guest opens its own controlling terminal (the Linux worker opens every file
+// O_NOCTTY): which session a terminal controls is the table's alone.
+//
+// The signals a terminal generates. The host's line discipline stays in charge of the characters
+// (echo, flushing, canonical input), so its modes are the guest's as they are; only where the
+// signal goes is the table's: the terminal's foreground group, in guest ids.
+//   - A pseudo-terminal the guest made controls no host session, so the host signals nobody when
+//     ^C, ^\ or ^Z reaches its replica. Its master is the guest's, and what a guest process writes
+//     to it passes kernel_terminal_typed, which sends the signal the replica's modes give each
+//     character (ISIG, VINTR, VQUIT, VSUSP) to the foreground group (kernel_ptable_signal_foreground).
+//   - The host's own controlling terminal, which the instance's first session inherits
+//     (kernel_terminal_inherit), signals the host's foreground group: every worker of the
+//     instance. Each worker takes such a signal (SI_KERNEL) only when its process is in the
+//     terminal's guest foreground group (kernel_terminal_signal_reaches), and drops it otherwise.
+//     No worker has to forward anything, and the decision reads the table without its lock.
+// Taking the terminal out of ISIG and generating the signals in the kernel was the other way: it
+// would need the kernel to see each character as it is typed, which only a reader does, and a
+// foreground job that does not read could not be interrupted. The session's hangups are the
+// table's too (kernel_ptable_exit, JOB_TTY_DETACH), and so are an orphaned group's SIGHUP and
+// SIGCONT. Hosts without a table (macOS's supervisor keeps its own) and Windows, whose consoles
+// have no job control and whose workers cannot stop a process, have none of this.
 
 typedef enum { KERNEL_TERMINAL_READ, KERNEL_TERMINAL_WRITE, KERNEL_TERMINAL_CHANGE } KernelTerminalAccess;
 
@@ -151,7 +172,26 @@ int kernel_terminal_access(KernelTask *task, const GuestFdResource *resource, Ke
 int64_t kernel_terminal_ioctl(KernelTask *task, const GuestFdResource *resource, uint32_t request, int32_t *value);
 
 // The instance's first process takes the terminal `resource` is as its session's controlling
-// terminal, as the host's own session has it (the worker's standard streams).
-void kernel_terminal_inherit(KernelTask *task, const GuestFdResource *resource);
+// terminal, as the host's own session has it (the worker's standard streams). Returns the
+// terminal's id (for kernel_terminal_signal_reaches), 0 when it is not one.
+uint32_t kernel_terminal_inherit(KernelTask *task, const GuestFdResource *resource);
+
+// `task` opened the terminal `resource` is without O_NOCTTY: a session leader without a
+// controlling terminal takes it, unless another session has it, as on Linux.
+void kernel_terminal_opened(KernelTask *task, const GuestFdResource *resource);
+
+// The id of the caller's controlling terminal (/dev/tty, KernelDevFs.open_terminal), -ENXIO
+// without one, -ENOSYS without a table.
+int64_t kernel_terminal_controlling(KernelTask *task);
+
+// `task` wrote `count` bytes to the pseudo-terminal master `resource` is: each that its replica's
+// modes make a signal (ISIG: VINTR, VQUIT, VSUSP) sends it to the replica's foreground group.
+// Nothing for other files.
+void kernel_terminal_typed(KernelTask *task, const GuestFdResource *resource, const void *bytes, size_t count);
+
+// Whether a signal the host terminal `terminal` generated (SI_KERNEL) reaches `process`: whether it
+// is in that terminal's foreground group. Always, without a table or a terminal. Takes no lock:
+// callable from a signal handler.
+int kernel_terminal_signal_reaches(const KernelProcess *process, uint32_t terminal);
 
 #endif

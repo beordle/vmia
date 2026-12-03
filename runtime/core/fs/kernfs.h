@@ -93,6 +93,10 @@ void kernel_procfs_set_executable(KernelProcFs *fs, GuestFileDescription *file);
 typedef struct {
     GuestFdTable *files;
     int (*get_random)(void *buffer, size_t length);
+    // /dev/tty: opens terminal `terminal` (a device number, KernelFileOps.terminal), the caller's
+    // controlling terminal in the process table, with `kflags` (O_NOCTTY added): 0, or -ENXIO when
+    // the host cannot reach it. NULL leaves /dev/tty to the file system below (the host's).
+    int (*open_terminal)(uint32_t terminal, uint64_t kflags, KernelOpened *out);
 } KernelDevFs;
 
 extern const KernelFsOps kernel_devfs_ops;
