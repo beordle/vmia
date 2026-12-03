@@ -49,9 +49,10 @@
 // so one that a host signal ends leaves a zombie in the table, not a ghost. Before the first guest
 // process starts, elfrun-linux forks the instance's broker (linux/broker.h), which stays what the
 // caller started: it is the host's child subreaper, so host orphans come to it and it reports
-// them, and it opens one member's descriptors in another (Instance.import_handle). Each worker has
-// a keeper (linux/host_process.h): a host process in its address space that walks the robust futex
-// lists SIGKILL or a crash of the worker left, which its reaper waits for before it reaps.
+// them, and it opens one member's descriptors in another (Instance.import_handle). A worker whose
+// guest has a shared mapping has a keeper (linux/host_process.h): a host process in its address
+// space that walks the robust futex lists SIGKILL or a crash of the worker left, which its reaper
+// waits for before it reaps (keep_shared_memory).
 //
 // Signals go through the host: it ignores the ones the guest ignores (route_signal), and its
 // handler posts the others to the kernel (core/sys_signal.h), which carries out default actions
@@ -258,15 +259,27 @@ static int64_t make_pipe(uint64_t output, uint64_t flags) {
     return 0;
 }
 
+// The keeper (linux/host_process.h) of a process that has a shared mapping, before the guest can
+// put a robust futex there.
+static void keep_shared_memory(void) {
+    if (linux_memory_shared(&worker.space)) linux_keeper_start(&worker.process);
+}
+
 static int64_t map(const uint64_t args[6]) {
-    if (args[3] & MAP_ANONYMOUS) return linux_memory_map(&worker.space, args, NULL);
-    const GuestFdResource *file = guest_fd_get(&worker.files, (int)(uint32_t)args[4]);
-    if (!file) return -LINUX_EBADF;
-    // The host file holds the pages (a FUSE passthrough open's is its backing file); the guest's
-    // open file is what the engine looks at for an ELF image.
-    MmSource source = {.host_file = host_file_fd(guest_resource_host_file(file)), .file = file};
-    if (source.host_file < 0) return -LINUX_ENODEV;
-    return linux_memory_map(&worker.space, args, &source);
+    int64_t result;
+    if (args[3] & MAP_ANONYMOUS) {
+        result = linux_memory_map(&worker.space, args, NULL);
+    } else {
+        const GuestFdResource *file = guest_fd_get(&worker.files, (int)(uint32_t)args[4]);
+        if (!file) return -LINUX_EBADF;
+        // The host file holds the pages (a FUSE passthrough open's is its backing file); the
+        // guest's open file is what the engine looks at for an ELF image.
+        MmSource source = {.host_file = host_file_fd(guest_resource_host_file(file)), .file = file};
+        if (source.host_file < 0) return -LINUX_ENODEV;
+        result = linux_memory_map(&worker.space, args, &source);
+    }
+    if (result >= 0 && (args[3] & MAP_TYPE) != MAP_PRIVATE) keep_shared_memory();
+    return result;
 }
 
 static int64_t arch_control(LinuxGuestThread *thread, uint64_t code, uint64_t argument) {
@@ -863,7 +876,6 @@ static void open_instance(void) {
     worker.instance.instance.open_handle = open_handle;
     worker.process.instance = &worker.instance.instance;
     worker.process.futex_words = &host_words;
-    linux_keeper_start(&worker.process);
 }
 
 // ---- Threads and processes ----------------------------------------------------------------------
@@ -1004,8 +1016,8 @@ static void become_child_process(KernelTask *task, int32_t pid) {
     task_thread(task)->guest.tid = (uint32_t)gettid();
     worker.live_threads = 1;
     kernel_task_alone(task);
-    linux_broker_watch(); // threads do not survive fork, nor does the keeper
-    linux_keeper_start(&worker.process);
+    linux_broker_watch(); // the watch it inherited names its parent
+    linux_keeper_forked(); // the keeper does not survive fork
     async_watch.tid = 0;
     pthread_mutex_init(&async_watch.lock, NULL);
     kernel_vfork_forget(&worker.process, free);
@@ -1027,6 +1039,7 @@ static int64_t fork_process(KernelTask *task, const uint64_t args[6]) {
     if (pid < 0) return -errno;
     if (pid) return pid;
     become_child_process(task, (int32_t)args[5]);
+    keep_shared_memory(); // inherited (a vfork child's execve starts with none)
     if (request.flags & KERNEL_CLONE_SETTLS) thread->guest_fs = request.tls;
     thread->clear_child_tid = request.flags & KERNEL_CLONE_CHILD_CLEARTID ?
         (uint32_t *)(uintptr_t)request.child_tid : NULL;
@@ -1697,6 +1710,7 @@ int main(int argc, char **argv) {
     configure_engine(&config, restore);
     if (restore) {
         restore_snapshot(argv[2], &config.insn_policy);
+        keep_shared_memory();
         guest_isa = config.insn_policy.isa;
         worker.engine = start_engine(&config);
         start_restored_threads();
