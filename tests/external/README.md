@@ -702,6 +702,8 @@ What the implementation settled:
   selected cases are not reported stale; the full run checks them, and `--update-expectations` on
   a full run removes them. `--update-expectations` writes `<binary>:*` when every case of a gVisor
   binary fails.
-- **Summary.** Besides the clusters (family, errnos, signature), `summary.json` has `by_family` and
-  `by_errno`: the failing cases, and the case and cell pairs, per syscall family and per errno
-  named, largest first; `summary.md` prints both tables after the clusters.
+- **Summary.** Besides the clusters (family, errnos, signature), `summary.json` has `by_message`,
+  `by_family` and `by_errno`: the failing cases, and the case and cell pairs, per signature, per
+  syscall family and per errno named, largest first; `summary.md` prints the three tables after the
+  clusters. One root cause (a setup step every test shares) is one `by_message` row however many
+  families it breaks.

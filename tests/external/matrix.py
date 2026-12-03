@@ -531,7 +531,8 @@ def summarize(results_dir, out_dir, top=20):
     summary = {'format': SUMMARY_FORMAT, 'generated': now(), 'runtime': {'commit': runtime_identity()['commit']},
                'suites': suites, 'clusters': ordered,
                'by_family': _totals(ordered, lambda cluster: [cluster['family']]),
-               'by_errno': _totals(ordered, lambda cluster: cluster['errnos'] or ['(none)'])}
+               'by_errno': _totals(ordered, lambda cluster: cluster['errnos'] or ['(none)']),
+               'by_message': _totals(ordered, lambda cluster: [cluster['signature'] or '(none)'])}
     common.write_json(out_dir / 'summary.json', summary)
 
     lines = ['# Compatibility matrix', '', f'Generated {summary["generated"]} at {summary["runtime"]["commit"][:12]}.', '']
@@ -552,10 +553,11 @@ def summarize(results_dir, out_dir, top=20):
         signature = cluster['signature'].replace('|', '\\|')[:140]
         lines.append(f'| {cluster["suite"]} | {cluster["family"]} | {" ".join(cluster["errnos"])} | '
                      f'{len(cluster["cases"])} | {", ".join(cluster["cells"])} | {signature} |')
-    for title, totals in (('syscall family', summary['by_family']), ('errno', summary['by_errno'])):
+    for title, totals in (('message', summary['by_message']), ('syscall family', summary['by_family']),
+                          ('errno', summary['by_errno'])):
         lines += ['', f'## Failures by {title}', '', f'| Suite | {title.capitalize()} | Cases | Failures (case × cell) |',
                   '| --- | --- | ---: | ---: |']
-        lines += [f'| {row["suite"]} | {row["key"]} | {row["cases"]} | {row["failures"]} |' for row in totals[:top]]
+        lines += [f'| {row["suite"]} | {row["key"][:140].replace("|", "\\|")} | {row["cases"]} | {row["failures"]} |' for row in totals[:top]]
     (out_dir / 'summary.md').write_text('\n'.join(lines) + '\n')
     return summary
 
