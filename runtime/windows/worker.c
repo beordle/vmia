@@ -26,6 +26,7 @@
 #include "../core/signalfd.h"
 #include "../core/task.h"
 #include "../core/vdso.h"
+#include "../core/vfork.h"
 #include "../core/vfs.h"
 #include "../core/socket.h"
 
@@ -118,6 +119,7 @@ static struct {
     HANDLE replacement;
     char *replacement_path;
     HANDLE rootfs; // the read-only rootfs pack, which fork children open again
+    HANDLE executable; // the running program's ELF: /proc/self/exe for execve
 #ifndef ELF_RUNTIME_X86_SHADOW
     CONTEXT initial;
 #endif
@@ -137,7 +139,7 @@ static int reject(const char *message) {
 static unsigned char *read_elf(HANDLE input, size_t *size) {
     LARGE_INTEGER length;
     if (GetFileType(input) != FILE_TYPE_DISK || !GetFileSizeEx(input, &length) || length.QuadPart <= 0 ||
-        (uint64_t)length.QuadPart > UINT32_MAX || !SetFilePointerEx(input, (LARGE_INTEGER){0}, NULL, FILE_BEGIN))
+        (uint64_t)length.QuadPart > UINT32_MAX)
         return NULL;
     *size = (size_t)length.QuadPart;
     unsigned char *data = malloc(*size);
@@ -146,7 +148,9 @@ static unsigned char *read_elf(HANDLE input, size_t *size) {
     while (position < *size) {
         DWORD requested = *size - position > (1u << 20) ? 1u << 20 : (DWORD)(*size - position);
         DWORD count;
-        if (!ReadFile(input, data + position, requested, &count, NULL) || !count) {
+        // At an offset: a fork child shares the handle, and with it the file position.
+        OVERLAPPED at = {.Offset = (DWORD)position};
+        if (!ReadFile(input, data + position, requested, &count, &at) || !count) {
             free(data);
             return NULL;
         }
@@ -449,14 +453,26 @@ static void set_entry_context(CONTEXT *context, GuestAddress entry, GuestAddress
 }
 #endif
 
-static int exec_guest(const uint64_t args[6]) {
+// The programs execve can run: the one running now (/proc/self/exe) and the one the worker was
+// handed for it (--exec). NULL for any other.
+static HANDLE exec_file(const char *path) {
+    if (!strcmp(path, "/proc/self/exe")) return worker.executable;
+    if (worker.replacement_path && !strcmp(path, worker.replacement_path)) return worker.replacement;
+    return NULL;
+}
+
+static int64_t become_vfork_child(KernelTask *task, uint64_t number);
+
+static int64_t exec_guest(KernelTask *task, const uint64_t args[6]) {
     if (active != &main_thread || windows_thread_count() != 1)
         return -16;
     const GuestMemory *memory = &worker.image.memory;
     char path[EXEC_PATH_MAX];
     int result = guest_copy_string(memory, args[0], path, sizeof(path));
     if (result) return result;
-    if (!worker.replacement_path || strcmp(path, worker.replacement_path)) return -2;
+    HANDLE program = exec_file(path);
+    if (!program) return -LINUX_ENOENT;
+    if (kernel_vfork_active(&worker.process)) return become_vfork_child(task, 59);
 
     size_t remaining = 128 * 1024;
     char *strings = malloc(remaining);
@@ -475,7 +491,7 @@ static int exec_guest(const uint64_t args[6]) {
 
     WindowsImage candidate = {.memory = {.page_size = memory->page_size, .stack = memory->stack}};
     ElfImage elf = {0};
-    result = load_image(worker.replacement, &candidate, &elf, NULL);
+    result = load_image(program, &candidate, &elf, NULL);
     if (!result && elf.interpreter) result = -8;
     if (!result) result = install_vdso(&candidate);
     unsigned char *stack = NULL;
@@ -498,6 +514,7 @@ static int exec_guest(const uint64_t args[6]) {
 #endif
         release_image(&worker.image);
         worker.image = candidate;
+        worker.executable = program;
         guest_fd_close_on_exec(&worker.files);
         kernel_signal_on_exec(&active->guest.task);
         active->fs_base = 0;
@@ -523,14 +540,18 @@ static int user_base(uint64_t address) {
     return address < UINT64_C(0x0000800000000000);
 }
 
+static void set_fs_base(uint64_t base) {
+    active->fs_base = base;
+#ifdef ELF_RUNTIME_X86_SHADOW
+    active->shadow.fs_base = base;
+#endif
+}
+
 static int arch_prctl(uint64_t code, uint64_t argument) {
     switch (code) {
     case 0x1002: // ARCH_SET_FS
         if (!user_base(argument)) return -1;
-        active->fs_base = argument;
-#ifdef ELF_RUNTIME_X86_SHADOW
-        active->shadow.fs_base = argument;
-#endif
+        set_fs_base(argument);
         return 0;
     case 0x1003: // ARCH_GET_FS
         if (!mapped(argument, sizeof(active->fs_base), GUEST_WRITE)) return -14;
@@ -1003,7 +1024,7 @@ typedef struct {
     int32_t parent;
     uint32_t trace, stats;
     uint64_t brk, vdso, vdso_sigreturn;
-    uint64_t replacement, rootfs; // inherited handles, or 0
+    uint64_t replacement, rootfs, executable; // inherited handles, or 0
     uint64_t mapped_count;
     struct { uint64_t base, low, size; } mapped[128];
     LinuxSigAction actions[64];
@@ -1051,19 +1072,17 @@ static void close_file_copies(ForkFile *files, size_t count) {
     free(files);
 }
 
-static int64_t fork_process(KernelTask *task, const uint64_t args[6]) {
-    KernelCloneArgs request = {args[0], args[1], args[2], args[3], args[4]};
-    const GuestContext *regs = task->regs;
-    if (!regs || (request.flags & KERNEL_CLONE_VM)) return -LINUX_ENOSYS;
-    if ((request.flags & KERNEL_CLONE_SETTLS) && !user_base(request.tls)) return -LINUX_EPERM;
+// Starts a process that is this one, but for its thread: `regs`, its TLS and its clear_tid word.
+// Returns its pid, or a negative errno.
+static int64_t spawn_child(KernelTask *task, const GuestContext *regs, uint64_t fs_base, uint64_t clear_tid) {
     if (regs->xsave_size > FORK_XSAVE_BYTES) return -LINUX_ENOSYS;
-
     static ForkProcess process; // big, and only the forking thread writes it, under memory_lock
     process = (ForkProcess){
         .parent = worker.process.pid, .trace = (uint32_t)worker.trace, .stats = (uint32_t)worker.stats,
         .brk = worker.image.brk, .vdso = worker.image.vdso.value, .vdso_sigreturn = worker.process.vdso_sigreturn,
         .replacement = worker.replacement != INVALID_HANDLE_VALUE ? (uintptr_t)worker.replacement : 0,
-        .rootfs = (uintptr_t)worker.rootfs, .mapped_count = worker.image.mapped_count,
+        .rootfs = (uintptr_t)worker.rootfs, .executable = (uintptr_t)worker.executable,
+        .mapped_count = worker.image.mapped_count,
     };
     for (size_t index = 0; index < worker.image.mapped_count; ++index) {
         const MappedElf *elf = &worker.image.mapped[index];
@@ -1076,16 +1095,10 @@ static int64_t fork_process(KernelTask *task, const uint64_t args[6]) {
     if (worker.replacement_path) strcpy(process.replacement_path, worker.replacement_path);
 
     static ForkThread thread;
-    thread = (ForkThread){
-        .regs = *regs,
-        .fs_base = request.flags & KERNEL_CLONE_SETTLS ? request.tls : active->fs_base,
-        .clear_tid = request.flags & KERNEL_CLONE_CHILD_CLEARTID ? request.child_tid : 0,
-        .signal_mask = task->signal_mask, .altstack = task->altstack,
-    };
+    thread = (ForkThread){.regs = *regs, .fs_base = fs_base, .clear_tid = clear_tid,
+                          .signal_mask = task->signal_mask, .altstack = task->altstack};
     if (regs->xsave) memcpy(thread.xsave, regs->xsave, regs->xsave_size);
     thread.regs.xsave = NULL;
-    thread.regs.rax = 0;
-    if (request.stack) thread.regs.rsp = request.stack;
 
     size_t allocation_count = windows_allocations_list(worker.image.allocations, NULL, 0);
     uint64_t (*allocations)[2] = malloc((allocation_count ? allocation_count : 1) * sizeof(*allocations));
@@ -1105,6 +1118,7 @@ static int64_t fork_process(KernelTask *task, const uint64_t args[6]) {
     if (!error) error = windows_snapshot_add_memory(snapshot, &worker.image.memory);
     if (!error && process.replacement) error = windows_snapshot_inherit(snapshot, worker.replacement);
     if (!error && process.rootfs) error = windows_snapshot_inherit(snapshot, worker.rootfs);
+    if (!error && process.executable) error = windows_snapshot_inherit(snapshot, worker.executable);
     HANDLE child = NULL;
     int32_t pid = 0;
     if (!error) error = windows_snapshot_spawn(snapshot, &child, &pid);
@@ -1113,6 +1127,62 @@ static int64_t fork_process(KernelTask *task, const uint64_t args[6]) {
     windows_snapshot_free(snapshot);
     free(allocations);
     return error ? error : pid;
+}
+
+// vfork (core/vfork.h): the child runs in this process until it calls execve or exits; then it
+// becomes a process of its own that makes that call again (become_vfork_child), and the thread is
+// its parent again. What the parent keeps of the worker's own state; the core keeps the rest.
+typedef struct {
+    uint64_t fs_base, clear_tid;
+    char cwd[EXEC_PATH_MAX];
+} VforkHost;
+
+static int64_t start_vfork(KernelTask *task, const KernelCloneArgs *request) {
+    VforkHost *host = malloc(sizeof(*host));
+    if (!host) return -LINUX_ENOMEM;
+    *host = (VforkHost){.fs_base = active->fs_base, .clear_tid = active->guest.clear_tid};
+    strcpy(host->cwd, worker.cwd);
+    int error = kernel_vfork_start(task, &worker.files, host);
+    if (error) {
+        free(host);
+        return error;
+    }
+    if (request->flags & KERNEL_CLONE_SETTLS) set_fs_base(request->tls);
+    active->guest.clear_tid = request->flags & KERNEL_CLONE_CHILD_CLEARTID ? request->child_tid : 0;
+    if (request->stack) worker.process.abi->set_stack_pointer(task->regs, request->stack);
+    return 0;
+}
+
+// The vfork child that runs now makes system call `number`, execve or an exit, in a process of
+// its own; the thread is the parent again, with its registers. Returns what the parent's clone
+// returns: the child's pid, or a negative errno.
+static int64_t become_vfork_child(KernelTask *task, uint64_t number) {
+    GuestContext *again = worker.process.abi->context_save(task->regs);
+    int64_t pid = -LINUX_ENOMEM;
+    if (again) {
+        worker.process.abi->syscall_restart(again, number);
+        pid = spawn_child(task, again, active->fs_base, active->guest.clear_tid);
+        free(again);
+    }
+    VforkHost *host = kernel_vfork_finish(task, &worker.files);
+    strcpy(worker.cwd, host->cwd);
+    set_fs_base(host->fs_base);
+    active->guest.clear_tid = host->clear_tid;
+    free(host);
+    return pid;
+}
+
+static int64_t fork_process(KernelTask *task, const uint64_t args[6]) {
+    KernelCloneArgs request = {args[0], args[1], args[2], args[3], args[4]};
+    GuestContext *regs = task->regs;
+    if (!regs) return -LINUX_ENOSYS;
+    if ((request.flags & KERNEL_CLONE_SETTLS) && !user_base(request.tls)) return -LINUX_EPERM;
+    if (request.flags & KERNEL_CLONE_VM) return start_vfork(task, &request);
+    GuestContext child = *regs;
+    worker.process.abi->syscall_return(&child, 0);
+    if (request.stack) worker.process.abi->set_stack_pointer(&child, request.stack);
+    return spawn_child(task, &child, request.flags & KERNEL_CLONE_SETTLS ? request.tls : active->fs_base,
+                       request.flags & KERNEL_CLONE_CHILD_CLEARTID ? request.child_tid : 0);
 }
 
 // The fork child's start: everything the snapshot says, put back where it was. Returns only on
@@ -1141,6 +1211,7 @@ static const char *restore_fork(const WindowsSnapshotView *view, const ForkThrea
     worker.replacement = process->replacement ? (HANDLE)(uintptr_t)process->replacement : INVALID_HANDLE_VALUE;
     if (process->replacement_path[0] && !(worker.replacement_path = _strdup(process->replacement_path)))
         return "cannot allocate the exec path";
+    worker.executable = (HANDLE)(uintptr_t)process->executable;
     if (process->rootfs) {
         worker.rootfs = (HANDLE)(uintptr_t)process->rootfs;
         if (windows_rootfs_init(worker.rootfs)) return "invalid read-only Linux rootfs pack";
@@ -1416,7 +1487,7 @@ static int64_t operation(KernelTask *task, GuestOperation op, const uint64_t arg
     case GUEST_WAIT: return windows_children_wait(&worker.image.memory, args, &signal_wait_hooks);
     case GUEST_GETPID: return GetCurrentProcessId();
     case GUEST_GETTID: return active->guest.tid;
-    case GUEST_EXECVE: return exec_guest(args);
+    case GUEST_EXECVE: return exec_guest(task, args);
     case GUEST_ARCH_PRCTL: return arch_prctl(args[0], args[1]);
     case GUEST_CLONE_THREAD: return clone_thread(args);
     case GUEST_FUTEX: return futex_guest(args);
@@ -1534,19 +1605,24 @@ static int handle_syscall(GuestContext *regs) {
         .args = {regs->rdi, regs->rsi, regs->rdx, regs->r10, regs->r8, regs->r9},
         .regs = regs,
     };
-    // fork takes the memory and file descriptors as they are: nothing changes them meanwhile.
+    // fork takes the memory and file descriptors as they are: nothing changes them meanwhile. So
+    // does a vfork child's exit, which becomes a process of its own (become_vfork_child).
+    int vfork_exit = (call.number == 60 || call.number == 231 || call.number == 11) &&
+                     kernel_vfork_active(&worker.process);
     int memory_write = call.number == 9 || call.number == 10 || call.number == 11 ||
                        call.number == 25 || call.number == 28 || call.number == 59 ||
-                       call.number == 56 || call.number == 57 || call.number == 58;
+                       call.number == 56 || call.number == 57 || call.number == 58 || vfork_exit;
     int futex = call.number == 202;
     if (memory_write) AcquireSRWLockExclusive(&worker.memory_lock);
     else if (!futex) AcquireSRWLockShared(&worker.memory_lock); // futex_guest takes it itself
-    int lock = fd_syscall(call.number);
+    int lock = fd_syscall(call.number) || vfork_exit;
     if (lock) AcquireSRWLockExclusive(&worker.fd_lock);
     GuestSyscallResult result = linux_x86_64_syscall(task, &windows_host, &call);
     if (futex) AcquireSRWLockShared(&worker.memory_lock); // for signal frames
     if (call.number == 11 && result.value == 0 && unmap_exits_thread(&call, regs))
         result.exited = GUEST_EXIT_THREAD;
+    if (result.exited && vfork_exit) // the child becomes a process only to end with its status
+        result = (GuestSyscallResult){.value = become_vfork_child(task, call.number)};
     if (worker.trace) {
         const char *origin = guest_vdso_trap(worker.image.vdso, GUEST_X86_64, regs->rip - 2) ? " [vDSO]" : "";
         fprintf(stderr, "linux syscall %llu(%#llx,%#llx,%#llx,%#llx,%#llx,%#llx) = %lld%s\n",
@@ -1940,7 +2016,7 @@ int windows_run_elf(HANDLE input, HANDLE interpreter, const wchar_t *interpreter
     }
     ElfImage image = {0};
     int error = load_image(input, &worker.image, &image, NULL);
-    CloseHandle(input);
+    worker.executable = input;
     if (error) return reject("cannot load ELF from the x86-64 rewrite profiles");
     GuestAddress entry = image.entry, interpreter_base = {0};
     if (image.interpreter) {
