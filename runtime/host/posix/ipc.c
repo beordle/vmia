@@ -8,7 +8,11 @@
 
 typedef union {
     struct cmsghdr alignment;
+#ifdef __linux__
+    unsigned char bytes[CMSG_SPACE(IPC_FD_LIMIT * sizeof(int)) + CMSG_SPACE(sizeof(struct ucred))];
+#else
     unsigned char bytes[CMSG_SPACE(IPC_FD_LIMIT * sizeof(int))];
+#endif
 } Control;
 
 ssize_t ipc_send_some(int socket, const void *data, size_t size, const int *fds, size_t count, int flags) {
@@ -37,19 +41,29 @@ int ipc_send(int socket, const void *data, size_t size, const int *fds, size_t c
     return -1;
 }
 
-ssize_t ipc_receive_some(int socket, void *data, size_t size, int *fds, size_t capacity, size_t *count,
-                         int flags, int *message_flags) {
+static ssize_t receive(int socket, void *data, size_t size, int *fds, size_t capacity, size_t *count, int flags,
+                       int *message_flags, int64_t *sender) {
     struct iovec iov = {data, size};
     Control control;
     struct msghdr message = {
         .msg_iov = &iov, .msg_iovlen = 1, .msg_control = control.bytes, .msg_controllen = sizeof(control.bytes),
     };
     *count = 0;
+    if (sender) *sender = -1;
     ssize_t received;
     do { received = recvmsg(socket, &message, flags); } while (received < 0 && errno == EINTR);
     if (received < 0) return received;
     *message_flags = message.msg_flags;
     for (struct cmsghdr *header = CMSG_FIRSTHDR(&message); header; header = CMSG_NXTHDR(&message, header)) {
+#ifdef __linux__
+        if (header->cmsg_level == SOL_SOCKET && header->cmsg_type == SCM_CREDENTIALS &&
+            header->cmsg_len >= CMSG_LEN(sizeof(struct ucred))) {
+            struct ucred credentials;
+            memcpy(&credentials, CMSG_DATA(header), sizeof(credentials));
+            if (sender) *sender = credentials.pid;
+            continue;
+        }
+#endif
         if (header->cmsg_level != SOL_SOCKET || header->cmsg_type != SCM_RIGHTS || header->cmsg_len < CMSG_LEN(0))
             continue;
         size_t descriptors = (header->cmsg_len - CMSG_LEN(0)) / sizeof(int);
@@ -67,13 +81,23 @@ ssize_t ipc_receive_some(int socket, void *data, size_t size, int *fds, size_t c
     return received;
 }
 
-ssize_t ipc_receive(int socket, void *data, size_t size, int *fds, size_t capacity, size_t *count, int flags) {
+ssize_t ipc_receive_some(int socket, void *data, size_t size, int *fds, size_t capacity, size_t *count,
+                         int flags, int *message_flags) {
+    return receive(socket, data, size, fds, capacity, count, flags, message_flags, NULL);
+}
+
+ssize_t ipc_receive_from(int socket, void *data, size_t size, int *fds, size_t capacity, size_t *count, int flags,
+                         int64_t *sender) {
     int message_flags = 0;
-    ssize_t received = ipc_receive_some(socket, data, size, fds, capacity, count, flags, &message_flags);
-    if (!(message_flags & (MSG_TRUNC | MSG_CTRUNC))) return received;
+    ssize_t received = receive(socket, data, size, fds, capacity, count, flags, &message_flags, sender);
+    if (received < 0 || !(message_flags & (MSG_TRUNC | MSG_CTRUNC))) return received;
     while (*count) close(fds[--*count]);
     errno = EIO;
     return -1;
+}
+
+ssize_t ipc_receive(int socket, void *data, size_t size, int *fds, size_t capacity, size_t *count, int flags) {
+    return ipc_receive_from(socket, data, size, fds, capacity, count, flags, NULL);
 }
 
 int ipc_call_fds(int socket, const void *request, size_t request_size, const int *arguments,

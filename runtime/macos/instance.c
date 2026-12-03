@@ -1,5 +1,5 @@
 #include "instance.h"
-#include "ipc.h"
+#include "../host/posix/ipc.h"
 #include "instance_jobs.h"
 #include "local_namespace.h"
 #include "process.h"

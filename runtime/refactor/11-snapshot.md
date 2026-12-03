@@ -2,7 +2,7 @@
 
 目的：把一个运行中的 guest 进程写成一个与宿主无关的文件，之后在同一台或另一台机器上的新 worker 里从停下的地方继续运行。guest 看不出自己被停过：寄存器、内存、打开的文件、信号状态、pid 和 tid、单调时钟都接得上。
 
-代码：`core/snapshot.{h,c}`（流格式、保存和恢复的全部逻辑）、`core/clock.{h,c}`（guest 时钟）、`core/sys_signal.c` 的 `kernel_signal_stop_others`（与 `execve` 共用的停线程原语）和它之上的 `kernel_signal_freeze`、`kernel_signal_park`、`kernel_signal_thaw`（冻结）、`abi/*/signal_frame.c` 的 `context_encode`/`context_decode`（寄存器记录）、各文件对象的 `KernelFileOps.snapshot` 和各文件系统的 `KernelFsOps.snapshot`，`core/snapshot.c` 的 `kernel_snapshot_take`/`kernel_snapshot_resume`（冻结、按顺序列出线程、写快照，两个 worker 共用），以及各 worker 里只管宿主原语的接线：Linux worker（`linux/worker.c` 的"Snapshots"一节）、Windows x64 影子 worker（`windows/worker.c` 的"Snapshots"一节、`windows/control.{h,c}` 的控制管道、`windows/host_file.c` 和 `windows/host_pipe.c` 的宿主文件种类）。线程寄存器在两个 worker 上都由 `x86_shadow_thread_restore`（`engine/shadow/x86_64.h`）装回，CPU 模型的取舍由 `x86_insn_host_cpu`、`x86_insn_policy_restore_cpu`（`arch/x86_64/insn_policy.h`）决定。测试：`tests/core/test_snapshot.c`（流）、`tests/core/test_process_table.c`（进程表的字节往返）、`tests/linux/run.sh` 的快照部分（端到端，`tests/linux/snapshot.c`）、`tests/migrate/run.sh`（Linux 和 Wine 下的 Windows 之间双向迁移，check_build 的 M）、`tests/windows/test_thread_stop.c`（Windows 线程的冻结和放行）。
+代码：`core/snapshot.{h,c}`（流格式、保存和恢复的全部逻辑）、`core/clock.{h,c}`（guest 时钟）、`core/sys_signal.c` 的 `kernel_signal_stop_others`（与 `execve` 共用的停线程原语）和它之上的 `kernel_signal_freeze`、`kernel_signal_park`、`kernel_signal_thaw`（冻结）、`abi/*/signal_frame.c` 的 `context_encode`/`context_decode`（寄存器记录）、各文件对象的 `KernelFileOps.snapshot` 和各文件系统的 `KernelFsOps.snapshot`，`core/snapshot.c` 的 `kernel_snapshot_take`/`kernel_snapshot_resume`（冻结、按顺序列出线程、写快照，两个 worker 共用），以及各 worker 里只管宿主原语的接线：Linux worker（`linux/worker.c` 的"Snapshots"一节）、Windows x64 影子 worker（`windows/worker.c` 的"Snapshots"一节、`windows/control.{h,c}` 的控制管道、`windows/host_file.c` 和 `windows/host_pipe.c` 的宿主文件种类）。线程寄存器在两个 worker 上都由 `x86_shadow_thread_restore`（`engine/shadow/x86_64.h`）装回，CPU 模型和指令集由 core 按 `KernelSnapshotRestore.translator`（`x86_isa_translator`）检查，再由 `x86_insn_policy_set_cpu` 装上。测试：`tests/core/test_snapshot.c`（流）、`tests/core/test_process_table.c`（进程表的字节往返）、`tests/linux/run.sh` 的快照部分（端到端，`tests/linux/snapshot.c`）、`tests/migrate/run.sh`（Linux 和 Wine 下的 Windows 之间双向迁移，check_build 的 M）、`tests/windows/test_thread_stop.c`（Windows 线程的冻结和放行）。
 
 ## 用法
 
@@ -157,7 +157,7 @@ Linux x86-64 worker 和 Windows x64 影子 worker 写同一种快照，互相恢
 
 Windows worker 的根是宿主目录（`--mount /=DIR`）时没有 `/tmp` 的 tmpfs，和 Linux worker 一样由那个目录提供，所以这样运行的进程可以拍，路径也和 Linux 上一致。
 
-**CPU。** 两个 worker 用同一个函数读宿主 CPU（`x86_insn_host_cpu`），`guest_cpu_model_check` 检查记录的模型能否在这里运行（引擎能模拟的特性算作有），`x86_insn_policy_restore_cpu` 让指令集强制与否和记录一致，guest 看到的仍是记录的模型。跨主机请用具名基线（`--cpu=x86-64-v2`、`ELFRUN_CPU=x86-64-v2`）。
+**CPU。** 两个 worker 给恢复同样的宿主 CPU（`guest_cpu_host`）和同一个翻译器描述（`x86_isa_translator`）；core 检查记录的模型能否在这里运行（翻译器能模拟的特性算作有），并给出照记录持有的指令集（`KernelSnapshotRestore.isa`），worker 用 `x86_insn_policy_set_cpu` 装上，guest 看到的仍是记录的模型。跨主机请用具名基线（`--cpu=x86-64-v2`、`ELFRUN_CPU=x86-64-v2`）。
 
 **翻译。** 引擎的翻译不在快照里。恢复的线程从记录的 RIP 起按影子方式翻译；AOT 缓存里有的照常加载，缓存为空时就是懒翻译。
 

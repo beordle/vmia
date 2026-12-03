@@ -2,7 +2,7 @@
 // the launcher's answers.
 
 #include "rootfs.h"
-#include "ipc.h"
+#include "../host/posix/ipc.h"
 #include "instance_jobs.h"
 #include "local_namespace.h"
 #include "../core/errno_map.h"

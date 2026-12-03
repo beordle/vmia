@@ -100,6 +100,7 @@ static int load(KernelFiles *files, KernelExec *exec) {
     char current[KERNEL_PATH_MAX];
     strcpy(current, exec->path);
     for (int depth = 0;; ++depth) {
+        int opened = !exec->file;
         int error = exec->file ? kernel_file_load(exec->file, &exec->data, &exec->size)
                                : kernel_files_load(files, current, &exec->data, &exec->size, &exec->file);
         if (error) return error;
@@ -107,8 +108,14 @@ static int load(KernelFiles *files, KernelExec *exec) {
             return -LINUX_ENAMETOOLONG;
         char interpreter[256], argument[256];
         int has_argument;
-        if (!kernel_exec_shebang((const char *)exec->data, exec->size, interpreter, argument, &has_argument))
+        if (!kernel_exec_shebang((const char *)exec->data, exec->size, interpreter, argument, &has_argument)) {
+            // A file opened here is named as Linux names it, by the path its links lead to: that of
+            // /bin/busybox for /bin/sh, of the program itself for /proc/self/exe.
+            char named[KERNEL_PATH_MAX];
+            if (opened && !kernel_files_describe_file(files, guest_file_resource(exec->file), named, sizeof(named)))
+                strcpy(exec->program, named);
             return 0;
+        }
         if (depth == SCRIPT_DEPTH) return -LINUX_ELOOP;
         // argv[0] gives way to the interpreter, its argument and the script's path.
         char *front[3] = {interpreter};

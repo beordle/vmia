@@ -55,7 +55,7 @@ typedef struct X86InsnPolicy {
     // The CPU the guest is shown, which the overrides then change. All-zero is the host's.
     GuestCpuModel cpu;
     // The instruction set the translator holds the guest to (from `cpu`); all-zero enforces none.
-    X86IsaPolicy isa;
+    GuestIsaPolicy isa;
 } X86InsnPolicy;
 
 // What emulation needs from the host. Either may be NULL when the policy does not emulate the
@@ -70,23 +70,14 @@ typedef struct {
 // Classes: cpuid rdtsc rdtscp rdrand rdseed xgetbv; actions: run emulate forbid. cpuid-clear and
 // cpuid-set take LEAF:SUBLEAF:REG:MASK. Returns NULL, or a message about the first bad item.
 const char *x86_insn_policy_parse(const char *text, X86InsnPolicy *policy);
-// Shows the guest `cpu`, on a host with `host` (guest_cpu_host; NULL: one with every feature of
-// `cpu`). Unless it is the host's, CPUID and XGETBV are emulated (or stay forbidden), since running
-// them would show the host, and the guest is held to its instruction set (insn_isa.h).
-void x86_insn_policy_set_cpu(X86InsnPolicy *policy, const GuestCpuModel *cpu, const GuestCpuModel *host);
+// Shows the guest `cpu` and holds it to `isa` (guest_isa_choose or guest_isa_restore gave both).
+// Unless the model is the host's, CPUID and XGETBV are emulated (or stay forbidden), since running
+// them would show the host.
+void x86_insn_policy_set_cpu(X86InsnPolicy *policy, const GuestCpuModel *cpu, const GuestIsaPolicy *isa);
 // What an x86-64 worker shows its guest of baseline `baseline` on this host: the model in *cpu,
-// emulating what of the baseline the host lacks where it can (x86_isa_emulated), and `policy`
+// emulating what of the baseline the host lacks where it can (x86_isa_translator), and `policy`
 // set to show and enforce it (x86_insn_policy_set_cpu). Returns NULL, or a message.
 const char *x86_insn_policy_choose_cpu(X86InsnPolicy *policy, GuestCpuBaseline baseline, GuestCpuModel *cpu);
-// What an x86-64 guest may be shown on this host: its CPU (guest_cpu_host) and the features the
-// engines emulate where it lacks them (x86_isa_emulated), which a restore checks a snapshot's
-// model against (core/snapshot.h, KernelSnapshotRestore.host_cpu and host_emulated). NULL, or a
-// message.
-const char *x86_insn_host_cpu(GuestCpuModel *host, uint64_t emulated[GUEST_CPU_WORDS]);
-// A restored guest's CPU: shows it `cpu`, the model its snapshot recorded, on this host
-// (x86_insn_policy_set_cpu), and checks that the engine holds it to its instruction set exactly
-// when the snapshot's engine did (`enforced`). NULL, or why it cannot go on here.
-const char *x86_insn_policy_restore_cpu(X86InsnPolicy *policy, const GuestCpuModel *cpu, int enforced);
 // Nonzero when every class runs as the host does it.
 int x86_insn_policy_is_default(const X86InsnPolicy *policy);
 // Nonzero when the host provides what emulating this policy needs.

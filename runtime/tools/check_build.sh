@@ -13,11 +13,13 @@
 # E  core/ unit tests build and pass (host C compiler)
 # W  Windows host layer tests (tests/windows) build (zig); tests/windows/run.sh also runs them under Wine
 # X  x86-64 and aarch64 translator (arch/*/) unit tests build and pass (host C compiler; x86-64
-#    Linux host, skipped on other machines)
+#    Linux host, skipped on other machines); with qemu-aarch64, aarch64 guest code translated by
+#    arch/aarch64/ also runs on several emulated CPUs (zig builds it)
 # L  Linux x86-64 worker builds and runs guest programs with each engine (x86-64 Linux host; zig builds
 #    the guest programs). Skipped on other machines.
 # S  Windows x64 shadow worker runs the guest smoke test under wine (tools/wine_smoke.sh), with
-#    the failures tests/windows/smoke_expected_failures.txt lists. Skipped where wine is missing.
+#    the failures tests/windows/smoke_expected_failures.txt lists, and the Windows host layer
+#    tests (tests/windows) run under wine. Skipped where wine is missing.
 # N  Windows x64 shadow worker sends guest sockets through a SOCKS5 server under wine
 #    (tests/net/run.sh; L runs the same cases with the Linux worker). Skipped where wine or
 #    python3 is missing.
@@ -41,7 +43,7 @@ only=ABCDEFGHWXLSNM
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --only) only=$(printf '%s' "$2" | tr -d ', '); shift 2 ;;
-        -h|--help) sed -n '2,35p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,38p' "$0"; exit 0 ;;
         -*) printf 'unknown option: %s\n' "$1" >&2; exit 2 ;;
         *) break ;;
     esac
@@ -109,7 +111,7 @@ compile_each() {
 }
 
 if want A; then
-    files="$(ls "$runtime"/core/*.c "$runtime"/core/fs/*.c "$runtime"/core/net/*.c) $(runtime_sources "$runtime" host-linux)"
+    files="$(ls "$runtime"/core/*.c "$runtime"/core/fs/*.c "$runtime"/core/fs/fuse/*.c "$runtime"/core/net/*.c) $(runtime_sources "$runtime" host-linux)"
     # shellcheck disable=SC2046 # "-I DIR" pairs; paths contain no spaces
     if compile_each A "$out/A" "$cc" -std=c11 -D_GNU_SOURCE -O1 -Wall -Wextra -Werror -I "$runtime" \
             $(runtime_cflags "$runtime" host-linux); then
@@ -120,7 +122,7 @@ if want A; then
 fi
 
 if want B && need_zig B; then
-    files=$(ls "$runtime"/core/*.c "$runtime"/core/fs/*.c "$runtime"/core/net/*.c "$runtime"/display/*.c "$runtime"/host/darwin/*.c "$runtime"/arch/aarch64/*.c "$runtime"/abi/aarch64/*.c "$runtime"/abi/*.c \
+    files=$(ls "$runtime"/core/*.c "$runtime"/core/fs/*.c "$runtime"/core/fs/fuse/*.c "$runtime"/core/net/*.c "$runtime"/display/*.c "$runtime"/host/darwin/*.c "$runtime"/arch/aarch64/*.c "$runtime"/abi/aarch64/*.c "$runtime"/abi/*.c \
                "$runtime"/arch/aarch64/*.S "$runtime"/macos/*.c "$runtime"/macos/*.S)
     # shellcheck disable=SC2046
     set -- "$zig" cc -target aarch64-macos -std=c11 -O2 -Wall -Wextra -Werror -I "$runtime" \
@@ -261,7 +263,7 @@ if want X; then
     if [ "$(uname -s)" != Linux ] || [ "$(uname -m)" != x86_64 ]; then
         skip X "needs an x86-64 Linux host"
     elif CC="$cc" sh "$runtime/../tests/arch/run.sh" x86_64 "$out/X/x86_64" &&
-        CC="$cc" sh "$runtime/../tests/arch/run.sh" aarch64 "$out/X/aarch64"; then
+        ZIG="$zig" CC="$cc" sh "$runtime/../tests/arch/run.sh" aarch64 "$out/X/aarch64"; then
         pass X
     else
         fail X "translator unit tests"
@@ -285,7 +287,11 @@ if want S; then
     if ! command -v "${WINE:-wine}" >/dev/null 2>&1; then
         skip S "wine not found; set SINE"
     elif need_zig S; then
-        if ZIG="$zig" sh "$runtime/tools/wine_smoke.sh" "$out/S" >"$out/S.log" 2>&1; then
+        # The Windows host layer tests too (W builds them), among them the instance broker's
+        # refusal across instances (tests/windows/test_broker.c).
+        wine_command="env -i HOME=$HOME PATH=/usr/bin:/bin WINEPREFIX=${WINEPREFIX:-$out/S/wineprefix} WINEDEBUG=-all $(command -v "${WINE:-wine}")"
+        if ZIG="$zig" sh "$runtime/tools/wine_smoke.sh" "$out/S" >"$out/S.log" 2>&1 &&
+                ZIG="$zig" WINE="$wine_command" sh "$runtime/../tests/windows/run.sh" "$out/S/host" >>"$out/S.log" 2>&1; then
             # Checks that pass now although they are listed are reported, not failed.
             grep 'passes now' "$out/S.log" | sed 's/^/  /' || true
             pass S

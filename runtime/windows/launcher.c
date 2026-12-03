@@ -1,5 +1,6 @@
 #include "worker_options.h"
 #include "control.h"
+#include "broker.h"
 #include "dir_fs.h"
 
 #include <objbase.h>
@@ -65,13 +66,19 @@ static HANDLE open_readonly(const wchar_t *path, BOOL inherit) {
     return CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, &security, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
 }
 
-static int in_appcontainer(void) {
+// Whether this process, a worker, runs in the sandbox its launcher made: an AppContainer, or none
+// in the engine-test build.
+static int in_sandbox(void) {
+#ifdef ELF_RUNTIME_ENGINE_TEST
+    return 1;
+#else
     HANDLE token;
     if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return 0;
     DWORD enabled = 0, bytes = 0;
     BOOL ok = GetTokenInformation(token, TokenIsAppContainer, &enabled, sizeof(enabled), &bytes);
     CloseHandle(token);
     return ok && enabled;
+#endif
 }
 
 static int probe_file(const wchar_t *path) {
@@ -92,8 +99,9 @@ static int read_handle(const wchar_t *text, HANDLE *out) {
     return 1;
 }
 
+// The instance's first worker, or a probe, which the launcher started in its sandbox.
 static int sandbox_worker(int argc, wchar_t **argv) {
-    if (!in_appcontainer()) return report("worker requires an AppContainer token", ERROR_ACCESS_DENIED);
+    if (!in_sandbox()) return report("worker requires an AppContainer token", ERROR_ACCESS_DENIED);
     if (argc == 3 && !wcscmp(argv[1], L"--probe")) return probe_file(argv[2]);
     HANDLE section;
     if (argc != 3 || wcscmp(argv[1], L"--worker") || !read_handle(argv[2], &section) ||
@@ -137,13 +145,37 @@ static int quote_handle(CommandLine *line, HANDLE handle) {
     return quote(line, value);
 }
 
-// Starts the worker in the AppContainer `sid`: with `launch`, to run a guest; without, to probe
-// that it cannot open the host file `probe`.
+// The worker's own Windows environment: the settings core/ reads from it (core/linux.c), as this
+// process has them, and nothing else.
+enum { WORKER_ENVIRONMENT_CHARS = 1024 };
+static void worker_environment(wchar_t block[WORKER_ENVIRONMENT_CHARS]) {
+    static const wchar_t *const names[] = {L"ELFRUN_FAKEROOT", L"ELFRUN_TRACE"};
+    size_t used = 0;
+    for (size_t index = 0; index < sizeof(names) / sizeof(*names); ++index) {
+        wchar_t value[256];
+        DWORD length = GetEnvironmentVariableW(names[index], value, sizeof(value) / sizeof(*value));
+        if (!length || length >= sizeof(value) / sizeof(*value)) continue;
+        int written = swprintf(block + used, WORKER_ENVIRONMENT_CHARS - used - 1, L"%ls=%ls", names[index], value);
+        if (written > 0) used += (size_t)written + 1;
+    }
+    block[used] = 0;
+    if (!used) block[1] = 0; // an empty block ends in two NULs
+}
+
+// Starts the worker in the AppContainer `sid` (NULL: in none, the engine-test build): with
+// `launch`, to run a guest as the first process of a new instance, whose broker this process is
+// (windows/broker.h) for as long as the worker runs; without, to probe that it cannot open the
+// host file `probe`.
 static int launch_worker(PSID sid, wchar_t *folder, wchar_t *program, const Launch *launch, const wchar_t *probe) {
     HANDLE options = NULL;
+    WindowsWorkerOptions worker;
     if (launch) {
-        DWORD error;
-        options = windows_worker_options_write(&launch->worker, &error);
+        DWORD error = windows_broker_open(sid);
+        if (error) return report("make the instance's broker", error);
+        worker = launch->worker;
+        worker.instance = windows_broker_section();
+        worker.broker = windows_broker_name();
+        options = windows_worker_options_write(&worker, &error);
         if (!options) return report("write worker options", error);
     }
     CommandLine *command = calloc(1, sizeof(*command));
@@ -163,14 +195,14 @@ static int launch_worker(PSID sid, wchar_t *folder, wchar_t *program, const Laun
     startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
     HANDLE streams[3] = {0};
     const DWORD stream_names[3] = {STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE};
-    // The worker inherits these handles and no others: its options, the files they name, and the
-    // standard streams.
-    HANDLE allowed[12];
+    // The worker inherits these handles and no others: its options, the files and the instance
+    // they name, and the standard streams.
+    HANDLE allowed[13];
     size_t count = 0;
     if (launch) {
-        const WindowsWorkerOptions *worker = &launch->worker;
-        const HANDLE named[] = {worker->program, worker->replacement, worker->interpreter, worker->rootfs,
-                                worker->mount.root, worker->snapshot, worker->control, worker->rootfs_upper};
+        const HANDLE named[] = {worker.program, worker.replacement, worker.interpreter, worker.rootfs,
+                                worker.mount.root, worker.instance, worker.snapshot, worker.control,
+                                worker.rootfs_upper};
         allowed[count++] = options;
         for (size_t index = 0; index < sizeof(named) / sizeof(named[0]); ++index)
             if (named[index] != INVALID_HANDLE_VALUE) allowed[count++] = named[index];
@@ -199,7 +231,7 @@ static int launch_worker(PSID sid, wchar_t *folder, wchar_t *program, const Laun
         security.CapabilityCount = 2;
     }
     SIZE_T bytes = 0;
-    DWORD attributes = count ? 2 : 1;
+    DWORD attributes = (sid ? 1 : 0) + (count ? 1 : 0);
     InitializeProcThreadAttributeList(NULL, attributes, 0, &bytes);
     startup.lpAttributeList = malloc(bytes);
     int initialized = 0;
@@ -209,18 +241,21 @@ static int launch_worker(PSID sid, wchar_t *folder, wchar_t *program, const Laun
             error = GetLastError();
         else initialized = 1;
     }
-    if (!error && !UpdateProcThreadAttribute(startup.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
-                                              &security, sizeof(security), NULL, NULL))
+    if (!error && sid &&
+        !UpdateProcThreadAttribute(startup.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+                                   &security, sizeof(security), NULL, NULL))
         error = GetLastError();
     if (!error && count &&
         !UpdateProcThreadAttribute(startup.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
                                    allowed, count * sizeof(*allowed), NULL, NULL))
         error = GetLastError();
     PROCESS_INFORMATION child;
-    // The worker's own Windows environment is empty: everything it needs is in its options.
-    wchar_t environment[2] = {0};
+    // Everything the worker needs is in its options, but for the settings core/ reads from the
+    // worker's own environment. It starts once it is a member of the instance.
+    wchar_t environment[WORKER_ENVIRONMENT_CHARS];
+    worker_environment(environment);
     if (!error && !CreateProcessW(program, command->value, NULL, NULL, count != 0,
-                                  EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
+                                  EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED,
                                   environment, folder, &startup.StartupInfo, &child))
         error = GetLastError();
     if (initialized) DeleteProcThreadAttributeList(startup.lpAttributeList);
@@ -229,13 +264,19 @@ static int launch_worker(PSID sid, wchar_t *folder, wchar_t *program, const Laun
     if (options) CloseHandle(options);
     for (size_t index = 0; index < 3; ++index)
         if (streams[index]) CloseHandle(streams[index]);
-    if (error) return report("launch worker in AppContainer", error);
-
+    if (error) return report("launch worker", error);
+    if (launch && (error = windows_broker_admit(child.hProcess))) {
+        TerminateProcess(child.hProcess, 125);
+        CloseHandle(child.hThread);
+        CloseHandle(child.hProcess);
+        return report("admit the worker to its instance", error);
+    }
+    ResumeThread(child.hThread);
     CloseHandle(child.hThread);
     DWORD code = 125;
     if (WaitForSingleObject(child.hProcess, INFINITE) != WAIT_OBJECT_0 ||
         !GetExitCodeProcess(child.hProcess, &code))
-        code = report("wait for AppContainer worker", GetLastError());
+        code = report("wait for worker", GetLastError());
     CloseHandle(child.hProcess);
     return (int)code;
 }
@@ -265,9 +306,7 @@ static int run_sandbox(const Launch *launch, const wchar_t *probe) {
 
 // A fork child (windows/fork.h), which its parent worker started, in the parent's sandbox.
 static int fork_worker(int argc, wchar_t **argv) {
-#ifndef ELF_RUNTIME_ENGINE_TEST
-    if (!in_appcontainer()) return report("worker requires an AppContainer token", ERROR_ACCESS_DENIED);
-#endif
+    if (!in_sandbox()) return report("worker requires an AppContainer token", ERROR_ACCESS_DENIED);
     HANDLE section;
     if (argc != 3 || !read_handle(argv[2], &section) || section == INVALID_HANDLE_VALUE)
         return report("invalid fork arguments", ERROR_INVALID_PARAMETER);
@@ -463,8 +502,8 @@ static int parse_run(RunRequest *request, int argc, wchar_t **argv) {
     *worker = (WindowsWorkerOptions){
         .program = INVALID_HANDLE_VALUE, .interpreter = INVALID_HANDLE_VALUE, .interpreter_path = "",
         .replacement = INVALID_HANDLE_VALUE, .replacement_path = "", .rootfs = INVALID_HANDLE_VALUE,
-        .rootfs_upper = INVALID_HANDLE_VALUE,
-        .mount.root = INVALID_HANDLE_VALUE, .snapshot = INVALID_HANDLE_VALUE, .control = INVALID_HANDLE_VALUE,
+        .rootfs_upper = INVALID_HANDLE_VALUE, .mount.root = INVALID_HANDLE_VALUE,
+        .instance = INVALID_HANDLE_VALUE, .snapshot = INVALID_HANDLE_VALUE, .control = INVALID_HANDLE_VALUE,
     };
     int program = 2, clear_environment = 0;
     wchar_t *guest_name = NULL;
@@ -585,15 +624,13 @@ static int parse_run(RunRequest *request, int argc, wchar_t **argv) {
 }
 
 #ifdef ELF_RUNTIME_ENGINE_TEST
-// The engine-test build runs the guest in this process, without a sandbox. Its options still go
-// through the section a sandboxed worker reads them from, so that tests cover the encoding.
-static int run_here(const Launch *launch) {
-    DWORD error;
-    HANDLE section = windows_worker_options_write(&launch->worker, &error);
-    if (!section) return report("write worker options", error);
-    WindowsWorkerOptions options;
-    if ((error = windows_worker_options_read(section, &options))) return report("read worker options", error);
-    return windows_run_worker(&options);
+// The engine-test build starts the worker as the sandboxed build does, but without a sandbox:
+// this executable, in no AppContainer.
+static int run_unsandboxed(const Launch *launch) {
+    wchar_t program[ARGUMENT_LIMIT];
+    DWORD count = GetModuleFileNameW(NULL, program, ARGUMENT_LIMIT);
+    if (!count || count == ARGUMENT_LIMIT) return report("locate launcher executable", GetLastError());
+    return launch_worker(NULL, NULL, program, launch, NULL);
 }
 #endif
 
@@ -613,8 +650,7 @@ int wmain(int argc, wchar_t **argv) {
     RunRequest request = {0};
     int result = parse_run(&request, argc, argv);
 #ifdef ELF_RUNTIME_ENGINE_TEST
-    // The worker owns the handles once it runs, and does not come back when the guest starts.
-    if (!result) return run_here(&request.launch);
+    if (!result) result = run_unsandboxed(&request.launch);
 #else
     if (!result) result = run_sandbox(&request.launch, NULL);
 #endif

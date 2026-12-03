@@ -24,6 +24,7 @@
 #include "../core/sys_task.h"
 #include "../core/task.h"
 #include "../core/vdso.h"
+#include "../arch/aarch64/insn_isa.h"
 #include "../engine/shadow/aarch64.h"
 
 #include <stdatomic.h>
@@ -102,6 +103,11 @@ static struct {
     size_t patch_count, patch_capacity;
     uint64_t translated_pages, indirect_misses, direct_patches, syscalls;
     int stats;
+    // The CPU the guest is shown (abi/cpu_model.h) and the instruction set it is held to
+    // (abi/isa_policy.h, arch/aarch64/insn_isa.h), chosen at start (--cpu).
+    GuestCpuModel cpu;
+    GuestIsaPolicy isa;
+    char cpu_features[1024]; // /proc/cpuinfo's Features
 } win_engine;
 
 static size_t table_index(uint64_t guest_page) {
@@ -232,7 +238,7 @@ static AArch64ShadowPage *translate_page_locked(uint64_t guest_page) {
         .bank_base = (uintptr_t)bank->base, .shadow_base = shadow_base,
         .fixed_bias = win_engine.fixed_bias,
         .redirect_low_window = win_engine.redirect_low_window,
-        .immutable = immutable,
+        .immutable = immutable, .cpu = &win_engine.cpu, .isa = &win_engine.isa,
     };
     AArch64TranslateResult res;
     if (aarch64_translate_page(&req, &res)) { free(snapshot); return NULL; }
@@ -337,10 +343,18 @@ uintptr_t aarch64_shadow_handle_async_signal(AArch64ThreadState *state, uint64_t
     return shadow;
 }
 
-void aarch64_shadow_handle_trap(AArch64ThreadState *state, uint64_t guest_pc, uint64_t kind) {
-    (void)state;
+uintptr_t aarch64_shadow_handle_trap(AArch64ThreadState *state, uint64_t guest_pc, uint64_t kind) {
+    WinThread *thread = (WinThread *)state;
+    uint64_t pc;
+    AcquireSRWLockExclusive(&win_engine.lock);
+    uintptr_t shadow = 0;
+    if (!aarch64_shadow_trap_signal(&thread->guest.task, state, guest_pc, kind, &pc))
+        shadow = enter_guest_pc_locked(state, pc);
+    ReleaseSRWLockExclusive(&win_engine.lock);
+    if (shadow) return shadow;
     if (kind == FN_TRAP_RAW_SVC) fatal_stop(guest_pc, 0, 132, "expected Linux SVC");
     if (kind == FN_TRAP_BRK) fatal_stop(guest_pc, guest_pc, 133, "guest BRK");
+    if (kind == FN_TRAP_ILLEGAL) fatal_stop(guest_pc, guest_pc, 132, "an instruction the guest's CPU lacks");
     fatal_stop(guest_pc, guest_pc, 132, "unsupported instruction");
 }
 
@@ -422,6 +436,7 @@ static void calibrate_vdso(void *page, size_t size) {
 
 static const WindowsLoader win_loader = {
     .machine = GUEST_AARCH64,
+    .cpu = &win_engine.cpu,
     .protection = windows_image_data_protection,
     .vdso_trap = 0xd4000001u, // svc #0
     .vdso_protection = PAGE_READONLY,
@@ -738,11 +753,15 @@ int windows_run_worker(const WindowsWorkerOptions *options) {
     if (!options->argc) return reject("worker requires a guest program");
     linux_trace_set_mask(linux_trace_parse_env(options->trace));
     win_engine.stats = options->stats;
-    // The aarch64 translator shows the default baseline and does not hold the guest to it
-    // (refactor/05-engine.md): another baseline would be a promise it cannot keep.
-    if (options->cpu && guest_cpu_baseline_parse(GUEST_AARCH64, options->cpu) !=
-                            (int)guest_cpu_default_baseline(GUEST_AARCH64))
-        return reject("this worker shows only its default CPU baseline, armv8-crypto");
+    // The CPU the guest is shown: a named baseline is also its instruction set, which the
+    // translator holds it to (arch/aarch64/insn_isa.h).
+    int baseline = options->cpu ? guest_cpu_baseline_parse(GUEST_AARCH64, options->cpu)
+                                : (int)guest_cpu_default_baseline(GUEST_AARCH64);
+    if (baseline < 0) return reject("unknown CPU baseline");
+    const char *cpu_failure = guest_isa_choose(&aarch64_isa_translator, (GuestCpuBaseline)baseline, &win_engine.cpu,
+                                               &win_engine.isa, NULL);
+    if (cpu_failure) return reject(cpu_failure);
+    guest_cpu_features_text(&win_engine.cpu, win_engine.cpu_features, sizeof(win_engine.cpu_features));
     InitializeSRWLock(&win_engine.lock);
     // Held until the guest runs: opening the program can block, which drops it (win_arm64_hooks).
     AcquireSRWLockExclusive(&win_engine.lock);
@@ -756,6 +775,7 @@ int windows_run_worker(const WindowsWorkerOptions *options) {
         failure = windows_mounts_mount(&win_engine.mounts, &win_engine.kernel_files, &win_engine.files, GUEST_AARCH64,
                                        &win_engine.image.memory, win_vfs_pid, win_vfs_ppid, &win_arm64_hooks);
     if (failure) return reject(failure);
+    win_engine.mounts.vfs.proc.cpu_features = win_engine.cpu_features;
     if (windows_files_install_standard(&win_engine.files, &win_arm64_hooks))
         return reject("cannot duplicate worker standard streams");
     int error = windows_image_open_program(&win_loader, options, &win_engine.kernel_files, &win_engine.mounts.vfs,

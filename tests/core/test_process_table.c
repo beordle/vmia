@@ -341,6 +341,61 @@ static void check_exec(void) {
     free(records);
 }
 
+// What /proc/PID shows of other processes: the program each published, its threads, its state.
+static void check_programs(void) {
+    KernelProcessTable table;
+    KernelPidTable *records = new_table(&table, NULL);
+    kernel_ptable_add_process(&table, 0, 0, SIGCHLD_, 500, 500, NULL);
+    char *argv[] = {"/bin/sh", "-c", "sleep 1", NULL};
+    CHECK_EQ(kernel_ptable_set_program(&table, 1, "/bin/sh", "/bin/busybox", 3, argv), 0);
+    CHECK_EQ(kernel_ptable_set_program(&table, 99, "x", "/x", 0, NULL), -LINUX_ESRCH);
+    // A fork child runs its parent's program until it calls execve.
+    int32_t child = fork_of(&table, 1);
+    int32_t thread = kernel_ptable_add_thread(&table, child, 7), other = kernel_ptable_add_thread(&table, child, 8);
+    KernelPidView view;
+    CHECK_EQ(kernel_ptable_view(&table, child, &view), 0);
+    CHECK(!strcmp(view.task.comm, "sh") && !strcmp(view.program.exe, "/bin/busybox"));
+    CHECK_EQ(view.program.cmdline_length, 19u);
+    CHECK(!memcmp(view.program.cmdline, "/bin/sh\0-c\0sleep 1\0", 19));
+    CHECK_EQ(view.threads, 3);
+    CHECK_EQ(view.foreground, -1);
+    CHECK_EQ(view.process.parent, 1);
+    // A thread's view: its own record and name, its process's program.
+    CHECK_EQ(kernel_ptable_set_comm(&table, thread, "worker-with-a-long-name"), 0);
+    CHECK_EQ(kernel_ptable_view(&table, thread, &view), 0);
+    CHECK(view.task.id == thread && view.process.id == child && !strcmp(view.task.comm, "worker-with-a-l"));
+    int32_t ids[4];
+    CHECK_EQ(kernel_ptable_threads(&table, child, ids, 4), 3);
+    CHECK(ids[0] == child && ids[1] == thread && ids[2] == other);
+    CHECK_EQ(kernel_ptable_threads(&table, child, ids, 2), 2);
+    CHECK_EQ(kernel_ptable_threads(&table, thread, ids, 4), -LINUX_ESRCH);
+    // Arguments are kept as far as they fit, the last cut short and still ended.
+    char long_argument[400];
+    memset(long_argument, 'a', sizeof(long_argument) - 1);
+    long_argument[sizeof(long_argument) - 1] = 0;
+    char *long_argv[] = {"prog", long_argument, NULL};
+    char long_exe[KERNEL_PID_EXE + 10];
+    memset(long_exe, 'e', sizeof(long_exe) - 1);
+    long_exe[0] = '/';
+    long_exe[sizeof(long_exe) - 1] = 0;
+    CHECK_EQ(kernel_ptable_set_program(&table, child, "prog", long_exe, 2, long_argv), 0);
+    CHECK_EQ(kernel_ptable_view(&table, child, &view), 0);
+    CHECK_EQ(view.program.cmdline_length, (uint32_t)KERNEL_PID_CMDLINE);
+    CHECK(!memcmp(view.program.cmdline, "prog\0aaa", 8) && !view.program.cmdline[KERNEL_PID_CMDLINE - 1]);
+    CHECK_EQ(view.program.exe[0], 0); // too long to show
+    // A zombie keeps its record until it is waited for; then its slot is clean for the next one.
+    kernel_ptable_exit(&table, child, EXITED_3);
+    CHECK_EQ(kernel_ptable_view(&table, child, &view), 0);
+    CHECK_EQ(view.process.state, KERNEL_PID_ZOMBIE);
+    CHECK_EQ(view.threads, 1);
+    CHECK_EQ(kernel_ptable_view(&table, thread, &view), -LINUX_ESRCH);
+    KernelWaitResult got;
+    CHECK_EQ(kernel_ptable_wait_once(&table, 1, child, KERNEL_WEXITED, &got, NULL), child);
+    for (unsigned slot = 0; slot < KERNEL_PID_SLOTS; ++slot)
+        if (!records->records[slot].id) CHECK_EQ(records->programs[slot].cmdline_length, 0u);
+    free(records);
+}
+
 // The table is its bytes: a copy taken (a snapshot) and attached elsewhere answers the same.
 static void check_serialization(void) {
     KernelProcessTable table;
@@ -452,6 +507,7 @@ int main(void) {
     check_terminals();
     check_signal_targets();
     check_exec();
+    check_programs();
     check_serialization();
     check_dead_holder();
     check_shared_processes();

@@ -6,9 +6,9 @@
 
 // The section holds a Header and then NUL-terminated UTF-8 strings, in this order: the interpreter
 // path, the replacement path, the trace setting, the mount's guest path, the mount's host path,
-// the egress setting, the CPU baseline, the snapshot's remapped mounts, argv, and the environment.
-// A string that is absent (no trace, no mount, no egress setting, no CPU baseline, no remap) is
-// written empty, and the flags say which are present.
+// the egress setting, the CPU baseline, the broker's pipe, the snapshot's remapped mounts, argv,
+// and the environment. A string that is absent (no trace, no mount, no egress setting, no CPU
+// baseline, no broker, no remap) is written empty, and the flags say which are present.
 enum {
     OPTION_TRACE = 1,
     OPTION_STATS = 2,
@@ -17,15 +17,16 @@ enum {
     OPTION_EGRESS = 16,
     OPTION_CPU = 32,
     OPTION_ROOTFS_WRITABLE = 64,
-    OPTION_REMAP = 128,
+    OPTION_BROKER = 128,
+    OPTION_REMAP = 256,
 };
 enum {
-    HANDLE_PROGRAM, HANDLE_INTERPRETER, HANDLE_REPLACEMENT, HANDLE_ROOTFS, HANDLE_MOUNT, HANDLE_SNAPSHOT,
-    HANDLE_CONTROL, HANDLE_ROOTFS_UPPER, HANDLE_COUNT,
+    HANDLE_PROGRAM, HANDLE_INTERPRETER, HANDLE_REPLACEMENT, HANDLE_ROOTFS, HANDLE_MOUNT, HANDLE_INSTANCE,
+    HANDLE_SNAPSHOT, HANDLE_CONTROL, HANDLE_ROOTFS_UPPER, HANDLE_COUNT,
 };
-enum { FIXED_STRINGS = 8 };
+enum { FIXED_STRINGS = 9 };
 
-static const char MAGIC[8] = "VMIAWOP4";
+static const char MAGIC[8] = "VMIAWOP5";
 
 typedef struct {
     char magic[8];
@@ -78,6 +79,7 @@ static int each_string(const WindowsWorkerOptions *options, const char *mount_ho
         mount_host_path ? mount_host_path : "",
         options->egress ? options->egress : "",
         options->cpu ? options->cpu : "",
+        options->broker ? options->broker : "",
         options->remap ? options->remap : "",
     };
     for (size_t index = 0; index < FIXED_STRINGS; ++index)
@@ -129,6 +131,7 @@ HANDLE windows_worker_options_write(const WindowsWorkerOptions *options, DWORD *
                 handle_value(options->program), handle_value(options->interpreter),
                 handle_value(options->replacement), handle_value(options->rootfs),
                 options->mount.guest_path ? handle_value(options->mount.root) : 0,
+                handle_value(options->instance),
                 handle_value(options->snapshot), handle_value(options->control),
                 handle_value(options->rootfs_upper),
             },
@@ -137,7 +140,8 @@ HANDLE windows_worker_options_write(const WindowsWorkerOptions *options, DWORD *
                      (options->rootfs_writable ? OPTION_ROOTFS_WRITABLE : 0) |
                      (options->mount.guest_path ? OPTION_MOUNT : 0) |
                      (options->mount.guest_path && options->mount.read_only ? OPTION_MOUNT_READ_ONLY : 0) |
-                     (options->cpu ? OPTION_CPU : 0) | (options->remap ? OPTION_REMAP : 0),
+                     (options->cpu ? OPTION_CPU : 0) | (options->broker ? OPTION_BROKER : 0) |
+                     (options->remap ? OPTION_REMAP : 0),
             .argc = (uint32_t)options->argc,
             .envc = (uint32_t)options->envc,
         };
@@ -230,8 +234,10 @@ static DWORD read_view(const unsigned char *view, SIZE_T mapped, WindowsWorkerOp
         .egress = header.flags & OPTION_EGRESS ? fixed[5] : NULL,
         .stats = (header.flags & OPTION_STATS) != 0,
         .cpu = header.flags & OPTION_CPU ? fixed[6] : NULL,
+        .instance = handle_from(header.handles[HANDLE_INSTANCE]),
+        .broker = header.flags & OPTION_BROKER ? fixed[7] : NULL,
         .snapshot = handle_from(header.handles[HANDLE_SNAPSHOT]),
-        .remap = header.flags & OPTION_REMAP ? fixed[7] : NULL,
+        .remap = header.flags & OPTION_REMAP ? fixed[8] : NULL,
         .control = handle_from(header.handles[HANDLE_CONTROL]),
     };
     return ERROR_SUCCESS;

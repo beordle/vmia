@@ -9,6 +9,15 @@
 #if defined(__x86_64__) || defined(_M_X64)
 #include <cpuid.h>
 #define HOST_X86_64 1
+#elif defined(__aarch64__) || defined(_M_ARM64)
+#define HOST_AARCH64 1
+#if defined(__linux__)
+#include <sys/auxv.h>
+#elif defined(__APPLE__)
+#include <sys/sysctl.h>
+#elif defined(_WIN32)
+#include <windows.h>
+#endif
 #endif
 
 #define BIT(n) (UINT64_C(1) << (n))
@@ -47,12 +56,12 @@ static const uint64_t X86_V3_XSAVE = BIT(0);
 static const uint64_t X86_V4_LEAF7 = BIT(16) | BIT(17) | BIT(28) | BIT(30) | BIT(31); // avx512 f dq cd bw vl
 static const uint64_t X86_V4_XCR0 = 0xe0; // opmask, ZMM_Hi256, Hi16_ZMM
 
-// aarch64 AT_HWCAP bits.
-enum {
-    A64_FP = 0, A64_ASIMD = 1, A64_AES = 3, A64_PMULL = 4, A64_SHA1 = 5, A64_SHA2 = 6, A64_CRC32 = 7,
-    A64_ATOMICS = 8, A64_ASIMDRDM = 12, A64_SHA3 = 17, A64_SM3 = 18, A64_SM4 = 19, A64_ASIMDDP = 20,
-    A64_SHA512 = 21, A64_ASIMDFHM = 23,
-};
+// An aarch64 feature's bit in its word (the baselines below all live in AT_HWCAP). Every aarch64
+// model has HWCAP_CPUID: the translator emulates MRS of the ID registers, as Linux does.
+#define A64(feature) BIT((feature) % 64)
+#define A64_ARMV8 (A64(GUEST_A64_FP) | A64(GUEST_A64_ASIMD) | A64(GUEST_A64_CPUID))
+#define A64_CRYPTO                                                                                                    \
+    (A64(GUEST_A64_AES) | A64(GUEST_A64_PMULL) | A64(GUEST_A64_SHA1) | A64(GUEST_A64_SHA2) | A64(GUEST_A64_CRC32))
 
 typedef struct {
     GuestCpuBaseline baseline;
@@ -72,14 +81,17 @@ static const Baseline baselines[] = {
     {GUEST_CPU_X86_64_V4, GUEST_X86_64, "x86-64-v4",
      {X86_V1_LEAF1 | X86_V2_LEAF1 | X86_V3_LEAF1, X86_V3_LEAF7 | X86_V4_LEAF7, 0,
       X86_V1_EXT1 | X86_V2_EXT1 | X86_V3_EXT1, X86_V3_XCR0 | X86_V4_XCR0, X86_V3_XSAVE}},
-    {GUEST_CPU_ARMV8, GUEST_AARCH64, "armv8", {BIT(A64_FP) | BIT(A64_ASIMD)}},
-    {GUEST_CPU_ARMV8_CRYPTO, GUEST_AARCH64, "armv8-crypto",
-     {BIT(A64_FP) | BIT(A64_ASIMD) | BIT(A64_AES) | BIT(A64_PMULL) | BIT(A64_SHA1) | BIT(A64_SHA2) | BIT(A64_CRC32)}},
+    {GUEST_CPU_HOST, GUEST_AARCH64, "host", {0}},
+    {GUEST_CPU_ARMV8, GUEST_AARCH64, "armv8", {A64_ARMV8}},
+    {GUEST_CPU_ARMV8_CRYPTO, GUEST_AARCH64, "armv8-crypto", {A64_ARMV8 | A64_CRYPTO}},
+    // Code built for ARMv8.1 and later uses LSE atomics without asking; nothing else of v8.1 is
+    // that common. The translator emulates them on a v8.0 host (arch/aarch64/insn_isa.h).
+    {GUEST_CPU_ARMV8_CRYPTO_LSE, GUEST_AARCH64, "armv8-crypto-lse", {A64_ARMV8 | A64_CRYPTO | A64(GUEST_A64_ATOMICS)}},
 };
 
-static const Baseline *find_baseline(GuestCpuBaseline baseline) {
+static const Baseline *find_baseline(GuestMachine machine, GuestCpuBaseline baseline) {
     for (size_t i = 0; i < sizeof(baselines) / sizeof(baselines[0]); ++i)
-        if (baselines[i].baseline == baseline) return &baselines[i];
+        if (baselines[i].machine == machine && baselines[i].baseline == baseline) return &baselines[i];
     return NULL;
 }
 
@@ -158,6 +170,12 @@ static const Feature aarch64_features[] = {
     A2(0, "dcpodp"), A2(1, "sve2"), A2(2, "sveaes"), A2(3, "svepmull"), A2(4, "svebitperm"), A2(5, "svesha3"),
     A2(6, "svesm4"), A2(7, "flagm2"), A2(8, "frint"), A2(9, "svei8mm"), A2(10, "svef32mm"), A2(11, "svef64mm"),
     A2(12, "svebf16"), A2(13, "i8mm"), A2(14, "bf16"), A2(15, "dgh"), A2(16, "rng"), A2(17, "bti"), A2(18, "mte"),
+    A2(19, "ecv"), A2(20, "afp"), A2(21, "rpres"), A2(22, "mte3"), A2(23, "sme"), A2(24, "smei16i64"),
+    A2(25, "smef64f64"), A2(26, "smei8i32"), A2(27, "smef16f32"), A2(28, "smeb16f32"), A2(29, "smef32f32"),
+    A2(30, "smefa64"), A2(31, "wfxt"), A2(32, "ebf16"), A2(33, "sveebf16"), A2(34, "cssc"), A2(35, "rprfm"),
+    A2(36, "sve2p1"), A2(37, "sme2"), A2(38, "sme2p1"), A2(39, "smei16i32"), A2(40, "smebi32i32"),
+    A2(41, "smeb16b16"), A2(42, "smef16f16"), A2(43, "mops"), A2(44, "hbc"), A2(45, "sveb16b16"),
+    A2(46, "lrcpc3"), A2(47, "lse128"),
 };
 #undef A
 #undef A2
@@ -181,9 +199,10 @@ static const char *feature_name(GuestMachine machine, unsigned word, unsigned bi
 }
 
 GuestCpuBaseline guest_cpu_default_baseline(GuestMachine machine) {
-    // x86-64 guests see the host until a snapshot needs them to be portable: hiding AVX2 and the
-    // like costs every guest its fastest string functions, and CPUID then has to trap.
-    return machine == GUEST_AARCH64 ? GUEST_CPU_ARMV8_CRYPTO : GUEST_CPU_HOST;
+    // Guests see the host until a snapshot needs them to be portable: hiding AVX2, LSE atomics and
+    // the like costs every guest its fastest code (string functions, outline atomics).
+    (void)machine;
+    return GUEST_CPU_HOST;
 }
 
 int guest_cpu_baseline_parse(GuestMachine machine, const char *name) {
@@ -195,8 +214,9 @@ int guest_cpu_baseline_parse(GuestMachine machine, const char *name) {
 }
 
 const char *guest_cpu_baseline_name(GuestCpuBaseline baseline) {
-    const Baseline *b = find_baseline(baseline);
-    return b ? b->name : "unknown";
+    for (size_t i = 0; i < sizeof(baselines) / sizeof(baselines[0]); ++i)
+        if (baselines[i].baseline == baseline) return baselines[i].name;
+    return "unknown";
 }
 
 #if HOST_X86_64
@@ -204,6 +224,96 @@ static uint64_t host_xgetbv0(void) {
     uint32_t low, high;
     __asm__ volatile("xgetbv" : "=a"(low), "=d"(high) : "c"(0));
     return (uint64_t)high << 32 | low;
+}
+#endif
+
+#if HOST_AARCH64
+// The host's aarch64 features as AT_HWCAP and AT_HWCAP2 words, from what its system tells user code.
+static void host_aarch64_words(uint64_t words[GUEST_CPU_WORDS]) {
+#define SET(feature) (words[(feature) / 64] |= BIT((feature) % 64))
+#if defined(__linux__)
+    words[GUEST_CPU_AARCH64_HWCAP] = getauxval(AT_HWCAP);
+    words[GUEST_CPU_AARCH64_HWCAP2] = getauxval(AT_HWCAP2);
+#elif defined(__APPLE__)
+    // hw.optional.arm.FEAT_* (macOS 12 and later); a feature may name several sysctls.
+    static const struct {
+        const char *name;
+        GuestCpuFeature feature, also;
+    } sysctls[] = {
+        {"hw.optional.arm.FEAT_AES", GUEST_A64_AES, GUEST_CPU_FEATURE_NONE},
+        {"hw.optional.arm.FEAT_PMULL", GUEST_A64_PMULL, GUEST_CPU_FEATURE_NONE},
+        {"hw.optional.arm.FEAT_SHA1", GUEST_A64_SHA1, GUEST_CPU_FEATURE_NONE},
+        {"hw.optional.arm.FEAT_SHA256", GUEST_A64_SHA2, GUEST_CPU_FEATURE_NONE},
+        {"hw.optional.arm.FEAT_SHA512", GUEST_A64_SHA512, GUEST_CPU_FEATURE_NONE},
+        {"hw.optional.arm.FEAT_SHA3", GUEST_A64_SHA3, GUEST_CPU_FEATURE_NONE},
+        {"hw.optional.armv8_crc32", GUEST_A64_CRC32, GUEST_CPU_FEATURE_NONE},
+        {"hw.optional.arm.FEAT_LSE", GUEST_A64_ATOMICS, GUEST_CPU_FEATURE_NONE},
+        {"hw.optional.arm.FEAT_LSE2", GUEST_A64_USCAT, GUEST_CPU_FEATURE_NONE},
+        {"hw.optional.arm.FEAT_FP16", GUEST_A64_FPHP, GUEST_A64_ASIMDHP},
+        {"hw.optional.arm.FEAT_RDM", GUEST_A64_ASIMDRDM, GUEST_CPU_FEATURE_NONE},
+        {"hw.optional.arm.FEAT_JSCVT", GUEST_A64_JSCVT, GUEST_CPU_FEATURE_NONE},
+        {"hw.optional.arm.FEAT_FCMA", GUEST_A64_FCMA, GUEST_CPU_FEATURE_NONE},
+        {"hw.optional.arm.FEAT_LRCPC", GUEST_A64_LRCPC, GUEST_CPU_FEATURE_NONE},
+        {"hw.optional.arm.FEAT_LRCPC2", GUEST_A64_ILRCPC, GUEST_CPU_FEATURE_NONE},
+        {"hw.optional.arm.FEAT_DotProd", GUEST_A64_ASIMDDP, GUEST_CPU_FEATURE_NONE},
+        {"hw.optional.arm.FEAT_FHM", GUEST_A64_ASIMDFHM, GUEST_CPU_FEATURE_NONE},
+        {"hw.optional.arm.FEAT_DIT", GUEST_A64_DIT, GUEST_CPU_FEATURE_NONE},
+        {"hw.optional.arm.FEAT_FlagM", GUEST_A64_FLAGM, GUEST_CPU_FEATURE_NONE},
+        {"hw.optional.arm.FEAT_FlagM2", GUEST_A64_FLAGM2, GUEST_CPU_FEATURE_NONE},
+        {"hw.optional.arm.FEAT_SSBS", GUEST_A64_SSBS, GUEST_CPU_FEATURE_NONE},
+        {"hw.optional.arm.FEAT_SB", GUEST_A64_SB, GUEST_CPU_FEATURE_NONE},
+        {"hw.optional.arm.FEAT_PAuth", GUEST_A64_PACA, GUEST_A64_PACG},
+        {"hw.optional.arm.FEAT_DPB", GUEST_A64_DCPOP, GUEST_CPU_FEATURE_NONE},
+        {"hw.optional.arm.FEAT_DPB2", GUEST_A64_DCPODP, GUEST_CPU_FEATURE_NONE},
+        {"hw.optional.arm.FEAT_FRINTTS", GUEST_A64_FRINT, GUEST_CPU_FEATURE_NONE},
+        {"hw.optional.arm.FEAT_I8MM", GUEST_A64_I8MM, GUEST_CPU_FEATURE_NONE},
+        {"hw.optional.arm.FEAT_BF16", GUEST_A64_BF16, GUEST_CPU_FEATURE_NONE},
+        {"hw.optional.arm.FEAT_EBF16", GUEST_A64_EBF16, GUEST_CPU_FEATURE_NONE},
+        {"hw.optional.arm.FEAT_BTI", GUEST_A64_BTI, GUEST_CPU_FEATURE_NONE},
+        {"hw.optional.arm.FEAT_ECV", GUEST_A64_ECV, GUEST_CPU_FEATURE_NONE},
+        {"hw.optional.arm.FEAT_AFP", GUEST_A64_AFP, GUEST_CPU_FEATURE_NONE},
+        {"hw.optional.arm.FEAT_RPRES", GUEST_A64_RPRES, GUEST_CPU_FEATURE_NONE},
+        {"hw.optional.arm.FEAT_CSSC", GUEST_A64_CSSC, GUEST_CPU_FEATURE_NONE},
+        {"hw.optional.arm.FEAT_HBC", GUEST_A64_HBC, GUEST_CPU_FEATURE_NONE},
+        {"hw.optional.arm.FEAT_WFxT", GUEST_A64_WFXT, GUEST_CPU_FEATURE_NONE},
+        {"hw.optional.arm.FEAT_SME", GUEST_A64_SME, GUEST_CPU_FEATURE_NONE},
+        {"hw.optional.arm.FEAT_SME2", GUEST_A64_SME2, GUEST_CPU_FEATURE_NONE},
+    };
+    SET(GUEST_A64_FP);
+    SET(GUEST_A64_ASIMD);
+    for (size_t i = 0; i < sizeof(sysctls) / sizeof(sysctls[0]); ++i) {
+        int value = 0;
+        size_t size = sizeof(value);
+        if (sysctlbyname(sysctls[i].name, &value, &size, NULL, 0) || !value) continue;
+        SET(sysctls[i].feature);
+        if (sysctls[i].also != GUEST_CPU_FEATURE_NONE) SET(sysctls[i].also);
+    }
+#elif defined(_WIN32)
+    // Windows names few features (PF_ARM_*, by number for older SDKs); the rest stay hidden.
+    static const struct {
+        DWORD processor_feature;
+        GuestCpuFeature features[4];
+    } present[] = {
+        {30, {GUEST_A64_AES, GUEST_A64_PMULL, GUEST_A64_SHA1, GUEST_A64_SHA2}}, // V8_CRYPTO
+        {31, {GUEST_A64_CRC32, GUEST_CPU_FEATURE_NONE}},                       // V8_CRC32
+        {34, {GUEST_A64_ATOMICS, GUEST_CPU_FEATURE_NONE}},                     // V81_ATOMIC
+        {43, {GUEST_A64_ASIMDDP, GUEST_CPU_FEATURE_NONE}},                     // V82_DP
+        {44, {GUEST_A64_JSCVT, GUEST_CPU_FEATURE_NONE}},                       // V83_JSCVT
+        {45, {GUEST_A64_LRCPC, GUEST_CPU_FEATURE_NONE}},                       // V83_LRCPC
+    };
+    SET(GUEST_A64_FP);
+    SET(GUEST_A64_ASIMD);
+    for (size_t i = 0; i < sizeof(present) / sizeof(present[0]); ++i) {
+        if (!IsProcessorFeaturePresent(present[i].processor_feature)) continue;
+        for (size_t j = 0; j < 4 && present[i].features[j] != GUEST_CPU_FEATURE_NONE; ++j)
+            SET(present[i].features[j]);
+    }
+#else
+    SET(GUEST_A64_FP);
+    SET(GUEST_A64_ASIMD);
+#endif
+    SET(GUEST_A64_CPUID); // the engine's kernel emulates the ID registers on every host
+#undef SET
 }
 #endif
 
@@ -233,6 +343,11 @@ int guest_cpu_host(GuestMachine machine, GuestCpuModel *out) {
         __cpuid(0x80000001u, a, b, c, d);
         out->words[GUEST_CPU_X86_EXT1] = d | (uint64_t)c << 32;
     }
+    return 0;
+#elif HOST_AARCH64
+    if (machine != GUEST_AARCH64) return -1;
+    *out = (GuestCpuModel){.format = GUEST_CPU_MODEL_FORMAT, .machine = GUEST_AARCH64, .baseline = GUEST_CPU_HOST};
+    host_aarch64_words(out->words);
     return 0;
 #else
     (void)machine, (void)out;
@@ -268,8 +383,8 @@ static int shortfall(GuestMachine machine, const uint64_t want[GUEST_CPU_WORDS],
 
 const char *guest_cpu_model_init(GuestCpuModel *model, GuestMachine machine, GuestCpuBaseline baseline,
                                  const GuestCpuModel *host, const uint64_t emulated[GUEST_CPU_WORDS]) {
-    const Baseline *b = find_baseline(baseline);
-    if (!b || b->machine != machine) return "the CPU baseline is not one for the guest's architecture";
+    const Baseline *b = find_baseline(machine, baseline);
+    if (!b) return "the CPU baseline is not one for the guest's architecture";
     if (host && host->machine != machine) return "the host CPU model is for another architecture";
     *model = (GuestCpuModel){.format = GUEST_CPU_MODEL_FORMAT, .machine = (uint16_t)machine,
                              .baseline = (uint16_t)baseline};
@@ -394,25 +509,74 @@ int guest_cpu_x86_xgetbv(const GuestCpuModel *model, uint32_t index, uint64_t ho
     return 0;
 }
 
-int guest_cpu_aarch64_id_register(const GuestCpuModel *model, uint32_t mrs, uint64_t *value) {
-    if ((mrs & 0xfffff81fu) != 0xd5380000u) return -1; // MRS Xt, S3_0_C0_C0..7_*
-    uint64_t hwcap = model ? model->words[GUEST_CPU_AARCH64_HWCAP]
-                           : find_baseline(guest_cpu_default_baseline(GUEST_AARCH64))->words[GUEST_CPU_AARCH64_HWCAP];
-#define HAS(bit) ((hwcap >> (bit)) & 1)
-    switch (mrs) {
-    case 0xd5380000u: *value = UINT64_C(0x410fd034); break; // MIDR_EL1: a Cortex-A53
-    case 0xd5380400u: // ID_AA64PFR0_EL1: FP and AdvSIMD are 0 when present, 0xf when not
-        *value = (HAS(A64_FP) ? 0 : UINT64_C(0xf) << 16) | (HAS(A64_ASIMD) ? 0 : UINT64_C(0xf) << 20);
-        break;
-    case 0xd5380600u: // ID_AA64ISAR0_EL1
-        *value = (uint64_t)(HAS(A64_PMULL) ? 2 : HAS(A64_AES)) << 4 | (uint64_t)HAS(A64_SHA1) << 8 |
-                 (uint64_t)(HAS(A64_SHA512) ? 2 : HAS(A64_SHA2)) << 12 | (uint64_t)HAS(A64_CRC32) << 16 |
-                 (uint64_t)(HAS(A64_ATOMICS) ? 2 : 0) << 20 | (uint64_t)HAS(A64_ASIMDRDM) << 28 |
-                 (uint64_t)HAS(A64_SHA3) << 32 | (uint64_t)HAS(A64_SM3) << 36 | (uint64_t)HAS(A64_SM4) << 40 |
-                 (uint64_t)HAS(A64_ASIMDDP) << 44 | (uint64_t)HAS(A64_ASIMDFHM) << 48;
-        break;
-    default: *value = 0; break; // the other ID registers: nothing beyond the base architecture
-    }
-#undef HAS
+// An ID register field: `value` at `shift` when the model has `feature`.
+static uint64_t id_field(const uint64_t *words, GuestCpuFeature feature, unsigned shift, uint64_t value) {
+    return guest_cpu_words_have(words, feature) ? value << shift : 0;
+}
+
+// The highest level of a field whose levels are features: levels[i] is the feature of value i + 1.
+static uint64_t id_level(const uint64_t *words, unsigned shift, const GuestCpuFeature *levels, size_t count) {
+    for (size_t i = count; i > 0; --i)
+        if (guest_cpu_words_have(words, levels[i - 1])) return (uint64_t)i << shift;
     return 0;
 }
+#define LEVEL(shift, ...)                                                                                              \
+    id_level(w, shift, (const GuestCpuFeature[]){__VA_ARGS__},                                                     \
+             sizeof((const GuestCpuFeature[]){__VA_ARGS__}) / sizeof(GuestCpuFeature))
+#define FIELD(feature, shift, value) id_field(w, feature, shift, value)
+
+int guest_cpu_aarch64_id_register(const GuestCpuModel *model, uint32_t mrs, uint64_t *value) {
+    if ((mrs & 0xfffff81fu) != 0xd5380000u) return -1; // MRS Xt, S3_0_C0_C0..7_*
+    const uint64_t *w = model ? model->words : find_baseline(GUEST_AARCH64, GUEST_CPU_ARMV8)->words;
+    enum { UNUSED = GUEST_CPU_FEATURE_UNRECORDED }; // a level no model reaches
+    switch ((mrs >> 5) & 0x3f) { // CRm:op2
+    case 000: *value = UINT64_C(0x410fd034); break; // MIDR_EL1: a Cortex-A53
+    case 005: *value = UINT64_C(0x80000000); break; // MPIDR_EL1: Linux's safe value
+    case 040: // ID_AA64PFR0_EL1: EL0 and EL1 (hidden, at their safe value), FP and AdvSIMD (0: present,
+              // 1: with half precision, 0xf: absent), SVE, DIT
+        *value = 0x11 |
+                 (guest_cpu_words_have(w, GUEST_A64_FP) ? FIELD(GUEST_A64_FPHP, 16, 1) : UINT64_C(0xf) << 16) |
+                 (guest_cpu_words_have(w, GUEST_A64_ASIMD) ? FIELD(GUEST_A64_ASIMDHP, 20, 1) : UINT64_C(0xf) << 20) |
+                 FIELD(GUEST_A64_SVE, 32, 1) | FIELD(GUEST_A64_DIT, 48, 1);
+        break;
+    case 041: // ID_AA64PFR1_EL1: BT, SSBS, MTE, SME
+        *value = FIELD(GUEST_A64_BTI, 0, 1) | FIELD(GUEST_A64_SSBS, 4, 2) | LEVEL(8, UNUSED, GUEST_A64_MTE, GUEST_A64_MTE3) |
+                 LEVEL(24, GUEST_A64_SME, GUEST_A64_SME2);
+        break;
+    case 044: // ID_AA64ZFR0_EL1
+        *value = LEVEL(0, GUEST_A64_SVE2, GUEST_A64_SVE2P1) | LEVEL(4, GUEST_A64_SVEAES, GUEST_A64_SVEPMULL) |
+                 FIELD(GUEST_A64_SVEBITPERM, 16, 1) | LEVEL(20, GUEST_A64_SVEBF16, GUEST_A64_SVE_EBF16) |
+                 FIELD(GUEST_A64_SVE_B16B16, 24, 1) | FIELD(GUEST_A64_SVESHA3, 32, 1) |
+                 FIELD(GUEST_A64_SVESM4, 40, 1) | FIELD(GUEST_A64_SVEI8MM, 44, 1) |
+                 FIELD(GUEST_A64_SVEF32MM, 52, 1) | FIELD(GUEST_A64_SVEF64MM, 56, 1);
+        break;
+    case 050: *value = 0x6; break; // ID_AA64DFR0_EL1: DebugVer (hidden, at its safe value)
+    case 060: // ID_AA64ISAR0_EL1
+        *value = LEVEL(4, GUEST_A64_AES, GUEST_A64_PMULL) | FIELD(GUEST_A64_SHA1, 8, 1) |
+                 LEVEL(12, GUEST_A64_SHA2, GUEST_A64_SHA512) | FIELD(GUEST_A64_CRC32, 16, 1) |
+                 LEVEL(20, UNUSED, GUEST_A64_ATOMICS, GUEST_A64_LSE128) | FIELD(GUEST_A64_ASIMDRDM, 28, 1) |
+                 FIELD(GUEST_A64_SHA3, 32, 1) | FIELD(GUEST_A64_SM3, 36, 1) | FIELD(GUEST_A64_SM4, 40, 1) |
+                 FIELD(GUEST_A64_ASIMDDP, 44, 1) | FIELD(GUEST_A64_ASIMDFHM, 48, 1) |
+                 LEVEL(52, GUEST_A64_FLAGM, GUEST_A64_FLAGM2) | FIELD(GUEST_A64_RNG, 60, 1);
+        break;
+    case 061: // ID_AA64ISAR1_EL1
+        *value = LEVEL(0, GUEST_A64_DCPOP, GUEST_A64_DCPODP) | FIELD(GUEST_A64_PACA, 8, 1) |
+                 FIELD(GUEST_A64_JSCVT, 12, 1) | FIELD(GUEST_A64_FCMA, 16, 1) |
+                 LEVEL(20, GUEST_A64_LRCPC, GUEST_A64_ILRCPC, GUEST_A64_LRCPC3) | FIELD(GUEST_A64_PACG, 28, 1) |
+                 FIELD(GUEST_A64_FRINT, 32, 1) | FIELD(GUEST_A64_SB, 36, 1) |
+                 LEVEL(44, GUEST_A64_BF16, GUEST_A64_EBF16) | FIELD(GUEST_A64_DGH, 48, 1) |
+                 FIELD(GUEST_A64_I8MM, 52, 1);
+        break;
+    case 062: // ID_AA64ISAR2_EL1
+        *value = FIELD(GUEST_A64_WFXT, 0, 2) | FIELD(GUEST_A64_RPRES, 4, 1) | FIELD(GUEST_A64_MOPS, 16, 1) |
+                 FIELD(GUEST_A64_HBC, 20, 1) | FIELD(GUEST_A64_RPRFM, 48, 1) | FIELD(GUEST_A64_CSSC, 52, 1);
+        break;
+    case 070: *value = FIELD(GUEST_A64_ECV, 60, 1); break; // ID_AA64MMFR0_EL1
+    case 071: *value = FIELD(GUEST_A64_AFP, 44, 1); break; // ID_AA64MMFR1_EL1
+    case 072: *value = FIELD(GUEST_A64_USCAT, 32, 1); break; // ID_AA64MMFR2_EL1: AT
+    default: *value = 0; break; // REVIDR_EL1, the AArch32 and reserved ID registers
+    }
+    return 0;
+}
+#undef LEVEL
+#undef FIELD

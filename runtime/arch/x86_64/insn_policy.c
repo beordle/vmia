@@ -69,36 +69,19 @@ const char *x86_insn_policy_parse(const char *text, X86InsnPolicy *policy) {
     return NULL;
 }
 
-void x86_insn_policy_set_cpu(X86InsnPolicy *policy, const GuestCpuModel *cpu, const GuestCpuModel *host) {
+void x86_insn_policy_set_cpu(X86InsnPolicy *policy, const GuestCpuModel *cpu, const GuestIsaPolicy *isa) {
     policy->cpu = *cpu;
-    x86_isa_policy_init(&policy->isa, cpu, host);
+    policy->isa = *isa;
     if (cpu->baseline == GUEST_CPU_HOST) return;
     if (policy->actions[X86_INSN_CPUID] == X86_INSN_RUN) policy->actions[X86_INSN_CPUID] = X86_INSN_EMULATE;
     if (policy->actions[X86_INSN_XGETBV] == X86_INSN_RUN) policy->actions[X86_INSN_XGETBV] = X86_INSN_EMULATE;
 }
 
-const char *x86_insn_host_cpu(GuestCpuModel *host, uint64_t emulated[GUEST_CPU_WORDS]) {
-    if (guest_cpu_host(GUEST_X86_64, host)) return "cannot read the host CPU's features";
-    x86_isa_emulated(emulated);
-    return NULL;
-}
-
 const char *x86_insn_policy_choose_cpu(X86InsnPolicy *policy, GuestCpuBaseline baseline, GuestCpuModel *cpu) {
-    GuestCpuModel host;
-    uint64_t emulated[GUEST_CPU_WORDS];
-    const char *message = x86_insn_host_cpu(&host, emulated);
-    if (!message) message = guest_cpu_model_init(cpu, GUEST_X86_64, baseline, &host, emulated);
-    if (!message) x86_insn_policy_set_cpu(policy, cpu, &host);
+    GuestIsaPolicy isa;
+    const char *message = guest_isa_choose(&x86_isa_translator, baseline, cpu, &isa, NULL);
+    if (!message) x86_insn_policy_set_cpu(policy, cpu, &isa);
     return message;
-}
-
-const char *x86_insn_policy_restore_cpu(X86InsnPolicy *policy, const GuestCpuModel *cpu, int enforced) {
-    GuestCpuModel host;
-    if (guest_cpu_host(GUEST_X86_64, &host)) return "cannot read the host CPU's features";
-    x86_insn_policy_set_cpu(policy, cpu, &host);
-    if (policy->isa.enforced == (enforced != 0)) return NULL;
-    return enforced ? "the snapshot's instruction set is enforced, and would not be here"
-                    : "the snapshot's instruction set is not enforced, and would be here";
 }
 
 int x86_insn_policy_is_default(const X86InsnPolicy *policy) {

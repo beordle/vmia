@@ -23,6 +23,7 @@ enum {
 
 _Static_assert((KERNEL_PID_SLOTS & SLOT_MASK) == 0, "KERNEL_PID_SLOTS is a power of two");
 _Static_assert(sizeof(KernelPidRecord) == 96, "the record layout is part of the snapshot format");
+_Static_assert(sizeof(KernelPidProgram) == 8 + KERNEL_PID_EXE + KERNEL_PID_CMDLINE, "so is the program's");
 
 typedef struct {
     KernelPidNotice notices[NOTICES];
@@ -128,7 +129,14 @@ static int32_t allocate(KernelPidTable *records) {
     return -LINUX_EAGAIN;
 }
 
-static void release(KernelPidRecord *record) { memset(record, 0, sizeof(*record)); }
+static KernelPidProgram *program_of(KernelPidTable *records, const KernelPidRecord *record) {
+    return &records->programs[record - records->records];
+}
+
+static void release(KernelPidTable *records, KernelPidRecord *record) {
+    memset(program_of(records, record), 0, sizeof(KernelPidProgram));
+    memset(record, 0, sizeof(*record));
+}
 
 static void copy_comm(char out[KERNEL_PID_COMM], const char *name) {
     memset(out, 0, KERNEL_PID_COMM);
@@ -227,6 +235,7 @@ int32_t kernel_ptable_add_process(KernelProcessTable *table, int32_t pid, int32_
             record->terminal = parent->terminal;
             record->uid = parent->uid;
             memcpy(record->comm, parent->comm, sizeof(record->comm));
+            *program_of(records, record) = *program_of(records, parent);
         }
         if (comm) copy_comm(record->comm, comm);
     }
@@ -245,6 +254,7 @@ int32_t kernel_ptable_add_thread(KernelProcessTable *table, int32_t tgid, int64_
         *record = (KernelPidRecord){.id = tid, .tgid = tgid, .state = KERNEL_PID_RUNNING, .kind = KERNEL_PID_THREAD,
                                     .host = process->host, .host_thread = host_thread, .uid = process->uid,
                                     .start_ns = (uint64_t)kernel_clock_monotonic_ns()};
+    if (record) memcpy(record->comm, process->comm, sizeof(record->comm));
     unlock(table);
     return tid;
 }
@@ -277,14 +287,14 @@ int kernel_ptable_set_host(KernelProcessTable *table, int32_t id, int64_t host, 
 void kernel_ptable_discard(KernelProcessTable *table, int32_t pid) {
     lock(table);
     KernelPidRecord *record = find_process(table->records, pid);
-    if (record) release(record);
+    if (record) release(table->records, record);
     unlock(table);
 }
 
 void kernel_ptable_remove_thread(KernelProcessTable *table, int32_t tid) {
     lock(table);
     KernelPidRecord *record = find(table->records, tid);
-    if (record && record->kind == KERNEL_PID_THREAD) release(record);
+    if (record && record->kind == KERNEL_PID_THREAD) release(table->records, record);
     unlock(table);
 }
 
@@ -293,8 +303,43 @@ static void remove_threads(KernelPidTable *records, int32_t pid) {
     for (unsigned index = 0; index < KERNEL_PID_SLOTS; ++index) {
         KernelPidRecord *record = &records->records[index];
         if (record->state != KERNEL_PID_FREE && record->kind == KERNEL_PID_THREAD && record->tgid == pid)
-            release(record);
+            release(records, record);
     }
+}
+
+int kernel_ptable_set_program(KernelProcessTable *table, int32_t pid, const char *comm, const char *exe,
+                              size_t argc, char *const argv[]) {
+    KernelPidProgram program = {0};
+    size_t length = exe ? strlen(exe) : 0;
+    if (length < sizeof(program.exe)) memcpy(program.exe, exe, length);
+    for (size_t index = 0; index < argc && argv && argv[index]; ++index) {
+        size_t room = sizeof(program.cmdline) - program.cmdline_length;
+        size_t size = strlen(argv[index]) + 1;
+        if (!room) break;
+        if (size > room) size = room; // cut, and still ended by a NUL (zeroed above)
+        memcpy(program.cmdline + program.cmdline_length, argv[index], size);
+        program.cmdline[program.cmdline_length + size - 1] = 0;
+        program.cmdline_length += (uint32_t)size;
+    }
+    lock(table);
+    KernelPidRecord *process = live_process(table->records, pid);
+    if (process) {
+        *program_of(table->records, process) = program;
+        if (comm) copy_comm(process->comm, comm);
+    }
+    unlock(table);
+    return process ? 0 : -LINUX_ESRCH;
+}
+
+int kernel_ptable_set_comm(KernelProcessTable *table, int32_t id, const char *name) {
+    lock(table);
+    KernelPidRecord *record = find(table->records, id);
+    if (record) {
+        memset(record->comm, 0, sizeof(record->comm));
+        strncpy(record->comm, name, sizeof(record->comm) - 1);
+    }
+    unlock(table);
+    return record ? 0 : -LINUX_ESRCH;
 }
 
 int32_t kernel_ptable_exec(KernelProcessTable *table, int32_t pid, int32_t tid, const char *comm) {
@@ -394,7 +439,7 @@ static void end_process(KernelPidTable *records, KernelPidRecord *process, int32
         child->parent = reaper;
         if (child->state != KERNEL_PID_ZOMBIE) continue;
         // A zombie the new parent hears of, or that nobody will wait for.
-        if (reaped_at_once(records, reaper)) release(child);
+        if (reaped_at_once(records, reaper)) release(records, child);
         else {
             int value, code = status_code(child->status, &value);
             notice_parent(records, notices, reaper, child, code, value);
@@ -402,7 +447,7 @@ static void end_process(KernelPidTable *records, KernelPidRecord *process, int32
     }
     int value, code = status_code(status, &value);
     notice_parent(records, notices, process->parent, process, code, value);
-    if (reaped_at_once(records, process->parent)) release(process);
+    if (reaped_at_once(records, process->parent)) release(records, process);
 }
 
 void kernel_ptable_exit(KernelProcessTable *table, int32_t pid, int32_t status) {
@@ -497,6 +542,44 @@ int kernel_ptable_list(KernelProcessTable *table, int32_t after, int threads, in
     }
     unlock(table);
     return count;
+}
+
+int kernel_ptable_threads(KernelProcessTable *table, int32_t pid, int32_t *ids, int max) {
+    int count = 0;
+    lock(table);
+    KernelPidTable *records = table->records;
+    KernelPidRecord *process = find_process(records, pid);
+    if (process && max > 0) ids[count++] = pid;
+    for (unsigned index = 0; process && index < KERNEL_PID_SLOTS && count < max; ++index) {
+        const KernelPidRecord *record = &records->records[index];
+        if (record->state == KERNEL_PID_FREE || record->kind != KERNEL_PID_THREAD || record->tgid != pid) continue;
+        // In order of tid, after the first.
+        int at = count++;
+        while (at > 1 && ids[at - 1] > record->id) ids[at] = ids[at - 1], --at;
+        ids[at] = record->id;
+    }
+    unlock(table);
+    return process ? count : -LINUX_ESRCH;
+}
+
+int kernel_ptable_view(KernelProcessTable *table, int32_t id, KernelPidView *out) {
+    KernelPidTable *records = table->records;
+    lock(table);
+    KernelPidRecord *task = find(records, id);
+    KernelPidRecord *process = task ? find_process(records, task->tgid) : NULL;
+    if (process) {
+        *out = (KernelPidView){.task = *task, .process = *process, .program = *program_of(records, process),
+                               .threads = 1, .foreground = -1};
+        for (unsigned index = 0; index < KERNEL_PID_SLOTS; ++index) {
+            const KernelPidRecord *record = &records->records[index];
+            if (record->state != KERNEL_PID_FREE && record->kind == KERNEL_PID_THREAD && record->tgid == process->id)
+                ++out->threads;
+        }
+        const KernelPidTerminal *terminal = bound_terminal(records, process->terminal);
+        if (terminal) out->foreground = terminal->foreground;
+    }
+    unlock(table);
+    return process ? 0 : -LINUX_ESRCH;
 }
 
 int32_t kernel_ptable_pid_of_host(const KernelProcessTable *table, int64_t host) {
@@ -594,7 +677,7 @@ static int32_t look(KernelProcessTable *table, int32_t caller_id, int32_t pid, i
         result = 0;
         if (child->state == KERNEL_PID_ZOMBIE && (options & KERNEL_WEXITED)) {
             report(child, child->status, out);
-            if (!keep) release(child);
+            if (!keep) release(records, child);
         } else if (child->state == KERNEL_PID_STOPPED && (child->flags & KERNEL_PID_REPORT_STOP) &&
                    (options & KERNEL_WUNTRACED)) {
             report(child, child->status, out);
