@@ -1,5 +1,6 @@
 #include "sysvipc.h"
 #include "errno_map.h"
+#include "sys_process.h"
 
 #include <errno.h>
 #include <sched.h>
@@ -40,6 +41,14 @@ enum {
     LINUX_SEM_SETVAL   = 16,
     LINUX_SEM_SETALL   = 17,
 };
+
+// The caller's pid as the guest knows it, for msg_lspid, sempid and shm_cpid: the process table's
+// where there is one (the arena is shared by processes of the instance), the host's otherwise.
+static int32_t caller_pid(void) {
+    int32_t pid = kernel_current_pid();
+    return pid ? pid : (int32_t)getpid();
+}
+
 
 // Exact Linux 64-bit AArch64 / generic ABI layouts (verified against Alpine 3.21 musl).
 typedef struct {
@@ -285,7 +294,7 @@ static int64_t do_msgsnd(const KernelSysvIpcHost *host, int id, uint64_t msgp, s
             if (msgsz) memcpy(it->data, buf, msgsz);
             q->ds.msg_cbytes += msgsz;
             q->ds.msg_qnum = q->count;
-            q->ds.msg_lspid = (int32_t)getpid();
+            q->ds.msg_lspid = caller_pid();
             q->ds.msg_stime = (int64_t)time(NULL);
             arena_unlock();
             return 0;
@@ -333,7 +342,7 @@ static int64_t do_msgrcv(const KernelSysvIpcHost *host, int id, uint64_t msgp, s
             --q->count;
             q->ds.msg_cbytes = q->ds.msg_cbytes >= item.size ? q->ds.msg_cbytes - item.size : 0;
             q->ds.msg_qnum = q->count;
-            q->ds.msg_lrpid = (int32_t)getpid();
+            q->ds.msg_lrpid = caller_pid();
             q->ds.msg_rtime = (int64_t)time(NULL);
             arena_unlock();
             if (guest_copy_out(host->memory, msgp, &item.mtype, sizeof(item.mtype))) return -LINUX_EFAULT;
@@ -428,7 +437,7 @@ static int64_t do_semctl(const GuestMemory *m, int id, int semnum, int cmd, uint
         if (semnum < 0 || (uint64_t)semnum >= s->ds.sem_nsems) ret = -LINUX_EINVAL;
         else {
             s->val[semnum] = (int32_t)arg;
-            s->pid[semnum] = (int32_t)getpid();
+            s->pid[semnum] = caller_pid();
             s->ds.sem_ctime = (int64_t)time(NULL);
         }
         break;
@@ -512,7 +521,7 @@ static int64_t do_semop(const KernelSysvIpcHost *host, int id, uint64_t sops_add
         if (bad_num) { arena_unlock(); return -LINUX_EFBIG; }
         if (ok) {
             memcpy(s->val, trial, sizeof(trial));
-            int32_t mypid = (int32_t)getpid();
+            int32_t mypid = caller_pid();
             for (size_t i = 0; i < nsops; ++i) s->pid[sops[i].sem_num] = mypid;
             s->ds.sem_otime = (int64_t)time(NULL);
             arena_unlock();
@@ -563,7 +572,7 @@ static int64_t do_shmget(int32_t key, size_t size, int32_t shmflg) {
     init_perm(&sh->ds.shm_perm, key, (uint32_t)shmflg, (uint16_t)sh->id);
     sh->ds.shm_segsz = size;
     sh->ds.shm_ctime = (int64_t)time(NULL);
-    sh->ds.shm_cpid = (int32_t)getpid();
+    sh->ds.shm_cpid = caller_pid();
     // Zero-initialize backing slice for the fresh segment.
     off_t off = (off_t)(g_shm_base_off + (size_t)slot * SYSV_SHM_SLOT_SIZE);
     static const unsigned char zeros[65536];
@@ -654,7 +663,7 @@ static int64_t do_shmat(const KernelSysvIpcHost *host, int id, uint64_t shmaddr,
         }
     }
     ++sh->ds.shm_nattch;
-    sh->ds.shm_lpid = (int32_t)getpid();
+    sh->ds.shm_lpid = caller_pid();
     sh->ds.shm_atime = (int64_t)time(NULL);
     arena_unlock();
     return (int64_t)(uintptr_t)ptr;
@@ -674,7 +683,7 @@ static int64_t do_shmdt(const KernelSysvIpcHost *host, uint64_t addr) {
     if (slot >= 0 && slot < SYSV_MAX_SHM && g_arena->shm[slot].in_use) {
         SysvShmSlot *sh = &g_arena->shm[slot];
         if (sh->ds.shm_nattch > 0) --sh->ds.shm_nattch;
-        sh->ds.shm_lpid = (int32_t)getpid();
+        sh->ds.shm_lpid = caller_pid();
         sh->ds.shm_dtime = (int64_t)time(NULL);
         if (sh->removed && sh->ds.shm_nattch == 0) memset(sh, 0, sizeof(*sh));
     }

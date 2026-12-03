@@ -902,6 +902,25 @@ static int64_t sys_ioctl(KernelFiles *files, const GuestMemory *memory, const ui
             return -LINUX_ENOTTY;
         return kernel_net_ioctl(memory, request, args[2]);
     }
+    // Job control on the process table's terminals (core/sys_process.h, "Terminals"), in guest
+    // ids; other terminals answer these themselves.
+    switch (request) {
+    case KERNEL_TIOCSPGRP: case KERNEL_TIOCGPGRP: case KERNEL_TIOCSCTTY: case KERNEL_TIOCNOTTY: case KERNEL_TIOCGSID: {
+        int32_t value = 0;
+        if (request == KERNEL_TIOCSPGRP && get(memory, args[2], &value, sizeof(value))) return -LINUX_EFAULT;
+        int64_t result = kernel_terminal_ioctl(kernel_current, resource, request, &value);
+        if (result == -LINUX_ENOSYS) break;
+        if (!result && (request == KERNEL_TIOCGPGRP || request == KERNEL_TIOCGSID) &&
+            put(memory, args[2], &value, sizeof(value)))
+            return -LINUX_EFAULT;
+        return result;
+    }
+    case KERNEL_TCSETS: case KERNEL_TCSETSW: case KERNEL_TCSETSF: {
+        int error = kernel_terminal_access(kernel_current, resource, KERNEL_TERMINAL_CHANGE);
+        if (error) return error;
+        break;
+    }
+    }
     for (size_t i = 0; i < sizeof(requests) / sizeof(requests[0]); ++i) {
         if (requests[i].request != request) continue;
         if (!resource->ops || !resource->ops->ioctl) return -LINUX_ENOTTY;
@@ -1074,6 +1093,9 @@ static int64_t stream_transfer(const void *context, GuestFdResource resource, vo
 
 int64_t kernel_files_transfer(KernelFiles *files, const GuestMemory *memory, GuestFdResource resource,
                               const GuestIOVec *vectors, size_t count, int writing) {
+    // A background group's read or write on its terminal (core/sys_process.h, "Terminals").
+    int error = kernel_terminal_access(kernel_current, &resource, writing ? KERNEL_TERMINAL_WRITE : KERNEL_TERMINAL_READ);
+    if (error) return error;
     return writing ? guest_stream_writev(memory, resource, vectors, count, stream_transfer, files)
                    : guest_stream_readv(memory, resource, vectors, count, stream_transfer, files);
 }

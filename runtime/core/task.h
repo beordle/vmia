@@ -34,6 +34,11 @@ typedef struct KernelProcess {
     // The address space as the kernel sees it. The host owns the mappings behind it and changes
     // both together (HostMem; linux/memory.h, windows/memory.c, macOS's execution memory).
     GuestMemory *memory;
+    // Where the waiters of its futex words sleep for the futexes whose words hold tids, PI
+    // futexes and robust lists, which core/ keeps in the process table's tids (core/sys_process.h,
+    // core/futex.h): the process's own futex table, or the host's futexes (Linux). NULL, or no
+    // process table, leaves them to the worker's operations.
+    struct KernelFutexWords *futex_words;
     // Signals (core/sys_signal.h): the dispositions, by signal number minus one; the signals sent
     // to the process rather than one of its threads; and a counter of signals posted, which
     // threads waiting for one watch (HostThread.wait_signal).

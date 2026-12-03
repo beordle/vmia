@@ -46,7 +46,9 @@ void darwin_futex_interrupt_tid(uint32_t tid) {
 
 void darwin_futex_exit_robust_list(const GuestMemory *memory, uint64_t head_addr, uint32_t tid) {
     ensure_initialized();
-    kernel_futex_exit_robust_list(&darwin_futex_table, memory, head_addr, tid);
+    KernelFutexWords words;
+    kernel_futex_table_words(&words, &darwin_futex_table, NULL, 0);
+    kernel_futex_exit_robust_list(&words, memory, head_addr, tid);
 }
 
 int64_t darwin_futex_tid(const GuestMemory *memory, pthread_mutex_t *lock, const uint64_t args[6], uint32_t tid) {

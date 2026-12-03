@@ -27,7 +27,8 @@ void windows_snapshot_free(WindowsSnapshot *snapshot);
 int windows_snapshot_add(WindowsSnapshot *snapshot, uint32_t tag, const void *data, size_t size);
 
 // The guest's memory: its host reservations, its regions and their stack, and what the readable
-// ones hold.
+// private ones hold. Shared regions are views of sections the child inherits and maps again
+// (windows_allocations_list).
 int windows_snapshot_add_memory(WindowsSnapshot *snapshot, const GuestMemory *memory);
 
 // A handle the child inherits, at the same value: it must be inheritable. The caller keeps it.
