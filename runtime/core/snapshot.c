@@ -1,6 +1,7 @@
 // Snapshots of a guest process, and restoring one (core/snapshot.h, refactor/11-snapshot.md).
 
 #include "snapshot.h"
+#include "dcache.h"
 #include "net/unix_socket.h"
 #include "../abi/guest_abi.h"
 #include "clock.h"
@@ -1574,6 +1575,9 @@ static uint32_t section_version(uint32_t type) {
 
 int kernel_snapshot_restore(KernelSnapshotRestore *restore, const void *data, size_t size) {
     restore->message[0] = 0;
+    // The directory entry cache is host state no snapshot holds: the restored process starts
+    // without one, whatever this worker looked up before (core/dcache.h).
+    kernel_dcache_flush(NULL);
     if (!restore->process->abi || !restore->process->abi->context_decode || !restore->thread)
         return FAIL(restore, -LINUX_ENOTSUP, "this worker cannot restore a guest's registers");
     SnapshotReader stream;

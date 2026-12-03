@@ -50,6 +50,12 @@ typedef struct {
     // host call must not follow `name` when `nofollow` is set.
     const char *name;
     int nofollow;
+    // Set by a walk that left a link in the last component unfollowed (walk_path's `lazy`): the
+    // call tries `name` without following, and walks again with `follow` when it was a link.
+    int unresolved;
+    // fds[1] is the directory of the last component, which openat2 reached in one call
+    // (walk_beneath): the directories between are not on the stack.
+    int beneath;
     KernelWalk steps; // the components and the links followed (core/fs.h)
 } Walk;
 
@@ -143,14 +149,59 @@ static int walk_up(const DirFs *fs, Walk *walk) {
     return 0;
 }
 
-// Walks `path` from `dir`. With `follow`, a symbolic link in the last component is followed too.
+// Walks `path` from `dir`. With `follow`, a symbolic link in the last component is followed too;
+// with `lazy` as well, the walk does not look whether the last component is a link (core/ followed
+// the links it saw, so it rarely is one): it sets walk->unresolved, and the call, which then
+// does not follow, finds out itself and walks again (walk_again).
 // Release the walk with walk_close whatever this returns.
-static int walk_path(const DirFs *fs, KernelFsNode dir, const char *path, int follow, Walk *walk) {
+static int walk_steps(const DirFs *fs, KernelFsNode dir, const char *path, int follow, int lazy, int fast,
+                      Walk *walk);
+
+static int walk_lazily(const DirFs *fs, KernelFsNode dir, const char *path, int follow, int lazy, Walk *walk) {
+    return walk_steps(fs, dir, path, follow, lazy, 1, walk);
+}
+
+#if defined(__linux__) && defined(SYS_openat2)
+// Linux: the directories of `path` before its last component, in one call. openat2 walks them as
+// the walk below would: RESOLVE_IN_ROOT from the root (an absolute link starts again at the root,
+// ".." stops there) and RESOLVE_BENEATH from a directory below it (an absolute link or a ".."
+// above the start fails with EXDEV, and the walk below takes over); no magic links. The rule that
+// makes one call enough: a path a file system is given never crosses a guest mount (core/ finds
+// the mounts on the way first, core/fs.h), so everything below `dir` is this file system's.
+// Returns the directory's descriptor, or -1 when the walk below must do it (any failure: the
+// walk then reports it as it would have).
+static int walk_beneath(const DirFs *fs, int dir, const char *path) {
+    static _Atomic int missing; // no openat2 on this host
+    const char *last = strrchr(path, '/');
+    if (missing || !last || last == path) return -1;
+    char prefix[KERNEL_PATH_MAX];
+    size_t length = (size_t)(last - path);
+    memcpy(prefix, path, length);
+    prefix[length] = 0;
+    struct {
+        uint64_t flags, mode, resolve;
+    } how = {.flags = DIRECTORY_FLAGS, .resolve = (dir == fs->root ? 0x10 /* RESOLVE_IN_ROOT */ : 0x08 /* RESOLVE_BENEATH */) |
+                                                  0x02 /* RESOLVE_NO_MAGICLINKS */};
+    int fd = (int)syscall(SYS_openat2, dir, prefix, &how, sizeof(how));
+    if (fd < 0 && errno == ENOSYS) missing = 1;
+    return fd;
+}
+#else
+static int walk_beneath(const DirFs *fs, int dir, const char *path) {
+    (void)fs, (void)dir, (void)path;
+    return -1;
+}
+#endif
+
+static int walk_steps(const DirFs *fs, KernelFsNode dir, const char *path, int follow, int lazy, int fast,
+                      Walk *walk) {
     walk->fds[0] = (int)dir.handle;
     walk->depth = 0;
     walk->bottom_owned = 0;
     walk->bottom_is_root = walk->fds[0] == fs->root;
     walk->nofollow = 0;
+    walk->unresolved = 0;
+    walk->beneath = 0;
     if (!fs->confined) {
         // The host's own root: the host resolves the path as Linux would.
         walk->name = *path ? path : ".";
@@ -159,7 +210,14 @@ static int walk_path(const DirFs *fs, KernelFsNode dir, const char *path, int fo
     }
 
     KernelWalk *steps = &walk->steps;
-    int error = kernel_walk_init(steps, path);
+    const char *rest = path;
+    int beneath = fast ? walk_beneath(fs, walk->fds[0], path) : -1;
+    if (beneath >= 0) {
+        walk->fds[++walk->depth] = beneath;
+        walk->beneath = 1;
+        rest = strrchr(path, '/') + 1;
+    }
+    int error = kernel_walk_init(steps, rest);
     if (error) return error;
     for (;;) {
         int step = kernel_walk_next(steps);
@@ -177,6 +235,10 @@ static int walk_path(const DirFs *fs, KernelFsNode dir, const char *path, int fo
         walk->nofollow = 1;
         int final = steps->last;
         if (final && !follow) return 0;
+        if (final && lazy && !steps->links) {
+            walk->unresolved = 1;
+            return 0;
+        }
 
         int parent = walk_top(walk);
         error = 0;
@@ -202,13 +264,45 @@ static int walk_path(const DirFs *fs, KernelFsNode dir, const char *path, int fo
             return error ? error : failure();
         }
         if ((size_t)size == sizeof(target)) return -LINUX_ENAMETOOLONG;
+        if (walk->beneath) {
+            // A link where openat2 left the walk: its ".." needs the directories openat2 went
+            // through, which only the step by step walk keeps.
+            walk_close(walk);
+            return walk_steps(fs, dir, path, follow, lazy, 0, walk);
+        }
         int absolute = kernel_walk_follow(steps, target, (size_t)size);
         if (absolute < 0) return absolute;
         if (absolute) walk_reset(fs, walk);
     }
 }
 
+static int walk_path(const DirFs *fs, KernelFsNode dir, const char *path, int follow, Walk *walk) {
+    return walk_lazily(fs, dir, path, follow, 0, walk);
+}
+
+// The last component of a lazy walk was a link: walks `path` again, following it.
+static int walk_again(const DirFs *fs, KernelFsNode dir, const char *path, Walk *walk) {
+    walk_close(walk);
+    return walk_path(fs, dir, path, 1, walk);
+}
+
 // ---- File system operations -----------------------------------------------------------------
+
+static int fs_lookup(void *opaque, KernelFsNode dir, const char *name, KernelStat *out, KernelFsNode *child) {
+    (void)opaque;
+    int parent = (int)dir.handle;
+    struct stat status;
+    if (fstatat(parent, name, &status, AT_SYMLINK_NOFOLLOW)) return failure();
+    host_stat_to_kernel(&status, out);
+    host_owner_apply_at(parent, name, 1, out);
+    if (child && S_ISDIR(status.st_mode)) {
+        // One name below a directory of the file system, not a link: still inside the root.
+        int fd = openat(parent, name, DIRECTORY_FLAGS | O_NOFOLLOW);
+        if (fd < 0) return failure();
+        *child = (KernelFsNode){.handle = (uintptr_t)fd};
+    }
+    return 0;
+}
 
 static int fs_open(void *opaque, KernelFsNode dir, const char *path, uint64_t kflags, uint32_t mode,
                    KernelOpened *out) {
@@ -218,15 +312,23 @@ static int fs_open(void *opaque, KernelFsNode dir, const char *path, uint64_t kf
     if (flags < 0) return -LINUX_EOPNOTSUPP;
     int exclusive = (kflags & (KOPEN_CREAT | KOPEN_EXCL)) == (KOPEN_CREAT | KOPEN_EXCL);
     Walk walk;
-    int error = walk_path(fs, dir, path, !(kflags & KOPEN_NOFOLLOW) && !exclusive, &walk);
-    if (!error) {
-        if (walk.nofollow) flags |= O_NOFOLLOW;
+    int follow = !(kflags & KOPEN_NOFOLLOW) && !exclusive;
+    // O_PATH with O_NOFOLLOW opens a link itself instead of failing: that one walks at once.
+    int error = walk_lazily(fs, dir, path, follow, !(kflags & KOPEN_PATH), &walk);
+    for (int again = 0; !error; again = 1) {
+        int nofollow = walk.nofollow ? O_NOFOLLOW : 0;
         // Opening a FIFO waits for the other end.
         block_begin(fs);
-        int fd = openat(walk_top(&walk), walk.name, flags, (mode_t)(mode & 07777));
+        int fd = openat(walk_top(&walk), walk.name, flags | nofollow, (mode_t)(mode & 07777));
         error = fd < 0 ? failure() : 0;
         block_end(fs);
+        if (error == -LINUX_ELOOP && walk.unresolved && !again) {
+            // A link where the call follows one.
+            error = walk_again(fs, dir, path, &walk);
+            continue;
+        }
         if (!error) error = host_file_open(fd, fs, fs->block, &out->resource);
+        break;
     }
     walk_close(&walk);
     return error;
@@ -235,10 +337,15 @@ static int fs_open(void *opaque, KernelFsNode dir, const char *path, uint64_t kf
 static int fs_stat(void *opaque, KernelFsNode dir, const char *path, int nofollow, KernelStat *out) {
     DirFs *fs = opaque;
     Walk walk;
-    int error = walk_path(fs, dir, path, !nofollow, &walk);
+    int error = walk_lazily(fs, dir, path, !nofollow, 1, &walk);
     struct stat status;
     if (!error && fstatat(walk_top(&walk), walk.name, &status, walk.nofollow ? AT_SYMLINK_NOFOLLOW : 0))
         error = failure();
+    if (!error && walk.unresolved && S_ISLNK(status.st_mode)) {
+        error = walk_again(fs, dir, path, &walk);
+        if (!error && fstatat(walk_top(&walk), walk.name, &status, walk.nofollow ? AT_SYMLINK_NOFOLLOW : 0))
+            error = failure();
+    }
     if (!error) {
         host_stat_to_kernel(&status, out);
         host_owner_apply_at(walk_top(&walk), walk.name, walk.nofollow, out);
@@ -472,6 +579,19 @@ static void fs_node_release(void *opaque, KernelFsNode node) {
     if ((int)node.handle != ((DirFs *)opaque)->root) close((int)node.handle);
 }
 
+// What core/ may keep of this directory's names (core/dcache.h): what the worker set.
+static int fs_cache_policy(void *opaque) { return ((const DirFs *)opaque)->cache; }
+
+static int fs_revalidate(void *opaque, KernelFsNode dir, const char *name, const KernelStat *cached) {
+    (void)opaque;
+    struct stat status;
+    if (fstatat((int)dir.handle, name, &status, AT_SYMLINK_NOFOLLOW)) return 0;
+    KernelStat now;
+    host_stat_to_kernel(&status, &now);
+    return now.dev == cached->dev && now.ino == cached->ino && now.ctime.sec == cached->ctime.sec &&
+           now.ctime.nsec == cached->ctime.nsec && (now.mode & S_IFMT) == (cached->mode & S_IFMT);
+}
+
 // A host directory: the restoring worker binds whichever directory it is given there, so the
 // snapshot names this one only to say where it came from.
 static int fs_snapshot(void *opaque, KernelFsSnapshot *out) {
@@ -485,6 +605,9 @@ static int fs_snapshot(void *opaque, KernelFsSnapshot *out) {
 const KernelFsOps dir_fs_ops = {
     .open = fs_open,
     .stat = fs_stat,
+    .lookup = fs_lookup,
+    .cache_policy = fs_cache_policy,
+    .revalidate = fs_revalidate,
     .statfs = fs_statfs,
     .readlink = fs_readlink,
     .mkdir = fs_mkdir,
@@ -506,6 +629,7 @@ const KernelFsOps dir_fs_ops = {
 int dir_fs_init(DirFs *fs, const char *host_path, const KernelBlockHooks *block) {
     memset(fs, 0, sizeof(*fs));
     fs->block = block;
+    fs->cache = KERNEL_FS_CACHE_REVALIDATE;
     char resolved[PATH_MAX];
     if (!realpath(host_path, resolved)) return failure();
     if (strlen(resolved) >= sizeof(fs->host_path)) return -LINUX_ENAMETOOLONG;

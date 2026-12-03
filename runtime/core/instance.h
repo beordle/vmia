@@ -13,6 +13,7 @@
 // Operations return what the system call returns: a value, or a negative Linux errno.
 
 #include "channel.h"
+#include "dcache.h"
 #include "fd_table.h"
 #include "fs/fuse/conn.h"
 #include "fs/tmpfs.h"
@@ -118,6 +119,10 @@ struct Instance {
     // workers mount is one of its mounts, by name. NULL where the instance has no shared memory:
     // each process then keeps its tmpfs to itself.
     KernelTmpStore *tmpfs;
+    // The journal of changes to names the directory entry cache keeps (core/dcache.h), through
+    // which a process hears of what the others changed. NULL where the instance has no shared
+    // memory: core/ then trusts no file system's names but an immutable one's.
+    KernelDcacheJournal *dcache;
     // signal_send and shared_object (ARCHITECTURE.md) join when their callers move here: the
     // macOS worker's signals with its remote implementation, SysV IPC with 7.3.
 };
@@ -152,6 +157,7 @@ typedef struct {
     KernelKeepers keepers; // host state, which no snapshot saves
     KernelLeaseTable leases;
     KernelTmpStore tmpfs;
+    KernelDcacheJournal dcache; // host state too: what the directory entry caches forget
     // Transient, and last: see above.
     KernelChannelPayloads payloads;
 } KernelInstanceShared;

@@ -10,8 +10,13 @@
 // mount, umask, flag checks and stat encoding.
 //
 // core/ also follows symbolic links (kernel_path_resolve): it walks a path one component at a
-// time, asking the file system of the mount it is in what each component is (KernelFsOps.stat
-// without following) and what a link holds (readlink). A link's target goes on from the directory
+// time, asking the file system of the mount it is in what each component is and what a link
+// holds (readlink). A file system with a lookup operation is asked by node, as Linux's
+// inode_operations.lookup: "this name in this directory", one call per component, from the
+// directory node the previous component produced; its answers are kept in the directory entry
+// cache (core/dcache.h, refactor/18-path-resolution.md) as far as its cache policy allows, and
+// search permission is checked against the attributes the lookup returned. Without one it is
+// asked by path (KernelFsOps.stat without following). A link's target goes on from the directory
 // that holds it, or from the guest's root when it is absolute, through whatever mounts it
 // crosses; ".." at a mount's root goes to the directory the mount covers. A file system therefore
 // sees paths without "." or "..", whose components before the last are directories, never links.
@@ -35,6 +40,12 @@ typedef struct {
     uintptr_t handle;
     uint32_t aux;
 } KernelFsNode;
+
+// Who a directory is in its file system: its st_dev and st_ino, what the directory entry cache
+// (core/dcache.h) knows its entries by.
+typedef struct {
+    uint64_t dev, ino;
+} KernelNodeId;
 
 // What opening a path produced: a new open file, or an open file that already exists. The second
 // is how Linux's magic links behave (/proc/self/fd/N, /dev/stdin): opening one yields the open
@@ -64,6 +75,21 @@ typedef struct KernelFsOps {
     int (*open)(void *fs, KernelFsNode dir, const char *path, uint64_t kflags, uint32_t mode,
                 KernelOpened *out);
     int (*stat)(void *fs, KernelFsNode dir, const char *path, int nofollow, KernelStat *out);
+    // One step of a walk, as Linux's inode_operations.lookup: what entry `name` of directory `dir`
+    // is, without following it (stat with nofollow), and, when `child` is not NULL and the entry
+    // is a directory, an owned node of it in *child (given back with node_release). `name` is one
+    // component, never "." or "..". Returns 0 or a negative errno (-ENOENT for a missing name).
+    // A file system with lookup is walked node by node: each component costs core/ at most this
+    // one call, and every other operation is given the last component's name in the directory
+    // that holds it, never a path to walk again. It has no magic links (KERNEL_FS_STAT_OPENED).
+    // NULL: core/ asks stat of each prefix below the node it started from.
+    int (*lookup)(void *fs, KernelFsNode dir, const char *name, KernelStat *out, KernelFsNode *child);
+    // What core/ may keep of what lookup answers (KernelFsCachePolicy, core/dcache.h). NULL: nothing.
+    int (*cache_policy)(void *fs);
+    // For KERNEL_FS_CACHE_REVALIDATE: whether entry `name` of `dir` is still the file `cached`
+    // describes, unchanged (the same st_dev, st_ino and st_ctime, to the nanosecond): 1 when it
+    // is, 0 when it is not or cannot be told.
+    int (*revalidate)(void *fs, KernelFsNode dir, const char *name, const KernelStat *cached);
     int (*statfs)(void *fs, KernelFsNode dir, const char *path, KernelStatfs *out);
     int64_t (*readlink)(void *fs, KernelFsNode dir, const char *path, char *out, size_t cap);
     int (*mkdir)(void *fs, KernelFsNode dir, const char *path, uint32_t mode);
@@ -153,12 +179,20 @@ typedef struct KernelMount {
     // Its record is gone (umount): no path leads into it any more, but the working directory
     // may still be in it, as after Linux's lazy unmount.
     int detached;
+    // Who `root` is (KernelNodeId), once path resolution asked (has_root_id).
+    KernelNodeId root_id;
+    int has_root_id;
 } KernelMount;
+
+struct KernelDentry;
 
 typedef struct {
     const KernelMount *mount;
     KernelFsNode node;
     int node_owned;             // 0 when node is the mount's root
+    struct KernelDentry *dentry; // holds node, when the directory entry cache does (core/dcache.h)
+    KernelNodeId id;            // node's identity, when has_id
+    int has_id;
     char path[KERNEL_PATH_MAX]; // absolute guest path, recorded at chdir
 } KernelCwd;
 
@@ -189,6 +223,14 @@ typedef struct {
     const KernelMount *mount;
     KernelFsNode node;
     int node_owned;           // release node with kernel_path_release
+    // node is the directory entry cache's (core/dcache.h), which this reference holds; with
+    // node_owned, kernel_path_release gives the reference back instead of the node.
+    struct KernelDentry *dentry;
+    // Who node is (has_id), and its stat as the walk saw it (has_status): what a permission check
+    // of the directory reads instead of asking the file system again.
+    KernelNodeId id;
+    int has_id, has_status;
+    KernelStat status;
     const char *rest;         // relative to node; points into buffer
     int trailing_slash;       // the path ended in "/": it must name a directory
     char buffer[KERNEL_PATH_MAX];
@@ -218,6 +260,9 @@ int kernel_files_directory_path(KernelFiles *files, int fd, char *out, size_t ca
 // Makes directory `node` of `mount` the working directory, recording its path as the file system
 // describes it; takes `node` in every case when `owned`. Returns 0 or a negative errno.
 int kernel_files_set_cwd(KernelFiles *files, const KernelMount *mount, KernelFsNode node, int owned);
+// Makes the directory a resolved path names, with nothing left to walk (path->rest ""), the
+// working directory; takes the path's node in every case.
+int kernel_files_set_cwd_path(KernelFiles *files, KernelPath *path);
 // Makes the directory open as `fd` the working directory.
 int kernel_files_fchdir(KernelFiles *files, int fd);
 // Gives what open produced the lowest free descriptor (O_CLOEXEC from kflags), taking it over
@@ -247,6 +292,13 @@ void kernel_opened_release(KernelOpened *opened);
 // it is written.
 int kernel_path_resolve(KernelFiles *files, int dirfd, const char *path, unsigned flags, KernelPath *out);
 void kernel_path_release(KernelPath *path);
+// After a call that changed the entry `path` names (made, removed or renamed it, or changed its
+// mode, owner or attributes), once its file system made the change: what the directory entry
+// cache (core/dcache.h) knew of it is forgotten, in this process and, through the instance's
+// journal, in the others.
+void kernel_path_changed(const KernelPath *path);
+// The same for a file known by its stat alone (fchmod, fchown, fsetxattr of an open file).
+void kernel_files_file_changed(const KernelStat *status);
 // Joins `path` to `cwd` when it is relative and normalizes the result lexically: an absolute
 // path with no ".", "..", repeated or trailing slashes ("/" stays "/"). Sets *dir_required when
 // `path` ends in a slash. "" is -LINUX_ENOENT.
