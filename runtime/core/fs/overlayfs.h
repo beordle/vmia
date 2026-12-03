@@ -46,9 +46,31 @@
 // progress is named ".wh..wh..copy.N", which hides nothing; several processes may share an upper
 // layer (a host directory).
 //
+// ---- Walking and caching ------------------------------------------------------------------------
+//
+// Every layer must have a lookup (KernelFsOps.lookup): the overlay is walked node by node, as Linux's
+// ovl_lookup. A directory node holds the directory's node in each layer it merges; looking a name up
+// asks each of those layers once, top down, and stops at a file, a whiteout or an opaque directory.
+// A layer that lacks the name is asked for its whiteout only when a layer below has the name, and a
+// directory found above a lower layer is asked whether it is opaque: a name only a lower layer has,
+// in a directory the upper layer has too, costs the upper layer two lookups.
+//
+// What the directory entry cache keeps of it (KernelFsOps.cache_policy, core/dcache.h) is what every
+// layer allows: an image (IMMUTABLE) under a tmpfs or a host directory the instance owns (TRUST) is
+// TRUST; a layer that someone outside may change (REVALIDATE) makes it REVALIDATE, and the overlay
+// then looks the name up again to revalidate it; a layer whose names are not kept makes it NONE.
+// Changes made through the overlay are reported as any file system's are (kernel_path_changed),
+// and what the overlay changes beyond the name a call gives is reported by the overlay: a copy-up
+// of a file (its name), a copy-up of a directory and a directory renamed (the directory: its nodes
+// are no longer what they were, kernel_files_node_changed), and a whiteout taken away for a new
+// name. A node held outside the cache (a working directory, an open directory, a walk in progress)
+// checks itself again when such a change came since it last did: a node without an upper layer
+// looks for one, a node with one asks the upper layer where the directory is now.
+//
 // Every call is serialized by the caller (core/'s file system calls hold the process's FD lock,
 // core/kernel_lock.h); the overlay keeps no lock of its own across the layers' calls, as a layer
-// that blocks drops that lock.
+// that blocks drops that lock. Nodes, which the cache shares between threads, change only by
+// atomic steps.
 
 #include "../fs.h"
 
@@ -60,11 +82,14 @@ typedef struct {
 
 enum { KERNEL_OVERLAY_LAYERS_MAX = 8 }; // the upper layer and the lower ones
 
+typedef struct OverlayNode OverlayNode; // a directory: its node in each layer (overlayfs.c)
+
 typedef struct {
     KernelFsLayer layers[KERNEL_OVERLAY_LAYERS_MAX]; // [0] is the upper layer, then the lower ones, top first
     unsigned count;
     uint32_t device;    // st_dev of directories (an anonymous device: major 0, this minor)
     uint64_t copies;    // copy-ups so far, which name their hidden files
+    OverlayNode *root_node; // the root directory's, which handle 0 names
 } KernelOverlayFs;
 
 extern const KernelFsOps kernel_overlayfs_ops;
