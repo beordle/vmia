@@ -127,6 +127,9 @@ typedef struct {
 } X86BankUse;
 
 size_t x86_shadow_bank_count(void);
+// Whether an image translated ahead of time may take a bank of its own: it leaves the last ones
+// to code translated at run time.
+int x86_shadow_image_bank_free(void);
 // Adds use->base (X86_BANK_BYTES from host.allocate_code) as a bank with
 // use->code_bytes of code and use->cell_bytes of cells: commits that much memory, writes its
 // header and empties the cells. The code after the header is the caller's to fill.

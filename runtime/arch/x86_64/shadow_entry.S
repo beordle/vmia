@@ -10,6 +10,7 @@
 //   [rdx + X86_SCRATCH2] holds guest rsp
 //   rsp is currently on host dispatch_sp with guest RFLAGS already saved in [rdx + X86_SAVED_RFLAGS]
 .macro x86_save_body
+    mov dword ptr [rdx + X86_RUNNING], 0 // out of translated code
     mov rax, [rdx + X86_SCRATCH0]
     mov [rdx + X86_SAVED_RAX], rax
     mov rax, [rdx + X86_SCRATCH1]
@@ -103,6 +104,7 @@ X86_SYM(x86_64_shadow_interrupt_trampoline):
     xsaveopt64 [r8]
 // A safe point with every guest register in the state (rbx), on the dispatch stack.
 L_x86_safe_point:
+    mov dword ptr [rbx + X86_RUNNING], 0 // out of translated code
     mov X86_ARG1, rbx                    // X86ThreadState *state
     sub rsp, X86_CALL_SPACE
     cld

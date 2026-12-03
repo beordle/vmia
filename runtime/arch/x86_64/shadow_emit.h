@@ -43,6 +43,10 @@ typedef struct X86ThreadState {
     // Non-zero when a safe point is wanted (x86_shadow_request_safe_point): the dispatcher stops
     // there before it enters translated code again (shadow_entry.S, L_x86_restore_and_go).
     uint32_t safe_point;
+    // Non-zero from when the engine hands the thread a translation to run until it is back in the
+    // engine's code (shadow_entry.S clears it there): while it is set, the thread may run code
+    // the engine had when it was set (epoch, below), which the engine does not reuse meanwhile.
+    uint32_t running;
     // The engine's own (engine/shadow/x86_64.c): whether the thread single-steps toward a safe
     // point, and a fault of translated code it is to report, at host PC fault_pc (0: none).
     uint32_t stepping;
@@ -50,6 +54,11 @@ typedef struct X86ThreadState {
     int32_t fault_signal, fault_code;
     uint64_t fault_address;
     int fault_after;
+    // The engine's list of threads (x86_shadow_thread_exit), and the engine's epoch when the
+    // thread last left it (running).
+    struct X86ThreadState *next_thread;
+    int listed;
+    uint64_t epoch;
 } X86ThreadState;
 
 _Static_assert(offsetof(X86ThreadState, fs_base) == X86_FS_BASE, "X86_FS_BASE");
@@ -62,6 +71,7 @@ _Static_assert(offsetof(X86ThreadState, saved_rflags) == X86_SAVED_RFLAGS, "X86_
 _Static_assert(offsetof(X86ThreadState, xsave_mask) == X86_XSAVE_MASK, "X86_XSAVE_MASK");
 _Static_assert(offsetof(X86ThreadState, xsave_buffer) == X86_XSAVE_BUFFER, "X86_XSAVE_BUFFER");
 _Static_assert(offsetof(X86ThreadState, safe_point) == X86_SAFE_POINT, "X86_SAFE_POINT");
+_Static_assert(offsetof(X86ThreadState, running) == X86_RUNNING, "X86_RUNNING");
 
 // Where in its buffer a thread's XSAVE area is: XSAVE needs 64-byte alignment, which the thread
 // state itself need not have.

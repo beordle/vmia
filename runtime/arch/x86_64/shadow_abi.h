@@ -71,6 +71,9 @@
 #define X86_XSAVE_BYTES 3072
 // Non-zero when the thread is to stop at a safe point before it enters translated code again.
 #define X86_SAFE_POINT 3336
+// Non-zero while the thread may run translated code (X86ThreadState.running); the engine's code
+// clears it as the thread enters it.
+#define X86_RUNNING 3340
 
 #define X86_TABLE_EMPTY_KEY 1
 

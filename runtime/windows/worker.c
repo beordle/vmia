@@ -475,6 +475,11 @@ static void kick_thread(WindowsGuestThread *guest) {
         SwitchToThread();
     }
 }
+
+// X86ShadowHost.kick: the engine only kicks threads it lists, which have not ended yet.
+static void shadow_kick(X86ThreadState *state) {
+    kick_thread(&((WindowsThread *)((char *)state - offsetof(WindowsThread, shadow)))->guest);
+}
 #else
 static void set_entry_context(CONTEXT *context, GuestAddress entry, GuestAddress sp) {
     *context = worker.initial;
@@ -586,7 +591,7 @@ static unsigned __stdcall enter_child(void *argument) {
     active = thread;
     thread->running = 1;
 #ifdef ELF_RUNTIME_X86_SHADOW
-    uintptr_t shadow_pc = x86_shadow_lookup_or_translate(thread->shadow.saved_rip);
+    uintptr_t shadow_pc = x86_shadow_continue(&thread->shadow);
     InterlockedExchange(&thread->in_host, 0); // the entry passes the safe-point check
     x86_64_shadow_enter_asm(&thread->shadow, shadow_pc);
 #else
@@ -1304,6 +1309,7 @@ static _Noreturn void exit_guest_thread(unsigned status) {
         for (;;) Sleep(INFINITE);
     }
 #ifdef ELF_RUNTIME_X86_SHADOW
+    x86_shadow_thread_exit(&thread->shadow); // nor does the engine's
     CloseHandle(thread->host); // out of the thread list and the registry: no kick uses it any more
 #endif
     free(thread);
@@ -1594,6 +1600,7 @@ static int start_engine(void) {
         .unlock_memory = shadow_unlock_memory,
         .fault = shadow_fault,
         .safe_point = shadow_safe_point,
+        .kick = shadow_kick,
         .policy = worker.policy,
         .insn = {.random = windows_get_random},
         .mode = worker.mode,
@@ -1619,7 +1626,7 @@ static int start_engine(void) {
 static int enter_guest(void) {
     active->running = 1;
 #ifdef ELF_RUNTIME_X86_SHADOW
-    uintptr_t shadow_pc = x86_shadow_lookup_or_translate(active->shadow.saved_rip);
+    uintptr_t shadow_pc = x86_shadow_continue(&active->shadow);
     InterlockedExchange(&active->in_host, 0); // the entry passes the safe-point check
     x86_64_shadow_enter_asm(&active->shadow, shadow_pc);
 #else

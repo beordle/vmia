@@ -52,6 +52,8 @@ sh "$runtime/linux/build.sh" "$out"
 "${CC:-cc}" -O1 "$here/loopback.c" -o "$out/loopback_host"
 # Credentials, ownership and permissions (runtime/refactor/15-credentials.md).
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/cred.c" -o "$out/cred"
+# Code that changes as it runs, as a JIT compiler's.
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/jit.c" -o "$out/jit"
 # The instance broker in real host processes, against core/ and the broker alone.
 . "$runtime/tools/sources.sh"
 # shellcheck disable=SC2046 # one path or flag per word; paths contain no spaces
@@ -223,6 +225,17 @@ for round in 1-translate 1-load 2-translate 2-load; do
 done
 expect shadow-dlopen 0 env ELFRUN_ENGINE=shadow "$worker" "$out/dlopen" "$out/libdlopen.so"
 expect_line shadow-dlopen stdout 'value 2'
+
+# Code space is reused once full (engine/shadow/x86_64.c, recycle_locked): with six banks of 64 KiB
+# of code, which the program's own code shares, every version of the generated code fills them many
+# times over, while two other threads run translated code all the time, one of them without system
+# calls.
+for engine in shadow aot; do
+    expect "$engine-jit-churn" 0 env ELFRUN_ENGINE=$engine ELFRUN_SHADOW_BANKS=6:65536 ELFRUN_SHADOW_STATS=1 \
+        "$worker" "$out/jit" churn
+    expect_line "$engine-jit-churn" stdout 'ok churn 20000'
+    expect_line "$engine-jit-churn" stderr 'recycles=[1-9]'
+done
 
 # The host's own programs, through its dynamic linker.
 for engine in shadow aot; do

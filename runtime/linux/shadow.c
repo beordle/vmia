@@ -61,6 +61,7 @@ static struct {
 typedef struct {
     _Alignas(16) X86ThreadState state;
     void *dispatch_top;
+    LinuxGuestThread *thread; // whose state it is (shadow_kick_state)
 } ShadowThread;
 
 // Code banks are reserved without access and without commit charge (MAP_NORESERVE); commit_code
@@ -180,6 +181,18 @@ static void safe_point(X86ThreadState *state, const X86ShadowSignal *signal) {
     engine_context(state, thread, &regs);
 }
 
+static void shadow_kick(LinuxGuestThread *thread);
+
+// X86ShadowHost.kick. The engine only kicks threads it lists, which have not detached yet.
+static void shadow_kick_state(X86ThreadState *state) { shadow_kick(((ShadowThread *)state)->thread); }
+
+// After a guest fork, in the child: the forking thread is the only one, and the engine's lock,
+// which it took for the fork, is let go.
+static void fork_child(void) {
+    x86_shadow_thread_alone(thread_state(linux_thread_current()));
+    x86_shadow_unlock();
+}
+
 static const char *shadow_init(const LinuxEngineConfig *config) {
     engine.handler = config->handler;
     engine.space = config->space;
@@ -195,6 +208,7 @@ static const char *shadow_init(const LinuxEngineConfig *config) {
         .protect_page = protect_page,
         .fault = fault,
         .safe_point = config->safe_point ? safe_point : NULL,
+        .kick = config->safe_point ? shadow_kick_state : NULL,
         .policy = config->insn_policy,
         .insn = {.random = random_bytes},
         .mode = config->mode,
@@ -203,7 +217,7 @@ static const char *shadow_init(const LinuxEngineConfig *config) {
     };
     if (x86_shadow_init(&host)) return "cannot start the shadow engine";
     // The worker forks (guest fork): the child must not inherit the engine's lock held.
-    if (pthread_atfork(x86_shadow_lock, x86_shadow_unlock, x86_shadow_unlock))
+    if (pthread_atfork(x86_shadow_lock, x86_shadow_unlock, fork_child))
         return "cannot register the engine's fork handlers";
     struct sigaction action = {.sa_sigaction = on_fault, .sa_flags = SA_SIGINFO | SA_ONSTACK};
     // A kick waits until the fault is dealt with: it must see where the thread goes on.
@@ -237,6 +251,7 @@ static int shadow_attach(LinuxGuestThread *thread, void *dispatch_top) {
         return error;
     }
     shadow->dispatch_top = dispatch_top;
+    shadow->thread = thread;
     shadow->state.dispatch_sp = dispatch_top;
     thread->engine_state = &shadow->state;
     return 0;
@@ -248,13 +263,14 @@ static _Noreturn void shadow_enter(LinuxGuestThread *thread, const LinuxProgram 
     ShadowThread *shadow = shadow_of(thread);
     x86_shadow_thread_init(&shadow->state, shadow->dispatch_top, program->entry, program->sp);
     shadow->state.fs_base = thread->guest_fs;
-    x86_64_shadow_enter_asm(&shadow->state, x86_shadow_lookup_or_translate(program->entry));
+    x86_64_shadow_enter_asm(&shadow->state, x86_shadow_continue(&shadow->state));
 }
 
 static int shadow_clone(LinuxGuestThread *parent, LinuxGuestThread *child, uint64_t stack) {
     ShadowThread *shadow = new_shadow_thread();
     if (!shadow) return -LINUX_ENOMEM;
     x86_shadow_thread_clone(&shadow->state, &shadow_of(parent)->state, NULL, stack);
+    shadow->thread = child;
     shadow->state.fs_base = child->guest_fs;
     child->engine_state = &shadow->state;
     return 0;
@@ -262,7 +278,7 @@ static int shadow_clone(LinuxGuestThread *parent, LinuxGuestThread *child, uint6
 
 static _Noreturn void shadow_resume(LinuxGuestThread *thread) {
     X86ThreadState *state = &shadow_of(thread)->state;
-    x86_64_shadow_enter_asm(state, x86_shadow_lookup_or_translate(state->saved_rip));
+    x86_64_shadow_enter_asm(state, x86_shadow_continue(state));
 }
 
 static int shadow_restore(LinuxGuestThread *thread, const unsigned char *record, size_t size) {
@@ -271,6 +287,7 @@ static int shadow_restore(LinuxGuestThread *thread, const unsigned char *record,
 }
 
 static void shadow_detach(LinuxGuestThread *thread) {
+    if (shadow_of(thread)) x86_shadow_thread_exit(&shadow_of(thread)->state);
     linux_thread_release(thread);
     free(shadow_of(thread));
     thread->engine_state = NULL;
