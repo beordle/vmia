@@ -120,6 +120,8 @@ typedef struct ShadowTranslator {
 
 ### 5.1 闸门：确认 aarch64 的两份适配可以合并
 
+> **进度（5.1）。** 差异表已写进附录（基于 `4250e78`，只读代码）。C 类差异 2 处，能力标志 1 到 2 个，闸门通过。附录同时记下了正文与代码不符之处（阶段 4 的线程和杂项 syscall 没有迁走；aarch64 影子引擎的线程状态在宿主 x28，不用 x18；`macos/guest_code.c` 属原地引擎），以及 `engine/shadow/aarch64.c` 的设计、迁移顺序和测试。下面关于 `gs:[0x30]` 的一段已由 x86-64 的进度注取代；aarch64 没有对应的问题。
+
 **做什么。** 逐函数对比上表列出的十组同名函数，写出一张差异表，放进本文件的附录。每一处差异归入下面三类之一：
 
 | 类别 | 处理 |
@@ -228,4 +230,233 @@ int worker_main(const WorkerConfig *config) {          // worker/main.c
 
 ## 附录：5.1 的差异表
 
-由执行者在 5.1 填写。
+对比基于提交 `4250e78`，只读代码，没有在 macOS 或 Windows ARM64 上运行任何程序。按函数名定位；括号里的行数是这个提交的。
+
+| 文件 | 行数 | 与 aarch64 影子引擎的关系 |
+| --- | --- | --- |
+| `macos/fixed_native.c` | 1239（正文写 1714） | 引擎适配、装载、`execve` 复位、线程、故障，以及阶段 4 没有迁走的若干 syscall |
+| `windows/aarch64_worker.c` | 779（正文写 738） | 引擎适配、装载、线程，以及仍经 `GuestOperation` 的 syscall |
+| `engine/shadow/aarch64.h` | 45 | 只有 `aarch64_shadow_save_context` 和 `_load_context` 两个内联函数，已被两个 worker 共用 |
+| `macos/guest_code.c` | 583 | **不属于影子引擎**，见下文第 4 条 |
+
+### 正文与代码不符之处
+
+1. **"阶段 4 已经迁走"的表不成立。** 信号那一行成立（`fn_dequeue_signal_locked` 等已不在 `fixed_native.c`）。线程和杂项两行不成立：`fn_clone_thread`、`fn_thread_start`、`publish_tid`、`writable_tid`、`fn_sysinfo`、`fn_affinity` 仍在 `fixed_native.c`。`aarch64_shadow_handle_syscall`（macOS）自己回答 `set_tid_address`（96）、`set_robust_list`/`get_robust_list`（99、100）、`gettid`（178）、`sched_getaffinity`（123）、`sysinfo`（179）、`clone`（220，含 fork 和建线程）和 `ppoll`（73）的一个特例，还自己处理线程退出（robust list、`clear_tid`、futex 唤醒）。Windows ARM64 的 syscall 仍经 `GuestHost`/`win_operation` 的 `GuestOperation` 分支，所以 M3 的"`GuestOperation` 删除"对这个 worker 没有达到。这些都是 kernel 语义，不是引擎差异，不计入闸门（见下文"不计入闸门的部分"），但它们决定了 `aarch64_shadow_handle_syscall` 本阶段还不能进引擎。
+2. **正文现状表的"写监视"一行配错了函数。** Windows 一侧没有 `handle_write_watch_fault` 的对应函数，写故障的处理直接写在 `win_veh_handler` 里；`page_is_immutable` 两边都有，与写监视无关。fork 后的重建不在 `fixed_native.c:1434`，在 `aarch64_shadow_handle_syscall` 的 `case 220` 里。
+3. **每线程指针。** 正文目标表写 aarch64 用 x18。影子引擎不用 x18，也不用任何宿主 TLS：进入 guest 后线程状态一直在宿主 x28（`shadow_entry.S`，guest 的 x18、x26..x28 虚拟化在 `virt_x` 里）。所以 aarch64 不需要 `SHADOW_LOAD_THREAD_STATE` 之类的宏，快路径里也没有宿主名字。x18 是 macOS 原地执行路径的约定。只有宿主的异步信号处理函数要从宿主线程找到线程状态，macOS 现在用 `darwin_guest_thread_current()`，也可以直接从 ucontext 读 x28。
+4. **`macos/guest_code.c` 不是这个引擎的一部分。** 它是原地执行路径（路径 1 和 4）的代码缓存：每条 guest 指令 8 个字的槽、自己的 veneer 和门，不调用 `arch/aarch64/shadow_emit.c`，调用者是 `macos/worker.c`。它归 5.5。但它的写监视和宿主作用域（`watch_source`、`release_watch`、`guest_code_host_enter/leave/block/unblock`、`guest_code_write_fault`）与 `fixed_native.c` 里的几乎逐行相同，是第三份；见下文"x86 与 aarch64 共用骨架"。
+5. **`arch/` 里有宿主名字。** `arch/aarch64/shadow_abi.h` 用 `#ifdef __APPLE__` 选 `FN_PAGE_SHIFT`（14 或 12）和符号前缀 `FN_SYM`。页大小必须是编译期常量（快路径的 `ubfx` 直接用它），但应当由构建传入（`-DAARCH64_SHADOW_PAGE_SHIFT=14`），而不是由宿主宏推出。符号前缀是目标文件格式的事，可以留着。
+
+### 差异表
+
+类别：**A** 宿主原语（进 `AArch64ShadowHost`）；**B** 一边有的功能（进引擎；需要时由宿主能力标志控制）；**C** 行为不同且说不清原因（报告）。另有两类不计入闸门：**=** 行为相同、只是实现版本不同（合并时取较新的一份）；**K** 不属于引擎（kernel 语义，阶段 4 的残留）。
+
+| # | 职责 | macOS（`fixed_native.c`） | Windows（`aarch64_worker.c`） | 差异 | 类别 | 合并后 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | 代码银行的结构 | `DarwinCodeBank` | `WinCodeBank` | 字段相同；都是 64 MiB、从不释放、没有数量上限 | = | 引擎 |
+| 2 | 分配银行 | `allocate_bank`：`mmap(RWX \| MAP_JIT)`，头部先建在栈上再 `jit_publish` | `allocate_bank`：`VirtualAlloc(PAGE_EXECUTE_READWRITE)`，头部原地建，`FlushInstructionCache` | 分配和写入代码的方式 | A | `allocate_code`、`code_write_begin/end`、`flush_code` |
+| 3 | 页表下标 | `table_index` | `table_index` | 无 | = | 引擎 |
+| 4 | 已翻译页的查找 | `page_buckets`（4096 桶，`next_in_bucket`） | 遍历所有银行的所有页（`next_in_bank`） | 结果相同（都是最新的匹配版本），Windows 是 O(已翻译页数) | = | 取 macOS |
+| 5 | 淘汰一页 | `evict_page_from_table`，计 `invalidated_pages` | 同名，不计数 | 只差统计 | = | 取 macOS |
+| 6 | 按范围失效：回填撤销 | `fixed_native_invalidate`：成批时只切一次 `pthread_jit_write_protect_np`，`sys_icache_invalidate` | `invalidate_range_locked`：直接写，`FlushInstructionCache` | 写代码的方式 | A | 同 2 |
+| 7 | 按范围失效：大范围 | 范围超过表大小时扫表（`FN_TABLE_SIZE` 项） | 总是逐页循环；`munmap` 几 GiB 的保留区要循环上百万次 | 结果相同，Windows 慢 | = | 取 macOS |
+| 8 | 按范围失效：写监视 | `drop_watch_range` 只清 `protected` 标志，不恢复宿主保护 | 对 `protected` 的页 `VirtualProtect(PAGE_READWRITE)` 后清标志 | macOS 依赖调用者紧接着重设保护（`darwin_guest.c` 里每个 `exec_invalidate` 后面都是 `mmap(MAP_FIXED)`、`mprotect` 或 `munmap`）。原因可解释，但 `core/mm.c` 的 `mm_advise` 在 `exec_invalidate` 之后调 `host->advise`，POSIX 的 `MADV_DONTNEED` 不改保护：macOS 一旦改用 `core/mm.c`，被监视的页会保持只读而监视表认为它已打开，guest 写它就会无限重试（`handle_write_watch_fault` 对未保护的监视页返回"已处理"） | 可解释 | 取 Windows 语义：失效时恢复宿主保护 |
+| 9 | 失效从哪里来 | 登记 `ExecHooks`（`invalidate`、`host_block`、`host_unblock`、`translates_all = 1`），由 `core/mm.c` 和 `darwin_guest.c` 调用 | 不登记 `ExecHooks`；在 `win_operation` 的 `GUEST_MMAP/MPROTECT/MUNMAP/MREMAP/MADVISE` 里直接调 `invalidate_range_locked` | Windows ARM64 还没移植到 `ExecHooks`。副作用：`windows/memory.c` 已经走 `core/mm.c`，那里的 `exec_invalidate` 在这个 worker 上是空操作；`translates_all` 为 0，guest 的 `PROT_EXEC` 映射在宿主上也是可执行的 | = | 引擎登记 `ExecHooks`，删除 `win_operation` 里的显式调用 |
+| 10 | `mmap(MAP_FIXED)` 的失效时机 | 映射**之前**（`core/mm.c` 的 `mm_map`、`darwin_guest.c`） | 映射**之后**（`win_operation` 的 `GUEST_MMAP`：先 `windows_mmap`，再 `invalidate_range_locked`）。按 #8，失效会把原来被监视的页 `VirtualProtect` 成 `PAGE_READWRITE`，覆盖新映射的保护：`MAP_FIXED` 映射成 `PROT_READ` 的页在宿主上可写，guest 写它不会得到 `SIGSEGV` | C1 | 按 #9 改走 `ExecHooks` 后自然消除；给 Windows 加回归用例 |
+| 11 | 武装写监视 | `arm_watch`：`ELFRUN_CODE_WRITE_WATCH=0` 可关；有宿主作用域打开时（`host_writers` 非 0）不武装 | `arm_watch_locked`：总是武装 | 开关和宿主作用域，见 #13 | B | 引擎；开关进 `AArch64ShadowHost.watch_enabled` |
+| 12 | 写故障 | `handle_write_watch_fault`：页在监视表里但 guest 无写权限，返回 0（真正的故障）；页已被另一个线程打开（`!protected`），返回 1 重试；否则 `release_watch`（先淘汰再 `mprotect`）并计数 | `win_veh_handler` 内联：只匹配 `protected` 的监视页；找不到就 `EXCEPTION_CONTINUE_SEARCH` | 两个线程同时写同一个被监视页：第二个线程拿到锁时页已打开，Windows 不认这个故障，进程以未处理的访问违例结束。代码和提交里都没有说明 | C2 | 取 macOS |
+| 13 | 宿主作用域 | `fixed_native_host_enter/leave/block/unblock`：宿主内核要直接写 guest 内存的 syscall 前打开所有监视页，期间不武装新监视；`aarch64_shadow_handle_syscall` 用一张 syscall 号表决定哪些调用需要 | 无 | 原因可解释：macOS 把 guest 指针直接交给 `read(2)` 等，内核写只读页得到 `EFAULT` 而不是信号；Windows 的读写经 `core/file_io.c` 的 `guest_stream_rw` 中转缓冲区，最后一步是用户态 `memcpy`，写故障能被 VEH 接住 | B | 引擎提供机制（`aarch64_shadow_host_enter/leave`，以及 `ExecHooks.host_block/unblock`）；哪些 syscall 需要由调用者决定，不需要能力标志。号表本身违反设计约束 4，留在 macOS worker，等阶段 2 的描述表带上这个属性 |
+| 14 | 写故障的识别 | `fn_signal_handler`：`SIGSEGV/SIGBUS` 且 ESR 为来自 EL0 的数据中止、WnR、权限错（DFSC 0x0c..0x0f） | `EXCEPTION_ACCESS_VIOLATION` 且 `ExceptionInformation[0] == 1` | 宿主的故障上报 | A | 宿主把它解码成 `AArch64ShadowFault`，交给引擎 |
+| 15 | 宿主地址到 guest 地址 | `host_to_guest_fault_addr`：落在保留窗里就减 `fixed_bias` | 同样的换算写在 VEH 里，多判一次 `redirect_low_window` | 等价（Windows 的 `redirect_low_window` 为 0 时 `reservation_size` 也为 0） | = | 引擎 |
+| 16 | 页是否不可变 | `page_is_immutable` | `page_is_immutable` | 无 | = | 引擎 |
+| 17 | 翻译一页 | `translate_page_locked`：`redirect_low_window = (fixed_bias != 0)`，`jit_publish` | 同名：`redirect_low_window` 是单独的变量（Windows 能把固定地址程序直接映射在原地址时 `fixed_bias` 和它都为 0），`memcpy` 加 `FlushInstructionCache` | 只差写代码的方式；两种 `redirect_low_window` 的取法在所有到达的状态下相同 | A | 同 2；`fixed_bias` 由装载者告诉引擎 |
+| 18 | 取得影子地址 | `enter_guest_pc_locked` | `enter_guest_pc_locked` | 无 | = | 引擎 |
+| 19 | 间接跳转未命中 | `aarch64_shadow_resolve_indirect` | 同名 | 只差致命错误的出口（见 #22） | = | 引擎 |
+| 20 | 直接跳转回填 | `aarch64_shadow_resolve_direct`：写前后切 `pthread_jit_write_protect_np` | 同名：直接写 | 写代码的方式 | A | 同 2 |
+| 21 | 陷入 | `aarch64_shadow_handle_trap` | 同名 | 退出码相同（132、133、132） | = | 引擎 |
+| 22 | 致命错误 | `fatal_guest_stop`：写 `diagnostic_fd`，打印统计，`_exit(128 + sig)` | `fatal_stop`：写 `stderr`，`ExitProcess(code)` | 输出位置和统计 | A | `AArch64ShadowHost.fatal` |
+| 23 | 统计 | 计数并在 `report_stats` 打印（`ELFRUN_SYSCALL_STATS`） | 计数但从不打印 | 只差打印 | = | 引擎计数，`aarch64_shadow_stats()`；打印留在宿主 |
+| 24 | 线程状态 | `allocate_thread_state`：`posix_memalign`，分发栈和信号栈各 `mmap` 一块 | `alloc_thread_state`：`_aligned_malloc`，分发栈 `VirtualAlloc` | 分配方式；macOS 多一个 `sigaltstack` 用的信号栈 | A | 分配留在 worker；引擎的 `aarch64_shadow_thread_init` 只填 `dispatch_sp`、`fixed_bias`、`table_base` |
+| 25 | 进入 guest | 先 `pthread_jit_write_protect_np(1)` 再 `aarch64_shadow_enter_asm` | 直接 `aarch64_shadow_enter_asm` | 每线程的 W^X 状态 | A | 同 2（`code_write_end` 在 Windows 是空操作） |
+| 26 | 异步信号跳板的回调 | `aarch64_shadow_handle_async_signal`：`deliver_signals`（`kernel_signal_deliver`）后继续 | 同名：只重新进入，不投递 | Windows 没有让运行中的线程停下的手段，没有人会把它导到这个跳板 | B | 引擎总是投递；Windows 在 5.4 之前不会到达这里，不需要标志 |
+| 27 | 中断运行中的线程 | `interrupt_guest`（`DarwinSignalEngine.interrupt`）：在精确的指令边界（`find_shadow_guest_pc_exact`）把 ucontext 的 PC 改到异步信号跳板（`divert_to_signals`） | 无 | 同 26 | B | 查找和改目标进引擎（`aarch64_shadow_interrupt`）；"让线程停下"是宿主原语（`pthread_kill` 对 5.4 的挂起线程），宿主没有时不调用 |
+| 28 | 故障交给 guest | `fn_signal_handler`：PC 在影子代码里（`find_shadow_guest_pc`）、guest 有处理函数且没屏蔽，就 `kernel_signal_post` 并导到异步信号跳板；否则 `terminate_by_signal` | 无：非写监视的故障一律 `EXCEPTION_CONTINUE_SEARCH` | Windows 没有故障信号（正文 5.4 第 3 步） | B | 引擎（`fault.c` 的分类），不需要标志：Windows 的 VEH 同样能改 `ContextRecord->Pc` |
+| 29 | XNU 的 `SIGBUS` | 权限错在 XNU 上报成 `SIGBUS`，按 guest 的区域表改成 `SIGSEGV`（`SEGV_ACCERR` 或 `SEGV_MAPERR`） | 无 | 触发条件是 XNU 特有的；按区域表分出 `MAPERR`/`ACCERR` 是 Linux 语义，两个宿主都需要 | A（触发）加 B（分类） | 宿主报告访问类型和"是否越过文件末尾"，引擎按区域表分类 |
+| 30 | fork 之后 | `case 220` 的子进程分支：`MAP_JIT` 不跨 fork 保留，重新初始化锁、清表、丢弃银行（不 `munmap`）、清监视和回填、重置宿主作用域计数 | 没有 fork | 一边有的功能 | B | 引擎的 `aarch64_shadow_fork_child`，受能力标志 `AARCH64_SHADOW_HOST_FORK_DROPS_CODE` 控制 |
+| 31 | execve 之后 | `fixed_native_reset`（清表、释放页、银行用量归零，另外 `munmap` guest 内存）和 `exec_pending`（`handle_syscall` 末尾清寄存器、从新入口进入） | 没有 execve | 一边有的功能；`munmap` guest 内存是 mm 的事 | B | 引擎的 `aarch64_shadow_reset_all`；不需要标志（Windows 不调用）。注：`fixed_native_reset` 只 `free(p)`，漏释放 `snapshot`、`offset_map`、`stub_pcs` |
+| 32 | 锁 | `engine.lock` 是 worker 传进来的进程锁（`pthread_mutex_t`） | `win_engine.lock`（`SRWLOCK`），同时是进程锁，`KernelBlockHooks` 阻塞时释放它 | 两边都用进程锁，不像 x86 引擎有自己的锁 | A | `AArch64ShadowHost.lock/unlock`，必须是 kernel 阻塞时释放的那一把 |
+
+### 不计入闸门的部分（K：阶段 4 的残留）
+
+| 内容 | macOS | Windows |
+| --- | --- | --- |
+| 建线程 | `fn_clone_thread`、`fn_thread_start`（自己检查 clone 标志、写 tid） | `clone_thread`，经 `GUEST_CLONE_THREAD`（`core/` 已检查标志） |
+| 线程和进程退出 | `handle_syscall` 末尾：robust list、`clear_tid`、`darwin_futex_wake`、线程计数 | `exit_guest`：`windows_thread_clear_tid`、`windows_thread_remove` |
+| 线程相关的 syscall | `set_tid_address`、`set/get_robust_list`、`gettid`、`sched_getaffinity`、`sysinfo` 自己回答 | 经 `win_operation` |
+| 快捷 syscall | `clock_gettime`（113）不保存上下文、不调 `kernel_syscall_exit`，所以这里不是信号投递点；也不检查 `enter_guest_pc_locked` 的返回值（为 0 时跳到地址 0） | 无 |
+| `ppoll(0, 0)` | 有可投递信号时直接 `EINTR` | 无 |
+
+这些在两个 worker 里写法不同，但都是 kernel 语义，合并引擎不需要统一它们：`aarch64_shadow_handle_syscall` 像 x86 一样留在 worker 里，只是把"取影子地址、进入"换成引擎的接口。它们由阶段 4 的剩余工作和 5.3 处理。
+
+### 闸门判定
+
+- **C 类 2 处**（#10、#12），都是 Windows 一侧的缺陷，修正方向明确（取 macOS 的做法），不阻碍合并。上限是 5。
+- **能力标志 1 个**（`AARCH64_SHADOW_HOST_FORK_DROPS_CODE`，#30）。保守地把"宿主能否中断运行中的线程"（#26、#27）也算一个，是 2 个。上限是 3。其余一边有的功能（宿主作用域、execve 复位、故障交给 guest、异步投递）都由调用者是否调用决定，引擎里不需要分支。
+- 可解释的行为差异 1 处（#8），合并时取 Windows 语义。
+
+**结论：闸门通过。** 两份适配的差距和正文估计的一样小：引擎部分逐行对得上，差异集中在写代码的方式、故障的上报方式，以及 macOS 多出来的四个功能。比正文估计大的是 syscall 入口：它不是"阶段 4 之后应当相同"，而是两边都还带着 kernel 语义。这不影响引擎合并，但意味着 5.2 只能把引擎抽出来，`aarch64_shadow_handle_syscall` 要到阶段 4 收尾后才能进骨架。
+
+### 设计：`engine/shadow/aarch64.c`
+
+照 `engine/shadow/x86_64.c` 的形状：一个与宿主无关的模块，宿主原语经一个结构体传入；汇编回调的符号由引擎定义，系统调用回调由 worker 定义。
+
+#### 宿主原语
+
+```c
+// engine/shadow/aarch64.h
+enum {
+    // fork 的子进程里代码银行不可用（Darwin：MAP_JIT 不跨 fork 保留）。
+    AARCH64_SHADOW_HOST_FORK_DROPS_CODE = 1u << 0,
+};
+
+typedef struct {
+    GuestMemory *memory;          // 区域表、guest_memory_data；引擎只读
+    unsigned flags;
+    int watch_enabled;            // 0 时不武装写监视（ELFRUN_CODE_WRITE_WATCH=0）
+    int trace;
+
+    // 可执行内存：size 字节，可读可写可执行（Darwin 是 MAP_JIT），失败返回 NULL。引擎从不释放。
+    void *(*allocate_code)(size_t size);
+    // 本线程开始和结束写代码，成对调用，不嵌套；结束后本线程能执行银行里的代码。
+    // Darwin：pthread_jit_write_protect_np(0) / (1)。Win32：空操作。
+    void (*code_write_begin)(void);
+    void (*code_write_end)(void);
+    // [address, address + size) 里新写的指令对所有核可见（clean D-cache 到 PoU，invalidate I-cache）。
+    // 不负责其他线程的流水线：那由页的 generation 和快路径的 isb 负责（不变）。
+    // Darwin：sys_icache_invalidate。Win32：FlushInstructionCache。
+    void (*flush_code)(void *address, size_t size);
+    // 一个 guest 页（FN_PAGE_SIZE）在宿主上只读或可读写。失败返回 -1；
+    // 引擎在打开监视页失败时调 fatal（今天 macOS 的 release_watch 失败会 abort）。
+    int (*protect_page)(uint64_t guest_page, int writable);
+    // 进程锁：kernel 阻塞前释放、醒来后重新取得的那一把（KernelBlockHooks）。
+    // 翻译、回填、失效、写故障都在它之下。
+    void (*lock)(void);
+    void (*unlock)(void);
+    // 结束进程，不返回。guest_pc 和 address 是诊断用；linux_signal 决定退出码 128 + signal。
+    _Noreturn void (*fatal)(uint64_t guest_pc, uint64_t address, int linux_signal, const char *reason);
+    // 线程状态所属的任务（异步投递和故障信号需要）。
+    KernelTask *(*task_of)(AArch64ThreadState *state);
+} AArch64ShadowHost;
+```
+
+与 `X86ShadowHost` 的区别和理由：`protect_page` 返回错误（macOS 今天检查 `mprotect` 的结果）；锁是必选的且就是进程锁（两个 aarch64 worker 都如此，阻塞时的释放靠它）；x86 不需要 `code_write_*` 和 `flush_code`（x86 的指令缓存与数据一致，也不用 W^X 切换）；`task_of` 是因为 aarch64 的引擎要做 x86 引擎还没做的异步投递和故障信号。
+
+#### 引擎接口
+
+```c
+int  aarch64_shadow_init(const AArch64ShadowHost *host);   // 登记 ExecHooks：invalidate、host_block、host_unblock、translates_all = 1
+// 装载者确定低 4 GiB 窗口之后（进程开始和每次 execve）。bias 为 0 表示不重定向。
+void aarch64_shadow_set_window(uintptr_t fixed_bias, uintptr_t reservation, size_t reservation_size);
+void aarch64_shadow_thread_init(AArch64ThreadState *state, void *dispatch_sp);  // dispatch_sp、fixed_bias、table_base
+void aarch64_shadow_lock(void), aarch64_shadow_unlock(void);
+// 持锁。guest_pc 的影子地址，按需翻译；0 表示不可执行或翻译失败。同时刷新 state->seen_gen。
+uintptr_t aarch64_shadow_enter_pc_locked(AArch64ThreadState *state, uint64_t guest_pc);
+// 不持锁。取影子地址、code_write_end、aarch64_shadow_enter_asm。失败时 fatal。
+_Noreturn void aarch64_shadow_run(AArch64ThreadState *state, uint64_t guest_pc);
+// 宿主内核要直接写 guest 内存的调用前后（#13）。持锁。
+void aarch64_shadow_host_enter(void), aarch64_shadow_host_leave(void);
+// 宿主上报的故障。持不持锁都可以（引擎自己取）。
+typedef struct {
+    uintptr_t host_pc, host_address;
+    enum { AARCH64_ACCESS_READ, AARCH64_ACCESS_WRITE, AARCH64_ACCESS_EXEC } access;
+    int permission;     // 地址有映射但权限不允许（Darwin：DFSC 0x0c..0x0f；Win32：访问违例都算）
+    int past_eof;       // 文件映射越过文件末尾，Linux 上是 SIGBUS
+    int illegal, breakpoint;  // SIGILL / SIGTRAP 一类
+} AArch64ShadowFault;
+typedef enum { AARCH64_FAULT_RETRY, AARCH64_FAULT_REDIRECT, AARCH64_FAULT_UNHANDLED } AArch64FaultAction;
+// RETRY：写监视命中，重新执行；REDIRECT：*resume_pc 是异步信号跳板，宿主把 PC 改过去；
+// UNHANDLED：*linux_signal 是进程该死于的信号。
+AArch64FaultAction aarch64_shadow_fault(AArch64ThreadState *state, const AArch64ShadowFault *fault,
+                                        uintptr_t *resume_pc, int *linux_signal);
+// 宿主让一个运行中的线程停下之后：PC 在影子代码的精确指令边界上且有可投递信号，就返回 1 并给出跳板地址。
+int  aarch64_shadow_interrupt(AArch64ThreadState *state, uintptr_t host_pc, uintptr_t *resume_pc);
+int  aarch64_shadow_guest_pc(uintptr_t host_pc, int exact, uint64_t *guest_pc);
+void aarch64_shadow_reset_all(void);     // execve
+void aarch64_shadow_fork_child(void);    // 仅当 flags 有 FORK_DROPS_CODE；子进程里、单线程时调用
+AArch64ShadowStats aarch64_shadow_stats(void);  // pages、reused_pages、indirect_misses、direct_patches、invalidated_pages、write_watch_faults、bank_bytes
+```
+
+引擎定义汇编需要的 `aarch64_shadow_resolve_indirect`、`_resolve_direct`、`_handle_trap`、`_handle_async_signal`。worker 定义 `aarch64_shadow_handle_syscall`，和 x86 的 `x86_64_shadow_handle_syscall` 一样：保存上下文、取锁、交给 kernel、处理退出和 execve、`kernel_syscall_exit`、`aarch64_shadow_enter_pc_locked`。fork 子进程里重新初始化锁是宿主的事（锁是宿主的），`aarch64_shadow_fork_child` 只管引擎自己的状态和宿主作用域计数。
+
+#### 从两个 worker 搬走的东西
+
+| 搬进引擎 | macOS 来源 | Windows 来源 |
+| --- | --- | --- |
+| 银行、页、回填、监视的数据结构和 `shadow_table`、`page_buckets` | `DarwinCodeBank`、`FixedWatch`、`DirectPatch`、`engine` 的对应字段、`host_scopes`/`blocked_scopes` | `WinCodeBank`、`WinWatch`、`WinDirectPatch`、`win_engine` 的对应字段 |
+| 银行和翻译 | `allocate_bank`、`table_index`、`page_is_immutable`、`translate_page_locked`、`enter_guest_pc_locked` | 同名 |
+| 失效和监视 | `evict_page_from_table`、`release_watch`、`drop_watch_range`、`fixed_native_invalidate`、`arm_watch`、`handle_write_watch_fault`、`fixed_native_host_enter/leave/block/unblock` | `invalidate_range_locked`、`arm_watch_locked`、VEH 里写监视的那一段 |
+| 汇编回调 | `aarch64_shadow_resolve_indirect/direct`、`_handle_trap`、`_handle_async_signal`（连同 `deliver_signals`） | 同名 |
+| 故障和中断 | `find_shadow_guest_pc`、`find_shadow_guest_pc_exact`、`host_to_guest_fault_addr`、`fn_signal_handler` 里分类和"交给 guest"的部分、`interrupt_guest` 里查找和改目标的部分 | 无 |
+| 复位 | `fixed_native_reset` 的前半（表、页、银行）、`case 220` 子进程分支里引擎的部分 | 无 |
+| 线程状态的引擎字段 | `allocate_thread_state` 里 `fixed_bias`、`table_base` 两行 | `alloc_thread_state` 里同样两行 |
+
+留在 worker：装载（`fixed_native_install`、`main`）、guest 内存的 `munmap`、线程结构和栈的分配、`sigaltstack`、`aarch64_shadow_handle_syscall` 及表 K 的全部内容、`report_stats` 的打印、信号处理函数和 VEH 的外壳（解码 ucontext 或 `EXCEPTION_RECORD`，改 PC）。
+
+#### 翻译单元：同时容纳按页和按块（5.2）
+
+两个翻译器的单元不同，而快路径直接读单元的记录：aarch64 的 `bank_indirect` 读 `AArch64ShadowPage` 的前 32 字节（`FN_PAGE_GUEST`、`_SHADOW`、`_OFFSETS`、`_GEN`），x86 的跳转点读银行里块头的 key。所以骨架不能拥有这些记录的布局，只能在它们后面附一段公共部分：
+
+```c
+typedef struct ShadowUnit {
+    uint64_t guest_start, guest_bytes;   // aarch64：页和 FN_PAGE_SIZE；x86：块的 RIP 和长度
+    uintptr_t shadow_start;
+    size_t shadow_bytes;
+    unsigned immutable : 1;
+    struct ShadowUnit *next_in_page;      // 按 guest 页的索引，见下
+    struct ShadowUnit *next_all;
+} ShadowUnit;
+// AArch64ShadowPage { 汇编可见的 32 字节前缀不变; ...; ShadowUnit unit; }
+// X86Block          { ShadowUnit unit; ... }
+```
+
+- **查找**分两层。快表（aarch64 的 `shadow_table`、x86 的 `x86_shadow_table`）属于翻译器，布局由汇编决定，骨架不碰；骨架只经翻译器的 `publish(unit)`、`evict(unit)`、`clear()` 改它。慢路径的精确查找是骨架的"guest 地址到单元"，返回单元后由翻译器求入口：aarch64 是 `shadow_base + offset_map[(pc - page) / 4]`（页内任何字都能进入），x86 要求 `pc == guest_start`。
+- **失效按 guest 地址范围。** 骨架按 guest 页给单元建索引：aarch64 的单元正好一页，x86 的块最多跨两页（`x86_shadow_exec_region` 限 1024 字节）。失效时范围小就逐页查索引，范围大就扫全部单元，这就是 macOS 的 `fixed_native_invalidate` 今天的做法，对 x86 也比现在的"扫全部块加最小最大值预判"好。翻译器在 `ShadowTranslateResult` 里报告 `guest_start`、`guest_bytes`。
+- **版本复用是 aarch64 自己的。** aarch64 按内容（`snapshot` 的 `memcmp`）复用同一页的旧版本，并靠 `generation` 和 `seen_gen` 让其他线程在第一次跳进新代码前执行 `isb`；x86 不复用，用块头 key 让格子失效。这些留在各自的翻译器一侧。
+
+#### 快路径不动
+
+- `arch/aarch64/shadow_entry.S` 和 `shadow_emit.c` 在 5.2 的第 2、3 步里一行不改。汇编依赖的只有：`AArch64ThreadState` 和 `AArch64ShadowPage` 前缀的偏移（`_Static_assert` 已在 `shadow_emit.h`）、`state->table_base` 指向的表、`aarch64_build_bank_header` 填的四个跳板、五个回调的符号名。引擎保持这些全部不变，`shadow_table` 只是从 worker 的 `static` 变成引擎的 `static`。
+- 骨架的 C 代码只在未命中、回填、系统调用、陷入、失效、故障时进入，今天这些路径本来就要切到分发栈、保存全部寄存器、取进程锁；多出来的是经 `AArch64ShadowHost` 的间接调用（每次翻译几次），与翻译一页的成本相比可以忽略。
+- 校验办法：迁移前后对 `shadow_entry.o` 和 `shadow_emit.o` 做 `objdump -d` 比对，应当逐字节相同；对同一个 ELF，`ELFRUN_SYSCALL_STATS` 打印的 pages、indirect_misses、direct_patches 应当相同（翻译和回填是确定的，多线程程序除外）。
+
+#### 迁移顺序和测试
+
+本阶段之后的执行者在其他代理对 `macos/*`、`windows/aarch64_worker.c`、`arch/aarch64` 的改动合入后再开始，按下面的顺序，每步单独提交。
+
+1. **只加文件。** 新增 `engine/shadow/aarch64.c`，内容是 Windows 一侧函数的搬移（Windows 的版本更短，且没有 `ExecHooks` 和宿主作用域的牵连），把 Win32 调用换成 `AArch64ShadowHost`；还不被任何构建使用。`sources.txt` 新增 `[shadow-aarch64]` 段。测试：`tools/check_build.sh` 的检查 B（macOS 编译）和 D（Windows ARM64 链接）。
+2. **Windows ARM64 接入，只搬不改。** `windows/aarch64_worker.c` 删除差异表里"搬进引擎"的部分，实现 `AArch64ShadowHost`。行为与之前相同，包括 #10、#12 的缺陷。测试：检查 D；在真实 Windows ARM64 机器上跑 `tests/windows/run.sh`，失败名单不增加（`tests/windows/smoke_expected_failures.txt`）。这台机器在本环境里没有，提交说明写"未在 Windows ARM64 上运行"，直到有人跑过。
+3. **Windows ARM64 的行为修正，每项一个提交。** (a) 引擎取 macOS 的较新实现：#4 的桶、#7 的大范围失效、#5、#23 的统计。(b) 登记 `ExecHooks`，删除 `win_operation` 里的显式失效（#9，同时消除 #10）。(c) 写故障取 macOS 的判断（#12）。#8 不用改：第 1 步搬来的就是 Windows 的语义。异步投递和故障交给 guest（#26、#28）不在这一步，属 5.4。为 (b)、(c) 各写一个回归用例：两个线程同时写同一个刚执行过的可写可执行页；`mmap(MAP_FIXED, PROT_READ)` 覆盖一个被监视的页后写它，应当得到 `SIGSEGV`。
+4. **macOS 接入，单独提交。** `macos/fixed_native.c` 删除同样的部分，实现 `AArch64ShadowHost`（`MAP_JIT`、`pthread_jit_write_protect_np`、`sys_icache_invalidate`、`mprotect`、进程锁、`diagnostic_fd`），`fn_signal_handler` 和 `interrupt_guest` 改为解码后调用 `aarch64_shadow_fault` 和 `aarch64_shadow_interrupt`；`case 220` 的子进程分支改调 `aarch64_shadow_fork_child`，`fixed_native_reset` 改调 `aarch64_shadow_reset_all`。这一步唯一的行为变化是 #8：引擎在失效时恢复宿主保护，而 macOS 的调用者紧接着还会重设一次，结果相同，只多一次 `mprotect`。它无法拆成单独的提交（引擎只有一种语义），所以在提交说明里写明，并用写监视故障多的程序（Bun，看 `write_watch_faults`）确认没有可测的差别。本环境只能跑检查 B 和 C（编译和链接）。**必须在 Mac 上验证**：
+   - `python3 tests/elf-runtime/suite.py --backend macos-runtime --case loader.fixed-arm64 --case rewrite.elf-jit-shadow-aarch64 --case rewrite.elf-jit-batch-aarch64 --repeat 3`；
+   - 回归套件和 gVisor 的 `fork`、`exec`、`sigaction`、`sigaltstack`、`fault`、`mmap`、`mprotect` 套件，失败名单与迁移前相同；
+   - 从影子引擎里 fork 然后在子进程里执行新代码（覆盖 `aarch64_shadow_fork_child`），从影子引擎里 execve（覆盖 `aarch64_shadow_reset_all`）；
+   - `PERFORMANCE_HANDOFF.md` "路线 B"一节的指标，与迁移前同机交错比较，下降超过 2% 就停：Bun 整条命令墙钟（交错 736.44 ms，轻载 221.37 ms）、Bun 预热后热循环（18.01 和 15.85 ns/轮）、DFG 预热、混合对象形状校验、Claude Code 首个字节（0.974 s）、提示符就绪（1.343 s）、首次输入回显（1.628 s）、Worker CPU（1.44 s）。命令见该文件"重跑命令"一节。热循环一项最能反映快路径是否受影响，它应当在噪声范围内不变。
+5. **收尾。** `grep -n "translate_page_locked\|allocate_bank\|evict_page_from_table\|enter_guest_pc_locked" runtime/` 只在 `engine/shadow/aarch64.c` 里有结果；`engine/shadow/` 不包含宿主头文件；`shadow_abi.h` 的页大小改由构建传入（正文不符之处第 5 条）。
+
+可选但值得做：在 Linux 上给 aarch64 引擎一个最小宿主（`mmap` 加 `SIGSEGV`，4 KiB 页），用 `qemu-aarch64` 用户态或 aarch64 CI 机器跑翻译、回填、失效和写监视的单元测试。这是本环境里唯一能真正执行这份引擎的办法，阶段 6 的 Linux 宿主也会用到它。
+
+### x86 与 aarch64 共用骨架
+
+**建议共用机制，不共用引擎。** 先按上文得到 `engine/shadow/aarch64.c`，与 `x86_64.c` 并列；两份都稳定后，再把下列机制抽成两者都调用的小模块，作为单独的、不改行为的一步：
+
+| 机制 | 今天 | 共用后 |
+| --- | --- | --- |
+| 代码银行 | x86：最多 32 个，靠近 guest 代码分配，头部桩、格子从末端向下长；aarch64：链表，无上限，头部一页 | `shadow_bank.c`：从宿主分配、按字节递增、写入时经 `code_write_begin/end` 和 `flush_code`。头部内容和格子区由翻译器决定 |
+| 写监视和宿主作用域 | 三份：x86 的散列表（`WatchPage`，最好的一份）、`fixed_native.c` 的数组、`guest_code.c` 的数组；宿主作用域只有后两份 | `shadow_watch.c`：散列表加宿主作用域计数，页大小作参数。5.5 的原地引擎也用它，第三份随之消失。注意 x86 引擎今天没有宿主作用域：Linux 的 x86 worker 若把 guest 指针直接交给 `read(2)`，写进被监视页会得到 `EFAULT`，值得在 Linux 上写个用例确认 |
+| 回填日志 | x86：链表，记 4 字节 rel32；aarch64：数组，记 4 字节指令 | `shadow_patch.c`：记地址、原字节（最多 8 字节）、目标的 guest 范围；撤销是"把原字节写回并刷新" |
+| 按 guest 范围失效 | x86：扫全部块；aarch64：逐页或扫表 | 上文的按页单元索引 |
+| 统计 | 各自的结构 | 公共前缀（单元数、回填、失效、写故障、银行字节），各自再加字段 |
+
+**不共用的**：快表及其发布和淘汰（布局由各自的汇编决定）、单元记录里汇编可见的部分、翻译请求和结果、aarch64 的版本复用和 generation、x86 的格子和 AOT 镜像（`x86_64_image.c` 依赖银行的精确布局）。
+
+**为什么不做正文目标里的 `ShadowTranslator` 函数表。** 5.3 定下"一个宿主架构的构建产物只链接它能运行的翻译器"，所以运行时永远只有一个翻译器；函数表只在跨架构翻译时才有用，而那不在本计划内。用编译期选择（每个架构一个引擎文件，调用公共模块）就够了，也保证公共模块里没有经函数指针的热调用。快路径本来就在两份汇编里，不经过任何 C 代码，共用与否都不影响它；共用的模块只在未命中以后才被调用。验收照旧：x86 对照本文进度注里的数字（fib、qsort、函数指针调用、直接调用加返回），aarch64 对照 `PERFORMANCE_HANDOFF.md`，各自下降不超过 2%。
