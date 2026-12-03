@@ -91,7 +91,15 @@
 
 worker 的装配：`ELFRUN_ROOT`（默认 `/`）挂在 `/`，`/proc`、`/dev`、`/sys` 是 core 的虚拟文件系统，宿主 `/dev` 作 devfs 的后备，etc 默认文件作 `/` 的后备（rootfs 里没有 `resolv.conf` 时）。所有文件 syscall 经 `core/sys_file.c`（`GuestHost.kernel_files`），worker 不再处理任何文件操作。程序和 `PT_INTERP` 指名的解释器都经挂载表读入，解释器的基址经 `AT_BASE` 交给它，AOT 模式下两个镜像都预翻译并缓存。`tests/linux/run.sh` 用宿主的 glibc 动态链接程序（smoke、`/bin/echo`、`/bin/ls`）、受限根和可选的 Alpine minirootfs（`ELFRUN_TEST_ROOTFS`）验证。
 
-还没有做的，按顺序：线程（`clone` 时每个宿主线程调用引擎的 `attach`）；guest 信号投递（信号帧在 `abi/` 里，阶段 2.5）；`fork` 和 `execve`（`execve` 重置翻译，再以新的入口和栈调用 `enter`）。这些都只改 `linux/`，`core/` 的改动只有缺陷修复。
+**线程、`fork`、`vfork`、`execve`（已完成）。** 标志校验和参数顺序在 `core/sys_task.c`（`kernel_clone_decode`，两个架构共用，Windows worker 也改用它），`*_SETTID` 的写入在 `core/linux.c`；`execve` 要运行什么在 `core/sys_exec.c`（经挂载表打开、执行权限、Linux 规则的 `#!`、拷出 argv 和 envp；macOS 的 `parse_shebang` 改用同一个 `kernel_exec_shebang`）。worker 这边：
+
+- 线程：每个 guest 线程一个 pthread，调度栈在线程自己的栈帧里；引擎接口是 `attach`、`clone`、`enter`、`detach`（`linux/engine.h`）。进程锁兼作新线程的起跑闸门：`clone` 返回之前子线程不运行 guest 代码。最后一个线程退出时进程退出。
+- 地址空间：`LinuxAddressSpace` 带读写锁。改映射的函数在写锁下把宿主映射和 `GuestMemory` 一起改完；引擎在另一个线程上翻译代码时持读锁（`X86ShadowHost.lock_memory`，与 Windows 的 `memory_lock` 同一个模型）。
+- `fork`：宿主 `fork`，引擎锁经 `pthread_atfork` 保持一致。
+- `vfork`：子进程在父进程的线程和内存里运行，`VforkParent` 存下父进程的引擎状态、fd 表副本、当前目录、umask 和信号处置；子进程 `execve`（准备成功之后）或退出时 worker 才真正 `fork`，新进程继续作子进程，原进程恢复父进程的状态，`vfork` 返回子进程的 pid。`posix_spawn` 因此能报告子进程里 `execve` 的错误。
+- `execve`：`linux/program.c` 分两步，准备（规划 ELF、读解释器，不改进程）和安装（栈、镜像、`brk`、vDSO、初始栈）；之间 worker 清空 guest 内存、关闭 close-on-exec、把已处理的信号复位为默认。`/proc/self/exe` 是指向可执行文件打开描述的魔术链接。
+
+还没有做的：guest 信号投递（信号帧在 `abi/` 里，阶段 2.5）；其余见 90-known-defects.md。这些都只改 `linux/`，`core/` 的改动只有缺陷修复。
 
 **原地执行引擎。** 阶段 5.5 之后 native 引擎的宿主相关部分只剩可执行内存的写入开关、故障捕获和进入返回的汇编。Linux aarch64 宿主上它只需要 `host/linux/` 提供这几项，是 Linux 宿主上最先能跑起来的引擎；x86-64 宿主同理。它不是本步骤的完成条件，但前置探针里 x18 的结论同样适用于它。
 

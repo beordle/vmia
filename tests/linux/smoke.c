@@ -8,12 +8,16 @@
 //   smoke fault      dereference a null pointer
 //   smoke insn       run the instructions an instruction policy covers (CPUID, RDTSC, RDTSCP,
 //                    RDRAND) and print what they return, for tests/linux/run.sh to compare
+//   smoke child X    print "child X" and exit with status 3: what the process checks execute
 
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
+#include <pthread.h>
 #include <signal.h>
+#include <spawn.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -25,6 +29,7 @@
 #include <sys/statfs.h>
 #include <sys/syscall.h>
 #include <sys/utsname.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -271,6 +276,98 @@ static void check_process(void) {
     report("getcwd", getcwd(cwd, sizeof(cwd)) && cwd[0] == '/', "getcwd");
 }
 
+// ---- Threads and processes ------------------------------------------------------------------------
+
+extern char **environ;
+
+enum { THREADS = 4, ROUNDS = 20000 };
+static pthread_mutex_t counter_lock = PTHREAD_MUTEX_INITIALIZER;
+static long counter;
+
+static void *count_up(void *argument) {
+    thread_local_value += (int)(intptr_t)argument; // each thread has its own
+    for (int i = 0; i < ROUNDS; ++i) {
+        pthread_mutex_lock(&counter_lock);
+        ++counter;
+        pthread_mutex_unlock(&counter_lock);
+    }
+    long own_tid = syscall(SYS_gettid) != getpid();
+    return (void *)(intptr_t)(thread_local_value * 2 + own_tid);
+}
+
+static void check_threads(void) {
+    pthread_t threads[THREADS];
+    int created = 0;
+    for (intptr_t i = 0; i < THREADS; ++i) created += !pthread_create(&threads[i], NULL, count_up, (void *)i);
+    report("pthread-create", created == THREADS, "pthread_create");
+    long results = 0;
+    for (int i = 0; i < created; ++i) {
+        void *result;
+        if (!pthread_join(threads[i], &result)) results += (intptr_t)result;
+    }
+    // (7 + i) * 2 + 1 for i = 0..3
+    report("pthread-join", results == 2 * (4 * 7 + 6) + THREADS, "thread results");
+    report("pthread-mutex", counter == THREADS * ROUNDS, "lost increments");
+    report("thread-local", thread_local_value == 8, "the main thread's TLS changed");
+}
+
+// What a child process exits with, or -1.
+static int exit_status(pid_t pid) {
+    int status;
+    if (pid < 0 || waitpid(pid, &status, 0) != pid) return -1;
+    return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+}
+
+static void check_processes(void) {
+    int ends[2];
+    char text[8] = {0};
+    if (pipe(ends)) ends[0] = ends[1] = -1;
+    pid_t pid = fork();
+    if (pid == 0) {
+        _exit(write(ends[1], "fork", 4) == 4 ? 7 : 1);
+    }
+    int status = exit_status(pid);
+    report("fork", status == 7 && read(ends[0], text, sizeof(text) - 1) == 4 && !strcmp(text, "fork"), "fork child");
+    close(ends[0]);
+    close(ends[1]);
+
+    struct pollfd watched[1];
+    if (pipe(ends)) ends[0] = ends[1] = -1;
+    watched[0] = (struct pollfd){.fd = ends[0], .events = POLLIN};
+    int idle = poll(watched, 1, 10);
+    int written = write(ends[1], "x", 1) == 1;
+    int ready = poll(watched, 1, 1000);
+    report("poll", idle == 0 && written && ready == 1 && (watched[0].revents & POLLIN), "pipe readiness");
+    close(ends[0]);
+    close(ends[1]);
+
+    // A vfork child shares memory with its waiting parent until it exits or calls execve.
+    volatile int shared = 0;
+    pid = vfork();
+    if (pid == 0) {
+        shared = 5;
+        _exit(4);
+    }
+    status = exit_status(pid);
+    report("vfork", status == 4 && shared == 5, "the parent does not see the child's write");
+
+    // execve of this program again, through the magic link /proc/self/exe.
+    char *child[] = {"smoke", "child", "exec", NULL};
+    pid = fork();
+    if (pid == 0) {
+        execve("/proc/self/exe", child, environ);
+        _exit(1);
+    }
+    report("execve", exit_status(pid) == 3, "the program did not run again");
+
+    int spawned = posix_spawn(&pid, "/proc/self/exe", NULL, NULL, child, environ);
+    report("posix-spawn", !spawned && exit_status(pid) == 3, "posix_spawn");
+    char *missing[] = {"missing", NULL};
+    spawned = posix_spawn(&pid, "/does/not/exist", NULL, NULL, missing, environ);
+    if (!spawned) exit_status(pid);
+    report("posix-spawn-missing", spawned == ENOENT, "posix_spawn did not report ENOENT");
+}
+
 static int run_policed_instructions(void) {
     unsigned eax = 1, ebx, ecx = 0, edx;
     __asm__ volatile("cpuid" : "+a"(eax), "=b"(ebx), "+c"(ecx), "=d"(edx));
@@ -293,6 +390,10 @@ static int run_policed_instructions(void) {
 int main(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[1], "exit")) return atoi(argv[2]);
     if (argc == 2 && !strcmp(argv[1], "insn")) return run_policed_instructions();
+    if (argc == 3 && !strcmp(argv[1], "child")) {
+        printf("child %s\n", argv[2]);
+        return 3;
+    }
     if (argc == 2 && !strcmp(argv[1], "fault")) {
         volatile int *null = NULL;
         return *null;
@@ -304,6 +405,8 @@ int main(int argc, char **argv) {
     check_filesystem();
     check_time();
     check_process();
+    check_threads();
+    check_processes();
     printf("%s\n", failures ? "FAILED" : "PASSED");
     return failures != 0;
 }

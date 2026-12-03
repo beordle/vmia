@@ -29,6 +29,8 @@ core/netlink.c
 core/fd_table.c
 core/fs.c
 core/sys_file.c
+core/sys_task.c
+core/sys_exec.c
 core/file_io.c
 core/fd_events.c
 core/socket.c
@@ -128,5 +130,6 @@ windows/aarch64_worker.c
 [linux-x86_64]
 linux/worker.c
 linux/memory.c
+linux/program.c
 linux/thread.c
 linux/shadow.c

@@ -1,0 +1,46 @@
+#include "sys_task.h"
+#include "errno_map.h"
+
+enum {
+    LINUX_SIGCHLD = 17,
+    // The tid bookkeeping core/ does for any task (core/linux.c, clone_guest), and SETTLS, which the
+    // host applies to the new task.
+    TID_FLAGS = KERNEL_CLONE_SETTLS | KERNEL_CLONE_PARENT_SETTID | KERNEL_CLONE_CHILD_CLEARTID |
+                KERNEL_CLONE_CHILD_SETTID,
+    // A thread shares everything a host thread shares. SYSVSEM's undo lists are per process here
+    // anyway; DETACHED is ignored by Linux.
+    THREAD_REQUIRED = KERNEL_CLONE_VM | KERNEL_CLONE_FS | KERNEL_CLONE_FILES | KERNEL_CLONE_SIGHAND |
+                      KERNEL_CLONE_THREAD,
+    THREAD_ALLOWED = THREAD_REQUIRED | KERNEL_CLONE_SYSVSEM | KERNEL_CLONE_DETACHED | TID_FLAGS,
+    // A process gets copies; CLONE_VM only with CLONE_VFORK.
+    PROCESS_ALLOWED = KERNEL_CSIGNAL | KERNEL_CLONE_VM | KERNEL_CLONE_VFORK | KERNEL_CLONE_SYSVSEM |
+                      KERNEL_CLONE_DETACHED | TID_FLAGS,
+};
+
+int kernel_clone_decode(GuestMachine machine, const uint64_t raw[6], KernelCloneArgs *out) {
+    uint64_t flags = raw[0];
+    *out = (KernelCloneArgs){
+        .flags = flags,
+        .stack = raw[1],
+        .parent_tid = raw[2],
+        .child_tid = machine == GUEST_AARCH64 ? raw[4] : raw[3],
+        .tls = machine == GUEST_AARCH64 ? raw[3] : raw[4],
+    };
+    // Linux's own rules (kernel/fork.c, copy_process).
+    if ((flags & KERNEL_CLONE_THREAD) && !(flags & KERNEL_CLONE_SIGHAND)) return -LINUX_EINVAL;
+    if ((flags & KERNEL_CLONE_SIGHAND) && !(flags & KERNEL_CLONE_VM)) return -LINUX_EINVAL;
+    if (flags & KERNEL_CLONE_THREAD) {
+        if ((flags & THREAD_REQUIRED) != THREAD_REQUIRED || (flags & ~(uint64_t)THREAD_ALLOWED))
+            return -LINUX_ENOSYS;
+        return KERNEL_TASK_THREAD;
+    }
+    if (flags & ~(uint64_t)PROCESS_ALLOWED) return -LINUX_ENOSYS;
+    if ((flags & KERNEL_CLONE_VM) && !(flags & KERNEL_CLONE_VFORK)) return -LINUX_ENOSYS;
+    return KERNEL_TASK_PROCESS;
+}
+
+KernelCloneArgs kernel_clone_fork(int vfork) {
+    return (KernelCloneArgs){
+        .flags = LINUX_SIGCHLD | (vfork ? KERNEL_CLONE_VM | KERNEL_CLONE_VFORK : 0),
+    };
+}

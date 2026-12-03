@@ -86,6 +86,10 @@ const GuestFdResource *guest_fd_get(const GuestFdTable *table, int fd);
 // Take an owned reference before dropping the lock. Release it after reacquiring the lock.
 GuestFileDescription *guest_fd_acquire(const GuestFdTable *table, int fd);
 const GuestFdResource *guest_file_resource(const GuestFileDescription *file);
+// An open file that is in no descriptor yet, with one reference; takes over `resource` even on
+// failure (NULL).
+GuestFileDescription *guest_file_create(GuestFdTable *table, GuestFdResource resource);
+GuestFileDescription *guest_file_retain(GuestFileDescription *file);
 void guest_file_release(GuestFileDescription *file);
 // Closes a resource that is not (or no longer) in an open file.
 void guest_resource_close(GuestFdResource resource);
@@ -97,6 +101,13 @@ int guest_fd_add(GuestFdTable *table, GuestFdResource resource, unsigned flags);
 int guest_fd_add_file(GuestFdTable *table, GuestFileDescription *file, unsigned flags);
 int guest_fd_close(GuestFdTable *table, int fd);
 void guest_fd_close_on_exec(GuestFdTable *table);
+// `copy` gets the descriptors of `table`, each with a reference of its own: what a new process
+// started with vfork has, until it calls execve or exits.
+void guest_fd_table_copy(const GuestFdTable *table, GuestFdTable *copy);
+// Closes every descriptor of `table`.
+void guest_fd_table_close_all(GuestFdTable *table);
+// Closes every descriptor of `table` and moves `saved` (a copy) into it.
+void guest_fd_table_restore(GuestFdTable *table, GuestFdTable *saved);
 int guest_fd_get_flags(const GuestFdTable *table, int fd);
 int guest_fd_set_flags(GuestFdTable *table, int fd, unsigned flags);
 int guest_fd_dup(GuestFdTable *table, int fd, int first, unsigned flags);

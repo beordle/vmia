@@ -48,6 +48,8 @@ void kernel_vfs_init(KernelVfs *vfs, GuestMachine machine, unsigned mount_flags,
 
 void kernel_vfs_set_process_info(KernelVfs *vfs, const char *exe_path,
                                  size_t argc, char *const argv[]);
+// The executable as it is open, for /proc/self/exe (kernel_procfs_set_executable).
+void kernel_vfs_set_executable(KernelVfs *vfs, GuestFileDescription *file);
 
 // Mounts the file systems mount_flags selects into `files`. Returns 0, or -LINUX_ENOMEM when the
 // mount table is full.

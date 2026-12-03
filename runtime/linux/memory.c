@@ -4,6 +4,7 @@
 #include "../core/mm.h"
 
 #include <errno.h>
+#include <pthread.h>
 #include <sys/mman.h>
 
 #ifndef MAP_FIXED_NOREPLACE
@@ -15,7 +16,13 @@ static const uint64_t low_2g = UINT64_C(0x80000000);
 
 void linux_memory_init(LinuxAddressSpace *space, uint64_t low, uint64_t high) {
     *space = (LinuxAddressSpace){.memory = {.page_size = 4096}, .low = low, .high = high};
+    pthread_rwlock_init(&space->lock, NULL);
 }
+
+void linux_memory_read_lock(LinuxAddressSpace *space) { pthread_rwlock_rdlock(&space->lock); }
+void linux_memory_read_unlock(LinuxAddressSpace *space) { pthread_rwlock_unlock(&space->lock); }
+static void change_begin(LinuxAddressSpace *space) { pthread_rwlock_wrlock(&space->lock); }
+static void change_end(LinuxAddressSpace *space) { pthread_rwlock_unlock(&space->lock); }
 
 static uint64_t page_mask(const LinuxAddressSpace *space) { return space->memory.page_size - 1; }
 
@@ -80,7 +87,7 @@ static int64_t record_mapping(LinuxAddressSpace *space, int64_t address, uint64_
     return address;
 }
 
-int64_t linux_memory_map(LinuxAddressSpace *space, const uint64_t args[6], int host_fd) {
+static int64_t map(LinuxAddressSpace *space, const uint64_t args[6], int host_fd) {
     uint64_t start = args[0], length = args[1], protection = args[2], flags = args[3], offset = args[5];
     uint64_t mask = page_mask(space);
     if (!(flags & (MAP_SHARED | MAP_PRIVATE)) || !length || length > UINT64_MAX - mask || (offset & mask))
@@ -105,7 +112,7 @@ int64_t linux_memory_map(LinuxAddressSpace *space, const uint64_t args[6], int h
     return record_mapping(space, address, size, permissions);
 }
 
-int linux_memory_unmap(LinuxAddressSpace *space, uint64_t start, uint64_t size) {
+static int unmap(LinuxAddressSpace *space, uint64_t start, uint64_t size) {
     uint64_t mask = page_mask(space);
     if ((start & mask) || !size || size > UINT64_MAX - mask) return -LINUX_EINVAL;
     size = (size + mask) & ~mask;
@@ -118,7 +125,7 @@ int linux_memory_unmap(LinuxAddressSpace *space, uint64_t start, uint64_t size) 
     return mm_record_unmap(&space->memory, start, size);
 }
 
-int linux_memory_protect(LinuxAddressSpace *space, uint64_t start, uint64_t size, uint64_t protection) {
+static int protect(LinuxAddressSpace *space, uint64_t start, uint64_t size, uint64_t protection) {
     uint64_t mask = page_mask(space);
     if ((start & mask) || size > UINT64_MAX - mask) return -LINUX_EINVAL;
     if (protection & ~(uint64_t)PROT_MASK) return -LINUX_EINVAL;
@@ -136,7 +143,7 @@ int linux_memory_protect(LinuxAddressSpace *space, uint64_t start, uint64_t size
     return mm_record_protect(&space->memory, start, size, permissions);
 }
 
-int64_t linux_memory_remap(LinuxAddressSpace *space, const uint64_t args[6]) {
+static int64_t remap(LinuxAddressSpace *space, const uint64_t args[6]) {
     uint64_t old = args[0], old_length = args[1], new_length = args[2], flags = args[3], target = args[4];
     uint64_t mask = page_mask(space);
     if ((old & mask) || !old_length || !new_length || old_length > UINT64_MAX - mask ||
@@ -182,7 +189,7 @@ int64_t linux_memory_remap(LinuxAddressSpace *space, const uint64_t args[6]) {
     return error ? error : (int64_t)destination;
 }
 
-int linux_memory_advise(LinuxAddressSpace *space, uint64_t start, uint64_t size, uint64_t advice) {
+static int advise(LinuxAddressSpace *space, uint64_t start, uint64_t size, uint64_t advice) {
     uint64_t mask = page_mask(space);
     if ((start & mask) || size > UINT64_MAX - mask) return -LINUX_EINVAL;
     size = (size + mask) & ~mask;
@@ -192,7 +199,7 @@ int linux_memory_advise(LinuxAddressSpace *space, uint64_t start, uint64_t size,
     return madvise((void *)(uintptr_t)start, (size_t)size, (int)advice) ? -errno : 0;
 }
 
-uint64_t linux_memory_brk(LinuxAddressSpace *space, uint64_t request) {
+static uint64_t brk(LinuxAddressSpace *space, uint64_t request) {
     uint64_t mask = page_mask(space);
     if (request < space->brk_start || request > space->high) return space->brk;
     uint64_t current_end = (space->brk + mask) & ~mask, wanted_end = (request + mask) & ~mask;
@@ -203,14 +210,14 @@ uint64_t linux_memory_brk(LinuxAddressSpace *space, uint64_t request) {
                                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
         if (record_mapping(space, address, size, GUEST_READ | GUEST_WRITE | GUEST_ANONYMOUS) < 0)
             return space->brk;
-    } else if (wanted_end < current_end && linux_memory_unmap(space, wanted_end, current_end - wanted_end)) {
+    } else if (wanted_end < current_end && unmap(space, wanted_end, current_end - wanted_end)) {
         return space->brk;
     }
     space->brk = request;
     return request;
 }
 
-int64_t linux_memory_reserve(LinuxAddressSpace *space, uint64_t start, uint64_t size, int fixed) {
+static int64_t reserve(LinuxAddressSpace *space, uint64_t start, uint64_t size, int fixed) {
     const uint64_t protection = PROT_READ | PROT_WRITE, flags = MAP_PRIVATE | MAP_ANONYMOUS;
     int64_t address;
     if (fixed) {
@@ -223,10 +230,76 @@ int64_t linux_memory_reserve(LinuxAddressSpace *space, uint64_t start, uint64_t 
     return record_mapping(space, address, size, GUEST_READ | GUEST_WRITE);
 }
 
-int64_t linux_memory_map_stack(LinuxAddressSpace *space, uint64_t size) {
+static int64_t map_stack(LinuxAddressSpace *space, uint64_t size) {
     int64_t address = place(space, 0, space->low, space->high, size, PROT_READ | PROT_WRITE,
                             MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK, -1, 0);
     if (address >= 0)
         space->memory.stack = (GuestRegion){{(uint64_t)address}, size, GUEST_READ | GUEST_WRITE};
     return address;
+}
+
+// The interface: each change to the address space happens whole under the write lock, so that a
+// reader never sees a mapping the host has changed but GuestMemory has not, or the reverse.
+
+int64_t linux_memory_map(LinuxAddressSpace *space, const uint64_t args[6], int host_fd) {
+    change_begin(space);
+    int64_t result = map(space, args, host_fd);
+    change_end(space);
+    return result;
+}
+
+int linux_memory_unmap(LinuxAddressSpace *space, uint64_t start, uint64_t size) {
+    change_begin(space);
+    int result = unmap(space, start, size);
+    change_end(space);
+    return result;
+}
+
+void linux_memory_reset(LinuxAddressSpace *space) {
+    change_begin(space);
+    unmap(space, space->low, space->high - space->low);
+    space->brk_start = space->brk = 0;
+    change_end(space);
+}
+
+int linux_memory_protect(LinuxAddressSpace *space, uint64_t start, uint64_t size, uint64_t protection) {
+    change_begin(space);
+    int result = protect(space, start, size, protection);
+    change_end(space);
+    return result;
+}
+
+int64_t linux_memory_remap(LinuxAddressSpace *space, const uint64_t args[6]) {
+    change_begin(space);
+    int64_t result = remap(space, args);
+    change_end(space);
+    return result;
+}
+
+int linux_memory_advise(LinuxAddressSpace *space, uint64_t start, uint64_t size, uint64_t advice) {
+    change_begin(space);
+    int result = advise(space, start, size, advice);
+    change_end(space);
+    return result;
+}
+
+uint64_t linux_memory_brk(LinuxAddressSpace *space, uint64_t request) {
+    change_begin(space);
+    uint64_t result = brk(space, request);
+    change_end(space);
+    return result;
+}
+
+int64_t linux_memory_reserve(LinuxAddressSpace *space, uint64_t start, uint64_t size, int fixed) {
+    change_begin(space);
+    int64_t result = reserve(space, start, size, fixed);
+    change_end(space);
+    return result;
+}
+
+int64_t linux_memory_map_stack(LinuxAddressSpace *space, uint64_t size) {
+    change_begin(space);
+    int64_t result = map_stack(space, size);
+    change_end(space);
+    return result;
 }

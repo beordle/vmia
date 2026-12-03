@@ -18,6 +18,7 @@
 #include "../host/posix/content_cache.h"
 
 #include <asm/prctl.h>
+#include <pthread.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -33,29 +34,26 @@ _Static_assert(offsetof(LinuxGuestThread, self) == X86_THREAD_BLOCK_SELF, "threa
 
 enum {
     PAGE_BYTES = 4096,
-    DISPATCH_STACK_BYTES = 1 << 20, // the host stack the engine and the kernel layer run on
     EXIT_WORKER_FAILURE = 125,
 };
 
 static struct {
     LinuxSyscallHandler handler;
-    uint64_t guest_low, guest_high;
-    const GuestCodeImage *images; // AOT: what x86_shadow_translate_image translates
-    size_t image_count;
+    LinuxAddressSpace *space;
 } engine;
 
 static const char cache_kind[] = "x86-64-image";
 
-// Each guest thread's translator state and the host stack its engine code runs on. The state is
-// first: the thread block's engine_state points to both.
+// Each guest thread's translator state and the top of the host stack its engine code runs on. The
+// state is first: the thread block's engine_state points to both.
 typedef struct {
     _Alignas(16) X86ThreadState state;
-    unsigned char *dispatch_stack;
+    void *dispatch_top;
 } ShadowThread;
 
 static void *allocate_code(uintptr_t address, size_t size) {
     // Code banks never go inside the guest's address range: the guest could map over them.
-    if (address && address + size > engine.guest_low && address < engine.guest_high) return NULL;
+    if (address && address + size > engine.space->low && address < engine.space->high) return NULL;
     void *code = mmap((void *)address, size, PROT_READ | PROT_WRITE | PROT_EXEC,
                       MAP_PRIVATE | MAP_ANONYMOUS | (address ? MAP_FIXED_NOREPLACE : 0), -1, 0);
     if (code == MAP_FAILED) return NULL;
@@ -100,6 +98,9 @@ static void cache_store(const unsigned char key[32], const void *data, size_t si
     posix_content_cache_store(cache_kind, key, data, size);
 }
 
+static void lock_memory(void) { linux_memory_read_lock(engine.space); }
+static void unlock_memory(void) { linux_memory_read_unlock(engine.space); }
+
 static void on_fault(int signal, siginfo_t *info, void *context) {
     (void)context;
     if (signal == SIGSEGV && info->si_code == SEGV_ACCERR && x86_shadow_write_fault((uintptr_t)info->si_addr))
@@ -111,10 +112,11 @@ static void on_fault(int signal, siginfo_t *info, void *context) {
 
 static const char *shadow_init(const LinuxEngineConfig *config) {
     engine.handler = config->handler;
-    engine.guest_low = config->guest_low;
-    engine.guest_high = config->guest_high;
+    engine.space = config->space;
     const X86ShadowHost host = {
-        .memory = config->memory,
+        .memory = &config->space->memory,
+        .lock_memory = lock_memory,
+        .unlock_memory = unlock_memory,
         .allocate_code = allocate_code,
         .protect_page = protect_page,
         .fault = fault,
@@ -125,6 +127,9 @@ static const char *shadow_init(const LinuxEngineConfig *config) {
         .trace = getenv("ELFRUN_SHADOW_TRACE") != NULL,
     };
     if (x86_shadow_init(&host)) return "cannot start the shadow engine";
+    // The worker forks (guest fork): the child must not inherit the engine's lock held.
+    if (pthread_atfork(x86_shadow_lock, x86_shadow_unlock, x86_shadow_unlock))
+        return "cannot register the engine's fork handlers";
     struct sigaction action = {.sa_sigaction = on_fault, .sa_flags = SA_SIGINFO | SA_ONSTACK};
     sigemptyset(&action.sa_mask);
     const int caught[] = {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP};
@@ -133,37 +138,72 @@ static const char *shadow_init(const LinuxEngineConfig *config) {
     return NULL;
 }
 
-static const char *aot_init(const LinuxEngineConfig *config) {
-    const char *error = shadow_init(config);
-    if (error) return error;
-    engine.images = config->images;
-    engine.image_count = config->image_count;
-    return NULL;
+static ShadowThread *shadow_of(LinuxGuestThread *thread) { return (ShadowThread *)thread->engine_state; }
+
+static ShadowThread *new_shadow_thread(void) {
+    ShadowThread *shadow = aligned_alloc(16, sizeof(*shadow));
+    if (shadow) memset(shadow, 0, sizeof(*shadow));
+    return shadow;
 }
 
-static int shadow_attach(LinuxGuestThread *thread) {
-    ShadowThread *shadow = aligned_alloc(16, sizeof(*shadow));
-    if (!shadow) return -LINUX_ENOMEM;
-    shadow->dispatch_stack = malloc(DISPATCH_STACK_BYTES);
-    int error = shadow->dispatch_stack ? linux_thread_prepare(thread) : -LINUX_ENOMEM;
-    if (!error && syscall(SYS_arch_prctl, ARCH_SET_GS, (unsigned long)(uintptr_t)thread)) error = -LINUX_EPERM;
+static int shadow_attach(LinuxGuestThread *thread, void *dispatch_top) {
+    ShadowThread *shadow = shadow_of(thread);
+    int created = !shadow;
+    if (created && !(shadow = new_shadow_thread())) return -LINUX_ENOMEM;
+    int error = linux_thread_prepare(thread);
+    if (!error && syscall(SYS_arch_prctl, ARCH_SET_GS, (unsigned long)(uintptr_t)thread)) {
+        linux_thread_release(thread);
+        error = -LINUX_EPERM;
+    }
     if (error) {
-        free(shadow->dispatch_stack);
-        free(shadow);
+        if (created) free(shadow);
         return error;
     }
+    shadow->dispatch_top = dispatch_top;
+    shadow->state.dispatch_sp = dispatch_top;
     thread->engine_state = &shadow->state;
     return 0;
 }
 
-static ShadowThread *shadow_of(LinuxGuestThread *thread) { return (ShadowThread *)thread->engine_state; }
-
-static _Noreturn void shadow_enter(LinuxGuestThread *thread, uint64_t entry, uint64_t sp) {
+static _Noreturn void shadow_enter(LinuxGuestThread *thread, const LinuxProgram *program) {
     ShadowThread *shadow = shadow_of(thread);
-    uintptr_t top = ((uintptr_t)shadow->dispatch_stack + DISPATCH_STACK_BYTES) & ~(uintptr_t)15;
-    x86_shadow_thread_init(&shadow->state, (void *)top, entry, sp);
+    x86_shadow_thread_init(&shadow->state, shadow->dispatch_top, program->entry, program->sp);
     shadow->state.fs_base = thread->guest_fs;
-    x86_64_shadow_enter_asm(&shadow->state, x86_shadow_lookup_or_translate(entry));
+    x86_64_shadow_enter_asm(&shadow->state, x86_shadow_lookup_or_translate(program->entry));
+}
+
+static _Noreturn void aot_enter(LinuxGuestThread *thread, const LinuxProgram *program) {
+    for (size_t i = 0; i < program->image_count; ++i) x86_shadow_translate_image(&program->images[i]);
+    shadow_enter(thread, program);
+}
+
+static int shadow_clone(LinuxGuestThread *parent, LinuxGuestThread *child, uint64_t stack) {
+    ShadowThread *shadow = new_shadow_thread();
+    if (!shadow) return -LINUX_ENOMEM;
+    x86_shadow_thread_clone(&shadow->state, &shadow_of(parent)->state, NULL, stack);
+    shadow->state.fs_base = child->guest_fs;
+    child->engine_state = &shadow->state;
+    return 0;
+}
+
+static void shadow_restore(LinuxGuestThread *thread, LinuxGuestThread *saved) {
+    ShadowThread *current = shadow_of(thread), *copy = shadow_of(saved);
+    x86_shadow_thread_clone(&current->state, &copy->state, current->dispatch_top, 0);
+    free(copy);
+    saved->engine_state = NULL;
+}
+
+static void shadow_set_stack(LinuxGuestThread *thread, uint64_t sp) { shadow_of(thread)->state.saved_rsp = sp; }
+
+static _Noreturn void shadow_resume(LinuxGuestThread *thread) {
+    X86ThreadState *state = &shadow_of(thread)->state;
+    x86_64_shadow_enter_asm(state, x86_shadow_lookup_or_translate(state->saved_rip));
+}
+
+static void shadow_detach(LinuxGuestThread *thread) {
+    linux_thread_release(thread);
+    free(shadow_of(thread));
+    thread->engine_state = NULL;
 }
 
 // Called by the syscall trampoline of translated code (arch/x86_64/shadow_entry.S), on the
@@ -182,21 +222,26 @@ uintptr_t x86_64_shadow_handle_syscall(X86ThreadState *state, uint64_t next_rip)
     return x86_shadow_lookup_or_translate(state->saved_rip);
 }
 
-static _Noreturn void aot_enter(LinuxGuestThread *thread, uint64_t entry, uint64_t sp) {
-    for (size_t i = 0; i < engine.image_count; ++i) x86_shadow_translate_image(&engine.images[i]);
-    shadow_enter(thread, entry, sp);
-}
-
 const LinuxEngine linux_shadow_engine = {
     .name = "shadow",
     .init = shadow_init,
     .attach = shadow_attach,
     .enter = shadow_enter,
+    .clone = shadow_clone,
+    .restore = shadow_restore,
+    .set_stack = shadow_set_stack,
+    .resume = shadow_resume,
+    .detach = shadow_detach,
 };
 
 const LinuxEngine linux_aot_engine = {
     .name = "aot",
-    .init = aot_init,
+    .init = shadow_init,
     .attach = shadow_attach,
     .enter = aot_enter,
+    .clone = shadow_clone,
+    .restore = shadow_restore,
+    .set_stack = shadow_set_stack,
+    .resume = shadow_resume,
+    .detach = shadow_detach,
 };

@@ -74,6 +74,13 @@ int x86_shadow_write_fault(uint64_t address);
 // Sets up a thread's state to start at `rip` with stack `rsp`. dispatch_sp is the host stack the
 // engine's own code runs on for this thread; it must be 16-byte aligned.
 void x86_shadow_thread_init(X86ThreadState *state, void *dispatch_sp, uint64_t rip, uint64_t rsp);
+// The engine's lock, which translation and invalidation hold. A host that forks holds it across
+// the fork, so the child does not inherit it held by a thread the child does not have.
+void x86_shadow_lock(void);
+void x86_shadow_unlock(void);
+// Sets up a thread created by clone: `parent`'s guest state at its system call, with RAX 0 (clone's
+// result in the child) and stack `rsp` (the parent's when 0). The dispatch stack is `dispatch_sp`.
+void x86_shadow_thread_clone(X86ThreadState *child, const X86ThreadState *parent, void *dispatch_sp, uint64_t rsp);
 
 typedef struct {
     uint64_t blocks_translated;

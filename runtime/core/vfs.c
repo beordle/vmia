@@ -21,6 +21,10 @@ void kernel_vfs_init(KernelVfs *vfs, GuestMachine machine, unsigned mount_flags,
     kernel_vfs_mount(vfs, &vfs->mounts);
 }
 
+void kernel_vfs_set_executable(KernelVfs *vfs, GuestFileDescription *file) {
+    kernel_procfs_set_executable(&vfs->proc, file);
+}
+
 void kernel_vfs_set_process_info(KernelVfs *vfs, const char *exe_path, size_t argc, char *const argv[]) {
     kernel_procfs_set_process(&vfs->proc, exe_path, argc, argv);
 }

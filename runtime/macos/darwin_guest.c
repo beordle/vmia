@@ -8,6 +8,7 @@
 #include "signal_frame.h"
 #include "unix_message.h"
 #include "../core/abi_wire.h"
+#include "../core/sys_exec.h"
 #include "../core/errno_map.h"
 #include "../core/exec_hooks.h"
 #include "../core/file_io.h"
@@ -1388,34 +1389,9 @@ static int pipe_guest(uint64_t address, uint64_t flags) {
 }
 
 static int parse_shebang(int fd, char interp[256], char opt_arg[256], int *has_arg) {
-    char buf[256];
-    ssize_t n = pread(fd, buf, sizeof(buf) - 1, 0);
-    if (n < 3 || buf[0] != '#' || buf[1] != '!') return 0;
-    buf[n] = '\0';
-    char *nl = memchr(buf, '\n', (size_t)n);
-    if (nl) *nl = '\0';
-    size_t len = strlen(buf);
-    while (len > 2 && (buf[len - 1] == '\r' || buf[len - 1] == ' ' || buf[len - 1] == '\t'))
-        buf[--len] = '\0';
-    char *p = buf + 2;
-    while (*p == ' ' || *p == '\t') ++p;
-    if (!*p) return 0;
-    char *sp = p;
-    while (*sp && *sp != ' ' && *sp != '\t') ++sp;
-    size_t ilen = (size_t)(sp - p);
-    if (ilen == 0 || ilen >= 256) return 0;
-    memcpy(interp, p, ilen);
-    interp[ilen] = '\0';
-    *has_arg = 0;
-    while (*sp == ' ' || *sp == '\t') ++sp;
-    if (*sp) {
-        size_t alen = strlen(sp);
-        if (alen >= 256) alen = 255;
-        memcpy(opt_arg, sp, alen);
-        opt_arg[alen] = '\0';
-        *has_arg = 1;
-    }
-    return 1;
+    char head[256];
+    ssize_t size = pread(fd, head, sizeof(head), 0);
+    return size > 0 && kernel_exec_shebang(head, (size_t)size, interp, opt_arg, has_arg);
 }
 
 static int exec_guest(const uint64_t args[6]) {

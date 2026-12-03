@@ -25,8 +25,10 @@ int64_t kernel_files_transfer(KernelFiles *files, const GuestMemory *memory, Gue
 // chdir to `path`, a host string: for setting a process's first working directory.
 int kernel_files_chdir(KernelFiles *files, const char *path);
 
-// The whole contents of the regular file at guest path `path`, for loading programs and
-// their interpreters. *data is malloc'ed. Returns 0 or a negative errno.
-int kernel_files_load(KernelFiles *files, const char *path, unsigned char **data, size_t *size);
+// The whole contents of the regular file at guest path `path`, which the guest may execute, for
+// loading programs and their interpreters. *data is malloc'ed; with `file`, *file is the open file
+// it was read from, with a reference (for /proc/self/exe). Returns 0 or a negative errno.
+int kernel_files_load(KernelFiles *files, const char *path, unsigned char **data, size_t *size,
+                      GuestFileDescription **file);
 
 #endif

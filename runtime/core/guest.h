@@ -127,7 +127,7 @@ typedef struct {
     int64_t (*writev)(GuestFdResource resource, const GuestIOVec *vectors, size_t count);
     int64_t (*readv)(GuestFdResource resource, const GuestIOVec *vectors, size_t count);
     int64_t (*operation)(GuestOperation operation, const uint64_t args[6]);
-    const GuestFdEventOps *events;
+    const GuestFdEventOps *events; // each member optional: a NULL one makes its calls ENOSYS
     uint64_t (*exchange_signal_mask)(uint64_t new_mask);
 } GuestHost;
 

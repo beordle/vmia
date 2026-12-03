@@ -23,6 +23,12 @@ void kernel_procfs_init(KernelProcFs *fs, GuestMachine machine, const GuestMemor
     strcpy(fs->exe_path, "/bin/elfrun");
 }
 
+void kernel_procfs_set_executable(KernelProcFs *fs, GuestFileDescription *file) {
+    if (file) guest_file_retain(file);
+    if (fs->exe_file) guest_file_release(fs->exe_file);
+    fs->exe_file = file;
+}
+
 void kernel_procfs_set_process(KernelProcFs *fs, const char *exe_path, size_t argc, char *const argv[]) {
     if (exe_path && *exe_path) snprintf(fs->exe_path, sizeof(fs->exe_path), "%s", exe_path);
     size_t position = 0;
@@ -335,6 +341,12 @@ static int procfs_open(void *instance, KernelFsNode dir, const char *relative, u
         *out = (KernelOpened){.existing = file};
         return 0;
     }
+    if (in_process && !strcmp(sub, "exe")) {
+        // Another: the executable itself, wherever its path now leads.
+        if (!fs->exe_file) return -LINUX_ENOENT;
+        *out = (KernelOpened){.existing = guest_file_retain(fs->exe_file)};
+        return 0;
+    }
     size_t length = 0;
     uint64_t ino;
     char *data = generate(fs, path, &length, &ino);
@@ -366,7 +378,10 @@ static int procfs_stat(void *instance, KernelFsNode dir, const char *relative, i
         }
         if (!strcmp(sub, "fd")) return directory_stat(out, 1108, 0040500u, 2), 0;
         if (!strcmp(sub, "task")) return directory_stat(out, 1112, 0040555u, 3), 0;
-        if (!strcmp(sub, "exe")) return directory_stat(out, 1107, 0120777u, 1), 0;
+        if (!strcmp(sub, "exe")) {
+            if (!nofollow && fs->exe_file) return KERNEL_FS_STAT_OPENED;
+            return directory_stat(out, 1107, 0120777u, 1), 0;
+        }
         if (!strncmp(sub, "fd/", 3)) {
             int fd = descriptor_number(sub + 3);
             if (fd < 0 || !guest_fd_get(fs->files, fd)) return -LINUX_ENOENT;

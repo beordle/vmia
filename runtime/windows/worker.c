@@ -13,6 +13,7 @@
 #include "../core/guest.h"
 #include "../core/pipe.h"
 #include "../core/signal.h"
+#include "../core/sys_task.h"
 #include "../core/vdso.h"
 #include "../core/vfs.h"
 #include "../core/socket.h"
@@ -689,19 +690,14 @@ static unsigned __stdcall enter_child(void *argument) {
 }
 
 static int64_t clone_thread(const uint64_t args[6]) {
+    // core/ checked the flags and the tid words (core/sys_task.h); args are KernelCloneArgs.
     enum {
-        THREAD_FLAGS = 0x50f00, SETTLS = 0x80000, PARENT_SETTID = 0x100000,
-        CHILD_CLEARTID = 0x200000, DETACHED = 0x400000, CHILD_SETTID = 0x1000000,
+        SETTLS = KERNEL_CLONE_SETTLS, PARENT_SETTID = KERNEL_CLONE_PARENT_SETTID,
+        CHILD_CLEARTID = KERNEL_CLONE_CHILD_CLEARTID, CHILD_SETTID = KERNEL_CLONE_CHILD_SETTID,
     };
     uint64_t flags = args[0];
-    if ((flags & THREAD_FLAGS) != THREAD_FLAGS ||
-        (flags & ~(THREAD_FLAGS | SETTLS | PARENT_SETTID | CHILD_CLEARTID | DETACHED | CHILD_SETTID)))
-        return -38;
     if (args[1] < 4096 || !mapped(args[1] - 4096, 4096, GUEST_WRITE)) return -14;
     if ((flags & SETTLS) && !user_base(args[4])) return -1;
-    if ((flags & PARENT_SETTID) && ((args[2] & 3) || !mapped(args[2], sizeof(uint32_t), GUEST_WRITE))) return -14;
-    if ((flags & (CHILD_CLEARTID | CHILD_SETTID)) &&
-        ((args[3] & 3) || !mapped(args[3], sizeof(uint32_t), GUEST_WRITE))) return -14;
 
     WindowsThread *child = calloc(1, sizeof(*child));
     if (!child) return -12;
@@ -718,10 +714,9 @@ static int64_t clone_thread(const uint64_t args[6]) {
     if (flags & CHILD_SETTID) child->set_tid = (void *)(uintptr_t)args[3];
     if (flags & CHILD_CLEARTID) child->clear_tid = (void *)(uintptr_t)args[3];
 #ifdef ELF_RUNTIME_X86_SHADOW
-    child->shadow = active->shadow;
+    // The dispatch stack is the child's own, set when it starts (enter_child).
+    x86_shadow_thread_clone(&child->shadow, &active->shadow, NULL, args[1]);
     child->shadow.fs_base = child->fs_base;
-    child->shadow.saved_rsp = args[1];
-    child->shadow.saved_rax = 0;
 #else
     child->saved = active->saved;
     child->saved.Rsp = args[1];

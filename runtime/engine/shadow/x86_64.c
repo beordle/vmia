@@ -270,6 +270,15 @@ void x86_shadow_thread_init(X86ThreadState *state, void *dispatch_sp, uint64_t r
     state->saved_rsp = rsp;
 }
 
+void x86_shadow_thread_clone(X86ThreadState *child, const X86ThreadState *parent, void *dispatch_sp, uint64_t rsp) {
+    *child = *parent;
+    // The vector state is at a 64-byte boundary inside each state, not at the same offset in both.
+    memcpy(x86_xsave_area(child), x86_xsave_area((X86ThreadState *)parent), X86_XSAVE_BYTES);
+    child->dispatch_sp = dispatch_sp;
+    child->saved_rax = 0;
+    if (rsp) child->saved_rsp = rsp;
+}
+
 // The host's fault hook ends the process; the engine never continues past it.
 static _Noreturn void guest_fault(uint64_t guest_rip, X86ShadowFault fault) {
     engine.host.fault(guest_rip, fault);

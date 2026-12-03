@@ -49,8 +49,6 @@ typedef struct X86DirectPatch {
 } X86DirectPatch;
 
 const X86ShadowHost *x86_shadow_host(void);
-void x86_shadow_lock(void);
-void x86_shadow_unlock(void);
 
 // Everything below needs the lock.
 X86Block *x86_shadow_find_block(uint64_t guest_rip);

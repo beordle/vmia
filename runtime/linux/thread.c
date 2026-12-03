@@ -25,4 +25,13 @@ int linux_thread_prepare(LinuxGuestThread *thread) {
     return 0;
 }
 
+void linux_thread_release(LinuxGuestThread *thread) {
+    if (!thread->signal_stack.ss_sp) return; // never prepared
+    stack_t off = {.ss_flags = SS_DISABLE};
+    sigaltstack(&off, NULL);
+    free(thread->signal_stack.ss_sp);
+    thread->signal_stack = (stack_t){0};
+    if (current == thread) current = NULL;
+}
+
 LinuxGuestThread *linux_thread_current(void) { return current; }

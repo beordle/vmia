@@ -58,6 +58,8 @@ typedef struct {
     // The path an open host file has, for readlink("/proc/self/fd/N"); optional.
     int (*describe_host_fd)(GuestFdResource resource, char *out, size_t cap);
     char exe_path[KERNEL_PATH_MAX];
+    // The executable, open: what opening the magic link exe yields; optional.
+    GuestFileDescription *exe_file;
     char cmdline[4096];
     size_t cmdline_len;
 } KernelProcFs;
@@ -67,6 +69,8 @@ extern const KernelFsOps kernel_procfs_ops;
 void kernel_procfs_init(KernelProcFs *fs, GuestMachine machine, const GuestMemory *memory, GuestFdTable *files,
                         int64_t (*get_pid)(void), int64_t (*get_ppid)(void));
 void kernel_procfs_set_process(KernelProcFs *fs, const char *exe_path, size_t argc, char *const argv[]);
+// Takes a reference to `file`, the executable as it is open, and gives up the previous one.
+void kernel_procfs_set_executable(KernelProcFs *fs, GuestFileDescription *file);
 
 // ---- devfs ------------------------------------------------------------------------------------
 

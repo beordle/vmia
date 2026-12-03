@@ -137,7 +137,10 @@
 | 绝对符号链接经挂载表解析 | `dir_fs` 把绝对目标解析在它自己之内，不经 guest 的挂载表；rootfs 里指向 `/proc/...` 的链接因此找不到 | core 的路径解析遇到符号链接时由 `KernelFsOps` 报告目标，core 从挂载表的根重新解析 |
 | `/proc/self/fd/N` 的描述 | 宿主文件的路径经 worker 的回调（`describe_host_file`）取得 | `KernelFileOps` 加 `describe` 槽位，打开它的文件系统负责 |
 | 打开时阻塞期间的当前目录 | `dir_fs` 的 `open` 阻塞时会释放进程锁，此时另一个线程 `chdir` 可能释放起点目录的描述符 | 起点节点带引用计数，或打开前复制描述符 |
-| `fork`、`execve` | 未实现；`sh` 只能跑内建命令 | 06-hosts.md 6.3 的后续步骤 |
+| 多线程进程的 `execve` | Linux worker 返回 `ENOSYS`（`vfork` 的子进程除外） | 先让其他线程停在安全点并退出，再替换镜像；与快照的"所有线程停在安全点"共用机制 |
+| `vfork` 子进程的 pid | 子进程在父进程里运行到 `execve` 或退出，期间 `getpid` 仍是父进程的；`CLONE_PARENT_SETTID` 对 `vfork` 不写 | `KernelTask` 有自己的 pid 后由 core 回答 |
+| Linux worker 的信号 | guest 自己处理或忽略的信号发给本进程时丢弃，其余交给宿主；不投递到 guest 处理函数；`pause` 返回 `ENOSYS` | 阶段 2.5 的信号帧接入后投递 |
+| Linux worker 未路由的调用 | x86-64 的 `select`（23）、`truncate`（76）；epoll、eventfd 没有宿主实现 | `select` 经 `poll` 实现；epoll 接 `core/epoll.c` |
 | 文件锁 | `flock`、`fcntl` 的 `F_SETLK*` 返回成功但不加锁，`F_GETLK` 总是 `F_UNLCK` | 单进程内记账；多进程时交给宿主的 OFD 锁 |
 | `fallocate` | 返回 `EOPNOTSUPP` | 宿主有 `fallocate`/`F_PREALLOCATE` 时转交 |
 | 带 fs 前缀的 EVEX | 翻译器拒绝 | 有实际程序用到再做 |

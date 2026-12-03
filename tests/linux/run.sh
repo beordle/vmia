@@ -28,7 +28,7 @@ worker=$out/elfrun-linux
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/smoke.c" -o "$out/smoke"
 "$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$here/smoke.c" -o "$out/smoke_pie"
 # And one the host's dynamic linker loads, with the host's C library.
-"${CC:-cc}" -O1 "$here/smoke.c" -o "$out/smoke_dynamic"
+"${CC:-cc}" -O1 -pthread "$here/smoke.c" -o "$out/smoke_dynamic"
 
 # Translated images go to a cache of this run's own, which starts empty.
 rm -rf "$out/cache"
@@ -102,7 +102,8 @@ for round in translate load; do
     test_name=aot-cache-smoke_dynamic-$round
     expect "$test_name" 0 env ELFRUN_ENGINE=aot ELFRUN_SHADOW_TRACE=1 SMOKE_ENV=yes "$worker" "$out/smoke_dynamic"
     if [ "$round" = translate ]; then state='translated ahead of time'; else state='loaded from the cache'; fi
-    if [ "$(grep -c "^elfrun-x86-shadow: image .* blocks $state\$" "$out/$test_name.err")" -eq 2 ]; then
+    # The smoke test's own child processes run it again, so each image may be reported more than once.
+    if [ "$(grep "^elfrun-x86-shadow: image .* blocks $state\$" "$out/$test_name.err" | sort -u | wc -l)" -eq 2 ]; then
         passed=$((passed + 1))
     else
         printf '%s: FAILED (not two images %s)\n' "$test_name" "$state"
@@ -116,6 +117,10 @@ for engine in shadow aot; do
     expect_line "$engine-host-echo" stdout 'dynamic echo'
     expect "$engine-host-ls" 0 env ELFRUN_ENGINE=$engine "$worker" /bin/ls -a "$here"
     expect_line "$engine-host-ls" stdout 'smoke.c'
+    # A shell that runs other programs: fork, execve, pipes and wait.
+    expect "$engine-host-sh" 0 env ELFRUN_ENGINE=$engine "$worker" /bin/sh -c "ls '$here' | grep -c 'smoke\\.c' && echo done"
+    expect_line "$engine-host-sh" stdout 1
+    expect_line "$engine-host-sh" stdout done
 done
 
 # A root file system of the guest's own, which its paths, ".." and symbolic links cannot leave.
@@ -139,6 +144,10 @@ if [ -n "${ELFRUN_TEST_ROOTFS:-}" ]; then
         expect_line "$engine-rootfs-ls" stdout etc
         expect "$engine-rootfs-cat" 0 rootfs /bin/cat /etc/os-release
         expect_line "$engine-rootfs-cat" stdout 'ID=.*'
+        # A script with a "#!" line, made executable and run with pipes in between.
+        expect "$engine-rootfs-script" 0 rootfs /bin/sh -c \
+            'printf "#!/bin/sh\nseq 1 \$1 | wc -l\n" > /tmp/count && chmod +x /tmp/count && /tmp/count 5 | tr 5 x && rm /tmp/count'
+        expect_line "$engine-rootfs-script" stdout x
     done
 fi
 

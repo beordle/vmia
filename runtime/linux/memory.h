@@ -6,7 +6,12 @@
 // mapping (linux/engine.h). The host changes the mapping first and then records it
 // in GuestMemory (core/mm.h), so the kernel layer sees exactly what is mapped.
 //
-// Callers hold the process's memory lock.
+// Callers of the functions that change it hold the process lock (worker.c), so changes never
+// overlap. They also take `lock` for writing while they change the host's mappings and
+// GuestMemory, so that code that reads guest memory without the process lock, the engine
+// translating guest code on another thread, holds it for reading and sees both agree.
+
+#include <pthread.h>
 
 #include "../core/guest.h"
 
@@ -14,9 +19,15 @@ typedef struct {
     GuestMemory memory;
     uint64_t low, high;
     uint64_t brk_start, brk;
+    pthread_rwlock_t lock;
 } LinuxAddressSpace;
 
 void linux_memory_init(LinuxAddressSpace *space, uint64_t low, uint64_t high);
+
+// For readers that do not hold the process lock. Writers (the functions below) must not be
+// called while holding it.
+void linux_memory_read_lock(LinuxAddressSpace *space);
+void linux_memory_read_unlock(LinuxAddressSpace *space);
 
 // mmap(2) with the Linux x86-64 argument layout. host_fd is the host descriptor behind args[4]
 // for a file mapping, or -1.
@@ -26,6 +37,9 @@ int linux_memory_protect(LinuxAddressSpace *space, uint64_t start, uint64_t size
 int64_t linux_memory_remap(LinuxAddressSpace *space, const uint64_t args[6]);
 int linux_memory_advise(LinuxAddressSpace *space, uint64_t start, uint64_t size, uint64_t advice);
 uint64_t linux_memory_brk(LinuxAddressSpace *space, uint64_t request);
+
+// Unmaps all guest memory, for execve.
+void linux_memory_reset(LinuxAddressSpace *space);
 
 // Maps the main thread's stack, `size` bytes read-write, as high as possible in the window, and
 // records it as GuestMemory.stack. Returns the lowest address or a negative Linux errno.

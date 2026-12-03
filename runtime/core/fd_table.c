@@ -80,6 +80,21 @@ GuestFileDescription *guest_fd_acquire(const GuestFdTable *table, int fd) {
     return file;
 }
 
+GuestFileDescription *guest_file_create(GuestFdTable *table, GuestFdResource resource) {
+    GuestFileDescription *file = malloc(sizeof(*file));
+    if (!file) {
+        guest_resource_close(resource);
+        return NULL;
+    }
+    *file = (GuestFileDescription){.resource = resource, .on_destroy = table->on_file_destroy, .references = 1};
+    return file;
+}
+
+GuestFileDescription *guest_file_retain(GuestFileDescription *file) {
+    ++file->references;
+    return file;
+}
+
 void guest_resource_close(GuestFdResource resource) {
     if (resource.close) resource.close(resource);
     else if (resource.ops && resource.ops->close) resource.ops->close(resource.metadata);
@@ -113,13 +128,8 @@ int guest_fd_install(GuestFdTable *table, int fd, GuestFdResource resource, unsi
         guest_resource_close(resource);
         return -LINUX_EBADF;
     }
-    GuestFileDescription *file = malloc(sizeof(*file));
-    if (!file) {
-        guest_resource_close(resource);
-        return -LINUX_ENOMEM;
-    }
-    *file = (GuestFileDescription){.resource = resource, .on_destroy = table->on_file_destroy, .references = 1};
-    return install(table, fd, file, flags);
+    GuestFileDescription *file = guest_file_create(table, resource);
+    return file ? install(table, fd, file, flags) : -LINUX_ENOMEM;
 }
 
 int guest_fd_add(GuestFdTable *table, GuestFdResource resource, unsigned flags) {
@@ -136,6 +146,23 @@ int guest_fd_add_file(GuestFdTable *table, GuestFileDescription *file, unsigned 
         return fd;
     }
     return install(table, fd, file, flags);
+}
+
+void guest_fd_table_copy(const GuestFdTable *table, GuestFdTable *copy) {
+    *copy = *table;
+    for (int fd = 0; fd < GUEST_FD_LIMIT; ++fd)
+        if (copy->entries[fd].file) guest_file_retain(copy->entries[fd].file);
+}
+
+void guest_fd_table_close_all(GuestFdTable *table) {
+    for (int fd = 0; fd < GUEST_FD_LIMIT; ++fd)
+        if (table->entries[fd].file) guest_fd_close(table, fd);
+}
+
+void guest_fd_table_restore(GuestFdTable *table, GuestFdTable *saved) {
+    guest_fd_table_close_all(table);
+    *table = *saved;
+    *saved = (GuestFdTable){0};
 }
 
 void guest_fd_close_on_exec(GuestFdTable *table) {

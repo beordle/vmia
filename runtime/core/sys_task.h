@@ -1,0 +1,50 @@
+#ifndef ELF_RUNTIME_CORE_SYS_TASK_H
+#define ELF_RUNTIME_CORE_SYS_TASK_H
+
+// clone, fork and vfork as one request (refactor/04-kernel.md, 4d): which kind of task the guest
+// asks for, with the arguments in one order whatever the architecture's. The flag checks are made
+// here once; hosts get only requests they can carry out.
+
+#include "types.h"
+
+#include <stdint.h>
+
+enum {
+    KERNEL_CSIGNAL = 0xff,
+    KERNEL_CLONE_VM = 0x100,
+    KERNEL_CLONE_FS = 0x200,
+    KERNEL_CLONE_FILES = 0x400,
+    KERNEL_CLONE_SIGHAND = 0x800,
+    KERNEL_CLONE_VFORK = 0x4000,
+    KERNEL_CLONE_THREAD = 0x10000,
+    KERNEL_CLONE_SYSVSEM = 0x40000,
+    KERNEL_CLONE_SETTLS = 0x80000,
+    KERNEL_CLONE_PARENT_SETTID = 0x100000,
+    KERNEL_CLONE_CHILD_CLEARTID = 0x200000,
+    KERNEL_CLONE_DETACHED = 0x400000,
+    KERNEL_CLONE_CHILD_SETTID = 0x1000000,
+};
+
+// What GUEST_CLONE_THREAD and GUEST_FORK receive, in this order, as their uint64_t args[6].
+typedef struct {
+    uint64_t flags, stack, parent_tid, child_tid, tls;
+} KernelCloneArgs;
+
+typedef enum {
+    // A thread of this process: shares memory, files, working directory and signal handlers.
+    KERNEL_TASK_THREAD = 1,
+    // A new process with a copy of this one's memory and files; with CLONE_VM (only together with
+    // CLONE_VFORK) one that shares the parent's memory, the parent waiting, until it calls execve
+    // or exits. A host that cannot share gives the child a copy.
+    KERNEL_TASK_PROCESS = 2,
+} KernelTaskKind;
+
+// The arguments of clone (x86-64 56, AArch64 220) in `raw`, the architecture's order. Returns the
+// kind of task, or a negative Linux errno: EINVAL for a combination Linux refuses, ENOSYS for one
+// this kernel does not carry out (a thread with its own files, a process sharing memory).
+int kernel_clone_decode(GuestMachine machine, const uint64_t raw[6], KernelCloneArgs *out);
+
+// fork and vfork (x86-64 57 and 58) as clone requests.
+KernelCloneArgs kernel_clone_fork(int vfork);
+
+#endif

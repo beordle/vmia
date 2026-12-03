@@ -1,0 +1,35 @@
+#ifndef ELF_RUNTIME_CORE_SYS_EXEC_H
+#define ELF_RUNTIME_CORE_SYS_EXEC_H
+
+// What execve runs (refactor/04-kernel.md, 4f): the program file read through the mount table,
+// with "#!" scripts resolved to their interpreter as Linux does, and the argument and environment
+// strings it starts with. The host loads the ELF file and replaces the process image.
+
+#include "fs.h"
+#include "guest.h"
+
+typedef struct {
+    // The path execve was given, for AT_EXECFN; and the absolute guest path of the ELF file that
+    // runs (a script's interpreter), for /proc/self/exe.
+    char path[KERNEL_PATH_MAX];
+    char program[KERNEL_PATH_MAX];
+    unsigned char *data; // the ELF file
+    size_t size;
+    GuestFileDescription *file; // the ELF file open, with a reference
+    size_t argc, envc;
+    char **argv, **envp; // NULL-terminated, each string malloc'ed
+} KernelExec;
+
+// From host strings: the first program of a process.
+int kernel_exec_open(KernelFiles *files, const char *path, size_t argc, char *const argv[], size_t envc,
+                     char *const envp[], KernelExec *out);
+// From guest memory: execve(path, argv, envp). Returns 0 or a negative Linux errno.
+int kernel_exec_copy(KernelFiles *files, const GuestMemory *memory, uint64_t path, uint64_t argv, uint64_t envp,
+                     KernelExec *out);
+void kernel_exec_release(KernelExec *exec);
+
+// A "#!" line at the start of a file, `head` its first bytes: the interpreter and its optional
+// argument, as Linux reads them. Returns 1 for a script, 0 otherwise.
+int kernel_exec_shebang(const char *head, size_t size, char interpreter[256], char argument[256], int *has_argument);
+
+#endif

@@ -219,8 +219,22 @@ static int64_t sys_fstat(KernelFiles *files, const GuestMemory *memory, const ui
     return error ? error : put_stat(files, memory, args[1], &status);
 }
 
+enum { ACCESS_EXECUTE = 1, ACCESS_WRITE = 2, ACCESS_READ = 4 };
+
+// Whether the guest's user may access a file with `status` as `mode` (ACCESS_*) asks.
+static int permitted(const KernelStat *status, unsigned mode) {
+    uint32_t uid = guest_effective_uid();
+    if (!uid) {
+        // root: everything but executing a file that no one may execute
+        int executable = is_directory(status) || (status->mode & 0111);
+        return (mode & ACCESS_EXECUTE) && !executable ? -LINUX_EACCES : 0;
+    }
+    uint32_t granted = status->uid == uid ? status->mode >> 6 : status->gid == guest_effective_gid() ? status->mode >> 3
+                                                                                                  : status->mode;
+    return (granted & mode) == mode ? 0 : -LINUX_EACCES;
+}
+
 static int64_t sys_accessat(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
-    enum { EXECUTE = 1, WRITE = 2, READ = 4 };
     uint64_t mode = args[2];
     if (mode & ~(uint64_t)7) return -LINUX_EINVAL;
     if (args[3] & ~(uint64_t)(KERNEL_AT_EACCESS | KERNEL_AT_SYMLINK_NOFOLLOW | KERNEL_AT_EMPTY_PATH))
@@ -229,16 +243,8 @@ static int64_t sys_accessat(KernelFiles *files, const GuestMemory *memory, const
     const KernelMount *mount;
     int error = stat_at(files, memory, args[0], args[1], args[3], &status, &mount);
     if (error || !mode) return error;
-    if ((mode & WRITE) && mount && (mount->flags & KERNEL_MOUNT_READ_ONLY)) return -LINUX_EROFS;
-    uint32_t uid = guest_effective_uid();
-    if (!uid) {
-        // root: everything but executing a file that no one may execute
-        int executable = is_directory(&status) || (status.mode & 0111);
-        return (mode & EXECUTE) && !executable ? -LINUX_EACCES : 0;
-    }
-    uint32_t granted = status.uid == uid ? status.mode >> 6 : status.gid == guest_effective_gid() ? status.mode >> 3
-                                                                                               : status.mode;
-    return (granted & mode) == mode ? 0 : -LINUX_EACCES;
+    if ((mode & ACCESS_WRITE) && mount && (mount->flags & KERNEL_MOUNT_READ_ONLY)) return -LINUX_EROFS;
+    return permitted(&status, (unsigned)mode);
 }
 
 static int64_t sys_statfs(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
@@ -744,7 +750,8 @@ int64_t kernel_files_transfer(KernelFiles *files, const GuestMemory *memory, Gue
                    : guest_stream_readv(memory, resource, vectors, count, stream_transfer, files);
 }
 
-int kernel_files_load(KernelFiles *files, const char *path, unsigned char **data, size_t *size) {
+int kernel_files_load(KernelFiles *files, const char *path, unsigned char **data, size_t *size,
+                      GuestFileDescription **file) {
     KernelPath resolved;
     int error = kernel_path_resolve(files, KERNEL_AT_FDCWD, path, 0, &resolved);
     if (error) return error;
@@ -752,10 +759,13 @@ int kernel_files_load(KernelFiles *files, const char *path, unsigned char **data
     error = resolved.trailing_slash ? -LINUX_ENOTDIR : open_resolved(&resolved, KOPEN_RDONLY, 0, &opened);
     kernel_path_release(&resolved);
     if (error) return error;
-    const GuestFdResource *resource = kernel_opened_resource(&opened);
+    GuestFileDescription *program = opened.existing ? opened.existing : guest_file_create(files->table, opened.resource);
+    if (!program) return -LINUX_ENOMEM;
+    const GuestFdResource *resource = guest_file_resource(program);
     KernelStat status;
     error = stat_resource(resource, &status);
     if (!error && (status.mode & MODE_TYPE) != MODE_REGULAR) error = -LINUX_EACCES;
+    if (!error) error = permitted(&status, ACCESS_EXECUTE);
     if (!error && (!resource->ops || !resource->ops->pread)) error = -LINUX_EACCES;
     unsigned char *bytes = NULL;
     size_t length = error ? 0 : (size_t)status.size;
@@ -766,11 +776,12 @@ int kernel_files_load(KernelFiles *files, const char *path, unsigned char **data
         else if (!result) length = done; // shorter than it was
         else done += (size_t)result;
     }
-    kernel_opened_release(&opened);
+    if (error || !file) guest_file_release(program);
     if (error) {
         free(bytes);
         return error;
     }
+    if (file) *file = program;
     *data = bytes;
     *size = length;
     return 0;

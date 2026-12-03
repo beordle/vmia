@@ -234,6 +234,8 @@ typedef struct KernelCloneArgs {
 
 **验证用例。** `thread.*`、`fixtures/clone_tid.c`、`fixtures/pthread_tls.c`、`fixtures/futex_private.c`；gVisor 的 `clone`、`futex`、`exit`。
 
+**进展。** `core/sys_task.c` 已有：`kernel_clone_decode` 统一两个架构的参数顺序和标志校验（Linux 拒绝的组合报 `EINVAL`，本内核不支持的报 `ENOSYS`），`kernel_clone_fork` 把 `fork`、`vfork` 表示成同样的请求；x86-64 的 56、57、58 和 aarch64 的 220 都经它路由，`*_SETTID` 在 `core/linux.c` 写入。Linux 和 Windows worker 用它，单元测试是 `tests/core/test_task.c`。tid 分配、robust list 和 `exit` 的收口还在后端。
+
 ## 4e 内存映射
 
 **涉及的操作。** `MMAP`、`MPROTECT`、`MUNMAP`、`MREMAP`、`BRK`、`MADVISE`、`MINCORE`、`MSYNC`。
@@ -327,6 +329,8 @@ typedef struct KernelExecImage {
 **完成标准。** 7 个枚举项删除；`darwin_guest.c` 里没有 `parse_shebang`。至此 `GuestOperation` 里只剩 socket 类，按阶段 3 细则末尾的收尾步骤删除。
 
 **验证用例。** `fixtures/fixed_exec_aarch64.S`、`exec_target_x86_64.S`、`fork_x86_64.S`；`instance.*`；`cli.*`（shell 管道大量使用 `fork` 加 `execve`）；gVisor 的 `exec`、`fork`、`wait`、`setpgid`、`setsid`。
+
+**进展。** `core/sys_exec.c` 已有第 1 条的前半：`kernel_exec_copy` 拷贝路径、`argv`、`envp`，经挂载表打开（`kernel_files_load` 检查执行权限并交回打开描述，给 `/proc/self/exe`），按 Linux 规则解析 `#!`（最多 4 层，与 Linux 的 `BINPRM_MAX_RECURSION` 相同），结果是 `KernelExec`。macOS 的 `parse_shebang` 已改用 `kernel_exec_shebang`。装入镜像目前是 Linux worker 自己的 `linux/program.c`（准备、安装两步），`engine->reset`/`load` 的统一接口待 macOS、Windows 跟进。
 
 ## 本阶段完成后的状态
 

@@ -6,6 +6,8 @@
 #include "../../core/guest.h"
 
 #include <dirent.h>
+#include <errno.h>
+#include <poll.h>
 #include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
@@ -320,4 +322,87 @@ int host_open_flags(uint64_t kflags) {
     if (kflags & KOPEN_PATH) flags = O_PATH | O_CLOEXEC | (flags & (O_DIRECTORY | O_NOFOLLOW));
 #endif
     return flags;
+}
+
+// ---- poll ---------------------------------------------------------------------------------------
+
+enum {
+    // The poll bits POSIX hosts share with Linux.
+    POLL_SHARED = GUEST_EVENT_IN | 0x002 /* PRI */ | GUEST_EVENT_OUT | GUEST_EVENT_ERR | GUEST_EVENT_HUP,
+    POLL_INVALID = 0x020, // POLLNVAL
+};
+_Static_assert(POLLIN == GUEST_EVENT_IN && POLLPRI == 0x002 && POLLOUT == GUEST_EVENT_OUT && POLLERR == GUEST_EVENT_ERR &&
+                   POLLHUP == GUEST_EVENT_HUP && POLLNVAL == POLL_INVALID,
+               "poll bits");
+
+static int64_t now_ns(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (int64_t)now.tv_sec * 1000000000 + now.tv_nsec;
+}
+
+int64_t host_files_poll(const GuestFdTable *table, GuestPollFd *fds, size_t count, int64_t *remaining_ns,
+                        const KernelBlockHooks *block) {
+    struct pollfd local[64];
+    GuestFileDescription *held_local[64];
+    struct pollfd *host = count <= 64 ? local : malloc(count * sizeof(*host));
+    GuestFileDescription **held = count <= 64 ? held_local : calloc(count, sizeof(*held));
+    if (!host || !held) {
+        if (host != local) free(host);
+        if (held != held_local) free(held);
+        return -LINUX_ENOMEM;
+    }
+    // Each file is held while the locks are dropped, so that its descriptor stays the same.
+    int ready = 0;
+    for (size_t i = 0; i < count; ++i) {
+        fds[i].revents = 0;
+        host[i] = (struct pollfd){.fd = -1};
+        held[i] = NULL;
+        if (fds[i].fd < 0) continue;
+        GuestFileDescription *file = guest_fd_acquire(table, fds[i].fd);
+        if (!file) {
+            fds[i].revents = POLL_INVALID;
+            ++ready;
+            continue;
+        }
+        held[i] = file;
+        int descriptor = host_file_fd(guest_file_resource(file));
+        if (descriptor < 0) {
+            fds[i].revents = fds[i].events & (GUEST_EVENT_IN | GUEST_EVENT_OUT);
+            ready += fds[i].revents != 0;
+            continue;
+        }
+        host[i] = (struct pollfd){.fd = descriptor, .events = (short)(fds[i].events & POLL_SHARED)};
+    }
+
+    int64_t wait = ready ? 0 : *remaining_ns;
+    struct timespec limit = {(time_t)(wait / 1000000000), (long)(wait % 1000000000)};
+    int64_t start = now_ns();
+    int blocking = wait != 0;
+    if (blocking && block) block->unlock_before_sleep(block->ctx);
+#ifdef __linux__
+    int result = ppoll(host, (nfds_t)count, wait < 0 ? NULL : &limit, NULL);
+#else
+    int result = poll(host, (nfds_t)count, wait < 0 ? -1 : (int)((wait + 999999) / 1000000));
+    (void)limit;
+#endif
+    int error = errno;
+    if (blocking && block) block->lock_after_sleep(block->ctx);
+    if (*remaining_ns > 0) {
+        int64_t left = *remaining_ns - (now_ns() - start);
+        *remaining_ns = left > 0 ? left : 0;
+    }
+
+    int64_t answer = result < 0 ? -(int64_t)linux_errno_from_posix(error) : 0;
+    if (result >= 0) {
+        for (size_t i = 0; i < count; ++i) {
+            if (host[i].fd >= 0) fds[i].revents = (uint16_t)(host[i].revents & (POLL_SHARED | POLL_INVALID));
+            answer += fds[i].revents != 0;
+        }
+    }
+    for (size_t i = 0; i < count; ++i)
+        if (held[i]) guest_file_release(held[i]);
+    if (host != local) free(host);
+    if (held != held_local) free(held);
+    return answer;
 }
