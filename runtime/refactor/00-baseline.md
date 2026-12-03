@@ -74,7 +74,9 @@ chmod +x "$tmp/zigpkg/ziglang/zig"
 | `macos/rootfs.c` | `removefile.h` | 需要 macOS SDK |
 | `macos/fixed_elf.c`、`macos/fixed_aot.c` | `unicorn/unicorn.h` | 阶段 1 归档后不再需要 |
 
-zig 自带的 macOS 头文件不含上面三个 SDK 头文件。脚本支持一个可选环境变量 `MACOS_SDK`：设置后给 zig 加 `-isysroot "$MACOS_SDK"`，这四个文件也纳入检查；未设置时跳过它们并在输出里列出"未检查的文件"。`darwin_guest.c` 和 `fixed_native.c` 是改动最多的两个文件，没有 SDK 时它们得不到任何编译检查，这一点要在每次提交说明里如实写出。
+zig 自带的 macOS 头文件不含上面三个 SDK 头文件。**实际做法：**`runtime/tools/macos-sdk-stubs/` 按 macOS SDK 的原型和常量值，只声明运行时用到的几个函数（`fgetxattr`、`fsetxattr`、`mach_vm_copy`、`mach_vm_remap`、`removefile`）。没有设置 `MACOS_SDK` 时检查 B 用 `-isystem` 引入它们，于是 `darwin_guest.c`、`fixed_native.c`、`jit_alias.c`、`rootfs.c` 也进入了编译检查；设置了 `MACOS_SDK` 时改用真正的 SDK。声明桩只用于类型检查，真正的构建始终经 `xcrun clang` 使用 SDK。运行时开始使用这些头文件里的其他声明时，检查 B 会失败，届时在声明桩里补上。只剩 `fixed_elf.c`、`fixed_aot.c`（需要 Unicorn，阶段 1 归档）不在检查范围内。
+
+另加检查 G：用 zig 把 macOS worker 和启动器链接成 Mach-O 可执行文件。产物没有签名，不能运行，作用是发现"某个符号在任何文件里都没有定义"这类单独编译每个文件发现不了的错误（0.3 的 ARM64 链接错误就属于这一类）。
 
 **脚本的注意事项。**
 
@@ -91,7 +93,7 @@ zig 自带的 macOS 头文件不含上面三个 SDK 头文件。脚本支持一�
 
 用法：`ZIG=/path/to/zig sh runtime/tools/check_build.sh [--only A,B,...] [OUT_DIR]`。
 
-**完成标准。** 脚本退出码为 0 表示：检查 A 除已知失败的文件外无错误，检查 B 除跳过的文件外无错误，检查 C、D、E、F 通过。
+**完成标准。** 脚本退出码为 0 表示：检查 A 除已知失败的文件外无错误，检查 B 除两个待归档文件外无错误，检查 C、D、E、F、G 通过。
 
 ## 0.3 修复 Windows ARM64 worker 的链接错误
 

@@ -8,6 +8,7 @@
 # C  Windows x64 shadow worker links (zig)
 # D  Windows ARM64 worker links (zig)
 # F  Windows x64 static-profile worker (windows/build.py) links (zig)
+# G  macOS worker and launcher link (zig; unsigned, catches missing symbols)
 # E  core/ unit tests build and pass (host C compiler)
 #
 # Environment:
@@ -15,11 +16,12 @@
 #                pip download ziglang==0.15.2 -d "$tmp/whl" --no-deps
 #                pip install --target "$tmp/zigpkg" "$tmp"/whl/*.whl
 #   CC         host C compiler for checks A and E (default: cc)
-#   MACOS_SDK  path to a macOS SDK; when set, check B also covers files that need it
+#   MACOS_SDK  path to a macOS SDK; when unset, check B uses the declaration stubs in
+#              tools/macos-sdk-stubs for the few SDK headers zig does not ship
 set -eu
 
 runtime=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-only=ABCDEF
+only=ABCDEFG
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --only) only=$(printf '%s' "$2" | tr -d ', '); shift 2 ;;
@@ -103,8 +105,6 @@ if want A; then
 fi
 
 if want B && need_zig B; then
-    # Files that need headers zig does not ship. Checked only with MACOS_SDK.
-    sdk_only='macos/darwin_guest.c macos/fixed_native.c macos/jit_alias.c macos/rootfs.c'
     # Files of execution paths that are being archived (stage 1); they need Unicorn.
     unchecked='macos/fixed_elf.c macos/fixed_aot.c'
     files=
@@ -112,16 +112,36 @@ if want B && need_zig B; then
                 "$runtime"/arch/aarch64/*.S "$runtime"/macos/*.c "$runtime"/macos/*.S; do
         rel=${file#"$runtime"/}
         case " $unchecked " in *" $rel "*) skipped="$skipped B:$rel"; continue ;; esac
-        if [ -z "${MACOS_SDK:-}" ]; then
-            case " $sdk_only " in *" $rel "*) skipped="$skipped B:$rel"; continue ;; esac
-        fi
         files="$files $file"
     done
     # shellcheck disable=SC2046
     set -- "$zig" cc -target aarch64-macos -std=c11 -O2 -Wall -Wextra -Werror -I "$runtime" \
         $(runtime_cflags "$runtime" host-darwin)
-    if [ -n "${MACOS_SDK:-}" ]; then set -- "$@" -isysroot "$MACOS_SDK"; fi
+    if [ -n "${MACOS_SDK:-}" ]; then
+        set -- "$@" -isysroot "$MACOS_SDK"
+    else
+        set -- "$@" -isystem "$runtime/tools/macos-sdk-stubs"
+    fi
     if compile_each B "$out/B" "$@"; then pass B; else fail B "macOS objects"; fi
+fi
+
+if want G && need_zig G; then
+    mkdir -p "$out/G"
+    if [ -n "${MACOS_SDK:-}" ]; then sdk="-isysroot $MACOS_SDK"; else sdk="-isystem $runtime/tools/macos-sdk-stubs"; fi
+    g_failed=
+    for target in worker:"core core-macos host-darwin arch-aarch64 macos-worker" launcher:"host-darwin macos-launcher"; do
+        name=${target%%:*}
+        sections=${target#*:}
+        files=$(runtime_sources "$runtime" $sections)
+        cflags=$(runtime_cflags "$runtime" $sections)
+        # shellcheck disable=SC2086 # word lists; paths contain no spaces
+        if ! "$zig" cc -target aarch64-macos -O2 -Wall -Wextra -Werror -I "$runtime" $cflags $sdk \
+                $files -o "$out/G/$name" >"$out/G/$name.log" 2>&1; then
+            sed 's/^/    /' "$out/G/$name.log" | tail -n 30
+            g_failed="$g_failed $name"
+        fi
+    done
+    if [ -z "$g_failed" ]; then pass G; else fail G "macOS link:$g_failed"; fi
 fi
 
 if want C && need_zig C; then
