@@ -565,16 +565,39 @@ static int64_t sys_pread_pwrite(KernelFiles *files, const GuestMemory *memory, c
     return done ? (int64_t)done : result;
 }
 
+static int get_open_flags(const GuestFdResource *resource) {
+    return resource->ops && resource->ops->get_flags ? resource->ops->get_flags(resource->metadata) : KOPEN_RDWR;
+}
+
+static int set_open_flags(const GuestFdResource *resource, unsigned flags) {
+    return resource->ops && resource->ops->set_flags ? resource->ops->set_flags(resource->metadata, flags) : 0;
+}
+
 static int64_t sys_ftruncate(KernelFiles *files, const uint64_t args[6]) {
     if ((int64_t)args[1] < 0) return -LINUX_EINVAL;
     WITH_SLOT(files, args[0], ftruncate, -LINUX_EINVAL)
     return resource->ops->ftruncate(object, (int64_t)args[1]);
 }
 
+// Blocks are the host file system's to allocate: mode 0 makes the file cover the range, and
+// FALLOC_FL_KEEP_SIZE has nothing left to do. musl's posix_fallocate relies on this call.
 static int64_t sys_fallocate(KernelFiles *files, const uint64_t args[6]) {
-    if (!guest_fd_get(files->table, (int)args[0])) return -LINUX_EBADF;
-    if ((int64_t)args[2] < 0 || (int64_t)args[3] <= 0) return -LINUX_EINVAL;
-    return -LINUX_EOPNOTSUPP; // posix_fallocate writes the blocks itself
+    enum { KEEP_SIZE = 1 };
+    const GuestFdResource *resource = guest_fd_get(files->table, (int)args[0]);
+    if (!resource) return -LINUX_EBADF;
+    int64_t offset = (int64_t)args[2], length = (int64_t)args[3];
+    if (offset < 0 || length <= 0 || offset > INT64_MAX - length) return -LINUX_EINVAL;
+    if (args[1] & ~(uint64_t)KEEP_SIZE) return -LINUX_EOPNOTSUPP;
+    KernelStat status;
+    int error = stat_resource(resource, &status);
+    if (error) return error;
+    if ((status.mode & MODE_TYPE) == MODE_DIRECTORY) return -LINUX_EISDIR;
+    if ((status.mode & MODE_TYPE) == MODE_FIFO) return -LINUX_ESPIPE;
+    if ((status.mode & MODE_TYPE) != MODE_REGULAR || !resource->ops || !resource->ops->ftruncate)
+        return -LINUX_ENODEV;
+    if ((get_open_flags(resource) & KOPEN_ACCMODE) == KOPEN_RDONLY) return -LINUX_EBADF;
+    if (args[1] & KEEP_SIZE || offset + length <= status.size) return 0;
+    return resource->ops->ftruncate(resource->metadata, offset + length);
 }
 
 static int64_t sys_fsync(KernelFiles *files, const uint64_t args[6]) {
@@ -588,14 +611,6 @@ static int64_t sys_flock(KernelFiles *files, const uint64_t args[6]) {
     uint64_t operation = args[1] & ~(uint64_t)NONBLOCKING;
     if (operation != SHARED && operation != EXCLUSIVE && operation != UNLOCK) return -LINUX_EINVAL;
     return 0; // one process: no other holder to wait for
-}
-
-static int get_open_flags(const GuestFdResource *resource) {
-    return resource->ops && resource->ops->get_flags ? resource->ops->get_flags(resource->metadata) : KOPEN_RDWR;
-}
-
-static int set_open_flags(const GuestFdResource *resource, unsigned flags) {
-    return resource->ops && resource->ops->set_flags ? resource->ops->set_flags(resource->metadata, flags) : 0;
 }
 
 // F_GETFL, F_SETFL (KOPEN_* flags, core/linux.c converts them) and the commands core/linux.c
@@ -633,19 +648,23 @@ static int64_t sys_fcntl(KernelFiles *files, const GuestMemory *memory, const ui
     case GETPIPE_SZ:
         return KERNEL_PIPE_CAP;
     default:
-        return -LINUX_EINVAL;
+        return resource->ops && resource->ops->fcntl
+            ? resource->ops->fcntl(resource->metadata, (uint32_t)args[1], args[2]) : -LINUX_EINVAL;
     }
 }
 
 static int64_t sys_ioctl(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
     // Requests passed to the file, with the size and direction of their argument in guest memory.
+    // A size of 0 is a request whose argument is a value, which the file gets as a uint64_t.
     static const struct {
         uint32_t request, size;
         int output;
     } requests[] = {
-        {KERNEL_TCGETS, 36, 1},   {KERNEL_TCSETS, 36, 0},    {KERNEL_TCSETSW, 36, 0},
-        {KERNEL_TCSETSF, 36, 0},  {KERNEL_TIOCGPGRP, 4, 1},  {KERNEL_TIOCSPGRP, 4, 0},
+        {KERNEL_TCGETS, 36, 1},    {KERNEL_TCSETS, 36, 0},    {KERNEL_TCSETSW, 36, 0},
+        {KERNEL_TCSETSF, 36, 0},   {KERNEL_TIOCGPGRP, 4, 1},  {KERNEL_TIOCSPGRP, 4, 0},
         {KERNEL_TIOCGWINSZ, 8, 1}, {KERNEL_TIOCSWINSZ, 8, 0}, {KERNEL_FIONREAD, 4, 1},
+        {KERNEL_TIOCGSID, 4, 1},   {KERNEL_TIOCGPTN, 4, 1},   {KERNEL_TIOCSPTLCK, 4, 0},
+        {KERNEL_TIOCSCTTY, 0, 0},  {KERNEL_TIOCNOTTY, 0, 0},  {KERNEL_TIOCGPTPEER, 0, 0},
     };
     int fd = (int)args[0];
     const GuestFdResource *resource = guest_fd_get(files->table, fd);
@@ -666,6 +685,10 @@ static int64_t sys_ioctl(KernelFiles *files, const GuestMemory *memory, const ui
     for (size_t i = 0; i < sizeof(requests) / sizeof(requests[0]); ++i) {
         if (requests[i].request != request) continue;
         if (!resource->ops || !resource->ops->ioctl) return -LINUX_ENOTTY;
+        if (!requests[i].size) {
+            uint64_t value = args[2];
+            return resource->ops->ioctl(resource->metadata, request, &value);
+        }
         unsigned char argument[64];
         if (!requests[i].output && get(memory, args[2], argument, requests[i].size)) return -LINUX_EFAULT;
         if (requests[i].output &&

@@ -1,21 +1,25 @@
+// The macOS worker's guest process (darwin_guest.h): its signals, threads, memory and processes.
+//
+// Its files are on the mount table (core/fs.h), and core/ answers their system calls
+// (core/sys_file.h): the launcher's host directories are proxy file systems (proxy_fs.h), the
+// kernel's /proc, /dev and /sys are mounted over them, and the host's files are guest open files
+// (darwin_file.h).
+
 #include "darwin_guest.h"
+#include "darwin_file.h"
 #include "fd_events.h"
 #include "guest_code.h"
 #include "guest_futex.h"
 #include "guest_jit.h"
 #include "instance_jobs.h"
-#include "rootfs.h"
+#include "proxy_fs.h"
 #include "unix_message.h"
 #include "../abi/guest_abi.h"
-#include "../core/abi_wire.h"
-#include "../core/sys_exec.h"
 #include "../core/errno_map.h"
 #include "../core/exec_hooks.h"
-#include "../core/file_io.h"
 #include "../core/futex.h"
 #include "../core/host_sync.h"
 #include "../core/mm.h"
-#include "../core/pipe.h"
 #include "../core/signalfd.h"
 #include "../core/sys_signal.h"
 #include "../core/socket.h"
@@ -26,43 +30,23 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <stdatomic.h>
-#include <sys/file.h>
-#include <sys/mount.h>
 #include <sys/resource.h>
 #include <sys/time.h>
-#include <sys/xattr.h>
 #include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/socket.h>
-#include <sys/uio.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
 enum {
-    LINUX_AT_FDCWD = KERNEL_AT_FDCWD,
-    LINUX_AT_SYMLINK_NOFOLLOW = KERNEL_AT_SYMLINK_NOFOLLOW,
-    LINUX_AT_EMPTY_PATH = KERNEL_AT_EMPTY_PATH,
-    LINUX_AT_REMOVEDIR = KERNEL_AT_REMOVEDIR,
-    LINUX_AT_EACCESS = KERNEL_AT_EACCESS,
-    LINUX_O_CREAT = KOPEN_CREAT, LINUX_O_EXCL = KOPEN_EXCL, LINUX_O_NOCTTY = KOPEN_NOCTTY,
-    LINUX_O_TRUNC = KOPEN_TRUNC, LINUX_O_APPEND = KOPEN_APPEND, LINUX_O_NONBLOCK = KOPEN_NONBLOCK,
-    LINUX_O_DIRECTORY = KOPEN_DIRECTORY, LINUX_O_NOFOLLOW = KOPEN_NOFOLLOW,
-    LINUX_O_DIRECT = KOPEN_DIRECT, LINUX_O_LARGEFILE = KOPEN_LARGEFILE,
-    LINUX_O_CLOEXEC = KOPEN_CLOEXEC, LINUX_O_PATH = KOPEN_PATH,
-    LINUX_MAP_PRIVATE_ANONYMOUS = 0x22, LINUX_MAP_NORESERVE = 0x4000, LINUX_MAP_STACK = 0x20000,
+    LINUX_O_NONBLOCK = KOPEN_NONBLOCK, LINUX_O_CLOEXEC = KOPEN_CLOEXEC,
+    LINUX_MAP_NORESERVE = 0x4000, LINUX_MAP_STACK = 0x20000,
 };
-
-typedef struct {
-    int mount;
-    int listing;
-    unsigned path_flags;
-} GuestVfsFile;
 
 static KernelProcess process;
 
@@ -71,11 +55,12 @@ static KernelProcess process;
 static struct {
     GuestMemory *memory;
     GuestFdTable files;
-    int rootfs;
+    KernelFiles kernel_files;
+    ProxyFs mounts[ROOTFS_MOUNT_COUNT];
+    KernelMount devices; // the lower layer of the kernel's /dev (darwin_devices_ops)
+    int broker;
     int in_instance;
-    mode_t file_mask;
     uint64_t brk;
-    RootfsHandle cwd, executable;
     uint64_t image_base;
     size_t image_size;
     DarwinGuestExec exec;
@@ -114,7 +99,6 @@ static int64_t darwin_vfs_ppid(void) {
     return getpid() == task.initial_pid ? 1 : (int64_t)getppid();
 }
 
-static int darwin_vfs_describe_fd(GuestFdResource res, char *out, size_t cap);
 static void unlock_sockets(void) {
     exec_host_block();
     pthread_mutex_unlock(task.lock);
@@ -136,29 +120,9 @@ static const KernelBlockHooks darwin_io_hooks = {
     .lock_after_sleep = darwin_block_lock,
     .ctx = NULL,
 };
-static int local_socket_path(enum GuestLocalOperation op, int socket, const char *path, char *name);
 
 int darwin_linux_errno(int error) {
     return linux_errno_from_posix(error);
-}
-
-static void close_native_file(GuestFdResource resource) {
-    close((int)resource.handle);
-    if (resource.kind == GUEST_FILE_DIRECTORY) {
-        GuestVfsFile *file = resource.metadata;
-        if (file->listing >= 0) close(file->listing);
-    }
-    free(resource.metadata);
-}
-
-GuestFdResource darwin_native_file(int fd) {
-    return (GuestFdResource){.handle = (uintptr_t)fd, .close = close_native_file};
-}
-
-GuestFdResource darwin_stream_file(int fd) {
-    GuestFdResource resource = darwin_native_file(fd);
-    resource.kind = GUEST_FILE_STREAM;
-    return resource;
 }
 
 KernelProcess *darwin_guest_process(void) { return &process; }
@@ -409,63 +373,6 @@ static void signals_after_fork(void) {
     if (start_relay()) _exit(125);
 }
 
-int darwin_guest_init(GuestMemory *memory, int rootfs, int in_instance, DarwinGuestExec exec,
-                      pthread_mutex_t *process_lock) {
-    process = (KernelProcess){.machine = GUEST_AARCH64, .pid = getpid(), .abi = &guest_abi_aarch64,
-                              .host = &host_system, .memory = memory};
-    task.memory = memory;
-    task.rootfs = rootfs;
-    task.in_instance = in_instance;
-    task.file_mask = 022;
-    task.exec = exec;
-    task.lock = process_lock;
-    task.initial_pid = getpid();
-    task.cwd = ROOTFS_ROOT;
-    task.executable = ROOTFS_ROOT;
-    for (size_t i = 0; i < 16; ++i)
-        task.rlimits[i][0] = task.rlimits[i][1] = UINT64_MAX;
-    task.rlimits[3][0] = memory->stack.size;
-    task.rlimits[7][0] = task.rlimits[7][1] = GUEST_FD_LIMIT;
-    uint64_t init_caps = guest_effective_uid() == 0u ? UINT64_C(0x1ffffffffff) : 0u;
-    task.cap_effective = init_caps;
-    task.cap_permitted = init_caps;
-    task.cap_inheritable = 0u;
-    guest_fd_table_init(&task.files);
-    inherit_ignored_signals();
-    kernel_signal_route_all(&process);
-    if (start_relay()) return -1;
-    sockets = (GuestSockets){.memory = memory, .files = &task.files, .unlock = unlock_sockets, .lock = lock_sockets,
-                             .local_path = in_instance ? local_socket_path : NULL};
-    kernel_vfs_init(&vfs, GUEST_AARCH64,
-                    KERNEL_VFS_MOUNT_PROC | KERNEL_VFS_MOUNT_DEV | KERNEL_VFS_MOUNT_SYS,
-                    memory, &task.files, darwin_vfs_random, darwin_vfs_pid, darwin_vfs_ppid);
-    vfs.proc.describe_host_fd = darwin_vfs_describe_fd;
-    darwin_fd_events_init(&task.files, memory, process_lock);
-    for (int fd = 0; fd < 3; ++fd)
-        if (fcntl(fd, F_GETFD) >= 0 && guest_fd_install(&task.files, fd, darwin_stream_file(fd), 0) < 0)
-            return -1;
-    return 0;
-}
-
-static int describe_path(RootfsHandle object, RootfsReply *reply);
-
-static void install_executable(RootfsHandle executable) {
-    if (task.executable.fd >= 0) close(task.executable.fd);
-    task.executable = executable;
-    if (executable.fd >= 0) {
-        RootfsReply rep;
-        if (describe_path(executable, &rep) == 0 && rep.path[0])
-            kernel_vfs_set_process_info(&vfs, rep.path, 0, NULL);
-    }
-}
-
-int darwin_guest_set_executable(int fd, int mount) {
-    int reference = fcntl(fd, F_DUPFD_CLOEXEC, 0);
-    if (reference < 0) return errno;
-    install_executable((RootfsHandle){reference, mount});
-    return 0;
-}
-
 void darwin_guest_image(uint64_t base, size_t size, uint64_t brk) {
     task.brk = brk;
     task.image_base = base;
@@ -475,7 +382,7 @@ void darwin_guest_image(uint64_t base, size_t size, uint64_t brk) {
 static int64_t job_call(JobRequest request, int argument, int *output) {
     JobReply reply;
     int file;
-    int error = instance_job_call(task.rootfs, request, argument, &reply, &file);
+    int error = instance_job_call(task.broker, request, argument, &reply, &file);
     if (output) *output = file;
     else if (file >= 0) close(file);
     return error ? -darwin_linux_errno(error) : reply.value;
@@ -489,1006 +396,89 @@ void darwin_guest_on_exec(void) {
     process.vdso_sigreturn = 0; // the new program's vDSO sets it
 }
 
-static int64_t stream_transfer(const void *context, GuestFdResource resource, void *buffer, size_t count, int writing) {
-    (void)context;
-    int fd = (int)resource.handle;
-    exec_host_block();
-    pthread_mutex_unlock(task.lock);
-    ssize_t result = writing ? write(fd, buffer, count) : read(fd, buffer, count);
-    int error = errno;
-    pthread_mutex_lock(task.lock);
-    exec_host_unblock();
-    if (result < 0 && writing && error == EPIPE) {
-        // The guest's files never raise the host's SIGPIPE (F_SETNOSIGPIPE): Linux's goes to the writer.
-        LinuxSignalfdSiginfo info = {.ssi_signo = 13, .ssi_code = LINUX_SI_USER, .ssi_pid = (uint32_t)process.pid,
-                                     .ssi_uid = guest_effective_uid()};
-        kernel_signal_post(&process, kernel_current, HOST_SIGNAL_THREAD, &info);
-    }
-    return result < 0 ? -darwin_linux_errno(error) : result;
+// ---- Files ----------------------------------------------------------------------------------------
+
+// A write found no reader: Linux's SIGPIPE goes to the writer (darwin_file.h).
+static void broken_pipe(void) {
+    LinuxSignalfdSiginfo info = {.ssi_signo = 13, .ssi_code = LINUX_SI_USER, .ssi_pid = (uint32_t)process.pid,
+                                 .ssi_uid = guest_effective_uid()};
+    kernel_signal_post(&process, kernel_current, HOST_SIGNAL_THREAD, &info);
 }
 
-static unsigned path_flags(GuestFdResource resource) {
-    const GuestVfsFile *file = resource.metadata;
-    return file && (resource.kind == GUEST_FILE_NATIVE || resource.kind == GUEST_FILE_DIRECTORY)
-        ? file->path_flags : 0;
-}
-
-int darwin_path_only(GuestFdResource resource) {
-    return path_flags(resource) != 0;
-}
-
-static int memfd_get_seals(int nfd, uint32_t *seals_out, char *name_out, size_t name_cap);
-
-static int64_t rw(GuestFdResource resource, GuestAddress address, size_t count, int writing) {
-    if (resource.kind == GUEST_FILE_KERNEL) {
-        void *data = guest_memory_data(task.memory, address.value);
-        return writing ? kernel_file_write(resource, data, count, &darwin_io_hooks)
-                       : kernel_file_read(resource, data, count, &darwin_io_hooks);
-    }
-    if (guest_socket_resource(resource)) return guest_socket_rw(&sockets, resource, address, count, writing);
-    if (darwin_event_resource(resource)) return darwin_event_io(resource, address, count, writing);
-    if (darwin_path_only(resource)) return -9;
-    if (!count) return 0;
-    if (resource.kind == GUEST_FILE_DIRECTORY) return -21;
-    void *data = guest_memory_data(task.memory, address.value);
-    int fd = (int)resource.handle;
-    if (writing && guest_jit_backing_fd(fd)) return -9;
-    if (writing && resource.kind == GUEST_FILE_NATIVE) {
-        uint32_t seals = 0;
-        if (memfd_get_seals(fd, &seals, NULL, 0) == 0) {
-            if (seals & 8u) return -LINUX_EPERM; // F_SEAL_WRITE
-            if (seals & 4u) { // F_SEAL_GROW
-                struct stat st;
-                off_t cur = lseek(fd, 0, SEEK_CUR);
-                if (fstat(fd, &st) == 0 && cur >= 0 && cur + (off_t)count > st.st_size)
-                    return -LINUX_EPERM;
-            }
-        }
-    }
-    if (resource.kind == GUEST_FILE_STREAM || resource.kind == GUEST_FILE_PTY_MASTER ||
-        resource.kind == GUEST_FILE_PTY_SLAVE)
-        return guest_stream_rw(task.memory, resource, address, count, writing, stream_transfer, NULL);
-    ssize_t result = writing ? write(fd, data, count) : read(fd, data, count);
-    return result < 0 ? -darwin_linux_errno(errno) : result;
-}
-
-static int64_t io_vectors(GuestFdResource resource, const GuestIOVec *vectors, size_t count, int writing) {
-    if (resource.kind == GUEST_FILE_KERNEL) {
-        int64_t total = 0;
-        for (size_t i = 0; i < count; ++i) {
-            if (!vectors[i].length) continue;
-            void *data = guest_memory_data(task.memory, vectors[i].base.value);
-            int64_t n = writing ? kernel_file_write(resource, data, (size_t)vectors[i].length, NULL)
-                                : kernel_file_read(resource, data, (size_t)vectors[i].length, NULL);
-            if (n < 0) return total ? total : n;
-            total += n;
-            if ((uint64_t)n < vectors[i].length) break;
-        }
-        return total;
-    }
-    if (guest_socket_resource(resource)) return writing ? guest_socket_writev(&sockets, resource, vectors, count)
-                                                       : guest_socket_readv(&sockets, resource, vectors, count);
-    if (darwin_event_resource(resource)) return -22;
-    if (darwin_path_only(resource)) return -9;
-    if (resource.kind == GUEST_FILE_DIRECTORY) return -21;
-    if (writing && guest_jit_backing_fd((int)resource.handle)) return -9;
-    if (resource.kind == GUEST_FILE_STREAM || resource.kind == GUEST_FILE_PTY_MASTER ||
-        resource.kind == GUEST_FILE_PTY_SLAVE)
-        return writing ? guest_stream_writev(task.memory, resource, vectors, count, stream_transfer, NULL)
-                       : guest_stream_readv(task.memory, resource, vectors, count, stream_transfer, NULL);
-    struct iovec native[1024];
-    for (size_t index = 0; index < count; ++index)
-        native[index] = (struct iovec){guest_memory_data(task.memory, vectors[index].base.value),
-                                      (size_t)vectors[index].length};
-    int fd = (int)resource.handle;
-    ssize_t result = writing ? writev(fd, native, (int)count) : readv(fd, native, (int)count);
-    return result < 0 ? -darwin_linux_errno(errno) : result;
-}
-
-static int64_t write_vectors(GuestFdResource resource, const GuestIOVec *vectors, size_t count) {
-    return io_vectors(resource, vectors, count, 1);
-}
-
-static int64_t read_vectors(GuestFdResource resource, const GuestIOVec *vectors, size_t count) {
-    return io_vectors(resource, vectors, count, 0);
-}
-
-typedef struct {
-    RootfsHandle start;
-    char name[ROOTFS_PATH_MAX];
-} GuestPath;
-
-static RootfsHandle path_handle(const GuestFdResource *resource) {
-    return (RootfsHandle){(int)resource->handle, ((const GuestVfsFile *)resource->metadata)->mount};
-}
-
-static int guest_path(int dir, uint64_t address, GuestPath *path) {
-    path->start = ROOTFS_ROOT;
-    int error = guest_copy_string(task.memory, address, path->name, sizeof(path->name));
-    if (error || path->name[0] == '/' || !path->name[0]) return error;
-    if (dir == LINUX_AT_FDCWD) {
-        path->start = task.cwd;
-    } else {
-        const GuestFdResource *resource = guest_fd_get(&task.files, dir);
-        if (!resource) return -9;
-        char vbase[128];
-        if (resource->kind == GUEST_FILE_KERNEL && kernel_vfs_dir_path(&vfs, dir, vbase, sizeof(vbase)) == 0) {
-            char combined[ROOTFS_PATH_MAX];
-            int n = snprintf(combined, sizeof(combined), "%s%s%s",
-                             vbase, strcmp(vbase, "/") ? "/" : "", path->name);
-            if (n < 0 || (size_t)n >= sizeof(combined)) return -LINUX_ENAMETOOLONG;
-            memcpy(path->name, combined, (size_t)n + 1);
-            path->start = ROOTFS_ROOT;
-            return 0;
-        }
-        if (resource->kind != GUEST_FILE_DIRECTORY) return -20;
-        path->start = path_handle(resource);
-    }
-    return 0;
-}
-
-static int describe_path(RootfsHandle object, RootfsReply *reply) {
-    if (object.fd < 0) {
-        strcpy(reply->path, "/");
-        return 0;
-    }
-    int unused;
-    return rootfs_at(task.rootfs, ROOTFS_DESCRIBE, object, "", ROOTFS_ROOT, "", 0, 0, reply, &unused)
-        ? -darwin_linux_errno(errno) : 0;
-}
-
+// The host name of a Unix socket's guest path (GuestSockets.local_path), which the launcher keeps
+// for the instance (local_namespace.h). A path is resolved through the mount table to a directory
+// of one of the launcher's mounts and a path below it; an abstract name ("@name") goes as it is.
+// Returns 0 or a host errno, as socket.c expects.
 static int local_socket_path(enum GuestLocalOperation op, int socket, const char *path, char *name) {
+    RootfsRequest request = {.nodes = {{-1, ROOT_MOUNT}, {-1, ROOT_MOUNT}}, .paths = {path, ""}, .socket = socket};
     RootfsReply reply;
+    int file = -1, error;
     if (op == GUEST_LOCAL_NAME) {
-        if (rootfs_request_socket(task.rootfs, ROOTFS_SOCKET_NAME, path, -1, &reply)) return errno;
-        if (strlen(reply.path) >= GUEST_UNIX_PATH) return ENAMETOOLONG;
-        strcpy(name, reply.path);
-        return 0;
-    }
-    char resolved[ROOTFS_PATH_MAX];
-    if (path[0] != '/' && path[0] != '@') {
-        if (describe_path(task.cwd, &reply)) return ENOENT;
-        int size = snprintf(resolved, sizeof(resolved), "%s/%s", reply.path, path);
-        if (size < 0 || size >= (int)sizeof(resolved)) return ENAMETOOLONG;
-        path = resolved;
-    }
-    enum RootfsQuery query = op == GUEST_LOCAL_BIND ? ROOTFS_SOCKET_BIND : ROOTFS_SOCKET_CONNECT;
-    return rootfs_request_socket(task.rootfs, query, path, socket, &reply) ? errno : 0;
-}
-
-static int mutate_guest(enum RootfsQuery query, int dir, uint64_t address, mode_t mode,
-                        int second_dir, uint64_t second_address) {
-    GuestPath path, second = {.start = ROOTFS_ROOT};
-    int error = guest_path(dir, address, &path);
-    if (error) return error;
-    if (query == ROOTFS_RENAME || query == ROOTFS_LINK)
-        error = guest_path(second_dir, second_address, &second);
-    if (query == ROOTFS_SYMLINK)
-        error = guest_copy_string(task.memory, second_address, second.name, sizeof(second.name));
-    if (error) return error;
-    RootfsReply reply;
-    int file;
-    return rootfs_at(task.rootfs, query, path.start, path.name, second.start, second.name, 0, mode, &reply, &file)
-        ? -darwin_linux_errno(errno) : 0;
-}
-
-static int register_opened(GuestFdResource resource, uint64_t guest_flags) {
-    int fd = (int)resource.handle;
-    int flags = fcntl(fd, F_GETFL);
-    if (flags >= 0) {
-        int updated = guest_flags & LINUX_O_NONBLOCK ? flags | O_NONBLOCK : flags & ~O_NONBLOCK;
-        if (updated == flags || !fcntl(fd, F_SETFL, updated)) {
-            unsigned descriptor_flags = guest_flags & LINUX_O_CLOEXEC ? GUEST_FD_CLOEXEC : 0;
-            return guest_fd_add(&task.files, resource, descriptor_flags);
+        request.query = ROOTFS_SOCKET_NAME;
+        request.socket = -1;
+        error = rootfs_call(task.broker, &request, &reply, &file);
+        if (!error && strlen(reply.path) >= GUEST_UNIX_PATH) error = ENAMETOOLONG;
+        if (!error) strcpy(name, reply.path);
+    } else {
+        request.query = op == GUEST_LOCAL_BIND ? ROOTFS_SOCKET_BIND : ROOTFS_SOCKET_CONNECT;
+        KernelPath resolved;
+        if (path[0] == '@') {
+            error = rootfs_call(task.broker, &request, &reply, &file);
+        } else if ((error = kernel_path_resolve(&task.kernel_files, KERNEL_AT_FDCWD, path, 0, &resolved))) {
+            error = rootfs_host_error(error);
+        } else {
+            const ProxyFs *fs = resolved.mount->ops == &proxy_fs_ops ? resolved.mount->fs : NULL;
+            if (!fs) error = ENOENT; // only the launcher's directories hold sockets
+            else {
+                request.nodes[0] = (RootfsNode){(int)(intptr_t)resolved.node.handle, fs->mount};
+                request.paths[0] = resolved.rest;
+                error = rootfs_call(task.broker, &request, &reply, &file);
+            }
+            kernel_path_release(&resolved);
         }
     }
-    int error = errno;
-    resource.close(resource);
-    return -darwin_linux_errno(error);
+    if (file >= 0) close(file);
+    return error;
 }
 
-typedef struct { uint32_t number; int lifetime; } GuestPty;
-
-static void close_pty_file(GuestFdResource resource) {
-    const GuestPty *pty = resource.metadata;
-    int lifetime = pty->lifetime;
-    close_native_file(resource);
-    if (lifetime >= 0) close(lifetime);
-}
-
-static int pty_file(int file, uint32_t number, int lifetime, GuestFdResource *resource) {
-    GuestPty *pty = malloc(sizeof(*pty));
-    if (!pty) return -12;
-    *pty = (GuestPty){number, lifetime};
-    *resource = (GuestFdResource){
-        .handle = (uintptr_t)file, .metadata = pty, .close = close_pty_file,
-        .kind = lifetime >= 0 ? GUEST_FILE_PTY_MASTER : GUEST_FILE_PTY_SLAVE,
-    };
-    return 0;
-}
-
-int darwin_import_character_file(int fd, GuestFdResource *resource) {
-    if (task.in_instance) {
-        int64_t number = job_call((JobRequest){.operation = JOB_TTY_IDENTIFY}, fd, NULL);
-        if (number > 0) return pty_file(fd, (uint32_t)number, -1, resource);
+static int pipe_guest(uint64_t address, uint64_t flags) {
+    if (flags & ~(LINUX_O_NONBLOCK | LINUX_O_CLOEXEC)) return -22;
+    int fds[2];
+    if (guest_memory_prefix(task.memory, (GuestAddress){address}, sizeof(fds), GUEST_WRITE) != sizeof(fds))
+        return -14;
+    int pipes[2];
+    if (pipe(pipes)) return -darwin_linux_errno(errno);
+    for (size_t index = 0; index < 2; ++index) {
+        if (fcntl(pipes[index], F_SETFD, FD_CLOEXEC) ||
+            ((flags & LINUX_O_NONBLOCK) && fcntl(pipes[index], F_SETFL, O_NONBLOCK))) {
+            int error = errno;
+            close(pipes[0]);
+            close(pipes[1]);
+            return -darwin_linux_errno(error);
+        }
     }
-    *resource = darwin_stream_file(fd);
-    return 0;
-}
-
-static int64_t register_pty(int file, uint32_t number, int lifetime, uint64_t flags) {
-    GuestFdResource resource;
-    int error = pty_file(file, number, lifetime, &resource);
+    GuestFdResource ends[2];
+    int error = darwin_stream_file(pipes[0], &ends[0]);
     if (error) {
-        close(file);
-        if (lifetime >= 0) close(lifetime);
+        close(pipes[1]);
         return error;
     }
-    return register_opened(resource, flags);
-}
-
-static int64_t open_pty_peer(uint32_t number, uint64_t flags) {
-    unsigned access = flags & 3;
-    if (access > 2 || (flags & ~(UINT64_C(3) | LINUX_O_NOCTTY | LINUX_O_NONBLOCK |
-                                 LINUX_O_LARGEFILE | LINUX_O_CLOEXEC))) return -22;
-    int file;
-    int64_t result = job_call((JobRequest){.operation = JOB_TTY_PEER, .terminal = number, .argument = access},
-                              -1, &file);
-    if (result < 0) return result;
-    if (file < 0) return -5;
-    result = register_pty(file, number, -1, flags);
-    if (result >= 0 && access != 1 && !(flags & LINUX_O_NOCTTY))
-        job_call((JobRequest){.operation = JOB_TTY_ATTACH, .terminal = number}, -1, NULL);
-    return result;
-}
-
-static int64_t open_device(const char *path, uint64_t flags) {
-    while (*path == '/') ++path;
-    if (!strcmp(path, "dev/urandom")) {
-        if (flags & ~(LINUX_O_NOCTTY | LINUX_O_NONBLOCK | LINUX_O_LARGEFILE |
-                      LINUX_O_CLOEXEC | LINUX_O_NOFOLLOW)) return -13;
-        RootfsReply reply;
-        int fd;
-        if (rootfs_request(task.rootfs, ROOTFS_DEV_URANDOM, "", &reply, &fd))
-            return -darwin_linux_errno(errno);
-        return fd < 0 ? -5 : register_opened(darwin_native_file(fd), flags);
+    if ((error = darwin_stream_file(pipes[1], &ends[1]))) {
+        guest_resource_close(ends[0]);
+        return error;
     }
-    if (!task.in_instance) return INT64_MIN;
-    if (!strcmp(path, "dev/null")) {
-        unsigned access = flags & 3;
-        if (access > 2 || (flags & ~(UINT64_C(3) | LINUX_O_NOCTTY | LINUX_O_NONBLOCK |
-                                     LINUX_O_LARGEFILE | LINUX_O_CLOEXEC | LINUX_O_CREAT |
-                                     LINUX_O_EXCL | LINUX_O_TRUNC | LINUX_O_APPEND | LINUX_O_NOFOLLOW))) return -22;
-        if ((flags & (LINUX_O_CREAT | LINUX_O_EXCL)) == (LINUX_O_CREAT | LINUX_O_EXCL)) return -17;
-        char mode[] = {(char)('0' + access), 0};
-        RootfsReply reply;
-        int fd;
-        if (rootfs_request(task.rootfs, ROOTFS_DEV_NULL, mode, &reply, &fd))
-            return -darwin_linux_errno(errno);
-        return fd < 0 ? -5 : register_opened(darwin_native_file(fd), flags);
+    unsigned descriptor_flags = flags & LINUX_O_CLOEXEC ? GUEST_FD_CLOEXEC : 0;
+    fds[0] = guest_fd_add(&task.files, ends[0], descriptor_flags);
+    if (fds[0] < 0) {
+        guest_resource_close(ends[1]);
+        return fds[0];
     }
-    if (!strcmp(path, "dev/tty")) {
-        int64_t number = job_call((JobRequest){.operation = JOB_TTY_CURRENT}, -1, NULL);
-        return number < 0 ? number : open_pty_peer((uint32_t)number, flags | LINUX_O_NOCTTY);
+    fds[1] = guest_fd_add(&task.files, ends[1], descriptor_flags);
+    if (fds[1] < 0) {
+        guest_fd_close(&task.files, fds[0]);
+        return fds[1];
     }
-    if (!strcmp(path, "dev/ptmx") || !strcmp(path, "dev/pts/ptmx")) {
-        if ((flags & 3) != 2 || (flags & ~(UINT64_C(3) | LINUX_O_NOCTTY | LINUX_O_NONBLOCK |
-                                           LINUX_O_LARGEFILE | LINUX_O_CLOEXEC))) return -22;
-        int lifetime[2];
-        if (socketpair(AF_UNIX, SOCK_STREAM, 0, lifetime)) return -darwin_linux_errno(errno);
-        int file;
-        int64_t number = job_call((JobRequest){.operation = JOB_TTY_OPEN}, lifetime[0], &file);
-        close(lifetime[0]);
-        if (number < 0 || file < 0) {
-            close(lifetime[1]);
-            return number < 0 ? number : -5;
-        }
-        return register_pty(file, (uint32_t)number, lifetime[1], flags);
-    }
-    if (strncmp(path, "dev/pts/", 8)) return INT64_MIN;
-    path += 8;
-    size_t digits = strspn(path, "0123456789");
-    if (!digits || path[digits] || digits > 10 || (*path == '0' && digits > 1)) return -2;
-    unsigned long number = strtoul(path, NULL, 10);
-    if (number > INT32_MAX) return -2;
-    return open_pty_peer((uint32_t)number, flags);
-}
-
-static int64_t open_path_device(const GuestPath *path, uint64_t flags) {
-    if (path->name[0] == '/' || path->start.fd < 0) return open_device(path->name, flags);
-    const char *leaf = strrchr(path->name, '/');
-    leaf = leaf ? leaf + 1 : path->name;
-    if (!task.in_instance && strcmp(leaf, "urandom")) return INT64_MIN;
-    if (!*leaf || (strcmp(leaf, "null") && strcmp(leaf, "urandom") && strcmp(leaf, "tty") && strcmp(leaf, "ptmx") &&
-                   leaf[strspn(leaf, "0123456789")])) return INT64_MIN;
-    RootfsReply cwd;
-    if (describe_path(path->start, &cwd)) return INT64_MIN;
-    char absolute[ROOTFS_PATH_MAX];
-    int size = snprintf(absolute, sizeof(absolute), "%s%s%s", cwd.path, strcmp(cwd.path, "/") ? "/" : "", path->name);
-    if (size < 0 || size >= (int)sizeof(absolute)) return -36;
-    return open_device(absolute, flags);
-}
-
-static int darwin_vfs_describe_fd(GuestFdResource res, char *out, size_t cap) {
-    if (res.kind == GUEST_FILE_NATIVE && !res.metadata) {
-        char mname[256];
-        if (memfd_get_seals((int)res.handle, NULL, mname, sizeof(mname)) == 0) {
-            snprintf(out, cap, "/memfd:%s (deleted)", mname);
-            return 0;
-        }
-        return -1;
-    }
-    if ((res.kind != GUEST_FILE_DIRECTORY && res.kind != GUEST_FILE_NATIVE) || !res.metadata)
-        return -1;
-    RootfsReply reply;
-    if (describe_path(path_handle(&res), &reply)) return -1;
-    size_t len = strlen(reply.path);
-    if (len >= cap) len = cap - 1;
-    memcpy(out, reply.path, len);
-    out[len] = '\0';
-    return 0;
-}
-
-static int resolve_abs_guest_path(const GuestPath *gp, char out[KERNEL_VFS_PATH_MAX], int *dir_req) {
-    if (gp->name[0] == '/' || gp->start.fd < 0)
-        return kernel_path_normalize("/", gp->name, out, KERNEL_VFS_PATH_MAX, dir_req);
-    RootfsReply base;
-    if (describe_path(gp->start, &base)) return -LINUX_ENOENT;
-    return kernel_path_normalize(base.path, gp->name, out, KERNEL_VFS_PATH_MAX, dir_req);
-}
-
-static int64_t open_guest(int dir, uint64_t address, uint64_t flags, mode_t mode) {
-    GuestPath path;
-    int error = guest_path(dir, address, &path);
-    if (error) return error;
-    if (flags & LINUX_O_PATH)
-        flags &= LINUX_O_PATH | LINUX_O_DIRECTORY | LINUX_O_NOFOLLOW | LINUX_O_CLOEXEC;
-    char abs_path[KERNEL_VFS_PATH_MAX];
-    int dir_req = 0;
-    if (resolve_abs_guest_path(&path, abs_path, &dir_req) == 0) {
-        int64_t vfd = kernel_vfs_try_open(&vfs, abs_path, dir_req, flags, (uint32_t)mode);
-        if (vfd != KERNEL_VFS_PASSTHROUGH) return vfd;
-    }
-    if (task.rootfs >= 0 && !(flags & LINUX_O_PATH)) {
-        int64_t device = open_path_device(&path, flags);
-        if (device != INT64_MIN) return device;
-    }
-    if ((flags & 3) == 3 ||
-        (flags & ~(UINT64_C(3) | LINUX_O_CREAT | LINUX_O_EXCL | LINUX_O_NOCTTY | LINUX_O_TRUNC |
-                   LINUX_O_APPEND | LINUX_O_NONBLOCK | LINUX_O_DIRECTORY | LINUX_O_NOFOLLOW |
-                   LINUX_O_DIRECT | LINUX_O_LARGEFILE | LINUX_O_CLOEXEC | LINUX_O_PATH |
-                   KOPEN_DSYNC | KOPEN_SYNC_BIT | KOPEN_NOATIME))) return -LINUX_EINVAL;
-    if ((flags & (LINUX_O_DIRECTORY | LINUX_O_CREAT)) == (LINUX_O_DIRECTORY | LINUX_O_CREAT)) return -22;
-    int native = (int)(flags & 3);
-    if (flags & LINUX_O_CREAT) native |= O_CREAT;
-    if (flags & LINUX_O_EXCL) native |= O_EXCL;
-    if (flags & LINUX_O_TRUNC) native |= O_TRUNC;
-    if (flags & LINUX_O_APPEND) native |= O_APPEND;
-    if (flags & LINUX_O_NONBLOCK) native |= O_NONBLOCK;
-    if (flags & LINUX_O_DIRECTORY) native |= O_DIRECTORY;
-    if (flags & LINUX_O_NOFOLLOW) native |= O_NOFOLLOW;
-    RootfsReply reply;
-    int file;
-    if (rootfs_at(task.rootfs, ROOTFS_OPEN, path.start, path.name, ROOTFS_ROOT, "", native, mode & ~task.file_mask, &reply, &file))
-        return -darwin_linux_errno(errno);
-    if (file < 0) return -5;
-    GuestVfsFile *metadata = malloc(sizeof(*metadata));
-    if (!metadata) {
-        close(file);
-        return -12;
-    }
-    *metadata = (GuestVfsFile){.mount = reply.mount, .listing = -1,
-                              .path_flags = flags & LINUX_O_PATH ? (unsigned)(flags & ~LINUX_O_CLOEXEC) : 0};
-    GuestFdResource resource = darwin_native_file(file);
-    struct stat opened_st;
-    if (reply.directory) resource.kind = GUEST_FILE_DIRECTORY;
-    else if (fstat(file, &opened_st) == 0 && S_ISFIFO(opened_st.st_mode)) {
-        resource.kind = GUEST_FILE_STREAM;
-        (void)fcntl(file, F_SETNOSIGPIPE, 1);
-    }
-    resource.metadata = metadata;
-    return register_opened(resource, flags);
-}
-
-static KernelStat kernel_stat_from_darwin(struct stat info) {
-    KernelStat st = {
-        .dev = (uint32_t)info.st_dev,
-        .ino = info.st_ino,
-        .nlink = info.st_nlink,
-        .mode = info.st_mode,
-        .uid = guest_effective_uid(),
-        .gid = guest_effective_gid(),
-        .rdev = (uint32_t)info.st_rdev,
-        .size = info.st_size,
-        .blksize = info.st_blksize,
-        .blocks = info.st_blocks,
-        .atime = {info.st_atimespec.tv_sec, info.st_atimespec.tv_nsec},
-        .mtime = {info.st_mtimespec.tv_sec, info.st_mtimespec.tv_nsec},
-        .ctime = {info.st_ctimespec.tv_sec, info.st_ctimespec.tv_nsec},
-        .btime = {info.st_birthtimespec.tv_sec, info.st_birthtimespec.tv_nsec},
-        .has_btime = (info.st_birthtimespec.tv_sec || info.st_birthtimespec.tv_nsec) ? 1 : 0,
-        .dev_major = (uint32_t)major(info.st_dev),
-        .dev_minor = (uint32_t)minor(info.st_dev),
-        .rdev_major = (uint32_t)major(info.st_rdev),
-        .rdev_minor = (uint32_t)minor(info.st_rdev),
-    };
-    return st;
-}
-
-static int emit_stat(struct stat info, uint64_t address) {
-    GuestAddress out = {address};
-    if (guest_memory_prefix(task.memory, out, sizeof(LinuxStatAArch64), GUEST_WRITE) != sizeof(LinuxStatAArch64))
-        return -LINUX_EFAULT;
-    KernelStat ks = kernel_stat_from_darwin(info);
-    LinuxStatAArch64 value;
-    abi_encode_stat_aarch64(&ks, &value);
-    memcpy(guest_memory_data(task.memory, address), &value, sizeof(value));
-    return 0;
-}
-
-static int fd_status(int fd, struct stat *info) {
-    const GuestFdResource *resource = guest_fd_get(&task.files, fd);
-    if (!resource) return -9;
-    if (darwin_event_resource(*resource)) {
-        *info = (struct stat){.st_mode = 0600, .st_nlink = 1, .st_blksize = 4096};
-        return 0;
-    }
-    int native = guest_socket_resource(*resource) ? (int)guest_socket_handle(*resource) : (int)resource->handle;
-    return fstat(native, info) ? -darwin_linux_errno(errno) : 0;
-}
-
-static int emit_kernel_stat(const KernelStat *ks, uint64_t address) {
-    if (guest_memory_prefix(task.memory, (GuestAddress){address}, sizeof(LinuxStatAArch64), GUEST_WRITE) != sizeof(LinuxStatAArch64))
-        return -LINUX_EFAULT;
-    LinuxStatAArch64 value;
-    abi_encode_stat_aarch64(ks, &value);
-    memcpy(guest_memory_data(task.memory, address), &value, sizeof(value));
-    return 0;
-}
-
-static int stat_guest_fd(int fd, uint64_t address) {
-    const GuestFdResource *resource = guest_fd_get(&task.files, fd);
-    if (!resource) return -LINUX_EBADF;
-    if (resource->kind == GUEST_FILE_KERNEL && resource->ops && resource->ops->stat) {
-        KernelStat ks;
-        int err = resource->ops->stat(resource->metadata, &ks);
-        return err ? err : emit_kernel_stat(&ks, address);
-    }
-    struct stat info;
-    int error = fd_status(fd, &info);
-    return error ? error : emit_stat(info, address);
-}
-
-static int path_status(int dir, uint64_t address, uint64_t flags, struct stat *info) {
-    GuestPath path;
-    int error = guest_path(dir, address, &path);
-    if (error) return error;
-    if (!path.name[0] && (flags & LINUX_AT_EMPTY_PATH)) {
-        if (dir != LINUX_AT_FDCWD) return fd_status(dir, info);
-        path.start = task.cwd;
-        strcpy(path.name, ".");
-    }
-    RootfsReply reply;
-    int file;
-    enum RootfsQuery query = flags & LINUX_AT_SYMLINK_NOFOLLOW ? ROOTFS_LSTAT : ROOTFS_STAT;
-    if (rootfs_at(task.rootfs, query, path.start, path.name, ROOTFS_ROOT, "", 0, 0, &reply, &file))
-        return -darwin_linux_errno(errno);
-    *info = reply.info;
-    return 0;
-}
-
-static int stat_guest_path(int dir, uint64_t address, uint64_t out, uint64_t flags) {
-    if (flags & ~(LINUX_AT_EMPTY_PATH | LINUX_AT_SYMLINK_NOFOLLOW)) return -LINUX_EINVAL;
-    GuestPath gp;
-    int gerr = guest_path(dir, address, &gp);
-    if (!gerr) {
-        if (!gp.name[0] && (flags & LINUX_AT_EMPTY_PATH) && dir != LINUX_AT_FDCWD)
-            return stat_guest_fd(dir, out);
-        char abs_path[KERNEL_VFS_PATH_MAX];
-        if (gp.name[0] && resolve_abs_guest_path(&gp, abs_path, NULL) == 0) {
-            KernelStat ks;
-            int64_t vr = kernel_vfs_try_stat(&vfs, abs_path, (flags & LINUX_AT_SYMLINK_NOFOLLOW) != 0, &ks);
-            if (vr != KERNEL_VFS_PASSTHROUGH) return vr < 0 ? (int)vr : emit_kernel_stat(&ks, out);
-        }
-    }
-    struct stat info;
-    int error = path_status(dir, address, flags, &info);
-    return error ? error : emit_stat(info, out);
-}
-
-static int statx_guest(int dir, uint64_t address, uint64_t flags, uint64_t mask, uint64_t output) {
-    enum { AT_NO_AUTOMOUNT = 0x800, STATX_SYNC_FLAGS = 0x6000 };
-    if ((flags & ~(LINUX_AT_EMPTY_PATH | LINUX_AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | STATX_SYNC_FLAGS)) ||
-        (flags & STATX_SYNC_FLAGS) == STATX_SYNC_FLAGS || (mask & UINT64_C(0x80000000))) return -LINUX_EINVAL;
-    GuestPath gp;
-    if (guest_path(dir, address, &gp) == 0) {
-        if (!gp.name[0] && (flags & LINUX_AT_EMPTY_PATH) && dir != LINUX_AT_FDCWD) {
-            const GuestFdResource *res = guest_fd_get(&task.files, dir);
-            if (res && res->kind == GUEST_FILE_KERNEL && res->ops && res->ops->stat) {
-                KernelStat ks;
-                int err = res->ops->stat(res->metadata, &ks);
-                if (err) return err;
-                if (guest_memory_prefix(task.memory, (GuestAddress){output}, sizeof(LinuxStatx), GUEST_WRITE) != sizeof(LinuxStatx))
-                    return -LINUX_EFAULT;
-                LinuxStatx value;
-                abi_encode_statx(&ks, &value);
-                memcpy(guest_memory_data(task.memory, output), &value, sizeof(value));
-                return 0;
-            }
-        } else if (gp.name[0]) {
-            char abs_path[KERNEL_VFS_PATH_MAX];
-            if (resolve_abs_guest_path(&gp, abs_path, NULL) == 0) {
-                KernelStat ks;
-                int64_t vr = kernel_vfs_try_stat(&vfs, abs_path, (flags & LINUX_AT_SYMLINK_NOFOLLOW) != 0, &ks);
-                if (vr != KERNEL_VFS_PASSTHROUGH) {
-                    if (vr < 0) return (int)vr;
-                    if (guest_memory_prefix(task.memory, (GuestAddress){output}, sizeof(LinuxStatx), GUEST_WRITE) != sizeof(LinuxStatx))
-                        return -LINUX_EFAULT;
-                    LinuxStatx value;
-                    abi_encode_statx(&ks, &value);
-                    memcpy(guest_memory_data(task.memory, output), &value, sizeof(value));
-                    return 0;
-                }
-            }
-        }
-    }
-    struct stat info;
-    int error = path_status(dir, address, flags, &info);
-    if (error) return error;
-    if (guest_memory_prefix(task.memory, (GuestAddress){output}, sizeof(LinuxStatx), GUEST_WRITE) != sizeof(LinuxStatx))
-        return -LINUX_EFAULT;
-    KernelStat ks = kernel_stat_from_darwin(info);
-    LinuxStatx value;
-    abi_encode_statx(&ks, &value);
-    memcpy(guest_memory_data(task.memory, output), &value, sizeof(value));
-    return 0;
-}
-
-static int emit_statfs_from_fd(int native_fd, uint64_t output) {
-    if (guest_memory_prefix(task.memory, (GuestAddress){output}, sizeof(LinuxStatfs), GUEST_WRITE) != sizeof(LinuxStatfs))
-        return -LINUX_EFAULT;
-    KernelStatfs fs = {
-        .f_type = LINUX_EXT4_SUPER_MAGIC,
-        .f_bsize = 4096,
-        .f_blocks = 1024 * 1024,
-        .f_bfree = 512 * 1024,
-        .f_bavail = 512 * 1024,
-        .f_files = 1024 * 1024,
-        .f_ffree = 512 * 1024,
-        .f_namelen = 255,
-        .f_frsize = 4096,
-    };
-    struct statfs native;
-    if (native_fd >= 0 && fstatfs(native_fd, &native) == 0) {
-        fs.f_bsize = native.f_bsize ? (int64_t)native.f_bsize : 4096;
-        fs.f_frsize = fs.f_bsize;
-        fs.f_blocks = native.f_blocks;
-        fs.f_bfree = native.f_bfree;
-        fs.f_bavail = native.f_bavail;
-        fs.f_files = native.f_files;
-        fs.f_ffree = native.f_ffree;
-        fs.f_fsid[0] = native.f_fsid.val[0];
-        fs.f_fsid[1] = native.f_fsid.val[1];
-    }
-    LinuxStatfs wire;
-    abi_encode_statfs(&fs, &wire);
-    memcpy(guest_memory_data(task.memory, output), &wire, sizeof(wire));
-    return 0;
-}
-
-static int statfs_guest_path(uint64_t path_addr, uint64_t output) {
-    GuestPath path;
-    int error = guest_path(LINUX_AT_FDCWD, path_addr, &path);
-    if (error) return error;
-    char abs_path[KERNEL_VFS_PATH_MAX];
-    if (resolve_abs_guest_path(&path, abs_path, NULL) == 0) {
-        KernelStatfs kfs;
-        int64_t vr = kernel_vfs_try_statfs(&vfs, abs_path, &kfs);
-        if (vr != KERNEL_VFS_PASSTHROUGH) {
-            if (vr < 0) return (int)vr;
-            if (guest_memory_prefix(task.memory, (GuestAddress){output}, sizeof(LinuxStatfs), GUEST_WRITE) != sizeof(LinuxStatfs))
-                return -LINUX_EFAULT;
-            LinuxStatfs wire;
-            abi_encode_statfs(&kfs, &wire);
-            memcpy(guest_memory_data(task.memory, output), &wire, sizeof(wire));
-            return 0;
-        }
-    }
-    RootfsReply reply;
-    int file = -1;
-    if (rootfs_at(task.rootfs, ROOTFS_STAT, path.start, path.name, ROOTFS_ROOT, "", 0, 0, &reply, &file))
-        return -darwin_linux_errno(errno);
-    if (file >= 0) close(file);
-    return emit_statfs_from_fd(task.cwd.fd, output);
-}
-
-static int statfs_guest_fd(int fd, uint64_t output) {
-    const GuestFdResource *resource = guest_fd_get(&task.files, fd);
-    if (!resource) return -LINUX_EBADF;
-    if (resource->kind == GUEST_FILE_KERNEL && resource->ops && resource->ops->statfs) {
-        if (guest_memory_prefix(task.memory, (GuestAddress){output}, sizeof(LinuxStatfs), GUEST_WRITE) != sizeof(LinuxStatfs))
-            return -LINUX_EFAULT;
-        KernelStatfs kfs;
-        int err = resource->ops->statfs(resource->metadata, &kfs);
-        if (err) return err;
-        LinuxStatfs wire;
-        abi_encode_statfs(&kfs, &wire);
-        memcpy(guest_memory_data(task.memory, output), &wire, sizeof(wire));
-        return 0;
-    }
-    int native = (resource->kind == GUEST_FILE_NATIVE || resource->kind == GUEST_FILE_DIRECTORY)
-                     ? (int)resource->handle : -1;
-    return emit_statfs_from_fd(native, output);
-}
-
-static int64_t pread_pwrite_guest(int fd, uint64_t buf_addr, size_t count, int64_t offset, int writing) {
-    const GuestFdResource *resource = guest_fd_get(&task.files, fd);
-    if (!resource || darwin_path_only(*resource)) return -LINUX_EBADF;
-    if (resource->kind == GUEST_FILE_KERNEL && resource->ops) {
-        void *data = guest_memory_data(task.memory, buf_addr);
-        if (writing) return resource->ops->pwrite ? resource->ops->pwrite(resource->metadata, data, count, offset) : -LINUX_ESPIPE;
-        return resource->ops->pread ? resource->ops->pread(resource->metadata, data, count, offset) : -LINUX_ESPIPE;
-    }
-    if (resource->kind == GUEST_FILE_DIRECTORY) return -LINUX_EISDIR;
-    if (guest_socket_resource(*resource) || darwin_event_resource(*resource) ||
-        resource->kind == GUEST_FILE_STREAM || resource->kind == GUEST_FILE_PTY_MASTER ||
-        resource->kind == GUEST_FILE_PTY_SLAVE)
-        return -LINUX_ESPIPE;
-    int native = (int)resource->handle;
-    if (writing && guest_jit_backing_fd(native)) return -LINUX_EBADF;
-    if (!count) return 0;
-    void *data = guest_memory_data(task.memory, buf_addr);
-    ssize_t res = writing ? pwrite(native, data, count, (off_t)offset)
-                          : pread(native, data, count, (off_t)offset);
-    return res < 0 ? -darwin_linux_errno(errno) : res;
-}
-
-static int chmod_guest_fd(int fd, mode_t mode) {
-    const GuestFdResource *resource = guest_fd_get(&task.files, fd);
-    if (!resource) return -9;
-    if (darwin_path_only(*resource)) return -9;
-    if ((resource->kind != GUEST_FILE_NATIVE && resource->kind != GUEST_FILE_DIRECTORY) || !resource->metadata)
-        return -13;
-    RootfsReply reply;
-    int unused;
-    return rootfs_at(task.rootfs, ROOTFS_CHMOD_FD, path_handle(resource), "", ROOTFS_ROOT, "", 0, mode, &reply, &unused)
-        ? -darwin_linux_errno(errno) : 0;
-}
-
-static int is_virtual_nondir_child(const char *abs_path) {
-    static const char *const devs[] = {
-        "/dev/null/", "/dev/zero/", "/dev/full/", "/dev/random/", "/dev/urandom/", "/dev/tty/", "/dev/ptmx/",
-    };
-    for (size_t i = 0; i < sizeof(devs) / sizeof(devs[0]); ++i) {
-        size_t n = strlen(devs[i]);
-        if (strncmp(abs_path, devs[i], n) == 0) return 1;
-    }
-    return 0;
-}
-
-static int set_guest_times(int dir, uint64_t address, uint64_t values, uint64_t flags) {
-    if (flags & ~(LINUX_AT_SYMLINK_NOFOLLOW | LINUX_AT_EMPTY_PATH)) return -LINUX_EINVAL;
-    struct timespec times[2] = {{.tv_nsec = UTIME_NOW}, {.tv_nsec = UTIME_NOW}};
-    if (values) {
-        int64_t linux[2][2];
-        if (guest_memory_prefix(task.memory, (GuestAddress){values}, sizeof(linux), GUEST_READ) != sizeof(linux))
-            return -LINUX_EFAULT;
-        memcpy(linux, guest_memory_data(task.memory, values), sizeof(linux));
-        for (size_t i = 0; i < 2; ++i) {
-            int64_t ns = linux[i][1];
-            if (ns == 1073741823) ns = UTIME_NOW;
-            else if (ns == 1073741822) ns = UTIME_OMIT;
-            else if (ns < 0 || ns >= 1000000000) return -LINUX_EINVAL;
-            times[i] = (struct timespec){linux[i][0], ns};
-        }
-    }
-    int both_omit = (times[0].tv_nsec == UTIME_OMIT && times[1].tv_nsec == UTIME_OMIT);
-    GuestPath path = {0};
-    int by_fd = -1;
-    if (address) {
-        int error = guest_path(dir, address, &path);
-        if (error) return error;
-        if (!path.name[0]) {
-            if (!(flags & LINUX_AT_EMPTY_PATH)) return -LINUX_ENOENT;
-            if (dir == LINUX_AT_FDCWD) return -LINUX_EINVAL;
-            const GuestFdResource *resource = guest_fd_get(&task.files, dir);
-            if (!resource || darwin_path_only(*resource)) return -LINUX_EBADF;
-            if (resource->kind != GUEST_FILE_NATIVE && resource->kind != GUEST_FILE_DIRECTORY)
-                return -LINUX_EINVAL;
-            by_fd = (int)resource->handle;
-        } else {
-            if (both_omit) return 0;
-            char abs_path[KERNEL_VFS_PATH_MAX];
-            if (resolve_abs_guest_path(&path, abs_path, NULL) == 0 && is_virtual_nondir_child(abs_path))
-                return -LINUX_ENOTDIR;
-        }
-    } else {
-        if (dir == LINUX_AT_FDCWD) return -LINUX_EFAULT;
-        const GuestFdResource *resource = guest_fd_get(&task.files, dir);
-        if (!resource || darwin_path_only(*resource)) return -LINUX_EBADF;
-        if (resource->kind != GUEST_FILE_NATIVE && resource->kind != GUEST_FILE_DIRECTORY)
-            return -LINUX_EINVAL;
-        by_fd = (int)resource->handle;
-    }
-    if (both_omit) return 0;
-    if (by_fd >= 0)
-        return futimens(by_fd, times) ? -darwin_linux_errno(errno) : 0;
-    int native_flags = flags & LINUX_AT_SYMLINK_NOFOLLOW ? AT_SYMLINK_NOFOLLOW : 0;
-    return rootfs_request_times(task.rootfs, path.start, path.name, native_flags, times)
-        ? -darwin_linux_errno(errno) : 0;
-}
-
-static int access_guest_path(int dir, uint64_t address, uint64_t mode, uint64_t flags) {
-    if ((mode & ~UINT64_C(7)) || (flags & ~(LINUX_AT_EACCESS | LINUX_AT_SYMLINK_NOFOLLOW))) return -LINUX_EINVAL;
-    GuestPath path;
-    int error = guest_path(dir, address, &path);
-    if (error) return error;
-    char abs_path[KERNEL_VFS_PATH_MAX];
-    if (resolve_abs_guest_path(&path, abs_path, NULL) == 0) {
-        int64_t vr = kernel_vfs_try_access(&vfs, abs_path, (uint32_t)mode);
-        if (vr != KERNEL_VFS_PASSTHROUGH) return (int)vr;
-    }
-    RootfsReply reply;
-    int file;
-    enum RootfsQuery query = flags & LINUX_AT_SYMLINK_NOFOLLOW ? ROOTFS_LSTAT : ROOTFS_STAT;
-    if (rootfs_at(task.rootfs, query, path.start, path.name, ROOTFS_ROOT, "", 0, 0, &reply, &file))
-        return -darwin_linux_errno(errno);
-    if ((mode & 2) && !reply.writable) return -30;
-    if (((mode & 1) && !(reply.info.st_mode & 0111)) || ((mode & 2) && !(reply.info.st_mode & 0222)) ||
-        ((mode & 4) && !(reply.info.st_mode & 0444))) return -13;
-    return 0;
-}
-
-static int chdir_guest(int dir, uint64_t address) {
-    GuestPath path;
-    if (address) {
-        int error = guest_path(LINUX_AT_FDCWD, address, &path);
-        if (error) return error;
-    } else {
-        const GuestFdResource *resource = guest_fd_get(&task.files, dir);
-        if (!resource) return -9;
-        if (resource->kind != GUEST_FILE_DIRECTORY) return -20;
-        path.start = path_handle(resource);
-        strcpy(path.name, ".");
-    }
-    RootfsReply reply;
-    int file;
-    if (rootfs_at(task.rootfs, ROOTFS_CWD, path.start, path.name, ROOTFS_ROOT, "", 0, 0, &reply, &file))
-        return -darwin_linux_errno(errno);
-    if (file < 0) return -5;
-    if (task.cwd.fd >= 0) close(task.cwd.fd);
-    task.cwd = (RootfsHandle){file, reply.mount};
-    return 0;
-}
-
-static int64_t getcwd_guest(uint64_t address, uint64_t capacity) {
-    RootfsReply reply;
-    int error = describe_path(task.cwd, &reply);
-    if (error) return error;
-    size_t length = strlen(reply.path) + 1;
-    if (length > capacity) return -34;
-    if (guest_memory_prefix(task.memory, (GuestAddress){address}, length, GUEST_WRITE) != length)
-        return -14;
-    memcpy(guest_memory_data(task.memory, address), reply.path, length);
-    return (int64_t)length;
-}
-
-static int readlink_guest(int dir, uint64_t address, uint64_t buffer, uint64_t capacity) {
-    if (!capacity) return -22;
-    GuestPath path;
-    int error = guest_path(dir, address, &path);
-    if (error) return error;
-    RootfsReply reply;
-    int file;
-    const char prefix[] = "/proc/self/fd/";
-    if (!strcmp(path.name, "/proc/self/exe")) {
-        if (task.executable.fd < 0) return -2;
-        error = describe_path(task.executable, &reply);
-        if (error) return error;
-    } else if (!strncmp(path.name, prefix, sizeof(prefix) - 1)) {
-        const char *number = path.name + sizeof(prefix) - 1;
-        if (!*number || strspn(number, "0123456789") != strlen(number)) return -2;
-        unsigned long fd = strtoul(number, NULL, 10);
-        if (fd >= GUEST_FD_LIMIT) return -2;
-        const GuestFdResource *resource = guest_fd_get(&task.files, (int)fd);
-        if (!resource || (resource->kind != GUEST_FILE_DIRECTORY && resource->kind != GUEST_FILE_NATIVE) ||
-            !resource->metadata) return -2;
-        error = describe_path(path_handle(resource), &reply);
-        if (error) return error;
-    } else {
-        char abs_path[KERNEL_VFS_PATH_MAX];
-        if (resolve_abs_guest_path(&path, abs_path, NULL) == 0) {
-            char vbuf[ROOTFS_PATH_MAX];
-            int64_t vn = kernel_vfs_try_readlink(&vfs, abs_path, vbuf, sizeof(vbuf));
-            if (vn != KERNEL_VFS_PASSTHROUGH) {
-                if (vn < 0) return (int)vn;
-                size_t bytes = (size_t)vn < capacity ? (size_t)vn : (size_t)capacity;
-                if (guest_memory_prefix(task.memory, (GuestAddress){buffer}, bytes, GUEST_WRITE) != bytes)
-                    return -LINUX_EFAULT;
-                if (bytes) memcpy(guest_memory_data(task.memory, buffer), vbuf, bytes);
-                return (int)bytes;
-            }
-        }
-        if (rootfs_at(task.rootfs, ROOTFS_READLINK, path.start, path.name, ROOTFS_ROOT, "", 0, 0, &reply, &file))
-            return -darwin_linux_errno(errno);
-    }
-    size_t bytes = strlen(reply.path);
-    if (capacity < bytes) bytes = (size_t)capacity;
-    if (guest_memory_prefix(task.memory, (GuestAddress){buffer}, bytes, GUEST_WRITE) != bytes) return -14;
-    if (bytes) memcpy(guest_memory_data(task.memory, buffer), reply.path, bytes);
-    return (int)bytes;
-}
-
-static int directory_listing(const GuestFdResource *resource) {
-    GuestVfsFile *file = resource->metadata;
-    if (file->listing >= 0) return file->listing;
-    RootfsReply reply;
-    if (rootfs_at(task.rootfs, ROOTFS_LIST, path_handle(resource), ".", ROOTFS_ROOT, "", 0, 0, &reply, &file->listing))
-        return -darwin_linux_errno(errno);
-    return file->listing < 0 ? -5 : file->listing;
-}
-
-static int64_t getdents_guest(int fd, uint64_t address, uint64_t capacity) {
-    const GuestFdResource *resource = guest_fd_get(&task.files, fd);
-    if (!resource) return -LINUX_EBADF;
-    if (darwin_path_only(*resource)) return -LINUX_EBADF;
-    if (resource->kind == GUEST_FILE_KERNEL && resource->ops) {
-        if (!resource->ops->getdents) return -LINUX_ENOTDIR;
-        size_t wanted = capacity > INT32_MAX ? INT32_MAX : (size_t)capacity;
-        size_t available = guest_memory_prefix(task.memory, (GuestAddress){address}, wanted, GUEST_WRITE);
-        if (wanted && !available) return -LINUX_EFAULT;
-        return resource->ops->getdents(resource->metadata, guest_memory_data(task.memory, address), available);
-    }
-    if (resource->kind != GUEST_FILE_DIRECTORY) return -20;
-    size_t wanted = capacity > INT32_MAX ? INT32_MAX : (size_t)capacity;
-    size_t available = guest_memory_prefix(task.memory, (GuestAddress){address}, wanted, GUEST_WRITE);
-    if (wanted && !available) return -14;
-    int native = directory_listing(resource);
-    if (native < 0) return native;
-    off_t offset = lseek(native, 0, SEEK_CUR);
-    if (offset < 0) return -darwin_linux_errno(errno);
-    size_t written = 0;
-    unsigned char record[288];
-    for (;;) {
-        ssize_t first = pread(native, record, 19, offset);
-        if (!first) break;
-        if (first < 0) return -darwin_linux_errno(errno);
-        if (first != 19) return -5;
-        uint16_t size;
-        memcpy(&size, record + 16, sizeof(size));
-        if (size < 24 || size > sizeof(record) || (size & 7)) return -5;
-        if (size > available - written) {
-            if (!written) return available < wanted ? -14 : -22;
-            break;
-        }
-        if (pread(native, record, size, offset) != size) return -5;
-        memcpy((unsigned char *)guest_memory_data(task.memory, address) + written, record, size);
-        written += size;
-        offset += size;
-    }
-    if (lseek(native, offset, SEEK_SET) < 0) return -darwin_linux_errno(errno);
-    return (int64_t)written;
-}
-
-typedef struct {
-    int16_t l_type;
-    int16_t l_whence;
-    int32_t _pad0;
-    int64_t l_start;
-    int64_t l_len;
-    int32_t l_pid;
-    int32_t _pad1;
-} LinuxFlock64;
-
-_Static_assert(sizeof(LinuxFlock64) == 32, "Linux 64-bit struct flock layout");
-
-static int fcntl_lock_guest(int native, uint64_t command, uint64_t argument) {
-    LinuxFlock64 lf;
-    if (guest_memory_prefix(task.memory, (GuestAddress){argument}, sizeof(lf), GUEST_READ) != sizeof(lf))
-        return -LINUX_EFAULT;
-    memcpy(&lf, guest_memory_data(task.memory, argument), sizeof(lf));
-    short dtype;
-    if (lf.l_type == 0) dtype = F_RDLCK;
-    else if (lf.l_type == 1) dtype = F_WRLCK;
-    else if (lf.l_type == 2) dtype = F_UNLCK;
-    else return -LINUX_EINVAL;
-    if (lf.l_whence < 0 || lf.l_whence > 2) return -LINUX_EINVAL;
-
-    struct flock df = {
-        .l_start = (off_t)lf.l_start,
-        .l_len = (off_t)lf.l_len,
-        .l_pid = (pid_t)lf.l_pid,
-        .l_type = dtype,
-        .l_whence = lf.l_whence,
-    };
-    int dcmd = (command == 5 || command == 36) ? F_GETLK :
-               (command == 6 || command == 37) ? F_SETLK : F_SETLKW;
-    int res, err = 0;
-    if (dcmd == F_SETLKW) {
-        exec_host_block();
-        pthread_mutex_unlock(task.lock);
-        res = fcntl(native, dcmd, &df);
-        err = errno;
-        pthread_mutex_lock(task.lock);
-        exec_host_unblock();
-    } else {
-        res = fcntl(native, dcmd, &df);
-        err = errno;
-    }
-    if (res < 0) return -darwin_linux_errno(err);
-    if (dcmd == F_GETLK) {
-        lf.l_type = (df.l_type == F_RDLCK) ? 0 : (df.l_type == F_WRLCK) ? 1 : 2;
-        lf.l_whence = df.l_whence;
-        lf.l_start = (int64_t)df.l_start;
-        lf.l_len = (int64_t)df.l_len;
-        lf.l_pid = (int32_t)df.l_pid;
-        if (guest_memory_prefix(task.memory, (GuestAddress){argument}, sizeof(lf), GUEST_WRITE) != sizeof(lf))
-            return -LINUX_EFAULT;
-        memcpy(guest_memory_data(task.memory, argument), &lf, sizeof(lf));
-    }
-    return 0;
-}
-
-typedef struct {
-    dev_t dev;
-    ino_t ino;
-    uint32_t seals;
-    int active;
-    char name[256];
-} MemfdSealEntry;
-
-enum {
-    MEMFD_SEAL_SLOTS   = 64,
-    LINUX_F_ADD_SEALS  = 1033,
-    LINUX_F_GET_SEALS  = 1034,
-    LINUX_F_SEAL_SEAL   = 1,
-    LINUX_F_SEAL_SHRINK = 2,
-    LINUX_F_SEAL_GROW   = 4,
-    LINUX_F_SEAL_WRITE  = 8,
-    LINUX_F_SEAL_FUTURE_WRITE = 16,
-    LINUX_F_SEAL_EXEC   = 32,
-};
-static MemfdSealEntry memfd_seals[MEMFD_SEAL_SLOTS];
-static size_t memfd_seal_cursor = 0;
-
-static MemfdSealEntry *memfd_seal_find(dev_t dev, ino_t ino) {
-    for (size_t i = 0; i < MEMFD_SEAL_SLOTS; ++i)
-        if (memfd_seals[i].active && memfd_seals[i].dev == dev && memfd_seals[i].ino == ino)
-            return &memfd_seals[i];
-    return NULL;
-}
-
-static void memfd_seal_register(dev_t dev, ino_t ino, uint32_t initial_seals, const char *name) {
-    MemfdSealEntry *e = memfd_seal_find(dev, ino);
-    if (!e) {
-        e = &memfd_seals[memfd_seal_cursor++ % MEMFD_SEAL_SLOTS];
-        e->dev = dev;
-        e->ino = ino;
-        e->active = 1;
-        e->name[0] = '\0';
-    }
-    e->seals = initial_seals;
-    if (name) snprintf(e->name, sizeof(e->name), "%s", name);
-}
-
-static int memfd_get_seals(int nfd, uint32_t *seals_out, char *name_out, size_t name_cap) {
-    struct stat st;
-    if (fstat(nfd, &st) < 0) return -1;
-    MemfdSealEntry *e = memfd_seal_find(st.st_dev, st.st_ino);
-    uint32_t seals = 0;
-    if (e) {
-        seals = e->seals;
-        if (name_out && name_cap) snprintf(name_out, name_cap, "%s", e->name);
-    } else if (fgetxattr(nfd, "user.vmia.seals", &seals, sizeof(seals), 0, 0) == (ssize_t)sizeof(seals)) {
-        char xname[256] = "";
-        ssize_t nlen = fgetxattr(nfd, "user.vmia.mname", xname, sizeof(xname) - 1, 0, 0);
-        if (nlen > 0) xname[nlen] = '\0';
-        memfd_seal_register(st.st_dev, st.st_ino, seals, xname);
-        if (name_out && name_cap) snprintf(name_out, name_cap, "%s", xname);
-    } else {
-        return -1;
-    }
-    if (seals_out) *seals_out = seals;
+    memcpy(guest_memory_data(task.memory, address), fds, sizeof(fds));
     return 0;
 }
 
@@ -1508,196 +498,108 @@ static int memfd_create_guest(uint64_t name_addr, uint64_t flags) {
     }
     int fd = mkstemp(path);
     if (fd < 0) return -darwin_linux_errno(errno);
-    struct stat info;
-    if (unlink(path) || fstat(fd, &info) || fcntl(fd, F_SETFD, FD_CLOEXEC)) {
+    if (unlink(path) || fcntl(fd, F_SETFD, FD_CLOEXEC)) {
         int e = errno;
         close(fd);
         return -darwin_linux_errno(e);
     }
-    uint32_t initial_seals = (flags & 2u) ? 0u : LINUX_F_SEAL_SEAL;
-    if (flags & 8u) initial_seals |= LINUX_F_SEAL_EXEC;
-    memfd_seal_register(info.st_dev, info.st_ino, initial_seals, label);
-    (void)fsetxattr(fd, "user.vmia.seals", &initial_seals, sizeof(initial_seals), 0, 0);
-    (void)fsetxattr(fd, "user.vmia.mname", label, strlen(label), 0, 0);
-    return guest_fd_add(&task.files, darwin_native_file(fd), (flags & 1u) ? GUEST_FD_CLOEXEC : 0);
+    uint32_t seals = (flags & 2u) ? 0u : DARWIN_SEAL_SEAL;
+    if (flags & 8u) seals |= DARWIN_SEAL_EXEC;
+    GuestFdResource resource;
+    err = darwin_memfd_file(fd, label, seals, &resource);
+    return err ? err : guest_fd_add(&task.files, resource, (flags & 1u) ? GUEST_FD_CLOEXEC : 0);
 }
 
-static int fcntl_guest(int fd, uint64_t command, uint64_t argument) {
-    const GuestFdResource *resource = guest_fd_get(&task.files, fd);
-    if (!resource) return -9;
-    unsigned special = path_flags(*resource);
-    if (special) return command == 3 ? (int)special : -9;
-    if (command == 5 || command == 6 || command == 7 ||
-        command == 36 || command == 37 || command == 38) {
-        if (resource->kind != GUEST_FILE_NATIVE) return -LINUX_EINVAL;
-        return fcntl_lock_guest((int)resource->handle, command, argument);
-    }
-    if (command == LINUX_F_ADD_SEALS || command == LINUX_F_GET_SEALS) {
-        if (resource->kind != GUEST_FILE_NATIVE) return -LINUX_EINVAL;
-        int nfd = (int)resource->handle;
-        uint32_t seals = 0;
-        if (memfd_get_seals(nfd, &seals, NULL, 0) < 0) return -LINUX_EINVAL;
-        if (command == LINUX_F_GET_SEALS) return (int)seals;
-        if (argument & ~UINT64_C(0x3f)) return -LINUX_EINVAL;
-        int fl = fcntl(nfd, F_GETFL);
-        if (fl < 0 || (fl & O_ACCMODE) == O_RDONLY) return -LINUX_EPERM;
-        if (seals & LINUX_F_SEAL_SEAL) return -LINUX_EPERM;
-        seals |= (uint32_t)argument;
-        struct stat st;
-        if (fstat(nfd, &st) == 0) {
-            MemfdSealEntry *e = memfd_seal_find(st.st_dev, st.st_ino);
-            if (e) e->seals = seals;
-        }
-        (void)fsetxattr(nfd, "user.vmia.seals", &seals, sizeof(seals), 0, 0);
-        return 0;
-    }
-    if (command != 3 && command != 4) return -22; // F_GETFL and F_SETFL
-    if (resource->kind == GUEST_FILE_KERNEL && resource->ops) {
-        if (command == 3) return resource->ops->get_flags ? resource->ops->get_flags(resource->metadata) : 0;
-        return resource->ops->set_flags ? resource->ops->set_flags(resource->metadata, (unsigned)argument) : -LINUX_EINVAL;
-    }
-    if (guest_socket_resource(*resource)) return guest_socket_fcntl(*resource, command, argument);
-    if (darwin_event_resource(*resource)) return command == 3 ? darwin_event_flags(*resource) : -22;
-    int native = (int)resource->handle;
-    int flags = fcntl(native, F_GETFL);
-    if (flags < 0) return -darwin_linux_errno(errno);
-    if (command == 4) {
-        int updated = (flags & ~(O_NONBLOCK | O_APPEND)) |
-                      ((argument & LINUX_O_NONBLOCK) ? O_NONBLOCK : 0) |
-                      ((argument & LINUX_O_APPEND) ? O_APPEND : 0);
-        if (updated == flags || !fcntl(native, F_SETFL, updated)) return 0;
-        return -darwin_linux_errno(errno);
-    }
-    int access = resource->kind == GUEST_FILE_DIRECTORY ? LINUX_O_DIRECTORY : flags & O_ACCMODE;
-    return access | ((flags & O_NONBLOCK) ? LINUX_O_NONBLOCK : 0) | ((flags & O_APPEND) ? LINUX_O_APPEND : 0);
+// execve: the program read through the mount table, with its interpreter (core/program.h), and
+// loaded by the engine's exec, which replaces the old program only once everything else is done.
+static int exec_guest(const uint64_t args[6]) {
+    KernelProgram program = {0};
+    int error = kernel_exec_copy(&task.kernel_files, task.memory, args[0], args[1], args[2], &program.exec);
+    if (!error) error = kernel_program_prepare(&task.kernel_files, GUEST_AARCH64, &program);
+    if (!error) error = task.exec(&program);
+    if (!error) darwin_guest_show_program(&program);
+    kernel_program_release(&program);
+    return error;
 }
 
-static int pipe_guest(uint64_t address, uint64_t flags) {
-    if (flags & ~(LINUX_O_NONBLOCK | LINUX_O_CLOEXEC)) return -22;
-    int fds[2];
-    if (guest_memory_prefix(task.memory, (GuestAddress){address}, sizeof(fds), GUEST_WRITE) != sizeof(fds))
-        return -14;
-    int pipes[2];
-    if (pipe(pipes)) return -darwin_linux_errno(errno);
-    for (size_t index = 0; index < 2; ++index) {
-        if (fcntl(pipes[index], F_SETFD, FD_CLOEXEC) ||
-            ((flags & LINUX_O_NONBLOCK) && fcntl(pipes[index], F_SETFL, O_NONBLOCK))) {
-            int error = errno;
-            close(pipes[0]);
-            close(pipes[1]);
-            return -darwin_linux_errno(error);
-        }
+int darwin_guest_first_program(int elf, size_t argc, char *const argv[], size_t envc, char *const envp[],
+                               KernelProgram *program) {
+    *program = (KernelProgram){0};
+    int error;
+    if (elf < 0) {
+        error = kernel_exec_open(&task.kernel_files, argv[0], argc, argv, envc, envp, &program->exec);
+    } else {
+        GuestFdResource resource;
+        error = darwin_native_file(elf, &resource);
+        GuestFileDescription *file = error ? NULL : guest_file_create(&task.files, resource);
+        if (!error && !file) error = -LINUX_ENOMEM;
+        if (!error) error = kernel_exec_file(&task.kernel_files, file, argv[0], argc, argv, envc, envp, &program->exec);
     }
-    (void)fcntl(pipes[1], F_SETNOSIGPIPE, 1);
-    unsigned descriptor_flags = flags & LINUX_O_CLOEXEC ? GUEST_FD_CLOEXEC : 0;
-    fds[0] = guest_fd_add(&task.files, darwin_stream_file(pipes[0]), descriptor_flags);
-    if (fds[0] < 0) { close(pipes[1]); return fds[0]; }
-    fds[1] = guest_fd_add(&task.files, darwin_stream_file(pipes[1]), descriptor_flags);
-    if (fds[1] < 0) { guest_fd_close(&task.files, fds[0]); return fds[1]; }
-    memcpy(guest_memory_data(task.memory, address), fds, sizeof(fds));
+    return error ? error : kernel_program_prepare(&task.kernel_files, GUEST_AARCH64, program);
+}
+
+void darwin_guest_show_program(const KernelProgram *program) { kernel_program_show(&vfs, program); }
+
+// The guest's mount table: the launcher's host directories, the kernel's file systems over them,
+// and the lower layers below / (the default /etc files) and /dev (darwin_devices_ops).
+static int mount_file_systems(void) {
+    KernelFiles *files = &task.kernel_files;
+    kernel_files_init(files, &task.files, GUEST_AARCH64, &darwin_io_hooks);
+    if (proxy_fs_mount(task.mounts, task.broker, files)) return -1;
+    kernel_vfs_init(&vfs, GUEST_AARCH64, KERNEL_VFS_MOUNT_PROC | KERNEL_VFS_MOUNT_DEV | KERNEL_VFS_MOUNT_SYS,
+                    task.memory, &task.files, darwin_vfs_random, darwin_vfs_pid, darwin_vfs_ppid);
+    vfs.proc.describe_host_fd = darwin_file_describe;
+    if (kernel_vfs_mount(&vfs, files)) return -1;
+    // The table is complete, so its entries stay where they are.
+    const char *rest;
+    KernelMount *root = (KernelMount *)kernel_files_find_mount(files, "/", &rest);
+    task.devices = (KernelMount){.prefix = "/dev", .ops = &darwin_devices_ops, .fs = root};
+    for (unsigned i = 0; i < files->mount_count; ++i) {
+        KernelMount *mount = &files->mounts[i];
+        if (mount == root) mount->fallback = &vfs.etc;
+        else if (!strcmp(mount->prefix, task.devices.prefix)) mount->fallback = &task.devices;
+    }
     return 0;
 }
 
-static int parse_shebang(int fd, char interp[256], char opt_arg[256], int *has_arg) {
-    char head[256];
-    ssize_t size = pread(fd, head, sizeof(head), 0);
-    return size > 0 && kernel_exec_shebang(head, (size_t)size, interp, opt_arg, has_arg);
+// The worker's standard streams are the guest's; a closed one stays closed.
+static int install_standard_streams(void) {
+    for (int fd = 0; fd < 3; ++fd) {
+        if (fcntl(fd, F_GETFD) < 0) continue;
+        GuestFdResource stream;
+        if (darwin_stream_file(fd, &stream) || guest_fd_install(&task.files, fd, stream, 0) < 0) return -1;
+    }
+    return 0;
 }
 
-static int exec_guest(const uint64_t args[6]) {
-    GuestPath path;
-    int error = guest_path(LINUX_AT_FDCWD, args[0], &path);
-    if (error) return error;
-    // Resolve /proc/self/exe (and /proc/<pid>/exe) to the real guest executable path.
-    if (strncmp(path.name, "/proc/", 6) == 0) {
-        char self_pid_exe[64];
-        snprintf(self_pid_exe, sizeof(self_pid_exe), "/proc/%d/exe", (int)getpid());
-        if (strcmp(path.name, "/proc/self/exe") == 0 || strcmp(path.name, self_pid_exe) == 0) {
-            RootfsReply exe_rep;
-            if (task.executable.fd >= 0 && describe_path(task.executable, &exe_rep) == 0 && exe_rep.path[0]) {
-                path.start = ROOTFS_ROOT;
-                snprintf(path.name, sizeof(path.name), "%s", exe_rep.path);
-            }
-        }
-    }
-    RootfsReply reply;
-    int file;
-    if (rootfs_at(task.rootfs, ROOTFS_OPEN, path.start, path.name, ROOTFS_ROOT, "", O_RDONLY, 0, &reply, &file))
-        return -darwin_linux_errno(errno);
-    if (file < 0) return -5;
-    if (reply.directory) { close(file); return -13; }
-    size_t remaining = 256 * 1024;
-    char *storage = malloc(remaining);
-    if (!storage) { close(file); return -12; }
-    char *cursor = storage;
-    char *argv[520], *envp[512];
-    size_t argc, envc;
-    error = guest_copy_string_vector(task.memory, args[1], argv + 4, 512,
-                                     &cursor, &remaining, &argc);
-    if (!error)
-        error = guest_copy_string_vector(task.memory, args[2], envp, sizeof(envp) / sizeof(envp[0]),
-                                         &cursor, &remaining, &envc);
-    char **final_argv = argv + 4;
-    char exec_path[ROOTFS_PATH_MAX];
-    snprintf(exec_path, sizeof(exec_path), "%s", path.name);
-
-    // Handle Linux binfmt_script (#!interpreter [arg]) up to 4 levels deep.
-    char interp_buf[4][256], arg_buf[4][256], script_buf[4][ROOTFS_PATH_MAX];
-    for (int depth = 0; !error && depth < 4; ++depth) {
-        struct stat st;
-        if (fstat(file, &st) != 0 || !S_ISREG(st.st_mode)) break;
-        if (task.rootfs >= 0 && !(st.st_mode & 0111)) { error = -LINUX_EACCES; break; }
-        int has_arg = 0;
-        if (!parse_shebang(file, interp_buf[depth], arg_buf[depth], &has_arg)) break;
-        close(file);
-        file = -1;
-        snprintf(script_buf[depth], sizeof(script_buf[depth]), "%s", exec_path);
-        // Replace argv[0] with script path and prepend interpreter [+ optional arg]
-        if (!argc) {
-            final_argv[0] = script_buf[depth];
-            argc = 1;
-        } else {
-            final_argv[0] = script_buf[depth];
-        }
-        size_t extra = has_arg ? 2 : 1;
-        if (final_argv - argv < (ptrdiff_t)extra) {
-            if (argc + extra > 260) { error = -LINUX_E2BIG; break; }
-            memmove(argv + extra, final_argv, argc * sizeof(char *));
-            final_argv = argv;
-        } else {
-            final_argv -= extra;
-        }
-        final_argv[0] = interp_buf[depth];
-        if (has_arg) final_argv[1] = arg_buf[depth];
-        argc += extra;
-        snprintf(exec_path, sizeof(exec_path), "%s", interp_buf[depth]);
-        RootfsHandle hstart = interp_buf[depth][0] == '/' ? ROOTFS_ROOT : task.cwd;
-        if (rootfs_at(task.rootfs, ROOTFS_OPEN, hstart, interp_buf[depth], ROOTFS_ROOT, "", O_RDONLY, 0, &reply, &file)) {
-            error = -darwin_linux_errno(errno);
-            break;
-        }
-        if (file < 0) { error = -LINUX_EIO; break; }
-        if (reply.directory) { close(file); file = -1; error = -LINUX_EACCES; break; }
-    }
-
-    int reference = -1;
-    if (!error) {
-        reference = fcntl(file, F_DUPFD_CLOEXEC, 0);
-        if (reference < 0) error = -darwin_linux_errno(errno);
-    }
-    if (!error) {
-        if (!argc) final_argv[argc++] = "";
-        error = task.exec(file, exec_path, argc, final_argv, envc, envp);
-        if (!error) {
-            install_executable((RootfsHandle){reference, reply.mount});
-            kernel_vfs_set_process_info(&vfs, NULL, argc, final_argv);
-        }
-        else close(reference);
-    } else if (file >= 0) {
-        close(file);
-    }
-    free(storage);
-    return error;
+int darwin_guest_init(GuestMemory *memory, int broker, int in_instance, DarwinGuestExec exec,
+                      pthread_mutex_t *process_lock) {
+    process = (KernelProcess){.machine = GUEST_AARCH64, .pid = getpid(), .abi = &guest_abi_aarch64,
+                              .host = &host_system, .memory = memory};
+    task.memory = memory;
+    task.broker = broker;
+    task.in_instance = in_instance;
+    task.exec = exec;
+    task.lock = process_lock;
+    task.initial_pid = getpid();
+    for (size_t i = 0; i < 16; ++i)
+        task.rlimits[i][0] = task.rlimits[i][1] = UINT64_MAX;
+    task.rlimits[3][0] = memory->stack.size;
+    task.rlimits[7][0] = task.rlimits[7][1] = GUEST_FD_LIMIT;
+    uint64_t init_caps = guest_effective_uid() == 0u ? UINT64_C(0x1ffffffffff) : 0u;
+    task.cap_effective = init_caps;
+    task.cap_permitted = init_caps;
+    task.cap_inheritable = 0u;
+    guest_fd_table_init(&task.files);
+    inherit_ignored_signals();
+    kernel_signal_route_all(&process);
+    if (start_relay()) return -1;
+    sockets = (GuestSockets){.memory = memory, .files = &task.files, .unlock = unlock_sockets, .lock = lock_sockets,
+                             .local_path = in_instance ? local_socket_path : NULL};
+    darwin_fd_events_init(&task.files, memory, process_lock);
+    darwin_files_init(&(DarwinFileHost){.table = &task.files, .block = &darwin_io_hooks, .broker = broker,
+                                        .in_instance = in_instance, .broken_pipe = broken_pipe});
+    return mount_file_systems() || install_standard_streams() ? -1 : 0;
 }
 
 static int wait_guest(int pid, uint64_t address, uint64_t options, uint64_t usage) {
@@ -1769,115 +671,6 @@ static int copy_guest_value(uint64_t address, void *value, size_t size, int writ
     return 0;
 }
 
-static int64_t guest_ioctl(int fd, uint32_t request, uint64_t argument) {
-    const GuestFdResource *file = guest_fd_get(&task.files, fd);
-    if (!file || darwin_path_only(*file)) return -9;
-    int master = file->kind == GUEST_FILE_PTY_MASTER;
-    if (master || file->kind == GUEST_FILE_PTY_SLAVE) {
-        const GuestPty *pty = file->metadata;
-        JobRequest job = {.terminal = pty->number, .target = master};
-        if (master && request == 0x80045430) {
-            uint32_t number = pty->number;
-            return copy_guest_value(argument, &number, sizeof(number), 1);
-        }
-        if (master && request == 0x40045431) {
-            job.operation = JOB_TTY_LOCK;
-            if (copy_guest_value(argument, &job.argument, sizeof(job.argument), 0)) return -14;
-            return job_call(job, (int)file->handle, NULL);
-        }
-        if (master && request == 0x5441) return open_pty_peer(pty->number, argument);
-        switch (request) {
-        case 0x540e: // TIOCSCTTY
-            if (master) return -25;
-            if ((fcntl((int)file->handle, F_GETFL) & O_ACCMODE) == O_WRONLY) return -1;
-            job.operation = JOB_TTY_ATTACH;
-            return job_call(job, -1, NULL);
-        case 0x5422: // TIOCNOTTY
-            if (master) return -25;
-            job.operation = JOB_TTY_DETACH;
-            return job_call(job, -1, NULL);
-        case 0x540f: case 0x5429: { // TIOCGPGRP, TIOCGSID
-            job.operation = request == 0x540f ? JOB_TTY_GET_GROUP : JOB_TTY_GET_SESSION;
-            int64_t result = job_call(job, -1, NULL);
-            int32_t value = (int32_t)result;
-            return result < 0 ? result : copy_guest_value(argument, &value, sizeof(value), 1);
-        }
-        case 0x5410: // TIOCSPGRP
-            if (master) return -25;
-            job.operation = JOB_TTY_SET_GROUP;
-            if (copy_guest_value(argument, &job.argument, sizeof(job.argument), 0)) return -14;
-            return job_call(job, -1, NULL);
-        case 0x5414: // TIOCSWINSZ
-            job.operation = JOB_TTY_SET_SIZE;
-            if (copy_guest_value(argument, job.window, sizeof(job.window), 0)) return -14;
-            return job_call(job, (int)file->handle, NULL);
-        case 0x5401: { // TCGETS
-            job.operation = JOB_TTY_GET_MODE;
-            JobReply reply;
-            int received;
-            int error = instance_job_call(task.rootfs, job, (int)file->handle, &reply, &received);
-            if (received >= 0) close(received);
-            return error ? -darwin_linux_errno(error) :
-                copy_guest_value(argument, &reply.mode, sizeof(reply.mode), 1);
-        }
-        case 0x5402: // TCSETS
-            job.operation = JOB_TTY_SET_MODE;
-            if (copy_guest_value(argument, &job.mode, sizeof(job.mode), 0)) return -14;
-            return job_call(job, (int)file->handle, NULL);
-        case 0x541b: { // FIONREAD
-            job.operation = JOB_TTY_BYTES;
-            int64_t result = job_call(job, (int)file->handle, NULL);
-            int32_t bytes = (int32_t)result;
-            return result < 0 ? result : copy_guest_value(argument, &bytes, sizeof(bytes), 1);
-        }
-        }
-    }
-    if (file->kind == GUEST_FILE_STREAM && request >= 0x5401 && request <= 0x5404) {
-        LinuxTermios mode;
-        int native = (int)file->handle;
-        if (request == 0x5401) { // TCGETS on an inherited terminal.
-            int error = darwin_tty_get_mode(native, &mode);
-            return error ? -darwin_linux_errno(error) : copy_guest_value(argument, &mode, sizeof(mode), 1);
-        }
-        if (!isatty(native)) return -25;
-        if (copy_guest_value(argument, &mode, sizeof(mode), 0)) return -14;
-        static const int actions[] = {TCSANOW, TCSADRAIN, TCSAFLUSH};
-        int action = (int)(request - 0x5402);
-        int error = darwin_tty_set_mode(native, &mode, actions[action]);
-        if ((error == EPERM || error == EACCES) && task.rootfs >= 0) {
-            // A sandboxed worker can inspect a delegated terminal but Darwin
-            // can deny changing its mode. The broker works on that same fd.
-            return job_call((JobRequest){.operation = JOB_TTY_SET_STREAM_MODE, .argument = action, .mode = mode},
-                            native, NULL);
-        }
-        return error ? -darwin_linux_errno(error) : 0;
-    }
-    if ((request == 0x5413 || request == 0x5414) &&
-        (file->kind == GUEST_FILE_STREAM || master || file->kind == GUEST_FILE_PTY_SLAVE)) {
-        struct winsize size;
-        int output = request == 0x5413;
-        if (!output && copy_guest_value(argument, &size, sizeof(size), 0)) return -14;
-        if (ioctl((int)file->handle, output ? TIOCGWINSZ : TIOCSWINSZ, &size)) return -darwin_linux_errno(errno);
-        return output ? copy_guest_value(argument, &size, sizeof(size), 1) : 0;
-    }
-    if (request == 0x541B && !darwin_event_resource(*file)) { // Linux FIONREAD
-        int native_fd = guest_socket_resource(*file) ? (int)guest_socket_handle(*file) : (int)file->handle;
-        int avail = 0;
-        if (ioctl(native_fd, FIONREAD, &avail) < 0) return -darwin_linux_errno(errno);
-        int32_t out_val = (int32_t)avail;
-        return copy_guest_value(argument, &out_val, sizeof(out_val), 1);
-    }
-    if (request != 0x5421 || darwin_event_resource(*file)) return -25; // Linux FIONBIO
-    int32_t enabled;
-    if (copy_guest_value(argument, &enabled, sizeof(enabled), 0)) return -14;
-    if (guest_socket_resource(*file)) return guest_socket_fcntl(*file, 4, enabled ? LINUX_O_NONBLOCK : 0);
-    int native = (int)file->handle;
-    int flags = fcntl(native, F_GETFL);
-    if (flags < 0 || fcntl(native, F_SETFL, enabled ? flags | O_NONBLOCK : flags & ~O_NONBLOCK) < 0)
-        return -darwin_linux_errno(errno);
-    return 0;
-}
-
 // The shadow engine runs guest code only from translations; the native engine executes it in place.
 static int is_translated_memory(void) {
     return exec_hooks()->translates_all;
@@ -1906,7 +699,7 @@ static int64_t change_guest_memory(uint64_t start, uint64_t size, uint64_t prote
 
 int darwin_guest_file(int fd) {
     const GuestFdResource *file = guest_fd_get(&task.files, fd);
-    return file && !darwin_path_only(*file) && !darwin_event_resource(*file) && !guest_socket_resource(*file) ? (int)file->handle : -1;
+    return file ? darwin_file_mappable(file) : -1;
 }
 
 static int64_t map_guest(const uint64_t args[6]) {
@@ -1932,12 +725,9 @@ static int64_t map_guest(const uint64_t args[6]) {
     int translated = is_translated_memory();
     if (!is_anon) {
         const GuestFdResource *res = guest_fd_get(&task.files, (int)(uint32_t)args[4]);
-        if (!res || darwin_path_only(*res)) return -LINUX_EBADF;
-        if (darwin_event_resource(*res) || guest_socket_resource(*res) ||
-            res->kind == GUEST_FILE_KERNEL || res->kind == GUEST_FILE_DIRECTORY ||
-            res->kind == GUEST_FILE_PTY_MASTER || res->kind == GUEST_FILE_PTY_SLAVE)
-            return -LINUX_ENODEV;
-        fd = (int)res->handle;
+        if (!res) return -LINUX_EBADF;
+        fd = darwin_file_mappable(res);
+        if (fd < 0) return -LINUX_ENODEV;
         if (is_shared && guest_jit_backing_fd(fd)) return guest_jit_map(task.memory, fd, args);
         struct stat info;
         if (fstat(fd, &info)) return -darwin_linux_errno(errno);
@@ -1949,7 +739,7 @@ static int64_t map_guest(const uint64_t args[6]) {
         if (is_shared && (args[2] & 2u) && acc == O_RDONLY) return -LINUX_EACCES;
         if (is_shared && (args[2] & 2u)) {
             uint32_t mseals = 0;
-            if (memfd_get_seals(fd, &mseals, NULL, 0) == 0 && (mseals & (LINUX_F_SEAL_WRITE | LINUX_F_SEAL_FUTURE_WRITE)))
+            if (!darwin_file_seals(fd, &mseals) && (mseals & (DARWIN_SEAL_WRITE | DARWIN_SEAL_FUTURE_WRITE)))
                 return -LINUX_EPERM;
         }
         if (is_fixed || is_fixed_noreplace) {
@@ -2345,14 +1135,26 @@ static int64_t fork_guest(void) {
     return result < 0 ? result : child;
 }
 
+// The backing file of the System V objects. In an instance it is shared by the instance's
+// processes, so it is created with its owner's mode, not the guest's umask, below the guest's /tmp.
 static int sysv_open_backing(size_t total_size) {
     int fd = -1;
-    if (task.rootfs >= 0) {
-        RootfsReply reply;
-        if (rootfs_at(task.rootfs, ROOTFS_OPEN, ROOTFS_ROOT, "/tmp/.vmia-sysvipc",
-                      ROOTFS_ROOT, "", O_RDWR | O_CREAT, 0600, &reply, &fd))
-            return -darwin_linux_errno(errno);
-        if (fd < 0) return -LINUX_EIO;
+    if (task.broker >= 0) {
+        KernelPath path;
+        int error = kernel_path_resolve(&task.kernel_files, KERNEL_AT_FDCWD, "/tmp/.vmia-sysvipc", 0, &path);
+        if (error) return error;
+        KernelOpened opened = {0};
+        const KernelMount *mount = path.mount;
+        error = mount->ops->open
+                    ? mount->ops->open(mount->fs, path.node, path.rest, KOPEN_RDWR | KOPEN_CREAT, 0600, &opened)
+                    : -LINUX_EROFS;
+        kernel_path_release(&path);
+        if (error) return error;
+        int host = darwin_file_mappable(kernel_opened_resource(&opened));
+        fd = host < 0 ? -1 : fcntl(host, F_DUPFD_CLOEXEC, 0);
+        error = host < 0 ? -LINUX_EIO : fd < 0 ? -darwin_linux_errno(errno) : 0;
+        kernel_opened_release(&opened);
+        if (error) return error;
     } else {
         char tmpl[] = "/tmp/vmia-sysvipc.XXXXXX";
         fd = mkstemp(tmpl);
@@ -2570,69 +1372,6 @@ static int64_t operation(KernelTask *kernel_task, GuestOperation op, const uint6
         exec_host_unblock();
         return 0;
     case GUEST_PIPE: return pipe_guest(args[0], args[1]);
-    case GUEST_OPENAT: return open_guest(fd, args[1], args[2], (mode_t)args[3]);
-    case GUEST_UMASK: {
-        mode_t previous = task.file_mask;
-        task.file_mask = (mode_t)(args[0] & 0777);
-        return previous;
-    }
-    case GUEST_MKDIRAT:
-        return mutate_guest(ROOTFS_MKDIR, fd, args[1], (mode_t)args[2] & ~task.file_mask, 0, 0);
-    case GUEST_MKNODAT: {
-        mode_t mode = (mode_t)args[2];
-        if ((mode & S_IFMT) == S_IFIFO)
-            return mutate_guest(ROOTFS_MKFIFO, fd, args[1], (mode & 0777) & ~task.file_mask, 0, 0);
-        return -LINUX_EPERM;
-    }
-    case GUEST_UNLINKAT:
-        if (args[2] && args[2] != LINUX_AT_REMOVEDIR) return -22;
-        return mutate_guest(args[2] ? ROOTFS_RMDIR : ROOTFS_UNLINK, fd, args[1], 0, 0, 0);
-    case GUEST_RENAMEAT:
-        if (args[4]) return -22;
-        return mutate_guest(ROOTFS_RENAME, fd, args[1], 0, (int)args[2], args[3]);
-    case GUEST_LINKAT:
-        if (args[4] & ~UINT64_C(0x400)) return -22;
-        return mutate_guest(ROOTFS_LINK, fd, args[1], (mode_t)(args[4] & 0x400), (int)args[2], args[3]);
-    case GUEST_SYMLINKAT:
-        return mutate_guest(ROOTFS_SYMLINK, (int)args[1], args[2], 0, 0, args[0]);
-    case GUEST_READLINKAT: return readlink_guest(fd, args[1], args[2], args[3]);
-    case GUEST_FCHMOD: return chmod_guest_fd(fd, (mode_t)args[1]);
-    case GUEST_FCHMODAT:
-        return mutate_guest(ROOTFS_CHMOD, fd, args[1], (mode_t)args[2], 0, 0);
-    case GUEST_UTIMENSAT: return set_guest_times(fd, args[1], args[2], args[3]);
-    case GUEST_FSYNC: {
-        const GuestFdResource *resource = guest_fd_get(&task.files, fd);
-        if (!resource || darwin_path_only(*resource)) return -9;
-        if (resource->kind != GUEST_FILE_NATIVE && resource->kind != GUEST_FILE_DIRECTORY) return -22;
-        return fsync((int)resource->handle) ? -darwin_linux_errno(errno) : 0;
-    }
-    case GUEST_FSTAT: return stat_guest_fd(fd, args[1]);
-    case GUEST_STATAT: return stat_guest_path(fd, args[1], args[2], args[3]);
-    case GUEST_STATX: return statx_guest(fd, args[1], args[2], args[3], args[4]);
-    case GUEST_STATFS: return statfs_guest_path(args[0], args[1]);
-    case GUEST_FSTATFS: return statfs_guest_fd(fd, args[1]);
-    case GUEST_PREAD: return pread_pwrite_guest(fd, args[1], (size_t)args[2], (int64_t)args[3], 0);
-    case GUEST_PWRITE: return pread_pwrite_guest(fd, args[1], (size_t)args[2], (int64_t)args[3], 1);
-    case GUEST_ACCESSAT: return access_guest_path(fd, args[1], args[2], args[3]);
-    case GUEST_CHDIR: return args[0] ? chdir_guest(-1, args[0]) : -14;
-    case GUEST_FCHDIR: return chdir_guest(fd, 0);
-    case GUEST_GETCWD: return getcwd_guest(args[0], args[1]);
-    case GUEST_GETDENTS: return getdents_guest(fd, args[1], args[2]);
-    case GUEST_LSEEK: {
-        const GuestFdResource *resource = guest_fd_get(&task.files, fd);
-        if (!resource || darwin_path_only(*resource)) return -LINUX_EBADF;
-        if (args[2] > 2) return -LINUX_EINVAL;
-        if (resource->kind == GUEST_FILE_KERNEL && resource->ops)
-            return resource->ops->lseek ? resource->ops->lseek(resource->metadata, (int64_t)args[1], (int)args[2]) : -LINUX_ESPIPE;
-        if (guest_socket_resource(*resource)) return -LINUX_ESPIPE;
-        if (darwin_event_resource(*resource)) return 0; // Linux anonymous event inodes use noop_llseek.
-        int native = resource->kind == GUEST_FILE_DIRECTORY ? directory_listing(resource) : (int)resource->handle;
-        if (native < 0) return native;
-        off_t result = lseek(native, (off_t)args[1], (int)args[2]);
-        return result < 0 ? -darwin_linux_errno(errno) : result;
-    }
-    case GUEST_FCNTL: return fcntl_guest(fd, args[1], args[2]);
-    case GUEST_IOCTL: return guest_ioctl(fd, args[1], args[2]);
     case GUEST_MMAP: return map_guest(args);
     case GUEST_MADVISE: return guest_madvise(args[0], args[1], args[2]);
     case GUEST_MINCORE: return guest_mincore(args[0], args[1], args[2]);
@@ -2646,73 +1385,6 @@ static int64_t operation(KernelTask *kernel_task, GuestOperation op, const uint6
     case GUEST_MEMFD_CREATE: {
         int r = guest_jit_memfd(&task.files, task.memory, args[0], args[1]);
         return r != -LINUX_ENOSYS ? r : memfd_create_guest(args[0], args[1]);
-    }
-    case GUEST_FALLOCATE: {
-        int mode = (int)(uint32_t)args[1];
-        int64_t off = (int64_t)args[2];
-        int64_t len = (int64_t)args[3];
-        if (off < 0 || len <= 0 || off > INT64_MAX - len) return -LINUX_EINVAL;
-        if (mode != 0 && mode != 1) return -LINUX_EOPNOTSUPP;
-        const GuestFdResource *resource = guest_fd_get(&task.files, fd);
-        if (!resource || darwin_path_only(*resource)) return -LINUX_EBADF;
-        if (resource->kind == GUEST_FILE_DIRECTORY) return -LINUX_EISDIR;
-        if (resource->kind == GUEST_FILE_KERNEL && resource->ops && resource->ops->ftruncate) {
-            KernelStat ks;
-            if (resource->ops->stat && resource->ops->stat(resource->metadata, &ks) == 0 &&
-                mode == 0 && off + len > ks.size)
-                return resource->ops->ftruncate(resource->metadata, off + len);
-            return 0;
-        }
-        int native = darwin_guest_file(fd);
-        if (native < 0) return -LINUX_ENODEV;
-        struct stat st;
-        if (fstat(native, &st) < 0) return -darwin_linux_errno(errno);
-        if (S_ISFIFO(st.st_mode)) return -LINUX_ESPIPE;
-        if (S_ISDIR(st.st_mode)) return -LINUX_EISDIR;
-        if (!S_ISREG(st.st_mode)) return -LINUX_ENODEV;
-        int acc = fcntl(native, F_GETFL);
-        if (acc < 0 || (acc & O_ACCMODE) == O_RDONLY) return -LINUX_EBADF;
-        uint32_t mseals = 0;
-        if (memfd_get_seals(native, &mseals, NULL, 0) == 0) {
-            if (mseals & LINUX_F_SEAL_WRITE) return -LINUX_EPERM;
-            if (mode == 0 && (mseals & LINUX_F_SEAL_GROW) && (off_t)(off + len) > st.st_size)
-                return -LINUX_EPERM;
-        }
-        if (mode == 0 && (off_t)(off + len) > st.st_size) {
-            if (ftruncate(native, (off_t)(off + len)) < 0) return -darwin_linux_errno(errno);
-        } else if (mode == 1) {
-            (void)futimens(native, NULL);
-        }
-        return 0;
-    }
-    case GUEST_FTRUNCATE: {
-        const GuestFdResource *resource = guest_fd_get(&task.files, fd);
-        if (!resource || darwin_path_only(*resource)) return -LINUX_EBADF;
-        if (resource->kind == GUEST_FILE_KERNEL && resource->ops && resource->ops->ftruncate)
-            return resource->ops->ftruncate(resource->metadata, (int64_t)args[1]);
-        int native = darwin_guest_file(fd);
-        if (native < 0) return -LINUX_EBADF;
-        int64_t jres = guest_jit_truncate(native, args[1]);
-        if (jres != -LINUX_ENOSYS) return jres;
-        if ((int64_t)args[1] < 0) return -LINUX_EINVAL;
-        uint32_t mseals = 0;
-        if (memfd_get_seals(native, &mseals, NULL, 0) == 0) {
-            struct stat st;
-            if (fstat(native, &st) == 0) {
-                off_t nsz = (off_t)args[1];
-                if (mseals & LINUX_F_SEAL_WRITE) return -LINUX_EPERM;
-                if ((mseals & LINUX_F_SEAL_SHRINK) && nsz < st.st_size) return -LINUX_EPERM;
-                if ((mseals & LINUX_F_SEAL_GROW) && nsz > st.st_size) return -LINUX_EPERM;
-            }
-        }
-        return ftruncate(native, (off_t)args[1]) ? -darwin_linux_errno(errno) : 0;
-    }
-    case GUEST_FLOCK: {
-        int native = darwin_guest_file(fd);
-        if (native < 0) return -9;
-        int op = (int)(uint32_t)args[1];
-        if (op & ~(LOCK_SH | LOCK_EX | LOCK_NB | LOCK_UN)) return -22;
-        return flock(native, op) ? -darwin_linux_errno(errno) : 0;
     }
     case GUEST_GETPID: return getpid();
     case GUEST_GETPPID:
@@ -2800,8 +1472,6 @@ static int64_t operation(KernelTask *kernel_task, GuestOperation op, const uint6
     }
 }
 
-
 const GuestHost darwin_guest_host = {
-    .files = &task.files, .rw = rw, .writev = write_vectors, .readv = read_vectors,
-    .operation = operation, .events = &darwin_fd_events,
+    .files = &task.files, .kernel_files = &task.kernel_files, .operation = operation, .events = &darwin_fd_events,
 };

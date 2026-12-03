@@ -139,12 +139,21 @@ static void close_event(GuestFdResource resource) {
     free(object);
 }
 
-int darwin_event_flags(GuestFdResource resource) {
-    const EventObject *object = resource.metadata;
-    if (object->kind == EVENT_TIMER)
-        return 2 | (((const EventTimer *)object)->nonblocking ? GUEST_EVENT_NONBLOCK : 0);
-    return 2 | (object->kind == EVENT_COUNTER && ((const EventCounter *)object)->nonblocking
-               ? GUEST_EVENT_NONBLOCK : 0);
+// The descriptor's O_NONBLOCK, which only counters and timers keep.
+static int *nonblocking_of(EventObject *object) {
+    if (object->kind == EVENT_TIMER) return &((EventTimer *)object)->nonblocking;
+    return object->kind == EVENT_COUNTER ? &((EventCounter *)object)->nonblocking : NULL;
+}
+
+static int event_get_flags(void *object) {
+    const int *nonblocking = nonblocking_of(object);
+    return KOPEN_RDWR | (nonblocking && *nonblocking ? KOPEN_NONBLOCK : 0);
+}
+
+static int event_set_flags(void *object, unsigned flags) {
+    int *nonblocking = nonblocking_of(object);
+    if (nonblocking) *nonblocking = (flags & KOPEN_NONBLOCK) != 0;
+    return 0;
 }
 
 static void detach_watch(void *context, GuestFdWatch *registration) {
@@ -250,10 +259,13 @@ failed: {
     }
 }
 
+static const KernelFileOps event_file_ops;
+
 static int64_t install_object(EventObject *object, unsigned flags) {
     ++events.active;
     return guest_fd_add(events.files, (GuestFdResource){
-                            .metadata = object, .kind = GUEST_FILE_EVENT, .close = close_event},
+                            .metadata = object, .kind = GUEST_FILE_EVENT, .close = close_event,
+                            .ops = &event_file_ops},
                         flags & GUEST_EVENT_CLOEXEC ? GUEST_FD_CLOEXEC : 0);
 }
 
@@ -664,7 +676,7 @@ int64_t darwin_timerfd_set(int fd, uint64_t flags, uint64_t input, uint64_t prev
     return 0;
 }
 
-static int64_t timer_read(EventTimer *timer, GuestAddress address) {
+static int64_t timer_read(EventTimer *timer, void *buffer) {
     for (;;) {
         struct kevent event;
         int ready = kevent(timer->queue, NULL, 0, &event, 1, &(struct timespec){0});
@@ -677,8 +689,7 @@ static int64_t timer_read(EventTimer *timer, GuestAddress address) {
                 int error = timer_arm(timer, timer->deadline + count * timer->interval, timer->deadline_clock);
                 if (error) return error;
             } else timer->deadline = 0;
-            if (guest_memory_prefix(events.memory, address, sizeof(count), GUEST_WRITE) != sizeof(count)) return -14;
-            memcpy(guest_memory_data(events.memory, address.value), &count, sizeof(count));
+            memcpy(buffer, &count, sizeof(count));
             return sizeof(count);
         }
         if (timer->nonblocking) return -11;
@@ -693,16 +704,16 @@ static int64_t timer_read(EventTimer *timer, GuestAddress address) {
     }
 }
 
-int64_t darwin_event_io(GuestFdResource resource, GuestAddress address, size_t size, int writing) {
-    EventObject *object = resource.metadata;
+// read and write of a counter or a timer: one 8-byte value; they wait with the process lock
+// dropped unless the object is nonblocking.
+static int64_t event_io(EventObject *object, void *buffer, size_t size, int writing) {
     if (object->kind == EVENT_TIMER)
-        return writing || size < sizeof(uint64_t) ? -22 : timer_read((EventTimer *)object, address);
+        return writing || size < sizeof(uint64_t) ? -22 : timer_read((EventTimer *)object, buffer);
     if (object->kind != EVENT_COUNTER || size < sizeof(uint64_t) || (writing && size != sizeof(uint64_t)))
         return -22;
     EventCounter *counter = (EventCounter *)object;
     uint64_t value;
-    void *guest = guest_memory_data(events.memory, address.value);
-    if (writing) memcpy(&value, guest, sizeof(value));
+    if (writing) memcpy(&value, buffer, sizeof(value));
     int result;
     while (1) {
         GuestEventCounter next = counter->state;
@@ -714,15 +725,36 @@ int64_t darwin_event_io(GuestFdResource resource, GuestAddress address, size_t s
             if (error) { result = -darwin_linux_errno(error); break; }
             continue;
         }
-        if (!result && !writing &&
-            guest_memory_prefix(events.memory, address, sizeof(value), GUEST_WRITE) != sizeof(value))
-            result = -14;
         if (!result) result = replace_counter(counter, next, writing);
-        if (!result && !writing) memcpy(guest, &value, sizeof(value));
+        if (!result && !writing) memcpy(buffer, &value, sizeof(value));
         break;
     }
     return result ? result : (int64_t)sizeof(value);
 }
+
+static int64_t event_read(void *object, void *buffer, size_t size, unsigned flags) {
+    (void)flags;
+    return event_io(object, buffer, size, 0);
+}
+
+static int64_t event_write(void *object, const void *buffer, size_t size, unsigned flags) {
+    (void)flags;
+    return event_io(object, (void *)buffer, size, 1);
+}
+
+// Linux's anonymous event inodes seek nowhere (noop_llseek).
+static int64_t event_lseek(void *object, int64_t offset, int whence) {
+    (void)object, (void)offset, (void)whence;
+    return 0;
+}
+
+static const KernelFileOps event_file_ops = {
+    .read = event_read,
+    .write = event_write,
+    .lseek = event_lseek,
+    .get_flags = event_get_flags,
+    .set_flags = event_set_flags,
+};
 
 const GuestFdEventOps darwin_fd_events = {
     .create = epoll_create, .counter = eventfd_create, .control = epoll_control, .wait = epoll_wait,

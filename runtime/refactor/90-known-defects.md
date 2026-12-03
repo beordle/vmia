@@ -146,8 +146,6 @@
 | `vfork` 子进程的 pid | 子进程在父进程里运行到 `execve` 或退出，期间 `getpid` 仍是父进程的；`CLONE_PARENT_SETTID` 对 `vfork` 不写 | `KernelTask` 有自己的 pid 后由 core 回答 |
 | Linux worker 未路由的调用 | x86-64 的 `select`（23）、`truncate`（76）；epoll、eventfd 没有宿主实现 | `select` 经 `poll` 实现；epoll 接 `core/epoll.c` |
 | 文件锁 | `flock`、`fcntl` 的 `F_SETLK*` 返回成功但不加锁，`F_GETLK` 总是 `F_UNLCK` | 单进程内记账；多进程时交给宿主的 OFD 锁 |
-| `fallocate` | 返回 `EOPNOTSUPP` | 宿主有 `fallocate`/`F_PREALLOCATE` 时转交 |
+| `fallocate` | `core/sys_file.c` 只检查参数，范围超出文件末尾时以 `ftruncate` 延长，不预留空间 | 宿主有 `fallocate`/`F_PREALLOCATE` 时转交 |
 | 带 fs 前缀的 EVEX | 翻译器拒绝 | 有实际程序用到再做 |
 | VEX 指令的 fs 改写 | 用的是 `d->rex`，VEX/EVEX 的寄存器扩展位不在那里（此前就有） | 改为从解码出的扩展位取 |
-| macOS 的 rootfs 遍历 | `macos/rootfs.c` 有自己的一套逐级解析 | macOS worker 改用 `dir_fs` 时删除 |
-| macOS 的 ioctl 请求号 | `macos/darwin_guest.c` 仍写数字，core 的名字在 `core/types.h`（`KERNEL_TCGETS` 等） | 同上 |

@@ -1,0 +1,218 @@
+// The launcher's host directories as file systems of the worker's mount table (proxy_fs.h).
+
+#include "proxy_fs.h"
+#include "darwin_file.h"
+#include "../core/errno_map.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static RootfsNode node_at(const ProxyFs *fs, KernelFsNode node) {
+    return (RootfsNode){.fd = (int)(intptr_t)node.handle, .mount = fs->mount};
+}
+
+// One request about `path` below `dir`; the reply's descriptor, if any, in *file.
+static int call(const ProxyFs *fs, enum RootfsQuery query, KernelFsNode dir, const char *path, uint64_t flags,
+                uint32_t mode, RootfsReply *reply, int *file) {
+    RootfsRequest request = {.query = query, .nodes = {node_at(fs, dir), {-1, fs->mount}}, .paths = {path, ""},
+                             .flags = flags, .mode = mode, .socket = -1};
+    int unused;
+    return -rootfs_call(fs->channel, &request, reply, file ? file : &unused);
+}
+
+static int fs_open(void *opaque, KernelFsNode dir, const char *path, uint64_t kflags, uint32_t mode,
+                   KernelOpened *out) {
+    const ProxyFs *fs = opaque;
+    *out = (KernelOpened){0};
+    RootfsReply reply;
+    int fd;
+    int error = call(fs, ROOTFS_OPEN, dir, path, kflags & ~(uint64_t)KOPEN_CLOEXEC, mode, &reply, &fd);
+    if (error) return error;
+    if (fd < 0) return -LINUX_EIO;
+    // The launcher opened it without waiting; the open file is shared with it, and takes the
+    // guest's flag now.
+    int flags = fcntl(fd, F_GETFL);
+    if (flags < 0 || fcntl(fd, F_SETFL, kflags & KOPEN_NONBLOCK ? flags | O_NONBLOCK : flags & ~O_NONBLOCK)) {
+        error = -linux_errno_from_posix(errno);
+        close(fd);
+        return error;
+    }
+    return darwin_proxy_file(fd, fs, kflags, &out->resource);
+}
+
+static int fs_stat(void *opaque, KernelFsNode dir, const char *path, int nofollow, KernelStat *out) {
+    RootfsReply reply;
+    int error = call(opaque, ROOTFS_STAT, dir, path, nofollow != 0, 0, &reply, NULL);
+    if (!error) *out = reply.stat;
+    return error;
+}
+
+static int fs_statfs(void *opaque, KernelFsNode dir, const char *path, KernelStatfs *out) {
+    RootfsReply reply;
+    int error = call(opaque, ROOTFS_STATFS, dir, path, 0, 0, &reply, NULL);
+    if (!error) *out = reply.statfs;
+    return error;
+}
+
+static int64_t fs_readlink(void *opaque, KernelFsNode dir, const char *path, char *out, size_t cap) {
+    RootfsReply reply;
+    int error = call(opaque, ROOTFS_READLINK, dir, path, 0, 0, &reply, NULL);
+    if (error) return error;
+    size_t length = strnlen(reply.path, sizeof(reply.path));
+    if (length > cap) length = cap;
+    memcpy(out, reply.path, length);
+    return (int64_t)length;
+}
+
+static int fs_mkdir(void *opaque, KernelFsNode dir, const char *path, uint32_t mode) {
+    RootfsReply reply;
+    return call(opaque, ROOTFS_MKDIR, dir, path, 0, mode, &reply, NULL);
+}
+
+static int fs_mknod(void *opaque, KernelFsNode dir, const char *path, uint32_t mode, uint64_t device) {
+    (void)device;
+    RootfsReply reply;
+    return call(opaque, ROOTFS_MKNOD, dir, path, 0, mode, &reply, NULL);
+}
+
+static int fs_unlink(void *opaque, KernelFsNode dir, const char *path, int remove_directory) {
+    RootfsReply reply;
+    return call(opaque, ROOTFS_UNLINK, dir, path, remove_directory != 0, 0, &reply, NULL);
+}
+
+static int two_paths(const ProxyFs *fs, enum RootfsQuery query, KernelFsNode from, const char *from_path,
+                     KernelFsNode to, const char *to_path, uint64_t flags) {
+    RootfsRequest request = {.query = query, .nodes = {node_at(fs, from), node_at(fs, to)},
+                             .paths = {from_path, to_path}, .flags = flags, .socket = -1};
+    RootfsReply reply;
+    int file;
+    return -rootfs_call(fs->channel, &request, &reply, &file);
+}
+
+static int fs_rename(void *opaque, KernelFsNode from, const char *from_path, KernelFsNode to, const char *to_path,
+                     unsigned flags) {
+    return two_paths(opaque, ROOTFS_RENAME, from, from_path, to, to_path, flags);
+}
+
+static int fs_link(void *opaque, KernelFsNode from, const char *from_path, KernelFsNode to, const char *to_path,
+                   int follow) {
+    return two_paths(opaque, ROOTFS_LINK, from, from_path, to, to_path, follow != 0);
+}
+
+static int fs_symlink(void *opaque, const char *target, KernelFsNode dir, const char *path) {
+    const ProxyFs *fs = opaque;
+    RootfsRequest request = {.query = ROOTFS_SYMLINK, .nodes = {node_at(fs, dir), {-1, fs->mount}},
+                             .paths = {path, target}, .socket = -1};
+    RootfsReply reply;
+    int file;
+    return -rootfs_call(fs->channel, &request, &reply, &file);
+}
+
+static int fs_chmod(void *opaque, KernelFsNode dir, const char *path, uint32_t mode, int nofollow) {
+    RootfsReply reply;
+    return call(opaque, ROOTFS_CHMOD, dir, path, nofollow != 0, mode, &reply, NULL);
+}
+
+static int fs_utimens(void *opaque, KernelFsNode dir, const char *path, const KernelTimespec times[2],
+                      int nofollow) {
+    const ProxyFs *fs = opaque;
+    RootfsRequest request = {.query = ROOTFS_TIMES, .nodes = {node_at(fs, dir), {-1, fs->mount}},
+                             .paths = {path, ""}, .flags = nofollow != 0, .times = {times[0], times[1]},
+                             .socket = -1};
+    RootfsReply reply;
+    int file;
+    return -rootfs_call(fs->channel, &request, &reply, &file);
+}
+
+static int fs_describe(void *opaque, KernelFsNode node, char *out, size_t cap) {
+    if ((int)(intptr_t)node.handle < 0) {
+        if (cap < 2) return -LINUX_ENAMETOOLONG;
+        strcpy(out, "/");
+        return 0;
+    }
+    RootfsReply reply;
+    int error = call(opaque, ROOTFS_DESCRIBE, node, "", 0, 0, &reply, NULL);
+    if (error) return error;
+    if (strnlen(reply.path, sizeof(reply.path)) >= cap) return -LINUX_ENAMETOOLONG;
+    strcpy(out, reply.path);
+    return 0;
+}
+
+static int fs_node_of(void *opaque, const GuestFdResource *file, KernelFsNode *out) {
+    if (darwin_file_owner(file) != opaque || file->kind != GUEST_FILE_DIRECTORY) return -LINUX_ENOTDIR;
+    int copy = fcntl((int)file->handle, F_DUPFD_CLOEXEC, 0);
+    if (copy < 0) return -linux_errno_from_posix(errno);
+    *out = (KernelFsNode){.handle = (uintptr_t)(intptr_t)copy};
+    return 0;
+}
+
+static void fs_node_release(void *opaque, KernelFsNode node) {
+    (void)opaque;
+    int fd = (int)(intptr_t)node.handle;
+    if (fd >= 0) close(fd);
+}
+
+const KernelFsOps proxy_fs_ops = {
+    .open = fs_open,
+    .stat = fs_stat,
+    .statfs = fs_statfs,
+    .readlink = fs_readlink,
+    .mkdir = fs_mkdir,
+    .mknod = fs_mknod,
+    .unlink = fs_unlink,
+    .rename = fs_rename,
+    .link = fs_link,
+    .symlink = fs_symlink,
+    .chmod = fs_chmod,
+    .utimens = fs_utimens,
+    .describe = fs_describe,
+    .node_of = fs_node_of,
+    .node_release = fs_node_release,
+};
+
+static const KernelFsNode ROOT_NODE = {.handle = (uintptr_t)(intptr_t)-1};
+
+int proxy_fs_mount(ProxyFs fs[ROOTFS_MOUNT_COUNT], int channel, KernelFiles *files) {
+    static const char *const prefixes[ROOTFS_MOUNT_COUNT] = {"/", "/root", "/tmp"};
+    RootfsReply reply = {0};
+    int unused;
+    RootfsRequest request = {.query = ROOTFS_MOUNTS, .nodes = {{-1, 0}, {-1, 0}}, .socket = -1};
+    if (channel < 0) reply.mounts.present = 1u << ROOT_MOUNT;
+    else if (rootfs_call(channel, &request, &reply, &unused)) return -LINUX_EIO;
+    for (int mount = 0; mount < ROOTFS_MOUNT_COUNT; ++mount) {
+        if (!(reply.mounts.present & (1u << mount))) continue;
+        fs[mount] = (ProxyFs){.channel = channel, .mount = mount};
+        strcpy(fs[mount].prefix, prefixes[mount]);
+        unsigned flags = reply.mounts.writable & (1u << mount) ? 0 : KERNEL_MOUNT_READ_ONLY;
+        if (!kernel_files_mount(files, prefixes[mount], &proxy_fs_ops, &fs[mount], ROOT_NODE, flags))
+            return -LINUX_ENOMEM;
+    }
+    return 0;
+}
+
+int proxy_fs_file_path(const ProxyFs *fs, int fd, char *out, size_t cap) {
+    char inside[ROOTFS_PATH_MAX];
+    int error = fs_describe((void *)fs, (KernelFsNode){.handle = (uintptr_t)(intptr_t)fd}, inside, sizeof(inside));
+    if (error) return error;
+    const char *head = strcmp(fs->prefix, "/") ? fs->prefix : "";
+    const char *tail = strcmp(inside, "/") || !*head ? inside : "";
+    if (strlen(head) + strlen(tail) >= cap) return -LINUX_ENAMETOOLONG;
+    strcpy(out, head);
+    strcat(out, tail);
+    return 0;
+}
+
+int proxy_fs_file_list(const ProxyFs *fs, int fd, int *listing) {
+    RootfsReply reply;
+    int error = call(fs, ROOTFS_LIST, (KernelFsNode){.handle = (uintptr_t)(intptr_t)fd}, "", 0, 0, &reply, listing);
+    if (!error && *listing < 0) error = -LINUX_EIO;
+    return error;
+}
+
+int proxy_fs_file_chmod(const ProxyFs *fs, int fd, uint32_t mode) {
+    RootfsReply reply;
+    return call(fs, ROOTFS_CHMOD_FD, (KernelFsNode){.handle = (uintptr_t)(intptr_t)fd}, "", 0, mode, &reply, NULL);
+}

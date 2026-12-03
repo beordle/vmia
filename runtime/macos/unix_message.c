@@ -1,4 +1,5 @@
 #include "unix_message.h"
+#include "darwin_file.h"
 #include "darwin_guest.h"
 #include "ipc.h"
 #include "../core/file_io.h"
@@ -57,8 +58,8 @@ static int read_rights(const GuestSockets *sockets, const GuestSocketMessage *ms
                 rights->native[rights->count++] = (int)guest_socket_handle(*resource);
             } else {
                 rights->native[rights->count++] = (int)resource->handle;
-                if (darwin_path_only(*resource) || (resource->kind != GUEST_FILE_NATIVE &&
-                    resource->kind != GUEST_FILE_STREAM && resource->kind != GUEST_FILE_PTY_SLAVE)) return -95;
+                if (resource->kind != GUEST_FILE_NATIVE && resource->kind != GUEST_FILE_STREAM &&
+                    resource->kind != GUEST_FILE_PTY_SLAVE) return -95;
             }
         }
         at += ((size_t)header.length + 7) & ~(size_t)7;
@@ -86,13 +87,14 @@ static void publish_rights(const GuestSockets *sockets, GuestFdResource socket,
                                         (flags & LINUX_MSG_CMSG_CLOEXEC) ? GUEST_EVENT_CLOEXEC : 0);
             if (guest < 0) break;
         } else if (S_ISREG(info.st_mode) || S_ISFIFO(info.st_mode) || S_ISCHR(info.st_mode)) {
+            // The open file takes the descriptor, and the table takes the open file even when it
+            // is full.
+            rights->native[i] = -1;
             GuestFdResource resource;
-            if (S_ISCHR(info.st_mode)) {
-                if (darwin_import_character_file(fd, &resource)) continue;
-            } else {
-                resource = S_ISREG(info.st_mode) ? darwin_native_file(fd) : darwin_stream_file(fd);
-            }
-            rights->native[i] = -1; // Ownership moves to the FD table even when it is full.
+            int error = S_ISCHR(info.st_mode) ? darwin_character_file(fd, &resource)
+                      : S_ISREG(info.st_mode) ? darwin_native_file(fd, &resource)
+                                              : darwin_stream_file(fd, &resource);
+            if (error) continue;
             guest = guest_fd_add(sockets->files, resource, flags & LINUX_MSG_CMSG_CLOEXEC ? GUEST_FD_CLOEXEC : 0);
             if (guest < 0) break;
         } else {

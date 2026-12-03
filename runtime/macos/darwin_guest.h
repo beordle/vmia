@@ -4,10 +4,13 @@
 #include <pthread.h>
 #include <stdatomic.h>
 #include "../core/guest.h"
+#include "../core/program.h"
 #include "../core/task.h"
 
 extern const GuestHost darwin_guest_host;
-typedef int (*DarwinGuestExec)(int fd, const char *path, size_t argc, char **argv, size_t envc, char **envp);
+// Replaces the running program with `program`, prepared (core/program.h); returns 0, or a negative
+// Linux errno while the old program is still there. The caller keeps `program`.
+typedef int (*DarwinGuestExec)(KernelProgram *program);
 
 // A guest thread of this process, which an engine embeds in its own thread object: signals sent
 // to the thread find it by its tid (tkill), and the worker wakes it for the signals it can take.
@@ -31,10 +34,19 @@ typedef struct {
     void (*interrupt)(void *context);
 } DarwinSignalEngine;
 
-// The guest process this worker runs (core/task.h), set up by darwin_guest_init.
+// The guest process this worker runs (core/task.h), set up by darwin_guest_init: its descriptors
+// start with the worker's standard streams, and its files are on the mount table (darwin_file.h,
+// proxy_fs.h), whose host directories the launcher on `broker` holds (-1: the guest has none).
 KernelProcess *darwin_guest_process(void);
-int darwin_guest_init(GuestMemory *memory, int rootfs, int in_instance, DarwinGuestExec exec,
+int darwin_guest_init(GuestMemory *memory, int broker, int in_instance, DarwinGuestExec exec,
                       pthread_mutex_t *process_lock);
+// The process's first program, prepared (core/program.h): argv[0] through the mount table, or the
+// host file `elf` the worker was handed open when it is not -1, which this takes. Returns 0 or a
+// negative Linux errno; the caller releases `program` either way.
+int darwin_guest_first_program(int elf, size_t argc, char *const argv[], size_t envc, char *const envp[],
+                               KernelProgram *program);
+// Makes the program that now runs what /proc/self shows.
+void darwin_guest_show_program(const KernelProgram *program);
 // The engine that runs guest code from now on (at start, or execve into another); `engine` must
 // stay valid.
 void darwin_guest_set_signal_engine(const DarwinSignalEngine *engine);
@@ -56,17 +68,14 @@ DarwinGuestThread *darwin_guest_thread_find(int32_t tid);
 // code it runs stops where the engine can stop it (DarwinSignalEngine.interrupt).
 void darwin_guest_kick(DarwinGuestThread *thread);
 
-GuestFdResource darwin_native_file(int fd);
-GuestFdResource darwin_stream_file(int fd);
-int darwin_import_character_file(int fd, GuestFdResource *resource);
-int darwin_guest_set_executable(int fd, int mount);
 void darwin_guest_image(uint64_t base, size_t size, uint64_t brk);
 void darwin_guest_on_exec(void);
 // A signal's number on the other system, or 0 where it has none.
 int darwin_linux_to_darwin_sig(int lsig);
 int darwin_darwin_to_linux_sig(int dsig);
+// The host descriptor of guest descriptor `fd` when the guest may map it (darwin_file_mappable),
+// else -1.
 int darwin_guest_file(int fd);
-int darwin_path_only(GuestFdResource resource);
 int darwin_linux_errno(int error);
 
 #endif

@@ -41,6 +41,9 @@ typedef struct KernelFileOps {
     int (*chmod)(void *obj, uint32_t mode);
     // As KernelFsOps.utimens: UTIME_NOW already replaced, KERNEL_UTIME_OMIT kept.
     int (*utimens)(void *obj, const KernelTimespec times[2]);
+    // An fcntl command that core/ does not answer itself, such as F_ADD_SEALS, with its argument
+    // as the guest passed it; NULL makes every such command EINVAL. Returns what fcntl returns.
+    int64_t (*fcntl)(void *obj, uint32_t command, uint64_t argument);
     int (*shutdown)(void *obj, int how);
     int (*sendto)(void *obj, const void *buf, size_t len, uint32_t flags,
                   const void *addr, uint32_t addrlen);

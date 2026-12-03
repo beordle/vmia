@@ -24,7 +24,7 @@ int worker_exit_status(int status) {
     return WIFSIGNALED(status) ? 128 + WTERMSIG(status) : 125;
 }
 
-int worker_spawn(pid_t *pid, const char *worker, char *const argv[], int elf, int elf_mount, int broker, int lifetime,
+int worker_spawn(pid_t *pid, const char *worker, char *const argv[], int elf, int broker, int lifetime,
                  const int streams[3], unsigned options) {
     posix_spawnattr_t attributes;
     posix_spawn_file_actions_t actions;
@@ -55,7 +55,7 @@ int worker_spawn(pid_t *pid, const char *worker, char *const argv[], int elf, in
             error = posix_spawn_file_actions_adddup2(&actions, copy, target);
         }
     }
-    char *environment[14], mount_environment[32], trace_environment[128];
+    char *environment[14], trace_environment[128];
     size_t envc = 0;
     const char *fakeroot = getenv("ELFRUN_FAKEROOT");
     if (fakeroot && fakeroot[0] == '1' && fakeroot[1] == '\0')
@@ -68,10 +68,6 @@ int worker_spawn(pid_t *pid, const char *worker, char *const argv[], int elf, in
     if (options & WORKER_SYSCALL_STATS) environment[envc++] = "ELFRUN_SYSCALL_STATS=1";
     if (options & WORKER_NATIVE_REBASE) environment[envc++] = WORKER_NATIVE_REBASE_ENV "=1";
     if (options & WORKER_NO_WRITE_WATCH) environment[envc++] = "ELFRUN_CODE_WRITE_WATCH=0";
-    if (elf_mount >= 0) {
-        snprintf(mount_environment, sizeof(mount_environment), WORKER_ELF_MOUNT_ENV "=%d", elf_mount);
-        environment[envc++] = mount_environment;
-    }
     environment[envc] = NULL;
     if (!error) error = posix_spawn(pid, worker, &actions, &attributes, argv, environment);
     for (int i = 0; i < WORKER_FIRST_FREE_FD; ++i)

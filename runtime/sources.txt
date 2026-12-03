@@ -83,6 +83,8 @@ arch/x86_64/insn_policy.c
 [macos-worker]
 macos/worker.c
 macos/darwin_guest.c
+macos/darwin_file.c
+macos/proxy_fs.c
 macos/fd_events.c
 macos/unix_message.c
 macos/guest_futex.c
@@ -97,7 +99,11 @@ macos/ipc.c
 macos/instance_jobs.c
 macos/tty_mode.c
 macos/entry.S
+host/posix/host_file.c
+host/posix/dir_fs.c
 
+# The launcher holds the guest's host directories as DirFs (macos/rootfs.h), and is built with the
+# core section for them.
 [macos-launcher]
 macos/launcher.c
 macos/instance.c
@@ -109,6 +115,8 @@ macos/instance_jobs.c
 macos/tty_mode.c
 core/job_control.c
 macos/ipc.c
+host/posix/host_file.c
+host/posix/dir_fs.c
 
 [macos-cli]
 cli/vmia.c
