@@ -578,9 +578,17 @@ static int64_t do_shmget(int32_t key, size_t size, int32_t shmflg) {
     // Zero-initialize backing slice for the fresh segment.
     off_t off = (off_t)(g_shm_base_off + (size_t)slot * SYSV_SHM_SLOT_SIZE);
     static const unsigned char zeros[65536];
-    for (size_t done = 0; done < size; done += sizeof(zeros)) {
+    for (size_t done = 0; done < size;) {
         size_t chunk = size - done > sizeof(zeros) ? sizeof(zeros) : size - done;
-        (void)pwrite(g_backing_fd, zeros, chunk, off + (off_t)done);
+        ssize_t wrote = pwrite(g_backing_fd, zeros, chunk, off + (off_t)done);
+        if (wrote < 0 && errno == EINTR) continue;
+        if (wrote <= 0) {
+            // A segment whose old contents could not be cleared must not be handed out.
+            sh->in_use = 0;
+            arena_unlock();
+            return -LINUX_ENOMEM;
+        }
+        done += (size_t)wrote;
     }
     int id = sh->id;
     arena_unlock();

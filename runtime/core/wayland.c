@@ -1797,6 +1797,13 @@ static void dispatch_host_event(WaylandCompositor *comp, const HostEvent *ev) {
 // Thread-Safe Callback Pushers (invoked by Cocoa / Win32 UI thread)
 // ============================================================================
 
+// The wake pipe is non-blocking. A full pipe (EAGAIN) already holds an unread
+// wake-up, which is all the compositor thread needs, so only EINTR is retried.
+static void wake_compositor(WaylandCompositor *comp) {
+    char b = 1;
+    while (write(comp->wake_pipe[1], &b, 1) < 0 && errno == EINTR) {}
+}
+
 static void push_event(WaylandCompositor *comp, const HostEvent *ev) {
     int need_wake = 1;
     pthread_mutex_lock(&comp->ev_lock);
@@ -1819,10 +1826,7 @@ static void push_event(WaylandCompositor *comp, const HostEvent *ev) {
         comp->ev_count++;
     }
     pthread_mutex_unlock(&comp->ev_lock);
-    if (need_wake) {
-        char b = 1;
-        (void)write(comp->wake_pipe[1], &b, 1);
-    }
+    if (need_wake) wake_compositor(comp);
 }
 
 static void cb_pointer_motion(void *ctx, uint32_t win_id, double x, double y, uint32_t time_ms) {
@@ -1950,10 +1954,7 @@ void wayland_compositor_callbacks(WaylandCompositor *comp, HostDisplayCallbacks 
 void wayland_compositor_stop(WaylandCompositor *comp) {
     if (!comp) return;
     comp->stop = 1;
-    if (comp->wake_pipe[1] >= 0) {
-        char b = 1;
-        (void)write(comp->wake_pipe[1], &b, 1);
-    }
+    if (comp->wake_pipe[1] >= 0) wake_compositor(comp);
 }
 
 static void accept_client(WaylandCompositor *comp) {
