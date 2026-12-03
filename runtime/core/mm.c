@@ -9,7 +9,7 @@
 enum {
     PROT_MASK = 7, PROT_EXEC = 4,
     MAP_SHARED = 0x01, MAP_PRIVATE = 0x02, MAP_SHARED_VALIDATE = 0x03, MAP_TYPE = 0x0f,
-    MAP_FIXED = 0x10, MAP_ANONYMOUS = 0x20, MAP_32BIT = 0x40, MAP_FIXED_NOREPLACE = 0x100000,
+    MAP_FIXED = 0x10, MAP_ANONYMOUS = 0x20, MAP_32BIT = 0x40, MAP_LOCKED = 0x2000, MAP_FIXED_NOREPLACE = 0x100000,
     MADV_DONTNEED = 4, MADV_FREE = 8, MADV_REMOVE = 9, MADV_COLLAPSE = 25, MADV_DONTNEED_LOCKED = 24,
 };
 
@@ -368,7 +368,7 @@ static int64_t map_memory(const MmSpace *space, const uint64_t args[6], const Mm
         return -LINUX_EOVERFLOW;
     }
     unsigned permissions = guest_permissions(protection) | (anonymous ? GUEST_ANONYMOUS : 0) |
-                           (type == MAP_PRIVATE ? 0 : GUEST_SHARED);
+                           (type == MAP_PRIVATE ? 0 : GUEST_SHARED) | (flags & MAP_LOCKED ? GUEST_LOCKED : 0);
     unsigned access = mm_host_access(permissions);
     unsigned host_flags = type == MAP_PRIVATE ? 0 : MM_SHARED;
     if (flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) {
@@ -567,6 +567,16 @@ int64_t mm_remap(const MmSpace *space, const uint64_t args[6]) {
     return relocate(space, old, old_size, new_size, permissions, flags, target);
 }
 
+// Whether a region with `flag` overlaps [start, start + size).
+static int touches(const GuestMemory *memory, uint64_t start, uint64_t size, unsigned flag) {
+    for (size_t i = 0; i < memory->region_count; ++i) {
+        GuestRegion region = memory->regions[i];
+        if ((region.permissions & flag) && region.start.value < start + size && start < region.start.value + region.size)
+            return 1;
+    }
+    return 0;
+}
+
 // Advice that changes what memory holds: the engine drops what it derived from it.
 static int discards(uint64_t advice) {
     return advice == MADV_DONTNEED || advice == MADV_FREE || advice == MADV_REMOVE ||
@@ -582,6 +592,9 @@ int mm_advise(const MmSpace *space, uint64_t start, uint64_t length, uint64_t ad
     if (advice > MADV_COLLAPSE || (advice > MADV_DONTNEED && advice < MADV_FREE)) return -LINUX_EINVAL;
     if (!size) return 0;
     if (!mapped(space, start, size)) return -LINUX_ENOMEM;
+    // Linux keeps locked memory resident: it refuses to drop it, except for MADV_DONTNEED_LOCKED.
+    if ((advice == MADV_DONTNEED || advice == MADV_FREE) && touches(space->memory, start, size, GUEST_LOCKED))
+        return -LINUX_EINVAL;
     if (discards(advice)) exec_invalidate(start, (size_t)size);
     return space->host->advise(space, start, size, advice);
 }
@@ -597,6 +610,8 @@ int mm_sync(const MmSpace *space, uint64_t start, uint64_t length, uint64_t flag
     uint64_t size = (length + mask) & ~mask;
     if (!size) return 0;
     if (!mapped(space, start, size)) return -LINUX_ENOMEM;
+    // Locked memory cannot be invalidated (Linux: EBUSY).
+    if ((flags & MS_INVALIDATE) && touches(memory, start, size, GUEST_LOCKED)) return -LINUX_EBUSY;
     if (!space->host->sync) return 0;
     // Only shared file mappings have anything to write back.
     uint64_t end = start + size;

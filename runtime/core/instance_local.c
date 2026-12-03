@@ -52,6 +52,7 @@ int kernel_local_instance_init(KernelLocalInstance *local, KernelInstanceShared 
         memset(&shared->wake, 0, sizeof(shared->wake));
         memset(&shared->keepers, 0, sizeof(shared->keepers));
         kernel_unix_format(&shared->unix_sockets);
+        kernel_lease_format(&shared->leases);
     } else if (kernel_ptable_check(&shared->processes) || kernel_channel_check(&shared->channels) ||
                kernel_unix_check(&shared->unix_sockets)) {
         return -LINUX_EINVAL;
@@ -59,7 +60,8 @@ int kernel_local_instance_init(KernelLocalInstance *local, KernelInstanceShared 
     *local = (KernelLocalInstance){
         .instance = {.processes = &local->processes, .loopback = local_loopback, .dns_map = &local->dns_map,
                      .channels = &local->channels, .mounts = &shared->mounts, .fuse = &shared->fuse,
-                     .unix_sockets = &local->unix_sockets, .wake = &local->wake, .keepers = &shared->keepers},
+                     .unix_sockets = &local->unix_sockets, .wake = &local->wake, .keepers = &shared->keepers,
+                     .leases = &shared->leases},
         .shared = shared,
         .dns_map = {.apply = local_dns_map}};
     kernel_ptable_attach(&local->processes, &shared->processes, host, context);
@@ -157,6 +159,7 @@ void kernel_instance_process_gone(Instance *instance, int64_t host, int status, 
     int32_t pid = kernel_ptable_host_exited(instance->processes, host, status, user_ns, system_ns);
     if (pid <= 0) return;
     if (instance->channels) kernel_channel_process_gone(instance->channels, pid, host);
+    kernel_lease_process_gone(instance->leases, instance->processes, pid);
     kernel_fuse_process_gone(instance, pid);
     if (instance->unix_sockets) kernel_unix_process_gone(instance->unix_sockets, pid);
     if (instance->wake) kernel_wake_process_gone(instance->wake->area, pid);
