@@ -3,6 +3,7 @@
 #include "check.h"
 #include "errno_map.h"
 #include "fd_events.h"
+#include "sys_signal.h"
 #include "waiter.h"
 
 #include <pthread.h>
@@ -21,7 +22,43 @@ static void *signal_later(void *arg) {
     return NULL;
 }
 
+// Posts SIGUSR1 to the task and wakes it, as a host does from another thread.
+static void *interrupt_later(void *arg) {
+    KernelTask *task = arg;
+    sleep_ms(20);
+    kernel_signal_queue_post(&task->pending, &(LinuxSignalfdSiginfo){.ssi_signo = 10, .ssi_code = LINUX_SI_TKILL});
+    kernel_task_interrupt(task);
+    return NULL;
+}
+
+static void check_interruptible(void) {
+    KernelProcess process = {0};
+    KernelTask task = {.process = &process};
+    KernelThreadBlocker blocker;
+    kernel_blocker_init(&blocker);
+    kernel_current = &task;
+
+    // A signal arriving meanwhile ends the wait.
+    pthread_t thread;
+    pthread_create(&thread, NULL, interrupt_later, &task);
+    CHECK_EQ(kernel_blocker_wait_interruptible(&blocker, -1), -LINUX_EINTR);
+    pthread_join(thread, NULL);
+    CHECK(task.sleeping == NULL);
+
+    // One already pending ends it at once; a blocked one does not.
+    CHECK_EQ(kernel_blocker_wait_interruptible(&blocker, -1), -LINUX_EINTR);
+    task.signal_mask = UINT64_C(1) << 9;
+    CHECK_EQ(kernel_blocker_wait_interruptible(&blocker, kernel_clock_monotonic_ns() + 10 * MS), -LINUX_ETIMEDOUT);
+
+    // Without a current task, the wait is not interruptible.
+    kernel_current = NULL;
+    task.signal_mask = 0;
+    CHECK_EQ(kernel_blocker_wait_interruptible(&blocker, kernel_clock_monotonic_ns() + 10 * MS), -LINUX_ETIMEDOUT);
+    kernel_blocker_destroy(&blocker);
+}
+
 int main(void) {
+    check_interruptible();
     int64_t a = kernel_clock_monotonic_ns();
     int64_t b = kernel_clock_monotonic_ns();
     CHECK(a > 0 && b >= a);

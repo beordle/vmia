@@ -2,11 +2,13 @@
 #define ELF_RUNTIME_WINDOWS_THREADS_H
 
 // The guest threads of a Windows worker's process: each one's kernel task and tid, in a registry
-// that hands out tids, counts the threads and finds one by its tid (for the signals sent to one,
+// that hands out tids, counts the threads and visits them (for the signals sent to them,
 // windows/signals.c). Each worker embeds a WindowsGuestThread in its own thread object.
 
 #include "../core/futex.h"
 #include "../core/task.h"
+
+#include <stddef.h>
 
 typedef struct WindowsGuestThread {
     KernelTask task;
@@ -30,8 +32,10 @@ unsigned windows_thread_remove(WindowsGuestThread *thread);
 // How many threads the process has.
 unsigned windows_thread_count(void);
 
-// The registered thread with tid `tid`, or NULL.
-KernelTask *windows_thread_find(int32_t tid);
+// The tid of a registered thread's task.
+static inline int32_t windows_thread_tid(const KernelTask *task) {
+    return (int32_t)((const WindowsGuestThread *)((const char *)task - offsetof(WindowsGuestThread, task)))->tid;
+}
 
 // Calls `visit` for each registered thread, with the registry locked: `visit` neither adds nor
 // removes threads, and takes no lock a thread holds while it adds or removes one.

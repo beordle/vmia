@@ -54,14 +54,6 @@ unsigned windows_thread_count(void) {
     return count;
 }
 
-KernelTask *windows_thread_find(int32_t tid) {
-    AcquireSRWLockShared(&registry.lock);
-    WindowsGuestThread *thread = registry.threads;
-    while (thread && thread->tid != (uint32_t)tid) thread = thread->next;
-    ReleaseSRWLockShared(&registry.lock);
-    return thread ? &thread->task : NULL;
-}
-
 void windows_threads_for_each(void (*visit)(KernelTask *task, void *context), void *context) {
     AcquireSRWLockShared(&registry.lock);
     for (WindowsGuestThread *thread = registry.threads; thread; thread = thread->next) visit(&thread->task, context);

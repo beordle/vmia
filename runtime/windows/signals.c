@@ -89,20 +89,49 @@ static int64_t post_to_mailbox(int32_t pid, const LinuxSignalfdSiginfo *info) {
     return result;
 }
 
+// Posting, with the registry locked so that the receivers stay: the threads a signal is for
+// wake from an interruptible wait (kernel_task_interrupt), as Windows interrupts none of them.
+typedef struct {
+    KernelProcess *process;
+    KernelTask *poster; // the receiver of a process-directed signal, as kernel_signal_post takes it
+    int32_t tid;        // the thread a thread-directed signal is for; 0 for the process
+    const LinuxSignalfdSiginfo *info;
+    int64_t result;
+} Posting;
+
+static void interrupt_thread(KernelTask *task, void *context) {
+    (void)context;
+    kernel_task_interrupt(task);
+}
+
+static void post_to_thread(KernelTask *task, void *context) {
+    Posting *posting = context;
+    if (posting->result != -LINUX_ESRCH || windows_thread_tid(task) != posting->tid) return;
+    posting->result = kernel_signal_post(posting->process, task, HOST_SIGNAL_THREAD, posting->info);
+    kernel_task_interrupt(task);
+}
+
+static int64_t post(Posting posting) {
+    if (posting.tid) {
+        posting.result = -LINUX_ESRCH;
+        windows_threads_for_each(post_to_thread, &posting);
+        return posting.result;
+    }
+    int64_t result = kernel_signal_post(posting.process, posting.poster, HOST_SIGNAL_PROCESS, posting.info);
+    windows_threads_for_each(interrupt_thread, NULL);
+    return result;
+}
+
 static int64_t send_signal(KernelTask *sender, HostSignalTarget kind, int32_t target, int32_t group,
                            const LinuxSignalfdSiginfo *info) {
     KernelProcess *process = sender->process;
     if (kind == HOST_SIGNAL_THREAD) {
         if (group && group != process->pid) return post_to_mailbox(group, info);
-        KernelTask *thread = windows_thread_find(target);
-        if (!thread) return -LINUX_ESRCH;
-        int64_t result = kernel_signal_post(process, thread, HOST_SIGNAL_THREAD, info);
-        kernel_task_interrupt(thread);
-        return result;
+        return post((Posting){.process = process, .tid = target, .info = info});
     }
     // There are no process groups: this process is its own.
     if (target == 0 || target == -1 || target == process->pid || target == -process->pid)
-        return kernel_signal_post(process, sender, HOST_SIGNAL_PROCESS, info);
+        return post((Posting){.process = process, .poster = sender, .info = info});
     return post_to_mailbox(target < 0 ? -target : target, info);
 }
 
@@ -112,16 +141,14 @@ static const Host host = {.thread = &host_thread, .proc = &host_proc};
 
 // ---- The mailbox --------------------------------------------------------------------------------
 
-// Hands what other processes sent to the kernel, as signals to the process that its first thread
-// receives.
+// Hands what other processes sent to the kernel, as signals to the process.
 static DWORD WINAPI drain_mailbox(void *argument) {
     (void)argument;
     for (;;) {
         if (WaitForSingleObject(signals.arrived, INFINITE) != WAIT_OBJECT_0) return 1;
         LinuxSignalfdSiginfo info;
         while (kernel_signal_queue_take(&signals.mailbox->queue, ~UINT64_C(0), &info))
-            kernel_signal_post(signals.process, windows_thread_find(signals.process->pid),
-                               HOST_SIGNAL_PROCESS, &info);
+            post((Posting){.process = signals.process, .info = &info});
     }
 }
 
