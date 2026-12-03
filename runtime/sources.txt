@@ -10,6 +10,9 @@ core/elf.c
 core/guest_memory.c
 core/exec_hooks.c
 core/linux.c
+core/clock.c
+core/snapshot.c
+abi/cpu_model.c
 core/kernel_lock.c
 core/syscall_table.c
 core/vdso.c
@@ -32,6 +35,7 @@ core/fs/devfs.c
 core/fs/sysfs.c
 core/fs/tmpfs.c
 core/fs/imagefs.c
+core/fs/overlayfs.c
 core/netlink.c
 core/net/identity.c
 core/net/loopback.c
@@ -85,11 +89,9 @@ arch/aarch64/shadow_entry.S
 # sets KernelProcess.abi.
 [abi-x86_64]
 abi/x86_64/signal_frame.c
-abi/cpu_model.c
 
 [abi-aarch64]
 abi/aarch64/signal_frame.c
-abi/cpu_model.c
 
 [arch-x86_64]
 arch/x86_64/shadow_emit.c

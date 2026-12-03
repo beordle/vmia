@@ -261,13 +261,14 @@ KernelCwd cwd;                          // { const KernelMount *mount; KernelFsN
 | sysfs、etc 默认文件 | `core/fs/sysfs.c` | 原 `/sys` 部分和 `kernel_vfs_try_etc_fallback_*`；两者都是固定条目表。**已完成**（etc 目前只有 `resolv.conf`、`hosts`） |
 | devfs | `core/fs/devfs.c` | 原 `/dev` 部分，设备表带各自的 inode 和次设备号；`stdin`、`fd/N` 是魔法链接，打开得到已有的打开文件。**已完成** |
 | tmpfs | `core/fs/tmpfs.c` | 原 `tmp_ops` 和目录树；目录节点就是树节点，可作 dirfd、可 rename 后仍有效。**已完成** |
+| overlayfs | `core/fs/overlayfs.c` | 新增：任意文件系统叠成一个，见下文"overlayfs"。**已完成** |
 | Darwin 代理文件系统 | `macos/proxy_fs.c` | `darwin_guest.c` 里对 `rootfs_at` 的调用 |
 | Windows 镜像文件系统 | `windows/image_fs.c` | `windows/rootfs.c` |
 | Windows 目录文件系统 | `windows/dir_fs.c` | `windows/host_dir.c` |
 
 拆分 `core/vfs.c` 分两次提交：第一次只搬代码，四个新文件各自仍然导出原来的 `kernel_vfs_try_*` 分支；第二次改成 `KernelFsOps`。
 
-**叠加。** `/etc` 回退的语义是"根文件系统里没有这个文件时，用内置的默认内容"。挂载表的一个表项可以带一个 `fallback` 指针，指向另一个文件系统；`open` 和 `stat` 在主文件系统返回 `-ENOENT` 时再问它。这是一个最小的叠加机制，只支持只读的下层。完整的 overlay 文件系统以后可以作为一个独立的 `KernelFsOps` 实现加入，不需要改挂载表。
+**叠加。** `/etc` 回退的语义是"根文件系统里没有这个文件时，用内置的默认内容"。挂载表的一个表项可以带一个 `fallback` 指针，指向另一个文件系统；`open` 和 `stat` 在主文件系统返回 `-ENOENT` 时再问它。这是一个最小的叠加机制，只支持只读的下层。完整的 overlay 文件系统是独立的 `KernelFsOps` 实现（`core/fs/overlayfs.c`，见下文），没有改挂载表。
 
 **设备表。** `core/fs/devfs.c` 持有一张表：
 
@@ -308,6 +309,16 @@ int64_t kernel_path_resolve(KernelTask *task, int dirfd, uint64_t path_address, 
 3. **相对路径是否会离开起点所在的挂载。** 只有两种情况会：路径里有 `..` 分量；或者起点所在的挂载之下还嵌着别的挂载，并且路径的第一个分量正好是通往某个嵌套挂载点的下一级目录名。这两种情况下调用起点文件系统的 `describe` 取得起点的绝对路径，拼接、规范化，再按绝对路径处理。其他情况直接把相对路径交给起点所在的文件系统。
 
 第 3 条的规则决定了 macOS 上的 IPC 次数。`describe` 是一次代理请求。按上面的规则，`open("lib/x.py")`、`stat("./foo")` 这类相对路径不需要它。现在的 mac 实现在 `open_guest` 里对每次打开都调用一次 `DESCRIBE`（621 行），所以新规则只会减少请求数。
+
+**符号链接（已完成）。** 实际的实现在 `core/fs.c` 的 `kernel_path_resolve`，与上面的草案不同：core 逐个分量解析路径，自己跟随符号链接，文件系统只会收到不含符号链接的中间分量。
+
+- 每个分量先看它是不是挂载点（挂载点盖住同名目录，父目录里没有这个名字也一样），再问所在文件系统的 `stat`（不跟随）。是符号链接就 `readlink`，相对目标接在链接所在目录之后，绝对目标从挂载表的根重新开始，所以链接可以指向别的挂载（rootfs 里指向 `/proc/...`、`/dev/...` 的链接，tmpfs 和目录文件系统之间的链接）。一次解析最多跟随 40 个链接（`KERNEL_LINKS_MAX`，Linux 的 MAXSYMLINKS），超过是 `ELOOP`。
+- 跟随链接之后的 `..` 从链接指向的目录往上走，与 Linux 相同；在挂载的根上 `..` 回到挂载点的父目录，在 `/` 上停在 `/`。起点不是挂载根的目录（cwd、dirfd）往上走时用 `describe` 取得它的路径。
+- 最后一个分量是否跟随由调用决定（`KERNEL_PATH_FOLLOW`、`KERNEL_PATH_ENTRY`）：`open` 跟随，除非 `O_NOFOLLOW` 或 `O_CREAT|O_EXCL`（悬空链接上的 `O_CREAT` 创建目标）；`stat`、`utimensat`、`linkat` 看 `AT_SYMLINK_NOFOLLOW`/`AT_SYMLINK_FOLLOW`；`mkdir`、`mknod`、`unlink`、`rmdir`、`symlink`、`rename` 的名字本身从不跟随。尾部斜杠要求目标是目录，指向目录的链接加斜杠就是那个目录（`unlink("link/")` 是 `ENOTDIR`）。`O_PATH|O_NOFOLLOW` 打开链接本身。
+- 魔法链接（`/proc/self/fd/N`、`/dev/stdin`）：文件系统的 `stat` 返回 `KERNEL_FS_STAT_OPENED`，core 保留这个名字交给 `open`，指向魔法链接的普通链接也一样。
+- 中间分量出错时，只有挂载带 `fallback`、或者路径通往一个更深的挂载时，才把剩下的部分按字面交下去；否则返回错误，中间分量不是目录时是 `ENOTDIR`。
+
+代价：每个分量一次 `stat`。macOS 的代理文件系统上这是每个分量一次 IPC（90-known-defects.md）。
 
 **沙箱边界。** `core/` 的规范化只用来选挂载。宿主文件系统收到的 `rest` 仍然可能包含 `..` 和符号链接，**必须由宿主文件系统自己保证解析不越过它的根**：Darwin 的代理进程现在已经这样做，Windows 的镜像文件系统和目录文件系统也各自负责。不能因为 `core/` 做过规范化就放松宿主一侧的检查。
 
@@ -385,6 +396,29 @@ int64_t kernel_path_resolve(KernelTask *task, int dirfd, uint64_t path_address, 
 
 `/tmp` 的差异来自作用域规则：内存 tmpfs 是进程级对象，只能用在不会 `fork` 的宿主上。见 ARCHITECTURE.md 的"所有权和作用域"和阶段 7.3。
 
+### overlayfs
+
+`core/fs/overlayfs.c` 把几个文件系统叠成一个，语义取 Linux 的 overlayfs（`Documentation/filesystems/overlayfs.rst`），接口和细节见 `core/fs/overlayfs.h`。
+
+- **层。** 一个可写的上层（tmpfs 或宿主目录）和一到七个只读的下层（rootfs 镜像、宿主目录，任何 `KernelFsOps`），每层的根就是 overlay 的根，同一路径在各层里是同一个文件。名字取有它的最上一层；几层都有的目录合并，`getdents` 列出各层名字的并集（上层优先，每个名字一次，去掉白化的名字）。
+- **复制上提（copy-up）。** 改动下层的文件前先把它连同上面的目录复制到上层：以写方式或 `O_TRUNC` 打开普通文件（`O_TRUNC` 不复制数据）、`truncate`、`chmod`、`utimensat`、`link`、`rename`。复制写到同目录下的隐藏名字 `.wh..wh..copy.N`，复制完再 `rename(NOREPLACE)` 到位，所以没人看到半个文件；另一个进程先复制完的话用它的。数据、权限位和时间随文件复制，属主不复制（运行时没有 `chown`）。复制之前按下层文件的权限检查写权限。设备和 FIFO 不复制，在原层打开。
+- **白化和不透明目录。** 用保留名字表示，任何文件系统都能存（OCI 镜像层的格式）：`.wh.NAME` 隐藏下层的 `NAME`，`.wh..wh..opq` 使所在目录不透明（不再合并下层）。也认 Linux overlayfs 写的 0:0 字符设备白化。删除下层有的名字时在上层留白化；在白化处新建的目录是不透明的。以 `.wh.` 开头的名字不显示，也不能创建（`EINVAL`）。`rmdir` 要求合并后的目录为空，删除时一并清掉上层目录里的标记文件。
+- **rename。** 只有上层有的目录可以改名；下层有的目录改名是 `EXDEV`（Linux 不开 `redirect_dir` 时也是这样），`mv` 之类的程序随后改为复制再删除。文件改名先复制上提，源名字下层还有时留白化。目录改名到下层有的名字上时给它加不透明标记。
+- **inode。** 目录的 `st_dev` 是 overlay 自己的匿名设备，`st_ino` 取它合并的最下一层的 inode（高 8 位是层号），复制上提前后不变。其他文件的 `st_dev`/`st_ino` 是所在层的，与打开后的 `fstat` 一致，复制上提后改变。
+- **打开的文件。** 普通文件打开后就是所在层自己的打开文件（mmap 因此照旧：Linux worker 要宿主 fd，Windows 读镜像的字节），目录打开后是 overlay 的对象，列合并后的名字。复制上提不移动已打开的文件：之前以只读打开的描述符继续读下层的旧数据，同 Linux 4.19 之前。
+- **锁。** overlay 不持有自己的锁。路径调用都在进程的 FD 锁下进行（`core/kernel_lock.h`），而目录文件系统阻塞时会释放这把锁，overlay 若在调用各层时持锁就会死锁。
+
+宿主的接入：
+
+| 宿主 | 选项 | 下层 | 上层 |
+| --- | --- | --- | --- |
+| Linux worker | `ELFRUN_ROOT_UPPER=DIR` | `ELFRUN_ROOT`（宿主目录） | `DIR`（宿主目录），改动留到下次运行，`fork` 的子进程共享 |
+| Windows | `elfrun run --rootfs PACK --rootfs-writable` | rootfs 镜像（imagefs） | tmpfs，改动在内存里，guest 退出就没有了 |
+
+不加这些选项时根文件系统和以前一样（Linux 是宿主目录，Windows 是只读镜像）。Linux worker 不接 imagefs 和 tmpfs 上层：它的 `mmap` 要宿主 fd（`linux/worker.c` 的 `map`），镜像和 tmpfs 里的文件没有。
+
+测试：`tests/core/test_overlayfs.c`（tmpfs 上层、tmpfs 中层、imagefs 下层，覆盖合并列目录、复制上提、白化、不透明目录、`EXDEV`、复制上提前后的描述符、硬链接、`statfs`、目录 inode、非 root 的权限）；`tests/linux/smoke.c` 的 `overlay` 模式在 Linux worker（`tests/linux/run.sh`）和 wine 下的 Windows worker（`tools/wine_smoke.sh`，`--rootfs-writable`）各跑一遍；有 `ELFRUN_TEST_ROOTFS` 时 `tests/linux/run.sh` 还在 Alpine rootfs 上跑 `echo x > /etc/hosts; rm /bin/ls; ls /bin`、`apk --no-network del`、`mv` 一个下层目录，并检查下一次运行看得到改动、rootfs 本身没变。
+
 **完成标准。**
 
 - 18 个枚举项删除。`darwin_guest.c` 里没有 `guest_path`、`open_guest`、`mutate_guest`、`stat_guest_path`、`statx_guest`、`readlink_guest`、`chdir_guest`、`getcwd_guest`、`access_guest_path`、`set_guest_times`。
@@ -443,8 +477,8 @@ macOS 的实现返回两个宿主管道 fd 包成的流对象（取自 `pipe_gue
 
 评估时需要回答：`macos/fd_events.c` 里有多少逻辑是在弥补 kqueue 与 epoll 的语义差异；改造后 Node 和 Bun 的事件循环性能是否下降。
 
-### 过渡：`kernel_vfs_try_*`（已完成）
+### 过渡：`kernel_vfs_try_*`（已删除）
 
-`core/vfs.c` 现在只剩容器 `KernelVfs`（各内核文件系统实例）和按路径的入口 `kernel_vfs_try_*`。入口内部是一张只含这些挂载的 `KernelFiles`，用 `kernel_files_find_mount` 找挂载再调 `KernelFsOps`，所以 macOS 和 Windows 不改调用方式就已经跑在新模型上。`/dev` 下 devfs 不定义的名字（终端等）仍返回 `KERNEL_VFS_PASSTHROUGH` 交给宿主。接入挂载表的宿主改用 `kernel_vfs_mount` 把同一批实例挂进自己的 `KernelFiles`，不再调用 `kernel_vfs_try_*`；所有宿主迁完后删掉这些入口。
+所有宿主都已用 `kernel_vfs_mount` 把内核文件系统挂进自己的 `KernelFiles`，`kernel_vfs_try_*`、`KERNEL_VFS_PASSTHROUGH` 和它们内部的那张挂载表已删除。`core/vfs.c` 只剩容器 `KernelVfs`（各内核文件系统实例）、`kernel_vfs_init` 和 `kernel_vfs_mount`。`/dev` 下 devfs 不定义的名字（终端等）由挂载的 `fallback`（宿主的 `/dev`）回答。
 
 `stat` 跟随魔法链接时，文件系统不知道目标打开文件是什么，返回 `KERNEL_FS_STAT_OPENED`，由调用方对打开结果做 `fstat`。

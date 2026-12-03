@@ -146,6 +146,8 @@ int kernel_signal_post(KernelProcess *process, KernelTask *task, HostSignalTarge
 uint64_t kernel_signal_deliverable(const KernelTask *task) {
     uint64_t pending = kernel_signal_queue_pending(&task->pending) |
                        kernel_signal_queue_pending(&task->process->shared_pending);
+    // A freeze stops the thread as SIGSTOP would, which no mask blocks (kernel_signal_freeze).
+    if (atomic_load_explicit(&task->process->freezing, memory_order_acquire)) pending |= signal_bit(KERNEL_SIGSTOP);
     return pending & ~task->signal_mask;
 }
 
@@ -299,6 +301,51 @@ void kernel_signal_end_others(KernelTask *task) {
         interrupt(process, other);
     }
     signals_changed(process);
+}
+
+void kernel_signal_freeze(KernelProcess *process, int on) {
+    atomic_store_explicit(&process->freezing, on ? 1u : 0u, memory_order_release);
+    if (on)
+        for (KernelTask *task = process->tasks; task; task = task->next_task) interrupt(process, task);
+    signals_changed(process);
+}
+
+void kernel_signal_park(KernelTask *task, GuestContext *regs) {
+    KernelProcess *process = task->process;
+    if (!atomic_load_explicit(&process->freezing, memory_order_acquire) || task->exiting || !delivers(process)) return;
+    // The freezer reads the thread under the process's locks; the wait lets go of them
+    // (HostThread.wait_signal releases what kernel_current holds).
+    kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
+    KernelTask *current = kernel_current;
+    kernel_current = task;
+    task->regs = regs;
+    task->parked = 1;
+    signals_changed(process); // the freezer looks again
+    for (;;) {
+        uint32_t seen = atomic_load_explicit(&process->signal_events, memory_order_acquire);
+        if (!atomic_load_explicit(&process->freezing, memory_order_acquire) || task->exiting) break;
+        process->host->thread->wait_signal(process, seen, NULL);
+    }
+    task->parked = 0;
+    task->regs = NULL;
+    kernel_current = current;
+}
+
+void kernel_signal_wait_parked(KernelProcess *process) {
+    enum { KICK_AGAIN_NS = 10 * 1000 * 1000 };
+    for (;;) {
+        uint32_t seen = atomic_load_explicit(&process->signal_events, memory_order_acquire);
+        int running = 0;
+        for (KernelTask *task = process->tasks; task; task = task->next_task) running |= !task->parked && !task->exiting;
+        if (!running) return;
+        int64_t timeout = KICK_AGAIN_NS;
+        process->host->thread->wait_signal(process, seen, &timeout);
+        // A kick can come before the host call it is to end begins to sleep: the ones still
+        // running are kicked again now and then, as kernel_signal_end_others's are.
+        if (timeout <= 0)
+            for (KernelTask *task = process->tasks; task; task = task->next_task)
+                if (!task->parked && !task->exiting) interrupt(process, task);
+    }
 }
 
 // ---- System calls -------------------------------------------------------------------------------

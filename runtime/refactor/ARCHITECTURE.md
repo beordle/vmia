@@ -311,6 +311,20 @@ process is the instance's only one. macOS keeps host pids as guest pids; its sup
 groups and sessions in a table of its own (`macos/instance_jobs.c`). Refactor/07-instance.md,
 7.5, has the details.
 
+### 快照
+
+快照由 kernel 负责（`core/snapshot.h`，细节见 [11-snapshot.md](11-snapshot.md)）：一个与宿主无关的流，按节组织，向前兼容。保存和恢复的逻辑都在 core，各层只提供自己的那一份：
+
+| 层 | 提供什么 |
+| --- | --- |
+| kernel | 流格式；进程状态、信号、进程表、挂载表和 fd 表的保存与恢复；文件对象的 `KernelFileOps.snapshot` 和文件系统的 `KernelFsOps.snapshot`；冻结（`kernel_signal_freeze`）；guest 时钟的实例级偏移（`core/clock.h`） |
+| abi | 寄存器记录的编码（`GuestAbi.context_encode`、`context_decode`），按 guest 架构的布局，与宿主的上下文结构无关 |
+| engine | 把记录装回线程（`LinuxEngine.restore`）；翻译不保存 |
+| host | 哪些页从未碰过、按地址映射内存（`MmSpace`）、宿主文件种类（标准流、宿主管道）的保存和恢复 |
+| worker | 控制 FIFO 和 `--restore`；停下线程，启动恢复的线程 |
+
+guest 能看到的单调时间都来自 `kernel_clock_monotonic_ns`（宿主时钟加偏移），所以恢复后时钟接着走。pid 和 tid 是进程表的编号，表的字节原样进入快照。
+
 ## 并发模型
 
 **锁属于 kernel。** `KernelProcess` 持有 `core/waiter.h` 定义的各级锁。syscall 分发器按描述表里的 `lock` 字段在调用处理函数之前加锁、之后解锁。处理函数在可能阻塞之前调用 `kernel_block_begin(task)`，它释放分发器加的锁并通知 engine；返回前调用 `kernel_block_end(task)`。

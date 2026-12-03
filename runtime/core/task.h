@@ -53,6 +53,8 @@ typedef struct KernelProcess {
     // Set when a process-directed signal arrived at a thread that blocks it: the next thread that
     // delivers signals passes it on to one that does not (kernel_signal_post).
     _Atomic uint32_t forward_signals;
+    // Set while the host stops every thread for a snapshot (kernel_signal_freeze).
+    _Atomic uint32_t freezing;
     // The locks its system calls take (core/kernel_lock.h). Zeroed, they are in
     // KERNEL_LOCKS_HOST mode: the worker locks for itself.
     KernelLocks locks;
@@ -81,6 +83,9 @@ typedef struct KernelTask {
     // Another thread's execve ends this one (kernel_signal_end_others): the dispatcher ends it,
     // without returning to the guest, as soon as it reaches the kernel. Under the process lock.
     int exiting;
+    // Stopped for a snapshot, with its registers in `regs` (kernel_signal_park). Under the
+    // process lock.
+    int parked;
     // The process's locks this thread holds (KERNEL_HELD_* of core/kernel_lock.h), the ones it
     // let go of for the sleep it is in, and how deeply kernel_block_begin calls nest. Only the
     // thread itself reads or writes them.

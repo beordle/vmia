@@ -172,6 +172,14 @@ int guest_fd_add_file(GuestFdTable *table, GuestFileDescription *file, unsigned 
     return install(table, fd, file, flags);
 }
 
+int guest_fd_install_file(GuestFdTable *table, int fd, GuestFileDescription *file, unsigned flags) {
+    if (!in_range(fd)) {
+        guest_file_release(file);
+        return -LINUX_EBADF;
+    }
+    return install(table, fd, file, flags);
+}
+
 void guest_fd_table_copy(const GuestFdTable *table, GuestFdTable *copy) {
     *copy = *table;
     for (int fd = 0; fd < GUEST_FD_LIMIT; ++fd)
