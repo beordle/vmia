@@ -19,7 +19,7 @@
 | `cli/runtime_locate.c` | `init_paths`、`ensure_macos_elfrun`、`run_x64_crossover`、`to_win_path` |
 | `cli/gui.c` | `wayland_thread_fn`、`gui_runner_thread_fn`、`cmd_screenshot`、`on_winch`、`run_wait_pty` |
 
-`ensure_macos_elfrun`（369-441 行）在找不到运行时的时候会调用 `runtime/build.sh` 现场构建。阶段 1 之后 `build.sh` 的参数变了，这里要同步。
+`ensure_macos_elfrun`（369-441 行）在找不到运行时的时候会调用 `runtime/build.sh` 现场构建。阶段 1.3 删除了 `ELFRUN_UNICORN`，确认这里没有传它。
 
 ## 8.3 文档
 

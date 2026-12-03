@@ -72,7 +72,7 @@ chmod +x "$tmp/zigpkg/ziglang/zig"
 | `macos/darwin_guest.c` | `sys/xattr.h` | 需要 macOS SDK |
 | `macos/fixed_native.c`、`macos/jit_alias.c` | `mach/mach_vm.h` | 需要 macOS SDK |
 | `macos/rootfs.c` | `removefile.h` | 需要 macOS SDK |
-| `macos/fixed_elf.c`、`macos/fixed_aot.c` | `unicorn/unicorn.h` | 阶段 1 归档后不再需要 |
+| `macos/fixed_elf.c`、`macos/fixed_aot.c` | `unicorn/unicorn.h` | 阶段 1.3 归档 |
 
 zig 自带的 macOS 头文件不含上面三个 SDK 头文件。**实际做法：**`runtime/tools/macos-sdk-stubs/` 按 macOS SDK 的原型和常量值，只声明运行时用到的几个函数（`fgetxattr`、`fsetxattr`、`mach_vm_copy`、`mach_vm_remap`、`removefile`）。没有设置 `MACOS_SDK` 时检查 B 用 `-isystem` 引入它们，于是 `darwin_guest.c`、`fixed_native.c`、`jit_alias.c`、`rootfs.c` 也进入了编译检查；设置了 `MACOS_SDK` 时改用真正的 SDK。声明桩只用于类型检查，真正的构建始终经 `xcrun clang` 使用 SDK。运行时开始使用这些头文件里的其他声明时，检查 B 会失败，届时在声明桩里补上。只剩 `fixed_elf.c`、`fixed_aot.c`（需要 Unicorn，阶段 1 归档）不在检查范围内。
 
@@ -86,7 +86,7 @@ zig 自带的 macOS 头文件不含上面三个 SDK 头文件。**实际做法�
 
 **实际增加的检查。** 除上面四项外，脚本还有：
 
-- 检查 F：`windows/build.py` 那个静态 profile 版 worker 的链接检查。0.4 补全了它的源文件清单，但它要等阶段 1.4 才归档，在那之前回归套件仍在用它，不能没有检查。生成 `static_profile.h` 需要 objdump 和测试 ELF，检查里用一个只含一条空记录的占位头文件。
+- 检查 F：`windows/build.py` 那个静态 profile 版 worker 的链接检查。0.4 补全了它的源文件清单。它是 Windows x64 的 native 引擎，回归套件在用它，长期保留。生成 `static_profile.h` 需要 objdump 和测试 ELF，检查里用一个只含一条空记录的占位头文件。
 - 检查 E：`tests/core/run.sh`，见 0.8。
 
 已知失败登记在脚本开头的 `known_failures` 里，每条写明原因。某个已知失败的文件开始能编译时，检查会报错，提醒把它从名单里删掉，免得名单过时。
@@ -122,7 +122,7 @@ zig 自带的 macOS 头文件不含上面三个 SDK 头文件。**实际做法�
 
 1. 新增 `runtime/sources.txt`，分段列出：`core`（所有平台共用）、`core-macos`（目前只有 macOS 构建的 `core/` 文件）、`host-darwin`、`host-linux`、`host-win32`、`arch-aarch64`、`arch-x86_64`、`macos-worker`、`macos-launcher`、`macos-cli`、`windows-common`、`windows-x64`、`windows-x64-shadow`、`windows-arm64`。每行一个相对 `runtime/` 的路径；`include DIR` 行给用到这一段的构建加 `-I`。
 2. 三个 shell 脚本经 `runtime/tools/sources.sh` 的 `runtime_sources` 和 `runtime_cflags` 读取对应的段；`windows/build.py` 用同样规则的 Python 实现 `runtime_manifest`。请求了不存在的段时两者都报错退出，拼错段名不会静默漏掉文件。
-3. `windows/build.py` 的 `elfrun.exe` 编译部分（263-275 行）在阶段 1.4 归档。本步骤只做一件事：把它的源文件列表补全到能链接，方法是同样从 `sources.txt` 读取。这样阶段 1.4 之前回归套件在 Windows 上仍能运行。
+3. `windows/build.py` 的 `elfrun.exe` 编译部分（263-275 行）是 Windows x64 native 引擎的构建。本步骤把它的源文件列表补全到能链接，方法是同样从 `sources.txt` 读取。
 
 **为什么 `build.py` 不能直接删。** 它还负责三件套件依赖的事：构建测试用的 ELF（186-221 行）、打包 rootfs 镜像 `*-rootfs.bin`（132-157、235、243、252 行）、生成 `static_profile.h`。`suite.py` 通过 `--windows-dir` 使用这些产物，并且只运行 `elfrun.exe` 或 `elfrun-engine-test.exe`（`suite.py:1206-1212`），从不运行影子引擎的可执行文件。
 

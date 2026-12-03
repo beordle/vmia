@@ -184,14 +184,14 @@ GuestSyscallResult linux_x86_64_syscall(KernelTask *task, const GuestHost *host,
 
 `linux.c` 内部把 `memory` 换成 `&task->process->memory`，其余不变。`GuestHost` 这个参数保留到阶段 3 收尾时删除。
 
-调用点（阶段 1 之后只剩一部分）：
+调用点：
 
 | 架构 | 位置 |
 | --- | --- |
-| aarch64 | `macos/fixed_native.c:1280`、`1330`、`1388`、`1432`、`1468`；`windows/aarch64_worker.c:542` |
-| x86-64 | `windows/worker.c:1494`（另一处 `1634` 在模式 (i) 里，已随阶段 1 归档） |
+| aarch64 | `macos/worker.c:570`（native）；`macos/fixed_native.c:1280`、`1330`、`1388`、`1432`、`1468`（shadow）；`windows/aarch64_worker.c:542` |
+| x86-64 | `windows/worker.c:1494`（shadow）、`1634`（native，模式 (i)） |
 
-同一步里，阶段 1.2 的 `ExecHooks` 改为 `Engine`：去掉全局的 `exec_hooks_set` 和 `exec_hooks`，改为 `process->engine`，五个函数各加上 `KernelTask *`（`block_enter`、`block_leave`）或 `KernelProcess *`（`invalidate`）参数，`host_enter` 和 `host_leave` 如果在阶段 1 之后已经没有调用者就删除。
+同一步里，阶段 1.2 的 `ExecHooks` 改为 `Engine`：去掉全局的 `exec_hooks_set` 和 `exec_hooks`，改为 `process->engine`，各函数加上 `KernelTask *`（`block_enter`、`block_leave`、`thread_signal_pending`）或 `KernelProcess *`（`invalidate`）参数。`main` 和 `fixed_native_run` 里的 `exec_hooks_set` 改为给 `process->engine` 赋值，"后端激活时注册"的规则不变。
 
 `GuestHost.operation` 的签名同步改为 `int64_t (*operation)(KernelTask *task, GuestOperation operation, const uint64_t args[6])`，三个平台的 `operation()` 加上这个参数。平台代码里取"当前线程"的地方逐步改用这个参数。
 

@@ -207,7 +207,7 @@ void kernel_signal_swap_mask(KernelTask *task, uint64_t new_mask, uint64_t *old_
 
 - **两个架构的路由不一致。** aarch64 上 `clone`（220）在 `linux.c:1223` 一律转成 `GUEST_FORK`，各后端必须在进入 `linux_aarch64_syscall` 之前自己拦截带线程标志的 `clone`（`fixed_native.c:1428` → 804；`aarch64_worker.c:521`）。x86-64 上 `clone`（56）在 `linux.c:1312` 转成 `GUEST_CLONE_THREAD`，`fork`、`vfork`（57、58）没有路由。
 - **`exit` 和 `exit_group` 没有区分。** aarch64 上两者都返回 `.exited = 1`（`linux.c:1118`），后端自己看 syscall 号。
-- 阶段 1 之后剩三份线程创建实现：`fixed_native.c:804`、`windows/worker.c:678`（要求标志等于 `0x50f00`）、`aarch64_worker.c:521`（要求 `0x10f00`，不保存 `CHILD_CLEARTID`，忽略 `PARENT_SETTID` 和 `CHILD_SETTID`）。
+- 四份线程创建实现：`macos/worker.c` 的 `clone_thread`（native）、`fixed_native.c:804`、`windows/worker.c:678`（要求标志等于 `0x50f00`）、`aarch64_worker.c:521`（要求 `0x10f00`，不保存 `CHILD_CLEARTID`，忽略 `PARENT_SETTID` 和 `CHILD_SETTID`）。
 - 线程退出时写 `clear_child_tid` 并唤醒 futex：`fixed_native.c:1503-1522`（处理 robust list）、`windows/worker.c:1433`（不处理）、`aarch64_worker.c:545-557`。
 - `set_tid_address`、`set_robust_list`、`get_robust_list` 在后端里拦截（`fixed_native.c:1333`、`1347`、`1351`）。
 

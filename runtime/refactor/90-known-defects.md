@@ -15,7 +15,7 @@
 | 问题 | 位置 | 处理 |
 | --- | --- | --- |
 | Windows ARM64 worker 链接失败，缺符号 `aarch64_shadow_handle_async_signal` | `arch/aarch64/shadow_entry.S:215` 调用，只在 `macos/fixed_native.c:1028` 定义 | 阶段 0.3 |
-| `windows/build.py` 的源文件清单过时，缺 40 多个符号 | `windows/build.py:263-271` | 阶段 0.4 补全，阶段 1.4 归档 |
+| `windows/build.py` 的源文件清单过时，缺 40 多个符号 | `windows/build.py:263-271` | 阶段 0.4 补全 |
 | `core/` 的非 Windows 分支用了 macOS 专有接口，在 Linux 上有 5 处编译错误 | `futex.c:167`、`245`；`waiter.c:22`、`133`；`socket.c:704` | 阶段 0.7（`socket.c` 那一处在阶段 6.1） |
 
 ## 信号
@@ -51,7 +51,7 @@
 | Windows ARM64 在一把全局锁下执行阻塞的标准输入读取，会卡住所有线程 | `aarch64_worker.c:322-334`、`516-560` | 阶段 3b 走 `KernelBlockHooks` 后消除 |
 | Windows x64 的线程退出不处理 robust list | `windows/worker.c:1433` | 阶段 4d 消除 |
 | 影子引擎在 `execve` 和 `fork` 前不检查线程数（待确认是否有别处保证） | `fixed_native.c:1428-1461`、`1480-1501` | 阶段 4f 在 `core/` 统一检查 |
-| 路径 1/3/4 的 `execve` 进入影子引擎时仍持有进程锁，且运行在 64 KiB 的调度栈上，可能死锁（待确认） | `worker.c:1448`、`fixed_native.c:1705` | 阶段 1.3 消除 |
+| 路径 1/3/4 的 `execve` 进入影子引擎时仍持有进程锁，且运行在 64 KiB 的调度栈上，可能死锁（待确认） | `worker.c:1448`、`fixed_native.c:1705` | 阶段 1.4 修正 |
 | Windows 的 `getppid` 固定返回 1；线程号从 Windows 进程号开始递增 | `windows/worker.c:1351`、`1723`；`aarch64_worker.c:379`、`727` | 单独修 |
 | `run --instance` 加 `ELFRUN_FIXED_NATIVE=1` 返回 `EINVAL` | `macos/instance.c:198-200` | 阶段 1.3 消除（该选项删除） |
 
@@ -102,7 +102,7 @@
 | 内容 | 位置 | 处理 |
 | --- | --- | --- |
 | `GUEST_POLL_NOW` 和 Windows 的 `poll_now`：每个平台都设置了 `events->poll`，这条路径不会执行 | `linux.c:835-836`、`windows/worker.c:1051-1092` | 阶段 4a |
-| `run_guest` 里 `outcome == 2` 时调用 `fixed_native_run` 的分支 | `macos/worker.c:1054-1057` | 阶段 1.3 |
+| `run_guest` 里 `outcome == 2` 时调用 `fixed_native_run` 的分支：只有 Unicorn 构建会走到 | `macos/worker.c:1054-1057` | 阶段 1.4 让 native 到 shadow 的 `execve` 改走这里，不再是无用代码 |
 | `windows_events_notify` 是空函数，仍被调用 | `windows/fd_events.c:96-98`；`windows/worker.c:425`、`451` | 单独修 |
 | Windows ARM64 的 `fd_lock` 创建后从未使用；`win_engine.trace` 从未设置 | `aarch64_worker.c:625` | 单独修 |
 | Windows ARM64 编译了 `host_dir.c` 和 `vfs.c` 但没有使用 | `windows/build_aarch64.sh` | 阶段 3c 之后它们会被用上 |
@@ -115,4 +115,4 @@
 - Windows 沙箱模式下启动器用空环境启动 worker（`windows/launcher.c:202-205`），所以 `ELFRUN_MOUNT`、`ELFRUN_TRACE`、`ELFRUN_STATS` 在沙箱里永远不生效（待确认是否有意为之）。
 - `arch/x86_64/shadow_entry.S:92-94` 有一段像草稿的注释（"Wait: … No, gs:[0x28] is state!"），整理成对最终结论的说明。
 - `PERFORMANCE_HANDOFF.md:60` 把 `build_aarch64.sh` 写成了 `build_aarch64.py`。阶段 0.6。
-- native rebase 在代码里不依赖 Unicorn（`worker.c:1196`），但 `README.md:85` 和 `suite.py:1969-1971` 说它依赖。阶段 1 归档后无关。
+- native rebase 在代码里不依赖 Unicorn（`worker.c:1196`），但 `README.md:85` 和 `suite.py:1969-1971` 说它依赖。阶段 1.3 改正 `README.md` 和 `suite.py` 的说法。

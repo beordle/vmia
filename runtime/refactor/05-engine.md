@@ -1,6 +1,6 @@
 # 阶段 5：统一执行引擎和 worker
 
-目的：影子翻译引擎的骨架只写一次；三个 worker 合并成一个；Windows 获得信号投递。
+目的：影子翻译引擎的骨架只写一次；原地执行引擎成为一份独立的 `Engine` 实现；三个 worker 合并成一个，引擎在运行时选择；Windows 获得信号投递。
 
 前置：阶段 4 完成。到这时 worker 里已经没有 Linux 语义，剩下的只有"引擎适配"和"宿主装配"两类代码，本阶段把它们分开。
 
@@ -134,7 +134,7 @@ int worker_main(const WorkerConfig *config) {          // worker/main.c
     KernelProcess *process = kernel_process_create(host, instance);
     kernel_mounts_setup(process, config->mounts, config->mount_count);   // 挂载表
     const GuestAbi *abi = guest_abi_for(config->image);  // 由 ELF 头里的 e_machine 决定
-    const Engine *engine = engine_for(abi->machine);     // 现在只有影子引擎
+    const Engine *engine = engine_select(abi, config->image, NULL);  // native 或 shadow，规则见阶段 1.1
     kernel_process_bind(process, abi, engine);
     return kernel_exec_initial(process, config->argv, config->envp);     // 不返回，直到进程退出
 }
@@ -173,9 +173,29 @@ int worker_main(const WorkerConfig *config) {          // worker/main.c
 - 回归套件里 `signal.*` 的用例在 Windows 上通过；gVisor 的 `sigaction`、`sigaltstack`、`sigreturn`、`kill`（对自身）、`alarm`、`itimer`、`fault` 套件在 Windows 上的失败名单与 macOS 一致。
 - `windows/` 或 `host/win32/` 里没有任何 Linux 信号号和信号帧结构。
 
+### 5.5 原地执行引擎
+
+**前置。** 5.3 完成（只有一个 worker 入口）。可以与 5.4 并行。
+
+**做什么。**
+
+1. **macOS。** 把 `macos/worker.c` 里原地执行的部分（`map_image`、`install_x18`、`map_library`、`enter_guest`、`dispatch_syscall`、`clone_thread`、`capture_signal`、`dispatch_fault`），连同 `guest_code.c`、`guest_jit.c`、`syscall_entry.c`、`entry.S`，整理成 `Engine` 的一份实现：
+   - 与宿主无关的部分（补丁点的来源和应用、syscall 跳板布局、写监视和 JIT 双映射的登记）进 `engine/native/`；
+   - `MAP_JIT`、`pthread_jit_write_protect_np`、信号捕获、进入和返回的汇编进 `host/darwin/`。
+   - `darwin_guest.c` 剩下的 `guest_code_available` 和 `guest_jit_*` 调用改为经 `Engine` 的能力接口（可执行映射、JIT 双映射）。
+2. **Windows x64。** 模式 (i) 的 `find_profile`、陷阱改写、`handle_trap` 按同样的划分进 `engine/native/` 和 `host/win32/`。`ELF_RUNTIME_X86_SHADOW` 删除：一个可执行文件同时链接两个引擎，`engine_select` 在运行时选择——有匹配 profile 时用 native，否则用 shadow。`windows/build.py` 和 `build_x86_64_shadow.sh` 合并成一个构建，回归套件改为运行这一个可执行文件。
+3. 补丁点的来源抽象成一个接口，profile 和运行时扫描是它的两份实现。两个平台的构建期 profile 生成（`macos/rewrite_x18.py`、`windows/build.py` 的 objdump 部分）共用这个格式。
+
+**完成标准。**
+
+- `engine/native/` 不包含任何宿主头文件。
+- macOS 和 Windows x64 各只有一个 worker 可执行文件，引擎在运行时选择。
+- `grep -rn ELF_RUNTIME_X86_SHADOW runtime/` 无结果。
+- 回归套件在两个平台上的失败名单不增加；按 `PERFORMANCE_HANDOFF.md` 复测静态 PIE 在 native 引擎下的耗时，不下降。
+
 ## 本阶段完成后的状态
 
-- 一个引擎骨架，两个翻译器，一个 worker 入口。
+- 两个引擎：原地执行和影子翻译。影子翻译有一个骨架、两个翻译器。一个 worker 入口，引擎在运行时选择。
 - 增加一个宿主不需要写引擎代码；增加一个 guest 架构不需要写宿主代码。
 - 三个宿主和架构的组合（Darwin 上的 aarch64、Win32 上的 aarch64、Win32 上的 x86-64）在功能上的差异只来自宿主原语的能力，例如 Windows 没有 `fork`。
 

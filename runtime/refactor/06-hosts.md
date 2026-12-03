@@ -77,7 +77,7 @@
 4. `tests/elf-runtime/suite.py` 增加 `--backend linux-runtime`。
 5. CI 的 `check` 任务增加：在 Linux 上跑回归套件和 gVisor 测试。x86-64 的 CI 机器跑 x86-64 guest；aarch64 guest 需要 aarch64 的 CI 机器，没有的话只在本地跑。
 
-**不做的事。** 不实现"guest 架构和宿主架构相同时直接原生执行"。它是一种新的 `Engine` 实现（见 ARCHITECTURE.md 的扩展方向表），留给以后。
+**原地执行引擎。** 阶段 5.5 之后 native 引擎的宿主相关部分只剩可执行内存的写入开关、故障捕获和进入返回的汇编。Linux aarch64 宿主上它只需要 `host/linux/` 提供这几项，是 Linux 宿主上最先能跑起来的引擎；x86-64 宿主同理。它不是本步骤的完成条件，但前置探针里 x18 的结论同样适用于它。
 
 **完成标准。**
 
