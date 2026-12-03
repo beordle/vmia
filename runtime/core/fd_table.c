@@ -10,6 +10,7 @@ struct GuestFileDescription {
     GuestFdResource resource;
     void (*on_destroy)(const GuestFileDescription *file);
     unsigned references;
+    GuestFileAsync async;
 };
 
 static inline int in_range(int fd) {
@@ -71,6 +72,8 @@ GuestFileDescription *guest_fd_file(const GuestFdTable *table, int fd) {
 const GuestFdResource *guest_file_resource(const GuestFileDescription *file) {
     return file ? &file->resource : NULL;
 }
+
+GuestFileAsync *guest_file_async(GuestFileDescription *file) { return &file->async; }
 
 const GuestFdResource *guest_fd_get(const GuestFdTable *table, int fd) {
     return guest_file_resource(guest_fd_file(table, fd));
