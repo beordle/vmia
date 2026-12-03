@@ -208,7 +208,7 @@ Windows worker 的根是宿主目录（`--mount /=DIR`）时没有 `/tmp` 的 tm
 
 **共享文件映射。** tmpfs 文件的共享映射（`/dev/shm` 的 `shm_open` 对象）跨宿主恢复成恢复出的文件的视图：Linux 上是 memfd 的映射，Windows 上是 section 的视图（`linux-to-windows-shm`、`windows-to-linux-shm`，同一个 guest 程序 `tests/linux/snapshot.c shm` 在 Linux 上是 `tests/linux/run.sh` 的 `*-snapshot-shm`）。宿主文件的共享映射两个 worker 都在拍摄时拒绝（core 的 `put_memory`："only shared mappings of tmpfs files are saved"），Windows 上这样的映射是文件 section 的视图，同样拒绝，guest 照常运行（`windows-shared-file`，Linux 上是 `tests/linux/run.sh` 的 `snapshot-shared-file`）。
 
-**翻译。** 引擎的翻译不在快照里。恢复的线程从记录的 RIP 起按影子方式翻译（两个 worker 都是）：AOT 以镜像为单位翻译和查缓存（`x86_shadow_translate_image`），而恢复的进程只有内存，没有镜像的装入信息，所以不查缓存，懒翻译；恢复后 `execve` 的新程序照常 AOT。
+**翻译。** 引擎的翻译不在快照里，也从来不在（快照的节里没有引擎或镜像的数据）。恢复的线程从记录的 RIP 起按需翻译，与新启动的进程相同（两个 worker 都是）。AOT 退役（05-engine.md"AOT 退役"）没有改动快照格式，旧快照照样恢复。
 
 **时钟。** 见"时钟"一节：偏移按新宿主的单调时钟重算，跨宿主照样单调。
 
@@ -344,7 +344,6 @@ aarch64 guest 用同一种流（`GuestAbi.context_encode` 的 aarch64 记录：x
 | loopback 上的连接和监听 | 都变成 CLOSED；监听的端口要 guest 自己重新绑定 |
 | `core/pipe.c` 的管道 | 种类已预留，尚未实现 |
 | 其他线程状态 | 间隔定时器（`setitimer`、POSIX 定时器）不保存（robust list 的头在进程表里，随表保存和恢复）；rlimit（fd 上限除外）取新 worker 的；凭据在进程表里，随表恢复 |
-| AOT | 恢复后镜像按影子方式在首次跳入时翻译，不重新做 AOT |
 | aarch64 的共享翻译层 | 两个 aarch64 worker 的引擎核心各有一份，与 x86 的对照和共享计划见 16-shared-translation-layer.md |
 | 其他 worker | Linux x86-64 和 Windows x64 影子 worker 互相迁移；Windows ARM64 worker 能拍和恢复（见“aarch64”，未在真机验证），固定地址程序除外；macOS worker 只有安全点和停驻，没有控制通道和 `--restore`，guest 内存要先改到 `core/mm.h` 的 `MmSpace` 上（`macos/fixed_native.c`、`macos/worker.c`）才能与 Windows ARM64 互相迁移；静态配置的 x64 worker（非影子引擎）不能拍也不能恢复：它的线程在 guest 代码里时停不下来，也不能从任意指令开始 |
 | Windows：固定地址程序 | `ET_EXEC` 的映射在 arena 之外，恢复被拒绝；用 PIE |

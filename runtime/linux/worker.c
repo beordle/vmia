@@ -7,12 +7,12 @@
 // ELFRUN_CONTROL names a FIFO on which the worker takes commands, such as "snapshot FILE"; a
 // snapshot continues in another worker with --restore (see "Snapshots" below).
 //
-// ELFRUN_ENGINE=aot|aot-wait|shadow chooses the engine's mode (aot by default); ELFRUN_INSN_POLICY sets
-// what the engine does with host-revealing instructions (x86_insn_policy_parse), for
-// example ELFRUN_INSN_POLICY=cpuid=emulate,rdtsc=emulate,rdrand=forbid; ELFRUN_CPU names the
-// CPU baseline the guest is shown, for example ELFRUN_CPU=x86-64-v2. The engine reads all three
-// (x86_shadow_configure; configure_engine) as the Windows x64 worker reads --engine,
-// --insn-policy and --cpu.
+// ELFRUN_INSN_POLICY sets what the engine does with host-revealing instructions
+// (x86_insn_policy_parse), for example ELFRUN_INSN_POLICY=cpuid=emulate,rdtsc=emulate,rdrand=forbid;
+// ELFRUN_CPU names the CPU baseline the guest is shown, for example ELFRUN_CPU=x86-64-v2. The
+// engine reads both (x86_shadow_configure; configure_engine) as the Windows x64 worker reads
+// --insn-policy and --cpu. ELFRUN_ENGINE may only name the one engine, shadow; aot and aot-wait,
+// the retired AOT engine's, run it too, with a warning.
 //
 // ELFRUN_EGRESS is where the guest's network traffic goes (core/net/egress.h): direct (the
 // default), deny, or socks5://[USER[:PASSWORD]@]HOST:PORT. The guest's loopback is the instance's
@@ -170,8 +170,8 @@ enum {
 // The guest's window is [GUEST_BASE, MM_ARENA_END): core/mm.h's arena, where the guest's memory
 // goes unless it names an address, and below it room for fixed-address programs and MAP_FIXED.
 // The layout is core's, the same on every run and every host: the stack, the program and every
-// mapping land at the same addresses, so translated images stay valid in the cache, a run can be
-// reproduced, and a snapshot can be restored on another host. The worker itself lies above the
+// mapping land at the same addresses, so a run can be reproduced, and a snapshot can be restored
+// on another host. The worker itself lies above the
 // window: Linux loads a PIE at two thirds of the 47-bit space (0x555555554000 and up, wherever
 // ASLR puts it) with its brk heap right after it, and its libraries, thread stacks and other
 // mappings higher still, top-down from below the stack.
@@ -321,9 +321,8 @@ static void keep_shared_memory(void) {
 static int64_t map_file(GuestFdTable *table, const uint64_t args[6]) {
     const GuestFdResource *file = guest_fd_get(table, (int)(uint32_t)args[4]);
     if (!file) return -LINUX_EBADF;
-    // The host file holds the pages (a FUSE passthrough open's is its backing file); the guest's
-    // open file is what the engine looks at for an ELF image.
-    MmSource source = {.host_file = host_file_fd(guest_resource_host_file(file)), .file = file};
+    // The host file holds the pages (a FUSE passthrough open's is its backing file).
+    MmSource source = {.host_file = host_file_fd(guest_resource_host_file(file))};
     // A file whose bytes are a memory object (a tmpfs file) maps the object: a memfd.
     if (source.host_file < 0 && file->ops && file->ops->memory_object) {
         int64_t handle;
@@ -1085,16 +1084,10 @@ static int64_t start_thread(WorkerThread *child) {
     return start.tid;
 }
 
-// The process ends: the engine finishes what it does for later runs first (LinuxEngine.finish).
-static void finish_engine(void) {
-    if (worker.engine->finish) worker.engine->finish();
-}
-
 // The process ends: what it holds of the instance's tmpfs goes first (a host exit closes no guest
-// file), then the engine finishes.
+// file).
 static _Noreturn void exit_process(int status) {
     kernel_vfs_exit(&worker.vfs);
-    finish_engine();
     _exit(status);
 }
 
@@ -1271,6 +1264,7 @@ static int64_t exec_program(KernelTask *task, const uint64_t args[6]) {
     }
 
     kernel_process_exec(task, &prepared.program.exec);
+    worker.engine->exec();
     linux_memory_reset(&worker.space);
     guest_fd_close_on_exec(&worker.files);
     kernel_signal_on_exec(task);
@@ -1623,15 +1617,19 @@ static uint64_t lowest_mapping(void) {
 
 static void show_cpu(void);
 
-// The engine's settings (x86_shadow_configure): its mode from ELFRUN_ENGINE, its instruction
-// policy from ELFRUN_INSN_POLICY, and the CPU the guest is shown (abi/cpu_model.h) from ELFRUN_CPU,
+// The engine's settings (x86_shadow_configure): its instruction policy from ELFRUN_INSN_POLICY,
+// and the CPU the guest is shown (abi/cpu_model.h) from ELFRUN_CPU,
 // the host's when it is unset. CPUID, XGETBV, the auxiliary vector and /proc/cpuinfo all show
 // the CPU, and a named baseline is the guest's instruction set: the engine raises SIGILL for what
 // it lacks, and emulates what of it the host lacks where it can (arch/x86_64/insn_isa.h). A
 // restored process is shown the CPU its snapshot recorded instead (restore_snapshot).
 static void configure_engine(LinuxEngineConfig *config, int restore) {
-    const char *message = x86_shadow_configure(getenv("ELFRUN_ENGINE"), getenv("ELFRUN_INSN_POLICY"),
-                                               restore ? NULL : getenv("ELFRUN_CPU"), &config->mode,
+    const char *engine = getenv("ELFRUN_ENGINE");
+    if (engine && (!strcmp(engine, "aot") || !strcmp(engine, "aot-wait")))
+        fprintf(stderr, "elfrun-linux: ELFRUN_ENGINE=%s: the AOT engine is retired; the shadow engine runs\n", engine);
+    else if (engine && *engine && strcmp(engine, "shadow"))
+        fail("ELFRUN_ENGINE must be shadow");
+    const char *message = x86_shadow_configure(getenv("ELFRUN_INSN_POLICY"), restore ? NULL : getenv("ELFRUN_CPU"),
                                                &config->insn_policy, &worker.cpu);
     if (message) fail(message);
     show_cpu();

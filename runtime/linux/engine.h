@@ -2,19 +2,10 @@
 #define ELF_RUNTIME_LINUX_ENGINE_H
 
 // The execution engine of the Linux x86-64 worker, and the per-thread block it uses: the x86-64
-// translation engine (engine/shadow/x86_64.h, linux/shadow.c) in either of its modes
-// (LinuxEngineConfig.mode, which the worker reads from ELFRUN_ENGINE with x86_shadow_configure):
-//
-//   shadow  guest code is translated block by block and runs from a code bank; system calls
-//           and the FS base are the translator's
-//   aot     the same, with each image's code (the program's, its libraries') read back from the
-//           translation cache (engine/shadow/x86_64_image.c) when it is mapped, or translated whole
-//           on a host thread of the engine's while the guest goes on as with the shadow engine, and
-//           installed when done; later code, such as a JIT's, is translated as the shadow engine
-//           does. aot-wait has the guest wait for each image's translation instead.
-//
-// Both keep guest code and data at the guest's own addresses and enforce an instruction policy
-// (arch/x86_64/insn_policy.h); the kernel layer behind the LinuxSyscallHandler is the same for both.
+// shadow engine (engine/shadow/x86_64.h, linux/shadow.c). Guest code is translated block by block
+// when the guest first reaches it and runs from a code bank; system calls and the FS base are the
+// translator's. Guest code and data stay at the guest's own addresses, and the engine enforces an
+// instruction policy (arch/x86_64/insn_policy.h).
 //
 // Safe points: another thread kicks a guest thread (LinuxEngine.kick) to have it out of guest code
 // soon, where the worker delivers its signals or ends it (LinuxEngineConfig.safe_point). The kick
@@ -86,7 +77,6 @@ typedef struct {
     // Guest memory lies in [space->low, space->high); host memory lies above it.
     LinuxAddressSpace *space;
     X86InsnPolicy insn_policy;
-    X86ShadowMode mode;
     LinuxSafePoint safe_point;
     // The worker's handler for the host signals the engine keeps for faults (SIGSEGV, SIGBUS,
     // SIGILL, SIGFPE, SIGTRAP) when a process sent one rather than a fault raised it.
@@ -96,11 +86,6 @@ typedef struct {
 // A program loaded into guest memory, ready to start (worker.c, and execve).
 typedef struct {
     uint64_t entry, sp;
-    // The images loaded before it starts (the program, its interpreter and the vDSO), for engines
-    // that translate ahead of time; the libraries the program maps later reach them through
-    // ExecHooks.image_mapped.
-    const GuestCodeImage *images;
-    size_t image_count;
 } LinuxProgram;
 
 // Each guest thread runs on a host thread. Engine code and the kernel layer run on a dispatch
@@ -113,6 +98,10 @@ typedef struct {
     // Makes the calling host thread run `thread`, with its engine code on the 16-byte aligned
     // stack ending at `dispatch_top`. Returns 0 or a negative Linux errno.
     int (*attach)(LinuxGuestThread *thread, void *dispatch_top);
+    // At execve, once the calling thread is the process's only one and before the old program's
+    // memory goes: drops everything the engine made of the old program, at once rather than as
+    // its memory goes.
+    void (*exec)(void);
     // Starts `program` on `thread`, in the state Linux starts a process. Also execve's: the
     // thread's earlier state is dropped. Does not return.
     void (*enter)(LinuxGuestThread *thread, const LinuxProgram *program);
@@ -134,10 +123,6 @@ typedef struct {
     // In the handler of LINUX_KICK_SIGNAL on the kicked thread, with the handler's ucontext_t:
     // sends the thread on toward its safe point from where the signal interrupted it.
     void (*interrupted)(LinuxGuestThread *thread, void *context);
-    // The process is about to end (its last thread, or exit_group), with no lock held: what the
-    // engine still does for later runs (images it translates for the cache) is finished, here or
-    // in a process apart.
-    void (*finish)(void);
 } LinuxEngine;
 
 extern const LinuxEngine linux_shadow_engine;

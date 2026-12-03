@@ -21,7 +21,6 @@
 // everything here is shared.
 
 #include "cpu_model.h"
-#include "../core/sha256.h"
 
 #include <stdint.h>
 
@@ -80,9 +79,5 @@ const char *guest_isa_choose(const GuestIsaTranslator *translator, GuestCpuBasel
 const char *guest_isa_restore(const GuestCpuModel *recorded, int recorded_enforced, const GuestCpuModel *host,
                               const GuestIsaTranslator *translator, GuestIsaPolicy *policy,
                               GuestCpuShortfall *shortfall);
-
-// Adds what a translation depends on of the policy to a cache key: a translation made under one
-// policy is not reused under another (engine/shadow/x86_64_image.c).
-void guest_isa_policy_hash(const GuestIsaPolicy *policy, Sha256 *hash);
 
 #endif

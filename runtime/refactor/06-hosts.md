@@ -81,7 +81,7 @@
 
 | 部分 | 文件 | 做法 |
 | --- | --- | --- |
-| 执行 | `linux/shadow.c`，`engine/shadow/` | 影子引擎和它的 AOT 模式（05-engine.md）。翻译器在 `syscall` 处结束块，经跳板交给 `linux_x86_64_syscall`。早先的原地引擎（Syscall User Dispatch + FSGSBASE）已退役，理由和测量见 05-engine.md |
+| 执行 | `linux/shadow.c`，`engine/shadow/` | 影子引擎（05-engine.md；AOT 模式已退役）。翻译器在 `syscall` 处结束块，经跳板交给 `linux_x86_64_syscall`。早先的原地引擎（Syscall User Dispatch + FSGSBASE）已退役，理由和测量见 05-engine.md |
 | 线程指针 | 同上 | FS 基址留给宿主，guest 的 FS 基址在 `X86ThreadState` 里，翻译后的代码从那里读。GS 基址指向线程块 `LinuxGuestThread`，形状同 Windows TEB |
 | 地址空间 | `linux/memory.c`，`core/mm.c` 的 `mm_record_*`、`mm_find_free` | guest 地址就是宿主地址。宿主先改映射，再把结果记进 `GuestMemory`；区域记账是宿主无关的，有单元测试（`tests/core/test_mm.c`），以后 Windows 的 `memory.c` 也可以改用它。布局同 Linux：栈在顶端，PIE 主程序在 2/3 处，`brk` 在它上方增长，其他映射自顶向下 |
 | 进程 | `linux/worker.c` | `GuestHost` 的实现。标准流和管道是宿主描述符，阻塞调用（读写、futex、睡眠）把 guest 的指针直接交给宿主内核：地址相同，坏指针由宿主内核报 `EFAULT`，与 Linux 一致 |

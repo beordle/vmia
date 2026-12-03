@@ -1,7 +1,7 @@
 #!/bin/sh
-# Builds the Windows x64 worker, which runs x86-64 Linux programs with the shadow engine or its
-# ahead-of-time mode (engine/shadow/x86_64.h); with --engine-test also the build that runs without
-# the AppContainer (Wine has none) and answers the tests' test-only operation.
+# Builds the Windows x64 worker, which runs x86-64 Linux programs with the shadow engine
+# (engine/shadow/x86_64.h); with --engine-test also the build that runs without the AppContainer
+# (Wine has none) and answers the tests' test-only operation.
 #
 #   sh runtime/windows/build_x86_64.sh BUILD_DIR [--zig ZIG] [--engine-test]
 set -eu

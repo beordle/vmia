@@ -8,10 +8,17 @@
 #include "block_harness.h"
 
 #include <pthread.h>
+#include <stddef.h>
 #include <stdatomic.h>
 #include <time.h>
 
-static uintptr_t table[X86_TABLE_SIZE];
+// The lookup table as the engine lays it out (shadow_abi.h): the empty header at its address, the
+// entries after it, each a header's distance from the table, 0 when empty.
+static struct {
+    uint64_t empty[2];
+    uintptr_t entries[X86_TABLE_SIZE];
+} table = {.empty = {X86_TABLE_EMPTY_KEY, 0}};
+_Static_assert(offsetof(__typeof__(table), entries) == X86_TABLE_ENTRIES, "the table's entries");
 
 enum {
     TABLE_SLOT = 0x100,  // holds the table's address
@@ -40,7 +47,8 @@ static uintptr_t make_block(size_t offset, uint64_t rip, uint64_t tag) {
 
 // What publish_table_slot stores.
 static void publish(uint64_t rip, uintptr_t entry) {
-    __atomic_store_n(&table[x86_table_index(rip)], entry - X86_BLOCK_HEADER_BYTES, __ATOMIC_RELEASE);
+    __atomic_store_n(&table.entries[x86_table_index(rip)], entry - X86_BLOCK_HEADER_BYTES - (uintptr_t)&table,
+                     __ATOMIC_RELEASE);
 }
 
 static uint64_t rip_a, rip_b;
@@ -64,8 +72,7 @@ static double now(void) {
 
 int main(void) {
     if (harness_init(NULL)) return 1;
-    for (size_t i = 0; i < X86_TABLE_SIZE; ++i) table[i] = (uintptr_t)code + EMPTY_HEADER;
-    uintptr_t table_address = (uintptr_t)table;
+    uintptr_t table_address = (uintptr_t)&table;
     memcpy(code + TABLE_SLOT, &table_address, 8);
     uint64_t empty_key = X86_TABLE_EMPTY_KEY;
     memcpy(code + EMPTY_HEADER, &empty_key, 8);
