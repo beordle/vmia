@@ -1,6 +1,3 @@
 # Checks of tests/linux/smoke.c that fail with the Windows x64 shadow worker under wine
 # (runtime/tools/wine_smoke.sh). One check name per line; "#" starts a comment. Take a check off
 # the list in the commit that makes it pass: wine_smoke.sh names the listed checks that pass.
-# execve fails (EBUSY) in a process with several threads.
-execve-threads
-execve-threads-from-thread

@@ -8,8 +8,9 @@
 # the guest without an AppContainer, since wine has none. The run fails when a check fails that
 # is not in tests/windows/smoke_expected_failures.txt, or when the guest does not finish, and it
 # names the listed checks that pass now so that they can be taken off the list. It then runs the
-# smoke test's overlay checks with the root an overlay over a rootfs pack (--rootfs-writable),
-# when python3 is there to pack it.
+# smoke test's instruction set checks (smoke isa) on an x86-64-v2 guest CPU, as tests/linux/run.sh
+# does with the Linux worker, and its overlay checks with the root an overlay over a rootfs pack
+# (--rootfs-writable), when python3 is there to pack it.
 #
 # Environment:
 #   ZIG         zig executable (default: zig on PATH)
@@ -96,6 +97,22 @@ done
 for name in $(comm -23 "$out/expected" "$out/failed" | comm -23 - "$out/passed"); do
     printf 'wine smoke: %s is a known failure but did not run\n' "$name"
 done
+# The instruction set (arch/x86_64/insn_isa.h): what x86-64-v2 lacks raises SIGILL at the
+# instruction, with the registers before it, whose handler leaves by siglongjmp or returns past it
+# with the red zone below RSP kept.
+isa_command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='$prefix' WINEDEBUG=-all"
+isa_command="$isa_command '$wine' '$worker' run --cpu=x86-64-v2 '$guest' isa"
+status=0
+(cd "$out" && timeout "${TIMEOUT:-300}" sh -c "$isa_command") >"$out/isa.raw" 2>&1 </dev/null || status=$?
+tr -d '\r' <"$out/isa.raw" >"$out/isa.out"
+for line in 'isa avx2 sigill' 'isa bmi2 sigill' 'isa movbe sigill' 'isa avx512 sigill' 'isa avx512-fp16 sigill' \
+        'isa lzcnt 7' 'isa skip red zone 16'; do
+    grep -qx "$line" "$out/isa.out" && continue
+    printf 'wine smoke: smoke isa on x86-64-v2 did not print "%s" (status %s):\n' "$line" "$status"
+    sed 's/^/    /' "$out/isa.out"
+    problems=1
+done
+
 # The root as an overlay of a tmpfs on a pack of the lower layer "smoke overlay" expects, which
 # runtime/windows/build.py packs. The checks run in one process: a fork child would start from an
 # empty tmpfs. The pack's files belong to root, as the guest is here (ELFRUN_FAKEROOT).

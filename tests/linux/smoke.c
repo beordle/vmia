@@ -7,10 +7,12 @@
 //   smoke exit N     exit with status N
 //   smoke fault      dereference a null pointer
 //   smoke isa        run one instruction of each of AVX2, BMI2, MOVBE, AVX-512 and AVX512-FP16,
-//                    and LZCNT, and print what came of each, for tests/linux/run.sh to compare
+//                    and LZCNT, and print what came of each, for tests/linux/run.sh to compare;
+//                    then AVX2 again under a SIGILL handler that returns past it (isa skip)
 //   smoke insn       run the instructions an instruction policy covers (CPUID, RDTSC, RDTSCP,
 //                    RDRAND) and print what they return, for tests/linux/run.sh to compare
-//   smoke child X    print "child X" and exit with status 3: what the process checks execute
+//   smoke child X    print "child X" and exit with status 3 when the thread is the process's first
+//                    (4 when not): what the process checks execute
 //   smoke overlay    run the checks of a root file system that is an overlay (core/fs/overlayfs.h)
 //                    over the lower layer "smoke overlay-lower" makes; they change the overlay
 //   smoke overlay-lower DIR
@@ -1051,7 +1053,8 @@ static void *exec_child(void *argument) {
 }
 
 // In a child process: threads that compute, wait in a read and sleep, then execve from the main
-// thread or from another thread. The new program prints "child threads" and exits with 3.
+// thread or from another thread. The new program prints "child threads" and exits with 3 when
+// its thread is the process's first (run_child).
 static _Noreturn void exec_with_threads(int from_thread) {
     pthread_t thread;
     pthread_create(&thread, NULL, spin_forever, NULL);
@@ -1121,6 +1124,80 @@ static void divide_by_zero(void) {
 }
 static void illegal(void) { __asm__ volatile("ud2"); }
 
+// The red zone: the 128 bytes below RSP that code may keep data in without moving RSP, which a
+// signal frame must leave alone (Linux puts the frame below them). redzone_probe(kind) fills the
+// red zone with a pattern, raises a signal whose handler returns (kind 0: INT3, SIGTRAP; 1: UD2,
+// SIGILL; 2: an AVX2 instruction, SIGILL where the guest's CPU lacks AVX2), and returns how many
+// of its 16 words are still the pattern. A SIGILL handler resumes at redzone_resume.
+int redzone_probe(int kind);
+extern const char redzone_ud2[], redzone_avx2[], redzone_resume[];
+__asm__(".text\n"
+        ".globl redzone_probe\n"
+        ".type redzone_probe, @function\n"
+        "redzone_probe:\n"
+        "    movabs $0x5a5a5a5a00000000, %rdx\n"
+        "    mov $1, %ecx\n"
+        "1:  lea (%rdx,%rcx), %rax\n"
+        "    mov %rcx, %r8\n"
+        "    neg %r8\n"
+        "    mov %rax, (%rsp,%r8,8)\n"
+        "    inc %ecx\n"
+        "    cmp $16, %ecx\n"
+        "    jbe 1b\n"
+        "    cmp $1, %edi\n"
+        "    je redzone_ud2\n"
+        "    ja redzone_avx2\n"
+        "    int3\n"
+        "    jmp redzone_resume\n"
+        ".globl redzone_ud2\n"
+        "redzone_ud2:\n"
+        "    ud2\n"
+        ".globl redzone_avx2\n"
+        "redzone_avx2:\n"
+        "    vpaddd %ymm1, %ymm0, %ymm0\n"
+        ".globl redzone_resume\n"
+        "redzone_resume:\n"
+        "    xor %eax, %eax\n"
+        "    mov $1, %ecx\n"
+        "2:  lea (%rdx,%rcx), %r9\n"
+        "    mov %rcx, %r8\n"
+        "    neg %r8\n"
+        "    cmp %r9, (%rsp,%r8,8)\n"
+        "    jne 3f\n"
+        "    inc %eax\n"
+        "3:  inc %ecx\n"
+        "    cmp $16, %ecx\n"
+        "    jbe 2b\n"
+        "    ret\n"
+        ".size redzone_probe, . - redzone_probe\n");
+
+// What the red zone handler saw: the signal, si_code, si_addr and the interrupted RIP.
+static volatile uintptr_t redzone_address, redzone_rip;
+
+static void on_redzone_signal(int signal, siginfo_t *info, void *context) {
+    ucontext_t *uc = context;
+    fault_signal = signal;
+    fault_code = info->si_code;
+    redzone_address = (uintptr_t)info->si_addr;
+    redzone_rip = (uintptr_t)uc->uc_mcontext.gregs[REG_RIP];
+    if (signal == SIGILL) uc->uc_mcontext.gregs[REG_RIP] = (greg_t)(uintptr_t)redzone_resume;
+}
+
+// redzone_probe(kind) with its signal handled: the words of the red zone kept, or -1 when the
+// signal was not the one expected at `at` (SIGILL) or did not come.
+static int redzone_kept(int kind, int signal, const char *at) {
+    catch_with(signal, on_redzone_signal, 0);
+    fault_signal = fault_code = 0;
+    redzone_address = redzone_rip = 0;
+    int kept = redzone_probe(kind);
+    signal_reset(signal);
+    if (fault_signal != signal) return -1;
+    if (signal == SIGILL && (fault_code != ILL_ILLOPN || redzone_address != (uintptr_t)at ||
+                             redzone_rip != (uintptr_t)at))
+        return -1;
+    return kept;
+}
+
 static void check_faults(void) {
     report("fault-sigsegv", escaped_from(SIGSEGV, segv) && fault_code == SEGV_MAPERR && fault_address == 16,
            "the SIGSEGV handler did not run with the fault's address");
@@ -1133,6 +1210,12 @@ static void check_faults(void) {
     __asm__ volatile("int3");
     report("fault-sigtrap", caught == 1 && fault_signal == SIGTRAP, "SIGTRAP handler");
     signal_reset(SIGTRAP);
+
+    // Handlers that return, the instruction skipped for SIGILL: the red zone is as it was.
+    report("fault-redzone-sigtrap", redzone_kept(0, SIGTRAP, NULL) == 16,
+           "the SIGTRAP frame overwrote the red zone below RSP");
+    report("fault-redzone-sigill", redzone_kept(1, SIGILL, redzone_ud2) == 16,
+           "the SIGILL frame overwrote the red zone, or SIGILL was not at the instruction");
 
     // The same signals sent by a process reach their handlers as sent signals.
     catch_with(SIGSEGV, on_fault_record, 0);
@@ -1209,17 +1292,39 @@ static int run_isa_instructions(void) {
     unsigned long count = 0;
     __asm__ volatile("lzcnt %1, %0" : "=r"(count) : "r"(0x00f0ul) : "cc");
     printf("isa lzcnt %lu\n", count); // 56 where LZCNT is, 7 (BSR) where it is not
+    // A SIGILL handler that returns past the instruction: the program goes on there, and the red
+    // zone below RSP is as it was.
+    int kept = redzone_kept(2, SIGILL, redzone_avx2);
+    if (!fault_signal) printf("isa skip ran\n");
+    else if (kept < 0)
+        printf("isa skip signal %d code %d address %#lx rip %#lx, expected %#lx\n", (int)fault_signal,
+               (int)fault_code, (unsigned long)redzone_address, (unsigned long)redzone_rip,
+               (unsigned long)(uintptr_t)redzone_avx2);
+    else printf("isa skip red zone %d\n", kept);
     return 0;
+}
+
+// The program a check executes: it prints "child WHAT" and exits with 3 when its thread is the
+// process's first, whose tid is the pid and which a signal sent to that tid reaches (execve from a
+// thread makes it so), or with 4 when not.
+static int run_child(const char *what) {
+    printf("child %s\n", what);
+    pid_t pid = getpid();
+    long tid = syscall(SYS_gettid);
+    sigset_t usr1;
+    sigemptyset(&usr1);
+    sigaddset(&usr1, SIGUSR1);
+    sigprocmask(SIG_BLOCK, &usr1, NULL);
+    struct timespec now = {0};
+    int taken = syscall(SYS_tgkill, pid, tid, SIGUSR1) == 0 ? sigtimedwait(&usr1, NULL, &now) : -1;
+    return tid == pid && taken == SIGUSR1 ? 3 : 4;
 }
 
 int main(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[1], "exit")) return atoi(argv[2]);
     if (argc == 2 && !strcmp(argv[1], "isa")) return run_isa_instructions();
     if (argc == 2 && !strcmp(argv[1], "insn")) return run_policed_instructions();
-    if (argc == 3 && !strcmp(argv[1], "child")) {
-        printf("child %s\n", argv[2]);
-        return 3;
-    }
+    if (argc == 3 && !strcmp(argv[1], "child")) return run_child(argv[2]);
     if (argc == 3 && !strcmp(argv[1], "overlay-lower")) return make_overlay_lower(argv[2]);
     if (argc == 2 && !strcmp(argv[1], "overlay")) {
         check_overlay();
