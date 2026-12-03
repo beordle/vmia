@@ -30,9 +30,9 @@
 // image's translation before it goes on, as it first did.
 //
 // Each image's bank is saved through the host's cache under a key that covers everything the
-// translation depends on: the translator and format versions, the instruction policy (with the
-// instruction set the guest is held to: a baseline's translations differ from the host's), the
-// entry points, and the size, permissions and contents of the image's read-only executable
+// translation depends on: the translator and format versions and the translator's build identity
+// (X86_TRANSLATOR_BUILD), the instruction policy (with the instruction set the guest is held to:
+// a baseline's translations differ from the host's), the entry points, and the size, permissions and contents of the image's read-only executable
 // regions, all relative to the image's start: not where the image is. The translation is position
 // independent (X86TranslateRequest.relocations): calls push their return address from a literal,
 // and each place in the code that holds a guest address, an address in the bank or the distance
@@ -68,12 +68,21 @@
 
 enum { IMAGE_FORMAT = 5 };
 
+// The translator's build identity: a hash of the engine's and the translator's sources, which the
+// build defines from runtime/sources.txt ("identity" in [shadow-x86_64], tools/sources.sh). An
+// entry another build wrote is a miss even when nobody bumped X86_TRANSLATOR_VERSION or
+// IMAGE_FORMAT for a change to the code it emits or to the bank's layout.
+#ifndef X86_TRANSLATOR_BUILD
+#error "X86_TRANSLATOR_BUILD is defined by the build (runtime_cflags in tools/sources.sh)"
+#endif
+
 static const char image_magic[8] = {'E', 'L', 'F', 'R', 'X', '8', '6', 'I'};
 
 typedef struct {
     char magic[8];
     uint32_t format;
     uint32_t translator;
+    uint64_t translator_build; // X86_TRANSLATOR_BUILD
     unsigned char key[SHA256_DIGEST_BYTES];
     // Where the image and the bank were when the code was translated: the relocations' base.
     uint64_t guest_start;
@@ -188,6 +197,7 @@ static void image_key(const GuestCodeImage *image, const CodeCopy *copy, unsigne
     sha256_update(&hash, image_magic, sizeof(image_magic));
     hash_u64(&hash, IMAGE_FORMAT);
     hash_u64(&hash, X86_TRANSLATOR_VERSION);
+    hash_u64(&hash, X86_TRANSLATOR_BUILD);
     sha256_update(&hash, host->policy.actions, sizeof(host->policy.actions));
     hash_u64(&hash, host->policy.cpuid_count);
     for (size_t i = 0; i < host->policy.cpuid_count; ++i) {
@@ -437,6 +447,7 @@ static unsigned char *serialize(const unsigned char key[SHA256_DIGEST_BYTES], co
     ImageHeader header = {
         .format = IMAGE_FORMAT,
         .translator = X86_TRANSLATOR_VERSION,
+        .translator_build = X86_TRANSLATOR_BUILD,
         .guest_start = build->start,
         .bank_address = (uintptr_t)build->bank,
         .far_rip_relative = (uint64_t)build->far_rip_relative,
@@ -475,7 +486,8 @@ static int validate(const GuestCodeImage *image, const CodeCopy *copy, const uns
     if (size < sizeof(header)) return -1;
     memcpy(&header, data, sizeof(header));
     if (memcmp(header.magic, image_magic, sizeof(image_magic)) || header.format != IMAGE_FORMAT ||
-        header.translator != X86_TRANSLATOR_VERSION || memcmp(header.key, key, SHA256_DIGEST_BYTES))
+        header.translator != X86_TRANSLATOR_VERSION || header.translator_build != X86_TRANSLATOR_BUILD ||
+        memcmp(header.key, key, SHA256_DIGEST_BYTES))
         return -1;
     if (header.code_bytes < X86_BANK_HEADER_BYTES || header.code_bytes > X86_BANK_BYTES - X86_BANK_CELL_GAP ||
         header.cell_bytes % 8 || header.cell_bytes > X86_BANK_BYTES - X86_BANK_CELL_GAP - header.code_bytes ||

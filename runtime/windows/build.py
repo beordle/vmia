@@ -30,6 +30,8 @@ def runtime_manifest(runtime, *sections):
             words = line.split()
             if words[0] == 'include':
                 includes.append(runtime / words[1])
+            elif words[0] == 'identity':
+                pass  # the shadow engine's (tools/sources.sh); no section here uses it
             else:
                 files.append(runtime / words[0])
     if missing:
