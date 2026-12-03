@@ -1603,10 +1603,25 @@ static const char *read_snapshot(HANDLE file, const char *remap, char *message, 
     // The stack outlives the program, which an execve replaces (windows_image_exec_build).
     const GuestRegion *stack = &worker.image.memory.stack;
     windows_allocations_keep(&worker.image.allocations, stack->start.value, stack->size);
-    // The program, as execve and a fork child take it.
+    // The program, as a fork child takes it: its path, its open file and its arguments, which the
+    // restore gave /proc/self.
+    const KernelProcFs *proc = &worker.mounts.vfs.proc;
     KernelExec *exec = &worker.program.exec;
-    snprintf(exec->path, sizeof(exec->path), "%s", worker.mounts.vfs.proc.exe_path);
-    snprintf(exec->program, sizeof(exec->program), "%s", worker.mounts.vfs.proc.exe_path);
+    snprintf(exec->path, sizeof(exec->path), "%s", proc->exe_path);
+    snprintf(exec->program, sizeof(exec->program), "%s", proc->exe_path);
+    if (proc->exe_file) exec->file = guest_file_retain(proc->exe_file);
+    size_t argc = 0, length;
+    for (size_t at = 0; at < proc->cmdline_len; at += length + 1, ++argc)
+        length = strnlen(proc->cmdline + at, proc->cmdline_len - at);
+    if (!(exec->argv = calloc(argc + 1, sizeof(*exec->argv)))) return "cannot allocate the arguments";
+    for (size_t at = 0; exec->argc < argc; at += length + 1) {
+        length = strnlen(proc->cmdline + at, proc->cmdline_len - at);
+        char *argument = malloc(length + 1);
+        if (!argument) return "cannot allocate the arguments";
+        memcpy(argument, proc->cmdline + at, length);
+        argument[length] = 0;
+        exec->argv[exec->argc++] = argument;
+    }
     return NULL;
 }
 

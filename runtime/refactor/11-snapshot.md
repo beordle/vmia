@@ -2,7 +2,7 @@
 
 目的：把一个运行中的 guest 进程写成一个与宿主无关的文件，之后在同一台或另一台机器上的新 worker 里从停下的地方继续运行。guest 看不出自己被停过：寄存器、内存、打开的文件、信号状态、pid 和 tid、单调时钟都接得上。
 
-代码：`core/snapshot.{h,c}`（流格式、保存和恢复的全部逻辑）、`core/clock.{h,c}`（guest 时钟）、`core/sys_signal.c` 的 `kernel_signal_stop_others`（与 `execve` 共用的停线程原语）和它之上的 `kernel_signal_freeze`、`kernel_signal_park`、`kernel_signal_thaw`（冻结）、`abi/*/signal_frame.c` 的 `context_encode`/`context_decode`（寄存器记录）、各文件对象的 `KernelFileOps.snapshot` 和各文件系统的 `KernelFsOps.snapshot`，以及 Linux worker 里的接线（`linux/worker.c` 的"Snapshots"一节）。测试：`tests/core/test_snapshot.c`（流）、`tests/core/test_process_table.c`（进程表的字节往返）、`tests/linux/run.sh` 的快照部分（端到端，`tests/linux/snapshot.c`）、`tests/windows/test_thread_stop.c`（Windows 线程的冻结和放行）。
+代码：`core/snapshot.{h,c}`（流格式、保存和恢复的全部逻辑）、`core/clock.{h,c}`（guest 时钟）、`core/sys_signal.c` 的 `kernel_signal_stop_others`（与 `execve` 共用的停线程原语）和它之上的 `kernel_signal_freeze`、`kernel_signal_park`、`kernel_signal_thaw`（冻结）、`abi/*/signal_frame.c` 的 `context_encode`/`context_decode`（寄存器记录）、各文件对象的 `KernelFileOps.snapshot` 和各文件系统的 `KernelFsOps.snapshot`，`core/snapshot.c` 的 `kernel_snapshot_take`/`kernel_snapshot_resume`（冻结、按顺序列出线程、写快照，两个 worker 共用），以及各 worker 里只管宿主原语的接线：Linux worker（`linux/worker.c` 的"Snapshots"一节）、Windows x64 影子 worker（`windows/worker.c` 的"Snapshots"一节、`windows/control.{h,c}` 的控制管道、`windows/host_file.c` 和 `windows/host_pipe.c` 的宿主文件种类）。线程寄存器在两个 worker 上都由 `x86_shadow_thread_restore`（`engine/shadow/x86_64.h`）装回，CPU 模型的取舍由 `x86_insn_host_cpu`、`x86_insn_policy_restore_cpu`（`arch/x86_64/insn_policy.h`）决定。测试：`tests/core/test_snapshot.c`（流）、`tests/core/test_process_table.c`（进程表的字节往返）、`tests/linux/run.sh` 的快照部分（端到端，`tests/linux/snapshot.c`）、`tests/migrate/run.sh`（Linux 和 Wine 下的 Windows 之间双向迁移，check_build 的 M）、`tests/windows/test_thread_stop.c`（Windows 线程的冻结和放行）。
 
 ## 用法
 
@@ -15,7 +15,19 @@ elfrun-linux --restore /var/app.snap                  # 在新的 worker 里继�
 
 - `ELFRUN_CONTROL` 指定一个 FIFO（不存在时 worker 创建），worker 的控制线程按行读取命令。快照先写到 `FILE.partial`，`fsync` 后改名为 `FILE`，所以看到 `FILE` 就说明快照已经完整。
 - 拍不了快照时（见"拒绝"），stderr 给出 `elfrun-linux: no snapshot: 原因`，进程照常运行。
-- 恢复时，标准流、根目录（`ELFRUN_ROOT`）和宿主 CPU 用新 worker 自己的；其余全部来自快照。恢复后的进程同样接受 `ELFRUN_CONTROL`，可以再拍。
+- 恢复时，标准流、根目录（`ELFRUN_ROOT`）和宿主 CPU 用新 worker 自己的；其余全部来自快照。恢复后的进程同样接受 `ELFRUN_CONTROL`，可以再拍。`ELFRUN_SNAPSHOT_REMAP=/,/data` 列出的挂载点不检查种类和身份，直接用新 worker 在那里挂的文件系统（见"跨主机迁移"）。
+
+Windows x64 影子 worker（`elfrun-shadow.exe`）：
+
+```bat
+elfrun run --cpu=x86-64-v2 --control app --mount /=C:\vm\root C:\vm\root\app
+elfrun control app snapshot C:\vm\app.snap         & rem 进程继续运行
+elfrun control app snapshot-exit C:\vm\app.snap    & rem 写完后进程以状态 0 结束
+elfrun run --mount /=C:\vm\root --restore C:\vm\app.snap
+```
+
+- `--control NAME` 让启动器建命名管道 `\\.\pipe\NAME`（只接受本机本用户的客户端）并把服务端交给 worker；worker 的控制线程一次服务一个客户端。`elfrun control NAME COMMAND FILE` 是客户端。沙箱里的 worker 不能打开宿主路径，所以快照经管道送回客户端，由客户端写 `FILE.partial`、完整后改名为 `FILE`，和 Linux 一样。拍不了时客户端在 stderr 给出 `elfrun: no snapshot: 原因` 并以 1 退出。
+- `--restore FILE` 代替 ELF 程序；参数、环境变量和程序都在快照里。`--remap /GUEST`（可重复）同 `ELFRUN_SNAPSHOT_REMAP`。
 
 ## 流格式
 
@@ -61,12 +73,12 @@ elfrun-linux --restore /var/app.snap                  # 在新的 worker 里继�
 
 | 文件系统 | 种类 | 身份 | 恢复时 |
 | --- | --- | --- | --- |
-| `dir_fs` | `dir` | 宿主路径 | 可重新绑定：`ELFRUN_ROOT` 可以指向别处 |
+| `dir_fs` | `dir` | 宿主路径（Windows：`GetFinalPathNameByHandle` 的 UTF-8） | 可重新绑定：`ELFRUN_ROOT`、Windows 的 `--mount /GUEST=DIR` 可以指向别处，包括另一种宿主上的目录 |
 | procfs、sysfs、devfs | 各自的名字 | 无 | 总是相同 |
 | `/etc/hosts`、`/etc/hostname`、`/etc/resolv.conf`（网络身份的文件挂载，`core/fs/filemount.h`） | `etc-identity` | 文件名 | 内容由 `core/net/identity.h` 生成，各处相同，只需同名 |
 | imagefs | `imagefs` | 镜像的 sha256 | 必须是同一个镜像 |
 | tmpfs | `tmpfs` | — | 内容只在进程内存里，**拍摄被拒绝**："a tmpfs, whose files only this process's memory holds" |
-| overlayfs（`core/fs/overlayfs.h`） | `overlay` | 各层的种类和身份，上层在前，逗号分隔（如 `dir:/up,dir:/rootfs`） | 每层都可重新绑定时整个 overlay 可重新绑定：Linux worker 的 `ELFRUN_ROOT_UPPER` 覆盖层恢复时照样给 `ELFRUN_ROOT` 和 `ELFRUN_ROOT_UPPER`（可以是别的目录，但内容应当是拍摄时的上层，打开的文件按路径重新打开）；否则身份要相同。有一层不能保存时拍摄被拒绝并说明是哪一层：Windows `--rootfs-writable` 的 tmpfs 上层是 "the overlay's upper layer is a tmpfs, ..." |
+| overlayfs（`core/fs/overlayfs.h`） | `overlay` | 各层的种类和身份，上层在前，逗号分隔（如 `dir:/up,dir:/rootfs`） | 每层都可重新绑定时整个 overlay 可重新绑定：Linux worker 的 `ELFRUN_ROOT_UPPER` 覆盖层恢复时照样给 `ELFRUN_ROOT` 和 `ELFRUN_ROOT_UPPER`（可以是别的目录，但内容应当是拍摄时的上层，打开的文件按路径重新打开）；否则身份要相同。有一层不能保存时拍摄被拒绝并说明是哪一层：Windows `--rootfs-writable` 的 tmpfs 上层是 "the overlay's upper layer is a tmpfs, ..."；Windows 的 `--rootfs-upper DIR` 以宿主目录为上层，可以拍，也可以接 Linux 的 overlay |
 
 **打开的文件。** 每个打开文件描述只写一次（多个 fd 共享同一描述时，恢复后仍共享），按种类恢复：
 
@@ -80,16 +92,18 @@ elfrun-linux --restore /var/app.snap                  # 在新的 worker 里继�
 | SIGNALFD | 6 | 掩码、打开标志 | 同值重建 |
 | PIPE | 7 | 预留给 `core/pipe.c` | 尚未实现 |
 | GENERATED | 8 | 生成的文件（`core/fs/kernfs.c` 的 blob：procfs、sysfs、`/etc` 的身份文件）：打开时生成的文本、偏移、inode、打开标志 | 原样重建，从原来的偏移继续读；和 Linux 不同，打开之后内容不再变化本来就是 blob 的语义 |
-| HOST_STREAM | 64 | worker 的哪个标准流（按 dev/ino 认出 fd 0–2）、打开标志 | 绑定到新 worker 自己的标准流 |
-| HOST_PIPE | 65 | 宿主管道的 inode、哪一端、打开标志，以及**管道里尚未读走的字节** | 一对新管道，两端按 inode 配对，字节写回 |
+| HOST_STREAM | 64 | worker 的哪个标准流（Linux 按 dev/ino 认出 fd 0–2；Windows 按 `GetStdHandle` 打开时的标记）、打开标志 | 绑定到新 worker 自己的标准流 |
+| HOST_PIPE | 65 | 管道的键、哪一端、打开标志，以及**管道里尚未读走的字节** | 一对新管道，两端按键配对，字节写回 |
 
-宿主管道的内容用 `tee()` 复制到一个临时管道再读出，不会动 guest 的管道。其他文件（没有钩子的设备、procfs 的目录等）使快照失败，错误信息给出 fd 号和名字。
+两种宿主种类的记录（`KernelSnapshotHostStream`、`KernelSnapshotHostPipe`）由 core 的 `kernel_snapshot_put/get_host_stream`、`kernel_snapshot_put/get_host_pipe` 读写，所以 Linux 写的能在 Windows 读，反之亦然；宿主只决定怎么认出标准流、怎么读管道里的字节、怎么建新管道。管道的键在 Linux 上是 inode，在 Windows 上是 worker 的 pid 和管道序号（`windows/host_pipe.c`）。Linux 用 `tee()` 把管道内容复制到临时管道再读出，Windows 用 `PeekNamedPipe`，都不动 guest 的管道。其他文件（没有钩子的设备、procfs 的目录等）使快照失败，错误信息给出 fd 号和名字。
 
-core 恢复自己的种类，宿主种类由 worker 交给恢复的 `host_kinds` 表（`host/posix/host_file.c` 的 `host_file_snapshot_kinds`）恢复。
+core 恢复自己的种类，宿主种类由 worker 交给恢复的 `host_kinds` 表恢复（`host/posix/host_file.c` 的 `host_file_snapshot_kinds`，`windows/host_file.c` 的 `windows_file_snapshot_kinds`）。
 
 ## 时钟
 
 guest 的 `CLOCK_MONOTONIC`、`_RAW`、`_COARSE` 和 `CLOCK_BOOTTIME` 等于宿主单调时钟加一个实例级偏移（`core/clock.h`）；`CLOCK_REALTIME` 用宿主的，因为墙上时间各处都一样。偏移平时为零，恢复时设为"快照里的 guest 单调时间 − 新宿主的单调时间"，所以恢复后的单调时钟从拍摄时的值继续走，不会倒退，也不会把停机的时间算进去。
+
+偏移只存在于 guest 时钟这一层，与宿主无关：快照里是 guest 时间，不是哪个宿主的时间，所以从 Linux 到 Windows（`QueryPerformanceCounter`）照样接得上。宿主的取样函数（Linux worker 的 `sample_clock`、`windows/win_hal.c` 的 `windows_sample_clock`）只给宿主时间，由 `linux_clock_operation` 加上偏移。
 
 凡是 guest 能看到的时间都走 `kernel_clock_monotonic_ns`：`clock_gettime`、vDSO 的数据页（`core/vdso.c` 把偏移计入 vvar 的单调时间基准）、模拟的 RDTSC（`linux/shadow.c` 的 `read_tsc`）、`/proc/uptime`、timerfd、futex 和带 `TIMER_ABSTIME` 的 `clock_nanosleep`。只有在调用以宿主时钟为准的宿主接口时才用 `kernel_clock_to_host` 换算（Linux worker 的 futex 和绝对睡眠）。
 
@@ -102,7 +116,9 @@ guest 的 `CLOCK_MONOTONIC`、`_RAW`、`_COARSE` 和 `CLOCK_BOOTTIME` 等于宿�
 3. 线程在两个地方停下（`kernel_signal_park`）：`handle_syscall` 在系统调用退出之后，以及 `safe_point` 在投递信号之后。停下时 guest 寄存器完整地在 `task->regs` 里，线程不持有任何内核锁。
 4. 写快照，然后 `kernel_signal_thaw(process)` 放行（`snapshot-exit` 则直接退出）。
 
-**与 `execve` 共用一个原语。** "让本进程的其他线程都离开 guest 代码并等它们做到"只有一份实现，`kernel_signal_stop_others(task, how)`（core/sys_signal.h）：标记线程、经 `HostThread.interrupt` 打断、等待时放锁和重新持锁、10 ms 的再打断、线程停下或离开时的唤醒都在这里。两个调用者只差处置：`execve` 的 `kernel_exec_end_threads` 用 `KERNEL_STOP_END`（标为 `exiting` 并挂 SIGKILL，线程到达内核时结束，等它们离开线程表），快照用 `KERNEL_STOP_PARK`（设 `freezing`，线程停在 `kernel_signal_park` 直到 `kernel_signal_thaw`）。宿主只需提供 `HostThread.interrupt`、在系统调用退出和安全点调用 `kernel_signal_park`、在线程结束时 `kernel_task_unlink`。Windows x64 worker 三者都有：`HostThread.interrupt` 是 `windows_thread_interrupt`（引擎的 kick、线程的中断事件、内核等待），`handle_syscall` 在 `kernel_syscall_exit` 之后、`shadow_safe_point` 在投递信号之后调用 `kernel_signal_park`，所以它的线程可以冻结和放行；`tests/windows/test_thread_stop.c`（Wine 下由 `tests/windows/run.sh` 运行）用真实的 Windows 线程验证：在 guest 代码里计算（经 kick 到安全点）、睡在 `windows_wait_interruptible`、睡在内核等待的线程都停下、冻结期间不动、放行后继续，第二次冻结照样停下，最后 `kernel_exec_end_threads` 用同一原语结束它们。Windows 上还没有触发冻结的控制通道，也没有保存和恢复（见下面的 Windows 一节）。
+**与 `execve` 共用一个原语。** "让本进程的其他线程都离开 guest 代码并等它们做到"只有一份实现，`kernel_signal_stop_others(task, how)`（core/sys_signal.h）：标记线程、经 `HostThread.interrupt` 打断、等待时放锁和重新持锁、10 ms 的再打断、线程停下或离开时的唤醒都在这里。两个调用者只差处置：`execve` 的 `kernel_exec_end_threads` 用 `KERNEL_STOP_END`（标为 `exiting` 并挂 SIGKILL，线程到达内核时结束，等它们离开线程表），快照用 `KERNEL_STOP_PARK`（设 `freezing`，线程停在 `kernel_signal_park` 直到 `kernel_signal_thaw`）。宿主只需提供 `HostThread.interrupt`、在系统调用退出和安全点调用 `kernel_signal_park`、在线程结束时 `kernel_task_unlink`。Windows x64 worker 三者都有：`HostThread.interrupt` 是 `windows_thread_interrupt`（引擎的 kick、线程的中断事件、内核等待），`handle_syscall` 在 `kernel_syscall_exit` 之后、`shadow_safe_point` 在投递信号之后调用 `kernel_signal_park`，所以它的线程可以冻结和放行；`tests/windows/test_thread_stop.c`（Wine 下由 `tests/windows/run.sh` 运行）用真实的 Windows 线程验证：在 guest 代码里计算（经 kick 到安全点）、睡在 `windows_wait_interruptible`、睡在内核等待的线程都停下、冻结期间不动、放行后继续，第二次冻结照样停下，最后 `kernel_exec_end_threads` 用同一原语结束它们。
+
+**拍摄本身也只有一份。** `kernel_snapshot_take(control, save, out)` 取锁、冻结、列出停下的线程（主线程在前）、经 `KernelSnapshotSave.thread_state` 向宿主要每个线程的 TLS 和 `clear_child_tid`，然后写快照，返回时线程仍停着；`kernel_snapshot_resume` 放行。Linux 的 `take_snapshot` 写文件、`fsync`、改名，Windows 的 `take_snapshot` 把字节交给控制管道；`snapshot-exit` 在快照完整之后结束进程。
 
 控制线程有自己的 `KernelTask`（不链入进程），它屏蔽全部信号，用 `read()` 读 FIFO 而不用 stdio：`fork` 前的 `fflush(NULL)` 会等待它正在读的 stdio 流。
 
@@ -122,18 +138,61 @@ guest 的 `CLOCK_MONOTONIC`、`_RAW`、`_COARSE` 和 `CLOCK_BOOTTIME` 等于宿�
 - guest 架构和页大小相同。
 - 记录的 CPU 模型能在这台机器上运行（`guest_cpu_model_check`，引擎能模拟的特性算作有）；指令集强制与否与记录相同。新 worker 照记录的 CPU 模型向 guest 展示 CPUID、auxv 和 `/proc/cpuinfo`。
 - 挂载点种类和身份相同（`dir` 和只由 `dir` 组成的 `overlay` 可以换到别的宿主路径），cwd 存在，路径文件能重新打开。恢复的 worker 在 `/` 上没有 overlay 时报 "/ is not a file system of kind overlay here"。
-- 每个映射都能回到原地址：`core/mm.h` 的布局规则在所有宿主上相同，所以这一点在 Linux worker 上总是成立。
+- 每个映射都能回到原地址：`core/mm.h` 的布局规则在所有宿主上相同，所以这一点在 Linux worker 上总是成立。Windows worker 的 guest 地址都在 arena（`MM_ARENA` 起）里，所以位置无关的程序（PIE、动态链接的程序和它的库）都能回到原地址，**固定地址的程序（`ET_EXEC`）不能**：Linux worker 把它放在低地址，Windows worker 把它放在别处再映射（`WindowsLoader.place_fixed`），恢复时报 "a mapping of the snapshot lies outside the guest's window"。
 
-## Windows
+## 跨主机迁移
 
-Windows 不需要恢复。`windows/fork.c` 的 fork 本质上也是快照（父进程写匿名 section，子进程在同样的地址上重建），可以复用这里的：
+Linux x86-64 worker 和 Windows x64 影子 worker 写同一种快照，互相恢复。恢复的逻辑只有 core 的一份（`kernel_snapshot_restore`）；每个 worker 只提供宿主原语：在同一地址映射内存（`MmSpace`/`MmHost`，Windows 是 arena 里的 `windows/memory.c`）、用记录的寄存器建线程（`KernelSnapshotRestore.thread` 回调，然后 `x86_shadow_thread_restore`）、重新打开宿主文件（挂载表）、绑定标准流和建管道（宿主文件种类）。
 
-- 流的写者和读者（替换 `fork.c` 自己的格式），以及按节组织的向前兼容；
-- 寄存器的编码（`GuestAbi.context_encode`/`context_decode`），它与宿主的上下文结构无关；
-- 文件种类：eventfd、timerfd、epoll、signalfd 的快照钩子是 core 的，fork 的子进程因此可以继承它们（今天这些在子进程里是关闭的，见 90-known-defects.md）；
-- 进程表一节和信号状态的记录。
+**映射规则**（都在 core：`restore_mount` 和 `KernelSnapshotRestore.remap`）：
 
-内存部分不能直接复用：fork 要共享或复制页，而不是写出内容。
+| 拍摄时 | 恢复时 | 怎样对上 |
+| --- | --- | --- |
+| 宿主目录挂载（`dir`，Linux 的 `ELFRUN_ROOT`，Windows 的 `--mount /GUEST=DIR`） | 新 worker 在同一 guest 路径挂的宿主目录 | 按 guest 路径对上，宿主路径来自命令行：`dir` 可重新绑定，记录的宿主路径只出现在错误信息里 |
+| 根是 Linux 目录 | Windows 的 pack（`--rootfs`，imagefs） | 种类不同，要显式 `--remap /`（Linux 反过来用 `ELFRUN_SNAPSHOT_REMAP=/`）：此时只要那里有挂载，不比较种类和身份 |
+| 根是 Windows pack | Windows 的 pack | 按镜像的 sha256 对上，不需要 remap |
+| overlay，上层是宿主目录（Linux 的 `ELFRUN_ROOT_UPPER`） | Windows 的 `--rootfs PACK --rootfs-upper DIR` | overlay 可重新绑定（各层都是 `dir`），任何能保存的 overlay 都接受；上层目录要是拍摄时的那个（或副本） |
+| overlay，Windows 上层是目录、下层是 pack | Windows 同样的 overlay | 身份含 pack 的 sha256，要求相同；到 Linux 要 `ELFRUN_SNAPSHOT_REMAP=/` |
+| procfs、sysfs、devfs、`/etc` 身份文件 | 新 worker 自己的 | 总是相同 |
+
+Windows worker 的根是宿主目录（`--mount /=DIR`）时没有 `/tmp` 的 tmpfs，和 Linux worker 一样由那个目录提供，所以这样运行的进程可以拍，路径也和 Linux 上一致。
+
+**CPU。** 两个 worker 用同一个函数读宿主 CPU（`x86_insn_host_cpu`），`guest_cpu_model_check` 检查记录的模型能否在这里运行（引擎能模拟的特性算作有），`x86_insn_policy_restore_cpu` 让指令集强制与否和记录一致，guest 看到的仍是记录的模型。跨主机请用具名基线（`--cpu=x86-64-v2`、`ELFRUN_CPU=x86-64-v2`）。
+
+**翻译。** 引擎的翻译不在快照里。恢复的线程从记录的 RIP 起按影子方式翻译；AOT 缓存里有的照常加载，缓存为空时就是懒翻译。
+
+**时钟。** 见"时钟"一节：偏移按新宿主的单调时钟重算，跨宿主照样单调。
+
+**pid 和 tid。** 进程表原样拷回；Windows worker 的线程以 guest tid 为宿主身份（`kernel_ptable_set_host`），主线程即使不是 tid 等于 pid 的那个也保留它的 tid。
+
+**内存。** Windows 以 64 KiB 为分配粒度，恢复时一个映射可能从一个空闲粒度的中间开始（`windows/memory.c` 的 `reserve` 按粒度起点检查是否空闲）。恢复的栈不属于 `windows_mmap` 的保留列表（`windows_allocations_keep`），所以 `execve` 换程序时栈留下，新程序接着用，和正常启动的进程一样。
+
+**演示**（`tests/migrate/run.sh` 自动做这些；`$S` 是一个工作目录，Wine 把 Linux 的 `/` 看成 `Z:\`）：
+
+```sh
+# Linux 上拍，Wine 下的 Windows worker 里继续：计数接着数，单调时钟不倒退，pid 和 tid 不变
+zig cc -target x86_64-linux-musl -O1 -static -fPIE -pie tests/linux/snapshot.c -o $S/snapshot
+ELFRUN_ENGINE=shadow ELFRUN_CPU=x86-64-v2 ELFRUN_CONTROL=$S/ctl elfrun-linux $S/snapshot counter 60 &
+echo "snapshot-exit $S/c.snap" > $S/ctl
+wine elfrun-shadow-engine-test.exe run --mount '/=Z:\' --restore "Z:$(echo $S/c.snap | tr / '\\')"
+
+# 反过来：Windows worker 上拍，Linux worker 里继续
+wine elfrun-shadow-engine-test.exe run --cpu=x86-64-v2 --control demo --mount '/=Z:\' 'Z:\...\snapshot' counter 60 &
+wine elfrun-shadow-engine-test.exe control demo snapshot-exit 'Z:\...\w.snap'
+elfrun-linux --restore $S/w.snap
+
+# Alpine 的 busybox sh：Linux 上 overlay 根（目录上层），Windows 上同一个根的 pack 加同一个上层目录
+ELFRUN_ENGINE=shadow ELFRUN_CPU=x86-64-v2 ELFRUN_CONTROL=$S/ctl ELFRUN_ROOT=$ALPINE ELFRUN_ROOT_UPPER=$S/upper \
+    elfrun-linux /bin/busybox sh -c '...' &
+echo "snapshot-exit $S/a.snap" > $S/ctl
+python3 -c '...pack_rootfs...' $ALPINE $S/alpine.bin        # windows/build.py 的 pack_rootfs
+wine elfrun-shadow-engine-test.exe run --rootfs 'Z:\...\alpine.bin' --rootfs-upper 'Z:\...\upper' --restore 'Z:\...\a.snap'
+# 根是 Linux 目录、恢复到 pack 而不要上层：--rootfs 'Z:\...\alpine.bin' --remap /
+```
+
+`elfrun-shadow-engine-test.exe` 是不进 AppContainer 的构建（`windows/build_x86_64_shadow.sh --engine-test`），因为 Wine 没有 AppContainer；真实 Windows 上用 `elfrun-shadow.exe`，同样的参数。
+
+**fork。** `windows/fork.c` 的 fork 本质上也是快照（父进程写匿名 section，子进程在同样的地址上重建），以后可以改用这里的流：写者和读者、寄存器编码、core 的文件种类（eventfd、timerfd、epoll、signalfd 今天在 fork 子进程里是关闭的，见 90-known-defects.md）、进程表一节。内存部分不能直接复用：fork 要共享或复制页，而不是写出内容。今天恢复的进程能 fork：子进程收到时钟偏移和 brk 起点（`ForkProcess`）。
 
 ## 尚缺
 
@@ -145,7 +204,7 @@ Windows 不需要恢复。`windows/fork.c` 的 fork 本质上也是快照（父�
 | 原生 RDTSC | 只有模拟的 RDTSC 跟随 guest 时钟；在宿主上原生执行的 RDTSC 不受偏移影响 |
 | tmpfs | 内容不保存，挂载 tmpfs 的实例不能拍；以 tmpfs 为上层的 overlay（Windows `--rootfs-writable`）也不能拍 |
 | overlay 的上层 | 不随快照保存，恢复的 worker 要拿到同一个上层目录（或它的副本）；拍摄后上层再被改动，恢复的进程看到的是改动后的内容 |
-| 宿主管道的内容 | 用 Linux 的 `tee()` 读取，其他宿主上没有 |
+| 宿主管道的内容 | Linux 用 `tee()`，Windows 用 `PeekNamedPipe`；macOS 没有 |
 | 文件映射 | 共享文件映射拒绝；私有文件映射恢复成匿名内存（之后 `/proc/self/maps` 不再显示文件名） |
 | 没有钩子的文件 | procfs 的目录列表、没有钩子的设备：拍摄失败，错误信息给出 fd 号和名字 |
 | loopback 上的连接和监听 | 都变成 CLOSED；监听的端口要 guest 自己重新绑定 |
@@ -153,4 +212,8 @@ Windows 不需要恢复。`windows/fork.c` 的 fork 本质上也是快照（父�
 | 其他线程状态 | robust list、间隔定时器（`setitimer`、POSIX 定时器）不保存；rlimit（fd 上限除外）和凭据取新 worker 的 |
 | AOT | 恢复后镜像按影子方式在首次跳入时翻译，不重新做 AOT |
 | 进程表的字节 | 按宿主字节序写入（所有支持的宿主都是小端序） |
-| macOS 和 Windows worker | 尚未接入保存和恢复；Windows x64 worker 的线程已能冻结和放行（`kernel_signal_park`），但没有触发拍摄的控制通道；Windows ARM64 worker 没有线程表，不能冻结；静态配置的 x64 worker 没有 kick，在 guest 代码里计算的线程要等它进入内核才停下 |
+| 其他 worker | Linux x86-64 和 Windows x64 影子 worker 互相迁移；macOS worker 尚未接入；Windows ARM64 worker 没有线程表，`--control`、`--restore` 被拒绝；静态配置的 x64 worker（非影子引擎）不能拍也不能恢复：它的线程在 guest 代码里时停不下来，也不能从任意指令开始 |
+| Windows：固定地址程序 | `ET_EXEC` 的映射在 arena 之外，恢复被拒绝；用 PIE |
+| Windows：共享映射 | Windows worker 的 `MAP_SHARED` 还没有接入恢复（`MmHost.map` 对 `MM_SHARED` 返回 `ENOSYS`），有共享匿名映射的快照在 Windows 上恢复失败 |
+| Windows：恢复后的库列表 | 恢复的镜像没有"整体映射的库"列表（`WindowsImage.mapped`）：库的页都是匿名内存。拍摄时正在 `dlopen` 中途（已整体映射、还没逐段 `MAP_FIXED`）的库，恢复后的逐段映射找不到它，`dlopen` 失败 |
+| Windows：符号链接 | Windows 的 `dir_fs` 没有符号链接：以宿主目录为根时，经符号链接的路径（如 Alpine 的 `/bin/sh`）打不开，用 pack 或 `/bin/busybox` |
