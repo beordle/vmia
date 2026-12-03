@@ -1,0 +1,270 @@
+#ifndef ELF_RUNTIME_CORE_PROCESS_TABLE_H
+#define ELF_RUNTIME_CORE_PROCESS_TABLE_H
+
+// The kernel's process table (refactor/07-instance.md, "The process table"): every process and
+// thread of one instance (scope KSCOPE_INSTANCE, core/scope.h), with the ids the guest sees and
+// the host identity behind each. It is the only owner of guest pids and tids, parents and
+// children, process groups, sessions and controlling terminals, exit statuses for wait4, and
+// the routing of signals from guest ids to host processes and threads. No host id reaches the
+// guest: what the host reports (a sender's pid, a lock owner) is translated back through it.
+//
+// Storage. The records (KernelPidTable) are fixed-size and hold no pointers, so the table can
+// live in memory that every host process of the instance maps, at any address, and the same
+// bytes are the snapshot format of process identity. The host provides the memory: Linux maps
+// it MAP_SHARED before the first fork, Windows creates a section that each fork child inherits
+// (windows/fork.c), a supervisor keeps it in its own memory (macOS); in a process that is its
+// instance's only one, any memory will do.
+//
+// Locking. One lock word in the records guards all of them; it is taken by an atomic exchange
+// and held only while records change, never across a host call. It holds the guest pid of the
+// holder, so a process that died holding it (killed by the host) does not wedge the instance: a
+// waiter that has spun long enough asks the host whether the holder's host process is still
+// alive (KernelProcessTableHost.alive) and takes the lock over when it is not.
+//
+// Wake-ups. Each process record has an event counter that changes whenever one of its children
+// changes state; a wait (wait4, waitid) sleeps on it through the host (wait), and the process
+// that made the change wakes it (notify), together with the SIGCHLD the change sends.
+//
+// Every operation returns a value, or a negative Linux errno.
+
+#include "abi_wire.h"
+
+#include <stdatomic.h>
+#include <stdint.h>
+
+struct KernelTask;
+
+enum {
+    KERNEL_PID_SLOTS = 1024,      // records: processes, threads and zombies together
+    KERNEL_PID_MAX = 32768,       // ids are 1 .. KERNEL_PID_MAX - 1, then wrap around
+    KERNEL_PID_TERMINALS = 64,    // terminals bound to sessions
+    KERNEL_PID_COMM = 16,         // TASK_COMM_LEN
+    KERNEL_PID_TABLE_MAGIC = 0x50544b45, // "EKTP"
+    KERNEL_PID_TABLE_VERSION = 1,
+};
+
+typedef enum {
+    KERNEL_PID_FREE = 0,
+    KERNEL_PID_RUNNING,
+    KERNEL_PID_STOPPED,
+    KERNEL_PID_ZOMBIE, // a process that ended and that its parent has not waited for
+} KernelPidState;
+
+typedef enum {
+    KERNEL_PID_PROCESS = 1, // a thread group: its id is the pid, and its first thread's tid
+    KERNEL_PID_THREAD,      // another thread of process `tgid`
+} KernelPidKind;
+
+enum {
+    KERNEL_PID_EXECED = 1,       // called execve: its parent may no longer move it to a group
+    KERNEL_PID_SUBREAPER = 2,    // PR_SET_CHILD_SUBREAPER: orphans below it come to it
+    KERNEL_PID_REPORT_STOP = 4,  // stopped, not yet reported to a WUNTRACED wait
+    KERNEL_PID_REPORT_CONT = 8,  // continued, not yet reported to a WCONTINUED wait
+    KERNEL_PID_NOCLDWAIT = 16,   // ignores SIGCHLD (or SA_NOCLDWAIT): its children leave no zombie
+    KERNEL_PID_HOST_GONE = 32,   // the host process behind it ended
+};
+
+// One process or thread. A process record stands for the thread group and for its first
+// thread (whose tid is the pid); the other threads have records of their own.
+typedef struct {
+    int32_t id;         // pid or tid; 0 in a free record
+    int32_t tgid;       // the process: `id` for a process record
+    int32_t parent;     // process: the parent's pid, 0 for one without a parent in the instance
+    int32_t pgid, sid;  // process: its group and session
+    uint32_t terminal;  // process: its controlling terminal (a KernelPidTerminal id), 0 for none
+    uint8_t state;      // KernelPidState
+    uint8_t kind;       // KernelPidKind
+    uint8_t exit_signal; // process: what its parent gets when it ends (SIGCHLD; 0 for nothing)
+    uint8_t flags;      // KERNEL_PID_*
+    int32_t status;     // process: its wait status, once it stopped, continued or ended
+    _Atomic uint32_t events; // process: changes when one of its children does; waits sleep on it
+    uint32_t uid;
+    // What the host needs to reach it: for a process, its host process; for a thread, its host
+    // process and its host thread. Opaque to core/ (a host pid, a Windows process id...).
+    int64_t host, host_thread;
+    uint64_t user_ns, system_ns; // process: its CPU time, once ended, as the host reported it
+    uint64_t start_ns;  // when it was created, on the monotonic clock
+    char comm[KERNEL_PID_COMM]; // process: the program's name (/proc/PID/comm)
+} KernelPidRecord;
+
+// A terminal that is some session's controlling terminal, with that session's foreground group.
+typedef struct {
+    uint32_t id;
+    int32_t sid;
+    int32_t foreground;
+    uint32_t reserved;
+} KernelPidTerminal;
+
+// The table itself: what the shared memory holds, and what a snapshot saves.
+typedef struct {
+    uint32_t magic, version, size, reserved;
+    _Atomic uint32_t lock; // 0, or the guest pid of the process that holds it
+    int32_t last;          // the last id handed out
+    uint64_t reserved2;
+    KernelPidTerminal terminals[KERNEL_PID_TERMINALS];
+    KernelPidRecord records[KERNEL_PID_SLOTS];
+} KernelPidTable;
+
+// A change a parent hears about: wake its waits (`events`), and send it `info` when `signal`.
+typedef struct {
+    int32_t pid;        // the process to tell
+    int64_t host;       // its host process
+    _Atomic uint32_t *events;
+    int signal;         // 0: wake only
+    LinuxSignalfdSiginfo info;
+} KernelPidNotice;
+
+// What the host does for the table. Each member may be NULL where the host has no use for it.
+typedef struct KernelProcessTableHost {
+    // Lets other threads run while this one waits for the lock.
+    void (*yield)(void);
+    // Whether host process `host` is still there; a lock whose holder is gone is taken over.
+    int (*alive)(void *context, int64_t host);
+    // Sleeps until *events is no longer `seen`, or a signal `task` can take arrives (-EINTR).
+    // Releases what the worker holds during a system call meanwhile. 0 or -EINTR.
+    int (*wait)(void *context, struct KernelTask *task, _Atomic uint32_t *events, uint32_t seen);
+    // Tells the table what the host knows of its child processes and has not told it yet (one
+    // that a host signal killed: kernel_ptable_host_exited), before a wait looks.
+    void (*collect)(void *context);
+    // Wakes the waits of process `notice->pid` on notice->events and sends it the signal. Called
+    // with the lock released.
+    void (*notify)(void *context, const KernelPidNotice *notice);
+} KernelProcessTableHost;
+
+// A process's view of the table: the shared records, and this host's part.
+typedef struct KernelProcessTable {
+    KernelPidTable *records;
+    const KernelProcessTableHost *host;
+    void *context; // the host's, passed to its members
+    // The pid of the process this view is in, which holds the lock under its name: set once the
+    // process has one (a fork child sets its own).
+    int32_t self;
+} KernelProcessTable;
+
+// ---- Setting up ---------------------------------------------------------------------------------
+
+// Formats fresh memory as an empty table.
+void kernel_ptable_format(KernelPidTable *records);
+// Whether `records` (from a snapshot, or another process) is a table this code reads. 0 or -EINVAL.
+int kernel_ptable_check(const KernelPidTable *records);
+void kernel_ptable_attach(KernelProcessTable *table, KernelPidTable *records, const KernelProcessTableHost *host,
+                          void *context);
+
+// ---- Processes and threads ----------------------------------------------------------------------
+
+// A new process: `pid` (0 hands out a free one), child of `parent`, whose group, session and
+// terminal it joins, or, with `parent` 0, a process without a parent in the instance that leads a
+// session of its own (an instance's first process). `host` may be 0 until the host process
+// exists (kernel_ptable_set_host). Returns the pid, -EAGAIN when the table is full, -EEXIST, or
+// -ESRCH for an unknown parent.
+int32_t kernel_ptable_add_process(KernelProcessTable *table, int32_t pid, int32_t parent, int exit_signal,
+                                  int64_t host, int64_t host_thread, const char *comm);
+// A new thread of process `tgid`: its tid, or -EAGAIN, -ESRCH.
+int32_t kernel_ptable_add_thread(KernelProcessTable *table, int32_t tgid, int64_t host_thread);
+// What the host now knows of `id`: its host process (0 keeps the one it has) and thread (0 keeps
+// the one it has, unless the host process changes).
+int kernel_ptable_set_host(KernelProcessTable *table, int32_t id, int64_t host, int64_t host_thread);
+// A process that never ran (the host could not make it) goes without a trace.
+void kernel_ptable_discard(KernelProcessTable *table, int32_t pid);
+// A thread other than the first ended: its record goes.
+void kernel_ptable_remove_thread(KernelProcessTable *table, int32_t tid);
+// Thread `tid` of process `pid` called execve, which ended the other threads: the process takes
+// the program's name, and the thread becomes its first one, with the pid as its tid. Returns the
+// pid.
+int32_t kernel_ptable_exec(KernelProcessTable *table, int32_t pid, int32_t tid, const char *comm);
+// Process `pid` ended with wait status `status`: its threads go, it becomes a zombie its parent
+// is told about, and its children go to their reaper. A process whose parent reaps nothing
+// (KERNEL_PID_NOCLDWAIT, or no parent) goes at once.
+void kernel_ptable_exit(KernelProcessTable *table, int32_t pid, int32_t status);
+// The host process `host` ended with `status` (its host wait status, which is Linux's): what the
+// worker that owns the host child sees when it reaps it. A process that did not end through
+// kernel_ptable_exit (killed by the host, crashed) ends now; for one that did, only its CPU times
+// are taken. Returns its pid, or 0 when the table does not know the host process.
+int32_t kernel_ptable_host_exited(KernelProcessTable *table, int64_t host, int32_t status, uint64_t user_ns,
+                                  uint64_t system_ns);
+// Process `pid` stopped by signal `signal`, or (`signal` 0) continued: its parent is told.
+void kernel_ptable_stopped(KernelProcessTable *table, int32_t pid, int signal);
+// Sets or clears one of KERNEL_PID_SUBREAPER and KERNEL_PID_NOCLDWAIT; returns whether it was set.
+int kernel_ptable_flag(KernelProcessTable *table, int32_t pid, unsigned flag, int set);
+
+// ---- Questions ----------------------------------------------------------------------------------
+
+// The parent of process `pid` (getppid): 0 for none, -ESRCH.
+int32_t kernel_ptable_parent(KernelProcessTable *table, int32_t pid);
+// A copy of the record of `id`: 0, or -ESRCH.
+int kernel_ptable_get(KernelProcessTable *table, int32_t id, KernelPidRecord *out);
+// The ids of the processes (threads too with `threads`) from `after` up, in order, at most `max`:
+// how many. For /proc.
+int kernel_ptable_list(KernelProcessTable *table, int32_t after, int threads, int32_t *ids, int max);
+// The guest pid of host process `host`, or 0 when it is not one of the instance's. Takes no lock:
+// callable from a signal handler.
+int32_t kernel_ptable_pid_of_host(const KernelProcessTable *table, int64_t host);
+
+// ---- Signals ------------------------------------------------------------------------------------
+
+// Where a signal goes: a process, or one thread of it.
+typedef struct {
+    int32_t id;
+    int64_t host, host_thread;
+    int zombie; // there is nothing left to signal: sending succeeds and does nothing
+} KernelSignalTarget;
+
+// The processes kill(pid) from process `caller` reaches: `pid` itself, 0 for the caller's group, -1
+// for every process but the first one (pid 1) and the caller, or -pgid. Returns how many (at most
+// `max`), or -ESRCH.
+int kernel_ptable_kill_targets(KernelProcessTable *table, int32_t caller, int32_t pid, KernelSignalTarget *out,
+                               int max);
+// The thread tkill(tid) or tgkill(tgid, tid) reaches (`tgid` 0 for any). 0, or -ESRCH.
+int kernel_ptable_thread_target(KernelProcessTable *table, int32_t tgid, int32_t tid, KernelSignalTarget *out);
+
+// ---- wait4 and waitid ---------------------------------------------------------------------------
+
+enum {
+    KERNEL_WNOHANG = 1,
+    KERNEL_WUNTRACED = 2, // WSTOPPED
+    KERNEL_WEXITED = 4,
+    KERNEL_WCONTINUED = 8,
+    KERNEL_WNOWAIT = 0x01000000,
+    KERNEL_WNOTHREAD = 0x20000000,
+    KERNEL_WALL = 0x40000000,
+    KERNEL_WCLONE = (int)0x80000000,
+};
+
+typedef struct {
+    int32_t pid, status, uid;
+    int32_t code;   // CLD_EXITED, CLD_KILLED, CLD_DUMPED, CLD_STOPPED or CLD_CONTINUED
+    int32_t value;  // waitid's si_status: the exit code or the signal
+    uint64_t user_ns, system_ns;
+} KernelWaitResult;
+
+// One look for a child of `caller` that `pid` selects (as wait4's: >0, -1, 0, -pgid) in a state
+// `options` asks for (KERNEL_WEXITED for ended ones; wait4 always asks for it). A zombie found is
+// reaped unless KERNEL_WNOWAIT. Returns the child's pid, 0 when children qualify but none is
+// ready, or -ECHILD. `*events` (may be NULL) is the caller's event counter as it was before the
+// look, for kernel_ptable_wait.
+int32_t kernel_ptable_wait_once(KernelProcessTable *table, int32_t caller, int32_t pid, int options,
+                                KernelWaitResult *out, uint32_t *events);
+// The same, sleeping until a child is ready unless KERNEL_WNOHANG: -EINTR when a signal `task`
+// can take arrives first.
+int32_t kernel_ptable_wait(KernelProcessTable *table, struct KernelTask *task, int32_t caller, int32_t pid,
+                           int options, KernelWaitResult *out);
+
+// ---- Process groups, sessions and terminals -----------------------------------------------------
+
+// The job control operations, with the arguments of guest_jobs_apply: setpgid (target, argument
+// = pgid), getpgid and getsid (target, 0 for the caller), setsid; and, for terminal `terminal`,
+// what its ioctls and opens ask (macOS's supervisor: macos/instance_jobs.c).
+enum GuestJobOperation {
+    JOB_FORK, JOB_EXEC, JOB_GET_PARENT, JOB_GET_GROUP, JOB_GET_SESSION, JOB_SET_GROUP, JOB_SET_SESSION,
+    JOB_TTY_OPEN, JOB_TTY_PEER, JOB_TTY_LOCK, JOB_TTY_ATTACH, JOB_TTY_DETACH,
+    JOB_TTY_GET_GROUP, JOB_TTY_SET_GROUP, JOB_TTY_GET_SESSION, JOB_TTY_CURRENT, JOB_TTY_SET_SIZE,
+    JOB_TTY_GET_MODE, JOB_TTY_SET_MODE, JOB_TTY_BYTES, JOB_TTY_IDENTIFY,
+};
+
+// Returns 0 or a negative Linux errno, the answer in *value.
+int kernel_ptable_job(KernelProcessTable *table, int32_t caller, enum GuestJobOperation operation, int32_t target,
+                      uint32_t terminal, int32_t argument, int32_t *value);
+// Terminal `terminal` hung up: it is nobody's controlling terminal any more.
+void kernel_ptable_hangup(KernelProcessTable *table, uint32_t terminal);
+
+#endif

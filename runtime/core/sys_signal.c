@@ -1,5 +1,6 @@
 #include "sys_signal.h"
 #include "errno_map.h"
+#include "sys_process.h"
 #include "../abi/guest_abi.h"
 
 enum { SIG_BLOCK_, SIG_UNBLOCK_, SIG_SETMASK_ };
@@ -39,6 +40,7 @@ int64_t kernel_sigaction(KernelTask *task, uint64_t signal, uint64_t act, uint64
         update.mask &= ~KERNEL_SIGNAL_UNBLOCKABLE;
         *action = update;
         route(task->process, (int)signal);
+        if (signal == SIGCHLD_) kernel_process_sigchld_changed(task->process);
     }
     return 0;
 }
@@ -73,6 +75,7 @@ void kernel_signal_on_exec(KernelTask *task) {
         *action = (LinuxSigAction){0};
         if (handled) route(process, signal);
     }
+    kernel_process_sigchld_changed(process);
     task->altstack = (LinuxStackT){0};
     task->has_saved_mask = 0;
 }
@@ -405,7 +408,9 @@ int64_t kernel_sigtimedwait(KernelTask *task, uint64_t set, uint64_t info, uint6
     }
 }
 
-// Sends signal `signal` with `info` through the host (HostProc.send_signal).
+// Sends signal `signal` with `info` through the host (HostProc.send_signal): to the host identities
+// the process table gives the guest's ids (kernel_process_signal), or, without a table, to the
+// ids as they are.
 static int64_t send_from(KernelTask *task, HostSignalTarget kind, int64_t target, int64_t group, uint64_t signal,
                          LinuxSignalfdSiginfo *info) {
     const Host *host = task->process->host;
@@ -413,6 +418,8 @@ static int64_t send_from(KernelTask *task, HostSignalTarget kind, int64_t target
     if (kind == HOST_SIGNAL_PROCESS && target == INT32_MIN) return -LINUX_ESRCH; // no process group
     if (!host || !host->proc || !host->proc->send_signal) return -LINUX_ENOSYS;
     info->ssi_signo = (uint32_t)signal;
+    if (kernel_process_table(task->process))
+        return kernel_process_signal(task, kind, (int32_t)target, (int32_t)group, info);
     return host->proc->send_signal(task, kind, (int32_t)target, (int32_t)group, info);
 }
 

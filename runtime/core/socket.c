@@ -2,6 +2,7 @@
 #include "errno_map.h"
 #include "file_io.h"
 #include "netlink.h"
+#include "sys_process.h"
 
 #ifdef _WIN32
 #include <winsock2.h>
@@ -339,7 +340,7 @@ static int make_socketpair(const GuestSockets *sockets, const uint64_t args[6]) 
     if (fds[1] < 0) { guest_fd_close(sockets->files, fds[0]); return fds[1]; }
     for (size_t index = 0; index < 2; ++index) {
         SocketObject *object = guest_fd_get(sockets->files, fds[index])->metadata;
-        object->pair_creator = getpid();
+        object->pair_creator = kernel_current_pid();
     }
     memcpy(guest_memory_data(sockets->memory, args[3]), fds, sizeof(fds));
     return 0;

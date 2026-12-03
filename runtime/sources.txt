@@ -41,7 +41,8 @@ core/sys_signal.c
 core/file_io.c
 core/fd_events.c
 core/socket.c
-core/job_control.c
+core/process_table.c
+core/sys_process.c
 core/instance_local.c
 
 # Core files that only the macOS worker builds today.
@@ -62,7 +63,6 @@ host/posix/content_cache.c
 host/posix/host_file.c
 host/posix/host_events.c
 host/posix/dir_fs.c
-host/posix/host_instance.c
 
 [host-win32]
 include host/win32
