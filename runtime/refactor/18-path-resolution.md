@@ -78,7 +78,7 @@ Linux worker 的策略可以用 `ELFRUN_ROOT_CACHE=trust|revalidate|none` 覆盖
 | newfstatat | 56627 | 10809 |
 | lgetxattr | 52627 | 0 |
 | getuid、getgid | 各 53231 | 0 |
-| readlinkat | 4604 | 0 |
+| readlinkat、readlink | 4604 | 2009 |
 | 合计 | 496141 | 31150 |
 
 每次 guest 路径调用的 host 系统调用从约 42 次降到约 2.6 次，其中打开从约 11 次降到 0.24 次。
