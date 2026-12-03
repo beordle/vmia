@@ -299,6 +299,8 @@ typedef struct KernelCloneArgs {
 - Windows 上 `munmap`、`mremap` 不再因 futex 等待者返回 `EBUSY`。
 - Windows 上"写隐含读"的行为在 `mem_protect` 的实现里保留（宿主限制），但区域表里记录的是 guest 请求的权限。
 
+**进展。** `core/mm.c` 已有 `MmSpace` 和七个系统调用（`mm_map`、`mm_unmap`、`mm_protect`、`mm_remap`、`mm_advise`、`mm_mincore`、`mm_brk`），加上给加载器的 `mm_place`：参数校验、地址选择（提示地址、`MAP_FIXED`、`MAP_FIXED_NOREPLACE`、`MAP_32BIT`、自顶向下）、区域表（合并相邻同权限区域）、失效通知都在 core；宿主只实现 `MmHost` 的 `map`、`unmap`、`protect`、`advise`，可选的 `move`（Linux 用 `mremap`，没有时 core 映射新区、拷贝、解除旧区）。`mremap` 按 Linux：原地缩小只解除尾部，其余要求旧范围在一个映射内（否则 `EFAULT`），支持 `MREMAP_DONTUNMAP`。Linux worker（`linux/memory.c`）和 Windows 两个 worker（`windows/memory.c`）用它；Windows 的保留粒度（64K）在 `windows/memory.c` 内处理：一个区域可以跨多个保留，`windows/fork.c` 的快照按区域覆盖的每个保留记录。Windows 的 guest 区间里程序从三分之二处向下装入，`mmap` 从顶部向下，堆在第一个程序之上增长。macOS 和 Windows ARM64 的 `brk` 还没接入；文件映射（`map_file`）、`msync` 未做。单元测试在 `tests/core/test_mm.c`。
+
 **完成标准。** 8 个枚举项删除；`grep -n 'regions\[' macos/darwin_guest.c windows/memory.c windows/worker.c` 无结果（区域表只由 `core/mm.c` 修改）；平台代码里没有 `process->engine->invalidate` 以外的失效调用，且这些调用也都在 `core/`。
 
 **验证用例。** `fixtures/memory_permissions.c`、`fixtures/mmap_alias.c`；`rewrite.elf-jit-*` 中保留下来的用例；`node.*`（V8 大量使用 `mprotect`）；gVisor 的 `mmap`、`mprotect`、`mremap`、`munmap`、`brk`、`madvise`、`mincore`、`msync`。**必须**按 `PERFORMANCE_HANDOFF.md` 复测 Bun 和 Claude Code 的启动指标。

@@ -38,11 +38,11 @@
 
 | 问题 | 位置 | 处理 |
 | --- | --- | --- |
-| `brk` 在所有平台上都不增长，只返回保存的值 | `darwin_guest.c:2660`、`windows/worker.c:1375`、`aarch64_worker.c:380` | 阶段 4e 消除 |
-| Windows x64 上有 futex 等待者时 `munmap`、`mremap` 返回 `EBUSY`，Linux 不会 | `windows/worker.c:638`、`1368` | 阶段 4e 消除 |
-| Windows 上 `MAP_FIXED_NOREPLACE` 和 `mincore` 返回 `ENOSYS`；文件映射只支持私有的拷贝方式 | `windows/memory.c:79`、`83-92` | 阶段 4e 消除前两项；共享文件映射单独立项 |
-| 影子引擎模式下，Windows 仍把匿名的可执行映射在宿主上映射为可执行，虽然 guest 代码从不在那里直接运行 | `windows/memory.c:21-28` | 单独修 |
-| 区域表不合并相邻区域 | 各平台 | 阶段 4e 消除 |
+| `brk` 在 macOS 和 Windows ARM64 上不增长，只返回保存的值 | `darwin_guest.c:2660`、`aarch64_worker.c:380` | 阶段 4e 消除。Linux 和 Windows x64 已消除（`core/mm.c` 的 `mm_brk`，堆紧接程序最后一个段） |
+| ~~Windows x64 上有 futex 等待者时 `munmap`、`mremap` 返回 `EBUSY`，Linux 不会~~ | `windows/worker.c` | 已消除：等待者按地址登记，内存没了也继续等，直到被唤醒或超时，与 Linux 相同 |
+| ~~Windows 上 `MAP_FIXED_NOREPLACE` 和 `mincore` 返回 `ENOSYS`~~；文件映射只支持私有的拷贝方式 | `windows/memory.c` | 前两项已消除（`core/mm.c`）；共享文件映射单独立项 |
+| ~~影子引擎模式下，Windows 仍把匿名的可执行映射在宿主上映射为可执行，虽然 guest 代码从不在那里直接运行~~ | `windows/memory.c` | 已消除：`ExecHooks.translates_all` 为真时 `core/mm.c` 不向宿主要执行权限（Linux 同样） |
+| 区域表不合并相邻区域 | `macos/darwin_guest.c`、`fixed_native.c` | 阶段 4e 消除。Linux 和 Windows 已消除：`mm_record_*` 之后相邻同权限的区域合为一个，跨越多个映射的 `mremap` 因此按 Linux 返回 `EFAULT` |
 
 ## 线程和进程
 

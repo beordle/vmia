@@ -1,4 +1,5 @@
 #include "fork.h"
+#include "memory.h"
 #include "../core/errno_map.h"
 
 #define WIN32_LEAN_AND_MEAN
@@ -88,39 +89,46 @@ int windows_snapshot_inherit(WindowsSnapshot *snapshot, void *handle) {
     return 0;
 }
 
-// The host reservation (VirtualAlloc's allocation) that holds `address`, as {base, size}.
-static int reservation_of(uint64_t address, uint64_t reservation[2]) {
-    MEMORY_BASIC_INFORMATION info;
-    if (!VirtualQuery((void *)(uintptr_t)address, &info, sizeof(info)) || info.State == MEM_FREE) return 0;
-    uintptr_t base = (uintptr_t)info.AllocationBase, end = base;
-    while (VirtualQuery((void *)end, &info, sizeof(info)) && (uintptr_t)info.AllocationBase == base &&
-           info.State != MEM_FREE)
-        end = (uintptr_t)info.BaseAddress + info.RegionSize;
-    reservation[0] = base;
-    reservation[1] = end - base;
-    return end > base;
+// Adds to `list` each reservation that [start, end) lies in and the list does not have yet.
+static int add_reservations(uint64_t (**list)[2], size_t *count, size_t *capacity, uint64_t start, uint64_t end) {
+    for (uint64_t at = start; at < end;) {
+        uint64_t reservation[2];
+        if (!windows_reservation_of(at, reservation)) return -LINUX_EFAULT; // a guest page with no memory
+        size_t known = 0;
+        while (known < *count && (*list)[known][0] != reservation[0]) ++known;
+        if (known == *count) {
+            if (*count == *capacity) {
+                size_t grown = *capacity ? *capacity * 2 : 16;
+                uint64_t (*larger)[2] = realloc(*list, grown * sizeof(**list));
+                if (!larger) return -LINUX_ENOMEM;
+                *list = larger;
+                *capacity = grown;
+            }
+            (*list)[(*count)++][0] = reservation[0];
+            (*list)[*count - 1][1] = reservation[1];
+        }
+        at = reservation[0] + reservation[1];
+    }
+    return 0;
 }
 
 int windows_snapshot_add_memory(WindowsSnapshot *snapshot, const GuestMemory *memory) {
     size_t count = memory->region_count + 1;
     GuestRegion *regions = malloc(count * sizeof(*regions));
-    uint64_t (*reservations)[2] = malloc(count * sizeof(*reservations));
-    if (!regions || !reservations) {
-        free(regions);
-        free(reservations);
-        return -LINUX_ENOMEM;
-    }
+    if (!regions) return -LINUX_ENOMEM;
     regions[0] = memory->stack;
     memcpy(regions + 1, memory->regions, memory->region_count * sizeof(*regions));
-    size_t reserved = 0;
+    // A region may span several reservations (windows/memory.h).
+    uint64_t (*reservations)[2] = NULL;
+    size_t reserved = 0, capacity = 0;
     for (size_t index = 0; index < count; ++index) {
-        uint64_t reservation[2];
-        if (!regions[index].size || !reservation_of(regions[index].start.value, reservation)) continue;
-        size_t known = 0;
-        while (known < reserved && reservations[known][0] != reservation[0]) ++known;
-        if (known == reserved) {
-            reservations[reserved][0] = reservation[0];
-            reservations[reserved++][1] = reservation[1];
+        if (!regions[index].size) continue;
+        int error = add_reservations(&reservations, &reserved, &capacity, regions[index].start.value,
+                                     regions[index].start.value + regions[index].size);
+        if (error) {
+            free(regions);
+            free(reservations);
+            return error;
         }
     }
     int error = add_part(snapshot, RESERVATIONS, reservations, reserved * sizeof(*reservations), reservations);
@@ -277,15 +285,13 @@ int windows_snapshot_restore_memory(const WindowsSnapshotView *view, GuestMemory
         size_t size;
         contents = next_part(view, contents, CONTENTS, &size);
         void *start = (void *)(uintptr_t)region.start.value;
-        DWORD previous;
-        if (!contents || size != region.size ||
-            VirtualAlloc(start, size, MEM_COMMIT, PAGE_READWRITE) != start) {
+        if (!contents || size != region.size || windows_commit(region.start.value, size, PAGE_READWRITE)) {
             free(copy);
             return -1;
         }
         memcpy(start, contents, size);
         DWORD native = protection(region.permissions);
-        if ((native != PAGE_READWRITE && !VirtualProtect(start, size, native, &previous)) ||
+        if ((native != PAGE_READWRITE && windows_commit(region.start.value, size, native)) ||
             ((region.permissions & GUEST_EXEC) && !FlushInstructionCache(GetCurrentProcess(), start, size))) {
             free(copy);
             return -1;

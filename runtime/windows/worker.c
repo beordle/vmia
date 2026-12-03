@@ -507,16 +507,6 @@ static int64_t futex_guest(const uint64_t args[6]) {
     return result;
 }
 
-static int unmap_guest(uint64_t start, uint64_t size) {
-    uint64_t mask = worker.image.memory.page_size - 1;
-    if (size > UINT64_MAX - mask) return -LINUX_EINVAL;
-    size = (size + mask) & ~mask;
-    if (kernel_futex_has_waiter_in_range(&worker.futex, start, size))
-        return -LINUX_EBUSY;
-    exec_invalidate(start, size);
-    return windows_munmap(&worker.image.memory, &worker.image.allocations, start, size);
-}
-
 // ---- Threads and signals (windows/threads.h, windows/signals.h) -----------------------------------
 
 // A thread waiting for signals (rt_sigsuspend, pause, rt_sigtimedwait) holds the memory map's lock
@@ -710,16 +700,7 @@ static int64_t map_file(const uint64_t args[6], const FileContents *file) {
             elf_plan_destroy(&plan);
         }
 #endif
-        uint64_t request[6] = {args[0], size, 3, 0x22, 0, 0};
-        int64_t address = windows_mmap(&image->memory, &image->allocations, request);
-        if (address < 0) return address;
-        size_t available = file->size - args[5];
-        memcpy((void *)(uintptr_t)address, file->bytes + args[5], size < available ? size : available);
-        image->memory.regions[image->memory.region_count - 1].permissions &= ~GUEST_ANONYMOUS;
-        int result = windows_mprotect(&image->memory, address, size, args[2]);
-        if (!result) return address;
-        windows_munmap(&image->memory, &image->allocations, address, size);
-        return result;
+        return windows_mmap_copy(&image->memory, &image->allocations, args, file->bytes, file->size);
     }
     for (size_t index = 0; index < image->mapped_count; ++index) {
         MappedElf *library = &image->mapped[index];
@@ -751,15 +732,12 @@ static int64_t map_file(const uint64_t args[6], const FileContents *file) {
         return -13;
     }
     if (flags != MAP_BSS_FIXED) return -13;
-    exec_invalidate(args[0], size);
     return windows_mmap(&image->memory, &image->allocations, args);
 }
 
 static int64_t mmap_guest(const uint64_t args[6]) {
     uint64_t flags = args[3];
     if (flags != MAP_FILE_PRIVATE && flags != MAP_FILE_FIXED && flags != MAP_BSS_FIXED) {
-        if ((flags & 0x10) && args[0] && args[1])
-            exec_invalidate(args[0], args[1]);
         return windows_mmap(&worker.image.memory, &worker.image.allocations, args);
     }
     FileContents file = {0};
@@ -1135,23 +1113,20 @@ static int64_t operation(KernelTask *task, GuestOperation op, const uint64_t arg
     case GUEST_CLONE_THREAD: return clone_thread(args);
     case GUEST_FUTEX: return futex_guest(args);
     case GUEST_MMAP: return mmap_guest(args);
-    case GUEST_MPROTECT:
-        exec_invalidate(args[0], args[1]);
-        return windows_mprotect(&worker.image.memory, args[0], args[1], args[2]);
-    case GUEST_MUNMAP: return unmap_guest(args[0], args[1]);
-    case GUEST_MREMAP: {
-        uint64_t mask = worker.image.memory.page_size - 1;
-        uint64_t a_old = args[1] <= SIZE_MAX - mask ? ((args[1] + mask) & ~mask) : args[1];
-        if (a_old && kernel_futex_has_waiter_in_range(&worker.futex, args[0], a_old))
-            return -LINUX_EBUSY;
-        if (args[1]) exec_invalidate(args[0], args[1]);
-        return windows_mremap(&worker.image.memory, &worker.image.allocations, args);
+    case GUEST_MPROTECT: return windows_mprotect(&worker.image.memory, args[0], args[1], args[2]);
+    // Futex waiters on memory that is unmapped or moved keep waiting until they are woken or time
+    // out, as on Linux: the futex table is keyed by address.
+    case GUEST_MUNMAP: return windows_munmap(&worker.image.memory, &worker.image.allocations, args[0], args[1]);
+    case GUEST_MREMAP: return windows_mremap(&worker.image.memory, &worker.image.allocations, args);
+    case GUEST_BRK: {
+        // The heap starts where the program, the first image mapped, ends; a fork child knows both.
+        const MappedElf *program = &worker.image.mapped[0];
+        return (int64_t)windows_brk(&worker.image.memory, &worker.image.allocations,
+                                    (uintptr_t)program->base + program->size, &worker.image.brk, args[0]);
     }
-    case GUEST_BRK: return worker.image.brk;
     case GUEST_GETRANDOM: return guest_random(args);
-    case GUEST_MADVISE:
-        if (args[2] == 4) exec_invalidate(args[0], args[1]);
-        return windows_madvise(&worker.image.memory, args[0], args[1], args[2]);
+    case GUEST_MADVISE: return windows_madvise(&worker.image.memory, args[0], args[1], args[2]);
+    case GUEST_MINCORE: return windows_mincore(&worker.image.memory, args[0], args[1], args[2]);
     case GUEST_CLOCK_GETTIME: case GUEST_CLOCK_GETRES: case GUEST_GETTIMEOFDAY: case GUEST_TIME:
         return linux_clock_operation(&worker.image.memory, op, args, windows_sample_clock);
     case GUEST_NANOSLEEP: return guest_nanosleep(args[0], args[1]);
@@ -1252,7 +1227,7 @@ static int handle_syscall(GuestContext *regs) {
     // does a vfork child's exit, which becomes a process of its own (become_vfork_child).
     int vfork_exit = (call.number == 60 || call.number == 231 || call.number == 11) &&
                      kernel_vfork_active(&worker.process);
-    int memory_write = call.number == 9 || call.number == 10 || call.number == 11 ||
+    int memory_write = call.number == 9 || call.number == 10 || call.number == 11 || call.number == 12 ||
                        call.number == 25 || call.number == 28 || call.number == 59 ||
                        call.number == 56 || call.number == 57 || call.number == 58 || vfork_exit;
     int futex = call.number == 202;

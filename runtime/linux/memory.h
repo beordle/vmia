@@ -3,8 +3,8 @@
 
 // Guest memory on a Linux host. Guest addresses are host addresses: every guest mapping is a
 // host mapping at the same address, inside the guest window [low, high) below every host
-// mapping (linux/engine.h). The host changes the mapping first and then records it
-// in GuestMemory (core/mm.h), so the kernel layer sees exactly what is mapped.
+// mapping (linux/engine.h). The memory system calls are core/mm.h's on this window; this file
+// gives them the host's mmap, munmap, mprotect, madvise and mremap.
 //
 // Callers of the functions that change it hold the process lock (worker.c), so changes never
 // overlap. They also take `lock` for writing while they change the host's mappings and
@@ -36,6 +36,8 @@ int linux_memory_unmap(LinuxAddressSpace *space, uint64_t start, uint64_t size);
 int linux_memory_protect(LinuxAddressSpace *space, uint64_t start, uint64_t size, uint64_t protection);
 int64_t linux_memory_remap(LinuxAddressSpace *space, const uint64_t args[6]);
 int linux_memory_advise(LinuxAddressSpace *space, uint64_t start, uint64_t size, uint64_t advice);
+// mincore(2); it only reads, so it takes the read lock and may run beside readers.
+int linux_memory_mincore(LinuxAddressSpace *space, uint64_t start, uint64_t size, uint64_t vector);
 uint64_t linux_memory_brk(LinuxAddressSpace *space, uint64_t request);
 
 // Unmaps all guest memory, for execve.
