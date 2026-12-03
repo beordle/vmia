@@ -9,7 +9,9 @@
 
 enum { GUEST_EXEC = 1, GUEST_WRITE = 2, GUEST_READ = 4 };
 // GUEST_SHARED: a shared mapping (MAP_SHARED), which takes the whole granules it touches (core/mm.h).
-enum { GUEST_ANONYMOUS = 8, GUEST_SHADOW_EXEC = 16, GUEST_WIPEONFORK = 32, GUEST_SHARED = 64 };
+// GUEST_LOCKED: a locked mapping (MAP_LOCKED, Linux's VM_LOCKED), which msync(MS_INVALIDATE) and
+// madvise(MADV_DONTNEED) refuse.
+enum { GUEST_ANONYMOUS = 8, GUEST_SHADOW_EXEC = 16, GUEST_WIPEONFORK = 32, GUEST_SHARED = 64, GUEST_LOCKED = 128 };
 
 typedef struct {
     GuestAddress start;
