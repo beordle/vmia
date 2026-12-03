@@ -220,13 +220,10 @@ void guest_code_host_unblock(void) {
         if (release_watch(&code.watches[i])) abort();
 }
 
-static int no_thread_signal(void) { return 0; }
-
 const ExecHooks guest_code_exec_hooks = {
     .invalidate = guest_code_invalidate,
     .host_block = guest_code_host_block,
     .host_unblock = guest_code_host_unblock,
-    .thread_signal_pending = no_thread_signal,
 };
 
 int guest_code_write_fault(const GuestMemory *memory, uintptr_t address) {

@@ -1,9 +1,7 @@
 #include "fixed_native.h"
-#include "../arch/aarch64/shadow_emit.h"
+#include "../engine/shadow/aarch64.h"
 #include "../core/exec_hooks.h"
 #include "../core/errno_map.h"
-#include "../core/futex.h"
-#include "../core/signal.h"
 #include "../core/sys_signal.h"
 #include "../core/sys_task.h"
 #include "../core/vdso.h"
@@ -11,7 +9,6 @@
 #include "guest_futex.h"
 #include "jit_publish.h"
 #include "process.h"
-#include "signal_frame.h"
 
 #include <errno.h>
 #include <libkern/OSCacheControl.h>
@@ -48,28 +45,15 @@ static const uint64_t fn_hwcap = (UINT64_C(1) << 0) | (UINT64_C(1) << 1) |
 
 extern void aarch64_shadow_async_signal_trampoline(void);
 
-enum { FN_RT_QUEUE_CAP = 256 };
-
 typedef struct DarwinThread {
     AArch64ThreadState arch; // Must be first so AArch64ThreadState* == DarwinThread*.
     void *dispatch_stack;
     void *signal_stack;
-    pthread_t host_thread;
-    KernelTask task;
-    _Atomic uint64_t thread_pending;
-    LinuxSignalfdSiginfo thread_pending_info[64];
-    LinuxSignalfdSiginfo rt_queue[FN_RT_QUEUE_CAP];
-    unsigned rt_count;
-    _Atomic int async_kick;
-    LinuxStackT altstack;
-    int has_saved_sigmask;
-    uint64_t saved_sigmask;
+    DarwinGuestThread thread;
     uint64_t robust_list_head;
     uint64_t set_tid;
     uint64_t clear_tid;
     uint64_t start_pc;
-    unsigned tid;
-    struct DarwinThread *next_thread;
 } DarwinThread;
 
 typedef struct DarwinCodeBank {
@@ -115,23 +99,25 @@ static struct {
     uint64_t translated_pages, indirect_misses, direct_patches, syscalls;
     uint64_t rwx_write_faults, invalidated_pages;
     unsigned next_tid, threads;
-    DarwinThread *thread_list;
     int diagnostic_fd, trace, active, watch_enabled;
     int exec_pending;
-    GuestAddress pending_sp, pending_entry, vdso;
+    GuestAddress pending_sp, pending_entry;
 } engine;
 
-static _Thread_local DarwinThread *current_thread;
 static _Thread_local size_t host_scopes, blocked_scopes;
 
 int fixed_native_active(void) {
     return engine.active;
 }
 
-static int fixed_native_has_thread_pending(void) {
-    if (!current_thread) return 0;
-    uint64_t tp = atomic_load_explicit(&current_thread->thread_pending, memory_order_acquire);
-    return (tp & ~current_thread->task.signal_mask) != 0;
+// This engine's thread that runs `thread`, or NULL.
+static DarwinThread *engine_thread(DarwinGuestThread *thread) {
+    return thread ? (DarwinThread *)(void *)((char *)thread - offsetof(DarwinThread, thread)) : NULL;
+}
+
+// The engine's thread the calling host thread runs, or NULL.
+static DarwinThread *running_thread(void) {
+    return engine_thread(darwin_guest_thread_current());
 }
 
 static int host_permissions(unsigned guest) {
@@ -309,7 +295,7 @@ const char *fixed_native_install(GuestMemory *memory, const ElfImage *program, c
             guest_vdso_set_clock(vdso_page, freq, cnt, mono_ns, rt_ns);
             mprotect(vdso_page, page, PROT_READ);
             vdso_addr.value = (uintptr_t)vdso_page;
-            engine.vdso = vdso_addr;
+            darwin_guest_process()->vdso_sigreturn = guest_vdso_arm64_sigreturn(vdso_addr).value;
             regions[count] = (GuestRegion){vdso_addr, page, GUEST_READ | GUEST_EXEC};
             memory->region_count = count + 1;
         } else {
@@ -748,7 +734,7 @@ static int allocate_thread_state(DarwinThread **out) {
     DarwinThread *st = NULL;
     if (posix_memalign((void **)&st, 64, sizeof(*st))) return -1;
     memset(st, 0, sizeof(*st));
-    st->task = (KernelTask){.process = darwin_guest_process()};
+    st->thread.task = (KernelTask){.process = darwin_guest_process()};
     void *dstack = mmap(NULL, FN_DISPATCH_STACK_SIZE, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
     void *sstack = mmap(NULL, FN_SIGNAL_STACK_SIZE, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
     if (dstack == MAP_FAILED || sstack == MAP_FAILED) {
@@ -762,42 +748,27 @@ static int allocate_thread_state(DarwinThread **out) {
     st->signal_stack = sstack;
     st->arch.fixed_bias = engine.fixed_bias;
     st->arch.table_base = (uintptr_t)shadow_table;
-    st->altstack = (LinuxStackT){.ss_sp = 0, .ss_flags = LINUX_SS_DISABLE, ._pad = 0, .ss_size = 0};
-    atomic_init(&st->thread_pending, 0);
-    atomic_init(&st->async_kick, 0);
     *out = st;
     return 0;
 }
 
-static void register_thread_locked(DarwinThread *t) {
-    t->next_thread = engine.thread_list;
-    engine.thread_list = t;
+static DarwinThread *find_thread_by_tid_locked(int32_t tid) {
+    return engine_thread(darwin_guest_thread_find(tid));
 }
 
-static void unregister_thread_locked(DarwinThread *t) {
-    DarwinThread **link = &engine.thread_list;
-    while (*link) {
-        if (*link == t) { *link = t->next_thread; t->next_thread = NULL; return; }
-        link = &(*link)->next_thread;
-    }
-}
-
-static DarwinThread *find_thread_by_tid_locked(unsigned tid) {
-    for (DarwinThread *t = engine.thread_list; t; t = t->next_thread)
-        if (t->tid == tid) return t;
-    return NULL;
+// The host thread runs the guest thread on its own alternate stack, for the host's handlers.
+static void enter_thread(DarwinThread *st) {
+    stack_t alt = {.ss_sp = st->signal_stack, .ss_size = FN_SIGNAL_STACK_SIZE};
+    if (sigaltstack(&alt, NULL)) _exit(125);
+    darwin_guest_thread_enter(&st->thread);
 }
 
 static void *fn_thread_start(void *opaque) {
     DarwinThread *st = opaque;
-    current_thread = st;
-    st->host_thread = pthread_self();
-    darwin_guest_attach_task(&st->task);
-    stack_t alt = {.ss_sp = st->signal_stack, .ss_size = FN_SIGNAL_STACK_SIZE};
-    if (sigaltstack(&alt, NULL)) _exit(125);
+    enter_thread(st);
     pthread_mutex_lock(engine.lock);
     if (st->set_tid && writable_tid(engine.memory, st->set_tid))
-        publish_tid(engine.memory, st->set_tid, st->tid);
+        publish_tid(engine.memory, st->set_tid, (uint32_t)st->thread.tid);
     uintptr_t shadow = enter_guest_pc_locked(&st->arch, st->start_pc);
     pthread_mutex_unlock(engine.lock);
     if (!shadow) _exit(139);
@@ -832,454 +803,75 @@ static int64_t fn_clone_thread(DarwinThread *parent, uint64_t next_pc, const uin
     child->arch.saved_fpcr = parent->arch.saved_fpcr;
     child->arch.saved_fpsr = parent->arch.saved_fpsr;
     child->arch.tls = (flags & SETTLS) ? args[3] : parent->arch.tls;
-    kernel_task_clone(&child->task, &parent->task);
+    kernel_task_clone(&child->thread.task, &parent->thread.task);
     child->set_tid = (flags & CHILD_SETTID) ? args[4] : 0;
     child->clear_tid = (flags & CHILD_CLEARTID) ? args[4] : 0;
     child->start_pc = next_pc;
-    child->tid = ++engine.next_tid;
+    child->thread.tid = (int32_t)++engine.next_tid;
 
     pthread_t thread;
-    int err = pthread_create(&thread, NULL, fn_thread_start, child);
+    int err = darwin_guest_create_host_thread(&thread, fn_thread_start, child);
     if (err) {
         munmap(child->dispatch_stack, FN_DISPATCH_STACK_SIZE);
         munmap(child->signal_stack, FN_SIGNAL_STACK_SIZE);
         free(child);
         return -darwin_linux_errno(err);
     }
-    child->host_thread = thread;
-    register_thread_locked(child);
+    darwin_guest_thread_attach(&child->thread, thread);
     pthread_detach(thread);
     ++engine.threads;
-    if (flags & PARENT_SETTID) publish_tid(memory, args[2], child->tid);
-    return child->tid;
+    if (flags & PARENT_SETTID) publish_tid(memory, args[2], (uint32_t)child->thread.tid);
+    return child->thread.tid;
 }
 
-static void fn_arch_to_mcontext(const AArch64ThreadState *arch, uint64_t pc,
-                                _STRUCT_MCONTEXT64 *mc, uint64_t *x18_out) {
-    memset(mc, 0, sizeof(*mc));
-    for (int i = 0; i < 29; ++i) mc->__ss.__x[i] = arch->saved_x[i];
-    mc->__ss.__x[18] = arch->virt_x[0];
-    mc->__ss.__x[26] = arch->virt_x[1];
-    mc->__ss.__x[27] = arch->virt_x[2];
-    mc->__ss.__x[28] = arch->virt_x[3];
-    mc->__ss.__fp = arch->saved_x[29];
-    mc->__ss.__lr = arch->saved_x[30];
-    mc->__ss.__sp = arch->saved_sp;
-    mc->__ss.__pc = pc;
-    mc->__ss.__cpsr = (uint32_t)arch->saved_nzcv;
-    memcpy(mc->__ns.__v, arch->saved_v, sizeof(arch->saved_v));
-    mc->__ns.__fpcr = (uint32_t)arch->saved_fpcr;
-    mc->__ns.__fpsr = (uint32_t)arch->saved_fpsr;
-    *x18_out = arch->virt_x[0];
-}
-
-static void fn_mcontext_to_arch(const _STRUCT_MCONTEXT64 *mc, uint64_t x18,
-                                AArch64ThreadState *arch, uint64_t *pc_out) {
-    for (int i = 0; i < 29; ++i) arch->saved_x[i] = mc->__ss.__x[i];
-    arch->virt_x[0] = x18;
-    arch->virt_x[1] = mc->__ss.__x[26];
-    arch->virt_x[2] = mc->__ss.__x[27];
-    arch->virt_x[3] = mc->__ss.__x[28];
-    arch->saved_x[29] = mc->__ss.__fp;
-    arch->saved_x[30] = mc->__ss.__lr;
-    arch->saved_sp = mc->__ss.__sp;
-    arch->saved_nzcv = mc->__ss.__cpsr;
-    memcpy(arch->saved_v, mc->__ns.__v, sizeof(arch->saved_v));
-    arch->saved_fpcr = mc->__ns.__fpcr;
-    arch->saved_fpsr = mc->__ns.__fpsr;
-    *pc_out = mc->__ss.__pc;
-}
-
-static void fn_terminate_by_signal(int lsig) {
+// Ends the process as killed by Linux signal `signal`, as the host's default action does.
+static _Noreturn void terminate_by_signal(int signal) {
     report_stats();
-    int dsig = darwin_linux_to_darwin_sig(lsig);
-    if (dsig > 0) {
-        signal(dsig, SIG_DFL);
-        sigset_t unblock;
-        sigemptyset(&unblock);
-        sigaddset(&unblock, dsig);
-        pthread_sigmask(SIG_UNBLOCK, &unblock, NULL);
-        raise(dsig);
-    }
-    _exit(128 + (lsig & 0x7f));
+    darwin_guest_process()->host->proc->default_action(signal);
+    _exit(128 + signal);
 }
 
-static int fn_dequeue_signal_locked(DarwinThread *state, LinuxSigAction *action,
-                                    uint64_t *prev_mask, LinuxSignalfdSiginfo *info_out) {
-    darwin_guest_drain_host_signals();
-    uint64_t mask = state->task.signal_mask;
-    for (;;) {
-        uint64_t tp = atomic_load_explicit(&state->thread_pending, memory_order_acquire);
-        uint64_t ready_std = tp & UINT64_C(0x7fffffff) & ~mask;
-        if (ready_std) {
-            unsigned idx = (unsigned)__builtin_ctzll(ready_std);
-            uint64_t bit = UINT64_C(1) << idx;
-            atomic_fetch_and_explicit(&state->thread_pending, ~bit, memory_order_acq_rel);
-            int number = (int)(idx + 1);
-            *action = darwin_guest_get_sigaction(number);
-            if (action->handler == 1 && number != 9 && number != 19) continue;
-            *prev_mask = state->has_saved_sigmask ? state->saved_sigmask : mask;
-            state->has_saved_sigmask = 0;
-            if (info_out) *info_out = state->thread_pending_info[idx];
-            if (action->handler > 1) {
-                if (action->flags & LINUX_SA_RESETHAND) darwin_guest_reset_sigaction(number);
-                uint64_t next_mask = mask | action->mask | ((action->flags & LINUX_SA_NODEFER) ? 0 : bit);
-                kernel_signal_swap_mask(&state->task, next_mask);
-            }
-            return number;
-        }
-        // Check queued real-time signals (32..64) in FIFO order, honoring mask.
-        if (state->rt_count) {
-            unsigned pick = state->rt_count;
-            for (unsigned i = 0; i < state->rt_count; ++i) {
-                int s = (int)state->rt_queue[i].ssi_signo;
-                if (s >= 32 && s <= 64 && !(mask & (UINT64_C(1) << (unsigned)(s - 1)))) {
-                    pick = i;
-                    break;
-                }
-            }
-            if (pick < state->rt_count) {
-                LinuxSignalfdSiginfo qinfo = state->rt_queue[pick];
-                int number = (int)qinfo.ssi_signo;
-                uint64_t bit = UINT64_C(1) << (unsigned)(number - 1);
-                if (pick + 1 < state->rt_count)
-                    memmove(&state->rt_queue[pick], &state->rt_queue[pick + 1],
-                            (state->rt_count - pick - 1) * sizeof(state->rt_queue[0]));
-                --state->rt_count;
-                int still_has = 0;
-                for (unsigned i = 0; i < state->rt_count; ++i)
-                    if ((int)state->rt_queue[i].ssi_signo == number) { still_has = 1; break; }
-                if (!still_has)
-                    atomic_fetch_and_explicit(&state->thread_pending, ~bit, memory_order_acq_rel);
-                *action = darwin_guest_get_sigaction(number);
-                if (action->handler == 1) continue;
-                *prev_mask = state->has_saved_sigmask ? state->saved_sigmask : mask;
-                state->has_saved_sigmask = 0;
-                if (info_out) *info_out = qinfo;
-                if (action->handler > 1) {
-                    if (action->flags & LINUX_SA_RESETHAND) darwin_guest_reset_sigaction(number);
-                    uint64_t next_mask = mask | action->mask | ((action->flags & LINUX_SA_NODEFER) ? 0 : bit);
-                    kernel_signal_swap_mask(&state->task, next_mask);
-                }
-                return number;
-            }
-        }
-        int number = darwin_guest_next_signal_info(action, prev_mask, info_out);
-        if (!number) {
-            if (state->has_saved_sigmask) {
-                kernel_signal_swap_mask(&state->task, state->saved_sigmask);
-                state->has_saved_sigmask = 0;
-            }
-            return 0;
-        }
-        if (state->has_saved_sigmask) {
-            *prev_mask = state->saved_sigmask;
-            state->has_saved_sigmask = 0;
-        }
-        return number;
-    }
-}
-
-static int fn_has_deliverable_signal_locked(DarwinThread *state) {
-    darwin_guest_drain_host_signals();
-    uint64_t mask = state->task.signal_mask;
-    uint64_t pend = atomic_load_explicit(&state->thread_pending, memory_order_acquire) |
-                    darwin_guest_pending_signals();
-    return (pend & ~mask) != 0;
-}
-
-static void fn_deliver_signal(DarwinThread *state, uint64_t *next_pc,
-                              int can_restart, uint64_t orig_x0) {
-    AArch64ThreadState *arch = &state->arch;
-    LinuxSigAction action;
-    uint64_t prev_mask;
-    LinuxSignalfdSiginfo info;
-    int number;
-    while ((number = fn_dequeue_signal_locked(state, &action, &prev_mask, &info))) {
-        if (!action.handler) {
-            if (number == 17 || number == 18 || number == 23 || number == 28) continue;
-            if (number == 19 || number == 20 || number == 21 || number == 22) {
-                int dsig = darwin_linux_to_darwin_sig(number);
-                if (dsig > 0) {
-                    signal(dsig, SIG_DFL);
-                    raise(dsig);
-                }
-                continue;
-            }
-            fn_terminate_by_signal(number);
-        }
-        if (action.handler == 1) continue;
-        if (can_restart && (action.flags & LINUX_SA_RESTART)) {
-            arch->saved_x[0] = orig_x0;
-            *next_pc -= 4;
-        }
-        _STRUCT_MCONTEXT64 mc;
-        uint64_t x18 = 0;
-        fn_arch_to_mcontext(arch, *next_pc, &mc, &x18);
-        if (darwin_signal_enter_ex(engine.memory, &mc, x18, number, &action, prev_mask,
-                                   guest_vdso_arm64_sigreturn(engine.vdso), &info, &state->altstack))
-            fn_terminate_by_signal(11);
-        fn_mcontext_to_arch(&mc, x18, arch, next_pc);
-        return;
-    }
+// Delivers the signals the thread can take where its guest code stopped at `pc` (a system call
+// ended there, or a host signal interrupted it), its registers in arch: handlers entered, the
+// interrupted call restarted or failed. Returns where the guest goes on.
+static uint64_t deliver_signals(DarwinThread *state, uint64_t pc) {
+    GuestContext regs;
+    aarch64_shadow_save_context(&regs, &state->arch, pc);
+    state->thread.task.regs = &regs;
+    kernel_signal_deliver(&state->thread.task);
+    return aarch64_shadow_load_context(&state->arch, &regs);
 }
 
 uintptr_t aarch64_shadow_handle_async_signal(AArch64ThreadState *arch_state, uint64_t guest_pc) {
     DarwinThread *state = (DarwinThread *)arch_state;
     pthread_mutex_lock(engine.lock);
-    fn_deliver_signal(state, &guest_pc, 0, 0);
+    guest_pc = deliver_signals(state, guest_pc);
     uintptr_t shadow = enter_guest_pc_locked(arch_state, guest_pc);
     pthread_mutex_unlock(engine.lock);
     if (!shadow) fatal_guest_stop(guest_pc, guest_pc, SIGSEGV, "invalid async signal target PC");
     return shadow;
 }
 
-static int64_t fn_sigaltstack_locked(DarwinThread *state, uint64_t ss_addr, uint64_t old_addr) {
-    int on_stack = darwin_signal_on_altstack(state->arch.saved_sp, &state->altstack);
-    if (old_addr) {
-        LinuxStackT old = state->altstack;
-        if (on_stack) old.ss_flags |= LINUX_SS_ONSTACK;
-        if (guest_memory_prefix(engine.memory, (GuestAddress){old_addr}, sizeof(old), GUEST_WRITE) != sizeof(old))
-            return -LINUX_EFAULT;
-        memcpy(guest_memory_data(engine.memory, old_addr), &old, sizeof(old));
-    }
-    if (ss_addr) {
-        LinuxStackT next;
-        if (guest_memory_prefix(engine.memory, (GuestAddress){ss_addr}, sizeof(next), GUEST_READ) != sizeof(next))
-            return -LINUX_EFAULT;
-        memcpy(&next, guest_memory_data(engine.memory, ss_addr), sizeof(next));
-        if (next.ss_flags & ~(LINUX_SS_DISABLE | LINUX_SS_ONSTACK)) return -LINUX_EINVAL;
-        if (on_stack) return -LINUX_EPERM;
-        if (next.ss_flags & LINUX_SS_DISABLE) {
-            state->altstack = (LinuxStackT){.ss_sp = 0, .ss_flags = LINUX_SS_DISABLE, ._pad = 0, .ss_size = 0};
-        } else {
-            if (next.ss_size < LINUX_MINSIGSTKSZ_ARM64) return -LINUX_ENOMEM;
-            state->altstack = (LinuxStackT){.ss_sp = next.ss_sp, .ss_flags = 0, ._pad = 0, .ss_size = next.ss_size};
-        }
-    }
-    return 0;
-}
-
-static int64_t fn_kill_locked(DarwinThread *state, int kind, int32_t tgid, int32_t tid, int32_t sig) {
-    if (sig < 0 || sig > 64) return -LINUX_EINVAL;
-    if (kind == 1 || kind == 2) {
-        // tkill(tid, sig) or tgkill(tgid, tid, sig)
-        if (kind == 2 && tgid <= 0) return -LINUX_EINVAL;
-        if (tid <= 0) return -LINUX_EINVAL;
-        if (kind == 2 && tgid != getpid()) return -LINUX_ESRCH;
-        DarwinThread *target = find_thread_by_tid_locked((unsigned)tid);
-        if (!target) return -LINUX_ESRCH;
-        if (sig == 0) return 0;
-        if (sig == 9) fn_terminate_by_signal(9);
-        unsigned idx = (unsigned)(sig - 1);
-        LinuxSignalfdSiginfo qinfo = {
-            .ssi_signo = (uint32_t)sig,
-            .ssi_code = LINUX_SI_TKILL,
-            .ssi_pid = (uint32_t)getpid(),
-            .ssi_uid = guest_effective_uid(),
-        };
-        if (sig >= 32) {
-            if (target->rt_count < FN_RT_QUEUE_CAP)
-                target->rt_queue[target->rt_count++] = qinfo;
-        } else {
-            target->thread_pending_info[idx] = qinfo;
-        }
-        atomic_fetch_or_explicit(&target->thread_pending, UINT64_C(1) << idx, memory_order_release);
-        kernel_signal_notify_waiters(darwin_guest_signal_state());
-        darwin_futex_interrupt_tid(target->tid);
-        if (target != state) {
-            atomic_store_explicit(&target->async_kick, 1, memory_order_release);
-            pthread_kill(target->host_thread, SIGURG);
-        }
-        return 0;
-    }
-    // kill(pid, sig)
-    if (tgid == 0 || tgid == getpid()) {
-        if (sig == 0) return 0;
-        if (sig == 9) fn_terminate_by_signal(9);
-        kernel_signal_queue(darwin_guest_signal_state(), sig, (uint32_t)getpid(),
-                            guest_effective_uid(), LINUX_SI_USER);
-        darwin_futex_interrupt_all();
-        uint64_t bit = UINT64_C(1) << (unsigned)(sig - 1);
-        if (state->task.signal_mask & bit) {
-            for (DarwinThread *t = engine.thread_list; t; t = t->next_thread) {
-                if (t != state && !(t->task.signal_mask & bit)) {
-                    atomic_store_explicit(&t->async_kick, 1, memory_order_release);
-                    pthread_kill(t->host_thread, SIGURG);
-                    break;
-                }
-            }
-        }
-        return 0;
-    }
-    if (tgid < 0) return -LINUX_ESRCH;
-    int dsig = sig ? darwin_linux_to_darwin_sig(sig) : 0;
-    if (sig > 31) return 0;
-    return kill((pid_t)tgid, dsig) ? -darwin_linux_errno(errno) : 0;
-}
-
-static int64_t fn_rt_sigqueueinfo_locked(DarwinThread *state, int is_tg,
-                                         int32_t tgid, int32_t tid, int32_t sig, uint64_t uinfo_addr) {
-    if (sig < 0 || sig > 64) return -LINUX_EINVAL;
-    if (tgid <= 0 || (is_tg && tid <= 0)) return -LINUX_EINVAL;
-    unsigned char raw[128];
-    if (guest_memory_prefix(engine.memory, (GuestAddress){uinfo_addr}, sizeof(raw), GUEST_READ) != sizeof(raw))
-        return -LINUX_EFAULT;
-    memcpy(raw, guest_memory_data(engine.memory, uinfo_addr), sizeof(raw));
-    int32_t si_code = 0, si_pid = 0;
-    uint32_t si_uid = 0;
-    uint64_t si_ptr = 0;
-    memcpy(&si_code, raw + 8, sizeof(si_code));
-    memcpy(&si_pid, raw + 16, sizeof(si_pid));
-    memcpy(&si_uid, raw + 20, sizeof(si_uid));
-    memcpy(&si_ptr, raw + 24, sizeof(si_ptr));
-    if (tgid != getpid() && (si_code >= 0 || si_code == LINUX_SI_TKILL))
-        return -LINUX_EPERM;
-    if (tgid == getpid()) {
-        DarwinThread *target = is_tg ? find_thread_by_tid_locked((unsigned)tid) : state;
-        if (!target) return -LINUX_ESRCH;
-        if (sig == 0) return 0;
-        if (sig == 9) fn_terminate_by_signal(9);
-        unsigned idx = (unsigned)(sig - 1);
-        LinuxSignalfdSiginfo qinfo = {
-            .ssi_signo = (uint32_t)sig,
-            .ssi_code = si_code,
-            .ssi_pid = (uint32_t)(si_pid ? si_pid : getpid()),
-            .ssi_uid = si_uid,
-            .ssi_int = (int32_t)si_ptr,
-            .ssi_ptr = si_ptr,
-        };
-        if (sig >= 32) {
-            if (target->rt_count < FN_RT_QUEUE_CAP)
-                target->rt_queue[target->rt_count++] = qinfo;
-        } else {
-            target->thread_pending_info[idx] = qinfo;
-        }
-        atomic_fetch_or_explicit(&target->thread_pending, UINT64_C(1) << idx, memory_order_release);
-        kernel_signal_notify_waiters(darwin_guest_signal_state());
-        darwin_futex_interrupt_tid(target->tid);
-        if (target != state) {
-            atomic_store_explicit(&target->async_kick, 1, memory_order_release);
-            pthread_kill(target->host_thread, SIGURG);
-        }
-        return 0;
-    }
-    if (sig == 0) return kill((pid_t)tgid, 0) ? -darwin_linux_errno(errno) : 0;
-    if (sig > 31) return kill((pid_t)tgid, 0) ? -darwin_linux_errno(errno) : 0;
-    int dsig = darwin_linux_to_darwin_sig(sig);
-    return kill((pid_t)tgid, dsig) ? -darwin_linux_errno(errno) : 0;
-}
-
-static int64_t fn_sigtimedwait_locked(DarwinThread *state, const uint64_t args[6]) {
-    if (args[3] != sizeof(uint64_t)) return -LINUX_EINVAL;
-    uint64_t wanted = 0;
-    if (guest_memory_prefix(engine.memory, (GuestAddress){args[0]}, sizeof(wanted), GUEST_READ) != sizeof(wanted))
-        return -LINUX_EFAULT;
-    memcpy(&wanted, guest_memory_data(engine.memory, args[0]), sizeof(wanted));
-    wanted &= ~((UINT64_C(1) << 8) | (UINT64_C(1) << 18));
-
-    int has_timeout = (args[2] != 0);
-    struct timespec abs_dl = {0, 0};
-    if (has_timeout) {
-        int64_t ts[2];
-        if (guest_memory_prefix(engine.memory, (GuestAddress){args[2]}, sizeof(ts), GUEST_READ) != sizeof(ts))
-            return -LINUX_EFAULT;
-        if (ts[0] < 0 || ts[1] < 0 || ts[1] >= 1000000000) return -LINUX_EINVAL;
-        clock_gettime(CLOCK_REALTIME, &abs_dl);
-        abs_dl.tv_sec += (time_t)ts[0];
-        abs_dl.tv_nsec += (long)ts[1];
-        if (abs_dl.tv_nsec >= 1000000000L) { abs_dl.tv_sec += 1; abs_dl.tv_nsec -= 1000000000L; }
-    }
-
-    KernelSignalState *ss = darwin_guest_signal_state();
-    for (;;) {
-        darwin_guest_drain_host_signals();
-        LinuxSignalfdSiginfo info = {0};
-        int got = 0;
-        uint64_t tp = atomic_load_explicit(&state->thread_pending, memory_order_acquire);
-        if (tp & wanted) {
-            unsigned idx = (unsigned)__builtin_ctzll(tp & wanted);
-            atomic_fetch_and_explicit(&state->thread_pending, ~(UINT64_C(1) << idx), memory_order_acq_rel);
-            info = state->thread_pending_info[idx];
-            got = (int)(idx + 1);
-        } else {
-            got = kernel_signal_dequeue_set(ss, wanted, &info);
-        }
-        if (got) {
-            if (args[1]) {
-                struct { int32_t signo, err, code, pad, pid; uint32_t uid; unsigned char rest[104]; } si;
-                memset(&si, 0, sizeof(si));
-                si.signo = got;
-                si.code = info.ssi_code;
-                si.pid = (int32_t)info.ssi_pid;
-                si.uid = info.ssi_uid;
-                if (guest_memory_prefix(engine.memory, (GuestAddress){args[1]}, sizeof(si), GUEST_WRITE) != sizeof(si))
-                    return -LINUX_EFAULT;
-                memcpy(guest_memory_data(engine.memory, args[1]), &si, sizeof(si));
-            }
-            return got;
-        }
-        uint64_t other_unblocked = (tp | darwin_guest_pending_signals()) & ~state->task.signal_mask & ~wanted;
-        if (other_unblocked) return -LINUX_EINTR;
-        if (has_timeout) {
-            struct timespec now;
-            clock_gettime(CLOCK_REALTIME, &now);
-            if (now.tv_sec > abs_dl.tv_sec ||
-                (now.tv_sec == abs_dl.tv_sec && now.tv_nsec >= abs_dl.tv_nsec))
-                return -LINUX_EAGAIN;
-        }
-        pthread_mutex_lock(&ss->lock);
-        pthread_mutex_unlock(engine.lock);
-        struct timespec step;
-        clock_gettime(CLOCK_REALTIME, &step);
-        step.tv_nsec += 5000000L; // 5ms poll ceiling so host cross-process signals are drained promptly
-        if (step.tv_nsec >= 1000000000L) { step.tv_sec += 1; step.tv_nsec -= 1000000000L; }
-        if (has_timeout && (abs_dl.tv_sec < step.tv_sec ||
-            (abs_dl.tv_sec == step.tv_sec && abs_dl.tv_nsec < step.tv_nsec)))
-            step = abs_dl;
-        pthread_cond_timedwait(&ss->changed, &ss->lock, &step);
-        pthread_mutex_unlock(&ss->lock);
-        pthread_mutex_lock(engine.lock);
-    }
-}
-
-static int64_t fn_sigsuspend_locked(DarwinThread *state, const uint64_t args[6]) {
-    if (args[1] != sizeof(uint64_t)) return -LINUX_EINVAL;
-    uint64_t temp_mask = 0;
-    if (guest_memory_prefix(engine.memory, (GuestAddress){args[0]}, sizeof(temp_mask), GUEST_READ) != sizeof(temp_mask))
-        return -LINUX_EFAULT;
-    memcpy(&temp_mask, guest_memory_data(engine.memory, args[0]), sizeof(temp_mask));
-    state->saved_sigmask = kernel_signal_swap_mask(&state->task, temp_mask);
-    state->has_saved_sigmask = 1;
-    KernelSignalState *ss = darwin_guest_signal_state();
-    for (;;) {
-        if (fn_has_deliverable_signal_locked(state)) return -LINUX_EINTR;
-        pthread_mutex_lock(&ss->lock);
-        pthread_mutex_unlock(engine.lock);
-        struct timespec step;
-        clock_gettime(CLOCK_REALTIME, &step);
-        step.tv_nsec += 5000000L;
-        if (step.tv_nsec >= 1000000000L) { step.tv_sec += 1; step.tv_nsec -= 1000000000L; }
-        pthread_cond_timedwait(&ss->changed, &ss->lock, &step);
-        pthread_mutex_unlock(&ss->lock);
-        pthread_mutex_lock(engine.lock);
-    }
-}
-
 uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t next_pc) {
     DarwinThread *state = (DarwinThread *)arch_state;
+    KernelTask *task = &state->thread.task;
     GuestSyscall call = {.number = arch_state->saved_x[8]};
     for (int i = 0; i < 6; ++i) call.args[i] = arch_state->saved_x[i];
 
     if (call.number == 113 && (call.args[0] <= 7) && call.args[1]) {
         pthread_mutex_lock(engine.lock);
         ++engine.syscalls;
-        GuestSyscallResult res = linux_aarch64_syscall(&state->task, &darwin_guest_host, &call);
+        GuestSyscallResult res = linux_aarch64_syscall(task, &darwin_guest_host, &call);
         arch_state->saved_x[0] = (uint64_t)res.value;
         uintptr_t shadow = enter_guest_pc_locked(arch_state, next_pc);
         pthread_mutex_unlock(engine.lock);
         return shadow;
     }
+
+    // The registers as the call found them, for what it changes (core/sys_signal.h).
+    GuestContext regs;
+    aarch64_shadow_save_context(&regs, arch_state, next_pc);
+    call.regs = &regs;
 
     pthread_mutex_lock(engine.lock);
     ++engine.syscalls;
@@ -1321,33 +913,23 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
     GuestSyscallResult result = {0};
     switch (call.number) {
     case 73: // ppoll (check pending signals before blocking pause()/ppoll(0,0,0,0))
-        if (call.args[1] == 0 && !call.args[2] && fn_has_deliverable_signal_locked(state)) {
+        if (call.args[1] == 0 && !call.args[2] && kernel_signal_deliverable(task)) {
             result.value = -LINUX_EINTR;
         } else {
-            result = linux_aarch64_syscall(&state->task, &darwin_guest_host, &call);
+            result = linux_aarch64_syscall(task, &darwin_guest_host, &call);
         }
         break;
     case 96:
         state->clear_tid = call.args[0];
-        result.value = state->tid;
+        result.value = state->thread.tid;
         break;
-    case 98: { // futex with per-TID ownership and pre-sleep signal check
-        uint32_t fcmd = (uint32_t)call.args[1] & ~(uint32_t)(KERNEL_FUTEX_PRIVATE_FLAG | KERNEL_FUTEX_CLOCK_REALTIME);
-        if ((fcmd == KERNEL_FUTEX_WAIT || fcmd == KERNEL_FUTEX_WAIT_BITSET) &&
-            fn_has_deliverable_signal_locked(state)) {
-            result.value = -LINUX_EINTR;
-        } else {
-            result.value = darwin_futex_tid(engine.memory, engine.lock, call.args, state->tid);
-        }
-        break;
-    }
     case 99: // set_robust_list
         if (call.args[1] != 24) result.value = -LINUX_EINVAL;
         else { state->robust_list_head = call.args[0]; result.value = 0; }
         break;
     case 100: { // get_robust_list
         int32_t pid = (int32_t)call.args[0];
-        DarwinThread *t = (pid == 0) ? state : (pid > 0 ? find_thread_by_tid_locked((unsigned)pid) : NULL);
+        DarwinThread *t = (pid == 0) ? state : (pid > 0 ? find_thread_by_tid_locked(pid) : NULL);
         if (!t) { result.value = -LINUX_ESRCH; break; }
         uint64_t head = t->robust_list_head, len = 24;
         if (guest_memory_prefix(engine.memory, (GuestAddress){call.args[1]}, 8, GUEST_WRITE) != 8 ||
@@ -1361,59 +943,11 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
         break;
     }
     case 178:
-        result.value = state->tid;
+        result.value = state->thread.tid;
         break;
     case 123:
         result.value = fn_affinity(engine.memory, call.args);
         break;
-    case 129: // kill
-        result.value = fn_kill_locked(state, 0, (int32_t)call.args[0], 0, (int32_t)call.args[1]);
-        break;
-    case 130: // tkill
-        result.value = fn_kill_locked(state, 1, getpid(), (int32_t)call.args[0], (int32_t)call.args[1]);
-        break;
-    case 131: // tgkill
-        result.value = fn_kill_locked(state, 2, (int32_t)call.args[0], (int32_t)call.args[1], (int32_t)call.args[2]);
-        break;
-    case 132: // sigaltstack
-        result.value = fn_sigaltstack_locked(state, call.args[0], call.args[1]);
-        break;
-    case 133: // rt_sigsuspend
-        result.value = fn_sigsuspend_locked(state, call.args);
-        break;
-    case 136: { // rt_sigpending
-        if (call.args[1] != sizeof(uint64_t)) { result.value = -LINUX_EINVAL; break; }
-        uint64_t pend = (atomic_load_explicit(&state->thread_pending, memory_order_acquire) |
-                         darwin_guest_pending_signals()) & state->task.signal_mask;
-        if (guest_memory_prefix(engine.memory, (GuestAddress){call.args[0]}, sizeof(pend), GUEST_WRITE) != sizeof(pend)) {
-            result.value = -LINUX_EFAULT;
-            break;
-        }
-        memcpy(guest_memory_data(engine.memory, call.args[0]), &pend, sizeof(pend));
-        result.value = 0;
-        break;
-    }
-    case 137: // rt_sigtimedwait
-        result.value = fn_sigtimedwait_locked(state, call.args);
-        break;
-    case 138: // rt_sigqueueinfo
-        result.value = fn_rt_sigqueueinfo_locked(state, 0, (int32_t)call.args[0], 0,
-                                                 (int32_t)call.args[1], call.args[2]);
-        break;
-    case 240: // rt_tgsigqueueinfo
-        result.value = fn_rt_sigqueueinfo_locked(state, 1, (int32_t)call.args[0], (int32_t)call.args[1],
-                                                 (int32_t)call.args[2], call.args[3]);
-        break;
-    case 139: { // rt_sigreturn
-        _STRUCT_MCONTEXT64 mc;
-        uint64_t x18 = 0, mask = 0;
-        fn_arch_to_mcontext(arch_state, next_pc, &mc, &x18);
-        if (darwin_signal_return(engine.memory, &mc, &x18, &mask)) fn_terminate_by_signal(11);
-        kernel_signal_swap_mask(&state->task, mask);
-        fn_mcontext_to_arch(&mc, x18, arch_state, &next_pc);
-        result.value = (int64_t)arch_state->saved_x[0];
-        break;
-    }
     case 179:
         result.value = fn_sysinfo(engine.memory, call.args[0]);
         break;
@@ -1421,7 +955,7 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
         int is_fork_like = (call.args[0] == 17 && !call.args[1]) ||
                            (call.args[0] == 0x4111 || call.args[0] == 0x4011); // musl posix_spawn vfork-clone
         if (is_fork_like) {
-            result = linux_aarch64_syscall(&state->task, &darwin_guest_host, &call);
+            result = linux_aarch64_syscall(task, &darwin_guest_host, &call);
             if (result.value == 0) {
                 // Child process after fork(): macOS does not preserve MAP_JIT across fork(),
                 // and any contended pthread_mutex_t carries stale parent waiter/owner state.
@@ -1438,16 +972,11 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
                 engine.watch_count = 0;
                 engine.patch_count = 0;
                 engine.threads = 1;
-                engine.thread_list = state;
-                state->next_thread = NULL;
-                state->host_thread = pthread_self();
-                atomic_store_explicit(&state->thread_pending, 0, memory_order_release);
-                state->rt_count = 0;
-                atomic_store_explicit(&state->async_kick, 0, memory_order_release);
-                state->tid = engine.next_tid = (unsigned)getpid();
+                engine.next_tid = (unsigned)getpid();
+                state->thread.tid = (int32_t)engine.next_tid;
                 state->clear_tid = 0;
                 state->robust_list_head = 0;
-                if (call.args[1]) arch_state->saved_sp = call.args[1];
+                if (call.args[1]) regs.sp = call.args[1];
                 stack_t alt = {.ss_sp = state->signal_stack, .ss_size = FN_SIGNAL_STACK_SIZE};
                 sigaltstack(&alt, NULL);
             }
@@ -1457,20 +986,21 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
         break;
     }
     default:
-        result = linux_aarch64_syscall(&state->task, &darwin_guest_host, &call);
+        result = linux_aarch64_syscall(task, &darwin_guest_host, &call);
         break;
     }
 
     if (engine.trace)
         dprintf(engine.diagnostic_fd,
-                "elfrun fixed_native syscall %llu(%#llx,%#llx,%#llx,%#llx,%#llx,%#llx) = %lld [tid=%u]\n",
+                "elfrun fixed_native syscall %llu(%#llx,%#llx,%#llx,%#llx,%#llx,%#llx) = %lld [tid=%d]\n",
                 call.number, call.args[0], call.args[1], call.args[2], call.args[3],
-                call.args[4], call.args[5], result.value, state->tid);
+                call.args[4], call.args[5], result.value, state->thread.tid);
 
     if (host_writes) fixed_native_host_leave();
 
     if (engine.exec_pending) {
         engine.exec_pending = 0;
+        task->regs = NULL;
         memset(arch_state->saved_x, 0, sizeof(arch_state->saved_x));
         memset(arch_state->virt_x, 0, sizeof(arch_state->virt_x));
         memset(arch_state->saved_v, 0, sizeof(arch_state->saved_v));
@@ -1482,9 +1012,6 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
         arch_state->saved_sp = engine.pending_sp.value;
         state->clear_tid = 0;
         state->robust_list_head = 0;
-        state->altstack = (LinuxStackT){.ss_sp = 0, .ss_flags = LINUX_SS_DISABLE, ._pad = 0, .ss_size = 0};
-        atomic_store_explicit(&state->thread_pending, 0, memory_order_release);
-        state->rt_count = 0;
         uintptr_t shadow = enter_guest_pc_locked(arch_state, engine.pending_entry.value);
         pthread_mutex_unlock(engine.lock);
         if (!shadow) fatal_guest_stop(engine.pending_entry.value, engine.pending_entry.value, SIGSEGV, "invalid exec entry PC");
@@ -1499,12 +1026,12 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
             _exit(status);
         }
         if (state->robust_list_head)
-            darwin_futex_exit_robust_list(engine.memory, state->robust_list_head, state->tid);
+            darwin_futex_exit_robust_list(engine.memory, state->robust_list_head, (uint32_t)state->thread.tid);
         if (state->clear_tid && writable_tid(engine.memory, state->clear_tid)) {
             publish_tid(engine.memory, state->clear_tid, 0);
             darwin_futex_wake(state->clear_tid, 1, 0, UINT32_MAX);
         }
-        unregister_thread_locked(state);
+        darwin_guest_thread_detach(&state->thread);
         if (--engine.threads == 0) {
             report_stats();
             _exit(status);
@@ -1513,19 +1040,10 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
         pthread_exit(NULL);
     }
 
-    int can_restart = 0;
-    if (result.value == -LINUX_EINTR) {
-        switch (call.number) {
-        case 32: case 63: case 64: case 65: case 66: case 202: case 203:
-        case 206: case 207: case 211: case 212: case 242: case 260:
-            can_restart = 1;
-            break;
-        default:
-            break;
-        }
-    }
-    arch_state->saved_x[0] = (uint64_t)result.value;
-    fn_deliver_signal(state, &next_pc, can_restart, call.args[0]);
+    // The engine answers some calls itself: the registers go to core/ whoever answered.
+    task->regs = &regs;
+    kernel_syscall_exit(task, call.number, result.value);
+    next_pc = aarch64_shadow_load_context(arch_state, &regs);
     uintptr_t shadow = enter_guest_pc_locked(arch_state, next_pc);
     pthread_mutex_unlock(engine.lock);
     if (!shadow) fatal_guest_stop(next_pc, next_pc, SIGSEGV, "invalid continuation PC");
@@ -1571,22 +1089,23 @@ static int find_shadow_guest_pc_exact(uintptr_t host_pc, uint64_t *guest_pc_out)
     return 0;
 }
 
-static void fn_host_signal_handler(int sig, siginfo_t *info, void *context) {
+// Points the interrupted thread (in its ucontext) at the async signal trampoline, which delivers
+// its signals at guest pc `guest_pc` (aarch64_shadow_handle_async_signal).
+static void divert_to_signals(DarwinThread *state, ucontext_t *uc, uint64_t guest_pc) {
+    state->arch.trap_arg = guest_pc;
+    __darwin_arm_thread_state64_set_pc_fptr(uc->uc_mcontext->__ss,
+                                            (void (*)(void))aarch64_shadow_async_signal_trampoline);
+}
+
+// DarwinSignalEngine.interrupt: guest code at an instruction boundary stops for the signals its
+// thread can take now.
+static void interrupt_guest(void *context) {
     ucontext_t *uc = context;
-    uintptr_t pc = __darwin_arm_thread_state64_get_pc(uc->uc_mcontext->__ss);
-    int is_kick = (sig == SIGURG && current_thread &&
-                   atomic_exchange_explicit(&current_thread->async_kick, 0, memory_order_acq_rel));
-    if (!is_kick) {
-        int lsig = darwin_darwin_to_linux_sig(sig);
-        if (lsig >= 1 && lsig <= 64)
-            darwin_guest_record_host_signal(lsig, info ? info->si_pid : 0);
-    }
-    uint64_t gpc = 0;
-    if (current_thread && find_shadow_guest_pc_exact(pc, &gpc)) {
-        current_thread->arch.trap_arg = gpc;
-        __darwin_arm_thread_state64_set_pc_fptr(uc->uc_mcontext->__ss,
-                                                (void (*)(void))aarch64_shadow_async_signal_trampoline);
-    }
+    DarwinThread *state = running_thread();
+    uint64_t guest_pc;
+    if (state && kernel_signal_deliverable(&state->thread.task) &&
+        find_shadow_guest_pc_exact(__darwin_arm_thread_state64_get_pc(uc->uc_mcontext->__ss), &guest_pc))
+        divert_to_signals(state, uc, guest_pc);
 }
 
 static uint64_t host_to_guest_fault_addr(uintptr_t host_addr) {
@@ -1596,6 +1115,7 @@ static uint64_t host_to_guest_fault_addr(uintptr_t host_addr) {
 }
 
 static void fn_signal_handler(int sig, siginfo_t *info, void *context) {
+    enum { SEGV_MAPERR_ = 1, SEGV_ACCERR_ = 2, BUS_ADRERR_ = 2, ILL_ILLOPC_ = 1, TRAP_BRKPT_ = 1 };
     ucontext_t *uc = context;
     _STRUCT_ARM_THREAD_STATE64 *ss = &uc->uc_mcontext->__ss;
     uintptr_t pc = __darwin_arm_thread_state64_get_pc(*ss);
@@ -1614,6 +1134,7 @@ static void fn_signal_handler(int sig, siginfo_t *info, void *context) {
     uint64_t guest_pc = pc;
     int in_shadow = find_shadow_guest_pc(pc, &guest_pc);
     int linux_sig = darwin_darwin_to_linux_sig(sig);
+    int code = sig == SIGSEGV ? SEGV_MAPERR_ : sig == SIGBUS ? BUS_ADRERR_ : sig == SIGILL ? ILL_ILLOPC_ : TRAP_BRKPT_;
     if (sig == SIGBUS && (ec == 0x24 || ec == 0x20) && (esr & 0x3fu) != 0x21u &&
         engine.memory && engine.memory->regions) {
         // On macOS XNU ARM64, permission faults on PROT_NONE / PROT_READ mappings deliver
@@ -1632,19 +1153,30 @@ static void fn_signal_handler(int sig, siginfo_t *info, void *context) {
                 break;
             }
         }
-        if (perm_denied || !matched) linux_sig = 11; // Linux SIGSEGV
+        if (perm_denied || !matched) {
+            linux_sig = 11; // Linux SIGSEGV
+            code = perm_denied ? SEGV_ACCERR_ : SEGV_MAPERR_;
+        }
     }
-    if (current_thread && in_shadow && darwin_guest_get_sigaction(linux_sig).handler > 1) {
-        darwin_guest_record_host_signal(linux_sig, getpid());
-        current_thread->arch.trap_arg = guest_pc;
-        __darwin_arm_thread_state64_set_pc_fptr(uc->uc_mcontext->__ss,
-                                                (void (*)(void))aarch64_shadow_async_signal_trampoline);
-        return;
+    // A fault the guest's handler takes, which it does not block (Linux's force_sig would end
+    // the process for one it blocks or ignores, as below): the handler runs at the faulting
+    // instruction.
+    DarwinThread *state = running_thread();
+    if (state && in_shadow) {
+        KernelTask *task = &state->thread.task;
+        uint64_t handler = kernel_signal_action(task->process, linux_sig)->handler;
+        if (handler != KERNEL_SIG_DFL && handler != KERNEL_SIG_IGN &&
+            !(task->signal_mask & UINT64_C(1) << (linux_sig - 1))) {
+            LinuxSignalfdSiginfo fault = {.ssi_signo = (uint32_t)linux_sig, .ssi_code = code, .ssi_addr = guest_addr};
+            kernel_signal_post(task->process, task, HOST_SIGNAL_THREAD, &fault);
+            divert_to_signals(state, uc, guest_pc);
+            return;
+        }
     }
     dprintf(engine.diagnostic_fd,
             "elfrun: translated ARM64 stopped at %#llx (address %#llx): signal %d host_pc=%#lx esr=%#x\n",
             (unsigned long long)guest_pc, (unsigned long long)guest_addr, sig, (unsigned long)pc, esr);
-    fn_terminate_by_signal(linux_sig);
+    terminate_by_signal(linux_sig);
 }
 
 int fixed_native_run(GuestMemory *memory, GuestAddress sp, GuestAddress entry,
@@ -1660,7 +1192,6 @@ int fixed_native_run(GuestMemory *memory, GuestAddress sp, GuestAddress entry,
         .invalidate = fixed_native_invalidate,
         .host_block = fixed_native_host_block,
         .host_unblock = fixed_native_host_unblock,
-        .thread_signal_pending = fixed_native_has_thread_pending,
         .translates_all = 1,
     };
     // A process can reach this from execve on another backend; from here on this one runs guest code.
@@ -1673,36 +1204,28 @@ int fixed_native_run(GuestMemory *memory, GuestAddress sp, GuestAddress entry,
         dprintf(diagnostic_fd, "elfrun: cannot allocate fixed_native thread state\n");
         return 125;
     }
-    current_thread = main_thread;
-    main_thread->host_thread = pthread_self();
-    main_thread->tid = engine.next_tid;
     main_thread->arch.saved_sp = sp.value;
-    main_thread->task.signal_mask = darwin_guest_task()->signal_mask; // execve keeps the mask
-    darwin_guest_attach_task(&main_thread->task);
-    engine.thread_list = main_thread;
+    // The thread that started the process, or called execve, goes on as this one: its signal
+    // state with it, and the tid of the process's first thread.
+    main_thread->thread.tid = (int32_t)engine.next_tid;
+    pthread_mutex_lock(lock);
+    DarwinGuestThread *previous = darwin_guest_thread_current();
+    if (previous) {
+        main_thread->thread.task = previous->task;
+        darwin_guest_thread_detach(previous);
+    }
+    darwin_guest_thread_attach(&main_thread->thread, pthread_self());
+    pthread_mutex_unlock(lock);
+    enter_thread(main_thread);
 
-    stack_t alt = {.ss_sp = main_thread->signal_stack, .ss_size = FN_SIGNAL_STACK_SIZE};
-    if (sigaltstack(&alt, NULL)) return 125;
+    // The host's fault signals are the engine's; the guest's handlers get them where it can.
+    static const DarwinSignalEngine signal_engine = {.interrupt = interrupt_guest};
+    darwin_guest_set_signal_engine(&signal_engine);
     struct sigaction sa = {.sa_sigaction = fn_signal_handler, .sa_flags = SA_SIGINFO | SA_ONSTACK};
     sigemptyset(&sa.sa_mask);
     const int fault_sigs[] = {SIGSEGV, SIGBUS, SIGILL, SIGTRAP};
     for (size_t i = 0; i < sizeof(fault_sigs) / sizeof(fault_sigs[0]); ++i)
         if (sigaction(fault_sigs[i], &sa, NULL)) return 125;
-
-    struct sigaction hsa = {.sa_sigaction = fn_host_signal_handler, .sa_flags = SA_SIGINFO | SA_ONSTACK};
-    sigemptyset(&hsa.sa_mask);
-    const int async_sigs[] = {
-        SIGHUP, SIGINT, SIGQUIT, SIGABRT, SIGUSR1, SIGUSR2, SIGPIPE, SIGALRM,
-        SIGTERM, SIGURG, SIGVTALRM, SIGPROF, SIGXCPU, SIGXFSZ, SIGSYS,
-    };
-    for (size_t i = 0; i < sizeof(async_sigs) / sizeof(async_sigs[0]); ++i)
-        (void)sigaction(async_sigs[i], &hsa, NULL);
-    // SIGCHLD and SIGWINCH are default-ignored on Linux and must not spuriously interrupt syscalls with EINTR.
-    struct sigaction hsa_restart = {.sa_sigaction = fn_host_signal_handler,
-                                    .sa_flags = SA_SIGINFO | SA_ONSTACK | SA_RESTART};
-    sigemptyset(&hsa_restart.sa_mask);
-    (void)sigaction(SIGCHLD, &hsa_restart, NULL);
-    (void)sigaction(SIGWINCH, &hsa_restart, NULL);
 
     pthread_mutex_lock(lock);
     uintptr_t shadow_entry = enter_guest_pc_locked(&main_thread->arch, entry.value);

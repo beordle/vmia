@@ -58,7 +58,3 @@ int64_t darwin_futex_tid(const GuestMemory *memory, pthread_mutex_t *lock, const
     };
     return kernel_futex_op_tid(&darwin_futex_table, memory, args, &hooks, tid);
 }
-
-int64_t darwin_futex(const GuestMemory *memory, pthread_mutex_t *lock, const uint64_t args[6]) {
-    return darwin_futex_tid(memory, lock, args, 0);
-}

@@ -27,10 +27,6 @@ typedef struct ExecHooks {
     // blocked thread would otherwise keep open (for example writable code pages).
     void (*host_block)(void);
     void (*host_unblock)(void);
-    // Nonzero when the current thread has a signal pending that the backend holds itself and that
-    // the kernel's own signal state does not show yet. Blocking waits poll it to stay interruptible.
-    // Moves into the task's signal state in stage 2.
-    int (*thread_signal_pending)(void);
     // Nonzero when guest code only ever runs from translations: guest executable memory is data
     // to the backend, so it is mapped readable on the host and never host-executable.
     int translates_all;

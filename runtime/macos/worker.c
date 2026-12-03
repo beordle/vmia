@@ -6,8 +6,8 @@
 #include "jit_alias.h"
 #include "rootfs.h"
 #include "process.h"
-#include "signal_frame.h"
 #include "syscall_entry.h"
+#include "../abi/aarch64/context.h"
 #include "../core/elf_rebase.h"
 #include "../core/vdso.h"
 #include "../core/sys_signal.h"
@@ -35,6 +35,7 @@ enum {
     READ_TLS = 0xd53bd040, WRITE_TLS = 0xd51bd040,
     TLS_READ_TRAP = 0xd420e800, TLS_WRITE_TRAP = 0xd420ec00,
 };
+enum { NZCV = 0xf0000000u };
 
 #ifdef ELF_RUNTIME_ALPINE
 struct x18_site { uint32_t pc, original, branch; };
@@ -105,11 +106,11 @@ typedef struct {
     _STRUCT_MCONTEXT64 saved;
     volatile sig_atomic_t phase;
     volatile sig_atomic_t status;
-    unsigned tid;
-    KernelTask task;
+    DarwinGuestThread *thread; // the process's first thread's (main_thread), or its ThreadStart's
 } GuestThread;
 
 static _Thread_local GuestThread guest;
+static DarwinGuestThread main_thread;
 static pthread_mutex_t process_lock;
 static pthread_cond_t thread_exited = PTHREAD_COND_INITIALIZER;
 static unsigned live_threads = 1, next_tid;
@@ -502,36 +503,36 @@ static void resume_guest(void) {
     _exit(125);
 }
 
-static void default_guest_signal(int number) {
-    // Linux default-ignore signals and a continue received by the running task.
-    if (number == 17 || number == 18 || number == 23 || number == 28) return;
-    static const int native[] = {0, SIGHUP, SIGINT, SIGQUIT, SIGILL, SIGTRAP, SIGABRT,
-        SIGBUS, SIGFPE, SIGKILL, SIGUSR1, SIGSEGV, SIGUSR2, SIGPIPE, SIGALRM, SIGTERM, 0,
-        SIGCHLD, SIGCONT, SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU, SIGURG, SIGXCPU, SIGXFSZ,
-        SIGVTALRM, SIGPROF, SIGWINCH, SIGIO, 0, SIGSYS};
-    if ((size_t)number < sizeof(native) / sizeof(native[0]) && native[number]) {
-        int signal = native[number];
-        struct sigaction action = {.sa_handler = SIG_DFL};
-        sigaction(signal, &action, NULL);
-        raise(signal);
-        if (number >= 19 && number <= 22) return;
-    }
-    _exit(128 + number);
+// The guest's registers (abi/aarch64/context.h) in the thread state the engine saved at a system
+// call, and back. Darwin keeps x18 for itself: the guest's is guest.x18. regs->v points into the
+// saved state.
+static void save_context(GuestContext *regs) {
+    const _STRUCT_ARM_THREAD_STATE64 *cpu = &guest.saved.__ss;
+    for (int index = 0; index < 29; ++index) regs->x[index] = cpu->__x[index];
+    regs->x[18] = guest.x18;
+    regs->x[29] = __darwin_arm_thread_state64_get_fp(*cpu);
+    regs->x[30] = __darwin_arm_thread_state64_get_lr(*cpu);
+    regs->sp = __darwin_arm_thread_state64_get_sp(*cpu);
+    regs->pc = __darwin_arm_thread_state64_get_pc(*cpu);
+    regs->pstate = cpu->__cpsr & NZCV;
+    regs->orig_x0 = regs->x[0];
+    regs->fpsr = guest.saved.__ns.__fpsr;
+    regs->fpcr = guest.saved.__ns.__fpcr;
+    regs->v = (unsigned char (*)[16])(void *)guest.saved.__ns.__v;
 }
 
-static void deliver_guest_signal(void) {
-    LinuxSigAction action;
-    uint64_t mask;
-    int number;
-    while ((number = darwin_guest_next_signal(&action, &mask))) {
-        if (!action.handler) {
-            default_guest_signal(number);
-            continue;
-        }
-        if (darwin_signal_enter(&execution.memory, &guest.saved, guest.x18, number, &action, mask,
-                                 guest_vdso_arm64_sigreturn(execution.vdso))) _exit(139);
-        return;
-    }
+static void load_context(const GuestContext *regs) {
+    _STRUCT_ARM_THREAD_STATE64 *cpu = &guest.saved.__ss;
+    for (int index = 0; index < 29; ++index)
+        if (index != 18) cpu->__x[index] = regs->x[index];
+    guest.x18 = regs->x[18];
+    __darwin_arm_thread_state64_set_fp(*cpu, regs->x[29]);
+    __darwin_arm_thread_state64_set_lr_fptr(*cpu, (void (*)(void))regs->x[30]);
+    __darwin_arm_thread_state64_set_sp(*cpu, regs->sp);
+    __darwin_arm_thread_state64_set_pc_fptr(*cpu, (void (*)(void))regs->pc);
+    cpu->__cpsr = (cpu->__cpsr & ~NZCV) | (uint32_t)(regs->pstate & NZCV);
+    guest.saved.__ns.__fpsr = regs->fpsr;
+    guest.saved.__ns.__fpcr = regs->fpcr;
 }
 
 static void dispatch_syscall(void) __attribute__((noreturn));
@@ -539,6 +540,10 @@ static void dispatch_syscall(void) {
     GuestSyscall call = {.number = guest.saved.__ss.__x[8]};
     for (size_t index = 0; index < 6; ++index)
         call.args[index] = guest.saved.__ss.__x[index];
+    GuestContext regs;
+    save_context(&regs);
+    call.regs = &regs;
+    KernelTask *task = &guest.thread->task;
     pthread_mutex_lock(&process_lock);
     // Supported futex commands only read guest words. Sleeping waiters must
     // not keep every JIT source writable for the duration of the wait.
@@ -558,28 +563,20 @@ static void dispatch_syscall(void) {
         result = (GuestSyscallResult){.value = clone_thread(call.args)};
     } else if (call.number == 96 || call.number == 178) {
         if (call.number == 96) guest.clear_tid = call.args[0];
-        result.value = guest.tid;
-    } else if (call.number == 129) { // kill
-        result.value = live_threads == 1 || !(int32_t)call.args[1] ?
-            darwin_guest_queue_self_signal((int32_t)call.args[0], (int32_t)call.args[1]) : -38;
-    } else if (call.number == 139) { // rt_sigreturn
-        uint64_t mask;
-        if (darwin_signal_return(&execution.memory, &guest.saved, &guest.x18, &mask)) _exit(139);
-        kernel_signal_swap_mask(&guest.task, mask);
-        result.value = (int64_t)guest.saved.__ss.__x[0];
+        result.value = guest.thread->tid;
     } else if (mapped_library != INT64_MIN) {
         result.value = mapped_library;
     } else {
         // The fork path has no sibling guest threads. No host lock is carried
         // to either branch of fork, including the child that resumes this frame.
         if (fork_only) pthread_mutex_unlock(&process_lock);
-        result = linux_aarch64_syscall(&guest.task, &darwin_guest_host, &call);
+        result = linux_aarch64_syscall(task, &darwin_guest_host, &call);
         if (fork_only) {
             pthread_mutex_lock(&process_lock);
             if (result.value == 0) {
                 guest.clear_tid = 0;
-                guest.tid = next_tid = (unsigned)getpid();
-                syscall_entry_set_pid(guest.tid);
+                guest.thread->tid = (int32_t)(next_tid = (unsigned)getpid());
+                syscall_entry_set_pid(next_tid);
             }
         }
     }
@@ -598,9 +595,12 @@ static void dispatch_syscall(void) {
     if (execution.syscall_stats && result.exited && call.number == 94)
         dprintf(execution.diagnostic_fd, "elfrun syscall stats signal=%llu\n", execution.signal_syscalls);
     if (result.exited && call.number == 93) clear_thread_tid();
+    // The worker answers some calls itself: the registers go to core/ whoever answered.
+    task->regs = NULL;
     if (!result.exited && !execution.exec_pending) {
-        guest.saved.__ss.__x[0] = (uint64_t)result.value;
-        deliver_guest_signal();
+        task->regs = &regs;
+        kernel_syscall_exit(task, call.number, result.value);
+        load_context(&regs);
     }
     guest_code_host_leave();
     pthread_mutex_unlock(&process_lock);
@@ -1060,33 +1060,31 @@ static int run_guest(GuestAddress sp, GuestAddress entry) {
     return guest.status;
 }
 
+// A thread clone made: where it starts, and the guest thread it runs, which lives as long as it.
 typedef struct {
+    DarwinGuestThread thread;
     _STRUCT_MCONTEXT64 saved;
     uint64_t tls, x18, set_tid, clear_tid;
     void *dispatch_stack, *signal_stack;
-    unsigned tid;
-    KernelTask task;
 } ThreadStart;
 
 static void *enter_thread(void *argument) {
     ThreadStart *start = argument;
+    guest.thread = &start->thread;
+    darwin_guest_thread_enter(guest.thread);
     guest.saved = start->saved;
     guest.tls = start->tls;
     guest.x18 = start->x18;
-    guest.tid = start->tid;
-    guest.task = start->task;
-    darwin_guest_attach_task(&guest.task);
     guest.clear_tid = start->clear_tid;
     uint64_t set_tid = start->set_tid;
     if (attach_thread_stacks(start->dispatch_stack, start->signal_stack)) _exit(125);
-    free(start);
 #ifdef ELF_RUNTIME_ALPINE
     if (bind_x18()) _exit(report("Darwin thread storage layout does not match the x18 stubs"));
 #endif
     // The creator holds this lock until it publishes CLONE_PARENT_SETTID.
     pthread_mutex_lock(&process_lock);
     if (set_tid && writable_tid(set_tid))
-        __atomic_store_n((uint32_t *)(uintptr_t)set_tid, guest.tid, __ATOMIC_RELEASE);
+        __atomic_store_n((uint32_t *)(uintptr_t)set_tid, (uint32_t)guest.thread->tid, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&process_lock);
     pthread_jit_write_protect_np(1);
     if (!sigsetjmp(guest.completed, 1)) resume_guest();
@@ -1095,9 +1093,11 @@ static void *enter_thread(void *argument) {
     munmap(guest.signal_stack, HOST_STACK_SIZE);
     munmap(guest.dispatch_stack, HOST_STACK_SIZE);
     pthread_mutex_lock(&process_lock);
+    darwin_guest_thread_detach(guest.thread);
     --live_threads;
     pthread_cond_signal(&thread_exited);
     pthread_mutex_unlock(&process_lock);
+    free(start);
     return NULL;
 }
 
@@ -1123,9 +1123,9 @@ static int64_t clone_thread(const uint64_t args[6]) {
     *start = (ThreadStart){
         .saved = guest.saved, .tls = flags & SETTLS ? args[3] : guest.tls, .x18 = guest.x18,
         .set_tid = flags & CHILD_SETTID ? args[4] : 0, .clear_tid = flags & CHILD_CLEARTID ? args[4] : 0,
-        .tid = tid,
     };
-    kernel_task_clone(&start->task, &guest.task);
+    kernel_task_clone(&start->thread.task, &guest.thread->task);
+    start->thread.tid = (int32_t)tid;
     if (allocate_thread_stacks(&start->dispatch_stack, &start->signal_stack)) {
         free(start);
         return -12;
@@ -1134,7 +1134,7 @@ static int64_t clone_thread(const uint64_t args[6]) {
     __darwin_arm_thread_state64_set_sp(start->saved.__ss, sp);
     ++live_threads;
     pthread_t child;
-    int error = pthread_create(&child, NULL, enter_thread, start);
+    int error = darwin_guest_create_host_thread(&child, enter_thread, start);
     if (error) {
         --live_threads;
         munmap(start->dispatch_stack, HOST_STACK_SIZE);
@@ -1142,6 +1142,7 @@ static int64_t clone_thread(const uint64_t args[6]) {
         free(start);
         return -darwin_linux_errno(error);
     }
+    darwin_guest_thread_attach(&start->thread, child);
     pthread_detach(child);
     if (flags & PARENT_SETTID)
         __atomic_store_n((uint32_t *)(uintptr_t)args[2], tid, __ATOMIC_RELEASE);
@@ -1373,6 +1374,7 @@ static const char *install_program(InputProgram *input, const char *execfn, size
     pthread_jit_write_protect_np(1);
     if (invalid_vdso) return "cannot build the Linux vDSO";
     execution.vdso = (GuestAddress){(uintptr_t)vdso};
+    darwin_guest_process()->vdso_sigreturn = guest_vdso_arm64_sigreturn(execution.vdso).value;
     mapped[count] = (GuestRegion){execution.vdso, page, GUEST_READ | GUEST_EXEC};
     execution.memory.regions = mapped;
     execution.memory.region_count = count + 1;
@@ -1498,9 +1500,12 @@ int main(int argc, char **argv) {
         int fd = fcntl(STDERR_FILENO, F_DUPFD_CLOEXEC, WORKER_FIRST_FREE_FD);
         if (fd >= 0) execution.diagnostic_fd = fd;
     }
-    guest.tid = next_tid = (unsigned)getpid();
-    guest.task = (KernelTask){.process = darwin_guest_process()};
-    darwin_guest_attach_task(&guest.task);
+    // The process's first thread, before any other runs.
+    next_tid = (unsigned)getpid();
+    main_thread = (DarwinGuestThread){.task = {.process = darwin_guest_process()}, .tid = (int32_t)next_tid};
+    guest.thread = &main_thread;
+    darwin_guest_thread_attach(&main_thread, pthread_self());
+    darwin_guest_thread_enter(&main_thread);
     syscall_entry_set_pid(next_tid);
     // fixed_native_run replaces these when it takes over (at start or on execve).
     exec_hooks_set(&guest_code_exec_hooks);
@@ -1546,6 +1551,9 @@ int main(int argc, char **argv) {
         error = install_program(&input, argv[1], (size_t)argc - 1, argv + 1, envc, environment, &sp, &entry);
     destroy_input(&input);
     if (error) return report(error);
+    // This engine resumes guest code with SIGUSR1 (resume_guest) and takes signals at system calls.
+    static const DarwinSignalEngine native_signals = {.host_signals = 1u << (SIGUSR1 - 1)};
+    darwin_guest_set_signal_engine(&native_signals);
     if (install_thread_stack() || install_signals()) return report("cannot install guest signal stack");
     return run_guest(sp, entry);
 }
