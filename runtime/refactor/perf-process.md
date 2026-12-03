@@ -147,7 +147,17 @@ Altogether (base and result built from the same `integ`, measured one after the 
 So the ratio of CPU time to native went from 13x to 6.5x for fork, from 16x to 7.6x for
 fork+exec, and from 19x to 10x for posix_spawn. Context switches went from 7–9 per op to 4–7.
 
-Wall time from bench.py: see the section below.
+Wall time from bench.py (`--matrix main --repeat 5`, lock held per run), with the base at
+integ fbbf5d7 and the result merged onto it. Each cell is the median ratio to native in that
+run, with the time per op:
+
+| case | aot before | aot after | shadow before | shadow after |
+| --- | ---: | ---: | ---: | ---: |
+| proc.fork-exit-wait | 22.2x (701 µs) | 15.5x (444 µs) | 21.9x (691 µs) | 14.0x (399 µs) |
+| proc.fork-exec | 35.6x (2031 µs) | 23.3x (1243 µs) | 26.6x (1518 µs) | 14.7x (783 µs) |
+| proc.posix-spawn | 62.1x (2251 µs) | 37.0x (1261 µs) | 48.5x (1758 µs) | 25.9x (884 µs) |
+
+bench.py marks every result noisy: the VM shares its CPUs with other jobs.
 
 ## What is left
 
