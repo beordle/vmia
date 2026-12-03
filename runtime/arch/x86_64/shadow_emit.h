@@ -79,7 +79,7 @@ static inline unsigned char *x86_xsave_area(X86ThreadState *state) {
 
 // Bump whenever the code the translator emits for the same request changes: translations saved
 // to disk (engine/shadow/x86_64_image.c) are only reused by the same translator.
-#define X86_TRANSLATOR_VERSION 7
+#define X86_TRANSLATOR_VERSION 8
 
 typedef struct {
     const unsigned char *bytes; // Guest bytes starting at guest_rip
