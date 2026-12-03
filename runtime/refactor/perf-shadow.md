@@ -137,3 +137,31 @@
 3. **映射页的提交量**：可写的私有文件映射计入 commit（上表 aot 的 commit 仍有 672 MB，其中 4 × 64 MB 是映射的代码）。若映射成只读执行、在链接和失效改写代码前临时 `mprotect` 那一页，就不计入；这需要引擎在所有写代码的地方（`x86_shadow_link`、撤销链接、失效时改块头）调用一个新的宿主原语。
 4. **guest 镜像本身**：Linux worker 把 ELF 段读进私有匿名内存（python 3.13 每进程 26 MB），与引擎无关，但比翻译代码还大；用文件映射加载只读段可以同样共享。
 5. **Windows**：Windows worker 现在不设缓存原语。实现时：启动器（在 AppContainer 之外）以 `GENERIC_READ|GENERIC_EXECUTE` 打开缓存文件，`CreateFileMapping(PAGE_EXECUTE_WRITECOPY)`，把只有 `SECTION_MAP_READ|SECTION_MAP_EXECUTE` 权限的句柄复制给 worker（写时复制视图 `FILE_MAP_COPY` 只需要节的读权限，worker 无法改写文件本身）；worker 的 `cache_load` 用 `MapViewOfFile(FILE_MAP_READ)` 做视图，`cache_map` 用 `MapViewOfFile3(FILE_MAP_COPY|FILE_MAP_EXECUTE)` 映射到银行。视图不能放进已有的保留区里，所以 `allocate_code` 要用 `VirtualAlloc2(MEM_RESERVE|MEM_RESERVE_PLACEHOLDER)` 保留银行，`cache_map` 先 `VirtualFree(MEM_RELEASE|MEM_PRESERVE_PLACEHOLDER)` 把代码部分拆成单独的占位区，再 `MapViewOfFile3(MEM_REPLACE_PLACEHOLDER)`；代码在条目里的偏移已经按 64 KiB（Windows 的分配粒度）对齐。
+
+## 第 4 步：aarch64 页元数据
+
+aarch64 引擎（macOS 的 `fixed_native.c`、Windows ARM64 的 `aarch64_worker.c`）每翻译一个 16 KiB guest 页，除代码外还分配：4096 项 `uint32_t` 的 `offset_map`（16 KiB）、冷桩的 `stub_pcs`（每个桩 8 字节）和 guest 页的完整副本 `snapshot`（16 KiB）。副本有两个用途：翻译从副本读（guest 可能同时改写页），以及以后再翻译同一页时判断内容是否没变、可以复用旧翻译。
+
+- **不可写页不再保留副本**：guest 不能写的页（`immutable`：整页可执行且不可写）直接从 guest 内存翻译，只保留 32 字节的 SHA-256 摘要用于复用判断；可写页照旧。判断集中在 `aarch64_page_same_source`，两个 worker 共用。每个代码页（几乎都是只读的库和程序代码）省 16 KiB，页元数据从约 32 KiB 降到约 16 KiB。macOS 的另一套 `guest_code.c`（逐字槽位翻译）有自己的副本，它要用副本里的原指令报告故障位置，没有改。
+- **offset_map 没有缩小**：`shadow_entry.S` 的间接分支查找直接用 `ldr w17, [offset_map, 页内偏移]` 取 4 字节字节偏移。一页翻译最多 `FN_MAX_PAGE_WORDS` = 98304 个字，字节偏移和字偏移都超出 `uint16_t`，单纯换类型不行。可行的设计是两级表：每 64 个 guest 字一个 `uint32_t` 基址（64 项，256 字节），加 4096 项 `uint16_t` 的组内字偏移（64 条 guest 指令最多展开成 64 × 24 个字，远小于 65536），共 8.25 KiB，省一半；代价是查找路径多三四条指令和一个寄存器，以及 `aarch64_shadow_guest_pc` 和 macOS 故障路径里的二分查找改成按组查找。这要改汇编热路径，而这里只能编译检查（check B/D/G/H），不能运行，所以只记录设计。新的单元测试 `tests/arch/aarch64/test_page_metadata.c`（check X 运行）已经固定了它依赖的不变量：`offset_map` 严格递增、以 0 开始、都在主代码区内，并且 `aarch64_shadow_guest_pc` 能把每个偏移映射回原 guest 字。
+
+内存（按页计算，未能在 aarch64 上实测）：
+
+| 每个翻译页 | 之前 | 之后 |
+| --- | --- | --- |
+| 不可写页 | offset_map 16 KiB + 副本 16 KiB + stub_pcs | offset_map 16 KiB + 32 字节摘要 + stub_pcs |
+| 可写页 | 同上 | 不变 |
+
+## 小结
+
+| 项 | 之前 | 之后 |
+| --- | --- | --- |
+| 17 个 fork 进程的提交量（shadow） | 1.33 GB | 216 MB |
+| 同上（aot，动态链接） | 2.44 GB | 231 MB |
+| 4 个独立 python3 进程的私有内存（aot） | 1035 MB | 475 MB |
+| python3 py-calls（aot） | 169 ms | 13.5 ms |
+| python3 py-dicts（aot） | 443 ms | 约 110–200 ms |
+| 非 PIE 程序的 AOT 缓存命中 | 从不 | 每次 |
+| aarch64 只读代码页的元数据 | 约 32 KiB | 约 16 KiB |
+
+调用和返回路径（第 2 步）经实测不是瓶颈，没有改动。

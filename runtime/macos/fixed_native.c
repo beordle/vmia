@@ -1,5 +1,6 @@
 #include "fixed_native.h"
 #include "../engine/shadow/aarch64.h"
+#include "../core/sha256.h"
 #include "../core/exec_hooks.h"
 #include "../core/errno_map.h"
 #include "../core/sys_signal.h"
@@ -543,17 +544,22 @@ static AArch64ShadowPage *translate_page_locked(uint64_t guest_page) {
     if (writable) arm_watch(guest_page);
 
     size_t bucket = page_bucket_index(guest_page);
+    unsigned char digest[SHA256_DIGEST_BYTES] = {0};
+    if (immutable) sha256(source, FN_PAGE_SIZE, digest);
     for (AArch64ShadowPage *p = page_buckets[bucket]; p; p = p->next_in_bucket) {
-        if (p->guest_page == guest_page && p->immutable == immutable &&
-            !memcmp(source, p->snapshot, FN_PAGE_SIZE)) {
+        if (p->guest_page == guest_page && aarch64_page_same_source(p, source, immutable, digest)) {
             atomic_store_explicit(&shadow_table[table_index(guest_page)], p, memory_order_release);
             return p;
         }
     }
 
-    uint32_t *snapshot = malloc(FN_PAGE_SIZE);
-    if (!snapshot) return NULL;
-    memcpy(snapshot, source, FN_PAGE_SIZE);
+    // A page the guest cannot write is translated in place (see AArch64ShadowPage.snapshot).
+    uint32_t *snapshot = NULL;
+    if (!immutable) {
+        snapshot = malloc(FN_PAGE_SIZE);
+        if (!snapshot) return NULL;
+        memcpy(snapshot, source, FN_PAGE_SIZE);
+    }
 
     DarwinCodeBank *bank = atomic_load_explicit(&engine.banks, memory_order_relaxed);
     if (!bank || bank->capacity - bank->used < FN_RESERVE_PAGE_BYTES) {
@@ -563,7 +569,7 @@ static AArch64ShadowPage *translate_page_locked(uint64_t guest_page) {
 
     uintptr_t shadow_base = (uintptr_t)(bank->base + bank->used);
     AArch64TranslateRequest req = {
-        .source = snapshot, .guest_page = guest_page,
+        .source = immutable ? source : snapshot, .guest_page = guest_page,
         .bank_base = (uintptr_t)bank->base, .shadow_base = shadow_base,
         .fixed_bias = engine.fixed_bias, .redirect_low_window = (engine.fixed_bias != 0),
         .immutable = immutable,
@@ -594,6 +600,7 @@ static AArch64ShadowPage *translate_page_locked(uint64_t guest_page) {
         .snapshot = snapshot, .immutable = immutable, .next_in_bank = bank->pages,
         .next_in_bucket = page_buckets[bucket],
     };
+    memcpy(page->digest, digest, sizeof(page->digest));
     bank->pages = page;
     page_buckets[bucket] = page;
     ++engine.translated_pages;
