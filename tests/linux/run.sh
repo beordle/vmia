@@ -148,6 +148,11 @@ if [ -n "${ELFRUN_TEST_ROOTFS:-}" ]; then
         expect "$engine-rootfs-script" 0 rootfs /bin/sh -c \
             'printf "#!/bin/sh\nseq 1 \$1 | wc -l\n" > /tmp/count && chmod +x /tmp/count && /tmp/count 5 | tr 5 x && rm /tmp/count'
         expect_line "$engine-rootfs-script" stdout x
+        # The shell's trap is a signal handler; a background job ends by the host's default action.
+        expect "$engine-rootfs-signals" 0 rootfs /bin/sh -c \
+            'trap "echo trapped" USR1; kill -USR1 $$; sleep 5 & kill -TERM $!; wait $!; echo "status $?"'
+        expect_line "$engine-rootfs-signals" stdout trapped
+        expect_line "$engine-rootfs-signals" stdout 'status 143'
     done
 fi
 

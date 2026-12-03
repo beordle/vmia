@@ -18,7 +18,7 @@ runtime=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cc=${CC:-cc}
 
 . "$runtime/tools/sources.sh"
-sections="core host-linux arch-x86_64 shadow-x86_64 linux-x86_64"
+sections="core host-linux abi-x86_64 arch-x86_64 shadow-x86_64 linux-x86_64"
 sources=$(runtime_sources "$runtime" $sections)
 cflags=$(runtime_cflags "$runtime" $sections)
 

@@ -99,21 +99,24 @@ typedef struct GuestAbi {
     // 从寄存器取 syscall 号和六个参数，写返回值。
     void (*syscall_args)(const GuestContext *regs, uint64_t *number, uint64_t args[6]);
     void (*syscall_return)(GuestContext *regs, int64_t value);
-    void (*syscall_restart)(GuestContext *regs);              // SA_RESTART：把 PC 退回 syscall 指令
+    void (*syscall_restart)(GuestContext *regs, uint64_t number); // 把 PC 退回 syscall 指令
+    GuestRestart (*restart_kind)(uint64_t number);            // 被信号打断后：不重启、无处理函数时重启、按 SA_RESTART
     // 结构体编码。入参是 kernel 的规范类型，出参是这个架构的字节布局。
     size_t (*encode_stat)(const KernelStat *in, void *out);
     size_t (*encode_statfs)(const KernelStatfs *in, void *out);
     uint64_t (*open_flags_to_kernel)(uint64_t raw);
     uint64_t (*open_flags_from_kernel)(uint64_t kflags);
     // 信号帧：在 guest 栈上写入并改写 regs；rt_sigreturn 时读回。
-    int (*signal_frame_push)(KernelTask *task, GuestContext *regs, const KernelSignalDelivery *delivery);
-    int (*signal_frame_pop)(KernelTask *task, GuestContext *regs, uint64_t *restored_mask);
+    int (*signal_frame_push)(const GuestMemory *memory, GuestContext *regs, const KernelSignalDelivery *delivery);
+    int (*signal_frame_pop)(const GuestMemory *memory, GuestContext *regs, uint64_t *mask, LinuxStackT *altstack);
     // clone 的参数顺序在两个架构上不同。
     void (*clone_args)(const uint64_t args[6], KernelCloneArgs *out);
 } GuestAbi;
 ```
 
 `GuestContext` 是一个按架构定义的寄存器结构（通用寄存器、PC、SP、标志、浮点和向量寄存器、TLS 基址）。它由 abi 层定义，engine 负责在自己的线程状态和它之间转换。
+
+已落地的部分在 `abi/guest_abi.h`（信号帧、syscall 的返回和重启，见 [04-kernel.md](04-kernel.md) 4b 的进展），x86-64 的实现在 `abi/x86_64/`。
 
 ### syscall 描述表
 

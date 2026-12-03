@@ -68,6 +68,9 @@ int guest_initial_stack(const ElfImage *image, GuestRegion stack, unsigned char 
 typedef struct {
     uint64_t number;
     uint64_t args[6];
+    // The guest's registers, where the engine hands them over for the call (abi/guest_abi.h):
+    // what the call returns, restarts and signal delivery change there. NULL otherwise.
+    struct GuestContext *regs;
 } GuestSyscall;
 
 typedef struct {
@@ -115,6 +118,11 @@ enum {
     TRACE_CAT_SYNC = 1u << 6,
     TRACE_CAT_ALL  = 0x7fu,
 };
+
+// GUEST_KILL's arguments: {target, signal, kind, group}. The target is a process (or 0, or a
+// negative process group) for kill, and a thread for tkill and tgkill; tgkill's thread must be in
+// thread group `group`.
+typedef enum { GUEST_SIGNAL_KILL, GUEST_SIGNAL_TKILL, GUEST_SIGNAL_TGKILL } GuestSignalKind;
 
 struct KernelFiles;
 struct KernelTask;

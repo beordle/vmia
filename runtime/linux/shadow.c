@@ -12,6 +12,7 @@
 // ends the process with that signal, as Linux does when the guest has no handler.
 
 #include "engine.h"
+#include "../abi/x86_64/context.h"
 #include "../arch/x86_64/shadow_abi.h"
 #include "../core/errno_map.h"
 #include "../engine/shadow/x86_64.h"
@@ -186,15 +187,6 @@ static int shadow_clone(LinuxGuestThread *parent, LinuxGuestThread *child, uint6
     return 0;
 }
 
-static void shadow_restore(LinuxGuestThread *thread, LinuxGuestThread *saved) {
-    ShadowThread *current = shadow_of(thread), *copy = shadow_of(saved);
-    x86_shadow_thread_clone(&current->state, &copy->state, current->dispatch_top, 0);
-    free(copy);
-    saved->engine_state = NULL;
-}
-
-static void shadow_set_stack(LinuxGuestThread *thread, uint64_t sp) { shadow_of(thread)->state.saved_rsp = sp; }
-
 static _Noreturn void shadow_resume(LinuxGuestThread *thread) {
     X86ThreadState *state = &shadow_of(thread)->state;
     x86_64_shadow_enter_asm(state, x86_shadow_lookup_or_translate(state->saved_rip));
@@ -206,18 +198,56 @@ static void shadow_detach(LinuxGuestThread *thread) {
     thread->engine_state = NULL;
 }
 
+// The guest's registers at a system call, which the kernel reads and changes (GuestSyscall.regs),
+// and back. The XSAVE area is the thread state's own.
+static void save_context(GuestContext *regs, X86ThreadState *state) {
+    *regs = (GuestContext){
+        .r8 = state->saved_r8, .r9 = state->saved_r9, .r10 = state->saved_r10, .r11 = state->saved_r11,
+        .r12 = state->saved_r12, .r13 = state->saved_r13, .r14 = state->saved_r14, .r15 = state->saved_r15,
+        .rdi = state->saved_rdi, .rsi = state->saved_rsi, .rbp = state->saved_rbp, .rbx = state->saved_rbx,
+        .rdx = state->saved_rdx, .rax = state->saved_rax, .rcx = state->saved_rcx, .rsp = state->saved_rsp,
+        .rip = state->saved_rip, .rflags = state->saved_rflags,
+        .xsave = x86_xsave_area(state), .xsave_size = X86_XSAVE_BYTES, .xsave_features = state->xsave_mask,
+    };
+}
+
+static void load_context(X86ThreadState *state, const GuestContext *regs) {
+    state->saved_r8 = regs->r8;
+    state->saved_r9 = regs->r9;
+    state->saved_r10 = regs->r10;
+    state->saved_r11 = regs->r11;
+    state->saved_r12 = regs->r12;
+    state->saved_r13 = regs->r13;
+    state->saved_r14 = regs->r14;
+    state->saved_r15 = regs->r15;
+    state->saved_rdi = regs->rdi;
+    state->saved_rsi = regs->rsi;
+    state->saved_rbp = regs->rbp;
+    state->saved_rbx = regs->rbx;
+    state->saved_rdx = regs->rdx;
+    state->saved_rax = regs->rax;
+    state->saved_rcx = regs->rcx;
+    state->saved_rsp = regs->rsp;
+    state->saved_rip = regs->rip;
+    state->saved_rflags = regs->rflags;
+}
+
 // Called by the syscall trampoline of translated code (arch/x86_64/shadow_entry.S), on the
 // thread's dispatch stack.
 uintptr_t x86_64_shadow_handle_syscall(X86ThreadState *state, uint64_t next_rip) {
     LinuxGuestThread *thread = linux_thread_current();
     state->saved_rip = next_rip;
+    GuestContext regs;
+    save_context(&regs, state);
     GuestSyscall call = {
         .number = state->saved_rax,
         .args = {state->saved_rdi, state->saved_rsi, state->saved_rdx,
                  state->saved_r10, state->saved_r8, state->saved_r9},
+        .regs = &regs,
     };
     thread->guest_fs = state->fs_base;
-    state->saved_rax = (uint64_t)engine.handler(thread, &call);
+    engine.handler(thread, &call);
+    load_context(state, &regs);
     state->fs_base = thread->guest_fs; // arch_prctl(ARCH_SET_FS)
     return x86_shadow_lookup_or_translate(state->saved_rip);
 }
@@ -228,8 +258,6 @@ const LinuxEngine linux_shadow_engine = {
     .attach = shadow_attach,
     .enter = shadow_enter,
     .clone = shadow_clone,
-    .restore = shadow_restore,
-    .set_stack = shadow_set_stack,
     .resume = shadow_resume,
     .detach = shadow_detach,
 };
@@ -240,8 +268,6 @@ const LinuxEngine linux_aot_engine = {
     .attach = shadow_attach,
     .enter = aot_enter,
     .clone = shadow_clone,
-    .restore = shadow_restore,
-    .set_stack = shadow_set_stack,
     .resume = shadow_resume,
     .detach = shadow_detach,
 };

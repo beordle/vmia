@@ -288,7 +288,7 @@ void darwin_guest_on_exec(void) {
     atomic_store_explicit(&host_pending_mask, 0, memory_order_release);
     kernel_signal_clear_all(&sigstate);
     darwin_signal_reset_cookies();
-    kernel_signal_on_exec(&process);
+    kernel_signal_on_exec(current);
 }
 
 static int64_t stream_transfer(const void *context, GuestFdResource resource, void *buffer, size_t count, int writing) {
@@ -2680,10 +2680,10 @@ static int64_t operation(KernelTask *kernel_task, GuestOperation op, const uint6
     case GUEST_KILL: {
         int32_t target = (int32_t)args[0];
         int32_t sig = (int32_t)args[1];
-        uint64_t kind = args[2]; // 0 = kill, 1 = tkill, 2 = tgkill
+        uint64_t kind = args[2]; // GuestSignalKind
         if (sig < 0 || sig > 64) return -LINUX_EINVAL;
-        if (kind == 1 || kind == 2) {
-            if (kind == 2 && target != getpid()) return -LINUX_ESRCH;
+        if (kind == GUEST_SIGNAL_TKILL || kind == GUEST_SIGNAL_TGKILL) {
+            if (kind == GUEST_SIGNAL_TGKILL && (int32_t)args[3] != getpid()) return -LINUX_ESRCH;
             if (!sig) return 0;
             return darwin_guest_queue_self_signal(getpid(), sig);
         }

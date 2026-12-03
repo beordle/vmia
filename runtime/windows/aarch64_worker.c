@@ -479,7 +479,10 @@ static int64_t win_operation(KernelTask *task, GuestOperation op, const uint64_t
         int32_t sig = (int32_t)args[1];
         if (sig < 0 || sig > 64) return -LINUX_EINVAL;
         DWORD self = GetCurrentProcessId();
-        if (target == 0 || (DWORD)target == self) {
+        // Signals are the process's here: a thread's go to it too (GUEST_KILL, core/guest.h).
+        int own = args[2] == GUEST_SIGNAL_KILL ? target == 0 || (DWORD)target == self :
+                  args[2] == GUEST_SIGNAL_TGKILL ? (DWORD)args[3] == self : (DWORD)target == self;
+        if (own) {
             return sig ? kernel_signal_queue(&win_engine.sigstate, sig, (uint32_t)self,
                                              GUEST_DEFAULT_UID, args[2] ? LINUX_SI_TKILL : LINUX_SI_USER) : 0;
         }

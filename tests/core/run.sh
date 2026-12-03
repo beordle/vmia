@@ -23,7 +23,8 @@ out=$(CDPATH= cd -- "$out" && pwd)
 
 . "$runtime/tools/sources.sh"
 
-# core/ files left out of the library, with the reason. Everything else in core/ and core/fs/ is in it.
+# core/ files left out of the library, with the reason. Everything else in core/, core/fs/ and
+# abi/ is in it.
 #   wayland.c  is the host-side display server, not kernel code (moves out in stage 8.1)
 excluded='wayland.c'
 
@@ -34,7 +35,7 @@ set -- -std=c11 -D_GNU_SOURCE -O1 -g -Wall -Wextra -Werror -UNDEBUG ${CFLAGS:-} 
 
 mkdir -p "$out/obj"
 objects=
-for file in "$runtime"/core/*.c "$runtime"/core/fs/*.c $(runtime_sources "$runtime" host-linux); do
+for file in "$runtime"/core/*.c "$runtime"/core/fs/*.c "$runtime"/abi/*/*.c $(runtime_sources "$runtime" host-linux); do
     case " $excluded " in *" ${file##*/} "*) continue ;; esac
     object="$out/obj/$(printf '%s' "${file#"$runtime"/}" | tr / _).o"
     "$cc" "$@" -c "$file" -o "$object"

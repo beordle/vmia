@@ -563,7 +563,7 @@ static int exec_guest(const uint64_t args[6]) {
         worker.image = candidate;
         guest_fd_close_on_exec(&worker.files);
         kernel_signal_clear_all(&worker.sigstate);
-        kernel_signal_on_exec(&worker.process);
+        kernel_signal_on_exec(&active->task);
         active->fs_base = 0;
         active->clear_tid = NULL;
 #ifdef ELF_RUNTIME_X86_SHADOW
@@ -1352,7 +1352,9 @@ static int64_t operation(KernelTask *task, GuestOperation op, const uint64_t arg
         int kind = (int)args[2];
         if (sig < 0 || sig > 64) return -LINUX_EINVAL;
         DWORD self = GetCurrentProcessId();
-        if (target == 0 || (DWORD)target == self || (kind == 1 && (uint32_t)target == active->tid)) {
+        int to_thread = kind != GUEST_SIGNAL_KILL && (uint32_t)target == active->tid &&
+                        (kind != GUEST_SIGNAL_TGKILL || (DWORD)args[3] == self);
+        if ((kind == GUEST_SIGNAL_KILL && (target == 0 || (DWORD)target == self)) || to_thread) {
             if (!sig) return 0;
             return kernel_signal_queue(&worker.sigstate, sig, (uint32_t)self, GUEST_DEFAULT_UID,
                                        kind ? LINUX_SI_TKILL : LINUX_SI_USER);

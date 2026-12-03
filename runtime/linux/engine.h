@@ -41,9 +41,12 @@ typedef struct LinuxGuestThread {
     stack_t signal_stack;
 } LinuxGuestThread;
 
-// Answers one guest system call on the guest thread, on a host stack. Returns the value for RAX;
-// to end the thread or the process it does not return.
-typedef int64_t (*LinuxSyscallHandler)(LinuxGuestThread *thread, const GuestSyscall *call);
+// Answers one guest system call on the guest thread, on a host stack. The engine hands over the
+// guest's registers in call->regs (abi/x86_64/context.h) and takes them back afterwards: the
+// handler leaves there what the call returns, and whatever else the kernel changed (a signal
+// handler entered, rt_sigreturn, a vfork parent resuming). To end the thread or the process it
+// does not return.
+typedef void (*LinuxSyscallHandler)(LinuxGuestThread *thread, GuestSyscall *call);
 
 typedef struct {
     LinuxSyscallHandler handler;
@@ -78,11 +81,6 @@ typedef struct {
     // During a clone system call of `parent`: gives `child` the parent's guest state with clone
     // returning 0 there, on `stack` (the parent's when 0). Returns 0 or a negative Linux errno.
     int (*clone)(LinuxGuestThread *parent, LinuxGuestThread *child, uint64_t stack);
-    // During a system call of `thread`: its guest state becomes `saved`'s, which clone made and
-    // which this releases; the call returns what the handler returns (vfork's parent resuming).
-    void (*restore)(LinuxGuestThread *thread, LinuxGuestThread *saved);
-    // During a system call of `thread`: its guest code continues on stack pointer `sp`.
-    void (*set_stack)(LinuxGuestThread *thread, uint64_t sp);
     // Continues `thread` (attached on this host thread) from the state clone gave it. Does not
     // return.
     void (*resume)(LinuxGuestThread *thread);

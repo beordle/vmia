@@ -28,7 +28,10 @@
 | 进程级待决信号每个信号只有一个槽位，实时信号不排队（影子引擎的线程级队列除外） | `core/signal.h` 的 `KernelSignalState` | 阶段 4b 把队列统一到 `core/` 时一并处理 |
 | 发给其他进程的实时信号被静默丢弃 | `darwin_guest.c:2745`、`fixed_native.c:1118` | 单独修 |
 | macOS 的 `GUEST_KILL` 忽略 tid 参数 | `darwin_guest.c:2735-2738` | 阶段 4b 消除 |
-| x86-64 没有 `rt_sigreturn`，也没有路由 `sigaltstack`、`rt_sigpending`、`rt_sigsuspend`、`rt_sigtimedwait`、`rt_sigqueueinfo` | `core/linux.c` 的 x86-64 分发表 | 阶段 2.9 的描述表让两个架构共用同一组处理函数；`rt_sigreturn` 在阶段 4b 加入 x86-64 的信号帧编码后可用，阶段 5.4 在 Windows 上生效 |
+| x86-64 没有路由 `rt_sigtimedwait`、`rt_sigqueueinfo`；`rt_sigreturn`、`sigaltstack`、`rt_sigpending`、`rt_sigsuspend`、`pause` 只在提供 `KernelProcess.abi` 和 `host` 的 worker（目前是 Linux）上可用，其余返回 `ENOSYS` | `core/linux.c` 的 x86-64 分发表；`core/sys_signal.c` 的 `delivers` | 阶段 2.9 的描述表让两个架构共用同一组处理函数；阶段 5.4 在 Windows 上生效 |
+| 只在 syscall 出口投递：在纯计算循环里的线程收不到信号，直到它下一次进入 syscall | `core/sys_signal.h` 的 `kernel_syscall_exit`；Linux worker 没有让运行中线程回到安全点的手段 | 引擎的 `kick`（阶段 5）：宿主信号处理函数把线程引到安全点，与快照共用 |
+| 阻塞调用开始前的竞态：`blocking_syscall` 检查完可投递信号、到宿主调用真正睡下之间到达的、由别的线程收下的进程级信号，不会打断这次调用 | `linux/worker.c` 的 `blocking_syscall` | 同上：`kick` 让收下信号的宿主线程把信号转给正在阻塞的线程 |
+| guest 的 `SIGSEGV`、`SIGBUS`、`SIGILL`、`SIGFPE`、`SIGTRAP` 处理函数不会运行，无论信号是故障还是别人发来的：这五个信号的宿主处置归引擎 | `linux/shadow.c` 的 `on_fault`，`linux/worker.c` 的 `engine_signal` | 阶段 4b 的 `kernel_fault`：引擎把故障和外来的这五个信号都交给 core |
 | 影子引擎的 `sigsuspend` 和 `sigtimedwait` 每 5 毫秒轮询一次 | `fixed_native.c:1247`、`1174` | 阶段 4b 消除 |
 
 ## 内存
@@ -139,7 +142,6 @@
 | 打开时阻塞期间的当前目录 | `dir_fs` 的 `open` 阻塞时会释放进程锁，此时另一个线程 `chdir` 可能释放起点目录的描述符 | 起点节点带引用计数，或打开前复制描述符 |
 | 多线程进程的 `execve` | Linux worker 返回 `ENOSYS`（`vfork` 的子进程除外） | 先让其他线程停在安全点并退出，再替换镜像；与快照的"所有线程停在安全点"共用机制 |
 | `vfork` 子进程的 pid | 子进程在父进程里运行到 `execve` 或退出，期间 `getpid` 仍是父进程的；`CLONE_PARENT_SETTID` 对 `vfork` 不写 | `KernelTask` 有自己的 pid 后由 core 回答 |
-| Linux worker 的信号 | guest 自己处理或忽略的信号发给本进程时丢弃，其余交给宿主；不投递到 guest 处理函数；`pause` 返回 `ENOSYS` | 阶段 2.5 的信号帧接入后投递 |
 | Linux worker 未路由的调用 | x86-64 的 `select`（23）、`truncate`（76）；epoll、eventfd 没有宿主实现 | `select` 经 `poll` 实现；epoll 接 `core/epoll.c` |
 | 文件锁 | `flock`、`fcntl` 的 `F_SETLK*` 返回成功但不加锁，`F_GETLK` 总是 `F_UNLCK` | 单进程内记账；多进程时交给宿主的 OFD 锁 |
 | `fallocate` | 返回 `EOPNOTSUPP` | 宿主有 `fallocate`/`F_PREALLOCATE` 时转交 |

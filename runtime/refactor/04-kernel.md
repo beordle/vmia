@@ -185,6 +185,21 @@ void kernel_signal_swap_mask(KernelTask *task, uint64_t new_mask, uint64_t *old_
 
 **进展。** 第一次提交（处置表、掩码）已完成：`core/sys_signal.c` 实现 `rt_sigaction`、`rt_sigprocmask`、`kernel_signal_swap_mask`（`ppoll`、`pselect6`、`epoll_pwait` 的临时掩码）和 `kernel_signal_on_exec`；处置表是 `KernelProcess.actions`，掩码是 `KernelTask.signal_mask`，新线程经 `kernel_task_clone` 继承。`GUEST_SIGACTION`、`GUEST_SIGMASK` 和 `GuestHost.exchange_signal_mask` 已删除，四个 worker 的副本随之删除；macOS 只剩一份掩码（2.3 的修正一并完成：`darwin_guest.c` 的线程局部掩码和 `DarwinThread.signal_mask` 都换成当前线程的 `KernelTask`，经 `darwin_guest_attach_task` 指定）。单元测试是 `tests/core/test_signal.c`。备用栈随第三次提交（信号帧）一起进 core，因为 `SS_ONSTACK` 要看 guest 的栈指针。
 
+第二、三次提交（队列、选择、投递编排、x86-64 信号帧）已在 Linux x86-64 上完成，macOS 和 Windows 的迁移还没做。落地后的接口与上面的草案有几处不同，以代码为准：
+
+- **待决队列。** `KernelSignalQueue`（`core/signal.h`）是无锁的"每个号码一个槽位"队列，宿主信号处理函数可以直接排队：`claimed` 位先占槽、写 info、再置 `set` 位，取的一方用 `fetch_and` 抢位。线程级队列是 `KernelTask.pending`，进程级是 `KernelProcess.shared_pending`。原来带锁的 `KernelSignalState`（signalfd 和 macOS、Windows 用）改为建在它之上，不再有第二份位图和 info 数组。实时信号仍不排队（见 90）。
+- **排队与唤醒。** `kernel_signal_post(process, task, info)` 可在信号处理函数里调用；`task` 为 NULL 表示发给进程。每次排队把 `KernelProcess.signal_events` 加一并调 `HostThread.signal_posted`；等信号的线程（`sigsuspend`、`pause`）在 `HostThread.wait_signal(process, seen, timeout)` 上睡，Linux 上是这个计数器上的 futex。草案里的 `HostThread.interrupt` 没有出现：Linux 宿主上，阻塞中的宿主调用被宿主信号本身打断（`EINTR`），运行中的线程到下一个 syscall 才投递（见 90）。
+- **宿主路由。** `HostProc.route_signal(signal, DEFAULT/IGNORE/CATCH)` 在处置变化时由 core 调用（`sigaction`、`SA_RESETHAND`、`execve`、`kernel_signal_route_all`）：默认动作和忽略由宿主自己执行，guest 捕获的信号由宿主处理函数排进队列。`HostProc.default_action(signal)` 代替 `terminate_by_signal`：停止类信号的默认动作会返回。默认什么都不做的信号（`SIGCHLD`、`SIGCONT`、`SIGURG`、`SIGWINCH`）core 自己丢弃。
+- **投递点。** 引擎在 syscall 处把寄存器交给 core（`GuestSyscall.regs`，调用期间也在 `KernelTask.regs`），宿主做完自己的部分后调 `kernel_syscall_exit(task, number, result)`：写返回值；被打断的调用按 `GuestAbi.restart_kind`（`NEVER`、`NO_HANDLER`、`SA_RESTART`，对应 Linux 的 `-EINTR`、`-ERESTARTNOHAND`、`-ERESTARTSYS`）重启或返回 `EINTR`；然后逐个取出可投递的信号（线程级先于进程级，号码小的先），忽略、交给宿主的默认动作、或压一个处理函数帧。多个处理函数的帧叠在一起，最后压的先运行，与 Linux 相同。帧写不下时按 `force_sigsegv` 处理。草案里的 `kernel_signal_deliver` 和 `kernel_signal_take` 是它的内部步骤，没有单独导出。
+- **`GuestAbi`（`abi/guest_abi.h`）。** 目前的成员：`min_signal_stack`、`stack_pointer`、`set_stack_pointer`、`syscall_value`、`syscall_return`、`syscall_restart`、`restart_kind`、`signal_frame_push`、`signal_frame_pop`。`GuestContext` 由 `abi/x86_64/context.h` 定义，core 只看到不透明类型；XSAVE 区指向引擎自己的线程状态，不复制。x86-64 的帧（`abi/x86_64/signal_frame.c`）与 Linux 的 `struct rt_sigframe` 逐字节一致（静态断言），浮点状态是带 `FP_XSTATE_MAGIC` 的 XSAVE 映像，处理函数以初始浮点状态开始；`rt_sigreturn` 读回时清理 MXCSR 和 XSAVE 头，保证 `XRSTOR` 不出错。
+- **备用栈和临时掩码。** `KernelTask.altstack`（`ss_size` 为 0 即没有备用栈，支持 `SS_AUTODISARM`）；`sigsuspend` 把原掩码放在 `KernelTask.saved_mask`，处理函数的帧保存它，没有处理函数运行时在出口恢复。
+- **Linux worker。** 实现 `Host` 的两张表；宿主处理函数按 `si_code` 区分线程级（`SI_TKILL`）和进程级，宿主的 siginfo 原样转成 guest 的。安装处置用 `rt_sigaction` 原始调用，绕过 glibc 对 32、33 号信号的拒绝（guest 的 `pthread_cancel` 用它们）。启动时继承宿主已忽略的信号，与 `execve` 后的程序一致。`vfork` 的父进程状态改存 `GuestContext`，`LinuxEngine` 的 `restore`、`set_stack` 随之删除。
+- **顺带修正。** `GUEST_KILL` 的参数约定写进 `core/guest.h`（`GuestSignalKind`）：`args[0]` 总是接收者，`tgkill` 的线程组在 `args[3]`。此前 core 给 `tgkill` 传的顺序与 Linux worker 的理解相反。
+
+测试：`tests/core/test_signal.c` 用真实的 x86-64 ABI 走完"排队 → 出口投递 → 处理函数返回 → `rt_sigreturn`"，覆盖重启与 `EINTR`、`SA_RESETHAND`、`SA_NODEFER`、叠帧顺序、`sigsuspend` 的掩码、备用栈、帧写不下；`tests/linux/smoke.c` 的 `signal-*` 在 musl 和 glibc 两种 guest、影子和 AOT 两种引擎上验证 `raise`、`kill`、阻塞与解除、`sigsuspend`、`SA_RESTART`、备用栈、`siglongjmp`、`SIGCHLD`、默认动作和忽略、`pthread_cancel`（glibc 的取消要经 DWARF 回溯穿过信号帧）；rootfs 测试里有 busybox `sh` 的 `trap`。
+
+剩下的：macOS 的 `fixed_native.c` 和 Windows 两个 worker 改用 `kernel_syscall_exit` 和 `KernelSignalQueue`（6、6a、7、8），`abi/aarch64/signal_frame.c`；`sigtimedwait`、`rt_sigqueueinfo` 进 core（3、4）。
+
 **风险。** 信号投递的时序对影子引擎的正确性很敏感。分两次提交：分三次提交：第一次只搬处置表、掩码、备用栈的读写（1、5、7、8 中对应的部分）；第二次搬队列和选择逻辑（2、3、4）；第三次搬信号帧和投递编排（6、6a）。
 
 ## 4c 纯内核对象和杂项

@@ -63,6 +63,11 @@ host/win32/host_sync.c
 arch/aarch64/shadow_emit.c
 arch/aarch64/shadow_entry.S
 
+# A guest architecture's Linux ABI for core/ (abi/guest_abi.h), in the workers whose process
+# sets KernelProcess.abi.
+[abi-x86_64]
+abi/x86_64/signal_frame.c
+
 [arch-x86_64]
 arch/x86_64/shadow_emit.c
 arch/x86_64/shadow_entry.S

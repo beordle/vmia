@@ -42,6 +42,70 @@ void kernel_srop_reset(KernelSropCookieStack *stack) {
     memset(stack, 0, sizeof(*stack));
 }
 
+// ---- siginfo_t ----
+
+void kernel_siginfo_encode(const LinuxSignalfdSiginfo *in, LinuxSigInfo *out) {
+    enum { SIGILL_ = 4, SIGTRAP_ = 5, SIGBUS_ = 7, SIGFPE_ = 8, SIGSEGV_ = 11, SIGCHLD_ = 17 };
+    enum { SI_QUEUE_ = -1, SI_TIMER_ = -2, SI_MESGQ_ = -3 };
+    memset(out, 0, sizeof(*out));
+    out->signo = (int32_t)in->ssi_signo;
+    out->error = in->ssi_errno;
+    out->code = in->ssi_code;
+    int signo = (int)in->ssi_signo, by_kernel = in->ssi_code > 0;
+    if (by_kernel && signo == SIGCHLD_) {
+        out->child.pid = (int32_t)in->ssi_pid;
+        out->child.uid = in->ssi_uid;
+        out->child.status = in->ssi_status;
+        out->child.utime = (int64_t)in->ssi_utime;
+        out->child.stime = (int64_t)in->ssi_stime;
+    } else if (by_kernel && (signo == SIGSEGV_ || signo == SIGBUS_ || signo == SIGILL_ || signo == SIGFPE_ ||
+                             signo == SIGTRAP_)) {
+        out->fault.address = in->ssi_addr;
+    } else if (in->ssi_code == SI_TIMER_) {
+        out->timer.timer = (int32_t)in->ssi_tid;
+        out->timer.overrun = (int32_t)in->ssi_overrun;
+        out->timer.value = in->ssi_ptr;
+    } else if (in->ssi_code == SI_QUEUE_ || in->ssi_code == SI_MESGQ_) {
+        out->queue.pid = (int32_t)in->ssi_pid;
+        out->queue.uid = in->ssi_uid;
+        out->queue.value = in->ssi_ptr;
+    } else {
+        out->kill.pid = (int32_t)in->ssi_pid;
+        out->kill.uid = in->ssi_uid;
+    }
+}
+
+// ---- KernelSignalQueue ----
+
+int kernel_signal_queue_post(KernelSignalQueue *queue, const LinuxSignalfdSiginfo *info) {
+    uint64_t bit = UINT64_C(1) << (info->ssi_signo - 1);
+    // Whoever claims the slot owns its info until the signal is pending.
+    if (atomic_fetch_or_explicit(&queue->claimed, bit, memory_order_acquire) & bit) return 0;
+    queue->info[info->ssi_signo - 1] = *info;
+    atomic_fetch_or_explicit(&queue->set, bit, memory_order_release);
+    return 1;
+}
+
+int kernel_signal_queue_take(KernelSignalQueue *queue, uint64_t wanted, LinuxSignalfdSiginfo *out) {
+    for (;;) {
+        uint64_t ready = kernel_signal_queue_pending(queue) & wanted;
+        if (!ready) return 0;
+        unsigned index = (unsigned)__builtin_ctzll(ready);
+        uint64_t bit = UINT64_C(1) << index;
+        LinuxSignalfdSiginfo info = queue->info[index];
+        // Another thread may have taken it meanwhile; then its info may be a newer post's.
+        if (!(atomic_fetch_and_explicit(&queue->set, ~bit, memory_order_acq_rel) & bit)) continue;
+        atomic_fetch_and_explicit(&queue->claimed, ~bit, memory_order_release);
+        if (out) *out = info;
+        return (int)index + 1;
+    }
+}
+
+void kernel_signal_queue_clear(KernelSignalQueue *queue) {
+    atomic_store_explicit(&queue->set, 0, memory_order_relaxed);
+    atomic_store_explicit(&queue->claimed, 0, memory_order_relaxed);
+}
+
 // ---- Platform Lock Helpers ----
 
 static inline void sig_lock(KernelSignalState *s) {
@@ -84,14 +148,13 @@ static void signalfd_sync_locked(KernelSignalfd *sfd, uint64_t pending_mask) {
 }
 
 static void sync_all_signalfds_locked(KernelSignalState *state) {
-    atomic_store_explicit(&state->pending_hint, state->pending_mask, memory_order_release);
-    for (KernelSignalfd *s = state->signalfds; s; s = s->next)
-        signalfd_sync_locked(s, state->pending_mask);
+    uint64_t pending = kernel_signal_pending_hint(state);
+    for (KernelSignalfd *s = state->signalfds; s; s = s->next) signalfd_sync_locked(s, pending);
 }
 
 void kernel_signal_state_init(KernelSignalState *state) {
     memset(state, 0, sizeof(*state));
-    atomic_init(&state->pending_hint, 0);
+    kernel_signal_queue_clear(&state->pending);
     kernel_mutex_init(&state->lock);
     kernel_cond_init(&state->changed);
 }
@@ -102,66 +165,40 @@ void kernel_signal_state_destroy(KernelSignalState *state) {
 }
 
 void kernel_signal_state_reset_after_fork(KernelSignalState *state) {
-    atomic_store_explicit(&state->pending_hint, 0, memory_order_release);
     kernel_mutex_init(&state->lock);
     kernel_cond_init(&state->changed);
-    state->pending_mask = 0;
-    memset(state->pending_info, 0, sizeof(state->pending_info));
-    for (KernelSignalfd *s = state->signalfds; s; s = s->next)
-        signalfd_sync_locked(s, 0);
+    kernel_signal_queue_clear(&state->pending);
+    sync_all_signalfds_locked(state);
 }
 
 int kernel_signal_queue(KernelSignalState *state, int signo, uint32_t pid, uint32_t uid, int32_t code) {
     if (signo < 0 || signo > 64) return -LINUX_EINVAL;
     if (signo == 0) return 0;
+    LinuxSignalfdSiginfo info = {.ssi_signo = (uint32_t)signo, .ssi_code = code, .ssi_pid = pid, .ssi_uid = uid};
     sig_lock(state);
-    unsigned idx = (unsigned)(signo - 1);
-    uint64_t bit = UINT64_C(1) << idx;
-    state->pending_mask |= bit;
-    LinuxSignalfdSiginfo *info = &state->pending_info[idx];
-    memset(info, 0, sizeof(*info));
-    info->ssi_signo = (uint32_t)signo;
-    info->ssi_code = code;
-    info->ssi_pid = pid;
-    info->ssi_uid = uid;
+    kernel_signal_queue_post(&state->pending, &info);
     sync_all_signalfds_locked(state);
     kernel_cond_broadcast(&state->changed);
     sig_unlock(state);
     return 0;
 }
 
-int kernel_signal_dequeue_masked(KernelSignalState *state, uint64_t blocked_mask, LinuxSignalfdSiginfo *out) {
-    if (!(kernel_signal_pending_hint(state) & ~blocked_mask)) return 0;
+// Takes from the queue under the lock, so that the signalfds see the change with it.
+static int dequeue(KernelSignalState *state, uint64_t wanted, LinuxSignalfdSiginfo *out) {
+    if (!(kernel_signal_pending_hint(state) & wanted)) return 0;
     sig_lock(state);
-    uint64_t ready = state->pending_mask & ~blocked_mask;
-    if (!ready) {
-        sig_unlock(state);
-        return 0;
-    }
-    unsigned idx = (unsigned)__builtin_ctzll(ready);
-    uint64_t bit = UINT64_C(1) << idx;
-    state->pending_mask &= ~bit;
-    if (out) *out = state->pending_info[idx];
-    sync_all_signalfds_locked(state);
+    int signal = kernel_signal_queue_take(&state->pending, wanted, out);
+    if (signal) sync_all_signalfds_locked(state);
     sig_unlock(state);
-    return (int)(idx + 1);
+    return signal;
+}
+
+int kernel_signal_dequeue_masked(KernelSignalState *state, uint64_t blocked_mask, LinuxSignalfdSiginfo *out) {
+    return dequeue(state, ~blocked_mask, out);
 }
 
 int kernel_signal_dequeue_set(KernelSignalState *state, uint64_t wanted_mask, LinuxSignalfdSiginfo *out) {
-    if (!(kernel_signal_pending_hint(state) & wanted_mask)) return 0;
-    sig_lock(state);
-    uint64_t ready = state->pending_mask & wanted_mask;
-    if (!ready) {
-        sig_unlock(state);
-        return 0;
-    }
-    unsigned idx = (unsigned)__builtin_ctzll(ready);
-    uint64_t bit = UINT64_C(1) << idx;
-    state->pending_mask &= ~bit;
-    if (out) *out = state->pending_info[idx];
-    sync_all_signalfds_locked(state);
-    sig_unlock(state);
-    return (int)(idx + 1);
+    return dequeue(state, wanted_mask, out);
 }
 
 void kernel_signal_notify_waiters(KernelSignalState *state) {
@@ -172,7 +209,7 @@ void kernel_signal_notify_waiters(KernelSignalState *state) {
 
 void kernel_signal_clear_all(KernelSignalState *state) {
     sig_lock(state);
-    state->pending_mask = 0;
+    kernel_signal_queue_clear(&state->pending);
     sync_all_signalfds_locked(state);
     sig_unlock(state);
 }
@@ -188,16 +225,9 @@ static int64_t signalfd_read(void *obj, void *buf, size_t len, unsigned open_fla
     size_t got = 0;
 
     sig_lock(sfd->state);
-    while (got < max_items) {
-        uint64_t ready = sfd->state->pending_mask & sfd->mask;
-        if (!ready) break;
-        unsigned idx = (unsigned)__builtin_ctzll(ready);
-        uint64_t bit = UINT64_C(1) << idx;
-        sfd->state->pending_mask &= ~bit;
-        memcpy(dst + got * sizeof(LinuxSignalfdSiginfo), &sfd->state->pending_info[idx],
-               sizeof(LinuxSignalfdSiginfo));
-        ++got;
-    }
+    LinuxSignalfdSiginfo info;
+    while (got < max_items && kernel_signal_queue_take(&sfd->state->pending, sfd->mask, &info))
+        memcpy(dst + got++ * sizeof(LinuxSignalfdSiginfo), &info, sizeof(info));
     if (got) sync_all_signalfds_locked(sfd->state);
     sig_unlock(sfd->state);
 
@@ -292,7 +322,7 @@ int64_t kernel_signalfd_op(GuestFdTable *files, KernelSignalState *state,
         sig_lock(state);
         sfd->mask = mask;
         if (flags & KOPEN_NONBLOCK) sfd->nonblock = 1;
-        signalfd_sync_locked(sfd, state->pending_mask);
+        signalfd_sync_locked(sfd, kernel_signal_pending_hint(state));
         sig_unlock(state);
         if (flags & KOPEN_CLOEXEC) guest_fd_set_flags(files, old_fd, GUEST_FD_CLOEXEC);
         return old_fd;
@@ -336,7 +366,7 @@ int64_t kernel_signalfd_op(GuestFdTable *files, KernelSignalState *state,
     sig_lock(state);
     sfd->next = state->signalfds;
     state->signalfds = sfd;
-    signalfd_sync_locked(sfd, state->pending_mask);
+    signalfd_sync_locked(sfd, kernel_signal_pending_hint(state));
     sig_unlock(state);
     return fd;
 }

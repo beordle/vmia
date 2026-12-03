@@ -32,6 +32,24 @@ typedef struct {
     uint64_t handler, flags, restorer, mask;
 } LinuxSigAction;
 
+// siginfo_t as a signal handler receives it, the same on every 64-bit architecture: the fields
+// that every signal has, then a union whose member depends on the signal and its code.
+typedef struct {
+    int32_t signo, error, code, padding;
+    union {
+        struct { int32_t pid; uint32_t uid; } kill;
+        struct { int32_t pid; uint32_t uid; int32_t status, padding; int64_t utime, stime; } child;
+        struct { int32_t pid; uint32_t uid; uint64_t value; } queue;
+        struct { int32_t timer; int32_t overrun; uint64_t value; } timer;
+        struct { uint64_t address; } fault;
+        unsigned char bytes[112];
+    };
+} LinuxSigInfo;
+_Static_assert(sizeof(LinuxSigInfo) == 128, "Linux siginfo_t");
+
+// The siginfo_t of a queued signal, from the record the queues keep (signalfd's layout).
+void kernel_siginfo_encode(const LinuxSignalfdSiginfo *in, LinuxSigInfo *out);
+
 typedef struct {
     uint64_t ss_sp;
     int32_t  ss_flags;
@@ -50,14 +68,32 @@ uint64_t kernel_srop_push(KernelSropCookieStack *stack, uint64_t frame_addr, uin
 int kernel_srop_verify_and_pop(KernelSropCookieStack *stack, uint64_t frame_addr, uint64_t cookie);
 void kernel_srop_reset(KernelSropCookieStack *stack);
 
+// Pending signals, one of each number with the siginfo it was sent with: a signal sent while one
+// of its number is pending is merged into it (Linux does so for the standard signals, 1..31; it
+// queues real-time ones, which this does not yet). Lock-free, so that host signal handlers can
+// post: any number of threads may post and take at once.
+typedef struct {
+    _Atomic uint64_t set;     // the signals pending: their info is complete
+    _Atomic uint64_t claimed; // the slots in use: pending, or being posted or taken
+    LinuxSignalfdSiginfo info[64];
+} KernelSignalQueue;
+
+static inline uint64_t kernel_signal_queue_pending(const KernelSignalQueue *queue) {
+    return atomic_load_explicit(&queue->set, memory_order_acquire);
+}
+// Makes info->ssi_signo (1..64) pending. Returns 1, or 0 when it already was. Async-signal-safe.
+int kernel_signal_queue_post(KernelSignalQueue *queue, const LinuxSignalfdSiginfo *info);
+// Takes the lowest-numbered pending signal in `wanted`, with its info. Returns it, or 0.
+int kernel_signal_queue_take(KernelSignalQueue *queue, uint64_t wanted, LinuxSignalfdSiginfo *out);
+// Drops every pending signal. Only while nothing posts or takes (fork, setup).
+void kernel_signal_queue_clear(KernelSignalQueue *queue);
+
 typedef struct KernelSignalfd KernelSignalfd;
 
 typedef struct KernelSignalState {
-    _Atomic uint64_t pending_hint;
     KernelMutex lock;
     KernelCond changed;
-    uint64_t pending_mask;
-    LinuxSignalfdSiginfo pending_info[64];
+    KernelSignalQueue pending;
     KernelSignalfd *signalfds;
 } KernelSignalState;
 
@@ -66,10 +102,10 @@ void kernel_signal_state_destroy(KernelSignalState *state);
 void kernel_signal_state_reset_after_fork(KernelSignalState *state);
 
 static inline uint64_t kernel_signal_pending_hint(const KernelSignalState *state) {
-    return atomic_load_explicit(&state->pending_hint, memory_order_acquire);
+    return kernel_signal_queue_pending(&state->pending);
 }
 
-// Queue signal `signo` (1..64) into `state`, updating `pending_hint` and waking any matching signalfds.
+// Queue signal `signo` (1..64) into `state`, waking any matching signalfds.
 int kernel_signal_queue(KernelSignalState *state, int signo, uint32_t pid, uint32_t uid, int32_t code);
 
 // Dequeue the lowest-numbered pending signal not in `blocked_mask`. Returns 1..64 or 0 if none.

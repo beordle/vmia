@@ -16,6 +16,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
+#include <setjmp.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stdint.h>
@@ -368,6 +369,199 @@ static void check_processes(void) {
     report("posix-spawn-missing", spawned == ENOENT, "posix_spawn did not report ENOENT");
 }
 
+// ---- Signals ---------------------------------------------------------------------------------------
+
+static volatile sig_atomic_t caught, caught_signal, caught_code, caught_pid, caught_on_stack;
+static char *alternate_stack;
+static sigjmp_buf escape;
+
+static void on_signal(int signal, siginfo_t *info, void *context) {
+    (void)context;
+    // The handler's own floating-point work must not leak into the interrupted code.
+    volatile double scratch = 0.1;
+    for (int i = 0; i < 10; ++i) scratch = scratch * 3.7 + 1.0;
+    char here;
+    caught_on_stack = alternate_stack && &here >= alternate_stack && &here < alternate_stack + SIGSTKSZ * 4;
+    caught_signal = signal;
+    caught_code = info->si_code;
+    caught_pid = info->si_pid;
+    caught += 1;
+}
+
+static void on_signal_escape(int signal) {
+    (void)signal;
+    siglongjmp(escape, 1);
+}
+
+static void catch_with(int signal, void (*handler)(int, siginfo_t *, void *), int flags) {
+    struct sigaction action = {.sa_sigaction = handler, .sa_flags = SA_SIGINFO | flags};
+    sigemptyset(&action.sa_mask);
+    sigaction(signal, &action, NULL);
+}
+
+static void block(int signal, int how) {
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, signal);
+    sigprocmask(how, &set, NULL);
+}
+
+static void sleep_ms(int ms) {
+    struct timespec time = {0, ms * 1000000L};
+    nanosleep(&time, NULL);
+}
+
+// A thread that signals the main thread after a while, then writes to a pipe.
+typedef struct {
+    pthread_t target;
+    int signal, fd;
+} Poke;
+
+static void *poke(void *argument) {
+    Poke *request = argument;
+    sleep_ms(30);
+    pthread_kill(request->target, request->signal);
+    if (request->fd >= 0) {
+        sleep_ms(30);
+        if (write(request->fd, "x", 1) != 1) return NULL;
+    }
+    return NULL;
+}
+
+// read on an empty pipe, interrupted by a signal: with SA_RESTART it goes on and returns the
+// byte written later; without, it fails with EINTR.
+static ssize_t interrupted_read(int restart) {
+    int ends[2];
+    if (pipe(ends)) return -2;
+    catch_with(SIGUSR1, on_signal, restart ? SA_RESTART : 0);
+    caught = 0;
+    Poke request = {pthread_self(), SIGUSR1, ends[1]};
+    pthread_t thread;
+    pthread_create(&thread, NULL, poke, &request);
+    char byte;
+    ssize_t result = read(ends[0], &byte, 1);
+    int error = errno;
+    pthread_join(thread, NULL);
+    close(ends[0]);
+    close(ends[1]);
+    errno = error;
+    return caught == 1 ? result : -3;
+}
+
+static void *read_forever(void *fd) {
+    char byte;
+    return (void *)(intptr_t)read(*(int *)fd, &byte, 1);
+}
+
+static void check_signals(void) {
+    catch_with(SIGUSR1, on_signal, 0);
+    volatile double kept = 1.5;
+    caught = 0;
+    raise(SIGUSR1);
+    report("signal-raise", caught == 1 && caught_signal == SIGUSR1 && caught_code == SI_TKILL, "handler");
+    report("signal-fp-state", kept * 2 == 3.0, "the handler changed the interrupted code's registers");
+
+    catch_with(SIGUSR2, on_signal, 0);
+    caught = 0;
+    kill(getpid(), SIGUSR2);
+    report("signal-kill", caught == 1 && caught_signal == SIGUSR2 && caught_code == SI_USER && caught_pid == getpid(),
+           "handler of a process-directed signal");
+
+    // Blocked, it waits; unblocking it delivers it.
+    caught = 0;
+    block(SIGUSR1, SIG_BLOCK);
+    raise(SIGUSR1);
+    sigset_t pending;
+    sigpending(&pending);
+    int waited = caught == 0 && sigismember(&pending, SIGUSR1);
+    block(SIGUSR1, SIG_UNBLOCK);
+    report("signal-blocked", waited && caught == 1, "a blocked signal was delivered, or the unblocked one was not");
+
+    // sigsuspend lets a blocked signal in, and returns with the mask it had.
+    block(SIGUSR1, SIG_BLOCK);
+    caught = 0;
+    Poke request = {pthread_self(), SIGUSR1, -1};
+    pthread_t thread;
+    pthread_create(&thread, NULL, poke, &request);
+    sigset_t open;
+    sigemptyset(&open);
+    int suspended = sigsuspend(&open) == -1 && errno == EINTR;
+    pthread_join(thread, NULL);
+    sigset_t mask;
+    sigprocmask(SIG_SETMASK, NULL, &mask);
+    report("signal-sigsuspend", suspended && caught == 1 && sigismember(&mask, SIGUSR1), "sigsuspend");
+    block(SIGUSR1, SIG_UNBLOCK);
+
+    ssize_t restarted = interrupted_read(1);
+    report("signal-sa-restart", restarted == 1, "read was not restarted");
+    ssize_t interrupted = interrupted_read(0);
+    report("signal-eintr", interrupted == -1 && errno == EINTR, "read did not fail with EINTR");
+
+    // The handler runs on the alternate stack.
+    alternate_stack = malloc(SIGSTKSZ * 4);
+    stack_t stack = {.ss_sp = alternate_stack, .ss_size = SIGSTKSZ * 4}, old;
+    int installed = sigaltstack(&stack, NULL) == 0;
+    catch_with(SIGUSR1, on_signal, SA_ONSTACK);
+    caught = 0;
+    raise(SIGUSR1);
+    int on_stack = caught_on_stack;
+    stack.ss_flags = SS_DISABLE;
+    report("signal-altstack", installed && caught == 1 && on_stack && sigaltstack(&stack, &old) == 0 &&
+                              old.ss_sp == alternate_stack && !(old.ss_flags & SS_ONSTACK), "sigaltstack");
+    alternate_stack = NULL;
+
+    // siglongjmp out of a handler restores the mask sigsetjmp saved.
+    struct sigaction action = {.sa_handler = on_signal_escape};
+    sigemptyset(&action.sa_mask);
+    sigaction(SIGUSR2, &action, NULL);
+    int escaped = 0;
+    if (sigsetjmp(escape, 1)) escaped = 1;
+    else raise(SIGUSR2);
+    sigprocmask(SIG_SETMASK, NULL, &mask);
+    report("signal-siglongjmp", escaped && !sigismember(&mask, SIGUSR2), "siglongjmp");
+
+    // SIGCHLD reaches its handler when a child ends.
+    catch_with(SIGCHLD, on_signal, SA_RESTART);
+    caught = 0;
+    pid_t pid = fork();
+    if (pid == 0) _exit(0);
+    int status = exit_status(pid);
+    for (int i = 0; i < 1000 && !caught; ++i) sched_yield();
+    report("signal-sigchld", status == 0 && caught == 1 && caught_signal == SIGCHLD && caught_code == CLD_EXITED &&
+                             caught_pid == pid, "SIGCHLD");
+    signal(SIGCHLD, SIG_DFL);
+
+    // pthread_cancel signals the thread (the C library's own real-time signal), whose handler
+    // makes the blocked read act on the cancellation.
+    int ends[2];
+    void *result = NULL;
+    if (pipe(ends)) ends[0] = ends[1] = -1;
+    pthread_t reader;
+    int started = !pthread_create(&reader, NULL, read_forever, &ends[0]);
+    sleep_ms(30);
+    int cancelled = started && !pthread_cancel(reader) && !pthread_join(reader, &result);
+    report("signal-pthread-cancel", cancelled && result == PTHREAD_CANCELED, "the blocked thread was not cancelled");
+    close(ends[0]);
+    close(ends[1]);
+
+    // Default actions and ignored signals, in children.
+    pid = fork();
+    if (pid == 0) {
+        raise(SIGTERM);
+        _exit(0);
+    }
+    report("signal-default", exit_status(pid) == 128 + SIGTERM, "SIGTERM did not end the child");
+    pid = fork();
+    if (pid == 0) {
+        signal(SIGTERM, SIG_IGN);
+        raise(SIGTERM);
+        _exit(5);
+    }
+    report("signal-ignore", exit_status(pid) == 5, "an ignored SIGTERM ended the child");
+    signal(SIGUSR1, SIG_DFL);
+    signal(SIGUSR2, SIG_DFL);
+}
+
 static int run_policed_instructions(void) {
     unsigned eax = 1, ebx, ecx = 0, edx;
     __asm__ volatile("cpuid" : "+a"(eax), "=b"(ebx), "+c"(ecx), "=d"(edx));
@@ -407,6 +601,7 @@ int main(int argc, char **argv) {
     check_process();
     check_threads();
     check_processes();
+    check_signals();
     printf("%s\n", failures ? "FAILED" : "PASSED");
     return failures != 0;
 }
