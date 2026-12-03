@@ -6,10 +6,10 @@
 
 #include <stddef.h>
 
-// Everything the x86-64 worker starts a guest with. The launcher (windows/launcher.c) decides all
-// of it, and hands it to a sandboxed worker in a read-only section (windows/worker_options.h):
-// the worker reads nothing from its own Windows environment, which the AppContainer worker does
-// not get.
+// Everything a Windows worker starts a guest with, whichever guest architecture it runs. The
+// launcher (windows/launcher.c) decides all of it, and hands it to a sandboxed worker in a
+// read-only section (windows/worker_options.h): the worker reads nothing from its own Windows
+// environment, which the AppContainer worker does not get.
 //
 // Handles are open, inheritable, read-only handles that the worker owns; INVALID_HANDLE_VALUE
 // stands for an absent one. Strings that the guest sees are UTF-8.
@@ -19,7 +19,7 @@ typedef struct {
     const char *interpreter_path;  // "" when there is no interpreter
     HANDLE replacement;            // the ELF a guest execve of replacement_path runs
     const char *replacement_path;  // "" when there is no replacement
-    HANDLE rootfs;                 // read-only Linux root file system pack (windows/rootfs.h)
+    HANDLE rootfs;                 // read-only Linux root file system pack (core/fs/imagefs.h)
     size_t argc;
     char **argv;                   // the guest's argv; argv[0] is the name it was started by
     size_t envc;
@@ -31,15 +31,23 @@ typedef struct {
         int read_only;
     } mount;
     const char *trace;             // ELFRUN_TRACE syntax: "1", or categories such as "sys,fs"; NULL: off
+    // Where the guest's network traffic goes (kernel_egress_parse, core/net/egress.h): "deny", or
+    // "socks5://[USER[:PASSWORD]@]HOST:PORT"; NULL: directly. It may hold credentials, which the
+    // guest never sees.
+    const char *egress;
     int stats;                     // print system call statistics when the guest exits
 } WindowsWorkerOptions;
 
+// The worker's entry points, which the launcher (windows/launcher.c) calls. Each worker build
+// links one worker that defines both: windows/worker.c for x86-64 guests, windows/aarch64_worker.c
+// for AArch64 guests.
+//
 // Runs the guest `options` describes, in this process. Returns only on failure, with the status
 // the worker exits with.
 int windows_run_worker(const WindowsWorkerOptions *options);
 
 // A fork child (windows/fork.h): rebuilds the process the snapshot in `section` describes, and
-// goes on as its child. Returns only on failure.
+// goes on as its child. Returns only on failure; a worker that does not fork always fails.
 int windows_run_fork(HANDLE section);
 
 #endif

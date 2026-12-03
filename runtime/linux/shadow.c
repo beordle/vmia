@@ -49,6 +49,8 @@ static struct {
     LinuxAddressSpace *space;
     LinuxSafePoint safe_point;
     void (*sent_signal)(int signal, siginfo_t *info, void *context);
+    // ELFRUN_SHADOW_STATS: the engine's statistics go to stderr when the guest calls exit_group.
+    int print_stats;
 } engine;
 
 static const char cache_kind[] = "x86-64-image";
@@ -60,17 +62,24 @@ typedef struct {
     void *dispatch_top;
 } ShadowThread;
 
+// Code banks are reserved without access and without commit charge (MAP_NORESERVE); commit_code
+// makes the parts the engine uses read-write-execute, and only those count against the commit
+// limit.
 static void *allocate_code(uintptr_t address, size_t size) {
     // Code banks never go inside the guest's address range: the guest could map over them.
     if (address && address + size > engine.space->low && address < engine.space->high) return NULL;
-    void *code = mmap((void *)address, size, PROT_READ | PROT_WRITE | PROT_EXEC,
-                      MAP_PRIVATE | MAP_ANONYMOUS | (address ? MAP_FIXED_NOREPLACE : 0), -1, 0);
+    void *code = mmap((void *)address, size, PROT_NONE,
+                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | (address ? MAP_FIXED_NOREPLACE : 0), -1, 0);
     if (code == MAP_FAILED) return NULL;
     if (address && (uintptr_t)code != address) { // a kernel without MAP_FIXED_NOREPLACE
         munmap(code, size);
         return NULL;
     }
     return code;
+}
+
+static int commit_code(void *address, size_t size) {
+    return mprotect(address, size, PROT_READ | PROT_WRITE | PROT_EXEC) ? -1 : 0;
 }
 
 static void protect_page(uint64_t page, int writable) {
@@ -99,8 +108,45 @@ static int random_bytes(void *buffer, size_t size) {
     return getrandom(buffer, size, 0) == (ssize_t)size ? 0 : -1;
 }
 
-static int cache_load(const unsigned char key[32], void **data, size_t *size) {
-    return posix_content_cache_load(cache_kind, key, data, size);
+// A loaded cache entry: its descriptor, and a shared read-only view of all of it.
+typedef struct {
+    int fd;
+    void *view;
+    size_t size;
+} CacheEntry;
+
+static int cache_load(const unsigned char key[32], const void **data, size_t *size, void **handle) {
+    CacheEntry entry = {.fd = posix_content_cache_open(cache_kind, key, &entry.size)};
+    if (entry.fd < 0) return -1;
+    CacheEntry *copy = malloc(sizeof(*copy));
+    entry.view = mmap(NULL, entry.size, PROT_READ, MAP_SHARED, entry.fd, 0);
+    if (!copy || entry.view == MAP_FAILED) {
+        if (entry.view != MAP_FAILED) munmap(entry.view, entry.size);
+        close(entry.fd);
+        free(copy);
+        return -1;
+    }
+    *copy = entry;
+    *data = entry.view;
+    *size = entry.size;
+    *handle = copy;
+    return 0;
+}
+
+static void cache_release(void *handle) {
+    CacheEntry *entry = handle;
+    munmap(entry->view, entry->size);
+    close(entry->fd);
+    free(entry);
+}
+
+// A private mapping of the file: its pages stay the page cache's, shared with every process
+// mapping the entry, until something writes one.
+static int cache_map(void *handle, uint64_t offset, void *address, size_t size) {
+    const CacheEntry *entry = handle;
+    void *mapped = mmap(address, size, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_FIXED, entry->fd,
+                        (off_t)offset);
+    return mapped == address ? 0 : -1;
 }
 
 static void cache_store(const unsigned char key[32], const void *data, size_t size) {
@@ -190,18 +236,22 @@ static const char *shadow_init(const LinuxEngineConfig *config) {
     engine.space = config->space;
     engine.safe_point = config->safe_point;
     engine.sent_signal = config->sent_signal;
+    engine.print_stats = getenv("ELFRUN_SHADOW_STATS") != NULL;
     const X86ShadowHost host = {
         .memory = &config->space->memory,
         .lock_memory = lock_memory,
         .unlock_memory = unlock_memory,
         .allocate_code = allocate_code,
+        .commit_code = commit_code,
         .protect_page = protect_page,
         .fault = fault,
         .safe_point = config->safe_point ? safe_point : NULL,
         .policy = config->insn_policy,
         .insn = {.read_tsc = read_tsc, .random = random_bytes},
         .cache_load = cache_load,
+        .cache_release = cache_release,
         .cache_store = cache_store,
+        .cache_map = cache_map,
         .trace = getenv("ELFRUN_SHADOW_TRACE") != NULL,
     };
     if (x86_shadow_init(&host)) return "cannot start the shadow engine";
@@ -290,6 +340,7 @@ uintptr_t x86_64_shadow_handle_syscall(X86ThreadState *state, uint64_t next_rip)
                  state->saved_r10, state->saved_r8, state->saved_r9},
         .regs = &regs,
     };
+    if (engine.print_stats && call.number == SYS_exit_group) x86_shadow_print_stats();
     engine.handler(thread, &call);
     engine_context(state, thread, &regs);
     return x86_shadow_continue(state);

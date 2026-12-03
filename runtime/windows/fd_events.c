@@ -1,11 +1,12 @@
 #include "fd_events.h"
-#include "rootfs.h"
 #include "host_file.h"
 #include "win_hal.h"
 #include "../core/epoll.h"
 #include "../core/pipe.h"
 #include "../core/socket.h"
 
+// The locks windows_events_init releases around a wait: the ARM64 worker's own process lock, until
+// it takes the dispatcher's KernelLocks (refactor/02-context.md, 2.8).
 typedef struct {
     SRWLOCK *fd_lock;
     SRWLOCK *memory_lock;
@@ -80,15 +81,6 @@ int windows_events_is_virtual(GuestFdResource resource) {
 
 void windows_events_notify(void) {
     // WaiterQueue notifications happen directly at the source object (Level 7).
-}
-
-int64_t windows_events_io(GuestFdResource resource, GuestAddress address, size_t size,
-                          int writing, const GuestMemory *memory) {
-    return windows_kernel_fd_rw(memory, resource, address, size, writing, &win_epoll.hooks);
-}
-
-int64_t windows_events_fcntl(GuestFdResource resource, unsigned command, uint64_t value) {
-    return windows_kernel_fd_fcntl(resource, command, value);
 }
 
 static int64_t ev_create(unsigned flags) {

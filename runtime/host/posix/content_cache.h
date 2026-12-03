@@ -10,8 +10,9 @@
 
 #include <stddef.h>
 
-// 0 with a malloc'ed copy of the entry, or -1.
-int posix_content_cache_load(const char *kind, const unsigned char key[32], void **data, size_t *size);
+// A read-only descriptor of the entry, with its size, or -1. An entry is replaced, never changed
+// in place, so what the descriptor reads never changes.
+int posix_content_cache_open(const char *kind, const unsigned char key[32], size_t *size);
 // Replaces the entry atomically: a concurrent reader sees the old entry or the new one.
 void posix_content_cache_store(const char *kind, const unsigned char key[32], const void *data, size_t size);
 

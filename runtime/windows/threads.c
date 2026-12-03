@@ -14,7 +14,8 @@ static struct {
     WindowsGuestThread *threads;
     unsigned count;
     uint32_t last_tid;
-} registry = {SRWLOCK_INIT, NULL, 0, 0};
+    void (*kick)(WindowsGuestThread *thread);
+} registry = {SRWLOCK_INIT, NULL, 0, 0, NULL};
 
 static WindowsGuestThread *of(const KernelTask *task) {
     return (WindowsGuestThread *)((char *)task - offsetof(WindowsGuestThread, task));
@@ -86,9 +87,12 @@ void windows_thread_clear_tid(WindowsGuestThread *thread, KernelFutexTable *fute
     kernel_futex_wake(futex, address, 1, 0, UINT32_MAX);
 }
 
+void windows_threads_set_kick(void (*kick)(WindowsGuestThread *thread)) { registry.kick = kick; }
+
 void windows_thread_interrupt(KernelTask *task) {
     kernel_task_interrupt(task);
     if (of(task)->interrupt) SetEvent(of(task)->interrupt);
+    if (registry.kick) registry.kick(of(task));
 }
 
 void *windows_thread_io_event(void) {

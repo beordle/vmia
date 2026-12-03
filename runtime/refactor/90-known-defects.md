@@ -55,7 +55,7 @@
 | Windows x64 的线程退出不处理 robust list | `windows/worker.c:1433` | 阶段 4d 消除 |
 | 影子引擎在 `execve` 和 `fork` 前不检查线程数（待确认是否有别处保证） | `fixed_native.c:1428-1461`、`1480-1501` | 阶段 4f 在 `core/` 统一检查 |
 | ~~路径 1/3/4 的 `execve` 进入影子引擎时仍持有进程锁，且运行在 64 KiB 的调度栈上~~：必然死锁 | `worker.c:1448`、`fixed_native.c:1705` | 阶段 1.4 已修正 |
-| Windows ARM64 的 `getppid` 固定返回 1（x64 now answers from the process table, refactor/07-instance.md 7.5）；线程号从 Windows 进程号开始递增 | `windows/worker.c:1351`、`1723`；`aarch64_worker.c:379`、`727` | 单独修 |
+| ~~Windows ARM64 的 `getppid` 固定返回 1~~；线程号从 Windows 进程号开始递增 | `windows/threads.c` | `getppid`: the ARM64 worker is its instance's only process and answers 0 (no parent in the instance); x64 answers from the process table (refactor/07-instance.md 7.5). ARM64 pids and tids are still Windows numbers until it joins the table. 线程号单独修 |
 | Windows `fork` 的限制：只有 x64 影子引擎能 `fork`（静态引擎把 guest 栈放在宿主线程栈上，ARM64 没有快照）；子进程只继承管道、宿主文件和标准流，socket、rootfs 镜像里的 fd、eventfd、timerfd、epoll 返回或变成已关闭；`execve` 只能执行 `/proc/self/exe` 和替换程序；`wait4` 的 `rusage` 全为零 | `windows/worker.c` 的 `snapshot_files`、`exec_file`；`windows/children.c` | 阶段 7 的作用域清单（7.1）和实例级对象（7.3）；`execve` 任意程序要等 Windows worker 接入挂载表 |
 | ~~core 的 futex 等待不可中断：等在 futex 上的线程要等超时或被唤醒才看到信号~~ | `core/futex.c` | 已消除：`FUTEX_WAIT`、`FUTEX_WAIT_BITSET` 睡在 `kernel_blocker_wait_interruptible` 上，可投递的信号使其返回 `EINTR`，Windows 的 `windows_thread_interrupt` 经 `kernel_task_interrupt` 也叫醒它们（单元测试 `tests/core/test_futex.c`）。`FUTEX_LOCK_PI` 仍不被信号结束：Linux 在处理函数之后重启它（`ERESTARTNOINTR`），`restart_kind` 无法按 futex 命令区分；带相对超时的 `FUTEX_WAIT` 在 `SA_RESTART` 处理函数后以完整超时重启，Linux 返回 `EINTR` |
 | ~~`run --instance` 加 `ELFRUN_FIXED_NATIVE=1` 返回 `EINVAL`~~ | `macos/instance.c:198-200` | 阶段 1.3 已消除（该选项删除） |
@@ -68,7 +68,7 @@
 | PI and robust futex owner tids on the Linux worker | The host kernel runs `FUTEX_LOCK_PI` and the robust list on host tids: an owner tid the guest wrote (its guest tid) means another thread to the host | Run PI futexes and the robust list in core/futex.c on the Linux worker, as on the others |
 | A guest child subreaper on the Linux worker | Guest orphans go to the nearest `PR_SET_CHILD_SUBREAPER` ancestor in the table, but host orphans always go to the first worker (the host's subreaper), so the subreaper's host SIGCHLD does not come; the table still ends and reports the orphan (first worker's reaper) and wakes the subreaper's waits | Send the SIGCHLD from the table (as Windows does) when the guest and host parents differ |
 | Orphans after their handle owner died on Windows | The worker that started a host process holds its handle. A process that ends abnormally (killed, a fault) after that worker is gone is not marked ended: its parent (pid 1 or a subreaper) waits for it forever. An ordinary exit is recorded by the process itself | Have pid 1 hold a duplicate of every handle, or check orphans' hosts with `KernelProcessTableHost.alive` in `collect` |
-| Wait before the host process is gone on Windows | A Windows worker ends its guest process in the table just before `ExitProcess`: a parent's wait can return while the child's handles (files, locks) are still being closed, and the child's CPU times (`rusage`) are filled in only when its handle owner sees it die | Linux waits for the host process instead; Windows could too, once orphans have a handle owner (above) |
+| Wait before the host process is gone on Windows | A Windows worker closes its guest descriptors (and with them its file locks, pipe ends and sockets) and then ends its guest process in the table, just before `ExitProcess`: a parent's wait can return while the host process still holds other handles (its image, memory sections), and the child's CPU times (`rusage`) are filled in only when its handle owner sees it die | Linux waits for the host process instead; Windows could too, once orphans have a handle owner (above) |
 | `SO_PEERCRED` | Answers the guest pid of the pair's creator for `socketpair`; a pathname or abstract socket's peer reads pid 0 (core/socket.c) | On the Linux worker, translate the host's peer pid with `kernel_pid_of_host` |
 | `/proc/<pid>` of other processes | Only `/proc/self` (and the process's own pid) is served; the table could list the others (`kernel_ptable_list`) | Serve stat/status/cmdline for every process in the table |
 | macOS orphans' `getppid` | The supervisor's table (macos/instance_jobs.c) reparents orphans to pid 1, which is not a process there: `getppid` reads 0, where the old job table answered 1 | Mark the instance's first process a child subreaper |
@@ -122,8 +122,8 @@
 | `GUEST_POLL_NOW` 和 Windows 的 `poll_now`：每个平台都设置了 `events->poll`，这条路径不会执行 | `linux.c:835-836`、`windows/worker.c:1051-1092` | 阶段 4a |
 | ~~`run_guest` 里 `outcome == 2` 时调用 `fixed_native_run` 的分支：只有 Unicorn 构建会走到~~ | `macos/worker.c:1054-1057` | 阶段 1.4 起 native 到 shadow 的 `execve` 走这里 |
 | `windows_events_notify` 是空函数，仍被调用 | `windows/fd_events.c:96-98`；`windows/worker.c:425`、`451` | 单独修 |
-| Windows ARM64 的 `fd_lock` 创建后从未使用；`win_engine.trace` 从未设置 | `aarch64_worker.c:625` | 单独修 |
-| Windows ARM64 编译了 `host_dir.c` 和 `vfs.c` 但没有使用 | `windows/build_aarch64.sh` | 阶段 3c 之后它们会被用上 |
+| ~~Windows ARM64 的 `fd_lock` 创建后从未使用；`win_engine.trace` 从未设置~~ | `aarch64_worker.c` | 已消除：两个字段都已删除，跟踪掩码来自 `WindowsWorkerOptions.trace` |
+| ~~Windows ARM64 编译了 `host_dir.c` 和 `vfs.c` 但没有使用~~ | `windows/build_aarch64.sh` | 已消除：ARM64 worker 的文件在 core 的挂载表上（`windows/mounts.h`），入口与 x64 相同（`windows/launcher.c` → `windows_run_worker`） |
 | macOS 代理的 `DEV_NULL`、`DEV_URANDOM` 请求可能已无调用方（待确认） | `macos/rootfs.h:8-13` | 单独修 |
 | `HostHal` 五个函数里只有 `host_pid` 有调用方 | `windows/win_hal.c:74-80` | 阶段 4a |
 
@@ -143,7 +143,7 @@
 | --- | --- | --- |
 | Windows x64 影子构建接入翻译缓存和指令策略 | `windows/worker.c` 的 `X86ShadowHost` 没有设 `cache_load`/`cache_store`、`policy`、`insn`；也没有调用 `x86_shadow_translate_image` | 单独立项：Win32 版内容缓存（`%LOCALAPPDATA%\elfrun`，`MoveFileEx` 原子替换），worker 增加 `aot` 模式 |
 | Windows 模式 (i)（构建期 profile 改写）改由 AOT 模式取代 | 仍是独立实现，见 05-engine.md | 阶段 5 |
-| 快照 | 安全点已具备（系统调用、陷入、查找未命中时 guest 寄存器都在 `X86ThreadState`），任一线程可用 `x86_shadow_request_safe_point` 加宿主的打断让另一线程停到安全点（Linux worker 的 `kick`，`execve` 用它结束其他线程）；core 尚不能序列化内存映射和 fd 表 | 单独立项 |
+| 快照 | 安全点已具备（系统调用、陷入、查找未命中时 guest 寄存器都在 `X86ThreadState`），任一线程可用 `x86_shadow_request_safe_point` 加宿主的打断让另一线程停到安全点（Linux worker 的 `kick`，`execve` 用它结束其他线程）；core 尚不能序列化内存映射和 fd 表。**地址布局**：跨宿主恢复的前提是布局相同：Linux 和 Windows worker 已共用 core 的布局规则（`core/mm.h`，04-kernel.md 4e），尚不相同的有：Windows 的 `execve` 在旧程序还在时装入新程序，旧程序占着的地址被跳过（Linux 先清空再装入）；Windows 不支持 `MAP_32BIT`；Windows 静态引擎的 guest 栈在宿主线程栈上；Windows ARM64 worker 的 mmap 和 macOS worker 仍由宿主选地址（macOS 的镜像装在 JIT 区间里改写，固定地址镜像有 `fixed_backing` 另一份地址），要在 macOS 机器上验证后再接入。**页大小**：guest 页大小已由 guest 架构的 ABI 决定（`GuestAbi.page_size`：x86-64 4K，aarch64 16K，04-kernel.md 4e），同一个 aarch64 进程在 macOS 和 Windows ARM64（宿主 4K 页）上的页粒度相同。**CPU**：guest 看到的 CPU 已可记录和检查（`abi/cpu_model.h` 的 `GuestCpuModel`、`guest_cpu_model_check`，见 05-engine.md"guest 的 CPU 模型"），跨机器恢复要求 guest 以具名基线启动（Linux worker 的 `ELFRUN_CPU`；默认的 `host` 只能在同型号机器上恢复）。尚缺：不问 CPUID 就执行的 AVX-512 等指令不被拦截；x86-64 信号帧的 xstate 仍按宿主；aarch64 宿主的特性无法探测（`guest_cpu_host` 返回 -1）；Windows x64 worker 不能选基线（没有指令策略） | 单独立项 |
 | 间接分支的剩余开销 | 内联查表、8 字节压返回地址、每个跳转点的格子之后（05-engine.md，翻译器第 5 版），qsort 是宿主的 1.5 倍，函数指针调用约 2 倍，直接调用加返回约 2 倍。剩下的是每次 `ret` 和间接跳转十几条指令，以及经内存的 `jmp [rsp - 160]` | (1) 返回地址栈：针对多态的 `ret`（被很多地方调用的函数），`call` 时记下（guest 返回地址，影子返回点），`ret` 先比对栈顶；(2) 改写代码的内联缓存（命中时直接 `jmp rel32`）：要处理跨核改写代码的同步和 AOT 补丁表，收益只在单一目标的跳转点，先用真实负载（rootfs 里的 busybox、python）的 perf 数据确认值得再做 |
 | 动态加载的库也做 AOT | `x86_shadow_translate_image` 以镜像为单位，但目前只对启动时的主程序调用；`ld.so` 之后 `mmap` 的库在首次跳入时按影子方式翻译 | 随根文件系统和动态链接（06-hosts.md 6.3）：可执行的文件映射建立时调用 |
 | vDSO 的 AOT | vDSO 在首次调用时翻译 | 低优先级 |
@@ -162,3 +162,24 @@
 | `fallocate` | `core/sys_file.c` 只检查参数，范围超出文件末尾时以 `ftruncate` 延长，不预留空间 | 宿主有 `fallocate`/`F_PREALLOCATE` 时转交 |
 | ~~带 fs 前缀的 EVEX~~ | ~~翻译器拒绝~~ | 已做：fs 改写只把内存操作数的基址换成暂存寄存器（fs 基址 + 原基址），索引、比例和按原编码保留的位移都不动，所以 EVEX 的压缩 disp8 和 VSIB 都不用特殊处理；测试在 `tests/arch/x86_64/test_fs_rewrite.c`（check_build 的 X） |
 | ~~VEX 指令的 fs 改写~~ | ~~用的是 `d->rex`，VEX/EVEX 的寄存器扩展位不在那里（此前就有）~~ | 已做：解码把 REX、VEX、XOP、EVEX 的 W/R/X/B 统一放进 `ext`，vvvv 放进 `vvvv`，fs 改写和远 RIP 相对改写都从这里取。同类问题一并修了：暂存寄存器避开 vvvv 指名的寄存器、优先 rsi/rdi/rbp 以避开隐式使用的 rax 到 rdx（`shl … cl`、`cmpxchg8b`）；XOP 按前缀解码（此前当作 `pop`）；EVEX `0F 7A/7B` 有 ModRM；REX 后接旧前缀时被忽略、REX 后接 VEX/XOP/EVEX 为 #UD；无内存操作数的 fs 前缀原样保留，作用于隐式内存操作数（moffs、串指令、`xlat`、`maskmov`、`monitor`、`clzero`）的 fs 前缀翻译为 ud2。仍未处理：`call/jmp fs:[…]`（`emit_indirect_rm` 丢掉段前缀）、gs 前缀（不改写）、APX 的 REX2 |
+
+## Network egress (10-network.md)
+
+Guest sockets are host sockets; the instance's egress handler (`core/net/egress.h`) routes each destination directly, through a SOCKS5 server, or refuses it. What is not done yet:
+
+| Gap | State | Handling |
+| --- | --- | --- |
+| macOS does not take an egress setting | the kqueue event layer (`macos/`) waits on host descriptors without `guest_socket_poll`/`guest_socket_wait_events`, so readiness would not follow a SOCKS5 handshake | wire it as `host/posix/host_events.c` does, then read the setting in the macOS launcher |
+| Windows ARM64 worker has no egress | it has no `Instance` (`aarch64_worker.c`) | with its instance |
+| SOCKS5 BIND, raw sockets, ICMP | `listen`/`accept` stay local; raw sockets are not supported | separate project |
+| A proxied connection across a snapshot restore | no worker carries sockets across a restore yet; the rule is `ECONNRESET` on next use (10-network.md) | with snapshots of sockets |
+| SOCKS5 server given by name | `kernel_egress_parse` accepts only numeric addresses | resolve at launch, outside the guest |
+| IPv6 SOCKS5 server for an `AF_INET` socket | the handshake runs on the guest's own host socket, which is IPv4: `EAFNOSUPPORT` | a separate host socket for the server, or an IPv6 one for every proxied socket |
+| Options lost after a failed proxied `connect` | the next `connect` takes a new host socket (`renew_handle`) | replay the options the guest set |
+| UDP association waits | the first proxied datagram of a nonblocking socket waits for the association with the locks dropped | an association state that `poll` reports |
+| DNS hook sees UDP only | a TCP query (`connect` to port 53) can only be routed, not answered | a stream answer path on the socket |
+| Configured handler has no DNS strategy | `KernelEgressConfig` leaves `dns_query` NULL | a handler with one of the strategies in 10-network.md |
+| Credentials in the worker's memory | in-process engines share the address space with the guest | an out-of-process relay, or isolated host memory |
+| Windows AppContainer and a loopback SOCKS5 server | the container needs `--network` and blocks loopback | a server on another address; the engine-test build has no container |
+| Linux worker has no `AF_UNIX` sockets | `GuestSockets.local_path` is not set: names would be the host's, outside the guest's root | resolve names through the mount table |
+| `connect` to `AF_UNSPEC` | `read_address` rejects it with `EAFNOSUPPORT` (before this change too); Linux dissolves a UDP socket's peer | accept it in `read_address` and clear the peer |

@@ -16,6 +16,10 @@
 // (windows/threads.h, windows_wait_interruptible). A disk file's position is the host handle's
 // file pointer, so a duplicate of the handle in another process (fork) shares it, as Linux shares
 // the offset of an open file description.
+//
+// A disk file's advisory locks (flock and fcntl record locks) hold between all the worker
+// processes that use the file, with Linux's semantics (windows/file_locks.h); the locks of other
+// files are core's, for the process.
 
 #include "../core/fd_table.h"
 #include "../core/waiter.h"
@@ -52,12 +56,15 @@ typedef struct {
     uint64_t flags;      // the open flags
     uint32_t properties; // WINDOWS_FILE_*
     uint32_t reserved;
+    uint64_t description; // the open file description, to locks (windows/file_locks.h); 0: one of its own
 } WindowsFileRecord;
 
 // Fills `record` for a Windows file: returns 1 with an inheritable duplicate of its handle, which
 // the caller lists in the child's handle list and closes after CreateProcess; 0 for any other
 // open file; a negative Linux errno when the duplicate cannot be made. The file's owner is not
 // recorded: the child's file is ownerless (its fstat, I/O and getdents work; fchdir to it does not).
+// A disk file's record names its open file description, so that the child's copy is the same
+// description to locks (windows_file_locks_share).
 int windows_file_inherit(const GuestFdResource *resource, WindowsFileRecord *record);
 
 // In the child: the open file for a record (its handle is valid there). 0 or a negative Linux errno.

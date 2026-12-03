@@ -50,19 +50,64 @@ int mm_record_unmap(GuestMemory *memory, uint64_t start, uint64_t size);
 // `access` (GUEST_READ | GUEST_WRITE | GUEST_EXEC); each region keeps its other flags.
 int mm_record_protect(GuestMemory *memory, uint64_t start, uint64_t size, unsigned access);
 
-// The highest address A in [low, high - size] such that [A, A + size) is free (mm_range_free)
-// and A is a multiple of the page size, or 0 when there is none. low (nonzero), high and size
-// are page aligned.
+// The highest address A in [low, high - size] such that [A, A + size) is free and A is a
+// multiple of the page size, or 0 when there is none. low (nonzero), high and size are page
+// aligned. Free is as the layout below sees it: a shared mapping also takes the rest of its last
+// granule.
 uint64_t mm_find_free(const GuestMemory *memory, uint64_t low, uint64_t high, uint64_t size);
+
+// ---- The guest address layout --------------------------------------------------------------------
+//
+// Guest addresses are host addresses on every host: a guest mapping is a host mapping at the same
+// address. A snapshot of a process can then be restored, on this host or on another, only where
+// every mapping can go back to its own address, so where guest memory goes is core's rule, the
+// same in every worker, and not left to the host:
+//
+// - The arena [MM_ARENA, MM_ARENA_END), 16 TiB to 80 TiB, holds guest memory only, in every
+//   worker. Windows leaves this part of the address space to programs that ask for it; the Linux
+//   worker is a PIE, which Linux loads at two thirds of the 47-bit space (0x555555554000, plus up
+//   to 1 TiB of randomization) with its brk heap right after it, and its libraries, thread stacks
+//   and other mappings lie higher still (linux/worker.c); macOS keeps its own memory low and its
+//   nano malloc zone at 96 TiB.
+// - What the guest leaves to the kernel goes in the arena, top-down from its end, in the order it
+//   is asked for: the stack, then whatever the loader places without an address of its own (the
+//   interpreter, the vDSO), then mmap without MAP_FIXED, and mremap's moves. A hint is taken
+//   when its range is free and in the arena. MAP_32BIT memory goes below 2 GiB instead, where the
+//   worker's window has room for it (Linux; none on Windows).
+// - A position-independent program goes at MM_ARENA_PROGRAMS, when that is free; its heap (brk)
+//   grows from its end.
+// - What has an address of its own keeps it: a fixed-address program (ET_EXEC) and MAP_FIXED,
+//   inside the worker's window (MmSpace), which may reach below the arena.
+// - The loader's mappings start on a granule (MM_GRANULE, Windows' allocation granularity), where
+//   Windows can reserve memory. So do shared mappings the kernel places, which also keep the rest
+//   of their last granule free: Windows maps shared memory as section views, which start on a
+//   granule, own all of it, and cannot be partly unmapped.
+//
+// A loader therefore maps the stack (MM_STACK_BYTES) first, then the program, its interpreter and
+// the vDSO, all through mm_place or mm_place_with.
+#define MM_ARENA UINT64_C(0x100000000000)
+#define MM_ARENA_PROGRAMS UINT64_C(0x400000000000)
+#define MM_ARENA_END UINT64_C(0x500000000000)
+#define MM_GRANULE UINT64_C(0x10000)
+#define MM_STACK_BYTES (UINT64_C(8) << 20) // the main thread's stack, as Linux's default RLIMIT_STACK
+
+// For loaders that map without an MmSpace (Windows): finds where the layout puts a mapping of
+// `size` bytes that the loader places (`hint`: MM_ARENA_PROGRAMS for the program, 0 for the
+// rest), given what `memory` already holds, and calls `take` there. Where `take` returns
+// -LINUX_EEXIST, the host has memory of its own there, and the next place down is tried. Returns
+// the address, or `take`'s other error, or -LINUX_ENOMEM when the arena has no room.
+typedef int (*MmTake)(void *context, uint64_t start, uint64_t size);
+int64_t mm_place_with(const GuestMemory *memory, uint64_t hint, uint64_t size, MmTake take, void *context);
 
 // ---- The memory system calls ---------------------------------------------------------------------
 //
 // An MmSpace is a guest address space whose mappings the host keeps at the guest's own addresses
 // (through GuestMemory.fixed_backing where it has one), inside the window [low, high), which holds
-// guest memory only. The mm_* functions below implement mmap, munmap, mprotect, mremap, madvise,
-// mincore and brk with Linux's semantics: they check the arguments, choose addresses, keep the
-// region list (with the mm_record_* functions above) and tell the execution engine which guest
-// memory changed (exec_hooks.h). The host only changes its own mappings, through MmHost.
+// guest memory only and covers the arena. The mm_* functions below implement mmap, munmap,
+// mprotect, mremap, madvise, mincore and brk with Linux's semantics: they check the arguments,
+// choose addresses by the layout above, keep the region list (with the mm_record_* functions
+// above) and tell the execution engine which guest memory changed (exec_hooks.h). The host only
+// changes its own mappings, through MmHost.
 //
 // Callers serialize every change to one space, and keep code that reads GuestMemory without
 // that serialization (another thread translating guest code) out while a change runs.
@@ -139,10 +184,10 @@ int mm_mincore(const MmSpace *space, uint64_t start, uint64_t length, uint64_t v
 uint64_t mm_brk(const MmSpace *space, uint64_t start, uint64_t *brk, uint64_t request);
 
 // For loaders: maps `size` bytes (page aligned) with `permissions` (GUEST_READ | GUEST_WRITE |
-// GUEST_EXEC, and GUEST_ANONYMOUS for anonymous memory) without replacing anything, at `hint`
-// when that range is free and inside [low, high) and the window, else as high as possible there,
-// and records the region. Returns the address or a negative Linux errno.
-int64_t mm_place(const MmSpace *space, uint64_t hint, uint64_t low, uint64_t high, uint64_t size,
-                 unsigned permissions);
+// GUEST_EXEC, and GUEST_ANONYMOUS for anonymous memory) without replacing anything, and records
+// the region. With `fixed`, exactly at `start`, which must be free and in the window; otherwise
+// where the layout puts what a loader places (mm_place_with, with `start` for the hint). Returns
+// the address or a negative Linux errno.
+int64_t mm_place(const MmSpace *space, uint64_t start, uint64_t size, unsigned permissions, int fixed);
 
 #endif

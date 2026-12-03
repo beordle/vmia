@@ -3,10 +3,11 @@
 
 // The kernel state every process of one instance shares (refactor/07-instance.md, 7.2;
 // refactor/ARCHITECTURE.md, "Instance"): the process table, which holds pids and tids, parents,
-// process groups, sessions and controlling terminals (core/process_table.h), and the names of
-// Unix domain sockets. A process reaches it only through KernelProcess.instance, whatever holds
-// it: memory every process of the instance maps (core/instance_local.c, with the table in memory
-// the host shares between its processes), or a supervisor over IPC (macOS).
+// process groups, sessions and controlling terminals (core/process_table.h), the names of Unix
+// domain sockets, and where network traffic goes. A process reaches it only through
+// KernelProcess.instance, whatever holds it: memory every process of the instance maps
+// (core/instance_local.c, with the table in memory the host shares between its processes), or a
+// supervisor over IPC (macOS).
 //
 // Operations return what the system call returns: a value, or a negative Linux errno.
 
@@ -23,6 +24,8 @@ typedef enum {
     KERNEL_LOCAL_UNBIND,
 } KernelLocalOperation;
 
+struct KernelEgress;
+
 typedef struct Instance Instance;
 struct Instance {
     // The process table (core/process_table.h, core/sys_process.h). NULL where the worker keeps
@@ -33,6 +36,9 @@ struct Instance {
     // with EADDRINUSE for a name in use; CONNECT sets *socket, or fails with ECONNREFUSED; UNBIND
     // frees the name when *socket holds it. NULL where the host's own sockets carry the names.
     int64_t (*local_bind)(Instance *instance, KernelLocalOperation operation, const char *name, uintptr_t *socket);
+    // Where guest AF_INET and AF_INET6 traffic goes (core/net/egress.h), as the launcher
+    // configured it; NULL sends every destination directly.
+    const struct KernelEgress *egress;
     // signal_send and shared_object (ARCHITECTURE.md) join when their callers move here: the
     // macOS worker's signals with its remote implementation, SysV IPC with 7.3.
 };

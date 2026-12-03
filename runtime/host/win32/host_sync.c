@@ -5,6 +5,9 @@
 
 enum { HOST_SYNC_NSEC_PER_SEC = 1000000000 };
 
+// SRW locks have no fair mode.
+void kernel_mutex_init_fair(KernelMutex *m) { InitializeSRWLock(m); }
+
 void kernel_cond_init(KernelCond *c) { InitializeConditionVariable(c); }
 void kernel_cond_destroy(KernelCond *c) { (void)c; }
 

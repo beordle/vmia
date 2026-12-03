@@ -3,7 +3,6 @@
 #include "../core/mm.h"
 
 #include <errno.h>
-#include <pthread.h>
 #include <sys/mman.h>
 
 #ifndef MAP_FIXED_NOREPLACE
@@ -15,15 +14,15 @@
 
 static const uint64_t low_2g = UINT64_C(0x80000000);
 
-void linux_memory_init(LinuxAddressSpace *space, uint64_t low, uint64_t high) {
-    *space = (LinuxAddressSpace){.memory = {.page_size = 4096}, .low = low, .high = high};
-    pthread_rwlock_init(&space->lock, NULL);
+void linux_memory_init(LinuxAddressSpace *space, size_t page_size, uint64_t low, uint64_t high,
+                       KernelRwLock *lock) {
+    *space = (LinuxAddressSpace){.memory = {.page_size = page_size}, .low = low, .high = high, .lock = lock};
 }
 
-void linux_memory_read_lock(LinuxAddressSpace *space) { pthread_rwlock_rdlock(&space->lock); }
-void linux_memory_read_unlock(LinuxAddressSpace *space) { pthread_rwlock_unlock(&space->lock); }
-static void change_begin(LinuxAddressSpace *space) { pthread_rwlock_wrlock(&space->lock); }
-static void change_end(LinuxAddressSpace *space) { pthread_rwlock_unlock(&space->lock); }
+void linux_memory_read_lock(LinuxAddressSpace *space) { kernel_rwlock_read_lock(space->lock); }
+void linux_memory_read_unlock(LinuxAddressSpace *space) { kernel_rwlock_read_unlock(space->lock); }
+static void change_begin(LinuxAddressSpace *space) { kernel_rwlock_write_lock(space->lock); }
+static void change_end(LinuxAddressSpace *space) { kernel_rwlock_write_unlock(space->lock); }
 
 // ---- The host's side of core/mm.h: guest mappings are host mappings at the same addresses -------
 
@@ -155,13 +154,8 @@ uint64_t linux_memory_brk(LinuxAddressSpace *space, uint64_t request) {
 int64_t linux_memory_reserve(LinuxAddressSpace *space, uint64_t start, uint64_t size, int fixed) {
     change_begin(space);
     MmSpace memory = view(space);
-    // Recorded like a file mapping: the loader fills it with ELF segments. A fixed image goes
-    // exactly at `start` or nowhere.
-    const unsigned permissions = GUEST_READ | GUEST_WRITE;
-    int64_t result = fixed && start > UINT64_MAX - size
-                         ? -LINUX_ENOMEM
-                         : mm_place(&memory, start, fixed ? start : space->low, fixed ? start + size : space->high,
-                                    size, permissions);
+    // Recorded like a file mapping: the loader fills it with ELF segments.
+    int64_t result = mm_place(&memory, start, size, GUEST_READ | GUEST_WRITE, fixed);
     change_end(space);
     return result;
 }
@@ -170,7 +164,7 @@ int64_t linux_memory_map_stack(LinuxAddressSpace *space, uint64_t size) {
     change_begin(space);
     MmSpace memory = view(space);
     const unsigned permissions = GUEST_READ | GUEST_WRITE;
-    int64_t address = mm_place(&memory, 0, space->low, space->high, size, permissions);
+    int64_t address = mm_place(&memory, 0, size, permissions, 0);
     // GuestMemory keeps the stack apart from the region list.
     int error = address < 0 ? 0 : mm_record_unmap(&space->memory, (uint64_t)address, size);
     if (error) address = error;

@@ -1,0 +1,248 @@
+// The system call table (core/syscall_table.h) and the process's locks (core/kernel_lock.h):
+// every number the dispatcher's switches handle has an explicit lock class, the calls that sleep
+// say so, and the dispatcher takes, and a sleep lets go of, exactly the locks of the class.
+
+#include "check.h"
+#include "errno_map.h"
+#include "guest.h"
+#include "kernel_lock.h"
+#include "syscall_table.h"
+#include "task.h"
+
+#include <pthread.h>
+#include <stdlib.h>
+#include <string.h>
+
+enum { NUMBERS = 512 };
+
+// ---- The table against core/linux.c's switches ---------------------------------------------------
+
+static char *read_source(void) {
+    // This file is tests/core/test_syscall_table.c; the dispatcher is runtime/core/linux.c.
+    const char *self = __FILE__, *suffix = "tests/core/test_syscall_table.c";
+    size_t root = strlen(self) - strlen(suffix);
+    if (strlen(self) < strlen(suffix) || strcmp(self + root, suffix)) return NULL;
+    char path[4096];
+    snprintf(path, sizeof(path), "%.*sruntime/core/linux.c", (int)root, self);
+    FILE *file = fopen(path, "rb");
+    if (!file) return NULL;
+    char *text = NULL;
+    size_t size = 0, used = 0;
+    for (;;) {
+        if (used + 4096 + 1 > size) text = realloc(text, size = 2 * size + 8192);
+        size_t got = fread(text + used, 1, 4096, file);
+        used += got;
+        if (!got) break;
+    }
+    fclose(file);
+    text[used] = 0;
+    return text;
+}
+
+// Marks in `handled` every number `function`'s switch has a case label for.
+static int case_labels(const char *source, const char *function, unsigned char handled[NUMBERS]) {
+    char header[128];
+    snprintf(header, sizeof(header), "static GuestSyscallResult %s(", function);
+    const char *at = strstr(source, header);
+    if (!at) return -1;
+    const char *end = strstr(at, "\n}\n");
+    int count = 0;
+    while ((at = strstr(at, "case ")) && at < end) {
+        at += 5;
+        char *after;
+        long number = strtol(at, &after, 10);
+        if (after == at || *after != ':') continue;
+        if (number < 0 || number >= NUMBERS) return -1;
+        handled[number] = 1;
+        ++count;
+    }
+    return count;
+}
+
+static void check_against_switch(const char *source, const char *function, GuestMachine machine) {
+    unsigned char handled[NUMBERS] = {0};
+    int count = case_labels(source, function, handled);
+    CHECK(count > 100);
+    for (unsigned number = 0; number < NUMBERS; ++number) {
+        KernelSyscallInfo info = kernel_syscall_info(machine, number);
+        int listed = (info.flags & KSYS_LISTED) != 0;
+        if (handled[number] != listed) {
+            fprintf(stderr, "%s: system call %u is %s\n", function, number,
+                    listed ? "in the table but not in the switch" : "in the switch without a lock class");
+            ++check_failures;
+        }
+        if (listed) CHECK(info.lock <= KSYS_LOCK_ALL);
+    }
+    CHECK(!(kernel_syscall_info(machine, NUMBERS).flags & KSYS_LISTED));
+    CHECK(!(kernel_syscall_info(machine, UINT64_MAX).flags & KSYS_LISTED));
+}
+
+// The calls that sleep through KernelBlockHooks or a host wait, by x86-64 and aarch64 number
+// (-1 where the architecture has no such call).
+static const struct {
+    const char *name;
+    int x86_64, aarch64;
+} blocking[] = {
+    {"read", 0, 63}, {"write", 1, 64}, {"readv", 19, 65}, {"writev", 20, 66}, {"pread64", 17, 67},
+    {"pwrite64", 18, 68}, {"poll", 7, -1}, {"ppoll", 271, 73}, {"select", 23, -1}, {"pselect6", 270, 72},
+    {"epoll_wait", 232, -1}, {"epoll_pwait", 281, 22}, {"futex", 202, 98}, {"nanosleep", 35, 101},
+    {"clock_nanosleep", 230, 115}, {"wait4", 61, 260}, {"accept", 43, 202}, {"accept4", 288, 242},
+    {"connect", 42, 203}, {"recvfrom", 45, 207}, {"recvmsg", 47, 212}, {"sendto", 44, 206},
+    {"sendmsg", 46, 211}, {"flock", 73, 32}, {"fcntl (F_SETLKW)", 72, 25}, {"rt_sigsuspend", 130, 133},
+    {"pause", 34, -1}, {"rt_sigtimedwait", 128, 137}, {"getrandom", 318, 278},
+};
+
+static void check_blocking(void) {
+    for (size_t i = 0; i < sizeof(blocking) / sizeof(blocking[0]); ++i) {
+        const GuestMachine machines[] = {GUEST_X86_64, GUEST_AARCH64};
+        const int numbers[] = {blocking[i].x86_64, blocking[i].aarch64};
+        for (int m = 0; m < 2; ++m) {
+            if (numbers[m] < 0) continue;
+            KernelSyscallInfo info = kernel_syscall_info(machines[m], (uint64_t)numbers[m]);
+            if ((info.flags & (KSYS_LISTED | KSYS_MAY_BLOCK)) != (KSYS_LISTED | KSYS_MAY_BLOCK)) {
+                fprintf(stderr, "%s (%s %d) does not declare that it may block\n", blocking[i].name,
+                        m ? "aarch64" : "x86-64", numbers[m]);
+                ++check_failures;
+            }
+        }
+    }
+}
+
+static void check_classes(void) {
+    // The calls the Windows x64 worker's lists named before the table existed.
+    CHECK_EQ(kernel_syscall_info(GUEST_X86_64, 9).lock, KSYS_LOCK_ALL);       // mmap
+    CHECK_EQ(kernel_syscall_info(GUEST_X86_64, 11).lock, KSYS_LOCK_MM_WRITE); // munmap
+    CHECK_EQ(kernel_syscall_info(GUEST_X86_64, 13).lock, KSYS_LOCK_SIGNAL);   // rt_sigaction
+    CHECK_EQ(kernel_syscall_info(GUEST_X86_64, 23).lock, KSYS_LOCK_FD);       // select
+    CHECK_EQ(kernel_syscall_info(GUEST_X86_64, 76).lock, KSYS_LOCK_FD);       // truncate
+    CHECK_EQ(kernel_syscall_info(GUEST_X86_64, 57).lock, KSYS_LOCK_ALL);      // fork
+    CHECK_EQ(kernel_syscall_info(GUEST_X86_64, 202).lock, KSYS_LOCK_MM_READ); // futex
+    CHECK_EQ(kernel_syscall_info(GUEST_AARCH64, 222).lock, KSYS_LOCK_ALL);    // mmap
+    CHECK_EQ(kernel_syscall_info(GUEST_AARCH64, 134).lock, KSYS_LOCK_SIGNAL); // rt_sigaction
+    // exit, exit_group and munmap end a vfork child.
+    CHECK(kernel_syscall_info(GUEST_X86_64, 60).flags & KSYS_ENDS_VFORK);
+    CHECK(kernel_syscall_info(GUEST_X86_64, 231).flags & KSYS_ENDS_VFORK);
+    CHECK(kernel_syscall_info(GUEST_X86_64, 11).flags & KSYS_ENDS_VFORK);
+    CHECK(kernel_syscall_info(GUEST_AARCH64, 94).flags & KSYS_ENDS_VFORK);
+}
+
+// ---- The dispatcher takes the class's locks; sleeps let go of them -------------------------------
+
+static unsigned held_in_call, held_in_sleep;
+
+static int64_t record_operation(KernelTask *task, GuestOperation op, const uint64_t args[6]) {
+    (void)op, (void)args;
+    held_in_call = task->locks_held;
+    kernel_block_begin_current();
+    held_in_sleep = task->locks_held;
+    kernel_block_end_current();
+    return 0;
+}
+
+static KernelProcess process;
+static GuestMemory memory = {.page_size = 4096};
+static const GuestHost host = {.operation = record_operation};
+
+static unsigned dispatched(uint64_t number, KernelTask *task) {
+    held_in_call = held_in_sleep = 0xff;
+    GuestSyscall call = {.number = number};
+    GuestSyscallResult result = linux_x86_64_syscall(task, &host, &call);
+    CHECK_EQ(result.value, 0);
+    CHECK_EQ(held_in_sleep, 0);
+    CHECK_EQ(task->locks_held, held_in_call);
+    kernel_lock_release(task);
+    CHECK_EQ(task->locks_held, 0);
+    return held_in_call;
+}
+
+static void check_dispatch(void) {
+    process = (KernelProcess){.machine = GUEST_X86_64, .memory = &memory};
+    kernel_locks_init(&process.locks, KERNEL_LOCKS_FINE);
+    KernelTask task = {.process = &process};
+    CHECK_EQ(dispatched(39, &task), 0);                                         // getpid
+    CHECK_EQ(dispatched(61, &task), KERNEL_HELD_MM_READ);                       // wait4
+    CHECK_EQ(dispatched(10, &task), KERNEL_HELD_MM_WRITE);                      // mprotect
+    CHECK_EQ(dispatched(22, &task), KERNEL_HELD_MM_READ | KERNEL_HELD_FILES);   // pipe
+    CHECK_EQ(dispatched(9, &task), KERNEL_HELD_MM_WRITE | KERNEL_HELD_FILES);   // mmap
+    // A number the table does not list fails before anything is locked.
+    GuestSyscall unknown = {.number = 500};
+    CHECK_EQ(linux_x86_64_syscall(&task, &host, &unknown).value, -LINUX_ENOSYS);
+    CHECK_EQ(task.locks_held, 0);
+
+    kernel_locks_init(&process.locks, KERNEL_LOCKS_COARSE);
+    CHECK_EQ(dispatched(39, &task), KERNEL_HELD_BIG);
+    CHECK_EQ(dispatched(9, &task), KERNEL_HELD_BIG);
+
+    // A zeroed process leaves the locking to its host.
+    process.locks.mode = KERNEL_LOCKS_HOST;
+    CHECK_EQ(dispatched(9, &task), 0);
+
+    // A thread that another thread's execve ends does not run the call.
+    kernel_locks_init(&process.locks, KERNEL_LOCKS_FINE);
+    task.exiting = 1;
+    held_in_call = 0xff;
+    GuestSyscall pipe = {.number = 22};
+    GuestSyscallResult ended = linux_x86_64_syscall(&task, &host, &pipe);
+    CHECK_EQ(ended.exited, GUEST_EXIT_THREAD);
+    CHECK_EQ(held_in_call, 0xff);
+    kernel_lock_release(&task);
+    task.exiting = 0;
+}
+
+// Takes the whole process from another thread: possible only while the first one sleeps.
+static void *take_everything(void *argument) {
+    KernelTask other = {.process = argument};
+    kernel_lock_acquire(&other, KSYS_LOCK_ALL);
+    kernel_lock_release(&other);
+    return NULL;
+}
+
+static void check_sleep(void) {
+    kernel_locks_init(&process.locks, KERNEL_LOCKS_FINE);
+    KernelTask task = {.process = &process};
+    kernel_lock_acquire(&task, KSYS_LOCK_FD);
+    // Delivering a signal adds the SIGNAL class's locks: here none, FD has them.
+    kernel_lock_acquire(&task, KSYS_LOCK_SIGNAL);
+    CHECK_EQ(task.locks_held, KERNEL_HELD_MM_READ | KERNEL_HELD_FILES);
+    kernel_block_begin(&task);
+    kernel_block_begin(&task); // nested: only the outer pair counts
+    CHECK_EQ(task.locks_held, 0);
+    pthread_t thread;
+    CHECK_EQ(pthread_create(&thread, NULL, take_everything, &process), 0);
+    pthread_join(thread, NULL);
+    kernel_block_end(&task);
+    CHECK_EQ(task.locks_held, 0);
+    kernel_block_end(&task);
+    CHECK_EQ(task.locks_held, KERNEL_HELD_MM_READ | KERNEL_HELD_FILES);
+    kernel_lock_release(&task);
+
+    // From a read lock of mm, SIGNAL adds the descriptor lock only.
+    kernel_lock_acquire(&task, KSYS_LOCK_MM_READ);
+    kernel_lock_acquire(&task, KSYS_LOCK_SIGNAL);
+    CHECK_EQ(task.locks_held, KERNEL_HELD_MM_READ | KERNEL_HELD_FILES);
+    kernel_lock_release(&task);
+    // A write lock of mm covers the read side.
+    kernel_lock_acquire(&task, KSYS_LOCK_MM_WRITE);
+    kernel_lock_acquire(&task, KSYS_LOCK_SIGNAL);
+    CHECK_EQ(task.locks_held, KERNEL_HELD_MM_WRITE | KERNEL_HELD_FILES);
+    kernel_lock_release(&task);
+
+    // Outside a system call the hooks do nothing.
+    kernel_block_begin(NULL);
+    kernel_block_end(NULL);
+}
+
+int main(void) {
+    char *source = read_source();
+    CHECK(source != NULL);
+    if (source) {
+        check_against_switch(source, "dispatch_x86_64", GUEST_X86_64);
+        check_against_switch(source, "dispatch_aarch64", GUEST_AARCH64);
+        free(source);
+    }
+    check_blocking();
+    check_classes();
+    check_dispatch();
+    check_sleep();
+    return check_result();
+}

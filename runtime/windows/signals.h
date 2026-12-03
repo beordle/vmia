@@ -6,8 +6,8 @@
 // Windows has no signals of its own, so every signal a guest gets was sent by a guest: by itself
 // (kernel_signal_post, directly), or by another guest process through this process's mailbox, a
 // named shared KernelSignalQueue that a thread of the worker drains into the kernel. They are
-// delivered when a system call ends (kernel_syscall_exit): a thread blocked in one is woken
-// (windows_thread_interrupt), and one running guest code takes them at its next call. A default action that ends the process
+// delivered when a system call ends (kernel_syscall_exit), or at a safe point of the engine: a
+// thread blocked in a call is woken and one running guest code is kicked (windows_thread_interrupt). A default action that ends the process
 // ends it with an exit status that says which signal it was (windows_signal_exit_code).
 
 #include "../core/task.h"

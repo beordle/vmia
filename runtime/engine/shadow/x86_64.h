@@ -22,7 +22,9 @@
 // single-stepping it (the trap flag) through the rest of its block otherwise, and through its
 // dispatcher's check when it is in engine code. There, with every guest register in its
 // X86ThreadState, the engine calls the host's safe_point. Faults of translated code reach the
-// host the same way (x86_shadow_catch_fault): the engine finds the guest instruction that faulted.
+// host the same way (x86_shadow_catch_fault, or x86_shadow_catch_exception for a host that knows
+// the processor's exception rather than Linux's signal): the engine finds the guest instruction
+// that faulted.
 //
 // Each guest thread has an X86ThreadState. Translated code finds it through the GS segment: the
 // GS base is a thread block with a pointer to itself at X86_THREAD_BLOCK_SELF and the state at
@@ -57,11 +59,45 @@ typedef struct {
     int precise;
 } X86ShadowSignal;
 
+// A processor exception a host caught on a guest thread, as the processor raised it: what a host
+// whose exceptions are not Linux signals already (Windows) knows of one. The engine turns it into
+// the guest's signal as Linux does (x86_shadow_catch_exception), so every host reports the same
+// signal, si_code and si_addr for the same fault.
+typedef enum {
+    X86_EXCEPTION_DIVIDE,             // #DE: division by zero or a quotient too large
+    X86_EXCEPTION_BREAKPOINT,         // #BP: INT3
+    X86_EXCEPTION_INVALID_OPCODE,     // #UD
+    X86_EXCEPTION_GENERAL_PROTECTION, // #GP, #SS: a privileged instruction, a non-canonical address
+    X86_EXCEPTION_PAGE_FAULT,         // #PF
+    X86_EXCEPTION_ALIGNMENT,          // #AC
+    X86_EXCEPTION_FLOATING_POINT,     // #MF, #XM
+} X86ExceptionKind;
+
+typedef struct {
+    X86ExceptionKind kind;
+    // #PF, #AC: the address the instruction accessed.
+    uint64_t address;
+    // #PF: the page is the guest's but could not be read in, as a file mapping past the file's end.
+    int unbacked;
+    // #MF, #XM: the unmasked exceptions raised, in the bits of the x87 status word and of MXCSR
+    // (invalid 0x01, denormal 0x02, divide by zero 0x04, overflow 0x08, underflow 0x10,
+    // precision 0x20).
+    uint32_t fp_exceptions;
+} X86Exception;
+
+// The granularity in which the engine commits code memory (X86ShadowHost.commit_code).
+enum { X86_CODE_COMMIT_STEP = 64 * 1024 };
+
 typedef struct {
     const GuestMemory *memory;
-    // Read-write-execute memory for translated code at exactly `address`, or anywhere when
-    // `address` is 0. Returns NULL when that is not possible.
+    // Address space for translated code at exactly `address`, or anywhere when `address` is 0;
+    // NULL when that is not possible. With commit_code, it only needs to be reserved: the engine
+    // commits what it uses. Without commit_code, all of it must be read-write-execute memory.
     void *(*allocate_code)(uintptr_t address, size_t size);
+    // Makes [address, address + size) of memory from allocate_code read-write-execute, which
+    // takes it from the commit limit. Both are multiples of X86_CODE_COMMIT_STEP. Returns 0, or
+    // -1 when the memory is not available. Optional.
+    int (*commit_code)(void *address, size_t size);
     // Makes one guest page read-only while code translated from it is live, and writable again.
     void (*protect_page)(uint64_t page, int writable);
     // Held around translation, so the guest memory map does not change meanwhile. Optional.
@@ -78,10 +114,20 @@ typedef struct {
     // The instruction policy, and what emulating it needs; all-zero runs every instruction.
     X86InsnPolicy policy;
     X86InsnHost insn;
-    // A store for translated images, keyed by content (x86_shadow_translate_image). Optional.
-    // cache_load returns 0 with a malloc'ed copy of what cache_store stored under the key.
-    int (*cache_load)(const unsigned char key[32], void **data, size_t *size);
+    // A store for translated images, keyed by content (x86_shadow_translate_image). Optional:
+    // all of cache_load, cache_release and cache_store, or none. cache_load returns 0 with a
+    // read-only view of what cache_store stored under the key, `size` bytes at `data`, which
+    // stays the same until cache_release(handle) ends it.
+    int (*cache_load)(const unsigned char key[32], const void **data, size_t *size, void **handle);
+    void (*cache_release)(void *handle);
     void (*cache_store)(const unsigned char key[32], const void *data, size_t size);
+    // Puts the `size` bytes at `offset` in a loaded entry at `address`, memory from allocate_code,
+    // readable, writable and executable and copy-on-write: the pages nothing writes stay shared
+    // with every process that maps the same entry. offset and address are multiples of
+    // X86_CODE_COMMIT_STEP; what follows `size` up to the host's next page boundary is
+    // unspecified. Returns 0, or -1 when it cannot; the engine then leaves that memory unused.
+    // Optional: without it, the engine copies the entry.
+    int (*cache_map)(void *handle, uint64_t offset, void *address, size_t size);
     int trace;
 } X86ShadowHost;
 
@@ -130,8 +176,15 @@ int x86_shadow_steer(X86ThreadState *state, GuestContext *regs);
 // A host trap or fault (signal, with Linux's si_code and address) interrupted the thread of
 // `state` at `regs`: when that was in translated code and the host has safe points, changes
 // `regs` so that the thread reports it to the host's safe_point as a signal of the guest
-// instruction, and returns 1. Otherwise 0: the fault is not the guest's. Async-signal-safe.
+// instruction, and returns 1. Otherwise 0: the fault is not the guest's. Async-signal-safe. An
+// si_addr that is the host PC of the fault (Linux's for SIGILL and SIGFPE) becomes the guest
+// instruction's address.
 int x86_shadow_catch_fault(X86ThreadState *state, GuestContext *regs, const X86ShadowSignal *signal);
+// The same for a processor exception (X86Exception), with `regs` as the processor reports it: at
+// the instruction for a fault, past it for #BP. The engine decides the signal, si_code and si_addr
+// as Linux does; si_addr of a fault reported at its instruction (SIGILL, SIGFPE) is the guest's
+// address of the instruction. Takes the host's lock_memory to look at the guest's memory map.
+int x86_shadow_catch_exception(X86ThreadState *state, GuestContext *regs, const X86Exception *exception);
 
 // The guest's registers at a system call (GuestSyscall.regs), which the kernel reads and changes,
 // and back. The XSAVE area is the thread state's own.
@@ -143,13 +196,26 @@ typedef struct {
     uint64_t direct_patches;
     uint64_t invalidations;
     uint64_t write_watch_faults;
-    uint64_t shadow_bytes_used;
+    uint64_t shadow_bytes_used; // code and cells in the banks
     uint64_t traps;
     uint64_t image_blocks;     // translated ahead of time
     uint64_t image_cache_hits; // images loaded from the cache
     uint64_t image_cache_stores;
+    // Bytes of code mapped from the cache (host.cache_map) rather than copied.
+    uint64_t image_bytes_mapped;
+    uint64_t bank_bytes_reserved;  // address space of the banks
+    uint64_t bank_bytes_committed; // of that, what the host has made usable (commit charge)
+    // Heap memory of the engine's records: blocks, links and watched pages. The lookup table
+    // (X86_TABLE_SIZE entries) is a fixed X86_TABLE_SIZE * 16 bytes on top.
+    uint64_t metadata_bytes;
+    // Calls of the engine's lookup from its own code (system calls, traps, misses), and of those
+    // the misses of translated code's inline probes (x86_64_shadow_dispatch_indirect).
+    uint64_t lookups;
+    uint64_t indirect_misses;
 } X86ShadowStats;
 
 X86ShadowStats x86_shadow_stats(void);
+// Writes the statistics as one line to stderr, starting with "elfrun-x86-shadow: stats ".
+void x86_shadow_print_stats(void);
 
 #endif

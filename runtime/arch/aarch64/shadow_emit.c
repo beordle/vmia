@@ -53,6 +53,7 @@ typedef struct {
     int redirect_low_window;
     int immutable;
     int overflow;
+    const GuestCpuModel *cpu;
 } EmitCtx;
 
 uint32_t aarch64_encode_b(int64_t delta_words) {
@@ -516,26 +517,12 @@ static void translate_insn(EmitCtx *c, uint32_t insn, uint64_t pc) {
                 }
                 return;
             }
-            // Emulate Linux-exposed EL1 CPU feature ID registers (S3_0_C0_C{0..7}_{0..7})
-            // that would otherwise trap with SIGILL in user mode on Darwin / Windows ARM64.
-            // Baseline matches AT_HWCAP: FP | ASIMD | PMULL | AES | SHA1 | SHA2 | CRC32.
-            if ((sysop & 0xfffff800u) == 0xd5380000u) {
+            // The CPU ID registers Linux lets user code read (S3_0_C0_C{0..7}_{0..7}), which
+            // would trap with SIGILL in user mode on Darwin / Windows ARM64: they read what the
+            // guest's CPU model says (abi/cpu_model.h), as AT_HWCAP does.
+            uint64_t id_val;
+            if (!guest_cpu_aarch64_id_register(c->cpu, sysop, &id_val)) {
                 if (rd == 31) return;
-                uint64_t id_val = 0;
-                switch (sysop) {
-                case 0xd5380000u: // MIDR_EL1
-                    id_val = UINT64_C(0x00000000410fd034);
-                    break;
-                case 0xd5380600u: // ID_AA64ISAR0_EL1: AES+PMULL=2, SHA1=1, SHA2=1, CRC32=1
-                    id_val = (UINT64_C(2) << 4) | (UINT64_C(1) << 8) |
-                             (UINT64_C(1) << 12) | (UINT64_C(1) << 16);
-                    break;
-                default:
-                    // ID_AA64PFR0/1_EL1, ID_AA64ZFR0_EL1, ID_AA64ISAR1/2_EL1,
-                    // ID_AA64MMFR0/1/2_EL1, REVIDR_EL1, etc. -> conservative 0 baseline.
-                    id_val = 0;
-                    break;
-                }
                 int slot = vreg_slot(rd);
                 if (slot >= 0) {
                     emit_mov_imm64(c, 26, id_val);
@@ -834,7 +821,7 @@ int aarch64_translate_page(const AArch64TranslateRequest *req, AArch64TranslateR
         .guest_page = req->guest_page, .bank_base = req->bank_base,
         .shadow_base = req->shadow_base, .fixed_bias = req->fixed_bias,
         .redirect_low_window = req->redirect_low_window, .immutable = req->immutable,
-        .overflow = 0,
+        .overflow = 0, .cpu = req->cpu,
     };
 
     for (size_t w = 0; w < FN_PAGE_WORDS; ++w) {
@@ -871,6 +858,13 @@ int aarch64_translate_page(const AArch64TranslateRequest *req, AArch64TranslateR
         .offset_map = offset_map, .stub_pcs = stub_pcs, .stub_pc_count = ctx.stub_pc_count,
     };
     return 0;
+}
+
+int aarch64_page_same_source(const AArch64ShadowPage *page, const uint32_t *source, int immutable,
+                             const unsigned char digest[32]) {
+    if (page->immutable != immutable) return 0;
+    return immutable ? !memcmp(page->digest, digest, sizeof(page->digest))
+                     : !memcmp(page->snapshot, source, FN_PAGE_SIZE);
 }
 
 uint64_t aarch64_shadow_guest_pc(const AArch64ShadowPage *page, uintptr_t host_pc) {

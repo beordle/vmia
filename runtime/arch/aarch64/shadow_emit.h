@@ -2,6 +2,7 @@
 #define ELF_RUNTIME_ARCH_AARCH64_SHADOW_EMIT_H
 
 #include "shadow_abi.h"
+#include "../../abi/cpu_model.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -20,7 +21,13 @@ typedef struct AArch64ShadowPage {
     size_t main_code_bytes;
     AArch64LowStubPC *stub_pcs;
     size_t stub_pc_count;
+    // What the guest page held when it was translated, so that the translation is reused only for
+    // the same contents (aarch64_page_same_source): a page the guest can write keeps a malloc'ed
+    // copy, from which it was translated, as the guest may change the page meanwhile; an immutable
+    // page (aarch64_translate_page's `immutable`) keeps only the SHA-256 digest, and snapshot is
+    // NULL.
     uint32_t *snapshot;
+    unsigned char digest[32];
     int immutable;
     struct AArch64ShadowPage *next_in_bank;
     struct AArch64ShadowPage *next_in_bucket;
@@ -72,6 +79,7 @@ typedef struct {
     uintptr_t fixed_bias;        // host_bias for guest addresses < 4 GiB (when redirect_low_window != 0)
     int redirect_low_window;     // non-zero to redirect < 4 GiB memory accesses via x27 (fixed_bias)
     int immutable;               // non-zero for read-only RX code pages (enables direct cross-page patching)
+    const GuestCpuModel *cpu;    // what MRS of the CPU ID registers reads; NULL for the default baseline
 } AArch64TranslateRequest;
 
 typedef struct {
@@ -100,6 +108,11 @@ void aarch64_shadow_handle_trap(AArch64ThreadState *state, uint64_t guest_pc, ui
 uint32_t aarch64_encode_b(int64_t delta_words);
 int aarch64_build_bank_header(void *header_buf, size_t header_bytes);
 int aarch64_translate_page(const AArch64TranslateRequest *req, AArch64TranslateResult *out);
+// Whether `page` was translated from a guest page that holds `source` and is as immutable as
+// `immutable`. `digest` is the SHA-256 digest of source when immutable is set (unused otherwise):
+// callers that compare several pages compute it once.
+int aarch64_page_same_source(const AArch64ShadowPage *page, const uint32_t *source, int immutable,
+                             const unsigned char digest[32]);
 uint64_t aarch64_shadow_guest_pc(const AArch64ShadowPage *page, uintptr_t host_pc);
 
 #endif
