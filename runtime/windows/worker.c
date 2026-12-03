@@ -270,9 +270,12 @@ static _Noreturn void shadow_fault(uint64_t guest_rip, X86ShadowFault fault) {
 // engine then stops the thread at a safe point on its dispatch stack, where shadow_safe_point
 // delivers the signal, as on Linux.
 //
-// Windows dispatches an exception on the stack the thread runs on, the guest's: what the guest
-// keeps in its red zone below RSP is overwritten. Nor can it use another stack when that one is
-// gone, so a guest that overflows its stack cannot take SIGSEGV on its alternate signal stack.
+// Windows dispatches an exception on the stack the thread runs on, the guest's, below its RSP,
+// where the worker has no say. Wine leaves the 128 bytes of the guest's red zone alone there
+// (smoke.c's fault-redzone checks); Windows itself is not verified to, since its ABI has no red
+// zone. The signal frame the kernel then builds for the guest's handler leaves it alone as Linux
+// does (abi/x86_64). Nor can dispatch use another stack when that one is gone, so a guest that
+// overflows its stack cannot take SIGSEGV on its alternate signal stack.
 //
 // A kick (kick_thread) is SuspendThread, GetThreadContext, x86_shadow_steer and SetThreadContext:
 // Windows' own way to interrupt a thread wherever it runs, which wine implements with a host
@@ -390,9 +393,12 @@ static LONG WINAPI shadow_exception(EXCEPTION_POINTERS *pointers) {
     return EXCEPTION_CONTINUE_EXECUTION;
 }
 
+static _Noreturn void exit_guest_thread(unsigned status);
+
 // X86ShadowHost.safe_point: the thread's pending signals delivered, or the signal of its
 // instruction's fault, with its guest registers in `state`, under the delivery lock class
-// (KSYS_LOCK_SIGNAL: the memory map for the signal frame, the dispositions).
+// (KSYS_LOCK_SIGNAL: the memory map for the signal frame, the dispositions); or its end, when
+// another thread's execve ends it (kernel_exec_end_threads).
 static void shadow_safe_point(X86ThreadState *state, const X86ShadowSignal *signal) {
     KernelTask *task = &active->guest.task;
     // A fault the guest cannot handle: the engine has no guest registers to give its handler.
@@ -400,6 +406,11 @@ static void shadow_safe_point(X86ThreadState *state, const X86ShadowSignal *sign
     GuestContext regs;
     x86_shadow_save_context(&regs, state);
     kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
+    if (task->exiting) {
+        kernel_lock_release(task);
+        InterlockedExchange(&active->in_host, 1); // no kick steers it any more
+        exit_guest_thread(0);
+    }
     task->regs = &regs;
     if (signal) kernel_signal_fault(task, signal->signal, signal->code, signal->address);
     else kernel_signal_deliver(task);
@@ -452,11 +463,12 @@ static void set_entry_context(CONTEXT *context, GuestAddress entry, GuestAddress
 
 static int64_t become_vfork_child(KernelTask *task, uint64_t number);
 
-// execve: everything that can fail is done before the old program goes.
+// execve: everything that can fail is done before the old program goes. Once the program is
+// prepared, the process's other threads end (kernel_exec_end_threads), as on Linux, and the
+// calling thread, whichever it is, runs the new program as the process's first. When another
+// thread's execve ends this one meanwhile, the dispatcher ends it as the call returns.
 static int64_t exec_guest(KernelTask *task, const uint64_t args[6]) {
     int vforked = kernel_vfork_active(&worker.process);
-    if (!vforked && (active != &main_thread || windows_thread_count() != 1))
-        return -LINUX_EBUSY; // Linux ends the other threads; this worker cannot yet
     const GuestMemory *memory = &worker.image.memory;
     KernelProgram program = {0};
     int error = kernel_exec_copy(&worker.kernel_files, memory, args[0], args[1], args[2], &program.exec);
@@ -466,6 +478,8 @@ static int64_t exec_guest(KernelTask *task, const uint64_t args[6]) {
         kernel_program_release(&program);
         return become_vfork_child(task, 59);
     }
+    // The new image takes the old one's stack, which the other threads must be done with.
+    if (!error) error = kernel_exec_end_threads(task);
     WindowsImage candidate;
     GuestAddress entry, sp;
     if (!error) error = windows_image_exec_build(&loader, &program, &worker.image, &candidate, &entry, &sp);
@@ -594,6 +608,7 @@ static int64_t clone_thread(const uint64_t args[6]) {
 #else
     CloseHandle((HANDLE)native);
 #endif
+    kernel_task_link(&child->guest.task); // under clone's locks; it can be interrupted now
     if (!SetEvent(ready)) ExitProcess(125);
     return tid;
 }
@@ -1069,23 +1084,32 @@ static _Noreturn void exit_process(KernelTask *task, unsigned status) {
     ExitProcess(status);
 }
 
-static void exit_guest_thread(unsigned status) {
+// The calling thread ends; the process with it when it was the last. It leaves the thread list
+// (which wakes an execve waiting for it) and the registry together, under the list's locks, which
+// also keep guest memory for its tid word.
+static _Noreturn void exit_guest_thread(unsigned status) {
     WindowsThread *thread = active;
-    kernel_lock_acquire(&thread->guest.task, KSYS_LOCK_MM_READ);
+    KernelTask *task = &thread->guest.task;
+    kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
     windows_thread_clear_tid(&thread->guest, &worker.futex);
-    kernel_lock_release(&thread->guest.task);
-    if (!windows_thread_remove(&thread->guest)) exit_process(&thread->guest.task, status);
-    kernel_task_exit(&thread->guest.task);
+    unsigned left = windows_thread_remove(&thread->guest);
+    if (left) {
+        kernel_task_exit(task);
+        kernel_task_unlink(task);
+    }
+    kernel_lock_release(task);
+    if (!left) exit_process(task, status);
     active = NULL;
     if (thread == &main_thread) {
         // The initial guest stack is mapped on this thread until the process ends.
         for (;;) Sleep(INFINITE);
     }
 #ifdef ELF_RUNTIME_X86_SHADOW
-    CloseHandle(thread->host); // out of the registry: no kick uses it any more
+    CloseHandle(thread->host); // out of the thread list and the registry: no kick uses it any more
 #endif
     free(thread);
     _endthreadex(status);
+    abort(); // _endthreadex does not return
 }
 
 // Whether munmap ends the thread: musl's __unmapself unmaps the thread's own stack, then issues
@@ -1349,6 +1373,7 @@ static int open_process(unsigned char *dispatch_end) {
     if (windows_signals_init(&worker.process, &kernel_block_hooks)) return reject("cannot set up signals");
     active = &main_thread;
     windows_threads_start(&active->guest, &worker.process);
+    kernel_task_link(&active->guest.task);
     set_dispatch_stack(active, dispatch_end);
     return 0;
 }

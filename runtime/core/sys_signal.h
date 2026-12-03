@@ -81,9 +81,10 @@ void kernel_signal_deliver(KernelTask *task);
 // for it cannot be put off. Its handler is entered first, then the other deliverable signals are
 // delivered as kernel_signal_deliver does; with the default action, the process ends.
 void kernel_signal_fault(KernelTask *task, int signal, int32_t code, uint64_t address);
-// execve: every other thread of the process (KernelProcess.tasks) is to end, as Linux's de_thread
-// makes them. Each is marked exiting, has SIGKILL pending, so that the kernel's waits it sleeps in
-// end, and is interrupted. The host ends each one when it reaches the kernel, and waits for them.
+// execve (kernel_exec_end_threads): every other thread of the process (KernelProcess.tasks) is to
+// end, as Linux's zap_other_threads makes them. Each is marked exiting, has SIGKILL pending, so
+// that the kernel's waits it sleeps in end, and is interrupted (again, for one marked before).
+// Under the thread list's locks.
 void kernel_signal_end_others(KernelTask *task);
 
 // Snapshots (core/snapshot.h): every thread of the process is to stop at a safe point (`on`), or

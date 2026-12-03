@@ -306,12 +306,14 @@ for engine in shadow aot; do
         expect "$test_name" 0 env ELFRUN_ENGINE=$engine ELFRUN_CPU=x86-64-v2 "$worker" "$out/$program" isa
         for name in avx2 bmi2 movbe avx512 avx512-fp16; do expect_line "$test_name" stdout "isa $name sigill"; done
         expect_line "$test_name" stdout 'isa lzcnt 7'
+        expect_line "$test_name" stdout 'isa skip red zone 16'
         [ "$host_v3" = 1 ] || continue
         test_name=$engine-isa-v3-$program
         expect "$test_name" 0 env ELFRUN_ENGINE=$engine ELFRUN_CPU=x86-64-v3 "$worker" "$out/$program" isa
         for name in avx2 bmi2 movbe; do expect_line "$test_name" stdout "isa $name ran"; done
         for name in avx512 avx512-fp16; do expect_line "$test_name" stdout "isa $name sigill"; done
         expect_line "$test_name" stdout 'isa lzcnt 56'
+        expect_line "$test_name" stdout 'isa skip ran'
     done
     # A program built for x86-64-v3 dies of SIGILL on a v2 guest; the host's C library picks its
     # functions by CPUID (ifunc), so an ordinary program runs every check there.

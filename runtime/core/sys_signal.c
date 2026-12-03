@@ -198,11 +198,12 @@ static int enter_handler(KernelTask *task, GuestContext *regs, int signal, const
 }
 
 // Process-directed signals that arrived at threads blocking them: each goes to one thread that
-// does not block it, which is interrupted to take it. The caller, which delivers its own signals
-// first, holds the process lock, which keeps the thread list.
+// does not block it, which is interrupted to take it. The caller delivers its own signals first;
+// the thread list is under the SIGNAL class's locks, which it adds to what it holds.
 static void forward(KernelTask *task) {
     KernelProcess *process = task->process;
     if (!atomic_exchange_explicit(&process->forward_signals, 0, memory_order_acq_rel)) return;
+    kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
     uint64_t waiting = kernel_signal_queue_pending(&process->shared_pending) & task->signal_mask;
     for (KernelTask *other = process->tasks; other && waiting; other = other->next_task) {
         if (other == task || other->exiting || !(waiting & ~other->signal_mask)) continue;
@@ -295,9 +296,11 @@ void kernel_signal_end_others(KernelTask *task) {
     KernelProcess *process = task->process;
     const LinuxSignalfdSiginfo kill = {.ssi_signo = KERNEL_SIGKILL};
     for (KernelTask *other = process->tasks; other; other = other->next_task) {
-        if (other == task || other->exiting) continue;
-        other->exiting = 1;
-        kernel_signal_queue_post(&other->pending, &kill);
+        if (other == task) continue;
+        if (!other->exiting) {
+            other->exiting = 1;
+            kernel_signal_queue_post(&other->pending, &kill);
+        }
         interrupt(process, other);
     }
     signals_changed(process);
@@ -341,7 +344,7 @@ void kernel_signal_wait_parked(KernelProcess *process) {
         int64_t timeout = KICK_AGAIN_NS;
         process->host->thread->wait_signal(process, seen, &timeout);
         // A kick can come before the host call it is to end begins to sleep: the ones still
-        // running are kicked again now and then, as kernel_signal_end_others's are.
+        // running are kicked again now and then, as kernel_exec_end_threads kicks again.
         if (timeout <= 0)
             for (KernelTask *task = process->tasks; task; task = task->next_task)
                 if (!task->parked && !task->exiting) interrupt(process, task);

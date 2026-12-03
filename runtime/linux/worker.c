@@ -57,7 +57,8 @@
 // and SIGTRAP hands the ones a process sent to catch_signal.
 //
 // execve in a process with several threads ends the others first, as Linux does: the kernel marks
-// them exiting and kicks them, and each ends when it reaches the kernel (end_other_threads).
+// them exiting and kicks them, and each ends when it reaches the kernel (kernel_exec_end_threads):
+// at a system call (exit_thread) or a safe point (end_thread).
 
 #include "broker.h"
 #include "engine.h"
@@ -166,7 +167,6 @@ static struct {
     GuestCpuModel cpu; // what the guest is shown of its CPU (choose_cpu)
     GuestCpuAux cpu_aux;
     char cpu_features[1024];
-    KernelCond thread_ended; // live_threads went down
     WorkerThread main_thread;
     unsigned live_threads; // the process ends when the last one does
 } worker;
@@ -712,7 +712,6 @@ static _Noreturn void exit_thread(LinuxGuestThread *thread, int status) {
     --worker.live_threads;
     kernel_task_exit(task);
     kernel_task_unlink(task);
-    kernel_cond_broadcast(&worker.thread_ended);
     // CLONE_CHILD_CLEARTID: what pthread_join waits on, woken as Linux does (a shared futex).
     uint32_t *tid = thread->clear_child_tid;
     if (tid && writable((uintptr_t)tid, sizeof(*tid))) {
@@ -806,32 +805,18 @@ static void set_process_info(void) {
     kernel_program_show(&worker.vfs, &current_program.program);
 }
 
-// A guest thread that another thread's execve ends (KernelTask.exiting), at the point where it
-// reaches the kernel, with the process lock held. It goes without returning to the guest.
+// A guest thread that another thread's execve ends (KernelTask.exiting) at a safe point, with the
+// process lock held. It goes without returning to the guest.
 static _Noreturn void end_thread(LinuxGuestThread *thread) {
     kernel_lock_release(&worker_thread(thread)->task);
     exit_thread(thread, 0);
 }
 
-// execve in a process with other threads: they end first, as Linux's de_thread ends them. Each is
-// kicked out of what it does (kernel_signal_end_others) and ends where it reaches the kernel
-// (end_thread). A kick can come too early for a host call that has not started to sleep yet
-// (one outside linux_thread_host_call), so the ones still there are kicked again now and then.
-// Returns 0, or -EINTR when another thread's execve ended this one meanwhile.
-static int end_other_threads(KernelTask *task) {
-    enum { KICK_AGAIN_NS = 10 * 1000 * 1000 };
-    kernel_signal_end_others(task);
-    while (worker.live_threads > 1 && !task->exiting) {
-        if (kernel_lock_wait_ns(task, &worker.thread_ended, KICK_AGAIN_NS) != -LINUX_ETIMEDOUT) continue;
-        for (KernelTask *other = worker.process.tasks; other; other = other->next_task)
-            if (other != task) interrupt_task(other);
-    }
-    return task->exiting ? -LINUX_EINTR : 0;
-}
-
 // execve (GUEST_EXECVE: path, argv, envp). Everything that can fail is checked before the other
-// threads end and the old program is unmapped; after that, the new program starts on this thread
-// and the call does not return. A vfork child is alone in the process it becomes.
+// threads end (kernel_exec_end_threads) and the old program is unmapped; after that, the new
+// program starts on this thread and the call does not return. A vfork child is alone in the
+// process it becomes. When another thread's execve ends this one meanwhile, the dispatcher ends
+// it as the call returns.
 static int64_t exec_program(KernelTask *task, const uint64_t args[6]) {
     LinuxGuestThread *thread = &task_thread(task)->guest;
     LinuxPreparedProgram prepared = {0};
@@ -848,11 +833,9 @@ static int64_t exec_program(KernelTask *task, const uint64_t args[6]) {
             become_child_process(task, worker.process.pid);
         }
     }
-    // Preparing it may have let another thread's execve in, which ends this one.
-    if (!error && !kernel_vfork_active(&worker.process) && worker.live_threads > 1) error = end_other_threads(task);
+    if (!error && !kernel_vfork_active(&worker.process)) error = kernel_exec_end_threads(task);
     if (error) {
         linux_program_release(&prepared);
-        if (task->exiting) end_thread(thread);
         return error;
     }
 
@@ -1384,7 +1367,6 @@ int main(int argc, char **argv) {
     worker.process = (KernelProcess){
         .machine = GUEST_X86_64, .abi = &guest_abi_x86_64, .host = &host_system, .memory = &worker.space.memory};
     kernel_locks_init(&worker.process.locks, KERNEL_LOCKS_COARSE);
-    kernel_cond_init(&worker.thread_ended);
     linux_memory_init(&worker.space, guest_abi_x86_64.page_size, GUEST_BASE, MM_ARENA_END,
                       &worker.process.locks.mm);
     open_instance();

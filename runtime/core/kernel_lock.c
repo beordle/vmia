@@ -137,10 +137,3 @@ const KernelBlockHooks kernel_block_hooks = {
     .unlock_before_sleep = block_hook_begin,
     .lock_after_sleep = block_hook_end,
 };
-
-int kernel_lock_wait_ns(KernelTask *task, KernelCond *cond, int64_t timeout_ns) {
-    KernelLocks *locks = &task->process->locks;
-    if (locks->mode != KERNEL_LOCKS_COARSE || task->locks_held != KERNEL_HELD_BIG)
-        lock_bug("kernel_lock_wait_ns without the big lock", task->locks_held, KERNEL_HELD_BIG);
-    return kernel_cond_wait_ns(cond, &locks->big, timeout_ns);
-}
