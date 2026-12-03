@@ -109,6 +109,72 @@ Windows x64 的 `fork` 已经实现（影子引擎），不走 `HostProc.fork`�
 | tmpfs 换成可共享的承载 | 7.3 的规则按 `can_fork` 选择 |
 | ARM64 和静态引擎 | 没有快照；静态引擎的 guest 栈在宿主线程栈上，要先搬进 guest 区间 |
 
+### 7.5 The process table
+
+**What.** One table per instance holds every process and thread the guest can name
+(`core/process_table.h`, `core/process_table.c`); `core/sys_process.c` answers the system calls
+from it. It replaces the instance's pid counter, `core/job_control.c` (setpgid, setsid and
+terminal job control are operations on the same records now) and `host/posix/host_instance.c`.
+
+**Layout.** `KernelPidTable`: a header (magic, version, size), the lock word, the last id handed
+out, 64 controlling-terminal records and 1024 process/thread records of 96 bytes each
+(`KernelPidRecord`: id, thread group, parent, process group, session, terminal, state, kind,
+exit signal, flags, wait status, an event counter, uid, host process and host thread, user and
+system time, start time, `comm`). Nothing in it is a pointer, so it works mapped at any address
+in any process, and the bytes are the snapshot: `kernel_ptable_check` accepts a copy whose
+header matches. Ids run from 1 to 32767, then wrap to 300, skipping any id still in use as a
+pid, tid, process group or session. A record is looked up from slot `id & 1023`, with a scan
+when that slot holds another.
+
+**Scope and access.** `KSCOPE_INSTANCE`. A process reaches it as
+`process->instance->processes`; `KernelLocalInstance` (`core/instance_local.c`) sets one up over
+records the host maps, which a single-process host simply does not share.
+
+**Lock.** A spin lock on the shared word, which holds the guest pid of the holder. A waiter
+yields to the host after a while; every 1024 yields it asks the host whether the holder's host
+process is alive (`KernelProcessTableHost.alive`) and takes the lock over from a dead one.
+Critical sections are short and never block; notifications are sent after the lock is released.
+The table lock is separate from the process's kernel locks (`core/kernel_lock.h`): the process
+calls take only MMR in `core/syscall_table.c` (getpid, getppid and gettid none), and wait4 and
+waitid are marked BLOCK, so their sleep lets go of what the caller holds (`kernel_block_begin`).
+
+**Wakeups.** Each process record has an event counter, bumped whenever something its waits
+care about changes (a child exits, stops or continues; an orphan is reparented to it). wait4 and
+waitid look at the table, then sleep until the counter moves (`KernelProcessTableHost.wait`) or
+a signal arrives; the changer calls `notify` with the parent's pid, host identity and SIGCHLD
+siginfo (guest `si_pid`). On Linux the counter is a shared futex and the host sends SIGCHLD
+itself; on Windows a manual-reset event named after the waiter's Windows process id and a post
+to its signal mailbox.
+
+**Ownership of host processes.** A host process belongs to the worker that started it.
+- Linux: the first worker is the host's child subreaper, so host parentage mirrors guest
+  parentage (orphans included). Each worker reaps its own host children on a thread of its own
+  (`reap_host_children`) and tells the table (`kernel_ptable_host_exited`, `kernel_ptable_stopped`);
+  a guest process ends in the table only once its host process is gone, with the host's wait
+  status, so its files and locks are released when its parent's wait returns. Senders' pids in
+  host signals are translated to guest pids (`catch_signal`).
+- Windows x64: the table is in a section the first worker creates and every fork child inherits
+  through the snapshot's handle list (as `windows/mounts.c` does for mounts). A worker ends its
+  own guest process in the table before `ExitProcess` (`kernel_process_exit`); the worker holding
+  the child's handle (`windows/children.c`) marks one that died otherwise.
+- macOS: host pids stay guest pids, and the supervisor keeps groups and sessions in a table in
+  its own memory, with host pids as ids (`macos/instance_jobs.c`).
+
+**What moved.** `windows/children.c` lost its child list and its wait4: it holds handles and
+reports deaths. The Linux worker's wait4 passthrough, getpid/getppid/gettid and
+set_tid_address answers are gone, as are the Windows worker's. kill, tkill, tgkill and their
+siginfo forms resolve guest ids to host identities in core (`kernel_process_signal`), so
+process groups and `kill(-1)` work on every host with a table. `F_GETLK` reports guest pids.
+
+**Tests.** `tests/core/test_process_table.c`: allocation and wrap-around, fork, exit, wait
+(pid, -pgid, -1, WNOHANG, WNOWAIT, `__WCLONE`), `SA_NOCLDWAIT`, stop and continue, reparenting to
+pid 1 and to a subreaper, process groups and sessions, terminals, signal routing, execve from a
+non-main thread, the serialized table, taking the lock over from a dead holder, and eight real
+processes over `MAP_SHARED` memory with futex waits.
+
+**Not done.** See 90-known-defects.md, "The process table": the Linux worker's host terminals
+and PI/robust futexes still see host ids; Windows ARM64 has no table yet.
+
 ## 本阶段完成后的状态
 
 - 每个内核对象的作用域有声明、有测试。
@@ -122,6 +188,8 @@ Windows x64 的 `fork` 已经实现（影子引擎），不走 `HostProc.fork`�
 **7.1 已完成（macOS 除外）。** `core/scope.h` 定义 `KernelScope`；`KernelFileOps` 有 `scope` 和可选的 `after_fork`。`core/`、`host/posix/`、`windows/` 的每一张表都填了作用域。`kernel_files_after_fork`（`core/fs.h`）对每个打开文件描述各调用一次 `after_fork`，子进程里失败的描述被关闭；Linux worker 在 `fork_host` 的父子两侧调用，Windows x64 worker 在 `spawn_child` 成功之后和 `restore_fork` 收养描述符之后调用。`tests/core/test_scope.c` 从源代码里找出所有表（所以 Windows 的表在 Linux 上也受检查），豁免名单逐条写明理由，名单里多余的条目同样算失败。目前这两个宿主上没有对象需要 `after_fork`。
 
 **7.2 的本地部分已完成。** `core/instance.h` 定义 `Instance`（每个函数带实例自身作参数，见 ARCHITECTURE.md）；`KernelProcess.instance`；`core/linux.c` 的 setpgid、getpgid、getpgrp、getsid、setsid 经 `task->process->instance`，进程没有实例时仍交给 worker 的操作（macOS）。`core/instance_local.c` 持有 `GuestJobs`、本地 socket 名字表和 pid 计数器；`core/job_control.c` 因此从 `[core-macos]` 移到 `[core]`。Windows x64 worker 用它：第一个进程有父进程时加入父进程的进程组和会话，没有时自己领导一个会话；fork 子进程以同样的方式建立自己的实例（单进程语义：不认识其他 worker 进程，对它们的操作是 ESRCH）。Linux worker 用 `host/posix/host_instance.c`，作业控制直接是宿主的。Windows ARM64 worker 还没有实例（仍是 ENOSYS）。本地名字表还没有调用方：Windows 没有路径名的 AF_UNIX socket。
+
+(Superseded by 7.5 for processes: the pid counter, `GuestJobs` and `host/posix/host_instance.c` are gone; every worker but macOS and Windows ARM64 answers process ids from the instance's process table.)
 
 **macOS 剩下的步骤**（另一个执行者正在把 macOS worker 迁到挂载表上，合并之后做）：
 
