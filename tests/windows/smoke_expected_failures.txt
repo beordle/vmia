@@ -1,6 +1,9 @@
 # Checks of tests/linux/smoke.c that fail with the Windows x64 shadow worker under wine
 # (runtime/tools/wine_smoke.sh). One check name per line; "#" starts a comment. Take a check off
 # the list in the commit that makes it pass: wine_smoke.sh names the listed checks that pass.
+# MAP_SHARED anonymous memory fails with ENOSYS on the Windows worker, so no mutex can be shared
+# with a fork child (refactor/90-known-defects.md).
+robust-mutex-process
 
 # Windows cannot stop a process (windows/signals.c default_action): SIGSTOP does nothing, so the
 # child never reads T.
