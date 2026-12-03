@@ -8,6 +8,10 @@
 # host's own C library and dynamic linker. ELFRUN_TEST_ROOTFS names an x86-64 Linux root file system
 # (an unpacked Alpine minirootfs, for one) to also run its programs under ELFRUN_ROOT, and with it
 # as the lower layer of an overlay (ELFRUN_ROOT_UPPER).
+#
+# The tests run as three parts at once, each a run of this script in OUT_DIR/part-NAME on the one
+# build: shadow (the tests named shadow-*), aot (aot-*) and shared (the others). A test's name says
+# its part, so a new test needs nothing more. LINUX_TEST_PARTS=all runs every test in one process.
 set -eu
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -22,9 +26,15 @@ else
 fi
 out=$(CDPATH= cd -- "$out" && pwd)
 
+part=${LINUX_TEST_PART:-}
+built=$out
+if [ -n "$part" ]; then
+    built=$LINUX_TEST_BUILT
+    for file in elfrun-linux smoke smoke_pie smoke_dynamic loopback loopback_host broker; do
+        ln -sf "$built/$file" "$out/$file"
+    done
+else
 sh "$runtime/linux/build.sh" "$out"
-worker=$out/elfrun-linux
-
 # Two link forms of the same program: a fixed-address executable and a static PIE.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/smoke.c" -o "$out/smoke"
 "$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$here/smoke.c" -o "$out/smoke_pie"
@@ -39,6 +49,43 @@ worker=$out/elfrun-linux
 "${CC:-cc}" -std=c11 -D_GNU_SOURCE -O1 -Wall -Wextra -Werror -I "$runtime" \
     $(runtime_cflags "$runtime" core host-linux abi-x86_64) $(runtime_sources "$runtime" core host-linux abi-x86_64) \
     "$runtime/linux/broker.c" "$here/broker.c" -lpthread -o "$out/broker"
+fi
+worker=$built/elfrun-linux
+
+# The run that built starts the parts, each in its own directory and with its own cache, and reports
+# them together.
+if [ -z "$part" ] && [ "${LINUX_TEST_PARTS:-}" != all ]; then
+    parts=${LINUX_TEST_PARTS:-shadow aot shared}
+    for name in $parts; do
+        LINUX_TEST_PART=$name LINUX_TEST_BUILT=$out sh "$0" "$out/part-$name" >"$out/part-$name.log" 2>&1 &
+        eval "pid_$name=\$!"
+    done
+    total=0 failed=
+    for name in $parts; do
+        eval "wait \$pid_$name" || failed="$failed part-$name"
+        grep -v '^linux engine tests' "$out/part-$name.log" || true
+        count=$(sed -n 's/^linux engine tests: \([0-9]*\) passed$/\1/p' "$out/part-$name.log")
+        total=$((total + ${count:-0}))
+        sed -n 's/^linux engine tests failed://p' "$out/part-$name.log" | tr ' ' '\n' | sed '/^$/d' >>"$out/failed.list"
+    done
+    if [ -n "$failed" ]; then
+        # A part that stopped before its verdict names no test, so the parts that failed are named too.
+        printf 'linux engine tests failed:%s%s\n' "$failed" "$(tr '\n' ' ' <"$out/failed.list" | sed 's/^/ /;s/ $//')"
+        exit 1
+    fi
+    printf 'linux engine tests: %d passed\n' "$total"
+    exit 0
+fi
+[ -n "$part" ] || part=all
+# Whether this run's part has the test NAME.
+selected() { # name
+    case $part in all) return 0 ;; esac
+    case $1 in
+        shadow-*) test "$part" = shadow ;;
+        aot-*) test "$part" = aot ;;
+        *) test "$part" = shared ;;
+    esac
+}
 
 # Translated images go to a cache of this run's own, which starts empty.
 rm -rf "$out/cache"
@@ -48,6 +95,7 @@ export ELFRUN_CACHE_DIR
 failed=
 passed=0
 expect() { # name expected-status command...
+    selected "$1" || return 0
     name=$1 expected=$2
     shift 2
     status=0
@@ -63,6 +111,7 @@ expect() { # name expected-status command...
 }
 # Checks that the last run of test NAME wrote a line matching PATTERN to stdout or stderr.
 expect_line() { # name stdout|stderr pattern
+    selected "$1" || return 0
     if grep -qx -- "$3" "$out/$1.$(test "$2" = stdout && echo out || echo err)"; then
         passed=$((passed + 1))
     else
@@ -84,7 +133,7 @@ for engine in shadow aot; do
         test_name=$engine-$program
         # The broker checks import a sibling's descriptor through the worker's test-only ioctls.
         expect "$test_name" 0 run SMOKE_ENV=yes ELFRUN_TEST_HOOKS=1 "$worker" "$out/$program"
-        if ! grep -qx PASSED "$out/$test_name.out" || ! grep -qx 'smoke stderr' "$out/$test_name.err"; then
+        if selected "$test_name" && { ! grep -qx PASSED "$out/$test_name.out" || ! grep -qx 'smoke stderr' "$out/$test_name.err"; }; then
             printf '%s: FAILED (output)\n' "$test_name"
             failed="$failed $test_name-output"
         fi
@@ -113,6 +162,7 @@ rm -rf "$ELFRUN_CACHE_DIR"
 images=
 for round in translate load; do
     test_name=aot-cache-smoke_dynamic-$round
+    selected "$test_name" || continue
     expect "$test_name" 0 env ELFRUN_ENGINE=aot ELFRUN_SHADOW_TRACE=1 SMOKE_ENV=yes "$worker" "$out/smoke_dynamic"
     if [ "$round" = translate ]; then state='translated ahead of time'; else state='loaded from the cache'; fi
     # The smoke test's own child processes run it again, so each image may be reported more than once.
@@ -134,6 +184,7 @@ done
 # Checks that the last run of test NAME mapped the library at the image whose state is STATE, and
 # translated none of its blocks at run time.
 expect_library() { # name state
+    selected "$1" || return 0
     function=$(sed -n 's/^function \(0x[0-9a-f]*\)$/\1/p' "$out/$1.out")
     range=
     for line in $(sed -n "s/^elfrun-x86-shadow: image \(0x[0-9a-f]*-0x[0-9a-f]*\): [0-9]* blocks $2\$/\1/p" "$out/$1.err"); do
@@ -420,7 +471,9 @@ for run in first second; do
     done
 done
 # The program and the vDSO, for each baseline.
-if [ "$(ls "$out/cache-isa/x86-64-image" | wc -l)" -eq 4 ]; then
+if ! selected aot-cache-entries; then
+    :
+elif [ "$(ls "$out/cache-isa/x86-64-image" | wc -l)" -eq 4 ]; then
     passed=$((passed + 1))
 else
     printf 'aot-cache-entries: FAILED (expected two entries per baseline)\n'
@@ -459,6 +512,7 @@ wait_line() { # file pattern
 # Runs a guest until it prints READY, asks for a snapshot in $out/NAME.snap, and kills it once the
 # snapshot is whole, or once it said why it took none (NAME-run.err).
 snapshot_run() { # name ready command...
+    selected "$1" || return 0
     name=$1 ready=$2
     shift 2
     rm -f "$out/$name.snap" "$out/$name.ctl"
