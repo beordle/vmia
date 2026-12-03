@@ -75,6 +75,7 @@
 #include "../core/clock.h"
 #include "../core/epoll.h"
 #include "../core/errno_map.h"
+#include "../core/fasync.h"
 #include "../core/fs/overlayfs.h"
 #include "../core/futex.h"
 #include "../core/guest.h"
@@ -102,6 +103,7 @@
 #include <limits.h>
 #include <pthread.h>
 #include <linux/futex.h>
+#include <poll.h>
 #include <sched.h>
 #include <semaphore.h>
 #include <setjmp.h>
@@ -132,6 +134,14 @@ enum {
     ARCH_SET_FS = 0x1002,
     ARCH_GET_FS = 0x1003,
     EXIT_WORKER_FAILURE = 125,
+    // A signal with the kernel's own siginfo (a code above 0: signal-driven I/O's, core/fasync.h,
+    // and the process table's SI_KERNEL, send_kernel_signal) goes to another host process, or
+    // another thread, as SI_QUEUE, which the host lets a process queue, with KERNEL_CODE_NOTICE,
+    // the code and whether it is for one thread in si_errno. One encoding, read by guest_record.
+    KERNEL_CODE_NOTICE = 0x4b430000,
+    KERNEL_CODE_MASK = 0x1ff,
+    KERNEL_CODE_VALUE = 0xff,
+    KERNEL_CODE_THREAD = 0x100,
 };
 // The guest's window is [GUEST_BASE, MM_ARENA_END): core/mm.h's arena, where the guest's memory
 // goes unless it names an address, and below it room for fixed-address programs and MAP_FIXED.
@@ -371,9 +381,41 @@ static int terminal_signal(int signal) {
     return signal == SIGINT || signal == SIGQUIT || signal == SIGTSTP || signal == SIGWINCH;
 }
 
-// The process table's own signals (KernelProcessTableHost.signal) go as sigqueue's, which alone
-// reaches another process, marked by this si_errno; the receiver reads them as the kernel's.
-enum { KERNEL_SENT = SI_KERNEL };
+// The guest's siginfo of host signal `signal` with `info`, and whether it is for one thread.
+static LinuxSignalfdSiginfo guest_record(int signal, const siginfo_t *info, int *to_thread) {
+    // A SIGCHLD the process table sent (notify_parent) carries the table's own siginfo, with the
+    // guest's pid; its code travels in si_errno, since only a negative si_code can be queued.
+    int notice = signal == SIGCHLD && info->si_code == SI_QUEUE && info->si_errno >= CLD_EXITED &&
+                 info->si_errno <= CLD_CONTINUED;
+    // So does the kernel's own code of a signal another worker sent for signal-driven I/O
+    // (send_signal), past KERNEL_CODE_NOTICE.
+    int kernel_code = info->si_code == SI_QUEUE && (info->si_errno & ~KERNEL_CODE_MASK) == KERNEL_CODE_NOTICE;
+    // The host's siginfo is Linux's: its fields go over as they are, but for the sender's pid,
+    // which is the guest's (0 for a process outside the instance).
+    int sent = !notice && !kernel_code && names_sender(signal, info->si_code);
+    LinuxSignalfdSiginfo record = {
+        .ssi_signo = (uint32_t)signal,
+        .ssi_errno = notice || kernel_code ? 0 : info->si_errno,
+        .ssi_code = notice ? info->si_errno : kernel_code ? info->si_errno & KERNEL_CODE_VALUE : info->si_code,
+        .ssi_pid = sent ? (uint32_t)kernel_ptable_pid_of_host(processes(), info->si_pid) : (uint32_t)info->si_pid,
+        .ssi_uid = info->si_uid,
+        .ssi_status = info->si_status,
+        .ssi_utime = (uint64_t)info->si_utime,
+        .ssi_stime = (uint64_t)info->si_stime,
+        .ssi_ptr = (uint64_t)(uintptr_t)info->si_value.sival_ptr,
+        .ssi_int = info->si_value.sival_int,
+        .ssi_tid = (uint32_t)info->si_timerid,
+        .ssi_overrun = (uint32_t)info->si_overrun,
+    };
+    if (kernel_code) { // signal-driven I/O's siginfo (core/fasync.h)
+        record.ssi_fd = info->si_fd;
+        record.ssi_band = (uint32_t)info->si_band;
+        record.ssi_pid = 0;
+        record.ssi_uid = 0;
+    }
+    *to_thread = info->si_code == SI_TKILL || (kernel_code && (info->si_errno & KERNEL_CODE_THREAD));
+    return record;
+}
 
 // The host's handler for the signals the guest catches: posts them to the kernel, to the thread
 // it was sent to (tkill, tgkill) or the process. Also the handler of kicks, which share the
@@ -397,31 +439,9 @@ static void catch_signal(int signal, siginfo_t *info, void *context) {
         errno = saved_errno;
         return;
     }
-    // A SIGCHLD the process table sent (notify_parent) carries the table's own siginfo, with the
-    // guest's pid; its code travels in si_errno, since only a negative si_code can be queued. So
-    // does the code of the table's other signals (send_kernel_signal).
-    int notice = signal == SIGCHLD && info->si_code == SI_QUEUE && info->si_errno >= CLD_EXITED &&
-                 info->si_errno <= CLD_CONTINUED;
-    notice |= info->si_code == SI_QUEUE && info->si_errno == KERNEL_SENT && !info->si_pid;
-    // The host's siginfo is Linux's: its fields go over as they are, but for the sender's pid,
-    // which is the guest's (0 for a process outside the instance).
-    int sent = !notice && names_sender(signal, info->si_code);
-    LinuxSignalfdSiginfo record = {
-        .ssi_signo = (uint32_t)signal,
-        .ssi_errno = notice ? 0 : info->si_errno,
-        .ssi_code = notice ? info->si_errno : info->si_code,
-        .ssi_pid = sent ? (uint32_t)kernel_ptable_pid_of_host(processes(), info->si_pid) : (uint32_t)info->si_pid,
-        .ssi_uid = info->si_uid,
-        .ssi_status = info->si_status,
-        .ssi_utime = (uint64_t)info->si_utime,
-        .ssi_stime = (uint64_t)info->si_stime,
-        .ssi_ptr = (uint64_t)(uintptr_t)info->si_value.sival_ptr,
-        .ssi_int = info->si_value.sival_int,
-        .ssi_tid = (uint32_t)info->si_timerid,
-        .ssi_overrun = (uint32_t)info->si_overrun,
-    };
-    kernel_signal_post(&worker.process, task, info->si_code == SI_TKILL ? HOST_SIGNAL_THREAD : HOST_SIGNAL_PROCESS,
-                       &record);
+    int to_thread;
+    LinuxSignalfdSiginfo record = guest_record(signal, info, &to_thread);
+    kernel_signal_post(&worker.process, task, to_thread ? HOST_SIGNAL_THREAD : HOST_SIGNAL_PROCESS, &record);
     errno = saved_errno;
 }
 
@@ -530,6 +550,10 @@ static int64_t send_signal(KernelTask *sender, HostSignalTarget kind, int32_t ta
     if (names_sender(signal, info->ssi_code))
         queued.queue.pid = info->ssi_pid && !kernel_ptable_get(processes(), (int32_t)info->ssi_pid, &sender_record)
                                ? (int32_t)sender_record.host : 0;
+    if (info->ssi_code > 0 && info->ssi_code <= KERNEL_CODE_VALUE) {
+        queued.code = SI_QUEUE;
+        queued.error = KERNEL_CODE_NOTICE | info->ssi_code | (kind == HOST_SIGNAL_THREAD ? KERNEL_CODE_THREAD : 0);
+    }
     long result;
     if (info->ssi_code == LINUX_SI_USER) result = kill(target, signal);
     else if (info->ssi_code == LINUX_SI_TKILL) result = group ? syscall(SYS_tgkill, group, target, signal) :
@@ -541,7 +565,128 @@ static int64_t send_signal(KernelTask *sender, HostSignalTarget kind, int32_t ta
 
 static const HostProc host_proc = {
     .route_signal = route_signal, .default_action = default_action, .send_signal = send_signal};
-static const Host host_system = {.thread = &host_thread, .proc = &host_proc};
+
+// ---- Signal-driven I/O (core/fasync.h) ---------------------------------------------------------
+//
+// The host kernel watches the files: a file with an owner or O_ASYNC is owned in the host by the
+// worker's watch thread (F_SETOWN_EX, F_OWNER_TID), which gets ASYNC_SIGNAL with the host
+// descriptor and the band for each change while O_ASYNC is set (F_SETSIG), SIGIO when the host's
+// queue of them overflowed, and SIGURG for out-of-band data on a socket. It blocks them all and
+// takes them with sigwaitinfo, under the process's FD locks, and core sends the guest's signals.
+// sigwaitinfo also takes one of those numbers sent to the process (a guest's kill, or core's own
+// signal-driven I/O, which send_signal queues): the watch thread posts it to a guest thread that
+// does not block it. A fork child's thread starts as one of its files is watched; the files it
+// inherited stay the parent's to watch until then.
+
+enum { ASYNC_SIGNAL = 63 };
+
+static struct {
+    pthread_mutex_t lock;
+    pid_t tid; // the watch thread's host tid, 0 before it starts
+    sem_t started;
+} async_watch = {.lock = PTHREAD_MUTEX_INITIALIZER};
+
+// The watch thread's task: not one of the process's threads, but it holds the FD locks as one.
+static KernelTask async_task = {.process = &worker.process};
+
+// The host descriptor of a host file or a socket; -1 for anything else.
+static int async_host_fd(const GuestFdResource *resource) {
+    int fd = host_file_fd(resource);
+    if (fd < 0 && guest_socket_resource(*resource)) fd = (int)guest_socket_handle(*resource);
+    return fd;
+}
+
+static int same_host_fd(const GuestFdResource *resource, void *context) {
+    return async_host_fd(resource) == *(const int *)context;
+}
+
+// A socket with out-of-band data waiting (POLLPRI): what SIGURG was for.
+static int has_urgent_data(const GuestFdResource *resource, void *context) {
+    (void)context;
+    struct pollfd urgent = {.fd = async_host_fd(resource), .events = POLLPRI};
+    return guest_socket_resource(*resource) && urgent.fd >= 0 && poll(&urgent, 1, 0) == 1 && (urgent.revents & POLLPRI);
+}
+
+static void *async_main(void *argument) {
+    (void)argument;
+    sigset_t wanted;
+    sigemptyset(&wanted);
+    sigaddset(&wanted, ASYNC_SIGNAL);
+    sigaddset(&wanted, SIGIO);
+    sigaddset(&wanted, SIGURG);
+    kernel_current = &async_task;
+    async_watch.tid = gettid();
+    sem_post(&async_watch.started);
+    for (;;) {
+        siginfo_t info;
+        int signal = sigwaitinfo(&wanted, &info);
+        if (signal < 0) continue;
+        // One sent to the process, which a thread in sigwaitinfo takes as well as one sent to it:
+        // the guest's, posted to a thread that does not block it, as the host would have given it.
+        if (info.si_code <= 0) {
+            int to_thread;
+            LinuxSignalfdSiginfo record = guest_record(signal, &info, &to_thread);
+            kernel_lock_acquire(&async_task, KSYS_LOCK_SIGNAL);
+            KernelTask *receiver = worker.process.tasks;
+            for (KernelTask *task = worker.process.tasks; task; task = task->next_task)
+                if (!(task->signal_mask & (UINT64_C(1) << (signal - 1)))) {
+                    receiver = task;
+                    break;
+                }
+            kernel_signal_post(&worker.process, receiver, HOST_SIGNAL_PROCESS, &record);
+            kernel_lock_release(&async_task);
+            continue;
+        }
+        kernel_lock_acquire(&async_task, KSYS_LOCK_FD);
+        if (signal == ASYNC_SIGNAL) {
+            int fd = info.si_fd;
+            kernel_fasync_ready(&async_task, &worker.files, same_host_fd, &fd, info.si_code, info.si_band);
+        } else if (signal == SIGURG) {
+            kernel_fasync_urgent(&async_task, &worker.files, has_urgent_data, NULL);
+        } else {
+            kernel_fasync_overflow(&async_task, &worker.files);
+        }
+        kernel_lock_release(&async_task);
+    }
+    return NULL;
+}
+
+// The watch thread's tid, which it starts with every signal blocked; 0 when it cannot.
+static pid_t async_thread(void) {
+    pthread_mutex_lock(&async_watch.lock);
+    if (!async_watch.tid) {
+        sigset_t all, previous;
+        sigfillset(&all);
+        pthread_sigmask(SIG_SETMASK, &all, &previous);
+        pthread_t thread;
+        pthread_attr_t attributes;
+        pthread_attr_init(&attributes);
+        pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
+        sem_init(&async_watch.started, 0, 0);
+        if (!pthread_create(&thread, &attributes, async_main, NULL))
+            while (sem_wait(&async_watch.started) && errno == EINTR) {}
+        pthread_attr_destroy(&attributes);
+        pthread_sigmask(SIG_SETMASK, &previous, NULL);
+    }
+    pid_t tid = async_watch.tid;
+    pthread_mutex_unlock(&async_watch.lock);
+    return tid;
+}
+
+// HostAsync.watch: the watch thread owns the host file, and gets its changes while `async`.
+static int watch_async(const GuestFdResource *resource, int async) {
+    int fd = async_host_fd(resource);
+    if (fd < 0) return -LINUX_ENOTSUP;
+    pid_t tid = async_thread();
+    if (!tid) return -LINUX_EAGAIN;
+    struct f_owner_ex owner = {.type = F_OWNER_TID, .pid = tid};
+    int flags = fcntl(fd, F_GETFL);
+    if (flags < 0 || fcntl(fd, F_SETOWN_EX, &owner) || fcntl(fd, F_SETSIG, ASYNC_SIGNAL)) return -errno;
+    return fcntl(fd, F_SETFL, async ? flags | O_ASYNC : flags & ~O_ASYNC) ? -errno : 0;
+}
+
+static const HostAsync host_async = {.watch = watch_async};
+static const Host host_system = {.thread = &host_thread, .proc = &host_proc, .async = &host_async};
 
 // The guest starts with the host's ignored signals ignored, as a program execve starts does, and
 // the host with the guest's dispositions.
@@ -707,7 +852,7 @@ static void send_kernel_signal(void *context, int64_t host, int signal) {
     memset(&info, 0, sizeof(info));
     info.si_signo = signal;
     info.si_code = SI_QUEUE;
-    info.si_errno = KERNEL_SENT;
+    info.si_errno = KERNEL_CODE_NOTICE | SI_KERNEL; // read back as SI_KERNEL (guest_record)
     syscall(SYS_rt_sigqueueinfo, (pid_t)host, signal, &info);
 }
 
@@ -876,6 +1021,8 @@ static void become_child_process(KernelTask *task, int32_t pid) {
     worker.live_threads = 1;
     kernel_task_alone(task);
     linux_broker_watch(); // threads do not survive fork
+    async_watch.tid = 0;
+    pthread_mutex_init(&async_watch.lock, NULL);
     kernel_vfork_forget(&worker.process, free);
     kernel_process_forked(task, pid, getpid(), gettid());
     kernel_files_after_fork(&worker.kernel_files, 1);

@@ -7,7 +7,7 @@
 // ---- siginfo_t ----
 
 // Which member of siginfo_t's union a signal's info is in, by its number and code.
-typedef enum { SIGINFO_KILL, SIGINFO_CHILD, SIGINFO_FAULT, SIGINFO_TIMER, SIGINFO_QUEUE } SiginfoLayout;
+typedef enum { SIGINFO_KILL, SIGINFO_CHILD, SIGINFO_FAULT, SIGINFO_TIMER, SIGINFO_QUEUE, SIGINFO_POLL } SiginfoLayout;
 
 static SiginfoLayout layout_of(int signo, int32_t code) {
     enum { SIGILL_ = 4, SIGTRAP_ = 5, SIGBUS_ = 7, SIGFPE_ = 8, SIGSEGV_ = 11, SIGCHLD_ = 17 };
@@ -16,6 +16,8 @@ static SiginfoLayout layout_of(int signo, int32_t code) {
     if (by_kernel && signo == SIGCHLD_) return SIGINFO_CHILD;
     if (by_kernel && (signo == SIGSEGV_ || signo == SIGBUS_ || signo == SIGILL_ || signo == SIGFPE_ || signo == SIGTRAP_))
         return SIGINFO_FAULT;
+    // Any other signal the kernel sends with a POLL_* code is signal-driven I/O's (F_SETSIG).
+    if (by_kernel && code <= LINUX_POLL_HUP) return SIGINFO_POLL;
     if (code == SI_TIMER_) return SIGINFO_TIMER;
     if (code == SI_QUEUE_ || code == SI_MESGQ_) return SIGINFO_QUEUE;
     return SIGINFO_KILL;
@@ -44,6 +46,10 @@ void kernel_siginfo_encode(const LinuxSignalfdSiginfo *in, LinuxSigInfo *out) {
         out->queue.pid = (int32_t)in->ssi_pid;
         out->queue.uid = in->ssi_uid;
         out->queue.value = in->ssi_ptr;
+        break;
+    case SIGINFO_POLL:
+        out->poll.band = (int64_t)in->ssi_band;
+        out->poll.fd = in->ssi_fd;
         break;
     case SIGINFO_KILL:
         out->kill.pid = (int32_t)in->ssi_pid;
@@ -77,6 +83,10 @@ void kernel_siginfo_decode(const LinuxSigInfo *in, LinuxSignalfdSiginfo *out) {
         out->ssi_uid = in->queue.uid;
         out->ssi_ptr = in->queue.value;
         out->ssi_int = (int32_t)in->queue.value;
+        break;
+    case SIGINFO_POLL:
+        out->ssi_band = (uint32_t)in->poll.band;
+        out->ssi_fd = in->poll.fd;
         break;
     case SIGINFO_KILL:
         out->ssi_pid = (uint32_t)in->kill.pid;
