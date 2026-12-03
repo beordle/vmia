@@ -9,6 +9,7 @@
 # D  Windows ARM64 worker links (zig)
 # F  Windows x64 static-profile worker (windows/build.py) links (zig)
 # G  macOS worker and launcher link (zig; unsigned, catches missing symbols)
+# H  macOS worker compiles with every build-time profile option of the native engine (zig)
 # E  core/ unit tests build and pass (host C compiler)
 #
 # Environment:
@@ -21,7 +22,7 @@
 set -eu
 
 runtime=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-only=ABCDEFG
+only=ABCDEFGH
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --only) only=$(printf '%s' "$2" | tr -d ', '); shift 2 ;;
@@ -134,6 +135,52 @@ if want G && need_zig G; then
         fi
     done
     if [ -z "$g_failed" ]; then pass G; else fail G "macOS link:$g_failed"; fi
+fi
+
+if want H && need_zig H; then
+    # build.sh generates these headers from a real Alpine rootfs (macos/rewrite_x18.py). For a
+    # compile check, one placeholder entry per profile is enough; the layout constants match the
+    # generator's.
+    mkdir -p "$out/H"
+    {
+        echo 'enum { x18_stub_offset = 0x180000, x18_cell_offset = 0x7fc000, guest_stack_region = 0x200000 };'
+        echo 'enum { alpine_image_slot = 0x400000 };'
+        for name in busybox musl pthread_tls; do
+            echo "static const struct x18_site ${name}_sites[1];"
+            echo "static const uint32_t ${name}_stubs[1];"
+            echo "static const unsigned char ${name}_sha256[32];"
+        done
+        echo 'static const X18Profile musl_fixtures[] = { X18_PROFILE(pthread_tls) };'
+    } >"$out/H/alpine_profile.h"
+    placeholder_application() { # header libraries app...
+        header=$1 libraries=$2; shift 2
+        {
+            echo "static const LibraryProfile ${libraries}_libraries[1];"
+            for app in "$@"; do
+                echo "static const struct x18_site ${app}_sites[1];"
+                echo "static const uint32_t ${app}_stubs[1];"
+                echo "static const unsigned char ${app}_sha256[32];"
+                echo "static const ApplicationProfile ${app}_profile = { X18_PROFILE(${app}), 0, 0, 0, 0,"
+                echo "    ${libraries}_libraries, 1 };"
+            done
+        } >"$out/H/$header"
+    }
+    placeholder_application node_profile.h node node
+    placeholder_application python_profile.h python python
+    placeholder_application cli_profile.h cli rg tmux vim
+    placeholder_application install_tools_profile.h install_tools bash curl zstd
+    if [ -n "${MACOS_SDK:-}" ]; then sdk="-isysroot $MACOS_SDK"; else sdk="-isystem $runtime/tools/macos-sdk-stubs"; fi
+    # shellcheck disable=SC2046,SC2086
+    if "$zig" cc -target aarch64-macos -std=c11 -O2 -Wall -Wextra -Werror -I "$runtime" -I "$out/H" \
+            $(runtime_cflags "$runtime" host-darwin) $sdk \
+            -DELF_RUNTIME_ALPINE -DELF_RUNTIME_MUSL_FIXTURES -DELF_RUNTIME_NODE -DELF_RUNTIME_PYTHON \
+            -DELF_RUNTIME_CLI_TOOLS -DELF_RUNTIME_INSTALL_TOOLS -DELF_RUNTIME_INSTALL_ZSTD \
+            -c "$runtime/macos/worker.c" -o "$out/H/worker.o" >"$out/H.log" 2>&1; then
+        pass H
+    else
+        sed 's/^/    /' "$out/H.log" | head -n 30
+        fail H "macOS worker with build-time profiles"
+    fi
 fi
 
 if want C && need_zig C; then
