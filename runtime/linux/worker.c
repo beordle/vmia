@@ -233,7 +233,7 @@ static int64_t map(const uint64_t args[6]) {
     if (!(args[3] & MAP_ANONYMOUS)) {
         const GuestFdResource *file = guest_fd_get(&worker.files, (int)(uint32_t)args[4]);
         if (!file) return -LINUX_EBADF;
-        if ((fd = host_file_fd(file)) < 0) return -LINUX_ENODEV;
+        if ((fd = host_file_fd(guest_resource_host_file(file))) < 0) return -LINUX_ENODEV;
     }
     return linux_memory_map(&worker.space, args, fd);
 }
@@ -629,6 +629,14 @@ static const KernelProcessTableHost table_host = {
     .yield = yield_host, .alive = host_alive, .wait = wait_children, .collect = reap_host_children,
     .notify = notify_parent};
 
+// Instance.open_handle: a descriptor is a host file as it is; its own status flags say how it
+// reads and writes, so `kflags` adds nothing.
+static int open_handle(Instance *instance, int64_t handle, uint64_t kflags, GuestFdResource *out) {
+    (void)instance;
+    (void)kflags;
+    return host_file_open((int)handle, NULL, &kernel_block_hooks, out);
+}
+
 // The instance: its process table and loopback network, in memory that the broker and every
 // worker share, which the broker formats before it forks this process, its first.
 static void open_instance(void) {
@@ -638,6 +646,7 @@ static void open_instance(void) {
     linux_broker_start(shared, &table_host);
     if (kernel_local_instance_init(&worker.instance, shared, 0, &table_host, NULL)) fail("cannot open the process table");
     worker.instance.instance.import_handle = linux_broker_import;
+    worker.instance.instance.open_handle = open_handle;
     worker.process.instance = &worker.instance.instance;
 }
 
@@ -894,7 +903,7 @@ static int64_t test_handle(const uint64_t args[6]) {
     int64_t fd;
     int error = instance->import_handle(instance, (int32_t)args[2], (int64_t)args[3], &fd);
     GuestFdResource file;
-    if (!error) error = host_file_open((int)fd, NULL, &kernel_block_hooks, &file);
+    if (!error) error = instance->open_handle(instance, fd, KOPEN_RDWR, &file);
     return error ? error : guest_fd_add(&worker.files, file, GUEST_FD_CLOEXEC);
 }
 

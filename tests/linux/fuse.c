@@ -5,7 +5,9 @@
 //   fuse all [PARENT]
 //              mounts in a new directory of PARENT (/tmp by default); reads, writes, lists,
 //              renames and stats through the daemon; checks the device's own rules (read buffer,
-//              CLONE, BACKING_OPEN); kills the daemon and sees ENOTCONN, also in a client that
+//              CLONE, BACKING_OPEN); where the instance offers FUSE_PASSTHROUGH, reads, writes and
+//              maps a file backed by a host file in PARENT without a READ or WRITE reaching the
+//              daemon; kills the daemon and sees ENOTCONN, also in a client that
 //              was waiting on it; unmounts; then mounts again and unmounts while the daemon runs,
 //              which ends it with ENODEV.
 //   fuse orphan DIRECTORY
@@ -27,6 +29,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
@@ -67,13 +70,22 @@ static int device = -1;
 static int events = -1;
 static unsigned getxattr_requests, lookups, forgets, slow_reads;
 static int passthrough_offered;
+// The READ and WRITE requests the daemon got, which the size of node `requests` tells (never
+// cached); node `through` opens with FOPEN_PASSTHROUGH on `backing_id`, the host file at
+// `backing_path`, once check_attached registered it.
+static unsigned data_requests;
+static uint64_t requests_node, through_node;
+static int backing_id;
+static char backing_path[96];
 
 static void attr_of(uint64_t id, struct fuse_attr *attr) {
     memset(attr, 0, sizeof(*attr));
     attr->ino = id;
     attr->mode = nodes[id].mode;
     attr->nlink = S_ISDIR(nodes[id].mode) ? 2 : 1;
-    attr->size = S_ISLNK(nodes[id].mode) ? strlen(nodes[id].target) : nodes[id].size;
+    attr->size = S_ISLNK(nodes[id].mode) ? strlen(nodes[id].target)
+                 : id == requests_node      ? data_requests
+                                            : nodes[id].size;
     attr->blocks = (attr->size + 511) / 512;
     attr->blksize = 4096;
     attr->uid = getuid();
@@ -108,13 +120,13 @@ static void reply(uint64_t unique, int error, const void *body, size_t length) {
 }
 
 static void reply_entry(uint64_t unique, uint64_t id) {
-    struct fuse_entry_out out = {.nodeid = id, .generation = 1, .entry_valid = 1, .attr_valid = 1};
+    struct fuse_entry_out out = {.nodeid = id, .generation = 1, .entry_valid = 1, .attr_valid = id != requests_node};
     attr_of(id, &out.attr);
     reply(unique, 0, &out, sizeof(out));
 }
 
 static void reply_attr(uint64_t unique, uint64_t id) {
-    struct fuse_attr_out out = {.attr_valid = 1};
+    struct fuse_attr_out out = {.attr_valid = id != requests_node};
     attr_of(id, &out.attr);
     reply(unique, 0, &out, sizeof(out));
 }
@@ -168,10 +180,16 @@ static void serve(const struct fuse_in_header *in, const void *body) {
     case FUSE_OPEN:
     case FUSE_OPENDIR: {
         struct fuse_open_out out = {.fh = id + 1000};
+        if (id == through_node) {
+            if (!backing_id) return reply(in->unique, -EIO, NULL, 0);
+            out.open_flags = FOPEN_PASSTHROUGH;
+            out.backing_id = backing_id;
+        }
         return reply(in->unique, 0, &out, sizeof(out));
     }
     case FUSE_READ: {
         const struct fuse_read_in *read = body;
+        ++data_requests;
         if (!strcmp(nodes[id].name, "slow")) {
             // Never answered: the test kills the daemon while a client waits for this.
             ++slow_reads;
@@ -187,6 +205,7 @@ static void serve(const struct fuse_in_header *in, const void *body) {
     }
     case FUSE_WRITE: {
         const struct fuse_write_in *write = body;
+        ++data_requests;
         if (write->offset + write->size > DATA_MAX) return reply(in->unique, -EFBIG, NULL, 0);
         if (write->size > MAX_WRITE) printf("daemon write larger than max_write: %u\n", write->size);
         size_t end = write->offset + write->size;
@@ -348,6 +367,14 @@ static void check_attached(int fd) {
         printf("daemon passthrough skipped: not offered\n");
     }
     close(backing);
+    if (!passthrough_offered) return;
+    // The backing file of node `through`, a host file next to the mount point; the daemon keeps
+    // its descriptor, which the clients' opens import.
+    backing = open(backing_path, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    CHECK(backing >= 0 && write(backing, "backing data", 12) == 12);
+    map.fd = backing;
+    backing_id = ioctl(fd, FUSE_DEV_IOC_BACKING_OPEN, &map);
+    CHECK(backing_id > 0);
 }
 
 // Mounts at `point` and serves until the device says the mount is gone (ENODEV) or the daemon is
@@ -359,6 +386,8 @@ static void daemon_main(const char *point, int to_client) {
     uint64_t slow = make(1, "slow", S_IFREG | 0644);
     nodes[slow].size = 10;
     nodes[slow].data = calloc(1, 10);
+    requests_node = make(1, "requests", S_IFREG | 0444);
+    through_node = make(1, "through", S_IFREG | 0644);
     device = open("/dev/fuse", O_RDWR | O_CLOEXEC);
     CHECK(device >= 0);
     check_device(device);
@@ -532,6 +561,65 @@ static void check_files(void) {
     printf("client files checked\n");
 }
 
+// The daemon's READ and WRITE requests so far.
+static unsigned daemon_requests(void) {
+    struct stat status;
+    CHECK(stat(at("requests"), &status) == 0);
+    return (unsigned)status.st_size;
+}
+
+// FOPEN_PASSTHROUGH: reads, writes and a mapping of `through` go to its backing host file, in
+// this process and in another, and no READ or WRITE reaches the daemon.
+static void check_passthrough(void) {
+    struct stat status;
+    if (stat(backing_path, &status) != 0) { // the daemon made it once passthrough was agreed
+        printf("client passthrough skipped: not offered\n");
+        return;
+    }
+    // The counter counts: a read of a file the daemon serves is one request.
+    unsigned before = daemon_requests();
+    char text[64] = {0};
+    int fd = open(at("hello"), O_RDONLY);
+    CHECK(fd >= 0 && read(fd, text, sizeof(text)) >= 0);
+    close(fd);
+    unsigned counted = daemon_requests();
+    CHECK(counted > before);
+
+    fd = open(at("through"), O_RDWR);
+    CHECK(fd >= 0);
+    memset(text, 0, sizeof(text));
+    CHECK(read(fd, text, 7) == 7 && !memcmp(text, "backing", 7));
+    CHECK(write(fd, "-", 1) == 1); // at the open file's offset: 7
+    CHECK(pwrite(fd, "PASS", 4, 0) == 4);
+    CHECK(lseek(fd, 0, SEEK_END) == 12 && write(fd, "!", 1) == 1);
+    CHECK(fstat(fd, &status) == 0 && status.st_size == 13);
+    CHECK(pread(fd, text, sizeof(text), 0) == 13 && !memcmp(text, "PASSing-data!", 13));
+    // Private: the Windows worker maps a file only as a private copy (runtime/refactor/04-kernel.md).
+    void *map = mmap(NULL, 13, PROT_READ, MAP_PRIVATE, fd, 0);
+    CHECK(map != MAP_FAILED && !memcmp(map, "PASSing-data!", 13));
+    if (map != MAP_FAILED) munmap(map, 13);
+    // Another process imports a copy of its own.
+    pid_t other = fork();
+    if (!other) {
+        int mine = open(at("through"), O_RDWR);
+        char read_back[16] = {0};
+        _exit(mine >= 0 && pread(mine, read_back, 4, 0) == 4 && !memcmp(read_back, "PASS", 4) &&
+                      pwrite(mine, "pass", 4, 0) == 4 && close(mine) == 0
+                  ? 0
+                  : 1);
+    }
+    int child_status;
+    CHECK(waitpid(other, &child_status, 0) == other && WIFEXITED(child_status) && !WEXITSTATUS(child_status));
+    CHECK(close(fd) == 0);
+    CHECK(daemon_requests() == counted);
+    // What the clients wrote is in the host file.
+    int host = open(backing_path, O_RDONLY);
+    memset(text, 0, sizeof(text));
+    CHECK(host >= 0 && read(host, text, sizeof(text)) == 13 && !memcmp(text, "passing-data!", 13));
+    close(host);
+    printf("client passthrough checked\n");
+}
+
 // The daemon dies while a client waits on it: that client, and every later request, see ENOTCONN.
 static void check_daemon_death(pid_t daemon) {
     // Only the waiter holds the write end of `gone`: it reads end of file once the waiter ended.
@@ -597,6 +685,7 @@ static void check_umount(void) {
 static int orphan(const char *directory) {
     if (strlen(directory) >= sizeof(point)) return 2; // mount points are held to 63 bytes
     snprintf(point, sizeof(point), "%s", directory);
+    snprintf(backing_path, sizeof(backing_path), "%s.backing", point);
     pid_t daemon = start_daemon();
     CHECK(kill(daemon, SIGKILL) == 0);
     int status;
@@ -604,6 +693,7 @@ static int orphan(const char *directory) {
     printf("orphan mounted\n");
     for (int second = 0; second < 20; ++second) sleep(1);
     CHECK(umount2(point, 0) == 0);
+    unlink(backing_path);
     return failures ? 1 : 0;
 }
 
@@ -618,11 +708,14 @@ int main(int argc, char **argv) {
     // Windows worker's /tmp is a tmpfs of each process).
     snprintf(point, sizeof(point), "%s/fuse-test-XXXXXX", argc == 3 ? argv[2] : "/tmp");
     CHECK(mkdtemp(point) != NULL);
+    snprintf(backing_path, sizeof(backing_path), "%s.backing", point);
     pid_t daemon = start_daemon();
     check_files();
+    check_passthrough();
     check_daemon_death(daemon);
     check_umount();
     rmdir(point);
+    unlink(backing_path);
     printf("%s\n", failures ? "FAILED" : "PASSED");
     return failures ? 1 : 0;
 }

@@ -460,6 +460,7 @@ for engine in shadow aot; do
     expect_line "$engine-fuse" stdout 'client daemon death checked'
     expect_line "$engine-fuse" stdout 'client umount checked'
     expect_line "$engine-fuse" stdout 'daemon passthrough checked'
+    expect_line "$engine-fuse" stdout 'client passthrough checked'
     expect_line "$engine-fuse" stdout 'daemon destroy'
     expect_line "$engine-fuse" stdout 'daemon read ends: ENODEV'
     expect_line "$engine-fuse" stdout 'daemon getxattr requests 1'
