@@ -43,8 +43,10 @@
 // whatever the host numbers it. The table knows each one's host pid and tid; core/ routes kill and
 // tgkill through it, and the senders' host pids in signals the host delivers are translated back
 // (catch_signal). Each worker reaps its own host children (the reaper thread, reap_host_children),
-// so one that a host signal ends leaves a zombie in the table, not a ghost; the first worker is the
-// host's child subreaper, so host orphans come to it as guest orphans come to pid 1.
+// so one that a host signal ends leaves a zombie in the table, not a ghost. Before the first guest
+// process starts, elfrun-linux forks the instance's broker (linux/broker.h), which stays what the
+// caller started: it is the host's child subreaper, so host orphans come to it and it reports
+// them, and it opens one member's descriptors in another (Instance.import_handle).
 //
 // Signals go through the host: it ignores the ones the guest ignores (route_signal), and its
 // handler posts the others to the kernel (core/sys_signal.h), which carries out default actions
@@ -60,6 +62,7 @@
 // them exiting and kicks them, and each ends when it reaches the kernel (kernel_exec_end_threads):
 // at a system call (exit_thread) or a safe point (end_thread).
 
+#include "broker.h"
 #include "engine.h"
 #include "memory.h"
 #include "program.h"
@@ -105,7 +108,6 @@
 #include <string.h>
 #include <sys/auxv.h>
 #include <sys/mman.h>
-#include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/random.h>
 #include <sys/syscall.h>
@@ -169,6 +171,7 @@ static struct {
     char cpu_features[1024];
     WorkerThread main_thread;
     unsigned live_threads; // the process ends when the last one does
+    int test_hooks;        // ELFRUN_TEST_HOOKS=1: the test-only operation (GUEST_TEST_HANDLE) answers
 } worker;
 
 static GuestMemory *memory(void) { return &worker.space.memory; }
@@ -329,14 +332,18 @@ static void catch_signal(int signal, siginfo_t *info, void *context) {
         return;
     }
     KernelTask *task = thread ? &worker_thread(thread)->task : NULL;
+    // A SIGCHLD the process table sent (notify_parent) carries the table's own siginfo, with the
+    // guest's pid; its code travels in si_errno, since only a negative si_code can be queued.
+    int notice = signal == SIGCHLD && info->si_code == SI_QUEUE && info->si_errno >= CLD_EXITED &&
+                 info->si_errno <= CLD_CONTINUED;
     // The host's siginfo is Linux's: its fields go over as they are, but for the sender's pid,
     // which is the guest's (0 for a process outside the instance).
-    int sent = info->si_code == SI_USER || info->si_code == SI_TKILL || info->si_code == SI_QUEUE ||
-               (signal == SIGCHLD && info->si_code > 0);
+    int sent = !notice && (info->si_code == SI_USER || info->si_code == SI_TKILL || info->si_code == SI_QUEUE ||
+                           (signal == SIGCHLD && info->si_code > 0));
     LinuxSignalfdSiginfo record = {
         .ssi_signo = (uint32_t)signal,
-        .ssi_errno = info->si_errno,
-        .ssi_code = info->si_code,
+        .ssi_errno = notice ? 0 : info->si_errno,
+        .ssi_code = notice ? info->si_errno : info->si_code,
         .ssi_pid = sent ? (uint32_t)kernel_ptable_pid_of_host(processes(), info->si_pid) : (uint32_t)info->si_pid,
         .ssi_uid = info->si_uid,
         .ssi_status = info->si_status,
@@ -489,15 +496,37 @@ static void yield_host(void) { sched_yield(); }
 // signal ends it as any blocking call (blocking_syscall).
 static int wait_children(void *context, KernelTask *task, _Atomic uint32_t *events, uint32_t seen) {
     (void)context;
+    if (!task) { // a sleep signals do not end: a kick or a host signal only returns early
+        kernel_block_begin(kernel_current);
+        syscall(SYS_futex, (uint32_t *)events, FUTEX_WAIT, seen, NULL, NULL, 0);
+        kernel_block_end(kernel_current);
+        return 0;
+    }
     const uint64_t args[6] = {(uintptr_t)events, FUTEX_WAIT, seen};
     return blocking_syscall(task, SYS_futex, args) == -LINUX_EINTR ? -LINUX_EINTR : 0;
 }
 
-// The host sends the parent its SIGCHLD itself (its host parent is its guest parent, since the
-// first worker is the host's subreaper): what is left is to wake its waits.
+// Wakes the parent's waits, and sends it the notice's SIGCHLD unless the host has: the host sends
+// it to a process's host parent, which is the one reporting the change when it is the guest
+// parent too. Otherwise (an orphan the broker reaped, whose guest parent is pid 1 or a subreaper)
+// the table's siginfo goes as it is, but for its code, which travels in si_errno: the host queues
+// a signal for another process only with a negative si_code (catch_signal undoes it). Called by
+// the workers and the broker alike.
 static void notify_parent(void *context, const KernelPidNotice *notice) {
     (void)context;
     syscall(SYS_futex, (uint32_t *)notice->events, FUTEX_WAKE, INT_MAX, NULL, NULL, 0);
+    if (!notice->signal || notice->host == getpid() || notice->host <= 0) return;
+    siginfo_t info;
+    memset(&info, 0, sizeof(info));
+    info.si_signo = notice->signal;
+    info.si_code = SI_QUEUE;
+    info.si_errno = notice->info.ssi_code;
+    info.si_pid = (pid_t)notice->info.ssi_pid;
+    info.si_uid = notice->info.ssi_uid;
+    info.si_status = notice->info.ssi_status;
+    info.si_utime = (clock_t)notice->info.ssi_utime;
+    info.si_stime = (clock_t)notice->info.ssi_stime;
+    syscall(SYS_rt_sigqueueinfo, (pid_t)notice->host, notice->signal, &info);
 }
 
 // This worker's host children, reaped as they end, stop or continue: what the table learns from
@@ -525,7 +554,8 @@ static void reap_host_children(void *context) {
             kernel_ptable_stopped(processes(), kernel_ptable_pid_of_host(processes(), pid),
                                   WIFSTOPPED(status) ? WSTOPSIG(status) : 0);
         else
-            kernel_ptable_host_exited(processes(), pid, status, time_ns(usage.ru_utime), time_ns(usage.ru_stime));
+            kernel_instance_process_gone(&worker.instance.instance, pid, status, time_ns(usage.ru_utime),
+                                         time_ns(usage.ru_stime));
     }
     pthread_mutex_unlock(&reaper.lock);
 }
@@ -551,11 +581,12 @@ static void *reaper_main(void *argument) {
 }
 
 // fork in the host, with the worker's own output flushed first so that it is not written twice.
-// Both sides tell the open files (kernel_files_after_fork).
+// The parent tells the open files (kernel_files_after_fork); the child does once it knows its
+// guest pid (become_child_process).
 static pid_t fork_host(void) {
     fflush(NULL);
     pid_t pid = fork();
-    if (pid >= 0) kernel_files_after_fork(&worker.kernel_files, pid == 0);
+    if (pid > 0) kernel_files_after_fork(&worker.kernel_files, 0);
     return pid;
 }
 
@@ -600,16 +631,16 @@ static const KernelProcessTableHost table_host = {
     .yield = yield_host, .alive = host_alive, .wait = wait_children, .collect = reap_host_children,
     .notify = notify_parent};
 
-// The instance's process table and loopback network, in memory that the workers this one forks
-// share with it.
-static void open_process_table(void) {
+// The instance: its process table and loopback network, in memory that the broker and every
+// worker share, which the broker formats before it forks this process, its first.
+static void open_instance(void) {
     KernelInstanceShared *shared =
         mmap(NULL, sizeof(*shared), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
-    if (shared == MAP_FAILED || kernel_local_instance_init(&worker.instance, shared, 1, &table_host, NULL))
-        fail("cannot make the process table");
+    if (shared == MAP_FAILED) fail("cannot make the process table");
+    linux_broker_start(shared, &table_host);
+    if (kernel_local_instance_init(&worker.instance, shared, 0, &table_host, NULL)) fail("cannot open the process table");
+    worker.instance.instance.import_handle = linux_broker_import;
     worker.process.instance = &worker.instance.instance;
-    // Host orphans come to the first worker, as guest orphans come to pid 1.
-    prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
 }
 
 // ---- Threads and processes ----------------------------------------------------------------------
@@ -750,9 +781,11 @@ static void become_child_process(KernelTask *task, int32_t pid) {
     task_thread(task)->guest.tid = (uint32_t)gettid();
     worker.live_threads = 1;
     kernel_task_alone(task);
+    linux_broker_watch(); // threads do not survive fork
     kernel_vfork_forget(&worker.process, free);
     kernel_signal_on_fork(task);
     kernel_process_forked(task, pid, getpid(), gettid());
+    kernel_files_after_fork(&worker.kernel_files, 1);
 }
 
 // A new process (GUEST_FORK, with KernelCloneArgs and the guest pid): with CLONE_VM, a vfork child
@@ -850,6 +883,23 @@ static void publish_ports(const char *list) {
     }
 }
 
+// The test-only operation (core/guest.h): a descriptor's host file descriptor, or one imported from
+// another process of the instance through its broker.
+static int64_t test_handle(const uint64_t args[6]) {
+    if (!worker.test_hooks) return -LINUX_ENOSYS;
+    if (args[0] == GUEST_TEST_HOST_HANDLE) {
+        const GuestFdResource *file = guest_fd_get(&worker.files, (int)args[1]);
+        int fd = file ? host_file_fd(file) : -1;
+        return fd >= 0 ? fd : -LINUX_EBADF;
+    }
+    Instance *instance = worker.process.instance;
+    int64_t fd;
+    int error = instance->import_handle(instance, (int32_t)args[2], (int64_t)args[3], &fd);
+    GuestFdResource file;
+    if (!error) error = host_file_open((int)fd, NULL, &kernel_block_hooks, &file);
+    return error ? error : guest_fd_add(&worker.files, file, GUEST_FD_CLOEXEC);
+}
+
 static int64_t operation(KernelTask *task, GuestOperation op, const uint64_t args[6]) {
     LinuxGuestThread *thread = &task_thread(task)->guest;
     switch (op) {
@@ -878,6 +928,7 @@ static int64_t operation(KernelTask *task, GuestOperation op, const uint64_t arg
     case GUEST_FUTEX: return futex(task, args);
     case GUEST_GETRANDOM: return blocking_syscall(task, SYS_getrandom, args);
     case GUEST_YIELD: return host_result(sched_yield());
+    case GUEST_TEST_HANDLE: return test_handle(args);
     default:
         if (op >= GUEST_SOCKET && op <= GUEST_RECVMSG) return guest_socket_operation(&sockets, op, args);
         return -LINUX_ENOSYS;
@@ -1100,7 +1151,7 @@ static void show_cpu(void) {
 // with.
 
 // The instruction set the engines hold the guest to (X86InsnPolicy.isa), which a snapshot records.
-static X86IsaPolicy guest_isa;
+static GuestIsaPolicy guest_isa;
 
 static int write_all(void *context, const void *data, size_t size) {
     int fd = *(const int *)context;
@@ -1149,7 +1200,7 @@ static int save_snapshot(const char *path, char *message, size_t capacity) {
     KernelSnapshotSave save = {
         .process = &worker.process, .files = &worker.kernel_files, .memory = &space,
         .brk_start = worker.space.brk_start, .brk = worker.space.brk, .cpu = &worker.cpu,
-        .isa_enforced = guest_isa.enforced, .same_cpu_only = same_cpu && !strcmp(same_cpu, "1"),
+        .isa = &guest_isa, .same_cpu_only = same_cpu && !strcmp(same_cpu, "1"),
         .proc = &worker.vfs.proc, .threads = threads, .thread_count = count, .untouched = untouched_pages};
     SnapshotWriter writer;
     snapshot_writer_init(&writer, write_all, &fd);
@@ -1271,12 +1322,11 @@ static void restore_snapshot(const char *path, X86InsnPolicy *policy) {
     // What the guest's CPU may have: the host's features, and the ones the engine emulates.
     GuestCpuModel host;
     if (guest_cpu_host(GUEST_X86_64, &host)) fail("cannot read the host CPU's features");
-    uint64_t emulated[GUEST_CPU_WORDS];
-    x86_isa_emulated(emulated);
     MmSpace space = linux_memory_view(&worker.space);
     KernelSnapshotRestore restore = {
         .process = &worker.process, .files = &worker.kernel_files, .memory = &space, .proc = &worker.vfs.proc,
-        .epolls = host_events_registry(), .block = &kernel_block_hooks, .host_cpu = &host, .host_emulated = emulated,
+        .epolls = host_events_registry(), .block = &kernel_block_hooks, .host_cpu = &host,
+        .translator = &x86_isa_translator,
         .host_kinds = host_file_snapshot_kinds,
         .host_kind_count = sizeof(host_file_snapshot_kinds) / sizeof(host_file_snapshot_kinds[0]),
         .thread = restore_thread};
@@ -1285,11 +1335,7 @@ static void restore_snapshot(const char *path, X86InsnPolicy *policy) {
                                                                  "the snapshot has no thread");
     if (!error) {
         worker.cpu = restore.cpu;
-        x86_insn_policy_set_cpu(policy, &worker.cpu, &host);
-        if (policy->isa.enforced != restore.isa_enforced)
-            error = kernel_snapshot_fail(restore.message, sizeof(restore.message), -LINUX_ENOTSUP,
-                                         "the snapshot's instruction set is %senforced, and would %sbe here",
-                                         restore.isa_enforced ? "" : "not ", policy->isa.enforced ? "" : "not ");
+        x86_insn_policy_set_cpu(policy, &worker.cpu, &restore.isa);
     }
     if (error) {
         fprintf(stderr, "elfrun-linux: cannot restore %s: %s\n", path, restore.message);
@@ -1337,7 +1383,7 @@ int main(int argc, char **argv) {
     kernel_locks_init(&worker.process.locks, KERNEL_LOCKS_COARSE);
     linux_memory_init(&worker.space, guest_abi_x86_64.page_size, GUEST_BASE, MM_ARENA_END,
                       &worker.process.locks.mm);
-    open_process_table();
+    open_instance();
     worker.main_thread.task = (KernelTask){.process = &worker.process};
     // A restored process has the pid and tids its snapshot recorded (restore_snapshot).
     if (!restore && kernel_process_start(&worker.main_thread.task, getpid(), gettid(), argv[1]))
@@ -1345,6 +1391,8 @@ int main(int argc, char **argv) {
     inherit_dispositions(&worker.process);
     // The instance's first process publishes its ports, before any fork.
     publish_ports(getenv("ELFRUN_PUBLISH"));
+    const char *test_hooks = getenv("ELFRUN_TEST_HOOKS");
+    worker.test_hooks = test_hooks && !strcmp(test_hooks, "1");
 
     // Setting up the process takes no lock: no other thread runs yet, and without a current task
     // (kernel_current) the block hooks have nothing to let go of.

@@ -12,10 +12,14 @@
 //
 // Operations return what the system call returns: a value, or a negative Linux errno.
 
+#include "channel.h"
+#include "fs/fuse/conn.h"
 #include "host_sync.h"
+#include "mount_space.h"
 #include "net/loopback.h"
 #include "process_table.h"
 
+#include <stddef.h>
 #include <stdint.h>
 
 // The Unix domain socket name space: bind a name to a socket, find the socket bound to a name
@@ -46,6 +50,22 @@ struct Instance {
     // Where guest AF_INET and AF_INET6 traffic goes (core/net/egress.h), as the launcher
     // configured it; NULL sends every destination directly.
     const struct KernelEgress *egress;
+    // The instance's message channels (core/channel.h), its mount namespace (core/mount_space.h)
+    // and the open files of its FUSE mounts (core/fs/fuse/conn.h): state its processes share, in
+    // memory they all map. NULL where the instance has no such memory (macOS, Windows ARM64):
+    // /dev/fuse then answers ENODEV and mount(2) adds nothing.
+    KernelChannels *channels;
+    KernelMountSpace *mounts;
+    KernelFuseShared *fuse;
+    // Served by the instance broker (refactor/13-broker.md): makes the host handle `handle`, open
+    // in the host process of guest process `from_guest_pid`, a handle of this process (*out):
+    // close-on-exec, not inheritable, the same open file (shared offset and status flags), but
+    // for the Linux broker's /proc fallback (13-broker.md, section 6), which opens the same file
+    // anew. 0, or -ESRCH (not a live process of the instance), -EBADF (no such handle in it),
+    // -EPERM (the broker refused), -EIO (no broker answered). NULL where there is no broker: what needs it (FUSE passthrough,
+    // refactor/12-fuse.md, section 9) is then not offered, and FUSE_DEV_IOC_BACKING_OPEN fails
+    // with EOPNOTSUPP.
+    int (*import_handle)(Instance *instance, int32_t from_guest_pid, int64_t handle, int64_t *out);
     // signal_send and shared_object (ARCHITECTURE.md) join when their callers move here: the
     // macOS worker's signals with its remote implementation, SysV IPC with 7.3.
 };
@@ -58,11 +78,23 @@ typedef struct KernelLocalName KernelLocalName;
 // with the lock word that guards it (kernel_ptable_lock_word). Fixed-size and without pointers,
 // as the process table is: Linux maps it MAP_SHARED before the first fork, Windows puts it in the
 // section each fork child inherits.
+//
+// Layout: every record first, then, last and in a type of its own (KernelChannelPayloads), the
+// channels' message bytes, which a process attaches separately (kernel_channels_attach). Those
+// are transient: no snapshot ever saves them. Today a snapshot saves only `processes` and refuses
+// while a runtime mount exists (core/snapshot.c); one that saves more records stops before
+// `payloads`, because freezing drains or requeues every message first (refactor/12-fuse.md,
+// section 10), and a restored instance starts with them zeroed.
 typedef struct {
     KernelPidTable processes;
     _Atomic uint32_t loopback_lock;
     uint32_t reserved;
     KernelLoopbackTable loopback;
+    KernelChannelArea channels;
+    KernelMountSpace mounts;
+    KernelFuseShared fuse;
+    // Transient, and last: see above.
+    KernelChannelPayloads payloads;
 } KernelInstanceShared;
 
 // An instance whose state this process reaches directly: the process table and the loopback
@@ -73,6 +105,7 @@ typedef struct {
     Instance instance;
     KernelInstanceShared *shared;
     KernelProcessTable processes;
+    KernelChannels channels;
     KernelMutex lock; // the names
     KernelLocalName *names;
 } KernelLocalInstance;
@@ -83,5 +116,19 @@ typedef struct {
 int kernel_local_instance_init(KernelLocalInstance *local, KernelInstanceShared *shared, int format,
                                const KernelProcessTableHost *host, void *context);
 void kernel_local_instance_destroy(KernelLocalInstance *local);
+
+// The host process `host` of the instance ended with wait status `status`, as whoever the host told
+// saw it: the worker that reaped it, or the instance's broker (refactor/13-broker.md, section 7).
+// The one place a dead process is reported. The process table learns it first
+// (kernel_ptable_host_exited), then the instance's channels let go of what the process held (its
+// holds and messages, core/channel.h), then the channels' users (the FUSE open files it held,
+// core/fs/fuse/conn.h). Workers call this, never the table alone. A host process that was not one
+// of the instance's is ignored.
+void kernel_instance_process_gone(Instance *instance, int64_t host, int status, uint64_t user_ns,
+                                  uint64_t system_ns);
+
+// The host process of live guest process `pid` (not a zombie, its host process not gone), as a
+// broker request names it: 0 with *host, or -ESRCH. What every import_handle starts with.
+int kernel_instance_process_host(Instance *instance, int32_t pid, int64_t *host);
 
 #endif

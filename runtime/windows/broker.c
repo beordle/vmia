@@ -1,0 +1,411 @@
+#include "broker.h"
+#include "children.h"
+#include "signals.h"
+#include "worker_options.h"
+#include "../core/broker.h"
+#include "../core/errno_map.h"
+
+#include <bcrypt.h>
+#include <sddl.h>
+#include <securityappcontainer.h>
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <wchar.h>
+
+enum { PIPE_NAME_CHARS = 96 };
+
+// ---- In the launcher ----------------------------------------------------------------------------
+
+enum { MEMBER_ACCESS = PROCESS_DUP_HANDLE | PROCESS_QUERY_INFORMATION | SYNCHRONIZE };
+
+// A member as the broker holds it: its handle (PROCESS_DUP_HANDLE, PROCESS_QUERY_INFORMATION,
+// SYNCHRONIZE), which keeps its process id from being reused until the broker has reported its end.
+typedef struct {
+    DWORD pid;
+    HANDLE process;
+} Member;
+
+static struct {
+    HANDLE job;                        // the members: kill-on-close, closed when the launcher exits
+    HANDLE port;                       // the job's completion port: members started and ended
+    HANDLE section;                    // the instance's shared memory (KernelInstanceShared)
+    KernelLocalInstance instance;      // over it: where deaths are reported
+    wchar_t pipe[PIPE_NAME_CHARS];
+    char name[PIPE_NAME_CHARS];        // the pipe's, in UTF-8
+    SECURITY_ATTRIBUTES security;      // the pipe's
+    HANDLE listening;                  // the pipe's first instance, which windows_broker_open claims the name with
+    SRWLOCK lock;                      // members
+    Member *members;
+    size_t count, capacity;
+} broker = {.lock = SRWLOCK_INIT};
+
+// One member's connection: the process at its other end.
+typedef struct {
+    HANDLE pipe;
+    HANDLE requester; // MEMBER_ACCESS, or NULL: not a member
+} Connection;
+
+static int64_t linux_error(DWORD error) {
+    return error == ERROR_INVALID_HANDLE        ? -LINUX_EBADF
+           : error == ERROR_NOT_ENOUGH_MEMORY ? -LINUX_ENOMEM
+                                              : -LINUX_EPERM;
+}
+
+// ---- Membership: the job, as the host attests it
+
+// Opens host process `pid` when it is in the job. The handle pins the process, so what the caller
+// does with it is done to the process checked. IsProcessInJob needs PROCESS_QUERY_INFORMATION:
+// the limited right is not enough on wine.
+static HANDLE open_in_job(DWORD pid) {
+    HANDLE process = OpenProcess(MEMBER_ACCESS, FALSE, pid);
+    BOOL in_job = FALSE;
+    if (process && (!IsProcessInJob(process, broker.job, &in_job) || !in_job)) {
+        CloseHandle(process);
+        return NULL;
+    }
+    return process;
+}
+
+static Member *find(DWORD pid) {
+    for (size_t index = 0; index < broker.count; ++index)
+        if (broker.members[index].pid == pid) return &broker.members[index];
+    return NULL;
+}
+
+// Holds the member `pid`: one the job's port `announced`, or one a request named, which the port
+// may not have announced yet. Returns a handle of it the caller owns (MEMBER_ACCESS), or NULL when
+// it is not in the job. The port's messages of one process come in order, so a member the port
+// announced is let go when the port says it ended; one a request names is held only while it
+// runs, so that its end is still to come on the port.
+static HANDLE hold(DWORD pid, int announced) {
+    AcquireSRWLockExclusive(&broker.lock);
+    Member *member = find(pid);
+    HANDLE process = member ? member->process : open_in_job(pid);
+    if (process && !member && !announced && WaitForSingleObject(process, 0) != WAIT_TIMEOUT) {
+        CloseHandle(process);
+        process = NULL;
+    }
+    if (process && !member) {
+        if (broker.count == broker.capacity) {
+            size_t capacity = broker.capacity ? 2 * broker.capacity : 16;
+            Member *members = realloc(broker.members, capacity * sizeof(*members));
+            if (members) broker.members = members, broker.capacity = capacity;
+        }
+        if (broker.count < broker.capacity) broker.members[broker.count++] = (Member){pid, process};
+        else CloseHandle(process), process = NULL;
+    }
+    HANDLE copy = NULL;
+    if (process) {
+        HANDLE self = GetCurrentProcess();
+        if (!DuplicateHandle(self, process, self, &copy, 0, FALSE, DUPLICATE_SAME_ACCESS)) copy = NULL;
+    }
+    ReleaseSRWLockExclusive(&broker.lock);
+    return copy;
+}
+
+// The live member `pid`, held by the caller; NULL when it is not one.
+static HANDLE open_member(int64_t pid) {
+    if (pid <= 0 || pid > UINT32_MAX) return NULL;
+    HANDLE process = hold((DWORD)pid, 0);
+    if (process && WaitForSingleObject(process, 0) != WAIT_TIMEOUT) {
+        CloseHandle(process);
+        return NULL;
+    }
+    return process;
+}
+
+// ---- Deaths: every member's, from the job's port
+
+static uint64_t time_ns(FILETIME time) {
+    return ((uint64_t)time.dwHighDateTime << 32 | time.dwLowDateTime) * 100;
+}
+
+// Member `pid` ended. Its guest process ends in the table with the wait status its exit code
+// says, unless its worker ended it there itself. A member the broker could not open in time (it
+// ended before the port's message was read, and no handle kept it) is reported killed.
+static void member_ended(DWORD pid) {
+    AcquireSRWLockExclusive(&broker.lock);
+    Member *member = find(pid);
+    HANDLE process = member ? member->process : NULL;
+    if (member) *member = broker.members[--broker.count];
+    ReleaseSRWLockExclusive(&broker.lock);
+    int32_t status = 9; // SIGKILL
+    uint64_t user_ns = 0, system_ns = 0;
+    DWORD code;
+    if (process && GetExitCodeProcess(process, &code) && code != STILL_ACTIVE) {
+        int signal = windows_exit_signal(code);
+        status = signal ? signal : (int32_t)((code & 0xff) << 8);
+        FILETIME created, exited, kernel, user;
+        if (GetProcessTimes(process, &created, &exited, &kernel, &user)) {
+            user_ns = time_ns(user);
+            system_ns = time_ns(kernel);
+        }
+    }
+    kernel_instance_process_gone(&broker.instance.instance, pid, status, user_ns, system_ns);
+    if (process) CloseHandle(process);
+}
+
+// The job's port: every process that joins the job (the first worker, which the launcher puts
+// there, and every process a member starts, which the host puts there) and every one that ends.
+static DWORD WINAPI watch_job(void *argument) {
+    (void)argument;
+    for (;;) {
+        DWORD message;
+        ULONG_PTR key;
+        OVERLAPPED *detail;
+        if (!GetQueuedCompletionStatus(broker.port, &message, &key, &detail, INFINITE)) continue;
+        DWORD pid = (DWORD)(uintptr_t)detail;
+        if (message == JOB_OBJECT_MSG_NEW_PROCESS) {
+            HANDLE process = hold(pid, 1);
+            if (process) CloseHandle(process);
+        } else if (message == JOB_OBJECT_MSG_EXIT_PROCESS || message == JOB_OBJECT_MSG_ABNORMAL_EXIT_PROCESS) {
+            member_ended(pid);
+        }
+    }
+    return 0;
+}
+
+// ---- The requests (KernelBrokerHost)
+
+static int member(void *context, int64_t process) {
+    (void)context;
+    HANDLE handle = open_member(process);
+    if (!handle) return -LINUX_ESRCH;
+    CloseHandle(handle);
+    return 0;
+}
+
+// The handle goes into the requester as it is (DuplicateHandle with the same access), not
+// inheritable; the reply carries its value there.
+static int import(void *context, int64_t requester, int64_t source, int64_t handle, int64_t *out, uint32_t *flags) {
+    const Connection *connection = context;
+    if (!connection->requester || GetProcessId(connection->requester) != (DWORD)requester) return -LINUX_EPERM;
+    HANDLE from = open_member(source);
+    if (!from) return -LINUX_ESRCH;
+    HANDLE copy = NULL;
+    int error = DuplicateHandle(from, (HANDLE)(uintptr_t)handle, connection->requester, &copy, 0, FALSE,
+                                DUPLICATE_SAME_ACCESS)
+                    ? 0
+                    : (int)linux_error(GetLastError());
+    CloseHandle(from);
+    if (error) return error;
+    *out = (int64_t)(uintptr_t)copy;
+    *flags = 0;
+    return 0;
+}
+
+static const KernelBrokerHost host = {.member = member, .import = import};
+
+// Serves one connection until its member closes it.
+static DWORD WINAPI serve_connection(void *argument) {
+    Connection connection = {.pipe = argument};
+    ULONG pid = 0;
+    // The host names the process at the other end. Held, it stays that process for the
+    // connection's life, so it is checked once.
+    if (GetNamedPipeClientProcessId(connection.pipe, &pid)) connection.requester = open_member(pid);
+    if (!connection.requester) pid = 0; // refused: kernel_broker_serve answers -EPERM
+    for (;;) {
+        unsigned char message[2 * sizeof(KernelBrokerRequest)];
+        DWORD size = 0;
+        if (!ReadFile(connection.pipe, message, sizeof(message), &size, NULL)) {
+            if (GetLastError() != ERROR_MORE_DATA) break;
+            // Too long to be a request: the rest goes, and the message is refused as it is.
+            unsigned char rest[sizeof(message)];
+            DWORD more;
+            while (!ReadFile(connection.pipe, rest, sizeof(rest), &more, NULL) && GetLastError() == ERROR_MORE_DATA) {}
+        }
+        KernelBrokerReply reply;
+        int64_t handle;
+        kernel_broker_serve(&host, &connection, pid, message, size, &reply, &handle);
+        DWORD written;
+        if (!WriteFile(connection.pipe, &reply, sizeof(reply), &written, NULL)) break;
+    }
+    if (connection.requester) CloseHandle(connection.requester);
+    CloseHandle(connection.pipe);
+    return 0;
+}
+
+static HANDLE new_pipe(DWORD first) {
+    return CreateNamedPipeW(broker.pipe, PIPE_ACCESS_DUPLEX | first,
+                            PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                            PIPE_UNLIMITED_INSTANCES, sizeof(KernelBrokerReply), sizeof(KernelBrokerRequest), 0,
+                            &broker.security);
+}
+
+// Takes each connection on a thread of its own.
+static DWORD WINAPI listen_pipe(void *argument) {
+    (void)argument;
+    for (HANDLE pipe = broker.listening; pipe != INVALID_HANDLE_VALUE; pipe = new_pipe(0)) {
+        if (!ConnectNamedPipe(pipe, NULL) && GetLastError() != ERROR_PIPE_CONNECTED) {
+            CloseHandle(pipe);
+            continue;
+        }
+        HANDLE thread = CreateThread(NULL, 64 * 1024, serve_connection, pipe, 0, NULL);
+        if (thread) CloseHandle(thread);
+        else CloseHandle(pipe);
+    }
+    return 1;
+}
+
+// The SID of this process's user, as SDDL writes it, in memory LocalFree releases; NULL on failure.
+static wchar_t *user_sid(void) {
+    HANDLE token;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return NULL;
+    union {
+        TOKEN_USER user;
+        unsigned char bytes[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
+    } information;
+    DWORD size;
+    wchar_t *text = NULL;
+    if (GetTokenInformation(token, TokenUser, &information, sizeof(information), &size))
+        ConvertSidToStringSidW(information.user.User.Sid, &text);
+    CloseHandle(token);
+    return text;
+}
+
+// Who may open the pipe: this user, and processes of the AppContainer `sandbox`, whose tokens
+// are of low integrity.
+static DWORD pipe_security(PSID sandbox) {
+    wchar_t *user = user_sid(), *container = NULL;
+    DWORD error = user ? ERROR_SUCCESS : GetLastError();
+    if (!error && sandbox && !ConvertSidToStringSidW(sandbox, &container)) error = GetLastError();
+    wchar_t sddl[512];
+    if (!error) {
+        if (container) swprintf(sddl, 512, L"D:P(A;;GA;;;%ls)(A;;GRGW;;;%ls)S:(ML;;NW;;;LW)", user, container);
+        else swprintf(sddl, 512, L"D:P(A;;GA;;;%ls)", user);
+        broker.security = (SECURITY_ATTRIBUTES){.nLength = sizeof(broker.security)};
+        if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1,
+                                                                  &broker.security.lpSecurityDescriptor, NULL))
+            error = GetLastError();
+    }
+    LocalFree(user);
+    LocalFree(container);
+    return error;
+}
+
+// The members' namespace for named objects: their AppContainer's.
+static DWORD objects_namespace(PSID sandbox) {
+    if (!sandbox) return ERROR_SUCCESS;
+    wchar_t path[WINDOWS_OBJECT_NAME_CHARS / 2 - 1];
+    ULONG length = 0;
+    if (!GetAppContainerNamedObjectPath(NULL, sandbox, sizeof(path) / sizeof(*path) - 1, path, &length))
+        return GetLastError();
+    wcscat(path, L"\\");
+    windows_objects_set_namespace(path);
+    return ERROR_SUCCESS;
+}
+
+DWORD windows_broker_open(PSID sandbox) {
+    DWORD error = objects_namespace(sandbox);
+    if (error) return error;
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits = {
+        .BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE};
+    if (!(broker.job = CreateJobObjectW(NULL, NULL)) ||
+        !SetInformationJobObject(broker.job, JobObjectExtendedLimitInformation, &limits, sizeof(limits)) ||
+        !(broker.port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 1)))
+        return GetLastError();
+    JOBOBJECT_ASSOCIATE_COMPLETION_PORT port = {.CompletionKey = broker.job, .CompletionPort = broker.port};
+    if (!SetInformationJobObject(broker.job, JobObjectAssociateCompletionPortInformation, &port, sizeof(port)))
+        return GetLastError();
+    SECURITY_ATTRIBUTES inherit = {sizeof(inherit), NULL, TRUE};
+    broker.section = CreateFileMappingW(INVALID_HANDLE_VALUE, &inherit, PAGE_READWRITE, 0,
+                                        sizeof(KernelInstanceShared), NULL);
+    if (!broker.section) return GetLastError();
+    KernelInstanceShared *shared = MapViewOfFile(broker.section, FILE_MAP_WRITE, 0, 0, sizeof(KernelInstanceShared));
+    if (!shared) return GetLastError();
+    if (kernel_local_instance_init(&broker.instance, shared, 1, windows_process_table_host(), NULL))
+        return ERROR_INVALID_DATA;
+
+    unsigned char random[16];
+    if (BCryptGenRandom(NULL, random, sizeof(random), BCRYPT_USE_SYSTEM_PREFERRED_RNG)) return ERROR_GEN_FAILURE;
+    int length = swprintf(broker.pipe, PIPE_NAME_CHARS, L"\\\\.\\pipe\\elfrun-broker-");
+    for (size_t index = 0; index < sizeof(random); ++index)
+        length += swprintf(broker.pipe + length, PIPE_NAME_CHARS - (size_t)length, L"%02x", random[index]);
+    char *name = windows_utf8_from_wide(broker.pipe);
+    if (!name) return ERROR_NOT_ENOUGH_MEMORY;
+    strcpy(broker.name, name);
+    free(name);
+    if ((error = pipe_security(sandbox))) return error;
+    // The first instance claims the name: a process that made one before would fail it.
+    broker.listening = new_pipe(FILE_FLAG_FIRST_PIPE_INSTANCE);
+    return broker.listening == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
+}
+
+HANDLE windows_broker_section(void) { return broker.section; }
+const char *windows_broker_name(void) { return broker.name; }
+
+DWORD windows_broker_admit(HANDLE process) {
+    if (!AssignProcessToJobObject(broker.job, process)) return GetLastError();
+    LPTHREAD_START_ROUTINE serve[] = {watch_job, listen_pipe};
+    for (size_t index = 0; index < sizeof(serve) / sizeof(*serve); ++index) {
+        HANDLE thread = CreateThread(NULL, 64 * 1024, serve[index], NULL, 0, NULL);
+        if (!thread) return GetLastError();
+        CloseHandle(thread);
+    }
+    return ERROR_SUCCESS;
+}
+
+// ---- In a worker --------------------------------------------------------------------------------
+
+static struct {
+    SRWLOCK lock;  // the pipe, which one request at a time uses
+    wchar_t *pipe; // its name; NULL: no broker
+    char *name;    // in UTF-8
+    HANDLE connection;
+} member_state = {.lock = SRWLOCK_INIT};
+
+int windows_broker_join(const char *name) {
+    if (!(member_state.name = _strdup(name)) || !(member_state.pipe = windows_wide_from_utf8(name)))
+        return -LINUX_ENOMEM;
+    return 0;
+}
+
+const char *windows_broker_joined(void) { return member_state.name; }
+
+// Opens the connection, which the instance's broker may not be listening on for a moment.
+static HANDLE connect_broker(void) {
+    for (int tries = 0; tries < 50; ++tries) {
+        HANDLE pipe = CreateFileW(member_state.pipe, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING,
+                                  SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, NULL);
+        if (pipe != INVALID_HANDLE_VALUE) {
+            DWORD mode = PIPE_READMODE_MESSAGE;
+            if (SetNamedPipeHandleState(pipe, &mode, NULL, NULL)) return pipe;
+            CloseHandle(pipe);
+            return NULL;
+        }
+        if (GetLastError() != ERROR_PIPE_BUSY || !WaitNamedPipeW(member_state.pipe, 100)) Sleep(10);
+    }
+    return NULL;
+}
+
+// Sends `request` and reads the reply: 0, or -EIO when the broker does not answer.
+static int call(const KernelBrokerRequest *request, KernelBrokerReply *reply) {
+    if (!member_state.pipe) return -LINUX_EIO;
+    AcquireSRWLockExclusive(&member_state.lock);
+    if (!member_state.connection) member_state.connection = connect_broker();
+    DWORD size = 0;
+    int ok = member_state.connection &&
+             WriteFile(member_state.connection, request, sizeof(*request), &size, NULL) && size == sizeof(*request) &&
+             ReadFile(member_state.connection, reply, sizeof(*reply), &size, NULL) && size == sizeof(*reply);
+    if (!ok && member_state.connection) {
+        CloseHandle(member_state.connection);
+        member_state.connection = NULL;
+    }
+    ReleaseSRWLockExclusive(&member_state.lock);
+    return ok ? 0 : -LINUX_EIO;
+}
+
+int windows_broker_import(Instance *instance, int32_t from, int64_t handle, int64_t *out) {
+    *out = -1;
+    int64_t source;
+    int error = kernel_instance_process_host(instance, from, &source);
+    if (error) return error;
+    KernelBrokerRequest request = kernel_broker_request(KERNEL_BROKER_IMPORT, source, handle);
+    KernelBrokerReply reply;
+    if ((error = call(&request, &reply))) return error;
+    if (reply.error) return reply.error;
+    *out = reply.handle;
+    return 0;
+}

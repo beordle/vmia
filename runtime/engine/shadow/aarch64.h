@@ -10,6 +10,9 @@
 
 #include "../../abi/aarch64/context.h"
 #include "../../arch/aarch64/shadow_emit.h"
+#include "../../core/kernel_lock.h"
+#include "../../core/sys_signal.h"
+#include "../../core/task.h"
 
 // regs->v points at state->saved_v: the vector registers are not copied.
 static inline void aarch64_shadow_save_context(GuestContext *regs, AArch64ThreadState *state, uint64_t pc) {
@@ -40,6 +43,29 @@ static inline uint64_t aarch64_shadow_load_context(AArch64ThreadState *state, co
     state->saved_fpcr = regs->fpcr;
     if (regs->v && regs->v != state->saved_v) memcpy(state->saved_v, regs->v, sizeof(state->saved_v));
     return regs->pc;
+}
+
+// A trap of translated code (aarch64_shadow_handle_trap) that raises a signal in the guest: the
+// instruction at `pc` is one the guest's CPU model lacks (FN_TRAP_ILLEGAL), so the thread takes
+// SIGILL with ILL_ILLOPN and si_addr at it, its handler entered with the registers as they were
+// before it, as Linux's force_sig_fault does for an undefined instruction. Called with the
+// worker's lock held. Returns 0 and the pc to go on at in *next_pc, or -1 when the trap is of
+// another kind or the worker delivers no signals: the guest cannot go on.
+static inline int aarch64_shadow_trap_signal(KernelTask *task, AArch64ThreadState *state, uint64_t pc, uint64_t kind,
+                                             uint64_t *next_pc) {
+    enum { SIGILL_ = 4, ILL_ILLOPN_ = 2 };
+    if (kind != FN_TRAP_ILLEGAL) return -1;
+    GuestContext regs;
+    aarch64_shadow_save_context(&regs, state, pc);
+    kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
+    task->regs = &regs;
+    kernel_signal_fault(task, SIGILL_, ILL_ILLOPN_, pc);
+    int delivered = task->regs == NULL; // kernel_signal_fault takes the registers when it delivers
+    task->regs = NULL;
+    kernel_lock_release(task);
+    if (!delivered) return -1;
+    *next_pc = aarch64_shadow_load_context(state, &regs);
+    return 0;
 }
 
 #endif

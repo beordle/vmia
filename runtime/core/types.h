@@ -34,6 +34,11 @@ enum {
     KERNEL_FIOCLEX = 0x5451u,
     KERNEL_TIOCGPTN = 0x80045430u,
     KERNEL_TIOCSPTLCK = 0x40045431u,
+    // /dev/fuse (core/fs/fuse/dev.c). CLONE's argument, a descriptor, is read although _IOR says
+    // otherwise, as Linux does.
+    KERNEL_FUSE_DEV_IOC_CLONE = 0x8004e500u,         // _IOR(229, 0, uint32_t)
+    KERNEL_FUSE_DEV_IOC_BACKING_OPEN = 0x4010e501u,  // _IOW(229, 1, struct fuse_backing_map)
+    KERNEL_FUSE_DEV_IOC_BACKING_CLOSE = 0x4004e502u, // _IOW(229, 2, uint32_t)
 };
 
 // Canonical OS- and architecture-independent open/status flags.

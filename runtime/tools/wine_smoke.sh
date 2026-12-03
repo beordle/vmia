@@ -13,7 +13,8 @@
 # execve already read from; a later run must then find the program there ("aot cache hit"). It
 # then runs the smoke test's instruction set checks (smoke isa) on an x86-64-v2 guest CPU, as
 # tests/linux/run.sh does with the Linux worker, and its overlay checks with the root an overlay
-# over a rootfs pack (--rootfs-writable), when python3 is there to pack it.
+# over a rootfs pack (--rootfs-writable), when python3 is there to pack it, and the FUSE test
+# (tests/linux/fuse.c): a daemon and its clients in separate guest processes.
 #
 # Environment:
 #   ZIG         zig executable (default: zig on PATH)
@@ -54,6 +55,8 @@ guest=$(windows_path "$out/smoke_pie")
 # guest, and the smoke test checks that SMOKE_ENV arrives. The worker's /tmp is a tmpfs of each
 # process, which a fork child does not see: the checks of files that several processes open
 # (file locks) use a host directory mounted at /shared instead (SMOKE_SHARED_DIR).
+# ELFRUN_TEST_HOOKS=1 tells the guest that the worker's test-only ioctls must answer (the
+# engine-test build has them), so that the broker checks run rather than skip.
 sed -e 's/#.*//' -e 's/[[:space:]]//g' -e '/^$/d' "$expected_list" | sort -u >"$out/expected"
 rm -rf "$out/cache"
 cache=$(windows_path "$out/cache")
@@ -66,7 +69,7 @@ for engine in shadow aot; do
     mkdir -p "$out/shared"
     shared=$(windows_path "$out/shared")
     command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='$prefix' WINEDEBUG=-all SMOKE_ENV=yes"
-    command="$command ELFRUN_CACHE_DIR='$cache' SMOKE_SHARED_DIR=/shared"
+    command="$command ELFRUN_TEST_HOOKS=1 ELFRUN_CACHE_DIR='$cache' SMOKE_SHARED_DIR=/shared"
     command="$command '$wine' '$worker' run --engine $engine --mount '/shared=$shared' '$guest'"
     status=0
     (cd "$out" && timeout "${TIMEOUT:-300}" script -qfc "$command" /dev/null) >"$out/smoke-$engine.raw" 2>&1 </dev/null ||
@@ -146,6 +149,23 @@ for engine in shadow aot; do
         sed 's/^/    /' "$out/isa-$engine.out"
         problems=1
     done
+done
+
+# FUSE inside the guest (refactor/12-fuse.md): a daemon on /dev/fuse and its clients, all guest
+# processes; the mount point is in the host directory every process sees (/shared).
+"$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$repository/tests/linux/fuse.c" -o "$out/fuse"
+fuse_command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='$prefix' WINEDEBUG=-all"
+fuse_command="$fuse_command '$wine' '$worker' run --mount '/shared=$shared' '$(windows_path "$out/fuse")' all /shared"
+status=0
+(cd "$out" && timeout "${TIMEOUT:-300}" sh -c "$fuse_command") >"$out/fuse.raw" 2>&1 </dev/null || status=$?
+tr -d '\r' <"$out/fuse.raw" >"$out/fuse.out"
+for line in 'client files checked' 'client daemon death checked' 'client umount checked' \
+        'daemon passthrough checked' 'daemon read ends: ENODEV' PASSED; do
+    grep -qx "$line" "$out/fuse.out" && continue
+    printf 'wine smoke: fuse did not print "%s" (status %s):\n' "$line" "$status"
+    tail -n 20 "$out/fuse.out" | sed 's/^/    /'
+    problems=1
+    break
 done
 
 # The root as an overlay of a tmpfs on a pack of the lower layer "smoke overlay" expects, which
