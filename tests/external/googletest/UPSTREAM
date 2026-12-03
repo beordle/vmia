@@ -1,0 +1,16 @@
+# Written by tests/external/import.py. Change the pins or the rules here and re-run it;
+# never edit upstream/ by hand.
+component  googletest
+license    BSD-3-Clause LICENSE
+repository https://github.com/google/googletest
+tag        v{version}
+sha256     -
+version    1.18.0
+commit     063de7e9578f82b369302001269680b4b1553359
+imported   2026-12-03
+include    LICENSE
+include    googletest/include/**
+include    googletest/src/**
+include    googlemock/include/**
+include    googlemock/src/**
+tree       b7178ace4f0cfb8adf4a7d6d74a4419c185b56114aab7fcbae91ff3c01c4b257

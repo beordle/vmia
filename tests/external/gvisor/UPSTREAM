@@ -1,0 +1,19 @@
+# Written by tests/external/import.py. Change the pins or the rules here and re-run it;
+# never edit upstream/ by hand. The libraries the tests link are components of their own, at the
+# versions this MODULE.bazel names (the bazel-dep lines).
+component  gvisor
+license    Apache-2.0 LICENSE
+repository https://github.com/google/gvisor
+tag        {version}
+sha256     -
+version    release-20261130.0
+commit     9ad4efe6c12ee65ef8a6103dc84beee7ade14cbe
+imported   2026-12-03
+include    LICENSE
+include    MODULE.bazel
+include    test/syscalls/**
+include    test/util/**
+bazel-dep  googletest googletest
+bazel-dep  abseil-cpp abseil-cpp
+bazel-dep  google_benchmark benchmark
+tree       c3a0138f3f05936ef16b492fced36313e8f643e523362f33508b7233cd21a2cf
