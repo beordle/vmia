@@ -102,9 +102,9 @@ static struct {
     // INVALID_HANDLE_VALUE.
     HANDLE cache;
     // The code images of the program, its interpreter and the vDSO (core/guest.h), which the AOT
-    // engine translated as they started (translate_program) and a fork child loads from the cache.
-    // Libraries the guest maps later reach the engine as core/mm.c and windows/image.c map them
-    // (ExecHooks.image_mapped).
+    // engine translates as they start (translate_program). Libraries the guest maps later reach the
+    // engine as core/mm.c and windows/image.c map them (ExecHooks.image_mapped). A fork child loads
+    // all of them from the cache (x86_shadow_each_image, adopt_images).
     GuestCodeImage images[3];
     size_t image_count;
     KernelFutexTable futex;
@@ -153,24 +153,119 @@ static void set_entry_state(X86ThreadState *state, GuestAddress entry, GuestAddr
 }
 
 // The Win32 side of the shadow engine (engine/shadow/x86_64.h). The TEB is the thread block.
-// Code banks are reserved only; the engine commits the parts it uses (shadow_commit_code), and
-// only those count against the commit limit.
+//
+// A code bank is a section of the paging file mapped twice, never writable and executable at
+// once: where the CPU runs it, its code read-execute and its cells read-write, and elsewhere,
+// read-write and never executable, where the engine writes code (shadow_writable_code). The
+// section is reserved only (SEC_RESERVE); the engine commits the parts it uses
+// (shadow_commit_code), and only those count against the commit limit. A fork starts a new
+// process with an engine of its own (windows/fork.c), so a bank is only ever this process's.
+enum { MAX_CODE_BANKS = 1024 };
+
+static struct {
+    SRWLOCK lock;
+    struct {
+        unsigned char *exec, *write;
+        size_t size;
+    } list[MAX_CODE_BANKS];
+    size_t count;
+} code_banks = {.lock = SRWLOCK_INIT};
+
 static void *shadow_allocate_code(uintptr_t address, size_t size) {
     // Code banks never go in the arena, which holds guest memory only (core/mm.h): a bank there
     // would move what the layout puts after it, as on Linux, where they stay out of the guest's
-    // window (linux/shadow.c). Away from the guest's code, a bank's translations do not reach
-    // guest memory relative to their own address, which makes AOT cache entries relocatable.
+    // window (linux/shadow.c). Away from the guest's code, an image's translation reaches guest
+    // memory through registers, not RIP-relative operands (engine/shadow/x86_64_image.c), and its
+    // bank can go anywhere.
     if (address && address + size > MM_ARENA && address < MM_ARENA_END) return NULL;
-    return VirtualAlloc((void *)address, size, MEM_RESERVE, PAGE_NOACCESS);
+    HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_EXECUTE_READWRITE | SEC_RESERVE,
+                                        (DWORD)((uint64_t)size >> 32), (DWORD)size, NULL);
+    if (!section) return NULL;
+    unsigned char *exec = MapViewOfFileEx(section, FILE_MAP_WRITE | FILE_MAP_EXECUTE, 0, 0, size, (void *)address);
+    unsigned char *write = exec ? MapViewOfFileEx(section, FILE_MAP_WRITE, 0, 0, size, NULL) : NULL;
+    CloseHandle(section); // the views keep it
+    AcquireSRWLockExclusive(&code_banks.lock);
+    int listed = write && code_banks.count < MAX_CODE_BANKS;
+    if (listed) {
+        size_t index = code_banks.count;
+        code_banks.list[index].exec = exec;
+        code_banks.list[index].write = write;
+        code_banks.list[index].size = size;
+        __atomic_store_n(&code_banks.count, index + 1, __ATOMIC_RELEASE);
+    }
+    ReleaseSRWLockExclusive(&code_banks.lock);
+    if (listed) return exec;
+    if (write) UnmapViewOfFile(write);
+    if (exec) UnmapViewOfFile(exec);
+    return NULL;
 }
 
-static int shadow_commit_code(void *address, size_t size) {
-    return VirtualAlloc(address, size, MEM_COMMIT, PAGE_EXECUTE_READWRITE) == address ? 0 : -1;
+// The bank holding `address`, by its index, or -1. Banks are only ever added.
+static long code_bank_of(const void *address) {
+    size_t count = __atomic_load_n(&code_banks.count, __ATOMIC_ACQUIRE);
+    for (size_t i = 0; i < count; ++i)
+        if ((uintptr_t)address - (uintptr_t)code_banks.list[i].exec < code_banks.list[i].size) return (long)i;
+    return -1;
 }
 
-static void shadow_protect_page(uint64_t page, int writable) {
+static int shadow_commit_code(void *address, size_t size, int cells) {
+    if (cells) return VirtualAlloc(address, size, MEM_COMMIT, PAGE_READWRITE) == address ? 0 : -1;
+    long index = code_bank_of(address);
+    if (index < 0) return -1;
+    unsigned char *write = code_banks.list[index].write + ((unsigned char *)address - code_banks.list[index].exec);
+    return VirtualAlloc(address, size, MEM_COMMIT, PAGE_EXECUTE_READ) == address &&
+                   VirtualAlloc(write, size, MEM_COMMIT, PAGE_READWRITE) == write
+               ? 0
+               : -1;
+}
+
+static unsigned char *shadow_writable_code(void *address, size_t size) {
+    (void)size;
+    long index = code_bank_of(address);
+    if (index < 0) ExitProcess(125);
+    return code_banks.list[index].write + ((unsigned char *)address - code_banks.list[index].exec);
+}
+
+// A bank's slot stays, empty: the banks are found without the lock.
+static void shadow_release_code(void *address, size_t size) {
+    (void)size;
+    long index = code_bank_of(address);
+    if (index < 0) return;
+    __atomic_store_n(&code_banks.list[index].size, 0, __ATOMIC_RELEASE);
+    UnmapViewOfFile(code_banks.list[index].write);
+    UnmapViewOfFile(address);
+}
+
+// The engine's thread (X86ShadowHost.start_thread). It is in no thread list of the worker's, so no
+// signal or kick reaches it.
+typedef struct {
+    void (*run)(void *argument);
+    void *argument;
+} ShadowThreadStart;
+
+static unsigned __stdcall shadow_thread_main(void *start) {
+    ShadowThreadStart what = *(ShadowThreadStart *)start;
+    free(start);
+    what.run(what.argument);
+    return 0;
+}
+
+static int shadow_start_thread(void (*run)(void *argument), void *argument) {
+    ShadowThreadStart *start = malloc(sizeof(*start));
+    if (!start) return -1;
+    *start = (ShadowThreadStart){run, argument};
+    uintptr_t thread = _beginthreadex(NULL, 0, shadow_thread_main, start, 0, NULL);
+    if (!thread) {
+        free(start);
+        return -1;
+    }
+    CloseHandle((HANDLE)thread);
+    return 0;
+}
+
+static int shadow_protect_page(uint64_t page, int writable) {
     DWORD old;
-    VirtualProtect((void *)(uintptr_t)page, 4096, writable ? PAGE_READWRITE : PAGE_READONLY, &old);
+    return VirtualProtect((void *)(uintptr_t)page, 4096, writable ? PAGE_READWRITE : PAGE_READONLY, &old) ? 0 : -1;
 }
 
 // The engine translates guest code under the address space's lock, read side: the lock the
@@ -329,6 +424,7 @@ static void shadow_safe_point(X86ThreadState *state, const X86ShadowSignal *sign
     KernelTask *task = &active->guest.task;
     // A fault the guest cannot handle: the engine has no guest registers to give its handler.
     if (signal && !signal->precise) worker.process.host->proc->default_action(signal->signal);
+    active->fs_base = state->fs_base;
     GuestContext regs;
     x86_shadow_save_context(&regs, state);
     kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
@@ -374,6 +470,11 @@ static void kick_thread(WindowsGuestThread *guest) {
         if (steered) return;
         SwitchToThread();
     }
+}
+
+// X86ShadowHost.kick: the engine only kicks threads it lists, which have not ended yet.
+static void shadow_kick(X86ThreadState *state) {
+    kick_thread(&((WindowsThread *)((char *)state - offsetof(WindowsThread, shadow)))->guest);
 }
 
 static int64_t become_vfork_child(KernelTask *task, uint64_t number);
@@ -458,7 +559,7 @@ static unsigned __stdcall enter_child(void *argument) {
     if (WaitForSingleObject(thread->ready, INFINITE) != WAIT_OBJECT_0) ExitProcess(125);
     CloseHandle(thread->ready);
     active = thread;
-    uintptr_t shadow_pc = x86_shadow_lookup_or_translate(thread->shadow.saved_rip);
+    uintptr_t shadow_pc = x86_shadow_continue(&thread->shadow);
     InterlockedExchange(&thread->in_host, 0); // the entry passes the safe-point check
     x86_64_shadow_enter_asm(&thread->shadow, shadow_pc);
     ExitProcess(125);
@@ -568,7 +669,7 @@ static const char *configure_engine(const WindowsWorkerOptions *options) {
 static void translate_program(void) {
     for (size_t index = 0; index < worker.image_count; ++index) guest_code_image_release(&worker.images[index]);
     worker.image_count = 0;
-    if (worker.mode != X86_SHADOW_AHEAD_OF_TIME) return;
+    if (worker.mode == X86_SHADOW_ON_DEMAND) return;
     const WindowsMappedElf *mapped = worker.image.mapped;
     uint64_t bias = (uintptr_t)mapped[0].base - mapped[0].low;
     uint64_t interpreter_bias = worker.image.mapped_count > 1 ? (uintptr_t)mapped[1].base - mapped[1].low : 0;
@@ -590,7 +691,7 @@ static void translate_program(void) {
 
 enum {
     PART_PROCESS = 1, PART_THREAD, PART_FILES, PART_ALLOCATIONS, PART_ARGV, PART_EGRESS, PART_BROKER, PART_IMAGES,
-    PART_DNS, PART_SOCKETS
+    PART_DNS, PART_SOCKETS, PART_TMPFS_FILES
 };
 
 typedef struct {
@@ -655,6 +756,43 @@ static int snapshot_files(WindowsSnapshot *snapshot, ForkFile **files, size_t *c
     return 0;
 }
 
+// A descriptor of a tmpfs file: the child opens the same inode of the instance's tmpfs of that
+// name again (an open file of its own, at the parent's offset), once per open file description:
+// the descriptors after the first of one (`first` != `fd`) share the child's again.
+typedef struct {
+    int32_t fd, first;
+    uint32_t flags; // GUEST_FD_CLOEXEC
+    char mount[KERNEL_TMPFS_MOUNT_NAME];
+    uint64_t ino;
+    int64_t offset;
+    uint32_t open_flags;
+} ForkTmpFile;
+
+static int snapshot_tmpfs_files(ForkTmpFile **files, size_t *count) {
+    const GuestFileDescription *descriptions[GUEST_FD_LIMIT];
+    *files = calloc(GUEST_FD_LIMIT, sizeof(**files));
+    *count = 0;
+    if (!*files) return -LINUX_ENOMEM;
+    for (int fd = 0; fd < GUEST_FD_LIMIT; ++fd) {
+        const GuestFileDescription *description = guest_fd_file(&worker.files, fd);
+        ForkTmpFile *file = &(*files)[*count];
+        unsigned open_flags;
+        if (!description || kernel_tmpfs_file_identity(guest_file_resource(description), file->mount,
+                                                       sizeof(file->mount), &file->ino, &file->offset, &open_flags))
+            continue;
+        file->fd = file->first = fd;
+        file->flags = (uint32_t)guest_fd_get_flags(&worker.files, fd);
+        file->open_flags = open_flags;
+        for (size_t other = 0; other < *count; ++other)
+            if (descriptions[other] == description) {
+                file->first = (*files)[other].first;
+                break;
+            }
+        descriptions[(*count)++] = description;
+    }
+    return 0;
+}
+
 // An AF_UNIX socket the child inherits (core/net/unix_socket.h): its endpoint, which the parent
 // holds for the child before it runs (kernel_files_fork_prepare), and the first descriptor of the
 // same open file description (`first` == `fd` for that one), which the others share again.
@@ -704,48 +842,89 @@ static int adopt_sockets(const ForkSocket *list, size_t count) {
     return 0;
 }
 
+// The child's tmpfs descriptors, once its tmpfs mounts are the instance's.
+static const char *adopt_tmpfs_files(const WindowsSnapshotView *view) {
+    size_t size;
+    const ForkTmpFile *files = windows_snapshot_find(view, PART_TMPFS_FILES, &size);
+    for (size_t index = 0; files && index < size / sizeof(*files); ++index) {
+        const ForkTmpFile *file = &files[index];
+        if (file->first != file->fd) {
+            if (guest_fd_dup_exact(&worker.files, file->first, file->fd, file->flags) < 0)
+                return "cannot adopt a tmpfs file descriptor";
+            continue;
+        }
+        char mount[KERNEL_TMPFS_MOUNT_NAME];
+        memcpy(mount, file->mount, sizeof(mount));
+        mount[sizeof(mount) - 1] = 0;
+        KernelTmpFs *fs = windows_mounts_tmpfs(&worker.mounts, mount);
+        GuestFdResource resource;
+        if (!fs || kernel_tmpfs_open_node(fs, file->ino, file->open_flags, file->offset, &resource) ||
+            guest_fd_install(&worker.files, file->fd, resource, file->flags) < 0)
+            return "cannot adopt a tmpfs file descriptor";
+    }
+    return NULL;
+}
+
 static void close_file_copies(ForkFile *files, size_t count) {
     for (size_t index = 0; index < count; ++index) CloseHandle((HANDLE)(uintptr_t)files[index].file.handle);
     free(files);
 }
 
-// The program's code images, for the child to load from the cache (adopt_images): each one's
-// start, end and entry count, and then its entries. NULL without memory; else free it once the
-// child has started.
-static uint64_t *image_words(size_t *size) {
-    *size = 0;
-    for (size_t index = 0; index < worker.image_count; ++index)
-        *size += (3 + worker.images[index].entry_count) * sizeof(uint64_t);
-    uint64_t *words = malloc(*size ? *size : 1), *at = words;
-    if (!words) return NULL;
-    for (size_t index = 0; index < worker.image_count; ++index) {
-        const GuestCodeImage *image = &worker.images[index];
-        *at++ = image->start;
-        *at++ = image->end;
-        *at++ = image->entry_count;
-        memcpy(at, image->entries, image->entry_count * sizeof(uint64_t));
-        at += image->entry_count;
+// The code images the engine has had since the program started, the libraries the guest mapped
+// included (x86_shadow_each_image), for the child to load from the cache (adopt_images): each
+// one's start, end and entry count, and then its entries.
+typedef struct {
+    uint64_t *words;
+    size_t count; // words
+    int fill;
+} ImageWords;
+
+static void add_image_words(const GuestCodeImage *image, void *context) {
+    ImageWords *list = context;
+    if (list->fill) {
+        uint64_t *at = list->words + list->count;
+        at[0] = image->start;
+        at[1] = image->end;
+        at[2] = image->entry_count;
+        memcpy(at + 3, image->entries, image->entry_count * sizeof(uint64_t));
     }
-    return words;
+    list->count += 3 + image->entry_count;
 }
 
-// A fork child's images (image_words), loaded from the cache where the parent, or an earlier
-// run, left their translation (x86_shadow_load_image); what is not there is translated on demand.
+// NULL without memory; else free it once the child has started.
+static uint64_t *image_words(size_t *size) {
+    ImageWords list = {0};
+    // Images the guest maps meanwhile wait for the lock: the count is taken again with it.
+    for (;;) {
+        x86_shadow_each_image(add_image_words, &list);
+        size_t needed = list.count;
+        list = (ImageWords){.words = malloc((needed ? needed : 1) * sizeof(uint64_t)), .fill = 1};
+        if (!list.words) return NULL;
+        x86_shadow_each_image(add_image_words, &list);
+        if (list.count <= needed) break;
+        free(list.words);
+        list = (ImageWords){0};
+    }
+    *size = list.count * sizeof(uint64_t);
+    return list.words;
+}
+
+// A fork child's images (image_words), each loaded from the cache where the parent, or an earlier
+// run, left its translation (x86_shadow_load_image); what is not there is translated on demand.
 static void adopt_images(const WindowsSnapshotView *view) {
     size_t size;
     const uint64_t *words = windows_snapshot_find(view, PART_IMAGES, &size);
     size_t count = words ? size / sizeof(uint64_t) : 0;
-    size_t limit = sizeof(worker.images) / sizeof(worker.images[0]);
-    for (size_t at = 0; worker.image_count < limit && count - at >= 3 && words[at + 2] <= count - at - 3;) {
+    for (size_t at = 0; count - at >= 3 && words[at + 2] <= count - at - 3;) {
         size_t entries = (size_t)words[at + 2];
         uint64_t *copy = malloc((entries ? entries : 1) * sizeof(uint64_t));
         if (!copy) break;
         memcpy(copy, words + at + 3, entries * sizeof(uint64_t));
-        worker.images[worker.image_count++] =
-            (GuestCodeImage){.start = words[at], .end = words[at + 1], .entries = copy, .entry_count = entries};
+        const GuestCodeImage image = {.start = words[at], .end = words[at + 1], .entries = copy, .entry_count = entries};
+        x86_shadow_load_image(&image);
+        free(copy);
         at += 3 + entries;
     }
-    for (size_t index = 0; index < worker.image_count; ++index) x86_shadow_load_image(&worker.images[index]);
 }
 
 // Starts guest process `pid`, a process that is this one but for its thread: `regs`, its TLS and
@@ -789,6 +968,8 @@ static int64_t spawn_child(KernelTask *task, int32_t pid, const GuestContext *re
     ForkSocket *fork_sockets = snapshot_sockets(&socket_count);
     // The instance counts the child among the holders of the sockets it inherits from now on.
     int prepared = fork_sockets ? kernel_files_fork_prepare(&worker.kernel_files, pid, 0) : -LINUX_ENOMEM;
+    ForkTmpFile *tmpfs_files = NULL;
+    size_t tmpfs_file_count = 0;
     size_t argv_size = 0;
     for (size_t index = 0; index < exec->argc; ++index) argv_size += strlen(exec->argv[index]) + 1;
     char *argv = malloc(argv_size ? argv_size : 1);
@@ -801,6 +982,7 @@ static int64_t spawn_child(KernelTask *task, int32_t pid, const GuestContext *re
     if (!error) {
         windows_allocations_list(worker.image.allocations, allocations, allocation_count);
         error = snapshot_files(snapshot, &files, &file_count);
+        if (!error) error = snapshot_tmpfs_files(&tmpfs_files, &tmpfs_file_count);
     }
     // Shared mappings: the child maps their sections again.
     for (size_t index = 0; !error && index < allocation_count; ++index) {
@@ -834,6 +1016,8 @@ static int64_t spawn_child(KernelTask *task, int32_t pid, const GuestContext *re
     if (!error) error = windows_snapshot_add(snapshot, PART_FILES, files, file_count * sizeof(*files));
     if (!error && socket_count)
         error = windows_snapshot_add(snapshot, PART_SOCKETS, fork_sockets, socket_count * sizeof(*fork_sockets));
+    if (!error && tmpfs_file_count)
+        error = windows_snapshot_add(snapshot, PART_TMPFS_FILES, tmpfs_files, tmpfs_file_count * sizeof(*tmpfs_files));
     if (!error) error = windows_snapshot_add(snapshot, PART_ALLOCATIONS, allocations,
                                              allocation_count * sizeof(*allocations));
     if (!error) error = windows_snapshot_add_memory(snapshot, &worker.image.memory);
@@ -852,6 +1036,7 @@ static int64_t spawn_child(KernelTask *task, int32_t pid, const GuestContext *re
     else if (!prepared) kernel_files_fork_prepare(&worker.kernel_files, pid, 1);
     free(fork_sockets);
     if (files) close_file_copies(files, file_count);
+    free(tmpfs_files);
     if (process.executable_inherited) CloseHandle((HANDLE)(uintptr_t)process.executable.handle);
     windows_snapshot_free(snapshot);
     free(images);
@@ -947,7 +1132,8 @@ static int open_instance(void *section, const char *broker) {
     worker.instance.instance.fetch_handle = windows_broker_fetch;
     worker.instance.instance.release_handle = windows_broker_release;
     worker.instance.instance.open_handle = open_handle;
-    return 0;
+    // The tmpfs mounts become the instance's, which all its processes share.
+    return windows_mounts_join(&worker.mounts, &worker.instance.instance);
 }
 
 // Makes worker.process, once set, a process of that instance: its first process, or fork child
@@ -1024,6 +1210,23 @@ static const char *restore_fork(const WindowsSnapshotView *view, const ForkThrea
     windows_mounts_adopt(&worker.mounts, &process->mounts);
     const char *failure = mount_file_systems();
     if (failure) return failure;
+
+    worker.process = (KernelProcess){.machine = GUEST_X86_64, .abi = &guest_abi_x86_64, .memory = &worker.image.memory,
+                                     .vdso_sigreturn = process->vdso_sigreturn};
+    if (kernel_signal_set_cpu(&worker.process, &worker.cpu)) return "the fork snapshot's CPU has no signal frame layout";
+    memcpy(worker.process.actions, process->actions, sizeof(process->actions));
+    const char *egress = windows_snapshot_find(view, PART_EGRESS, &size);
+    if (egress && (!size || egress[size - 1])) return "fork snapshot with a malformed egress setting";
+    const char *dns = windows_snapshot_find(view, PART_DNS, &size);
+    if (dns && (!size || dns[size - 1])) return "fork snapshot with malformed DNS rules";
+    if ((failure = configure_egress(egress, dns))) return failure;
+    const char *broker = windows_snapshot_find(view, PART_BROKER, &size);
+    if (!broker || !size || broker[size - 1]) return "fork snapshot without its broker";
+    if (join_instance((HANDLE)(uintptr_t)process->processes, broker, process->pid))
+        return "cannot set up the process's instance";
+    // The working directory, the tmpfs files and the program once the tmpfs mounts are the
+    // instance's (open_instance).
+    if ((failure = adopt_tmpfs_files(view))) return failure;
     kernel_files_chdir(&worker.kernel_files, process->cwd);
     worker.kernel_files.umask = process->umask;
 
@@ -1045,20 +1248,6 @@ static const char *restore_fork(const WindowsSnapshotView *view, const ForkThrea
     for (size_t at = 0; exec->argc < argc; at += strlen(argv + at) + 1)
         if (!(exec->argv[exec->argc++] = _strdup(argv + at))) return "cannot allocate the arguments";
     kernel_program_show(&worker.mounts.vfs, &worker.program);
-
-    worker.process = (KernelProcess){.machine = GUEST_X86_64, .abi = &guest_abi_x86_64, .memory = &worker.image.memory,
-                                     .vdso_sigreturn = process->vdso_sigreturn};
-    if (kernel_signal_set_cpu(&worker.process, &worker.cpu)) return "the fork snapshot's CPU has no signal frame layout";
-    memcpy(worker.process.actions, process->actions, sizeof(process->actions));
-    const char *egress = windows_snapshot_find(view, PART_EGRESS, &size);
-    if (egress && (!size || egress[size - 1])) return "fork snapshot with a malformed egress setting";
-    const char *dns = windows_snapshot_find(view, PART_DNS, &size);
-    if (dns && (!size || dns[size - 1])) return "fork snapshot with malformed DNS rules";
-    if ((failure = configure_egress(egress, dns))) return failure;
-    const char *broker = windows_snapshot_find(view, PART_BROKER, &size);
-    if (!broker || !size || broker[size - 1]) return "fork snapshot without its broker";
-    if (join_instance((HANDLE)(uintptr_t)process->processes, broker, process->pid))
-        return "cannot set up the process's instance";
     const ForkSocket *fork_sockets = windows_snapshot_find(view, PART_SOCKETS, &size);
     if (fork_sockets && adopt_sockets(fork_sockets, size / sizeof(*fork_sockets)))
         return "cannot adopt an AF_UNIX socket";
@@ -1168,6 +1357,9 @@ static _Noreturn void exit_process(KernelTask *task, unsigned status) {
     guest_fd_table_close_all(&worker.files);
     kernel_lock_release(task);
     kernel_process_exit(&worker.process, (int32_t)((status & 0xff) << 8));
+    // The guest's parent sees the end already; the process stays until the images the engine
+    // translates for the cache are done.
+    x86_shadow_finish_images();
     ExitProcess(status);
 }
 
@@ -1189,6 +1381,7 @@ static _Noreturn void exit_guest_thread(unsigned status) {
         // The initial guest stack is mapped on this thread until the process ends.
         for (;;) Sleep(INFINITE);
     }
+    x86_shadow_thread_exit(&thread->shadow); // the engine lists it no more
     CloseHandle(thread->host); // out of the thread list and the registry: no kick uses it any more
     free(thread);
     _endthreadex(status);
@@ -1245,6 +1438,7 @@ static int handle_syscall(GuestContext *regs) {
 uintptr_t x86_64_shadow_handle_syscall(X86ThreadState *state, uint64_t next_rip) {
     InterlockedExchange(&active->in_host, 1);
     state->saved_rip = next_rip;
+    active->fs_base = state->fs_base; // the engine's (a guest load of FS changes it)
     GuestContext regs;
     x86_shadow_save_context(&regs, state);
     if (!handle_syscall(&regs)) x86_shadow_load_context(state, &regs);
@@ -1275,16 +1469,22 @@ static int start_engine(void) {
     const X86ShadowHost shadow_host = {
         .memory = &worker.image.memory,
         .allocate_code = shadow_allocate_code,
+        .release_code = shadow_release_code,
         .commit_code = shadow_commit_code,
+        .writable_code = shadow_writable_code,
         .protect_page = shadow_protect_page,
         .lock_memory = shadow_lock_memory,
         .unlock_memory = shadow_unlock_memory,
         .fault = shadow_fault,
         .safe_point = shadow_safe_point,
+        .kick = shadow_kick,
+        // Windows dispatches exceptions on the thread's stack (Wine below the red zone).
+        .frames_on_stack = 1,
         .policy = worker.policy,
         .insn = {.random = windows_get_random},
         .mode = worker.mode,
         .cache = windows_content_cache(worker.cache),
+        .start_thread = shadow_start_thread,
         .trace = worker.trace,
     };
     if (x86_shadow_init(&shadow_host))
@@ -1300,7 +1500,7 @@ static int start_engine(void) {
 
 // Runs the guest on the first thread, from the registers it was given. Returns only if it cannot.
 static int enter_guest(void) {
-    uintptr_t shadow_pc = x86_shadow_lookup_or_translate(active->shadow.saved_rip);
+    uintptr_t shadow_pc = x86_shadow_continue(&active->shadow);
     InterlockedExchange(&active->in_host, 0); // the entry passes the safe-point check
     x86_64_shadow_enter_asm(&active->shadow, shadow_pc);
     return reject("guest context did not take control");
@@ -1438,7 +1638,7 @@ static int start_guest(const WindowsWorkerOptions *options) {
                                                      MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     if (!guest_stack) return reject("cannot allocate the guest stack");
     GuestMemory *memory = &worker.image.memory;
-    memory->stack = (GuestRegion){{(uintptr_t)guest_stack}, GUEST_STACK_BYTES, GUEST_READ | GUEST_WRITE};
+    memory->stack = (GuestRegion){.start = {(uintptr_t)guest_stack}, .size = GUEST_STACK_BYTES, .permissions = GUEST_READ | GUEST_WRITE};
     GuestAddress entry, sp;
     int error = windows_image_build(&loader, &worker.program, &worker.image, guest_stack, &entry, &sp);
     if (error == -LINUX_E2BIG) return reject("guest arguments exceed stack capacity");

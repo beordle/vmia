@@ -29,9 +29,12 @@ static void change_end(LinuxAddressSpace *space) { kernel_rwlock_write_unlock(sp
 
 // ---- The host's side of core/mm.h: guest mappings are host mappings at the same addresses -------
 
+// Guest memory is never executable on the host: both engines run guest code only from their
+// translations (linux/engine.h), so a guest branch that left them (a far jump, say) would fault
+// rather than run the guest's code as it is. core/mm.h drops GUEST_EXEC once the engine's hooks are
+// set, but the program, its interpreter and the vDSO are mapped before that.
 static int host_protection(unsigned access) {
-    return (access & GUEST_READ ? PROT_READ : 0) | (access & GUEST_WRITE ? PROT_WRITE : 0) |
-           (access & GUEST_EXEC ? PROT_EXEC : 0);
+    return (access & GUEST_READ ? PROT_READ : 0) | (access & GUEST_WRITE ? PROT_WRITE : 0);
 }
 
 static int host_map(const MmSpace *space, uint64_t start, uint64_t size, unsigned access, unsigned flags,
@@ -213,7 +216,7 @@ int64_t linux_memory_map_stack(LinuxAddressSpace *space, uint64_t size) {
     // GuestMemory keeps the stack apart from the region list.
     int error = address < 0 ? 0 : mm_record_unmap(&space->memory, (uint64_t)address, size);
     if (error) address = error;
-    else if (address >= 0) space->memory.stack = (GuestRegion){{(uint64_t)address}, size, permissions};
+    else if (address >= 0) space->memory.stack = (GuestRegion){.start = {(uint64_t)address}, .size = size, .permissions = permissions};
     change_end(space);
     return address;
 }

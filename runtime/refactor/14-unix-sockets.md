@@ -288,7 +288,7 @@ Three operations, numbered after `IMPORT`:
 | `FETCH` = 3 | the hold id; `reserved` bit 0: release too | Linux: a `dup` travels with the reply; Windows: `DuplicateHandle` into the requester | the handle |
 | `RELEASE` = 4 | the hold id | closes its copy | 0 |
 
-The hold table is the broker's own (`KERNEL_BROKER_HOLDS` = 4096 handles; `ENOBUFS` beyond; the
+The hold table is the broker's own (`KERNEL_BROKER_HOLDS` = 32768 handles; `ENOBUFS` beyond; the
 Linux broker raises its `RLIMIT_NOFILE` to the hard limit). Ids are never reused within an
 instance. Members may fetch any hold of their instance (rule 1 of 13-broker.md: the instance is
 the trust boundary).

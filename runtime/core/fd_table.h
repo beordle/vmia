@@ -118,6 +118,12 @@ typedef struct KernelFileOps {
     // view. Optional.
     const unsigned char *(*view)(void *obj, size_t size);
     void (*unview)(const unsigned char *view, size_t size);
+    // The host memory object that holds the file's bytes (core/host_memory.h), for a mapping of
+    // its first `end` bytes: a handle of it in this process, which stays valid while the open file
+    // does (*handle), the object's size (*capacity: what a view of it may cover), and the inode the
+    // mapping is of, which a snapshot records (GuestRegion.object, *inode, never 0). What a tmpfs
+    // file maps (core/fs/tmpfs.h). Optional: NULL, or -LINUX_ENODEV, for a file without one.
+    int (*memory_object)(void *obj, uint64_t end, int64_t *handle, uint64_t *capacity, uint64_t *inode);
     void (*close)(void *obj);
 } KernelFileOps;
 

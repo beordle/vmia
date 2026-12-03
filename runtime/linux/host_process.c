@@ -1,6 +1,7 @@
 // The host processes of a Linux instance (host_process.h): liveness, parents, reaping, keepers.
 
 #include "host_process.h"
+#include "syscall_filter.h"
 #include "../core/sys_process.h"
 
 #include <errno.h>
@@ -111,6 +112,9 @@ static void close_all_but(int kept) {
 static int keeper_main(void *argument) {
     (void)argument;
     close_all_but(keeper.pidfd);
+    // The first worker starts its keeper before it installs its system call filter, which a clone
+    // without CLONE_THREAD does not share: the keeper installs its own (linux/syscall_filter.h).
+    if (linux_syscall_filter_install()) _exit(125);
     atomic_store(&keeper.closed, 1);
     syscall(SYS_futex, &keeper.closed, FUTEX_WAKE, 1, NULL, NULL, 0);
     prctl(PR_SET_NAME, "elfrun-keeper", 0, 0, 0);

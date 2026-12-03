@@ -27,12 +27,15 @@
 #define X86_CALL_SPACE 0
 #endif
 
-// Lock-free block lookup table: 2^16 entries of 16 bytes, {key, shadow_pc}, where key is the
-// two's complement negation of the guest RIP, so that `lea rcx, [rcx + rip]` is zero on a match
-// and translated code can test it with `jrcxz` without touching RFLAGS. The index is the low 16
-// bits of the RIP plus its byte-swapped bits 16..31 (x86_table_index), which `bswap`, `movzx` and
-// `lea` compute without touching RFLAGS either. An empty entry holds X86_TABLE_EMPTY_KEY, the key
-// of RIP 2^64 - 1, which no user-space code has.
+// Lock-free block lookup table: 2^16 entries of 8 bytes, each the address of a block's header
+// (below), as a cell holds one. The header's key, not the entry's place, says which guest RIP the
+// block is for: a key is the two's complement negation of the guest RIP, so that
+// `lea rcx, [rcx + rip]` is zero on a match and translated code can test it with `jrcxz` without
+// touching RFLAGS. So an entry is one 8-byte store, which other threads see whole, and a lookup
+// that loads it while the engine refills it for another RIP finds that RIP's key and misses. The
+// index is the low 16 bits of the RIP plus its byte-swapped bits 16..31 (x86_table_index), which
+// `bswap`, `movzx` and `lea` compute without touching RFLAGS either. An empty entry points to a
+// header with X86_TABLE_EMPTY_KEY, the key of RIP 2^64 - 1, which no user-space code has.
 #define X86_TABLE_BITS 16
 #define X86_TABLE_SIZE (1 << X86_TABLE_BITS)
 
@@ -68,6 +71,11 @@
 #define X86_XSAVE_BYTES 3072
 // Non-zero when the thread is to stop at a safe point before it enters translated code again.
 #define X86_SAFE_POINT 3336
+// Non-zero while the thread may run translated code (X86ThreadState.running); the engine's code
+// clears it as the thread enters it.
+#define X86_RUNNING 3340
+// Two slots for guest registers translated code keeps aside (X86ThreadState.stage).
+#define X86_STAGE 3344
 
 #define X86_TABLE_EMPTY_KEY 1
 
@@ -78,9 +86,5 @@
 // points to the header of the block the site last went to; the site checks that header's key
 // before probing the table (shadow_emit.c, emit_indirect_jump).
 #define X86_BLOCK_HEADER_BYTES 16
-
-// Size and field offsets of X86BlockEntry (16 bytes).
-#define X86_ENTRY_KEY 0
-#define X86_ENTRY_SHADOW 8
 
 #endif

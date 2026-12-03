@@ -28,7 +28,7 @@ static GuestRegion region;
 static GuestMemory memory;
 
 int main(void) {
-    region = (GuestRegion){{(uint64_t)(uintptr_t)guest}, sizeof(guest), GUEST_READ | GUEST_WRITE};
+    region = (GuestRegion){.start = {(uint64_t)(uintptr_t)guest}, .size = sizeof(guest), .permissions = GUEST_READ | GUEST_WRITE};
     memory = (GuestMemory){.regions = &region, .region_count = 1, .page_size = 4096};
     KernelProcess process = {.pid = 100, .host = &host, .memory = &memory};
     KernelTask task = {.process = &process, .tid = 100};

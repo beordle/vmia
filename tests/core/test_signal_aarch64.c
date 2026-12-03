@@ -61,7 +61,7 @@ static void post(KernelTask *task, int signal) {
 }
 
 int main(void) {
-    GuestRegion region = {{(uint64_t)(uintptr_t)stack}, sizeof(stack), GUEST_READ | GUEST_WRITE};
+    GuestRegion region = {.start = {(uint64_t)(uintptr_t)stack}, .size = sizeof(stack), .permissions = GUEST_READ | GUEST_WRITE};
     GuestMemory memory = {.regions = &region, .region_count = 1, .page_size = 4096};
     process = (KernelProcess){.machine = GUEST_AARCH64, .abi = &guest_abi_aarch64, .host = &fake_host,
                               .memory = &memory, .vdso_sigreturn = VDSO_SIGRETURN};
