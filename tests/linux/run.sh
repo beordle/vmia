@@ -322,14 +322,25 @@ done
 # controlling terminal of a login shell's job: ^C and ^Z typed at it reach the guest's foreground
 # job, not its parent. Linux's answers first.
 terminal() { python3 "$here/pty_expect.py" 30 expect:ready "send:\x03" expect:ready "send:\x1a" expect:done -- "$@" foreground; }
+# The guest's sessions are the instance's own, whatever host session the worker runs in: also as a
+# host session leader (setsid), where the host sees the workers' group as orphaned and would drop a
+# stop signal the guest's ^Z sends.
 expect tty-host 0 "$out/tty_host"
 expect_line tty-host stdout PASSED
+if command -v setsid >/dev/null 2>&1; then
+    expect tty-host-setsid 0 setsid -w "$out/tty_host"
+    expect_line tty-host-setsid stdout PASSED
+fi
 if command -v python3 >/dev/null 2>&1; then
     expect tty-host-terminal 0 terminal "$out/tty_host"
 fi
 for engine in shadow aot; do
     expect "$engine-tty" 0 env ELFRUN_ENGINE=$engine "$worker" "$out/tty"
     expect_line "$engine-tty" stdout PASSED
+    if command -v setsid >/dev/null 2>&1; then
+        expect "$engine-tty-setsid" 0 setsid -w env ELFRUN_ENGINE=$engine "$worker" "$out/tty"
+        expect_line "$engine-tty-setsid" stdout PASSED
+    fi
     if command -v python3 >/dev/null 2>&1; then
         expect "$engine-tty-terminal" 0 terminal env ELFRUN_ENGINE=$engine "$worker" "$out/tty"
         for check in terminal-sigint terminal-sigtstp terminal-foreground-only; do

@@ -89,7 +89,9 @@ typedef struct {
     uint8_t flags;      // KERNEL_PID_*
     int32_t status;     // process: its wait status, once it stopped, continued or ended
     _Atomic uint32_t events; // process: changes when one of its children does; waits sleep on it
-    uint32_t reserved;
+    // process: the signal its own default action is stopping it by (kernel_ptable_stopping), until
+    // its stop is reported (kernel_ptable_stopped); 0 for none.
+    uint32_t stop_signal;
     // What the host needs to reach it: for a process, its host process; for a thread, its host
     // process and its host thread. Opaque to core/ (a host pid, a Windows process id...).
     int64_t host, host_thread;
@@ -256,8 +258,15 @@ void kernel_ptable_exit(KernelProcessTable *table, int32_t pid, int32_t status);
 // are taken. Returns its pid, or 0 when the table does not know the host process.
 int32_t kernel_ptable_host_exited(KernelProcessTable *table, int64_t host, int32_t status, uint64_t user_ns,
                                   uint64_t system_ns);
-// Process `pid` stopped by signal `signal`, or (`signal` 0) continued: its parent is told.
-void kernel_ptable_stopped(KernelProcessTable *table, int32_t pid, int signal);
+// Process `pid` stops by the default action of `signal`, a stop signal, which the host carries out
+// with a stop of its own (SIGSTOP: on Linux, a host process group the host sees as orphaned would
+// drop SIGTSTP, SIGTTIN and SIGTTOU, and which group that is depends on the host session the
+// instance runs in, not on the guest's). Takes no lock: callable from a signal handler.
+void kernel_ptable_stopping(KernelProcessTable *table, int32_t pid, int signal);
+// Process `pid` stopped by signal `signal` (as its host process's wait status says), or
+// (`signal` 0) continued: its parent is told. A stop the process's own default action made
+// (kernel_ptable_stopping) is reported by the guest's signal. Returns the signal reported.
+int kernel_ptable_stopped(KernelProcessTable *table, int32_t pid, int signal);
 // Sets or clears one of KERNEL_PID_SUBREAPER and KERNEL_PID_NOCLDWAIT; returns whether it was set.
 int kernel_ptable_flag(KernelProcessTable *table, int32_t pid, unsigned flag, int set);
 

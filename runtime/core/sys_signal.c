@@ -164,6 +164,8 @@ static int stops_by_default(int signal) {
 static void default_action(KernelProcess *process, int signal) {
     if (ignored_by_default(signal)) return;
     if (!stops_by_default(signal)) kernel_process_robust_exit(process);
+    // The stop's signal is the table's to report, however the host stops the process.
+    else kernel_ptable_stopping(kernel_process_table(process), process->pid, signal);
     process->host->proc->default_action(signal);
 }
 
