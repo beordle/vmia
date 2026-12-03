@@ -10,6 +10,8 @@ core/elf.c
 core/guest_memory.c
 core/exec_hooks.c
 core/linux.c
+core/kernel_lock.c
+core/syscall_table.c
 core/vdso.c
 core/futex.c
 core/waiter.c
