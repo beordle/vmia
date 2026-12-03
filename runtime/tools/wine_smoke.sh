@@ -255,11 +255,12 @@ for line in 'client files checked' 'client daemon death checked' 'client umount 
 done
 
 # AF_UNIX sockets (refactor/14-unix-sockets.md): the instance's own, across guest processes; the
-# pathname sockets and the host file sent in SCM_RIGHTS are in the host directory every process
-# sees (/shared).
+# host file sent in SCM_RIGHTS is in the host directory every process sees (/shared). A host
+# directory cannot hold a socket node on Windows (90-known-defects.md, AF_UNIX), so the pathname
+# sockets are in the process's own /tmp, and the connection across fork uses an abstract name.
 "$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$repository/tests/linux/unix.c" -o "$out/unix"
 unix_command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='$prefix' WINEDEBUG=-all"
-unix_command="$unix_command '$wine' '$worker' run --mount '/shared=$shared' '$(windows_path "$out/unix")' all /shared"
+unix_command="$unix_command '$wine' '$worker' run --mount '/shared=$shared' '$(windows_path "$out/unix")' all /shared /tmp"
 status=0
 (cd "$out" && timeout "${TIMEOUT:-300}" sh -c "$unix_command") >"$out/unix.raw" 2>&1 </dev/null || status=$?
 tr -d '\r' <"$out/unix.raw" >"$out/unix.out"

@@ -2,11 +2,14 @@
 // tests/linux/run.sh on the host kernel first and then under the worker with each engine, and by
 // tools/wine_smoke.sh under the Windows worker:
 //
-//   unix all [DIRECTORY]
-//              every check below; pathname sockets and the host file sent in SCM_RIGHTS go in a
-//              new directory of DIRECTORY (/tmp by default), which every process must see (the
-//              Windows worker's /tmp is a tmpfs of each process). Prints "check NAME" for each
-//              group that held, then PASSED or FAILED.
+//   unix all [DIRECTORY [SOCKETS]]
+//              every check below; the host file sent in SCM_RIGHTS goes in a new directory of
+//              DIRECTORY (/tmp by default), which every process must see (the Windows worker's
+//              /tmp is a tmpfs of each process), and so do the pathname sockets, unless SOCKETS
+//              names another directory for them: one where sockets can be made but that only
+//              this process sees (the Windows worker's /tmp, since its host directories cannot
+//              hold a socket node); the connection across fork then uses an abstract name.
+//              Prints "check NAME" for each group that held, then PASSED or FAILED.
 //   unix hold  a socketpair with bytes queued, then "holding" and 20 seconds of sleep: a snapshot
 //              taken meanwhile is refused.
 //   unix pingpong [ROUNDS [SIZE]]
@@ -45,6 +48,8 @@ static int failures;
     } while (0)
 
 static char directory[200];
+static char sockets[200]; // where pathname sockets go
+static int sockets_shared = 1; // whether a fork child sees `sockets`
 
 static void passed(const char *name, int before) {
     if (failures == before) printf("check %s\n", name);
@@ -53,7 +58,7 @@ static void passed(const char *name, int before) {
 static socklen_t path_address(struct sockaddr_un *address, const char *name) {
     memset(address, 0, sizeof(*address));
     address->sun_family = AF_UNIX;
-    snprintf(address->sun_path, sizeof(address->sun_path), "%s/%s", directory, name);
+    snprintf(address->sun_path, sizeof(address->sun_path), "%s/%s", sockets, name);
     return (socklen_t)(offsetof(struct sockaddr_un, sun_path) + strlen(address->sun_path) + 1);
 }
 
@@ -312,8 +317,8 @@ static void check_names(void) {
 static void check_fork(void) {
     int before = failures;
     struct sockaddr_un address;
-    socklen_t length = path_address(&address, "forked");
-    unlink(address.sun_path);
+    socklen_t length = sockets_shared ? path_address(&address, "forked") : abstract_address(&address, "vmia-unix-forked");
+    if (sockets_shared) unlink(address.sun_path);
     int server = socket(AF_UNIX, SOCK_STREAM, 0);
     CHECK(bind(server, (struct sockaddr *)&address, length) == 0 && listen(server, 1) == 0);
     pid_t child = fork();
@@ -357,7 +362,7 @@ static void check_fork(void) {
     close(epoll);
     close(accepted);
     close(server);
-    unlink(address.sun_path);
+    if (sockets_shared) unlink(address.sun_path);
     passed("fork", before);
 }
 
@@ -609,14 +614,23 @@ int main(int argc, char **argv) {
         sleep(20);
         return 0;
     }
-    if (argc < 2 || argc > 3 || strcmp(argv[1], "all")) {
-        fprintf(stderr, "usage: unix all [DIRECTORY] | unix hold | unix pingpong [ROUNDS [SIZE]]\n");
+    if (argc < 2 || argc > 4 || strcmp(argv[1], "all")) {
+        fprintf(stderr, "usage: unix all [DIRECTORY [SOCKETS]] | unix hold | unix pingpong [ROUNDS [SIZE]]\n");
         return 2;
     }
-    snprintf(directory, sizeof(directory), "%s/unix-test-XXXXXX", argc == 3 ? argv[2] : "/tmp");
+    snprintf(directory, sizeof(directory), "%s/unix-test-XXXXXX", argc >= 3 ? argv[2] : "/tmp");
     if (!mkdtemp(directory)) {
         perror("mkdtemp");
         return 2;
+    }
+    strcpy(sockets, directory);
+    if (argc == 4) {
+        snprintf(sockets, sizeof(sockets), "%s/unix-sockets-XXXXXX", argv[3]);
+        if (!mkdtemp(sockets)) {
+            perror("mkdtemp");
+            return 2;
+        }
+        sockets_shared = 0;
     }
     check_stream();
     check_seqpacket();
@@ -628,6 +642,7 @@ int main(int argc, char **argv) {
     check_credentials();
     check_blocking();
     rmdir(directory);
+    if (!sockets_shared) rmdir(sockets);
     printf("%s\n", failures ? "FAILED" : "PASSED");
     return failures ? 1 : 0;
 }

@@ -616,7 +616,10 @@ static int install_right(UnixFile *self, const GuestSockets *sockets, const Kern
     }
     int64_t handle;
     int error = instance->fetch_handle(instance, right->hold, !peek, &handle);
-    if (error) return error;
+    if (error) {
+        kernel_unix_right_drop(view, right, peek); // the broker's copy goes too, if it is still there
+        return error;
+    }
     GuestFdResource resource;
     if ((error = instance->open_handle(instance, handle, right->open_flags, &resource))) return error;
     return guest_fd_add(sockets->files, resource, cloexec ? GUEST_FD_CLOEXEC : 0);

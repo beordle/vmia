@@ -1,7 +1,6 @@
 # AF_UNIX sockets in the kernel
 
-Status: design (this document), then implemented on the Linux worker and the Windows x64 worker;
-see "State" at the end.
+Status: implemented on the Linux worker and the Windows x64 worker; see section 12, "State".
 
 Every `AF_UNIX` socket of an instance is kernel state in the instance's shared memory
 (`KernelInstanceShared`, core/instance.h): its queues, its names, the files in flight in it and
@@ -323,3 +322,22 @@ restore, and a refusal while a host file is in flight (its broker copy does not 
 - A real program: python3 from an Alpine rootfs (`tests/linux/unix_demo.py`, run by
   `tests/linux/run.sh` when `ELFRUN_TEST_PYROOTFS` names one): a server on a path and a forked
   client, `SO_PEERCRED`, `socket.send_fds`/`recv_fds` of a pipe, and `socketserver`.
+
+## 12. State
+
+| Host | What works |
+| --- | --- |
+| Linux worker (both engines) | everything in sections 2 to 9: stream, seqpacket and dgram; pathname names on tmpfs, overlay and host directory mounts (the host's `mknod(S_IFSOCK)`), abstract names and autobind; connect and accept across fork; `SCM_RIGHTS` of host files, host pipes and sockets, the sender gone before the receive; `MSG_CTRUNC`, `MSG_PEEK`, `MSG_CMSG_CLOEXEC`; `SO_PEERCRED`, `SO_PASSCRED`/`SCM_CREDENTIALS`; cycles collected; `poll`, `select` and `epoll` woken from another process (`tests/linux/unix.c`; python3's `socket`, `send_fds`/`recv_fds` and `socketserver` with `tests/linux/unix_demo.py`) |
+| Windows x64 worker (wine) | the same, but pathname sockets only in a file system that can hold a socket node: the process's own tmpfs (`/tmp`), not a host directory mount (`windows/dir_fs.c` has no `mknod`; `bind` there is `EPERM`). Abstract names work across processes. `wine_smoke.sh` runs `tests/linux/unix.c` with its pathname sockets in `/tmp` |
+| Windows ARM64 worker | `socketpair` over a private area of the process (`kernel_unix_private`); no fork, so nothing crosses a process |
+| macOS | unchanged: host sockets (`macos/unix_message.c`, `macos/local_namespace.c`), until it has `KernelInstanceShared` |
+
+Performance (`tests/linux/unix.c pingpong 20000`, a socketpair stream between two processes,
+1-byte round trips, then 64 KiB writes; x86-64 Linux host): native Linux 3.6 µs per round trip
+and 13.5 GB/s; the Linux worker 33 µs and 3.1 GB/s with the shadow engine, 44 µs and 2.8 GB/s
+with AOT. A round trip is two cross-process wake-ups, each a doorbell ring, a futex wake of the
+relay thread and a local queue wake: two more thread hops than Linux's direct wake-up of the
+sleeper.
+
+What is missing is in 90-known-defects.md, "AF_UNIX".
+

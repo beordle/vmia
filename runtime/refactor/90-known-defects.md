@@ -227,6 +227,27 @@ Guest sockets are host sockets. Those on the guest's own addresses (loopback, th
 | `sethostname` and a per-instance identity | the identity is a build-time constant | an identity per instance, set by the launcher |
 | IPv6 on eth0, and the gateway over IPv6 | eth0 has no IPv6 address; an outside IPv6 socket reports `::` as its address | give eth0 an IPv6 address |
 
+## AF_UNIX (14-unix-sockets.md)
+
+`AF_UNIX` sockets are kernel state in the instance's shared memory (`core/net/unix.c`,
+`core/net/unix_socket.c`), woken across processes by `core/wake.c`, with host files in flight held
+by the broker. The Linux worker and the Windows x64 worker (wine) run the same test
+(`tests/linux/unix.c`). What is not done yet:
+
+| Gap | State | Handling |
+| --- | --- | --- |
+| macOS keeps host sockets | No `KernelInstanceShared` on macOS: `AF_UNIX` is still `GuestSockets.local_path` with `macos/local_namespace.c` and `macos/unix_message.c` for `SCM_RIGHTS`. A transition: the two implementations differ in names (host paths), credentials and snapshots | With the macOS instance, `Instance.unix_sockets` and delete the host path |
+| Windows host directories hold no socket node | `windows/dir_fs.c` has no `mknod`, so `bind` to a path on a host directory mount (`--mount`, the root) is `EPERM`; pathname sockets work on the process's tmpfs (`/tmp`), which no other process sees, so a pathname socket cannot be reached from another process on Windows. Abstract names work across processes. `wine_smoke.sh` runs the pathname checks in `/tmp` and the fork check with an abstract name | `mknod(S_IFSOCK)` in dir_fs as an `IO_REPARSE_TAG_AF_UNIX` reparse point (what Windows' own `AF_UNIX` makes), reported `S_IFSOCK` by `nt_stat`; check what wine supports |
+| Windows ARM64 | No instance: `socketpair` uses a private area of the process (`kernel_unix_private`), `socket(AF_UNIX)` is `EAFNOSUPPORT` | With an instance on that worker |
+| Snapshots | A snapshot refuses while the process holds an `AF_UNIX` socket (`snapshot-unix` in `tests/linux/run.sh`); nothing is lost silently | Save the area's records and chunks in use, endpoint references in the descriptor records, re-identify path bindings at restore, refuse while a host file is in flight (14-unix-sockets.md, section 10) |
+| Latency | A socketpair ping-pong between two processes takes about 33 µs per round trip on the Linux worker against 3.6 µs natively (3.1 GB/s against 13.5 GB/s for 64 KiB writes): each wake-up crosses the relay thread of the receiving process | Let a blocked thread sleep on the shared point itself (a futex on the endpoint's word on Linux) when it is its process's only waiter, and keep the relay for poll and epoll |
+| Credentials | `kernel_unix_credentials` takes uid and gid from `guest_effective_uid()`/`guest_effective_gid()`, the process's, not the calling thread's | Change only that function when per-thread credentials land |
+| Files that cannot travel | `SCM_RIGHTS` of a process-scoped kernel object fails the whole `sendmsg` with `EOPNOTSUPP`: epoll, eventfd, timerfd, signalfd, inotify, `core/pipe.c` pipes, procfs and sysfs files, tmpfs files on Windows, `/dev/fuse`, FUSE files, internet and netlink sockets. Linux passes any open file. Host files, host pipes and `AF_UNIX` sockets travel | Make those objects instance-scoped (or hold their state in the instance) one kind at a time |
+| Unsupported options | `MSG_OOB` (`EOPNOTSUPP` on send, `EINVAL` on receive), `SO_PEEK_OFF`, `SO_PEERSEC`/`SCM_SECURITY`, `SO_PEERGROUPS`, `SIOCOUTQ`; `SO_LINGER`, `SO_RCVLOWAT` and the like are accepted and ignored | When a program needs them |
+| `/dev/fuse` readiness | `poll`/`epoll` on `/dev/fuse` is not on `core/wake.h` yet (FUSE section below) | Give the channel a wake point |
+| Capacities | `core/instance_limits.h`: 1024 endpoints (`ENFILE`), 8192 queued messages and 16 MiB of queued bytes (`ENOBUFS`), 4096 files in flight (`ENOBUFS`), 4096 (socket, process) holds (`ENFILE`; at fork the child's descriptors beyond close), 16 users with files in flight (`ETOOMANYREFS`), 1024 wake doorbells (beyond, a process is woken only by its own); the broker holds 4096 handles (`ENOBUFS`) | Raise them, or let the area grow, when a workload needs it |
+| One lock for the area | Every operation takes the area's lock word, also while bytes are copied between a queue and the caller (at most the socket's buffer): sockets of unrelated processes contend | A lock per endpoint pair, with the name index and the collector under the area's |
+
 ## FUSE (12-fuse.md)
 
 A FUSE daemon is an ordinary guest process: `/dev/fuse` (10:229), `mount(2)`/`umount2(2)` and the instance's mount namespace are core code (`core/fs/fuse/`, `core/channel.c`, `core/mount_space.c`, `core/sys_mount.c`) over `KernelInstanceShared`; the Linux worker and the Windows x64 worker (wine) run the same end-to-end test (`tests/linux/fuse.c`). What is not done yet:
