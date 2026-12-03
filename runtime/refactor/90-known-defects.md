@@ -130,7 +130,7 @@
 | --- | --- | --- |
 | Windows x64 影子构建接入翻译缓存和指令策略 | `windows/worker.c` 的 `X86ShadowHost` 没有设 `cache_load`/`cache_store`、`policy`、`insn`；也没有调用 `x86_shadow_translate_image` | 单独立项：Win32 版内容缓存（`%LOCALAPPDATA%\elfrun`，`MoveFileEx` 原子替换），worker 增加 `aot` 模式 |
 | Windows 模式 (i)（构建期 profile 改写）改由 AOT 模式取代 | 仍是独立实现，见 05-engine.md | 阶段 5 |
-| 快照 | 安全点已具备（系统调用、陷入、查找未命中时 guest 寄存器都在 `X86ThreadState`），任一线程可用 `x86_shadow_request_safe_point` 加宿主的打断让另一线程停到安全点（Linux worker 的 `kick`，`execve` 用它结束其他线程）；core 尚不能序列化内存映射和 fd 表 | 单独立项 |
+| 快照 | 安全点已具备（系统调用、陷入、查找未命中时 guest 寄存器都在 `X86ThreadState`），任一线程可用 `x86_shadow_request_safe_point` 加宿主的打断让另一线程停到安全点（Linux worker 的 `kick`，`execve` 用它结束其他线程）；guest 看到的 CPU 已可记录和检查（`abi/cpu_model.h` 的 `GuestCpuModel`、`guest_cpu_model_check`，见 05-engine.md"guest 的 CPU 模型"），跨机器恢复要求 guest 以具名基线启动（Linux worker 的 `ELFRUN_CPU`；默认的 `host` 只能在同型号机器上恢复）；core 尚不能序列化内存映射和 fd 表。CPU 模型尚缺：不问 CPUID 就执行的 AVX-512 等指令不被拦截；x86-64 信号帧的 xstate 仍按宿主；aarch64 宿主的特性无法探测（`guest_cpu_host` 返回 -1）；Windows x64 worker 不能选基线（没有指令策略） | 单独立项 |
 | 间接分支的剩余开销 | 内联查表、8 字节压返回地址、每个跳转点的格子之后（05-engine.md，翻译器第 5 版），qsort 是宿主的 1.5 倍，函数指针调用约 2 倍，直接调用加返回约 2 倍。剩下的是每次 `ret` 和间接跳转十几条指令，以及经内存的 `jmp [rsp - 160]` | (1) 返回地址栈：针对多态的 `ret`（被很多地方调用的函数），`call` 时记下（guest 返回地址，影子返回点），`ret` 先比对栈顶；(2) 改写代码的内联缓存（命中时直接 `jmp rel32`）：要处理跨核改写代码的同步和 AOT 补丁表，收益只在单一目标的跳转点，先用真实负载（rootfs 里的 busybox、python）的 perf 数据确认值得再做 |
 | 动态加载的库也做 AOT | `x86_shadow_translate_image` 以镜像为单位，但目前只对启动时的主程序调用；`ld.so` 之后 `mmap` 的库在首次跳入时按影子方式翻译 | 随根文件系统和动态链接（06-hosts.md 6.3）：可执行的文件映射建立时调用 |
 | vDSO 的 AOT | vDSO 在首次调用时翻译 | 低优先级 |

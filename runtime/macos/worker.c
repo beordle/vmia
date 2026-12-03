@@ -8,6 +8,7 @@
 #include "process.h"
 #include "syscall_entry.h"
 #include "../abi/aarch64/context.h"
+#include "../abi/cpu_model.h"
 #include "../core/elf_rebase.h"
 #include "../core/errno_map.h"
 #include "../core/vdso.h"
@@ -1340,8 +1341,12 @@ static const char *install_program(InputProgram *input, const char *execfn, size
     execution.memory.stack = (GuestRegion){{(uintptr_t)stack}, GUEST_STACK_SIZE, GUEST_READ | GUEST_WRITE};
     unsigned char random[16];
     arc4random_buf(random, sizeof(random));
+    GuestCpuModel cpu;
+    GuestCpuAux cpu_aux;
+    guest_cpu_model_default(GUEST_AARCH64, &cpu);
+    guest_cpu_auxv(&cpu, &cpu_aux);
     if (guest_initial_stack(&input->program->image, execution.memory.stack, stack,
-                            execution.memory.page_size, interpreter_base, execution.vdso, 0, random,
+                            execution.memory.page_size, interpreter_base, execution.vdso, &cpu_aux, random,
                             execfn, argc, argv, envc, envp, sp))
         return "guest arguments exceed stack capacity";
     return NULL;

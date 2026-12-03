@@ -63,6 +63,9 @@ typedef struct {
     // The path an open host file has, for readlink("/proc/self/fd/N") of the files no mount
     // describes; optional.
     int (*describe_host_fd)(GuestFdResource resource, char *out, size_t cap);
+    // The guest CPU's features as /proc/cpuinfo lists them (abi/cpu_model.h,
+    // guest_cpu_features_text); NULL for a fixed list. Lives as long as the process.
+    const char *cpu_features;
     char exe_path[KERNEL_PATH_MAX];
     // The executable, open: what opening the magic link exe yields; optional.
     GuestFileDescription *exe_file;

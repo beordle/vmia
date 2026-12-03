@@ -5,7 +5,6 @@
 
 #include <stdlib.h>
 #include <string.h>
-#include <sys/auxv.h>
 #include <sys/mman.h>
 #include <sys/random.h>
 
@@ -96,7 +95,8 @@ static int64_t install_vdso(LinuxAddressSpace *space) {
     return error ? error : address;
 }
 
-int linux_program_install(LinuxAddressSpace *space, LinuxPreparedProgram *prepared, LinuxProgram *out) {
+int linux_program_install(LinuxAddressSpace *space, LinuxPreparedProgram *prepared, const GuestCpuAux *cpu,
+                          LinuxProgram *out) {
     KernelProgram *program = &prepared->program;
     KernelExec *exec = &program->exec;
     // The layout Linux uses: the stack at the top, a position-independent program two thirds of
@@ -133,7 +133,7 @@ int linux_program_install(LinuxAddressSpace *space, LinuxPreparedProgram *prepar
     GuestAddress sp;
     if (guest_initial_stack(&program->image, space->memory.stack, (unsigned char *)(uintptr_t)stack,
                             space->memory.page_size, interpreter_base, (GuestAddress){(uint64_t)vdso},
-                            getauxval(AT_HWCAP), random, exec->path, exec->argc, exec->argv, exec->envc, exec->envp,
+                            cpu, random, exec->path, exec->argc, exec->argv, exec->envc, exec->envp,
                             &sp))
         return -LINUX_E2BIG;
     out->sp = sp.value;

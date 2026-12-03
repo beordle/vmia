@@ -146,12 +146,16 @@ static char *cpuinfo(const KernelProcFs *fs, size_t *length) {
     Text text;
     if (!text_start(&text)) return NULL;
     int failed = 0;
+    int aarch64 = fs->machine == GUEST_AARCH64;
+    const char *features = fs->cpu_features ? fs->cpu_features
+                           : aarch64        ? "fp asimd aes pmull sha1 sha2 crc32"
+                                            : "fpu sse sse2 ssse3 sse4_1 sse4_2 popcnt avx";
     for (int cpu = 0; cpu < online_cpus() && !failed; ++cpu)
-        failed = fs->machine == GUEST_AARCH64
-            ? text_append(&text, "processor\t: %d\nBogoMIPS\t: 48.00\nFeatures\t: fp asimd aes pmull sha1 sha2 crc32\n"
-                                 "CPU implementer\t: 0x41\nCPU architecture: 8\n\n", cpu)
+        failed = aarch64
+            ? text_append(&text, "processor\t: %d\nBogoMIPS\t: 48.00\nFeatures\t: %s\n"
+                                 "CPU implementer\t: 0x41\nCPU architecture: 8\n\n", cpu, features)
             : text_append(&text, "processor\t: %d\nvendor_id\t: GenuineIntel\nmodel name\t: VMIA Virtual x86_64 CPU\n"
-                                 "cpu MHz\t\t: 3000.000\nflags\t\t: fpu sse sse2 ssse3 sse4_1 sse4_2 popcnt avx\n\n", cpu);
+                                 "cpu MHz\t\t: 3000.000\nflags\t\t: %s\n\n", cpu, features);
     return text_finish(&text, failed, length);
 }
 

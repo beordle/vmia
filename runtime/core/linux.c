@@ -372,13 +372,14 @@ static void put_strings(GuestRegion stack, unsigned char *storage, size_t *curso
 }
 
 int guest_initial_stack(const ElfImage *image, GuestRegion stack, unsigned char *storage,
-                        size_t page_size, GuestAddress interpreter_base, GuestAddress vdso, uint64_t hwcap,
+                        size_t page_size, GuestAddress interpreter_base, GuestAddress vdso, const GuestCpuAux *cpu,
                         const unsigned char random[16],
                         const char *execfn, size_t argc, char *const argv[],
                         size_t envc, char *const envp[], GuestAddress *sp) {
     // argc, argv, envp, and Linux auxv. Strings live above the aligned table.
-    enum { AUX_WORDS = 26, AT_HWCAP = 16, AT_SYSINFO_EHDR = 33 };
-    size_t fixed_words = 3 + AUX_WORDS + 2 + (vdso.value ? 2 : 0) + (hwcap ? 2 : 0);
+    enum { AUX_WORDS = 26, AT_PLATFORM = 15, AT_HWCAP = 16, AT_HWCAP2 = 26, AT_SYSINFO_EHDR = 33 };
+    const char *platform = cpu && cpu->platform ? cpu->platform : NULL;
+    size_t fixed_words = 3 + AUX_WORDS + 2 + (vdso.value ? 2 : 0) + (cpu ? 4 : 0) + (platform ? 2 : 0);
     size_t max_words = stack.size / sizeof(uint64_t);
     if (!argc || stack.size < 16 || argc > max_words || envc > max_words - argc ||
         max_words - argc - envc < fixed_words)
@@ -386,9 +387,11 @@ int guest_initial_stack(const ElfImage *image, GuestRegion stack, unsigned char 
     size_t words_size = (argc + envc + fixed_words) * sizeof(uint64_t);
     size_t random_start = (size_t)stack.size - 16;
     size_t execfn_size = strlen(execfn) + 1;
-    if (execfn_size > random_start) return -1;
+    size_t platform_size = platform ? strlen(platform) + 1 : 0;
+    if (execfn_size + platform_size > random_start) return -1;
     size_t execfn_start = random_start - execfn_size;
-    size_t args_start = execfn_start;
+    size_t platform_start = execfn_start - platform_size;
+    size_t args_start = platform_start;
     if (measure_strings(&args_start, argc, argv) || measure_strings(&args_start, envc, envp) ||
         words_size > args_start)
         return -1;
@@ -399,6 +402,7 @@ int guest_initial_stack(const ElfImage *image, GuestRegion stack, unsigned char 
     put_strings(stack, storage, &cursor, &words, argc, argv);
     put_strings(stack, storage, &cursor, &words, envc, envp);
     memcpy(storage + execfn_start, execfn, execfn_size);
+    if (platform) memcpy(storage + platform_start, platform, platform_size);
     memcpy(storage + random_start, random, 16);
     const uint64_t auxv[] = {
         3, image->phdr.value, 4, image->phentsize, 5, image->phnum, 6, page_size,
@@ -409,9 +413,15 @@ int guest_initial_stack(const ElfImage *image, GuestRegion stack, unsigned char 
     _Static_assert(sizeof(auxv) / sizeof(auxv[0]) == AUX_WORDS, "initial auxv size");
     memcpy(words, auxv, sizeof(auxv));
     words += AUX_WORDS;
-    if (hwcap) {
+    if (cpu) {
         *words++ = AT_HWCAP;
-        *words++ = hwcap;
+        *words++ = cpu->hwcap;
+        *words++ = AT_HWCAP2;
+        *words++ = cpu->hwcap2;
+    }
+    if (platform) {
+        *words++ = AT_PLATFORM;
+        *words++ = stack.start.value + platform_start;
     }
     if (vdso.value) {
         *words++ = AT_SYSINFO_EHDR;

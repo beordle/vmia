@@ -9,6 +9,7 @@
 #include "signals.h"
 #include "threads.h"
 #include "win_hal.h"
+#include "../abi/cpu_model.h"
 #include "../abi/guest_abi.h"
 #include "../abi/x86_64/context.h"
 #include "../core/abi_wire.h"
@@ -399,8 +400,13 @@ static int build_program(KernelProgram *program, WindowsImage *candidate, unsign
     unsigned char random[16];
     if (!error && BCryptGenRandom(NULL, random, sizeof(random), BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0)
         error = -LINUX_EIO;
+    // Guest code runs CPUID as it is: the guest sees the host's CPU (abi/cpu_model.h).
+    GuestCpuModel cpu;
+    GuestCpuAux cpu_aux;
+    const GuestCpuAux *aux = guest_cpu_model_default(GUEST_X86_64, &cpu) ? NULL : &cpu_aux;
+    if (aux) guest_cpu_auxv(&cpu, &cpu_aux);
     if (!error && guest_initial_stack(&program->image, candidate->memory.stack, stack, candidate->memory.page_size,
-                                      interpreter_base, candidate->vdso, 0, random, exec->path, exec->argc,
+                                      interpreter_base, candidate->vdso, aux, random, exec->path, exec->argc,
                                       exec->argv, exec->envc, exec->envp, sp))
         error = -LINUX_E2BIG;
     return error;
