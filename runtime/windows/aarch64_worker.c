@@ -742,11 +742,11 @@ int windows_run_worker(const WindowsWorkerOptions *options) {
     // Held until the guest runs: opening the program can block, which drops it (win_arm64_hooks).
     AcquireSRWLockExclusive(&win_engine.lock);
     kernel_futex_init(&win_engine.futex);
-    win_engine.image.memory.page_size = FN_PAGE_SIZE;
 
     guest_fd_table_init(&win_engine.files);
     windows_events_init(&win_engine.files, &win_engine.lock, NULL);
-    const char *failure = windows_mounts_from_options(&win_engine.mounts, options);
+    const char *failure = windows_image_set_page_size(&win_engine.image, &guest_abi_aarch64);
+    if (!failure) failure = windows_mounts_from_options(&win_engine.mounts, options);
     if (!failure)
         failure = windows_mounts_mount(&win_engine.mounts, &win_engine.kernel_files, &win_engine.files, GUEST_AARCH64,
                                        &win_engine.image.memory, win_vfs_pid, win_vfs_ppid, &win_arm64_hooks);

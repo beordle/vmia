@@ -93,6 +93,7 @@ kernel 不再有按架构区分的入口函数。架构差异全部在 `task->pr
 ```c
 typedef struct GuestAbi {
     GuestMachine machine;
+    size_t page_size; // guest 页大小（AT_PAGESZ）：x86-64 4K，aarch64 16K，与宿主无关（04-kernel.md 4e）
     // syscall 号到描述表下标的映射。
     const uint16_t *syscall_index;
     size_t syscall_count;

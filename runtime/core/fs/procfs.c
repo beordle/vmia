@@ -254,10 +254,13 @@ static char *generate(const KernelProcFs *fs, const char *path, size_t *length, 
     }
     if (!strcmp(sub, "auxv")) {
         *ino = 1111;
-        static const uint64_t auxv[4] = {6, 4096, 0, 0}; // AT_PAGESZ, AT_NULL
-        char *copy = malloc(sizeof(auxv));
-        if (copy) memcpy(copy, auxv, sizeof(auxv));
-        *length = sizeof(auxv);
+        // AT_PAGESZ with the guest's page size (GuestAbi.page_size) where there is guest memory,
+        // then AT_NULL.
+        uint64_t auxv[4] = {0}, *end = auxv;
+        if (fs->memory) *end++ = 6, *end++ = fs->memory->page_size;
+        *length = (size_t)(end + 2 - auxv) * sizeof(*auxv);
+        char *copy = malloc(*length);
+        if (copy) memcpy(copy, auxv, *length);
         return copy;
     }
     return NULL;

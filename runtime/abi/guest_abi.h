@@ -35,6 +35,11 @@ typedef enum {
 
 typedef struct GuestAbi {
     GuestMachine machine;
+    // The guest's page size (AT_PAGESZ), the unit of its mappings: 4 KiB on x86-64, 16 KiB on
+    // aarch64. It belongs to the guest architecture, not to the host, so that a process lays out
+    // its memory the same way on every host and a snapshot taken on one host restores on another
+    // (refactor/04-kernel.md, 4e). Each worker sets GuestMemory.page_size to it.
+    size_t page_size;
     size_t min_signal_stack; // MINSIGSTKSZ: the smallest alternate stack sigaltstack takes
     uint64_t (*stack_pointer)(const GuestContext *regs);
     void (*set_stack_pointer)(GuestContext *regs, uint64_t sp);
@@ -54,6 +59,15 @@ typedef struct GuestAbi {
     // alternate stack it saved. 0 or -EFAULT.
     int (*signal_frame_pop)(const GuestMemory *memory, GuestContext *regs, uint64_t *mask, LinuxStackT *altstack);
 } GuestAbi;
+
+// Whether a host whose pages are `host_page` bytes can run guests of `abi`: its pages must divide
+// the guest's, so that each guest page is whole host pages that map, unmap and change protection
+// together. NULL when it can; otherwise why not, for the worker to report before the guest starts.
+static inline const char *guest_abi_check_host_page(const GuestAbi *abi, size_t host_page) {
+    if (host_page && host_page <= abi->page_size && !(abi->page_size % host_page)) return NULL;
+    return abi->machine == GUEST_AARCH64 ? "the host's page size does not divide the aarch64 guest's 16 KiB pages"
+                                         : "the host's page size does not divide the x86-64 guest's 4 KiB pages";
+}
 
 extern const GuestAbi guest_abi_x86_64;
 extern const GuestAbi guest_abi_aarch64;

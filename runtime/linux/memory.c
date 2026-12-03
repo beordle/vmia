@@ -15,8 +15,8 @@
 
 static const uint64_t low_2g = UINT64_C(0x80000000);
 
-void linux_memory_init(LinuxAddressSpace *space, uint64_t low, uint64_t high) {
-    *space = (LinuxAddressSpace){.memory = {.page_size = 4096}, .low = low, .high = high};
+void linux_memory_init(LinuxAddressSpace *space, size_t page_size, uint64_t low, uint64_t high) {
+    *space = (LinuxAddressSpace){.memory = {.page_size = page_size}, .low = low, .high = high};
     pthread_rwlock_init(&space->lock, NULL);
 }
 

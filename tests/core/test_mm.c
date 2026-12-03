@@ -1,9 +1,11 @@
 // Region bookkeeping, free-range search, the memory system calls and the guest address layout
-// (core/mm.c).
+// (core/mm.c), with x86-64's 4 KiB pages and with aarch64's 16 KiB guest pages on a host with
+// smaller ones.
 
 #include "check.h"
 #include "errno_map.h"
 #include "mm.h"
+#include "abi/guest_abi.h"
 
 #include <stdlib.h>
 
@@ -25,17 +27,24 @@ static uint64_t tracked_bytes(const GuestMemory *memory) {
 }
 
 // A host whose mappings exist only in the region list: it records what it was asked to do and
-// refuses, as taken by something else, the range starting at `taken`.
-static uint64_t taken, maps, moves;
+// refuses, as taken by something else, the range starting at `taken`. It counts the ranges it is
+// given that are not whole guest pages: core/mm.h promises none.
+static uint64_t taken, maps, moves, unaligned;
+
+static void check_pages(const MmSpace *space, uint64_t start, uint64_t size) {
+    uint64_t mask = space->memory->page_size - 1;
+    if ((start & mask) || (size & mask) || !size) ++unaligned;
+}
 
 static int fake_map(const MmSpace *space, uint64_t start, uint64_t size, unsigned access, unsigned flags,
                     const MmSource *source, uint64_t offset) {
-    (void)space, (void)size, (void)access, (void)flags, (void)source, (void)offset;
+    (void)access, (void)flags, (void)source, (void)offset;
+    check_pages(space, start, size);
     ++maps;
     return start == taken ? -LINUX_EEXIST : 0;
 }
 static int fake_change(const MmSpace *space, uint64_t start, uint64_t size) {
-    (void)space, (void)start, (void)size;
+    check_pages(space, start, size);
     return 0;
 }
 static int fake_protect(const MmSpace *space, uint64_t start, uint64_t size, unsigned access) {
@@ -48,7 +57,9 @@ static int fake_advise(const MmSpace *space, uint64_t start, uint64_t size, uint
 }
 static int fake_move(const MmSpace *space, uint64_t old, uint64_t old_size, uint64_t to, uint64_t new_size,
                      unsigned flags) {
-    (void)space, (void)old, (void)old_size, (void)to, (void)new_size, (void)flags;
+    (void)flags;
+    check_pages(space, old, old_size);
+    check_pages(space, to, new_size);
     ++moves;
     return 0;
 }
@@ -210,6 +221,96 @@ static void layout(void) {
     free(wide_memory.regions);
 }
 
+// The page size belongs to the guest's ABI, and a host with smaller pages runs it.
+static void abi_page_sizes(void) {
+    CHECK_EQ(guest_abi_x86_64.page_size, 4096);
+    CHECK_EQ(guest_abi_aarch64.page_size, 16384);
+    CHECK(!guest_abi_check_host_page(&guest_abi_x86_64, 4096));
+    CHECK(guest_abi_check_host_page(&guest_abi_x86_64, 16384));
+    CHECK(!guest_abi_check_host_page(&guest_abi_aarch64, 4096));
+    CHECK(!guest_abi_check_host_page(&guest_abi_aarch64, 16384));
+    CHECK(guest_abi_check_host_page(&guest_abi_aarch64, 65536));
+    CHECK(guest_abi_check_host_page(&guest_abi_aarch64, 0));
+}
+
+// aarch64's 16 KiB guest pages, whatever the host's are: addresses that are only 4 KiB aligned
+// are EINVAL, lengths round up to 16 KiB, and partial changes split mappings at 16 KiB.
+static void large_guest_pages(void) {
+    enum { GPAGE = 16384, SMALL = 4096 };
+    GuestMemory memory = {.page_size = guest_abi_aarch64.page_size};
+    MmSpace space = {.memory = &memory, .low = LOW, .high = HIGH, .host = &fake_host};
+    unaligned = 0;
+
+    // A one-byte mapping takes a whole guest page at a guest-page boundary.
+    uint64_t args[6] = {0, 1, PROT_RW, ANONYMOUS_PRIVATE, 0, 0};
+    int64_t one = mm_map(&space, args, NULL);
+    CHECK_EQ(one, HIGH - GPAGE);
+    CHECK_EQ(tracked_bytes(&memory), GPAGE);
+    // A hint inside a guest page is rounded down to it.
+    args[0] = LOW + GPAGE + SMALL;
+    args[1] = 3 * GPAGE - SMALL;
+    int64_t block = mm_map(&space, args, NULL);
+    CHECK_EQ(block, LOW + GPAGE);
+    CHECK_EQ(tracked_bytes(&memory), 4 * GPAGE);
+    // MAP_FIXED and file offsets need guest-page alignment, not the host's.
+    uint64_t fixed[6] = {LOW + 8 * GPAGE + SMALL, GPAGE, PROT_RW, ANONYMOUS_PRIVATE | FIXED, 0, 0};
+    CHECK_EQ(mm_map(&space, fixed, NULL), -LINUX_EINVAL);
+    uint64_t file[6] = {0, GPAGE, PROT_RW, 0x02, 0, SMALL};
+    MmSource source = {.host_file = -1};
+    CHECK_EQ(mm_map(&space, file, &source), -LINUX_EINVAL);
+
+    // munmap and mprotect: a start inside a guest page is EINVAL; a short length covers the page.
+    CHECK_EQ(mm_unmap(&space, (uint64_t)block + SMALL, SMALL), -LINUX_EINVAL);
+    CHECK_EQ(mm_protect(&space, (uint64_t)block + SMALL, SMALL, 1), -LINUX_EINVAL);
+    CHECK_EQ(mm_protect(&space, (uint64_t)block + GPAGE, 1, 1), 0);
+    CHECK_EQ(memory.region_count, 4);
+    CHECK_EQ(permissions_at(&memory, (uint64_t)block + GPAGE - 1), RW | GUEST_ANONYMOUS);
+    CHECK_EQ(permissions_at(&memory, (uint64_t)block + GPAGE), GUEST_READ | GUEST_ANONYMOUS);
+    CHECK_EQ(permissions_at(&memory, (uint64_t)block + 2 * GPAGE - 1), GUEST_READ | GUEST_ANONYMOUS);
+    CHECK_EQ(permissions_at(&memory, (uint64_t)block + 2 * GPAGE), RW | GUEST_ANONYMOUS);
+    CHECK_EQ(mm_unmap(&space, (uint64_t)block + GPAGE, SMALL), 0);
+    CHECK_EQ(permissions_at(&memory, (uint64_t)block + 2 * GPAGE - 1), 0);
+    CHECK_EQ(permissions_at(&memory, (uint64_t)block + 2 * GPAGE), RW | GUEST_ANONYMOUS);
+    CHECK_EQ(tracked_bytes(&memory), 3 * GPAGE);
+    CHECK_EQ(mm_advise(&space, (uint64_t)block + SMALL, SMALL, 4), -LINUX_EINVAL);
+    CHECK_EQ(mm_advise(&space, (uint64_t)block, 1, 4), 0);
+
+    // mremap: the old address must be guest-page aligned, and the sizes round to guest pages.
+    uint64_t remap[6] = {(uint64_t)one + SMALL, SMALL, 2 * SMALL, 1, 0, 0};
+    CHECK_EQ(mm_remap(&space, remap), -LINUX_EINVAL);
+    remap[0] = (uint64_t)one;
+    CHECK_EQ(mm_remap(&space, remap), one); // 4 KiB to 8 KiB: still one guest page
+    remap[2] = GPAGE + 1;
+    int64_t grown = mm_remap(&space, remap);
+    CHECK(grown > 0 && !((uint64_t)grown & (GPAGE - 1)));
+    CHECK_EQ(permissions_at(&memory, (uint64_t)grown + 2 * GPAGE - 1), RW | GUEST_ANONYMOUS);
+    CHECK_EQ(permissions_at(&memory, (uint64_t)grown + 2 * GPAGE), 0);
+
+    // mincore: guest-page aligned starts, and a short length covers the guest page.
+    CHECK_EQ(mm_mincore(&space, (uint64_t)block + SMALL, SMALL, 0), -LINUX_EINVAL);
+    CHECK_EQ(mm_mincore(&space, (uint64_t)block + GPAGE, 1, 0), -LINUX_ENOMEM);
+
+    // brk grows and shrinks in guest pages.
+    uint64_t start = LOW + 0x100000, brk = start;
+    CHECK_EQ(mm_brk(&space, start, &brk, start + 1), start + 1);
+    CHECK_EQ(permissions_at(&memory, start + GPAGE - 1), RW | GUEST_ANONYMOUS);
+    CHECK_EQ(permissions_at(&memory, start + GPAGE), 0);
+    CHECK_EQ(mm_brk(&space, start, &brk, start + GPAGE + SMALL), start + GPAGE + SMALL);
+    CHECK_EQ(permissions_at(&memory, start + 2 * GPAGE - 1), RW | GUEST_ANONYMOUS);
+    CHECK_EQ(mm_brk(&space, start, &brk, start + SMALL), start + SMALL);
+    CHECK_EQ(permissions_at(&memory, start + GPAGE), 0);
+    CHECK_EQ(permissions_at(&memory, start), RW | GUEST_ANONYMOUS);
+
+    // The free-range search keeps guest-page alignment below a mapping that ends mid-page.
+    GuestMemory search = {.page_size = GPAGE};
+    CHECK_EQ(mm_record_map(&search, 0xf0000 + SMALL, SMALL, RW), 0);
+    CHECK_EQ(mm_find_free(&search, 0x10000, 0xf4000, GPAGE), 0xf0000 - GPAGE);
+
+    CHECK_EQ(unaligned, 0);
+    free(memory.regions);
+    free(search.regions);
+}
+
 int main(void) {
     GuestMemory memory = empty();
 
@@ -282,5 +383,7 @@ int main(void) {
     free(search.regions);
     system_calls();
     layout();
+    abi_page_sizes();
+    large_guest_pages();
     return check_result();
 }

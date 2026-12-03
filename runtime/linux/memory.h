@@ -23,7 +23,9 @@ typedef struct {
     pthread_rwlock_t lock;
 } LinuxAddressSpace;
 
-void linux_memory_init(LinuxAddressSpace *space, uint64_t low, uint64_t high);
+// An empty space with the guest's pages of `page_size` bytes (GuestAbi.page_size) and the window
+// [low, high), both page aligned.
+void linux_memory_init(LinuxAddressSpace *space, size_t page_size, uint64_t low, uint64_t high);
 
 // For readers that do not hold the process lock. Writers (the functions below) must not be
 // called while holding it.
