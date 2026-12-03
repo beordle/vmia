@@ -241,6 +241,12 @@ static int sysfs_node_of(void *fs, const GuestFdResource *file, KernelFsNode *ou
     return node_of(sys_entries, file, out);
 }
 
+static int sysfs_snapshot(void *fs, KernelFsSnapshot *out) {
+    (void)fs;
+    strcpy(out->kind, "sysfs");
+    return 0;
+}
+
 const KernelFsOps kernel_sysfs_ops = {
     .open = sysfs_open,
     .stat = sysfs_stat,
@@ -248,6 +254,7 @@ const KernelFsOps kernel_sysfs_ops = {
     .describe = kernel_generated_describe,
     .node_of = sysfs_node_of,
     .node_release = kernel_generated_node_release,
+    .snapshot = sysfs_snapshot,
 };
 
 // ---- Default /etc files -----------------------------------------------------------------------
@@ -278,6 +285,13 @@ int kernel_etc_identity_open(void *source, uint64_t kflags, GuestFdResource *out
         return error;
     }
     return -LINUX_ENOENT;
+}
+
+// An identity file is the same everywhere (core/net/identity.h): its name is all it is.
+int kernel_etc_identity_snapshot(void *source, KernelFsSnapshot *out) {
+    snprintf(out->kind, sizeof(out->kind), "etc-identity");
+    snprintf(out->identity, sizeof(out->identity), "%s", (const char *)source);
+    return 0;
 }
 
 static int etc_open(void *fs, KernelFsNode dir, const char *path, uint64_t kflags, uint32_t mode, KernelOpened *out) {

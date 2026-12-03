@@ -1,5 +1,6 @@
 #include "epoll.h"
 #include "errno_map.h"
+#include "snapshot.h"
 #include "socket.h"
 #include "sys_signal.h"
 
@@ -107,8 +108,21 @@ static int eventfd_describe(void *obj, char *out, size_t cap) {
     return kernel_file_anon_name("eventfd", out, cap);
 }
 
+// Snapshot: the counter, whether it counts as a semaphore, and the open flags.
+static int eventfd_snapshot(void *obj, SnapshotWriter *out) {
+    KernelEventfd *ev = obj;
+    kernel_mutex_lock(&ev->lock);
+    snapshot_put_u32(out, KERNEL_SNAPSHOT_FILE_EVENTFD);
+    snapshot_put_u64(out, ev->state.value);
+    snapshot_put_u8(out, (uint8_t)ev->state.semaphore);
+    snapshot_put_u32(out, ev->open_flags);
+    kernel_mutex_unlock(&ev->lock);
+    return 0;
+}
+
 static const KernelFileOps eventfd_ops = {
     .scope = KSCOPE_PROCESS,
+    .snapshot = eventfd_snapshot,
     .read = eventfd_read,
     .write = eventfd_write,
     .poll_mask = eventfd_poll_mask,
@@ -120,18 +134,39 @@ static const KernelFileOps eventfd_ops = {
     .close = eventfd_close,
 };
 
+static KernelEventfd *eventfd_new(GuestEventCounter state, unsigned open_flags) {
+    KernelEventfd *ev = calloc(1, sizeof(*ev));
+    if (!ev) return NULL;
+    kernel_mutex_init(&ev->lock);
+    kernel_wq_init(&ev->waiters);
+    ev->state = state;
+    ev->open_flags = KOPEN_RDWR | (open_flags & KOPEN_NONBLOCK);
+    return ev;
+}
+
 int64_t kernel_eventfd_create(GuestFdTable *table, uint32_t initial, unsigned flags) {
     unsigned valid = GUEST_EVENT_SEMAPHORE | KOPEN_NONBLOCK | KOPEN_CLOEXEC;
     if (flags & ~valid) return -LINUX_EINVAL;
-    KernelEventfd *ev = calloc(1, sizeof(*ev));
+    KernelEventfd *ev = eventfd_new((GuestEventCounter){.value = initial, .semaphore = !!(flags & GUEST_EVENT_SEMAPHORE)},
+                                    flags);
     if (!ev) return -LINUX_ENOMEM;
-    kernel_mutex_init(&ev->lock);
-    kernel_wq_init(&ev->waiters);
-    ev->state = (GuestEventCounter){.value = initial, .semaphore = !!(flags & GUEST_EVENT_SEMAPHORE)};
-    ev->open_flags = KOPEN_RDWR | (flags & KOPEN_NONBLOCK);
     return guest_fd_add(table, (GuestFdResource){.metadata = ev, .kind = GUEST_FILE_KERNEL, .ops = &eventfd_ops},
                         (flags & KOPEN_CLOEXEC) ? GUEST_FD_CLOEXEC : 0);
 }
+
+static int eventfd_restore(KernelSnapshotRestore *restore, SnapshotReader *in, GuestFdResource *out) {
+    (void)restore;
+    GuestEventCounter state = {.value = snapshot_get_u64(in)};
+    state.semaphore = snapshot_get_u8(in) != 0;
+    unsigned open_flags = snapshot_get_u32(in);
+    if (in->error) return in->error;
+    KernelEventfd *ev = eventfd_new(state, open_flags);
+    if (!ev) return -LINUX_ENOMEM;
+    *out = (GuestFdResource){.metadata = ev, .kind = GUEST_FILE_KERNEL, .ops = &eventfd_ops};
+    return 0;
+}
+
+const KernelSnapshotFileKind kernel_eventfd_snapshot_kind = {KERNEL_SNAPSHOT_FILE_EVENTFD, eventfd_restore, NULL};
 
 // ============================================================================
 // 2. Pure Core KernelTimerfd (zero background threads, folds into epoll/poll)
@@ -236,8 +271,24 @@ static int timerfd_describe(void *obj, char *out, size_t cap) {
     return kernel_file_anon_name("timerfd", out, cap);
 }
 
+// Snapshot: the clock, the expiry in that clock's time (the guest's monotonic clock, which a
+// restore continues: core/clock.h) and the interval, and the open flags.
+static int timerfd_snapshot(void *obj, SnapshotWriter *out) {
+    KernelTimerfd *t = obj;
+    kernel_mutex_lock(&t->lock);
+    snapshot_put_u32(out, KERNEL_SNAPSHOT_FILE_TIMERFD);
+    snapshot_put_u32(out, (uint32_t)t->clockid);
+    snapshot_put_u8(out, (uint8_t)t->armed);
+    snapshot_put_u64(out, (uint64_t)t->expiry_ns);
+    snapshot_put_u64(out, (uint64_t)t->interval_ns);
+    snapshot_put_u32(out, t->open_flags);
+    kernel_mutex_unlock(&t->lock);
+    return 0;
+}
+
 static const KernelFileOps timerfd_ops = {
     .scope = KSCOPE_PROCESS,
+    .snapshot = timerfd_snapshot,
     .read = timerfd_read,
     .poll_mask = timerfd_poll_mask,
     .wait_queue = timerfd_wait_queue,
@@ -261,15 +312,40 @@ static KernelTimespec ns_to_ts(int64_t ns) {
     return (KernelTimespec){ns / EPOLL_NSEC_PER_SEC, ns % EPOLL_NSEC_PER_SEC};
 }
 
-int64_t kernel_timerfd_create(GuestFdTable *table, int clockid, unsigned flags) {
-    if (clockid != 0 && clockid != 1 && clockid != 7) return -LINUX_EINVAL;
-    if (flags & ~(unsigned)(KOPEN_NONBLOCK | KOPEN_CLOEXEC)) return -LINUX_EINVAL;
+static KernelTimerfd *timerfd_new(int clockid, unsigned open_flags) {
     KernelTimerfd *t = calloc(1, sizeof(*t));
-    if (!t) return -LINUX_ENOMEM;
+    if (!t) return NULL;
     kernel_mutex_init(&t->lock);
     kernel_wq_init(&t->waiters);
     t->clockid = (clockid == 0) ? 0 : 1;
-    t->open_flags = KOPEN_RDWR | (flags & KOPEN_NONBLOCK);
+    t->open_flags = KOPEN_RDWR | (open_flags & KOPEN_NONBLOCK);
+    return t;
+}
+
+static int timerfd_restore(KernelSnapshotRestore *restore, SnapshotReader *in, GuestFdResource *out) {
+    (void)restore;
+    int clockid = (int)snapshot_get_u32(in);
+    int armed = snapshot_get_u8(in) != 0;
+    int64_t expiry_ns = (int64_t)snapshot_get_u64(in);
+    int64_t interval_ns = (int64_t)snapshot_get_u64(in);
+    unsigned open_flags = snapshot_get_u32(in);
+    if (in->error) return in->error;
+    KernelTimerfd *t = timerfd_new(clockid, open_flags);
+    if (!t) return -LINUX_ENOMEM;
+    t->armed = armed;
+    t->expiry_ns = expiry_ns;
+    t->interval_ns = interval_ns;
+    *out = (GuestFdResource){.metadata = t, .kind = GUEST_FILE_KERNEL, .ops = &timerfd_ops};
+    return 0;
+}
+
+const KernelSnapshotFileKind kernel_timerfd_snapshot_kind = {KERNEL_SNAPSHOT_FILE_TIMERFD, timerfd_restore, NULL};
+
+int64_t kernel_timerfd_create(GuestFdTable *table, int clockid, unsigned flags) {
+    if (clockid != 0 && clockid != 1 && clockid != 7) return -LINUX_EINVAL;
+    if (flags & ~(unsigned)(KOPEN_NONBLOCK | KOPEN_CLOEXEC)) return -LINUX_EINVAL;
+    KernelTimerfd *t = timerfd_new(clockid, flags);
+    if (!t) return -LINUX_ENOMEM;
     return guest_fd_add(table, (GuestFdResource){.metadata = t, .kind = GUEST_FILE_KERNEL, .ops = &timerfd_ops},
                         (flags & KOPEN_CLOEXEC) ? GUEST_FD_CLOEXEC : 0);
 }
@@ -318,6 +394,30 @@ int64_t kernel_timerfd_gettime(GuestFdTable *table, int fd, KernelTimespec cur_v
     cur_val[1] = t->armed ? ns_to_ts(t->expiry_ns > now ? t->expiry_ns - now : 1) : (KernelTimespec){0, 0};
     kernel_mutex_unlock(&t->lock);
     return 0;
+}
+
+int64_t kernel_timerfd_settime_guest(GuestFdTable *files, const GuestMemory *memory, const uint64_t args[6]) {
+    KernelTimespec new_val[2], old_val[2];
+    if (guest_memory_prefix(memory, (GuestAddress){args[2]}, sizeof(new_val), GUEST_READ) != sizeof(new_val))
+        return -LINUX_EFAULT;
+    if (args[3] && guest_memory_prefix(memory, (GuestAddress){args[3]}, sizeof(old_val), GUEST_WRITE) != sizeof(old_val))
+        return -LINUX_EFAULT;
+    memcpy(new_val, guest_memory_data(memory, args[2]), sizeof(new_val));
+    int64_t rc = kernel_timerfd_settime(files, (int)(uint32_t)args[0], (int)(uint32_t)args[1], new_val,
+                                        args[3] ? old_val : NULL);
+    if (rc == 0 && args[3])
+        memcpy(guest_memory_data(memory, args[3]), old_val, sizeof(old_val));
+    return rc;
+}
+
+int64_t kernel_timerfd_gettime_guest(GuestFdTable *files, const GuestMemory *memory, const uint64_t args[6]) {
+    KernelTimespec cur_val[2];
+    if (guest_memory_prefix(memory, (GuestAddress){args[1]}, sizeof(cur_val), GUEST_WRITE) != sizeof(cur_val))
+        return -LINUX_EFAULT;
+    int64_t rc = kernel_timerfd_gettime(files, (int)(uint32_t)args[0], cur_val);
+    if (rc == 0)
+        memcpy(guest_memory_data(memory, args[1]), cur_val, sizeof(cur_val));
+    return rc;
 }
 
 // ============================================================================
@@ -374,8 +474,25 @@ static int epoll_describe(void *obj, char *out, size_t cap) {
     return kernel_file_anon_name("eventpoll", out, cap);
 }
 
+// Snapshot: the interest list, by descriptor (link puts it back once every descriptor is there).
+// A watch whose descriptor now names another file (closed and reused) cannot be put back.
+static int epoll_snapshot(void *obj, SnapshotWriter *out) {
+    KernelEpoll *ep = obj;
+    snapshot_put_u32(out, KERNEL_SNAPSHOT_FILE_EPOLL);
+    snapshot_put_u32(out, (uint32_t)ep->watch_count);
+    for (const EpollWatch *w = ep->watches; w; w = w->next) {
+        if (guest_fd_file(ep->reg->files, w->fd) != w->file) return -LINUX_ENOTSUP;
+        snapshot_put_u32(out, (uint32_t)w->fd);
+        snapshot_put_u32(out, w->event.flags);
+        snapshot_put_u64(out, w->event.data);
+        snapshot_put_u8(out, (uint8_t)w->armed);
+    }
+    return 0;
+}
+
 static const KernelFileOps epoll_ops = {
     .scope = KSCOPE_PROCESS,
+    .snapshot = epoll_snapshot,
     .get_flags = epoll_get_flags,
     .stat = eventfd_stat,
     .describe = epoll_describe,
@@ -412,14 +529,20 @@ void kernel_epoll_on_file_destroy(KernelEpollRegistry *reg, const GuestFileDescr
     }
 }
 
-int64_t kernel_epoll_create(KernelEpollRegistry *reg, unsigned flags) {
-    if (flags & ~KOPEN_CLOEXEC) return -LINUX_EINVAL;
+static KernelEpoll *epoll_new(KernelEpollRegistry *reg) {
     KernelEpoll *ep = calloc(1, sizeof(*ep));
-    if (!ep) return -LINUX_ENOMEM;
+    if (!ep) return NULL;
     ep->reg = reg;
     kernel_wq_init(&ep->ctrl_wq);
     ep->next = reg->epolls;
     reg->epolls = ep;
+    return ep;
+}
+
+int64_t kernel_epoll_create(KernelEpollRegistry *reg, unsigned flags) {
+    if (flags & ~KOPEN_CLOEXEC) return -LINUX_EINVAL;
+    KernelEpoll *ep = epoll_new(reg);
+    if (!ep) return -LINUX_ENOMEM;
     int fd = guest_fd_add(reg->files,
                           (GuestFdResource){.metadata = ep, .kind = GUEST_FILE_KERNEL, .ops = &epoll_ops},
                           (flags & KOPEN_CLOEXEC) ? GUEST_FD_CLOEXEC : 0);
@@ -501,6 +624,36 @@ int64_t kernel_epoll_ctl(KernelEpollRegistry *reg, int epfd, int op, int fd, Gue
     kernel_wq_notify(&ep->ctrl_wq, GUEST_EVENT_IN);
     return 0;
 }
+
+static int epoll_restore(KernelSnapshotRestore *restore, SnapshotReader *in, GuestFdResource *out) {
+    (void)in;
+    if (!restore->epolls) return -LINUX_ENOTSUP;
+    KernelEpoll *ep = epoll_new(restore->epolls);
+    if (!ep) return -LINUX_ENOMEM;
+    *out = (GuestFdResource){.metadata = ep, .kind = GUEST_FILE_KERNEL, .ops = &epoll_ops};
+    return 0;
+}
+
+// The interest list back, once every descriptor is: a watch whose one-shot event was delivered
+// stays disarmed; an edge-triggered one reports its file's state once more.
+static int epoll_link(KernelSnapshotRestore *restore, SnapshotReader *in, int epfd) {
+    uint32_t count = snapshot_get_u32(in);
+    for (uint32_t i = 0; i < count && !in->error; ++i) {
+        int fd = (int)snapshot_get_u32(in);
+        GuestFdEvent event = {.flags = snapshot_get_u32(in)};
+        event.data = snapshot_get_u64(in);
+        int armed = snapshot_get_u8(in) != 0;
+        if (in->error) break;
+        int64_t error = kernel_epoll_ctl(restore->epolls, epfd, GUEST_EVENT_ADD, fd, event);
+        if (error) return (int)error;
+        KernelEpoll *ep = guest_fd_get(restore->epolls->files, epfd)->metadata;
+        for (EpollWatch *w = ep->watches; w; w = w->next)
+            if (w->fd == fd) w->armed = armed;
+    }
+    return in->error;
+}
+
+const KernelSnapshotFileKind kernel_epoll_snapshot_kind = {KERNEL_SNAPSHOT_FILE_EPOLL, epoll_restore, epoll_link};
 
 static uint32_t poll_resource_now(KernelEpollRegistry *reg, GuestFdResource res, uint32_t req_mask) {
     if (res.kind == GUEST_FILE_KERNEL && res.ops && res.ops->poll_mask)

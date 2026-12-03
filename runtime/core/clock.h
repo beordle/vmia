@@ -1,0 +1,56 @@
+#ifndef ELF_RUNTIME_CORE_CLOCK_H
+#define ELF_RUNTIME_CORE_CLOCK_H
+
+// The guest's clocks (refactor/11-snapshot.md, "时钟").
+//
+// The guest's monotonic clocks (CLOCK_MONOTONIC, _RAW, _COARSE and CLOCK_BOOTTIME) are the host's
+// monotonic clock plus an offset, so that a process restored from a snapshot, on this host or
+// another, never sees them go back: the restore sets the offset to the guest time the snapshot was
+// taken at minus the new host's monotonic time. CLOCK_REALTIME is the host's: wall-clock time is
+// the same everywhere. The offset is zero until a restore sets it. It is the instance's: every
+// process of one instance has the same offset, which fork copies and each process's snapshot
+// records.
+//
+// Everything in core/ measures time with kernel_clock_monotonic_ns, which is the guest's clock:
+// what the guest reads (clock_gettime, the vDSO's data page, emulated RDTSC, /proc/uptime), the
+// deadlines it gives (timerfd, futex, clock_nanosleep with TIMER_ABSTIME) and the kernel's own
+// relative timeouts. Only a host call that takes an absolute time on the host's own clock needs
+// the host's time: kernel_clock_to_host converts.
+
+#include <stdint.h>
+
+enum {
+    KERNEL_CLOCK_REALTIME = 0,
+    KERNEL_CLOCK_MONOTONIC = 1,
+    KERNEL_CLOCK_PROCESS_CPUTIME_ID = 2,
+    KERNEL_CLOCK_THREAD_CPUTIME_ID = 3,
+    KERNEL_CLOCK_MONOTONIC_RAW = 4,
+    KERNEL_CLOCK_REALTIME_COARSE = 5,
+    KERNEL_CLOCK_MONOTONIC_COARSE = 6,
+    KERNEL_CLOCK_BOOTTIME = 7,
+};
+
+// Nanoseconds of the guest's monotonic clock, and of the realtime clock (the host's).
+int64_t kernel_clock_monotonic_ns(void);
+int64_t kernel_clock_realtime_ns(void);
+
+// The host's monotonic clock and its realtime clock, in nanoseconds (each host's host_sync.c). The
+// monotonic clock does not advance while the host is asleep.
+int64_t host_clock_monotonic_ns(void);
+int64_t host_clock_realtime_ns(void);
+
+// The offset of the guest's monotonic clocks from the host's, and setting it (a restore does).
+int64_t kernel_clock_offset_ns(void);
+void kernel_clock_set_offset_ns(int64_t offset);
+
+// Whether `clock` (a Linux clock id) is one of the guest's monotonic clocks, which carry the
+// offset.
+int kernel_clock_is_monotonic(uint32_t clock);
+
+// A time of the guest's `clock` in nanoseconds as the host's same clock tells it, for an absolute
+// deadline handed to the host: monotonic clocks lose the offset, the others stay as they are.
+static inline int64_t kernel_clock_to_host(uint32_t clock, int64_t guest_ns) {
+    return kernel_clock_is_monotonic(clock) ? guest_ns - kernel_clock_offset_ns() : guest_ns;
+}
+
+#endif

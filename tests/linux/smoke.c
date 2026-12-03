@@ -13,6 +13,10 @@
 //                    RDRAND) and print what they return, for tests/linux/run.sh to compare
 //   smoke child X    print "child X" and exit with status 3 when the thread is the process's first
 //                    (4 when not): what the process checks execute
+//   smoke overlay    run the checks of a root file system that is an overlay (core/fs/overlayfs.h)
+//                    over the lower layer "smoke overlay-lower" makes; they change the overlay
+//   smoke overlay-lower DIR
+//                    make that lower layer in DIR, which must not exist (run on the host)
 
 #define _GNU_SOURCE
 #include <dirent.h>
@@ -192,6 +196,104 @@ static int count_entries(const char *path) {
     while (readdir(directory)) ++count;
     closedir(directory);
     return count;
+}
+
+// Whether directory `path` lists `name`.
+static int lists(const char *path, const char *name) {
+    DIR *directory = opendir(path);
+    if (!directory) return -1;
+    int found = 0;
+    for (struct dirent *entry; (entry = readdir(directory));) found |= !strcmp(entry->d_name, name);
+    closedir(directory);
+    return found;
+}
+
+// What the file at `path` holds, at most 63 bytes ("" when it does not open).
+static const char *contents(const char *path) {
+    static char text[64];
+    int fd = open(path, O_RDONLY);
+    ssize_t length = fd >= 0 ? read(fd, text, sizeof(text) - 1) : 0;
+    text[length > 0 ? length : 0] = 0;
+    if (fd >= 0) close(fd);
+    return text;
+}
+
+static int write_file(const char *path, int flags, const char *text) {
+    int fd = open(path, O_WRONLY | flags, 0644);
+    int written = fd >= 0 && write(fd, text, strlen(text)) == (ssize_t)strlen(text);
+    if (fd >= 0) close(fd);
+    return written;
+}
+
+// The lower layer check_overlay expects.
+static int make_overlay_lower(const char *top) {
+    static const char *const directories[] = {"", "/bin", "/etc", "/etc/dir", "/tmp", "/usr", "/usr/lib"};
+    static const char *const files[][2] = {
+        {"/etc/issue", "lower\n"}, {"/etc/dir/x", "x"}, {"/bin/ls", "ls"}, {"/usr/lib/a", "a"}};
+    char path[4096];
+    for (size_t i = 0; i < sizeof(directories) / sizeof(directories[0]); ++i) {
+        snprintf(path, sizeof(path), "%s%s", top, directories[i]);
+        if (mkdir(path, 0755)) return 1;
+    }
+    for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); ++i) {
+        snprintf(path, sizeof(path), "%s%s", top, files[i][0]);
+        if (!write_file(path, O_CREAT | O_EXCL, files[i][1])) return 1;
+    }
+    return 0;
+}
+
+// A root that is an overlay: writes copy files of the lower layer up, removals leave whiteouts.
+static void check_overlay(void) {
+    struct statfs root;
+    report("overlay-statfs", statfs("/", &root) == 0 && root.f_type == 0x794c7630, "statfs of /");
+    struct stat before, after;
+    int have_etc = stat("/etc", &before) == 0;
+    // Open before the copy-up, it goes on reading the lower file.
+    int reader = open("/etc/issue", O_RDONLY);
+    report("overlay-write", write_file("/etc/issue", O_TRUNC, "x\n") && !strcmp(contents("/etc/issue"), "x\n"),
+           "echo x > /etc/issue");
+    report("overlay-append", write_file("/etc/issue", O_APPEND, "y\n") && !strcmp(contents("/etc/issue"), "x\ny\n"),
+           "echo y >> /etc/issue");
+    char buffer[16] = {0};
+    report("overlay-open-file", reader >= 0 && read(reader, buffer, sizeof(buffer) - 1) == 6 &&
+                                !strcmp(buffer, "lower\n"), "a file opened before the copy-up");
+    if (reader >= 0) close(reader);
+    report("overlay-dir-inode", have_etc && stat("/etc", &after) == 0 && after.st_ino == before.st_ino &&
+                                after.st_dev == before.st_dev, "/etc copied up keeps its inode number");
+    errno = 0;
+    report("overlay-rm", unlink("/bin/ls") == 0 && stat("/bin/ls", &after) == -1 && errno == ENOENT &&
+                         lists("/bin", "ls") == 0 && lists("/bin", ".wh.ls") == 0, "rm /bin/ls");
+    report("overlay-recreate", write_file("/bin/ls", O_CREAT | O_EXCL, "new") && !strcmp(contents("/bin/ls"), "new"),
+           "a new /bin/ls");
+    errno = 0;
+    report("overlay-rename-dir", rename("/usr", "/usr2") == -1 && errno == EXDEV, "expected EXDEV");
+    errno = 0;
+    report("overlay-rmdir", rmdir("/etc/dir") == -1 && errno == ENOTEMPTY && unlink("/etc/dir/x") == 0 &&
+                            rmdir("/etc/dir") == 0 && access("/etc/dir", F_OK) == -1, "rm -r /etc/dir");
+    report("overlay-opaque", mkdir("/etc/dir", 0755) == 0 && count_entries("/etc/dir") == 2, "a new /etc/dir is empty");
+    // A file of the lower layer, open and mapped while chmod copies it up.
+    int fd = open("/usr/lib/a", O_RDONLY);
+    char *map = fd >= 0 ? mmap(NULL, 4096, PROT_READ, MAP_PRIVATE, fd, 0) : MAP_FAILED;
+    report("overlay-chmod", chmod("/usr/lib/a", 0600) == 0 && stat("/usr/lib/a", &after) == 0 &&
+                            (after.st_mode & 0777) == 0600, "chmod copies up");
+    report("overlay-fd-after-copy-up", fd >= 0 && pread(fd, buffer, 1, 0) == 1 && buffer[0] == 'a' &&
+                                       map != MAP_FAILED && map[0] == 'a', "read and mmap after the copy-up");
+    if (map != MAP_FAILED) munmap(map, 4096);
+    if (fd >= 0) close(fd);
+    report("overlay-link", link("/usr/lib/a", "/usr/lib/b") == 0 && stat("/usr/lib/b", &after) == 0 &&
+                           after.st_nlink == 2, "a hard link of a lower file");
+    report("overlay-rename-file", rename("/usr/lib/b", "/etc/b") == 0 && !strcmp(contents("/etc/b"), "a"),
+           "rename of a file");
+    fd = open("/etc/mapped", O_RDWR | O_CREAT, 0644);
+    map = fd >= 0 && write(fd, "mapped", 6) == 6 ? mmap(NULL, 4096, PROT_READ, MAP_PRIVATE, fd, 0) : MAP_FAILED;
+    report("overlay-mmap-new", map != MAP_FAILED && !memcmp(map, "mapped", 6), "mmap of a new file");
+    if (map != MAP_FAILED) munmap(map, 4096);
+    if (fd >= 0) close(fd);
+    // The network identity's /etc/hostname is mounted over the overlay, read-only.
+    errno = 0;
+    report("overlay-identity", !strcmp(contents("/etc/hostname"), "elfrun\n") &&
+                               open("/etc/hostname", O_WRONLY) == -1 && errno == EROFS, "/etc/hostname");
+    printf("%s\n", failures ? "FAILED" : "PASSED");
 }
 
 // The root file system: paths, directories, links, metadata and the kernel's own file systems.
@@ -1223,6 +1325,11 @@ int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "isa")) return run_isa_instructions();
     if (argc == 2 && !strcmp(argv[1], "insn")) return run_policed_instructions();
     if (argc == 3 && !strcmp(argv[1], "child")) return run_child(argv[2]);
+    if (argc == 3 && !strcmp(argv[1], "overlay-lower")) return make_overlay_lower(argv[2]);
+    if (argc == 2 && !strcmp(argv[1], "overlay")) {
+        check_overlay();
+        return failures != 0;
+    }
     if (argc == 2 && !strcmp(argv[1], "fault")) {
         volatile int *null = NULL;
         return *null;

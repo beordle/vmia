@@ -30,6 +30,8 @@ uint8_t kernel_dirent_type(uint32_t mode);
 // A read-only file whose contents were generated at open. Takes `data` (malloc'd) in every case.
 int kernel_blob_open(char *data, size_t size, uint64_t ino, int64_t fs_magic, uint64_t kflags,
                      KernelOpened *out);
+// Its snapshot kind (core/snapshot.h): the text as it was opened, read as far as it was.
+extern const struct KernelSnapshotFileKind kernel_generated_snapshot_kind;
 
 typedef struct {
     char name[64];
@@ -51,7 +53,7 @@ void kernel_generated_node_release(void *fs, KernelFsNode node);
 // ---- procfs -----------------------------------------------------------------------------------
 
 // What /proc shows about the process. Stage 2 takes these from KernelProcess.
-typedef struct {
+typedef struct KernelProcFs {
     GuestMachine machine;
     const GuestMemory *memory;
     GuestFdTable *files;
@@ -95,10 +97,6 @@ typedef struct {
 
 extern const KernelFsOps kernel_devfs_ops;
 
-// Whether devfs defines `name` (a path below /dev) itself. The rest of /dev, terminals among
-// them, are the host's devices.
-int kernel_devfs_defines(const char *name);
-
 // ---- sysfs and the default /etc files ---------------------------------------------------------
 
 // Neither has state: mount them with a NULL instance.
@@ -109,6 +107,7 @@ extern const KernelFsOps kernel_sysfs_ops;
 // (core/fs/filemount.h), whose `source` is the name.
 extern const char *const kernel_etc_identity_files[];
 int kernel_etc_identity_open(void *source, uint64_t kflags, GuestFdResource *out);
+int kernel_etc_identity_snapshot(void *source, KernelFsSnapshot *out);
 extern const KernelFsOps kernel_etc_defaults_ops;
 
 // ---- tmpfs ------------------------------------------------------------------------------------
@@ -123,18 +122,15 @@ typedef struct {
     uint64_t inodes; // nodes that exist, for statfs
     uint64_t bytes;  // memory file contents take, for statfs
     uint32_t device; // st_dev (an anonymous device: major 0, this minor)
-    // Where the instance is mounted, "/" unless kernel_tmpfs_set_mount_point says otherwise: an
-    // absolute symbolic link target, or ".." above the root, goes through it, and leads back in
-    // or out of the file system (which, as tmpfs cannot follow a link elsewhere, is ENOENT).
-    char mount_point[64];
     // How a blocking open of a FIFO drops and retakes the process's locks; optional.
     const KernelBlockHooks *block;
 } KernelTmpFs;
 
+// core/ follows the symbolic links of paths it resolves (core/fs.h). A link tmpfs follows itself
+// (the last component of a path given straight to it) stays inside it: an absolute target starts
+// from its root, and ".." stops there.
 extern const KernelFsOps kernel_tmpfs_ops;
 
 int kernel_tmpfs_init(KernelTmpFs *fs);
-// Tells the instance where it is mounted (a normalized absolute path). Returns 0 or -LINUX_EINVAL.
-int kernel_tmpfs_set_mount_point(KernelTmpFs *fs, const char *prefix);
 
 #endif

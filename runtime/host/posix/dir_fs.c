@@ -458,6 +458,16 @@ static void fs_node_release(void *opaque, KernelFsNode node) {
     if ((int)node.handle != ((DirFs *)opaque)->root) close((int)node.handle);
 }
 
+// A host directory: the restoring worker binds whichever directory it is given there, so the
+// snapshot names this one only to say where it came from.
+static int fs_snapshot(void *opaque, KernelFsSnapshot *out) {
+    const DirFs *fs = opaque;
+    strcpy(out->kind, "dir");
+    snprintf(out->identity, sizeof(out->identity), "%s", fs->host_path);
+    out->rebind = 1;
+    return 0;
+}
+
 const KernelFsOps dir_fs_ops = {
     .open = fs_open,
     .stat = fs_stat,
@@ -475,6 +485,7 @@ const KernelFsOps dir_fs_ops = {
     .describe_file = fs_describe_file,
     .node_of = fs_node_of,
     .node_release = fs_node_release,
+    .snapshot = fs_snapshot,
 };
 
 int dir_fs_init(DirFs *fs, const char *host_path, const KernelBlockHooks *block) {

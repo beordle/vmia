@@ -16,8 +16,10 @@
 // registers to x86_shadow_steer, and the single-step traps on the way come here.
 
 #include "engine.h"
+#include "../abi/guest_abi.h"
 #include "../abi/x86_64/context.h"
 #include "../arch/x86_64/shadow_abi.h"
+#include "../core/clock.h"
 #include "../core/errno_map.h"
 #include "../engine/shadow/x86_64.h"
 #include "../host/posix/content_cache.h"
@@ -97,12 +99,9 @@ static _Noreturn void fault(uint64_t guest_rip, X86ShadowFault kind) {
     _exit(128 + signal_number);
 }
 
-// The counter emulated RDTSC reads: monotonic nanoseconds.
-static uint64_t read_tsc(void) {
-    struct timespec now;
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    return (uint64_t)now.tv_sec * 1000000000u + (uint64_t)now.tv_nsec;
-}
+// The counter emulated RDTSC reads: nanoseconds of the guest's monotonic clock (core/clock.h), which
+// a restored process finds where it left it.
+static uint64_t read_tsc(void) { return (uint64_t)kernel_clock_monotonic_ns(); }
 
 static int random_bytes(void *buffer, size_t size) {
     return getrandom(buffer, size, 0) == (ssize_t)size ? 0 : -1;
@@ -321,6 +320,18 @@ static _Noreturn void shadow_resume(LinuxGuestThread *thread) {
     x86_64_shadow_enter_asm(state, x86_shadow_lookup_or_translate(state->saved_rip));
 }
 
+static int shadow_restore(LinuxGuestThread *thread, const unsigned char *record, size_t size) {
+    ShadowThread *shadow = shadow_of(thread);
+    x86_shadow_thread_init(&shadow->state, shadow->dispatch_top, 0, 0);
+    GuestContext regs;
+    x86_shadow_save_context(&regs, &shadow->state); // the state's own vector area, to decode into
+    int error = guest_abi_x86_64.context_decode(&regs, record, size);
+    if (error) return error;
+    x86_shadow_load_context(&shadow->state, &regs);
+    shadow->state.fs_base = thread->guest_fs;
+    return 0;
+}
+
 static void shadow_detach(LinuxGuestThread *thread) {
     linux_thread_release(thread);
     free(shadow_of(thread));
@@ -367,6 +378,7 @@ const LinuxEngine linux_shadow_engine = {
     .enter = shadow_enter,
     .clone = shadow_clone,
     .resume = shadow_resume,
+    .restore = shadow_restore,
     .detach = shadow_detach,
     .kick = shadow_kick,
     .interrupted = shadow_interrupted,
@@ -379,6 +391,7 @@ const LinuxEngine linux_aot_engine = {
     .enter = aot_enter,
     .clone = shadow_clone,
     .resume = shadow_resume,
+    .restore = shadow_restore,
     .detach = shadow_detach,
     .kick = shadow_kick,
     .interrupted = shadow_interrupted,

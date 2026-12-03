@@ -45,9 +45,11 @@
 //
 // ---- Behavior ---------------------------------------------------------------------------------
 //
-// Symbolic links are followed inside the image: a relative target from the directory holding the
-// link, an absolute one from the image's root, and ".." in a target climbs the directories the
-// walk went through, stopping at the root. More than 40 links in one lookup is ELOOP.
+// core/ follows the symbolic links of the paths it resolves, across mounts (core/fs.h). A link
+// imagefs follows itself (a path given straight to it) stays inside the image: a relative target
+// from the directory holding the link, an absolute one from the image's root, and ".." in a target
+// climbs the directories the walk went through, stopping at the root. More than 40 links in one
+// lookup is ELOOP.
 //
 // Opening for writing, truncating and creating fail with EROFS. Files are owned by root, have no
 // times (0), and inode numbers that stay the same for the life of the image.

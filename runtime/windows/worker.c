@@ -1025,8 +1025,8 @@ static int64_t operation(KernelTask *task, GuestOperation op, const uint64_t arg
     switch (op) {
     case GUEST_PIPE: return guest_pipe(args);
     case GUEST_TIMERFD_CREATE: return kernel_timerfd_create(&worker.files, (int)(uint32_t)args[0], (unsigned)args[1]);
-    case GUEST_TIMERFD_SET: return windows_timerfd_settime_guest(&worker.files, &worker.image.memory, args);
-    case GUEST_TIMERFD_GET: return windows_timerfd_gettime_guest(&worker.files, &worker.image.memory, args);
+    case GUEST_TIMERFD_SET: return kernel_timerfd_settime_guest(&worker.files, &worker.image.memory, args);
+    case GUEST_TIMERFD_GET: return kernel_timerfd_gettime_guest(&worker.files, &worker.image.memory, args);
     case GUEST_FORK: return fork_process(task, args);
     case GUEST_EXECVE: return exec_guest(task, args);
     case GUEST_ARCH_PRCTL: return arch_prctl(args[0], args[1]);

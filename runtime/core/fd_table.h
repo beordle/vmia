@@ -20,6 +20,7 @@ typedef enum {
 
 struct KernelWaiter;
 struct KernelWaiterQueue;
+struct SnapshotWriter;
 typedef struct GuestFdTable GuestFdTable;
 
 typedef struct KernelFileOps {
@@ -32,6 +33,12 @@ typedef struct KernelFileOps {
     // core/ closes the child's descriptors of it. Optional; a table of scope KSCOPE_PROCESS
     // without one is on tests/core/test_scope.c's list of exemptions, with the reason.
     int (*after_fork)(void *obj, int in_child);
+    // Snapshots (core/snapshot.h): records the object so that a restore can make it again, first
+    // its kind's id (KERNEL_SNAPSHOT_FILE_*) and then what that kind's restore reads. Returns 0 or
+    // a negative Linux errno; -LINUX_ENOTSUP when this object cannot be recorded. Optional: a file
+    // a mount names is recorded by its path, a socket as closed, and anything else fails the
+    // snapshot.
+    int (*snapshot)(void *obj, struct SnapshotWriter *out);
     int64_t (*read)(void *obj, void *buf, size_t len, unsigned open_flags);
     int64_t (*write)(void *obj, const void *buf, size_t len, unsigned open_flags);
     int64_t (*pread)(void *obj, void *buf, size_t len, int64_t offset);
@@ -131,6 +138,8 @@ int guest_fd_add(GuestFdTable *table, GuestFdResource resource, unsigned flags);
 // Gives the lowest free descriptor to an open file that already exists; takes over the caller's
 // reference, and releases it on failure.
 int guest_fd_add_file(GuestFdTable *table, GuestFileDescription *file, unsigned flags);
+// The same at descriptor `fd`, closing what it held.
+int guest_fd_install_file(GuestFdTable *table, int fd, GuestFileDescription *file, unsigned flags);
 int guest_fd_close(GuestFdTable *table, int fd);
 void guest_fd_close_on_exec(GuestFdTable *table);
 // `copy` gets the descriptors of `table`, each with a reference of its own: what a new process
