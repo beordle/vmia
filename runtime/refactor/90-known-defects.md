@@ -117,7 +117,7 @@
 ## 其他
 
 - `windows_events_is_virtual` 名不副实：它对所有内核对象都返回真，包括宿主挂载的文件和管道（`windows/fd_events.c:92-94`）。阶段 3b 之后这个函数不再需要。
-- Windows 沙箱模式下启动器用空环境启动 worker（`windows/launcher.c:202-205`），所以 `ELFRUN_MOUNT`、`ELFRUN_TRACE`、`ELFRUN_STATS` 在沙箱里永远不生效（待确认是否有意为之）。
+- Windows 启动器现在把 guest 环境、挂载、trace 和 stats 写进只读 section 交给 worker（`WindowsWorkerOptions`，`windows/worker.h`，`--env`/`--env-clear`/`--mount`/`--trace`/`--stats`），worker 自己的 Windows 环境仍然为空。但 `windows/worker.c` 还没接收这个结构：`windows/worker_entry.c` 把它转接到旧的 `windows_run_elf`，guest 环境被丢弃（仍是固定的 `PATH`、`HOME`，smoke 用例 `environment` 因此失败），挂载仍由 `host_dir.c` 按路径重新打开（沙箱里打不开），trace/stats 经 worker 进程自己的环境变量传给 worker.c。worker.c 直接接收 `WindowsWorkerOptions` 后删掉 `worker_entry.c`。
 - `arch/x86_64/shadow_entry.S:92-94` 有一段像草稿的注释（"Wait: … No, gs:[0x28] is state!"），整理成对最终结论的说明。
 - `PERFORMANCE_HANDOFF.md:60` 把 `build_aarch64.sh` 写成了 `build_aarch64.py`。阶段 0.6。
 - native rebase 在代码里不依赖 Unicorn（`worker.c:1196`），但 `README.md:85` 和 `suite.py:1969-1971` 说它依赖。阶段 1.3 改正 `README.md` 和 `suite.py` 的说法。

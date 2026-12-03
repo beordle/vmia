@@ -133,6 +133,8 @@ windows/host_pipe.c
 [windows-x64]
 windows/worker.c
 windows/launcher.c
+windows/worker_options.c
+windows/worker_entry.c
 
 # The x86-64 shadow engine's host-independent part, with its ahead-of-time mode (Windows x64
 # shadow build, Linux worker).

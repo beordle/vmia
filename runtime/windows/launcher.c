@@ -1,4 +1,4 @@
-#include "worker.h"
+#include "worker_options.h"
 
 #include <objbase.h>
 #include <sddl.h>
@@ -6,6 +6,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <wchar.h>
 
 enum { ARGUMENT_LIMIT = 32767 };
@@ -15,11 +16,17 @@ typedef struct {
     size_t length;
 } CommandLine;
 
+// What `elfrun run` starts: the worker's options, and the sandbox the worker runs in.
 typedef struct {
-    HANDLE elf, replacement, interpreter, rootfs;
-    const wchar_t *replacement_path, *interpreter_path;
+    WindowsWorkerOptions worker;
     int network;
-} WorkerInput;
+} Launch;
+
+// A table of strings that grows, such as the guest's environment.
+typedef struct {
+    char **items;
+    size_t count, capacity;
+} StringList;
 
 static int report(const char *action, unsigned long error) {
     fprintf(stderr, "elfrun: %s (0x%lx)\n", action, error);
@@ -86,16 +93,14 @@ static int read_handle(const wchar_t *text, HANDLE *out) {
 static int sandbox_worker(int argc, wchar_t **argv) {
     if (!in_appcontainer()) return report("worker requires an AppContainer token", ERROR_ACCESS_DENIED);
     if (argc == 3 && !wcscmp(argv[1], L"--probe")) return probe_file(argv[2]);
-    WorkerInput input;
-    if (argc < 9 || wcscmp(argv[1], L"--worker") || !read_handle(argv[2], &input.elf) ||
-        input.elf == INVALID_HANDLE_VALUE || !read_handle(argv[3], &input.replacement) ||
-        ((input.replacement == INVALID_HANDLE_VALUE) != (argv[4][0] == 0)) ||
-        !read_handle(argv[5], &input.interpreter) ||
-        ((input.interpreter == INVALID_HANDLE_VALUE) != (argv[6][0] == 0)) ||
-        !read_handle(argv[7], &input.rootfs))
+    HANDLE section;
+    if (argc != 3 || wcscmp(argv[1], L"--worker") || !read_handle(argv[2], &section) ||
+        section == INVALID_HANDLE_VALUE)
         return report("invalid worker arguments", ERROR_INVALID_PARAMETER);
-    return windows_run_elf(input.elf, input.interpreter, argv[6], input.replacement, argv[4],
-                           input.rootfs, (size_t)argc - 8, argv + 8);
+    WindowsWorkerOptions options;
+    DWORD error = windows_worker_options_read(section, &options);
+    if (error) return report("read worker options", error);
+    return windows_run_worker(&options);
 }
 
 static int stage_worker(PSID sid, wchar_t **folder, wchar_t *path, size_t capacity) {
@@ -130,18 +135,25 @@ static int quote_handle(CommandLine *line, HANDLE handle) {
     return quote(line, value);
 }
 
-static int launch_worker(PSID sid, wchar_t *folder, wchar_t *program,
-                         const WorkerInput *input, int argc, wchar_t **argv) {
+// Starts the worker in the AppContainer `sid`: with `launch`, to run a guest; without, to probe
+// that it cannot open the host file `probe`.
+static int launch_worker(PSID sid, wchar_t *folder, wchar_t *program, const Launch *launch, const wchar_t *probe) {
+    HANDLE options = NULL;
+    if (launch) {
+        DWORD error;
+        options = windows_worker_options_write(&launch->worker, &error);
+        if (!options) return report("write worker options", error);
+    }
     CommandLine *command = calloc(1, sizeof(*command));
-    if (!command) return report("allocate Windows command line", ERROR_NOT_ENOUGH_MEMORY);
-    int ok = quote(command, program) && quote(command, input ? L"--worker" : L"--probe");
-    if (ok && input)
-        ok = quote_handle(command, input->elf) && quote_handle(command, input->replacement) &&
-             quote(command, input->replacement_path) && quote_handle(command, input->interpreter) &&
-             quote(command, input->interpreter_path) && quote_handle(command, input->rootfs);
-    for (int index = 0; ok && index < argc; ++index) ok = quote(command, argv[index]);
+    if (!command) {
+        if (options) CloseHandle(options);
+        return report("allocate Windows command line", ERROR_NOT_ENOUGH_MEMORY);
+    }
+    int ok = quote(command, program) && quote(command, launch ? L"--worker" : L"--probe") &&
+             (launch ? quote_handle(command, options) : quote(command, probe));
     if (!ok) {
         free(command);
+        if (options) CloseHandle(options);
         return report("Windows command line is too long", ERROR_BUFFER_OVERFLOW);
     }
 
@@ -149,13 +161,17 @@ static int launch_worker(PSID sid, wchar_t *folder, wchar_t *program,
     startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
     HANDLE streams[3] = {0};
     const DWORD stream_names[3] = {STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE};
-    HANDLE allowed[7];
+    // The worker inherits these handles and no others: its options, the files they name, and the
+    // standard streams.
+    HANDLE allowed[9];
     size_t count = 0;
-    if (input) {
-        allowed[count++] = input->elf;
-        if (input->replacement != INVALID_HANDLE_VALUE) allowed[count++] = input->replacement;
-        if (input->interpreter != INVALID_HANDLE_VALUE) allowed[count++] = input->interpreter;
-        if (input->rootfs != INVALID_HANDLE_VALUE) allowed[count++] = input->rootfs;
+    if (launch) {
+        const WindowsWorkerOptions *worker = &launch->worker;
+        const HANDLE named[] = {worker->program, worker->replacement, worker->interpreter, worker->rootfs,
+                                worker->mount.root};
+        allowed[count++] = options;
+        for (size_t index = 0; index < sizeof(named) / sizeof(named[0]); ++index)
+            if (named[index] != INVALID_HANDLE_VALUE) allowed[count++] = named[index];
     }
     DWORD error = ERROR_SUCCESS;
     for (size_t index = 0; index < 3 && !error; ++index) {
@@ -171,7 +187,7 @@ static int launch_worker(PSID sid, wchar_t *folder, wchar_t *program,
     };
     DWORD sid_storage[2][(SECURITY_MAX_SID_SIZE + sizeof(DWORD) - 1) / sizeof(DWORD)];
     SID_AND_ATTRIBUTES capabilities[2];
-    if (input && input->network) {
+    if (launch && launch->network) {
         for (size_t i = 0; i < 2 && !error; ++i) {
             DWORD size = sizeof(sid_storage[i]);
             if (!CreateWellKnownSid(network_types[i], NULL, sid_storage[i], &size)) error = GetLastError();
@@ -199,6 +215,7 @@ static int launch_worker(PSID sid, wchar_t *folder, wchar_t *program,
                                    allowed, count * sizeof(*allowed), NULL, NULL))
         error = GetLastError();
     PROCESS_INFORMATION child;
+    // The worker's own Windows environment is empty: everything it needs is in its options.
     wchar_t environment[2] = {0};
     if (!error && !CreateProcessW(program, command->value, NULL, NULL, count != 0,
                                   EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
@@ -207,6 +224,7 @@ static int launch_worker(PSID sid, wchar_t *folder, wchar_t *program,
     if (initialized) DeleteProcThreadAttributeList(startup.lpAttributeList);
     free(startup.lpAttributeList);
     free(command);
+    if (options) CloseHandle(options);
     for (size_t index = 0; index < 3; ++index)
         if (streams[index]) CloseHandle(streams[index]);
     if (error) return report("launch worker in AppContainer", error);
@@ -220,7 +238,7 @@ static int launch_worker(PSID sid, wchar_t *folder, wchar_t *program,
     return (int)code;
 }
 
-static int run_sandbox(const WorkerInput *input, int argc, wchar_t **argv) {
+static int run_sandbox(const Launch *launch, const wchar_t *probe) {
     wchar_t profile[80];
     LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
@@ -234,7 +252,7 @@ static int run_sandbox(const WorkerInput *input, int argc, wchar_t **argv) {
     wchar_t path[ARGUMENT_LIMIT];
     int result = stage_worker(sid, &folder, path, sizeof(path) / sizeof(path[0]));
     if (!result) {
-        result = launch_worker(sid, folder, path, input, argc, argv);
+        result = launch_worker(sid, folder, path, launch, probe);
         DeleteFileW(path);
     }
     CoTaskMemFree(folder);
@@ -254,75 +272,259 @@ static int fork_worker(int argc, wchar_t **argv) {
     return windows_run_fork(section);
 }
 
+static int list_add(StringList *list, char *item) {
+    if (!item) return 0;
+    if (list->count == list->capacity) {
+        size_t capacity = list->capacity ? list->capacity * 2 : 32;
+        char **items = realloc(list->items, capacity * sizeof(*items));
+        if (!items) {
+            free(item);
+            return 0;
+        }
+        list->items = items;
+        list->capacity = capacity;
+    }
+    list->items[list->count++] = item;
+    return 1;
+}
+
+static void list_free(StringList *list) {
+    for (size_t index = 0; index < list->count; ++index) free(list->items[index]);
+    free(list->items);
+    *list = (StringList){0};
+}
+
+// Sets the guest variable that `entry` ("NAME=VALUE") names: in the place of an earlier value of
+// it, or at the end.
+static int environment_set(StringList *environment, char *entry) {
+    if (!entry) return 0;
+    size_t name = strcspn(entry, "=");
+    for (size_t index = 0; index < environment->count; ++index) {
+        char *existing = environment->items[index];
+        if (!strncmp(existing, entry, name) && existing[name] == '=') {
+            free(existing);
+            environment->items[index] = entry;
+            return 1;
+        }
+    }
+    return list_add(environment, entry);
+}
+
+// "NAME=VALUE" in UTF-8 for the caller's variable `name`; NULL when it has none, or no UTF-8 form.
+static char *caller_variable(const wchar_t *name) {
+    DWORD capacity = GetEnvironmentVariableW(name, NULL, 0);
+    if (!capacity) return NULL;
+    size_t length = wcslen(name);
+    wchar_t *entry = malloc((length + 1 + capacity) * sizeof(*entry));
+    if (!entry) return NULL;
+    wmemcpy(entry, name, length);
+    entry[length] = L'=';
+    DWORD written = GetEnvironmentVariableW(name, entry + length + 1, capacity);
+    char *result = written && written < capacity ? windows_utf8_from_wide(entry) : NULL;
+    free(entry);
+    return result;
+}
+
+// The guest's environment by default: the caller's, without the variables whose names start
+// with "=" (the current directories of the Windows drives), and with Linux values of PATH and
+// HOME, whose Windows values are host paths. A variable with no UTF-8 form is left out.
+static int inherit_environment(StringList *environment) {
+    if (!list_add(environment, _strdup("PATH=/usr/bin:/bin")) || !list_add(environment, _strdup("HOME=/root")))
+        return 0;
+    wchar_t *block = GetEnvironmentStringsW();
+    if (!block) return 0;
+    int ok = 1;
+    for (const wchar_t *entry = block; ok && *entry; entry += wcslen(entry) + 1) {
+        if (entry[0] == L'=' || !_wcsnicmp(entry, L"PATH=", 5) || !_wcsnicmp(entry, L"HOME=", 5)) continue;
+        char *converted = windows_utf8_from_wide(entry);
+        if (converted) ok = list_add(environment, converted);
+    }
+    FreeEnvironmentStringsW(block);
+    return ok;
+}
+
+// `--env NAME=VALUE` sets a guest variable; `--env NAME` passes the caller's NAME, if it has one.
+static int apply_env_option(StringList *environment, const wchar_t *option) {
+    if (option[0] == L'=') return report("expected --env NAME[=VALUE]", ERROR_INVALID_PARAMETER);
+    char *entry = wcschr(option, L'=') ? windows_utf8_from_wide(option) : caller_variable(option);
+    if (!entry && wcschr(option, L'=')) return report("guest variable has no UTF-8 form", ERROR_NO_UNICODE_TRANSLATION);
+    if (entry && !environment_set(environment, entry)) return report("build guest environment", ERROR_NOT_ENOUGH_MEMORY);
+    return 0;
+}
+
+// `--mount /GUEST=HOST_DIR[:ro]`: the host directory at guest path /GUEST. The launcher opens it,
+// with the caller's access, and the worker inherits the handle. Windows still checks each file
+// the worker opens below it against the AppContainer's token, so a sandboxed worker also needs
+// the directory to grant its AppContainer access, which the launcher does not do yet.
+static int parse_mount(wchar_t *spec, WindowsWorkerOptions *worker) {
+    wchar_t *separator = wcschr(spec, L'=');
+    if (worker->mount.guest_path || spec[0] != L'/' || !separator || !separator[1])
+        return report("expected one --mount /GUEST=HOST_DIR[:ro]", ERROR_INVALID_PARAMETER);
+    *separator = 0;
+    wchar_t *host = separator + 1;
+    size_t length = wcslen(host);
+    worker->mount.read_only = length > 3 && !wcscmp(host + length - 3, L":ro");
+    if (worker->mount.read_only) host[length - 3] = 0;
+    SECURITY_ATTRIBUTES security = {.nLength = sizeof(security), .bInheritHandle = TRUE};
+    worker->mount.root = CreateFileW(host, FILE_LIST_DIRECTORY | FILE_TRAVERSE | SYNCHRONIZE,
+                                     FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, &security,
+                                     OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (worker->mount.root == INVALID_HANDLE_VALUE) return report("open mount directory", GetLastError());
+    worker->mount.host_path = host;
+    worker->mount.guest_path = windows_utf8_from_wide(spec);
+    if (!worker->mount.guest_path) return report("mount guest path has no UTF-8 form", ERROR_NO_UNICODE_TRANSLATION);
+    return 0;
+}
+
+static void close_handle(HANDLE handle) {
+    if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle);
+}
+
+typedef struct {
+    Launch launch;
+    StringList arguments, environment;
+    char *interpreter_path, *replacement_path;
+} RunRequest;
+
+static void close_request(RunRequest *request) {
+    WindowsWorkerOptions *worker = &request->launch.worker;
+    close_handle(worker->program);
+    close_handle(worker->interpreter);
+    close_handle(worker->replacement);
+    close_handle(worker->rootfs);
+    close_handle(worker->mount.root);
+    free((char *)worker->mount.guest_path);
+    free((char *)worker->trace);
+    free(request->interpreter_path);
+    free(request->replacement_path);
+    list_free(&request->arguments);
+    list_free(&request->environment);
+}
+
+static const char USAGE[] =
+    "usage: elfrun run [--network] [--rootfs PACK] [--interp GUEST_PATH HOST_ELF] [--argv0 NAME]\n"
+    "                  [--exec GUEST_PATH HOST_ELF] [--env-clear] [--env NAME[=VALUE]]...\n"
+    "                  [--mount /GUEST=HOST_DIR[:ro]] [--trace[=CATEGORIES]] [--stats] ELF [ARG...]\n"
+    "\n"
+    "The guest gets the caller's environment, with PATH=/usr/bin:/bin and HOME=/root in place of the\n"
+    "Windows values; --env-clear starts it empty, and each --env sets or passes one variable.\n";
+
+// Reads the arguments of `elfrun run` (argv[2] on) into `request`. Returns 0, or the status to
+// exit with.
+static int parse_run(RunRequest *request, int argc, wchar_t **argv) {
+    WindowsWorkerOptions *worker = &request->launch.worker;
+    *worker = (WindowsWorkerOptions){
+        .program = INVALID_HANDLE_VALUE, .interpreter = INVALID_HANDLE_VALUE, .interpreter_path = "",
+        .replacement = INVALID_HANDLE_VALUE, .replacement_path = "", .rootfs = INVALID_HANDLE_VALUE,
+        .mount.root = INVALID_HANDLE_VALUE,
+    };
+    int program = 2, clear_environment = 0;
+    wchar_t *guest_name = NULL;
+    // The --env options apply after the caller's environment, in their order.
+    const wchar_t **env_options = calloc((size_t)argc, sizeof(*env_options));
+    size_t env_count = 0;
+    if (!env_options) return report("allocate options", ERROR_NOT_ENOUGH_MEMORY);
+    int error = 0;
+    while (!error && program < argc && argv[program][0] == L'-' && argv[program][1] == L'-') {
+        const wchar_t *option = argv[program++];
+        if (!wcscmp(option, L"--")) break;
+        if (!wcscmp(option, L"--network")) {
+            request->launch.network = 1;
+        } else if (!wcscmp(option, L"--stats")) {
+            worker->stats = 1;
+        } else if (!wcscmp(option, L"--trace") || !wcsncmp(option, L"--trace=", 8)) {
+            if (worker->trace) error = report("expected one --trace", ERROR_INVALID_PARAMETER);
+            else if (!(worker->trace = option[7] ? windows_utf8_from_wide(option + 8) : _strdup("1")))
+                error = report("trace categories have no UTF-8 form", ERROR_NO_UNICODE_TRANSLATION);
+        } else if (!wcscmp(option, L"--env-clear")) {
+            clear_environment = 1;
+        } else if (!wcscmp(option, L"--env") || !wcscmp(option, L"--mount") || !wcscmp(option, L"--argv0") ||
+                   !wcscmp(option, L"--rootfs")) {
+            if (program == argc) {
+                error = report("option expects a value", ERROR_INVALID_PARAMETER);
+            } else if (!wcscmp(option, L"--env")) {
+                env_options[env_count++] = argv[program++];
+            } else if (!wcscmp(option, L"--mount")) {
+                error = parse_mount(argv[program++], worker);
+            } else if (!wcscmp(option, L"--argv0")) {
+                if (guest_name) error = report("expected one guest argv[0]", ERROR_INVALID_PARAMETER);
+                guest_name = argv[program++];
+            } else if (worker->rootfs != INVALID_HANDLE_VALUE) {
+                error = report("expected one rootfs pack", ERROR_INVALID_PARAMETER);
+            } else if ((worker->rootfs = open_readonly(argv[program++], TRUE)) == INVALID_HANDLE_VALUE) {
+                error = report("open rootfs pack", GetLastError());
+            }
+        } else if (!wcscmp(option, L"--interp") || !wcscmp(option, L"--exec")) {
+            int is_interpreter = option[2] == L'i';
+            HANDLE *handle = is_interpreter ? &worker->interpreter : &worker->replacement;
+            char **path = is_interpreter ? &request->interpreter_path : &request->replacement_path;
+            if (*handle != INVALID_HANDLE_VALUE || argc - program < 2 || !argv[program][0]) {
+                error = report("expected a guest path and a host ELF", ERROR_INVALID_PARAMETER);
+            } else if (!(*path = windows_utf8_from_wide(argv[program++]))) {
+                error = report("guest path has no UTF-8 form", ERROR_NO_UNICODE_TRANSLATION);
+            } else if ((*handle = open_readonly(argv[program++], TRUE)) == INVALID_HANDLE_VALUE) {
+                error = report("open extra ELF handle", GetLastError());
+            }
+        } else {
+            error = report("unrecognized run option", ERROR_INVALID_PARAMETER);
+        }
+    }
+    if (!error && !clear_environment && !inherit_environment(&request->environment))
+        error = report("read the caller's environment", GetLastError());
+    for (size_t index = 0; !error && index < env_count; ++index)
+        error = apply_env_option(&request->environment, env_options[index]);
+    free(env_options);
+    if (error) return error;
+
+    if (program == argc) return report("expected an ELF program", ERROR_INVALID_PARAMETER);
+    worker->program = open_readonly(argv[program], TRUE);
+    if (worker->program == INVALID_HANDLE_VALUE) return report("open ELF", GetLastError());
+    if (guest_name) argv[program] = guest_name;
+    for (int index = program; index < argc; ++index)
+        if (!list_add(&request->arguments, windows_utf8_from_wide(argv[index])))
+            return report("guest argument has no UTF-8 form", ERROR_NO_UNICODE_TRANSLATION);
+    if (request->interpreter_path) worker->interpreter_path = request->interpreter_path;
+    if (request->replacement_path) worker->replacement_path = request->replacement_path;
+    worker->argc = request->arguments.count;
+    worker->argv = request->arguments.items;
+    worker->envc = request->environment.count;
+    worker->environment = request->environment.items;
+    return 0;
+}
+
+#ifdef ELF_RUNTIME_ENGINE_TEST
+// The engine-test build runs the guest in this process, without a sandbox. Its options still go
+// through the section a sandboxed worker reads them from, so that tests cover the encoding.
+static int run_here(const Launch *launch) {
+    DWORD error;
+    HANDLE section = windows_worker_options_write(&launch->worker, &error);
+    if (!section) return report("write worker options", error);
+    WindowsWorkerOptions options;
+    if ((error = windows_worker_options_read(section, &options))) return report("read worker options", error);
+    return windows_run_worker(&options);
+}
+#endif
+
 int wmain(int argc, wchar_t **argv) {
     if (argc >= 2 && !wcscmp(argv[1], L"--fork")) return fork_worker(argc, argv);
     if (argc >= 2 && (!wcscmp(argv[1], L"--worker") || !wcscmp(argv[1], L"--probe")))
         return sandbox_worker(argc, argv);
     if (argc == 3 && !wcscmp(argv[1], L"check-isolation")) {
         if (probe_file(argv[2])) return report("unsandboxed control cannot read marker", ERROR_ACCESS_DENIED);
-        return run_sandbox(NULL, 1, argv + 2);
+        return run_sandbox(NULL, argv[2]);
     }
     if (argc < 3 || wcscmp(argv[1], L"run")) {
-        fputs("usage: elfrun run [--network] [--rootfs PACK] [--interp GUEST_PATH HOST_ELF] [--argv0 NAME] [--exec GUEST_PATH HOST_ELF] ELF [ARG...]\n", stderr);
+        fputs(USAGE, stderr);
         return 2;
     }
-    int program = 2;
-    WorkerInput input = {
-        .replacement = INVALID_HANDLE_VALUE, .replacement_path = L"",
-        .interpreter = INVALID_HANDLE_VALUE, .interpreter_path = L"",
-        .rootfs = INVALID_HANDLE_VALUE,
-    };
-    wchar_t *guest_name = NULL;
-    while (program < argc && argv[program][0] == L'-' && argv[program][1] == L'-') {
-        const wchar_t *option = argv[program++];
-        if (!wcscmp(option, L"--")) break;
-        if (!wcscmp(option, L"--network")) {
-            input.network = 1;
-            continue;
-        }
-        if (!wcscmp(option, L"--argv0")) {
-            if (guest_name || argc <= program) return report("expected one guest argv[0]", ERROR_INVALID_PARAMETER);
-            guest_name = argv[program++];
-            continue;
-        }
-        if (!wcscmp(option, L"--rootfs")) {
-            if (input.rootfs != INVALID_HANDLE_VALUE || program == argc)
-                return report("expected one rootfs pack", ERROR_INVALID_PARAMETER);
-            input.rootfs = open_readonly(argv[program++], TRUE);
-            if (input.rootfs == INVALID_HANDLE_VALUE) return report("open rootfs pack", GetLastError());
-            continue;
-        }
-        int is_interpreter = !wcscmp(option, L"--interp");
-        if (!is_interpreter && wcscmp(option, L"--exec"))
-            return report("unrecognized run option", ERROR_INVALID_PARAMETER);
-        HANDLE *handle = is_interpreter ? &input.interpreter : &input.replacement;
-        const wchar_t **path = is_interpreter ? &input.interpreter_path : &input.replacement_path;
-        if (*handle != INVALID_HANDLE_VALUE || argc - program < 2 || !argv[program][0])
-            return report("expected a guest path and a host ELF", ERROR_INVALID_PARAMETER);
-        *path = argv[program++];
-        *handle = open_readonly(argv[program++], TRUE);
-        if (*handle == INVALID_HANDLE_VALUE) return report("open extra ELF handle", GetLastError());
-    }
-    if (program == argc) return report("expected an ELF program", ERROR_INVALID_PARAMETER);
-    input.elf = open_readonly(argv[program], TRUE);
-    if (input.elf == INVALID_HANDLE_VALUE) {
-        DWORD error = GetLastError();
-        if (input.replacement != INVALID_HANDLE_VALUE) CloseHandle(input.replacement);
-        if (input.interpreter != INVALID_HANDLE_VALUE) CloseHandle(input.interpreter);
-        if (input.rootfs != INVALID_HANDLE_VALUE) CloseHandle(input.rootfs);
-        return report("open ELF", error);
-    }
-    if (guest_name) argv[program] = guest_name;
+    RunRequest request = {0};
+    int result = parse_run(&request, argc, argv);
 #ifdef ELF_RUNTIME_ENGINE_TEST
-    return windows_run_elf(input.elf, input.interpreter, input.interpreter_path,
-                           input.replacement, input.replacement_path,
-                           input.rootfs, (size_t)argc - program, argv + program);
+    // The worker owns the handles once it runs, and does not come back when the guest starts.
+    if (!result) return run_here(&request.launch);
 #else
-    int result = run_sandbox(&input, argc - program, argv + program);
-    CloseHandle(input.elf);
-    if (input.replacement != INVALID_HANDLE_VALUE) CloseHandle(input.replacement);
-    if (input.interpreter != INVALID_HANDLE_VALUE) CloseHandle(input.interpreter);
-    if (input.rootfs != INVALID_HANDLE_VALUE) CloseHandle(input.rootfs);
-    return result;
+    if (!result) result = run_sandbox(&request.launch, NULL);
 #endif
+    close_request(&request);
+    return result;
 }

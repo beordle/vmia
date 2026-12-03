@@ -13,6 +13,8 @@
 # E  core/ unit tests build and pass (host C compiler)
 # L  Linux x86-64 worker builds and runs guest programs with each engine (x86-64 Linux host; zig builds
 #    the guest programs). Skipped on other machines.
+# W  Windows x64 shadow worker runs the guest smoke test under wine (tools/wine_smoke.sh), with
+#    the failures tests/windows/smoke_expected_failures.txt lists. Skipped where wine is missing.
 #
 # Environment:
 #   ZIG        zig executable (default: zig on PATH). Version 0.15.2 is known to work:
@@ -21,14 +23,15 @@
 #   CC         host C compiler for checks A, E and L (default: cc)
 #   MACOS_SDK  path to a macOS SDK; when unset, check B uses the declaration stubs in
 #              tools/macos-sdk-stubs for the few SDK headers zig does not ship
+#   WINE       wine executable for check W (default: wine on PATH); WINEPREFIX as for wine
 set -eu
 
 runtime=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-only=ABCDEFGHL
+only=ABCDEFGHLW
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --only) only=$(printf '%s' "$2" | tr -d ', '); shift 2 ;;
-        -h|--help) sed -n '2,22p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,26p' "$0"; exit 0 ;;
         -*) printf 'unknown option: %s\n' "$1" >&2; exit 2 ;;
         *) break ;;
     esac
@@ -244,6 +247,21 @@ if want L; then
         else
             sed 's/^/    /' "$out/L.log" | tail -n 40
             fail L "Linux worker engines"
+        fi
+    fi
+fi
+
+if want W; then
+    if ! command -v "${WINE:-wine}" >/dev/null 2>&1; then
+        skip W "wine not found; set WINE"
+    elif need_zig W; then
+        if ZIG="$zig" sh "$runtime/tools/wine_smoke.sh" "$out/W" >"$out/W.log" 2>&1; then
+            # Checks that pass now although they are listed are reported, not failed.
+            grep 'passes now' "$out/W.log" | sed 's/^/  /' || true
+            pass W
+        else
+            sed 's/^/    /' "$out/W.log" | tail -n 40
+            fail W "wine smoke test"
         fi
     fi
 fi

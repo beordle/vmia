@@ -1,0 +1,94 @@
+#!/bin/sh
+# Runs the guest smoke test (tests/linux/smoke.c) with the Windows x64 shadow worker under wine,
+# and compares the checks that fail with the list of known failures.
+#
+#   sh runtime/tools/wine_smoke.sh [OUT_DIR]
+#
+# The worker is the engine-test build (windows/build_x86_64_shadow.sh --engine-test), which runs
+# the guest without an AppContainer, since wine has none. The run fails when a check fails that
+# is not in tests/windows/smoke_expected_failures.txt, or when the guest does not finish, and it
+# names the listed checks that pass now so that they can be taken off the list.
+#
+# Environment:
+#   ZIG         zig executable (default: zig on PATH)
+#   WINE        wine executable (default: wine on PATH)
+#   WINEPREFIX  wine prefix to run in (default: OUT_DIR/wineprefix, created on the first run)
+#   TIMEOUT     seconds the guest may run (default: 300)
+set -eu
+
+runtime=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+repository=$(CDPATH= cd -- "$runtime/.." && pwd)
+expected_list=$repository/tests/windows/smoke_expected_failures.txt
+zig=${ZIG:-zig}
+wine=${WINE:-wine}
+if [ "$#" -gt 0 ]; then
+    out=$1
+    mkdir -p "$out"
+else
+    out=$(mktemp -d)
+    trap 'rm -rf "$out"' EXIT
+fi
+out=$(CDPATH= cd -- "$out" && pwd)
+prefix=${WINEPREFIX:-$out/wineprefix}
+wine=$(command -v "$wine") || { printf 'wine_smoke: wine not found; set WINE\n' >&2; exit 2; }
+
+sh "$runtime/windows/build_x86_64_shadow.sh" "$out/build" --zig "$zig" --engine-test >"$out/build.log" 2>&1 || {
+    tail -n 30 "$out/build.log" >&2
+    exit 1
+}
+"$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$repository/tests/linux/smoke.c" -o "$out/smoke_pie"
+
+# Wine sees the Linux file system as drive Z:.
+windows_path() { printf 'Z:%s' "$1" | tr / '\\'; }
+worker=$(windows_path "$out/build/elfrun-shadow-engine-test.exe")
+guest=$(windows_path "$out/smoke_pie")
+
+# The guest's standard streams are a terminal (script(1)), as when a person runs it, and its
+# environment holds only what the run needs: the launcher passes its own environment on to the
+# guest, and the smoke test checks that SMOKE_ENV arrives.
+command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='$prefix' WINEDEBUG=-all SMOKE_ENV=yes"
+command="$command '$wine' '$worker' run '$guest'"
+status=0
+(cd "$out" && timeout "${TIMEOUT:-300}" script -qfc "$command" /dev/null) >"$out/smoke.raw" 2>&1 </dev/null || status=$?
+# The terminal's output has carriage returns and wine's cursor escapes; the checks print a line each.
+escape=$(printf '\033')
+tr -d '\r' <"$out/smoke.raw" | sed "s/$escape\\[[0-9;?]*[A-Za-z]//g" >"$out/smoke.out"
+
+sed -e 's/#.*//' -e 's/[[:space:]]//g' -e '/^$/d' "$expected_list" | sort -u >"$out/expected"
+# A check prints "ok NAME" or "FAIL NAME: DETAIL". Output of the guest's child processes can land
+# inside a FAIL line before its colon (the worker does not keep a guest write in one piece yet);
+# such a line names the longest listed check it starts with.
+awk -v list="$out/expected" '
+    BEGIN { while ((getline name < list) > 0) known[name] = 1 }
+    /^ok / { print "ok", $2; next }
+    /^FAIL / {
+        name = substr($0, 6)
+        if (index(name, ":")) name = substr(name, 1, index(name, ":") - 1)
+        else for (k in known) if (index(name, k) == 1 && length(k) > length(best)) best = k
+        if (best != "") name = best
+        best = ""
+        print "FAIL", name
+    }' "$out/smoke.out" >"$out/results"
+sed -n 's/^FAIL //p' "$out/results" | sort -u >"$out/failed"
+sed -n 's/^ok //p' "$out/results" | sort -u >"$out/passed"
+
+problems=0
+if ! grep -qx 'PASSED\|FAILED' "$out/smoke.out"; then
+    printf 'wine smoke: the guest did not finish (status %s); last output:\n' "$status"
+    tail -n 20 "$out/smoke.out" | sed 's/^/    /'
+    problems=1
+fi
+for name in $(comm -23 "$out/failed" "$out/expected"); do
+    printf 'wine smoke: %s fails and is not a known failure:\n' "$name"
+    grep "^FAIL $name:" "$out/smoke.out" | sed 's/^/    /'
+    problems=1
+done
+for name in $(comm -12 "$out/passed" "$out/expected"); do
+    printf 'wine smoke: %s passes now; remove it from %s\n' "$name" "${expected_list#"$repository"/}"
+done
+for name in $(comm -23 "$out/expected" "$out/failed" | comm -23 - "$out/passed"); do
+    printf 'wine smoke: %s is a known failure but did not run\n' "$name"
+done
+printf 'wine smoke: %d checks passed, %d failed (%d known)\n' "$(wc -l <"$out/passed")" \
+    "$(wc -l <"$out/failed")" "$(comm -12 "$out/failed" "$out/expected" | wc -l)"
+exit "$problems"

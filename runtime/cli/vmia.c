@@ -934,7 +934,24 @@ static int run_x64_crossover(const char *rootfs, int cmdc, char **cmdv, int envc
     to_win_path(interp, w_interp);
     to_win_path(real_bin, w_bin);
 
-    char cmdline[16384] = "run --rootfs ";
+    // The guest's environment is the container's, as with the other platforms: PATH, HOME and the
+    // -e variables, not this process's own environment, which wine passes on to the launcher. The
+    // launcher takes "-e NAME" without a value from that environment, as the other platforms do.
+    char cmdline[16384] = "run --env-clear --env PATH=/usr/bin:/bin --env HOME=/root";
+    for (int i = 0; i < envc; ++i) {
+        append_str(cmdline, sizeof(cmdline), " --env ");
+        append_win_quoted(cmdline, sizeof(cmdline), envv[i]);
+    }
+    if (vol) {
+        char host_dir[PATH_MAX], guest_dir[PATH_MAX], w_host[PATH_MAX], mspec[PATH_MAX * 2 + 16];
+        int ro = 0;
+        parse_volume(vol, host_dir, guest_dir, &ro);
+        to_win_path(host_dir, w_host);
+        snprintf(mspec, sizeof(mspec), "%s=%s%s", guest_dir, w_host, ro ? ":ro" : "");
+        append_str(cmdline, sizeof(cmdline), " --mount ");
+        append_win_quoted(cmdline, sizeof(cmdline), mspec);
+    }
+    append_str(cmdline, sizeof(cmdline), " --rootfs ");
     append_win_quoted(cmdline, sizeof(cmdline), w_pack);
     append_str(cmdline, sizeof(cmdline), " --interp /lib/ld-musl-x86_64.so.1 ");
     append_win_quoted(cmdline, sizeof(cmdline), w_interp);
@@ -950,25 +967,6 @@ static int run_x64_crossover(const char *rootfs, int cmdc, char **cmdv, int envc
     setenv("CX_BOTTLE_PATH", bottle_dir, 1);
     setenv("WINEDEBUG", "-all", 1);
     if (fakeroot) setenv("ELFRUN_FAKEROOT", "1", 1);
-    if (vol) {
-        char host_dir[PATH_MAX], guest_dir[PATH_MAX], w_host[PATH_MAX], mspec[PATH_MAX * 2 + 16];
-        int ro = 0;
-        parse_volume(vol, host_dir, guest_dir, &ro);
-        to_win_path(host_dir, w_host);
-        snprintf(mspec, sizeof(mspec), "%s=%s%s", guest_dir, w_host, ro ? ":ro" : "");
-        setenv("ELFRUN_MOUNT", mspec, 1);
-    }
-    for (int i = 0; i < envc; ++i) {
-        const char *eq = strchr(envv[i], '=');
-        if (eq) {
-            char k[256];
-            size_t n = (size_t)(eq - envv[i]);
-            if (n >= sizeof(k)) n = sizeof(k) - 1;
-            memcpy(k, envv[i], n);
-            k[n] = '\0';
-            setenv(k, eq + 1, 1);
-        }
-    }
     if (workdir)
         fprintf(stderr, "[vmia] note: --workdir '%s' is advisory in x86-64 single-process mode\n", workdir);
 
