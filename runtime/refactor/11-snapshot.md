@@ -51,7 +51,7 @@ elfrun run --mount /=C:\vm\root --restore C:\vm\app.snap
 | CLOCK | 2 | 0 | 拍摄时 guest 的单调时间和实时时间 |
 | REGION | 3 | 0 | 一个映射：起点、大小、权限（`GUEST_*` 位，记录在快照里，永不重编号）、是否栈；然后（在末尾增长的字段，旧构建的记录没有，读作 0）u8 映射的是什么：0 是内存，页在其后的 PAGES 里；1 是 tmpfs 文件的共享映射（`REGION_TMPFS_FILE`）：tmpfs 的挂载名、inode 号、区域起点在文件里的偏移，不写页 |
 | PAGES | 4 | 0 | 一段页的内容（最多 64 页一节）；不在任何一段里的页为零 |
-| PROCESS | 5 | 0 | pid、vDSO 的 sigreturn 地址、信号处置表、进程级待决信号（siginfo 逐字段写）、umask、cwd、brk、comm、exe、cmdline、fd 软上限 |
+| PROCESS | 5 | 0 | pid、vDSO 的 sigreturn 地址、信号处置表、进程级待决信号（siginfo 逐字段写）、umask、cwd、brk、comm、exe、cmdline、fd 软上限；末尾增长：worker 维护的 vDSO 页的基址（u64）和版本（u32），没有则为 0（旧快照没有这两项，恢复时不维护页，guest 的时钟走系统调用） |
 | PROCESS_TABLE | 6 | 1 | 实例的进程表，逐记录写（见"进程表和身份"，格式在 `core/snapshot_process_table.h`）；第 0 版是表的内存 |
 | MOUNT | 7 | 0 | 一个挂载点：前缀、文件系统种类、身份 |
 | FILE | 8 | 0 | 一个打开文件描述：种类字（种类和记录的版本）和该种类的记录 |
@@ -149,7 +149,7 @@ guest 的 `CLOCK_MONOTONIC`、`_RAW`、`_COARSE` 和 `CLOCK_BOOTTIME` 等于宿�
 
 偏移只存在于 guest 时钟这一层，与宿主无关：快照里是 guest 时间，不是哪个宿主的时间，所以从 Linux 到 Windows（`QueryPerformanceCounter`）照样接得上。宿主的取样函数（Linux worker 的 `sample_clock`、`windows/win_hal.c` 的 `windows_sample_clock`）只给宿主时间，由 `linux_clock_operation` 加上偏移。
 
-凡是 guest 能看到的时间都走 `kernel_clock_monotonic_ns`：`clock_gettime`、vDSO 的数据页（`core/vdso.c` 把偏移计入 vvar 的单调时间基准）、模拟的 RDTSC（`linux/shadow.c` 的 `read_tsc`）、`/proc/uptime`、timerfd、futex 和带 `TIMER_ABSTIME` 的 `clock_nanosleep`。只有在调用以宿主时钟为准的宿主接口时才用 `kernel_clock_to_host` 换算（Linux worker 的 futex 和绝对睡眠）。
+凡是 guest 能看到的时间都走 `kernel_clock_monotonic_ns`：`clock_gettime`、vDSO 的数据页（`core/vdso.c` 把偏移计入 vvar 的单调时间基准；x86-64 的页由时钟维护者按 guest 时钟刷新，见下）、模拟的 RDTSC（`linux/shadow.c` 的 `read_tsc`）、`/proc/uptime`、timerfd、futex 和带 `TIMER_ABSTIME` 的 `clock_nanosleep`。只有在调用以宿主时钟为准的宿主接口时才用 `kernel_clock_to_host` 换算（Linux worker 的 futex 和绝对睡眠）。
 
 ## 冻结：所有线程停在安全点
 
@@ -243,6 +243,8 @@ wine elfrun-engine-test.exe run --rootfs 'Z:\...\alpine.bin' --rootfs-upper 'Z:\
 
 **fork。** `windows/fork.c` 的 fork 本质上也是快照（父进程写匿名 section，子进程在同样的地址上重建），以后可以改用这里的流：写者和读者、寄存器编码、core 的文件种类（eventfd、timerfd、epoll、signalfd 今天在 fork 子进程里是关闭的，见 90-known-defects.md）、进程表一节。内存部分不能直接复用：fork 要共享或复制页，而不是写出内容。今天恢复的进程能 fork：子进程收到时钟偏移和 brk 起点（`ForkProcess`）。
 
+**vDSO 的时钟页。** x86-64 的 vDSO（第 1 版起）的 `clock_gettime`、`gettimeofday`、`time`、`clock_getres` 读数据页，不进内核：页上是 guest 的 RDTSC 在翻译代码里读到的计数器（策略 run 且宿主 TSC 可信时是宿主 TSC，emulate 时是模拟的计数器，forbid 时页不开）和把它换成 guest 单调时间、实时时间的参数。worker 在 guest 的系统调用入口刷新它（`guest_vdso_clock_tick`，`core/vdso.h`），参数里含实例的时钟偏移。拍摄时 `kernel_snapshot_take` 先把页关掉（`enabled` 为 0，`guest_vdso_clock_suspend`）再写快照，所以快照里的页是关着的：不管哪个构建、哪个宿主恢复，guest 的时钟先走系统调用，得到按新宿主重算偏移的 guest 时间；本构建恢复时按 PROCESS 记下的基址和版本重新维护这一页（`guest_vdso_clock_attach`），在新宿主上测出计数器的速率后再打开。不认识的版本不维护，页一直关着。
+
 ## 兼容
 
 快照要在 vmia 的版本之间保持可用。规则：
@@ -250,7 +252,7 @@ wine elfrun-engine-test.exe run --rootfs 'Z:\...\alpine.bin' --rootfs-upper 'Z:\
 1. **新读旧。** 较新的 vmia 恢复较旧的 vmia 写的快照。反过来不承诺：旧构建遇到它不认识的必需节、比它新的节版本或文件记录版本时拒绝，并说明是哪一节。
 2. **不存与构建相关的内存映像。** 每一节逐字段写，带版本（见"流格式"）。版本变化时，读者把旧形式升级成当前的，缺的东西取新进程在恢复它的 worker 上会得到的值（如进程表的升级规则）。不许把结构体的内存直接写进快照，也不许写依赖宿主的值（宿主指针、句柄、宿主 pid、宿主字节序）。
 3. **guest 看得到的接口冻结并带版本。** 快照把 guest 的内存原样带走，所以 guest 已经读到、存进自己内存的东西，恢复它的构建必须照样提供：
-   - vDSO：页里的代码和符号（存根的位置、导出的函数）、数据页（`VdsoClockData`）的布局。快照保存的是写它的构建建的那一页，恢复的构建在同样的偏移找存根（`guest_vdso_trap`、`guest_vdso_arm64_sigreturn`）并写数据页（`guest_vdso_set_clock`）。`core/vdso.c` 用静态断言钉住这些偏移。
+   - vDSO：页里的代码和符号（存根的位置、导出的函数）、数据页（`VdsoClockData`）的布局。快照保存的是写它的构建建的那一页，恢复的构建在同样的偏移找存根（`guest_vdso_trap`、`guest_vdso_arm64_sigreturn`）并写数据页（`guest_vdso_set_clock`、x86-64 的时钟维护者）。`core/vdso.c` 用静态断言钉住这些偏移。页带版本（`VDSO_VERSION`，`core/vdso.h` 列出各版本的含义）：数据页的 `version` 字（第 0 版是保留字，为 0），PROCESS 末尾记下 worker 维护的页的基址和版本；恢复的构建只维护它认识的版本的页。第 1 版加了 x86-64 读数据页的快速时钟，代码放在存根之后（`X86_CLOCK_BYTES`），存根的位置不变；页在快照里是关着的（见"时钟"），所以旧构建恢复新快照时 guest 的时钟照样走存根。
    - auxv 的值：由记录的 CPU 模型和凭据决定（HEADER、进程表），恢复的构建照记录展示。
    - `/proc` 的格式：guest 可能已经解析过并缓存。
    - 信号帧：布局由记录的 CPU 模型决定（见"线程"）；寄存器记录自带格式号（x86-64 和 aarch64 都是格式 1）。
