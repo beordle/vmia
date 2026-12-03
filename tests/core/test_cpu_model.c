@@ -45,7 +45,7 @@ static void test_names(void) {
 
 static void test_init(void) {
     GuestCpuModel host = avx2_host(), model;
-    CHECK(!guest_cpu_model_init(&model, GUEST_X86_64, GUEST_CPU_X86_64_V3, &host));
+    CHECK(!guest_cpu_model_init(&model, GUEST_X86_64, GUEST_CPU_X86_64_V3, &host, NULL));
     CHECK_EQ(model.format, GUEST_CPU_MODEL_FORMAT);
     CHECK_EQ(model.baseline, GUEST_CPU_X86_64_V3);
     CHECK(model.words[GUEST_CPU_X86_LEAF7] & BIT(5));         // avx2
@@ -53,48 +53,48 @@ static void test_init(void) {
     CHECK(!(model.words[GUEST_CPU_X86_EXT1] & BIT(27)));      // no rdtscp
     CHECK_EQ(model.words[GUEST_CPU_X86_XCR0], 0x7);
     // v4 needs AVX-512, which this host lacks.
-    CHECK(guest_cpu_model_init(&model, GUEST_X86_64, GUEST_CPU_X86_64_V4, &host) != NULL);
+    CHECK(guest_cpu_model_init(&model, GUEST_X86_64, GUEST_CPU_X86_64_V4, &host, NULL) != NULL);
     // A baseline for the other architecture.
-    CHECK(guest_cpu_model_init(&model, GUEST_X86_64, GUEST_CPU_ARMV8, &host) != NULL);
+    CHECK(guest_cpu_model_init(&model, GUEST_X86_64, GUEST_CPU_ARMV8, &host, NULL) != NULL);
     // The host baseline is the host, and needs it.
-    CHECK(!guest_cpu_model_init(&model, GUEST_X86_64, GUEST_CPU_HOST, &host));
+    CHECK(!guest_cpu_model_init(&model, GUEST_X86_64, GUEST_CPU_HOST, &host, NULL));
     CHECK(!memcmp(model.words, host.words, sizeof(model.words)));
-    CHECK(guest_cpu_model_init(&model, GUEST_X86_64, GUEST_CPU_HOST, NULL) != NULL);
+    CHECK(guest_cpu_model_init(&model, GUEST_X86_64, GUEST_CPU_HOST, NULL, NULL) != NULL);
     // Named baselines are taken on trust when the host cannot be asked.
-    CHECK(!guest_cpu_model_init(&model, GUEST_AARCH64, GUEST_CPU_ARMV8_CRYPTO, NULL));
+    CHECK(!guest_cpu_model_init(&model, GUEST_AARCH64, GUEST_CPU_ARMV8_CRYPTO, NULL, NULL));
 }
 
 static void test_check(void) {
     GuestCpuModel big = big_host(), small = avx2_host(), v3, v4, recorded;
-    const char *missing;
-    CHECK(!guest_cpu_model_init(&v3, GUEST_X86_64, GUEST_CPU_X86_64_V3, &big));
-    CHECK(!guest_cpu_model_init(&v4, GUEST_X86_64, GUEST_CPU_X86_64_V4, &big));
+    GuestCpuShortfall shortfall;
+    CHECK(!guest_cpu_model_init(&v3, GUEST_X86_64, GUEST_CPU_X86_64_V3, &big, NULL));
+    CHECK(!guest_cpu_model_init(&v4, GUEST_X86_64, GUEST_CPU_X86_64_V4, &big, NULL));
     // A v3 guest moves between both hosts; a v4 guest does not go to the AVX2 machine.
-    CHECK(!guest_cpu_model_check(&v3, &small, &missing));
-    CHECK(missing == NULL);
-    CHECK(!guest_cpu_model_check(&v3, &big, NULL));
-    CHECK(guest_cpu_model_check(&v4, &small, &missing) != NULL);
-    CHECK(missing && !strcmp(missing, "avx512f"));
+    CHECK(!guest_cpu_model_check(&v3, &small, NULL, &shortfall));
+    CHECK(shortfall.fatal == NULL && shortfall.emulated == NULL);
+    CHECK(!guest_cpu_model_check(&v3, &big, NULL, NULL));
+    CHECK(guest_cpu_model_check(&v4, &small, NULL, &shortfall) != NULL);
+    CHECK(shortfall.fatal && !strcmp(shortfall.fatal, "avx512f"));
     // A host-baseline guest needs everything its host had.
-    CHECK(!guest_cpu_model_init(&recorded, GUEST_X86_64, GUEST_CPU_HOST, &big));
-    CHECK(guest_cpu_model_check(&recorded, &small, &missing) != NULL);
-    CHECK(!guest_cpu_model_check(&recorded, &big, NULL));
+    CHECK(!guest_cpu_model_init(&recorded, GUEST_X86_64, GUEST_CPU_HOST, &big, NULL));
+    CHECK(guest_cpu_model_check(&recorded, &small, NULL, &shortfall) != NULL);
+    CHECK(!guest_cpu_model_check(&recorded, &big, NULL, NULL));
     // A record survives being copied as bytes, and its format is checked.
     unsigned char bytes[sizeof(GuestCpuModel)];
     memcpy(bytes, &v3, sizeof(bytes));
     memcpy(&recorded, bytes, sizeof(bytes));
-    CHECK(!guest_cpu_model_check(&recorded, &small, NULL));
+    CHECK(!guest_cpu_model_check(&recorded, &small, NULL, NULL));
     recorded.format = 99;
-    CHECK(guest_cpu_model_check(&recorded, &small, NULL) != NULL);
+    CHECK(guest_cpu_model_check(&recorded, &small, NULL, NULL) != NULL);
     // Another architecture.
     GuestCpuModel arm;
-    CHECK(!guest_cpu_model_init(&arm, GUEST_AARCH64, GUEST_CPU_ARMV8, NULL));
-    CHECK(guest_cpu_model_check(&arm, &big, NULL) != NULL);
+    CHECK(!guest_cpu_model_init(&arm, GUEST_AARCH64, GUEST_CPU_ARMV8, NULL, NULL));
+    CHECK(guest_cpu_model_check(&arm, &big, NULL, NULL) != NULL);
     GuestCpuModel arm_crypto;
-    CHECK(!guest_cpu_model_init(&arm_crypto, GUEST_AARCH64, GUEST_CPU_ARMV8_CRYPTO, NULL));
-    CHECK(!guest_cpu_model_check(&arm, &arm_crypto, NULL));
-    CHECK(guest_cpu_model_check(&arm_crypto, &arm, &missing) != NULL);
-    CHECK(missing && !strcmp(missing, "aes"));
+    CHECK(!guest_cpu_model_init(&arm_crypto, GUEST_AARCH64, GUEST_CPU_ARMV8_CRYPTO, NULL, NULL));
+    CHECK(!guest_cpu_model_check(&arm, &arm_crypto, NULL, NULL));
+    CHECK(guest_cpu_model_check(&arm_crypto, &arm, NULL, &shortfall) != NULL);
+    CHECK(shortfall.fatal && !strcmp(shortfall.fatal, "aes"));
 }
 
 // What a host CPUID might return, for the leaves the model changes.
@@ -129,9 +129,9 @@ static void host_cpuid(uint32_t leaf, uint32_t subleaf, uint32_t regs[4]) {
 
 static void test_cpuid(void) {
     GuestCpuModel host = big_host(), v2, v3, v4;
-    CHECK(!guest_cpu_model_init(&v2, GUEST_X86_64, GUEST_CPU_X86_64_V2, &host));
-    CHECK(!guest_cpu_model_init(&v3, GUEST_X86_64, GUEST_CPU_X86_64_V3, &host));
-    CHECK(!guest_cpu_model_init(&v4, GUEST_X86_64, GUEST_CPU_X86_64_V4, &host));
+    CHECK(!guest_cpu_model_init(&v2, GUEST_X86_64, GUEST_CPU_X86_64_V2, &host, NULL));
+    CHECK(!guest_cpu_model_init(&v3, GUEST_X86_64, GUEST_CPU_X86_64_V3, &host, NULL));
+    CHECK(!guest_cpu_model_init(&v4, GUEST_X86_64, GUEST_CPU_X86_64_V4, &host, NULL));
     uint32_t r[4];
 
     // Leaf 1: v2 has SSE4.2 and POPCNT but no AVX, XSAVE or OSXSAVE; the other registers stay.
@@ -211,7 +211,7 @@ static void test_cpuid(void) {
 
     // The host baseline, and a zeroed model, change nothing.
     GuestCpuModel as_host, zero = {0};
-    CHECK(!guest_cpu_model_init(&as_host, GUEST_X86_64, GUEST_CPU_HOST, &host));
+    CHECK(!guest_cpu_model_init(&as_host, GUEST_X86_64, GUEST_CPU_HOST, &host, NULL));
     host_cpuid(7, 0, r);
     guest_cpu_x86_cpuid(&as_host, 7, 0, r);
     CHECK_EQ(r[0], 2);
@@ -223,9 +223,9 @@ static void test_cpuid(void) {
 
 static void test_xgetbv(void) {
     GuestCpuModel host = big_host(), v2, v3, as_host;
-    CHECK(!guest_cpu_model_init(&v2, GUEST_X86_64, GUEST_CPU_X86_64_V2, &host));
-    CHECK(!guest_cpu_model_init(&v3, GUEST_X86_64, GUEST_CPU_X86_64_V3, &host));
-    CHECK(!guest_cpu_model_init(&as_host, GUEST_X86_64, GUEST_CPU_HOST, &host));
+    CHECK(!guest_cpu_model_init(&v2, GUEST_X86_64, GUEST_CPU_X86_64_V2, &host, NULL));
+    CHECK(!guest_cpu_model_init(&v3, GUEST_X86_64, GUEST_CPU_X86_64_V3, &host, NULL));
+    CHECK(!guest_cpu_model_init(&as_host, GUEST_X86_64, GUEST_CPU_HOST, &host, NULL));
     uint64_t value = 0;
     CHECK_EQ(guest_cpu_x86_xgetbv(&v3, 0, 0x602e7, &value), 0);
     CHECK_EQ(value, 0x7);
@@ -237,7 +237,7 @@ static void test_xgetbv(void) {
 
 static void test_views(void) {
     GuestCpuModel host = big_host(), v2;
-    CHECK(!guest_cpu_model_init(&v2, GUEST_X86_64, GUEST_CPU_X86_64_V2, &host));
+    CHECK(!guest_cpu_model_init(&v2, GUEST_X86_64, GUEST_CPU_X86_64_V2, &host, NULL));
     GuestCpuAux aux;
     guest_cpu_auxv(&v2, &aux);
     CHECK_EQ(aux.hwcap, 0x07888111);
@@ -254,7 +254,7 @@ static void test_views(void) {
     CHECK_EQ(length, 11);
 
     GuestCpuModel arm;
-    CHECK(!guest_cpu_model_init(&arm, GUEST_AARCH64, GUEST_CPU_ARMV8_CRYPTO, NULL));
+    CHECK(!guest_cpu_model_init(&arm, GUEST_AARCH64, GUEST_CPU_ARMV8_CRYPTO, NULL, NULL));
     guest_cpu_auxv(&arm, &aux);
     CHECK_EQ(aux.hwcap, 0xfb);
     CHECK(!strcmp(aux.platform, "aarch64"));
@@ -275,15 +275,59 @@ static void test_id_registers(void) {
     CHECK_EQ(value, 0);
     CHECK_EQ(guest_cpu_aarch64_id_register(NULL, 0xd53b0020u, &value), -1); // CTR_EL0: not an ID register
     GuestCpuModel arm;
-    CHECK(!guest_cpu_model_init(&arm, GUEST_AARCH64, GUEST_CPU_ARMV8, NULL));
+    CHECK(!guest_cpu_model_init(&arm, GUEST_AARCH64, GUEST_CPU_ARMV8, NULL, NULL));
     CHECK_EQ(guest_cpu_aarch64_id_register(&arm, 0xd5380600u, &value), 0);
     CHECK_EQ(value, 0);
+}
+
+// Features the engine emulates (the x86-64 translator's are POPCNT and LZCNT): a host without
+// them can still run a baseline that has them, and the check says which ones are emulated.
+static void test_emulated(void) {
+    uint64_t emulated[GUEST_CPU_WORDS] = {0};
+    emulated[GUEST_X86_POPCNT / 64] |= BIT(GUEST_X86_POPCNT % 64);
+    emulated[GUEST_X86_LZCNT / 64] |= BIT(GUEST_X86_LZCNT % 64);
+    GuestCpuModel old = avx2_host(), v3, v2, recorded;
+    old.words[GUEST_CPU_X86_EXT1] &= ~HIGH(5); // no LZCNT
+    CHECK(guest_cpu_model_init(&v3, GUEST_X86_64, GUEST_CPU_X86_64_V3, &old, NULL) != NULL);
+    CHECK(!guest_cpu_model_init(&v3, GUEST_X86_64, GUEST_CPU_X86_64_V3, &old, emulated));
+    GuestCpuShortfall shortfall;
+    CHECK(!guest_cpu_model_check(&v3, &old, emulated, &shortfall));
+    CHECK(shortfall.fatal == NULL);
+    CHECK(shortfall.emulated && !strcmp(shortfall.emulated, "abm"));
+    CHECK(guest_cpu_model_check(&v3, &old, NULL, &shortfall) != NULL);
+    CHECK(shortfall.fatal && !strcmp(shortfall.fatal, "abm"));
+    // Emulation does not make up for what is not emulated: AVX2 stays fatal, named first.
+    old.words[GUEST_CPU_X86_LEAF7] &= ~BIT(5);
+    CHECK(guest_cpu_model_check(&v3, &old, emulated, &shortfall) != NULL);
+    CHECK(shortfall.fatal && !strcmp(shortfall.fatal, "avx2"));
+    CHECK(shortfall.emulated && !strcmp(shortfall.emulated, "abm"));
+    // A v2 guest on a host without POPCNT.
+    GuestCpuModel no_popcnt = avx2_host();
+    no_popcnt.words[GUEST_CPU_X86_LEAF1] &= ~HIGH(23);
+    CHECK(!guest_cpu_model_init(&v2, GUEST_X86_64, GUEST_CPU_X86_64_V2, &no_popcnt, emulated));
+    CHECK(!guest_cpu_model_check(&v2, &no_popcnt, emulated, &shortfall));
+    CHECK(shortfall.emulated && !strcmp(shortfall.emulated, "popcnt"));
+    // A host-baseline guest runs its instructions as they are: nothing is emulated for it.
+    GuestCpuModel big = big_host();
+    CHECK(!guest_cpu_model_init(&recorded, GUEST_X86_64, GUEST_CPU_HOST, &big, NULL));
+    CHECK(guest_cpu_model_check(&recorded, &no_popcnt, emulated, &shortfall) != NULL);
+    CHECK(shortfall.fatal && !strcmp(shortfall.fatal, "popcnt"));
+    // The feature numbers are the model's bits, by their cpuinfo names.
+    CHECK(!strcmp(guest_cpu_feature_name(GUEST_X86_64, GUEST_X86_AVX2), "avx2"));
+    CHECK(!strcmp(guest_cpu_feature_name(GUEST_X86_64, GUEST_X86_AVX512FP16), "avx512_fp16"));
+    CHECK(!strcmp(guest_cpu_feature_name(GUEST_AARCH64, GUEST_A64_ATOMICS), "atomics"));
+    CHECK(guest_cpu_feature_name(GUEST_X86_64, GUEST_CPU_FEATURE_UNRECORDED) == NULL);
+    CHECK(guest_cpu_words_have(v2.words, GUEST_X86_POPCNT));
+    CHECK(!guest_cpu_words_have(v2.words, GUEST_X86_AVX));
+    CHECK(guest_cpu_words_have(v2.words, GUEST_CPU_FEATURE_NONE));
+    CHECK(!guest_cpu_words_have(big.words, GUEST_CPU_FEATURE_UNRECORDED));
 }
 
 int main(void) {
     test_names();
     test_init();
     test_check();
+    test_emulated();
     test_cpuid();
     test_xgetbv();
     test_views();

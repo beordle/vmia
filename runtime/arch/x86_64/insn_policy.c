@@ -69,11 +69,22 @@ const char *x86_insn_policy_parse(const char *text, X86InsnPolicy *policy) {
     return NULL;
 }
 
-void x86_insn_policy_set_cpu(X86InsnPolicy *policy, const GuestCpuModel *cpu) {
+void x86_insn_policy_set_cpu(X86InsnPolicy *policy, const GuestCpuModel *cpu, const GuestCpuModel *host) {
     policy->cpu = *cpu;
+    x86_isa_policy_init(&policy->isa, cpu, host);
     if (cpu->baseline == GUEST_CPU_HOST) return;
     if (policy->actions[X86_INSN_CPUID] == X86_INSN_RUN) policy->actions[X86_INSN_CPUID] = X86_INSN_EMULATE;
     if (policy->actions[X86_INSN_XGETBV] == X86_INSN_RUN) policy->actions[X86_INSN_XGETBV] = X86_INSN_EMULATE;
+}
+
+const char *x86_insn_policy_choose_cpu(X86InsnPolicy *policy, GuestCpuBaseline baseline, GuestCpuModel *cpu) {
+    GuestCpuModel host;
+    if (guest_cpu_host(GUEST_X86_64, &host)) return "cannot read the host CPU's features";
+    uint64_t emulated[GUEST_CPU_WORDS];
+    x86_isa_emulated(emulated);
+    const char *message = guest_cpu_model_init(cpu, GUEST_X86_64, baseline, &host, emulated);
+    if (!message) x86_insn_policy_set_cpu(policy, cpu, &host);
+    return message;
 }
 
 int x86_insn_policy_is_default(const X86InsnPolicy *policy) {
@@ -161,9 +172,39 @@ static int emulate_random(const X86InsnHost *host, uint64_t info, X86ThreadState
     return 0;
 }
 
+// POPCNT and LZCNT on the value the translator loaded into the destination register: the result
+// replaces it (a 32-bit one zero-extended, a 16-bit one in the low 16 bits only), and the flags
+// are set as the CPU sets them. LZCNT leaves OF, SF, AF and PF undefined; they are cleared here.
+static int emulate_isa(uint64_t info, X86ThreadState *state) {
+    unsigned width = (info >> 20) & 3u;
+    unsigned bits = width == X86_TRAP_WIDTH_64 ? 64 : width == X86_TRAP_WIDTH_16 ? 16 : 32;
+    uint64_t *reg = saved_register(state, (info >> 16) & 15u);
+    uint64_t mask = bits == 64 ? ~UINT64_C(0) : (UINT64_C(1) << bits) - 1;
+    uint64_t source = *reg & mask, result;
+    enum { CF = 0x1, PF = 0x4, AF = 0x10, ZF = 0x40, SF = 0x80, OF = 0x800 };
+    uint64_t flags = 0;
+    switch ((X86IsaOp)(info >> 24 & 0xffu)) {
+    case X86_ISA_OP_POPCNT:
+        result = (uint64_t)__builtin_popcountll(source);
+        if (!source) flags |= ZF;
+        break;
+    case X86_ISA_OP_LZCNT:
+        result = source ? (uint64_t)__builtin_clzll(source) - (64 - bits) : bits;
+        if (!source) flags |= CF;
+        if (!result) flags |= ZF;
+        break;
+    default: return -1;
+    }
+    *reg = width == X86_TRAP_WIDTH_16 ? (*reg & ~mask) | result : result;
+    state->saved_rflags = (state->saved_rflags & ~(uint64_t)(CF | PF | AF | ZF | SF | OF)) | flags;
+    return 0;
+}
+
 int x86_insn_emulate(const X86InsnPolicy *policy, const X86InsnHost *host, uint64_t info,
                      X86ThreadState *state) {
     unsigned cls = x86_trap_class(info);
+    if (cls == X86_TRAP_ISA_MISSING) return -1;
+    if (cls == X86_TRAP_ISA_EMULATE) return emulate_isa(info, state);
     if (cls >= X86_INSN_CLASS_COUNT || policy->actions[cls] != X86_INSN_EMULATE) return -1;
     switch (cls) {
     case X86_INSN_CPUID: return emulate_cpuid(policy, state);

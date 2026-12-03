@@ -433,6 +433,7 @@ static X86TranslateRequest block_request(size_t bank_idx, uintptr_t shadow_base,
         .table_slot = (uintptr_t)bank + X86_BANK_TABLE_SLOT,
         .cell_top = (uintptr_t)bank + X86_BANK_BYTES - engine.bank_cells[bank_idx],
         .insn_actions = engine.host.policy.actions,
+        .isa = &engine.host.policy.isa,
         .immutable = immutable,
     };
 }

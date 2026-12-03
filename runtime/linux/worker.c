@@ -819,17 +819,16 @@ static const LinuxEngine *select_engine(const LinuxEngineConfig *config) {
 }
 
 // The CPU the guest is shown (abi/cpu_model.h): the baseline ELFRUN_CPU names, the host's CPU
-// when it is unset. CPUID, XGETBV, the auxiliary vector and /proc/cpuinfo all show it.
+// when it is unset. CPUID, XGETBV, the auxiliary vector and /proc/cpuinfo all show it, and a named
+// baseline is the guest's instruction set: the engines raise SIGILL for what it lacks, and
+// emulate what of it the host lacks where they can (arch/x86_64/insn_isa.h).
 static void choose_cpu(X86InsnPolicy *policy) {
     const char *name = getenv("ELFRUN_CPU");
     int baseline = name && *name ? guest_cpu_baseline_parse(GUEST_X86_64, name)
                                  : (int)guest_cpu_default_baseline(GUEST_X86_64);
     if (baseline < 0) fail("ELFRUN_CPU must be host, x86-64-v1, x86-64-v2, x86-64-v3 or x86-64-v4");
-    GuestCpuModel host;
-    if (guest_cpu_host(GUEST_X86_64, &host)) fail("cannot read the host CPU's features");
-    const char *message = guest_cpu_model_init(&worker.cpu, GUEST_X86_64, (GuestCpuBaseline)baseline, &host);
+    const char *message = x86_insn_policy_choose_cpu(policy, (GuestCpuBaseline)baseline, &worker.cpu);
     if (message) fail(message);
-    x86_insn_policy_set_cpu(policy, &worker.cpu);
     guest_cpu_auxv(&worker.cpu, &worker.cpu_aux);
     guest_cpu_features_text(&worker.cpu, worker.cpu_features, sizeof(worker.cpu_features));
     worker.vfs.proc.cpu_features = worker.cpu_features;

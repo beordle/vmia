@@ -86,6 +86,8 @@ abi/cpu_model.c
 arch/x86_64/shadow_emit.c
 arch/x86_64/shadow_entry.S
 arch/x86_64/insn_policy.c
+arch/x86_64/insn_isa.c
+arch/x86_64/decode.c
 
 [macos-worker]
 macos/worker.c

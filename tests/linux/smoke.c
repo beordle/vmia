@@ -6,6 +6,8 @@
 //   smoke            run every check, print "ok NAME" or "FAIL NAME: ...", exit 0 if all pass
 //   smoke exit N     exit with status N
 //   smoke fault      dereference a null pointer
+//   smoke isa        run one instruction of each of AVX2, BMI2, MOVBE, AVX-512 and AVX512-FP16,
+//                    and LZCNT, and print what came of each, for tests/linux/run.sh to compare
 //   smoke insn       run the instructions an instruction policy covers (CPUID, RDTSC, RDTSCP,
 //                    RDRAND) and print what they return, for tests/linux/run.sh to compare
 //   smoke child X    print "child X" and exit with status 3: what the process checks execute
@@ -37,6 +39,7 @@
 #include <sys/utsname.h>
 #include <sys/wait.h>
 #include <time.h>
+#include <ucontext.h>
 #include <unistd.h>
 
 static int failures;
@@ -1057,8 +1060,59 @@ static int run_policed_instructions(void) {
     return 0;
 }
 
+// ---- The instruction set --------------------------------------------------------------------------
+
+// What a SIGILL handler saw: si_code, si_addr, and the interrupted RIP and RAX.
+static volatile uintptr_t isa_address, isa_rip, isa_rax, isa_expected;
+static volatile int isa_code;
+
+static void on_isa_fault(int signal, siginfo_t *info, void *context) {
+    (void)signal;
+    const ucontext_t *uc = context;
+    isa_code = info->si_code;
+    isa_address = (uintptr_t)info->si_addr;
+    isa_rip = (uintptr_t)uc->uc_mcontext.gregs[REG_RIP];
+    isa_rax = (uintptr_t)uc->uc_mcontext.gregs[REG_RAX];
+    siglongjmp(fault_escape, 1);
+}
+
+// Runs one instruction of an extension (at isa_expected), with rax set to a marker just before it, and prints
+// "isa NAME ran", or "isa NAME sigill" when SIGILL came at the instruction with the registers as
+// they were before it (si_code ILL_ILLOPN, si_addr and RIP the instruction, rax the marker), or
+// what was wrong with it.
+#define ISA_CASE(name, insn, ...)                                                                          \
+    do {                                                                                                   \
+        if (!sigsetjmp(fault_escape, 1)) {                                                                 \
+            __asm__ volatile("lea 1f(%%rip), %%rcx\n\tmov %%rcx, %0\n\tmov $0x15a15a, %%eax\n1:\t" insn       \
+                             : "=m"(isa_expected) : __VA_ARGS__ : "rax", "rcx", "rdx", "xmm0", "xmm1", "memory"); \
+            printf("isa %s ran\n", name);                                                                 \
+        } else if (isa_code == ILL_ILLOPN && isa_address == isa_expected && isa_rip == isa_expected &&      \
+                   isa_rax == 0x15a15a) {                                                                  \
+            printf("isa %s sigill\n", name);                                                              \
+        } else {                                                                                           \
+            printf("isa %s sigill code %d address %#lx rip %#lx, expected %#lx, rax %#lx\n", name,         \
+                   isa_code, (unsigned long)isa_address, (unsigned long)isa_rip,                          \
+                   (unsigned long)isa_expected, (unsigned long)isa_rax);                                   \
+        }                                                                                                  \
+    } while (0)
+
+static int run_isa_instructions(void) {
+    catch_with(SIGILL, on_isa_fault, 0);
+    uint32_t word = 0x11223344;
+    ISA_CASE("avx2", "vpaddd %%ymm1, %%ymm0, %%ymm0", "r"(0));
+    ISA_CASE("bmi2", "shlx %%rcx, %%rdx, %%rdx", "r"(0));
+    ISA_CASE("movbe", "movbe %1, %%ecx", "m"(word));
+    ISA_CASE("avx512", "vpaddd %%zmm1, %%zmm0, %%zmm0", "r"(0));
+    ISA_CASE("avx512-fp16", "vaddph %%zmm1, %%zmm0, %%zmm0", "r"(0));
+    unsigned long count = 0;
+    __asm__ volatile("lzcnt %1, %0" : "=r"(count) : "r"(0x00f0ul) : "cc");
+    printf("isa lzcnt %lu\n", count); // 56 where LZCNT is, 7 (BSR) where it is not
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[1], "exit")) return atoi(argv[2]);
+    if (argc == 2 && !strcmp(argv[1], "isa")) return run_isa_instructions();
     if (argc == 2 && !strcmp(argv[1], "insn")) return run_policed_instructions();
     if (argc == 3 && !strcmp(argv[1], "child")) {
         printf("child %s\n", argv[2]);
