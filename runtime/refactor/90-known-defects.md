@@ -41,7 +41,8 @@
 | --- | --- | --- |
 | `brk` 在 macOS 和 Windows ARM64 上不增长，只返回保存的值 | `darwin_guest.c:2660`、`aarch64_worker.c:380` | 阶段 4e 消除。Linux 和 Windows x64 已消除（`core/mm.c` 的 `mm_brk`，堆紧接程序最后一个段） |
 | ~~Windows x64 上有 futex 等待者时 `munmap`、`mremap` 返回 `EBUSY`，Linux 不会~~ | `windows/worker.c` | 已消除：等待者按地址登记，内存没了也继续等，直到被唤醒或超时，与 Linux 相同 |
-| ~~Windows 上 `MAP_FIXED_NOREPLACE` 和 `mincore` 返回 `ENOSYS`~~；文件映射只支持私有的拷贝方式 | `windows/memory.c` | 前两项已消除（`core/mm.c`）；共享文件映射单独立项 |
+| ~~Windows 上 `MAP_FIXED_NOREPLACE` 和 `mincore` 返回 `ENOSYS`；文件映射只支持私有的拷贝方式~~ | `windows/memory.c` | 已消除：前两项在 `core/mm.c`；`MAP_SHARED` 的宿主文件映射是 section 视图，写入到达文件（04-kernel.md 的“Windows 的共享文件映射”） |
+| Windows 的共享文件映射与 Linux 的差别 | `windows/memory.c`、`windows/memory.h` | 宿主限制，保留：越过文件末尾的页访问是 `SIGSEGV`，不是 `SIGBUS`（aarch64 guest 的 16K 页里，文件末尾所在的 4K 宿主页之后的部分也是）；映射后文件变长，已有映射看不到新的部分；有映射时缩短文件是 `EBUSY`；增长或搬移共享映射的 `mremap` 是 `ENOMEM`；`MAP_FIXED` 的共享映射与别的映射共用 64K 粒度、或地址与偏移对 64K 不同余时是 `EINVAL`；tmpfs、overlay 上层等不在宿主上的文件的共享映射是 `ENODEV` |
 | ~~影子引擎模式下，Windows 仍把匿名的可执行映射在宿主上映射为可执行，虽然 guest 代码从不在那里直接运行~~ | `windows/memory.c` | 已消除：`ExecHooks.translates_all` 为真时 `core/mm.c` 不向宿主要执行权限（Linux 同样） |
 | 区域表不合并相邻区域 | `macos/darwin_guest.c`、`fixed_native.c` | 阶段 4e 消除。Linux 和 Windows 已消除：`mm_record_*` 之后相邻同权限的区域合为一个，跨越多个映射的 `mremap` 因此按 Linux 返回 `EFAULT` |
 

@@ -1398,7 +1398,7 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task, const GuestHost *hos
     case 23: return (GuestSyscallResult){.value = select_guest(task, host, args)};
     case 24: return (GuestSyscallResult){.value = operate(task, host, GUEST_YIELD, args)};
     case 25: return (GuestSyscallResult){.value = operate(task, host, GUEST_MREMAP, args)};
-    case 26: return (GuestSyscallResult){.value = 0}; // msync
+    case 26: return (GuestSyscallResult){.value = operate(task, host, GUEST_MSYNC, args)};
     case 27: return (GuestSyscallResult){.value = operate(task, host, GUEST_MINCORE, args)};
     case 28: return (GuestSyscallResult){.value = operate(task, host, GUEST_MADVISE, args)};
     case 32: return (GuestSyscallResult){.value = guest_fd_dup(host->files, (int)(uint32_t)args[0], 0, 0)};

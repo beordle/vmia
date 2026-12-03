@@ -186,7 +186,8 @@ static inline int linux_errno_from_win32(unsigned long err) {
     case ERROR_FILENAME_EXCED_RANGE: return LINUX_ENAMETOOLONG;
     case ERROR_DIR_NOT_EMPTY:      return LINUX_ENOTEMPTY;
     case ERROR_DIRECTORY:          return LINUX_ENOTDIR;
-    case ERROR_BUSY:               return LINUX_EBUSY;
+    case ERROR_BUSY:
+    case ERROR_USER_MAPPED_FILE:   return LINUX_EBUSY; // shortening a file a section maps
     case ERROR_OPERATION_ABORTED:  return LINUX_ECANCELED;
     case ERROR_TIMEOUT:
     case WAIT_TIMEOUT:             return LINUX_ETIMEDOUT;

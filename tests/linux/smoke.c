@@ -692,6 +692,143 @@ static void check_locks(void) {
     rmdir(base);
 }
 
+// ---- Shared file mappings ----------------------------------------------------------------------------
+//
+// MAP_SHARED of a file: what one mapping writes is what read() returns and what another mapping,
+// in this process or another, sees; msync flushes it. The file is below SMOKE_SHARED_DIR, as for
+// the lock checks, so that every process of the test opens the same file.
+
+enum { SHARED_PAGES = 40 }; // more than two 64 KiB granules of 4 KiB pages
+
+// Byte `index` of the file as the checks write it at first.
+static unsigned char shared_pattern(size_t index) { return (unsigned char)(index * 7 + index / 4096); }
+
+// A child that opens the file itself, maps it and reads what the parent wrote, then writes its
+// own bytes through the mapping and with pwrite.
+static int shared_child_writes(const char *path) {
+    int fd = open(path, O_RDWR);
+    unsigned char *map = fd < 0 ? MAP_FAILED : mmap(NULL, 2 * 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (map == MAP_FAILED || memcmp(map, "parent", 6)) return 0;
+    memcpy(map + 4096, "child", 5);
+    return pwrite(fd, "pwrite", 6, 100) == 6 && munmap(map, 2 * 4096) == 0 && close(fd) == 0;
+}
+
+static void check_shared_mappings(void) {
+    const size_t page = 4096, size = SHARED_PAGES * page;
+    const char *shared = getenv("SMOKE_SHARED_DIR");
+    char base[PATH_MAX], path[PATH_MAX + 8];
+    snprintf(base, sizeof(base), "%s/smoke-shm.XXXXXX", shared && *shared ? shared : "/tmp");
+    if (!mkdtemp(base)) {
+        report("shared-directory", 0, "mkdtemp below the shared directory");
+        return;
+    }
+    snprintf(path, sizeof(path), "%s/file", base);
+    static unsigned char contents[SHARED_PAGES * 4096];
+    for (size_t i = 0; i < size; ++i) contents[i] = shared_pattern(i);
+    int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    size_t done = 0;
+    for (ssize_t count = 1; fd >= 0 && done < size && count > 0; done += count > 0 ? (size_t)count : 0)
+        count = write(fd, contents + done, size - done);
+    if (done != size) {
+        report("shared-file", 0, "cannot write the file");
+        return;
+    }
+
+    // Writes through the mapping are the file's, and the file's writes are the mapping's.
+    unsigned char *map = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    char text[8] = {0};
+    int mapped = map != MAP_FAILED && !memcmp(map, contents, size);
+    report("mmap-shared", mapped, "the mapping does not show the file");
+    if (!mapped) return;
+    memcpy(map, "parent", 6);
+    int read_back = pread(fd, text, 6, 0) == 6 && !memcmp(text, "parent", 6);
+    int written = pwrite(fd, "file", 4, 3 * page) == 4 && !memcmp(map + 3 * page, "file", 4);
+    report("mmap-shared-coherent", read_back && written, "mapping and read/write disagree");
+
+    // Another process with a mapping of its own, and the parent's mapping through fork.
+    int child = in_child(shared_child_writes, path);
+    report("mmap-shared-process", child && !memcmp(map + page, "child", 5) && !memcmp(map + 100, "pwrite", 6) &&
+                                      pread(fd, text, 5, page) == 5 && !memcmp(text, "child", 5),
+           "another process's writes");
+    pid_t pid = fork();
+    if (pid == 0) {
+        int saw = !memcmp(map + page, "child", 5);
+        memcpy(map + 2 * page, "forked", 6);
+        _exit(saw ? 0 : 1);
+    }
+    report("mmap-shared-fork", exit_status(pid) == 0 && !memcmp(map + 2 * page, "forked", 6) &&
+                                   pread(fd, text, 6, 2 * page) == 6 && !memcmp(text, "forked", 6),
+           "the fork child's inherited mapping");
+    unsigned char *anonymous = mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    pid = anonymous == MAP_FAILED ? -1 : fork();
+    if (pid == 0) {
+        memcpy(anonymous, "anon", 4);
+        _exit(0);
+    }
+    report("mmap-shared-anonymous-fork", exit_status(pid) == 0 && !memcmp(anonymous, "anon", 4),
+           "shared anonymous memory across fork");
+    if (anonymous != MAP_FAILED) munmap(anonymous, page);
+
+    // msync checks its arguments; MS_SYNC writes the file through, which another descriptor reads.
+    errno = 0;
+    int bad_flags = msync(map, page, MS_ASYNC | MS_SYNC) == -1 && errno == EINVAL;
+    errno = 0;
+    int unaligned = msync(map + 1, page, MS_SYNC) == -1 && errno == EINVAL;
+    memcpy(map + 5 * page, "synced", 6);
+    int synced = msync(map, size, MS_SYNC) == 0 && msync(map, size, MS_ASYNC) == 0;
+    int other = open(path, O_RDONLY);
+    report("msync", bad_flags && unaligned && synced && other >= 0 && pread(other, text, 6, 5 * page) == 6 &&
+                        !memcmp(text, "synced", 6), "msync");
+
+    // A partial munmap: the first 17 pages (past the first 64 KiB) and a page in the middle go;
+    // what stays still is the file's, and the holes are unmapped.
+    int cut = munmap(map, 17 * page) == 0 && munmap(map + 30 * page, page) == 0;
+    errno = 0;
+    int hole = msync(map + 30 * page, page, MS_SYNC) == -1 && errno == ENOMEM;
+    errno = 0;
+    int front = msync(map, page, MS_SYNC) == -1 && errno == ENOMEM;
+    memcpy(map + 29 * page, "before", 6);
+    memcpy(map + 31 * page, "after", 5);
+    int kept = !memcmp(map + 17 * page, contents + 17 * page, 16) && pread(fd, text, 6, 29 * page) == 6 &&
+               !memcmp(text, "before", 6) && pread(fd, text, 5, 31 * page) == 5 && !memcmp(text, "after", 5);
+    report("munmap-shared-partial", cut && hole && front && kept, "what stays of a partly unmapped mapping");
+    munmap(map + 17 * page, size - 17 * page);
+
+    // An offset that is a page but not 64 KiB into the file, and mapping past the end of the file.
+    unsigned char *offset = mmap(NULL, 2 * page, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 9 * page);
+    int at_offset = offset != MAP_FAILED && !memcmp(offset + 1, contents + 9 * page + 1, page - 1) &&
+                    offset[page] == contents[10 * page];
+    if (at_offset) memcpy(offset + page, "offset", 6);
+    report("mmap-shared-offset", at_offset && pread(fd, text, 6, 10 * page) == 6 && !memcmp(text, "offset", 6),
+           "a mapping at a page offset");
+    if (offset != MAP_FAILED) munmap(offset, 2 * page);
+    unsigned char *tail = mmap(NULL, 4 * page, PROT_READ, MAP_SHARED, fd, (SHARED_PAGES - 1) * page);
+    report("mmap-shared-tail", tail != MAP_FAILED && tail[0] == contents[size - page] && munmap(tail, 4 * page) == 0,
+           "a mapping that reaches past the end of the file");
+
+    // A file open for reading only: shared and readable, but never writable.
+    int readonly = open(path, O_RDONLY);
+    errno = 0;
+    int refused = mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_SHARED, readonly, 0) == MAP_FAILED && errno == EACCES;
+    unsigned char *view = mmap(NULL, page, PROT_READ, MAP_SHARED, readonly, 0);
+    int sees = view != MAP_FAILED && pwrite(fd, "seen", 4, 8) == 4 && !memcmp(view + 8, "seen", 4);
+    errno = 0;
+    int stays = view != MAP_FAILED && mprotect(view, page, PROT_READ | PROT_WRITE) == -1 && errno == EACCES;
+    report("mmap-shared-readonly", refused && sees && stays, "a shared mapping of a read-only descriptor");
+    if (view != MAP_FAILED) munmap(view, page);
+
+    // Growing the file while it is mapped; shortening it once nothing maps it.
+    view = mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    int grown = view != MAP_FAILED && ftruncate(fd, size + page) == 0 && !memcmp(view, "parent", 6);
+    int shortened = view != MAP_FAILED && munmap(view, page) == 0 && ftruncate(fd, page) == 0;
+    report("mmap-shared-truncate", grown && shortened && lseek(fd, 0, SEEK_END) == (off_t)page, "ftruncate");
+    close(readonly);
+    close(other);
+    close(fd);
+    unlink(path);
+    rmdir(base);
+}
+
 // ---- Signals ---------------------------------------------------------------------------------------
 
 static volatile sig_atomic_t caught, caught_signal, caught_code, caught_pid, caught_on_stack;
@@ -1345,6 +1482,7 @@ int main(int argc, char **argv) {
     check_processes();
     check_events();
     check_locks();
+    check_shared_mappings();
     check_signals();
     check_kicks();
     check_exec_threads();

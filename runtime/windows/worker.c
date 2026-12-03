@@ -796,7 +796,7 @@ static int64_t spawn_child(KernelTask *task, int32_t pid, const GuestContext *re
     thread.regs.xsave = NULL;
 
     size_t allocation_count = windows_allocations_list(worker.image.allocations, NULL, 0);
-    uint64_t (*allocations)[2] = malloc((allocation_count ? allocation_count : 1) * sizeof(*allocations));
+    WindowsAllocationRecord *allocations = malloc((allocation_count ? allocation_count : 1) * sizeof(*allocations));
     WindowsSnapshot *snapshot = windows_snapshot_new();
     ForkFile *files = NULL;
     size_t file_count = 0;
@@ -812,6 +812,13 @@ static int64_t spawn_child(KernelTask *task, int32_t pid, const GuestContext *re
     if (!error) {
         windows_allocations_list(worker.image.allocations, allocations, allocation_count);
         error = snapshot_files(snapshot, &files, &file_count);
+    }
+    // Shared mappings: the child maps their sections again.
+    for (size_t index = 0; !error && index < allocation_count; ++index) {
+        if (allocations[index].section)
+            error = windows_snapshot_inherit(snapshot, (HANDLE)(uintptr_t)allocations[index].section);
+        if (!error && allocations[index].file)
+            error = windows_snapshot_inherit(snapshot, (HANDLE)(uintptr_t)allocations[index].file);
     }
     if (!error && exec->file) {
         int inherited = windows_file_inherit(guest_file_resource(exec->file), &process.executable);
@@ -958,8 +965,10 @@ static const char *restore_fork(const WindowsSnapshotView *view, const ForkThrea
         worker.image.mapped[index] = (WindowsMappedElf){.base = (unsigned char *)(uintptr_t)process->mapped[index].base,
                                                  .low = process->mapped[index].low,
                                                  .size = (size_t)process->mapped[index].size};
-    const uint64_t (*allocations)[2] = windows_snapshot_find(view, PART_ALLOCATIONS, &size);
-    worker.image.allocations = allocations ? windows_allocations_adopt(allocations, size / sizeof(*allocations)) : NULL;
+    const WindowsAllocationRecord *allocations = windows_snapshot_find(view, PART_ALLOCATIONS, &size);
+    if (allocations && windows_allocations_adopt(allocations, size / sizeof(*allocations), &worker.image.memory,
+                                                 protection, &worker.image.allocations))
+        return "a shared mapping of the parent cannot be mapped in the child";
 
     open_descriptor_table();
     const ForkFile *files = windows_snapshot_find(view, PART_FILES, &size);
@@ -1035,7 +1044,9 @@ static int64_t operation(KernelTask *task, GuestOperation op, const uint64_t arg
     case GUEST_CLONE_THREAD: return clone_thread(args);
     case GUEST_FUTEX: return futex_guest(args);
     case GUEST_MMAP: return windows_image_mmap(&loader, &worker.image, &worker.files, args);
-    case GUEST_MPROTECT: return windows_mprotect(&worker.image.memory, args[0], args[1], args[2]);
+    case GUEST_MPROTECT:
+        return windows_mprotect(&worker.image.memory, &worker.image.allocations, args[0], args[1], args[2]);
+    case GUEST_MSYNC: return windows_msync(&worker.image.memory, &worker.image.allocations, args[0], args[1], args[2]);
     // Futex waiters on memory that is unmapped or moved keep waiting until they are woken or time
     // out, as on Linux: the futex table is keyed by address.
     case GUEST_MUNMAP: return windows_munmap(&worker.image.memory, &worker.image.allocations, args[0], args[1]);
@@ -1047,7 +1058,8 @@ static int64_t operation(KernelTask *task, GuestOperation op, const uint64_t arg
                                     (uintptr_t)program->base + program->size, &worker.image.brk, args[0]);
     }
     case GUEST_GETRANDOM: return guest_random(args);
-    case GUEST_MADVISE: return windows_madvise(&worker.image.memory, args[0], args[1], args[2]);
+    case GUEST_MADVISE:
+        return windows_madvise(&worker.image.memory, &worker.image.allocations, args[0], args[1], args[2]);
     case GUEST_MINCORE: return windows_mincore(&worker.image.memory, args[0], args[1], args[2]);
     case GUEST_CLOCK_GETTIME: case GUEST_CLOCK_GETRES: case GUEST_GETTIMEOFDAY: case GUEST_TIME:
         return linux_clock_operation(&worker.image.memory, op, args, windows_sample_clock);
