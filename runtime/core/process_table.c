@@ -43,28 +43,26 @@ static int holder_gone(KernelProcessTable *table, uint32_t holder) {
     return host && !table->host->alive(table->context, host);
 }
 
-static void lock(KernelProcessTable *table) {
-    KernelPidTable *records = table->records;
+void kernel_ptable_lock_word(KernelProcessTable *table, _Atomic uint32_t *word) {
     uint32_t token = holder_token(table->self);
     for (unsigned spins = 0;; ++spins) {
         uint32_t holder = 0;
-        if (atomic_compare_exchange_weak_explicit(&records->lock, &holder, token, memory_order_acquire,
-                                                  memory_order_relaxed))
+        if (atomic_compare_exchange_weak_explicit(word, &holder, token, memory_order_acquire, memory_order_relaxed))
             return;
         if (spins < SPINS_BEFORE_YIELD) continue;
         if (table->host && table->host->yield) table->host->yield();
         if ((spins - SPINS_BEFORE_YIELD) % YIELDS_BEFORE_CHECK != YIELDS_BEFORE_CHECK - 1 || !holder) continue;
         // The holder ended without letting go (its host process was killed): take it over.
         if (holder_gone(table, holder) &&
-            atomic_compare_exchange_strong_explicit(&records->lock, &holder, token, memory_order_acquire,
-                                                    memory_order_relaxed))
+            atomic_compare_exchange_strong_explicit(word, &holder, token, memory_order_acquire, memory_order_relaxed))
             return;
     }
 }
 
-static void unlock(KernelProcessTable *table) {
-    atomic_store_explicit(&table->records->lock, 0, memory_order_release);
-}
+void kernel_ptable_unlock_word(_Atomic uint32_t *word) { atomic_store_explicit(word, 0, memory_order_release); }
+
+static void lock(KernelProcessTable *table) { kernel_ptable_lock_word(table, &table->records->lock); }
+static void unlock(KernelProcessTable *table) { kernel_ptable_unlock_word(&table->records->lock); }
 
 // The notices of a change, sent once the lock is released.
 static void deliver(KernelProcessTable *table, const Notices *notices) {

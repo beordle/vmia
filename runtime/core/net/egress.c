@@ -6,14 +6,28 @@
 #include <stdio.h>
 #include <string.h>
 
+KernelNetAddress kernel_net_endpoint_address(const KernelNetEndpoint *endpoint) {
+    KernelNetAddress address = {{0}};
+    if (endpoint->family == KERNEL_NET_INET) address = kernel_net_ipv4(endpoint->address);
+    else if (endpoint->family == KERNEL_NET_INET6) memcpy(address.bytes, endpoint->address, 16);
+    return address;
+}
+
+KernelNetEndpoint kernel_net_endpoint_at(const KernelNetAddress *address, uint16_t port) {
+    KernelNetEndpoint endpoint = {.family = KERNEL_NET_INET6, .port = port};
+    if (kernel_net_is_ipv4(address)) {
+        endpoint.family = KERNEL_NET_INET;
+        memcpy(endpoint.address, address->bytes + 12, 4);
+    } else {
+        memcpy(endpoint.address, address->bytes, 16);
+    }
+    return endpoint;
+}
+
 int kernel_net_is_local(const KernelNetEndpoint *endpoint) {
-    static const uint8_t zero[16], mapped[12] = {[10] = 0xff, [11] = 0xff};
-    const uint8_t *a = endpoint->address;
-    if (endpoint->family == KERNEL_NET_INET) return a[0] == 127 || !memcmp(a, zero, 4);
-    if (endpoint->family != KERNEL_NET_INET6) return 0;
-    if (!memcmp(a, zero, 16)) return 1;
-    if (!memcmp(a, zero, 15) && a[15] == 1) return 1;
-    return !memcmp(a, mapped, 12) && (a[12] == 127 || !memcmp(a + 12, zero, 4));
+    if (endpoint->family != KERNEL_NET_INET && endpoint->family != KERNEL_NET_INET6) return 0;
+    KernelNetAddress address = kernel_net_endpoint_address(endpoint);
+    return kernel_net_classify(&address) != KERNEL_NET_OUTSIDE;
 }
 
 size_t kernel_net_format(const KernelNetEndpoint *endpoint, char *out, size_t capacity) {

@@ -64,16 +64,17 @@ int windows_process_table_open(KernelLocalInstance *local, void *section, const 
     int format = !section;
     if (format) {
         SECURITY_ATTRIBUTES inherit = {sizeof(inherit), NULL, TRUE};
-        section = CreateFileMappingW(INVALID_HANDLE_VALUE, &inherit, PAGE_READWRITE, 0, sizeof(KernelPidTable), NULL);
+        section = CreateFileMappingW(INVALID_HANDLE_VALUE, &inherit, PAGE_READWRITE, 0, sizeof(KernelInstanceShared),
+                                     NULL);
         if (!section) return -LINUX_ENOMEM;
     }
     children.section = section;
-    KernelPidTable *records = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, sizeof(KernelPidTable));
-    if (!records) return -LINUX_ENOMEM;
+    KernelInstanceShared *shared = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, sizeof(KernelInstanceShared));
+    if (!shared) return -LINUX_ENOMEM;
     wchar_t name[64];
     changed_name(GetCurrentProcessId(), name);
     if (!(children.changed = CreateEventW(NULL, TRUE, FALSE, name))) return -LINUX_ENOMEM;
-    int error = kernel_local_instance_init(local, records, format, &table_host, NULL);
+    int error = kernel_local_instance_init(local, shared, format, &table_host, NULL);
     if (!error) children.table = &local->processes;
     return error;
 }
