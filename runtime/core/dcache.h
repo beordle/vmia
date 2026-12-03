@@ -117,6 +117,16 @@ void kernel_dcache_changed(KernelDcacheJournal *journal, const KernelMount *moun
 // The same for a file known by its identity alone (fchmod, fchown): every entry of it,
 // and every entry in it.
 void kernel_dcache_changed_inode(KernelDcacheJournal *journal, KernelNodeId file);
+// A change to what directory `dir` itself is in its file system, beyond its names: an overlay
+// directory that a copy-up gave an upper layer, or one renamed (core/fs/overlayfs.c). The same as
+// kernel_dcache_changed_inode, and nodes held outside the cache (a working directory, an open
+// directory, a walk) learn of it by kernel_dcache_generation.
+void kernel_dcache_changed_node(KernelDcacheJournal *journal, KernelNodeId dir);
+// How many such changes (and flushes) this process has applied, its own and those the journal
+// brought: a file system whose nodes can go stale (overlayfs) checks a node again when it moved
+// since the node was last checked. Read after kernel_dcache_sync, it covers every change made
+// before that resolution began.
+uint64_t kernel_dcache_generation(void);
 // Forgets everything (a restored process; a file system that goes away), and reports it in
 // `journal` when one is given.
 void kernel_dcache_flush(KernelDcacheJournal *journal);

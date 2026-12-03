@@ -15,6 +15,7 @@ enum {
     EVENT_NAME = 1,
     EVENT_INODE = 2,
     EVENT_FLUSH = 3,
+    EVENT_NODE = 4,
 };
 
 struct KernelDentry {
@@ -41,6 +42,9 @@ static struct {
     uint64_t seen; // journal events read
     KernelDcacheStats stats;
 } cache = {.lock = ATOMIC_FLAG_INIT};
+
+// Changes to what directories are, applied so far (kernel_dcache_generation).
+static _Atomic uint64_t generation;
 
 static void lock(void) {
     while (atomic_flag_test_and_set_explicit(&cache.lock, memory_order_acquire)) {
@@ -347,6 +351,7 @@ static void apply(Graveyard *graves, uint64_t kind, KernelNodeId id, uint64_t ha
         }
     }
     if (kind == EVENT_FLUSH) ++cache.stats.flushes;
+    if (kind == EVENT_FLUSH || kind == EVENT_NODE) atomic_fetch_add_explicit(&generation, 1, memory_order_acq_rel);
 }
 
 static void publish(KernelDcacheJournal *journal, uint64_t kind, KernelNodeId id, uint64_t hash) {
@@ -418,6 +423,17 @@ void kernel_dcache_changed_inode(KernelDcacheJournal *journal, KernelNodeId file
     bury_all(&graves);
     publish(journal, EVENT_INODE, file, 0);
 }
+
+void kernel_dcache_changed_node(KernelDcacheJournal *journal, KernelNodeId dir) {
+    Graveyard graves = {0};
+    lock();
+    apply(&graves, EVENT_NODE, dir, 0);
+    unlock();
+    bury_all(&graves);
+    publish(journal, EVENT_NODE, dir, 0);
+}
+
+uint64_t kernel_dcache_generation(void) { return atomic_load_explicit(&generation, memory_order_acquire); }
 
 void kernel_dcache_flush(KernelDcacheJournal *journal) {
     Graveyard graves = {0};

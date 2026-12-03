@@ -309,9 +309,10 @@ static int write_file(const char *path, int flags, const char *text) {
 
 // The lower layer check_overlay expects.
 static int make_overlay_lower(const char *top) {
-    static const char *const directories[] = {"", "/bin", "/etc", "/etc/dir", "/tmp", "/usr", "/usr/lib"};
-    static const char *const files[][2] = {
-        {"/etc/issue", "lower\n"}, {"/etc/dir/x", "x"}, {"/bin/ls", "ls"}, {"/usr/lib/a", "a"}};
+    static const char *const directories[] = {"", "/bin", "/etc", "/etc/dir", "/tmp", "/usr", "/usr/lib",
+                                             "/opt", "/opt/deep"};
+    static const char *const files[][2] = {{"/etc/issue", "lower\n"}, {"/etc/dir/x", "x"}, {"/bin/ls", "ls"},
+                                           {"/usr/lib/a", "a"},         {"/opt/deep/f", "f"}, {"/opt/g", "g"}};
     char path[4096];
     for (size_t i = 0; i < sizeof(directories) / sizeof(directories[0]); ++i) {
         snprintf(path, sizeof(path), "%s%s", top, directories[i]);
@@ -380,6 +381,25 @@ static void check_external(void) {
     report("external-gone", !exists("/ext/a/f") && errno == ENOENT, "/ext/a/f after the host renamed it");
 }
 
+// What a child changes in the overlay, the parent sees at once, though it resolved the same paths
+// before, stands in a directory only the lower layer had, and holds that directory open.
+static int child_copies_up(void) { return !write_file("/opt/deep/new", O_CREAT | O_EXCL, "new"); }
+static int child_moves(void) { return rename("/opt/deep/f", "/usr/lib/f") || unlink("/opt/g"); }
+
+static void check_overlay_children(void) {
+    for (int i = 0; i < 2; ++i) exists("/opt/deep/f"), exists("/opt/deep/new"), exists("/usr/lib/f");
+    int dir = open("/opt/deep", O_RDONLY | O_DIRECTORY);
+    report("overlay-cwd-lower", chdir("/opt/deep") == 0 && exists("f") && !exists("new"), "cd into a lower directory");
+    report("overlay-child-copy-up", in_child_does(child_copies_up) && exists("/opt/deep/new") && exists("new") &&
+                                        dir >= 0 && faccessat(dir, "new", F_OK, 0) == 0 && lists("/opt/deep", "new"),
+           "a child creates a file in a directory the parent resolved in the lower layer");
+    report("overlay-child-rename", in_child_does(child_moves) && !exists("f") && errno == ENOENT &&
+                                       !exists("/opt/deep/f") && exists("/usr/lib/f") && !exists("/opt/g"),
+           "a child moves and removes files of the lower layer");
+    report("overlay-cwd-after", exists("new") && !exists("f") && chdir("/") == 0, "the working directory");
+    if (dir >= 0) close(dir);
+}
+
 // A root that is an overlay: writes copy files of the lower layer up, removals leave whiteouts.
 static void check_overlay(void) {
     struct statfs root;
@@ -427,6 +447,7 @@ static void check_overlay(void) {
     report("overlay-mmap-new", map != MAP_FAILED && !memcmp(map, "mapped", 6), "mmap of a new file");
     if (map != MAP_FAILED) munmap(map, 4096);
     if (fd >= 0) close(fd);
+    check_overlay_children();
     // The network identity's /etc/hostname is mounted over the overlay, read-only.
     errno = 0;
     report("overlay-identity", !strcmp(contents("/etc/hostname"), "elfrun\n") &&
