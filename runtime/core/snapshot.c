@@ -1,6 +1,7 @@
 // Snapshots of a guest process, and restoring one (core/snapshot.h, refactor/11-snapshot.md).
 
 #include "snapshot.h"
+#include "net/unix_socket.h"
 #include "../abi/guest_abi.h"
 #include "clock.h"
 #include "epoll.h"
@@ -666,6 +667,11 @@ static int put_file(KernelSnapshotSave *save, SnapshotWriter *out, uint32_t inde
         if (save->message[0]) return error;
         char name[128] = "an open file";
         if (file->ops && file->ops->describe) file->ops->describe(file->metadata, name, sizeof(name));
+        // Its queues and peers are the instance's (refactor/14-unix-sockets.md, section 10): saving
+        // it as closed would lose what is queued.
+        if (kernel_unix_file(file, NULL, NULL))
+            return FAIL(save, -LINUX_ENOTSUP, "descriptor %d (%s) is an AF_UNIX socket: AF_UNIX sockets are not saved",
+                        fd, name);
         return FAIL(save, error == -LINUX_ENOENT ? -LINUX_ENOTSUP : error, "descriptor %d (%s) cannot be saved", fd, name);
     }
     snapshot_end(out);
@@ -1221,7 +1227,8 @@ static int restore_thread(KernelSnapshotRestore *restore, SnapshotReader *in) {
     }
     task->tid = (int32_t)record.tid; // the process table's (restore_process_table)
     kernel_cred_adopt(task);          // its credentials, and the instance's identity, likewise
-    task->signal_mask = mask & ~KERNEL_SIGNAL_UNBLOCKABLE;
+    task->signal_mask = 0;
+    kernel_signal_swap_mask(task, mask); // the host catches what it blocks and the guest ignores
     task->saved_mask = saved_mask;
     task->has_saved_mask = has_saved_mask;
     task->altstack = altstack;

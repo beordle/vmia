@@ -21,6 +21,7 @@ typedef enum {
 struct KernelWaiter;
 struct KernelWaiterQueue;
 struct SnapshotWriter;
+struct GuestSockets;
 typedef struct GuestFdTable GuestFdTable;
 
 typedef struct KernelFileOps {
@@ -34,9 +35,17 @@ typedef struct KernelFileOps {
     // core/ closes the child's descriptors of it. Optional; a table of scope KSCOPE_PROCESS
     // without one is on tests/core/test_scope.c's list of exemptions, with the reason.
     int (*after_fork)(void *obj, int in_child);
+    // Before the host's fork, in the parent, with the child's guest pid: for an object the
+    // instance counts the holders of (an AF_UNIX socket), so that the child's references exist
+    // before it can run. With `undo`, the fork failed: the references go again. Optional.
+    int (*fork_prepare)(void *obj, int32_t child, int undo);
     // The most one read(2) or write(2) of the file moves (core/file_io.h); 0 is GUEST_STREAM_CHUNK.
     // A file whose messages must arrive whole and may be larger, such as /dev/fuse's, sets it.
     uint32_t transfer_limit;
+    // Nonzero: read and write wait themselves where the open file is blocking (an AF_UNIX
+    // socket's, with SO_RCVTIMEO and SO_SNDTIMEO): their -EAGAIN is final, and
+    // kernel_file_read and kernel_file_write do not wait again.
+    uint8_t waits;
     // Snapshots (core/snapshot.h): records the object so that a restore can make it again, first
     // its kind's id (KERNEL_SNAPSHOT_FILE_*) and then what that kind's restore reads. Returns 0 or
     // a negative Linux errno; -LINUX_ENOTSUP when this object cannot be recorded. Optional: a file
@@ -89,6 +98,10 @@ typedef struct KernelFileOps {
     int (*listen)(void *obj, int backlog);
     int (*connect)(void *obj, const void *addr, uint32_t addrlen);
     int (*accept)(void *obj, GuestFdTable *files, unsigned flags, void *addr, uint32_t *addrlen);
+    // Every socket call on the file, with the guest's arguments as they came (core/socket.h,
+    // guest_socket_operation; `operation` is a GuestOperation): a socket that core/ keeps whole
+    // (AF_UNIX, core/net/unix_socket.c). When set, the slots above are not used.
+    int64_t (*socket_call)(void *obj, const struct GuestSockets *sockets, unsigned operation, const uint64_t args[6]);
     // The name readlink("/proc/self/fd/N") shows for an open file that no file system names
     // (KernelFsOps.describe_file names the others): Linux's "pipe:[ino]", "socket:[ino]" or
     // "anon_inode:[eventfd]", written NUL-terminated (kernel_file_inode_name,
@@ -113,6 +126,15 @@ struct GuestFdResource {
 
 typedef struct GuestFileDescription GuestFileDescription;
 
+// What fcntl's signal-driven I/O commands keep with an open file description (core/fasync.h).
+typedef struct {
+    int32_t owner_type; // LINUX_F_OWNER_TID, _PID or _PGRP
+    int32_t owner;      // its id, 0 for no owner
+    int32_t signal;     // F_SETSIG: 0 sends SIGIO without the file's siginfo
+    int32_t fd;         // the descriptor O_ASYNC was last set through, which the siginfo names
+    int32_t async;      // O_ASYNC
+} GuestFileAsync;
+
 typedef struct {
     GuestFileDescription *file;
     unsigned flags;
@@ -134,6 +156,8 @@ const GuestFdResource *guest_fd_get(const GuestFdTable *table, int fd);
 // Take an owned reference before dropping the lock. Release it after reacquiring the lock.
 GuestFileDescription *guest_fd_acquire(const GuestFdTable *table, int fd);
 const GuestFdResource *guest_file_resource(const GuestFileDescription *file);
+// Its signal-driven I/O state, zero at first. Under the process's FD lock.
+GuestFileAsync *guest_file_async(GuestFileDescription *file);
 // An open file that is in no descriptor yet, with one reference; takes over `resource` even on
 // failure (NULL).
 GuestFileDescription *guest_file_create(GuestFdTable *table, GuestFdResource resource);

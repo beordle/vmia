@@ -119,8 +119,20 @@ is not a process-table operation, and the process table's host part runs in ever
 import has to run in the broker. The FUSE backing table keeps what it planned (`{id, owner guest
 pid, owner host process, host handle}`); fusefs calls `instance->import_handle(instance, owner,
 handle, &out)` and treats NULL like a failed import: `FUSE_DEV_IOC_BACKING_OPEN` answers
-`EOPNOTSUPP`, and libfuse serves the file without passthrough. `SCM_RIGHTS` on the Linux
-worker's `AF_UNIX` sockets will use the same member, with the sender's pid and its host fd.
+`EOPNOTSUPP`, and libfuse serves the file without passthrough.
+
+**Holding a handle** (added with AF_UNIX, 14-unix-sockets.md, section 9). A host file in flight
+in an `AF_UNIX` socket must outlive its sender, and a FUSE backing file the daemon's descriptor,
+so import from the owner's process is not enough. Three more operations: `HOLD` (2) gives the
+broker a copy of the requester's handle (Linux: the descriptor travels with the request in
+`SCM_RIGHTS`; Windows: `DuplicateHandle` from the requester) and answers its id; `FETCH` (3)
+gives the requester a copy of a hold (bit 0 of `reserved`: release it too); `RELEASE` (4) closes
+the broker's copy. The table is `KernelBrokerHolds` in core/broker.c (`KERNEL_BROKER_HOLDS` =
+4096 handles, `ENOBUFS` beyond; ids never reused within an instance); the members are
+`Instance.hold_handle`, `.fetch_handle` and `.release_handle`, and the broker's own `Instance`
+releases into its table directly (a dead process's in-flight files are released by whoever
+reports the death, the broker included). FUSE `BACKING_OPEN`/`BACKING_CLOSE` and `SCM_RIGHTS`
+use the same hold.
 
 The member's implementation is host code in the calling member, beside the process table's host
 part: it translates `from` to a host process through the process table (`kernel_ptable_get`;
@@ -383,7 +395,6 @@ In order of value; none of it is in this work:
 
 | Service | Now | In the broker |
 | --- | --- | --- |
-| `SCM_RIGHTS` for `AF_UNIX` on the Linux worker | missing (no `AF_UNIX` there, 90-known-defects.md) | `import_handle` for each descriptor of a message, the sender's pid and host fd recorded with the message in instance memory |
 | Snapshot coordination | one process, the worker's own control thread | section 9 |
 | Egress credentials | in every worker's memory (90-known-defects.md, "Credentials in the worker's memory") | the broker relays the SOCKS5 handshake, or hands members connected sockets: the credentials never enter a member |
 | Published ports | the first process applies `ELFRUN_PUBLISH` before its first fork | the broker, which formats the loopback table, applies them, as launcher configuration of the instance |

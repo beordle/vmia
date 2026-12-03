@@ -42,6 +42,7 @@
 #include "../core/vfork.h"
 #include "../core/vfs.h"
 #include "../core/socket.h"
+#include "../core/net/unix_socket.h"
 
 #include <bcrypt.h>
 #include <process.h>
@@ -129,7 +130,7 @@ static int mapped(uint64_t address, size_t size, unsigned permissions);
 // each system call's class names, and everything that sleeps lets go of exactly those
 // (kernel_block_hooks, kernel_block_begin_current).
 static const GuestSockets sockets = {
-    .memory = &worker.image.memory, .files = &worker.files,
+    .memory = &worker.image.memory, .files = &worker.files, .kernel_files = &worker.kernel_files,
     .unlock = kernel_block_begin_current, .lock = kernel_block_end_current,
 };
 
@@ -504,20 +505,6 @@ static int64_t guest_pipe(const uint64_t args[6]) {
     return 0;
 }
 
-static int64_t guest_socketpair(const uint64_t args[6]) {
-    enum { LINUX_AF_UNIX = 1, LINUX_SOCK_NONBLOCK = 04000, LINUX_SOCK_CLOEXEC = 02000000 };
-    if (args[0] != LINUX_AF_UNIX) return -LINUX_EAFNOSUPPORT;
-    if (args[2] != 0) return -LINUX_EPROTONOSUPPORT;
-    int fds[2];
-    if (!mapped(args[3], sizeof(fds), GUEST_WRITE)) return -LINUX_EFAULT;
-    uint64_t open_flags = ((args[1] & LINUX_SOCK_NONBLOCK) ? KOPEN_NONBLOCK : 0) |
-                          ((args[1] & LINUX_SOCK_CLOEXEC) ? KOPEN_CLOEXEC : 0);
-    int err = kernel_socketpair_create(&worker.files, (int)(args[1] & 0xff), open_flags, fds);
-    if (err) return err;
-    memcpy((void *)(uintptr_t)args[3], fds, sizeof(fds));
-    return 0;
-}
-
 static int64_t guest_nanosleep(uint64_t address, uint64_t left) {
     return windows_nanosleep_guest(&worker.image.memory, address, left, &kernel_block_hooks);
 }
@@ -587,7 +574,7 @@ static void translate_program(void) {
 
 enum {
     PART_PROCESS = 1, PART_THREAD, PART_FILES, PART_ALLOCATIONS, PART_ARGV, PART_EGRESS, PART_BROKER, PART_IMAGES,
-    PART_DNS
+    PART_DNS, PART_SOCKETS
 };
 
 typedef struct {
@@ -647,6 +634,55 @@ static int snapshot_files(WindowsSnapshot *snapshot, ForkFile **files, size_t *c
         file->flags = (uint32_t)guest_fd_get_flags(&worker.files, fd);
         ++*count;
         int error = windows_snapshot_inherit(snapshot, (HANDLE)(uintptr_t)file->file.handle);
+        if (error) return error;
+    }
+    return 0;
+}
+
+// An AF_UNIX socket the child inherits (core/net/unix_socket.h): its endpoint, which the parent
+// holds for the child before it runs (kernel_files_fork_prepare), and the first descriptor of the
+// same open file description (`first` == `fd` for that one), which the others share again.
+typedef struct {
+    int32_t fd, first;
+    uint32_t flags; // GUEST_FD_CLOEXEC
+    uint32_t ref, open_flags;
+} ForkSocket;
+
+static ForkSocket *snapshot_sockets(size_t *count) {
+    ForkSocket *list = calloc(GUEST_FD_LIMIT, sizeof(*list));
+    const GuestFileDescription *descriptions[GUEST_FD_LIMIT];
+    *count = 0;
+    if (!list) return NULL;
+    for (int fd = 0; fd < GUEST_FD_LIMIT; ++fd) {
+        const GuestFileDescription *description = guest_fd_file(&worker.files, fd);
+        uint32_t ref;
+        unsigned open_flags;
+        if (!description || !kernel_unix_file(guest_file_resource(description), &ref, &open_flags)) continue;
+        ForkSocket *entry = &list[*count];
+        *entry = (ForkSocket){.fd = fd, .first = fd, .flags = (uint32_t)guest_fd_get_flags(&worker.files, fd),
+                               .ref = ref, .open_flags = open_flags};
+        for (size_t other = 0; other < *count; ++other)
+            if (descriptions[other] == description) {
+                entry->first = list[other].first;
+                break;
+            }
+        descriptions[(*count)++] = description;
+    }
+    return list;
+}
+
+// In the child, once it is the instance's guest process.
+static int adopt_sockets(const ForkSocket *list, size_t count) {
+    for (size_t index = 0; index < count; ++index) {
+        const ForkSocket *entry = &list[index];
+        if (entry->first != entry->fd) {
+            if (guest_fd_dup_exact(&worker.files, entry->first, entry->fd, entry->flags) < 0) return -LINUX_EMFILE;
+            continue;
+        }
+        GuestFdResource resource;
+        int error = kernel_unix_file_adopt(worker.instance.instance.unix_sockets, entry->ref, entry->open_flags,
+                                           &resource);
+        if (!error && guest_fd_install(&worker.files, entry->fd, resource, entry->flags) < 0) error = -LINUX_EMFILE;
         if (error) return error;
     }
     return 0;
@@ -733,11 +769,14 @@ static int64_t spawn_child(KernelTask *task, int32_t pid, const GuestContext *re
     WindowsAllocationRecord *allocations = malloc((allocation_count ? allocation_count : 1) * sizeof(*allocations));
     WindowsSnapshot *snapshot = windows_snapshot_new();
     ForkFile *files = NULL;
-    size_t file_count = 0;
+    size_t file_count = 0, socket_count = 0;
+    ForkSocket *fork_sockets = snapshot_sockets(&socket_count);
+    // The instance counts the child among the holders of the sockets it inherits from now on.
+    int prepared = fork_sockets ? kernel_files_fork_prepare(&worker.kernel_files, pid, 0) : -LINUX_ENOMEM;
     size_t argv_size = 0;
     for (size_t index = 0; index < exec->argc; ++index) argv_size += strlen(exec->argv[index]) + 1;
     char *argv = malloc(argv_size ? argv_size : 1);
-    int error = !allocations || !snapshot || !argv ? -LINUX_ENOMEM : 0;
+    int error = prepared ? prepared : !allocations || !snapshot || !argv ? -LINUX_ENOMEM : 0;
     for (size_t index = 0, at = 0; argv && index < exec->argc; ++index) {
         size_t length = strlen(exec->argv[index]) + 1;
         memcpy(argv + at, exec->argv[index], length);
@@ -777,6 +816,8 @@ static int64_t spawn_child(KernelTask *task, int32_t pid, const GuestContext *re
     if (!error) error = windows_snapshot_add(snapshot, PART_PROCESS, &process, sizeof(process));
     if (!error) error = windows_snapshot_add(snapshot, PART_THREAD, &thread, sizeof(thread));
     if (!error) error = windows_snapshot_add(snapshot, PART_FILES, files, file_count * sizeof(*files));
+    if (!error && socket_count)
+        error = windows_snapshot_add(snapshot, PART_SOCKETS, fork_sockets, socket_count * sizeof(*fork_sockets));
     if (!error) error = windows_snapshot_add(snapshot, PART_ALLOCATIONS, allocations,
                                              allocation_count * sizeof(*allocations));
     if (!error) error = windows_snapshot_add_memory(snapshot, &worker.image.memory);
@@ -792,6 +833,8 @@ static int64_t spawn_child(KernelTask *task, int32_t pid, const GuestContext *re
         CloseHandle(child);
     }
     if (!error) kernel_files_after_fork(&worker.kernel_files, 0);
+    else if (!prepared) kernel_files_fork_prepare(&worker.kernel_files, pid, 1);
+    free(fork_sockets);
     if (files) close_file_copies(files, file_count);
     if (process.executable_inherited) CloseHandle((HANDLE)(uintptr_t)process.executable.handle);
     windows_snapshot_free(snapshot);
@@ -864,7 +907,8 @@ static int64_t fork_process(KernelTask *task, const uint64_t args[6]) {
                        request.flags & KERNEL_CLONE_CHILD_SETTID ? request.child_tid : 0);
 }
 
-// Instance.open_handle: a handle is a host file as it is, opened with `kflags`.
+// Instance.open_handle (FUSE passthrough, a host file received in SCM_RIGHTS): a handle is a host
+// file as it is, opened with `kflags`.
 static int open_handle(Instance *instance, int64_t handle, uint64_t kflags, GuestFdResource *out) {
     (void)instance;
     return windows_file_open((HANDLE)(uintptr_t)handle, kflags, 0, NULL, &kernel_block_hooks, out);
@@ -883,6 +927,9 @@ static int open_instance(void *section, const char *broker) {
     if (kernel_egress_attach(&worker.egress, worker.instance.instance.dns_map)) return -LINUX_EINVAL;
     worker.instance.instance.egress = kernel_egress_of(&worker.egress);
     worker.instance.instance.import_handle = windows_broker_import;
+    worker.instance.instance.hold_handle = windows_broker_hold;
+    worker.instance.instance.fetch_handle = windows_broker_fetch;
+    worker.instance.instance.release_handle = windows_broker_release;
     worker.instance.instance.open_handle = open_handle;
     return 0;
 }
@@ -996,6 +1043,9 @@ static const char *restore_fork(const WindowsSnapshotView *view, const ForkThrea
     if (!broker || !size || broker[size - 1]) return "fork snapshot without its broker";
     if (join_instance((HANDLE)(uintptr_t)process->processes, broker, process->pid))
         return "cannot set up the process's instance";
+    const ForkSocket *fork_sockets = windows_snapshot_find(view, PART_SOCKETS, &size);
+    if (fork_sockets && adopt_sockets(fork_sockets, size / sizeof(*fork_sockets)))
+        return "cannot adopt an AF_UNIX socket";
     // The open files learn of the fork once the process is guest process `pid`.
     kernel_files_after_fork(&worker.kernel_files, 1);
     return NULL;
@@ -1024,10 +1074,10 @@ static int64_t test_handle(const uint64_t args[6]) {
 
 static int64_t operation(KernelTask *task, GuestOperation op, const uint64_t args[6]) {
     (void)task; // the calling thread is `active`
-    if (op == GUEST_SOCKETPAIR) return guest_socketpair(args);
     if (op == GUEST_SHUTDOWN || op == GUEST_SENDTO || op == GUEST_RECVFROM) {
         const GuestFdResource *fd = guest_fd_get(&worker.files, (int)(uint32_t)args[0]);
-        if (fd && windows_events_is_virtual(*fd)) {
+        // A file that takes socket calls whole (an AF_UNIX socket) gets them through core.
+        if (fd && windows_events_is_virtual(*fd) && !(fd->ops && fd->ops->socket_call)) {
             if (op == GUEST_SHUTDOWN)
                 return (fd->ops && fd->ops->shutdown) ? fd->ops->shutdown(fd->metadata, (int)args[1]) : -LINUX_ENOTSOCK;
             if (fd->ops && (op == GUEST_SENDTO ? fd->ops->sendto != NULL : fd->ops->recvfrom != NULL))

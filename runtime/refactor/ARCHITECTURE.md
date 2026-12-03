@@ -272,8 +272,7 @@ typedef struct Engine {
 typedef struct Instance Instance;
 struct Instance {
     KernelProcessTable *processes;    // the process table (core/process_table.h)
-    int64_t (*local_bind)(Instance *instance, KernelLocalOperation op, const char *name,
-                          uintptr_t *socket);                        // Unix 域 socket 名字空间
+    KernelUnix *unix_sockets;         // AF_UNIX socket（core/net/unix.h，14-unix-sockets.md），名字在实例的挂载里
     // 待加入：signal_send（随 macOS 的远程实现），shared_object（随 7.3 的 SysV IPC）
 };
 ```
