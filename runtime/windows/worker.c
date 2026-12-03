@@ -284,28 +284,20 @@ static int install_vdso(WindowsImage *image) {
     void *address = VirtualAlloc(NULL, page, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     if (!address) return -12;
     DWORD previous;
-    if (guest_vdso_build(address, page, GUEST_X86_64, 0)) {
-        VirtualFree(address, 0, MEM_RELEASE);
-        return -13;
-    }
 #ifdef ELF_RUNTIME_X86_SHADOW
-    for (size_t off = 0; off + 2 <= page; ++off) {
-        if (guest_vdso_trap((GuestAddress){(uintptr_t)address}, GUEST_X86_64, (uintptr_t)address + off)) {
-            unsigned char *p = (unsigned char *)address + off;
-            if (p[0] == 0x0fu && p[1] == 0x0bu) p[1] = 0x05u; // ud2 -> syscall for shadow translator
-        }
-    }
-    if (!VirtualProtect(address, page, PAGE_READONLY, &previous)) {
-        VirtualFree(address, 0, MEM_RELEASE);
-        return -13;
-    }
+    // The shadow translator recognizes syscall itself; the trap rewriter needs a faulting ud2.
+    const uint32_t trap = GUEST_VDSO_X86_SYSCALL;
+    const DWORD vdso_protection = PAGE_READONLY;
 #else
-    if (!VirtualProtect(address, page, PAGE_EXECUTE_READ, &previous) ||
-        !FlushInstructionCache(GetCurrentProcess(), address, page)) {
+    const uint32_t trap = GUEST_VDSO_X86_UD2;
+    const DWORD vdso_protection = PAGE_EXECUTE_READ;
+#endif
+    if (guest_vdso_build(address, page, GUEST_X86_64, trap) ||
+        !VirtualProtect(address, page, vdso_protection, &previous) ||
+        ((vdso_protection & PAGE_EXECUTE_READ) && !FlushInstructionCache(GetCurrentProcess(), address, page))) {
         VirtualFree(address, 0, MEM_RELEASE);
         return -13;
     }
-#endif
     size_t count = image->memory.region_count;
     GuestRegion *regions = realloc(image->memory.regions, (count + 1) * sizeof(*regions));
     if (!regions) {

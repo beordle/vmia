@@ -166,10 +166,11 @@ static size_t emit_arm64_fast_clock(uint32_t *out) {
     return i * sizeof(uint32_t);
 }
 
-int guest_vdso_build(void *page, size_t page_size, GuestMachine machine, uint32_t aarch64_trap) {
+int guest_vdso_build(void *page, size_t page_size, GuestMachine machine, uint32_t trap) {
     int arm = machine == GUEST_AARCH64;
     if (page_size < VDSO_VVAR_OFFSET + sizeof(VdsoClockData) || (!arm && machine != GUEST_X86_64))
         return -1;
+    if (!arm && trap != GUEST_VDSO_X86_SYSCALL && trap != GUEST_VDSO_X86_UD2) return -1;
     memset(page, 0, VDSO_VVAR_OFFSET + sizeof(VdsoClockData));
     Vdso *elf = page;
     elf->header = (ElfHeader){.ident = {0x7f, 'E', 'L', 'F', 2, 1, 1}, .type = ELF_DYN,
@@ -204,12 +205,12 @@ int guest_vdso_build(void *page, size_t page_size, GuestMachine machine, uint32_
     for (size_t i = 0; i < count; ++i) {
         size_t stub_size;
         if (arm) {
-            const uint32_t code[] = {0xd2800008u | (numbers[i] << 5), aarch64_trap, 0xd65f03c0u};
+            const uint32_t code[] = {0xd2800008u | (numbers[i] << 5), trap, 0xd65f03c0u};
             stub_size = sizeof(code);
             memcpy(elf->code[i], code, stub_size);
         } else {
-            unsigned char code[] = {0xb8, 0, 0, 0, 0, 0x0f, 0x0b, 0xc3}; // mov eax, nr; ud2; ret
-            memcpy(code + 1, &numbers[i], sizeof(numbers[i]));
+            unsigned char code[] = {0xb8, 0, 0, 0, 0, (unsigned char)trap, (unsigned char)(trap >> 8), 0xc3};
+            memcpy(code + 1, &numbers[i], sizeof(numbers[i])); // mov eax, nr; trap; ret
             stub_size = sizeof(code);
             memcpy(elf->code[i], code, stub_size);
         }

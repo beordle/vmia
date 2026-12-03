@@ -22,7 +22,11 @@ typedef struct {
 
 _Static_assert(sizeof(VdsoClockData) == 64, "VdsoClockData layout");
 
-int guest_vdso_build(void *page, size_t page_size, GuestMachine machine, uint32_t aarch64_trap);
+// `trap` is the instruction the stubs use to enter the kernel. AArch64: the instruction word
+// (svc #0 is 0xd4000001; engines may use their own trap). x86-64: GUEST_VDSO_X86_SYSCALL or
+// GUEST_VDSO_X86_UD2 (the two opcode bytes, first byte in the low bits).
+enum { GUEST_VDSO_X86_SYSCALL = 0x050f, GUEST_VDSO_X86_UD2 = 0x0b0f };
+int guest_vdso_build(void *page, size_t page_size, GuestMachine machine, uint32_t trap);
 void guest_vdso_set_clock(void *page, uint64_t freq_hz, uint64_t base_cnt,
                           uint64_t mono_ns, uint64_t rt_ns);
 int guest_vdso_trap(GuestAddress base, GuestMachine machine, uintptr_t pc);
