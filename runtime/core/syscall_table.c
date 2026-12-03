@@ -143,8 +143,7 @@
     BOTH(munmap, 11, 215, MMW, VFORK)                                              \
     BOTH(brk, 12, 214, MMW, 0)                                                     \
     BOTH(mremap, 25, 216, MMW, 0)                                                  \
-    X86(msync, 26, NONE, 0) /* answered 0 without looking at memory */             \
-    A64(msync, 227, MMR, 0)                                                        \
+    BOTH(msync, 26, 227, MMR, 0)                                                   \
     BOTH(mincore, 27, 232, MMR, 0)                                                 \
     BOTH(madvise, 28, 233, MMW, 0)                                                 \
     A64(mlock, 228, NONE, 0)                                                       \

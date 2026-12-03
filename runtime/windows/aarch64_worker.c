@@ -546,8 +546,9 @@ static int64_t win_operation(KernelTask *task, GuestOperation op, const uint64_t
         return windows_image_mmap(&win_loader, &win_engine.image, &win_engine.files, args);
     case GUEST_MPROTECT: {
         invalidate_range_locked(args[0], (size_t)args[1]);
-        return windows_mprotect(memory, args[0], args[1], args[2]);
+        return windows_mprotect(memory, &win_engine.image.allocations, args[0], args[1], args[2]);
     }
+    case GUEST_MSYNC: return windows_msync(memory, &win_engine.image.allocations, args[0], args[1], args[2]);
     case GUEST_MUNMAP: {
         invalidate_range_locked(args[0], (size_t)args[1]);
         return windows_munmap(memory, &win_engine.image.allocations, args[0], args[1]);
@@ -558,7 +559,7 @@ static int64_t win_operation(KernelTask *task, GuestOperation op, const uint64_t
     }
     case GUEST_MADVISE: {
         invalidate_range_locked(args[0], (size_t)args[1]);
-        return windows_madvise(memory, args[0], args[1], args[2]);
+        return windows_madvise(memory, &win_engine.image.allocations, args[0], args[1], args[2]);
     }
     case GUEST_YIELD:
         SwitchToThread();
