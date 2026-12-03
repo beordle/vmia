@@ -29,6 +29,8 @@ typedef struct {
 int guest_socket_resource(GuestFdResource resource);
 int guest_socket_is_local(GuestFdResource resource);
 uintptr_t guest_socket_handle(GuestFdResource resource);
+int guest_socket_passcred(GuestFdResource resource);
+int guest_socket_import(const GuestSockets *sockets, uintptr_t handle, unsigned flags);
 int guest_socket_fcntl(GuestFdResource resource, unsigned command, uint64_t value);
 uint32_t guest_socket_poll(GuestFdResource resource, uint32_t events);
 int64_t guest_socket_rw(const GuestSockets *sockets, GuestFdResource resource, GuestAddress address,

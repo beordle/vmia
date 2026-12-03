@@ -4,7 +4,7 @@
 #include <stddef.h>
 #include <sys/types.h>
 
-enum { IPC_FD_LIMIT = 8 };
+enum { IPC_FD_LIMIT = 32 };
 
 int ipc_send(int socket, const void *data, size_t size, const int *fds, size_t count, int flags);
 ssize_t ipc_receive(int socket, void *data, size_t size, int *fds, size_t capacity, size_t *count, int flags);

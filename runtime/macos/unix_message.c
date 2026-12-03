@@ -39,6 +39,10 @@ static int read_rights(const GuestSockets *sockets, const GuestSocketMessage *ms
         LinuxControl header;
         memcpy(&header, source + at, sizeof(header));
         if (header.length < sizeof(header) || header.length > length - at) return -22;
+        if (header.level == LINUX_SOL_SOCKET && header.type == 2 /* SCM_CREDENTIALS */) {
+            at += ((size_t)header.length + 7) & ~(size_t)7;
+            continue;
+        }
         if (header.level != LINUX_SOL_SOCKET || header.type != LINUX_SCM_RIGHTS) return -95;
         size_t bytes = (size_t)header.length - sizeof(header);
         if (bytes % sizeof(int) || bytes / sizeof(int) > IPC_FD_LIMIT - rights->count) return -22;
@@ -49,48 +53,79 @@ static int read_rights(const GuestSockets *sockets, const GuestSocketMessage *ms
             if (!file) return -9;
             const GuestFdResource *resource = guest_file_resource(file);
             rights->files[rights->count] = file;
-            rights->native[rights->count++] = (int)resource->handle;
-            if (darwin_path_only(*resource) || (resource->kind != GUEST_FILE_NATIVE &&
-                resource->kind != GUEST_FILE_STREAM && resource->kind != GUEST_FILE_PTY_SLAVE)) return -95;
+            if (resource->kind == GUEST_FILE_SOCKET) {
+                rights->native[rights->count++] = (int)guest_socket_handle(*resource);
+            } else {
+                rights->native[rights->count++] = (int)resource->handle;
+                if (darwin_path_only(*resource) || (resource->kind != GUEST_FILE_NATIVE &&
+                    resource->kind != GUEST_FILE_STREAM && resource->kind != GUEST_FILE_PTY_SLAVE)) return -95;
+            }
         }
         at += ((size_t)header.length + 7) & ~(size_t)7;
     }
     return 0;
 }
 
-static void publish_rights(const GuestSockets *sockets, GuestSocketMessage *msg, Rights *rights, unsigned flags) {
+static void publish_rights(const GuestSockets *sockets, GuestFdResource socket,
+                           GuestSocketMessage *msg, Rights *rights, unsigned flags) {
     int descriptors[IPC_FD_LIMIT];
     size_t installed = 0;
-    size_t capacity = msg->control_length > sizeof(LinuxControl) ?
-        (msg->control_length - sizeof(LinuxControl)) / sizeof(int) : 0;
+    int want_cred = guest_socket_passcred(socket);
+    size_t cred_space = want_cred ? ((sizeof(LinuxControl) + 12u + 7u) & ~(size_t)7u) : 0;
+    size_t avail_for_rights = msg->control_length > cred_space ? (size_t)msg->control_length - cred_space : 0;
+    size_t capacity = avail_for_rights > sizeof(LinuxControl) ?
+        (avail_for_rights - sizeof(LinuxControl)) / sizeof(int) : 0;
     for (size_t i = 0; i < rights->count && installed < capacity; ++i) {
         int fd = rights->native[i];
         struct stat info;
-        if (fstat(fd, &info) || !(S_ISREG(info.st_mode) || S_ISFIFO(info.st_mode) || S_ISCHR(info.st_mode)))
-            continue;
-        GuestFdResource resource;
-        if (S_ISCHR(info.st_mode)) {
-            if (darwin_import_character_file(fd, &resource)) continue;
+        if (fstat(fd, &info)) continue;
+        int guest = -1;
+        if (S_ISSOCK(info.st_mode)) {
+            rights->native[i] = -1;
+            guest = guest_socket_import(sockets, (uintptr_t)fd,
+                                        (flags & LINUX_MSG_CMSG_CLOEXEC) ? GUEST_EVENT_CLOEXEC : 0);
+            if (guest < 0) break;
+        } else if (S_ISREG(info.st_mode) || S_ISFIFO(info.st_mode) || S_ISCHR(info.st_mode)) {
+            GuestFdResource resource;
+            if (S_ISCHR(info.st_mode)) {
+                if (darwin_import_character_file(fd, &resource)) continue;
+            } else {
+                resource = S_ISREG(info.st_mode) ? darwin_native_file(fd) : darwin_stream_file(fd);
+            }
+            rights->native[i] = -1; // Ownership moves to the FD table even when it is full.
+            guest = guest_fd_add(sockets->files, resource, flags & LINUX_MSG_CMSG_CLOEXEC ? GUEST_FD_CLOEXEC : 0);
+            if (guest < 0) break;
         } else {
-            resource = S_ISREG(info.st_mode) ? darwin_native_file(fd) : darwin_stream_file(fd);
+            continue;
         }
-        rights->native[i] = -1; // Ownership moves to the FD table even when it is full.
-        int guest = guest_fd_add(sockets->files, resource, flags & LINUX_MSG_CMSG_CLOEXEC ? GUEST_FD_CLOEXEC : 0);
-        if (guest < 0) break;
         descriptors[installed++] = guest;
     }
     if (installed != rights->count) msg->flags |= LINUX_MSG_CTRUNC;
     size_t available = (size_t)msg->control_length;
     msg->control_length = 0;
-    if (!installed) return;
-    LinuxControl header = {sizeof(header) + installed * sizeof(int), LINUX_SOL_SOCKET, LINUX_SCM_RIGHTS};
-    size_t space = ((size_t)header.length + 7) & ~(size_t)7;
-    if (space > available) space = available;
-    void *output = guest_memory_data(sockets->memory, msg->control);
-    memset(output, 0, space);
-    memcpy(output, &header, sizeof(header));
-    memcpy((unsigned char *)output + sizeof(header), descriptors, installed * sizeof(int));
-    msg->control_length = space;
+    if (!installed && !want_cred) return;
+    unsigned char *output = guest_memory_data(sockets->memory, msg->control);
+    size_t offset = 0;
+    if (want_cred && offset + cred_space <= available) {
+        LinuxControl chdr = {sizeof(chdr) + 12u, LINUX_SOL_SOCKET, 2 /* SCM_CREDENTIALS */};
+        struct { int32_t pid; uint32_t uid, gid; } cred = {
+            (int32_t)getpid(), guest_effective_uid(), guest_effective_gid()
+        };
+        memset(output + offset, 0, cred_space);
+        memcpy(output + offset, &chdr, sizeof(chdr));
+        memcpy(output + offset + sizeof(chdr), &cred, sizeof(cred));
+        offset += cred_space;
+    }
+    if (installed) {
+        LinuxControl header = {sizeof(header) + installed * sizeof(int), LINUX_SOL_SOCKET, LINUX_SCM_RIGHTS};
+        size_t space = ((size_t)header.length + 7) & ~(size_t)7;
+        if (offset + space > available) space = available - offset;
+        memset(output + offset, 0, space);
+        memcpy(output + offset, &header, sizeof(header));
+        memcpy(output + offset + sizeof(header), descriptors, installed * sizeof(int));
+        offset += space;
+    }
+    msg->control_length = offset;
 }
 
 static ssize_t transfer(const GuestSockets *sockets, GuestFdResource resource, int writing, unsigned flags,
@@ -100,9 +135,10 @@ static ssize_t transfer(const GuestSockets *sockets, GuestFdResource resource, i
     sockets->unlock();
     ssize_t result;
     int error = 0;
+    int native_flags = (!writing && (flags & 2u)) ? MSG_PEEK : 0;
     for (;;) {
         result = writing ? ipc_send_some(fd, data, size, rights->native, rights->count, 0) :
-                           ipc_receive_some(fd, data, size, rights->native, IPC_FD_LIMIT, &rights->count, 0, message_flags);
+                           ipc_receive_some(fd, data, size, rights->native, IPC_FD_LIMIT, &rights->count, native_flags, message_flags);
         if (result >= 0) break;
         error = errno;
         if (!blocking || error != EAGAIN) break;
@@ -130,12 +166,12 @@ static int copy_vectors(const GuestSockets *sockets, const GuestIOVec *vectors, 
 
 static int64_t message_io(const GuestSockets *sockets, GuestFdResource socket, int writing,
                           uint64_t address, unsigned flags) {
-    unsigned allowed = LINUX_MSG_DONTWAIT | (writing ? LINUX_MSG_NOSIGNAL : LINUX_MSG_CMSG_CLOEXEC);
+    unsigned allowed = LINUX_MSG_DONTWAIT | (writing ? LINUX_MSG_NOSIGNAL : (LINUX_MSG_CMSG_CLOEXEC | 2u /* MSG_PEEK */ | 0x20u /* MSG_TRUNC */));
     if (flags & ~allowed) return -95;
     GuestSocketMessage msg;
     if (!accessible(sockets, address, sizeof(msg), GUEST_READ | (writing ? 0 : GUEST_WRITE))) return -14;
     memcpy(&msg, guest_memory_data(sockets->memory, address), sizeof(msg));
-    if (msg.name || msg.name_length) return -95;
+    if (msg.name_length) return -95;
     if (msg.vector_count > MAX_IOV) return -90;
     size_t vector_size = (size_t)msg.vector_count * sizeof(GuestIOVec);
     if (!accessible(sockets, msg.vectors, vector_size, GUEST_READ)) return -14;
@@ -163,7 +199,7 @@ static int64_t message_io(const GuestSockets *sockets, GuestFdResource socket, i
         if (result >= 0 && copy_vectors(sockets, vectors, count, data, (size_t)result, 0)) result = -14;
         if (result >= 0) {
             msg.flags = message_flags & MSG_CTRUNC ? LINUX_MSG_CTRUNC : 0;
-            publish_rights(sockets, &msg, &rights, flags);
+            publish_rights(sockets, socket, &msg, &rights, flags);
             memcpy(guest_memory_data(sockets->memory, address + offsetof(GuestSocketMessage, control_length)), &msg.control_length, 8);
             memcpy(guest_memory_data(sockets->memory, address + offsetof(GuestSocketMessage, flags)), &msg.flags, 4);
         }

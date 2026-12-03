@@ -10,6 +10,7 @@ int64_t darwin_timerfd_set(int fd, uint64_t flags, uint64_t input, uint64_t prev
 extern const GuestFdEventOps darwin_fd_events;
 
 void darwin_fd_events_init(GuestFdTable *files, GuestMemory *memory, pthread_mutex_t *process_lock);
+void darwin_fd_events_after_fork(void);
 int darwin_event_resource(GuestFdResource resource);
 int darwin_event_fds_active(void);
 int darwin_event_flags(GuestFdResource resource);

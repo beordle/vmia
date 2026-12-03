@@ -1,6 +1,8 @@
 #include "fd_events.h"
 #include "guest_code.h"
 #include "darwin_guest.h"
+#include "../core/errno_map.h"
+#include "../core/signal.h"
 #include "../core/socket.h"
 
 #include <errno.h>
@@ -46,6 +48,7 @@ typedef struct {
 typedef struct {
     int descriptors[2];
     int socket, disabled;
+    int64_t last_read_avail;
     EventCounter *counter;
 } NativeWatch;
 
@@ -80,6 +83,34 @@ void darwin_fd_events_init(GuestFdTable *files, GuestMemory *memory, pthread_mut
 
 int darwin_event_fds_active(void) {
     return events.active != 0;
+}
+
+void darwin_fd_events_after_fork(void) {
+    if (!events.files) return;
+    void *seen[64];
+    size_t seen_count = 0;
+    for (int fd = 0; fd < GUEST_FD_LIMIT; ++fd) {
+        const GuestFdResource *res = guest_fd_get(events.files, fd);
+        if (!res || res->kind != GUEST_FILE_EVENT || !res->metadata) continue;
+        int dup = 0;
+        for (size_t i = 0; i < seen_count; ++i)
+            if (seen[i] == res->metadata) { dup = 1; break; }
+        if (dup) continue;
+        if (seen_count < 64) seen[seen_count++] = res->metadata;
+        EventObject *obj = res->metadata;
+        if (obj->kind == EVENT_QUEUE) {
+            EventQueue *q = (EventQueue *)obj;
+            q->queue = kqueue();
+            if (q->queue >= 0) fcntl(q->queue, F_SETFD, FD_CLOEXEC);
+        } else if (obj->kind == EVENT_TIMER) {
+            EventTimer *t = (EventTimer *)obj;
+            t->queue = kqueue();
+            if (t->queue >= 0) fcntl(t->queue, F_SETFD, FD_CLOEXEC);
+        } else if (obj->kind == EVENT_COUNTER) {
+            EventCounter *c = (EventCounter *)obj;
+            pthread_cond_init(&c->changed, NULL);
+        }
+    }
 }
 
 static void close_pair(const int ends[2]) {
@@ -126,6 +157,19 @@ static void detach_watch(void *context, GuestFdWatch *registration) {
     free(watch);
 }
 
+static int epoll_reaches(const EventQueue *from, const EventQueue *target, int depth) {
+    if (from == target) return 1;
+    if (depth >= 5) return 1;
+    for (const GuestFdWatch *w = from->watches.head; w; w = w->next) {
+        if (!w->file) continue;
+        GuestFdResource res = *guest_file_resource(w->file);
+        if (darwin_event_resource(res) && ((const EventObject *)res.metadata)->kind == EVENT_QUEUE) {
+            if (epoll_reaches((const EventQueue *)res.metadata, target, depth + 1)) return 1;
+        }
+    }
+    return 0;
+}
+
 static int attach_watch(void *context, GuestFdWatch *registration, GuestFdResource resource) {
     EventQueue *queue = context;
     struct kevent changes[2];
@@ -136,6 +180,11 @@ static int attach_watch(void *context, GuestFdWatch *registration, GuestFdResour
         EventObject *object = resource.metadata;
         if (object->kind == EVENT_TIMER) {
             if (registration->event.flags & GUEST_EVENT_IN) source[0] = ((EventTimer *)object)->queue;
+        } else if (object->kind == EVENT_QUEUE) {
+            EventQueue *child = (EventQueue *)object;
+            if (child == queue) return -LINUX_EINVAL;
+            if (epoll_reaches(child, queue, 0)) return -LINUX_ELOOP;
+            if (registration->event.flags & GUEST_EVENT_IN) source[0] = child->queue;
         } else {
             if (object->kind != EVENT_COUNTER) return -22;
             counter = (EventCounter *)object;
@@ -144,6 +193,17 @@ static int attach_watch(void *context, GuestFdWatch *registration, GuestFdResour
         }
     } else if (socket) {
         source[0] = source[1] = (int)guest_socket_handle(resource);
+    } else if (kernel_signalfd_is_resource(resource)) {
+        if (registration->event.flags & GUEST_EVENT_IN)
+            source[0] = kernel_signalfd_notify_fd(resource);
+    } else if (resource.kind == GUEST_FILE_KERNEL) {
+        // Virtual kernel FDs (e.g. AF_NETLINK sockets watched by Chromium's
+        // AddressTrackerLinux) accept epoll registration cleanly.
+        NativeWatch *watch = calloc(1, sizeof(*watch));
+        if (!watch) return -12;
+        watch->descriptors[0] = watch->descriptors[1] = -1;
+        registration->native = watch;
+        return 0;
     } else {
         int fd = (int)resource.handle;
         struct stat info;
@@ -219,6 +279,7 @@ static int64_t epoll_create(unsigned flags) {
 
 static int64_t epoll_control(int fd, int operation, int target, GuestFdEvent event) {
     if (!guest_fd_get(events.files, fd)) return -9;
+    if (!guest_fd_get(events.files, target)) return -9;
     EventObject *object = object_at(fd);
     if (!object || object->kind != EVENT_QUEUE || fd == target) return -22;
     return guest_fd_watch_control(&((EventQueue *)object)->watches, events.files, operation, target, event);
@@ -234,9 +295,19 @@ static const struct { uint16_t guest; short native; } poll_bits[] = {
 };
 
 static int64_t poll_files(GuestPollFd *fds, size_t count, int64_t *remaining) {
-    struct pollfd native[2 * GUEST_FD_LIMIT];
-    GuestFileDescription *files[GUEST_FD_LIMIT];
-    unsigned char counters[GUEST_FD_LIMIT] = {0};
+    struct pollfd stack_native[128];
+    GuestFileDescription *stack_files[64];
+    unsigned char stack_counters[64];
+    struct pollfd *native = count <= 64 ? stack_native : malloc(2 * count * sizeof(*native));
+    GuestFileDescription **files = count <= 64 ? stack_files : malloc(count * sizeof(*files));
+    unsigned char *counters = count <= 64 ? stack_counters : calloc(count, 1);
+    if (!native || !files || !counters) {
+        if (native != stack_native) free(native);
+        if (files != stack_files) free(files);
+        if (counters != stack_counters) free(counters);
+        return -12;
+    }
+    if (count <= 64 && count) memset(counters, 0, count);
     int invalid = 0;
     for (size_t index = 0; index < count; ++index) {
         GuestPollFd *fd = &fds[index];
@@ -252,6 +323,19 @@ static int64_t poll_files(GuestPollFd *fds, size_t count, int64_t *remaining) {
             continue;
         }
         GuestFdResource resource = *guest_file_resource(files[index]);
+        if (kernel_signalfd_is_resource(resource)) {
+            int nfd = kernel_signalfd_notify_fd(resource);
+            if (nfd >= 0 && (fd->events & (GUEST_EVENT_IN | LINUX_POLLRDNORM))) {
+                pair[0] = (struct pollfd){nfd, POLLIN, 0};
+            }
+            continue;
+        }
+        if (resource.kind == GUEST_FILE_KERNEL && resource.ops && resource.ops->poll_mask) {
+            uint32_t m = resource.ops->poll_mask(resource.metadata);
+            fd->revents = (uint16_t)(m & (fd->events | GUEST_EVENT_ERR | GUEST_EVENT_HUP));
+            if (fd->revents) invalid = 1;
+            continue;
+        }
         if (darwin_event_resource(resource)) {
             EventObject *object = resource.metadata;
             if (object->kind == EVENT_COUNTER) {
@@ -310,6 +394,9 @@ static int64_t poll_files(GuestPollFd *fds, size_t count, int64_t *remaining) {
         ready += fd->revents != 0;
         if (files[index]) guest_file_release(files[index]);
     }
+    if (native != stack_native) free(native);
+    if (files != stack_files) free(files);
+    if (counters != stack_counters) free(counters);
     return result < 0 ? -darwin_linux_errno(error) : ready;
 }
 
@@ -340,6 +427,16 @@ static int64_t epoll_wait(int fd, GuestFdEvent *output, size_t capacity, int mil
     uint64_t deadline = milliseconds < 0 ? 0
         : clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + (uint64_t)milliseconds * 1000000;
     int64_t ready = 0;
+    struct kevent stack_native[64];
+    uintptr_t stack_consumed[64];
+    struct kevent *native = capacity <= 64 ? stack_native : malloc(capacity * sizeof(*native));
+    uintptr_t *consumed = capacity <= 64 ? stack_consumed : malloc(capacity * sizeof(*consumed));
+    if (!native || !consumed) {
+        if (native != stack_native) free(native);
+        if (consumed != stack_consumed) free(consumed);
+        guest_file_release(file);
+        return -12;
+    }
     while (1) {
         struct timespec timeout;
         if (milliseconds >= 0) {
@@ -347,7 +444,6 @@ static int64_t epoll_wait(int fd, GuestFdEvent *output, size_t capacity, int mil
             uint64_t remaining = deadline > now ? deadline - now : 0;
             timeout = (struct timespec){remaining / 1000000000, remaining % 1000000000};
         }
-        struct kevent native[GUEST_FD_LIMIT];
         guest_code_host_block();
         pthread_mutex_unlock(events.lock);
         int count = kevent(queue->queue, NULL, 0, native, (int)capacity, milliseconds < 0 ? NULL : &timeout);
@@ -358,7 +454,6 @@ static int64_t epoll_wait(int fd, GuestFdEvent *output, size_t capacity, int mil
             if (count < 0) ready = -darwin_linux_errno(error);
             break;
         }
-        uintptr_t consumed[GUEST_FD_LIMIT];
         for (int index = 0; index < count; ++index) {
             uintptr_t cookie = (uintptr_t)native[index].udata;
             uintptr_t token = cookie >> 1;
@@ -368,6 +463,15 @@ static int64_t epoll_wait(int fd, GuestFdEvent *output, size_t capacity, int mil
             int64_t entry = 0;
             while (entry < ready && consumed[entry] != token) ++entry;
             if (watch->disabled && entry == ready) continue;
+            if ((registration->event.flags & GUEST_EVENT_EDGE) && !watch->counter && !watch->socket &&
+                !(cookie & 1) && !(native[index].flags & EV_EOF)) {
+                int64_t avail = native[index].data;
+                if (avail > 0 && watch->last_read_avail > 0 && avail < watch->last_read_avail) {
+                    watch->last_read_avail = avail;
+                    continue;
+                }
+                watch->last_read_avail = avail;
+            }
             uint32_t flags = watch->counter ? guest_event_counter_ready(watch->counter->state)
                                            : translate_poll_event(&native[index], cookie, watch->socket);
             GuestFdEvent event = guest_fd_watch_event(registration, flags);
@@ -388,6 +492,8 @@ static int64_t epoll_wait(int fd, GuestFdEvent *output, size_t capacity, int mil
         if (ready || milliseconds == 0 || (deadline && clock_gettime_nsec_np(CLOCK_UPTIME_RAW) >= deadline))
             break;
     }
+    if (native != stack_native) free(native);
+    if (consumed != stack_consumed) free(consumed);
     guest_file_release(file);
     return ready;
 }

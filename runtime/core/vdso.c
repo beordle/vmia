@@ -1,9 +1,10 @@
 #include "vdso.h"
 #include "elf_format.h"
 
+#include <stdatomic.h>
 #include <string.h>
 
-enum { ARM_SIGRETURN = 3, MAX_EXPORTS = 4, STUB_BYTES = 16, DYNAMIC_ENTRIES = 10 };
+enum { ARM_SIGRETURN = 3, MAX_EXPORTS = 4, STUB_BYTES = 16, FAST_CLOCK_WORDS = 48, DYNAMIC_ENTRIES = 10 };
 enum { SH_TEXT = 1, SH_STRINGS, SH_SYMBOLS, SH_HASH, SH_VERSIONS, SH_DEFINITIONS, SH_DYNAMIC, SH_NAMES, SH_COUNT };
 enum { SHT_PROGBITS = 1, SHT_STRTAB = 3, SHT_HASH = 5, SHT_DYNAMIC = 6, SHT_DYNSYM = 11,
        SHT_VERDEF = 0x6ffffffd, SHT_VERSYM = 0x6fffffff, SHF_ALLOC = 2, SHF_EXEC = 4 };
@@ -36,6 +37,7 @@ typedef struct {
     ElfHeader header;
     ElfProgramHeader program[2];
     unsigned char code[MAX_EXPORTS][STUB_BYTES];
+    uint32_t fast_clock[FAST_CLOCK_WORDS];
     char strings[160];
     Symbol symbols[MAX_EXPORTS + 1];
     uint32_t hash[3 + MAX_EXPORTS + 1];
@@ -48,7 +50,8 @@ typedef struct {
 
 _Static_assert(sizeof(Section) == 64 && sizeof(Symbol) == 24 && sizeof(VersionDefinition) == 28,
                "vDSO ELF table layout");
-_Static_assert(sizeof(Vdso) <= 4096, "vDSO fits in one guest page");
+_Static_assert(sizeof(Vdso) <= VDSO_VVAR_OFFSET, "vDSO metadata fits before VDSO_VVAR_OFFSET");
+_Static_assert(VDSO_VVAR_OFFSET + sizeof(VdsoClockData) <= 4096, "vDSO + vvar fits in one 4 KiB page");
 
 static uint32_t elf_hash(const char *name) {
     uint32_t hash = 0;
@@ -68,19 +71,114 @@ static uint32_t add_string(char *table, size_t *used, const char *text) {
     return offset;
 }
 
+static uint32_t arm_cbz(unsigned is64, unsigned rt, int32_t word_off) {
+    return (is64 ? 0xb4000000u : 0x34000000u) | (((uint32_t)word_off & 0x7ffffu) << 5) | rt;
+}
+
+static uint32_t arm_bcond(unsigned cond, int32_t word_off) {
+    return 0x54000000u | (((uint32_t)word_off & 0x7ffffu) << 5) | cond;
+}
+
+static uint32_t arm_b(int32_t word_off) {
+    return 0x14000000u | ((uint32_t)word_off & 0x3ffffffu);
+}
+
+static uint32_t arm_tbnz(unsigned rt, unsigned bit, int32_t word_off) {
+    return 0x37000000u | ((bit & 31u) << 19) | (((uint32_t)word_off & 0x3fffu) << 5) | rt;
+}
+
+static uint32_t arm_adr(unsigned rd, int32_t byte_off) {
+    uint32_t u = (uint32_t)byte_off;
+    return 0x10000000u | ((u & 3u) << 29) | (((u >> 2) & 0x7ffffu) << 5) | rd;
+}
+
 #define OFFSET(member) offsetof(Vdso, member)
+
+static size_t emit_arm64_fast_clock(uint32_t *out) {
+    // PC-relative byte offset from word index 11 (`adr x2, VVAR`) to VDSO_VVAR_OFFSET,
+    // and word offset from word index 45 (`b L_syscall`) back to `code[0]` (offsetof(Vdso, code)).
+    enum {
+        I_RT = 8,
+        I_MONO = 10,
+        I_READ_VVAR = 11,
+        I_RETRY = 14,
+        I_POS = 30,
+        I_DIV = 38,
+        I_FALLBACK = 45,
+    };
+    int32_t vvar_byte_off = (int32_t)VDSO_VVAR_OFFSET - (int32_t)(OFFSET(fast_clock) + I_READ_VVAR * 4);
+    int32_t stub0_word_off = ((int32_t)OFFSET(code) - (int32_t)(OFFSET(fast_clock) + I_FALLBACK * 4)) / 4;
+
+    size_t i = 0;
+    out[i++] = arm_cbz(1, 1, I_FALLBACK - 0);              //  0: cbz  x1, L_fallback
+    out[i++] = 0x7100041fu;                                //  1: cmp  w0, #1 (CLOCK_MONOTONIC)
+    out[i++] = arm_bcond(0, I_MONO - 2);                   //  2: b.eq L_mono
+    out[i++] = 0x7100181fu;                                //  3: cmp  w0, #6 (CLOCK_MONOTONIC_COARSE)
+    out[i++] = arm_bcond(0, I_MONO - 4);                   //  4: b.eq L_mono
+    out[i++] = arm_cbz(0, 0, I_RT - 5);                    //  5: cbz  w0, L_rt (CLOCK_REALTIME)
+    out[i++] = 0x7100141fu;                                //  6: cmp  w0, #5 (CLOCK_REALTIME_COARSE)
+    out[i++] = arm_bcond(1, I_FALLBACK - 7);               //  7: b.ne L_fallback
+    // I_RT = 8:
+    out[i++] = 0xd2800029u;                                //  8: movz x9, #1 (realtime)
+    out[i++] = arm_b(I_READ_VVAR - 9);                     //  9: b    L_read_vvar
+    // I_MONO = 10:
+    out[i++] = 0xd2800009u;                                // 10: movz x9, #0 (monotonic)
+    // I_READ_VVAR = 11:
+    out[i++] = arm_adr(2, vvar_byte_off);                  // 11: adr  x2, vvar
+    out[i++] = 0xb9400443u;                                // 12: ldr  w3, [x2, #4] (enabled)
+    out[i++] = arm_cbz(0, 3, I_FALLBACK - 13);             // 13: cbz  w3, L_fallback
+    // I_RETRY = 14:
+    out[i++] = 0xb9400043u;                                // 14: ldr  w3, [x2, #0] (seq1)
+    out[i++] = 0xd50339bfu;                                // 15: dmb  ishld
+    out[i++] = arm_tbnz(3, 0, I_RETRY - 16);               // 16: tbnz w3, #0, L_retry
+    out[i++] = 0xf9400444u;                                // 17: ldr  x4, [x2, #8]  (mult)
+    out[i++] = 0xf9400c45u;                                // 18: ldr  x5, [x2, #24] (mono_base_cnt)
+    out[i++] = 0xf9401046u;                                // 19: ldr  x6, [x2, #32] (mono_base_ns)
+    out[i++] = 0xf9401447u;                                // 20: ldr  x7, [x2, #40] (rt_offset_ns)
+    out[i++] = 0xd5033fdfu;                                // 21: isb
+    out[i++] = 0xd53be04au;                                // 22: mrs  x10, cntvct_el0
+    out[i++] = 0xd50339bfu;                                // 23: dmb  ishld
+    out[i++] = 0xb940004bu;                                // 24: ldr  w11, [x2, #0] (seq2)
+    out[i++] = 0x6b0b007fu;                                // 25: cmp  w3, w11
+    out[i++] = arm_bcond(1, I_RETRY - 26);                 // 26: b.ne L_retry
+    out[i++] = 0xeb05014au;                                // 27: subs x10, x10, x5
+    out[i++] = arm_bcond(2, I_POS - 28);                   // 28: b.hs L_pos
+    out[i++] = 0xd280000au;                                // 29: movz x10, #0
+    // I_POS = 30:
+    out[i++] = 0x9b047d4bu;                                // 30: mul   x11, x10, x4
+    out[i++] = 0x9bc47d4au;                                // 31: umulh x10, x10, x4
+    out[i++] = 0xd358fd6bu;                                // 32: lsr   x11, x11, #24
+    out[i++] = 0xd3585d4au;                                // 33: lsl   x10, x10, #40
+    out[i++] = 0xaa0b014au;                                // 34: orr   x10, x10, x11
+    out[i++] = 0x8b06014au;                                // 35: add   x10, x10, x6
+    out[i++] = arm_cbz(1, 9, I_DIV - 36);                  // 36: cbz   x9, L_div
+    out[i++] = 0x8b07014au;                                // 37: add   x10, x10, x7
+    // I_DIV = 38:
+    out[i++] = 0xd2994004u;                                // 38: movz  x4, #0xca00
+    out[i++] = 0xf2a77344u;                                // 39: movk  x4, #0x3b9a, lsl #16 (1000000000)
+    out[i++] = 0x9ac40945u;                                // 40: udiv  x5, x10, x4
+    out[i++] = 0x9b04a8a6u;                                // 41: msub  x6, x5, x4, x10
+    out[i++] = 0xa9001825u;                                // 42: stp   x5, x6, [x1]
+    out[i++] = 0xd2800000u;                                // 43: movz  x0, #0
+    out[i++] = 0xd65f03c0u;                                // 44: ret
+    // I_FALLBACK = 45:
+    out[i++] = arm_b(stub0_word_off);                      // 45: b code[0] (syscall fallback)
+    return i * sizeof(uint32_t);
+}
 
 int guest_vdso_build(void *page, size_t page_size, GuestMachine machine, uint32_t aarch64_trap) {
     int arm = machine == GUEST_AARCH64;
-    if (page_size < sizeof(Vdso) || (!arm && machine != GUEST_X86_64)) return -1;
+    if (page_size < VDSO_VVAR_OFFSET + sizeof(VdsoClockData) || (!arm && machine != GUEST_X86_64))
+        return -1;
+    memset(page, 0, VDSO_VVAR_OFFSET + sizeof(VdsoClockData));
     Vdso *elf = page;
-    memset(elf, 0, sizeof(*elf));
     elf->header = (ElfHeader){.ident = {0x7f, 'E', 'L', 'F', 2, 1, 1}, .type = ELF_DYN,
         .machine = machine, .version = 1, .phoff = OFFSET(program), .shoff = OFFSET(sections),
         .ehsize = sizeof(ElfHeader), .phentsize = sizeof(ElfProgramHeader), .phnum = 2,
         .shentsize = sizeof(Section), .shnum = SH_COUNT, .shstrndx = SH_NAMES};
     elf->program[0] = (ElfProgramHeader){.type = PT_LOAD, .flags = GUEST_READ | GUEST_EXEC,
-        .filesz = sizeof(Vdso), .memsz = sizeof(Vdso), .align = page_size};
+        .filesz = VDSO_VVAR_OFFSET + sizeof(VdsoClockData),
+        .memsz = VDSO_VVAR_OFFSET + sizeof(VdsoClockData), .align = page_size};
     elf->program[1] = (ElfProgramHeader){.type = PT_DYNAMIC, .flags = GUEST_READ,
         .offset = OFFSET(dynamic), .vaddr = OFFSET(dynamic), .paddr = OFFSET(dynamic),
         .filesz = sizeof(elf->dynamic), .memsz = sizeof(elf->dynamic), .align = 8};
@@ -100,6 +198,9 @@ int guest_vdso_build(void *page, size_t page_size, GuestMachine machine, uint32_
     elf->hash[0] = 1; // A single SysV hash bucket chains all export symbols.
     elf->hash[1] = (uint32_t)count + 1;
     elf->hash[2] = 1;
+
+    size_t fast_clock_size = arm ? emit_arm64_fast_clock(elf->fast_clock) : 0;
+
     for (size_t i = 0; i < count; ++i) {
         size_t stub_size;
         if (arm) {
@@ -112,8 +213,10 @@ int guest_vdso_build(void *page, size_t page_size, GuestMachine machine, uint32_
             stub_size = sizeof(code);
             memcpy(elf->code[i], code, stub_size);
         }
+        uint64_t sym_val = (arm && i == 0) ? OFFSET(fast_clock) : (OFFSET(code) + i * STUB_BYTES);
+        uint64_t sym_sz = (arm && i == 0) ? fast_clock_size : stub_size;
         elf->symbols[i + 1] = (Symbol){.name = add_string(elf->strings, &strings, names[i]),
-            .info = 0x12, .section = SH_TEXT, .value = OFFSET(code) + i * STUB_BYTES, .size = stub_size};
+            .info = 0x12, .section = SH_TEXT, .value = sym_val, .size = sym_sz};
         elf->versions[i + 1] = 2;
         elf->hash[4 + i] = i + 1 == count ? 0 : (uint32_t)i + 2;
     }
@@ -125,10 +228,11 @@ int guest_vdso_build(void *page, size_t page_size, GuestMachine machine, uint32_
     _Static_assert(sizeof(dynamic) == sizeof(elf->dynamic), "vDSO dynamic entries");
     memcpy(elf->dynamic, dynamic, sizeof(dynamic));
 
+    size_t text_bytes = count * STUB_BYTES + (arm ? sizeof(elf->fast_clock) : 0);
 #define SECTION(kind, member, bytes, attrs, linked, extra, alignment, entsize) \
     {0, kind, attrs, OFFSET(member), OFFSET(member), bytes, linked, extra, alignment, entsize}
     Section sections[] = {{0},
-        SECTION(SHT_PROGBITS, code, count * STUB_BYTES, SHF_ALLOC | SHF_EXEC, 0, 0, 4, 0),
+        SECTION(SHT_PROGBITS, code, text_bytes, SHF_ALLOC | SHF_EXEC, 0, 0, 4, 0),
         SECTION(SHT_STRTAB, strings, strings, SHF_ALLOC, 0, 0, 1, 0),
         SECTION(SHT_DYNSYM, symbols, (count + 1) * sizeof(Symbol), SHF_ALLOC, SH_STRINGS, 1, 8, sizeof(Symbol)),
         SECTION(SHT_HASH, hash, (4 + count) * sizeof(uint32_t), SHF_ALLOC, SH_SYMBOLS, 0, 4, 4),
@@ -146,6 +250,25 @@ int guest_vdso_build(void *page, size_t page_size, GuestMachine machine, uint32_
     sections[SH_NAMES].addr = 0;
     memcpy(elf->sections, sections, sizeof(sections));
     return 0;
+}
+
+void guest_vdso_set_clock(void *page, uint64_t freq_hz, uint64_t base_cnt,
+                          uint64_t mono_ns, uint64_t rt_ns) {
+    if (!page || !freq_hz) return;
+    VdsoClockData *vvar = (VdsoClockData *)((unsigned char *)page + VDSO_VVAR_OFFSET);
+    uint64_t mult = ((UINT64_C(1000000000) << VDSO_CLOCK_SHIFT) + freq_hz / 2) / freq_hz;
+    uint32_t s = vvar->seq;
+    __atomic_store_n(&vvar->seq, s + 1, __ATOMIC_RELAXED);
+    atomic_thread_fence(memory_order_release);
+    vvar->mult = mult;
+    vvar->shift = VDSO_CLOCK_SHIFT;
+    vvar->mono_base_cnt = base_cnt;
+    vvar->mono_base_ns = mono_ns;
+    vvar->rt_offset_ns = (int64_t)rt_ns - (int64_t)mono_ns;
+    vvar->freq_hz = freq_hz;
+    vvar->enabled = 1;
+    atomic_thread_fence(memory_order_release);
+    __atomic_store_n(&vvar->seq, s + 2, __ATOMIC_RELEASE);
 }
 
 int guest_vdso_trap(GuestAddress base, GuestMachine machine, uintptr_t pc) {

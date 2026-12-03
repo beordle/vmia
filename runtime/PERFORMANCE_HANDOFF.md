@@ -51,6 +51,28 @@ TLB 探测仍是这次采样中最大的已归类项。主线程还有 178 个�
 | 标量浮点 | 先确认热块的具体客机指令与操作数分布，再试宿主原生执行的等价子集，例如 32 位整数精确转双精度。 | 对照 NZCV、FPSR 和结果位。覆盖符号零、NaN、次正规数和舍入配置，特殊输入保留现有辅助函数。分别测辅助函数样本数和 Bun 吞吐量。 |
 | AOT 扫描与包 | 对同一 ELF 和解释器生成 AOT 包，交错跑 DBT、AOT 和包模式。将包命中、扫描计数和实际进入 AOT 区域的次数另行收集。 | 单独比较 AOT 与包以测量扫描收益。比较 DBT 与 AOT 前，先增加配置一致的对照，确保两边开启相同的 DBT 快路径。 |
 
+## 路线 B：同架构 AArch64 原生影子翻译引擎（无 Unicorn）
+
+在确认 Unicorn/TCG 路径受制于 1 KiB 软件 TLB、块边界寄存器回写与 `softfloat` helper 后，新增了不依赖 Unicorn 的同架构 AArch64→AArch64 变长影子页引擎，并已将 OS 无关的指令翻译与汇编分发层抽离到公共目录：
+
+- `runtime/arch/aarch64/`：`shadow_abi.h`、`shadow_emit.h`、`shadow_emit.c`、`shadow_entry.S`（与宿主 OS 无关，支持 macOS 16 KiB 与 Windows/Linux 4 KiB 页粒度，支持可选低 4 GiB 访存重定向、虚拟化 `x18/x26/x27/x28`、1 指令 `TPIDR_EL0` TLS、直接函数调用 syscall 跳板、Bank 内联无锁间接分发、跨页直接分支就地回填与冷路径低地址访存桩）。
+- `runtime/macos/fixed_native.c`：Darwin 宿主适配（4 GiB+128 KiB `PROT_NONE` 保留窗、`MAP_JIT` 出版、RWX 写监控、真正并发的 `pthread` 线程与零拷贝 `mmap` ELF 装载）。未链接 `ELFRUN_UNICORN` 时自动启用；同时链接 Unicorn 时可用 `ELFRUN_FIXED_NATIVE=1` 切换。
+- `runtime/windows/aarch64_worker.c` + `runtime/windows/build_aarch64.py`：复用同一套 `runtime/arch/aarch64/` 与 `runtime/core/` 的 Windows ARM64 worker（本机 Zig 0.15.2 已交叉编译通过生成 215 KiB `PE32+ Aarch64` `elfrun-arm64.exe`；注：本机 CrossOver 仅包含 `i386-windows`/`x86_64-windows` 加载器，不支持运行 `Aarch64` PE，需在原生 Windows ARM64 或 Windows 11 ARM64 虚拟机中实机运行）。
+
+### 严格交错 A/B 实测（Unicorn 基线 vs 路线 B，同机交错）
+
+| 指标 | Unicorn 基线（交错） | 路线 B（交错） | 路线 B（轻载单测） | 交错提升 |
+| --- | ---: | ---: | ---: | ---: |
+| Bun 整条命令墙钟（各 18 轮） | 3,744.65 ms | **736.44 ms** | 221.37 ms | **5.08×** |
+| Bun 首条 JS 输出（各 18 轮） | 1,493.42 ms | **220.17 ms** | 104.90 ms | **6.78×** |
+| Bun DFG 预热（各 18 轮） | 732.39 ms | **112.31 ms** | 32.81 ms | **6.52×** |
+| Bun 混合对象形状校验（各 18 轮） | 629.39 ms | **63.86 ms** | 22.53 ms | **9.86×** |
+| Bun 预热后热循环（各 18 轮） | 147.85 ns/轮 | **18.01 ns/轮** | **15.85 ns/轮** | **8.21×** |
+| Claude Code 首个字节（各 5 轮） | 4.159 s | **0.974 s** | 0.611 s | **4.27×** |
+| Claude Code 提示符就绪（各 5 轮） | 8.137 s | **1.343 s** | 1.003 s | **6.06×** |
+| Claude Code 首次输入回显（各 5 轮） | 11.783 s | **1.628 s** | 1.248 s | **7.24×** |
+| Claude Code Worker CPU（各 5 轮） | 10.35 s | **1.44 s** | 1.35 s | **7.19×** |
+
 ## 重跑命令
 
 ```sh

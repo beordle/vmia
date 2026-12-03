@@ -1,9 +1,10 @@
 #include "rootfs.h"
+#include "../core/errno_map.h"
 
 #include <stdlib.h>
 #include <string.h>
 
-enum { PATH_LIMIT = 4096, LINUX_O_CLOEXEC = 02000000, LINUX_O_DIRECTORY = 00040000 };
+enum { PATH_LIMIT = 4096 };
 
 typedef struct {
     uint64_t path, offset, length;
@@ -134,23 +135,23 @@ static void close_root_file(GuestFdResource resource) {
 }
 
 int windows_rootfs_open(GuestFdTable *table, const char *name, uint64_t flags) {
-    if (flags & (3 | 00000100 | 00001000 | 00002000)) return -30;
+    if (flags & (KOPEN_ACCMODE | KOPEN_CREAT | KOPEN_TRUNC | KOPEN_APPEND)) return -LINUX_EROFS;
     char path[PATH_LIMIT];
     WindowsRootFile file;
     size_t first_child = 0;
     int error = normalize(name, path);
     if (!error) error = lookup(path, &file, &first_child);
     if (error) return error;
-    if (flags & LINUX_O_DIRECTORY && !file.directory) return -20;
+    if ((flags & KOPEN_DIRECTORY) && !file.directory) return -LINUX_ENOTDIR;
     size_t prefix_length = file.directory ? strlen(path) : 0;
     RootOpenFile *object = malloc(sizeof(*object) + prefix_length + 1);
-    if (!object) return -12;
+    if (!object) return -LINUX_ENOMEM;
     *object = (RootOpenFile){.file = file, .prefix_length = prefix_length,
                             .first_child = first_child};
     if (file.directory) memcpy(object->prefix, path, prefix_length + 1);
     return guest_fd_add(table, (GuestFdResource){
                             .metadata = object, .kind = GUEST_FILE_ROOTFS, .close = close_root_file},
-                        flags & LINUX_O_CLOEXEC ? GUEST_FD_CLOEXEC : 0);
+                        (flags & KOPEN_CLOEXEC) ? GUEST_FD_CLOEXEC : 0);
 }
 
 WindowsRootFile windows_rootfs_file(GuestFdResource resource) {
@@ -159,12 +160,21 @@ WindowsRootFile windows_rootfs_file(GuestFdResource resource) {
 
 int64_t windows_rootfs_read(GuestFdResource resource, void *output, size_t size) {
     RootOpenFile *object = resource.metadata;
-    if (object->file.directory) return -21;
+    if (object->file.directory) return -LINUX_EISDIR;
     size_t available = object->position < object->file.size ? object->file.size - object->position : 0;
     if (size > available) size = available;
     if (size) memcpy(output, object->file.bytes + object->position, size);
     object->position += size;
-    return size;
+    return (int64_t)size;
+}
+
+int64_t windows_rootfs_pread(GuestFdResource resource, void *output, size_t size, uint64_t offset) {
+    RootOpenFile *object = resource.metadata;
+    if (object->file.directory) return -LINUX_EISDIR;
+    size_t available = offset < object->file.size ? (size_t)(object->file.size - offset) : 0;
+    if (size > available) size = available;
+    if (size) memcpy(output, object->file.bytes + offset, size);
+    return (int64_t)size;
 }
 
 int64_t windows_rootfs_seek(GuestFdResource resource, int64_t offset, unsigned whence) {

@@ -162,7 +162,7 @@ static int received_query(const Rootfs *fs, const RootfsMessage *message, size_t
     size_t used = 1;
     for (size_t i = 0; i < 2; ++i) {
         if (packet->mount[i] == -1) continue;
-        if (query >= ROOTFS_SOCKET_BIND || (i && query != ROOTFS_RENAME) ||
+        if (query >= ROOTFS_SOCKET_BIND || (i && query != ROOTFS_RENAME && query != ROOTFS_LINK) ||
             used == count || (packet->mount[i] < 0 || packet->mount[i] >= ROOTFS_MOUNT_COUNT ||
             fs->mounts[packet->mount[i]].fd < 0)) return EINVAL;
         starts[i] = (RootfsHandle){fds[used++], packet->mount[i]};

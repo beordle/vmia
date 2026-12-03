@@ -1,4 +1,6 @@
 #include "memory.h"
+#include "../core/mm.h"
+#include "../core/errno_map.h"
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -27,6 +29,50 @@ static DWORD host_protection(uint64_t protection) {
 
 static int protect_memory(GuestMemory *memory, uint64_t start, uint64_t size, uint64_t protection, int replace);
 
+static int replace_within_allocation(GuestMemory *memory, uint64_t start, size_t size, uint64_t protection) {
+    uint64_t end = start + size;
+    size_t count = memory->region_count;
+    if (count >= SIZE_MAX / sizeof(GuestRegion) - 3) return -LINUX_ENOMEM;
+    GuestRegion *updated = malloc((count + 3) * sizeof(*updated));
+    if (!updated) return -LINUX_ENOMEM;
+    size_t used = 0;
+    for (size_t i = 0; i < count; ++i) {
+        GuestRegion r = memory->regions[i];
+        uint64_t low = r.start.value, high = low + r.size;
+        if (low >= end || high <= start) {
+            updated[used++] = r;
+            continue;
+        }
+        if (!(r.permissions & GUEST_ANONYMOUS) || (r.permissions & GUEST_EXEC)) {
+            free(updated);
+            return -LINUX_EACCES;
+        }
+        if (low < start) updated[used++] = (GuestRegion){{low}, start - low, r.permissions};
+        if (high > end) updated[used++] = (GuestRegion){{end}, high - end, r.permissions};
+    }
+    void *address = (void *)(uintptr_t)start;
+    if (protection) {
+        if (VirtualAlloc(address, size, MEM_COMMIT, PAGE_READWRITE) != address) {
+            free(updated);
+            return -LINUX_ENOMEM;
+        }
+        memset(address, 0, size);
+        DWORD previous;
+        if (protection != 3 && !VirtualProtect(address, size, host_protection(protection), &previous)) {
+            free(updated);
+            return -LINUX_ENOMEM;
+        }
+    } else {
+        // PROT_NONE: decommit the hole so reads/writes fault cleanly while keeping reservation.
+        VirtualFree(address, size, MEM_DECOMMIT);
+    }
+    updated[used++] = (GuestRegion){{start}, size, guest_permissions(protection) | GUEST_ANONYMOUS};
+    free(memory->regions);
+    memory->regions = updated;
+    memory->region_count = used;
+    return 0;
+}
+
 int64_t windows_mmap(GuestMemory *memory, WindowsAllocation **allocations, const uint64_t args[6]) {
     if (args[2] & ~UINT64_C(7)) return -13;
     uint64_t flags = args[3] & ~UINT64_C(0x24000);
@@ -40,7 +86,7 @@ int64_t windows_mmap(GuestMemory *memory, WindowsAllocation **allocations, const
         for (WindowsAllocation *entry = *allocations; entry; entry = entry->next) {
             uint64_t offset = args[0] - entry->base;
             if (offset >= entry->size || size > entry->size - offset) continue;
-            int result = protect_memory(memory, args[0], size, args[2], 1);
+            int result = replace_within_allocation(memory, args[0], size, args[2]);
             return result ? result : (int64_t)args[0];
         }
         return -12;
@@ -171,8 +217,13 @@ int windows_madvise(const GuestMemory *memory, uint64_t start, uint64_t size, ui
     for (size_t index = 0; index < memory->region_count; ++index) {
         GuestRegion region = memory->regions[index];
         uint64_t low = region.start.value, high = low + region.size;
+#ifdef ELF_RUNTIME_X86_SHADOW
+        if (low < end && high > start && (region.permissions & access) &&
+            !(region.permissions & GUEST_WRITE)) return -13;
+#else
         if (low < end && high > start && (region.permissions & access) &&
             ((region.permissions & (GUEST_WRITE | GUEST_EXEC)) != GUEST_WRITE)) return -13;
+#endif
     }
     for (size_t index = 0; index < memory->region_count; ++index) {
         GuestRegion region = memory->regions[index];
@@ -180,8 +231,21 @@ int windows_madvise(const GuestMemory *memory, uint64_t start, uint64_t size, ui
         if (low >= end || high <= start) continue;
         uint64_t from = low > start ? low : start, to = high < end ? high : end;
         void *address = (void *)(uintptr_t)from;
-        if (region.permissions & GUEST_WRITE) memset(address, 0, to - from);
-        else if (!VirtualFree(address, to - from, MEM_DECOMMIT)) return -12;
+        size_t span = (size_t)(to - from);
+        if (region.permissions & GUEST_WRITE) {
+#ifdef ELF_RUNTIME_X86_SHADOW
+            if (span >= (1u << 20)) {
+                DWORD prot = (region.permissions & GUEST_EXEC) ? PAGE_EXECUTE_READWRITE : PAGE_READWRITE;
+                if (!VirtualFree(address, span, MEM_DECOMMIT) ||
+                    VirtualAlloc(address, span, MEM_COMMIT, prot) != address)
+                    return -12;
+            } else {
+                memset(address, 0, span);
+            }
+#else
+            memset(address, 0, span);
+#endif
+        } else if (!VirtualFree(address, span, MEM_DECOMMIT)) return -12;
     }
     return 0;
 }
@@ -230,6 +294,92 @@ int windows_munmap(GuestMemory *memory, WindowsAllocation **allocations, uint64_
     memory->regions = updated;
     memory->region_count = used;
     return 0;
+}
+
+int64_t windows_mremap(GuestMemory *memory, WindowsAllocation **allocations, const uint64_t args[6]) {
+    uint64_t old_addr = args[0], old_size = args[1], new_size = args[2], flags = args[3], new_addr = args[4];
+    uint64_t a_old = 0, a_new = 0;
+    unsigned perms = 0;
+    int err = mm_validate_mremap(memory, old_addr, old_size, new_size, flags, new_addr, &a_old, &a_new, &perms);
+    if (err) return err;
+
+    unsigned prot = mm_linux_prot_from_perms(perms);
+    int fixed = (flags & LINUX_MREMAP_FIXED) != 0;
+
+    if (!fixed && a_new == a_old) return (int64_t)old_addr;
+
+    if (!fixed && a_new < a_old) {
+        int uerr = windows_munmap(memory, allocations, old_addr + a_new, a_old - a_new);
+        return uerr ? uerr : (int64_t)old_addr;
+    }
+
+    if (!fixed && a_new > a_old) {
+        uint64_t tail = old_addr + a_old;
+        uint64_t grow = a_new - a_old;
+        for (WindowsAllocation *entry = *allocations; entry; entry = entry->next) {
+            if (tail >= entry->base && tail - entry->base < entry->size &&
+                grow <= entry->size - (tail - entry->base) &&
+                mm_range_free(memory, tail, grow)) {
+                int rerr = replace_within_allocation(memory, tail, (size_t)grow, prot);
+                if (!rerr) return (int64_t)old_addr;
+                break;
+            }
+        }
+        if (!(flags & LINUX_MREMAP_MAYMOVE)) return -LINUX_ENOMEM;
+    }
+
+    uint64_t copy_len = a_old < a_new ? a_old : a_new;
+    int64_t dest = 0;
+    if (fixed) {
+        // Support MREMAP_FIXED into an existing allocation or a fresh VirtualAlloc at exact new_addr.
+        int in_alloc = 0;
+        for (WindowsAllocation *entry = *allocations; entry; entry = entry->next) {
+            if (new_addr >= entry->base && new_addr - entry->base < entry->size &&
+                a_new <= entry->size - (new_addr - entry->base)) {
+                in_alloc = 1;
+                break;
+            }
+        }
+        if (in_alloc) {
+            err = replace_within_allocation(memory, new_addr, (size_t)a_new, 3);
+            if (err) return err;
+            dest = (int64_t)new_addr;
+        } else {
+            if (!mm_range_free(memory, new_addr, a_new)) return -LINUX_ENOMEM;
+            WindowsAllocation *allocation = malloc(sizeof(*allocation));
+            if (!allocation) return -LINUX_ENOMEM;
+            GuestRegion *regions = realloc(memory->regions, (memory->region_count + 1) * sizeof(*regions));
+            if (!regions) { free(allocation); return -LINUX_ENOMEM; }
+            memory->regions = regions;
+            void *base = VirtualAlloc((void *)(uintptr_t)new_addr, (size_t)a_new,
+                                      MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            if (base != (void *)(uintptr_t)new_addr) {
+                if (base) VirtualFree(base, 0, MEM_RELEASE);
+                free(allocation);
+                return -LINUX_ENOMEM;
+            }
+            *allocation = (WindowsAllocation){(uintptr_t)base, (size_t)a_new, *allocations};
+            *allocations = allocation;
+            memory->regions[memory->region_count++] = (GuestRegion){{(uintptr_t)base}, a_new,
+                guest_permissions(3) | GUEST_ANONYMOUS};
+            dest = (int64_t)(uintptr_t)base;
+        }
+    } else {
+        uint64_t req[6] = {0, a_new, 3, 0x22, 0, 0};
+        dest = windows_mmap(memory, allocations, req);
+        if (dest < 0) return dest;
+    }
+
+    mm_copy_readable(memory, (void *)(uintptr_t)dest, old_addr, copy_len);
+    if (prot != 3) {
+        err = windows_mprotect(memory, (uint64_t)dest, a_new, prot);
+        if (err) {
+            windows_munmap(memory, allocations, (uint64_t)dest, a_new);
+            return err;
+        }
+    }
+    windows_munmap(memory, allocations, old_addr, a_old);
+    return dest;
 }
 
 void windows_release_allocations(WindowsAllocation *allocations) {

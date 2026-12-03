@@ -254,6 +254,14 @@ int instance_serve(const char *worker, const char *rootfs, const char *home, con
     InstanceJobs jobs = {.events = -1};
     int local_ready = !local_namespace_init(&local);
     int error = local_ready ? 0 : errno;
+    if (!error) {
+        const char *wl_sock = getenv("ELFRUN_WAYLAND_SOCK");
+        if (wl_sock && *wl_sock) {
+            (void)local_namespace_expose(&local, "/tmp/wayland-0", wl_sock);
+            (void)local_namespace_expose(&local, "/run/user/0/wayland-0", wl_sock);
+            (void)local_namespace_expose(&local, "/run/user/1000/wayland-0", wl_sock);
+        }
+    }
     if (!error) error = instance_jobs_init(&jobs);
     if (!error && socketpair(AF_UNIX, SOCK_DGRAM, 0, broker)) error = errno;
     struct sigaction stop_signal = {.sa_handler = interrupt}, child_signal = {.sa_handler = SIG_DFL};

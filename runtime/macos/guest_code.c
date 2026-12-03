@@ -1,5 +1,6 @@
 #include "guest_code.h"
 #include "code_dispatch.h"
+#include "fixed_native.h"
 #include "jit_dispatch.h"
 #include "jit_publish.h"
 #include "syscall_entry.h"
@@ -205,6 +206,7 @@ void guest_code_host_leave(void) {
 }
 
 void guest_code_host_block(void) {
+    if (fixed_native_active()) { fixed_native_host_block(); return; }
     if (blocked_scopes) abort();
     blocked_scopes = host_scopes;
     host_writers -= host_scopes;
@@ -212,6 +214,7 @@ void guest_code_host_block(void) {
 }
 
 void guest_code_host_unblock(void) {
+    if (fixed_native_active()) { fixed_native_host_unblock(); return; }
     host_scopes = blocked_scopes;
     host_writers += blocked_scopes;
     blocked_scopes = 0;

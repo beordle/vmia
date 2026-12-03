@@ -2,6 +2,7 @@
 #ifdef ELF_RUNTIME_FIXED_ARM64
 #include "fixed_elf.h"
 #endif
+#include "fixed_native.h"
 #include "guest_code.h"
 #include "guest_futex.h"
 #include "guest_jit.h"
@@ -26,6 +27,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/ucontext.h>
+#include <time.h>
 #include <unistd.h>
 
 enum {
@@ -138,6 +140,10 @@ static int report(const char *what) {
     return 125;
 }
 
+static void free_elf(unsigned char *bytes, size_t size) {
+    if (bytes) munmap(bytes, size);
+}
+
 static unsigned char *read_elf(int fd, size_t *size, int executable) {
     struct stat info;
     if (fstat(fd, &info)) return NULL;
@@ -150,22 +156,8 @@ static unsigned char *read_elf(int fd, size_t *size, int executable) {
         return NULL;
     }
     *size = (size_t)info.st_size;
-    unsigned char *bytes = malloc(*size);
-    if (!bytes) return NULL;
-    size_t copied = 0;
-    while (copied < *size) {
-        size_t requested = *size - copied;
-        if (requested > 1 << 20) requested = 1 << 20;
-        ssize_t count = pread(fd, bytes + copied, requested, (off_t)copied);
-        if (count < 0 && errno == EINTR) continue;
-        if (count <= 0) {
-            int error = count < 0 ? errno : ENOEXEC;
-            free(bytes);
-            errno = error;
-            return NULL;
-        }
-        copied += (size_t)count;
-    }
+    unsigned char *bytes = mmap(NULL, *size, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (bytes == MAP_FAILED) return NULL;
     return bytes;
 }
 
@@ -422,7 +414,7 @@ static int64_t map_library(int fd, const struct stat *file, const uint64_t args[
         result = (uintptr_t)base;
         break;
     }
-    free(bytes);
+    free_elf(bytes, size);
     return result;
 }
 
@@ -613,9 +605,7 @@ static void dispatch_syscall(void) {
     }
     if (execution.exec_pending) {
         execution.exec_pending = 0;
-#ifdef ELF_RUNTIME_FIXED_ARM64
         if (execution.memory.fixed_backing) siglongjmp(guest.completed, 2);
-#endif
         guest.phase = GUEST;
         enter_guest((uintptr_t)execution.pending_sp.value, (uintptr_t)execution.pending_entry.value);
     }
@@ -1047,17 +1037,29 @@ static int install_signals(void) {
     return 0;
 }
 
+static int use_fixed_native(void) {
+#ifdef ELF_RUNTIME_FIXED_ARM64
+    return getenv(WORKER_FIXED_NATIVE_ENV) != NULL;
+#else
+    return 1;
+#endif
+}
+
 static int run_guest(GuestAddress sp, GuestAddress entry) {
     int outcome = sigsetjmp(guest.completed, 1);
     if (!outcome) {
         guest.phase = GUEST;
         enter_guest((uintptr_t)sp.value, (uintptr_t)entry.value);
     }
+    if (outcome == 2) {
+        if (use_fixed_native())
+            return fixed_native_run(&execution.memory, execution.pending_sp, execution.pending_entry,
+                                    &process_lock, execution.diagnostic_fd, execution.trace);
 #ifdef ELF_RUNTIME_FIXED_ARM64
-    if (outcome == 2)
         return fixed_elf_run(&execution.memory, execution.pending_sp, execution.pending_entry,
                              &process_lock, execution.diagnostic_fd, execution.trace);
 #endif
+    }
     pthread_mutex_lock(&process_lock);
     while (live_threads > 1) pthread_cond_wait(&thread_exited, &process_lock);
     pthread_mutex_unlock(&process_lock);
@@ -1160,6 +1162,7 @@ typedef struct {
     InputImage interpreter;
     ElfRebasePlan rebase;
     int rebased;
+    int use_shadow;
 #ifdef ELF_RUNTIME_ALPINE
     const X18Profile *rewrite;
 #endif
@@ -1176,16 +1179,12 @@ static const char *read_image(int fd, InputImage *image, int *failure) {
         *failure = error;
         return error == EACCES ? "ELF descriptor is not executable" : "cannot read ELF descriptor";
     }
-#ifdef ELF_RUNTIME_FIXED_ARM64
     return elf_plan_executable(image->data, image->size, GUEST_AARCH64, &image->plan);
-#else
-    return elf_plan(image->data, image->size, GUEST_AARCH64, &image->plan);
-#endif
 }
 
 static void destroy_input(InputProgram *input) {
-    free(input->program.data);
-    free(input->interpreter.data);
+    free_elf(input->program.data, input->program.size);
+    free_elf(input->interpreter.data, input->interpreter.size);
     elf_plan_destroy(&input->program.plan);
     elf_plan_destroy(&input->interpreter.plan);
     elf_rebase_destroy(&input->rebase);
@@ -1194,7 +1193,6 @@ static void destroy_input(InputProgram *input) {
 static const char *prepare_program(int fd, InputProgram *input, int *failure) {
     *failure = ENOEXEC;
     const char *error = read_image(fd, &input->program, failure);
-#ifdef ELF_RUNTIME_FIXED_ARM64
     if (!error && input->program.plan.fixed && getenv(WORKER_NATIVE_REBASE_ENV) &&
         !getenv(WORKER_AOT_EXPORT_ENV) && !getenv("ELFRUN_FIXED_AOT")) {
         const char *reason = elf_rebase_plan(input->program.data, input->program.size, &input->program.plan,
@@ -1203,10 +1201,8 @@ static const char *prepare_program(int fd, InputProgram *input, int *failure) {
         if (reason && execution.trace)
             dprintf(execution.diagnostic_fd, "elfrun native rebase deferred: %s\n", reason);
     }
-#endif
     if (error || !input->program.plan.interpreter) return error;
     if (execution.rootfs < 0) { *failure = ENOENT; return "dynamic ELF requires --rootfs"; }
-#ifdef ELF_RUNTIME_FIXED_ARM64
     if (input->program.plan.fixed) {
         int interpreter = rootfs_request_open(execution.rootfs, input->program.plan.interpreter);
         if (interpreter < 0) { *failure = errno; return "cannot open PT_INTERP in rootfs"; }
@@ -1216,7 +1212,6 @@ static const char *prepare_program(int fd, InputProgram *input, int *failure) {
             return "translated ELF requires an ET_DYN interpreter without PT_INTERP";
         return NULL;
     }
-#endif
 #ifdef ELF_RUNTIME_ALPINE
     if (matches_profile(input->program.data, input->program.size, busybox_profile.digest))
         input->rewrite = &busybox_profile;
@@ -1251,18 +1246,30 @@ static const char *prepare_program(int fd, InputProgram *input, int *failure) {
         if (matches_profile(input->program.data, input->program.size, musl_fixtures[index].digest))
             input->rewrite = &musl_fixtures[index];
 #endif
-    if (!input->rewrite) return "dynamic program does not match an enabled Alpine profile";
+    if (input->rewrite && !fixed_native_active()) {
+        int interpreter = rootfs_request_open(execution.rootfs, input->program.plan.interpreter);
+        if (interpreter < 0) { *failure = errno; return "cannot open PT_INTERP in rootfs"; }
+        error = read_image(interpreter, &input->interpreter, failure);
+        if (error) return error;
+        if (!input->interpreter.plan.interpreter &&
+            matches_profile(input->interpreter.data, input->interpreter.size, musl_profile.digest))
+            return NULL;
+        // Interpreter did not match offline profile: fall through to zero-profile Route B shadow!
+        free_elf(input->interpreter.data, input->interpreter.size);
+        elf_plan_destroy(&input->interpreter.plan);
+        input->interpreter = (InputImage){0};
+        input->rewrite = NULL;
+    }
+#endif
+    // Zero-profile Route B dynamic shadow path: runs ANY dynamic ARM64 ELF + PT_INTERP without offline Python profiles!
     int interpreter = rootfs_request_open(execution.rootfs, input->program.plan.interpreter);
     if (interpreter < 0) { *failure = errno; return "cannot open PT_INTERP in rootfs"; }
     error = read_image(interpreter, &input->interpreter, failure);
     if (error) return error;
-    if (input->interpreter.plan.interpreter ||
-        !matches_profile(input->interpreter.data, input->interpreter.size, musl_profile.digest))
-        return "interpreter does not match the Alpine musl profile";
+    if (input->interpreter.plan.fixed || input->interpreter.plan.interpreter)
+        return "dynamic ELF requires an ET_DYN interpreter without PT_INTERP";
+    input->use_shadow = 1;
     return NULL;
-#else
-    return "rebuild with the Alpine rootfs to enable its native code profile";
-#endif
 }
 
 static const char *install_program(InputProgram *input, const char *execfn, size_t argc, char **argv,
@@ -1336,6 +1343,17 @@ static const char *install_program(InputProgram *input, const char *execfn, size
     unsigned char *vdso = execution.arena + execution.arena_size - page;
     pthread_jit_write_protect_np(0);
     int invalid_vdso = guest_vdso_build(vdso, page, GUEST_AARCH64, SYSCALL_TRAP);
+    if (!invalid_vdso) {
+        uint64_t freq = 0, cnt = 0;
+        __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+        struct timespec mono_ts = {0}, rt_ts = {0};
+        clock_gettime(CLOCK_UPTIME_RAW, &mono_ts);
+        __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(cnt));
+        clock_gettime(CLOCK_REALTIME, &rt_ts);
+        uint64_t mono_ns = (uint64_t)mono_ts.tv_sec * UINT64_C(1000000000) + (uint64_t)mono_ts.tv_nsec;
+        uint64_t rt_ns = (uint64_t)rt_ts.tv_sec * UINT64_C(1000000000) + (uint64_t)rt_ts.tv_nsec;
+        guest_vdso_set_clock(vdso, freq, cnt, mono_ns, rt_ns);
+    }
     sys_icache_invalidate(vdso, page);
     pthread_jit_write_protect_np(1);
     if (invalid_vdso) return "cannot build the Linux vDSO";
@@ -1405,15 +1423,38 @@ static int replace_program(int fd, const char *path, size_t argc, char **argv, s
         return -darwin_linux_errno(failure);
     }
 
+    if (fixed_native_active()) {
+        fixed_native_reset(&execution.memory);
+        darwin_guest_on_exec();
+        GuestAddress new_sp = {0}, new_entry = {0};
+        error = fixed_native_install(&execution.memory, &input.program.plan, input.program.data,
+                                     &input.interpreter.plan, input.interpreter.data, path, argc, argv, envc, envp,
+                                     &new_sp, &new_entry);
+        destroy_input(&input);
+        if (error) _exit(report(error));
+        fixed_native_set_pending_exec(new_sp, new_entry);
+        return 0;
+    }
+
     remove_program();
     darwin_guest_on_exec();
+    if (input.use_shadow || (input.program.plan.fixed && !input.rebased)) {
+        if (input.use_shadow || use_fixed_native()) {
+            error = fixed_native_install(&execution.memory, &input.program.plan, input.program.data,
+                                         &input.interpreter.plan, input.interpreter.data, path, argc, argv, envc, envp,
+                                         &execution.pending_sp, &execution.pending_entry);
+            destroy_input(&input);
+            if (error) _exit(report(error));
+            _exit(fixed_native_run(&execution.memory, execution.pending_sp, execution.pending_entry,
+                                   &process_lock, execution.diagnostic_fd, execution.trace));
+        }
 #ifdef ELF_RUNTIME_FIXED_ARM64
-    if (input.program.plan.fixed && !input.rebased)
-        error = fixed_elf_install(&execution.memory, &input.program.plan, input.program.data,
-                                  &input.interpreter.plan, input.interpreter.data, path, argc, argv, envc, envp,
-                                  &execution.pending_sp, &execution.pending_entry);
-    else
+        else
+            error = fixed_elf_install(&execution.memory, &input.program.plan, input.program.data,
+                                      &input.interpreter.plan, input.interpreter.data, path, argc, argv, envc, envp,
+                                      &execution.pending_sp, &execution.pending_entry);
 #endif
+    } else
         error = install_program(&input, path, argc, argv, envc, envp,
                                 &execution.pending_sp, &execution.pending_entry);
     destroy_input(&input);
@@ -1440,7 +1481,8 @@ int main(int argc, char **argv) {
     if (lock_error) return report("cannot initialize fair guest process lock");
     execution.memory.page_size = (size_t)getpagesize();
     execution.rootfs = fcntl(ROOTFS_FD, F_GETFD) < 0 ? -1 : ROOTFS_FD;
-    execution.trace = getenv("ELFRUN_TRACE") != NULL;
+    const char *trace_env = getenv("ELFRUN_TRACE");
+    execution.trace = trace_env != NULL && !strcmp(trace_env, "1");
     execution.syscall_stats = getenv("ELFRUN_SYSCALL_STATS") != NULL;
     execution.diagnostic_fd = STDERR_FILENO;
     if (execution.trace || execution.syscall_stats) {
@@ -1469,18 +1511,35 @@ int main(int argc, char **argv) {
     int failure;
     const char *error = prepare_program(ELF_FD, &input, &failure);
     GuestAddress sp, entry;
-    char *environment[] = {"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root", "PWD=/"};
+    const char *host_term = getenv("TERM");
+    char term_env[128] = "TERM=xterm-256color";
+    if (host_term && *host_term && strlen(host_term) < sizeof(term_env) - 6)
+        snprintf(term_env, sizeof(term_env), "TERM=%s", host_term);
+    char *environment[] = {
+        "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        "HOME=/root",
+        "PWD=/",
+        term_env,
+    };
     size_t envc = execution.rootfs < 0 ? 0 : sizeof(environment) / sizeof(environment[0]);
+    if (!error && (input.use_shadow || (input.program.plan.fixed && !input.rebased))) {
+        if (input.use_shadow || use_fixed_native()) {
+            error = fixed_native_install(&execution.memory, &input.program.plan, input.program.data,
+                                         &input.interpreter.plan, input.interpreter.data, argv[1], (size_t)argc - 1,
+                                         argv + 1, envc, environment, &sp, &entry);
+            destroy_input(&input);
+            if (error) return report(error);
+            return fixed_native_run(&execution.memory, sp, entry, &process_lock, execution.diagnostic_fd, execution.trace);
+        }
 #ifdef ELF_RUNTIME_FIXED_ARM64
-    if (!error && input.program.plan.fixed && !input.rebased) {
         error = fixed_elf_install(&execution.memory, &input.program.plan, input.program.data,
                                  &input.interpreter.plan, input.interpreter.data, argv[1], (size_t)argc - 1,
                                  argv + 1, envc, environment, &sp, &entry);
         destroy_input(&input);
         if (error) return report(error);
         return fixed_elf_run(&execution.memory, sp, entry, &process_lock, execution.diagnostic_fd, execution.trace);
-    }
 #endif
+    }
     if (!error && getenv(WORKER_AOT_EXPORT_ENV)) error = "AOT pack requires a fixed ARM64 ELF and a Unicorn-enabled worker";
     if (!error)
         error = install_program(&input, argv[1], (size_t)argc - 1, argv + 1, envc, environment, &sp, &entry);

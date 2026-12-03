@@ -13,6 +13,7 @@ struct LocalNamespace {
 
 int local_namespace_init(LocalNamespace *local);
 void local_namespace_destroy(LocalNamespace *local);
+int local_namespace_expose(LocalNamespace *local, const char *guest_path, const char *host_path);
 int local_namespace_query(LocalNamespace *local, const Rootfs *root, enum RootfsQuery query,
                           const char *path, int socket, RootfsReply *response);
 int local_namespace_stat(LocalNamespace *local, const Rootfs *root, const char *path, struct stat *status);

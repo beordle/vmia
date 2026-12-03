@@ -16,12 +16,14 @@ unsigned worker_options(void) {
     const char *rebase = getenv(WORKER_NATIVE_REBASE_ENV);
     const char *watch = getenv("ELFRUN_CODE_WRITE_WATCH");
     const char *traces = getenv(WORKER_HOT_TRACES_ENV);
+    const char *fixed_native = getenv(WORKER_FIXED_NATIVE_ENV);
     return (getenv("ELFRUN_TRACE") ? WORKER_TRACE : 0) |
            (getenv("ELFRUN_SYSCALL_STATS") ? WORKER_SYSCALL_STATS : 0) |
            ((aot && !strcmp(aot, "1")) || (pack && *pack) ? WORKER_FIXED_AOT : 0) |
            (rebase && !strcmp(rebase, "1") ? WORKER_NATIVE_REBASE : 0) |
            (watch && !strcmp(watch, "0") ? WORKER_NO_WRITE_WATCH : 0) |
-           (traces && !strcmp(traces, "1") ? WORKER_HOT_TRACES : 0);
+           (traces && !strcmp(traces, "1") ? WORKER_HOT_TRACES : 0) |
+           (fixed_native && !strcmp(fixed_native, "1") ? WORKER_FIXED_NATIVE : 0);
 }
 
 int worker_open_aot_pack(void) {
@@ -65,15 +67,23 @@ int worker_spawn(pid_t *pid, const char *worker, char *const argv[], int elf, in
             error = posix_spawn_file_actions_adddup2(&actions, copy, target);
         }
     }
-    char *environment[10], mount_environment[32];
+    char *environment[14], mount_environment[32], trace_environment[128];
     size_t envc = 0;
-    if (options & WORKER_TRACE) environment[envc++] = "ELFRUN_TRACE=1";
+    const char *fakeroot = getenv("ELFRUN_FAKEROOT");
+    if (fakeroot && fakeroot[0] == '1' && fakeroot[1] == '\0')
+        environment[envc++] = "ELFRUN_FAKEROOT=1";
+    if (options & WORKER_TRACE) {
+        const char *tv = getenv("ELFRUN_TRACE");
+        snprintf(trace_environment, sizeof(trace_environment), "ELFRUN_TRACE=%s", (tv && *tv) ? tv : "1");
+        environment[envc++] = trace_environment;
+    }
     if (options & WORKER_SYSCALL_STATS) environment[envc++] = "ELFRUN_SYSCALL_STATS=1";
     if (options & WORKER_FIXED_AOT) environment[envc++] = "ELFRUN_FIXED_AOT=1";
     if (options & WORKER_AOT_EXPORT) environment[envc++] = WORKER_AOT_EXPORT_ENV "=1";
     if (options & WORKER_NATIVE_REBASE) environment[envc++] = WORKER_NATIVE_REBASE_ENV "=1";
     if (options & WORKER_NO_WRITE_WATCH) environment[envc++] = "ELFRUN_CODE_WRITE_WATCH=0";
     if (options & WORKER_HOT_TRACES) environment[envc++] = WORKER_HOT_TRACES_ENV "=1";
+    if (options & WORKER_FIXED_NATIVE) environment[envc++] = WORKER_FIXED_NATIVE_ENV "=1";
     if (aot_pack >= 0) environment[envc++] = WORKER_AOT_FD_ENV "=1";
     if (elf_mount >= 0) {
         snprintf(mount_environment, sizeof(mount_environment), WORKER_ELF_MOUNT_ENV "=%d", elf_mount);

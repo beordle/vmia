@@ -17,8 +17,9 @@ static int open_directory(int fd, const char *path) {
 }
 
 int rootfs_init(Rootfs *fs, const char *root, const char *home, int instance) {
+    const char *rw_root = getenv("ELFRUN_WRITABLE_ROOT");
     *fs = (Rootfs){.mounts = {
-        [ROOT_MOUNT] = {.name = "", .fd = -1},
+        [ROOT_MOUNT] = {.name = "", .fd = -1, .writable = rw_root && strcmp(rw_root, "1") == 0},
         [HOME_MOUNT] = {.name = "root", .fd = -1, .writable = 1},
         [TMP_MOUNT] = {.name = "tmp", .fd = -1, .writable = 1},
     }};
@@ -276,16 +277,20 @@ static int open_entry(const Rootfs *fs, const Walk *walk, int flags, mode_t mode
     } else {
         if ((flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL)) return EEXIST;
         if (S_ISLNK(info.st_mode)) return ELOOP;
-        if (!S_ISREG(info.st_mode) && !S_ISDIR(info.st_mode)) return EACCES;
+        if (!S_ISREG(info.st_mode) && !S_ISDIR(info.st_mode) && !S_ISFIFO(info.st_mode)) return EACCES;
         if (S_ISDIR(info.st_mode) && (flags & (O_ACCMODE | O_CREAT | O_TRUNC))) return EISDIR;
     }
     int fd = openat(parent, name, flags | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, mode & 0777);
     if (fd < 0) return errno;
     int error = 0;
     if (fstat(fd, &info)) error = errno;
-    else if (!S_ISREG(info.st_mode) && !S_ISDIR(info.st_mode)) error = EACCES;
+    else if (!S_ISREG(info.st_mode) && !S_ISDIR(info.st_mode) && !S_ISFIFO(info.st_mode)) error = EACCES;
     if (error) close(fd);
     else {
+        if (S_ISFIFO(info.st_mode) && !(flags & O_NONBLOCK)) {
+            int fl = fcntl(fd, F_GETFL);
+            if (fl >= 0) fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
+        }
         *file = fd;
         reply->directory = S_ISDIR(info.st_mode);
     }
@@ -310,14 +315,22 @@ static int mutate(const Rootfs *fs, const Walk *walk, enum RootfsQuery query, Ro
                   const char *other, mode_t mode) {
     int error = writable_parent(fs, walk);
     if (error == EBUSY && query == ROOTFS_MKDIR) return EEXIST;
-    if (error && (query != ROOTFS_RENAME || error != EROFS)) return error;
+    if (error && ((query != ROOTFS_RENAME && query != ROOTFS_LINK) || error != EROFS)) return error;
     int parent = walk_handle(walk).fd;
     const char *name = walk->name;
     if (query == ROOTFS_MKDIR) return mkdirat(parent, name, mode & 0777) ? errno : 0;
+    if (query == ROOTFS_MKFIFO) {
+        if (walk->trailing_slash) return ENOENT;
+        char dirpath[PATH_MAX], full[PATH_MAX + 256];
+        if (fcntl(parent, F_GETPATH, dirpath) < 0) return errno;
+        int n = snprintf(full, sizeof(full), "%s/%s", dirpath, name);
+        if (n < 0 || (size_t)n >= sizeof(full)) return ENAMETOOLONG;
+        return mkfifo(full, mode & 0777) ? errno : 0;
+    }
     if (query == ROOTFS_SYMLINK)
         return walk->trailing_slash ? ENOENT : symlinkat(other, parent, name) ? errno : 0;
     if ((error = directory_if_trailing(walk, 0))) return error;
-    if (query != ROOTFS_RENAME) {
+    if (query != ROOTFS_RENAME && query != ROOTFS_LINK) {
         if (!unlinkat(parent, name, query == ROOTFS_RMDIR ? AT_REMOVEDIR : 0)) return 0;
         error = errno;
         // Darwin can return EPERM when unlinkat is used on a directory.
@@ -341,7 +354,14 @@ static int mutate(const Rootfs *fs, const Walk *walk, enum RootfsQuery query, Ro
         source.trailing_slash = 1;
         error = directory_if_trailing(&source, 0);
     }
-    if (!error && renameat(parent, name, walk_handle(&to).fd, to.name)) error = errno;
+    if (!error) {
+        if (query == ROOTFS_LINK) {
+            if (linkat(parent, name, walk_handle(&to).fd, to.name, (mode & 0x400) ? AT_SYMLINK_FOLLOW : 0))
+                error = errno;
+        } else if (renameat(parent, name, walk_handle(&to).fd, to.name)) {
+            error = errno;
+        }
+    }
     walk_close(&to);
     return error;
 }

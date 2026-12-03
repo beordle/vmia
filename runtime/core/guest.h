@@ -3,13 +3,12 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include "types.h"
 #include "fd_table.h"
 #include "fd_events.h"
 
-typedef struct { uint64_t value; } GuestAddress;
-typedef enum { GUEST_X86_64 = 62, GUEST_AARCH64 = 183 } GuestMachine;
 enum { GUEST_EXEC = 1, GUEST_WRITE = 2, GUEST_READ = 4 };
-enum { GUEST_ANONYMOUS = 8, GUEST_SHADOW_EXEC = 16 };
+enum { GUEST_ANONYMOUS = 8, GUEST_SHADOW_EXEC = 16, GUEST_WIPEONFORK = 32 };
 
 typedef struct {
     GuestAddress start;
@@ -71,22 +70,38 @@ typedef struct {
 } GuestIOVec;
 
 typedef enum {
-    GUEST_OPENAT, GUEST_FSTAT, GUEST_STATAT, GUEST_STATX, GUEST_FCHMOD, GUEST_LSEEK, GUEST_FCNTL, GUEST_IOCTL,
-    GUEST_MMAP, GUEST_MPROTECT, GUEST_MUNMAP, GUEST_BRK, GUEST_GETPID, GUEST_GETRANDOM,
+    GUEST_OPENAT, GUEST_FSTAT, GUEST_STATAT, GUEST_STATX, GUEST_STATFS, GUEST_FSTATFS,
+    GUEST_PREAD, GUEST_PWRITE, GUEST_FCHMOD, GUEST_LSEEK, GUEST_FCNTL, GUEST_IOCTL,
+    GUEST_MMAP, GUEST_MPROTECT, GUEST_MUNMAP, GUEST_MREMAP, GUEST_BRK, GUEST_GETPID, GUEST_GETRANDOM,
     GUEST_CLOCK_GETTIME, GUEST_CLOCK_GETRES, GUEST_GETTIMEOFDAY, GUEST_TIME,
-    GUEST_NANOSLEEP, GUEST_CLOCK_NANOSLEEP, GUEST_MADVISE,
+    GUEST_NANOSLEEP, GUEST_CLOCK_NANOSLEEP, GUEST_MADVISE, GUEST_MINCORE,
     GUEST_PIPE, GUEST_FORK, GUEST_EXECVE, GUEST_WAIT,
-    GUEST_GETPPID, GUEST_SIGACTION, GUEST_SIGMASK,
+    GUEST_GETPPID, GUEST_SIGACTION, GUEST_SIGMASK, GUEST_SIGNALFD, GUEST_KILL,
+    GUEST_SIGALTSTACK, GUEST_SIGPENDING, GUEST_SIGSUSPEND, GUEST_SIGTIMEDWAIT,
+    GUEST_SET_ROBUST_LIST, GUEST_GET_ROBUST_LIST, GUEST_RLIMIT, GUEST_ITIMER, GUEST_SYSV_IPC,
+    GUEST_CAPGET, GUEST_CAPSET, GUEST_GETRUSAGE, GUEST_MSYNC, GUEST_RT_SIGQUEUEINFO,
     GUEST_GETCWD, GUEST_CHDIR, GUEST_GETDENTS, GUEST_ACCESSAT,
     GUEST_SETPGID, GUEST_GETPGID, GUEST_GETSID, GUEST_SETSID,
     GUEST_ARCH_PRCTL, GUEST_CLONE_THREAD, GUEST_GETTID, GUEST_SET_TID_ADDRESS, GUEST_FUTEX, GUEST_YIELD,
     GUEST_TIMERFD_CREATE, GUEST_TIMERFD_SET, GUEST_TIMERFD_GET,
-    GUEST_MEMFD_CREATE, GUEST_FTRUNCATE, GUEST_POLL_NOW, GUEST_UNLINKAT,
-    GUEST_MKDIRAT, GUEST_UMASK, GUEST_RENAMEAT, GUEST_SYMLINKAT, GUEST_READLINKAT, GUEST_FCHMODAT, GUEST_UTIMENSAT, GUEST_FSYNC, GUEST_FCHDIR,
+    GUEST_MEMFD_CREATE, GUEST_FTRUNCATE, GUEST_FALLOCATE, GUEST_FLOCK, GUEST_POLL_NOW, GUEST_UNLINKAT,
+    GUEST_MKDIRAT, GUEST_MKNODAT, GUEST_UMASK, GUEST_RENAMEAT, GUEST_LINKAT, GUEST_SYMLINKAT, GUEST_READLINKAT,
+    GUEST_FCHMODAT, GUEST_UTIMENSAT, GUEST_FSYNC, GUEST_FCHDIR,
     GUEST_SOCKET, GUEST_BIND, GUEST_LISTEN, GUEST_CONNECT, GUEST_ACCEPT4, GUEST_GETSOCKNAME,
     GUEST_GETPEERNAME, GUEST_SENDTO, GUEST_RECVFROM, GUEST_SHUTDOWN, GUEST_SETSOCKOPT, GUEST_GETSOCKOPT,
     GUEST_SOCKETPAIR, GUEST_SENDMSG, GUEST_RECVMSG,
 } GuestOperation;
+
+enum {
+    TRACE_CAT_SYS  = 1u << 0,
+    TRACE_CAT_FS   = 1u << 1,
+    TRACE_CAT_NET  = 1u << 2,
+    TRACE_CAT_MEM  = 1u << 3,
+    TRACE_CAT_PROC = 1u << 4,
+    TRACE_CAT_SIG  = 1u << 5,
+    TRACE_CAT_SYNC = 1u << 6,
+    TRACE_CAT_ALL  = 0x7fu,
+};
 
 typedef struct {
     GuestFdTable *files;
@@ -111,6 +126,12 @@ int guest_copy_string_vector(const GuestMemory *memory, uint64_t address, char *
                              char **cursor, size_t *remaining, size_t *count);
 int64_t linux_clock_operation(const GuestMemory *memory, GuestOperation op, const uint64_t args[6],
                               int (*sample)(uint32_t clock, int resolution, int64_t value[2]));
+unsigned linux_trace_parse_env(const char *env_value);
+void linux_trace_set_mask(unsigned mask);
+unsigned linux_trace_mask(void);
+uint32_t guest_effective_uid(void);
+uint32_t guest_effective_gid(void);
+const char *linux_syscall_name(GuestMachine machine, uint64_t number, unsigned *category);
 GuestSyscallResult linux_aarch64_syscall(const GuestMemory *memory, const GuestHost *host,
                                        const GuestSyscall *call);
 GuestSyscallResult linux_x86_64_syscall(const GuestMemory *memory, const GuestHost *host,

@@ -13,6 +13,7 @@
 struct LocalName {
     LocalName *next;
     struct sockaddr_un host;
+    int external;
     char guest[];
 };
 
@@ -24,11 +25,28 @@ int local_namespace_init(LocalNamespace *local) {
 void local_namespace_destroy(LocalNamespace *local) {
     for (LocalName *name = local->names; name;) {
         LocalName *next = name->next;
-        unlink(name->host.sun_path);
+        if (!name->external) unlink(name->host.sun_path);
         free(name);
         name = next;
     }
     rmdir(local->directory);
+}
+
+int local_namespace_expose(LocalNamespace *local, const char *guest_path, const char *host_path) {
+    if (!guest_path || !*guest_path || !host_path || !*host_path) return EINVAL;
+    size_t hlen = strlen(host_path);
+    if (hlen >= sizeof(((struct sockaddr_un *)0)->sun_path)) return ENAMETOOLONG;
+    size_t glen = strlen(guest_path) + 1;
+    LocalName *name = calloc(1, sizeof(*name) + glen);
+    if (!name) return ENOMEM;
+    name->external = 1;
+    name->host.sun_family = AF_UNIX;
+    memcpy(name->host.sun_path, host_path, hlen + 1);
+    name->host.sun_len = (unsigned char)(offsetof(struct sockaddr_un, sun_path) + hlen + 1);
+    memcpy(name->guest, guest_path, glen);
+    name->next = local->names;
+    local->names = name;
+    return 0;
 }
 
 static LocalName **find_name(LocalNamespace *local, const char *guest) {
@@ -45,14 +63,17 @@ static int local_socket(int fd) {
     socklen_t type_size = sizeof(type);
     return mode >= 0 && (mode & O_NONBLOCK) &&
            !getsockname(fd, (struct sockaddr *)&address, &size) && address.ss_family == AF_UNIX &&
-           !getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &type_size) && type == SOCK_STREAM;
+           !getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &type_size) && (type == SOCK_STREAM || type == SOCK_DGRAM);
 }
 
 static int bind_name(LocalNamespace *local, const Rootfs *root, int fd, const char *key) {
-    struct stat info;
-    int error = rootfs_lstat(root, key, &info);
-    if (!error) return EADDRINUSE;
-    if (error != ENOENT) return error;
+    if (key[0] != '@') {
+        struct stat info;
+        int error = rootfs_lstat(root, key, &info);
+        if (!error) return EADDRINUSE;
+        if (error != ENOENT) return error;
+    }
+    int error = 0;
     size_t length = strlen(key) + 1;
     LocalName *name = calloc(1, sizeof(*name) + length);
     if (!name) return ENOMEM;
@@ -86,11 +107,38 @@ int local_namespace_query(LocalNamespace *local, const Rootfs *root, enum Rootfs
     }
     if ((query == ROOTFS_SOCKET_BIND || query == ROOTFS_SOCKET_CONNECT) && !local_socket(fd)) return EINVAL;
     char key[ROOTFS_PATH_MAX];
-    int error = rootfs_socket_key(root, path, key);
+    int error = 0;
+    if (path[0] == '@') {
+        size_t plen = strlen(path);
+        if (plen >= sizeof(key)) return ENAMETOOLONG;
+        memcpy(key, path, plen + 1);
+    } else {
+        error = rootfs_socket_key(root, path, key);
+    }
     if (error) return error;
     LocalName **entry = find_name(local, key);
-    if (query == ROOTFS_SOCKET_BIND) return *entry ? EADDRINUSE : bind_name(local, root, fd, key);
+    if (query == ROOTFS_SOCKET_BIND) {
+        if (*entry && key[0] == '@' && !(*entry)->external) {
+            int probe = socket(AF_UNIX, SOCK_STREAM, 0);
+            int stale = 0;
+            if (probe >= 0) {
+                fcntl(probe, F_SETFL, O_NONBLOCK);
+                if (connect(probe, (struct sockaddr *)&(*entry)->host, (*entry)->host.sun_len) < 0 &&
+                    (errno == ECONNREFUSED || errno == ENOENT))
+                    stale = 1;
+                close(probe);
+            }
+            if (stale) {
+                LocalName *old = *entry;
+                unlink(old->host.sun_path);
+                *entry = old->next;
+                free(old);
+            }
+        }
+        return *entry ? EADDRINUSE : bind_name(local, root, fd, key);
+    }
     if (!*entry) {
+        if (key[0] == '@') return query == ROOTFS_SOCKET_UNLINK ? ENOENT : ECONNREFUSED;
         struct stat info;
         error = rootfs_lstat(root, key, &info);
         return error ? error : query == ROOTFS_SOCKET_UNLINK ? EROFS : ECONNREFUSED;
@@ -99,6 +147,7 @@ int local_namespace_query(LocalNamespace *local, const Rootfs *root, enum Rootfs
     if (query == ROOTFS_SOCKET_CONNECT)
         return connect(fd, (struct sockaddr *)&name->host, name->host.sun_len) ? errno : 0;
     if (query != ROOTFS_SOCKET_UNLINK) return EINVAL;
+    if (name->external) return EPERM;
     if (unlink(name->host.sun_path)) return errno;
     *entry = name->next;
     free(name);
