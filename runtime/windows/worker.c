@@ -86,6 +86,11 @@ enum {
 typedef struct WindowsThread {
 #ifdef ELF_RUNTIME_X86_SHADOW
     _Alignas(16) X86ThreadState shadow;
+    // The Windows thread, which a kick suspends to steer it (kick_thread). Set once it exists.
+    HANDLE host;
+    // Non-zero while the thread is in the worker's own code (a system call, or not started yet):
+    // it passes the engine's safe-point check before it runs guest code again.
+    volatile LONG in_host;
 #else
     CONTEXT saved;
     uintptr_t dispatch_sp;
@@ -267,13 +272,183 @@ static _Noreturn void shadow_fault(uint64_t guest_rip, X86ShadowFault fault) {
     ExitProcess(fault == X86_SHADOW_FAULT_INTERNAL ? 125 : fault == X86_SHADOW_FAULT_ILLEGAL ? 132 : 139);
 }
 
-static LONG WINAPI shadow_write_watch(EXCEPTION_POINTERS *exception) {
-    const EXCEPTION_RECORD *record = exception->ExceptionRecord;
-    if (record->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || record->NumberParameters < 2 ||
-        record->ExceptionInformation[0] != 1)
-        return EXCEPTION_CONTINUE_SEARCH;
-    return x86_shadow_write_fault((uint64_t)record->ExceptionInformation[1]) ? EXCEPTION_CONTINUE_EXECUTION
-                                                                             : EXCEPTION_CONTINUE_SEARCH;
+// ---- Faults, traps and kicks of guest threads --------------------------------------------------
+//
+// What Linux's host signals do on the Linux worker (linux/shadow.c), a vectored exception handler
+// does here: a write to a watched code page makes it writable again (x86_shadow_write_fault); a
+// single-step trap is a step toward a safe point (x86_shadow_steer); any other exception of
+// translated code is the guest's, which the worker only translates into the processor's exception
+// (exception_of) for the engine to make the guest's signal of (x86_shadow_catch_exception). The
+// engine then stops the thread at a safe point on its dispatch stack, where shadow_safe_point
+// delivers the signal, as on Linux.
+//
+// Windows dispatches an exception on the stack the thread runs on, the guest's: what the guest
+// keeps in its red zone below RSP is overwritten. Nor can it use another stack when that one is
+// gone, so a guest that overflows its stack cannot take SIGSEGV on its alternate signal stack.
+//
+// A kick (kick_thread) is SuspendThread, GetThreadContext, x86_shadow_steer and SetThreadContext:
+// Windows' own way to interrupt a thread wherever it runs, which wine implements with a host
+// signal as Linux's worker does. A cooperative flag checked at block entries and back edges would
+// cost every guest loop a memory load and is left out for that.
+
+enum { RFLAGS_TF = 0x100 };
+
+// The integer registers of a Windows CONTEXT (CONTEXT_CONTROL | CONTEXT_INTEGER), and back.
+static void host_registers(GuestContext *regs, const CONTEXT *context) {
+    *regs = (GuestContext){
+        .r8 = context->R8, .r9 = context->R9, .r10 = context->R10, .r11 = context->R11,
+        .r12 = context->R12, .r13 = context->R13, .r14 = context->R14, .r15 = context->R15,
+        .rdi = context->Rdi, .rsi = context->Rsi, .rbp = context->Rbp, .rbx = context->Rbx,
+        .rdx = context->Rdx, .rax = context->Rax, .rcx = context->Rcx, .rsp = context->Rsp,
+        .rip = context->Rip, .rflags = context->EFlags,
+    };
+}
+
+// Whether that changed anything, which only steering does: RIP, RSP, RBX and RFLAGS.
+static int set_host_registers(CONTEXT *context, const GuestContext *regs) {
+    int changed = context->Rip != regs->rip || context->Rsp != regs->rsp || context->Rbx != regs->rbx ||
+                  context->EFlags != (DWORD)regs->rflags;
+    context->R8 = regs->r8, context->R9 = regs->r9, context->R10 = regs->r10, context->R11 = regs->r11;
+    context->R12 = regs->r12, context->R13 = regs->r13, context->R14 = regs->r14, context->R15 = regs->r15;
+    context->Rdi = regs->rdi, context->Rsi = regs->rsi, context->Rbp = regs->rbp, context->Rbx = regs->rbx;
+    context->Rdx = regs->rdx, context->Rax = regs->rax, context->Rcx = regs->rcx, context->Rsp = regs->rsp;
+    context->Rip = regs->rip;
+    context->EFlags = (DWORD)regs->rflags;
+    return changed;
+}
+
+// The processor's exception a Windows exception record reports, and the PC the processor
+// reports it at in *pc: the instruction's, or past it for a trap. 0 when it is none of the
+// guest's.
+static int exception_of(const EXCEPTION_RECORD *record, const CONTEXT *context, X86Exception *exception,
+                        uint64_t *pc) {
+    enum { FLOAT_INVALID = 0x01, FLOAT_DENORMAL = 0x02, FLOAT_DIVIDE = 0x04, FLOAT_OVERFLOW = 0x08,
+           FLOAT_UNDERFLOW = 0x10, FLOAT_PRECISION = 0x20 };
+    const ULONG_PTR *information = record->ExceptionInformation;
+    *exception = (X86Exception){0};
+    *pc = context->Rip;
+    switch (record->ExceptionCode) {
+    case EXCEPTION_ACCESS_VIOLATION:
+    case EXCEPTION_IN_PAGE_ERROR:
+        if (record->NumberParameters < 2) return 0;
+        // A general-protection fault (a non-canonical address, a privileged instruction) is an
+        // access violation at address ~0.
+        if (information[1] == ~(ULONG_PTR)0) {
+            exception->kind = X86_EXCEPTION_GENERAL_PROTECTION;
+            return 1;
+        }
+        *exception = (X86Exception){.kind = X86_EXCEPTION_PAGE_FAULT, .address = information[1],
+                                    .unbacked = record->ExceptionCode == EXCEPTION_IN_PAGE_ERROR};
+        return 1;
+    case EXCEPTION_PRIV_INSTRUCTION: exception->kind = X86_EXCEPTION_GENERAL_PROTECTION; return 1;
+    case EXCEPTION_INT_DIVIDE_BY_ZERO:
+    case EXCEPTION_INT_OVERFLOW: exception->kind = X86_EXCEPTION_DIVIDE; return 1;
+    case EXCEPTION_ILLEGAL_INSTRUCTION: exception->kind = X86_EXCEPTION_INVALID_OPCODE; return 1;
+    case EXCEPTION_DATATYPE_MISALIGNMENT: exception->kind = X86_EXCEPTION_ALIGNMENT; return 1;
+    case EXCEPTION_BREAKPOINT:
+        // The processor reports #BP past the instruction; Windows (and wine) one byte back from
+        // there, which is INT3 itself.
+        *pc = (uintptr_t)record->ExceptionAddress + 1;
+        exception->kind = X86_EXCEPTION_BREAKPOINT;
+        return 1;
+    case EXCEPTION_FLT_INVALID_OPERATION:
+    case EXCEPTION_FLT_STACK_CHECK: exception->fp_exceptions = FLOAT_INVALID; break;
+    case EXCEPTION_FLT_DENORMAL_OPERAND: exception->fp_exceptions = FLOAT_DENORMAL; break;
+    case EXCEPTION_FLT_DIVIDE_BY_ZERO: exception->fp_exceptions = FLOAT_DIVIDE; break;
+    case EXCEPTION_FLT_OVERFLOW: exception->fp_exceptions = FLOAT_OVERFLOW; break;
+    case EXCEPTION_FLT_UNDERFLOW: exception->fp_exceptions = FLOAT_UNDERFLOW; break;
+    case EXCEPTION_FLT_INEXACT_RESULT: exception->fp_exceptions = FLOAT_PRECISION; break;
+    case STATUS_FLOAT_MULTIPLE_FAULTS:
+    case STATUS_FLOAT_MULTIPLE_TRAPS: // SSE: the unmasked exceptions MXCSR has raised
+        exception->fp_exceptions = context->MxCsr & ~(context->MxCsr >> 7) & 0x3f;
+        break;
+    default: return 0;
+    }
+    exception->kind = X86_EXCEPTION_FLOATING_POINT;
+    return 1;
+}
+
+static LONG WINAPI shadow_exception(EXCEPTION_POINTERS *pointers) {
+    const EXCEPTION_RECORD *record = pointers->ExceptionRecord;
+    CONTEXT *context = pointers->ContextRecord;
+    WindowsThread *thread = active;
+    GuestContext regs;
+    if (record->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && record->NumberParameters >= 2 &&
+        record->ExceptionInformation[0] == 1 && x86_shadow_write_fault((uint64_t)record->ExceptionInformation[1])) {
+        // A write watch, of any thread: the write is retried on a writable page. A guest thread
+        // kicked meanwhile is steered here, as no kick could steer it while it was in this handler.
+        if (thread && !thread->in_host && __atomic_load_n(&thread->shadow.safe_point, __ATOMIC_SEQ_CST)) {
+            host_registers(&regs, context);
+            if (x86_shadow_steer(&thread->shadow, &regs)) set_host_registers(context, &regs);
+        }
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    if (!thread) return EXCEPTION_CONTINUE_SEARCH;
+    X86ThreadState *state = &thread->shadow;
+    host_registers(&regs, context);
+    if (record->ExceptionCode == EXCEPTION_SINGLE_STEP) {
+        // A step toward a safe point. The guest itself cannot single-step here: a trap flag it
+        // set is dropped.
+        if (!x86_shadow_steer(state, &regs)) regs.rflags &= ~(uint64_t)RFLAGS_TF;
+        set_host_registers(context, &regs);
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    X86Exception exception;
+    uint64_t pc;
+    if (!exception_of(record, context, &exception, &pc)) return EXCEPTION_CONTINUE_SEARCH;
+    regs.rip = pc;
+    if (!x86_shadow_catch_exception(state, &regs, &exception)) return EXCEPTION_CONTINUE_SEARCH;
+    set_host_registers(context, &regs);
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+
+// X86ShadowHost.safe_point: the thread's pending signals delivered, or the signal of its
+// instruction's fault, with its guest registers in `state`. The locks are handle_syscall's for
+// delivery: the memory map's for the signal frame, fd_lock for the dispositions.
+static void shadow_safe_point(X86ThreadState *state, const X86ShadowSignal *signal) {
+    KernelTask *task = &active->guest.task;
+    // A fault the guest cannot handle: the engine has no guest registers to give its handler.
+    if (signal && !signal->precise) worker.process.host->proc->default_action(signal->signal);
+    GuestContext regs;
+    x86_shadow_save_context(&regs, state);
+    AcquireSRWLockShared(&worker.memory_lock);
+    AcquireSRWLockExclusive(&worker.fd_lock);
+    task->regs = &regs;
+    if (signal) kernel_signal_fault(task, signal->signal, signal->code, signal->address);
+    else kernel_signal_deliver(task);
+    task->regs = NULL;
+    ReleaseSRWLockExclusive(&worker.fd_lock);
+    ReleaseSRWLockShared(&worker.memory_lock);
+    x86_shadow_load_context(state, &regs);
+}
+
+// windows_threads_set_kick: asks the engine for a safe point, then steers the thread toward it
+// from where it runs. A thread in the worker's own code checks by itself; one in the exception
+// dispatcher or in the engine's C code on its way back into translated code (where
+// x86_shadow_steer cannot move it) is tried again until it is back in translated code or has
+// taken the safe point.
+static void kick_thread(WindowsGuestThread *guest) {
+    enum { KICK_ATTEMPTS = 200 };
+    WindowsThread *thread = (WindowsThread *)((char *)guest - offsetof(WindowsThread, guest));
+    if (thread == active) return; // in a system call: it takes its signals as the call ends
+    X86ThreadState *state = &thread->shadow;
+    x86_shadow_request_safe_point(state);
+    HANDLE host = __atomic_load_n(&thread->host, __ATOMIC_ACQUIRE);
+    for (int attempt = 0; host && attempt < KICK_ATTEMPTS; ++attempt) {
+        if (thread->in_host || !__atomic_load_n(&state->safe_point, __ATOMIC_SEQ_CST)) return;
+        if (SuspendThread(host) == (DWORD)-1) return;
+        CONTEXT context = {.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER};
+        int steered = 0;
+        if (GetThreadContext(host, &context)) { // which waits until the thread is suspended
+            GuestContext regs;
+            host_registers(&regs, &context);
+            steered = x86_shadow_steer(state, &regs);
+            if (steered && set_host_registers(&context, &regs)) SetThreadContext(host, &context);
+        }
+        ResumeThread(host);
+        if (steered) return;
+        SwitchToThread();
+    }
 }
 #else
 static void set_entry_context(CONTEXT *context, GuestAddress entry, GuestAddress sp) {
@@ -422,6 +597,7 @@ static unsigned __stdcall enter_child(void *argument) {
     thread->running = 1;
 #ifdef ELF_RUNTIME_X86_SHADOW
     uintptr_t shadow_pc = x86_shadow_lookup_or_translate(thread->shadow.saved_rip);
+    InterlockedExchange(&thread->in_host, 0); // the entry passes the safe-point check
     x86_64_shadow_enter_asm(&thread->shadow, shadow_pc);
 #else
     RtlRestoreContext(&thread->saved, NULL);
@@ -454,6 +630,7 @@ static int64_t clone_thread(const uint64_t args[6]) {
     // The dispatch stack is the child's own, set when it starts (enter_child).
     x86_shadow_thread_clone(&child->shadow, &active->shadow, NULL, args[1]);
     child->shadow.fs_base = child->fs_base;
+    child->in_host = 1;
 #else
     child->saved = active->saved;
     child->saved.Rsp = args[1];
@@ -467,7 +644,11 @@ static int64_t clone_thread(const uint64_t args[6]) {
         free(child);
         return -11;
     }
+#ifdef ELF_RUNTIME_X86_SHADOW
+    __atomic_store_n(&child->host, (HANDLE)native, __ATOMIC_RELEASE); // closed as the thread exits
+#else
     CloseHandle((HANDLE)native);
+#endif
     if (flags & PARENT_SETTID) __atomic_store_n((uint32_t *)(uintptr_t)args[2], tid, __ATOMIC_RELEASE);
     if (!SetEvent(ready)) ExitProcess(125);
     return tid;
@@ -899,6 +1080,9 @@ static void exit_guest_thread(unsigned status) {
         // The initial guest stack is mapped on this thread until the process ends.
         for (;;) Sleep(INFINITE);
     }
+#ifdef ELF_RUNTIME_X86_SHADOW
+    CloseHandle(thread->host); // out of the registry: no kick uses it any more
+#endif
     free(thread);
     _endthreadex(status);
 }
@@ -995,11 +1179,15 @@ static int handle_syscall(GuestContext *regs) {
 
 #ifdef ELF_RUNTIME_X86_SHADOW
 uintptr_t x86_64_shadow_handle_syscall(X86ThreadState *state, uint64_t next_rip) {
+    InterlockedExchange(&active->in_host, 1);
     state->saved_rip = next_rip;
     GuestContext regs;
     x86_shadow_save_context(&regs, state);
     if (!handle_syscall(&regs)) x86_shadow_load_context(state, &regs);
-    return x86_shadow_lookup_or_translate(state->saved_rip);
+    uintptr_t pc = x86_shadow_continue(state);
+    // From here the thread is on its way to the safe-point check (x86_64_shadow_restore_check).
+    InterlockedExchange(&active->in_host, 0);
+    return pc;
 }
 #else
 // The legacy XSAVE area of CONTEXT, with an XSAVE header after it for the signal frame: x87 and
@@ -1214,12 +1402,17 @@ static int start_engine(void) {
         .lock_memory = shadow_lock_memory,
         .unlock_memory = shadow_unlock_memory,
         .fault = shadow_fault,
+        .safe_point = shadow_safe_point,
         .trace = worker.trace,
     };
     if (x86_shadow_init(&shadow_host))
         return reject("cannot initialize x86-64 shadow engine");
-    if (!AddVectoredExceptionHandler(1, shadow_write_watch))
-        return reject("cannot register shadow write-watch handler");
+    if (!AddVectoredExceptionHandler(1, shadow_exception))
+        return reject("cannot register the guest exception handler");
+    if (!DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &active->host,
+                         THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT, FALSE, 0))
+        return reject("cannot open the guest's first thread");
+    windows_threads_set_kick(kick_thread);
 #else
     if (!AddVectoredExceptionHandler(1, handle_trap)) return reject("cannot register guest exception handler");
     RtlCaptureContext(&worker.initial);
@@ -1232,6 +1425,7 @@ static int enter_guest(void) {
     active->running = 1;
 #ifdef ELF_RUNTIME_X86_SHADOW
     uintptr_t shadow_pc = x86_shadow_lookup_or_translate(active->shadow.saved_rip);
+    InterlockedExchange(&active->in_host, 0); // the entry passes the safe-point check
     x86_64_shadow_enter_asm(&active->shadow, shadow_pc);
 #else
     RtlRestoreContext(&active->saved, NULL);

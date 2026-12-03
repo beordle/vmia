@@ -208,6 +208,12 @@ int worker_main(const WorkerConfig *config) {          // worker/main.c
 3. 故障类信号（`SIGSEGV`、`SIGBUS`、`SIGFPE`、`SIGILL`）：VEH 回调经 `fault.c` 分类后调用 `kernel_fault`。
 4. `kernel_block_begin` 返回"被信号打断"时，syscall 返回 `-EINTR` 或按 `SA_RESTART` 重启，这部分已经在 `core/` 里。
 
+> **进度（Windows x64 影子 worker）。** 故障和 kick 已接上，走与 Linux 相同的引擎路径：
+>
+> - **故障**：`windows/worker.c` 的 VEH（`shadow_exception`）只做翻译：写监视交给 `x86_shadow_write_fault`；单步陷阱交给 `x86_shadow_steer`；其余异常由 `exception_of` 把 Windows 异常记录翻成处理器异常（`X86Exception`：#DE、#BP、#UD、#GP、#PF、#AC、浮点），交给 `x86_shadow_catch_exception`。由异常得出信号号、`si_code`、`si_addr` 的规则（MAPERR 和 ACCERR 按 guest 内存映射区分，#GP 是 `SI_KERNEL`，#BP 报在指令之后）在引擎里（`exception_signal`），按 Linux 的陷阱处理函数写；Linux worker 的宿主信号已经带着内核给的这些值，仍走 `x86_shadow_catch_fault`。两条路都在安全点由宿主的 `safe_point` 调 `kernel_signal_fault`。`windows/` 里没有 Linux 信号号。顺带修了引擎的两处：`si_addr` 是宿主 PC 的故障（SIGILL、SIGFPE）在安全点换成 guest 指令的地址；`x86_shadow_write_fault` 曾把第 0 页当成刚释放的写监视页（空槽是 0），访问地址 16 的写在 Windows 上因此无限重试，这就是 wine 下 SIGSEGV 处理函数"挂住"的原因。
+> - **kick**：`windows_threads_set_kick` 挂在 `windows_thread_interrupt` 上。`kick_thread` 先 `x86_shadow_request_safe_point`，线程在 worker 自己的代码里（系统调用中、尚未进入 guest）就到此为止，它回 guest 之前会经过检查；否则 `SuspendThread`、`GetThreadContext`、`x86_shadow_steer`、`SetThreadContext`、`ResumeThread`。线程正在异常分派里或引擎的 C 代码里（steer 移不动它）时，让出时间片后重试，直到它回到翻译代码或已经取走安全点，次数有上限；写监视的 VEH 返回前自己也查一次请求。没有选"在块入口和回边检查标志"的协作式方案：它让每个 guest 循环多一次内存读取，而挂起线程在 Windows 和 wine 上都可用（wine 用宿主信号实现挂起，与 Linux worker 的做法相同）。
+> - **已知的差距**：Windows 在线程当前的栈上分派异常，也就是 guest 的栈，guest 红区（RSP 之下 128 字节）里的内容会被覆盖；陷阱（`int3`）的处理函数返回后，叶函数若在红区里留了数据会读到坏值。guest 栈溢出时 Windows 无法分派异常，所以 `SA_ONSTACK` 的栈溢出处理不可用（栈未溢出时备用信号栈正常工作）。翻译代码里没有处理函数的故障按信号的默认动作结束进程（退出码是 `windows_signal_exit_code`，父进程看到被信号结束），不再是退出码 139/132。
+
 **不做的事。** 不实现"Windows 进程之间"的信号。Windows 上 guest 进程之间发信号需要实例服务，见阶段 7。本步骤完成后，进程给自己发信号、线程之间发信号、定时器信号、故障信号、终端产生的 `SIGINT` 可用。
 
 **完成标准。**

@@ -248,7 +248,9 @@ static void forget_released_locked(uint64_t start, uint64_t end) {
         if (engine.released[i] && engine.released[i] >= start && engine.released[i] < end) engine.released[i] = 0;
 }
 
+// 0 marks a free entry: page 0, which no guest code is on, is never released.
 static int released_locked(uint64_t page) {
+    if (!page) return 0;
     for (size_t i = 0; i < sizeof(engine.released) / sizeof(engine.released[0]); ++i)
         if (engine.released[i] == page) return 1;
     return 0;
@@ -524,10 +526,22 @@ uintptr_t x86_shadow_lookup_or_translate(uint64_t guest_rip) {
 
 enum {
     LINUX_SIGILL = 4,
+    LINUX_SIGTRAP = 5,
+    LINUX_SIGBUS = 7,
+    LINUX_SIGFPE = 8,
     LINUX_SIGSEGV = 11,
+    LINUX_SI_KERNEL = 0x80,
     LINUX_ILL_ILLOPN = 2,
+    LINUX_FPE_INTDIV = 1,
+    LINUX_FPE_FLTDIV = 3,
+    LINUX_FPE_FLTOVF = 4,
+    LINUX_FPE_FLTUND = 5,
+    LINUX_FPE_FLTRES = 6,
+    LINUX_FPE_FLTINV = 7,
     LINUX_SEGV_MAPERR = 1,
     LINUX_SEGV_ACCERR = 2,
+    LINUX_BUS_ADRALN = 1,
+    LINUX_BUS_ADRERR = 2,
 };
 
 // Whether guest memory at `address` is mapped at all.
@@ -710,6 +724,53 @@ int x86_shadow_catch_fault(X86ThreadState *state, GuestContext *regs, const X86S
     return 1;
 }
 
+// The si_code of a floating-point exception, as Linux picks it (fpu__exception_code).
+static int32_t fp_code(uint32_t raised) {
+    if (raised & 0x01) return LINUX_FPE_FLTINV;
+    if (raised & 0x04) return LINUX_FPE_FLTDIV;
+    if (raised & 0x08) return LINUX_FPE_FLTOVF;
+    if (raised & 0x12) return LINUX_FPE_FLTUND;
+    if (raised & 0x20) return LINUX_FPE_FLTRES;
+    return LINUX_FPE_FLTINV;
+}
+
+// The guest's signal for a processor exception at host PC `pc`, as Linux's trap handlers send it
+// (arch/x86/kernel/traps.c, fault.c). A fault whose si_addr is the instruction's address names
+// `pc` here; x86_64_shadow_safe_point puts the guest's address there.
+static X86ShadowSignal exception_signal(const X86Exception *exception, uintptr_t pc) {
+    switch (exception->kind) {
+    case X86_EXCEPTION_DIVIDE:
+        return (X86ShadowSignal){.signal = LINUX_SIGFPE, .code = LINUX_FPE_INTDIV, .address = pc};
+    case X86_EXCEPTION_BREAKPOINT:
+        return (X86ShadowSignal){.signal = LINUX_SIGTRAP, .code = LINUX_SI_KERNEL, .after = 1};
+    case X86_EXCEPTION_INVALID_OPCODE:
+        return (X86ShadowSignal){.signal = LINUX_SIGILL, .code = LINUX_ILL_ILLOPN, .address = pc};
+    case X86_EXCEPTION_PAGE_FAULT: {
+        if (exception->unbacked)
+            return (X86ShadowSignal){.signal = LINUX_SIGBUS, .code = LINUX_BUS_ADRERR, .address = exception->address};
+        if (engine.host.lock_memory) engine.host.lock_memory();
+        int mapped = guest_mapped(exception->address);
+        if (engine.host.unlock_memory) engine.host.unlock_memory();
+        return (X86ShadowSignal){.signal = LINUX_SIGSEGV, .code = mapped ? LINUX_SEGV_ACCERR : LINUX_SEGV_MAPERR,
+                                 .address = exception->address};
+    }
+    case X86_EXCEPTION_ALIGNMENT:
+        return (X86ShadowSignal){.signal = LINUX_SIGBUS, .code = LINUX_BUS_ADRALN, .address = exception->address};
+    case X86_EXCEPTION_FLOATING_POINT:
+        return (X86ShadowSignal){.signal = LINUX_SIGFPE, .code = fp_code(exception->fp_exceptions), .address = pc};
+    case X86_EXCEPTION_GENERAL_PROTECTION:
+    default:
+        return (X86ShadowSignal){.signal = LINUX_SIGSEGV, .code = LINUX_SI_KERNEL};
+    }
+}
+
+int x86_shadow_catch_exception(X86ThreadState *state, GuestContext *regs, const X86Exception *exception) {
+    // Only translated code's exceptions are the guest's; the memory map is looked at for those.
+    if (!engine.host.safe_point || !in_bank(regs->rip)) return 0;
+    X86ShadowSignal signal = exception_signal(exception, regs->rip);
+    return x86_shadow_catch_fault(state, regs, &signal);
+}
+
 // The guest instruction whose translation faulted at host PC `pc`, and the guest RIP the fault is
 // reported at: the instruction's, or the next one's for a trap reported `after` it. 0 when the
 // fault was not at the start of an instruction's translation (there the registers need not be the
@@ -760,6 +821,9 @@ uintptr_t x86_64_shadow_safe_point(X86ThreadState *state) {
         uintptr_t pc = state->fault_pc;
         state->fault_pc = 0;
         signal.precise = find_instruction(pc, signal.after, &state->saved_rip);
+        // A fault whose si_addr is its instruction's address (SIGILL, SIGFPE) was reported with
+        // the host's: the guest's is the one it sees.
+        if (signal.precise && !signal.after && signal.address == pc) signal.address = state->saved_rip;
         engine.host.safe_point(state, &signal);
     } else {
         __atomic_store_n(&state->safe_point, 0, __ATOMIC_SEQ_CST);
