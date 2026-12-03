@@ -7,6 +7,7 @@
 #include "file_io.h"
 #include "fasync.h"
 #include "file_lock.h"
+#include "lease.h"
 #include "net/identity.h"
 #include "pipe.h"
 #include "sys_mount.h"
@@ -363,6 +364,11 @@ static int64_t sys_openat(KernelFiles *files, const GuestMemory *memory, const u
     if (!error && (kflags & KOPEN_CREAT)) kernel_path_changed(&path);
     kernel_path_release(&path);
     if (error) return error;
+    // An open that conflicts with a lease breaks it, and waits as Linux's do_dentry_open does.
+    if ((error = kernel_lease_break(kernel_current, kernel_opened_resource(&opened), kflags))) {
+        kernel_opened_release(&opened);
+        return error;
+    }
     // A session leader without a controlling terminal takes the terminal it opens.
     if (!opened.existing && !(kflags & (KOPEN_NOCTTY | KOPEN_PATH)))
         kernel_terminal_opened(kernel_current, &opened.resource);
@@ -1010,8 +1016,11 @@ static int64_t sys_truncate(KernelFiles *files, const GuestMemory *memory, const
     kernel_path_release(&path);
     if (error) return error;
     const GuestFdResource *resource = kernel_opened_resource(&opened);
-    error = resource->ops && resource->ops->ftruncate ? resource->ops->ftruncate(resource->metadata, (int64_t)args[1])
-                                                      : -LINUX_EINVAL;
+    // vfs_truncate breaks leases as an open for writing does (without O_NONBLOCK: it waits).
+    error = kernel_lease_break(kernel_current, resource, KOPEN_WRONLY);
+    if (!error)
+        error = resource->ops && resource->ops->ftruncate ? resource->ops->ftruncate(resource->metadata, (int64_t)args[1])
+                                                          : -LINUX_EINVAL;
     kernel_opened_release(&opened);
     return error;
 }
@@ -1168,6 +1177,9 @@ static int64_t sys_fcntl(KernelFiles *files, const GuestMemory *memory, const ui
     case LINUX_F_GETSIG:
         if (!kernel_current) return args[1] == LINUX_F_SETOWN || args[1] == LINUX_F_GETOWN ? 0 : -LINUX_EINVAL;
         return kernel_fasync_fcntl(kernel_current, files->table, memory, fd, (unsigned)args[1], args[2]);
+    case LINUX_F_SETLEASE:
+    case LINUX_F_GETLEASE:
+        return kernel_lease_fcntl(kernel_current, files->table, fd, (unsigned)args[1], args[2]);
     case LINUX_F_GETLK:
     case LINUX_F_SETLK:
     case LINUX_F_SETLKW:
