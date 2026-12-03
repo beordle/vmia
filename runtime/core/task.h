@@ -14,6 +14,7 @@
 #include "signal.h"
 
 struct GuestAbi;
+struct Instance;
 struct KernelThreadBlocker;
 
 typedef struct KernelProcess {
@@ -26,6 +27,9 @@ typedef struct KernelProcess {
     // rt_sigreturn, sigaltstack, sigsuspend, pause and rt_sigpending.
     const struct GuestAbi *abi;
     const Host *host;
+    // The instance the process belongs to (core/instance.h): its process group and session go
+    // through it. NULL leaves job control to the worker's operations (the macOS worker).
+    struct Instance *instance;
     // The address space as the kernel sees it. The host owns the mappings behind it and changes
     // both together (HostMem; linux/memory.h, windows/memory.c, macOS's execution memory).
     GuestMemory *memory;

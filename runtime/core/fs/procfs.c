@@ -423,7 +423,10 @@ static int64_t procfs_readlink(void *instance, KernelFsNode dir, const char *rel
     int fd = descriptor_number(sub + 3);
     const GuestFdResource *resource = fd < 0 ? NULL : guest_fd_get(fs->files, fd);
     if (!resource) return -LINUX_ENOENT;
+    // A file of a mounted file system has its path; any other object names itself.
     if ((!fs->mounts || kernel_files_describe_file(fs->mounts, resource, target, sizeof(target))) &&
+        (!resource->ops || !resource->ops->describe ||
+         resource->ops->describe(resource->metadata, target, sizeof(target))) &&
         (!fs->describe_host_fd || fs->describe_host_fd(*resource, target, sizeof(target))))
         snprintf(target, sizeof(target), "anon_inode:[fd-%d]", fd);
     return copy_link(target, out, cap);

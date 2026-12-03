@@ -2,6 +2,7 @@
 #include "errno_map.h"
 #include "file_lock.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -94,6 +95,27 @@ GuestFileDescription *guest_file_create(GuestFdTable *table, GuestFdResource res
 GuestFileDescription *guest_file_retain(GuestFileDescription *file) {
     ++file->references;
     return file;
+}
+
+static int written(int length, size_t cap) {
+    return length < 0 || (size_t)length >= cap ? -LINUX_ENAMETOOLONG : 0;
+}
+
+int kernel_file_inode_name(int (*stat)(void *obj, KernelStat *out), void *obj, char *out, size_t cap) {
+    KernelStat status;
+    int error = stat(obj, &status);
+    if (error) return error;
+    const char *kind;
+    switch (status.mode & 0170000u) {
+    case 0010000u: kind = "pipe"; break;
+    case 0140000u: kind = "socket"; break;
+    default: return -LINUX_ENOENT;
+    }
+    return written(snprintf(out, cap, "%s:[%llu]", kind, (unsigned long long)status.ino), cap);
+}
+
+int kernel_file_anon_name(const char *name, char *out, size_t cap) {
+    return written(snprintf(out, cap, "anon_inode:[%s]", name), cap);
 }
 
 void guest_resource_close(GuestFdResource resource) {

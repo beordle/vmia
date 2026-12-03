@@ -448,9 +448,9 @@ static void test_directories(void) {
     fd = open_at((uint64_t)dir, "Makefile", KOPEN_RDONLY, 0);
     CHECK(fd >= 0);
     char described[KERNEL_PATH_MAX];
-    CHECK_EQ(windows_dir_fs_describe_file(&fs, guest_fd_get(&table, (int)fd), described, sizeof(described)), 0);
+    CHECK_EQ(windows_dir_fs_ops.describe_file(&fs, guest_fd_get(&table, (int)fd), described, sizeof(described)), 0);
     CHECK(!strcmp(described, "/sub/Makefile"));
-    CHECK_EQ(windows_dir_fs_describe_file(&fs, guest_fd_get(&table, (int)dir), described, sizeof(described)), 0);
+    CHECK_EQ(windows_dir_fs_ops.describe_file(&fs, guest_fd_get(&table, (int)dir), described, sizeof(described)), 0);
     CHECK(!strcmp(described, "/sub"));
     close_fd(fd);
     CHECK_EQ(open_at((uint64_t)dir, "../hello", KOPEN_RDONLY, 0) >= 0, 1);

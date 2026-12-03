@@ -282,16 +282,18 @@ typedef struct Engine {
 ### 实例服务
 
 ```c
-typedef struct Instance {
-    int64_t (*pid_alloc)(void);
-    int64_t (*job_control)(int op, int64_t pid, int64_t pgid);        // setpgid / getpgid / setsid / getsid
-    int64_t (*signal_send)(int64_t pid, int signo, int to_group, const LinuxSignalfdSiginfo *info);
-    int64_t (*local_bind)(const char *path, ...);                      // Unix 域 socket 名字空间
-    int64_t (*shared_object)(int kind, uint64_t key, ...);             // SysV IPC 等
-} Instance;
+typedef struct Instance Instance;
+struct Instance {                     // 每个函数的第一个参数是实例自身，实现据此找到自己的状态
+    int64_t (*pid_alloc)(Instance *instance);
+    int64_t (*job_control)(Instance *instance, int32_t caller, KernelJobOperation op,
+                           int64_t pid, int64_t pgid);              // setpgid / getpgid / getsid / setsid
+    int64_t (*local_bind)(Instance *instance, KernelLocalOperation op, const char *name,
+                          uintptr_t *socket);                        // Unix 域 socket 名字空间
+    // 待加入：signal_send（随 macOS 的远程实现），shared_object（随 7.3 的 SysV IPC）
+};
 ```
 
-没有 supervisor 时（单进程运行），用一份进程内的默认实现。
+已实现的部分在 `core/instance.h`。没有 supervisor 时（单进程运行），用一份进程内的默认实现 `core/instance_local.c`（Windows）；宿主进程就是 guest 进程、宿主内核就是 Linux 时，用宿主自己的作业控制（`host/posix/host_instance.c`，Linux worker）。
 
 ## 并发模型
 

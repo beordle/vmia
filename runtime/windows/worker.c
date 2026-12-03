@@ -18,6 +18,7 @@
 #include "../core/file_io.h"
 #include "../core/futex.h"
 #include "../core/guest.h"
+#include "../core/instance.h"
 #include "../core/pipe.h"
 #include "../core/program.h"
 #include "../core/signal.h"
@@ -116,6 +117,9 @@ static WindowsThread main_thread;
 
 static struct {
     KernelProcess process; // its memory is image.memory
+    // The process's instance: this process alone (core/instance.h), in its parent's process
+    // group and session.
+    KernelLocalInstance instance;
     WindowsImage image;
     GuestFdTable files;
     KernelFiles kernel_files; // the mount table, working directory and umask over `files`
@@ -948,6 +952,7 @@ static int64_t spawn_child(KernelTask *task, const GuestContext *regs, uint64_t 
     int32_t pid = 0;
     if (!error) error = windows_snapshot_spawn(snapshot, &child, &pid);
     if (!error) error = windows_child_add(child, pid);
+    if (!error) kernel_files_after_fork(&worker.kernel_files, 0);
     if (files) close_file_copies(files, file_count);
     if (process.executable_inherited) CloseHandle((HANDLE)(uintptr_t)process.executable.handle);
     windows_snapshot_free(snapshot);
@@ -1015,6 +1020,13 @@ static int64_t fork_process(KernelTask *task, const uint64_t args[6]) {
                        request.flags & KERNEL_CLONE_CHILD_CLEARTID ? request.child_tid : 0);
 }
 
+// Makes worker.process, once set, a member of an instance of its own (KernelLocalInstance).
+static int join_instance(void) {
+    int error = kernel_local_instance_init(&worker.instance, worker.process.pid, windows_parent_pid());
+    if (!error) worker.process.instance = &worker.instance.instance;
+    return error;
+}
+
 // The fork child's start: everything the snapshot says, put back where it was. Returns only on
 // failure, with a message.
 static const char *restore_fork(const WindowsSnapshotView *view, const ForkThread **thread) {
@@ -1050,6 +1062,7 @@ static const char *restore_fork(const WindowsSnapshotView *view, const ForkThrea
     windows_mounts_adopt(&worker.mounts, &process->mounts);
     const char *failure = mount_file_systems();
     if (failure) return failure;
+    kernel_files_after_fork(&worker.kernel_files, 1);
     kernel_files_chdir(&worker.kernel_files, process->cwd);
     worker.kernel_files.umask = process->umask;
 
@@ -1077,6 +1090,7 @@ static const char *restore_fork(const WindowsSnapshotView *view, const ForkThrea
                                      .abi = &guest_abi_x86_64, .memory = &worker.image.memory,
                                      .vdso_sigreturn = process->vdso_sigreturn};
     memcpy(worker.process.actions, process->actions, sizeof(process->actions));
+    if (join_instance()) return "cannot set up the process's instance";
     return NULL;
 }
 
@@ -1533,6 +1547,7 @@ static int start_guest(void) {
     if (error) return reject("cannot load the program into the x86-64 guest");
     worker.process = (KernelProcess){.machine = GUEST_X86_64, .pid = (int32_t)GetCurrentProcessId(),
                                      .abi = &guest_abi_x86_64, .memory = &worker.image.memory};
+    if (join_instance()) return reject("cannot set up the process's instance");
     if ((error = open_process(dispatch_stack + sizeof(dispatch_stack)))) return error;
     if ((error = start_engine())) return error;
 #ifdef ELF_RUNTIME_X86_SHADOW

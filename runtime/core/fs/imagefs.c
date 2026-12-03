@@ -353,6 +353,7 @@ static void file_close(void *object) {
 }
 
 static const KernelFileOps file_ops = {
+    .scope = KSCOPE_PROCESS,
     .read = file_read,
     .pread = file_pread,
     .lseek = file_lseek,

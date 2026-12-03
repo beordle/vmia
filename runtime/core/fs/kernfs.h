@@ -60,8 +60,10 @@ typedef struct {
     // The mount table the process's files are opened from: readlink("/proc/self/fd/N") of a file
     // a mount's file system describes (KernelFsOps.describe_file). kernel_vfs_mount sets it.
     const KernelFiles *mounts;
-    // The path an open host file has, for readlink("/proc/self/fd/N") of the files no mount
-    // describes; optional.
+    // The path an open host file has, for readlink("/proc/self/fd/N") of the files that neither
+    // a mount (KernelFsOps.describe_file) nor the file itself (KernelFileOps.describe) names.
+    // Only the macOS worker, whose files are not on the mount table yet, sets it; it goes away
+    // when that worker's files are. Optional.
     int (*describe_host_fd)(GuestFdResource resource, char *out, size_t cap);
     char exe_path[KERNEL_PATH_MAX];
     // The executable, open: what opening the magic link exe yields; optional.

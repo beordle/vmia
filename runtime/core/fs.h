@@ -135,8 +135,9 @@ typedef struct {
 
 enum { KERNEL_PATH_EMPTY_OK = 1 }; // AT_EMPTY_PATH: "" names dirfd itself
 
-// The absolute guest path of `file`, an open file of any mount's file system that describes its
-// files (KernelFsOps.describe_file). Returns 0, or -LINUX_ENOENT when no mount knows the file.
+// The absolute guest path of `file`, an open file of any mount's file system, or of a mount's
+// lower layer (KernelMount.fallback), that describes its files (KernelFsOps.describe_file).
+// Returns 0, or -LINUX_ENOENT when no mount knows the file.
 int kernel_files_describe_file(const KernelFiles *files, const GuestFdResource *file, char *out, size_t cap);
 
 // The mount a normalized absolute path is in, with the path below the mount's prefix; NULL when
@@ -152,6 +153,11 @@ int kernel_files_fchdir(KernelFiles *files, int fd);
 // Gives what open produced the lowest free descriptor (O_CLOEXEC from kflags), taking it over
 // in every case. Returns the descriptor or a negative errno.
 int kernel_files_install(GuestFdTable *table, KernelOpened *opened, uint64_t kflags);
+// What fork leaves to the open files (KernelFileOps.after_fork): called by a host that forks, in
+// the parent (in_child 0) once the child exists and in the child (in_child 1) before it runs guest
+// code, with the process's files as the child has them. Each open file description is told once,
+// however many descriptors refer to it; in the child, the descriptors of one that fails close.
+void kernel_files_after_fork(KernelFiles *files, int in_child);
 // The open file that open produced, and giving it back without installing it.
 const GuestFdResource *kernel_opened_resource(const KernelOpened *opened);
 void kernel_opened_release(KernelOpened *opened);

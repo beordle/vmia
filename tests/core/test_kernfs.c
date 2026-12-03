@@ -4,8 +4,11 @@
 #include "abi_wire.h"
 #include "check.h"
 #include "errno_map.h"
+#include "epoll.h"
+#include "pipe.h"
 #include "vfs.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -165,6 +168,28 @@ static void check_procfs(KernelVfs *vfs, GuestFdTable *table) {
 
     CHECK_EQ(kernel_vfs_try_stat(vfs, "/proc/missing", 0, &status), -LINUX_ENOENT);
     CHECK_EQ(kernel_vfs_try_mkdir(vfs, "/proc/x", 0755), -LINUX_EPERM);
+
+    // The descriptor links name what is open: a file by its path, any other object as Linux does.
+    char link[64], expected[64];
+    int tmp = (int)kernel_vfs_try_open(vfs, "/tmp/named", 0, KOPEN_RDWR | KOPEN_CREAT, 0600);
+    snprintf(link, sizeof(link), "/proc/self/fd/%d", tmp);
+    int64_t size = kernel_vfs_try_readlink(vfs, link, buffer, sizeof(buffer));
+    CHECK(size == 10 && !memcmp(buffer, "/tmp/named", 10));
+    guest_fd_close(table, tmp);
+    int ends[2];
+    CHECK_EQ(kernel_pipe_create(table, 0, ends), 0);
+    CHECK_EQ(ops_of(table, ends[0])->stat(object_of(table, ends[0]), &status), 0);
+    snprintf(link, sizeof(link), "/proc/self/fd/%d", ends[0]);
+    snprintf(expected, sizeof(expected), "pipe:[%llu]", (unsigned long long)status.ino);
+    size = kernel_vfs_try_readlink(vfs, link, buffer, sizeof(buffer));
+    CHECK(size == (int64_t)strlen(expected) && !memcmp(buffer, expected, strlen(expected)));
+    guest_fd_close(table, ends[0]);
+    guest_fd_close(table, ends[1]);
+    int event = (int)kernel_eventfd_create(table, 0, 0);
+    snprintf(link, sizeof(link), "/proc/self/fd/%d", event);
+    size = kernel_vfs_try_readlink(vfs, link, buffer, sizeof(buffer));
+    CHECK(size == 20 && !memcmp(buffer, "anon_inode:[eventfd]", 20));
+    guest_fd_close(table, event);
 }
 
 static void check_devfs(KernelVfs *vfs, GuestFdTable *table) {
