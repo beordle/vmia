@@ -19,3 +19,4 @@ async-other-owner
 async-socket
 async-socket-rt
 async-urgent
+async-urgent-ahead
