@@ -1,7 +1,13 @@
 #!/bin/sh
 # Build checks that run on any Linux machine. Every refactoring step must pass them.
 #
-#   sh runtime/tools/check_build.sh [--only A,B,...] [OUT_DIR]
+#   sh runtime/tools/check_build.sh [--full | --only A,B,...] [OUT_DIR]
+#
+# Two levels. The default is the development check, run on every change: everything builds on
+# every host (A B C D G W), the unit tests pass (E X), and the Linux worker runs its guests (L);
+# about a minute. --full adds the slow checks that run guests under wine (S N M) and the legacy
+# builds (F H): run it when merging into the main branch, or for a change to the Windows worker,
+# networking or snapshots. --only picks letters.
 #
 # A  core/ compiles with the host C compiler (Linux)
 # B  core/, display/, arch/aarch64/ and macos/ compile for aarch64-macos (zig)
@@ -41,11 +47,14 @@
 set -eu
 
 runtime=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-only=ABCDEFGHWXLSNM
+quick=ABCDEGWXL
+full=ABCDEFGHWXLSNM
+only=$quick
 while [ "$#" -gt 0 ]; do
     case "$1" in
+        --full) only=$full; shift ;;
         --only) only=$(printf '%s' "$2" | tr -d ', '); shift 2 ;;
-        -h|--help) sed -n '2,40p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,46p' "$0"; exit 0 ;;
         -*) printf 'unknown option: %s\n' "$1" >&2; exit 2 ;;
         *) break ;;
     esac

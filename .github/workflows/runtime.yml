@@ -33,7 +33,7 @@ jobs:
           tar -xzf "$RUNNER_TEMP/alpine.tar.gz" -C "$RUNNER_TEMP/alpine"
           echo "ELFRUN_TEST_ROOTFS=$RUNNER_TEMP/alpine" >> "$GITHUB_ENV"
       - name: Build checks and unit tests
-        run: sh runtime/tools/check_build.sh "$RUNNER_TEMP/check"
+        run: sh runtime/tools/check_build.sh --full "$RUNNER_TEMP/check"
       - name: Unit tests with clang
         run: CC=clang sh tests/core/run.sh "$RUNNER_TEMP/unit-clang"
       - name: Unit tests with AddressSanitizer and UndefinedBehaviorSanitizer
