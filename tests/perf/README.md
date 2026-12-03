@@ -1,8 +1,8 @@
 # Performance benchmark suite
 
-Status: **design** (phase 1). Nothing below is implemented yet except the programs that already
-exist in this directory (`calls.c`, `forks.c`, `memory.py`, `pyloop.py`, `run.sh`). Phase 2
-implements it, runs it here and commits the first baseline.
+Status: **implemented** (phase 2). The first full run and its report are in `results/`, the
+gate's baseline in `baseline/`. Where phase 2 had to depart from the phase 1 design, the text below
+says what was done and why.
 
 The claim we want to be able to back with numbers: running a Linux ELF under vmia costs little
 over running it natively, much less than emulating it (QEMU user mode), and less than or about
@@ -18,7 +18,7 @@ machine and build, and how noisy it was. The same suite, cut down, guards agains
 | `calls.c`: call-heavy CPU work (fib, dispatch, interp, unwind), self-timed | kept as is; cases `cpu.fib`, `cpu.dispatch`, `cpu.interp`, `cpu.unwind` |
 | `pyloop.py`: the host's python3 (glibc, dynamic) under the worker | kept; `cpu.py-calls`, `cpu.py-dicts`; the same script also runs on Alpine's python3 in the rootfs |
 | `forks.c` + `memory.py`: RSS/PSS/private/commit of a forked tree | kept; `mem.forks-static`, `mem.forks-dynamic`; `memory.py` becomes importable (its `main` stays for direct use) |
-| `run.sh`: the python3-instances memory section, best-of-3 timing, text output | **replaced** by `bench.py`; its three sections become cases (`mem.python-instances` included), its output becomes JSON. `refactor/perf-shadow.md` is updated to point at the new command |
+| `run.sh`: the python3-instances memory section, best-of-3 timing, text output | **retired**: `bench.py` replaces it; its three sections are cases (`mem.python-instances` included), its output is JSON. `refactor/perf-shadow.md` points at the new command |
 | `ELFRUN_SHADOW_STATS` (one stderr line at `exit_group`) | parsed and attached to every vmia result, from one extra unmeasured run |
 
 New files (phase 2):
@@ -31,6 +31,8 @@ New files (phase 2):
 | `rootfs.py` | builds the benchmark rootfs from the Alpine minirootfs: pinned apk packages and pinned source tarballs, by SHA-256, into a cache directory outside the repository |
 | `micro.c` | one self-timing guest program for the syscall, process, memory, I/O and network cases |
 | `hello.c` | the startup program: writes one line and exits |
+| `app.sh` | the shell-driven real workloads (`app.compile`, `app.compile-j4`, `app.git`), run by the rootfs's own shell |
+| `node_loop.js` | the steady-state part of `app.node` |
 | `baseline/linux-x86_64.json` | the gate's committed baseline |
 | `results/` | committed full runs: the JSON and the generated report |
 
@@ -43,7 +45,8 @@ it isolates; a case that does not isolate something is not worth its run time.
 
 Time from the harness's `posix_spawn` of the command to the first byte on the guest's stdout
 (read through a pipe with `select`), and to exit. The harness's own spawn cost is in every
-comparator's number equally, including native, so it cancels in the ratio.
+comparator's number equally, including native, so it cancels in the ratio. The first byte is the
+case's number (and ratio); the time to exit is recorded beside it (`extra.exit_ms`).
 
 | Case | Program | Isolates |
 | --- | --- | --- |
@@ -51,7 +54,7 @@ comparator's number equally, including native, so it cancels in the ratio.
 | `start.static-pie` | same, static PIE | the same with a relocated image (AOT cache relocation path) |
 | `start.dynamic-musl` | `hello.c` linked against Alpine's musl, run in the rootfs | dynamic loader, a second image, `ELFRUN_ROOT` path resolution |
 | `start.dynamic-glibc` | `hello.c` with the host's cc and glibc | glibc's heavier startup (ifunc resolution, more relocations, more mmaps) |
-| `start.python` | `python3 -c pass` in the rootfs | a large real program: many images, many pages of code |
+| `start.python` | `python3 -c 'print("hello")'` in the rootfs | a large real program: many images, many pages of code |
 
 The AOT engine is measured twice: **cold**, every repetition on a new, empty `ELFRUN_CACHE_DIR`
 (the translate-ahead cost a first run pays), and **warm**, on a cache primed by one unmeasured run.
@@ -92,7 +95,10 @@ warmup batch, and prints `ns/op`. The loop is in the guest, so the comparators' 
 | `mem.python-instances` | four separate python3 processes: what unrelated processes share (AOT code mapped from the cache) |
 
 Memory cases report KiB, not time, and are taken once per repetition from `/proc` on the host
-(`memory.py`). For gVisor and QEMU the tree measured is the host process tree that serves the guest
+(`memory.py`). The case's number is the tree's PSS divided by the number of guest processes (17 for
+the forked trees, 4 for the python instances), so that comparators whose host trees have more or
+fewer processes are compared per guest process; RSS, PSS, private and commit totals are recorded
+beside it. For gVisor and QEMU the tree measured is the host process tree that serves the guest
 (the sandbox and gofer, or the QEMU process), which is the memory the host actually spends.
 
 ### Translator-bound CPU (`cpu.*`)
@@ -135,10 +141,13 @@ would experience them.
 | --- | --- | --- |
 | `app.compile` | `make` of Lua 5.4 (about 35 C files) with Alpine's gcc, `-j1` | a fork/exec-heavy pipeline of short processes (`cc1`, `as`, `ld`) on many images: startup and translation dominate |
 | `app.compile-j4` | the same with `-j4` | the same under parallel processes (shared AOT cache, loopback/process table contention) |
-| `app.python` | `python3 -c pass`, then `pyloop.py` on Alpine's python3 | a large interpreter: startup and steady state |
-| `app.sqlite` | `speedtest1 --size 25` (built in the rootfs from the pinned SQLite source) | a mix of CPU, `pread`/`pwrite` and `fsync` |
+| `app.python` | `pyloop.py` on Alpine's python3 (its bare startup is `start.python`) | a large interpreter: startup and steady state |
+| `app.sqlite` | `speedtest1 --size 25` on a database file in the work directory (built in the rootfs from the pinned SQLite source) | a mix of CPU, `pread`/`pwrite` and `fsync` |
 | `app.git` | in a repository of the Lua tree: `git init`, `add`, `commit`, `status`, `clone` (local, `--no-hardlinks`), `log -p` | many small files, `stat`-heavy, fork/exec of helpers |
-| `app.node` | `node -e 0`, then a small script (JSON round trips and a hot loop) | a JIT: code written at run time, the shadow engine's write watch; included only if it runs under the worker (phase 2 finds out; otherwise SKIP with the reason) |
+| `app.node` | `node_loop.js` (JSON round trips and a hot loop) | a JIT: code written at run time, the shadow engine's write watch |
+
+`app.sqlite`, `app.python` and `app.node` run their one program directly rather than through a
+shell, so that QEMU (which cannot follow `execve`) can run them too.
 
 Pinned versions (Alpine 3.21 main/community, x86-64, as indexed today): gcc 14.2.0-r4, musl-dev
 1.2.5-r12, make 4.4.1-r2, python3 3.12.16-r0, git 2.47.3-r0, nodejs 22.23.5-r0; Lua 5.4.7 and the
@@ -188,9 +197,13 @@ Not every comparator can run every case, and the report says why instead of leav
 - **Interleaving.** Repetitions go round-robin over the configurations of a case (native, vmia
   aot, vmia shadow, runsc, qemu, native, ...), not one configuration after another, so slow drift
   of the machine spreads over all of them instead of landing on one.
-- **CPU pinning.** Single-threaded cases run under `taskset -c K` (one CPU, the same for every
-  comparator; children and sandbox threads inherit it); two-party cases (pingpong, futex, network
-  latency) and `-j4` get a fixed set. Pinning is recorded. This VM has no `isolcpus` and no
+- **CPU pinning.** Single-threaded cases run on one CPU (`sched_setaffinity` in the child before
+  exec, as `taskset -c K` does; the same CPU for every comparator; children inherit it);
+  two-party cases (pingpong, futex, thread, network) get a fixed pair and `-j4` all CPUs. Pinning
+  is recorded. **Exception, found in phase 2:** gVisor runs on all CPUs for every case. Its
+  systrap platform hands each system call from the guest's stub thread to the sentry while the
+  other side spins on another CPU; pinned to one or two CPUs every call becomes scheduler round
+  trips (getpid 23–30 µs here against 3–5 µs unpinned), which measures the pinning, not gVisor. This VM has no `isolcpus` and no
   frequency control (no `cpufreq`), so pinning reduces migration noise but cannot remove other
   tenants; the report says so.
 - **Noise detection.** Three signals, each recorded with the run:
@@ -211,7 +224,9 @@ Not every comparator can run every case, and the report says why instead of leav
   `ELFRUN_SHADOW_STATS=1` (stats are printed at `exit_group`, so this run is not timed); the parsed
   fields (`blocks`, `image_blocks`, `lookups`, `indirect_misses`, bank and metadata bytes, cache
   hits) are attached to the result. Overheads are explained from these, not guessed.
-- **Profiles.** `bench.py run --profile` samples one configuration with `perf record -e cpu-clock`.
+- **Profiles.** `bench.py run --perf-record LABEL...` samples one extra run of each named
+  configuration (for example `vmia-shadow`) per case with `perf record -e cpu-clock`, keeps the
+  `perf report` in `OUT/profiles/` and attaches the hottest symbols to the result.
   This VM exposes no hardware PMU (cycles, instructions and branch-misses are "not supported"), so
   only time sampling is available here: it attributes time to worker functions (dispatch,
   trampolines, the kernel layer) versus translated code (anonymous executable memory), which is
@@ -297,7 +312,7 @@ The gate does not run on `windows-wine`.
 
 ### Full run and report
 
-`bench.py run --profile full --out DIR` runs the matrix above and writes `DIR/results.json`;
+`bench.py run --matrix full --out DIR` runs the matrix above and writes `DIR/results.json`;
 `bench.py report DIR/results.json` writes Markdown: the run's metadata; a table per group with one
 row per case and columns for native (absolute), then each comparator as ratio (median, with p95 in
 small print), noisy results marked, `n/a` with its reason; the engine statistics next to each vmia
@@ -323,17 +338,23 @@ conventions rather than code:
   packages, rootfs recipes), the `app.*` cases should take them from there instead of `rootfs.py`
   keeping its own list. Until then `rootfs.py` owns the benchmark rootfs.
 
-## Running it (phase 2)
+## Running it
 
 ```sh
-# One-time: the benchmark rootfs (needs network; cached outside the repository)
+# One-time: the benchmark rootfs and the pinned gVisor release (needs network and root; cached
+# outside the repository, every download checked against its SHA-256)
 python3 tests/perf/rootfs.py --cache ~/.cache/vmia-perf
 
-# Full run and report
-ZIG=... python3 tests/perf/bench.py run --profile full --out OUT --rootfs ~/.cache/vmia-perf/rootfs \
-    --runsc PATH --qemu qemu-x86_64 --wine wine
-python3 tests/perf/bench.py report OUT/results.json > OUT/report.md
+# Full run and report (as root; --rootfs and --runsc default to the cache above). On a KVM host,
+# add --firecracker BIN --kernel VMLINUX.
+ZIG=... WINEPREFIX=... python3 tests/perf/bench.py run --matrix full --out OUT
+python3 tests/perf/bench.py report OUT/results.json --out OUT/report.md
 
-# The gate, as check P runs it
+# Some cases only, fewer comparators, a perf profile of one configuration
+ZIG=... python3 tests/perf/bench.py run --matrix main --cases sys proc.fork-exec --perf-record vmia-shadow --out OUT
+
+# The gate, as check P runs it; --update rewrites baseline/linux-x86_64.json from the run
 ZIG=... python3 tests/perf/bench.py gate --out OUT
 ```
+
+`bench.py list` prints the cases with their roots, timing and the comparators they are n/a for.

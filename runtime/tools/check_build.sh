@@ -21,6 +21,11 @@
 # N  Windows x64 shadow worker sends guest sockets through a SOCKS5 server under wine
 #    (tests/net/run.sh; L runs the same cases with the Linux worker). Skipped where wine or
 #    python3 is missing.
+# P  performance gate (tests/perf/bench.py gate): a fixed subset of the benchmark suite, native
+#    and the Linux worker's engines, each case's ratio to native compared with
+#    tests/perf/baseline/linux-x86_64.json; fails above 1.75x the baseline ratio after a retry,
+#    warns above 1.25x. Skipped where L is, and when not root (native cases run in a chroot).
+#    Not in the default set: run it with --only P (tests/perf/README.md says why).
 #
 # Environment:
 #   ZIG        zig executable (default: zig on PATH). Version 0.15.2 is known to work:
@@ -37,7 +42,7 @@ only=ABCDEFGHWXLSN
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --only) only=$(printf '%s' "$2" | tr -d ', '); shift 2 ;;
-        -h|--help) sed -n '2,31p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,37p' "$0"; exit 0 ;;
         -*) printf 'unknown option: %s\n' "$1" >&2; exit 2 ;;
         *) break ;;
     esac
@@ -305,6 +310,25 @@ if want N; then
         else
             sed 's/^/    /' "$out/N.log" | tail -n 40
             fail N "guest sockets under wine"
+        fi
+    fi
+fi
+
+if want P; then
+    if [ "$(uname -s)" != Linux ] || [ "$(uname -m)" != x86_64 ]; then
+        skip P "needs an x86-64 Linux host"
+    elif [ "$(id -u)" != 0 ]; then
+        skip P "needs root"
+    elif ! command -v python3 >/dev/null 2>&1; then
+        skip P "python3 not found"
+    elif need_zig P; then
+        if ZIG="$zig" CC="$cc" python3 "$runtime/../tests/perf/bench.py" gate --out "$out/P" >"$out/P.log" 2>&1; then
+            grep '^gate: \(warning\|improved\)' "$out/P.log" | sed 's/^/  /' || true
+            pass P
+        else
+            grep '^gate: ' "$out/P.log" | sed 's/^/    /'
+            tail -n 20 "$out/P.log" | grep -v '^gate: ' | sed 's/^/    /'
+            fail P "performance gate"
         fi
     fi
 fi

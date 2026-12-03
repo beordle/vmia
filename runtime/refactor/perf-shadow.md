@@ -4,13 +4,20 @@
 
 ## 测量手段
 
-- **基准程序**：`tests/perf/run.sh [OUT_DIR]`，只在 x86-64 Linux 宿主上运行（与 `check L` 相同的条件）。它构建 Linux worker，然后：
+- **基准程序**：`tests/perf/bench.py`（基准套件，设计和用法见 `tests/perf/README.md`），只在 x86-64 Linux 宿主上运行（与 `check L` 相同的条件）。本文用到的几组用例：
+
+  ```sh
+  ZIG=... python3 tests/perf/bench.py run --matrix main --cases cpu mem --out OUT
+  python3 tests/perf/bench.py report OUT/results.json
+  ```
+
+  `cpu.*`（`calls.c` 和 `pyloop.py`）、`mem.forks-static`、`mem.forks-dynamic`（`forks.c`）、`mem.python-instances`，每项预热 1 次后重复 10 次，报告中位数和 p95，与 native 的比值，以及每个 vmia 配置一次不计时运行的 `ELFRUN_SHADOW_STATS`。它取代了原来的 `tests/perf/run.sh`；下文第 1–4 步的数字是用 `run.sh` 测得的（每项取 3 次中最快值），口径如下：
   - `calls.c`（静态 musl，非 PIE）：`fib`（递归，每个节点一次 call 和一次 ret）、`dispatch`（函数指针表上的间接调用，随机目标）、`interp`（字节码解释器：每条指令一个 switch，即经跳转表的间接跳转，外加算术函数调用）、`unwind`（setjmp/longjmp 跳出嵌套调用：一批永不发生的返回）。
   - `pyloop.py`：宿主自带的 `python3`（动态链接、非 PIE、6.7 MB 代码）经 worker 运行，`py-calls` 是递归函数调用，`py-dicts` 是字典和排序。代表大型、真实的调用密集程序。
-  - 每项跑 `PERF_REPEAT`（默认 3）次取最快值。AOT 先跑一遍填缓存（不计时），之后的运行从缓存加载。
+  - （`run.sh`）每项跑 3 次取最快值。AOT 先跑一遍填缓存（不计时），之后的运行从缓存加载。
   - `forks.c`：父进程 fork N 个（默认 16）子进程，每个跑一点 C 库代码后挂起；全部就绪后对整个进程树求和（`tests/perf/memory.py`）：`rss`、`pss`、`private`（私有页）和 `commit`（私有可写映射的大小，即 Linux 计入 `Committed_AS` 的部分）。`committed_delta` 是启动前后系统 `Committed_AS` 的差，受机器上其他进程干扰，只作旁证。
 - **引擎统计**：`X86ShadowStats` 新增 `bank_bytes_reserved`、`bank_bytes_committed`、`metadata_bytes`（块、链接、写监视页记录占用的堆内存；查找表另有固定 1 MiB）、`lookups`（引擎 C 代码里的查找次数）和 `indirect_misses`（翻译代码的内联探测落空、进入 `x86_64_shadow_dispatch_indirect` 的次数）。`x86_shadow_print_stats` 打印一行；Linux worker 在 `ELFRUN_SHADOW_STATS` 设置时于 guest 调用 `exit_group` 前打印，Windows worker 的 `--stats` 改为调用同一函数。
-- 内联探测命中（单元格命中、查找表命中）不计数：计数要在翻译代码里加内存写，会改变被测对象。宿主上没有 `perf`，分支预测失败率无法直接读到，下文的结论来自对照实验。
+- 内联探测命中（单元格命中、查找表命中）不计数：计数要在翻译代码里加内存写，会改变被测对象。这台虚拟机不暴露硬件 PMU（`perf` 只有 `cpu-clock` 采样，`bench.py run --perf-record` 用它），分支预测失败率无法直接读到，下文的结论来自对照实验。
 
 测量机器：4 核 Intel Xeon 2.3 GHz 虚拟机，16 GiB 内存。同一机器上还有其他任务在跑，时间有约 ±10% 的噪声；下面每组数字都是同一时段内连续测得的。
 
@@ -117,7 +124,7 @@
 | py-calls | 12.9 | 169.2 | 13.5 |
 | py-dicts | 121.9 | 442.6 | 198.1（单独测 112–168） |
 
-4 个独立的 python3 进程同时运行（`run.sh` 的"python3 instances"一节，KiB，含 4 个 shell 子进程）：
+4 个独立的 python3 进程同时运行（当时 `run.sh` 的"python3 instances"一节，现在是 `mem.python-instances`；KiB，含 4 个 shell 子进程）：
 
 | 引擎 | 版本 | rss | pss | private | commit |
 | --- | --- | --- | --- | --- | --- |

@@ -1,5 +1,5 @@
-// Guest benchmark for tests/perf/run.sh: call-heavy code, where a translator pays for every
-// return and indirect branch. Each workload prints its name, a checksum (the same under every
+// Guest benchmark for tests/perf/bench.py (cpu.*): call-heavy code, where a translator pays for
+// every return and indirect branch. Each workload prints its name, a checksum (the same under every
 // engine) and the milliseconds it took.
 //
 //   calls [WORKLOAD [SCALE]]   WORKLOAD is fib, dispatch, interp, unwind or all (the default);
