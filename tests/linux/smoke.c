@@ -1341,6 +1341,13 @@ static void check_shared_mappings(void) {
     int grown = view != MAP_FAILED && ftruncate(fd, size + page) == 0 && !memcmp(view, "parent", 6);
     int shortened = view != MAP_FAILED && munmap(view, page) == 0 && ftruncate(fd, page) == 0;
     report("mmap-shared-truncate", grown && shortened && lseek(fd, 0, SEEK_END) == (off_t)page, "ftruncate");
+
+    // A file that ends inside a page: the mapping is that whole page, zeros past the end.
+    view = ftruncate(fd, 100) == 0 ? mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
+    int partial = view != MAP_FAILED && !memcmp(view, "parent", 6) && view[100] == 0 && view[page - 1] == 0;
+    if (partial) memcpy(view + 94, "inside", 6);
+    partial = partial && pread(fd, text, 6, 94) == 6 && !memcmp(text, "inside", 6) && munmap(view, page) == 0;
+    report("mmap-shared-partial-page", partial, "a mapping of a file that ends inside a page");
     close(readonly);
     close(other);
     close(fd);

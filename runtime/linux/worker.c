@@ -17,7 +17,10 @@
 // ELFRUN_EGRESS is where the guest's network traffic goes (core/net/egress.h): direct (the
 // default), deny, or socks5://[USER[:PASSWORD]@]HOST:PORT. The guest's loopback is the instance's
 // own (core/net/loopback.h); ELFRUN_PUBLISH lists the ports the host reaches it at, as docker -p
-// takes them: [ADDRESS:]HOST_PORT:GUEST_PORT[/tcp|/udp], separated by commas.
+// takes them: [ADDRESS:]HOST_PORT:GUEST_PORT[/tcp|/udp], separated by commas. ELFRUN_DNS is what
+// becomes of the guest's DNS queries (core/net/dns.h), for example
+// ELFRUN_DNS='*.ads.example nxdomain; fake-ip:198.18.0.0/15', or rules:FILE; unset, none is
+// intercepted (configure_egress).
 //
 // ELFRUN_ROOT is the host directory that is the guest's root file system, the host's own root
 // when unset. The guest cannot leave it (host/posix/dir_fs.h). /proc, /sys and /dev are the
@@ -78,6 +81,7 @@
 #include "../core/host.h"
 #include "../core/instance.h"
 #include "../core/mm.h"
+#include "../core/net/dns.h"
 #include "../core/net/egress.h"
 #include "../core/snapshot.h"
 #include "../core/socket.h"
@@ -237,7 +241,7 @@ static int64_t map(const uint64_t args[6]) {
     if (!(args[3] & MAP_ANONYMOUS)) {
         const GuestFdResource *file = guest_fd_get(&worker.files, (int)(uint32_t)args[4]);
         if (!file) return -LINUX_EBADF;
-        if ((fd = host_file_fd(file)) < 0) return -LINUX_ENODEV;
+        if ((fd = host_file_fd(guest_resource_host_file(file))) < 0) return -LINUX_ENODEV;
     }
     return linux_memory_map(&worker.space, args, fd);
 }
@@ -675,6 +679,14 @@ static const KernelProcessTableHost table_host = {
     .yield = yield_host, .alive = host_alive, .wait = wait_children, .collect = reap_host_children,
     .notify = notify_parent};
 
+// Instance.open_handle: a descriptor is a host file as it is; its own status flags say how it
+// reads and writes, so `kflags` adds nothing.
+static int open_handle(Instance *instance, int64_t handle, uint64_t kflags, GuestFdResource *out) {
+    (void)instance;
+    (void)kflags;
+    return host_file_open((int)handle, NULL, &kernel_block_hooks, out);
+}
+
 // The instance: its process table and loopback network, in memory that the broker and every
 // worker share, which the broker formats before it forks this process, its first.
 static void open_instance(void) {
@@ -684,6 +696,7 @@ static void open_instance(void) {
     linux_broker_start(shared, &table_host);
     if (kernel_local_instance_init(&worker.instance, shared, 0, &table_host, NULL)) fail("cannot open the process table");
     worker.instance.instance.import_handle = linux_broker_import;
+    worker.instance.instance.open_handle = open_handle;
     worker.process.instance = &worker.instance.instance;
     worker.process.futex_words = &host_words;
 }
@@ -940,7 +953,7 @@ static int64_t test_handle(const uint64_t args[6]) {
     int64_t fd;
     int error = instance->import_handle(instance, (int32_t)args[2], (int64_t)args[3], &fd);
     GuestFdResource file;
-    if (!error) error = host_file_open((int)fd, NULL, &kernel_block_hooks, &file);
+    if (!error) error = instance->open_handle(instance, fd, KOPEN_RDWR, &file);
     return error ? error : guest_fd_add(&worker.files, file, GUEST_FD_CLOEXEC);
 }
 
@@ -1127,18 +1140,58 @@ static void mount_file_systems(void) {
     if (!worker.root.confined && getcwd(directory, sizeof(directory))) kernel_files_chdir(files, directory);
 }
 
+// The text of a DNS rules file (ELFRUN_DNS=rules:FILE); fails the worker when it cannot be read.
+static char *read_dns_rules(const char *path) {
+    enum { RULES_MAX = 1 << 20 };
+    FILE *file = fopen(path, "rb");
+    char *text = file ? malloc(RULES_MAX + 1) : NULL;
+    size_t size = text ? fread(text, 1, RULES_MAX + 1, file) : 0;
+    const char *wrong = !text || ferror(file) ? strerror(errno)
+                      : size > RULES_MAX      ? "larger than 1 MiB"
+                      : memchr(text, 0, size) ? "not text"
+                                              : NULL;
+    if (file) fclose(file);
+    if (wrong) {
+        fprintf(stderr, "elfrun-linux: ELFRUN_DNS: cannot read the rules file %s: %s\n", path, wrong);
+        _exit(EXIT_WORKER_FAILURE);
+    }
+    text[size] = 0;
+    return text;
+}
+
 // ELFRUN_EGRESS says where the guest's network traffic goes (kernel_egress_parse); unset, it goes
 // directly. The setting may hold a proxy's credentials, so it leaves the environment the guest
 // starts with, and its text is wiped from the worker's memory.
+//
+// ELFRUN_DNS is the DNS rules (kernel_egress_set_dns, core/net/dns.h), or rules:FILE for a file of
+// them; unset, every query is routed as any datagram. fake-ip's names go in the instance's table,
+// which every worker of the instance shares (open_process_table).
 static void configure_egress(void) {
     char *spec = getenv("ELFRUN_EGRESS");
     const char *message = kernel_egress_parse(spec, &worker.egress);
     if (message) fail(message);
-    worker.instance.instance.egress = kernel_egress_of(&worker.egress);
     if (spec) {
         memset(spec, 0, strlen(spec));
         unsetenv("ELFRUN_EGRESS");
     }
+    const char *dns = getenv("ELFRUN_DNS");
+    const char *path = dns ? kernel_dns_rules_file(dns) : NULL;
+    char *rules = path ? read_dns_rules(path) : NULL;
+    unsigned line = 0;
+    message = kernel_egress_set_dns(&worker.egress, rules ? rules : dns, &line);
+    free(rules);
+    if (!message) {
+        line = 0;
+        message = kernel_egress_attach(&worker.egress, worker.instance.instance.dns_map);
+    }
+    if (message) {
+        if (line) fprintf(stderr, "elfrun-linux: ELFRUN_DNS%s%s, line %u: %s\n", path ? " " : "", path ? path : "", line,
+                          message);
+        else fprintf(stderr, "elfrun-linux: ELFRUN_DNS: %s\n", message);
+        _exit(EXIT_WORKER_FAILURE);
+    }
+    unsetenv("ELFRUN_DNS");
+    worker.instance.instance.egress = kernel_egress_of(&worker.egress);
 }
 
 // The lowest address any mapping of this process starts at. The worker (a PIE), its heap,

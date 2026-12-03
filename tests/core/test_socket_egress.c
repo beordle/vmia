@@ -1,6 +1,7 @@
 // Guest sockets and the instance's egress handler (core/socket.c, core/net/egress.h): the handler
 // is asked for destinations that are not local, its refusals are the calls' errors, and the DNS
-// hook's answers are received as datagrams from the name server.
+// hook's answers are received as datagrams from the name server, or as framed replies on a TCP
+// connection to it (the stream answer path).
 
 #include "check.h"
 
@@ -30,6 +31,7 @@ static const KernelBlockHooks no_hooks;
 static int routed;          // destinations the handler was asked about
 static int answered;        // queries the DNS hook answered
 static KernelNetEndpoint last_server;
+static KernelEgressTransport last_transport;
 
 static void test_route(const KernelEgress *egress, KernelEgressTransport transport, KernelNetEndpoint *destination,
                        KernelEgressRoute *route) {
@@ -39,16 +41,19 @@ static void test_route(const KernelEgress *egress, KernelEgressTransport transpo
     (void)destination;
 }
 
-static int64_t test_dns(const KernelEgress *egress, const KernelNetEndpoint *server, const uint8_t *query, size_t size,
-                        uint8_t *answer, size_t capacity) {
+// Answers a query that starts with 'Q', drops one that starts with 'D', passes any other on.
+static int test_dns(const KernelEgress *egress, const uint8_t *query, size_t size, KernelEgressDns *dns) {
     (void)egress;
-    if (size < 1 || query[0] != 'Q') return 0; // not ours: routed as any datagram
-    last_server = *server;
+    if (size >= 1 && query[0] == 'D') return KERNEL_EGRESS_DNS_DROP;
+    if (size < 1 || query[0] != 'Q') return KERNEL_EGRESS_DNS_PASS; // not ours: routed as any datagram
+    last_server = dns->server;
+    last_transport = dns->transport;
     ++answered;
     static const char reply[] = "answer";
-    if (capacity < sizeof(reply) - 1) return -LINUX_EMSGSIZE;
-    memcpy(answer, reply, sizeof(reply) - 1);
-    return (int64_t)sizeof(reply) - 1;
+    if (dns->capacity < sizeof(reply) - 1) return -LINUX_EMSGSIZE;
+    memcpy(dns->answer, reply, sizeof(reply) - 1);
+    dns->size = sizeof(reply) - 1;
+    return KERNEL_EGRESS_DNS_ANSWER;
 }
 
 static const KernelEgress handler = {.route = test_route, .dns_query = test_dns};
@@ -122,19 +127,70 @@ int main(void) {
     memcpy(guest.data, "other", 5);
     CHECK_EQ(call(GUEST_SENDTO, (uint64_t)udp, at(guest.data), 5, 0, at(guest.address), 16), -LINUX_EACCES);
     CHECK_EQ(routed, 2);
-    // A UDP connect is routed too, and the connected peer's queries reach the hook.
-    CHECK_EQ(call(GUEST_CONNECT, (uint64_t)udp, at(guest.address), 16, 0, 0, 0), -LINUX_EACCES);
-    CHECK_EQ(routed, 3);
-    put_inet("127.0.0.53", 53); // a local name server: not routed, but its queries reach the hook
+    // One the hook drops is sent, as far as the guest sees, and nothing comes back.
+    memcpy(guest.data, "Drop", 4);
+    CHECK_EQ(call(GUEST_SENDTO, (uint64_t)udp, at(guest.data), 4, 0, at(guest.address), 16), 4);
+    CHECK_EQ(routed, 2);
+    CHECK_EQ(call(GUEST_RECVFROM, (uint64_t)udp, at(guest.data), sizeof(guest.data), 0, 0, 0), -LINUX_EAGAIN);
+    // A UDP connect to a name server is not routed: each query the connected socket sends reaches
+    // the hook, which decides where it goes; one it passes on is routed then.
     CHECK_EQ(call(GUEST_CONNECT, (uint64_t)udp, at(guest.address), 16, 0, 0, 0), 0);
+    CHECK_EQ(routed, 2);
     memcpy(guest.data, "Q2", 2);
     CHECK_EQ(call(GUEST_SENDTO, (uint64_t)udp, at(guest.data), 2, 0, 0, 0), 2);
     CHECK_EQ(answered, 2);
-    CHECK_EQ(routed, 3);
-    CHECK(!memcmp(last_server.address, "\x7f\x00\x00\x35", 4));
+    CHECK_EQ(routed, 2);
+    CHECK(!memcmp(last_server.address, "\xc0\x00\x02\x35", 4));
     guest.address_length = sizeof(guest.address);
     CHECK_EQ(call(GUEST_GETPEERNAME, (uint64_t)udp, at(guest.address), at(&guest.address_length), 0, 0, 0), 0);
-    CHECK(!memcmp(guest.address + 2, "\x00\x35\x7f\x00\x00\x35", 6));
+    CHECK(!memcmp(guest.address + 2, "\x00\x35\xc0\x00\x02\x35", 6));
+    CHECK_EQ(call(GUEST_RECVFROM, (uint64_t)udp, at(guest.data), sizeof(guest.data), 0, 0, 0), 6);
+    memcpy(guest.data, "other", 5);
+    CHECK_EQ(call(GUEST_SENDTO, (uint64_t)udp, at(guest.data), 5, 0, 0, 0), -LINUX_EACCES);
+    CHECK_EQ(routed, 3);
+    // Any other UDP connect is routed.
+    put_inet("192.0.2.1", 123);
+    CHECK_EQ(call(GUEST_CONNECT, (uint64_t)udp, at(guest.address), 16, 0, 0, 0), -LINUX_EACCES);
+    CHECK_EQ(routed, 4);
+
+    // A TCP connection to a name server is answered by the kernel: connect succeeds without a
+    // route, and each framed query written is answered by a framed reply to read.
+    int dns_tcp = (int)call(GUEST_SOCKET, 2, 1, 0, 0, 0, 0);
+    CHECK(dns_tcp >= 0);
+    put_inet("192.0.2.53", 53);
+    CHECK_EQ(call(GUEST_CONNECT, (uint64_t)dns_tcp, at(guest.address), 16, 0, 0, 0), 0);
+    CHECK_EQ(routed, 4);
+    CHECK_EQ(call(GUEST_CONNECT, (uint64_t)dns_tcp, at(guest.address), 16, 0, 0, 0), -LINUX_EISCONN);
+    // Two queries, the second split across writes: "\0\2Q3" "\0\3Q" "45".
+    memcpy(guest.data, "\0\2Q3\0\3Q", 7);
+    CHECK_EQ(call(GUEST_SENDTO, (uint64_t)dns_tcp, at(guest.data), 7, 0, 0, 0), 7);
+    CHECK_EQ(answered, 3);
+    CHECK_EQ(last_transport, KERNEL_EGRESS_STREAM);
+    memcpy(guest.data, "45", 2);
+    CHECK_EQ(call(GUEST_SENDTO, (uint64_t)dns_tcp, at(guest.data), 2, 0, 0, 0), 2);
+    CHECK_EQ(answered, 4);
+    memset(guest.data, 0, sizeof(guest.data));
+    CHECK_EQ(call(GUEST_RECVFROM, (uint64_t)dns_tcp, at(guest.data), 16, 0, 0, 0), 16);
+    CHECK(!memcmp(guest.data, "\0\6answer\0\6answer", 16));
+    guest.address_length = sizeof(guest.address);
+    CHECK_EQ(call(GUEST_GETPEERNAME, (uint64_t)dns_tcp, at(guest.address), at(&guest.address_length), 0, 0, 0), 0);
+    CHECK(!memcmp(guest.address + 2, "\x00\x35\xc0\x00\x02\x35", 6));
+    guest.address_length = sizeof(guest.address);
+    CHECK_EQ(call(GUEST_GETSOCKNAME, (uint64_t)dns_tcp, at(guest.address), at(&guest.address_length), 0, 0, 0), 0);
+    CHECK_EQ(guest.address_length, 16);
+    CHECK_EQ(guest.address[0], 2);
+    // A query the hook passes on is exchanged along the route, which refuses it: SERVFAIL comes back.
+    // "a" IN A, id 0x1234.
+    static const char query[] = "\0\23" "\x12\x34\1\0\0\1\0\0\0\0\0\0" "\1" "a" "\0" "\0\1\0\1";
+    memcpy(guest.data, query, sizeof(query) - 1);
+    CHECK_EQ(call(GUEST_SENDTO, (uint64_t)dns_tcp, at(guest.data), sizeof(query) - 1, 0, 0, 0), 21);
+    CHECK_EQ(routed, 5);
+    memset(guest.data, 0, sizeof(guest.data));
+    CHECK_EQ(call(GUEST_RECVFROM, (uint64_t)dns_tcp, at(guest.data), sizeof(guest.data), 0, 0, 0), 21);
+    CHECK(!memcmp(guest.data, "\0\23\x12\x34", 4));
+    CHECK_EQ(guest.data[4] & 0x80, 0x80); // a response
+    CHECK_EQ(guest.data[5] & 0xf, 2);     // SERVFAIL
+    guest_fd_close(&files, dns_tcp);
 
     guest_fd_close(&files, udp);
     guest_fd_close(&files, tcp);

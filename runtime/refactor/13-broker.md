@@ -437,9 +437,11 @@ In order of value; none of it is in this work:
 - **The member keeps the FUSE work's shape** (four arguments). The reply's
   `KERNEL_BROKER_REOPENED` travels on the wire, but the member does not pass it on: passthrough's
   positioned I/O does not mind a new open; `SCM_RIGHTS`, which does, adds it when it comes.
-- **FUSE passthrough is offered** on both workers (12-fuse.md, section 9), and a daemon's
-  backing files register (`tests/linux/fuse.c`); a passthrough open does not use the imported
-  handle yet.
+- **FUSE passthrough works** on both workers (12-fuse.md, section 9): a daemon's backing files
+  register, and a passthrough open imports the backing file into the client's process and does
+  its reads, writes and mappings there (`tests/linux/fuse.c` counts the daemon's READ and WRITE
+  requests). The imported handle becomes an open file through a second member,
+  `Instance.open_handle`, which the test-only import uses too.
 - **Tests:** `tests/core/test_broker.c` (the form, the membership rules, what reaches the host);
   `tests/linux/broker.c` with `tests/linux/run.sh` (import from a sibling, an unknown pid, a closed
   descriptor, an ended process, a forged table entry in a second instance refused, the second

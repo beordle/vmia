@@ -521,6 +521,11 @@ typedef struct {
     uint64_t nodeid;
     int directory;
     uint64_t kflags;  // KOPEN_*, as F_SETFL changes them
+    // FOPEN_PASSTHROUGH: the daemon's backing file, imported into this process (open_backing),
+    // which reads, writes and mappings use instead of the daemon; else no ops. Its own offset is
+    // shared with the daemon's descriptor, so only pread and pwrite are used, at the open file's
+    // offset (the record's).
+    GuestFdResource backing;
     char path[];      // inside the file system, "/a/b"
 } FuseFile;
 
@@ -528,14 +533,18 @@ static KernelFuseFile record_of(FuseFile *file) { return kernel_fuse_file_get(&f
 
 static int file_after_fork(void *object, int in_child) {
     FuseFile *file = object;
+    const KernelFileOps *backing = file->backing.ops;
+    int error = backing && backing->after_fork ? backing->after_fork(file->backing.metadata, in_child) : 0;
     // The child holds the shared open file too: RELEASE waits for its close as well.
-    return in_child && file->record ? kernel_fuse_file_hold(&file->fs->conn, file->record) : 0;
+    if (!error && in_child && file->record) error = kernel_fuse_file_hold(&file->fs->conn, file->record);
+    return error;
 }
 
 static int64_t file_pread(void *object, void *buffer, size_t length, int64_t offset) {
     FuseFile *file = object;
     if (!file->record) return -LINUX_EBADF;
     if (file->directory) return -LINUX_EISDIR;
+    if (file->backing.ops) return file->backing.ops->pread(file->backing.metadata, buffer, length, offset);
     KernelFuseConnRecord connection;
     int error = kernel_fuse_conn_record(&file->fs->conn, &connection);
     if (error) return error;
@@ -560,6 +569,11 @@ static int64_t file_pwrite(void *object, const void *buffer, size_t length, int6
     FuseFile *file = object;
     if (!file->record) return -LINUX_EBADF;
     if ((file->kflags & KOPEN_ACCMODE) == KOPEN_RDONLY) return -LINUX_EBADF;
+    if (file->backing.ops) {
+        int64_t written = file->backing.ops->pwrite(file->backing.metadata, buffer, length, offset);
+        if (written > 0) changed(file->fs, 0);
+        return written;
+    }
     KernelFuseConnRecord connection;
     int error = kernel_fuse_conn_record(&file->fs->conn, &connection);
     if (error) return error;
@@ -586,7 +600,14 @@ static int64_t file_pwrite(void *object, const void *buffer, size_t length, int6
     return (int64_t)done;
 }
 
+// The file's size: the backing file's for a passthrough open, whose writes the daemon never sees.
 static int64_t file_size(FuseFile *file, int64_t *size) {
+    if (file->backing.ops) {
+        KernelStat status;
+        int error = file->backing.ops->stat(file->backing.metadata, &status);
+        if (!error) *size = status.size;
+        return error;
+    }
     KernelFuseFile shared = record_of(file);
     FuseAttr attr;
     int error = getattr(file->fs, file->nodeid, &shared.fh, &attr);
@@ -718,6 +739,11 @@ static int file_stat(void *object, KernelStat *out) {
     KernelFuseFile shared = file->record ? record_of(file) : (KernelFuseFile){0};
     int error = getattr(file->fs, file->nodeid, file->record && !file->directory ? &shared.fh : NULL, &attr);
     if (!error) stat_of(file->fs, &attr, out);
+    KernelStat backing;
+    if (!error && file->backing.ops && !file->backing.ops->stat(file->backing.metadata, &backing)) {
+        out->size = backing.size; // as Linux's inode after a passthrough write
+        out->blocks = backing.blocks;
+    }
     return error;
 }
 
@@ -756,9 +782,17 @@ static int file_utimens(void *object, const KernelTimespec times[2]) {
     return body.valid ? setattr(file->fs, file->nodeid, &body) : 0;
 }
 
+// A mapping of a passthrough open maps the backing file.
+static const GuestFdResource *file_host_file(void *object) {
+    FuseFile *file = object;
+    return file->backing.ops ? &file->backing : NULL;
+}
+
 static void file_close(void *object) {
     FuseFile *file = object;
     FuseFs *fs = file->fs;
+    // This process's copy of the backing file; the daemon's stays until its BACKING_CLOSE.
+    if (file->backing.ops) guest_resource_close(file->backing);
     if (file->record) {
         KernelFuseFile shared = record_of(file);
         // FLUSH with each close (refactor/12-fuse.md, section 6: once per open file in a process).
@@ -796,8 +830,21 @@ static const KernelFileOps file_ops = {
     .chmod = file_chmod,
     .chown = file_chown,
     .utimens = file_utimens,
+    .host_file = file_host_file,
     .close = file_close,
 };
+
+// FOPEN_PASSTHROUGH: backing file `id`, open in the daemon's process, imported into this one and
+// made a host file (refactor/12-fuse.md, section 9). Each process imports its own copy.
+static int open_backing(FuseFs *fs, int32_t id, uint64_t kflags, GuestFdResource *out) {
+    Instance *instance = fs->conn.instance;
+    KernelFuseBacking backing;
+    // A daemon that names no registered backing file broke the protocol.
+    if (!instance->import_handle || kernel_fuse_backing_get(&fs->conn, id, &backing)) return -LINUX_EIO;
+    int64_t handle;
+    int error = instance->import_handle(instance, backing.owner, backing.handle, &handle);
+    return error ? error : instance->open_handle(instance, handle, kflags, out);
+}
 
 static int make_file(FuseFs *fs, const Found *found, const char *path, uint64_t kflags, int directory,
                      const KernelFuseFile *shared, KernelOpened *out) {
@@ -807,14 +854,16 @@ static int make_file(FuseFs *fs, const Found *found, const char *path, uint64_t 
     *file = (FuseFile){.fs = fs, .nodeid = found->nodeid, .directory = directory, .kflags = kflags};
     file->path[0] = '/';
     memcpy(file->path + 1, path, length + 1);
-    if (shared) {
-        int record = kernel_fuse_file_new(&fs->conn, shared);
-        if (record < 0) {
-            free(file);
-            return record;
-        }
-        file->record = record;
+    int error = 0;
+    if (shared && !directory && (shared->open_flags & FOPEN_PASSTHROUGH))
+        error = open_backing(fs, shared->backing_id, kflags, &file->backing);
+    int record = shared && !error ? kernel_fuse_file_new(&fs->conn, shared) : 0;
+    if (error || record < 0) {
+        if (file->backing.ops) guest_resource_close(file->backing);
+        free(file);
+        return error ? error : record;
     }
+    file->record = record;
     fs_ref(fs);
     *out = (KernelOpened){.resource = {.metadata = file, .kind = GUEST_FILE_KERNEL, .ops = &file_ops}};
     return 0;
@@ -844,9 +893,8 @@ static int open_found(FuseFs *fs, const Found *found, const char *path, uint64_t
     int no_open = result == -LINUX_ENOSYS && (connection.flags & (directory ? FUSE_NO_OPENDIR_SUPPORT
                                                                               : FUSE_NO_OPEN_SUPPORT));
     if (result < 0 && !no_open) return (int)result;
-    // FOPEN_PASSTHROUGH: offered only with a broker (Instance.import_handle); until the imported
-    // handle becomes this process's open file (refactor/12-fuse.md, section 9) the daemon still
-    // answers READ and WRITE for it.
+    // FOPEN_PASSTHROUGH (offered only with a broker, Instance.import_handle): make_file imports
+    // the backing file, and the daemon answers no READ or WRITE of this open.
     KernelFuseFile shared = {.fh = opened.fh, .nodeid = found->nodeid, .open_flags = opened.open_flags,
                              .daemon_flags = linux_open_flags(fs, kflags), .backing_id = opened.backing_id,
                              .directory = (uint32_t)directory,

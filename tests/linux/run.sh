@@ -534,6 +534,17 @@ snapshot_run "$test_name" 'count 5' env ELFRUN_CPU=host ELFRUN_SNAPSHOT_SAME_CPU
 expect "$test_name" 0 "$worker" --restore "$out/$test_name.snap"
 expect_line "$test_name" stdout done
 expect snapshot-missing 125 "$worker" --restore "$out/does-not-exist.snap"
+# The instance's fake-ip names are in a snapshot: a name keeps its address across the restore, which
+# needs the DNS rules the guest ran with. The proxy is never reached: no connection is made.
+test_name=snapshot-fake-ip
+fake_ip() { env ELFRUN_EGRESS=socks5://127.0.0.1:9 ELFRUN_DNS='.test fake-ip:198.18.0.0/16' "$@"; }
+snapshot_run "$test_name" 'count 10' env ELFRUN_EGRESS=socks5://127.0.0.1:9 \
+    ELFRUN_DNS='.test fake-ip:198.18.0.0/16' ELFRUN_CPU=x86-64-v2 "$worker" "$out/snapshot" names 60
+expect "$test_name-no-rules" 125 "$worker" --restore "$out/$test_name.snap"
+expect_line "$test_name-no-rules" stderr '.*restore it with the DNS setting it ran with.*'
+expect "$test_name" 0 fake_ip "$worker" --restore "$out/$test_name.snap"
+expect_line "$test_name" stdout "again $(sed -n 's/^before //p' "$out/$test_name-run.out")"
+expect_line "$test_name" stdout 'after 198\.18\..*'
 # An overlay root of host directories is saved as its layers; the restoring worker is given them
 # again, and refuses without an overlay there.
 test_name=snapshot-overlay
@@ -559,6 +570,7 @@ for engine in shadow aot; do
     expect_line "$engine-fuse" stdout 'client daemon death checked'
     expect_line "$engine-fuse" stdout 'client umount checked'
     expect_line "$engine-fuse" stdout 'daemon passthrough checked'
+    expect_line "$engine-fuse" stdout 'client passthrough checked'
     expect_line "$engine-fuse" stdout 'daemon destroy'
     expect_line "$engine-fuse" stdout 'daemon read ends: ENODEV'
     expect_line "$engine-fuse" stdout 'daemon getxattr requests 1'

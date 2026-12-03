@@ -7,9 +7,9 @@
 // The section holds a Header and then NUL-terminated UTF-8 strings, in this order: the interpreter
 // path, the replacement path, the trace setting, the mount's guest path, the mount's host path,
 // the egress setting, the CPU baseline, the broker's pipe, the engine, the instruction policy,
-// the user, argv, and the environment. A string that is absent (no trace, no mount, no egress
-// setting, no CPU baseline, no broker, no engine, no instruction policy, no user) is written empty,
-// and the flags say which are present.
+// the DNS rules, the user, argv, and the environment. A string that is absent (no trace, no
+// mount, no egress setting, no CPU baseline, no broker, no engine, no instruction policy, no DNS
+// rules, no user) is written empty, and the flags say which are present.
 enum {
     OPTION_TRACE = 1,
     OPTION_STATS = 2,
@@ -21,16 +21,17 @@ enum {
     OPTION_BROKER = 128,
     OPTION_ENGINE = 256,
     OPTION_INSN_POLICY = 512,
-    OPTION_USER = 1024,
-    OPTION_ALLOW_SETUID = 2048,
+    OPTION_DNS = 1024,
+    OPTION_USER = 2048,
+    OPTION_ALLOW_SETUID = 4096,
 };
 enum {
     HANDLE_PROGRAM, HANDLE_INTERPRETER, HANDLE_REPLACEMENT, HANDLE_ROOTFS, HANDLE_MOUNT, HANDLE_INSTANCE,
     HANDLE_CACHE, HANDLE_COUNT
 };
-enum { FIXED_STRINGS = 11 };
+enum { FIXED_STRINGS = 12 };
 
-static const char MAGIC[8] = "VMIAWOP6";
+static const char MAGIC[8] = "VMIAWOP7";
 
 typedef struct {
     char magic[8];
@@ -86,6 +87,7 @@ static int each_string(const WindowsWorkerOptions *options, const char *mount_ho
         options->broker ? options->broker : "",
         options->engine ? options->engine : "",
         options->insn_policy ? options->insn_policy : "",
+        options->dns ? options->dns : "",
         options->user ? options->user : "",
     };
     for (size_t index = 0; index < FIXED_STRINGS; ++index)
@@ -146,7 +148,8 @@ HANDLE windows_worker_options_write(const WindowsWorkerOptions *options, DWORD *
                      (options->mount.guest_path && options->mount.read_only ? OPTION_MOUNT_READ_ONLY : 0) |
                      (options->cpu ? OPTION_CPU : 0) | (options->broker ? OPTION_BROKER : 0) |
                      (options->engine ? OPTION_ENGINE : 0) | (options->insn_policy ? OPTION_INSN_POLICY : 0) |
-                     (options->user ? OPTION_USER : 0) | (options->allow_setuid ? OPTION_ALLOW_SETUID : 0),
+                     (options->dns ? OPTION_DNS : 0) | (options->user ? OPTION_USER : 0) |
+                     (options->allow_setuid ? OPTION_ALLOW_SETUID : 0),
             .argc = (uint32_t)options->argc,
             .envc = (uint32_t)options->envc,
         };
@@ -238,11 +241,12 @@ static DWORD read_view(const unsigned char *view, SIZE_T mapped, WindowsWorkerOp
         .egress = header.flags & OPTION_EGRESS ? fixed[5] : NULL,
         .stats = (header.flags & OPTION_STATS) != 0,
         .cpu = header.flags & OPTION_CPU ? fixed[6] : NULL,
+        .dns = header.flags & OPTION_DNS ? fixed[10] : NULL,
         .instance = handle_from(header.handles[HANDLE_INSTANCE]),
         .broker = header.flags & OPTION_BROKER ? fixed[7] : NULL,
         .engine = header.flags & OPTION_ENGINE ? fixed[8] : NULL,
         .insn_policy = header.flags & OPTION_INSN_POLICY ? fixed[9] : NULL,
-        .user = header.flags & OPTION_USER ? fixed[10] : NULL,
+        .user = header.flags & OPTION_USER ? fixed[11] : NULL,
         .allow_setuid = (header.flags & OPTION_ALLOW_SETUID) != 0,
         .cache = handle_from(header.handles[HANDLE_CACHE]),
     };

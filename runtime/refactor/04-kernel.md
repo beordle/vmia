@@ -317,11 +317,11 @@ typedef struct KernelCloneArgs {
 - 部分 `munmap`：剩下的页仍在某个视图里时，解除的页设成 `PAGE_NOACCESS`；整个粒度都不再用时，解除视图，按剩下的连续粒度各映射一个新视图（复制 section 句柄），保护恢复原样。
 - `mremap`：缩小原地进行；增长和搬移要 `MmHost.move`，Windows 没有，返回 `ENOMEM`（Linux 也可能这样回答，调用者会退回 `munmap` 加 `mmap`）。
 - `fork`：子进程继承 section 和文件句柄（`windows_snapshot_inherit`），在同一地址映射同一 section（`windows_allocations_adopt`），所以父子看到同一份内存；快照不再拷贝共享区域的内容（`windows/fork.c` 的 `copied`）。
-- 文件比映射短：Windows 的视图不能越过 section，越过文件末尾的整页不映射，访问是 `SIGSEGV` 而不是 Linux 的 `SIGBUS`。映射之后文件变长，新的部分不会出现在已有的映射里。
+- 文件比映射短：Windows 的视图不能越过 section，越过文件末尾的整页不映射，访问是 `SIGSEGV` 而不是 Linux 的 `SIGBUS`。文件的 section 按字节结束，视图请求的大小不能超过它（否则 `STATUS_INVALID_VIEW_SIZE`，Win32 报为 `ERROR_ACCESS_DENIED`），所以 `view_map` 只请求 section 剩下的字节（`WindowsAllocation.section_size`），Windows 把视图补满最后一页，文件末尾之后是零，同 Linux。映射之后文件变长，新的部分不会出现在已有的映射里。
 - `ftruncate`：变长可以；有 section 打开时（映射着，或 fork 出的子进程还持有句柄）缩短文件，Windows 拒绝（`ERROR_USER_MAPPED_FILE`），guest 得到 `EBUSY`。
 - 与粒度不兼容的组合是 `EINVAL`：`MAP_FIXED` 的共享映射与已有视图共用一个粒度但不在同一个视图里的位置；地址与偏移对 64K 不同余；私有映射放进有共享视图的粒度。
 
-验证：`tests/linux/smoke.c` 的 `check_shared_mappings`（两个进程经映射和 `read()` 共享文件、`msync` 后的持久化、`fork` 继承、非对齐偏移、部分 `munmap`、只读映射、文件末尾、映射时 `ftruncate`），在 Linux 和 wine 上运行（wine 上有占位和 `ELFRUN_WINDOWS_PLACEHOLDERS=0` 两种）；Alpine rootfs 里的 python3 用 sqlite 的 WAL 模式（`-shm` 是共享映射）在两个进程间读写，wine 上结果正确。
+验证：`tests/linux/smoke.c` 的 `check_shared_mappings`（两个进程经映射和 `read()` 共享文件、`msync` 后的持久化、`fork` 继承、非对齐偏移、部分 `munmap`、只读映射、文件末尾、映射时 `ftruncate`、在一页中间结束的文件），在 Linux 和 wine 上运行（wine 上有占位和 `ELFRUN_WINDOWS_PLACEHOLDERS=0` 两种）；Alpine rootfs 里的 python3 用 sqlite 的 WAL 模式（`-shm` 是共享映射）在两个进程间读写，wine 上结果正确。
 
 加载顺序因此固定为：栈、程序、解释器、vDSO。Linux worker 用 `mm_place`（`linux/program.c`），Windows x64 的加载器不经 `MmSpace`，用同一套查找的 `mm_place_with`（`windows_guest_alloc`），宿主占用的地址跳过、往下找。同一个程序在两个 worker 上全新启动后布局相同，`tests/core/test_mm.c` 的 `layout` 用两种窗口逐项比对。尚不相同的部分见 90-known-defects.md 的“快照”一行。
 

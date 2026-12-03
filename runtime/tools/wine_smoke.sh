@@ -161,7 +161,7 @@ status=0
 (cd "$out" && timeout "${TIMEOUT:-300}" sh -c "$fuse_command") >"$out/fuse.raw" 2>&1 </dev/null || status=$?
 tr -d '\r' <"$out/fuse.raw" >"$out/fuse.out"
 for line in 'client files checked' 'client daemon death checked' 'client umount checked' \
-        'daemon passthrough checked' 'daemon read ends: ENODEV' PASSED; do
+        'daemon passthrough checked' 'client passthrough checked' 'daemon read ends: ENODEV' PASSED; do
     grep -qx "$line" "$out/fuse.out" && continue
     printf 'wine smoke: fuse did not print "%s" (status %s):\n' "$line" "$status"
     tail -n 20 "$out/fuse.out" | sed 's/^/    /'
