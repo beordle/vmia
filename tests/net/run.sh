@@ -32,23 +32,27 @@ server=$!
 trap 'kill "$server" 2>/dev/null || true' EXIT
 tries=0
 while [ ! -s "$out/socks.ready" ] && [ "$tries" -lt 100 ]; do sleep 0.1; tries=$((tries + 1)); done
-read -r socks_port http_port echo_port <"$out/socks.ready"
+read -r socks_port http_port echo_port dns_port <"$out/socks.ready"
 : "$echo_port"
 proxy="socks5://guest%20user:p%40ss%3Aword@127.0.0.1:$socks_port"
 
-# guest NAME SETTING PROGRAM ARG...: runs PROGRAM with egress SETTING; its output goes to
-# OUT_DIR/NAME.out, and its exit status to $status.
+# guest NAME SETTING PROGRAM ARG...: runs PROGRAM with egress SETTING, and the DNS rules in $dns
+# (ELFRUN_DNS, --dns; none when empty); its output goes to OUT_DIR/NAME.out, and its exit status
+# to $status.
+dns=
 windows_path() { printf 'Z:%s' "$1" | tr / '\\'; }
 guest() {
     name=$1 setting=$2
     shift 2
     status=0
     if [ "$kind" = linux ]; then
-        env ELFRUN_EGRESS="$setting" timeout 60 "$worker" "$@" >"$out/$name.out" 2>&1 </dev/null || status=$?
+        env ELFRUN_EGRESS="$setting" ELFRUN_DNS="$dns" timeout 60 "$worker" "$@" >"$out/$name.out" 2>&1 </dev/null ||
+            status=$?
     else
         # As tools/wine_smoke.sh runs the worker: on a terminal, with only what the run needs.
         command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='${WINEPREFIX:-$out/wineprefix}' WINEDEBUG=-all"
         command="$command '${WINE:-wine}' '$(windows_path "$worker")' run --egress '$setting'"
+        if [ -n "$dns" ]; then command="$command --dns '$dns'"; fi
         program=$(windows_path "$1")
         shift
         command="$command '$program' $*"
@@ -95,6 +99,43 @@ net auth-denied "socks5://guest%20user:wrong@127.0.0.1:$socks_port" auth-denied
 # table through the section it inherits with the process table.
 check loopback-fork 'tcp6 done' 0 "$proxy" "$out/loopback" all
 net denied deny denied
+
+# DNS strategies (core/net/dns.h). logged NAME LINE: the server must have logged LINE.
+logged() {
+    if ! grep -qx -- "$2" "$out/socks.log"; then
+        printf 'net-%s: FAILED (the server did not log "%s")\n' "$1" "$2"
+        failed="$failed $1-log"
+    fi
+}
+# fake-ip: the proxy is asked for the name; a blocked name does not exist, over UDP and TCP.
+dns='blocked.test nxdomain; .test fake-ip'
+net fake-ip "$proxy" fake-ip
+logged fake-ip 'CONNECT example.test:80'
+# remote: the queries go through the proxy to the name server named, by UDP ASSOCIATE or by a
+# TCP connection; the proxy maps 192.0.2.53:53 to the fixture name server.
+dns='remote:192.0.2.53'
+net remote "$proxy" resolved
+logged remote 'UDP 192.0.2.53:53'
+dns='remote:192.0.2.53/tcp'
+net remote-tcp "$proxy" resolved
+logged remote-tcp 'CONNECT 192.0.2.53:53'
+# direct: from the host to the fixture name server, never through the proxy.
+dns="direct:127.0.0.1:$dns_port"
+: >"$out/socks.log"
+net direct "$proxy" resolved
+if grep -q ':53$' "$out/socks.log"; then
+    printf 'net-direct: FAILED (a query went through the server)\n'
+    failed="$failed direct-log"
+fi
+dns=
+if [ "$kind" = linux ]; then
+    # Rules the egress setting cannot serve stop the worker before the guest starts.
+    dns=fake-ip
+    check bad-dns 'elfrun-linux: ELFRUN_DNS: fake-ip needs .*' 125 direct "$out/net" tcp
+    dns='example.test bogus'
+    check bad-dns-line 'elfrun-linux: ELFRUN_DNS, line 1: the action is one of .*' 125 "$proxy" "$out/net" tcp
+    dns=
+fi
 if [ "$kind" = linux ]; then
     # A setting the worker cannot use stops it before the guest starts.
     check bad-setting 'elfrun-linux: .*' 125 socks5://proxy.example:1080 "$out/net" tcp

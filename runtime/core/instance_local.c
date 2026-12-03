@@ -1,10 +1,11 @@
-// The instance in memory its processes map (core/instance.h): the process table and the loopback
-// network's table over the host's memory, and a table of Unix domain socket names behind a lock
-// of this process.
+// The instance in memory its processes map (core/instance.h): the process table, the loopback
+// network's table and the DNS name table over the host's memory, and a table of Unix domain socket
+// names behind a lock of this process.
 
 #include "instance.h"
 #include "errno_map.h"
 
+#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -70,12 +71,24 @@ static int64_t local_loopback(Instance *instance, KernelLoopbackOperation operat
     return result;
 }
 
+// The DNS name table likewise, under a lock word of its own.
+static int64_t local_dns_map(const KernelDnsMapAccess *access, KernelDnsMapOperation operation,
+                             KernelDnsMapping *mapping) {
+    KernelLocalInstance *local = (KernelLocalInstance *)((char *)access - offsetof(KernelLocalInstance, dns_map));
+    kernel_ptable_lock_word(&local->processes, &local->shared->dns_lock);
+    int64_t result = kernel_dns_map_apply(&local->shared->dns, operation, mapping);
+    kernel_ptable_unlock_word(&local->shared->dns_lock);
+    return result;
+}
+
 int kernel_local_instance_init(KernelLocalInstance *local, KernelInstanceShared *shared, int format,
                                const KernelProcessTableHost *host, void *context) {
     if (format) {
         kernel_ptable_format(&shared->processes);
         atomic_store(&shared->loopback_lock, 0);
         kernel_loopback_init(&shared->loopback);
+        atomic_store(&shared->dns_lock, 0);
+        kernel_dns_map_init(&shared->dns);
         kernel_channel_format(&shared->channels);
         kernel_mount_space_format(&shared->mounts);
         memset(&shared->fuse, 0, sizeof(shared->fuse));
@@ -84,8 +97,10 @@ int kernel_local_instance_init(KernelLocalInstance *local, KernelInstanceShared 
     }
     *local = (KernelLocalInstance){
         .instance = {.processes = &local->processes, .local_bind = local_bind, .loopback = local_loopback,
-                     .channels = &local->channels, .mounts = &shared->mounts, .fuse = &shared->fuse},
-        .shared = shared};
+                     .dns_map = &local->dns_map, .channels = &local->channels, .mounts = &shared->mounts,
+                     .fuse = &shared->fuse},
+        .shared = shared,
+        .dns_map = {.apply = local_dns_map}};
     kernel_ptable_attach(&local->processes, &shared->processes, host, context);
     kernel_channels_attach(&local->channels, &shared->channels, &shared->payloads, &local->processes);
     kernel_mutex_init(&local->lock);

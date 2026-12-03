@@ -8,12 +8,18 @@
 //                           for GO_FILE; then checks each of them and prints "PASSED". It also
 //                           has /etc/hostname open partway, and a listening loopback socket,
 //                           which a restore closes: its port is free again
+//   snapshot names N        looks up before.test (fake-ip, run.sh's DNS rules) and prints
+//                           "before ADDRESS", counts as counter N does, then looks up before.test
+//                           and after.test and prints "again ADDRESS" and "after ADDRESS"; exits 0
+//                           when before.test kept its address and after.test has another
 //
 // Output goes straight to descriptor 1 (dprintf), so that no stdio buffer is in a snapshot.
 
 #define _GNU_SOURCE
+#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <netdb.h>
 #include <netinet/in.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -65,6 +71,26 @@ static int counter(int count) {
     check_monotonic();
     dprintf(1, "done\n");
     return 0;
+}
+
+// The IPv4 address getaddrinfo gives `name`, as text, or "none".
+static void lookup(const char *name, char *text) {
+    struct addrinfo hints = {.ai_family = AF_INET, .ai_socktype = SOCK_STREAM}, *list = NULL;
+    strcpy(text, "none");
+    if (!getaddrinfo(name, "80", &hints, &list) && list)
+        inet_ntop(AF_INET, &((struct sockaddr_in *)list->ai_addr)->sin_addr, text, INET_ADDRSTRLEN);
+    if (list) freeaddrinfo(list);
+}
+
+static int names(int count) {
+    char before[INET_ADDRSTRLEN], again[INET_ADDRSTRLEN], after[INET_ADDRSTRLEN];
+    lookup("before.test", before);
+    dprintf(1, "before %s\n", before);
+    if (counter(count)) return 1;
+    lookup("before.test", again);
+    lookup("after.test", after);
+    dprintf(1, "again %s\nafter %s\n", again, after);
+    return strcmp(before, again) || !strcmp(before, after);
 }
 
 static int blocked[2];
@@ -154,6 +180,7 @@ int main(int argc, char **argv) {
     last_ns = monotonic_ns();
     if (argc == 3 && !strcmp(argv[1], "counter")) return counter(atoi(argv[2]));
     if (argc == 3 && !strcmp(argv[1], "state")) return state(argv[2]);
-    dprintf(2, "usage: snapshot counter N | snapshot state GO_FILE\n");
+    if (argc == 3 && !strcmp(argv[1], "names")) return names(atoi(argv[2]));
+    dprintf(2, "usage: snapshot counter N | snapshot state GO_FILE | snapshot names N\n");
     return 2;
 }
