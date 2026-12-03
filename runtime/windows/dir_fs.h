@@ -1,0 +1,41 @@
+#ifndef ELF_RUNTIME_WINDOWS_DIR_FS_H
+#define ELF_RUNTIME_WINDOWS_DIR_FS_H
+
+// A Windows directory as a guest file system (KernelFsOps, core/fs.h): a host directory mounted
+// into the guest (ELFRUN_MOUNT), or its root file system. What host/posix/dir_fs.h is on a POSIX
+// host.
+//
+// Paths are walked one component at a time with NtCreateFile relative to a directory handle, so
+// neither MAX_PATH nor the host's current directory matters, and every component is opened
+// without following reparse points (FILE_OPEN_REPARSE_POINT): the guest cannot leave the
+// directory through a host link. core/ resolves "." and ".." before a path gets here. Names are
+// stored with core/namecodec.h, so case-sensitive Linux names, and names Windows forbids, survive
+// on NTFS.
+//
+// Files opened here are Windows files (windows/host_file.h) owned by the DirFs. A directory node
+// is a directory handle; the root's belongs to the DirFs.
+//
+// Not yet: symbolic links (symlink is EPERM, readlink EINVAL), mknod, and ownership: every file
+// belongs to the guest's default user.
+
+#include "../core/fs.h"
+#include "../core/waiter.h"
+
+typedef struct {
+    void *root; // HANDLE of the directory
+    const KernelBlockHooks *block;
+} WindowsDirFs;
+
+extern const KernelFsOps windows_dir_fs_ops;
+
+// Opens host directory `host_path` (UTF-16, any form CreateFileW takes). Returns 0 or a negative
+// Linux errno.
+int windows_dir_fs_init(WindowsDirFs *fs, const wchar_t *host_path, const KernelBlockHooks *block);
+void windows_dir_fs_destroy(WindowsDirFs *fs);
+KernelFsNode windows_dir_fs_root(const WindowsDirFs *fs);
+
+// The path inside `fs` of an open Windows file of it, for readlink("/proc/self/fd/N"). Returns 0,
+// or a negative errno when `file` is not one.
+int windows_dir_fs_describe_file(const WindowsDirFs *fs, const GuestFdResource *file, char *out, size_t cap);
+
+#endif

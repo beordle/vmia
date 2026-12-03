@@ -1,0 +1,66 @@
+#ifndef ELF_RUNTIME_WINDOWS_HOST_FILE_H
+#define ELF_RUNTIME_WINDOWS_HOST_FILE_H
+
+// A Windows handle as a guest open file (core/fd_table.h), what host/posix/host_file.h is on a
+// POSIX host: a disk file, a directory, a pipe or a console. Its KernelFileOps answer everything
+// core/ asks of an open file (core/sys_file.c), so a worker on the mount table has no file code
+// of its own.
+//
+// The GuestFdResource is of kind GUEST_FILE_NATIVE, its handle the host handle. The guest's open
+// flags (KOPEN_*) live in the file; the host handle's own wait mode follows O_NONBLOCK where the
+// host has one (a pipe that is not overlapped).
+//
+// Transfers that can wait in the host (a pipe or a console) drop the worker's locks through the
+// KernelBlockHooks the file was made with, and are interruptible: a signal the calling guest
+// thread can take ends an overlapped transfer with EINTR, or with the bytes already moved
+// (windows/threads.h, windows_wait_interruptible). A disk file's position is the host handle's
+// file pointer, so a duplicate of the handle in another process (fork) shares it, as Linux shares
+// the offset of an open file description.
+
+#include "../core/fd_table.h"
+#include "../core/waiter.h"
+
+#include <stdint.h>
+
+enum {
+    // Properties of a handle, given when it becomes a file.
+    WINDOWS_FILE_IMPORTED = 1,   // handed to the worker (standard handles): its pipe wait mode may be fixed
+    WINDOWS_FILE_OVERLAPPED = 2, // opened with FILE_FLAG_OVERLAPPED
+};
+
+extern const KernelFileOps windows_file_ops;
+
+// Makes `handle` a guest open file with open flags `kflags` (KOPEN_*: the access mode,
+// O_NONBLOCK, O_APPEND, O_PATH; O_DIRECTORY is set for a directory whatever is given). `owner` is
+// the file system that opened it (windows/dir_fs.h), NULL for standard handles and pipes. Takes
+// `handle` in every case. Returns 0 or a negative Linux errno.
+int windows_file_open(void *handle, uint64_t kflags, unsigned properties, const void *owner,
+                      const KernelBlockHooks *block, GuestFdResource *out);
+
+// The owner and host handle of a Windows file; NULL when `resource` is not one.
+const void *windows_file_owner(const GuestFdResource *resource);
+void *windows_file_handle(const GuestFdResource *resource);
+
+// Duplicates the worker's standard handles into guest fds 0, 1 and 2.
+int windows_files_install_standard(GuestFdTable *files, const KernelBlockHooks *block);
+
+// ---- Across processes ---------------------------------------------------------------------------
+
+// A Windows file as another process receives it (fork, windows/fork.h).
+typedef struct {
+    uint64_t handle;
+    uint64_t flags;      // the open flags
+    uint32_t properties; // WINDOWS_FILE_*
+    uint32_t reserved;
+} WindowsFileRecord;
+
+// Fills `record` for a Windows file: returns 1 with an inheritable duplicate of its handle, which
+// the caller lists in the child's handle list and closes after CreateProcess; 0 for any other
+// open file; a negative Linux errno when the duplicate cannot be made. The file's owner is not
+// recorded: the child's file is ownerless (its fstat, I/O and getdents work; fchdir to it does not).
+int windows_file_inherit(const GuestFdResource *resource, WindowsFileRecord *record);
+
+// In the child: the open file for a record (its handle is valid there). 0 or a negative Linux errno.
+int windows_file_adopt(const WindowsFileRecord *record, const KernelBlockHooks *block, GuestFdResource *out);
+
+#endif
