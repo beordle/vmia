@@ -11,7 +11,9 @@
 #
 # The tests run as three parts at once, each a run of this script in OUT_DIR/part-NAME on the one
 # build: shadow (the tests named shadow-*), aot (aot-*) and shared (the others). A test's name says
-# its part, so a new test needs nothing more. LINUX_TEST_PARTS=all runs every test in one process.
+# its part, so a new test needs nothing more, as long as it reads only files its own part wrote; a
+# check written out by hand asks `selected NAME` first. LINUX_TEST_PARTS=all runs every test in one
+# process.
 set -eu
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -492,11 +494,14 @@ for engine in shadow aot; do
     fi
     test_name=$engine-xstate-host
     expect "$test_name" 0 env ELFRUN_ENGINE=$engine ELFRUN_CPU=host "$worker" "$out/smoke" xstate
-    if cmp -s "$out/xstate-host.out" "$out/$test_name.out"; then
+    # The host kernel's answer, from this run's own native run: a test reads only what its part wrote.
+    if ! selected "$test_name"; then
+        :
+    elif "$out/smoke" xstate >"$out/$test_name.expected" 2>&1 && cmp -s "$out/$test_name.expected" "$out/$test_name.out"; then
         passed=$((passed + 1))
     else
         printf '%s: FAILED (not what the host kernel gives)\n' "$test_name"
-        diff "$out/xstate-host.out" "$out/$test_name.out" | sed 's/^/    /'
+        diff "$out/$test_name.expected" "$out/$test_name.out" | sed 's/^/    /'
         failed="$failed $test_name-output"
     fi
 done
