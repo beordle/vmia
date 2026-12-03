@@ -166,8 +166,7 @@ int windows_image_build(const WindowsLoader *loader, KernelProgram *program, Win
     if (!error && BCryptGenRandom(NULL, random, sizeof(random), BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0)
         error = -LINUX_EIO;
     // The guest is shown the CPU the worker chose, else its architecture's default baseline
-    // (abi/cpu_model.h): the host's CPU on x86-64; on aarch64 the one the translator's ID
-    // registers also show.
+    // (abi/cpu_model.h).
     GuestCpuModel cpu;
     GuestCpuAux cpu_aux;
     const GuestCpuAux *aux = &cpu_aux;

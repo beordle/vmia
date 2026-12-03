@@ -54,6 +54,7 @@
 // Trap reason codes passed via FN_TRAP_ARG.
 #define FN_TRAP_RAW_SVC 1
 #define FN_TRAP_BRK 2
-#define FN_TRAP_UNSUPPORTED 3
+#define FN_TRAP_UNSUPPORTED 3 // an instruction the translator cannot carry
+#define FN_TRAP_ILLEGAL 4     // one the guest's CPU model lacks (insn_isa.h): SIGILL, ILL_ILLOPN
 
 #endif

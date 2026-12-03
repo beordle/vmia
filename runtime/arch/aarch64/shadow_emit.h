@@ -2,7 +2,7 @@
 #define ELF_RUNTIME_ARCH_AARCH64_SHADOW_EMIT_H
 
 #include "shadow_abi.h"
-#include "../../abi/cpu_model.h"
+#include "../../abi/isa_policy.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -55,6 +55,9 @@ typedef struct AArch64ThreadState {
     uint64_t pad1;
     _Alignas(16) unsigned char saved_v[32][16];
 } AArch64ThreadState;
+// saved_x and the rest from saved_sp on hold the guest's registers only from a trampoline to the
+// return into translated code: meanwhile translated code may use saved_x[n] to keep xn while it
+// borrows the register (shadow_emit.c's LSE emulation).
 
 _Static_assert(offsetof(AArch64ThreadState, virt_x) == FN_VIRT_X18, "FN_VIRT_X18");
 _Static_assert(offsetof(AArch64ThreadState, tls) == FN_TLS, "FN_TLS");
@@ -79,7 +82,8 @@ typedef struct {
     uintptr_t fixed_bias;        // host_bias for guest addresses < 4 GiB (when redirect_low_window != 0)
     int redirect_low_window;     // non-zero to redirect < 4 GiB memory accesses via x27 (fixed_bias)
     int immutable;               // non-zero for read-only RX code pages (enables direct cross-page patching)
-    const GuestCpuModel *cpu;    // what MRS of the CPU ID registers reads; NULL for the default baseline
+    const GuestCpuModel *cpu;    // what MRS of the CPU ID registers reads; NULL for the armv8 baseline
+    const GuestIsaPolicy *isa;   // the instruction set the guest is held to (insn_isa.h); NULL: none
 } AArch64TranslateRequest;
 
 typedef struct {
@@ -99,11 +103,13 @@ extern void aarch64_shadow_direct_trampoline(void);
 extern void aarch64_shadow_syscall_trampoline(void);
 extern void aarch64_shadow_trap_trampoline(void);
 
-// Host callbacks invoked by shadow_entry.S on cold misses, syscalls, and traps.
+// Host callbacks invoked by shadow_entry.S on cold misses, syscalls, and traps. Each returns the
+// shadow address to go on at, with the guest's registers as `state` then holds them. A trap
+// (FN_TRAP_*) stops at the guest instruction at guest_pc, with the registers as they were before it.
 uintptr_t aarch64_shadow_resolve_indirect(AArch64ThreadState *state, uint64_t guest_pc);
 uintptr_t aarch64_shadow_resolve_direct(AArch64ThreadState *state, uintptr_t patch_site, uint64_t guest_pc);
 uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *state, uint64_t next_pc);
-void aarch64_shadow_handle_trap(AArch64ThreadState *state, uint64_t guest_pc, uint64_t kind);
+uintptr_t aarch64_shadow_handle_trap(AArch64ThreadState *state, uint64_t guest_pc, uint64_t kind);
 
 uint32_t aarch64_encode_b(int64_t delta_words);
 int aarch64_build_bank_header(void *header_buf, size_t header_bytes);

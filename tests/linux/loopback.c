@@ -403,6 +403,13 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "serve")) return serve(port);
     if (!strcmp(mode, "connect")) return connect_to(port);
     if (!strcmp(mode, "identity")) return identity();
-    fprintf(stderr, "usage: loopback all|hold PORT|serve PORT|connect PORT|identity\n");
+    if (!strcmp(mode, "free-port")) {
+        // A host port nothing holds now, so concurrent runs of the tests don't share fixed ports.
+        int server = listener("0.0.0.0", 0);
+        printf("%d\n", port_of(server));
+        close(server);
+        return 0;
+    }
+    fprintf(stderr, "usage: loopback all|hold PORT|serve PORT|connect PORT|identity|free-port\n");
     return 2;
 }
