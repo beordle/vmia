@@ -133,7 +133,7 @@ int instance_stop(const char *control) {
     return transact(control, STOP, NULL);
 }
 
-static int start_member(Member *member, const char *worker, const Rootfs *root, int broker, int fds[5], unsigned options,
+static int start_member(Member *member, const char *worker, int broker, int fds[5], unsigned options,
                         InstanceJobs *jobs) {
     struct stat info;
     if (fstat(fds[1], &info)) return errno;
@@ -150,18 +150,11 @@ static int start_member(Member *member, const char *worker, const Rootfs *root, 
         args[argc++] = p;
     }
     args[argc] = NULL;
-    int mount;
-    int input = rootfs_open(root, args[1], &mount);
-    if (input < 0) return errno;
+    // The worker opens the program itself, through the instance's mounts.
     int lifetime[2];
-    if (socketpair(AF_UNIX, SOCK_STREAM, 0, lifetime)) {
-        error = errno;
-        close(input);
-        return error;
-    }
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, lifetime)) return errno;
     pid_t pid;
-    error = worker_spawn(&pid, worker, args, input, mount, broker, lifetime[1], fds + 2, options);
-    close(input);
+    error = worker_spawn(&pid, worker, args, -1, broker, lifetime[1], fds + 2, options);
     close(lifetime[1]);
     if (!error) {
         error = instance_jobs_start(jobs, pid);
@@ -175,7 +168,7 @@ static int start_member(Member *member, const char *worker, const Rootfs *root, 
     return error;
 }
 
-static void request_member(int control, const char *worker, const Rootfs *root, int broker, Member *members, int *stop, InstanceJobs *jobs) {
+static void request_member(int control, const char *worker, int broker, Member *members, int *stop, InstanceJobs *jobs) {
     Request request;
     int fds[5];
     size_t count;
@@ -196,7 +189,7 @@ static void request_member(int control, const char *worker, const Rootfs *root, 
         if (request.operation == START && count == 5 && !(request.options & ~WORKER_OPTIONS)) {
             size_t index = 0;
             while (index < MEMBER_LIMIT && members[index].leader) ++index;
-            error = index < MEMBER_LIMIT ? start_member(&members[index], worker, root, broker, fds,
+            error = index < MEMBER_LIMIT ? start_member(&members[index], worker, broker, fds,
                                                         request.options, jobs) : EAGAIN;
         }
     }
@@ -270,7 +263,7 @@ int instance_serve(const char *worker, const char *rootfs, const char *home, con
         if (poll(pollers, 2, 20) < 0 && errno != EINTR) { error = errno; break; }
         instance_jobs_reap(&jobs);
         if (pollers[1].revents & POLLIN) rootfs_serve(&root, broker[0], &local, &jobs);
-        if (pollers[0].revents & POLLIN) request_member(control, worker, &root, broker[1], members, &stop, &jobs);
+        if (pollers[0].revents & POLLIN) request_member(control, worker, broker[1], members, &stop, &jobs);
         for (size_t i = 0; i < MEMBER_LIMIT; ++i) reap_finished(&members[i]);
     }
     if (control >= 0) close(control);

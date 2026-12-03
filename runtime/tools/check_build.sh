@@ -130,7 +130,7 @@ if want G && need_zig G; then
     mkdir -p "$out/G"
     if [ -n "${MACOS_SDK:-}" ]; then sdk="-isysroot $MACOS_SDK"; else sdk="-isystem $runtime/tools/macos-sdk-stubs"; fi
     g_failed=
-    for target in worker:"core core-macos host-darwin abi-aarch64 arch-aarch64 macos-worker" launcher:"host-darwin macos-launcher"; do
+    for target in worker:"core core-macos host-darwin abi-aarch64 arch-aarch64 macos-worker" launcher:"core host-darwin macos-launcher"; do
         name=${target%%:*}
         sections=${target#*:}
         files=$(runtime_sources "$runtime" $sections)

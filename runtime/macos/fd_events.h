@@ -13,7 +13,5 @@ void darwin_fd_events_init(GuestFdTable *files, GuestMemory *memory, pthread_mut
 void darwin_fd_events_after_fork(void);
 int darwin_event_resource(GuestFdResource resource);
 int darwin_event_fds_active(void);
-int darwin_event_flags(GuestFdResource resource);
-int64_t darwin_event_io(GuestFdResource resource, GuestAddress address, size_t size, int writing);
 
 #endif
