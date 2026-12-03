@@ -35,12 +35,14 @@ static void test_names(void) {
     CHECK_EQ(guest_cpu_baseline_parse(GUEST_X86_64, "x86-64"), GUEST_CPU_X86_64_V1);
     CHECK_EQ(guest_cpu_baseline_parse(GUEST_X86_64, "host"), GUEST_CPU_HOST);
     CHECK_EQ(guest_cpu_baseline_parse(GUEST_X86_64, "armv8"), -1);
-    CHECK_EQ(guest_cpu_baseline_parse(GUEST_AARCH64, "host"), -1);
+    CHECK_EQ(guest_cpu_baseline_parse(GUEST_AARCH64, "host"), GUEST_CPU_HOST);
     CHECK_EQ(guest_cpu_baseline_parse(GUEST_AARCH64, "armv8-crypto"), GUEST_CPU_ARMV8_CRYPTO);
+    CHECK_EQ(guest_cpu_baseline_parse(GUEST_AARCH64, "armv8-crypto-lse"), GUEST_CPU_ARMV8_CRYPTO_LSE);
+    CHECK_EQ(guest_cpu_baseline_parse(GUEST_AARCH64, "x86-64-v2"), -1);
     CHECK_EQ(guest_cpu_baseline_parse(GUEST_X86_64, NULL), -1);
     CHECK(!strcmp(guest_cpu_baseline_name(GUEST_CPU_X86_64_V3), "x86-64-v3"));
     CHECK_EQ(guest_cpu_default_baseline(GUEST_X86_64), GUEST_CPU_HOST);
-    CHECK_EQ(guest_cpu_default_baseline(GUEST_AARCH64), GUEST_CPU_ARMV8_CRYPTO);
+    CHECK_EQ(guest_cpu_default_baseline(GUEST_AARCH64), GUEST_CPU_HOST);
 }
 
 static void test_init(void) {
@@ -256,27 +258,60 @@ static void test_views(void) {
     GuestCpuModel arm;
     CHECK(!guest_cpu_model_init(&arm, GUEST_AARCH64, GUEST_CPU_ARMV8_CRYPTO, NULL, NULL));
     guest_cpu_auxv(&arm, &aux);
-    CHECK_EQ(aux.hwcap, 0xfb);
+    CHECK_EQ(aux.hwcap, 0x8fb); // with HWCAP_CPUID: MRS of the ID registers is emulated
     CHECK(!strcmp(aux.platform, "aarch64"));
     guest_cpu_features_text(&arm, text, sizeof(text));
-    CHECK(!strcmp(text, "fp asimd aes pmull sha1 sha2 crc32"));
+    CHECK(!strcmp(text, "fp asimd aes pmull sha1 sha2 crc32 cpuid"));
 }
 
 static void test_id_registers(void) {
     uint64_t value;
-    // The default baseline reads as the translator always showed it.
+    // Without a model: the armv8 baseline.
     CHECK_EQ(guest_cpu_aarch64_id_register(NULL, 0xd5380600u, &value), 0); // ID_AA64ISAR0_EL1
-    CHECK_EQ(value, 0x11120);
+    CHECK_EQ(value, 0);
     CHECK_EQ(guest_cpu_aarch64_id_register(NULL, 0xd5380000u, &value), 0); // MIDR_EL1
     CHECK_EQ(value, 0x410fd034);
-    CHECK_EQ(guest_cpu_aarch64_id_register(NULL, 0xd5380400u, &value), 0); // ID_AA64PFR0_EL1
-    CHECK_EQ(value, 0);
+    CHECK_EQ(guest_cpu_aarch64_id_register(NULL, 0xd53800a0u, &value), 0); // MPIDR_EL1
+    CHECK_EQ(value, 0x80000000);
+    CHECK_EQ(guest_cpu_aarch64_id_register(NULL, 0xd5380400u, &value), 0); // ID_AA64PFR0_EL1: EL0, EL1, FP, AdvSIMD
+    CHECK_EQ(value, 0x11);
+    CHECK_EQ(guest_cpu_aarch64_id_register(NULL, 0xd5380500u, &value), 0); // ID_AA64DFR0_EL1
+    CHECK_EQ(value, 6);
     CHECK_EQ(guest_cpu_aarch64_id_register(NULL, 0xd5380700u, &value), 0); // ID_AA64MMFR0_EL1
     CHECK_EQ(value, 0);
     CHECK_EQ(guest_cpu_aarch64_id_register(NULL, 0xd53b0020u, &value), -1); // CTR_EL0: not an ID register
+    CHECK_EQ(guest_cpu_aarch64_id_register(NULL, 0xd5390000u, &value), -1); // op1 1: not an ID register
     GuestCpuModel arm;
-    CHECK(!guest_cpu_model_init(&arm, GUEST_AARCH64, GUEST_CPU_ARMV8, NULL, NULL));
+    CHECK(!guest_cpu_model_init(&arm, GUEST_AARCH64, GUEST_CPU_ARMV8_CRYPTO, NULL, NULL));
     CHECK_EQ(guest_cpu_aarch64_id_register(&arm, 0xd5380600u, &value), 0);
+    CHECK_EQ(value, 0x11120); // PMULL (AES 2), SHA1, SHA2, CRC32
+    CHECK(!guest_cpu_model_init(&arm, GUEST_AARCH64, GUEST_CPU_ARMV8_CRYPTO_LSE, NULL, NULL));
+    CHECK_EQ(guest_cpu_aarch64_id_register(&arm, 0xd5380600u, &value), 0);
+    CHECK_EQ(value, 0x211120); // and Atomic 2
+    // A host-baseline model: every field follows its HWCAP bits, and nothing else of the host.
+    GuestCpuModel host = {.format = GUEST_CPU_MODEL_FORMAT, .machine = GUEST_AARCH64, .baseline = GUEST_CPU_HOST};
+    host.words[GUEST_CPU_AARCH64_HWCAP] = BIT(GUEST_A64_FP) | BIT(GUEST_A64_ASIMD) | BIT(GUEST_A64_FPHP) |
+                                          BIT(GUEST_A64_ASIMDHP) | BIT(GUEST_A64_SHA512 % 64) | BIT(GUEST_A64_SHA2) |
+                                          BIT(GUEST_A64_LRCPC) | BIT(GUEST_A64_ILRCPC) | BIT(GUEST_A64_SVE) |
+                                          BIT(GUEST_A64_DIT) | BIT(GUEST_A64_PACA) | BIT(GUEST_A64_USCAT);
+    host.words[GUEST_CPU_AARCH64_HWCAP2] = BIT(GUEST_A64_BF16 % 64) | BIT(GUEST_A64_EBF16 % 64) |
+                                           BIT(GUEST_A64_MTE % 64) | BIT(GUEST_A64_SVE2 % 64) |
+                                           BIT(GUEST_A64_CSSC % 64);
+    CHECK_EQ(guest_cpu_aarch64_id_register(&host, 0xd5380400u, &value), 0); // PFR0
+    CHECK_EQ(value, UINT64_C(0x0001000100110011));
+    CHECK_EQ(guest_cpu_aarch64_id_register(&host, 0xd5380420u, &value), 0); // PFR1: MTE 2
+    CHECK_EQ(value, 0x200);
+    CHECK_EQ(guest_cpu_aarch64_id_register(&host, 0xd5380480u, &value), 0); // ZFR0: SVE2
+    CHECK_EQ(value, 1);
+    CHECK_EQ(guest_cpu_aarch64_id_register(&host, 0xd5380600u, &value), 0); // ISAR0: SHA2 2
+    CHECK_EQ(value, 0x2000);
+    CHECK_EQ(guest_cpu_aarch64_id_register(&host, 0xd5380620u, &value), 0); // ISAR1: API, LRCPC 2, BF16 2
+    CHECK_EQ(value, UINT64_C(0x0000200000200100));
+    CHECK_EQ(guest_cpu_aarch64_id_register(&host, 0xd5380640u, &value), 0); // ISAR2: CSSC
+    CHECK_EQ(value, UINT64_C(0x0010000000000000));
+    CHECK_EQ(guest_cpu_aarch64_id_register(&host, 0xd5380740u, &value), 0); // MMFR2: AT
+    CHECK_EQ(value, UINT64_C(0x100000000));
+    CHECK_EQ(guest_cpu_aarch64_id_register(&host, 0xd53800c0u, &value), 0); // REVIDR_EL1
     CHECK_EQ(value, 0);
 }
 

@@ -27,12 +27,16 @@ typedef struct KernelFileOps {
     // Who shares the object (core/scope.h). Every table sets it.
     KernelScope scope;
     // Called once for each open file description in a process's table after fork: in the parent
-    // (in_child 0) once the child exists, and in the child (in_child 1) before it runs guest code,
-    // for what fork does not carry by itself, such as a host object that the child must make
+    // (in_child 0) once the child exists, and in the child (in_child 1) once it is a guest process
+    // of its own (its pid known to the process table) and before it runs guest code, for what
+    // fork does not carry by itself, such as a host object that the child must make
     // again. A child's call that fails (a negative Linux errno) leaves the object unusable there:
     // core/ closes the child's descriptors of it. Optional; a table of scope KSCOPE_PROCESS
     // without one is on tests/core/test_scope.c's list of exemptions, with the reason.
     int (*after_fork)(void *obj, int in_child);
+    // The most one read(2) or write(2) of the file moves (core/file_io.h); 0 is GUEST_STREAM_CHUNK.
+    // A file whose messages must arrive whole and may be larger, such as /dev/fuse's, sets it.
+    uint32_t transfer_limit;
     // Snapshots (core/snapshot.h): records the object so that a restore can make it again, first
     // its kind's id (KERNEL_SNAPSHOT_FILE_*) and then what that kind's restore reads. Returns 0 or
     // a negative Linux errno; -LINUX_ENOTSUP when this object cannot be recorded. Optional: a file
@@ -47,6 +51,11 @@ typedef struct KernelFileOps {
     int64_t (*getdents)(void *obj, void *buf, size_t capacity);
     int (*ftruncate)(void *obj, int64_t length);
     int64_t (*ioctl)(void *obj, uint32_t req, void *arg);
+    // A terminal whose job control the process table keeps (core/sys_process.h, "Terminals"): its
+    // id there, the same in every process that opens it and never 0, and whether this end is a
+    // pseudo-terminal's master (*master). 0 for any other file, and for a terminal that answers
+    // the job control ioctls itself (macOS's). Optional.
+    uint32_t (*terminal)(void *obj, int *master);
     uint32_t (*poll_mask)(void *obj);
     struct KernelWaiterQueue *(*wait_queue)(void *obj, int for_write);
     int64_t (*next_deadline_ns)(void *obj); // >= 0 for active timerfd, -1 otherwise
@@ -84,6 +93,10 @@ typedef struct KernelFileOps {
     // kernel_file_anon_name). Returns 0 or a negative Linux errno; NULL or an error leaves the
     // file without a name of its own.
     int (*describe)(void *obj, char *out, size_t cap);
+    // The host file that does this file's I/O, for a kernel file that keeps one (a FUSE
+    // passthrough open, core/fs/fuse/fusefs.c): what a mapping of the file maps
+    // (guest_resource_host_file). Optional: NULL, or NULL returned, when there is none.
+    const struct GuestFdResource *(*host_file)(void *obj);
     void (*close)(void *obj);
 } KernelFileOps;
 
@@ -132,6 +145,8 @@ int kernel_file_inode_name(int (*stat)(void *obj, KernelStat *out), void *obj, c
 int kernel_file_anon_name(const char *name, char *out, size_t cap);
 // Closes a resource that is not (or no longer) in an open file.
 void guest_resource_close(GuestFdResource resource);
+// The resource whose host file does `resource`'s I/O: its KernelFileOps.host_file, else itself.
+const GuestFdResource *guest_resource_host_file(const GuestFdResource *resource);
 // Install and add take ownership even on failure.
 int guest_fd_install(GuestFdTable *table, int fd, GuestFdResource resource, unsigned flags);
 int guest_fd_add(GuestFdTable *table, GuestFdResource resource, unsigned flags);

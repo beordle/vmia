@@ -1,10 +1,11 @@
-// The instance in memory its processes map (core/instance.h): the process table and the loopback
-// network's table over the host's memory, and a table of Unix domain socket names behind a lock
-// of this process.
+// The instance in memory its processes map (core/instance.h): the process table, the loopback
+// network's table and the DNS name table over the host's memory, and a table of Unix domain socket
+// names behind a lock of this process.
 
 #include "instance.h"
 #include "errno_map.h"
 
+#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -70,19 +71,38 @@ static int64_t local_loopback(Instance *instance, KernelLoopbackOperation operat
     return result;
 }
 
+// The DNS name table likewise, under a lock word of its own.
+static int64_t local_dns_map(const KernelDnsMapAccess *access, KernelDnsMapOperation operation,
+                             KernelDnsMapping *mapping) {
+    KernelLocalInstance *local = (KernelLocalInstance *)((char *)access - offsetof(KernelLocalInstance, dns_map));
+    kernel_ptable_lock_word(&local->processes, &local->shared->dns_lock);
+    int64_t result = kernel_dns_map_apply(&local->shared->dns, operation, mapping);
+    kernel_ptable_unlock_word(&local->shared->dns_lock);
+    return result;
+}
+
 int kernel_local_instance_init(KernelLocalInstance *local, KernelInstanceShared *shared, int format,
                                const KernelProcessTableHost *host, void *context) {
     if (format) {
         kernel_ptable_format(&shared->processes);
         atomic_store(&shared->loopback_lock, 0);
         kernel_loopback_init(&shared->loopback);
-    } else if (kernel_ptable_check(&shared->processes)) {
+        atomic_store(&shared->dns_lock, 0);
+        kernel_dns_map_init(&shared->dns);
+        kernel_channel_format(&shared->channels);
+        kernel_mount_space_format(&shared->mounts);
+        memset(&shared->fuse, 0, sizeof(shared->fuse));
+    } else if (kernel_ptable_check(&shared->processes) || kernel_channel_check(&shared->channels)) {
         return -LINUX_EINVAL;
     }
     *local = (KernelLocalInstance){
-        .instance = {.processes = &local->processes, .local_bind = local_bind, .loopback = local_loopback},
-        .shared = shared};
+        .instance = {.processes = &local->processes, .local_bind = local_bind, .loopback = local_loopback,
+                     .dns_map = &local->dns_map, .channels = &local->channels, .mounts = &shared->mounts,
+                     .fuse = &shared->fuse},
+        .shared = shared,
+        .dns_map = {.apply = local_dns_map}};
     kernel_ptable_attach(&local->processes, &shared->processes, host, context);
+    kernel_channels_attach(&local->channels, &shared->channels, &shared->payloads, &local->processes);
     kernel_mutex_init(&local->lock);
     return 0;
 }
@@ -94,4 +114,23 @@ void kernel_local_instance_destroy(KernelLocalInstance *local) {
         free(name);
     }
     kernel_mutex_destroy(&local->lock);
+}
+
+void kernel_instance_process_gone(Instance *instance, int64_t host, int status, uint64_t user_ns,
+                                  uint64_t system_ns) {
+    if (!instance || !instance->processes) return;
+    int32_t pid = kernel_ptable_host_exited(instance->processes, host, status, user_ns, system_ns);
+    if (pid <= 0) return;
+    if (instance->channels) kernel_channel_process_gone(instance->channels, pid, host);
+    kernel_fuse_process_gone(instance, pid);
+}
+
+int kernel_instance_process_host(Instance *instance, int32_t pid, int64_t *host) {
+    KernelPidRecord record;
+    if (!instance->processes || kernel_ptable_get(instance->processes, pid, &record) ||
+        record.kind != KERNEL_PID_PROCESS || record.state == KERNEL_PID_ZOMBIE || !record.host ||
+        (record.flags & KERNEL_PID_HOST_GONE))
+        return -LINUX_ESRCH;
+    *host = record.host;
+    return 0;
 }

@@ -31,6 +31,8 @@ typedef enum {
     GUEST_RESTART_NEVER,      // it returns EINTR (rt_sigreturn's result is never an interruption)
     GUEST_RESTART_NO_HANDLER, // a handler makes it return EINTR (ERESTARTNOHAND)
     GUEST_RESTART_SA_RESTART, // so does a handler without SA_RESTART (ERESTARTSYS)
+    GUEST_RESTART_ALWAYS,     // it starts again after any handler (ERESTARTNOINTR): what a call that
+                              // returns -LINUX_ERESTARTNOINTR asks for, whatever its number
 } GuestRestart;
 
 typedef struct GuestAbi {

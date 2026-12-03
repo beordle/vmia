@@ -8,6 +8,7 @@
 #include "file_lock.h"
 #include "net/identity.h"
 #include "pipe.h"
+#include "sys_mount.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -259,6 +260,23 @@ static int64_t sys_accessat(KernelFiles *files, const GuestMemory *memory, const
     if (mode & ~(uint64_t)7) return -LINUX_EINVAL;
     if (args[3] & ~(uint64_t)(KERNEL_AT_EACCESS | KERNEL_AT_SYMLINK_NOFOLLOW | KERNEL_AT_EMPTY_PATH))
         return -LINUX_EINVAL;
+    if (mode) {
+        // A file system that decides access itself (KernelFsOps.access).
+        char name[KERNEL_PATH_MAX];
+        int error = guest_copy_string(memory, args[1], name, sizeof(name));
+        if (error) return error;
+        KernelPath path;
+        if (*name && !kernel_path_resolve(files, (int)args[0], name, 0, &path)) {
+            int result = KERNEL_FS_ACCESS_BY_MODE;
+            if (path.mount->ops->access) {
+                if ((mode & ACCESS_WRITE) && read_only(&path)) result = -LINUX_EROFS;
+                else result = path.mount->ops->access(path.mount->fs, path.node, path.rest,
+                                                      (args[3] & KERNEL_AT_SYMLINK_NOFOLLOW) != 0, (unsigned)mode);
+            }
+            kernel_path_release(&path);
+            if (result != KERNEL_FS_ACCESS_BY_MODE) return result;
+        }
+    }
     KernelStat status;
     const KernelMount *mount;
     int error = stat_at(files, memory, args[0], args[1], args[3], &status, &mount);
@@ -435,18 +453,6 @@ static int64_t sys_symlinkat(KernelFiles *files, const GuestMemory *memory, cons
     return error;
 }
 
-static int64_t sys_fchmodat(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
-    KernelPath path;
-    int error = resolve_at(files, memory, args[0], args[1], KERNEL_PATH_FOLLOW, &path);
-    if (error) return error;
-    const KernelMount *mount = path.mount;
-    error = read_only(&path) ? -LINUX_EROFS
-            : mount->ops->chmod ? mount->ops->chmod(mount->fs, path.node, path.rest, (uint32_t)args[2] & 07777, 0)
-                                : -LINUX_EPERM;
-    kernel_path_release(&path);
-    return error;
-}
-
 static int64_t sys_fchmod(KernelFiles *files, const uint64_t args[6]) {
     const GuestFdResource *resource = guest_fd_get(files->table, (int)args[0]);
     if (!resource) return -LINUX_EBADF;
@@ -454,18 +460,69 @@ static int64_t sys_fchmod(KernelFiles *files, const uint64_t args[6]) {
     return resource->ops->chmod(resource->metadata, (uint32_t)args[1] & 07777);
 }
 
-static int64_t sys_utimensat(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
-    enum { UTIME_NOW = (1 << 30) - 1, NANOSECONDS = 1000000000 };
-    if (args[3] & ~(uint64_t)(KERNEL_AT_SYMLINK_NOFOLLOW | KERNEL_AT_EMPTY_PATH)) return -LINUX_EINVAL;
-    KernelTimespec times[2] = {{0, UTIME_NOW}, {0, UTIME_NOW}};
-    if (args[2] && get(memory, args[2], times, sizeof(times))) return -LINUX_EFAULT;
+// fchmodat2(dirfd, path, mode, flags); fchmodat and chmod come with flags 0.
+static int64_t sys_fchmodat(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
+    uint64_t flags = args[3];
+    if (flags & ~(uint64_t)(KERNEL_AT_SYMLINK_NOFOLLOW | KERNEL_AT_EMPTY_PATH)) return -LINUX_EINVAL;
+    uint32_t mode = (uint32_t)args[2] & 07777;
+    char name[KERNEL_PATH_MAX];
+    int error = guest_copy_string(memory, args[1], name, sizeof(name));
+    if (error) return error;
+    if (!*name && (flags & KERNEL_AT_EMPTY_PATH) && (int)args[0] != KERNEL_AT_FDCWD)
+        return sys_fchmod(files, (const uint64_t[6]){args[0], mode});
+    KernelPath path;
+    error = kernel_path_resolve(files, (int)args[0], name,
+                                (flags & KERNEL_AT_EMPTY_PATH ? KERNEL_PATH_EMPTY_OK : 0) |
+                                    (flags & KERNEL_AT_SYMLINK_NOFOLLOW ? 0 : KERNEL_PATH_FOLLOW),
+                                &path);
+    if (error) return error;
+    const KernelMount *mount = path.mount;
+    int nofollow = (flags & KERNEL_AT_SYMLINK_NOFOLLOW) && !path.trailing_slash;
+    KernelStat status;
+    if (read_only(&path)) error = -LINUX_EROFS;
+    // A symbolic link's mode cannot change, as on Linux.
+    else if (nofollow && !stat_resolved(&path, 1, &status) && (status.mode & MODE_TYPE) == 0120000)
+        error = -LINUX_EOPNOTSUPP;
+    else error = mount->ops->chmod ? mount->ops->chmod(mount->fs, path.node, path.rest, mode, nofollow) : -LINUX_EPERM;
+    kernel_path_release(&path);
+    return error;
+}
+
+// The times utimensat, utimes and utime set, which args[4] says how the guest wrote at args[2]
+// (KERNEL_TIMES_*); with args[2] NULL, now. Each comes back a timespec, UTIME_NOW replaced.
+static int read_times(const GuestMemory *memory, const uint64_t args[6], KernelTimespec times[2]) {
+    enum { UTIME_NOW = (1 << 30) - 1, NANOSECONDS = 1000000000, MICROSECONDS = 1000000 };
+    times[0] = times[1] = (KernelTimespec){0, UTIME_NOW};
+    int64_t words[4];
+    if (args[2] && get(memory, args[2], words, args[4] == KERNEL_TIMES_UTIMBUF ? 2 * sizeof(*words) : sizeof(words)))
+        return -LINUX_EFAULT;
+    for (int i = 0; i < 2 && args[2]; ++i) {
+        if (args[4] == KERNEL_TIMES_UTIMBUF) {
+            times[i] = (KernelTimespec){words[i], 0};
+        } else if (args[4] == KERNEL_TIMES_TIMEVAL) {
+            if (words[2 * i + 1] < 0 || words[2 * i + 1] >= MICROSECONDS) return -LINUX_EINVAL;
+            times[i] = (KernelTimespec){words[2 * i], words[2 * i + 1] * 1000};
+        } else {
+            times[i] = (KernelTimespec){words[2 * i], words[2 * i + 1]};
+            if (times[i].nsec != UTIME_NOW && times[i].nsec != KERNEL_UTIME_OMIT &&
+                (times[i].nsec < 0 || times[i].nsec >= NANOSECONDS))
+                return -LINUX_EINVAL;
+        }
+    }
     struct timespec now;
     timespec_get(&now, TIME_UTC);
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < 2; ++i)
         if (times[i].nsec == UTIME_NOW) times[i] = (KernelTimespec){now.tv_sec, now.tv_nsec};
-        else if (times[i].nsec != KERNEL_UTIME_OMIT && (times[i].nsec < 0 || times[i].nsec >= NANOSECONDS))
-            return -LINUX_EINVAL;
-    }
+    return 0;
+}
+
+// utimensat(dirfd, path, times, flags); utimes and utime come as utimensat(AT_FDCWD, path,
+// times, 0) with their layout of `times` in args[4].
+static int64_t sys_utimensat(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
+    if (args[3] & ~(uint64_t)(KERNEL_AT_SYMLINK_NOFOLLOW | KERNEL_AT_EMPTY_PATH)) return -LINUX_EINVAL;
+    KernelTimespec times[2];
+    int invalid = read_times(memory, args, times);
+    if (invalid) return invalid;
     char name[KERNEL_PATH_MAX] = "";
     if (args[1]) {
         int error = guest_copy_string(memory, args[1], name, sizeof(name));
@@ -537,6 +594,25 @@ static int64_t sys_getcwd(KernelFiles *files, const GuestMemory *memory, const u
     if (!resource->ops || !resource->ops->slot) return (missing);                 \
     void *object = resource->metadata;
 
+// The records getdents64 wrote (linux_dirent64), rewritten in place as the old getdents writes
+// them (linux_dirent): the name one byte earlier, and the type in the record's last byte. Each
+// record keeps its length: both layouts take 8 + 8 + 2 bytes, the name, its NUL and the type,
+// rounded up to 8.
+static void old_dirents(unsigned char *records, size_t length) {
+    enum { NAME = 18 }; // offsetof(linux_dirent, d_name), where linux_dirent64 has d_type
+    for (size_t at = 0; length - at > NAME;) {
+        unsigned char *record = records + at;
+        uint16_t size;
+        memcpy(&size, record + 16, sizeof(size));
+        if (size <= NAME + 1 || size > length - at) break;
+        unsigned char type = record[NAME];
+        memmove(record + NAME, record + NAME + 1, size - NAME - 1u);
+        record[size - 1] = type;
+        at += size;
+    }
+}
+
+// getdents64(fd, buffer, size); with args[3], the old getdents.
 static int64_t sys_getdents(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
     WITH_SLOT(files, args[0], getdents, -LINUX_ENOTDIR)
     size_t capacity = args[2] < GUEST_STREAM_CHUNK ? (size_t)args[2] : GUEST_STREAM_CHUNK;
@@ -544,6 +620,7 @@ static int64_t sys_getdents(KernelFiles *files, const GuestMemory *memory, const
     void *buffer = malloc(capacity ? capacity : 1);
     if (!buffer) return -LINUX_ENOMEM;
     int64_t result = resource->ops->getdents(object, buffer, capacity);
+    if (result > 0 && args[3]) old_dirents(buffer, (size_t)result);
     if (result > 0) memcpy(guest_memory_data(memory, args[1]), buffer, (size_t)result);
     free(buffer);
     return result;
@@ -555,35 +632,43 @@ static int64_t sys_lseek(KernelFiles *files, const uint64_t args[6]) {
     return resource->ops->lseek(object, (int64_t)args[1], (int)args[2]);
 }
 
-// pread and pwrite through a staging buffer, a chunk at a time; `count` is checked already.
-static int64_t sys_pread_pwrite(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6], int writing) {
-    const GuestFdResource *resource = guest_fd_get(files->table, (int)args[0]);
-    if (!resource) return -LINUX_EBADF;
-    if (!resource->ops || (writing ? !resource->ops->pwrite : !resource->ops->pread)) return -LINUX_ESPIPE;
-    size_t count = (size_t)args[2];
-    if (!count) return 0;
-    size_t chunk = count < GUEST_STREAM_CHUNK ? count : GUEST_STREAM_CHUNK;
-    unsigned char *buffer = malloc(chunk);
+int64_t kernel_files_transfer_at(const GuestMemory *memory, GuestFdResource resource, const GuestIOVec *vectors,
+                                 size_t count, int writing, int64_t offset) {
+    if (!resource.ops || (writing ? !resource.ops->pwrite : !resource.ops->pread)) return -LINUX_ESPIPE;
+    size_t total = 0;
+    for (size_t index = 0; index < count; ++index) total += (size_t)vectors[index].length;
+    if (!total) return 0;
+    unsigned char *buffer = malloc(total < GUEST_STREAM_CHUNK ? total : GUEST_STREAM_CHUNK);
     if (!buffer) return -LINUX_ENOMEM;
     size_t done = 0;
     int64_t result = 0;
-    while (done < count) {
-        size_t length = count - done < chunk ? count - done : chunk;
-        unsigned char *guest = guest_memory_data(memory, args[1] + done);
-        int64_t offset = (int64_t)args[3] + (int64_t)done;
-        if (writing) {
-            memcpy(buffer, guest, length);
-            result = resource->ops->pwrite(resource->metadata, buffer, length, offset);
-        } else {
-            result = resource->ops->pread(resource->metadata, buffer, length, offset);
-            if (result > 0) memcpy(guest, buffer, (size_t)result);
+    int stopped = 0; // by an error, or a transfer shorter than asked
+    for (size_t index = 0; index < count && !stopped; ++index) {
+        size_t length = (size_t)vectors[index].length;
+        for (size_t at = 0; at < length && !stopped;) {
+            size_t chunk = length - at < GUEST_STREAM_CHUNK ? length - at : GUEST_STREAM_CHUNK;
+            unsigned char *guest = guest_memory_data(memory, vectors[index].base.value + at);
+            if (writing) {
+                memcpy(buffer, guest, chunk);
+                result = resource.ops->pwrite(resource.metadata, buffer, chunk, offset + (int64_t)done);
+            } else {
+                result = resource.ops->pread(resource.metadata, buffer, chunk, offset + (int64_t)done);
+                if (result > 0) memcpy(guest, buffer, (size_t)result);
+            }
+            stopped = result <= 0 || (size_t)result < chunk;
+            if (result > 0) done += (size_t)result, at += (size_t)result;
         }
-        if (result <= 0) break;
-        done += (size_t)result;
-        if ((size_t)result < length) break;
     }
     free(buffer);
     return done ? (int64_t)done : result;
+}
+
+// pread(fd, buffer, count, offset) and pwrite: one vector, checked already.
+static int64_t sys_pread_pwrite(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6], int writing) {
+    const GuestFdResource *resource = guest_fd_get(files->table, (int)args[0]);
+    if (!resource) return -LINUX_EBADF;
+    GuestIOVec vector = {{args[1]}, args[2]};
+    return kernel_files_transfer_at(memory, *resource, &vector, 1, writing, (int64_t)args[3]);
 }
 
 static int get_open_flags(const GuestFdResource *resource) {
@@ -790,6 +875,8 @@ static int64_t sys_ioctl(KernelFiles *files, const GuestMemory *memory, const ui
         {KERNEL_TIOCGWINSZ, 8, 1}, {KERNEL_TIOCSWINSZ, 8, 0}, {KERNEL_FIONREAD, 4, 1},
         {KERNEL_TIOCGSID, 4, 1},   {KERNEL_TIOCGPTN, 4, 1},   {KERNEL_TIOCSPTLCK, 4, 0},
         {KERNEL_TIOCSCTTY, 0, 0},  {KERNEL_TIOCNOTTY, 0, 0},  {KERNEL_TIOCGPTPEER, 0, 0},
+        {KERNEL_FUSE_DEV_IOC_CLONE, 4, 0}, {KERNEL_FUSE_DEV_IOC_BACKING_OPEN, 16, 0},
+        {KERNEL_FUSE_DEV_IOC_BACKING_CLOSE, 4, 0},
     };
     int fd = (int)args[0];
     const GuestFdResource *resource = guest_fd_get(files->table, fd);
@@ -815,6 +902,25 @@ static int64_t sys_ioctl(KernelFiles *files, const GuestMemory *memory, const ui
             return -LINUX_ENOTTY;
         return kernel_net_ioctl(memory, request, args[2]);
     }
+    // Job control on the process table's terminals (core/sys_process.h, "Terminals"), in guest
+    // ids; other terminals answer these themselves.
+    switch (request) {
+    case KERNEL_TIOCSPGRP: case KERNEL_TIOCGPGRP: case KERNEL_TIOCSCTTY: case KERNEL_TIOCNOTTY: case KERNEL_TIOCGSID: {
+        int32_t value = 0;
+        if (request == KERNEL_TIOCSPGRP && get(memory, args[2], &value, sizeof(value))) return -LINUX_EFAULT;
+        int64_t result = kernel_terminal_ioctl(kernel_current, resource, request, &value);
+        if (result == -LINUX_ENOSYS) break;
+        if (!result && (request == KERNEL_TIOCGPGRP || request == KERNEL_TIOCGSID) &&
+            put(memory, args[2], &value, sizeof(value)))
+            return -LINUX_EFAULT;
+        return result;
+    }
+    case KERNEL_TCSETS: case KERNEL_TCSETSW: case KERNEL_TCSETSF: {
+        int error = kernel_terminal_access(kernel_current, resource, KERNEL_TERMINAL_CHANGE);
+        if (error) return error;
+        break;
+    }
+    }
     for (size_t i = 0; i < sizeof(requests) / sizeof(requests[0]); ++i) {
         if (requests[i].request != request) continue;
         if (!resource->ops || !resource->ops->ioctl) return -LINUX_ENOTTY;
@@ -834,6 +940,85 @@ static int64_t sys_ioctl(KernelFiles *files, const GuestMemory *memory, const ui
     return -LINUX_ENOTTY;
 }
 
+// ---- Extended attributes ------------------------------------------------------------------------
+
+enum { XATTR_NAME_MAX = 255, XATTR_SIZE_MAX = 65536, XATTR_CREATE = 1, XATTR_REPLACE = 2 };
+
+// The file an xattr call names (args[0] and args[5], GUEST_XATTR_*). A descriptor is named by the
+// path its mount describes it by (KernelFsOps.describe_file): one no mount describes has none.
+static int xattr_file(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6], KernelPath *path,
+                      int *nofollow) {
+    char name[KERNEL_PATH_MAX];
+    int error;
+    *nofollow = args[5] == GUEST_XATTR_LINK;
+    if (args[5] == GUEST_XATTR_FD) {
+        const GuestFdResource *resource = guest_fd_get(files->table, (int)args[0]);
+        if (!resource) return -LINUX_EBADF;
+        if (kernel_files_describe_file(files, resource, name, sizeof(name))) return -LINUX_EOPNOTSUPP;
+        *nofollow = 1;
+    } else if ((error = guest_copy_string(memory, args[0], name, sizeof(name)))) {
+        return error;
+    }
+    return kernel_path_resolve(files, KERNEL_AT_FDCWD, name, 0, path);
+}
+
+static int xattr_name(const GuestMemory *memory, uint64_t address, char *out) {
+    int error = guest_copy_string(memory, address, out, XATTR_NAME_MAX + 1);
+    if (error == -LINUX_ENAMETOOLONG || (!error && !*out)) return -LINUX_ERANGE;
+    return error;
+}
+
+static int64_t sys_xattr(KernelFiles *files, const GuestMemory *memory, GuestOperation op, const uint64_t args[6]) {
+    char name[XATTR_NAME_MAX + 1] = "";
+    int error = op == GUEST_LISTXATTR ? 0 : xattr_name(memory, args[1], name);
+    if (error) return error;
+    // Where the value or list goes or comes from, and its size.
+    uint64_t address = op == GUEST_LISTXATTR ? args[1] : args[2];
+    size_t size = (size_t)(op == GUEST_LISTXATTR ? args[2] : args[3]);
+    if (op == GUEST_SETXATTR && size > XATTR_SIZE_MAX) return -LINUX_E2BIG;
+    if (op == GUEST_SETXATTR && (args[4] & ~(uint64_t)(XATTR_CREATE | XATTR_REPLACE))) return -LINUX_EINVAL;
+    if (op != GUEST_SETXATTR && size > XATTR_SIZE_MAX) size = XATTR_SIZE_MAX;
+    unsigned char *buffer = op == GUEST_REMOVEXATTR ? NULL : malloc(size ? size : 1);
+    if (op != GUEST_REMOVEXATTR && !buffer) return -LINUX_ENOMEM;
+    if (op == GUEST_SETXATTR && size && get(memory, address, buffer, size)) {
+        free(buffer);
+        return -LINUX_EFAULT;
+    }
+    KernelPath path;
+    int nofollow;
+    error = xattr_file(files, memory, args, &path, &nofollow);
+    if (error) {
+        free(buffer);
+        return error;
+    }
+    const KernelFsOps *ops = path.mount->ops;
+    void *fs = path.mount->fs;
+    int64_t result = -LINUX_EOPNOTSUPP;
+    switch (op) {
+    case GUEST_SETXATTR:
+        if (read_only(&path)) result = -LINUX_EROFS;
+        else if (ops->setxattr) result = ops->setxattr(fs, path.node, path.rest, nofollow, name, buffer, size, (int)args[4]);
+        break;
+    case GUEST_GETXATTR:
+        if (ops->getxattr) result = ops->getxattr(fs, path.node, path.rest, nofollow, name, buffer, size);
+        break;
+    case GUEST_LISTXATTR:
+        if (ops->listxattr) result = ops->listxattr(fs, path.node, path.rest, nofollow, (char *)buffer, size);
+        break;
+    default:
+        if (read_only(&path)) result = -LINUX_EROFS;
+        else if (ops->removexattr) result = ops->removexattr(fs, path.node, path.rest, nofollow, name);
+        break;
+    }
+    kernel_path_release(&path);
+    if (result > 0 && size && (op == GUEST_GETXATTR || op == GUEST_LISTXATTR)) {
+        if ((size_t)result > size) result = -LINUX_ERANGE;
+        else if (put(memory, address, buffer, (size_t)result)) result = -LINUX_EFAULT;
+    }
+    free(buffer);
+    return result;
+}
+
 // ---- Entry points -----------------------------------------------------------------------------------
 
 int kernel_files_handles(GuestOperation op) {
@@ -844,7 +1029,8 @@ int kernel_files_handles(GuestOperation op) {
     case GUEST_CHDIR: case GUEST_FCHDIR: case GUEST_UNLINKAT: case GUEST_MKDIRAT: case GUEST_MKNODAT:
     case GUEST_UMASK: case GUEST_RENAMEAT: case GUEST_LINKAT: case GUEST_SYMLINKAT: case GUEST_READLINKAT:
     case GUEST_FCHMODAT: case GUEST_UTIMENSAT: case GUEST_FSYNC: case GUEST_FTRUNCATE: case GUEST_FALLOCATE:
-    case GUEST_FLOCK: case GUEST_TRUNCATE:
+    case GUEST_FLOCK: case GUEST_TRUNCATE: case GUEST_MOUNT: case GUEST_UMOUNT: case GUEST_SETXATTR:
+    case GUEST_GETXATTR: case GUEST_LISTXATTR: case GUEST_REMOVEXATTR:
         return 1;
     default:
         return 0;
@@ -890,6 +1076,10 @@ int64_t kernel_files_operation(KernelFiles *files, const GuestMemory *memory, Gu
     case GUEST_FALLOCATE: return sys_fallocate(files, args);
     case GUEST_FLOCK: return sys_flock(files, args);
     case GUEST_TRUNCATE: return sys_truncate(files, memory, args);
+    case GUEST_MOUNT: return kernel_sys_mount(files, memory, args);
+    case GUEST_UMOUNT: return kernel_sys_umount(files, memory, args);
+    case GUEST_SETXATTR: case GUEST_GETXATTR: case GUEST_LISTXATTR: case GUEST_REMOVEXATTR:
+        return sys_xattr(files, memory, op, args);
     default: return -LINUX_ENOSYS;
     }
 }
@@ -903,6 +1093,9 @@ static int64_t stream_transfer(const void *context, GuestFdResource resource, vo
 
 int64_t kernel_files_transfer(KernelFiles *files, const GuestMemory *memory, GuestFdResource resource,
                               const GuestIOVec *vectors, size_t count, int writing) {
+    // A background group's read or write on its terminal (core/sys_process.h, "Terminals").
+    int error = kernel_terminal_access(kernel_current, &resource, writing ? KERNEL_TERMINAL_WRITE : KERNEL_TERMINAL_READ);
+    if (error) return error;
     return writing ? guest_stream_writev(memory, resource, vectors, count, stream_transfer, files)
                    : guest_stream_readv(memory, resource, vectors, count, stream_transfer, files);
 }

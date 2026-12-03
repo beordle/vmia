@@ -1,11 +1,12 @@
 #include "sys_process.h"
 #include "errno_map.h"
+#include "futex.h"
 #include "instance.h"
 #include "signal.h"
 #include "sys_signal.h"
-#include "waiter.h"
 
 #include <stdlib.h>
+#include <string.h>
 
 enum { LINUX_SIGCHLD = 17, LINUX_P_ALL = 0, LINUX_P_PID = 1, LINUX_P_PGID = 2, RUSAGE_WORDS = 18 };
 
@@ -13,14 +14,21 @@ KernelProcessTable *kernel_process_table(const KernelProcess *process) {
     return process && process->instance ? process->instance->processes : NULL;
 }
 
-int kernel_process_start(KernelTask *task, int64_t host, int64_t host_thread, const char *program) {
+int kernel_process_start(KernelTask *task, int64_t host, int64_t host_thread, const KernelExec *program) {
     KernelProcess *process = task->process;
     KernelProcessTable *table = kernel_process_table(process);
     if (!table) return -LINUX_ENOSYS;
-    int32_t pid = kernel_ptable_add_process(table, 0, 0, LINUX_SIGCHLD, host, host_thread, program);
+    int32_t pid = kernel_ptable_add_process(table, 0, 0, LINUX_SIGCHLD, host, host_thread, NULL);
     if (pid < 0) return pid;
     process->pid = task->tid = table->self = pid;
+    if (program) kernel_process_show(process, program);
     return 0;
+}
+
+void kernel_process_show(KernelProcess *process, const KernelExec *program) {
+    KernelProcessTable *table = kernel_process_table(process);
+    if (table && process->pid > 0)
+        kernel_ptable_set_program(table, process->pid, program->path, program->program, program->argc, program->argv);
 }
 
 void kernel_process_forked(KernelTask *task, int32_t pid, int64_t host, int64_t host_thread) {
@@ -79,40 +87,24 @@ int64_t kernel_clone_task(KernelTask *task, const KernelCloneArgs *request, int 
 
 // ---- execve and exit ----------------------------------------------------------------------------
 
-int kernel_exec_end_threads(KernelTask *task) {
-    // A thread may not see a kick that comes before its host call starts to sleep: the ones left
-    // are interrupted again after this long.
-    enum { KICK_AGAIN_NS = 10 * 1000 * 1000 };
-    KernelProcess *process = task->process;
-    if (task->exiting) return -LINUX_EINTR;
-    if (process->tasks == task && !task->next_task) return 0;
-    KernelThreadBlocker ended;
-    kernel_blocker_init(&ended);
-    process->threads_ended = &ended;
-    kernel_signal_end_others(task);
-    while (!task->exiting && (process->tasks != task || task->next_task)) {
-        // Reset under the list's locks: a thread that leaves after this wakes the wait below.
-        kernel_blocker_reset(&ended);
-        kernel_block_begin(task);
-        int woken = kernel_blocker_wait_until(&ended, kernel_clock_monotonic_ns() + KICK_AGAIN_NS);
-        kernel_block_end(task);
-        if (woken == -LINUX_ETIMEDOUT && !task->exiting) kernel_signal_end_others(task);
-    }
-    process->threads_ended = NULL;
-    kernel_blocker_destroy(&ended);
-    return task->exiting ? -LINUX_EINTR : 0;
-}
+int kernel_exec_end_threads(KernelTask *task) { return kernel_signal_stop_others(task, KERNEL_STOP_END); }
 
-void kernel_process_exec(KernelTask *task, const char *program) {
+static void robust_exit(KernelTask *task);
+
+void kernel_process_exec(KernelTask *task, const KernelExec *program) {
     KernelProcessTable *table = kernel_process_table(task->process);
     if (!table) return;
-    kernel_ptable_exec(table, task->process->pid, task->tid, program);
+    robust_exit(task); // in the old program's memory, still there
+    kernel_ptable_exec(table, task->process->pid, task->tid, program->path);
+    kernel_process_show(task->process, program);
     task->tid = task->process->pid;
 }
 
 void kernel_task_exit(KernelTask *task) {
     KernelProcessTable *table = kernel_process_table(task->process);
-    if (table && task->tid != task->process->pid) kernel_ptable_remove_thread(table, task->tid);
+    if (!table) return;
+    robust_exit(task);
+    if (task->tid != task->process->pid) kernel_ptable_remove_thread(table, task->tid);
 }
 
 void kernel_process_exit(KernelProcess *process, int32_t status) {
@@ -261,4 +253,131 @@ int64_t kernel_process_signal(KernelTask *sender, HostSignalTarget kind, int32_t
     }
     if (targets != &one) free(targets);
     return sent ? 0 : result;
+}
+
+// ---- Futexes whose words hold tids --------------------------------------------------------------
+
+enum { ROBUST_LIST_HEAD_SIZE = 24 }; // struct robust_list_head of a 64-bit guest
+
+KernelFutexWords *kernel_futex_words(const KernelProcess *process) {
+    return kernel_process_table(process) ? process->futex_words : NULL;
+}
+
+int64_t kernel_futex_pi_call(KernelTask *task, const uint64_t args[6]) {
+    KernelProcess *process = task->process;
+    return kernel_futex_pi(kernel_futex_words(process), task, process->memory, args, (uint32_t)task->tid,
+                           kernel_process_table(process));
+}
+
+int64_t kernel_set_robust_list(KernelTask *task, uint64_t head, uint64_t size) {
+    if (size != ROBUST_LIST_HEAD_SIZE) return -LINUX_EINVAL;
+    return kernel_ptable_set_robust_list(kernel_process_table(task->process), task->tid, head);
+}
+
+int64_t kernel_get_robust_list(KernelTask *task, int32_t tid, uint64_t head_out, uint64_t size_out) {
+    KernelProcess *process = task->process;
+    KernelProcessTable *table = kernel_process_table(process);
+    KernelPidRecord target, caller;
+    if (tid < 0) return -LINUX_ESRCH;
+    int error = kernel_ptable_get(table, tid ? tid : task->tid, &target);
+    if (error) return error;
+    // Another user's threads are not the caller's to look at (Linux asks ptrace's permission).
+    if (tid && !kernel_ptable_get(table, process->pid, &caller) && caller.uid && caller.uid != target.uid)
+        return -LINUX_EPERM;
+    uint64_t size = ROBUST_LIST_HEAD_SIZE;
+    if (guest_copy_out(process->memory, size_out, &size, sizeof(size)) ||
+        guest_copy_out(process->memory, head_out, &target.robust_list, sizeof(target.robust_list)))
+        return -LINUX_EFAULT;
+    return 0;
+}
+
+// The robust list of `task`, which ends or calls execve: walked, and gone.
+static void robust_exit(KernelTask *task) {
+    KernelProcess *process = task->process;
+    KernelFutexWords *words = kernel_futex_words(process);
+    KernelPidRecord record;
+    if (!words || kernel_ptable_get(kernel_process_table(process), task->tid, &record) || !record.robust_list) return;
+    kernel_futex_exit_robust_list(words, process->memory, record.robust_list, (uint32_t)task->tid);
+    kernel_ptable_set_robust_list(kernel_process_table(process), task->tid, 0);
+}
+
+static void robust_list_ends(void *context, int32_t tid, uint64_t head) {
+    KernelProcess *process = context;
+    kernel_futex_exit_robust_list(process->futex_words, process->memory, head, (uint32_t)tid);
+}
+
+void kernel_process_robust_exit(KernelProcess *process) {
+    if (kernel_futex_words(process))
+        kernel_ptable_each_robust_list(kernel_process_table(process), process->pid, robust_list_ends, process);
+}
+
+// ---- Terminals ----------------------------------------------------------------------------------
+
+enum { LINUX_SIGTTIN = 21, LINUX_SIGTTOU = 22, LINUX_TOSTOP = 0x100, TERMIOS_LFLAG = 12, TERMIOS_SIZE = 36 };
+
+// The id of the table's terminal that `resource` is, for a process with a table; else 0.
+static uint32_t terminal_of(const KernelTask *task, const GuestFdResource *resource, int *master) {
+    *master = 0;
+    if (!task || !kernel_process_table(task->process) || !resource->ops || !resource->ops->terminal) return 0;
+    return resource->ops->terminal(resource->metadata, master);
+}
+
+// Whether the terminal's local modes have TOSTOP.
+static int stops_output(const GuestFdResource *resource) {
+    unsigned char termios[TERMIOS_SIZE];
+    uint32_t local;
+    if (!resource->ops->ioctl || resource->ops->ioctl(resource->metadata, KERNEL_TCGETS, termios) < 0) return 0;
+    memcpy(&local, termios + TERMIOS_LFLAG, sizeof(local));
+    return (local & LINUX_TOSTOP) != 0;
+}
+
+int kernel_terminal_access(KernelTask *task, const GuestFdResource *resource, KernelTerminalAccess access) {
+    int master;
+    uint32_t id = terminal_of(task, resource, &master);
+    if (!id || master) return 0;
+    KernelProcessTable *table = kernel_process_table(task->process);
+    int32_t pid = task->process->pid, foreground, group;
+    // Only the caller's controlling terminal, with a foreground group that is not the caller's.
+    if (kernel_ptable_job(table, pid, JOB_TTY_GET_GROUP, 0, id, 0, &foreground) || !foreground ||
+        kernel_ptable_job(table, pid, JOB_GET_GROUP, 0, 0, 0, &group) || group == foreground)
+        return 0;
+    if (access == KERNEL_TERMINAL_WRITE && !stops_output(resource)) return 0;
+    int signal = access == KERNEL_TERMINAL_READ ? LINUX_SIGTTIN : LINUX_SIGTTOU;
+    if (kernel_signal_action(task->process, signal)->handler == KERNEL_SIG_IGN ||
+        (task->signal_mask & (UINT64_C(1) << (signal - 1))))
+        return access == KERNEL_TERMINAL_READ ? -LINUX_EIO : 0;
+    kernel_kill(task, -(int64_t)group, (uint64_t)signal);
+    return -LINUX_EINTR;
+}
+
+int64_t kernel_terminal_ioctl(KernelTask *task, const GuestFdResource *resource, uint32_t request, int32_t *value) {
+    int master;
+    uint32_t id = terminal_of(task, resource, &master);
+    if (!id) return -LINUX_ENOSYS;
+    enum GuestJobOperation operation;
+    switch (request) {
+    case KERNEL_TIOCGPGRP: operation = JOB_TTY_GET_GROUP; break;
+    case KERNEL_TIOCGSID: operation = JOB_TTY_GET_SESSION; break;
+    case KERNEL_TIOCSPGRP: operation = JOB_TTY_SET_GROUP; break;
+    case KERNEL_TIOCSCTTY: operation = JOB_TTY_ATTACH; break;
+    case KERNEL_TIOCNOTTY: operation = JOB_TTY_DETACH; break;
+    default: return -LINUX_ENOSYS;
+    }
+    // The master reads its replica's group and session from outside them; it is no session's
+    // controlling terminal.
+    if (master && operation != JOB_TTY_GET_GROUP && operation != JOB_TTY_GET_SESSION) return -LINUX_ENOTTY;
+    if (operation == JOB_TTY_SET_GROUP) {
+        int error = kernel_terminal_access(task, resource, KERNEL_TERMINAL_CHANGE);
+        if (error) return error;
+    }
+    int32_t argument = operation == JOB_TTY_SET_GROUP ? *value : 0, answer;
+    int error = kernel_ptable_job(kernel_process_table(task->process), task->process->pid, operation, master, id,
+                                  argument, &answer);
+    if (!error && (operation == JOB_TTY_GET_GROUP || operation == JOB_TTY_GET_SESSION)) *value = answer;
+    return error;
+}
+
+void kernel_terminal_inherit(KernelTask *task, const GuestFdResource *resource) {
+    int32_t ignored;
+    kernel_terminal_ioctl(task, resource, KERNEL_TIOCSCTTY, &ignored);
 }

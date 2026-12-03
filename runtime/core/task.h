@@ -34,6 +34,11 @@ typedef struct KernelProcess {
     // The address space as the kernel sees it. The host owns the mappings behind it and changes
     // both together (HostMem; linux/memory.h, windows/memory.c, macOS's execution memory).
     GuestMemory *memory;
+    // Where the waiters of its futex words sleep for the futexes whose words hold tids, PI
+    // futexes and robust lists, which core/ keeps in the process table's tids (core/sys_process.h,
+    // core/futex.h): the process's own futex table, or the host's futexes (Linux). NULL, or no
+    // process table, leaves them to the worker's operations.
+    struct KernelFutexWords *futex_words;
     // Signals (core/sys_signal.h): the dispositions, by signal number minus one; the signals sent
     // to the process rather than one of its threads; and a counter of signals posted, which
     // threads waiting for one watch (HostThread.wait_signal).
@@ -51,13 +56,13 @@ typedef struct KernelProcess {
     // execve ends. Under the locks of the SIGNAL class (core/kernel_lock.h: `big`, or `files` in
     // fine mode).
     struct KernelTask *tasks;
-    // While an execve waits for the other threads to end (kernel_exec_end_threads): woken as each
-    // leaves the list. Under the same locks.
-    struct KernelThreadBlocker *threads_ended;
+    // While a thread waits for the others to stop (kernel_signal_stop_others: execve, a
+    // snapshot's freeze): woken as each leaves the list or parks. Under the same locks.
+    struct KernelThreadBlocker *stop_waiter;
     // Set when a process-directed signal arrived at a thread that blocks it: the next thread that
     // delivers signals passes it on to one that does not (kernel_signal_post).
     _Atomic uint32_t forward_signals;
-    // Set while the host stops every thread for a snapshot (kernel_signal_freeze).
+    // Set while the host stops every thread for a snapshot (KERNEL_STOP_PARK, kernel_signal_thaw).
     _Atomic uint32_t freezing;
     // The locks its system calls take (core/kernel_lock.h). Zeroed, they are in
     // KERNEL_LOCKS_HOST mode: the worker locks for itself.

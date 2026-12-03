@@ -164,3 +164,31 @@ uint64_t *elf_function_addresses(const unsigned char *bytes, size_t size, uint64
     }
     return addresses;
 }
+
+int guest_code_image(const unsigned char *bytes, size_t size, const ElfImage *plan, uint64_t bias, size_t page_size,
+                     GuestCodeImage *out) {
+    *out = (GuestCodeImage){0};
+    if (!plan->region_count) return -1;
+    size_t count = 0;
+    uint64_t *entries = elf_function_addresses(bytes, size, bias, &count);
+    uint64_t *grown = realloc(entries, (count + 1) * sizeof(*entries));
+    if (!grown) {
+        free(entries);
+        return -1;
+    }
+    grown[count] = plan->entry.value;
+    GuestRegion last = plan->regions[plan->region_count - 1];
+    uint64_t mask = page_size - 1;
+    *out = (GuestCodeImage){
+        .start = (plan->regions[0].start.value + bias) & ~mask,
+        .end = (last.start.value + last.size + bias + mask) & ~mask,
+        .entries = grown,
+        .entry_count = count + 1,
+    };
+    return 0;
+}
+
+void guest_code_image_release(GuestCodeImage *image) {
+    free((void *)image->entries);
+    *image = (GuestCodeImage){0};
+}

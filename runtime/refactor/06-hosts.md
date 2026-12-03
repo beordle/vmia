@@ -97,7 +97,7 @@ worker 的装配：`ELFRUN_ROOT`（默认 `/`）挂在 `/`，`/proc`、`/dev`、
 - 地址空间：`LinuxAddressSpace` 带读写锁。改映射的函数在写锁下把宿主映射和 `GuestMemory` 一起改完；引擎在另一个线程上翻译代码时持读锁（`X86ShadowHost.lock_memory`，与 Windows 的 `memory_lock` 同一个模型）。
 - `fork`：宿主 `fork`，引擎锁经 `pthread_atfork` 保持一致。
 - `vfork`：子进程在父进程的线程和内存里运行。父进程的寄存器（`GuestAbi.context_save`，含向量状态）、fd 表副本、信号处置和掩码由 `core/vfork.c` 保存和恢复，worker 自己只存宿主那一份（当前目录、umask、`clear_child_tid`）；子进程 `execve`（准备成功之后）或退出时 worker 才真正 `fork`，新进程继续作子进程，原进程恢复父进程的状态，`vfork` 返回子进程的 pid。`posix_spawn` 因此能报告子进程里 `execve` 的错误。
-- `execve`：`linux/program.c` 分两步，准备（规划 ELF、读解释器，不改进程）和安装（栈、镜像、`brk`、vDSO、初始栈）；之间 worker 清空 guest 内存、关闭 close-on-exec、把已处理的信号复位为默认。`/proc/self/exe` 是指向可执行文件打开描述的魔术链接。
+- `execve`：`linux/program.c` 分两步，准备（规划 ELF、读解释器，不改进程）和安装（栈、镜像、`brk`、vDSO、初始栈）；之间 worker 清空 guest 内存、关闭 close-on-exec、把已处理的信号复位为默认。`/proc/self/exe` 是指向可执行文件打开描述的魔术链接。新程序准备好之后，进程的其他线程先结束（`kernel_exec_end_threads`，如 Linux 的 `de_thread`）：它是 `kernel_signal_stop_others(task, KERNEL_STOP_END)`（core/sys_signal.h），与快照的冻结（`KERNEL_STOP_PARK`，见 11-snapshot.md）共用标记、经 `HostThread.interrupt` 打断、放锁等待、每 10 ms 再打断和离开线程表时的唤醒；worker 只在线程到达内核时（分发器的 `GUEST_EXIT_THREAD` 或引擎的安全点）结束被标记的线程。
 
 还没有做的：guest 信号投递（信号帧在 `abi/` 里，阶段 2.5）；其余见 90-known-defects.md。这些都只改 `linux/`，`core/` 的改动只有缺陷修复。
 

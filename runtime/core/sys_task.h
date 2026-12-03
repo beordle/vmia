@@ -54,8 +54,8 @@ void kernel_task_clone(KernelTask *child, const KernelTask *parent);
 
 // The process's thread list (KernelProcess.tasks), which a host that interrupts threads
 // (HostThread.interrupt) keeps under the locks of the SIGNAL class: a thread joins once it can be
-// interrupted and leaves before it ends, which wakes an execve waiting for it
-// (kernel_exec_end_threads). kernel_task_alone makes `task` the only one, as in a fork child.
+// interrupted and leaves before it ends, which wakes a kernel_signal_stop_others waiting for it
+// (core/sys_signal.h). kernel_task_alone makes `task` the only one, as in a fork child.
 void kernel_task_link(KernelTask *task);
 void kernel_task_unlink(KernelTask *task);
 void kernel_task_alone(KernelTask *task);

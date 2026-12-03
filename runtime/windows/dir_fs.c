@@ -13,10 +13,6 @@ enum {
     DISPOSITION_DELETE = 0x1,
     DISPOSITION_POSIX_SEMANTICS = 0x2,
     DISPOSITION_IGNORE_READONLY_ATTRIBUTE = 0x10,
-    // FILE_RENAME_INFORMATION_EX flags.
-    RENAME_REPLACE_IF_EXISTS = 0x1,
-    RENAME_POSIX_SEMANTICS = 0x2,
-    RENAME_IGNORE_READONLY_ATTRIBUTE = 0x40,
     // The longest host path describe reads, in UTF-16 units.
     HOST_PATH_MAX = 32768,
 };
@@ -99,11 +95,11 @@ static int remove_name(HANDLE handle) {
     return status < 0 ? -nt_errno(status) : 0;
 }
 
-// FILE_RENAME_INFORMATION(_EX) and FILE_LINK_INFORMATION: a name relative to a directory handle.
+// FILE_LINK_INFORMATION: a name relative to a directory handle.
 typedef struct {
     union {
-        BOOLEAN replace; // the older classes
-        ULONG flags;     // the _EX classes
+        BOOLEAN replace;
+        ULONG flags;
     };
     HANDLE root;
     ULONG size;
@@ -263,10 +259,7 @@ static int fs_rename(void *opaque, KernelFsNode from, const char *from_path, Ker
     if (!error) error = open_leaf(&source, DELETE | FILE_READ_ATTRIBUTES, 0, NT_FILE_OPEN, 0, &handle);
     if (!error && replace) error = prepare_replace(&target, handle, &same);
     if (!error && !same) {
-        ULONG extended = replace ? RENAME_REPLACE_IF_EXISTS | RENAME_POSIX_SEMANTICS | RENAME_IGNORE_READONLY_ATTRIBUTE : 0;
-        NtStatus status = give_name(handle, &target, extended, NT_FILE_RENAME_INFORMATION_EX);
-        if (status < 0 && nt_unsupported(status))
-            status = give_name(handle, &target, (ULONG)replace, NT_FILE_RENAME_INFORMATION);
+        NtStatus status = nt_rename(handle, target.parent, target.leaf, target.length, replace);
         if (status < 0) error = -nt_errno(status);
     }
     if (handle) CloseHandle(handle);

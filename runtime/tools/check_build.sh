@@ -13,11 +13,13 @@
 # E  core/ unit tests build and pass (host C compiler)
 # W  Windows host layer tests (tests/windows) build (zig); tests/windows/run.sh also runs them under Wine
 # X  x86-64 and aarch64 translator (arch/*/) unit tests build and pass (host C compiler; x86-64
-#    Linux host, skipped on other machines)
+#    Linux host, skipped on other machines); with qemu-aarch64, aarch64 guest code translated by
+#    arch/aarch64/ also runs on several emulated CPUs (zig builds it)
 # L  Linux x86-64 worker builds and runs guest programs with each engine (x86-64 Linux host; zig builds
 #    the guest programs). Skipped on other machines.
 # S  Windows x64 shadow worker runs the guest smoke test under wine (tools/wine_smoke.sh), with
-#    the failures tests/windows/smoke_expected_failures.txt lists. Skipped where wine is missing.
+#    the failures tests/windows/smoke_expected_failures.txt lists, and the Windows host layer
+#    tests (tests/windows) run under wine. Skipped where wine is missing.
 # N  Windows x64 shadow worker sends guest sockets through a SOCKS5 server under wine
 #    (tests/net/run.sh; L runs the same cases with the Linux worker). Skipped where wine or
 #    python3 is missing.
@@ -26,7 +28,8 @@
 #    oracle), the Linux worker (aot and shadow) and, where wine is present, the Windows x64 worker
 #    under wine, against the expectation files; the smoke subsets also build for aarch64. Needs an
 #    x86-64 Linux host and python3; skipped on other machines. Builds and the native results are
-#    kept in OUT_DIR/M, so a rerun with the same OUT_DIR is faster.
+#    kept in OUT_DIR/M, so a rerun with the same OUT_DIR is faster. The full matrix (every case of
+#    both suites) is opt-in: sh tests/external/nightly.sh OUT.
 #
 # Environment:
 #   ZIG        zig executable (default: zig on PATH). Version 0.15.2 is known to work:
@@ -36,6 +39,8 @@
 #   MACOS_SDK  path to a macOS SDK; when unset, check B uses the declaration stubs in
 #              tools/macos-sdk-stubs for the few SDK headers zig does not ship
 #   WINE       wine executable for checks S, N and M (default: wine on PATH); WINEPREFIX as for wine
+#   JOBS       how many checks run at once (default: the CPU count; 1 runs them one by one). The
+#              build checks run first, then L, S, N and M; each verdict line ends with its time
 set -eu
 
 runtime=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
@@ -43,7 +48,7 @@ only=ABCDEFGHWXLSNM
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --only) only=$(printf '%s' "$2" | tr -d ', '); shift 2 ;;
-        -h|--help) sed -n '2,38p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,44p' "$0"; exit 0 ;;
         -*) printf 'unknown option: %s\n' "$1" >&2; exit 2 ;;
         *) break ;;
     esac
@@ -110,8 +115,8 @@ compile_each() {
     return "$errors"
 }
 
-if want A; then
-    files="$(ls "$runtime"/core/*.c "$runtime"/core/fs/*.c "$runtime"/core/net/*.c) $(runtime_sources "$runtime" host-linux)"
+check_A() {
+    files="$(ls "$runtime"/core/*.c "$runtime"/core/fs/*.c "$runtime"/core/fs/fuse/*.c "$runtime"/core/net/*.c) $(runtime_sources "$runtime" host-linux)"
     # shellcheck disable=SC2046 # "-I DIR" pairs; paths contain no spaces
     if compile_each A "$out/A" "$cc" -std=c11 -D_GNU_SOURCE -O1 -Wall -Wextra -Werror -I "$runtime" \
             $(runtime_cflags "$runtime" host-linux); then
@@ -119,10 +124,11 @@ if want A; then
     else
         fail A "core/ does not compile on Linux"
     fi
-fi
+}
 
-if want B && need_zig B; then
-    files=$(ls "$runtime"/core/*.c "$runtime"/core/fs/*.c "$runtime"/core/net/*.c "$runtime"/display/*.c "$runtime"/host/darwin/*.c "$runtime"/arch/aarch64/*.c "$runtime"/abi/aarch64/*.c "$runtime"/abi/*.c \
+check_B() {
+    need_zig B || return 0
+    files=$(ls "$runtime"/core/*.c "$runtime"/core/fs/*.c "$runtime"/core/fs/fuse/*.c "$runtime"/core/net/*.c "$runtime"/display/*.c "$runtime"/host/darwin/*.c "$runtime"/arch/aarch64/*.c "$runtime"/abi/aarch64/*.c "$runtime"/abi/*.c \
                "$runtime"/arch/aarch64/*.S "$runtime"/macos/*.c "$runtime"/macos/*.S)
     # shellcheck disable=SC2046
     set -- "$zig" cc -target aarch64-macos -std=c11 -O2 -Wall -Wextra -Werror -I "$runtime" \
@@ -133,9 +139,10 @@ if want B && need_zig B; then
         set -- "$@" -isystem "$runtime/tools/macos-sdk-stubs"
     fi
     if compile_each B "$out/B" "$@"; then pass B; else fail B "macOS objects"; fi
-fi
+}
 
-if want G && need_zig G; then
+check_G() {
+    need_zig G || return 0
     mkdir -p "$out/G"
     if [ -n "${MACOS_SDK:-}" ]; then sdk="-isysroot $MACOS_SDK"; else sdk="-isystem $runtime/tools/macos-sdk-stubs"; fi
     g_failed=
@@ -152,9 +159,10 @@ if want G && need_zig G; then
         fi
     done
     if [ -z "$g_failed" ]; then pass G; else fail G "macOS link:$g_failed"; fi
-fi
+}
 
-if want H && need_zig H; then
+check_H() {
+    need_zig H || return 0
     # build.sh generates these headers from a real Alpine rootfs (macos/rewrite_x18.py). For a
     # compile check, one placeholder entry per profile is enough; the layout constants match the
     # generator's.
@@ -198,27 +206,30 @@ if want H && need_zig H; then
         sed 's/^/    /' "$out/H.log" | head -n 30
         fail H "macOS worker with build-time profiles"
     fi
-fi
+}
 
-if want C && need_zig C; then
+check_C() {
+    need_zig C || return 0
     if sh "$runtime/windows/build_x86_64_shadow.sh" "$out/C" --zig "$zig" >"$out/C.log" 2>&1; then
         pass C
     else
         sed 's/^/    /' "$out/C.log" | tail -n 30
         fail C "Windows x64 shadow worker"
     fi
-fi
+}
 
-if want D && need_zig D; then
+check_D() {
+    need_zig D || return 0
     if sh "$runtime/windows/build_aarch64.sh" "$out/D" --zig "$zig" >"$out/D.log" 2>&1; then
         pass D
     else
         sed 's/^/    /' "$out/D.log" | tail -n 30
         fail D "Windows ARM64 worker"
     fi
-fi
+}
 
-if want F && need_zig F; then
+check_F() {
+    need_zig F || return 0
     # windows/build.py generates static_profile.h from real ELFs, which needs objdump and the
     # test fixtures. For a link check one empty profile is enough.
     mkdir -p "$out/F"
@@ -240,37 +251,38 @@ EOF
         sed 's/^/    /' "$out/F.log" | tail -n 30
         fail F "Windows x64 static-profile worker"
     fi
-fi
+}
 
-if want E; then
+check_E() {
     if [ -x "$runtime/../tests/core/run.sh" ] || [ -f "$runtime/../tests/core/run.sh" ]; then
         if CC="$cc" sh "$runtime/../tests/core/run.sh" "$out/E"; then pass E; else fail E "core unit tests"; fi
     else
         fail E "tests/core/run.sh is missing"
     fi
-fi
+}
 
-if want W && need_zig W; then
+check_W() {
+    need_zig W || return 0
     if ZIG="$zig" sh "$runtime/../tests/windows/run.sh" --build-only "$out/W" >"$out/W.log" 2>&1; then
         pass W
     else
         sed 's/^/    /' "$out/W.log" | tail -n 30
         fail W "Windows host layer tests"
     fi
-fi
+}
 
-if want X; then
+check_X() {
     if [ "$(uname -s)" != Linux ] || [ "$(uname -m)" != x86_64 ]; then
         skip X "needs an x86-64 Linux host"
     elif CC="$cc" sh "$runtime/../tests/arch/run.sh" x86_64 "$out/X/x86_64" &&
-        CC="$cc" sh "$runtime/../tests/arch/run.sh" aarch64 "$out/X/aarch64"; then
+        ZIG="$zig" CC="$cc" sh "$runtime/../tests/arch/run.sh" aarch64 "$out/X/aarch64"; then
         pass X
     else
         fail X "translator unit tests"
     fi
-fi
+}
 
-if want L; then
+check_L() {
     if [ "$(uname -s)" != Linux ] || [ "$(uname -m)" != x86_64 ]; then
         skip L "needs an x86-64 Linux host"
     elif need_zig L; then
@@ -281,13 +293,17 @@ if want L; then
             fail L "Linux worker engines"
         fi
     fi
-fi
+}
 
-if want S; then
+check_S() {
     if ! command -v "${WINE:-wine}" >/dev/null 2>&1; then
         skip S "wine not found; set WINE"
     elif need_zig S; then
-        if ZIG="$zig" sh "$runtime/tools/wine_smoke.sh" "$out/S" >"$out/S.log" 2>&1; then
+        # The Windows host layer tests too (W builds them), among them the instance broker's
+        # refusal across instances (tests/windows/test_broker.c).
+        wine_command="env -i HOME=$HOME PATH=/usr/bin:/bin WINEPREFIX=${WINEPREFIX:-$out/S/wineprefix} WINEDEBUG=-all $(command -v "${WINE:-wine}")"
+        if ZIG="$zig" sh "$runtime/tools/wine_smoke.sh" "$out/S" >"$out/S.log" 2>&1 &&
+                ZIG="$zig" WINE="$wine_command" sh "$runtime/../tests/windows/run.sh" "$out/S/host" >>"$out/S.log" 2>&1; then
             # Checks that pass now although they are listed are reported, not failed.
             grep 'passes now' "$out/S.log" | sed 's/^/  /' || true
             pass S
@@ -296,9 +312,9 @@ if want S; then
             fail S "wine smoke test"
         fi
     fi
-fi
+}
 
-if want N; then
+check_N() {
     if ! command -v "${WINE:-wine}" >/dev/null 2>&1; then
         skip N "wine not found; set WINE"
     elif ! command -v python3 >/dev/null 2>&1; then
@@ -313,41 +329,97 @@ if want N; then
             fail N "guest sockets under wine"
         fi
     fi
-fi
+}
 
-if want M; then
+check_M() {
     if [ "$(uname -s)" != Linux ] || [ "$(uname -m)" != x86_64 ]; then
         skip M "needs an x86-64 Linux host"
+        return 0
     elif ! command -v python3 >/dev/null 2>&1; then
         skip M "python3 not found"
-    elif need_zig M; then
-        set -- --cell x86_64-linux-native --cell x86_64-linux-worker-aot --cell x86_64-linux-worker-shadow
-        if command -v "${WINE:-wine}" >/dev/null 2>&1; then
-            set -- "$@" --cell x86_64-windows-wine-shadow
-        else
-            printf '  M: wine not found; the windows-wine cell is skipped\n'
-        fi
-        suite=$runtime/../tests/elf-runtime/suite.py
-        m_failed=
-        python3 "$runtime/../tests/external/import.py" --check >"$out/M.log" 2>&1 || m_failed="$m_failed vendored-trees"
-        for name in ltp gvisor; do
-            python3 "$suite" --suite "$name" --subset smoke "$@" --work "$out/M" --zig "$zig" \
-                >>"$out/M.log" 2>&1 || m_failed="$m_failed $name"
-            python3 "$suite" --suite "$name" --subset smoke --cell aarch64-linux-native --build-only \
-                --work "$out/M" --zig "$zig" >>"$out/M.log" 2>&1 || m_failed="$m_failed $name-aarch64"
-        done
-        grep -E '^x86_64-[a-z0-9@-]+: [0-9]+/[0-9]+ valid' "$out/M.log" | sed 's/^/  /' || true
-        if [ -z "$m_failed" ]; then
-            pass M
-        else
-            sed 's/^/    /' "$out/M.log" | tail -n 40
-            fail M "external suites:$m_failed"
-        fi
+        return 0
     fi
-fi
+    need_zig M || return 0
+    set -- --cell x86_64-linux-native --cell x86_64-linux-worker-aot --cell x86_64-linux-worker-shadow
+    if command -v "${WINE:-wine}" >/dev/null 2>&1; then
+        set -- "$@" --cell x86_64-windows-wine-shadow
+    else
+        printf '  M: wine not found; the windows-wine cell is skipped\n'
+    fi
+    # Half the CPUs: L, S and N run guests beside M.
+    m_jobs=$(( ($(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2) + 1) / 2 ))
+    suite=$runtime/../tests/elf-runtime/suite.py
+    m_failed=
+    python3 "$runtime/../tests/external/import.py" --check >"$out/M.log" 2>&1 || m_failed="$m_failed vendored-trees"
+    for name in ltp gvisor; do
+        python3 "$suite" --suite "$name" --subset smoke "$@" --work "$out/M" --zig "$zig" --jobs "$m_jobs" \
+            >>"$out/M.log" 2>&1 || m_failed="$m_failed $name"
+        python3 "$suite" --suite "$name" --subset smoke --cell aarch64-linux-native --build-only \
+            --work "$out/M" --zig "$zig" --jobs "$m_jobs" >>"$out/M.log" 2>&1 || m_failed="$m_failed $name-aarch64"
+    done
+    grep -E '^x86_64-[a-z0-9@-]+: [0-9]+/[0-9]+ valid' "$out/M.log" | sed 's/^/  /' || true
+    if [ -z "$m_failed" ]; then
+        pass M
+    else
+        sed 's/^/    /' "$out/M.log" | tail -n 40
+        fail M "external suites:$m_failed"
+    fi
+}
 
+# The checks run in two stages, each check of a stage in parallel: first those that only build or
+# run unit tests, then those that run guest programs (L, S, N, M), so that the guests' timeouts do not
+# compete with the builds for the CPU. JOBS bounds how many run at once (default: the CPU count;
+# JOBS=1 runs them one after another). Each check writes its report to $out/<check>.report; the
+# reports are printed in the order below as their stage ends, with how long each check took.
+jobs=${JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)}
+now() { date +%s; }
+
+run_stage() {
+    pids=
+    for check in "$@"; do
+        want "$check" || continue
+        # POSIX sh cannot wait for whichever job ends first: when the stage is full, wait for the
+        # oldest one still listed.
+        set -- $pids
+        if [ "$#" -ge "$jobs" ]; then
+            wait "$1" || true
+            shift
+            pids=$*
+        fi
+        (
+            began=$(now)
+            "check_$check"
+            printf '%s\n' "$(( $(now) - began ))" >"$out/$check.seconds"
+        ) >"$out/$check.report" 2>&1 &
+        pids="$pids $!"
+    done
+    wait
+}
+
+# Prints the reports of the checks given, in that order, and notes the failed ones.
+report_stage() {
+    for check in "$@"; do
+        want "$check" || continue
+        seconds=$(cat "$out/$check.seconds" 2>/dev/null || echo '?')
+        # The verdict line gains the time; detail lines print as they are.
+        sed "s/^\(check $check: .*\)\$/\1 [${seconds}s]/" "$out/$check.report"
+        if grep -q "^check $check: FAILED" "$out/$check.report"; then
+            failed="$failed $check"
+        elif ! grep -q "^check $check: " "$out/$check.report"; then
+            # The check stopped before its verdict (set -e in its subshell).
+            printf 'check %s: FAILED (stopped before its verdict) [%ss]\n' "$check" "$seconds"
+            failed="$failed $check"
+        fi
+    done
+}
+
+started=$(now)
+run_stage A B G H C D F E W X
+report_stage A B G H C D F E W X
+run_stage L S N M
+report_stage L S N M
 if [ -n "$failed" ]; then
-    printf 'failed checks:%s\n' "$failed"
+    printf 'failed checks:%s [%ss]\n' "$failed" "$(( $(now) - started ))"
     exit 1
 fi
-printf 'all requested checks passed\n'
+printf 'all requested checks passed [%ss]\n' "$(( $(now) - started ))"

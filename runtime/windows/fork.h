@@ -27,15 +27,17 @@ void windows_snapshot_free(WindowsSnapshot *snapshot);
 int windows_snapshot_add(WindowsSnapshot *snapshot, uint32_t tag, const void *data, size_t size);
 
 // The guest's memory: its host reservations, its regions and their stack, and what the readable
-// ones hold.
+// private ones hold. Shared regions are views of sections the child inherits and maps again
+// (windows_allocations_list).
 int windows_snapshot_add_memory(WindowsSnapshot *snapshot, const GuestMemory *memory);
 
 // A handle the child inherits, at the same value: it must be inheritable. The caller keeps it.
 int windows_snapshot_inherit(WindowsSnapshot *snapshot, void *handle);
 
-// Starts the child: its process handle (SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION and
-// more) and pid. 0, or a negative Linux errno.
-int windows_snapshot_spawn(WindowsSnapshot *snapshot, void **process, int32_t *pid);
+// Starts the child, suspended: its process handle (SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION
+// and more), the handle of its thread, which the caller resumes and closes, and its pid. 0, or a
+// negative Linux errno.
+int windows_snapshot_spawn(WindowsSnapshot *snapshot, void **process, void **thread, int32_t *pid);
 
 // ---- In the child -------------------------------------------------------------------------------
 

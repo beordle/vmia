@@ -6,6 +6,8 @@
 #include "epoll.h"
 #include "errno_map.h"
 #include "fs/kernfs.h"
+#include "instance.h"
+#include "mount_space.h"
 #include "signalfd.h"
 #include "sys_file.h"
 #include "sys_process.h"
@@ -371,7 +373,7 @@ static void put_header(KernelSnapshotSave *save, SnapshotWriter *out) {
     snapshot_put_u16(out, (uint16_t)save->process->machine);
     snapshot_put_u32(out, (uint32_t)save->memory->memory->page_size);
     put_cpu(out, save->cpu);
-    snapshot_put_u8(out, (uint8_t)(save->isa_enforced != 0));
+    snapshot_put_u8(out, (uint8_t)(save->isa && save->isa->enforced));
     snapshot_end(out);
 
     snapshot_begin(out, SNAPSHOT_CLOCK, SNAPSHOT_REQUIRED);
@@ -518,7 +520,44 @@ static int put_process_table(KernelSnapshotSave *save, SnapshotWriter *out) {
     return out->error;
 }
 
+// The instance's fake-ip names (core/net/dns_map.h), when it has given any out: the addresses the
+// guest holds stand for them, so a restore must have them back at the same addresses. Each pool:
+// u8 configured, u8 ipv6, u8 prefix, 16 bytes of base; then each name: u32 index, string; then
+// index 0.
+static void put_dns_pool(SnapshotWriter *out, const KernelDnsPool *pool) {
+    snapshot_put_u8(out, pool->configured);
+    snapshot_put_u8(out, pool->ipv6);
+    snapshot_put_u8(out, pool->prefix);
+    snapshot_put_bytes(out, pool->base.bytes, sizeof(pool->base.bytes));
+}
+
+static int put_dns_map(KernelSnapshotSave *save, SnapshotWriter *out) {
+    const KernelDnsMapAccess *map = save->process->instance ? save->process->instance->dns_map : NULL;
+    KernelDnsMapping mapping = {0};
+    if (!map || map->apply(map, KERNEL_DNS_MAP_POOLS, &mapping)) return 0;
+    snapshot_begin(out, SNAPSHOT_DNS_MAP, SNAPSHOT_REQUIRED);
+    for (int i = 0; i < 2; ++i) put_dns_pool(out, &mapping.pools[i]);
+    while (!map->apply(map, KERNEL_DNS_MAP_NEXT, &mapping)) {
+        snapshot_put_u32(out, mapping.index);
+        snapshot_put_string(out, mapping.name);
+    }
+    snapshot_put_u32(out, 0);
+    snapshot_end(out);
+    return out->error;
+}
+
 static int put_mounts(KernelSnapshotSave *save, SnapshotWriter *out) {
+    // A mount made at run time (mount(2)) is the instance's, whether this process looked at it
+    // yet or not. Neither the mount namespace nor what serves it (a FUSE daemon's connection,
+    // core/channel.h, whose message bytes are never saved) is part of a snapshot.
+    KernelMountRecord record;
+    if (!kernel_mount_space_any(save->process->instance, &record)) {
+        const KernelFsType *type = kernel_fs_type_at(record.type);
+        return FAIL(save, -LINUX_ENOTSUP,
+                    "a %s file system is mounted at %s: mounts made at run time, and the daemons that serve "
+                    "them, are not saved; unmount it first",
+                    type ? type->name : "runtime", record.prefix);
+    }
     const KernelFiles *files = save->files;
     for (unsigned i = 0; i < files->mount_count; ++i) {
         const KernelMount *mount = &files->mounts[i];
@@ -664,6 +703,7 @@ int kernel_snapshot_save(KernelSnapshotSave *save, SnapshotWriter *out) {
         put_process(save, out);
         error = put_process_table(save, out);
     }
+    if (!error) error = put_dns_map(save, out);
     if (!error) error = put_mounts(save, out);
     if (!error) error = put_files(save, out);
     if (!error) error = put_threads(save, out);
@@ -734,20 +774,19 @@ static int restore_header(KernelSnapshotRestore *restore, SnapshotReader *in) {
     uint16_t machine = snapshot_get_u16(in);
     uint32_t page_size = snapshot_get_u32(in);
     get_cpu(in, &restore->cpu);
-    restore->isa_enforced = snapshot_get_u8(in) != 0;
+    int enforced = snapshot_get_u8(in) != 0;
     if (in->error) return FAIL(restore, in->error, "the snapshot's header is damaged");
     if (machine != (uint16_t)restore->process->machine)
         return FAIL(restore, -LINUX_ENOEXEC, "the snapshot is of another guest architecture");
     if (page_size != restore->memory->memory->page_size)
         return FAIL(restore, -LINUX_EINVAL, "the snapshot's guest page size is %u bytes, this worker's %zu", page_size,
                     restore->memory->memory->page_size);
-    if (restore->host_cpu) {
-        GuestCpuShortfall shortfall = {0};
-        const char *message = guest_cpu_model_check(&restore->cpu, restore->host_cpu, restore->host_emulated, &shortfall);
-        if (message)
-            return FAIL(restore, -LINUX_ENOTSUP, "the guest cannot run on this CPU: %s%s%s", message,
-                        shortfall.fatal ? ": " : "", shortfall.fatal ? shortfall.fatal : "");
-    }
+    GuestCpuShortfall shortfall = {0};
+    const char *message =
+        guest_isa_restore(&restore->cpu, enforced, restore->host_cpu, restore->translator, &restore->isa, &shortfall);
+    if (message)
+        return FAIL(restore, -LINUX_ENOTSUP, "the guest cannot run on this CPU: %s%s%s", message,
+                    shortfall.fatal ? ": " : "", shortfall.fatal ? shortfall.fatal : "");
     return 0;
 }
 
@@ -877,6 +916,35 @@ static int restore_process_table(KernelSnapshotRestore *restore, SnapshotReader 
     }
     free(saved);
     if (error) return FAIL(restore, error, "the snapshot's process table is of another version, or damaged");
+    return 0;
+}
+
+// The instance's fake-ip names, back at their indexes: this worker's DNS setting must give the
+// instance the same pools.
+static int restore_dns_map(KernelSnapshotRestore *restore, SnapshotReader *in) {
+    const KernelDnsMapAccess *map = restore->process->instance ? restore->process->instance->dns_map : NULL;
+    KernelDnsMapping saved = {0}, here = {0};
+    for (int i = 0; i < 2; ++i) {
+        KernelDnsPool *pool = &saved.pools[i];
+        pool->configured = snapshot_get_u8(in);
+        pool->ipv6 = snapshot_get_u8(in);
+        pool->prefix = snapshot_get_u8(in);
+        snapshot_get_bytes(in, pool->base.bytes, sizeof(pool->base.bytes));
+    }
+    if (in->error) return FAIL(restore, -LINUX_EINVAL, "the snapshot's fake-ip names are damaged");
+    // Configured here, then the same: CONFIGURE only checks a table that has pools.
+    if (!map || map->apply(map, KERNEL_DNS_MAP_POOLS, &here) || map->apply(map, KERNEL_DNS_MAP_CONFIGURE, &saved))
+        return FAIL(restore, -LINUX_ENOTSUP,
+                    "the guest holds fake-ip addresses: restore it with the DNS setting it ran with (the same fake-ip pools)");
+    for (;;) {
+        KernelDnsMapping entry = {.index = snapshot_get_u32(in)};
+        if (!entry.index || in->error) break;
+        snapshot_get_string(in, entry.name, sizeof(entry.name));
+        int64_t error = in->error ? -LINUX_EINVAL : map->apply(map, KERNEL_DNS_MAP_INSERT, &entry);
+        if (error) return FAIL(restore, (int)error, "the snapshot's fake-ip name %s does not fit this instance's table",
+                               entry.name[0] ? entry.name : "(damaged)");
+    }
+    if (in->error) return FAIL(restore, -LINUX_EINVAL, "the snapshot's fake-ip names are damaged");
     return 0;
 }
 
@@ -1047,6 +1115,7 @@ int kernel_snapshot_restore(KernelSnapshotRestore *restore, const void *data, si
         case SNAPSHOT_DESCRIPTOR: error = restore_descriptor(restore, &state, &in); break;
         case SNAPSHOT_THREAD: error = restore_thread(restore, &in); break;
         case SNAPSHOT_PROCESS_TABLE: error = restore_process_table(restore, &in); break;
+        case SNAPSHOT_DNS_MAP: error = restore_dns_map(restore, &in); break;
         default:
             if (flags & SNAPSHOT_REQUIRED)
                 error = FAIL(restore, -LINUX_ENOTSUP, "the snapshot has a section (%u) this worker does not know", type);

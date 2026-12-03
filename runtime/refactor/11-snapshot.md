@@ -2,7 +2,7 @@
 
 目的：把一个运行中的 guest 进程写成一个与宿主无关的文件，之后在同一台或另一台机器上的新 worker 里从停下的地方继续运行。guest 看不出自己被停过：寄存器、内存、打开的文件、信号状态、pid 和 tid、单调时钟都接得上。
 
-代码：`core/snapshot.{h,c}`（流格式、保存和恢复的全部逻辑）、`core/clock.{h,c}`（guest 时钟）、`core/sys_signal.c` 的 `kernel_signal_freeze`、`kernel_signal_park`、`kernel_signal_wait_parked`（冻结）、`abi/*/signal_frame.c` 的 `context_encode`/`context_decode`（寄存器记录）、各文件对象的 `KernelFileOps.snapshot` 和各文件系统的 `KernelFsOps.snapshot`，以及 Linux worker 里的接线（`linux/worker.c` 的"Snapshots"一节）。测试：`tests/core/test_snapshot.c`（流）、`tests/core/test_process_table.c`（进程表的字节往返）、`tests/linux/run.sh` 的快照部分（端到端，`tests/linux/snapshot.c`）。
+代码：`core/snapshot.{h,c}`（流格式、保存和恢复的全部逻辑）、`core/clock.{h,c}`（guest 时钟）、`core/sys_signal.c` 的 `kernel_signal_stop_others`（与 `execve` 共用的停线程原语）和它之上的 `kernel_signal_freeze`、`kernel_signal_park`、`kernel_signal_thaw`（冻结）、`abi/*/signal_frame.c` 的 `context_encode`/`context_decode`（寄存器记录）、各文件对象的 `KernelFileOps.snapshot` 和各文件系统的 `KernelFsOps.snapshot`，以及 Linux worker 里的接线（`linux/worker.c` 的"Snapshots"一节）。测试：`tests/core/test_snapshot.c`（流）、`tests/core/test_process_table.c`（进程表的字节往返）、`tests/linux/run.sh` 的快照部分（端到端，`tests/linux/snapshot.c`）、`tests/windows/test_thread_stop.c`（Windows 线程的冻结和放行）。
 
 ## 用法
 
@@ -42,8 +42,9 @@ elfrun-linux --restore /var/app.snap                  # 在新的 worker 里继�
 | FILE | 8 | 一个打开文件描述：种类和该种类的记录 |
 | DESCRIPTOR | 9 | 一个 fd：编号、指向哪个 FILE、`FD_CLOEXEC` |
 | THREAD | 10 | 一个线程：tid、TLS、`clear_child_tid`、寄存器记录、信号掩码、备用栈、线程级待决信号 |
+| DNS_MAP | 11 | 实例的 fake-ip 名字表（`core/net/dns_map.h`）：两个地址池，然后每个名字的编号和名字，以编号 0 结尾；只在表有地址池时写；必需节 |
 
-保存顺序：HEADER、CLOCK、REGION/PAGES、PROCESS、PROCESS_TABLE、MOUNT、FILE、DESCRIPTOR、THREAD、END。恢复时按依赖顺序处理：内存先以可写方式映射并填入内容，最后才设成记录的权限；文件全部建好后再处理 epoll 之类引用其他文件的对象（`link`）。
+保存顺序：HEADER、CLOCK、REGION/PAGES、PROCESS、PROCESS_TABLE、DNS_MAP、MOUNT、FILE、DESCRIPTOR、THREAD、END。恢复时按依赖顺序处理：内存先以可写方式映射并填入内容，最后才设成记录的权限；文件全部建好后再处理 epoll 之类引用其他文件的对象（`link`）。
 
 ## 保存什么
 
@@ -55,7 +56,9 @@ elfrun-linux --restore /var/app.snap                  # 在新的 worker 里继�
 
 **进程表和身份。** guest 的 pid 和 tid 是进程表的编号（07-instance.md 7.5），从 1 开始。表本身是一块无指针、固定大小的内存，它的字节就是快照：恢复时 `kernel_ptable_check` 检查版本，然后原样拷回，进程保留原来的 pid，每个线程保留原来的 tid。worker 启动每个线程时用 `kernel_ptable_set_host` 告诉表新的宿主身份。
 
-**实例的共享状态。** 实例的进程都映射同一个 `KernelInstanceShared`（`core/instance.h`）：进程表，以及 loopback 网络的表和它的锁字（10-network.md）。快照只保存其中的进程表。loopback 表不保存：恢复后的 worker 照常格式化一张新表，只含它自己的 `ELFRUN_PUBLISH` 端口。这是正确的，因为 socket 本来就不跨恢复存在（见下面的 CLOSED），表里原先的每一项都属于已经关闭的 socket；guest 关闭的端口在恢复后可以重新绑定（`tests/linux/snapshot.c` 检查这一点）。
+**实例的共享状态。** 实例的进程都映射同一个 `KernelInstanceShared`（`core/instance.h`）：进程表，loopback 网络的表和它的锁字，以及 DNS 的 fake-ip 表和它的锁字（10-network.md）。快照保存其中的进程表和 fake-ip 表。loopback 表不保存：恢复后的 worker 照常格式化一张新表，只含它自己的 `ELFRUN_PUBLISH` 端口。这是正确的，因为 socket 本来就不跨恢复存在（见下面的 CLOSED），表里原先的每一项都属于已经关闭的 socket；guest 关闭的端口在恢复后可以重新绑定（`tests/linux/snapshot.c` 检查这一点）。
+
+**fake-ip 名字表。** 共享状态里还有 DNS 的 fake-ip 表（10-network.md 的"DNS 策略"）。它和 loopback 表不同，必须保存：guest 的内存里可能留着解析得到的假地址（例如 glibc 或程序自己的缓存），恢复后连接这些地址时，出口处理要能把地址映射回同一个名字。所以表有地址池时写 DNS_MAP 一节：地址池，加上每个名字和它的编号（编号决定 IPv4 和 IPv6 地址）。恢复时要求这个 worker 的 DNS 设置给实例配置了相同的地址池（`KERNEL_DNS_MAP_POOLS` 取得，`KERNEL_DNS_MAP_CONFIGURE` 比较），再用 `KERNEL_DNS_MAP_INSERT` 把每个名字放回原编号；否则拒绝："the guest holds fake-ip addresses: restore it with the DNS setting it ran with (the same fake-ip pools)"。没有 fake-ip 的实例不写这一节。
 
 **挂载。** 每个挂载点按种类和身份记录，恢复时要求新 worker 在同一前缀有同种、同身份的文件系统：
 
@@ -97,10 +100,12 @@ guest 的 `CLOCK_MONOTONIC`、`_RAW`、`_COARSE` 和 `CLOCK_BOOTTIME` 等于宿�
 
 控制线程（`linux/worker.c` 的 `take_snapshot`）：
 
-1. 取 `KSYS_LOCK_SIGNAL`，调用 `kernel_signal_freeze(process, 1)`。它设 `process->freezing`，此后 `kernel_signal_deliverable` 对每个线程都报告一个 SIGSTOP 位，所以正在睡眠的等待以 `EINTR` 结束，之后经 `GuestAbi.syscall_restart` 重做；正在运行 guest 代码的线程被宿主信号打断，停到安全点。
-2. `kernel_signal_wait_parked` 等所有线程都停下，每 10 ms 再打断一次还在跑的线程（打断可能早于宿主调用开始睡眠）。
+1. 取 `KSYS_LOCK_SIGNAL`，调用 `kernel_signal_freeze(&control_task)`，即 `kernel_signal_stop_others(task, KERNEL_STOP_PARK)`。它设 `process->freezing`，此后 `kernel_signal_deliverable` 对每个线程都报告一个 SIGSTOP 位，所以正在睡眠的等待以 `EINTR` 结束，之后经 `GuestAbi.syscall_restart` 重做；正在运行 guest 代码的线程经 `HostThread.interrupt` 被打断，停到安全点。
+2. 同一个调用放下锁（`kernel_block_begin`）等所有线程都停下或正在结束：线程停下（`kernel_signal_park`）或离开线程表（`kernel_task_unlink`）时经 `kernel_signal_stop_woken` 叫醒它，每 10 ms 再打断一次还在跑的线程（打断可能早于宿主调用开始睡眠），返回前重新持锁。
 3. 线程在两个地方停下（`kernel_signal_park`）：`handle_syscall` 在系统调用退出之后，以及 `safe_point` 在投递信号之后。停下时 guest 寄存器完整地在 `task->regs` 里，线程不持有任何内核锁。
-4. 写快照，然后 `kernel_signal_freeze(process, 0)` 放行（`snapshot-exit` 则直接退出）。
+4. 写快照，然后 `kernel_signal_thaw(process)` 放行（`snapshot-exit` 则直接退出）。
+
+**与 `execve` 共用一个原语。** "让本进程的其他线程都离开 guest 代码并等它们做到"只有一份实现，`kernel_signal_stop_others(task, how)`（core/sys_signal.h）：标记线程、经 `HostThread.interrupt` 打断、等待时放锁和重新持锁、10 ms 的再打断、线程停下或离开时的唤醒都在这里。两个调用者只差处置：`execve` 的 `kernel_exec_end_threads` 用 `KERNEL_STOP_END`（标为 `exiting` 并挂 SIGKILL，线程到达内核时结束，等它们离开线程表），快照用 `KERNEL_STOP_PARK`（设 `freezing`，线程停在 `kernel_signal_park` 直到 `kernel_signal_thaw`）。宿主只需提供 `HostThread.interrupt`、在系统调用退出和安全点调用 `kernel_signal_park`、在线程结束时 `kernel_task_unlink`。Windows x64 worker 三者都有：`HostThread.interrupt` 是 `windows_thread_interrupt`（引擎的 kick、线程的中断事件、内核等待），`handle_syscall` 在 `kernel_syscall_exit` 之后、`shadow_safe_point` 在投递信号之后调用 `kernel_signal_park`，所以它的线程可以冻结和放行；`tests/windows/test_thread_stop.c`（Wine 下由 `tests/windows/run.sh` 运行）用真实的 Windows 线程验证：在 guest 代码里计算（经 kick 到安全点）、睡在 `windows_wait_interruptible`、睡在内核等待的线程都停下、冻结期间不动、放行后继续，第二次冻结照样停下，最后 `kernel_exec_end_threads` 用同一原语结束它们。Windows 上还没有触发冻结的控制通道，也没有保存和恢复（见下面的 Windows 一节）。
 
 控制线程有自己的 `KernelTask`（不链入进程），它屏蔽全部信号，用 `read()` 读 FIFO 而不用 stdio：`fork` 前的 `fflush(NULL)` 会等待它正在读的 stdio 流。
 
@@ -120,6 +125,7 @@ guest 的 `CLOCK_MONOTONIC`、`_RAW`、`_COARSE` 和 `CLOCK_BOOTTIME` 等于宿�
 - guest 架构和页大小相同。
 - 记录的 CPU 模型能在这台机器上运行（`guest_cpu_model_check`，引擎能模拟的特性算作有）；指令集强制与否与记录相同。新 worker 照记录的 CPU 模型向 guest 展示 CPUID、auxv 和 `/proc/cpuinfo`。
 - 挂载点种类和身份相同（`dir` 和只由 `dir` 组成的 `overlay` 可以换到别的宿主路径），cwd 存在，路径文件能重新打开。恢复的 worker 在 `/` 上没有 overlay 时报 "/ is not a file system of kind overlay here"。
+- 快照有 DNS_MAP 一节时，这个 worker 的 fake-ip 地址池与记录的相同（同一个 `ELFRUN_DNS` 设置）。
 - 每个映射都能回到原地址：`core/mm.h` 的布局规则在所有宿主上相同，所以这一点在 Linux worker 上总是成立。
 
 ## Windows
@@ -148,7 +154,7 @@ Windows 不需要恢复。`windows/fork.c` 的 fork 本质上也是快照（父�
 | 没有钩子的文件 | procfs 的目录列表、没有钩子的设备：拍摄失败，错误信息给出 fd 号和名字 |
 | loopback 上的连接和监听 | 都变成 CLOSED；监听的端口要 guest 自己重新绑定 |
 | `core/pipe.c` 的管道 | 种类已预留，尚未实现 |
-| 其他线程状态 | robust list、间隔定时器（`setitimer`、POSIX 定时器）不保存；rlimit（fd 上限除外）和凭据取新 worker 的 |
+| 其他线程状态 | 间隔定时器（`setitimer`、POSIX 定时器）不保存（robust list 的头在进程表里，随表保存和恢复）；rlimit（fd 上限除外）和凭据取新 worker 的 |
 | AOT | 恢复后镜像按影子方式在首次跳入时翻译，不重新做 AOT |
 | 进程表的字节 | 按宿主字节序写入（所有支持的宿主都是小端序） |
-| macOS 和 Windows worker | 尚未接入保存和恢复 |
+| macOS 和 Windows worker | 尚未接入保存和恢复；Windows x64 worker 的线程已能冻结和放行（`kernel_signal_park`），但没有触发拍摄的控制通道；Windows ARM64 worker 没有线程表，不能冻结；静态配置的 x64 worker 没有 kick，在 guest 代码里计算的线程要等它进入内核才停下 |

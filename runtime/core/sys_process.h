@@ -9,7 +9,9 @@
 // A process without a table (KernelProcess.instance NULL, or no `processes` in it: the macOS
 // worker) leaves all of this to the worker's operations, with the host's ids.
 
+#include "fd_table.h"
 #include "process_table.h"
+#include "sys_exec.h"
 #include "sys_task.h"
 #include "task.h"
 
@@ -17,9 +19,17 @@
 KernelProcessTable *kernel_process_table(const KernelProcess *process);
 
 // The instance's first process: `task` is its first thread, `host` and `host_thread` what the
-// host knows them by, `program` the path of what it runs. Gives the process its pid (1 in a new
-// instance) and the thread its tid. 0 or a negative errno.
-int kernel_process_start(KernelTask *task, int64_t host, int64_t host_thread, const char *program);
+// host knows them by, `program` what it runs (kernel_process_show), or NULL when the host chooses
+// it later. Gives the process its pid (1 in a new instance) and the thread its tid. 0 or a
+// negative errno.
+int kernel_process_start(KernelTask *task, int64_t host, int64_t host_thread, const KernelExec *program);
+
+// The process runs `program` now: its name, executable and arguments go to the table, where
+// other processes' /proc/PID reads them (kernel_ptable_set_program); its own /proc/self shows
+// them from its own memory (kernel_program_show). kernel_process_start and kernel_process_exec
+// call it; a host calls it itself for a first program it chooses after kernel_process_start.
+// Nothing without a table.
+void kernel_process_show(KernelProcess *process, const KernelExec *program);
 
 // In a new process that fork made of its parent, which handed it `pid` (the clone's
 // KernelCloneArgs.pid): `task`, the thread that forked, is its only thread now.
@@ -34,20 +44,20 @@ int64_t kernel_clone_task(KernelTask *task, const KernelCloneArgs *request, int 
                           void *context);
 
 // execve, once the new program is known to be loadable: every other thread of the process ends,
-// as Linux's de_thread ends them. Each is marked exiting, gets SIGKILL and is interrupted
-// (kernel_signal_end_others), and the host ends it where it next reaches the kernel: a system
-// call's entry or end (the dispatcher returns GUEST_EXIT_THREAD for it), or a safe point of its
-// engine. Meanwhile `task` lets go of its locks (kernel_block_begin) and waits for each to leave
-// the thread list (kernel_task_unlink), interrupting the ones left again now and then; it holds
-// its locks again on return. 0 once `task` is the only thread, or -EINTR when another thread's
-// execve ends `task` first: the dispatcher then ends it.
+// as Linux's de_thread ends them: kernel_signal_stop_others(task, KERNEL_STOP_END)
+// (core/sys_signal.h). The thread holds its call's locks again on return. 0 once `task` is the
+// only thread, or -EINTR when another thread's execve ends `task` first: the dispatcher then ends
+// it.
 int kernel_exec_end_threads(KernelTask *task);
 
-// execve went past the point of no return in `task`: the process runs `program` now, and the
-// thread is its first one, whose tid is the pid.
-void kernel_process_exec(KernelTask *task, const char *program);
+// execve went past the point of no return in `task`: the process runs `program` now
+// (kernel_process_show), and the thread is its first one, whose tid is the pid.
+void kernel_process_exec(KernelTask *task, const KernelExec *program);
 
-// A thread that is not its process's last one ends.
+// A thread ends, its process's last one too: the futexes its robust list holds are released
+// (kernel_futex_exit_robust_list), and a thread other than the first leaves the table. The host
+// calls it for every thread that ends on its own (exit) or as another's execve or exit_group ends
+// it, before it clears CLONE_CHILD_CLEARTID's word, as Linux's mm_release.
 void kernel_task_exit(KernelTask *task);
 
 // The process ends with wait status `status` (exit(code): code << 8), before the host ends it.
@@ -81,5 +91,67 @@ int32_t kernel_pid_of_host(int64_t host);
 
 // The pid of the process whose system call runs now (kernel_current), or 0.
 int32_t kernel_current_pid(void);
+
+// ---- Futexes whose words hold tids --------------------------------------------------------------
+//
+// A PI futex's word and a robust futex's word hold their owner's tid, which libc writes as gettid
+// gives it: the guest's tid, from the process table. The kernel reads them as such: a PI owner is
+// looked up in the table, and the robust lists, whose heads the table keeps for each thread, are
+// walked with the guest tid of the thread that ends. Nothing here is a host id, so a word means the
+// same on every host and across a snapshot. These need KernelProcess.futex_words and a table;
+// without them, the worker's operations answer.
+//
+// Who walks a robust list, always the dying thread's own process, which alone can read the list:
+//   - a thread that ends by exit, or that another thread's execve ends (kernel_exec_end_threads
+//     marks it, and the host ends it through kernel_task_exit like any other): kernel_task_exit,
+//     before CLONE_CHILD_CLEARTID's word is cleared;
+//   - the thread that calls execve: kernel_process_exec, while the old program's memory is there;
+//   - every thread at once, as exit_group ends the process (the dispatcher, core/linux.c);
+//   - every thread at once, as a signal's default action ends it (core/sys_signal.c), in the host's
+//     signal handler of the dying process, before the host's own default action.
+// SIGKILL and a crash of the worker run no code of the dying process: nobody walks then. The host
+// kernel's own walk cannot stand in, for it compares the words with host tids. The futexes the
+// process held in memory it shares stay held (refactor/90-known-defects.md).
+
+// The words of `process`, when core/ keeps its PI futexes and robust lists; else NULL.
+struct KernelFutexWords *kernel_futex_words(const KernelProcess *process);
+
+// A futex PI command (kernel_futex_is_pi) of `task`.
+int64_t kernel_futex_pi_call(KernelTask *task, const uint64_t args[6]);
+
+// set_robust_list(head, size) and get_robust_list(tid, head_out, size_out).
+int64_t kernel_set_robust_list(KernelTask *task, uint64_t head, uint64_t size);
+int64_t kernel_get_robust_list(KernelTask *task, int32_t tid, uint64_t head_out, uint64_t size_out);
+
+// The process ends now, all its threads together (exit_group, a fatal signal's default action):
+// every thread's robust list is walked. Takes no lock: callable from the host's signal handler.
+void kernel_process_robust_exit(KernelProcess *process);
+
+// ---- Terminals ----------------------------------------------------------------------------------
+//
+// Job control on a terminal is the process table's (kernel_ptable_job), in the guest's process
+// groups and sessions, for every terminal a file names (KernelFileOps.terminal): the foreground
+// group, the session it controls, and the checks that stop a background group. A host terminal's
+// own groups never change: every guest process stays in its worker's host group and session, which
+// stays the terminal's foreground, so the host stops none of them and the guest's ids never reach
+// it. The host boundary needs no translation of a group or session id.
+
+typedef enum { KERNEL_TERMINAL_READ, KERNEL_TERMINAL_WRITE, KERNEL_TERMINAL_CHANGE } KernelTerminalAccess;
+
+// Whether `task` may read, write or change (tcsetattr, tcsetpgrp) the terminal `resource` is, as
+// Linux's job control decides for a background group of the terminal's session: a read sends the
+// group SIGTTIN, and a write (with TOSTOP) or a change SIGTTOU, and the call is interrupted
+// (-EINTR: it starts again once the group is continued, or after a handler with SA_RESTART); a
+// read that the caller ignores or blocks SIGTTIN for fails with -EIO, a write or change it ignores
+// or blocks SIGTTOU for goes ahead. 0 for any other file, process or group.
+int kernel_terminal_access(KernelTask *task, const GuestFdResource *resource, KernelTerminalAccess access);
+
+// TIOCSPGRP, TIOCGPGRP, TIOCSCTTY, TIOCNOTTY and TIOCGSID on the terminal `resource` is, with the
+// group or session in *value: -ENOSYS for a file that is not one of the table's terminals.
+int64_t kernel_terminal_ioctl(KernelTask *task, const GuestFdResource *resource, uint32_t request, int32_t *value);
+
+// The instance's first process takes the terminal `resource` is as its session's controlling
+// terminal, as the host's own session has it (the worker's standard streams).
+void kernel_terminal_inherit(KernelTask *task, const GuestFdResource *resource);
 
 #endif

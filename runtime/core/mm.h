@@ -52,8 +52,8 @@ int mm_record_protect(GuestMemory *memory, uint64_t start, uint64_t size, unsign
 
 // The highest address A in [low, high - size] such that [A, A + size) is free and A is a
 // multiple of the page size, or 0 when there is none. low (nonzero), high and size are page
-// aligned. Free is as the layout below sees it: a shared mapping also takes the rest of its last
-// granule.
+// aligned. Free is as the layout below sees it: a shared mapping takes the whole granules it
+// touches.
 uint64_t mm_find_free(const GuestMemory *memory, uint64_t low, uint64_t high, uint64_t size);
 
 // ---- The guest address layout --------------------------------------------------------------------
@@ -79,9 +79,12 @@ uint64_t mm_find_free(const GuestMemory *memory, uint64_t low, uint64_t high, ui
 // - What has an address of its own keeps it: a fixed-address program (ET_EXEC) and MAP_FIXED,
 //   inside the worker's window (MmSpace), which may reach below the arena.
 // - The loader's mappings start on a granule (MM_GRANULE, Windows' allocation granularity), where
-//   Windows can reserve memory. So do shared mappings the kernel places, which also keep the rest
-//   of their last granule free: Windows maps shared memory as section views, which start on a
-//   granule, own all of it, and cannot be partly unmapped.
+//   Windows can reserve memory. A shared mapping takes the whole granules it touches: Windows maps
+//   shared memory as section views, which start on a granule at a file offset that is a multiple
+//   of one, and own every granule they touch. One the kernel places starts as far into its first
+//   granule as its file offset is into one (0 for anonymous memory), so that the view can begin
+//   at the granule with the file's granule; one that mremap moves keeps its place in its granule.
+//   No other mapping is placed in the granules a shared one touches.
 //
 // A loader therefore maps the stack (MM_STACK_BYTES) first, then the program, its interpreter and
 // the vDSO, all through mm_place or mm_place_with.
@@ -114,12 +117,16 @@ int64_t mm_place_with(const GuestMemory *memory, uint64_t hint, uint64_t size, M
 
 typedef struct MmSpace MmSpace;
 
-// A file to map. Each host uses the fields it can: a host that maps files (Linux) the handle, a
-// host that cannot (Windows) copies the bytes. The whole file, not the mapped part.
+// A file to map. A host maps the handle of a host file (a file descriptor on Linux, a HANDLE on
+// Windows), and copies the bytes of a file it has no handle for (an image file): a private
+// mapping, or a shared one of a file that never changes. The whole file, not the mapped part.
 typedef struct {
     int64_t host_file;    // the host's handle, or -1
     const void *contents; // the file's bytes, or NULL
     uint64_t length;      // the number of bytes at `contents`
+    // Whether the guest's open file may write the file, for a host whose handle does not say
+    // (Windows): a shared mapping may only ever be writable when it may (else -LINUX_EACCES).
+    int writable;
 } MmSource;
 
 enum {
@@ -147,7 +154,8 @@ typedef struct {
     // madvise(2) on the mapped range [start, start + size): `advice` is one Linux knows. After
     // MADV_DONTNEED, MADV_DONTNEED_LOCKED and MADV_FREE private anonymous memory reads as zero.
     int (*advise)(const MmSpace *space, uint64_t start, uint64_t size, uint64_t advice);
-    // Optional (NULL: the caller maps, copies and unmaps instead). Moves the mapping
+    // Optional (NULL: the caller maps, copies and unmaps instead, and a shared mapping, which a
+    // copy would not share, cannot grow or move: -LINUX_ENOMEM). Moves the mapping
     // [old, old + old_size), which is one region, to [to, to + new_size), keeping its contents
     // and its kind (anonymous, file, shared). `to` == `old` grows it in place, where the region
     // list shows the tail free. Otherwise [to, to + new_size) does not overlap the old range,
@@ -155,6 +163,10 @@ typedef struct {
     // zero-filled.
     int (*move)(const MmSpace *space, uint64_t old, uint64_t old_size, uint64_t to, uint64_t new_size,
                 unsigned flags);
+    // Optional (NULL: nothing to do). msync(2) on [start, start + size), part of one shared file
+    // mapping: what was written there reaches the file, and with MS_SYNC in `flags` (Linux's
+    // MS_* values) the file's storage, before it returns.
+    int (*sync)(const MmSpace *space, uint64_t start, uint64_t size, uint64_t flags);
 } MmHost;
 
 struct MmSpace {
@@ -174,6 +186,9 @@ int mm_protect(const MmSpace *space, uint64_t start, uint64_t length, uint64_t p
 // mremap(2) with Linux's argument order. Returns the address or a negative Linux errno.
 int64_t mm_remap(const MmSpace *space, const uint64_t args[6]);
 int mm_advise(const MmSpace *space, uint64_t start, uint64_t length, uint64_t advice);
+// msync(2): the arguments as Linux checks them, then MmHost.sync on each shared file mapping in
+// the range.
+int mm_sync(const MmSpace *space, uint64_t start, uint64_t length, uint64_t flags);
 // mincore(2): every mapped page counts as resident.
 int mm_mincore(const MmSpace *space, uint64_t start, uint64_t length, uint64_t vector);
 
