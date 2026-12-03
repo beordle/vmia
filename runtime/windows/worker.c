@@ -479,6 +479,23 @@ static void shadow_kick(X86ThreadState *state) {
 
 static int64_t become_vfork_child(KernelTask *task, uint64_t number);
 
+// The vDSO's clocks (core/vdso.h) read what the guest's RDTSC reads under the policy: the host's
+// TSC where it is invariant (Windows then keeps QueryPerformanceCounter on it, the same on every
+// CPU), or the emulated counter.
+static void setup_vdso_clock(void) {
+    GuestVdsoCounter counter = x86_shadow_vdso_counter(&worker.policy, NULL, 1);
+    guest_vdso_clock_setup(&counter);
+}
+
+// The process's vDSO page (worker.image.vdso), as it now is, kept by the clock keeper.
+static void keep_vdso_clock(void) {
+    if (!worker.image.vdso.value) return;
+    const unsigned char *page = (const unsigned char *)(uintptr_t)worker.image.vdso.value;
+    MmSpace space = windows_memory_space(&worker.image.memory, &worker.image.allocations);
+    guest_vdso_clock_attach(&space, &worker.process.locks.mm, worker.image.vdso,
+                            ((const VdsoClockData *)(page + VDSO_VVAR_OFFSET))->version);
+}
+
 // execve: everything that can fail is done before the old program goes. Once the program is
 // prepared, the process's other threads end (kernel_exec_end_threads), as on Linux, and the
 // calling thread, whichever it is, runs the new program as the process's first. When another
@@ -508,6 +525,7 @@ static int64_t exec_guest(KernelTask *task, const uint64_t args[6]) {
     kernel_process_exec(task, &program.exec);
     windows_image_exec_commit(&worker.image, &candidate, &worker.program, &program, &worker.mounts.vfs,
                               &worker.files, task);
+    keep_vdso_clock();
     active->fs_base = 0;
     active->guest.clear_tid = 0;
     set_entry_state(&active->shadow, entry, sp);
@@ -1404,6 +1422,7 @@ static int unmap_exits_thread(const GuestSyscall *call, const GuestContext *regs
 // when execve replaced the program, whose registers the engine's state now holds instead.
 static int handle_syscall(GuestContext *regs) {
     KernelTask *task = &active->guest.task;
+    guest_vdso_clock_tick(); // the vDSO's clocks kept current, before the call takes any lock
     GuestSyscall call = {
         .number = regs->rax,
         .args = {regs->rdi, regs->rsi, regs->rdx, regs->r10, regs->r8, regs->r9},
@@ -1590,6 +1609,7 @@ static int restore_guest(const WindowsWorkerOptions *options) {
     if (windows_signals_init(&worker.process, &kernel_block_hooks)) return reject("cannot set up signals");
     char message[320];
     GuestIsaPolicy isa;
+    setup_vdso_clock(); // the restore keeps the snapshot's page again (core/snapshot.c)
     const char *failure = windows_snapshot_restore(options->snapshot, &snapshot_process, options->remap,
                                                    &x86_isa_translator, restore_thread, &restoring, &isa, message,
                                                    sizeof(message));
@@ -1647,6 +1667,8 @@ static int start_guest(const WindowsWorkerOptions *options) {
     if (kernel_signal_set_cpu(&worker.process, &worker.cpu)) return reject("the guest's CPU has no signal frame layout");
     if (join_instance(options->instance, options->broker, 0)) return reject("cannot set up the process's instance");
     if ((error = open_process(dispatch_stack + sizeof(dispatch_stack)))) return error;
+    setup_vdso_clock();
+    keep_vdso_clock();
     if ((error = start_engine())) return error;
     if ((error = start_control(options->control))) return error;
     translate_program();
@@ -1665,6 +1687,8 @@ int windows_run_fork(HANDLE section) {
     if (failure) return reject(failure);
     int error = open_process(dispatch_stack + sizeof(dispatch_stack));
     if (error) return error;
+    setup_vdso_clock();
+    keep_vdso_clock(); // the parent's page, on: the keeper continues from its parameters
     KernelTask *task = &active->guest.task;
     task->signal_mask = thread->signal_mask;
     task->altstack = thread->altstack;
