@@ -1,0 +1,133 @@
+#include "mounts.h"
+#include "host_file.h"
+#include "win_hal.h"
+#include "../core/errno_map.h"
+
+#include <windows.h>
+
+#include <stdio.h>
+#include <string.h>
+
+// The mounts readlink("/proc/self/fd/N") describes host files of: a process has one set.
+static const WindowsMounts *described;
+
+static const char *guest_path(const char *path, char out[WINDOWS_MOUNTS_PATH]) {
+    if (!path || kernel_path_normalize("/", path, out, WINDOWS_MOUNTS_PATH, NULL))
+        return "invalid guest path for a file system the worker was handed";
+    return NULL;
+}
+
+const char *windows_mounts_bind_file(WindowsMounts *mounts, void *handle, const char *path) {
+    if (mounts->bound_count == WINDOWS_MOUNTS_BOUND) return "too many files handed to the worker";
+    WindowsBoundFile *file = &mounts->bound[mounts->bound_count];
+    const char *failure = guest_path(path, file->path);
+    if (failure) return failure;
+    file->handle = handle;
+    ++mounts->bound_count;
+    return NULL;
+}
+
+const char *windows_mounts_host_directory(WindowsMounts *mounts, void *root, const char *path, int read_only) {
+    const char *failure = guest_path(path, mounts->host_path);
+    if (failure) return failure;
+    mounts->host_root = root;
+    mounts->host_read_only = read_only;
+    return NULL;
+}
+
+// A bound file opens as a duplicate of its handle, which shares the handle's file pointer: read()
+// through two opens of it moves one position. Loading programs and mapping them read at offsets.
+static int open_bound_file(void *source, uint64_t kflags, GuestFdResource *out) {
+    const WindowsBoundFile *file = source;
+    const WindowsMounts *mounts = described;
+    if ((kflags & KOPEN_ACCMODE) != KOPEN_RDONLY || (kflags & KOPEN_TRUNC)) return -LINUX_EROFS;
+    HANDLE process = GetCurrentProcess(), copy;
+    if (!DuplicateHandle(process, file->handle, process, &copy, 0, FALSE, DUPLICATE_SAME_ACCESS)) return -LINUX_EMFILE;
+    return windows_file_open(copy, kflags, 0, NULL, mounts->block, out);
+}
+
+static int describe_host_file(GuestFdResource resource, char *out, size_t cap) {
+    const WindowsMounts *mounts = described;
+    char inside[KERNEL_PATH_MAX];
+    if (!mounts || !mounts->host_root ||
+        windows_dir_fs_describe_file(&mounts->host, &resource, inside, sizeof(inside)))
+        return -LINUX_ENOENT;
+    int length = snprintf(out, cap, "%s%s", mounts->host_path, strcmp(inside, "/") ? inside : "");
+    return length < 0 || (size_t)length >= cap ? -LINUX_ENAMETOOLONG : 0;
+}
+
+static KernelMount *mount_root(WindowsMounts *mounts, KernelFiles *files) {
+    if (!mounts->rootfs) {
+        if (kernel_tmpfs_init(&mounts->empty_root)) return NULL;
+        return kernel_files_mount(files, "/", &kernel_tmpfs_ops, &mounts->empty_root, (KernelFsNode){0}, 0);
+    }
+    LARGE_INTEGER size;
+    HANDLE section = GetFileSizeEx(mounts->rootfs, &size)
+                         ? CreateFileMappingW(mounts->rootfs, NULL, PAGE_READONLY, 0, 0, NULL) : NULL;
+    mounts->rootfs_view = section ? MapViewOfFile(section, FILE_MAP_READ, 0, 0, 0) : NULL;
+    if (section) CloseHandle(section);
+    if (!mounts->rootfs_view || kernel_imagefs_init(&mounts->image, mounts->rootfs_view, (size_t)size.QuadPart))
+        return NULL;
+    return kernel_files_mount(files, "/", &kernel_imagefs_ops, &mounts->image, kernel_imagefs_root(&mounts->image),
+                              KERNEL_MOUNT_READ_ONLY);
+}
+
+const char *windows_mounts_mount(WindowsMounts *mounts, KernelFiles *files, GuestFdTable *table, GuestMachine machine,
+                                 const GuestMemory *memory, int64_t (*get_pid)(void), int64_t (*get_ppid)(void),
+                                 const KernelBlockHooks *block) {
+    mounts->block = block;
+    described = mounts;
+    kernel_files_init(files, table, machine, block);
+    KernelMount *root = mount_root(mounts, files);
+    if (!root) return mounts->rootfs ? "invalid read-only Linux rootfs pack" : "cannot mount the root file system";
+    kernel_vfs_init(&mounts->vfs, machine,
+                    KERNEL_VFS_MOUNT_PROC | KERNEL_VFS_MOUNT_DEV | KERNEL_VFS_MOUNT_SYS | KERNEL_VFS_MOUNT_TMP,
+                    memory, table, windows_get_random, get_pid, get_ppid);
+    mounts->vfs.proc.describe_host_fd = describe_host_file;
+    if (kernel_vfs_mount(&mounts->vfs, files)) return "cannot mount the kernel's file systems";
+    // kernel_files_mount keeps the table sorted: find the root again.
+    for (unsigned index = 0; index < files->mount_count; ++index)
+        if (!strcmp(files->mounts[index].prefix, "/")) files->mounts[index].fallback = &mounts->vfs.etc;
+    if (mounts->host_root) {
+        if (windows_dir_fs_adopt(&mounts->host, mounts->host_root, block)) return "the mounted host path is not a directory";
+        if (!kernel_files_mount(files, mounts->host_path, &windows_dir_fs_ops, &mounts->host,
+                                windows_dir_fs_root(&mounts->host), mounts->host_read_only ? KERNEL_MOUNT_READ_ONLY : 0))
+            return "cannot mount the host directory";
+    }
+    for (size_t index = 0; index < mounts->bound_count; ++index) {
+        WindowsBoundFile *file = &mounts->bound[index];
+        file->mount = (KernelFileMount){.open = open_bound_file, .source = file};
+        if (!kernel_files_mount(files, file->path, &kernel_filemount_ops, &file->mount, (KernelFsNode){0},
+                                KERNEL_MOUNT_READ_ONLY))
+            return "cannot mount a file the worker was handed";
+    }
+    return NULL;
+}
+
+int windows_mounts_inherit(const WindowsMounts *mounts, WindowsSnapshot *snapshot, WindowsMountsRecord *record) {
+    *record = (WindowsMountsRecord){.rootfs = (uintptr_t)mounts->rootfs, .host_root = (uintptr_t)mounts->host_root,
+                                    .bound_count = mounts->bound_count, .host_read_only = (uint32_t)mounts->host_read_only};
+    memcpy(record->host_path, mounts->host_path, sizeof(record->host_path));
+    int error = 0;
+    for (size_t index = 0; !error && index < mounts->bound_count; ++index) {
+        record->bound[index].handle = (uintptr_t)mounts->bound[index].handle;
+        memcpy(record->bound[index].path, mounts->bound[index].path, sizeof(record->bound[index].path));
+        error = windows_snapshot_inherit(snapshot, mounts->bound[index].handle);
+    }
+    if (!error && mounts->rootfs) error = windows_snapshot_inherit(snapshot, mounts->rootfs);
+    if (!error && mounts->host_root) error = windows_snapshot_inherit(snapshot, mounts->host_root);
+    return error;
+}
+
+void windows_mounts_adopt(WindowsMounts *mounts, const WindowsMountsRecord *record) {
+    *mounts = (WindowsMounts){.rootfs = (void *)(uintptr_t)record->rootfs,
+                              .host_root = (void *)(uintptr_t)record->host_root,
+                              .host_read_only = (int)record->host_read_only};
+    memcpy(mounts->host_path, record->host_path, sizeof(mounts->host_path));
+    mounts->bound_count = record->bound_count < WINDOWS_MOUNTS_BOUND ? (size_t)record->bound_count
+                                                                     : WINDOWS_MOUNTS_BOUND;
+    for (size_t index = 0; index < mounts->bound_count; ++index) {
+        mounts->bound[index].handle = (void *)(uintptr_t)record->bound[index].handle;
+        memcpy(mounts->bound[index].path, record->bound[index].path, sizeof(mounts->bound[index].path));
+    }
+}

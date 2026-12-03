@@ -2,10 +2,10 @@
 #include "memory.h"
 #include "fd_events.h"
 #include "children.h"
-#include "dir_fs.h"
 #include "fork.h"
 #include "host_pipe.h"
 #include "host_file.h"
+#include "mounts.h"
 #include "signals.h"
 #include "threads.h"
 #include "win_hal.h"
@@ -16,8 +16,6 @@
 #include "../core/errno_map.h"
 #include "../core/exec_hooks.h"
 #include "../core/file_io.h"
-#include "../core/fs/filemount.h"
-#include "../core/fs/imagefs.h"
 #include "../core/futex.h"
 #include "../core/guest.h"
 #include "../core/pipe.h"
@@ -115,35 +113,13 @@ static WindowsThread main_thread;
 
 // A host file the worker was handed for a guest path (--interp, --exec): mounted there by itself
 // (core/fs/filemount.h). A sandboxed worker cannot open host paths, only use the handles it gets.
-typedef struct {
-    HANDLE handle;
-    char path[sizeof(((KernelMount *)0)->prefix)];
-    KernelFileMount mount;
-} BoundFile;
-
-enum { BOUND_FILES = 2 };
-
-// What the guest's file systems are made of (mount_file_systems): host handles and settings that
-// a fork child inherits, to mount the same ones.
-typedef struct {
-    HANDLE rootfs; // the read-only rootfs pack, or NULL: "/" is then an empty tmpfs
-    BoundFile bound[BOUND_FILES];
-    size_t bound_count;
-    // Mounted from them.
-    const unsigned char *rootfs_view;
-    KernelImageFs image;
-    KernelTmpFs empty_root;
-    WindowsDirFs host; // ELFRUN_MOUNT
-    char host_prefix[sizeof(((KernelMount *)0)->prefix)];
-    KernelVfs vfs;
-} WindowsMounts;
 
 static struct {
     KernelProcess process; // its memory is image.memory
     WindowsImage image;
     GuestFdTable files;
     KernelFiles kernel_files; // the mount table, working directory and umask over `files`
-    WindowsMounts mounts;
+    WindowsMounts mounts; // what the guest's file systems are made of; a fork child inherits it
     KernelProgram program; // the program that runs now: /proc/self shows it
     int trace;
     int stats;
@@ -847,99 +823,10 @@ static int64_t guest_nanosleep(uint64_t address, uint64_t left) {
 static int64_t win_vfs_pid(void) { return (int64_t)GetCurrentProcessId(); }
 static int64_t win_vfs_ppid(void) { return windows_parent_pid(); }
 
-static int open_bound_file(void *source, uint64_t kflags, GuestFdResource *out) {
-    const BoundFile *file = source;
-    if ((kflags & KOPEN_ACCMODE) != KOPEN_RDONLY || (kflags & KOPEN_TRUNC)) return -LINUX_EROFS;
-    // A duplicate shares the handle's file pointer: read() through two opens of a bound file moves
-    // one position. Loading programs and mapping them reads at offsets.
-    HANDLE process = GetCurrentProcess(), copy;
-    if (!DuplicateHandle(process, file->handle, process, &copy, 0, FALSE, DUPLICATE_SAME_ACCESS)) return -LINUX_EMFILE;
-    return windows_file_open(copy, kflags, 0, NULL, &io_block_hooks, out);
-}
-
-// readlink("/proc/self/fd/N") of a file of the host directory mount.
-static int describe_host_file(GuestFdResource resource, char *out, size_t cap) {
-    const WindowsMounts *mounts = &worker.mounts;
-    char inside[KERNEL_PATH_MAX];
-    if (!mounts->host_prefix[0] || windows_dir_fs_describe_file(&mounts->host, &resource, inside, sizeof(inside)))
-        return -LINUX_ENOENT;
-    int length = snprintf(out, cap, "%s%s", mounts->host_prefix, strcmp(inside, "/") ? inside : "");
-    return length < 0 || (size_t)length >= cap ? -LINUX_ENAMETOOLONG : 0;
-}
-
-// The host directory ELFRUN_MOUNT names, "/guest=HOST" or "/guest=HOST:ro", mounted at /guest.
-// Returns 0 when there is none, 1 when it is mounted, or a negative errno.
-static int mount_host_directory(void) {
-    WindowsMounts *mounts = &worker.mounts;
-    wchar_t setting[1024];
-    DWORD length = GetEnvironmentVariableW(L"ELFRUN_MOUNT", setting, sizeof(setting) / sizeof(setting[0]));
-    if (!length || length >= sizeof(setting) / sizeof(setting[0])) return 0;
-    wchar_t *equals = wcschr(setting, L'=');
-    if (!equals || setting[0] != L'/') return -LINUX_EINVAL;
-    *equals = 0;
-    wchar_t *host = equals + 1;
-    unsigned flags = 0;
-    size_t host_length = wcslen(host);
-    if (host_length > 3 && !wcscmp(host + host_length - 3, L":ro")) {
-        host[host_length - 3] = 0;
-        flags = KERNEL_MOUNT_READ_ONLY;
-    }
-    char prefix[KERNEL_PATH_MAX], normalized[KERNEL_PATH_MAX];
-    if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, setting, -1, prefix, sizeof(prefix), NULL, NULL) ||
-        kernel_path_normalize("/", prefix, normalized, sizeof(normalized), NULL) ||
-        strlen(normalized) >= sizeof(mounts->host_prefix))
-        return -LINUX_EINVAL;
-    int error = windows_dir_fs_init(&mounts->host, host, &io_block_hooks);
-    if (error) return error;
-    if (!kernel_files_mount(&worker.kernel_files, normalized, &windows_dir_fs_ops, &mounts->host,
-                            windows_dir_fs_root(&mounts->host), flags))
-        return -LINUX_ENOMEM;
-    strcpy(mounts->host_prefix, normalized);
-    return 1;
-}
-
-// The guest's mount table: "/" is the rootfs pack, or an empty tmpfs without one, with the default
-// /etc files below it; then the kernel's file systems, the host directory ELFRUN_MOUNT names, and
-// each file the worker was handed at its guest path. worker.mounts says what to mount: a fork
-// child inherits the same. Returns NULL, or what failed.
+// The guest's file systems, from the sources in worker.mounts.
 static const char *mount_file_systems(void) {
-    WindowsMounts *mounts = &worker.mounts;
-    KernelFiles *files = &worker.kernel_files;
-    kernel_files_init(files, &worker.files, GUEST_X86_64, &io_block_hooks);
-    KernelMount *root;
-    if (mounts->rootfs) {
-        LARGE_INTEGER size;
-        HANDLE section = GetFileSizeEx(mounts->rootfs, &size)
-                             ? CreateFileMappingW(mounts->rootfs, NULL, PAGE_READONLY, 0, 0, NULL) : NULL;
-        mounts->rootfs_view = section ? MapViewOfFile(section, FILE_MAP_READ, 0, 0, 0) : NULL;
-        if (section) CloseHandle(section);
-        if (!mounts->rootfs_view ||
-            kernel_imagefs_init(&mounts->image, mounts->rootfs_view, (size_t)size.QuadPart))
-            return "invalid read-only Linux rootfs pack";
-        root = kernel_files_mount(files, "/", &kernel_imagefs_ops, &mounts->image,
-                                  kernel_imagefs_root(&mounts->image), KERNEL_MOUNT_READ_ONLY);
-    } else {
-        if (kernel_tmpfs_init(&mounts->empty_root)) return "cannot make the root file system";
-        root = kernel_files_mount(files, "/", &kernel_tmpfs_ops, &mounts->empty_root, (KernelFsNode){0}, 0);
-    }
-    if (!root) return "cannot mount the root file system";
-    kernel_vfs_init(&mounts->vfs, GUEST_X86_64,
-                    KERNEL_VFS_MOUNT_PROC | KERNEL_VFS_MOUNT_DEV | KERNEL_VFS_MOUNT_SYS | KERNEL_VFS_MOUNT_TMP,
-                    &worker.image.memory, &worker.files, windows_get_random, win_vfs_pid, win_vfs_ppid);
-    mounts->vfs.proc.describe_host_fd = describe_host_file;
-    if (kernel_vfs_mount(&mounts->vfs, files)) return "cannot mount the kernel's file systems";
-    // kernel_files_mount keeps the table sorted: find the root again.
-    for (unsigned index = 0; index < files->mount_count; ++index)
-        if (!strcmp(files->mounts[index].prefix, "/")) files->mounts[index].fallback = &mounts->vfs.etc;
-    if (mount_host_directory() < 0) return "cannot mount the host directory ELFRUN_MOUNT names";
-    for (size_t index = 0; index < mounts->bound_count; ++index) {
-        BoundFile *file = &mounts->bound[index];
-        file->mount = (KernelFileMount){.open = open_bound_file, .source = file};
-        if (!kernel_files_mount(files, file->path, &kernel_filemount_ops, &file->mount, (KernelFsNode){0},
-                                KERNEL_MOUNT_READ_ONLY))
-            return "cannot mount a file the worker was handed";
-    }
-    return NULL;
+    return windows_mounts_mount(&worker.mounts, &worker.kernel_files, &worker.files, GUEST_X86_64,
+                                &worker.image.memory, win_vfs_pid, win_vfs_ppid, &io_block_hooks);
 }
 
 // The guest's descriptor table, with the worker's standard handles as 0, 1 and 2 unless a fork
@@ -960,12 +847,9 @@ enum { PART_PROCESS = 1, PART_THREAD, PART_FILES, PART_ALLOCATIONS, PART_ARGV };
 
 typedef struct {
     int32_t parent;
-    uint32_t trace, stats;
+    uint32_t trace, stats, trace_mask, reserved;
     uint64_t brk, vdso, vdso_sigreturn;
-    // What the file systems are made of (WindowsMounts): inherited handles, or 0.
-    uint64_t rootfs;
-    uint64_t bound_count;
-    struct { uint64_t handle; char path[sizeof(((BoundFile *)0)->path)]; } bound[BOUND_FILES];
+    WindowsMountsRecord mounts;
     char cwd[KERNEL_PATH_MAX];
     uint32_t umask;
     // The program: its paths, and its file when that is a host file (else opened again by path).
@@ -1028,14 +912,10 @@ static int64_t spawn_child(KernelTask *task, const GuestContext *regs, uint64_t 
     static ForkProcess process; // big, and only the forking thread writes it, under memory_lock
     process = (ForkProcess){
         .parent = worker.process.pid, .trace = (uint32_t)worker.trace, .stats = (uint32_t)worker.stats,
+        .trace_mask = linux_trace_mask(),
         .brk = worker.image.brk, .vdso = worker.image.vdso.value, .vdso_sigreturn = worker.process.vdso_sigreturn,
-        .rootfs = (uintptr_t)worker.mounts.rootfs, .bound_count = worker.mounts.bound_count,
         .umask = worker.kernel_files.umask, .mapped_count = worker.image.mapped_count,
     };
-    for (size_t index = 0; index < worker.mounts.bound_count; ++index) {
-        process.bound[index].handle = (uintptr_t)worker.mounts.bound[index].handle;
-        strcpy(process.bound[index].path, worker.mounts.bound[index].path);
-    }
     const KernelExec *exec = &worker.program.exec;
     strcpy(process.exec_path, exec->path);
     strcpy(process.program_path, exec->program);
@@ -1078,6 +958,7 @@ static int64_t spawn_child(KernelTask *task, const GuestContext *regs, uint64_t 
         else if ((process.executable_inherited = (uint32_t)inherited))
             error = windows_snapshot_inherit(snapshot, (HANDLE)(uintptr_t)process.executable.handle);
     }
+    if (!error) error = windows_mounts_inherit(&worker.mounts, snapshot, &process.mounts);
     if (!error) error = windows_snapshot_add(snapshot, PART_ARGV, argv, argv_size);
     if (!error) error = windows_snapshot_add(snapshot, PART_PROCESS, &process, sizeof(process));
     if (!error) error = windows_snapshot_add(snapshot, PART_THREAD, &thread, sizeof(thread));
@@ -1085,9 +966,6 @@ static int64_t spawn_child(KernelTask *task, const GuestContext *regs, uint64_t 
     if (!error) error = windows_snapshot_add(snapshot, PART_ALLOCATIONS, allocations,
                                              allocation_count * sizeof(*allocations));
     if (!error) error = windows_snapshot_add_memory(snapshot, &worker.image.memory);
-    for (size_t index = 0; !error && index < worker.mounts.bound_count; ++index)
-        error = windows_snapshot_inherit(snapshot, worker.mounts.bound[index].handle);
-    if (!error && process.rootfs) error = windows_snapshot_inherit(snapshot, worker.mounts.rootfs);
     HANDLE child = NULL;
     int32_t pid = 0;
     if (!error) error = windows_snapshot_spawn(snapshot, &child, &pid);
@@ -1172,6 +1050,7 @@ static const char *restore_fork(const WindowsSnapshotView *view, const ForkThrea
 
     worker.trace = (int)process->trace;
     worker.stats = (int)process->stats;
+    linux_trace_set_mask(process->trace_mask);
     worker.image.brk = process->brk;
     worker.image.vdso = (GuestAddress){process->vdso};
     worker.image.mapped_count = process->mapped_count;
@@ -1190,13 +1069,7 @@ static const char *restore_fork(const WindowsSnapshotView *view, const ForkThrea
             guest_fd_install(&worker.files, files[index].fd, resource, files[index].flags) < 0)
             return "cannot adopt a file descriptor";
     }
-    WindowsMounts *mounts = &worker.mounts;
-    mounts->rootfs = (HANDLE)(uintptr_t)process->rootfs;
-    mounts->bound_count = process->bound_count < BOUND_FILES ? (size_t)process->bound_count : BOUND_FILES;
-    for (size_t index = 0; index < mounts->bound_count; ++index) {
-        mounts->bound[index].handle = (HANDLE)(uintptr_t)process->bound[index].handle;
-        memcpy(mounts->bound[index].path, process->bound[index].path, sizeof(mounts->bound[index].path));
-    }
+    windows_mounts_adopt(&worker.mounts, &process->mounts);
     const char *failure = mount_file_systems();
     if (failure) return failure;
     kernel_files_chdir(&worker.kernel_files, process->cwd);
@@ -1219,7 +1092,7 @@ static const char *restore_fork(const WindowsSnapshotView *view, const ForkThrea
     if (!(exec->argv = calloc(argc + 1, sizeof(*exec->argv)))) return "cannot allocate the arguments";
     for (size_t at = 0; exec->argc < argc; at += strlen(argv + at) + 1)
         if (!(exec->argv[exec->argc++] = _strdup(argv + at))) return "cannot allocate the arguments";
-    kernel_program_show(&mounts->vfs, &worker.program);
+    kernel_program_show(&worker.mounts.vfs, &worker.program);
 
     windows_children_init(process->parent);
     worker.process = (KernelProcess){.machine = GUEST_X86_64, .pid = (int32_t)GetCurrentProcessId(),
@@ -1729,73 +1602,43 @@ int windows_run_fork(HANDLE section) {
     return enter_guest();
 }
 
-static char *utf8(const wchar_t *text) {
-    int length = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, text, -1, NULL, 0, NULL, NULL);
-    if (!length) return NULL;
-    char *result = malloc((size_t)length);
-    if (result && !WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, text, -1, result, length, NULL, NULL)) {
-        free(result);
-        result = NULL;
-    }
-    return result;
-}
-
-
-// A file the worker was handed for guest path `path` (UTF-16), to mount there. NULL, or what failed.
-static const char *bind_file(HANDLE handle, const wchar_t *path) {
-    WindowsMounts *mounts = &worker.mounts;
-    if (handle == INVALID_HANDLE_VALUE) return NULL;
-    BoundFile *file = &mounts->bound[mounts->bound_count];
-    char *name = utf8(path);
-    // A relative path is as the guest sees it from its first working directory, "/".
-    int fits = name && !kernel_path_normalize("/", name, file->path, sizeof(file->path), NULL);
-    free(name);
-    if (!fits) return "invalid guest path for a file the worker was handed";
-    file->handle = handle;
-    ++mounts->bound_count;
-    return NULL;
-}
-
-int windows_run_elf(HANDLE input, HANDLE interpreter, const wchar_t *interpreter_path,
-                    HANDLE replacement, const wchar_t *replacement_path,
-                    HANDLE rootfs, size_t argc, wchar_t **arguments) {
-    if (!argc) return reject("worker requires a guest program");
+int windows_run_worker(const WindowsWorkerOptions *options) {
+    if (!options->argc) return reject("worker requires a guest program");
 #ifdef ELF_RUNTIME_ENGINE_TEST
     SetErrorMode(SEM_NOGPFAULTERRORBOX | SEM_FAILCRITICALERRORS);
 #endif
-    wchar_t trace_buf[128];
-    DWORD trace_len = GetEnvironmentVariableW(L"ELFRUN_TRACE", trace_buf, 128);
-    worker.trace = trace_len == 1 && trace_buf[0] == L'1';
-    worker.stats = GetEnvironmentVariableW(L"ELFRUN_STATS", NULL, 0) != 0;
+    worker.trace = options->trace && !strcmp(options->trace, "1");
+    linux_trace_set_mask(linux_trace_parse_env(options->trace));
+    worker.stats = options->stats;
     kernel_futex_init(&worker.futex);
     SYSTEM_INFO system;
     GetSystemInfo(&system);
     worker.image.memory.page_size = system.dwPageSize;
     if (worker.image.memory.page_size != 4096) return reject("x86-64 worker requires 4 KiB native pages");
 
-    worker.mounts.rootfs = rootfs != INVALID_HANDLE_VALUE ? rootfs : NULL;
-    const char *failure = bind_file(interpreter, interpreter_path);
-    if (!failure) failure = bind_file(replacement, replacement_path);
+    WindowsMounts *mounts = &worker.mounts;
+    mounts->rootfs = options->rootfs != INVALID_HANDLE_VALUE ? options->rootfs : NULL;
+    const char *failure = NULL;
+    if (options->interpreter != INVALID_HANDLE_VALUE)
+        failure = windows_mounts_bind_file(mounts, options->interpreter, options->interpreter_path);
+    if (!failure && options->replacement != INVALID_HANDLE_VALUE)
+        failure = windows_mounts_bind_file(mounts, options->replacement, options->replacement_path);
+    if (!failure && options->mount.guest_path)
+        failure = windows_mounts_host_directory(mounts, options->mount.root, options->mount.guest_path,
+                                                options->mount.read_only);
     open_descriptor_table();
     if (!failure) failure = mount_file_systems();
     if (failure) return reject(failure);
     if (windows_files_install_standard(&worker.files, &io_block_hooks))
         return reject("cannot duplicate worker standard streams");
 
-    char **argv = calloc(argc, sizeof(*argv));
-    if (!argv) return reject("cannot allocate guest argument table");
-    for (size_t index = 0; index < argc; ++index) {
-        argv[index] = utf8(arguments[index]);
-        if (!argv[index]) return reject("cannot convert guest argument to UTF-8");
-    }
     // The program, which the worker was handed open, runs as execveat(fd, "") runs one.
-    char *environment[] = {"PATH=/usr/bin:/bin", "HOME=/root"};
     GuestFdResource resource;
-    int error = windows_file_open(input, KOPEN_RDONLY, 0, NULL, &io_block_hooks, &resource);
+    int error = windows_file_open(options->program, KOPEN_RDONLY, 0, NULL, &io_block_hooks, &resource);
     GuestFileDescription *program = error ? NULL : guest_file_create(&worker.files, resource);
     if (!program) return reject("cannot open the guest program");
-    error = kernel_exec_file(&worker.kernel_files, program, argv[0], argc, argv,
-                             sizeof(environment) / sizeof(environment[0]), environment, &worker.program.exec);
+    error = kernel_exec_file(&worker.kernel_files, program, options->argv[0], options->argc, options->argv,
+                             options->envc, options->environment, &worker.program.exec);
     if (!error) error = kernel_program_prepare(&worker.kernel_files, GUEST_X86_64, &worker.program);
     if (error) {
         char message[64];

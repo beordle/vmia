@@ -4,9 +4,39 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
-int windows_run_elf(HANDLE input, HANDLE interpreter, const wchar_t *interpreter_path,
-                    HANDLE replacement, const wchar_t *replacement_path,
-                    HANDLE rootfs, size_t argc, wchar_t **arguments);
+#include <stddef.h>
+
+// Everything the x86-64 worker starts a guest with. The launcher (windows/launcher.c) decides all
+// of it, and hands it to a sandboxed worker in a read-only section (windows/worker_options.h):
+// the worker reads nothing from its own Windows environment, which the AppContainer worker does
+// not get.
+//
+// Handles are open, inheritable, read-only handles that the worker owns; INVALID_HANDLE_VALUE
+// stands for an absent one. Strings that the guest sees are UTF-8.
+typedef struct {
+    HANDLE program;                // the ELF to run
+    HANDLE interpreter;            // the PT_INTERP the program names, at guest path interpreter_path
+    const char *interpreter_path;  // "" when there is no interpreter
+    HANDLE replacement;            // the ELF a guest execve of replacement_path runs
+    const char *replacement_path;  // "" when there is no replacement
+    HANDLE rootfs;                 // read-only Linux root file system pack (windows/rootfs.h)
+    size_t argc;
+    char **argv;                   // the guest's argv; argv[0] is the name it was started by
+    size_t envc;
+    char **environment;            // the guest's "NAME=VALUE" strings, in order
+    struct {
+        const char *guest_path;    // where the directory appears in the guest; NULL: no mount
+        const wchar_t *host_path;  // the directory on the host, for messages
+        HANDLE root;               // the directory, opened by the launcher (FILE_LIST_DIRECTORY)
+        int read_only;
+    } mount;
+    const char *trace;             // ELFRUN_TRACE syntax: "1", or categories such as "sys,fs"; NULL: off
+    int stats;                     // print system call statistics when the guest exits
+} WindowsWorkerOptions;
+
+// Runs the guest `options` describes, in this process. Returns only on failure, with the status
+// the worker exits with.
+int windows_run_worker(const WindowsWorkerOptions *options);
 
 // A fork child (windows/fork.h): rebuilds the process the snapshot in `section` describes, and
 // goes on as its child. Returns only on failure.

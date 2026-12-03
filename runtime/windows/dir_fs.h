@@ -28,9 +28,16 @@ typedef struct {
 
 extern const KernelFsOps windows_dir_fs_ops;
 
+// The access a directory handle needs to be a DirFs root (FILE_LIST_DIRECTORY | FILE_TRAVERSE |
+// FILE_READ_ATTRIBUTES | SYNCHRONIZE): what a launcher opens a directory it hands to a worker with.
+#define WINDOWS_DIR_FS_ROOT_ACCESS (0x0001u | 0x0020u | 0x0080u | 0x00100000u)
+
 // Opens host directory `host_path` (UTF-16, any form CreateFileW takes). Returns 0 or a negative
 // Linux errno.
 int windows_dir_fs_init(WindowsDirFs *fs, const wchar_t *host_path, const KernelBlockHooks *block);
+// A directory handle opened with WINDOWS_DIR_FS_ROOT_ACCESS as the root. Takes `root` in every
+// case. Returns 0, or -ENOTDIR when it is not a directory.
+int windows_dir_fs_adopt(WindowsDirFs *fs, void *root, const KernelBlockHooks *block);
 void windows_dir_fs_destroy(WindowsDirFs *fs);
 KernelFsNode windows_dir_fs_root(const WindowsDirFs *fs);
 

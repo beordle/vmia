@@ -1,0 +1,74 @@
+#ifndef ELF_RUNTIME_WINDOWS_MOUNTS_H
+#define ELF_RUNTIME_WINDOWS_MOUNTS_H
+
+// What a Windows worker mounts on core's mount table (core/fs.h), whatever its guest
+// architecture: the read-only rootfs pack at "/" (core/fs/imagefs.h), or an empty tmpfs without
+// one, with the default /etc files below it; the kernel's file systems (core/vfs.h); the host
+// directory the launcher opened (windows/dir_fs.h); and each file the worker was handed, at its
+// guest path (core/fs/filemount.h).
+//
+// Every source is a handle the worker owns, never a host path: a sandboxed worker cannot open
+// paths. A fork child inherits the handles and mounts the same (WindowsMountsRecord).
+
+#include "dir_fs.h"
+#include "fork.h"
+#include "../core/fs.h"
+#include "../core/fs/filemount.h"
+#include "../core/fs/imagefs.h"
+#include "../core/vfs.h"
+
+#include <stdint.h>
+
+enum { WINDOWS_MOUNTS_BOUND = 2, WINDOWS_MOUNTS_PATH = sizeof(((KernelMount *)0)->prefix) };
+
+typedef struct {
+    void *handle; // the file, read-only
+    char path[WINDOWS_MOUNTS_PATH];
+    KernelFileMount mount;
+} WindowsBoundFile;
+
+typedef struct {
+    // The sources: handles that belong to the mounts, NULL when absent.
+    void *rootfs;
+    WindowsBoundFile bound[WINDOWS_MOUNTS_BOUND];
+    size_t bound_count;
+    void *host_root;
+    char host_path[WINDOWS_MOUNTS_PATH];
+    int host_read_only;
+    // Mounted from them (windows_mounts_mount).
+    const KernelBlockHooks *block;
+    const unsigned char *rootfs_view;
+    KernelImageFs image;
+    KernelTmpFs empty_root;
+    WindowsDirFs host;
+    KernelVfs vfs;
+} WindowsMounts;
+
+// Sources. Each takes `handle`; `path` is UTF-8 and, when relative, taken from "/". NULL, or what
+// is wrong.
+const char *windows_mounts_bind_file(WindowsMounts *mounts, void *handle, const char *path);
+const char *windows_mounts_host_directory(WindowsMounts *mounts, void *root, const char *path, int read_only);
+
+// Initializes `files` over `table` and mounts every source on it. The kernel's file systems show
+// `memory` and `table`, and the process with `get_pid` and `get_ppid`. NULL, or what failed.
+const char *windows_mounts_mount(WindowsMounts *mounts, KernelFiles *files, GuestFdTable *table, GuestMachine machine,
+                                 const GuestMemory *memory, int64_t (*get_pid)(void), int64_t (*get_ppid)(void),
+                                 const KernelBlockHooks *block);
+
+// ---- Across processes ---------------------------------------------------------------------------
+
+typedef struct {
+    uint64_t rootfs, host_root; // inherited handles, or 0
+    uint64_t bound_count;
+    struct { uint64_t handle; char path[WINDOWS_MOUNTS_PATH]; } bound[WINDOWS_MOUNTS_BOUND];
+    char host_path[WINDOWS_MOUNTS_PATH];
+    uint32_t host_read_only, reserved;
+} WindowsMountsRecord;
+
+// Fills `record` and lists the sources' handles in `snapshot` for a fork child. 0 or a negative
+// Linux errno.
+int windows_mounts_inherit(const WindowsMounts *mounts, WindowsSnapshot *snapshot, WindowsMountsRecord *record);
+// In the child: the sources a record names, to mount with windows_mounts_mount.
+void windows_mounts_adopt(WindowsMounts *mounts, const WindowsMountsRecord *record);
+
+#endif

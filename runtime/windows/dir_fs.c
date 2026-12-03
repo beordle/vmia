@@ -395,11 +395,17 @@ const KernelFsOps windows_dir_fs_ops = {
 };
 
 int windows_dir_fs_init(WindowsDirFs *fs, const wchar_t *host_path, const KernelBlockHooks *block) {
+    HANDLE root = CreateFileW(host_path, WINDOWS_DIR_FS_ROOT_ACCESS, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                              NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (root == INVALID_HANDLE_VALUE) {
+        *fs = (WindowsDirFs){.block = block};
+        return last_error();
+    }
+    return windows_dir_fs_adopt(fs, root, block);
+}
+
+int windows_dir_fs_adopt(WindowsDirFs *fs, void *root, const KernelBlockHooks *block) {
     *fs = (WindowsDirFs){.block = block};
-    HANDLE root = CreateFileW(host_path, FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
-                              FILE_FLAG_BACKUP_SEMANTICS, NULL);
-    if (root == INVALID_HANDLE_VALUE) return last_error();
     int directory;
     int error = is_directory(root, &directory);
     if (!error && !directory) error = -LINUX_ENOTDIR;
