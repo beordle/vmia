@@ -23,6 +23,7 @@
 #include "../core/program.h"
 #include "../core/signal.h"
 #include "../core/sys_file.h"
+#include "../core/sys_process.h"
 #include "../core/sys_task.h"
 #include "../core/sys_signal.h"
 #include "../core/signalfd.h"
@@ -104,7 +105,6 @@ typedef struct WindowsThread {
 #endif
     WindowsGuestThread guest;
     uint64_t fs_base;
-    uint32_t *set_tid;
     HANDLE ready;
     int running;
 } WindowsThread;
@@ -117,8 +117,8 @@ static WindowsThread main_thread;
 
 static struct {
     KernelProcess process; // its memory is image.memory
-    // The process's instance: this process alone (core/instance.h), in its parent's process
-    // group and session.
+    // The process's instance (core/instance.h): its process table is in a section every worker
+    // of the instance maps (windows/children.h).
     KernelLocalInstance instance;
     WindowsImage image;
     GuestFdTable files;
@@ -447,6 +447,7 @@ static int64_t exec_guest(KernelTask *task, const uint64_t args[6]) {
     kernel_program_release(&worker.program);
     worker.program = program;
     kernel_program_show(&worker.mounts.vfs, &worker.program);
+    kernel_process_exec(task, worker.program.exec.path);
     guest_fd_close_on_exec(&worker.files);
     kernel_signal_on_exec(task);
     active->fs_base = 0;
@@ -545,12 +546,6 @@ static unsigned __stdcall enter_child(void *argument) {
     if (WaitForSingleObject(thread->ready, INFINITE) != WAIT_OBJECT_0) ExitProcess(125);
     CloseHandle(thread->ready);
     active = thread;
-    if (thread->set_tid) {
-        AcquireSRWLockShared(&worker.memory_lock);
-        if (mapped((uintptr_t)thread->set_tid, sizeof(*thread->set_tid), GUEST_WRITE))
-            __atomic_store_n(thread->set_tid, thread->guest.tid, __ATOMIC_RELEASE);
-        ReleaseSRWLockShared(&worker.memory_lock);
-    }
     thread->running = 1;
 #ifdef ELF_RUNTIME_X86_SHADOW
     uintptr_t shadow_pc = x86_shadow_lookup_or_translate(thread->shadow.saved_rip);
@@ -561,12 +556,11 @@ static unsigned __stdcall enter_child(void *argument) {
     ExitProcess(125);
 }
 
+// A thread (GUEST_CLONE_THREAD): core/ checked the flags and writes the tid words
+// (core/sys_process.h); args are KernelCloneArgs and the table's tid, which is also the host
+// identity it returns (the thread registry knows the thread by it).
 static int64_t clone_thread(const uint64_t args[6]) {
-    // core/ checked the flags and the tid words (core/sys_task.h); args are KernelCloneArgs.
-    enum {
-        SETTLS = KERNEL_CLONE_SETTLS, PARENT_SETTID = KERNEL_CLONE_PARENT_SETTID,
-        CHILD_CLEARTID = KERNEL_CLONE_CHILD_CLEARTID, CHILD_SETTID = KERNEL_CLONE_CHILD_SETTID,
-    };
+    enum { SETTLS = KERNEL_CLONE_SETTLS, CHILD_CLEARTID = KERNEL_CLONE_CHILD_CLEARTID };
     uint64_t flags = args[0];
     if (args[1] < 4096 || !mapped(args[1] - 4096, 4096, GUEST_WRITE)) return -14;
     if ((flags & SETTLS) && !user_base(args[4])) return -1;
@@ -580,7 +574,6 @@ static int64_t clone_thread(const uint64_t args[6]) {
     }
     HANDLE ready = child->ready;
     child->fs_base = flags & SETTLS ? args[4] : active->fs_base;
-    if (flags & CHILD_SETTID) child->set_tid = (void *)(uintptr_t)args[3];
     if (flags & CHILD_CLEARTID) child->guest.clear_tid = args[3];
 #ifdef ELF_RUNTIME_X86_SHADOW
     // The dispatch stack is the child's own, set when it starts (enter_child).
@@ -591,7 +584,7 @@ static int64_t clone_thread(const uint64_t args[6]) {
     child->saved.Rsp = args[1];
     child->saved.Rax = 0;
 #endif
-    uint32_t tid = windows_thread_add(&child->guest, &active->guest);
+    uint32_t tid = windows_thread_add(&child->guest, &active->guest, (uint32_t)args[5]);
     uintptr_t native = _beginthreadex(NULL, 0, enter_child, child, 0, NULL);
     if (!native) {
         windows_thread_remove(&child->guest);
@@ -600,7 +593,6 @@ static int64_t clone_thread(const uint64_t args[6]) {
         return -11;
     }
     CloseHandle((HANDLE)native);
-    if (flags & PARENT_SETTID) __atomic_store_n((uint32_t *)(uintptr_t)args[2], tid, __ATOMIC_RELEASE);
     if (!SetEvent(ready)) ExitProcess(125);
     return tid;
 }
@@ -802,8 +794,11 @@ static int64_t guest_nanosleep(uint64_t address, uint64_t left) {
 // The guest's files are on core's mount table (core/fs.h), and core answers every file system
 // call (core/sys_file.h): the worker only says what is mounted where.
 
-static int64_t win_vfs_pid(void) { return (int64_t)GetCurrentProcessId(); }
-static int64_t win_vfs_ppid(void) { return windows_parent_pid(); }
+static int64_t win_vfs_pid(void) { return worker.process.pid; }
+static int64_t win_vfs_ppid(void) {
+    int32_t parent = kernel_ptable_parent(&worker.instance.processes, worker.process.pid);
+    return parent < 0 ? 0 : parent;
+}
 
 // The guest's file systems, from the sources in worker.mounts.
 static const char *mount_file_systems(void) {
@@ -828,8 +823,9 @@ static void open_descriptor_table(void) {
 enum { PART_PROCESS = 1, PART_THREAD, PART_FILES, PART_ALLOCATIONS, PART_ARGV };
 
 typedef struct {
-    int32_t parent;
-    uint32_t trace, stats, trace_mask, reserved;
+    int32_t pid;        // the child's guest pid
+    uint32_t trace, stats, trace_mask;
+    uint64_t processes; // the process table's section, inherited (windows/children.h)
     uint64_t brk, vdso, vdso_sigreturn;
     WindowsMountsRecord mounts;
     char cwd[KERNEL_PATH_MAX];
@@ -849,6 +845,7 @@ typedef struct {
     GuestContext regs; // its xsave points nowhere: the area follows
     _Alignas(64) unsigned char xsave[FORK_XSAVE_BYTES];
     uint64_t fs_base, clear_tid;
+    uint64_t set_tid; // CLONE_CHILD_SETTID: where the child writes its tid, or 0
     uint64_t signal_mask;
     LinuxStackT altstack;
 } ForkThread;
@@ -887,13 +884,14 @@ static void close_file_copies(ForkFile *files, size_t count) {
     free(files);
 }
 
-// Starts a process that is this one, but for its thread: `regs`, its TLS and its clear_tid word.
-// Returns its pid, or a negative errno.
-static int64_t spawn_child(KernelTask *task, const GuestContext *regs, uint64_t fs_base, uint64_t clear_tid) {
+// Starts guest process `pid`, a process that is this one but for its thread: `regs`, its TLS and
+// its tid words. Returns its Windows process id, its host identity, or a negative errno.
+static int64_t spawn_child(KernelTask *task, int32_t pid, const GuestContext *regs, uint64_t fs_base,
+                           uint64_t clear_tid, uint64_t set_tid) {
     if (regs->xsave_size > FORK_XSAVE_BYTES) return -LINUX_ENOSYS;
     static ForkProcess process; // big, and only the forking thread writes it, under memory_lock
     process = (ForkProcess){
-        .parent = worker.process.pid, .trace = (uint32_t)worker.trace, .stats = (uint32_t)worker.stats,
+        .pid = pid, .processes = (uintptr_t)windows_process_table_section(), .trace = (uint32_t)worker.trace, .stats = (uint32_t)worker.stats,
         .trace_mask = linux_trace_mask(),
         .brk = worker.image.brk, .vdso = worker.image.vdso.value, .vdso_sigreturn = worker.process.vdso_sigreturn,
         .umask = worker.kernel_files.umask, .mapped_count = worker.image.mapped_count,
@@ -911,7 +909,7 @@ static int64_t spawn_child(KernelTask *task, const GuestContext *regs, uint64_t 
     memcpy(process.actions, worker.process.actions, sizeof(process.actions));
 
     static ForkThread thread;
-    thread = (ForkThread){.regs = *regs, .fs_base = fs_base, .clear_tid = clear_tid,
+    thread = (ForkThread){.regs = *regs, .fs_base = fs_base, .clear_tid = clear_tid, .set_tid = set_tid,
                           .signal_mask = task->signal_mask, .altstack = task->altstack};
     if (regs->xsave) memcpy(thread.xsave, regs->xsave, regs->xsave_size);
     thread.regs.xsave = NULL;
@@ -941,6 +939,7 @@ static int64_t spawn_child(KernelTask *task, const GuestContext *regs, uint64_t 
             error = windows_snapshot_inherit(snapshot, (HANDLE)(uintptr_t)process.executable.handle);
     }
     if (!error) error = windows_mounts_inherit(&worker.mounts, snapshot, &process.mounts);
+    if (!error) error = windows_snapshot_inherit(snapshot, windows_process_table_section());
     if (!error) error = windows_snapshot_add(snapshot, PART_ARGV, argv, argv_size);
     if (!error) error = windows_snapshot_add(snapshot, PART_PROCESS, &process, sizeof(process));
     if (!error) error = windows_snapshot_add(snapshot, PART_THREAD, &thread, sizeof(thread));
@@ -949,16 +948,18 @@ static int64_t spawn_child(KernelTask *task, const GuestContext *regs, uint64_t 
                                              allocation_count * sizeof(*allocations));
     if (!error) error = windows_snapshot_add_memory(snapshot, &worker.image.memory);
     HANDLE child = NULL;
-    int32_t pid = 0;
-    if (!error) error = windows_snapshot_spawn(snapshot, &child, &pid);
-    if (!error) error = windows_child_add(child, pid);
+    int32_t host = 0;
+    if (!error) error = windows_snapshot_spawn(snapshot, &child, &host);
+    // The table knows the host process before this one watches it end.
+    if (!error) kernel_ptable_set_host(&worker.instance.processes, pid, host, 0);
+    if (!error) error = windows_child_add(child, host);
     if (!error) kernel_files_after_fork(&worker.kernel_files, 0);
     if (files) close_file_copies(files, file_count);
     if (process.executable_inherited) CloseHandle((HANDLE)(uintptr_t)process.executable.handle);
     windows_snapshot_free(snapshot);
     free(argv);
     free(allocations);
-    return error ? error : pid;
+    return error ? error : host;
 }
 
 // vfork (core/vfork.h): the child runs in this process until it calls execve or exits; then it
@@ -995,10 +996,10 @@ static int64_t become_vfork_child(KernelTask *task, uint64_t number) {
     int64_t pid = -LINUX_ENOMEM;
     if (again) {
         worker.process.abi->syscall_restart(again, number);
-        pid = spawn_child(task, again, active->fs_base, active->guest.clear_tid);
+        pid = spawn_child(task, worker.process.pid, again, active->fs_base, active->guest.clear_tid, 0);
         free(again);
     }
-    VforkHost *host = kernel_vfork_finish(task, &worker.files);
+    VforkHost *host = kernel_vfork_finish(task, &worker.files, &pid);
     if (strcmp(worker.kernel_files.cwd.path, host->cwd)) kernel_files_chdir(&worker.kernel_files, host->cwd);
     worker.kernel_files.umask = host->umask;
     set_fs_base(host->fs_base);
@@ -1007,6 +1008,8 @@ static int64_t become_vfork_child(KernelTask *task, uint64_t number) {
     return pid;
 }
 
+// fork (GUEST_FORK): args are KernelCloneArgs and the child's guest pid. Returns the child's host
+// identity, or 0 as a vfork child starts.
 static int64_t fork_process(KernelTask *task, const uint64_t args[6]) {
     KernelCloneArgs request = {args[0], args[1], args[2], args[3], args[4]};
     GuestContext *regs = task->regs;
@@ -1016,15 +1019,28 @@ static int64_t fork_process(KernelTask *task, const uint64_t args[6]) {
     GuestContext child = *regs;
     worker.process.abi->syscall_return(&child, 0);
     if (request.stack) worker.process.abi->set_stack_pointer(&child, request.stack);
-    return spawn_child(task, &child, request.flags & KERNEL_CLONE_SETTLS ? request.tls : active->fs_base,
-                       request.flags & KERNEL_CLONE_CHILD_CLEARTID ? request.child_tid : 0);
+    return spawn_child(task, (int32_t)args[5], &child,
+                       request.flags & KERNEL_CLONE_SETTLS ? request.tls : active->fs_base,
+                       request.flags & KERNEL_CLONE_CHILD_CLEARTID ? request.child_tid : 0,
+                       request.flags & KERNEL_CLONE_CHILD_SETTID ? request.child_tid : 0);
 }
 
-// Makes worker.process, once set, a member of an instance of its own (KernelLocalInstance).
-static int join_instance(void) {
-    int error = kernel_local_instance_init(&worker.instance, worker.process.pid, windows_parent_pid());
-    if (!error) worker.process.instance = &worker.instance.instance;
-    return error;
+// Makes worker.process, once set, a process of its instance: the first one of a new instance,
+// whose table it makes, or with `section` fork child `pid`, in its parent's. Its first thread
+// is main_thread, whose host identity is its tid.
+static int join_instance(void *section, int32_t pid) {
+    int error = windows_process_table_open(&worker.instance, section, &signal_wait_hooks);
+    if (error) return error;
+    worker.process.instance = &worker.instance.instance;
+    KernelTask *task = &main_thread.guest.task;
+    *task = (KernelTask){.process = &worker.process};
+    if (!section) {
+        int32_t host = (int32_t)GetCurrentProcessId();
+        if ((error = kernel_process_start(task, host, 0, worker.program.exec.path))) return error;
+        return kernel_ptable_set_host(&worker.instance.processes, worker.process.pid, host, worker.process.pid);
+    }
+    kernel_process_forked(task, pid, GetCurrentProcessId(), pid);
+    return 0;
 }
 
 // The fork child's start: everything the snapshot says, put back where it was. Returns only on
@@ -1085,12 +1101,11 @@ static const char *restore_fork(const WindowsSnapshotView *view, const ForkThrea
         if (!(exec->argv[exec->argc++] = _strdup(argv + at))) return "cannot allocate the arguments";
     kernel_program_show(&worker.mounts.vfs, &worker.program);
 
-    windows_children_init(process->parent);
-    worker.process = (KernelProcess){.machine = GUEST_X86_64, .pid = (int32_t)GetCurrentProcessId(),
-                                     .abi = &guest_abi_x86_64, .memory = &worker.image.memory,
+    worker.process = (KernelProcess){.machine = GUEST_X86_64, .abi = &guest_abi_x86_64, .memory = &worker.image.memory,
                                      .vdso_sigreturn = process->vdso_sigreturn};
     memcpy(worker.process.actions, process->actions, sizeof(process->actions));
-    if (join_instance()) return "cannot set up the process's instance";
+    if (join_instance((HANDLE)(uintptr_t)process->processes, process->pid))
+        return "cannot set up the process's instance";
     return NULL;
 }
 
@@ -1117,11 +1132,7 @@ static int64_t operation(KernelTask *task, GuestOperation op, const uint64_t arg
     case GUEST_TIMERFD_CREATE: return kernel_timerfd_create(&worker.files, (int)(uint32_t)args[0], (unsigned)args[1]);
     case GUEST_TIMERFD_SET: return windows_timerfd_settime_guest(&worker.files, &worker.image.memory, args);
     case GUEST_TIMERFD_GET: return windows_timerfd_gettime_guest(&worker.files, &worker.image.memory, args);
-    case GUEST_GETPPID: return windows_parent_pid();
     case GUEST_FORK: return fork_process(task, args);
-    case GUEST_WAIT: return windows_children_wait(&worker.image.memory, args, &signal_wait_hooks);
-    case GUEST_GETPID: return GetCurrentProcessId();
-    case GUEST_GETTID: return active->guest.tid;
     case GUEST_EXECVE: return exec_guest(task, args);
     case GUEST_ARCH_PRCTL: return arch_prctl(args[0], args[1]);
     case GUEST_CLONE_THREAD: return clone_thread(args);
@@ -1149,7 +1160,7 @@ static int64_t operation(KernelTask *task, GuestOperation op, const uint64_t arg
     case GUEST_SET_TID_ADDRESS:
         if (args[0] && ((args[0] & 3) || !mapped(args[0], sizeof(uint32_t), GUEST_WRITE))) return -14;
         active->guest.clear_tid = args[0];
-        return active->guest.tid;
+        return 0; // core/ answers with the guest tid
     default:
         return -38;
     }
@@ -1174,15 +1185,20 @@ static void dump_shadow_stats_if_enabled(void) {
 #endif
 }
 
+// The guest process ends with exit status `status`: the table hears it first (windows/children.h).
+static _Noreturn void exit_process(unsigned status) {
+    dump_shadow_stats_if_enabled();
+    kernel_process_exit(&worker.process, (int32_t)((status & 0xff) << 8));
+    ExitProcess(status);
+}
+
 static void exit_guest_thread(unsigned status) {
     WindowsThread *thread = active;
     AcquireSRWLockShared(&worker.memory_lock);
     windows_thread_clear_tid(&thread->guest, &worker.futex);
     ReleaseSRWLockShared(&worker.memory_lock);
-    if (!windows_thread_remove(&thread->guest)) {
-        dump_shadow_stats_if_enabled();
-        ExitProcess(status);
-    }
+    if (!windows_thread_remove(&thread->guest)) exit_process(status);
+    kernel_task_exit(&thread->guest.task);
     active = NULL;
     if (thread == &main_thread) {
         // The initial guest stack is mapped on this thread until the process ends.
@@ -1274,10 +1290,7 @@ static int handle_syscall(GuestContext *regs) {
     if (lock) ReleaseSRWLockExclusive(&worker.fd_lock);
     if (memory_write) ReleaseSRWLockExclusive(&worker.memory_lock);
     else ReleaseSRWLockShared(&worker.memory_lock);
-    if (result.exited == GUEST_EXIT_PROCESS) {
-        dump_shadow_stats_if_enabled();
-        ExitProcess((UINT)result.value);
-    }
+    if (result.exited == GUEST_EXIT_PROCESS) exit_process((unsigned)result.value);
     if (result.exited == GUEST_EXIT_THREAD) exit_guest_thread((UINT)result.value);
     return replaced;
 }
@@ -1545,9 +1558,8 @@ static int start_guest(void) {
     int error = build_program(&worker.program, &worker.image, guest_stack, &entry, &sp);
     if (error == -LINUX_E2BIG) return reject("guest arguments exceed stack capacity");
     if (error) return reject("cannot load the program into the x86-64 guest");
-    worker.process = (KernelProcess){.machine = GUEST_X86_64, .pid = (int32_t)GetCurrentProcessId(),
-                                     .abi = &guest_abi_x86_64, .memory = &worker.image.memory};
-    if (join_instance()) return reject("cannot set up the process's instance");
+    worker.process = (KernelProcess){.machine = GUEST_X86_64, .abi = &guest_abi_x86_64, .memory = &worker.image.memory};
+    if (join_instance(NULL, 0)) return reject("cannot set up the process's instance");
     if ((error = open_process(dispatch_stack + sizeof(dispatch_stack)))) return error;
     if ((error = start_engine())) return error;
 #ifdef ELF_RUNTIME_X86_SHADOW
@@ -1575,6 +1587,9 @@ int windows_run_fork(HANDLE section) {
     task->signal_mask = thread->signal_mask;
     task->altstack = thread->altstack;
     active->guest.clear_tid = thread->clear_tid;
+    // CLONE_CHILD_SETTID, in the child's own memory.
+    if (thread->set_tid && mapped(thread->set_tid, sizeof(uint32_t), GUEST_WRITE))
+        __atomic_store_n((uint32_t *)(uintptr_t)thread->set_tid, (uint32_t)worker.process.pid, __ATOMIC_RELEASE);
     active->fs_base = thread->fs_base;
     if ((error = start_engine())) return error;
     GuestContext regs = thread->regs;

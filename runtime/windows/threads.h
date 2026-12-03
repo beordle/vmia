@@ -23,12 +23,14 @@ typedef struct WindowsGuestThread {
     struct WindowsGuestThread *next; // in the registry
 } WindowsGuestThread;
 
-// The process's first thread, whose tid is the pid: the registry's only one.
+// The process's first thread, whose tid is the pid: the registry's only one. A thread's tid is
+// its task's (KernelTask.tid), which execve changes; `tid` is the one it was registered with.
 void windows_threads_start(WindowsGuestThread *main, KernelProcess *process);
 
-// A thread `parent` creates (core/sys_task.h, kernel_task_clone): registered under a new tid,
-// which it returns. Its clear_tid is the caller's to set.
-uint32_t windows_thread_add(WindowsGuestThread *child, const WindowsGuestThread *parent);
+// A thread `parent` creates (core/sys_task.h, kernel_task_clone): registered under `tid`, the
+// process table's, or with 0 a new tid of the registry's own, which it returns. Its clear_tid is
+// the caller's to set.
+uint32_t windows_thread_add(WindowsGuestThread *child, const WindowsGuestThread *parent, uint32_t tid);
 
 // `thread` leaves the registry, as when it exits or could not be started. Returns the number of
 // threads left; 0 means the process is over.
@@ -38,9 +40,7 @@ unsigned windows_thread_remove(WindowsGuestThread *thread);
 unsigned windows_thread_count(void);
 
 // The tid of a registered thread's task.
-static inline int32_t windows_thread_tid(const KernelTask *task) {
-    return (int32_t)((const WindowsGuestThread *)((const char *)task - offsetof(WindowsGuestThread, task)))->tid;
-}
+static inline int32_t windows_thread_tid(const KernelTask *task) { return task->tid; }
 
 // Calls `visit` for each registered thread, with the registry locked: `visit` neither adds nor
 // removes threads, and takes no lock a thread holds while it adds or removes one.

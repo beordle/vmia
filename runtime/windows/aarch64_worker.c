@@ -554,7 +554,7 @@ static int64_t clone_thread(WinThread *parent, const uint64_t args[6]) {
     if (args[1]) child->arch.saved_sp = args[1];
     child->arch.tls = (args[0] & KERNEL_CLONE_SETTLS) ? args[4] : parent->arch.tls;
     if (args[0] & KERNEL_CLONE_CHILD_CLEARTID) child->guest.clear_tid = args[3];
-    uint32_t tid = windows_thread_add(&child->guest, &parent->guest);
+    uint32_t tid = windows_thread_add(&child->guest, &parent->guest, 0);
     HANDLE native = CreateThread(NULL, 0, win_thread_entry, child, 0, NULL);
     if (!native) {
         windows_thread_remove(&child->guest);

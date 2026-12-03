@@ -13,14 +13,18 @@
 #include "../core/task.h"
 #include "../core/waiter.h"
 
-// Gives `process` the Windows host (process->host) and opens its mailbox, named after
-// process->pid. Signals sent to a thread find it in the registry (windows/threads.h); `block`
-// releases and retakes what the worker holds during a system call, around a wait for signals.
-// 0, or -1 when the mailbox cannot be made.
+// Gives `process` the Windows host (process->host) and opens its mailbox, named after the
+// worker's Windows process id. With the instance's process table (windows/children.h), kill and
+// its kin come here with host identities: Windows process ids, and guest tids for threads.
+// Signals sent to a thread find it in the registry (windows/threads.h); `block` releases and
+// retakes what the worker holds during a system call, around a wait for signals. 0, or -1 when
+// the mailbox cannot be made.
 int windows_signals_init(KernelProcess *process, const KernelBlockHooks *block);
 
-// Posts a process-directed signal, such as the SIGCHLD of a child that ended, from any host thread.
+// Posts a process-directed signal from any host thread: to this process, or to the mailbox of the
+// worker with Windows process id `host`. 0 or a negative Linux errno.
 void windows_signal_post(const LinuxSignalfdSiginfo *info);
+int64_t windows_signal_post_to(int64_t host, const LinuxSignalfdSiginfo *info);
 
 // The exit status of a process a signal ended, which no exit status a guest chooses (0..255) is,
 // and back: the signal, or 0 for an ordinary exit.

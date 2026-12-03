@@ -212,7 +212,7 @@ int32_t kernel_ptable_add_process(KernelProcessTable *table, int32_t pid, int32_
     lock(table);
     KernelPidRecord *parent = parent_id ? live_process(records, parent_id) : NULL;
     if (parent_id && !parent) result = -LINUX_ESRCH;
-    else if (pid < 0 || pid >= KERNEL_PID_MAX) result = -LINUX_EINVAL;
+    else if (pid < 0) result = -LINUX_EINVAL;
     else if (pid && find(records, pid)) result = -LINUX_EEXIST;
     else result = pid ? pid : allocate(records);
     KernelPidRecord *record = result > 0 ? free_slot(records, result) : NULL;
@@ -488,13 +488,13 @@ int kernel_ptable_list(KernelProcessTable *table, int32_t after, int threads, in
     lock(table);
     // Ascending order: each round takes the smallest id above the last one taken.
     for (int32_t last = after; count < max;) {
-        int32_t next = KERNEL_PID_MAX;
+        int32_t next = INT32_MAX;
         for (unsigned index = 0; index < KERNEL_PID_SLOTS; ++index) {
             const KernelPidRecord *record = &table->records->records[index];
             if (record->state == KERNEL_PID_FREE || (!threads && record->kind != KERNEL_PID_PROCESS)) continue;
             if (record->id > last && record->id < next) next = record->id;
         }
-        if (next == KERNEL_PID_MAX) break;
+        if (next == INT32_MAX) break;
         ids[count++] = last = next;
     }
     unlock(table);

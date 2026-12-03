@@ -152,7 +152,8 @@ void kernel_ptable_attach(KernelProcessTable *table, KernelPidTable *records, co
 
 // ---- Processes and threads ----------------------------------------------------------------------
 
-// A new process: `pid` (0 hands out a free one), child of `parent`, whose group, session and
+// A new process: `pid` (0 hands out a free one; one a host chose, such as a supervisor whose ids
+// are host pids, may lie above the range handed out), child of `parent`, whose group, session and
 // terminal it joins, or, with `parent` 0, a process without a parent in the instance that leads a
 // session of its own (an instance's first process). `host` may be 0 until the host process
 // exists (kernel_ptable_set_host). Returns the pid, -EAGAIN when the table is full, -EEXIST, or

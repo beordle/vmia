@@ -1,7 +1,7 @@
 #ifndef ELF_RUNTIME_INSTANCE_JOBS_H
 #define ELF_RUNTIME_INSTANCE_JOBS_H
 
-#include "../core/job_control.h"
+#include "../core/process_table.h"
 #include "tty_mode.h"
 #include <sys/types.h>
 
@@ -19,8 +19,12 @@ typedef struct {
 typedef struct { int error; int32_t value; LinuxTermios mode; } JobReply;
 
 typedef struct InstancePty InstancePty;
+// The supervisor's part of an instance: its processes' groups, sessions and controlling terminals
+// in a process table of its own (core/process_table.h), which only it reads and writes. The
+// worker's guest pids are host pids, and the table's ids are those.
 typedef struct InstanceJobs {
-    GuestJobs jobs;
+    KernelPidTable *records;
+    KernelProcessTable table;
     InstancePty *terminals;
     uint32_t next_terminal;
     int events;

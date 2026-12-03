@@ -6,7 +6,7 @@
 
 #include <stdlib.h>
 
-enum { LINUX_SIGCHLD = 17, P_ALL = 0, P_PID = 1, P_PGID = 2, RUSAGE_WORDS = 18 };
+enum { LINUX_SIGCHLD = 17, LINUX_P_ALL = 0, LINUX_P_PID = 1, LINUX_P_PGID = 2, RUSAGE_WORDS = 18 };
 
 KernelProcessTable *kernel_process_table(const KernelProcess *process) {
     return process && process->instance ? process->instance->processes : NULL;
@@ -174,12 +174,12 @@ int64_t kernel_waitid(KernelTask *task, const uint64_t args[6]) {
     if (!(options & (KERNEL_WEXITED | KERNEL_WUNTRACED | KERNEL_WCONTINUED))) return -LINUX_EINVAL;
     int32_t pid;
     switch (args[0]) {
-    case P_ALL: pid = -1; break;
-    case P_PID:
+    case LINUX_P_ALL: pid = -1; break;
+    case LINUX_P_PID:
         if (id <= 0) return -LINUX_EINVAL;
         pid = id;
         break;
-    case P_PGID:
+    case LINUX_P_PGID:
         if (id < 0) return -LINUX_EINVAL;
         pid = -id; // 0: the caller's group, as wait4's 0
         break;
