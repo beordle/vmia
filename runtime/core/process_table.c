@@ -28,8 +28,6 @@ enum {
 };
 
 _Static_assert((KERNEL_PID_SLOTS & SLOT_MASK) == 0, "KERNEL_PID_SLOTS is a power of two");
-_Static_assert(sizeof(KernelPidRecord) == 320, "the record layout is part of the snapshot format");
-_Static_assert(sizeof(KernelPidProgram) == 8 + KERNEL_PID_EXE + KERNEL_PID_CMDLINE, "so is the program's");
 
 typedef struct {
     KernelPidNotice notices[NOTICES];
@@ -191,6 +189,16 @@ int kernel_ptable_check(const KernelPidTable *records) {
                    records->size == sizeof(*records)
                ? 0
                : -LINUX_EINVAL;
+}
+
+int kernel_ptable_insert(KernelPidTable *records, const KernelPidRecord *record, const KernelPidProgram *program) {
+    if (record->id <= 0 || record->state == KERNEL_PID_FREE) return -LINUX_EINVAL;
+    if (find(records, record->id)) return -LINUX_EEXIST;
+    KernelPidRecord *slot = free_slot(records, record->id);
+    if (!slot) return -LINUX_EAGAIN;
+    *slot = *record;
+    *program_of(records, slot) = *program;
+    return 0;
 }
 
 void kernel_ptable_attach(KernelProcessTable *table, KernelPidTable *records, const KernelProcessTableHost *host,

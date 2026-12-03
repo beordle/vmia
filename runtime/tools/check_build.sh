@@ -26,6 +26,10 @@
 # M  Snapshots cross hosts: the Linux x86-64 worker's go on in the Windows x64 shadow worker under
 #    wine and the other way (tests/migrate/run.sh). Needs an x86-64 Linux host; skipped where wine
 #    is missing.
+# R  Golden snapshots (tests/snapshot-compat): every snapshot that older builds and this one wrote
+#    is restored by this build's Linux x86-64 worker and, under wine, its Windows x64 shadow worker,
+#    and goes on as it did (runtime/refactor/11-snapshot.md, "黄金快照"). Runs after M, with M's
+#    workers. Needs an x86-64 Linux host; without wine, the Linux worker alone.
 #
 # Environment:
 #   ZIG        zig executable (default: zig on PATH). Version 0.15.2 is known to work:
@@ -34,18 +38,18 @@
 #   CC         host C compiler for checks A, E, X and L (default: cc)
 #   MACOS_SDK  path to a macOS SDK; when unset, check B uses the declaration stubs in
 #              tools/macos-sdk-stubs for the few SDK headers zig does not ship
-#   WINE       wine executable for checks S, N and M (default: wine on PATH); WINEPREFIX as for wine
+#   WINE       wine executable for checks S, N, M and R (default: wine on PATH); WINEPREFIX as for wine
 #   MIGRATE_ROOTFS  an Alpine root directory: check M also moves a busybox shell (tests/migrate/run.sh)
 #   JOBS       how many checks run at once (default: the CPU count; 1 runs them one by one). The
-#              build checks run first, then L, S, N and M; each verdict line ends with its time
+#              build checks run first, then L, S, N and M, then R; each verdict line ends with its time
 set -eu
 
 runtime=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-only=ABCDEFGHWXLSNM
+only=ABCDEFGHWXLSNMR
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --only) only=$(printf '%s' "$2" | tr -d ', '); shift 2 ;;
-        -h|--help) sed -n '2,40p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,44p' "$0"; exit 0 ;;
         -*) printf 'unknown option: %s\n' "$1" >&2; exit 2 ;;
         *) break ;;
     esac
@@ -344,9 +348,44 @@ check_M() {
     fi
 }
 
-# The checks run in two stages, each check of a stage in parallel: first those that only build or
+check_R() {
+    if [ "$(uname -s)" != Linux ] || [ "$(uname -m)" != x86_64 ]; then
+        skip R "needs an x86-64 Linux host"
+        return
+    fi
+    # M's workers when M built them (R runs after it), else its own.
+    linux=$out/M/linux/elfrun-linux windows=$out/M/windows/elfrun-shadow-engine-test.exe
+    if [ ! -x "$linux" ]; then
+        linux=$out/R/linux/elfrun-linux
+        if ! sh "$runtime/linux/build.sh" "$out/R/linux" >"$out/R.log" 2>&1; then
+            sed 's/^/    /' "$out/R.log" | tail -n 40
+            fail R "Linux worker build"
+            return
+        fi
+    fi
+    if ! command -v "${WINE:-wine}" >/dev/null 2>&1; then
+        windows=
+    elif [ ! -f "$windows" ]; then
+        windows=$out/R/windows/elfrun-shadow-engine-test.exe
+        need_zig R || return 0
+        if ! sh "$runtime/windows/build_x86_64_shadow.sh" "$out/R/windows" --zig "$zig" --engine-test >>"$out/R.log" 2>&1; then
+            sed 's/^/    /' "$out/R.log" | tail -n 40
+            fail R "Windows worker build"
+            return
+        fi
+    fi
+    if sh "$runtime/../tests/snapshot-compat/run.sh" --linux "$linux" ${windows:+--windows "$windows"} "$out/R" >>"$out/R.log" 2>&1; then
+        [ -n "$windows" ] || printf '  restored by the Linux worker only: wine not found; set WINE\n'
+        pass R
+    else
+        sed 's/^/    /' "$out/R.log" | tail -n 40
+        fail R "golden snapshots"
+    fi
+}
+
+# The checks run in three stages, each check of a stage in parallel: first those that only build or
 # run unit tests, then those that run guest programs (L, S, N, M), so that the guests' timeouts do
-# not compete with the builds for the CPU. JOBS bounds how many run at once (default: the CPU count;
+# not compete with the builds for the CPU, then R, which restores with M's workers. JOBS bounds how many run at once (default: the CPU count;
 # JOBS=1 runs them one after another). Each check writes its report to $out/<check>.report; the
 # reports are printed in the order below as their stage ends, with how long each check took.
 jobs=${JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)}
@@ -396,6 +435,8 @@ run_stage A B G H C D F E W X
 report_stage A B G H C D F E W X
 run_stage L S N M
 report_stage L S N M
+run_stage R
+report_stage R
 if [ -n "$failed" ]; then
     printf 'failed checks:%s [%ss]\n' "$failed" "$(( $(now) - started ))"
     exit 1

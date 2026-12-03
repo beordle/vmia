@@ -12,6 +12,7 @@ core/exec_hooks.c
 core/linux.c
 core/clock.c
 core/snapshot.c
+core/snapshot_process_table.c
 abi/cpu_model.c
 abi/isa_policy.c
 abi/signal_layout.c

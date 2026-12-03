@@ -1430,8 +1430,8 @@ int kernel_files_open(KernelFiles *files, const char *path, uint64_t kflags, Gue
     int error = kernel_path_resolve(files, KERNEL_AT_FDCWD, path, KERNEL_PATH_FOLLOW, &resolved);
     if (error) return error;
     KernelOpened opened;
-    error = resolved.trailing_slash && !(kflags & KOPEN_DIRECTORY) ? -LINUX_ENOTDIR
-                                                                    : open_resolved(&resolved, kflags, 0, &opened);
+    // A trailing slash ("/" itself among them) names a directory, as O_DIRECTORY does.
+    error = open_resolved(&resolved, resolved.trailing_slash ? kflags | KOPEN_DIRECTORY : kflags, 0, &opened);
     kernel_path_release(&resolved);
     if (error) return error;
     *file = opened.existing ? opened.existing : guest_file_create(files->table, opened.resource);
