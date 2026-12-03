@@ -1861,6 +1861,160 @@ static void check_async_io(void) {
     sigprocmask(SIG_SETMASK, &mask, NULL);
 }
 
+// ---- Leases ---------------------------------------------------------------------------------------
+
+static int open_refused_now(const char *path) {
+    int fd = open(path, O_WRONLY | O_NONBLOCK);
+    return fd == -1 && errno == EWOULDBLOCK;
+}
+
+static int open_for_reading(const char *path) {
+    int fd = open(path, O_RDONLY | O_NONBLOCK);
+    return fd >= 0 && close(fd) == 0;
+}
+
+static int open_read_refused_now(const char *path) {
+    int fd = open(path, O_RDONLY | O_NONBLOCK);
+    return fd == -1 && errno == EWOULDBLOCK;
+}
+
+// F_SETLEASE and F_GETLEASE (core/lease.h): which opens a lease allows, and how another process's
+// open breaks it: the holder gets SIGIO, or the F_SETSIG signal with si_code POLL_MSG and the
+// descriptor, and the opener waits until the holder lets go (or fails at once with O_NONBLOCK).
+static void check_leases(void) {
+    const char *shared = getenv("SMOKE_SHARED_DIR");
+    char base[PATH_MAX], path[PATH_MAX + 8];
+    snprintf(base, sizeof(base), "%s/smoke-lease.XXXXXX", shared && *shared ? shared : "/tmp");
+    if (!mkdtemp(base)) {
+        report("lease-directory", 0, "mkdtemp below the shared directory");
+        return;
+    }
+    snprintf(path, sizeof(path), "%s/file", base);
+    close(open(path, O_WRONLY | O_CREAT, 0600));
+    int rt = SIGRTMIN + 4;
+    sigset_t io, mask;
+    sigemptyset(&io);
+    sigaddset(&io, SIGIO);
+    sigaddset(&io, rt);
+    sigprocmask(SIG_BLOCK, &io, &mask);
+    struct timespec patience = {5, 0};
+    siginfo_t info;
+
+    // A read lease: set, read back, removed; it takes the description's owner when it has none,
+    // and removing it clears the owner. A read open does not break it; a write open does.
+    int reader = open(path, O_RDONLY);
+    int set = fcntl(reader, F_SETLEASE, F_RDLCK) == 0 && fcntl(reader, F_GETLEASE) == F_RDLCK &&
+              fcntl(reader, F_GETOWN) == getpid();
+    int readers_welcome = in_child(open_for_reading, path) && fcntl(reader, F_GETLEASE) == F_RDLCK;
+    int writer_refused = in_child(open_refused_now, path);
+    int signal = sigtimedwait(&io, &info, &patience);
+    int pending = fcntl(reader, F_GETLEASE) == F_UNLCK; // what it must become
+    int removed = fcntl(reader, F_SETLEASE, F_UNLCK) == 0 && fcntl(reader, F_GETOWN) == 0;
+    errno = 0;
+    int none = fcntl(reader, F_SETLEASE, F_UNLCK) == -1 && errno == EAGAIN;
+    report("lease-read", set && readers_welcome && removed && none, "F_SETLEASE F_RDLCK, F_GETLEASE, F_UNLCK");
+    report("lease-read-break", writer_refused && signal == SIGIO && info.si_code == SI_KERNEL && pending,
+           "a write open breaks a read lease with SIGIO");
+    drain_signals(&io);
+
+    // A write lease needs the description to be the file's only one; a read lease, a file that
+    // nothing has open for writing.
+    int writer = open(path, O_RDWR);
+    errno = 0;
+    int busy = fcntl(writer, F_SETLEASE, F_WRLCK) == -1 && errno == EAGAIN;
+    errno = 0;
+    int written = fcntl(writer, F_SETLEASE, F_RDLCK) == -1 && errno == EAGAIN;
+    close(reader);
+    int alone = fcntl(writer, F_SETLEASE, F_WRLCK) == 0 && fcntl(writer, F_GETLEASE) == F_WRLCK;
+    report("lease-write", busy && written && alone, "F_SETLEASE F_WRLCK with and without other opens");
+
+    // A read open breaks it too, to a read lease, with the F_SETSIG signal naming the descriptor;
+    // a blocking open waits until the holder removes it.
+    int sig = fcntl(writer, F_SETSIG, rt) == 0;
+    int reader_refused = in_child(open_read_refused_now, path);
+    signal = sigtimedwait(&io, &info, &patience);
+    int downgrading = fcntl(writer, F_GETLEASE) == F_RDLCK;
+    report("lease-write-break",
+           sig && reader_refused && signal == rt && info.si_code == POLL_MSG && info.si_fd == writer && downgrading,
+           "a read open breaks a write lease with the F_SETSIG signal");
+    pid_t pid = fork();
+    if (pid == 0) _exit(open(path, O_RDONLY) >= 0 ? 0 : 1);
+    sleep_ms(300);
+    int blocked = waitpid(pid, NULL, WNOHANG) == 0;
+    int let_go = fcntl(writer, F_SETLEASE, F_UNLCK) == 0;
+    report("lease-wait", blocked && let_go && exit_status(pid) == 0, "an open waits for the holder to let go");
+    close(writer);
+    drain_signals(&io);
+    sigprocmask(SIG_SETMASK, &mask, NULL);
+
+    char text[32] = "";
+    int time_file = open("/proc/sys/fs/lease-break-time", O_RDONLY);
+    ssize_t got = time_file >= 0 ? read(time_file, text, sizeof(text) - 1) : -1;
+    if (time_file >= 0) close(time_file);
+    report("lease-break-time", got > 0 && atoi(text) > 0, "/proc/sys/fs/lease-break-time");
+    unlink(path);
+    rmdir(base);
+}
+
+// ---- Errors Linux reports -----------------------------------------------------------------------
+
+static volatile sig_atomic_t resethand_signal;
+static void on_resethand(int signal, siginfo_t *info, void *context) {
+    (void)info;
+    (void)context;
+    resethand_signal = signal;
+}
+
+// What LTP's sigaction01, msync03, recv01, recvfrom01, send01, sendto01 and listen01 ask.
+static void check_errors(void) {
+    // SA_RESETHAND resets the handler on delivery and keeps the flags.
+    struct sigaction action = {.sa_sigaction = on_resethand, .sa_flags = SA_SIGINFO | SA_RESETHAND}, now;
+    sigemptyset(&action.sa_mask);
+    int handled = sigaction(SIGUSR1, &action, NULL) == 0 && raise(SIGUSR1) == 0 && resethand_signal == SIGUSR1 &&
+                  sigaction(SIGUSR1, NULL, &now) == 0 && now.sa_handler == SIG_DFL &&
+                  (now.sa_flags & SA_SIGINFO) && (now.sa_flags & SA_RESETHAND);
+    report("sigaction-resethand", handled, "SA_RESETHAND kept SA_SIGINFO and reset the handler");
+    signal(SIGUSR1, SIG_DFL);
+
+    // msync(MS_INVALIDATE) on locked memory is EBUSY.
+    long page = sysconf(_SC_PAGESIZE);
+    void *locked = mmap(NULL, (size_t)page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_LOCKED, -1, 0);
+    if (locked == MAP_FAILED) {
+        printf("skip msync-locked: MAP_LOCKED refused (errno %d)\n", errno);
+    } else {
+        errno = 0;
+        int busy = msync(locked, (size_t)page, MS_INVALIDATE) == -1 && errno == EBUSY;
+        report("msync-locked", busy && msync(locked, (size_t)page, MS_SYNC) == 0, "msync(MS_INVALIDATE) EBUSY");
+        munmap(locked, (size_t)page);
+    }
+
+    // A socket call on a file that is not a socket is ENOTSOCK.
+    int null = open("/dev/null", O_RDWR);
+    char byte = 0;
+    int notsock = null >= 0;
+    errno = 0;
+    notsock = notsock && recv(null, &byte, 1, 0) == -1 && errno == ENOTSOCK;
+    errno = 0;
+    notsock = notsock && send(null, &byte, 1, 0) == -1 && errno == ENOTSOCK;
+    errno = 0;
+    notsock = notsock && sendto(null, &byte, 1, 0, NULL, 0) == -1 && errno == ENOTSOCK;
+    errno = 0;
+    notsock = notsock && listen(null, 1) == -1 && errno == ENOTSOCK;
+    close(null);
+    report("socket-notsock", notsock, "recv, send, sendto and listen on /dev/null");
+
+    // Without urgent data, recv(MSG_OOB) is EINVAL at once; an empty error queue is EAGAIN.
+    int pair[2];
+    tcp_pair(pair);
+    errno = 0;
+    int oob = recv(pair[0], &byte, 1, MSG_OOB) == -1 && errno == EINVAL;
+    errno = 0;
+    int queue = recv(pair[0], &byte, 1, MSG_ERRQUEUE) == -1 && errno == EAGAIN;
+    report("recv-oob-errqueue", oob && queue, "recv MSG_OOB EINVAL, MSG_ERRQUEUE EAGAIN");
+    close(pair[0]);
+    close(pair[1]);
+}
+
 // ---- Signals to threads that compute, and execve with threads ---------------------------------
 
 // A few seconds of computing: a signal that is not delivered by then fails the check.
@@ -2573,9 +2727,11 @@ int main(int argc, char **argv) {
     check_proc_processes();
     check_events();
     check_locks();
+    check_leases();
     check_shared_mappings();
     check_signals();
     check_async_io();
+    check_errors();
     check_futexes();
     check_terminal();
     check_kicks();
