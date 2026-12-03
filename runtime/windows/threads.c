@@ -22,6 +22,7 @@ static WindowsGuestThread *of(const KernelTask *task) {
 
 static void link_thread(WindowsGuestThread *thread) {
     thread->interrupt = CreateEventW(NULL, FALSE, FALSE, NULL);
+    thread->io = CreateEventW(NULL, TRUE, FALSE, NULL);
     thread->next = registry.threads;
     registry.threads = thread;
     ++registry.count;
@@ -53,6 +54,8 @@ unsigned windows_thread_remove(WindowsGuestThread *thread) {
         --registry.count;
         if (thread->interrupt) CloseHandle(thread->interrupt);
         thread->interrupt = NULL;
+        if (thread->io) CloseHandle(thread->io);
+        thread->io = NULL;
     }
     unsigned left = registry.count;
     ReleaseSRWLockExclusive(&registry.lock);
@@ -85,6 +88,10 @@ void windows_thread_clear_tid(WindowsGuestThread *thread, KernelFutexTable *fute
 void windows_thread_interrupt(KernelTask *task) {
     kernel_task_interrupt(task);
     if (of(task)->interrupt) SetEvent(of(task)->interrupt);
+}
+
+void *windows_thread_io_event(void) {
+    return kernel_current ? of(kernel_current)->io : NULL;
 }
 
 int windows_wait_interruptible(void *const *objects, unsigned count, unsigned long timeout_ms) {

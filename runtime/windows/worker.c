@@ -3,7 +3,9 @@
 #include "rootfs.h"
 #include "fd_events.h"
 #include "host_dir.h"
+#include "host_pipe.h"
 #include "signals.h"
+#include "stream.h"
 #include "threads.h"
 #include "win_hal.h"
 #include "../abi/guest_abi.h"
@@ -101,16 +103,6 @@ typedef struct WindowsThread {
     HANDLE ready;
     int running;
 } WindowsThread;
-
-typedef struct {
-    volatile LONG flags;
-    int inherited;
-} NativeStream;
-
-static int stream_flags(GuestFdResource resource) {
-    NativeStream *stream = resource.metadata;
-    return InterlockedCompareExchange(&stream->flags, 0, 0);
-}
 
 static _Thread_local WindowsThread *active;
 static WindowsThread main_thread;
@@ -330,35 +322,10 @@ static int load_image(HANDLE file, WindowsImage *output, ElfImage *elf, GuestAdd
     return result;
 }
 
-static void close_native_stream(GuestFdResource resource) {
-    CloseHandle((HANDLE)resource.handle);
-    free(resource.metadata);
-}
-
-static int stream_resource(HANDLE handle, unsigned flags, int inherited, GuestFdResource *resource) {
-    NativeStream *stream = malloc(sizeof(*stream));
-    if (!stream) { CloseHandle(handle); return -12; }
-    *stream = (NativeStream){(LONG)flags, inherited};
-    *resource = (GuestFdResource){.handle = (uintptr_t)handle, .metadata = stream,
-                                 .kind = GUEST_FILE_STREAM, .close = close_native_stream};
-    return 0;
-}
-
 static int initialize_streams(void) {
-    const DWORD names[] = {STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE};
     guest_fd_table_init(&worker.files);
     windows_events_init(&worker.files, &worker.fd_lock, &worker.memory_lock);
-    for (int fd = 0; fd < 3; ++fd) {
-        HANDLE handle = GetStdHandle(names[fd]);
-        if (!handle || handle == INVALID_HANDLE_VALUE) continue;
-        HANDLE copy;
-        HANDLE process = GetCurrentProcess();
-        if (!DuplicateHandle(process, handle, process, &copy, 0, FALSE, DUPLICATE_SAME_ACCESS)) return -1;
-        GuestFdResource resource;
-        if (stream_resource(copy, fd != 0, 1, &resource)) return -1;
-        if (guest_fd_install(&worker.files, fd, resource, 0) < 0) return -1;
-    }
-    return 0;
+    return windows_streams_install_standard(&worker.files);
 }
 
 static int mapped(uint64_t address, size_t size, unsigned permissions);
@@ -377,50 +344,6 @@ static const GuestSockets sockets = {
     .memory = &worker.image.memory, .files = &worker.files, .unlock = unlock_for_io, .lock = lock_after_io,
 };
 
-static int64_t native_stream_io(GuestFdResource resource, void *buffer, size_t size, int writing) {
-    int flags = stream_flags(resource);
-    if (writing != (flags & 1)) return -9;
-    HANDLE handle = (HANDLE)resource.handle;
-    int nonblocking = flags & GUEST_EVENT_NONBLOCK;
-    if (nonblocking && !writing && GetFileType(handle) == FILE_TYPE_PIPE) {
-        DWORD available;
-        if (PeekNamedPipe(handle, NULL, 0, NULL, &available, NULL)) {
-            if (!available) return -11;
-            if (size > available) size = available;
-        }
-    }
-    DWORD count;
-    BOOL ok = writing ? WriteFile(handle, buffer, (DWORD)size, &count, NULL)
-                      : ReadFile(handle, buffer, (DWORD)size, &count, NULL);
-    if (ok) return count;
-    DWORD error = GetLastError();
-    if (error == ERROR_NO_DATA && nonblocking) return -11;
-    if (error == ERROR_BROKEN_PIPE || error == ERROR_NO_DATA) return writing ? -32 : 0;
-    if (error == ERROR_HANDLE_EOF && !writing) return 0;
-    if (error == ERROR_INVALID_HANDLE || error == ERROR_ACCESS_DENIED) return -9;
-    if (error == ERROR_OPERATION_ABORTED) return -4;
-    return -5;
-}
-
-static int64_t staged_stream_io(const void *context, GuestFdResource resource, void *buffer, size_t size, int writing) {
-    (void)context;
-    unlock_for_io();
-    int64_t count = native_stream_io(resource, buffer, size, writing);
-    lock_after_io();
-    return count;
-}
-
-static int64_t stream_io(GuestFdResource resource, GuestAddress address, size_t size, int writing) {
-    if (guest_socket_resource(resource)) return guest_socket_rw(&sockets, resource, address, size, writing);
-    if (windows_rootfs_is_file(resource))
-        return writing ? -9 : windows_rootfs_read(resource, (void *)(uintptr_t)address.value, size);
-    if (windows_events_is_virtual(resource))
-        return windows_events_io(resource, address, size, writing, &worker.image.memory);
-    int64_t count = guest_stream_rw(&worker.image.memory, resource, address, size, writing, staged_stream_io, NULL);
-    if (writing && count > 0) windows_events_notify();
-    return count;
-}
-
 static void unlock_for_io_ctx(void *ctx) {
     (void)ctx;
     unlock_for_io();
@@ -437,12 +360,23 @@ static const KernelBlockHooks io_block_hooks = {
     .ctx = NULL,
 };
 
+static int64_t stream_io(GuestFdResource resource, GuestAddress address, size_t size, int writing) {
+    if (guest_socket_resource(resource)) return guest_socket_rw(&sockets, resource, address, size, writing);
+    if (windows_rootfs_is_file(resource))
+        return writing ? -9 : windows_rootfs_read(resource, (void *)(uintptr_t)address.value, size);
+    if (windows_events_is_virtual(resource))
+        return windows_events_io(resource, address, size, writing, &worker.image.memory);
+    int64_t count = windows_stream_rw(&worker.image.memory, resource, address, size, writing, &io_block_hooks);
+    if (writing && count > 0) windows_events_notify();
+    return count;
+}
+
 static int64_t stream_vectors(GuestFdResource resource, const GuestIOVec *vectors, size_t count) {
     if (guest_socket_resource(resource)) return guest_socket_writev(&sockets, resource, vectors, count);
     if (windows_rootfs_is_file(resource)) return -LINUX_EBADF;
     if (windows_events_is_virtual(resource))
         return windows_kernel_fd_iov(&worker.image.memory, resource, vectors, count, 1, &io_block_hooks);
-    int64_t result = guest_stream_writev(&worker.image.memory, resource, vectors, count, staged_stream_io, NULL);
+    int64_t result = windows_stream_writev(&worker.image.memory, resource, vectors, count, &io_block_hooks);
     if (result > 0) windows_events_notify();
     return result;
 }
@@ -463,7 +397,7 @@ static int64_t stream_read_vectors(GuestFdResource resource, const GuestIOVec *v
     }
     if (windows_events_is_virtual(resource))
         return windows_kernel_fd_iov(&worker.image.memory, resource, vectors, count, 0, &io_block_hooks);
-    return guest_stream_readv(&worker.image.memory, resource, vectors, count, staged_stream_io, NULL);
+    return windows_stream_readv(&worker.image.memory, resource, vectors, count, &io_block_hooks);
 }
 
 #ifdef ELF_RUNTIME_X86_SHADOW
@@ -989,25 +923,10 @@ static int64_t guest_random(const uint64_t args[6]) {
     return size;
 }
 
-static int64_t stream_set_flags(GuestFdResource fd, uint64_t flags) {
-    NativeStream *stream = fd.metadata;
-    LONG before = stream_flags(fd);
-    LONG after = (before & 1) | (flags & GUEST_EVENT_NONBLOCK);
-    HANDLE handle = (HANDLE)fd.handle;
-    if (before != after && (after & 1) && GetFileType(handle) == FILE_TYPE_PIPE) {
-        DWORD mode = after & GUEST_EVENT_NONBLOCK ? PIPE_NOWAIT : PIPE_WAIT;
-        // Standard output may be an imported handle without permission to
-        // change its host wait mode. Keep the inherited transport usable.
-        if (!SetNamedPipeHandleState(handle, &mode, NULL, NULL) && !stream->inherited) return -22;
-    }
-    InterlockedExchange(&stream->flags, after);
-    return 0;
-}
-
 static int64_t guest_pipe(const uint64_t args[6]) {
     int fds[2];
     if (!mapped(args[0], sizeof(fds), GUEST_WRITE)) return -LINUX_EFAULT;
-    int err = kernel_pipe_create(&worker.files, args[1], fds);
+    int err = windows_pipe_create(&worker.files, args[1], fds);
     if (err) return err;
     memcpy((void *)(uintptr_t)args[0], fds, sizeof(fds));
     return 0;
@@ -1049,20 +968,9 @@ static int64_t poll_now(uint64_t address, uint64_t count) {
             if (entries != stack_entries) free(entries);
             return -LINUX_ENOSYS;
         }
-        else {
-            HANDLE native = (HANDLE)fd->handle;
-            DWORD type = GetFileType(native);
-            if (type == FILE_TYPE_PIPE) {
-                DWORD available;
-                if (PeekNamedPipe(native, NULL, 0, NULL, &available, NULL))
-                    entry->revents = available ? entry->events & 1 : 0;
-                else {
-                    DWORD error = GetLastError();
-                    entry->revents = error == ERROR_ACCESS_DENIED ? entry->events & 4 :
-                                     error == ERROR_BROKEN_PIPE ? 16 : 8;
-                }
-            } else entry->revents = entry->events & 5;
-        }
+        else
+            entry->revents = (uint16_t)(windows_stream_poll(*fd) &
+                                        (entry->events | GUEST_EVENT_ERR | GUEST_EVENT_HUP));
         ready += entry->revents != 0;
     }
     memcpy((void *)(uintptr_t)address, entries, size);
@@ -1299,9 +1207,7 @@ static int64_t operation(KernelTask *task, GuestOperation op, const uint64_t arg
         if (windows_events_is_virtual(*fd)) return windows_events_fcntl(*fd, args[1], args[2]);
         if (windows_rootfs_is_file(*fd))
             return args[1] == 3 ? (windows_rootfs_file(*fd).directory ? KOPEN_DIRECTORY : 0) : -LINUX_EINVAL;
-        if (args[1] == 3) return stream_flags(*fd);
-        if (args[1] == 4) return stream_set_flags(*fd, args[2]);
-        return -22;
+        return windows_stream_fcntl(*fd, (unsigned)args[1], args[2]);
     }
     case GUEST_IOCTL: {
         const GuestFdResource *fd = guest_fd_get(&worker.files, (int)(uint32_t)args[0]);
@@ -1313,7 +1219,7 @@ static int64_t operation(KernelTask *task, GuestOperation op, const uint64_t arg
         if (!mapped(args[2], sizeof(setting), GUEST_READ)) return -LINUX_EFAULT;
         memcpy(&setting, (const void *)(uintptr_t)args[2], sizeof(setting));
         if (guest_socket_resource(*fd)) return guest_socket_fcntl(*fd, 4, setting ? GUEST_EVENT_NONBLOCK : 0);
-        return stream_set_flags(*fd, setting ? GUEST_EVENT_NONBLOCK : 0);
+        return windows_stream_set_flags(*fd, setting ? GUEST_EVENT_NONBLOCK : 0);
     }
     case GUEST_PIPE: return guest_pipe(args);
     case GUEST_TIMERFD_CREATE: return kernel_timerfd_create(&worker.files, (int)(uint32_t)args[0], (unsigned)args[1]);

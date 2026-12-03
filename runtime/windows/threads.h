@@ -18,6 +18,8 @@ typedef struct WindowsGuestThread {
     // Set when a signal is posted that the thread may take, which ends its interruptible host
     // waits (windows_wait_interruptible). The registry makes and closes it.
     void *interrupt;
+    // The manual-reset event its overlapped host I/O completes on (windows_thread_io_event).
+    void *io;
     struct WindowsGuestThread *next; // in the registry
 } WindowsGuestThread;
 
@@ -53,6 +55,10 @@ void windows_thread_interrupt(KernelTask *task);
 // `timeout_ms` (INFINITE: none) passes, or -LINUX_EINTR. Without a calling guest thread, it
 // cannot be interrupted.
 int windows_wait_interruptible(void *const *objects, unsigned count, unsigned long timeout_ms);
+
+// The calling guest thread's event for overlapped host I/O, owned by the registry; NULL without
+// a calling guest thread.
+void *windows_thread_io_event(void);
 
 // A thread's exit, before windows_thread_remove: its clear_tid word becomes 0 and one waiter on
 // it wakes. The caller keeps guest memory mapped meanwhile.

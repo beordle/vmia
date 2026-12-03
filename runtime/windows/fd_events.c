@@ -1,5 +1,6 @@
 #include "fd_events.h"
 #include "rootfs.h"
+#include "stream.h"
 #include "win_hal.h"
 #include "../core/epoll.h"
 #include "../core/pipe.h"
@@ -36,32 +37,14 @@ static uint32_t win_poll_socket_now(GuestFdResource resource, uint32_t requested
 }
 
 static int win_poll_other(GuestFdResource resource, uint32_t requested, uint32_t *out_mask) {
-    if (windows_rootfs_is_file(resource)) {
-        *out_mask = GUEST_EVENT_IN | GUEST_EVENT_OUT;
-        return 1;
-    }
-    HANDLE h = (HANDLE)resource.handle;
-    DWORD type = GetFileType(h);
-    if (type == FILE_TYPE_PIPE) {
-        DWORD avail = 0;
-        if (PeekNamedPipe(h, NULL, 0, NULL, &avail, NULL))
-            *out_mask = avail ? GUEST_EVENT_IN : 0;
-        else {
-            DWORD err = GetLastError();
-            if (err == ERROR_ACCESS_DENIED) *out_mask = GUEST_EVENT_OUT;
-            else if (err == ERROR_BROKEN_PIPE) *out_mask = GUEST_EVENT_HUP;
-            else *out_mask = GUEST_EVENT_ERR;
-        }
-        (void)requested;
-        return 1;
-    }
-    *out_mask = GUEST_EVENT_IN | GUEST_EVENT_OUT;
+    (void)requested;
+    *out_mask = windows_stream_is(resource) ? windows_stream_poll(resource) : GUEST_EVENT_IN | GUEST_EVENT_OUT;
     return 1;
 }
 
 static int win_can_epoll(GuestFdResource resource) {
     if (guest_socket_resource(resource)) return 1;
-    return !windows_rootfs_is_file(resource) && GetFileType((HANDLE)resource.handle) == FILE_TYPE_PIPE;
+    return windows_stream_is(resource) && GetFileType((HANDLE)resource.handle) == FILE_TYPE_PIPE;
 }
 
 static void on_file_destroy_cb(const GuestFileDescription *file) {

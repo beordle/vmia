@@ -121,6 +121,8 @@ windows/host_dir.c
 windows/memory.c
 windows/rootfs.c
 windows/fd_events.c
+windows/stream.c
+windows/host_pipe.c
 
 # x86-64 worker. The static-profile build (windows/build.py) uses this
 # section without arch-x86_64 and without ELF_RUNTIME_X86_SHADOW.

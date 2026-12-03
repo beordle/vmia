@@ -15,9 +15,11 @@
 #include "../core/vdso.h"
 #include "../engine/shadow/aarch64.h"
 #include "fd_events.h"
+#include "host_pipe.h"
 #include "memory.h"
 #include "rootfs.h"
 #include "signals.h"
+#include "stream.h"
 #include "threads.h"
 #include "win_hal.h"
 
@@ -336,44 +338,6 @@ void aarch64_shadow_handle_trap(AArch64ThreadState *state, uint64_t guest_pc, ui
     fatal_stop(guest_pc, guest_pc, 132, "unsupported instruction");
 }
 
-static int64_t win_rw(GuestFdResource resource, GuestAddress start, size_t size, int writing) {
-    if (windows_events_is_virtual(resource))
-        return windows_events_io(resource, start, size, writing, &win_engine.memory);
-    if (windows_rootfs_is_file(resource))
-        return writing ? -9 : windows_rootfs_read(resource, guest_memory_data(&win_engine.memory, start.value), size);
-    HANDLE h = (HANDLE)(uintptr_t)resource.handle;
-    DWORD done = 0;
-    DWORD chunk = size > 0x7fffffff ? 0x7fffffff : (DWORD)size;
-    void *buf = guest_memory_data(&win_engine.memory, start.value);
-    BOOL ok = writing ? WriteFile(h, buf, chunk, &done, NULL) : ReadFile(h, buf, chunk, &done, NULL);
-    if (!ok) return GetLastError() == ERROR_BROKEN_PIPE ? 0 : -5;
-    return (int64_t)done;
-}
-
-static int64_t win_writev(GuestFdResource resource, const GuestIOVec *vectors, size_t count) {
-    int64_t total = 0;
-    for (size_t i = 0; i < count; ++i) {
-        if (!vectors[i].length) continue;
-        int64_t n = win_rw(resource, vectors[i].base, (size_t)vectors[i].length, 1);
-        if (n < 0) return total ? total : n;
-        total += n;
-        if ((uint64_t)n < vectors[i].length) break;
-    }
-    return total;
-}
-
-static int64_t win_readv(GuestFdResource resource, const GuestIOVec *vectors, size_t count) {
-    int64_t total = 0;
-    for (size_t i = 0; i < count; ++i) {
-        if (!vectors[i].length) continue;
-        int64_t n = win_rw(resource, vectors[i].base, (size_t)vectors[i].length, 0);
-        if (n < 0) return total ? total : n;
-        total += n;
-        if ((uint64_t)n < vectors[i].length) break;
-    }
-    return total;
-}
-
 static void win_arm64_futex_unlock(void *ctx) {
     (void)ctx;
     ReleaseSRWLockExclusive(&win_engine.lock);
@@ -389,6 +353,42 @@ static const KernelBlockHooks win_arm64_hooks = {
     .lock_after_sleep    = win_arm64_futex_lock,
     .ctx                 = NULL,
 };
+
+static int64_t win_rw(GuestFdResource resource, GuestAddress start, size_t size, int writing) {
+    if (windows_events_is_virtual(resource))
+        return windows_events_io(resource, start, size, writing, &win_engine.memory);
+    if (windows_rootfs_is_file(resource))
+        return writing ? -9 : windows_rootfs_read(resource, guest_memory_data(&win_engine.memory, start.value), size);
+    return windows_stream_rw(&win_engine.memory, resource, start, size, writing, &win_arm64_hooks);
+}
+
+static int64_t win_writev(GuestFdResource resource, const GuestIOVec *vectors, size_t count) {
+    if (windows_stream_is(resource))
+        return windows_stream_writev(&win_engine.memory, resource, vectors, count, &win_arm64_hooks);
+    int64_t total = 0;
+    for (size_t i = 0; i < count; ++i) {
+        if (!vectors[i].length) continue;
+        int64_t n = win_rw(resource, vectors[i].base, (size_t)vectors[i].length, 1);
+        if (n < 0) return total ? total : n;
+        total += n;
+        if ((uint64_t)n < vectors[i].length) break;
+    }
+    return total;
+}
+
+static int64_t win_readv(GuestFdResource resource, const GuestIOVec *vectors, size_t count) {
+    if (windows_stream_is(resource))
+        return windows_stream_readv(&win_engine.memory, resource, vectors, count, &win_arm64_hooks);
+    int64_t total = 0;
+    for (size_t i = 0; i < count; ++i) {
+        if (!vectors[i].length) continue;
+        int64_t n = win_rw(resource, vectors[i].base, (size_t)vectors[i].length, 0);
+        if (n < 0) return total ? total : n;
+        total += n;
+        if ((uint64_t)n < vectors[i].length) break;
+    }
+    return total;
+}
 
 static int64_t clone_thread(WinThread *parent, const uint64_t args[6]);
 
@@ -420,7 +420,7 @@ static int64_t win_operation(KernelTask *task, GuestOperation op, const uint64_t
         int fds[2];
         if (guest_memory_prefix(&win_engine.memory, (GuestAddress){args[0]}, sizeof(fds), GUEST_WRITE) != sizeof(fds))
             return -LINUX_EFAULT;
-        int err = kernel_pipe_create(&win_engine.files, args[1], fds);
+        int err = windows_pipe_create(&win_engine.files, args[1], fds);
         if (err) return err;
         memcpy(guest_memory_data(&win_engine.memory, args[0]), fds, sizeof(fds));
         return 0;
@@ -447,8 +447,8 @@ static int64_t win_operation(KernelTask *task, GuestOperation op, const uint64_t
         return windows_timerfd_gettime_guest(&win_engine.files, &win_engine.memory, args);
     case GUEST_FCNTL: {
         const GuestFdResource *fd = guest_fd_get(&win_engine.files, (int)(uint32_t)args[0]);
-        return (fd && windows_events_is_virtual(*fd))
-                   ? windows_kernel_fd_fcntl(*fd, (unsigned)args[1], args[2]) : -LINUX_EINVAL;
+        if (fd && windows_events_is_virtual(*fd)) return windows_kernel_fd_fcntl(*fd, (unsigned)args[1], args[2]);
+        return fd && windows_stream_is(*fd) ? windows_stream_fcntl(*fd, (unsigned)args[1], args[2]) : -LINUX_EINVAL;
     }
     case GUEST_IOCTL: {
         const GuestFdResource *fd = guest_fd_get(&win_engine.files, (int)(uint32_t)args[0]);
@@ -609,8 +609,6 @@ static LONG CALLBACK win_veh_handler(PEXCEPTION_POINTERS info) {
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
-static void close_std_noop(GuestFdResource r) { (void)r; }
-
 static unsigned char *read_file_all(const char *path, size_t *out_size) {
     HANDLE h = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     if (h == INVALID_HANDLE_VALUE) return NULL;
@@ -648,11 +646,9 @@ int main(int argc, char **argv) {
     kernel_futex_init(&win_engine.futex);
     guest_fd_table_init(&win_engine.files);
     windows_events_init_hooks(&win_engine.files, win_arm64_hooks);
-    static const DWORD std_ids[3] = {STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE};
-    for (int fd = 0; fd < 3; ++fd) {
-        HANDLE h = GetStdHandle(std_ids[fd]);
-        if (h && h != INVALID_HANDLE_VALUE)
-            guest_fd_install(&win_engine.files, fd, (GuestFdResource){.handle = (uintptr_t)h, .close = close_std_noop}, 0);
+    if (windows_streams_install_standard(&win_engine.files)) {
+        fprintf(stderr, "cannot duplicate worker standard streams\n");
+        return 125;
     }
 
     size_t page = FN_PAGE_SIZE;
