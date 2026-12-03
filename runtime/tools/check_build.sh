@@ -23,6 +23,9 @@
 # N  Windows x64 shadow worker sends guest sockets through a SOCKS5 server under wine
 #    (tests/net/run.sh; L runs the same cases with the Linux worker). Skipped where wine or
 #    python3 is missing.
+# M  Snapshots cross hosts: the Linux x86-64 worker's go on in the Windows x64 shadow worker under
+#    wine and the other way (tests/migrate/run.sh). Needs an x86-64 Linux host; skipped where wine
+#    is missing.
 #
 # Environment:
 #   ZIG        zig executable (default: zig on PATH). Version 0.15.2 is known to work:
@@ -31,17 +34,18 @@
 #   CC         host C compiler for checks A, E, X and L (default: cc)
 #   MACOS_SDK  path to a macOS SDK; when unset, check B uses the declaration stubs in
 #              tools/macos-sdk-stubs for the few SDK headers zig does not ship
-#   WINE       wine executable for checks S and N (default: wine on PATH); WINEPREFIX as for wine
+#   WINE       wine executable for checks S, N and M (default: wine on PATH); WINEPREFIX as for wine
+#   MIGRATE_ROOTFS  an Alpine root directory: check M also moves a busybox shell (tests/migrate/run.sh)
 #   JOBS       how many checks run at once (default: the CPU count; 1 runs them one by one). The
-#              build checks run first, then L, S and N; each verdict line ends with its time
+#              build checks run first, then L, S, N and M; each verdict line ends with its time
 set -eu
 
 runtime=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-only=ABCDEFGHWXLSN
+only=ABCDEFGHWXLSNM
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --only) only=$(printf '%s' "$2" | tr -d ', '); shift 2 ;;
-        -h|--help) sed -n '2,36p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,40p' "$0"; exit 0 ;;
         -*) printf 'unknown option: %s\n' "$1" >&2; exit 2 ;;
         *) break ;;
     esac
@@ -324,9 +328,25 @@ check_N() {
     fi
 }
 
+check_M() {
+    if [ "$(uname -s)" != Linux ] || [ "$(uname -m)" != x86_64 ]; then
+        skip M "needs an x86-64 Linux host"
+    elif ! command -v "${WINE:-wine}" >/dev/null 2>&1; then
+        skip M "wine not found; set WINE"
+    elif need_zig M; then
+        if ZIG="$zig" sh "$runtime/../tests/migrate/run.sh" "$out/M" >"$out/M.log" 2>&1; then
+            grep 'skipped' "$out/M.log" | sed 's/^/  /' || true
+            pass M
+        else
+            sed 's/^/    /' "$out/M.log" | tail -n 40
+            fail M "snapshots across hosts"
+        fi
+    fi
+}
+
 # The checks run in two stages, each check of a stage in parallel: first those that only build or
-# run unit tests, then those that run guest programs (L, S, N), so that the guests' timeouts do not
-# compete with the builds for the CPU. JOBS bounds how many run at once (default: the CPU count;
+# run unit tests, then those that run guest programs (L, S, N, M), so that the guests' timeouts do
+# not compete with the builds for the CPU. JOBS bounds how many run at once (default: the CPU count;
 # JOBS=1 runs them one after another). Each check writes its report to $out/<check>.report; the
 # reports are printed in the order below as their stage ends, with how long each check took.
 jobs=${JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)}
@@ -374,8 +394,8 @@ report_stage() {
 started=$(now)
 run_stage A B G H C D F E W X
 report_stage A B G H C D F E W X
-run_stage L S N
-report_stage L S N
+run_stage L S N M
+report_stage L S N M
 if [ -n "$failed" ]; then
     printf 'failed checks:%s [%ss]\n' "$failed" "$(( $(now) - started ))"
     exit 1

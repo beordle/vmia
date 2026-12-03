@@ -15,6 +15,8 @@ typedef struct {
 static LegacyLocks legacy_locks;
 static KernelEpollRegistry win_epoll;
 
+struct KernelEpollRegistry *windows_events_registry(void) { return &win_epoll; }
+
 static void legacy_unlock(void *ctx) {
     LegacyLocks *l = ctx;
     if (l->fd_lock) ReleaseSRWLockExclusive(l->fd_lock);

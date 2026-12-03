@@ -22,6 +22,7 @@
 // files are core's, for the process.
 
 #include "../core/fd_table.h"
+#include "../core/snapshot.h"
 #include "../core/waiter.h"
 
 #include <stdint.h>
@@ -30,6 +31,9 @@ enum {
     // Properties of a handle, given when it becomes a file.
     WINDOWS_FILE_IMPORTED = 1,   // handed to the worker (standard handles): its pipe wait mode may be fixed
     WINDOWS_FILE_OVERLAPPED = 2, // opened with FILE_FLAG_OVERLAPPED
+    // A duplicate of the worker's standard input (and WINDOWS_FILE_STDIN << 1, << 2: output,
+    // error), which a snapshot records as that stream (KERNEL_SNAPSHOT_FILE_HOST_STREAM).
+    WINDOWS_FILE_STDIN = 4,
 };
 
 extern const KernelFileOps windows_file_ops;
@@ -48,6 +52,16 @@ void *windows_file_handle(const GuestFdResource *resource);
 // Duplicates the worker's standard handles into guest fds 0, 1 and 2.
 int windows_files_install_standard(GuestFdTable *files, const KernelBlockHooks *block);
 
+// The host pipe (windows/host_pipe.h) a file is an end of: a key both ends share, unique among
+// the pipes of the instance's processes, which a snapshot records to pair them.
+void windows_file_set_pipe(const GuestFdResource *resource, uint64_t pipe);
+
+// ---- Snapshots (core/snapshot.h) ------------------------------------------------------------------
+//
+// A file a mount opened is recorded by its path; the worker's standard streams and the guest's
+// host pipes record themselves as the host kinds every host knows. This table restores them.
+extern const KernelSnapshotFileKind windows_file_snapshot_kinds[2];
+
 // ---- Across processes ---------------------------------------------------------------------------
 
 // A Windows file as another process receives it (fork, windows/fork.h).
@@ -57,6 +71,7 @@ typedef struct {
     uint32_t properties; // WINDOWS_FILE_*
     uint32_t reserved;
     uint64_t description; // the open file description, to locks (windows/file_locks.h); 0: one of its own
+    uint64_t pipe;        // windows_file_set_pipe's key, or 0
 } WindowsFileRecord;
 
 // Fills `record` for a Windows file: returns 1 with an inheritable duplicate of its handle, which

@@ -3,10 +3,14 @@
 
 // What a Windows worker mounts on core's mount table (core/fs.h), whatever its guest
 // architecture: the read-only rootfs pack at "/" (core/fs/imagefs.h), or with rootfs_writable an
-// overlay of a tmpfs on the pack (core/fs/overlayfs.h), or an empty tmpfs without a pack, with
-// the default /etc files below it; the kernel's file systems (core/vfs.h); the host
-// directory the launcher opened (windows/dir_fs.h); and each file the worker was handed, at its
-// guest path (core/fs/filemount.h).
+// overlay of a tmpfs on the pack (core/fs/overlayfs.h), or with rootfs_upper an overlay of that
+// host directory on the pack, which keeps the changes and can be snapshotted as the Linux worker's
+// ELFRUN_ROOT_UPPER overlay can, or an empty tmpfs without a pack, with
+// the default /etc files below it; the kernel's file systems (core/vfs.h), with a tmpfs at /tmp;
+// the host directory the launcher opened (windows/dir_fs.h), which is the root itself when its
+// guest path is "/" (then /tmp is the directory's, as on Linux, and the process can be
+// snapshotted: refactor/11-snapshot.md); and each file the worker was handed, at its guest path
+// (core/fs/filemount.h).
 //
 // Every source is a handle the worker owns, never a host path: a sandboxed worker cannot open
 // paths. A fork child inherits the handles and mounts the same (WindowsMountsRecord); a tmpfs is
@@ -37,6 +41,7 @@ typedef struct {
     // The sources: handles that belong to the mounts, NULL when absent.
     void *rootfs;
     int rootfs_writable;
+    void *rootfs_upper; // the overlay's upper layer in place of a tmpfs, or NULL
     WindowsBoundFile bound[WINDOWS_MOUNTS_BOUND];
     size_t bound_count;
     void *host_root;
@@ -48,6 +53,7 @@ typedef struct {
     KernelImageFs image;
     KernelTmpFs empty_root; // the root without a pack; the overlay's upper layer with rootfs_writable
     KernelOverlayFs overlay;
+    WindowsDirFs upper; // rootfs_upper's
     WindowsDirFs host;
     KernelVfs vfs;
 } WindowsMounts;
@@ -69,7 +75,7 @@ const char *windows_mounts_mount(WindowsMounts *mounts, KernelFiles *files, Gues
 // ---- Across processes ---------------------------------------------------------------------------
 
 typedef struct {
-    uint64_t rootfs, host_root; // inherited handles, or 0
+    uint64_t rootfs, host_root, rootfs_upper; // inherited handles, or 0
     uint64_t bound_count;
     struct { uint64_t handle; char path[WINDOWS_MOUNTS_PATH]; } bound[WINDOWS_MOUNTS_BOUND];
     char host_path[WINDOWS_MOUNTS_PATH];

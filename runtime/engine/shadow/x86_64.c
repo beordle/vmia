@@ -3,6 +3,7 @@
 // translation is in x86_64_image.c.
 
 #include "x86_64_internal.h"
+#include "../../abi/guest_abi.h"
 #include "../../core/clock.h"
 #include "../../core/exec_hooks.h"
 #include "../../core/host_sync.h"
@@ -487,6 +488,18 @@ void x86_shadow_thread_init(X86ThreadState *state, void *dispatch_sp, uint64_t r
     memcpy(x86_xsave_area(state) + 24, &mxcsr, sizeof(mxcsr));
     state->saved_rip = rip;
     state->saved_rsp = rsp;
+}
+
+int x86_shadow_thread_restore(X86ThreadState *state, void *dispatch_sp, const unsigned char *record, size_t size,
+                              uint64_t fs_base) {
+    x86_shadow_thread_init(state, dispatch_sp, 0, 0);
+    GuestContext regs;
+    x86_shadow_save_context(&regs, state); // the state's own vector area, to decode into
+    int error = guest_abi_x86_64.context_decode(&regs, record, size);
+    if (error) return error;
+    x86_shadow_load_context(state, &regs);
+    state->fs_base = fs_base;
+    return 0;
 }
 
 void x86_shadow_thread_clone(X86ThreadState *child, const X86ThreadState *parent, void *dispatch_sp, uint64_t rsp) {
