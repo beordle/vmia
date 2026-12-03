@@ -1,6 +1,9 @@
-// A Linux x86-64 guest process on a Linux x86-64 host, run by the native engine (native.h).
+// A Linux x86-64 guest process on a Linux x86-64 host, run by one of the engines of
+// linux/engine.h.
 //
 //   elfrun-linux PROGRAM [ARG...]
+//
+// ELFRUN_ENGINE=native|shadow chooses the engine; see select_engine.
 //
 // The Linux host is for development and verification, not a product: there is no launcher and
 // no sandbox (refactor/06-hosts.md). Its descriptors are the host's: standard streams and pipes
@@ -11,7 +14,7 @@
 // execve, and guest signal delivery (a guest fault ends the process with that signal).
 
 #include "memory.h"
-#include "native.h"
+#include "engine.h"
 #include "../core/abi_wire.h"
 #include "../core/errno_map.h"
 #include "../core/guest.h"
@@ -43,6 +46,7 @@ enum {
     ARCH_GET_FS = 0x1003,
     EXIT_WORKER_FAILURE = 125,
 };
+static const uint64_t GUEST_BASE = 0x10000; // the usual vm.mmap_min_addr
 
 // struct sigaction as the x86-64 kernel sees it (rt_sigaction).
 typedef struct {
@@ -211,8 +215,8 @@ static int64_t map(const uint64_t args[6]) {
 static int64_t arch_control(LinuxGuestThread *thread, uint64_t code, uint64_t argument) {
     switch (code) {
     case ARCH_SET_FS:
-        if (argument >= linux_native_guest_limit()) return -LINUX_EPERM;
-        thread->guest_fs = argument; // the signal entry stub loads it on return
+        if (argument >= worker.space.high) return -LINUX_EPERM;
+        thread->guest_fs = argument; // the engine gives it to guest code on return
         return 0;
     case ARCH_GET_FS:
         if (!writable(argument, sizeof(uint64_t))) return -LINUX_EFAULT;
@@ -285,7 +289,7 @@ static int64_t blocking_syscall(long number, const uint64_t args[6]) {
     return result < 0 ? -(int64_t)error : result;
 }
 
-static LinuxGuestThread *calling_thread(void) { return linux_native_current(); }
+static LinuxGuestThread *calling_thread(void) { return linux_thread_current(); }
 
 static int64_t operation(GuestOperation op, const uint64_t args[6]) {
     LinuxGuestThread *thread = calling_thread();
@@ -347,9 +351,8 @@ static const GuestHost host = {
     .operation = operation,
 };
 
-static int64_t handle_syscall(LinuxGuestThread *thread, const GuestSyscall *call, ucontext_t *context) {
+static int64_t handle_syscall(LinuxGuestThread *thread, const GuestSyscall *call) {
     (void)thread;
-    (void)context;
     pthread_mutex_lock(&worker.lock);
     GuestSyscallResult result = linux_x86_64_syscall(memory(), &host, call);
     pthread_mutex_unlock(&worker.lock);
@@ -446,22 +449,65 @@ static void install_standard_streams(void) {
     }
 }
 
+// The lowest address any mapping of this process starts at. The worker (a PIE), its heap,
+// libraries and stacks all lie above it, and the kernel places later host mappings top-down
+// below the stack, far above it. Guest memory goes below it.
+static uint64_t lowest_mapping(void) {
+    int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    char buffer[4096];
+    ssize_t size = read(fd, buffer, sizeof(buffer) - 1);
+    close(fd);
+    if (size <= 0) return 0;
+    buffer[size] = 0;
+    // The file lists mappings in address order: the first line has the lowest start.
+    return strtoull(buffer, NULL, 16);
+}
+
+// Which engine runs the process:
+//
+//   ELFRUN_ENGINE   host                                   engine
+//   native          any                                    native, or an error if unsupported
+//   shadow          any                                    shadow
+//   unset           FSGSBASE and Syscall User Dispatch     native
+//   unset           otherwise                              shadow
+//
+// The choice is made before the guest starts; init has already installed the engine's signal
+// handlers when it succeeds. Attach can still find Syscall User Dispatch missing, so it is part of
+// the probe for the default.
+static const LinuxEngine *select_engine(const LinuxEngineConfig *config, LinuxGuestThread *thread) {
+    const char *wanted = getenv("ELFRUN_ENGINE");
+    const LinuxEngine *engines[] = {&linux_native_engine, &linux_shadow_engine};
+    for (size_t i = 0; i < sizeof(engines) / sizeof(engines[0]); ++i) {
+        const LinuxEngine *engine = engines[i];
+        if (wanted && *wanted && strcmp(wanted, engine->name)) continue;
+        const char *error = engine->init(config);
+        int attach = error ? 0 : engine->attach(thread);
+        if (attach == -LINUX_ENOSYS) error = "the kernel does not support syscall user dispatch (Linux 5.11 or later)";
+        else if (attach) error = "cannot start the guest thread";
+        if (!error) return engine;
+        if (wanted && *wanted) fail(error);
+    }
+    if (wanted && *wanted) fail("ELFRUN_ENGINE must be native or shadow");
+    fail("no engine can run on this host");
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) {
         fprintf(stderr, "usage: elfrun-linux PROGRAM [ARG...]\n");
         return 2;
     }
     linux_trace_set_mask(linux_trace_parse_env(getenv("ELFRUN_TRACE")));
-    const char *error = linux_native_init(handle_syscall);
-    if (error) fail(error);
-    linux_memory_init(&worker.space, linux_native_guest_base(), linux_native_guest_limit());
+    uint64_t guest_limit = lowest_mapping() & ~((UINT64_C(1) << 30) - 1);
+    if (guest_limit < (UINT64_C(1) << 32)) fail("the worker must be a position-independent executable loaded high");
+    linux_memory_init(&worker.space, GUEST_BASE, guest_limit);
     if ((size_t)sysconf(_SC_PAGESIZE) != memory()->page_size) fail("the host page size is not 4 KiB");
 
     size_t size = 0;
     unsigned char *data = read_file(argv[1], &size);
     if (!data) fail("cannot read the guest program");
     ElfImage image = {0};
-    error = elf_plan_executable(data, size, GUEST_X86_64, &image);
+    const char *error = elf_plan_executable(data, size, GUEST_X86_64, &image);
     if (error) fail(error);
     if (image.interpreter) fail("dynamically linked programs need a root filesystem, which is not implemented yet");
     // The layout Linux uses: the stack at the top, a position-independent program two thirds of
@@ -488,8 +534,13 @@ int main(int argc, char **argv) {
 
     LinuxGuestThread *thread = &worker.main_thread;
     thread->tid = (uint32_t)gettid();
-    int attach = linux_native_attach(thread);
-    if (attach == -LINUX_ENOSYS) fail("the kernel does not support syscall user dispatch (Linux 5.11 or later)");
-    if (attach) fail("cannot start the guest thread");
-    linux_native_enter(image.entry.value, sp.value, thread->guest_fs);
+    const LinuxEngineConfig config = {
+        .handler = handle_syscall,
+        .memory = memory(),
+        .guest_low = worker.space.low,
+        .guest_high = worker.space.high,
+    };
+    const LinuxEngine *engine = select_engine(&config, thread);
+    engine->enter(thread, image.entry.value, sp.value);
+    abort(); // enter does not return
 }

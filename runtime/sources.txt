@@ -107,15 +107,19 @@ windows/fd_events.c
 windows/worker.c
 windows/launcher.c
 
-[windows-x64-shadow]
-windows/x86_shadow.c
+# The x86-64 shadow engine's host-independent part (Windows x64 shadow build, Linux worker).
+[shadow-x86_64]
+engine/shadow/x86_64.c
 
 [windows-arm64]
 windows/aarch64_worker.c
 
-# Linux x86-64 worker: the native engine on a Linux host (linux/build.sh).
+# Linux x86-64 worker with its native and shadow engines (linux/build.sh), built together with
+# arch-x86_64 and shadow-x86_64.
 [linux-x86_64]
 linux/worker.c
 linux/memory.c
+linux/thread.c
 linux/native.c
 linux/native_x86_64.S
+linux/shadow.c

@@ -24,7 +24,7 @@
 #include <string.h>
 
 #ifdef ELF_RUNTIME_X86_SHADOW
-#include "x86_shadow.h"
+#include "../engine/shadow/x86_64.h"
 #else
 enum TrapKind {
     TRAP_SYSCALL, TRAP_FS_MOVE, TRAP_FS_ADD, TRAP_FS_SUB, TRAP_FS_CMP, TRAP_FS_XCHG,
@@ -466,13 +466,34 @@ static int64_t stream_read_vectors(GuestFdResource resource, const GuestIOVec *v
 
 #ifdef ELF_RUNTIME_X86_SHADOW
 static void set_entry_state(X86ThreadState *state, GuestAddress entry, GuestAddress sp) {
-    void *dsp = state->dispatch_sp;
-    memset(state, 0, sizeof(*state));
-    state->dispatch_sp = dsp;
-    state->table_base = (uintptr_t)x86_shadow_table;
-    state->saved_rflags = 0x202;
-    state->saved_rip = entry.value;
-    state->saved_rsp = sp.value;
+    x86_shadow_thread_init(state, state->dispatch_sp, entry.value, sp.value);
+}
+
+// The Win32 side of the shadow engine (engine/shadow/x86_64.h). The TEB is the thread block.
+static void *shadow_allocate_code(uintptr_t address, size_t size) {
+    return VirtualAlloc((void *)address, size, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+}
+
+static void shadow_protect_page(uint64_t page, int writable) {
+    DWORD old;
+    VirtualProtect((void *)(uintptr_t)page, 4096, writable ? PAGE_READWRITE : PAGE_READONLY, &old);
+}
+
+static void shadow_lock_memory(void) { AcquireSRWLockShared(&worker.memory_lock); }
+static void shadow_unlock_memory(void) { ReleaseSRWLockShared(&worker.memory_lock); }
+
+static _Noreturn void shadow_fault(uint64_t guest_rip, int translation_failed) {
+    (void)guest_rip;
+    ExitProcess(translation_failed ? 125 : 139);
+}
+
+static LONG WINAPI shadow_write_watch(EXCEPTION_POINTERS *exception) {
+    const EXCEPTION_RECORD *record = exception->ExceptionRecord;
+    if (record->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || record->NumberParameters < 2 ||
+        record->ExceptionInformation[0] != 1)
+        return EXCEPTION_CONTINUE_SEARCH;
+    return x86_shadow_write_fault((uint64_t)record->ExceptionInformation[1]) ? EXCEPTION_CONTINUE_EXECUTION
+                                                                             : EXCEPTION_CONTINUE_SEARCH;
 }
 #else
 static void set_entry_context(CONTEXT *context, GuestAddress entry, GuestAddress sp) {
@@ -1714,9 +1735,18 @@ static int start_guest(const ElfImage *image, GuestAddress entry, GuestAddress i
                             interpreter_base, worker.image.vdso, 0, random, argv[0], argc, argv, envc, environment, &sp))
         return reject("guest arguments exceed stack capacity");
 #ifdef ELF_RUNTIME_X86_SHADOW
-    if (x86_shadow_init(&worker.image.memory, &worker.memory_lock, worker.trace))
+    const X86ShadowHost shadow_host = {
+        .memory = &worker.image.memory,
+        .allocate_code = shadow_allocate_code,
+        .protect_page = shadow_protect_page,
+        .lock_memory = shadow_lock_memory,
+        .unlock_memory = shadow_unlock_memory,
+        .fault = shadow_fault,
+        .trace = worker.trace,
+    };
+    if (x86_shadow_init(&shadow_host))
         return reject("cannot initialize x86-64 shadow engine");
-    if (!AddVectoredExceptionHandler(1, x86_shadow_handle_veh))
+    if (!AddVectoredExceptionHandler(1, shadow_write_watch))
         return reject("cannot register shadow write-watch handler");
     set_entry_state(&active->shadow, entry, sp);
     active->running = 1;

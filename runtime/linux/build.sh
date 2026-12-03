@@ -1,10 +1,11 @@
 #!/bin/sh
-# Builds the Linux x86-64 worker, which runs x86-64 Linux programs in place (linux/native.h).
+# Builds the Linux x86-64 worker, which runs x86-64 Linux programs with its native or shadow
+# engine (linux/engine.h).
 #
 #   sh runtime/linux/build.sh BUILD_DIR
 #
 # CC selects the compiler (default: cc). The worker must be a position-independent executable:
-# the native engine keeps every host mapping above the guest's address range.
+# every host mapping stays above the guest's address range.
 set -eu
 
 if [ "$#" -ne 1 ]; then
@@ -17,7 +18,7 @@ runtime=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cc=${CC:-cc}
 
 . "$runtime/tools/sources.sh"
-sections="core host-linux linux-x86_64"
+sections="core host-linux arch-x86_64 shadow-x86_64 linux-x86_64"
 sources=$(runtime_sources "$runtime" $sections)
 cflags=$(runtime_cflags "$runtime" $sections)
 

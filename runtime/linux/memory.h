@@ -2,8 +2,8 @@
 #define ELF_RUNTIME_LINUX_MEMORY_H
 
 // Guest memory on a Linux host. Guest addresses are host addresses: every guest mapping is a
-// host mapping at the same address, inside the guest window [low, high) that the native engine
-// leaves to the guest (linux/native.h). The host changes the mapping first and then records it
+// host mapping at the same address, inside the guest window [low, high) below every host
+// mapping (linux/engine.h). The host changes the mapping first and then records it
 // in GuestMemory (core/mm.h), so the kernel layer sees exactly what is mapped.
 //
 // Callers hold the process's memory lock.

@@ -1,9 +1,10 @@
-// Guest program for tests/linux/run.sh: exercises the system calls the Linux native engine
-// answers. Built as a static musl x86-64 executable, both ET_EXEC and static PIE.
+// Guest program for tests/linux/run.sh: exercises the system calls the Linux worker answers and,
+// for the engines that translate, code the guest writes at run time. Built as a static musl
+// x86-64 executable, both ET_EXEC and static PIE.
 //
-//   native_smoke            run every check, print "ok NAME" or "FAIL NAME: ...", exit 0 if all pass
-//   native_smoke exit N     exit with status N
-//   native_smoke fault      dereference a null pointer
+//   smoke            run every check, print "ok NAME" or "FAIL NAME: ...", exit 0 if all pass
+//   smoke exit N     exit with status N
+//   smoke fault      dereference a null pointer
 
 #define _GNU_SOURCE
 #include <errno.h>
@@ -35,7 +36,7 @@ static void report(const char *name, int ok, const char *detail) {
 static __thread int thread_local_value = 7;
 
 static void check_startup(int argc, char **argv) {
-    report("argv", argc == 1 && argv[0] && strstr(argv[0], "native_smoke"), argv[0] ? argv[0] : "null");
+    report("argv", argc == 1 && argv[0] && strstr(argv[0], "smoke"), argv[0] ? argv[0] : "null");
     const char *env = getenv("SMOKE_ENV");
     report("environment", env && !strcmp(env, "yes"), "SMOKE_ENV missing");
     report("auxv", getauxval(AT_PAGESZ) == 4096 && getauxval(AT_RANDOM) && getauxval(AT_SYSINFO_EHDR) &&
@@ -87,6 +88,43 @@ static void check_memory(void) {
     }
     errno = 0;
     report("munmap-unaligned", munmap((char *)map + 1, page) == -1 && errno == EINVAL, "expected EINVAL");
+}
+
+// Code the program writes and then runs, as a JIT does: once in a read-write-execute page that it
+// rewrites in place, once switching a page between writable and executable. An engine that
+// translates guest code must notice both changes.
+typedef int (*Generated)(void);
+
+static void emit_return(unsigned char *code, int value) { // mov eax, value; ret
+    code[0] = 0xb8;
+    memcpy(code + 1, &value, sizeof(value));
+    code[5] = 0xc3;
+}
+
+static void check_code(void) {
+    size_t page = 4096;
+    unsigned char *rwx = mmap(NULL, page, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    report("code-rwx-map", rwx != MAP_FAILED, "mmap read-write-execute");
+    if (rwx != MAP_FAILED) {
+        Generated run = (Generated)(uintptr_t)rwx;
+        emit_return(rwx, 11);
+        int first = run();
+        emit_return(rwx, 22);
+        int second = run();
+        report("code-rwx", first == 11 && second == 22, "a rewritten page ran its old code");
+        munmap(rwx, page);
+    }
+    unsigned char *flip = mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    report("code-wx-map", flip != MAP_FAILED, "mmap read-write");
+    if (flip == MAP_FAILED) return;
+    Generated run = (Generated)(uintptr_t)flip;
+    emit_return(flip, 33);
+    int ok = mprotect(flip, page, PROT_READ | PROT_EXEC) == 0 && run() == 33;
+    ok = ok && mprotect(flip, page, PROT_READ | PROT_WRITE) == 0;
+    if (ok) emit_return(flip, 44);
+    ok = ok && mprotect(flip, page, PROT_READ | PROT_EXEC) == 0 && run() == 44;
+    report("code-wx", ok, "a page made executable again ran its old code");
+    munmap(flip, page);
 }
 
 static void check_files(void) {
@@ -151,6 +189,7 @@ int main(int argc, char **argv) {
     }
     check_startup(argc, argv);
     check_memory();
+    check_code();
     check_files();
     check_time();
     check_process();

@@ -1,5 +1,8 @@
-#include "x86_shadow.h"
-#include "../core/exec_hooks.h"
+// The host-independent part of the x86-64 shadow engine (engine/shadow/x86_64.h).
+
+#include "x86_64.h"
+#include "../../core/exec_hooks.h"
+#include "../../core/host_sync.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -39,10 +42,8 @@ typedef struct WatchPage {
 X86BlockEntry x86_shadow_table[X86_TABLE_SIZE];
 
 static struct {
-    GuestMemory *memory;
-    SRWLOCK *memory_lock;
-    SRWLOCK lock;
-    int trace;
+    X86ShadowHost host;
+    KernelMutex lock;
 
     unsigned char *banks[X86_MAX_BANKS];
     size_t bank_used[X86_MAX_BANKS];
@@ -74,17 +75,15 @@ static inline size_t watch_bucket(uint64_t page) {
 static unsigned char *alloc_bank(uintptr_t hint_addr) {
     if (engine.bank_count >= X86_MAX_BANKS) return NULL;
     void *mem = NULL;
-    // Try allocating within +-1 GiB of guest code so RIP-relative stays disp32!
+    // Prefer a bank within +-1 GiB of the guest code, so RIP-relative operands keep a disp32.
     if (hint_addr) {
         uintptr_t base = (hint_addr + (64u << 20)) & ~(uintptr_t)((1u << 20) - 1);
         for (int tries = 0; tries < 8 && !mem; ++tries) {
             uintptr_t cand = base + (uintptr_t)tries * (128u << 20);
-            if (cand < UINT64_C(0x00007fff00000000))
-                mem = VirtualAlloc((void *)cand, X86_BANK_BYTES, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+            if (cand < UINT64_C(0x00007fff00000000)) mem = engine.host.allocate_code(cand, X86_BANK_BYTES);
         }
     }
-    if (!mem)
-        mem = VirtualAlloc(NULL, X86_BANK_BYTES, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+    if (!mem) mem = engine.host.allocate_code(0, X86_BANK_BYTES);
     if (!mem) return NULL;
     engine.banks[engine.bank_count] = mem;
     engine.bank_used[engine.bank_count] = 0;
@@ -127,8 +126,7 @@ static void watch_page_locked(uint64_t page) {
     w->next = engine.watch[b];
     engine.watch[b] = w;
     ++engine.watched_count;
-    DWORD old;
-    VirtualProtect((void *)(uintptr_t)page, X86_PAGE_SIZE, PAGE_READONLY, &old);
+    engine.host.protect_page(page, 0);
 }
 
 static int unwatch_page_locked(uint64_t page) {
@@ -148,7 +146,7 @@ static int unwatch_page_locked(uint64_t page) {
 }
 
 static int find_exec_region(uint64_t guest_rip, size_t *avail_bytes, unsigned *perms_out) {
-    const GuestMemory *mem = engine.memory;
+    const GuestMemory *mem = engine.host.memory;
     for (size_t i = 0; i < mem->region_count; ++i) {
         GuestRegion r = mem->regions[i];
         if (guest_rip >= r.start.value && guest_rip - r.start.value < r.size) {
@@ -166,13 +164,11 @@ static void invalidate_range(uint64_t start, size_t size);
 static void no_op(void) {}
 static int no_signal(void) { return 0; }
 
-int x86_shadow_init(GuestMemory *memory, SRWLOCK *memory_lock, int trace) {
+int x86_shadow_init(const X86ShadowHost *host) {
     memset(&engine, 0, sizeof(engine));
     memset(x86_shadow_table, 0, sizeof(x86_shadow_table));
-    engine.memory = memory;
-    engine.memory_lock = memory_lock;
-    engine.trace = trace;
-    InitializeSRWLock(&engine.lock);
+    engine.host = *host;
+    kernel_mutex_init(&engine.lock);
     static const ExecHooks hooks = {
         .invalidate = invalidate_range,
         .host_block = no_op,
@@ -182,6 +178,31 @@ int x86_shadow_init(GuestMemory *memory, SRWLOCK *memory_lock, int trace) {
     };
     exec_hooks_set(&hooks);
     return 0;
+}
+
+void x86_shadow_thread_init(X86ThreadState *state, void *dispatch_sp, uint64_t rip, uint64_t rsp) {
+    memset(state, 0, sizeof(*state));
+    state->dispatch_sp = dispatch_sp;
+    state->table_base = (uintptr_t)x86_shadow_table;
+    state->saved_rflags = 0x202;
+    state->saved_rip = rip;
+    state->saved_rsp = rsp;
+}
+
+// The host's fault hook ends the process; the engine never continues past it.
+static _Noreturn void guest_fault(uint64_t guest_rip, int translation_failed) {
+    engine.host.fault(guest_rip, translation_failed);
+    abort();
+}
+
+static void lock_engine(void) {
+    if (engine.host.lock_memory) engine.host.lock_memory();
+    kernel_mutex_lock(&engine.lock);
+}
+
+static void unlock_engine(void) {
+    kernel_mutex_unlock(&engine.lock);
+    if (engine.host.unlock_memory) engine.host.unlock_memory();
 }
 
 static X86Block *translate_block_locked(uint64_t guest_rip, size_t avail, unsigned perms) {
@@ -249,36 +270,29 @@ static X86Block *translate_block_locked(uint64_t guest_rip, size_t avail, unsign
 }
 
 uintptr_t x86_shadow_lookup_or_translate(uint64_t guest_rip) {
-    AcquireSRWLockShared(engine.memory_lock);
-    AcquireSRWLockExclusive(&engine.lock);
-
+    lock_engine();
     X86Block *b = find_block_locked(guest_rip);
     if (b) {
         publish_table_slot(guest_rip, b->shadow_pc);
         uintptr_t pc = b->shadow_pc;
-        ReleaseSRWLockExclusive(&engine.lock);
-        ReleaseSRWLockShared(engine.memory_lock);
+        unlock_engine();
         return pc;
     }
-
     size_t avail = 0;
     unsigned perms = 0;
     if (!find_exec_region(guest_rip, &avail, &perms)) {
-        ReleaseSRWLockExclusive(&engine.lock);
-        ReleaseSRWLockShared(engine.memory_lock);
-        if (engine.trace)
+        unlock_engine();
+        if (engine.host.trace)
             fprintf(stderr, "elfrun-x86-shadow: jump to non-executable guest RIP %#llx\n",
                     (unsigned long long)guest_rip);
-        ExitProcess(139);
+        guest_fault(guest_rip, 0);
     }
-
     b = translate_block_locked(guest_rip, avail, perms);
     uintptr_t pc = b ? b->shadow_pc : 0;
-    ReleaseSRWLockExclusive(&engine.lock);
-    ReleaseSRWLockShared(engine.memory_lock);
+    unlock_engine();
     if (!pc) {
         fprintf(stderr, "elfrun-x86-shadow: translation failed at %#llx\n", (unsigned long long)guest_rip);
-        ExitProcess(125);
+        guest_fault(guest_rip, 1);
     }
     return pc;
 }
@@ -290,20 +304,17 @@ uintptr_t x86_64_shadow_resolve_indirect(X86ThreadState *state, uint64_t guest_r
 
 uintptr_t x86_64_shadow_resolve_direct(X86ThreadState *state, uintptr_t patch_site, uint64_t target_rip) {
     (void)state;
-    AcquireSRWLockShared(engine.memory_lock);
-    AcquireSRWLockExclusive(&engine.lock);
-
+    lock_engine();
     X86Block *b = find_block_locked(target_rip);
     if (!b) {
         size_t avail = 0;
         unsigned perms = 0;
         if (!find_exec_region(target_rip, &avail, &perms)) {
-            ReleaseSRWLockExclusive(&engine.lock);
-            ReleaseSRWLockShared(engine.memory_lock);
-            if (engine.trace)
+            unlock_engine();
+            if (engine.host.trace)
                 fprintf(stderr, "elfrun-x86-shadow: direct branch to non-executable guest RIP %#llx\n",
                         (unsigned long long)target_rip);
-            ExitProcess(139);
+            guest_fault(target_rip, 0);
         }
         b = translate_block_locked(target_rip, avail, perms);
     }
@@ -334,9 +345,8 @@ uintptr_t x86_64_shadow_resolve_direct(X86ThreadState *state, uintptr_t patch_si
         }
     }
 
-    ReleaseSRWLockExclusive(&engine.lock);
-    ReleaseSRWLockShared(engine.memory_lock);
-    if (!target_pc) ExitProcess(125);
+    unlock_engine();
+    if (!target_pc) guest_fault(target_rip, 1);
     return target_pc;
 }
 
@@ -393,8 +403,7 @@ static void invalidate_range_locked(uint64_t start, uint64_t size) {
             while (*slot) {
                 uint64_t p = (*slot)->page;
                 if (p >= p0 && p <= p1) {
-                    DWORD old_prot;
-                    VirtualProtect((void *)(uintptr_t)p, X86_PAGE_SIZE, PAGE_READWRITE, &old_prot);
+                    engine.host.protect_page(p, 1);
                     WatchPage *victim = *slot;
                     *slot = victim->next;
                     free(victim);
@@ -408,13 +417,13 @@ static void invalidate_range_locked(uint64_t start, uint64_t size) {
 }
 
 static void invalidate_range(uint64_t start, size_t size) {
-    AcquireSRWLockExclusive(&engine.lock);
+    kernel_mutex_lock(&engine.lock);
     invalidate_range_locked(start, size);
-    ReleaseSRWLockExclusive(&engine.lock);
+    kernel_mutex_unlock(&engine.lock);
 }
 
 void x86_shadow_reset_all(void) {
-    AcquireSRWLockExclusive(&engine.lock);
+    kernel_mutex_lock(&engine.lock);
     memset(x86_shadow_table, 0, sizeof(x86_shadow_table));
     memset(engine.buckets, 0, sizeof(engine.buckets));
     while (engine.all_blocks) {
@@ -440,30 +449,20 @@ void x86_shadow_reset_all(void) {
     for (size_t i = 0; i < engine.bank_count; ++i)
         engine.bank_used[i] = 0;
     engine.stats.shadow_bytes_used = 0;
-    ReleaseSRWLockExclusive(&engine.lock);
+    kernel_mutex_unlock(&engine.lock);
 }
 
-LONG WINAPI x86_shadow_handle_veh(EXCEPTION_POINTERS *exception) {
-    if (exception->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION)
-        return EXCEPTION_CONTINUE_SEARCH;
-    if (exception->ExceptionRecord->NumberParameters < 2 ||
-        exception->ExceptionRecord->ExceptionInformation[0] != 1)
-        return EXCEPTION_CONTINUE_SEARCH; // not a write fault
-
-    uint64_t fault_addr = (uint64_t)exception->ExceptionRecord->ExceptionInformation[1];
-    uint64_t fault_page = fault_addr & ~(uint64_t)(X86_PAGE_SIZE - 1);
-
-    AcquireSRWLockExclusive(&engine.lock);
-    if (!unwatch_page_locked(fault_page)) {
-        ReleaseSRWLockExclusive(&engine.lock);
-        return EXCEPTION_CONTINUE_SEARCH;
+int x86_shadow_write_fault(uint64_t address) {
+    uint64_t page = address & ~(uint64_t)(X86_PAGE_SIZE - 1);
+    kernel_mutex_lock(&engine.lock);
+    int watched = unwatch_page_locked(page);
+    if (watched) {
+        invalidate_range_locked(page, X86_PAGE_SIZE);
+        engine.host.protect_page(page, 1);
+        ++engine.stats.write_watch_faults;
     }
-    invalidate_range_locked(fault_page, X86_PAGE_SIZE);
-    DWORD old;
-    VirtualProtect((void *)(uintptr_t)fault_page, X86_PAGE_SIZE, PAGE_READWRITE, &old);
-    ++engine.stats.write_watch_faults;
-    ReleaseSRWLockExclusive(&engine.lock);
-    return EXCEPTION_CONTINUE_EXECUTION;
+    kernel_mutex_unlock(&engine.lock);
+    return watched;
 }
 
 X86ShadowStats x86_shadow_stats(void) {

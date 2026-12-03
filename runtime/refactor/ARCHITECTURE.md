@@ -318,10 +318,10 @@ worker 和 engine 不再按 syscall 号决定加什么锁。现在 Windows 的 `
 | `macos/signal_frame.c`，以 Darwin 的 `mcontext` 为寄存器容器 | `abi/aarch64/signal_frame.c`，以 `GuestContext` 为寄存器容器 |
 | `macos/fixed_native.c`（1714 行）：引擎适配、信号语义、线程创建混在一起 | 引擎部分进 `engine/shadow/`；语义进 `core/`；宿主部分进 `host/darwin/` |
 | `windows/worker.c` 和 `windows/aarch64_worker.c` 两个 worker | 一个 `worker/main.c`，guest 架构由 ELF 头决定 |
-| `windows/x86_shadow.c` | `engine/shadow/` 加 `arch/x86_64/` |
+| `windows/x86_shadow.c` | `engine/shadow/` 加 `arch/x86_64/`（已完成：`engine/shadow/x86_64.c`，Windows 与 Linux 共用） |
 | `macos/worker.c` 的原地执行部分、`guest_code.c`、`guest_jit.c`、`syscall_entry.c` | `engine/native/` 加 `host/darwin/` |
 | `windows/worker.c` 的模式 (i)（`find_profile`、`handle_trap` 等） | `engine/native/` 加 `host/win32/` |
-| `arch/x86_64/shadow_entry.S` 直接读 Windows 的 TEB（`gs:[0x30]`） | 每线程指针的存取由宿主提供，汇编里用宏 |
+| `arch/x86_64/shadow_entry.S` 直接读 Windows 的 TEB（`gs:[0x30]`） | GS 指向线程块的跨宿主约定（已完成：`X86_THREAD_BLOCK_*`） |
 | `macos/`、`windows/` | `host/darwin/`、`host/win32/`；launcher 和沙箱设置留在各自的 `launcher/` |
 
 目录改名放在最后做（阶段 8.5）。前面各阶段新建的文件直接放在目标位置，已有的文件留在原地按目标接口重组，避免"搬家"和"改逻辑"混在同一次提交里。

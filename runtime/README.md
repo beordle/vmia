@@ -103,15 +103,17 @@ The common ELF builder publishes a versioned RX image through `AT_SYSINFO_EHDR` 
 
 ## Linux x86-64 host
 
-`linux/` runs x86-64 Linux programs on an x86-64 Linux host with the native engine: guest code executes in place at its own addresses. It exists for development and verification, so the regression suite and syscall tests can run in any container and in CI. It is not a product: there is no launcher and no sandbox, and the guest's standard streams and pipes are host descriptors.
+`linux/` runs x86-64 Linux programs on an x86-64 Linux host, with either of two engines (`linux/engine.h`): the native engine executes guest code in place at its own addresses, and the shadow engine translates it block by block into a code bank. It exists for development and verification, so the regression suite and syscall tests can run in any container and in CI. It is not a product: there is no launcher and no sandbox, and the guest's standard streams and pipes are host descriptors.
 
-The engine catches guest system calls with Syscall User Dispatch: every `syscall` instruction outside the host's address range raises `SIGSYS`, and the handler answers it through `core/`. Guest memory lives below the lowest host mapping, so the worker must be a position-independent executable. The guest owns the FS base; the host's is kept in a per-thread block that the GS base points to, and the signal entry stub swaps the two. The host needs Linux 5.11 or later and a CPU whose FSGSBASE instructions the kernel enables. [Syscall User Dispatch](https://docs.kernel.org/admin-guide/syscall-user-dispatch.html) · [FSGSBASE](https://docs.kernel.org/arch/x86/x86_64/fsgs.html)
+The native engine catches guest system calls with Syscall User Dispatch: every `syscall` instruction outside the host's address range raises `SIGSYS`, and the handler answers it through `core/`. Guest memory lives below the lowest host mapping, so the worker must be a position-independent executable. The guest owns the FS base; the host's is kept in a per-thread block that the GS base points to, and the signal entry stub swaps the two. The host needs Linux 5.11 or later and a CPU whose FSGSBASE instructions the kernel enables. [Syscall User Dispatch](https://docs.kernel.org/admin-guide/syscall-user-dispatch.html) · [FSGSBASE](https://docs.kernel.org/arch/x86/x86_64/fsgs.html)
 
 ```sh
 sh runtime/linux/build.sh "$build"
 "$build/elfrun-linux" ./static-program arg...
-sh tests/linux/run.sh            # builds the worker and the guest programs (needs zig), runs them
+sh tests/linux/run.sh            # builds the worker and the guest programs (needs zig), runs them under each engine
 ```
+
+The shadow engine is the one the Windows x64 shadow build uses (`engine/shadow/x86_64.c`, with the translator in `arch/x86_64/`); `linux/shadow.c` supplies its host primitives. Translated code finds its per-thread state through the GS base, which points to the guest thread's block (`LinuxGuestThread`, the same shape as the Windows TEB at `X86_THREAD_BLOCK_SELF` and `X86_THREAD_BLOCK_STATE`), so it needs neither Syscall User Dispatch nor FSGSBASE. Write watches on writable guest code are `mprotect` plus `SIGSEGV`; `linux/memory.c` invalidates translations before every guest `mmap(MAP_FIXED)`, `munmap`, `mprotect`, `mremap` and discarding `madvise`. `ELFRUN_ENGINE=native|shadow` selects the engine; without it the worker uses the native engine where the host supports it and the shadow engine elsewhere.
 
 It runs static programs, both fixed-address `ET_EXEC` and static PIE. Not implemented yet: a root filesystem (`open` fails with `ENOENT`), dynamically linked programs, threads, `fork`, `execve`, and guest signal delivery (a guest fault ends the process with that signal, as Linux does without a handler). The plan for the rest is [refactor/06-hosts.md](refactor/06-hosts.md#63-linux-宿主).
 

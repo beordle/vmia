@@ -1,4 +1,4 @@
-// Entry into guest code and signal entry for the Linux x86-64 native engine (linux/native.h).
+// Entry into guest code and signal entry for the Linux x86-64 native engine (linux/native.c).
 
     .text
 

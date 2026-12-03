@@ -7,14 +7,31 @@
 #define X86_SYM(name) name
 #endif
 
-// Win64 TEB->NtTib.ArbitraryUserPointer holds X86ThreadState*.
-#define X86_TEB_STATE_OFF 0x28
+// The thread block the GS base points to while a guest thread runs translated code: a pointer
+// to the block itself and one to the thread's X86ThreadState. This is the shape of the Win64 TEB
+// (NtTib.Self, NtTib.ArbitraryUserPointer); other hosts lay out their own block the same way.
+#define X86_THREAD_BLOCK_STATE 0x28
+#define X86_THREAD_BLOCK_SELF 0x30
+
+// The host's C calling convention, for the assembly that calls into the engine: argument
+// registers and the stack space a callee may use above the return address.
+#if defined(_WIN32)
+#define X86_ARG1 rcx
+#define X86_ARG2 rdx
+#define X86_ARG3 r8
+#define X86_CALL_SPACE 32
+#else
+#define X86_ARG1 rdi
+#define X86_ARG2 rsi
+#define X86_ARG3 rdx
+#define X86_CALL_SPACE 0
+#endif
 
 // Lock-free block lookup table (power-of-two size, 16-byte entries: {guest_rip, shadow_pc}).
 #define X86_TABLE_BITS 16
 #define X86_TABLE_SIZE (1 << X86_TABLE_BITS)
 
-// Offsets inside X86ThreadState (pointed to by gs:[X86_TEB_STATE_OFF]).
+// Offsets inside X86ThreadState.
 #define X86_FS_BASE 0
 #define X86_DISPATCH_SP 8
 #define X86_TABLE_BASE 16

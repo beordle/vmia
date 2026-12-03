@@ -340,19 +340,18 @@ static void emit_load_mem_disp8(X86Emit *e, unsigned dst, unsigned base, int8_t 
     eb(e, (uint8_t)disp8);
 }
 
-// Emit: mov reg, gs:[0x30]; mov reg, [reg + 0x28]
-// Works identically on native Win64 AND CrossOver/Wine on macOS (where gs:[0x30] holds TEB*
-// in dynamically allocated JIT pages, while direct gs:[0x28] is only patched inside PE .text).
+// Emit: mov reg, gs:[X86_THREAD_BLOCK_SELF]; mov reg, [reg + X86_THREAD_BLOCK_STATE]
+// Going through the self pointer also works under CrossOver/Wine on macOS, where gs:[0x30] holds
+// the TEB in dynamically allocated JIT pages while a direct gs:[0x28] is only patched in PE .text.
 static void emit_load_teb_state(X86Emit *e, unsigned reg) {
-    // mov reg, gs:[0x30] (TEB*)
+    // mov reg, gs:[X86_THREAD_BLOCK_SELF]
     eb(e, 0x65u);                     // GS prefix
     eb(e, 0x48u | ((reg >> 3) << 2)); // REX.W | REX.R
     eb(e, 0x8bu);
     eb(e, 0x04u | ((reg & 7u) << 3)); // mod=00, rm=4 (SIB)
     eb(e, 0x25u);                     // SIB disp32
-    eu32(e, 0x30u);
-    // mov reg, [reg + X86_TEB_STATE_OFF]
-    emit_load_mem_disp8(e, reg, reg, X86_TEB_STATE_OFF);
+    eu32(e, X86_THREAD_BLOCK_SELF);
+    emit_load_mem_disp8(e, reg, reg, X86_THREAD_BLOCK_STATE);
 }
 
 static void emit_store_mem_disp8(X86Emit *e, unsigned base, int8_t disp8, unsigned src) {

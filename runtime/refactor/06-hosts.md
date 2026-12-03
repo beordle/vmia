@@ -66,7 +66,7 @@
 | 要确认的事 | 方法 |
 | --- | --- |
 | aarch64 影子引擎能在 Linux aarch64 上运行 | 翻译器保留 x18 作为线程状态指针。Linux 的 AAPCS64 允许平台保留 x18，但宿主的 libc 和编译器必须不使用它。用 `-ffixed-x18` 编译整个 worker，并确认静态链接的 libc 不触碰 x18 |
-| x86-64 影子引擎的每线程指针不依赖 Windows 的 TEB | `arch/x86_64/shadow_entry.S:120`、`210` 用 `gs:[0x30]` 取 TEB 再取 `X86_TEB_STATE_OFF`。阶段 5.1 把它抽象成宏之后，Linux 上用 `fs` 段的一个 TLS 槽实现 |
+| x86-64 影子引擎的每线程指针不依赖 Windows 的 TEB | 已完成：GS 基址指向线程块的约定（`arch/x86_64/shadow_abi.h` 的 `X86_THREAD_BLOCK_*`），Linux 用 `arch_prctl(ARCH_SET_GS)` 指向 `LinuxGuestThread`；`tests/linux/run.sh` 在两个引擎下跑同一组程序 |
 | 写监视可以用 `mprotect` 加 `SIGSEGV` 实现 | 与 Darwin 的做法相同 |
 
 **做什么。**

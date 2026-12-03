@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds the Linux x86-64 worker (runtime/linux/) and runs guest programs with it.
+# Builds the Linux x86-64 worker (runtime/linux/) and runs guest programs with each of its engines.
 #
 #   sh tests/linux/run.sh [OUT_DIR]
 #
@@ -23,8 +23,8 @@ sh "$runtime/linux/build.sh" "$out"
 worker=$out/elfrun-linux
 
 # Two link forms of the same program: a fixed-address executable and a static PIE.
-"$zig" cc -target x86_64-linux-musl -O1 -static "$here/native_smoke.c" -o "$out/native_smoke"
-"$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$here/native_smoke.c" -o "$out/native_smoke_pie"
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/smoke.c" -o "$out/smoke"
+"$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$here/smoke.c" -o "$out/smoke_pie"
 
 failed=
 passed=0
@@ -44,25 +44,30 @@ expect() { # name expected-status command...
 }
 
 # The program's expectations are Linux's: check them on the host kernel first.
-for program in native_smoke native_smoke_pie; do
+for program in smoke smoke_pie; do
     expect "$program-host" 0 env SMOKE_ENV=yes "$out/$program"
 done
 
-for program in native_smoke native_smoke_pie; do
-    expect "$program" 0 env SMOKE_ENV=yes "$worker" "$out/$program"
-    if ! grep -qx PASSED "$out/$program.out" || ! grep -qx 'smoke stderr' "$out/$program.err"; then
-        printf '%s: FAILED (output)\n' "$program"
-        failed="$failed $program-output"
-    fi
-    expect "$program-exit" 42 "$worker" "$out/$program" exit 42
-    # A fault with no guest handler ends the process with SIGSEGV, as on Linux.
-    expect "$program-fault" 139 sh -c '"$1" "$2" fault; exit $?' sh "$worker" "$out/$program"
+# Every engine runs the same programs (runtime/linux/engine.h).
+for engine in native shadow; do
+    run() { env ELFRUN_ENGINE=$engine "$@"; }
+    for program in smoke smoke_pie; do
+        test_name=$engine-$program
+        expect "$test_name" 0 run SMOKE_ENV=yes "$worker" "$out/$program"
+        if ! grep -qx PASSED "$out/$test_name.out" || ! grep -qx 'smoke stderr' "$out/$test_name.err"; then
+            printf '%s: FAILED (output)\n' "$test_name"
+            failed="$failed $test_name-output"
+        fi
+        expect "$test_name-exit" 42 run "$worker" "$out/$program" exit 42
+        # A fault with no guest handler ends the process with SIGSEGV, as on Linux.
+        expect "$test_name-fault" 139 sh -c 'ELFRUN_ENGINE=$1 "$2" "$3" fault; exit $?' sh "$engine" "$worker" "$out/$program"
+    done
 done
 expect worker-usage 2 "$worker"
 expect worker-missing-program 125 "$worker" "$out/does-not-exist"
 
 if [ -n "$failed" ]; then
-    printf 'linux native engine tests failed:%s\n' "$failed"
+    printf 'linux engine tests failed:%s\n' "$failed"
     exit 1
 fi
-printf 'linux native engine tests: %d passed\n' "$passed"
+printf 'linux engine tests: %d passed\n' "$passed"

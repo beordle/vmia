@@ -1,5 +1,6 @@
 #include "memory.h"
 #include "../core/errno_map.h"
+#include "../core/exec_hooks.h"
 #include "../core/mm.h"
 
 #include <errno.h>
@@ -36,6 +37,11 @@ static int stack_overlap(const LinuxAddressSpace *space, uint64_t start, uint64_
     if (!stack.size || stack.start.value >= end || stack_end <= start) return 0;
     return start <= stack.start.value && end >= stack_end ? 1 : -1;
 }
+
+// Guest memory in [start, start + size) is about to be replaced, freed or re-protected: the
+// execution engine drops what it derived from it (exec_hooks.h). Called before the host change,
+// so the protection the guest asks for is the one that stays.
+static void discard_code(uint64_t start, uint64_t size) { exec_invalidate(start, (size_t)size); }
 
 static int64_t host_map(uint64_t address, uint64_t size, uint64_t protection, uint64_t flags, int fd,
                         uint64_t offset) {
@@ -90,6 +96,7 @@ int64_t linux_memory_map(LinuxAddressSpace *space, const uint64_t args[6], int h
         if (!in_window(space, start, size) || stack_overlap(space, start, size)) return -LINUX_ENOMEM;
         if ((flags & MAP_FIXED_NOREPLACE) && !(flags & MAP_FIXED) && !mm_range_free(&space->memory, start, size))
             return -LINUX_EEXIST;
+        if (flags & MAP_FIXED) discard_code(start, size);
         int64_t address = host_map(start, size, protection, flags & ~(uint64_t)MAP_32BIT, host_fd, offset);
         return record_mapping(space, address, size, permissions);
     }
@@ -105,6 +112,7 @@ int linux_memory_unmap(LinuxAddressSpace *space, uint64_t start, uint64_t size) 
     if (!in_window(space, start, size)) return -LINUX_EINVAL;
     int stack = stack_overlap(space, start, size);
     if (stack < 0) return -LINUX_EINVAL; // part of the stack: GuestMemory cannot record it
+    discard_code(start, size);
     if (munmap((void *)(uintptr_t)start, (size_t)size)) return -errno;
     if (stack) space->memory.stack.size = 0;
     return mm_record_unmap(&space->memory, start, size);
@@ -121,6 +129,7 @@ int linux_memory_protect(LinuxAddressSpace *space, uint64_t start, uint64_t size
         return -LINUX_ENOMEM;
     int stack = stack_overlap(space, start, size);
     if (stack < 0) return -LINUX_EINVAL;
+    discard_code(start, size);
     if (mprotect((void *)(uintptr_t)start, (size_t)size, (int)protection)) return -errno;
     unsigned permissions = guest_permissions(protection);
     if (stack) space->memory.stack.permissions = permissions;
@@ -142,12 +151,14 @@ int64_t linux_memory_remap(LinuxAddressSpace *space, const uint64_t args[6]) {
         guest_memory_prefix(&space->memory, (GuestAddress){old}, (size_t)old_size, 0) != old_size)
         return -LINUX_EFAULT;
     unsigned permissions = space->memory.regions[index].permissions;
+    discard_code(old, old_size);
     void *from = (void *)(uintptr_t)old;
     uint64_t destination;
     if (flags & MREMAP_FIXED) {
         if ((target & mask) || !in_window(space, target, new_size) || stack_overlap(space, target, new_size))
             return -LINUX_EINVAL;
         destination = target;
+        discard_code(destination, new_size);
     } else {
         // In place: shrinking always works; growing needs the pages after the mapping.
         uint64_t tail = old + old_size;
@@ -177,6 +188,7 @@ int linux_memory_advise(LinuxAddressSpace *space, uint64_t start, uint64_t size,
     size = (size + mask) & ~mask;
     if (!size) return 0;
     if (!in_window(space, start, size)) return -LINUX_ENOMEM;
+    if (advice == MADV_DONTNEED || advice == MADV_FREE || advice == MADV_REMOVE) discard_code(start, size);
     return madvise((void *)(uintptr_t)start, (size_t)size, (int)advice) ? -errno : 0;
 }
 

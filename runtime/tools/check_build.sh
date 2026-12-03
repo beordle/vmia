@@ -11,7 +11,7 @@
 # G  macOS worker and launcher link (zig; unsigned, catches missing symbols)
 # H  macOS worker compiles with every build-time profile option of the native engine (zig)
 # E  core/ unit tests build and pass (host C compiler)
-# L  Linux x86-64 worker builds and runs guest programs in place (x86-64 Linux host; zig builds
+# L  Linux x86-64 worker builds and runs guest programs with each engine (x86-64 Linux host; zig builds
 #    the guest programs). Skipped on other machines.
 #
 # Environment:
@@ -243,7 +243,7 @@ if want L; then
             pass L
         else
             sed 's/^/    /' "$out/L.log" | tail -n 40
-            fail L "Linux native engine"
+            fail L "Linux worker engines"
         fi
     fi
 fi

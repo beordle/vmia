@@ -31,7 +31,9 @@
 | syscall 入口 | `aarch64_shadow_handle_syscall` | 同名 | 阶段 4 之后应当相同 |
 | 故障入口 | `fn_signal_handler`（1606） | `win_veh_handler`（565） | 宿主的故障上报方式 |
 
-`windows/x86_shadow.c` 的形态最接近目标：它已经是一个独立模块，对外只有 `x86_shadow_init`、`x86_shadow_lookup_or_translate`、`x86_shadow_reset_all`、`x86_shadow_handle_veh`、`x86_shadow_stats` 五个函数，失效经 1.2 的 `ExecHooks`。但它直接调用 Win32 接口，并且它的进入汇编 `arch/x86_64/shadow_entry.S:120`、`210` 用 `gs:[0x30]` 取 Windows 的 TEB 来找线程状态。
+> **进度（x86-64）。** 5.2 第 1 步已完成，并比原计划多走一步：`windows/x86_shadow.c` 移到 `engine/shadow/x86_64.c`，宿主原语经 `X86ShadowHost`（分配代码、保护页、可选的内存锁、故障），Windows（`windows/worker.c`）和 Linux（`linux/shadow.c`）共用同一份。每线程指针没有采用下文的 `shadow_host.inc` 宏方案，而是定成一个跨宿主的约定：GS 基址指向一个线程块，`X86_THREAD_BLOCK_SELF`（0x30）是块自身，`X86_THREAD_BLOCK_STATE`（0x28）是 `X86ThreadState*`。Windows 的 TEB 天然是这个形状；Linux 给每个 guest 线程一个 `LinuxGuestThread`；macOS x86-64 若需要也同样提供。调用约定差异由 `X86_ARG1..3`、`X86_CALL_SPACE` 宏吸收。这样汇编里没有宿主名字，也不需要按宿主选择的包含文件。
+
+`windows/x86_shadow.c`（现 `engine/shadow/x86_64.c`）原来的形态最接近目标：它已经是一个独立模块，对外只有 `x86_shadow_init`、`x86_shadow_lookup_or_translate`、`x86_shadow_reset_all`、`x86_shadow_handle_veh`、`x86_shadow_stats` 五个函数，失效经 1.2 的 `ExecHooks`。但它直接调用 Win32 接口，并且它的进入汇编 `arch/x86_64/shadow_entry.S:120`、`210` 用 `gs:[0x30]` 取 Windows 的 TEB 来找线程状态。
 
 `fixed_native.c` 里除了引擎适配，还有三类不属于引擎的内容。它们在阶段 4 已经迁走，这里列出来是为了确认本阶段开始时它们确实不在了：
 

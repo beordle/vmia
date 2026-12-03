@@ -25,7 +25,7 @@ platform=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 runtime=$(CDPATH= cd -- "$platform/.." && pwd)
 
 . "$runtime/tools/sources.sh"
-sections="core host-win32 arch-x86_64 windows-common windows-x64 windows-x64-shadow"
+sections="core host-win32 arch-x86_64 windows-common windows-x64 shadow-x86_64"
 sources=$(runtime_sources "$runtime" $sections)
 cflags=$(runtime_cflags "$runtime" $sections)
 
