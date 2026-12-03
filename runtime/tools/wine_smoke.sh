@@ -368,6 +368,40 @@ cred_expect user PASSED
 cred chown-refused -- chown-refused /shared/refused
 cred_expect chown-refused PASSED
 
+# Code space is reused once full (engine/shadow/x86_64.c, recycle_locked), as tests/linux/run.sh
+# checks with the Linux worker: here the thread that never makes a system call is kicked with
+# SuspendThread and SetThreadContext.
+"$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$repository/tests/linux/jit.c" -o "$out/jit"
+for engine in shadow aot; do
+    jit_command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='$prefix' WINEDEBUG=-all ELFRUN_CACHE_DIR='$cache'"
+    jit_command="$jit_command ELFRUN_SHADOW_BANKS=6:65536"
+    jit_command="$jit_command '$wine' '$worker' run --stats --engine $engine '$(windows_path "$out/jit")' churn"
+    status=0
+    (cd "$out" && timeout "${TIMEOUT:-300}" sh -c "$jit_command") >"$out/jit-$engine.raw" 2>&1 </dev/null || status=$?
+    tr -d '\r' <"$out/jit-$engine.raw" >"$out/jit-$engine.out"
+    if [ "$status" -ne 0 ] || ! grep -qx 'ok churn 20000' "$out/jit-$engine.out" ||
+            ! grep -q 'recycles=[1-9]' "$out/jit-$engine.out"; then
+        printf 'wine smoke (%s): jit churn did not reuse code space (status %s):\n' "$engine" "$status"
+        tail -n 20 "$out/jit-$engine.out" | sed 's/^/    /'
+        problems=1
+    fi
+    # A storm of guest signals, each a kick of the thread (SuspendThread, SetThreadContext) anywhere
+    # in its translations, and code another thread rewrites while three run it. Fewer kicks than
+    # tests/linux/run.sh: each takes wine milliseconds.
+    for mode in 'kicks 1000' 'smc 20000'; do
+        jit_command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='$prefix' WINEDEBUG=-all ELFRUN_CACHE_DIR='$cache'"
+        jit_command="$jit_command '$wine' '$worker' run --engine $engine '$(windows_path "$out/jit")' $mode"
+        status=0
+        (cd "$out" && timeout "${TIMEOUT:-300}" sh -c "$jit_command") >"$out/jit-${mode% *}-$engine.raw" 2>&1 </dev/null || status=$?
+        tr -d '\r' <"$out/jit-${mode% *}-$engine.raw" >"$out/jit-${mode% *}-$engine.out"
+        if [ "$status" -ne 0 ] || ! grep -qx "ok $mode" "$out/jit-${mode% *}-$engine.out"; then
+            printf 'wine smoke (%s): jit %s failed (status %s):\n' "$engine" "$mode" "$status"
+            tail -n 20 "$out/jit-${mode% *}-$engine.out" | sed 's/^/    /'
+            problems=1
+        fi
+    done
+done
+
 # The root as an overlay of a tmpfs on a pack of the lower layer "smoke overlay" expects, which
 # runtime/windows/build.py packs. The checks run in one process: a fork child would start from an
 # empty tmpfs. The pack's files belong to root (ELFROOT3 records), as the guest is by default.

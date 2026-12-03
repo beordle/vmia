@@ -137,7 +137,8 @@ typedef struct {
     // writable view. Optional: without it, a bank the engine cannot use stays reserved.
     void (*release_code)(void *address, size_t size);
     // Makes one guest page read-only while code translated from it is live, and writable again.
-    void (*protect_page)(uint64_t page, int writable);
+    // Returns 0, or -1 when the host could not (Linux: the map count limit).
+    int (*protect_page)(uint64_t page, int writable);
     // Held around translation, so the guest memory map does not change meanwhile. Optional.
     void (*lock_memory)(void);
     void (*unlock_memory)(void);
@@ -149,6 +150,15 @@ typedef struct {
     // return. Optional: without it, the engine never stops threads, and the guest's faults end the
     // process (fault).
     void (*safe_point)(X86ThreadState *state, const X86ShadowSignal *signal);
+    // Interrupts the thread of `state`, which runs translated code, so that it reaches a safe point
+    // soon (as a kick does: x86_shadow_request_safe_point, then x86_shadow_steer where it was
+    // interrupted). The engine asks for this when it is to reuse code space the thread may be in,
+    // under its lock, so it must not wait for that thread. Optional: without it, such a thread is
+    // waited for until it leaves translated code by itself.
+    void (*kick)(X86ThreadState *state);
+    // Non-zero when the host builds exception frames on the thread's own stack, below the guest's
+    // RSP (Windows): X86TranslateRequest.frames_on_stack.
+    int frames_on_stack;
     // The instruction policy, and what emulating it needs; all-zero runs every instruction.
     // Without insn.read_tsc, emulated RDTSC and RDTSCP read the guest's monotonic clock in
     // nanoseconds (core/clock.h).
@@ -218,12 +228,18 @@ void x86_shadow_each_image(void (*each)(const GuestCodeImage *image, void *conte
 // In the child of a host fork, the only thread: what x86_shadow_lock took is let go, and the
 // engine's thread, which the child does not have, leaves its work to the parent.
 void x86_shadow_fork_child(void);
-// The translation of the block at guest_rip, translating it first if needed.
-uintptr_t x86_shadow_lookup_or_translate(uint64_t guest_rip);
-// The same for a thread going on at state->saved_rip, as after a system call: where the guest
-// cannot execute, the host's safe_point gets SIGSEGV for it (when there is one).
+// The translation of the block at state->saved_rip, translating it first if needed, for the thread
+// to go on there, as after a system call or when it starts: where the guest cannot execute, the
+// host's safe_point gets SIGSEGV for it (when there is one). From then on the engine lists the
+// thread (x86_shadow_thread_exit).
 uintptr_t x86_shadow_continue(X86ThreadState *state);
-// Drops every translation (execve).
+// A thread whose state the engine lists ends: the host calls this before it frees the state.
+void x86_shadow_thread_exit(X86ThreadState *state);
+// In the child of a host fork, under the engine's lock the host holds across the fork: the thread
+// whose state is `state` (NULL: none listed yet) is the only one.
+void x86_shadow_thread_alone(X86ThreadState *state);
+// Drops every translation (execve); every bank takes code translated at run time from then on. No
+// other thread may run translated code meanwhile.
 void x86_shadow_reset_all(void);
 // A write to a watched page faulted: drops the translations from that page and makes it
 // writable again. Returns 1 when the fault was the engine's (retry the write), 0 otherwise.
@@ -301,6 +317,8 @@ typedef struct {
     // the misses of translated code's inline probes (x86_64_shadow_dispatch_indirect).
     uint64_t lookups;
     uint64_t indirect_misses;
+    // How often the banks of code translated at run time were full, and emptied for reuse.
+    uint64_t recycles;
 } X86ShadowStats;
 
 X86ShadowStats x86_shadow_stats(void);
