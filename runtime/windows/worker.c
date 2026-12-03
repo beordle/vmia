@@ -19,6 +19,7 @@
 #include "../core/futex.h"
 #include "../core/guest.h"
 #include "../core/instance.h"
+#include "../core/net/egress.h"
 #include "../core/pipe.h"
 #include "../core/program.h"
 #include "../core/signal.h"
@@ -120,6 +121,10 @@ static struct {
     // The process's instance: this process alone (core/instance.h), in its parent's process
     // group and session.
     KernelLocalInstance instance;
+    // Where guest network traffic goes (instance.instance.egress), and the setting it was read
+    // from, which a fork child reads again.
+    KernelEgressConfig egress;
+    char *egress_setting;
     WindowsImage image;
     GuestFdTable files;
     KernelFiles kernel_files; // the mount table, working directory and umask over `files`
@@ -825,7 +830,7 @@ static void open_descriptor_table(void) {
 // process, the signal dispositions, and what the worker keeps about them. The calling thread is
 // the child's only one.
 
-enum { PART_PROCESS = 1, PART_THREAD, PART_FILES, PART_ALLOCATIONS, PART_ARGV };
+enum { PART_PROCESS = 1, PART_THREAD, PART_FILES, PART_ALLOCATIONS, PART_ARGV, PART_EGRESS };
 
 typedef struct {
     int32_t parent;
@@ -942,6 +947,8 @@ static int64_t spawn_child(KernelTask *task, const GuestContext *regs, uint64_t 
     }
     if (!error) error = windows_mounts_inherit(&worker.mounts, snapshot, &process.mounts);
     if (!error) error = windows_snapshot_add(snapshot, PART_ARGV, argv, argv_size);
+    if (!error && worker.egress_setting)
+        error = windows_snapshot_add(snapshot, PART_EGRESS, worker.egress_setting, strlen(worker.egress_setting) + 1);
     if (!error) error = windows_snapshot_add(snapshot, PART_PROCESS, &process, sizeof(process));
     if (!error) error = windows_snapshot_add(snapshot, PART_THREAD, &thread, sizeof(thread));
     if (!error) error = windows_snapshot_add(snapshot, PART_FILES, files, file_count * sizeof(*files));
@@ -1020,11 +1027,20 @@ static int64_t fork_process(KernelTask *task, const uint64_t args[6]) {
                        request.flags & KERNEL_CLONE_CHILD_CLEARTID ? request.child_tid : 0);
 }
 
-// Makes worker.process, once set, a member of an instance of its own (KernelLocalInstance).
+// Makes worker.process, once set, a member of an instance of its own (KernelLocalInstance), whose
+// network traffic goes where worker.egress says.
 static int join_instance(void) {
     int error = kernel_local_instance_init(&worker.instance, worker.process.pid, windows_parent_pid());
     if (!error) worker.process.instance = &worker.instance.instance;
+    worker.instance.instance.egress = kernel_egress_of(&worker.egress);
     return error;
+}
+
+// Reads the egress setting (core/net/egress.h; NULL: directly). Returns NULL or what is wrong.
+static const char *configure_egress(const char *setting) {
+    const char *message = kernel_egress_parse(setting, &worker.egress);
+    if (!message && setting && !(worker.egress_setting = _strdup(setting))) message = "cannot keep the egress setting";
+    return message;
 }
 
 // The fork child's start: everything the snapshot says, put back where it was. Returns only on
@@ -1090,6 +1106,9 @@ static const char *restore_fork(const WindowsSnapshotView *view, const ForkThrea
                                      .abi = &guest_abi_x86_64, .memory = &worker.image.memory,
                                      .vdso_sigreturn = process->vdso_sigreturn};
     memcpy(worker.process.actions, process->actions, sizeof(process->actions));
+    const char *egress = windows_snapshot_find(view, PART_EGRESS, &size);
+    if (egress && (!size || egress[size - 1])) return "fork snapshot with a malformed egress setting";
+    if ((failure = configure_egress(egress))) return failure;
     if (join_instance()) return "cannot set up the process's instance";
     return NULL;
 }
@@ -1600,6 +1619,8 @@ int windows_run_worker(const WindowsWorkerOptions *options) {
     worker.trace = options->trace && !strcmp(options->trace, "1");
     linux_trace_set_mask(linux_trace_parse_env(options->trace));
     worker.stats = options->stats;
+    const char *setting_error = configure_egress(options->egress);
+    if (setting_error) return reject(setting_error);
     kernel_futex_init(&worker.futex);
     SYSTEM_INFO system;
     GetSystemInfo(&system);

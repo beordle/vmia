@@ -7,6 +7,9 @@
 // what the engines do with host-revealing instructions (x86_insn_policy_parse), for
 // example ELFRUN_INSN_POLICY=cpuid=emulate,rdtsc=emulate,rdrand=forbid.
 //
+// ELFRUN_EGRESS is where the guest's network traffic goes (core/net/egress.h): direct (the
+// default), deny, or socks5://[USER[:PASSWORD]@]HOST:PORT.
+//
 // ELFRUN_ROOT is the host directory that is the guest's root file system, the host's own root
 // when unset. The guest cannot leave it (host/posix/dir_fs.h). /proc, /sys and /dev are the
 // kernel's (core/fs/kernfs.h); /dev falls back to the host's devices, such as terminals, and
@@ -45,6 +48,8 @@
 #include "../core/errno_map.h"
 #include "../core/guest.h"
 #include "../core/host.h"
+#include "../core/net/egress.h"
+#include "../core/socket.h"
 #include "../core/sys_file.h"
 #include "../core/sys_task.h"
 #include "../core/sys_signal.h"
@@ -116,6 +121,7 @@ static struct {
     GuestFdTable files;
     KernelFiles kernel_files;
     KernelVfs vfs;
+    KernelEgressConfig egress; // where guest network traffic goes (host_instance.egress)
     DirFs root;    // the guest's root file system
     DirFs devices; // the host's /dev, below the kernel's devices
     KernelMount host_devices;
@@ -138,6 +144,11 @@ static void block_end(void) { pthread_mutex_lock(&worker.lock); }
 static void unlock_process(void *context) { (void)context, block_begin(); }
 static void lock_process(void *context) { (void)context, block_end(); }
 static const KernelBlockHooks block_hooks = {.unlock_before_sleep = unlock_process, .lock_after_sleep = lock_process};
+
+// Guest sockets are host sockets (core/socket.h). Unix domain sockets are not supported yet: their
+// names would be the host's, outside the guest's root.
+static const GuestSockets sockets = {
+    .memory = &worker.space.memory, .files = &worker.files, .unlock = block_begin, .lock = block_end};
 
 static int64_t host_result(int64_t result) { return result < 0 ? -(int64_t)errno : result; }
 
@@ -655,6 +666,7 @@ static int64_t operation(KernelTask *task, GuestOperation op, const uint64_t arg
     case GUEST_GETRANDOM: return blocking_syscall(task, SYS_getrandom, args);
     case GUEST_YIELD: return host_result(sched_yield());
     default:
+        if (op >= GUEST_SOCKET && op <= GUEST_RECVMSG) return guest_socket_operation(&sockets, op, args);
         return -LINUX_ENOSYS;
     }
 }
@@ -779,6 +791,20 @@ static void mount_file_systems(void) {
     if (!worker.root.confined && getcwd(directory, sizeof(directory))) kernel_files_chdir(files, directory);
 }
 
+// ELFRUN_EGRESS says where the guest's network traffic goes (kernel_egress_parse); unset, it goes
+// directly. The setting may hold a proxy's credentials, so it leaves the environment the guest
+// starts with, and its text is wiped from the worker's memory.
+static void configure_egress(void) {
+    char *spec = getenv("ELFRUN_EGRESS");
+    const char *message = kernel_egress_parse(spec, &worker.egress);
+    if (message) fail(message);
+    host_instance.egress = kernel_egress_of(&worker.egress);
+    if (spec) {
+        memset(spec, 0, strlen(spec));
+        unsetenv("ELFRUN_EGRESS");
+    }
+}
+
 // The lowest address any mapping of this process starts at. The worker (a PIE), its heap,
 // libraries and stacks all lie above it, and the kernel places later host mappings top-down
 // below the stack, far above it. Guest memory goes below it.
@@ -830,6 +856,7 @@ int main(int argc, char **argv) {
     pthread_mutex_lock(&worker.lock);
     guest_fd_table_init(&worker.files);
     host_events_init(&worker.files, &block_hooks);
+    configure_egress();
     mount_file_systems();
     install_standard_streams();
 
