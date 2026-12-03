@@ -125,6 +125,22 @@ static int64_t change_mode(const char *path, uint32_t mode) {
     return call(GUEST_FCHMODAT, CWD, guest_string(path), mode, 0, 0);
 }
 
+// The d_ino directory `path` lists for `name`; 0 when it does not list it.
+static uint64_t listed_inode(const char *path, const char *name) {
+    int64_t fd = open_path(path, KOPEN_RDONLY | KOPEN_DIRECTORY, 0);
+    uint64_t buffer = guest_alloc(4096), ino = 0;
+    int64_t length = fd >= 0 ? call(GUEST_GETDENTS, (uint64_t)fd, buffer, 4096, 0, 0) : 0;
+    for (int64_t offset = 0; offset < length;) {
+        const unsigned char *record = (const unsigned char *)host(buffer) + offset;
+        uint16_t size;
+        memcpy(&size, record + 16, 2);
+        if (!strcmp((const char *)record + 19, name)) memcpy(&ino, record, sizeof(ino));
+        offset += size;
+    }
+    close_fd(fd);
+    return ino;
+}
+
 // ---- Tests --------------------------------------------------------------------------------------
 
 static void test_merge(void) {
@@ -180,6 +196,11 @@ static void test_stat(void) {
     CHECK_EQ(stat_fd(fd, &after), 0);
     CHECK(before.st_ino == after.st_ino && before.st_dev == after.st_dev);
     close_fd(fd);
+    // readdir agrees with stat, for a merged directory and a file.
+    CHECK_EQ(stat_path("/bin", &before), 0);
+    CHECK_EQ(listed_inode("/", "bin"), before.st_ino);
+    CHECK_EQ(stat_path("/bin/sh", &before), 0);
+    CHECK_EQ(listed_inode("/bin", "sh"), before.st_ino);
     // statfs is the upper layer's, as an overlay.
     uint64_t buffer = guest_alloc(sizeof(LinuxStatfs));
     CHECK_EQ(call(GUEST_STATFS, guest_string("/bin"), buffer, 0, 0, 0), 0);

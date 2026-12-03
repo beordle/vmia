@@ -208,7 +208,7 @@ static void check_tmpfs(KernelVfs *vfs, GuestFdTable *table) {
     CHECK_EQ(try_unlink("/tmp/b", 1), 0);
     // The removed directory is still open: it has no path and takes no new entries.
     CHECK(kernel_files_directory_path(&files, dir, buffer, sizeof(buffer)) < 0);
-    CHECK_EQ(kernel_tmpfs_ops.mkdir(&vfs->tmp, (KernelFsNode){(uintptr_t)0}, "b/c", 0755), -LINUX_ENOENT);
+    CHECK_EQ(kernel_tmpfs_ops.mkdir(&vfs->tmp, (KernelFsNode){0, 0}, "b/c", 0755), -LINUX_ENOENT);
     guest_fd_close(table, dir);
 
     KernelStatfs statfs;

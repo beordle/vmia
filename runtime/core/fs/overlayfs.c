@@ -337,6 +337,13 @@ static int list_merged(const KernelOverlayFs *fs, const char *path, unsigned mer
         size_t next = index + 1;
         while (next < out->count && !strcmp(out->entries[next].name, out->entries[index].name)) ++next;
         Entry top = out->entries[index];
+        // A directory that layers below have too merges them: its d_ino is the bottom one's, as
+        // stat gives it (fill_stat).
+        for (size_t other = index + 1; other < next; ++other) {
+            const Entry *below = &out->entries[other];
+            if (top.type != KERNEL_DT_DIR || below->whiteout || below->type != KERNEL_DT_DIR) break;
+            top.ino = below->ino;
+        }
         for (size_t other = index + 1; other < next; ++other) free(out->entries[other].name);
         if (top.whiteout || !top.name[0]) free(top.name);
         else out->entries[kept++] = top;
