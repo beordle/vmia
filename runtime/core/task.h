@@ -77,6 +77,14 @@ typedef struct KernelProcess {
     _Atomic uint32_t routes_lock;
     // Set while the host stops every thread for a snapshot (KERNEL_STOP_PARK, kernel_signal_thaw).
     _Atomic uint32_t freezing;
+    // Job control, on a host that leaves stops to the kernel (HostProc.job_stopped;
+    // core/sys_signal.c, "Stops"): the signal the process is stopped by (0 while it runs), set
+    // when a stop is continued until the continue is reported, the SIGCONTs it got so far, and
+    // that count when each stop signal (SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU) was last sent.
+    _Atomic uint32_t job_stop;
+    _Atomic uint32_t job_continued;
+    _Atomic uint32_t continues;
+    _Atomic uint32_t stop_sent[4];
     // The locks its system calls take (core/kernel_lock.h). Zeroed, they are in
     // KERNEL_LOCKS_HOST mode: the worker locks for itself.
     KernelLocks locks;

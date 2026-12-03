@@ -143,11 +143,18 @@ enum {
     // is. The host queues a signal for another process only with a negative si_code, so it goes
     // as SI_QUEUE, and si_errno holds GUEST_SIGINFO_TAG in its upper half, the guest's code
     // (biased, for the negative ones) and whether it is for one thread. guest_record undoes it.
+    // Job control's signals (SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU, SIGCONT) go as
+    // LINUX_KICK_SIGNAL, which every worker catches, with the guest's signal in GUEST_SIGINFO_JOB
+    // (job_signals): a host SIGSTOP would stop the receiver wherever it is, its locks held
+    // (core/sys_signal.c, "Stops"), and the host delivers the standard signals lowest first, a
+    // SIGCONT before the stop sent ahead of it; one real-time signal keeps them in order.
     GUEST_SIGINFO_TAG = 0x4b43,
     GUEST_SIGINFO_TAG_SHIFT = 16,
     GUEST_SIGINFO_CODE = 0xfff,
     GUEST_SIGINFO_BIAS = 0x800,
     GUEST_SIGINFO_THREAD = 0x1000,
+    GUEST_SIGINFO_JOB_SHIFT = 13,
+    GUEST_SIGINFO_JOB = 0x7 << GUEST_SIGINFO_JOB_SHIFT,
 };
 // The guest's window is [GUEST_BASE, MM_ARENA_END): core/mm.h's arena, where the guest's memory
 // goes unless it names an address, and below it room for fixed-address programs and MAP_FIXED.
@@ -399,6 +406,15 @@ static int terminal_signal(int signal) {
     return signal == SIGINT || signal == SIGQUIT || signal == SIGTSTP || signal == SIGWINCH;
 }
 
+// The signals that go as LINUX_KICK_SIGNAL, by their GUEST_SIGINFO_JOB value (0: none).
+static const int job_signals[] = {0, SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU, SIGCONT};
+
+static uint32_t job_signal_index(int signal) {
+    for (uint32_t index = 1; index < sizeof(job_signals) / sizeof(job_signals[0]); ++index)
+        if (job_signals[index] == signal) return index;
+    return 0;
+}
+
 // The guest's siginfo of host signal `signal` with `info`, and whether it is for one thread.
 static LinuxSignalfdSiginfo guest_record(int signal, const siginfo_t *info, int *to_thread) {
     LinuxSigInfo raw; // the host's siginfo_t is Linux's
@@ -410,6 +426,8 @@ static LinuxSignalfdSiginfo guest_record(int signal, const siginfo_t *info, int 
         raw.code = (int32_t)(word & GUEST_SIGINFO_CODE) - GUEST_SIGINFO_BIAS;
         raw.error = 0;
         kernel_siginfo_decode(&raw, &record);
+        uint32_t job = (word & GUEST_SIGINFO_JOB) >> GUEST_SIGINFO_JOB_SHIFT;
+        if (job && job < sizeof(job_signals) / sizeof(job_signals[0])) record.ssi_signo = (uint32_t)job_signals[job];
         *to_thread = (word & GUEST_SIGINFO_THREAD) != 0;
         return record;
     }
@@ -493,17 +511,9 @@ static void route_signal(int signal, HostSignalRoute route) {
     host_sigaction(signal, &action, NULL);
 }
 
-// The host's default action, which is Linux's: the signal is raised on this thread with it.
-// Returns once the process is continued, when the action was to stop it. A stop is SIGSTOP's:
-// the host drops SIGTSTP, SIGTTIN and SIGTTOU in a host group it sees as orphaned, which every
-// worker's is when the instance runs as a host session leader's (setsid), whatever the guest's
-// groups are. The kernel decided to stop, and reports the guest's signal (kernel_ptable_stopping).
+// The host's default action, which is Linux's: the signal is raised on this thread with it. Never
+// a stop: the kernel parks a stopped process itself (job_stopped).
 static void default_action(int signal) {
-    if (signal == SIGTSTP || signal == SIGTTIN || signal == SIGTTOU) signal = SIGSTOP;
-    if (signal == SIGSTOP) {
-        syscall(SYS_tgkill, getpid(), gettid(), SIGSTOP);
-        return;
-    }
     HostSigaction action = {.handler = SIG_DFL}, previous;
     host_sigaction(signal, &action, &previous);
     uint64_t unblock = UINT64_C(1) << (signal - 1), mask;
@@ -558,6 +568,11 @@ static long queue_guest_signal(HostSignalTarget kind, pid_t target, pid_t group,
     queued.error = (int32_t)((uint32_t)GUEST_SIGINFO_TAG << GUEST_SIGINFO_TAG_SHIFT | ((uint32_t)(info->ssi_code + GUEST_SIGINFO_BIAS) & GUEST_SIGINFO_CODE) |
                              (kind == HOST_SIGNAL_THREAD ? GUEST_SIGINFO_THREAD : 0));
     int signal = (int)info->ssi_signo;
+    uint32_t job = job_signal_index(signal);
+    if (job) {
+        queued.error |= (int32_t)(job << GUEST_SIGINFO_JOB_SHIFT);
+        queued.signo = signal = LINUX_KICK_SIGNAL;
+    }
     if (kind == HOST_SIGNAL_PROCESS) return syscall(SYS_rt_sigqueueinfo, target, signal, &queued);
     return syscall(SYS_rt_tgsigqueueinfo, group ? group : getpid(), target, signal, &queued);
 }
@@ -571,8 +586,18 @@ static int64_t send_signal(KernelTask *sender, HostSignalTarget kind, int32_t ta
     return host_result(queue_guest_signal(kind, target, group, info));
 }
 
-static const HostProc host_proc = {
-    .route_signal = route_signal, .default_action = default_action, .send_signal = send_signal};
+// The process stopped by `signal`, or continued (0), in the kernel (core/sys_signal.c, "Stops"):
+// guest pid 1's tells the broker, its host parent, which follows a stop of the terminal's (^Z) so
+// that the caller's shell sees its job stop (linux/broker.c, follow_first).
+static void job_stopped(int signal) {
+    (void)signal;
+    if (worker.process.pid == 1) kill(getppid(), SIGCHLD);
+}
+
+static const HostProc host_proc = {.route_signal = route_signal,
+                                   .default_action = default_action,
+                                   .send_signal = send_signal,
+                                   .job_stopped = job_stopped};
 
 // ---- Signal-driven I/O (core/fasync.h) ---------------------------------------------------------
 //

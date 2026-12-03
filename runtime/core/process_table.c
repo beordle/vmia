@@ -679,17 +679,18 @@ int32_t kernel_ptable_host_exited(KernelProcessTable *table, int64_t host, int32
     return found;
 }
 
-void kernel_ptable_stopping(KernelProcessTable *table, int32_t pid, int signal) {
-    KernelPidRecord *process = table ? peek_process(table->records, pid) : NULL;
-    if (process) __atomic_store_n(&process->stop_signal, (uint32_t)signal, __ATOMIC_RELEASE);
+int kernel_ptable_stop_signal(KernelProcessTable *table, int32_t pid) {
+    lock(table);
+    const KernelPidRecord *process = live_process(table->records, pid);
+    int signal = process && process->state == KERNEL_PID_STOPPED ? (process->status >> 8) & 0xff : 0;
+    unlock(table);
+    return signal;
 }
 
-int kernel_ptable_stopped(KernelProcessTable *table, int32_t pid, int signal) {
+void kernel_ptable_stopped(KernelProcessTable *table, int32_t pid, int signal) {
     Notices notices = {.count = 0};
     lock(table);
     KernelPidRecord *process = live_process(table->records, pid);
-    uint32_t own = process ? __atomic_exchange_n(&process->stop_signal, 0, __ATOMIC_ACQ_REL) : 0;
-    if (process && signal && own) signal = (int)own;
     if (process && signal) {
         process->state = KERNEL_PID_STOPPED;
         process->status = (signal << 8) | 0x7f;
@@ -703,7 +704,6 @@ int kernel_ptable_stopped(KernelProcessTable *table, int32_t pid, int signal) {
     }
     unlock(table);
     deliver(table, &notices);
-    return signal;
 }
 
 int kernel_ptable_flag(KernelProcessTable *table, int32_t pid, unsigned flag, int set) {
