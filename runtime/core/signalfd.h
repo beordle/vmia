@@ -1,0 +1,24 @@
+#ifndef ELF_RUNTIME_CORE_SIGNALFD_H
+#define ELF_RUNTIME_CORE_SIGNALFD_H
+
+// signalfd: a file that takes its process's pending signals in its mask, the reading thread's
+// own first (kernel_current), as rt_sigtimedwait would. Its readiness follows the signals
+// posted: the host calls kernel_signalfd_wake when it can (not in a signal handler: it takes
+// locks), usually from HostThread.signal_posted.
+
+#include "fd_table.h"
+#include "task.h"
+
+// signalfd4(old_fd, mask, flags): a new signalfd of `process`, or new settings for old_fd.
+int64_t kernel_signalfd(GuestFdTable *files, KernelProcess *process, int old_fd, uint64_t mask, unsigned flags);
+
+// A signal was posted to `process` or one of its threads: its signalfds look again.
+void kernel_signalfd_wake(KernelProcess *process);
+
+int kernel_signalfd_is_resource(GuestFdResource resource);
+#ifndef _WIN32
+// A pipe end that is readable while the signalfd is, for hosts that poll host descriptors.
+int kernel_signalfd_notify_fd(GuestFdResource resource);
+#endif
+
+#endif

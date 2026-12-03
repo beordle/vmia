@@ -23,11 +23,11 @@
 // until it calls execve or exits (start_vfork). execve replaces the guest program in this
 // worker (linux/program.h).
 //
-// Signals go through the host: the worker gives the host the guest's dispositions (route_signal),
-// so the host carries out default actions and ignores signals itself, and its handler posts the
-// signals the guest catches to the kernel (core/sys_signal.h), which delivers them when a system
-// call ends. Signals the engine handles (faults) are not the guest's yet: a fault ends the
-// process with its signal.
+// Signals go through the host: it ignores the ones the guest ignores (route_signal), and its
+// handler posts the others to the kernel (core/sys_signal.h), which carries out default actions
+// as they arrive and delivers the rest when a system call ends. The guest's kill and the like are
+// the host's (send_signal). Signals the engine handles (faults) are not the guest's yet: a fault
+// ends the process with its signal.
 
 #include "engine.h"
 #include "memory.h"
@@ -226,7 +226,7 @@ static void catch_signal(int signal, siginfo_t *info, void *context) {
     (void)context;
     int saved_errno = errno;
     LinuxGuestThread *thread = linux_thread_current();
-    KernelTask *task = thread && info->si_code == SI_TKILL ? &worker_thread(thread)->task : NULL;
+    KernelTask *task = thread ? &worker_thread(thread)->task : NULL;
     // The host's siginfo is Linux's: its fields go over as they are.
     LinuxSignalfdSiginfo record = {
         .ssi_signo = (uint32_t)signal,
@@ -242,7 +242,8 @@ static void catch_signal(int signal, siginfo_t *info, void *context) {
         .ssi_tid = (uint32_t)info->si_timerid,
         .ssi_overrun = (uint32_t)info->si_overrun,
     };
-    kernel_signal_post(&worker.process, task, &record);
+    kernel_signal_post(&worker.process, task, info->si_code == SI_TKILL ? HOST_SIGNAL_THREAD : HOST_SIGNAL_PROCESS,
+                       &record);
     errno = saved_errno;
 }
 
@@ -280,13 +281,9 @@ static void host_sigaction(int signal, const HostSigaction *update, HostSigactio
 static void route_signal(int signal, HostSignalRoute route) {
     // SIGKILL and SIGSTOP have no disposition; the engine's signals stay the engine's.
     if (signal == SIGKILL || signal == SIGSTOP || engine_signal(signal)) return;
-    HostSigaction action = {.handler = route == HOST_SIGNAL_IGNORE ? SIG_IGN : SIG_DFL};
-    if (route == HOST_SIGNAL_CATCH) {
-        // No SA_RESTART: a host call it interrupts returns EINTR, and the kernel decides.
-        action.handler = (void *)catch_signal;
-        action.flags = SA_SIGINFO | SA_ONSTACK;
-        action.mask = ~UINT64_C(0);
-    }
+    // No SA_RESTART: a host call it interrupts returns EINTR, and the kernel decides.
+    HostSigaction action = {.handler = (void *)catch_signal, .flags = SA_SIGINFO | SA_ONSTACK, .mask = ~UINT64_C(0)};
+    if (route == HOST_SIGNAL_IGNORE) action = (HostSigaction){.handler = SIG_IGN};
     host_sigaction(signal, &action, NULL);
 }
 
@@ -308,13 +305,23 @@ static _Noreturn void die_by_signal(int signal) {
     _exit(128 + signal);
 }
 
-static int wait_signal(KernelProcess *process, uint32_t seen, int64_t timeout_ns) {
-    struct timespec timeout = {.tv_sec = timeout_ns / 1000000000, .tv_nsec = timeout_ns % 1000000000};
+static int64_t monotonic_ns(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (int64_t)now.tv_sec * 1000000000 + now.tv_nsec;
+}
+
+static int wait_signal(KernelProcess *process, uint32_t seen, int64_t *timeout_ns) {
+    int64_t start = timeout_ns ? monotonic_ns() : 0;
+    struct timespec timeout = {0};
+    if (timeout_ns && *timeout_ns > 0)
+        timeout = (struct timespec){.tv_sec = *timeout_ns / 1000000000, .tv_nsec = *timeout_ns % 1000000000};
     block_begin();
     long result = syscall(SYS_futex, (uint32_t *)&process->signal_events, FUTEX_WAIT_PRIVATE, seen,
-                          timeout_ns < 0 ? NULL : &timeout, NULL, 0);
+                          timeout_ns ? &timeout : NULL, NULL, 0);
     int error = errno;
     block_end();
+    if (timeout_ns) *timeout_ns -= monotonic_ns() - start;
     return result < 0 && error == ETIMEDOUT ? -LINUX_ETIMEDOUT : 0;
 }
 
@@ -323,7 +330,25 @@ static void signal_posted(KernelProcess *process) {
 }
 
 static const HostThread host_thread = {.wait_signal = wait_signal, .signal_posted = signal_posted};
-static const HostProc host_proc = {.route_signal = route_signal, .default_action = default_action};
+// The host's kill, tkill, tgkill, rt_sigqueueinfo and rt_tgsigqueueinfo: the receiver's
+// dispositions route the signal (route_signal), this process's included.
+static int64_t send_signal(KernelTask *sender, HostSignalTarget kind, int32_t target, int32_t group,
+                           const LinuxSignalfdSiginfo *info) {
+    (void)sender;
+    int signal = (int)info->ssi_signo;
+    LinuxSigInfo queued;
+    kernel_siginfo_encode(info, &queued); // the host's siginfo_t is Linux's
+    long result;
+    if (info->ssi_code == LINUX_SI_USER) result = kill(target, signal);
+    else if (info->ssi_code == LINUX_SI_TKILL) result = group ? syscall(SYS_tgkill, group, target, signal) :
+                                                               syscall(SYS_tkill, target, signal);
+    else if (kind == HOST_SIGNAL_PROCESS) result = syscall(SYS_rt_sigqueueinfo, target, signal, &queued);
+    else result = syscall(SYS_rt_tgsigqueueinfo, group, target, signal, &queued);
+    return host_result(result);
+}
+
+static const HostProc host_proc = {
+    .route_signal = route_signal, .default_action = default_action, .send_signal = send_signal};
 static const Host host_system = {.thread = &host_thread, .proc = &host_proc};
 
 // The guest starts with the host's ignored signals ignored, as a program execve starts does, and
@@ -502,6 +527,7 @@ static void forget_vfork_parents(void) {
 // The calling thread is now the only one of a new host process.
 static void become_child_process(KernelTask *task) {
     task_thread(task)->guest.tid = (uint32_t)gettid();
+    worker.process.pid = getpid();
     worker.live_threads = 1;
     forget_vfork_parents();
     kernel_signal_on_fork(task);
@@ -579,17 +605,6 @@ static int64_t exec_program(KernelTask *task, const uint64_t args[6]) {
     abort(); // enter does not return
 }
 
-// kill, tkill and tgkill (GUEST_KILL, core/guest.h): the host's, which routes the signal by the
-// receiver's dispositions (route_signal), this process's included.
-static int64_t send_signal(const uint64_t args[6]) {
-    int target = (int)args[0], signal_number = (int)args[1];
-    if (signal_number < 0 || signal_number > SIGNAL_COUNT) return -LINUX_EINVAL;
-    long result = args[2] == GUEST_SIGNAL_KILL ? kill(target, signal_number) :
-                  args[2] == GUEST_SIGNAL_TKILL ? syscall(SYS_tkill, target, signal_number) :
-                  syscall(SYS_tgkill, (int)args[3], target, signal_number);
-    return host_result(result);
-}
-
 static int64_t operation(KernelTask *task, GuestOperation op, const uint64_t args[6]) {
     LinuxGuestThread *thread = &task_thread(task)->guest;
     switch (op) {
@@ -610,7 +625,6 @@ static int64_t operation(KernelTask *task, GuestOperation op, const uint64_t arg
     case GUEST_FORK: return fork_process(task, args);
     case GUEST_EXECVE: return exec_program(task, args);
     case GUEST_WAIT: return blocking_syscall(task, SYS_wait4, args);
-    case GUEST_KILL: return send_signal(args);
     case GUEST_PIPE: return make_pipe(args[0], args[1]);
     case GUEST_CLOCK_GETTIME: case GUEST_CLOCK_GETRES: case GUEST_GETTIMEOFDAY: case GUEST_TIME:
         return linux_clock_operation(memory(), op, args, sample_clock);
@@ -784,7 +798,8 @@ int main(int argc, char **argv) {
     if (guest_limit > GUEST_TOP) guest_limit = GUEST_TOP;
     linux_memory_init(&worker.space, GUEST_BASE, guest_limit);
     worker.process = (KernelProcess){
-        .machine = GUEST_X86_64, .abi = &guest_abi_x86_64, .host = &host_system, .memory = &worker.space.memory};
+        .machine = GUEST_X86_64, .pid = getpid(), .abi = &guest_abi_x86_64, .host = &host_system,
+        .memory = &worker.space.memory};
     inherit_dispositions(&worker.process);
     if ((size_t)sysconf(_SC_PAGESIZE) != memory()->page_size) fail("the host page size is not 4 KiB");
 

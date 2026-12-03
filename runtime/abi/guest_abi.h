@@ -19,6 +19,7 @@ typedef struct {
     int signal;
     LinuxSigAction action;
     LinuxSignalfdSiginfo info;
+    uint64_t restorer;     // where the handler returns to: SA_RESTORER's, or the vDSO's; 0 for none
     uint64_t saved_mask;   // the mask sigreturn restores
     uint64_t stack;        // where the frame goes: the top of the alternate stack, or 0 for below sp
     LinuxStackT altstack;  // the thread's, for uc_stack
@@ -43,8 +44,7 @@ typedef struct GuestAbi {
     // Makes `regs` execute system call `number` again: back to the instruction, the number restored.
     void (*syscall_restart)(GuestContext *regs, uint64_t number);
     GuestRestart (*restart_kind)(uint64_t number);
-    // Writes the frame on the guest's stack and points `regs` at the handler, which starts with
-    // the processor's initial floating-point state. 0 or -EFAULT.
+    // Writes the frame on the guest's stack and points `regs` at the handler. 0 or -EFAULT.
     int (*signal_frame_push)(const GuestMemory *memory, GuestContext *regs, const KernelSignalDelivery *delivery);
     // rt_sigreturn: `regs` as the frame at its stack pointer saved them, with the mask and the
     // alternate stack it saved. 0 or -EFAULT.
@@ -52,5 +52,6 @@ typedef struct GuestAbi {
 } GuestAbi;
 
 extern const GuestAbi guest_abi_x86_64;
+extern const GuestAbi guest_abi_aarch64;
 
 #endif

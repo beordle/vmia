@@ -17,6 +17,9 @@ struct GuestAbi;
 
 typedef struct KernelProcess {
     GuestMachine machine;
+    // The guest's pid: what getpid returns, and the sender of the signals it sends. The worker
+    // keeps it current (a fork child has its own).
+    int32_t pid;
     // The guest architecture's ABI (abi/guest_abi.h) and the host's primitives (core/host.h).
     // Without them, core/ leaves what needs them to the worker's operations: signal delivery,
     // rt_sigreturn, sigaltstack, sigsuspend, pause and rt_sigpending.
@@ -29,8 +32,12 @@ typedef struct KernelProcess {
     // to the process rather than one of its threads; and a counter of signals posted, which
     // threads waiting for one watch (HostThread.wait_signal).
     LinuxSigAction actions[64];
+    uint64_t vdso_sigreturn; // where handlers without SA_RESTORER return: the vDSO's trampoline, or 0
     KernelSignalQueue shared_pending;
     _Atomic uint32_t signal_events;
+    // Its signalfds (core/signalfd.h), which take its signals; a spin lock guards the list.
+    struct KernelSignalfd *signalfds;
+    _Atomic uint32_t signalfds_lock;
 } KernelProcess;
 
 typedef struct KernelTask {
@@ -46,5 +53,9 @@ typedef struct KernelTask {
     uint64_t saved_mask;
     int has_saved_mask;
 } KernelTask;
+
+// The task whose system call this host thread runs (Linux's `current`): set as each call enters
+// core/ (linux_*_syscall), for what is not handed the task, such as a signalfd's read.
+extern _Thread_local KernelTask *kernel_current;
 
 #endif

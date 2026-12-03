@@ -282,7 +282,7 @@ def main():
         data += f'    {{{name}_sha256, {name}_sites, {site_count}, {int(name == "alpine_musl")}}},\n'
     (directory / 'static_profile.h').write_text(data + '};\n', encoding='ascii')
 
-    sources, includes = runtime_manifest(runtime, 'core', 'host-win32', 'windows-common', 'windows-x64')
+    sources, includes = runtime_manifest(runtime, 'core', 'host-win32', 'abi-x86_64', 'windows-common', 'windows-x64')
     command = [args.zig, 'cc', '-target', 'x86_64-windows-gnu', '-municode',
                '-std=c11', '-O2', '-Wall', '-Wextra', '-Werror', '-Wl,--stack,4194304',
                '-I', str(directory), '-I', str(runtime),

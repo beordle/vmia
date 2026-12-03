@@ -13,15 +13,14 @@ static int ignored_by_default(int signal) {
     return signal == SIGCHLD_ || signal == SIGCONT_ || signal == SIGURG_ || signal == SIGWINCH_;
 }
 
-static HostSignalRoute route_of(const LinuxSigAction *action) {
-    return action->handler == KERNEL_SIG_DFL ? HOST_SIGNAL_DEFAULT :
-           action->handler == KERNEL_SIG_IGN ? HOST_SIGNAL_IGNORE : HOST_SIGNAL_CATCH;
-}
-
+// The host catches every signal the guest does not ignore, the ones with a default action
+// included: the kernel decides what they do when they arrive (kernel_signal_post), since a
+// thread that blocks one keeps it pending.
 static void route(KernelProcess *process, int signal) {
     const Host *host = process->host;
     if (host && host->proc && host->proc->route_signal)
-        host->proc->route_signal(signal, route_of(kernel_signal_action(process, signal)));
+        host->proc->route_signal(signal, kernel_signal_action(process, signal)->handler == KERNEL_SIG_IGN ?
+                                         HOST_SIGNAL_IGNORE : HOST_SIGNAL_CATCH);
 }
 
 void kernel_signal_route_all(KernelProcess *process) {
@@ -85,11 +84,44 @@ void kernel_signal_on_fork(KernelTask *task) {
 
 // ---- Pending signals ----------------------------------------------------------------------------
 
-void kernel_signal_post(KernelProcess *process, KernelTask *task, const LinuxSignalfdSiginfo *info) {
-    if (info->ssi_signo < 1 || info->ssi_signo > 64) return;
-    kernel_signal_queue_post(task ? &task->pending : &process->shared_pending, info);
-    atomic_fetch_add_explicit(&process->signal_events, 1, memory_order_release);
-    if (process->host && process->host->thread) process->host->thread->signal_posted(process);
+// Whether core/ has what signal delivery needs; the worker's operations answer the system calls
+// otherwise.
+static int delivers(const KernelProcess *process) {
+    return process->abi && process->host && process->host->thread && process->host->proc;
+}
+
+// The host carries out the default action of `signal`, which ends the process unless it stops it.
+static void default_action(KernelProcess *process, int signal) {
+    if (!ignored_by_default(signal)) process->host->proc->default_action(signal);
+}
+
+// What a signal does as it arrives, as Linux decides when it is sent (sig_ignored,
+// complete_signal): one the receiving thread blocks waits, whatever its disposition, for the
+// thread may take it with sigtimedwait or unblock it once its handler is back; an ignored one is
+// dropped; one whose default action ends or stops the process does so at once. Whatever is left
+// waits to be delivered. 1 when the signal is to be pending.
+static int arrives(KernelProcess *process, const KernelTask *receiver, int signal) {
+    if (!delivers(process) || (receiver && (receiver->signal_mask & signal_bit(signal)))) return 1;
+    uint64_t handler = kernel_signal_action(process, signal)->handler;
+    if (handler == KERNEL_SIG_IGN) return 0;
+    if (handler != KERNEL_SIG_DFL) return 1;
+    default_action(process, signal);
+    return 0;
+}
+
+int kernel_signal_post(KernelProcess *process, KernelTask *task, HostSignalTarget to, const LinuxSignalfdSiginfo *info) {
+    int signal = (int)info->ssi_signo;
+    if (signal < 1 || signal > 64 || !arrives(process, task, signal)) return 0;
+    KernelSignalQueue *queue = task && to == HOST_SIGNAL_THREAD ? &task->pending : &process->shared_pending;
+    int posted = kernel_signal_queue_post(queue, info);
+    // With no room for its siginfo, kill's signal is still pending: one of its number is (Linux
+    // loses the info); a queued one fails.
+    if (posted < 0) return info->ssi_code == LINUX_SI_USER ? 0 : -LINUX_EAGAIN;
+    if (posted) {
+        atomic_fetch_add_explicit(&process->signal_events, 1, memory_order_release);
+        if (process->host && process->host->thread) process->host->thread->signal_posted(process);
+    }
+    return 0;
 }
 
 uint64_t kernel_signal_deliverable(const KernelTask *task) {
@@ -98,10 +130,9 @@ uint64_t kernel_signal_deliverable(const KernelTask *task) {
     return pending & ~task->signal_mask;
 }
 
-// The next signal to deliver: the thread's own before the process's, each the lowest-numbered
-// first, as Linux takes them.
-static int take_signal(KernelTask *task, LinuxSignalfdSiginfo *info) {
-    uint64_t wanted = ~task->signal_mask;
+// The signal in `wanted` the thread takes next: its own before the process's, each the
+// lowest-numbered first, as Linux takes them.
+static int take_signal(KernelTask *task, uint64_t wanted, LinuxSignalfdSiginfo *info) {
     int signal = kernel_signal_queue_take(&task->pending, wanted, info);
     return signal ? signal : kernel_signal_queue_take(&task->process->shared_pending, wanted, info);
 }
@@ -113,11 +144,6 @@ static int on_altstack(const KernelTask *task, uint64_t sp) {
     return stack->ss_size && sp > stack->ss_sp && sp - stack->ss_sp <= stack->ss_size; // it grows down
 }
 
-// The host carries out the default action of `signal`, which ends the process unless it stops it.
-static void default_action(KernelProcess *process, int signal) {
-    if (!ignored_by_default(signal)) process->host->proc->default_action(signal);
-}
-
 // Enters the handler of `signal`: its frame on the guest's stack, the handler's mask in force.
 // Returns 0, or -EFAULT when the frame does not fit.
 static int enter_handler(KernelTask *task, GuestContext *regs, int signal, const LinuxSignalfdSiginfo *info) {
@@ -127,6 +153,7 @@ static int enter_handler(KernelTask *task, GuestContext *regs, int signal, const
         .signal = signal,
         .action = *action,
         .info = *info,
+        .restorer = action->flags & LINUX_SA_RESTORER ? action->restorer : process->vdso_sigreturn,
         .saved_mask = task->has_saved_mask ? task->saved_mask : task->signal_mask,
         .altstack = task->altstack,
     };
@@ -149,12 +176,6 @@ static int enter_handler(KernelTask *task, GuestContext *regs, int signal, const
     return 0;
 }
 
-// Whether the process has what core/'s signal delivery needs; the worker's operations answer
-// the system calls otherwise.
-static int delivers(const KernelProcess *process) {
-    return process->abi && process->host && process->host->thread && process->host->proc;
-}
-
 void kernel_syscall_exit(KernelTask *task, uint64_t number, int64_t result) {
     KernelProcess *process = task->process;
     GuestContext *regs = task->regs;
@@ -166,7 +187,7 @@ void kernel_syscall_exit(KernelTask *task, uint64_t number, int64_t result) {
     int interrupted = result == -LINUX_EINTR && restart != GUEST_RESTART_NEVER;
     LinuxSignalfdSiginfo info;
     int signal;
-    while ((signal = take_signal(task, &info))) {
+    while ((signal = take_signal(task, ~task->signal_mask, &info))) {
         const LinuxSigAction *action = kernel_signal_action(process, signal);
         if (action->handler == KERNEL_SIG_IGN) continue;
         if (action->handler == KERNEL_SIG_DFL) {
@@ -246,7 +267,7 @@ static int64_t wait_deliverable(KernelTask *task) {
     for (;;) {
         uint32_t seen = atomic_load_explicit(&process->signal_events, memory_order_acquire);
         if (kernel_signal_deliverable(task)) return -LINUX_EINTR;
-        process->host->thread->wait_signal(process, seen, -1);
+        process->host->thread->wait_signal(process, seen, NULL);
     }
 }
 
@@ -271,4 +292,91 @@ int64_t kernel_sigpending(KernelTask *task, uint64_t set, uint64_t sigsetsize) {
     uint64_t pending = (kernel_signal_queue_pending(&task->pending) |
                         kernel_signal_queue_pending(&task->process->shared_pending)) & task->signal_mask;
     return guest_copy_out(task->process->memory, set, &pending, sigsetsize) ? -LINUX_EFAULT : 0;
+}
+
+int64_t kernel_sigtimedwait(KernelTask *task, uint64_t set, uint64_t info, uint64_t timeout, uint64_t sigsetsize) {
+    enum { NANOSECONDS = 1000000000 };
+    KernelProcess *process = task->process;
+    if (!delivers(process)) return -LINUX_ENOSYS;
+    if (sigsetsize != sizeof(uint64_t)) return -LINUX_EINVAL;
+    uint64_t wanted;
+    if (guest_copy_in(process->memory, set, &wanted, sizeof(wanted))) return -LINUX_EFAULT;
+    wanted &= ~KERNEL_SIGNAL_UNBLOCKABLE;
+    int64_t remaining = 0, limit[2];
+    if (timeout) {
+        if (guest_copy_in(process->memory, timeout, limit, sizeof(limit))) return -LINUX_EFAULT;
+        if (limit[0] < 0 || limit[1] < 0 || limit[1] >= NANOSECONDS) return -LINUX_EINVAL;
+        remaining = limit[0] > INT64_MAX / NANOSECONDS - 1 ? INT64_MAX : limit[0] * NANOSECONDS + limit[1];
+    }
+    for (;;) {
+        uint32_t seen = atomic_load_explicit(&process->signal_events, memory_order_acquire);
+        LinuxSignalfdSiginfo taken;
+        int signal = take_signal(task, wanted, &taken);
+        if (signal) {
+            LinuxSigInfo out;
+            kernel_siginfo_encode(&taken, &out);
+            return info && guest_copy_out(process->memory, info, &out, sizeof(out)) ? -LINUX_EFAULT : signal;
+        }
+        // Another signal is deliverable: it interrupts the wait (kernel_syscall_exit).
+        if (kernel_signal_deliverable(task)) return -LINUX_EINTR;
+        if (timeout && remaining <= 0) return -LINUX_EAGAIN;
+        process->host->thread->wait_signal(process, seen, timeout ? &remaining : NULL);
+    }
+}
+
+// Sends signal `signal` with `info` through the host (HostProc.send_signal).
+static int64_t send_from(KernelTask *task, HostSignalTarget kind, int64_t target, int64_t group, uint64_t signal,
+                         LinuxSignalfdSiginfo *info) {
+    const Host *host = task->process->host;
+    if (signal > 64) return -LINUX_EINVAL;
+    if (kind == HOST_SIGNAL_PROCESS && target == INT32_MIN) return -LINUX_ESRCH; // no process group
+    if (!host || !host->proc || !host->proc->send_signal) return -LINUX_ENOSYS;
+    info->ssi_signo = (uint32_t)signal;
+    return host->proc->send_signal(task, kind, (int32_t)target, (int32_t)group, info);
+}
+
+// What kill and tkill send: who sent it.
+static LinuxSignalfdSiginfo sent_by(const KernelTask *task, int32_t code) {
+    return (LinuxSignalfdSiginfo){.ssi_code = code, .ssi_pid = (uint32_t)task->process->pid,
+                                  .ssi_uid = guest_effective_uid()};
+}
+
+int64_t kernel_kill(KernelTask *task, int64_t pid, uint64_t signal) {
+    LinuxSignalfdSiginfo info = sent_by(task, LINUX_SI_USER);
+    return send_from(task, HOST_SIGNAL_PROCESS, (int32_t)pid, 0, signal, &info);
+}
+
+int64_t kernel_tkill(KernelTask *task, int64_t tid, uint64_t signal) {
+    if ((int32_t)tid <= 0) return -LINUX_EINVAL;
+    LinuxSignalfdSiginfo info = sent_by(task, LINUX_SI_TKILL);
+    return send_from(task, HOST_SIGNAL_THREAD, (int32_t)tid, 0, signal, &info);
+}
+
+int64_t kernel_tgkill(KernelTask *task, int64_t tgid, int64_t tid, uint64_t signal) {
+    if ((int32_t)tid <= 0 || (int32_t)tgid <= 0) return -LINUX_EINVAL;
+    LinuxSignalfdSiginfo info = sent_by(task, LINUX_SI_TKILL);
+    return send_from(task, HOST_SIGNAL_THREAD, (int32_t)tid, (int32_t)tgid, signal, &info);
+}
+
+// rt_sigqueueinfo and rt_tgsigqueueinfo: the siginfo at `info`, to process `tgid` or its thread `tid`.
+static int64_t queue_info(KernelTask *task, HostSignalTarget kind, int64_t tgid, int64_t tid, uint64_t signal,
+                          uint64_t info) {
+    LinuxSigInfo in;
+    if (guest_copy_in(task->process->memory, info, &in, sizeof(in))) return -LINUX_EFAULT;
+    // Only the kernel sends the codes from 0 up, and tkill's, to another process
+    // (check_permission's rule for rt_sigqueueinfo).
+    if ((in.code >= 0 || in.code == LINUX_SI_TKILL) && (int32_t)tgid != task->process->pid) return -LINUX_EPERM;
+    LinuxSignalfdSiginfo queued;
+    kernel_siginfo_decode(&in, &queued);
+    return send_from(task, kind, kind == HOST_SIGNAL_THREAD ? (int32_t)tid : (int32_t)tgid,
+                kind == HOST_SIGNAL_THREAD ? (int32_t)tgid : 0, signal, &queued);
+}
+
+int64_t kernel_rt_sigqueueinfo(KernelTask *task, int64_t tgid, uint64_t signal, uint64_t info) {
+    return queue_info(task, HOST_SIGNAL_PROCESS, tgid, 0, signal, info);
+}
+
+int64_t kernel_rt_tgsigqueueinfo(KernelTask *task, int64_t tgid, int64_t tid, uint64_t signal, uint64_t info) {
+    if ((int32_t)tid <= 0 || (int32_t)tgid <= 0) return -LINUX_EINVAL;
+    return queue_info(task, HOST_SIGNAL_THREAD, tgid, tid, signal, info);
 }

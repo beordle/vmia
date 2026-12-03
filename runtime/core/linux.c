@@ -4,6 +4,7 @@
 #include "sys_file.h"
 #include "sys_task.h"
 #include "sys_signal.h"
+#include "signalfd.h"
 #include "task.h"
 
 #include <stdatomic.h>
@@ -448,13 +449,6 @@ static int64_t operate(KernelTask *task, const GuestHost *host, GuestOperation o
     if (host->kernel_files && kernel_files_handles(op))
         return kernel_files_operation(host->kernel_files, memory, op, args);
     return host->operation ? host->operation(task, op, args) : -LINUX_ENOSYS;
-}
-
-// kill, tkill and tgkill (GUEST_KILL, core/guest.h): `target` receives the signal, `group` is
-// tgkill's thread group.
-static int64_t send_signal(KernelTask *task, const GuestHost *host, GuestSignalKind kind, uint64_t target,
-                           uint64_t signal, uint64_t group) {
-    return operate(task, host, GUEST_KILL, (const uint64_t[6]){target, signal, kind, group});
 }
 
 // A tid word clone writes: 4 bytes, aligned, writable.
@@ -1028,14 +1022,10 @@ static int64_t chroot_guest(const GuestMemory *memory, uint64_t path_addr) {
 static int64_t signalfd_guest(KernelTask *task, const GuestHost *host,
                               const uint64_t args[6], int has_flags) {
     const GuestMemory *memory = task->process->memory;
-    if (!host->operation) return -LINUX_ENOSYS;
     if (args[2] != sizeof(uint64_t)) return -LINUX_EINVAL;
-    uint64_t mask = 0;
-    if (guest_memory_prefix(memory, (GuestAddress){args[1]}, sizeof(mask), GUEST_READ) != sizeof(mask))
-        return -LINUX_EFAULT;
-    memcpy(&mask, guest_memory_data(memory, args[1]), sizeof(mask));
-    uint64_t norm[6] = {args[0], mask, has_flags ? args[3] : 0, 0, 0, 0};
-    return operate(task, host, GUEST_SIGNALFD, norm);
+    uint64_t mask;
+    if (guest_copy_in(memory, args[1], &mask, sizeof(mask))) return -LINUX_EFAULT;
+    return kernel_signalfd(host->files, task->process, (int)(int32_t)args[0], mask, has_flags ? (unsigned)args[3] : 0);
 }
 
 static int64_t inotify_init_guest(const GuestHost *host, uint32_t flags) {
@@ -1154,17 +1144,17 @@ static GuestSyscallResult dispatch_aarch64(KernelTask *task, const GuestHost *ho
     case 124: return (GuestSyscallResult){.value = operate(task, host, GUEST_YIELD, args)};
     case 125: return (GuestSyscallResult){.value = (args[0] == 1 || args[0] == 2) ? 99 : 0}; // sched_get_priority_max
     case 126: return (GuestSyscallResult){.value = (args[0] == 1 || args[0] == 2) ? 1 : 0};  // sched_get_priority_min
-    case 129: return (GuestSyscallResult){.value = send_signal(task, host, GUEST_SIGNAL_KILL, args[0], args[1], 0)};
-    case 130: return (GuestSyscallResult){.value = send_signal(task, host, GUEST_SIGNAL_TKILL, args[0], args[1], 0)};
-    case 131: return (GuestSyscallResult){.value = send_signal(task, host, GUEST_SIGNAL_TGKILL, args[1], args[2], args[0])};
-    case 132: return (GuestSyscallResult){.value = operate(task, host, GUEST_SIGALTSTACK, args)};
-    case 133: return (GuestSyscallResult){.value = operate(task, host, GUEST_SIGSUSPEND, args)};
+    case 129: return (GuestSyscallResult){.value = kernel_kill(task, args[0], args[1])};
+    case 130: return (GuestSyscallResult){.value = kernel_tkill(task, args[0], args[1])};
+    case 131: return (GuestSyscallResult){.value = kernel_tgkill(task, args[0], args[1], args[2])};
+    case 132: return (GuestSyscallResult){.value = kernel_sigaltstack(task, args[0], args[1])};
+    case 133: return (GuestSyscallResult){.value = kernel_sigsuspend(task, args[0], args[1])};
     case 134: return (GuestSyscallResult){.value = kernel_sigaction(task, args[0], args[1], args[2], args[3])};
     case 135: return (GuestSyscallResult){.value = kernel_sigprocmask(task, args[0], args[1], args[2], args[3])};
-    case 136: return (GuestSyscallResult){.value = operate(task, host, GUEST_SIGPENDING, args)};
-    case 137: return (GuestSyscallResult){.value = operate(task, host, GUEST_SIGTIMEDWAIT, args)};
-    case 138: return (GuestSyscallResult){.value = operate(task, host, GUEST_RT_SIGQUEUEINFO,
-        (const uint64_t[6]){0, args[0], 0, args[1], args[2], 0})}; // rt_sigqueueinfo
+    case 136: return (GuestSyscallResult){.value = kernel_sigpending(task, args[0], args[1])};
+    case 137: return (GuestSyscallResult){.value = kernel_sigtimedwait(task, args[0], args[1], args[2], args[3])};
+    case 138: return (GuestSyscallResult){.value = kernel_rt_sigqueueinfo(task, args[0], args[1], args[2])};
+    case 139: return (GuestSyscallResult){.value = kernel_sigreturn(task)};
     case 140: return (GuestSyscallResult){.value = 0}; // setpriority
     case 141: return (GuestSyscallResult){.value = 20}; // getpriority (nice 0)
     case 144: return (GuestSyscallResult){.value = (uint32_t)args[0] == guest_effective_gid() ? 0 : -LINUX_EPERM};
@@ -1238,8 +1228,7 @@ static GuestSyscallResult dispatch_aarch64(KernelTask *task, const GuestHost *ho
     case 231: return (GuestSyscallResult){.value = 0}; // munlockall
     case 232: return (GuestSyscallResult){.value = operate(task, host, GUEST_MINCORE, args)};
     case 233: return (GuestSyscallResult){.value = operate(task, host, GUEST_MADVISE, args)};
-    case 240: return (GuestSyscallResult){.value = operate(task, host, GUEST_RT_SIGQUEUEINFO,
-        (const uint64_t[6]){1, args[0], args[1], args[2], args[3], 0})}; // rt_tgsigqueueinfo
+    case 240: return (GuestSyscallResult){.value = kernel_rt_tgsigqueueinfo(task, args[0], args[1], args[2], args[3])};
     case 242: return (GuestSyscallResult){.value = operate(task, host, GUEST_ACCEPT4, args)};
     case 260: return (GuestSyscallResult){.value = operate(task, host, GUEST_WAIT, args)};
     case 261: {
@@ -1327,7 +1316,7 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task, const GuestHost *hos
     case 59: return (GuestSyscallResult){.value = operate(task, host, GUEST_EXECVE, args)};
     case 60: return (GuestSyscallResult){.value = args[0] & 255, .exited = GUEST_EXIT_THREAD};
     case 61: return (GuestSyscallResult){.value = operate(task, host, GUEST_WAIT, args)};
-    case 62: return (GuestSyscallResult){.value = send_signal(task, host, GUEST_SIGNAL_KILL, args[0], args[1], 0)};
+    case 62: return (GuestSyscallResult){.value = kernel_kill(task, args[0], args[1])};
     case 63: return (GuestSyscallResult){.value = uname_guest(memory, (GuestAddress){args[0]}, "x86_64")};
     case 72: return (GuestSyscallResult){.value = fcntl_guest(task, host, GUEST_X86_64, args)};
     case 73: return (GuestSyscallResult){.value = operate(task, host, GUEST_FLOCK, args)};
@@ -1387,6 +1376,8 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task, const GuestHost *hos
     case 121: return (GuestSyscallResult){.value = operate(task, host, GUEST_GETPGID, args)};
     case 124: return (GuestSyscallResult){.value = operate(task, host, GUEST_GETSID, args)};
     case 127: return (GuestSyscallResult){.value = kernel_sigpending(task, args[0], args[1])};
+    case 128: return (GuestSyscallResult){.value = kernel_sigtimedwait(task, args[0], args[1], args[2], args[3])};
+    case 129: return (GuestSyscallResult){.value = kernel_rt_sigqueueinfo(task, args[0], args[1], args[2])};
     case 130: return (GuestSyscallResult){.value = kernel_sigsuspend(task, args[0], args[1])};
     case 131: return (GuestSyscallResult){.value = kernel_sigaltstack(task, args[0], args[1])};
     case 133: return (GuestSyscallResult){.value = operate(task, host, GUEST_MKNODAT,
@@ -1400,7 +1391,7 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task, const GuestHost *hos
         return (GuestSyscallResult){.value = -LINUX_EOPNOTSUPP};
     case 161: return (GuestSyscallResult){.value = chroot_guest(memory, args[0])};
     case 186: return (GuestSyscallResult){.value = operate(task, host, GUEST_GETTID, args)};
-    case 200: return (GuestSyscallResult){.value = send_signal(task, host, GUEST_SIGNAL_TKILL, args[0], args[1], 0)};
+    case 200: return (GuestSyscallResult){.value = kernel_tkill(task, args[0], args[1])};
     case 201: return (GuestSyscallResult){.value = operate(task, host, GUEST_TIME, args)};
     case 202: return (GuestSyscallResult){.value = operate(task, host, GUEST_FUTEX, args)};
     case 213:
@@ -1415,7 +1406,7 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task, const GuestHost *hos
     case 231: return (GuestSyscallResult){.value = args[0] & 255, .exited = GUEST_EXIT_PROCESS};
     case 232: return (GuestSyscallResult){.value = epoll_wait_guest(task, host, args, 4, 0)};
     case 233: return (GuestSyscallResult){.value = epoll_control(task, host, args, 4)};
-    case 234: return (GuestSyscallResult){.value = send_signal(task, host, GUEST_SIGNAL_TGKILL, args[1], args[2], args[0])};
+    case 234: return (GuestSyscallResult){.value = kernel_tgkill(task, args[0], args[1], args[2])};
     case 253: return (GuestSyscallResult){.value = inotify_init_guest(host, 0)};
     case 254: return (GuestSyscallResult){.value = inotify_add_watch_guest(host, (int)(uint32_t)args[0])};
     case 255: return (GuestSyscallResult){.value = inotify_rm_watch_guest(host, (int)(uint32_t)args[0])};
@@ -1454,6 +1445,7 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task, const GuestHost *hos
     case 292: return (GuestSyscallResult){.value = dup3_guest(host->files, args)};
     case 293: return (GuestSyscallResult){.value = operate(task, host, GUEST_PIPE, args)};
     case 294: return (GuestSyscallResult){.value = inotify_init_guest(host, (uint32_t)args[0])};
+    case 297: return (GuestSyscallResult){.value = kernel_rt_tgsigqueueinfo(task, args[0], args[1], args[2], args[3])};
     case 302: return (GuestSyscallResult){.value = prlimit_guest(task, host, args)};
     case 316: return (GuestSyscallResult){.value = operate(task, host, GUEST_RENAMEAT, args)};
     case 318: return (GuestSyscallResult){.value = operate(task, host, GUEST_GETRANDOM, args)};
@@ -1472,10 +1464,13 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task, const GuestHost *hos
 }
 
 GuestSyscallResult linux_aarch64_syscall(KernelTask *task, const GuestHost *host, const GuestSyscall *call) {
+    task->regs = call->regs;
+    kernel_current = task;
     return trace_return(GUEST_AARCH64, call, dispatch_aarch64(task, host, call));
 }
 
 GuestSyscallResult linux_x86_64_syscall(KernelTask *task, const GuestHost *host, const GuestSyscall *call) {
     task->regs = call->regs;
+    kernel_current = task;
     return trace_return(GUEST_X86_64, call, dispatch_x86_64(task, host, call));
 }

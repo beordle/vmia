@@ -6,9 +6,10 @@
 // delivery when a system call ends. The dispositions are the process's (KernelProcess.actions),
 // the mask, alternate stack and thread-directed signals the thread's (KernelTask).
 //
-// Signals come in through kernel_signal_post, which a host signal handler may call. The host
-// sends them where the guest's dispositions say (HostProc.route_signal): it carries out default
-// actions and ignores itself, and posts the signals the guest catches. They are delivered at the
+// Signals come in through kernel_signal_post, which a host signal handler may call: the host
+// catches every signal the guest does not ignore (HostProc.route_signal), and the kernel decides
+// as they arrive what they do, by the disposition and the receiving thread's mask. Signals the
+// guest sends go out through the host (HostProc.send_signal). They are delivered at the
 // end of a system call (kernel_syscall_exit), where the engine hands core/ the guest's registers:
 // the call is restarted or fails with EINTR, and a frame for each handler goes on the guest's
 // stack (GuestAbi.signal_frame_push), which rt_sigreturn takes off again.
@@ -52,9 +53,12 @@ void kernel_signal_on_fork(KernelTask *task);
 // host's own were lost or changed: at the start, or when a vfork child gave its parent's back.
 void kernel_signal_route_all(KernelProcess *process);
 
-// Makes signal info->ssi_signo pending for `task`, or for the process when `task` is NULL, and
-// wakes the threads waiting for signals. Async-signal-safe: the host's signal handlers call it.
-void kernel_signal_post(KernelProcess *process, KernelTask *task, const LinuxSignalfdSiginfo *info);
+// Signal info->ssi_signo (0 does nothing) arrives for thread `task` (to HOST_SIGNAL_THREAD) or
+// its process, `task` then being the thread the host gave it to, or NULL. What the guest's
+// disposition and the thread's mask say happens at once: it is dropped, or the host carries out
+// its default action; otherwise it is pending, and the threads waiting for signals wake. 0, or
+// -EAGAIN when a queued signal finds no room. Async-signal-safe: the host's signal handlers call it.
+int kernel_signal_post(KernelProcess *process, KernelTask *task, HostSignalTarget to, const LinuxSignalfdSiginfo *info);
 // The signals pending for the thread (its own and the process's) that it does not block.
 uint64_t kernel_signal_deliverable(const KernelTask *task);
 
@@ -76,5 +80,16 @@ int64_t kernel_sigsuspend(KernelTask *task, uint64_t mask, uint64_t sigsetsize);
 int64_t kernel_pause(KernelTask *task);
 // rt_sigpending(set, sigsetsize).
 int64_t kernel_sigpending(KernelTask *task, uint64_t set, uint64_t sigsetsize);
+// rt_sigtimedwait(set, info, timeout, sigsetsize): takes a pending signal in `set`, waiting for
+// one until `timeout` (a struct timespec; 0 for no limit) passes.
+int64_t kernel_sigtimedwait(KernelTask *task, uint64_t set, uint64_t info, uint64_t timeout, uint64_t sigsetsize);
+
+// kill, tkill, tgkill, rt_sigqueueinfo and rt_tgsigqueueinfo: signals the guest sends, which the
+// host takes where they go (HostProc.send_signal), this process included.
+int64_t kernel_kill(KernelTask *task, int64_t pid, uint64_t signal);
+int64_t kernel_tkill(KernelTask *task, int64_t tid, uint64_t signal);
+int64_t kernel_tgkill(KernelTask *task, int64_t tgid, int64_t tid, uint64_t signal);
+int64_t kernel_rt_sigqueueinfo(KernelTask *task, int64_t tgid, uint64_t signal, uint64_t info);
+int64_t kernel_rt_tgsigqueueinfo(KernelTask *task, int64_t tgid, int64_t tid, uint64_t signal, uint64_t info);
 
 #endif

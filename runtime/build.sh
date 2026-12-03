@@ -57,7 +57,7 @@ fi
 . "$source_dir/tools/sources.sh"
 launcher_sources=$(runtime_sources "$source_dir" host-darwin macos-launcher)
 cli_sources=$(runtime_sources "$source_dir" host-darwin macos-cli)
-worker_sources=$(runtime_sources "$source_dir" core core-macos host-darwin arch-aarch64 macos-worker)
+worker_sources=$(runtime_sources "$source_dir" core core-macos host-darwin abi-aarch64 arch-aarch64 macos-worker)
 host_cflags=$(runtime_cflags "$source_dir" host-darwin)
 # shellcheck disable=SC2086 # one path per word; paths contain no spaces
 xcrun clang -O2 -Wall -Wextra -Werror $host_cflags $launcher_sources -o "$build_dir/elfrun"

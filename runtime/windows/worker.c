@@ -3,7 +3,10 @@
 #include "rootfs.h"
 #include "fd_events.h"
 #include "host_dir.h"
+#include "signals.h"
 #include "win_hal.h"
+#include "../abi/guest_abi.h"
+#include "../abi/x86_64/context.h"
 #include "../core/abi_wire.h"
 #include "../core/epoll.h"
 #include "../core/errno_map.h"
@@ -15,6 +18,7 @@
 #include "../core/signal.h"
 #include "../core/sys_task.h"
 #include "../core/sys_signal.h"
+#include "../core/signalfd.h"
 #include "../core/task.h"
 #include "../core/vdso.h"
 #include "../core/vfs.h"
@@ -97,6 +101,7 @@ typedef struct WindowsThread {
     uint32_t tid;
     HANDLE ready;
     int running;
+    struct WindowsThread *next; // in worker.threads
 } WindowsThread;
 
 typedef struct {
@@ -126,7 +131,8 @@ static struct {
     volatile LONG live_threads;
     volatile LONG next_tid;
     KernelFutexTable futex;
-    KernelSignalState sigstate;
+    WindowsThread *threads; // the live ones, for signals sent to one (threads_lock)
+    SRWLOCK threads_lock;
     KernelVfs vfs;
     WindowsHostMount host_mount;
     char cwd[EXEC_PATH_MAX];
@@ -562,7 +568,6 @@ static int exec_guest(const uint64_t args[6]) {
         release_image(&worker.image);
         worker.image = candidate;
         guest_fd_close_on_exec(&worker.files);
-        kernel_signal_clear_all(&worker.sigstate);
         kernel_signal_on_exec(&active->task);
         active->fs_base = 0;
         active->clear_tid = NULL;
@@ -637,6 +642,48 @@ static int unmap_guest(uint64_t start, uint64_t size) {
     return windows_munmap(&worker.image.memory, &worker.image.allocations, start, size);
 }
 
+// ---- Threads and signals (windows/signals.h) ----------------------------------------------------
+
+static void register_thread(WindowsThread *thread) {
+    AcquireSRWLockExclusive(&worker.threads_lock);
+    thread->next = worker.threads;
+    worker.threads = thread;
+    ReleaseSRWLockExclusive(&worker.threads_lock);
+}
+
+static void unregister_thread(WindowsThread *thread) {
+    AcquireSRWLockExclusive(&worker.threads_lock);
+    WindowsThread **link = &worker.threads;
+    while (*link && *link != thread) link = &(*link)->next;
+    if (*link) *link = thread->next;
+    ReleaseSRWLockExclusive(&worker.threads_lock);
+}
+
+static KernelTask *find_thread(int32_t tid) {
+    AcquireSRWLockShared(&worker.threads_lock);
+    WindowsThread *thread = worker.threads;
+    while (thread && thread->tid != (uint32_t)tid) thread = thread->next;
+    ReleaseSRWLockShared(&worker.threads_lock);
+    return thread ? &thread->task : NULL;
+}
+
+// A thread waiting for signals (rt_sigsuspend, pause, rt_sigtimedwait) holds the memory map's lock
+// shared, as most calls do (handle_syscall), and lets go of it while it sleeps.
+static void release_for_signal_wait(void *context) {
+    (void)context;
+    ReleaseSRWLockShared(&worker.memory_lock);
+}
+
+static void retake_after_signal_wait(void *context) {
+    (void)context;
+    AcquireSRWLockShared(&worker.memory_lock);
+}
+
+static const WindowsSignalWorker signal_worker = {
+    .find_thread = find_thread,
+    .block = {.unlock_before_sleep = release_for_signal_wait, .lock_after_sleep = retake_after_signal_wait},
+};
+
 static void set_dispatch_stack(WindowsThread *thread, unsigned char *end) {
 #ifdef ELF_RUNTIME_X86_SHADOW
     thread->shadow.dispatch_sp = (void *)(((uintptr_t)end & ~(uintptr_t)15) - 16);
@@ -703,8 +750,10 @@ static int64_t clone_thread(const uint64_t args[6]) {
     child->saved.Rax = 0;
 #endif
     InterlockedIncrement(&worker.live_threads);
+    register_thread(child);
     uintptr_t native = _beginthreadex(NULL, 0, enter_child, child, 0, NULL);
     if (!native) {
+        unregister_thread(child);
         InterlockedDecrement(&worker.live_threads);
         CloseHandle(ready);
         free(child);
@@ -1343,24 +1392,6 @@ static int64_t operation(KernelTask *task, GuestOperation op, const uint64_t arg
         return linux_clock_operation(&worker.image.memory, op, args, windows_sample_clock);
     case GUEST_NANOSLEEP: return guest_nanosleep(args[0]);
     case GUEST_CLOCK_NANOSLEEP: return args[0] > 1 || args[1] ? -38 : guest_nanosleep(args[2]);
-    case GUEST_SIGNALFD:
-        return kernel_signalfd_op(&worker.files, &worker.sigstate,
-                                  (int)(int32_t)args[0], args[1], (unsigned)args[2]);
-    case GUEST_KILL: {
-        int32_t target = (int32_t)args[0];
-        int32_t sig = (int32_t)args[1];
-        int kind = (int)args[2];
-        if (sig < 0 || sig > 64) return -LINUX_EINVAL;
-        DWORD self = GetCurrentProcessId();
-        int to_thread = kind != GUEST_SIGNAL_KILL && (uint32_t)target == active->tid &&
-                        (kind != GUEST_SIGNAL_TGKILL || (DWORD)args[3] == self);
-        if ((kind == GUEST_SIGNAL_KILL && (target == 0 || (DWORD)target == self)) || to_thread) {
-            if (!sig) return 0;
-            return kernel_signal_queue(&worker.sigstate, sig, (uint32_t)self, GUEST_DEFAULT_UID,
-                                       kind ? LINUX_SI_TKILL : LINUX_SI_USER);
-        }
-        return -LINUX_ESRCH;
-    }
     case GUEST_YIELD: SwitchToThread(); return 0;
     case GUEST_SET_TID_ADDRESS:
         if (args[0] && ((args[0] & 3) || !mapped(args[0], sizeof(uint32_t), GUEST_WRITE))) return -14;
@@ -1398,6 +1429,7 @@ static void exit_guest_thread(unsigned status) {
         kernel_futex_wake(&worker.futex, (uintptr_t)thread->clear_tid, 1, 0, UINT32_MAX);
     }
     ReleaseSRWLockShared(&worker.memory_lock);
+    unregister_thread(thread);
     if (!InterlockedDecrement(&worker.live_threads)) {
         dump_shadow_stats_if_enabled();
         ExitProcess(status);
@@ -1430,62 +1462,116 @@ static int fd_syscall(uint64_t number) {
     }
 }
 
+// Whether munmap ends the thread: musl's __unmapself unmaps the thread's own stack, then issues
+// exit(0) without touching it.
+static int unmap_exits_thread(const GuestSyscall *call, const GuestContext *regs) {
 #ifdef ELF_RUNTIME_X86_SHADOW
-static int unmap_exits_thread(const GuestSyscall *call, uint64_t rsp, uint64_t rip) {
-    // musl's __unmapself issues exit(0) without touching the unmapped stack.
     static const unsigned char tail[] = {0x48, 0x31, 0xff, 0xb8, 0x3c, 0, 0, 0, 0x0f, 0x05};
+#else
+    // The rewritten syscall traps (ud2): a second trap would need that stack, so the verified
+    // tail ends here.
+    static const unsigned char tail[] = {0x48, 0x31, 0xff, 0xb8, 0x3c, 0, 0, 0, 0x0f, 0x0b};
+#endif
     size_t mask = worker.image.memory.page_size - 1;
     size_t size = (call->args[1] + mask) & ~mask;
-    return rsp - call->args[0] < size && mapped(rip, sizeof(tail), GUEST_READ | GUEST_EXEC) &&
-           !memcmp((const void *)(uintptr_t)rip, tail, sizeof(tail));
+    return regs->rsp - call->args[0] < size && mapped(regs->rip, sizeof(tail), GUEST_READ | GUEST_EXEC) &&
+           !memcmp((const void *)(uintptr_t)regs->rip, tail, sizeof(tail));
 }
 
-uintptr_t x86_64_shadow_handle_syscall(X86ThreadState *state, uint64_t next_rip) {
-    state->saved_rip = next_rip;
+// The active thread's system call, the guest's registers at it (after the instruction) in
+// `regs`. core/ ends it (kernel_syscall_exit): the result, a restart, signal handlers. Returns 1
+// when execve replaced the program, whose registers the engine's state now holds instead.
+static int handle_syscall(GuestContext *regs) {
+    KernelTask *task = &active->task;
     GuestSyscall call = {
-        .number = state->saved_rax,
-        .args = {state->saved_rdi, state->saved_rsi, state->saved_rdx,
-                 state->saved_r10, state->saved_r8, state->saved_r9},
+        .number = regs->rax,
+        .args = {regs->rdi, regs->rsi, regs->rdx, regs->r10, regs->r8, regs->r9},
+        .regs = regs,
     };
     int memory_write = call.number == 9 || call.number == 10 || call.number == 11 ||
                        call.number == 25 || call.number == 28 || call.number == 59;
     int futex = call.number == 202;
     if (memory_write) AcquireSRWLockExclusive(&worker.memory_lock);
-    else if (!futex) AcquireSRWLockShared(&worker.memory_lock);
+    else if (!futex) AcquireSRWLockShared(&worker.memory_lock); // futex_guest takes it itself
     int lock = fd_syscall(call.number);
     if (lock) AcquireSRWLockExclusive(&worker.fd_lock);
-    GuestSyscallResult result = linux_x86_64_syscall(&active->task, &windows_host, &call);
-    if (call.number == 11 && result.value == 0 && unmap_exits_thread(&call, state->saved_rsp, state->saved_rip))
+    GuestSyscallResult result = linux_x86_64_syscall(task, &windows_host, &call);
+    if (futex) AcquireSRWLockShared(&worker.memory_lock); // for signal frames
+    if (call.number == 11 && result.value == 0 && unmap_exits_thread(&call, regs))
         result.exited = GUEST_EXIT_THREAD;
     if (worker.trace) {
-        const char *origin = guest_vdso_trap(worker.image.vdso, GUEST_X86_64, next_rip - 2) ? " [vDSO]" : "";
+        const char *origin = guest_vdso_trap(worker.image.vdso, GUEST_X86_64, regs->rip - 2) ? " [vDSO]" : "";
         fprintf(stderr, "linux syscall %llu(%#llx,%#llx,%#llx,%#llx,%#llx,%#llx) = %lld%s\n",
                 (unsigned long long)call.number, (unsigned long long)call.args[0],
                 (unsigned long long)call.args[1], (unsigned long long)call.args[2],
                 (unsigned long long)call.args[3], (unsigned long long)call.args[4],
                 (unsigned long long)call.args[5], (long long)result.value, origin);
     }
+    int replaced = call.number == 59 && result.value == 0;
+    if (!result.exited && !replaced) {
+        // Delivery changes the dispositions (SA_RESETHAND), which fd_lock guards.
+        int deliver = !lock && kernel_signal_deliverable(task);
+        if (deliver) AcquireSRWLockExclusive(&worker.fd_lock);
+        kernel_syscall_exit(task, call.number, result.value);
+        if (deliver) ReleaseSRWLockExclusive(&worker.fd_lock);
+    }
     if (lock) ReleaseSRWLockExclusive(&worker.fd_lock);
     if (memory_write) ReleaseSRWLockExclusive(&worker.memory_lock);
-    else if (!futex) ReleaseSRWLockShared(&worker.memory_lock);
+    else ReleaseSRWLockShared(&worker.memory_lock);
     if (result.exited == GUEST_EXIT_PROCESS) {
         dump_shadow_stats_if_enabled();
         ExitProcess((UINT)result.value);
     }
     if (result.exited == GUEST_EXIT_THREAD) exit_guest_thread((UINT)result.value);
-    if (!(call.number == 59 && result.value == 0))
-        state->saved_rax = (uint64_t)result.value;
+    return replaced;
+}
+
+#ifdef ELF_RUNTIME_X86_SHADOW
+uintptr_t x86_64_shadow_handle_syscall(X86ThreadState *state, uint64_t next_rip) {
+    state->saved_rip = next_rip;
+    GuestContext regs;
+    x86_shadow_save_context(&regs, state);
+    if (!handle_syscall(&regs)) x86_shadow_load_context(state, &regs);
     return x86_shadow_lookup_or_translate(state->saved_rip);
 }
 #else
-static int unmap_exits_thread(const GuestSyscall *call, const CONTEXT *regs) {
-    // musl's __unmapself issues exit(0) without touching the unmapped stack.
-    // A second VEH trap would require that stack, so finish the verified tail here.
-    static const unsigned char tail[] = {0x48, 0x31, 0xff, 0xb8, 0x3c, 0, 0, 0, 0x0f, 0x0b};
-    size_t mask = worker.image.memory.page_size - 1;
-    size_t size = (call->args[1] + mask) & ~mask;
-    return regs->Rsp - call->args[0] < size && mapped(regs->Rip, sizeof(tail), GUEST_READ | GUEST_EXEC) &&
-           !memcmp((const void *)(uintptr_t)regs->Rip, tail, sizeof(tail));
+// The legacy XSAVE area of CONTEXT, with an XSAVE header after it for the signal frame: x87 and
+// SSE state only.
+enum { CONTEXT_XSAVE_BYTES = 576 };
+
+static void save_context(GuestContext *regs, const CONTEXT *context, unsigned char *xsave) {
+    *regs = (GuestContext){
+        .r8 = context->R8, .r9 = context->R9, .r10 = context->R10, .r11 = context->R11,
+        .r12 = context->R12, .r13 = context->R13, .r14 = context->R14, .r15 = context->R15,
+        .rdi = context->Rdi, .rsi = context->Rsi, .rbp = context->Rbp, .rbx = context->Rbx,
+        .rdx = context->Rdx, .rax = context->Rax, .rcx = context->Rcx, .rsp = context->Rsp,
+        .rip = context->Rip, .rflags = context->EFlags,
+        .xsave = xsave, .xsave_size = CONTEXT_XSAVE_BYTES, .xsave_features = 3,
+    };
+    memset(xsave, 0, CONTEXT_XSAVE_BYTES);
+    memcpy(xsave, &context->FltSave, sizeof(context->FltSave));
+    xsave[512] = 3; // XSTATE_BV: x87 and SSE
+}
+
+static void load_context(CONTEXT *context, const GuestContext *regs) {
+    context->R8 = regs->r8, context->R9 = regs->r9, context->R10 = regs->r10, context->R11 = regs->r11;
+    context->R12 = regs->r12, context->R13 = regs->r13, context->R14 = regs->r14, context->R15 = regs->r15;
+    context->Rdi = regs->rdi, context->Rsi = regs->rsi, context->Rbp = regs->rbp, context->Rbx = regs->rbx;
+    context->Rdx = regs->rdx, context->Rax = regs->rax, context->Rcx = regs->rcx, context->Rsp = regs->rsp;
+    context->Rip = regs->rip;
+    context->EFlags = (DWORD)regs->rflags;
+    memcpy(&context->FltSave, regs->xsave, sizeof(context->FltSave));
+}
+
+static void dispatch(void) {
+    CONTEXT *context = &active->saved;
+    _Alignas(64) unsigned char xsave[CONTEXT_XSAVE_BYTES];
+    GuestContext regs;
+    save_context(&regs, context, xsave);
+    if (!handle_syscall(&regs)) load_context(context, &regs);
+    active->running = 1;
+    RtlRestoreContext(&active->saved, NULL);
+    ExitProcess(125);
 }
 
 static uint64_t *integer_register(CONTEXT *regs, unsigned index) {
@@ -1581,41 +1667,6 @@ static void emulate_fs(CONTEXT *regs, const TrapSite *trap) {
     }
 }
 
-static void dispatch(void) {
-    CONTEXT *regs = &active->saved;
-    GuestSyscall call = {
-        .number = regs->Rax,
-        .args = {regs->Rdi, regs->Rsi, regs->Rdx, regs->R10, regs->R8, regs->R9},
-    };
-    int memory_write = call.number == 9 || call.number == 10 || call.number == 11 ||
-                       call.number == 25 || call.number == 28 || call.number == 59;
-    int futex = call.number == 202;
-    if (memory_write) AcquireSRWLockExclusive(&worker.memory_lock);
-    else if (!futex) AcquireSRWLockShared(&worker.memory_lock);
-    int lock = fd_syscall(call.number);
-    if (lock) AcquireSRWLockExclusive(&worker.fd_lock);
-    GuestSyscallResult result = linux_x86_64_syscall(&active->task, &windows_host, &call);
-    if (call.number == 11 && result.value == 0 && unmap_exits_thread(&call, regs))
-        result.exited = GUEST_EXIT_THREAD;
-    if (worker.trace) {
-        const char *origin = guest_vdso_trap(worker.image.vdso, GUEST_X86_64, regs->Rip - 2) ? " [vDSO]" : "";
-        fprintf(stderr, "linux syscall %llu(%#llx,%#llx,%#llx,%#llx,%#llx,%#llx) = %lld%s\n",
-                (unsigned long long)call.number, (unsigned long long)call.args[0],
-                (unsigned long long)call.args[1], (unsigned long long)call.args[2],
-                (unsigned long long)call.args[3], (unsigned long long)call.args[4],
-                (unsigned long long)call.args[5], (long long)result.value, origin);
-    }
-    if (lock) ReleaseSRWLockExclusive(&worker.fd_lock);
-    if (memory_write) ReleaseSRWLockExclusive(&worker.memory_lock);
-    else if (!futex) ReleaseSRWLockShared(&worker.memory_lock);
-    if (result.exited == GUEST_EXIT_PROCESS) ExitProcess((UINT)result.value);
-    if (result.exited == GUEST_EXIT_THREAD) exit_guest_thread((UINT)result.value);
-    regs->Rax = (uint64_t)result.value;
-    active->running = 1;
-    RtlRestoreContext(regs, NULL);
-    ExitProcess(125);
-}
-
 static const TrapSite *find_trap(uintptr_t pc) {
     static const TrapSite vdso_syscall = {.kind = TRAP_SYSCALL, .length = 2};
     if (guest_vdso_trap(worker.image.vdso, GUEST_X86_64, pc)) return &vdso_syscall;
@@ -1681,10 +1732,13 @@ static int start_guest(const ElfImage *image, GuestAddress entry, GuestAddress i
     // uses guest RSP before the handler can switch to an ordinary Win64 frame.
     GuestMemory *memory = &worker.image.memory;
     memory->stack = (GuestRegion){{(uintptr_t)guest_stack}, sizeof(guest_stack), GUEST_READ | GUEST_WRITE};
-    worker.process = (KernelProcess){.machine = GUEST_X86_64, .memory = &worker.image.memory};
+    worker.process = (KernelProcess){.machine = GUEST_X86_64, .pid = (int32_t)GetCurrentProcessId(),
+                                     .abi = &guest_abi_x86_64, .memory = &worker.image.memory};
+    if (windows_signals_init(&worker.process, &signal_worker)) return reject("cannot set up signals");
     active = &main_thread;
     active->task = (KernelTask){.process = &worker.process};
     active->tid = GetCurrentProcessId();
+    register_thread(active);
     worker.next_tid = (LONG)active->tid;
     worker.live_threads = 1;
     set_dispatch_stack(active, dispatch_stack + sizeof(dispatch_stack));
@@ -1752,7 +1806,6 @@ int windows_run_elf(HANDLE input, HANDLE interpreter, const wchar_t *interpreter
     worker.trace = trace_len == 1 && trace_buf[0] == L'1';
     worker.stats = GetEnvironmentVariableW(L"ELFRUN_STATS", NULL, 0) != 0;
     kernel_futex_init(&worker.futex);
-    kernel_signal_state_init(&worker.sigstate);
     strcpy(worker.cwd, "/");
     kernel_vfs_init(&worker.vfs, GUEST_X86_64,
                     KERNEL_VFS_MOUNT_PROC | KERNEL_VFS_MOUNT_DEV | KERNEL_VFS_MOUNT_SYS |

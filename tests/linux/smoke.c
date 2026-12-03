@@ -558,6 +558,26 @@ static void check_signals(void) {
         _exit(5);
     }
     report("signal-ignore", exit_status(pid) == 5, "an ignored SIGTERM ended the child");
+
+    // A blocked signal waits whatever its disposition; sigtimedwait takes it, and real-time
+    // signals queue, each with its value, in the order they were sent.
+    sigset_t waited_for;
+    sigemptyset(&waited_for);
+    sigaddset(&waited_for, SIGTERM);
+    sigaddset(&waited_for, SIGRTMIN + 2);
+    sigprocmask(SIG_BLOCK, &waited_for, &mask);
+    kill(getpid(), SIGTERM);
+    for (int value = 1; value <= 3; ++value) sigqueue(getpid(), SIGRTMIN + 2, (union sigval){.sival_int = value});
+    siginfo_t got;
+    struct timespec no_time = {0, 0}, short_time = {0, 20 * 1000 * 1000};
+    int first = sigtimedwait(&waited_for, &got, &no_time) == SIGTERM && got.si_code == SI_USER && got.si_pid == getpid();
+    int in_order = 1;
+    for (int value = 1; value <= 3; ++value)
+        in_order &= sigtimedwait(&waited_for, &got, &no_time) == SIGRTMIN + 2 && got.si_code == SI_QUEUE &&
+                    got.si_value.sival_int == value;
+    int timed_out = sigtimedwait(&waited_for, &got, &short_time) == -1 && errno == EAGAIN;
+    sigprocmask(SIG_SETMASK, &mask, NULL);
+    report("signal-sigtimedwait", first && in_order && timed_out, "sigtimedwait");
     signal(SIGUSR1, SIG_DFL);
     signal(SIGUSR2, SIG_DFL);
 }

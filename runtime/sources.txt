@@ -17,6 +17,7 @@ core/pipe.c
 core/epoll.c
 core/mm.c
 core/signal.c
+core/signalfd.c
 core/namecodec.c
 core/sha256.c
 core/vfs.c
@@ -68,6 +69,9 @@ arch/aarch64/shadow_entry.S
 [abi-x86_64]
 abi/x86_64/signal_frame.c
 
+[abi-aarch64]
+abi/aarch64/signal_frame.c
+
 [arch-x86_64]
 arch/x86_64/shadow_emit.c
 arch/x86_64/shadow_entry.S
@@ -111,6 +115,7 @@ macos/display_cocoa.m
 
 [windows-common]
 windows/win_hal.c
+windows/signals.c
 windows/host_dir.c
 windows/memory.c
 windows/rootfs.c

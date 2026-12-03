@@ -71,7 +71,7 @@ static void syscall_restart(GuestContext *regs, uint64_t number) {
 
 static GuestRestart restart_kind(uint64_t number) {
     switch (number) {
-    case 15: // rt_sigreturn
+    case 15: case 128: // rt_sigreturn, rt_sigtimedwait
         return GUEST_RESTART_NEVER;
     // read, write, ioctl, pread64, pwrite64, readv, writev, sendto, recvfrom, sendmsg, recvmsg,
     // accept, connect, wait4, fcntl, flock, accept4, preadv, pwritev, futex, waitid, openat, open
@@ -85,7 +85,7 @@ static GuestRestart restart_kind(uint64_t number) {
 }
 
 static int frame_push(const GuestMemory *memory, GuestContext *regs, const KernelSignalDelivery *delivery) {
-    if (!(delivery->action.flags & LINUX_SA_RESTORER)) return -LINUX_EFAULT;
+    if (!delivery->restorer) return -LINUX_EFAULT; // x86-64 handlers need SA_RESTORER
     uint64_t sp = delivery->stack ? delivery->stack : regs->rsp - RED_ZONE;
     uint64_t fpstate = 0;
     size_t fpstate_size = regs->xsave ? regs->xsave_size + sizeof(uint32_t) : 0;
@@ -95,7 +95,7 @@ static int frame_push(const GuestMemory *memory, GuestContext *regs, const Kerne
     }
     sp = ((sp - sizeof(RtSigFrame) + 8) & ~(uint64_t)15) - 8; // as after a call
     RtSigFrame frame = {
-        .pretcode = delivery->action.restorer,
+        .pretcode = delivery->restorer,
         .uc = {
             .flags = UC_SIGCONTEXT_SS | UC_STRICT_RESTORE_SS | (fpstate ? UC_FP_XSTATE : 0),
             .stack = delivery->altstack,
@@ -125,6 +125,7 @@ static int frame_push(const GuestMemory *memory, GuestContext *regs, const Kerne
     regs->rsp = sp;
     regs->rip = delivery->action.handler;
     regs->rflags &= ~HANDLER_CLEARS;
+    // The handler starts with the processor's initial floating-point state.
     if (regs->xsave) {
         // Every component in its initial state (XSTATE_BV clear), but MXCSR, which XRSTOR loads
         // whatever XSTATE_BV says.

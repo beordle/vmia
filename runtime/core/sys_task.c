@@ -1,6 +1,8 @@
 #include "sys_task.h"
 #include "errno_map.h"
 
+_Thread_local KernelTask *kernel_current;
+
 enum {
     LINUX_SIGCHLD = 17,
     // The tid bookkeeping core/ does for any task (core/linux.c, clone_guest), and SETTLS, which the

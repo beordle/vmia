@@ -8,27 +8,42 @@
 
 #include <stdint.h>
 
+#include "abi_wire.h"
+
 struct KernelProcess;
+struct KernelTask;
 
 typedef struct HostThread {
     // Sleeps until process->signal_events is no longer `seen` (a signal was posted to the
-    // process or one of its threads: kernel_signal_post), or until `timeout_ns` passes (negative:
-    // no limit). Releases what the host holds while a system call runs. 0, or -ETIMEDOUT.
-    int (*wait_signal)(struct KernelProcess *process, uint32_t seen, int64_t timeout_ns);
+    // process or one of its threads: kernel_signal_post), or until *timeout_ns nanoseconds pass
+    // (NULL: no limit), taking the time slept off *timeout_ns. Releases what the host holds while
+    // a system call runs. 0, or -ETIMEDOUT.
+    int (*wait_signal)(struct KernelProcess *process, uint32_t seen, int64_t *timeout_ns);
     // process->signal_events changed: wake the threads waiting for it. Async-signal-safe.
     void (*signal_posted)(struct KernelProcess *process);
 } HostThread;
 
 typedef enum {
-    HOST_SIGNAL_DEFAULT, // the host's default action, which is Linux's
-    HOST_SIGNAL_IGNORE,
-    HOST_SIGNAL_CATCH,   // caught and posted to the receiving thread's task (kernel_signal_post)
+    HOST_SIGNAL_CATCH,  // caught and posted (kernel_signal_post), which decides what it does
+    HOST_SIGNAL_IGNORE, // the guest ignores it: the host may drop it (and reap children itself)
 } HostSignalRoute;
+
+// Who a signal the guest sends goes to: a process (kill, rt_sigqueueinfo: the target is a pid,
+// 0 for the sender's process group, -1 for every process it may signal, or a negated process
+// group) or a thread (tkill, tgkill, rt_tgsigqueueinfo: the target is a tid, in thread group
+// `group` unless that is 0).
+typedef enum { HOST_SIGNAL_PROCESS, HOST_SIGNAL_THREAD } HostSignalTarget;
 
 typedef struct HostProc {
     // What becomes of signal `signal` when the host delivers it to this process, from another
-    // process or the process itself: it follows the guest's disposition.
+    // process or the process itself: it follows the guest's disposition. Optional: a host that
+    // leaves it out catches every signal.
     void (*route_signal)(int signal, HostSignalRoute route);
+    // Sends `info` (whose ssi_signo is 1..64, or 0 to check that the receiver exists and may be
+    // signalled) from `sender` to `target`. Signals for the sender's own process go to
+    // kernel_signal_post, the receiving thread's task with them. 0 or -errno.
+    int64_t (*send_signal)(struct KernelTask *sender, HostSignalTarget kind, int32_t target, int32_t group,
+                           const LinuxSignalfdSiginfo *info);
     // Carries out the default action of `signal` on this process: ends it as killed by the
     // signal (with a core dump where that is the action), or stops it until it is continued, and
     // then returns.

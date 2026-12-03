@@ -107,7 +107,7 @@ if want A; then
 fi
 
 if want B && need_zig B; then
-    files=$(ls "$runtime"/core/*.c "$runtime"/core/fs/*.c "$runtime"/host/darwin/*.c "$runtime"/arch/aarch64/*.c \
+    files=$(ls "$runtime"/core/*.c "$runtime"/core/fs/*.c "$runtime"/host/darwin/*.c "$runtime"/arch/aarch64/*.c "$runtime"/abi/aarch64/*.c \
                "$runtime"/arch/aarch64/*.S "$runtime"/macos/*.c "$runtime"/macos/*.S)
     # shellcheck disable=SC2046
     set -- "$zig" cc -target aarch64-macos -std=c11 -O2 -Wall -Wextra -Werror -I "$runtime" \
@@ -124,7 +124,7 @@ if want G && need_zig G; then
     mkdir -p "$out/G"
     if [ -n "${MACOS_SDK:-}" ]; then sdk="-isysroot $MACOS_SDK"; else sdk="-isystem $runtime/tools/macos-sdk-stubs"; fi
     g_failed=
-    for target in worker:"core core-macos host-darwin arch-aarch64 macos-worker" launcher:"host-darwin macos-launcher"; do
+    for target in worker:"core core-macos host-darwin abi-aarch64 arch-aarch64 macos-worker" launcher:"host-darwin macos-launcher"; do
         name=${target%%:*}
         sections=${target#*:}
         files=$(runtime_sources "$runtime" $sections)
@@ -213,7 +213,7 @@ static const unsigned char placeholder_sha256[32];
 static const TrapSite placeholder_sites[1];
 static const RewriteProfile profiles[] = {{placeholder_sha256, placeholder_sites, 0, 0}};
 EOF
-    sections="core host-win32 windows-common windows-x64"
+    sections="core host-win32 abi-x86_64 windows-common windows-x64"
     files=$(runtime_sources "$runtime" $sections)
     cflags=$(runtime_cflags "$runtime" $sections)
     # shellcheck disable=SC2086 # one path per word; paths contain no spaces

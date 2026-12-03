@@ -22,6 +22,7 @@
 
 #include "../../arch/x86_64/insn_policy.h"
 #include "../../arch/x86_64/shadow_emit.h"
+#include "../../abi/x86_64/context.h"
 #include "../../core/guest.h"
 
 #include <stddef.h>
@@ -81,6 +82,11 @@ void x86_shadow_unlock(void);
 // Sets up a thread created by clone: `parent`'s guest state at its system call, with RAX 0 (clone's
 // result in the child) and stack `rsp` (the parent's when 0). The dispatch stack is `dispatch_sp`.
 void x86_shadow_thread_clone(X86ThreadState *child, const X86ThreadState *parent, void *dispatch_sp, uint64_t rsp);
+
+// The guest's registers at a system call (GuestSyscall.regs), which the kernel reads and changes,
+// and back. The XSAVE area is the thread state's own.
+void x86_shadow_save_context(GuestContext *regs, X86ThreadState *state);
+void x86_shadow_load_context(X86ThreadState *state, const GuestContext *regs);
 
 typedef struct {
     uint64_t blocks_translated;
