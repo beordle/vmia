@@ -312,6 +312,17 @@ uintptr_t aarch64_shadow_resolve_direct(AArch64ThreadState *state, uintptr_t pat
     return shadow;
 }
 
+// Entry point of the shared async-signal trampoline (arch/aarch64/shadow_entry.S).
+// This worker never redirects a thread there because it does not deliver
+// signals yet, so resuming at the interrupted guest PC is the complete contract.
+uintptr_t aarch64_shadow_handle_async_signal(AArch64ThreadState *state, uint64_t guest_pc) {
+    AcquireSRWLockExclusive(&win_engine.lock);
+    uintptr_t shadow = enter_guest_pc_locked(state, guest_pc);
+    ReleaseSRWLockExclusive(&win_engine.lock);
+    if (!shadow) fatal_stop(guest_pc, guest_pc, 139, "invalid async signal target PC");
+    return shadow;
+}
+
 void aarch64_shadow_handle_trap(AArch64ThreadState *state, uint64_t guest_pc, uint64_t kind) {
     (void)state;
     if (kind == FN_TRAP_RAW_SVC) fatal_stop(guest_pc, 0, 132, "expected Linux SVC");
