@@ -51,7 +51,9 @@ typedef struct WatchPage {
     struct WatchPage *next;
 } WatchPage;
 
-static X86BlockEntry x86_shadow_table[X86_TABLE_SIZE];
+// The lookup table (shadow_abi.h): the header of a block for each entry, or of no block.
+static uintptr_t x86_shadow_table[X86_TABLE_SIZE];
+static const uint64_t empty_header[2] = {X86_TABLE_EMPTY_KEY, 0};
 
 static struct {
     X86ShadowHost host;
@@ -319,25 +321,23 @@ static void forget_images_locked(void) {
     }
 }
 
-// Translated code reads an entry's key, then its shadow PC (shadow_emit.c): the key is published
-// last, so a reader that sees it also sees the PC that goes with it.
+// An entry is the block's header, which translated code checks the key in (shadow_abi.h): one
+// 8-byte store, which every thread sees whole.
 static void publish_table_slot(uint64_t guest_rip, uintptr_t shadow_pc) {
-    X86BlockEntry *entry = &x86_shadow_table[x86_table_index(guest_rip)];
-    __atomic_store_n(&entry->key, (uint64_t)X86_TABLE_EMPTY_KEY, __ATOMIC_RELEASE);
-    __atomic_store_n(&entry->shadow_pc, shadow_pc, __ATOMIC_RELEASE);
-    __atomic_store_n(&entry->key, x86_table_key(guest_rip), __ATOMIC_RELEASE);
+    __atomic_store_n(&x86_shadow_table[x86_table_index(guest_rip)], shadow_pc - X86_BLOCK_HEADER_BYTES,
+                     __ATOMIC_RELEASE);
 }
 
-static void evict_table_slot(uint64_t guest_rip) {
-    X86BlockEntry *entry = &x86_shadow_table[x86_table_index(guest_rip)];
-    uint64_t key = x86_table_key(guest_rip);
-    __atomic_compare_exchange_n(&entry->key, &key, (uint64_t)X86_TABLE_EMPTY_KEY, 0, __ATOMIC_ACQ_REL,
-                                __ATOMIC_ACQUIRE);
+// Empties the block's entry, if it is the block's.
+static void evict_table_slot(uint64_t guest_rip, uintptr_t shadow_pc) {
+    uintptr_t header = shadow_pc - X86_BLOCK_HEADER_BYTES;
+    __atomic_compare_exchange_n(&x86_shadow_table[x86_table_index(guest_rip)], &header, (uintptr_t)empty_header, 0,
+                                __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
 }
 
 static void clear_table(void) {
     for (size_t i = 0; i < X86_TABLE_SIZE; ++i)
-        x86_shadow_table[i] = (X86BlockEntry){.key = X86_TABLE_EMPTY_KEY};
+        __atomic_store_n(&x86_shadow_table[i], (uintptr_t)empty_header, __ATOMIC_RELAXED);
 }
 
 // Takes the released pages in [start, end) out of engine.released.
@@ -1005,7 +1005,7 @@ static void invalidate_range_locked(uint64_t start, uint64_t size) {
             X86Block *b = *aslot;
             uint64_t b_end = b->guest_rip + b->guest_bytes;
             if (b->guest_rip < end && b_end > start) {
-                evict_table_slot(b->guest_rip);
+                evict_table_slot(b->guest_rip, b->shadow_pc);
                 // Cells that point to the block miss from now on.
                 __atomic_store_n((uint64_t *)(b->shadow_pc - X86_BLOCK_HEADER_BYTES), (uint64_t)X86_TABLE_EMPTY_KEY,
                                  __ATOMIC_RELEASE);

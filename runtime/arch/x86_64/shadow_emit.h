@@ -6,15 +6,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-typedef struct {
-    uint64_t key; // x86_table_key(guest RIP), or X86_TABLE_EMPTY_KEY
-    uintptr_t shadow_pc;
-} X86BlockEntry;
-
-_Static_assert(sizeof(X86BlockEntry) == 16, "X86BlockEntry size");
 _Static_assert(X86_TABLE_BITS == 16, "translated code indexes the table with 16-bit movzx");
-_Static_assert(offsetof(X86BlockEntry, key) == X86_ENTRY_KEY, "X86_ENTRY_KEY");
-_Static_assert(offsetof(X86BlockEntry, shadow_pc) == X86_ENTRY_SHADOW, "X86_ENTRY_SHADOW");
 
 // The lookup table's index and key for a guest RIP (shadow_abi.h); translated code computes the
 // same (shadow_emit.c, emit_indirect_jump).
@@ -79,7 +71,7 @@ static inline unsigned char *x86_xsave_area(X86ThreadState *state) {
 
 // Bump whenever the code the translator emits for the same request changes: translations saved
 // to disk (engine/shadow/x86_64_image.c) are only reused by the same translator.
-#define X86_TRANSLATOR_VERSION 10
+#define X86_TRANSLATOR_VERSION 11
 
 typedef struct {
     const unsigned char *bytes; // Guest bytes starting at guest_rip
