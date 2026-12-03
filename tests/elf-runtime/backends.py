@@ -52,7 +52,6 @@ class CrossOver:
 def clean_environment(**overrides):
     environment = os.environ.copy()
     for name in ('KEEP_PHYSICAL_X18', 'TRACE_GUEST', 'ELFRUN_TRACE', 'ELFRUN_SYSCALL_STATS', 'ELFRUN_CODE_WRITE_WATCH',
-                 'ELFRUN_NATIVE_REBASE',
                  'LD_PRELOAD', 'LD_LIBRARY_PATH', 'NODE_OPTIONS', 'PYTHONHOME', 'PYTHONPATH', 'PYTHONOPTIMIZE'):
         environment.pop(name, None)
     return environment | overrides
@@ -68,21 +67,11 @@ def run(command, payload=b'', environment=None, cwd=None, timeout=30):
 
 
 @contextmanager
-def runtime_launcher(runtime, rootfs, jit_probe=False, node_profile=False, thread_fixtures=None,
-                     network=False, python_profile=False, cli_profile=False, test_elf=None, install_tools=False):
+def runtime_launcher(runtime, network=False):
     """Builds the macOS worker and launcher for one run (macos/build.sh) and yields the launcher."""
     with tempfile.TemporaryDirectory(prefix='elf-runtime-build-', dir='/private/tmp') as temporary:
         command = ['/bin/sh', runtime / 'build.sh', temporary]
-        if rootfs:
-            command.append(rootfs)
-        environment = clean_environment(ELFRUN_BUILD_JIT_PROBE='1' if jit_probe else '0',
-                                        ELFRUN_BUILD_NETWORK='1' if network else '0',
-                                        ELFRUN_ALPINE_NODE_PROFILE='1' if node_profile else '0',
-                                        ELFRUN_ALPINE_PYTHON_PROFILE='1' if python_profile else '0',
-                                        ELFRUN_ALPINE_CLI_PROFILE='1' if cli_profile else '0',
-                                        ELFRUN_MUSL_FIXTURES=str(thread_fixtures) if thread_fixtures else '',
-                                        ELFRUN_MUSL_TEST_ELF=str(test_elf) if test_elf else '',
-                                        ELFRUN_ALPINE_INSTALL_TOOLS='1' if install_tools else '0')
+        environment = clean_environment(ELFRUN_BUILD_NETWORK='1' if network else '0')
         result = run(command, environment=environment, timeout=120)
         if result.returncode:
             raise AssertionError(f'macOS build failed: exit={result.returncode}, stderr={result.stderr[-700:]!r}')

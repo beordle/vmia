@@ -6,6 +6,7 @@
 #include "net/loopback.h"
 #include "net/egress.h"
 #include "net/socks5.h"
+#include "net/unix_socket.h"
 #include "netlink.h"
 #include "sys_process.h"
 #include "sys_signal.h"
@@ -55,8 +56,8 @@ typedef struct pollfd NativePoll;
 enum {
     LINUX_AF_UNIX = 1, LINUX_AF_INET = 2, LINUX_AF_INET6 = 10, LINUX_STREAM = 1, LINUX_TCP = 6, LINUX_IPV6 = 41,
     LINUX_DGRAM = 2, LINUX_UDP = 17,
-    LINUX_SOL_SOCKET = 1, LINUX_MSG_PEEK = 2, LINUX_MSG_TRUNC = 0x20, LINUX_MSG_DONTWAIT = 0x40,
-    LINUX_MSG_NOSIGNAL = 0x4000,
+    LINUX_SOL_SOCKET = 1, LINUX_MSG_OOB = 1, LINUX_MSG_PEEK = 2, LINUX_MSG_TRUNC = 0x20, LINUX_MSG_DONTWAIT = 0x40,
+    LINUX_MSG_NOSIGNAL = 0x4000, LINUX_MSG_ERRQUEUE = 0x2000,
     LINUX_INET_BYTES = 16, LINUX_INET6_BYTES = 28,
 };
 
@@ -107,6 +108,11 @@ static int linux_error(int error) {
 }
 
 int guest_socket_resource(GuestFdResource resource) { return resource.kind == GUEST_FILE_SOCKET; }
+int guest_socket_kernel(GuestFdResource resource) {
+    KernelStat stat;
+    return resource.kind == GUEST_FILE_KERNEL && resource.ops && resource.ops->stat &&
+           !resource.ops->stat(resource.metadata, &stat) && (stat.mode & 0170000u) == 0140000u;
+}
 int guest_socket_is_local(GuestFdResource resource) {
     return guest_socket_resource(resource) && ((SocketObject *)resource.metadata)->family == LINUX_AF_UNIX;
 }
@@ -1354,13 +1360,15 @@ static int64_t transfer(const void *context, GuestFdResource resource, void *buf
         SocketLength peer_size = 0;
         return transfer_packet(sockets, object, buffer, size, &peer, &peer_size, flags, writing);
     }
-    int blocking = !(object->flags & GUEST_EVENT_NONBLOCK) && !(flags & LINUX_MSG_DONTWAIT);
+    // Reading urgent data never waits on Linux (tcp_recv_urg): without any, it fails at once.
+    int urgent = !writing && (flags & LINUX_MSG_OOB);
+    int blocking = !(object->flags & GUEST_EVENT_NONBLOCK) && !(flags & LINUX_MSG_DONTWAIT) && !urgent;
     int64_t result = stream_ready(sockets, object, blocking, writing);
     if (result) return result;
     if (writing && object->egress && object->egress->replies != BAD_SOCKET)
         return dns_stream_write(sockets, object, buffer, size);
     NativeSocket handle = object->handle;
-    int mode = flags & LINUX_MSG_PEEK ? MSG_PEEK : 0;
+    int mode = (flags & LINUX_MSG_PEEK ? MSG_PEEK : 0) | (flags & LINUX_MSG_OOB ? MSG_OOB : 0);
 #ifdef MSG_NOSIGNAL
     if (writing) mode |= MSG_NOSIGNAL;
 #endif
@@ -1370,6 +1378,11 @@ static int64_t transfer(const void *context, GuestFdResource resource, void *buf
         if (result >= 0) break;
         result = -linux_error(net_error());
         if (writing && result == -107 && object->type == LINUX_STREAM) result = -32;
+#ifdef _WIN32
+        // Winsock's nonblocking socket has no urgent byte to give (WSAEWOULDBLOCK) where Linux
+        // has none either: EINVAL ("Yes this is right!", tcp_recv_urg).
+        if (urgent && result == -11) result = -22;
+#endif
         if (!blocking || result != -11) break;
         result = wait_socket(handle, writing);
         if (result) break;
@@ -2353,7 +2366,12 @@ static int64_t socket_operation(const GuestSockets *sockets, GuestFdResource res
         int writing = op == GUEST_SENDTO;
         if (object->type == LINUX_DGRAM) return datagram(sockets, object, args, writing);
         uint64_t flags = args[3];
-        unsigned allowed = LINUX_MSG_DONTWAIT | (writing ? LINUX_MSG_NOSIGNAL : LINUX_MSG_PEEK);
+        // Out-of-band data goes out as the host's, whose receiver's owner gets SIGURG (core/fasync.h),
+        // and comes in as the host's too (transfer).
+        unsigned allowed = LINUX_MSG_DONTWAIT | LINUX_MSG_OOB | (writing ? LINUX_MSG_NOSIGNAL : LINUX_MSG_PEEK);
+        // An internet socket's error queue (IP_RECVERR) is never filled here: reading it finds it
+        // empty, which Linux answers with EAGAIN without waiting.
+        if (!writing && (flags & LINUX_MSG_ERRQUEUE) && object->family != LINUX_AF_UNIX) return -LINUX_EAGAIN;
         if (flags & ~((uint64_t)allowed)) return -95;
         if (writing && args[4]) {
             uint32_t length = (uint32_t)args[5];
@@ -2379,7 +2397,9 @@ static int64_t socket_operation(const GuestSockets *sockets, GuestFdResource res
 static int64_t kernel_socket_op(const GuestSockets *sockets, GuestFdResource resource,
                                 GuestOperation op, const uint64_t args[6]) {
     const KernelFileOps *ops = resource.ops;
-    if (!ops) return -LINUX_ENOTSOCK;
+    // A socket call on any other file (a device, a pipe, an eventfd) is ENOTSOCK, as Linux's
+    // sockfd_lookup answers; a socket without the operation is EOPNOTSUPP below.
+    if (!guest_socket_kernel(resource)) return -LINUX_ENOTSOCK;
     switch (op) {
     case GUEST_BIND: {
         if (!ops->bind) return -LINUX_EOPNOTSUPP;
@@ -2497,7 +2517,7 @@ static int64_t kernel_socket_op(const GuestSockets *sockets, GuestFdResource res
         return n;
     }
     case GUEST_SHUTDOWN:
-        return ops->shutdown ? ops->shutdown(resource.metadata, (int)args[1]) : -LINUX_ENOTSOCK;
+        return ops->shutdown ? ops->shutdown(resource.metadata, (int)args[1]) : -LINUX_EOPNOTSUPP;
     case GUEST_SETSOCKOPT:
         return 0; // Tolerate SO_RCVBUF / SO_SNDBUF / NETLINK_EXT_ACK tuning on kernel sockets
     case GUEST_GETSOCKOPT: {
@@ -2511,17 +2531,35 @@ static int64_t kernel_socket_op(const GuestSockets *sockets, GuestFdResource res
     }
 }
 
+// The instance's AF_UNIX sockets (core/net/unix_socket.h), where the process has them.
+static KernelUnix *unix_sockets(void) {
+    KernelTask *task = kernel_current;
+    Instance *instance = task && task->process ? task->process->instance : NULL;
+    return instance ? instance->unix_sockets : NULL;
+}
+
 int64_t guest_socket_operation(const GuestSockets *sockets, GuestOperation op, const uint64_t args[6]) {
-    if (op == GUEST_SOCKET) return make_socket(sockets, args[0], args[1], args[2]);
+    KernelUnix *local = (op == GUEST_SOCKET || op == GUEST_SOCKETPAIR) && args[0] == LINUX_AF_UNIX ? unix_sockets() : NULL;
+    if (op == GUEST_SOCKET)
+        return local ? kernel_unix_socket(sockets, local, (uint32_t)args[1], (uint32_t)args[2])
+                     : make_socket(sockets, args[0], args[1], args[2]);
+    if (op == GUEST_SOCKETPAIR) {
+        if (local) return kernel_unix_socketpair(sockets, local, args);
 #ifndef _WIN32
-    if (op == GUEST_SOCKETPAIR) return make_socketpair(sockets, args);
+        return make_socketpair(sockets, args);
+#else
+        return args[0] == LINUX_AF_UNIX ? -LINUX_EOPNOTSUPP : -LINUX_EAFNOSUPPORT;
 #endif
+    }
     GuestFileDescription *file = guest_fd_acquire(sockets->files, (int)(uint32_t)args[0]);
     if (!file) return -9;
     GuestFdResource resource = *guest_file_resource(file);
-    int64_t result = guest_socket_resource(resource)
-                         ? socket_operation(sockets, resource, op, args)
-                         : (resource.kind == GUEST_FILE_KERNEL ? kernel_socket_op(sockets, resource, op, args) : -88);
+    int64_t result;
+    if (guest_socket_resource(resource)) result = socket_operation(sockets, resource, op, args);
+    else if (resource.kind != GUEST_FILE_KERNEL) result = -88;
+    else if (resource.ops && resource.ops->socket_call) // the file takes the call whole
+        result = resource.ops->socket_call(resource.metadata, sockets, op, args);
+    else result = kernel_socket_op(sockets, resource, op, args);
     guest_file_release(file);
     return result;
 }

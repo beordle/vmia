@@ -2,8 +2,8 @@
 // restored in another worker, where it must go on as if nothing had happened.
 //
 //   snapshot counter N      prints "ids PID TID", then "count I" every 20 ms for I < N, then
-//                           "ids PID TID" again and "done"; the monotonic clock must never go
-//                           back, and a restore keeps the pid and the tid
+//                           "ids PID TID" again, "user UID GID" and "done"; the monotonic clock
+//                           must never go back, and a restore keeps the pid and the tid
 //   snapshot state GO_FILE  sets up a pipe holding bytes, an eventfd, a timerfd, an epoll
 //                           instance and a thread blocked in read(), prints "ready", and waits
 //                           for GO_FILE; then checks each of them and prints "PASSED". The
@@ -13,7 +13,9 @@
 //                           anonymous mapping split into three regions and a hole in one
 //                           granule keeps its bytes, its protections and the hole, and stays
 //                           shared with a fork child ("shared kept", "shared after fork"); the
-//                           main thread's robust list head stays ("robust list kept")
+//                           main thread's robust list head stays ("robust list kept"); a
+//                           signalfd reads the SIGUSR2 left pending ("signalfd 12"), and a
+//                           directory open by its path is one still ("directory kept")
 //   snapshot signal GO_FILE on an x86-64-v3 guest: sets YMM1, raises SIGUSR1, and in the handler
 //                           writes new values for YMM1 into the frame, prints "in handler" and
 //                           waits for GO_FILE; after the handler returns, YMM1 must hold them.
@@ -23,8 +25,14 @@
 //                           and after.test and prints "again ADDRESS" and "after ADDRESS"; exits 0
 //                           when before.test kept its address and after.test has another
 //   snapshot mapped FILE    maps a page of FILE (created) MAP_SHARED, writes into it, and counts
-//                           as counter 60 does: a snapshot must refuse the shared file mapping,
-//                           and the guest go on
+//                           as counter 60 does: a snapshot must refuse the shared file mapping (a
+//                           host file's), and the guest go on
+//   snapshot shm GO_FILE    makes /dev/shm content: a directory, a file with bytes past a hole,
+//                           a POSIX shared memory object mapped MAP_SHARED, and one unlinked while
+//                           open and mapped; prints "ready" and waits for GO_FILE; then checks
+//                           that each kept its bytes, mode and size, that the mappings are still
+//                           the files' (a write through one is read through the descriptor), and
+//                           prints "PASSED"
 //
 // Output goes straight to descriptor 1 (dprintf), so that no stdio buffer is in a snapshot.
 
@@ -45,7 +53,10 @@
 #include <sys/epoll.h>
 #include <sys/socket.h>
 #include <sys/eventfd.h>
+#include <sys/signalfd.h>
+#include <sys/stat.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <sys/timerfd.h>
 #include <time.h>
@@ -93,6 +104,9 @@ static int counter(int count) {
     while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &until, NULL) == EINTR) {}
     check_monotonic();
     print_ids("ids");
+    // Who the restored process is: the credentials its snapshot recorded, or, for a snapshot of a
+    // build that recorded none, those the restoring worker gives a first process.
+    dprintf(1, "user %d %d\n", (int)getuid(), (int)getgid());
     dprintf(1, "done\n");
     return 0;
 }
@@ -168,6 +182,14 @@ static int state(const char *go) {
     if (listener < 0 || bind(listener, (struct sockaddr *)&address, sizeof(address)) || listen(listener, 1) ||
         getsockname(listener, (struct sockaddr *)&address, &size))
         return fail("loopback listener");
+    // A signalfd for SIGUSR2, which is blocked and pending; and a directory open by its path.
+    sigset_t usr2;
+    sigemptyset(&usr2);
+    sigaddset(&usr2, SIGUSR2);
+    int signals = sigprocmask(SIG_BLOCK, &usr2, NULL) ? -1 : signalfd(-1, &usr2, SFD_CLOEXEC);
+    if (signals < 0 || raise(SIGUSR2)) return fail("signalfd");
+    int root = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (root < 0) return fail("open /");
     pthread_t thread;
     if (pthread_create(&thread, NULL, reader, NULL)) return fail("pthread_create");
     pause_ms(50); // the thread is in read() by now
@@ -236,6 +258,13 @@ static int state(const char *go) {
     if (syscall(SYS_get_robust_list, 0, &head, &head_size) || head != &robust_head || head_size != sizeof(robust_head))
         return fail("the robust list after the restore");
     dprintf(1, "robust list kept\n");
+    struct signalfd_siginfo pending;
+    if (read(signals, &pending, sizeof(pending)) != sizeof(pending) || pending.ssi_signo != SIGUSR2)
+        return fail("the signalfd after the restore");
+    dprintf(1, "signalfd %u\n", pending.ssi_signo);
+    struct stat directory;
+    if (fstat(root, &directory) || !S_ISDIR(directory.st_mode) || fchdir(root) || chdir("/")) return fail("the open directory");
+    dprintf(1, "directory kept\n");
     check_monotonic();
     dprintf(1, "PASSED\n");
     return 0;
@@ -303,6 +332,49 @@ static int mapped(const char *path) {
     return counter(60);
 }
 
+static int shm(const char *go) {
+    if (mkdir("/dev/shm/dir", 0750) && errno != EEXIST) return fail("cannot make /dev/shm/dir");
+    int file = open("/dev/shm/dir/file", O_RDWR | O_CREAT | O_TRUNC, 0640);
+    if (file < 0 || pwrite(file, "head", 4, 0) != 4 || pwrite(file, "tail", 4, 3 * 4096) != 4)
+        return fail("cannot write /dev/shm/dir/file");
+    close(file);
+    int object = shm_open("/vmia-snapshot", O_RDWR | O_CREAT | O_TRUNC, 0600);
+    if (object < 0 || ftruncate(object, 8192)) return fail("cannot make a shared memory object");
+    char *shared = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, object, 0);
+    if (shared == MAP_FAILED) return fail("cannot map the shared memory object");
+    strcpy(shared + 4096, "mapped before");
+    int gone = open("/dev/shm/gone", O_RDWR | O_CREAT | O_EXCL, 0600);
+    if (gone < 0 || ftruncate(gone, 4096)) return fail("cannot make /dev/shm/gone");
+    char *unlinked = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, gone, 0);
+    if (unlinked == MAP_FAILED || unlink("/dev/shm/gone")) return fail("cannot map and unlink /dev/shm/gone");
+    strcpy(unlinked, "nameless");
+    dprintf(1, "ready\n");
+    while (access(go, F_OK)) pause_ms(10);
+
+    struct stat status;
+    char buffer[16] = {0};
+    file = open("/dev/shm/dir/file", O_RDONLY);
+    if (file < 0 || fstat(file, &status) || status.st_size != 3 * 4096 + 4 || (status.st_mode & 07777) != 0640 ||
+        pread(file, buffer, 4, 0) != 4 || memcmp(buffer, "head", 4) || pread(file, buffer, 4, 4096) != 4 ||
+        memcmp(buffer, "\0\0\0\0", 4) || pread(file, buffer, 4, 3 * 4096) != 4 || memcmp(buffer, "tail", 4))
+        return fail("/dev/shm/dir/file changed");
+    close(file);
+    if (stat("/dev/shm/dir", &status) || (status.st_mode & 07777) != 0750) return fail("/dev/shm/dir changed");
+    if (strcmp(shared + 4096, "mapped before")) return fail("the shared memory object's mapping lost its bytes");
+    strcpy(shared, "written after");
+    if (pread(object, buffer, 13, 0) != 13 || memcmp(buffer, "written after", 13))
+        return fail("the mapping is not the shared memory object's any more");
+    if (pwrite(object, "W", 1, 4096) != 1 || shared[4096] != 'W') return fail("a write is not seen through the mapping");
+    if (strcmp(unlinked, "nameless") || fstat(gone, &status) || status.st_nlink != 0 ||
+        pread(gone, buffer, 8, 0) != 8 || memcmp(buffer, "nameless", 8))
+        return fail("the unlinked file changed");
+    unlinked[0] = 'N';
+    if (pread(gone, buffer, 1, 0) != 1 || buffer[0] != 'N') return fail("the unlinked file's mapping is not its own");
+    if (shm_unlink("/vmia-snapshot")) return fail("cannot unlink the shared memory object");
+    dprintf(1, "PASSED\n");
+    return 0;
+}
+
 int main(int argc, char **argv) {
     last_ns = monotonic_ns();
     if (argc == 3 && !strcmp(argv[1], "counter")) return counter(atoi(argv[2]));
@@ -310,7 +382,8 @@ int main(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[1], "signal")) return signal_frame(argv[2]);
     if (argc == 3 && !strcmp(argv[1], "names")) return names(atoi(argv[2]));
     if (argc == 3 && !strcmp(argv[1], "mapped")) return mapped(argv[2]);
+    if (argc == 3 && !strcmp(argv[1], "shm")) return shm(argv[2]);
     dprintf(2, "usage: snapshot counter N | snapshot state GO_FILE | snapshot signal GO_FILE | snapshot names N |"
-               " snapshot mapped FILE\n");
+               " snapshot mapped FILE | snapshot shm GO_FILE\n");
     return 2;
 }

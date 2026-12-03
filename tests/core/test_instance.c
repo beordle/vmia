@@ -1,6 +1,6 @@
 // The instance in memory its processes map (core/instance.h, core/instance_local.c): its process
-// table (tests/core/test_process_table.c has the table's own rules), the Unix domain socket
-// names, the loopback network's table and the fake-ip table, across processes.
+// table (tests/core/test_process_table.c has the table's own rules), its loopback network, the
+// fake-ip table across processes, and its AF_UNIX sockets.
 
 #include "check.h"
 #include "errno_map.h"
@@ -18,50 +18,49 @@ static KernelInstanceShared shared;
 // for a fork child, refused when it is not a table.
 static void check_table(void) {
     KernelLocalInstance first, child;
-    CHECK_EQ(kernel_local_instance_init(&first, &shared, 1, NULL, NULL), 0);
+    CHECK_EQ(kernel_local_instance_init(&first, &shared, 1, NULL, NULL, NULL), 0);
     KernelProcessTable *table = first.instance.processes;
     CHECK(table == &first.processes);
     CHECK_EQ(kernel_ptable_add_process(table, 0, 0, 17, 100, 100, "init"), 1);
     CHECK_EQ(kernel_ptable_add_process(table, 0, 1, 17, 101, 101, NULL), 2);
-    CHECK_EQ(kernel_local_instance_init(&child, &shared, 0, NULL, NULL), 0);
+    CHECK_EQ(kernel_local_instance_init(&child, &shared, 0, NULL, NULL, NULL), 0);
     CHECK_EQ(kernel_ptable_parent(child.instance.processes, 2), 1);
     kernel_local_instance_destroy(&child);
     kernel_local_instance_destroy(&first);
     shared.processes.magic = 0;
-    CHECK_EQ(kernel_local_instance_init(&child, &shared, 0, NULL, NULL), -LINUX_EINVAL);
+    CHECK_EQ(kernel_local_instance_init(&child, &shared, 0, NULL, NULL, NULL), -LINUX_EINVAL);
 }
 
-static void check_local_names(void) {
-    KernelLocalInstance local;
-    CHECK_EQ(kernel_local_instance_init(&local, &shared, 1, NULL, NULL), 0);
-    Instance *instance = &local.instance;
-    uintptr_t first = 11, second = 22, found = 0;
-    CHECK_EQ(instance->local_bind(instance, KERNEL_LOCAL_CONNECT, "/tmp/sock", &found), -LINUX_ECONNREFUSED);
-    CHECK_EQ(instance->local_bind(instance, KERNEL_LOCAL_BIND, "/tmp/sock", &first), 0);
-    CHECK_EQ(instance->local_bind(instance, KERNEL_LOCAL_BIND, "/tmp/sock", &second), -LINUX_EADDRINUSE);
-    CHECK_EQ(instance->local_bind(instance, KERNEL_LOCAL_BIND, "@abstract", &second), 0);
-    CHECK_EQ(instance->local_bind(instance, KERNEL_LOCAL_CONNECT, "/tmp/sock", &found), 0);
-    CHECK_EQ(found, 11);
-    // Only the socket that holds a name frees it.
-    CHECK_EQ(instance->local_bind(instance, KERNEL_LOCAL_UNBIND, "/tmp/sock", &second), 0);
-    CHECK_EQ(instance->local_bind(instance, KERNEL_LOCAL_CONNECT, "/tmp/sock", &found), 0);
-    CHECK_EQ(instance->local_bind(instance, KERNEL_LOCAL_UNBIND, "/tmp/sock", &first), 0);
-    CHECK_EQ(instance->local_bind(instance, KERNEL_LOCAL_CONNECT, "/tmp/sock", &found), -LINUX_ECONNREFUSED);
-    CHECK_EQ(instance->local_bind(instance, KERNEL_LOCAL_CONNECT, "@abstract", &found), 0);
-    CHECK_EQ(found, 22);
-    CHECK_EQ(instance->local_bind(instance, KERNEL_LOCAL_BIND, "", &first), -LINUX_EINVAL);
-    kernel_local_instance_destroy(&local); // frees "@abstract"
+// The AF_UNIX sockets are in the shared state: a fork child's view finds what its parent made, and a
+// dead process's sockets close (core/net/unix.h; tests/core/test_unix.c has their rules).
+static void check_unix_sockets(void) {
+    KernelLocalInstance first, child;
+    CHECK_EQ(kernel_local_instance_init(&first, &shared, 1, NULL, NULL, NULL), 0);
+    KernelProcessTable *table = first.instance.processes;
+    CHECK_EQ(kernel_ptable_add_process(table, 0, 0, 17, 100, 100, "init"), 1);
+    first.processes.self = 1;
+    KernelUnixCredentials credentials = {1, 0, 0};
+    uint32_t pair[2];
+    CHECK_EQ(kernel_unix_pair(first.instance.unix_sockets, KERNEL_UNIX_STREAM, &credentials, pair), 0);
+    CHECK_EQ(kernel_local_instance_init(&child, &shared, 0, NULL, NULL, NULL), 0);
+    CHECK_EQ(kernel_unix_count(child.instance.unix_sockets), 2);
+    CHECK(kernel_unix_held(child.instance.unix_sockets, pair[0], 1));
+    kernel_ptable_set_host(table, 1, 100, 0);
+    kernel_instance_process_gone(&child.instance, 100, 0, 0, 0);
+    CHECK_EQ(kernel_unix_count(child.instance.unix_sockets), 0);
+    kernel_local_instance_destroy(&child);
+    kernel_local_instance_destroy(&first);
 }
 
 // The loopback network's table is in the shared state too: a fork child's instance sees the names
 // its parent bound.
 static void check_loopback(void) {
     KernelLocalInstance first, child;
-    CHECK_EQ(kernel_local_instance_init(&first, &shared, 1, NULL, NULL), 0);
+    CHECK_EQ(kernel_local_instance_init(&first, &shared, 1, NULL, NULL, NULL), 0);
     const uint8_t loopback[4] = {127, 0, 0, 1};
     KernelLoopbackName name = {.protocol = KERNEL_LOOPBACK_TCP, .guest = {kernel_net_ipv4(loopback), 80}}, other;
     CHECK_EQ(first.instance.loopback(&first.instance, KERNEL_LOOPBACK_BIND, &name, &other), 0);
-    CHECK_EQ(kernel_local_instance_init(&child, &shared, 0, NULL, NULL), 0);
+    CHECK_EQ(kernel_local_instance_init(&child, &shared, 0, NULL, NULL, NULL), 0);
     KernelLoopbackName again = {.protocol = KERNEL_LOOPBACK_TCP, .guest = name.guest};
     CHECK_EQ(child.instance.loopback(&child.instance, KERNEL_LOOPBACK_BIND, &again, &other), -LINUX_EADDRINUSE);
     CHECK_EQ(other.id, name.id);
@@ -79,7 +78,7 @@ static void check_dns_map(void) {
     CHECK(memory != MAP_FAILED);
     if (memory == MAP_FAILED) return;
     KernelLocalInstance first;
-    CHECK_EQ(kernel_local_instance_init(&first, memory, 1, NULL, NULL), 0);
+    CHECK_EQ(kernel_local_instance_init(&first, memory, 1, NULL, NULL, NULL), 0);
     const KernelDnsMapAccess *map = first.instance.dns_map;
     CHECK(map != NULL);
     const uint8_t base[4] = {198, 18, 0, 0};
@@ -94,7 +93,7 @@ static void check_dns_map(void) {
         if ((children[c] = fork())) continue;
         // A child: its own instance on the same memory, as a forked worker has.
         KernelLocalInstance child;
-        int failed = kernel_local_instance_init(&child, memory, 0, NULL, NULL) != 0;
+        int failed = kernel_local_instance_init(&child, memory, 0, NULL, NULL, NULL) != 0;
         const KernelDnsMapAccess *shared = child.instance.dns_map;
         KernelDnsMapping found = {.address = parent.address};
         failed |= shared->apply(shared, KERNEL_DNS_MAP_FIND, &found) || strcmp(found.name, "parent.test");
@@ -130,7 +129,7 @@ static void check_dns_map(void) {
 int main(void) {
     check_table();
     check_loopback();
+    check_unix_sockets();
     check_dns_map();
-    check_local_names();
     return check_result();
 }

@@ -7,14 +7,22 @@
 #include "fd_table.h"
 #include "fd_events.h"
 
+// A region's permissions. Recorded in snapshots (core/snapshot.h, SNAPSHOT_REGION): never renumber them.
 enum { GUEST_EXEC = 1, GUEST_WRITE = 2, GUEST_READ = 4 };
 // GUEST_SHARED: a shared mapping (MAP_SHARED), which takes the whole granules it touches (core/mm.h).
-enum { GUEST_ANONYMOUS = 8, GUEST_SHADOW_EXEC = 16, GUEST_WIPEONFORK = 32, GUEST_SHARED = 64 };
+// GUEST_LOCKED: a locked mapping (MAP_LOCKED, Linux's VM_LOCKED), which msync(MS_INVALIDATE) and
+// madvise(MADV_DONTNEED) refuse.
+enum { GUEST_ANONYMOUS = 8, GUEST_WIPEONFORK = 32, GUEST_SHARED = 64, GUEST_LOCKED = 128 };
 
 typedef struct {
     GuestAddress start;
     uint64_t size;
     unsigned permissions;
+    // A shared mapping of a file whose bytes are a memory object (KernelFileOps.memory_object, a
+    // tmpfs file): the file's identity, and the offset in it of `start`, which a snapshot records.
+    // 0 for every other mapping.
+    uint64_t object;
+    uint64_t offset;
 } GuestRegion;
 
 typedef struct {

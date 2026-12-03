@@ -9,8 +9,10 @@
 // guest: what the host reports (a sender's pid, a lock owner) is translated back through it.
 //
 // Storage. The records (KernelPidTable) are fixed-size and hold no pointers, so the table can
-// live in memory that every host process of the instance maps, at any address, and the same
-// bytes are the snapshot format of process identity. The host provides the memory: Linux maps
+// live in memory that every host process of the instance maps, at any address. Only processes of
+// one build share it (kernel_ptable_check); a snapshot writes what it holds field by field
+// (core/snapshot_process_table.h), so its layout may change from one build to the next. The host
+// provides the memory: Linux maps
 // it MAP_SHARED before the first fork, Windows creates a section that each fork child inherits
 // (windows/fork.c), a supervisor keeps it in its own memory (macOS); in a process that is its
 // instance's only one, any memory will do.
@@ -46,6 +48,8 @@ enum {
     KERNEL_PID_TABLE_VERSION = 3,
 };
 
+// The values of KernelPidState, KernelPidKind, KERNEL_PID_* and KERNEL_PID_TABLE_* are recorded in
+// snapshots (core/snapshot_process_table.h): never renumber them.
 typedef enum {
     KERNEL_PID_FREE = 0,
     KERNEL_PID_RUNNING,
@@ -65,6 +69,10 @@ enum {
     KERNEL_PID_REPORT_CONT = 8,  // continued, not yet reported to a WCONTINUED wait
     KERNEL_PID_NOCLDWAIT = 16,   // ignores SIGCHLD (or SA_NOCLDWAIT): its children leave no zombie
     KERNEL_PID_HOST_GONE = 32,   // the host process behind it ended
+    // A zombie whose parent's SIGCHLD is still on its way (sent once the lock is let go): no wait
+    // returns it until the notice is out, as Linux's parent has the signal pending by the time its
+    // wait sees the zombie.
+    KERNEL_PID_NOTICE_PENDING = 64,
 };
 
 // One process or thread. A process record stands for the thread group and for its first
@@ -81,7 +89,9 @@ typedef struct {
     uint8_t flags;      // KERNEL_PID_*
     int32_t status;     // process: its wait status, once it stopped, continued or ended
     _Atomic uint32_t events; // process: changes when one of its children does; waits sleep on it
-    uint32_t reserved;
+    // process: the signal its own default action is stopping it by (kernel_ptable_stopping), until
+    // its stop is reported (kernel_ptable_stopped); 0 for none.
+    uint32_t stop_signal;
     // What the host needs to reach it: for a process, its host process; for a thread, its host
     // process and its host thread. Opaque to core/ (a host pid, a Windows process id...).
     int64_t host, host_thread;
@@ -89,7 +99,8 @@ typedef struct {
     uint64_t start_ns;  // when it was created, on the monotonic clock
     char comm[KERNEL_PID_COMM]; // process: the program's name (/proc/PID/comm)
     // The thread's robust futex list (set_robust_list): the guest address of its head, 0 for none.
-    // Its process walks it when the thread ends (core/sys_process.h, kernel_task_exit), and
+    // Its process walks it when the thread ends (core/sys_process.h, kernel_task_exit), or the
+    // keeper of its host process when the process could not (killed by SIGKILL, a crash), and
     // get_robust_list reads it for any thread of the instance.
     uint64_t robust_list;
     // The thread's credentials (core/cred.h; refactor/15-credentials.md): a process record holds
@@ -119,7 +130,7 @@ typedef struct {
     uint32_t reserved;
 } KernelPidTerminal;
 
-// The table itself: what the shared memory holds, and what a snapshot saves.
+// The table itself: what the shared memory holds.
 typedef struct {
     uint32_t magic, version, size;
     uint32_t flags;        // KERNEL_PID_TABLE_SETUID
@@ -160,8 +171,18 @@ typedef struct KernelProcessTableHost {
     // that a host signal killed: kernel_ptable_host_exited), before a wait looks.
     void (*collect)(void *context);
     // Wakes the waits of process `notice->pid` on notice->events and sends it the signal. Called
-    // with the lock released.
+    // with the lock released. A child whose end sends a signal becomes waitable once its notice
+    // went out (KERNEL_PID_NOTICE_PENDING).
     void (*notify)(void *context, const KernelPidNotice *notice);
+    // Hands this process's kernel the signals that other processes sent it and that the host still
+    // holds (the Windows worker's mailbox), before a wait returns the child it found: the child's
+    // SIGCHLD, which went out before the child became waitable, is then pending, as on Linux.
+    // NULL where the host hands signals over as they arrive.
+    void (*receive)(void *context);
+    // Sends `signal` from the kernel (si_code SI_KERNEL, no sender) to host process `host`: what a
+    // terminal sends a group (a typed ^C, ^\ or ^Z; a hangup's SIGHUP and SIGCONT) and what an
+    // orphaned group with stopped members gets. Called with the lock released.
+    void (*signal)(void *context, int64_t host, int signal);
 } KernelProcessTableHost;
 
 // A process's view of the table: the shared records, and this host's part.
@@ -178,8 +199,12 @@ typedef struct KernelProcessTable {
 
 // Formats fresh memory as an empty table.
 void kernel_ptable_format(KernelPidTable *records);
-// Whether `records` (from a snapshot, or another process) is a table this code reads. 0 or -EINVAL.
+// Whether `records` (another process's of the instance) is a table this code reads. 0 or -EINVAL.
 int kernel_ptable_check(const KernelPidTable *records);
+// Puts a copy of `record`, and of `program` for it, into `records` where lookups find it: what a
+// restore builds a table from (core/snapshot_process_table.h). Takes no lock: the table is not
+// shared yet. 0, -EINVAL (no id, or a free record), -EEXIST or -EAGAIN (the table is full).
+int kernel_ptable_insert(KernelPidTable *records, const KernelPidRecord *record, const KernelPidProgram *program);
 void kernel_ptable_attach(KernelProcessTable *table, KernelPidTable *records, const KernelProcessTableHost *host,
                           void *context);
 // Takes and releases `word` as the table takes its own lock: held under this process's pid, taken
@@ -221,7 +246,11 @@ int kernel_ptable_set_comm(KernelProcessTable *table, int32_t id, const char *na
 int32_t kernel_ptable_exec(KernelProcessTable *table, int32_t pid, int32_t tid, const char *comm);
 // Process `pid` ended with wait status `status`: its threads go, it becomes a zombie its parent
 // is told about, and its children go to their reaper. A process whose parent reaps nothing
-// (KERNEL_PID_NOCLDWAIT, or no parent) goes at once.
+// (KERNEL_PID_NOCLDWAIT, or no parent) goes at once. As on Linux, a session leader's controlling
+// terminal hangs up: its foreground group gets SIGHUP, and the session loses it; and
+// a group that the exit orphans (no member keeps a parent in another group of its session) and
+// that has a stopped member gets SIGHUP and SIGCONT (KernelProcessTableHost.signal). The same goes
+// for kernel_ptable_host_exited.
 void kernel_ptable_exit(KernelProcessTable *table, int32_t pid, int32_t status);
 // The host process `host` ended with `status` (its host wait status, which is Linux's): what the
 // worker that owns the host child sees when it reaps it. A process that did not end through
@@ -229,8 +258,15 @@ void kernel_ptable_exit(KernelProcessTable *table, int32_t pid, int32_t status);
 // are taken. Returns its pid, or 0 when the table does not know the host process.
 int32_t kernel_ptable_host_exited(KernelProcessTable *table, int64_t host, int32_t status, uint64_t user_ns,
                                   uint64_t system_ns);
-// Process `pid` stopped by signal `signal`, or (`signal` 0) continued: its parent is told.
-void kernel_ptable_stopped(KernelProcessTable *table, int32_t pid, int signal);
+// Process `pid` stops by the default action of `signal`, a stop signal, which the host carries out
+// with a stop of its own (SIGSTOP: on Linux, a host process group the host sees as orphaned would
+// drop SIGTSTP, SIGTTIN and SIGTTOU, and which group that is depends on the host session the
+// instance runs in, not on the guest's). Takes no lock: callable from a signal handler.
+void kernel_ptable_stopping(KernelProcessTable *table, int32_t pid, int signal);
+// Process `pid` stopped by signal `signal` (as its host process's wait status says), or
+// (`signal` 0) continued: its parent is told. A stop the process's own default action made
+// (kernel_ptable_stopping) is reported by the guest's signal. Returns the signal reported.
+int kernel_ptable_stopped(KernelProcessTable *table, int32_t pid, int signal);
 // Sets or clears one of KERNEL_PID_SUBREAPER and KERNEL_PID_NOCLDWAIT; returns whether it was set.
 int kernel_ptable_flag(KernelProcessTable *table, int32_t pid, unsigned flag, int set);
 
@@ -274,10 +310,16 @@ void kernel_ptable_identity(const KernelProcessTable *table, KernelIdentity *out
 // Sets the robust list head of thread `tid` (set_robust_list). 0, or -ESRCH.
 int kernel_ptable_set_robust_list(KernelProcessTable *table, int32_t tid, uint64_t head);
 
-// Calls `each` with the tid and the robust list head of every thread of process `pid` that has
-// one. Takes no lock: callable from a signal handler, when a fatal signal ends the process.
-void kernel_ptable_each_robust_list(const KernelProcessTable *table, int32_t pid,
-                                    void (*each)(void *context, int32_t tid, uint64_t head), void *context);
+// Takes the robust list heads of the threads of process `pid` (`host` 0), or of every thread whose
+// host process is `host` (`pid` 0), and calls `each` with each tid and head: the lists a process
+// leaves as it ends, each walked once, by whoever takes it first (core/sys_process.h, "Who walks a
+// robust list"). A head taken reads 0 afterwards. Takes no lock: callable from a signal handler,
+// when a fatal signal ends the process, and from a host process that keeps a dead one's memory.
+void kernel_ptable_take_robust_lists(KernelProcessTable *table, int32_t pid, int64_t host,
+                                     void (*each)(void *context, int32_t tid, uint64_t head), void *context);
+
+// Whether a thread whose host process is `host` still has a robust list that nobody took.
+int kernel_ptable_host_has_robust_lists(const KernelProcessTable *table, int64_t host);
 
 // ---- Signals ------------------------------------------------------------------------------------
 
@@ -322,13 +364,15 @@ typedef struct {
 
 // One look for a child of `caller` that `pid` selects (as wait4's: >0, -1, 0, -pgid) in a state
 // `options` asks for (KERNEL_WEXITED for ended ones; wait4 always asks for it). A zombie found is
-// reaped unless KERNEL_WNOWAIT. Returns the child's pid, 0 when children qualify but none is
-// ready, or -ECHILD. `*events` (may be NULL) is the caller's event counter as it was before the
-// look, for kernel_ptable_wait.
+// reaped unless KERNEL_WNOWAIT; one whose SIGCHLD is still on its way (KERNEL_PID_NOTICE_PENDING)
+// is not ready yet. Returns the child's pid, 0 when children qualify but none is ready, or -ECHILD.
+// `*events` (may be NULL) is the caller's event counter as it was before the look, for
+// kernel_ptable_wait.
 int32_t kernel_ptable_wait_once(KernelProcessTable *table, int32_t caller, int32_t pid, int options,
                                 KernelWaitResult *out, uint32_t *events);
 // The same, sleeping until a child is ready unless KERNEL_WNOHANG: -EINTR when a signal `task`
-// can take arrives first.
+// can take arrives first. Before it returns a child, the host hands over the signals it holds for
+// this process (KernelProcessTableHost.receive).
 int32_t kernel_ptable_wait(KernelProcessTable *table, struct KernelTask *task, int32_t caller, int32_t pid,
                            int options, KernelWaitResult *out);
 
@@ -344,10 +388,24 @@ enum GuestJobOperation {
     JOB_TTY_GET_MODE, JOB_TTY_SET_MODE, JOB_TTY_BYTES, JOB_TTY_IDENTIFY,
 };
 
-// Returns 0 or a negative Linux errno, the answer in *value.
+// Returns 0 or a negative Linux errno, the answer in *value. JOB_TTY_DETACH (TIOCNOTTY) from the
+// session leader hangs the terminal up: its foreground group gets SIGHUP and SIGCONT, and every
+// process of the session loses it.
 int kernel_ptable_job(KernelProcessTable *table, int32_t caller, enum GuestJobOperation operation, int32_t target,
                       uint32_t terminal, int32_t argument, int32_t *value);
 // Terminal `terminal` hung up: it is nobody's controlling terminal any more.
 void kernel_ptable_hangup(KernelProcessTable *table, uint32_t terminal);
+// Sends `signal` from the kernel to the foreground group of terminal `terminal`, the controlling
+// terminal of some session (KernelProcessTableHost.signal): what a character typed at it
+// generates. Nothing when no session has it.
+void kernel_ptable_signal_foreground(KernelProcessTable *table, uint32_t terminal, int signal);
+// Whether process `pid` is in a background group of terminal `terminal`, its controlling terminal,
+// for job control's checks (kernel_terminal_access): 0 when not (another terminal, no foreground
+// group, or the foreground one), 1 when it is, 2 when it is and its group is orphaned: no member
+// has a parent in another group of the session, which would continue a stopped job.
+int kernel_ptable_terminal_background(KernelProcessTable *table, int32_t pid, uint32_t terminal);
+// Whether process `pid` is in the foreground group of terminal `terminal`, which its session
+// controls. Takes no lock: callable from a signal handler.
+int kernel_ptable_in_foreground(const KernelProcessTable *table, int32_t pid, uint32_t terminal);
 
 #endif

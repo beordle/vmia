@@ -141,7 +141,8 @@ static int blob_snapshot(void *object, SnapshotWriter *out) {
 
 static const KernelFileOps blob_ops;
 
-static int blob_restore(KernelSnapshotRestore *restore, SnapshotReader *in, GuestFdResource *out) {
+static int blob_restore(KernelSnapshotRestore *restore, uint32_t version, SnapshotReader *in, GuestFdResource *out) {
+    (void)version; // its only version so far
     (void)restore;
     uint64_t ino = snapshot_get_u64(in);
     int64_t fs_magic = (int64_t)snapshot_get_u64(in);
@@ -164,7 +165,7 @@ static int blob_restore(KernelSnapshotRestore *restore, SnapshotReader *in, Gues
     return 0;
 }
 
-const KernelSnapshotFileKind kernel_generated_snapshot_kind = {KERNEL_SNAPSHOT_FILE_GENERATED, blob_restore, NULL};
+const KernelSnapshotFileKind kernel_generated_snapshot_kind = {KERNEL_SNAPSHOT_FILE_GENERATED, 0, blob_restore, NULL};
 
 static const KernelFileOps blob_ops = {
     .scope = KSCOPE_PROCESS,

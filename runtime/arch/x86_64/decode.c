@@ -171,7 +171,10 @@ int x86_decode(const unsigned char *buf, size_t max_len, X86Decoded *d) {
     while (pos < max_len) {
         uint8_t b = buf[pos];
         if (x86_is_legacy_prefix(b)) {
-            if (b == 0x64) d->has_fs = 1;
+            if (b == 0x26 || b == 0x2e || b == 0x36 || b == 0x3e || b == 0x64 || b == 0x65) {
+                d->has_fs = b == 0x64;
+                d->has_gs = b == 0x65;
+            }
             if (b == 0x66) d->has_66 = 1;
             if (b == 0x67) d->has_67 = 1;
             if (b == 0xf3) last_rep = X86_PP_F3;
@@ -270,11 +273,15 @@ int x86_decode(const unsigned char *buf, size_t max_len, X86Decoded *d) {
                 d->opcode = buf[pos++];
                 flags = F_MODRM | F_IMM8;
             } else {
+                // VIA's PadLock instructions take a third byte; other CPUs raise #UD.
+                if (op2 == 0xa6u || op2 == 0xa7u) return -1;
                 d->map = 1;
                 d->opcode = op2;
                 flags = op2_flags[op2];
             }
         } else {
+            // AAM and AAD are #UD in 64-bit mode, and D5 is APX's REX2 prefix where it is not.
+            if (op == 0xd4u || op == 0xd5u) return -1;
             d->map = 0;
             d->opcode = op;
             flags = op1_flags[op];
@@ -290,6 +297,8 @@ int x86_decode(const unsigned char *buf, size_t max_len, X86Decoded *d) {
         d->modrm = modrm;
         uint8_t mod = modrm >> 6;
         uint8_t rm = modrm & 7u;
+        // MOV to or from a control or debug register takes registers whatever mod says.
+        if (d->map == 1 && !d->has_vex && d->opcode >= 0x20u && d->opcode <= 0x23u) mod = 3;
         if (mod != 3) {
             if (rm == 4) {
                 if (pos >= max_len) return -1;
@@ -328,6 +337,10 @@ int x86_decode(const unsigned char *buf, size_t max_len, X86Decoded *d) {
     else if (flags & F_IMM64) d->imm_size = (d->ext & 8u) ? 8 : (d->has_66 ? 2 : 4);
     else if (flags & F_MOFFS) d->imm_size = d->has_67 ? 4 : 8;
     else if (flags & F_ENTER) d->imm_size = 3;
+    // AMD's EXTRQ (66 0F 78 /0 ib ib) and INSERTQ (F2 0F 78 /r ib ib); without either prefix,
+    // 0F 78 is VMREAD, which takes none.
+    if (d->map == 1 && !d->has_vex && d->opcode == 0x78u && (d->pp == X86_PP_66 || d->pp == X86_PP_F2))
+        d->imm_size = 2;
 
     if (pos + d->imm_size > max_len) return -1;
     pos += d->imm_size;

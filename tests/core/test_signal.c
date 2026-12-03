@@ -651,12 +651,57 @@ static void check_arrival_and_sending(KernelTask *task) {
     task->regs = NULL;
 }
 
+// The host drops a signal the guest ignores only while no thread blocks it: one that does keeps
+// it pending, as Linux does, for sigtimedwait or a signalfd to take.
+static void check_ignored_routes(void) {
+    KernelProcess ignoring = {.machine = GUEST_X86_64, .memory = &memory, .abi = &guest_abi_x86_64, .host = &fake_host};
+    KernelTask first = {.process = &ignoring}, second = {.process = &ignoring};
+    ignoring.tasks = &first;
+    first.next_task = &second;
+    LinuxSigAction ignore = {.handler = KERNEL_SIG_IGN};
+    memcpy(guest, &ignore, sizeof(ignore));
+    memset(routes, 0, sizeof(routes));
+    CHECK_EQ(kernel_sigaction(&first, SIGUSR1_, at(0), 0, SET), 0);
+    CHECK_EQ(routes[SIGUSR1_], HOST_SIGNAL_IGNORE + 1);
+    // Another thread blocks it: the host catches it from then on; blocking a signal the guest
+    // does not ignore tells the host nothing.
+    routes[SIGUSR1_] = 0;
+    kernel_signal_swap_mask(&second, bit(SIGUSR1_) | bit(SIGUSR2_));
+    CHECK_EQ(routes[SIGUSR1_], HOST_SIGNAL_CATCH + 1);
+    CHECK_EQ(routes[SIGUSR2_], 0);
+    routes[SIGUSR1_] = 0;
+    kernel_signal_swap_mask(&first, bit(SIGUSR1_)); // caught already
+    CHECK_EQ(routes[SIGUSR1_], 0);
+    // Ignored again while blocked: still caught, and pending as it arrives.
+    CHECK_EQ(kernel_sigaction(&first, SIGUSR1_, at(0), 0, SET), 0);
+    CHECK_EQ(routes[SIGUSR1_], HOST_SIGNAL_CATCH + 1);
+    kernel_signal_post(&ignoring, &first, HOST_SIGNAL_PROCESS, &(LinuxSignalfdSiginfo){.ssi_signo = SIGUSR1_});
+    CHECK_EQ(kernel_signal_queue_pending(&ignoring.shared_pending), bit(SIGUSR1_));
+    kernel_signal_queue_clear(&ignoring.shared_pending);
+    // One thread still blocks it: a new disposition keeps it caught. None does: dropped again.
+    kernel_signal_swap_mask(&first, 0);
+    CHECK_EQ(kernel_sigaction(&first, SIGUSR1_, at(0), 0, SET), 0);
+    CHECK_EQ(routes[SIGUSR1_], HOST_SIGNAL_CATCH + 1);
+    kernel_signal_swap_mask(&second, 0);
+    CHECK_EQ(kernel_sigaction(&first, SIGUSR1_, at(0), 0, SET), 0);
+    CHECK_EQ(routes[SIGUSR1_], HOST_SIGNAL_IGNORE + 1);
+    kernel_signal_post(&ignoring, &first, HOST_SIGNAL_PROCESS, &(LinuxSignalfdSiginfo){.ssi_signo = SIGUSR1_});
+    CHECK_EQ(kernel_signal_queue_pending(&ignoring.shared_pending), 0);
+    // A handler: the host catches it, blocked or not.
+    LinuxSigAction handled = {.handler = 0x1234};
+    memcpy(guest, &handled, sizeof(handled));
+    kernel_signal_swap_mask(&first, bit(SIGUSR1_));
+    CHECK_EQ(kernel_sigaction(&first, SIGUSR1_, at(0), 0, SET), 0);
+    CHECK_EQ(routes[SIGUSR1_], HOST_SIGNAL_CATCH + 1);
+    CHECK_EQ(atomic_load(&ignoring.ignored), 0);
+}
+
 int main(void) {
     check_queue();
     check_queue_concurrency();
-    stack_region = (GuestRegion){{(uint64_t)(uintptr_t)stack}, sizeof(stack), GUEST_READ | GUEST_WRITE};
+    stack_region = (GuestRegion){.start = {(uint64_t)(uintptr_t)stack}, .size = sizeof(stack), .permissions = GUEST_READ | GUEST_WRITE};
     stack_memory = (GuestMemory){.regions = &stack_region, .region_count = 1, .page_size = 4096};
-    region = (GuestRegion){{(uint64_t)(uintptr_t)guest}, sizeof(guest), GUEST_READ | GUEST_WRITE};
+    region = (GuestRegion){.start = {(uint64_t)(uintptr_t)guest}, .size = sizeof(guest), .permissions = GUEST_READ | GUEST_WRITE};
     memory = (GuestMemory){.regions = &region, .region_count = 1, .page_size = 4096};
     process = (KernelProcess){.machine = GUEST_X86_64, .memory = &memory};
     KernelTask task = {.process = &process};
@@ -666,5 +711,6 @@ int main(void) {
     check_delivery(&task);
     check_frames(&task);
     check_arrival_and_sending(&task);
+    check_ignored_routes();
     return check_result();
 }

@@ -1,8 +1,8 @@
-// Guest program for tests/perf/run.sh: many processes running the same code, for measuring what
-// each of them costs in memory. The parent forks N children; each child runs a little of the C
-// library (formatting, sorting, string functions), so that its code is translated, and reports
-// ready. Once all are ready the parent prints "ready" and waits until its standard input closes;
-// then every child exits.
+// Guest program for tests/perf/bench.py (mem.forks-*): many processes running the same code, for
+// measuring what each of them costs in memory. The parent forks N children; each child runs a
+// little of the C library (formatting, sorting, string functions), so that its code is translated,
+// and reports ready. Once all are ready the parent prints "ready" and waits until its standard
+// input closes; then every child exits.
 //
 //   forks [N]   N children (default 16)
 

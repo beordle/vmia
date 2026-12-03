@@ -11,6 +11,7 @@
 // the instance's tables. A request names host processes, and each one is checked against the
 // membership the host attests, so a request never reaches a process outside the instance.
 
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -23,7 +24,19 @@ enum {
 enum {
     // Opens in the requester the handle `handle` of member `process`.
     KERNEL_BROKER_IMPORT = 1,
+    // The broker keeps a copy of the requester's handle `handle` (on Linux the descriptor that
+    // travels with the request) until a FETCH that releases it or a RELEASE: a file in flight in
+    // an AF_UNIX socket (refactor/14-unix-sockets.md), a FUSE passthrough backing file
+    // (refactor/12-fuse.md). Replies with the hold's id in `handle`. `process` is the requester.
+    KERNEL_BROKER_HOLD = 2,
+    // Opens in the requester the held handle `handle` (a hold's id); `reserved` bit 0 releases
+    // the hold too (KERNEL_BROKER_FETCH_RELEASE). Any member may fetch any hold of its instance.
+    KERNEL_BROKER_FETCH = 3,
+    // Closes the broker's copy of hold `handle`.
+    KERNEL_BROKER_RELEASE = 4,
 };
+
+enum { KERNEL_BROKER_FETCH_RELEASE = 1 };
 
 // KernelBrokerReply.flags
 enum {
@@ -38,15 +51,17 @@ typedef struct {
     uint16_t version;
     uint16_t operation;
     int64_t process;   // the host process the operation is about (Linux pid, Windows process id)
-    int64_t handle;    // IMPORT: the handle in `process` (a file descriptor, a HANDLE value)
-    uint64_t reserved; // 0
+    int64_t handle;    // IMPORT, HOLD: the handle in `process` (a file descriptor, a HANDLE value);
+                       // FETCH, RELEASE: the hold's id
+    uint64_t reserved; // 0, but FETCH's KERNEL_BROKER_FETCH_RELEASE
 } KernelBrokerRequest;
 
 typedef struct {
     int32_t error;     // 0 or a negative Linux errno
     uint32_t flags;    // KERNEL_BROKER_REOPENED
-    int64_t handle;    // IMPORT: the new handle in the requester where the host puts it there itself
-                       // (Windows); -1 where the handle travels with the reply (SCM_RIGHTS)
+    int64_t handle;    // IMPORT, FETCH: the new handle in the requester where the host puts it there
+                       // itself (Windows); -1 where the handle travels with the reply (SCM_RIGHTS).
+                       // HOLD: the hold's id.
 } KernelBrokerReply;
 
 _Static_assert(sizeof(KernelBrokerRequest) == 32, "the request is part of the wire format");
@@ -59,16 +74,43 @@ typedef struct {
     // IMPORT: opens `handle` of member `source` for member `requester`. Sets *handle (the
     // broker's own copy, or the value in the requester) and *flags. 0 or a negative errno.
     int (*import)(void *context, int64_t requester, int64_t source, int64_t handle, int64_t *out, uint32_t *flags);
+    // HOLD: the broker's own copy (*own) of member `requester`'s `handle`, or of `received`, the
+    // handle that came with the request (>= 0 where the transport carries one).
+    int (*take)(void *context, int64_t requester, int64_t handle, int64_t received, int64_t *own);
+    // FETCH: a copy of the broker's `own` for `requester` (*out, as IMPORT's).
+    int (*give)(void *context, int64_t requester, int64_t own, int64_t *out);
+    // Closes the broker's `own`.
+    void (*drop)(void *context, int64_t own);
 } KernelBrokerHost;
+
+// The broker's held handles. Ids are never reused: a stale id finds nothing (-EBADF). Exhausted,
+// HOLD fails with -ENOBUFS. Zeroed is empty.
+enum { KERNEL_BROKER_HOLDS = 32768 }; // every tmpfs file with bytes holds one (core/fs/tmpfs.h)
+typedef struct {
+    _Atomic uint32_t lock;
+    uint32_t reserved;
+    uint64_t sequence;
+    struct {
+        uint64_t id; // 0: free
+        int64_t own;
+    } slots[KERNEL_BROKER_HOLDS];
+} KernelBrokerHolds;
+
+// RELEASE served in the broker's own process: what it lets go of when its copy of the instance's
+// state drops a message that carried a hold (a dead process's queue).
+int kernel_broker_hold_release(KernelBrokerHolds *holds, const KernelBrokerHost *host, void *context, int64_t id);
 
 // A request as the requester sends it.
 KernelBrokerRequest kernel_broker_request(unsigned operation, int64_t process, int64_t handle);
 
 // Serves one request of `size` bytes that member `requester` sent, as the host attests the
-// sender: checks the message, the requester's and the named process's membership, and calls the
-// host. Fills *reply; for IMPORT, *handle is what the host returned (-1 otherwise), for the
-// transport to pass on.
-void kernel_broker_serve(const KernelBrokerHost *host, void *context, int64_t requester, const void *message,
-                         size_t size, KernelBrokerReply *reply, int64_t *handle);
+// sender, with `received` the handle that came with it (-1 for none; the transport closes it
+// afterwards, HOLD's take having made its own copy): checks the message, the requester's and the
+// named process's membership, and calls the host. Fills *reply; for IMPORT and FETCH, *handle is
+// what the host returned (-1 otherwise), for the transport to pass on. `holds` NULL: HOLD,
+// FETCH and RELEASE are -ENOSYS.
+void kernel_broker_serve(const KernelBrokerHost *host, void *context, KernelBrokerHolds *holds, int64_t requester,
+                         const void *message, size_t size, int64_t received, KernelBrokerReply *reply,
+                         int64_t *handle);
 
 #endif

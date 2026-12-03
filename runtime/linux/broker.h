@@ -25,7 +25,11 @@ void linux_broker_start(KernelInstanceShared *shared, const KernelProcessTableHo
 // broker does. A fork child calls it again, since threads do not survive fork.
 void linux_broker_watch(void);
 
-// Instance.import_handle (core/instance.h) for a member.
+// Instance.import_handle, .hold_handle, .fetch_handle and .release_handle (core/instance.h) for
+// a member.
 int linux_broker_import(Instance *instance, int32_t from, int64_t handle, int64_t *out);
+int linux_broker_hold(Instance *instance, int64_t handle, int64_t *id);
+int linux_broker_fetch(Instance *instance, int64_t id, int release, int64_t *out);
+int linux_broker_release(Instance *instance, int64_t id);
 
 #endif

@@ -391,10 +391,46 @@ int64_t kernel_path_resolve(KernelTask *task, int dirfd, uint64_t path_address, 
 | --- | --- | --- |
 | `/` | 代理文件系统 | 镜像文件系统，带 etc 回退 |
 | `/proc`、`/sys`、`/dev` | procfs、sysfs、devfs | 同左 |
-| `/tmp`、`/dev/shm` | 不单独挂载，落在代理文件系统里 | tmpfs |
+| `/tmp` | 不单独挂载，落在代理文件系统里 | tmpfs（根是宿主目录时由那个目录提供） |
+| `/dev/shm` | tmpfs | tmpfs |
 | 用户指定的卷 | 由代理进程处理，`core/` 不可见 | 每个卷一个目录文件系统的表项 |
 
-`/tmp` 的差异来自作用域规则：内存 tmpfs 是进程级对象，只能用在不会 `fork` 的宿主上。见 ARCHITECTURE.md 的"所有权和作用域"和阶段 7.3。
+`/tmp` 的差异是历史原因：macOS 的 `/tmp` 由代理文件系统提供。
+
+### tmpfs
+
+`core/fs/tmpfs.h`。`/dev/shm` 在所有 worker 上都是 tmpfs，由 core 的 `kernel_vfs_init`/`kernel_vfs_mount`
+在挂 `/dev` 时一起挂（`KERNEL_VFS_MOUNT_DEV`），不由各 worker 各自配置；Windows 另在 `/tmp`
+（`KERNEL_VFS_MOUNT_TMP`，根不是宿主目录时）和没有 pack 的根、`--rootfs-writable` 的 overlay 上层用它。
+
+**两半。** 记录（`KernelTmpStore`：节点即 inode、目录项即 dentry、各挂载的根）不含指针，放在实例的
+共享内存里（`KernelInstanceShared.tmpfs`），所以实例的每个进程（`fork` 的子进程和各自启动的进程）看到
+同一棵树，作用域是 `INSTANCE`。一个实例的所有 tmpfs 是同一个 store 里按名字区分的挂载（`kernel_tmpfs_attach`：
+`/dev/shm`、`/tmp`、`/`），每个挂载有自己的设备号。一把锁字（`kernel_ptable_lock_word`，持有者死掉不会卡住
+实例）保护整个 store。没有实例共享内存的进程（单元测试、macOS、Windows ARM64）用进程自己的 store。
+worker 先挂进程自己的 tmpfs，加入实例后换成实例的（`kernel_vfs_join`，Windows 是 `windows_mounts_join`）。
+
+**内容。** 普通文件的字节和符号链接的目标放在节点的宿主内存对象里（`core/host_memory.h`：Linux 是 memfd，
+Windows 是 `SEC_RESERVE` 的页文件 section，macOS 是删掉的临时文件），对象按 key 由实例 broker 创建和保管
+（13-broker.md"Memory objects"），各进程第一次用到时打开并映射一次（`KernelTmpFs.cache`），`read`、`write`、
+`ftruncate` 都经这个视图，在锁内 `memcpy`，没有额外的系统调用。增长按 1.5 倍预留（Linux `ftruncate` 对象，
+Windows 提交页），缩小时 Linux 把多出的部分还给宿主。Windows 的 section 容量创建时固定（首次至少 1 MiB，按需要的两倍），
+超过时换一个更大的对象并拷贝。
+
+**`mmap(MAP_SHARED)`。** `KernelFileOps.memory_object` 给出对象在本进程的句柄：Linux worker 直接 `mmap` 这个 memfd，
+Windows 把 section 的句柄复制一份做视图（`MmSource.object`，`windows/memory.c` 的 `open_section`），macOS 映射那个临时文件。
+映射和 `read`/`write` 看到同一份字节，跨 `fork`（Linux 的宿主 fork 本来就共享；Windows 的 fork 快照让子进程按继承的 section
+句柄重新映射）、跨进程（另一个进程按名字打开同一个文件，得到同一个对象）。区域记录（`GuestRegion.object`、`offset`）
+记下映射的是哪个文件的哪一段，快照靠它。
+
+**引用。** 打开的文件持有节点和目录项的引用，记在每个 `KernelTmpFs` 的进程内链表上；`fork` 的子进程在
+`after_fork` 里为链表上的每个文件各加一份（子进程有它们的副本）；Linux worker 退出时不关 fd，用 `kernel_vfs_exit`
+先放掉。Windows 的 `fork` 子进程按 inode 重新打开父进程的 tmpfs 描述符（`PART_TMPFS_FILES`）。目录句柄
+（`KernelFsNode`）不持有引用：带着节点的代数，节点没了就失效（`ENOENT`）。
+
+测试：`tests/core/test_tmpfs.c`（语义）、`tests/core/test_tmpfs_memory.c`（映射与读写一致、增长读为零、快照往返）、
+`tests/linux/shm.c`（`shm_open`、`O_EXCL`、`MAP_SHARED` 跨 `fork`、按名字打开、`exec` 后共享、映射着删除；
+`tests/linux/run.sh` 两个引擎各跑，`tools/wine_smoke.sh` 在 wine 下的 Windows worker 上跑）。
 
 ### overlayfs
 
@@ -415,7 +451,7 @@ int64_t kernel_path_resolve(KernelTask *task, int dirfd, uint64_t path_address, 
 | Linux worker | `ELFRUN_ROOT_UPPER=DIR` | `ELFRUN_ROOT`（宿主目录） | `DIR`（宿主目录），改动留到下次运行，`fork` 的子进程共享 |
 | Windows | `elfrun run --rootfs PACK --rootfs-writable` | rootfs 镜像（imagefs） | tmpfs，改动在内存里，guest 退出就没有了 |
 
-不加这些选项时根文件系统和以前一样（Linux 是宿主目录，Windows 是只读镜像）。Linux worker 不接 imagefs 和 tmpfs 上层：它的 `mmap` 要宿主 fd（`linux/worker.c` 的 `map`），镜像和 tmpfs 里的文件没有。
+不加这些选项时根文件系统和以前一样（Linux 是宿主目录，Windows 是只读镜像）。Linux worker 不接 imagefs 和 tmpfs 上层：它的 `mmap` 要宿主 fd（`linux/worker.c` 的 `map`），镜像里的文件没有（tmpfs 的文件有，见上面的 tmpfs）。Windows 的 tmpfs 上层是实例的（名字 `/`），`fork` 的子进程看得到父进程的改动。
 
 测试：`tests/core/test_overlayfs.c`（tmpfs 上层、tmpfs 中层、imagefs 下层，覆盖合并列目录、复制上提、白化、不透明目录、`EXDEV`、复制上提前后的描述符、硬链接、`statfs`、目录 inode、非 root 的权限）；`tests/linux/smoke.c` 的 `overlay` 模式在 Linux worker（`tests/linux/run.sh`）和 wine 下的 Windows worker（`tools/wine_smoke.sh`，`--rootfs-writable`）各跑一遍；有 `ELFRUN_TEST_ROOTFS` 时 `tests/linux/run.sh` 还在 Alpine rootfs 上跑 `echo x > /etc/hosts; rm /bin/ls; ls /bin`、`apk --no-network del`、`mv` 一个下层目录，并检查下一次运行看得到改动、rootfs 本身没变。
 
