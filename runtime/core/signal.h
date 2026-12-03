@@ -10,6 +10,13 @@
 enum {
     LINUX_SI_USER           = 0,
     LINUX_SI_TKILL          = -6,
+    // si_code of signal-driven I/O (F_SETSIG): what became of the file.
+    LINUX_POLL_IN           = 1,
+    LINUX_POLL_OUT          = 2,
+    LINUX_POLL_MSG          = 3,
+    LINUX_POLL_ERR          = 4,
+    LINUX_POLL_PRI          = 5,
+    LINUX_POLL_HUP          = 6,
     LINUX_SS_ONSTACK        = 1,
     LINUX_SS_DISABLE        = 2,
     LINUX_SA_NOCLDSTOP      = 0x00000001u,
@@ -39,6 +46,7 @@ typedef struct {
         struct { int32_t pid; uint32_t uid; uint64_t value; } queue;
         struct { int32_t timer; int32_t overrun; uint64_t value; } timer;
         struct { uint64_t address; } fault;
+        struct { int64_t band; int32_t fd; } poll; // signal-driven I/O (core/fasync.h)
         unsigned char bytes[112];
     };
 } LinuxSigInfo;
