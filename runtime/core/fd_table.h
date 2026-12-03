@@ -189,8 +189,10 @@ int guest_fd_add_file(GuestFdTable *table, GuestFileDescription *file, unsigned 
 int guest_fd_install_file(GuestFdTable *table, int fd, GuestFileDescription *file, unsigned flags);
 int guest_fd_close(GuestFdTable *table, int fd);
 void guest_fd_close_on_exec(GuestFdTable *table);
-// `copy` gets the descriptors of `table`, each with a reference of its own: what a new process
-// started with vfork has, until it calls execve or exits.
+// The lowest descriptor in use that is `fd` or above; -1 when there is none.
+int guest_fd_next(const GuestFdTable *table, int fd);
+// `copy`, an empty (zeroed) table, gets the descriptors of `table`, each with a reference of its
+// own: what a new process started with vfork has, until it calls execve or exits.
 void guest_fd_table_copy(const GuestFdTable *table, GuestFdTable *copy);
 // Closes every descriptor of `table`.
 void guest_fd_table_close_all(GuestFdTable *table);

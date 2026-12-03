@@ -442,17 +442,20 @@ static int by_address(const void *left, const void *right) {
 
 // Closes every descriptor of `table` that refers to `file`.
 static void close_file(GuestFdTable *table, const GuestFileDescription *file) {
-    for (int fd = 0; fd < GUEST_FD_LIMIT; ++fd)
+    for (int fd = guest_fd_next(table, 0); fd >= 0; fd = guest_fd_next(table, fd + 1))
         if (guest_fd_file(table, fd) == file) guest_fd_close(table, fd);
 }
 
 // The open file descriptions of `table` whose ops have fork_prepare (`prepare`) or after_fork, each
-// once: sorted by address, a repeat is skipped. NULL without memory.
+// once: sorted by address, a repeat is skipped. NULL without memory. Every fork pays for it twice,
+// so it looks at the descriptors in use only.
 static GuestFileDescription **descriptions_with(GuestFdTable *table, int prepare, size_t *count) {
-    GuestFileDescription **found = malloc(GUEST_FD_LIMIT * sizeof(*found));
+    size_t used = 0;
+    for (int fd = guest_fd_next(table, 0); fd >= 0; fd = guest_fd_next(table, fd + 1)) ++used;
+    GuestFileDescription **found = malloc((used ? used : 1) * sizeof(*found));
     if (!found) return NULL;
     size_t total = 0;
-    for (int fd = 0; fd < GUEST_FD_LIMIT; ++fd) {
+    for (int fd = guest_fd_next(table, 0); fd >= 0; fd = guest_fd_next(table, fd + 1)) {
         GuestFileDescription *file = guest_fd_file(table, fd);
         const GuestFdResource *resource = guest_file_resource(file);
         const KernelFileOps *ops = resource ? resource->ops : NULL;
