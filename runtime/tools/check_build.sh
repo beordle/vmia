@@ -5,9 +5,9 @@
 #
 # Two levels. The default is the development check, run on every change: everything builds on
 # every host (A B C D G W), the unit tests pass (E X), the Linux worker runs its guests (L), and
-# the golden snapshots restore (R); about a minute. --full adds the slow checks that run guests under wine (S N M) and the legacy
-# builds (F H): run it when merging into the main branch, or for a change to the Windows worker,
-# networking or snapshots. --only picks letters.
+# the golden snapshots restore (R); about a minute. --full adds the slow checks that run guests
+# under wine (S N M) and the legacy builds (F H): run it when merging into the main branch, or for
+# a change to the Windows worker, networking or snapshots. --only picks letters.
 #
 # A  core/ compiles with the host C compiler (Linux)
 # B  core/, display/, arch/aarch64/ and macos/ compile for aarch64-macos (zig)
