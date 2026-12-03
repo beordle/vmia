@@ -33,6 +33,12 @@
 // is only read, and what the guest changes goes to ELFRUN_ROOT_UPPER, which keeps it for later
 // runs. A forked child shares it, as it shares every host directory.
 //
+// ELFRUN_ROOT_CACHE says what path resolution may keep of the root's names (core/dcache.h):
+// `trust` (the default for ELFRUN_ROOT and ELFRUN_ROOT_UPPER: the instance owns them, and nothing
+// outside it changes them while it runs), `revalidate` (each name the cache knows is checked
+// against the host, by device, inode and change time; the default for the host's own root and
+// /dev), or `none`.
+//
 // The Linux host is for development and verification, not a product: there is no launcher and
 // no sandbox beyond the root directory (refactor/06-hosts.md). Open files are host files
 // (host/posix/host_file.h); core/ answers every file system call (core/sys_file.h).
@@ -1300,16 +1306,30 @@ static int64_t parent_process_id(void) {
 
 // The guest's mount table: its root directory, the kernel's file systems, and the lower layers
 // below / and /dev.
+// The cache policy of the root's directories (ELFRUN_ROOT_CACHE), `confined` when the root is
+// not the host's own.
+static int root_cache_policy(int confined) {
+    const char *value = getenv("ELFRUN_ROOT_CACHE");
+    if (!value || !*value) return confined ? KERNEL_FS_CACHE_TRUST : KERNEL_FS_CACHE_REVALIDATE;
+    if (!strcmp(value, "trust")) return KERNEL_FS_CACHE_TRUST;
+    if (!strcmp(value, "revalidate")) return KERNEL_FS_CACHE_REVALIDATE;
+    if (!strcmp(value, "none")) return KERNEL_FS_CACHE_NONE;
+    fail("ELFRUN_ROOT_CACHE must be trust, revalidate or none");
+    return KERNEL_FS_CACHE_NONE;
+}
+
 static void mount_file_systems(void) {
     KernelFiles *files = &worker.kernel_files;
     kernel_files_init(files, &worker.files, GUEST_X86_64, &kernel_block_hooks);
     const char *root = getenv("ELFRUN_ROOT");
     if (!root || !*root) root = "/";
     if (dir_fs_init(&worker.root, root, &kernel_block_hooks)) fail("cannot open the root directory (ELFRUN_ROOT)");
+    worker.root.cache = root_cache_policy(worker.root.confined);
     const char *upper = getenv("ELFRUN_ROOT_UPPER");
     if (upper && *upper) {
         if (dir_fs_init(&worker.upper, upper, &kernel_block_hooks))
             fail("cannot open the upper directory (ELFRUN_ROOT_UPPER)");
+        worker.upper.cache = root_cache_policy(worker.upper.confined);
         KernelFsLayer lower = {&dir_fs_ops, &worker.root, dir_fs_root(&worker.root)};
         KernelFsLayer changes = {&dir_fs_ops, &worker.upper, dir_fs_root(&worker.upper)};
         if (kernel_overlayfs_init(&worker.overlay, changes, &lower, 1) ||

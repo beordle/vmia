@@ -792,6 +792,26 @@ static int tmpfs_stat(void *instance, KernelFsNode dir, const char *path, int no
     return error;
 }
 
+// One step of a walk (KernelFsOps.lookup): the entry `name` of directory `dir`, and a reference
+// to it when it is a directory, as node_of gives one. Nothing is cached (no cache_policy): a
+// lookup here costs what a cache's would.
+static int tmpfs_lookup(void *instance, KernelFsNode dir, const char *name, KernelStat *out, KernelFsNode *child) {
+    KernelTmpFs *fs = instance;
+    kernel_mutex_lock(&fs->lock);
+    KernelTmpNode *parent = directory(fs, dir);
+    TmpEntry *entry = is_directory(parent) ? find(parent, name) : NULL;
+    int error = !is_directory(parent) ? -LINUX_ENOTDIR : entry ? 0 : -LINUX_ENOENT;
+    if (!error) {
+        fill_stat(fs, entry->node, out);
+        if (child && is_directory(entry->node)) {
+            ++entry->node->refcount;
+            *child = (KernelFsNode){.handle = (uintptr_t)entry->node};
+        }
+    }
+    kernel_mutex_unlock(&fs->lock);
+    return error;
+}
+
 static int tmpfs_statfs(void *instance, KernelFsNode dir, const char *path, KernelStatfs *out) {
     KernelTmpFs *fs = instance;
     kernel_mutex_lock(&fs->lock);
@@ -1056,6 +1076,7 @@ const KernelFsOps kernel_tmpfs_ops = {
     .chown = tmpfs_chown,
     .utimens = tmpfs_utimens,
     .describe = tmpfs_describe,
+    .lookup = tmpfs_lookup,
     .node_of = tmpfs_node_of,
     .node_release = tmpfs_node_release,
     .describe_file = tmpfs_describe_file,
