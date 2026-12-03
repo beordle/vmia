@@ -161,11 +161,37 @@ static int walk_lazily(const DirFs *fs, KernelFsNode dir, const char *path, int 
     return walk_steps(fs, dir, path, follow, lazy, 1, walk);
 }
 
-// The directories of `path` before its last component in one call, where the host can: not yet.
+#if defined(__linux__) && defined(SYS_openat2)
+// Linux: the directories of `path` before its last component, in one call. openat2 walks them as
+// the walk below would: RESOLVE_IN_ROOT from the root (an absolute link starts again at the root,
+// ".." stops there) and RESOLVE_BENEATH from a directory below it (an absolute link or a ".."
+// above the start fails with EXDEV, and the walk below takes over); no magic links. The rule that
+// makes one call enough: a path a file system is given never crosses a guest mount (core/ finds
+// the mounts on the way first, core/fs.h), so everything below `dir` is this file system's.
+// Returns the directory's descriptor, or -1 when the walk below must do it (any failure: the
+// walk then reports it as it would have).
+static int walk_beneath(const DirFs *fs, int dir, const char *path) {
+    static _Atomic int missing; // no openat2 on this host
+    const char *last = strrchr(path, '/');
+    if (missing || !last || last == path) return -1;
+    char prefix[KERNEL_PATH_MAX];
+    size_t length = (size_t)(last - path);
+    memcpy(prefix, path, length);
+    prefix[length] = 0;
+    struct {
+        uint64_t flags, mode, resolve;
+    } how = {.flags = DIRECTORY_FLAGS, .resolve = (dir == fs->root ? 0x10 /* RESOLVE_IN_ROOT */ : 0x08 /* RESOLVE_BENEATH */) |
+                                                  0x02 /* RESOLVE_NO_MAGICLINKS */};
+    int fd = (int)syscall(SYS_openat2, dir, prefix, &how, sizeof(how));
+    if (fd < 0 && errno == ENOSYS) missing = 1;
+    return fd;
+}
+#else
 static int walk_beneath(const DirFs *fs, int dir, const char *path) {
     (void)fs, (void)dir, (void)path;
     return -1;
 }
+#endif
 
 static int walk_steps(const DirFs *fs, KernelFsNode dir, const char *path, int follow, int lazy, int fast,
                       Walk *walk) {
