@@ -48,6 +48,8 @@
 
 ### 1.1 引擎选择集中到一处
 
+**状态：已完成，未在 macOS 上运行。** `select_engine` 在 `macos/worker.c`，规则表写在它上方的注释里。
+
 **做什么。** macOS 现在在三处各自决定走哪条路径：`prepare_program`（设置 `use_shadow`、`rebased`、`rewrite`）、`main`（`worker.c:1525-1549`）、`replace_program`（`worker.c:1416-1464`），外加 `use_fixed_native()` 和 `fixed_native_active()` 的组合判断。改为：
 
 ```c
@@ -71,7 +73,7 @@ static EngineKind select_engine(const InputProgram *input, EngineKind current);
 
 **不改行为。** 只是把分散的判断合并。`InputProgram.use_shadow` 删除，改用返回值。
 
-**完成标准。** `worker.c` 里 `fixed_native_install` 和 `install_program` 各只有一个调用点，都在 `select_engine` 的结果分派里。
+**完成标准。** `worker.c` 里除 `select_engine` 外没有任何按程序类型或环境变量选择引擎的判断；`main` 和 `replace_program` 只按它的返回值分派。`fixed_native_install` 仍有三个调用点（启动、shadow 内部的 `execve`、native 到 shadow 的 `execve`），它们装载的引擎相同，只是时机不同。
 
 ### 1.2 定义执行后端钩子，解开 `guest_code` 的转发
 
@@ -150,6 +152,8 @@ const ExecHooks *exec_hooks(void);
 **完成标准。** `grep -rn 'ELF_RUNTIME_FIXED_ARM64\|ELFRUN_FIXED_AOT\|ELFRUN_AOT\|ELFRUN_FIXED_NATIVE\|ELFRUN_HOT_TRACES\|unicorn' runtime/ tests/` 只剩归档说明；交叉编译检查通过。
 
 ### 1.4 修正 native 到 shadow 的 `execve`
+
+**状态：已完成（与 1.1 同一次提交），未在 macOS 上运行。** 读代码确认原来的问题不是"可能"而是必然：`exec_guest`（`darwin_guest.c`）在 `dispatch_syscall` 持有 `process_lock` 时调用 `replace_program`，而 `fixed_native_run` 在翻译入口前对同一把非递归锁加锁，所以从静态 PIE `execve` 一个没有 profile 的动态 PIE 会卡死。现在 `replace_program` 只装载，记下 `exec_engine = ENGINE_SHADOW`；`dispatch_syscall` 释放锁后 `siglongjmp(guest.completed, 2)`，由 `run_guest` 在主栈上调用 `fixed_native_run`。顺带：`exec_guest` 在 `execve` 成功后登记可执行文件和 `/proc/self` 信息的两步，原来在这条路径上被 `_exit` 跳过，现在会执行。`execve` 只在 `live_threads == 1` 时允许（`dispatch_syscall`），而主 guest 线程退出后宿主主线程仍计入 `live_threads`，所以执行 `execve` 的一定是主线程，`guest.completed` 指向 `run_guest`。
 
 `replace_program`（`worker.c:1448`）在 native 引擎里处理 `execve` 时直接调用 `fixed_native_run`。这时它仍持有进程锁，并且运行在 64 KiB 的调度栈上，而 `fixed_native.c:1705` 会再次加锁（见 [90-known-defects.md](90-known-defects.md)）。原方案是随路径 4 删除这段代码，现在路径 4 保留，要正面修正。
 

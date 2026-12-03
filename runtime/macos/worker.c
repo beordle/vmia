@@ -111,6 +111,10 @@ static pthread_mutex_t process_lock;
 static pthread_cond_t thread_exited = PTHREAD_COND_INITIALIZER;
 static unsigned live_threads = 1, next_tid;
 
+// The two execution engines (refactor/01-engines.md). native runs the image in place on this
+// worker's own dispatch path; shadow is fixed_native.c.
+typedef enum { ENGINE_NATIVE, ENGINE_SHADOW } EngineKind;
+
 static struct {
     GuestMemory memory;
     GuestRegion code[2];
@@ -119,7 +123,9 @@ static struct {
     GuestAddress vdso;
     GuestAddress pending_sp;
     GuestAddress pending_entry;
+    // Set by a successful execve; the syscall that performed it starts exec_engine on its way out.
     int exec_pending;
+    EngineKind exec_engine;
     int rootfs;
     int trace;
     int diagnostic_fd;
@@ -602,7 +608,9 @@ static void dispatch_syscall(void) {
     }
     if (execution.exec_pending) {
         execution.exec_pending = 0;
-        if (execution.memory.fixed_backing) siglongjmp(guest.completed, 2);
+        // The process lock is released here. Leave the dispatch stack too: run_guest starts the
+        // shadow engine on the thread's own stack.
+        if (execution.exec_engine == ENGINE_SHADOW) siglongjmp(guest.completed, 2);
         guest.phase = GUEST;
         enter_guest((uintptr_t)execution.pending_sp.value, (uintptr_t)execution.pending_entry.value);
     }
@@ -1145,7 +1153,6 @@ typedef struct {
     InputImage interpreter;
     ElfRebasePlan rebase;
     int rebased;
-    int use_shadow;
 #ifdef ELF_RUNTIME_ALPINE
     const X18Profile *rewrite;
 #endif
@@ -1250,8 +1257,28 @@ static const char *prepare_program(int fd, InputProgram *input, int *failure) {
     if (error) return error;
     if (input->interpreter.plan.fixed || input->interpreter.plan.interpreter)
         return "dynamic ELF requires an ET_DYN interpreter without PT_INTERP";
-    input->use_shadow = 1;
     return NULL;
+}
+
+// The only place that chooses an engine, at start and at every execve:
+//
+//   program                                              engine
+//   any, while the shadow engine runs this process       shadow  (it owns the threads and signals;
+//                                                                 handing them back is not supported)
+//   fixed-address ET_EXEC with a native rebase plan      native  (ELFRUN_NATIVE_REBASE=1)
+//   other fixed-address ET_EXEC                          shadow
+//   dynamic PIE whose program and musl match a profile   native  (build-time profiles)
+//   other dynamic PIE                                    shadow
+//   static PIE                                           native
+static EngineKind select_engine(const InputProgram *input) {
+    if (fixed_native_active()) return ENGINE_SHADOW;
+    if (input->program.plan.fixed) return input->rebased ? ENGINE_NATIVE : ENGINE_SHADOW;
+    if (!input->program.plan.interpreter) return ENGINE_NATIVE;
+#ifdef ELF_RUNTIME_ALPINE
+    // prepare_program keeps rewrite only when the interpreter matched the musl profile too.
+    if (input->rewrite) return ENGINE_NATIVE;
+#endif
+    return ENGINE_SHADOW;
 }
 
 static const char *install_program(InputProgram *input, const char *execfn, size_t argc, char **argv,
@@ -1405,7 +1432,9 @@ static int replace_program(int fd, const char *path, size_t argc, char **argv, s
         return -darwin_linux_errno(failure);
     }
 
+    EngineKind engine = select_engine(&input);
     if (fixed_native_active()) {
+        // shadow to shadow: the running engine restarts itself.
         fixed_native_reset(&execution.memory);
         darwin_guest_on_exec();
         GuestAddress new_sp = {0}, new_entry = {0};
@@ -1418,22 +1447,21 @@ static int replace_program(int fd, const char *path, size_t argc, char **argv, s
         return 0;
     }
 
+    // From the native engine. This runs inside a guest syscall, under the process lock and on the
+    // dispatch stack, so the new program only starts once dispatch_syscall has unwound.
     remove_program();
     darwin_guest_on_exec();
-    if (input.use_shadow || (input.program.plan.fixed && !input.rebased)) {
+    if (engine == ENGINE_SHADOW)
         error = fixed_native_install(&execution.memory, &input.program.plan, input.program.data,
                                      &input.interpreter.plan, input.interpreter.data, path, argc, argv, envc, envp,
                                      &execution.pending_sp, &execution.pending_entry);
-        destroy_input(&input);
-        if (error) _exit(report(error));
-        _exit(fixed_native_run(&execution.memory, execution.pending_sp, execution.pending_entry,
-                               &process_lock, execution.diagnostic_fd, execution.trace));
-    } else
+    else
         error = install_program(&input, path, argc, argv, envc, envp,
                                 &execution.pending_sp, &execution.pending_entry);
     destroy_input(&input);
     if (error) _exit(report(error));
     execution.exec_pending = 1;
+    execution.exec_engine = engine;
     return 0;
 }
 
@@ -1498,7 +1526,7 @@ int main(int argc, char **argv) {
         term_env,
     };
     size_t envc = execution.rootfs < 0 ? 0 : sizeof(environment) / sizeof(environment[0]);
-    if (!error && (input.use_shadow || (input.program.plan.fixed && !input.rebased))) {
+    if (!error && select_engine(&input) == ENGINE_SHADOW) {
         error = fixed_native_install(&execution.memory, &input.program.plan, input.program.data,
                                      &input.interpreter.plan, input.interpreter.data, argv[1], (size_t)argc - 1,
                                      argv + 1, envc, environment, &sp, &entry);

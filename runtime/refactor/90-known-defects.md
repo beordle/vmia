@@ -51,9 +51,9 @@
 | Windows ARM64 在一把全局锁下执行阻塞的标准输入读取，会卡住所有线程 | `aarch64_worker.c:322-334`、`516-560` | 阶段 3b 走 `KernelBlockHooks` 后消除 |
 | Windows x64 的线程退出不处理 robust list | `windows/worker.c:1433` | 阶段 4d 消除 |
 | 影子引擎在 `execve` 和 `fork` 前不检查线程数（待确认是否有别处保证） | `fixed_native.c:1428-1461`、`1480-1501` | 阶段 4f 在 `core/` 统一检查 |
-| 路径 1/3/4 的 `execve` 进入影子引擎时仍持有进程锁，且运行在 64 KiB 的调度栈上，可能死锁（待确认） | `worker.c:1448`、`fixed_native.c:1705` | 阶段 1.4 修正 |
+| ~~路径 1/3/4 的 `execve` 进入影子引擎时仍持有进程锁，且运行在 64 KiB 的调度栈上~~：必然死锁 | `worker.c:1448`、`fixed_native.c:1705` | 阶段 1.4 已修正 |
 | Windows 的 `getppid` 固定返回 1；线程号从 Windows 进程号开始递增 | `windows/worker.c:1351`、`1723`；`aarch64_worker.c:379`、`727` | 单独修 |
-| `run --instance` 加 `ELFRUN_FIXED_NATIVE=1` 返回 `EINVAL` | `macos/instance.c:198-200` | 阶段 1.3 消除（该选项删除） |
+| ~~`run --instance` 加 `ELFRUN_FIXED_NATIVE=1` 返回 `EINVAL`~~ | `macos/instance.c:198-200` | 阶段 1.3 已消除（该选项删除） |
 
 ## 文件
 
@@ -102,7 +102,7 @@
 | 内容 | 位置 | 处理 |
 | --- | --- | --- |
 | `GUEST_POLL_NOW` 和 Windows 的 `poll_now`：每个平台都设置了 `events->poll`，这条路径不会执行 | `linux.c:835-836`、`windows/worker.c:1051-1092` | 阶段 4a |
-| `run_guest` 里 `outcome == 2` 时调用 `fixed_native_run` 的分支：只有 Unicorn 构建会走到 | `macos/worker.c:1054-1057` | 阶段 1.4 让 native 到 shadow 的 `execve` 改走这里，不再是无用代码 |
+| ~~`run_guest` 里 `outcome == 2` 时调用 `fixed_native_run` 的分支：只有 Unicorn 构建会走到~~ | `macos/worker.c:1054-1057` | 阶段 1.4 起 native 到 shadow 的 `execve` 走这里 |
 | `windows_events_notify` 是空函数，仍被调用 | `windows/fd_events.c:96-98`；`windows/worker.c:425`、`451` | 单独修 |
 | Windows ARM64 的 `fd_lock` 创建后从未使用；`win_engine.trace` 从未设置 | `aarch64_worker.c:625` | 单独修 |
 | Windows ARM64 编译了 `host_dir.c` 和 `vfs.c` 但没有使用 | `windows/build_aarch64.sh` | 阶段 3c 之后它们会被用上 |
