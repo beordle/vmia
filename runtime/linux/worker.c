@@ -69,6 +69,7 @@
 #include "engine.h"
 #include "memory.h"
 #include "program.h"
+#include "syscall_filter.h"
 #include "../abi/guest_abi.h"
 #include "../abi/x86_64/context.h"
 #include "../core/abi_wire.h"
@@ -1633,6 +1634,12 @@ static void start_restored_threads(void) {
     restoring.threads = NULL;
 }
 
+// The worker's system call filter (linux/syscall_filter.h), once its setup is done and before the
+// runs.
+static void install_filter(void) {
+    if (linux_syscall_filter_install()) fail("cannot install the system call filter (ELFRUN_UNSAFE_NO_SECCOMP=1 runs without it)");
+}
+
 int main(int argc, char **argv) {
     int restore = argc == 3 && !strcmp(argv[1], "--restore");
     if (argc < 2 || (!restore && argv[1][0] == '-' && argv[1][1] == '-')) {
@@ -1685,6 +1692,7 @@ int main(int argc, char **argv) {
         worker.engine = start_engine(&config);
         start_restored_threads();
         start_control();
+        install_filter();
         run_thread(&worker.main_thread, NULL, NULL);
         pthread_exit(NULL);
     }
@@ -1711,6 +1719,7 @@ int main(int argc, char **argv) {
     worker.live_threads = 1;
     kernel_task_link(&worker.main_thread.task);
     start_control();
+    install_filter();
 
     run_thread(&worker.main_thread, &program, NULL);
     // The main thread ended and others go on: the process ends with the last of them.

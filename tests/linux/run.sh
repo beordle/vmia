@@ -59,7 +59,10 @@ sh "$runtime/linux/build.sh" "$out"
 # shellcheck disable=SC2046 # one path or flag per word; paths contain no spaces
 "${CC:-cc}" -std=c11 -D_GNU_SOURCE -O1 -Wall -Wextra -Werror -I "$runtime" \
     $(runtime_cflags "$runtime" core host-linux abi-x86_64) $(runtime_sources "$runtime" core host-linux abi-x86_64) \
-    "$runtime/linux/broker.c" "$here/broker.c" -lpthread -o "$out/broker"
+    "$runtime/linux/broker.c" "$runtime/linux/syscall_filter.c" "$here/broker.c" -lpthread -o "$out/broker"
+# The worker's system call filter (linux/syscall_filter.h) in a host process.
+"${CC:-cc}" -std=c11 -D_GNU_SOURCE -O1 -Wall -Wextra -Werror -I "$runtime" "$runtime/linux/syscall_filter.c" \
+    "$here/syscall_filter.c" -lpthread -o "$out/syscall_filter"
 fi
 worker=$built/elfrun-linux
 
@@ -258,6 +261,35 @@ for engine in shadow aot; do
         done
     fi
 done
+
+# The worker's system call filter (linux/syscall_filter.h): 32-bit and x32 system calls end the
+# process. Every process of the instance has it, the broker too, unless ELFRUN_UNSAFE_NO_SECCOMP=1.
+expect syscall-filter 0 "$out/syscall_filter"
+expect_line syscall-filter stdout PASSED
+expect syscall-filter-unsafe 0 "$out/syscall_filter" unsafe
+expect_line syscall-filter-unsafe stdout PASSED
+# The filters of the worker's processes, broker and guest, while the guest waits: "2" for each
+# (SECCOMP_MODE_FILTER).
+filters() { # expected-mode env...
+    mode=$1
+    shift
+    env "$@" "$worker" "$out/smoke" pause &
+    broker=$!
+    found=
+    tries=0
+    while [ "$tries" -lt 100 ]; do
+        guest=$(pgrep -P "$broker") && found="$(sed -n 's/^Seccomp:[[:space:]]*//p' "/proc/$broker/status" \
+            "/proc/$guest/status" | tr '\n' ' ')" && [ "$found" = "$mode $mode " ] && break
+        tries=$((tries + 1))
+        sleep 0.1
+    done
+    kill "$broker"
+    wait "$broker" || :
+    printf 'filters: %s\n' "$found"
+    test "$found" = "$mode $mode "
+}
+expect syscall-filter-worker 0 filters 2
+expect syscall-filter-worker-unsafe 0 filters 0 ELFRUN_UNSAFE_NO_SECCOMP=1
 
 # Instructions that would leave translated code, enter a kernel or change the host's thread state
 # (tests/linux/escape.c): each does what it does on 64-bit Linux, never on the host. Linux's

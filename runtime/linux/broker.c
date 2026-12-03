@@ -1,6 +1,7 @@
 // The Linux worker's instance broker (broker.h): the broker process, and a member's side of it.
 
 #include "broker.h"
+#include "syscall_filter.h"
 #include "../core/broker.h"
 #include "../core/errno_map.h"
 #include "../host/posix/ipc.h"
@@ -319,5 +320,6 @@ void linux_broker_start(KernelInstanceShared *shared, const KernelProcessTableHo
     close(ends[1]);
     channel = ends[0];
     broker.first = first;
+    if (linux_syscall_filter_install()) fail("cannot install the system call filter");
     serve();
 }
