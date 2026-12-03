@@ -188,7 +188,7 @@ int rootfs_socket_key(const Rootfs *fs, RootfsNode node, const char *path, char 
                                 &opened);
     if (error) return rootfs_host_error(error);
     char inside[ROOTFS_PATH_MAX];
-    error = dir_fs_describe_file(&mount->dir, &opened.resource, inside, sizeof(inside));
+    error = dir_fs_ops.describe_file((void *)&mount->dir, &opened.resource, inside, sizeof(inside));
     guest_resource_close(opened.resource);
     if (error) return rootfs_host_error(error);
     const char *head = strcmp(mount->prefix, "/") ? mount->prefix : "";
