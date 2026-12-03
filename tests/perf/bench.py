@@ -16,6 +16,8 @@ static musl guest programs (ZIG) and a host C compiler (CC, default cc).
 """
 
 import argparse
+import contextlib
+import fcntl
 import hashlib
 import json
 import os
@@ -211,11 +213,26 @@ class RootDevices:
 class Context:
     """What a measurement needs besides the case and the runner."""
 
-    def __init__(self, roots, host_dir, budget_ms, pins):
+    def __init__(self, roots, host_dir, budget_ms, pins, lock=None):
         self.roots = roots
         self.host_dir = host_dir
         self.budget_ms = budget_ms
         self.pins = pins
+        self.lock = lock
+
+    @contextlib.contextmanager
+    def quiet(self):
+        """Holds the --lock file (flock) for one run, so that a machine whose heavy jobs share that
+        lock is quiet while it is measured, and none of them waits longer than one run."""
+        if not self.lock:
+            yield
+            return
+        with open(self.lock, 'a') as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(f, fcntl.LOCK_UN)
 
 
 def expand(case, ctx, work):
@@ -441,15 +458,18 @@ def ratio(case, value, native):
 class Probe:
     """The native calibration probe: a fixed spin loop and a fixed system call loop (micro.c)."""
 
-    def __init__(self, micro, cpus):
+    def __init__(self, micro, cpus, ctx):
         self.micro = micro
         self.cpus = cpus
+        self.ctx = ctx
         self.readings = []
 
     def take(self, label):
         try:
-            out = subprocess.run([str(self.micro), '-b', '100', 'probe.spin', 'sys.getpid'], capture_output=True,
-                                 text=True, timeout=60, preexec_fn=lambda: os.sched_setaffinity(0, self.cpus)).stdout
+            with self.ctx.quiet():
+                out = subprocess.run([str(self.micro), '-b', '100', 'probe.spin', 'sys.getpid'], capture_output=True,
+                                     text=True, timeout=60,
+                                     preexec_fn=lambda: os.sched_setaffinity(0, self.cpus)).stdout
             values = {line.split()[0]: float(line.split()[1]) for line in out.splitlines()}
         except (OSError, subprocess.SubprocessError, IndexError, ValueError):
             values = {}
@@ -491,7 +511,8 @@ def run_case(case, configs, ctx, args, log):
                 continue
             runner.begin_repetition(case)
             try:
-                got = measure(case, runner, ctx)
+                with ctx.quiet():
+                    got = measure(case, runner, ctx)
             except CaseFailed as error:
                 record.update(result='FAIL', detail=str(error))
                 log(f'  {case.name} {runner.label}: FAIL {error}')
@@ -505,7 +526,8 @@ def run_case(case, configs, ctx, args, log):
         if record['result'] == 'PASS' and runner.stats_env():
             runner.begin_repetition(case)
             try:
-                got = measure(case, runner, ctx, env=runner.stats_env())
+                with ctx.quiet():
+                    got = measure(case, runner, ctx, env=runner.stats_env())
                 record['engine_stats'] = parse_stats(got['stderr']) or {}
             except CaseFailed as error:
                 record['engine_stats'] = {'error': str(error)}
@@ -545,7 +567,8 @@ def profile(case, runner, ctx, directory):
     data = directory / f'{case.name}.{runner.label}.data'
     runner.begin_repetition(case)
     try:
-        measure(case, runner, ctx, profile=data)
+        with ctx.quiet():
+            measure(case, runner, ctx, profile=data)
     except CaseFailed as error:
         return [{'error': str(error)}]
     if case.timing == 'memory':
@@ -592,9 +615,9 @@ class Session:
         single = {cpus[min(args.pin, len(cpus) - 1)]}
         pair = set(cpus[max(0, min(args.pin, len(cpus) - 2)):][:2])
         self.ctx = Context(self.roots, self.built['host'], args.budget_ms,
-                           {'single': single, 'pair': pair, 'all': set(cpus)})
+                           {'single': single, 'pair': pair, 'all': set(cpus)}, args.lock)
         self.main, self.extra = make_runners(args, self.built, self.roots, state)
-        self.probe = Probe(self.built['root'] / 'bench/run/micro', single)
+        self.probe = Probe(self.built['root'] / 'bench/run/micro', single, self.ctx)
 
     @staticmethod
     def log(text):
@@ -634,7 +657,8 @@ class Session:
             'build': self.build_info, 'comparators': {},
             'tools': tools_metadata(args),
             'options': {'matrix': args.matrix, 'repeat': args.repeat, 'warmup': args.warmup,
-                        'budget_ms': args.budget_ms, 'pin': {k: sorted(v) for k, v in self.ctx.pins.items()}},
+                        'budget_ms': args.budget_ms, 'lock': args.lock,
+                        'pin': {k: sorted(v) for k, v in self.ctx.pins.items()}},
             'started': started, 'finished': now(),
             'noise': {'probes': self.probe.readings, 'before': self.probe.readings[0],
                       'after': self.probe.readings[-1]},
@@ -913,6 +937,7 @@ def comparator_options(parser):
     parser.add_argument('--warmup', type=int, default=1)
     parser.add_argument('--budget-ms', type=int)
     parser.add_argument('--pin', type=int, default=2, help='index of the CPU single-threaded cases run on')
+    parser.add_argument('--lock', help='a file to flock around each single run (not the whole run)')
     parser.add_argument('--wine', default='wine')
     parser.add_argument('--wineprefix', default=os.environ.get('WINEPREFIX', str(Path.home() / '.wine')))
 

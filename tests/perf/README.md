@@ -366,4 +366,8 @@ ZIG=... python3 tests/perf/bench.py run --matrix main --cases sys proc.fork-exec
 ZIG=... python3 tests/perf/bench.py gate --out OUT
 ```
 
+On a shared machine, `--lock FILE` holds an flock on FILE around each single run (at most one
+case's timeout), never the whole matrix: jobs that take the same lock keep the machine quiet while
+a run is measured and wait at most one run.
+
 `bench.py list` prints the cases with their roots, timing and the comparators they are n/a for.
