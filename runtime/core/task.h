@@ -83,6 +83,9 @@ typedef struct KernelProcess {
     // that count when each stop signal (SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU) was last sent.
     _Atomic uint32_t job_stop;
     _Atomic uint32_t job_continued;
+    // The stop signal reported to the process table and the host, once every thread parked (0
+    // while none is): what a continue reports the end of.
+    _Atomic uint32_t stop_reported;
     _Atomic uint32_t continues;
     _Atomic uint32_t stop_sent[4];
     // The locks its system calls take (core/kernel_lock.h). Zeroed, they are in

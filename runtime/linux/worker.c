@@ -586,8 +586,18 @@ static void signal_posted(KernelProcess *process) {
 // thread is listed or a signal is posted for one.
 static void interrupt_task(KernelTask *task) { worker.engine->kick(&task_thread(task)->guest); }
 
+// HostThread.host_call: through linux_thread_host_call, which a kick ends before the call sleeps
+// as well as during it. A thread that runs no guest thread (the watch thread, the control thread)
+// makes the call as it is.
+static long host_call(KernelTask *task, long number, const uint64_t args[6]) {
+    LinuxGuestThread *thread = linux_thread_current();
+    if (thread && &worker_thread(thread)->task == task) return linux_thread_host_call(thread, number, args);
+    long result = syscall(number, args[0], args[1], args[2], args[3], args[4], args[5]);
+    return result < 0 ? -(long)errno : result;
+}
+
 static const HostThread host_thread = {
-    .wait_signal = wait_signal, .signal_posted = signal_posted, .interrupt = interrupt_task};
+    .wait_signal = wait_signal, .signal_posted = signal_posted, .interrupt = interrupt_task, .host_call = host_call};
 // Queues the guest's signal `info` for host process `target`, or for its thread `target` of
 // process `group` (GUEST_SIGINFO_TAG). Every guest signal one worker sends a worker goes this way.
 static long queue_guest_signal(HostSignalTarget kind, pid_t target, pid_t group, const LinuxSignalfdSiginfo *info) {

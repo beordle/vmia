@@ -4,7 +4,9 @@
 // stopped inside the process table's lock, or a fork child stopped before it is registered, would
 // leave every other process of the instance waiting, and this program would never end (run.sh
 // gives it a time limit). Then a direct child's stop and continue must still be reported to wait.
-// Linux's answers are the same.
+// Last, a child that sleeps in a read is stopped again and again: the stop must reach it wherever
+// it is on its way into the read (one lost there leaves it sleeping, never stopped), and once wait
+// reports it, /proc shows it stopped (T). Linux's answers are the same.
 
 #define _GNU_SOURCE
 #include <errno.h>
@@ -12,6 +14,7 @@
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/prctl.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -60,6 +63,48 @@ static int progressing(int progress, int ms) {
         sleep_us(1000);
     }
     return 0;
+}
+
+// The state /proc/<pid>/stat shows for `pid`, or 0.
+static char state_of(pid_t pid) {
+    char path[64], text[512];
+    snprintf(path, sizeof(path), "/proc/%d/stat", pid);
+    int fd = open(path, O_RDONLY);
+    ssize_t size = fd >= 0 ? read(fd, text, sizeof(text) - 1) : -1;
+    if (fd >= 0) close(fd);
+    if (size <= 0) return 0;
+    text[size] = 0;
+    char *end = strrchr(text, ')');
+    return end && end[1] == ' ' ? end[2] : 0;
+}
+
+// Stops a child as it goes into a read of a pipe, `rounds` times; how many stops were not
+// reported, or reported before /proc showed the child stopped.
+static int stops_in_read(int rounds) {
+    int failed = 0;
+    for (int round = 0; round < rounds; ++round) {
+        int ends[2];
+        if (pipe(ends)) return rounds;
+        pid_t pid = fork();
+        if (pid == 0) {
+            char byte;
+            _exit(read(ends[0], &byte, 1) == 1 ? 0 : 1);
+        }
+        if (pid < 0) return rounds;
+        if (round & 1) sleep_us(round % 7 * 100);
+        kill(pid, SIGSTOP);
+        int status = 0, stopped = wait_within(pid, &status, WUNTRACED, 10000) && WIFSTOPPED(status);
+        if (!stopped || state_of(pid) != 'T') {
+            printf("round %d: stopped %d, state %c\n", round, stopped, state_of(pid));
+            ++failed;
+        }
+        kill(pid, SIGCONT);
+        if (write(ends[1], "x", 1) != 1) kill(pid, SIGKILL);
+        waitpid(pid, &status, 0);
+        close(ends[0]);
+        close(ends[1]);
+    }
+    return failed;
 }
 
 int main(void) {
@@ -111,6 +156,7 @@ int main(void) {
         ended += wait_within(members[index], &status, 0, 10000) && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL;
     report("stress-end", ended == MEMBERS, "a member did not end with SIGKILL");
     while (waitpid(-1, NULL, WNOHANG) > 0) {}
+    report("stress-stop-in-read", stops_in_read(300) == 0, "a stop of a child going into a read was lost");
     printf(failures ? "FAILED\n" : "PASSED\n");
     return failures != 0;
 }

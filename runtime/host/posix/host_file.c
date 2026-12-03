@@ -53,11 +53,43 @@ static void block_end(const HostFile *file) {
     if (file->block && file->block->lock_after_sleep) file->block->lock_after_sleep(file->block->ctx);
 }
 
+// A host call that may sleep for long (a read of an empty pipe, a lock that waits): one that an
+// interrupt of the calling thread ends with EINTR wherever it comes, before the call begins to
+// sleep too, where the host has such calls (HostThread.host_call). Returns as the C library's
+// would: -1 with errno for a failure.
+static long waiting_call(long number, uint64_t a0, uint64_t a1, uint64_t a2) {
+#ifdef __linux__
+    KernelTask *task = kernel_current;
+    const Host *host = task && task->process ? task->process->host : NULL;
+    if (host && host->thread && host->thread->host_call) {
+        const uint64_t args[6] = {a0, a1, a2};
+        long result = host->thread->host_call(task, number, args);
+        if (result >= 0) return result;
+        errno = (int)-result;
+        return -1;
+    }
+    return syscall(number, a0, a1, a2);
+#else
+    switch (number) {
+    case 0: return read((int)a0, (void *)(uintptr_t)a1, (size_t)a2);
+    case 1: return write((int)a0, (const void *)(uintptr_t)a1, (size_t)a2);
+    case 2: return flock((int)a0, (int)a1);
+    default: return fcntl((int)a0, (int)a1, (void *)(uintptr_t)a2);
+    }
+#endif
+}
+
+#ifdef __linux__
+enum { WAIT_READ = SYS_read, WAIT_WRITE = SYS_write, WAIT_FLOCK = SYS_flock, WAIT_FCNTL = SYS_fcntl };
+#else
+enum { WAIT_READ, WAIT_WRITE, WAIT_FLOCK, WAIT_FCNTL };
+#endif
+
 static int64_t file_read(void *object, void *buffer, size_t length, unsigned open_flags) {
     (void)open_flags;
     HostFile *file = object;
     block_begin(file);
-    ssize_t count = read(file->fd, buffer, length);
+    ssize_t count = waiting_call(WAIT_READ, (uint64_t)file->fd, (uint64_t)(uintptr_t)buffer, length);
     int64_t result = result_of(count);
     block_end(file);
     return result;
@@ -67,7 +99,7 @@ static int64_t file_write(void *object, const void *buffer, size_t length, unsig
     (void)open_flags;
     HostFile *file = object;
     block_begin(file);
-    ssize_t count = write(file->fd, buffer, length);
+    ssize_t count = waiting_call(WAIT_WRITE, (uint64_t)file->fd, (uint64_t)(uintptr_t)buffer, length);
     int64_t result = result_of(count);
     block_end(file);
     return result;
@@ -535,7 +567,8 @@ static int file_flock(void *object, int operation) {
     int waits = kind != LINUX_LOCK_UN && !(operation & LINUX_LOCK_NB);
     if (waits && !may_wait()) return -LINUX_EINTR;
     if (waits) block_begin(file);
-    int result = (int)result_of(flock(file->fd, host));
+    int result = (int)result_of(waits ? waiting_call(WAIT_FLOCK, (uint64_t)file->fd, (uint64_t)host, 0)
+                                      : flock(file->fd, host));
     if (waits) block_end(file);
     return result;
 }
@@ -568,7 +601,9 @@ static int file_lock(void *object, int command, void *argument) {
     int waits = command == LINUX_F_SETLKW || command == LINUX_F_OFD_SETLKW;
     if (waits && !may_wait()) return -LINUX_EINTR;
     if (waits) block_begin(file);
-    int result = (int)result_of(fcntl(file->fd, host_command, &host));
+    int result = (int)result_of(waits ? waiting_call(WAIT_FCNTL, (uint64_t)file->fd, (uint64_t)host_command,
+                                                     (uint64_t)(uintptr_t)&host)
+                                      : fcntl(file->fd, host_command, &host));
     if (waits) block_end(file);
     if (!result && (command == LINUX_F_GETLK || command == LINUX_F_OFD_GETLK)) {
         *request = (LinuxFlock){
