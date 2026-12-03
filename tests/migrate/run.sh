@@ -38,7 +38,16 @@ sh "$runtime/windows/build_x86_64_shadow.sh" "$out/windows" --zig "$zig" --engin
     { tail -n 30 "$out/build-windows.log" >&2; exit 1; }
 # Position-independent: the Windows worker's guest addresses are all in its arena, which a
 # fixed-address program's are not.
-"$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$here/../linux/snapshot.c" -o "$out/snapshot"
+# The guest reaches the program and the files that tell it to go on by their paths, on both
+# workers. The Windows worker's host directories encode names a Windows file system cannot hold
+# as they are (core/namecodec.h: uppercase letters among them), so a path with such a name, such as
+# check_build's OUT_DIR/M, is another file there: these files are in a directory whose path is the
+# same to both.
+guest_dir=/tmp/vmia-migrate-$$
+rm -rf "$guest_dir"
+mkdir -p "$guest_dir"
+trap 'rm -rf "$guest_dir"' EXIT
+"$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$here/../linux/snapshot.c" -o "$guest_dir/snapshot"
 
 linux_worker=$out/linux/elfrun-linux
 # Wine sees the Linux file system as drive Z:.
@@ -155,32 +164,32 @@ restore_linux() { # name
 root='/=Z:\'
 
 name=linux-to-windows-counter
-if freeze_linux "$name" 'count 10' "$linux_worker" "$out/snapshot" counter 60; then
+if freeze_linux "$name" 'count 10' "$linux_worker" "$guest_dir/snapshot" counter 60; then
     restore_windows "$name" --mount "$root" && check_counter "$name"
 else
     fail_case "$name" "the Linux worker wrote no snapshot"
 fi
 
 name=linux-to-windows-state
-rm -f "$out/$name.go"
-if freeze_linux "$name" ready "$linux_worker" "$out/snapshot" state "$out/$name.go"; then
-    touch "$out/$name.go"
+rm -f "$guest_dir/$name.go"
+if freeze_linux "$name" ready "$linux_worker" "$guest_dir/snapshot" state "$guest_dir/$name.go"; then
+    touch "$guest_dir/$name.go"
     restore_windows "$name" --mount "$root" && check_state "$name"
 else
     fail_case "$name" "the Linux worker wrote no snapshot"
 fi
 
 name=windows-to-linux-counter
-if freeze_windows "$name" 'count 10' --mount "$root" "$(windows_path "$out/snapshot")" counter 60; then
+if freeze_windows "$name" 'count 10' --mount "$root" "$(windows_path "$guest_dir/snapshot")" counter 60; then
     restore_linux "$name" && check_counter "$name"
 else
     fail_case "$name" "the Windows worker wrote no snapshot"
 fi
 
 name=windows-to-linux-state
-rm -f "$out/$name.go"
-if freeze_windows "$name" ready --mount "$root" "$(windows_path "$out/snapshot")" state "$out/$name.go"; then
-    touch "$out/$name.go"
+rm -f "$guest_dir/$name.go"
+if freeze_windows "$name" ready --mount "$root" "$(windows_path "$guest_dir/snapshot")" state "$guest_dir/$name.go"; then
+    touch "$guest_dir/$name.go"
     restore_linux "$name" && check_state "$name"
 else
     fail_case "$name" "the Windows worker wrote no snapshot"

@@ -216,4 +216,5 @@ wine elfrun-shadow-engine-test.exe run --rootfs 'Z:\...\alpine.bin' --rootfs-upp
 | Windows：固定地址程序 | `ET_EXEC` 的映射在 arena 之外，恢复被拒绝；用 PIE |
 | Windows：共享映射 | 共享匿名映射恢复成页文件 section 的视图；Linux 上 `MAP_FIXED` 放进共享映射粒度里的私有映射在 Windows 上放不下，恢复失败（见"内存"） |
 | Windows：恢复后的库列表 | 恢复的镜像没有"整体映射的库"列表（`WindowsImage.mapped`）：库的页都是匿名内存。拍摄时正在 `dlopen` 中途（已整体映射、还没逐段 `MAP_FIXED`）的库，恢复后的逐段映射找不到它，`dlopen` 失败 |
+| Windows：宿主目录里的名字 | Windows 的 `dir_fs` 把 Windows 文件系统不能原样存放的 guest 名字编码后再用（`core/namecodec.h`：大写字母、保留字符、设备名等），而 Linux 的目录照原样存放。所以 Linux 上以宿主目录为根时用大写名字建的文件、目录（如 check_build 的输出目录 `OUT/M`），迁到 Windows worker 后在同一 guest 路径上找不到（`ENOENT`），反之亦然；恢复时 cwd 或打开的路径文件在这样的路径下则恢复失败。只用小写 ASCII 名字的路径两边相同（`tests/migrate/run.sh` 把 guest 按路径找的文件放在 `/tmp/vmia-migrate-PID`）；pack（imagefs）里的文件两边相同 |
 | Windows：符号链接 | Windows 的 `dir_fs` 没有符号链接：以宿主目录为根时，经符号链接的路径（如 Alpine 的 `/bin/sh`）打不开，用 pack 或 `/bin/busybox` |
