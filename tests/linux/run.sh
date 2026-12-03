@@ -145,13 +145,20 @@ for engine in shadow aot; do
     done
 done
 
-# The AOT engine translates the program before it starts, and the next run loads that translation
-# from the cache (the guest layout is the same on every run).
-for program in smoke smoke_pie; do
+# A cache of its own for the tests that follow, which starts empty: the copies of earlier runs
+# that finish their translations for the cache (aot without -wait) write to the cache they had.
+fresh_cache() { # name
+    ELFRUN_CACHE_DIR=$out/cache-$1
     rm -rf "$ELFRUN_CACHE_DIR"
+}
+
+# The AOT engine translates the program before it starts (aot-wait: the guest waits for it), and
+# the next run loads that translation from the cache (the guest layout is the same on every run).
+for program in smoke smoke_pie; do
+    fresh_cache "$program"
     for round in translate load; do
         test_name=aot-cache-$program-$round
-        expect "$test_name" 0 env ELFRUN_ENGINE=aot ELFRUN_SHADOW_TRACE=1 SMOKE_ENV=yes "$worker" "$out/$program"
+        expect "$test_name" 0 env ELFRUN_ENGINE=aot-wait ELFRUN_SHADOW_TRACE=1 SMOKE_ENV=yes "$worker" "$out/$program"
         if [ "$round" = translate ]; then state='translated ahead of time'; else state='loaded from the cache'; fi
         expect_line "$test_name" stderr "elfrun-x86-shadow: image 0x[0-9a-f]*-0x[0-9a-f]*: [0-9]* blocks $state"
         expect_line "$test_name" stdout PASSED
@@ -160,12 +167,12 @@ done
 
 # A dynamically linked program is an image for each ELF file mapped executable: the program, its
 # interpreter, the vDSO and the libraries the dynamic linker maps. All of them are cached.
-rm -rf "$ELFRUN_CACHE_DIR"
+fresh_cache smoke_dynamic
 images=
 for round in translate load; do
     test_name=aot-cache-smoke_dynamic-$round
     selected "$test_name" || continue
-    expect "$test_name" 0 env ELFRUN_ENGINE=aot ELFRUN_SHADOW_TRACE=1 SMOKE_ENV=yes "$worker" "$out/smoke_dynamic"
+    expect "$test_name" 0 env ELFRUN_ENGINE=aot-wait ELFRUN_SHADOW_TRACE=1 SMOKE_ENV=yes "$worker" "$out/smoke_dynamic"
     if [ "$round" = translate ]; then state='translated ahead of time'; else state='loaded from the cache'; fi
     # The smoke test's own child processes run it again, so each image may be reported more than once.
     count=$(grep "^elfrun-x86-shadow: image .* blocks $state\$" "$out/$test_name.err" | sort -u | wc -l)
@@ -204,16 +211,70 @@ expect_library() { # name state
         failed="$failed $1-library"
     fi
 }
-rm -rf "$ELFRUN_CACHE_DIR"
+fresh_cache dlopen
 for round in 1-translate 1-load 2-translate 2-load; do
     value=${round%-*}
     "${CC:-cc}" -O1 -shared -fPIC -DLIBRARY_VALUE="$value" "$here/dlopen.c" -o "$out/libdlopen.so"
     [ "${round#*-}" = translate ] && state='translated ahead of time' || state='loaded from the cache'
     test_name=aot-dlopen-$round
-    expect "$test_name" 0 env ELFRUN_ENGINE=aot ELFRUN_SHADOW_TRACE=1 "$worker" "$out/dlopen" "$out/libdlopen.so"
+    expect "$test_name" 0 env ELFRUN_ENGINE=aot-wait ELFRUN_SHADOW_TRACE=1 "$worker" "$out/dlopen" "$out/libdlopen.so"
     expect_line "$test_name" stdout "value $value"
     expect_library "$test_name" "$state"
 done
+# A cache entry holds wherever the image is (position-independent translation): the same library
+# at another address loads from the cache, its code fixed up for the address, and gives the same
+# result.
+test_name=aot-relocate
+"${CC:-cc}" -O1 -shared -fPIC -DLIBRARY_VALUE=7 "$here/dlopen.c" -o "$out/librelocate.so"
+fresh_cache relocate
+expect "$test_name-first" 0 env ELFRUN_ENGINE=aot-wait ELFRUN_SHADOW_TRACE=1 "$worker" "$out/dlopen" "$out/librelocate.so"
+expect_library "$test_name-first" 'translated ahead of time'
+expect "$test_name" 0 env ELFRUN_ENGINE=aot-wait ELFRUN_SHADOW_TRACE=1 ELFRUN_SHADOW_STATS=1 \
+    "$worker" "$out/dlopen" "$out/librelocate.so" shift
+expect_line "$test_name" stdout 'value 7'
+expect_library "$test_name" 'loaded from the cache'
+if ! selected "$test_name"; then
+    :
+elif [ "$(sed -n 's/^function //p' "$out/$test_name.out")" != "$(sed -n 's/^function //p' "$out/$test_name-first.out")" ] &&
+    grep -q '^elfrun-x86-shadow: stats .* image_relocations=[1-9]' "$out/$test_name.err"; then
+    passed=$((passed + 1))
+else
+    printf '%s: FAILED (the library is not at another address, or its entry was not relocated)\n' "$test_name"
+    failed="$failed $test_name-moved"
+fi
+
+# Without -wait, an image the cache does not have is translated on the engine's thread while the
+# guest goes on, and installed when done: here while the program sleeps. The thread stores what it
+# translated, so the next run loads every image.
+fresh_cache background
+for round in translate load; do
+    test_name=aot-background-$round
+    expect "$test_name" 0 env ELFRUN_ENGINE=aot ELFRUN_SHADOW_TRACE=1 ELFRUN_SHADOW_STATS=1 "$worker" /bin/sleep 1
+    if [ "$round" = translate ]; then
+        expect_line "$test_name" stderr 'elfrun-x86-shadow: image 0x[0-9a-f]*-0x[0-9a-f]*: translating in the background'
+        expect_line "$test_name" stderr 'elfrun-x86-shadow: image 0x[0-9a-f]*-0x[0-9a-f]*: [1-9][0-9]* blocks translated in the background'
+        expect_line "$test_name" stderr 'elfrun-x86-shadow: stats .* image_background=[1-9][0-9]* .*'
+    else
+        expect_line "$test_name" stderr 'elfrun-x86-shadow: image 0x[0-9a-f]*-0x[0-9a-f]*: [1-9][0-9]* blocks loaded from the cache'
+        if selected "$test_name" && grep -q 'in the background' "$out/$test_name.err"; then
+            printf '%s: FAILED (an image was not in the cache)\n' "$test_name"
+            failed="$failed $test_name-cached"
+        fi
+    fi
+done
+# A program that ends before the thread is done leaves the rest to a copy of its process, which
+# outlives it (the instance does not wait for it) and fills the cache for the next run.
+fresh_cache apart
+test_name=aot-apart
+expect "$test_name-first" 0 env ELFRUN_ENGINE=aot "$worker" /bin/true
+expect "$test_name-wait" 0 sh -c 'for i in $(seq 200); do [ "$(ls "$1" 2>/dev/null | grep -vc "\.")" -ge 4 ] && exit 0; sleep 0.1; done; exit 1' \
+    sh "$ELFRUN_CACHE_DIR/x86-64-image"
+expect "$test_name" 0 env ELFRUN_ENGINE=aot ELFRUN_SHADOW_TRACE=1 "$worker" /bin/true
+if selected "$test_name" && { grep -q 'in the background' "$out/$test_name.err" ||
+        ! grep -q 'blocks loaded from the cache$' "$out/$test_name.err"; }; then
+    printf '%s: FAILED (the images were not all in the cache)\n' "$test_name"
+    failed="$failed $test_name-cached"
+fi
 expect shadow-dlopen 0 env ELFRUN_ENGINE=shadow "$worker" "$out/dlopen" "$out/libdlopen.so"
 expect_line shadow-dlopen stdout 'value 2'
 
@@ -511,7 +572,7 @@ rm -rf "$out/cache-isa"
 for run in first second; do
     for cpu in host x86-64-v2; do
         test_name=aot-cache-$cpu-$run
-        expect "$test_name" 0 env ELFRUN_CACHE_DIR="$out/cache-isa" ELFRUN_SHADOW_TRACE=1 ELFRUN_CPU=$cpu \
+        expect "$test_name" 0 env ELFRUN_ENGINE=aot-wait ELFRUN_CACHE_DIR="$out/cache-isa" ELFRUN_SHADOW_TRACE=1 ELFRUN_CPU=$cpu \
             "$worker" "$out/smoke" exit 0
         if [ $run = first ]; then how='translated ahead of time'; else how='loaded from the cache'; fi
         expect_line "$test_name" stderr "elfrun-x86-shadow: image .*: [0-9]* blocks $how"

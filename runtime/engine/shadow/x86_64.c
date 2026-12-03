@@ -23,6 +23,9 @@ typedef struct X86Block {
     uintptr_t shadow_pc; // the entry; the block's code starts X86_BLOCK_HEADER_BYTES before it
     size_t code_bytes;   // its header included
     int immutable;
+    // How it was translated: at run time (0), or as a position-independent block of an image
+    // (X86Image), with RIP-relative operands kept (1) or rewritten (2).
+    int image_form;
     struct X86Block *next_bucket;
     struct X86Block *next_all;
 } X86Block;
@@ -55,6 +58,7 @@ static X86BlockEntry x86_shadow_table[X86_TABLE_SIZE];
 static struct {
     X86ShadowHost host;
     KernelMutex lock;
+    KernelCond changed; // x86_shadow_wait_locked
     uint64_t xsave_mask; // the guest vector state threads keep (guest_vector_state)
 
     unsigned char *banks[X86_MAX_BANKS];
@@ -176,13 +180,14 @@ long x86_shadow_adopt_bank(const X86BankUse *use) {
         use->cell_bytes > X86_BANK_BYTES - X86_BANK_CELL_GAP - use->code_bytes)
         return -1;
     size_t index = engine.bank_count;
-    engine.banks[index] = use->base;
     // Memory from a host without commit_code is committed from the start.
-    engine.bank_committed_low[index] = engine.host.commit_code ? 0 : X86_BANK_BYTES;
-    engine.bank_committed_high[index] = 0;
+    size_t low = engine.host.commit_code ? 0 : X86_BANK_BYTES, high = 0;
+    if (x86_shadow_commit(use->base, &low, &high, use->code_bytes, use->cell_bytes)) return -1;
+    engine.banks[index] = use->base;
+    engine.bank_committed_low[index] = low;
+    engine.bank_committed_high[index] = high;
     engine.stats.bank_bytes_reserved += X86_BANK_BYTES;
     engine.stats.bank_bytes_committed += bank_committed(index);
-    if (bank_commit(index, use->code_bytes, use->cell_bytes)) return -1;
     write_header(use->base);
     x86_shadow_empty_cells(use->base, X86_BANK_BYTES - use->cell_bytes, X86_BANK_BYTES);
     engine.bank_used[index] = use->code_bytes;
@@ -211,12 +216,20 @@ void *x86_shadow_allocate_bank(uintptr_t hint_addr) {
     return mem ? mem : engine.host.allocate_code(0, X86_BANK_BYTES);
 }
 
+// Adds `mem`, from allocate_code, as a new, empty bank whose home is `home`; gives it back when it
+// cannot. Returns its index, or -1.
+static long adopt_empty_bank(void *mem, uint64_t home) {
+    long index = x86_shadow_adopt_bank(&(X86BankUse){.base = mem, .code_bytes = X86_BANK_HEADER_BYTES, .home = home});
+    if (index < 0 && engine.host.release_code) engine.host.release_code(mem, X86_BANK_BYTES);
+    return index;
+}
+
 // Adds a new, empty bank whose home is `hint`, preferably near it. Returns its index, or -1.
 static long open_bank(uintptr_t hint_addr) {
     if (engine.bank_count >= X86_MAX_BANKS) return -1;
     void *mem = x86_shadow_allocate_bank(hint_addr);
     if (!mem) return -1;
-    return x86_shadow_adopt_bank(&(X86BankUse){.base = mem, .code_bytes = X86_BANK_HEADER_BYTES, .home = hint_addr});
+    return adopt_empty_bank(mem, hint_addr);
 }
 
 // The bank for a block at guest_rip: the newest of the banks whose home is nearest it, or, when
@@ -240,27 +253,31 @@ static long bank_for(uint64_t guest_rip) {
     void *mem = engine.host.allocate_code(full + X86_BANK_BYTES, X86_BANK_BYTES);
     if (!mem && full >= X86_BANK_BYTES) mem = engine.host.allocate_code(full - X86_BANK_BYTES, X86_BANK_BYTES);
     if (!mem) return open_bank(home);
-    return x86_shadow_adopt_bank(&(X86BankUse){.base = mem, .code_bytes = X86_BANK_HEADER_BYTES, .home = home});
+    return adopt_empty_bank(mem, home);
 }
 
 static X86Block *record_block(uint64_t guest_rip, size_t guest_bytes, uintptr_t shadow_pc, size_t code_bytes,
                               int immutable);
 
-// The image block at guest_rip, or NULL.
+// The image block at guest_rip, which is in the image, or NULL.
 static const X86ImageBlock *image_block(const X86Image *image, uint64_t guest_rip) {
+    uint64_t offset = guest_rip - image->start;
     size_t low = 0, high = image->block_count;
     while (low < high) {
         size_t middle = low + (high - low) / 2;
-        if (image->blocks[middle].guest_rip < guest_rip) low = middle + 1;
+        if (image->blocks[middle].guest_offset < offset) low = middle + 1;
         else high = middle;
     }
-    return low < image->block_count && image->blocks[low].guest_rip == guest_rip ? &image->blocks[low] : NULL;
+    return low < image->block_count && image->blocks[low].guest_offset == offset ? &image->blocks[low] : NULL;
 }
 
 // Records an image's block.
 static X86Block *record_image_block(const X86Image *image, const X86ImageBlock *block) {
-    return record_block(block->guest_rip, block->guest_bytes,
-                        (uintptr_t)image->bank + block->code_offset + X86_BLOCK_HEADER_BYTES, block->code_bytes, 1);
+    X86Block *b = record_block(image->start + block->guest_offset, block->guest_bytes,
+                               (uintptr_t)image->bank + block->code_offset + X86_BLOCK_HEADER_BYTES,
+                               block->code_bytes, 1);
+    if (b) b->image_form = image->far_rip_relative ? 2 : 1;
+    return b;
 }
 
 // The block at guest_rip: recorded, or in a live image (and recorded now). NULL when there is none.
@@ -296,12 +313,14 @@ static void invalidate_images_locked(uint64_t start, uint64_t end) {
         loaded->dead = 1;
         for (size_t i = 0; i < image->patch_count; ++i) {
             const X86ImagePatch *p = &image->patches[i];
-            if (p->target_rip < end && p->target_rip + p->target_bytes > start)
+            uint64_t target = image->start + p->target_offset;
+            if (target < end && target + p->target_bytes > start)
                 memcpy(image->bank + p->site_offset + 1, &p->orig_rel32, 4);
         }
         for (size_t i = 0; i < image->block_count; ++i) {
             const X86ImageBlock *b = &image->blocks[i];
-            if (b->guest_rip < end && b->guest_rip + b->guest_bytes > start)
+            uint64_t rip = image->start + b->guest_offset;
+            if (rip < end && rip + b->guest_bytes > start)
                 __atomic_store_n((uint64_t *)(image->bank + b->code_offset), (uint64_t)X86_TABLE_EMPTY_KEY,
                                  __ATOMIC_RELEASE);
         }
@@ -438,6 +457,7 @@ int x86_shadow_init(const X86ShadowHost *host) {
     clear_table();
     engine.host = with;
     kernel_mutex_init(&engine.lock);
+    kernel_cond_init(&engine.changed);
     static const ExecHooks hooks = {
         .invalidate = invalidate_range,
         .host_block = no_op,
@@ -452,7 +472,7 @@ int x86_shadow_init(const X86ShadowHost *host) {
         .image_mapped = x86_shadow_image_mapped,
         .image_machine = GUEST_X86_64,
     };
-    exec_hooks_set(host->mode == X86_SHADOW_AHEAD_OF_TIME ? &ahead_of_time_hooks : &hooks);
+    exec_hooks_set(host->mode != X86_SHADOW_ON_DEMAND ? &ahead_of_time_hooks : &hooks);
     return 0;
 }
 
@@ -502,6 +522,8 @@ void x86_shadow_unlock(void) {
 
 void x86_shadow_lock_engine(void) { kernel_mutex_lock(&engine.lock); }
 void x86_shadow_unlock_engine(void) { kernel_mutex_unlock(&engine.lock); }
+void x86_shadow_wait_locked(void) { kernel_cond_wait(&engine.changed, &engine.lock); }
+void x86_shadow_wake_locked(void) { kernel_cond_broadcast(&engine.changed); }
 
 static X86Block *record_block(uint64_t guest_rip, size_t guest_bytes, uintptr_t shadow_pc, size_t code_bytes,
                               int immutable) {
@@ -512,6 +534,7 @@ static X86Block *record_block(uint64_t guest_rip, size_t guest_bytes, uintptr_t 
     b->shadow_pc = shadow_pc;
     b->code_bytes = code_bytes;
     b->immutable = immutable;
+    b->image_form = 0;
 
     size_t bkt = block_bucket(guest_rip);
     b->next_bucket = engine.buckets[bkt];
@@ -924,6 +947,11 @@ static int find_instruction(uintptr_t pc, int after, uint64_t *guest_rip) {
         uintptr_t base = found->shadow_pc - X86_BLOCK_HEADER_BYTES;
         X86TranslateRequest req = block_request(bank_idx, base, found->guest_rip, found->guest_bytes, found->immutable);
         req.boundaries = boundaries;
+        X86Relocation relocations[X86_MAX_BLOCK_RELOCATIONS];
+        if (found->image_form) {
+            req.relocations = relocations;
+            req.far_rip_relative = found->image_form == 2;
+        }
         X86TranslateResult res;
         if (!x86_64_translate_block(&req, &res)) {
             free(res.code);
@@ -1057,6 +1085,7 @@ static void invalidate_range(uint64_t start, size_t size) {
 void x86_shadow_reset_all(void) {
     kernel_mutex_lock(&engine.lock);
     x86_shadow_forget_mapped_locked();
+    x86_shadow_forget_images_locked();
     forget_images_locked();
     clear_table();
     memset(engine.buckets, 0, sizeof(engine.buckets));
@@ -1116,11 +1145,12 @@ void x86_shadow_print_stats(void) {
     X86ShadowStats s = x86_shadow_stats();
     fprintf(stderr,
             "elfrun-x86-shadow: stats blocks=%llu images=%llu image_blocks=%llu image_hits=%llu image_stores=%llu "
-            "image_mapped=%llu direct_patches=%llu invalidations=%llu "
+            "image_relocations=%llu image_background=%llu image_mapped=%llu direct_patches=%llu invalidations=%llu "
             "watch_faults=%llu traps=%llu lookups=%llu indirect_misses=%llu shadow_bytes=%llu "
             "bank_reserved=%llu bank_committed=%llu metadata_bytes=%llu table_bytes=%llu\n",
             (unsigned long long)s.blocks_translated, (unsigned long long)s.images, (unsigned long long)s.image_blocks,
             (unsigned long long)s.image_cache_hits, (unsigned long long)s.image_cache_stores,
+            (unsigned long long)s.image_relocations, (unsigned long long)s.image_background,
             (unsigned long long)s.image_bytes_mapped,
             (unsigned long long)s.direct_patches, (unsigned long long)s.invalidations,
             (unsigned long long)s.write_watch_faults, (unsigned long long)s.traps, (unsigned long long)s.lookups,

@@ -227,7 +227,10 @@ static _Noreturn void end_instance(int status) {
         if (count < 256) break;
         after = ids[count - 1] + 1;
     }
-    while (waitpid(-1, NULL, __WALL) > 0 || errno == EINTR) {}
+    // The instance's processes are all in the broker's host process group (the guest's groups are
+    // the process table's); a process of the engine's that outlives its worker to finish its
+    // translations for the cache leaves it (linux/shadow.c, run_apart), and is not waited for.
+    while (waitpid(0, NULL, __WALL) > 0 || errno == EINTR) {}
     if (WIFSIGNALED(status)) {
         int signal = WTERMSIG(status);
         struct rlimit none = {0, 0};

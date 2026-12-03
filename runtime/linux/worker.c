@@ -7,7 +7,7 @@
 // ELFRUN_CONTROL names a FIFO on which the worker takes commands, such as "snapshot FILE"; a
 // snapshot continues in another worker with --restore (see "Snapshots" below).
 //
-// ELFRUN_ENGINE=aot|shadow chooses the engine's mode (aot by default); ELFRUN_INSN_POLICY sets
+// ELFRUN_ENGINE=aot|aot-wait|shadow chooses the engine's mode (aot by default); ELFRUN_INSN_POLICY sets
 // what the engine does with host-revealing instructions (x86_insn_policy_parse), for
 // example ELFRUN_INSN_POLICY=cpuid=emulate,rdtsc=emulate,rdrand=forbid; ELFRUN_CPU names the
 // CPU baseline the guest is shown, for example ELFRUN_CPU=x86-64-v2. The engine reads all three
@@ -773,12 +773,21 @@ static int64_t start_thread(WorkerThread *child) {
     return start.tid;
 }
 
+// The process ends: the engine finishes what it does for later runs first (LinuxEngine.finish).
+static void finish_engine(void) {
+    if (worker.engine->finish) worker.engine->finish();
+}
+
 // The calling guest thread ends. The last thread to end ends the process.
 static _Noreturn void exit_thread(LinuxGuestThread *thread, int status) {
     KernelTask *task = &worker_thread(thread)->task;
     kernel_lock_acquire(task, KSYS_LOCK_ALL);
     kernel_task_exit(task); // its robust list first, as Linux's mm_release
-    if (worker.live_threads == 1) _exit(status);
+    if (worker.live_threads == 1) {
+        kernel_lock_release(task);
+        finish_engine();
+        _exit(status);
+    }
     --worker.live_threads;
     kernel_task_unlink(task);
     // CLONE_CHILD_CLEARTID: what pthread_join waits on, woken as Linux does (a shared futex).
@@ -1017,7 +1026,10 @@ static void handle_syscall(LinuxGuestThread *thread, GuestSyscall *call) {
         kernel_signal_park(task, call->regs); // a snapshot is being taken (take_snapshot)
     }
     kernel_lock_release(task);
-    if (result.exited == GUEST_EXIT_PROCESS) _exit((int)result.value);
+    if (result.exited == GUEST_EXIT_PROCESS) {
+        finish_engine();
+        _exit((int)result.value);
+    }
     if (result.exited == GUEST_EXIT_THREAD) exit_thread(thread, (int)result.value);
 }
 
