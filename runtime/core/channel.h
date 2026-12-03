@@ -179,6 +179,11 @@ int64_t kernel_channel_call(KernelChannels *channels, uint32_t channel, uint64_t
 // A message without a reply. 0, -ENOTCONN, -EMSGSIZE.
 int kernel_channel_send(KernelChannels *channels, uint32_t channel, uint64_t id, uint32_t priority,
                         const KernelChannelPart *parts, size_t count);
+// A message whose receiver replies, with nobody waiting for the reply: it frees the slot (FUSE's
+// RELEASE, which Linux sends in the background). 0, -ENOTCONN, -EMSGSIZE. Never sleeps on the
+// receiver, only for a free slot.
+int kernel_channel_post(KernelChannels *channels, uint32_t channel, uint64_t id, uint32_t priority,
+                        const KernelChannelPart *parts, size_t count);
 // Takes the next message, highest priority first and in order within one: copies it to
 // `buffer` and returns its length. Sleeps when none is queued, unless `nonblock` (-EAGAIN);
 // returns the channel's shut_error once it is shut or aborted and empty, -EINTR for a signal. A

@@ -46,28 +46,39 @@ typedef struct {
     uint64_t next_unique;
     uint64_t init_unique;
     uint64_t enosys;         // bit n: opcode n was answered ENOSYS (opcodes below 64)
-    uint32_t invalidation;   // moves with each invalidation the daemon sends
+    // The caches of every process check these (kernel_fuse_conn_generation): `names` moves when a
+    // name goes or changes what it names (UNLINK, RMDIR, RENAME, and the daemon's invalidations),
+    // `attributes` when a file's attributes change (WRITE, SETATTR, ...). Linux has one cache, so
+    // what one process changes another sees at once; the processes here have one each, kept
+    // coherent through these.
+    uint32_t names;
+    uint32_t attributes;
     uint32_t no_interrupt;   // INTERRUPT was answered ENOSYS
     uint32_t passthrough;    // INIT agreed on FUSE_PASSTHROUGH
     int32_t last_backing;
+    uint32_t reserved;
     KernelFuseBacking backing[KERNEL_FUSE_BACKING];
 } KernelFuseConnRecord;
 
 _Static_assert(sizeof(KernelFuseConnRecord) <= KERNEL_CHANNEL_USER, "the record fits the channel's user area");
 
-// An open file of a FUSE mount, shared by the processes that hold it.
+// An open file of a FUSE mount, shared by the processes that hold it: one hold per open file
+// description in a process (fork adds the child's), given back by close, or for a process that
+// ended without closing, by kernel_fuse_process_gone. The last one sends RELEASE.
 typedef struct {
     uint32_t channel; // 0: free
-    uint32_t holds;   // descriptions in processes: one per process that has it open
+    uint32_t directory;
+    struct {
+        int32_t pid;
+        uint32_t count;
+    } holders[KERNEL_FUSE_FILE_HOLDERS];
     uint64_t fh;
     uint64_t nodeid;
     int64_t offset;
-    uint32_t open_flags; // FOPEN_*
-    uint32_t kflags;     // KOPEN_*, as opened
-    int32_t backing_id;  // FOPEN_PASSTHROUGH: the backing file, else 0
-    uint32_t directory;
-    uint32_t no_release; // opened without OPEN/OPENDIR (ENOSYS): no RELEASE either
-    uint32_t reserved;
+    uint32_t open_flags;    // FOPEN_*
+    uint32_t daemon_flags;  // the open flags as the daemon reads them (its architecture's O_*)
+    int32_t backing_id;     // FOPEN_PASSTHROUGH: the backing file, else 0
+    uint32_t no_release;    // opened without OPEN/OPENDIR (ENOSYS): no RELEASE either
 } KernelFuseFile;
 
 typedef struct KernelFuseShared {
@@ -129,17 +140,29 @@ int64_t kernel_fuse_request(KernelFuseConn *conn, uint32_t opcode, uint64_t node
 void kernel_fuse_forget(KernelFuseConn *conn, uint64_t nodeid, uint64_t nlookup);
 // What INIT agreed: copies the record. 0, or -ENOTCONN.
 int kernel_fuse_conn_record(KernelFuseConn *conn, KernelFuseConnRecord *out);
-// The invalidation generation (caches made under an older one are stale).
-uint32_t kernel_fuse_conn_generation(KernelFuseConn *conn);
+// The generations caches are made under (KernelFuseConnRecord.names and .attributes); a cache
+// made under older ones is stale. 0, or -ENOTCONN once the connection is aborted.
+int kernel_fuse_conn_generation(KernelFuseConn *conn, uint32_t *names, uint32_t *attributes);
+// What a request that succeeded changed, for every process's caches: names (1) or only
+// attributes (0).
+void kernel_fuse_conn_changed(KernelFuseConn *conn, int names);
 // The backing file `id` registered: its owner and handle. 0 or -ENOENT.
 int kernel_fuse_backing_get(KernelFuseConn *conn, int32_t id, KernelFuseBacking *out);
 
-// Open file records. `file` names a record (an index + 1). New: holds 1.
+// Open file records. `file` names a record (an index + 1). New: held once by the calling process;
+// -ENFILE when every record is in use.
 int kernel_fuse_file_new(KernelFuseConn *conn, const KernelFuseFile *file);
-void kernel_fuse_file_hold(KernelFuseConn *conn, int file);
-// Gives back a hold: returns 1 when it was the last (the caller sends RELEASE), copying the record.
-int kernel_fuse_file_release(KernelFuseConn *conn, int file, KernelFuseFile *out);
+// One more hold by the calling process (a fork child's): 0, or -ENFILE past
+// KERNEL_FUSE_FILE_HOLDERS processes.
+int kernel_fuse_file_hold(KernelFuseConn *conn, int file);
+// Gives back a hold of the calling process. The last one sends RELEASE (or RELEASEDIR), without
+// waiting for its reply, and FORGETs the open file's lookup of its node.
+void kernel_fuse_file_release(KernelFuseConn *conn, int file);
 KernelFuseFile kernel_fuse_file_get(KernelFuseConn *conn, int file);
 void kernel_fuse_file_set_offset(KernelFuseConn *conn, int file, int64_t offset);
+
+// Process `pid` ended (kernel_instance_process_gone): its holds of FUSE open files go, as its
+// close would have given them back.
+void kernel_fuse_process_gone(struct Instance *instance, int32_t pid);
 
 #endif

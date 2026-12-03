@@ -127,14 +127,12 @@ static void take_init(KernelFuseConn *conn, KernelFuseConnRecord *record, int32_
 static int64_t take_notification(KernelFuseConn *conn, int32_t code, size_t length) {
     switch (code) {
     case FUSE_NOTIFY_INVAL_INODE:
-    case FUSE_NOTIFY_INVAL_ENTRY:
-    case FUSE_NOTIFY_DELETE: {
-        kernel_channel_lock(conn->channels);
-        KernelFuseConnRecord *record = record_of(conn);
-        if (record) ++record->invalidation;
-        kernel_channel_unlock(conn->channels);
+        kernel_fuse_conn_changed(conn, 0);
         return (int64_t)length;
-    }
+    case FUSE_NOTIFY_INVAL_ENTRY:
+    case FUSE_NOTIFY_DELETE:
+        kernel_fuse_conn_changed(conn, 1);
+        return (int64_t)length;
     case FUSE_NOTIFY_POLL: return (int64_t)length; // nothing polls through FUSE_POLL
     default: return -LINUX_ENOSYS;                 // STORE, RETRIEVE: there is no page cache
     }
@@ -274,12 +272,26 @@ int kernel_fuse_conn_record(KernelFuseConn *conn, KernelFuseConnRecord *out) {
     return out->state == KERNEL_FUSE_CONN_FAILED ? -LINUX_ECONNREFUSED : 0;
 }
 
-uint32_t kernel_fuse_conn_generation(KernelFuseConn *conn) {
+int kernel_fuse_conn_generation(KernelFuseConn *conn, uint32_t *names, uint32_t *attributes) {
+    if (kernel_channel_aborted(conn->channels, conn->channel)) return -LINUX_ENOTCONN;
     kernel_channel_lock(conn->channels);
     KernelFuseConnRecord *record = record_of(conn);
-    uint32_t generation = record ? record->invalidation : 0;
+    if (record) {
+        *names = record->names;
+        *attributes = record->attributes;
+    }
     kernel_channel_unlock(conn->channels);
-    return generation;
+    return record ? 0 : -LINUX_ENOTCONN;
+}
+
+void kernel_fuse_conn_changed(KernelFuseConn *conn, int names) {
+    kernel_channel_lock(conn->channels);
+    KernelFuseConnRecord *record = record_of(conn);
+    if (record) {
+        ++record->attributes;
+        if (names) ++record->names;
+    }
+    kernel_channel_unlock(conn->channels);
 }
 
 typedef struct {
@@ -375,7 +387,9 @@ int kernel_fuse_file_new(KernelFuseConn *conn, const KernelFuseFile *file) {
         if (record->channel) continue;
         *record = *file;
         record->channel = conn->channel;
-        record->holds = 1;
+        memset(record->holders, 0, sizeof(record->holders));
+        record->holders[0].pid = self_pid(conn);
+        record->holders[0].count = 1;
         result = (int)i + 1;
         break;
     }
@@ -383,21 +397,74 @@ int kernel_fuse_file_new(KernelFuseConn *conn, const KernelFuseFile *file) {
     return result;
 }
 
-void kernel_fuse_file_hold(KernelFuseConn *conn, int file) {
-    kernel_channel_lock(conn->channels);
-    ++conn->shared->files[file - 1].holds;
-    kernel_channel_unlock(conn->channels);
-}
-
-int kernel_fuse_file_release(KernelFuseConn *conn, int file, KernelFuseFile *out) {
+int kernel_fuse_file_hold(KernelFuseConn *conn, int file) {
+    int32_t self = self_pid(conn);
     kernel_channel_lock(conn->channels);
     KernelFuseFile *record = &conn->shared->files[file - 1];
-    *out = *record;
-    int last = record->holds <= 1;
-    if (last) *record = (KernelFuseFile){0};
-    else --record->holds;
+    int result = -LINUX_ENFILE;
+    for (unsigned i = 0; i < KERNEL_FUSE_FILE_HOLDERS && result; ++i)
+        if (record->holders[i].count && record->holders[i].pid == self) {
+            ++record->holders[i].count;
+            result = 0;
+        }
+    for (unsigned i = 0; i < KERNEL_FUSE_FILE_HOLDERS && result; ++i)
+        if (!record->holders[i].count) {
+            record->holders[i].pid = self;
+            record->holders[i].count = 1;
+            result = 0;
+        }
     kernel_channel_unlock(conn->channels);
-    return last;
+    return result;
+}
+
+static int held(const KernelFuseFile *record) {
+    for (unsigned i = 0; i < KERNEL_FUSE_FILE_HOLDERS; ++i)
+        if (record->holders[i].count) return 1;
+    return 0;
+}
+
+// The last hold of `file` went: RELEASE, which nobody waits for, as Linux sends it in the
+// background, and the FORGET of the open file's lookup.
+static void released(KernelFuseConn *conn, const KernelFuseFile *file) {
+    if (!file->no_release) {
+        kernel_channel_lock(conn->channels);
+        KernelFuseConnRecord *record = record_of(conn);
+        uint64_t unique = record ? next_unique(record) : 0;
+        kernel_channel_unlock(conn->channels);
+        if (record) {
+            FuseReleaseIn body = {.fh = file->fh, .flags = file->daemon_flags};
+            FuseInHeader header = {.len = sizeof(header) + sizeof(body),
+                                   .opcode = file->directory ? FUSE_RELEASEDIR : FUSE_RELEASE, .unique = unique,
+                                   .nodeid = file->nodeid};
+            KernelChannelPart parts[] = {{&header, sizeof(header)}, {&body, sizeof(body)}};
+            kernel_channel_post(conn->channels, conn->channel, unique, PRIORITY_REQUEST, parts, 2);
+        }
+    }
+    if (file->nodeid != FUSE_ROOT_ID) kernel_fuse_forget(conn, file->nodeid, 1);
+}
+
+// Gives back one hold of `pid` (all of them with `all`), under the lock: whether that was the
+// last, with the record copied to `out` and freed.
+static int let_go_locked(KernelFuseFile *record, int32_t pid, int all, KernelFuseFile *out) {
+    int found = 0;
+    for (unsigned i = 0; i < KERNEL_FUSE_FILE_HOLDERS; ++i)
+        if (record->holders[i].count && record->holders[i].pid == pid) {
+            record->holders[i].count = all ? 0 : record->holders[i].count - 1;
+            found = 1;
+            break;
+        }
+    if (!found || held(record)) return 0;
+    *out = *record;
+    *record = (KernelFuseFile){0};
+    return 1;
+}
+
+void kernel_fuse_file_release(KernelFuseConn *conn, int file) {
+    KernelFuseFile gone;
+    kernel_channel_lock(conn->channels);
+    int last = let_go_locked(&conn->shared->files[file - 1], self_pid(conn), 0, &gone);
+    kernel_channel_unlock(conn->channels);
+    if (last) released(conn, &gone);
 }
 
 KernelFuseFile kernel_fuse_file_get(KernelFuseConn *conn, int file) {
@@ -411,4 +478,19 @@ void kernel_fuse_file_set_offset(KernelFuseConn *conn, int file, int64_t offset)
     kernel_channel_lock(conn->channels);
     conn->shared->files[file - 1].offset = offset;
     kernel_channel_unlock(conn->channels);
+}
+
+void kernel_fuse_process_gone(struct Instance *instance, int32_t pid) {
+    KernelFuseConn conn;
+    if (pid <= 0 || kernel_fuse_conn_view(instance, 0, &conn)) return;
+    for (unsigned i = 0; i < KERNEL_FUSE_FILES; ++i) {
+        KernelFuseFile gone;
+        kernel_channel_lock(conn.channels);
+        KernelFuseFile *record = &conn.shared->files[i];
+        int last = record->channel && let_go_locked(record, pid, 1, &gone);
+        kernel_channel_unlock(conn.channels);
+        if (!last) continue;
+        conn.channel = gone.channel;
+        released(&conn, &gone);
+    }
 }

@@ -106,5 +106,6 @@ int32_t kernel_instance_process_gone(Instance *instance, int64_t host, int statu
     if (!instance || !instance->processes) return 0;
     int32_t pid = kernel_ptable_host_exited(instance->processes, host, status, user_ns, system_ns);
     if (pid > 0 && instance->channels) kernel_channel_process_gone(instance->channels, pid, host);
+    if (pid > 0) kernel_fuse_process_gone(instance, pid);
     return pid;
 }

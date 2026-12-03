@@ -302,6 +302,21 @@ else
     printf 'net: skipped (no python3 for the SOCKS5 server)\n'
 fi
 
+# FUSE inside the guest (refactor/12-fuse.md): a raw-protocol daemon and its clients, all guest
+# processes; the host's FUSE is never used.
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/fuse.c" -o "$out/fuse"
+for engine in shadow aot; do
+    expect "$engine-fuse" 0 env ELFRUN_ENGINE=$engine "$worker" "$out/fuse" all
+    expect_line "$engine-fuse" stdout PASSED
+    expect_line "$engine-fuse" stdout 'client files checked'
+    expect_line "$engine-fuse" stdout 'client daemon death checked'
+    expect_line "$engine-fuse" stdout 'client umount checked'
+    expect_line "$engine-fuse" stdout 'daemon passthrough skipped: not offered'
+    expect_line "$engine-fuse" stdout 'daemon destroy'
+    expect_line "$engine-fuse" stdout 'daemon read ends: ENODEV'
+    expect_line "$engine-fuse" stdout 'daemon getxattr requests 1'
+done
+
 expect worker-usage 2 "$worker"
 expect worker-missing-program 125 "$worker" "$out/does-not-exist"
 

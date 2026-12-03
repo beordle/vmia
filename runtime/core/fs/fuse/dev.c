@@ -100,8 +100,8 @@ static KernelWaiterQueue *device_wait_queue(void *object, int for_write) {
 static int clone_from(FuseDevice *device, int fd) {
     if (device->conn.channel) return -LINUX_EINVAL;
     const GuestFdResource *other = guest_fd_get(device->table, fd);
-    if (!other) return -LINUX_EBADF;
-    int64_t channel = kernel_fuse_device_connection(other);
+    if (!other) return -LINUX_EINVAL; // as Linux, which looks the descriptor up for this
+    int64_t channel = kernel_fuse_device_connection(other, 0);
     if (channel < 0) return (int)channel;
     KernelFuseConn conn = device->conn;
     conn.channel = (uint32_t)channel;
@@ -216,10 +216,11 @@ int kernel_fuse_device_open(struct Instance *instance, GuestFdTable *table, uint
     return 0;
 }
 
-int64_t kernel_fuse_device_connection(const GuestFdResource *resource) {
+int64_t kernel_fuse_device_connection(const GuestFdResource *resource, int make) {
     if (!resource || resource->ops != &device_ops) return -LINUX_EINVAL;
     FuseDevice *device = resource->metadata;
     if (device->conn.channel) return device->conn.channel;
+    if (!make) return -LINUX_EINVAL;
     int64_t channel = kernel_fuse_conn_open(device->conn.instance);
     if (channel < 0) return channel;
     attach(device, (uint32_t)channel);

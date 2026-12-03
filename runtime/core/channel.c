@@ -343,22 +343,26 @@ static KernelChannelSlot *take_free_slot(KernelChannels *channels, uint32_t hand
     }
 }
 
+// How a message is sent: a call waits for its reply, a one-way message has none, and a posted
+// message has a reply that nobody waits for (it frees the slot).
+enum { MESSAGE_CALL, MESSAGE_ONE_WAY, MESSAGE_POSTED };
+
 // Fills a slot with a message and queues it. Under the lock on entry; unlocked on return.
 static int queue_message(KernelChannels *channels, uint32_t handle, KernelChannelSlot *slot, uint64_t id,
-                         uint32_t priority, int one_way, const KernelChannelPart *parts, size_t count, size_t length) {
+                         uint32_t priority, int kind, const KernelChannelPart *parts, size_t count, size_t length) {
     KernelChannelArea *area = channels->area;
     slot->state = KERNEL_SLOT_FILLING;
     slot->channel = handle;
     slot->id = id;
     slot->priority = priority;
-    slot->one_way = (uint32_t)one_way;
-    slot->sender = one_way ? 0 : self_pid(channels);
-    slot->abandoned = 0;
+    slot->one_way = kind == MESSAGE_ONE_WAY;
+    slot->sender = kind == MESSAGE_CALL ? self_pid(channels) : 0;
+    slot->abandoned = kind == MESSAGE_POSTED;
     slot->error = 0;
     slot->length = (uint32_t)length;
     kernel_channel_unlock(channels);
     gather(payload_of(channels, slot), parts, count);
-    int64_t host = one_way ? 0 : self_host(channels);
+    int64_t host = kind == MESSAGE_CALL ? self_host(channels) : 0;
     Wakeups wakeups = {0};
     kernel_channel_lock(channels);
     slot->sender_host = host;
@@ -377,8 +381,8 @@ static int queue_message(KernelChannels *channels, uint32_t handle, KernelChanne
     return error;
 }
 
-int kernel_channel_send(KernelChannels *channels, uint32_t handle, uint64_t id, uint32_t priority,
-                        const KernelChannelPart *parts, size_t count) {
+static int send_without_waiting(KernelChannels *channels, uint32_t handle, uint64_t id, uint32_t priority,
+                                const KernelChannelPart *parts, size_t count, int kind) {
     size_t length = parts_length(parts, count);
     if (length > KERNEL_CHANNEL_PAYLOAD) return -LINUX_EMSGSIZE;
     int error = 0;
@@ -388,7 +392,17 @@ int kernel_channel_send(KernelChannels *channels, uint32_t handle, uint64_t id, 
         kernel_channel_unlock(channels);
         return error;
     }
-    return queue_message(channels, handle, slot, id, priority, 1, parts, count, length);
+    return queue_message(channels, handle, slot, id, priority, kind, parts, count, length);
+}
+
+int kernel_channel_send(KernelChannels *channels, uint32_t handle, uint64_t id, uint32_t priority,
+                        const KernelChannelPart *parts, size_t count) {
+    return send_without_waiting(channels, handle, id, priority, parts, count, MESSAGE_ONE_WAY);
+}
+
+int kernel_channel_post(KernelChannels *channels, uint32_t handle, uint64_t id, uint32_t priority,
+                        const KernelChannelPart *parts, size_t count) {
+    return send_without_waiting(channels, handle, id, priority, parts, count, MESSAGE_POSTED);
 }
 
 int64_t kernel_channel_call(KernelChannels *channels, uint32_t handle, uint64_t id, uint32_t priority,
@@ -403,7 +417,7 @@ int64_t kernel_channel_call(KernelChannels *channels, uint32_t handle, uint64_t 
         kernel_channel_unlock(channels);
         return error;
     }
-    error = queue_message(channels, handle, slot, id, priority, 0, parts, count, length);
+    error = queue_message(channels, handle, slot, id, priority, MESSAGE_CALL, parts, count, length);
     if (error) return error;
 
     int interrupted = 0;
@@ -486,7 +500,9 @@ int64_t kernel_channel_receive(KernelChannels *channels, uint32_t handle, void *
             kernel_channel_unlock(channels);
             memcpy(buffer, payload_of(channels, slot), length);
             kernel_channel_lock(channels);
-            if (slot->one_way || slot->abandoned) {
+            // A posted message (abandoned from the start) waits for its reply like a call, unless
+            // the channel was aborted meanwhile.
+            if (slot->one_way || (slot->abandoned && channel->state == KERNEL_CHANNEL_ABORTED)) {
                 slot->state = KERNEL_SLOT_FREE;
                 wake_slot_waiters(&wakeups, channels->area);
             } else if (channel->state == KERNEL_CHANNEL_ABORTED) {

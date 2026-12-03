@@ -54,7 +54,8 @@ typedef struct FuseFs {
     KernelMutex lock;     // what follows
     unsigned users;       // the mount, open files and directory nodes
     int32_t owner;        // the process whose lookups the cache holds
-    uint32_t generation;  // the connection's invalidation generation the cache was made under
+    uint32_t names;       // the connection's generations the cache was made under
+    uint32_t attributes;
     uint64_t clock;
     FuseAttr root_attr;
     int64_t root_deadline;
@@ -130,13 +131,25 @@ static void forget_all(FuseFs *fs, const FuseForgetOne *forgets, size_t count) {
 
 // ---- The entry cache ----------------------------------------------------------------------------
 
-// Under the lock: drops the cache when it is another process's or older than the daemon's last
-// invalidation; the entries this process holds go to `forgets` (CACHE_ENTRIES of them).
-static size_t refresh_locked(FuseFs *fs, FuseForgetOne *forgets) {
+// Under the lock: brings the cache up to date with the connection. It is dropped when it is
+// another process's (a fork child's copy) or when a name changed anywhere since it was made;
+// its attributes expire when attributes changed. The entries this process holds go to `forgets`
+// (CACHE_ENTRIES of them). Once the connection is aborted, nothing in it holds: *error is
+// -ENOTCONN.
+static size_t refresh_locked(FuseFs *fs, FuseForgetOne *forgets, int *error) {
     size_t count = 0;
     int32_t self = self_pid(fs);
-    uint32_t generation = kernel_fuse_conn_generation(&fs->conn);
-    if (fs->owner == self && fs->generation == generation) return 0;
+    uint32_t names = 0, attributes = 0;
+    *error = kernel_fuse_conn_generation(&fs->conn, &names, &attributes);
+    if (*error) return 0;
+    if (fs->owner == self && fs->names == names) {
+        if (fs->attributes != attributes) {
+            for (unsigned i = 0; i < CACHE_ENTRIES; ++i) fs->cache[i].attr_deadline = 0;
+            fs->root_deadline = 0;
+            fs->attributes = attributes;
+        }
+        return 0;
+    }
     for (unsigned i = 0; i < CACHE_ENTRIES; ++i) {
         CacheEntry *entry = &fs->cache[i];
         if (entry->parent && fs->owner == self) forgets[count++] = (FuseForgetOne){entry->nodeid, entry->nlookup};
@@ -144,8 +157,26 @@ static size_t refresh_locked(FuseFs *fs, FuseForgetOne *forgets) {
     }
     fs->root_deadline = 0;
     fs->owner = self;
-    fs->generation = generation;
+    fs->names = names;
+    fs->attributes = attributes;
     return count;
+}
+
+static int refresh(FuseFs *fs) {
+    FuseForgetOne forgets[CACHE_ENTRIES];
+    int error;
+    kernel_mutex_lock(&fs->lock);
+    size_t count = refresh_locked(fs, forgets, &error);
+    kernel_mutex_unlock(&fs->lock);
+    forget_all(fs, forgets, count);
+    return error;
+}
+
+// A request that succeeded changed names (1) or attributes (0): every process's cache hears of
+// it, this one's at once.
+static void changed(FuseFs *fs, int names) {
+    kernel_fuse_conn_changed(&fs->conn, names);
+    refresh(fs);
 }
 
 static CacheEntry *find_locked(FuseFs *fs, uint64_t parent, const char *name) {
@@ -188,8 +219,9 @@ static size_t remember_locked(FuseFs *fs, uint64_t parent, const char *name, con
 
 static void remember(FuseFs *fs, uint64_t parent, const char *name, const FuseEntryOut *entry) {
     FuseForgetOne forgets[CACHE_ENTRIES + 2];
+    int error;
     kernel_mutex_lock(&fs->lock);
-    size_t count = refresh_locked(fs, forgets);
+    size_t count = refresh_locked(fs, forgets, &error);
     count += remember_locked(fs, parent, name, entry, forgets + count);
     kernel_mutex_unlock(&fs->lock);
     forget_all(fs, forgets, count);
@@ -198,8 +230,9 @@ static void remember(FuseFs *fs, uint64_t parent, const char *name, const FuseEn
 // Takes the entry of `name` in `parent` out of the cache (unlink, rename, rmdir).
 static void drop(FuseFs *fs, uint64_t parent, const char *name) {
     FuseForgetOne forgets[CACHE_ENTRIES + 1];
+    int error;
     kernel_mutex_lock(&fs->lock);
-    size_t count = refresh_locked(fs, forgets);
+    size_t count = refresh_locked(fs, forgets, &error);
     CacheEntry *entry = find_locked(fs, parent, name);
     if (entry) {
         forgets[count++] = (FuseForgetOne){entry->nodeid, entry->nlookup};
@@ -207,15 +240,6 @@ static void drop(FuseFs *fs, uint64_t parent, const char *name) {
     }
     kernel_mutex_unlock(&fs->lock);
     forget_all(fs, forgets, count);
-}
-
-// The attributes of `nodeid` changed (write, truncate, setattr): stat asks again.
-static void expire_attributes(FuseFs *fs, uint64_t nodeid) {
-    kernel_mutex_lock(&fs->lock);
-    for (unsigned i = 0; i < CACHE_ENTRIES; ++i)
-        if (fs->cache[i].parent && fs->cache[i].nodeid == nodeid) fs->cache[i].attr_deadline = 0;
-    if (nodeid == ROOT_ID) fs->root_deadline = 0;
-    kernel_mutex_unlock(&fs->lock);
 }
 
 static void store_attributes(FuseFs *fs, uint64_t nodeid, const FuseAttrOut *out) {
@@ -246,9 +270,10 @@ typedef struct {
 // LOOKUP of `name` in `parent`, from the cache while its entry is valid.
 static int lookup(FuseFs *fs, uint64_t parent, const char *name, Found *out) {
     FuseForgetOne forgets[CACHE_ENTRIES];
+    int error;
     kernel_mutex_lock(&fs->lock);
-    size_t count = refresh_locked(fs, forgets);
-    CacheEntry *entry = find_locked(fs, parent, name);
+    size_t count = refresh_locked(fs, forgets, &error);
+    CacheEntry *entry = error ? NULL : find_locked(fs, parent, name);
     int64_t now = now_ns();
     int hit = entry && now < entry->entry_deadline;
     if (hit) {
@@ -259,7 +284,7 @@ static int lookup(FuseFs *fs, uint64_t parent, const char *name, Found *out) {
     }
     kernel_mutex_unlock(&fs->lock);
     forget_all(fs, forgets, count);
-    if (hit) return 0;
+    if (error || hit) return error;
 
     FuseEntryOut reply;
     int64_t result = request_named(fs, FUSE_LOOKUP, parent, NULL, 0, name, &reply, sizeof(reply));
@@ -326,6 +351,7 @@ static void start_of(KernelFsNode dir, Found *out) {
 // root (refactor/12-fuse.md, section 12).
 static int walk(FuseFs *fs, KernelFsNode dir, const char *path, int follow_last, int parent_only, Found *out) {
     int error = allowed(fs);
+    if (!error) error = refresh(fs); // ENOTCONN once aborted, whatever the cache holds
     if (error) return error;
     KernelWalk *state = malloc(sizeof(*state));
     uint64_t *stack = malloc(WALK_DEPTH * sizeof(*stack));
@@ -451,6 +477,7 @@ static int setattr(FuseFs *fs, uint64_t nodeid, FuseSetattrIn *body) {
     KernelChannelPart part = {body, sizeof(*body)};
     int64_t result = request(fs, FUSE_SETATTR, nodeid, &part, 1, &reply, sizeof(reply));
     if (result < 0) return (int)result;
+    changed(fs, 0);
     store_attributes(fs, nodeid, &reply);
     return 0;
 }
@@ -501,8 +528,7 @@ static KernelFuseFile record_of(FuseFile *file) { return kernel_fuse_file_get(&f
 static int file_after_fork(void *object, int in_child) {
     FuseFile *file = object;
     // The child holds the shared open file too: RELEASE waits for its close as well.
-    if (in_child && file->record) kernel_fuse_file_hold(&file->fs->conn, file->record);
-    return 0;
+    return in_child && file->record ? kernel_fuse_file_hold(&file->fs->conn, file->record) : 0;
 }
 
 static int64_t file_pread(void *object, void *buffer, size_t length, int64_t offset) {
@@ -555,7 +581,7 @@ static int64_t file_pwrite(void *object, const void *buffer, size_t length, int6
         done += reply.size;
         if (reply.size < size) break;
     }
-    expire_attributes(file->fs, file->nodeid);
+    if (done) changed(file->fs, 0);
     return (int64_t)done;
 }
 
@@ -733,16 +759,9 @@ static void file_close(void *object) {
             KernelChannelPart part = {&body, sizeof(body)};
             kernel_fuse_request(&fs->conn, FUSE_FLUSH, file->nodeid, &part, 1, NULL, 0);
         }
-        if (kernel_fuse_file_release(&fs->conn, file->record, &shared)) {
-            if (!shared.no_release) {
-                FuseReleaseIn body = {.fh = shared.fh, .flags = linux_open_flags(fs, shared.kflags)};
-                KernelChannelPart part = {&body, sizeof(body)};
-                kernel_fuse_request(&fs->conn, file->directory ? FUSE_RELEASEDIR : FUSE_RELEASE, file->nodeid, &part,
-                                    1, NULL, 0);
-            }
-            // The open file's own lookup (take_lookup), whichever process gives it back.
-            if (file->nodeid != ROOT_ID) kernel_fuse_forget(&fs->conn, file->nodeid, 1);
-        }
+        // The last hold sends RELEASE and forgets the open file's own lookup (take_lookup),
+        // whichever process gives it back.
+        kernel_fuse_file_release(&fs->conn, file->record);
     }
     free(file);
     fs_unref(fs);
@@ -820,7 +839,8 @@ static int open_found(FuseFs *fs, const Found *found, const char *path, uint64_t
     // handle becomes this process's open file (refactor/12-fuse.md, section 9) the daemon still
     // answers READ and WRITE for it.
     KernelFuseFile shared = {.fh = opened.fh, .nodeid = found->nodeid, .open_flags = opened.open_flags,
-                             .kflags = (uint32_t)kflags, .backing_id = opened.backing_id, .directory = (uint32_t)directory,
+                             .daemon_flags = linux_open_flags(fs, kflags), .backing_id = opened.backing_id,
+                             .directory = (uint32_t)directory,
                              .no_release = (uint32_t)no_open};
     error = make_file(fs, found, path, kflags, directory, &shared, out);
     if (error) {
@@ -836,7 +856,7 @@ static int open_found(FuseFs *fs, const Found *found, const char *path, uint64_t
             return error;
         }
     }
-    if (kflags & KOPEN_TRUNC) expire_attributes(fs, found->nodeid);
+    if (kflags & KOPEN_TRUNC) changed(fs, 0);
     return 0;
 }
 
@@ -876,7 +896,7 @@ static int create(FuseFs *fs, KernelFsNode dir, const char *path, uint64_t kflag
         // The reply's lookup is the open file's.
         created = (Found){.nodeid = reply.entry.nodeid, .attr = reply.entry.attr, .fresh = 1};
         KernelFuseFile shared = {.fh = reply.open.fh, .nodeid = created.nodeid, .open_flags = reply.open.open_flags,
-                                 .kflags = (uint32_t)kflags, .backing_id = reply.open.backing_id};
+                                 .daemon_flags = linux_open_flags(fs, kflags), .backing_id = reply.open.backing_id};
         error = make_file(fs, &created, path, kflags, 0, &shared, out);
         if (error) {
             release_unused(fs, created.nodeid, 0, &reply.open);
@@ -980,8 +1000,8 @@ static int64_t fuse_readlink(void *instance, KernelFsNode dir, const char *path,
 static int made(FuseFs *fs, const Found *parent, int64_t result, const FuseEntryOut *entry) {
     if (result < 0) return (int)result;
     if (!entry->nodeid) return -LINUX_EIO;
+    changed(fs, 0); // the parent's times and link count
     remember(fs, parent->nodeid, parent->name, entry);
-    expire_attributes(fs, parent->nodeid);
     return 0;
 }
 
@@ -1018,8 +1038,7 @@ static int fuse_unlink(void *instance, KernelFsNode dir, const char *path, int r
     int64_t result = request_named(fs, remove_directory ? FUSE_RMDIR : FUSE_UNLINK, parent.nodeid, NULL, 0,
                                    parent.name, NULL, 0);
     if (result < 0) return (int)result;
-    drop(fs, parent.nodeid, parent.name);
-    expire_attributes(fs, parent.nodeid);
+    changed(fs, 1);
     return 0;
 }
 
@@ -1045,10 +1064,7 @@ static int fuse_rename(void *instance, KernelFsNode from, const char *from_path,
         result = request(fs, FUSE_RENAME, source.nodeid, parts, 3, NULL, 0);
     }
     if (result < 0) return (int)result;
-    drop(fs, source.nodeid, source.name);
-    drop(fs, target.nodeid, target.name);
-    expire_attributes(fs, source.nodeid);
-    expire_attributes(fs, target.nodeid);
+    changed(fs, 1);
     return 0;
 }
 
@@ -1064,8 +1080,7 @@ static int fuse_link(void *instance, KernelFsNode from, const char *from_path, K
     FuseLinkIn body = {.oldnodeid = source.nodeid};
     FuseEntryOut entry;
     int64_t result = request_named(fs, FUSE_LINK, parent.nodeid, &body, sizeof(body), parent.name, &entry, sizeof(entry));
-    if (!(error = made(fs, &parent, result, &entry))) expire_attributes(fs, source.nodeid);
-    return error;
+    return made(fs, &parent, result, &entry); // the source's link count changes with the parent's times
 }
 
 static int fuse_symlink(void *instance, const char *target, KernelFsNode dir, const char *path) {
@@ -1197,7 +1212,7 @@ static int fuse_setxattr(void *instance, KernelFsNode dir, const char *path, int
     size_t header = connection.flags & FUSE_SETXATTR_EXT ? sizeof(body) : FUSE_COMPAT_SETXATTR_IN_SIZE;
     KernelChannelPart parts[] = {{&body, header}, {name, strlen(name) + 1}, {value, size}};
     int64_t result = request(fs, FUSE_SETXATTR, found.nodeid, parts, 3, NULL, 0);
-    if (result >= 0) expire_attributes(fs, found.nodeid);
+    if (result >= 0) changed(fs, 0);
     return (int)xattr_result(result < 0 ? result : 0);
 }
 
@@ -1326,7 +1341,7 @@ static int fuse_type_mount(struct Instance *instance, GuestFdTable *files, const
     if (uid && options.user_id != uid) return -LINUX_EPERM;
     const GuestFdResource *device = guest_fd_get(files, fd);
     if (!device) return -LINUX_EBADF;
-    int64_t channel = kernel_fuse_device_connection(device);
+    int64_t channel = kernel_fuse_device_connection(device, 1);
     if (channel < 0) return (int)channel;
     KernelFuseConn conn;
     if ((error = kernel_fuse_conn_view(instance, (uint32_t)channel, &conn))) return error;
@@ -1361,7 +1376,7 @@ static int fuse_type_attach(struct Instance *instance, const KernelMountRecord *
     kernel_mutex_init(&fs->lock);
     fs->users = 1;
     fs->owner = self_pid(fs);
-    fs->generation = kernel_fuse_conn_generation(&fs->conn);
+    kernel_fuse_conn_generation(&fs->conn, &fs->names, &fs->attributes);
     *out = fs;
     *ops = &fuse_ops;
     *root = (KernelFsNode){0};

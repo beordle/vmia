@@ -20,9 +20,9 @@ enum { KERNEL_FUSE_DEVICE_MAJOR = 10, KERNEL_FUSE_DEVICE_MINOR = 229 };
 // to put connections in.
 int kernel_fuse_device_open(struct Instance *instance, GuestFdTable *table, uint64_t kflags, KernelOpened *out);
 
-// The connection of the device open as `resource`, made now when the open has none (mount's
-// "fd="): the channel's handle, -EINVAL when `resource` is not /dev/fuse, -ENFILE when every
-// channel is in use.
-int64_t kernel_fuse_device_connection(const GuestFdResource *resource);
+// The connection of the device open as `resource`: the channel's handle, -EINVAL when `resource`
+// is not /dev/fuse or, without `make`, not attached to a connection yet. With `make` (mount's
+// "fd="), an open without one gets a new connection: -ENFILE when every channel is in use.
+int64_t kernel_fuse_device_connection(const GuestFdResource *resource, int make);
 
 #endif

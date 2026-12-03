@@ -26,6 +26,9 @@ enum {
     KERNEL_CHANNEL_USER = 1024,
     // FUSE open files (fh, offset, holders) shared by the processes that hold them: ENFILE beyond.
     KERNEL_FUSE_FILES = 256,
+    // Processes holding one FUSE open file (fork passes it on): beyond, the fork child's
+    // descriptors of it are closed (KernelFileOps.after_fork fails with ENFILE).
+    KERNEL_FUSE_FILE_HOLDERS = 8,
     // Passthrough backing files of one FUSE connection: ENOMEM beyond, as Linux's id allocator.
     KERNEL_FUSE_BACKING = 16,
     // Mounts made at run time (mount(2)) in the instance's mount namespace: ENOSPC beyond, as
