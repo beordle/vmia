@@ -136,7 +136,7 @@ check_counter() { # name
 check_state() { # name
     for line in 'thread read 9: unblocked' 'pipe held 10: held bytes' 'epoll 1 0x5eed' 'eventfd 7' 'timerfd fired' \
             'hostname continued' 'socket reset, port free' \
-            'shared kept' 'shared after fork' 'robust list kept' PASSED; do
+            'signalfd 12' 'directory kept' 'shared kept' 'shared after fork' 'robust list kept' PASSED; do
         if ! grep -qx -- "$line" "$out/$1.out"; then
             fail_case "$1" "no line \"$line\""
             return

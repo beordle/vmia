@@ -9,8 +9,10 @@
 // guest: what the host reports (a sender's pid, a lock owner) is translated back through it.
 //
 // Storage. The records (KernelPidTable) are fixed-size and hold no pointers, so the table can
-// live in memory that every host process of the instance maps, at any address, and the same
-// bytes are the snapshot format of process identity. The host provides the memory: Linux maps
+// live in memory that every host process of the instance maps, at any address. Only processes of
+// one build share it (kernel_ptable_check); a snapshot writes what it holds field by field
+// (core/snapshot_process_table.h), so its layout may change from one build to the next. The host
+// provides the memory: Linux maps
 // it MAP_SHARED before the first fork, Windows creates a section that each fork child inherits
 // (windows/fork.c), a supervisor keeps it in its own memory (macOS); in a process that is its
 // instance's only one, any memory will do.
@@ -46,6 +48,8 @@ enum {
     KERNEL_PID_TABLE_VERSION = 3,
 };
 
+// The values of KernelPidState, KernelPidKind, KERNEL_PID_* and KERNEL_PID_TABLE_* are recorded in
+// snapshots (core/snapshot_process_table.h): never renumber them.
 typedef enum {
     KERNEL_PID_FREE = 0,
     KERNEL_PID_RUNNING,
@@ -119,7 +123,7 @@ typedef struct {
     uint32_t reserved;
 } KernelPidTerminal;
 
-// The table itself: what the shared memory holds, and what a snapshot saves.
+// The table itself: what the shared memory holds.
 typedef struct {
     uint32_t magic, version, size;
     uint32_t flags;        // KERNEL_PID_TABLE_SETUID
@@ -182,8 +186,12 @@ typedef struct KernelProcessTable {
 
 // Formats fresh memory as an empty table.
 void kernel_ptable_format(KernelPidTable *records);
-// Whether `records` (from a snapshot, or another process) is a table this code reads. 0 or -EINVAL.
+// Whether `records` (another process's of the instance) is a table this code reads. 0 or -EINVAL.
 int kernel_ptable_check(const KernelPidTable *records);
+// Puts a copy of `record`, and of `program` for it, into `records` where lookups find it: what a
+// restore builds a table from (core/snapshot_process_table.h). Takes no lock: the table is not
+// shared yet. 0, -EINVAL (no id, or a free record), -EEXIST or -EAGAIN (the table is full).
+int kernel_ptable_insert(KernelPidTable *records, const KernelPidRecord *record, const KernelPidProgram *program);
 void kernel_ptable_attach(KernelProcessTable *table, KernelPidTable *records, const KernelProcessTableHost *host,
                           void *context);
 // Takes and releases `word` as the table takes its own lock: held under this process's pid, taken
