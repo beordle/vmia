@@ -11,23 +11,8 @@
 
 enum { STACK_BYTES = 8 << 20 };
 
-int linux_program_prepare(KernelFiles *files, LinuxPreparedProgram *prepared) {
-    KernelExec *exec = &prepared->exec;
-    if (elf_plan_executable(exec->data, exec->size, GUEST_X86_64, &prepared->image)) return -LINUX_ENOEXEC;
-    if (!prepared->image.interpreter) return 0;
-    int error = kernel_files_load(files, prepared->image.interpreter, &prepared->interpreter_data,
-                                  &prepared->interpreter_size, NULL);
-    if (error) return error;
-    if (elf_plan_library(prepared->interpreter_data, prepared->interpreter_size, GUEST_X86_64, &prepared->interpreter))
-        return -LINUX_ELIBBAD;
-    return 0;
-}
-
 void linux_program_release(LinuxPreparedProgram *prepared) {
-    kernel_exec_release(&prepared->exec);
-    elf_plan_destroy(&prepared->image);
-    elf_plan_destroy(&prepared->interpreter);
-    free(prepared->interpreter_data);
+    kernel_program_release(&prepared->program);
     for (size_t i = 0; i < 2; ++i) free((void *)prepared->images[i].entries);
     *prepared = (LinuxPreparedProgram){0};
 }
@@ -112,7 +97,8 @@ static int64_t install_vdso(LinuxAddressSpace *space) {
 }
 
 int linux_program_install(LinuxAddressSpace *space, LinuxPreparedProgram *prepared, LinuxProgram *out) {
-    KernelExec *exec = &prepared->exec;
+    KernelProgram *program = &prepared->program;
+    KernelExec *exec = &program->exec;
     // The layout Linux uses: the stack at the top, a position-independent program two thirds of
     // the way up with the heap (brk) growing above it, other mappings, the interpreter among them,
     // top-down below the stack.
@@ -120,23 +106,23 @@ int linux_program_install(LinuxAddressSpace *space, LinuxPreparedProgram *prepar
     if (stack < 0) return (int)stack;
     uint64_t window = space->high - space->low;
     uint64_t program_base = (space->low + window / 3 * 2) & ~(space->memory.page_size - 1);
-    int64_t bias = load_elf(space, exec->data, &prepared->image, program_base);
+    int64_t bias = load_elf(space, exec->data, &program->image, program_base);
     if (bias < 0) return (int)bias;
-    *out = (LinuxProgram){.entry = prepared->image.entry.value, .images = prepared->images, .image_count = 1};
-    int error = code_image(space, exec->data, exec->size, &prepared->image, (uint64_t)bias, &prepared->images[0]);
+    *out = (LinuxProgram){.entry = program->image.entry.value, .images = prepared->images, .image_count = 1};
+    int error = code_image(space, exec->data, exec->size, &program->image, (uint64_t)bias, &prepared->images[0]);
     if (error) return error;
-    space->brk_start = space->brk = image_end(space, &prepared->image, (uint64_t)bias);
+    space->brk_start = space->brk = image_end(space, &program->image, (uint64_t)bias);
 
     // A dynamically linked program starts in its interpreter, which loads the rest.
     GuestAddress interpreter_base = {0};
-    if (prepared->image.interpreter) {
-        int64_t interpreter_bias = load_elf(space, prepared->interpreter_data, &prepared->interpreter, 0);
+    if (program->image.interpreter) {
+        int64_t interpreter_bias = load_elf(space, program->interpreter_data, &program->interpreter, 0);
         if (interpreter_bias < 0) return (int)interpreter_bias;
-        if ((error = code_image(space, prepared->interpreter_data, prepared->interpreter_size, &prepared->interpreter,
+        if ((error = code_image(space, program->interpreter_data, program->interpreter_size, &program->interpreter,
                                 (uint64_t)interpreter_bias, &prepared->images[1])))
             return error;
         interpreter_base.value = prepared->images[1].start;
-        out->entry = prepared->interpreter.entry.value;
+        out->entry = program->interpreter.entry.value;
         out->image_count = 2;
     }
 
@@ -145,7 +131,7 @@ int linux_program_install(LinuxAddressSpace *space, LinuxPreparedProgram *prepar
     unsigned char random[16];
     if (getrandom(random, sizeof(random), 0) != sizeof(random)) return -LINUX_EIO;
     GuestAddress sp;
-    if (guest_initial_stack(&prepared->image, space->memory.stack, (unsigned char *)(uintptr_t)stack,
+    if (guest_initial_stack(&program->image, space->memory.stack, (unsigned char *)(uintptr_t)stack,
                             space->memory.page_size, interpreter_base, (GuestAddress){(uint64_t)vdso},
                             getauxval(AT_HWCAP), random, exec->path, exec->argc, exec->argv, exec->envc, exec->envp,
                             &sp))

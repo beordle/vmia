@@ -49,6 +49,7 @@ enum {
 
 typedef struct {
     NativeSocket handle;
+    const GuestSockets *sockets; // the process's, for the transfers of its KernelFileOps
     unsigned flags, family, type;
     int listening;
     int connecting;
@@ -88,6 +89,8 @@ static void close_guest_socket(GuestFdResource resource) {
     close_socket(socket->handle);
     free(socket);
 }
+
+static const KernelFileOps socket_file_ops;
 
 int guest_socket_fcntl(GuestFdResource resource, unsigned command, uint64_t value) {
     SocketObject *socket = resource.metadata;
@@ -229,9 +232,10 @@ static int install_socket(const GuestSockets *sockets, NativeSocket handle, unsi
     if (error) { close_socket(handle); return error; }
     SocketObject *object = malloc(sizeof(*object));
     if (!object) { close_socket(handle); return -12; }
-    *object = (SocketObject){.handle = handle, .flags = flags, .family = family, .type = type};
+    *object = (SocketObject){.handle = handle, .sockets = sockets, .flags = flags, .family = family, .type = type};
     return guest_fd_add(sockets->files, (GuestFdResource){
-                            .metadata = object, .kind = GUEST_FILE_SOCKET, .close = close_guest_socket},
+                            .metadata = object, .kind = GUEST_FILE_SOCKET, .close = close_guest_socket,
+                            .ops = &socket_file_ops},
                         flags & GUEST_EVENT_CLOEXEC ? GUEST_FD_CLOEXEC : 0);
 }
 
@@ -624,6 +628,54 @@ int64_t guest_socket_readv(const GuestSockets *sockets, GuestFdResource resource
     SocketTransfer context = {sockets, 0};
     return guest_stream_readv(sockets->memory, resource, vectors, count, transfer, &context);
 }
+
+// ---- As an open file ----------------------------------------------------------------------------
+// What core/sys_file.c asks of any open file: read and write as recv and send without flags,
+// which wait as the socket's blocking mode says, with the process locks dropped (GuestSockets).
+
+static int64_t socket_transfer(SocketObject *socket, void *buffer, size_t size, int writing) {
+    SocketTransfer context = {socket->sockets, 0};
+    return transfer(&context, (GuestFdResource){.metadata = socket}, buffer, size, writing);
+}
+
+static int64_t socket_read(void *obj, void *buffer, size_t size, unsigned flags) {
+    (void)flags;
+    return socket_transfer(obj, buffer, size, 0);
+}
+
+static int64_t socket_write(void *obj, const void *buffer, size_t size, unsigned flags) {
+    (void)flags;
+    return socket_transfer(obj, (void *)buffer, size, 1);
+}
+
+static uint32_t socket_poll_mask(void *obj) {
+    return guest_socket_poll((GuestFdResource){.metadata = obj}, GUEST_EVENT_IN | GUEST_EVENT_OUT | GUEST_EVENT_RDHUP);
+}
+
+static int socket_get_flags(void *obj) {
+    return KOPEN_RDWR | (((SocketObject *)obj)->flags & GUEST_EVENT_NONBLOCK ? KOPEN_NONBLOCK : 0);
+}
+
+static int socket_set_flags(void *obj, unsigned flags) {
+    SocketObject *socket = obj;
+    socket->flags = (socket->flags & ~GUEST_EVENT_NONBLOCK) | (flags & KOPEN_NONBLOCK ? GUEST_EVENT_NONBLOCK : 0);
+    return 0;
+}
+
+static int socket_stat(void *obj, KernelStat *out) {
+    *out = (KernelStat){.ino = (uint64_t)((SocketObject *)obj)->handle, .mode = 0140777, .nlink = 1,
+                        .uid = guest_effective_uid(), .gid = guest_effective_gid(), .blksize = 4096};
+    return 0;
+}
+
+static const KernelFileOps socket_file_ops = {
+    .read = socket_read,
+    .write = socket_write,
+    .poll_mask = socket_poll_mask,
+    .get_flags = socket_get_flags,
+    .set_flags = socket_set_flags,
+    .stat = socket_stat,
+};
 
 static int connect_guest(const GuestSockets *sockets, GuestFdResource resource,
                          const struct sockaddr_storage *address, SocketLength size) {

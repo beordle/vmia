@@ -750,6 +750,31 @@ int64_t kernel_files_transfer(KernelFiles *files, const GuestMemory *memory, Gue
                    : guest_stream_readv(memory, resource, vectors, count, stream_transfer, files);
 }
 
+int kernel_file_load(GuestFileDescription *file, unsigned char **data, size_t *size) {
+    const GuestFdResource *resource = guest_file_resource(file);
+    KernelStat status;
+    int error = stat_resource(resource, &status);
+    if (!error && (status.mode & MODE_TYPE) != MODE_REGULAR) error = -LINUX_EACCES;
+    if (!error) error = permitted(&status, ACCESS_EXECUTE);
+    if (!error && (!resource->ops || !resource->ops->pread)) error = -LINUX_EACCES;
+    if (error) return error;
+    size_t length = (size_t)status.size;
+    unsigned char *bytes = malloc(length ? length : 1);
+    if (!bytes) return -LINUX_ENOMEM;
+    for (size_t done = 0; done < length;) {
+        int64_t result = resource->ops->pread(resource->metadata, bytes + done, length - done, (int64_t)done);
+        if (result < 0) {
+            free(bytes);
+            return (int)result;
+        }
+        if (!result) length = done; // shorter than it was
+        else done += (size_t)result;
+    }
+    *data = bytes;
+    *size = length;
+    return 0;
+}
+
 int kernel_files_load(KernelFiles *files, const char *path, unsigned char **data, size_t *size,
                       GuestFileDescription **file) {
     KernelPath resolved;
@@ -761,28 +786,8 @@ int kernel_files_load(KernelFiles *files, const char *path, unsigned char **data
     if (error) return error;
     GuestFileDescription *program = opened.existing ? opened.existing : guest_file_create(files->table, opened.resource);
     if (!program) return -LINUX_ENOMEM;
-    const GuestFdResource *resource = guest_file_resource(program);
-    KernelStat status;
-    error = stat_resource(resource, &status);
-    if (!error && (status.mode & MODE_TYPE) != MODE_REGULAR) error = -LINUX_EACCES;
-    if (!error) error = permitted(&status, ACCESS_EXECUTE);
-    if (!error && (!resource->ops || !resource->ops->pread)) error = -LINUX_EACCES;
-    unsigned char *bytes = NULL;
-    size_t length = error ? 0 : (size_t)status.size;
-    if (!error && !(bytes = malloc(length ? length : 1))) error = -LINUX_ENOMEM;
-    for (size_t done = 0; !error && done < length;) {
-        int64_t result = resource->ops->pread(resource->metadata, bytes + done, length - done, (int64_t)done);
-        if (result < 0) error = (int)result;
-        else if (!result) length = done; // shorter than it was
-        else done += (size_t)result;
-    }
+    error = kernel_file_load(program, data, size);
     if (error || !file) guest_file_release(program);
-    if (error) {
-        free(bytes);
-        return error;
-    }
-    if (file) *file = program;
-    *data = bytes;
-    *size = length;
-    return 0;
+    else *file = program;
+    return error;
 }

@@ -23,6 +23,11 @@ typedef struct {
 // From host strings: the first program of a process.
 int kernel_exec_open(KernelFiles *files, const char *path, size_t argc, char *const argv[], size_t envc,
                      char *const envp[], KernelExec *out);
+// From an open file, as execveat(fd, "", AT_EMPTY_PATH) runs one: a program a host was handed
+// open. Takes the reference to `file` in every case; `path` is what AT_EXECFN and /proc/self/exe
+// show.
+int kernel_exec_file(KernelFiles *files, GuestFileDescription *file, const char *path, size_t argc,
+                     char *const argv[], size_t envc, char *const envp[], KernelExec *out);
 // From guest memory: execve(path, argv, envp). Returns 0 or a negative Linux errno.
 int kernel_exec_copy(KernelFiles *files, const GuestMemory *memory, uint64_t path, uint64_t argv, uint64_t envp,
                      KernelExec *out);

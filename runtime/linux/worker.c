@@ -521,9 +521,7 @@ static LinuxPreparedProgram current_program;
 
 // What /proc shows of the program now running.
 static void set_process_info(void) {
-    KernelExec *exec = &current_program.exec;
-    kernel_vfs_set_process_info(&worker.vfs, exec->program, exec->argc, exec->argv);
-    kernel_vfs_set_executable(&worker.vfs, exec->file);
+    kernel_program_show(&worker.vfs, &current_program.program);
 }
 
 // execve (GUEST_EXECVE: path, argv, envp). Everything that can fail is checked before the old
@@ -535,8 +533,8 @@ static int64_t exec_program(KernelTask *task, const uint64_t args[6]) {
     // a host call yet (90-known-defects.md). A vfork child is alone in the process it becomes.
     if (worker.live_threads > 1 && !kernel_vfork_active(&worker.process)) return -LINUX_ENOSYS;
     LinuxPreparedProgram prepared = {0};
-    int error = kernel_exec_copy(&worker.kernel_files, memory(), args[0], args[1], args[2], &prepared.exec);
-    if (!error) error = linux_program_prepare(&worker.kernel_files, &prepared);
+    int error = kernel_exec_copy(&worker.kernel_files, memory(), args[0], args[1], args[2], &prepared.program.exec);
+    if (!error) error = kernel_program_prepare(&worker.kernel_files, GUEST_X86_64, &prepared.program);
     if (!error && kernel_vfork_active(&worker.process)) {
         // The vfork child becomes a process of its own, which runs the new program.
         pid_t pid = fork_host();
@@ -781,8 +779,8 @@ int main(int argc, char **argv) {
     size_t envc = 0;
     while (environ[envc]) ++envc;
     int error = kernel_exec_open(&worker.kernel_files, argv[1], (size_t)argc - 1, argv + 1, envc, environ,
-                                 &current_program.exec);
-    if (!error) error = linux_program_prepare(&worker.kernel_files, &current_program);
+                                 &current_program.program.exec);
+    if (!error) error = kernel_program_prepare(&worker.kernel_files, GUEST_X86_64, &current_program.program);
     if (error) {
         fprintf(stderr, "elfrun-linux: cannot run %s: %s\n", argv[1], strerror(-error));
         _exit(EXIT_WORKER_FAILURE);

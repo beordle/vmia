@@ -94,12 +94,14 @@ static int prepend(KernelExec *exec, size_t count, char *const front[], size_t d
     return 0;
 }
 
-// Reads the file at exec->path, then each "#!" interpreter in turn, until an ELF file.
+// Reads the file at exec->path, or exec->file when it is already open, then each "#!"
+// interpreter in turn, until an ELF file.
 static int load(KernelFiles *files, KernelExec *exec) {
     char current[KERNEL_PATH_MAX];
     strcpy(current, exec->path);
     for (int depth = 0;; ++depth) {
-        int error = kernel_files_load(files, current, &exec->data, &exec->size, &exec->file);
+        int error = exec->file ? kernel_file_load(exec->file, &exec->data, &exec->size)
+                               : kernel_files_load(files, current, &exec->data, &exec->size, &exec->file);
         if (error) return error;
         if (kernel_path_normalize(files->cwd.path, current, exec->program, sizeof(exec->program), NULL))
             return -LINUX_ENAMETOOLONG;
@@ -124,8 +126,16 @@ static int load(KernelFiles *files, KernelExec *exec) {
 
 int kernel_exec_open(KernelFiles *files, const char *path, size_t argc, char *const argv[], size_t envc,
                      char *const envp[], KernelExec *out) {
-    *out = (KernelExec){0};
-    if (strlen(path) >= sizeof(out->path)) return -LINUX_ENAMETOOLONG;
+    return kernel_exec_file(files, NULL, path, argc, argv, envc, envp, out);
+}
+
+int kernel_exec_file(KernelFiles *files, GuestFileDescription *file, const char *path, size_t argc,
+                     char *const argv[], size_t envc, char *const envp[], KernelExec *out) {
+    *out = (KernelExec){.file = file};
+    if (strlen(path) >= sizeof(out->path)) {
+        kernel_exec_release(out);
+        return -LINUX_ENAMETOOLONG;
+    }
     strcpy(out->path, path);
     out->argc = argc;
     out->envc = envc;

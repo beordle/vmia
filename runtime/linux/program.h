@@ -4,26 +4,17 @@
 // Loading a program into guest memory, for a process's first program and for execve: the ELF
 // image, its interpreter (PT_INTERP), the vDSO, the main thread's stack with argv, envp and auxv.
 //
-// Two steps, so that execve can fail without changing the process: prepare reads and checks
-// everything, install replaces the guest's memory with it.
+// Two steps, so that execve can fail without changing the process: core prepares the program
+// (core/program.h), install replaces the guest's memory with it.
 
 #include "engine.h"
 #include "memory.h"
-#include "../core/sys_exec.h"
+#include "../core/program.h"
 
 typedef struct {
-    KernelExec exec;         // the program file, argv and envp (core/sys_exec.h)
-    ElfImage image;          // planned from exec.data
-    unsigned char *interpreter_data;
-    size_t interpreter_size;
-    ElfImage interpreter;    // planned when image.interpreter is set
+    KernelProgram program;    // prepared by kernel_program_prepare (core/program.h)
     GuestCodeImage images[2]; // after install: what LinuxProgram.images points to
 } LinuxPreparedProgram;
-
-// Plans the program in `prepared->exec` (filled by the caller) and reads its interpreter through
-// `files`. Changes nothing else. Returns 0 or a negative Linux errno; on error the caller still
-// releases `prepared`.
-int linux_program_prepare(KernelFiles *files, LinuxPreparedProgram *prepared);
 
 // Maps the prepared program into `space`, which holds no guest mappings, and builds the initial
 // stack. Returns 0 with `out` ready for LinuxEngine.enter, or a negative Linux errno, after which

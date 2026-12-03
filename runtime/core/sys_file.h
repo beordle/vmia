@@ -30,5 +30,7 @@ int kernel_files_chdir(KernelFiles *files, const char *path);
 // it was read from, with a reference (for /proc/self/exe). Returns 0 or a negative errno.
 int kernel_files_load(KernelFiles *files, const char *path, unsigned char **data, size_t *size,
                       GuestFileDescription **file);
+// The same of an open file: a program a host was handed open rather than by path.
+int kernel_file_load(GuestFileDescription *file, unsigned char **data, size_t *size);
 
 #endif
