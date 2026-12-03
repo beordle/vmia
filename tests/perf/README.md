@@ -1,7 +1,7 @@
 # Performance benchmark suite
 
 Status: **implemented** (phase 2). The first full run and its report are in `results/`, the
-gate's baseline in `baseline/`. Where phase 2 had to depart from the phase 1 design, the text below
+gate's baseline in `baseline/`; check P is opt-in ("Regression gate" says why). Where phase 2 had to depart from the phase 1 design, the text below
 says what was done and why.
 
 The claim we want to be able to back with numbers: running a Linux ELF under vmia costs little
@@ -153,10 +153,13 @@ shell, so that QEMU (which cannot follow `execve`) can run them too.
 repetitions of each would take most of a day, so each has a repetition cap and a timeout
 (`workloads.py`): the compile cases 3 repetitions and 300 s, `app.git`, `app.sqlite` and
 `app.node` 5. A configuration that exceeds the timeout is `FAIL` with that reason and is not
-repeated. The compile cases are the reason: they take 7 s natively, but under the worker a single
-`cc1` run on one Lua file takes about a minute (shadow) to four (AOT), because the engine's
-invalidation of a guest range walks every translated block on each `munmap` and `mprotect` (the
-first full report has the profile).
+repeated. The compile cases were the reason: they take 7 s natively, and before the AOT of every
+mapped image was merged a single `cc1` run on one Lua file took about a minute under the worker
+(shadow) to four (AOT). In the first committed run `app.compile` takes 36–39 s under the worker
+(4.6–5.0× native), well inside the cap. `app.compile-j4` does not finish under either engine: GNU
+make's jobserver loop spins (the guest's `pselect6` on the jobserver descriptor returns 1 over and
+over, no `cc1` running), so the case times out; that is a correctness bug to fix in the worker, not
+a cost, and the report lists it under "Not run".
 
 Pinned versions (Alpine 3.21 main/community, x86-64, as indexed today): gcc 14.2.0-r4, musl-dev
 1.2.5-r12, make 4.4.1-r2, python3 3.12.16-r0, git 2.47.3-r0, nodejs 22.23.5-r0; Lua 5.4.7 and the
@@ -301,7 +304,7 @@ A new letter in `runtime/tools/check_build.sh`, skipped where L is skipped (not 
 host). It builds the Linux worker and runs `bench.py gate`: a fixed subset that takes under a
 minute, native and vmia only, `--repeat 5`:
 
-`start.static` (aot warm, shadow), `sys.getpid`, `sys.pipe-rw`, `proc.fork-exit-wait`,
+`start.static` (aot warm and cold, shadow), `sys.getpid`, `sys.pipe-rw`, `proc.fork-exit-wait`,
 `mem.page-fault`, `cpu.fib`, `cpu.dispatch`, `mem.forks-static` (PSS per process).
 
 It compares each **ratio to native** (not absolute time, so the baseline holds across machines of
@@ -318,6 +321,23 @@ rewrites the baseline from a fresh gate run on demand; the commit that changes t
 why.
 
 The gate does not run on `windows-wine`.
+
+**P is not in the default set** (`check_build.sh --only P` runs it; when asked for, it runs in a
+stage of its own after L, S and N, so that nothing else of the check competes with it). Two
+reasons, both measured on this 4-core VM on the commit of the first full run:
+
+- *Time.* A gate run takes 34–36 s on a quiet machine (load average about 1) and 49–60 s at load
+  5–8, the worker build included. A check that runs on every merge has to stay at a few seconds;
+  half a minute is the full suite's job.
+- *False failures under load.* Five consecutive runs at load about 1: no failure, no warning. Five
+  consecutive runs with six extra CPU-bound processes (load 4.5–8): one failure
+  (`proc.fork-exit-wait` at 2.0× and 2.9× the baseline ratio, after its retry), twelve warnings
+  (`sys.getpid`, `mem.page-fault`, `cpu.fib`, `proc.fork-exit-wait`) and spurious improvements. The
+  machines that run `check_build.sh` on every merge sit at load 8–9, so P would fail merges that
+  changed nothing.
+
+It becomes a default letter when both change: a subset that runs in seconds, and five
+consecutive runs under the merge machines' load with no false failure.
 
 ### Full run and report
 
@@ -368,6 +388,9 @@ ZIG=... python3 tests/perf/bench.py gate --out OUT
 
 On a shared machine, `--lock FILE` holds an flock on FILE around each single run (at most one
 case's timeout), never the whole matrix: jobs that take the same lock keep the machine quiet while
-a run is measured and wait at most one run.
+a run is measured and wait at most one run. The other side of the bargain: each of the full run's
+thousand-odd runs then queues behind whatever holds the lock. Where other jobs hold it for a whole
+`check_build.sh` (minutes each, five queued here at once), a full run under `--lock` does not finish
+in a day, so the committed full runs are taken without it and their noise is reported instead.
 
 `bench.py list` prints the cases with their roots, timing and the comparators they are n/a for.

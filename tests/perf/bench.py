@@ -389,7 +389,9 @@ def make_runners(args, built, roots, state):
     main = [runners.Native(roots),
             runners.Vmia(worker, roots, 'aot', 'host', 'warm', cache),
             runners.Vmia(worker, roots, 'shadow', 'host', 'warm', cache)]
-    extra = []
+    # The AOT engine's cold cache (startup cases only, configs_for) is in every matrix, the gate's
+    # included: translating every image a program maps is a cost of its own.
+    extra = [runners.Vmia(worker, roots, 'aot', 'host', 'cold', cache)]
     if args.matrix == 'gate':
         return main, extra
     main += [runners.Runsc(args.runsc, 'systrap', roots, state / 'runsc'),
@@ -398,7 +400,6 @@ def make_runners(args, built, roots, state):
     if args.firecracker or args.kernel:
         main.append(runners.Firecracker(args.firecracker, args.kernel, roots, state / 'firecracker'))
     if args.matrix == 'full':
-        extra.append(runners.Vmia(worker, roots, 'aot', 'host', 'cold', cache))
         for cpu in ('x86-64-v2', 'x86-64-v3'):
             for engine in ('aot', 'shadow'):
                 extra.append(runners.Vmia(worker, roots, engine, cpu, 'warm', cache))
@@ -738,7 +739,7 @@ def report(document):
             labels.append(record['label'])
     main = [label for label in labels if label != 'native' and not label.startswith('vmia-wine')
             and '-x86-64-' not in label and not label.endswith('-cold')]
-    sweep = [label for label in labels if '-x86-64-' in label or label.endswith('-cold')]
+    sweep = [label for label in labels if '-x86-64-' in label]
     wine = [label for label in labels if label.startswith('vmia-wine')]
     host, build_info, options = document['host'], document['build'], document['options']
     lines = [f'# vmia performance: {build_info["commit"][:12]}', '']
@@ -778,15 +779,18 @@ def report(document):
         cases = [case for case in workloads.CASES if case.group == group and case.name in by_case]
         if not cases:
             continue
-        lines += [f'## {group}', '', '| case | native | ' + ' | '.join(main) + ' |',
-                  '| --- | --- | ' + ' | '.join('---' for _ in main) + ' |']
+        # Startup shows the AOT engine's cold cache beside its warm one (README, "Startup").
+        columns = main + [label for label in labels if label.endswith('-cold') and '-x86-64-' not in label] if (
+            group == 'start') else main
+        lines += [f'## {group}', '', '| case | native | ' + ' | '.join(columns) + ' |',
+                  '| --- | --- | ' + ' | '.join('---' for _ in columns) + ' |']
         for case in cases:
             row = by_case[case.name]
             native = row.get('native')
             native_text = fmt_value(native.get('median'), case.unit) if native and native['result'] == 'PASS' else (
                 cell(native) if native else '')
             cells = []
-            for label in main:
+            for label in columns:
                 record = row.get(label)
                 cells.append(cell(record))
                 if record and record['result'] != 'PASS':
@@ -799,6 +803,10 @@ def report(document):
                 note = document['configurations'].get(label, {}).get('startup_note')
                 if note:
                     lines.append(f'- `{label}`: {note}.')
+            if columns != main:
+                lines.append('- `vmia-aot-cold` starts every repetition on an empty `ELFRUN_CACHE_DIR` (the '
+                             'translation a first run pays, of every image it maps); `vmia-aot-warm` on a cache '
+                             'primed by the warmup run.')
             lines.append('- Startup is the time from spawn to the first byte of output; the time to exit is in '
                          '`results.json` (`extra.exit_ms`).')
             lines.append('')
@@ -822,9 +830,8 @@ def report(document):
                 f'{s.get(k, 0):,}' for k in keys) + ' |')
         lines.append('')
     if sweep:
-        lines += ['## CPU baselines and the AOT cold cache', '',
-                  'Same ratios, for the configurations only startup and CPU-bound cases are crossed with. '
-                  '`aot-cold` empties the AOT cache before every repetition.', '',
+        lines += ['## CPU baselines', '',
+                  'Same ratios, for the configurations only startup and CPU-bound cases are crossed with.', '',
                   '| case | ' + ' | '.join(sweep) + ' |', '| --- | ' + ' | '.join('---' for _ in sweep) + ' |']
         for case in workloads.CASES:
             row = by_case.get(case.name, {})
