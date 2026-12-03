@@ -20,7 +20,7 @@ python3 tests/elf-runtime/suite.py --suite gvisor --subset smoke \
 sh tests/external/nightly.sh work/nightly
 ```
 
-`check_build.sh` 的 M 项运行两个套件的冒烟子集。旧的 `gvisor.common` 用例和它的手写清单已经并入 gVisor 冒烟子集。
+`check_build.sh` 的 U 项运行两个套件的冒烟子集。旧的 `gvisor.common` 用例和它的手写清单已经并入 gVisor 冒烟子集。
 
 ## 官方安装脚本端到端回归
 

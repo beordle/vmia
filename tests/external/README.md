@@ -699,5 +699,9 @@ What the implementation settled:
   the worker builds under `OUT/U/backends` are taken in turns (a file lock). The full matrix stays
   opt-in: `nightly.sh`.
 - **Expectations.** In a run narrowed by `--subset` or `--case`, entries that match none of the
-  selected cases are not reported stale; the full run checks them. `--update-expectations` writes
-  `<binary>:*` when every case of a gVisor binary fails.
+  selected cases are not reported stale; the full run checks them, and `--update-expectations` on
+  a full run removes them. `--update-expectations` writes `<binary>:*` when every case of a gVisor
+  binary fails.
+- **Summary.** Besides the clusters (family, errnos, signature), `summary.json` has `by_family` and
+  `by_errno`: the failing cases, and the case and cell pairs, per syscall family and per errno
+  named, largest first; `summary.md` prints both tables after the clusters.

@@ -1,4 +1,4 @@
-# The gVisor cases check_build's letter M runs (tests/external/README.md, section 6): the files the
+# The gVisor cases check_build's letter U runs (tests/external/README.md, section 6): the files the
 # former gvisor.common case compiled by hand, now through the real test/util, and a few more.
 bad_test:*
 brk_test:*

@@ -1,4 +1,4 @@
-# The LTP cases check_build's letter M runs (tests/external/README.md, section 6): the first
+# The LTP cases check_build's letter U runs (tests/external/README.md, section 6): the first
 # case of each of about a hundred common syscall families.
 abort01
 accept01
