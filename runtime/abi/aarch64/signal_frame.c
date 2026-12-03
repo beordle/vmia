@@ -7,11 +7,12 @@
 #include "../../core/errno_map.h"
 
 #include <stddef.h>
+#include <stdlib.h>
 #include <string.h>
 
 enum {
     SVC_BYTES = 4,
-    MINSIGSTKSZ = 5120,
+    LINUX_MINSIGSTKSZ = 5120,
     NZCV = 0xf0000000u,
     FPSIMD_MAGIC = 0x46508001u,
     RESERVED_BYTES = 4096,
@@ -67,6 +68,16 @@ static void syscall_restart(GuestContext *regs, uint64_t number) {
     regs->pc -= SVC_BYTES;
     regs->x[0] = regs->orig_x0;
 }
+
+static GuestContext *context_save(const GuestContext *regs) {
+    GuestContext *saved = malloc(sizeof(*saved) + GUEST_AARCH64_VECTOR_BYTES);
+    if (!saved) return NULL;
+    saved->v = regs->v ? (unsigned char (*)[16])(saved + 1) : NULL;
+    guest_context_copy(saved, regs);
+    return saved;
+}
+
+static void context_load(GuestContext *regs, const GuestContext *saved) { guest_context_copy(regs, saved); }
 
 static GuestRestart restart_kind(uint64_t number) {
     switch (number) {
@@ -138,13 +149,15 @@ static int frame_pop(const GuestMemory *memory, GuestContext *regs, uint64_t *ma
 
 const GuestAbi guest_abi_aarch64 = {
     .machine = GUEST_AARCH64,
-    .min_signal_stack = MINSIGSTKSZ,
+    .min_signal_stack = LINUX_MINSIGSTKSZ,
     .stack_pointer = stack_pointer,
     .set_stack_pointer = set_stack_pointer,
     .syscall_value = syscall_value,
     .syscall_return = syscall_return,
     .syscall_restart = syscall_restart,
     .restart_kind = restart_kind,
+    .context_save = context_save,
+    .context_load = context_load,
     .signal_frame_push = frame_push,
     .signal_frame_pop = frame_pop,
 };

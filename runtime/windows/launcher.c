@@ -243,7 +243,19 @@ static int run_sandbox(const WorkerInput *input, int argc, wchar_t **argv) {
     return result;
 }
 
+// A fork child (windows/fork.h), which its parent worker started, in the parent's sandbox.
+static int fork_worker(int argc, wchar_t **argv) {
+#ifndef ELF_RUNTIME_ENGINE_TEST
+    if (!in_appcontainer()) return report("worker requires an AppContainer token", ERROR_ACCESS_DENIED);
+#endif
+    HANDLE section;
+    if (argc != 3 || !read_handle(argv[2], &section) || section == INVALID_HANDLE_VALUE)
+        return report("invalid fork arguments", ERROR_INVALID_PARAMETER);
+    return windows_run_fork(section);
+}
+
 int wmain(int argc, wchar_t **argv) {
+    if (argc >= 2 && !wcscmp(argv[1], L"--fork")) return fork_worker(argc, argv);
     if (argc >= 2 && (!wcscmp(argv[1], L"--worker") || !wcscmp(argv[1], L"--probe")))
         return sandbox_worker(argc, argv);
     if (argc == 3 && !wcscmp(argv[1], L"check-isolation")) {

@@ -13,6 +13,24 @@ struct WindowsAllocation {
     WindowsAllocation *next;
 };
 
+// Where the guest's memory goes: from 16 TiB up, which Windows leaves to programs that ask for it.
+// The cursor only moves forward, past what is taken.
+enum { GUEST_ARENA = 0x100000000000ull, GUEST_ARENA_END = 0x700000000000ull };
+static volatile LONG64 arena_cursor = GUEST_ARENA;
+
+void *windows_guest_alloc(size_t size, unsigned long type, unsigned long protection) {
+    SYSTEM_INFO system;
+    GetSystemInfo(&system);
+    uint64_t granularity = system.dwAllocationGranularity;
+    uint64_t span = (size + granularity - 1) & ~(granularity - 1);
+    for (;;) {
+        uint64_t address = (uint64_t)InterlockedExchangeAdd64(&arena_cursor, (LONG64)span);
+        if (address + span > GUEST_ARENA_END) return VirtualAlloc(NULL, size, type, protection);
+        void *base = VirtualAlloc((void *)(uintptr_t)address, size, type, protection);
+        if (base) return base;
+    }
+}
+
 static unsigned guest_permissions(uint64_t protection) {
     return (protection & 1 ? GUEST_READ : 0) | (protection & 2 ? GUEST_READ | GUEST_WRITE : 0) |
            (protection & 4 ? GUEST_EXEC : 0);
@@ -108,7 +126,7 @@ int64_t windows_mmap(GuestMemory *memory, WindowsAllocation **allocations, const
             base = VirtualAlloc((void *)address, size, allocation_type, host_protection(args[2]));
         }
     }
-    if (!base) base = VirtualAlloc(NULL, size, allocation_type, host_protection(args[2]));
+    if (!base) base = windows_guest_alloc(size, allocation_type, host_protection(args[2]));
     if (!base) { free(allocation); return -12; }
     *allocation = (WindowsAllocation){(uintptr_t)base, size, *allocations};
     *allocations = allocation;
@@ -389,4 +407,25 @@ void windows_release_allocations(WindowsAllocation *allocations) {
         free(allocations);
         allocations = next;
     }
+}
+
+size_t windows_allocations_list(const WindowsAllocation *allocations, uint64_t (*out)[2], size_t capacity) {
+    size_t count = 0;
+    for (; allocations; allocations = allocations->next, ++count)
+        if (count < capacity) {
+            out[count][0] = allocations->base;
+            out[count][1] = allocations->size;
+        }
+    return count;
+}
+
+WindowsAllocation *windows_allocations_adopt(const uint64_t (*list)[2], size_t count) {
+    WindowsAllocation *allocations = NULL;
+    while (count--) {
+        WindowsAllocation *allocation = malloc(sizeof(*allocation));
+        if (!allocation) break;
+        *allocation = (WindowsAllocation){(uintptr_t)list[count][0], (size_t)list[count][1], allocations};
+        allocations = allocation;
+    }
+    return allocations;
 }

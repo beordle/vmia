@@ -44,6 +44,10 @@ typedef struct GuestAbi {
     // Makes `regs` execute system call `number` again: back to the instruction, the number restored.
     void (*syscall_restart)(GuestContext *regs, uint64_t number);
     GuestRestart (*restart_kind)(uint64_t number);
+    // A copy of `regs` that keeps their vector state too, in one allocation the caller frees; or
+    // NULL. And back, into registers that have their own vector storage.
+    GuestContext *(*context_save)(const GuestContext *regs);
+    void (*context_load)(GuestContext *regs, const GuestContext *saved);
     // Writes the frame on the guest's stack and points `regs` at the handler. 0 or -EFAULT.
     int (*signal_frame_push)(const GuestMemory *memory, GuestContext *regs, const KernelSignalDelivery *delivery);
     // rt_sigreturn: `regs` as the frame at its stack pointer saved them, with the mask and the

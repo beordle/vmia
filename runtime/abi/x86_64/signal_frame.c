@@ -6,11 +6,12 @@
 #include "../../core/errno_map.h"
 
 #include <stddef.h>
+#include <stdlib.h>
 #include <string.h>
 
 enum {
     SYSCALL_BYTES = 2, // the syscall instruction, 0f 05
-    MINSIGSTKSZ = 2048,
+    LINUX_MINSIGSTKSZ = 2048,
     MXCSR = 24, MXCSR_DEFAULT = 0x1f80,
     RED_ZONE = 128,
     UC_FP_XSTATE = 1, UC_SIGCONTEXT_SS = 2, UC_STRICT_RESTORE_SS = 4,
@@ -68,6 +69,16 @@ static void syscall_restart(GuestContext *regs, uint64_t number) {
     regs->rip -= SYSCALL_BYTES;
     regs->rax = number;
 }
+
+static GuestContext *context_save(const GuestContext *regs) {
+    GuestContext *saved = malloc(sizeof(*saved) + 63 + regs->xsave_size);
+    if (!saved) return NULL;
+    saved->xsave = regs->xsave ? (unsigned char *)(((uintptr_t)(saved + 1) + 63) & ~(uintptr_t)63) : NULL;
+    guest_context_copy(saved, regs);
+    return saved;
+}
+
+static void context_load(GuestContext *regs, const GuestContext *saved) { guest_context_copy(regs, saved); }
 
 static GuestRestart restart_kind(uint64_t number) {
     switch (number) {
@@ -179,13 +190,15 @@ static int frame_pop(const GuestMemory *memory, GuestContext *regs, uint64_t *ma
 
 const GuestAbi guest_abi_x86_64 = {
     .machine = GUEST_X86_64,
-    .min_signal_stack = MINSIGSTKSZ,
+    .min_signal_stack = LINUX_MINSIGSTKSZ,
     .stack_pointer = stack_pointer,
     .set_stack_pointer = set_stack_pointer,
     .syscall_value = syscall_value,
     .syscall_return = syscall_return,
     .syscall_restart = syscall_restart,
     .restart_kind = restart_kind,
+    .context_save = context_save,
+    .context_load = context_load,
     .signal_frame_push = frame_push,
     .signal_frame_pop = frame_pop,
 };

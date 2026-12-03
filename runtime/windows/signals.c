@@ -135,6 +135,10 @@ static int64_t send_signal(KernelTask *sender, HostSignalTarget kind, int32_t ta
     return post_to_mailbox(target < 0 ? -target : target, info);
 }
 
+void windows_signal_post(const LinuxSignalfdSiginfo *info) {
+    post((Posting){.process = signals.process, .info = info});
+}
+
 static const HostThread host_thread = {.wait_signal = wait_signal, .signal_posted = signal_posted};
 static const HostProc host_proc = {.default_action = default_action, .send_signal = send_signal};
 static const Host host = {.thread = &host_thread, .proc = &host_proc};

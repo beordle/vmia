@@ -8,4 +8,8 @@ int windows_run_elf(HANDLE input, HANDLE interpreter, const wchar_t *interpreter
                     HANDLE replacement, const wchar_t *replacement_path,
                     HANDLE rootfs, size_t argc, wchar_t **arguments);
 
+// A fork child (windows/fork.h): rebuilds the process the snapshot in `section` describes, and
+// goes on as its child. Returns only on failure.
+int windows_run_fork(HANDLE section);
+
 #endif

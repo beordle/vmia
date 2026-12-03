@@ -18,6 +18,7 @@ core/epoll.c
 core/mm.c
 core/signal.c
 core/signalfd.c
+core/vfork.c
 core/namecodec.c
 core/sha256.c
 core/vfs.c
@@ -116,6 +117,8 @@ macos/display_cocoa.m
 windows/win_hal.c
 windows/signals.c
 windows/threads.c
+windows/children.c
+windows/fork.c
 windows/host_dir.c
 windows/memory.c
 windows/rootfs.c

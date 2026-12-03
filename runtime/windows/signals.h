@@ -6,8 +6,8 @@
 // Windows has no signals of its own, so every signal a guest gets was sent by a guest: by itself
 // (kernel_signal_post, directly), or by another guest process through this process's mailbox, a
 // named shared KernelSignalQueue that a thread of the worker drains into the kernel. They are
-// delivered when a system call ends (kernel_syscall_exit); a thread running guest code or
-// blocked in a host call notices them at its next one. A default action that ends the process
+// delivered when a system call ends (kernel_syscall_exit): a thread blocked in one is woken
+// (windows_thread_interrupt), and one running guest code takes them at its next call. A default action that ends the process
 // ends it with an exit status that says which signal it was (windows_signal_exit_code).
 
 #include "../core/task.h"
@@ -18,6 +18,9 @@
 // releases and retakes what the worker holds during a system call, around a wait for signals.
 // 0, or -1 when the mailbox cannot be made.
 int windows_signals_init(KernelProcess *process, const KernelBlockHooks *block);
+
+// Posts a process-directed signal, such as the SIGCHLD of a child that ended, from any host thread.
+void windows_signal_post(const LinuxSignalfdSiginfo *info);
 
 // The exit status of a process a signal ended, which no exit status a guest chooses (0..255) is,
 // and back: the signal, or 0 for an ordinary exit.

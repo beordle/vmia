@@ -39,6 +39,8 @@ typedef struct KernelProcess {
     // Its signalfds (core/signalfd.h), which take its signals; a spin lock guards the list.
     struct KernelSignalfd *signalfds;
     _Atomic uint32_t signalfds_lock;
+    // The parents of the vfork child that runs in this process now, innermost first (core/vfork.h).
+    struct KernelVfork *vfork;
 } KernelProcess;
 
 typedef struct KernelTask {
