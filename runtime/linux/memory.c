@@ -3,7 +3,9 @@
 #include "../core/mm.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <sys/mman.h>
+#include <unistd.h>
 
 #ifndef MAP_FIXED_NOREPLACE
 #define MAP_FIXED_NOREPLACE 0x100000
@@ -13,6 +15,7 @@
 #endif
 
 static const uint64_t low_2g = UINT64_C(0x80000000);
+enum { PAGE_BYTES = 4096 }; // the host's, which /proc/self/pagemap counts in
 
 void linux_memory_init(LinuxAddressSpace *space, size_t page_size, uint64_t low, uint64_t high,
                        KernelRwLock *lock) {
@@ -81,6 +84,29 @@ static const MmHost linux_host = {
 static MmSpace view(LinuxAddressSpace *space) {
     return (MmSpace){.memory = &space->memory, .low = space->low, .high = space->high,
                      .map_32bit_limit = low_2g, .host = &linux_host};
+}
+
+MmSpace linux_memory_view(LinuxAddressSpace *space) { return view(space); }
+
+int linux_memory_untouched(uint64_t start, uint64_t size, unsigned char *map) {
+    enum { PRESENT = 1, SWAPPED = 2, BATCH = 512 };
+    int fd = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -errno;
+    uint64_t pages = size / PAGE_BYTES, entries[BATCH];
+    int error = 0;
+    for (uint64_t done = 0; done < pages && !error;) {
+        uint64_t count = pages - done < BATCH ? pages - done : BATCH;
+        off_t at = (off_t)((start / PAGE_BYTES + done) * sizeof(uint64_t));
+        ssize_t got = pread(fd, entries, (size_t)count * sizeof(uint64_t), at);
+        if (got != (ssize_t)(count * sizeof(uint64_t))) {
+            error = got < 0 ? -errno : -LINUX_EIO;
+            break;
+        }
+        for (uint64_t i = 0; i < count; ++i) map[done + i] = !((entries[i] >> 62) & (PRESENT | SWAPPED));
+        done += count;
+    }
+    close(fd);
+    return error;
 }
 
 // The interface: each change to the address space happens whole under the write lock, so that a

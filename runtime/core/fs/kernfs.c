@@ -5,6 +5,7 @@
 #include "../abi_wire.h"
 #include "../errno_map.h"
 #include "../fd_events.h"
+#include "../snapshot.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -126,8 +127,50 @@ static void blob_close(void *object) {
     free(blob);
 }
 
+// Snapshot: a generated file is the text it was generated with when it was opened, which a
+// restore gives back as it was, read as far as it was (procfs, sysfs, the /etc identity files).
+static int blob_snapshot(void *object, SnapshotWriter *out) {
+    Blob *blob = object;
+    snapshot_put_u32(out, KERNEL_SNAPSHOT_FILE_GENERATED);
+    snapshot_put_u64(out, blob->ino);
+    snapshot_put_u64(out, (uint64_t)blob->fs_magic);
+    snapshot_put_u32(out, blob->open_flags);
+    snapshot_put_u64(out, (uint64_t)blob->offset);
+    snapshot_put_u64(out, blob->size);
+    snapshot_put_bytes(out, blob->data, blob->size);
+    return 0;
+}
+
+static const KernelFileOps blob_ops;
+
+static int blob_restore(KernelSnapshotRestore *restore, SnapshotReader *in, GuestFdResource *out) {
+    (void)restore;
+    uint64_t ino = snapshot_get_u64(in);
+    int64_t fs_magic = (int64_t)snapshot_get_u64(in);
+    unsigned open_flags = snapshot_get_u32(in);
+    int64_t offset = (int64_t)snapshot_get_u64(in);
+    uint64_t size = snapshot_get_u64(in);
+    const void *bytes = size <= in->size - in->position ? snapshot_get_view(in, (size_t)size) : NULL;
+    if (in->error || !bytes || offset < 0) return -LINUX_EINVAL;
+    Blob *blob = calloc(1, sizeof(*blob));
+    char *data = malloc(size ? (size_t)size : 1);
+    if (!blob || !data) {
+        free(blob);
+        free(data);
+        return -LINUX_ENOMEM;
+    }
+    memcpy(data, bytes, (size_t)size);
+    *blob = (Blob){.data = data, .size = (size_t)size, .offset = offset, .ino = ino, .fs_magic = fs_magic,
+                   .open_flags = open_flags};
+    *out = (GuestFdResource){.metadata = blob, .kind = GUEST_FILE_KERNEL, .ops = &blob_ops};
+    return 0;
+}
+
+const KernelSnapshotFileKind kernel_generated_snapshot_kind = {KERNEL_SNAPSHOT_FILE_GENERATED, blob_restore, NULL};
+
 static const KernelFileOps blob_ops = {
     .scope = KSCOPE_PROCESS,
+    .snapshot = blob_snapshot,
     .read = blob_read,
     .write = blob_write,
     .pread = blob_pread,

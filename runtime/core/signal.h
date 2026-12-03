@@ -96,5 +96,10 @@ int kernel_signal_queue_post(KernelSignalQueue *queue, const LinuxSignalfdSiginf
 int kernel_signal_queue_take(KernelSignalQueue *queue, uint64_t wanted, LinuxSignalfdSiginfo *out);
 // Drops every pending signal. Only while nothing posts or takes (fork, setup).
 void kernel_signal_queue_clear(KernelSignalQueue *queue);
+// Calls `each` for every pending signal, with when it was posted (smaller is older) and its info,
+// in no particular order. Only while nothing posts or takes (a snapshot).
+void kernel_signal_queue_each(const KernelSignalQueue *queue,
+                              void (*each)(void *context, uint64_t order, const LinuxSignalfdSiginfo *info),
+                              void *context);
 
 #endif

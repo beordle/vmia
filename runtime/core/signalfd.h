@@ -16,6 +16,10 @@ int64_t kernel_signalfd(GuestFdTable *files, KernelProcess *process, int old_fd,
 void kernel_signalfd_wake(KernelProcess *process);
 
 int kernel_signalfd_is_resource(GuestFdResource resource);
+
+// How a restore makes a signalfd again (core/snapshot.h), for KernelSnapshotRestore.process.
+struct KernelSnapshotFileKind;
+extern const struct KernelSnapshotFileKind kernel_signalfd_snapshot_kind;
 #ifndef _WIN32
 // A pipe end that is readable while the signalfd is, for hosts that poll host descriptors.
 int kernel_signalfd_notify_fd(GuestFdResource resource);

@@ -99,9 +99,4 @@ void kernel_block_end_current(void);
 // worker that adopted KernelLocks hands every core/ object that may sleep.
 extern const KernelBlockHooks kernel_block_hooks;
 
-// Coarse mode only: sleeps on `cond` for at most timeout_ns with `big` released, as
-// kernel_cond_wait_ns does, and holds it again on return. Whoever signals `cond` holds `big`, so
-// no wake-up is lost. Returns 0 or a negative Linux errno (-LINUX_ETIMEDOUT).
-int kernel_lock_wait_ns(struct KernelTask *task, KernelCond *cond, int64_t timeout_ns);
-
 #endif

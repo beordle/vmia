@@ -7,7 +7,10 @@
 # The worker is the engine-test build (windows/build_x86_64_shadow.sh --engine-test), which runs
 # the guest without an AppContainer, since wine has none. The run fails when a check fails that
 # is not in tests/windows/smoke_expected_failures.txt, or when the guest does not finish, and it
-# names the listed checks that pass now so that they can be taken off the list.
+# names the listed checks that pass now so that they can be taken off the list. It then runs the
+# smoke test's instruction set checks (smoke isa) on an x86-64-v2 guest CPU, as tests/linux/run.sh
+# does with the Linux worker, and its overlay checks with the root an overlay over a rootfs pack
+# (--rootfs-writable), when python3 is there to pack it.
 #
 # Environment:
 #   ZIG         zig executable (default: zig on PATH)
@@ -94,6 +97,46 @@ done
 for name in $(comm -23 "$out/expected" "$out/failed" | comm -23 - "$out/passed"); do
     printf 'wine smoke: %s is a known failure but did not run\n' "$name"
 done
+# The instruction set (arch/x86_64/insn_isa.h): what x86-64-v2 lacks raises SIGILL at the
+# instruction, with the registers before it, whose handler leaves by siglongjmp or returns past it
+# with the red zone below RSP kept.
+isa_command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='$prefix' WINEDEBUG=-all"
+isa_command="$isa_command '$wine' '$worker' run --cpu=x86-64-v2 '$guest' isa"
+status=0
+(cd "$out" && timeout "${TIMEOUT:-300}" sh -c "$isa_command") >"$out/isa.raw" 2>&1 </dev/null || status=$?
+tr -d '\r' <"$out/isa.raw" >"$out/isa.out"
+for line in 'isa avx2 sigill' 'isa bmi2 sigill' 'isa movbe sigill' 'isa avx512 sigill' 'isa avx512-fp16 sigill' \
+        'isa lzcnt 7' 'isa skip red zone 16'; do
+    grep -qx "$line" "$out/isa.out" && continue
+    printf 'wine smoke: smoke isa on x86-64-v2 did not print "%s" (status %s):\n' "$line" "$status"
+    sed 's/^/    /' "$out/isa.out"
+    problems=1
+done
+
+# The root as an overlay of a tmpfs on a pack of the lower layer "smoke overlay" expects, which
+# runtime/windows/build.py packs. The checks run in one process: a fork child would start from an
+# empty tmpfs. The pack's files belong to root, as the guest is here (ELFRUN_FAKEROOT).
+if command -v python3 >/dev/null 2>&1; then
+    rm -rf "$out/lower" "$out/rootfs.bin"
+    "$out/smoke_pie" overlay-lower "$out/lower"
+    python3 -c 'import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); from build import pack_rootfs
+pack_rootfs(Path(sys.argv[2]), Path(sys.argv[3]).resolve(), (".",))' "$runtime/windows" "$out/lower" "$out/rootfs.bin"
+    rootfs=$(windows_path "$out/rootfs.bin")
+    status=0
+    (cd "$out" && timeout "${TIMEOUT:-300}" env -i HOME="$HOME" PATH=/usr/bin:/bin WINEPREFIX="$prefix" WINEDEBUG=-all \
+        ELFRUN_FAKEROOT=1 "$wine" "$worker" run --rootfs "$rootfs" --rootfs-writable "$guest" overlay) \
+        >"$out/overlay.raw" 2>&1 </dev/null || status=$?
+    tr -d '\r' <"$out/overlay.raw" >"$out/overlay.out"
+    if [ "$status" -ne 0 ] || ! grep -qx PASSED "$out/overlay.out"; then
+        printf 'wine smoke: the overlay checks failed (status %s):\n' "$status"
+        grep -v '^ok ' "$out/overlay.out" | tail -n 20 | sed 's/^/    /'
+        problems=1
+    else
+        printf 'wine smoke: %d overlay checks passed\n' "$(grep -c '^ok ' "$out/overlay.out")"
+    fi
+else
+    printf 'wine smoke: overlay checks skipped (no python3 to pack a rootfs)\n'
+fi
 printf 'wine smoke: %d checks passed, %d failed (%d known)\n' "$(wc -l <"$out/passed")" \
     "$(wc -l <"$out/failed")" "$(comm -12 "$out/failed" "$out/expected" | wc -l)"
 exit "$problems"

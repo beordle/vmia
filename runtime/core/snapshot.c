@@ -1,0 +1,1062 @@
+// Snapshots of a guest process, and restoring one (core/snapshot.h, refactor/11-snapshot.md).
+
+#include "snapshot.h"
+#include "../abi/guest_abi.h"
+#include "clock.h"
+#include "epoll.h"
+#include "errno_map.h"
+#include "fs/kernfs.h"
+#include "signalfd.h"
+#include "sys_file.h"
+#include "sys_process.h"
+#include "sys_signal.h"
+
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static const unsigned char magic[8] = {'V', 'M', 'I', 'A', 'S', 'N', 'A', 'P'};
+
+enum {
+    PAGES_PER_SECTION = 64,     // a PAGES section's most pages: its buffer stays small
+    UNTOUCHED_CHUNK = 1 << 16,  // pages asked about at a time (KernelSnapshotSave.untouched)
+    LINUX_SEEK_SET = 0, LINUX_SEEK_CUR = 1,
+    STAT_TYPE = 0170000, STAT_SOCKET = 0140000,
+};
+
+int kernel_snapshot_fail(char *message, size_t capacity, int error, const char *format, ...) {
+    va_list arguments;
+    va_start(arguments, format);
+    vsnprintf(message, capacity, format, arguments);
+    va_end(arguments);
+    return error;
+}
+
+#define FAIL(context, error, ...) kernel_snapshot_fail((context)->message, sizeof((context)->message), error, __VA_ARGS__)
+
+// ---- The stream ----------------------------------------------------------------------------------
+
+static void put_le(unsigned char *out, uint64_t value, size_t bytes) {
+    for (size_t i = 0; i < bytes; ++i) out[i] = (unsigned char)(value >> (8 * i));
+}
+
+static uint64_t get_le(const unsigned char *in, size_t bytes) {
+    uint64_t value = 0;
+    for (size_t i = 0; i < bytes; ++i) value |= (uint64_t)in[i] << (8 * i);
+    return value;
+}
+
+static void emit(SnapshotWriter *writer, const void *data, size_t size) {
+    if (!writer->error && size) writer->error = writer->emit(writer->context, data, size);
+}
+
+void snapshot_writer_init(SnapshotWriter *writer, int (*emit_fn)(void *context, const void *data, size_t size),
+                          void *context) {
+    *writer = (SnapshotWriter){.emit = emit_fn, .context = context};
+    unsigned char header[16];
+    memcpy(header, magic, sizeof(magic));
+    put_le(header + 8, SNAPSHOT_FORMAT, 4);
+    put_le(header + 12, 0, 4);
+    emit(writer, header, sizeof(header));
+}
+
+void snapshot_begin(SnapshotWriter *writer, uint32_t type, uint32_t flags) {
+    if (writer->open && !writer->error) writer->error = -LINUX_EINVAL;
+    writer->type = type;
+    writer->flags = flags;
+    writer->used = 0;
+    writer->open = 1;
+}
+
+static void reserve(SnapshotWriter *writer, size_t size) {
+    if (writer->error || writer->used + size <= writer->capacity) return;
+    size_t capacity = writer->capacity ? writer->capacity : 4096;
+    while (capacity < writer->used + size) capacity *= 2;
+    unsigned char *buffer = realloc(writer->buffer, capacity);
+    if (!buffer) {
+        writer->error = -LINUX_ENOMEM;
+        return;
+    }
+    writer->buffer = buffer;
+    writer->capacity = capacity;
+}
+
+void snapshot_put_bytes(SnapshotWriter *writer, const void *data, size_t size) {
+    reserve(writer, size);
+    if (writer->error || !size) return;
+    memcpy(writer->buffer + writer->used, data, size);
+    writer->used += size;
+}
+
+static void put_number(SnapshotWriter *writer, uint64_t value, size_t bytes) {
+    unsigned char encoded[8];
+    put_le(encoded, value, bytes);
+    snapshot_put_bytes(writer, encoded, bytes);
+}
+
+void snapshot_put_u8(SnapshotWriter *writer, uint8_t value) { put_number(writer, value, 1); }
+void snapshot_put_u16(SnapshotWriter *writer, uint16_t value) { put_number(writer, value, 2); }
+void snapshot_put_u32(SnapshotWriter *writer, uint32_t value) { put_number(writer, value, 4); }
+void snapshot_put_u64(SnapshotWriter *writer, uint64_t value) { put_number(writer, value, 8); }
+
+void snapshot_put_string(SnapshotWriter *writer, const char *text) {
+    size_t length = strlen(text);
+    snapshot_put_u32(writer, (uint32_t)length);
+    snapshot_put_bytes(writer, text, length);
+}
+
+void snapshot_end(SnapshotWriter *writer) {
+    if (!writer->open) return;
+    writer->open = 0;
+    unsigned char header[16];
+    put_le(header, writer->type, 4);
+    put_le(header + 4, writer->flags, 4);
+    put_le(header + 8, writer->used, 8);
+    emit(writer, header, sizeof(header));
+    emit(writer, writer->buffer, writer->used);
+    writer->used = 0;
+}
+
+void snapshot_cancel(SnapshotWriter *writer) {
+    writer->open = 0;
+    writer->used = 0;
+}
+
+int snapshot_writer_finish(SnapshotWriter *writer) {
+    snapshot_end(writer);
+    snapshot_begin(writer, SNAPSHOT_END, SNAPSHOT_REQUIRED);
+    snapshot_end(writer);
+    return writer->error;
+}
+
+void snapshot_writer_release(SnapshotWriter *writer) {
+    free(writer->buffer);
+    writer->buffer = NULL;
+    writer->capacity = writer->used = 0;
+}
+
+int snapshot_reader_init(SnapshotReader *reader, const void *data, size_t size) {
+    *reader = (SnapshotReader){.data = data, .size = size};
+    if (size < 16 || memcmp(data, magic, sizeof(magic))) return -LINUX_EINVAL;
+    if (get_le(reader->data + 8, 4) != SNAPSHOT_FORMAT) return -LINUX_ENOTSUP;
+    reader->position = 16;
+    return 0;
+}
+
+const void *snapshot_get_view(SnapshotReader *reader, size_t size) {
+    if (reader->error || size > reader->size - reader->position) {
+        reader->error = -LINUX_EINVAL;
+        return NULL;
+    }
+    const void *view = reader->data + reader->position;
+    reader->position += size;
+    return view;
+}
+
+static uint64_t get_number(SnapshotReader *reader, size_t bytes) {
+    const unsigned char *view = snapshot_get_view(reader, bytes);
+    return view ? get_le(view, bytes) : 0;
+}
+
+uint8_t snapshot_get_u8(SnapshotReader *reader) { return (uint8_t)get_number(reader, 1); }
+uint16_t snapshot_get_u16(SnapshotReader *reader) { return (uint16_t)get_number(reader, 2); }
+uint32_t snapshot_get_u32(SnapshotReader *reader) { return (uint32_t)get_number(reader, 4); }
+uint64_t snapshot_get_u64(SnapshotReader *reader) { return get_number(reader, 8); }
+
+void snapshot_get_bytes(SnapshotReader *reader, void *out, size_t size) {
+    const void *view = snapshot_get_view(reader, size);
+    if (view) memcpy(out, view, size);
+    else memset(out, 0, size);
+}
+
+void snapshot_get_string(SnapshotReader *reader, char *out, size_t capacity) {
+    uint32_t length = snapshot_get_u32(reader);
+    const void *view = snapshot_get_view(reader, length);
+    if (!view || length >= capacity) {
+        reader->error = -LINUX_EINVAL;
+        if (capacity) out[0] = 0;
+        return;
+    }
+    memcpy(out, view, length);
+    out[length] = 0;
+}
+
+int snapshot_next(SnapshotReader *reader, uint32_t *type, uint32_t *flags, SnapshotReader *payload) {
+    *type = snapshot_get_u32(reader);
+    *flags = snapshot_get_u32(reader);
+    uint64_t length = snapshot_get_u64(reader);
+    const void *view = reader->error || length > reader->size - reader->position ? NULL
+                                                                                 : snapshot_get_view(reader, (size_t)length);
+    if (!view) return -LINUX_EINVAL;
+    *payload = (SnapshotReader){.data = view, .size = (size_t)length};
+    return *type != SNAPSHOT_END;
+}
+
+// ---- What both directions share ------------------------------------------------------------------
+
+static void put_signal_entry(void *context, uint64_t order, const LinuxSignalfdSiginfo *info) {
+    SnapshotWriter *out = context;
+    snapshot_put_u64(out, order);
+    snapshot_put_bytes(out, info, sizeof(*info)); // signalfd's record: fixed-width little-endian fields
+}
+
+static void count_signal_entry(void *context, uint64_t order, const LinuxSignalfdSiginfo *info) {
+    (void)order, (void)info;
+    ++*(uint32_t *)context;
+}
+
+// A queue of pending signals: u32 count, then each with its order and siginfo.
+static void put_signal_queue(SnapshotWriter *out, const KernelSignalQueue *queue) {
+    uint32_t count = 0;
+    kernel_signal_queue_each(queue, count_signal_entry, &count);
+    snapshot_put_u32(out, count);
+    kernel_signal_queue_each(queue, put_signal_entry, out);
+}
+
+typedef struct {
+    uint64_t order;
+    LinuxSignalfdSiginfo info;
+} PendingSignal;
+
+static int by_order(const void *left, const void *right) {
+    const PendingSignal *a = left, *b = right;
+    return a->order < b->order ? -1 : a->order > b->order;
+}
+
+// Posts the queue's signals again, the oldest first, so that each number keeps its order.
+static int get_signal_queue(SnapshotReader *in, KernelSignalQueue *queue) {
+    uint32_t count = snapshot_get_u32(in);
+    if (in->error || count > 64 + KERNEL_SIGNAL_QUEUE_EXTRA) return -LINUX_EINVAL;
+    PendingSignal entries[64 + KERNEL_SIGNAL_QUEUE_EXTRA];
+    for (uint32_t i = 0; i < count; ++i) {
+        entries[i].order = snapshot_get_u64(in);
+        snapshot_get_bytes(in, &entries[i].info, sizeof(entries[i].info));
+    }
+    if (in->error) return in->error;
+    qsort(entries, count, sizeof(entries[0]), by_order);
+    kernel_signal_queue_clear(queue);
+    for (uint32_t i = 0; i < count; ++i) {
+        if (entries[i].info.ssi_signo < 1 || entries[i].info.ssi_signo > 64) return -LINUX_EINVAL;
+        kernel_signal_queue_post(queue, &entries[i].info);
+    }
+    return 0;
+}
+
+static void put_cpu(SnapshotWriter *out, const GuestCpuModel *cpu) {
+    snapshot_put_u32(out, cpu->format);
+    snapshot_put_u16(out, cpu->machine);
+    snapshot_put_u16(out, cpu->baseline);
+    for (int i = 0; i < GUEST_CPU_WORDS; ++i) snapshot_put_u64(out, cpu->words[i]);
+}
+
+static void get_cpu(SnapshotReader *in, GuestCpuModel *cpu) {
+    cpu->format = snapshot_get_u32(in);
+    cpu->machine = snapshot_get_u16(in);
+    cpu->baseline = snapshot_get_u16(in);
+    for (int i = 0; i < GUEST_CPU_WORDS; ++i) cpu->words[i] = snapshot_get_u64(in);
+}
+
+// ---- A closed socket -------------------------------------------------------------------------------
+//
+// What a socket is after a restore: connections do not survive one, so the descriptor stays (the
+// guest's numbering does not change under it) and everything it does fails as on a connection the
+// peer reset. Polls report it ready with an error, so that a guest waiting on it finds out.
+
+typedef struct {
+    unsigned open_flags;
+} ClosedSocket;
+
+static int64_t closed_transfer(void *obj, void *buf, size_t len, unsigned flags) {
+    (void)obj, (void)buf, (void)len, (void)flags;
+    return -LINUX_ECONNRESET;
+}
+
+static int64_t closed_write(void *obj, const void *buf, size_t len, unsigned flags) {
+    (void)obj, (void)buf, (void)len, (void)flags;
+    return -LINUX_ECONNRESET;
+}
+
+static uint32_t closed_poll(void *obj) {
+    (void)obj;
+    return GUEST_EVENT_IN | GUEST_EVENT_OUT | GUEST_EVENT_ERR | GUEST_EVENT_HUP;
+}
+
+static int closed_sendto(void *obj, const void *buf, size_t len, uint32_t flags, const void *addr, uint32_t addrlen) {
+    (void)obj, (void)buf, (void)len, (void)flags, (void)addr, (void)addrlen;
+    return -LINUX_ECONNRESET;
+}
+
+static int64_t closed_recvfrom(void *obj, void *buf, size_t len, uint32_t flags, void *addr, uint32_t *addrlen) {
+    (void)obj, (void)buf, (void)len, (void)flags, (void)addr, (void)addrlen;
+    return -LINUX_ECONNRESET;
+}
+
+static int closed_not_connected(void *obj, const void *addr, uint32_t addrlen) {
+    (void)obj, (void)addr, (void)addrlen;
+    return -LINUX_ECONNRESET;
+}
+
+static int closed_getsockname(void *obj, void *addr, uint32_t *addrlen) {
+    (void)obj, (void)addr, (void)addrlen;
+    return -LINUX_ECONNRESET;
+}
+
+static int closed_shutdown(void *obj, int how) {
+    (void)obj, (void)how;
+    return -LINUX_ENOTCONN;
+}
+
+static int closed_stat(void *obj, KernelStat *out) {
+    memset(out, 0, sizeof(*out));
+    out->ino = (uint64_t)(uintptr_t)obj;
+    out->mode = STAT_SOCKET | 0777;
+    out->nlink = 1;
+    out->blksize = 4096;
+    return 0;
+}
+
+static int closed_get_flags(void *obj) { return (int)((ClosedSocket *)obj)->open_flags; }
+
+static int closed_set_flags(void *obj, unsigned open_flags) {
+    ClosedSocket *socket = obj;
+    socket->open_flags = (socket->open_flags & KOPEN_ACCMODE) | (open_flags & ~(unsigned)KOPEN_ACCMODE);
+    return 0;
+}
+
+static int closed_describe(void *obj, char *out, size_t cap) { return kernel_file_inode_name(closed_stat, obj, out, cap); }
+
+static int closed_snapshot(void *obj, SnapshotWriter *out) {
+    snapshot_put_u32(out, KERNEL_SNAPSHOT_FILE_CLOSED);
+    snapshot_put_u32(out, ((ClosedSocket *)obj)->open_flags);
+    return 0;
+}
+
+static void closed_close(void *obj) { free(obj); }
+
+static const KernelFileOps closed_socket_ops = {
+    .scope = KSCOPE_DESCRIPTION,
+    .snapshot = closed_snapshot,
+    .read = closed_transfer,
+    .write = closed_write,
+    .poll_mask = closed_poll,
+    .sendto = closed_sendto,
+    .recvfrom = closed_recvfrom,
+    .connect = closed_not_connected,
+    .bind = closed_not_connected,
+    .getsockname = closed_getsockname,
+    .shutdown = closed_shutdown,
+    .stat = closed_stat,
+    .get_flags = closed_get_flags,
+    .set_flags = closed_set_flags,
+    .describe = closed_describe,
+    .close = closed_close,
+};
+
+static int closed_restore(KernelSnapshotRestore *restore, SnapshotReader *in, GuestFdResource *out) {
+    (void)restore;
+    ClosedSocket *socket = malloc(sizeof(*socket));
+    if (!socket) return -LINUX_ENOMEM;
+    socket->open_flags = snapshot_get_u32(in);
+    *out = (GuestFdResource){.metadata = socket, .kind = GUEST_FILE_KERNEL, .ops = &closed_socket_ops};
+    return in->error;
+}
+
+static const KernelSnapshotFileKind closed_kind = {KERNEL_SNAPSHOT_FILE_CLOSED, closed_restore, NULL};
+
+// ---- Taking a snapshot ---------------------------------------------------------------------------
+
+static void put_header(KernelSnapshotSave *save, SnapshotWriter *out) {
+    snapshot_begin(out, SNAPSHOT_HEADER, SNAPSHOT_REQUIRED);
+    snapshot_put_u16(out, (uint16_t)save->process->machine);
+    snapshot_put_u32(out, (uint32_t)save->memory->memory->page_size);
+    put_cpu(out, save->cpu);
+    snapshot_put_u8(out, (uint8_t)(save->isa_enforced != 0));
+    snapshot_end(out);
+
+    snapshot_begin(out, SNAPSHOT_CLOCK, SNAPSHOT_REQUIRED);
+    snapshot_put_u64(out, (uint64_t)kernel_clock_monotonic_ns());
+    snapshot_put_u64(out, (uint64_t)kernel_clock_realtime_ns());
+    snapshot_end(out);
+}
+
+static int all_zero(const unsigned char *page, size_t size) {
+    for (size_t i = 0; i < size; i += sizeof(uint64_t)) {
+        uint64_t word;
+        memcpy(&word, page + i, sizeof(word));
+        if (word) return 0;
+    }
+    return 1;
+}
+
+// The contents of one mapping, as runs of pages that are not zero. Pages the host says were never
+// touched are not read at all; an unreadable mapping is made readable meanwhile.
+static int put_pages(KernelSnapshotSave *save, SnapshotWriter *out, GuestRegion region) {
+    const MmSpace *space = save->memory;
+    const GuestMemory *memory = space->memory;
+    size_t page = memory->page_size;
+    uint64_t pages = region.size / page;
+    unsigned char *untouched = NULL;
+    if (save->untouched && (region.permissions & GUEST_ANONYMOUS) && !(region.permissions & GUEST_SHARED)) {
+        untouched = malloc(UNTOUCHED_CHUNK);
+        if (!untouched) return -LINUX_ENOMEM;
+    }
+    unsigned access = region.permissions & (GUEST_READ | GUEST_WRITE | GUEST_EXEC);
+    int unreadable = !(access & GUEST_READ), opened = 0, error = 0;
+    uint64_t run_pages = 0;
+    for (uint64_t chunk = 0; chunk < pages && !error; chunk += UNTOUCHED_CHUNK) {
+        uint64_t count = pages - chunk < UNTOUCHED_CHUNK ? pages - chunk : UNTOUCHED_CHUNK;
+        uint64_t chunk_start = region.start.value + chunk * page;
+        int known = untouched && !save->untouched(save->host, chunk_start, count * page, untouched);
+        for (uint64_t i = 0; i < count && !error; ++i) {
+            uint64_t address = chunk_start + i * page;
+            int zero = known && untouched[i];
+            if (!zero) {
+                if (unreadable && !opened) {
+                    if ((error = space->host->protect(space, region.start.value, region.size, GUEST_READ))) break;
+                    opened = 1;
+                }
+                zero = all_zero(guest_memory_data(memory, address), page);
+            }
+            if (!zero) {
+                if (!run_pages) {
+                    snapshot_begin(out, SNAPSHOT_PAGES, SNAPSHOT_REQUIRED);
+                    snapshot_put_u64(out, address);
+                }
+                snapshot_put_bytes(out, guest_memory_data(memory, address), page);
+                ++run_pages;
+            }
+            if (run_pages && (zero || run_pages == PAGES_PER_SECTION || address + page == region.start.value + region.size)) {
+                // u64 start, then the pages; their number is the payload's size.
+                snapshot_end(out);
+                run_pages = 0;
+            }
+        }
+    }
+    if (opened) {
+        int restored = space->host->protect(space, region.start.value, region.size, access);
+        if (!error) error = restored;
+    }
+    free(untouched);
+    return error ? error : out->error;
+}
+
+static int put_memory(KernelSnapshotSave *save, SnapshotWriter *out) {
+    const GuestMemory *memory = save->memory->memory;
+    for (size_t i = 0; i <= memory->region_count; ++i) {
+        int stack = i == memory->region_count;
+        GuestRegion region = stack ? memory->stack : memory->regions[i];
+        if (!region.size) continue;
+        if ((region.permissions & GUEST_SHARED) && !(region.permissions & GUEST_ANONYMOUS))
+            return FAIL(save, -LINUX_ENOTSUP, "a shared file mapping at 0x%llx: shared file mappings are not saved",
+                        (unsigned long long)region.start.value);
+        snapshot_begin(out, SNAPSHOT_REGION, SNAPSHOT_REQUIRED);
+        snapshot_put_u64(out, region.start.value);
+        snapshot_put_u64(out, region.size);
+        snapshot_put_u32(out, region.permissions);
+        snapshot_put_u8(out, (uint8_t)stack);
+        snapshot_end(out);
+        int error = put_pages(save, out, region);
+        if (error) return FAIL(save, error, "cannot read guest memory at 0x%llx", (unsigned long long)region.start.value);
+    }
+    return 0;
+}
+
+static void put_process(KernelSnapshotSave *save, SnapshotWriter *out) {
+    KernelProcess *process = save->process;
+    KernelFiles *files = save->files;
+    snapshot_begin(out, SNAPSHOT_PROCESS, SNAPSHOT_REQUIRED);
+    snapshot_put_u32(out, (uint32_t)process->pid);
+    snapshot_put_u64(out, process->vdso_sigreturn);
+    for (int signal = 0; signal < 64; ++signal) {
+        const LinuxSigAction *action = &process->actions[signal];
+        snapshot_put_u64(out, action->handler);
+        snapshot_put_u64(out, action->flags);
+        snapshot_put_u64(out, action->restorer);
+        snapshot_put_u64(out, action->mask);
+    }
+    put_signal_queue(out, &process->shared_pending);
+    snapshot_put_u32(out, files->umask);
+    snapshot_put_string(out, files->cwd.path);
+    snapshot_put_u64(out, save->brk_start);
+    snapshot_put_u64(out, save->brk);
+    char comm[16];
+    kernel_comm_get(comm);
+    snapshot_put_string(out, comm);
+    snapshot_put_string(out, save->proc ? save->proc->exe_path : "");
+    size_t cmdline = save->proc ? save->proc->cmdline_len : 0;
+    snapshot_put_u32(out, (uint32_t)cmdline);
+    if (cmdline) snapshot_put_bytes(out, save->proc->cmdline, cmdline);
+    snapshot_put_u32(out, (uint32_t)files->table->soft_limit);
+    snapshot_end(out);
+}
+
+// The process table (core/process_table.h), whose bytes are its snapshot format: fixed-size and
+// pointer-free, in the host's byte order, which is little-endian on every host there is. The host
+// identities in it are the old host's; a restore gives the process and its threads new ones.
+// Holding one process, the table may have no other: no parent, child or zombie in the instance.
+static int put_process_table(KernelSnapshotSave *save, SnapshotWriter *out) {
+    KernelProcessTable *table = kernel_process_table(save->process);
+    if (!table) return 0; // a host without one: the process's pid is in SNAPSHOT_PROCESS
+    KernelPidTable *copy = malloc(sizeof(*copy));
+    if (!copy) return -LINUX_ENOMEM;
+    memcpy(copy, table->records, sizeof(*copy));
+    atomic_store(&copy->lock, 0);
+    for (size_t i = 0; i < KERNEL_PID_SLOTS; ++i) {
+        const KernelPidRecord *record = &copy->records[i];
+        if (record->id && record->kind == KERNEL_PID_PROCESS && record->id != save->process->pid) {
+            int other = record->id;
+            free(copy);
+            return FAIL(save, -LINUX_ENOTSUP,
+                        "the instance has another process (pid %d): a snapshot holds one process, alone", other);
+        }
+    }
+    snapshot_begin(out, SNAPSHOT_PROCESS_TABLE, SNAPSHOT_REQUIRED);
+    snapshot_put_bytes(out, copy, sizeof(*copy));
+    snapshot_end(out);
+    free(copy);
+    return out->error;
+}
+
+static int put_mounts(KernelSnapshotSave *save, SnapshotWriter *out) {
+    const KernelFiles *files = save->files;
+    for (unsigned i = 0; i < files->mount_count; ++i) {
+        const KernelMount *mount = &files->mounts[i];
+        KernelFsSnapshot what = {0};
+        if (!mount->ops->snapshot)
+            return FAIL(save, -LINUX_ENOTSUP, "the file system mounted at %s cannot be saved: its kind has no snapshot",
+                        mount->prefix);
+        int error = mount->ops->snapshot(mount->fs, &what);
+        if (error && what.identity[0])
+            return FAIL(save, error, "the file system mounted at %s cannot be saved: %s", mount->prefix, what.identity);
+        if (error)
+            return FAIL(save, error, "the file system mounted at %s cannot be saved: %s%s%s", mount->prefix,
+                        what.kind[0] ? "a " : "its state cannot be recorded", what.kind,
+                        what.kind[0] ? " file system's state cannot be recorded" : "");
+        snapshot_begin(out, SNAPSHOT_MOUNT, SNAPSHOT_REQUIRED);
+        snapshot_put_string(out, mount->prefix);
+        snapshot_put_u32(out, mount->flags);
+        snapshot_put_string(out, what.kind);
+        snapshot_put_string(out, what.identity);
+        snapshot_put_u8(out, (uint8_t)what.rebind);
+        snapshot_end(out);
+    }
+    return 0;
+}
+
+static const char deleted_suffix[] = " (deleted)";
+
+// A file a mount names: its path, open flags and offset (-1 where it has none).
+static int put_path_file(KernelSnapshotSave *save, SnapshotWriter *out, const GuestFdResource *file) {
+    char path[KERNEL_PATH_MAX];
+    if (kernel_files_describe_file(save->files, file, path, sizeof(path))) return -LINUX_ENOENT;
+    size_t length = strlen(path);
+    if (length >= sizeof(deleted_suffix) - 1 && !strcmp(path + length - (sizeof(deleted_suffix) - 1), deleted_suffix))
+        return FAIL(save, -LINUX_ENOTSUP, "%s is open but no longer has a name", path);
+    const KernelFileOps *ops = file->ops;
+    int64_t flags = ops->get_flags ? ops->get_flags(file->metadata) : KOPEN_RDONLY;
+    int64_t offset = ops->lseek ? ops->lseek(file->metadata, 0, LINUX_SEEK_CUR) : -1;
+    snapshot_put_u32(out, KERNEL_SNAPSHOT_FILE_PATH);
+    snapshot_put_string(out, path);
+    snapshot_put_u64(out, flags < 0 ? KOPEN_RDONLY : (uint64_t)flags);
+    snapshot_put_u64(out, (uint64_t)(offset < 0 ? -1 : offset));
+    return 0;
+}
+
+static int is_socket(const GuestFdResource *file) {
+    KernelStat status;
+    return file->ops && file->ops->stat && !file->ops->stat(file->metadata, &status) &&
+           (status.mode & STAT_TYPE) == STAT_SOCKET;
+}
+
+// One open file description: by its path, by its own record, or as a closed socket.
+static int put_file(KernelSnapshotSave *save, SnapshotWriter *out, uint32_t index, int fd, const GuestFdResource *file) {
+    snapshot_begin(out, SNAPSHOT_FILE, SNAPSHOT_REQUIRED);
+    snapshot_put_u32(out, index);
+    size_t start = out->used;
+    int error = put_path_file(save, out, file);
+    if (error == -LINUX_ENOENT && !save->message[0]) { // no mount names it
+        out->used = start;
+        if (file->ops && file->ops->snapshot) {
+            error = file->ops->snapshot(file->metadata, out);
+        } else if (is_socket(file)) {
+            snapshot_put_u32(out, KERNEL_SNAPSHOT_FILE_CLOSED);
+            int64_t flags = file->ops->get_flags ? file->ops->get_flags(file->metadata) : KOPEN_RDWR;
+            snapshot_put_u32(out, flags < 0 ? KOPEN_RDWR : (uint32_t)flags);
+            error = 0;
+        }
+    }
+    if (error) {
+        snapshot_cancel(out);
+        if (save->message[0]) return error;
+        char name[128] = "an open file";
+        if (file->ops && file->ops->describe) file->ops->describe(file->metadata, name, sizeof(name));
+        return FAIL(save, error == -LINUX_ENOENT ? -LINUX_ENOTSUP : error, "descriptor %d (%s) cannot be saved", fd, name);
+    }
+    snapshot_end(out);
+    return out->error;
+}
+
+static int put_files(KernelSnapshotSave *save, SnapshotWriter *out) {
+    GuestFdTable *table = save->files->table;
+    const GuestFileDescription **seen = calloc(GUEST_FD_LIMIT, sizeof(*seen));
+    if (!seen) return -LINUX_ENOMEM;
+    uint32_t count = 0;
+    int error = 0;
+    for (int fd = 0; fd < GUEST_FD_LIMIT && !error; ++fd) {
+        const GuestFileDescription *file = guest_fd_file(table, fd);
+        if (!file) continue;
+        uint32_t index = 0;
+        while (index < count && seen[index] != file) ++index;
+        if (index == count) {
+            seen[count++] = file;
+            if ((error = put_file(save, out, index, fd, guest_file_resource(file)))) break;
+        }
+        snapshot_begin(out, SNAPSHOT_DESCRIPTOR, SNAPSHOT_REQUIRED);
+        snapshot_put_u32(out, (uint32_t)fd);
+        snapshot_put_u32(out, index);
+        snapshot_put_u32(out, (uint32_t)guest_fd_get_flags(table, fd));
+        snapshot_end(out);
+    }
+    free(seen);
+    return error;
+}
+
+static int put_threads(KernelSnapshotSave *save, SnapshotWriter *out) {
+    const GuestAbi *abi = save->process->abi;
+    unsigned char regs[GUEST_CONTEXT_RECORD_MAX];
+    for (size_t i = 0; i < save->thread_count; ++i) {
+        const KernelSnapshotThread *thread = &save->threads[i];
+        const KernelTask *task = thread->task;
+        size_t size = abi->context_encode(thread->regs, regs, sizeof(regs));
+        if (size > sizeof(regs)) return FAIL(save, -LINUX_E2BIG, "a thread's registers do not fit in a record");
+        snapshot_begin(out, SNAPSHOT_THREAD, SNAPSHOT_REQUIRED);
+        snapshot_put_u32(out, (uint32_t)task->tid);
+        snapshot_put_u64(out, thread->tls);
+        snapshot_put_u64(out, thread->clear_child_tid);
+        snapshot_put_u64(out, task->signal_mask);
+        snapshot_put_u64(out, task->saved_mask);
+        snapshot_put_u8(out, (uint8_t)task->has_saved_mask);
+        snapshot_put_u64(out, task->altstack.ss_sp);
+        snapshot_put_u32(out, (uint32_t)task->altstack.ss_flags);
+        snapshot_put_u64(out, task->altstack.ss_size);
+        put_signal_queue(out, &task->pending);
+        snapshot_put_u32(out, (uint32_t)size);
+        snapshot_put_bytes(out, regs, size);
+        snapshot_end(out);
+    }
+    return out->error;
+}
+
+int kernel_snapshot_save(KernelSnapshotSave *save, SnapshotWriter *out) {
+    save->message[0] = 0;
+    KernelProcess *process = save->process;
+    if (!process->abi || !process->abi->context_encode)
+        return FAIL(save, -LINUX_ENOTSUP, "this worker cannot save a guest's registers");
+    if (process->vfork) return FAIL(save, -LINUX_EBUSY, "a vfork child is running in the process");
+    if (!save->cpu || (save->cpu->baseline == GUEST_CPU_HOST && !save->same_cpu_only))
+        return FAIL(save, -LINUX_ENOTSUP,
+                    "the guest sees the host's own CPU: start it with a named CPU baseline, or allow a snapshot that "
+                    "restores only on the same CPU");
+    put_header(save, out);
+    int error = put_memory(save, out);
+    if (!error) {
+        put_process(save, out);
+        error = put_process_table(save, out);
+    }
+    if (!error) error = put_mounts(save, out);
+    if (!error) error = put_files(save, out);
+    if (!error) error = put_threads(save, out);
+    if (!error) error = snapshot_writer_finish(out);
+    if (error && !save->message[0]) FAIL(save, error, "cannot write the snapshot: %s", out->error ? "output failed" : "error");
+    return error;
+}
+
+// ---- Restoring one -------------------------------------------------------------------------------
+
+struct KernelSnapshotObject {
+    struct KernelSnapshotObject *next;
+    uint64_t key;
+    void *object;
+    void (*release)(void *object);
+};
+
+void *kernel_snapshot_object(KernelSnapshotRestore *restore, uint64_t key) {
+    for (struct KernelSnapshotObject *entry = restore->objects; entry; entry = entry->next)
+        if (entry->key == key) return entry->object;
+    return NULL;
+}
+
+int kernel_snapshot_keep(KernelSnapshotRestore *restore, uint64_t key, void *object, void (*release)(void *object)) {
+    struct KernelSnapshotObject *entry = malloc(sizeof(*entry));
+    if (!entry) return -LINUX_ENOMEM;
+    *entry = (struct KernelSnapshotObject){restore->objects, key, object, release};
+    restore->objects = entry;
+    return 0;
+}
+
+void kernel_snapshot_restore_release(KernelSnapshotRestore *restore) {
+    while (restore->objects) {
+        struct KernelSnapshotObject *entry = restore->objects;
+        restore->objects = entry->next;
+        if (entry->release) entry->release(entry->object);
+        free(entry);
+    }
+}
+
+// What a restore keeps while it reads: the descriptions made so far, with their records for the
+// second pass (KernelSnapshotFileKind.link), and the mappings, whose protection comes last.
+typedef struct {
+    GuestFileDescription *file;
+    const KernelSnapshotFileKind *kind;
+    SnapshotReader record; // after the kind id
+} RestoredFile;
+
+typedef struct {
+    RestoredFile *files;
+    size_t file_count, file_capacity;
+    GuestRegion *regions;
+    size_t region_count, region_capacity;
+    int header, clock;
+} RestoreState;
+
+static int grow(void **array, size_t *capacity, size_t count, size_t element) {
+    if (count < *capacity) return 0;
+    size_t next = *capacity ? *capacity * 2 : 16;
+    void *grown = realloc(*array, next * element);
+    if (!grown) return -LINUX_ENOMEM;
+    *array = grown;
+    *capacity = next;
+    return 0;
+}
+
+static int restore_header(KernelSnapshotRestore *restore, SnapshotReader *in) {
+    uint16_t machine = snapshot_get_u16(in);
+    uint32_t page_size = snapshot_get_u32(in);
+    get_cpu(in, &restore->cpu);
+    restore->isa_enforced = snapshot_get_u8(in) != 0;
+    if (in->error) return FAIL(restore, in->error, "the snapshot's header is damaged");
+    if (machine != (uint16_t)restore->process->machine)
+        return FAIL(restore, -LINUX_ENOEXEC, "the snapshot is of another guest architecture");
+    if (page_size != restore->memory->memory->page_size)
+        return FAIL(restore, -LINUX_EINVAL, "the snapshot's guest page size is %u bytes, this worker's %zu", page_size,
+                    restore->memory->memory->page_size);
+    if (restore->host_cpu) {
+        GuestCpuShortfall shortfall = {0};
+        const char *message = guest_cpu_model_check(&restore->cpu, restore->host_cpu, restore->host_emulated, &shortfall);
+        if (message)
+            return FAIL(restore, -LINUX_ENOTSUP, "the guest cannot run on this CPU: %s%s%s", message,
+                        shortfall.fatal ? ": " : "", shortfall.fatal ? shortfall.fatal : "");
+    }
+    return 0;
+}
+
+// The guest's monotonic clock goes on from where the snapshot left it (core/clock.h).
+static int restore_clock(KernelSnapshotRestore *restore, SnapshotReader *in) {
+    int64_t guest = (int64_t)snapshot_get_u64(in);
+    if (in->error) return FAIL(restore, in->error, "the snapshot's clock is damaged");
+    kernel_clock_set_offset_ns(guest - host_clock_monotonic_ns());
+    return 0;
+}
+
+static int restore_region(KernelSnapshotRestore *restore, RestoreState *state, SnapshotReader *in) {
+    GuestRegion region = {{snapshot_get_u64(in)}, snapshot_get_u64(in), snapshot_get_u32(in)};
+    int stack = snapshot_get_u8(in) != 0;
+    const MmSpace *space = restore->memory;
+    size_t page = space->memory->page_size;
+    if (in->error || !region.size || (region.start.value | region.size) % page ||
+        region.start.value < space->low || region.size > space->high - region.start.value)
+        return FAIL(restore, -LINUX_EINVAL, "a mapping of the snapshot lies outside the guest's window");
+    // Filled read-write first; its own protection comes once every page is in (finish_memory).
+    unsigned flags = region.permissions & GUEST_SHARED ? MM_SHARED : 0;
+    int error = space->host->map(space, region.start.value, region.size, GUEST_READ | GUEST_WRITE, flags, NULL, 0);
+    if (error)
+        return FAIL(restore, error, "cannot map guest memory at 0x%llx (%llu bytes) on this host",
+                    (unsigned long long)region.start.value, (unsigned long long)region.size);
+    if (stack) space->memory->stack = region;
+    else if ((error = mm_record_map(space->memory, region.start.value, region.size, region.permissions)))
+        return FAIL(restore, error, "cannot record a mapping");
+    if ((error = grow((void **)&state->regions, &state->region_capacity, state->region_count, sizeof(GuestRegion))))
+        return FAIL(restore, error, "out of memory");
+    state->regions[state->region_count++] = region;
+    return 0;
+}
+
+static int restore_pages(KernelSnapshotRestore *restore, const RestoreState *state, SnapshotReader *in) {
+    uint64_t start = snapshot_get_u64(in);
+    size_t page = restore->memory->memory->page_size;
+    size_t bytes = in->size - in->position;
+    if (in->error || bytes % page) return FAIL(restore, -LINUX_EINVAL, "the snapshot's memory is damaged");
+    // The run lies in a mapping that the snapshot restored before it.
+    for (size_t i = 0; i < state->region_count; ++i) {
+        GuestRegion region = state->regions[i];
+        if (start >= region.start.value && bytes <= region.size - (start - region.start.value)) {
+            memcpy(guest_memory_data(restore->memory->memory, start), snapshot_get_view(in, bytes), bytes);
+            return 0;
+        }
+    }
+    return FAIL(restore, -LINUX_EINVAL, "the snapshot has memory at 0x%llx outside its mappings",
+                (unsigned long long)start);
+}
+
+static int finish_memory(KernelSnapshotRestore *restore, const RestoreState *state) {
+    const MmSpace *space = restore->memory;
+    for (size_t i = 0; i < state->region_count; ++i) {
+        GuestRegion region = state->regions[i];
+        unsigned access = region.permissions & (GUEST_READ | GUEST_WRITE | GUEST_EXEC);
+        if (access == (GUEST_READ | GUEST_WRITE)) continue;
+        int error = space->host->protect(space, region.start.value, region.size, access);
+        if (error) return FAIL(restore, error, "cannot protect guest memory at 0x%llx", (unsigned long long)region.start.value);
+    }
+    return 0;
+}
+
+static int restore_process(KernelSnapshotRestore *restore, SnapshotReader *in) {
+    KernelProcess *process = restore->process;
+    KernelFiles *files = restore->files;
+    // The pid it had, which the process table's section gives back (restore_process_table).
+    process->pid = (int32_t)snapshot_get_u32(in);
+    process->vdso_sigreturn = snapshot_get_u64(in);
+    for (int signal = 0; signal < 64; ++signal) {
+        LinuxSigAction *action = &process->actions[signal];
+        action->handler = snapshot_get_u64(in);
+        action->flags = snapshot_get_u64(in);
+        action->restorer = snapshot_get_u64(in);
+        action->mask = snapshot_get_u64(in);
+    }
+    int error = get_signal_queue(in, &process->shared_pending);
+    files->umask = snapshot_get_u32(in) & 0777;
+    char path[KERNEL_PATH_MAX];
+    snapshot_get_string(in, path, sizeof(path));
+    restore->brk_start = snapshot_get_u64(in);
+    restore->brk = snapshot_get_u64(in);
+    char comm[16];
+    snapshot_get_string(in, comm, sizeof(comm));
+    char exe[KERNEL_PATH_MAX];
+    snapshot_get_string(in, exe, sizeof(exe));
+    uint32_t cmdline = snapshot_get_u32(in);
+    const void *arguments = snapshot_get_view(in, cmdline);
+    uint32_t limit = snapshot_get_u32(in);
+    if (error || in->error) return FAIL(restore, error ? error : in->error, "the snapshot's process record is damaged");
+    // The host routes each signal as the guest's dispositions say.
+    kernel_signal_route_all(process);
+    if ((error = kernel_files_chdir(files, path)))
+        return FAIL(restore, error, "the working directory %s is not there", path);
+    kernel_comm_set(comm);
+    guest_fd_set_limit(files->table, (int)limit);
+    if (restore->proc && cmdline <= sizeof(restore->proc->cmdline)) {
+        snprintf(restore->proc->exe_path, sizeof(restore->proc->exe_path), "%s", exe);
+        memcpy(restore->proc->cmdline, arguments, cmdline);
+        restore->proc->cmdline_len = cmdline;
+        GuestFileDescription *program;
+        if (*exe && !kernel_files_open(files, exe, KOPEN_RDONLY, &program)) {
+            kernel_procfs_set_executable(restore->proc, program);
+            guest_file_release(program);
+        }
+    }
+    return 0;
+}
+
+// The instance's process table, as it was: the process keeps its pid and its threads their tids.
+// The host gives each its new host identity as it starts it (kernel_ptable_set_host).
+static int restore_process_table(KernelSnapshotRestore *restore, SnapshotReader *in) {
+    KernelProcess *process = restore->process;
+    KernelProcessTable *table = kernel_process_table(process);
+    size_t size = in->size - in->position;
+    if (!table) return 0; // a host without one goes on with the pid it gave the process
+    KernelPidTable *saved = malloc(sizeof(*saved));
+    if (!saved) return FAIL(restore, -LINUX_ENOMEM, "out of memory");
+    if (size == sizeof(*saved)) snapshot_get_bytes(in, saved, sizeof(*saved));
+    KernelPidRecord record;
+    int error = size != sizeof(*saved) || kernel_ptable_check(saved) ? -LINUX_EINVAL : 0;
+    if (!error) {
+        memcpy(table->records, saved, sizeof(*saved));
+        atomic_store(&table->records->lock, 0);
+        table->self = process->pid;
+        error = kernel_ptable_get(table, process->pid, &record);
+    }
+    free(saved);
+    if (error) return FAIL(restore, error, "the snapshot's process table is of another version, or damaged");
+    return 0;
+}
+
+// The mount the snapshot names must be here, of the same kind, and the same one unless it is
+// bound anew (a host directory).
+static int restore_mount(KernelSnapshotRestore *restore, SnapshotReader *in) {
+    char prefix[64];
+    snapshot_get_string(in, prefix, sizeof(prefix));
+    (void)snapshot_get_u32(in); // its flags
+    KernelFsSnapshot recorded;
+    snapshot_get_string(in, recorded.kind, sizeof(recorded.kind));
+    snapshot_get_string(in, recorded.identity, sizeof(recorded.identity));
+    recorded.rebind = snapshot_get_u8(in) != 0;
+    if (in->error) return FAIL(restore, in->error, "the snapshot's mount table is damaged");
+    const KernelFiles *files = restore->files;
+    for (unsigned i = 0; i < files->mount_count; ++i) {
+        const KernelMount *mount = &files->mounts[i];
+        if (strcmp(mount->prefix, prefix)) continue;
+        KernelFsSnapshot here = {0};
+        if (!mount->ops->snapshot || mount->ops->snapshot(mount->fs, &here) || strcmp(here.kind, recorded.kind))
+            return FAIL(restore, -LINUX_ENODEV, "%s is not a file system of kind %s here", prefix, recorded.kind);
+        if (!recorded.rebind && strcmp(here.identity, recorded.identity))
+            return FAIL(restore, -LINUX_ENODEV, "%s is another %s file system here (%s, the snapshot's is %s)", prefix,
+                        recorded.kind, here.identity, recorded.identity);
+        return 0;
+    }
+    return FAIL(restore, -LINUX_ENODEV, "the snapshot needs a file system of kind %s at %s%s%s", recorded.kind, prefix,
+                recorded.rebind ? ", bound from " : "", recorded.rebind ? recorded.identity : "");
+}
+
+static const KernelSnapshotFileKind *find_kind(const KernelSnapshotRestore *restore, uint32_t id) {
+    static const KernelSnapshotFileKind *const core_kinds[] = {
+        &closed_kind, &kernel_eventfd_snapshot_kind, &kernel_timerfd_snapshot_kind, &kernel_epoll_snapshot_kind,
+        &kernel_signalfd_snapshot_kind, &kernel_generated_snapshot_kind,
+    };
+    for (size_t i = 0; i < sizeof(core_kinds) / sizeof(core_kinds[0]); ++i)
+        if (core_kinds[i]->id == id) return core_kinds[i];
+    for (size_t i = 0; i < restore->host_kind_count; ++i)
+        if (restore->host_kinds[i].id == id) return &restore->host_kinds[i];
+    return NULL;
+}
+
+// A file by its path, at its offset, with its flags.
+static int restore_path_file(KernelSnapshotRestore *restore, SnapshotReader *in, GuestFileDescription **out) {
+    char path[KERNEL_PATH_MAX];
+    snapshot_get_string(in, path, sizeof(path));
+    uint64_t flags = snapshot_get_u64(in);
+    int64_t offset = (int64_t)snapshot_get_u64(in);
+    if (in->error) return FAIL(restore, in->error, "an open file's record is damaged");
+    uint64_t open_flags = flags & ~(uint64_t)(KOPEN_CREAT | KOPEN_EXCL | KOPEN_TRUNC);
+    int error = kernel_files_open(restore->files, path, open_flags, out);
+    if (error) return FAIL(restore, error, "cannot open %s again", path);
+    const GuestFdResource *file = guest_file_resource(*out);
+    if (offset >= 0 && file->ops->lseek) {
+        int64_t at = file->ops->lseek(file->metadata, offset, LINUX_SEEK_SET);
+        if (at != offset) return FAIL(restore, at < 0 ? (int)at : -LINUX_EIO, "cannot seek %s back to %lld", path,
+                                      (long long)offset);
+    }
+    return 0;
+}
+
+static int restore_file(KernelSnapshotRestore *restore, RestoreState *state, SnapshotReader *in) {
+    uint32_t index = snapshot_get_u32(in);
+    uint32_t kind_id = snapshot_get_u32(in);
+    if (in->error || index != state->file_count) return FAIL(restore, -LINUX_EINVAL, "the snapshot's files are damaged");
+    int error = grow((void **)&state->files, &state->file_capacity, state->file_count, sizeof(RestoredFile));
+    if (error) return FAIL(restore, error, "out of memory");
+    RestoredFile *restored = &state->files[state->file_count];
+    *restored = (RestoredFile){.record = *in};
+    if (kind_id == KERNEL_SNAPSHOT_FILE_PATH) {
+        if ((error = restore_path_file(restore, in, &restored->file))) return error;
+    } else {
+        const KernelSnapshotFileKind *kind = find_kind(restore, kind_id);
+        if (!kind) return FAIL(restore, -LINUX_ENOTSUP, "the snapshot has an open file of a kind (%u) this worker cannot make",
+                               kind_id);
+        GuestFdResource resource;
+        if ((error = kind->restore(restore, in, &resource))) {
+            if (!restore->message[0]) FAIL(restore, error, "cannot make an open file (kind %u) again", kind_id);
+            return error;
+        }
+        if (!(restored->file = guest_file_create(restore->files->table, resource))) return FAIL(restore, -LINUX_ENOMEM, "out of memory");
+        restored->kind = kind;
+    }
+    ++state->file_count;
+    return 0;
+}
+
+static int restore_descriptor(KernelSnapshotRestore *restore, RestoreState *state, SnapshotReader *in) {
+    int fd = (int)snapshot_get_u32(in);
+    uint32_t index = snapshot_get_u32(in);
+    unsigned flags = snapshot_get_u32(in);
+    if (in->error || index >= state->file_count) return FAIL(restore, -LINUX_EINVAL, "the snapshot's descriptors are damaged");
+    int result = guest_fd_install_file(restore->files->table, fd, guest_file_retain(state->files[index].file), flags);
+    return result < 0 ? FAIL(restore, result, "cannot install descriptor %d", fd) : 0;
+}
+
+// The second pass over the files, once every descriptor is there; then the restore's own references go.
+static int finish_files(KernelSnapshotRestore *restore, RestoreState *state) {
+    GuestFdTable *table = restore->files->table;
+    int error = 0;
+    for (size_t i = 0; i < state->file_count; ++i) {
+        RestoredFile *restored = &state->files[i];
+        if (!error && restored->kind && restored->kind->link) {
+            int fd = 0;
+            while (fd < GUEST_FD_LIMIT && guest_fd_file(table, fd) != restored->file) ++fd;
+            if (fd < GUEST_FD_LIMIT && (error = restored->kind->link(restore, &restored->record, fd)) && !restore->message[0])
+                FAIL(restore, error, "cannot link descriptor %d to the files it watches", fd);
+        }
+        guest_file_release(restored->file);
+    }
+    state->file_count = 0;
+    return error;
+}
+
+static int restore_thread(KernelSnapshotRestore *restore, SnapshotReader *in) {
+    KernelSnapshotThreadRecord record = {.tid = snapshot_get_u32(in)};
+    record.tls = snapshot_get_u64(in);
+    record.clear_child_tid = snapshot_get_u64(in);
+    uint64_t mask = snapshot_get_u64(in), saved_mask = snapshot_get_u64(in);
+    int has_saved_mask = snapshot_get_u8(in) != 0;
+    LinuxStackT altstack = {.ss_sp = snapshot_get_u64(in)};
+    altstack.ss_flags = (int32_t)snapshot_get_u32(in);
+    altstack.ss_size = snapshot_get_u64(in);
+    KernelSignalQueue pending;
+    int error = get_signal_queue(in, &pending);
+    record.regs_size = snapshot_get_u32(in);
+    record.regs = snapshot_get_view(in, record.regs_size);
+    if (error || in->error) return FAIL(restore, error ? error : in->error, "a thread's record is damaged");
+    KernelTask *task = NULL;
+    if ((error = restore->thread(restore, &record, &task))) {
+        if (!restore->message[0]) FAIL(restore, error, "cannot make a thread again");
+        return error;
+    }
+    task->tid = (int32_t)record.tid; // the process table's (restore_process_table)
+    task->signal_mask = mask & ~KERNEL_SIGNAL_UNBLOCKABLE;
+    task->saved_mask = saved_mask;
+    task->has_saved_mask = has_saved_mask;
+    task->altstack = altstack;
+    kernel_signal_queue_clear(&task->pending);
+    task->pending = pending; // nothing posts to a thread that does not run yet
+    return 0;
+}
+
+int kernel_snapshot_restore(KernelSnapshotRestore *restore, const void *data, size_t size) {
+    restore->message[0] = 0;
+    if (!restore->process->abi || !restore->process->abi->context_decode || !restore->thread)
+        return FAIL(restore, -LINUX_ENOTSUP, "this worker cannot restore a guest's registers");
+    SnapshotReader stream;
+    int error = snapshot_reader_init(&stream, data, size);
+    if (error) return FAIL(restore, error, error == -LINUX_ENOTSUP ? "the snapshot is of a newer format" : "not a snapshot");
+    RestoreState state = {0};
+    uint32_t type, flags;
+    SnapshotReader in;
+    int more;
+    while (!error && (more = snapshot_next(&stream, &type, &flags, &in)) > 0) {
+        if (type != SNAPSHOT_HEADER && !state.header) {
+            error = FAIL(restore, -LINUX_EINVAL, "the snapshot does not start with its header");
+            break;
+        }
+        switch (type) {
+        case SNAPSHOT_HEADER: error = restore_header(restore, &in), state.header = 1; break;
+        case SNAPSHOT_CLOCK: error = restore_clock(restore, &in), state.clock = 1; break;
+        case SNAPSHOT_REGION: error = restore_region(restore, &state, &in); break;
+        case SNAPSHOT_PAGES: error = restore_pages(restore, &state, &in); break;
+        case SNAPSHOT_PROCESS: error = restore_process(restore, &in); break;
+        case SNAPSHOT_MOUNT: error = restore_mount(restore, &in); break;
+        case SNAPSHOT_FILE: error = restore_file(restore, &state, &in); break;
+        case SNAPSHOT_DESCRIPTOR: error = restore_descriptor(restore, &state, &in); break;
+        case SNAPSHOT_THREAD: error = restore_thread(restore, &in); break;
+        case SNAPSHOT_PROCESS_TABLE: error = restore_process_table(restore, &in); break;
+        default:
+            if (flags & SNAPSHOT_REQUIRED)
+                error = FAIL(restore, -LINUX_ENOTSUP, "the snapshot has a section (%u) this worker does not know", type);
+        }
+    }
+    if (!error && more < 0) error = FAIL(restore, more, "the snapshot is truncated");
+    int files_error = finish_files(restore, &state);
+    if (!error) error = files_error;
+    if (!error) error = finish_memory(restore, &state);
+    free(state.files);
+    free(state.regions);
+    return error;
+}

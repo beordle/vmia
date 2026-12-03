@@ -52,7 +52,9 @@ enum { TUN_DIRECTORY_INO = 106, TUN_INO = 107 };
 
 static int tun_path(const char *name) { return !strcmp(name, "net") ? 1 : !strcmp(name, "net/tun") ? 2 : 0; }
 
-int kernel_devfs_defines(const char *name) {
+// Whether devfs defines `name` (a path below /dev) itself. The rest of /dev, terminals among
+// them, are the host's devices.
+static int defines(const char *name) {
     return !*name || device_index(name) >= 0 || magic_link(name) != -1 || tun_path(name);
 }
 
@@ -239,12 +241,29 @@ static int64_t devfs_readlink(void *instance, KernelFsNode dir, const char *rela
     int error = kernel_generated_path(dir, relative, name, sizeof(name));
     if (error) return error;
     int fd = magic_link(name);
-    if (fd < 0 || fd > 2) return kernel_devfs_defines(name) ? -LINUX_EINVAL : -LINUX_ENOENT;
+    if (fd < 0 || fd > 2) return defines(name) ? -LINUX_EINVAL : -LINUX_ENOENT;
     char target[] = "/proc/self/fd/0";
     target[sizeof(target) - 2] = (char)('0' + fd);
     size_t length = sizeof(target) - 1 < cap ? sizeof(target) - 1 : cap;
     memcpy(out, target, length);
     return (int64_t)length;
+}
+
+// A device file's path inside the file system, for /proc/self/fd and snapshots.
+static int devfs_describe_file(void *instance, const GuestFdResource *file, char *out, size_t cap) {
+    (void)instance;
+    if (file->ops != &device_ops) return -LINUX_ENOENT;
+    const char *name = devices[((const Device *)file->metadata)->index].name;
+    if (strlen(name) + 2 > cap) return -LINUX_ENAMETOOLONG;
+    out[0] = '/';
+    strcpy(out + 1, name);
+    return 0;
+}
+
+static int devfs_snapshot(void *instance, KernelFsSnapshot *out) {
+    (void)instance;
+    strcpy(out->kind, "devfs");
+    return 0;
 }
 
 static int devfs_statfs(void *instance, KernelFsNode dir, const char *path, KernelStatfs *out) {
@@ -263,6 +282,8 @@ const KernelFsOps kernel_devfs_ops = {
     .statfs = devfs_statfs,
     .readlink = devfs_readlink,
     .describe = kernel_generated_describe,
+    .describe_file = devfs_describe_file,
     .node_of = kernel_generated_node_of,
     .node_release = kernel_generated_node_release,
+    .snapshot = devfs_snapshot,
 };
