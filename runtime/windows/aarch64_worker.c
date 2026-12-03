@@ -518,9 +518,9 @@ static int64_t win_operation(KernelTask *task, GuestOperation op, const uint64_t
     case GUEST_TIMERFD_CREATE:
         return kernel_timerfd_create(&win_engine.files, (int)(uint32_t)args[0], (unsigned)args[1]);
     case GUEST_TIMERFD_SET:
-        return windows_timerfd_settime_guest(&win_engine.files, memory, args);
+        return kernel_timerfd_settime_guest(&win_engine.files, memory, args);
     case GUEST_TIMERFD_GET:
-        return windows_timerfd_gettime_guest(&win_engine.files, memory, args);
+        return kernel_timerfd_gettime_guest(&win_engine.files, memory, args);
     case GUEST_GETRANDOM: {
         size_t n = guest_memory_prefix(memory, (GuestAddress){args[0]}, (size_t)args[1], GUEST_WRITE);
         if (!n) return -LINUX_EFAULT;

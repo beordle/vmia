@@ -396,6 +396,30 @@ int64_t kernel_timerfd_gettime(GuestFdTable *table, int fd, KernelTimespec cur_v
     return 0;
 }
 
+int64_t kernel_timerfd_settime_guest(GuestFdTable *files, const GuestMemory *memory, const uint64_t args[6]) {
+    KernelTimespec new_val[2], old_val[2];
+    if (guest_memory_prefix(memory, (GuestAddress){args[2]}, sizeof(new_val), GUEST_READ) != sizeof(new_val))
+        return -LINUX_EFAULT;
+    if (args[3] && guest_memory_prefix(memory, (GuestAddress){args[3]}, sizeof(old_val), GUEST_WRITE) != sizeof(old_val))
+        return -LINUX_EFAULT;
+    memcpy(new_val, guest_memory_data(memory, args[2]), sizeof(new_val));
+    int64_t rc = kernel_timerfd_settime(files, (int)(uint32_t)args[0], (int)(uint32_t)args[1], new_val,
+                                        args[3] ? old_val : NULL);
+    if (rc == 0 && args[3])
+        memcpy(guest_memory_data(memory, args[3]), old_val, sizeof(old_val));
+    return rc;
+}
+
+int64_t kernel_timerfd_gettime_guest(GuestFdTable *files, const GuestMemory *memory, const uint64_t args[6]) {
+    KernelTimespec cur_val[2];
+    if (guest_memory_prefix(memory, (GuestAddress){args[1]}, sizeof(cur_val), GUEST_WRITE) != sizeof(cur_val))
+        return -LINUX_EFAULT;
+    int64_t rc = kernel_timerfd_gettime(files, (int)(uint32_t)args[0], cur_val);
+    if (rc == 0)
+        memcpy(guest_memory_data(memory, args[1]), cur_val, sizeof(cur_val));
+    return rc;
+}
+
 // ============================================================================
 // 3. Unified KernelEpoll + Dual-Path Windows Wakeup (CV vs WSAPoll+self-wake)
 // ============================================================================

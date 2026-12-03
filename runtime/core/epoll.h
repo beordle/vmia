@@ -2,6 +2,7 @@
 #define ELF_RUNTIME_CORE_EPOLL_H
 
 #include "fd_events.h"
+#include "guest.h"
 #include "fd_table.h"
 #include "waiter.h"
 
@@ -58,6 +59,9 @@ void kernel_epoll_on_file_destroy(KernelEpollRegistry *reg, const GuestFileDescr
 // Pure core eventfd2 & timerfd (zero host pipes, zero background threads).
 int64_t kernel_eventfd_create(GuestFdTable *table, uint32_t initial, unsigned flags);
 int64_t kernel_timerfd_create(GuestFdTable *table, int clockid, unsigned flags);
+// timerfd_settime and timerfd_gettime with the guest's arguments, in the guest's memory.
+int64_t kernel_timerfd_settime_guest(GuestFdTable *files, const GuestMemory *memory, const uint64_t args[6]);
+int64_t kernel_timerfd_gettime_guest(GuestFdTable *files, const GuestMemory *memory, const uint64_t args[6]);
 int64_t kernel_timerfd_settime(GuestFdTable *table, int fd, int flags,
                                const KernelTimespec new_val[2], KernelTimespec old_val[2]);
 int64_t kernel_timerfd_gettime(GuestFdTable *table, int fd, KernelTimespec cur_val[2]);

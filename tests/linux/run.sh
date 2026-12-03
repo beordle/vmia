@@ -243,6 +243,75 @@ else
     printf 'net: skipped (no python3 for the SOCKS5 server)\n'
 fi
 
+# Snapshots (runtime/refactor/11-snapshot.md): a guest is snapshotted through its control FIFO,
+# killed, and restored in a new worker, where it goes on. Each runs on a named CPU baseline, which
+# a snapshot needs.
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/snapshot.c" -o "$out/snapshot"
+"${CC:-cc}" -O1 -pthread "$here/snapshot.c" -o "$out/snapshot_dynamic"
+# Waits up to 10 seconds for a line matching PATTERN in FILE.
+wait_line() { # file pattern
+    tries=0
+    until grep -q -- "$2" "$1" 2>/dev/null; do
+        tries=$((tries + 1))
+        [ "$tries" -le 200 ] || return 1
+        sleep 0.05
+    done
+}
+# Runs a guest until it prints READY, asks for a snapshot in $out/NAME.snap, and kills it once the
+# snapshot is whole, or once it said why it took none (NAME-run.err).
+snapshot_run() { # name ready command...
+    name=$1 ready=$2
+    shift 2
+    rm -f "$out/$name.snap" "$out/$name.ctl"
+    env ELFRUN_CONTROL="$out/$name.ctl" "$@" >"$out/$name-run.out" 2>"$out/$name-run.err" </dev/null &
+    guest=$!
+    wait_line "$out/$name-run.out" "$ready" &&
+        timeout 10 sh -c 'echo "snapshot $1" >"$2"' sh "$out/$name.snap" "$out/$name.ctl"
+    tries=0
+    until [ -f "$out/$name.snap" ] || grep -q 'no snapshot' "$out/$name-run.err" || [ "$tries" -gt 200 ]; do
+        tries=$((tries + 1))
+        sleep 0.05
+    done
+    kill -9 "$guest" 2>/dev/null || :
+    wait "$guest" 2>/dev/null || :
+}
+for engine in shadow aot; do
+    for program in snapshot snapshot_dynamic; do
+        # A counting loop goes on from where it was, and its monotonic clock never goes back.
+        test_name=$engine-$program-counter
+        snapshot_run "$test_name" 'count 10' env ELFRUN_ENGINE=$engine ELFRUN_CPU=x86-64-v2 "$worker" "$out/$program" counter 60
+        expect "$test_name" 0 env ELFRUN_ENGINE=$engine "$worker" --restore "$out/$test_name.snap"
+        expect_line "$test_name" stdout 'count 59'
+        expect_line "$test_name" stdout done
+        if grep -qx 'count 0' "$out/$test_name.out"; then
+            printf '%s: FAILED (the restored process started over)\n' "$test_name"
+            failed="$failed $test_name-continued"
+        fi
+    done
+    # A pipe with bytes in it, an eventfd, a timerfd, an epoll instance and a thread blocked in read().
+    test_name=$engine-snapshot-state
+    rm -f "$out/$test_name.go"
+    snapshot_run "$test_name" ready env ELFRUN_ENGINE=$engine ELFRUN_CPU=x86-64-v2 "$worker" "$out/snapshot" state "$out/$test_name.go"
+    touch "$out/$test_name.go"
+    expect "$test_name" 0 env ELFRUN_ENGINE=$engine "$worker" --restore "$out/$test_name.snap"
+    for line in 'thread read 9: unblocked' 'pipe held 10: held bytes' 'epoll 1 0x5eed' 'eventfd 7' 'timerfd fired' PASSED; do
+        expect_line "$test_name" stdout "$line"
+    done
+done
+# What a snapshot cannot hold is refused, and the guest goes on: another process, and the host's
+# own CPU unless the snapshot may restore only on this CPU.
+test_name=snapshot-other-process
+snapshot_run "$test_name" started env ELFRUN_CPU=x86-64-v2 "$worker" /bin/sh -c 'sleep 2 & echo started; wait'
+expect_line "$test_name-run" stderr 'elfrun-linux: no snapshot: the instance has another process (pid [0-9]*): .*'
+test_name=snapshot-host-cpu
+snapshot_run "$test_name" 'count 5' env ELFRUN_CPU=host "$worker" "$out/snapshot" counter 60
+expect_line "$test_name-run" stderr 'elfrun-linux: no snapshot: the guest sees the host.s own CPU: .*'
+test_name=snapshot-same-cpu
+snapshot_run "$test_name" 'count 5' env ELFRUN_CPU=host ELFRUN_SNAPSHOT_SAME_CPU=1 "$worker" "$out/snapshot" counter 60
+expect "$test_name" 0 "$worker" --restore "$out/$test_name.snap"
+expect_line "$test_name" stdout done
+expect snapshot-missing 125 "$worker" --restore "$out/does-not-exist.snap"
+
 expect worker-usage 2 "$worker"
 expect worker-missing-program 125 "$worker" "$out/does-not-exist"
 

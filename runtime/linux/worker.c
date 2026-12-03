@@ -58,6 +58,7 @@
 #include "../abi/x86_64/context.h"
 #include "../core/abi_wire.h"
 #include "../core/clock.h"
+#include "../core/epoll.h"
 #include "../core/errno_map.h"
 #include "../core/guest.h"
 #include "../core/host.h"
@@ -642,7 +643,7 @@ static int64_t clone_thread(LinuxGuestThread *parent, const uint64_t args[6]) {
 }
 
 // Runs `child` on a new host thread, which waits for the process lock before it runs guest code,
-// and links it into the process. Returns its tid, or a negative Linux errno with `child` freed.
+// and links it into the process. Returns its host tid, or a negative Linux errno with `child` freed.
 static int64_t start_thread(WorkerThread *child) {
     int error = 0;
     ThreadStart start = {.thread = child};
@@ -854,6 +855,9 @@ static int64_t operation(KernelTask *task, GuestOperation op, const uint64_t arg
     case GUEST_FORK: return fork_process(task, args);
     case GUEST_EXECVE: return exec_program(task, args);
     case GUEST_PIPE: return make_pipe(args[0], args[1]);
+    case GUEST_TIMERFD_CREATE: return kernel_timerfd_create(&worker.files, (int)(uint32_t)args[0], (unsigned)args[1]);
+    case GUEST_TIMERFD_SET: return kernel_timerfd_settime_guest(&worker.files, memory(), args);
+    case GUEST_TIMERFD_GET: return kernel_timerfd_gettime_guest(&worker.files, memory(), args);
     case GUEST_CLOCK_GETTIME: case GUEST_CLOCK_GETRES: case GUEST_GETTIMEOFDAY: case GUEST_TIME:
         return linux_clock_operation(memory(), op, args, sample_clock);
     case GUEST_NANOSLEEP: return blocking_syscall(task, SYS_nanosleep, args);
@@ -1163,17 +1167,29 @@ static void take_snapshot(const char *path, int then_exit) {
 
 // The control thread: reads commands from the FIFO, one a line. It takes no signal: the guest's go
 // to its own threads.
+// It reads with read(), not stdio: a fork flushes every stdio stream (fork_host), and would wait
+// for one this thread sleeps reading from.
 static void *control_main(void *argument) {
-    FILE *commands = argument;
+    int fd = (int)(intptr_t)argument;
     kernel_current = &control_task; // what the waits it makes let go of (HostThread.wait_signal)
     char line[KERNEL_PATH_MAX + 32];
-    while (fgets(line, sizeof(line), commands)) {
-        line[strcspn(line, "\n")] = 0;
-        if (!strncmp(line, "snapshot ", 9)) take_snapshot(line + 9, 0);
-        else if (!strncmp(line, "snapshot-exit ", 14)) take_snapshot(line + 14, 1);
-        else if (*line) fprintf(stderr, "elfrun-linux: unknown control command: %s\n", line);
+    size_t used = 0;
+    for (;;) {
+        ssize_t count = read(fd, line + used, sizeof(line) - 1 - used);
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) return NULL;
+        used += (size_t)count;
+        char *end;
+        while ((end = memchr(line, '\n', used))) {
+            *end = 0;
+            if (!strncmp(line, "snapshot ", 9)) take_snapshot(line + 9, 0);
+            else if (!strncmp(line, "snapshot-exit ", 14)) take_snapshot(line + 14, 1);
+            else if (*line) fprintf(stderr, "elfrun-linux: unknown control command: %s\n", line);
+            used -= (size_t)(end + 1 - line);
+            memmove(line, end + 1, used);
+        }
+        if (used == sizeof(line) - 1) used = 0; // a line longer than any command
     }
-    return NULL;
 }
 
 // ELFRUN_CONTROL names the control FIFO, which the worker makes when it is not there.
@@ -1183,13 +1199,12 @@ static void start_control(void) {
     if (mkfifo(path, 0600) && errno != EEXIST) fail("cannot make the control FIFO (ELFRUN_CONTROL)");
     // Open for writing too, so that the FIFO never reads as ended between two writers.
     int fd = open(path, O_RDWR | O_CLOEXEC);
-    FILE *commands = fd < 0 ? NULL : fdopen(fd, "r");
-    if (!commands) fail("cannot open the control FIFO (ELFRUN_CONTROL)");
+    if (fd < 0) fail("cannot open the control FIFO (ELFRUN_CONTROL)");
     sigset_t all, previous;
     sigfillset(&all);
     pthread_sigmask(SIG_SETMASK, &all, &previous);
     pthread_t thread;
-    int error = pthread_create(&thread, NULL, control_main, commands);
+    int error = pthread_create(&thread, NULL, control_main, (void *)(intptr_t)fd);
     pthread_sigmask(SIG_SETMASK, &previous, NULL);
     if (error) fail("cannot start the control thread");
     pthread_detach(thread);
