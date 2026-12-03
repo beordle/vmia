@@ -1503,6 +1503,8 @@ static void start_restored_threads(void) {
     worker.main_thread.guest.tid = (uint32_t)gettid();
     worker.live_threads = 1;
     kernel_task_link(&worker.main_thread.task);
+    // The process, then its first thread here, which is not the process's own when that one ended.
+    kernel_ptable_set_host(processes(), worker.process.pid, getpid(), 0);
     kernel_ptable_set_host(processes(), worker.main_thread.task.tid, getpid(), gettid());
     for (size_t i = 1; i < restoring.count; ++i) {
         int32_t tid = restoring.threads[i]->task.tid;

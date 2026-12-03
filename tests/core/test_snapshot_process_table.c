@@ -1,0 +1,235 @@
+// The PROCESS_TABLE section (core/snapshot_process_table.h): version 1 reads back as the table it
+// was written from, less what belonged to the old host; version 0 in both layouts it had (table
+// versions 2 and 3) reads into this build's table, a table version 2 record taking the identity a
+// fresh process gets on the restoring worker; and damaged payloads are refused.
+
+#include "check.h"
+#include "errno_map.h"
+#include "snapshot_process_table.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+enum { SECTION = 7, SIGCHLD_ = 17 };
+
+typedef struct {
+    unsigned char *data;
+    size_t size;
+} Stream;
+
+static int collect(void *context, const void *data, size_t size) {
+    Stream *stream = context;
+    unsigned char *grown = realloc(stream->data, stream->size + size);
+    if (!grown) return -LINUX_ENOMEM;
+    memcpy(grown + stream->size, data, size);
+    stream->data = grown;
+    stream->size += size;
+    return 0;
+}
+
+static KernelPidTable *empty_table(void) {
+    KernelPidTable *table = calloc(1, sizeof(*table));
+    kernel_ptable_format(table);
+    return table;
+}
+
+// Reads `size` bytes of payload of `version` into a new table; its result in *error.
+static KernelPidTable *read_payload(const void *data, size_t size, uint32_t version, int *error) {
+    SnapshotReader in = {.data = data, .size = size};
+    KernelPidTable *table = empty_table();
+    const char *why = NULL;
+    *error = kernel_snapshot_get_process_table(&in, version, table, &why);
+    CHECK(why != NULL);
+    return table;
+}
+
+static void check_version_1(void) {
+    KernelIdentity identity = {1000, 100, 1};
+    kernel_identity_configure(&identity);
+    KernelProcessTable table;
+    KernelPidTable *records = empty_table();
+    kernel_ptable_attach(&table, records, NULL, NULL);
+    kernel_ptable_set_identity(&table, &identity);
+    CHECK_EQ(kernel_ptable_add_process(&table, 0, 0, SIGCHLD_, 500, 501, "/bin/init"), 1);
+    CHECK_EQ(kernel_ptable_add_process(&table, 0, 1, SIGCHLD_, 600, 601, NULL), 2);
+    CHECK_EQ(kernel_ptable_add_thread(&table, 2, 602), 3);
+    static const char cmdline[] = "sh\0-c\0true";
+    char *argv[] = {"sh", "-c", "true"};
+    CHECK_EQ(kernel_ptable_set_program(&table, 2, "sh", "/bin/sh", 3, argv), 0);
+    CHECK_EQ(kernel_ptable_set_robust_list(&table, 3, 0x7fff1230), 0);
+    KernelCredentials cred = kernel_cred_make(1000, 100);
+    cred.ngroups = 2;
+    cred.groups[0] = 10, cred.groups[1] = 20;
+    CHECK_EQ(kernel_ptable_set_cred(&table, 3, &cred), 0);
+    records->terminals[0] = (KernelPidTerminal){5, 1, 1, 0};
+    records->records[0].flags |= KERNEL_PID_HOST_GONE;
+
+    Stream stream = {0};
+    SnapshotWriter writer;
+    snapshot_writer_init(&writer, collect, &stream);
+    snapshot_begin(&writer, SECTION, 0);
+    kernel_snapshot_put_process_table(&writer, records);
+    snapshot_end(&writer);
+    CHECK_EQ(snapshot_writer_finish(&writer), 0);
+    snapshot_writer_release(&writer);
+
+    SnapshotReader reader, payload;
+    uint32_t type, flags;
+    CHECK_EQ(snapshot_reader_init(&reader, stream.data, stream.size), 0);
+    CHECK_EQ(snapshot_next(&reader, &type, &flags, &payload), 1);
+    // A few kilobytes, not the table's memory.
+    CHECK(payload.size < 2048);
+    int error;
+    KernelPidTable *back = read_payload(payload.data, payload.size, SNAPSHOT_PROCESS_TABLE_VERSION, &error);
+    CHECK_EQ(error, 0);
+    CHECK_EQ(back->standard_uid, 1000);
+    CHECK_EQ(back->standard_gid, 100);
+    CHECK_EQ(back->flags, KERNEL_PID_TABLE_SETUID);
+    CHECK_EQ(back->last, records->last);
+    CHECK(!memcmp(&back->terminals[0], &records->terminals[0], sizeof(back->terminals[0])));
+    KernelProcessTable restored;
+    kernel_ptable_attach(&restored, back, NULL, NULL);
+    for (int32_t id = 1; id <= 3; ++id) {
+        KernelPidRecord was, now;
+        CHECK_EQ(kernel_ptable_get(&table, id, &was), 0);
+        CHECK_EQ(kernel_ptable_get(&restored, id, &now), 0);
+        CHECK_EQ(now.tgid, was.tgid);
+        CHECK_EQ(now.parent, was.parent);
+        CHECK_EQ(now.pgid, was.pgid);
+        CHECK_EQ(now.sid, was.sid);
+        CHECK_EQ(now.kind, was.kind);
+        CHECK_EQ(now.state, was.state);
+        CHECK(now.start_ns == was.start_ns && now.robust_list == was.robust_list);
+        CHECK(!strcmp(now.comm, was.comm));
+        CHECK(!memcmp(&now.cred, &was.cred, sizeof(now.cred)));
+        // The old host's: its identities, and whether its process is gone.
+        CHECK(now.host == 0 && now.host_thread == 0 && !(now.flags & KERNEL_PID_HOST_GONE));
+    }
+    KernelPidView view;
+    CHECK_EQ(kernel_ptable_view(&restored, 2, &view), 0);
+    CHECK(!strcmp(view.program.exe, "/bin/sh"));
+    CHECK_EQ(view.program.cmdline_length, sizeof(cmdline));
+    CHECK(!memcmp(view.program.cmdline, cmdline, sizeof(cmdline)));
+
+    // Cut short anywhere, it is refused.
+    for (size_t size = 0; size < payload.size; size += 7) {
+        KernelPidTable *cut = read_payload(payload.data, size, SNAPSHOT_PROCESS_TABLE_VERSION, &error);
+        CHECK_EQ(error, -LINUX_EINVAL);
+        free(cut);
+    }
+    free(back);
+    free(records);
+    free(stream.data);
+}
+
+// ---- Version 0, as builds of table versions 2 and 3 wrote it ---------------------------------------
+
+static void le32(unsigned char *at, uint32_t value) {
+    for (int i = 0; i < 4; ++i) at[i] = (unsigned char)(value >> (8 * i));
+}
+
+static void le64(unsigned char *at, uint64_t value) {
+    le32(at, (uint32_t)value);
+    le32(at + 4, (uint32_t)(value >> 32));
+}
+
+// A table's memory in the layout of table version `version` (2: 104-byte records, 3: 320), with
+// process 1 (uid 77 in version 3) and its thread 2 running, and terminal 5 of session 1.
+static unsigned char *raw_table(uint32_t version, size_t *size) {
+    size_t record_size = version == 2 ? 104 : 320, records = 32 + 64 * 16, programs = records + 1024 * record_size;
+    *size = programs + 1024 * 520;
+    unsigned char *data = calloc(1, *size);
+    le32(data, 0x50544b45);
+    le32(data + 4, version);
+    le32(data + 8, (uint32_t)*size);
+    le32(data + 12, version == 2 ? 0 : KERNEL_PID_TABLE_SETUID);
+    le32(data + 16, 1); // a lock its holder left
+    le32(data + 20, 2);
+    if (version == 3) le32(data + 24, 77), le32(data + 28, 7);
+    le32(data + 32, 5), le32(data + 36, 1), le32(data + 40, 1);
+    for (int32_t id = 1; id <= 2; ++id) {
+        unsigned char *record = data + records + (size_t)(id - 1) * record_size;
+        le32(record, (uint32_t)id);
+        le32(record + 4, 1);
+        le32(record + 8, 0);
+        le32(record + 12, 1), le32(record + 16, 1), le32(record + 20, id == 1 ? 5 : 0);
+        record[24] = KERNEL_PID_RUNNING;
+        record[25] = id == 1 ? KERNEL_PID_PROCESS : KERNEL_PID_THREAD;
+        record[26] = SIGCHLD_;
+        record[27] = KERNEL_PID_HOST_GONE;
+        le32(record + 32, 9);    // events
+        le64(record + 40, 4321); // host
+        le64(record + 72, 1000u * (uint32_t)id);
+        memcpy(record + 80, "counter", 7);
+        le64(record + 96, id == 2 ? 0x7fff0000 : 0);
+        if (version == 3) {
+            for (int i = 0; i < 8; ++i) le32(record + 104 + 4 * i, 77);
+            le64(record + 136 + 3 * 8, ~0ull); // the bounding set
+            le32(record + 184, 1);
+            le32(record + 192, 7);
+        }
+    }
+    unsigned char *program = data + programs;
+    le32(program, 4);
+    memcpy(program + 8, "/bin/counter", 12);
+    memcpy(program + 8 + 256, "ctr", 4);
+    return data;
+}
+
+static void check_version_0(uint32_t table_version) {
+    KernelIdentity identity = {4242, 4243, 0};
+    kernel_identity_configure(&identity);
+    size_t size;
+    unsigned char *data = raw_table(table_version, &size);
+    int error;
+    KernelPidTable *table = read_payload(data, size, 0, &error);
+    CHECK_EQ(error, 0);
+    CHECK_EQ(table->last, 2);
+    CHECK_EQ(table->lock, 0);
+    CHECK_EQ(table->terminals[0].id, 5);
+    KernelProcessTable restored;
+    kernel_ptable_attach(&restored, table, NULL, NULL);
+    KernelPidRecord record;
+    CHECK_EQ(kernel_ptable_get(&restored, 1, &record), 0);
+    CHECK(!strcmp(record.comm, "counter") && record.terminal == 5 && record.start_ns == 1000);
+    CHECK(record.host == 0 && !(record.flags & KERNEL_PID_HOST_GONE) && record.events == 0);
+    KernelPidRecord thread;
+    CHECK_EQ(kernel_ptable_get(&restored, 2, &thread), 0);
+    CHECK(thread.kind == KERNEL_PID_THREAD && thread.tgid == 1 && thread.robust_list == 0x7fff0000);
+    KernelPidView view;
+    CHECK_EQ(kernel_ptable_view(&restored, 1, &view), 0);
+    CHECK(!strcmp(view.program.exe, "/bin/counter") && view.program.cmdline_length == 4);
+    if (table_version == 2) {
+        // No credentials, no instance identity: this worker's.
+        CHECK(!memcmp(&record.cred, kernel_cred_initial(), sizeof(record.cred)));
+        CHECK(!memcmp(&thread.cred, kernel_cred_initial(), sizeof(thread.cred)));
+        CHECK_EQ(record.cred.uid, 4242);
+        CHECK_EQ(table->standard_uid, 4242);
+        CHECK_EQ(table->standard_gid, 4243);
+        CHECK_EQ(table->flags, 0);
+    } else {
+        CHECK(record.cred.uid == 77 && record.cred.fsgid == 77 && record.cred.cap_bounding == ~0ull);
+        CHECK(record.cred.ngroups == 1 && record.cred.groups[0] == 7);
+        CHECK_EQ(table->standard_uid, 77);
+        CHECK_EQ(table->standard_gid, 7);
+        CHECK_EQ(table->flags, KERNEL_PID_TABLE_SETUID);
+    }
+    free(table);
+
+    // A size that is not the layout's, and a table version that never was.
+    table = read_payload(data, size - 1, 0, &error);
+    CHECK_EQ(error, -LINUX_EINVAL);
+    free(table);
+    le32(data + 4, 4);
+    table = read_payload(data, size, 0, &error);
+    CHECK_EQ(error, -LINUX_EINVAL);
+    free(table);
+    free(data);
+}
+
+int main(void) {
+    check_version_1();
+    check_version_0(2);
+    check_version_0(3);
+    return check_result();
+}

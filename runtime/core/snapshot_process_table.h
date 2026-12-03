@@ -1,0 +1,45 @@
+#ifndef ELF_RUNTIME_CORE_SNAPSHOT_PROCESS_TABLE_H
+#define ELF_RUNTIME_CORE_SNAPSHOT_PROCESS_TABLE_H
+
+// The PROCESS_TABLE section of a snapshot (refactor/11-snapshot.md, "进程表和身份"): what the
+// instance's process table (core/process_table.h) holds, written field by field, which a restore
+// makes into the table of the restoring build, whatever that build's memory layout is.
+//
+// Version 1 (this build's):
+//   u32 standard uid, u32 standard gid, u32 flags (KERNEL_PID_TABLE_*), i32 the last id handed out
+//   u32 count, then that many terminals, each a nested record: u32 id, i32 sid, i32 foreground
+//   u32 count, then that many processes and threads, each a nested record:
+//     i32 id, tgid, parent, pgid, sid; u32 terminal; u8 state, kind, exit signal, flags (KERNEL_PID_*);
+//     i32 status; u64 user ns, system ns, start ns, robust list head; string comm;
+//     credentials: u32 uid, euid, suid, fsuid, gid, egid, sgid, fsgid; u64 inheritable, permitted,
+//     effective, bounding and ambient capabilities; u32 securebits; u8 no_new_privs; u32 ngroups,
+//     then the groups (u32 each);
+//     the program others see (KernelPidProgram): string exe, u32 size, then the cmdline bytes
+// Nested records grow at their end (snapshot_open_record). Host identities are never written: the
+// restoring worker gives each process and thread its own (kernel_ptable_set_host); nor the wake-up
+// counters, nor KERNEL_PID_HOST_GONE, which are about the host the table lived on.
+//
+// Version 0 was the table's memory as it was (KernelPidTable with its magic, version and size),
+// which two builds laid out differently: table version 2, with 104-byte records and no credentials
+// (from c5f142a until 0289191), and table version 3, with 320-byte records and credentials (from
+// 0289191). Both layouts are written down here as they were and read into this build's table.
+//
+// Upgrades. What an older form lacks gets what a fresh process would get on the restoring worker:
+// a table version 2 record has no credentials, so each process and thread starts with the
+// identity this worker's --user (ELFRUN_USER) gives a first process, root by default
+// (kernel_cred_initial); and the table has no standard user or set-ID setting, so it takes this
+// worker's (kernel_identity).
+
+#include "process_table.h"
+#include "snapshot.h"
+
+enum { SNAPSHOT_PROCESS_TABLE_VERSION = 1 };
+
+// Writes the payload of a PROCESS_TABLE section of version SNAPSHOT_PROCESS_TABLE_VERSION.
+void kernel_snapshot_put_process_table(SnapshotWriter *out, const KernelPidTable *table);
+
+// Reads a payload of version `version` (at most SNAPSHOT_PROCESS_TABLE_VERSION) into `table`,
+// which kernel_ptable_format made empty. 0, or -LINUX_EINVAL with *why saying what is wrong.
+int kernel_snapshot_get_process_table(SnapshotReader *in, uint32_t version, KernelPidTable *table, const char **why);
+
+#endif
