@@ -52,6 +52,7 @@ core/sys_file.c
 core/sys_task.c
 core/sys_exec.c
 core/sys_signal.c
+core/fasync.c
 core/file_io.c
 core/fd_events.c
 core/socket.c
