@@ -158,7 +158,7 @@ static const char *load_interpreter_segments(const ElfImage *image, const unsign
         if (i && top > start) return "interpreter segments overlap at page granularity";
         if (start < bottom) bottom = start;
         top = end;
-        regions[i] = (GuestRegion){{start}, end - start, seg.permissions};
+        regions[i] = (GuestRegion){.start = {start}, .size = end - start, .permissions = seg.permissions};
     }
     if (top <= bottom) return "invalid interpreter segment range";
     unsigned char *storage = mmap(NULL, top - bottom, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
@@ -217,7 +217,7 @@ const char *fixed_native_install(GuestMemory *memory, const ElfImage *program, c
             if (i && top > start) { free(regions); return "ELF segments overlap at worker page granularity"; }
             if (start < bottom) bottom = start;
             top = end;
-            regions[i] = (GuestRegion){{start}, end - start, seg.permissions};
+            regions[i] = (GuestRegion){.start = {start}, .size = end - start, .permissions = seg.permissions};
         }
         if (top <= bottom || top > FN_LOW_WINDOW) {
             free(regions);
@@ -305,7 +305,7 @@ const char *fixed_native_install(GuestMemory *memory, const ElfImage *program, c
             mprotect(vdso_page, page, PROT_READ);
             vdso_addr.value = (uintptr_t)vdso_page;
             darwin_guest_process()->vdso_sigreturn = guest_vdso_arm64_sigreturn(vdso_addr).value;
-            regions[count] = (GuestRegion){vdso_addr, page, GUEST_READ | GUEST_EXEC};
+            regions[count] = (GuestRegion){.start = vdso_addr, .size = page, .permissions = GUEST_READ | GUEST_EXEC};
             memory->region_count = count + 1;
         } else {
             munmap(vdso_page, page);
@@ -316,7 +316,7 @@ const char *fixed_native_install(GuestMemory *memory, const ElfImage *program, c
     if (stack == MAP_FAILED || mprotect(stack + page, FN_TRANSLATED_STACK_SIZE, PROT_READ | PROT_WRITE))
         return "cannot allocate guest stack";
     stack += page;
-    memory->stack = (GuestRegion){{(uintptr_t)stack}, FN_TRANSLATED_STACK_SIZE, GUEST_READ | GUEST_WRITE};
+    memory->stack = (GuestRegion){.start = {(uintptr_t)stack}, .size = FN_TRANSLATED_STACK_SIZE, .permissions = GUEST_READ | GUEST_WRITE};
     unsigned char random[16];
     arc4random_buf(random, sizeof(random));
     // The guest is shown the CPU the translator's ID registers also show.

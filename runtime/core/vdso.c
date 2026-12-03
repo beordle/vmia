@@ -1,11 +1,14 @@
 #include "vdso.h"
 #include "clock.h"
 #include "elf_format.h"
+#include "host_sync.h"
+#include "mm.h"
 
 #include <stdatomic.h>
 #include <string.h>
 
-enum { ARM_SIGRETURN = 3, MAX_EXPORTS = 4, STUB_BYTES = 16, FAST_CLOCK_WORDS = 48, DYNAMIC_ENTRIES = 10 };
+enum { ARM_SIGRETURN = 3, MAX_EXPORTS = 4, STUB_BYTES = 16, FAST_CLOCK_WORDS = 48, DYNAMIC_ENTRIES = 10,
+       X86_CLOCK_BYTES = 320 };
 enum { SH_TEXT = 1, SH_STRINGS, SH_SYMBOLS, SH_HASH, SH_VERSIONS, SH_DEFINITIONS, SH_DYNAMIC, SH_NAMES, SH_COUNT };
 enum { SHT_PROGBITS = 1, SHT_STRTAB = 3, SHT_HASH = 5, SHT_DYNAMIC = 6,
        SHT_VERDEF = 0x6ffffffd, SHT_VERSYM = 0x6fffffff };
@@ -33,6 +36,7 @@ typedef struct {
     Dynamic dynamic[DYNAMIC_ENTRIES];
     char section_names[96];
     ElfSectionHeader sections[SH_COUNT];
+    unsigned char x86_clock[X86_CLOCK_BYTES]; // version 1: the x86-64 fast clocks
 } Vdso;
 
 _Static_assert(sizeof(VersionDefinition) == 28,
@@ -43,9 +47,13 @@ _Static_assert(VDSO_VVAR_OFFSET + sizeof(VdsoClockData) <= 4096, "vDSO + vvar fi
 // built it, and the restoring build finds its stubs (guest_vdso_trap, guest_vdso_arm64_sigreturn)
 // and writes its data page (guest_vdso_set_clock) at these offsets.
 _Static_assert(offsetof(Vdso, code) == 176 && offsetof(Vdso, fast_clock) == 240, "the vDSO's code stays put");
-_Static_assert(offsetof(VdsoClockData, mult) == 8 && offsetof(VdsoClockData, mono_base_cnt) == 24 &&
-                   offsetof(VdsoClockData, rt_offset_ns) == 40 && offsetof(VdsoClockData, freq_hz) == 48,
+_Static_assert(offsetof(VdsoClockData, mult) == 8 && offsetof(VdsoClockData, shift) == 16 &&
+                   offsetof(VdsoClockData, mono_base_cnt) == 24 && offsetof(VdsoClockData, mono_base_ns) == 32 &&
+                   offsetof(VdsoClockData, rt_offset_ns) == 40 && offsetof(VdsoClockData, freq_hz) == 48 &&
+                   offsetof(VdsoClockData, version) == 56,
                "the vDSO data page's layout stays put");
+// Version 1 (VDSO_VERSION): the x86-64 fast clocks, whose code below is laid out for this offset.
+_Static_assert(offsetof(Vdso, x86_clock) == 0x670, "the x86-64 fast clocks stay put");
 
 static uint32_t elf_hash(const char *name) {
     uint32_t hash = 0;
@@ -160,6 +168,116 @@ static size_t emit_arm64_fast_clock(uint32_t *out) {
     return i * sizeof(uint32_t);
 }
 
+// The x86-64 fast clocks of version 1 (VDSO_VERSION), at OFFSET(x86_clock) = 0x670. `now` reads
+// the data page under its seqlock (`lfence; rdtsc`, scaled by mult >> shift from mono_base_cnt,
+// plus rt_offset_ns for realtime when r11d is 1) and splits the nanoseconds into seconds (rax) and
+// nanoseconds (rcx), with CF set when the page is off. Each function falls back to its
+// system-call stub (code[i]) for what the page does not serve: other clocks, a NULL timespec, a
+// timezone, the page off. Assembled from this listing; the addresses are the page's offsets.
+static const unsigned char x86_clock[] = {
+    // now (0x670):
+    0x4c, 0x8d, 0x05, 0x89, 0x01, 0x00, 0x00,                // 670: lea 0x189(%rip),%r8
+    0x45, 0x8b, 0x08,                                        // 677: mov (%r8),%r9d
+    0x41, 0xf6, 0xc1, 0x01,                                  // 67a: test $0x1,%r9b
+    0x75, 0x60,                                              // 67e: jne 6e0 <now+0x70>
+    0x41, 0x83, 0x78, 0x04, 0x00,                            // 680: cmpl $0x0,0x4(%r8)
+    0x74, 0x5d,                                              // 685: je 6e4 <now+0x74>
+    0x0f, 0xae, 0xe8,                                        // 687: lfence
+    0x0f, 0x31,                                              // 68a: rdtsc
+    0x48, 0xc1, 0xe2, 0x20,                                  // 68c: shl $0x20,%rdx
+    0x48, 0x09, 0xd0,                                        // 690: or %rdx,%rax
+    0x49, 0x2b, 0x40, 0x18,                                  // 693: sub 0x18(%r8),%rax
+    0x73, 0x02,                                              // 697: jae 69b <now+0x2b>
+    0x31, 0xc0,                                              // 699: xor %eax,%eax
+    0x49, 0xf7, 0x60, 0x08,                                  // 69b: mulq 0x8(%r8)
+    0x41, 0x8b, 0x48, 0x10,                                  // 69f: mov 0x10(%r8),%ecx
+    0x48, 0x0f, 0xad, 0xd0,                                  // 6a3: shrd %cl,%rdx,%rax
+    0x49, 0x03, 0x40, 0x20,                                  // 6a7: add 0x20(%r8),%rax
+    0x45, 0x85, 0xdb,                                        // 6ab: test %r11d,%r11d
+    0x74, 0x04,                                              // 6ae: je 6b4 <now+0x44>
+    0x49, 0x03, 0x40, 0x28,                                  // 6b0: add 0x28(%r8),%rax
+    0x45, 0x3b, 0x08,                                        // 6b4: cmp (%r8),%r9d
+    0x75, 0xbe,                                              // 6b7: jne 677 <now+0x7>
+    0x48, 0x89, 0xc1,                                        // 6b9: mov %rax,%rcx
+    0x48, 0xc1, 0xe8, 0x09,                                  // 6bc: shr $0x9,%rax
+    0x48, 0xba, 0x53, 0x5a, 0x9b, 0xa0, 0x2f, 0xb8, 0x44, 0x00, // 6c0: movabs $0x44b82fa09b5a53,%rdx
+    0x48, 0xf7, 0xe2,                                        // 6ca: mul %rdx
+    0x48, 0x89, 0xd0,                                        // 6cd: mov %rdx,%rax
+    0x48, 0xc1, 0xe8, 0x0b,                                  // 6d0: shr $0xb,%rax
+    0x48, 0x69, 0xd0, 0x00, 0xca, 0x9a, 0x3b,                // 6d4: imul $0x3b9aca00,%rax,%rdx
+    0x48, 0x29, 0xd1,                                        // 6db: sub %rdx,%rcx
+    0xf8,                                                    // 6de: clc
+    0xc3,                                                    // 6df: ret
+    0xf3, 0x90,                                              // 6e0: pause
+    0xeb, 0x93,                                              // 6e2: jmp 677 <now+0x7>
+    0xf9,                                                    // 6e4: stc
+    0xc3,                                                    // 6e5: ret
+    // clock_gettime (0x6e6):
+    0x83, 0xff, 0x07,                                        // 6e6: cmp $0x7,%edi
+    0x77, 0x2e,                                              // 6e9: ja 719 <clock_gettime+0x33>
+    0xb8, 0xe3, 0x00, 0x00, 0x00,                            // 6eb: mov $0xe3,%eax
+    0x0f, 0xa3, 0xf8,                                        // 6f0: bt %edi,%eax
+    0x73, 0x24,                                              // 6f3: jae 719 <clock_gettime+0x33>
+    0x48, 0x85, 0xf6,                                        // 6f5: test %rsi,%rsi
+    0x74, 0x1f,                                              // 6f8: je 719 <clock_gettime+0x33>
+    0x41, 0xbb, 0x21, 0x00, 0x00, 0x00,                      // 6fa: mov $0x21,%r11d
+    0x41, 0x0f, 0xa3, 0xfb,                                  // 700: bt %edi,%r11d
+    0x41, 0x0f, 0x92, 0xc3,                                  // 704: setb %r11b
+    0xe8, 0x63, 0xff, 0xff, 0xff,                            // 708: call 670 <now>
+    0x72, 0x0a,                                              // 70d: jb 719 <clock_gettime+0x33>
+    0x48, 0x89, 0x06,                                        // 70f: mov %rax,(%rsi)
+    0x48, 0x89, 0x4e, 0x08,                                  // 712: mov %rcx,0x8(%rsi)
+    0x31, 0xc0,                                              // 716: xor %eax,%eax
+    0xc3,                                                    // 718: ret
+    0xe9, 0x92, 0xf9, 0xff, 0xff,                            // 719: jmp b0 <stub_gettime>
+    // gettimeofday (0x71e):
+    0x48, 0x85, 0xf6,                                        // 71e: test %rsi,%rsi
+    0x75, 0x29,                                              // 721: jne 74c <gettimeofday+0x2e>
+    0x48, 0x85, 0xff,                                        // 723: test %rdi,%rdi
+    0x74, 0x24,                                              // 726: je 74c <gettimeofday+0x2e>
+    0x41, 0xbb, 0x01, 0x00, 0x00, 0x00,                      // 728: mov $0x1,%r11d
+    0xe8, 0x3d, 0xff, 0xff, 0xff,                            // 72e: call 670 <now>
+    0x72, 0x17,                                              // 733: jb 74c <gettimeofday+0x2e>
+    0x48, 0x89, 0x07,                                        // 735: mov %rax,(%rdi)
+    0x48, 0x89, 0xc8,                                        // 738: mov %rcx,%rax
+    0x31, 0xd2,                                              // 73b: xor %edx,%edx
+    0xb9, 0xe8, 0x03, 0x00, 0x00,                            // 73d: mov $0x3e8,%ecx
+    0x48, 0xf7, 0xf1,                                        // 742: div %rcx
+    0x48, 0x89, 0x47, 0x08,                                  // 745: mov %rax,0x8(%rdi)
+    0x31, 0xc0,                                              // 749: xor %eax,%eax
+    0xc3,                                                    // 74b: ret
+    0xe9, 0x7f, 0xf9, 0xff, 0xff,                            // 74c: jmp d0 <stub_gettimeofday>
+    // time (0x751):
+    0x41, 0xbb, 0x01, 0x00, 0x00, 0x00,                      // 751: mov $0x1,%r11d
+    0xe8, 0x14, 0xff, 0xff, 0xff,                            // 757: call 670 <now>
+    0x72, 0x09,                                              // 75c: jb 767 <time+0x16>
+    0x48, 0x85, 0xff,                                        // 75e: test %rdi,%rdi
+    0x74, 0x03,                                              // 761: je 766 <time+0x15>
+    0x48, 0x89, 0x07,                                        // 763: mov %rax,(%rdi)
+    0xc3,                                                    // 766: ret
+    0xe9, 0x74, 0xf9, 0xff, 0xff,                            // 767: jmp e0 <stub_time>
+    // clock_getres (0x76c):
+    0x83, 0xff, 0x07,                                        // 76c: cmp $0x7,%edi
+    0x77, 0x2f,                                              // 76f: ja 7a0 <clock_getres+0x34>
+    0xb8, 0x83, 0x00, 0x00, 0x00,                            // 771: mov $0x83,%eax
+    0x0f, 0xa3, 0xf8,                                        // 776: bt %edi,%eax
+    0x73, 0x25,                                              // 779: jae 7a0 <clock_getres+0x34>
+    0x4c, 0x8d, 0x05, 0x7e, 0x00, 0x00, 0x00,                // 77b: lea 0x7e(%rip),%r8
+    0x41, 0x83, 0x78, 0x04, 0x00,                            // 782: cmpl $0x0,0x4(%r8)
+    0x74, 0x17,                                              // 787: je 7a0 <clock_getres+0x34>
+    0x48, 0x85, 0xf6,                                        // 789: test %rsi,%rsi
+    0x74, 0x0f,                                              // 78c: je 79d <clock_getres+0x31>
+    0x48, 0xc7, 0x06, 0x00, 0x00, 0x00, 0x00,                // 78e: movq $0x0,(%rsi)
+    0x48, 0xc7, 0x46, 0x08, 0x01, 0x00, 0x00, 0x00, // 795: movq $0x1,0x8(%rsi)
+    0x31, 0xc0,                                              // 79d: xor %eax,%eax
+    0xc3,                                                    // 79f: ret
+    0xe9, 0x1b, 0xf9, 0xff, 0xff,                            // 7a0: jmp c0 <stub_getres>
+};
+enum { X86_NOW = 0x670, X86_CLOCK_GETTIME = 0x6e6, X86_GETTIMEOFDAY = 0x71e, X86_TIME = 0x751, X86_CLOCK_GETRES = 0x76c,
+       X86_CLOCK_END = 0x7a5 };
+_Static_assert(sizeof(x86_clock) == X86_CLOCK_END - X86_NOW && sizeof(x86_clock) <= X86_CLOCK_BYTES,
+               "the x86-64 fast clocks fit their place");
+
 void guest_vdso_code_image(GuestAddress base, size_t page_size, GuestCodeImage *out) {
     size_t count = 0;
     const unsigned char *page = (const unsigned char *)(uintptr_t)base.value;
@@ -203,6 +321,10 @@ int guest_vdso_build(void *page, size_t page_size, GuestMachine machine, uint32_
     elf->hash[2] = 1;
 
     size_t fast_clock_size = arm ? emit_arm64_fast_clock(elf->fast_clock) : 0;
+    // x86-64: the four functions read the data page and fall back to their stubs.
+    static const uint16_t x86_start[MAX_EXPORTS] = {X86_CLOCK_GETTIME, X86_CLOCK_GETRES, X86_GETTIMEOFDAY, X86_TIME},
+                          x86_end[MAX_EXPORTS] = {X86_GETTIMEOFDAY, X86_CLOCK_END, X86_TIME, X86_CLOCK_GETRES};
+    if (!arm) memcpy(elf->x86_clock, x86_clock, sizeof(x86_clock));
 
     for (size_t i = 0; i < count; ++i) {
         size_t stub_size;
@@ -218,6 +340,10 @@ int guest_vdso_build(void *page, size_t page_size, GuestMachine machine, uint32_
         }
         uint64_t sym_val = (arm && i == 0) ? OFFSET(fast_clock) : (OFFSET(code) + i * STUB_BYTES);
         uint64_t sym_sz = (arm && i == 0) ? fast_clock_size : stub_size;
+        if (!arm) {
+            sym_val = x86_start[i];
+            sym_sz = x86_end[i] - x86_start[i];
+        }
         elf->symbols[i + 1] = (ElfSymbol){.name = add_string(elf->strings, &strings, names[i]),
             .info = 0x12, .shndx = SH_TEXT, .value = sym_val, .size = sym_sz};
         elf->versions[i + 1] = 2;
@@ -252,6 +378,7 @@ int guest_vdso_build(void *page, size_t page_size, GuestMachine machine, uint32_
     sections[SH_NAMES].size = used;
     sections[SH_NAMES].addr = 0;
     memcpy(elf->sections, sections, sizeof(sections));
+    ((VdsoClockData *)((unsigned char *)page + VDSO_VVAR_OFFSET))->version = VDSO_VERSION;
     return 0;
 }
 
@@ -285,4 +412,243 @@ int guest_vdso_trap(GuestAddress base, GuestMachine machine, uintptr_t pc) {
 
 GuestAddress guest_vdso_arm64_sigreturn(GuestAddress base) {
     return (GuestAddress){base.value ? base.value + OFFSET(code) + ARM_SIGRETURN * STUB_BYTES : 0};
+}
+
+// ---- The clock keeper of an x86-64 page (core/vdso.h) ---------------------------------------------
+
+enum {
+    CALIBRATION_NS = 2000000,  // the shortest span a rate is measured over
+    MIN_INTERVAL_NS = 1000000, // between refreshes: a quarter of the span measured, within these
+    MAX_INTERVAL_NS = 64000000,
+    SLEW_HORIZON_NS = 100000000, // a clock ahead of the host's runs slower until it is not, by
+    MAX_SLEW_NS = 100000,        // at most this much over the horizon (1000 parts per million)
+};
+
+static struct {
+    GuestVdsoCounter counter;
+    MmSpace space;
+    KernelRwLock *lock;
+    uint64_t base; // the page's guest address; 0 when none is kept
+    _Atomic uint32_t busy;
+    int suspended;
+    // The first sample: the counter, and the host's monotonic clock then.
+    int sampled;
+    uint64_t first_count;
+    int64_t first_ns;
+    // The rate in nanoseconds per count << VDSO_X86_CLOCK_SHIFT (measured, exact or adopted;
+    // 0: unknown), and what the page shows while on (`published`).
+    uint64_t rate;
+    int published;
+    uint64_t base_count, mult;
+    int64_t base_ns;
+    // The counter value from which the next refresh is due.
+    _Atomic uint64_t due;
+} keeper;
+
+static uint64_t scale(uint64_t counts, uint64_t mult) {
+    return (uint64_t)(((unsigned __int128)counts * mult) >> VDSO_X86_CLOCK_SHIFT);
+}
+
+// Nanoseconds per count << VDSO_X86_CLOCK_SHIFT, for `counts` counts in `ns` nanoseconds.
+static uint64_t rate_of(uint64_t ns, uint64_t counts) {
+    return (uint64_t)(((unsigned __int128)ns << VDSO_X86_CLOCK_SHIFT) / counts);
+}
+
+static void keeper_lock(void) {
+    while (atomic_exchange_explicit(&keeper.busy, 1, memory_order_acquire)) {}
+}
+
+static void keeper_unlock(void) { atomic_store_explicit(&keeper.busy, 0, memory_order_release); }
+
+void guest_vdso_clock_setup(const GuestVdsoCounter *counter) { keeper.counter = *counter; }
+
+// The counter and the host's monotonic clock at about the same moment: of three reads, the one
+// whose two counter reads are closest.
+static void sample(uint64_t *count, int64_t *ns) {
+    uint64_t best = UINT64_MAX;
+    for (int i = 0; i < 3; ++i) {
+        uint64_t before = keeper.counter.read();
+        int64_t host = host_clock_monotonic_ns();
+        uint64_t after = keeper.counter.read();
+        if (after - before < best) {
+            best = after - before;
+            *count = before + best / 2;
+            *ns = host;
+        }
+    }
+}
+
+// The kept page, its access made writable (`locked`: under the address space's lock, which the
+// caller then holds), or NULL when it is no longer there: the guest unmapped it, or put other
+// memory there. *access is what to give it back.
+static VdsoClockData *open_page(int locked, unsigned *access) {
+    GuestMemory *memory = keeper.space.memory;
+    if (locked) kernel_rwlock_read_lock(keeper.lock);
+    size_t index;
+    uint64_t page = memory->page_size;
+    if (mm_find_region(memory, keeper.base, &index)) {
+        GuestRegion region = memory->regions[index];
+        unsigned char *bytes = guest_memory_data(memory, keeper.base);
+        VdsoClockData *vvar = (VdsoClockData *)(bytes + VDSO_VVAR_OFFSET);
+        *access = mm_host_access(region.permissions);
+        if ((region.permissions & GUEST_READ) && keeper.base + page - region.start.value <= region.size &&
+            !memcmp(bytes, "\177ELF", 4) && vvar->version == VDSO_VERSION &&
+            ((*access & GUEST_WRITE) ||
+             !keeper.space.host->protect(&keeper.space, keeper.base, page, *access | GUEST_WRITE)))
+            return vvar;
+    }
+    if (locked) kernel_rwlock_read_unlock(keeper.lock);
+    keeper.base = 0; // not to be looked for again
+    return NULL;
+}
+
+static void close_page(int locked, unsigned access) {
+    if (!(access & GUEST_WRITE))
+        keeper.space.host->protect(&keeper.space, keeper.base, keeper.space.memory->page_size, access);
+    if (locked) kernel_rwlock_read_unlock(keeper.lock);
+}
+
+static void seq_begin(VdsoClockData *vvar) {
+    atomic_store_explicit((_Atomic uint32_t *)&vvar->seq, vvar->seq | 1, memory_order_seq_cst);
+}
+
+static void seq_end(VdsoClockData *vvar) {
+    atomic_store_explicit((_Atomic uint32_t *)&vvar->seq, vvar->seq + 1, memory_order_release);
+}
+
+// Writes the page from the sample (`count`, the guest's monotonic `mono_ns` and the realtime
+// `realtime_ns` then) at `rate`, under its seqlock. The base is the counter read again once the
+// sequence is odd: a reader that saw the old parameters read its counter before that, and the new
+// parameters start no lower than the old ones there, so no reader sees time go back.
+static void publish(VdsoClockData *vvar, uint64_t count, int64_t mono_ns, int64_t realtime_ns, uint64_t rate) {
+    seq_begin(vvar);
+    uint64_t now = keeper.counter.read();
+    int64_t base = mono_ns + (int64_t)scale(now - count, rate);
+    uint64_t mult = rate;
+    if (keeper.published) {
+        int64_t shown = keeper.base_ns + (int64_t)(now > keeper.base_count ? scale(now - keeper.base_count, keeper.mult) : 0);
+        if (shown > base) {
+            // Ahead of the host: on from where it is, slower until the host catches up.
+            int64_t ahead = shown - base < MAX_SLEW_NS ? shown - base : MAX_SLEW_NS;
+            base = shown;
+            mult = (uint64_t)(((unsigned __int128)rate * (uint64_t)(SLEW_HORIZON_NS - ahead)) / SLEW_HORIZON_NS);
+        }
+    }
+    keeper.published = 1;
+    keeper.base_count = now;
+    keeper.base_ns = base;
+    keeper.mult = mult;
+    vvar->mult = mult;
+    vvar->shift = VDSO_X86_CLOCK_SHIFT;
+    vvar->mono_base_cnt = now;
+    vvar->mono_base_ns = (uint64_t)base;
+    vvar->rt_offset_ns = realtime_ns - mono_ns;
+    vvar->freq_hz = rate_of(UINT64_C(1000000000), rate); // for the reader's information: counts per second
+    vvar->enabled = 1;
+    seq_end(vvar);
+}
+
+static void refresh(void) {
+    keeper_lock();
+    if (!keeper.base || keeper.suspended) goto done;
+    if (!keeper.counter.hz && !keeper.rate && keeper.sampled &&
+        host_clock_monotonic_ns() - keeper.first_ns < CALIBRATION_NS)
+        goto done; // not yet long enough to measure
+    uint64_t count = 0;
+    int64_t host_ns = 0;
+    sample(&count, &host_ns);
+    int64_t realtime_ns = host_clock_realtime_ns();
+    if (!keeper.sampled) {
+        keeper.sampled = 1;
+        keeper.first_count = count;
+        keeper.first_ns = host_ns;
+    }
+    int64_t span = host_ns - keeper.first_ns;
+    if (keeper.counter.hz) keeper.rate = rate_of(UINT64_C(1000000000), keeper.counter.hz);
+    else if (span >= CALIBRATION_NS && count > keeper.first_count) keeper.rate = rate_of((uint64_t)span, count - keeper.first_count);
+    unsigned access;
+    VdsoClockData *vvar = keeper.rate ? open_page(1, &access) : NULL;
+    if (!vvar) goto done;
+    publish(vvar, count, host_ns + kernel_clock_offset_ns(), realtime_ns, keeper.rate);
+    close_page(1, access);
+    int64_t interval = span / 4 < MIN_INTERVAL_NS ? MIN_INTERVAL_NS : span / 4 > MAX_INTERVAL_NS ? MAX_INTERVAL_NS : span / 4;
+    // The interval in counts is the interval in nanoseconds at the rate turned over.
+    atomic_store_explicit(&keeper.due, keeper.base_count + rate_of((uint64_t)interval, keeper.rate), memory_order_relaxed);
+done:
+    keeper_unlock();
+}
+
+// A copy of the page made while it was written (a fork in the middle of a refresh) is left with
+// its sequence odd, where every reader would wait for good: it is made whole again, off. The
+// caller is alone in the process (attach, the child of a fork).
+static void repair(void) {
+    const VdsoClockData *copy = (const VdsoClockData *)((const unsigned char *)guest_memory_data(keeper.space.memory, keeper.base) +
+                                                        VDSO_VVAR_OFFSET);
+    unsigned access;
+    VdsoClockData *vvar = copy->seq & 1 ? open_page(0, &access) : NULL;
+    if (!vvar) return;
+    vvar->enabled = 0;
+    seq_end(vvar);
+    close_page(0, access);
+}
+
+void guest_vdso_clock_attach(const MmSpace *space, KernelRwLock *lock, GuestAddress base, uint32_t version) {
+    keeper_lock();
+    keeper.base = 0;
+    if (version == VDSO_VERSION && keeper.counter.read && base.value) {
+        keeper.space = *space;
+        keeper.lock = lock;
+        keeper.base = base.value;
+        // A page that is on (a fork child's copy of its parent's) is where to continue from.
+        const unsigned char *page = guest_memory_data(space->memory, base.value);
+        const VdsoClockData *vvar = (const VdsoClockData *)(page + VDSO_VVAR_OFFSET);
+        repair();
+        if (!keeper.published && vvar->enabled && vvar->shift == VDSO_X86_CLOCK_SHIFT && vvar->mult) {
+            keeper.published = 1;
+            keeper.rate = keeper.mult = vvar->mult;
+            keeper.base_count = vvar->mono_base_cnt;
+            keeper.base_ns = (int64_t)vvar->mono_base_ns;
+        }
+        atomic_store_explicit(&keeper.due, 0, memory_order_relaxed);
+    }
+    keeper_unlock();
+}
+
+void guest_vdso_clock_tick(void) {
+    if (!__atomic_load_n(&keeper.base, __ATOMIC_RELAXED)) return;
+    if (keeper.counter.read() < atomic_load_explicit(&keeper.due, memory_order_relaxed)) return;
+    refresh();
+}
+
+void guest_vdso_clock_forked(void) {
+    if (keeper.base) repair();
+    atomic_store_explicit(&keeper.due, 0, memory_order_relaxed);
+    keeper_unlock();
+}
+
+void guest_vdso_clock_suspend(void) {
+    keeper_lock();
+    unsigned access;
+    // The process is frozen: no thread changes its mappings, and the freezer may hold their lock.
+    VdsoClockData *vvar = keeper.base && !keeper.suspended ? open_page(0, &access) : NULL;
+    if (vvar) {
+        seq_begin(vvar);
+        vvar->enabled = 0;
+        seq_end(vvar);
+        close_page(0, access);
+    }
+    keeper.suspended = 1;
+    keeper_unlock();
+}
+
+void guest_vdso_clock_resume(void) {
+    keeper_lock();
+    keeper.suspended = 0;
+    atomic_store_explicit(&keeper.due, 0, memory_order_relaxed);
+    keeper_unlock();
+}
+
+GuestAddress guest_vdso_clock_page(uint32_t *version) {
+    *version = keeper.base ? VDSO_VERSION : 0;
+    return (GuestAddress){keeper.base};
 }

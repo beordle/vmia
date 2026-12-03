@@ -131,7 +131,7 @@ static void test_aarch64(void) {
 static void test_auxv(void) {
     enum { AT_MINSIGSTKSZ = 51 };
     unsigned char *storage = calloc(1, 8192);
-    GuestRegion stack = {{0x7f0000000000}, 8192, GUEST_READ | GUEST_WRITE};
+    GuestRegion stack = {.start = {0x7f0000000000}, .size = 8192, .permissions = GUEST_READ | GUEST_WRITE};
     ElfImage image;
     memset(&image, 0, sizeof(image));
     unsigned char random[16] = {0};

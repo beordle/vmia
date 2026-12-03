@@ -116,25 +116,7 @@ extern const KernelFsOps kernel_etc_defaults_ops;
 
 // ---- tmpfs ------------------------------------------------------------------------------------
 
-typedef struct KernelTmpNode KernelTmpNode;
-
-// One tmpfs instance. Everything in it is guarded by `lock`.
-typedef struct {
-    KernelMutex lock;
-    KernelTmpNode *root;
-    uint64_t next_ino;
-    uint64_t inodes; // nodes that exist, for statfs
-    uint64_t bytes;  // memory file contents take, for statfs
-    uint32_t device; // st_dev (an anonymous device: major 0, this minor)
-    // How a blocking open of a FIFO drops and retakes the process's locks; optional.
-    const KernelBlockHooks *block;
-} KernelTmpFs;
-
-// core/ follows the symbolic links of paths it resolves (core/fs.h). A link tmpfs follows itself
-// (the last component of a path given straight to it) stays inside it: an absolute target starts
-// from its root, and ".." stops there.
-extern const KernelFsOps kernel_tmpfs_ops;
-
-int kernel_tmpfs_init(KernelTmpFs *fs);
+// core/fs/tmpfs.h.
+#include "tmpfs.h"
 
 #endif

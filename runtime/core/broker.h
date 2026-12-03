@@ -85,7 +85,7 @@ typedef struct {
 
 // The broker's held handles. Ids are never reused: a stale id finds nothing (-EBADF). Exhausted,
 // HOLD fails with -ENOBUFS. Zeroed is empty.
-enum { KERNEL_BROKER_HOLDS = 4096 };
+enum { KERNEL_BROKER_HOLDS = 32768 }; // every tmpfs file with bytes holds one (core/fs/tmpfs.h)
 typedef struct {
     _Atomic uint32_t lock;
     uint32_t reserved;

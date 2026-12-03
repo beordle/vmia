@@ -61,7 +61,7 @@ static const char *plan_segments(const unsigned char *bytes, size_t size,
         if ((permissions & GUEST_EXEC) && permissions != (GUEST_READ | GUEST_EXEC))
             return "executable PT_LOAD must be readable and non-writable";
         size_t slot = image->region_count++;
-        image->regions[slot] = (GuestRegion){{segment.vaddr}, segment.memsz, permissions};
+        image->regions[slot] = (GuestRegion){.start = {segment.vaddr}, .size = segment.memsz, .permissions = permissions};
         image->file_segments[slot] = (struct ElfFileSegment){segment.offset, segment.filesz};
 
         if ((permissions & GUEST_READ) && header->phoff >= segment.offset) {

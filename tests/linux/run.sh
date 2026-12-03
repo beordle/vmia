@@ -50,17 +50,49 @@ sh "$runtime/linux/build.sh" "$out"
 # The loopback and identity program, for the guest, and for the host to play a host process outside the instance.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/loopback.c" -o "$out/loopback"
 "${CC:-cc}" -O1 "$here/loopback.c" -o "$out/loopback_host"
+# Escapes from translation (runtime/refactor/05-engine.md, "Isolation"): fixed-address, for its far branches.
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/escape.c" -o "$out/escape"
 # Credentials, ownership and permissions (runtime/refactor/15-credentials.md).
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/cred.c" -o "$out/cred"
+# A jobserver loop as GNU make's: waits with pselect6's, ppoll's and epoll_pwait's mask.
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/jobserver.c" -o "$out/jobserver"
+# The vDSO's clocks against the system calls (core/vdso.h).
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/vdso_clock.c" -o "$out/vdso_clock"
+# A program that loads a library with dlopen, and two builds of the library that differ in a value.
+"${CC:-cc}" -O1 "$here/dlopen.c" -o "$out/dlopen" -ldl
+for value in 1 2; do
+    "${CC:-cc}" -O1 -shared -fPIC -DLIBRARY_VALUE="$value" "$here/dlopen.c" -o "$out/libdlopen-$value.so"
+done
+# A program built for x86-64-v3.
+"${CC:-cc}" -O3 -march=x86-64-v3 "$here/march.c" -o "$out/march_v3"
+# Snapshots, FUSE and AF_UNIX sockets in the guest.
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/snapshot.c" -o "$out/snapshot"
+"${CC:-cc}" -O1 -pthread "$here/snapshot.c" -o "$out/snapshot_dynamic"
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/fuse.c" -o "$out/fuse"
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/unix.c" -o "$out/unix"
+# Code that changes as it runs, as a JIT compiler's.
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/jit.c" -o "$out/jit"
 # The instance broker in real host processes, against core/ and the broker alone.
 . "$runtime/tools/sources.sh"
-# shellcheck disable=SC2046 # one path or flag per word; paths contain no spaces
-"${CC:-cc}" -std=c11 -D_GNU_SOURCE -O1 -Wall -Wextra -Werror -I "$runtime" \
-    $(runtime_cflags "$runtime" core host-linux abi-x86_64) $(runtime_sources "$runtime" core host-linux abi-x86_64) \
-    "$runtime/linux/broker.c" "$runtime/linux/host_process.c" "$here/broker.c" -lpthread -o "$out/broker"
+. "$runtime/tools/objects.sh"
+objects_init "$runtime"
+broker_sources="$(runtime_sources "$runtime" core host-linux abi-x86_64) $runtime/linux/broker.c $runtime/linux/host_process.c $runtime/linux/syscall_filter.c $here/broker.c"
+# shellcheck disable=SC2046,SC2086 # one path or flag per word; paths contain no spaces
+if ! objects=$(objects_compile "$out/broker-obj" "${CC:-cc}" -std=c11 -D_GNU_SOURCE -O1 -Wall -Wextra -Werror -I "$runtime" \
+        $(runtime_cflags "$runtime" core host-linux abi-x86_64) -- $broker_sources); then
+    # shellcheck disable=SC2086
+    objects_failed "$out/broker-obj" $broker_sources
+    exit 1
+fi
+# shellcheck disable=SC2086
+"${CC:-cc}" $objects -lpthread -o "$out/broker"
+# The worker's system call filter (linux/syscall_filter.h) in a host process.
+"${CC:-cc}" -std=c11 -D_GNU_SOURCE -O1 -Wall -Wextra -Werror -I "$runtime" "$runtime/linux/syscall_filter.c" \
+    "$here/syscall_filter.c" -lpthread -o "$out/syscall_filter"
 fi
 worker=$built/elfrun-linux
 
+# Every program is built before any part starts: the parts only run them.
 # The run that built starts the parts, each in its own directory and with its own cache, and reports
 # them together.
 if [ -z "$part" ] && [ "${LINUX_TEST_PARTS:-}" != all ]; then
@@ -152,13 +184,29 @@ for engine in shadow aot; do
     done
 done
 
-# The AOT engine translates the program before it starts, and the next run loads that translation
-# from the cache (the guest layout is the same on every run).
-for program in smoke smoke_pie; do
+# POSIX shared memory on the instance's /dev/shm: shm_open, O_EXCL, MAP_SHARED shared with fork
+# children, with processes that open it by name and with exec'd programs, and unlink while mapped.
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/shm.c" -o "$out/shm"
+expect shm-host 0 "$out/shm"
+for engine in shadow aot; do
+    expect "$engine-shm" 0 env ELFRUN_ENGINE=$engine "$worker" "$out/shm"
+    expect_line "$engine-shm" stdout PASSED
+done
+
+# A cache of its own for the tests that follow, which starts empty: the copies of earlier runs
+# that finish their translations for the cache (aot without -wait) write to the cache they had.
+fresh_cache() { # name
+    ELFRUN_CACHE_DIR=$out/cache-$1
     rm -rf "$ELFRUN_CACHE_DIR"
+}
+
+# The AOT engine translates the program before it starts (aot-wait: the guest waits for it), and
+# the next run loads that translation from the cache (the guest layout is the same on every run).
+for program in smoke smoke_pie; do
+    fresh_cache "$program"
     for round in translate load; do
         test_name=aot-cache-$program-$round
-        expect "$test_name" 0 env ELFRUN_ENGINE=aot ELFRUN_SHADOW_TRACE=1 SMOKE_ENV=yes "$worker" "$out/$program"
+        expect "$test_name" 0 env ELFRUN_ENGINE=aot-wait ELFRUN_SHADOW_TRACE=1 SMOKE_ENV=yes "$worker" "$out/$program"
         if [ "$round" = translate ]; then state='translated ahead of time'; else state='loaded from the cache'; fi
         expect_line "$test_name" stderr "elfrun-x86-shadow: image 0x[0-9a-f]*-0x[0-9a-f]*: [0-9]* blocks $state"
         expect_line "$test_name" stdout PASSED
@@ -167,12 +215,12 @@ done
 
 # A dynamically linked program is an image for each ELF file mapped executable: the program, its
 # interpreter, the vDSO and the libraries the dynamic linker maps. All of them are cached.
-rm -rf "$ELFRUN_CACHE_DIR"
+fresh_cache smoke_dynamic
 images=
 for round in translate load; do
     test_name=aot-cache-smoke_dynamic-$round
     selected "$test_name" || continue
-    expect "$test_name" 0 env ELFRUN_ENGINE=aot ELFRUN_SHADOW_TRACE=1 SMOKE_ENV=yes "$worker" "$out/smoke_dynamic"
+    expect "$test_name" 0 env ELFRUN_ENGINE=aot-wait ELFRUN_SHADOW_TRACE=1 SMOKE_ENV=yes "$worker" "$out/smoke_dynamic"
     if [ "$round" = translate ]; then state='translated ahead of time'; else state='loaded from the cache'; fi
     # The smoke test's own child processes run it again, so each image may be reported more than once.
     count=$(grep "^elfrun-x86-shadow: image .* blocks $state\$" "$out/$test_name.err" | sort -u | wc -l)
@@ -189,7 +237,6 @@ done
 # A library the program loads with dlopen is translated when the dynamic linker maps it: none of its
 # blocks waits for its first run, not even one only a pointer reaches. The next run loads it from
 # the cache, and a library of the same name and address with other contents is another entry.
-"${CC:-cc}" -O1 "$here/dlopen.c" -o "$out/dlopen" -ldl
 # Checks that the last run of test NAME mapped the library at the image whose state is STATE, and
 # translated none of its blocks at run time.
 expect_library() { # name state
@@ -211,18 +258,90 @@ expect_library() { # name state
         failed="$failed $1-library"
     fi
 }
-rm -rf "$ELFRUN_CACHE_DIR"
+fresh_cache dlopen
 for round in 1-translate 1-load 2-translate 2-load; do
     value=${round%-*}
-    "${CC:-cc}" -O1 -shared -fPIC -DLIBRARY_VALUE="$value" "$here/dlopen.c" -o "$out/libdlopen.so"
+    cp "$out/libdlopen-$value.so" "$out/libdlopen.so"
     [ "${round#*-}" = translate ] && state='translated ahead of time' || state='loaded from the cache'
     test_name=aot-dlopen-$round
-    expect "$test_name" 0 env ELFRUN_ENGINE=aot ELFRUN_SHADOW_TRACE=1 "$worker" "$out/dlopen" "$out/libdlopen.so"
+    expect "$test_name" 0 env ELFRUN_ENGINE=aot-wait ELFRUN_SHADOW_TRACE=1 "$worker" "$out/dlopen" "$out/libdlopen.so"
     expect_line "$test_name" stdout "value $value"
     expect_library "$test_name" "$state"
 done
+# A cache entry holds wherever the image is (position-independent translation): the same library
+# at another address loads from the cache, its code fixed up for the address, and gives the same
+# result.
+test_name=aot-relocate
+"${CC:-cc}" -O1 -shared -fPIC -DLIBRARY_VALUE=7 "$here/dlopen.c" -o "$out/librelocate.so"
+fresh_cache relocate
+expect "$test_name-first" 0 env ELFRUN_ENGINE=aot-wait ELFRUN_SHADOW_TRACE=1 "$worker" "$out/dlopen" "$out/librelocate.so"
+expect_library "$test_name-first" 'translated ahead of time'
+expect "$test_name" 0 env ELFRUN_ENGINE=aot-wait ELFRUN_SHADOW_TRACE=1 ELFRUN_SHADOW_STATS=1 \
+    "$worker" "$out/dlopen" "$out/librelocate.so" shift
+expect_line "$test_name" stdout 'value 7'
+expect_library "$test_name" 'loaded from the cache'
+if ! selected "$test_name"; then
+    :
+elif [ "$(sed -n 's/^function //p' "$out/$test_name.out")" != "$(sed -n 's/^function //p' "$out/$test_name-first.out")" ] &&
+    grep -q '^elfrun-x86-shadow: stats .* image_relocations=[1-9]' "$out/$test_name.err"; then
+    passed=$((passed + 1))
+else
+    printf '%s: FAILED (the library is not at another address, or its entry was not relocated)\n' "$test_name"
+    failed="$failed $test_name-moved"
+fi
+
+# Without -wait, an image the cache does not have is translated on the engine's thread while the
+# guest goes on, and installed when done: here while the program sleeps. The thread stores what it
+# translated, so the next run loads every image.
+fresh_cache background
+for round in translate load; do
+    test_name=aot-background-$round
+    expect "$test_name" 0 env ELFRUN_ENGINE=aot ELFRUN_SHADOW_TRACE=1 ELFRUN_SHADOW_STATS=1 "$worker" /bin/sleep 1
+    if [ "$round" = translate ]; then
+        expect_line "$test_name" stderr 'elfrun-x86-shadow: image 0x[0-9a-f]*-0x[0-9a-f]*: translating in the background'
+        expect_line "$test_name" stderr 'elfrun-x86-shadow: image 0x[0-9a-f]*-0x[0-9a-f]*: [1-9][0-9]* blocks translated in the background'
+        expect_line "$test_name" stderr 'elfrun-x86-shadow: stats .* image_background=[1-9][0-9]* .*'
+    else
+        expect_line "$test_name" stderr 'elfrun-x86-shadow: image 0x[0-9a-f]*-0x[0-9a-f]*: [1-9][0-9]* blocks loaded from the cache'
+        if selected "$test_name" && grep -q 'in the background' "$out/$test_name.err"; then
+            printf '%s: FAILED (an image was not in the cache)\n' "$test_name"
+            failed="$failed $test_name-cached"
+        fi
+    fi
+done
+# A program that ends before the thread is done leaves the rest to a copy of its process, which
+# outlives it (the instance does not wait for it) and fills the cache for the next run.
+fresh_cache apart
+test_name=aot-apart
+expect "$test_name-first" 0 env ELFRUN_ENGINE=aot "$worker" /bin/true
+expect "$test_name-wait" 0 sh -c 'for i in $(seq 200); do [ "$(ls "$1" 2>/dev/null | grep -vc "\.")" -ge 4 ] && exit 0; sleep 0.1; done; exit 1' \
+    sh "$ELFRUN_CACHE_DIR/x86-64-image"
+expect "$test_name" 0 env ELFRUN_ENGINE=aot ELFRUN_SHADOW_TRACE=1 "$worker" /bin/true
+if selected "$test_name" && { grep -q 'in the background' "$out/$test_name.err" ||
+        ! grep -q 'blocks loaded from the cache$' "$out/$test_name.err"; }; then
+    printf '%s: FAILED (the images were not all in the cache)\n' "$test_name"
+    failed="$failed $test_name-cached"
+fi
 expect shadow-dlopen 0 env ELFRUN_ENGINE=shadow "$worker" "$out/dlopen" "$out/libdlopen.so"
 expect_line shadow-dlopen stdout 'value 2'
+
+# Code space is reused once full (engine/shadow/x86_64.c, recycle_locked): with six banks of 64 KiB
+# of code, which the program's own code shares, every version of the generated code fills them many
+# times over, while two other threads run translated code all the time, one of them without system
+# calls.
+for engine in shadow aot; do
+    expect "$engine-jit-churn" 0 env ELFRUN_ENGINE=$engine ELFRUN_SHADOW_BANKS=6:65536 ELFRUN_SHADOW_STATS=1 \
+        "$worker" "$out/jit" churn
+    expect_line "$engine-jit-churn" stdout 'ok churn 20000'
+    expect_line "$engine-jit-churn" stderr '.* recycles=[1-9][0-9]* .*'
+    # Signals interrupt translations anywhere, also where they keep guest registers below RSP or on
+    # the guest's stack; code another thread rewrites is never run as it was before (the page is
+    # watched before its bytes are read).
+    expect "$engine-jit-kicks" 0 env ELFRUN_ENGINE=$engine "$worker" "$out/jit" kicks
+    expect_line "$engine-jit-kicks" stdout 'ok kicks 20000'
+    expect "$engine-jit-smc" 0 env ELFRUN_ENGINE=$engine "$worker" "$out/jit" smc
+    expect_line "$engine-jit-smc" stdout 'ok smc 20000'
+done
 
 # The host's own programs, through its dynamic linker.
 for engine in shadow aot; do
@@ -236,19 +355,52 @@ for engine in shadow aot; do
     expect_line "$engine-host-sh" stdout done
 done
 
+# The signal a wait's temporary mask lets in is delivered with that mask still in force (make -j's
+# jobserver loop spun when it was not: tests/linux/jobserver.c).
+for engine in shadow aot; do
+    expect "$engine-jobserver" 0 env ELFRUN_ENGINE=$engine "$worker" "$out/jobserver"
+    expect_line "$engine-jobserver" stdout PASSED
+done
+
+# The vDSO's clocks read the time data page the worker keeps (core/vdso.h): they agree with the
+# system calls and never step back, under every RDTSC policy. Where the host keeps its own time
+# on the TSC the page reads it directly, and a call must cost well under a system call.
+fast=
+[ "$(cat /sys/devices/system/clocksource/clocksource0/current_clocksource 2>/dev/null)" = tsc ] && fast=fast
+for engine in shadow aot; do
+    expect "$engine-vdso-clock" 0 env ELFRUN_ENGINE=$engine "$worker" "$out/vdso_clock" $fast
+    expect_line "$engine-vdso-clock" stdout PASSED
+    for policy in emulate forbid; do
+        expect "$engine-vdso-clock-$policy" 0 env ELFRUN_ENGINE=$engine ELFRUN_INSN_POLICY=rdtsc=$policy \
+            "$worker" "$out/vdso_clock"
+        expect_line "$engine-vdso-clock-$policy" stdout PASSED
+    done
+done
+
 # Terminal job control (core/sys_process.h, "Terminals"): on pseudo-terminals the guest makes
 # (tests/linux/tty.c), and on the terminal the worker runs on, which pty_expect.py makes the
 # controlling terminal of a login shell's job: ^C and ^Z typed at it reach the guest's foreground
 # job, not its parent. Linux's answers first.
 terminal() { python3 "$here/pty_expect.py" 30 expect:ready "send:\x03" expect:ready "send:\x1a" expect:done -- "$@" foreground; }
+# The guest's sessions are the instance's own, whatever host session the worker runs in: also as a
+# host session leader (setsid), where the host sees the workers' group as orphaned and would drop a
+# stop signal the guest's ^Z sends.
 expect tty-host 0 "$out/tty_host"
 expect_line tty-host stdout PASSED
+if command -v setsid >/dev/null 2>&1; then
+    expect tty-host-setsid 0 setsid -w "$out/tty_host"
+    expect_line tty-host-setsid stdout PASSED
+fi
 if command -v python3 >/dev/null 2>&1; then
     expect tty-host-terminal 0 terminal "$out/tty_host"
 fi
 for engine in shadow aot; do
     expect "$engine-tty" 0 env ELFRUN_ENGINE=$engine "$worker" "$out/tty"
     expect_line "$engine-tty" stdout PASSED
+    if command -v setsid >/dev/null 2>&1; then
+        expect "$engine-tty-setsid" 0 setsid -w env ELFRUN_ENGINE=$engine "$worker" "$out/tty"
+        expect_line "$engine-tty-setsid" stdout PASSED
+    fi
     if command -v python3 >/dev/null 2>&1; then
         expect "$engine-tty-terminal" 0 terminal env ELFRUN_ENGINE=$engine "$worker" "$out/tty"
         for check in terminal-sigint terminal-sigtstp terminal-foreground-only; do
@@ -256,6 +408,47 @@ for engine in shadow aot; do
         done
     fi
 done
+
+# The worker's system call filter (linux/syscall_filter.h): 32-bit and x32 system calls end the
+# process. Every process of the instance has it, the broker too, unless ELFRUN_UNSAFE_NO_SECCOMP=1.
+expect syscall-filter 0 "$out/syscall_filter"
+expect_line syscall-filter stdout PASSED
+expect syscall-filter-unsafe 0 "$out/syscall_filter" unsafe
+expect_line syscall-filter-unsafe stdout PASSED
+# The filters of the worker's processes, broker and guest, while the guest waits: "2" for each
+# (SECCOMP_MODE_FILTER).
+filters() { # expected-mode env...
+    mode=$1
+    shift
+    env "$@" "$worker" "$out/smoke" pause &
+    broker=$!
+    found=
+    tries=0
+    while [ "$tries" -lt 100 ]; do
+        guest=$(pgrep -P "$broker") && found="$(sed -n 's/^Seccomp:[[:space:]]*//p' "/proc/$broker/status" \
+            "/proc/$guest/status" | tr '\n' ' ')" && [ "$found" = "$mode $mode " ] && break
+        tries=$((tries + 1))
+        sleep 0.1
+    done
+    kill "$broker"
+    wait "$broker" || :
+    printf 'filters: %s\n' "$found"
+    test "$found" = "$mode $mode "
+}
+expect syscall-filter-worker 0 filters 2
+expect syscall-filter-worker-unsafe 0 filters 0 ELFRUN_UNSAFE_NO_SECCOMP=1
+
+# Instructions that would leave translated code, enter a kernel or change the host's thread state
+# (tests/linux/escape.c): each does what it does on 64-bit Linux, never on the host. Linux's
+# answers first.
+expect escape-host 0 env ESCAPE_HOST=1 "$out/escape"
+expect_line escape-host stdout PASSED
+for engine in shadow aot; do
+    expect "$engine-escape" 0 env ELFRUN_ENGINE=$engine "$worker" "$out/escape"
+    expect_line "$engine-escape" stdout PASSED
+done
+expect shadow-escape-baseline 0 env ELFRUN_ENGINE=shadow ELFRUN_CPU=x86-64-v2 "$worker" "$out/escape"
+expect_line shadow-escape-baseline stdout PASSED
 
 # A root file system of the guest's own, which its paths, ".." and symbolic links cannot leave.
 root=$out/root
@@ -582,7 +775,6 @@ done
 # The instruction set (arch/x86_64/insn_isa.h): a named baseline is the guest's, whatever the host
 # has. What it lacks raises SIGILL at the instruction, with the registers before it; LZCNT is BSR
 # on a CPU without it. The x86-64-v3 cases need a host that has x86-64-v3.
-"${CC:-cc}" -O3 -march=x86-64-v3 "$here/march.c" -o "$out/march_v3"
 host_v3=0
 env ELFRUN_CPU=x86-64-v3 "$worker" "$out/smoke" exit 0 >/dev/null 2>&1 && host_v3=1
 for engine in shadow aot; do
@@ -664,7 +856,7 @@ rm -rf "$out/cache-isa"
 for run in first second; do
     for cpu in host x86-64-v2; do
         test_name=aot-cache-$cpu-$run
-        expect "$test_name" 0 env ELFRUN_CACHE_DIR="$out/cache-isa" ELFRUN_SHADOW_TRACE=1 ELFRUN_CPU=$cpu \
+        expect "$test_name" 0 env ELFRUN_ENGINE=aot-wait ELFRUN_CACHE_DIR="$out/cache-isa" ELFRUN_SHADOW_TRACE=1 ELFRUN_CPU=$cpu \
             "$worker" "$out/smoke" exit 0
         if [ $run = first ]; then how='translated ahead of time'; else how='loaded from the cache'; fi
         expect_line "$test_name" stderr "elfrun-x86-shadow: image .*: [0-9]* blocks $how"
@@ -698,8 +890,6 @@ fi
 # Snapshots (runtime/refactor/11-snapshot.md): a guest is snapshotted through its control FIFO,
 # killed, and restored in a new worker, where it goes on. Each runs on a named CPU baseline, which
 # a snapshot needs.
-"$zig" cc -target x86_64-linux-musl -O1 -static "$here/snapshot.c" -o "$out/snapshot"
-"${CC:-cc}" -O1 -pthread "$here/snapshot.c" -o "$out/snapshot_dynamic"
 # Waits up to 10 seconds for a line matching PATTERN in FILE.
 wait_line() { # file pattern
     tries=0
@@ -771,7 +961,17 @@ snapshot_run "$test_name" 'count 5' env ELFRUN_CPU=host "$worker" "$out/snapshot
 expect_line "$test_name-run" stderr 'elfrun-linux: no snapshot: the guest sees the host.s own CPU: .*'
 test_name=snapshot-shared-file
 snapshot_run "$test_name" 'count 5' env ELFRUN_CPU=x86-64-v2 "$worker" "$out/snapshot" mapped "$out/$test_name.map"
-expect_line "$test_name-run" stderr 'elfrun-linux: no snapshot: a shared file mapping at 0x[0-9a-f]*: shared file mappings are not saved'
+expect_line "$test_name-run" stderr 'elfrun-linux: no snapshot: a shared file mapping at 0x[0-9a-f]*: only shared mappings of tmpfs files are saved'
+# /dev/shm's files are in the snapshot, and its shared mappings and open files are its files again,
+# an unlinked one's included.
+for engine in shadow aot; do
+    test_name=$engine-snapshot-shm
+    rm -f "$out/$test_name.go"
+    snapshot_run "$test_name" ready env ELFRUN_ENGINE=$engine ELFRUN_CPU=x86-64-v2 "$worker" "$out/snapshot" shm "$out/$test_name.go"
+    touch "$out/$test_name.go"
+    expect "$test_name" 0 env ELFRUN_ENGINE=$engine "$worker" --restore "$out/$test_name.snap"
+    expect_line "$test_name" stdout PASSED
+done
 test_name=snapshot-same-cpu
 snapshot_run "$test_name" 'count 5' env ELFRUN_CPU=host ELFRUN_SNAPSHOT_SAME_CPU=1 "$worker" "$out/snapshot" counter 60
 expect "$test_name" 0 "$worker" --restore "$out/$test_name.snap"
@@ -805,7 +1005,6 @@ expect_line "$test_name-no-overlay" stderr '.*/ is not a file system of kind ove
 
 # FUSE inside the guest (refactor/12-fuse.md): a raw-protocol daemon and its clients, all guest
 # processes; the host's FUSE is never used.
-"$zig" cc -target x86_64-linux-musl -O1 -static "$here/fuse.c" -o "$out/fuse"
 for engine in shadow aot; do
     expect "$engine-fuse" 0 env ELFRUN_ENGINE=$engine "$worker" "$out/fuse" all
     expect_line "$engine-fuse" stdout PASSED
@@ -821,7 +1020,6 @@ done
 # AF_UNIX sockets (refactor/14-unix-sockets.md): the instance's own, in its shared memory. The
 # program's expectations are Linux's: checked on the host kernel first. The ping-pong prints the
 # latency and throughput of a socketpair stream between two processes.
-"$zig" cc -target x86_64-linux-musl -O1 -static "$here/unix.c" -o "$out/unix"
 expect unix-host 0 "$out/unix" all
 for engine in shadow aot; do
     expect "$engine-unix" 0 env ELFRUN_ENGINE=$engine "$worker" "$out/unix" all

@@ -153,6 +153,19 @@ static int delivers(const KernelProcess *process) {
     return process->abi && process->host && process->host->thread && process->host->proc;
 }
 
+void kernel_signal_wait_mask_begin(KernelTask *task, uint64_t mask) {
+    task->saved_mask = kernel_signal_swap_mask(task, mask);
+    task->has_saved_mask = 1;
+}
+
+void kernel_signal_wait_mask_end(KernelTask *task, int64_t result) {
+    if (!task->has_saved_mask) return;
+    // Without delivery (no host signals, or no registers) nothing would give it back later.
+    if (result == -LINUX_EINTR && task->regs && delivers(task->process)) return;
+    kernel_signal_swap_mask(task, task->saved_mask);
+    task->has_saved_mask = 0;
+}
+
 // The signals whose default action stops the process.
 static int stops_by_default(int signal) {
     return signal == KERNEL_SIGSTOP || signal == SIGTSTP_ || signal == SIGTTIN_ || signal == SIGTTOU_;
@@ -164,6 +177,8 @@ static int stops_by_default(int signal) {
 static void default_action(KernelProcess *process, int signal) {
     if (ignored_by_default(signal)) return;
     if (!stops_by_default(signal)) kernel_process_robust_exit(process);
+    // The stop's signal is the table's to report, however the host stops the process.
+    else kernel_ptable_stopping(kernel_process_table(process), process->pid, signal);
     process->host->proc->default_action(signal);
 }
 

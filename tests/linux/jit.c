@@ -1,0 +1,272 @@
+// Guest program for the engines under stress: code that changes as it runs, as JIT compilers make
+// it, and threads interrupted all the time (tests/linux/run.sh, runtime/tools/wine_smoke.sh). Each
+// mode prints "ok MODE ..." or "FAIL MODE: ..." and exits with 0 when it passed.
+//
+//   jit churn [N]   writes a function into a read-write-execute page and runs it, N times (default
+//                   20000), each time with other code: every version is a translation of its own,
+//                   which an engine that never reuses its code space runs out of. Meanwhile one
+//                   thread spins in a loop that makes no system call and another runs generated
+//                   code of its own, so that space is only reused once neither runs in it.
+//   jit kicks [N]   sends a thread N signals (default 20000), each soon after the one before, while
+//                   it runs indirect jumps, calls and returns with known values in the registers
+//                   they leave alone, and stores through fs: into a page of code it runs, which
+//                   the engine watches for writes: the engine interrupts it anywhere in those
+//                   translations, also where they keep guest registers on the guest's stack.
+//   jit smc [N]     one thread rewrites a function N times (default 20000) while three others call
+//                   it: a caller that saw a version published must run that version or a later
+//                   one, never an older one, and a write must never fault.
+
+#define _GNU_SOURCE
+#include <pthread.h>
+#include <signal.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <time.h>
+#include <unistd.h>
+
+enum { PAGE = 4096 };
+
+typedef int (*Generated)(void);
+
+static int failed(const char *mode, const char *what, long detail) {
+    printf("FAIL %s: %s (%ld)\n", mode, what, detail);
+    return 1;
+}
+
+static void emit_return(unsigned char *code, int value) { // mov eax, value; ret
+    code[0] = 0xb8;
+    memcpy(code + 1, &value, sizeof(value));
+    code[5] = 0xc3;
+}
+
+static unsigned char *map_code(size_t size) {
+    void *code = mmap(NULL, size, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    return code == MAP_FAILED ? NULL : code;
+}
+
+// Every call to generated code goes through one call site, as call_once in smoke.c.
+__attribute__((noinline)) static int call_once(Generated run) { return run(); }
+
+static atomic_int stop;
+static atomic_long spins;
+
+// A loop without system calls: an engine that wants the thread out of its code must interrupt it.
+static void *spin(void *unused) {
+    (void)unused;
+    unsigned long x = 1;
+    while (!atomic_load_explicit(&stop, memory_order_relaxed)) {
+        for (int i = 0; i < 1000; ++i) x = x * 6364136223846793005ul + 1442695040888963407ul;
+        atomic_fetch_add_explicit(&spins, 1, memory_order_relaxed);
+    }
+    return (void *)(uintptr_t)(x & 1);
+}
+
+// Generated code that does not change, which runs all the time.
+static atomic_long steady_wrong;
+static void *steady(void *code) {
+    emit_return(code, 1234);
+    while (!atomic_load_explicit(&stop, memory_order_relaxed))
+        if (call_once((Generated)code) != 1234) atomic_fetch_add(&steady_wrong, 1);
+    return NULL;
+}
+
+static int run_churn(long rounds) {
+    unsigned char *code = map_code(PAGE), *other = map_code(PAGE);
+    if (!code || !other) return failed("churn", "mmap", 0);
+    pthread_t spinner, runner;
+    if (pthread_create(&spinner, NULL, spin, NULL) || pthread_create(&runner, NULL, steady, other))
+        return failed("churn", "pthread_create", 0);
+    long wrong = 0;
+    for (long i = 0; i < rounds; ++i) {
+        // Each version at another place in the page: a block of its own, at its own RIP.
+        unsigned char *at = code + (i % 64) * 64;
+        emit_return(at, (int)i);
+        int got = call_once((Generated)at);
+        if (got != (int)i && !wrong++) printf("churn: round %ld ran %d\n", i, got);
+    }
+    atomic_store(&stop, 1);
+    pthread_join(spinner, NULL);
+    pthread_join(runner, NULL);
+    if (wrong) return failed("churn", "stale code ran", wrong);
+    if (atomic_load(&steady_wrong)) return failed("churn", "the steady thread ran wrong code", atomic_load(&steady_wrong));
+    printf("ok churn %ld\n", rounds);
+    return 0;
+}
+
+// ---- kicks ------------------------------------------------------------------------------------
+
+// branch_round(seed): an indirect jump, an indirect call and the return from it, with rax, rcx and
+// rdx (which the engine's lookup borrows) holding values made from seed across each; 0 when they
+// still did after, 1 when not.
+int branch_round(uint64_t seed);
+// fs_store_round(offset, value): stores value at fs:[offset] with r11 (which the engine borrows to
+// address it) holding value too; 0 when r11 still did after, 1 when not.
+int fs_store_round(int64_t offset, uint64_t value);
+__asm__(".text\n"
+        ".intel_syntax noprefix\n"
+        ".globl branch_round\n"
+        ".type branch_round, @function\n"
+        "branch_round:\n"
+        "    mov rax, rdi\n"
+        "    mov rcx, rdi\n"
+        "    not rcx\n"
+        "    mov rdx, rdi\n"
+        "    ror rdx, 17\n"
+        "    lea r8, [rip + 1f]\n"
+        "    jmp r8\n"
+        "1:  call branch_check\n"
+        "    jne 9f\n"
+        "    lea r9, [rip + branch_leaf]\n"
+        "    call r9\n"
+        "    call branch_check\n"
+        "    jne 9f\n"
+        "    xor eax, eax\n"
+        "    ret\n"
+        "9:  mov eax, 1\n"
+        "    ret\n"
+        // ZF set when rax, rcx and rdx still hold what branch_round put there (r10 is its own).
+        "branch_check:\n"
+        "    cmp rax, rdi\n"
+        "    jne 2f\n"
+        "    mov r10, rdi\n"
+        "    not r10\n"
+        "    cmp rcx, r10\n"
+        "    jne 2f\n"
+        "    mov r10, rdi\n"
+        "    ror r10, 17\n"
+        "    cmp rdx, r10\n"
+        "2:  ret\n"
+        "branch_leaf:\n"
+        "    ret\n"
+        ".size branch_round, . - branch_round\n"
+        ".globl fs_store_round\n"
+        ".type fs_store_round, @function\n"
+        "fs_store_round:\n"
+        "    mov r11, rsi\n"
+        "    mov qword ptr fs:[rdi], rsi\n"
+        "    xor eax, eax\n"
+        "    cmp r11, rsi\n"
+        "    setne al\n"
+        "    ret\n"
+        ".size fs_store_round, . - fs_store_round\n"
+        ".att_syntax prefix\n");
+
+static atomic_long kicks_taken;
+static void on_kick(int signal) {
+    (void)signal;
+    atomic_fetch_add_explicit(&kicks_taken, 1, memory_order_relaxed);
+}
+
+typedef struct {
+    unsigned char *code; // a function at its start, a data word at its middle
+    long branch_wrong, store_wrong, rounds;
+} KickTarget;
+
+static uint64_t fs_base(void) {
+    uint64_t base;
+    __asm__ volatile("mov %%fs:0, %0" : "=r"(base)); // the C library's thread pointer
+    return base;
+}
+
+static void *kicked(void *argument) {
+    KickTarget *target = argument;
+    int64_t offset = (int64_t)((uint64_t)(uintptr_t)(target->code + PAGE / 2) - fs_base());
+    uint64_t seed = 0x9e3779b97f4a7c15u;
+    while (!atomic_load_explicit(&stop, memory_order_relaxed)) {
+        for (int i = 0; i < 64; ++i) {
+            seed = seed * 6364136223846793005u + 1442695040888963407u;
+            target->branch_wrong += branch_round(seed);
+        }
+        // The function makes its page code the engine watches; the store then faults into it.
+        call_once((Generated)target->code);
+        target->store_wrong += fs_store_round(offset, seed);
+        ++target->rounds;
+    }
+    return NULL;
+}
+
+static void pause_us(long us) {
+    struct timespec t = {0, us * 1000};
+    nanosleep(&t, NULL);
+}
+
+static int run_kicks(long count) {
+    struct sigaction action = {.sa_handler = on_kick};
+    sigemptyset(&action.sa_mask);
+    if (sigaction(SIGUSR1, &action, NULL)) return failed("kicks", "sigaction", 0);
+    KickTarget target = {.code = map_code(PAGE)};
+    if (!target.code) return failed("kicks", "mmap", 0);
+    emit_return(target.code, 7);
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, kicked, &target)) return failed("kicks", "pthread_create", 0);
+    for (long i = 0; i < count; ++i) {
+        if (pthread_kill(thread, SIGUSR1)) return failed("kicks", "pthread_kill", i);
+        pause_us(i % 8 ? 20 : 200);
+    }
+    atomic_store(&stop, 1);
+    pthread_join(thread, NULL);
+    if (target.branch_wrong) return failed("kicks", "a branch lost a register", target.branch_wrong);
+    if (target.store_wrong) return failed("kicks", "a store through fs lost its scratch register", target.store_wrong);
+    if (!atomic_load(&kicks_taken)) return failed("kicks", "no signal arrived", 0);
+    printf("ok kicks %ld\n", count);
+    return 0;
+}
+
+// ---- smc --------------------------------------------------------------------------------------
+
+enum { SMC_CALLERS = 3 };
+
+static unsigned char *smc_code; // `mov eax, VERSION; ret`: a write changes only the imm32
+static atomic_long smc_version; // the newest version written, published after it
+static atomic_long smc_done[SMC_CALLERS]; // the version each caller last ran after it was published
+static atomic_long smc_stale;
+
+static void *smc_caller(void *argument) {
+    long index = (long)(intptr_t)argument;
+    while (!atomic_load_explicit(&stop, memory_order_relaxed)) {
+        long version = atomic_load_explicit(&smc_version, memory_order_acquire);
+        int got = call_once((Generated)smc_code);
+        // A later version is fine (the writer went on meanwhile); an older one is code the engine
+        // translated from bytes it read before the write and kept after it.
+        if (got < version && !atomic_fetch_add(&smc_stale, 1))
+            printf("smc: caller %ld saw version %ld published and ran %d\n", index, version, got);
+        atomic_store_explicit(&smc_done[index], version, memory_order_release);
+    }
+    return NULL;
+}
+
+static int run_smc(long rounds) {
+    if (!(smc_code = map_code(PAGE))) return failed("smc", "mmap", 0);
+    emit_return(smc_code, 0);
+    pthread_t callers[SMC_CALLERS];
+    for (long i = 0; i < SMC_CALLERS; ++i)
+        if (pthread_create(&callers[i], NULL, smc_caller, (void *)(intptr_t)i)) return failed("smc", "pthread_create", i);
+    for (long v = 1; v <= rounds; ++v) {
+        // Each write faults on the watched page; the callers then translate the function again,
+        // while the next write may already come.
+        int imm = (int)v;
+        __atomic_store_n((int *)(void *)(smc_code + 1), imm, __ATOMIC_RELAXED);
+        atomic_store_explicit(&smc_version, v, memory_order_release);
+        for (int i = 0; i < SMC_CALLERS; ++i)
+            while (atomic_load_explicit(&smc_done[i], memory_order_acquire) < v - 1) sched_yield();
+    }
+    atomic_store(&stop, 1);
+    for (int i = 0; i < SMC_CALLERS; ++i) pthread_join(callers[i], NULL);
+    if (atomic_load(&smc_stale)) return failed("smc", "a caller ran an older version than it saw published", atomic_load(&smc_stale));
+    printf("ok smc %ld\n", rounds);
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    setvbuf(stdout, NULL, _IONBF, 0);
+    long count = argc > 2 ? atol(argv[2]) : 20000;
+    if (argc >= 2 && !strcmp(argv[1], "churn")) return run_churn(count);
+    if (argc >= 2 && !strcmp(argv[1], "kicks")) return run_kicks(count);
+    if (argc >= 2 && !strcmp(argv[1], "smc")) return run_smc(count);
+    fprintf(stderr, "usage: jit churn|kicks|smc [N]\n");
+    return 2;
+}

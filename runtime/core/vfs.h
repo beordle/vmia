@@ -15,9 +15,9 @@
 
 enum {
     KERNEL_VFS_MOUNT_PROC     = 1u << 0,
-    KERNEL_VFS_MOUNT_DEV      = 1u << 1,
+    KERNEL_VFS_MOUNT_DEV      = 1u << 1, // devfs on /dev, and a tmpfs on /dev/shm
     KERNEL_VFS_MOUNT_SYS      = 1u << 2,
-    KERNEL_VFS_MOUNT_TMP      = 1u << 3, // tmpfs on /tmp and /dev/shm
+    KERNEL_VFS_MOUNT_TMP      = 1u << 3, // tmpfs on /tmp
     // /etc/hosts, /etc/hostname and /etc/resolv.conf are the guest's network identity
     // (core/net/identity.h), mounted over the root file system's, as a container runtime does.
     KERNEL_VFS_MOUNT_IDENTITY = 1u << 5,
@@ -25,10 +25,11 @@ enum {
 
 typedef struct {
     unsigned mount_flags;
+    int shm_mounted;
     KernelProcFs proc;
     KernelDevFs dev;
-    KernelTmpFs tmp;
-    KernelTmpFs shm;
+    KernelTmpFs tmp; // /tmp (KERNEL_VFS_MOUNT_TMP)
+    KernelTmpFs shm; // /dev/shm (KERNEL_VFS_MOUNT_DEV)
     // The default /etc files, as the fallback of a root file system (KernelMount.fallback).
     KernelMount etc;
     // The identity files, each a file mount (KERNEL_VFS_MOUNT_IDENTITY).
@@ -49,5 +50,14 @@ void kernel_vfs_set_executable(KernelVfs *vfs, GuestFileDescription *file);
 // open files by and whose block hooks tmpfs sleeps with. Returns 0, or -LINUX_ENOMEM when the
 // mount table is full.
 int kernel_vfs_mount(KernelVfs *vfs, KernelFiles *files);
+
+// The process has joined `instance`: its tmpfs mounts become the instance's of the same name
+// (kernel_tmpfs_attach), which every process of the instance shares, as Linux's /dev/shm is one
+// file system for all. Until then each is a tmpfs of the process's own, empty. Before the process
+// opens anything on them. 0 or a negative Linux errno.
+int kernel_vfs_join(KernelVfs *vfs, struct Instance *instance);
+// The process ends: its open tmpfs files let go of what they hold (kernel_tmpfs_process_exit). For
+// a worker that ends without closing its descriptors.
+void kernel_vfs_exit(KernelVfs *vfs);
 
 #endif

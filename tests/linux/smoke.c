@@ -179,8 +179,12 @@ static void check_code(void) {
 
     // A dual-mapped JIT: one file mapped twice, written through the read-write view and run
     // through the read-execute one. The writable view is made after the code first ran, then
-    // written again once more code ran.
-    char name[] = "/tmp/smoke-dual.XXXXXX";
+    // written again once more code ran. The file is below SMOKE_SHARED_DIR, as for the other
+    // shared file mappings (check_shared_mappings): a runtime may share only the pages of host
+    // files (the Windows worker's /tmp is a tmpfs of its own, which it cannot map MAP_SHARED).
+    const char *shared = getenv("SMOKE_SHARED_DIR");
+    char name[PATH_MAX];
+    snprintf(name, sizeof(name), "%s/smoke-dual.XXXXXX", shared && *shared ? shared : "/tmp");
     int fd = mkstemp(name);
     ok = fd >= 0 && unlink(name) == 0 && ftruncate(fd, (off_t)page) == 0;
     unsigned char *rx = ok ? mmap(NULL, page, PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0) : MAP_FAILED;
@@ -205,6 +209,41 @@ static void check_code(void) {
     if (rw != MAP_FAILED) munmap(rw, page);
     if (rx != MAP_FAILED) munmap(rx, page);
     if (fd >= 0) close(fd);
+}
+
+// A transaction (RTM) that aborts goes on at XBEGIN's fallback, relative to XBEGIN as a branch is,
+// with the abort's status in eax: for an XABORT, its code in bits 31:24 and bit 0 set. A
+// transaction may abort for other reasons too (the translation of code it reaches for the first
+// time aborts it), but it never goes anywhere else. Without RTM in the CPU the guest is shown,
+// there is nothing to check.
+static void check_transaction(void) {
+    unsigned a, b, c, d;
+    __asm__("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(0), "c"(0));
+    int rtm = 0;
+    if (a >= 7) {
+        __asm__("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(7), "c"(0));
+        rtm = (b >> 11) & 1;
+    }
+    if (!rtm) {
+        printf("ok code-xbegin-abort (no RTM)\n");
+        return;
+    }
+    int ok = 1;
+    for (int attempt = 0; attempt < 100 && ok; ++attempt) {
+        unsigned status, fell_back;
+        // The fallback is past a branch, in another block of the translation.
+        __asm__ volatile("xor %%ecx, %%ecx\n\t"
+                         "mov $0xffffffff, %%eax\n\t"
+                         ".byte 0xc7, 0xf8\n\t.long 1f - 2f\n" // xbegin 1f
+                         "2:\n\t.byte 0xc6, 0xf8, 0x5a\n\t"    // xabort $0x5a
+                         ".byte 0x0f, 0x01, 0xd5\n\t"         // xend
+                         "jmp 3f\n"
+                         "1:\n\tmov $1, %%ecx\n"
+                         "3:\n\tmov %%eax, %0\n\tmov %%ecx, %1"
+                         : "=r"(status), "=r"(fell_back) : : "rax", "rcx", "memory");
+        ok = fell_back && (!(status & 1) || status >> 24 == 0x5a);
+    }
+    report("code-xbegin-abort", ok, "an aborted transaction did not go on at its fallback");
 }
 
 static void check_files(void) {
@@ -2783,6 +2822,7 @@ int main(int argc, char **argv) {
     check_startup(argc, argv);
     check_memory();
     check_code();
+    check_transaction();
     check_files();
     check_filesystem();
     check_old_file_calls();

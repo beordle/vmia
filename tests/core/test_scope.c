@@ -38,8 +38,6 @@ static const char *const exemptions[][2] = {
     {"core/fs/imagefs.c:file_ops", "a read-only image file: only the offset is copied instead of shared"},
     {"core/fs/overlayfs.c:directory_ops", "an open directory of an overlay is its path and a listing taken at the "
                                           "first read: a copy lists the same tree; only the offset is not shared"},
-    {"core/fs/tmpfs.c:file_ops","the in-memory tmpfs is mounted only by the Windows worker, whose fork child "
-                                 "does not inherit it; 7.3 makes tmpfs instance-wide"},
     {"core/netlink.c:netlink_ops", "replies are made per request from the host's state, so a copy answers alike"},
     {"core/pipe.c:pipe_ops", "the in-memory pipe (tmpfs FIFOs, socketpair-less hosts); guest pipes of forking "
                              "workers are host pipes (decision D2, 7.3)"},

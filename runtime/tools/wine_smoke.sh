@@ -11,13 +11,14 @@
 # names the listed checks that pass now so that they can be taken off the list. The AOT pass starts
 # with an empty translation cache (ELFRUN_CACHE_DIR=OUT_DIR/cache), which its fork children and
 # execve already read from; a later run must then find the program there ("aot cache hit"), and a
-# library a glibc program loads with dlopen must be translated as it is mapped, then loaded from
-# the cache ("dlopen library"). It then runs the smoke test's instruction set checks (smoke isa) on
+# library a glibc program loads with dlopen must be translated as it is mapped (aot-wait), then
+# loaded from the cache ("dlopen library"), and a fork child of that program must load every image
+# its parent had, the libraries included, from the cache ("fork child"). It then runs the smoke test's instruction set checks (smoke isa) on
 # an x86-64-v2 guest CPU, as tests/linux/run.sh does with the Linux worker, and its overlay checks
 # with the root an overlay over a rootfs pack (--rootfs-writable), when python3 is there to pack
 # it, the FUSE test (tests/linux/fuse.c): a daemon and its clients in separate guest processes,
-# the AF_UNIX test (tests/linux/unix.c) and the credential checks (tests/linux/cred.c) that need no
-# fork.
+# the AF_UNIX test (tests/linux/unix.c), the POSIX shared memory test (tests/linux/shm.c), and the
+# credential checks (tests/linux/cred.c) that need no fork.
 # The signal frame checks (smoke xstate) run on x86-64-v2, x86-64-v3 when the host has AVX, and the
 # host's own CPU, which must give what the host kernel gives.
 #
@@ -58,9 +59,9 @@ guest=$(windows_path "$out/smoke_pie")
 
 # The guest's standard streams are a terminal (script(1)), as when a person runs it, and its
 # environment holds only what the run needs: the launcher passes its own environment on to the
-# guest, and the smoke test checks that SMOKE_ENV arrives. The worker's /tmp is a tmpfs of each
-# process, which a fork child does not see: the checks of files that several processes open
-# (file locks) use a host directory mounted at /shared instead (SMOKE_SHARED_DIR).
+# guest, and the smoke test checks that SMOKE_ENV arrives. The worker's /tmp is the instance's
+# tmpfs; the checks of files that several processes open (file locks) use a host directory
+# mounted at /shared (SMOKE_SHARED_DIR).
 # ELFRUN_TEST_HOOKS=1 tells the guest that the worker's test-only ioctls must answer (the
 # engine-test build has them), so that the broker checks run rather than skip.
 sed -e 's/#.*//' -e 's/[[:space:]]//g' -e '/^$/d' "$expected_list" | sort -u >"$out/expected"
@@ -154,26 +155,30 @@ if command -v "${CC:-cc}" >/dev/null 2>&1 && command -v ldd >/dev/null 2>&1; the
     done
     dlopen_command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='$prefix' WINEDEBUG=-all"
     dlopen_command="$dlopen_command ELFRUN_CACHE_DIR='$(windows_path "$out/dlopen-cache")'"
-    dlopen_command="$dlopen_command '$wine' '$worker' run --engine aot --trace=1 --mount '/=$(windows_path "$root")'"
+    dlopen_command="$dlopen_command '$wine' '$worker' run --engine aot-wait --trace=1 --mount '/=$(windows_path "$root")'"
     dlopen_command="$dlopen_command '$(windows_path "$root/t/dlopen")' /t/libdlopen.so"
-    for state in 'translated ahead of time' 'loaded from the cache'; do
-        status=0
-        (cd "$out" && timeout "${TIMEOUT:-300}" sh -c "$dlopen_command") >"$out/dlopen.raw" 2>&1 </dev/null || status=$?
-        tr -d '\r' <"$out/dlopen.raw" >"$out/dlopen.out"
+    # The number of trace lines of the last run for the image that holds the library's function
+    # with STATE, and of the library's blocks translated at run time.
+    library_lines() { # state
         function=$(sed -n 's/.*function \(0x[0-9a-f]*\)$/\1/p' "$out/dlopen.out")
-        range=
-        for line in $(sed -n "s/^elfrun-x86-shadow: image \(0x[0-9a-f]*-0x[0-9a-f]*\): [0-9]* blocks $state\$/\1/p" \
+        lines=0 late=0 range=
+        for line in $(sed -n "s/^elfrun-x86-shadow: image \(0x[0-9a-f]*-0x[0-9a-f]*\): [0-9]* blocks $1\$/\1/p" \
                 "$out/dlopen.out"); do
             if [ -n "$function" ] && [ $((function >= ${line%-*})) = 1 ] && [ $((function < ${line#*-})) = 1 ]; then
-                range=$line
+                range=$line lines=$((lines + 1))
             fi
         done
-        late=0
         for block in $(sed -n 's/.*block \(0x[0-9a-f]*\) translated at run time$/\1/p' "$out/dlopen.out"); do
             if [ -n "$range" ] && [ $((block >= ${range%-*})) = 1 ] && [ $((block < ${range#*-})) = 1 ]; then
                 late=$((late + 1))
             fi
         done
+    }
+    for state in 'translated ahead of time' 'loaded from the cache'; do
+        status=0
+        (cd "$out" && timeout "${TIMEOUT:-300}" sh -c "$dlopen_command") >"$out/dlopen.raw" 2>&1 </dev/null || status=$?
+        tr -d '\r' <"$out/dlopen.raw" >"$out/dlopen.out"
+        library_lines "$state"
         if [ "$status" -ne 0 ] || ! grep -qx 'value 1' "$out/dlopen.out" || [ -z "$range" ] || [ "$late" != 0 ]; then
             printf 'wine smoke: the dlopen library was not %s (status %s, library %s at %s, %s blocks at run time):\n' \
                 "$state" "$status" "$function" "${range:-no image}" "$late"
@@ -183,6 +188,24 @@ if command -v "${CC:-cc}" >/dev/null 2>&1 && command -v ldd >/dev/null 2>&1; the
         fi
         printf 'wine smoke: dlopen library %s\n' "$state"
     done
+    # A fork child is a new worker: it loads from the cache every image its parent had, the
+    # libraries the dynamic linker and dlopen mapped included, here just after the parent stored
+    # them, and translates none of the library's blocks at run time.
+    rm -rf "$out/dlopen-cache"
+    status=0
+    (cd "$out" && timeout "${TIMEOUT:-300}" sh -c "$dlopen_command fork") >"$out/dlopen.raw" 2>&1 </dev/null || status=$?
+    tr -d '\r' <"$out/dlopen.raw" >"$out/dlopen.out"
+    library_lines 'loaded from the cache'
+    if [ "$status" -ne 0 ] || ! grep -qx 'child value 1' "$out/dlopen.out" || [ "$lines" != 1 ] || [ "$late" != 0 ] ||
+        [ "$(grep -c '^elfrun-x86-shadow: image .* blocks loaded from the cache$' "$out/dlopen.out")" -lt 4 ]; then
+        printf 'wine smoke: the fork child did not load the libraries from the cache (status %s, library %s at %s, %s blocks at run time):\n' \
+            "$status" "$function" "${range:-no image}" "$late"
+        grep -v 'translated at run time\|^linux syscall' "$out/dlopen.out" | tail -n 20 | sed 's/^/    /'
+        problems=1
+    else
+        printf 'wine smoke: fork child loaded %s images from the cache\n' \
+            "$(grep -c '^elfrun-x86-shadow: image .* blocks loaded from the cache$' "$out/dlopen.out")"
+    fi
 else
     printf 'wine smoke: dlopen checks skipped (no host C compiler)\n'
 fi
@@ -238,6 +261,24 @@ for engine in shadow aot; do
     done
 done
 
+# Instructions that would leave translated code, enter a kernel or change the host's thread state
+# (tests/linux/escape.c, refactor/05-engine.md "Isolation"): each does what it does on 64-bit
+# Linux, through the shared engine, with both engines.
+"$zig" cc -target x86_64-linux-musl -O1 -static "$repository/tests/linux/escape.c" -o "$out/escape"
+for engine in shadow aot; do
+    escape_command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='$prefix' WINEDEBUG=-all"
+    escape_command="$escape_command '$wine' '$worker' run --engine $engine '$(windows_path "$out/escape")'"
+    status=0
+    (cd "$out" && timeout "${TIMEOUT:-300}" sh -c "$escape_command") >"$out/escape-$engine.raw" 2>&1 </dev/null ||
+        status=$?
+    tr -d '\r' <"$out/escape-$engine.raw" >"$out/escape-$engine.out"
+    if [ "$status" -ne 0 ] || ! grep -qx PASSED "$out/escape-$engine.out"; then
+        printf 'wine smoke (%s): escape failed (status %s):\n' "$engine" "$status"
+        tail -n 20 "$out/escape-$engine.out" | sed 's/^/    /'
+        problems=1
+    fi
+done
+
 # FUSE inside the guest (refactor/12-fuse.md): a daemon on /dev/fuse and its clients, all guest
 # processes; the mount point is in the host directory every process sees (/shared).
 "$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$repository/tests/linux/fuse.c" -o "$out/fuse"
@@ -273,6 +314,20 @@ for line in 'check stream' 'check seqpacket' 'check dgram' 'check names' 'check 
     problems=1
     break
 done
+
+# POSIX shared memory on /dev/shm (tests/linux/shm.c): the instance's tmpfs, whose files are
+# sections every process of the instance maps, fork children and exec'd programs included.
+"$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$repository/tests/linux/shm.c" -o "$out/shm"
+shm_command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='$prefix' WINEDEBUG=-all"
+shm_command="$shm_command '$wine' '$worker' run '$(windows_path "$out/shm")'"
+status=0
+(cd "$out" && timeout "${TIMEOUT:-300}" sh -c "$shm_command") >"$out/shm.raw" 2>&1 </dev/null || status=$?
+tr -d '\r' <"$out/shm.raw" >"$out/shm.out"
+if ! grep -qx PASSED "$out/shm.out"; then
+    printf 'wine smoke: shm did not print "PASSED" (status %s):\n' "$status"
+    grep -v '^ok ' "$out/shm.out" | tail -n 20 | sed 's/^/    /'
+    problems=1
+fi
 
 # Credentials (tests/linux/cred.c, refactor/15-credentials.md): root by default, --user's ids and
 # a plain user's limits, and a chown to another owner refused on a host directory, where Wine keeps
@@ -312,6 +367,40 @@ cred user --user 1000 -- user 1000 1000 /tmp/cred-user
 cred_expect user PASSED
 cred chown-refused -- chown-refused /shared/refused
 cred_expect chown-refused PASSED
+
+# Code space is reused once full (engine/shadow/x86_64.c, recycle_locked), as tests/linux/run.sh
+# checks with the Linux worker: here the thread that never makes a system call is kicked with
+# SuspendThread and SetThreadContext.
+"$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$repository/tests/linux/jit.c" -o "$out/jit"
+for engine in shadow aot; do
+    jit_command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='$prefix' WINEDEBUG=-all ELFRUN_CACHE_DIR='$cache'"
+    jit_command="$jit_command ELFRUN_SHADOW_BANKS=6:65536"
+    jit_command="$jit_command '$wine' '$worker' run --stats --engine $engine '$(windows_path "$out/jit")' churn"
+    status=0
+    (cd "$out" && timeout "${TIMEOUT:-300}" sh -c "$jit_command") >"$out/jit-$engine.raw" 2>&1 </dev/null || status=$?
+    tr -d '\r' <"$out/jit-$engine.raw" >"$out/jit-$engine.out"
+    if [ "$status" -ne 0 ] || ! grep -qx 'ok churn 20000' "$out/jit-$engine.out" ||
+            ! grep -q 'recycles=[1-9]' "$out/jit-$engine.out"; then
+        printf 'wine smoke (%s): jit churn did not reuse code space (status %s):\n' "$engine" "$status"
+        tail -n 20 "$out/jit-$engine.out" | sed 's/^/    /'
+        problems=1
+    fi
+    # A storm of guest signals, each a kick of the thread (SuspendThread, SetThreadContext) anywhere
+    # in its translations, and code another thread rewrites while three run it. Fewer kicks than
+    # tests/linux/run.sh: each takes wine milliseconds.
+    for mode in 'kicks 1000' 'smc 20000'; do
+        jit_command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='$prefix' WINEDEBUG=-all ELFRUN_CACHE_DIR='$cache'"
+        jit_command="$jit_command '$wine' '$worker' run --engine $engine '$(windows_path "$out/jit")' $mode"
+        status=0
+        (cd "$out" && timeout "${TIMEOUT:-300}" sh -c "$jit_command") >"$out/jit-${mode% *}-$engine.raw" 2>&1 </dev/null || status=$?
+        tr -d '\r' <"$out/jit-${mode% *}-$engine.raw" >"$out/jit-${mode% *}-$engine.out"
+        if [ "$status" -ne 0 ] || ! grep -qx "ok $mode" "$out/jit-${mode% *}-$engine.out"; then
+            printf 'wine smoke (%s): jit %s failed (status %s):\n' "$engine" "$mode" "$status"
+            tail -n 20 "$out/jit-${mode% *}-$engine.out" | sed 's/^/    /'
+            problems=1
+        fi
+    done
+done
 
 # The root as an overlay of a tmpfs on a pack of the lower layer "smoke overlay" expects, which
 # runtime/windows/build.py packs. The checks run in one process: a fork child would start from an

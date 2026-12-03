@@ -85,11 +85,11 @@ static void release(void *handle) {
     free(entry);
 }
 
-// A private mapping of the file: its pages stay the page cache's, shared with every process
-// mapping the entry, until something writes one.
+// A private read-execute mapping of the file: its pages stay the page cache's, shared with every
+// process mapping the entry.
 static int map(void *handle, uint64_t offset, void *address, size_t size) {
     const Entry *entry = handle;
-    void *mapped = mmap(address, size, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_FIXED, entry->fd,
+    void *mapped = mmap(address, size, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_FIXED, entry->fd,
                         (off_t)offset);
     return mapped == address ? 0 : -1;
 }
