@@ -66,6 +66,8 @@ done
 "${CC:-cc}" -O1 -pthread "$here/snapshot.c" -o "$out/snapshot_dynamic"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/fuse.c" -o "$out/fuse"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/unix.c" -o "$out/unix"
+# Code that changes as it runs, as a JIT compiler's.
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/jit.c" -o "$out/jit"
 # The instance broker in real host processes, against core/ and the broker alone.
 . "$runtime/tools/sources.sh"
 . "$runtime/tools/objects.sh"
@@ -318,6 +320,24 @@ if selected "$test_name" && { grep -q 'in the background' "$out/$test_name.err" 
 fi
 expect shadow-dlopen 0 env ELFRUN_ENGINE=shadow "$worker" "$out/dlopen" "$out/libdlopen.so"
 expect_line shadow-dlopen stdout 'value 2'
+
+# Code space is reused once full (engine/shadow/x86_64.c, recycle_locked): with six banks of 64 KiB
+# of code, which the program's own code shares, every version of the generated code fills them many
+# times over, while two other threads run translated code all the time, one of them without system
+# calls.
+for engine in shadow aot; do
+    expect "$engine-jit-churn" 0 env ELFRUN_ENGINE=$engine ELFRUN_SHADOW_BANKS=6:65536 ELFRUN_SHADOW_STATS=1 \
+        "$worker" "$out/jit" churn
+    expect_line "$engine-jit-churn" stdout 'ok churn 20000'
+    expect_line "$engine-jit-churn" stderr '.* recycles=[1-9][0-9]* .*'
+    # Signals interrupt translations anywhere, also where they keep guest registers below RSP or on
+    # the guest's stack; code another thread rewrites is never run as it was before (the page is
+    # watched before its bytes are read).
+    expect "$engine-jit-kicks" 0 env ELFRUN_ENGINE=$engine "$worker" "$out/jit" kicks
+    expect_line "$engine-jit-kicks" stdout 'ok kicks 20000'
+    expect "$engine-jit-smc" 0 env ELFRUN_ENGINE=$engine "$worker" "$out/jit" smc
+    expect_line "$engine-jit-smc" stdout 'ok smc 20000'
+done
 
 # The host's own programs, through its dynamic linker.
 for engine in shadow aot; do

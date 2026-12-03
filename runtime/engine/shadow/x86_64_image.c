@@ -197,6 +197,7 @@ static void image_key(const GuestCodeImage *image, const CodeCopy *copy, unsigne
     sha256_update(&hash, image_magic, sizeof(image_magic));
     hash_u64(&hash, IMAGE_FORMAT);
     hash_u64(&hash, X86_TRANSLATOR_VERSION);
+    hash_u64(&hash, (uint64_t)host->frames_on_stack);
     hash_u64(&hash, X86_TRANSLATOR_BUILD);
     sha256_update(&hash, host->policy.actions, sizeof(host->policy.actions));
     hash_u64(&hash, host->policy.cpuid_count);
@@ -630,7 +631,7 @@ static int install(const GuestCodeImage *image, const CodeCopy *copy, const Imag
     X86BankUse use = {bank, (size_t)header->code_bytes, (size_t)header->cell_bytes, image->start, 0};
     x86_shadow_lock();
     // The bank is adopted last: nothing undoes that.
-    int done = x86_shadow_bank_count() < X86_MAX_BANKS - X86_RUNTIME_BANKS && copy_current(copy) &&
+    int done = x86_shadow_image_bank_free() && copy_current(copy) &&
                !x86_shadow_add_image(&installed);
     if (done && x86_shadow_adopt_bank(&use) < 0) // cannot fail with a bank to spare: the process cannot go on
         x86_shadow_host()->fault(image->start, X86_SHADOW_FAULT_INTERNAL);
@@ -927,7 +928,7 @@ static size_t image_translation(const GuestCodeImage *image, int translate) {
     note_image(image);
     // Images are not worth the last banks, which code translated at run time needs.
     CodeCopy copy;
-    if (x86_shadow_bank_count() >= X86_MAX_BANKS - X86_RUNTIME_BANKS || copy_code(image, &copy)) return 0;
+    if (!x86_shadow_image_bank_free() || copy_code(image, &copy)) return 0;
     unsigned char key[SHA256_DIGEST_BYTES] = {0};
     if (host->cache) image_key(image, &copy, key);
     size_t blocks = load_entry(image, &copy, key);

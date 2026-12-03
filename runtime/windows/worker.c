@@ -263,9 +263,9 @@ static int shadow_start_thread(void (*run)(void *argument), void *argument) {
     return 0;
 }
 
-static void shadow_protect_page(uint64_t page, int writable) {
+static int shadow_protect_page(uint64_t page, int writable) {
     DWORD old;
-    VirtualProtect((void *)(uintptr_t)page, 4096, writable ? PAGE_READWRITE : PAGE_READONLY, &old);
+    return VirtualProtect((void *)(uintptr_t)page, 4096, writable ? PAGE_READWRITE : PAGE_READONLY, &old) ? 0 : -1;
 }
 
 // The engine translates guest code under the address space's lock, read side: the lock the
@@ -472,6 +472,11 @@ static void kick_thread(WindowsGuestThread *guest) {
     }
 }
 
+// X86ShadowHost.kick: the engine only kicks threads it lists, which have not ended yet.
+static void shadow_kick(X86ThreadState *state) {
+    kick_thread(&((WindowsThread *)((char *)state - offsetof(WindowsThread, shadow)))->guest);
+}
+
 static int64_t become_vfork_child(KernelTask *task, uint64_t number);
 
 // execve: everything that can fail is done before the old program goes. Once the program is
@@ -554,7 +559,7 @@ static unsigned __stdcall enter_child(void *argument) {
     if (WaitForSingleObject(thread->ready, INFINITE) != WAIT_OBJECT_0) ExitProcess(125);
     CloseHandle(thread->ready);
     active = thread;
-    uintptr_t shadow_pc = x86_shadow_lookup_or_translate(thread->shadow.saved_rip);
+    uintptr_t shadow_pc = x86_shadow_continue(&thread->shadow);
     InterlockedExchange(&thread->in_host, 0); // the entry passes the safe-point check
     x86_64_shadow_enter_asm(&thread->shadow, shadow_pc);
     ExitProcess(125);
@@ -1376,6 +1381,7 @@ static _Noreturn void exit_guest_thread(unsigned status) {
         // The initial guest stack is mapped on this thread until the process ends.
         for (;;) Sleep(INFINITE);
     }
+    x86_shadow_thread_exit(&thread->shadow); // the engine lists it no more
     CloseHandle(thread->host); // out of the thread list and the registry: no kick uses it any more
     free(thread);
     _endthreadex(status);
@@ -1471,6 +1477,9 @@ static int start_engine(void) {
         .unlock_memory = shadow_unlock_memory,
         .fault = shadow_fault,
         .safe_point = shadow_safe_point,
+        .kick = shadow_kick,
+        // Windows dispatches exceptions on the thread's stack (Wine below the red zone).
+        .frames_on_stack = 1,
         .policy = worker.policy,
         .insn = {.random = windows_get_random},
         .mode = worker.mode,
@@ -1491,7 +1500,7 @@ static int start_engine(void) {
 
 // Runs the guest on the first thread, from the registers it was given. Returns only if it cannot.
 static int enter_guest(void) {
-    uintptr_t shadow_pc = x86_shadow_lookup_or_translate(active->shadow.saved_rip);
+    uintptr_t shadow_pc = x86_shadow_continue(&active->shadow);
     InterlockedExchange(&active->in_host, 0); // the entry passes the safe-point check
     x86_64_shadow_enter_asm(&active->shadow, shadow_pc);
     return reject("guest context did not take control");

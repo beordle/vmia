@@ -26,6 +26,7 @@ typedef struct {
     uintptr_t cell_top;
     size_t cell_count;
     int immutable;
+    int frames_on_stack; // X86TranslateRequest.frames_on_stack
     int overflow;
     int guest_relative; // see X86TranslateResult
     // A position-independent translation's (X86TranslateRequest.relocations).
@@ -55,20 +56,29 @@ static inline void ebytes(X86Emit *e, const void *src, size_t n) {
 static inline void eu32(X86Emit *e, uint32_t v) { ebytes(e, &v, 4); }
 static inline void eu64(X86Emit *e, uint64_t v) { ebytes(e, &v, 8); }
 
-// Emit: mov [rsp - 136], reg (or reg <- [rsp - 136]), zero RFLAGS, outside 128B Red Zone!
-static void emit_save_reg_redzone(X86Emit *e, unsigned reg, int32_t disp) {
-    eb(e, 0x48u | ((reg >> 3) << 2)); // REX.W | REX.R
-    eb(e, 0x89u);                     // mov r/m64, r64
-    eb(e, 0x84u | ((reg & 7u) << 3)); // mod=10 (disp32), rm=4 (SIB)
-    eb(e, 0x24u);                     // SIB: base=rsp, index=none
-    eu32(e, (uint32_t)disp);
+// Emit: <op> reg, [rsp + disp] for a 64-bit opcode taking a ModRM memory operand: 0x89 stores reg,
+// 0x8b loads it, 0x8d with reg 4 moves RSP (`lea`, which leaves RFLAGS alone).
+// A displacement other than 0 is a disp32 even where a disp8 would do: shorter code moved the
+// branches of hot blocks (ret's lookup) across 32-byte lines, and fib in tests/perf/calls.c took
+// 10% longer on Linux.
+static void emit_rsp_mem(X86Emit *e, uint8_t opcode, unsigned reg, int32_t disp) {
+    eb(e, 0x48u | ((reg >> 3) << 2));
+    eb(e, opcode);
+    eb(e, (!disp ? 0x04u : 0x84u) | ((reg & 7u) << 3)); // rm=4: a SIB
+    eb(e, 0x24u);                                       // SIB: base=rsp, no index
+    if (disp) eu32(e, (uint32_t)disp);
+}
+static void emit_store_rsp(X86Emit *e, unsigned reg, int32_t disp) { emit_rsp_mem(e, 0x89u, reg, disp); }
+static void emit_load_rsp(X86Emit *e, unsigned reg, int32_t disp) { emit_rsp_mem(e, 0x8bu, reg, disp); }
+static void emit_move_rsp(X86Emit *e, int32_t by) {
+    if (by) emit_rsp_mem(e, 0x8du, 4, by);
 }
 
-static void emit_load_reg_redzone(X86Emit *e, unsigned reg, int32_t disp) {
-    eb(e, 0x48u | ((reg >> 3) << 2));
-    eb(e, 0x8bu);                     // mov r64, r/m64
-    eb(e, 0x84u | ((reg & 7u) << 3));
-    eb(e, 0x24u);
+// Emit: <op> reg, [base + disp32] (64-bit; base is never RSP or r12).
+static void emit_mem_disp32(X86Emit *e, uint8_t opcode, unsigned reg, unsigned base, int32_t disp) {
+    eb(e, 0x48u | ((reg >> 3) << 2) | (base >> 3));
+    eb(e, opcode);
+    eb(e, 0x80u | ((reg & 7u) << 3) | (base & 7u));
     eu32(e, (uint32_t)disp);
 }
 
@@ -183,9 +193,51 @@ static void emit_literals(X86Emit *e) {
     }
 }
 
-// Where an indirect branch keeps guest registers while it looks up its target: below the guest's
-// red zone, relative to the guest's RSP after the branch (as after a `call` or `ret`).
-enum { STAGE_RAX = -136, STAGE_RCX = -144, STAGE_RDX = -152, STAGE_TARGET = -160 };
+// Where an indirect branch keeps guest registers while it looks up its target: the STAGE_BYTES
+// below the guest's red zone, which is the 128 bytes below the guest's RSP after the branch (as
+// after a `call` or `ret`): guest rax, rcx and rdx, and the target, from the lowest. Where the
+// host builds exception frames on the thread's stack (frames_on_stack: Windows, for a fault or a
+// single step), RSP is STAGE_BYTES below the guest's meanwhile, so that no frame lands on them
+// (moving RSP takes `lea`, which leaves RFLAGS alone); only the jump to the target then reads a
+// slot below RSP (emit_staging_jump). Elsewhere RSP stays, which costs nothing.
+enum { STAGE_BYTES = 160, STAGE_TARGET = 0, STAGE_RDX = 8, STAGE_RCX = 16, STAGE_RAX = 24 };
+
+// How far RSP is below the guest's while an indirect branch looks up its target.
+static int32_t stage_lowering(const X86Emit *e) { return e->frames_on_stack ? STAGE_BYTES : 0; }
+// A staging slot, from RSP meanwhile.
+static int32_t stage_slot(const X86Emit *e, int32_t slot) { return slot - STAGE_BYTES + stage_lowering(e); }
+
+// Emit: lea rsp, [rsp + STAGE_BYTES] (frames_on_stack); jmp [rsp - STAGE_BYTES]: back to the
+// guest's RSP, and to the target in the staging area. Always these bytes, which
+// x86_64_staging_jump recognizes.
+static const unsigned char STAGING_LEA[] = {0x48, 0x8d, 0xa4, 0x24, 0xa0, 0x00, 0x00, 0x00};
+static const unsigned char STAGING_JMP[] = {0xff, 0xa4, 0x24, 0x60, 0xff, 0xff, 0xff};
+_Static_assert(STAGE_BYTES == 0xa0 && STAGE_TARGET == 0, "STAGING_LEA and STAGING_JMP encode them");
+static void emit_staging_jump(X86Emit *e) {
+    if (e->frames_on_stack) ebytes(e, STAGING_LEA, sizeof STAGING_LEA);
+    ebytes(e, STAGING_JMP, sizeof STAGING_JMP);
+}
+
+static int bytes_at(const unsigned char *pc, const unsigned char *bytes, size_t n) {
+    for (size_t i = 0; i < n; ++i) // one by one: past a mismatch there may be no code
+        if (pc[i] != bytes[i]) return 0;
+    return 1;
+}
+
+int x86_64_staging_jump(const unsigned char *pc, uint64_t *rip, uint64_t *rsp) {
+    uint64_t target;
+    if (bytes_at(pc, STAGING_LEA, sizeof STAGING_LEA) &&
+        bytes_at(pc + sizeof STAGING_LEA, STAGING_JMP, sizeof STAGING_JMP)) {
+        memcpy(&target, (const void *)(uintptr_t)(*rsp + STAGE_TARGET), 8);
+        *rsp += STAGE_BYTES;
+    } else if (bytes_at(pc, STAGING_JMP, sizeof STAGING_JMP)) {
+        memcpy(&target, (const void *)(uintptr_t)(*rsp - STAGE_BYTES + STAGE_TARGET), 8);
+    } else {
+        return 0;
+    }
+    *rip = target;
+    return 1;
+}
 
 // Emit: <op> reg, [rip + target] (opcode 0x8b loads, 0x89 stores; 64-bit).
 static void emit_rip_mem(X86Emit *e, uint8_t opcode, unsigned reg, uintptr_t target) {
@@ -210,24 +262,52 @@ static void patch_rel8(X86Emit *e, size_t at) {
     else if (!e->overflow) e->buf[at] = (uint8_t)distance;
 }
 
+// Stores the guest return address of an indirect call at [rsp + disp], where RSP is below the
+// staging area (emit_indirect_jump, frames_on_stack): one 8-byte store, as emit_push_guest_ret. A
+// return address that is no sign-extended imm32 goes through rcx, whose guest value waits in its
+// staging slot. Returns whether it did that.
+static int emit_store_guest_ret(X86Emit *e, uint64_t ret_rip, int32_t disp) {
+    // A position-independent block always takes the literal, which a relocation can move.
+    if (!e->relocations && (uint64_t)(int64_t)(int32_t)ret_rip == ret_rip) {
+        eb(e, 0x48u); eb(e, 0xc7u); eb(e, 0x84u); eb(e, 0x24u); // mov qword ptr [rsp + disp32], imm32
+        eu32(e, (uint32_t)disp);
+        eu32(e, (uint32_t)ret_rip);
+        return 0;
+    }
+    if (e->literal_count == X86_MAX_BLOCK_LITERALS) {
+        e->overflow = 1;
+        return 0;
+    }
+    emit_store_rsp(e, 1, stage_slot(e, STAGE_RCX));
+    eb(e, 0x48u); eb(e, 0x8bu); eb(e, 0x0du); // mov rcx, qword ptr [rip + disp32], placed by emit_literals
+    e->literals[e->literal_count].disp_pos = e->len;
+    e->literals[e->literal_count++].value = ret_rip;
+    eu32(e, 0);
+    emit_store_rsp(e, 1, disp);
+    return 1;
+}
+
 // Jumps to the translation of the guest RIP in rax. Entry contract, which the code before it sets
-// up: rax = guest target RIP, guest rax at [rsp + STAGE_RAX]; every other register, RSP and RFLAGS
-// are the guest's.
+// up: RSP is stage_lowering below the guest's, rax = guest target RIP, guest rax in its staging
+// slot (and guest rcx in its own when rcx_staged); every other register and RFLAGS are the
+// guest's.
 //
 // Two lookups, inline and with instructions that leave RFLAGS alone (keys compare with `lea` and
 // `jrcxz`, shadow_abi.h): first the site's cell, the header of the block the site last went to;
-// then the lookup table, whose address the bank holds, and a hit there becomes the cell's new
-// block. Neither touches the thread state or the host stack. A miss in both goes to the
-// dispatcher (x86_64_shadow_dispatch_indirect), which translates the target and publishes it in
-// the table.
-static void emit_indirect_jump(X86Emit *e) {
+// then the lookup table, whose address the bank holds, and whose entry is a block's header too.
+// Either way the key in the header decides, so a block the engine evicted (its key emptied), or
+// an entry the engine refills for another RIP meanwhile, is a miss and never a wrong block. A hit
+// in the table becomes the cell's new block. Neither touches the thread state or the host stack.
+// A miss in both goes to the dispatcher (x86_64_shadow_dispatch_indirect), which translates the
+// target and publishes it in the table.
+static void emit_indirect_jump(X86Emit *e, int rcx_staged) {
     if (e->cell_count == X86_MAX_BLOCK_CELLS) {
         e->overflow = 1;
         return;
     }
     uintptr_t cell = e->cell_top - 8 * ++e->cell_count;
-    emit_save_reg_redzone(e, 1, STAGE_RCX);
-    emit_save_reg_redzone(e, 2, STAGE_RDX);
+    if (!rcx_staged) emit_store_rsp(e, 1, stage_slot(e, STAGE_RCX));
+    emit_store_rsp(e, 2, stage_slot(e, STAGE_RDX));
     emit_rip_mem(e, 0x8bu, 2, cell);                   // rdx = the cell's block header
     eb(e, 0x48u); eb(e, 0x8bu); eb(e, 0x0au);          // mov rcx, [rdx]: its key
     eb(e, 0x48u); eb(e, 0x8du); eb(e, 0x0cu); eb(e, 0x01u); // lea rcx, [rcx + rax]: 0 on a match
@@ -239,37 +319,36 @@ static void emit_indirect_jump(X86Emit *e) {
     eb(e, 0x0fu); eb(e, 0xb7u); eb(e, 0xc9u);          // movzx ecx, cx
     eb(e, 0x8du); eb(e, 0x0cu); eb(e, 0x01u);          // lea ecx, [rcx + rax]
     eb(e, 0x0fu); eb(e, 0xb7u); eb(e, 0xc9u);          // movzx ecx, cx: x86_table_index
-    eb(e, 0x8du); eb(e, 0x0cu); eb(e, 0x09u);          // lea ecx, [rcx + rcx]
-    eb(e, 0x48u); eb(e, 0x8du); eb(e, 0x14u); eb(e, 0xcau); // lea rdx, [rdx + rcx * 8]: the entry
-    eb(e, 0x48u); eb(e, 0x8bu); eb(e, 0x0au);          // mov rcx, [rdx + X86_ENTRY_KEY]
+    eb(e, 0x48u); eb(e, 0x8bu); eb(e, 0x14u); eb(e, 0xcau); // mov rdx, [rdx + rcx * 8]: the entry's header
+    eb(e, 0x48u); eb(e, 0x8bu); eb(e, 0x0au);          // mov rcx, [rdx]: its key
     eb(e, 0x48u); eb(e, 0x8du); eb(e, 0x0cu); eb(e, 0x01u); // lea rcx, [rcx + rax]
     size_t table_hit = emit_jrcxz(e);
 
-    // Miss: the dispatcher's entry contract (rdx = state, scratch0/1 = guest rax/rdx).
+    // Miss: the dispatcher's entry contract (rdx = state, scratch0/1 = guest rax/rdx, the guest's
+    // RSP).
     emit_load_teb_state(e, 2);
-    emit_load_reg_redzone(e, 1, STAGE_RAX);
+    emit_load_rsp(e, 1, stage_slot(e, STAGE_RAX));
     emit_store_mem_disp8(e, 2, X86_SCRATCH0, 1);
-    emit_load_reg_redzone(e, 1, STAGE_RDX);
+    emit_load_rsp(e, 1, stage_slot(e, STAGE_RDX));
     emit_store_mem_disp8(e, 2, X86_SCRATCH1, 1);
-    emit_load_reg_redzone(e, 1, STAGE_RCX);
+    emit_load_rsp(e, 1, stage_slot(e, STAGE_RCX));
+    emit_move_rsp(e, stage_lowering(e));
     emit_jmp_abs_via_disp_tramp(e, e->indirect_tramp);
 
-    // Table hit: the cell takes the entry's block (one 8-byte store, so other threads see the old
-    // header or the new one).
+    // Table hit: the cell takes the block (one 8-byte store, so other threads see the old header
+    // or the new one).
     patch_rel8(e, table_hit);
-    emit_load_mem_disp8(e, 2, 2, X86_ENTRY_SHADOW);    // rdx = the block's entry
-    eb(e, 0x48u); eb(e, 0x8du); eb(e, 0x52u); eb(e, (uint8_t)-X86_BLOCK_HEADER_BYTES); // lea rdx, [rdx - 16]
     emit_rip_mem(e, 0x89u, 2, cell);
 
-    // Hit: rdx = the block's header. Restore the guest's rax, rcx and rdx and jump to the entry
-    // through a slot on the stack.
+    // Hit: rdx = the block's header. Restore the guest's rax, rcx and rdx and RSP, and jump to the
+    // entry through the target's slot.
     patch_rel8(e, cell_hit);
     eb(e, 0x48u); eb(e, 0x8du); eb(e, 0x52u); eb(e, X86_BLOCK_HEADER_BYTES); // lea rdx, [rdx + 16]
-    emit_save_reg_redzone(e, 2, STAGE_TARGET);
-    emit_load_reg_redzone(e, 0, STAGE_RAX);
-    emit_load_reg_redzone(e, 1, STAGE_RCX);
-    emit_load_reg_redzone(e, 2, STAGE_RDX);
-    eb(e, 0xffu); eb(e, 0xa4u); eb(e, 0x24u); eu32(e, (uint32_t)STAGE_TARGET); // jmp [rsp + STAGE_TARGET]
+    emit_store_rsp(e, 2, stage_slot(e, STAGE_TARGET));
+    emit_load_rsp(e, 0, stage_slot(e, STAGE_RAX));
+    emit_load_rsp(e, 1, stage_slot(e, STAGE_RCX));
+    emit_load_rsp(e, 2, stage_slot(e, STAGE_RDX));
+    emit_staging_jump(e);
 }
 
 // Emit direct branch to `target_guest_rip`:
@@ -282,9 +361,24 @@ typedef struct {
 } DirectExit;
 
 static void emit_indirect_exit_const(X86Emit *e, uint64_t target_rip) {
-    emit_save_reg_redzone(e, 0, STAGE_RAX);
+    emit_move_rsp(e, -stage_lowering(e));
+    emit_store_rsp(e, 0, stage_slot(e, STAGE_RAX));
     emit_movabs_guest(e, 0, target_rip);
-    emit_indirect_jump(e);
+    emit_indirect_jump(e, 0);
+}
+
+// Hands rax and rdx to the engine's trampoline (emit_direct_exit_stub, emit_trap_exit): rdx = the
+// thread state, scratch0/1 = guest rax/rdx. Guest rdx waits below the red zone meanwhile, above
+// RSP where the host builds exception frames there (as in emit_indirect_jump).
+static void emit_exit_handover(X86Emit *e) {
+    int32_t lowering = e->frames_on_stack ? 136 : 0;
+    emit_move_rsp(e, -lowering);
+    emit_store_rsp(e, 2, lowering - 136);
+    emit_load_teb_state(e, 2);
+    emit_store_mem_disp8(e, 2, X86_SCRATCH0, 0);
+    emit_load_rsp(e, 0, lowering - 136);
+    emit_store_mem_disp8(e, 2, X86_SCRATCH1, 0);
+    emit_move_rsp(e, lowering);
 }
 
 static void emit_direct_exit_stub(X86Emit *e, DirectExit ex) {
@@ -297,11 +391,7 @@ static void emit_direct_exit_stub(X86Emit *e, DirectExit ex) {
         return;
     }
     uintptr_t patch_site = e->shadow_base + ex.jmp_pos;
-    emit_save_reg_redzone(e, 2, -136);
-    emit_load_teb_state(e, 2);
-    emit_store_mem_disp8(e, 2, X86_SCRATCH0, 0);
-    emit_load_reg_redzone(e, 0, -136);
-    emit_store_mem_disp8(e, 2, X86_SCRATCH1, 0);
+    emit_exit_handover(e);
     emit_movabs_bank(e, 0, patch_site);
     emit_store_mem_disp8(e, 2, X86_SCRATCH3, 0);
     emit_movabs_guest(e, 0, ex.target_rip);
@@ -312,11 +402,7 @@ static void emit_direct_exit_stub(X86Emit *e, DirectExit ex) {
 // register intact: the same hand-over as a direct exit, with the trap's info in place of the
 // patch site.
 static void emit_trap_exit(X86Emit *e, uint64_t guest_rip, uint64_t info) {
-    emit_save_reg_redzone(e, 2, -136);
-    emit_load_teb_state(e, 2);
-    emit_store_mem_disp8(e, 2, X86_SCRATCH0, 0);
-    emit_load_reg_redzone(e, 0, -136);
-    emit_store_mem_disp8(e, 2, X86_SCRATCH1, 0);
+    emit_exit_handover(e);
     emit_movabs(e, 0, info);
     emit_store_mem_disp8(e, 2, X86_SCRATCH3, 0);
     emit_movabs_guest(e, 0, guest_rip);
@@ -403,7 +489,9 @@ static void emit_insn_with_base(X86Emit *e, const unsigned char *raw, const X86D
         eb(e, (uint8_t)((lead[1] & ~0x20u) | ((~base >> 3) & 1u) << 5));
         ebytes(e, lead + 2, d->has_vex == 4 ? 2 : 1);
     } else if (d->has_rex) {
-        eb(e, (uint8_t)((d->rex & ~1u) | base >> 3));
+        // Without a SIB, REX.X means nothing; with the SIB below that RSP or R12 as the base need,
+        // it would name an index.
+        eb(e, (uint8_t)((d->rex & ~(d->has_sib ? 1u : 3u)) | base >> 3));
     }
     ebytes(e, raw + d->opcode_pos, d->modrm_pos - d->opcode_pos);
 
@@ -420,6 +508,9 @@ static void emit_insn_with_base(X86Emit *e, const unsigned char *raw, const X86D
     if (d->has_sib) {
         eb(e, (uint8_t)(mod << 6 | (d->modrm & 0x38u) | 4u));
         eb(e, (uint8_t)((d->sib & ~7u) | (base & 7u)));
+    } else if ((base & 7u) == 4) { // RSP or R12 as the base: a SIB with no index
+        eb(e, (uint8_t)(mod << 6 | (d->modrm & 0x38u) | 4u));
+        eb(e, 0x24u);
     } else {
         eb(e, (uint8_t)(mod << 6 | (d->modrm & 0x38u) | (base & 7u)));
     }
@@ -428,9 +519,75 @@ static void emit_insn_with_base(X86Emit *e, const unsigned char *raw, const X86D
     if (d->imm_size) ebytes(e, raw + d->imm_pos, d->imm_size);
 }
 
+// Whether the instruction reads or writes RSP: names it (ModRM's reg field, VEX's vvvv or the
+// memory operand's base; which may also name a vector register, which only costs the slower
+// way below), or pushes or pops.
+static int uses_rsp(const X86Decoded *d) {
+    return modrm_reg(d) == 4 || (d->has_vex && d->vvvv == 4) || mem_base(d) == 4 || rsp_change(d) != 0;
+}
+
+// Scratch registers for a guest instruction whose memory operand the translation addresses itself
+// (emit_fs_rewritten, emit_far_rip_rel): their guest values wait below the red zone while the
+// instruction runs, and come back after it. emit_scratch_save leaves `tmp` holding the thread
+// state when `want_state`; `tmp2` (-1: none) is free until emit_scratch_restore2, `tmp` until
+// emit_scratch_restore. Where the host builds exception frames on the thread's stack
+// (frames_on_stack; a write watch faults in the instruction), they must not wait below RSP: an
+// instruction that does not use RSP runs with RSP below them (the red zone and 8 bytes per
+// register), and for one that does they wait in the thread state, which costs more loads.
+typedef struct {
+    unsigned tmp;
+    int tmp2;
+    int in_state;
+    int32_t lowered; // how far RSP is below the guest's while the instruction runs
+    int32_t below;   // how far below that RSP the values are
+} Scratch;
+
+static Scratch emit_scratch_save(X86Emit *e, const X86Decoded *d, unsigned tmp, int tmp2, int want_state) {
+    int32_t bytes = 128 + 8 * (tmp2 >= 0 ? 2 : 1);
+    Scratch s = {.tmp = tmp, .tmp2 = tmp2, .in_state = e->frames_on_stack && uses_rsp(d)};
+    if (e->frames_on_stack && !s.in_state) s.lowered = bytes;
+    else if (!e->frames_on_stack) s.below = bytes;
+    emit_move_rsp(e, -(bytes - s.below));
+    emit_store_rsp(e, tmp, -s.below);
+    if (tmp2 >= 0) emit_store_rsp(e, (unsigned)tmp2, 8 - s.below);
+    if (s.in_state || want_state) emit_load_teb_state(e, tmp);
+    if (s.in_state) {
+        // pop qword ptr [tmp + X86_STAGE + 8 * i]: each value from RSP into the thread state.
+        for (int i = 0; i < (tmp2 >= 0 ? 2 : 1); ++i) {
+            if (tmp >= 8) eb(e, 0x41u);
+            eb(e, 0x8fu);
+            eb(e, 0x80u | (tmp & 7u));
+            eu32(e, (uint32_t)(X86_STAGE + 8 * i));
+        }
+        emit_move_rsp(e, 128);
+    }
+    return s;
+}
+
+static void emit_scratch_restore2(X86Emit *e, const Scratch *s) {
+    unsigned tmp2 = (unsigned)s->tmp2;
+    if (s->in_state) {
+        emit_load_teb_state(e, tmp2);
+        emit_mem_disp32(e, 0x8bu, tmp2, tmp2, X86_STAGE + 8);
+    } else {
+        emit_load_rsp(e, tmp2, 8 - s->below);
+    }
+}
+
+// After the instruction, which moved RSP by `rsp_moved` (a push or pop).
+static void emit_scratch_restore(X86Emit *e, const Scratch *s, int32_t rsp_moved) {
+    if (s->in_state) {
+        emit_load_teb_state(e, s->tmp);
+        emit_mem_disp32(e, 0x8bu, s->tmp, s->tmp, X86_STAGE);
+    } else {
+        emit_load_rsp(e, s->tmp, -s->below - rsp_moved);
+        emit_move_rsp(e, s->lowered);
+    }
+}
+
 // Rewrites an instruction whose memory operand has an fs prefix to address the guest's fs base,
 // which the thread state holds (gs:[X86_THREAD_BLOCK_SELF]), without touching RFLAGS or the
-// guest's red zone: a scratch register, saved below the red zone, takes fs base + base (or + the
+// guest's red zone: a scratch register (emit_scratch_save) takes fs base + base (or + the
 // RIP-relative address), and the instruction runs with it as its base. This works the same for
 // every encoding, EVEX's compressed displacement and VSIB's vector index included, since only the
 // base changes.
@@ -459,24 +616,22 @@ static void emit_fs_rewritten(X86Emit *e, const unsigned char *raw, const X86Dec
 
     uint32_t avoid = named_gprs(d);
     unsigned tmp = pick_free_tmp(avoid, can_use_r8_r15(d));
-    emit_save_reg_redzone(e, tmp, -144);
-    emit_load_teb_state(e, tmp);
+    // fs:[rip + disp32]: the guest address it names goes through a second scratch register.
+    int tmp2 = d->is_rip_rel ? (int)pick_free_tmp(avoid | 1u << tmp, 1) : -1;
+    Scratch s = emit_scratch_save(e, d, tmp, tmp2, 1);
     emit_load_mem_disp8(e, tmp, tmp, X86_FS_BASE);
     int base = mem_base(d);
     if (d->is_rip_rel) {
-        // fs:[rip + disp32]: add the guest address it names through a second scratch register.
         int32_t disp32;
         memcpy(&disp32, raw + d->disp_pos, 4);
-        unsigned tmp2 = pick_free_tmp(avoid | 1u << tmp, 1);
-        emit_save_reg_redzone(e, tmp2, -152);
-        emit_movabs_guest(e, tmp2, guest_next_rip + (uint64_t)(int64_t)disp32);
-        emit_lea_add(e, tmp, tmp2);
-        emit_load_reg_redzone(e, tmp2, -152);
+        emit_movabs_guest(e, (unsigned)tmp2, guest_next_rip + (uint64_t)(int64_t)disp32);
+        emit_lea_add(e, tmp, (unsigned)tmp2);
+        emit_scratch_restore2(e, &s);
     } else if (base >= 0) {
-        emit_lea_add(e, tmp, (unsigned)base);
+        emit_lea_add(e, tmp, (unsigned)base); // RSP as the base is the guest's (uses_rsp)
     }
     emit_insn_with_base(e, raw, d, tmp);
-    emit_load_reg_redzone(e, tmp, -144 - rsp_change(d));
+    emit_scratch_restore(e, &s, rsp_change(d));
 }
 
 // Rewrite a RIP-relative instruction when target is outside +-2 GiB of shadow_base!
@@ -486,21 +641,35 @@ static void emit_far_rip_rel(X86Emit *e, const unsigned char *raw, const X86Deco
         emit_movabs_guest(e, modrm_reg(d), target);
         return;
     }
+    // A load that sets a whole general register (but RSP): the register addresses it.
+    int legacy_prefix = 0;
+    for (size_t i = 0; i < d->prefix_end; ++i) legacy_prefix |= x86_is_legacy_prefix(raw[i]);
+    int whole_load = !d->has_vex && !legacy_prefix &&
+                     ((d->map == 0 && d->opcode == 0x8bu) ||
+                      (d->map == 1 && (d->opcode == 0xb6u || d->opcode == 0xb7u || d->opcode == 0xbeu || d->opcode == 0xbfu)));
+    if (whole_load && modrm_reg(d) != 4) {
+        emit_movabs_guest(e, modrm_reg(d), target);
+        emit_insn_with_base(e, raw, d, modrm_reg(d));
+        return;
+    }
     unsigned tmp = pick_free_tmp(named_gprs(d), can_use_r8_r15(d));
-    emit_save_reg_redzone(e, tmp, -144);
+    Scratch s = emit_scratch_save(e, d, tmp, -1, 0);
     emit_movabs_guest(e, tmp, target);
     emit_insn_with_base(e, raw, d, tmp);
-    emit_load_reg_redzone(e, tmp, -144 - rsp_change(d));
+    emit_scratch_restore(e, &s, rsp_change(d));
 }
 
 // `call r/m64` (FF /2) or `jmp r/m64` (FF /4): loads the target into rax with the instruction's own
-// operand, while every guest register and RSP still hold the values it addresses with (a `call`
-// pushes the guest return address only afterwards), then jumps there. Touches no RFLAGS and
-// nothing in the red zone.
+// operand, while every guest register still holds the value it addresses with (RSP as a base is
+// counted from where emit_indirect_jump wants it; a `call` stores the guest return address only
+// afterwards), then jumps there. Touches no RFLAGS and nothing in the red zone.
 static void emit_indirect_rm(X86Emit *e, const unsigned char *raw, const X86Decoded *d,
                              uint64_t guest_next_rip, int is_call) {
-    // Guest rax goes where emit_indirect_jump expects it, relative to RSP after a call's push.
-    emit_save_reg_redzone(e, 0, STAGE_RAX - (is_call ? 8 : 0));
+    // RSP and guest rax go where emit_indirect_jump expects them, from the guest's RSP after a
+    // call's push. Where RSP stays, a call pushes the return address after the target is loaded.
+    int32_t lowered = stage_lowering(e) ? stage_lowering(e) + (is_call ? 8 : 0) : 0;
+    emit_move_rsp(e, -lowered);
+    emit_store_rsp(e, 0, stage_slot(e, STAGE_RAX) - (is_call && !lowered ? 8 : 0));
     uint8_t mod = d->modrm >> 6;
     uint8_t rm = d->modrm & 7u;
     if (d->is_rip_rel) {
@@ -511,11 +680,25 @@ static void emit_indirect_rm(X86Emit *e, const unsigned char *raw, const X86Deco
         eb(e, 0x48u); eb(e, 0x8bu); eb(e, 0x00u); // mov rax, [rax]
     } else if (mod == 3) {
         unsigned src = rm | ((d->ext & 1u) << 3);
-        if (src != 0) {
+        if (src == 4 && lowered) {
+            emit_rsp_mem(e, 0x8du, 0, lowered); // lea rax, [rsp + lowered]: the guest's RSP
+        } else if (src != 0) {
             eb(e, 0x48u | ((src >> 3) << 2));
             eb(e, 0x89u);
             eb(e, 0xc0u | ((src & 7u) << 3)); // mov rax, src
         }
+    } else if (mem_base(d) == 4 && lowered) {
+        // [rsp + index * scale + disp]: the same with the displacement counted from the lowered RSP.
+        int32_t disp = 0;
+        if (mod == 1) disp = (int8_t)raw[d->disp_pos];
+        else if (mod == 2) memcpy(&disp, raw + d->disp_pos, 4);
+        int64_t moved = (int64_t)disp + lowered;
+        if (moved > INT32_MAX) e->overflow = 1;
+        eb(e, 0x48u | (d->ext & 2u)); // REX.W, and X for the index
+        eb(e, 0x8bu);
+        eb(e, 0x84u); // mov rax, [SIB + disp32]
+        eb(e, d->sib);
+        eu32(e, (uint32_t)(int32_t)moved);
     } else {
         // Memory operand [mem]: emit `mov rax, [mem]` (preserve prefixes if fs:? handle fs: via rare case)
         uint8_t new_rex = 0x48u | (d->ext & 3u); // REX.W=1, R=0 (rax), keep X & B
@@ -526,8 +709,10 @@ static void emit_indirect_rm(X86Emit *e, const unsigned char *raw, const X86Deco
         ebytes(e, raw + tail_start, d->len - tail_start);
     }
 
-    if (is_call) emit_push_guest_ret(e, guest_next_rip);
-    emit_indirect_jump(e);
+    int rcx_staged = 0;
+    if (is_call && lowered) rcx_staged = emit_store_guest_ret(e, guest_next_rip, stage_lowering(e));
+    else if (is_call) emit_push_guest_ret(e, guest_next_rip);
+    emit_indirect_jump(e, rcx_staged);
 }
 
 // An instruction that does not branch: as it is (ALU, FP, SSE/AVX, ordinary loads and stores,
@@ -633,6 +818,7 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
         .table_slot = req->table_slot,
         .cell_top = req->cell_top,
         .immutable = req->immutable,
+        .frames_on_stack = req->frames_on_stack,
         .overflow = 0,
         .relocations = req->relocations,
         .far_rip_relative = req->far_rip_relative,
@@ -797,17 +983,41 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
             break;
         }
 
+        // 5b. XBEGIN rel32 (C7 F8), or rel16 with 66: a transaction whose abort goes on at the
+        //     fallback, a branch target like a Jcc's. Its rel32 points to an exit stub for the
+        //     fallback (the stub patches it as the rel32 of a `jmp`, which ends at the same place;
+        //     a link never replaces it, since only a `jmp` links). The block ends after it.
+        if (!d.has_vex && d.map == 0 && d.opcode == 0xc7u && d.has_modrm && d.modrm == 0xf8u) {
+            int64_t rel;
+            if (d.imm_size == 2) rel = (int16_t)(raw[d.imm_pos] | raw[d.imm_pos + 1] << 8);
+            else { int32_t r32; memcpy(&r32, raw + d.imm_pos, 4); rel = r32; }
+            eb(&e, 0xc7u); eb(&e, 0xf8u);
+            exits[exit_count++] = (DirectExit){.jmp_pos = e.len - 1, .target_rip = g_next + (uint64_t)rel};
+            eu32(&e, 0);
+            exits[exit_count++] = (DirectExit){.jmp_pos = e.len, .target_rip = g_next};
+            eb(&e, 0xe9u); eu32(&e, 0);
+            terminated = 1;
+            break;
+        }
+
         // 6. RET (C3) / RET imm16 (C2)
         if (!d.has_vex && d.map == 0 && (d.opcode == 0xc3u || d.opcode == 0xc2u)) {
             uint16_t pop_extra = 0;
             if (d.opcode == 0xc2u) memcpy(&pop_extra, raw + d.imm_pos, 2);
-            uint32_t total_pop = 8u + pop_extra;
-            emit_save_reg_redzone(&e, 0, (int32_t)total_pop + STAGE_RAX); // relative to RSP after the ret
-            // mov rax, [rsp]
-            eb(&e, 0x48u); eb(&e, 0x8bu); eb(&e, 0x04u); eb(&e, 0x24u);
-            // lea rsp, [rsp + total_pop]  (preserves RFLAGS!)
-            eb(&e, 0x48u); eb(&e, 0x8du); eb(&e, 0xa4u); eb(&e, 0x24u); eu32(&e, total_pop);
-            emit_indirect_jump(&e);
+            // RSP goes where emit_indirect_jump wants it, stage_lowering below the guest's after
+            // the ret, with the return address and the slots above it all along when the
+            // host builds exception frames on the stack.
+            int32_t to_staging = (int32_t)(8u + pop_extra) - stage_lowering(&e);
+            if (to_staging <= 0) {
+                emit_move_rsp(&e, to_staging);
+                emit_store_rsp(&e, 0, stage_slot(&e, STAGE_RAX));
+                emit_load_rsp(&e, 0, -to_staging); // the return address
+            } else {
+                emit_store_rsp(&e, 0, to_staging + stage_slot(&e, STAGE_RAX));
+                emit_load_rsp(&e, 0, 0);
+                emit_move_rsp(&e, to_staging);
+            }
+            emit_indirect_jump(&e, 0);
             terminated = 1;
             break;
         }
