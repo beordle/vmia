@@ -7,6 +7,7 @@
 #include "rootfs.h"
 #include "process.h"
 #include "syscall_entry.h"
+#include "../abi/guest_abi.h"
 #include "../abi/aarch64/context.h"
 #include "../abi/cpu_model.h"
 #include "../core/elf_rebase.h"
@@ -1248,7 +1249,6 @@ static const char *install_program(InputProgram *input, const char *execfn, size
     const char *error;
 #ifdef ELF_RUNTIME_ALPINE
     if (input->rewrite) {
-        if (execution.memory.page_size != 16384) return "Alpine profile expects a 16 KiB host page";
         size_t loader_offset = alpine_image_slot, main_stubs = x18_stub_offset;
         size_t image_space = loader_offset + alpine_image_slot;
         size_t shadow_space = 0;
@@ -1449,7 +1449,9 @@ int main(int argc, char **argv) {
     if (!lock_error) lock_error = pthread_mutex_init(&process_lock, &lock_attributes);
     pthread_mutexattr_destroy(&lock_attributes);
     if (lock_error) return report("cannot initialize fair guest process lock");
-    execution.memory.page_size = (size_t)getpagesize();
+    const char *page_error = guest_abi_check_host_page(&guest_abi_aarch64, (size_t)getpagesize());
+    if (page_error) return report(page_error);
+    execution.memory.page_size = guest_abi_aarch64.page_size;
     execution.broker = fcntl(BROKER_FD, F_GETFD) < 0 ? -1 : BROKER_FD;
     const char *trace_env = getenv("ELFRUN_TRACE");
     execution.trace = trace_env != NULL && !strcmp(trace_env, "1");

@@ -1278,11 +1278,9 @@ int windows_run_fork(HANDLE section) {
     WindowsSnapshotView view;
     if (windows_snapshot_open(section, &view)) return reject("invalid fork snapshot");
     kernel_futex_init(&worker.futex);
-    SYSTEM_INFO system;
-    GetSystemInfo(&system);
-    worker.image.memory.page_size = system.dwPageSize;
     const ForkThread *thread;
-    const char *failure = restore_fork(&view, &thread);
+    const char *failure = windows_image_set_page_size(&worker.image, &guest_abi_x86_64);
+    if (!failure) failure = restore_fork(&view, &thread);
     if (failure) return reject(failure);
     int error = open_process(dispatch_stack + sizeof(dispatch_stack));
     if (error) return error;
@@ -1316,10 +1314,8 @@ int windows_run_worker(const WindowsWorkerOptions *options) {
     linux_trace_set_mask(linux_trace_parse_env(options->trace));
     worker.stats = options->stats;
     kernel_futex_init(&worker.futex);
-    SYSTEM_INFO system;
-    GetSystemInfo(&system);
-    worker.image.memory.page_size = system.dwPageSize;
-    if (worker.image.memory.page_size != 4096) return reject("x86-64 worker requires 4 KiB native pages");
+    const char *page_error = windows_image_set_page_size(&worker.image, &guest_abi_x86_64);
+    if (page_error) return reject(page_error);
 
     const char *failure = windows_mounts_from_options(&worker.mounts, options);
     open_descriptor_table();

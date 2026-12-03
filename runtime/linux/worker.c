@@ -844,12 +844,13 @@ int main(int argc, char **argv) {
     // The window lies below every host mapping. It does not under Linux's legacy layout (an
     // unlimited stack rlimit), which maps libraries bottom-up from a third of the address space.
     if (lowest_mapping() < MM_ARENA_END) fail("the worker must be a position-independent executable loaded above the guest arena");
-    linux_memory_init(&worker.space, GUEST_BASE, MM_ARENA_END);
+    const char *page_error = guest_abi_check_host_page(&guest_abi_x86_64, (size_t)sysconf(_SC_PAGESIZE));
+    if (page_error) fail(page_error);
+    linux_memory_init(&worker.space, guest_abi_x86_64.page_size, GUEST_BASE, MM_ARENA_END);
     worker.process = (KernelProcess){
         .machine = GUEST_X86_64, .pid = getpid(), .abi = &guest_abi_x86_64, .host = &host_system,
         .instance = &host_instance, .memory = &worker.space.memory};
     inherit_dispositions(&worker.process);
-    if ((size_t)sysconf(_SC_PAGESIZE) != memory()->page_size) fail("the host page size is not 4 KiB");
 
     // Setting up the process takes the process lock, as system calls do: opening files can drop it.
     pthread_mutex_lock(&worker.lock);

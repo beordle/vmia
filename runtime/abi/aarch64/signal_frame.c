@@ -13,6 +13,7 @@
 enum {
     SVC_BYTES = 4,
     LINUX_MINSIGSTKSZ = 5120,
+    PAGE_SIZE = 16384, // the page size macOS hosts have (guest_abi.h)
     NZCV = 0xf0000000u,
     FPSIMD_MAGIC = 0x46508001u,
     RESERVED_BYTES = 4096,
@@ -149,6 +150,7 @@ static int frame_pop(const GuestMemory *memory, GuestContext *regs, uint64_t *ma
 
 const GuestAbi guest_abi_aarch64 = {
     .machine = GUEST_AARCH64,
+    .page_size = PAGE_SIZE,
     .min_signal_stack = LINUX_MINSIGSTKSZ,
     .stack_pointer = stack_pointer,
     .set_stack_pointer = set_stack_pointer,

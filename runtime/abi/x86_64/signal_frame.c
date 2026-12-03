@@ -12,6 +12,7 @@
 enum {
     SYSCALL_BYTES = 2, // the syscall instruction, 0f 05
     LINUX_MINSIGSTKSZ = 2048,
+    PAGE_SIZE = 4096, // as on every x86-64 Linux
     MXCSR = 24, MXCSR_DEFAULT = 0x1f80,
     RED_ZONE = 128,
     UC_FP_XSTATE = 1, UC_SIGCONTEXT_SS = 2, UC_STRICT_RESTORE_SS = 4,
@@ -190,6 +191,7 @@ static int frame_pop(const GuestMemory *memory, GuestContext *regs, uint64_t *ma
 
 const GuestAbi guest_abi_x86_64 = {
     .machine = GUEST_X86_64,
+    .page_size = PAGE_SIZE,
     .min_signal_stack = LINUX_MINSIGSTKSZ,
     .stack_pointer = stack_pointer,
     .set_stack_pointer = set_stack_pointer,

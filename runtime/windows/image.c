@@ -16,6 +16,13 @@
 
 // ---- ELF images ---------------------------------------------------------------------------------
 
+const char *windows_image_set_page_size(WindowsImage *image, const GuestAbi *abi) {
+    SYSTEM_INFO system;
+    GetSystemInfo(&system);
+    image->memory.page_size = abi->page_size;
+    return guest_abi_check_host_page(abi, system.dwPageSize);
+}
+
 DWORD windows_image_data_protection(unsigned permissions) {
     if (permissions & GUEST_WRITE) return PAGE_READWRITE;
     if (permissions & (GUEST_READ | GUEST_EXEC)) return PAGE_READONLY;
