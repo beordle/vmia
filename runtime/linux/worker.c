@@ -282,9 +282,8 @@ static void keep_shared_memory(void) {
 static int64_t map_file(const uint64_t args[6]) {
     const GuestFdResource *file = guest_fd_get(&worker.files, (int)(uint32_t)args[4]);
     if (!file) return -LINUX_EBADF;
-    // The host file holds the pages (a FUSE passthrough open's is its backing file); the guest's
-    // open file is what the engine looks at for an ELF image.
-    MmSource source = {.host_file = host_file_fd(guest_resource_host_file(file)), .file = file};
+    // The host file holds the pages (a FUSE passthrough open's is its backing file).
+    MmSource source = {.host_file = host_file_fd(guest_resource_host_file(file))};
     // A file whose bytes are a memory object (a tmpfs file) maps the object: a memfd.
     if (source.host_file < 0 && file->ops && file->ops->memory_object) {
         int64_t handle;

@@ -123,15 +123,10 @@ typedef struct MmSpace MmSpace;
 // A file to map. A host maps the handle of a host file (a file descriptor on Linux, a HANDLE on
 // Windows), and copies the bytes of a file it has no handle for (an image file): a private
 // mapping, or a shared one of a file that never changes. The whole file, not the mapped part.
-//
-// A private executable mapping of an ELF image's code is announced to the execution engine
-// (ExecHooks.image_mapped, core/exec_hooks.h), which may translate it ahead of time; mm_map reads
-// the image's headers and symbols from `contents`, or else through `file`.
 typedef struct {
     int64_t host_file;    // the host's handle, or -1
     const void *contents; // the file's bytes, or NULL
     uint64_t length;      // the number of bytes at `contents`
-    const GuestFdResource *file; // the guest's open file, or NULL
     // Whether the guest's open file may write the file, for a host whose handle does not say
     // (Windows): a shared mapping may only ever be writable when it may (else -LINUX_EACCES).
     int writable;

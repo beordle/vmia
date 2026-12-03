@@ -2,8 +2,6 @@
 #include "errno_map.h"
 #include "sys_file.h"
 
-#include <stdlib.h>
-
 int kernel_program_prepare(KernelFiles *files, GuestMachine machine, KernelProgram *program) {
     KernelExec *exec = &program->exec;
     if (elf_plan_executable(exec->contents.data, exec->contents.size, machine, &program->image)) return -LINUX_ENOEXEC;
@@ -27,20 +25,6 @@ void kernel_program_release(KernelProgram *program) {
 void kernel_program_loaded(KernelProgram *program) {
     kernel_file_bytes_release(&program->exec.contents);
     kernel_file_bytes_release(&program->interpreter_contents);
-}
-
-int kernel_program_code_images(const KernelProgram *program, uint64_t bias, uint64_t interpreter_bias,
-                               size_t page_size, GuestCodeImage images[2]) {
-    const KernelExec *exec = &program->exec;
-    if (guest_code_image(exec->contents.data, exec->contents.size, &program->image, bias, page_size, &images[0]))
-        return -LINUX_ENOMEM;
-    if (!program->image.interpreter) return 1;
-    if (guest_code_image(program->interpreter_contents.data, program->interpreter_contents.size, &program->interpreter,
-                         interpreter_bias, page_size, &images[1])) {
-        guest_code_image_release(&images[0]);
-        return -LINUX_ENOMEM;
-    }
-    return 2;
 }
 
 void kernel_program_show(KernelVfs *vfs, const KernelProgram *program) {
