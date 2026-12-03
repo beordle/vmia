@@ -263,7 +263,7 @@ static int emit_store_guest_ret(X86Emit *e, uint64_t ret_rip, int32_t disp) {
 //
 // Two lookups, inline and with instructions that leave RFLAGS alone (keys compare with `lea` and
 // `jrcxz`, shadow_abi.h): first the site's cell, the header of the block the site last went to;
-// then the lookup table, whose address the bank holds, and whose entry is a block's header too.
+// then the lookup table, whose address the bank holds, and whose entry leads to a block's header too.
 // Either way the key in the header decides, so a block the engine evicted (its key emptied), or
 // an entry the engine refills for another RIP meanwhile, is a miss and never a wrong block. A hit
 // in the table becomes the cell's new block. Neither touches the thread state or the host stack.
@@ -288,7 +288,8 @@ static void emit_indirect_jump(X86Emit *e, int rcx_staged) {
     eb(e, 0x0fu); eb(e, 0xb7u); eb(e, 0xc9u);          // movzx ecx, cx
     eb(e, 0x8du); eb(e, 0x0cu); eb(e, 0x01u);          // lea ecx, [rcx + rax]
     eb(e, 0x0fu); eb(e, 0xb7u); eb(e, 0xc9u);          // movzx ecx, cx: x86_table_index
-    eb(e, 0x48u); eb(e, 0x8bu); eb(e, 0x14u); eb(e, 0xcau); // mov rdx, [rdx + rcx * 8]: the entry's header
+    eb(e, 0x48u); eb(e, 0x8bu); eb(e, 0x4cu); eb(e, 0xcau); eb(e, X86_TABLE_ENTRIES); // mov rcx, [rdx + rcx * 8 + 16]: the entry
+    eb(e, 0x48u); eb(e, 0x8du); eb(e, 0x14u); eb(e, 0x0au); // lea rdx, [rdx + rcx]: its header
     eb(e, 0x48u); eb(e, 0x8bu); eb(e, 0x0au);          // mov rcx, [rdx]: its key
     eb(e, 0x48u); eb(e, 0x8du); eb(e, 0x0cu); eb(e, 0x01u); // lea rcx, [rcx + rax]
     size_t table_hit = emit_jrcxz(e);

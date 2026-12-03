@@ -33,6 +33,17 @@
 
 > **进度（x86-64）。** 5.2 第 1 步已完成，并比原计划多走一步：`windows/x86_shadow.c` 移到 `engine/shadow/x86_64.c`，宿主原语经 `X86ShadowHost`（分配代码、保护页、可选的内存锁、故障），Windows（`windows/worker.c`）和 Linux（`linux/shadow.c`）共用同一份。每线程指针没有采用下文的 `shadow_host.inc` 宏方案，而是定成一个跨宿主的约定：GS 基址指向一个线程块，`X86_THREAD_BLOCK_SELF`（0x30）是块自身，`X86_THREAD_BLOCK_STATE`（0x28）是 `X86ThreadState*`。Windows 的 TEB 天然是这个形状；Linux 给每个 guest 线程一个 `LinuxGuestThread`；macOS x86-64 若需要也同样提供。调用约定差异由 `X86_ARG1..3`、`X86_CALL_SPACE` 宏吸收。这样汇编里没有宿主名字，也不需要按宿主选择的包含文件。
 
+### execve 复位
+
+execve 时引擎一次丢掉旧程序的全部翻译（`x86_shadow_reset_all`），不逐块淘汰，也不写旧程序留下的页：在宿主 fork 出来的子进程里，写一页就要复制一页。Windows 在装入新程序之前调用它，Linux 在 `linux_memory_reset` 之前经 `LinuxEngine.exec` 调用，所以随后的内存复位在引擎里什么也找不到（以前 Linux 不复位，由内存复位逐块淘汰：写块头、撤销链接、清表项，posix_spawn 的约 20% 花在这上面，见 perf-process.md）。
+
+- **查找表的空项是 0。** 表项存块头相对表地址的距离；表地址处是一个空块头（键 `X86_TABLE_EMPTY_KEY`），表项从它之后 `X86_TABLE_ENTRIES` 字节开始（`arch/x86_64/shadow_abi.h`）。于是空表就是全零的页，翻译代码的探测多一条 `lea`（不碰 RFLAGS）。
+- **引擎的表在宿主给的内存里**（`X86ShadowHost.allocate_tables`）：查找表和块的哈希桶，各 512 KiB。`clear_tables` 不写就把它们清零：Linux 用 `MADV_DONTNEED`（私有匿名页），Windows 先 decommit 再 commit。启动时也不再写满整张表。
+- **银行整块归还**（`release_code`：Linux `munmap` 两个视图并关掉 memfd，Windows `UnmapViewOfFile`），新程序在自己的代码附近重新开银行。两个宿主的银行表都复用释放了的槽，所以 execve 再多也用不完。
+- 块和链接的记录仍逐条 `free`：它们是堆上的小块，程序越大越多，fork+exec 的测试程序只有几百个。
+
+结果见 perf-process.md"What was changed"第 4 条。
+
 ### AOT 退役
 
 x86-64 只剩一个引擎：影子引擎，guest 第一次到达一个基本块时翻译它。AOT 模式（装入时整镜像预翻译）和它的磁盘缓存一并退役，**不留任何持久缓存**；接替它的持久影子缓存设计（[17-persistent-shadow.md](17-persistent-shadow.md)）搁置备案，不实施。依据是那份设计第 0 节的测量（`tests/perf/results/f457797-linux-x86_64.md`）：
@@ -567,7 +578,7 @@ typedef struct ShadowUnit {
 // X86Block          { ShadowUnit unit; ... }
 ```
 
-- **查找**分两层。快表（aarch64 的 `shadow_table`、x86 的 `x86_shadow_table`）属于翻译器，布局由汇编决定，骨架不碰；骨架只经翻译器的 `publish(unit)`、`evict(unit)`、`clear()` 改它。慢路径的精确查找是骨架的"guest 地址到单元"，返回单元后由翻译器求入口：aarch64 是 `shadow_base + offset_map[(pc - page) / 4]`（页内任何字都能进入），x86 要求 `pc == guest_start`。
+- **查找**分两层。快表（aarch64 的 `shadow_table`、x86 引擎的查找表）属于翻译器，布局由汇编决定，骨架不碰；骨架只经翻译器的 `publish(unit)`、`evict(unit)`、`clear()` 改它。慢路径的精确查找是骨架的"guest 地址到单元"，返回单元后由翻译器求入口：aarch64 是 `shadow_base + offset_map[(pc - page) / 4]`（页内任何字都能进入），x86 要求 `pc == guest_start`。
 - **失效按 guest 地址范围。** 骨架按 guest 页给单元建索引：aarch64 的单元正好一页，x86 的块最多跨两页（`x86_shadow_exec_region` 限 1024 字节）。失效时范围小就逐页查索引，范围大就扫全部单元，这就是 macOS 的 `fixed_native_invalidate` 今天的做法，对 x86 也比现在的"扫全部块加最小最大值预判"好。翻译器在 `ShadowTranslateResult` 里报告 `guest_start`、`guest_bytes`。
 - **版本复用是 aarch64 自己的。** aarch64 按内容（`snapshot` 的 `memcmp`）复用同一页的旧版本，并靠 `generation` 和 `seen_gen` 让其他线程在第一次跳进新代码前执行 `isb`；x86 不复用，用块头 key 让格子失效。这些留在各自的翻译器一侧。
 

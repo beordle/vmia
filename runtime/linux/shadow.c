@@ -73,8 +73,9 @@ typedef struct {
 // where it runs, page by page; pages it does not write stay the old memfd's, which no process
 // writes any more.
 //
-// The banks are only ever added, under banks.lock; any thread finds one without it (a released
-// bank keeps its slot, empty). A bank's pages change only under the engine's lock.
+// The banks are added under banks.lock, into a released bank's record when there is one. The
+// engine calls its host under its own lock, so finding a bank (bank_of) needs no other, and a
+// bank's pages change only under that lock.
 
 enum { BANK_PAGES = 64 * 1024 * 1024 / PAGE_BYTES, MAX_CODE_BANKS = 1024 };
 
@@ -108,8 +109,16 @@ static CodeBank *bank_of(const void *address) {
     size_t count = __atomic_load_n(&banks.count, __ATOMIC_ACQUIRE);
     for (size_t i = 0; i < count; ++i) {
         CodeBank *bank = banks.list[i];
-        if ((uintptr_t)address - (uintptr_t)bank->exec < __atomic_load_n(&bank->size, __ATOMIC_ACQUIRE)) return bank;
+        size_t size = __atomic_load_n(&bank->size, __ATOMIC_ACQUIRE); // 0: released
+        if ((uintptr_t)address - (uintptr_t)bank->exec < size) return bank;
     }
+    return NULL;
+}
+
+// A released bank's record, for a new bank, or NULL. Under banks.lock.
+static CodeBank *released_bank(void) {
+    for (size_t i = 0; i < banks.count; ++i)
+        if (!__atomic_load_n(&banks.list[i]->size, __ATOMIC_RELAXED)) return banks.list[i];
     return NULL;
 }
 
@@ -153,24 +162,24 @@ static void *allocate_code(uintptr_t address, size_t size) {
         munmap(code, size);
         return NULL;
     }
-    CodeBank *bank = calloc(1, sizeof(*bank));
+    CodeBank new = {.exec = code, .size = size, .fd = -1, .generation = fork_count()};
     void *write = MAP_FAILED;
-    if (bank) {
-        *bank = (CodeBank){.exec = code, .size = size, .fd = -1, .generation = fork_count()};
-        if (!code_memfd(bank)) write = mmap(NULL, size, PROT_NONE, MAP_SHARED, bank->fd, 0);
-        bank->write = write;
-    }
+    if (!code_memfd(&new)) write = mmap(NULL, size, PROT_NONE, MAP_SHARED, new.fd, 0);
+    new.write = write;
     pthread_mutex_lock(&banks.lock);
-    int listed = write != MAP_FAILED && banks.count < MAX_CODE_BANKS;
-    if (listed) {
-        __atomic_store_n(&banks.list[banks.count], bank, __ATOMIC_RELAXED);
-        __atomic_store_n(&banks.count, banks.count + 1, __ATOMIC_RELEASE);
+    CodeBank *bank = NULL;
+    if (write != MAP_FAILED) {
+        bank = released_bank();
+        if (!bank && banks.count < MAX_CODE_BANKS && (bank = malloc(sizeof(*bank)))) {
+            __atomic_store_n(&banks.list[banks.count], bank, __ATOMIC_RELAXED);
+            __atomic_store_n(&banks.count, banks.count + 1, __ATOMIC_RELEASE);
+        }
     }
+    if (bank) *bank = new;
     pthread_mutex_unlock(&banks.lock);
-    if (listed) return code;
+    if (bank) return code;
     if (write != MAP_FAILED) munmap(write, size);
-    if (bank && bank->fd >= 0) close(bank->fd);
-    free(bank);
+    if (new.fd >= 0) close(new.fd);
     munmap(code, size);
     return NULL;
 }
@@ -178,11 +187,22 @@ static void *allocate_code(uintptr_t address, size_t size) {
 static void release_code(void *address, size_t size) {
     CodeBank *bank = bank_of(address);
     if (bank) {
-        __atomic_store_n(&bank->size, 0, __ATOMIC_RELEASE);
         munmap(bank->write, size);
         close_memfd(bank);
+        __atomic_store_n(&bank->size, 0, __ATOMIC_RELEASE);
     }
     munmap(address, size);
+}
+
+// The engine's tables are private anonymous memory: a host fork copies a page of them only once a
+// process writes it, and dropping the pages empties them without that.
+static void *allocate_tables(size_t size) {
+    void *tables = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    return tables == MAP_FAILED ? NULL : tables;
+}
+
+static void clear_tables(void *address, size_t size) {
+    if (madvise(address, size, MADV_DONTNEED)) code_failure("cannot empty the engine's tables");
 }
 
 static void set_own(CodeBank *bank, size_t page) { bank->own[page / 64] |= UINT64_C(1) << (page % 64); }
@@ -359,6 +379,8 @@ static const char *shadow_init(const LinuxEngineConfig *config) {
         .unlock_memory = unlock_memory,
         .allocate_code = allocate_code,
         .release_code = release_code,
+        .allocate_tables = allocate_tables,
+        .clear_tables = clear_tables,
         .commit_code = commit_code,
         .writable_code = writable_code,
         .protect_page = protect_page,
@@ -485,6 +507,7 @@ const LinuxEngine linux_shadow_engine = {
     .name = "x86-64",
     .init = shadow_init,
     .attach = shadow_attach,
+    .exec = x86_shadow_reset_all,
     .enter = shadow_enter,
     .clone = shadow_clone,
     .resume = shadow_resume,

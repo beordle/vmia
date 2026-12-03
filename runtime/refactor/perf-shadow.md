@@ -50,7 +50,7 @@
 读法：
 
 - **提交量是最大的内存问题**：每个进程 64 MiB 代码银行整块 RWX 提交，17 个进程 1.3 GB；动态链接程序在 AOT 下有程序和解释器两个镜像银行，2.4 GB。实际用到的银行内容只有 100–300 KB（`shadow_bytes`）。
-- RSS 大头不是银行：每个 worker 进程约 1.7 MB 的 `.bss`（查找表 1 MiB、块哈希桶 512 KiB 等，`clear_table` 写满整张表）和 worker 自身的映射。fork 之后这些页是共享的写时复制页，所以 PSS 只有 RSS 的十分之一。
+- RSS 大头不是银行：每个 worker 进程约 1.7 MB 的 `.bss`（查找表 1 MiB、块哈希桶 512 KiB 等，`clear_table` 写满整张表；后来查找表和哈希桶移到宿主给的内存里，空表是零页，不再写，见 05-engine.md"execve 复位"）和 worker 自身的映射。fork 之后这些页是共享的写时复制页，所以 PSS 只有 RSS 的十分之一。
 - **AOT 在 python 上比 shadow 慢 5–14 倍**，见下文"跨银行的直接分支"。
 
 ## 第 1 步：代码银行按需提交
@@ -60,7 +60,7 @@
 - `x86_shadow_adopt_bank` 负责提交并写银行头部。AOT 缓存的安装顺序相应改成"保留、采用（提交并写头部）、再复制头部之后的代码"：头部本来就由采用时重写，缓存里的那份从不使用。
 - 翻译一个块时，在拷入代码之前提交它和它的单元格所需的范围；提交失败与银行写满一样当作翻译失败。
 - fork：Linux 的 fork 是宿主 fork，银行的提交状态原样继承。Windows 的 fork 快照（`windows/fork.c`）只包含 guest 内存区域，不含代码银行，子进程的引擎重新翻译，所以不受影响。
-- `x86_shadow_reset_all`（Windows 的 execve）保留已提交的部分以便复用，不归还。
+- `x86_shadow_reset_all`（Windows 的 execve）保留已提交的部分以便复用，不归还。（后来：execve 时银行整块归还，两个宿主都是，见 05-engine.md"execve 复位"。）
 
 结果（同上的测量，KiB）：
 
