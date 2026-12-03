@@ -13,14 +13,28 @@ typedef struct {
     int readers;
     int writers;
     int dgram;
+    struct KernelFifo *fifo; // the named pipe this is the pipe of, or NULL
     uint8_t buf[KERNEL_PIPE_CAP];
 } PipeRing;
+
+// An end of a pipe: is_write is 0 for the read end, 1 for the write end, and END_BOTH for a
+// FIFO opened O_RDWR, which is both.
+enum { END_BOTH = 2 };
 
 typedef struct {
     PipeRing *ring;
     int is_write;
     unsigned open_flags;
 } PipeEnd;
+
+// A named pipe. Its lock comes before its ring's (both Level 5): a ring of a FIFO is released
+// under the FIFO's lock, so an open never finds a ring that is going away.
+struct KernelFifo {
+    KernelMutex lock;
+    PipeRing *ring; // while any end is open
+    int refs;       // the file system's, and the ring's while there is one
+    uint64_t reader_opens, writer_opens; // ends ever opened for reading, for writing
+};
 
 typedef struct {
     PipeRing *rx;
@@ -42,9 +56,16 @@ static PipeRing *ring_new(int dgram) {
     return r;
 }
 
+static void fifo_free(KernelFifo *fifo) {
+    kernel_mutex_destroy(&fifo->lock);
+    free(fifo);
+}
+
 static void ring_release(PipeRing *r, int is_write) {
     int destroy = 0;
     uint32_t wake_ev = 0;
+    KernelFifo *fifo = r->fifo;
+    if (fifo) kernel_mutex_lock(&fifo->lock);
     kernel_mutex_lock(&r->lock);
     if (is_write) {
         if (r->writers > 0 && --r->writers == 0)
@@ -56,11 +77,19 @@ static void ring_release(PipeRing *r, int is_write) {
     destroy = (r->readers == 0 && r->writers == 0);
     kernel_mutex_unlock(&r->lock);
     if (wake_ev) kernel_wq_notify(&r->waiters, wake_ev);
+    int fifo_gone = 0;
+    if (fifo && destroy) {
+        // The next open of the FIFO starts an empty pipe, as Linux's does.
+        fifo->ring = NULL;
+        fifo_gone = --fifo->refs == 0;
+    }
+    if (fifo) kernel_mutex_unlock(&fifo->lock);
     if (destroy) {
         kernel_wq_destroy(&r->waiters);
         kernel_mutex_destroy(&r->lock);
         free(r);
     }
+    if (fifo_gone) fifo_free(fifo);
 }
 
 static void ring_write_bytes(PipeRing *r, const void *src, size_t n) {
@@ -178,7 +207,7 @@ static uint32_t ring_poll_write(PipeRing *r) {
 static int64_t pipe_read(void *obj, void *buf, size_t len, unsigned open_flags) {
     (void)open_flags;
     PipeEnd *end = obj;
-    if (end->is_write) return -LINUX_EBADF;
+    if (end->is_write == 1) return -LINUX_EBADF;
     if (len == 0) return 0;
     return ring_try_read(end->ring, buf, len);
 }
@@ -186,7 +215,7 @@ static int64_t pipe_read(void *obj, void *buf, size_t len, unsigned open_flags) 
 static int64_t pipe_write(void *obj, const void *buf, size_t len, unsigned open_flags) {
     (void)open_flags;
     PipeEnd *end = obj;
-    if (!end->is_write) return -LINUX_EBADF;
+    if (end->is_write == 0) return -LINUX_EBADF;
     return ring_try_write(end->ring, buf, len);
 }
 
@@ -204,6 +233,7 @@ static int64_t pipe_ioctl(void *obj, uint32_t req, void *arg) {
 
 static uint32_t pipe_poll_mask(void *obj) {
     PipeEnd *end = obj;
+    if (end->is_write == END_BOTH) return ring_poll_read(end->ring) | ring_poll_write(end->ring);
     return end->is_write ? ring_poll_write(end->ring) : ring_poll_read(end->ring);
 }
 
@@ -238,7 +268,13 @@ static int pipe_stat(void *obj, KernelStat *out) {
 
 static void pipe_close(void *obj) {
     PipeEnd *end = obj;
-    ring_release(end->ring, end->is_write);
+    if (end->is_write == END_BOTH) {
+        // The write end goes first, so the ring outlives the first release.
+        ring_release(end->ring, 1);
+        ring_release(end->ring, 0);
+    } else {
+        ring_release(end->ring, end->is_write);
+    }
     free(end);
 }
 
@@ -290,6 +326,106 @@ int kernel_pipe_create(GuestFdTable *table, uint64_t flags, int out_fds[2]) {
     out_fds[0] = rfd;
     out_fds[1] = wfd;
     return 0;
+}
+
+// ---- Named pipes (FIFOs) ----
+
+KernelFifo *kernel_fifo_new(void) {
+    KernelFifo *fifo = calloc(1, sizeof(*fifo));
+    if (!fifo) return NULL;
+    kernel_mutex_init(&fifo->lock);
+    fifo->refs = 1;
+    return fifo;
+}
+
+void kernel_fifo_release(KernelFifo *fifo) {
+    if (!fifo) return;
+    kernel_mutex_lock(&fifo->lock);
+    int gone = --fifo->refs == 0;
+    kernel_mutex_unlock(&fifo->lock);
+    if (gone) fifo_free(fifo);
+}
+
+// Whether an end opened for `access` (KOPEN_RDONLY or KOPEN_WRONLY) has its other end: a writer
+// that is open or opened since the end was (`opens`, the count when it was), or a reader.
+static int fifo_partnered(KernelFifo *fifo, unsigned access, uint64_t opens) {
+    kernel_mutex_lock(&fifo->lock);
+    int partnered = access == KOPEN_RDONLY ? fifo->writer_opens != opens || (fifo->ring && fifo->ring->writers)
+                                           : fifo->reader_opens != opens || (fifo->ring && fifo->ring->readers);
+    kernel_mutex_unlock(&fifo->lock);
+    return partnered;
+}
+
+int kernel_fifo_open(KernelFifo *fifo, unsigned open_flags, const KernelBlockHooks *hooks, GuestFdResource *out) {
+    unsigned access = open_flags & KOPEN_ACCMODE;
+    if (access == KOPEN_ACCMODE) return -LINUX_EINVAL;
+    PipeEnd *end = calloc(1, sizeof(*end));
+    if (!end) return -LINUX_ENOMEM;
+    kernel_mutex_lock(&fifo->lock);
+    PipeRing *ring = fifo->ring;
+    if (!ring) {
+        if (access == KOPEN_WRONLY && (open_flags & KOPEN_NONBLOCK)) {
+            // No reader, so no pipe either.
+            kernel_mutex_unlock(&fifo->lock);
+            free(end);
+            return -LINUX_ENXIO;
+        }
+        if (!(ring = ring_new(0))) {
+            kernel_mutex_unlock(&fifo->lock);
+            free(end);
+            return -LINUX_ENOMEM;
+        }
+        ring->readers = ring->writers = 0;
+        ring->fifo = fifo;
+        fifo->ring = ring;
+        ++fifo->refs;
+    }
+    kernel_mutex_lock(&ring->lock);
+    if (access == KOPEN_WRONLY && (open_flags & KOPEN_NONBLOCK) && !ring->readers) {
+        kernel_mutex_unlock(&ring->lock);
+        kernel_mutex_unlock(&fifo->lock);
+        free(end);
+        return -LINUX_ENXIO;
+    }
+    uint64_t opens = access == KOPEN_RDONLY ? fifo->writer_opens : fifo->reader_opens;
+    if (access != KOPEN_WRONLY) ++ring->readers, ++fifo->reader_opens;
+    if (access != KOPEN_RDONLY) ++ring->writers, ++fifo->writer_opens;
+    kernel_mutex_unlock(&ring->lock);
+    kernel_mutex_unlock(&fifo->lock);
+    kernel_wq_notify(&ring->waiters, GUEST_EVENT_IN | GUEST_EVENT_OUT);
+
+    *end = (PipeEnd){
+        .ring = ring,
+        .is_write = access == KOPEN_RDWR ? END_BOTH : access == KOPEN_WRONLY,
+        .open_flags = access | (open_flags & KOPEN_NONBLOCK),
+    };
+    *out = (GuestFdResource){.metadata = end, .kind = GUEST_FILE_KERNEL, .ops = &pipe_ops};
+    if (access == KOPEN_RDWR || (open_flags & KOPEN_NONBLOCK) || fifo_partnered(fifo, access, opens)) return 0;
+
+    // A blocking open waits for the other end.
+    int error = 0;
+    KernelThreadBlocker blocker;
+    kernel_blocker_init(&blocker);
+    KernelWaiter waiter = {.blocker = &blocker, .interest_mask = GUEST_EVENT_IN | GUEST_EVENT_OUT};
+    for (;;) {
+        kernel_blocker_reset(&blocker);
+        kernel_wq_add(&ring->waiters, &waiter);
+        if (fifo_partnered(fifo, access, opens)) {
+            kernel_wq_remove(&ring->waiters, &waiter);
+            break;
+        }
+        if (hooks && hooks->unlock_before_sleep) hooks->unlock_before_sleep(hooks->ctx);
+        int wait = kernel_blocker_wait_interruptible(&blocker, -1);
+        if (hooks && hooks->lock_after_sleep) hooks->lock_after_sleep(hooks->ctx);
+        kernel_wq_remove(&ring->waiters, &waiter);
+        if (wait < 0) {
+            error = wait;
+            break;
+        }
+    }
+    kernel_blocker_destroy(&blocker);
+    if (error) pipe_close(end);
+    return error;
 }
 
 // ---- UnixPairEnd (in-process socketpair) KernelFileOps ----

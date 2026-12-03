@@ -24,6 +24,8 @@ enum { KERNEL_DT_CHR = 2, KERNEL_DT_DIR = 4, KERNEL_DT_REG = 8, KERNEL_DT_LNK = 
 // Writes one linux_dirent64 record; returns its length, or 0 when it does not fit in `cap`.
 size_t kernel_dirent64(void *buffer, size_t cap, uint64_t ino, int64_t next_offset, uint8_t type,
                        const char *name);
+// The d_type (KERNEL_DT_*) of a file whose st_mode is `mode`.
+uint8_t kernel_dirent_type(uint32_t mode);
 
 // A read-only file whose contents were generated at open. Takes `data` (malloc'd) in every case.
 int kernel_blob_open(char *data, size_t size, uint64_t ino, int64_t fs_magic, uint64_t kflags,
@@ -55,7 +57,11 @@ typedef struct {
     GuestFdTable *files;
     int64_t (*get_pid)(void);
     int64_t (*get_ppid)(void);
-    // The path an open host file has, for readlink("/proc/self/fd/N"); optional.
+    // The mount table the process's files are opened from: readlink("/proc/self/fd/N") of a file
+    // a mount's file system describes (KernelFsOps.describe_file). kernel_vfs_mount sets it.
+    const KernelFiles *mounts;
+    // The path an open host file has, for readlink("/proc/self/fd/N") of the files no mount
+    // describes; optional.
     int (*describe_host_fd)(GuestFdResource resource, char *out, size_t cap);
     char exe_path[KERNEL_PATH_MAX];
     // The executable, open: what opening the magic link exe yields; optional.
@@ -96,14 +102,26 @@ extern const KernelFsOps kernel_etc_defaults_ops;
 
 typedef struct KernelTmpNode KernelTmpNode;
 
+// One tmpfs instance. Everything in it is guarded by `lock`.
 typedef struct {
     KernelMutex lock;
     KernelTmpNode *root;
     uint64_t next_ino;
+    uint64_t inodes; // nodes that exist, for statfs
+    uint64_t bytes;  // memory file contents take, for statfs
+    uint32_t device; // st_dev (an anonymous device: major 0, this minor)
+    // Where the instance is mounted, "/" unless kernel_tmpfs_set_mount_point says otherwise: an
+    // absolute symbolic link target, or ".." above the root, goes through it, and leads back in
+    // or out of the file system (which, as tmpfs cannot follow a link elsewhere, is ENOENT).
+    char mount_point[64];
+    // How a blocking open of a FIFO drops and retakes the process's locks; optional.
+    const KernelBlockHooks *block;
 } KernelTmpFs;
 
 extern const KernelFsOps kernel_tmpfs_ops;
 
 int kernel_tmpfs_init(KernelTmpFs *fs);
+// Tells the instance where it is mounted (a normalized absolute path). Returns 0 or -LINUX_EINVAL.
+int kernel_tmpfs_set_mount_point(KernelTmpFs *fs, const char *prefix);
 
 #endif

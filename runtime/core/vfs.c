@@ -46,6 +46,13 @@ int kernel_vfs_mount(KernelVfs *vfs, KernelFiles *files) {
         if ((vfs->mount_flags & mounts[i].flag) &&
             !kernel_files_mount(files, mounts[i].prefix, mounts[i].ops, mounts[i].fs, (KernelFsNode){0}, 0))
             return -LINUX_ENOMEM;
+    if (vfs->mount_flags & KERNEL_VFS_MOUNT_TMP) {
+        kernel_tmpfs_set_mount_point(&vfs->tmp, "/tmp");
+        kernel_tmpfs_set_mount_point(&vfs->shm, "/dev/shm");
+        vfs->tmp.block = vfs->shm.block = files->block;
+    }
+    // /proc/self/fd describes files by the table they were opened from: the last one mounted.
+    vfs->proc.mounts = files;
     return 0;
 }
 

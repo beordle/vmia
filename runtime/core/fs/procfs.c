@@ -411,7 +411,7 @@ static int64_t procfs_readlink(void *instance, KernelFsNode dir, const char *rel
     char path[KERNEL_PATH_MAX];
     int error = kernel_generated_path(dir, relative, path, sizeof(path));
     if (error) return error;
-    char target[256];
+    char target[KERNEL_PATH_MAX];
     if (!strcmp(path, "self") || !strcmp(path, "thread-self")) {
         snprintf(target, sizeof(target), "%lld", (long long)pid_of(fs));
         return copy_link(target, out, cap);
@@ -423,7 +423,8 @@ static int64_t procfs_readlink(void *instance, KernelFsNode dir, const char *rel
     int fd = descriptor_number(sub + 3);
     const GuestFdResource *resource = fd < 0 ? NULL : guest_fd_get(fs->files, fd);
     if (!resource) return -LINUX_ENOENT;
-    if (!fs->describe_host_fd || fs->describe_host_fd(*resource, target, sizeof(target)))
+    if ((!fs->mounts || kernel_files_describe_file(fs->mounts, resource, target, sizeof(target))) &&
+        (!fs->describe_host_fd || fs->describe_host_fd(*resource, target, sizeof(target))))
         snprintf(target, sizeof(target), "anon_inode:[fd-%d]", fd);
     return copy_link(target, out, cap);
 }
