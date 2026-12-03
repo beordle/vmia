@@ -12,6 +12,7 @@
 
 #include "dir_fs.h"
 #include "fork.h"
+#include "worker.h"
 #include "../core/fs.h"
 #include "../core/fs/filemount.h"
 #include "../core/fs/imagefs.h"
@@ -50,6 +51,9 @@ typedef struct {
 // is wrong.
 const char *windows_mounts_bind_file(WindowsMounts *mounts, void *handle, const char *path);
 const char *windows_mounts_host_directory(WindowsMounts *mounts, void *root, const char *path, int read_only);
+// Every source the launcher hands a worker in `options`: the rootfs pack, the interpreter and the
+// replacement program at their guest paths, and the host directory.
+const char *windows_mounts_from_options(WindowsMounts *mounts, const WindowsWorkerOptions *options);
 
 // Initializes `files` over `table` and mounts every source on it. The kernel's file systems show
 // `memory` and `table`, and the process with `get_pid` and `get_ppid`. NULL, or what failed.

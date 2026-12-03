@@ -55,7 +55,7 @@
 | Windows x64 的线程退出不处理 robust list | `windows/worker.c:1433` | 阶段 4d 消除 |
 | 影子引擎在 `execve` 和 `fork` 前不检查线程数（待确认是否有别处保证） | `fixed_native.c:1428-1461`、`1480-1501` | 阶段 4f 在 `core/` 统一检查 |
 | ~~路径 1/3/4 的 `execve` 进入影子引擎时仍持有进程锁，且运行在 64 KiB 的调度栈上~~：必然死锁 | `worker.c:1448`、`fixed_native.c:1705` | 阶段 1.4 已修正 |
-| Windows ARM64 的 `getppid` 固定返回 1（x64 已改为父 worker 的 pid，`windows/children.c`）；线程号从 Windows 进程号开始递增 | `windows/worker.c:1351`、`1723`；`aarch64_worker.c:379`、`727` | 单独修 |
+| ~~Windows ARM64 的 `getppid` 固定返回 1~~；线程号从 Windows 进程号开始递增 | `windows/threads.c` | `getppid` 已消除：ARM64 也返回 `windows_parent_pid()`。线程号单独修 |
 | Windows `fork` 的限制：只有 x64 影子引擎能 `fork`（静态引擎把 guest 栈放在宿主线程栈上，ARM64 没有快照）；子进程只继承管道、宿主文件和标准流，socket、rootfs 镜像里的 fd、eventfd、timerfd、epoll 返回或变成已关闭；`execve` 只能执行 `/proc/self/exe` 和替换程序；`wait4` 的 `rusage` 全为零 | `windows/worker.c` 的 `snapshot_files`、`exec_file`；`windows/children.c` | 阶段 7 的作用域清单（7.1）和实例级对象（7.3）；`execve` 任意程序要等 Windows worker 接入挂载表 |
 | ~~core 的 futex 等待不可中断：等在 futex 上的线程要等超时或被唤醒才看到信号~~ | `core/futex.c` | 已消除：`FUTEX_WAIT`、`FUTEX_WAIT_BITSET` 睡在 `kernel_blocker_wait_interruptible` 上，可投递的信号使其返回 `EINTR`，Windows 的 `windows_thread_interrupt` 经 `kernel_task_interrupt` 也叫醒它们（单元测试 `tests/core/test_futex.c`）。`FUTEX_LOCK_PI` 仍不被信号结束：Linux 在处理函数之后重启它（`ERESTARTNOINTR`），`restart_kind` 无法按 futex 命令区分；带相对超时的 `FUTEX_WAIT` 在 `SA_RESTART` 处理函数后以完整超时重启，Linux 返回 `EINTR` |
 | ~~`run --instance` 加 `ELFRUN_FIXED_NATIVE=1` 返回 `EINVAL`~~ | `macos/instance.c:198-200` | 阶段 1.3 已消除（该选项删除） |
@@ -109,8 +109,8 @@
 | `GUEST_POLL_NOW` 和 Windows 的 `poll_now`：每个平台都设置了 `events->poll`，这条路径不会执行 | `linux.c:835-836`、`windows/worker.c:1051-1092` | 阶段 4a |
 | ~~`run_guest` 里 `outcome == 2` 时调用 `fixed_native_run` 的分支：只有 Unicorn 构建会走到~~ | `macos/worker.c:1054-1057` | 阶段 1.4 起 native 到 shadow 的 `execve` 走这里 |
 | `windows_events_notify` 是空函数，仍被调用 | `windows/fd_events.c:96-98`；`windows/worker.c:425`、`451` | 单独修 |
-| Windows ARM64 的 `fd_lock` 创建后从未使用；`win_engine.trace` 从未设置 | `aarch64_worker.c:625` | 单独修 |
-| Windows ARM64 编译了 `host_dir.c` 和 `vfs.c` 但没有使用 | `windows/build_aarch64.sh` | 阶段 3c 之后它们会被用上 |
+| ~~Windows ARM64 的 `fd_lock` 创建后从未使用；`win_engine.trace` 从未设置~~ | `aarch64_worker.c` | 已消除：两个字段都已删除，跟踪掩码来自 `WindowsWorkerOptions.trace` |
+| ~~Windows ARM64 编译了 `host_dir.c` 和 `vfs.c` 但没有使用~~ | `windows/build_aarch64.sh` | 已消除：ARM64 worker 的文件在 core 的挂载表上（`windows/mounts.h`），入口与 x64 相同（`windows/launcher.c` → `windows_run_worker`） |
 | macOS 代理的 `DEV_NULL`、`DEV_URANDOM` 请求可能已无调用方（待确认） | `macos/rootfs.h:8-13` | 单独修 |
 | `HostHal` 五个函数里只有 `host_pid` 有调用方 | `windows/win_hal.c:74-80` | 阶段 4a |
 

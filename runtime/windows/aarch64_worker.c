@@ -1,27 +1,30 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
-#include <bcrypt.h>
 
+#include "worker.h"
+#include "children.h"
+#include "fd_events.h"
+#include "host_file.h"
+#include "host_pipe.h"
+#include "image.h"
+#include "memory.h"
+#include "mounts.h"
+#include "signals.h"
+#include "threads.h"
+#include "win_hal.h"
 #include "../abi/guest_abi.h"
 #include "../core/epoll.h"
 #include "../core/errno_map.h"
-#include "../core/file_io.h"
+#include "../core/exec_hooks.h"
 #include "../core/futex.h"
 #include "../core/guest.h"
 #include "../core/pipe.h"
+#include "../core/program.h"
 #include "../core/sys_signal.h"
 #include "../core/sys_task.h"
 #include "../core/task.h"
 #include "../core/vdso.h"
 #include "../engine/shadow/aarch64.h"
-#include "fd_events.h"
-#include "host_file.h"
-#include "host_pipe.h"
-#include "memory.h"
-#include "rootfs.h"
-#include "signals.h"
-#include "threads.h"
-#include "win_hal.h"
 
 #include <stdatomic.h>
 #include <stddef.h>
@@ -75,37 +78,38 @@ typedef struct {
 
 static _Atomic(AArch64ShadowPage *) shadow_table[FN_TABLE_SIZE];
 
+// The worker's one lock, `lock`, is held by every thread that runs anything but guest code: system
+// calls, translation and the write-watch fault handler. A call that blocks in the host drops it
+// (win_arm64_hooks).
 static struct {
-    KernelProcess process; // its memory is `memory`
-    GuestMemory memory;
+    KernelProcess process; // its memory is image.memory
+    WindowsImage image;
     GuestFdTable files;
-    WindowsAllocation *allocations;
+    KernelFiles kernel_files; // the mount table, working directory and umask over `files`
+    WindowsMounts mounts;     // what the guest's file systems are made of
+    KernelProgram program;    // the program that runs now: /proc/self shows it
     SRWLOCK lock;
-    SRWLOCK fd_lock;
     KernelFutexTable futex;
+    // Guest addresses below 4 GiB are at fixed_bias + address on the host when redirect_low_window
+    // is set: a fixed-address program whose own addresses Windows has taken runs from the
+    // reservation [reservation, reservation + reservation_size) (place_fixed).
     uintptr_t reservation;
     size_t reservation_size;
     uintptr_t fixed_bias;
     int redirect_low_window;
+    int started; // guest code runs: fixed_bias and redirect_low_window no longer change
     _Atomic(WinCodeBank *) banks;
     _Atomic(uint64_t) next_gen;
     WinWatch *watches;
     size_t watch_count, watch_capacity;
     WinDirectPatch *patches;
     size_t patch_count, patch_capacity;
-    uint64_t brk;
     uint64_t translated_pages, indirect_misses, direct_patches, syscalls;
-    int trace;
+    int stats;
 } win_engine;
 
 static size_t table_index(uint64_t guest_page) {
     return (size_t)((guest_page >> FN_PAGE_SHIFT) & (FN_TABLE_SIZE - 1));
-}
-
-static DWORD win_data_prot(unsigned guest) {
-    if (guest & GUEST_WRITE) return PAGE_READWRITE;
-    if (guest & (GUEST_READ | GUEST_EXEC)) return PAGE_READONLY;
-    return PAGE_NOACCESS;
 }
 
 static WinCodeBank *allocate_bank(void) {
@@ -143,7 +147,7 @@ static void invalidate_range_locked(uint64_t start, size_t size) {
         if (win_engine.watches[i].page >= first && win_engine.watches[i].page <= last &&
             win_engine.watches[i].protected) {
             DWORD old_prot;
-            VirtualProtect(guest_memory_data(&win_engine.memory, win_engine.watches[i].page),
+            VirtualProtect(guest_memory_data(&win_engine.image.memory, win_engine.watches[i].page),
                            FN_PAGE_SIZE, PAGE_READWRITE, &old_prot);
             win_engine.watches[i].protected = 0;
         }
@@ -178,7 +182,7 @@ static int arm_watch_locked(uint64_t guest_page) {
     }
     if (!win_engine.watches[i].protected) {
         DWORD old_prot;
-        void *host = guest_memory_data(&win_engine.memory, guest_page);
+        void *host = guest_memory_data(&win_engine.image.memory, guest_page);
         if (!VirtualProtect(host, FN_PAGE_SIZE, PAGE_READONLY, &old_prot)) return 0;
         win_engine.watches[i].protected = 1;
     }
@@ -196,9 +200,9 @@ static int page_is_immutable(const GuestMemory *memory, uint64_t guest_page) {
 }
 
 static AArch64ShadowPage *translate_page_locked(uint64_t guest_page) {
-    const uint32_t *source = guest_memory_data(&win_engine.memory, guest_page);
-    int immutable = page_is_immutable(&win_engine.memory, guest_page);
-    int writable = guest_memory_prefix(&win_engine.memory, (GuestAddress){guest_page}, FN_PAGE_SIZE, GUEST_WRITE) == FN_PAGE_SIZE;
+    const uint32_t *source = guest_memory_data(&win_engine.image.memory, guest_page);
+    int immutable = page_is_immutable(&win_engine.image.memory, guest_page);
+    int writable = guest_memory_prefix(&win_engine.image.memory, (GuestAddress){guest_page}, FN_PAGE_SIZE, GUEST_WRITE) == FN_PAGE_SIZE;
     if (writable) arm_watch_locked(guest_page);
 
     for (WinCodeBank *b = atomic_load_explicit(&win_engine.banks, memory_order_relaxed); b; b = b->next) {
@@ -260,7 +264,7 @@ static AArch64ShadowPage *translate_page_locked(uint64_t guest_page) {
 static uintptr_t enter_guest_pc_locked(AArch64ThreadState *state, uint64_t guest_pc) {
     if (guest_pc & 3) return 0;
     uint64_t guest_page = guest_pc & ~(uint64_t)(FN_PAGE_SIZE - 1);
-    if (guest_memory_prefix(&win_engine.memory, (GuestAddress){guest_page}, FN_PAGE_SIZE, GUEST_EXEC) != FN_PAGE_SIZE)
+    if (guest_memory_prefix(&win_engine.image.memory, (GuestAddress){guest_page}, FN_PAGE_SIZE, GUEST_EXEC) != FN_PAGE_SIZE)
         return 0;
     size_t idx = table_index(guest_page);
     AArch64ShadowPage *page = atomic_load_explicit(&shadow_table[idx], memory_order_acquire);
@@ -293,7 +297,7 @@ uintptr_t aarch64_shadow_resolve_direct(AArch64ThreadState *state, uintptr_t pat
     AcquireSRWLockExclusive(&win_engine.lock);
     uintptr_t shadow = enter_guest_pc_locked(state, guest_pc);
     uint64_t target_page = guest_pc & ~(uint64_t)(FN_PAGE_SIZE - 1);
-    if (shadow && page_is_immutable(&win_engine.memory, target_page)) {
+    if (shadow && page_is_immutable(&win_engine.image.memory, target_page)) {
         int64_t delta = (int64_t)shadow - (int64_t)patch_site;
         if (!(delta & 3) && delta >= -(1LL << 27) && delta < (1LL << 27)) {
             uint32_t orig = __atomic_load_n((uint32_t *)patch_site, __ATOMIC_RELAXED);
@@ -354,92 +358,146 @@ static const KernelBlockHooks win_arm64_hooks = {
     .ctx                 = NULL,
 };
 
-// A transfer of an open file with KernelFileOps, such as a Windows file (host_file.h), which drops
-// the locks itself while it waits.
-static int64_t file_transfer(const void *context, GuestFdResource resource, void *buffer, size_t size,
-                             int writing) {
-    return writing ? kernel_file_write(resource, buffer, size, context) : kernel_file_read(resource, buffer, size, context);
+// The engine's side of the kernel's memory calls (core/exec_hooks.h): guest code is data to the
+// host, and a change to guest memory drops the translations of its pages. Called with
+// win_engine.lock held, as every system call is.
+static void exec_no_op(void) {}
+
+static const ExecHooks win_exec_hooks = {
+    .invalidate = invalidate_range_locked,
+    .host_block = exec_no_op,
+    .host_unblock = exec_no_op,
+    .translates_all = 1,
+};
+
+// ---- Program images (windows/image.h) -----------------------------------------------------------
+
+// Reserves the 4 GiB window that guest addresses below 4 GiB are redirected to, and makes
+// guest_memory_data find them there. Only before guest code runs, as the engine bakes fixed_bias
+// into every thread and translation.
+static int open_low_window(void) {
+    size_t size = (size_t)(WIN_GUARD_BYTES + WIN_LOW_WINDOW + WIN_GUARD_BYTES);
+    unsigned char *reservation = VirtualAlloc(NULL, size, MEM_RESERVE, PAGE_NOACCESS);
+    if (!reservation) return 0;
+    win_engine.reservation = (uintptr_t)reservation;
+    win_engine.reservation_size = size;
+    win_engine.fixed_bias = (uintptr_t)reservation + WIN_GUARD_BYTES;
+    win_engine.redirect_low_window = 1;
+    GuestMemory *memory = &win_engine.image.memory;
+    memory->fixed_start = 0;
+    memory->fixed_end = WIN_LOW_WINDOW;
+    memory->fixed_backing = (unsigned char *)win_engine.fixed_bias;
+    return 1;
 }
 
-// F_GETFL and F_SETFL of a Windows file, of which only O_NONBLOCK changes; other commands are EINVAL.
-static int64_t file_fcntl(const GuestFdResource *resource, unsigned command, uint64_t value) {
-    enum { F_GETFL = 3, F_SETFL = 4 };
-    int flags = resource->ops->get_flags(resource->metadata);
-    if (command == F_GETFL) return flags;
-    if (command != F_SETFL) return -LINUX_EINVAL;
-    return resource->ops->set_flags(resource->metadata,
-                                    ((unsigned)flags & ~KOPEN_NONBLOCK) | ((unsigned)value & KOPEN_NONBLOCK));
-}
-
-static int64_t win_rw(GuestFdResource resource, GuestAddress start, size_t size, int writing) {
-    if (windows_events_is_virtual(resource))
-        return windows_events_io(resource, start, size, writing, &win_engine.memory);
-    if (windows_rootfs_is_file(resource))
-        return writing ? -9 : windows_rootfs_read(resource, guest_memory_data(&win_engine.memory, start.value), size);
-    return guest_stream_rw(&win_engine.memory, resource, start, size, writing, file_transfer, &win_arm64_hooks);
-}
-
-static int64_t win_writev(GuestFdResource resource, const GuestIOVec *vectors, size_t count) {
-    if (windows_file_handle(&resource))
-        return guest_stream_writev(&win_engine.memory, resource, vectors, count, file_transfer, &win_arm64_hooks);
-    int64_t total = 0;
-    for (size_t i = 0; i < count; ++i) {
-        if (!vectors[i].length) continue;
-        int64_t n = win_rw(resource, vectors[i].base, (size_t)vectors[i].length, 1);
-        if (n < 0) return total ? total : n;
-        total += n;
-        if ((uint64_t)n < vectors[i].length) break;
+// WindowsLoader.place_fixed: a fixed-address program goes at its own address when Windows has left
+// it free, else into the low window, which opens for the process's first program only.
+static unsigned char *place_fixed(uint64_t low, size_t size) {
+    if (!win_engine.redirect_low_window) {
+        unsigned char *direct = VirtualAlloc((void *)(uintptr_t)low, size, MEM_RESERVE, PAGE_NOACCESS);
+        if ((uintptr_t)direct == low) return direct;
+        if (direct) VirtualFree(direct, 0, MEM_RELEASE);
+        if (win_engine.started || !open_low_window()) return NULL;
     }
-    return total;
+    if (low >= WIN_LOW_WINDOW || size > WIN_LOW_WINDOW - low) return NULL;
+    return (unsigned char *)(win_engine.fixed_bias + low);
 }
 
-static int64_t win_readv(GuestFdResource resource, const GuestIOVec *vectors, size_t count) {
-    if (windows_file_handle(&resource))
-        return guest_stream_readv(&win_engine.memory, resource, vectors, count, file_transfer, &win_arm64_hooks);
-    int64_t total = 0;
-    for (size_t i = 0; i < count; ++i) {
-        if (!vectors[i].length) continue;
-        int64_t n = win_rw(resource, vectors[i].base, (size_t)vectors[i].length, 0);
-        if (n < 0) return total ? total : n;
-        total += n;
-        if ((uint64_t)n < vectors[i].length) break;
-    }
-    return total;
+// WindowsLoader.prepare_vdso: the vDSO's clock reads the virtual counter, calibrated against the
+// host clocks here.
+static void calibrate_vdso(void *page, size_t size) {
+    (void)size;
+    uint64_t frequency = 0, count = 0;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(frequency));
+    int64_t monotonic[2] = {0}, realtime[2] = {0};
+    windows_sample_clock(1, 0, monotonic);
+    __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(count));
+    windows_sample_clock(0, 0, realtime);
+    guest_vdso_set_clock(page, frequency, count,
+                         (uint64_t)monotonic[0] * UINT64_C(1000000000) + (uint64_t)monotonic[1],
+                         (uint64_t)realtime[0] * UINT64_C(1000000000) + (uint64_t)realtime[1]);
 }
+
+static const WindowsLoader win_loader = {
+    .machine = GUEST_AARCH64,
+    .protection = windows_image_data_protection,
+    .vdso_trap = 0xd4000001u, // svc #0
+    .vdso_protection = PAGE_READONLY,
+    .hwcap = win_arm64_hwcap,
+    .place_fixed = place_fixed,
+    .prepare_vdso = calibrate_vdso,
+};
+
+// The registers a program starts with: all zero but sp, at `entry`, which the thread runs next.
+static void set_entry_state(WinThread *thread, GuestAddress entry, GuestAddress sp) {
+    memset(&thread->arch.saved_v, 0, sizeof(thread->arch.saved_v));
+    thread->start_pc = aarch64_shadow_load_context(&thread->arch, &(GuestContext){.sp = sp.value, .pc = entry.value});
+    thread->arch.tls = 0;
+}
+
+// execve: everything that can fail is done before the old program goes. On success the thread
+// continues at thread->start_pc with the new program's registers.
+static int64_t exec_guest(WinThread *thread, const uint64_t args[6]) {
+    if (windows_thread_count() != 1) return -LINUX_EBUSY; // Linux ends the other threads; this worker cannot yet
+    WindowsImage *image = &win_engine.image;
+    KernelProgram program = {0};
+    int error = kernel_exec_copy(&win_engine.kernel_files, &image->memory, args[0], args[1], args[2], &program.exec);
+    if (!error) error = kernel_program_prepare(&win_engine.kernel_files, GUEST_AARCH64, &program);
+    WindowsImage candidate;
+    GuestAddress entry, sp;
+    if (!error) error = windows_image_exec_build(&win_loader, &program, image, &candidate, &entry, &sp);
+    if (error) {
+        kernel_program_release(&program);
+        return error;
+    }
+    for (size_t index = 0; index < image->memory.region_count; ++index)
+        invalidate_range_locked(image->memory.regions[index].start.value, (size_t)image->memory.regions[index].size);
+    invalidate_range_locked(image->memory.stack.start.value, (size_t)image->memory.stack.size);
+    windows_image_exec_commit(image, &candidate, &win_engine.program, &program, &win_engine.mounts.vfs,
+                              &win_engine.files, &thread->guest.task);
+    win_engine.process.vdso_sigreturn = guest_vdso_arm64_sigreturn(image->vdso).value;
+    thread->guest.clear_tid = 0;
+    set_entry_state(thread, entry, sp);
+    return 0;
+}
+
+// ---- System calls -------------------------------------------------------------------------------
 
 static int64_t clone_thread(WinThread *parent, const uint64_t args[6]);
 
 static int64_t win_operation(KernelTask *task, GuestOperation op, const uint64_t args[6]) {
     WinThread *thread = thread_of(task);
+    GuestMemory *memory = &win_engine.image.memory;
     switch (op) {
     case GUEST_GETPID: return task->process->pid;
     case GUEST_GETTID: return thread->guest.tid;
     case GUEST_SET_TID_ADDRESS:
         if (args[0] && ((args[0] & 3) ||
-                        guest_memory_prefix(&win_engine.memory, (GuestAddress){args[0]}, sizeof(uint32_t),
-                                            GUEST_WRITE) != sizeof(uint32_t)))
+                        guest_memory_prefix(memory, (GuestAddress){args[0]}, sizeof(uint32_t), GUEST_WRITE) !=
+                            sizeof(uint32_t)))
             return -LINUX_EFAULT;
         thread->guest.clear_tid = args[0];
         return thread->guest.tid;
     case GUEST_CLONE_THREAD: return clone_thread(thread, args);
-    case GUEST_GETPPID: return 1;
-    case GUEST_BRK: return (int64_t)win_engine.brk;
+    case GUEST_GETPPID: return windows_parent_pid();
+    case GUEST_EXECVE: return exec_guest(thread, args);
+    case GUEST_BRK: return (int64_t)win_engine.image.brk;
     case GUEST_FUTEX:
-        return kernel_futex_op(&win_engine.futex, &win_engine.memory, args, &win_arm64_hooks);
+        return kernel_futex_op(&win_engine.futex, memory, args, &win_arm64_hooks);
     case GUEST_CLOCK_GETTIME: case GUEST_CLOCK_GETRES: case GUEST_GETTIMEOFDAY:
-        return linux_clock_operation(&win_engine.memory, op, args, windows_sample_clock);
+        return linux_clock_operation(memory, op, args, windows_sample_clock);
     case GUEST_NANOSLEEP:
-        return windows_nanosleep_guest(&win_engine.memory, args[0], args[1], &win_arm64_hooks);
+        return windows_nanosleep_guest(memory, args[0], args[1], &win_arm64_hooks);
     case GUEST_CLOCK_NANOSLEEP:
         return (args[0] > 1 || args[1]) ? -LINUX_ENOSYS
-                                        : windows_nanosleep_guest(&win_engine.memory, args[2], args[3], &win_arm64_hooks);
+                                        : windows_nanosleep_guest(memory, args[2], args[3], &win_arm64_hooks);
     case GUEST_PIPE: {
         int fds[2];
-        if (guest_memory_prefix(&win_engine.memory, (GuestAddress){args[0]}, sizeof(fds), GUEST_WRITE) != sizeof(fds))
+        if (guest_memory_prefix(memory, (GuestAddress){args[0]}, sizeof(fds), GUEST_WRITE) != sizeof(fds))
             return -LINUX_EFAULT;
         int err = windows_pipe_create(&win_engine.files, args[1], &win_arm64_hooks, fds);
         if (err) return err;
-        memcpy(guest_memory_data(&win_engine.memory, args[0]), fds, sizeof(fds));
+        memcpy(guest_memory_data(memory, args[0]), fds, sizeof(fds));
         return 0;
     }
     case GUEST_SOCKETPAIR: {
@@ -447,72 +505,58 @@ static int64_t win_operation(KernelTask *task, GuestOperation op, const uint64_t
         if (args[0] != LINUX_AF_UNIX) return -LINUX_EAFNOSUPPORT;
         if (args[2] != 0) return -LINUX_EPROTONOSUPPORT;
         int fds[2];
-        if (guest_memory_prefix(&win_engine.memory, (GuestAddress){args[3]}, sizeof(fds), GUEST_WRITE) != sizeof(fds))
+        if (guest_memory_prefix(memory, (GuestAddress){args[3]}, sizeof(fds), GUEST_WRITE) != sizeof(fds))
             return -LINUX_EFAULT;
         uint64_t of = ((args[1] & LINUX_SOCK_NONBLOCK) ? KOPEN_NONBLOCK : 0) |
                       ((args[1] & LINUX_SOCK_CLOEXEC) ? KOPEN_CLOEXEC : 0);
         int err = kernel_socketpair_create(&win_engine.files, (int)(args[1] & 0xff), of, fds);
         if (err) return err;
-        memcpy(guest_memory_data(&win_engine.memory, args[3]), fds, sizeof(fds));
+        memcpy(guest_memory_data(memory, args[3]), fds, sizeof(fds));
         return 0;
     }
     case GUEST_TIMERFD_CREATE:
         return kernel_timerfd_create(&win_engine.files, (int)(uint32_t)args[0], (unsigned)args[1]);
     case GUEST_TIMERFD_SET:
-        return windows_timerfd_settime_guest(&win_engine.files, &win_engine.memory, args);
+        return windows_timerfd_settime_guest(&win_engine.files, memory, args);
     case GUEST_TIMERFD_GET:
-        return windows_timerfd_gettime_guest(&win_engine.files, &win_engine.memory, args);
-    case GUEST_FCNTL: {
-        const GuestFdResource *fd = guest_fd_get(&win_engine.files, (int)(uint32_t)args[0]);
-        if (fd && windows_events_is_virtual(*fd)) return windows_kernel_fd_fcntl(*fd, (unsigned)args[1], args[2]);
-        return fd && windows_file_handle(fd) ? file_fcntl(fd, (unsigned)args[1], args[2]) : -LINUX_EINVAL;
-    }
-    case GUEST_IOCTL: {
-        const GuestFdResource *fd = guest_fd_get(&win_engine.files, (int)(uint32_t)args[0]);
-        if (!fd) return -LINUX_EBADF;
-        return windows_events_is_virtual(*fd)
-                   ? windows_kernel_fd_ioctl(&win_engine.memory, *fd, (uint32_t)args[1], args[2])
-                   : -LINUX_ENOTTY;
-    }
+        return windows_timerfd_gettime_guest(&win_engine.files, memory, args);
     case GUEST_GETRANDOM: {
-        size_t n = guest_memory_prefix(&win_engine.memory, (GuestAddress){args[0]}, (size_t)args[1], GUEST_WRITE);
+        size_t n = guest_memory_prefix(memory, (GuestAddress){args[0]}, (size_t)args[1], GUEST_WRITE);
         if (!n) return -LINUX_EFAULT;
-        int err = windows_get_random(guest_memory_data(&win_engine.memory, args[0]), n);
+        int err = windows_get_random(guest_memory_data(memory, args[0]), n);
         return err ? err : (int64_t)n;
     }
-    case GUEST_MMAP: {
-        int64_t r = windows_mmap(&win_engine.memory, &win_engine.allocations, args);
-        if (r >= 0 && (args[3] & 0x10)) invalidate_range_locked(args[0], (size_t)args[1]);
-        return r;
-    }
+    case GUEST_MMAP:
+        return windows_image_mmap(&win_loader, &win_engine.image, &win_engine.files, args);
     case GUEST_MPROTECT: {
         invalidate_range_locked(args[0], (size_t)args[1]);
-        return windows_mprotect(&win_engine.memory, args[0], args[1], args[2]);
+        return windows_mprotect(memory, args[0], args[1], args[2]);
     }
     case GUEST_MUNMAP: {
         invalidate_range_locked(args[0], (size_t)args[1]);
-        return windows_munmap(&win_engine.memory, &win_engine.allocations, args[0], args[1]);
+        return windows_munmap(memory, &win_engine.image.allocations, args[0], args[1]);
     }
     case GUEST_MREMAP: {
         if (args[1]) invalidate_range_locked(args[0], (size_t)args[1]);
-        return windows_mremap(&win_engine.memory, &win_engine.allocations, args);
+        return windows_mremap(memory, &win_engine.image.allocations, args);
     }
     case GUEST_MADVISE: {
         invalidate_range_locked(args[0], (size_t)args[1]);
-        return windows_madvise(&win_engine.memory, args[0], args[1], args[2]);
+        return windows_madvise(memory, args[0], args[1], args[2]);
     }
     case GUEST_YIELD:
         SwitchToThread();
         return 0;
     default:
-        return -38;
+        return -LINUX_ENOSYS;
     }
 }
 
-
+// The process's files are on core's mount table (core/sys_file.h): core answers every file system
+// call, and the worker only says what is mounted where (windows/mounts.h).
 static const GuestHost win_guest_host = {
     .files = &win_engine.files,
-    .rw = win_rw, .writev = win_writev, .readv = win_readv,
+    .kernel_files = &win_engine.kernel_files,
     .operation = win_operation,
     .events = &windows_fd_events,
 };
@@ -565,19 +609,33 @@ static int64_t clone_thread(WinThread *parent, const uint64_t args[6]) {
     return tid;
 }
 
+static void dump_stats_if_enabled(void) {
+    if (!win_engine.stats) return;
+    fprintf(stderr, "elfrun-win-arm64 stats: syscalls=%llu pages=%llu indirect_misses=%llu direct_patches=%llu\n",
+            (unsigned long long)win_engine.syscalls, (unsigned long long)win_engine.translated_pages,
+            (unsigned long long)win_engine.indirect_misses, (unsigned long long)win_engine.direct_patches);
+}
+
 // exit and exit_group, with win_engine.lock held. The thread's state stays allocated: its
 // dispatch stack is the one this runs on.
 static _Noreturn void exit_guest(WinThread *thread, GuestSyscallResult result) {
-    if (result.exited == GUEST_EXIT_PROCESS) ExitProcess((UINT)result.value);
+    if (result.exited == GUEST_EXIT_PROCESS) {
+        dump_stats_if_enabled();
+        ExitProcess((UINT)result.value);
+    }
     windows_thread_clear_tid(&thread->guest, &win_engine.futex);
-    if (!windows_thread_remove(&thread->guest)) ExitProcess((UINT)result.value);
+    if (!windows_thread_remove(&thread->guest)) {
+        dump_stats_if_enabled();
+        ExitProcess((UINT)result.value);
+    }
     ReleaseSRWLockExclusive(&win_engine.lock);
     ExitThread(0);
 }
 
 // The thread's system call, `next_pc` after its SVC. core/ runs it and ends it
 // (kernel_syscall_exit) in a GuestContext of the thread's state: the result, a restart, signal
-// handlers; the state and the pc to continue at come back from it.
+// handlers; the state and the pc to continue at come back from it. A successful execve set the
+// state and pc of the new program itself.
 uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t next_pc) {
     WinThread *thread = (WinThread *)arch_state;
     KernelTask *task = &thread->guest.task;
@@ -593,8 +651,13 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
     ++win_engine.syscalls;
     GuestSyscallResult result = linux_aarch64_syscall(task, &win_guest_host, &call);
     if (result.exited) exit_guest(thread, result);
-    kernel_syscall_exit(task, call.number, result.value);
-    uint64_t pc = aarch64_shadow_load_context(arch_state, &regs);
+    uint64_t pc;
+    if (call.number == 221 && result.value == 0) {
+        pc = thread->start_pc;
+    } else {
+        kernel_syscall_exit(task, call.number, result.value);
+        pc = aarch64_shadow_load_context(arch_state, &regs);
+    }
     uintptr_t shadow = enter_guest_pc_locked(arch_state, pc);
     ReleaseSRWLockExclusive(&win_engine.lock);
     if (!shadow) fatal_stop(pc, pc, 139, "invalid continuation PC");
@@ -615,7 +678,8 @@ static LONG CALLBACK win_veh_handler(PEXCEPTION_POINTERS info) {
             if (win_engine.watches[i].page == gpage && win_engine.watches[i].protected) {
                 evict_page_from_table(gpage);
                 DWORD old_prot;
-                VirtualProtect(guest_memory_data(&win_engine.memory, gpage), FN_PAGE_SIZE, PAGE_READWRITE, &old_prot);
+                VirtualProtect(guest_memory_data(&win_engine.image.memory, gpage), FN_PAGE_SIZE, PAGE_READWRITE,
+                               &old_prot);
                 win_engine.watches[i].protected = 0;
                 ReleaseSRWLockExclusive(&win_engine.lock);
                 return EXCEPTION_CONTINUE_EXECUTION;
@@ -626,154 +690,80 @@ static LONG CALLBACK win_veh_handler(PEXCEPTION_POINTERS info) {
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
-static unsigned char *read_file_all(const char *path, size_t *out_size) {
-    HANDLE h = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (h == INVALID_HANDLE_VALUE) return NULL;
-    LARGE_INTEGER sz;
-    if (!GetFileSizeEx(h, &sz) || sz.QuadPart <= 0) { CloseHandle(h); return NULL; }
-    unsigned char *buf = malloc((size_t)sz.QuadPart);
-    if (!buf) { CloseHandle(h); return NULL; }
-    size_t got = 0;
-    while (got < (size_t)sz.QuadPart) {
-        DWORD chunk = (size_t)sz.QuadPart - got > (1 << 20) ? (1 << 20) : (DWORD)((size_t)sz.QuadPart - got);
-        DWORD n = 0;
-        if (!ReadFile(h, buf + got, chunk, &n, NULL) || !n) { free(buf); CloseHandle(h); return NULL; }
-        got += n;
-    }
-    CloseHandle(h);
-    *out_size = got;
-    return buf;
+// ---- Start (windows/worker.h) -------------------------------------------------------------------
+
+static int reject(const char *message) {
+    fprintf(stderr, "elfrun-win-arm64: %s\n", message);
+    return 125;
 }
 
-int main(int argc, char **argv) {
-    if (argc < 2) {
-        fprintf(stderr, "usage: elfrun-arm64.exe <aarch64-linux-elf> [args...]\n");
-        return 2;
-    }
-    size_t elf_size = 0;
-    unsigned char *elf_bytes = read_file_all(argv[1], &elf_size);
-    if (!elf_bytes) { fprintf(stderr, "cannot read %s\n", argv[1]); return 125; }
+static int64_t win_vfs_pid(void) { return (int64_t)GetCurrentProcessId(); }
+static int64_t win_vfs_ppid(void) { return windows_parent_pid(); }
 
-    ElfImage plan = {0};
-    const char *err = elf_plan_executable(elf_bytes, elf_size, GUEST_AARCH64, &plan);
-    if (err) { fprintf(stderr, "ELF error: %s\n", err); return 125; }
+// Runs win_engine.program, prepared, as the process's first program, with win_engine.lock held.
+// Returns only if it cannot.
+static int start_guest(void) {
+    GuestMemory *memory = &win_engine.image.memory;
+    size_t page = memory->page_size;
+    unsigned char *stack = windows_guest_alloc(page + WIN_GUEST_STACK_SIZE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    DWORD previous;
+    if (!stack || !VirtualProtect(stack, page, PAGE_NOACCESS, &previous)) return reject("cannot allocate the guest stack");
+    stack += page; // below it, a guard page
+    memory->stack = (GuestRegion){{(uintptr_t)stack}, WIN_GUEST_STACK_SIZE, GUEST_READ | GUEST_WRITE};
+    GuestAddress entry, sp;
+    int error = windows_image_build(&win_loader, &win_engine.program, &win_engine.image, stack, &entry, &sp);
+    if (error == -LINUX_E2BIG) return reject("guest arguments exceed stack capacity");
+    if (error) return reject("cannot load the program into the AArch64 guest");
 
-    InitializeSRWLock(&win_engine.lock);
-    InitializeSRWLock(&win_engine.fd_lock);
-    kernel_futex_init(&win_engine.futex);
-    guest_fd_table_init(&win_engine.files);
-    windows_events_init_hooks(&win_engine.files, win_arm64_hooks);
-    if (windows_files_install_standard(&win_engine.files, &win_arm64_hooks)) {
-        fprintf(stderr, "cannot duplicate worker standard streams\n");
-        return 125;
-    }
-
-    size_t page = FN_PAGE_SIZE;
-    uint64_t mask = page - 1;
-    GuestRegion *regions = calloc(plan.region_count + 1, sizeof(*regions));
-    uint64_t bottom = UINT64_MAX, top = 0;
-    for (size_t i = 0; i < plan.region_count; ++i) {
-        uint64_t s = plan.regions[i].start.value & ~mask;
-        uint64_t e = (plan.regions[i].start.value + plan.regions[i].size + mask) & ~mask;
-        if (s < bottom) bottom = s;
-        if (e > top) top = e;
-        regions[i] = (GuestRegion){{s}, e - s, plan.regions[i].permissions};
-    }
-
-    // On Windows ARM64: try direct low-address mapping first (zero load/store overhead!),
-    // otherwise reserve a 4 GiB relocated window and enable redirect_low_window = 1!
-    unsigned char *base = NULL;
-    if (plan.fixed) {
-        base = VirtualAlloc((void *)(uintptr_t)bottom, (size_t)(top - bottom), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-        if (base == (void *)(uintptr_t)bottom) {
-            win_engine.redirect_low_window = 0;
-            win_engine.fixed_bias = 0;
-        } else {
-            if (base) VirtualFree(base, 0, MEM_RELEASE);
-            size_t rsize = (size_t)(WIN_GUARD_BYTES + WIN_LOW_WINDOW + WIN_GUARD_BYTES);
-            unsigned char *rsv = VirtualAlloc(NULL, rsize, MEM_RESERVE, PAGE_NOACCESS);
-            if (!rsv) { fprintf(stderr, "cannot reserve 4 GiB window\n"); return 125; }
-            win_engine.reservation = (uintptr_t)rsv;
-            win_engine.reservation_size = rsize;
-            win_engine.fixed_bias = (uintptr_t)rsv + WIN_GUARD_BYTES;
-            win_engine.redirect_low_window = 1;
-            base = VirtualAlloc((void *)(win_engine.fixed_bias + bottom), (size_t)(top - bottom), MEM_COMMIT, PAGE_READWRITE);
-            win_engine.memory.fixed_start = bottom;
-            win_engine.memory.fixed_end = top;
-            win_engine.memory.fixed_backing = base;
-        }
-    } else {
-        base = VirtualAlloc(NULL, (size_t)(top - bottom), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-        for (size_t i = 0; i < plan.region_count; ++i) regions[i].start.value += (uintptr_t)base - bottom;
-        plan.entry.value += (uintptr_t)base - bottom;
-        plan.phdr.value += (uintptr_t)base - bottom;
-    }
-
-    for (size_t i = 0; i < plan.region_count; ++i) {
-        unsigned char *seg_dst = base + (regions[i].start.value - (plan.fixed ? bottom : (uintptr_t)base));
-        uint64_t delta = plan.regions[i].start.value - (plan.regions[i].start.value & ~mask);
-        if (plan.file_segments[i].size)
-            memcpy(seg_dst + delta, elf_bytes + plan.file_segments[i].offset, (size_t)plan.file_segments[i].size);
-        DWORD old_prot;
-        VirtualProtect(seg_dst, (size_t)regions[i].size, win_data_prot(regions[i].permissions), &old_prot);
-    }
-
-    win_engine.memory.page_size = page;
-    win_engine.memory.regions = regions;
-    win_engine.memory.region_count = plan.region_count;
-    win_engine.brk = top;
-
-    GuestAddress vdso_addr = {0};
-    unsigned char *vdso_page = VirtualAlloc(NULL, page, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-    if (vdso_page && guest_vdso_build(vdso_page, page, GUEST_AARCH64, 0xd4000001u) == 0) {
-        uint64_t freq = 0, cnt = 0;
-        __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
-        int64_t mono_v[2] = {0}, rt_v[2] = {0};
-        windows_sample_clock(1, 0, mono_v);
-        __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(cnt));
-        windows_sample_clock(0, 0, rt_v);
-        uint64_t mono_ns = (uint64_t)mono_v[0] * UINT64_C(1000000000) + (uint64_t)mono_v[1];
-        uint64_t rt_ns = (uint64_t)rt_v[0] * UINT64_C(1000000000) + (uint64_t)rt_v[1];
-        guest_vdso_set_clock(vdso_page, freq, cnt, mono_ns, rt_ns);
-        DWORD vdso_old;
-        VirtualProtect(vdso_page, page, PAGE_READONLY, &vdso_old);
-        vdso_addr.value = (uintptr_t)vdso_page;
-        regions[plan.region_count] = (GuestRegion){vdso_addr, page, GUEST_READ | GUEST_EXEC};
-        win_engine.memory.region_count = plan.region_count + 1;
-    }
-
-    unsigned char *stack = VirtualAlloc(NULL, page + WIN_GUEST_STACK_SIZE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-    DWORD old_prot;
-    VirtualProtect(stack, page, PAGE_NOACCESS, &old_prot);
-    stack += page;
-    win_engine.memory.stack = (GuestRegion){{(uintptr_t)stack}, WIN_GUEST_STACK_SIZE, GUEST_READ | GUEST_WRITE};
-
-    unsigned char random[16] = {0};
-    BCryptGenRandom(NULL, random, sizeof(random), BCRYPT_USE_SYSTEM_PREFERRED_RNG);
-    GuestAddress sp = {0};
-    if (guest_initial_stack(&plan, win_engine.memory.stack, stack, page, (GuestAddress){0}, vdso_addr,
-                            win_arm64_hwcap, random, argv[1], (size_t)(argc - 1), argv + 1, 0, NULL, &sp)) {
-        fprintf(stderr, "initial stack setup failed\n");
-        return 125;
-    }
-
-    AddVectoredExceptionHandler(1, win_veh_handler);
+    if (!AddVectoredExceptionHandler(1, win_veh_handler)) return reject("cannot register the write-watch handler");
+    exec_hooks_set(&win_exec_hooks);
     win_engine.process = (KernelProcess){
         .machine = GUEST_AARCH64, .pid = (int32_t)GetCurrentProcessId(), .abi = &guest_abi_aarch64,
-        .memory = &win_engine.memory, .vdso_sigreturn = guest_vdso_arm64_sigreturn(vdso_addr).value,
+        .memory = memory, .vdso_sigreturn = guest_vdso_arm64_sigreturn(win_engine.image.vdso).value,
     };
-    if (windows_signals_init(&win_engine.process, &win_arm64_hooks)) {
-        fprintf(stderr, "cannot set up signals\n");
-        return 125;
-    }
-
-    WinThread *main_t = alloc_thread_state();
-    if (!main_t) { fprintf(stderr, "cannot allocate the main thread\n"); return 125; }
-    windows_threads_start(&main_t->guest, &win_engine.process);
-    main_t->arch.saved_sp = sp.value;
-    AcquireSRWLockExclusive(&win_engine.lock);
-    uintptr_t shadow_entry = enter_guest_pc_locked(&main_t->arch, plan.entry.value);
+    if (windows_signals_init(&win_engine.process, &win_arm64_hooks)) return reject("cannot set up signals");
+    WinThread *main_thread = alloc_thread_state(); // after the program decided fixed_bias
+    if (!main_thread) return reject("cannot allocate the main thread");
+    windows_threads_start(&main_thread->guest, &win_engine.process);
+    set_entry_state(main_thread, entry, sp);
+    win_engine.started = 1;
+    uintptr_t shadow_entry = enter_guest_pc_locked(&main_thread->arch, main_thread->start_pc);
     ReleaseSRWLockExclusive(&win_engine.lock);
-    if (!shadow_entry) fatal_stop(plan.entry.value, plan.entry.value, 139, "cannot translate entry");
-    aarch64_shadow_enter_asm(&main_t->arch, shadow_entry);
+    if (!shadow_entry) fatal_stop(entry.value, entry.value, 139, "cannot translate entry");
+    aarch64_shadow_enter_asm(&main_thread->arch, shadow_entry);
+}
+
+int windows_run_worker(const WindowsWorkerOptions *options) {
+    if (!options->argc) return reject("worker requires a guest program");
+    linux_trace_set_mask(linux_trace_parse_env(options->trace));
+    win_engine.stats = options->stats;
+    InitializeSRWLock(&win_engine.lock);
+    // Held until the guest runs: opening the program can block, which drops it (win_arm64_hooks).
+    AcquireSRWLockExclusive(&win_engine.lock);
+    kernel_futex_init(&win_engine.futex);
+    win_engine.image.memory.page_size = FN_PAGE_SIZE;
+
+    guest_fd_table_init(&win_engine.files);
+    windows_events_init(&win_engine.files, &win_engine.lock, NULL);
+    const char *failure = windows_mounts_from_options(&win_engine.mounts, options);
+    if (!failure)
+        failure = windows_mounts_mount(&win_engine.mounts, &win_engine.kernel_files, &win_engine.files, GUEST_AARCH64,
+                                       &win_engine.image.memory, win_vfs_pid, win_vfs_ppid, &win_arm64_hooks);
+    if (failure) return reject(failure);
+    if (windows_files_install_standard(&win_engine.files, &win_arm64_hooks))
+        return reject("cannot duplicate worker standard streams");
+    int error = windows_image_open_program(&win_loader, options, &win_engine.kernel_files, &win_engine.mounts.vfs,
+                                           &win_engine.program);
+    if (error) {
+        char message[64];
+        snprintf(message, sizeof(message), "cannot run the guest program (Linux errno %d)", -error);
+        return reject(message);
+    }
+    return start_guest();
+}
+
+// This worker does not fork (GUEST_FORK is ENOSYS), so no snapshot is ever made for a child of it.
+int windows_run_fork(HANDLE section) {
+    CloseHandle(section);
+    return reject("the AArch64 worker cannot start fork children");
 }
