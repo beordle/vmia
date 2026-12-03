@@ -38,12 +38,21 @@
     mov rdx, rcx
 .endm
 
-// Restore all guest state from rbx (X86ThreadState*) and jump to shadow PC in rax.
-// Never touches guest Red Zone!
+// Restore all guest state from rbx (X86ThreadState*) and jump to shadow PC in rax, the entry of
+// the block at the state's saved_rip. Never touches guest Red Zone!
+//
+// A thread asked to stop at a safe point (X86_SAFE_POINT) stops here first: everything after the
+// check reads the state again from the start, so a request that arrives later can send the thread
+// back to the check (x86_shadow_steer) until the guest's RFLAGS are loaded; after that, guest
+// registers are live and the engine single-steps the thread into the block's entry.
 .p2align 4
 L_x86_restore_and_go:
     mov [rbx + X86_SCRATCH3], rax        // target shadow_pc
+.globl X86_SYM(x86_64_shadow_restore_check)
+X86_SYM(x86_64_shadow_restore_check):
     mov rsp, [rbx + X86_DISPATCH_SP]
+    cmp dword ptr [rbx + X86_SAFE_POINT], 0
+    jne L_x86_safe_point
     lea rcx, [rbx + X86_XSAVE_BUFFER + 63]
     and rcx, -64
     mov eax, [rbx + X86_XSAVE_MASK]
@@ -51,6 +60,8 @@ L_x86_restore_and_go:
     xrstor64 [rcx]
     push qword ptr [rbx + X86_SAVED_RFLAGS]
     popfq                                // restore guest RFLAGS while still on host dispatch_sp!
+.globl X86_SYM(x86_64_shadow_restore_guest_flags)
+X86_SYM(x86_64_shadow_restore_guest_flags):
     mov rax, [rbx + X86_SAVED_RAX]
     mov rcx, [rbx + X86_SAVED_RCX]
     mov rdx, [rbx + X86_SAVED_RDX]
@@ -76,6 +87,28 @@ L_x86_restore_and_go:
     mov rax, [rsp - 136]
     mov rbx, [rbx + X86_SAVED_RBX]
     jmp qword ptr [rsp - 144]
+.globl X86_SYM(x86_64_shadow_restore_end)
+X86_SYM(x86_64_shadow_restore_end):
+
+// A thread the engine stopped in translated code (x86_shadow_steer): rbx = X86ThreadState *,
+// rsp = its dispatch stack; general registers, RFLAGS and guest RIP are in the state, the vector
+// registers still live. Saves them, then takes the safe point.
+.p2align 4
+.globl X86_SYM(x86_64_shadow_interrupt_trampoline)
+X86_SYM(x86_64_shadow_interrupt_trampoline):
+    lea r8, [rbx + X86_XSAVE_BUFFER + 63]
+    and r8, -64
+    mov eax, [rbx + X86_XSAVE_MASK]
+    mov edx, [rbx + X86_XSAVE_MASK + 4]
+    xsaveopt64 [r8]
+// A safe point with every guest register in the state (rbx), on the dispatch stack.
+L_x86_safe_point:
+    mov X86_ARG1, rbx                    // X86ThreadState *state
+    sub rsp, X86_CALL_SPACE
+    cld
+    call X86_SYM(x86_64_shadow_safe_point)
+    add rsp, X86_CALL_SPACE
+    jmp L_x86_restore_and_go
 
 // x86_64_shadow_enter_asm(X86ThreadState *state, uintptr_t shadow_pc)
 .p2align 4

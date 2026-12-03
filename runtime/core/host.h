@@ -21,6 +21,11 @@ typedef struct HostThread {
     int (*wait_signal)(struct KernelProcess *process, uint32_t seen, int64_t *timeout_ns);
     // process->signal_events changed: wake the threads waiting for it. Async-signal-safe.
     void (*signal_posted)(struct KernelProcess *process);
+    // Brings `task`, a thread of this process, to a safe point soon: a host call it waits in fails
+    // with EINTR, and guest code it runs stops where the engine can deliver signals
+    // (kernel_signal_deliver). Returns at once. Async-signal-safe. Optional: without it, a thread
+    // takes its signals when its current system call ends.
+    void (*interrupt)(struct KernelTask *task);
 } HostThread;
 
 typedef enum {

@@ -48,6 +48,16 @@ typedef struct X86ThreadState {
     uint64_t xsave_mask;
     uint64_t saved_rip;
     unsigned char xsave_buffer[X86_XSAVE_BYTES + 63]; // see x86_xsave_area
+    // Non-zero when a safe point is wanted (x86_shadow_request_safe_point): the dispatcher stops
+    // there before it enters translated code again (shadow_entry.S, L_x86_restore_and_go).
+    uint32_t safe_point;
+    // The engine's own (engine/shadow/x86_64.c): whether the thread single-steps toward a safe
+    // point, and a fault of translated code it is to report, at host PC fault_pc (0: none).
+    uint32_t stepping;
+    uintptr_t fault_pc;
+    int32_t fault_signal, fault_code;
+    uint64_t fault_address;
+    int fault_after;
 } X86ThreadState;
 
 _Static_assert(offsetof(X86ThreadState, fs_base) == X86_FS_BASE, "X86_FS_BASE");
@@ -59,6 +69,7 @@ _Static_assert(offsetof(X86ThreadState, saved_r15) == X86_SAVED_R15, "X86_SAVED_
 _Static_assert(offsetof(X86ThreadState, saved_rflags) == X86_SAVED_RFLAGS, "X86_SAVED_RFLAGS");
 _Static_assert(offsetof(X86ThreadState, xsave_mask) == X86_XSAVE_MASK, "X86_XSAVE_MASK");
 _Static_assert(offsetof(X86ThreadState, xsave_buffer) == X86_XSAVE_BUFFER, "X86_XSAVE_BUFFER");
+_Static_assert(offsetof(X86ThreadState, safe_point) == X86_SAFE_POINT, "X86_SAFE_POINT");
 
 // Where in its buffer a thread's XSAVE area is: XSAVE needs 64-byte alignment, which the thread
 // state itself need not have.
@@ -91,10 +102,27 @@ typedef struct {
     // X86InsnAction for each X86InsnClass (arch/x86_64/insn_policy.h); NULL runs every instruction.
     const uint8_t *insn_actions;
     int immutable;              // Non-zero for read-only RX code (allows direct jump patching)
+    // Optional, X86_MAX_BLOCK_INSNS + 1 entries: where each guest instruction's translation
+    // starts, then where the last one ends (X86TranslateResult.boundary_count of them).
+    struct X86InsnBoundary *boundaries;
 } X86TranslateRequest;
 
-// The most a block's translation takes: its code (header and literals included) and its cells.
-enum { X86_MAX_BLOCK_BYTES = 16384, X86_MAX_BLOCK_EXITS = 4, X86_MAX_BLOCK_CELLS = X86_MAX_BLOCK_EXITS + 1 };
+// The most a block's translation takes: its code (header and literals included) and its cells;
+// and the most guest instructions it covers.
+enum {
+    X86_MAX_BLOCK_BYTES = 16384,
+    X86_MAX_BLOCK_EXITS = 4,
+    X86_MAX_BLOCK_CELLS = X86_MAX_BLOCK_EXITS + 1,
+    X86_MAX_BLOCK_INSNS = 64,
+};
+
+// A guest instruction's place in the block and in its translation, from the block's guest RIP and
+// from its header. The registers are the guest's at the first byte of each translation (none of
+// them has changed yet), so a fault there is the guest instruction's own.
+typedef struct X86InsnBoundary {
+    uint16_t guest_offset;
+    uint16_t shadow_offset;
+} X86InsnBoundary;
 
 // A branch out of the block to a known guest address.
 typedef struct {
@@ -116,6 +144,7 @@ typedef struct {
     // When the block ends in a call: the address the callee returns to; otherwise 0.
     uint64_t return_rip;
     size_t cell_count; // how many of the request's cells the block uses
+    size_t boundary_count; // filled in request->boundaries
 } X86TranslateResult;
 
 // Assembly entrypoints in shadow_entry.S
@@ -124,6 +153,16 @@ extern void x86_64_shadow_dispatch_indirect(void);
 extern void x86_64_shadow_direct_trampoline(void);
 extern void x86_64_shadow_syscall_trampoline(void);
 extern void x86_64_shadow_trap_trampoline(void);
+// Where a thread that the engine stopped in translated code continues (x86_shadow_steer): rbx is
+// its X86ThreadState, rsp its dispatch stack, and the state holds its general registers, RFLAGS and
+// guest RIP; the vector registers are still live. It calls x86_64_shadow_safe_point.
+extern void x86_64_shadow_interrupt_trampoline(void);
+// The part of the dispatcher's return into translated code that comes after its safe-point check
+// (shadow_entry.S): before restore_guest_flags it can start again at restore_check, with rbx the
+// thread's state; after it, guest registers are live and the next instruction past restore_end is
+// a block entry.
+extern const unsigned char x86_64_shadow_restore_check[], x86_64_shadow_restore_guest_flags[],
+    x86_64_shadow_restore_end[];
 
 // Host callbacks implemented by Windows (or other OS) worker
 uintptr_t x86_64_shadow_resolve_indirect(X86ThreadState *state, uint64_t guest_rip);
@@ -132,6 +171,9 @@ uintptr_t x86_64_shadow_handle_syscall(X86ThreadState *state, uint64_t next_rip)
 // A policed instruction at guest_rip that does not run as it is (insn_policy.h). `info` is
 // x86_trap_info. Returns the shadow PC to continue at, normally that of the next instruction.
 uintptr_t x86_64_shadow_handle_trap(X86ThreadState *state, uint64_t guest_rip, uint64_t info);
+// A safe point, or a fault the engine caught in translated code: called from the dispatcher with
+// every guest register in `state`. Returns the shadow PC to continue at.
+uintptr_t x86_64_shadow_safe_point(X86ThreadState *state);
 
 int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *out);
 

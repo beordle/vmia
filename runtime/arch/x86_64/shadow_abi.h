@@ -66,12 +66,15 @@
 #define X86_XSAVE_MASK 184
 #define X86_XSAVE_BUFFER 200
 #define X86_XSAVE_BYTES 3072
+// Non-zero when the thread is to stop at a safe point before it enters translated code again.
+#define X86_SAFE_POINT 3336
 
 #define X86_TABLE_EMPTY_KEY 1
 
 // Every translated block starts with a header: 8 bytes holding its key (the table's, or
-// X86_TABLE_EMPTY_KEY once the block is evicted), then padding; its code, the block's entry,
-// follows. Each indirect branch site has a cell of its own, 8 bytes away from any code, that
+// X86_TABLE_EMPTY_KEY once the block is evicted), then 8 holding the address of its entry, the
+// code that follows. The entry's address just before it tells a block entry apart from any other
+// address in a code bank (x86_shadow_steer). Each indirect branch site has a cell of its own, 8 bytes away from any code, that
 // points to the header of the block the site last went to; the site checks that header's key
 // before probing the table (shadow_emit.c, emit_indirect_jump).
 #define X86_BLOCK_HEADER_BYTES 16

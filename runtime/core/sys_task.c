@@ -50,3 +50,22 @@ KernelCloneArgs kernel_clone_fork(int vfork) {
 void kernel_task_clone(KernelTask *child, const KernelTask *parent) {
     *child = (KernelTask){.process = parent->process, .signal_mask = parent->signal_mask};
 }
+
+void kernel_task_link(KernelTask *task) {
+    task->next_task = task->process->tasks;
+    task->process->tasks = task;
+}
+
+void kernel_task_unlink(KernelTask *task) {
+    for (KernelTask **link = &task->process->tasks; *link; link = &(*link)->next_task) {
+        if (*link != task) continue;
+        *link = task->next_task;
+        task->next_task = NULL;
+        return;
+    }
+}
+
+void kernel_task_alone(KernelTask *task) {
+    task->next_task = NULL;
+    task->process->tasks = task;
+}

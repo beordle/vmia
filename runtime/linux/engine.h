@@ -13,6 +13,13 @@
 // (arch/x86_64/insn_policy.h). The worker picks one per process (worker.c, select_engine); the
 // kernel layer behind the LinuxSyscallHandler is the same for both.
 //
+// Safe points: another thread kicks a guest thread (LinuxEngine.kick) to have it out of guest code
+// soon, where the worker delivers its signals or ends it (LinuxEngineConfig.safe_point). The kick
+// is a host signal, LINUX_KICK_SIGNAL, whose handler on the kicked thread hands the interrupted
+// registers to the engine (LinuxEngine.interrupted); a host call the thread makes through
+// linux_thread_host_call fails with EINTR instead of sleeping. Faults of guest code reach the
+// worker at a safe point too.
+//
 // There is no engine that runs guest code directly on the host CPU: one would see every
 // instruction unfiltered, so it could enforce no instruction policy and stop at no safe point.
 
@@ -20,6 +27,7 @@
 #include <stdint.h>
 
 #include "../arch/x86_64/insn_policy.h"
+#include "../abi/x86_64/context.h"
 #include "../arch/x86_64/shadow_abi.h"
 #include "../core/guest.h"
 #include "memory.h"
@@ -33,6 +41,11 @@ typedef struct LinuxGuestThread {
             uint64_t guest_fs; // the guest's TLS pointer, as arch_prctl(ARCH_SET_FS) last set it
             uint32_t *clear_child_tid;
             uint32_t tid;
+            // Kicked and not at its safe point yet: host calls fail with EINTR
+            // (linux_thread_host_call). Set by linux_thread_kick, cleared at the safe point.
+            _Atomic uint32_t interrupted;
+            // A kick signal is on its way, so another need not be sent.
+            _Atomic uint32_t kick_sent;
         };
         unsigned char below_engine_state[X86_THREAD_BLOCK_STATE];
     };
@@ -48,12 +61,31 @@ typedef struct LinuxGuestThread {
 // does not return.
 typedef void (*LinuxSyscallHandler)(LinuxGuestThread *thread, GuestSyscall *call);
 
+// A synchronous signal of a guest instruction (a fault or a trap), in Linux's numbers.
+typedef struct {
+    int signal;
+    int32_t code;     // si_code
+    uint64_t address; // si_addr
+    // Whether `regs` are the guest's at the instruction. When not, the guest cannot handle it,
+    // and the process ends with it.
+    int precise;
+} LinuxGuestFault;
+
+// A safe point of the guest thread on this host thread, with its registers in `regs`: after a
+// kick (fault NULL), or a fault of its code. The worker delivers signals there, changing `regs`,
+// or ends the thread and does not return. Runs on the thread's dispatch stack.
+typedef void (*LinuxSafePoint)(LinuxGuestThread *thread, GuestContext *regs, const LinuxGuestFault *fault);
+
 typedef struct {
     LinuxSyscallHandler handler;
     // The guest's memory, which the engine reads under its read lock when it translates code.
     // Guest memory lies in [space->low, space->high); host memory lies above it.
     LinuxAddressSpace *space;
     X86InsnPolicy insn_policy;
+    LinuxSafePoint safe_point;
+    // The worker's handler for the host signals the engine keeps for faults (SIGSEGV, SIGBUS,
+    // SIGILL, SIGFPE, SIGTRAP) when a process sent one rather than a fault raised it.
+    void (*sent_signal)(int signal, siginfo_t *info, void *context);
 } LinuxEngineConfig;
 
 // A program loaded into guest memory, ready to start (worker.c, and execve).
@@ -86,6 +118,12 @@ typedef struct {
     void (*resume)(LinuxGuestThread *thread);
     // Releases what attach and clone allocated, once the thread runs no more guest code.
     void (*detach)(LinuxGuestThread *thread);
+    // Brings `thread`, attached on another host thread or this one, to its safe point soon.
+    // Async-signal-safe.
+    void (*kick)(LinuxGuestThread *thread);
+    // In the handler of LINUX_KICK_SIGNAL on the kicked thread, with the handler's ucontext_t:
+    // sends the thread on toward its safe point from where the signal interrupted it.
+    void (*interrupted)(LinuxGuestThread *thread, void *context);
 } LinuxEngine;
 
 extern const LinuxEngine linux_shadow_engine;
@@ -99,5 +137,22 @@ void linux_thread_release(LinuxGuestThread *thread);
 // The guest thread running on this host thread; NULL on host threads. For C code, which always
 // runs with the host's FS base.
 LinuxGuestThread *linux_thread_current(void);
+
+// The host signal that kicks a thread. It is also the guest's signal 64, which the worker still
+// catches and posts (linux_thread_is_kick tells the two apart), so the guest keeps every signal.
+enum { LINUX_KICK_SIGNAL = 64 };
+// The host's part of a kick: marks `thread` interrupted and sends it LINUX_KICK_SIGNAL unless one
+// is on its way. Async-signal-safe.
+void linux_thread_kick(LinuxGuestThread *thread);
+// Whether a LINUX_KICK_SIGNAL that arrived on the host thread of `thread` (NULL once the guest
+// thread is gone) is a kick, not the guest's signal; a kick is acknowledged.
+int linux_thread_is_kick(LinuxGuestThread *thread, const siginfo_t *info);
+// System call `number` with `args`, made by `thread` (on this host thread) in place of guest code
+// that waits: returns its result or -errno, and -EINTR without making it when the thread was
+// kicked before it started to sleep (linux_thread_steer_host_call).
+long linux_thread_host_call(LinuxGuestThread *thread, long number, const uint64_t args[6]);
+// In the kick's handler, with its ucontext_t: a thread about to make a host call through
+// linux_thread_host_call does not make it.
+void linux_thread_steer_host_call(void *context);
 
 #endif

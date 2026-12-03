@@ -56,7 +56,10 @@ void kernel_signal_route_all(KernelProcess *process);
 // Signal info->ssi_signo (0 does nothing) arrives for thread `task` (to HOST_SIGNAL_THREAD) or
 // its process, `task` then being the thread the host gave it to, or NULL. What the guest's
 // disposition and the thread's mask say happens at once: it is dropped, or the host carries out
-// its default action; otherwise it is pending, and the threads waiting for signals wake. 0, or
+// its default action; otherwise it is pending, the threads waiting for signals wake, and the
+// thread that is to take it is interrupted (HostThread.interrupt). A process-directed signal that
+// `task` blocks is passed on: `task` is interrupted, and when it delivers its own signals it
+// interrupts a thread that does not block it, as Linux's complete_signal picks one. 0, or
 // -EAGAIN when a queued signal finds no room. Async-signal-safe: the host's signal handlers call it.
 int kernel_signal_post(KernelProcess *process, KernelTask *task, HostSignalTarget to, const LinuxSignalfdSiginfo *info);
 // The signals pending for the thread (its own and the process's) that it does not block.
@@ -71,6 +74,16 @@ void kernel_syscall_exit(KernelTask *task, uint64_t number, int64_t result);
 // The same delivery where guest code was interrupted between two instructions, with no system
 // call ending (an engine that stops guest code for a host signal): the registers in task->regs.
 void kernel_signal_deliver(KernelTask *task);
+// A synchronous signal that the guest instruction at task->regs raised (a fault or a trap:
+// SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP, with Linux's si_code and fault address), as Linux's
+// force_sig_fault: one the thread blocks or ignores gets its default action back and is unblocked,
+// for it cannot be put off. Its handler is entered first, then the other deliverable signals are
+// delivered as kernel_signal_deliver does; with the default action, the process ends.
+void kernel_signal_fault(KernelTask *task, int signal, int32_t code, uint64_t address);
+// execve: every other thread of the process (KernelProcess.tasks) is to end, as Linux's de_thread
+// makes them. Each is marked exiting, has SIGKILL pending, so that the kernel's waits it sleeps in
+// end, and is interrupted. The host ends each one when it reaches the kernel, and waits for them.
+void kernel_signal_end_others(KernelTask *task);
 
 // rt_sigreturn: the registers as the signal frame at the stack pointer saved them, with the mask
 // and alternate stack it saved. Returns what the interrupted code's result register held.

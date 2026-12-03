@@ -29,9 +29,9 @@
 | 发给其他进程的实时信号被静默丢弃 | `darwin_guest.c:2745`、`fixed_native.c:1118` | 单独修 |
 | macOS 的 `GUEST_KILL` 忽略 tid 参数 | `darwin_guest.c:2735-2738` | 阶段 4b 消除 |
 | ~~x86-64 没有路由 `rt_sigtimedwait`、`rt_sigqueueinfo`；`rt_sigreturn`、`sigaltstack`、`rt_sigpending`、`rt_sigsuspend`、`pause` 只在提供 `KernelProcess.abi` 和 `host` 的 worker（目前是 Linux）上可用，其余返回 `ENOSYS`~~ | `core/linux.c` 的 x86-64 分发表；`core/sys_signal.c` 的 `delivers` | 已消除：两个架构都路由到 core（`kernel_sigtimedwait`、`kernel_rt_sigqueueinfo`） |
-| 只在 syscall 出口投递：在纯计算循环里的线程收不到信号，直到它下一次进入 syscall | `core/sys_signal.h` 的 `kernel_syscall_exit`；Linux worker 没有让运行中线程回到安全点的手段 | 引擎的 `kick`（阶段 5）：宿主信号处理函数把线程引到安全点，与快照共用 |
-| 阻塞调用开始前的竞态：`blocking_syscall` 检查完可投递信号、到宿主调用真正睡下之间到达的、由别的线程收下的进程级信号，不会打断这次调用 | `linux/worker.c` 的 `blocking_syscall` | 同上：`kick` 让收下信号的宿主线程把信号转给正在阻塞的线程 |
-| guest 的 `SIGSEGV`、`SIGBUS`、`SIGILL`、`SIGFPE`、`SIGTRAP` 处理函数不会运行，无论信号是故障还是别人发来的：这五个信号的宿主处置归引擎 | `linux/shadow.c` 的 `on_fault`，`linux/worker.c` 的 `engine_signal` | 阶段 4b 的 `kernel_fault`：引擎把故障和外来的这五个信号都交给 core |
+| ~~只在 syscall 出口投递：在纯计算循环里的线程收不到信号，直到它下一次进入 syscall~~ | `core/sys_signal.h` 的 `kernel_syscall_exit`；Linux worker 没有让运行中线程回到安全点的手段 | 已消除（Linux worker，影子和 AOT 引擎）：core 投递信号后调用 `HostThread.interrupt`，Linux 的实现是引擎的 `kick`：置 `X86ThreadState.safe_point`，再发宿主信号 64（与 guest 的 64 号信号共用，按 `si_value` 区分）。处理函数把被打断的寄存器交给 `x86_shadow_steer`：在块入口（块头里存着入口自身的地址）立即停下，在块中间用 TF 单步到下一个块入口，在调度器回到翻译代码的路上退回检查点（`shadow_entry.S` 的 `x86_64_shadow_restore_check`）。停下后引擎调用宿主的 `safe_point`，worker 在那里调用 `kernel_signal_deliver`。guest 自己设置的 TF 不生效（单步陷阱一律归引擎） |
+| ~~阻塞调用开始前的竞态：`blocking_syscall` 检查完可投递信号、到宿主调用真正睡下之间到达的、由别的线程收下的进程级信号，不会打断这次调用~~ | `linux/worker.c` 的 `blocking_syscall` | 已消除：收下信号的线程若屏蔽它，core 置 `KernelProcess.forward_signals` 并 kick 它；它在投递自己的信号时（`deliver` 末尾的 `forward`）kick 一个不屏蔽该信号的线程（线程表 `KernelProcess.tasks`）。`blocking_syscall` 经 `linux_thread_host_call` 进宿主：被 kick 的线程在 `syscall` 指令之前就返回 `EINTR`（处理函数把落在检查和 `syscall` 之间的 PC 改到取消出口）。仍有的窗口：`host/posix/host_file.c` 经 C 库直接做的读写和 `poll` 不走这个入口，kick 若早于它们睡下就落空，信号要等调用自己返回 |
+| ~~guest 的 `SIGSEGV`、`SIGBUS`、`SIGILL`、`SIGFPE`、`SIGTRAP` 处理函数不会运行，无论信号是故障还是别人发来的：这五个信号的宿主处置归引擎~~ | `linux/shadow.c` 的 `on_fault`，`linux/worker.c` 的 `engine_signal` | 已消除（Linux worker）：别的进程发来的（`si_code <= 0`）交给 worker 的 `catch_signal`；翻译代码里的故障和陷阱由 `x86_shadow_catch_fault` 停在安全点，引擎按原请求重新翻译该块找出 guest 指令（`X86InsnBoundary`），worker 调用 `kernel_signal_fault`（Linux 的 `force_sig_fault`）。禁止的指令（SIGILL）和跳到不可执行内存（SIGSEGV）也走这里。限制：故障必须落在某条 guest 指令译文的第一条宿主指令上，guest 寄存器才确定；落在引擎多指令改写序列中间的故障（例如 fs 前缀改写的第二条指令）仍以该信号结束进程 |
 | 影子引擎的 `sigsuspend` 和 `sigtimedwait` 每 5 毫秒轮询一次 | `fixed_native.c:1247`、`1174` | 阶段 4b 消除 |
 
 ## 内存
@@ -130,7 +130,7 @@
 | --- | --- | --- |
 | Windows x64 影子构建接入翻译缓存和指令策略 | `windows/worker.c` 的 `X86ShadowHost` 没有设 `cache_load`/`cache_store`、`policy`、`insn`；也没有调用 `x86_shadow_translate_image` | 单独立项：Win32 版内容缓存（`%LOCALAPPDATA%\elfrun`，`MoveFileEx` 原子替换），worker 增加 `aot` 模式 |
 | Windows 模式 (i)（构建期 profile 改写）改由 AOT 模式取代 | 仍是独立实现，见 05-engine.md | 阶段 5 |
-| 快照 | 安全点已具备（系统调用、陷入、查找未命中时 guest 寄存器都在 `X86ThreadState`）；core 尚不能序列化内存映射和 fd 表，也没有"请求所有线程停在安全点"的机制 | 单独立项 |
+| 快照 | 安全点已具备（系统调用、陷入、查找未命中时 guest 寄存器都在 `X86ThreadState`），任一线程可用 `x86_shadow_request_safe_point` 加宿主的打断让另一线程停到安全点（Linux worker 的 `kick`，`execve` 用它结束其他线程）；core 尚不能序列化内存映射和 fd 表 | 单独立项 |
 | 间接分支的剩余开销 | 内联查表、8 字节压返回地址、每个跳转点的格子之后（05-engine.md，翻译器第 5 版），qsort 是宿主的 1.5 倍，函数指针调用约 2 倍，直接调用加返回约 2 倍。剩下的是每次 `ret` 和间接跳转十几条指令，以及经内存的 `jmp [rsp - 160]` | (1) 返回地址栈：针对多态的 `ret`（被很多地方调用的函数），`call` 时记下（guest 返回地址，影子返回点），`ret` 先比对栈顶；(2) 改写代码的内联缓存（命中时直接 `jmp rel32`）：要处理跨核改写代码的同步和 AOT 补丁表，收益只在单一目标的跳转点，先用真实负载（rootfs 里的 busybox、python）的 perf 数据确认值得再做 |
 | 动态加载的库也做 AOT | `x86_shadow_translate_image` 以镜像为单位，但目前只对启动时的主程序调用；`ld.so` 之后 `mmap` 的库在首次跳入时按影子方式翻译 | 随根文件系统和动态链接（06-hosts.md 6.3）：可执行的文件映射建立时调用 |
 | vDSO 的 AOT | vDSO 在首次调用时翻译 | 低优先级 |
@@ -142,7 +142,7 @@
 | 绝对符号链接经挂载表解析 | `dir_fs` 把绝对目标解析在它自己之内，不经 guest 的挂载表；rootfs 里指向 `/proc/...` 的链接因此找不到 | core 的路径解析遇到符号链接时由 `KernelFsOps` 报告目标，core 从挂载表的根重新解析 |
 | `/proc/self/fd/N` 的描述 | 宿主文件的路径经 worker 的回调（`describe_host_file`）取得 | `KernelFileOps` 加 `describe` 槽位，打开它的文件系统负责 |
 | 打开时阻塞期间的当前目录 | `dir_fs` 的 `open` 阻塞时会释放进程锁，此时另一个线程 `chdir` 可能释放起点目录的描述符 | 起点节点带引用计数，或打开前复制描述符 |
-| 多线程进程的 `execve` | Linux worker 返回 `ENOSYS`（`vfork` 的子进程除外） | 先让其他线程停在安全点并退出，再替换镜像；与快照的"所有线程停在安全点"共用机制 |
+| ~~多线程进程的 `execve`~~ | ~~Linux worker 返回 `ENOSYS`（`vfork` 的子进程除外）~~ | 已消除：新程序准备好之后，`kernel_signal_end_others` 把其他线程标为 `exiting`、给它们挂上 SIGKILL（core 的等待因此结束）并 kick；它们一到内核（系统调用入口或出口、安全点）就结束而不回到 guest，worker 等它们走完（每 10 毫秒再 kick 一次剩下的）才替换镜像。两个线程同时 `execve` 时后者被前者结束。限制：从非主线程 `execve` 后，`gettid` 仍是该宿主线程的 tid，不等于 pid |
 | `vfork` 子进程的 pid | 子进程在父进程里运行到 `execve` 或退出，期间 `getpid` 仍是父进程的；`CLONE_PARENT_SETTID` 对 `vfork` 不写 | `KernelTask` 有自己的 pid 后由 core 回答 |
 | ~~Linux worker 未路由的调用~~ | ~~x86-64 的 `select`（23）、`truncate`（76）；epoll、eventfd 没有宿主实现~~ | 已消除：`select` 与 `pselect6` 共用 `core/linux.c` 的 `select_fds`，经宿主的 `poll`；`truncate`（两个架构）是 `GUEST_TRUNCATE`，`core/sys_file.c` 经挂载表打开再 `ftruncate`；epoll、eventfd、`poll` 经 `host/posix/host_events.c` 接 `core/epoll.c`，等待睡在宿主的 `poll` 上（宿主 fd 加本线程的唤醒管道，内核对象和信号写管道，`KernelHostPollOps.wait_native`）。未覆盖：fork 后父子进程不共享 eventfd、epoll 对象；timerfd 仍未接到 Linux worker |
 | ~~文件锁~~ | ~~`flock`、`fcntl` 的 `F_SETLK*` 返回成功但不加锁，`F_GETLK` 总是 `F_UNLCK`~~ | 已消除：宿主文件经 `KernelFileOps.flock`、`.lock` 用宿主的 `flock`、`fcntl` 记录锁和 OFD 锁（跨 fork 有效，等待可被信号打断）；其他文件由 `core/file_lock.c` 在进程内按打开文件描述记账（`flock` 和 OFD 锁的冲突、`F_GETLK` 报告冲突、`F_SETLKW` 可中断地等待）。未覆盖：非宿主文件上进程自己的 POSIX 锁不记账（只与其他描述的 OFD 锁比较）；没有 `F_OFD_*` 的宿主（macOS）上 OFD 锁只在进程内有效；不做死锁检测（`EDEADLK`） |

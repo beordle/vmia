@@ -41,6 +41,13 @@ typedef struct KernelProcess {
     _Atomic uint32_t signalfds_lock;
     // The parents of the vfork child that runs in this process now, innermost first (core/vfork.h).
     struct KernelVfork *vfork;
+    // Its threads, linked through KernelTask.next_task, as far as the host lists them
+    // (kernel_task_link): the threads a process-directed signal is passed on to and the ones
+    // execve ends. Under the process lock.
+    struct KernelTask *tasks;
+    // Set when a process-directed signal arrived at a thread that blocks it: the next thread that
+    // delivers signals passes it on to one that does not (kernel_signal_post).
+    _Atomic uint32_t forward_signals;
 } KernelProcess;
 
 typedef struct KernelTask {
@@ -59,6 +66,11 @@ typedef struct KernelTask {
     // kernel_task_interrupt wakes; a spin lock keeps it alive meanwhile.
     struct KernelThreadBlocker *sleeping;
     _Atomic uint32_t sleeping_lock;
+    // The next thread of the process (KernelProcess.tasks).
+    struct KernelTask *next_task;
+    // Another thread's execve ends this one (kernel_signal_end_others): the host ends it, without
+    // returning to the guest, as soon as it reaches the kernel. Under the process lock.
+    int exiting;
 } KernelTask;
 
 // The task whose system call this host thread runs (Linux's `current`): set as each call enters

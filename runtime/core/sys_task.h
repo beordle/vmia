@@ -52,4 +52,11 @@ KernelCloneArgs kernel_clone_fork(int vfork);
 // to a new thread (the signal mask).
 void kernel_task_clone(KernelTask *child, const KernelTask *parent);
 
+// The process's thread list (KernelProcess.tasks), which a host that interrupts threads
+// (HostThread.interrupt) keeps under the process lock: a thread joins once it can be interrupted
+// and leaves before it ends. kernel_task_alone makes `task` the only one, as in a fork child.
+void kernel_task_link(KernelTask *task);
+void kernel_task_unlink(KernelTask *task);
+void kernel_task_alone(KernelTask *task);
+
 #endif
