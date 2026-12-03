@@ -138,9 +138,11 @@ static struct {
     // The content cache's directory (windows/content_cache.h), which fork children inherit, or
     // INVALID_HANDLE_VALUE.
     HANDLE cache;
-    // The code images of the program and its interpreter (core/guest.h), which the AOT engine
-    // translated as they started (translate_program) and a fork child loads from the cache.
-    GuestCodeImage images[2];
+    // The code images of the program, its interpreter and the vDSO (core/guest.h), which the AOT
+    // engine translated as they started (translate_program) and a fork child loads from the cache.
+    // Libraries the guest maps later reach the engine as core/mm.c and windows/image.c map them
+    // (ExecHooks.image_mapped).
+    GuestCodeImage images[3];
     size_t image_count;
 #else
     CONTEXT initial;
@@ -719,8 +721,8 @@ static const char *configure_engine(const WindowsWorkerOptions *options) {
 }
 
 #ifdef ELF_RUNTIME_X86_SHADOW
-// The AOT engine's translation of the program that runs now and its interpreter, as they start
-// (x86_shadow_translate_image), from the cache when it has them. Called with no lock held: the
+// The AOT engine's translation of the program that runs now, its interpreter and the vDSO, as they
+// start (x86_shadow_translate_image), from the cache when it has them. Called with no lock held: the
 // engine takes the address space's. The images stay in worker.images for fork children.
 static void translate_program(void) {
     for (size_t index = 0; index < worker.image_count; ++index) guest_code_image_release(&worker.images[index]);
@@ -733,6 +735,8 @@ static void translate_program(void) {
                                            worker.images);
     if (count < 0) return; // left to be translated on demand
     worker.image_count = (size_t)count;
+    if (worker.image.vdso.value)
+        guest_vdso_code_image(worker.image.vdso, worker.image.memory.page_size, &worker.images[worker.image_count++]);
     for (size_t index = 0; index < worker.image_count; ++index) x86_shadow_translate_image(&worker.images[index]);
 }
 #endif
@@ -843,7 +847,8 @@ static void adopt_images(const WindowsSnapshotView *view) {
     size_t size;
     const uint64_t *words = windows_snapshot_find(view, PART_IMAGES, &size);
     size_t count = words ? size / sizeof(uint64_t) : 0;
-    for (size_t at = 0; worker.image_count < 2 && count - at >= 3 && words[at + 2] <= count - at - 3;) {
+    size_t limit = sizeof(worker.images) / sizeof(worker.images[0]);
+    for (size_t at = 0; worker.image_count < limit && count - at >= 3 && words[at + 2] <= count - at - 3;) {
         size_t entries = (size_t)words[at + 2];
         uint64_t *copy = malloc((entries ? entries : 1) * sizeof(uint64_t));
         if (!copy) break;

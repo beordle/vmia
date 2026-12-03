@@ -584,11 +584,11 @@ static const char USAGE[] =
     "socks5://[USER[:PASSWORD]@]HOST:PORT; the worker reaches a SOCKS5 server only with --network.\n"
     "--cpu shows the guest a CPU baseline (host, x86-64-v1 to x86-64-v4) and holds it to its\n"
     "instruction set; the default is the host's CPU.\n"
-    "--engine chooses how the x86-64 engine translates: aot (the default) translates the program and its\n"
-    "interpreter when they load, and keeps the translation in %LOCALAPPDATA%\\vmia\\cache (or in\n"
-    "%ELFRUN_CACHE_DIR%; set and empty, no cache) for the next run; shadow translates each block when the\n"
-    "guest reaches it. --insn-policy says what the guest's CPUID, RDTSC, RDTSCP, RDRAND, RDSEED and XGETBV\n"
-    "do, for example cpuid=emulate,rdtsc=emulate,rdrand=forbid.\n"
+    "--engine chooses how the x86-64 engine translates: aot (the default) translates the program, its\n"
+    "interpreter and each library as they load, and keeps the translation in %LOCALAPPDATA%\\vmia\\cache\n"
+    "(or in %ELFRUN_CACHE_DIR%; set and empty, no cache) for the next run; shadow translates each block\n"
+    "when the guest reaches it. --insn-policy says what the guest's CPUID, RDTSC, RDTSCP, RDRAND, RDSEED\n"
+    "and XGETBV do, for example cpuid=emulate,rdtsc=emulate,rdrand=forbid.\n"
     "--rootfs-writable lets the guest change the rootfs: the changes stay in memory, over the pack,\n"
     "and are gone when the guest exits.\n";
 

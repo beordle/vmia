@@ -29,8 +29,9 @@ static const char *plan_segments(const unsigned char *bytes, size_t size,
     for (size_t index = 0; index < header->phnum; ++index) {
         ElfProgramHeader segment;
         memcpy(&segment, bytes + header->phoff + index * sizeof(segment), sizeof(segment));
-        if (segment.type == PT_INTERP) {
-            if (library) return "unexpected interpreter in shared library";
+        // A library's PT_INTERP says nothing about loading it, as on Linux: glibc's libc.so.6 has
+        // one, to run as a program.
+        if (segment.type == PT_INTERP && !library) {
             if (image->interpreter || segment.filesz < 2 || segment.filesz > 4096 ||
                 segment.offset > size || segment.filesz > size - segment.offset)
                 return "invalid PT_INTERP extent";

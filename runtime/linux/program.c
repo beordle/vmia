@@ -74,10 +74,7 @@ static int64_t install_vdso(LinuxAddressSpace *space, GuestCodeImage *image) {
     if (guest_vdso_build(vdso, page, GUEST_X86_64, GUEST_VDSO_X86_SYSCALL)) return -LINUX_ENOMEM;
     int error = linux_memory_protect(space, (uint64_t)address, page, PROT_READ | PROT_EXEC);
     if (error) return error;
-    size_t count = 0;
-    uint64_t *entries = elf_function_addresses(vdso, page, (uint64_t)address, &count);
-    *image = (GuestCodeImage){.start = (uint64_t)address, .end = (uint64_t)address + page, .entries = entries,
-                              .entry_count = count};
+    guest_vdso_code_image((GuestAddress){(uint64_t)address}, page, image);
     return address;
 }
 
