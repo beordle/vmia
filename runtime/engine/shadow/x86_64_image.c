@@ -21,7 +21,7 @@
 //
 // An entry is its header, its block and link records, and then its code from the bank's start, at
 // an offset that is a multiple of X86_CODE_COMMIT_STEP and up to the end of the entry: a host that
-// can (host.cache_map) maps the code instead of copying it, so that processes running the same
+// can (ContentCache.map) maps the code instead of copying it, so that processes running the same
 // image share the pages nothing writes. Each process writes its own bank header (the stubs reach
 // its own engine), so the first page is always its own; links made at run time copy the pages
 // they patch.
@@ -287,8 +287,8 @@ static size_t install(const GuestCodeImage *image, const unsigned char *data, si
     if (!bank && header->relocatable) bank = host->allocate_code(0, X86_BANK_BYTES);
     if (!bank) return 0;
     // Mapped before the bank is adopted, which then writes the bank's header over the entry's.
-    int mapped = host->cache_map != NULL;
-    if (mapped && host->cache_map(handle, header->code_offset, bank, (size_t)header->code_bytes)) return 0;
+    int mapped = host->cache->map != NULL;
+    if (mapped && host->cache->map(handle, header->code_offset, bank, (size_t)header->code_bytes)) return 0;
     X86BankUse use = {bank, (size_t)header->code_bytes, (size_t)header->cell_bytes, image->start,
                       !header->relocatable};
     if (x86_shadow_adopt_bank(&use) < 0) return 0; // the bank stays unused
@@ -315,31 +315,34 @@ static size_t install(const GuestCodeImage *image, const unsigned char *data, si
     return (size_t)header->block_count;
 }
 
-size_t x86_shadow_translate_image(const GuestCodeImage *image) {
+// The image's translation: from the host's cache when it holds it, else, when `translate`, made
+// now and stored there.
+static size_t image_translation(const GuestCodeImage *image, int translate) {
     const X86ShadowHost *host = x86_shadow_host();
+    if (host->mode != X86_SHADOW_AHEAD_OF_TIME) return 0;
+    const ContentCache *cache = host->cache;
     X86ShadowStats *stats = x86_shadow_stats_mut();
-    int cacheable = host->cache_load && host->cache_release && host->cache_store;
     unsigned char key[SHA256_DIGEST_BYTES];
     x86_shadow_lock();
-    if (cacheable) image_key(image, key);
+    if (cache) image_key(image, key);
 
     size_t blocks = 0;
     const void *cached = NULL;
     size_t cached_size = 0;
     void *handle = NULL;
-    if (cacheable && !host->cache_load(key, &cached, &cached_size, &handle)) {
+    if (cache && !cache->load(X86_SHADOW_CACHE_KIND, key, &cached, &cached_size, &handle)) {
         blocks = install(image, cached, cached_size, handle, key);
-        host->cache_release(handle);
+        cache->release(handle);
         if (blocks) ++stats->image_cache_hits;
     }
     int loaded = blocks != 0;
-    long bank_index = loaded ? -1 : x86_shadow_open_bank(image->start);
+    long bank_index = loaded || !translate ? -1 : x86_shadow_open_bank(image->start);
     if (bank_index >= 0) {
         blocks = translate_reachable(image, (size_t)bank_index);
         size_t size = 0;
-        void *data = cacheable ? serialize(key, (size_t)bank_index, &size) : NULL;
+        void *data = cache ? serialize(key, (size_t)bank_index, &size) : NULL;
         if (data) {
-            host->cache_store(key, data, size);
+            cache->store(X86_SHADOW_CACHE_KIND, key, data, size);
             ++stats->image_cache_stores;
             free(data);
         }
@@ -348,6 +351,11 @@ size_t x86_shadow_translate_image(const GuestCodeImage *image) {
     x86_shadow_unlock();
     if (host->trace)
         fprintf(stderr, "elfrun-x86-shadow: image %#llx-%#llx: %zu blocks %s\n", (unsigned long long)image->start,
-                (unsigned long long)image->end, blocks, loaded ? "loaded from the cache" : "translated ahead of time");
+                (unsigned long long)image->end, blocks,
+                loaded ? "loaded from the cache" : translate ? "translated ahead of time" : "left to run time");
     return blocks;
 }
+
+size_t x86_shadow_translate_image(const GuestCodeImage *image) { return image_translation(image, 1); }
+
+size_t x86_shadow_load_image(const GuestCodeImage *image) { return image_translation(image, 0); }

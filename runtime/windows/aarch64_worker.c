@@ -744,6 +744,8 @@ int windows_run_worker(const WindowsWorkerOptions *options) {
     if (options->cpu && guest_cpu_baseline_parse(GUEST_AARCH64, options->cpu) !=
                             (int)guest_cpu_default_baseline(GUEST_AARCH64))
         return reject("this worker shows only its default CPU baseline, armv8-crypto");
+    if (options->engine || options->insn_policy)
+        return reject("--engine and --insn-policy choose the x86-64 engine's mode and policy");
     InitializeSRWLock(&win_engine.lock);
     // Held until the guest runs: opening the program can block, which drops it (win_arm64_hooks).
     AcquireSRWLockExclusive(&win_engine.lock);

@@ -60,6 +60,13 @@ typedef struct {
 // entry points of its code for engines that translate ahead of time. Returns a malloc'ed array
 // with *count entries, or NULL when there are none (stripped images have only .dynsym, or none).
 uint64_t *elf_function_addresses(const unsigned char *bytes, size_t size, uint64_t bias, size_t *count);
+// The code image of ELF file `bytes`, planned as `plan` and loaded with `bias`: its pages, from the
+// first region's to the end of the last (`page_size` aligned), with its functions
+// (elf_function_addresses) and its entry (plan->entry, which loaders leave biased) as entries.
+// 0, or -1 without memory. guest_code_image_release frees the entries.
+int guest_code_image(const unsigned char *bytes, size_t size, const ElfImage *plan, uint64_t bias, size_t page_size,
+                     GuestCodeImage *out);
+void guest_code_image_release(GuestCodeImage *image);
 // What the auxiliary vector says about the guest's CPU: AT_HWCAP, AT_HWCAP2 and AT_PLATFORM.
 // abi/cpu_model.h derives it from the guest's CPU model (guest_cpu_auxv).
 typedef struct {
