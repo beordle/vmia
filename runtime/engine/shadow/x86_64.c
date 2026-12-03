@@ -468,6 +468,7 @@ void x86_shadow_thread_init(X86ThreadState *state, void *dispatch_sp, uint64_t r
     memcpy(x86_xsave_area(state) + 24, &mxcsr, sizeof(mxcsr));
     state->saved_rip = rip;
     state->saved_rsp = rsp;
+    state->pkru = X86_INIT_PKRU;
 }
 
 int x86_shadow_thread_restore(X86ThreadState *state, void *dispatch_sp, const unsigned char *record, size_t size,
@@ -688,6 +689,14 @@ static void raise_guest_signal(X86ThreadState *state, X86ShadowSignal signal) {
     engine.host.safe_point(state, &signal);
 }
 
+void x86_shadow_raise(X86ThreadState *state, X86ShadowSignal signal) {
+    if (!engine.host.safe_point)
+        guest_fault(state->saved_rip, signal.signal == LINUX_SIGILL ? X86_SHADOW_FAULT_ILLEGAL : X86_SHADOW_FAULT_SEGV);
+    raise_guest_signal(state, signal);
+}
+
+uint64_t x86_shadow_xsave_mask(void) { return engine.xsave_mask; }
+
 static int add_patch(uintptr_t patch_site, int32_t orig_rel32, uint64_t target_rip, size_t target_bytes) {
     DirectPatch *p = new_record(sizeof(*p));
     if (!p) return -1;
@@ -766,6 +775,10 @@ uintptr_t x86_64_shadow_resolve_direct(X86ThreadState *state, uintptr_t patch_si
 
 uintptr_t x86_64_shadow_handle_trap(X86ThreadState *state, uint64_t guest_rip, uint64_t info) {
     __atomic_add_fetch(&engine.stats.traps, 1, __ATOMIC_RELAXED);
+    if (x86_trap_class(info) == X86_TRAP_SYSTEM) {
+        x86_shadow_system(state, guest_rip, info);
+        return continue_at(state, 0);
+    }
     if (x86_insn_emulate(&engine.host.policy, &engine.host.insn, info, state)) {
         if (engine.host.trace)
             fprintf(stderr, "elfrun-x86-shadow: forbidden instruction at guest RIP %#llx\n",

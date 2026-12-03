@@ -114,6 +114,71 @@ int x86_insn_classify(unsigned map, unsigned opcode, int has_modrm, unsigned mod
     }
 }
 
+X86SystemOp x86_insn_system(const X86Decoded *d) {
+    if (d->has_vex) return X86_SYSTEM_NONE;
+    unsigned group = (d->modrm >> 3) & 7u;
+    int memory = d->has_modrm && d->modrm >> 6 != 3;
+    if (d->map == 0) {
+        switch (d->opcode) {
+        case 0xcd: return X86_SYSTEM_INT;
+        case 0xf1: return X86_SYSTEM_INT1;
+        case 0xca: case 0xcb: return X86_SYSTEM_RETF;
+        case 0xcf: return X86_SYSTEM_IRET;
+        case 0xff: // the register forms raise #UD on the CPU
+            if (memory && group == 3) return X86_SYSTEM_FAR_CALL;
+            if (memory && group == 5) return X86_SYSTEM_FAR_JMP;
+            return X86_SYSTEM_NONE;
+        case 0x8e: return group == 4 || group == 5 ? X86_SYSTEM_SEGMENT : X86_SYSTEM_NONE;
+        default: return X86_SYSTEM_NONE;
+        }
+    }
+    if (d->map != 1) return X86_SYSTEM_NONE;
+    switch (d->opcode) {
+    case 0x05: return X86_SYSTEM_NONE; // SYSCALL: the translator's own exit
+    case 0x07: case 0x34: case 0x35: return X86_SYSTEM_SYSENTER;
+    case 0xa1: case 0xa9: return X86_SYSTEM_SEGMENT; // POP FS, POP GS
+    case 0xb4: case 0xb5: return memory ? X86_SYSTEM_SEGMENT : X86_SYSTEM_NONE; // LFS, LGS
+    case 0x01: // F3 0F 01 EE and EF are UINTR's CLUI and STUI
+        if (!d->has_modrm || d->pp == X86_PP_F3 || d->pp == X86_PP_F2) return X86_SYSTEM_NONE;
+        if (d->modrm == 0xee) return X86_SYSTEM_RDPKRU;
+        if (d->modrm == 0xef) return X86_SYSTEM_WRPKRU;
+        return X86_SYSTEM_NONE;
+    case 0xae:
+        if (!d->has_modrm) return X86_SYSTEM_NONE;
+        if (!memory && group <= 3 && d->pp == X86_PP_F3) return X86_SYSTEM_FSGSBASE;
+        // Every XRSTOR, also with a prefix the CPU would refuse: the engine refuses it.
+        if (memory && group == 5 && d->pp != X86_PP_F3) return X86_SYSTEM_XRSTOR;
+        return X86_SYSTEM_NONE;
+    default: return X86_SYSTEM_NONE;
+    }
+}
+
+uint64_t x86_insn_operand_address(const X86Decoded *d, const unsigned char *raw, const X86ThreadState *state,
+                                  uint64_t next_rip) {
+    const uint64_t *regs = &state->saved_rax; // in encoding order, as below
+    int64_t disp = 0;
+    if (d->disp_size == 1) disp = (int8_t)raw[d->disp_pos];
+    else if (d->disp_size == 4) { int32_t d32; memcpy(&d32, raw + d->disp_pos, 4); disp = d32; }
+    uint64_t address;
+    if (d->is_rip_rel) {
+        address = next_rip + (uint64_t)disp;
+    } else {
+        address = (uint64_t)disp;
+        unsigned mod = d->modrm >> 6;
+        if (d->has_sib) {
+            unsigned base = (d->sib & 7u) | ((d->ext & 1u) << 3);
+            unsigned index = ((d->sib >> 3) & 7u) | ((d->ext & 2u) << 2);
+            if (!(mod == 0 && (base & 7u) == 5)) address += regs[base];
+            if (index != 4) address += regs[index] << (d->sib >> 6);
+        } else {
+            address += regs[(d->modrm & 7u) | ((d->ext & 1u) << 3)];
+        }
+    }
+    if (d->has_67) address = (uint32_t)address;
+    if (d->has_fs) address += state->fs_base;
+    return address;
+}
+
 // The saved general registers are in encoding order: RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI, R8..R15.
 static uint64_t *saved_register(X86ThreadState *state, unsigned index) { return &state->saved_rax + index; }
 

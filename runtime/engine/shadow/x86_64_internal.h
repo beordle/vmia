@@ -135,4 +135,18 @@ long x86_shadow_adopt_bank(const X86BankUse *use);
 
 X86ShadowStats *x86_shadow_stats_mut(void);
 
+// The system instructions (x86_64_system.c). x86_shadow_system carries out the one at guest_rip,
+// whose trap info is `info` (X86_TRAP_SYSTEM), on the guest registers in `state`, as Linux does for
+// a 64-bit process: the state then holds where the guest goes on (state->saved_rip), in its signal
+// handler if the instruction raised one. Needs no lock held.
+void x86_shadow_system(X86ThreadState *state, uint64_t guest_rip, uint64_t info);
+// A synchronous signal of the guest instruction at state->saved_rip: the host delivers it (the
+// state then holds the handler's registers), or the process ends of it when the host has no
+// safe points.
+void x86_shadow_raise(X86ThreadState *state, X86ShadowSignal signal);
+// The XSAVE components a thread state keeps (X86ThreadState.xsave_mask).
+uint64_t x86_shadow_xsave_mask(void);
+// Linux's PKRU for a new process: every protection key but 0 denies access.
+enum { X86_INIT_PKRU = 0x55555554 };
+
 #endif

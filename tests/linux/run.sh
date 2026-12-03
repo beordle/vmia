@@ -50,6 +50,8 @@ sh "$runtime/linux/build.sh" "$out"
 # The loopback and identity program, for the guest, and for the host to play a host process outside the instance.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/loopback.c" -o "$out/loopback"
 "${CC:-cc}" -O1 "$here/loopback.c" -o "$out/loopback_host"
+# Escapes from translation (runtime/refactor/05-engine.md, "Isolation"): fixed-address, for its far branches.
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/escape.c" -o "$out/escape"
 # Credentials, ownership and permissions (runtime/refactor/15-credentials.md).
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/cred.c" -o "$out/cred"
 # The instance broker in real host processes, against core/ and the broker alone.
@@ -256,6 +258,18 @@ for engine in shadow aot; do
         done
     fi
 done
+
+# Instructions that would leave translated code, enter a kernel or change the host's thread state
+# (tests/linux/escape.c): each does what it does on 64-bit Linux, never on the host. Linux's
+# answers first.
+expect escape-host 0 env ESCAPE_HOST=1 "$out/escape"
+expect_line escape-host stdout PASSED
+for engine in shadow aot; do
+    expect "$engine-escape" 0 env ELFRUN_ENGINE=$engine "$worker" "$out/escape"
+    expect_line "$engine-escape" stdout PASSED
+done
+expect shadow-escape-baseline 0 env ELFRUN_ENGINE=shadow ELFRUN_CPU=x86-64-v2 "$worker" "$out/escape"
+expect_line shadow-escape-baseline stdout PASSED
 
 # A root file system of the guest's own, which its paths, ".." and symbolic links cannot leave.
 root=$out/root

@@ -171,7 +171,10 @@ int x86_decode(const unsigned char *buf, size_t max_len, X86Decoded *d) {
     while (pos < max_len) {
         uint8_t b = buf[pos];
         if (x86_is_legacy_prefix(b)) {
-            if (b == 0x64) d->has_fs = 1;
+            if (b == 0x26 || b == 0x2e || b == 0x36 || b == 0x3e || b == 0x64 || b == 0x65) {
+                d->has_fs = b == 0x64;
+                d->has_gs = b == 0x65;
+            }
             if (b == 0x66) d->has_66 = 1;
             if (b == 0x67) d->has_67 = 1;
             if (b == 0xf3) last_rep = X86_PP_F3;

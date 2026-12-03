@@ -430,6 +430,7 @@ static void shadow_safe_point(X86ThreadState *state, const X86ShadowSignal *sign
     KernelTask *task = &active->guest.task;
     // A fault the guest cannot handle: the engine has no guest registers to give its handler.
     if (signal && !signal->precise) worker.process.host->proc->default_action(signal->signal);
+    active->fs_base = state->fs_base;
     GuestContext regs;
     x86_shadow_save_context(&regs, state);
     kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
@@ -1368,6 +1369,7 @@ static int handle_syscall(GuestContext *regs) {
 uintptr_t x86_64_shadow_handle_syscall(X86ThreadState *state, uint64_t next_rip) {
     InterlockedExchange(&active->in_host, 1);
     state->saved_rip = next_rip;
+    active->fs_base = state->fs_base; // the engine's (a guest load of FS changes it)
     GuestContext regs;
     x86_shadow_save_context(&regs, state);
     if (!handle_syscall(&regs)) x86_shadow_load_context(state, &regs);

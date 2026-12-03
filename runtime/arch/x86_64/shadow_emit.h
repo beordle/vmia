@@ -58,6 +58,9 @@ typedef struct X86ThreadState {
     int32_t fault_signal, fault_code;
     uint64_t fault_address;
     int fault_after;
+    // The guest's PKRU, which RDPKRU and WRPKRU read and write when the guest's CPU has PKU
+    // (engine/shadow/x86_64_system.c): the host's is never the guest's.
+    uint32_t pkru;
 } X86ThreadState;
 
 _Static_assert(offsetof(X86ThreadState, fs_base) == X86_FS_BASE, "X86_FS_BASE");
@@ -79,7 +82,7 @@ static inline unsigned char *x86_xsave_area(X86ThreadState *state) {
 
 // Bump whenever the code the translator emits for the same request changes: translations saved
 // to disk (engine/shadow/x86_64_image.c) are only reused by the same translator.
-#define X86_TRANSLATOR_VERSION 10
+#define X86_TRANSLATOR_VERSION 11
 
 typedef struct {
     const unsigned char *bytes; // Guest bytes starting at guest_rip

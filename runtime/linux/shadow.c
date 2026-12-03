@@ -84,8 +84,9 @@ static int commit_code(void *address, size_t size) {
 }
 
 static void protect_page(uint64_t page, int writable) {
-    // The page keeps its guest permissions apart from write; watched pages are executable code.
-    mprotect((void *)(uintptr_t)page, PAGE_BYTES, PROT_READ | PROT_EXEC | (writable ? PROT_WRITE : 0));
+    // The page keeps its guest permissions apart from write; guest pages are never host-executable
+    // (linux/memory.c).
+    mprotect((void *)(uintptr_t)page, PAGE_BYTES, PROT_READ | (writable ? PROT_WRITE : 0));
 }
 
 static _Noreturn void fault(uint64_t guest_rip, X86ShadowFault kind) {
