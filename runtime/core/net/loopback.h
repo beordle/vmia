@@ -16,7 +16,8 @@
 // Two instances have two tables, and each can bind any guest port.
 //
 // The table is plain memory without pointers: an instance whose processes are host processes puts
-// it in memory they all share (host/posix/host_instance.c). Its operations are not locked here;
+// it in memory they all share, beside the process table (core/instance.h, KernelInstanceShared).
+// Its operations are not locked here;
 // the instance serializes them.
 
 #include "identity.h"

@@ -4,6 +4,7 @@
 #include "instance.h"
 #include "net/identity.h"
 #include "sys_file.h"
+#include "sys_process.h"
 #include "sys_task.h"
 #include "sys_signal.h"
 #include "signalfd.h"
@@ -468,16 +469,35 @@ static int64_t operate(KernelTask *task, const GuestHost *host, GuestOperation o
     return host->operation ? host->operation(task, op, args) : -LINUX_ENOSYS;
 }
 
-// setpgid, getpgid, getsid and setsid (`op`, with Linux's arguments): the process's instance's
-// (core/instance.h); the host's operation for a process without one.
+// setpgid, getpgid, getsid and setsid (`op`, with Linux's arguments): the process table's
+// (core/sys_process.h); the host's operation for a process without one.
 static int64_t job_control(KernelTask *task, const GuestHost *host, GuestOperation op, const uint64_t args[6]) {
-    struct Instance *instance = task->process->instance;
-    if (!instance || !instance->job_control) return operate(task, host, op, args);
-    KernelJobOperation operation = op == GUEST_SETPGID ? KERNEL_JOB_SETPGID
-                                 : op == GUEST_GETPGID ? KERNEL_JOB_GETPGID
-                                 : op == GUEST_GETSID ? KERNEL_JOB_GETSID : KERNEL_JOB_SETSID;
-    return instance->job_control(instance, task->process->pid, operation, (int64_t)(int32_t)args[0],
-                                 (int64_t)(int32_t)args[1]);
+    if (!kernel_process_table(task->process)) return operate(task, host, op, args);
+    enum GuestJobOperation operation = op == GUEST_SETPGID ? JOB_SET_GROUP
+                                     : op == GUEST_GETPGID ? JOB_GET_GROUP
+                                     : op == GUEST_GETSID ? JOB_GET_SESSION : JOB_SET_SESSION;
+    return kernel_job_control(task, operation, (int32_t)args[0], (int32_t)args[1]);
+}
+
+// getpid, getppid, gettid, wait4 and set_tid_address: the process table's, or the host's operation
+// for a process without one.
+static int64_t identity(KernelTask *task, const GuestHost *host, GuestOperation op, const uint64_t args[6]) {
+    if (!kernel_process_table(task->process)) return operate(task, host, op, args);
+    switch (op) {
+    case GUEST_GETPID: return kernel_getpid(task);
+    case GUEST_GETPPID: return kernel_getppid(task);
+    case GUEST_GETTID: return kernel_gettid(task);
+    case GUEST_WAIT: return kernel_wait4(task, args);
+    case GUEST_SET_TID_ADDRESS: {
+        int64_t result = operate(task, host, op, args);
+        return result < 0 ? result : kernel_gettid(task);
+    }
+    default: return -LINUX_ENOSYS;
+    }
+}
+
+static int64_t waitid_guest(KernelTask *task, const uint64_t args[6]) {
+    return kernel_process_table(task->process) ? kernel_waitid(task, args) : -LINUX_ENOSYS;
 }
 
 // A tid word clone writes: 4 bytes, aligned, writable.
@@ -490,22 +510,36 @@ static void store_tid(const GuestMemory *memory, uint64_t address, int64_t tid) 
     __atomic_store_n((uint32_t *)guest_memory_data(memory, address), (uint32_t)tid, __ATOMIC_RELEASE);
 }
 
+typedef struct {
+    const GuestHost *host;
+} CloneHost;
+
+static int64_t create_task(KernelTask *task, int kind, const uint64_t args[6], void *context) {
+    const CloneHost *clone = context;
+    return operate(task, clone->host, kind == KERNEL_TASK_THREAD ? GUEST_CLONE_THREAD : GUEST_FORK, args);
+}
+
 // clone, fork and vfork (sys_task.h). The host creates the task (GUEST_CLONE_THREAD, GUEST_FORK
-// with KernelCloneArgs) and core/ writes the tids. A new thread runs no guest code before this
-// returns in its parent, so it finds them written; a new process writes its own CHILD_SETTID.
+// with KernelCloneArgs) and core/ writes the tids: the process table's (kernel_clone_task), or,
+// without one, the host's. A new thread runs no guest code before this returns in its parent, so
+// it finds them written; a new process writes its own CHILD_SETTID.
 static int64_t clone_guest(KernelTask *task, const GuestHost *host, KernelCloneArgs request, int kind) {
     const GuestMemory *memory = task->process->memory;
     uint64_t flags = request.flags;
     if ((flags & KERNEL_CLONE_PARENT_SETTID) && !tid_word(memory, request.parent_tid)) return -LINUX_EFAULT;
     if ((flags & (KERNEL_CLONE_CHILD_SETTID | KERNEL_CLONE_CHILD_CLEARTID)) && !tid_word(memory, request.child_tid))
         return -LINUX_EFAULT;
+    if (kernel_process_table(task->process)) {
+        CloneHost clone = {host};
+        return kernel_clone_task(task, &request, kind, create_task, &clone);
+    }
     const uint64_t args[6] = {flags, request.stack, request.parent_tid, request.child_tid, request.tls};
     int64_t tid = operate(task, host, kind == KERNEL_TASK_THREAD ? GUEST_CLONE_THREAD : GUEST_FORK, args);
     if (tid < 0) return tid;
     if (tid > 0 && (flags & KERNEL_CLONE_PARENT_SETTID)) store_tid(memory, request.parent_tid, tid);
     if (flags & KERNEL_CLONE_CHILD_SETTID) {
         if (kind == KERNEL_TASK_THREAD) store_tid(memory, request.child_tid, tid);
-        else if (tid == 0) store_tid(memory, request.child_tid, operate(task, host, GUEST_GETTID, args));
+        else if (tid == 0) store_tid(memory, request.child_tid, identity(task, host, GUEST_GETTID, args));
     }
     return tid;
 }
@@ -676,7 +710,7 @@ static int64_t get_limit(const GuestMemory *memory, uint32_t resource, uint64_t 
 static int64_t prlimit_guest(KernelTask *task, const GuestHost *host, const uint64_t args[6]) {
     const GuestMemory *memory = task->process->memory;
     int32_t pid = (int32_t)args[0];
-    if (pid && pid != operate(task, host, GUEST_GETPID, args)) return -LINUX_EPERM;
+    if (pid && pid != identity(task, host, GUEST_GETPID, args)) return -LINUX_EPERM;
     if (args[3]) {
         int64_t err = get_limit(memory, (uint32_t)args[1], args[3]);
         if (err < 0) return err;
@@ -758,6 +792,15 @@ static int64_t prctl_guest(const GuestMemory *memory, const uint64_t args[6]) {
     default:
         return -LINUX_EINVAL;
     }
+}
+
+// prctl: the subreaper is the process table's, the rest prctl_guest's.
+static int64_t prctl_task(KernelTask *task, const uint64_t args[6]) {
+    enum { PR_SET_CHILD_SUBREAPER = 36, PR_GET_CHILD_SUBREAPER = 37 };
+    int option = (int)(uint32_t)args[0];
+    if ((option == PR_SET_CHILD_SUBREAPER || option == PR_GET_CHILD_SUBREAPER) && kernel_process_table(task->process))
+        return kernel_child_subreaper(task, option == PR_SET_CHILD_SUBREAPER, args[1]);
+    return prctl_guest(task->process->memory, args);
 }
 
 static int64_t sched_getaffinity_guest(const GuestMemory *memory, const uint64_t args[6]) {
@@ -1171,7 +1214,8 @@ static GuestSyscallResult dispatch_aarch64(KernelTask *task, const GuestHost *ho
     case 91: return (GuestSyscallResult){.value = operate(task, host, GUEST_CAPSET, args)};
     case 93: return (GuestSyscallResult){.value = args[0] & 255, .exited = GUEST_EXIT_THREAD};
     case 94: return (GuestSyscallResult){.value = args[0] & 255, .exited = GUEST_EXIT_PROCESS};
-    case 96: return (GuestSyscallResult){.value = operate(task, host, GUEST_SET_TID_ADDRESS, args)};
+    case 95: return (GuestSyscallResult){.value = waitid_guest(task, args)};
+    case 96: return (GuestSyscallResult){.value = identity(task, host, GUEST_SET_TID_ADDRESS, args)};
     case 98: return (GuestSyscallResult){.value = operate(task, host, GUEST_FUTEX, args)};
     case 99: return (GuestSyscallResult){.value = operate(task, host, GUEST_SET_ROBUST_LIST, args)};
     case 100: return (GuestSyscallResult){.value = operate(task, host, GUEST_GET_ROBUST_LIST, args)};
@@ -1239,13 +1283,13 @@ static GuestSyscallResult dispatch_aarch64(KernelTask *task, const GuestHost *ho
     }
     case 165: return (GuestSyscallResult){.value = operate(task, host, GUEST_GETRUSAGE, args)};
     case 166: return (GuestSyscallResult){.value = operate(task, host, GUEST_UMASK, args)};
-    case 167: return (GuestSyscallResult){.value = prctl_guest(memory, args)};
+    case 167: return (GuestSyscallResult){.value = prctl_task(task, args)};
     case 169: return (GuestSyscallResult){.value = operate(task, host, GUEST_GETTIMEOFDAY, args)};
-    case 172: return (GuestSyscallResult){.value = operate(task, host, GUEST_GETPID, args)};
-    case 173: return (GuestSyscallResult){.value = operate(task, host, GUEST_GETPPID, args)};
+    case 172: return (GuestSyscallResult){.value = identity(task, host, GUEST_GETPID, args)};
+    case 173: return (GuestSyscallResult){.value = identity(task, host, GUEST_GETPPID, args)};
     case 174: case 175: return (GuestSyscallResult){.value = guest_effective_uid()};
     case 176: case 177: return (GuestSyscallResult){.value = guest_effective_gid()};
-    case 178: return (GuestSyscallResult){.value = operate(task, host, GUEST_GETTID, args)};
+    case 178: return (GuestSyscallResult){.value = identity(task, host, GUEST_GETTID, args)};
     case 179: return (GuestSyscallResult){.value = sysinfo_guest(memory, args[0])};
     case 186: case 187: case 188: case 189: // msgget, msgctl, msgrcv, msgsnd
     case 190: case 191: case 192: case 193: // semget, semctl, semtimedop, semop
@@ -1283,7 +1327,7 @@ static GuestSyscallResult dispatch_aarch64(KernelTask *task, const GuestHost *ho
     case 233: return (GuestSyscallResult){.value = operate(task, host, GUEST_MADVISE, args)};
     case 240: return (GuestSyscallResult){.value = kernel_rt_tgsigqueueinfo(task, args[0], args[1], args[2], args[3])};
     case 242: return (GuestSyscallResult){.value = operate(task, host, GUEST_ACCEPT4, args)};
-    case 260: return (GuestSyscallResult){.value = operate(task, host, GUEST_WAIT, args)};
+    case 260: return (GuestSyscallResult){.value = identity(task, host, GUEST_WAIT, args)};
     case 261: {
         int64_t r = operate(task, host, GUEST_RLIMIT, args);
         return (GuestSyscallResult){.value = r == -LINUX_ENOSYS ? prlimit_guest(task, host, args) : r};
@@ -1346,7 +1390,7 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task, const GuestHost *hos
     case 33: return (GuestSyscallResult){.value = dup2_guest(host->files, args)};
     case 34: return (GuestSyscallResult){.value = kernel_pause(task)};
     case 35: return (GuestSyscallResult){.value = operate(task, host, GUEST_NANOSLEEP, args)};
-    case 39: return (GuestSyscallResult){.value = operate(task, host, GUEST_GETPID, args)};
+    case 39: return (GuestSyscallResult){.value = identity(task, host, GUEST_GETPID, args)};
     case 41: return (GuestSyscallResult){.value = operate(task, host, GUEST_SOCKET, args)};
     case 42: return (GuestSyscallResult){.value = operate(task, host, GUEST_CONNECT, args)};
     case 43: return (GuestSyscallResult){.value = operate(task, host, GUEST_ACCEPT4,
@@ -1369,7 +1413,7 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task, const GuestHost *hos
                                                          KERNEL_TASK_PROCESS)};
     case 59: return (GuestSyscallResult){.value = operate(task, host, GUEST_EXECVE, args)};
     case 60: return (GuestSyscallResult){.value = args[0] & 255, .exited = GUEST_EXIT_THREAD};
-    case 61: return (GuestSyscallResult){.value = operate(task, host, GUEST_WAIT, args)};
+    case 61: return (GuestSyscallResult){.value = identity(task, host, GUEST_WAIT, args)};
     case 62: return (GuestSyscallResult){.value = kernel_kill(task, args[0], args[1])};
     case 63: return (GuestSyscallResult){.value = uname_guest(memory, (GuestAddress){args[0]}, "x86_64")};
     case 72: return (GuestSyscallResult){.value = fcntl_guest(task, host, GUEST_X86_64, args)};
@@ -1411,7 +1455,7 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task, const GuestHost *hos
     case 105: return (GuestSyscallResult){.value = (uint32_t)args[0] == guest_effective_uid() ? 0 : -LINUX_EPERM};
     case 106: return (GuestSyscallResult){.value = (uint32_t)args[0] == guest_effective_gid() ? 0 : -LINUX_EPERM};
     case 109: return (GuestSyscallResult){.value = job_control(task, host, GUEST_SETPGID, args)};
-    case 110: return (GuestSyscallResult){.value = operate(task, host, GUEST_GETPPID, args)};
+    case 110: return (GuestSyscallResult){.value = identity(task, host, GUEST_GETPPID, args)};
     case 111: return (GuestSyscallResult){.value = job_control(task, host, GUEST_GETPGID, (const uint64_t[6]){0})};
     case 112: return (GuestSyscallResult){.value = job_control(task, host, GUEST_SETSID, args)};
     case 113: return (GuestSyscallResult){.value = ((int32_t)args[0] == -1 || (uint32_t)args[0] == guest_effective_uid()) &&
@@ -1439,13 +1483,14 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task, const GuestHost *hos
         (const uint64_t[6]){(uint64_t)(int64_t)KERNEL_AT_FDCWD, args[0], args[1], args[2]})};
     case 137: return (GuestSyscallResult){.value = operate(task, host, GUEST_STATFS, args)};
     case 138: return (GuestSyscallResult){.value = operate(task, host, GUEST_FSTATFS, args)};
+    case 157: return (GuestSyscallResult){.value = prctl_task(task, args)};
     case 158: return (GuestSyscallResult){.value = operate(task, host, GUEST_ARCH_PRCTL, args)};
     // setxattr .. fremovexattr: no file system has extended attributes.
     case 188: case 189: case 190: case 191: case 192: case 193: case 194: case 195: case 196: case 197:
     case 198: case 199:
         return (GuestSyscallResult){.value = -LINUX_EOPNOTSUPP};
     case 161: return (GuestSyscallResult){.value = chroot_guest(memory, args[0])};
-    case 186: return (GuestSyscallResult){.value = operate(task, host, GUEST_GETTID, args)};
+    case 186: return (GuestSyscallResult){.value = identity(task, host, GUEST_GETTID, args)};
     case 200: return (GuestSyscallResult){.value = kernel_tkill(task, args[0], args[1])};
     case 201: return (GuestSyscallResult){.value = operate(task, host, GUEST_TIME, args)};
     case 202: return (GuestSyscallResult){.value = operate(task, host, GUEST_FUTEX, args)};
@@ -1454,7 +1499,8 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task, const GuestHost *hos
         if ((int)(uint32_t)args[0] <= 0) return (GuestSyscallResult){.value = -LINUX_EINVAL};
         return (GuestSyscallResult){.value = host->events->create(0)};
     case 217: return (GuestSyscallResult){.value = operate(task, host, GUEST_GETDENTS, args)};
-    case 218: return (GuestSyscallResult){.value = operate(task, host, GUEST_SET_TID_ADDRESS, args)};
+    case 218: return (GuestSyscallResult){.value = identity(task, host, GUEST_SET_TID_ADDRESS, args)};
+    case 247: return (GuestSyscallResult){.value = waitid_guest(task, args)};
     case 228: return (GuestSyscallResult){.value = operate(task, host, GUEST_CLOCK_GETTIME, args)};
     case 229: return (GuestSyscallResult){.value = operate(task, host, GUEST_CLOCK_GETRES, args)};
     case 230: return (GuestSyscallResult){.value = operate(task, host, GUEST_CLOCK_NANOSLEEP, args)};

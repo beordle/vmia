@@ -264,18 +264,22 @@ same socket can also send outside; a datagram from outside then reaches it as fr
 ### Ownership and sharing
 
 The table is `KSCOPE_INSTANCE` state, reached through `Instance.loopback` (`core/instance.h`) like
-`local_bind`; the instance serializes the operations and `kernel_loopback_apply` does the work. It
-holds no pointers, so it can live in memory several host processes share:
+`local_bind`; `kernel_loopback_apply` does the work. Process identity stays the process table's
+(07-instance.md); the two only share where they live. The table holds no pointers, so it is kept
+beside the process table in the memory every process of the instance maps, `KernelInstanceShared`
+(`core/instance.h`, `core/instance_local.c`), with a lock word of its own. That word is taken as
+the process table takes its lock (`kernel_ptable_lock_word`): held under the guest pid, only while
+the table changes and never across a host call, and taken over from a holder whose host process
+is gone.
 
-- **Linux worker** (`host/posix/host_instance.c`): every guest process is a host process. The
-  table and a process-shared, robust `pthread_mutex_t` are in a `MAP_SHARED | MAP_ANONYMOUS`
-  mapping the first process makes before the guest starts (`host_instance_init`), which `fork`
-  passes on. A process that dies holding the lock leaves it `EOWNERDEAD`; the next one marks it
-  consistent and goes on.
-- **Windows x64 worker** (`core/instance_local.c`): the table is in the process. A fork child is a
-  new process with an instance of its own, so it starts with an empty table: the same limit as its
-  pids and Unix socket names (`90-known-defects.md`).
-- **macOS** has no `Instance` yet; there the guest's loopback is still the host's.
+- **Linux worker**: every guest process is a host process. The shared state is the
+  `MAP_SHARED | MAP_ANONYMOUS` mapping the first worker makes before the guest starts, which
+  `fork` passes on.
+- **Windows x64 worker**: the shared state is the section a fork child inherits
+  (`windows/children.c`), so parent and child are one loopback network, as on Linux. The child's
+  sockets do not come with it (`90-known-defects.md`), but the names its parent's sockets hold stay
+  the parent's, and the child reaches the parent's listeners by them.
+- **macOS** has no `KernelLocalInstance`; there the guest's loopback is still the host's.
 
 A name lasts until its host socket is gone. A socket may be shared after `fork`, so close frees the
 name only when no host socket holds its host address any more (`host_name_free`, which binds the
@@ -369,9 +373,8 @@ The handler itself is instance state and comes back with the instance.
 
 Loopback and identity:
 
-- The Windows x64 worker's fork children start with an empty loopback table (their own instance);
-  macOS has no instance, so its guest loopback is the host's and the identity's addresses are not
-  its sockets'.
+- macOS has no loopback table, so its guest loopback is the host's and the identity's addresses
+  are not its sockets'. The Windows ARM64 worker has no instance either.
 - Windows has no `SO_EXCLUSIVEADDRUSE` probe: a TCP name whose host port is in `TIME_WAIT` stays
   taken until the host frees it.
 - A socket that leaves the instance (a TCP socket bound to a guest address, then connected outside)

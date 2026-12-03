@@ -20,16 +20,16 @@ struct KernelThreadBlocker;
 
 typedef struct KernelProcess {
     GuestMachine machine;
-    // The guest's pid: what getpid returns, and the sender of the signals it sends. The worker
-    // keeps it current (a fork child has its own).
+    // The guest's pid: what getpid returns, and the sender of the signals it sends. It comes from
+    // the instance's process table (core/sys_process.h); without one (macOS), the worker keeps it.
     int32_t pid;
     // The guest architecture's ABI (abi/guest_abi.h) and the host's primitives (core/host.h).
     // Without them, core/ leaves what needs them to the worker's operations: signal delivery,
     // rt_sigreturn, sigaltstack, sigsuspend, pause and rt_sigpending.
     const struct GuestAbi *abi;
     const Host *host;
-    // The instance the process belongs to (core/instance.h): its process group and session go
-    // through it. NULL leaves job control to the worker's operations (the macOS worker).
+    // The instance the process belongs to (core/instance.h): its process table gives every id the
+    // guest sees. NULL leaves them to the worker's operations (the macOS worker).
     struct Instance *instance;
     // The address space as the kernel sees it. The host owns the mappings behind it and changes
     // both together (HostMem; linux/memory.h, windows/memory.c, macOS's execution memory).
@@ -60,6 +60,8 @@ typedef struct KernelProcess {
 
 typedef struct KernelTask {
     KernelProcess *process;
+    // The guest's tid (gettid), from the process table: the pid for a process's first thread.
+    int32_t tid;
     // During a system call, its GuestSyscall.regs: the guest's registers, or NULL.
     struct GuestContext *regs;
     // Signals (core/sys_signal.h): the ones this thread blocks, the ones sent to it, and its
