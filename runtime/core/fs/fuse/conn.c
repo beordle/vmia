@@ -71,7 +71,35 @@ int kernel_fuse_conn_hold(KernelFuseConn *conn) {
     return kernel_channel_hold(conn->channels, conn->channel, self_pid(conn), self_host(conn));
 }
 
-void kernel_fuse_conn_release(KernelFuseConn *conn) { kernel_channel_release(conn->channels, conn->channel, self_pid(conn)); }
+// The backing files of the connections that ended (their channel is aborted, or free) go: the
+// broker's holds are released, as Linux drops a connection's backing files with it. The holds
+// are taken out of the records under the lock and released after it, since a release asks the
+// broker, which may be waiting for the same lock (kernel_instance_process_gone).
+static void sweep_backing(KernelFuseConn *conn) {
+    Instance *instance = conn->instance;
+    if (!instance->release_handle) return;
+    for (unsigned index = 0; index < KERNEL_CHANNELS; ++index) {
+        int64_t holds[KERNEL_FUSE_BACKING];
+        unsigned count = 0;
+        kernel_channel_lock(conn->channels);
+        KernelChannel *channel = &conn->channels->area->channels[index];
+        if (channel->state != KERNEL_CHANNEL_OPEN) {
+            KernelFuseConnRecord *record = (KernelFuseConnRecord *)channel->user;
+            for (unsigned i = 0; i < KERNEL_FUSE_BACKING; ++i)
+                if (record->backing[i].id) {
+                    holds[count++] = record->backing[i].hold;
+                    record->backing[i] = (KernelFuseBacking){0};
+                }
+        }
+        kernel_channel_unlock(conn->channels);
+        while (count) instance->release_handle(instance, holds[--count]);
+    }
+}
+
+void kernel_fuse_conn_release(KernelFuseConn *conn) {
+    kernel_channel_release(conn->channels, conn->channel, self_pid(conn));
+    sweep_backing(conn);
+}
 
 int64_t kernel_fuse_conn_read(KernelFuseConn *conn, void *buffer, size_t capacity, int nonblock,
                               struct KernelTask *task) {
@@ -517,4 +545,5 @@ void kernel_fuse_process_gone(struct Instance *instance, int32_t pid) {
         conn.channel = gone.channel;
         released(&conn, &gone);
     }
+    sweep_backing(&conn); // a daemon that ended without closing /dev/fuse
 }

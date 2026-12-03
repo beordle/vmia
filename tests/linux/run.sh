@@ -677,12 +677,11 @@ for engine in shadow aot; do
 done
 # Python's socket module over them, from an Alpine root file system with python3 installed
 # (ELFRUN_TEST_PYROOTFS; skipped without one).
+# The script goes on the command line, so that the parts write nothing into the root file system.
 if [ -n "${ELFRUN_TEST_PYROOTFS:-}" ]; then
-    mkdir -p "$ELFRUN_TEST_PYROOTFS/tmp"
-    cp "$here/unix_demo.py" "$ELFRUN_TEST_PYROOTFS/tmp/unix_demo.py"
     for engine in shadow aot; do
         expect "$engine-unix-python" 0 env ELFRUN_ENGINE=$engine ELFRUN_ROOT=$ELFRUN_TEST_PYROOTFS "$worker" \
-            /usr/bin/python3 /tmp/unix_demo.py
+            /usr/bin/python3 -c "$(cat "$here/unix_demo.py")"
         for line in 'demo peer child' 'demo fds fd through a pipe' 'demo echo ECHO ME' 'demo done'; do
             expect_line "$engine-unix-python" stdout "$line"
         done

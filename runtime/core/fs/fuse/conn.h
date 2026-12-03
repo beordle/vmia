@@ -116,7 +116,8 @@ int kernel_fuse_conn_ready(KernelFuseConn *conn);
 // handles (passthrough is not offered at all), -EPERM when the daemon did not agree to it,
 // -ENOMEM when the table is full, or the hold's error. BACKING_CLOSE releases the hold: 0, -EPERM
 // likewise, -ENOENT for an id not registered. Clients fetch a backing file with
-// Instance.fetch_handle.
+// Instance.fetch_handle. A connection's end (its last /dev/fuse holder closed or gone) releases
+// the holds it still has.
 int kernel_fuse_backing_open(KernelFuseConn *conn, int64_t handle);
 int kernel_fuse_backing_close(KernelFuseConn *conn, int32_t id);
 

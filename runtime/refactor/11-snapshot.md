@@ -86,6 +86,8 @@ elfrun-linux --restore /var/app.snap                  # 在新的 worker 里继�
 | HOST_STREAM | 64 | worker 的哪个标准流（按 dev/ino 认出 fd 0–2）、打开标志 | 绑定到新 worker 自己的标准流 |
 | HOST_PIPE | 65 | 宿主管道的 inode、哪一端、打开标志，以及**管道里尚未读走的字节** | 一对新管道，两端按 inode 配对，字节写回 |
 
+`AF_UNIX` socket 不按 CLOSED 处理：它的队列、对端和传递中的文件在实例的共享内存里（14-unix-sockets.md），恢复成重置的 socket 会悄悄丢掉排队的数据。所以进程持有 `AF_UNIX` socket（包括 `socketpair`）时快照拒绝，消息指明描述符（"descriptor N (socket:[…]) is an AF_UNIX socket: AF_UNIX sockets are not saved"；`tests/linux/run.sh` 的 `snapshot-unix`）。保存它们的计划见 14-unix-sockets.md 第 10 节。
+
 宿主管道的内容用 `tee()` 复制到一个临时管道再读出，不会动 guest 的管道。其他文件（没有钩子的设备、procfs 的目录等）使快照失败，错误信息给出 fd 号和名字。
 
 core 恢复自己的种类，宿主种类由 worker 交给恢复的 `host_kinds` 表（`host/posix/host_file.c` 的 `host_file_snapshot_kinds`）恢复。

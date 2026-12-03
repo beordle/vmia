@@ -15,7 +15,8 @@
 # the cache ("dlopen library"). It then runs the smoke test's instruction set checks (smoke isa) on
 # an x86-64-v2 guest CPU, as tests/linux/run.sh does with the Linux worker, and its overlay checks
 # with the root an overlay over a rootfs pack (--rootfs-writable), when python3 is there to pack
-# it, and the FUSE test (tests/linux/fuse.c): a daemon and its clients in separate guest processes.
+# it, the FUSE test (tests/linux/fuse.c): a daemon and its clients in separate guest processes, and
+# the AF_UNIX test (tests/linux/unix.c).
 # The signal frame checks (smoke xstate) run on x86-64-v2, x86-64-v3 when the host has AVX, and the
 # host's own CPU, which must give what the host kernel gives.
 #
@@ -249,6 +250,24 @@ for line in 'client files checked' 'client daemon death checked' 'client umount 
     grep -qx "$line" "$out/fuse.out" && continue
     printf 'wine smoke: fuse did not print "%s" (status %s):\n' "$line" "$status"
     tail -n 20 "$out/fuse.out" | sed 's/^/    /'
+    problems=1
+    break
+done
+
+# AF_UNIX sockets (refactor/14-unix-sockets.md): the instance's own, across guest processes; the
+# pathname sockets and the host file sent in SCM_RIGHTS are in the host directory every process
+# sees (/shared).
+"$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$repository/tests/linux/unix.c" -o "$out/unix"
+unix_command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='$prefix' WINEDEBUG=-all"
+unix_command="$unix_command '$wine' '$worker' run --mount '/shared=$shared' '$(windows_path "$out/unix")' all /shared"
+status=0
+(cd "$out" && timeout "${TIMEOUT:-300}" sh -c "$unix_command") >"$out/unix.raw" 2>&1 </dev/null || status=$?
+tr -d '\r' <"$out/unix.raw" >"$out/unix.out"
+for line in 'check stream' 'check seqpacket' 'check dgram' 'check names' 'check fork' 'check rights' 'check cycle' \
+        'check credentials' 'check blocking' PASSED; do
+    grep -qx "$line" "$out/unix.out" && continue
+    printf 'wine smoke: unix did not print "%s" (status %s):\n' "$line" "$status"
+    tail -n 20 "$out/unix.out" | sed 's/^/    /'
     problems=1
     break
 done

@@ -371,7 +371,9 @@ static void check_passthrough(void) {
     CHECK_EQ(kernel_fuse_backing_close(&conn, id), 0);
     CHECK_EQ(holds, KERNEL_FUSE_BACKING - 1);
     CHECK_EQ(kernel_fuse_backing_close(&conn, id), -LINUX_ENOENT);
+    // The connection's end releases the holds the daemon never closed.
     unmounted(&conn);
+    CHECK_EQ(holds, 0);
     instance->hold_handle = NULL;
     instance->fetch_handle = NULL;
     instance->release_handle = NULL;

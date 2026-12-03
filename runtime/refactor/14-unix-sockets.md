@@ -252,9 +252,11 @@ cannot fork needs.
 **Death.** `kernel_instance_process_gone` frees the dead process's doorbell; bits left in points
 cost a spurious ring at most.
 
-**FUSE.** A channel (core/channel.h) gets a wake point; `wake_receivers` notifies it, and a
-`/dev/fuse` description watches it as a socket does, so `poll`/`epoll` on `/dev/fuse` wakes for a
-request from any process. The channel's process-local listener goes away.
+**FUSE** (not done; 90-known-defects.md, FUSE). A channel (core/channel.h) would get a wake
+point; `wake_receivers` would notify it, and a `/dev/fuse` description would watch it as a socket
+does, so that `poll`/`epoll` on `/dev/fuse` wakes for a request from any process, and the
+channel's process-local listener would go away. Today a blocking `read` of `/dev/fuse` wakes
+from any process (the channel's event word), a `poll`/`epoll` only for a request from its own.
 
 ## 8. Fork, exec and death
 
@@ -288,11 +290,14 @@ instance. Members may fetch any hold of their instance (rule 1 of 13-broker.md: 
 the trust boundary).
 
 `Instance` gains `hold_handle`, `fetch_handle`, `release_handle` (NULL without a broker) and
-`open_handle` (the worker's host file wrapper). FUSE's `BACKING_OPEN` holds the daemon's
-backing file instead of recording the daemon's descriptor, `BACKING_CLOSE` and the connection's
-end release it, and a passthrough open will fetch it: the daemon may close its descriptor, or
-exit, after registering, which removes the defect that the daemon's descriptor was the backing
-file.
+`open_handle` (the worker's host file wrapper, which the FUSE passthrough work added with the
+same shape). FUSE's `BACKING_OPEN` holds the daemon's backing file instead of recording the
+daemon's descriptor; `BACKING_CLOSE` releases it, and so does the connection's end (the last
+`/dev/fuse` holder closes or dies: `sweep_backing` in core/fs/fuse/conn.c takes the holds of every
+ended connection out of its record under the lock and releases them after it); a passthrough
+open fetches it (`open_backing` in core/fs/fuse/fusefs.c, without release). The daemon may close
+its descriptor, or exit, after registering (`tests/linux/fuse.c` closes it at once), which
+removes the defect that the daemon's descriptor was the backing file.
 
 ## 10. Snapshot
 
@@ -315,5 +320,6 @@ restore, and a refusal while a host file is in flight (its broker copy does not 
   accept across fork; `SCM_RIGHTS` of a host file, a socket and a pipe; the sender exiting
   before the receive; `MSG_CTRUNC`; `SO_PEERCRED`; `SO_PASSCRED`; poll and epoll woken from
   another process; `ECONNRESET` and `EPIPE`; a ping-pong timing.
-- A real program: python3 from the Alpine rootfs with `socket.socketpair` and
-  `multiprocessing`, where the rootfs is available.
+- A real program: python3 from an Alpine rootfs (`tests/linux/unix_demo.py`, run by
+  `tests/linux/run.sh` when `ELFRUN_TEST_PYROOTFS` names one): a server on a path and a forked
+  client, `SO_PEERCRED`, `socket.send_fds`/`recv_fds` of a pipe, and `socketserver`.
