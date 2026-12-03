@@ -34,6 +34,26 @@ enum {
     // Mounts made at run time (mount(2)) in the instance's mount namespace: ENOSPC beyond, as
     // Linux's fs.mount-max.
     KERNEL_RUNTIME_MOUNTS = 8,
+    // Processes that may wait for another's wake-up at once (core/wake.h): one doorbell each, as
+    // many as the process table has records. Beyond, a process is woken only by its own.
+    KERNEL_WAKE_DOORBELLS = 1024,
+    // AF_UNIX sockets (core/net/unix.h, refactor/14-unix-sockets.md): socket, socketpair and
+    // accept fail with ENFILE beyond, connect with ENOBUFS (its server end).
+    KERNEL_UNIX_ENDPOINTS = 1024,
+    // Messages queued in all of them: a send fails with ENOBUFS beyond.
+    KERNEL_UNIX_MESSAGES = 8192,
+    // Their bytes, in chunks: 16 MiB. A send fails with ENOBUFS beyond (a stream's sends part).
+    KERNEL_UNIX_CHUNK = 1024,
+    KERNEL_UNIX_CHUNKS = 16384,
+    // Files in flight (SCM_RIGHTS): a send fails with ENOBUFS beyond.
+    KERNEL_UNIX_RIGHTS = 4096,
+    // (socket, process) pairs: open file descriptions of a socket in each process that has one.
+    // ENFILE beyond; at fork, the child's descriptors of a socket beyond are closed.
+    KERNEL_UNIX_HOLDS = 4096,
+    // Users with files in flight at once: ETOOMANYREFS beyond.
+    KERNEL_UNIX_USERS = 16,
+    // The index of bound names.
+    KERNEL_UNIX_NAME_BUCKETS = 256,
 };
 
 #endif

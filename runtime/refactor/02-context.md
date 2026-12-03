@@ -128,7 +128,7 @@ typedef struct KernelTask {
 
 - 新增 `core/task.h`，内容如上。
 - `LinuxSigAction` 的定义从 `macos/darwin_guest.h:9` 移到 `core/task.h`，`darwin_guest.h` 改为包含它。
-- 新增 `core/host.h`，定义 [ARCHITECTURE.md](ARCHITECTURE.md) 里的 `Host` 和它的各张子表。子表此时大多是空结构，成员在用到它们的阶段加入。现有 `core/host_hal.h` 的 5 个函数分别移入 `HostClock`（`sample_clock`、`get_random`、`nanosleep_ns`、`yield_thread`）和 `HostProc`（`host_pid`），`host_hal.h` 删除，`windows/win_hal.c:74-80` 的表改成新的形式。macOS 一侧新增一份 `Host` 表，先只填这 5 个函数（取自 `darwin_guest.c` 里对应的现有代码）。
+- 新增 `core/host.h`，定义 [ARCHITECTURE.md](ARCHITECTURE.md) 里的 `Host` 和它的各张子表。子表此时大多是空结构，成员在用到它们的阶段加入。原来的 `core/host_hal.h` 没有调用方，已经删除；`Host` 的成员（时钟、随机数、睡眠、pid）在用到它们的阶段从各宿主的现有代码（`windows/win_hal.c`、`darwin_guest.c`）加入。
 - 这一步不使用新类型，只确保三个目标都能编译。
 
 ### 2.2 macOS：进程级状态
@@ -191,7 +191,7 @@ GuestSyscallResult linux_x86_64_syscall(KernelTask *task, const GuestHost *host,
 | 架构 | 位置 |
 | --- | --- |
 | aarch64 | `macos/worker.c:570`（native）；`macos/fixed_native.c:1280`、`1330`、`1388`、`1432`、`1468`（shadow）；`windows/aarch64_worker.c:542` |
-| x86-64 | `windows/worker.c:1494`（shadow）、`1634`（native，模式 (i)） |
+| x86-64 | `windows/worker.c:1494`（shadow）；`1634`（native，模式 (i)，已随原地执行退役删除） |
 
 同一步里，阶段 1.2 的 `ExecHooks` 改为 `Engine`：去掉全局的 `exec_hooks_set` 和 `exec_hooks`，改为 `process->engine`，各函数加上 `KernelTask *`（`block_enter`、`block_leave`、`thread_signal_pending`）或 `KernelProcess *`（`invalidate`）参数。`main` 和 `fixed_native_run` 里的 `exec_hooks_set` 改为给 `process->engine` 赋值，"后端激活时注册"的规则不变。
 

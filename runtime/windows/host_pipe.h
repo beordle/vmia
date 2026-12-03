@@ -14,6 +14,7 @@ int windows_pipe_create(GuestFdTable *files, uint64_t flags, const KernelBlockHo
 
 // KERNEL_SNAPSHOT_FILE_HOST_PIPE's restore (windows_file_snapshot_kinds): an end of a new host
 // pipe, which the snapshot's other end of the same pipe shares, holding what the snapshot's held.
-int windows_pipe_snapshot_restore(KernelSnapshotRestore *restore, SnapshotReader *in, GuestFdResource *out);
+int windows_pipe_snapshot_restore(KernelSnapshotRestore *restore, uint32_t version, SnapshotReader *in,
+                                  GuestFdResource *out);
 
 #endif

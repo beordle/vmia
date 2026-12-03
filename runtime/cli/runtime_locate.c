@@ -200,16 +200,16 @@ int run_x64_crossover(const char *rootfs, int cmdc, char **cmdv, int envc, char 
         die("CrossOver bottle 'elfrun-x64' not found for --platform linux/amd64");
 
     char out_dir[PATH_MAX], exe[PATH_MAX];
-    snprintf(out_dir, sizeof(out_dir), "%s/win-x64-shadow", g_runtimes_dir);
-    snprintf(exe, sizeof(exe), "%s/elfrun-shadow-engine-test.exe", out_dir);
+    snprintf(out_dir, sizeof(out_dir), "%s/win-x64", g_runtimes_dir);
+    snprintf(exe, sizeof(exe), "%s/elfrun-engine-test.exe", out_dir);
     if (!path_is_file(exe)) {
         char zig[PATH_MAX], build_sh[PATH_MAX];
         snprintf(zig, sizeof(zig), "%s/work/windows-runtime-tools/zig-aarch64-macos-0.15.2/zig", g_repo_root);
         if (!path_is_file(zig)) snprintf(zig, sizeof(zig), "zig");
-        snprintf(build_sh, sizeof(build_sh), "%s/runtime/windows/build_x86_64_shadow.sh", g_repo_root);
-        fprintf(stderr, "[vmia] Building x86-64 Windows Route B shadow worker (zero Python)...\n");
+        snprintf(build_sh, sizeof(build_sh), "%s/runtime/windows/build_x86_64.sh", g_repo_root);
+        fprintf(stderr, "[vmia] Building the x86-64 Windows worker...\n");
         char *bargv[] = {"sh", build_sh, out_dir, "--zig", zig, "--engine-test", NULL};
-        if (run_wait(bargv, 0) != 0) die("failed to build x86-64 shadow worker");
+        if (run_wait(bargv, 0) != 0) die("failed to build the x86-64 Windows worker");
     }
 
     // Simple FNV-1a hash of rootfs path for cached pack name

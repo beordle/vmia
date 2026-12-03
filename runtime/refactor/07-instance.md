@@ -179,10 +179,13 @@ Futex words that hold tids (PI futexes, robust lists) and terminal job control a
 too, in guest ids (core/sys_process.h, "Futexes whose words hold tids" and "Terminals"): the
 Linux worker no longer hands them to the host kernel, which would read them as host ids.
 
-**Not done.** See 90-known-defects.md, "The process table": a process SIGKILL ends leaves its
-robust futexes held; terminal job control has the gaps listed there (a worker that leads its host
-session cannot stop, no SIGWINCH from a guest pseudo-terminal, none on Windows); Windows ARM64
-has no table yet.
+A process that SIGKILL or a crash of its worker ends has its robust lists walked by its keeper
+(core/instance.h, "Keepers"; linux/host_process.h) before its parent's wait can return it.
+
+**Not done.** See 90-known-defects.md, "The process table": terminal job control has the gaps
+listed there (a worker that leads its host session cannot stop, no SIGWINCH from a guest
+pseudo-terminal, none on Windows); Windows ARM64 has no table yet; a Windows worker that another
+program terminates leaves its robust lists unwalked.
 
 ## 本阶段完成后的状态
 
@@ -196,7 +199,7 @@ has no table yet.
 
 **7.1 已完成（macOS 除外）。** `core/scope.h` 定义 `KernelScope`；`KernelFileOps` 有 `scope` 和可选的 `after_fork`。`core/`、`host/posix/`、`windows/` 的每一张表都填了作用域。`kernel_files_after_fork`（`core/fs.h`）对每个打开文件描述各调用一次 `after_fork`，子进程里失败的描述被关闭；Linux worker 在 `fork_host` 的父子两侧调用，Windows x64 worker 在 `spawn_child` 成功之后和 `restore_fork` 收养描述符之后调用。`tests/core/test_scope.c` 从源代码里找出所有表（所以 Windows 的表在 Linux 上也受检查），豁免名单逐条写明理由，名单里多余的条目同样算失败。目前这两个宿主上没有对象需要 `after_fork`。
 
-**7.2 的本地部分已完成。** `core/instance.h` 定义 `Instance`（每个函数带实例自身作参数，见 ARCHITECTURE.md）；`KernelProcess.instance`；`core/linux.c` 的 setpgid、getpgid、getpgrp、getsid、setsid 经 `task->process->instance`，进程没有实例时仍交给 worker 的操作（macOS）。`core/instance_local.c` 持有 `GuestJobs`、本地 socket 名字表和 pid 计数器；`core/job_control.c` 因此从 `[core-macos]` 移到 `[core]`。Windows x64 worker 用它：第一个进程有父进程时加入父进程的进程组和会话，没有时自己领导一个会话；fork 子进程以同样的方式建立自己的实例（单进程语义：不认识其他 worker 进程，对它们的操作是 ESRCH）。Linux worker 用 `host/posix/host_instance.c`，作业控制直接是宿主的。Windows ARM64 worker 还没有实例（仍是 ENOSYS）。本地名字表还没有调用方：Windows 没有路径名的 AF_UNIX socket。
+**7.2 的本地部分已完成。** `core/instance.h` 定义 `Instance`（每个函数带实例自身作参数，见 ARCHITECTURE.md）；`KernelProcess.instance`；`core/linux.c` 的 setpgid、getpgid、getpgrp、getsid、setsid 经 `task->process->instance`，进程没有实例时仍交给 worker 的操作（macOS）。`core/instance_local.c` 持有 `GuestJobs`、本地 socket 名字表和 pid 计数器；`core/job_control.c` 因此从 `[core-macos]` 移到 `[core]`。Windows x64 worker 用它：第一个进程有父进程时加入父进程的进程组和会话，没有时自己领导一个会话；fork 子进程以同样的方式建立自己的实例（单进程语义：不认识其他 worker 进程，对它们的操作是 ESRCH）。Linux worker 用 `host/posix/host_instance.c`，作业控制直接是宿主的。Windows ARM64 worker 还没有实例（仍是 ENOSYS）。本地名字表还没有调用方：Windows 没有路径名的 AF_UNIX socket。（后来：`Instance.local_bind` 和这张表已删除，AF_UNIX socket 及其名字是实例共享内存里的内核状态，见 14-unix-sockets.md。）
 
 (Superseded by 7.5 for processes: the pid counter, `GuestJobs` and `host/posix/host_instance.c` are gone; every worker but macOS and Windows ARM64 answers process ids from the instance's process table.)
 

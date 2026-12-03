@@ -63,16 +63,14 @@
 
 ## 已确定的决策
 
-**D1：两个执行引擎并存，只归档 Unicorn 路径。** 原地执行是必备能力：guest 与宿主同架构时，guest 代码原地映射、由宿主 CPU 直接执行，只改写宿主不能直接执行的少数指令。影子翻译覆盖原地执行做不到的情况（没有 profile 的动态程序、固定地址程序、跨架构）。两者是并列的 `Engine` 实现，不是新旧关系。
+**D1：guest 代码一律经翻译引擎执行，原地执行退役。** 项目负责人改变了早先"两个执行引擎并存"的决定。原地执行没有安全点（做不到快照和迁移），执行不了指令策略和 guest CPU 模型，也让计划中的进程内沙箱无从实现；它唯一的好处是速度，而翻译器已接近原生。理由、能力盘点和进度见 [refactor/01-engines.md](refactor/01-engines.md)。
 
 | 引擎 | macOS | Windows x64 | Windows ARM64 |
 | --- | --- | --- | --- |
-| native（原地执行） | 路径 1（构建期 profile）、3（加载期 rebase，实验）、4（静态 PIE） | 模式 (i)（构建期 profile 加陷阱） | 无 |
-| shadow（影子翻译） | 路径 5（`fixed_native.c`） | 模式 (ii)（`x86_shadow.c`） | `aarch64_worker.c` |
+| shadow（影子翻译，含 AOT 模式） | `fixed_native.c` | `engine/shadow/x86_64*.c`（`windows/worker.c`） | `aarch64_worker.c` |
+| native（原地执行） | 已删除（含静态 PIE 和双映射 JIT 路径；双映射代码的失效已移植到影子引擎） | 已删除 | 无 |
 
-只有 Unicorn 加 AOT（macOS 路径 2，`fixed_elf.c`、`fixed_aot.c`）移到仓库根目录的 `archive/exec-legacy/`，冻结在归档时的状态，不参与构建。它只在链接了外部 Unicorn 的构建里存在，归档不影响默认构建。
-
-早先的方案是只保留影子引擎、把原地执行一并归档，已由项目负责人否决。
+Unicorn 加 AOT（macOS 路径 2，`fixed_elf.c`、`fixed_aot.c`）移到仓库根目录的 `archive/exec-legacy/`，冻结在归档时的状态，不参与构建。
 
 **D2：管道有两种承载。** macOS 用宿主管道，Windows 用 `core/pipe.c` 的内存管道，两者实现同一个 `KernelFileOps`。这不是一条孤立的平台配置，而是作用域规则的结果：内存管道是进程级对象，`fork` 之后父子各有一份，所以只能用在不会 `fork` 的宿主上。阶段 7 把这条规则写进代码。epoll 的记账逻辑统一到 `core/epoll.c` 是可选项，见阶段 3 细则末尾。
 
