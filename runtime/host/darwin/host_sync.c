@@ -2,6 +2,14 @@
 
 #include "../posix/host_sync_posix.h"
 
+void kernel_mutex_init_fair(KernelMutex *m) {
+    pthread_mutexattr_t attributes;
+    pthread_mutexattr_init(&attributes);
+    pthread_mutexattr_setpolicy_np(&attributes, PTHREAD_MUTEX_POLICY_FAIRSHARE_NP);
+    pthread_mutex_init(m, &attributes);
+    pthread_mutexattr_destroy(&attributes);
+}
+
 void kernel_cond_init(KernelCond *c) { pthread_cond_init(c, NULL); }
 void kernel_cond_destroy(KernelCond *c) { pthread_cond_destroy(c); }
 int kernel_cond_wait(KernelCond *c, KernelMutex *m) { return host_sync_cond_wait(c, m); }

@@ -11,10 +11,10 @@
 
 // ============================================================================
 // Global 8-Level Monotonic Lock Hierarchy (strictly Level i -> Level j, i < j)
-//   Level 1: ProcessLock      (VMA / process table / exec / signal)
-//   Level 2: MemoryLock       (GuestMemory / shadow code translation)
+//   Level 1: ProcessLock      (KernelLocks.big: every system call in coarse mode)
+//   Level 2: MemoryLock       (KernelLocks.mm: GuestMemory / shadow code translation)
 //   Level 3: VfsMountLock     (VFS mount table)
-//   Level 4: FdTableLock      (GuestFdTable)
+//   Level 4: FdTableLock      (KernelLocks.files: GuestFdTable, mounts, cwd, dispositions)
 //   Level 5: FileObjLock      (KernelPipe / Eventfd / Timerfd / Epoll / Socket)
 //   Level 6: FutexBucketLock  (KernelFutexBucket[64])
 //   Level 7: WaiterQueueLock  (KernelWaiterQueue)

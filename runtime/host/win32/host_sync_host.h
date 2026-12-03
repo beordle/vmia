@@ -9,12 +9,19 @@
 #include <windows.h>
 
 typedef SRWLOCK KernelMutex;
+typedef SRWLOCK KernelRwLock;
 typedef CONDITION_VARIABLE KernelCond;
 
 static inline void kernel_mutex_init(KernelMutex *m) { InitializeSRWLock(m); }
 static inline void kernel_mutex_destroy(KernelMutex *m) { (void)m; }
 static inline void kernel_mutex_lock(KernelMutex *m) { AcquireSRWLockExclusive(m); }
 static inline void kernel_mutex_unlock(KernelMutex *m) { ReleaseSRWLockExclusive(m); }
+static inline void kernel_rwlock_init(KernelRwLock *l) { InitializeSRWLock(l); }
+static inline void kernel_rwlock_destroy(KernelRwLock *l) { (void)l; }
+static inline void kernel_rwlock_read_lock(KernelRwLock *l) { AcquireSRWLockShared(l); }
+static inline void kernel_rwlock_read_unlock(KernelRwLock *l) { ReleaseSRWLockShared(l); }
+static inline void kernel_rwlock_write_lock(KernelRwLock *l) { AcquireSRWLockExclusive(l); }
+static inline void kernel_rwlock_write_unlock(KernelRwLock *l) { ReleaseSRWLockExclusive(l); }
 static inline void kernel_cond_signal(KernelCond *c) { WakeConditionVariable(c); }
 static inline void kernel_cond_broadcast(KernelCond *c) { WakeAllConditionVariable(c); }
 

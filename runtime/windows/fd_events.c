@@ -5,6 +5,8 @@
 #include "../core/pipe.h"
 #include "../core/socket.h"
 
+// The locks windows_events_init releases around a wait: the ARM64 worker's own process lock, until
+// it takes the dispatcher's KernelLocks (refactor/02-context.md, 2.8).
 typedef struct {
     SRWLOCK *fd_lock;
     SRWLOCK *memory_lock;
@@ -52,7 +54,7 @@ static void on_file_destroy_cb(const GuestFileDescription *file) {
     kernel_epoll_on_file_destroy(&win_epoll, file);
 }
 
-static void init_hooks(GuestFdTable *files, KernelBlockHooks hooks) {
+void windows_events_init_hooks(GuestFdTable *files, KernelBlockHooks hooks) {
     KernelHostPollOps host_poll = {
         .is_host_socket = win_is_host_socket,
         .poll_other = win_poll_other,
@@ -70,7 +72,7 @@ void windows_events_init(GuestFdTable *files, SRWLOCK *fd_lock, SRWLOCK *memory_
         .lock_after_sleep = legacy_lock,
         .ctx = &legacy_locks,
     };
-    init_hooks(files, hooks);
+    windows_events_init_hooks(files, hooks);
 }
 
 int windows_events_is_virtual(GuestFdResource resource) {

@@ -251,6 +251,9 @@ void kernel_syscall_exit(KernelTask *task, uint64_t number, int64_t result) {
     const GuestAbi *abi = task->process->abi;
     abi->syscall_return(regs, result);
     GuestRestart restart = abi->restart_kind(number);
+    // Delivery reads and changes the dispositions (SA_RESETHAND): the call's locks grow to the
+    // SIGNAL class for it, and the host lets go of them all after this (kernel_lock_release).
+    if (kernel_signal_deliverable(task)) kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
     deliver(task, regs, number, result == -LINUX_EINTR && restart != GUEST_RESTART_NEVER, restart);
 }
 
