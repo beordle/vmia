@@ -1083,7 +1083,8 @@ static int restore_thread(KernelSnapshotRestore *restore, SnapshotReader *in) {
         return error;
     }
     task->tid = (int32_t)record.tid; // the process table's (restore_process_table)
-    task->signal_mask = mask & ~KERNEL_SIGNAL_UNBLOCKABLE;
+    task->signal_mask = 0;
+    kernel_signal_swap_mask(task, mask); // the host catches what it blocks and the guest ignores
     task->saved_mask = saved_mask;
     task->has_saved_mask = has_saved_mask;
     task->altstack = altstack;

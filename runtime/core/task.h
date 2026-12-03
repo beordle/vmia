@@ -17,6 +17,7 @@
 
 struct GuestAbi;
 struct Instance;
+struct KernelStopWait;
 struct KernelThreadBlocker;
 
 typedef struct KernelProcess {
@@ -60,12 +61,19 @@ typedef struct KernelProcess {
     // execve ends. Under the locks of the SIGNAL class (core/kernel_lock.h: `big`, or `files` in
     // fine mode).
     struct KernelTask *tasks;
-    // While a thread waits for the others to stop (kernel_signal_stop_others: execve, a
-    // snapshot's freeze): woken as each leaves the list or parks. Under the same locks.
-    struct KernelThreadBlocker *stop_waiter;
+    // While threads wait for the others to stop (kernel_signal_stop_others: execve, a snapshot's
+    // freeze), the innermost of their waits, each linked to the one it began within: all are
+    // woken as a thread leaves the list or parks. Under the same locks.
+    struct KernelStopWait *stop_waiter;
     // Set when a process-directed signal arrived at a thread that blocks it: the next thread that
     // delivers signals passes it on to one that does not (kernel_signal_post).
     _Atomic uint32_t forward_signals;
+    // The signals the guest ignores, and those of them the host catches all the same since a
+    // thread blocks them (core/sys_signal.c, "What the host catches"); a spin lock orders what
+    // the host is told (HostProc.route_signal).
+    _Atomic uint64_t ignored;
+    _Atomic uint64_t ignored_caught;
+    _Atomic uint32_t routes_lock;
     // Set while the host stops every thread for a snapshot (KERNEL_STOP_PARK, kernel_signal_thaw).
     _Atomic uint32_t freezing;
     // The locks its system calls take (core/kernel_lock.h). Zeroed, they are in

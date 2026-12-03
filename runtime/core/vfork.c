@@ -59,8 +59,9 @@ void *kernel_vfork_finish(KernelTask *task, GuestFdTable *files, int64_t *result
     task->tid = parent->tid;
     guest_fd_table_restore(files, &parent->files);
     memcpy(process->actions, parent->actions, sizeof(parent->actions));
-    kernel_signal_route_all(process); // the child changed the host's routes with its dispositions
     task->signal_mask = parent->signal_mask;
+    // The child changed the host's routes with its dispositions and its mask.
+    kernel_signal_route_all(process);
     process->abi->context_load(task->regs, parent->regs);
     return release(parent);
 }

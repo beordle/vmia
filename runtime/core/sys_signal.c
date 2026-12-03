@@ -4,6 +4,8 @@
 #include "waiter.h"
 #include "../abi/guest_abi.h"
 
+#include <stdatomic.h>
+
 enum { SIG_BLOCK_, SIG_UNBLOCK_, SIG_SETMASK_ };
 enum { SIGSEGV_ = 11, SIGCHLD_ = 17, SIGCONT_ = 18, SIGTSTP_ = 20, SIGTTIN_ = 21, SIGTTOU_ = 22,
        SIGURG_ = 23, SIGWINCH_ = 28 };
@@ -16,14 +18,67 @@ static int ignored_by_default(int signal) {
     return signal == SIGCHLD_ || signal == SIGCONT_ || signal == SIGURG_ || signal == SIGWINCH_;
 }
 
+// ---- What the host catches ----------------------------------------------------------------------
+//
 // The host catches every signal the guest does not ignore, the ones with a default action
-// included: the kernel decides what they do when they arrive (kernel_signal_post), since a
-// thread that blocks one keeps it pending.
-static void route(KernelProcess *process, int signal) {
+// included: the kernel decides what they do when they arrive (kernel_signal_post). It may drop
+// one the guest ignores, but not while a thread blocks it: Linux keeps that pending (sig_ignored),
+// for sigtimedwait, a signalfd or a handler set before it is unblocked. KernelProcess.ignored is
+// the ignored set and KernelProcess.ignored_caught the part of it the host catches all the same.
+// A thread that blocks an ignored signal the host drops has it caught (kernel_signal_swap_mask:
+// nothing more on the hot path than a fence, and only when the mask grows); a change of the
+// disposition looks at every thread's mask again (route). Under routes_lock, so that the host is
+// told in the order the decisions are made.
+
+static void lock_routes(KernelProcess *process) {
+    uint32_t idle = 0;
+    while (!atomic_compare_exchange_weak(&process->routes_lock, &idle, 1)) idle = 0;
+}
+
+static void unlock_routes(KernelProcess *process) { atomic_store(&process->routes_lock, 0); }
+
+static void tell_host(const KernelProcess *process, int signal, HostSignalRoute how) {
     const Host *host = process->host;
-    if (host && host->proc && host->proc->route_signal)
-        host->proc->route_signal(signal, kernel_signal_action(process, signal)->handler == KERNEL_SIG_IGN ?
-                                         HOST_SIGNAL_IGNORE : HOST_SIGNAL_CATCH);
+    if (host && host->proc && host->proc->route_signal) host->proc->route_signal(signal, how);
+}
+
+// The signals a thread of the process blocks, as far as the host lists them (KernelProcess.tasks).
+static uint64_t blocked_by_any(const KernelProcess *process) {
+    uint64_t blocked = 0;
+    for (const KernelTask *task = process->tasks; task; task = task->next_task) blocked |= task->signal_mask;
+    return blocked;
+}
+
+// Tells the host what to do with `signal` after its disposition changed. Under the SIGNAL class's
+// locks, which keep the thread list.
+static void route(KernelProcess *process, int signal) {
+    uint64_t bit = signal_bit(signal);
+    int ignored = kernel_signal_action(process, signal)->handler == KERNEL_SIG_IGN;
+    lock_routes(process);
+    if (ignored) atomic_fetch_or(&process->ignored, bit);
+    else atomic_fetch_and(&process->ignored, ~bit);
+    // A thread that blocks it after this finds it ignored (kernel_signal_swap_mask); one that
+    // blocked it before is in its mask here.
+    atomic_thread_fence(memory_order_seq_cst);
+    uint64_t caught = atomic_load(&process->ignored_caught);
+    // Without a thread list, a thread's own mask has it caught until the next disposition.
+    if (!ignored || (process->tasks && !(blocked_by_any(process) & bit))) caught &= ~bit;
+    else if (process->tasks) caught |= bit;
+    atomic_store(&process->ignored_caught, caught);
+    tell_host(process, signal, ignored && !(caught & bit) ? HOST_SIGNAL_IGNORE : HOST_SIGNAL_CATCH);
+    unlock_routes(process);
+}
+
+// The thread began to block `added`: the ignored ones among them the host drops it now catches.
+static void catch_blocked(KernelProcess *process, uint64_t added) {
+    atomic_thread_fence(memory_order_seq_cst); // the mask is stored: route sees it, or this sees it ignored
+    if (!(added & atomic_load(&process->ignored) & ~atomic_load(&process->ignored_caught))) return;
+    lock_routes(process);
+    uint64_t newly = added & atomic_load(&process->ignored) & ~atomic_load(&process->ignored_caught);
+    atomic_fetch_or(&process->ignored_caught, newly);
+    for (int signal = 1; signal <= 64; ++signal)
+        if (newly & signal_bit(signal)) tell_host(process, signal, HOST_SIGNAL_CATCH);
+    unlock_routes(process);
 }
 
 void kernel_signal_route_all(KernelProcess *process) {
@@ -65,6 +120,8 @@ int64_t kernel_sigprocmask(KernelTask *task, uint64_t how, uint64_t set, uint64_
 uint64_t kernel_signal_swap_mask(KernelTask *task, uint64_t mask) {
     uint64_t previous = task->signal_mask;
     task->signal_mask = mask & ~KERNEL_SIGNAL_UNBLOCKABLE;
+    uint64_t added = task->signal_mask & ~previous;
+    if (added) catch_blocked(task->process, added);
     return previous;
 }
 
@@ -363,33 +420,42 @@ static void stop_others(KernelTask *task, KernelStopHow how) {
     signals_changed(process);
 }
 
+// A wait of kernel_signal_stop_others, within the one that was going on when it began, if any:
+// an execve during a freeze.
+typedef struct KernelStopWait {
+    KernelThreadBlocker changed;
+    struct KernelStopWait *outer;
+} KernelStopWait;
+
 int kernel_signal_stop_others(KernelTask *task, KernelStopHow how) {
     // A thread may not see an interrupt that comes before its host call starts to sleep: the ones
     // still running are interrupted again after this long.
     enum { KICK_AGAIN_NS = 10 * 1000 * 1000 };
     KernelProcess *process = task->process;
     if (task->exiting) return -LINUX_EINTR;
-    // A stop that begins while another waits (an execve during a freeze) takes the wakes until it
-    // is done; the outer one still looks again every KICK_AGAIN_NS.
-    KernelThreadBlocker changed, *outer = process->stop_waiter;
-    kernel_blocker_init(&changed);
-    process->stop_waiter = &changed;
+    KernelStopWait wait = {.outer = process->stop_waiter};
+    kernel_blocker_init(&wait.changed);
+    process->stop_waiter = &wait;
     stop_others(task, how);
     while (!task->exiting && !all_stopped(task, how)) {
         // Reset under the list's locks: a thread that leaves or parks after this wakes the wait.
-        kernel_blocker_reset(&changed);
+        kernel_blocker_reset(&wait.changed);
         kernel_block_begin(task);
-        int woken = kernel_blocker_wait_until(&changed, kernel_clock_monotonic_ns() + KICK_AGAIN_NS);
+        int woken = kernel_blocker_wait_until(&wait.changed, kernel_clock_monotonic_ns() + KICK_AGAIN_NS);
         kernel_block_end(task);
         if (woken == -LINUX_ETIMEDOUT && !task->exiting) stop_others(task, how);
     }
-    process->stop_waiter = outer;
-    kernel_blocker_destroy(&changed);
+    // Either may end first (an execve's, while the freeze it began within waits for its thread to
+    // park): this one leaves the chain wherever it is in it, under the list's locks.
+    KernelStopWait **link = &process->stop_waiter;
+    while (*link != &wait) link = &(*link)->outer;
+    *link = wait.outer;
+    kernel_blocker_destroy(&wait.changed);
     return task->exiting ? -LINUX_EINTR : 0;
 }
 
 void kernel_signal_stop_woken(KernelProcess *process) {
-    if (process->stop_waiter) kernel_blocker_signal(process->stop_waiter, 0);
+    for (KernelStopWait *wait = process->stop_waiter; wait; wait = wait->outer) kernel_blocker_signal(&wait->changed, 0);
 }
 
 void kernel_signal_freeze(KernelTask *freezer) { kernel_signal_stop_others(freezer, KERNEL_STOP_PARK); }

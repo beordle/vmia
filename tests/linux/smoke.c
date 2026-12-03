@@ -1573,6 +1573,40 @@ static void check_signals(void) {
     int timed_out = sigtimedwait(&waited_for, &got, &short_time) == -1 && errno == EAGAIN;
     sigprocmask(SIG_SETMASK, &mask, NULL);
     report("signal-sigtimedwait", first && in_order && timed_out, "sigtimedwait");
+
+    // An ignored signal another process sends waits while the receiver blocks it, as one not
+    // ignored does: sigwaitinfo takes it. SIGCHLD too, which a child's end then does not send.
+    sigset_t ignored_set;
+    sigemptyset(&ignored_set);
+    sigaddset(&ignored_set, SIGUSR1);
+    sigaddset(&ignored_set, SIGCHLD);
+    signal(SIGUSR1, SIG_IGN);
+    signal(SIGCHLD, SIG_IGN);
+    sigprocmask(SIG_BLOCK, &ignored_set, &mask);
+    int sent[2];
+    pid = pipe(sent) == 0 ? fork() : -1;
+    if (pid == 0) {
+        kill(getppid(), SIGUSR1);
+        kill(getppid(), SIGCHLD);
+        _exit(write(sent[1], "k", 1) == 1 ? 0 : 1);
+    }
+    close(sent[1]);
+    char sent_mark = 0;
+    int sends = read(sent[0], &sent_mark, 1) == 1;
+    close(sent[0]);
+    struct timespec patience = {2, 0};
+    siginfo_t first_info = {0}, second_info = {0};
+    int first_signal = sigtimedwait(&ignored_set, &first_info, &patience);
+    int second_signal = sigtimedwait(&ignored_set, &second_info, &patience);
+    // The child is reaped as it ends: waitpid waits for that, and finds no child.
+    int reaped = waitpid(pid, NULL, 0) == -1 && errno == ECHILD;
+    sigprocmask(SIG_SETMASK, &mask, NULL);
+    signal(SIGCHLD, SIG_DFL);
+    signal(SIGUSR1, SIG_DFL);
+    report("signal-ignored-blocked",
+           pid > 0 && sends && first_signal == SIGUSR1 && first_info.si_code == SI_USER && first_info.si_pid == pid &&
+               second_signal == SIGCHLD && second_info.si_code == SI_USER && second_info.si_pid == pid && reaped,
+           "an ignored signal sent while blocked was lost");
     signal(SIGUSR1, SIG_DFL);
     signal(SIGUSR2, SIG_DFL);
 }

@@ -112,8 +112,8 @@ typedef enum {
 // left (KERNEL_STOP_END) or is parked or ending (KERNEL_STOP_PARK); -EINTR when another thread's
 // execve ends `task` meanwhile: the dispatcher then ends it.
 int kernel_signal_stop_others(KernelTask *task, KernelStopHow how);
-// A thread left the list or parked: a kernel_signal_stop_others waiting looks again. Under the
-// thread list's locks.
+// A thread left the list or parked: every kernel_signal_stop_others waiting looks again (two wait
+// at once when an execve's begins during a freeze's). Under the thread list's locks.
 void kernel_signal_stop_woken(KernelProcess *process);
 
 // Snapshots (core/snapshot.h): kernel_signal_stop_others(freezer, KERNEL_STOP_PARK), after which
