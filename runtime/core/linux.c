@@ -961,10 +961,10 @@ static int64_t epoll_wait_guest(KernelTask *task, const GuestHost *host,
     GuestFdEvent stack_events[64];
     GuestFdEvent *events = (size_t)limit <= 64 ? stack_events : malloc((size_t)limit * sizeof(*events));
     if (!events) return -LINUX_ENOMEM;
-    uint64_t previous = set_mask ? kernel_signal_swap_mask(task, mask) : 0;
+    if (set_mask) kernel_signal_wait_mask_begin(task, mask);
     int64_t count = host->events->wait((int)(uint32_t)args[0], events, (size_t)limit,
                                         (int)(uint32_t)args[3]);
-    if (set_mask) kernel_signal_swap_mask(task, previous);
+    if (set_mask) kernel_signal_wait_mask_end(task, count);
     if (count <= 0) {
         if (events != stack_events) free(events);
         return count;
@@ -1030,9 +1030,9 @@ static int64_t poll_guest(KernelTask *task, const GuestHost *host,
         }
         memcpy(fds, guest_memory_data(memory, address.value), bytes);
     }
-    uint64_t previous = set_mask ? kernel_signal_swap_mask(task, sigmask) : 0;
+    if (set_mask) kernel_signal_wait_mask_begin(task, sigmask);
     int64_t result = host->events->poll(fds, count, &remaining);
-    if (set_mask) kernel_signal_swap_mask(task, previous);
+    if (set_mask) kernel_signal_wait_mask_end(task, result);
     if (result >= 0 && bytes) {
         if (guest_memory_prefix(memory, address, bytes, GUEST_WRITE) != bytes) {
             result = -LINUX_EFAULT;
@@ -1089,9 +1089,9 @@ static int64_t select_fds(KernelTask *task, const GuestHost *host, const uint64_
         if (ev) fds[count++] = (GuestPollFd){.fd = fd, .events = ev, .revents = 0};
     }
 
-    uint64_t previous = mask ? kernel_signal_swap_mask(task, *mask) : 0;
+    if (mask) kernel_signal_wait_mask_begin(task, *mask);
     int64_t result = host->events->poll(fds, count, remaining_ns);
-    if (mask) kernel_signal_swap_mask(task, previous);
+    if (mask) kernel_signal_wait_mask_end(task, result);
     if (result < 0) {
         if (fds != stack_fds) free(fds);
         return result;

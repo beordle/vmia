@@ -516,6 +516,21 @@ static int open_section(WindowsAllocation *view, const MmSource *source, uint64_
                                            (DWORD)(view->mapped >> 32), (DWORD)view->mapped, NULL);
         return view->section ? 0 : -LINUX_ENOMEM;
     }
+    if (source->object) {
+        // A memory object's section (a tmpfs file's): a copy of the handle, which fork children
+        // inherit; its pages are committed as far as the file reaches (core/host_memory.h).
+        HANDLE process = GetCurrentProcess();
+        uint64_t page = host_page();
+        view->offset = offset;
+        view->section_size = source->length;
+        view->mapped = source->length > offset ? lesser(view->mapped, (source->length - offset + page - 1) & ~(page - 1)) : 0;
+        view->access = source->writable ? GUEST_READ | GUEST_WRITE | GUEST_EXEC : GUEST_READ | GUEST_EXEC;
+        if (!view->mapped) return 0;
+        if (!DuplicateHandle(process, (HANDLE)(uintptr_t)source->host_file, process, &view->section, 0, TRUE,
+                             DUPLICATE_SAME_ACCESS))
+            return -LINUX_ENOMEM;
+        return 0;
+    }
     HANDLE file = (HANDLE)(uintptr_t)source->host_file;
     LARGE_INTEGER length;
     if (!GetFileSizeEx(file, &length)) return -LINUX_EACCES;

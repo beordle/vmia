@@ -920,7 +920,7 @@ static int start_guest(const WindowsWorkerOptions *options) {
     DWORD previous;
     if (!stack || !VirtualProtect(stack, page, PAGE_NOACCESS, &previous)) return reject("cannot allocate the guest stack");
     stack += page; // below it, a guard page
-    memory->stack = (GuestRegion){{(uintptr_t)stack}, WIN_GUEST_STACK_SIZE, GUEST_READ | GUEST_WRITE};
+    memory->stack = (GuestRegion){.start = {(uintptr_t)stack}, .size = WIN_GUEST_STACK_SIZE, .permissions = GUEST_READ | GUEST_WRITE};
     GuestAddress entry, sp;
     int error = windows_image_build(&win_loader, &win_engine.program, &win_engine.image, stack, &entry, &sp);
     if (error == -LINUX_E2BIG) return reject("guest arguments exceed stack capacity");

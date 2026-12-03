@@ -112,6 +112,12 @@ typedef struct KernelFileOps {
     // passthrough open, core/fs/fuse/fusefs.c): what a mapping of the file maps
     // (guest_resource_host_file). Optional: NULL, or NULL returned, when there is none.
     const struct GuestFdResource *(*host_file)(void *obj);
+    // The host memory object that holds the file's bytes (core/host_memory.h), for a mapping of
+    // its first `end` bytes: a handle of it in this process, which stays valid while the open file
+    // does (*handle), the object's size (*capacity: what a view of it may cover), and the inode the
+    // mapping is of, which a snapshot records (GuestRegion.object, *inode, never 0). What a tmpfs
+    // file maps (core/fs/tmpfs.h). Optional: NULL, or -LINUX_ENODEV, for a file without one.
+    int (*memory_object)(void *obj, uint64_t end, int64_t *handle, uint64_t *capacity, uint64_t *inode);
     void (*close)(void *obj);
 } KernelFileOps;
 

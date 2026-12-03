@@ -128,11 +128,25 @@ broker a copy of the requester's handle (Linux: the descriptor travels with the 
 `SCM_RIGHTS`; Windows: `DuplicateHandle` from the requester) and answers its id; `FETCH` (3)
 gives the requester a copy of a hold (bit 0 of `reserved`: release it too); `RELEASE` (4) closes
 the broker's copy. The table is `KernelBrokerHolds` in core/broker.c (`KERNEL_BROKER_HOLDS` =
-4096 handles, `ENOBUFS` beyond; ids never reused within an instance); the members are
+32768 handles, `ENOBUFS` beyond; ids never reused within an instance); the members are
 `Instance.hold_handle`, `.fetch_handle` and `.release_handle`, and the broker's own `Instance`
 releases into its table directly (a dead process's in-flight files are released by whoever
 reports the death, the broker included). FUSE `BACKING_OPEN`/`BACKING_CLOSE` and `SCM_RIGHTS`
 use the same hold.
+
+**Memory objects.** The bytes of the instance's tmpfs files (`/dev/shm`, and Windows' `/tmp` and
+root tmpfs; core/fs/tmpfs.h, 03-files.md "tmpfs") are host memory objects (core/host_memory.h): a
+memfd on Linux (a deleted temporary file where there is none), a pagefile-backed section made with
+`SEC_RESERVE` on Windows, a deleted temporary file on macOS. They must outlive the process that
+made them, and every member must be able to open them, so they are holds: the member that makes
+one (`host_memory_create`) gives the broker a copy with `HOLD`, and the node's record in the shared
+tmpfs store (`KernelInstanceShared.tmpfs`) names the object by the hold's id; another member
+`FETCH`es it once (without releasing) and keeps the handle and a view until the store says the
+object was dropped; the member that drops it (the file deleted and closed, or moved to a larger
+object) `RELEASE`s the hold (members' handles and mappings keep the object alive, as an unlinked
+file's mapping does on Linux). So every tmpfs file with bytes takes one hold, which is why the
+table is as large as it is. A worker without a broker (macOS, Windows ARM64) keeps a store of its
+own and its objects itself.
 
 The member's implementation is host code in the calling member, beside the process table's host
 part: it translates `from` to a host process through the process table (`kernel_ptable_get`;

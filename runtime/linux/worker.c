@@ -7,7 +7,7 @@
 // ELFRUN_CONTROL names a FIFO on which the worker takes commands, such as "snapshot FILE"; a
 // snapshot continues in another worker with --restore (see "Snapshots" below).
 //
-// ELFRUN_ENGINE=aot|shadow chooses the engine's mode (aot by default); ELFRUN_INSN_POLICY sets
+// ELFRUN_ENGINE=aot|aot-wait|shadow chooses the engine's mode (aot by default); ELFRUN_INSN_POLICY sets
 // what the engine does with host-revealing instructions (x86_insn_policy_parse), for
 // example ELFRUN_INSN_POLICY=cpuid=emulate,rdtsc=emulate,rdrand=forbid; ELFRUN_CPU names the
 // CPU baseline the guest is shown, for example ELFRUN_CPU=x86-64-v2. The engine reads all three
@@ -78,6 +78,7 @@
 #include "host_process.h"
 #include "memory.h"
 #include "program.h"
+#include "syscall_filter.h"
 #include "../abi/guest_abi.h"
 #include "../abi/x86_64/context.h"
 #include "../core/abi_wire.h"
@@ -271,6 +272,15 @@ static int64_t map(const uint64_t args[6]) {
     // The host file holds the pages (a FUSE passthrough open's is its backing file); the guest's
     // open file is what the engine looks at for an ELF image.
     MmSource source = {.host_file = host_file_fd(guest_resource_host_file(file)), .file = file};
+    // A file whose bytes are a memory object (a tmpfs file) maps the object: a memfd.
+    if (source.host_file < 0 && file->ops && file->ops->memory_object) {
+        int64_t handle;
+        uint64_t end = args[5] > UINT64_MAX - args[1] ? UINT64_MAX : args[5] + args[1];
+        uint64_t capacity;
+        int error = file->ops->memory_object(file->metadata, end, &handle, &capacity, &source.object);
+        if (error) return error;
+        source.host_file = handle;
+    }
     if (source.host_file < 0) return -LINUX_ENODEV;
     return linux_memory_map(&worker.space, args, &source);
 }
@@ -289,6 +299,16 @@ static int64_t arch_control(LinuxGuestThread *thread, uint64_t code, uint64_t ar
         // ARCH_SET_GS and the rest: the engine keeps its thread block in the GS base.
         return -LINUX_EINVAL;
     }
+}
+
+// Whether the host kernel keeps its clocks on the TSC: it found the TSC synchronized between CPUs
+// and steady, so the vDSO's clocks may read it too (x86_shadow_vdso_counter).
+static int host_keeps_time_on_tsc(void) {
+    char source[16] = {0};
+    int fd = open("/sys/devices/system/clocksource/clocksource0/current_clocksource", O_RDONLY | O_CLOEXEC);
+    ssize_t count = fd < 0 ? -1 : read(fd, source, sizeof(source) - 1);
+    if (fd >= 0) close(fd);
+    return count >= 3 && !strcmp(source, "tsc\n");
 }
 
 static int sample_clock(uint32_t clock, int resolution, int64_t value[2]) {
@@ -490,8 +510,16 @@ static void route_signal(int signal, HostSignalRoute route) {
 }
 
 // The host's default action, which is Linux's: the signal is raised on this thread with it.
-// Returns once the process is continued, when the action was to stop it.
+// Returns once the process is continued, when the action was to stop it. A stop is SIGSTOP's:
+// the host drops SIGTSTP, SIGTTIN and SIGTTOU in a host group it sees as orphaned, which every
+// worker's is when the instance runs as a host session leader's (setsid), whatever the guest's
+// groups are. The kernel decided to stop, and reports the guest's signal (kernel_ptable_stopping).
 static void default_action(int signal) {
+    if (signal == SIGTSTP || signal == SIGTTIN || signal == SIGTTOU) signal = SIGSTOP;
+    if (signal == SIGSTOP) {
+        syscall(SYS_tgkill, getpid(), gettid(), SIGSTOP);
+        return;
+    }
     HostSigaction action = {.handler = SIG_DFL}, previous;
     host_sigaction(signal, &action, &previous);
     uint64_t unblock = UINT64_C(1) << (signal - 1), mask;
@@ -943,12 +971,28 @@ static int64_t start_thread(WorkerThread *child) {
     return start.tid;
 }
 
+// The process ends: the engine finishes what it does for later runs first (LinuxEngine.finish).
+static void finish_engine(void) {
+    if (worker.engine->finish) worker.engine->finish();
+}
+
+// The process ends: what it holds of the instance's tmpfs goes first (a host exit closes no guest
+// file), then the engine finishes.
+static _Noreturn void exit_process(int status) {
+    kernel_vfs_exit(&worker.vfs);
+    finish_engine();
+    _exit(status);
+}
+
 // The calling guest thread ends. The last thread to end ends the process.
 static _Noreturn void exit_thread(LinuxGuestThread *thread, int status) {
     KernelTask *task = &worker_thread(thread)->task;
     kernel_lock_acquire(task, KSYS_LOCK_ALL);
     kernel_task_exit(task); // its robust list first, as Linux's mm_release
-    if (worker.live_threads == 1) _exit(status);
+    if (worker.live_threads == 1) {
+        kernel_lock_release(task);
+        exit_process(status);
+    }
     --worker.live_threads;
     kernel_task_unlink(task);
     // CLONE_CHILD_CLEARTID: what pthread_join waits on, woken as Linux does (a shared futex).
@@ -1007,6 +1051,7 @@ static int64_t finish_vfork(KernelTask *task, int64_t pid) {
 // middle of a system call whose locks it holds.
 static void become_child_process(KernelTask *task, int32_t pid) {
     kernel_locks_after_fork(task);
+    guest_vdso_clock_forked();
     task_thread(task)->guest.tid = (uint32_t)gettid();
     worker.live_threads = 1;
     kernel_task_alone(task);
@@ -1179,6 +1224,7 @@ static const GuestHost host = {
 // that another thread's execve ends (GUEST_EXIT_THREAD).
 static void handle_syscall(LinuxGuestThread *thread, GuestSyscall *call) {
     KernelTask *task = &worker_thread(thread)->task;
+    guest_vdso_clock_tick(); // the vDSO's clocks kept current, before the call takes any lock
     GuestSyscallResult result = linux_x86_64_syscall(task, &host, call);
     if (result.exited && kernel_vfork_active(&worker.process)) {
         // A vfork child that exits becomes a process only to end with its status.
@@ -1191,7 +1237,7 @@ static void handle_syscall(LinuxGuestThread *thread, GuestSyscall *call) {
         kernel_signal_park(task, call->regs); // a snapshot is being taken (take_snapshot)
     }
     kernel_lock_release(task);
-    if (result.exited == GUEST_EXIT_PROCESS) _exit((int)result.value);
+    if (result.exited == GUEST_EXIT_PROCESS) exit_process((int)result.value);
     if (result.exited == GUEST_EXIT_THREAD) exit_thread(thread, (int)result.value);
 }
 
@@ -1345,6 +1391,8 @@ static void mount_file_systems(void) {
     worker.vfs.proc.instance = &worker.instance.instance;
     worker.vfs.dev.open_terminal = open_terminal;
     if (kernel_vfs_mount(&worker.vfs, files)) fail("cannot mount the kernel's file systems");
+    // /dev/shm is the instance's: every process of it sees the same files.
+    if (kernel_vfs_join(&worker.vfs, &worker.instance.instance)) fail("cannot mount /dev/shm");
     if (dir_fs_init(&worker.devices, "/dev", &kernel_block_hooks)) fail("cannot open the host's /dev");
     worker.host_devices = (KernelMount){
         .prefix = "/dev", .ops = &dir_fs_ops, .fs = &worker.devices, .root = dir_fs_root(&worker.devices)};
@@ -1669,6 +1717,12 @@ static void start_restored_threads(void) {
     restoring.threads = NULL;
 }
 
+// The worker's system call filter (linux/syscall_filter.h), once its setup is done and before the
+// runs.
+static void install_filter(void) {
+    if (linux_syscall_filter_install()) fail("cannot install the system call filter (ELFRUN_UNSAFE_NO_SECCOMP=1 runs without it)");
+}
+
 int main(int argc, char **argv) {
     int restore = argc == 3 && !strcmp(argv[1], "--restore");
     if (argc < 2 || (!restore && argv[1][0] == '-' && argv[1][1] == '-')) {
@@ -1715,12 +1769,15 @@ int main(int argc, char **argv) {
         .sent_signal = catch_signal,
     };
     configure_engine(&config, restore);
+    GuestVdsoCounter counter = x86_shadow_vdso_counter(&config.insn_policy, NULL, host_keeps_time_on_tsc());
+    guest_vdso_clock_setup(&counter);
     if (restore) {
         restore_snapshot(argv[2], &config.insn_policy);
         guest_isa = config.insn_policy.isa;
         worker.engine = start_engine(&config);
         start_restored_threads();
         start_control();
+        install_filter();
         run_thread(&worker.main_thread, NULL, NULL);
         pthread_exit(NULL);
     }
@@ -1747,6 +1804,7 @@ int main(int argc, char **argv) {
     worker.live_threads = 1;
     kernel_task_link(&worker.main_thread.task);
     start_control();
+    install_filter();
 
     run_thread(&worker.main_thread, &program, NULL);
     // The main thread ended and others go on: the process ends with the last of them.

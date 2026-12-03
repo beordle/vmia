@@ -16,6 +16,7 @@
 #include "dcache.h"
 #include "fd_table.h"
 #include "fs/fuse/conn.h"
+#include "fs/tmpfs.h"
 #include "host_sync.h"
 #include "lease.h"
 #include "mount_space.h"
@@ -113,6 +114,10 @@ struct Instance {
     // (macOS) or none.
     KernelUnix *unix_sockets;
     KernelWake *wake;
+    // The tmpfs records every process of the instance shares (core/fs/tmpfs.h): every tmpfs the
+    // workers mount is one of its mounts, by name. NULL where the instance has no shared memory:
+    // each process then keeps its tmpfs to itself.
+    KernelTmpStore *tmpfs;
     // The journal of changes to names the directory entry cache keeps (core/dcache.h), through
     // which a process hears of what the others changed. NULL where the instance has no shared
     // memory: core/ then trusts no file system's names but an immutable one's.
@@ -131,8 +136,9 @@ struct Instance {
 //
 // Layout: every record first, then, last and in a type of its own (KernelChannelPayloads), the
 // channels' message bytes, which a process attaches separately (kernel_channels_attach). Those
-// are transient: no snapshot ever saves them. Today a snapshot saves `processes` and `dns`, and
-// refuses while a runtime mount exists (core/snapshot.c); one that saves more records stops
+// are transient: no snapshot ever saves them. Today a snapshot saves `processes`, `dns` and the
+// files of the tmpfs mounts of `tmpfs` (not the records' bytes), and refuses while a runtime mount
+// exists (core/snapshot.c); one that saves more records stops
 // before `payloads`, because freezing drains or requeues every message first
 // (refactor/12-fuse.md, section 10), and a restored instance starts with them zeroed.
 typedef struct {
@@ -149,6 +155,7 @@ typedef struct {
     KernelUnixData unix_data;
     KernelKeepers keepers; // host state, which no snapshot saves
     KernelLeaseTable leases;
+    KernelTmpStore tmpfs;
     KernelDcacheJournal dcache; // host state too: what the directory entry caches forget
     // Transient, and last: see above.
     KernelChannelPayloads payloads;

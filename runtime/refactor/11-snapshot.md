@@ -49,23 +49,24 @@ elfrun run --mount /=C:\vm\root --restore C:\vm\app.snap
 | --- | --- | --- | --- |
 | HEADER | 1 | 1 | guest 架构、guest 页大小、CPU 模型（`GuestCpuModel`：格式、架构、基线、u32 特性字个数和特性字）、指令集是否强制执行（`X86IsaPolicy.enforced`）。第 0 版的特性字固定 6 个，不带个数；读者遇到本构建没有的非零特性字时拒绝 |
 | CLOCK | 2 | 0 | 拍摄时 guest 的单调时间和实时时间 |
-| REGION | 3 | 0 | 一个映射：起点、大小、权限（`GUEST_*` 位，记录在快照里，永不重编号） |
+| REGION | 3 | 0 | 一个映射：起点、大小、权限（`GUEST_*` 位，记录在快照里，永不重编号）、是否栈；然后（在末尾增长的字段，旧构建的记录没有，读作 0）u8 映射的是什么：0 是内存，页在其后的 PAGES 里；1 是 tmpfs 文件的共享映射（`REGION_TMPFS_FILE`）：tmpfs 的挂载名、inode 号、区域起点在文件里的偏移，不写页 |
 | PAGES | 4 | 0 | 一段页的内容（最多 64 页一节）；不在任何一段里的页为零 |
-| PROCESS | 5 | 0 | pid、vDSO 的 sigreturn 地址、信号处置表、进程级待决信号（siginfo 逐字段写）、umask、cwd、brk、comm、exe、cmdline、fd 软上限 |
+| PROCESS | 5 | 0 | pid、vDSO 的 sigreturn 地址、信号处置表、进程级待决信号（siginfo 逐字段写）、umask、cwd、brk、comm、exe、cmdline、fd 软上限；末尾增长：worker 维护的 vDSO 页的基址（u64）和版本（u32），没有则为 0（旧快照没有这两项，恢复时不维护页，guest 的时钟走系统调用） |
 | PROCESS_TABLE | 6 | 1 | 实例的进程表，逐记录写（见"进程表和身份"，格式在 `core/snapshot_process_table.h`）；第 0 版是表的内存 |
 | MOUNT | 7 | 0 | 一个挂载点：前缀、文件系统种类、身份 |
 | FILE | 8 | 0 | 一个打开文件描述：种类字（种类和记录的版本）和该种类的记录 |
 | DESCRIPTOR | 9 | 0 | 一个 fd：编号、指向哪个 FILE、`FD_CLOEXEC` |
 | THREAD | 10 | 0 | 一个线程：tid、TLS、`clear_child_tid`、寄存器记录（自带格式号，见"线程"）、信号掩码、备用栈、线程级待决信号 |
 | DNS_MAP | 11 | 0 | 实例的 fake-ip 名字表（`core/net/dns_map.h`）：两个地址池，然后每个名字的编号和名字，以编号 0 结尾；只在表有地址池时写 |
+| TMPFS | 12 | 0 | 一个 tmpfs 的文件（`core/fs/tmpfs.h`，`kernel_tmpfs_snapshot_save`）：挂载名，然后每个节点（根在前，再按各目录的顺序深度优先，一个节点只写一次，最后是没有名字但还有进程打开着的普通文件）：u64 inode 号、u32 模式、u32 uid、u32 gid、atime/mtime/ctime（各 i64 秒和 i64 纳秒）、u64 大小；符号链接接目标的字节，普通文件接若干段不全为零的页（u64 偏移、u64 长度、字节），以长度 0 结束；以 inode 号 0 结束。然后每个名字：u64 目录的 inode 号、u64 节点的 inode 号、名字，以目录 inode 号 0 结束。每个挂载的 tmpfs 一节（自己挂的，或 overlay 的上层），必需节 |
 
 本构建写的每一节都是必需节。
 
-保存顺序：HEADER、CLOCK、REGION/PAGES、PROCESS、PROCESS_TABLE、DNS_MAP、MOUNT、FILE、DESCRIPTOR、THREAD、END。恢复时按依赖顺序处理：内存先以可写方式映射并填入内容，最后才设成记录的权限；文件全部建好后再处理 epoll 之类引用其他文件的对象（`link`）。
+保存顺序：HEADER、CLOCK、TMPFS、REGION/PAGES、PROCESS、PROCESS_TABLE、DNS_MAP、MOUNT、FILE、DESCRIPTOR、THREAD、END（TMPFS 在前：共享映射和打开的文件按 inode 指向它的文件）。恢复时按依赖顺序处理：内存先以可写方式映射并填入内容，最后才设成记录的权限；文件全部建好后再处理 epoll 之类引用其他文件的对象（`link`）。
 
 ## 保存什么
 
-**内存。** 每个映射写一个 REGION。内容只写碰过且不全为零的页：Linux worker 用 `/proc/self/pagemap` 判断哪些页从未碰过（`linux_memory_untouched`，第 62、63 位），这些页和全零页都不写。保存时暂时给不可读的页加上读权限。私有文件映射按内容保存，恢复成匿名内存；**共享文件映射会被拒绝**（"a shared file mapping at 0x...: shared file mappings are not saved"：文件的内容不在快照里，而恢复的映射必须仍是那个文件的视图，写入要到达文件）。共享匿名映射（`MAP_SHARED|MAP_ANONYMOUS`、SysV 共享内存）按内容保存，恢复成共享映射（`MM_SHARED`）：Linux 上是共享的匿名内存，Windows 上是页文件 section 的视图（`windows/memory.c`）。Windows 的视图以 64 KiB 粒度为单位、占满它碰到的粒度，所以一个被 guest 切开的共享映射（`mprotect` 一部分、`munmap` 中间一页）的几段 REGION 若落在同样的粒度里，恢复时合成一次映射（`core/snapshot.c` 的 `shared_run_end`：后面的 REGION 只要是共享的、起点在已映射的粒度里，就并入），段之间的空隙在所有页写入后再 `unmap`；快照里只有一个进程，这几段原来是不是同一个对象看不出来。Linux worker 上 `MAP_FIXED` 放进共享映射粒度里的私有映射，Windows 放不下（`windows/memory.h`），恢复报 "cannot map guest memory at 0x...: its address is taken, or this host cannot place it there"。
+**内存。** 每个映射写一个 REGION。内容只写碰过且不全为零的页：Linux worker 用 `/proc/self/pagemap` 判断哪些页从未碰过（`linux_memory_untouched`，第 62、63 位），这些页和全零页都不写。保存时暂时给不可读的页加上读权限。私有文件映射按内容保存，恢复成匿名内存。tmpfs 文件的共享映射（`GuestRegion.object` 不为零）不写页：REGION 在每个映射都有的字段后面多写映射的是什么（种类 1，tmpfs 的挂载名、inode 号、区域起点在文件里的偏移），字节在那个 tmpfs 的 TMPFS 节里，恢复时把恢复出的文件的内存对象重新共享映射到原地址（`restore_object_region`），所以恢复后映射仍是文件的视图，写入到达文件，跨宿主也一样。其他共享文件映射（宿主文件的）**拍摄时拒绝**（"a shared file mapping at 0x...: only shared mappings of tmpfs files are saved"：文件的内容不在快照里，而恢复的映射必须仍是那个文件的视图，写入要到达文件）。共享匿名映射（`MAP_SHARED|MAP_ANONYMOUS`、SysV 共享内存）按内容保存，恢复成共享映射（`MM_SHARED`）：Linux 上是共享的匿名内存，Windows 上是页文件 section 的视图（`windows/memory.c`）。Windows 的视图以 64 KiB 粒度为单位、占满它碰到的粒度，所以一个被 guest 切开的共享映射（`mprotect` 一部分、`munmap` 中间一页）的几段 REGION 若落在同样的粒度里，恢复时合成一次映射（`core/snapshot.c` 的 `shared_run_end`：后面的 REGION 只要是共享的、起点在已映射的粒度里，就并入），段之间的空隙在所有页写入后再 `unmap`；快照里只有一个进程，这几段原来是不是同一个对象看不出来。Linux worker 上 `MAP_FIXED` 放进共享映射粒度里的私有映射，Windows 放不下（`windows/memory.h`），恢复报 "cannot map guest memory at 0x...: its address is taken, or this host cannot place it there"。
 
 **线程。** 寄存器按 guest 架构自己的布局编码（`GuestAbi.context_encode`）。x86-64 记录（格式 1）包含通用寄存器、一个特性字、512 字节的传统 FXSAVE 区，以及 XSAVE 的 2、5、6、7 号分量（AVX、AVX-512），分量位置按 CPUID 0xd 决定。aarch64 有自己的记录格式。guest 栈上未返回的信号帧随内存保存；帧的布局由记录的 CPU 模型决定（`kernel_signal_set_cpu`，恢复时按记录重设），具名基线的帧用标准格式的分量位置，所以在另一台宿主上 `rt_sigreturn` 读得回来。另外保存信号掩码、线程级待决信号（含 `siginfo`，按原顺序重新排队）、备用栈、TLS（`fs` 基址）和 `clear_child_tid`。引擎的翻译不保存：新宿主会重新翻译（AOT 缓存里已有的直接加载）。
 
@@ -117,7 +118,7 @@ u32 个数, 然后每个进程和线程一条嵌套记录：
 | procfs、sysfs、devfs | 各自的名字 | 无 | 总是相同 |
 | `/etc/hosts`、`/etc/hostname`、`/etc/resolv.conf`（网络身份的文件挂载，`core/fs/filemount.h`） | `etc-identity` | 文件名 | 内容由 `core/net/identity.h` 生成，各处相同，只需同名 |
 | imagefs | `imagefs` | 镜像的 sha256 | 必须是同一个镜像 |
-| tmpfs | `tmpfs` | — | 内容只在进程内存里，**拍摄被拒绝**："a tmpfs, whose files only this process's memory holds" |
+| tmpfs | `tmpfs` | 挂载名（`kernel_tmpfs_attach` 的名字：`/dev/shm`、`/tmp`、`/`） | 内容在 TMPFS 节里，恢复进恢复方同名的 tmpfs（必须是空的），inode 号不变；Linux 和 Windows 的 `/dev/shm` 同名，可以互相迁移 |
 | overlayfs（`core/fs/overlayfs.h`） | `overlay` | 各层的种类和身份，上层在前，逗号分隔（如 `dir:/up,dir:/rootfs`） | 每层都可重新绑定时整个 overlay 可重新绑定：Linux worker 的 `ELFRUN_ROOT_UPPER` 覆盖层恢复时照样给 `ELFRUN_ROOT` 和 `ELFRUN_ROOT_UPPER`（可以是别的目录，但内容应当是拍摄时的上层，打开的文件按路径重新打开）；否则身份要相同。有一层不能保存时拍摄被拒绝并说明是哪一层：Windows `--rootfs-writable` 的 tmpfs 上层是 "the overlay's upper layer is a tmpfs, ..."；Windows 的 `--rootfs-upper DIR` 以宿主目录为上层，可以拍，也可以接 Linux 的 overlay |
 
 **打开的文件。** 每个打开文件描述只写一次（多个 fd 共享同一描述时，恢复后仍共享），按种类恢复：
@@ -131,6 +132,7 @@ u32 个数, 然后每个进程和线程一条嵌套记录：
 | EPOLL | 5 | 每个关注项：目标 FILE 的序号、fd、事件、data | 所有文件建好后再关联 |
 | SIGNALFD | 6 | 掩码、打开标志 | 同值重建 |
 | PIPE | 7 | 预留给 `core/pipe.c` | 尚未实现 |
+| TMPFS | 9 | tmpfs 的文件（有名字或已删除）：挂载名、inode 号、偏移、打开标志 | 按 inode 在恢复出的同名 tmpfs 里打开（`kernel_tmpfs_open_node`）；已删除的文件恢复后仍没有名字，`nlink` 为 0 |
 | GENERATED | 8 | 生成的文件（`core/fs/kernfs.c` 的 blob：procfs、sysfs、`/etc` 的身份文件）：打开时生成的文本、偏移、inode、打开标志 | 原样重建，从原来的偏移继续读；和 Linux 不同，打开之后内容不再变化本来就是 blob 的语义 |
 | HOST_STREAM | 64 | worker 的哪个标准流（Linux 按 dev/ino 认出 fd 0–2；Windows 按 `GetStdHandle` 打开时的标记）、打开标志 | 绑定到新 worker 自己的标准流 |
 | HOST_PIPE | 65 | 管道的键、哪一端、打开标志，以及**管道里尚未读走的字节** | 一对新管道，两端按键配对，字节写回 |
@@ -147,7 +149,7 @@ guest 的 `CLOCK_MONOTONIC`、`_RAW`、`_COARSE` 和 `CLOCK_BOOTTIME` 等于宿�
 
 偏移只存在于 guest 时钟这一层，与宿主无关：快照里是 guest 时间，不是哪个宿主的时间，所以从 Linux 到 Windows（`QueryPerformanceCounter`）照样接得上。宿主的取样函数（Linux worker 的 `sample_clock`、`windows/win_hal.c` 的 `windows_sample_clock`）只给宿主时间，由 `linux_clock_operation` 加上偏移。
 
-凡是 guest 能看到的时间都走 `kernel_clock_monotonic_ns`：`clock_gettime`、vDSO 的数据页（`core/vdso.c` 把偏移计入 vvar 的单调时间基准）、模拟的 RDTSC（`linux/shadow.c` 的 `read_tsc`）、`/proc/uptime`、timerfd、futex 和带 `TIMER_ABSTIME` 的 `clock_nanosleep`。只有在调用以宿主时钟为准的宿主接口时才用 `kernel_clock_to_host` 换算（Linux worker 的 futex 和绝对睡眠）。
+凡是 guest 能看到的时间都走 `kernel_clock_monotonic_ns`：`clock_gettime`、vDSO 的数据页（`core/vdso.c` 把偏移计入 vvar 的单调时间基准；x86-64 的页由时钟维护者按 guest 时钟刷新，见下）、模拟的 RDTSC（`linux/shadow.c` 的 `read_tsc`）、`/proc/uptime`、timerfd、futex 和带 `TIMER_ABSTIME` 的 `clock_nanosleep`。只有在调用以宿主时钟为准的宿主接口时才用 `kernel_clock_to_host` 换算（Linux worker 的 futex 和绝对睡眠）。
 
 ## 冻结：所有线程停在安全点
 
@@ -198,13 +200,13 @@ Linux x86-64 worker 和 Windows x64 worker 写同一种快照，互相恢复。�
 | overlay，Windows 上层是目录、下层是 pack | Windows 同样的 overlay | 身份含 pack 的 sha256，要求相同；到 Linux 要 `ELFRUN_SNAPSHOT_REMAP=/` |
 | procfs、sysfs、devfs、`/etc` 身份文件 | 新 worker 自己的 | 总是相同 |
 
-Windows worker 的根是宿主目录（`--mount /=DIR`）时没有 `/tmp` 的 tmpfs，和 Linux worker 一样由那个目录提供，所以这样运行的进程可以拍，路径也和 Linux 上一致。
+Windows worker 的根是宿主目录（`--mount /=DIR`）时没有 `/tmp` 的 tmpfs，和 Linux worker 一样由那个目录提供，路径和 Linux 上一致。两边都有 `/dev/shm` 的 tmpfs，名字相同，所以它的文件跟着快照过去（TMPFS 节）；Windows 的 `/tmp` 和根的 tmpfs（名字 `/tmp`、`/`）在 Linux worker 上没有同名的 tmpfs，恢复时拒绝。
 
 **CPU。** 两个 worker 给恢复同样的宿主 CPU（`guest_cpu_host`）和同一个翻译器描述（`x86_isa_translator`）；core 检查记录的模型能否在这里运行（翻译器能模拟的特性算作有），并给出照记录持有的指令集（`KernelSnapshotRestore.isa`），worker 用 `x86_insn_policy_set_cpu` 装上，guest 看到的仍是记录的模型。跨主机请用具名基线（`--cpu=x86-64-v2`、`ELFRUN_CPU=x86-64-v2`）。信号帧也跟随记录的模型：core 的 `restore_header` 对恢复的进程调用 `kernel_signal_set_cpu`，两个 worker 都不再按自己的 `--cpu`/`ELFRUN_CPU` 或宿主重设，所以拍摄时 guest 正在处理函数里（帧在栈上）也能在另一个宿主上经 `rt_sigreturn` 返回，之后新的信号帧也是同一布局（`tests/migrate/run.sh` 的 `*-signal`，x86-64-v3）。
 
 **fake-ip 名字。** DNS_MAP 一节两边相同：恢复的 worker 要有同样的 DNS 设置（Linux 的 `ELFRUN_EGRESS`/`ELFRUN_DNS`，Windows 的 `--egress`/`--dns`），否则拒绝（`*-names`）。
 
-**共享文件映射。** 两个 worker 都在拍摄时拒绝（core 的 `put_memory`："shared file mappings are not saved"），Windows 上这样的映射是文件 section 的视图，同样拒绝，guest 照常运行（`windows-shared-file`，Linux 上是 `tests/linux/run.sh` 的 `snapshot-shared-file`）。
+**共享文件映射。** tmpfs 文件的共享映射（`/dev/shm` 的 `shm_open` 对象）跨宿主恢复成恢复出的文件的视图：Linux 上是 memfd 的映射，Windows 上是 section 的视图（`linux-to-windows-shm`、`windows-to-linux-shm`，同一个 guest 程序 `tests/linux/snapshot.c shm` 在 Linux 上是 `tests/linux/run.sh` 的 `*-snapshot-shm`）。宿主文件的共享映射两个 worker 都在拍摄时拒绝（core 的 `put_memory`："only shared mappings of tmpfs files are saved"），Windows 上这样的映射是文件 section 的视图，同样拒绝，guest 照常运行（`windows-shared-file`，Linux 上是 `tests/linux/run.sh` 的 `snapshot-shared-file`）。
 
 **翻译。** 引擎的翻译不在快照里。恢复的线程从记录的 RIP 起按影子方式翻译（两个 worker 都是）：AOT 以镜像为单位翻译和查缓存（`x86_shadow_translate_image`），而恢复的进程只有内存，没有镜像的装入信息，所以不查缓存，懒翻译；恢复后 `execve` 的新程序照常 AOT。
 
@@ -241,6 +243,8 @@ wine elfrun-engine-test.exe run --rootfs 'Z:\...\alpine.bin' --rootfs-upper 'Z:\
 
 **fork。** `windows/fork.c` 的 fork 本质上也是快照（父进程写匿名 section，子进程在同样的地址上重建），以后可以改用这里的流：写者和读者、寄存器编码、core 的文件种类（eventfd、timerfd、epoll、signalfd 今天在 fork 子进程里是关闭的，见 90-known-defects.md）、进程表一节。内存部分不能直接复用：fork 要共享或复制页，而不是写出内容。今天恢复的进程能 fork：子进程收到时钟偏移和 brk 起点（`ForkProcess`）。
 
+**vDSO 的时钟页。** x86-64 的 vDSO（第 1 版起）的 `clock_gettime`、`gettimeofday`、`time`、`clock_getres` 读数据页，不进内核：页上是 guest 的 RDTSC 在翻译代码里读到的计数器（策略 run 且宿主 TSC 可信时是宿主 TSC，emulate 时是模拟的计数器，forbid 时页不开）和把它换成 guest 单调时间、实时时间的参数。worker 在 guest 的系统调用入口刷新它（`guest_vdso_clock_tick`，`core/vdso.h`），参数里含实例的时钟偏移。拍摄时 `kernel_snapshot_take` 先把页关掉（`enabled` 为 0，`guest_vdso_clock_suspend`）再写快照，所以快照里的页是关着的：不管哪个构建、哪个宿主恢复，guest 的时钟先走系统调用，得到按新宿主重算偏移的 guest 时间；本构建恢复时按 PROCESS 记下的基址和版本重新维护这一页（`guest_vdso_clock_attach`），在新宿主上测出计数器的速率后再打开。不认识的版本不维护，页一直关着。
+
 ## 兼容
 
 快照要在 vmia 的版本之间保持可用。规则：
@@ -248,7 +252,7 @@ wine elfrun-engine-test.exe run --rootfs 'Z:\...\alpine.bin' --rootfs-upper 'Z:\
 1. **新读旧。** 较新的 vmia 恢复较旧的 vmia 写的快照。反过来不承诺：旧构建遇到它不认识的必需节、比它新的节版本或文件记录版本时拒绝，并说明是哪一节。
 2. **不存与构建相关的内存映像。** 每一节逐字段写，带版本（见"流格式"）。版本变化时，读者把旧形式升级成当前的，缺的东西取新进程在恢复它的 worker 上会得到的值（如进程表的升级规则）。不许把结构体的内存直接写进快照，也不许写依赖宿主的值（宿主指针、句柄、宿主 pid、宿主字节序）。
 3. **guest 看得到的接口冻结并带版本。** 快照把 guest 的内存原样带走，所以 guest 已经读到、存进自己内存的东西，恢复它的构建必须照样提供：
-   - vDSO：页里的代码和符号（存根的位置、导出的函数）、数据页（`VdsoClockData`）的布局。快照保存的是写它的构建建的那一页，恢复的构建在同样的偏移找存根（`guest_vdso_trap`、`guest_vdso_arm64_sigreturn`）并写数据页（`guest_vdso_set_clock`）。`core/vdso.c` 用静态断言钉住这些偏移。
+   - vDSO：页里的代码和符号（存根的位置、导出的函数）、数据页（`VdsoClockData`）的布局。快照保存的是写它的构建建的那一页，恢复的构建在同样的偏移找存根（`guest_vdso_trap`、`guest_vdso_arm64_sigreturn`）并写数据页（`guest_vdso_set_clock`、x86-64 的时钟维护者）。`core/vdso.c` 用静态断言钉住这些偏移。页带版本（`VDSO_VERSION`，`core/vdso.h` 列出各版本的含义）：数据页的 `version` 字（第 0 版是保留字，为 0），PROCESS 末尾记下 worker 维护的页的基址和版本；恢复的构建只维护它认识的版本的页。第 1 版加了 x86-64 读数据页的快速时钟，代码放在存根之后（`X86_CLOCK_BYTES`），存根的位置不变；页在快照里是关着的（见"时钟"），所以旧构建恢复新快照时 guest 的时钟照样走存根。
    - auxv 的值：由记录的 CPU 模型和凭据决定（HEADER、进程表），恢复的构建照记录展示。
    - `/proc` 的格式：guest 可能已经解析过并缓存。
    - 信号帧：布局由记录的 CPU 模型决定（见"线程"）；寄存器记录自带格式号（x86-64 和 aarch64 都是格式 1）。
@@ -277,8 +281,9 @@ wine elfrun-engine-test.exe run --rootfs 'Z:\...\alpine.bin' --rootfs-upper 'Z:\
 | `f480f35-windows-state` | f480f35 | Wine 下的 Windows | 第 0 版，表版本 3 |
 | `0969e86-linux-counter`、`-linux-state`、`-linux-names` | 0969e86（第一个带版本的构建） | Linux | 第 1 版 |
 | `0969e86-windows-counter`、`-windows-state` | 0969e86 | Wine 下的 Windows | 第 1 版 |
+| `7198e11-linux-shm` | 7198e11（第一个带 TMPFS 节的构建） | Linux | 第 1 版；`/dev/shm` 的文件（TMPFS 节）、打开的 tmpfs 文件（文件种类 TMPFS）和 tmpfs 文件的共享映射（REGION 的 `REGION_TMPFS_FILE`） |
 
-所有条目都由 Linux worker 和 Wine 下的 Windows worker 恢复，共 20 次。
+所有条目都由 Linux worker 和 Wine 下的 Windows worker 恢复，共 22 次。
 
 **加一个条目**（发布时，以及改了某节或某种文件记录格式的提交里）：
 
@@ -294,7 +299,7 @@ sh tests/snapshot-compat/add.sh --linux /tmp/old-linux/elfrun-linux --commit 27c
     --expect-user "4242 4242" 27c2880-linux-counter counter 30
 ```
 
-`add.sh` 用 `x86-64-v2` 跑 guest，等到 `count 10`（counter、names）或 `ready`（state）时 `snapshot-exit`，再用同一构建的 worker 恢复一次得到 `expected.out`。选项：`--expect-user "UID GID"` 改写 `user` 一行（凭据之前的构建要给 `"4242 4242"`）；`--guest SOURCE` 用旧提交自己的 `tests/linux/snapshot.c`（旧构建做不到的模式，如 signalfd）；`--restore` 只让某些 worker 恢复；`--expected-by linux` 用同一构建的 Linux worker 得到 `expected.out`（修复 `windows/dir_fs.c` 的卷根问题之前的 Windows worker 恢复不了 cwd 为 `/` 的快照）。guest 按路径找的文件放在 `/tmp/vmia-snapshot-compat`，两边的 guest 路径相同（只用小写名字，见"Windows：宿主目录里的名字"）。条目只加不改：一个条目失败说明当前构建破坏了兼容，要修读者，不能重写条目。
+`add.sh` 用 `x86-64-v2` 跑 guest，等到 `count 10`（counter、names）或 `ready`（state、shm）时 `snapshot-exit`，再用同一构建的 worker 恢复一次得到 `expected.out`。选项：`--expect-user "UID GID"` 改写 `user` 一行（凭据之前的构建要给 `"4242 4242"`）；`--guest SOURCE` 用旧提交自己的 `tests/linux/snapshot.c`（旧构建做不到的模式，如 signalfd）；`--restore` 只让某些 worker 恢复；`--expected-by linux` 用同一构建的 Linux worker 得到 `expected.out`（修复 `windows/dir_fs.c` 的卷根问题之前的 Windows worker 恢复不了 cwd 为 `/` 的快照）。guest 按路径找的文件放在 `/tmp/vmia-snapshot-compat`，两边的 guest 路径相同（只用小写名字，见"Windows：宿主目录里的名字"）。条目只加不改：一个条目失败说明当前构建破坏了兼容，要修读者，不能重写条目。
 
 ## aarch64
 
@@ -331,10 +336,10 @@ aarch64 guest 用同一种流（`GuestAbi.context_encode` 的 aarch64 记录：x
 | 相对睡眠和超时 | `nanosleep`、`poll`/`epoll_wait` 的超时被冻结打断后按原时长重新开始 |
 | CPU 时间时钟 | `CLOCK_PROCESS_CPUTIME_ID`、`CLOCK_THREAD_CPUTIME_ID` 恢复后从零开始 |
 | 原生 RDTSC | 只有模拟的 RDTSC 跟随 guest 时钟；在宿主上原生执行的 RDTSC 不受偏移影响 |
-| tmpfs | 内容不保存，挂载 tmpfs 的实例不能拍；以 tmpfs 为上层的 overlay（Windows `--rootfs-writable`）也不能拍 |
+| tmpfs | 整棵树和内容都进快照（TMPFS 节），只能恢复进空的同名 tmpfs；只映射着、已关闭并删除的文件找不到，拍摄失败；FIFO 的管道内容、socket 节点上的连接不保存（见 90-known-defects.md 的 tmpfs 各行） |
 | overlay 的上层 | 不随快照保存，恢复的 worker 要拿到同一个上层目录（或它的副本）；拍摄后上层再被改动，恢复的进程看到的是改动后的内容 |
 | 宿主管道的内容 | Linux 用 `tee()`，Windows 用 `PeekNamedPipe`；macOS 没有 |
-| 文件映射 | 共享文件映射拒绝；私有文件映射恢复成匿名内存（之后 `/proc/self/maps` 不再显示文件名） |
+| 文件映射 | 宿主文件的共享映射拒绝（tmpfs 文件的共享映射保存）；私有文件映射恢复成匿名内存（之后 `/proc/self/maps` 不再显示文件名） |
 | 没有钩子的文件 | procfs 的目录列表、没有钩子的设备：拍摄失败，错误信息给出 fd 号和名字 |
 | loopback 上的连接和监听 | 都变成 CLOSED；监听的端口要 guest 自己重新绑定 |
 | `core/pipe.c` 的管道 | 种类已预留，尚未实现 |

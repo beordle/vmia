@@ -32,7 +32,10 @@ typedef struct {
     uint8_t vvvv;        // VEX, XOP or EVEX: the register vvvv names (without EVEX's V')
     uint8_t has_66;
     uint8_t has_67;
+    // The segment override that applies (the last one among the prefixes): fs, or gs. The others
+    // do nothing in 64-bit mode.
     uint8_t has_fs;
+    uint8_t has_gs;
     // The mandatory prefix (X86_PP_*): VEX's, XOP's or EVEX's pp field, or for a legacy
     // instruction the last F2 or F3 among its prefixes, else 66.
     uint8_t pp;

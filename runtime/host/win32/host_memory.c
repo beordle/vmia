@@ -1,0 +1,55 @@
+// Host memory objects on Windows (core/host_memory.h): sections of the paging file made with
+// SEC_RESERVE. A section's size is fixed when it is made, so an object has a capacity; its pages
+// are only reserved until a view commits them (VirtualAlloc), after which every view of the
+// section, in any process, finds them committed. Committed pages stay until the section goes:
+// Windows cannot decommit the pages of a mapped view.
+
+#include "../../core/host_memory.h"
+#include "../../core/errno_map.h"
+
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+
+enum { GRANULE = 64 * 1024 };
+
+uint64_t host_memory_capacity(uint64_t requested) {
+    if (requested > UINT64_MAX - (GRANULE - 1)) return UINT64_MAX & ~(uint64_t)(GRANULE - 1);
+    uint64_t capacity = (requested + GRANULE - 1) & ~(uint64_t)(GRANULE - 1);
+    return capacity ? capacity : GRANULE;
+}
+
+int host_memory_create(uint64_t capacity, int64_t *handle) {
+    capacity = host_memory_capacity(capacity);
+    HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_EXECUTE_READWRITE | SEC_RESERVE,
+                                        (DWORD)(capacity >> 32), (DWORD)capacity, NULL);
+    if (!section) return GetLastError() == ERROR_NOT_ENOUGH_MEMORY ? -LINUX_ENOSPC : -LINUX_ENOMEM;
+    *handle = (int64_t)(uintptr_t)section;
+    return 0;
+}
+
+int host_memory_grow(int64_t handle, void *view, uint64_t from, uint64_t to) {
+    (void)handle;
+    if (to <= from) return 0;
+    // Committing pages that are committed already changes nothing.
+    return VirtualAlloc((unsigned char *)view + from, (SIZE_T)(to - from), MEM_COMMIT, PAGE_READWRITE) ? 0
+                                                                                                       : -LINUX_ENOSPC;
+}
+
+int host_memory_trim(int64_t handle, uint64_t size) {
+    (void)handle, (void)size;
+    return -LINUX_ENOTSUP;
+}
+
+void *host_memory_map(int64_t handle, uint64_t length) {
+    if (!length || length > SIZE_MAX) return NULL;
+    return MapViewOfFile((HANDLE)(uintptr_t)handle, FILE_MAP_WRITE, 0, 0, (SIZE_T)length);
+}
+
+void host_memory_unmap(void *view, uint64_t length) {
+    (void)length;
+    if (view) UnmapViewOfFile(view);
+}
+
+void host_memory_close(int64_t handle) {
+    if (handle) CloseHandle((HANDLE)(uintptr_t)handle);
+}
