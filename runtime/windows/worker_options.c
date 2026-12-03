@@ -6,10 +6,10 @@
 
 // The section holds a Header and then NUL-terminated UTF-8 strings, in this order: the interpreter
 // path, the replacement path, the trace setting, the mount's guest path, the mount's host path,
-// the egress setting, the CPU baseline, the broker's pipe, the engine, the instruction policy,
-// the DNS rules, argv, and the environment. A string that is absent (no trace, no mount, no egress
-// setting, no CPU baseline, no broker, no engine, no instruction policy, no DNS rules) is written
-// empty, and the flags say which are present.
+// the egress setting, the CPU baseline, the broker's pipe, the engine, the instruction policy, the
+// snapshot's remapped mounts, the DNS rules, argv, and the environment. A string that is absent (no
+// trace, no mount, no egress setting, no CPU baseline, no broker, no engine, no instruction policy,
+// no remap, no DNS rules) is written empty, and the flags say which are present.
 enum {
     OPTION_TRACE = 1,
     OPTION_STATS = 2,
@@ -21,15 +21,16 @@ enum {
     OPTION_BROKER = 128,
     OPTION_ENGINE = 256,
     OPTION_INSN_POLICY = 512,
-    OPTION_DNS = 1024,
+    OPTION_REMAP = 1024,
+    OPTION_DNS = 2048,
 };
 enum {
     HANDLE_PROGRAM, HANDLE_INTERPRETER, HANDLE_REPLACEMENT, HANDLE_ROOTFS, HANDLE_MOUNT, HANDLE_INSTANCE,
-    HANDLE_CACHE, HANDLE_COUNT
+    HANDLE_CACHE, HANDLE_SNAPSHOT, HANDLE_CONTROL, HANDLE_ROOTFS_UPPER, HANDLE_COUNT,
 };
-enum { FIXED_STRINGS = 11 };
+enum { FIXED_STRINGS = 12 };
 
-static const char MAGIC[8] = "VMIAWOP6";
+static const char MAGIC[8] = "VMIAWOP7";
 
 typedef struct {
     char magic[8];
@@ -85,6 +86,7 @@ static int each_string(const WindowsWorkerOptions *options, const char *mount_ho
         options->broker ? options->broker : "",
         options->engine ? options->engine : "",
         options->insn_policy ? options->insn_policy : "",
+        options->remap ? options->remap : "",
         options->dns ? options->dns : "",
     };
     for (size_t index = 0; index < FIXED_STRINGS; ++index)
@@ -137,6 +139,8 @@ HANDLE windows_worker_options_write(const WindowsWorkerOptions *options, DWORD *
                 handle_value(options->replacement), handle_value(options->rootfs),
                 options->mount.guest_path ? handle_value(options->mount.root) : 0,
                 handle_value(options->instance), handle_value(options->cache),
+                handle_value(options->snapshot), handle_value(options->control),
+                handle_value(options->rootfs_upper),
             },
             .flags = (options->trace ? OPTION_TRACE : 0) | (options->stats ? OPTION_STATS : 0) |
                      (options->egress ? OPTION_EGRESS : 0) |
@@ -145,7 +149,7 @@ HANDLE windows_worker_options_write(const WindowsWorkerOptions *options, DWORD *
                      (options->mount.guest_path && options->mount.read_only ? OPTION_MOUNT_READ_ONLY : 0) |
                      (options->cpu ? OPTION_CPU : 0) | (options->broker ? OPTION_BROKER : 0) |
                      (options->engine ? OPTION_ENGINE : 0) | (options->insn_policy ? OPTION_INSN_POLICY : 0) |
-                     (options->dns ? OPTION_DNS : 0),
+                     (options->remap ? OPTION_REMAP : 0) | (options->dns ? OPTION_DNS : 0),
             .argc = (uint32_t)options->argc,
             .envc = (uint32_t)options->envc,
         };
@@ -223,6 +227,7 @@ static DWORD read_view(const unsigned char *view, SIZE_T mapped, WindowsWorkerOp
         .replacement_path = fixed[1],
         .rootfs = handle_from(header.handles[HANDLE_ROOTFS]),
         .rootfs_writable = (header.flags & OPTION_ROOTFS_WRITABLE) != 0,
+        .rootfs_upper = handle_from(header.handles[HANDLE_ROOTFS_UPPER]),
         .argc = header.argc,
         .argv = argv,
         .envc = header.envc,
@@ -237,12 +242,15 @@ static DWORD read_view(const unsigned char *view, SIZE_T mapped, WindowsWorkerOp
         .egress = header.flags & OPTION_EGRESS ? fixed[5] : NULL,
         .stats = (header.flags & OPTION_STATS) != 0,
         .cpu = header.flags & OPTION_CPU ? fixed[6] : NULL,
-        .dns = header.flags & OPTION_DNS ? fixed[10] : NULL,
+        .dns = header.flags & OPTION_DNS ? fixed[11] : NULL,
         .instance = handle_from(header.handles[HANDLE_INSTANCE]),
         .broker = header.flags & OPTION_BROKER ? fixed[7] : NULL,
         .engine = header.flags & OPTION_ENGINE ? fixed[8] : NULL,
         .insn_policy = header.flags & OPTION_INSN_POLICY ? fixed[9] : NULL,
         .cache = handle_from(header.handles[HANDLE_CACHE]),
+        .snapshot = handle_from(header.handles[HANDLE_SNAPSHOT]),
+        .remap = header.flags & OPTION_REMAP ? fixed[10] : NULL,
+        .control = handle_from(header.handles[HANDLE_CONTROL]),
     };
     return ERROR_SUCCESS;
 }

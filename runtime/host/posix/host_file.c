@@ -362,7 +362,7 @@ static int file_describe(void *obj, char *out, size_t cap) {
 // that worker's goes). A pipe is recorded with what it holds, read without taking it (tee), and
 // its two ends by the pipe they belong to, so that a restore makes one pipe for both.
 
-enum { PIPE_END_READ = 0, PIPE_END_WRITE = 1, PIPE_MOST_HELD = 1 << 20 };
+enum { PIPE_MOST_HELD = 1 << 20 };
 
 static int same_file(const struct stat *a, const struct stat *b) { return a->st_dev == b->st_dev && a->st_ino == b->st_ino; }
 
@@ -400,22 +400,17 @@ static int file_snapshot(void *object, struct SnapshotWriter *out) {
     if (fstat(file->fd, &status) || flags < 0) return -LINUX_ENOTSUP;
     for (int fd = 0; fd < 3; ++fd) {
         if (fstat(fd, &stream) || !same_file(&status, &stream)) continue;
-        snapshot_put_u32(out, KERNEL_SNAPSHOT_FILE_HOST_STREAM);
-        snapshot_put_u32(out, (uint32_t)fd);
-        snapshot_put_u32(out, (uint32_t)flags);
+        kernel_snapshot_put_host_stream(out, &(KernelSnapshotHostStream){(uint32_t)fd, (uint32_t)flags});
         return 0;
     }
     if (!S_ISFIFO(status.st_mode) || file->owner) return -LINUX_ENOTSUP;
-    int end = (flags & KOPEN_ACCMODE) == KOPEN_WRONLY ? PIPE_END_WRITE : PIPE_END_READ;
+    int write_end = (flags & KOPEN_ACCMODE) == KOPEN_WRONLY;
     unsigned char *held = NULL;
-    int64_t size = end == PIPE_END_READ ? pipe_contents(file->fd, &held) : 0;
+    int64_t size = write_end ? 0 : pipe_contents(file->fd, &held);
     if (size < 0) return (int)size;
-    snapshot_put_u32(out, KERNEL_SNAPSHOT_FILE_HOST_PIPE);
-    snapshot_put_u64(out, (uint64_t)status.st_ino); // the same for both ends
-    snapshot_put_u8(out, (uint8_t)end);
-    snapshot_put_u32(out, (uint32_t)flags);
-    snapshot_put_u32(out, (uint32_t)size);
-    snapshot_put_bytes(out, held, (size_t)size);
+    // The inode is the same for both ends.
+    kernel_snapshot_put_host_pipe(out, &(KernelSnapshotHostPipe){(uint64_t)status.st_ino, write_end, (uint32_t)flags,
+                                                                 held, (uint32_t)size});
     free(held);
     return 0;
 }
@@ -429,14 +424,14 @@ static int restore_flags(int fd, uint32_t flags) {
 }
 
 static int stream_restore(KernelSnapshotRestore *restore, SnapshotReader *in, GuestFdResource *out) {
-    uint32_t stream = snapshot_get_u32(in), flags = snapshot_get_u32(in);
-    if (in->error || stream > 2) return -LINUX_EINVAL;
-    int fd = fcntl((int)stream, F_DUPFD_CLOEXEC, 3);
+    KernelSnapshotHostStream stream;
+    if (kernel_snapshot_get_host_stream(in, &stream)) return -LINUX_EINVAL;
+    int fd = fcntl((int)stream.stream, F_DUPFD_CLOEXEC, 3);
     if (fd < 0)
         return kernel_snapshot_fail(restore->message, sizeof(restore->message), -LINUX_EBADF,
-                                    "the guest had standard stream %u open, and this worker has it closed", stream);
+                                    "the guest had standard stream %u open, and this worker has it closed", stream.stream);
     // The stream's own flags stay as they are unless the guest made it non-blocking.
-    if (flags & KOPEN_NONBLOCK) restore_flags(fd, flags);
+    if (stream.flags & KOPEN_NONBLOCK) restore_flags(fd, stream.flags);
     return host_file_open(fd, NULL, restore->block, out);
 }
 
@@ -460,37 +455,32 @@ static void pipe_release(void *object) {
 }
 
 static int pipe_restore(KernelSnapshotRestore *restore, SnapshotReader *in, GuestFdResource *out) {
-    uint64_t key = snapshot_get_u64(in);
-    int end = snapshot_get_u8(in) == PIPE_END_WRITE ? PIPE_END_WRITE : PIPE_END_READ;
-    uint32_t flags = snapshot_get_u32(in), size = snapshot_get_u32(in);
-    const void *held = snapshot_get_view(in, size);
-    if (in->error) return in->error;
-    // Keys are the snapshot's pipes; they are told apart from other kinds' by their top bit.
-    key |= UINT64_C(1) << 63;
-    RestoredPipe *pipe = kernel_snapshot_object(restore, key);
+    KernelSnapshotHostPipe record;
+    if (kernel_snapshot_get_host_pipe(in, &record)) return -LINUX_EINVAL;
+    RestoredPipe *pipe = kernel_snapshot_object(restore, record.pipe);
     if (!pipe) {
         if (!(pipe = malloc(sizeof(*pipe)))) return -LINUX_ENOMEM;
         if (make_pipe(pipe->fds)) {
             free(pipe);
             return (int)result_of(-1);
         }
-        int error = kernel_snapshot_keep(restore, key, pipe, pipe_release);
+        int error = kernel_snapshot_keep(restore, record.pipe, pipe, pipe_release);
         if (error) {
             pipe_release(pipe);
             return error;
         }
     }
-    if (size) {
+    if (record.size) {
 #ifdef F_SETPIPE_SZ
-        if (fcntl(pipe->fds[1], F_GETPIPE_SZ) < (int)size) fcntl(pipe->fds[1], F_SETPIPE_SZ, (int)size);
+        if (fcntl(pipe->fds[1], F_GETPIPE_SZ) < (int)record.size) fcntl(pipe->fds[1], F_SETPIPE_SZ, (int)record.size);
 #endif
-        if (write(pipe->fds[1], held, size) != (ssize_t)size)
+        if (write(pipe->fds[1], record.held, record.size) != (ssize_t)record.size)
             return kernel_snapshot_fail(restore->message, sizeof(restore->message), -LINUX_EIO,
-                                        "cannot put back the %u bytes a pipe held", size);
+                                        "cannot put back the %u bytes a pipe held", record.size);
     }
-    int fd = fcntl(pipe->fds[end], F_DUPFD_CLOEXEC, 3);
+    int fd = fcntl(pipe->fds[record.write_end], F_DUPFD_CLOEXEC, 3);
     if (fd < 0) return (int)result_of(-1);
-    int error = restore_flags(fd, flags);
+    int error = restore_flags(fd, record.flags);
     if (error) {
         close(fd);
         return error;

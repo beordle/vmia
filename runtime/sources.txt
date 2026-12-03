@@ -178,6 +178,7 @@ windows/dir_fs.c
 windows/memory.c
 windows/fd_events.c
 windows/host_pipe.c
+windows/control.c
 windows/content_cache.c
 
 # x86-64 worker. The static-profile build (windows/build.py) uses this

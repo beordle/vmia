@@ -134,6 +134,31 @@ enum {
     KERNEL_SNAPSHOT_FILE_HOST_PIPE = 65,   // an end of a host pipe, with what it holds
 };
 
+// The records of the host kinds, which every host writes and reads alike, so that a snapshot of
+// one host restores on another: a standard stream of the worker, by its number (the restoring
+// worker gives the guest its own), and an end of a host pipe, with the bytes the pipe holds (on the
+// read end) and the pipe it belongs to, which pairs the ends (keys are the snapshot's own).
+typedef struct {
+    uint32_t stream; // 0, 1 or 2
+    uint32_t flags;  // the open flags
+} KernelSnapshotHostStream;
+
+typedef struct {
+    uint64_t pipe;      // the same for both ends of one pipe
+    int write_end;
+    uint32_t flags;     // the open flags
+    const void *held;   // what the pipe holds, read without taking it
+    uint32_t size;
+} KernelSnapshotHostPipe;
+
+void kernel_snapshot_put_host_stream(SnapshotWriter *out, const KernelSnapshotHostStream *stream);
+void kernel_snapshot_put_host_pipe(SnapshotWriter *out, const KernelSnapshotHostPipe *pipe);
+// What the hooks of KERNEL_SNAPSHOT_FILE_HOST_STREAM and _HOST_PIPE read (after the kind id). A
+// pipe's key comes back with its top bit set, which tells it apart from other kinds' keys
+// (kernel_snapshot_keep). 0, or -LINUX_EINVAL for a damaged record.
+int kernel_snapshot_get_host_stream(SnapshotReader *in, KernelSnapshotHostStream *stream);
+int kernel_snapshot_get_host_pipe(SnapshotReader *in, KernelSnapshotHostPipe *pipe);
+
 typedef struct KernelSnapshotRestore KernelSnapshotRestore;
 
 typedef struct KernelSnapshotFileKind {
@@ -175,12 +200,28 @@ typedef struct {
     // without reading them. 0 or a negative Linux errno (then every page is read).
     int (*untouched)(void *host, uint64_t start, uint64_t size, unsigned char *map);
     void *host;
+    // For kernel_snapshot_take, which lists the threads itself: what the host keeps of `task`, a
+    // thread of the process, out of its KernelTask. Optional (NULL: no TLS, no clear_child_tid).
+    void (*thread_state)(void *host, KernelTask *task, uint64_t *tls, uint64_t *clear_child_tid);
     char message[256]; // why the snapshot failed
 } KernelSnapshotSave;
 
 // Writes the whole snapshot. The caller holds the process lock and has every thread stopped at a
 // safe point. Returns 0, or a negative Linux errno with save->message saying why.
 int kernel_snapshot_save(KernelSnapshotSave *save, SnapshotWriter *out);
+
+// What a worker's control channel does to take a snapshot of its running process, whatever the
+// host. `control` is the control thread's task: a task of save->process that is none of its
+// threads (not in its thread list), whose host thread takes no signal. The call takes the SIGNAL
+// class's locks, freezes every thread at a safe point (kernel_signal_freeze), lists the threads
+// in save->threads (the process's first thread first, which a restore runs on its main host
+// thread; ending threads, which never parked, are left out) with what save->thread_state says of
+// each, and writes the snapshot (kernel_snapshot_save). It returns with the process still frozen
+// and the locks held, whatever the result: kernel_snapshot_resume lets the threads go on, and a
+// worker that ends the process after a snapshot need not call it. 0, or a negative Linux errno
+// with save->message saying why.
+int kernel_snapshot_take(KernelTask *control, KernelSnapshotSave *save, SnapshotWriter *out);
+void kernel_snapshot_resume(KernelTask *control);
 
 // What KernelFileOps.snapshot writes into: the FILE section, kind id first.
 typedef SnapshotWriter KernelSnapshotFileOut;
@@ -214,6 +255,13 @@ struct KernelSnapshotRestore {
     const GuestIsaTranslator *translator;
     const KernelSnapshotFileKind *host_kinds; // the host's file kinds
     size_t host_kind_count;
+    // Mount prefixes, comma-separated ("/,/data"), whose file system here stands for the
+    // snapshot's whatever its kind and identity: the person restoring says it holds the same
+    // files (a rootfs pack in place of the host directory it was unpacked to). NULL: none. Every
+    // other mount must be of the snapshot's kind here, and the same one unless the snapshot says it
+    // may be bound anew (KernelFsSnapshot.rebind: a host directory, which the restoring worker is
+    // given by guest path).
+    const char *remap;
     // Makes a thread of the process from its record, not running yet, and returns its task of
     // `process`; the restore then gives the task its signal state. The host links the task into
     // the process (kernel_task_link) as it starts the thread, once the restore is done. Returns

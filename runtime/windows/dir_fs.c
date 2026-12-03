@@ -378,6 +378,22 @@ static void fs_node_release(void *opaque, KernelFsNode node) {
     if ((HANDLE)node.handle != ((WindowsDirFs *)opaque)->root) CloseHandle((HANDLE)node.handle);
 }
 
+// A host directory, as on a POSIX host (host/posix/dir_fs.c): the restoring worker binds whichever
+// directory it is given there, of either host, so the snapshot names this one only to say where
+// it came from.
+static int fs_snapshot(void *opaque, KernelFsSnapshot *out) {
+    const WindowsDirFs *fs = opaque;
+    strcpy(out->kind, "dir");
+    out->rebind = 1;
+    wchar_t *path = malloc(HOST_PATH_MAX * sizeof(wchar_t));
+    DWORD length = path ? GetFinalPathNameByHandleW(fs->root, path, HOST_PATH_MAX, FILE_NAME_NORMALIZED) : 0;
+    if (length && length < HOST_PATH_MAX &&
+        !WideCharToMultiByte(CP_UTF8, 0, path, -1, out->identity, (int)sizeof(out->identity), NULL, NULL))
+        out->identity[0] = 0;
+    free(path);
+    return 0;
+}
+
 const KernelFsOps windows_dir_fs_ops = {
     .open = fs_open,
     .stat = fs_stat,
@@ -393,6 +409,7 @@ const KernelFsOps windows_dir_fs_ops = {
     .describe_file = fs_describe_file,
     .node_of = fs_node_of,
     .node_release = fs_node_release,
+    .snapshot = fs_snapshot,
 };
 
 int windows_dir_fs_init(WindowsDirFs *fs, const wchar_t *host_path, const KernelBlockHooks *block) {

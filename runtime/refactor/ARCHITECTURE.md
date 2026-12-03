@@ -317,11 +317,11 @@ groups and sessions in a table of its own (`macos/instance_jobs.c`). Refactor/07
 
 | 层 | 提供什么 |
 | --- | --- |
-| kernel | 流格式；进程状态、信号、进程表、挂载表和 fd 表的保存与恢复；文件对象的 `KernelFileOps.snapshot` 和文件系统的 `KernelFsOps.snapshot`；冻结（`kernel_signal_freeze`）；guest 时钟的实例级偏移（`core/clock.h`） |
+| kernel | 流格式；进程状态、信号、进程表、挂载表和 fd 表的保存与恢复；文件对象的 `KernelFileOps.snapshot` 和文件系统的 `KernelFsOps.snapshot`；冻结和拍摄（`kernel_signal_freeze`，`kernel_snapshot_take`）；跨宿主的映射规则（`restore_mount`、`KernelSnapshotRestore.remap`）；宿主文件种类的记录格式；guest 时钟的实例级偏移（`core/clock.h`） |
 | abi | 寄存器记录的编码（`GuestAbi.context_encode`、`context_decode`），按 guest 架构的布局，与宿主的上下文结构无关 |
-| engine | 把记录装回线程（`LinuxEngine.restore`）；翻译不保存 |
+| engine | 把记录装回线程（`x86_shadow_thread_restore`，Linux 经 `LinuxEngine.restore`，Windows 直接调用）；翻译不保存 |
 | host | 哪些页从未碰过、按地址映射内存（`MmSpace`）、宿主文件种类（标准流、宿主管道）的保存和恢复 |
-| worker | 控制 FIFO 和 `--restore`；停下线程，启动恢复的线程 |
+| worker | 控制通道（Linux 的 FIFO，Windows 的命名管道）和 `--restore`；启动恢复的线程。Linux x86-64 和 Windows x64 影子 worker 互相迁移 |
 
 guest 能看到的单调时间都来自 `kernel_clock_monotonic_ns`（宿主时钟加偏移），所以恢复后时钟接着走。pid 和 tid 是进程表的编号，表的字节原样进入快照。
 
