@@ -67,6 +67,23 @@ uint64_t *elf_function_addresses(const unsigned char *bytes, size_t size, uint64
 int guest_code_image(const unsigned char *bytes, size_t size, const ElfImage *plan, uint64_t bias, size_t page_size,
                      GuestCodeImage *out);
 void guest_code_image_release(GuestCodeImage *image);
+
+// An ELF file read in pieces, for a file that is not in memory: `read` puts up to `size` bytes
+// from `offset` at `buffer` and returns how many (fewer only at the end of the file), or a
+// negative errno.
+typedef struct {
+    int64_t (*read)(void *context, void *buffer, size_t size, uint64_t offset);
+    void *context;
+} ElfReader;
+
+// Whether a private mapping of `file` at `offset`, [start, start + size), is the code of an ELF
+// image for `machine`, as a dynamic linker maps it: the file pages of an executable PT_LOAD
+// segment, from that segment's first page, at the address the segment's virtual address puts them
+// for some load bias. Returns 1 with `image` describing that code (start..end, the part of the
+// mapping the segment's file bytes cover) and its entry points (malloc'ed; the caller frees them),
+// or 0.
+int elf_mapped_code(const ElfReader *file, GuestMachine machine, uint64_t start, uint64_t size, uint64_t offset,
+                    uint64_t page_size, GuestCodeImage *image);
 // What the auxiliary vector says about the guest's CPU: AT_HWCAP, AT_HWCAP2 and AT_PLATFORM.
 // abi/cpu_model.h derives it from the guest's CPU model (guest_cpu_auxv).
 typedef struct {

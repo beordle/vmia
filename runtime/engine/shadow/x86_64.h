@@ -8,9 +8,12 @@
 // A host supplies the few primitives it needs in X86ShadowHost, reports write faults on watched
 // pages with x86_shadow_write_fault, and answers system calls (x86_64_shadow_handle_syscall).
 //
-// The same engine is the AOT engine when the host calls x86_shadow_translate_image before the
-// guest starts: the whole image is translated up front (or read back from a cache), with its
-// direct branches linked, and only code the guest makes at run time is translated later. Either
+// The same engine is the AOT engine in X86_SHADOW_AHEAD_OF_TIME mode, when the host calls
+// x86_shadow_translate_image before the guest starts: each image, the program and its interpreter
+// before the guest starts and every ELF image's code the guest maps later (the libraries a dynamic
+// linker loads, ExecHooks.image_mapped), is translated whole up front (or read back from a cache),
+// with its direct branches linked, and only code the walk from its entry points does not reach,
+// and code the guest makes at run time, is translated when the guest first jumps there. Either
 // way no guest instruction runs untranslated, so the instruction policy (insn_policy.h) holds for
 // all of them, and every guest register is in the engine's X86ThreadState whenever the engine's
 // own code runs (system calls, traps, lookups): the safe points a snapshot stops threads at.
@@ -129,7 +132,11 @@ typedef struct {
     // nanoseconds (core/clock.h).
     X86InsnPolicy policy;
     X86InsnHost insn;
-    // Whether images are translated ahead of time (x86_shadow_translate_image).
+    // Whether images are translated ahead of time (x86_shadow_translate_image). Ahead of time, the
+    // engine also translates the code of each ELF image the guest maps (ExecHooks.image_mapped:
+    // libraries the dynamic linker or dlopen maps) when the thread that mapped it leaves the
+    // kernel, in x86_shadow_continue, x86_64_shadow_handle_syscall's way back into translated
+    // code. That holds no lock (x86_shadow_translate_image), so it blocks no other thread.
     X86ShadowMode mode;
     // Where translated images are kept between runs and shared between processes, under kind
     // X86_SHADOW_CACHE_KIND (core/content_cache.h). Optional: without it every run translates its
@@ -156,9 +163,11 @@ const char *x86_shadow_configure(const char *engine, const char *insn_policy, co
 // In the ahead-of-time mode, translates an image (core/guest.h) into a code bank of its own:
 // every block in its read-only executable memory reachable from its entries through direct
 // branches and call returns, with the direct branches between them linked. Uses the host's cache
-// when it holds this image, fills it otherwise. Call before the guest runs the image. Returns the
-// number of blocks translated or loaded; 0 on demand, when the image's blocks are translated as
-// the guest reaches them.
+// when it holds this image, fills it otherwise. The work is done on a copy of the image's code,
+// without the engine's lock or the host's memory lock; only the copy and installing the result
+// take them, briefly. The result is installed only when the image's code is still what was copied.
+// Call before the guest runs the image. Returns the number of blocks installed; 0 on demand, when
+// the image's blocks are translated as the guest reaches them.
 size_t x86_shadow_translate_image(const GuestCodeImage *image);
 // The same, but only from the host's cache: a process that is a copy of one that has run the
 // image (a fork child that is not a copy of its memory) finds its translation there, and leaves
@@ -216,13 +225,14 @@ void x86_shadow_save_context(GuestContext *regs, X86ThreadState *state);
 void x86_shadow_load_context(X86ThreadState *state, const GuestContext *regs);
 
 typedef struct {
-    uint64_t blocks_translated;
+    uint64_t blocks_translated; // when the guest first jumped there (ELFRUN_SHADOW_TRACE lists them)
     uint64_t direct_patches;
     uint64_t invalidations;
     uint64_t write_watch_faults;
     uint64_t shadow_bytes_used; // code and cells in the banks
     uint64_t traps;
-    uint64_t image_blocks;     // translated ahead of time
+    uint64_t images;           // installed: translated ahead of time or loaded from the cache
+    uint64_t image_blocks;     // the blocks in them
     uint64_t image_cache_hits; // images loaded from the cache
     uint64_t image_cache_stores;
     // Bytes of code mapped from the cache (ContentCache.map) rather than copied.

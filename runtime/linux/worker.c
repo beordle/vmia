@@ -237,13 +237,14 @@ static int64_t make_pipe(uint64_t output, uint64_t flags) {
 }
 
 static int64_t map(const uint64_t args[6]) {
-    int fd = -1;
-    if (!(args[3] & MAP_ANONYMOUS)) {
-        const GuestFdResource *file = guest_fd_get(&worker.files, (int)(uint32_t)args[4]);
-        if (!file) return -LINUX_EBADF;
-        if ((fd = host_file_fd(guest_resource_host_file(file))) < 0) return -LINUX_ENODEV;
-    }
-    return linux_memory_map(&worker.space, args, fd);
+    if (args[3] & MAP_ANONYMOUS) return linux_memory_map(&worker.space, args, NULL);
+    const GuestFdResource *file = guest_fd_get(&worker.files, (int)(uint32_t)args[4]);
+    if (!file) return -LINUX_EBADF;
+    // The host file holds the pages (a FUSE passthrough open's is its backing file); the guest's
+    // open file is what the engine looks at for an ELF image.
+    MmSource source = {.host_file = host_file_fd(guest_resource_host_file(file)), .file = file};
+    if (source.host_file < 0) return -LINUX_ENODEV;
+    return linux_memory_map(&worker.space, args, &source);
 }
 
 static int64_t arch_control(LinuxGuestThread *thread, uint64_t code, uint64_t argument) {
