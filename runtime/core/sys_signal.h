@@ -68,6 +68,9 @@ uint64_t kernel_signal_deliverable(const KernelTask *task);
 // signals delivered: default actions carried out by the host, handlers entered. The host calls
 // it last, once its own part of the call is done.
 void kernel_syscall_exit(KernelTask *task, uint64_t number, int64_t result);
+// The same delivery where guest code was interrupted between two instructions, with no system
+// call ending (an engine that stops guest code for a host signal): the registers in task->regs.
+void kernel_signal_deliver(KernelTask *task);
 
 // rt_sigreturn: the registers as the signal frame at the stack pointer saved them, with the mask
 // and alternate stack it saved. Returns what the interrupted code's result register held.

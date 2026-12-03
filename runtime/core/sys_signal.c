@@ -176,15 +176,12 @@ static int enter_handler(KernelTask *task, GuestContext *regs, int signal, const
     return 0;
 }
 
-void kernel_syscall_exit(KernelTask *task, uint64_t number, int64_t result) {
+// Delivers what the thread can take now, with `regs` where the guest continues: default actions
+// carried out, handlers entered. An `interrupted` call (EINTR) returns into its handler as
+// `restart` says, or starts again when none runs.
+static void deliver(KernelTask *task, GuestContext *regs, uint64_t number, int interrupted, GuestRestart restart) {
     KernelProcess *process = task->process;
-    GuestContext *regs = task->regs;
-    if (!regs || !delivers(process)) return;
-    task->regs = NULL;
     const GuestAbi *abi = process->abi;
-    abi->syscall_return(regs, result);
-    GuestRestart restart = abi->restart_kind(number);
-    int interrupted = result == -LINUX_EINTR && restart != GUEST_RESTART_NEVER;
     LinuxSignalfdSiginfo info;
     int signal;
     while ((signal = take_signal(task, ~task->signal_mask, &info))) {
@@ -212,6 +209,23 @@ void kernel_syscall_exit(KernelTask *task, uint64_t number, int64_t result) {
         kernel_signal_swap_mask(task, task->saved_mask);
         task->has_saved_mask = 0;
     }
+}
+
+void kernel_syscall_exit(KernelTask *task, uint64_t number, int64_t result) {
+    GuestContext *regs = task->regs;
+    if (!regs || !delivers(task->process)) return;
+    task->regs = NULL;
+    const GuestAbi *abi = task->process->abi;
+    abi->syscall_return(regs, result);
+    GuestRestart restart = abi->restart_kind(number);
+    deliver(task, regs, number, result == -LINUX_EINTR && restart != GUEST_RESTART_NEVER, restart);
+}
+
+void kernel_signal_deliver(KernelTask *task) {
+    GuestContext *regs = task->regs;
+    if (!regs || !delivers(task->process)) return;
+    task->regs = NULL;
+    deliver(task, regs, 0, 0, GUEST_RESTART_NEVER);
 }
 
 // ---- System calls -------------------------------------------------------------------------------

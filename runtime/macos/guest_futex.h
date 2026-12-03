@@ -5,7 +5,6 @@
 #include "../core/guest.h"
 
 // Called with the worker's process lock held. Sleep releases it.
-int64_t darwin_futex(const GuestMemory *memory, pthread_mutex_t *lock, const uint64_t args[6]);
 int64_t darwin_futex_tid(const GuestMemory *memory, pthread_mutex_t *lock, const uint64_t args[6], uint32_t tid);
 int darwin_futex_wake(uint64_t address, int count, unsigned private_key, uint32_t mask);
 void darwin_futex_interrupt_all(void);

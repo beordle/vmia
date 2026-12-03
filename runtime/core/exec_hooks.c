@@ -7,13 +7,10 @@ static void no_invalidate(uint64_t start, size_t size) {
 
 static void no_op(void) {}
 
-static int no_signal(void) { return 0; }
-
 static const ExecHooks no_hooks = {
     .invalidate = no_invalidate,
     .host_block = no_op,
     .host_unblock = no_op,
-    .thread_signal_pending = no_signal,
 };
 
 static const ExecHooks *current = &no_hooks;

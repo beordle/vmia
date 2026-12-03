@@ -214,7 +214,6 @@ int x86_shadow_exec_region(uint64_t guest_rip, size_t *avail_bytes, unsigned *pe
 
 static void invalidate_range(uint64_t start, size_t size);
 static void no_op(void) {}
-static int no_signal(void) { return 0; }
 
 // The XSAVE components the engine keeps for guest code while its own C code runs: x87, SSE, AVX
 // and AVX-512, as far as the host's OS has enabled them (XCR0). 0 without XSAVEOPT (which skips
@@ -250,7 +249,6 @@ int x86_shadow_init(const X86ShadowHost *host) {
         .invalidate = invalidate_range,
         .host_block = no_op,
         .host_unblock = no_op,
-        .thread_signal_pending = no_signal,
         .translates_all = 1,
     };
     exec_hooks_set(&hooks);

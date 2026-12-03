@@ -5,16 +5,18 @@
 #include "guest_jit.h"
 #include "instance_jobs.h"
 #include "rootfs.h"
-#include "signal_frame.h"
 #include "unix_message.h"
+#include "../abi/guest_abi.h"
 #include "../core/abi_wire.h"
 #include "../core/sys_exec.h"
 #include "../core/errno_map.h"
 #include "../core/exec_hooks.h"
 #include "../core/file_io.h"
+#include "../core/futex.h"
+#include "../core/host_sync.h"
 #include "../core/mm.h"
 #include "../core/pipe.h"
-#include "../core/signal.h"
+#include "../core/signalfd.h"
 #include "../core/sys_signal.h"
 #include "../core/socket.h"
 #include "../core/sysvipc.h"
@@ -82,72 +84,24 @@ static struct {
     uint64_t cap_effective, cap_permitted, cap_inheritable;
     pid_t initial_pid;
 } task;
-// The guest thread this host thread runs (darwin_guest_attach_task).
-static _Thread_local KernelTask *current;
-static KernelSignalState sigstate;
-static _Atomic uint64_t host_pending_mask;
-static _Atomic int32_t host_pending_pid[64];
 static GuestSockets sockets;
 static KernelVfs vfs;
 
+// Darwin's signal of each Linux signal below the real-time ones; SIGSTKFLT and SIGPWR have none.
+static const int darwin_signals[32] = {
+    0, SIGHUP, SIGINT, SIGQUIT, SIGILL, SIGTRAP, SIGABRT, SIGBUS, SIGFPE, SIGKILL, SIGUSR1, SIGSEGV,
+    SIGUSR2, SIGPIPE, SIGALRM, SIGTERM, 0, SIGCHLD, SIGCONT, SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU, SIGURG,
+    SIGXCPU, SIGXFSZ, SIGVTALRM, SIGPROF, SIGWINCH, SIGIO, 0, SIGSYS,
+};
+
 int darwin_linux_to_darwin_sig(int lsig) {
-    if (lsig <= 0 || lsig > 31) return 0;
-    switch (lsig) {
-    case 7:  return SIGBUS;    // Linux SIGBUS(7) -> Darwin 10
-    case 10: return SIGUSR1;   // Linux SIGUSR1(10) -> Darwin 30
-    case 12: return SIGUSR2;   // Linux SIGUSR2(12) -> Darwin 31
-    case 17: return SIGCHLD;   // Linux SIGCHLD(17) -> Darwin 20
-    case 18: return SIGCONT;   // Linux SIGCONT(18) -> Darwin 19
-    case 19: return SIGSTOP;   // Linux SIGSTOP(19) -> Darwin 17
-    case 20: return SIGTSTP;   // Linux SIGTSTP(20) -> Darwin 18
-    case 21: return SIGTTIN;   // 21
-    case 22: return SIGTTOU;   // 22
-    case 23: return SIGURG;    // Linux SIGURG(23) -> Darwin 16
-    case 24: return SIGXCPU;   // 24
-    case 25: return SIGXFSZ;   // 25
-    case 26: return SIGVTALRM; // 26
-    case 27: return SIGPROF;   // 27
-    case 28: return SIGWINCH;  // 28
-    case 29: return SIGIO;     // Linux SIGIO(29) -> Darwin 23
-    case 31: return SIGSYS;    // Linux SIGSYS(31) -> Darwin 12
-    default: return lsig;      // 1..6, 8, 9, 11, 13, 14, 15 match identically
-    }
+    return lsig > 0 && lsig < 32 ? darwin_signals[lsig] : 0;
 }
 
 int darwin_darwin_to_linux_sig(int dsig) {
-    if (dsig <= 0 || dsig > 31) return dsig;
-    switch (dsig) {
-    case SIGBUS:    return 7;
-    case SIGSYS:    return 31;
-    case SIGURG:    return 23;
-    case SIGSTOP:   return 19;
-    case SIGTSTP:   return 20;
-    case SIGCONT:   return 18;
-    case SIGCHLD:   return 17;
-    case SIGIO:     return 29;
-    case SIGUSR1:   return 10;
-    case SIGUSR2:   return 12;
-    default:        return dsig;
-    }
-}
-
-void darwin_guest_record_host_signal(int lsig, int32_t sender_pid) {
-    if (lsig < 1 || lsig > 64) return;
-    unsigned idx = (unsigned)(lsig - 1);
-    atomic_store_explicit(&host_pending_pid[idx], sender_pid, memory_order_relaxed);
-    atomic_fetch_or_explicit(&host_pending_mask, UINT64_C(1) << idx, memory_order_release);
-}
-
-void darwin_guest_drain_host_signals(void) {
-    uint64_t bits = atomic_exchange_explicit(&host_pending_mask, 0, memory_order_acq_rel);
-    while (bits) {
-        unsigned idx = (unsigned)__builtin_ctzll(bits);
-        bits &= bits - 1;
-        int lsig = (int)(idx + 1);
-        int32_t spid = atomic_load_explicit(&host_pending_pid[idx], memory_order_relaxed);
-        kernel_signal_queue(&sigstate, lsig, (uint32_t)(spid > 0 ? spid : getpid()),
-                            guest_effective_uid(), LINUX_SI_USER);
-    }
+    for (int lsig = 1; dsig > 0 && lsig < 32; ++lsig)
+        if (darwin_signals[lsig] == dsig) return lsig;
+    return 0; // SIGEMT and SIGINFO
 }
 
 static int darwin_vfs_random(void *buf, size_t len) {
@@ -209,12 +163,256 @@ GuestFdResource darwin_stream_file(int fd) {
 
 KernelProcess *darwin_guest_process(void) { return &process; }
 
-void darwin_guest_attach_task(KernelTask *task) { current = task; }
-KernelTask *darwin_guest_task(void) { return current; }
+// ---- Signals (core/host.h) ----------------------------------------------------------------------
+//
+// The host catches every signal the guest does not ignore (route_signal), and its handler posts
+// it to the kernel (kernel_signal_post), which carries out default actions as signals arrive and
+// keeps the rest pending until a thread takes them: where a system call ends
+// (kernel_syscall_exit), or where the engine stops guest code for them (DarwinSignalEngine). A
+// signal handler can do no more than post, so a relay thread does the rest after every signal
+// posted: the signalfds look again, and the threads that can take a signal leave their waits
+// (darwin_guest_kick). Signals the guest sends its own process and threads go straight to the
+// kernel; other processes get them through Darwin's kill, which has no real-time signals.
+
+// libsystem_kernel's futex, which a signal handler may wake. The timeout is in nanoseconds, 0 for
+// none.
+enum { UL_COMPARE_AND_WAIT = 1, ULF_WAKE_ALL = 0x100 };
+extern int __ulock_wait2(uint32_t operation, void *address, uint64_t value, uint64_t timeout_ns, uint64_t value2);
+extern int __ulock_wake(uint32_t operation, void *address, uint64_t wake_value);
+
+enum { FAULT_SIGNALS = 1u << (SIGSEGV - 1) | 1u << (SIGBUS - 1) | 1u << (SIGILL - 1) | 1u << (SIGTRAP - 1) };
+
+static const DarwinSignalEngine *signal_engine;
+// The live threads. Changes take the process lock and threads_lock, so that either is enough to
+// read them: the process lock for system calls, threads_lock for the relay, which never takes
+// the process lock (a fork child's may be a copy still held).
+static DarwinGuestThread *threads;
+static pthread_mutex_t threads_lock = PTHREAD_MUTEX_INITIALIZER;
+static _Thread_local DarwinGuestThread *current_thread;
+
+void darwin_guest_thread_attach(DarwinGuestThread *thread, pthread_t host) {
+    thread->host = host;
+    atomic_store_explicit(&thread->kicked, 0, memory_order_relaxed);
+    pthread_mutex_lock(&threads_lock);
+    thread->next = threads;
+    threads = thread;
+    pthread_mutex_unlock(&threads_lock);
+}
+
+void darwin_guest_thread_detach(DarwinGuestThread *thread) {
+    pthread_mutex_lock(&threads_lock);
+    for (DarwinGuestThread **link = &threads; *link; link = &(*link)->next)
+        if (*link == thread) {
+            *link = thread->next;
+            break;
+        }
+    pthread_mutex_unlock(&threads_lock);
+    if (current_thread == thread) current_thread = NULL;
+}
+
+void darwin_guest_thread_enter(DarwinGuestThread *thread) {
+    current_thread = thread;
+    sigset_t none;
+    sigemptyset(&none);
+    pthread_sigmask(SIG_SETMASK, &none, NULL);
+}
+
+DarwinGuestThread *darwin_guest_thread_current(void) { return current_thread; }
+
+DarwinGuestThread *darwin_guest_thread_find(int32_t tid) {
+    for (DarwinGuestThread *thread = threads; thread; thread = thread->next)
+        if (thread->tid == tid) return thread;
+    return NULL;
+}
+
+void darwin_guest_kick(DarwinGuestThread *thread) {
+    darwin_futex_interrupt_tid((uint32_t)thread->tid);
+    if (!atomic_exchange_explicit(&thread->kicked, 1, memory_order_acq_rel)) pthread_kill(thread->host, SIGURG);
+}
+
+static uint32_t engine_signals(void) {
+    return FAULT_SIGNALS | (signal_engine ? signal_engine->host_signals : 0);
+}
+
+// What the guest's handler gets for a Darwin signal: its number, who sent it and how.
+static LinuxSignalfdSiginfo guest_siginfo(int host, const siginfo_t *info) {
+    enum { LINUX_SI_QUEUE = -1, LINUX_SI_KERNEL = 0x80, LINUX_SIGCHLD = 17 };
+    int signal = darwin_darwin_to_linux_sig(host);
+    LinuxSignalfdSiginfo record = {.ssi_signo = (uint32_t)signal, .ssi_errno = info->si_errno,
+                                   .ssi_pid = (uint32_t)info->si_pid, .ssi_uid = info->si_uid};
+    if (info->si_code == SI_QUEUE) {
+        record.ssi_code = LINUX_SI_QUEUE;
+        record.ssi_ptr = (uint64_t)(uintptr_t)info->si_value.sival_ptr;
+        record.ssi_int = info->si_value.sival_int;
+    } else if (info->si_code >= SI_USER) { // kill, and Darwin's other codes from a process
+        record.ssi_code = LINUX_SI_USER;
+    } else if (signal == LINUX_SIGCHLD && info->si_code > 0) { // CLD_*, which Linux numbers alike
+        record.ssi_code = info->si_code;
+        record.ssi_status = info->si_code == CLD_EXITED ? info->si_status : darwin_darwin_to_linux_sig(info->si_status);
+    } else {
+        record.ssi_code = LINUX_SI_KERNEL;
+    }
+    return record;
+}
+
+// The host's handler for the signals the guest catches: posts them to the kernel, for the thread
+// it interrupted (or the process, on a thread that runs no guest thread), and lets the engine
+// stop guest code for them. A SIGURG the worker sent is only a kick.
+static void catch_signal(int host, siginfo_t *info, void *context) {
+    int saved_errno = errno;
+    DarwinGuestThread *thread = current_thread;
+    if (host != SIGURG || !thread || !atomic_exchange_explicit(&thread->kicked, 0, memory_order_acq_rel)) {
+        LinuxSignalfdSiginfo record = guest_siginfo(host, info);
+        kernel_signal_post(&process, thread ? &thread->task : NULL, HOST_SIGNAL_PROCESS, &record);
+    }
+    if (thread && signal_engine && signal_engine->interrupt) signal_engine->interrupt(context);
+    errno = saved_errno;
+}
+
+static int wait_signal(KernelProcess *waiting, uint32_t seen, int64_t *timeout_ns) {
+    if (timeout_ns && *timeout_ns <= 0) return -LINUX_ETIMEDOUT;
+    int64_t start = kernel_clock_monotonic_ns();
+    exec_host_block();
+    pthread_mutex_unlock(task.lock);
+    int result = __ulock_wait2(UL_COMPARE_AND_WAIT, &waiting->signal_events, seen,
+                               timeout_ns ? (uint64_t)*timeout_ns : 0, 0);
+    int error = errno;
+    pthread_mutex_lock(task.lock);
+    exec_host_unblock();
+    if (timeout_ns) *timeout_ns -= kernel_clock_monotonic_ns() - start;
+    return result < 0 && error == ETIMEDOUT ? -LINUX_ETIMEDOUT : 0;
+}
+
+static void signal_posted(KernelProcess *posted) {
+    __ulock_wake(UL_COMPARE_AND_WAIT | ULF_WAKE_ALL, &posted->signal_events, 0);
+}
+
+static void route_signal(int signal, HostSignalRoute route) {
+    int host = darwin_linux_to_darwin_sig(signal);
+    if (!host || (engine_signals() & 1u << (host - 1))) return;
+    // No SA_RESTART: a host call the signal interrupts fails with EINTR, and the kernel decides
+    // whether the guest's call does too. The worker's kicks come as SIGURG: it stays caught.
+    struct sigaction action = {.sa_sigaction = catch_signal, .sa_flags = SA_SIGINFO | SA_ONSTACK};
+    sigfillset(&action.sa_mask);
+    if (route == HOST_SIGNAL_IGNORE && host != SIGURG) action = (struct sigaction){.sa_handler = SIG_IGN};
+    sigaction(host, &action, NULL);
+}
+
+// Darwin's default action of the signal, raised on this thread; Darwin has no real-time signals,
+// whose default action ends the process. Returns once the process is continued, when the action
+// was to stop it. Async-signal-safe.
+static void default_action(int signal) {
+    int host = darwin_linux_to_darwin_sig(signal);
+    if (!host) _exit(128 + signal);
+    struct sigaction action = {.sa_handler = SIG_DFL}, previous;
+    sigemptyset(&action.sa_mask);
+    sigaction(host, &action, &previous);
+    sigset_t unblock, mask;
+    sigemptyset(&unblock);
+    sigaddset(&unblock, host);
+    pthread_sigmask(SIG_UNBLOCK, &unblock, &mask);
+    raise(host);
+    pthread_sigmask(SIG_SETMASK, &mask, NULL);
+    sigaction(host, &previous, NULL);
+}
+
+// Darwin's kill: the standard signals, to another process or a process group. Of a real-time
+// signal only whether the receiver exists is known.
+static int64_t host_kill(int32_t target, int signal) {
+    return kill(target, darwin_linux_to_darwin_sig(signal)) ? -darwin_linux_errno(errno) : 0;
+}
+
+static int64_t send_signal(KernelTask *sender, HostSignalTarget kind, int32_t target, int32_t group,
+                           const LinuxSignalfdSiginfo *info) {
+    if (kind == HOST_SIGNAL_THREAD) {
+        if (!group || group == process.pid) {
+            DarwinGuestThread *thread = darwin_guest_thread_find(target);
+            if (thread) return info->ssi_signo ? kernel_signal_post(&process, &thread->task, kind, info) : 0;
+            if (group) return -LINUX_ESRCH;
+        }
+        // A thread of another process: Darwin signals only processes, whose first thread's tid is
+        // their pid.
+        target = group ? group : target;
+    } else if (target == process.pid) {
+        return info->ssi_signo ? kernel_signal_post(&process, sender, kind, info) : 0;
+    }
+    return host_kill(target, (int)info->ssi_signo);
+}
+
+static const HostThread host_thread = {.wait_signal = wait_signal, .signal_posted = signal_posted};
+static const HostProc host_proc = {
+    .route_signal = route_signal, .send_signal = send_signal, .default_action = default_action};
+static const Host host_system = {.thread = &host_thread, .proc = &host_proc};
+
+void darwin_guest_set_signal_engine(const DarwinSignalEngine *engine) {
+    signal_engine = engine;
+    kernel_signal_route_all(&process);
+}
+
+// The relay: after every signal posted, the signalfds look again and the threads that can take a
+// signal are kicked out of their waits. It reads their masks without the process lock: a kick too
+// many is harmless, and a thread that unblocks a signal takes it where that call ends.
+static void *relay_signals(void *argument) {
+    (void)argument;
+    for (;;) {
+        uint32_t seen = atomic_load_explicit(&process.signal_events, memory_order_acquire);
+        kernel_signalfd_wake(&process);
+        pthread_mutex_lock(&threads_lock);
+        for (DarwinGuestThread *thread = threads; thread; thread = thread->next)
+            if (kernel_signal_deliverable(&thread->task)) darwin_guest_kick(thread);
+        pthread_mutex_unlock(&threads_lock);
+        __ulock_wait2(UL_COMPARE_AND_WAIT, &process.signal_events, seen, 0, 0);
+    }
+    return NULL;
+}
+
+int darwin_guest_create_host_thread(pthread_t *thread, void *(*start)(void *), void *argument) {
+    sigset_t all, mask;
+    sigfillset(&all);
+    pthread_sigmask(SIG_SETMASK, &all, &mask);
+    int error = pthread_create(thread, NULL, start, argument);
+    pthread_sigmask(SIG_SETMASK, &mask, NULL);
+    return error;
+}
+
+static int start_relay(void) {
+    pthread_t relay;
+    int error = darwin_guest_create_host_thread(&relay, relay_signals, NULL);
+    if (!error) pthread_detach(relay);
+    return error;
+}
+
+// The guest starts with the signals ignored that the host ignored, as after execve.
+static void inherit_ignored_signals(void) {
+    for (int signal = 1; signal < 32; ++signal) {
+        int host = darwin_linux_to_darwin_sig(signal);
+        struct sigaction action;
+        if (!host || host == SIGKILL || host == SIGSTOP || (engine_signals() & 1u << (host - 1))) continue;
+        if (!sigaction(host, NULL, &action) && action.sa_handler == SIG_IGN)
+            kernel_signal_action(&process, signal)->handler = KERNEL_SIG_IGN;
+    }
+}
+
+// A fork child: the thread that forked is the process's only one, and nothing is pending.
+static void signals_after_fork(void) {
+    process.pid = getpid();
+    // The relay may have held these as the parent forked.
+    atomic_store_explicit(&process.signalfds_lock, 0, memory_order_relaxed);
+    pthread_mutex_init(&threads_lock, NULL);
+    threads = current_thread;
+    if (current_thread) {
+        current_thread->next = NULL;
+        current_thread->host = pthread_self();
+        atomic_store_explicit(&current_thread->kicked, 0, memory_order_relaxed);
+        kernel_signal_on_fork(&current_thread->task);
+    }
+    if (start_relay()) _exit(125);
+}
 
 int darwin_guest_init(GuestMemory *memory, int rootfs, int in_instance, DarwinGuestExec exec,
                       pthread_mutex_t *process_lock) {
-    process = (KernelProcess){.machine = GUEST_AARCH64, .memory = memory};
+    process = (KernelProcess){.machine = GUEST_AARCH64, .pid = getpid(), .abi = &guest_abi_aarch64,
+                              .host = &host_system, .memory = memory};
     task.memory = memory;
     task.rootfs = rootfs;
     task.in_instance = in_instance;
@@ -233,7 +431,9 @@ int darwin_guest_init(GuestMemory *memory, int rootfs, int in_instance, DarwinGu
     task.cap_permitted = init_caps;
     task.cap_inheritable = 0u;
     guest_fd_table_init(&task.files);
-    kernel_signal_state_init(&sigstate);
+    inherit_ignored_signals();
+    kernel_signal_route_all(&process);
+    if (start_relay()) return -1;
     sockets = (GuestSockets){.memory = memory, .files = &task.files, .unlock = unlock_sockets, .lock = lock_sockets,
                              .local_path = in_instance ? local_socket_path : NULL};
     kernel_vfs_init(&vfs, GUEST_AARCH64,
@@ -285,10 +485,8 @@ void darwin_guest_on_exec(void) {
     if (task.in_instance) job_call((JobRequest){.operation = JOB_EXEC}, -1, NULL);
     guest_fd_close_on_exec(&task.files);
     kernel_sysvipc_on_exec();
-    atomic_store_explicit(&host_pending_mask, 0, memory_order_release);
-    kernel_signal_clear_all(&sigstate);
-    darwin_signal_reset_cookies();
-    kernel_signal_on_exec(current);
+    kernel_signal_on_exec(kernel_current);
+    process.vdso_sigreturn = 0; // the new program's vDSO sets it
 }
 
 static int64_t stream_transfer(const void *context, GuestFdResource resource, void *buffer, size_t count, int writing) {
@@ -300,9 +498,11 @@ static int64_t stream_transfer(const void *context, GuestFdResource resource, vo
     int error = errno;
     pthread_mutex_lock(task.lock);
     exec_host_unblock();
-    if (result < 0 && writing && error == EPIPE && kernel_signal_action(&process, 13)->handler == 0) {
-        // Default SIGPIPE disposition in Linux terminates the process.
-        raise(SIGPIPE);
+    if (result < 0 && writing && error == EPIPE) {
+        // The guest's files never raise the host's SIGPIPE (F_SETNOSIGPIPE): Linux's goes to the writer.
+        LinuxSignalfdSiginfo info = {.ssi_signo = 13, .ssi_code = LINUX_SI_USER, .ssi_pid = (uint32_t)process.pid,
+                                     .ssi_uid = guest_effective_uid()};
+        kernel_signal_post(&process, kernel_current, HOST_SIGNAL_THREAD, &info);
     }
     return result < 0 ? -darwin_linux_errno(error) : result;
 }
@@ -1524,21 +1724,8 @@ static int wait_guest(int pid, uint64_t address, uint64_t options, uint64_t usag
             error = errno;
             pthread_mutex_lock(task.lock);
             exec_host_unblock();
-            if (result >= 0 || error != EINTR) break;
-            darwin_guest_drain_host_signals();
-            // Do not spuriously fail wait4 with EINTR for default-ignored SIGCHLD/SIGURG/SIGWINCH.
-            uint64_t p = kernel_signal_pending_hint(&sigstate) & ~current->signal_mask;
-            uint64_t actionable = 0;
-            while (p) {
-                unsigned idx = (unsigned)__builtin_ctzll(p);
-                p &= p - 1;
-                int s = (int)(idx + 1);
-                uint64_t h = kernel_signal_action(&process, s)->handler;
-                if (h == 1) continue;
-                if (h == 0 && (s == 17 || s == 18 || s == 23 || s == 28)) continue;
-                actionable |= UINT64_C(1) << idx;
-            }
-            if (actionable || exec_hooks()->thread_signal_pending()) break;
+            // A signal the guest does not take (one ignored, or the worker's kick) does not end the wait.
+            if (result >= 0 || error != EINTR || kernel_signal_deliverable(kernel_current)) break;
         }
     } else {
         result = wait4(pid, &status, flags, usage ? &ru : NULL);
@@ -1689,58 +1876,6 @@ static int64_t guest_ioctl(int fd, uint32_t request, uint64_t argument) {
     if (flags < 0 || fcntl(native, F_SETFL, enabled ? flags | O_NONBLOCK : flags & ~O_NONBLOCK) < 0)
         return -darwin_linux_errno(errno);
     return 0;
-}
-
-uint64_t darwin_guest_pending_signals(void) {
-    darwin_guest_drain_host_signals();
-    return kernel_signal_pending_hint(&sigstate);
-}
-
-LinuxSigAction darwin_guest_get_sigaction(int number) {
-    if (number < 1 || number > 64) return (LinuxSigAction){0};
-    return *kernel_signal_action(&process, number);
-}
-
-void darwin_guest_reset_sigaction(int number) {
-    if (number >= 1 && number <= 64) *kernel_signal_action(&process, number) = (LinuxSigAction){0};
-}
-
-KernelSignalState *darwin_guest_signal_state(void) {
-    return &sigstate;
-}
-
-int darwin_guest_queue_self_signal(int pid, int number) {
-    if (number < 0 || number > 64) return -LINUX_EINVAL;
-    if (pid != 0 && pid != getpid()) return -LINUX_ENOSYS;
-    if (!number) return 0;
-    if (kernel_signal_action(&process, number)->handler == 1 && !(current->signal_mask & (UINT64_C(1) << (number - 1))))
-        return 0;
-    return kernel_signal_queue(&sigstate, number, (uint32_t)getpid(), guest_effective_uid(), LINUX_SI_USER);
-}
-
-int darwin_guest_next_signal_info(LinuxSigAction *action, uint64_t *previous_mask,
-                                  LinuxSignalfdSiginfo *info_out) {
-    darwin_guest_drain_host_signals();
-    for (;;) {
-        LinuxSignalfdSiginfo info = {0};
-        int number = kernel_signal_dequeue_masked(&sigstate, current->signal_mask, &info);
-        if (!number) return 0;
-        uint64_t bit = UINT64_C(1) << (unsigned)(number - 1);
-        *action = *kernel_signal_action(&process, number);
-        if (action->handler == 1) continue;
-        *previous_mask = current->signal_mask;
-        if (info_out) *info_out = info;
-        if (action->handler > 1) {
-            if (action->flags & LINUX_SA_RESETHAND) *kernel_signal_action(&process, number) = (LinuxSigAction){0};
-            kernel_signal_swap_mask(current, current->signal_mask | action->mask |
-                                    (action->flags & LINUX_SA_NODEFER ? 0 : bit));
-        }
-        return number;
-    }
-}
-
-int darwin_guest_next_signal(LinuxSigAction *action, uint64_t *previous_mask) {
-    return darwin_guest_next_signal_info(action, previous_mask, NULL);
 }
 
 // The shadow engine runs guest code only from translations; the native engine executes it in place.
@@ -2156,20 +2291,7 @@ static int64_t guest_nanosleep(uint64_t request, uint64_t remainder) {
         error = errno;
         pthread_mutex_lock(task.lock);
         exec_host_unblock();
-        if (!status || error != EINTR) break;
-        darwin_guest_drain_host_signals();
-        uint64_t p = kernel_signal_pending_hint(&sigstate) & ~current->signal_mask;
-        uint64_t actionable = 0;
-        while (p) {
-            unsigned idx = (unsigned)__builtin_ctzll(p);
-            p &= p - 1;
-            int s = (int)(idx + 1);
-            uint64_t h = kernel_signal_action(&process, s)->handler;
-            if (h == 1) continue;
-            if (h == 0 && (s == 17 || s == 18 || s == 23 || s == 28)) continue;
-            actionable |= UINT64_C(1) << idx;
-        }
-        if (actionable || exec_hooks()->thread_signal_pending()) break;
+        if (!status || error != EINTR || kernel_signal_deliverable(kernel_current)) break;
         delay = left;
     }
     if (!status) return 0;
@@ -2184,9 +2306,8 @@ static int64_t fork_guest(void) {
     if (!task.in_instance) {
         pid_t child = fork();
         if (!child) {
-            atomic_store_explicit(&host_pending_mask, 0, memory_order_release);
-            kernel_signal_state_reset_after_fork(&sigstate);
             darwin_futex_reset_after_fork();
+            signals_after_fork();
             darwin_fd_events_after_fork();
             kernel_sysvipc_after_fork();
         }
@@ -2202,9 +2323,8 @@ static int64_t fork_guest(void) {
         do { result = read(ready[0], &byte, sizeof(byte)); } while (result < 0 && errno == EINTR);
         close(ready[0]);
         if (result != sizeof(byte)) _exit(125);
-        atomic_store_explicit(&host_pending_mask, 0, memory_order_release);
-        kernel_signal_state_reset_after_fork(&sigstate);
         darwin_futex_reset_after_fork();
+        signals_after_fork();
         darwin_fd_events_after_fork();
         kernel_sysvipc_after_fork();
         return 0;
@@ -2325,20 +2445,7 @@ static int64_t guest_clock_nanosleep(uint64_t clk, uint64_t flags, uint64_t requ
         syserr = errno;
         pthread_mutex_lock(task.lock);
         exec_host_unblock();
-        if (!status || syserr != EINTR) break;
-        darwin_guest_drain_host_signals();
-        uint64_t p = kernel_signal_pending_hint(&sigstate) & ~current->signal_mask;
-        uint64_t actionable = 0;
-        while (p) {
-            unsigned idx = (unsigned)__builtin_ctzll(p);
-            p &= p - 1;
-            int s = (int)(idx + 1);
-            uint64_t h = kernel_signal_action(&process, s)->handler;
-            if (h == 1) continue;
-            if (h == 0 && (s == 17 || s == 18 || s == 23 || s == 28)) continue;
-            actionable |= UINT64_C(1) << idx;
-        }
-        if (actionable || exec_hooks()->thread_signal_pending()) break;
+        if (!status || syserr != EINTR || kernel_signal_deliverable(kernel_current)) break;
         delay = left;
     }
     return !status ? 0 : -darwin_linux_errno(syserr);
@@ -2425,8 +2532,16 @@ static int64_t guest_capset(uint64_t hdr_addr, uint64_t data_addr) {
     return 0;
 }
 
+// futex, its waiters known by tid, so that a signal for one interrupts its wait (darwin_guest_kick).
+static int64_t futex_guest(KernelTask *caller, const uint64_t args[6]) {
+    DarwinGuestThread *thread = darwin_guest_thread_current();
+    uint32_t command = (uint32_t)args[1] & ~(uint32_t)(KERNEL_FUTEX_PRIVATE_FLAG | KERNEL_FUTEX_CLOCK_REALTIME);
+    if ((command == KERNEL_FUTEX_WAIT || command == KERNEL_FUTEX_WAIT_BITSET) && kernel_signal_deliverable(caller))
+        return -LINUX_EINTR;
+    return darwin_futex_tid(task.memory, task.lock, args, thread ? (uint32_t)thread->tid : 0);
+}
+
 static int64_t operation(KernelTask *kernel_task, GuestOperation op, const uint64_t args[6]) {
-    (void)kernel_task; // the calling thread is the one this runs on
     if (op == GUEST_SENDMSG || op == GUEST_RECVMSG) {
         const GuestFdResource *resource = guest_fd_get(&task.files, (int)(uint32_t)args[0]);
         if (resource && guest_socket_is_local(*resource)) return darwin_unix_message(&sockets, op, args);
@@ -2446,7 +2561,7 @@ static int64_t operation(KernelTask *kernel_task, GuestOperation op, const uint6
     case GUEST_GETRUSAGE: return guest_getrusage((int32_t)args[0], args[1]);
     case GUEST_CAPGET: return guest_capget(args[0], args[1]);
     case GUEST_CAPSET: return guest_capset(args[0], args[1]);
-    case GUEST_FUTEX: return darwin_futex(task.memory, task.lock, args);
+    case GUEST_FUTEX: return futex_guest(kernel_task, args);
     case GUEST_YIELD:
         exec_host_block();
         pthread_mutex_unlock(task.lock);
@@ -2617,11 +2732,6 @@ static int64_t operation(KernelTask *kernel_task, GuestOperation op, const uint6
     }
     case GUEST_EXECVE: return exec_guest(args);
     case GUEST_WAIT: return wait_guest(fd, args[1], args[2], args[3]);
-    case GUEST_SIGPENDING: {
-        if (args[1] != sizeof(uint64_t)) return -LINUX_EINVAL;
-        uint64_t p = darwin_guest_pending_signals() & current->signal_mask;
-        return copy_guest_value(args[0], &p, sizeof(p), 1);
-    }
     case GUEST_ITIMER: {
         int is_set = (int)args[0];
         int which = (int)(int32_t)args[1];
@@ -2674,26 +2784,6 @@ static int64_t operation(KernelTask *kernel_task, GuestOperation op, const uint6
             }
         }
         return 0;
-    }
-    case GUEST_SIGNALFD:
-        return kernel_signalfd_op(&task.files, &sigstate, (int)(int32_t)args[0], args[1], (unsigned)args[2]);
-    case GUEST_KILL: {
-        int32_t target = (int32_t)args[0];
-        int32_t sig = (int32_t)args[1];
-        uint64_t kind = args[2]; // GuestSignalKind
-        if (sig < 0 || sig > 64) return -LINUX_EINVAL;
-        if (kind == GUEST_SIGNAL_TKILL || kind == GUEST_SIGNAL_TGKILL) {
-            if (kind == GUEST_SIGNAL_TGKILL && (int32_t)args[3] != getpid()) return -LINUX_ESRCH;
-            if (!sig) return 0;
-            return darwin_guest_queue_self_signal(getpid(), sig);
-        }
-        if (target == 0 || target == getpid()) {
-            return darwin_guest_queue_self_signal(getpid(), sig);
-        }
-        if (target < 0) return -LINUX_ESRCH;
-        int dsig = sig ? darwin_linux_to_darwin_sig(sig) : 0;
-        if (sig > 31) return 0;
-        return kill((pid_t)target, dsig) ? -darwin_linux_errno(errno) : 0;
     }
     case GUEST_SYSV_IPC: {
         KernelSysvIpcHost shost = {

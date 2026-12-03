@@ -87,7 +87,6 @@ macos/guest_jit.c
 macos/guest_code.c
 macos/fixed_native.c
 macos/syscall_entry.c
-macos/signal_frame.c
 macos/rootfs.c
 macos/rootfs_ipc.c
 macos/local_namespace.c
