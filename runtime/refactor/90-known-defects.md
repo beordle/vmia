@@ -149,3 +149,24 @@
 | `fallocate` | `core/sys_file.c` 只检查参数，范围超出文件末尾时以 `ftruncate` 延长，不预留空间 | 宿主有 `fallocate`/`F_PREALLOCATE` 时转交 |
 | ~~带 fs 前缀的 EVEX~~ | ~~翻译器拒绝~~ | 已做：fs 改写只把内存操作数的基址换成暂存寄存器（fs 基址 + 原基址），索引、比例和按原编码保留的位移都不动，所以 EVEX 的压缩 disp8 和 VSIB 都不用特殊处理；测试在 `tests/arch/x86_64/test_fs_rewrite.c`（check_build 的 X） |
 | ~~VEX 指令的 fs 改写~~ | ~~用的是 `d->rex`，VEX/EVEX 的寄存器扩展位不在那里（此前就有）~~ | 已做：解码把 REX、VEX、XOP、EVEX 的 W/R/X/B 统一放进 `ext`，vvvv 放进 `vvvv`，fs 改写和远 RIP 相对改写都从这里取。同类问题一并修了：暂存寄存器避开 vvvv 指名的寄存器、优先 rsi/rdi/rbp 以避开隐式使用的 rax 到 rdx（`shl … cl`、`cmpxchg8b`）；XOP 按前缀解码（此前当作 `pop`）；EVEX `0F 7A/7B` 有 ModRM；REX 后接旧前缀时被忽略、REX 后接 VEX/XOP/EVEX 为 #UD；无内存操作数的 fs 前缀原样保留，作用于隐式内存操作数（moffs、串指令、`xlat`、`maskmov`、`monitor`、`clzero`）的 fs 前缀翻译为 ud2。仍未处理：`call/jmp fs:[…]`（`emit_indirect_rm` 丢掉段前缀）、gs 前缀（不改写）、APX 的 REX2 |
+
+## Network egress (10-network.md)
+
+Guest sockets are host sockets; the instance's egress handler (`core/net/egress.h`) routes each destination directly, through a SOCKS5 server, or refuses it. What is not done yet:
+
+| Gap | State | Handling |
+| --- | --- | --- |
+| macOS does not take an egress setting | the kqueue event layer (`macos/`) waits on host descriptors without `guest_socket_poll`/`guest_socket_wait_events`, so readiness would not follow a SOCKS5 handshake | wire it as `host/posix/host_events.c` does, then read the setting in the macOS launcher |
+| Windows ARM64 worker has no egress | it has no `Instance` (`aarch64_worker.c`) | with its instance |
+| SOCKS5 BIND, raw sockets, ICMP | `listen`/`accept` stay local; raw sockets are not supported | separate project |
+| A proxied connection across a snapshot restore | no worker carries sockets across a restore yet; the rule is `ECONNRESET` on next use (10-network.md) | with snapshots of sockets |
+| SOCKS5 server given by name | `kernel_egress_parse` accepts only numeric addresses | resolve at launch, outside the guest |
+| IPv6 SOCKS5 server for an `AF_INET` socket | the handshake runs on the guest's own host socket, which is IPv4: `EAFNOSUPPORT` | a separate host socket for the server, or an IPv6 one for every proxied socket |
+| Options lost after a failed proxied `connect` | the next `connect` takes a new host socket (`renew_handle`) | replay the options the guest set |
+| UDP association waits | the first proxied datagram of a nonblocking socket waits for the association with the locks dropped | an association state that `poll` reports |
+| DNS hook sees UDP only | a TCP query (`connect` to port 53) can only be routed, not answered | a stream answer path on the socket |
+| Configured handler has no DNS strategy | `KernelEgressConfig` leaves `dns_query` NULL | a handler with one of the strategies in 10-network.md |
+| Credentials in the worker's memory | in-process engines share the address space with the guest | an out-of-process relay, or isolated host memory |
+| Windows AppContainer and a loopback SOCKS5 server | the container needs `--network` and blocks loopback | a server on another address; the engine-test build has no container |
+| Linux worker has no `AF_UNIX` sockets | `GuestSockets.local_path` is not set: names would be the host's, outside the guest's root | resolve names through the mount table |
+| `connect` to `AF_UNSPEC` | `read_address` rejects it with `EAFNOSUPPORT` (before this change too); Linux dissolves a UDP socket's peer | accept it in `read_address` and clear the peer |
