@@ -1070,13 +1070,13 @@ static int64_t poll_now(uint64_t address, uint64_t count) {
     return ready;
 }
 
-static int64_t guest_nanosleep(uint64_t address) {
+static int64_t guest_nanosleep(uint64_t address, uint64_t left) {
     KernelBlockHooks hooks = {
         .unlock_before_sleep = futex_unlock_memory,
         .lock_after_sleep    = futex_lock_memory,
         .ctx                 = NULL,
     };
-    return windows_nanosleep_guest(&worker.image.memory, address, &hooks);
+    return windows_nanosleep_guest(&worker.image.memory, address, left, &hooks);
 }
 
 static int64_t operation(KernelTask *task, GuestOperation op, const uint64_t args[6]) {
@@ -1355,8 +1355,8 @@ static int64_t operation(KernelTask *task, GuestOperation op, const uint64_t arg
         return windows_madvise(&worker.image.memory, args[0], args[1], args[2]);
     case GUEST_CLOCK_GETTIME: case GUEST_CLOCK_GETRES: case GUEST_GETTIMEOFDAY: case GUEST_TIME:
         return linux_clock_operation(&worker.image.memory, op, args, windows_sample_clock);
-    case GUEST_NANOSLEEP: return guest_nanosleep(args[0]);
-    case GUEST_CLOCK_NANOSLEEP: return args[0] > 1 || args[1] ? -38 : guest_nanosleep(args[2]);
+    case GUEST_NANOSLEEP: return guest_nanosleep(args[0], args[1]);
+    case GUEST_CLOCK_NANOSLEEP: return args[0] > 1 || args[1] ? -38 : guest_nanosleep(args[2], args[3]);
     case GUEST_YIELD: SwitchToThread(); return 0;
     case GUEST_SET_TID_ADDRESS:
         if (args[0] && ((args[0] & 3) || !mapped(args[0], sizeof(uint32_t), GUEST_WRITE))) return -14;

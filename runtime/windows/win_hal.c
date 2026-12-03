@@ -1,4 +1,5 @@
 #include "win_hal.h"
+#include "threads.h"
 #include "../core/epoll.h"
 #include "../core/errno_map.h"
 #include "../core/pipe.h"
@@ -47,20 +48,35 @@ int windows_get_random(void *buf, size_t len) {
                ? -LINUX_EIO : 0;
 }
 
-static int windows_nanosleep_ns(int64_t duration_ns, const KernelBlockHooks *hooks) {
+// Sleeps for `duration_ns`, or until a signal the calling thread can take: 0, or -LINUX_EINTR with
+// the time not slept in *left.
+static int sleep_ns(int64_t duration_ns, const KernelBlockHooks *hooks, int64_t *left) {
+    *left = 0;
     if (duration_ns <= 0) return 0;
     int64_t ticks_100ns = (duration_ns + 99) / 100;
     LARGE_INTEGER due = {.QuadPart = -ticks_100ns};
     HANDLE timer = CreateWaitableTimerW(NULL, FALSE, NULL);
     if (!timer) return -LINUX_ENOMEM;
-    DWORD result = WAIT_FAILED;
+    int result = -LINUX_EIO;
     if (SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE)) {
+        int64_t end = kernel_clock_monotonic_ns() + duration_ns;
         if (hooks && hooks->unlock_before_sleep) hooks->unlock_before_sleep(hooks->ctx);
-        result = WaitForSingleObject(timer, INFINITE);
+        result = windows_wait_interruptible(&timer, 1, INFINITE);
         if (hooks && hooks->lock_after_sleep) hooks->lock_after_sleep(hooks->ctx);
+        if (result == -LINUX_EINTR) {
+            *left = end - kernel_clock_monotonic_ns();
+            if (*left < 0) *left = 0;
+        } else if (result) {
+            result = -LINUX_EIO;
+        }
     }
     CloseHandle(timer);
-    return result == WAIT_OBJECT_0 ? 0 : -LINUX_EIO;
+    return result;
+}
+
+static int windows_nanosleep_ns(int64_t duration_ns, const KernelBlockHooks *hooks) {
+    int64_t left;
+    return sleep_ns(duration_ns, hooks, &left);
 }
 
 static void windows_yield(void) {
@@ -79,7 +95,7 @@ const HostHal windows_host_hal = {
     .host_pid     = windows_pid,
 };
 
-int64_t windows_nanosleep_guest(const GuestMemory *memory, uint64_t req_addr,
+int64_t windows_nanosleep_guest(const GuestMemory *memory, uint64_t req_addr, uint64_t rem_addr,
                                 const KernelBlockHooks *hooks) {
     int64_t ts[2];
     if (guest_memory_prefix(memory, (GuestAddress){req_addr}, sizeof(ts), GUEST_READ) != sizeof(ts))
@@ -87,7 +103,15 @@ int64_t windows_nanosleep_guest(const GuestMemory *memory, uint64_t req_addr,
     memcpy(ts, guest_memory_data(memory, req_addr), sizeof(ts));
     if (ts[0] < 0 || ts[1] < 0 || ts[1] >= 1000000000LL) return -LINUX_EINVAL;
     if (ts[0] > (INT64_MAX - ts[1]) / 1000000000LL) return -LINUX_EINVAL;
-    return windows_nanosleep_ns(ts[0] * 1000000000LL + ts[1], hooks);
+    int64_t left;
+    int result = sleep_ns(ts[0] * 1000000000LL + ts[1], hooks, &left);
+    if (result == -LINUX_EINTR && rem_addr) {
+        int64_t rem[2] = {left / 1000000000LL, left % 1000000000LL};
+        if (guest_memory_prefix(memory, (GuestAddress){rem_addr}, sizeof(rem), GUEST_WRITE) != sizeof(rem))
+            return -LINUX_EFAULT;
+        memcpy(guest_memory_data(memory, rem_addr), rem, sizeof(rem));
+    }
+    return result;
 }
 
 int64_t windows_timerfd_settime_guest(GuestFdTable *files, const GuestMemory *memory,

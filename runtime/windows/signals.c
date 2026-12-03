@@ -90,7 +90,7 @@ static int64_t post_to_mailbox(int32_t pid, const LinuxSignalfdSiginfo *info) {
 }
 
 // Posting, with the registry locked so that the receivers stay: the threads a signal is for
-// wake from an interruptible wait (kernel_task_interrupt), as Windows interrupts none of them.
+// wake from an interruptible wait (windows_thread_interrupt), as Windows interrupts none of them.
 typedef struct {
     KernelProcess *process;
     KernelTask *poster; // the receiver of a process-directed signal, as kernel_signal_post takes it
@@ -101,14 +101,14 @@ typedef struct {
 
 static void interrupt_thread(KernelTask *task, void *context) {
     (void)context;
-    kernel_task_interrupt(task);
+    windows_thread_interrupt(task);
 }
 
 static void post_to_thread(KernelTask *task, void *context) {
     Posting *posting = context;
     if (posting->result != -LINUX_ESRCH || windows_thread_tid(task) != posting->tid) return;
     posting->result = kernel_signal_post(posting->process, task, HOST_SIGNAL_THREAD, posting->info);
-    kernel_task_interrupt(task);
+    windows_thread_interrupt(task);
 }
 
 static int64_t post(Posting posting) {

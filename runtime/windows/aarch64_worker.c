@@ -412,10 +412,10 @@ static int64_t win_operation(KernelTask *task, GuestOperation op, const uint64_t
     case GUEST_CLOCK_GETTIME: case GUEST_CLOCK_GETRES: case GUEST_GETTIMEOFDAY:
         return linux_clock_operation(&win_engine.memory, op, args, windows_sample_clock);
     case GUEST_NANOSLEEP:
-        return windows_nanosleep_guest(&win_engine.memory, args[0], &win_arm64_hooks);
+        return windows_nanosleep_guest(&win_engine.memory, args[0], args[1], &win_arm64_hooks);
     case GUEST_CLOCK_NANOSLEEP:
         return (args[0] > 1 || args[1]) ? -LINUX_ENOSYS
-                                        : windows_nanosleep_guest(&win_engine.memory, args[2], &win_arm64_hooks);
+                                        : windows_nanosleep_guest(&win_engine.memory, args[2], args[3], &win_arm64_hooks);
     case GUEST_PIPE: {
         int fds[2];
         if (guest_memory_prefix(&win_engine.memory, (GuestAddress){args[0]}, sizeof(fds), GUEST_WRITE) != sizeof(fds))

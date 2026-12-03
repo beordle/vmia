@@ -12,7 +12,8 @@ extern const HostHal windows_host_hal;
 
 int windows_sample_clock(uint32_t clock_id, int resolution, int64_t value[2]);
 int windows_get_random(void *buf, size_t len);
-int64_t windows_nanosleep_guest(const GuestMemory *memory, uint64_t req_addr,
+// nanosleep(req, rem): a signal the thread can take ends it with EINTR, the time left in *rem.
+int64_t windows_nanosleep_guest(const GuestMemory *memory, uint64_t req_addr, uint64_t rem_addr,
                                 const KernelBlockHooks *hooks);
 
 // Shared timerfd syscall helpers (used by both x86-64 and ARM64 Windows workers).

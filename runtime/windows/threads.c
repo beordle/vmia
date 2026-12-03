@@ -1,8 +1,13 @@
 #include "threads.h"
+#include "../core/errno_map.h"
+#include "../core/sys_signal.h"
 #include "../core/sys_task.h"
+#include "../core/waiter.h"
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+
+#include <string.h>
 
 static struct {
     SRWLOCK lock; // all of these
@@ -11,7 +16,12 @@ static struct {
     uint32_t last_tid;
 } registry = {SRWLOCK_INIT, NULL, 0, 0};
 
+static WindowsGuestThread *of(const KernelTask *task) {
+    return (WindowsGuestThread *)((char *)task - offsetof(WindowsGuestThread, task));
+}
+
 static void link_thread(WindowsGuestThread *thread) {
+    thread->interrupt = CreateEventW(NULL, FALSE, FALSE, NULL);
     thread->next = registry.threads;
     registry.threads = thread;
     ++registry.count;
@@ -41,6 +51,8 @@ unsigned windows_thread_remove(WindowsGuestThread *thread) {
     if (*link) {
         *link = thread->next;
         --registry.count;
+        if (thread->interrupt) CloseHandle(thread->interrupt);
+        thread->interrupt = NULL;
     }
     unsigned left = registry.count;
     ReleaseSRWLockExclusive(&registry.lock);
@@ -68,4 +80,33 @@ void windows_thread_clear_tid(WindowsGuestThread *thread, KernelFutexTable *fute
         return;
     __atomic_store_n((uint32_t *)guest_memory_data(memory, address), 0, __ATOMIC_RELEASE);
     kernel_futex_wake(futex, address, 1, 0, UINT32_MAX);
+}
+
+void windows_thread_interrupt(KernelTask *task) {
+    kernel_task_interrupt(task);
+    if (of(task)->interrupt) SetEvent(of(task)->interrupt);
+}
+
+int windows_wait_interruptible(void *const *objects, unsigned count, unsigned long timeout_ms) {
+    KernelTask *task = kernel_current;
+    HANDLE interrupt = task ? of(task)->interrupt : NULL;
+    HANDLE waited[MAXIMUM_WAIT_OBJECTS];
+    if (count >= MAXIMUM_WAIT_OBJECTS) return -LINUX_EINVAL;
+    memcpy(waited, objects, count * sizeof(*waited));
+    if (interrupt) waited[count] = interrupt;
+    ULONGLONG deadline = timeout_ms == INFINITE ? 0 : GetTickCount64() + timeout_ms;
+    for (;;) {
+        // The event stays set from a signal posted before: the check below and the wait see it.
+        if (interrupt && kernel_signal_deliverable(task)) return -LINUX_EINTR;
+        DWORD left = INFINITE;
+        if (timeout_ms != INFINITE) {
+            ULONGLONG now = GetTickCount64();
+            left = now >= deadline ? 0 : (DWORD)(deadline - now);
+        }
+        DWORD result = WaitForMultipleObjects(count + (interrupt != NULL), waited, FALSE, left);
+        if (result < WAIT_OBJECT_0 + count) return (int)(result - WAIT_OBJECT_0);
+        if (result == WAIT_TIMEOUT) return -LINUX_ETIMEDOUT;
+        if (result != WAIT_OBJECT_0 + count) return -LINUX_EINVAL;
+        // Interrupted: by a signal this thread takes (above), or one another thread took first.
+    }
 }

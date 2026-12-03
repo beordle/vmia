@@ -15,6 +15,9 @@ typedef struct WindowsGuestThread {
     uint32_t tid;
     // CLONE_CHILD_CLEARTID and set_tid_address: the guest's tid word, zeroed and woken at exit.
     uint64_t clear_tid;
+    // Set when a signal is posted that the thread may take, which ends its interruptible host
+    // waits (windows_wait_interruptible). The registry makes and closes it.
+    void *interrupt;
     struct WindowsGuestThread *next; // in the registry
 } WindowsGuestThread;
 
@@ -40,6 +43,16 @@ static inline int32_t windows_thread_tid(const KernelTask *task) {
 // Calls `visit` for each registered thread, with the registry locked: `visit` neither adds nor
 // removes threads, and takes no lock a thread holds while it adds or removes one.
 void windows_threads_for_each(void (*visit)(KernelTask *task, void *context), void *context);
+
+// A signal was posted that `task` may take: its interruptible wait, kernel (core/waiter.h) or host
+// (windows_wait_interruptible), ends.
+void windows_thread_interrupt(KernelTask *task);
+
+// Waits like WaitForMultipleObjects for any of `objects` (at most 63), or until a signal the
+// calling guest thread can take is posted: the index of the object, -LINUX_ETIMEDOUT once
+// `timeout_ms` (INFINITE: none) passes, or -LINUX_EINTR. Without a calling guest thread, it
+// cannot be interrupted.
+int windows_wait_interruptible(void *const *objects, unsigned count, unsigned long timeout_ms);
 
 // A thread's exit, before windows_thread_remove: its clear_tid word becomes 0 and one waiter on
 // it wakes. The caller keeps guest memory mapped meanwhile.
