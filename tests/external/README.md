@@ -412,7 +412,7 @@ beside it:
   each backend: the native process, the macOS launcher, `elfrun.exe` on Windows, CrossOver, and two
   backends `suite.py` lacks today: `linux-worker` (`runtime/linux/` with `ELFRUN_ENGINE` and
   `ELFRUN_CPU`, as `tests/linux/run.sh` uses it) and `windows-wine` (the engine-test build of
-  `windows/build_x86_64_shadow.sh` under wine, as `runtime/tools/wine_smoke.sh` uses it). Both the
+  `windows/build_x86_64.sh` under wine, with `--engine`, as `runtime/tools/wine_smoke.sh` uses it). Both the
   existing hand-written cases and the external suites launch through it, so there is one place
   that knows how to run a guest on each host.
 - **`tests/external/matrix.py`**: cells, scheduling, differential verdicts, expectation checks and
@@ -436,8 +436,8 @@ A cell is `<arch>-<backend>[-<engine>][@<cpu>]`; `@host` is the default and is o
 | --- | --- | --- | --- | --- |
 | `linux-native` | x86_64, aarch64 | (none) | the host's | the oracle |
 | `linux-worker` | x86_64 | `aot`, `shadow` | `host`, `x86-64-v1`…`v4` (`ELFRUN_CPU`) | phase 2 |
-| `windows-wine` | x86_64 | `shadow` | `host`, `x86-64-v1`…`v4` (`--cpu=`) | phase 2 |
-| `windows-runtime` | x86_64 | `shadow` | as wine | on a Windows host, later |
+| `windows-wine` | x86_64 | `aot`, `shadow` (`--engine`) | `host`, `x86-64-v1`…`v4` (`--cpu=`) | phase 2 |
+| `windows-runtime` | x86_64 | as wine | as wine | on a Windows host, later |
 | `macos-runtime` | aarch64 | the macOS worker's | the host's | later; needs an aarch64 Linux oracle |
 
 The runner asks each backend which engines and baselines it has, and refuses cells it cannot run.

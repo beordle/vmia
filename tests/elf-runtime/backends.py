@@ -5,8 +5,8 @@ the external suites (tests/external/matrix.py) use the Backend classes, one per 
 
   linux-native   the ELF itself, on the host kernel: the oracle
   linux-worker   runtime/linux/ (ELFRUN_ENGINE aot or shadow, ELFRUN_CPU), as tests/linux/run.sh runs it
-  windows-wine   the engine-test build of windows/build_x86_64_shadow.sh under wine, as
-                 runtime/tools/wine_smoke.sh runs it
+  windows-wine   the engine-test build of windows/build_x86_64.sh under wine (--engine aot or
+                 shadow, --cpu), as runtime/tools/wine_smoke.sh runs it
 
 A matrix cell is <arch>-<backend>[-<engine>][@<cpu>] (tests/external/README.md, section 4).
 """
@@ -238,7 +238,7 @@ def windows_path(path):
 
 class WindowsWine(Backend):
     name = 'windows-wine'
-    engines = ('shadow',)
+    engines = ('aot', 'shadow')
     cpus = CPU_BASELINES
     arches = ('x86_64',)
     timeout_multiplier = 4
@@ -252,10 +252,12 @@ class WindowsWine(Backend):
 
     def prepare(self, root):
         out = self._build_once('windows-x64-engine-test', runtime_digest(),
-                               ['sh', str(RUNTIME / 'windows/build_x86_64_shadow.sh'), '{out}', '--zig', str(self.zig),
+                               ['sh', str(RUNTIME / 'windows/build_x86_64.sh'), '{out}', '--zig', str(self.zig),
                                 '--engine-test'])
-        self.executable = out / 'elfrun-shadow-engine-test.exe'
+        self.executable = out / 'elfrun-engine-test.exe'
         self.prefix = os.environ.get('WINEPREFIX') or str(self.work / 'wineprefix')
+        # aot keeps its translations per cell, as on the Linux worker.
+        (root / 'cache' / self.cell.id).mkdir(parents=True, exist_ok=True)
 
     def guest_root(self, root):
         return self.GUEST_ROOT
@@ -268,7 +270,7 @@ class WindowsWine(Backend):
         if not program.startswith(self.GUEST_ROOT + '/'):
             raise ValueError(f'{program} is not under the run root')
         host_program = str(root) + program[len(self.GUEST_ROOT):]
-        argv = [self.wine, windows_path(self.executable), 'run', '--env-clear']
+        argv = [self.wine, windows_path(self.executable), 'run', '--env-clear', '--engine', self.cell.engine]
         for name, value in invocation.env.items():
             argv += ['--env', f'{name}={value}']
         if self.cell.cpu != 'host':
@@ -276,7 +278,7 @@ class WindowsWine(Backend):
         argv += ['--mount', f'{self.GUEST_ROOT}={windows_path(root)}', '--argv0', program,
                  windows_path(host_program), *invocation.argv[1:]]
         env = {'HOME': os.environ.get('HOME', '/root'), 'PATH': '/usr/bin:/bin', 'WINEPREFIX': self.prefix,
-               'WINEDEBUG': '-all'}
+               'WINEDEBUG': '-all', 'ELFRUN_CACHE_DIR': windows_path(root / 'cache' / self.cell.id)}
         return Launch(argv, env, None)
 
 
