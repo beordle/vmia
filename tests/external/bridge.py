@@ -94,6 +94,22 @@ class Bridge:
         """The suite's own result, as a CaseResult. A pure function of Completed."""
         raise NotImplementedError
 
+    # Batches: optional. A bridge whose suite can run several cases in one process says which cases
+    # may share one (batch_key), how to run them together, and how to cut the batch's output into
+    # each case's own Completed. A case the batch's output does not decide (the batch crashed or
+    # timed out before it ended) is run again alone, so batching never changes a result's meaning.
+
+    def batch_key(self, case):
+        """Cases with equal keys may run in one process; None runs the case alone."""
+        return None
+
+    def batch_invocation(self, cases, guest, timeout_multiplier):
+        raise NotImplementedError
+
+    def split(self, cases, completed):
+        """{case id: Completed} for the cases of a batch whose own outcome completed shows."""
+        raise NotImplementedError
+
     def build_key(self, zig, arch):
         """What a build depends on: the vendored trees, the build-system services in support/, the
         flags, the compiler and build_version, which a bridge raises when it changes how it builds.

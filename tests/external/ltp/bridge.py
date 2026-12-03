@@ -31,7 +31,9 @@ SUFFIXES = ('_64', '_16')    # runtest names for the same source built with anot
 
 # Bits of an LTP exit status (include/tst_res_flags.h).
 TFAIL, TBROK, TWARN, TCONF = 1, 2, 4, 32
-RESULT_LINE = re.compile(r'^(?:\S+:\d+: )?(TFAIL|TBROK)\b:?\s*(.*)$', re.M)
+# A failure line of the new API ('file.c:12: TFAIL: message') or the legacy one
+# ('tag  1  TFAIL  :  file.c:12: message').
+RESULT_LINE = re.compile(r'^(?:\S+:\d+: |\S+\s+\d+\s+)?(TFAIL|TBROK)\b\s*:?\s*(?:\S+:\d+: )?(.*)$', re.M)
 SETTING = re.compile(r'\.(timeout|runtime|min_runtime)\s*=\s*(\w+)')
 
 
@@ -184,16 +186,15 @@ class Ltp(common.Bridge):
         if summary:
             detail = {key: int(value) for key, value in re.findall(r'^(\w+) +(\d+)', summary.group(1), re.M)}
         first = RESULT_LINE.search(text)
-        signature = common.normalise(f'{first.group(1)}: {first.group(2)}') if first else ''
+        # The test's own name (in its IPC file, say) would keep apart failures that are the same.
+        message = first.group(2).replace(case.id, 'TEST').replace(case.argv[0], 'TEST') if first else ''
+        signature = common.normalise(f'{first.group(1)}: {message}') if first else ''
         errnos = common.errno_names(first.group(2)) if first else ()
         if completed.timed_out or 'Test timeouted, sending SIGKILL' in text:
             return common.CaseResult('timeout', signature or 'timeout', errnos, detail)
         if completed.signal is not None:
             return common.CaseResult('crash', f'signal {completed.signal}', errnos, detail)
         status = completed.exit_status
-        new_api = 'tst_test.c:' in text
-        if new_api and not summary and status not in (0, TCONF):
-            return common.CaseResult('crash', signature or f'exit {status} without a summary', errnos, detail)
         if status & ~(TFAIL | TBROK | TWARN | TCONF):
             return common.CaseResult('broken', signature or f'exit {status}', errnos, detail)
         if status & TBROK:

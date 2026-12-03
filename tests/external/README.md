@@ -6,8 +6,9 @@ Fuchsia with per-target expectation files, Wine keeps `todo_wine` beside its tes
 Linuxulator runs LTP. The upstream tests are the specification. We build them as ordinary Linux
 guest ELFs, run them on Linux itself and on each of our backends, and record which cases differ.
 
-This document is the design. Status: **phase 1 (design only)**. Nothing below exists yet except the
-small gVisor bridge in `tests/elf-runtime/gvisor/`, which phase 2 replaces.
+This document is the design. Status: **phase 2 (built)**: the vendored trees, both bridges, the
+runner, check letter `M`, `nightly.sh` and the first baseline exist. Where the code settled a
+detail differently from the text below, "Phase 2 notes" at the end says so.
 
 ## Decisions at a glance
 
@@ -651,3 +652,44 @@ been compiled with musl here (abseil and googletest are known to work with zig);
 gVisor cases (thousands, one process each) makes the wine cell the slowest, so the nightly
 budget may need case batching per binary, which the bridge interface allows later without changing
 results (a batch that crashes is rerun case by case).
+
+## Phase 2 notes
+
+What the implementation settled:
+
+- **Build keys.** A build directory is keyed by the components' `UPSTREAM` files, the bridge's
+  `support/` files, the guest flags, the zig version and the bridge's `build_version`, which a
+  bridge raises when it changes how it builds. Changes to case lists or result parsing do not
+  rebuild. Sources are compiled with `-ffile-prefix-map` relative to `tests/external`, so the
+  binaries do not depend on where the checkout is.
+- **LTP layout.** The bridge links every built executable into `ltproot/testcases/bin` of the
+  build, LTP's installed layout, so `LTPROOT` finds the helpers a test copies as resource files.
+  `LTP_RUNTIME_MUL=0.1` caps the long-running stress loops (`.runtime`) for every cell alike. The
+  NUMA directories (`mbind`, `migrate_pages`, `move_pages`) need `testcases/kernel/lib`, which the
+  rule set does not import, and are build errors, as are `fmtmsg` and `timer_create` (musl).
+- **LTP results.** Only a signal is a `crash`: a new-API test that stops in its library's setup
+  exits with `TBROK` before printing a summary, and that is `broken`. The test's own name is taken
+  out of the signature, so the same setup failure in many tests is one cluster.
+- **gVisor build.** Library sources that do not compile (abseil's Windows and test-only files) are
+  left out of the archives. About 30 of the 258 test binaries do not compile against musl's headers
+  (`prctl_mm_map` and `ethhdr` defined twice, `pread64`, `W_EXITCODE`, `sigval_t`); they are
+  build errors, invalid in every cell. A binary that does not build or cannot list its cases is one
+  case `<binary>:*`.
+- **Run root.** `R` is a fresh directory under `/tmp` (`VMIA_EXTERNAL_TMP`), with the bridge's
+  `staged` part of the build hard-linked in, because the work directory need not be reachable by
+  uid 65534. The Linux worker and its translation cache are copied there too. A case is killed with
+  its whole session.
+- **Time limits.** A case's hard limit in a cell is its own timeout, or, when its native duration
+  is known, at most ten times that plus 30 s if that is less (`matrix.time_limit`), times the
+  cell's multiplier, plus 30 s: a guest that hangs costs seconds, not the five or fifteen minutes
+  a gVisor `medium` or `large` test may need.
+- **Batches.** gVisor's cases of one binary run as one gtest process (up to 64 cases and 6000 bytes
+  of names, for the Windows command line), as a Bazel shard runs them; the output is cut at the
+  `[ RUN ]` and end markers into each case's own `Completed`, and every case a batch leaves
+  undecided (it crashed, hung or ran out of time) runs again alone. Without batches a wine cell of
+  14,000 gVisor cases takes hours. LTP cases always run alone.
+- **Native cache.** `WORK/native/<suite>-<arch>.json`, keyed per case by the binary's digest, the
+  invocation in a fixed layout, the kernel release and the uid.
+- **Expectations.** In a run narrowed by `--subset` or `--case`, entries that match none of the
+  selected cases are not reported stale; the full run checks them. `--update-expectations` writes
+  `<binary>:*` when every case of a gVisor binary fails.

@@ -28,6 +28,7 @@ import os
 from pathlib import Path
 import platform
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -47,6 +48,11 @@ SUMMARY_FORMAT = 'vmia-compat-summary/1'
 VERDICTS = ('pass', 'expected-fail', 'flaky', 'skipped', 'invalid', 'regression', 'unexpected-pass')
 ERRORS = ('regression', 'unexpected-pass')
 HARD_TIMEOUT_MARGIN = 30
+BATCH_SIZE = 64            # cases per batch
+BATCH_ARGUMENTS = 6000     # bytes of case ids per batch
+BATCH_ALLOWANCE = 5        # seconds a batch may take per case whose native time is unknown
+NATIVE_FACTOR = 10         # a case may take this many times its native duration ...
+NATIVE_FLOOR = 30          # ... plus this many seconds, when that is less than its own timeout
 LOG_LIMIT = 64 * 1024
 DEFAULT_CELLS = ('x86_64-linux-native', 'x86_64-linux-worker-aot', 'x86_64-linux-worker-shadow',
                  'x86_64-windows-wine-shadow')
@@ -97,6 +103,7 @@ def components(bridge):
 class Stage:
     """The run root R: the build, read-only to the guest, and one scratch directory per case, in a
     directory every guest user can reach (the work directory need not be)."""
+    active = set()
 
     def __init__(self, bridge, out, user):
         base = os.environ.get('VMIA_EXTERNAL_TMP', '/tmp')
@@ -116,6 +123,7 @@ class Stage:
                     common.link_file(path, target)
         (self.root / 'build').mkdir(exist_ok=True)
         (self.root / 'cases').mkdir()
+        Stage.active.add(self)
 
     def scratch(self, cell):
         with self.lock:
@@ -128,6 +136,7 @@ class Stage:
         return path
 
     def remove(self):
+        Stage.active.discard(self)
         shutil.rmtree(self.root, ignore_errors=True)
 
 
@@ -158,18 +167,75 @@ class NativeCache:
         common.write_json(self.path, self.entries)
 
 
-def run_case(bridge, backend, stage, case, multiplier):
-    scratch = stage.scratch(backend.cell)
+def layout(backend, stage, scratch):
     guest_root = backend.guest_root(stage.root)
-    layout = common.GuestLayout(f'{guest_root}/build', f'{guest_root}/{scratch.relative_to(stage.root)}')
-    invocation = bridge.invocation(case, layout, multiplier)
-    launch = backend.launch(stage.root, invocation)
-    fields = backends.execute(launch, scratch, case.timeout * multiplier + HARD_TIMEOUT_MARGIN)
+    return common.GuestLayout(f'{guest_root}/build', f'{guest_root}/{scratch.relative_to(stage.root)}')
+
+
+def time_limit(cases, natives, multiplier):
+    """Seconds a case, or a batch of cases, may run. A case has its own timeout; once its native
+    duration is known, a cell gives it at most NATIVE_FACTOR times that plus NATIVE_FLOOR, so a case
+    that hangs costs seconds, not the minutes a slow upstream test may need. A batch gets the sum
+    of its cases' shares, and a batch that runs out reruns its undecided cases alone."""
+    def share(case, alone):
+        if case.id in natives:
+            return min(case.timeout, NATIVE_FACTOR * natives[case.id] + (NATIVE_FLOOR if alone else 0))
+        return case.timeout if alone else BATCH_ALLOWANCE
+    if len(cases) == 1:
+        seconds = share(cases[0], True)
+    else:
+        seconds = NATIVE_FLOOR + sum(share(case, False) for case in cases)
+    return seconds * multiplier + HARD_TIMEOUT_MARGIN
+
+
+def run_case(bridge, backend, stage, case, multiplier, natives):
+    """Runs one case alone. Returns (Completed, CaseResult)."""
+    scratch = stage.scratch(backend.cell)
+    invocation = bridge.invocation(case, layout(backend, stage, scratch), multiplier)
+    fields = backends.execute(backend.launch(stage.root, invocation), scratch,
+                              time_limit([case], natives, multiplier))
     completed = common.Completed(**fields)
     result = bridge.result(case, completed)
     if result.status == 'pass':
         shutil.rmtree(scratch, ignore_errors=True)
     return completed, result
+
+
+def run_batch(bridge, backend, stage, cases, multiplier, natives):
+    """Runs cases, in one process when there are several (Bridge.batch_key), and each case the
+    batch's output leaves undecided alone. Returns {case id: (Completed, CaseResult)}."""
+    if len(cases) == 1:
+        return {cases[0].id: run_case(bridge, backend, stage, cases[0], multiplier, natives)}
+    scratch = stage.scratch(backend.cell)
+    invocation = bridge.batch_invocation(cases, layout(backend, stage, scratch), multiplier)
+    fields = backends.execute(backend.launch(stage.root, invocation), scratch,
+                              time_limit(cases, natives, multiplier))
+    parts = bridge.split(cases, common.Completed(**fields))
+    outcomes = {}
+    for case in cases:
+        if case.id in parts:
+            outcomes[case.id] = (parts[case.id], bridge.result(case, parts[case.id]))
+        else:
+            outcomes[case.id] = run_case(bridge, backend, stage, case, multiplier, natives)
+    if all(result.status == 'pass' for _, result in outcomes.values()):
+        shutil.rmtree(scratch, ignore_errors=True)
+    return outcomes
+
+
+def batches(bridge, cases):
+    """Cases in runnable groups: those with one batch key together, up to BATCH_SIZE cases and
+    BATCH_ARGUMENTS bytes of case ids (a Windows command line is short)."""
+    groups, open_groups = [], {}
+    for case in cases:
+        key = None if case.exclusive else bridge.batch_key(case)
+        group = open_groups.get(key) if key is not None else None
+        if group is None or len(group) >= BATCH_SIZE or sum(len(c.id) for c in group) + len(case.id) > BATCH_ARGUMENTS:
+            group = []
+            groups.append(group)
+            if key is not None:
+                open_groups[key] = group
+        group.append(case)
+    return groups
 
 
 def judge(status, native, entry):
@@ -291,25 +357,19 @@ class Run:
         self.write(cell, backend, [records[case.id] for case in cases], 0)
         return records
 
-    def run_cases(self, backend, stage, out, cases):
-        """Runs cases on a backend, judging nothing. Returns {case id: record}."""
+    def run_cases(self, backend, stage, out, cases, natives=None):
+        """Runs cases on a backend, judging nothing. natives maps case ids to their native
+        durations, which bound how long they may run (time_limit). Returns {case id: record}."""
+        natives = natives or {}
         multiplier = backend.timeout_multiplier
         records = {}
         log_dir = self.results_dir / self.bridge.name / 'logs' / backend.cell.id
         done = [0]
 
-        def one(case):
-            record = {'id': case.id, 'family': case.family}
-            binary = self.bridge.binary(case, out)
-            if not binary.is_file():
-                record.update(status='build-error', duration=0.0, signature='not built')
-                return record
-            attempts = []
-            for _ in range(self.args.repeat):
-                completed, result = run_case(self.bridge, backend, stage, case, multiplier)
-                attempts.append(result.status)
-            record.update(status=next((status for status in attempts if status != 'pass'), 'pass'),
-                          duration=round(completed.duration, 3))
+        def record_of(case, completed, attempts, result):
+            record = {'id': case.id, 'family': case.family,
+                      'status': next((status for status in attempts if status != 'pass'), 'pass'),
+                      'duration': round(completed.duration, 3)}
             if self.args.repeat > 1:
                 record['attempts'] = attempts
             if record['status'] != 'pass':
@@ -320,18 +380,36 @@ class Run:
                 path.write_bytes(b'--- argv: ' + ' '.join(case.argv).encode() + b'\n--- stdout\n'
                                  + completed.stdout[:LOG_LIMIT] + b'\n--- stderr\n' + completed.stderr[:LOG_LIMIT])
                 record['log'] = str(path.relative_to(self.results_dir / self.bridge.name))
-            done[0] += 1
-            if done[0] % 200 == 0:
-                self.log(f'{backend.cell.id}: {done[0]}/{len(cases)}')
             return record
 
-        ordinary = [case for case in cases if not case.exclusive]
-        exclusive = [case for case in cases if case.exclusive]
+        def one(group):
+            built = [case for case in group if self.bridge.binary(case, out).is_file()]
+            records = [{'id': case.id, 'family': case.family, 'status': 'build-error', 'duration': 0.0,
+                        'signature': 'not built'} for case in group if case not in built]
+            attempts = {case.id: [] for case in built}
+            for _ in range(self.args.repeat if built else 0):
+                outcomes = run_batch(self.bridge, backend, stage, built, multiplier, natives)
+                for case in built:
+                    attempts[case.id].append(outcomes[case.id])
+            for case in built:
+                completed, result = next((outcome for outcome in attempts[case.id] if outcome[1].status != 'pass'),
+                                         attempts[case.id][-1])
+                records.append(record_of(case, completed, [outcome[1].status for outcome in attempts[case.id]],
+                                         result))
+            before = done[0] // 200
+            done[0] += len(group)
+            if done[0] // 200 != before:
+                self.log(f'{backend.cell.id}: {done[0]}/{len(cases)}')
+            return records
+
+        groups = batches(self.bridge, cases)
+        ordinary = [group for group in groups if not any(case.exclusive for case in group)]
+        exclusive = [group for group in groups if group not in ordinary]
         with ThreadPoolExecutor(max_workers=self.args.jobs or os.cpu_count()) as pool:
-            for record in pool.map(one, ordinary):
-                records[record['id']] = record
-        for case in exclusive:
-            records[case.id] = one(case)
+            for group_records in pool.map(one, ordinary):
+                records.update((record['id'], record) for record in group_records)
+        for group in exclusive:
+            records.update((record['id'], record) for record in one(group))
         return records
 
     def run_cell(self, cell, cases, all_cases, out, stage, native):
@@ -355,7 +433,8 @@ class Run:
                     and not ((entry := lookup(case.id)) and entry.status == 'skip')]
         self.log(f'{cell.id}: running {len(runnable)} of {len(cases)} cases')
         started = time.monotonic()
-        ran = self.run_cases(backend, stage, out, runnable)
+        ran = self.run_cases(backend, stage, out, runnable,
+                             {case.id: native[case.id].get('duration', 0.0) for case in runnable})
         records = []
         for case in cases:
             entry = lookup(case.id)
@@ -500,6 +579,14 @@ def log(message):
     print(message, flush=True)
 
 
+def stop(number, frame):
+    """A runner that is stopped takes its running cases and its run roots with it."""
+    backends.kill_running()
+    for stage in list(Stage.active):
+        stage.remove()
+    os._exit(128 + number)
+
+
 def main(argv):
     if argv[:1] == ['summary']:
         if len(argv) != 3:
@@ -511,11 +598,15 @@ def main(argv):
     if args.repeat < 1:
         print('--repeat must be at least 1', file=sys.stderr)
         return 2
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
     try:
         return Run(args, log).execute()
     except (SetupError, ValueError, OSError, expectations.ExpectationError, common.BuildError) as error:
         print(f'SETUP FAILED: {error}', file=sys.stderr)
         return 2
+    finally:
+        backends.kill_running()
 
 
 if __name__ == '__main__':

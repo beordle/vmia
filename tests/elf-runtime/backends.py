@@ -324,6 +324,15 @@ def kill_session(session):
         time.sleep(0.05)
 
 
+RUNNING = set()            # sessions of the launches running now
+
+
+def kill_running():
+    """Kills every case still running, for a runner that is itself being stopped."""
+    for session in list(RUNNING):
+        kill_session(session)
+
+
 def execute(launch, cwd, timeout, limit=1 << 20):
     """Runs a launch in a session of its own, with no standard input, and kills the session at the
     timeout. Standard streams are kept up to limit bytes each. Returns the fields of
@@ -334,6 +343,7 @@ def execute(launch, cwd, timeout, limit=1 << 20):
         extra = {'user': launch.user, 'group': launch.user, 'extra_groups': []}
     process = subprocess.Popen(launch.argv, cwd=cwd, env=launch.env, stdin=subprocess.DEVNULL,
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True, **extra)
+    RUNNING.add(process.pid)
     timed_out = False
     try:
         stdout, stderr = process.communicate(timeout=timeout)
@@ -342,7 +352,9 @@ def execute(launch, cwd, timeout, limit=1 << 20):
         timed_out = process.poll() is None
         kill_session(process.pid)
         stdout, stderr = process.communicate()
-    kill_session(process.pid)
+    finally:
+        kill_session(process.pid)
+        RUNNING.discard(process.pid)
     status = process.returncode
     return {'exit_status': None if status < 0 or timed_out else status,
             'signal': -status if status < 0 and not timed_out else None, 'timed_out': timed_out,

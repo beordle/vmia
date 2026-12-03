@@ -30,6 +30,7 @@ BAZEL_ARCH = {'x86_64': 'amd64', 'aarch64': 'arm64'}
 SIZE_TIMEOUT = {'small': 60.0, 'medium': 300.0, 'large': 900.0, 'enormous': 3600.0}  # Bazel's defaults
 CXXFLAGS = ('-std=c++17', '-Wno-deprecated-declarations', '-Wno-unused-command-line-argument')
 LIST_TIMEOUT = 60
+GTEST_MARKER = re.compile(r'^\[ *(RUN|OK|FAILED|SKIPPED) *\] (\S+?)(?:,| \(|$)')
 
 
 # The libraries, as vendored components: where their sources are, how to compile them.
@@ -361,13 +362,43 @@ class Gvisor(common.Bridge):
                  'HOME': guest.scratch, 'RUNFILES_DIR': guest.build, 'TEST_SRCDIR': guest.build,
                  'LC_ALL': 'C'})
 
+    def batch_key(self, case):
+        # The cases of one binary run as one gtest process, as a Bazel shard runs them.
+        return case.argv[:-1] if case.argv[-1].startswith('--gtest_filter=') else None
+
+    def batch_invocation(self, cases, guest, timeout_multiplier):
+        names = ':'.join(case.argv[-1].removeprefix('--gtest_filter=') for case in cases)
+        single = self.invocation(cases[0], guest, timeout_multiplier)
+        return common.Invocation([*single.argv[:-2], f'--gtest_filter={names}', single.argv[-1]], single.env)
+
+    def split(self, cases, completed):
+        lines = completed.stdout.splitlines(keepends=True)
+        found, start = {}, {}
+        for index, line in enumerate(lines):
+            marker = GTEST_MARKER.match(line.decode('utf-8', errors='replace'))
+            if not marker:
+                continue
+            kind, name = marker.groups()
+            if kind == 'RUN':
+                start[name] = index
+            elif name in start:
+                found[name] = (b''.join(lines[start.pop(name):index + 1]), kind)
+        parts = {}
+        for case in cases:
+            name = case.argv[-1].removeprefix('--gtest_filter=')
+            if name in found:
+                segment, kind = found[name]
+                parts[case.id] = common.Completed(0 if kind != 'FAILED' else 1, None, False, segment, b'',
+                                                  completed.duration / len(cases))
+        return parts
+
     # Results ----------------------------------------------------------------------------------------
 
     def result(self, case, completed):
         text = completed.stdout.decode('utf-8', errors='replace')
         detail = {'passed': len(re.findall(r'^\[       OK \] ', text, re.M)),
-                  'failed': len(re.findall(r'^\[  FAILED  \] \S+\.\S+(?: \(|$)', text, re.M)),
-                  'skipped': len(re.findall(r'^\[  SKIPPED \] \S+\.\S+(?: \(|$)', text, re.M))}
+                  'failed': len(re.findall(r'^\[  FAILED  \] \S+\.\S+?(?:,| \(|$)', text, re.M)),
+                  'skipped': len(re.findall(r'^\[  SKIPPED \] \S+\.\S+?(?:,| \(|$)', text, re.M))}
         message = _first_failure(text)
         signature = common.normalise(message) if message else ''
         errnos = common.errno_names(message) if message else ()
