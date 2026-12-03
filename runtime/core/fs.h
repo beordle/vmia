@@ -307,6 +307,11 @@ void kernel_path_release(KernelPath *path);
 void kernel_path_changed(const KernelPath *path);
 // The same for a file known by its stat alone (fchmod, fchown, fsetxattr of an open file).
 void kernel_files_file_changed(const KernelStat *status);
+// For a file system that changes entries no call of core/ names (overlayfs: a copy-up, a whiteout
+// it took away): entry `name` of directory `dir`, as kernel_path_changed reports it; and directory
+// `dir` itself became something else in its file system (kernel_dcache_changed_node, core/dcache.h).
+void kernel_files_entry_changed(KernelNodeId dir, const char *name);
+void kernel_files_node_changed(KernelNodeId dir);
 // Joins `path` to `cwd` when it is relative and normalizes the result lexically: an absolute
 // path with no ".", "..", repeated or trailing slashes ("/" stays "/"). Sets *dir_required when
 // `path` ends in a slash. "" is -LINUX_ENOENT.
