@@ -13,8 +13,9 @@
 # instruction set checks (smoke isa) on an x86-64-v2 guest CPU, as tests/linux/run.sh does with the Linux worker, and its overlay checks
 # with the root an overlay over a rootfs pack (--rootfs-writable), when python3 is there to pack
 # it, the FUSE test (tests/linux/fuse.c): a daemon and its clients in separate guest processes,
-# the AF_UNIX test (tests/linux/unix.c), the POSIX shared memory test (tests/linux/shm.c), and the
-# credential checks (tests/linux/cred.c) that need no fork.
+# the AF_UNIX test (tests/linux/unix.c), the POSIX shared memory test (tests/linux/shm.c), the
+# process creation test (tests/linux/spawn.c, vfork among it), and the credential checks
+# (tests/linux/cred.c) that need no fork.
 # The signal frame checks (smoke xstate) run on x86-64-v2, x86-64-v3 when the host has AVX, and the
 # host's own CPU, which must give what the host kernel gives.
 #
@@ -263,6 +264,26 @@ tr -d '\r' <"$out/shm.raw" >"$out/shm.out"
 if ! grep -qx PASSED "$out/shm.out"; then
     printf 'wine smoke: shm did not print "PASSED" (status %s):\n' "$status"
     grep -v '^ok ' "$out/shm.out" | tail -n 20 | sed 's/^/    /'
+    problems=1
+fi
+
+# Process creation (tests/linux/spawn.c): fork, fork+exec, vfork+exec and posix_spawn, from a
+# process with threads too, and a vfork child that is a process of its own on its parent's thread
+# (core/vfork.h): beside a sibling thread, killed by a signal alone, and with nothing pending.
+# Fewer rounds than tests/linux/run.sh: each child is a new worker. The program execs itself by its
+# guest path, /t/spawn.
+rm -rf "$out/spawn-root"
+mkdir -p "$out/spawn-root"
+"$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$repository/tests/linux/spawn.c" -o "$out/spawn-root/spawn"
+spawn_command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='$prefix' WINEDEBUG=-all"
+spawn_command="$spawn_command '$wine' '$worker' run --mount '/t=$(windows_path "$out/spawn-root")' --argv0 /t/spawn"
+spawn_command="$spawn_command '$(windows_path "$out/spawn-root/spawn")' 8"
+status=0
+(cd "$out" && timeout "${TIMEOUT:-300}" sh -c "$spawn_command") >"$out/spawn.raw" 2>&1 </dev/null || status=$?
+tr -d '\r' <"$out/spawn.raw" >"$out/spawn.out"
+if [ "$status" -ne 0 ] || ! grep -qx PASSED "$out/spawn.out"; then
+    printf 'wine smoke: spawn failed (status %s):\n' "$status"
+    tail -n 20 "$out/spawn.out" | sed 's/^/    /'
     problems=1
 fi
 

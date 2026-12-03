@@ -56,11 +56,9 @@ typedef struct KernelProcess {
     struct KernelSignalfd *signalfds;
     _Atomic uint32_t signalfds_lock;
     // A vfork child (core/vfork.h): what its thread was as the parent, with the parent's process
-    // (kernel_vfork_split); or, on a host whose vfork child takes over its parent's process
-    // (kernel_vfork_start), the parents of the child that runs in this process now, innermost
-    // first. NULL otherwise.
+    // (kernel_vfork_start). NULL otherwise.
     struct KernelVfork *vfork;
-    // How many of its threads run a vfork child of their own now (kernel_vfork_split): an execve
+    // How many of its threads run a vfork child of their own now (kernel_vfork_start): an execve
     // of another thread, or a snapshot's freeze, waits for them to be back (they share memory).
     // Under the locks of the SIGNAL class.
     unsigned vfork_children;

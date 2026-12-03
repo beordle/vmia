@@ -240,7 +240,7 @@ done
 # (tests/linux/tty.c), and on the terminal the worker runs on, which pty_expect.py makes the
 # controlling terminal of a login shell's job: ^C and ^Z typed at it reach the guest's foreground
 # job, not its parent. Linux's answers first.
-terminal() { python3 "$here/pty_expect.py" 30 expect:ready "send:\x03" expect:ready "send:\x1a" expect:done -- "$@" foreground; }
+terminal() { python3 "$here/pty_expect.py" 30 expect:ready "send:\x03" expect:ready "send:\x1a" expect:ready "send:\x03" expect:done -- "$@" foreground; }
 # The guest's sessions are the instance's own, whatever host session the worker runs in: also as a
 # host session leader (setsid), where the host sees the workers' group as orphaned and would drop a
 # stop signal the guest's ^Z sends.
@@ -261,7 +261,7 @@ if command -v setsid >/dev/null 2>&1; then
 fi
 if command -v python3 >/dev/null 2>&1; then
     expect "shadow-tty-terminal" 0 terminal "$worker" "$out/tty"
-    for check in terminal-sigint terminal-sigtstp terminal-foreground-only; do
+    for check in terminal-sigint terminal-sigtstp terminal-vfork terminal-foreground-only; do
         expect_line "shadow-tty-terminal" stdout ".*ok $check" # after the echo of what was typed
     done
 fi

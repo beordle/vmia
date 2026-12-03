@@ -528,7 +528,8 @@ void kernel_ptable_hangup(KernelProcessTable *table, uint32_t terminal) {
 static void signal_group(KernelProcessTable *table, int32_t pgid, int signal) {
     if (!table->host || !table->host->signal || pgid <= 0) return;
     for (unsigned next = 0; next < KERNEL_PID_SLOTS;) {
-        int64_t hosts[SIGNAL_BATCH];
+        // Each member's host process, and for a vfork child the host thread it runs on there.
+        int64_t hosts[SIGNAL_BATCH], threads[SIGNAL_BATCH];
         unsigned count = 0;
         lock(table);
         for (; next < KERNEL_PID_SLOTS && count < SIGNAL_BATCH; ++next) {
@@ -537,10 +538,12 @@ static void signal_group(KernelProcessTable *table, int32_t pgid, int signal) {
                 record->kind != KERNEL_PID_PROCESS || record->pgid != pgid || !record->host ||
                 (record->flags & KERNEL_PID_HOST_GONE))
                 continue;
+            threads[count] = record->flags & KERNEL_PID_VFORK ? record->host_thread : 0;
             hosts[count++] = record->host;
         }
         unlock(table);
-        for (unsigned index = 0; index < count; ++index) table->host->signal(table->context, hosts[index], signal);
+        for (unsigned index = 0; index < count; ++index)
+            table->host->signal(table->context, hosts[index], threads[index], signal);
     }
 }
 
@@ -590,6 +593,23 @@ int kernel_ptable_in_foreground(const KernelProcessTable *table, int32_t pid, ui
                    __atomic_load_n(&bound->foreground, __ATOMIC_RELAXED) == pgid;
     }
     return 0;
+}
+
+int kernel_ptable_foreground_vfork(const KernelProcessTable *table, int64_t host, uint32_t terminal, int64_t *threads,
+                                   int max) {
+    int count = 0;
+    for (unsigned index = 0; table && terminal && host && index < KERNEL_PID_SLOTS && count < max; ++index) {
+        const KernelPidRecord *record = &table->records->records[index];
+        if (__atomic_load_n(&record->state, __ATOMIC_RELAXED) != KERNEL_PID_RUNNING ||
+            __atomic_load_n(&record->kind, __ATOMIC_RELAXED) != KERNEL_PID_PROCESS ||
+            !(__atomic_load_n(&record->flags, __ATOMIC_RELAXED) & KERNEL_PID_VFORK) ||
+            __atomic_load_n(&record->host, __ATOMIC_RELAXED) != host)
+            continue;
+        int64_t thread = __atomic_load_n(&record->host_thread, __ATOMIC_RELAXED);
+        if (thread && kernel_ptable_in_foreground(table, __atomic_load_n(&record->id, __ATOMIC_RELAXED), terminal))
+            threads[count++] = thread;
+    }
+    return count;
 }
 
 // ---- Exit and reparenting -----------------------------------------------------------------------

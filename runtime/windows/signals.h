@@ -21,6 +21,16 @@
 // the mailbox cannot be made.
 int windows_signals_init(KernelProcess *process, const KernelBlockHooks *block);
 
+// A vfork child (core/vfork.h) runs on the calling thread, registered as `thread`
+// (windows/threads.h), from windows_signals_vfork_begin to windows_signals_vfork_end: what this
+// process gets for it locally (HOST_SIGNAL_VFORK, HOST_SIGNAL_VFORK_THREAD) the child the thread
+// runs takes, and what other processes send it comes to a mailbox of the thread's own, named after
+// the worker and the thread, which the mailbox's thread drains too. A signal for a vfork child
+// that finds the thread back as this process's is dropped. Called outside the thread registry's
+// lock; begin returns 0 or -ENOMEM. Nested vforks on one thread share its mailbox.
+int windows_signals_vfork_begin(uint32_t thread);
+void windows_signals_vfork_end(uint32_t thread);
+
 // Hands the kernel, from the calling thread, what other processes sent this one and the mailbox
 // still holds, as the mailbox's thread would: once it returns, every signal sent to this process
 // before the call is pending in it. Nothing without a mailbox (the broker).

@@ -68,8 +68,11 @@ void kernel_signal_route_all(KernelProcess *process);
 // its default action; otherwise it is pending, the threads waiting for signals wake, and the
 // thread that is to take it is interrupted (HostThread.interrupt). A process-directed signal that
 // `task` blocks is passed on: `task` is interrupted, and when it delivers its own signals it
-// interrupts a thread that does not block it, as Linux's complete_signal picks one. 0, or
-// -EAGAIN when a queued signal finds no room. Async-signal-safe: the host's signal handlers call it.
+// interrupts a thread that does not block it, as Linux's complete_signal picks one. A signal for
+// thread `task` as a thread of `process` while it runs a vfork child of that process waits until
+// the thread is back (core/vfork.h). One that would end a vfork child waits for its thread to
+// deliver it, which ends the child alone. 0, or -EAGAIN when a queued signal finds no room.
+// Async-signal-safe: the host's signal handlers call it.
 int kernel_signal_post(KernelProcess *process, KernelTask *task, HostSignalTarget to, const LinuxSignalfdSiginfo *info);
 // The process is shown `model` (abi/cpu_model.h): its signal frames are laid out as on that CPU
 // (abi/signal_layout.h). Workers call it when they choose the model, and a snapshot's restore with
@@ -84,7 +87,10 @@ uint64_t kernel_signal_deliverable(const KernelTask *task);
 // restarted or made to fail with EINTR where a signal interrupted it, and the deliverable
 // signals delivered: default actions carried out by the host, handlers entered. The host calls
 // it last, once its own part of the call is done, and then lets go of the call's locks
-// (kernel_lock_release); when it delivers, it adds the SIGNAL class's locks to them first.
+// (kernel_lock_release); when it delivers, it adds the SIGNAL class's locks to them first. The
+// same goes for kernel_signal_deliver and kernel_signal_fault: a default action that ends a vfork
+// child the thread runs ends the delivery, and the host then ends the child and joins it
+// (core/vfork.h, kernel_vfork_killed).
 void kernel_syscall_exit(KernelTask *task, uint64_t number, int64_t result);
 // The same delivery where guest code was interrupted between two instructions, with no system
 // call ending (an engine that stops guest code for a host signal): the registers in task->regs.
