@@ -5,12 +5,22 @@
 //
 // Every host provides two things:
 //   host_sync_host.h  found through the include path (-I runtime/host/<name>). It defines the
-//                     complete types KernelMutex and KernelCond, which are embedded in kernel
-//                     objects, and these hot-path operations as static inline functions:
+//                     complete types KernelMutex, KernelRwLock and KernelCond, which are
+//                     embedded in kernel objects, and these hot-path operations as static
+//                     inline functions:
 //                       void kernel_mutex_init(KernelMutex *m);
 //                       void kernel_mutex_destroy(KernelMutex *m);
 //                       void kernel_mutex_lock(KernelMutex *m);
 //                       void kernel_mutex_unlock(KernelMutex *m);
+//                       void kernel_rwlock_init(KernelRwLock *l);
+//                       void kernel_rwlock_destroy(KernelRwLock *l);
+//                       void kernel_rwlock_read_lock(KernelRwLock *l);
+//                       void kernel_rwlock_read_unlock(KernelRwLock *l);
+//                       void kernel_rwlock_write_lock(KernelRwLock *l);
+//                       void kernel_rwlock_write_unlock(KernelRwLock *l);
+//                     A read lock is shared with other readers and excludes writers; a write
+//                     lock excludes everyone. Neither is recursive, and a reader cannot become
+//                     a writer without letting go first.
 //                       void kernel_cond_signal(KernelCond *c);
 //                       void kernel_cond_broadcast(KernelCond *c);
 //   host_sync.c       the out-of-line functions declared below.
@@ -21,6 +31,11 @@
 
 #include "clock.h"
 #include "host_sync_host.h"
+
+// A mutex that passes itself to its waiters in turn where the host can, so that a thread that
+// lets go of it and takes it again at once does not starve the others (Darwin's
+// PTHREAD_MUTEX_POLICY_FAIRSHARE_NP); elsewhere an ordinary mutex. KernelLocks.big is one.
+void kernel_mutex_init_fair(KernelMutex *m);
 
 void kernel_cond_init(KernelCond *c);
 void kernel_cond_destroy(KernelCond *c);

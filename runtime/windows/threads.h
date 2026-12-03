@@ -23,12 +23,14 @@ typedef struct WindowsGuestThread {
     struct WindowsGuestThread *next; // in the registry
 } WindowsGuestThread;
 
-// The process's first thread, whose tid is the pid: the registry's only one.
+// The process's first thread, whose tid is the pid: the registry's only one. A thread's tid is
+// its task's (KernelTask.tid), which execve changes; `tid` is the one it was registered with.
 void windows_threads_start(WindowsGuestThread *main, KernelProcess *process);
 
-// A thread `parent` creates (core/sys_task.h, kernel_task_clone): registered under a new tid,
-// which it returns. Its clear_tid is the caller's to set.
-uint32_t windows_thread_add(WindowsGuestThread *child, const WindowsGuestThread *parent);
+// A thread `parent` creates (core/sys_task.h, kernel_task_clone): registered under `tid`, the
+// process table's, or with 0 a new tid of the registry's own, which it returns. Its clear_tid is
+// the caller's to set.
+uint32_t windows_thread_add(WindowsGuestThread *child, const WindowsGuestThread *parent, uint32_t tid);
 
 // `thread` leaves the registry, as when it exits or could not be started. Returns the number of
 // threads left; 0 means the process is over.
@@ -38,17 +40,22 @@ unsigned windows_thread_remove(WindowsGuestThread *thread);
 unsigned windows_thread_count(void);
 
 // The tid of a registered thread's task.
-static inline int32_t windows_thread_tid(const KernelTask *task) {
-    return (int32_t)((const WindowsGuestThread *)((const char *)task - offsetof(WindowsGuestThread, task)))->tid;
-}
+static inline int32_t windows_thread_tid(const KernelTask *task) { return task->tid; }
 
 // Calls `visit` for each registered thread, with the registry locked: `visit` neither adds nor
 // removes threads, and takes no lock a thread holds while it adds or removes one.
 void windows_threads_for_each(void (*visit)(KernelTask *task, void *context), void *context);
 
 // A signal was posted that `task` may take: its interruptible wait, kernel (core/waiter.h) or host
-// (windows_wait_interruptible), ends.
+// (windows_wait_interruptible), ends, and guest code it runs stops at a safe point where the
+// engine can deliver signals (windows_threads_set_kick). Called with the registry locked, so the
+// thread stays.
 void windows_thread_interrupt(KernelTask *task);
+
+// The engine's part of windows_thread_interrupt: brings a thread that runs guest code to a safe
+// point. Called with the registry locked, from another thread or the thread itself. Optional:
+// without it, a thread takes its signals when its current system call ends.
+void windows_threads_set_kick(void (*kick)(WindowsGuestThread *thread));
 
 // Waits like WaitForMultipleObjects for any of `objects` (at most 63), or until a signal the
 // calling guest thread can take is posted: the index of the object, -LINUX_ETIMEDOUT once

@@ -69,7 +69,8 @@ uint64_t kernel_signal_deliverable(const KernelTask *task);
 // over (task->regs; nothing happens without them): the result in its register, the call
 // restarted or made to fail with EINTR where a signal interrupted it, and the deliverable
 // signals delivered: default actions carried out by the host, handlers entered. The host calls
-// it last, once its own part of the call is done.
+// it last, once its own part of the call is done, and then lets go of the call's locks
+// (kernel_lock_release); when it delivers, it adds the SIGNAL class's locks to them first.
 void kernel_syscall_exit(KernelTask *task, uint64_t number, int64_t result);
 // The same delivery where guest code was interrupted between two instructions, with no system
 // call ending (an engine that stops guest code for a host signal): the registers in task->regs.
@@ -94,12 +95,14 @@ void kernel_signal_end_others(KernelTask *task);
 void kernel_signal_freeze(KernelProcess *process, int on);
 // Where the host stops a thread of a freezing process: at the end of a system call, after
 // kernel_syscall_exit, and at a safe point, after signal delivery, with the registers the guest
-// continues with (`regs`), the process lock held. Returns at once when the process is not
-// freezing; otherwise once it no longer is, with the lock dropped meanwhile (HostThread.wait_signal)
-// and `regs` in task->regs for the snapshot.
+// continues with (`regs`), before the host lets go of the call's locks (kernel_lock_release).
+// Returns at once when the process is not freezing; otherwise it takes the SIGNAL class's locks
+// and returns once the process no longer freezes, with the locks dropped meanwhile
+// (HostThread.wait_signal) and `regs` in task->regs for the snapshot.
 void kernel_signal_park(KernelTask *task, GuestContext *regs);
-// After kernel_signal_freeze(process, 1), with the process lock held: returns once every thread is
-// parked. The lock is dropped meanwhile (HostThread.wait_signal).
+// After kernel_signal_freeze(process, 1), on a thread whose kernel_current holds the SIGNAL class's
+// locks (the freezer has a task of its own, not linked into the process): returns once every
+// thread is parked. The locks are dropped meanwhile (HostThread.wait_signal).
 void kernel_signal_wait_parked(KernelProcess *process);
 
 // rt_sigreturn: the registers as the signal frame at the stack pointer saved them, with the mask

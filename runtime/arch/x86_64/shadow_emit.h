@@ -79,7 +79,7 @@ static inline unsigned char *x86_xsave_area(X86ThreadState *state) {
 
 // Bump whenever the code the translator emits for the same request changes: translations saved
 // to disk (engine/shadow/x86_64_image.c) are only reused by the same translator.
-#define X86_TRANSLATOR_VERSION 9
+#define X86_TRANSLATOR_VERSION 10
 
 typedef struct {
     const unsigned char *bytes; // Guest bytes starting at guest_rip
@@ -101,6 +101,8 @@ typedef struct {
     uintptr_t cell_top;
     // X86InsnAction for each X86InsnClass (arch/x86_64/insn_policy.h); NULL runs every instruction.
     const uint8_t *insn_actions;
+    // The instruction set the guest is held to (arch/x86_64/insn_isa.h); NULL holds it to none.
+    const struct X86IsaPolicy *isa;
     int immutable;              // Non-zero for read-only RX code (allows direct jump patching)
     // Optional, X86_MAX_BLOCK_INSNS + 1 entries: where each guest instruction's translation
     // starts, then where the last one ends (X86TranslateResult.boundary_count of them).

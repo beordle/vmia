@@ -12,6 +12,8 @@ core/exec_hooks.c
 core/linux.c
 core/clock.c
 core/snapshot.c
+core/kernel_lock.c
+core/syscall_table.c
 core/vdso.c
 core/futex.c
 core/waiter.c
@@ -43,7 +45,10 @@ core/sys_signal.c
 core/file_io.c
 core/fd_events.c
 core/socket.c
-core/job_control.c
+core/process_table.c
+core/sys_process.c
+core/net/egress.c
+core/net/socks5.c
 core/instance_local.c
 
 # Core files that only the macOS worker builds today.
@@ -64,7 +69,6 @@ host/posix/content_cache.c
 host/posix/host_file.c
 host/posix/host_events.c
 host/posix/dir_fs.c
-host/posix/host_instance.c
 
 [host-win32]
 include host/win32
@@ -88,6 +92,8 @@ abi/cpu_model.c
 arch/x86_64/shadow_emit.c
 arch/x86_64/shadow_entry.S
 arch/x86_64/insn_policy.c
+arch/x86_64/insn_isa.c
+arch/x86_64/decode.c
 
 [macos-worker]
 macos/worker.c

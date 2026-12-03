@@ -165,12 +165,14 @@ int windows_image_build(const WindowsLoader *loader, KernelProgram *program, Win
     unsigned char random[16];
     if (!error && BCryptGenRandom(NULL, random, sizeof(random), BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0)
         error = -LINUX_EIO;
-    // The guest is shown its architecture's default CPU baseline (abi/cpu_model.h): the host's
-    // CPU on x86-64, whose code runs CPUID as it is; on aarch64 the one the translator's ID
+    // The guest is shown the CPU the worker chose, else its architecture's default baseline
+    // (abi/cpu_model.h): the host's CPU on x86-64; on aarch64 the one the translator's ID
     // registers also show.
     GuestCpuModel cpu;
     GuestCpuAux cpu_aux;
-    const GuestCpuAux *aux = guest_cpu_model_default(loader->machine, &cpu) ? NULL : &cpu_aux;
+    const GuestCpuAux *aux = &cpu_aux;
+    if (loader->cpu) cpu = *loader->cpu;
+    else if (guest_cpu_model_default(loader->machine, &cpu)) aux = NULL;
     if (aux) guest_cpu_auxv(&cpu, &cpu_aux);
     if (!error && guest_initial_stack(&program->image, image->memory.stack, stack, image->memory.page_size,
                                       interpreter_base, image->vdso, aux, random, exec->path, exec->argc,

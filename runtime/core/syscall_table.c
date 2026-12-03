@@ -1,0 +1,261 @@
+#include "syscall_table.h"
+
+// Every system call core/linux.c dispatches, once, by name:
+//   BOTH(name, x86-64 number, aarch64 number, lock class, flags)
+//   X86(name, x86-64 number, lock class, flags)    dispatched only for x86-64 guests
+//   A64(name, aarch64 number, lock class, flags)   dispatched only for aarch64 guests
+// The lock class is what the call touches (core/kernel_lock.h): FD for anything that looks up
+// or changes the descriptor table, resolves a path (mount table, cwd) or reads the umask; MMR
+// for guest memory alone; MMW for a change to the address space; ALL for a call that copies or
+// replaces the process. BLOCK marks the calls that may sleep, VFORK the ones that may end a
+// vfork child (KSYS_ENDS_VFORK). Two names for one number make the build fail (an initializer
+// overrides another).
+#define SYSCALLS(BOTH, X86, A64)                                                   \
+    /* Files and descriptors */                                                    \
+    BOTH(read, 0, 63, FD, BLOCK)                                                   \
+    BOTH(write, 1, 64, FD, BLOCK)                                                  \
+    X86(open, 2, FD, 0)                                                            \
+    BOTH(close, 3, 57, FD, 0)                                                      \
+    X86(stat, 4, FD, 0)                                                            \
+    BOTH(fstat, 5, 80, FD, 0)                                                      \
+    X86(lstat, 6, FD, 0)                                                           \
+    X86(poll, 7, FD, BLOCK)                                                        \
+    BOTH(lseek, 8, 62, FD, 0)                                                      \
+    BOTH(ioctl, 16, 29, FD, 0)                                                     \
+    BOTH(pread64, 17, 67, FD, BLOCK)                                               \
+    BOTH(pwrite64, 18, 68, FD, BLOCK)                                              \
+    BOTH(readv, 19, 65, FD, BLOCK)                                                 \
+    BOTH(writev, 20, 66, FD, BLOCK)                                                \
+    X86(access, 21, FD, 0)                                                         \
+    X86(pipe, 22, FD, 0)                                                           \
+    X86(select, 23, FD, BLOCK)                                                     \
+    BOTH(dup, 32, 23, FD, 0)                                                       \
+    X86(dup2, 33, FD, 0)                                                           \
+    BOTH(fcntl, 72, 25, FD, BLOCK)                                                 \
+    BOTH(flock, 73, 32, FD, BLOCK)                                                 \
+    BOTH(fsync, 74, 82, FD, 0)                                                     \
+    BOTH(fdatasync, 75, 83, FD, 0)                                                 \
+    BOTH(truncate, 76, 45, FD, 0)                                                  \
+    BOTH(ftruncate, 77, 46, FD, 0)                                                 \
+    BOTH(getcwd, 79, 17, FD, 0)                                                    \
+    BOTH(chdir, 80, 49, FD, 0)                                                     \
+    BOTH(fchdir, 81, 50, FD, 0)                                                    \
+    X86(rename, 82, FD, 0)                                                         \
+    X86(mkdir, 83, FD, 0)                                                          \
+    X86(rmdir, 84, FD, 0)                                                          \
+    X86(creat, 85, FD, 0)                                                          \
+    X86(link, 86, FD, 0)                                                           \
+    X86(unlink, 87, FD, 0)                                                         \
+    X86(symlink, 88, FD, 0)                                                        \
+    X86(readlink, 89, FD, 0)                                                       \
+    X86(chmod, 90, FD, 0)                                                          \
+    BOTH(fchmod, 91, 52, FD, 0)                                                    \
+    X86(chown, 92, NONE, 0)                                                        \
+    BOTH(fchown, 93, 55, NONE, 0)                                                  \
+    X86(lchown, 94, NONE, 0)                                                       \
+    BOTH(umask, 95, 166, FD, 0)                                                    \
+    X86(mknod, 133, FD, 0)                                                         \
+    BOTH(statfs, 137, 43, FD, 0)                                                   \
+    BOTH(fstatfs, 138, 44, FD, 0)                                                  \
+    BOTH(chroot, 161, 51, MMR, 0)                                                  \
+    BOTH(setxattr, 188, 5, NONE, 0)                                                \
+    BOTH(lsetxattr, 189, 6, NONE, 0)                                               \
+    BOTH(fsetxattr, 190, 7, NONE, 0)                                               \
+    BOTH(getxattr, 191, 8, NONE, 0)                                                \
+    BOTH(lgetxattr, 192, 9, NONE, 0)                                               \
+    BOTH(fgetxattr, 193, 10, NONE, 0)                                              \
+    BOTH(listxattr, 194, 11, NONE, 0)                                              \
+    BOTH(llistxattr, 195, 12, NONE, 0)                                             \
+    BOTH(flistxattr, 196, 13, NONE, 0)                                             \
+    BOTH(removexattr, 197, 14, NONE, 0)                                            \
+    BOTH(lremovexattr, 198, 15, NONE, 0)                                           \
+    BOTH(fremovexattr, 199, 16, NONE, 0)                                           \
+    X86(epoll_create, 213, FD, 0)                                                  \
+    BOTH(getdents64, 217, 61, FD, 0)                                               \
+    X86(epoll_wait, 232, FD, BLOCK)                                                \
+    BOTH(epoll_ctl, 233, 21, FD, 0)                                                \
+    X86(inotify_init, 253, FD, 0)                                                  \
+    BOTH(inotify_add_watch, 254, 27, FD, 0)                                        \
+    BOTH(inotify_rm_watch, 255, 28, FD, 0)                                         \
+    BOTH(openat, 257, 56, FD, 0)                                                   \
+    BOTH(mkdirat, 258, 34, FD, 0)                                                  \
+    BOTH(mknodat, 259, 33, FD, 0)                                                  \
+    BOTH(fchownat, 260, 54, NONE, 0)                                               \
+    BOTH(newfstatat, 262, 79, FD, 0)                                               \
+    BOTH(unlinkat, 263, 35, FD, 0)                                                 \
+    BOTH(renameat, 264, 38, FD, 0)                                                 \
+    BOTH(linkat, 265, 37, FD, 0)                                                   \
+    BOTH(symlinkat, 266, 36, FD, 0)                                                \
+    BOTH(readlinkat, 267, 78, FD, 0)                                               \
+    BOTH(fchmodat, 268, 53, FD, 0)                                                 \
+    BOTH(faccessat, 269, 48, FD, 0)                                                \
+    BOTH(pselect6, 270, 72, FD, BLOCK)                                             \
+    BOTH(ppoll, 271, 73, FD, BLOCK)                                                \
+    BOTH(utimensat, 280, 88, FD, 0)                                                \
+    BOTH(epoll_pwait, 281, 22, FD, BLOCK)                                          \
+    X86(signalfd, 282, FD, 0)                                                      \
+    BOTH(timerfd_create, 283, 85, FD, 0)                                           \
+    X86(eventfd, 284, FD, 0)                                                       \
+    BOTH(fallocate, 285, 47, FD, 0)                                                \
+    BOTH(timerfd_settime, 286, 86, FD, 0)                                          \
+    BOTH(timerfd_gettime, 287, 87, FD, 0)                                          \
+    BOTH(signalfd4, 289, 74, FD, 0)                                                \
+    BOTH(eventfd2, 290, 19, FD, 0)                                                 \
+    BOTH(epoll_create1, 291, 20, FD, 0)                                            \
+    BOTH(dup3, 292, 24, FD, 0)                                                     \
+    BOTH(pipe2, 293, 59, FD, 0)                                                    \
+    BOTH(inotify_init1, 294, 26, FD, 0)                                            \
+    BOTH(renameat2, 316, 276, FD, 0)                                               \
+    BOTH(memfd_create, 319, 279, FD, 0)                                            \
+    BOTH(statx, 332, 291, FD, 0)                                                   \
+    BOTH(faccessat2, 439, 439, FD, 0)                                              \
+    /* Sockets */                                                                  \
+    BOTH(socket, 41, 198, FD, 0)                                                   \
+    BOTH(connect, 42, 203, FD, BLOCK)                                              \
+    BOTH(accept, 43, 202, FD, BLOCK)                                               \
+    BOTH(sendto, 44, 206, FD, BLOCK)                                               \
+    BOTH(recvfrom, 45, 207, FD, BLOCK)                                             \
+    BOTH(sendmsg, 46, 211, FD, BLOCK)                                              \
+    BOTH(recvmsg, 47, 212, FD, BLOCK)                                              \
+    BOTH(shutdown, 48, 210, FD, 0)                                                 \
+    BOTH(bind, 49, 200, FD, 0)                                                     \
+    BOTH(listen, 50, 201, FD, 0)                                                   \
+    BOTH(getsockname, 51, 204, FD, 0)                                              \
+    BOTH(getpeername, 52, 205, FD, 0)                                              \
+    BOTH(socketpair, 53, 199, FD, 0)                                               \
+    BOTH(setsockopt, 54, 208, FD, 0)                                               \
+    BOTH(getsockopt, 55, 209, FD, 0)                                               \
+    BOTH(accept4, 288, 242, FD, BLOCK)                                             \
+    /* Memory */                                                                   \
+    BOTH(mmap, 9, 222, ALL, 0) /* a file mapping reads the descriptor table */     \
+    BOTH(mprotect, 10, 226, MMW, 0)                                                \
+    BOTH(munmap, 11, 215, MMW, VFORK)                                              \
+    BOTH(brk, 12, 214, MMW, 0)                                                     \
+    BOTH(mremap, 25, 216, MMW, 0)                                                  \
+    X86(msync, 26, NONE, 0) /* answered 0 without looking at memory */             \
+    A64(msync, 227, MMR, 0)                                                        \
+    BOTH(mincore, 27, 232, MMR, 0)                                                 \
+    BOTH(madvise, 28, 233, MMW, 0)                                                 \
+    A64(mlock, 228, NONE, 0)                                                       \
+    A64(munlock, 229, NONE, 0)                                                     \
+    A64(mlockall, 230, NONE, 0)                                                    \
+    A64(munlockall, 231, NONE, 0)                                                  \
+    BOTH(getrandom, 318, 278, MMR, BLOCK)                                          \
+    /* Processes and threads */                                                    \
+    BOTH(clone, 56, 220, ALL, 0)                                                   \
+    X86(fork, 57, ALL, 0)                                                          \
+    X86(vfork, 58, ALL, 0)                                                         \
+    BOTH(execve, 59, 221, ALL, 0)                                                  \
+    BOTH(exit, 60, 93, NONE, VFORK)                                                \
+    BOTH(exit_group, 231, 94, NONE, VFORK)                                         \
+    BOTH(wait4, 61, 260, MMR, BLOCK)                                               \
+    BOTH(waitid, 247, 95, MMR, BLOCK)                                              \
+    BOTH(uname, 63, 160, MMR, 0)                                                   \
+    X86(getrlimit, 97, MMR, 0)                                                     \
+    A64(getrlimit, 163, MMR, 0)                                                    \
+    A64(setrlimit, 164, MMR, 0)                                                    \
+    BOTH(prlimit64, 302, 261, MMR, 0)                                              \
+    A64(getrusage, 165, MMR, 0)                                                    \
+    X86(prctl, 157, MMR, 0)                                                        \
+    A64(prctl, 167, MMR, 0)                                                        \
+    A64(sysinfo, 179, MMR, 0)                                                      \
+    X86(arch_prctl, 158, MMR, 0)                                                   \
+    BOTH(set_tid_address, 218, 96, MMR, 0)                                         \
+    A64(set_robust_list, 99, MMR, 0)                                               \
+    A64(get_robust_list, 100, MMR, 0)                                              \
+    A64(capget, 90, MMR, 0)                                                        \
+    A64(capset, 91, MMR, 0)                                                        \
+    BOTH(getpid, 39, 172, NONE, 0)                                                 \
+    BOTH(getppid, 110, 173, NONE, 0)                                               \
+    BOTH(gettid, 186, 178, NONE, 0)                                                \
+    BOTH(setpgid, 109, 154, MMR, 0)                                                \
+    X86(getpgrp, 111, MMR, 0)                                                      \
+    BOTH(setsid, 112, 157, MMR, 0)                                                 \
+    BOTH(getpgid, 121, 155, MMR, 0)                                                \
+    BOTH(getsid, 124, 156, MMR, 0)                                                 \
+    BOTH(getuid, 102, 174, NONE, 0)                                                \
+    BOTH(getgid, 104, 176, NONE, 0)                                                \
+    BOTH(setuid, 105, 146, NONE, 0)                                                \
+    BOTH(setgid, 106, 144, NONE, 0)                                                \
+    BOTH(geteuid, 107, 175, NONE, 0)                                               \
+    BOTH(getegid, 108, 177, NONE, 0)                                               \
+    BOTH(setreuid, 113, 145, NONE, 0)                                              \
+    X86(setregid, 114, NONE, 0)                                                    \
+    BOTH(getgroups, 115, 158, MMR, 0)                                              \
+    BOTH(setgroups, 116, 159, NONE, 0)                                             \
+    BOTH(setresuid, 117, 147, NONE, 0)                                             \
+    BOTH(getresuid, 118, 148, MMR, 0)                                              \
+    BOTH(setresgid, 119, 149, NONE, 0)                                             \
+    BOTH(getresgid, 120, 150, MMR, 0)                                              \
+    A64(sched_setparam, 118, NONE, 0)                                              \
+    A64(sched_setscheduler, 119, NONE, 0)                                          \
+    A64(sched_getscheduler, 120, NONE, 0)                                          \
+    A64(sched_getparam, 121, MMR, 0)                                               \
+    A64(sched_setaffinity, 122, NONE, 0)                                           \
+    A64(sched_getaffinity, 123, MMR, 0)                                            \
+    BOTH(sched_yield, 24, 124, NONE, 0)                                            \
+    A64(sched_get_priority_max, 125, NONE, 0)                                      \
+    A64(sched_get_priority_min, 126, NONE, 0)                                      \
+    A64(setpriority, 140, NONE, 0)                                                 \
+    A64(getpriority, 141, NONE, 0)                                                 \
+    A64(msgget, 186, MMR, 0)                                                       \
+    A64(msgctl, 187, MMR, 0)                                                       \
+    A64(msgrcv, 188, MMR, BLOCK)                                                   \
+    A64(msgsnd, 189, MMR, BLOCK)                                                   \
+    A64(semget, 190, MMR, 0)                                                       \
+    A64(semctl, 191, MMR, 0)                                                       \
+    A64(semtimedop, 192, MMR, BLOCK)                                               \
+    A64(semop, 193, MMR, BLOCK)                                                    \
+    A64(shmget, 194, MMR, 0)                                                       \
+    A64(shmctl, 195, MMR, 0)                                                       \
+    A64(shmat, 196, MMW, 0)                                                        \
+    A64(shmdt, 197, MMW, 0)                                                        \
+    /* Time */                                                                     \
+    BOTH(nanosleep, 35, 101, MMR, BLOCK)                                           \
+    A64(getitimer, 102, MMR, 0)                                                    \
+    A64(setitimer, 103, MMR, 0)                                                    \
+    BOTH(gettimeofday, 96, 169, MMR, 0)                                            \
+    X86(time, 201, MMR, 0)                                                         \
+    BOTH(clock_gettime, 228, 113, MMR, 0)                                          \
+    BOTH(clock_getres, 229, 114, MMR, 0)                                           \
+    BOTH(clock_nanosleep, 230, 115, MMR, BLOCK)                                    \
+    BOTH(futex, 202, 98, MMR, BLOCK)                                               \
+    /* Signals */                                                                  \
+    BOTH(rt_sigaction, 13, 134, SIGNAL, 0)                                         \
+    BOTH(rt_sigprocmask, 14, 135, MMR, 0)                                          \
+    BOTH(rt_sigreturn, 15, 139, MMR, 0)                                            \
+    X86(pause, 34, MMR, BLOCK)                                                     \
+    BOTH(kill, 62, 129, MMR, 0)                                                    \
+    BOTH(rt_sigpending, 127, 136, MMR, 0)                                          \
+    BOTH(rt_sigtimedwait, 128, 137, MMR, BLOCK)                                    \
+    BOTH(rt_sigqueueinfo, 129, 138, MMR, 0)                                        \
+    BOTH(rt_sigsuspend, 130, 133, MMR, BLOCK)                                      \
+    BOTH(sigaltstack, 131, 132, MMR, 0)                                            \
+    BOTH(tkill, 200, 130, MMR, 0)                                                  \
+    BOTH(tgkill, 234, 131, MMR, 0)                                                 \
+    BOTH(rt_tgsigqueueinfo, 297, 240, MMR, 0)                                      \
+    /* Answered ENOSYS on purpose: the C libraries fall back to older calls */      \
+    BOTH(membarrier, 324, 283, NONE, 0)                                            \
+    BOTH(rseq, 334, 293, NONE, 0)                                                  \
+    BOTH(io_uring_setup, 425, 425, NONE, 0)                                        \
+    BOTH(clone3, 435, 435, NONE, 0)                                                \
+    BOTH(openat2, 437, 437, NONE, 0)
+
+enum { NONE = KSYS_LOCK_NONE, MMR = KSYS_LOCK_MM_READ, MMW = KSYS_LOCK_MM_WRITE, FD = KSYS_LOCK_FD,
+       SIGNAL = KSYS_LOCK_SIGNAL, ALL = KSYS_LOCK_ALL, BLOCK = KSYS_MAY_BLOCK, VFORK = KSYS_ENDS_VFORK };
+
+enum { SYSCALL_NUMBERS = 512 };
+
+#define ENTRY(number, cls, flags) [number] = {(uint8_t)(cls), (uint8_t)(KSYS_LISTED | (flags))},
+#define BOTH_X86(name, x86, a64, cls, flags) ENTRY(x86, cls, flags)
+#define BOTH_A64(name, x86, a64, cls, flags) ENTRY(a64, cls, flags)
+#define ONE(name, number, cls, flags) ENTRY(number, cls, flags)
+#define SKIP(name, number, cls, flags)
+
+static const KernelSyscallInfo x86_64_syscalls[SYSCALL_NUMBERS] = {SYSCALLS(BOTH_X86, ONE, SKIP)};
+static const KernelSyscallInfo aarch64_syscalls[SYSCALL_NUMBERS] = {SYSCALLS(BOTH_A64, SKIP, ONE)};
+
+KernelSyscallInfo kernel_syscall_info(GuestMachine machine, uint64_t number) {
+    if (number >= SYSCALL_NUMBERS) return (KernelSyscallInfo){0};
+    return machine == GUEST_X86_64 ? x86_64_syscalls[number] : aarch64_syscalls[number];
+}

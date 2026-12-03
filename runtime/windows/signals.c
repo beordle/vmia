@@ -28,9 +28,9 @@ static struct {
     HANDLE arrived;     // set when another process posts to the mailbox
 } signals;
 
-static void mailbox_names(int32_t pid, wchar_t mapping[64], wchar_t event[64]) {
-    swprintf(mapping, 64, L"Local\\elfrun-signals-%ld", (long)pid);
-    swprintf(event, 64, L"Local\\elfrun-signals-%ld-event", (long)pid);
+static void mailbox_names(int64_t host, wchar_t mapping[64], wchar_t event[64]) {
+    swprintf(mapping, 64, L"Local\\elfrun-signals-%lld", (long long)host);
+    swprintf(event, 64, L"Local\\elfrun-signals-%lld-event", (long long)host);
 }
 
 // ---- HostThread ---------------------------------------------------------------------------------
@@ -68,12 +68,25 @@ static void default_action(int signal) {
     TerminateProcess(GetCurrentProcess(), windows_signal_exit_code(signal));
 }
 
-// Posts `info` to process `pid`'s mailbox. Signal 0 only checks that the process is there.
-static int64_t post_to_mailbox(int32_t pid, const LinuxSignalfdSiginfo *info) {
+// Posts `info` to the mailbox of the worker with Windows process id `host`. Signal 0 only checks
+// that the process is there.
+static int64_t post_to_mailbox(int64_t host, const LinuxSignalfdSiginfo *info) {
     wchar_t mapping_name[64], event_name[64];
-    mailbox_names(pid, mapping_name, event_name);
+    mailbox_names(host, mapping_name, event_name);
     HANDLE mapping = OpenFileMappingW(FILE_MAP_WRITE, FALSE, mapping_name);
-    if (!mapping) return -LINUX_ESRCH;
+    if (!mapping) {
+        // A fork child opens its mailbox as it starts: a signal sent before then waits for it,
+        // as one sent on Linux is pending from the start (for a while: a process that is no
+        // worker never opens one).
+        enum { STARTUP_MS = 10000 };
+        HANDLE process = OpenProcess(SYNCHRONIZE, FALSE, (DWORD)host);
+        if (!process) return -LINUX_ESRCH;
+        ULONGLONG deadline = GetTickCount64() + STARTUP_MS;
+        while (!(mapping = OpenFileMappingW(FILE_MAP_WRITE, FALSE, mapping_name)) && GetTickCount64() < deadline &&
+               WaitForSingleObject(process, 1) == WAIT_TIMEOUT) {}
+        CloseHandle(process);
+        if (!mapping) return -LINUX_ESRCH;
+    }
     int64_t result = 0;
     if (info->ssi_signo) {
         Mailbox *mailbox = MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, sizeof(Mailbox));
@@ -125,18 +138,24 @@ static int64_t post(Posting posting) {
 static int64_t send_signal(KernelTask *sender, HostSignalTarget kind, int32_t target, int32_t group,
                            const LinuxSignalfdSiginfo *info) {
     KernelProcess *process = sender->process;
+    int32_t self = (int32_t)GetCurrentProcessId();
     if (kind == HOST_SIGNAL_THREAD) {
-        if (group && group != process->pid) return post_to_mailbox(group, info);
+        if (group && group != self) return post_to_mailbox(group, info);
         return post((Posting){.process = process, .tid = target, .info = info});
     }
-    // There are no process groups: this process is its own.
-    if (target == 0 || target == -1 || target == process->pid || target == -process->pid)
+    // Without a process table (the ARM64 worker), there are no process groups: this process is its own.
+    if (target == 0 || target == -1 || target == self || target == -self)
         return post((Posting){.process = process, .poster = sender, .info = info});
     return post_to_mailbox(target < 0 ? -target : target, info);
 }
 
 void windows_signal_post(const LinuxSignalfdSiginfo *info) {
     post((Posting){.process = signals.process, .info = info});
+}
+
+int64_t windows_signal_post_to(int64_t host, const LinuxSignalfdSiginfo *info) {
+    if (host == (int64_t)GetCurrentProcessId()) return post((Posting){.process = signals.process, .info = info});
+    return post_to_mailbox(host, info);
 }
 
 static const HostThread host_thread = {.wait_signal = wait_signal, .signal_posted = signal_posted};
@@ -163,14 +182,19 @@ int windows_signals_init(KernelProcess *process, const KernelBlockHooks *block) 
     kernel_cond_init(&signals.changed);
     process->host = &host;
     wchar_t mapping_name[64], event_name[64];
-    mailbox_names(process->pid, mapping_name, event_name);
+    mailbox_names(GetCurrentProcessId(), mapping_name, event_name);
+    // The event first: a sender that finds the mailbox finds it too. A new mailbox is empty
+    // (zeroed), and what a sender posts once it is there stays; one left by a process this
+    // Windows process id named before is emptied.
+    signals.arrived = CreateEventW(NULL, FALSE, FALSE, event_name);
+    if (!signals.arrived) return -1;
     HANDLE mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, sizeof(Mailbox),
                                         mapping_name);
     if (!mapping) return -1;
+    int stale = GetLastError() == ERROR_ALREADY_EXISTS;
     signals.mailbox = MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, sizeof(Mailbox));
-    signals.arrived = CreateEventW(NULL, FALSE, FALSE, event_name);
-    if (!signals.mailbox || !signals.arrived) return -1;
-    kernel_signal_queue_clear(&signals.mailbox->queue);
+    if (!signals.mailbox) return -1;
+    if (stale) kernel_signal_queue_clear(&signals.mailbox->queue);
     HANDLE thread = CreateThread(NULL, 64 * 1024, drain_mailbox, NULL, 0, NULL);
     if (!thread) return -1;
     CloseHandle(thread);

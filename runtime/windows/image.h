@@ -14,6 +14,7 @@
 
 #include "worker.h"
 #include "../abi/guest_abi.h"
+#include "../abi/cpu_model.h"
 #include "../core/fs.h"
 #include "../core/guest.h"
 #include "../core/program.h"
@@ -28,6 +29,9 @@ typedef struct WindowsAllocation WindowsAllocation;
 // How a worker loads ELF files and builds the vDSO. The hooks may be NULL, unless stated.
 typedef struct {
     GuestMachine machine;
+    // What the guest is shown of its CPU (abi/cpu_model.h), in its auxiliary vector. NULL: its
+    // architecture's default baseline.
+    const GuestCpuModel *cpu;
     // The host protection of pages with guest permissions `permissions` (GUEST_*). Required.
     DWORD (*protection)(unsigned permissions);
     // The instruction the vDSO enters the kernel with (core/vdso.h), and its page's protection.

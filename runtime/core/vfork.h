@@ -8,8 +8,9 @@
 // here: its registers, signal mask and dispositions, file descriptors, and what the host keeps of
 // its own (TLS, working directory...). When the child calls execve or exits, the host makes it a
 // process of its own, which goes on from there, each host its way; then the thread is the parent
-// again (kernel_vfork_finish), its clone returning the child's pid. Until then the child sees its
-// parent's pid. A vfork child may vfork in turn.
+// again (kernel_vfork_finish), its clone returning the child's pid. The child has its own pid and
+// tid from the start (core/sys_process.h, kernel_clone_task); the parent's come back with the
+// rest. A vfork child may vfork in turn.
 
 #include "fd_table.h"
 #include "task.h"
@@ -22,9 +23,11 @@ int kernel_vfork_active(const KernelProcess *process);
 // stack and TLS are the caller's to set. 0 or -ENOMEM.
 int kernel_vfork_start(KernelTask *task, GuestFdTable *files, void *host);
 
-// The child became a process (or failed to): the thread is the parent again, with its registers,
-// mask, dispositions and descriptors (`files`), and the caller puts back the host state it gets.
-void *kernel_vfork_finish(KernelTask *task, GuestFdTable *files);
+// The child became a process (or failed to): the thread is the parent again, with its ids,
+// registers, mask, dispositions and descriptors (`files`), and the caller puts back the host state
+// it gets. *result is the host's identity of the new process, or a negative errno, and becomes
+// what the parent's clone returns: the child's pid, or the error.
+void *kernel_vfork_finish(KernelTask *task, GuestFdTable *files, int64_t *result);
 
 // In the new process that a vfork child became: the parents waiting in the old one are not this
 // one's. `release` frees each one's host state.

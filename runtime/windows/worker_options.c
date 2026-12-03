@@ -6,18 +6,21 @@
 
 // The section holds a Header and then NUL-terminated UTF-8 strings, in this order: the interpreter
 // path, the replacement path, the trace setting, the mount's guest path, the mount's host path,
-// argv, and the environment. A string that is absent (no trace, no mount) is written empty, and
-// the flags say which are present.
+// the egress setting, the CPU baseline, argv, and the environment. A string that is absent (no
+// trace, no mount, no egress setting, no CPU baseline) is written empty, and the flags say which
+// are present.
 enum {
     OPTION_TRACE = 1,
     OPTION_STATS = 2,
     OPTION_MOUNT = 4,
     OPTION_MOUNT_READ_ONLY = 8,
+    OPTION_EGRESS = 16,
+    OPTION_CPU = 32,
 };
 enum { HANDLE_PROGRAM, HANDLE_INTERPRETER, HANDLE_REPLACEMENT, HANDLE_ROOTFS, HANDLE_MOUNT, HANDLE_COUNT };
-enum { FIXED_STRINGS = 5 };
+enum { FIXED_STRINGS = 7 };
 
-static const char MAGIC[8] = "VMIAWOP1";
+static const char MAGIC[8] = "VMIAWOP3";
 
 typedef struct {
     char magic[8];
@@ -68,6 +71,8 @@ static int each_string(const WindowsWorkerOptions *options, const char *mount_ho
         options->trace ? options->trace : "",
         options->mount.guest_path ? options->mount.guest_path : "",
         mount_host_path ? mount_host_path : "",
+        options->egress ? options->egress : "",
+        options->cpu ? options->cpu : "",
     };
     for (size_t index = 0; index < FIXED_STRINGS; ++index)
         if (!visit(context, fixed[index])) return 0;
@@ -120,8 +125,10 @@ HANDLE windows_worker_options_write(const WindowsWorkerOptions *options, DWORD *
                 options->mount.guest_path ? handle_value(options->mount.root) : 0,
             },
             .flags = (options->trace ? OPTION_TRACE : 0) | (options->stats ? OPTION_STATS : 0) |
+                     (options->egress ? OPTION_EGRESS : 0) |
                      (options->mount.guest_path ? OPTION_MOUNT : 0) |
-                     (options->mount.guest_path && options->mount.read_only ? OPTION_MOUNT_READ_ONLY : 0),
+                     (options->mount.guest_path && options->mount.read_only ? OPTION_MOUNT_READ_ONLY : 0) |
+                     (options->cpu ? OPTION_CPU : 0),
             .argc = (uint32_t)options->argc,
             .envc = (uint32_t)options->envc,
         };
@@ -209,7 +216,9 @@ static DWORD read_view(const unsigned char *view, SIZE_T mapped, WindowsWorkerOp
             .read_only = mount && (header.flags & OPTION_MOUNT_READ_ONLY),
         },
         .trace = header.flags & OPTION_TRACE ? fixed[2] : NULL,
+        .egress = header.flags & OPTION_EGRESS ? fixed[5] : NULL,
         .stats = (header.flags & OPTION_STATS) != 0,
+        .cpu = header.flags & OPTION_CPU ? fixed[6] : NULL,
     };
     return ERROR_SUCCESS;
 }

@@ -22,7 +22,9 @@
 // single-stepping it (the trap flag) through the rest of its block otherwise, and through its
 // dispatcher's check when it is in engine code. There, with every guest register in its
 // X86ThreadState, the engine calls the host's safe_point. Faults of translated code reach the
-// host the same way (x86_shadow_catch_fault): the engine finds the guest instruction that faulted.
+// host the same way (x86_shadow_catch_fault, or x86_shadow_catch_exception for a host that knows
+// the processor's exception rather than Linux's signal): the engine finds the guest instruction
+// that faulted.
 //
 // Each guest thread has an X86ThreadState. Translated code finds it through the GS segment: the
 // GS base is a thread block with a pointer to itself at X86_THREAD_BLOCK_SELF and the state at
@@ -56,6 +58,32 @@ typedef struct {
     // inside the engine's own code for an instruction, which has no guest state to show.
     int precise;
 } X86ShadowSignal;
+
+// A processor exception a host caught on a guest thread, as the processor raised it: what a host
+// whose exceptions are not Linux signals already (Windows) knows of one. The engine turns it into
+// the guest's signal as Linux does (x86_shadow_catch_exception), so every host reports the same
+// signal, si_code and si_addr for the same fault.
+typedef enum {
+    X86_EXCEPTION_DIVIDE,             // #DE: division by zero or a quotient too large
+    X86_EXCEPTION_BREAKPOINT,         // #BP: INT3
+    X86_EXCEPTION_INVALID_OPCODE,     // #UD
+    X86_EXCEPTION_GENERAL_PROTECTION, // #GP, #SS: a privileged instruction, a non-canonical address
+    X86_EXCEPTION_PAGE_FAULT,         // #PF
+    X86_EXCEPTION_ALIGNMENT,          // #AC
+    X86_EXCEPTION_FLOATING_POINT,     // #MF, #XM
+} X86ExceptionKind;
+
+typedef struct {
+    X86ExceptionKind kind;
+    // #PF, #AC: the address the instruction accessed.
+    uint64_t address;
+    // #PF: the page is the guest's but could not be read in, as a file mapping past the file's end.
+    int unbacked;
+    // #MF, #XM: the unmasked exceptions raised, in the bits of the x87 status word and of MXCSR
+    // (invalid 0x01, denormal 0x02, divide by zero 0x04, overflow 0x08, underflow 0x10,
+    // precision 0x20).
+    uint32_t fp_exceptions;
+} X86Exception;
 
 // The granularity in which the engine commits code memory (X86ShadowHost.commit_code).
 enum { X86_CODE_COMMIT_STEP = 64 * 1024 };
@@ -148,8 +176,15 @@ int x86_shadow_steer(X86ThreadState *state, GuestContext *regs);
 // A host trap or fault (signal, with Linux's si_code and address) interrupted the thread of
 // `state` at `regs`: when that was in translated code and the host has safe points, changes
 // `regs` so that the thread reports it to the host's safe_point as a signal of the guest
-// instruction, and returns 1. Otherwise 0: the fault is not the guest's. Async-signal-safe.
+// instruction, and returns 1. Otherwise 0: the fault is not the guest's. Async-signal-safe. An
+// si_addr that is the host PC of the fault (Linux's for SIGILL and SIGFPE) becomes the guest
+// instruction's address.
 int x86_shadow_catch_fault(X86ThreadState *state, GuestContext *regs, const X86ShadowSignal *signal);
+// The same for a processor exception (X86Exception), with `regs` as the processor reports it: at
+// the instruction for a fault, past it for #BP. The engine decides the signal, si_code and si_addr
+// as Linux does; si_addr of a fault reported at its instruction (SIGILL, SIGFPE) is the guest's
+// address of the instruction. Takes the host's lock_memory to look at the guest's memory map.
+int x86_shadow_catch_exception(X86ThreadState *state, GuestContext *regs, const X86Exception *exception);
 
 // The guest's registers at a system call (GuestSyscall.regs), which the kernel reads and changes,
 // and back. The XSAVE area is the thread state's own.

@@ -14,7 +14,8 @@ static struct {
     WindowsGuestThread *threads;
     unsigned count;
     uint32_t last_tid;
-} registry = {SRWLOCK_INIT, NULL, 0, 0};
+    void (*kick)(WindowsGuestThread *thread);
+} registry = {SRWLOCK_INIT, NULL, 0, 0, NULL};
 
 static WindowsGuestThread *of(const KernelTask *task) {
     return (WindowsGuestThread *)((char *)task - offsetof(WindowsGuestThread, task));
@@ -29,17 +30,18 @@ static void link_thread(WindowsGuestThread *thread) {
 }
 
 void windows_threads_start(WindowsGuestThread *main, KernelProcess *process) {
-    *main = (WindowsGuestThread){.task = {.process = process}, .tid = (uint32_t)process->pid};
+    *main = (WindowsGuestThread){.task = {.process = process, .tid = process->pid}, .tid = (uint32_t)process->pid};
     AcquireSRWLockExclusive(&registry.lock);
     registry.last_tid = main->tid;
     link_thread(main);
     ReleaseSRWLockExclusive(&registry.lock);
 }
 
-uint32_t windows_thread_add(WindowsGuestThread *child, const WindowsGuestThread *parent) {
+uint32_t windows_thread_add(WindowsGuestThread *child, const WindowsGuestThread *parent, uint32_t tid) {
     kernel_task_clone(&child->task, &parent->task);
     AcquireSRWLockExclusive(&registry.lock);
-    child->tid = ++registry.last_tid;
+    child->tid = tid ? tid : ++registry.last_tid;
+    child->task.tid = (int32_t)child->tid;
     link_thread(child);
     ReleaseSRWLockExclusive(&registry.lock);
     return child->tid;
@@ -85,9 +87,12 @@ void windows_thread_clear_tid(WindowsGuestThread *thread, KernelFutexTable *fute
     kernel_futex_wake(futex, address, 1, 0, UINT32_MAX);
 }
 
+void windows_threads_set_kick(void (*kick)(WindowsGuestThread *thread)) { registry.kick = kick; }
+
 void windows_thread_interrupt(KernelTask *task) {
     kernel_task_interrupt(task);
     if (of(task)->interrupt) SetEvent(of(task)->interrupt);
+    if (registry.kick) registry.kick(of(task));
 }
 
 void *windows_thread_io_event(void) {

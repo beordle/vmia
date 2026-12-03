@@ -46,7 +46,7 @@ enum {
     SNAPSHOT_REGION = 3,        // one mapping: start, size, permissions
     SNAPSHOT_PAGES = 4,         // the contents of a run of pages; pages in no run are zero
     SNAPSHOT_PROCESS = 5,       // dispositions, shared pending signals, cwd, umask, brk, comm, exe
-    SNAPSHOT_PROCESS_TABLE = 6, // the instance's processes (core/instance.h); this one only, for now
+    SNAPSHOT_PROCESS_TABLE = 6, // the instance's process table (core/process_table.h), as its bytes
     SNAPSHOT_MOUNT = 7,         // a mount, by its kind and identity
     SNAPSHOT_FILE = 8,          // an open file description
     SNAPSHOT_DESCRIPTOR = 9,    // a descriptor: its number, its description, its flags
@@ -148,8 +148,7 @@ typedef struct KernelSnapshotFileKind {
 
 typedef struct {
     KernelTask *task;
-    const GuestContext *regs; // its registers at its safe point
-    uint32_t tid;
+    const GuestContext *regs; // its registers at its safe point (its tid is task->tid)
     uint64_t tls;             // the thread pointer: the FS base on x86-64, TPIDR_EL0 on aarch64
     uint64_t clear_child_tid; // set_tid_address's, or 0
 } KernelSnapshotThread;
@@ -160,6 +159,9 @@ typedef struct {
     const MmSpace *memory;      // its region list and stack; its host reads unreadable regions
     uint64_t brk_start, brk;    // the heap (core/mm.h's mm_brk)
     const GuestCpuModel *cpu; // what the guest is shown of its CPU (abi/cpu_model.h)
+    // Whether the engine holds the guest to the model's instruction set (SIGILL for the rest:
+    // arch/x86_64/insn_isa.h), which the restoring engine must do too.
+    int isa_enforced;
     // A model of baseline GUEST_CPU_HOST restores only on a CPU with every feature this one has.
     // Without this flag such a snapshot is refused: start the guest with a named baseline.
     int same_cpu_only;
@@ -170,9 +172,6 @@ typedef struct {
     // [start, start + size) the process has never touched, which read as zero and are left out
     // without reading them. 0 or a negative Linux errno (then every page is read).
     int (*untouched)(void *host, uint64_t start, uint64_t size, unsigned char *map);
-    // Optional: the number of other processes in the instance (the process table's, 07-instance.md).
-    // A snapshot holds one process: it is refused when there are others.
-    int (*other_processes)(void *host);
     void *host;
     char message[256]; // why the snapshot failed
 } KernelSnapshotSave;
@@ -208,6 +207,9 @@ struct KernelSnapshotRestore {
     // The host CPU (guest_cpu_host); NULL when the host cannot be asked: the recorded model is
     // then taken on trust.
     const GuestCpuModel *host_cpu;
+    // The features the engine emulates where the host lacks them (as guest_cpu_model_check takes
+    // them); NULL for none.
+    const uint64_t *host_emulated;
     const KernelSnapshotFileKind *host_kinds; // the host's file kinds
     size_t host_kind_count;
     // Makes a thread of the process from its record, not running yet, and returns its task of
@@ -218,6 +220,7 @@ struct KernelSnapshotRestore {
     void *host;
     // Out: what the snapshot recorded.
     GuestCpuModel cpu;             // the guest's CPU model
+    int isa_enforced;              // and whether its instruction set was enforced
     uint64_t brk_start, brk;
     // Keyed objects that the files of one restore share (the two ends of a pipe).
     struct KernelSnapshotObject *objects;

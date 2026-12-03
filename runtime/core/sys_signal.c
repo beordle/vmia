@@ -1,5 +1,6 @@
 #include "sys_signal.h"
 #include "errno_map.h"
+#include "sys_process.h"
 #include "../abi/guest_abi.h"
 
 enum { SIG_BLOCK_, SIG_UNBLOCK_, SIG_SETMASK_ };
@@ -39,6 +40,7 @@ int64_t kernel_sigaction(KernelTask *task, uint64_t signal, uint64_t act, uint64
         update.mask &= ~KERNEL_SIGNAL_UNBLOCKABLE;
         *action = update;
         route(task->process, (int)signal);
+        if (signal == SIGCHLD_) kernel_process_sigchld_changed(task->process);
     }
     return 0;
 }
@@ -73,6 +75,7 @@ void kernel_signal_on_exec(KernelTask *task) {
         *action = (LinuxSigAction){0};
         if (handled) route(process, signal);
     }
+    kernel_process_sigchld_changed(process);
     task->altstack = (LinuxStackT){0};
     task->has_saved_mask = 0;
 }
@@ -253,6 +256,9 @@ void kernel_syscall_exit(KernelTask *task, uint64_t number, int64_t result) {
     const GuestAbi *abi = task->process->abi;
     abi->syscall_return(regs, result);
     GuestRestart restart = abi->restart_kind(number);
+    // Delivery reads and changes the dispositions (SA_RESETHAND): the call's locks grow to the
+    // SIGNAL class for it, and the host lets go of them all after this (kernel_lock_release).
+    if (kernel_signal_deliverable(task)) kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
     deliver(task, regs, number, result == -LINUX_EINTR && restart != GUEST_RESTART_NEVER, restart);
 }
 
@@ -307,6 +313,11 @@ void kernel_signal_freeze(KernelProcess *process, int on) {
 void kernel_signal_park(KernelTask *task, GuestContext *regs) {
     KernelProcess *process = task->process;
     if (!atomic_load_explicit(&process->freezing, memory_order_acquire) || task->exiting || !delivers(process)) return;
+    // The freezer reads the thread under the process's locks; the wait lets go of them
+    // (HostThread.wait_signal releases what kernel_current holds).
+    kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
+    KernelTask *current = kernel_current;
+    kernel_current = task;
     task->regs = regs;
     task->parked = 1;
     signals_changed(process); // the freezer looks again
@@ -317,6 +328,7 @@ void kernel_signal_park(KernelTask *task, GuestContext *regs) {
     }
     task->parked = 0;
     task->regs = NULL;
+    kernel_current = current;
 }
 
 void kernel_signal_wait_parked(KernelProcess *process) {
@@ -446,7 +458,9 @@ int64_t kernel_sigtimedwait(KernelTask *task, uint64_t set, uint64_t info, uint6
     }
 }
 
-// Sends signal `signal` with `info` through the host (HostProc.send_signal).
+// Sends signal `signal` with `info` through the host (HostProc.send_signal): to the host identities
+// the process table gives the guest's ids (kernel_process_signal), or, without a table, to the
+// ids as they are.
 static int64_t send_from(KernelTask *task, HostSignalTarget kind, int64_t target, int64_t group, uint64_t signal,
                          LinuxSignalfdSiginfo *info) {
     const Host *host = task->process->host;
@@ -454,6 +468,8 @@ static int64_t send_from(KernelTask *task, HostSignalTarget kind, int64_t target
     if (kind == HOST_SIGNAL_PROCESS && target == INT32_MIN) return -LINUX_ESRCH; // no process group
     if (!host || !host->proc || !host->proc->send_signal) return -LINUX_ENOSYS;
     info->ssi_signo = (uint32_t)signal;
+    if (kernel_process_table(task->process))
+        return kernel_process_signal(task, kind, (int32_t)target, (int32_t)group, info);
     return host->proc->send_signal(task, kind, (int32_t)target, (int32_t)group, info);
 }
 

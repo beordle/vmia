@@ -31,7 +31,13 @@ typedef struct {
         int read_only;
     } mount;
     const char *trace;             // ELFRUN_TRACE syntax: "1", or categories such as "sys,fs"; NULL: off
+    // Where the guest's network traffic goes (kernel_egress_parse, core/net/egress.h): "deny", or
+    // "socks5://[USER[:PASSWORD]@]HOST:PORT"; NULL: directly. It may hold credentials, which the
+    // guest never sees.
+    const char *egress;
     int stats;                     // print system call statistics when the guest exits
+    const char *cpu;               // the CPU baseline the guest is shown (abi/cpu_model.h), such as
+                                   // "x86-64-v3"; NULL: the worker's default
 } WindowsWorkerOptions;
 
 // The worker's entry points, which the launcher (windows/launcher.c) calls. Each worker build

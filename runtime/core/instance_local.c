@@ -1,10 +1,9 @@
-// The instance in this process (core/instance.h): job control over a GuestJobs table
-// (core/job_control.h), a table of Unix domain socket names and a pid counter, behind one lock.
+// The instance in memory its processes map (core/instance.h): the process table over the
+// host's memory, and a table of Unix domain socket names behind a lock of this process.
 
 #include "instance.h"
 #include "errno_map.h"
 
-#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -15,49 +14,6 @@ struct KernelLocalName {
 };
 
 static KernelLocalInstance *local_of(Instance *instance) { return (KernelLocalInstance *)instance; }
-
-// core/job_control.c answers with the C library's errno values; these are the ones it uses.
-static int64_t linux_error(int error) {
-    switch (error) {
-    case 0: return 0;
-    case EPERM: return -LINUX_EPERM;
-    case ESRCH: return -LINUX_ESRCH;
-    case ENXIO: return -LINUX_ENXIO;
-    case ENOMEM: return -LINUX_ENOMEM;
-    case EACCES: return -LINUX_EACCES;
-    case EEXIST: return -LINUX_EEXIST;
-    case ENOTTY: return -LINUX_ENOTTY;
-    default: return -LINUX_EINVAL;
-    }
-}
-
-static int64_t local_pid_alloc(Instance *instance) {
-    KernelLocalInstance *local = local_of(instance);
-    kernel_mutex_lock(&local->lock);
-    int64_t pid = local->next_pid++;
-    kernel_mutex_unlock(&local->lock);
-    return pid;
-}
-
-static int64_t local_job_control(Instance *instance, int32_t caller, KernelJobOperation operation, int64_t pid,
-                                 int64_t pgid) {
-    // Linux takes both as pid_t: the low 32 bits.
-    int32_t target = (int32_t)pid, group = (int32_t)pgid;
-    enum GuestJobOperation job;
-    switch (operation) {
-    case KERNEL_JOB_SETPGID: job = JOB_SET_GROUP; break;
-    case KERNEL_JOB_GETPGID: job = JOB_GET_GROUP; break;
-    case KERNEL_JOB_GETSID: job = JOB_GET_SESSION; break;
-    case KERNEL_JOB_SETSID: job = JOB_SET_SESSION; target = 0; break;
-    default: return -LINUX_EINVAL;
-    }
-    KernelLocalInstance *local = local_of(instance);
-    kernel_mutex_lock(&local->lock);
-    int32_t value = 0;
-    int error = guest_jobs_apply(&local->jobs, caller, job, target, 0, group, &value);
-    kernel_mutex_unlock(&local->lock);
-    return error ? linux_error(error) : value;
-}
 
 static KernelLocalName **find_name(KernelLocalInstance *local, const char *name) {
     KernelLocalName **entry = &local->names;
@@ -103,22 +59,17 @@ static int64_t local_bind(Instance *instance, KernelLocalOperation operation, co
     return result;
 }
 
-int kernel_local_instance_init(KernelLocalInstance *local, int32_t pid, int32_t parent) {
-    *local = (KernelLocalInstance){
-        .instance = {.pid_alloc = local_pid_alloc, .job_control = local_job_control, .local_bind = local_bind},
-        .next_pid = (int64_t)pid + 1,
-    };
+int kernel_local_instance_init(KernelLocalInstance *local, KernelPidTable *records, int format,
+                               const KernelProcessTableHost *host, void *context) {
+    if (format) kernel_ptable_format(records);
+    else if (kernel_ptable_check(records)) return -LINUX_EINVAL;
+    *local = (KernelLocalInstance){.instance = {.processes = &local->processes, .local_bind = local_bind}};
+    kernel_ptable_attach(&local->processes, records, host, context);
     kernel_mutex_init(&local->lock);
-    // The parent leads the group and session the first process joins; the instance knows it
-    // only as that.
-    int error = parent > 1 ? guest_jobs_start(&local->jobs, parent, 0) : 0;
-    if (!error) error = guest_jobs_start(&local->jobs, pid, parent > 1 ? parent : 0);
-    if (error) kernel_local_instance_destroy(local);
-    return (int)linux_error(error);
+    return 0;
 }
 
 void kernel_local_instance_destroy(KernelLocalInstance *local) {
-    guest_jobs_destroy(&local->jobs);
     while (local->names) {
         KernelLocalName *name = local->names;
         local->names = name->next;

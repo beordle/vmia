@@ -8,6 +8,7 @@
 #include "fs/kernfs.h"
 #include "signalfd.h"
 #include "sys_file.h"
+#include "sys_process.h"
 #include "sys_signal.h"
 
 #include <stdarg.h>
@@ -364,6 +365,7 @@ static void put_header(KernelSnapshotSave *save, SnapshotWriter *out) {
     snapshot_put_u16(out, (uint16_t)save->process->machine);
     snapshot_put_u32(out, (uint32_t)save->memory->memory->page_size);
     put_cpu(out, save->cpu);
+    snapshot_put_u8(out, (uint8_t)(save->isa_enforced != 0));
     snapshot_end(out);
 
     snapshot_begin(out, SNAPSHOT_CLOCK, SNAPSHOT_REQUIRED);
@@ -481,13 +483,33 @@ static void put_process(KernelSnapshotSave *save, SnapshotWriter *out) {
     if (cmdline) snapshot_put_bytes(out, save->proc->cmdline, cmdline);
     snapshot_put_u32(out, (uint32_t)files->table->soft_limit);
     snapshot_end(out);
+}
 
-    // The instance's processes (refactor/07-instance.md): until the instance has a process table,
-    // the one process and its pid. A restore that has a table reads more here.
-    snapshot_begin(out, SNAPSHOT_PROCESS_TABLE, 0);
-    snapshot_put_u32(out, 1);
-    snapshot_put_u32(out, (uint32_t)process->pid);
+// The process table (core/process_table.h), whose bytes are its snapshot format: fixed-size and
+// pointer-free, in the host's byte order, which is little-endian on every host there is. The host
+// identities in it are the old host's; a restore gives the process and its threads new ones.
+// Holding one process, the table may have no other: no parent, child or zombie in the instance.
+static int put_process_table(KernelSnapshotSave *save, SnapshotWriter *out) {
+    KernelProcessTable *table = kernel_process_table(save->process);
+    if (!table) return 0; // a host without one: the process's pid is in SNAPSHOT_PROCESS
+    KernelPidTable *copy = malloc(sizeof(*copy));
+    if (!copy) return -LINUX_ENOMEM;
+    memcpy(copy, table->records, sizeof(*copy));
+    atomic_store(&copy->lock, 0);
+    for (size_t i = 0; i < KERNEL_PID_SLOTS; ++i) {
+        const KernelPidRecord *record = &copy->records[i];
+        if (record->id && record->kind == KERNEL_PID_PROCESS && record->id != save->process->pid) {
+            int other = record->id;
+            free(copy);
+            return FAIL(save, -LINUX_ENOTSUP,
+                        "the instance has another process (pid %d): a snapshot holds one process, alone", other);
+        }
+    }
+    snapshot_begin(out, SNAPSHOT_PROCESS_TABLE, SNAPSHOT_REQUIRED);
+    snapshot_put_bytes(out, copy, sizeof(*copy));
     snapshot_end(out);
+    free(copy);
+    return out->error;
 }
 
 static int put_mounts(KernelSnapshotSave *save, SnapshotWriter *out) {
@@ -595,7 +617,7 @@ static int put_threads(KernelSnapshotSave *save, SnapshotWriter *out) {
         size_t size = abi->context_encode(thread->regs, regs, sizeof(regs));
         if (size > sizeof(regs)) return FAIL(save, -LINUX_E2BIG, "a thread's registers do not fit in a record");
         snapshot_begin(out, SNAPSHOT_THREAD, SNAPSHOT_REQUIRED);
-        snapshot_put_u32(out, thread->tid);
+        snapshot_put_u32(out, (uint32_t)task->tid);
         snapshot_put_u64(out, thread->tls);
         snapshot_put_u64(out, thread->clear_child_tid);
         snapshot_put_u64(out, task->signal_mask);
@@ -617,8 +639,6 @@ int kernel_snapshot_save(KernelSnapshotSave *save, SnapshotWriter *out) {
     KernelProcess *process = save->process;
     if (!process->abi || !process->abi->context_encode)
         return FAIL(save, -LINUX_ENOTSUP, "this worker cannot save a guest's registers");
-    if (save->other_processes && save->other_processes(save->host) > 0)
-        return FAIL(save, -LINUX_ENOTSUP, "the instance has other processes: a snapshot holds one process (fork is not saved yet)");
     if (process->vfork) return FAIL(save, -LINUX_EBUSY, "a vfork child is running in the process");
     if (!save->cpu || (save->cpu->baseline == GUEST_CPU_HOST && !save->same_cpu_only))
         return FAIL(save, -LINUX_ENOTSUP,
@@ -628,8 +648,9 @@ int kernel_snapshot_save(KernelSnapshotSave *save, SnapshotWriter *out) {
     int error = put_memory(save, out);
     if (!error) {
         put_process(save, out);
-        error = put_mounts(save, out);
+        error = put_process_table(save, out);
     }
+    if (!error) error = put_mounts(save, out);
     if (!error) error = put_files(save, out);
     if (!error) error = put_threads(save, out);
     if (!error) error = snapshot_writer_finish(out);
@@ -699,6 +720,7 @@ static int restore_header(KernelSnapshotRestore *restore, SnapshotReader *in) {
     uint16_t machine = snapshot_get_u16(in);
     uint32_t page_size = snapshot_get_u32(in);
     get_cpu(in, &restore->cpu);
+    restore->isa_enforced = snapshot_get_u8(in) != 0;
     if (in->error) return FAIL(restore, in->error, "the snapshot's header is damaged");
     if (machine != (uint16_t)restore->process->machine)
         return FAIL(restore, -LINUX_ENOEXEC, "the snapshot is of another guest architecture");
@@ -706,11 +728,11 @@ static int restore_header(KernelSnapshotRestore *restore, SnapshotReader *in) {
         return FAIL(restore, -LINUX_EINVAL, "the snapshot's guest page size is %u bytes, this worker's %zu", page_size,
                     restore->memory->memory->page_size);
     if (restore->host_cpu) {
-        const char *missing = NULL;
-        const char *message = guest_cpu_model_check(&restore->cpu, restore->host_cpu, &missing);
+        GuestCpuShortfall shortfall = {0};
+        const char *message = guest_cpu_model_check(&restore->cpu, restore->host_cpu, restore->host_emulated, &shortfall);
         if (message)
             return FAIL(restore, -LINUX_ENOTSUP, "the guest cannot run on this CPU: %s%s%s", message,
-                        missing ? ": " : "", missing ? missing : "");
+                        shortfall.fatal ? ": " : "", shortfall.fatal ? shortfall.fatal : "");
     }
     return 0;
 }
@@ -778,7 +800,8 @@ static int finish_memory(KernelSnapshotRestore *restore, const RestoreState *sta
 static int restore_process(KernelSnapshotRestore *restore, SnapshotReader *in) {
     KernelProcess *process = restore->process;
     KernelFiles *files = restore->files;
-    (void)snapshot_get_u32(in); // the pid it had: the process table's to give back (07-instance.md)
+    // The pid it had, which the process table's section gives back (restore_process_table).
+    process->pid = (int32_t)snapshot_get_u32(in);
     process->vdso_sigreturn = snapshot_get_u64(in);
     for (int signal = 0; signal < 64; ++signal) {
         LinuxSigAction *action = &process->actions[signal];
@@ -817,6 +840,29 @@ static int restore_process(KernelSnapshotRestore *restore, SnapshotReader *in) {
             guest_file_release(program);
         }
     }
+    return 0;
+}
+
+// The instance's process table, as it was: the process keeps its pid and its threads their tids.
+// The host gives each its new host identity as it starts it (kernel_ptable_set_host).
+static int restore_process_table(KernelSnapshotRestore *restore, SnapshotReader *in) {
+    KernelProcess *process = restore->process;
+    KernelProcessTable *table = kernel_process_table(process);
+    size_t size = in->size - in->position;
+    if (!table) return 0; // a host without one goes on with the pid it gave the process
+    KernelPidTable *saved = malloc(sizeof(*saved));
+    if (!saved) return FAIL(restore, -LINUX_ENOMEM, "out of memory");
+    if (size == sizeof(*saved)) snapshot_get_bytes(in, saved, sizeof(*saved));
+    KernelPidRecord record;
+    int error = size != sizeof(*saved) || kernel_ptable_check(saved) ? -LINUX_EINVAL : 0;
+    if (!error) {
+        memcpy(table->records, saved, sizeof(*saved));
+        atomic_store(&table->records->lock, 0);
+        table->self = process->pid;
+        error = kernel_ptable_get(table, process->pid, &record);
+    }
+    free(saved);
+    if (error) return FAIL(restore, error, "the snapshot's process table is of another version, or damaged");
     return 0;
 }
 
@@ -950,6 +996,7 @@ static int restore_thread(KernelSnapshotRestore *restore, SnapshotReader *in) {
         if (!restore->message[0]) FAIL(restore, error, "cannot make a thread again");
         return error;
     }
+    task->tid = (int32_t)record.tid; // the process table's (restore_process_table)
     task->signal_mask = mask & ~KERNEL_SIGNAL_UNBLOCKABLE;
     task->saved_mask = saved_mask;
     task->has_saved_mask = has_saved_mask;
@@ -985,7 +1032,7 @@ int kernel_snapshot_restore(KernelSnapshotRestore *restore, const void *data, si
         case SNAPSHOT_FILE: error = restore_file(restore, &state, &in); break;
         case SNAPSHOT_DESCRIPTOR: error = restore_descriptor(restore, &state, &in); break;
         case SNAPSHOT_THREAD: error = restore_thread(restore, &in); break;
-        case SNAPSHOT_PROCESS_TABLE: break; // one process: this one (07-instance.md)
+        case SNAPSHOT_PROCESS_TABLE: error = restore_process_table(restore, &in); break;
         default:
             if (flags & SNAPSHOT_REQUIRED)
                 error = FAIL(restore, -LINUX_ENOTSUP, "the snapshot has a section (%u) this worker does not know", type);

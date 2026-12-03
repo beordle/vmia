@@ -1,6 +1,7 @@
 #include "epoll.h"
 #include "errno_map.h"
 #include "snapshot.h"
+#include "socket.h"
 #include "sys_signal.h"
 
 #include <limits.h>
@@ -710,7 +711,8 @@ static void unsubscribe_all(SubscribedWaiter *subs, size_t count) {
 }
 
 // Holds the open file at `fd` for a wait on its host resource and adds that to `natives`, when
-// the host can sleep on it (KernelHostPollOps.wait_native).
+// the host can sleep on it (KernelHostPollOps.wait_native). A socket waits for what its host
+// handle needs (guest_socket_wait_events).
 static void hold_native(KernelEpollRegistry *reg, int fd, GuestFdResource res, uint32_t events,
                         SubscribedWaiter *subs, size_t *nsubs, KernelHostWait *natives, size_t *nnatives) {
     if (!reg->host_poll.wait_native || res.kind == GUEST_FILE_KERNEL) return;
@@ -719,6 +721,7 @@ static void hold_native(KernelEpollRegistry *reg, int fd, GuestFdResource res, u
     subs[*nsubs] = (SubscribedWaiter){.ref = guest_fd_acquire(reg->files, fd)};
     if (!subs[*nsubs].ref) return;
     ++*nsubs;
+    if (guest_socket_resource(res)) events = guest_socket_wait_events(res, events);
     natives[(*nnatives)++] = (KernelHostWait){.resource = res, .events = events};
 }
 
@@ -906,7 +909,8 @@ int64_t kernel_epoll_wait(KernelEpollRegistry *reg, int epfd, GuestFdEvent *even
                     if (reg->host_poll.is_host_socket(*guest_file_resource(w->file), &sock)) {
                         pfds[k++] = (WSAPOLLFD){
                             .fd = (SOCKET)sock,
-                            .events = linux_to_wsapoll_events(w->event.flags),
+                            .events = linux_to_wsapoll_events(
+                                guest_socket_wait_events(*guest_file_resource(w->file), w->event.flags)),
                             .revents = 0,
                         };
                     }
@@ -1075,7 +1079,7 @@ int64_t kernel_poll_fds(KernelEpollRegistry *reg, GuestPollFd *fds, size_t count
                     if (res && reg->host_poll.is_host_socket(*res, &sock)) {
                         pfds[k++] = (WSAPOLLFD){
                             .fd = (SOCKET)sock,
-                            .events = linux_to_wsapoll_events(fds[i].events),
+                            .events = linux_to_wsapoll_events(guest_socket_wait_events(*res, fds[i].events)),
                             .revents = 0,
                         };
                     }

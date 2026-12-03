@@ -11,6 +11,7 @@
 
 #include "guest.h"
 #include "host.h"
+#include "kernel_lock.h"
 #include "signal.h"
 
 struct GuestAbi;
@@ -19,16 +20,16 @@ struct KernelThreadBlocker;
 
 typedef struct KernelProcess {
     GuestMachine machine;
-    // The guest's pid: what getpid returns, and the sender of the signals it sends. The worker
-    // keeps it current (a fork child has its own).
+    // The guest's pid: what getpid returns, and the sender of the signals it sends. It comes from
+    // the instance's process table (core/sys_process.h); without one (macOS), the worker keeps it.
     int32_t pid;
     // The guest architecture's ABI (abi/guest_abi.h) and the host's primitives (core/host.h).
     // Without them, core/ leaves what needs them to the worker's operations: signal delivery,
     // rt_sigreturn, sigaltstack, sigsuspend, pause and rt_sigpending.
     const struct GuestAbi *abi;
     const Host *host;
-    // The instance the process belongs to (core/instance.h): its process group and session go
-    // through it. NULL leaves job control to the worker's operations (the macOS worker).
+    // The instance the process belongs to (core/instance.h): its process table gives every id the
+    // guest sees. NULL leaves them to the worker's operations (the macOS worker).
     struct Instance *instance;
     // The address space as the kernel sees it. The host owns the mappings behind it and changes
     // both together (HostMem; linux/memory.h, windows/memory.c, macOS's execution memory).
@@ -54,10 +55,15 @@ typedef struct KernelProcess {
     _Atomic uint32_t forward_signals;
     // Set while the host stops every thread for a snapshot (kernel_signal_freeze).
     _Atomic uint32_t freezing;
+    // The locks its system calls take (core/kernel_lock.h). Zeroed, they are in
+    // KERNEL_LOCKS_HOST mode: the worker locks for itself.
+    KernelLocks locks;
 } KernelProcess;
 
 typedef struct KernelTask {
     KernelProcess *process;
+    // The guest's tid (gettid), from the process table: the pid for a process's first thread.
+    int32_t tid;
     // During a system call, its GuestSyscall.regs: the guest's registers, or NULL.
     struct GuestContext *regs;
     // Signals (core/sys_signal.h): the ones this thread blocks, the ones sent to it, and its
@@ -74,12 +80,18 @@ typedef struct KernelTask {
     _Atomic uint32_t sleeping_lock;
     // The next thread of the process (KernelProcess.tasks).
     struct KernelTask *next_task;
-    // Another thread's execve ends this one (kernel_signal_end_others): the host ends it, without
-    // returning to the guest, as soon as it reaches the kernel. Under the process lock.
+    // Another thread's execve ends this one (kernel_signal_end_others): the dispatcher ends it,
+    // without returning to the guest, as soon as it reaches the kernel. Under the process lock.
     int exiting;
     // Stopped for a snapshot, with its registers in `regs` (kernel_signal_park). Under the
     // process lock.
     int parked;
+    // The process's locks this thread holds (KERNEL_HELD_* of core/kernel_lock.h), the ones it
+    // let go of for the sleep it is in, and how deeply kernel_block_begin calls nest. Only the
+    // thread itself reads or writes them.
+    unsigned locks_held;
+    unsigned locks_slept;
+    unsigned block_depth;
 } KernelTask;
 
 // The task whose system call this host thread runs (Linux's `current`): set as each call enters
