@@ -19,6 +19,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/fuse.h>
+#include <poll.h>
 #include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -33,7 +34,6 @@
 #include <sys/uio.h>
 #include <sys/wait.h>
 #include <sys/xattr.h>
-#include <time.h>
 #include <unistd.h>
 
 static int failures;
@@ -63,6 +63,8 @@ typedef struct {
 
 static Node nodes[NODES]; // nodeid = index; 1 is the root
 static int device = -1;
+// The daemon tells the client what it got here: "r" once mounted, "s" for the slow read.
+static int events = -1;
 static unsigned getxattr_requests, lookups, forgets, slow_reads;
 static int passthrough_offered;
 
@@ -175,6 +177,7 @@ static void serve(const struct fuse_in_header *in, const void *body) {
             ++slow_reads;
             printf("daemon slow read\n");
             fflush(stdout);
+            if (write(events, "s", 1) != 1) CHECK(0);
             return;
         }
         size_t size = nodes[id].size;
@@ -348,8 +351,10 @@ static void check_attached(int fd) {
 }
 
 // Mounts at `point` and serves until the device says the mount is gone (ENODEV) or the daemon is
-// killed. Tells `ready` once mounted.
-static void daemon_main(const char *point, int ready) {
+// killed. Tells `to_client` once mounted, and of the slow read.
+static void daemon_main(const char *point, int to_client) {
+    failures = 0; // the daemon's own checks, not those of the client it was forked from
+    events = to_client;
     nodes[1] = (Node){.used = 1, .mode = S_IFDIR | 0755};
     uint64_t slow = make(1, "slow", S_IFREG | 0644);
     nodes[slow].size = 10;
@@ -382,7 +387,7 @@ static void daemon_main(const char *point, int ready) {
         if (in->opcode == FUSE_INIT && !checked) {
             checked = 1;
             check_attached(device);
-            if (write(ready, "r", 1) != 1) CHECK(0);
+            if (write(events, "r", 1) != 1) CHECK(0);
         }
     }
     printf("daemon getxattr requests %u\n", getxattr_requests);
@@ -403,6 +408,7 @@ static char *at(const char *name) {
     return path;
 }
 
+// Starts a daemon and returns once it has mounted; its later news arrives on `events`.
 static pid_t start_daemon(void) {
     int pipes[2];
     CHECK(pipe(pipes) == 0);
@@ -412,9 +418,10 @@ static pid_t start_daemon(void) {
         daemon_main(point, pipes[1]);
     }
     close(pipes[1]);
+    if (events >= 0) close(events);
+    events = pipes[0];
     char byte;
-    CHECK(read(pipes[0], &byte, 1) == 1);
-    close(pipes[0]);
+    CHECK(read(events, &byte, 1) == 1 && byte == 'r');
     return pid;
 }
 
@@ -527,16 +534,31 @@ static void check_files(void) {
 
 // The daemon dies while a client waits on it: that client, and every later request, see ENOTCONN.
 static void check_daemon_death(pid_t daemon) {
+    // Only the waiter holds the write end of `gone`: it reads end of file once the waiter ended.
+    int gone[2];
+    CHECK(pipe(gone) == 0);
     pid_t waiter = fork();
     if (!waiter) {
+        close(gone[0]);
         int fd = open(at("slow"), O_RDONLY);
+        if (fd < 0) {
+            printf("FAIL waiter: open: errno %d\n", errno);
+            _exit(1);
+        }
         char byte;
-        ssize_t n = fd >= 0 ? read(fd, &byte, 1) : -2;
-        _exit(n == -1 && errno == ENOTCONN ? 0 : 1);
+        ssize_t n = read(fd, &byte, 1);
+        if (n == -1 && errno == ENOTCONN) _exit(0);
+        printf("FAIL waiter: read %zd, errno %d\n", n, errno);
+        _exit(1);
     }
-    // Let the waiter's read reach the daemon.
-    struct timespec pause = {0, 300 * 1000 * 1000};
-    nanosleep(&pause, NULL);
+    close(gone[1]);
+    // The daemon is killed once it holds the waiter's read, however long the waiter takes to get
+    // there; a waiter that fails before that ends, and the check below says so.
+    struct pollfd watch[] = {{.fd = events, .events = POLLIN}, {.fd = gone[0], .events = POLLIN}};
+    while (poll(watch, 2, -1) < 0) CHECK(errno == EINTR);
+    char byte;
+    CHECK((watch[0].revents & POLLIN) && read(events, &byte, 1) == 1 && byte == 's');
+    close(gone[0]);
     CHECK(kill(daemon, SIGKILL) == 0);
     int status;
     CHECK(waitpid(daemon, &status, 0) == daemon && WIFSIGNALED(status));
