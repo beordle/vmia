@@ -62,8 +62,8 @@ enum {
     KERNEL_SECBIT_ALL_LOCKS = 0xaa,
 };
 
-// A thread's credentials: Linux's struct cred. Its bytes are part of the process table's record
-// (core/process_table.h), which is part of the snapshot format: the layout is pinned.
+// A thread's credentials: Linux's struct cred, kept in the process table's record
+// (core/process_table.h). A snapshot writes them field by field (core/snapshot_process_table.h).
 typedef struct KernelCredentials {
     uint32_t uid, euid, suid, fsuid;
     uint32_t gid, egid, sgid, fsgid;

@@ -1,6 +1,7 @@
 // The Linux worker's instance broker (broker.h): the broker process, and a member's side of it.
 
 #include "broker.h"
+#include "host_process.h"
 #include "../core/broker.h"
 #include "../core/errno_map.h"
 #include "../host/posix/ipc.h"
@@ -74,6 +75,50 @@ void linux_broker_watch(void) {
     }
 }
 
+// One request with at most one descriptor each way: 0, or a negative Linux errno.
+static int call(unsigned operation, int64_t handle, uint64_t reserved, int send, int64_t *value, int *file) {
+    KernelBrokerRequest request = kernel_broker_request(operation, getpid(), handle);
+    request.reserved = reserved;
+    KernelBrokerReply reply;
+    int argument = (int)handle;
+    *file = -1;
+    if (channel < 0 ||
+        ipc_call_fds(channel, &request, sizeof(request), &argument, send ? 1 : 0, &reply, sizeof(reply), file))
+        return -LINUX_EIO;
+    if (reply.error && *file >= 0) {
+        close(*file);
+        *file = -1;
+    }
+    if (value) *value = reply.handle;
+    return reply.error;
+}
+
+// The descriptor itself travels with the request: the broker keeps the same open file description.
+int linux_broker_hold(Instance *instance, int64_t handle, int64_t *id) {
+    (void)instance;
+    int file;
+    int error = call(KERNEL_BROKER_HOLD, handle, 0, 1, id, &file);
+    if (file >= 0) close(file);
+    return error;
+}
+
+int linux_broker_fetch(Instance *instance, int64_t id, int release, int64_t *out) {
+    (void)instance;
+    int file;
+    int error = call(KERNEL_BROKER_FETCH, id, release ? KERNEL_BROKER_FETCH_RELEASE : 0, 0, NULL, &file);
+    if (!error && file < 0) error = -LINUX_EIO;
+    *out = error ? -1 : file;
+    return error;
+}
+
+int linux_broker_release(Instance *instance, int64_t id) {
+    (void)instance;
+    int file;
+    int error = call(KERNEL_BROKER_RELEASE, id, 0, 0, NULL, &file);
+    if (file >= 0) close(file);
+    return error;
+}
+
 int linux_broker_import(Instance *instance, int32_t from, int64_t handle, int64_t *out) {
     *out = -1;
     int64_t source;
@@ -98,26 +143,8 @@ int linux_broker_import(Instance *instance, int32_t from, int64_t handle, int64_
 static struct {
     KernelLocalInstance instance; // the shared memory, which the broker reports deaths into
     pid_t first;                  // guest pid 1's host process
+    KernelBrokerHolds holds;      // HOLD's descriptors
 } broker;
-
-// The parent of host process `pid`, from /proc; -1 when it is gone.
-static pid_t parent_of(pid_t pid) {
-    char path[64], text[512];
-    snprintf(path, sizeof(path), "/proc/%d/stat", (int)pid);
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return -1;
-    ssize_t size = read(fd, text, sizeof(text) - 1);
-    close(fd);
-    if (size <= 0) return -1;
-    text[size] = 0;
-    // "PID (COMM) STATE PPID ...": the name may hold anything, so the fields after it are found
-    // from its last parenthesis.
-    char *end = strrchr(text, ')');
-    char state;
-    int parent;
-    if (!end || sscanf(end + 1, " %c %d", &state, &parent) != 2) return -1;
-    return (pid_t)parent;
-}
 
 // A member is a descendant: the broker is every member's nearest subreaper, so a member's parent
 // only ever moves closer to it, and nothing outside its tree enters it.
@@ -127,7 +154,7 @@ static int member(void *context, int64_t process) {
     pid_t pid = (pid_t)process;
     if (process <= 0 || process != pid || pid == self) return -LINUX_ESRCH;
     for (unsigned depth = 0; depth < ANCESTRY_LIMIT; ++depth) {
-        pid = parent_of(pid);
+        pid = linux_host_parent(pid);
         if (pid == self) return 0;
         if (pid <= 1) return -LINUX_ESRCH;
     }
@@ -184,20 +211,53 @@ static int import(void *context, int64_t requester, int64_t source, int64_t hand
     return 0;
 }
 
-static const KernelBrokerHost broker_host = {.member = member, .import = import};
+// HOLD: the descriptor that came with the request, which is the requester's open file description.
+static int take(void *context, int64_t requester, int64_t handle, int64_t received, int64_t *own) {
+    (void)context, (void)requester, (void)handle;
+    if (received < 0) return -LINUX_EBADF;
+    int fd = fcntl((int)received, F_DUPFD_CLOEXEC, 0);
+    if (fd < 0) return errno == EMFILE ? -LINUX_ENOBUFS : linux_error(errno);
+    *own = fd;
+    return 0;
+}
+
+// FETCH: a duplicate travels with the reply.
+static int give(void *context, int64_t requester, int64_t own, int64_t *out) {
+    (void)context, (void)requester;
+    int fd = fcntl((int)own, F_DUPFD_CLOEXEC, 0);
+    if (fd < 0) return linux_error(errno);
+    *out = fd;
+    return 0;
+}
+
+static void drop(void *context, int64_t own) {
+    (void)context;
+    close((int)own);
+}
+
+static const KernelBrokerHost broker_host = {
+    .member = member, .import = import, .take = take, .give = give, .drop = drop};
+
+// What the broker's own view of the instance lets go of (a dead member's queued messages).
+static int release_own(Instance *instance, int64_t id) {
+    (void)instance;
+    return kernel_broker_hold_release(&broker.holds, &broker_host, NULL, id);
+}
 
 // One request from the channel: answered on the reply socket that came with it.
 static void serve_request(void) {
     unsigned char message[2 * sizeof(KernelBrokerRequest)];
-    int fds[1];
+    int fds[2];
     size_t count;
     int64_t sender;
-    ssize_t size = ipc_receive_from(channel, message, sizeof(message), fds, 1, &count, MSG_DONTWAIT, &sender);
+    ssize_t size = ipc_receive_from(channel, message, sizeof(message), fds, 2, &count, MSG_DONTWAIT, &sender);
     if (size < 0 || !count) return;
     KernelBrokerReply reply;
     int64_t handle;
-    kernel_broker_serve(&broker_host, NULL, sender, message, (size_t)size, &reply, &handle);
-    reply.handle = -1; // the descriptor itself travels with the reply
+    kernel_broker_serve(&broker_host, NULL, &broker.holds, sender, message, (size_t)size, count > 1 ? fds[1] : -1,
+                        &reply, &handle);
+    if (count > 1) close(fds[1]);
+    if (handle >= 0) reply.handle = -1; // the descriptor itself travels with the reply
     int fd = (int)handle;
     ipc_send(fds[0], &reply, sizeof(reply), &fd, fd >= 0, MSG_DONTWAIT);
     if (fd >= 0) close(fd);
@@ -227,7 +287,10 @@ static _Noreturn void end_instance(int status) {
         if (count < 256) break;
         after = ids[count - 1] + 1;
     }
-    while (waitpid(-1, NULL, __WALL) > 0 || errno == EINTR) {}
+    // The instance's processes are all in the broker's host process group (the guest's groups are
+    // the process table's); a process of the engine's that outlives its worker to finish its
+    // translations for the cache leaves it (linux/shadow.c, run_apart), and is not waited for.
+    while (waitpid(0, NULL, __WALL) > 0 || errno == EINTR) {}
     if (WIFSIGNALED(status)) {
         int signal = WTERMSIG(status);
         struct rlimit none = {0, 0};
@@ -250,7 +313,7 @@ static void reap_children(void) {
     for (;;) {
         int status;
         struct rusage usage;
-        pid_t pid = wait4(-1, &status, WNOHANG | WUNTRACED | WCONTINUED | __WALL, &usage);
+        pid_t pid = linux_reap_child(&broker.instance.instance, &status, &usage);
         if (pid <= 0) return;
         if (WIFSTOPPED(status) || WIFCONTINUED(status)) {
             kernel_ptable_stopped(table, kernel_ptable_pid_of_host(table, pid), WIFSTOPPED(status) ? WSTOPSIG(status) : 0);
@@ -301,9 +364,16 @@ void linux_broker_start(KernelInstanceShared *shared, const KernelProcessTableHo
     if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, ends)) fail("cannot make the channel");
     int on = 1;
     if (setsockopt(ends[0], SOL_SOCKET, SO_PASSCRED, &on, sizeof(on))) fail("cannot make the channel");
-    if (kernel_local_instance_init(&broker.instance, shared, 1, table_host, NULL)) {
+    if (kernel_local_instance_init(&broker.instance, shared, 1, table_host, kernel_wake_host(), NULL)) {
         errno = EINVAL;
         fail("cannot make the process table");
+    }
+    broker.instance.instance.release_handle = release_own;
+    // Every held descriptor is open here: as many as the host lets the broker have.
+    struct rlimit files;
+    if (!getrlimit(RLIMIT_NOFILE, &files) && files.rlim_cur < files.rlim_max) {
+        files.rlim_cur = files.rlim_max;
+        setrlimit(RLIMIT_NOFILE, &files);
     }
     // Host orphans of the instance come to the broker, which keeps them its descendants.
     if (prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)) fail("cannot be the subreaper");

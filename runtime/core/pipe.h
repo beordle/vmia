@@ -13,9 +13,6 @@ enum {
 // `flags` uses canonical KOPEN_NONBLOCK / KOPEN_CLOEXEC.
 int kernel_pipe_create(GuestFdTable *table, uint64_t flags, int out_fds[2]);
 
-// Create an in-memory AF_UNIX socketpair (SOCK_STREAM=1 or SOCK_DGRAM=2) and install into `table`.
-int kernel_socketpair_create(GuestFdTable *table, int sock_type, uint64_t flags, int out_fds[2]);
-
 // A named pipe (FIFO), as a file system's FIFO node holds it: every open of the node is an end of
 // one pipe, which lasts while any end is open. kernel_fifo_new returns it with the node's
 // reference, which kernel_fifo_release gives back; open ends keep it as long as they need it.

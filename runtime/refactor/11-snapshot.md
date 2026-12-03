@@ -2,7 +2,7 @@
 
 目的：把一个运行中的 guest 进程写成一个与宿主无关的文件，之后在同一台或另一台机器上的新 worker 里从停下的地方继续运行。guest 看不出自己被停过：寄存器、内存、打开的文件、信号状态、pid 和 tid、单调时钟都接得上。
 
-代码：`core/snapshot.{h,c}`（流格式、保存和恢复的全部逻辑）、`core/clock.{h,c}`（guest 时钟）、`core/sys_signal.c` 的 `kernel_signal_stop_others`（与 `execve` 共用的停线程原语）和它之上的 `kernel_signal_freeze`、`kernel_signal_park`、`kernel_signal_thaw`（冻结）、`abi/*/signal_frame.c` 的 `context_encode`/`context_decode`（寄存器记录）、各文件对象的 `KernelFileOps.snapshot` 和各文件系统的 `KernelFsOps.snapshot`，`core/snapshot.c` 的 `kernel_snapshot_take`/`kernel_snapshot_resume`（冻结、按顺序列出线程、写快照，两个 worker 共用），以及各 worker 里只管宿主原语的接线：Linux worker（`linux/worker.c` 的"Snapshots"一节）、Windows x64 影子 worker（`windows/worker.c` 的"Snapshots"一节、`windows/control.{h,c}` 的控制管道、`windows/host_file.c` 和 `windows/host_pipe.c` 的宿主文件种类）。线程寄存器在两个 worker 上都由 `x86_shadow_thread_restore`（`engine/shadow/x86_64.h`）装回，CPU 模型和指令集由 core 按 `KernelSnapshotRestore.translator`（`x86_isa_translator`）检查，再由 `x86_insn_policy_set_cpu` 装上。测试：`tests/core/test_snapshot.c`（流）、`tests/core/test_process_table.c`（进程表的字节往返）、`tests/linux/run.sh` 的快照部分（端到端，`tests/linux/snapshot.c`）、`tests/migrate/run.sh`（Linux 和 Wine 下的 Windows 之间双向迁移，check_build 的 M）、`tests/windows/test_thread_stop.c`（Windows 线程的冻结和放行）。
+代码：`core/snapshot.{h,c}`（流格式、保存和恢复的全部逻辑）、`core/clock.{h,c}`（guest 时钟）、`core/sys_signal.c` 的 `kernel_signal_stop_others`（与 `execve` 共用的停线程原语）和它之上的 `kernel_signal_freeze`、`kernel_signal_park`、`kernel_signal_thaw`（冻结）、`abi/*/signal_frame.c` 的 `context_encode`/`context_decode`（寄存器记录）、各文件对象的 `KernelFileOps.snapshot` 和各文件系统的 `KernelFsOps.snapshot`，`core/snapshot.c` 的 `kernel_snapshot_take`/`kernel_snapshot_resume`（冻结、按顺序列出线程、写快照，两个 worker 共用），以及各 worker 里只管宿主原语的接线：Linux worker（`linux/worker.c` 的"Snapshots"一节）、Windows x64 影子 worker（`windows/worker.c` 的"Snapshots"一节、`windows/control.{h,c}` 的控制管道、`windows/host_file.c` 和 `windows/host_pipe.c` 的宿主文件种类）。线程寄存器在两个 worker 上都由 `x86_shadow_thread_restore`（`engine/shadow/x86_64.h`）装回，CPU 模型和指令集由 core 按 `KernelSnapshotRestore.translator`（`x86_isa_translator`）检查，再由 `x86_insn_policy_set_cpu` 装上。测试：`tests/core/test_snapshot.c`（流、节的版本、嵌套记录）、`tests/core/test_snapshot_process_table.c`（进程表一节：第 1 版往返，第 0 版的两种布局升级）、`tests/core/test_process_table.c`（进程表）、`tests/snapshot-compat`（黄金快照，check_build 的 R）、`tests/linux/run.sh` 的快照部分（端到端，`tests/linux/snapshot.c`）、`tests/migrate/run.sh`（Linux 和 Wine 下的 Windows 之间双向迁移，check_build 的 M）、`tests/windows/test_thread_stop.c`（Windows 线程的冻结和放行）。
 
 ## 用法
 
@@ -17,7 +17,7 @@ elfrun-linux --restore /var/app.snap                  # 在新的 worker 里继�
 - 拍不了快照时（见"拒绝"），stderr 给出 `elfrun-linux: no snapshot: 原因`，进程照常运行。
 - 恢复时，标准流、根目录（`ELFRUN_ROOT`）和宿主 CPU 用新 worker 自己的；其余全部来自快照。恢复后的进程同样接受 `ELFRUN_CONTROL`，可以再拍。`ELFRUN_SNAPSHOT_REMAP=/,/data` 列出的挂载点不检查种类和身份，直接用新 worker 在那里挂的文件系统（见"跨主机迁移"）。
 
-Windows x64 影子 worker（`elfrun-shadow.exe`）：
+Windows x64 worker（`elfrun.exe`）：
 
 ```bat
 elfrun run --cpu=x86-64-v2 --control app --mount /=C:\vm\root C:\vm\root\app
@@ -40,21 +40,26 @@ elfrun run --mount /=C:\vm\root --restore C:\vm\app.snap
 ```
 
 - **向前兼容。** 读者跳过不认识的节；如果节带 `SNAPSHOT_REQUIRED` 标志，读者就拒绝整个快照。记录可以在末尾增长，读者只读自己认识的字段，忽略后面的字节。所以新版本的写者可以加节、加字段而不改格式号；格式号只在旧读者会读错时才改。节类型和文件种类的编号都写进了快照，永不重排。
+- **节的版本。** 每一节在 flags 的高 16 位带自己的版本（`SNAPSHOT_VERSION(v)`，读回用 `snapshot_version_of`）。第 0 版是各节在有版本之前的形式，所以没有改过的节写出的字节和以前一样。一节的字段除了在末尾增长之外有任何改变，就升它的版本；读者继续读每一个旧版本，把它变成本构建持有的东西。各节当前的版本只写在一处：`core/snapshot.c` 的 `sections[]` 表，写者经 `begin_section` 用它，读者按它分派；比它新的版本被拒绝："the snapshot's NAME section is of version V, newer than this worker reads (W)"。
+- **嵌套记录。** 一节里会各自增长的记录（如进程表的每个进程）写成嵌套记录：u32 大小，然后字段（`snapshot_open_record`/`snapshot_close_record`，读用 `snapshot_get_record`，`snapshot_more` 判断末尾是否有后来加的字段）。
+- **文件种类的版本。** FILE 节里的种类字是 `id | version << 16`（`KERNEL_SNAPSHOT_KIND`）。`KernelSnapshotFileKind.version` 是该种类读得懂的最新版本，`restore` 和 `link` 收到记录的版本；所有种类今天都是第 0 版。
 - **写者**（`SnapshotWriter`）先把一节的负载放进缓冲，节结束时一次送给 `emit`；`snapshot_cancel` 丢弃正在写的节。**读者**（`SnapshotReader`）读过负载末尾时返回零并置 `error`，所以截断的快照不会被当作完整的。
 
-| 节 | 编号 | 内容 |
-| --- | --- | --- |
-| HEADER | 1 | guest 架构、guest 页大小、CPU 模型（`GuestCpuModel`：格式、架构、基线、特性字）、指令集是否强制执行（`X86IsaPolicy.enforced`） |
-| CLOCK | 2 | 拍摄时 guest 的单调时间和实时时间 |
-| REGION | 3 | 一个映射：起点、大小、权限 |
-| PAGES | 4 | 一段页的内容（最多 64 页一节）；不在任何一段里的页为零 |
-| PROCESS | 5 | pid、vDSO 的 sigreturn 地址、信号处置表、进程级待决信号、umask、cwd、brk、comm、exe、cmdline、fd 软上限 |
-| PROCESS_TABLE | 6 | 实例的进程表（`core/process_table.h`）原样的字节，锁字清零；必需节 |
-| MOUNT | 7 | 一个挂载点：前缀、文件系统种类、身份 |
-| FILE | 8 | 一个打开文件描述：种类和该种类的记录 |
-| DESCRIPTOR | 9 | 一个 fd：编号、指向哪个 FILE、`FD_CLOEXEC` |
-| THREAD | 10 | 一个线程：tid、TLS、`clear_child_tid`、寄存器记录、信号掩码、备用栈、线程级待决信号 |
-| DNS_MAP | 11 | 实例的 fake-ip 名字表（`core/net/dns_map.h`）：两个地址池，然后每个名字的编号和名字，以编号 0 结尾；只在表有地址池时写；必需节 |
+| 节 | 编号 | 版本 | 内容 |
+| --- | --- | --- | --- |
+| HEADER | 1 | 1 | guest 架构、guest 页大小、CPU 模型（`GuestCpuModel`：格式、架构、基线、u32 特性字个数和特性字）、指令集是否强制执行（`X86IsaPolicy.enforced`）。第 0 版的特性字固定 6 个，不带个数；读者遇到本构建没有的非零特性字时拒绝 |
+| CLOCK | 2 | 0 | 拍摄时 guest 的单调时间和实时时间 |
+| REGION | 3 | 0 | 一个映射：起点、大小、权限（`GUEST_*` 位，记录在快照里，永不重编号） |
+| PAGES | 4 | 0 | 一段页的内容（最多 64 页一节）；不在任何一段里的页为零 |
+| PROCESS | 5 | 0 | pid、vDSO 的 sigreturn 地址、信号处置表、进程级待决信号（siginfo 逐字段写）、umask、cwd、brk、comm、exe、cmdline、fd 软上限 |
+| PROCESS_TABLE | 6 | 1 | 实例的进程表，逐记录写（见"进程表和身份"，格式在 `core/snapshot_process_table.h`）；第 0 版是表的内存 |
+| MOUNT | 7 | 0 | 一个挂载点：前缀、文件系统种类、身份 |
+| FILE | 8 | 0 | 一个打开文件描述：种类字（种类和记录的版本）和该种类的记录 |
+| DESCRIPTOR | 9 | 0 | 一个 fd：编号、指向哪个 FILE、`FD_CLOEXEC` |
+| THREAD | 10 | 0 | 一个线程：tid、TLS、`clear_child_tid`、寄存器记录（自带格式号，见"线程"）、信号掩码、备用栈、线程级待决信号 |
+| DNS_MAP | 11 | 0 | 实例的 fake-ip 名字表（`core/net/dns_map.h`）：两个地址池，然后每个名字的编号和名字，以编号 0 结尾；只在表有地址池时写 |
+
+本构建写的每一节都是必需节。
 
 保存顺序：HEADER、CLOCK、REGION/PAGES、PROCESS、PROCESS_TABLE、DNS_MAP、MOUNT、FILE、DESCRIPTOR、THREAD、END。恢复时按依赖顺序处理：内存先以可写方式映射并填入内容，最后才设成记录的权限；文件全部建好后再处理 epoll 之类引用其他文件的对象（`link`）。
 
@@ -66,7 +71,39 @@ elfrun run --mount /=C:\vm\root --restore C:\vm\app.snap
 
 **进程。** 信号处置、进程级待决信号、cwd、umask、brk、comm、exe、cmdline、fd 软上限。
 
-**进程表和身份。** guest 的 pid 和 tid 是进程表的编号（07-instance.md 7.5），从 1 开始。表本身是一块无指针、固定大小的内存，它的字节就是快照：恢复时 `kernel_ptable_check` 检查魔数、版本和大小，然后原样拷回，进程保留原来的 pid，每个线程保留原来的 tid。worker 启动每个线程时用 `kernel_ptable_set_host` 告诉表新的宿主身份。表是第 2 版（`KERNEL_PID_TABLE_VERSION`）：104 字节的记录带线程的 robust list 头（`set_robust_list`，`KernelPidRecord.robust_list`），每个进程记录同一槽位有 `KernelPidProgram`（别的进程在 `/proc/PID` 看到的 exe 和 cmdline），所以两者都随表恢复：恢复的线程结束时照样走它的 robust list（`kernel_task_exit`），`get_robust_list` 读得到原来的头。版本、记录大小或表的大小不同的快照（例如第 2 版定稿之前、记录还是 96 字节的构建写的）被拒绝："the snapshot's process table is of another version, or damaged"。
+**进程表和身份。** guest 的 pid 和 tid 是进程表的编号（07-instance.md 7.5），从 1 开始。PROCESS_TABLE 一节逐字段写表里的内容（`core/snapshot_process_table.{h,c}`），不写表的内存：表的内存布局（`KernelPidTable`）只属于一个构建，恢复时把节读成本构建的表（`kernel_ptable_insert` 逐条放回），进程保留原来的 pid，每个线程保留原来的 tid。worker 启动每个线程时用 `kernel_ptable_set_host` 告诉表新的宿主身份。
+
+第 1 版（当前）：
+
+```
+u32 标准 uid, u32 标准 gid, u32 flags（KERNEL_PID_TABLE_*）, i32 最后分出的编号
+u32 个数, 然后每个终端一条嵌套记录：u32 id, i32 sid, i32 前台进程组
+u32 个数, 然后每个进程和线程一条嵌套记录：
+  i32 id, tgid, parent, pgid, sid; u32 terminal; u8 state, kind, exit_signal, flags（KERNEL_PID_*）;
+  i32 status; u64 user_ns, system_ns, start_ns, robust list 头; string comm;
+  凭据：u32 uid, euid, suid, fsuid, gid, egid, sgid, fsgid; u64 五个能力集; u32 securebits;
+        u8 no_new_privs; u32 ngroups, 然后各组;
+  别的进程看到的程序（KernelPidProgram）：string exe, u32 长度, 然后 cmdline 的字节
+```
+
+只写非空的记录和有 id 的终端，所以一节只有几百字节，而表的内存有几百 KB。宿主身份（`host`、`host_thread`）、等待用的 `events` 计数和 `KERNEL_PID_HOST_GONE` 属于原来的宿主，不写，读时也丢掉（第 0 版里有）。状态、种类和标志的数值写进了快照，永不重编号。
+
+第 0 版是表的内存原样（魔数 "EKTP"、表版本、大小，然后终端、1024 条记录、1024 个程序），在两种构建里布局不同，`core/snapshot_process_table.c` 把两种都按当时的样子写了下来：
+
+| 表版本 | 构建 | 记录 | 头部 |
+| --- | --- | --- | --- |
+| 2 | c5f142a 到 0289191 之前 | 104 字节，没有凭据 | reserved、锁、last、reserved |
+| 3 | 0289191 起，到第 1 版之前 | 320 字节，带凭据 | flags、锁、last、标准 uid、标准 gid |
+
+更早的（记录 96 字节、c5f142a 之前的）读不了，拒绝："the snapshot's process table (version 0) is damaged: it is not a process table of version 2 or 3"。
+
+**升级规则。** 旧形式缺的东西，取一个新进程在恢复它的 worker 上会得到的值：
+
+- 表版本 2 的记录没有凭据：每个进程和线程得到这个 worker 的 `--user`（Linux 的 `ELFRUN_USER`）给第一个进程的身份，没有 `--user` 时是 root（`kernel_cred_initial`）。
+- 表版本 2 的头没有标准用户和 set-ID 设置：取这个 worker 的（`kernel_identity`：`--user` 和 `--allow-setuid`）。
+- 有凭据的形式（表版本 3、第 1 版）保留快照里的凭据，worker 的 `--user` 不改变它们。
+
+恢复的线程结束时照样走它的 robust list（`kernel_task_exit`），`get_robust_list` 读得到原来的头；`/proc/PID` 照样显示 exe 和 cmdline。
 
 **实例的共享状态。** 实例的进程都映射同一个 `KernelInstanceShared`（`core/instance.h`）：进程表，loopback 网络的表和它的锁字，以及 DNS 的 fake-ip 表和它的锁字（10-network.md）。快照保存其中的进程表和 fake-ip 表。loopback 表不保存：恢复后的 worker 照常格式化一张新表，只含它自己的 `ELFRUN_PUBLISH` 端口。这是正确的，因为 socket 本来就不跨恢复存在（见下面的 CLOSED），表里原先的每一项都属于已经关闭的 socket；guest 关闭的端口在恢复后可以重新绑定（`tests/linux/snapshot.c` 检查这一点）。
 
@@ -97,6 +134,8 @@ elfrun run --mount /=C:\vm\root --restore C:\vm\app.snap
 | GENERATED | 8 | 生成的文件（`core/fs/kernfs.c` 的 blob：procfs、sysfs、`/etc` 的身份文件）：打开时生成的文本、偏移、inode、打开标志 | 原样重建，从原来的偏移继续读；和 Linux 不同，打开之后内容不再变化本来就是 blob 的语义 |
 | HOST_STREAM | 64 | worker 的哪个标准流（Linux 按 dev/ino 认出 fd 0–2；Windows 按 `GetStdHandle` 打开时的标记）、打开标志 | 绑定到新 worker 自己的标准流 |
 | HOST_PIPE | 65 | 管道的键、哪一端、打开标志，以及**管道里尚未读走的字节** | 一对新管道，两端按键配对，字节写回 |
+
+`AF_UNIX` socket 不按 CLOSED 处理：它的队列、对端和传递中的文件在实例的共享内存里（14-unix-sockets.md），恢复成重置的 socket 会悄悄丢掉排队的数据。所以进程持有 `AF_UNIX` socket（包括 `socketpair`）时快照拒绝，消息指明描述符（"descriptor N (socket:[…]) is an AF_UNIX socket: AF_UNIX sockets are not saved"；`tests/linux/run.sh` 的 `snapshot-unix`）。保存它们的计划见 14-unix-sockets.md 第 10 节。
 
 两种宿主种类的记录（`KernelSnapshotHostStream`、`KernelSnapshotHostPipe`）由 core 的 `kernel_snapshot_put/get_host_stream`、`kernel_snapshot_put/get_host_pipe` 读写，所以 Linux 写的能在 Windows 读，反之亦然；宿主只决定怎么认出标准流、怎么读管道里的字节、怎么建新管道。管道的键在 Linux 上是 inode，在 Windows 上是 worker 的 pid 和管道序号（`windows/host_pipe.c`）。Linux 用 `tee()` 把管道内容复制到临时管道再读出，Windows 用 `PeekNamedPipe`，都不动 guest 的管道。其他文件（没有钩子的设备、procfs 的目录等）使快照失败，错误信息给出 fd 号和名字。
 
@@ -146,7 +185,7 @@ guest 的 `CLOCK_MONOTONIC`、`_RAW`、`_COARSE` 和 `CLOCK_BOOTTIME` 等于宿�
 
 ## 跨主机迁移
 
-Linux x86-64 worker 和 Windows x64 影子 worker 写同一种快照，互相恢复。恢复的逻辑只有 core 的一份（`kernel_snapshot_restore`）；每个 worker 只提供宿主原语：在同一地址映射内存（`MmSpace`/`MmHost`，Windows 是 arena 里的 `windows/memory.c`）、用记录的寄存器建线程（`KernelSnapshotRestore.thread` 回调，然后 `x86_shadow_thread_restore`）、重新打开宿主文件（挂载表）、绑定标准流和建管道（宿主文件种类）。
+Linux x86-64 worker 和 Windows x64 worker 写同一种快照，互相恢复。恢复的逻辑只有 core 的一份（`kernel_snapshot_restore`）；每个 worker 只提供宿主原语：在同一地址映射内存（`MmSpace`/`MmHost`，Windows 是 arena 里的 `windows/memory.c`）、用记录的寄存器建线程（`KernelSnapshotRestore.thread` 回调，然后 `x86_shadow_thread_restore`）、重新打开宿主文件（挂载表）、绑定标准流和建管道（宿主文件种类）。
 
 **映射规则**（都在 core：`restore_mount` 和 `KernelSnapshotRestore.remap`）：
 
@@ -171,7 +210,7 @@ Windows worker 的根是宿主目录（`--mount /=DIR`）时没有 `/tmp` 的 tm
 
 **时钟。** 见"时钟"一节：偏移按新宿主的单调时钟重算，跨宿主照样单调。
 
-**pid 和 tid。** 进程表原样拷回；Windows worker 的线程以 guest tid 为宿主身份（`kernel_ptable_set_host`），主线程即使不是 tid 等于 pid 的那个也保留它的 tid。
+**pid 和 tid。** 进程表的每条记录照原编号放回；Windows worker 的线程以 guest tid 为宿主身份（`kernel_ptable_set_host`），主线程即使不是 tid 等于 pid 的那个也保留它的 tid。
 
 **内存。** Windows 以 64 KiB 为分配粒度，恢复时一个映射可能从一个空闲粒度的中间开始（`windows/memory.c` 的 `reserve` 按粒度起点检查是否空闲）。恢复的栈不属于 `windows_mmap` 的保留列表（`windows_allocations_keep`），所以 `execve` 换程序时栈留下，新程序接着用，和正常启动的进程一样。
 
@@ -182,11 +221,11 @@ Windows worker 的根是宿主目录（`--mount /=DIR`）时没有 `/tmp` 的 tm
 zig cc -target x86_64-linux-musl -O1 -static -fPIE -pie tests/linux/snapshot.c -o $S/snapshot
 ELFRUN_ENGINE=shadow ELFRUN_CPU=x86-64-v2 ELFRUN_CONTROL=$S/ctl elfrun-linux $S/snapshot counter 60 &
 echo "snapshot-exit $S/c.snap" > $S/ctl
-wine elfrun-shadow-engine-test.exe run --mount '/=Z:\' --restore "Z:$(echo $S/c.snap | tr / '\\')"
+wine elfrun-engine-test.exe run --mount '/=Z:\' --restore "Z:$(echo $S/c.snap | tr / '\\')"
 
 # 反过来：Windows worker 上拍，Linux worker 里继续
-wine elfrun-shadow-engine-test.exe run --cpu=x86-64-v2 --control demo --mount '/=Z:\' 'Z:\...\snapshot' counter 60 &
-wine elfrun-shadow-engine-test.exe control demo snapshot-exit 'Z:\...\w.snap'
+wine elfrun-engine-test.exe run --cpu=x86-64-v2 --control demo --mount '/=Z:\' 'Z:\...\snapshot' counter 60 &
+wine elfrun-engine-test.exe control demo snapshot-exit 'Z:\...\w.snap'
 elfrun-linux --restore $S/w.snap
 
 # Alpine 的 busybox sh：Linux 上 overlay 根（目录上层），Windows 上同一个根的 pack 加同一个上层目录
@@ -194,13 +233,95 @@ ELFRUN_ENGINE=shadow ELFRUN_CPU=x86-64-v2 ELFRUN_CONTROL=$S/ctl ELFRUN_ROOT=$ALP
     elfrun-linux /bin/busybox sh -c '...' &
 echo "snapshot-exit $S/a.snap" > $S/ctl
 python3 -c '...pack_rootfs...' $ALPINE $S/alpine.bin        # windows/build.py 的 pack_rootfs
-wine elfrun-shadow-engine-test.exe run --rootfs 'Z:\...\alpine.bin' --rootfs-upper 'Z:\...\upper' --restore 'Z:\...\a.snap'
+wine elfrun-engine-test.exe run --rootfs 'Z:\...\alpine.bin' --rootfs-upper 'Z:\...\upper' --restore 'Z:\...\a.snap'
 # 根是 Linux 目录、恢复到 pack 而不要上层：--rootfs 'Z:\...\alpine.bin' --remap /
 ```
 
-`elfrun-shadow-engine-test.exe` 是不进 AppContainer 的构建（`windows/build_x86_64_shadow.sh --engine-test`），因为 Wine 没有 AppContainer；真实 Windows 上用 `elfrun-shadow.exe`，同样的参数。
+`elfrun-engine-test.exe` 是不进 AppContainer 的构建（`windows/build_x86_64.sh --engine-test`），因为 Wine 没有 AppContainer；真实 Windows 上用 `elfrun.exe`，同样的参数。
 
 **fork。** `windows/fork.c` 的 fork 本质上也是快照（父进程写匿名 section，子进程在同样的地址上重建），以后可以改用这里的流：写者和读者、寄存器编码、core 的文件种类（eventfd、timerfd、epoll、signalfd 今天在 fork 子进程里是关闭的，见 90-known-defects.md）、进程表一节。内存部分不能直接复用：fork 要共享或复制页，而不是写出内容。今天恢复的进程能 fork：子进程收到时钟偏移和 brk 起点（`ForkProcess`）。
+
+## 兼容
+
+快照要在 vmia 的版本之间保持可用。规则：
+
+1. **新读旧。** 较新的 vmia 恢复较旧的 vmia 写的快照。反过来不承诺：旧构建遇到它不认识的必需节、比它新的节版本或文件记录版本时拒绝，并说明是哪一节。
+2. **不存与构建相关的内存映像。** 每一节逐字段写，带版本（见"流格式"）。版本变化时，读者把旧形式升级成当前的，缺的东西取新进程在恢复它的 worker 上会得到的值（如进程表的升级规则）。不许把结构体的内存直接写进快照，也不许写依赖宿主的值（宿主指针、句柄、宿主 pid、宿主字节序）。
+3. **guest 看得到的接口冻结并带版本。** 快照把 guest 的内存原样带走，所以 guest 已经读到、存进自己内存的东西，恢复它的构建必须照样提供：
+   - vDSO：页里的代码和符号（存根的位置、导出的函数）、数据页（`VdsoClockData`）的布局。快照保存的是写它的构建建的那一页，恢复的构建在同样的偏移找存根（`guest_vdso_trap`、`guest_vdso_arm64_sigreturn`）并写数据页（`guest_vdso_set_clock`）。`core/vdso.c` 用静态断言钉住这些偏移。
+   - auxv 的值：由记录的 CPU 模型和凭据决定（HEADER、进程表），恢复的构建照记录展示。
+   - `/proc` 的格式：guest 可能已经解析过并缓存。
+   - 信号帧：布局由记录的 CPU 模型决定（见"线程"）；寄存器记录自带格式号（x86-64 和 aarch64 都是格式 1）。
+   改变这些接口中的任何一个，都要带版本，并让恢复的构建按快照记录的版本提供旧的。尚未冻结的部分列在 90-known-defects.md 的"快照：guest 看得到的接口"。
+4. **测试。** 黄金快照（下一节）由 check_build 的 R 检查。
+
+改一节的格式时：在 `core/snapshot.c` 的 `sections[]` 里升它的版本，读者保留旧版本的分支，`tests/core` 里加旧形式的读取测试，并用 `tests/snapshot-compat/add.sh` 加一个新构建写的黄金快照。改一种文件记录时同样升 `KernelSnapshotFileKind.version`。
+
+## 黄金快照
+
+`tests/snapshot-compat/` 里每个目录是一个条目，由某个构建的某个 worker 拍下的 `tests/linux/snapshot.c` guest：
+
+- `manifest`：哪个提交（`commit`）、哪个 worker 写的（`writer`）、CPU 基线（`cpu`，总是 `x86-64-v2`）、guest 的模式和参数（`guest`），恢复要给的设置（`go`、`egress`、`dns`），以及由哪些 worker 恢复（`restore`）。
+- `snapshot.gz`：快照，gzip 压缩后约 45 KB。
+- `expected.out`：恢复后 guest 的标准输出，逐行。
+
+`tests/snapshot-compat/run.sh --linux W [--windows W] OUT` 用当前构建恢复每个条目（Linux worker，以及条目允许时 Wine 下的 Windows x64 影子 worker），要求输出与 `expected.out` 完全相同。每次恢复都给 `--user 4242:4242`：带凭据的快照显示它自己的身份（`user 0 0`），凭据之前的构建（表版本 2）写的显示 worker 的（`user 4242 4242`），这就检查了升级规则。check_build 的 R 在 M 之后运行，用 M 建好的两个 worker，几秒内完成。
+
+条目：
+
+| 条目 | 写它的构建 | 写它的 worker | 进程表 |
+| --- | --- | --- | --- |
+| `27c2880-linux-counter`、`27c2880-linux-state` | 27c2880（0289191 之前） | Linux | 第 0 版，表版本 2 |
+| `27c2880-windows-counter` | 27c2880 | Wine 下的 Windows | 第 0 版，表版本 2 |
+| `f480f35-linux-counter` | f480f35 | Linux | 第 0 版，表版本 3 |
+| `f480f35-windows-state` | f480f35 | Wine 下的 Windows | 第 0 版，表版本 3 |
+| `0969e86-linux-counter`、`-linux-state`、`-linux-names` | 0969e86（第一个带版本的构建） | Linux | 第 1 版 |
+| `0969e86-windows-counter`、`-windows-state` | 0969e86 | Wine 下的 Windows | 第 1 版 |
+
+所有条目都由 Linux worker 和 Wine 下的 Windows worker 恢复，共 20 次。
+
+**加一个条目**（发布时，以及改了某节或某种文件记录格式的提交里）：
+
+```sh
+# 当前树（runtime/ 要先提交）：建两个 worker，Linux 上拍
+ZIG=... WINEPREFIX=... sh tests/snapshot-compat/add.sh "$(git rev-parse --short HEAD)-linux-counter" counter 30
+# Windows worker 上拍
+sh tests/snapshot-compat/add.sh --writer windows "$(git rev-parse --short HEAD)-windows-state" state
+# 旧构建：在临时 worktree 里建好它的 worker 再交给 add.sh
+git worktree add --detach /tmp/old 27c2880
+sh /tmp/old/runtime/linux/build.sh /tmp/old-linux
+sh tests/snapshot-compat/add.sh --linux /tmp/old-linux/elfrun-linux --commit 27c2880 \
+    --expect-user "4242 4242" 27c2880-linux-counter counter 30
+```
+
+`add.sh` 用 `x86-64-v2` 跑 guest，等到 `count 10`（counter、names）或 `ready`（state）时 `snapshot-exit`，再用同一构建的 worker 恢复一次得到 `expected.out`。选项：`--expect-user "UID GID"` 改写 `user` 一行（凭据之前的构建要给 `"4242 4242"`）；`--guest SOURCE` 用旧提交自己的 `tests/linux/snapshot.c`（旧构建做不到的模式，如 signalfd）；`--restore` 只让某些 worker 恢复；`--expected-by linux` 用同一构建的 Linux worker 得到 `expected.out`（修复 `windows/dir_fs.c` 的卷根问题之前的 Windows worker 恢复不了 cwd 为 `/` 的快照）。guest 按路径找的文件放在 `/tmp/vmia-snapshot-compat`，两边的 guest 路径相同（只用小写名字，见"Windows：宿主目录里的名字"）。条目只加不改：一个条目失败说明当前构建破坏了兼容，要修读者，不能重写条目。
+
+## aarch64
+
+aarch64 guest 用同一种流（`GuestAbi.context_encode` 的 aarch64 记录：x0..x30、sp、pc、NZCV、FPCR、FPSR、v0..v31），拍摄、恢复和冻结走与 x86-64 相同的 core 路径。各层：
+
+**引擎。** guest pc 不在线程状态里，只有一个主人：跳板把它作为参数交给 C（异步信号、系统调用、陷入），C 返回要继续的 pc。`engine/shadow/aarch64.h` 提供：
+
+- `aarch64_shadow_thread_restore`：把一个线程记录解码进 `AArch64ThreadState`（虚拟化的 x18、x26..x28 在 `virt_x`，其余在 `saved_*`），给出继续的 pc，设 TLS。对应 x86 的 `x86_shadow_thread_restore`。
+- `aarch64_shadow_safe_point`：安全点。在 `KSYS_LOCK_SIGNAL` 下投递信号（`kernel_signal_deliver`），再 `kernel_signal_park`，寄存器在 `task->regs` 里；两个 aarch64 worker 的 `aarch64_shadow_handle_async_signal` 都调用它，所以冻结时线程停在这里。
+
+**安全点和 kick。** 复用异步信号的机制：把线程的宿主 pc 改到 `aarch64_shadow_async_signal_trampoline`，`FN_TRAP_ARG` 设为 guest pc。只在宿主 pc 恰好是某条 guest 指令翻译的起点时改道（`arch/aarch64/shadow_emit.c` 的 `aarch64_shadow_guest_pc_exact`，在页的 `offset_map` 上二分），否则让线程再跑一会儿再试，所以 guest 状态总是完整的。macOS 在信号处理函数里改道（`interrupt_guest`）；Windows ARM64 的 `kick_thread` 用 `SuspendThread`、`GetThreadContext`、`SetThreadContext`、`ResumeThread`，与 x64 的 `kick_thread` 相同的骨架，pc 不在翻译中时最多重试 200 次，不在代码区里则不改道（线程在宿主调用里，会在系统调用退出处停下）。
+
+**锁。** 两个 aarch64 worker 自己加锁（`KERNEL_LOCKS_HOST`），core 的锁类是空的。冻结者必须持有 worker 的锁，并在等待线程停下时放开它，否则停在系统调用退出处的线程永远拿不到锁。为此 `KernelLocks.host` 是 worker 的锁（`KernelBlockHooks`），`kernel_lock_host(task)` 取它并记为 `KERNEL_HELD_HOST`（与 `big` 同一级），`kernel_block_begin` 照常放开、等完重新取得。`kernel_snapshot_take` 在取 `KSYS_LOCK_SIGNAL` 之后调用它；其他锁模式下它什么也不做。
+
+**Windows ARM64 worker。** 现在有线程表（`KernelProcess.tasks`，clone 时 `kernel_task_link`，线程结束时 `kernel_task_unlink`）、`HostThread.interrupt`（`windows_threads_set_kick(kick_thread)`）、系统调用退出处的停驻、控制通道（`--control`）和 `--restore`。进程级的拍摄和恢复与 x64 worker 共用 `windows/snapshot.c`：`windows_snapshot_control`（控制线程、`take_snapshot`、`snapshot-exit`）和 `windows_snapshot_restore`（映射文件、宿主 CPU、`kernel_snapshot_restore`、brk、栈、程序路径）。两个 worker 只各自提供线程的建立（`restore_thread` 调用各自引擎的 `*_thread_restore`）和翻译器描述（`x86_isa_translator`、`aarch64_isa_translator`）。这个 worker 没有实例和进程表，pid、tid 照快照保留。从低地址窗口运行的固定地址程序（`fixed_bias`）不能恢复，拒绝。
+
+**macOS worker。** 安全点和系统调用退出处的停驻已经接上（同一个 `aarch64_shadow_safe_point`），但还没有控制通道和 `--restore`：guest 内存不在 `core/mm.h` 的 `MmSpace` 上（由宿主选地址），跨宿主恢复回不到原地址；入口要改 `macos/worker.c`。见“尚缺”。
+
+**测试。**
+
+| 测试 | 内容 |
+| --- | --- |
+| `tests/core/snapshot_freeze.h`，`test_snapshot_freeze_x86_64.c`、`test_snapshot_freeze_aarch64.c` | 同一个场景，按架构编译两次：HOST 锁模式（worker 锁作 `KernelLocks.host`），三个线程在“guest 代码”里跑，控制线程经 `kernel_lock_host`、`kernel_signal_freeze` 冻结，检查每个线程停住、寄存器经线程记录往返不变、冻结期间不动、放行后继续，再冻结一次。aarch64 版本让线程停在 `aarch64_shadow_safe_point`，并让记录经 `aarch64_shadow_thread_restore` 进出引擎状态，逐字节相同；还检查损坏的记录被拒绝 |
+| `tests/arch/aarch64/guest_safe_point.c`（qemu） | 真正翻译的 guest 循环被 `SIGALRM` 打断，经 `aarch64_shadow_guest_pc_exact` 改道到异步信号跳板；检查安全点处寄存器完整、在那里改的寄存器生效、循环之后照常走到 `svc` |
+| `tests/arch/aarch64/test_insn_isa.c` | CPU 模型和翻译器检查（已有） |
+
+**未在真机上验证。** Windows ARM64 和 macOS 上的运行时行为都只经过编译（check_build 的 B、D、G、H）：ARM64 上的 `SuspendThread`/`SetThreadContext` 改道、控制通道和 `--restore`、macOS 的信号改道和停驻、aarch64 guest 在 Windows ARM64 和 macOS 之间的迁移（macOS 一侧尚未接入）。x86-64 一侧（`tests/linux` 的 snapshot、`tests/migrate`）照旧通过。
 
 ## 尚缺
 
@@ -217,10 +338,10 @@ wine elfrun-shadow-engine-test.exe run --rootfs 'Z:\...\alpine.bin' --rootfs-upp
 | 没有钩子的文件 | procfs 的目录列表、没有钩子的设备：拍摄失败，错误信息给出 fd 号和名字 |
 | loopback 上的连接和监听 | 都变成 CLOSED；监听的端口要 guest 自己重新绑定 |
 | `core/pipe.c` 的管道 | 种类已预留，尚未实现 |
-| 其他线程状态 | 间隔定时器（`setitimer`、POSIX 定时器）不保存（robust list 的头在进程表里，随表保存和恢复）；rlimit（fd 上限除外）和凭据取新 worker 的 |
+| 其他线程状态 | 间隔定时器（`setitimer`、POSIX 定时器）不保存（robust list 的头在进程表里，随表保存和恢复）；rlimit（fd 上限除外）取新 worker 的；凭据在进程表里，随表恢复 |
 | AOT | 恢复后镜像按影子方式在首次跳入时翻译，不重新做 AOT |
-| 进程表的字节 | 按宿主字节序写入（所有支持的宿主都是小端序） |
-| 其他 worker | Linux x86-64 和 Windows x64 影子 worker 互相迁移；macOS worker 尚未接入；Windows ARM64 worker 没有线程表，`--control`、`--restore` 被拒绝；静态配置的 x64 worker（非影子引擎）不能拍也不能恢复：它的线程在 guest 代码里时停不下来，也不能从任意指令开始 |
+| aarch64 的共享翻译层 | 两个 aarch64 worker 的引擎核心各有一份，与 x86 的对照和共享计划见 16-shared-translation-layer.md |
+| 其他 worker | Linux x86-64 和 Windows x64 影子 worker 互相迁移；Windows ARM64 worker 能拍和恢复（见“aarch64”，未在真机验证），固定地址程序除外；macOS worker 只有安全点和停驻，没有控制通道和 `--restore`，guest 内存要先改到 `core/mm.h` 的 `MmSpace` 上（`macos/fixed_native.c`、`macos/worker.c`）才能与 Windows ARM64 互相迁移；静态配置的 x64 worker（非影子引擎）不能拍也不能恢复：它的线程在 guest 代码里时停不下来，也不能从任意指令开始 |
 | Windows：固定地址程序 | `ET_EXEC` 的映射在 arena 之外，恢复被拒绝；用 PIE |
 | Windows：共享映射 | 共享匿名映射恢复成页文件 section 的视图；Linux 上 `MAP_FIXED` 放进共享映射粒度里的私有映射在 Windows 上放不下，恢复失败（见"内存"） |
 | Windows：恢复后的库列表 | 恢复的镜像没有"整体映射的库"列表（`WindowsImage.mapped`）：库的页都是匿名内存。拍摄时正在 `dlopen` 中途（已整体映射、还没逐段 `MAP_FIXED`）的库，恢复后的逐段映射找不到它，`dlopen` 失败 |

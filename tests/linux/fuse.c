@@ -368,13 +368,15 @@ static void check_attached(int fd) {
     }
     close(backing);
     if (!passthrough_offered) return;
-    // The backing file of node `through`, a host file next to the mount point; the daemon keeps
-    // its descriptor, which the clients' opens import.
+    // The backing file of node `through`, a host file next to the mount point. The daemon closes
+    // its descriptor once it is registered, as Linux allows: the instance holds the file
+    // (BACKING_OPEN takes a reference), and the clients' opens fetch it from there.
     backing = open(backing_path, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
     CHECK(backing >= 0 && write(backing, "backing data", 12) == 12);
     map.fd = backing;
     backing_id = ioctl(fd, FUSE_DEV_IOC_BACKING_OPEN, &map);
     CHECK(backing_id > 0);
+    close(backing);
 }
 
 // Mounts at `point` and serves until the device says the mount is gone (ENODEV) or the daemon is

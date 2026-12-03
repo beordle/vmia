@@ -343,7 +343,7 @@ static int describe_handle(const WindowsDirFs *fs, HANDLE handle, char *out, siz
         error = -LINUX_ENOENT; // moved out of the root
     size_t used = 0;
     for (const wchar_t *cursor = path + root_length; !error && *cursor;) {
-        ++cursor; // the separator
+        if (!*++cursor) break; // the separator; a volume's root ends with one ("Z:\")
         size_t count = wcscspn(cursor, L"\\");
         char name[256];
         int size = nt_decode_name(cursor, count, name);

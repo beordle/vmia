@@ -26,6 +26,8 @@
 #include "../host/posix/content_cache.h"
 
 #include <asm/prctl.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
 #include <ucontext.h>
@@ -80,6 +82,8 @@ static void *allocate_code(uintptr_t address, size_t size) {
     return code;
 }
 
+static void release_code(void *address, size_t size) { munmap(address, size); }
+
 static int commit_code(void *address, size_t size) {
     return mprotect(address, size, PROT_READ | PROT_WRITE | PROT_EXEC) ? -1 : 0;
 }
@@ -101,6 +105,83 @@ static _Noreturn void fault(uint64_t guest_rip, X86ShadowFault kind) {
 
 static int random_bytes(void *buffer, size_t size) {
     return getrandom(buffer, size, 0) == (ssize_t)size ? 0 : -1;
+}
+
+// The engine's thread (X86ShadowHost.start_thread): a host thread with every signal blocked, so
+// that no guest signal and no kick ever lands on it.
+typedef struct {
+    void (*run)(void *argument);
+    void *argument;
+} ThreadStart;
+
+static void *engine_thread_main(void *start) {
+    ThreadStart what = *(ThreadStart *)start;
+    free(start);
+    what.run(what.argument);
+    return NULL;
+}
+
+static int start_thread(void (*run)(void *argument), void *argument) {
+    ThreadStart *start = malloc(sizeof(*start));
+    if (!start) return -1;
+    *start = (ThreadStart){run, argument};
+    sigset_t all, previous;
+    sigfillset(&all);
+    pthread_attr_t attributes;
+    pthread_t thread;
+    int error = pthread_attr_init(&attributes);
+    if (error) {
+        free(start);
+        return -1;
+    }
+    pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
+    pthread_sigmask(SIG_SETMASK, &all, &previous);
+    error = pthread_create(&thread, &attributes, engine_thread_main, start);
+    pthread_sigmask(SIG_SETMASK, &previous, NULL);
+    pthread_attr_destroy(&attributes);
+    if (error) free(start);
+    return error ? -1 : 0;
+}
+
+// A copy of the worker that outlives it (X86ShadowHost.run_apart): forked, in a session of its own,
+// with nothing open but /dev/null. The instance's broker waits for the processes of its own group
+// only (linux/broker.c), so the instance can end while the copy finishes; the worker goes on once
+// the copy has left the group.
+static int run_apart(void (*run)(void *argument), void *argument) {
+    int ready[2];
+    if (pipe2(ready, O_CLOEXEC)) return -1;
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(ready[0]);
+        close(ready[1]);
+        return -1;
+    }
+    if (!pid) {
+        setsid();
+        int null = open("/dev/null", O_RDWR | O_CLOEXEC);
+        for (int fd = 0; fd < 3; ++fd) {
+            if (null >= 0) dup2(null, fd);
+            else close(fd);
+        }
+        for (int fd = 3; fd < ready[1]; ++fd) close(fd);
+        if (syscall(SYS_close_range, ready[1] + 1, ~0U, 0)) {
+            long limit = sysconf(_SC_OPEN_MAX);
+            for (long fd = ready[1] + 1; fd < limit && fd < 65536; ++fd) close((int)fd);
+        }
+        char byte = 1;
+        while (write(ready[1], &byte, 1) < 0 && errno == EINTR) {}
+        close(ready[1]);
+        sigset_t none;
+        sigemptyset(&none);
+        pthread_sigmask(SIG_SETMASK, &none, NULL);
+        run(argument);
+        _exit(0);
+    }
+    close(ready[1]);
+    char byte;
+    while (read(ready[0], &byte, 1) < 0 && errno == EINTR) {}
+    close(ready[0]);
+    return 0;
 }
 
 static void lock_memory(void) { linux_memory_read_lock(engine.space); }
@@ -186,11 +267,11 @@ static void shadow_kick(LinuxGuestThread *thread);
 // X86ShadowHost.kick. The engine only kicks threads it lists, which have not detached yet.
 static void shadow_kick_state(X86ThreadState *state) { shadow_kick(((ShadowThread *)state)->thread); }
 
-// After a guest fork, in the child: the forking thread is the only one, and the engine's lock,
-// which it took for the fork, is let go.
+// After a guest fork, in the child: the forking thread is the only one, the engine's thread is
+// the parent's, and the engine's lock, which it took for the fork, is let go.
 static void fork_child(void) {
     x86_shadow_thread_alone(thread_state(linux_thread_current()));
-    x86_shadow_unlock();
+    x86_shadow_fork_child(); // which lets the lock go
 }
 
 static const char *shadow_init(const LinuxEngineConfig *config) {
@@ -204,6 +285,7 @@ static const char *shadow_init(const LinuxEngineConfig *config) {
         .lock_memory = lock_memory,
         .unlock_memory = unlock_memory,
         .allocate_code = allocate_code,
+        .release_code = release_code,
         .commit_code = commit_code,
         .protect_page = protect_page,
         .fault = fault,
@@ -213,10 +295,13 @@ static const char *shadow_init(const LinuxEngineConfig *config) {
         .insn = {.random = random_bytes},
         .mode = config->mode,
         .cache = &posix_content_cache,
+        .start_thread = start_thread,
+        .run_apart = run_apart,
         .trace = getenv("ELFRUN_SHADOW_TRACE") != NULL,
     };
     if (x86_shadow_init(&host)) return "cannot start the shadow engine";
-    // The worker forks (guest fork): the child must not inherit the engine's lock held.
+    // The worker forks (guest fork): the child must not inherit the engine's lock held, nor work
+    // for a thread it does not have.
     if (pthread_atfork(x86_shadow_lock, x86_shadow_unlock, fork_child))
         return "cannot register the engine's fork handlers";
     struct sigaction action = {.sa_sigaction = on_fault, .sa_flags = SA_SIGINFO | SA_ONSTACK};
@@ -337,5 +422,6 @@ const LinuxEngine linux_shadow_engine = {
     .detach = shadow_detach,
     .kick = shadow_kick,
     .interrupted = shadow_interrupted,
+    .finish = x86_shadow_finish_images,
 };
 

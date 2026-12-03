@@ -207,15 +207,28 @@ static const Host host = {.thread = &host_thread, .proc = &host_proc};
 
 // ---- The mailbox --------------------------------------------------------------------------------
 
-// Hands what other processes sent to the kernel, as signals to the process.
+// Hands what other processes sent to the kernel, as signals to the process. One thread at a time:
+// a signal taken from the mailbox is posted before another thread finds the mailbox empty.
+static SRWLOCK draining = SRWLOCK_INIT;
+
+static void drain(void) {
+    AcquireSRWLockExclusive(&draining);
+    LinuxSignalfdSiginfo info;
+    while (kernel_signal_queue_take(&signals.mailbox->queue, ~UINT64_C(0), &info))
+        post((Posting){.process = signals.process, .info = &info});
+    ReleaseSRWLockExclusive(&draining);
+}
+
 static DWORD WINAPI drain_mailbox(void *argument) {
     (void)argument;
     for (;;) {
         if (WaitForSingleObject(signals.arrived, INFINITE) != WAIT_OBJECT_0) return 1;
-        LinuxSignalfdSiginfo info;
-        while (kernel_signal_queue_take(&signals.mailbox->queue, ~UINT64_C(0), &info))
-            post((Posting){.process = signals.process, .info = &info});
+        drain();
     }
+}
+
+void windows_signals_receive(void) {
+    if (signals.mailbox) drain();
 }
 
 int windows_signals_init(KernelProcess *process, const KernelBlockHooks *block) {

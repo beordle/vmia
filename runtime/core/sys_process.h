@@ -101,17 +101,29 @@ int32_t kernel_current_pid(void);
 // same on every host and across a snapshot. These need KernelProcess.futex_words and a table;
 // without them, the worker's operations answer.
 //
-// Who walks a robust list, always the dying thread's own process, which alone can read the list:
+// Who walks a robust list. Only something that has the dying process's memory can read the list
+// (its head and most of its entries are in private memory; the words that matter to others are in
+// shared memory), and the host kernel's own walk cannot stand in, for it compares the words with
+// host tids. Each list is walked once, by whoever takes its head from the table first
+// (kernel_ptable_take_robust_lists), always before the table ends the process, so before its
+// parent's wait returns and before any of its tids is handed out again:
 //   - a thread that ends by exit, or that another thread's execve ends (kernel_exec_end_threads
 //     marks it, and the host ends it through kernel_task_exit like any other): kernel_task_exit,
 //     before CLONE_CHILD_CLEARTID's word is cleared;
 //   - the thread that calls execve: kernel_process_exec, while the old program's memory is there;
 //   - every thread at once, as exit_group ends the process (the dispatcher, core/linux.c);
 //   - every thread at once, as a signal's default action ends it (core/sys_signal.c), in the host's
-//     signal handler of the dying process, before the host's own default action.
-// SIGKILL and a crash of the worker run no code of the dying process: nobody walks then. The host
-// kernel's own walk cannot stand in, for it compares the words with host tids. The futexes the
-// process held in memory it shares stay held (refactor/90-known-defects.md).
+//     signal handler of the dying process, before the host's own default action; the Windows
+//     worker's SIGKILL is such a signal (it arrives through the process's mailbox), and so is a
+//     fatal fault of its engine or an exception nothing handles (windows/worker.c);
+//   - the process's keeper, for whatever the process left (SIGKILL on the Linux worker, a crash of
+//     the worker): a host process that shares the worker's address space, so the memory outlives
+//     the worker (linux/host_process.h). It walks once the worker is gone (kernel_process_robust_gone),
+//     and whoever reaps the worker waits for it first (kernel_instance_process_ending,
+//     core/instance.h).
+// Where the host keeps no memory past a process's end (Windows), a process that the host ends
+// from outside (TerminateProcess by another program) leaves its lists unwalked
+// (refactor/90-known-defects.md).
 
 // The words of `process`, when core/ keeps its PI futexes and robust lists; else NULL.
 struct KernelFutexWords *kernel_futex_words(const KernelProcess *process);
@@ -126,6 +138,12 @@ int64_t kernel_get_robust_list(KernelTask *task, int32_t tid, uint64_t head_out,
 // The process ends now, all its threads together (exit_group, a fatal signal's default action):
 // every thread's robust list is walked. Takes no lock: callable from the host's signal handler.
 void kernel_process_robust_exit(KernelProcess *process);
+
+// Run by `keeper`, the keeper of host process `host` (core/instance.h), once `host` is gone: walks
+// the robust lists that the guest processes `host` ran left (a vfork child's too), in `process`,
+// the memory and kernel state `host` left, then tells the instance its walk is done
+// (kernel_instance_kept). Takes no lock: the dead process's threads may have held any.
+void kernel_process_robust_gone(KernelProcess *process, int64_t host, int64_t keeper);
 
 // ---- Terminals ----------------------------------------------------------------------------------
 //

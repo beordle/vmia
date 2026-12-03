@@ -44,7 +44,11 @@ int windows_broker_join(const char *name);
 // The pipe's name, for a fork child (windows/fork.h).
 const char *windows_broker_joined(void);
 
-// Instance.import_handle (core/instance.h) for a worker.
+// Instance.import_handle, .hold_handle, .fetch_handle and .release_handle (core/instance.h) for a
+// worker.
 int windows_broker_import(Instance *instance, int32_t from, int64_t handle, int64_t *out);
+int windows_broker_hold(Instance *instance, int64_t handle, int64_t *id);
+int windows_broker_fetch(Instance *instance, int64_t id, int release, int64_t *out);
+int windows_broker_release(Instance *instance, int64_t id);
 
 #endif

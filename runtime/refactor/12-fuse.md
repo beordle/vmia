@@ -512,10 +512,17 @@ BACKING_OPEN answers `EOPNOTSUPP` and libfuse serves the file's I/O itself. The 
 (offer, backing table, ids, `ENOMEM` past `KERNEL_FUSE_BACKING`) is tested with a stub import
 too (`tests/core/test_fuse_conn.c`).
 
-A passthrough open (an OPEN or CREATE reply with `FOPEN_PASSTHROUGH`) imports the backing handle
+Since the AF_UNIX work (14-unix-sockets.md, section 9) BACKING_OPEN does not record the daemon's
+handle: the instance's broker takes a copy of it (`Instance.hold_handle`), which the backing
+table records as `hold`, until BACKING_CLOSE or the connection's end releases it
+(`Instance.release_handle`; `sweep_backing` in `core/fs/fuse/conn.c`). Passthrough is offered
+only where the instance has the three hold members.
+
+A passthrough open (an OPEN or CREATE reply with `FOPEN_PASSTHROUGH`) fetches the backing handle
 into the client's process when the reply arrives (`open_backing` in `core/fs/fuse/fusefs.c`:
-`kernel_fuse_backing_get`, `Instance.import_handle`, then `Instance.open_handle`, which makes it
-a host file of the worker's kind; the test-only import of 13-broker.md uses the same member).
+`kernel_fuse_backing_get`, `Instance.fetch_handle` of the hold, then `Instance.open_handle`, which
+makes it a host file of the worker's kind; the test-only import of 13-broker.md uses the same
+member).
 Each process imports its own copy: a fork child on the Linux worker inherits its parent's, which
 `after_fork` passes on to the host file. The FUSE file keeps its record (fh, the shared offset,
 the holders) and does its I/O on the backing file: `pread`/`pwrite` at the given offset, `read`
@@ -525,10 +532,10 @@ Linux's inode does after a passthrough write. A mapping maps the backing file
 (`KernelFileOps.host_file`). Closing the description in a process closes that process's copy;
 RELEASE still goes to the daemon after the last hold; BACKING_CLOSE drops only the daemon's
 record, not the copies the clients hold. An unknown `backing_id` fails the open with `EIO`, and a
-failed import with the import's error. `tests/linux/fuse.c` reads, writes and maps a passthrough
-file in two processes on both workers and checks that no READ or WRITE reached the daemon and
-that the bytes are in the host file. Still open (90-known-defects.md): the daemon must keep its
-descriptor open while clients open the file, where Linux takes a reference at BACKING_OPEN.
+failed fetch with its error. `tests/linux/fuse.c` reads, writes and maps a passthrough file in
+two processes on both workers and checks that no READ or WRITE reached the daemon and that the
+bytes are in the host file; its daemon closes its descriptor of the backing file right after
+BACKING_OPEN, as Linux allows.
 
 ## 10. Snapshot
 

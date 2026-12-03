@@ -29,6 +29,10 @@ typedef struct {
     int frames_on_stack; // X86TranslateRequest.frames_on_stack
     int overflow;
     int guest_relative; // see X86TranslateResult
+    // A position-independent translation's (X86TranslateRequest.relocations).
+    X86Relocation *relocations;
+    size_t relocation_count;
+    int far_rip_relative;
     // 8-byte constants the block reads RIP-relative, placed after its code: where each disp32 is
     // and the value it addresses.
     struct { size_t disp_pos; uint64_t value; } literals[X86_MAX_BLOCK_LITERALS];
@@ -123,6 +127,28 @@ static void emit_movabs(X86Emit *e, unsigned reg, uint64_t val) {
     eu64(e, val);
 }
 
+// Notes that the code at `offset` depends on an address (X86Relocation), when the translation is
+// position independent.
+static void relocate(X86Emit *e, size_t offset, X86RelocationKind kind) {
+    if (!e->relocations || e->overflow) return;
+    if (e->relocation_count == X86_MAX_BLOCK_RELOCATIONS) {
+        e->overflow = 1;
+        return;
+    }
+    e->relocations[e->relocation_count++] = (X86Relocation){.offset = (uint16_t)offset, .kind = (uint8_t)kind};
+}
+
+// movabs of a guest address, and of an address in the block's bank.
+static void emit_movabs_guest(X86Emit *e, unsigned reg, uint64_t guest_address) {
+    emit_movabs(e, reg, guest_address);
+    relocate(e, e->len - 8, X86_RELOCATION_GUEST64);
+}
+
+static void emit_movabs_bank(X86Emit *e, unsigned reg, uintptr_t bank_address) {
+    emit_movabs(e, reg, bank_address);
+    relocate(e, e->len - 8, X86_RELOCATION_BANK64);
+}
+
 static void emit_jmp_abs_via_disp_tramp(X86Emit *e, uintptr_t target) {
     int64_t cur_next = (int64_t)(e->shadow_base + e->len + 5);
     int64_t delta = (int64_t)target - cur_next;
@@ -133,6 +159,7 @@ static void emit_jmp_abs_via_disp_tramp(X86Emit *e, uintptr_t target) {
         // jmp qword ptr [rip + 0]; .quad target (14 bytes, zero regs clobbered!)
         eb(e, 0xffu); eb(e, 0x25u); eu32(e, 0);
         eu64(e, target);
+        relocate(e, e->len - 8, X86_RELOCATION_BANK64);
     }
 }
 
@@ -140,7 +167,8 @@ static void emit_jmp_abs_via_disp_tramp(X86Emit *e, uintptr_t target) {
 // store, so the callee's `ret`, which reads it back with one 8-byte load, gets it by store
 // forwarding (two 4-byte stores would make that load wait for them to reach the cache).
 static void emit_push_guest_ret(X86Emit *e, uint64_t ret_rip) {
-    if ((uint64_t)(int64_t)(int32_t)ret_rip == ret_rip) {
+    // A position-independent block always takes the literal, which a relocation can move.
+    if (!e->relocations && (uint64_t)(int64_t)(int32_t)ret_rip == ret_rip) {
         eb(e, 0x68u); eu32(e, (uint32_t)ret_rip); // push imm32 (sign-extended)
         return;
     }
@@ -160,6 +188,7 @@ static void emit_literals(X86Emit *e) {
         size_t at = e->literals[i].disp_pos;
         int32_t disp = (int32_t)(e->len - (at + 4));
         eu64(e, e->literals[i].value);
+        relocate(e, e->len - 8, X86_RELOCATION_GUEST64); // a guest return address
         if (!e->overflow) memcpy(e->buf + at, &disp, 4);
     }
 }
@@ -238,7 +267,8 @@ static void patch_rel8(X86Emit *e, size_t at) {
 // return address that is no sign-extended imm32 goes through rcx, whose guest value waits in its
 // staging slot. Returns whether it did that.
 static int emit_store_guest_ret(X86Emit *e, uint64_t ret_rip, int32_t disp) {
-    if ((uint64_t)(int64_t)(int32_t)ret_rip == ret_rip) {
+    // A position-independent block always takes the literal, which a relocation can move.
+    if (!e->relocations && (uint64_t)(int64_t)(int32_t)ret_rip == ret_rip) {
         eb(e, 0x48u); eb(e, 0xc7u); eb(e, 0x84u); eb(e, 0x24u); // mov qword ptr [rsp + disp32], imm32
         eu32(e, (uint32_t)disp);
         eu32(e, (uint32_t)ret_rip);
@@ -333,7 +363,7 @@ typedef struct {
 static void emit_indirect_exit_const(X86Emit *e, uint64_t target_rip) {
     emit_move_rsp(e, -stage_lowering(e));
     emit_store_rsp(e, 0, stage_slot(e, STAGE_RAX));
-    emit_movabs(e, 0, target_rip);
+    emit_movabs_guest(e, 0, target_rip);
     emit_indirect_jump(e, 0);
 }
 
@@ -362,9 +392,9 @@ static void emit_direct_exit_stub(X86Emit *e, DirectExit ex) {
     }
     uintptr_t patch_site = e->shadow_base + ex.jmp_pos;
     emit_exit_handover(e);
-    emit_movabs(e, 0, patch_site);
+    emit_movabs_bank(e, 0, patch_site);
     emit_store_mem_disp8(e, 2, X86_SCRATCH3, 0);
-    emit_movabs(e, 0, ex.target_rip);
+    emit_movabs_guest(e, 0, ex.target_rip);
     emit_jmp_abs_via_disp_tramp(e, e->direct_tramp);
 }
 
@@ -375,7 +405,7 @@ static void emit_trap_exit(X86Emit *e, uint64_t guest_rip, uint64_t info) {
     emit_exit_handover(e);
     emit_movabs(e, 0, info);
     emit_store_mem_disp8(e, 2, X86_SCRATCH3, 0);
-    emit_movabs(e, 0, guest_rip);
+    emit_movabs_guest(e, 0, guest_rip);
     emit_jmp_abs_via_disp_tramp(e, e->trap_tramp);
 }
 
@@ -594,7 +624,7 @@ static void emit_fs_rewritten(X86Emit *e, const unsigned char *raw, const X86Dec
     if (d->is_rip_rel) {
         int32_t disp32;
         memcpy(&disp32, raw + d->disp_pos, 4);
-        emit_movabs(e, (unsigned)tmp2, guest_next_rip + (uint64_t)(int64_t)disp32);
+        emit_movabs_guest(e, (unsigned)tmp2, guest_next_rip + (uint64_t)(int64_t)disp32);
         emit_lea_add(e, tmp, (unsigned)tmp2);
         emit_scratch_restore2(e, &s);
     } else if (base >= 0) {
@@ -608,7 +638,7 @@ static void emit_fs_rewritten(X86Emit *e, const unsigned char *raw, const X86Dec
 static void emit_far_rip_rel(X86Emit *e, const unsigned char *raw, const X86Decoded *d, uint64_t target) {
     // Fast path for `lea r64, [rip + disp32]` -> `movabs r64, target`!
     if (d->map == 0 && d->opcode == 0x8du && d->has_rex && (d->ext & 8u) && !d->has_vex) {
-        emit_movabs(e, modrm_reg(d), target);
+        emit_movabs_guest(e, modrm_reg(d), target);
         return;
     }
     // A load that sets a whole general register (but RSP): the register addresses it.
@@ -618,13 +648,13 @@ static void emit_far_rip_rel(X86Emit *e, const unsigned char *raw, const X86Deco
                      ((d->map == 0 && d->opcode == 0x8bu) ||
                       (d->map == 1 && (d->opcode == 0xb6u || d->opcode == 0xb7u || d->opcode == 0xbeu || d->opcode == 0xbfu)));
     if (whole_load && modrm_reg(d) != 4) {
-        emit_movabs(e, modrm_reg(d), target);
+        emit_movabs_guest(e, modrm_reg(d), target);
         emit_insn_with_base(e, raw, d, modrm_reg(d));
         return;
     }
     unsigned tmp = pick_free_tmp(named_gprs(d), can_use_r8_r15(d));
     Scratch s = emit_scratch_save(e, d, tmp, -1, 0);
-    emit_movabs(e, tmp, target);
+    emit_movabs_guest(e, tmp, target);
     emit_insn_with_base(e, raw, d, tmp);
     emit_scratch_restore(e, &s, rsp_change(d));
 }
@@ -646,7 +676,7 @@ static void emit_indirect_rm(X86Emit *e, const unsigned char *raw, const X86Deco
         int32_t disp32;
         memcpy(&disp32, raw + d->disp_pos, 4);
         uint64_t slot_addr = guest_next_rip + (uint64_t)(int64_t)disp32;
-        emit_movabs(e, 0, slot_addr);
+        emit_movabs_guest(e, 0, slot_addr);
         eb(e, 0x48u); eb(e, 0x8bu); eb(e, 0x00u); // mov rax, [rax]
     } else if (mod == 3) {
         unsigned src = rm | ((d->ext & 1u) << 3);
@@ -697,19 +727,23 @@ static void emit_plain(X86Emit *e, const unsigned char *raw, const X86Decoded *d
         return;
     }
     // A RIP-relative operand: the disp32 adjusted to the translation's address, or a far
-    // rewrite when the guest address is out of its reach.
+    // rewrite when the guest address is out of its reach. A position-independent block takes the
+    // form its request chose for every operand (X86TranslateRequest.far_rip_relative).
     if (d->is_rip_rel) {
         int32_t disp32;
         memcpy(&disp32, raw + d->disp_pos, 4);
         uint64_t target = guest_next_rip + (uint64_t)(int64_t)disp32;
         int64_t shadow_next = (int64_t)(e->shadow_base + e->len + d->len);
         int64_t new_disp = (int64_t)target - shadow_next;
-        if (new_disp >= INT32_MIN && new_disp <= INT32_MAX) {
+        int near = new_disp >= INT32_MIN && new_disp <= INT32_MAX;
+        if (e->relocations && !e->far_rip_relative && !near) e->overflow = 1;
+        if (near && !(e->relocations && e->far_rip_relative)) {
             size_t start = e->len;
             ebytes(e, raw, d->len);
             e->guest_relative = 1;
             int32_t nd = (int32_t)new_disp;
             if (!e->overflow) memcpy(e->buf + start + d->disp_pos, &nd, 4);
+            relocate(e, start + d->disp_pos, X86_RELOCATION_GUEST_DISP32);
         } else {
             emit_far_rip_rel(e, raw, d, target);
         }
@@ -762,6 +796,8 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
         .immutable = req->immutable,
         .frames_on_stack = req->frames_on_stack,
         .overflow = 0,
+        .relocations = req->relocations,
+        .far_rip_relative = req->far_rip_relative,
     };
 
     // The block's header (shadow_abi.h): its key, then the address of its entry.
@@ -801,8 +837,8 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
 
         // 1. SYSCALL (0F 05) -> ZERO VEH, ZERO Red-Zone touch!
         if (d.map == 1 && d.opcode == 0x05u && !d.has_vex) {
-            emit_movabs(&e, 1, g_next);              // rcx = guest RIP + 2
-            emit_movabs(&e, 11, e.syscall_tramp);    // r11 = trampoline
+            emit_movabs_guest(&e, 1, g_next);        // rcx = guest RIP + 2
+            emit_movabs_bank(&e, 11, e.syscall_tramp); // r11 = trampoline
             eb(&e, 0x41u); eb(&e, 0xffu); eb(&e, 0xe3u); // jmp r11
             terminated = 1;
             break;
@@ -981,6 +1017,7 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
         .cell_count = e.cell_count,
         .boundary_count = boundary_count,
         .guest_relative = e.guest_relative,
+        .relocation_count = e.relocation_count,
     };
     for (size_t i = 0; i < exit_count; ++i)
         out->exits[i] = (X86BlockExit){.target_rip = exits[i].target_rip,

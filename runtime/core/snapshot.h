@@ -23,6 +23,15 @@
 // the snapshot. A record may grow at its end: a reader reads the fields it knows and ignores the
 // rest of the payload. So a newer writer adds sections and fields without changing the format
 // number, which changes only when an older reader would misread the stream.
+//
+// Versions. A newer build restores what every older one wrote (refactor/11-snapshot.md, "兼容").
+// Every section is written field by field, never as a struct's memory, and has a version in the
+// top 16 bits of its flags (SNAPSHOT_VERSION): 0 is the form each section had before sections had
+// versions. A section's version changes when its fields change other than by growing at the end;
+// the reader keeps reading every older version and makes it into what this build holds, with
+// defaults for what the older form lacks, and refuses a newer one. Records inside a section that
+// can grow on their own are nested records (snapshot_open_record), and an open file's record has
+// a version of its own beside its kind id (KERNEL_SNAPSHOT_KIND).
 
 #include "../abi/isa_policy.h"
 #include "fs.h"
@@ -46,7 +55,7 @@ enum {
     SNAPSHOT_REGION = 3,        // one mapping: start, size, permissions
     SNAPSHOT_PAGES = 4,         // the contents of a run of pages; pages in no run are zero
     SNAPSHOT_PROCESS = 5,       // dispositions, shared pending signals, cwd, umask, brk, comm, exe
-    SNAPSHOT_PROCESS_TABLE = 6, // the instance's process table (core/process_table.h), as its bytes
+    SNAPSHOT_PROCESS_TABLE = 6, // the instance's process table (core/snapshot_process_table.h)
     SNAPSHOT_MOUNT = 7,         // a mount, by its kind and identity
     SNAPSHOT_FILE = 8,          // an open file description
     SNAPSHOT_DESCRIPTOR = 9,    // a descriptor: its number, its description, its flags
@@ -55,6 +64,10 @@ enum {
 };
 
 enum { SNAPSHOT_REQUIRED = 1 };
+
+// A section's version in its flags, and back.
+#define SNAPSHOT_VERSION(version) ((uint32_t)(version) << 16)
+static inline uint32_t snapshot_version_of(uint32_t flags) { return flags >> 16; }
 
 typedef struct SnapshotWriter {
     // Takes the next `size` bytes of the stream. Returns 0 or a negative Linux errno.
@@ -81,6 +94,12 @@ void snapshot_put_u64(SnapshotWriter *writer, uint64_t value);
 void snapshot_put_bytes(SnapshotWriter *writer, const void *data, size_t size);
 // u32 length, then the bytes (no NUL).
 void snapshot_put_string(SnapshotWriter *writer, const char *text);
+// A nested record: u32 size, then its fields, which a reader takes with snapshot_get_record. Like
+// a section, it grows at its end: the reader reads the fields it knows (snapshot_more tells
+// whether a field added later is there) and skips the rest. snapshot_open_record returns what
+// snapshot_close_record needs to fill in the size.
+size_t snapshot_open_record(SnapshotWriter *writer);
+void snapshot_close_record(SnapshotWriter *writer, size_t opened);
 // The SNAPSHOT_END section. Returns 0, or the first error of the whole stream.
 int snapshot_writer_finish(SnapshotWriter *writer);
 void snapshot_writer_release(SnapshotWriter *writer);
@@ -107,6 +126,13 @@ void snapshot_get_bytes(SnapshotReader *reader, void *out, size_t size);
 const void *snapshot_get_view(SnapshotReader *reader, size_t size);
 // A string, NUL-terminated in `out`; one that does not fit sets `error`.
 void snapshot_get_string(SnapshotReader *reader, char *out, size_t capacity);
+// The next nested record (snapshot_open_record), as a reader of its own. 0, or -LINUX_EINVAL
+// (and `error`) when the reader holds no whole record.
+int snapshot_get_record(SnapshotReader *reader, SnapshotReader *record);
+// Whether the reader has bytes left: a field that a newer writer added at a record's end is there.
+static inline int snapshot_more(const SnapshotReader *reader) {
+    return !reader->error && reader->position < reader->size;
+}
 
 // ---- Open files ----------------------------------------------------------------------------------
 //
@@ -120,6 +146,12 @@ void snapshot_get_string(SnapshotReader *reader, char *out, size_t capacity);
 //
 // Kind ids are recorded: never renumber them. core/ restores its own kinds; a host's kinds (its
 // pipes and standard streams) are restored by the KernelSnapshotFileKind table it hands the restore.
+//
+// The u32 that starts a record is its kind id in the low 16 bits and the record's version in the
+// top 16 (KERNEL_SNAPSHOT_KIND), 0 for the form each kind had before records had versions, which
+// is the plain id. A kind that changes its record other than by growing at the end writes a new
+// version, and its restore reads every older one (KernelSnapshotFileKind.version says which).
+#define KERNEL_SNAPSHOT_KIND(id, version) ((uint32_t)(id) | (uint32_t)(version) << 16)
 enum {
     KERNEL_SNAPSHOT_FILE_PATH = 1,
     KERNEL_SNAPSHOT_FILE_CLOSED = 2,
@@ -153,22 +185,26 @@ typedef struct {
 
 void kernel_snapshot_put_host_stream(SnapshotWriter *out, const KernelSnapshotHostStream *stream);
 void kernel_snapshot_put_host_pipe(SnapshotWriter *out, const KernelSnapshotHostPipe *pipe);
-// What the hooks of KERNEL_SNAPSHOT_FILE_HOST_STREAM and _HOST_PIPE read (after the kind id). A
-// pipe's key comes back with its top bit set, which tells it apart from other kinds' keys
-// (kernel_snapshot_keep). 0, or -LINUX_EINVAL for a damaged record.
-int kernel_snapshot_get_host_stream(SnapshotReader *in, KernelSnapshotHostStream *stream);
-int kernel_snapshot_get_host_pipe(SnapshotReader *in, KernelSnapshotHostPipe *pipe);
+// What the hooks of KERNEL_SNAPSHOT_FILE_HOST_STREAM and _HOST_PIPE read (after the kind id), of
+// record version `version` (KernelSnapshotFileKind.restore's). A pipe's key comes back with its top
+// bit set, which tells it apart from other kinds' keys (kernel_snapshot_keep). 0, or -LINUX_EINVAL
+// for a damaged record.
+enum { KERNEL_SNAPSHOT_HOST_STREAM_VERSION = 0, KERNEL_SNAPSHOT_HOST_PIPE_VERSION = 0 };
+int kernel_snapshot_get_host_stream(SnapshotReader *in, uint32_t version, KernelSnapshotHostStream *stream);
+int kernel_snapshot_get_host_pipe(SnapshotReader *in, uint32_t version, KernelSnapshotHostPipe *pipe);
 
 typedef struct KernelSnapshotRestore KernelSnapshotRestore;
 
 typedef struct KernelSnapshotFileKind {
     uint32_t id;
-    // Makes the object again from what its snapshot hook wrote (after the kind id), as a resource
-    // with the description's open flags. Returns 0 or a negative Linux errno.
-    int (*restore)(KernelSnapshotRestore *restore, SnapshotReader *in, GuestFdResource *out);
+    uint32_t version; // the newest version of its record that `restore` reads: the one it writes
+    // Makes the object again from what its snapshot hook wrote (after the kind id), a record of
+    // version `version` (this one's, or an older one), as a resource with the description's open
+    // flags. Returns 0 or a negative Linux errno.
+    int (*restore)(KernelSnapshotRestore *restore, uint32_t version, SnapshotReader *in, GuestFdResource *out);
     // Optional: once every descriptor is back, finishes the object, which is open as `fd`, from the
     // same record (epoll's interest list names other descriptors).
-    int (*link)(KernelSnapshotRestore *restore, SnapshotReader *in, int fd);
+    int (*link)(KernelSnapshotRestore *restore, uint32_t version, SnapshotReader *in, int fd);
 } KernelSnapshotFileKind;
 
 // ---- Taking a snapshot ---------------------------------------------------------------------------
@@ -283,6 +319,27 @@ struct KernelSnapshotRestore {
 // restore->message saying why; what the restore made by then is the worker's to throw away (it
 // exits).
 int kernel_snapshot_restore(KernelSnapshotRestore *restore, const void *data, size_t size);
+// The threads a restore made (KernelSnapshotRestore.thread), in the snapshot's order (the
+// process's first thread first), each with a copy of its register record: what a worker keeps
+// until its engine takes the registers (x86_shadow_thread_restore, aarch64_shadow_thread_restore)
+// and it starts the threads, once the restore is done. `thread` is the worker's own object.
+typedef struct {
+    void *thread;
+    unsigned char *regs;
+    size_t regs_size;
+} KernelSnapshotRestoredThread;
+
+typedef struct {
+    KernelSnapshotRestoredThread *threads;
+    size_t count;
+} KernelSnapshotRestoredThreads;
+
+// Adds `thread` with a copy of record->regs. 0 or -LINUX_ENOMEM.
+int kernel_snapshot_threads_add(KernelSnapshotRestoredThreads *list, void *thread,
+                                const KernelSnapshotThreadRecord *record);
+// Frees the copies and the list (not the threads).
+void kernel_snapshot_threads_release(KernelSnapshotRestoredThreads *list);
+
 // Releases what the restore kept (keyed objects). Call once the threads run.
 void kernel_snapshot_restore_release(KernelSnapshotRestore *restore);
 

@@ -101,8 +101,11 @@ static void check_exit_and_wait(void) {
     CHECK_EQ(kernel_ptable_wait_once(&table, child, -1, KERNEL_WEXITED, &got, NULL), -LINUX_ECHILD);
     CHECK_EQ(kernel_ptable_wait_once(&table, 1, 42, KERNEL_WEXITED, &got, NULL), -LINUX_ECHILD);
     kernel_ptable_exit(&table, child, EXITED_3);
-    // The parent is told: its counter moved, and it gets SIGCHLD with the child's pid.
-    CHECK_EQ(seen.count, 1);
+    // The parent is told: its counter moved, and it gets SIGCHLD with the child's pid; then, once
+    // that notice is out and the zombie waitable, a wake-only notice (no signal).
+    CHECK_EQ(seen.count, 2);
+    CHECK_EQ(seen.notices[1].pid, 1);
+    CHECK_EQ(seen.notices[1].signal, 0);
     CHECK_EQ(seen.notices[0].pid, 1);
     CHECK_EQ(seen.notices[0].host, 500);
     CHECK(atomic_load(seen.notices[0].events) != events);
@@ -184,10 +187,12 @@ static void check_reparenting(void) {
     // Without a subreaper, orphans go to the first process, which hears of the zombie among them.
     kernel_ptable_exit(&table, job, EXITED_0);
     CHECK_EQ(kernel_ptable_parent(&table, orphan), 1);
-    CHECK_EQ(seen.count, 2);
+    CHECK_EQ(seen.count, 4); // two SIGCHLDs, then a wake-only notice for each
     CHECK_EQ(seen.notices[0].pid, 1);
     CHECK_EQ(seen.notices[0].info.ssi_pid, zombie);
     CHECK_EQ(seen.notices[1].pid, shell);
+    CHECK_EQ(seen.notices[2].signal, 0);
+    CHECK_EQ(seen.notices[3].signal, 0);
     KernelWaitResult got;
     CHECK_EQ(kernel_ptable_wait_once(&table, 1, zombie, KERNEL_WEXITED, &got, NULL), zombie);
     CHECK_EQ(got.status, EXITED_3);
@@ -588,6 +593,116 @@ static void check_shared_processes(void) {
     munmap(records, sizeof(*records));
 }
 
+// A zombie whose SIGCHLD is still on its way is not waitable: the parent cannot reap a child before
+// it is sent the child's signal (KERNEL_PID_NOTICE_PENDING).
+static struct {
+    KernelProcessTable *table;
+    int32_t parent, found;
+    unsigned received;
+} pending;
+
+static void notice_then_look(void *context, const KernelPidNotice *notice) {
+    record_notice(context, notice);
+    KernelWaitResult got;
+    if (notice->signal && notice->pid == pending.parent)
+        pending.found = kernel_ptable_wait_once(pending.table, pending.parent, -1, KERNEL_WEXITED | KERNEL_WNOHANG,
+                                                &got, NULL);
+}
+
+static void count_receive(void *context) { (void)context, ++pending.received; }
+
+static const KernelProcessTableHost looking = {.alive = host_alive, .notify = notice_then_look,
+                                               .receive = count_receive};
+
+static KernelPidRecord *record_of(KernelPidTable *records, int32_t id) {
+    for (unsigned index = 0; index < KERNEL_PID_SLOTS; ++index)
+        if (records->records[index].id == id && records->records[index].state != KERNEL_PID_FREE)
+            return &records->records[index];
+    return NULL;
+}
+
+static void check_notice_pending(void) {
+    KernelProcessTable table;
+    KernelPidTable *records = new_table(&table, &looking);
+    kernel_ptable_add_process(&table, 0, 0, SIGCHLD_, 500, 500, NULL);
+    pending.table = &table;
+    pending.parent = 1;
+    pending.found = -1;
+    int32_t child = fork_of(&table, 1);
+    kernel_ptable_exit(&table, child, EXITED_3);
+    CHECK_EQ(pending.found, 0); // hidden while its SIGCHLD went out
+    CHECK_EQ(seen.count, 2);
+    CHECK_EQ(seen.notices[1].signal, 0); // then the wake that makes it waitable
+    // A wait that finds it first hands this process what the host holds for it.
+    KernelWaitResult got;
+    CHECK_EQ(kernel_ptable_wait(&table, NULL, 1, -1, KERNEL_WEXITED, &got), child);
+    CHECK_EQ(pending.received, 1);
+    CHECK_EQ(kernel_ptable_wait(&table, NULL, 1, -1, KERNEL_WEXITED | KERNEL_WNOHANG, &got), -LINUX_ECHILD);
+    CHECK_EQ(pending.received, 1);
+    // A process that ended itself and whose host process died before the notice was out (the flag
+    // still set): the host's end sends the notice, and the zombie becomes waitable.
+    pending.found = -1;
+    int32_t stuck = fork_of(&table, 1);
+    kernel_ptable_set_host(&table, stuck, 4444, 4444);
+    kernel_ptable_exit(&table, stuck, EXITED_0);
+    record_of(records, stuck)->flags |= KERNEL_PID_NOTICE_PENDING;
+    CHECK_EQ(kernel_ptable_wait_once(&table, 1, -1, KERNEL_WEXITED | KERNEL_WNOHANG, &got, NULL), 0);
+    seen.count = 0;
+    CHECK_EQ(kernel_ptable_host_exited(&table, 4444, KILLED_9, 0, 0), stuck);
+    CHECK_EQ(seen.count, 2);
+    CHECK_EQ(seen.notices[0].signal, SIGCHLD_);
+    CHECK_EQ(seen.notices[0].info.ssi_status, 0);
+    CHECK_EQ(pending.found, 0);
+    CHECK(!(record_of(records, stuck)->flags & KERNEL_PID_NOTICE_PENDING));
+    CHECK_EQ(kernel_ptable_wait_once(&table, 1, -1, KERNEL_WEXITED | KERNEL_WNOHANG, &got, NULL), stuck);
+    CHECK_EQ(got.status, EXITED_0);
+    free(records);
+}
+
+// Robust list heads are taken once, by process or by host process.
+static struct {
+    int32_t tids[8];
+    uint64_t heads[8];
+    unsigned count;
+} taken;
+
+static void take_one(void *context, int32_t tid, uint64_t head) {
+    (void)context;
+    if (taken.count < 8) taken.tids[taken.count] = tid, taken.heads[taken.count++] = head;
+}
+
+static void check_robust_lists(void) {
+    KernelProcessTable table;
+    KernelPidTable *records = new_table(&table, &recording);
+    kernel_ptable_add_process(&table, 0, 0, SIGCHLD_, 500, 500, NULL);
+    int32_t a = fork_of(&table, 1), b = fork_of(&table, 1);
+    kernel_ptable_set_host(&table, a, 600, 600);
+    kernel_ptable_set_host(&table, b, 700, 700);
+    int32_t a2 = kernel_ptable_add_thread(&table, a, 601);
+    CHECK_EQ(kernel_ptable_set_robust_list(&table, a, 0x1000), 0);
+    CHECK_EQ(kernel_ptable_set_robust_list(&table, a2, 0x2000), 0);
+    CHECK_EQ(kernel_ptable_set_robust_list(&table, b, 0x3000), 0);
+    CHECK_EQ(kernel_ptable_set_robust_list(&table, 999, 0x4000), -LINUX_ESRCH);
+    CHECK(kernel_ptable_host_has_robust_lists(&table, 600));
+    CHECK(!kernel_ptable_host_has_robust_lists(&table, 500));
+    // By host process: both threads of `a`, and not `b`.
+    kernel_ptable_take_robust_lists(&table, 0, 600, take_one, NULL);
+    CHECK_EQ(taken.count, 2);
+    CHECK_EQ(taken.tids[0] + taken.tids[1], a + a2);
+    CHECK_EQ(taken.heads[0] + taken.heads[1], 0x3000);
+    CHECK(!kernel_ptable_host_has_robust_lists(&table, 600));
+    // Once: a second walker finds nothing.
+    kernel_ptable_take_robust_lists(&table, a, 0, take_one, NULL);
+    CHECK_EQ(taken.count, 2);
+    // By process id.
+    kernel_ptable_take_robust_lists(&table, b, 0, take_one, NULL);
+    CHECK_EQ(taken.count, 3);
+    CHECK_EQ(taken.tids[2], b);
+    CHECK_EQ(taken.heads[2], 0x3000);
+    CHECK(!kernel_ptable_host_has_robust_lists(&table, 700));
+    free(records);
+}
+
 int main(void) {
     check_allocation();
     check_exit_and_wait();
@@ -602,5 +717,7 @@ int main(void) {
     check_serialization();
     check_dead_holder();
     check_shared_processes();
+    check_notice_pending();
+    check_robust_lists();
     return check_result();
 }

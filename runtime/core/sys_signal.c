@@ -282,8 +282,10 @@ static int enter_handler(KernelTask *task, GuestContext *regs, int signal, const
     uint64_t blocked = task->signal_mask | action->mask;
     if (!(action->flags & LINUX_SA_NODEFER)) blocked |= signal_bit(signal);
     kernel_signal_swap_mask(task, blocked);
+    // SA_RESETHAND resets only the handler, as Linux's get_signal does: the flags (SA_SIGINFO,
+    // SA_RESETHAND itself), the mask and the restorer stay what sigaction reports.
     if (action->flags & LINUX_SA_RESETHAND) {
-        *action = (LinuxSigAction){0};
+        action->handler = KERNEL_SIG_DFL;
         route(process, signal);
     }
     return 0;

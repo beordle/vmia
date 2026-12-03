@@ -232,7 +232,8 @@ int64_t kernel_signalfd(GuestFdTable *files, KernelProcess *process, int old_fd,
     return fd;
 }
 
-static int signalfd_restore(KernelSnapshotRestore *restore, SnapshotReader *in, GuestFdResource *out) {
+static int signalfd_restore(KernelSnapshotRestore *restore, uint32_t version, SnapshotReader *in, GuestFdResource *out) {
+    (void)version; // its only version so far
     uint64_t mask = snapshot_get_u64(in);
     unsigned flags = snapshot_get_u8(in) ? KOPEN_NONBLOCK : 0;
     if (in->error) return in->error;
@@ -244,4 +245,4 @@ static int signalfd_restore(KernelSnapshotRestore *restore, SnapshotReader *in, 
     return 0;
 }
 
-const KernelSnapshotFileKind kernel_signalfd_snapshot_kind = {KERNEL_SNAPSHOT_FILE_SIGNALFD, signalfd_restore, NULL};
+const KernelSnapshotFileKind kernel_signalfd_snapshot_kind = {KERNEL_SNAPSHOT_FILE_SIGNALFD, 0, signalfd_restore, NULL};

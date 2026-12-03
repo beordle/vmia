@@ -1,9 +1,11 @@
 # Source manifest for every runtime build. Paths are relative to runtime/.
-# Build scripts select sections by name; see tools/sources.sh and
-# windows/build.py. Keep this the only place that lists translation units.
+# Build scripts select sections by name; see tools/sources.sh. Keep this the only place that lists translation units.
 #
 # A line "include DIR" adds DIR to the include path of every build that uses
 # the section. Host sections use it to select host_sync_host.h (core/host_sync.h).
+#
+# A line "identity NAME DIR..." defines NAME, in every build that uses the section, as a hash of
+# the sources under the DIRs (runtime_identity in tools/sources.sh).
 
 [core]
 core/elf.c
@@ -12,6 +14,7 @@ core/exec_hooks.c
 core/linux.c
 core/clock.c
 core/snapshot.c
+core/snapshot_process_table.c
 abi/cpu_model.c
 abi/isa_policy.c
 abi/signal_layout.c
@@ -20,6 +23,7 @@ core/syscall_table.c
 core/vdso.c
 core/futex.c
 core/waiter.c
+core/wake.c
 core/pipe.c
 core/epoll.c
 core/mm.c
@@ -44,6 +48,8 @@ core/fs/overlayfs.c
 core/netlink.c
 core/net/identity.c
 core/net/loopback.c
+core/net/unix.c
+core/net/unix_socket.c
 core/fd_table.c
 core/file_lock.c
 core/fs.c
@@ -52,6 +58,7 @@ core/sys_task.c
 core/sys_exec.c
 core/sys_signal.c
 core/fasync.c
+core/lease.c
 core/file_io.c
 core/fd_events.c
 core/socket.c
@@ -73,7 +80,6 @@ core/broker.c
 
 # Core files that only the macOS worker builds today.
 [core-macos]
-core/elf_rebase.c
 core/sysvipc.c
 
 # Exactly one host section goes into every build that compiles core/.
@@ -85,6 +91,7 @@ host/posix/content_cache.c
 [host-linux]
 include host/posix
 host/linux/host_sync.c
+host/linux/host_wake.c
 host/posix/content_cache.c
 host/posix/host_file.c
 host/posix/host_events.c
@@ -123,17 +130,13 @@ macos/proxy_fs.c
 macos/fd_events.c
 macos/unix_message.c
 macos/guest_futex.c
-macos/guest_jit.c
-macos/guest_code.c
 macos/fixed_native.c
-macos/syscall_entry.c
 macos/rootfs.c
 macos/rootfs_ipc.c
 macos/local_namespace.c
 host/posix/ipc.c
 macos/instance_jobs.c
 macos/tty_mode.c
-macos/entry.S
 host/posix/host_file.c
 host/posix/dir_fs.c
 
@@ -173,6 +176,7 @@ windows/win_hal.c
 windows/signals.c
 windows/threads.c
 windows/children.c
+windows/wake.c
 windows/fork.c
 windows/nt.c
 windows/host_file.c
@@ -182,19 +186,22 @@ windows/memory.c
 windows/fd_events.c
 windows/host_pipe.c
 windows/control.c
+windows/snapshot.c
 windows/content_cache.c
 
-# x86-64 worker. The static-profile build (windows/build.py) uses this
-# section without arch-x86_64 and without ELF_RUNTIME_X86_SHADOW.
+# x86-64 worker on the x86-64 shadow engine (windows/build_x86_64.sh).
 [windows-x64]
 windows/worker.c
 
 # The x86-64 shadow engine's host-independent part, with its ahead-of-time mode (Windows x64
-# shadow build, Linux worker).
+# worker, Linux worker).
 [shadow-x86_64]
 engine/shadow/x86_64.c
 engine/shadow/x86_64_image.c
 engine/shadow/x86_64_config.c
+# The translator's build identity, part of every AOT cache key (x86_64_image.c): the code an entry
+# holds, and the bank around it, depend on these sources and nothing else the build has.
+identity X86_TRANSLATOR_BUILD arch/x86_64 engine/shadow abi
 
 # AArch64 worker on the AArch64 shadow engine (windows/build_aarch64.sh).
 [windows-arm64]
@@ -205,6 +212,7 @@ windows/aarch64_worker.c
 [linux-x86_64]
 linux/worker.c
 linux/broker.c
+linux/host_process.c
 linux/memory.c
 linux/program.c
 linux/thread.c

@@ -39,6 +39,13 @@ _Static_assert(sizeof(VersionDefinition) == 28,
                "vDSO ELF table layout");
 _Static_assert(sizeof(Vdso) <= VDSO_VVAR_OFFSET, "vDSO metadata fits before VDSO_VVAR_OFFSET");
 _Static_assert(VDSO_VVAR_OFFSET + sizeof(VdsoClockData) <= 4096, "vDSO + vvar fits in one 4 KiB page");
+// Frozen (refactor/11-snapshot.md, "兼容"): a snapshot keeps the page as the build that wrote it
+// built it, and the restoring build finds its stubs (guest_vdso_trap, guest_vdso_arm64_sigreturn)
+// and writes its data page (guest_vdso_set_clock) at these offsets.
+_Static_assert(offsetof(Vdso, code) == 176 && offsetof(Vdso, fast_clock) == 240, "the vDSO's code stays put");
+_Static_assert(offsetof(VdsoClockData, mult) == 8 && offsetof(VdsoClockData, mono_base_cnt) == 24 &&
+                   offsetof(VdsoClockData, rt_offset_ns) == 40 && offsetof(VdsoClockData, freq_hz) == 48,
+               "the vDSO data page's layout stays put");
 
 static uint32_t elf_hash(const char *name) {
     uint32_t hash = 0;
@@ -165,7 +172,7 @@ int guest_vdso_build(void *page, size_t page_size, GuestMachine machine, uint32_
     int arm = machine == GUEST_AARCH64;
     if (page_size < VDSO_VVAR_OFFSET + sizeof(VdsoClockData) || (!arm && machine != GUEST_X86_64))
         return -1;
-    if (!arm && trap != GUEST_VDSO_X86_SYSCALL && trap != GUEST_VDSO_X86_UD2) return -1;
+    if (!arm && trap != GUEST_VDSO_X86_SYSCALL) return -1;
     memset(page, 0, VDSO_VVAR_OFFSET + sizeof(VdsoClockData));
     Vdso *elf = page;
     elf->header = (ElfHeader){.ident = {0x7f, 'E', 'L', 'F', 2, 1, 1}, .type = ELF_DYN,

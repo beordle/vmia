@@ -17,6 +17,8 @@
 //   smoke child X    print "child X" and exit with status 3 when the thread is the process's first
 //                    (4 when not): what the process checks execute
 //   smoke pause      wait for a signal: a program other processes look at in /proc
+//   smoke sigchld N  N rounds of fork, _exit and waitpid; print how many SIGCHLDs arrived only
+//                    after the wait returned (a stress test of their order), exit 1 if any did
 //   smoke overlay    run the checks of a root file system that is an overlay (core/fs/overlayfs.h)
 //                    over the lower layer "smoke overlay-lower" makes; they change the overlay
 //   smoke overlay-lower DIR
@@ -174,6 +176,39 @@ static void check_code(void) {
     ok = ok && mprotect(flip, page, PROT_READ | PROT_EXEC) == 0 && call_generated(run) == 44;
     report("code-wx", ok, "a page made executable again ran its old code");
     munmap(flip, page);
+
+    // A dual-mapped JIT: one file mapped twice, written through the read-write view and run
+    // through the read-execute one. The writable view is made after the code first ran, then
+    // written again once more code ran. The file is below SMOKE_SHARED_DIR, as for the other
+    // shared file mappings (check_shared_mappings): a runtime may share only the pages of host
+    // files (the Windows worker's /tmp is a tmpfs of its own, which it cannot map MAP_SHARED).
+    const char *shared = getenv("SMOKE_SHARED_DIR");
+    char name[PATH_MAX];
+    snprintf(name, sizeof(name), "%s/smoke-dual.XXXXXX", shared && *shared ? shared : "/tmp");
+    int fd = mkstemp(name);
+    ok = fd >= 0 && unlink(name) == 0 && ftruncate(fd, (off_t)page) == 0;
+    unsigned char *rx = ok ? mmap(NULL, page, PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0) : MAP_FAILED;
+    unsigned char *rw = MAP_FAILED;
+    int values[3] = {0};
+    if (rx != MAP_FAILED) {
+        Generated dual = (Generated)(uintptr_t)rx;
+        unsigned char code[16] = {0};
+        emit_return(code, 41);
+        ok = pwrite(fd, code, sizeof(code), 0) == (ssize_t)sizeof(code);
+        values[0] = ok ? call_generated(dual) : 0;
+        rw = mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (rw != MAP_FAILED) {
+            emit_return(rw, 42);
+            values[1] = call_generated(dual);
+            emit_return(rw, 43);
+            values[2] = call_generated(dual);
+        }
+    }
+    report("code-dual-mapped", values[0] == 41 && values[1] == 42 && values[2] == 43,
+           "code written through one view ran old code through the other");
+    if (rw != MAP_FAILED) munmap(rw, page);
+    if (rx != MAP_FAILED) munmap(rx, page);
+    if (fd >= 0) close(fd);
 }
 
 // A transaction (RTM) that aborts goes on at XBEGIN's fallback, relative to XBEGIN as a branch is,
@@ -655,10 +690,104 @@ static pthread_mutex_t robust_lock;
 static void *lock_and_end(void *mutex) { return (void *)(intptr_t)pthread_mutex_lock(mutex); }
 
 // Whether a robust mutex reports its owner's death, and is usable again once made consistent.
-static int owner_died(pthread_mutex_t *mutex) {
-    if (pthread_mutex_lock(mutex) != EOWNERDEAD || pthread_mutex_consistent(mutex)) return 0;
+// `taken` is what taking it answered already (0: take it now).
+static int owner_died_taken(pthread_mutex_t *mutex, int taken) {
+    if (!taken) taken = pthread_mutex_lock(mutex);
+    if (taken != EOWNERDEAD || pthread_mutex_consistent(mutex)) return 0;
     if (pthread_mutex_unlock(mutex) || pthread_mutex_lock(mutex)) return 0;
     return !pthread_mutex_unlock(mutex);
+}
+
+static int owner_died(pthread_mutex_t *mutex) { return owner_died_taken(mutex, 0); }
+
+// A process-shared robust mutex in memory a fork child shares: anonymous, or, where the runtime has
+// no shared anonymous memory (the Windows worker), a file below SMOKE_SHARED_DIR, which every
+// process of the test sees. MAP_FAILED when neither works.
+static pthread_mutex_t *shared_robust_mutex(void) {
+    pthread_mutex_t *mutex = mmap(NULL, sizeof(*mutex), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (mutex == MAP_FAILED) {
+        const char *shared = getenv("SMOKE_SHARED_DIR");
+        char path[PATH_MAX];
+        snprintf(path, sizeof(path), "%s/smoke-robust.XXXXXX", shared && *shared ? shared : "/tmp");
+        int fd = mkstemp(path);
+        if (fd < 0) return MAP_FAILED;
+        if (!ftruncate(fd, sizeof(*mutex)))
+            mutex = mmap(NULL, sizeof(*mutex), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        close(fd);
+        unlink(path);
+        if (mutex == MAP_FAILED) return MAP_FAILED;
+    }
+    pthread_mutexattr_t attributes;
+    pthread_mutexattr_init(&attributes);
+    pthread_mutexattr_setpshared(&attributes, PTHREAD_PROCESS_SHARED);
+    pthread_mutexattr_setrobust(&attributes, PTHREAD_MUTEX_ROBUST);
+    if (pthread_mutex_init(mutex, &attributes)) {
+        munmap(mutex, sizeof(*mutex));
+        return MAP_FAILED;
+    }
+    return mutex;
+}
+
+// A child that takes `mutex` and waits to be killed, and the pipe end it says so on. Its pid, or -1.
+static pid_t lock_in_child(pthread_mutex_t *mutex, int *told) {
+    int ends[2];
+    if (pipe(ends)) return -1;
+    pid_t pid = fork();
+    if (pid == 0) {
+        close(ends[0]);
+        char locked = pthread_mutex_lock(mutex) == 0;
+        if (write(ends[1], &locked, 1) != 1) _exit(1);
+        for (;;) pause();
+    }
+    close(ends[1]);
+    char locked = 0;
+    if (pid > 0 && (read(ends[0], &locked, 1) != 1 || !locked)) {
+        kill(pid, SIGKILL);
+        waitpid(pid, NULL, 0);
+        pid = -1;
+    }
+    *told = ends[0];
+    return pid;
+}
+
+// The owner of a process-shared robust mutex is killed by `signal`. SIGKILL runs no code of the
+// owner's: the kernel walks its robust list all the same, before the parent's wait returns, so a
+// trylock right after the wait finds the mutex free with its owner dead. NULL, or what failed.
+static const char *owner_killed(pthread_mutex_t *mutex, int signal) {
+    int told;
+    pid_t pid = lock_in_child(mutex, &told);
+    if (pid < 0) return "the child did not take the mutex";
+    close(told);
+    kill(pid, signal);
+    if (exit_status(pid) != 128 + signal) return "the child did not die of the signal";
+    return owner_died_taken(mutex, pthread_mutex_trylock(mutex)) ? NULL : "no EOWNERDEAD right after the wait";
+}
+
+// The waiter, which owns the mutex once it has it: NULL, or what failed.
+static void *wait_for_mutex(void *mutex) {
+    struct timespec deadline;
+    clock_gettime(CLOCK_REALTIME, &deadline);
+    deadline.tv_sec += 3;
+    int taken = pthread_mutex_timedlock(mutex, &deadline);
+    if (taken == ETIMEDOUT) return "the waiter was not woken";
+    return owner_died_taken(mutex, taken) ? NULL : "the waiter did not get EOWNERDEAD";
+}
+
+// A thread of this process sleeps on the mutex when its owner, another process, is killed by
+// SIGKILL: the walk wakes it, and it takes the mutex with EOWNERDEAD.
+static const char *waiter_woken(pthread_mutex_t *mutex) {
+    int told;
+    pid_t pid = lock_in_child(mutex, &told);
+    if (pid < 0) return "the child did not take the mutex";
+    close(told);
+    pthread_t thread;
+    void *failed = "no waiter thread";
+    int waiting = !pthread_create(&thread, NULL, wait_for_mutex, mutex);
+    sleep_ms(200); // long enough for the thread to sleep on the word
+    kill(pid, SIGKILL);
+    int status = exit_status(pid);
+    if (waiting) pthread_join(thread, &failed);
+    return status != 128 + SIGKILL ? "the child did not die of SIGKILL" : failed;
 }
 
 static void *read_robust_head(void *head) {
@@ -709,28 +838,18 @@ static void check_futexes(void) {
     if (made && !pthread_create(&thread, NULL, lock_and_end, &robust_lock)) pthread_join(thread, &result);
     report("robust-mutex-thread", made && !result && owner_died(&robust_lock), "no EOWNERDEAD");
 
-    // A process-shared robust mutex in shared memory, whose owner process a signal ends.
-    pthread_mutex_t *shared = mmap(NULL, sizeof(*shared), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
-    pthread_mutexattr_init(&attributes);
-    pthread_mutexattr_setpshared(&attributes, PTHREAD_PROCESS_SHARED);
-    pthread_mutexattr_setrobust(&attributes, PTHREAD_MUTEX_ROBUST);
-    int ends[2];
-    made = shared != MAP_FAILED && !pthread_mutex_init(shared, &attributes) && !pipe(ends);
-    pid_t pid = made ? fork() : -1;
-    if (pid == 0) {
-        char locked = pthread_mutex_lock(shared) == 0;
-        if (write(ends[1], &locked, 1) != 1) _exit(1);
-        for (;;) pause();
-    }
-    char locked = 0;
-    int held = pid > 0 && read(ends[0], &locked, 1) == 1 && locked;
-    if (pid > 0) kill(pid, SIGTERM);
-    int status = exit_status(pid);
-    report("robust-mutex-process", held && status == 128 + SIGTERM && owner_died(shared), "no EOWNERDEAD");
-    if (made) {
-        close(ends[0]);
-        close(ends[1]);
-    }
+    // A process-shared robust mutex in shared memory, whose owner process a signal ends: one it
+    // could catch (SIGTERM's default action), and SIGKILL, which runs nothing of it.
+    pthread_mutex_t *shared = shared_robust_mutex();
+    char detail[128] = "no shared memory";
+    const char *failed = shared == MAP_FAILED ? detail : NULL;
+    if (!failed && (failed = owner_killed(shared, SIGTERM)))
+        snprintf(detail, sizeof(detail), "SIGTERM: %s", failed);
+    if (!failed && (failed = owner_killed(shared, SIGKILL)))
+        snprintf(detail, sizeof(detail), "SIGKILL: %s", failed);
+    report("robust-mutex-process", !failed, detail);
+    failed = shared == MAP_FAILED ? "no shared memory" : waiter_woken(shared);
+    report("robust-mutex-process-waiter", !failed, failed ? failed : "");
     if (shared != MAP_FAILED) munmap(shared, sizeof(*shared));
 
     // get_robust_list: the calling thread's, and another thread's by its tid. (musl registers the
@@ -1553,13 +1672,13 @@ static void check_signals(void) {
     sigprocmask(SIG_SETMASK, NULL, &mask);
     report("signal-siglongjmp", escaped && !sigismember(&mask, SIGUSR2), "siglongjmp");
 
-    // SIGCHLD reaches its handler when a child ends.
+    // SIGCHLD reaches its handler when a child ends, by the time the wait that reaps the child
+    // returns: Linux makes it pending before the child can be waited for.
     catch_with(SIGCHLD, on_signal, SA_RESTART);
     caught = 0;
     pid_t pid = fork();
     if (pid == 0) _exit(0);
     int status = exit_status(pid);
-    for (int i = 0; i < 1000 && !caught; ++i) sched_yield();
     report("signal-sigchld", status == 0 && caught == 1 && caught_signal == SIGCHLD && caught_code == CLD_EXITED &&
                              caught_pid == pid, "SIGCHLD");
     signal(SIGCHLD, SIG_DFL);
@@ -1779,6 +1898,160 @@ static void check_async_io(void) {
     close(pair[1]);
     drain_signals(&io);
     sigprocmask(SIG_SETMASK, &mask, NULL);
+}
+
+// ---- Leases ---------------------------------------------------------------------------------------
+
+static int open_refused_now(const char *path) {
+    int fd = open(path, O_WRONLY | O_NONBLOCK);
+    return fd == -1 && errno == EWOULDBLOCK;
+}
+
+static int open_for_reading(const char *path) {
+    int fd = open(path, O_RDONLY | O_NONBLOCK);
+    return fd >= 0 && close(fd) == 0;
+}
+
+static int open_read_refused_now(const char *path) {
+    int fd = open(path, O_RDONLY | O_NONBLOCK);
+    return fd == -1 && errno == EWOULDBLOCK;
+}
+
+// F_SETLEASE and F_GETLEASE (core/lease.h): which opens a lease allows, and how another process's
+// open breaks it: the holder gets SIGIO, or the F_SETSIG signal with si_code POLL_MSG and the
+// descriptor, and the opener waits until the holder lets go (or fails at once with O_NONBLOCK).
+static void check_leases(void) {
+    const char *shared = getenv("SMOKE_SHARED_DIR");
+    char base[PATH_MAX], path[PATH_MAX + 8];
+    snprintf(base, sizeof(base), "%s/smoke-lease.XXXXXX", shared && *shared ? shared : "/tmp");
+    if (!mkdtemp(base)) {
+        report("lease-directory", 0, "mkdtemp below the shared directory");
+        return;
+    }
+    snprintf(path, sizeof(path), "%s/file", base);
+    close(open(path, O_WRONLY | O_CREAT, 0600));
+    int rt = SIGRTMIN + 4;
+    sigset_t io, mask;
+    sigemptyset(&io);
+    sigaddset(&io, SIGIO);
+    sigaddset(&io, rt);
+    sigprocmask(SIG_BLOCK, &io, &mask);
+    struct timespec patience = {5, 0};
+    siginfo_t info;
+
+    // A read lease: set, read back, removed; it takes the description's owner when it has none,
+    // and removing it clears the owner. A read open does not break it; a write open does.
+    int reader = open(path, O_RDONLY);
+    int set = fcntl(reader, F_SETLEASE, F_RDLCK) == 0 && fcntl(reader, F_GETLEASE) == F_RDLCK &&
+              fcntl(reader, F_GETOWN) == getpid();
+    int readers_welcome = in_child(open_for_reading, path) && fcntl(reader, F_GETLEASE) == F_RDLCK;
+    int writer_refused = in_child(open_refused_now, path);
+    int signal = sigtimedwait(&io, &info, &patience);
+    int pending = fcntl(reader, F_GETLEASE) == F_UNLCK; // what it must become
+    int removed = fcntl(reader, F_SETLEASE, F_UNLCK) == 0 && fcntl(reader, F_GETOWN) == 0;
+    errno = 0;
+    int none = fcntl(reader, F_SETLEASE, F_UNLCK) == -1 && errno == EAGAIN;
+    report("lease-read", set && readers_welcome && removed && none, "F_SETLEASE F_RDLCK, F_GETLEASE, F_UNLCK");
+    report("lease-read-break", writer_refused && signal == SIGIO && info.si_code == SI_KERNEL && pending,
+           "a write open breaks a read lease with SIGIO");
+    drain_signals(&io);
+
+    // A write lease needs the description to be the file's only one; a read lease, a file that
+    // nothing has open for writing.
+    int writer = open(path, O_RDWR);
+    errno = 0;
+    int busy = fcntl(writer, F_SETLEASE, F_WRLCK) == -1 && errno == EAGAIN;
+    errno = 0;
+    int written = fcntl(writer, F_SETLEASE, F_RDLCK) == -1 && errno == EAGAIN;
+    close(reader);
+    int alone = fcntl(writer, F_SETLEASE, F_WRLCK) == 0 && fcntl(writer, F_GETLEASE) == F_WRLCK;
+    report("lease-write", busy && written && alone, "F_SETLEASE F_WRLCK with and without other opens");
+
+    // A read open breaks it too, to a read lease, with the F_SETSIG signal naming the descriptor;
+    // a blocking open waits until the holder removes it.
+    int sig = fcntl(writer, F_SETSIG, rt) == 0;
+    int reader_refused = in_child(open_read_refused_now, path);
+    signal = sigtimedwait(&io, &info, &patience);
+    int downgrading = fcntl(writer, F_GETLEASE) == F_RDLCK;
+    report("lease-write-break",
+           sig && reader_refused && signal == rt && info.si_code == POLL_MSG && info.si_fd == writer && downgrading,
+           "a read open breaks a write lease with the F_SETSIG signal");
+    pid_t pid = fork();
+    if (pid == 0) _exit(open(path, O_RDONLY) >= 0 ? 0 : 1);
+    sleep_ms(300);
+    int blocked = waitpid(pid, NULL, WNOHANG) == 0;
+    int let_go = fcntl(writer, F_SETLEASE, F_UNLCK) == 0;
+    report("lease-wait", blocked && let_go && exit_status(pid) == 0, "an open waits for the holder to let go");
+    close(writer);
+    drain_signals(&io);
+    sigprocmask(SIG_SETMASK, &mask, NULL);
+
+    char text[32] = "";
+    int time_file = open("/proc/sys/fs/lease-break-time", O_RDONLY);
+    ssize_t got = time_file >= 0 ? read(time_file, text, sizeof(text) - 1) : -1;
+    if (time_file >= 0) close(time_file);
+    report("lease-break-time", got > 0 && atoi(text) > 0, "/proc/sys/fs/lease-break-time");
+    unlink(path);
+    rmdir(base);
+}
+
+// ---- Errors Linux reports -----------------------------------------------------------------------
+
+static volatile sig_atomic_t resethand_signal;
+static void on_resethand(int signal, siginfo_t *info, void *context) {
+    (void)info;
+    (void)context;
+    resethand_signal = signal;
+}
+
+// What LTP's sigaction01, msync03, recv01, recvfrom01, send01, sendto01 and listen01 ask.
+static void check_errors(void) {
+    // SA_RESETHAND resets the handler on delivery and keeps the flags.
+    struct sigaction action = {.sa_sigaction = on_resethand, .sa_flags = SA_SIGINFO | SA_RESETHAND}, now;
+    sigemptyset(&action.sa_mask);
+    int handled = sigaction(SIGUSR1, &action, NULL) == 0 && raise(SIGUSR1) == 0 && resethand_signal == SIGUSR1 &&
+                  sigaction(SIGUSR1, NULL, &now) == 0 && now.sa_handler == SIG_DFL &&
+                  (now.sa_flags & SA_SIGINFO) && (now.sa_flags & SA_RESETHAND);
+    report("sigaction-resethand", handled, "SA_RESETHAND kept SA_SIGINFO and reset the handler");
+    signal(SIGUSR1, SIG_DFL);
+
+    // msync(MS_INVALIDATE) on locked memory is EBUSY.
+    long page = sysconf(_SC_PAGESIZE);
+    void *locked = mmap(NULL, (size_t)page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_LOCKED, -1, 0);
+    if (locked == MAP_FAILED) {
+        printf("skip msync-locked: MAP_LOCKED refused (errno %d)\n", errno);
+    } else {
+        errno = 0;
+        int busy = msync(locked, (size_t)page, MS_INVALIDATE) == -1 && errno == EBUSY;
+        report("msync-locked", busy && msync(locked, (size_t)page, MS_SYNC) == 0, "msync(MS_INVALIDATE) EBUSY");
+        munmap(locked, (size_t)page);
+    }
+
+    // A socket call on a file that is not a socket is ENOTSOCK.
+    int null = open("/dev/null", O_RDWR);
+    char byte = 0;
+    int notsock = null >= 0;
+    errno = 0;
+    notsock = notsock && recv(null, &byte, 1, 0) == -1 && errno == ENOTSOCK;
+    errno = 0;
+    notsock = notsock && send(null, &byte, 1, 0) == -1 && errno == ENOTSOCK;
+    errno = 0;
+    notsock = notsock && sendto(null, &byte, 1, 0, NULL, 0) == -1 && errno == ENOTSOCK;
+    errno = 0;
+    notsock = notsock && listen(null, 1) == -1 && errno == ENOTSOCK;
+    close(null);
+    report("socket-notsock", notsock, "recv, send, sendto and listen on /dev/null");
+
+    // Without urgent data, recv(MSG_OOB) is EINVAL at once; an empty error queue is EAGAIN.
+    int pair[2];
+    tcp_pair(pair);
+    errno = 0;
+    int oob = recv(pair[0], &byte, 1, MSG_OOB) == -1 && errno == EINVAL;
+    errno = 0;
+    int queue = recv(pair[0], &byte, 1, MSG_ERRQUEUE) == -1 && errno == EAGAIN;
+    report("recv-oob-errqueue", oob && queue, "recv MSG_OOB EINVAL, MSG_ERRQUEUE EAGAIN");
+    close(pair[0]);
+    close(pair[1]);
 }
 
 // ---- Signals to threads that compute, and execve with threads ---------------------------------
@@ -2440,8 +2713,32 @@ static int run_child(const char *what) {
     return tid == pid && taken == SIGUSR1 ? 3 : 4;
 }
 
+// smoke sigchld N: N times, a child that exits at once and the parent's waitpid, after which the
+// child's SIGCHLD must have reached its handler. Prints how many arrived late (after the wait
+// returned) or never; exit status 0 when none did.
+static int run_sigchld_race(int rounds) {
+    catch_with(SIGCHLD, on_signal, SA_RESTART);
+    int late = 0, missing = 0, failed = 0;
+    for (int round = 0; round < rounds; ++round) {
+        caught = 0;
+        pid_t pid = fork();
+        if (pid == 0) _exit(0);
+        if (exit_status(pid) != 0) {
+            ++failed;
+            continue;
+        }
+        if (caught == 1 && caught_pid == pid) continue;
+        ++late;
+        for (int i = 0; i < 100000 && !caught; ++i) sched_yield();
+        if (!caught) ++missing;
+    }
+    printf("sigchld: %d rounds, %d late (%d never arrived), %d failed waits\n", rounds, late, missing, failed);
+    return late || failed;
+}
+
 int main(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[1], "exit")) return atoi(argv[2]);
+    if (argc == 3 && !strcmp(argv[1], "sigchld")) return run_sigchld_race(atoi(argv[2]));
     if (argc == 2 && !strcmp(argv[1], "isa")) return run_isa_instructions();
     if (argc == 2 && !strcmp(argv[1], "xstate")) return run_xstate();
     if (argc == 2 && !strcmp(argv[1], "insn")) return run_policed_instructions();
@@ -2470,9 +2767,11 @@ int main(int argc, char **argv) {
     check_proc_processes();
     check_events();
     check_locks();
+    check_leases();
     check_shared_mappings();
     check_signals();
     check_async_io();
+    check_errors();
     check_futexes();
     check_terminal();
     check_kicks();
