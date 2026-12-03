@@ -57,6 +57,8 @@ sh "$runtime/linux/build.sh" "$out"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/escape.c" -o "$out/escape"
 # Credentials, ownership and permissions (runtime/refactor/15-credentials.md).
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/cred.c" -o "$out/cred"
+# Process creation under load: fork, exec, vfork and posix_spawn, many times over.
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/spawn.c" -o "$out/spawn"
 # A jobserver loop as GNU make's: waits with pselect6's, ppoll's and epoll_pwait's mask.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/jobserver.c" -o "$out/jobserver"
 # The vDSO's clocks against the system calls (core/vdso.h).
@@ -169,6 +171,7 @@ expect_line() { # name stdout|stderr pattern
 for program in smoke smoke_pie smoke_dynamic; do
     expect "$program-host" 0 env SMOKE_ENV=yes "$out/$program"
 done
+expect spawn-host 0 "$out/spawn"
 
 # Every engine runs the same programs (runtime/linux/engine.h).
 for engine in shadow aot; do
@@ -185,6 +188,8 @@ for engine in shadow aot; do
         # A fault with no guest handler ends the process with SIGSEGV, as on Linux.
         expect "$test_name-fault" 139 sh -c 'ELFRUN_ENGINE=$1 "$2" "$3" fault; exit $?' sh "$engine" "$worker" "$out/$program"
     done
+    expect "$engine-spawn" 0 run "$worker" "$out/spawn"
+    expect_line "$engine-spawn" stdout PASSED
 done
 
 # POSIX shared memory on the instance's /dev/shm: shm_open, O_EXCL, MAP_SHARED shared with fork

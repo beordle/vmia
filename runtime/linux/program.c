@@ -89,7 +89,7 @@ int linux_program_install(LinuxAddressSpace *space, LinuxPreparedProgram *prepar
     // interpreter and the vDSO top-down below the stack.
     int64_t stack = linux_memory_map_stack(space, MM_STACK_BYTES);
     if (stack < 0) return (int)stack;
-    int64_t bias = load_elf(space, exec->data, &program->image, MM_ARENA_PROGRAMS);
+    int64_t bias = load_elf(space, exec->contents.data, &program->image, MM_ARENA_PROGRAMS);
     if (bias < 0) return (int)bias;
     *out = (LinuxProgram){.entry = program->image.entry.value, .images = prepared->images};
     space->brk_start = space->brk = image_end(space, &program->image, (uint64_t)bias);
@@ -98,7 +98,7 @@ int linux_program_install(LinuxAddressSpace *space, LinuxPreparedProgram *prepar
     GuestAddress interpreter_base = {0};
     int64_t interpreter_bias = 0;
     if (program->image.interpreter) {
-        interpreter_bias = load_elf(space, program->interpreter_data, &program->interpreter, 0);
+        interpreter_bias = load_elf(space, program->interpreter_contents.data, &program->interpreter, 0);
         if (interpreter_bias < 0) return (int)interpreter_bias;
         out->entry = program->interpreter.entry.value;
     }
@@ -120,5 +120,6 @@ int linux_program_install(LinuxAddressSpace *space, LinuxPreparedProgram *prepar
                             &sp))
         return -LINUX_E2BIG;
     out->sp = sp.value;
+    kernel_program_loaded(program);
     return 0;
 }

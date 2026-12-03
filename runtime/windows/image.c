@@ -141,11 +141,11 @@ int windows_image_build(const WindowsLoader *loader, KernelProgram *program, Win
                         unsigned char *stack, GuestAddress *entry, GuestAddress *sp) {
     const KernelExec *exec = &program->exec;
     // The program goes where the layout puts programs (core/mm.h), its interpreter anywhere.
-    int error = map_elf(loader, exec->data, &program->image, image, MM_ARENA_PROGRAMS, NULL);
+    int error = map_elf(loader, exec->contents.data, &program->image, image, MM_ARENA_PROGRAMS, NULL);
     GuestAddress interpreter_base = {0};
     *entry = program->image.entry;
     if (!error && program->image.interpreter) {
-        error = map_elf(loader, program->interpreter_data, &program->interpreter, image, 0, &interpreter_base);
+        error = map_elf(loader, program->interpreter_contents.data, &program->interpreter, image, 0, &interpreter_base);
         *entry = program->interpreter.entry;
     }
     if (!error) error = install_vdso(loader, image);

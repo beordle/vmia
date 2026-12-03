@@ -45,7 +45,7 @@ Three rules follow, and every host meets them:
 | Membership | host descendancy: the broker is the host's child subreaper (`PR_SET_CHILD_SUBREAPER`), so every process the instance ever forks stays a descendant of it, orphans included | a job object: the first worker is assigned to it before it runs (created suspended); every process a member creates joins it, and no breakaway is allowed; `IsProcessInJob` | the members' process groups and their lifetime sockets (`Member` in `macos/instance.c`) |
 | Channel | an inherited `AF_UNIX` `SOCK_SEQPACKET` socketpair end, shared by all members; each request carries its own reply socket (`SCM_RIGHTS`) | a named pipe that each member opens for itself; its name (128 random bits) comes to the worker in its options and to a fork child in the fork snapshot; the pipe's DACL grants the instance's AppContainer SID, label low integrity | an inherited `SOCK_DGRAM` socketpair end (`BROKER_FD`), with a reply socket per request (`ipc_call_fds`) |
 | Sender authentication | `SO_PASSCRED` on the broker's end: the kernel attaches each message's sender pid (`SCM_CREDENTIALS`), which the sender cannot forge; then the descendancy check | `GetNamedPipeClientProcessId` on the member's own pipe instance, then `IsProcessInJob` | the channel is the capability (Darwin attaches no credentials to datagrams); `getpeereid` on the supervisor's control socket |
-| Lifetime | members poll their channel end: the broker's end closing is `POLLHUP`, and the worker's broker thread ends the process | the job is created with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` and only the broker holds its handle: the host kills every member when the broker goes | the lifetime socketpair (`WORKER_LIFETIME_FD`) |
+| Lifetime | each member holds the read end of a pipe only the broker writes to, with `O_ASYNC` and `F_SETSIG` `SIGKILL`: the host kills the member when the broker's end closes | the job is created with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` and only the broker holds its handle: the host kills every member when the broker goes | the lifetime socketpair (`WORKER_LIFETIME_FD`) |
 | Services now | none (new) | none (new) | the guest's host directories (`rootfs_serve`), process groups, sessions and terminals (`instance_jobs_serve`), Unix socket names (`local_namespace`) |
 
 So macOS needs no second concept: its supervisor is the broker, its rootfs channel is the
@@ -281,10 +281,15 @@ difference: `IsProcessInJob` fails with `PROCESS_QUERY_LIMITED_INFORMATION` and 
 
 ## 7. Lifetime, and who reports a dead process
 
-**Broker death is instance death.** Linux: every member's worker runs a broker thread blocked in
-`poll` on its channel end; `POLLHUP` means the broker is gone, and the thread ends the process
-(`_exit`, status 128 + `SIGKILL`). The broker never writes to the shared channel, so the thread
-reads nothing and steals nothing. A member stopped by a host `SIGSTOP` goes when continued.
+**Broker death is instance death.** Linux: every member holds the read end of a pipe whose only
+writer is the broker (`linux_broker_watch`). Each member opens its own description of it
+(through `/proc/self/fd`, since the `O_ASYNC` owner is per description) with `O_ASYNC`,
+`F_SETOWN` its own pid and `F_SETSIG` `SIGKILL`: when the broker's end closes, the host kernel
+sends the member `SIGKILL` itself, so no thread of the worker waits for it and a fork costs no
+thread start. A member that forks re-arms the watch for its child, and one that finds the pipe
+already hung up ends at once. Where the host refuses (no `/proc`), a thread blocked in `poll`
+does the same, ending the process with `_exit`, status 128 + `SIGKILL`. A member stopped by a
+host `SIGSTOP` goes when continued.
 Windows: kill on job close. macOS: the lifetime socket.
 
 **Who reports a dead host process.** The FUSE design introduces one fan-out,
@@ -339,7 +344,10 @@ time the wait returns, as on Linux.
 On Linux, a reporter reaps a member that ended only once the member's keeper has walked the
 robust futex lists it left (`linux_reap_child`, `kernel_instance_process_ending`;
 linux/host_process.h). The keeper is a host process in the worker's address space (clone with
-`CLONE_VM`), so the worker's memory outlives a `SIGKILL`; a zombie's memory is gone even to a
+`CLONE_VM`), so the worker's memory outlives a `SIGKILL`. Only a worker whose guest has a
+shared mapping starts one (`keep_shared_memory` in linux/worker.c: as it maps one, as it forks
+with one, as it is restored), since a robust mutex in private memory has no waiter left once its
+process is gone; a reporter with no keeper registered reaps at once. A zombie's memory is gone even to a
 parent that waits with `WNOWAIT`, so `process_vm_readv` from the broker cannot stand in. The
 broker adopts and reaps the keepers as it does any orphan; their deaths change nothing in the
 table.
