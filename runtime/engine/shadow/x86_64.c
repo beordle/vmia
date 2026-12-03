@@ -1564,6 +1564,8 @@ void x86_shadow_print_stats(void) {
             (unsigned long long)s.shadow_bytes_used,
             (unsigned long long)s.bank_bytes_reserved, (unsigned long long)s.bank_bytes_committed,
             (unsigned long long)s.metadata_bytes, (unsigned long long)sizeof(x86_shadow_table));
+    // The host may end the process right after (ExitProcess), with stderr buffered.
+    fflush(stderr);
 }
 
 void x86_shadow_save_context(GuestContext *regs, X86ThreadState *state) {

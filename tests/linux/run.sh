@@ -315,7 +315,7 @@ for engine in shadow aot; do
     expect "$engine-jit-churn" 0 env ELFRUN_ENGINE=$engine ELFRUN_SHADOW_BANKS=6:65536 ELFRUN_SHADOW_STATS=1 \
         "$worker" "$out/jit" churn
     expect_line "$engine-jit-churn" stdout 'ok churn 20000'
-    expect_line "$engine-jit-churn" stderr 'recycles=[1-9]'
+    expect_line "$engine-jit-churn" stderr '.* recycles=[1-9][0-9]* .*'
     # Signals interrupt translations anywhere, also where they keep guest registers below RSP or on
     # the guest's stack; code another thread rewrites is never run as it was before (the page is
     # watched before its bytes are read).
