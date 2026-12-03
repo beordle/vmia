@@ -183,8 +183,17 @@ int kernel_signal_queue_take(KernelSignalQueue *queue, uint64_t wanted, LinuxSig
     return signal;
 }
 
+// Writes only what holds something: a fork child clears its queues as it starts, and each page
+// it writes is a copy of its parent's (a queue is some 14 KiB, nearly always empty).
 void kernel_signal_queue_clear(KernelSignalQueue *queue) {
-    memset(queue, 0, sizeof(*queue));
+    atomic_store(&queue->set, 0);
+    atomic_store(&queue->queued, 0);
+    atomic_store(&queue->order, 0);
+    atomic_store(&queue->taking, 0);
+    for (size_t index = 0; index < 64; ++index)
+        if (atomic_load(&queue->slot[index].state) != ENTRY_FREE) atomic_store(&queue->slot[index].state, ENTRY_FREE);
+    for (size_t index = 0; index < KERNEL_SIGNAL_QUEUE_EXTRA; ++index)
+        if (atomic_load(&queue->extra[index].state) != ENTRY_FREE) atomic_store(&queue->extra[index].state, ENTRY_FREE);
 }
 
 void kernel_signal_queue_each(const KernelSignalQueue *queue,

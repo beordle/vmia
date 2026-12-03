@@ -189,21 +189,44 @@ int guest_fd_install_file(GuestFdTable *table, int fd, GuestFileDescription *fil
     return install(table, fd, file, flags);
 }
 
+int guest_fd_next(const GuestFdTable *table, int fd) {
+    if (fd < 0) fd = 0;
+    for (unsigned word = (unsigned)fd >> 6; word < GUEST_FD_BITMAP_WORDS; ++word) {
+        uint64_t bits = table->used_bitmap[word];
+        if (word == (unsigned)fd >> 6) bits &= ~UINT64_C(0) << ((unsigned)fd & 63u);
+        if (bits) return (int)(word * 64u + (unsigned)__builtin_ctzll(bits));
+    }
+    return -1;
+}
+
+// These touch the entries in use only, through the bitmap: a table is 64 KiB, of which a process
+// uses the first few slots, and a vfork parent's table is written while the pages of the process
+// that the host just forked from it are shared and each write copies one (core/vfork.h).
+
 void guest_fd_table_copy(const GuestFdTable *table, GuestFdTable *copy) {
-    *copy = *table;
-    for (int fd = 0; fd < GUEST_FD_LIMIT; ++fd)
-        if (copy->entries[fd].file) guest_file_retain(copy->entries[fd].file);
+    memcpy(copy->used_bitmap, table->used_bitmap, sizeof(copy->used_bitmap));
+    copy->soft_limit = table->soft_limit;
+    copy->on_file_destroy = table->on_file_destroy;
+    for (int fd = guest_fd_next(table, 0); fd >= 0; fd = guest_fd_next(table, fd + 1)) {
+        copy->entries[fd] = table->entries[fd];
+        guest_file_retain(copy->entries[fd].file);
+    }
 }
 
 void guest_fd_table_close_all(GuestFdTable *table) {
-    for (int fd = 0; fd < GUEST_FD_LIMIT; ++fd)
-        if (table->entries[fd].file) guest_fd_close(table, fd);
+    for (int fd = guest_fd_next(table, 0); fd >= 0; fd = guest_fd_next(table, fd + 1)) guest_fd_close(table, fd);
 }
 
 void guest_fd_table_restore(GuestFdTable *table, GuestFdTable *saved) {
     guest_fd_table_close_all(table);
-    *table = *saved;
-    *saved = (GuestFdTable){0};
+    for (int fd = guest_fd_next(saved, 0); fd >= 0; fd = guest_fd_next(saved, fd + 1)) {
+        table->entries[fd] = saved->entries[fd];
+        saved->entries[fd] = (GuestFdEntry){0};
+    }
+    memcpy(table->used_bitmap, saved->used_bitmap, sizeof(table->used_bitmap));
+    memset(saved->used_bitmap, 0, sizeof(saved->used_bitmap));
+    table->soft_limit = saved->soft_limit;
+    table->on_file_destroy = saved->on_file_destroy;
 }
 
 void guest_fd_close_on_exec(GuestFdTable *table) {
