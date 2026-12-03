@@ -85,8 +85,8 @@ The vDSO costs little here: it is built once per worker and copied.
 A vfork child runs on its parent's thread, in its parent's worker, until execve or `_exit`
 (core/vfork.h). At execve, `exec_program` forks the host for real, and the child resets its
 memory in place. The worker binary is never started again. So vfork+exec costs what fork+exec
-does, plus saving and restoring the parent's state: registers, mask, dispositions and the 64 KiB
-descriptor table. posix_spawn is vfork+exec plus the child's file actions and its resetting of
+does, plus giving the child a process of its own: registers, mask and dispositions saved, and a
+copy of the 64 KiB descriptor table. posix_spawn is vfork+exec plus the child's file actions and its resetting of
 signal dispositions.
 
 After a vfork child is done, and after every execve, the core routes all 64 signals again
@@ -216,8 +216,9 @@ holds the process's identity, not only that thread's. That covers `KernelProcess
 descriptor table, the dispositions, the working directory and the umask. A sibling thread's
 `waitpid` for its own child then fails with `ECHILD`. tests/linux/spawn.c saw this about one run
 in ten when one thread forked while another called `posix_spawn`, with the base tree as well. It
-is recorded in 90-known-defects.md. spawn.c's `threads` check leaves vfork out until it is
-fixed.
+was recorded in 90-known-defects.md and is fixed now: the vfork child is a process of its own
+(core/vfork.c, `kernel_vfork_split`), and spawn.c's `threads` check runs vfork and posix_spawn
+too.
 
 ## Windows
 

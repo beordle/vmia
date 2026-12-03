@@ -73,6 +73,10 @@ enum {
     // returns it until the notice is out, as Linux's parent has the signal pending by the time its
     // wait sees the zombie.
     KERNEL_PID_NOTICE_PENDING = 64,
+    // A vfork child that runs on host thread `host_thread` of its parent's host process
+    // (core/vfork.h, kernel_vfork_split): a signal for the process goes to that thread. Cleared
+    // when it gets a host process of its own (kernel_ptable_set_host).
+    KERNEL_PID_VFORK = 128,
 };
 
 // One process or thread. A process record stands for the thread group and for its first
@@ -325,6 +329,7 @@ typedef struct {
     uint32_t uid, suid;
     int32_t sid;
     int32_t tgid; // its process
+    int vfork;    // a process that is a vfork child on host thread `host_thread` (KERNEL_PID_VFORK)
 } KernelSignalTarget;
 
 // The processes kill(pid) from process `caller` reaches: `pid` itself, 0 for the caller's group, -1

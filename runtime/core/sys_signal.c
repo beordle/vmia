@@ -2,6 +2,7 @@
 #include "errno_map.h"
 #include "sys_process.h"
 #include "sys_cred.h"
+#include "vfork.h"
 #include "waiter.h"
 #include "../abi/guest_abi.h"
 
@@ -69,7 +70,10 @@ static void route(KernelProcess *process, int signal) {
     // A host that leaves stops to the kernel catches SIGCONT, which continues a stopped process
     // whatever its disposition ("Stops").
     int always = signal == SIGCONT_ && process->host && process->host->proc && process->host->proc->job_stopped;
-    tell_host(process, signal, ignored && !(caught & bit) && !always ? HOST_SIGNAL_IGNORE : HOST_SIGNAL_CATCH);
+    // Two processes in one host process (a vfork child on a thread of its parent: core/vfork.h):
+    // the host catches what either may take, and each process's own dispositions decide.
+    int shared = process->vfork_children || process->shared_locks;
+    tell_host(process, signal, ignored && !(caught & bit) && !always && !shared ? HOST_SIGNAL_IGNORE : HOST_SIGNAL_CATCH);
     unlock_routes(process);
 }
 
@@ -415,14 +419,16 @@ static int enter_handler(KernelTask *task, GuestContext *regs, int signal, const
     return 0;
 }
 
-// Process-directed signals that arrived at threads blocking them: each goes to one thread that
-// does not block it, which is interrupted to take it. The caller delivers its own signals first;
-// the thread list is under the SIGNAL class's locks, which it adds to what it holds.
-static void forward(KernelTask *task) {
-    KernelProcess *process = task->process;
+// Process-directed signals of `process` that arrived at threads blocking them: each goes to one
+// thread that does not block it, which is interrupted to take it. The caller delivers its own
+// signals first; the thread list is under the SIGNAL class's locks, which it adds to what it
+// holds. `task` is a thread of `process`, or the thread a vfork child of it runs on, which the host
+// gave a signal of its parent (core/vfork.h): that thread takes none of them.
+static void forward(KernelTask *task, KernelProcess *process) {
     if (!atomic_exchange_explicit(&process->forward_signals, 0, memory_order_acq_rel)) return;
     kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
-    uint64_t waiting = kernel_signal_queue_pending(&process->shared_pending) & task->signal_mask;
+    uint64_t waiting = kernel_signal_queue_pending(&process->shared_pending) &
+                       (task->process == process ? task->signal_mask : ~UINT64_C(0));
     for (KernelTask *other = process->tasks; other && waiting; other = other->next_task) {
         if (other == task || other->exiting || !(waiting & ~other->signal_mask)) continue;
         waiting &= other->signal_mask;
@@ -469,7 +475,9 @@ static void deliver(KernelTask *task, GuestContext *regs, uint64_t number, int i
         kernel_signal_swap_mask(task, task->saved_mask);
         task->has_saved_mask = 0;
     }
-    forward(task);
+    forward(task, process);
+    for (KernelProcess *parent = kernel_vfork_parent(process); parent; parent = kernel_vfork_parent(parent))
+        forward(task, parent);
 }
 
 void kernel_syscall_exit(KernelTask *task, uint64_t number, int64_t result) {
@@ -527,8 +535,10 @@ static int stopped(const KernelTask *other, KernelStopHow how) {
     return how == KERNEL_STOP_PARK && (other->parked || other->exiting);
 }
 
-// Whether every thread of the process but `task` is stopped.
+// Whether every thread of the process but `task` is stopped. A thread that runs a vfork child is
+// back first: the child runs in the process's memory (core/vfork.h).
 static int all_stopped(const KernelTask *task, KernelStopHow how) {
+    if (task->process->vfork_children) return 0;
     for (const KernelTask *other = task->process->tasks; other; other = other->next_task)
         if (other != task && !stopped(other, how)) return 0;
     return 1;

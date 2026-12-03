@@ -55,8 +55,18 @@ typedef struct KernelProcess {
     // Its signalfds (core/signalfd.h), which take its signals; a spin lock guards the list.
     struct KernelSignalfd *signalfds;
     _Atomic uint32_t signalfds_lock;
-    // The parents of the vfork child that runs in this process now, innermost first (core/vfork.h).
+    // A vfork child (core/vfork.h): what its thread was as the parent, with the parent's process
+    // (kernel_vfork_split); or, on a host whose vfork child takes over its parent's process
+    // (kernel_vfork_start), the parents of the child that runs in this process now, innermost
+    // first. NULL otherwise.
     struct KernelVfork *vfork;
+    // How many of its threads run a vfork child of their own now (kernel_vfork_split): an execve
+    // of another thread, or a snapshot's freeze, waits for them to be back (they share memory).
+    // Under the locks of the SIGNAL class.
+    unsigned vfork_children;
+    // A vfork child's process runs in its parent's memory, under its parent's locks: these, which
+    // kernel_lock_acquire takes in place of `locks`. NULL otherwise.
+    struct KernelLocks *shared_locks;
     // Its threads, linked through KernelTask.next_task, as far as the host lists them
     // (kernel_task_link): the threads a process-directed signal is passed on to and the ones
     // execve ends. Under the locks of the SIGNAL class (core/kernel_lock.h: `big`, or `files` in

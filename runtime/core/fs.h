@@ -274,6 +274,14 @@ int kernel_files_install(GuestFdTable *table, KernelOpened *opened, uint64_t kfl
 // with the process's files as the child has them. Each open file description is told once,
 // however many descriptors refer to it; in the child, the descriptors of one that fails close.
 void kernel_files_after_fork(KernelFiles *files, int in_child);
+// A process of its own in the same host process (a vfork child: core/vfork.h): `copy` gets the
+// mount table, working directory (a reference of its own) and umask of `files`, with descriptor
+// table `table`; the mounts the instance's namespace made it attaches anew. kernel_files_release
+// gives back what a copy holds. kernel_files_move gives `to` (with its own descriptor table) what
+// `from` holds, letting go of what `to` held, and leaves `from` holding nothing.
+void kernel_files_copy(const KernelFiles *files, KernelFiles *copy, GuestFdTable *table);
+void kernel_files_release(KernelFiles *files);
+void kernel_files_move(KernelFiles *to, KernelFiles *from);
 // Before the host's fork, in the parent, with the child's guest pid (KernelFileOps.fork_prepare):
 // each open file description once. With `undo`, after a fork that failed. 0, or the first
 // failure (-ENFILE: the instance's table of holders is full) with nothing left prepared.

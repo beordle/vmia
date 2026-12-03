@@ -79,10 +79,13 @@ int64_t kernel_clone_task(KernelTask *task, const KernelCloneArgs *request, int 
         kernel_ptable_set_host(table, id, 0, made);
     } else if (flags & KERNEL_CLONE_VM) {
         // A vfork child, which runs on this thread in this host process until it calls execve or
-        // exits (core/vfork.h): signals for it reach this thread meanwhile.
+        // exits (core/vfork.h): signals for it reach this thread meanwhile. Unless it took over
+        // its parent's process (the older form), it has a process of its own, which the task
+        // moved to: a signal for it goes to this thread as its process's (KERNEL_PID_VFORK).
         KernelPidRecord self;
         if (!kernel_ptable_get(table, task->tid, &self)) kernel_ptable_set_host(table, id, self.host, self.host_thread);
-        process->pid = task->tid = id;
+        if (task->process != process) kernel_ptable_flag(table, id, KERNEL_PID_VFORK, 1);
+        task->process->pid = task->tid = id;
     } else {
         kernel_ptable_set_host(table, id, made, 0); // its first thread tells its own (kernel_process_forked)
     }
@@ -278,10 +281,12 @@ int64_t kernel_process_signal(KernelTask *sender, HostSignalTarget kind, int32_t
         // A group or everyone: those the sender may not signal are left out, and EPERM only when
         // that is all of them.
         int64_t error = may_signal(sender, session, &targets[index], signal);
+        // A vfork child that runs on a thread of its parent's host process: that thread takes it.
         if (!error)
-            error = targets[index].zombie || !targets[index].host
-                        ? 0
-                        : proc->send_signal(sender, kind, (int32_t)targets[index].host, 0, info);
+            error = targets[index].zombie || !targets[index].host ? 0
+                    : targets[index].vfork ? proc->send_signal(sender, HOST_SIGNAL_VFORK, (int32_t)targets[index].host_thread,
+                                                               (int32_t)targets[index].host, info)
+                                           : proc->send_signal(sender, kind, (int32_t)targets[index].host, 0, info);
         if (!error) sent = 1;
         else result = error;
     }
