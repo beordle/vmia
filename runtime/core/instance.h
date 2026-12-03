@@ -17,6 +17,7 @@
 #include "fs/fuse/conn.h"
 #include "host_sync.h"
 #include "mount_space.h"
+#include "net/dns_map.h"
 #include "net/loopback.h"
 #include "net/unix.h"
 #include "process_table.h"
@@ -41,6 +42,11 @@ struct Instance {
     // Where guest AF_INET and AF_INET6 traffic goes (core/net/egress.h), as the launcher
     // configured it; NULL sends every destination directly.
     const struct KernelEgress *egress;
+    // The instance's table of names and the addresses its DNS strategies gave them
+    // (core/net/dns_map.h), one operation at a time under its lock; NULL where the instance has
+    // none. The egress handler reaches it through what it was given (kernel_egress_attach), and a
+    // snapshot saves it.
+    const KernelDnsMapAccess *dns_map;
     // The instance's message channels (core/channel.h), its mount namespace (core/mount_space.h)
     // and the open files of its FUSE mounts (core/fs/fuse/conn.h): state its processes share, in
     // memory they all map. NULL where the instance has no such memory (macOS, Windows ARM64):
@@ -66,9 +72,12 @@ struct Instance {
     int (*hold_handle)(Instance *instance, int64_t handle, int64_t *id);
     int (*fetch_handle)(Instance *instance, int64_t id, int release, int64_t *out);
     int (*release_handle)(Instance *instance, int64_t id);
-    // The worker's open file over host handle `handle`, which it takes over (also on failure),
-    // with the status flags `open_flags` (KOPEN_*): how a fetched handle becomes a descriptor.
-    int (*open_handle)(Instance *instance, int64_t handle, unsigned open_flags, GuestFdResource *out);
+    // Makes `handle`, a host handle this process owns (what import_handle and fetch_handle give),
+    // an open file of the host's own kind (GUEST_FILE_NATIVE) with open flags `kflags` (KOPEN_*:
+    // the access mode and status flags): what FUSE passthrough does its I/O with
+    // (refactor/12-fuse.md, section 9) and what a host file received in SCM_RIGHTS becomes. Takes
+    // `handle` in every case. 0 or a negative Linux errno. Set with import_handle.
+    int (*open_handle)(Instance *instance, int64_t handle, uint64_t kflags, GuestFdResource *out);
     // This process's view of the instance's AF_UNIX sockets (core/net/unix.h) and of its wake-ups
     // (core/wake.h). NULL where the instance has no shared memory: AF_UNIX is then the host's
     // (macOS) or none.
@@ -80,22 +89,24 @@ struct Instance {
 
 // ---- The instance in memory its processes map (core/instance_local.c) ---------------------------
 
-// What every process of the instance maps: its process table, and its loopback network's table
-// with the lock word that guards it (kernel_ptable_lock_word). Fixed-size and without pointers,
+// What every process of the instance maps: its process table, and its loopback network's table and
+// DNS name table, each with the lock word that guards it (kernel_ptable_lock_word). Fixed-size
+// and without pointers,
 // as the process table is: Linux maps it MAP_SHARED before the first fork, Windows puts it in the
 // section each fork child inherits.
 //
 // Layout: every record first, then, last and in a type of its own (KernelChannelPayloads), the
 // channels' message bytes, which a process attaches separately (kernel_channels_attach). Those
-// are transient: no snapshot ever saves them. Today a snapshot saves only `processes` and refuses
-// while a runtime mount exists (core/snapshot.c); one that saves more records stops before
-// `payloads`, because freezing drains or requeues every message first (refactor/12-fuse.md,
-// section 10), and a restored instance starts with them zeroed.
+// are transient: no snapshot ever saves them. Today a snapshot saves `processes` and `dns`, and
+// refuses while a runtime mount exists (core/snapshot.c); one that saves more records stops
+// before `payloads`, because freezing drains or requeues every message first
+// (refactor/12-fuse.md, section 10), and a restored instance starts with them zeroed.
 typedef struct {
     KernelPidTable processes;
     _Atomic uint32_t loopback_lock;
-    uint32_t reserved;
+    _Atomic uint32_t dns_lock;
     KernelLoopbackTable loopback;
+    KernelDnsMap dns;
     KernelChannelArea channels;
     KernelMountSpace mounts;
     KernelFuseShared fuse;
@@ -112,6 +123,7 @@ typedef struct {
 typedef struct {
     Instance instance;
     KernelInstanceShared *shared;
+    KernelDnsMapAccess dns_map; // Instance.dns_map: shared->dns under shared->dns_lock
     KernelProcessTable processes;
     KernelChannels channels;
     KernelWake wake;

@@ -153,6 +153,14 @@ static size_t emit_arm64_fast_clock(uint32_t *out) {
     return i * sizeof(uint32_t);
 }
 
+void guest_vdso_code_image(GuestAddress base, size_t page_size, GuestCodeImage *out) {
+    size_t count = 0;
+    const unsigned char *page = (const unsigned char *)(uintptr_t)base.value;
+    uint64_t *entries = elf_function_addresses(page, page_size, base.value, &count);
+    *out = (GuestCodeImage){.start = base.value, .end = base.value + page_size, .entries = entries,
+                            .entry_count = count};
+}
+
 int guest_vdso_build(void *page, size_t page_size, GuestMachine machine, uint32_t trap) {
     int arm = machine == GUEST_AARCH64;
     if (page_size < VDSO_VVAR_OFFSET + sizeof(VdsoClockData) || (!arm && machine != GUEST_X86_64))

@@ -78,6 +78,7 @@ void windows_release_allocations(WindowsAllocation *allocations);
 typedef struct {
     uint64_t base, size;
     uint64_t offset, mapped; // the view: `mapped` bytes of the section from `offset`, at `base`
+    uint64_t section_size;   // the section's size, to the byte
     uint64_t section, file;
     uint32_t shared, access;
 } WindowsAllocationRecord;

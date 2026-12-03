@@ -8,18 +8,30 @@
 //                           for GO_FILE; then checks each of them and prints "PASSED". It also
 //                           has /etc/hostname open partway, and a listening loopback socket,
 //                           which a restore closes: its port is free again
+//   snapshot signal GO_FILE on an x86-64-v3 guest: sets YMM1, raises SIGUSR1, and in the handler
+//                           writes new values for YMM1 into the frame, prints "in handler" and
+//                           waits for GO_FILE; after the handler returns, YMM1 must hold them.
+//                           A second signal's frame must still be v3's. Prints "PASSED"
+//   snapshot names N        looks up before.test (fake-ip, run.sh's DNS rules) and prints
+//                           "before ADDRESS", counts as counter N does, then looks up before.test
+//                           and after.test and prints "again ADDRESS" and "after ADDRESS"; exits 0
+//                           when before.test kept its address and after.test has another
 //
 // Output goes straight to descriptor 1 (dprintf), so that no stdio buffer is in a snapshot.
 
 #define _GNU_SOURCE
+#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <netdb.h>
 #include <netinet/in.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <signal.h>
+#include <sys/auxv.h>
 #include <sys/epoll.h>
 #include <sys/socket.h>
 #include <sys/eventfd.h>
@@ -65,6 +77,26 @@ static int counter(int count) {
     check_monotonic();
     dprintf(1, "done\n");
     return 0;
+}
+
+// The IPv4 address getaddrinfo gives `name`, as text, or "none".
+static void lookup(const char *name, char *text) {
+    struct addrinfo hints = {.ai_family = AF_INET, .ai_socktype = SOCK_STREAM}, *list = NULL;
+    strcpy(text, "none");
+    if (!getaddrinfo(name, "80", &hints, &list) && list)
+        inet_ntop(AF_INET, &((struct sockaddr_in *)list->ai_addr)->sin_addr, text, INET_ADDRSTRLEN);
+    if (list) freeaddrinfo(list);
+}
+
+static int names(int count) {
+    char before[INET_ADDRSTRLEN], again[INET_ADDRSTRLEN], after[INET_ADDRSTRLEN];
+    lookup("before.test", before);
+    dprintf(1, "before %s\n", before);
+    if (counter(count)) return 1;
+    lookup("before.test", again);
+    lookup("after.test", after);
+    dprintf(1, "again %s\nafter %s\n", again, after);
+    return strcmp(before, again) || !strcmp(before, after);
 }
 
 static int blocked[2];
@@ -150,10 +182,64 @@ static int state(const char *go) {
     return 0;
 }
 
+// A signal frame the guest is in when the snapshot is taken: the restored process reads it back
+// with the layout of the CPU it was saved with (abi/signal_layout.h), whatever the restoring
+// worker's own CPU is. YMM1's halves are at fpstate + 160 + 16 (XMM1) and at fpstate + 576 + 16
+// (component 2, as x86-64-v3's CPUID 0xd.2 puts it).
+static const char *signal_go;
+static int signal_calls;
+static uint64_t signal_xfeatures;
+static uint32_t signal_size;
+
+static void on_signal(int signal, siginfo_t *info, void *context) {
+    (void)signal, (void)info;
+    unsigned char *fpstate = *(unsigned char **)((char *)context + 40 + 8 * 23); // uc_mcontext.fpregs
+    memcpy(&signal_xfeatures, fpstate + 472, 8);
+    memcpy(&signal_size, fpstate + 480, 4);
+    if (signal_calls++) return;
+    memset(fpstate + 160 + 16, 0x11, 16);
+    memset(fpstate + 576 + 16, 0x22, 16);
+    dprintf(1, "in handler\n");
+    while (access(signal_go, F_OK)) pause_ms(10);
+}
+
+static void raise_with_ymm1(unsigned char out[32]) {
+    unsigned char in[32];
+    memset(in, 0x33, sizeof(in));
+    long pid = getpid();
+    __asm__ volatile("vmovdqu %1, %%ymm1\n\tmov %2, %%rdi\n\tmov $10, %%esi\n\tmov $62, %%eax\n\tsyscall\n\t"
+                     "vmovdqu %%ymm1, %0\n\tvzeroupper"
+                     : "=m"(*(unsigned char(*)[32])out)
+                     : "m"(in), "r"(pid)
+                     : "rax", "rcx", "rdx", "rsi", "rdi", "r11", "xmm1", "memory");
+}
+
+static int signal_frame(const char *go) {
+    signal_go = go;
+    struct sigaction action = {.sa_sigaction = on_signal, .sa_flags = SA_SIGINFO};
+    sigaction(SIGUSR1, &action, NULL);
+    unsigned char ymm1[32];
+    raise_with_ymm1(ymm1);
+    for (int i = 0; i < 32; ++i)
+        if (ymm1[i] != (i < 16 ? 0x11 : 0x22)) return fail("YMM1 is not what the handler put in the frame");
+    if (signal_xfeatures != 0x7 || signal_size != 832) return fail("the first frame is not x86-64-v3's");
+    raise_with_ymm1(ymm1);
+    if (signal_calls != 2) return fail("the second signal did not arrive");
+    if (signal_xfeatures != 0x7 || signal_size != 832) {
+        dprintf(1, "frame xfeatures %#llx size %u\n", (unsigned long long)signal_xfeatures, signal_size);
+        return fail("the restored process's frame is not x86-64-v3's");
+    }
+    if (getauxval(51) != 1776) return fail("AT_MINSIGSTKSZ is not x86-64-v3's");
+    dprintf(1, "PASSED\n");
+    return 0;
+}
+
 int main(int argc, char **argv) {
     last_ns = monotonic_ns();
     if (argc == 3 && !strcmp(argv[1], "counter")) return counter(atoi(argv[2]));
     if (argc == 3 && !strcmp(argv[1], "state")) return state(argv[2]);
-    dprintf(2, "usage: snapshot counter N | snapshot state GO_FILE\n");
+    if (argc == 3 && !strcmp(argv[1], "signal")) return signal_frame(argv[2]);
+    if (argc == 3 && !strcmp(argv[1], "names")) return names(atoi(argv[2]));
+    dprintf(2, "usage: snapshot counter N | snapshot state GO_FILE | snapshot signal GO_FILE | snapshot names N\n");
     return 2;
 }

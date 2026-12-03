@@ -1,10 +1,16 @@
 // The instance in memory its processes map (core/instance.h, core/instance_local.c): its process
-// table (tests/core/test_process_table.c has the table's own rules), its loopback network and its
-// AF_UNIX sockets.
+// table (tests/core/test_process_table.c has the table's own rules), its loopback network, the
+// fake-ip table across processes, and its AF_UNIX sockets.
 
 #include "check.h"
 #include "errno_map.h"
 #include "instance.h"
+
+#include <stdio.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 static KernelInstanceShared shared;
 
@@ -63,9 +69,67 @@ static void check_loopback(void) {
     kernel_local_instance_destroy(&first);
 }
 
+// The fake-ip table is in the shared state as well (Instance.dns_map): a name one process gives an
+// address maps back in another, which is a host process of its own, and the processes agree on
+// every name they give out at once.
+static void check_dns_map(void) {
+    KernelInstanceShared *memory =
+        mmap(NULL, sizeof(*memory), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    CHECK(memory != MAP_FAILED);
+    if (memory == MAP_FAILED) return;
+    KernelLocalInstance first;
+    CHECK_EQ(kernel_local_instance_init(&first, memory, 1, NULL, NULL, NULL), 0);
+    const KernelDnsMapAccess *map = first.instance.dns_map;
+    CHECK(map != NULL);
+    const uint8_t base[4] = {198, 18, 0, 0};
+    KernelDnsMapping pools = {.pools = {{.base = kernel_net_ipv4(base), .prefix = 15, .configured = 1}}};
+    CHECK_EQ(map->apply(map, KERNEL_DNS_MAP_CONFIGURE, &pools), 0);
+    KernelDnsMapping parent = {.name = "parent.test"};
+    CHECK_EQ(map->apply(map, KERNEL_DNS_MAP_ALLOCATE, &parent), 0);
+
+    enum { CHILDREN = 4, NAMES = 200 };
+    pid_t children[CHILDREN];
+    for (int c = 0; c < CHILDREN; ++c) {
+        if ((children[c] = fork())) continue;
+        // A child: its own instance on the same memory, as a forked worker has.
+        KernelLocalInstance child;
+        int failed = kernel_local_instance_init(&child, memory, 0, NULL, NULL, NULL) != 0;
+        const KernelDnsMapAccess *shared = child.instance.dns_map;
+        KernelDnsMapping found = {.address = parent.address};
+        failed |= shared->apply(shared, KERNEL_DNS_MAP_FIND, &found) || strcmp(found.name, "parent.test");
+        failed |= shared->apply(shared, KERNEL_DNS_MAP_CONFIGURE, &pools) != 0;
+        // Every child gives out the same names: each gets one address, whoever asks first.
+        for (int n = 0; n < NAMES; ++n) {
+            KernelDnsMapping mapping = {0};
+            snprintf(mapping.name, sizeof(mapping.name), "name%d.test", n);
+            failed |= shared->apply(shared, KERNEL_DNS_MAP_ALLOCATE, &mapping) != 0;
+        }
+        _exit(failed);
+    }
+    for (int c = 0; c < CHILDREN; ++c) {
+        int status = -1;
+        CHECK(children[c] > 0 && waitpid(children[c], &status, 0) == children[c]);
+        CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    }
+    // One address for each name, and each maps back to it here.
+    KernelDnsMapping each = {0};
+    int count = 0;
+    while (!map->apply(map, KERNEL_DNS_MAP_NEXT, &each)) {
+        ++count;
+        KernelDnsMapping found = {.address = each.address};
+        CHECK_EQ(map->apply(map, KERNEL_DNS_MAP_FIND, &found), 0);
+        CHECK(!strcmp(found.name, each.name));
+    }
+    CHECK_EQ(count, 1 + NAMES);
+    CHECK_EQ(atomic_load(&memory->dns_lock), 0);
+    kernel_local_instance_destroy(&first);
+    munmap(memory, sizeof(*memory));
+}
+
 int main(void) {
     check_table();
     check_loopback();
     check_unix_sockets();
+    check_dns_map();
     return check_result();
 }

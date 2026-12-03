@@ -457,6 +457,14 @@ typedef struct EgressAnswer {
     unsigned char bytes[];
 } EgressAnswer;
 
+// A name server the DNS hook sent the guest's query to in place of the one the guest asked: its
+// replies come to the guest from `asked`.
+typedef struct {
+    KernelNetEndpoint server, asked;
+} EgressStandIn;
+
+enum { EGRESS_STAND_INS = 4, DNS_MESSAGE_MAX = 65535 };
+
 struct SocketEgress {
     int state;      // of the SOCKS5 handshake: EGRESS_*
     int connecting; // the TCP connection to the server is not confirmed yet
@@ -471,6 +479,13 @@ struct SocketEgress {
     SocketLength peer_size;
     int peer_direct;
     EgressAnswer *answers; // UDP: what KernelEgress.dns_query answered, oldest first
+    EgressStandIn stand_ins[EGRESS_STAND_INS]; // UDP: the latest first; server.family 0: none
+    // TCP to a name server (the stream answer path, below): the kernel's end of the host stream
+    // pair whose other end is the socket's host socket, where the replies go; BAD_SOCKET
+    // otherwise. `pending` holds what the guest wrote that is not a whole message yet.
+    NativeSocket replies;
+    uint8_t *pending;
+    size_t pending_size;
 };
 
 static const KernelEgress *egress_handler(void) {
@@ -479,7 +494,8 @@ static const KernelEgress *egress_handler(void) {
 }
 
 static SocketEgress *egress_of(SocketObject *socket) {
-    if (!socket->egress && (socket->egress = calloc(1, sizeof(*socket->egress)))) socket->egress->control = BAD_SOCKET;
+    if (!socket->egress && (socket->egress = calloc(1, sizeof(*socket->egress))))
+        socket->egress->control = socket->egress->replies = BAD_SOCKET;
     return socket->egress;
 }
 
@@ -487,6 +503,8 @@ static void egress_free(SocketObject *socket) {
     SocketEgress *egress = socket->egress;
     if (!egress) return;
     if (egress->control != BAD_SOCKET) close_socket(egress->control); // ends the association
+    if (egress->replies != BAD_SOCKET) close_socket(egress->replies);
+    free(egress->pending);
     while (egress->answers) {
         EgressAnswer *answer = egress->answers;
         egress->answers = answer->next;
@@ -658,8 +676,11 @@ static int handshake_start(SocketEgress *egress, NativeSocket handle, unsigned f
     int error = native_of(&proxy->server, family, &server, &size);
     if (error) return error;
     kernel_socks5_start(&egress->socks, proxy, command, destination);
-    *egress = (SocketEgress){.state = EGRESS_PENDING, .socks = egress->socks, .control = egress->control,
-                             .peer = egress->peer, .peer_size = egress->peer_size, .answers = egress->answers};
+    egress->state = EGRESS_PENDING;
+    egress->connecting = 0;
+    egress->error = 0;
+    egress->relay_size = 0;
+    egress->peer_direct = 0;
     if (connect(handle, (const struct sockaddr *)&server, size)) {
         error = linux_error(net_error());
         if (error != LINUX_EAGAIN && error != LINUX_EINPROGRESS) {
@@ -803,28 +824,193 @@ static int64_t packet_io(const GuestSockets *sockets, NativeSocket handle, void 
     return result;
 }
 
-// The DNS hook (KernelEgress.dns_query) for a datagram to a name server. Returns 0 when the
-// handler leaves it alone, the datagram's size when the handler answered it (the answer waits for
-// the socket to receive it, from `server`), or a negative errno.
-static int64_t answer_query(SocketObject *socket, const KernelEgress *handler, const KernelNetEndpoint *server,
-                            const struct sockaddr_storage *server_native, SocketLength server_size,
-                            const void *query, size_t size) {
-    enum { ANSWER_MAX = 65535 };
-    EgressAnswer *answer = malloc(sizeof(*answer) + ANSWER_MAX);
+// A datagram along `route` to `destination` (an address or a name): through the socket's
+// association with the SOCKS5 UDP header in front, or (DIRECT) to the host address *native
+// (*native_size 0: the host socket's connected peer); a refused one fails.
+static int64_t send_along(const GuestSockets *sockets, SocketObject *socket, void *data, size_t size,
+                          const KernelEgressRoute *route, const KernelNetEndpoint *destination,
+                          struct sockaddr_storage *native, SocketLength *native_size, int mode, int blocking) {
+    if (route->action == KERNEL_EGRESS_REFUSE) return -route->error;
+    if (route->action == KERNEL_EGRESS_DIRECT)
+        return packet_io(sockets, socket->handle, data, size, native, native_size, mode, blocking, 1);
+    int error = associate(sockets, socket, route->proxy);
+    if (error) return error;
+    unsigned char *packet = malloc(KERNEL_SOCKS5_UDP_HEADER_MAX + size);
+    if (!packet) return -LINUX_ENOMEM;
+    size_t header = kernel_socks5_udp_header(destination, packet);
+    if (size) memcpy(packet + header, data, size);
+    struct sockaddr_storage relay = socket->egress->relay;
+    SocketLength relay_size = socket->egress->relay_size;
+    int64_t result = packet_io(sockets, socket->handle, packet, header + size, &relay, &relay_size, mode, blocking, 1);
+    free(packet);
+    return result < 0 ? result : (int64_t)size;
+}
+
+// ---- DNS ----------------------------------------------------------------------------------------
+// Every query the guest sends a name server reaches the instance's DNS hook first
+// (KernelEgress.dns_query; the configured handler's strategies are core/net/dns.h). A UDP query's
+// reply waits in the socket's queue (EgressAnswer) as from the server the guest asked; a query the
+// hook sends to another name server comes back from that one, and the guest receives the reply
+// from its own (EgressStandIn). A TCP connection to a name server is answered here as a whole (the
+// stream answer path, below). A query sent on over TCP (to a resolver through a proxy that has no
+// UDP ASSOCIATE, or for a TCP connection) is a whole exchange, waited for with the locks dropped.
+
+enum { DNS_WAIT_MS = 5000 }; // how long one step of an exchange may take
+
+// Queues `reply` for the socket to receive, from `from`.
+static int queue_answer(SocketObject *socket, const struct sockaddr_storage *from, SocketLength from_size,
+                        const uint8_t *reply, size_t size) {
+    SocketEgress *egress = egress_of(socket);
+    EgressAnswer *answer = egress ? malloc(sizeof(*answer) + size) : NULL;
     if (!answer) return -LINUX_ENOMEM;
-    int64_t length = handler->dns_query(handler, server, query, size, answer->bytes, ANSWER_MAX);
-    SocketEgress *egress = length > 0 ? egress_of(socket) : NULL;
-    if (length > 0 && !egress) length = -LINUX_ENOMEM;
-    if (length <= 0) {
-        free(answer);
-        return length;
-    }
-    *answer = (EgressAnswer){.from = *server_native, .from_size = server_size,
-                             .size = (size_t)length < ANSWER_MAX ? (size_t)length : ANSWER_MAX};
+    *answer = (EgressAnswer){.from = *from, .from_size = from_size, .size = size};
+    memcpy(answer->bytes, reply, size);
     EgressAnswer **tail = &egress->answers;
     while (*tail) tail = &(*tail)->next;
     *tail = answer;
-    return (int64_t)size;
+    return 0;
+}
+
+// Records that the socket's queries to `asked` go to `server`, whose replies are then `asked`'s.
+static int stand_in(SocketObject *socket, const KernelNetEndpoint *server, const KernelNetEndpoint *asked) {
+    if (same_endpoint(server, asked)) return 0;
+    SocketEgress *egress = egress_of(socket);
+    if (!egress) return -LINUX_ENOMEM;
+    size_t at = 0;
+    while (at + 1 < EGRESS_STAND_INS && !same_endpoint(&egress->stand_ins[at].server, server)) ++at;
+    memmove(egress->stand_ins + 1, egress->stand_ins, at * sizeof(*egress->stand_ins));
+    egress->stand_ins[0] = (EgressStandIn){.server = *server, .asked = *asked};
+    return 0;
+}
+
+// The name server a reply from `source` is the guest's, when the socket's queries went to
+// `source` in its place; NULL for any other.
+static const KernelNetEndpoint *stood_in(const EgressStandIn *stand_ins, const KernelNetEndpoint *source) {
+    for (size_t i = 0; i < EGRESS_STAND_INS; ++i)
+        if (same_endpoint(&stand_ins[i].server, source)) return &stand_ins[i].asked;
+    return NULL;
+}
+
+// Waits up to DNS_WAIT_MS for `events` on `handle`, with the process locks dropped: 0, ETIMEDOUT,
+// or EINTR when the thread has a signal to take.
+static int exchange_wait(const GuestSockets *sockets, NativeSocket handle, short events) {
+    if (!may_wait()) return -LINUX_EINTR;
+    short returned;
+    sockets->unlock();
+    int error = poll_handle(handle, events, DNS_WAIT_MS, &returned);
+    sockets->lock();
+    return error ? error : returned ? 0 : -LINUX_ETIMEDOUT;
+}
+
+// Sends (writing) or receives exactly `size` bytes on the nonblocking `handle`, waiting as it must.
+static int exchange_io(const GuestSockets *sockets, NativeSocket handle, uint8_t *bytes, size_t size, int writing) {
+    for (size_t done = 0; done < size;) {
+        int64_t count = writing ? send(handle, (const char *)bytes + done, (int)(size - done), SEND_FLAGS)
+                                : recv(handle, (char *)bytes + done, (int)(size - done), 0);
+        if (count > 0) {
+            done += (size_t)count;
+            continue;
+        }
+        int error = count ? linux_error(net_error()) : LINUX_ECONNRESET; // 0: the peer closed
+        if (error == LINUX_EINTR) continue;
+        if (error != LINUX_EAGAIN) return -error;
+        if ((error = exchange_wait(sockets, handle, writing ? POLLOUT : POLLIN))) return error;
+    }
+    return 0;
+}
+
+// Asks `server` over TCP, along `route` (directly, or by a SOCKS5 CONNECT), and waits for its
+// reply. Returns the reply's length in `reply`, or a negative errno.
+static int64_t dns_exchange(const GuestSockets *sockets, const KernelNetEndpoint *server, const KernelEgressRoute *route,
+                            const void *query, size_t size, uint8_t *reply, size_t capacity) {
+    if (route->action == KERNEL_EGRESS_REFUSE) return -route->error;
+    const KernelNetEndpoint *first = route->action == KERNEL_EGRESS_PROXY ? &route->proxy->server : server;
+    unsigned family = first->family == KERNEL_NET_INET ? LINUX_AF_INET : LINUX_AF_INET6;
+    NativeSocket handle;
+    int64_t error = open_inet_handle(family, LINUX_STREAM, &handle);
+    if (error) return error;
+    if (!(error = configure_handle(handle)) && route->action == KERNEL_EGRESS_PROXY) {
+        SocketEgress link = {.control = BAD_SOCKET, .replies = BAD_SOCKET};
+        error = handshake_start(&link, handle, family, route->proxy, KERNEL_SOCKS5_CONNECT, server);
+        while (!error) {
+            handshake_step(&link, handle);
+            if (link.state != EGRESS_PENDING) {
+                if (link.state == EGRESS_FAILED) error = -egress_take_error(&link);
+                break;
+            }
+            error = exchange_wait(sockets, handle, handshake_events(&link));
+        }
+    } else if (!error) {
+        struct sockaddr_storage native;
+        SocketLength native_size;
+        error = native_of(server, family, &native, &native_size);
+        if (!error && connect(handle, (const struct sockaddr *)&native, native_size)) {
+            int failure = linux_error(net_error());
+            if (failure != LINUX_EAGAIN && failure != LINUX_EINPROGRESS) error = -failure;
+            else if (!(error = exchange_wait(sockets, handle, POLLOUT))) {
+                int value = 0;
+                SocketLength length = sizeof(value);
+                if (getsockopt(handle, SOL_SOCKET, SO_ERROR, (char *)&value, &length)) value = net_error();
+                if (value) error = -linux_error(value);
+            }
+        }
+    }
+    uint8_t prefix[2] = {(uint8_t)(size >> 8), (uint8_t)size};
+    if (!error) error = exchange_io(sockets, handle, prefix, sizeof(prefix), 1);
+    if (!error) error = exchange_io(sockets, handle, (uint8_t *)query, size, 1);
+    if (!error) error = exchange_io(sockets, handle, prefix, sizeof(prefix), 0);
+    size_t length = (size_t)prefix[0] << 8 | prefix[1];
+    if (!error && length > capacity) error = -LINUX_EMSGSIZE;
+    if (!error) error = exchange_io(sockets, handle, reply, length, 0);
+    close_socket(handle);
+    return error ? error : (int64_t)length;
+}
+
+// The reply to a query that went on over TCP (`length`, or the errno of the exchange): SERVFAIL
+// when the exchange failed. Returns the reply's length (0: none to give), or EINTR.
+static int64_t exchanged(const void *query, size_t size, int64_t length, uint8_t *reply, size_t capacity) {
+    if (length == -LINUX_EINTR) return length;
+    return length >= 0 ? length : (int64_t)kernel_dns_error(query, size, KERNEL_DNS_SERVFAIL, reply, capacity);
+}
+
+// A UDP query to name server `destination` (the host address `to`, as the guest gave it): what the
+// DNS hook makes of it. Returns 0 when it is routed as any datagram, else 1 with *result what the
+// send returns.
+static int dns_datagram(const GuestSockets *sockets, SocketObject *socket, const KernelEgress *handler,
+                        const KernelNetEndpoint *destination, const struct sockaddr_storage *to, SocketLength to_size,
+                        void *data, size_t size, int mode, int blocking, int64_t *result) {
+    uint8_t *reply = malloc(DNS_MESSAGE_MAX);
+    if (!reply) {
+        *result = -LINUX_ENOMEM;
+        return 1;
+    }
+    KernelEgressDns dns = {.transport = KERNEL_EGRESS_DATAGRAM, .server = *destination, .answer = reply,
+                           .capacity = DNS_MESSAGE_MAX};
+    int verdict = handler->dns_query(handler, data, size, &dns);
+    int64_t sent = verdict < 0 ? verdict : (int64_t)size;
+    if (verdict == KERNEL_EGRESS_DNS_ANSWER) {
+        int error = queue_answer(socket, to, to_size, reply, dns.size);
+        if (error) sent = error;
+    } else if (verdict == KERNEL_EGRESS_DNS_FORWARD && dns.transport == KERNEL_EGRESS_STREAM) {
+        int64_t length = exchanged(data, size, dns_exchange(sockets, &dns.server, &dns.route, data, size, reply,
+                                                            DNS_MESSAGE_MAX), reply, DNS_MESSAGE_MAX);
+        KernelDnsQuery query;
+        if (length > 0 && !kernel_dns_parse_query(data, size, &query))
+            length = (int64_t)kernel_dns_truncate(reply, (size_t)length, query.udp_size);
+        if (length > 0) length = queue_answer(socket, to, to_size, reply, (size_t)length);
+        if (length < 0) sent = length;
+    } else if (verdict == KERNEL_EGRESS_DNS_FORWARD) {
+        struct sockaddr_storage native;
+        SocketLength native_size = 0;
+        int error = dns.route.action == KERNEL_EGRESS_DIRECT ? native_of(&dns.server, socket->family, &native, &native_size)
+                                                             : 0;
+        if (!error) error = stand_in(socket, &dns.server, destination);
+        sent = error ? error : send_along(sockets, socket, data, size, &dns.route, &dns.server, &native, &native_size,
+                                          mode, blocking);
+    }
+    free(reply);
+    *result = sent;
+    return verdict != KERNEL_EGRESS_DNS_PASS;
 }
 
 // A datagram the socket sends to `peer` (*peer_size 0: to its connected peer): the DNS hook sees
@@ -844,8 +1030,9 @@ static int64_t send_packet(const GuestSockets *sockets, SocketObject *socket, vo
     if (to) endpoint_of(to, &destination);
     if (handler && to && destination.port == 53 && handler->dns_query) {
         SocketLength to_size = to == peer ? *peer_size : to == &guest_peer ? guest_peer_size : egress->peer_size;
-        int64_t answered = answer_query(socket, handler, &destination, to, to_size, data, size);
-        if (answered) return answered;
+        int64_t result;
+        if (dns_datagram(sockets, socket, handler, &destination, to, to_size, data, size, mode, blocking, &result))
+            return result;
     }
     int local = loopback_destination(socket, peer, peer_size);
     if (local == LOOPBACK_DROP) return (int64_t)size;
@@ -853,32 +1040,15 @@ static int64_t send_packet(const GuestSockets *sockets, SocketObject *socket, vo
         if (local < 0) return local;
         return packet_io(sockets, socket->handle, data, size, peer, peer_size, mode, blocking, 1);
     }
-    if (handler && to) {
-        KernelEgressRoute route;
-        egress_route(KERNEL_EGRESS_DATAGRAM, &destination, &route);
-        if (route.action == KERNEL_EGRESS_REFUSE) return -route.error;
-        if (route.action == KERNEL_EGRESS_PROXY) {
-            int error = associate(sockets, socket, route.proxy);
-            if (error) return error;
-            unsigned char *packet = malloc(KERNEL_SOCKS5_UDP_HEADER_MAX + size);
-            if (!packet) return -LINUX_ENOMEM;
-            size_t header = kernel_socks5_udp_header(&destination, packet);
-            if (size) memcpy(packet + header, data, size);
-            struct sockaddr_storage relay = socket->egress->relay;
-            SocketLength relay_size = socket->egress->relay_size;
-            int64_t result = packet_io(sockets, socket->handle, packet, header + size, &relay, &relay_size, mode,
-                                       blocking, 1);
-            free(packet);
-            return result < 0 ? result : (int64_t)size;
-        }
-    }
-    egress = socket->egress; // the DNS hook may have made it
-    if (!*peer_size && egress && egress->peer_size && !egress->peer_direct) {
+    KernelEgressRoute route = {.action = KERNEL_EGRESS_DIRECT};
+    if (handler && to) egress_route(KERNEL_EGRESS_DATAGRAM, &destination, &route);
+    egress = socket->egress;
+    if (route.action == KERNEL_EGRESS_DIRECT && !*peer_size && egress && egress->peer_size && !egress->peer_direct) {
         // Connected through the handler before; the host socket is not connected.
         *peer = egress->peer;
         *peer_size = egress->peer_size;
     }
-    return packet_io(sockets, socket->handle, data, size, peer, peer_size, mode, blocking, 1);
+    return send_along(sockets, socket, data, size, &route, &destination, peer, peer_size, mode, blocking);
 }
 
 // A datagram the socket receives: an answer of the DNS hook first, then what the host socket
@@ -908,8 +1078,10 @@ static int64_t receive_packet(const GuestSockets *sockets, SocketObject *socket,
     int relayed = egress && egress->state == EGRESS_READY && egress->control != BAD_SOCKET;
     int filtered = egress && egress->peer_size && !egress->peer_direct;
     KernelNetEndpoint relay = {0}, connected = {0};
+    EgressStandIn stand_ins[EGRESS_STAND_INS] = {0};
     if (relayed) endpoint_of(&egress->relay, &relay);
     if (filtered) endpoint_of(&egress->peer, &connected);
+    if (egress) memcpy(stand_ins, egress->stand_ins, sizeof(stand_ins));
     size_t capacity = relayed ? size + KERNEL_SOCKS5_UDP_HEADER_MAX : size;
     unsigned char *buffer = relayed ? malloc(capacity) : data;
     if (!buffer) return -LINUX_ENOMEM;
@@ -925,8 +1097,14 @@ static int64_t receive_packet(const GuestSockets *sockets, SocketObject *socket,
             header = kernel_socks5_udp_parse(buffer, (size_t)result, &source);
             keep = header && !native_of(&source, socket->family, peer, peer_size);
         }
-        if (keep && filtered) keep = same_endpoint(&source, &connected);
-        if (keep) keep = loopback_received(socket, peer);
+        // A reply from a name server the DNS hook sent a query to is the guest's server's.
+        const KernelNetEndpoint *asked = keep ? stood_in(stand_ins, &source) : NULL;
+        if (asked) {
+            keep = !native_of(asked, socket->family, peer, peer_size);
+        } else {
+            if (keep && filtered) keep = same_endpoint(&source, &connected);
+            if (keep) keep = loopback_received(socket, peer);
+        }
         if (keep) {
             result -= (int64_t)header;
             if (relayed) memcpy(data, buffer + header, (size_t)result < size ? (size_t)result : size);
@@ -948,7 +1126,128 @@ static int64_t transfer_packet(const GuestSockets *sockets, SocketObject *socket
                    : receive_packet(sockets, socket, data, size, peer, peer_size, mode, blocking);
 }
 
+// Puts `fresh` in the place of the socket's host socket. On POSIX hosts the guest's descriptor stays
+// the same host descriptor.
+static int replace_handle(SocketObject *object, NativeSocket fresh) {
+#ifdef _WIN32
+    close_socket(object->handle);
+    object->handle = fresh;
+    return 0;
+#else
+    int moved = dup2(fresh, object->handle) < 0 ? -linux_error(errno) : configure_handle(object->handle);
+    close_socket(fresh);
+    return moved;
+#endif
+}
+
+// Two connected host stream sockets, configured: a socket pair, or on Windows, which has none, a
+// connection over the host's loopback.
+static int stream_pair(NativeSocket pair[2]) {
+    pair[0] = pair[1] = BAD_SOCKET;
+    int error;
+#ifdef _WIN32
+    NativeSocket listener;
+    if ((error = open_inet_handle(LINUX_AF_INET, LINUX_STREAM, &listener))) return error;
+    struct sockaddr_in address = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    SocketLength length = sizeof(address);
+    if (bind(listener, (struct sockaddr *)&address, length) || listen(listener, 1) ||
+        getsockname(listener, (struct sockaddr *)&address, &length))
+        error = -linux_error(net_error());
+    if (!error) error = open_inet_handle(LINUX_AF_INET, LINUX_STREAM, &pair[0]);
+    if (!error && connect(pair[0], (struct sockaddr *)&address, length)) error = -linux_error(net_error());
+    if (!error && (pair[1] = accept(listener, NULL, NULL)) == BAD_SOCKET) error = -linux_error(net_error());
+    close_socket(listener);
+#else
+    int fds[2];
+    error = socketpair(AF_UNIX, SOCK_STREAM, 0, fds) ? -linux_error(errno) : 0;
+    if (!error) pair[0] = fds[0], pair[1] = fds[1];
+#endif
+    for (int i = 0; i < 2 && !error; ++i) error = configure_handle(pair[i]);
+    for (int i = 0; i < 2 && error; ++i)
+        if (pair[i] != BAD_SOCKET) close_socket(pair[i]);
+    return error;
+}
+
+// ---- The stream answer path -----------------------------------------------------------------------
+// A guest TCP connection to port 53 of a name server outside, when the handler has a DNS hook, is
+// answered here: connect succeeds at once, and the socket's host socket is one end of a host stream
+// pair whose other end (SocketEgress.replies) the kernel keeps. Each message the guest writes (a
+// query, with its 2-byte length in front) goes to the DNS hook, as a UDP query does; the reply,
+// framed alike, goes in at the other end, and the guest reads it as from the server. A query the
+// hook passes on, or forwards, is exchanged with the name server over TCP (dns_exchange). Reading,
+// readiness and closing are the pair's own.
+
+static int dns_stream_open(SocketObject *socket, const struct sockaddr_storage *address, SocketLength size) {
+    SocketEgress *egress = egress_of(socket);
+    if (!egress) return -LINUX_ENOMEM;
+    NativeSocket pair[2];
+    int error = stream_pair(pair);
+    if (!error && (error = replace_handle(socket, pair[0]))) close_socket(pair[1]);
+    if (error) return error;
+    egress->replies = pair[1];
+    egress->state = EGRESS_READY;
+    egress->peer = *address;
+    egress->peer_size = size;
+    return 0;
+}
+
+// One query of the stream: its reply, framed, goes to the guest. 0 or a negative errno.
+static int dns_stream_query(const GuestSockets *sockets, SocketObject *socket, const uint8_t *query, size_t size) {
+    uint8_t *reply = malloc(2 + DNS_MESSAGE_MAX);
+    if (!reply) return -LINUX_ENOMEM;
+    const KernelEgress *handler = egress_handler();
+    KernelEgressDns dns = {.transport = KERNEL_EGRESS_STREAM, .answer = reply + 2, .capacity = DNS_MESSAGE_MAX};
+    endpoint_of(&socket->egress->peer, &dns.server);
+    int verdict = handler && handler->dns_query ? handler->dns_query(handler, query, size, &dns) : KERNEL_EGRESS_DNS_PASS;
+    if (verdict == KERNEL_EGRESS_DNS_PASS) {
+        egress_route(KERNEL_EGRESS_STREAM, &dns.server, &dns.route);
+        verdict = KERNEL_EGRESS_DNS_FORWARD;
+    }
+    int64_t length = 0;
+    if (verdict == KERNEL_EGRESS_DNS_ANSWER) length = (int64_t)dns.size;
+    else if (verdict == KERNEL_EGRESS_DNS_FORWARD)
+        length = exchanged(query, size, dns_exchange(sockets, &dns.server, &dns.route, query, size, reply + 2, DNS_MESSAGE_MAX),
+                           reply + 2, DNS_MESSAGE_MAX);
+    else if (verdict < 0)
+        length = (int64_t)kernel_dns_error(query, size, KERNEL_DNS_SERVFAIL, reply + 2, DNS_MESSAGE_MAX);
+    int error = length < 0 ? (int)length : 0;
+    if (length > 0) {
+        reply[0] = (uint8_t)(length >> 8);
+        reply[1] = (uint8_t)length;
+        error = exchange_io(sockets, socket->egress->replies, reply, 2 + (size_t)length, 1);
+    }
+    free(reply);
+    return error;
+}
+
+// What the guest writes to the stream: whole messages are taken off it one by one, the rest waits
+// for the bytes that complete it.
+static int64_t dns_stream_write(const GuestSockets *sockets, SocketObject *socket, const void *data, size_t size) {
+    SocketEgress *egress = socket->egress;
+    uint8_t *pending = realloc(egress->pending, egress->pending_size + size);
+    if (!pending) return -LINUX_ENOMEM;
+    memcpy(pending + egress->pending_size, data, size);
+    egress->pending = pending;
+    egress->pending_size += size;
+    for (;;) {
+        // The locks are dropped while a query is exchanged: take each message out first.
+        egress = socket->egress;
+        size_t length = egress->pending_size < 2 ? SIZE_MAX : (size_t)egress->pending[0] << 8 | egress->pending[1];
+        if (length == SIZE_MAX || egress->pending_size - 2 < length) break;
+        uint8_t *query = malloc(length + 1);
+        if (!query) return -LINUX_ENOMEM;
+        memcpy(query, egress->pending + 2, length);
+        egress->pending_size -= 2 + length;
+        memmove(egress->pending, egress->pending + 2 + length, egress->pending_size);
+        int error = dns_stream_query(sockets, socket, query, length);
+        free(query);
+        if (error) return error;
+    }
+    return (int64_t)size;
+}
+
 // connect through the instance's handler. Returns CONNECT_DIRECTLY when the host socket is to
+
 // connect to `address` itself, or what the call returns.
 enum { CONNECT_DIRECTLY = 1 };
 
@@ -958,7 +1257,17 @@ static int connect_routed(const GuestSockets *sockets, SocketObject *socket, con
     KernelNetEndpoint destination;
     KernelEgressRoute route;
     endpoint_of(address, &destination);
+    const KernelEgress *handler = egress_handler();
+    int name_server = handler && handler->dns_query && destination.port == 53;
     if (socket->type == LINUX_DGRAM) {
+        if (name_server) {
+            // Its queries go to the DNS hook (send_packet), which decides where each goes.
+            if (!(egress = egress_of(socket))) return -LINUX_ENOMEM;
+            egress->peer = *address;
+            egress->peer_size = size;
+            egress->peer_direct = 0;
+            return 0;
+        }
         egress_route(KERNEL_EGRESS_DATAGRAM, &destination, &route);
         if (route.action == KERNEL_EGRESS_REFUSE) return -route.error;
         if (!(egress = egress_of(socket))) return -LINUX_ENOMEM;
@@ -973,13 +1282,15 @@ static int connect_routed(const GuestSockets *sockets, SocketObject *socket, con
     }
     if (egress && egress->state == EGRESS_PENDING) return -LINUX_EALREADY;
     if (egress && egress->state == EGRESS_READY) return -LINUX_EISCONN;
-    egress_route(KERNEL_EGRESS_STREAM, &destination, &route);
+    route = (KernelEgressRoute){.action = KERNEL_EGRESS_DIRECT};
+    if (!name_server) egress_route(KERNEL_EGRESS_STREAM, &destination, &route);
     if (route.action == KERNEL_EGRESS_REFUSE) return -route.error;
     if (egress) { // a proxied connection failed on this socket: start over on a new host socket
         int error = renew_handle(socket);
         if (error) return error;
         egress_free(socket);
     }
+    if (name_server) return dns_stream_open(socket, address, size);
     if (route.action == KERNEL_EGRESS_PROXY) return connect_proxied(sockets, socket, address, size, &destination, route.proxy);
     return CONNECT_DIRECTLY;
 }
@@ -1047,6 +1358,8 @@ static int64_t transfer(const void *context, GuestFdResource resource, void *buf
     int blocking = !(object->flags & GUEST_EVENT_NONBLOCK) && !(flags & LINUX_MSG_DONTWAIT);
     int64_t result = stream_ready(sockets, object, blocking, writing);
     if (result) return result;
+    if (writing && object->egress && object->egress->replies != BAD_SOCKET)
+        return dns_stream_write(sockets, object, buffer, size);
     NativeSocket handle = object->handle;
     int mode = flags & LINUX_MSG_PEEK ? MSG_PEEK : 0;
 #ifdef MSG_NOSIGNAL
@@ -1495,15 +1808,7 @@ static int loopback_leave(SocketObject *object, Instance *instance) {
         int v6only = 0;
         (void)setsockopt(fresh, IPPROTO_IPV6, IPV6_V6ONLY, (const char *)&v6only, sizeof(v6only));
     }
-#ifdef _WIN32
-    close_socket(object->handle);
-    object->handle = fresh;
-#else
-    // The guest's descriptor stays the same host descriptor.
-    int moved = dup2(fresh, object->handle) < 0 ? -linux_error(errno) : configure_handle(object->handle);
-    close_socket(fresh);
-    if (moved) return moved;
-#endif
+    if ((error = replace_handle(object, fresh))) return error;
     KernelLoopbackName name = {.id = object->net.id};
     loopback_call(instance, KERNEL_LOOPBACK_UNBIND, &name, NULL);
     object->net = (InetNames){.options = object->net.options};
@@ -2015,6 +2320,11 @@ static int64_t socket_operation(const GuestSockets *sockets, GuestFdResource res
                                                  : -LINUX_ENOTCONN;
         if (op == GUEST_GETPEERNAME && egress && egress->peer_size)
             return write_address(sockets, args[1], args[2], capacity, &egress->peer, NULL);
+        if (egress && egress->replies != BAD_SOCKET) { // answered by the stream answer path: no host port
+            KernelNetSockaddr name = {.address = object->family == LINUX_AF_INET ? kernel_net_guest_address()
+                                                                                 : wildcard(LINUX_AF_INET6)};
+            return write_endpoint(sockets, object, args[1], args[2], capacity, &name);
+        }
         if (loopback_of(object)) {
             KernelNetSockaddr name;
             error = loopback_name(object, op == GUEST_GETPEERNAME, &name);

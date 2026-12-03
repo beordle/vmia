@@ -1,10 +1,12 @@
 // The instance in memory its processes map (core/instance.h): the process table, the loopback
-// network's table, the channels, the wake-ups and the AF_UNIX sockets over the host's memory.
+// network's table, the DNS name table, the channels, the wake-ups and the AF_UNIX sockets over
+// the host's memory.
 
 #include "instance.h"
 #include "errno_map.h"
 #include "net/unix_socket.h"
 
+#include <stddef.h>
 #include <string.h>
 
 static KernelLocalInstance *local_of(Instance *instance) { return (KernelLocalInstance *)instance; }
@@ -26,12 +28,24 @@ static int release_hold(void *context, int64_t hold) {
     return instance->release_handle ? instance->release_handle(instance, hold) : -LINUX_EOPNOTSUPP;
 }
 
+// The DNS name table likewise, under a lock word of its own.
+static int64_t local_dns_map(const KernelDnsMapAccess *access, KernelDnsMapOperation operation,
+                             KernelDnsMapping *mapping) {
+    KernelLocalInstance *local = (KernelLocalInstance *)((char *)access - offsetof(KernelLocalInstance, dns_map));
+    kernel_ptable_lock_word(&local->processes, &local->shared->dns_lock);
+    int64_t result = kernel_dns_map_apply(&local->shared->dns, operation, mapping);
+    kernel_ptable_unlock_word(&local->shared->dns_lock);
+    return result;
+}
+
 int kernel_local_instance_init(KernelLocalInstance *local, KernelInstanceShared *shared, int format,
                                const KernelProcessTableHost *host, const KernelWakeHost *wake, void *context) {
     if (format) {
         kernel_ptable_format(&shared->processes);
         atomic_store(&shared->loopback_lock, 0);
         kernel_loopback_init(&shared->loopback);
+        atomic_store(&shared->dns_lock, 0);
+        kernel_dns_map_init(&shared->dns);
         kernel_channel_format(&shared->channels);
         kernel_mount_space_format(&shared->mounts);
         memset(&shared->fuse, 0, sizeof(shared->fuse));
@@ -42,10 +56,11 @@ int kernel_local_instance_init(KernelLocalInstance *local, KernelInstanceShared 
         return -LINUX_EINVAL;
     }
     *local = (KernelLocalInstance){
-        .instance = {.processes = &local->processes, .loopback = local_loopback, .channels = &local->channels,
-                     .mounts = &shared->mounts, .fuse = &shared->fuse, .unix_sockets = &local->unix_sockets,
-                     .wake = &local->wake},
-        .shared = shared};
+        .instance = {.processes = &local->processes, .loopback = local_loopback, .dns_map = &local->dns_map,
+                     .channels = &local->channels, .mounts = &shared->mounts, .fuse = &shared->fuse,
+                     .unix_sockets = &local->unix_sockets, .wake = &local->wake},
+        .shared = shared,
+        .dns_map = {.apply = local_dns_map}};
     kernel_ptable_attach(&local->processes, &shared->processes, host, context);
     kernel_channels_attach(&local->channels, &shared->channels, &shared->payloads, &local->processes);
     kernel_wake_init(&local->wake, &shared->wake, &local->processes, wake, context);

@@ -13,7 +13,7 @@
 
 typedef struct {
     KernelProgram program;    // prepared by kernel_program_prepare (core/program.h)
-    GuestCodeImage images[2]; // after install: what LinuxProgram.images points to
+    GuestCodeImage images[3]; // after install: what LinuxProgram.images points to
 } LinuxPreparedProgram;
 
 // Maps the prepared program into `space`, which holds no guest mappings, and builds the initial
