@@ -52,6 +52,8 @@ sh "$runtime/linux/build.sh" "$out"
 "${CC:-cc}" -O1 "$here/loopback.c" -o "$out/loopback_host"
 # Credentials, ownership and permissions (runtime/refactor/15-credentials.md).
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/cred.c" -o "$out/cred"
+# Process creation under load: fork, exec, vfork and posix_spawn, many times over.
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/spawn.c" -o "$out/spawn"
 # The instance broker in real host processes, against core/ and the broker alone.
 . "$runtime/tools/sources.sh"
 # shellcheck disable=SC2046 # one path or flag per word; paths contain no spaces
@@ -134,6 +136,7 @@ expect_line() { # name stdout|stderr pattern
 for program in smoke smoke_pie smoke_dynamic; do
     expect "$program-host" 0 env SMOKE_ENV=yes "$out/$program"
 done
+expect spawn-host 0 "$out/spawn"
 
 # Every engine runs the same programs (runtime/linux/engine.h).
 for engine in shadow aot; do
@@ -150,6 +153,8 @@ for engine in shadow aot; do
         # A fault with no guest handler ends the process with SIGSEGV, as on Linux.
         expect "$test_name-fault" 139 sh -c 'ELFRUN_ENGINE=$1 "$2" "$3" fault; exit $?' sh "$engine" "$worker" "$out/$program"
     done
+    expect "$engine-spawn" 0 run "$worker" "$out/spawn"
+    expect_line "$engine-spawn" stdout PASSED
 done
 
 # The AOT engine translates the program before it starts, and the next run loads that translation
