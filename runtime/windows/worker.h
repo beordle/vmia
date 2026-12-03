@@ -32,6 +32,8 @@ typedef struct {
     } mount;
     const char *trace;             // ELFRUN_TRACE syntax: "1", or categories such as "sys,fs"; NULL: off
     int stats;                     // print system call statistics when the guest exits
+    const char *cpu;               // the CPU baseline the guest is shown (abi/cpu_model.h), such as
+                                   // "x86-64-v3"; NULL: the worker's default
 } WindowsWorkerOptions;
 
 // The worker's entry points, which the launcher (windows/launcher.c) calls. Each worker build

@@ -10,6 +10,7 @@
 #include "signals.h"
 #include "threads.h"
 #include "win_hal.h"
+#include "../abi/cpu_model.h"
 #include "../abi/guest_abi.h"
 #include "../abi/x86_64/context.h"
 #include "../core/abi_wire.h"
@@ -115,7 +116,10 @@ static struct {
     KernelProgram program; // the program that runs now: /proc/self shows it
     int trace;
     int stats;
-#ifndef ELF_RUNTIME_X86_SHADOW
+    GuestCpuModel cpu; // what the guest is shown of its CPU (choose_cpu)
+#ifdef ELF_RUNTIME_X86_SHADOW
+    X86InsnPolicy policy; // shows the guest `cpu` and holds it to its instruction set
+#else
     CONTEXT initial;
 #endif
     KernelFutexTable futex;
@@ -193,6 +197,7 @@ static int rewrite_traps(const void *accepted, const ElfImage *plan, unsigned ch
 // rewritten to a faulting ud2.
 static const WindowsLoader loader = {
     .machine = GUEST_X86_64,
+    .cpu = &worker.cpu,
     .protection = protection,
 #ifdef ELF_RUNTIME_X86_SHADOW
     .vdso_trap = GUEST_VDSO_X86_SYSCALL,
@@ -537,6 +542,19 @@ static void open_descriptor_table(void) {
     windows_events_init(&worker.files, &worker.fd_lock, &worker.memory_lock);
 }
 
+// The CPU the guest is shown (abi/cpu_model.h): CPUID, XGETBV and the auxiliary vector show it.
+// A named baseline is also the guest's instruction set, which the shadow engine holds it to
+// (arch/x86_64/insn_isa.h); the trap rewriter runs guest code as it is, so it shows only the
+// host's CPU. NULL, or what failed.
+static const char *choose_cpu(GuestCpuBaseline baseline) {
+#ifdef ELF_RUNTIME_X86_SHADOW
+    return x86_insn_policy_choose_cpu(&worker.policy, baseline, &worker.cpu);
+#else
+    if (baseline != GUEST_CPU_HOST) return "a CPU baseline needs the shadow engine (elfrun-shadow)";
+    return guest_cpu_model_default(GUEST_X86_64, &worker.cpu) ? "cannot read the host CPU's features" : NULL;
+#endif
+}
+
 // ---- fork ---------------------------------------------------------------------------------------
 //
 // A child process is a new worker started from a snapshot of this one (windows/fork.h): the
@@ -548,7 +566,7 @@ enum { PART_PROCESS = 1, PART_THREAD, PART_FILES, PART_ALLOCATIONS, PART_ARGV };
 
 typedef struct {
     int32_t parent;
-    uint32_t trace, stats, trace_mask, reserved;
+    uint32_t trace, stats, trace_mask, cpu; // cpu: the GuestCpuBaseline (choose_cpu)
     uint64_t brk, vdso, vdso_sigreturn;
     WindowsMountsRecord mounts;
     char cwd[KERNEL_PATH_MAX];
@@ -613,6 +631,7 @@ static int64_t spawn_child(KernelTask *task, const GuestContext *regs, uint64_t 
     static ForkProcess process; // big, and only the forking thread writes it, under memory_lock
     process = (ForkProcess){
         .parent = worker.process.pid, .trace = (uint32_t)worker.trace, .stats = (uint32_t)worker.stats,
+        .cpu = worker.cpu.baseline,
         .trace_mask = linux_trace_mask(),
         .brk = worker.image.brk, .vdso = worker.image.vdso.value, .vdso_sigreturn = worker.process.vdso_sigreturn,
         .umask = worker.kernel_files.umask, .mapped_count = worker.image.mapped_count,
@@ -760,6 +779,8 @@ static const char *restore_fork(const WindowsSnapshotView *view, const ForkThrea
     worker.trace = (int)process->trace;
     worker.stats = (int)process->stats;
     linux_trace_set_mask(process->trace_mask);
+    const char *failure = choose_cpu((GuestCpuBaseline)process->cpu);
+    if (failure) return failure;
     worker.image.brk = process->brk;
     worker.image.vdso = (GuestAddress){process->vdso};
     worker.image.mapped_count = process->mapped_count;
@@ -779,7 +800,7 @@ static const char *restore_fork(const WindowsSnapshotView *view, const ForkThrea
             return "cannot adopt a file descriptor";
     }
     windows_mounts_adopt(&worker.mounts, &process->mounts);
-    const char *failure = mount_file_systems();
+    failure = mount_file_systems();
     if (failure) return failure;
     kernel_files_after_fork(&worker.kernel_files, 1);
     kernel_files_chdir(&worker.kernel_files, process->cwd);
@@ -1214,6 +1235,7 @@ static int start_engine(void) {
         .lock_memory = shadow_lock_memory,
         .unlock_memory = shadow_unlock_memory,
         .fault = shadow_fault,
+        .policy = worker.policy,
         .trace = worker.trace,
     };
     if (x86_shadow_init(&shadow_host))
@@ -1315,6 +1337,11 @@ int windows_run_worker(const WindowsWorkerOptions *options) {
     worker.trace = options->trace && !strcmp(options->trace, "1");
     linux_trace_set_mask(linux_trace_parse_env(options->trace));
     worker.stats = options->stats;
+    int baseline = options->cpu ? guest_cpu_baseline_parse(GUEST_X86_64, options->cpu)
+                                : (int)guest_cpu_default_baseline(GUEST_X86_64);
+    if (baseline < 0) return reject("--cpu must be host, x86-64-v1, x86-64-v2, x86-64-v3 or x86-64-v4");
+    const char *cpu_failure = choose_cpu((GuestCpuBaseline)baseline);
+    if (cpu_failure) return reject(cpu_failure);
     kernel_futex_init(&worker.futex);
     SYSTEM_INFO system;
     GetSystemInfo(&system);

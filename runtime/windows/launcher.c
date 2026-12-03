@@ -396,6 +396,7 @@ static void close_request(RunRequest *request) {
     close_handle(worker->mount.root);
     free((char *)worker->mount.guest_path);
     free((char *)worker->trace);
+    free((char *)worker->cpu);
     free(request->interpreter_path);
     free(request->replacement_path);
     list_free(&request->arguments);
@@ -405,10 +406,13 @@ static void close_request(RunRequest *request) {
 static const char USAGE[] =
     "usage: elfrun run [--network] [--rootfs PACK] [--interp GUEST_PATH HOST_ELF] [--argv0 NAME]\n"
     "                  [--exec GUEST_PATH HOST_ELF] [--env-clear] [--env NAME[=VALUE]]...\n"
-    "                  [--mount /GUEST=HOST_DIR[:ro]] [--trace[=CATEGORIES]] [--stats] ELF [ARG...]\n"
+    "                  [--mount /GUEST=HOST_DIR[:ro]] [--trace[=CATEGORIES]] [--stats] [--cpu=BASELINE]\n"
+    "                  ELF [ARG...]\n"
     "\n"
     "The guest gets the caller's environment, with PATH=/usr/bin:/bin and HOME=/root in place of the\n"
-    "Windows values; --env-clear starts it empty, and each --env sets or passes one variable.\n";
+    "Windows values; --env-clear starts it empty, and each --env sets or passes one variable.\n"
+    "--cpu shows the guest a CPU baseline (host, x86-64-v1 to x86-64-v4) and holds it to its\n"
+    "instruction set; the default is the host's CPU.\n";
 
 // Reads the arguments of `elfrun run` (argv[2] on) into `request`. Returns 0, or the status to
 // exit with.
@@ -437,6 +441,11 @@ static int parse_run(RunRequest *request, int argc, wchar_t **argv) {
             if (worker->trace) error = report("expected one --trace", ERROR_INVALID_PARAMETER);
             else if (!(worker->trace = option[7] ? windows_utf8_from_wide(option + 8) : _strdup("1")))
                 error = report("trace categories have no UTF-8 form", ERROR_NO_UNICODE_TRANSLATION);
+        } else if (!wcsncmp(option, L"--cpu=", 6)) {
+            // The worker checks the name, against its own architecture's baselines.
+            if (worker->cpu) error = report("expected one --cpu", ERROR_INVALID_PARAMETER);
+            else if (!(worker->cpu = windows_utf8_from_wide(option + 6)))
+                error = report("CPU baseline has no UTF-8 form", ERROR_NO_UNICODE_TRANSLATION);
         } else if (!wcscmp(option, L"--env-clear")) {
             clear_environment = 1;
         } else if (!wcscmp(option, L"--env") || !wcscmp(option, L"--mount") || !wcscmp(option, L"--argv0") ||
