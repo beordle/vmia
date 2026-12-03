@@ -7,6 +7,7 @@ The Apple Silicon macOS worker runs AArch64 Linux code natively inside an App Sa
 - `core/fd_table.c` owns guest descriptor numbers, close-on-exec flags and reference-counted open file descriptions. Each resource provider supplies the operation that releases its backing resource.
 - `macos/` provides the launcher and rootfs broker, worker sandbox, native mapping and code publication, ARM64 trap and resume paths, and the Darwin implementation of guest file and process operations.
 - `windows/` provides the Windows launcher, AppContainer worker, and x86-64 execution backend.
+- `cli/` is the `vmia` command for macOS: `images.c` (image lookup, import, pull, commit, rootfs packing), `instances.c` (run, exec, ps, stop, rm), `runtime_locate.c` (state directories, locating or building the runtime, the x86-64 CrossOver path), `gui.c` (PTY proxy, display threads, screenshots); `vmia.c` keeps `main`, the usage text and common helpers.
 - `display/` holds the host-side display stack of the `vmia` command: the Wayland compositor (`wayland.c`), the display interface it draws through (`display_hal.h`), and its Cocoa implementation (`display_cocoa.m`). It is not part of any worker.
 - The independent [ELF runtime suite](../tests/elf-runtime/README.md) contains the fixtures and adapters for all backends.
 

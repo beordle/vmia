@@ -115,6 +115,10 @@ macos/ipc.c
 
 [macos-cli]
 cli/vmia.c
+cli/images.c
+cli/instances.c
+cli/runtime_locate.c
+cli/gui.c
 display/wayland.c
 display/display_cocoa.m
 
