@@ -705,7 +705,8 @@ static int64_t win_vfs_ppid(void) { return windows_parent_pid(); }
 static int start_guest(void) {
     GuestMemory *memory = &win_engine.image.memory;
     size_t page = memory->page_size;
-    unsigned char *stack = windows_guest_alloc(page + WIN_GUEST_STACK_SIZE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    unsigned char *stack = windows_guest_alloc(memory, 0, page + WIN_GUEST_STACK_SIZE, MEM_RESERVE | MEM_COMMIT,
+                                               PAGE_READWRITE);
     DWORD previous;
     if (!stack || !VirtualProtect(stack, page, PAGE_NOACCESS, &previous)) return reject("cannot allocate the guest stack");
     stack += page; // below it, a guard page

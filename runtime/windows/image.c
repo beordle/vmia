@@ -4,6 +4,7 @@
 #include "../core/errno_map.h"
 #include "../core/exec_hooks.h"
 #include "../core/fs/imagefs.h"
+#include "../core/mm.h"
 #include "../core/sys_exec.h"
 #include "../core/sys_signal.h"
 #include "../core/vdso.h"
@@ -21,12 +22,13 @@ DWORD windows_image_data_protection(unsigned permissions) {
 }
 
 // Reserves the pages of `plan`, [low, low + size) in the file's terms: a fixed-address image at its
-// own guest address, anything else wherever the guest's memory goes. *placed is set when the host
+// own guest address, anything else where core/mm.h's layout puts it (`hint`: MM_ARENA_PROGRAMS
+// for the program, 0 for the rest). *placed is set when the host
 // address is not the guest address (WindowsLoader.place_fixed).
-static unsigned char *reserve_image(const WindowsLoader *loader, const ElfImage *plan, uint64_t low, size_t size,
-                                    unsigned char **placed) {
+static unsigned char *reserve_image(const WindowsLoader *loader, const WindowsImage *image, const ElfImage *plan,
+                                    uint64_t hint, uint64_t low, size_t size, unsigned char **placed) {
     *placed = NULL;
-    if (!plan->fixed) return windows_guest_alloc(size, MEM_RESERVE, PAGE_NOACCESS);
+    if (!plan->fixed) return windows_guest_alloc(&image->memory, hint, size, MEM_RESERVE, PAGE_NOACCESS);
     unsigned char *host = loader->place_fixed
         ? loader->place_fixed(low, size)
         : VirtualAlloc((void *)(uintptr_t)low, size, MEM_RESERVE, PAGE_NOACCESS);
@@ -49,7 +51,7 @@ static void free_image_pages(unsigned char *host, size_t size, int placed) {
 // get regions, its entry and program headers guest addresses, and *bias (when given) its load bias.
 // 0 or a negative Linux errno.
 static int map_elf(const WindowsLoader *loader, const unsigned char *data, ElfImage *plan, const void *accepted,
-                   WindowsImage *image, GuestAddress *bias) {
+                   WindowsImage *image, uint64_t hint, GuestAddress *bias) {
     if (image->mapped_count == WINDOWS_IMAGE_ELF_LIMIT) return -LINUX_ENOMEM;
     size_t previous_count = image->memory.region_count;
     size_t total = previous_count + plan->region_count;
@@ -69,7 +71,7 @@ static int map_elf(const WindowsLoader *loader, const unsigned char *data, ElfIm
         pages[i] = (GuestRegion){{start}, high - start, region.permissions};
     }
     unsigned char *placed;
-    unsigned char *host = reserve_image(loader, plan, low, (size_t)(high - low), &placed);
+    unsigned char *host = reserve_image(loader, image, plan, hint, low, (size_t)(high - low), &placed);
     if (!host) return -LINUX_ENOMEM;
     uint64_t base = plan->fixed ? low : (uintptr_t)host;
     for (size_t i = 0; i < plan->region_count; ++i) {
@@ -108,12 +110,13 @@ static int map_program_file(const WindowsLoader *loader, const unsigned char *da
                             WindowsImage *image, GuestAddress *bias) {
     const void *accepted = NULL;
     if (loader->accept && !(accepted = loader->accept(data, size, bias != NULL))) return -LINUX_ENOEXEC;
-    return map_elf(loader, data, plan, accepted, image, bias);
+    // The program, which `bias` is NULL for, goes where the layout puts programs (core/mm.h).
+    return map_elf(loader, data, plan, accepted, image, bias ? 0 : MM_ARENA_PROGRAMS, bias);
 }
 
 static int install_vdso(const WindowsLoader *loader, WindowsImage *image) {
     size_t page = image->memory.page_size;
-    void *address = windows_guest_alloc(page, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    void *address = windows_guest_alloc(&image->memory, 0, page, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     if (!address) return -LINUX_ENOMEM;
     DWORD previous;
     if (guest_vdso_build(address, page, loader->machine, loader->vdso_trap)) {
@@ -264,7 +267,7 @@ static int64_t map_library(const WindowsLoader *loader, WindowsImage *image, con
         elf_plan_destroy(&plan);
         return 0;
     }
-    int result = map_elf(loader, file->bytes, &plan, accepted, image, NULL);
+    int result = map_elf(loader, file->bytes, &plan, accepted, image, 0, NULL);
     if (result) {
         elf_plan_destroy(&plan);
         return result;

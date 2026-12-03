@@ -13,15 +13,6 @@ struct WindowsAllocation {
     WindowsAllocation *next;
 };
 
-// The arena: from 16 TiB up, which Windows leaves to programs that ask for it. The loader's
-// cursor starts two thirds of the way up, where Linux puts a position-independent program, and
-// only moves down; mmap fills the arena from its top down (core/mm.h), so the space between the
-// first program and the lowest mapping is where its heap grows.
-#define GUEST_ARENA UINT64_C(0x100000000000)
-#define GUEST_PROGRAMS UINT64_C(0x500000000000)
-#define GUEST_ARENA_END UINT64_C(0x700000000000)
-static volatile LONG64 arena_cursor = (LONG64)GUEST_PROGRAMS;
-
 #if defined(__x86_64__)
 // MAP_32BIT asks for memory below 2 GiB, which is outside the arena: such a mmap fails with
 // ENOMEM, as it does on Linux when the low 2 GiB are full.
@@ -40,18 +31,31 @@ static uint64_t granularity(void) {
     return unit;
 }
 
-void *windows_guest_alloc(size_t size, unsigned long type, unsigned long protection) {
-    uint64_t unit = granularity();
-    uint64_t span = (size + unit - 1) & ~(unit - 1);
-    for (;;) {
-        uint64_t top = (uint64_t)InterlockedExchangeAdd64(&arena_cursor, -(LONG64)span);
-        if (top > GUEST_PROGRAMS || top < GUEST_ARENA + span) return VirtualAlloc(NULL, size, type, protection);
-        void *base = VirtualAlloc((void *)(uintptr_t)(top - span), (size_t)span, MEM_RESERVE, PAGE_NOACCESS);
-        if (!base) continue;
-        if (!(type & MEM_COMMIT) || VirtualAlloc(base, size, MEM_COMMIT, protection) == base) return base;
+// A loader's reservation, for mm_place_with: VirtualAlloc's arguments and result.
+typedef struct {
+    unsigned long type, protection;
+    void *base;
+} LoaderAllocation;
+
+// Reserves whole units, so that guest mappings the layout puts in the rest of the last one can
+// use it (reserve below).
+static int take_reservation(void *context, uint64_t start, uint64_t size) {
+    LoaderAllocation *allocation = context;
+    uint64_t unit = granularity(), span = (size + unit - 1) & ~(unit - 1);
+    void *base = VirtualAlloc((void *)(uintptr_t)start, (size_t)span, MEM_RESERVE, PAGE_NOACCESS);
+    if (!base) return -LINUX_EEXIST; // the host's memory, or the program an execve replaces
+    if ((allocation->type & MEM_COMMIT) && VirtualAlloc(base, (size_t)size, MEM_COMMIT, allocation->protection) != base) {
         VirtualFree(base, 0, MEM_RELEASE);
-        return NULL;
+        return -LINUX_ENOMEM;
     }
+    allocation->base = base;
+    return 0;
+}
+
+void *windows_guest_alloc(const GuestMemory *memory, uint64_t hint, size_t size, unsigned long type,
+                          unsigned long protection) {
+    LoaderAllocation allocation = {type, protection, NULL};
+    return mm_place_with(memory, hint, size, take_reservation, &allocation) < 0 ? NULL : allocation.base;
 }
 
 int windows_reservation_of(uint64_t address, uint64_t reservation[2]) {
@@ -278,7 +282,7 @@ static const MmHost windows_host = {
 };
 
 static MmSpace space_of(GuestMemory *memory, WindowsAllocation **allocations) {
-    return (MmSpace){.memory = memory, .low = GUEST_ARENA, .high = GUEST_ARENA_END,
+    return (MmSpace){.memory = memory, .low = MM_ARENA, .high = MM_ARENA_END,
                      .map_32bit_limit = map_32bit_limit, .host = &windows_host, .context = allocations};
 }
 

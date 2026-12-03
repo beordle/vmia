@@ -20,6 +20,7 @@
 #include "../core/futex.h"
 #include "../core/guest.h"
 #include "../core/instance.h"
+#include "../core/mm.h"
 #include "../core/pipe.h"
 #include "../core/program.h"
 #include "../core/signal.h"
@@ -73,7 +74,14 @@ typedef struct {
 #include "static_profile.h"
 #endif
 
-enum { GUEST_STACK_BYTES = 1 << 20, DISPATCH_STACK_BYTES = 1 << 16 };
+enum {
+#ifdef ELF_RUNTIME_X86_SHADOW
+    GUEST_STACK_BYTES = MM_STACK_BYTES, // in the arena, where core/mm.h's layout puts it
+#else
+    GUEST_STACK_BYTES = 1 << 20, // in the Windows thread's reserved stack (start_guest)
+#endif
+    DISPATCH_STACK_BYTES = 1 << 16,
+};
 
 typedef struct WindowsThread {
 #ifdef ELF_RUNTIME_X86_SHADOW
@@ -1238,7 +1246,9 @@ static int start_guest(void) {
 #ifdef ELF_RUNTIME_X86_SHADOW
     // The guest's stack is memory of its own, which a fork child can have at the same address:
     // the Windows thread's stack is where the child's own thread stack is.
-    unsigned char *guest_stack = windows_guest_alloc(GUEST_STACK_BYTES, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    // It is the first guest memory, which the layout (core/mm.h) puts at the top of the arena.
+    unsigned char *guest_stack = windows_guest_alloc(&worker.image.memory, 0, GUEST_STACK_BYTES,
+                                                     MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     if (!guest_stack) return reject("cannot allocate the guest stack");
 #else
     // In the Windows thread's reserved stack: exception dispatch uses guest RSP before the
