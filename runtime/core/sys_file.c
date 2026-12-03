@@ -5,6 +5,7 @@
 #include "abi_wire.h"
 #include "errno_map.h"
 #include "file_io.h"
+#include "fasync.h"
 #include "file_lock.h"
 #include "net/identity.h"
 #include "pipe.h"
@@ -833,17 +834,35 @@ static int64_t sys_fcntl_lock(KernelFiles *files, const GuestMemory *memory, int
 // F_GETFL, F_SETFL (KOPEN_* flags, core/linux.c converts them) and the commands core/linux.c
 // leaves to the host.
 static int64_t sys_fcntl(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
-    enum { GETFL = 3, SETFL = 4, SETOWN = 8, GETOWN = 9, SETPIPE_SZ = 1031, GETPIPE_SZ = 1032 };
-    const GuestFdResource *resource = guest_fd_get(files->table, (int)args[0]);
+    enum { GETFL = 3, SETFL = 4, SETPIPE_SZ = 1031, GETPIPE_SZ = 1032 };
+    int fd = (int)args[0];
+    const GuestFdResource *resource = guest_fd_get(files->table, fd);
     if (!resource) return -LINUX_EBADF;
     switch (args[1]) {
-    case GETFL: return get_open_flags(resource);
+    case GETFL: {
+        int flags = get_open_flags(resource);
+        return flags >= 0 && kernel_fasync_on(files->table, fd) ? flags | (int)KOPEN_FASYNC : flags;
+    }
     case SETFL: {
         int current = get_open_flags(resource);
         if (current < 0) return current;
         unsigned changeable = KOPEN_APPEND | KOPEN_NONBLOCK | KOPEN_FASYNC | KOPEN_DIRECT | KOPEN_NOATIME;
+        // O_ASYNC: signal-driven I/O (core/fasync.h), which the file's own flags need not keep.
+        int async = (args[2] & KOPEN_FASYNC) != 0;
+        if (kernel_current && async != kernel_fasync_on(files->table, fd)) {
+            int error = kernel_fasync_set(kernel_current, files->table, fd, async);
+            if (error) return error;
+        }
         return set_open_flags(resource, ((unsigned)current & ~changeable) | ((unsigned)args[2] & changeable));
     }
+    case LINUX_F_SETOWN:
+    case LINUX_F_GETOWN:
+    case LINUX_F_SETOWN_EX:
+    case LINUX_F_GETOWN_EX:
+    case LINUX_F_SETSIG:
+    case LINUX_F_GETSIG:
+        if (!kernel_current) return args[1] == LINUX_F_SETOWN || args[1] == LINUX_F_GETOWN ? 0 : -LINUX_EINVAL;
+        return kernel_fasync_fcntl(kernel_current, files->table, memory, fd, (unsigned)args[1], args[2]);
     case LINUX_F_GETLK:
     case LINUX_F_SETLK:
     case LINUX_F_SETLKW:
@@ -851,9 +870,6 @@ static int64_t sys_fcntl(KernelFiles *files, const GuestMemory *memory, const ui
     case LINUX_F_OFD_SETLK:
     case LINUX_F_OFD_SETLKW:
         return sys_fcntl_lock(files, memory, (int)args[0], (int)args[1], args[2]);
-    case SETOWN:
-    case GETOWN:
-        return 0;
     case SETPIPE_SZ:
     case GETPIPE_SZ:
         return KERNEL_PIPE_CAP;

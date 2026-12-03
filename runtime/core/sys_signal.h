@@ -7,10 +7,10 @@
 // the mask, alternate stack and thread-directed signals the thread's (KernelTask).
 //
 // Signals come in through kernel_signal_post, which a host signal handler may call: the host
-// catches every signal the guest does not ignore (HostProc.route_signal), and the kernel decides
-// as they arrive what they do, by the disposition and the receiving thread's mask. Signals the
-// guest sends go out through the host (HostProc.send_signal). They are delivered at the
-// end of a system call (kernel_syscall_exit), where the engine hands core/ the guest's registers:
+// catches every signal the guest does not ignore or a thread blocks (HostProc.route_signal), and
+// the kernel decides as they arrive what they do, by the disposition and the receiving thread's
+// mask. Signals the guest sends go out through the host (HostProc.send_signal). They are
+// delivered at the end of a system call (kernel_syscall_exit), where the engine hands core/ the guest's registers:
 // the call is restarted or fails with EINTR, and a frame for each handler goes on the guest's
 // stack (GuestAbi.signal_frame_push), which rt_sigreturn takes off again.
 //

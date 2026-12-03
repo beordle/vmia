@@ -55,7 +55,7 @@ typedef struct pollfd NativePoll;
 enum {
     LINUX_AF_UNIX = 1, LINUX_AF_INET = 2, LINUX_AF_INET6 = 10, LINUX_STREAM = 1, LINUX_TCP = 6, LINUX_IPV6 = 41,
     LINUX_DGRAM = 2, LINUX_UDP = 17,
-    LINUX_SOL_SOCKET = 1, LINUX_MSG_PEEK = 2, LINUX_MSG_TRUNC = 0x20, LINUX_MSG_DONTWAIT = 0x40,
+    LINUX_SOL_SOCKET = 1, LINUX_MSG_OOB = 1, LINUX_MSG_PEEK = 2, LINUX_MSG_TRUNC = 0x20, LINUX_MSG_DONTWAIT = 0x40,
     LINUX_MSG_NOSIGNAL = 0x4000,
     LINUX_INET_BYTES = 16, LINUX_INET6_BYTES = 28,
 };
@@ -1360,7 +1360,7 @@ static int64_t transfer(const void *context, GuestFdResource resource, void *buf
     if (writing && object->egress && object->egress->replies != BAD_SOCKET)
         return dns_stream_write(sockets, object, buffer, size);
     NativeSocket handle = object->handle;
-    int mode = flags & LINUX_MSG_PEEK ? MSG_PEEK : 0;
+    int mode = (flags & LINUX_MSG_PEEK ? MSG_PEEK : 0) | (flags & LINUX_MSG_OOB ? MSG_OOB : 0);
 #ifdef MSG_NOSIGNAL
     if (writing) mode |= MSG_NOSIGNAL;
 #endif
@@ -2350,7 +2350,8 @@ static int64_t socket_operation(const GuestSockets *sockets, GuestFdResource res
         int writing = op == GUEST_SENDTO;
         if (object->type == LINUX_DGRAM) return datagram(sockets, object, args, writing);
         uint64_t flags = args[3];
-        unsigned allowed = LINUX_MSG_DONTWAIT | (writing ? LINUX_MSG_NOSIGNAL : LINUX_MSG_PEEK);
+        // Out-of-band data goes out as the host's, whose receiver's owner gets SIGURG (core/fasync.h).
+        unsigned allowed = LINUX_MSG_DONTWAIT | (writing ? LINUX_MSG_NOSIGNAL | LINUX_MSG_OOB : LINUX_MSG_PEEK);
         if (flags & ~((uint64_t)allowed)) return -95;
         if (writing && args[4]) {
             uint32_t length = (uint32_t)args[5];
