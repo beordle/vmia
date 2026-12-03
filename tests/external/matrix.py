@@ -1,0 +1,522 @@
+"""The compatibility matrix: cells, scheduling, differential verdicts, expectations, result JSON.
+
+tests/elf-runtime/suite.py --suite SUITE runs this (README.md, section 4):
+
+    python3 tests/elf-runtime/suite.py --suite ltp --cell x86_64-linux-worker-aot \\
+        [--cell ...] [--work DIR] [--subset smoke] [--case 'mmap*'] [--jobs N] [--repeat N] \\
+        [--update-expectations] [--oracle results/ltp/x86_64-linux-native.json]
+
+The linux-native cell of each architecture is the oracle and runs first, whether or not it is
+named: a case that does not pass natively is invalid in that run. Its results are cached in the
+work directory, keyed by the case's binary, its arguments, the kernel release and the uid.
+
+    python3 tests/external/matrix.py summary RESULTS_DIR OUT_DIR
+
+writes summary.json and summary.md from the result files of every suite and cell.
+
+Exit status: 0 everything as expected, 1 a regression, an unexpected pass or a stale expectation,
+2 a setup error.
+"""
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import datetime
+import fnmatch
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+EXTERNAL = Path(__file__).resolve().parent
+REPOSITORY = EXTERNAL.parents[1]
+sys.path.insert(0, str(EXTERNAL))
+sys.path.insert(0, str(REPOSITORY / 'tests/elf-runtime'))
+import backends  # noqa: E402
+import bridge as common  # noqa: E402
+import expectations  # noqa: E402
+
+RESULT_FORMAT = 'vmia-compat-results/1'
+SUMMARY_FORMAT = 'vmia-compat-summary/1'
+VERDICTS = ('pass', 'expected-fail', 'flaky', 'skipped', 'invalid', 'regression', 'unexpected-pass')
+ERRORS = ('regression', 'unexpected-pass')
+HARD_TIMEOUT_MARGIN = 30
+LOG_LIMIT = 64 * 1024
+DEFAULT_CELLS = ('x86_64-linux-native', 'x86_64-linux-worker-aot', 'x86_64-linux-worker-shadow',
+                 'x86_64-windows-wine-shadow')
+
+
+class SetupError(Exception):
+    pass
+
+
+def now():
+    return datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+
+
+def safe_name(case_id):
+    return case_id.replace('/', '_').replace(':', '__').replace('*', '_all_')
+
+
+def read_patterns(path):
+    return [line.split('#', 1)[0].strip() for line in path.read_text().splitlines()
+            if line.split('#', 1)[0].strip()]
+
+
+def select(cases, selections):
+    """The cases that match some pattern of every selection."""
+    return [case for case in cases
+            if all(any(fnmatch.fnmatchcase(case.id, pattern) for pattern in patterns) for patterns in selections)]
+
+
+def runtime_identity():
+    def git(*args):
+        result = subprocess.run(['git', '-C', REPOSITORY, *args], capture_output=True, text=True)
+        return result.stdout.strip()
+    return {'commit': git('rev-parse', 'HEAD'), 'dirty': bool(git('status', '--porcelain', '--', 'runtime'))}
+
+
+def components(bridge):
+    found = {}
+    for name in bridge.components:
+        fields = {}
+        for line in (EXTERNAL / name / 'UPSTREAM').read_text().splitlines():
+            key, _, value = line.partition(' ')
+            if key in ('version', 'commit', 'tree'):
+                fields[key] = value.strip()
+        found[name] = fields
+    return found
+
+
+class Stage:
+    """The run root R: the build, read-only to the guest, and one scratch directory per case, in a
+    directory every guest user can reach (the work directory need not be)."""
+
+    def __init__(self, bridge, out, user):
+        base = os.environ.get('VMIA_EXTERNAL_TMP', '/tmp')
+        self.root = Path(tempfile.mkdtemp(prefix=f'vmia-{bridge.name}-', dir=base))
+        self.root.chmod(0o755)
+        self.user = user
+        self.counter = 0
+        self.lock = threading.Lock()
+        for top in bridge.staged:
+            source = Path(out) / top
+            for path in source.rglob('*'):
+                target = self.root / 'build' / path.relative_to(out)
+                if path.is_dir():
+                    target.mkdir(parents=True, exist_ok=True)
+                elif path.is_file():
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    common.link_file(path, target)
+        (self.root / 'build').mkdir(exist_ok=True)
+        (self.root / 'cases').mkdir()
+
+    def scratch(self, cell):
+        with self.lock:
+            self.counter += 1
+            number = self.counter
+        path = self.root / 'cases' / cell.id / str(number)
+        path.mkdir(parents=True)
+        if self.user is not None:
+            os.chown(path, self.user, self.user)
+        return path
+
+    def remove(self):
+        shutil.rmtree(self.root, ignore_errors=True)
+
+
+class NativeCache:
+    """Native results by case, valid while the binary, its invocation, the kernel and the user are."""
+
+    def __init__(self, path):
+        self.path = path
+        self.entries = json.loads(path.read_text()) if path.is_file() else {}
+        self.digests = {}
+
+    def key(self, bridge, case, out):
+        binary = bridge.binary(case, out)
+        if binary not in self.digests:
+            self.digests[binary] = hashlib.sha256(binary.read_bytes()).hexdigest() if binary.is_file() else ''
+        # The invocation in a fixed layout stands for everything the bridge passes the case.
+        invocation = bridge.invocation(case, common.GuestLayout('/R/build', '/R/case'), 1)
+        return hashlib.sha256(json.dumps([self.digests[binary], invocation.argv, invocation.env, platform.release(),
+                                          backends.drop_privileges() or os.geteuid()]).encode()).hexdigest()
+
+    def get(self, key):
+        return self.entries.get(key)
+
+    def put(self, key, record):
+        self.entries[key] = record
+
+    def save(self):
+        common.write_json(self.path, self.entries)
+
+
+def run_case(bridge, backend, stage, case, multiplier):
+    scratch = stage.scratch(backend.cell)
+    guest_root = backend.guest_root(stage.root)
+    layout = common.GuestLayout(f'{guest_root}/build', f'{guest_root}/{scratch.relative_to(stage.root)}')
+    invocation = bridge.invocation(case, layout, multiplier)
+    launch = backend.launch(stage.root, invocation)
+    fields = backends.execute(launch, scratch, case.timeout * multiplier + HARD_TIMEOUT_MARGIN)
+    completed = common.Completed(**fields)
+    result = bridge.result(case, completed)
+    if result.status == 'pass':
+        shutil.rmtree(scratch, ignore_errors=True)
+    return completed, result
+
+
+def judge(status, native, entry):
+    """The verdict for a cell's result, given the native one and the expectation entry."""
+    if native != 'pass':
+        return 'invalid'
+    if entry and entry.status == 'skip':
+        return 'skipped'
+    if entry and entry.status == 'flaky':
+        return 'flaky'
+    if entry and entry.status == 'fail':
+        return 'unexpected-pass' if status == 'pass' else 'expected-fail'
+    return 'pass' if status == 'pass' else 'regression'
+
+
+class Run:
+    def __init__(self, args, log):
+        self.args = args
+        self.log = log
+        self.bridge = common.load_bridge(args.suite)
+        self.work = Path(args.work).resolve()
+        self.results_dir = Path(args.results).resolve() if args.results else self.work / 'results'
+        # A case runs when it matches the subset (if any) and a --case pattern (if any).
+        self.selections = []
+        if args.subset:
+            self.selections.append(read_patterns(EXTERNAL / args.suite / 'subsets' / f'{args.subset}.txt'))
+        if args.case:
+            self.selections.append(list(args.case))
+        # The bridge builds what the narrowest selection names.
+        self.patterns = min(self.selections, key=len) if self.selections else None
+        self.filtered = bool(self.selections)
+
+    def cells(self):
+        cells = [backends.Cell.parse(text) for text in (self.args.cell or DEFAULT_CELLS)]
+        for arch in sorted({cell.arch for cell in cells}):
+            native = backends.Cell(arch, 'linux-native')
+            if native not in cells and not self.args.oracle:
+                cells.insert(0, native)
+        # The oracle first.
+        return sorted(cells, key=lambda cell: cell.backend != 'linux-native')
+
+    def execute(self):
+        exit_status = 0
+        cells = self.cells()
+        for arch in sorted({cell.arch for cell in cells}):
+            arch_cells = [cell for cell in cells if cell.arch == arch]
+            exit_status = max(exit_status, self.run_arch(arch, arch_cells))
+        return exit_status
+
+    def build(self, arch):
+        out = self.work / 'build' / self.bridge.name / arch
+        started = time.monotonic()
+        build_log = self.work / 'build' / f'{self.bridge.name}-{arch}.log'
+        build_log.parent.mkdir(parents=True, exist_ok=True)
+        with build_log.open('a') as handle:
+            def note(message):
+                handle.write(message + '\n')
+            self.bridge.build(arch, out, self.args.zig, self.patterns, self.args.jobs, note)
+        self.log(f'{self.bridge.name}: built for {arch} in {time.monotonic() - started:.0f} s ({out})')
+        return out
+
+    def run_arch(self, arch, cells):
+        try:
+            out = self.build(arch)
+        except common.BuildError as error:
+            raise SetupError(str(error)) from None
+        if self.args.build_only:
+            return 0
+        all_cases = self.bridge.cases(arch, out)
+        cases = select(all_cases, self.selections)
+        if not cases:
+            raise SetupError(f'no {self.bridge.name} case matches the selection')
+        self.log(f'{self.bridge.name}: {len(cases)} cases for {arch}')
+
+        user = backends.drop_privileges()
+        stage = Stage(self.bridge, out, user)
+        exit_status = 0
+        try:
+            native = self.oracle(arch, cases, out, stage, cells)
+            for cell in cells:
+                if cell.backend == 'linux-native':
+                    continue
+                exit_status = max(exit_status, self.run_cell(cell, cases, all_cases, out, stage, native))
+        finally:
+            stage.remove()
+        return exit_status
+
+    def oracle(self, arch, cases, out, stage, cells):
+        """Native results {case id: record}, from --oracle, the cache, or a run."""
+        if self.args.oracle:
+            report = json.loads(Path(self.args.oracle).read_text())
+            return {record['id']: record for record in report['cases']}
+        cell = next(cell for cell in cells if cell.backend == 'linux-native')
+        backend = backends.backend_for(cell, self.work, self.args.zig, self.log)
+        try:
+            backend.available()
+        except backends.BackendUnavailable as error:
+            raise SetupError(f'{error}; give the native results with --oracle') from None
+        backend.prepare(stage.root)
+        cache = NativeCache(self.work / 'native' / f'{self.bridge.name}-{arch}.json')
+        records, pending = {}, []
+        for case in cases:
+            key = cache.key(self.bridge, case, out)
+            cached = cache.get(key)
+            if cached:
+                records[case.id] = cached
+            else:
+                pending.append((case, key))
+        if pending:
+            self.log(f'{cell.id}: running {len(pending)} cases ({len(cases) - len(pending)} cached)')
+        fresh = self.run_cases(backend, stage, out, [case for case, _ in pending])
+        for case, key in pending:
+            records[case.id] = fresh[case.id]
+            cache.put(key, fresh[case.id])
+        cache.save()
+        for record in records.values():
+            record['native'] = record['status']
+            record['verdict'] = 'pass' if record['status'] == 'pass' else 'invalid'
+        self.write(cell, backend, [records[case.id] for case in cases], 0)
+        return records
+
+    def run_cases(self, backend, stage, out, cases):
+        """Runs cases on a backend, judging nothing. Returns {case id: record}."""
+        multiplier = backend.timeout_multiplier
+        records = {}
+        log_dir = self.results_dir / self.bridge.name / 'logs' / backend.cell.id
+        done = [0]
+
+        def one(case):
+            record = {'id': case.id, 'family': case.family}
+            binary = self.bridge.binary(case, out)
+            if not binary.is_file():
+                record.update(status='build-error', duration=0.0, signature='not built')
+                return record
+            attempts = []
+            for _ in range(self.args.repeat):
+                completed, result = run_case(self.bridge, backend, stage, case, multiplier)
+                attempts.append(result.status)
+            record.update(status=next((status for status in attempts if status != 'pass'), 'pass'),
+                          duration=round(completed.duration, 3))
+            if self.args.repeat > 1:
+                record['attempts'] = attempts
+            if record['status'] != 'pass':
+                record.update(exit_status=completed.exit_status, signal=completed.signal,
+                              signature=result.signature, errnos=list(result.errnos), detail=result.detail)
+                path = log_dir / f'{safe_name(case.id)}.txt'
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b'--- argv: ' + ' '.join(case.argv).encode() + b'\n--- stdout\n'
+                                 + completed.stdout[:LOG_LIMIT] + b'\n--- stderr\n' + completed.stderr[:LOG_LIMIT])
+                record['log'] = str(path.relative_to(self.results_dir / self.bridge.name))
+            done[0] += 1
+            if done[0] % 200 == 0:
+                self.log(f'{backend.cell.id}: {done[0]}/{len(cases)}')
+            return record
+
+        ordinary = [case for case in cases if not case.exclusive]
+        exclusive = [case for case in cases if case.exclusive]
+        with ThreadPoolExecutor(max_workers=self.args.jobs or os.cpu_count()) as pool:
+            for record in pool.map(one, ordinary):
+                records[record['id']] = record
+        for case in exclusive:
+            records[case.id] = one(case)
+        return records
+
+    def run_cell(self, cell, cases, all_cases, out, stage, native):
+        backend = backends.backend_for(cell, self.work, self.args.zig, self.log)
+        try:
+            backend.available()
+        except backends.BackendUnavailable as error:
+            self.log(f'{cell.id}: skipped ({error})')
+            return 0
+        path = EXTERNAL / self.bridge.name / 'expectations' / f'{cell.id}.txt'
+        if not path.exists() and not self.args.update_expectations:
+            raise SetupError(f'{cell.id}: no {path.relative_to(REPOSITORY)}; create it with --update-expectations')
+        expected = expectations.Expectations(path) if path.exists() else None
+        lookup = (lambda case_id: expected.lookup(case_id)) if expected else (lambda case_id: None)
+        backend.prepare(stage.root)
+
+        def native_status(case):
+            record = native.get(case.id)
+            return record['status'] if record else 'missing'
+        runnable = [case for case in cases if native_status(case) == 'pass'
+                    and not ((entry := lookup(case.id)) and entry.status == 'skip')]
+        self.log(f'{cell.id}: running {len(runnable)} of {len(cases)} cases')
+        started = time.monotonic()
+        ran = self.run_cases(backend, stage, out, runnable)
+        records = []
+        for case in cases:
+            entry = lookup(case.id)
+            record = ran.get(case.id) or {'id': case.id, 'family': case.family, 'status': 'not-run'}
+            record['native'] = native_status(case)
+            record['verdict'] = judge(record['status'], record['native'], entry)
+            if entry and entry.status != 'pass':
+                record['expectation'] = entry.status
+                if entry.bug:
+                    record['bug'] = entry.bug
+            records.append(record)
+
+        stale = []
+        if expected and not self.filtered:
+            stale = expected.unmatched([case.id for case in all_cases])
+        self.write(cell, backend, records, time.monotonic() - started, stale)
+        problems = [record for record in records if record['verdict'] in ERRORS]
+        if self.args.update_expectations:
+            verdicts = {record['id']: record['verdict'] for record in records}
+            signatures = {record['id']: record.get('signature', '') or record['status'] for record in records}
+            removed, added = expectations.update(path, verdicts, signatures, [case.id for case in cases])
+            self.log(f'{cell.id}: {path.relative_to(REPOSITORY)}: {added} entries added, {removed} removed')
+            return 0
+        for record in problems[:40]:
+            self.log(f'  {record["verdict"]}: {record["id"]} ({record["status"]}) {record.get("signature", "")}')
+        if len(problems) > 40:
+            self.log(f'  ... and {len(problems) - 40} more')
+        for entry in stale:
+            self.log(f'  stale-expectation: {entry.where()}: {entry.pattern} matches no case')
+        return 1 if problems or stale else 0
+
+    def write(self, cell, backend, records, duration, stale=()):
+        counts = {verdict: 0 for verdict in VERDICTS}
+        for record in records:
+            counts[record['verdict']] += 1
+        summary = {'cases': len(records), 'valid': len(records) - counts['invalid'], **counts,
+                   'stale-expectation': len(stale)}
+        report = {
+            'format': RESULT_FORMAT, 'suite': self.bridge.name, 'components': components(self.bridge),
+            'cell': {'id': cell.id, 'arch': cell.arch, 'backend': cell.backend, 'engine': cell.engine,
+                     'cpu': cell.cpu, 'timeout_multiplier': backend.timeout_multiplier},
+            'runtime': runtime_identity(),
+            'host': {'system': f'{platform.system()} {platform.release()} {platform.machine()}',
+                     'page_size': os.sysconf('SC_PAGE_SIZE'), 'cpus': os.cpu_count()},
+            'selection': self.selections, 'started': now(), 'duration': round(duration, 1),
+            'cases': records, 'summary': summary,
+            'stale_expectations': [f'{entry.where()}: {entry.pattern}' for entry in stale],
+        }
+        common.write_json(self.results_dir / self.bridge.name / f'{cell.id}.json', report)
+        valid = summary['valid']
+        self.log(f'{cell.id}: {counts["pass"]}/{valid} valid cases pass, {counts["expected-fail"]} expected '
+                 f'failures, {counts["regression"]} regressions, {counts["unexpected-pass"]} unexpected passes, '
+                 f'{counts["skipped"]} skipped, {counts["invalid"]} invalid')
+        return summary
+
+
+# Summary --------------------------------------------------------------------------------------------
+
+def summarize(results_dir, out_dir, top=20):
+    """summary.json and summary.md from every result file under results_dir."""
+    results_dir, out_dir = Path(results_dir), Path(out_dir)
+    suites, clusters = {}, {}
+    for path in sorted(results_dir.glob('*/*.json')):
+        report = json.loads(path.read_text())
+        if report.get('format') != RESULT_FORMAT:
+            continue
+        suite = suites.setdefault(report['suite'], {
+            'components': {name: fields.get('version', '') for name, fields in report['components'].items()},
+            'cases': 0, 'invalid': {}, 'cells': {}})
+        cell = report['cell']['id']
+        if report['cell']['backend'] == 'linux-native':
+            suite['cases'] = len(report['cases'])
+            for record in report['cases']:
+                if record['status'] != 'pass':
+                    suite['invalid'][record['status']] = suite['invalid'].get(record['status'], 0) + 1
+            continue
+        counts = dict(report['summary'])
+        counts['pass_rate'] = round(counts['pass'] / counts['valid'], 4) if counts['valid'] else 0.0
+        suite['cells'][cell] = counts
+        for record in report['cases']:
+            if record['verdict'] not in ('expected-fail', 'regression', 'flaky') or record['status'] == 'pass':
+                continue
+            key = (report['suite'], record['family'], tuple(record.get('errnos', ())), record.get('signature', ''))
+            cluster = clusters.setdefault(key, {'suite': key[0], 'family': key[1], 'errnos': list(key[2]),
+                                                'signature': key[3], 'statuses': set(), 'cells': set(), 'cases': set()})
+            cluster['cells'].add(cell)
+            cluster['cases'].add(record['id'])
+            cluster['statuses'].add(record['status'])
+    ordered = sorted(clusters.values(), key=lambda c: (-len(c['cases']) * len(c['cells']), c['suite'], c['family']))
+    for cluster in ordered:
+        for name in ('cells', 'cases', 'statuses'):
+            cluster[name] = sorted(cluster[name])
+    summary = {'format': SUMMARY_FORMAT, 'generated': now(), 'runtime': {'commit': runtime_identity()['commit']},
+               'suites': suites, 'clusters': ordered}
+    common.write_json(out_dir / 'summary.json', summary)
+
+    lines = ['# Compatibility matrix', '', f'Generated {summary["generated"]} at {summary["runtime"]["commit"][:12]}.', '']
+    for name, suite in sorted(suites.items()):
+        versions = ', '.join(f'{component} {version}' for component, version in suite['components'].items())
+        invalid = ', '.join(f'{count} {status}' for status, count in sorted(suite['invalid'].items())) or 'none'
+        lines += [f'## {name} ({versions})', '', f'{suite["cases"]} cases; invalid natively: {invalid}.', '',
+                  '| Cell | Valid | Pass | Rate | Expected fail | Regression | Unexpected pass | Skipped |',
+                  '| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |']
+        for cell, counts in sorted(suite['cells'].items()):
+            lines.append(f'| {cell} | {counts["valid"]} | {counts["pass"]} | {counts["pass_rate"]:.1%} | '
+                         f'{counts["expected-fail"]} | {counts["regression"]} | {counts["unexpected-pass"]} | '
+                         f'{counts["skipped"]} |')
+        lines.append('')
+    lines += [f'## The {top} largest failure clusters', '',
+              '| Suite | Family | Errnos | Cases | Cells | Signature |', '| --- | --- | --- | ---: | --- | --- |']
+    for cluster in ordered[:top]:
+        signature = cluster['signature'].replace('|', '\\|')[:140]
+        lines.append(f'| {cluster["suite"]} | {cluster["family"]} | {" ".join(cluster["errnos"])} | '
+                     f'{len(cluster["cases"])} | {", ".join(cluster["cells"])} | {signature} |')
+    (out_dir / 'summary.md').write_text('\n'.join(lines) + '\n')
+    return summary
+
+
+# Command line ---------------------------------------------------------------------------------------
+
+def parser():
+    result = argparse.ArgumentParser(prog='suite.py --suite', description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    result.add_argument('--suite', required=True, choices=common.suites())
+    result.add_argument('--cell', action='append',
+                        help=f'a cell to run (repeatable); default: {", ".join(DEFAULT_CELLS)}')
+    result.add_argument('--work', default='work/external', help='build, cache and result directory')
+    result.add_argument('--results', help='result directory (default: WORK/results)')
+    result.add_argument('--subset', help='run the cases of <suite>/subsets/<SUBSET>.txt')
+    result.add_argument('--case', action='append', help='case id pattern (repeatable)')
+    result.add_argument('--jobs', type=int, default=os.cpu_count())
+    result.add_argument('--repeat', type=int, default=1)
+    result.add_argument('--update-expectations', action='store_true',
+                        help="rewrite each cell's expectation file from this run")
+    result.add_argument('--oracle', help='native results from this result JSON instead of running them')
+    result.add_argument('--zig', default=os.environ.get('ZIG', 'zig'))
+    result.add_argument('--build-only', action='store_true', help='build, and run nothing')
+    return result
+
+
+def log(message):
+    print(message, flush=True)
+
+
+def main(argv):
+    if argv[:1] == ['summary']:
+        if len(argv) != 3:
+            print('usage: matrix.py summary RESULTS_DIR OUT_DIR', file=sys.stderr)
+            return 2
+        summarize(argv[1], argv[2])
+        return 0
+    args = parser().parse_args(argv)
+    if args.repeat < 1:
+        print('--repeat must be at least 1', file=sys.stderr)
+        return 2
+    try:
+        return Run(args, log).execute()
+    except (SetupError, ValueError, OSError, expectations.ExpectationError, common.BuildError) as error:
+        print(f'SETUP FAILED: {error}', file=sys.stderr)
+        return 2
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

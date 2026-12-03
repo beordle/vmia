@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
-"""Regression tests for the Linux ELF runtime and its host process boundary."""
+"""Regression tests for the Linux ELF runtime and its host process boundary.
+
+With --suite, runs an external conformance suite (tests/external) over the compatibility matrix
+instead: see tests/external/matrix.py and tests/external/README.md. How each backend launches a
+guest is in backends.py."""
 
 import argparse
-from contextlib import contextmanager
 from dataclasses import dataclass
 import hashlib
 import json
@@ -22,9 +25,11 @@ import tempfile
 import time
 import uuid
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from backends import MACHINE_ALIASES, CrossOver, clean_environment, run, runtime_launcher  # noqa: E402
+
 
 ARCHITECTURES = {62: 'x86_64', 183: 'aarch64'}
-MACHINE_ALIASES = {'arm64': 'aarch64', 'amd64': 'x86_64'}
 ABI_CASES = ('loader.musl', 'io.wc', 'io.sha256', 'io.sha256-large')
 MAC_JIT_CASES = {
     'rewrite.jit-alias-macos': ('alias', b'JIT aliases: 41 -> 42, one subpage invalidated\n'),
@@ -40,7 +45,6 @@ MAC_SYSCALL_CASE = 'syscall.veneer-aarch64'
 FD_EVENTS_CASE = 'fd.epoll-eventfd-aarch64'
 X86_FD_EVENTS_CASE = 'fd.epoll-eventfd-x86-64'
 VDSO_CASE = 'loader.vdso'
-GVISOR_COMMON_CASE = 'gvisor.common'
 TCP_HTTP_CASE = 'net.tcp-http'
 UDP_CASE = 'net.udp-arm64'
 CLAUDE_INSTALL_CASE = 'app.claude-install-arm64'
@@ -108,21 +112,6 @@ class Fixture:
     architecture: str
 
 
-@dataclass(frozen=True)
-class CrossOver:
-    wine: Path
-    bottle: str
-    executable: Path
-
-    def command(self, arguments):
-        # Wine's default argument quoting loses trailing backslashes. Let Python
-        # encode the Windows command line and leave guest POSIX paths untouched.
-        windows_arguments = ['Z:' + str(arg).replace('/', '\\') if isinstance(arg, Path) else arg
-                             for arg in arguments]
-        return [self.wine, '--bottle', self.bottle, '--no-quotes', self.executable,
-                subprocess.list2cmdline(windows_arguments)]
-
-
 def require(condition, message):
     if not condition:
         raise AssertionError(message)
@@ -157,46 +146,9 @@ def find_fixture(rootfs):
     return Fixture(binary, interpreter, ARCHITECTURES[machine])
 
 
-def clean_environment(**overrides):
-    environment = os.environ.copy()
-    for name in ('KEEP_PHYSICAL_X18', 'TRACE_GUEST', 'ELFRUN_TRACE', 'ELFRUN_SYSCALL_STATS', 'ELFRUN_CODE_WRITE_WATCH',
-                 'ELFRUN_NATIVE_REBASE',
-                 'LD_PRELOAD', 'LD_LIBRARY_PATH', 'NODE_OPTIONS', 'PYTHONHOME', 'PYTHONPATH', 'PYTHONOPTIMIZE'):
-        environment.pop(name, None)
-    return environment | overrides
-
-
-def run(command, payload=b'', environment=None, cwd=None, timeout=30):
-    if isinstance(command[0], CrossOver):
-        command = command[0].command(command[1:])
-        environment = (environment if environment is not None else clean_environment()) | {'WINEDEBUG': '-all'}
-        timeout = max(timeout, 90)
-    return subprocess.run(command, capture_output=True, input=payload, timeout=timeout,
-                          cwd=cwd, env=environment if environment is not None else clean_environment())
-
-
 def expect(result, code, stdout=None):
     require(result.returncode == code and (stdout is None or result.stdout == stdout),
             f'exit={result.returncode}, stdout={result.stdout[:400]!r}, stderr={result.stderr[:700]!r}')
-
-
-@contextmanager
-def runtime_launcher(runtime, rootfs, jit_probe=False, node_profile=False, thread_fixtures=None,
-                     network=False, python_profile=False, cli_profile=False, test_elf=None, install_tools=False):
-    with tempfile.TemporaryDirectory(prefix='elf-runtime-build-', dir='/private/tmp') as temporary:
-        command = ['/bin/sh', runtime / 'build.sh', temporary]
-        if rootfs:
-            command.append(rootfs)
-        environment = clean_environment(ELFRUN_BUILD_JIT_PROBE='1' if jit_probe else '0',
-                                        ELFRUN_BUILD_NETWORK='1' if network else '0',
-                                        ELFRUN_ALPINE_NODE_PROFILE='1' if node_profile else '0',
-                                        ELFRUN_ALPINE_PYTHON_PROFILE='1' if python_profile else '0',
-                                        ELFRUN_ALPINE_CLI_PROFILE='1' if cli_profile else '0',
-                                        ELFRUN_MUSL_FIXTURES=str(thread_fixtures) if thread_fixtures else '',
-                                        ELFRUN_MUSL_TEST_ELF=str(test_elf) if test_elf else '',
-                                        ELFRUN_ALPINE_INSTALL_TOOLS='1' if install_tools else '0')
-        expect(run(command, environment=environment, timeout=120), 0)
-        yield Path(temporary) / 'elfrun'
 
 
 def check_abi(case, guest, arch):
@@ -1196,33 +1148,6 @@ def execute(args, cases, fixture, host_arch, worker=None):
                     elif case == VFS_INSTALL_CASE:
                         record['fixture_sha256'] = hashlib.sha256(args.vfs_elf.read_bytes()).hexdigest()
                         check_vfs_install(args.vfs_elf, worker, fixture)
-                    elif case == GVISOR_COMMON_CASE:
-                        manifest = json.loads((sources.parent / 'gvisor/common.json').read_text())
-                        wanted = {name for names in manifest['files'].values() for name in names}
-                        binary = args.gvisor_elf
-                        data = binary.read_bytes()
-                        require(data[:6] == b'\x7fELF\x02\x01' and len(data) >= 64, 'expected a Linux ELF64 test binary')
-                        architecture = ARCHITECTURES.get(struct.unpack_from('<H', data, 18)[0])
-                        expected_arch = 'x86_64' if windows else host_arch
-                        require(architecture == expected_arch, f'gVisor ELF is {architecture}, expected {expected_arch}')
-                        record.update(fixture_sha256=hashlib.sha256(data).hexdigest(), guest_arch=architecture,
-                                      gvisor_revision=manifest['revision'])
-                        command = [binary]
-                        if windows:
-                            command = [*windows, 'run', binary]
-                        elif args.backend == 'macos-runtime':
-                            command = [worker, 'run', binary]
-                        result = run([*command, '--gtest_color=no'], timeout=180)
-                        output = result.stdout.decode('utf-8', errors='replace')
-                        passed = re.findall(r'^\[       OK \] (\S+)', output, re.M)
-                        failed = set(re.findall(r'^\[  FAILED  \] (\S+\.\S+)', output, re.M))
-                        skipped = set(re.findall(r'^\[  SKIPPED \] (\S+\.\S+)', output, re.M))
-                        record.update(tests=passed, failed_tests=sorted(failed), skipped_tests=sorted(skipped))
-                        require(result.returncode == 0,
-                                f'exit={result.returncode}, stdout={result.stdout[-2400:]!r}, stderr={result.stderr[-700:]!r}')
-                        require(set(passed) == wanted and len(passed) == len(wanted),
-                                f'gVisor passed cases mismatch: expected {len(wanted)}, observed {len(passed)}, '
-                                f'names differing: {sorted(set(passed) ^ wanted)}')
                     elif case in PYTHON_CASES:
                         timeout = 300 if args.backend == 'windows-runtime' else 120
                         command = rootfs_program('python3', 'python-rootfs.bin', record)
@@ -1468,6 +1393,10 @@ def execute(args, cases, fixture, host_arch, worker=None):
 
 
 def main():
+    if '--suite' in sys.argv[1:] or any(arg.startswith('--suite=') for arg in sys.argv[1:]):
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'external'))
+        import matrix
+        return matrix.main(sys.argv[1:])
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--backend', choices=('macos-runtime', 'windows-runtime', 'linux-native'))
     parser.add_argument('--rootfs', type=lambda path: Path(path).resolve())
@@ -1498,8 +1427,6 @@ def main():
                         help='official Linux ARM64 musl Claude Code ELF')
     parser.add_argument('--vfs-elf', type=lambda path: Path(path).resolve(),
                         help='prebuilt Alpine AArch64 vfs_install.c executable')
-    parser.add_argument('--gvisor-elf', type=lambda path: Path(path).resolve(),
-                        help='prebuilt gVisor common-suite ELF for the selected backend')
     parser.add_argument('--windows-dir', type=lambda path: Path(path).resolve(),
                         help='directory with elfrun.exe and its matching x86-64 smoke ELF')
     parser.add_argument('--crossover-wine', type=lambda path: Path(path).resolve(),
@@ -1514,7 +1441,7 @@ def main():
                                  + (ELF_JIT_SHADOW, ELF_JIT_BATCH, MAC_SYSCALL_CASE, FIXED_ELF_CASE,
                                     CLAUDE_VERSION_CASE, NATIVE_REBASE_CASE)
                                  + NODE_CASES + WINDOWS_NODE_CASES + PYTHON_CASES + CLI_CASES
-                                 + (FD_EVENTS_CASE, TCP_HTTP_CASE, UDP_CASE, INSTANCE_CASE, VFS_INSTALL_CASE, GVISOR_COMMON_CASE, WINDOWS_ISOLATION_CASE,
+                                 + (FD_EVENTS_CASE, TCP_HTTP_CASE, UDP_CASE, INSTANCE_CASE, VFS_INSTALL_CASE, WINDOWS_ISOLATION_CASE,
                                     CLAUDE_INSTALL_CASE,
                                     'loader.interpreter-handle-x86-64')))
     parser.add_argument('--cc', default='cc', help='native compiler executable')
@@ -1531,7 +1458,6 @@ def main():
         print(f'{FIXED_ELF_CASE}\tmacos-runtime, linux-native (AArch64)')
         print(f'{NATIVE_REBASE_CASE}\tmacos-runtime (AArch64)')
         print(f'{CLAUDE_VERSION_CASE}\tmacos-runtime, linux-native (with --linux-chroot)')
-        print(f'{GVISOR_COMMON_CASE}\tlinux-native, macos-runtime, windows-runtime (with --gvisor-elf)')
         for case in ABI_CASES:
             print(f'{case}\tmacos-runtime, windows-runtime, linux-native (with rootfs)')
         print('isolation.raw-open\tmacos-runtime')
@@ -1612,8 +1538,6 @@ def main():
         parser.error('supply both CrossOver options with windows-runtime on macOS')
     if set(args.case or ()) & set(WINDOWS_NODE_CASES) and (args.backend != 'windows-runtime' or not args.rootfs):
         parser.error('Windows Node cases require windows-runtime and an x86-64 --rootfs with Node')
-    if GVISOR_COMMON_CASE in (args.case or ()) and not args.gvisor_elf:
-        parser.error('gvisor.common requires --gvisor-elf on Linux or a runtime worker')
     if node_selected and (host_arch != 'aarch64' or not args.rootfs
                           or (args.backend == 'linux-native' and not args.linux_chroot)):
         parser.error('Node cases require an AArch64 --rootfs with Node and --linux-chroot on Linux')
@@ -1626,7 +1550,7 @@ def main():
         available = RUNTIME_MAC_CASES + alpine + (MUSL_THREAD_CASES if args.thread_fixtures else ())
         cases = args.case or available
         choices = (available + NODE_CASES + PYTHON_CASES + CLI_CASES
-                   + (GVISOR_COMMON_CASE, TCP_HTTP_CASE, INSTANCE_CASE, VFS_INSTALL_CASE,
+                   + (TCP_HTTP_CASE, INSTANCE_CASE, VFS_INSTALL_CASE,
                       FIXED_ELF_CASE, CLAUDE_VERSION_CASE, CLAUDE_INSTALL_CASE, UDP_CASE, NATIVE_REBASE_CASE))
         if set(cases) - set(choices):
             parser.error('the selected fixtures are unavailable on macos-runtime')
@@ -1636,7 +1560,7 @@ def main():
         available = (X86_SHARED_CASES + (VDSO_CASE,) if crossover else WINDOWS_CASES) + (
             WINDOWS_ALPINE_CASES if args.rootfs else ())
         cases = args.case or available
-        if (set(cases) - set(available + WINDOWS_NODE_CASES + PYTHON_CASES + CLI_CASES + (GVISOR_COMMON_CASE, TCP_HTTP_CASE))
+        if (set(cases) - set(available + WINDOWS_NODE_CASES + PYTHON_CASES + CLI_CASES + (TCP_HTTP_CASE,))
                 or not args.windows_dir):
             parser.error('select Windows cases and supply --windows-dir')
     else:

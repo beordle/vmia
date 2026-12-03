@@ -1,0 +1,349 @@
+"""How to launch a guest ELF on each backend: the one place that knows how to run a guest on each host.
+
+suite.py's own cases use the launch helpers (clean_environment, run, CrossOver, runtime_launcher);
+the external suites (tests/external/matrix.py) use the Backend classes, one per matrix backend:
+
+  linux-native   the ELF itself, on the host kernel: the oracle
+  linux-worker   runtime/linux/ (ELFRUN_ENGINE aot or shadow, ELFRUN_CPU), as tests/linux/run.sh runs it
+  windows-wine   the engine-test build of windows/build_x86_64_shadow.sh under wine, as
+                 runtime/tools/wine_smoke.sh runs it
+
+A matrix cell is <arch>-<backend>[-<engine>][@<cpu>] (tests/external/README.md, section 4).
+"""
+
+from contextlib import contextmanager
+from dataclasses import dataclass
+import hashlib
+import os
+from pathlib import Path
+import platform
+import shutil
+import signal
+import subprocess
+import tempfile
+import time
+
+REPOSITORY = Path(__file__).resolve().parents[2]
+RUNTIME = REPOSITORY / 'runtime'
+MACHINE_ALIASES = {'arm64': 'aarch64', 'amd64': 'x86_64'}
+HOST_ARCH = MACHINE_ALIASES.get(platform.machine(), platform.machine())
+CPU_BASELINES = ('host', 'x86-64-v1', 'x86-64-v2', 'x86-64-v3', 'x86-64-v4')
+UNPRIVILEGED = 65534       # nobody: what root runs the guests as
+
+
+# Launch helpers for suite.py's hand-written cases -------------------------------------------------
+
+@dataclass(frozen=True)
+class CrossOver:
+    wine: Path
+    bottle: str
+    executable: Path
+
+    def command(self, arguments):
+        # Wine's default argument quoting loses trailing backslashes. Let Python
+        # encode the Windows command line and leave guest POSIX paths untouched.
+        windows_arguments = ['Z:' + str(arg).replace('/', '\\') if isinstance(arg, Path) else arg
+                             for arg in arguments]
+        return [self.wine, '--bottle', self.bottle, '--no-quotes', self.executable,
+                subprocess.list2cmdline(windows_arguments)]
+
+
+def clean_environment(**overrides):
+    environment = os.environ.copy()
+    for name in ('KEEP_PHYSICAL_X18', 'TRACE_GUEST', 'ELFRUN_TRACE', 'ELFRUN_SYSCALL_STATS', 'ELFRUN_CODE_WRITE_WATCH',
+                 'ELFRUN_NATIVE_REBASE',
+                 'LD_PRELOAD', 'LD_LIBRARY_PATH', 'NODE_OPTIONS', 'PYTHONHOME', 'PYTHONPATH', 'PYTHONOPTIMIZE'):
+        environment.pop(name, None)
+    return environment | overrides
+
+
+def run(command, payload=b'', environment=None, cwd=None, timeout=30):
+    if isinstance(command[0], CrossOver):
+        command = command[0].command(command[1:])
+        environment = (environment if environment is not None else clean_environment()) | {'WINEDEBUG': '-all'}
+        timeout = max(timeout, 90)
+    return subprocess.run(command, capture_output=True, input=payload, timeout=timeout,
+                          cwd=cwd, env=environment if environment is not None else clean_environment())
+
+
+@contextmanager
+def runtime_launcher(runtime, rootfs, jit_probe=False, node_profile=False, thread_fixtures=None,
+                     network=False, python_profile=False, cli_profile=False, test_elf=None, install_tools=False):
+    """Builds the macOS worker and launcher for one run (macos/build.sh) and yields the launcher."""
+    with tempfile.TemporaryDirectory(prefix='elf-runtime-build-', dir='/private/tmp') as temporary:
+        command = ['/bin/sh', runtime / 'build.sh', temporary]
+        if rootfs:
+            command.append(rootfs)
+        environment = clean_environment(ELFRUN_BUILD_JIT_PROBE='1' if jit_probe else '0',
+                                        ELFRUN_BUILD_NETWORK='1' if network else '0',
+                                        ELFRUN_ALPINE_NODE_PROFILE='1' if node_profile else '0',
+                                        ELFRUN_ALPINE_PYTHON_PROFILE='1' if python_profile else '0',
+                                        ELFRUN_ALPINE_CLI_PROFILE='1' if cli_profile else '0',
+                                        ELFRUN_MUSL_FIXTURES=str(thread_fixtures) if thread_fixtures else '',
+                                        ELFRUN_MUSL_TEST_ELF=str(test_elf) if test_elf else '',
+                                        ELFRUN_ALPINE_INSTALL_TOOLS='1' if install_tools else '0')
+        result = run(command, environment=environment, timeout=120)
+        if result.returncode:
+            raise AssertionError(f'macOS build failed: exit={result.returncode}, stderr={result.stderr[-700:]!r}')
+        yield Path(temporary) / 'elfrun'
+
+
+# Matrix backends ----------------------------------------------------------------------------------
+
+class BackendUnavailable(Exception):
+    """This host cannot run the cell; the message says why."""
+
+
+@dataclass(frozen=True)
+class Cell:
+    arch: str
+    backend: str
+    engine: str = ''
+    cpu: str = 'host'
+
+    @property
+    def id(self):
+        engine = f'-{self.engine}' if self.engine else ''
+        cpu = f'@{self.cpu}' if self.cpu != 'host' else ''
+        return f'{self.arch}-{self.backend}{engine}{cpu}'
+
+    @staticmethod
+    def parse(text):
+        name, _, cpu = text.partition('@')
+        arch, _, rest = name.partition('-')
+        for backend in BACKENDS:
+            if rest == backend or rest.startswith(backend + '-'):
+                cell = Cell(arch, backend, rest[len(backend) + 1:], cpu or 'host')
+                BACKENDS[backend].check(cell)
+                return cell
+        raise ValueError(f'{text}: unknown backend; cells are <arch>-<backend>[-<engine>][@<cpu>] '
+                         f'with a backend of {", ".join(BACKENDS)}')
+
+
+@dataclass(frozen=True)
+class Launch:
+    argv: list
+    env: dict
+    user: object = None       # uid and gid to run as, or None for the invoking user
+
+
+def drop_privileges():
+    """Root runs guests as nobody: root on the host kernel would let the suites change the machine."""
+    return UNPRIVILEGED if os.geteuid() == 0 else None
+
+
+def tree_digest(paths):
+    digest = hashlib.sha256()
+    for path in sorted(paths):
+        digest.update(str(path.relative_to(REPOSITORY)).encode() + b'\0' + path.read_bytes())
+    return digest.hexdigest()
+
+
+def runtime_digest():
+    return tree_digest([path for path in RUNTIME.rglob('*') if path.is_file()
+                        and path.suffix in ('.c', '.h', '.S', '.s', '.sh', '.txt', '.py', '.inc')])
+
+
+class Backend:
+    """One way of running guests. A backend is set up once per work directory (prepare) and then
+    launches each case of a cell (launch). The run root R (tests/external/README.md, "Guest layout
+    contract") is a host directory; guest_root is its guest path."""
+    name = ''
+    engines = ('',)
+    cpus = ('host',)
+    arches = ()
+    timeout_multiplier = 1
+
+    @classmethod
+    def check(cls, cell):
+        if cell.engine not in cls.engines:
+            raise ValueError(f'{cell.id}: {cls.name} has the engines {", ".join(e or "(none)" for e in cls.engines)}')
+        if cell.cpu not in cls.cpus:
+            raise ValueError(f'{cell.id}: {cls.name} has the CPU baselines {", ".join(cls.cpus)}')
+
+    def __init__(self, cell, work, zig, log=print):
+        self.cell, self.work, self.zig, self.log = cell, Path(work), zig, log
+
+    def available(self):
+        """Raises BackendUnavailable when this host cannot run the cell."""
+        if HOST_ARCH not in self.arches or not platform.system() == 'Linux':
+            raise BackendUnavailable(f'{self.cell.id} needs an {"/".join(self.arches)} Linux host')
+
+    def prepare(self, root):
+        """Builds what the cell needs and puts it where the guest's user can reach it, under root."""
+
+    def guest_root(self, root):
+        return str(root)
+
+    def user(self):
+        return drop_privileges()
+
+    def launch(self, root, invocation):
+        raise NotImplementedError
+
+    def _build_once(self, name, digest, command):
+        """Runs a build command ('{out}' standing for its output directory) into
+        work/backends/<name>, unless it already ran there for digest."""
+        out = self.work / 'backends' / name
+        stamp = out / 'BUILD-KEY'
+        if stamp.is_file() and stamp.read_text().strip() == digest:
+            return out
+        if out.exists():
+            shutil.rmtree(out)
+        out.mkdir(parents=True)
+        result = subprocess.run([str(out) if part == '{out}' else part for part in command], capture_output=True, text=True, errors='replace',
+                                env=clean_environment(ZIG=str(self.zig)))
+        (out / 'build.log').write_text(result.stdout + result.stderr)
+        if result.returncode:
+            raise BackendUnavailable(f'{self.cell.id}: the worker did not build; see {out}/build.log')
+        stamp.write_text(digest + '\n')
+        return out
+
+
+class LinuxNative(Backend):
+    name = 'linux-native'
+    arches = ('x86_64', 'aarch64')
+
+    def available(self):
+        super().available()
+        if self.cell.arch != HOST_ARCH:
+            raise BackendUnavailable(f'{self.cell.id} needs an {self.cell.arch} host')
+
+    def launch(self, root, invocation):
+        return Launch(list(invocation.argv), dict(invocation.env), self.user())
+
+
+class LinuxWorker(Backend):
+    name = 'linux-worker'
+    engines = ('aot', 'shadow')
+    cpus = CPU_BASELINES
+    arches = ('x86_64',)
+
+    def prepare(self, root):
+        out = self._build_once('linux-worker', runtime_digest(), ['sh', str(RUNTIME / 'linux/build.sh'), '{out}'])
+        (root / 'runner').mkdir(exist_ok=True)
+        shutil.copy2(out / 'elfrun-linux', root / 'runner/elfrun-linux')
+        # Translations are cached per cell, in a directory the guest's user owns.
+        cache = root / 'cache' / self.cell.id
+        cache.mkdir(parents=True, exist_ok=True)
+        if self.user() is not None:
+            os.chown(cache, self.user(), self.user())
+
+    def launch(self, root, invocation):
+        env = dict(invocation.env) | {'ELFRUN_ENGINE': self.cell.engine,
+                                      'ELFRUN_CACHE_DIR': str(root / 'cache' / self.cell.id)}
+        if self.cell.cpu != 'host':
+            env['ELFRUN_CPU'] = self.cell.cpu
+        return Launch([str(root / 'runner/elfrun-linux'), *invocation.argv], env, self.user())
+
+
+def windows_path(path):
+    """Wine sees the Linux file system as drive Z:."""
+    return 'Z:' + str(path).replace('/', '\\')
+
+
+class WindowsWine(Backend):
+    name = 'windows-wine'
+    engines = ('shadow',)
+    cpus = CPU_BASELINES
+    arches = ('x86_64',)
+    timeout_multiplier = 4
+    GUEST_ROOT = '/vmia-test'
+
+    def available(self):
+        super().available()
+        self.wine = shutil.which(os.environ.get('WINE', 'wine'))
+        if not self.wine:
+            raise BackendUnavailable(f'{self.cell.id}: wine not found; set WINE')
+
+    def prepare(self, root):
+        out = self._build_once('windows-x64-engine-test', runtime_digest(),
+                               ['sh', str(RUNTIME / 'windows/build_x86_64_shadow.sh'), '{out}', '--zig', str(self.zig),
+                                '--engine-test'])
+        self.executable = out / 'elfrun-shadow-engine-test.exe'
+        self.prefix = os.environ.get('WINEPREFIX') or str(self.work / 'wineprefix')
+
+    def guest_root(self, root):
+        return self.GUEST_ROOT
+
+    def user(self):
+        return None           # the guest's identity is the worker's own
+
+    def launch(self, root, invocation):
+        program = invocation.argv[0]
+        if not program.startswith(self.GUEST_ROOT + '/'):
+            raise ValueError(f'{program} is not under the run root')
+        host_program = str(root) + program[len(self.GUEST_ROOT):]
+        argv = [self.wine, windows_path(self.executable), 'run', '--env-clear']
+        for name, value in invocation.env.items():
+            argv += ['--env', f'{name}={value}']
+        if self.cell.cpu != 'host':
+            argv.append(f'--cpu={self.cell.cpu}')
+        argv += ['--mount', f'{self.GUEST_ROOT}={windows_path(root)}', '--argv0', program,
+                 windows_path(host_program), *invocation.argv[1:]]
+        env = {'HOME': os.environ.get('HOME', '/root'), 'PATH': '/usr/bin:/bin', 'WINEPREFIX': self.prefix,
+               'WINEDEBUG': '-all'}
+        return Launch(argv, env, None)
+
+
+BACKENDS = {backend.name: backend for backend in (LinuxNative, LinuxWorker, WindowsWine)}
+
+
+def backend_for(cell, work, zig, log=print):
+    return BACKENDS[cell.backend](cell, work, zig, log)
+
+
+# Running one launch -------------------------------------------------------------------------------
+
+def _session_members(session):
+    members = []
+    for entry in os.scandir('/proc'):
+        if not entry.name.isdigit():
+            continue
+        try:
+            fields = Path(entry.path, 'stat').read_text().rsplit(')', 1)[1].split()
+        except OSError:
+            continue
+        if int(fields[3]) == session:
+            members.append(int(entry.name))
+    return members
+
+
+def kill_session(session):
+    """Kills every process of a session: a case's whole process tree, whatever process groups its
+    processes made (LTP's library puts each test in a group of its own)."""
+    for _ in range(10):
+        members = _session_members(session)
+        if not members:
+            return
+        for pid in members:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        time.sleep(0.05)
+
+
+def execute(launch, cwd, timeout, limit=1 << 20):
+    """Runs a launch in a session of its own, with no standard input, and kills the session at the
+    timeout. Standard streams are kept up to limit bytes each. Returns the fields of
+    tests/external/bridge.py's Completed."""
+    started = time.monotonic()
+    extra = {}
+    if launch.user is not None:
+        extra = {'user': launch.user, 'group': launch.user, 'extra_groups': []}
+    process = subprocess.Popen(launch.argv, cwd=cwd, env=launch.env, stdin=subprocess.DEVNULL,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True, **extra)
+    timed_out = False
+    try:
+        stdout, stderr = process.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        # A process left behind can hold the streams open after the case itself ended.
+        timed_out = process.poll() is None
+        kill_session(process.pid)
+        stdout, stderr = process.communicate()
+    kill_session(process.pid)
+    status = process.returncode
+    return {'exit_status': None if status < 0 or timed_out else status,
+            'signal': -status if status < 0 and not timed_out else None, 'timed_out': timed_out,
+            'stdout': stdout[:limit], 'stderr': stderr[:limit], 'duration': time.monotonic() - started}

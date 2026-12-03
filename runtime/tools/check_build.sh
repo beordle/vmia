@@ -21,6 +21,12 @@
 # N  Windows x64 shadow worker sends guest sockets through a SOCKS5 server under wine
 #    (tests/net/run.sh; L runs the same cases with the Linux worker). Skipped where wine or
 #    python3 is missing.
+# M  External conformance suites (tests/external): the vendored trees match their UPSTREAM digests,
+#    and the smoke subsets of LTP and gVisor, built with zig, run on x86-64 linux-native (the
+#    oracle), the Linux worker (aot and shadow) and, where wine is present, the Windows x64 worker
+#    under wine, against the expectation files; the smoke subsets also build for aarch64. Needs an
+#    x86-64 Linux host and python3; skipped on other machines. Builds and the native results are
+#    kept in OUT_DIR/M, so a rerun with the same OUT_DIR is faster.
 #
 # Environment:
 #   ZIG        zig executable (default: zig on PATH). Version 0.15.2 is known to work:
@@ -29,15 +35,15 @@
 #   CC         host C compiler for checks A, E, X and L (default: cc)
 #   MACOS_SDK  path to a macOS SDK; when unset, check B uses the declaration stubs in
 #              tools/macos-sdk-stubs for the few SDK headers zig does not ship
-#   WINE       wine executable for checks S and N (default: wine on PATH); WINEPREFIX as for wine
+#   WINE       wine executable for checks S, N and M (default: wine on PATH); WINEPREFIX as for wine
 set -eu
 
 runtime=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-only=ABCDEFGHWXLSN
+only=ABCDEFGHWXLSNM
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --only) only=$(printf '%s' "$2" | tr -d ', '); shift 2 ;;
-        -h|--help) sed -n '2,31p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,38p' "$0"; exit 0 ;;
         -*) printf 'unknown option: %s\n' "$1" >&2; exit 2 ;;
         *) break ;;
     esac
@@ -279,7 +285,7 @@ fi
 
 if want S; then
     if ! command -v "${WINE:-wine}" >/dev/null 2>&1; then
-        skip S "wine not found; set SINE"
+        skip S "wine not found; set WINE"
     elif need_zig S; then
         if ZIG="$zig" sh "$runtime/tools/wine_smoke.sh" "$out/S" >"$out/S.log" 2>&1; then
             # Checks that pass now although they are listed are reported, not failed.
@@ -305,6 +311,37 @@ if want N; then
         else
             sed 's/^/    /' "$out/N.log" | tail -n 40
             fail N "guest sockets under wine"
+        fi
+    fi
+fi
+
+if want M; then
+    if [ "$(uname -s)" != Linux ] || [ "$(uname -m)" != x86_64 ]; then
+        skip M "needs an x86-64 Linux host"
+    elif ! command -v python3 >/dev/null 2>&1; then
+        skip M "python3 not found"
+    elif need_zig M; then
+        set -- --cell x86_64-linux-native --cell x86_64-linux-worker-aot --cell x86_64-linux-worker-shadow
+        if command -v "${WINE:-wine}" >/dev/null 2>&1; then
+            set -- "$@" --cell x86_64-windows-wine-shadow
+        else
+            printf '  M: wine not found; the windows-wine cell is skipped\n'
+        fi
+        suite=$runtime/../tests/elf-runtime/suite.py
+        m_failed=
+        python3 "$runtime/../tests/external/import.py" --check >"$out/M.log" 2>&1 || m_failed="$m_failed vendored-trees"
+        for name in ltp gvisor; do
+            python3 "$suite" --suite "$name" --subset smoke "$@" --work "$out/M" --zig "$zig" \
+                >>"$out/M.log" 2>&1 || m_failed="$m_failed $name"
+            python3 "$suite" --suite "$name" --subset smoke --cell aarch64-linux-native --build-only \
+                --work "$out/M" --zig "$zig" >>"$out/M.log" 2>&1 || m_failed="$m_failed $name-aarch64"
+        done
+        grep -E '^x86_64-[a-z0-9@-]+: [0-9]+/[0-9]+ valid' "$out/M.log" | sed 's/^/  /' || true
+        if [ -z "$m_failed" ]; then
+            pass M
+        else
+            sed 's/^/    /' "$out/M.log" | tail -n 40
+            fail M "external suites:$m_failed"
         fi
     fi
 fi

@@ -9,25 +9,18 @@
 
 宿主隔离用单独的正反对照。正常进程必须能打开测试刚建的文件，受限进程执行同一个未改写的宿主调用必须得到明确的拒绝。崩溃、找不到文件或 Linux 兼容层自己返回错误都不能让这个用例通过。
 
-## 运行 gVisor 上游测试
+## 外部一致性测试：LTP 和 gVisor
 
-`gvisor.common` 直接编译清单指定的上游测试文件，链接 GoogleTest、GoogleMock 和 musl，生成 ARM64 与 x86-64 Linux 静态 PIE。适配头提供这批用例用到的 syscall 返回值和 `errno` 匹配器。测试入口检查清单里的每个名称都通过，并把上游提交和 ELF 摘要写入报告。目前覆盖未知 syscall、`brk` 失败语义、`clock_getres`、`getrandom`、`sched_yield` 和 `sigaction` 参数检查。 [用例清单](gvisor/common.json) · [上游测试源码](https://github.com/google/gvisor/tree/5b3efba64e90f2845228f40020347220c527f9e8/test/syscalls/linux)
+上游的 LTP `testcases/kernel/syscalls` 和 gVisor `test/syscalls` 原样放在 `tests/external/` 下，由各自的 bridge 用 zig 编译成静态 PIE，再经由 `suite.py --suite` 在兼容矩阵上运行。原生 Linux 是基准：原生不通过的用例在本次运行中无效。每个套件、每个单元格有一份预期文件，列出允许失败的用例。各后端怎样启动客机在 `backends.py` 里，手写用例和外部套件共用。设计见 [tests/external/README.md](../external/README.md)。
 
 ```sh
-python3 tests/elf-runtime/gvisor/build.py work/gvisor-common \
-  --gvisor-dir "$gvisor" --googletest-dir "$googletest" --zig "$zig"
-
-python3 tests/elf-runtime/suite.py --backend macos-runtime --case gvisor.common \
-  --gvisor-elf work/gvisor-common/gvisor-common-aarch64.elf
-
-python3 runtime/windows/build.py work/gvisor-common/windows --zig "$zig" --engine-test \
-  --test-elf work/gvisor-common/gvisor-common-x86_64.elf
-python3 tests/elf-runtime/suite.py --backend windows-runtime --case gvisor.common \
-  --windows-dir work/gvisor-common/windows --gvisor-elf work/gvisor-common/gvisor-common-x86_64.elf \
-  --crossover-wine "$wine" --crossover-bottle "$bottle"
+python3 tests/elf-runtime/suite.py --suite gvisor --subset smoke \
+  --cell x86_64-linux-native --cell x86_64-linux-worker-aot --cell x86_64-windows-wine-shadow \
+  --work work/external --zig "$zig"
+sh tests/external/nightly.sh work/nightly
 ```
 
-Windows 构建命令需要 Zig、`llvm-objdump` 和 `ld.lld`。在同架构 Linux 上用 `--backend linux-native --case gvisor.common --gvisor-elf …` 执行同一个 ELF。`loader.vdso`、`fd.epoll-eventfd-*`、线程和生成代码的用例同时覆盖现有后端里的路径。
+`check_build.sh` 的 M 项运行两个套件的冒烟子集。旧的 `gvisor.common` 用例和它的手写清单已经并入 gVisor 冒烟子集。
 
 ## 官方安装脚本端到端回归
 

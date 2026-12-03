@@ -25,7 +25,7 @@
 | 套件 | 入口 | 提交信息里记录的数字（提交 `2a9b31f`） |
 | --- | --- | --- |
 | 回归套件 | `tests/elf-runtime/suite.py --backend macos-runtime` 和 `--backend windows-runtime` | 无 |
-| gVisor syscall 测试 | `tests/elf-runtime/gvisor/build.py` 构建，`suite.py --gvisor-elf` 运行 | 83 个套件共 883 项通过 |
+| gVisor syscall 测试 | 当时由 `tests/elf-runtime/gvisor/build.py` 构建（现为 `suite.py --suite gvisor`，见 `tests/external/`） | 83 个套件共 883 项通过 |
 | musl libc-test | 仓库内没有入口，待确认运行方式 | 135/144 |
 | Open POSIX Test Suite | 仓库内没有入口，待确认运行方式 | 566/580 |
 | 性能 | `runtime/PERFORMANCE_HANDOFF.md` 的"重跑命令"一节 | 见该文档的表格 |
