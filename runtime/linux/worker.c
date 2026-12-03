@@ -487,6 +487,12 @@ static void yield_host(void) { sched_yield(); }
 // signal ends it as any blocking call (blocking_syscall).
 static int wait_children(void *context, KernelTask *task, _Atomic uint32_t *events, uint32_t seen) {
     (void)context;
+    if (!task) { // a sleep signals do not end: a kick or a host signal only returns early
+        kernel_block_begin(kernel_current);
+        syscall(SYS_futex, (uint32_t *)events, FUTEX_WAIT, seen, NULL, NULL, 0);
+        kernel_block_end(kernel_current);
+        return 0;
+    }
     const uint64_t args[6] = {(uintptr_t)events, FUTEX_WAIT, seen};
     return blocking_syscall(task, SYS_futex, args) == -LINUX_EINTR ? -LINUX_EINTR : 0;
 }
@@ -523,7 +529,8 @@ static void reap_host_children(void *context) {
             kernel_ptable_stopped(processes(), kernel_ptable_pid_of_host(processes(), pid),
                                   WIFSTOPPED(status) ? WSTOPSIG(status) : 0);
         else
-            kernel_ptable_host_exited(processes(), pid, status, time_ns(usage.ru_utime), time_ns(usage.ru_stime));
+            kernel_instance_process_gone(&worker.instance.instance, pid, status, time_ns(usage.ru_utime),
+                                         time_ns(usage.ru_stime));
     }
     pthread_mutex_unlock(&reaper.lock);
 }
@@ -549,11 +556,12 @@ static void *reaper_main(void *argument) {
 }
 
 // fork in the host, with the worker's own output flushed first so that it is not written twice.
-// Both sides tell the open files (kernel_files_after_fork).
+// The parent tells the open files (kernel_files_after_fork); the child does once it knows its
+// guest pid (become_child_process).
 static pid_t fork_host(void) {
     fflush(NULL);
     pid_t pid = fork();
-    if (pid >= 0) kernel_files_after_fork(&worker.kernel_files, pid == 0);
+    if (pid > 0) kernel_files_after_fork(&worker.kernel_files, 0);
     return pid;
 }
 
@@ -750,6 +758,7 @@ static void become_child_process(KernelTask *task, int32_t pid) {
     kernel_task_alone(task);
     kernel_vfork_forget(&worker.process, free);
     kernel_process_forked(task, pid, getpid(), gettid());
+    kernel_files_after_fork(&worker.kernel_files, 1);
 }
 
 // A new process (GUEST_FORK, with KernelCloneArgs and the guest pid): with CLONE_VM, a vfork child
@@ -1106,7 +1115,7 @@ static void show_cpu(void) {
 // with.
 
 // The instruction set the engines hold the guest to (X86InsnPolicy.isa), which a snapshot records.
-static X86IsaPolicy guest_isa;
+static GuestIsaPolicy guest_isa;
 
 static int write_all(void *context, const void *data, size_t size) {
     int fd = *(const int *)context;
@@ -1155,7 +1164,7 @@ static int save_snapshot(const char *path, char *message, size_t capacity) {
     KernelSnapshotSave save = {
         .process = &worker.process, .files = &worker.kernel_files, .memory = &space,
         .brk_start = worker.space.brk_start, .brk = worker.space.brk, .cpu = &worker.cpu,
-        .isa_enforced = guest_isa.enforced, .same_cpu_only = same_cpu && !strcmp(same_cpu, "1"),
+        .isa = &guest_isa, .same_cpu_only = same_cpu && !strcmp(same_cpu, "1"),
         .proc = &worker.vfs.proc, .threads = threads, .thread_count = count, .untouched = untouched_pages};
     SnapshotWriter writer;
     snapshot_writer_init(&writer, write_all, &fd);
@@ -1179,13 +1188,12 @@ static KernelTask control_task = {.process = &worker.process};
 
 static void take_snapshot(const char *path, int then_exit) {
     kernel_lock_acquire(&control_task, KSYS_LOCK_SIGNAL);
-    kernel_signal_freeze(&worker.process, 1);
-    kernel_signal_wait_parked(&worker.process);
+    kernel_signal_freeze(&control_task);
     char message[256];
     int error = save_snapshot(path, message, sizeof(message));
     if (error) fprintf(stderr, "elfrun-linux: no snapshot: %s\n", message);
     else if (then_exit) _exit(0);
-    kernel_signal_freeze(&worker.process, 0);
+    kernel_signal_thaw(&worker.process);
     kernel_lock_release(&control_task);
 }
 
@@ -1278,12 +1286,11 @@ static void restore_snapshot(const char *path, X86InsnPolicy *policy) {
     // What the guest's CPU may have: the host's features, and the ones the engine emulates.
     GuestCpuModel host;
     if (guest_cpu_host(GUEST_X86_64, &host)) fail("cannot read the host CPU's features");
-    uint64_t emulated[GUEST_CPU_WORDS];
-    x86_isa_emulated(emulated);
     MmSpace space = linux_memory_view(&worker.space);
     KernelSnapshotRestore restore = {
         .process = &worker.process, .files = &worker.kernel_files, .memory = &space, .proc = &worker.vfs.proc,
-        .epolls = host_events_registry(), .block = &kernel_block_hooks, .host_cpu = &host, .host_emulated = emulated,
+        .epolls = host_events_registry(), .block = &kernel_block_hooks, .host_cpu = &host,
+        .translator = &x86_isa_translator,
         .host_kinds = host_file_snapshot_kinds,
         .host_kind_count = sizeof(host_file_snapshot_kinds) / sizeof(host_file_snapshot_kinds[0]),
         .thread = restore_thread};
@@ -1292,11 +1299,7 @@ static void restore_snapshot(const char *path, X86InsnPolicy *policy) {
                                                                  "the snapshot has no thread");
     if (!error) {
         worker.cpu = restore.cpu;
-        x86_insn_policy_set_cpu(policy, &worker.cpu, &host);
-        if (policy->isa.enforced != restore.isa_enforced)
-            error = kernel_snapshot_fail(restore.message, sizeof(restore.message), -LINUX_ENOTSUP,
-                                         "the snapshot's instruction set is %senforced, and would %sbe here",
-                                         restore.isa_enforced ? "" : "not ", policy->isa.enforced ? "" : "not ");
+        x86_insn_policy_set_cpu(policy, &worker.cpu, &restore.isa);
     }
     if (error) {
         fprintf(stderr, "elfrun-linux: cannot restore %s: %s\n", path, restore.message);

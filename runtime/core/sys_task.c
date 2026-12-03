@@ -1,6 +1,6 @@
 #include "sys_task.h"
 #include "errno_map.h"
-#include "waiter.h"
+#include "sys_signal.h"
 
 _Thread_local KernelTask *kernel_current;
 
@@ -62,7 +62,7 @@ void kernel_task_unlink(KernelTask *task) {
         if (*link != task) continue;
         *link = task->next_task;
         task->next_task = NULL;
-        if (task->process->threads_ended) kernel_blocker_signal(task->process->threads_ended, 0);
+        kernel_signal_stop_woken(task->process);
         return;
     }
 }

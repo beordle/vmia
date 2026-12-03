@@ -8,6 +8,7 @@
 #include "file_lock.h"
 #include "net/identity.h"
 #include "pipe.h"
+#include "sys_mount.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -259,6 +260,23 @@ static int64_t sys_accessat(KernelFiles *files, const GuestMemory *memory, const
     if (mode & ~(uint64_t)7) return -LINUX_EINVAL;
     if (args[3] & ~(uint64_t)(KERNEL_AT_EACCESS | KERNEL_AT_SYMLINK_NOFOLLOW | KERNEL_AT_EMPTY_PATH))
         return -LINUX_EINVAL;
+    if (mode) {
+        // A file system that decides access itself (KernelFsOps.access).
+        char name[KERNEL_PATH_MAX];
+        int error = guest_copy_string(memory, args[1], name, sizeof(name));
+        if (error) return error;
+        KernelPath path;
+        if (*name && !kernel_path_resolve(files, (int)args[0], name, 0, &path)) {
+            int result = KERNEL_FS_ACCESS_BY_MODE;
+            if (path.mount->ops->access) {
+                if ((mode & ACCESS_WRITE) && read_only(&path)) result = -LINUX_EROFS;
+                else result = path.mount->ops->access(path.mount->fs, path.node, path.rest,
+                                                      (args[3] & KERNEL_AT_SYMLINK_NOFOLLOW) != 0, (unsigned)mode);
+            }
+            kernel_path_release(&path);
+            if (result != KERNEL_FS_ACCESS_BY_MODE) return result;
+        }
+    }
     KernelStat status;
     const KernelMount *mount;
     int error = stat_at(files, memory, args[0], args[1], args[3], &status, &mount);
@@ -857,6 +875,8 @@ static int64_t sys_ioctl(KernelFiles *files, const GuestMemory *memory, const ui
         {KERNEL_TIOCGWINSZ, 8, 1}, {KERNEL_TIOCSWINSZ, 8, 0}, {KERNEL_FIONREAD, 4, 1},
         {KERNEL_TIOCGSID, 4, 1},   {KERNEL_TIOCGPTN, 4, 1},   {KERNEL_TIOCSPTLCK, 4, 0},
         {KERNEL_TIOCSCTTY, 0, 0},  {KERNEL_TIOCNOTTY, 0, 0},  {KERNEL_TIOCGPTPEER, 0, 0},
+        {KERNEL_FUSE_DEV_IOC_CLONE, 4, 0}, {KERNEL_FUSE_DEV_IOC_BACKING_OPEN, 16, 0},
+        {KERNEL_FUSE_DEV_IOC_BACKING_CLOSE, 4, 0},
     };
     int fd = (int)args[0];
     const GuestFdResource *resource = guest_fd_get(files->table, fd);
@@ -901,6 +921,85 @@ static int64_t sys_ioctl(KernelFiles *files, const GuestMemory *memory, const ui
     return -LINUX_ENOTTY;
 }
 
+// ---- Extended attributes ------------------------------------------------------------------------
+
+enum { XATTR_NAME_MAX = 255, XATTR_SIZE_MAX = 65536, XATTR_CREATE = 1, XATTR_REPLACE = 2 };
+
+// The file an xattr call names (args[0] and args[5], GUEST_XATTR_*). A descriptor is named by the
+// path its mount describes it by (KernelFsOps.describe_file): one no mount describes has none.
+static int xattr_file(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6], KernelPath *path,
+                      int *nofollow) {
+    char name[KERNEL_PATH_MAX];
+    int error;
+    *nofollow = args[5] == GUEST_XATTR_LINK;
+    if (args[5] == GUEST_XATTR_FD) {
+        const GuestFdResource *resource = guest_fd_get(files->table, (int)args[0]);
+        if (!resource) return -LINUX_EBADF;
+        if (kernel_files_describe_file(files, resource, name, sizeof(name))) return -LINUX_EOPNOTSUPP;
+        *nofollow = 1;
+    } else if ((error = guest_copy_string(memory, args[0], name, sizeof(name)))) {
+        return error;
+    }
+    return kernel_path_resolve(files, KERNEL_AT_FDCWD, name, 0, path);
+}
+
+static int xattr_name(const GuestMemory *memory, uint64_t address, char *out) {
+    int error = guest_copy_string(memory, address, out, XATTR_NAME_MAX + 1);
+    if (error == -LINUX_ENAMETOOLONG || (!error && !*out)) return -LINUX_ERANGE;
+    return error;
+}
+
+static int64_t sys_xattr(KernelFiles *files, const GuestMemory *memory, GuestOperation op, const uint64_t args[6]) {
+    char name[XATTR_NAME_MAX + 1] = "";
+    int error = op == GUEST_LISTXATTR ? 0 : xattr_name(memory, args[1], name);
+    if (error) return error;
+    // Where the value or list goes or comes from, and its size.
+    uint64_t address = op == GUEST_LISTXATTR ? args[1] : args[2];
+    size_t size = (size_t)(op == GUEST_LISTXATTR ? args[2] : args[3]);
+    if (op == GUEST_SETXATTR && size > XATTR_SIZE_MAX) return -LINUX_E2BIG;
+    if (op == GUEST_SETXATTR && (args[4] & ~(uint64_t)(XATTR_CREATE | XATTR_REPLACE))) return -LINUX_EINVAL;
+    if (op != GUEST_SETXATTR && size > XATTR_SIZE_MAX) size = XATTR_SIZE_MAX;
+    unsigned char *buffer = op == GUEST_REMOVEXATTR ? NULL : malloc(size ? size : 1);
+    if (op != GUEST_REMOVEXATTR && !buffer) return -LINUX_ENOMEM;
+    if (op == GUEST_SETXATTR && size && get(memory, address, buffer, size)) {
+        free(buffer);
+        return -LINUX_EFAULT;
+    }
+    KernelPath path;
+    int nofollow;
+    error = xattr_file(files, memory, args, &path, &nofollow);
+    if (error) {
+        free(buffer);
+        return error;
+    }
+    const KernelFsOps *ops = path.mount->ops;
+    void *fs = path.mount->fs;
+    int64_t result = -LINUX_EOPNOTSUPP;
+    switch (op) {
+    case GUEST_SETXATTR:
+        if (read_only(&path)) result = -LINUX_EROFS;
+        else if (ops->setxattr) result = ops->setxattr(fs, path.node, path.rest, nofollow, name, buffer, size, (int)args[4]);
+        break;
+    case GUEST_GETXATTR:
+        if (ops->getxattr) result = ops->getxattr(fs, path.node, path.rest, nofollow, name, buffer, size);
+        break;
+    case GUEST_LISTXATTR:
+        if (ops->listxattr) result = ops->listxattr(fs, path.node, path.rest, nofollow, (char *)buffer, size);
+        break;
+    default:
+        if (read_only(&path)) result = -LINUX_EROFS;
+        else if (ops->removexattr) result = ops->removexattr(fs, path.node, path.rest, nofollow, name);
+        break;
+    }
+    kernel_path_release(&path);
+    if (result > 0 && size && (op == GUEST_GETXATTR || op == GUEST_LISTXATTR)) {
+        if ((size_t)result > size) result = -LINUX_ERANGE;
+        else if (put(memory, address, buffer, (size_t)result)) result = -LINUX_EFAULT;
+    }
+    free(buffer);
+    return result;
+}
+
 // ---- Entry points -----------------------------------------------------------------------------------
 
 int kernel_files_handles(GuestOperation op) {
@@ -911,7 +1010,8 @@ int kernel_files_handles(GuestOperation op) {
     case GUEST_CHDIR: case GUEST_FCHDIR: case GUEST_UNLINKAT: case GUEST_MKDIRAT: case GUEST_MKNODAT:
     case GUEST_UMASK: case GUEST_RENAMEAT: case GUEST_LINKAT: case GUEST_SYMLINKAT: case GUEST_READLINKAT:
     case GUEST_FCHMODAT: case GUEST_UTIMENSAT: case GUEST_FSYNC: case GUEST_FTRUNCATE: case GUEST_FALLOCATE:
-    case GUEST_FLOCK: case GUEST_TRUNCATE:
+    case GUEST_FLOCK: case GUEST_TRUNCATE: case GUEST_MOUNT: case GUEST_UMOUNT: case GUEST_SETXATTR:
+    case GUEST_GETXATTR: case GUEST_LISTXATTR: case GUEST_REMOVEXATTR:
         return 1;
     default:
         return 0;
@@ -957,6 +1057,10 @@ int64_t kernel_files_operation(KernelFiles *files, const GuestMemory *memory, Gu
     case GUEST_FALLOCATE: return sys_fallocate(files, args);
     case GUEST_FLOCK: return sys_flock(files, args);
     case GUEST_TRUNCATE: return sys_truncate(files, memory, args);
+    case GUEST_MOUNT: return kernel_sys_mount(files, memory, args);
+    case GUEST_UMOUNT: return kernel_sys_umount(files, memory, args);
+    case GUEST_SETXATTR: case GUEST_GETXATTR: case GUEST_LISTXATTR: case GUEST_REMOVEXATTR:
+        return sys_xattr(files, memory, op, args);
     default: return -LINUX_ENOSYS;
     }
 }

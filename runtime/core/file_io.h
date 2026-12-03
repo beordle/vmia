@@ -4,8 +4,10 @@
 #include "guest.h"
 
 // The caller holds an open-file reference. The transfer may drop the host's
-// process locks while using the staged buffer, then must restore them.
+// process locks while using the staged buffer, then must restore them. One call moves at most
+// GUEST_STREAM_CHUNK bytes, or the file's own KernelFileOps.transfer_limit (guest_stream_limit).
 enum { GUEST_STREAM_CHUNK = 64 * 1024 };
+size_t guest_stream_limit(GuestFdResource resource);
 typedef int64_t (*GuestStreamTransfer)(const void *context, GuestFdResource resource,
                                        void *buffer, size_t count, int writing);
 

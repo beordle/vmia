@@ -108,7 +108,7 @@ static inline void reset(void) {
 // What translate passes the translator: the instruction policy's actions and the instruction set
 // the guest is held to (NULL: run every instruction as it is).
 static const uint8_t *test_insn_actions;
-static const X86IsaPolicy *test_isa;
+static const GuestIsaPolicy *test_isa;
 
 // Translates the guest instructions at `guest_rip` into `code`; returns the block's entry.
 static inline unsigned char *translate(const unsigned char *insns, size_t len, uint64_t guest_rip, X86TranslateResult *result) {

@@ -14,11 +14,11 @@
     /* Files and descriptors */                                                    \
     BOTH(read, 0, 63, FD, BLOCK)                                                   \
     BOTH(write, 1, 64, FD, BLOCK)                                                  \
-    X86(open, 2, FD, 0)                                                            \
-    BOTH(close, 3, 57, FD, 0)                                                      \
-    X86(stat, 4, FD, 0)                                                            \
-    BOTH(fstat, 5, 80, FD, 0)                                                      \
-    X86(lstat, 6, FD, 0)                                                           \
+    X86(open, 2, FD, BLOCK)                                                            \
+    BOTH(close, 3, 57, FD, BLOCK)                                                      \
+    X86(stat, 4, FD, BLOCK)                                                            \
+    BOTH(fstat, 5, 80, FD, BLOCK)                                                      \
+    X86(lstat, 6, FD, BLOCK)                                                           \
     X86(poll, 7, FD, BLOCK)                                                        \
     BOTH(lseek, 8, 62, FD, 0)                                                      \
     BOTH(ioctl, 16, 29, FD, 0)                                                     \
@@ -26,81 +26,83 @@
     BOTH(pwrite64, 18, 68, FD, BLOCK)                                              \
     BOTH(readv, 19, 65, FD, BLOCK)                                                 \
     BOTH(writev, 20, 66, FD, BLOCK)                                                \
-    X86(access, 21, FD, 0)                                                         \
+    X86(access, 21, FD, BLOCK)                                                         \
     X86(pipe, 22, FD, 0)                                                           \
     X86(select, 23, FD, BLOCK)                                                     \
     BOTH(dup, 32, 23, FD, 0)                                                       \
     X86(dup2, 33, FD, 0)                                                           \
     BOTH(fcntl, 72, 25, FD, BLOCK)                                                 \
     BOTH(flock, 73, 32, FD, BLOCK)                                                 \
-    BOTH(fsync, 74, 82, FD, 0)                                                     \
-    BOTH(fdatasync, 75, 83, FD, 0)                                                 \
-    BOTH(truncate, 76, 45, FD, 0)                                                  \
-    BOTH(ftruncate, 77, 46, FD, 0)                                                 \
-    X86(getdents, 78, FD, 0)                                                       \
+    BOTH(fsync, 74, 82, FD, BLOCK)                                                     \
+    BOTH(fdatasync, 75, 83, FD, BLOCK)                                                 \
+    BOTH(truncate, 76, 45, FD, BLOCK)                                                  \
+    BOTH(ftruncate, 77, 46, FD, BLOCK)                                                 \
+    X86(getdents, 78, FD, BLOCK)                                                   \
     BOTH(getcwd, 79, 17, FD, 0)                                                    \
-    BOTH(chdir, 80, 49, FD, 0)                                                     \
-    BOTH(fchdir, 81, 50, FD, 0)                                                    \
-    X86(rename, 82, FD, 0)                                                         \
-    X86(mkdir, 83, FD, 0)                                                          \
-    X86(rmdir, 84, FD, 0)                                                          \
-    X86(creat, 85, FD, 0)                                                          \
-    X86(link, 86, FD, 0)                                                           \
-    X86(unlink, 87, FD, 0)                                                         \
-    X86(symlink, 88, FD, 0)                                                        \
-    X86(readlink, 89, FD, 0)                                                       \
-    X86(chmod, 90, FD, 0)                                                          \
-    BOTH(fchmod, 91, 52, FD, 0)                                                    \
+    BOTH(chdir, 80, 49, FD, BLOCK)                                                     \
+    BOTH(fchdir, 81, 50, FD, BLOCK)                                                    \
+    X86(rename, 82, FD, BLOCK)                                                         \
+    X86(mkdir, 83, FD, BLOCK)                                                          \
+    X86(rmdir, 84, FD, BLOCK)                                                          \
+    X86(creat, 85, FD, BLOCK)                                                          \
+    X86(link, 86, FD, BLOCK)                                                           \
+    X86(unlink, 87, FD, BLOCK)                                                         \
+    X86(symlink, 88, FD, BLOCK)                                                        \
+    X86(readlink, 89, FD, BLOCK)                                                       \
+    X86(chmod, 90, FD, BLOCK)                                                          \
+    BOTH(fchmod, 91, 52, FD, BLOCK)                                                    \
     X86(chown, 92, NONE, 0)                                                        \
     BOTH(fchown, 93, 55, NONE, 0)                                                  \
     X86(lchown, 94, NONE, 0)                                                       \
     BOTH(umask, 95, 166, FD, 0)                                                    \
-    X86(utime, 132, FD, 0)                                                         \
-    X86(mknod, 133, FD, 0)                                                         \
-    BOTH(statfs, 137, 43, FD, 0)                                                   \
-    BOTH(fstatfs, 138, 44, FD, 0)                                                  \
+    X86(utime, 132, FD, BLOCK)                                                     \
+    X86(mknod, 133, FD, BLOCK)                                                         \
+    BOTH(statfs, 137, 43, FD, BLOCK)                                                   \
+    BOTH(fstatfs, 138, 44, FD, BLOCK)                                                  \
     BOTH(chroot, 161, 51, MMR, 0)                                                  \
-    BOTH(setxattr, 188, 5, NONE, 0)                                                \
-    BOTH(lsetxattr, 189, 6, NONE, 0)                                               \
-    BOTH(fsetxattr, 190, 7, NONE, 0)                                               \
-    BOTH(getxattr, 191, 8, NONE, 0)                                                \
-    BOTH(lgetxattr, 192, 9, NONE, 0)                                               \
-    BOTH(fgetxattr, 193, 10, NONE, 0)                                              \
-    BOTH(listxattr, 194, 11, NONE, 0)                                              \
-    BOTH(llistxattr, 195, 12, NONE, 0)                                             \
-    BOTH(flistxattr, 196, 13, NONE, 0)                                             \
-    BOTH(removexattr, 197, 14, NONE, 0)                                            \
-    BOTH(lremovexattr, 198, 15, NONE, 0)                                           \
-    BOTH(fremovexattr, 199, 16, NONE, 0)                                           \
+    BOTH(umount2, 166, 39, FD, BLOCK)                                              \
+    BOTH(mount, 165, 40, FD, BLOCK)                                                \
+    BOTH(setxattr, 188, 5, FD, BLOCK)                                                \
+    BOTH(lsetxattr, 189, 6, FD, BLOCK)                                               \
+    BOTH(fsetxattr, 190, 7, FD, BLOCK)                                               \
+    BOTH(getxattr, 191, 8, FD, BLOCK)                                                \
+    BOTH(lgetxattr, 192, 9, FD, BLOCK)                                               \
+    BOTH(fgetxattr, 193, 10, FD, BLOCK)                                              \
+    BOTH(listxattr, 194, 11, FD, BLOCK)                                              \
+    BOTH(llistxattr, 195, 12, FD, BLOCK)                                             \
+    BOTH(flistxattr, 196, 13, FD, BLOCK)                                             \
+    BOTH(removexattr, 197, 14, FD, BLOCK)                                            \
+    BOTH(lremovexattr, 198, 15, FD, BLOCK)                                           \
+    BOTH(fremovexattr, 199, 16, FD, BLOCK)                                           \
     X86(epoll_create, 213, FD, 0)                                                  \
-    BOTH(getdents64, 217, 61, FD, 0)                                               \
+    BOTH(getdents64, 217, 61, FD, BLOCK)                                               \
     X86(epoll_wait, 232, FD, BLOCK)                                                \
     BOTH(epoll_ctl, 233, 21, FD, 0)                                                \
-    X86(utimes, 235, FD, 0)                                                        \
+    X86(utimes, 235, FD, BLOCK)                                                    \
     X86(inotify_init, 253, FD, 0)                                                  \
     BOTH(inotify_add_watch, 254, 27, FD, 0)                                        \
     BOTH(inotify_rm_watch, 255, 28, FD, 0)                                         \
-    BOTH(openat, 257, 56, FD, 0)                                                   \
-    BOTH(mkdirat, 258, 34, FD, 0)                                                  \
-    BOTH(mknodat, 259, 33, FD, 0)                                                  \
+    BOTH(openat, 257, 56, FD, BLOCK)                                                   \
+    BOTH(mkdirat, 258, 34, FD, BLOCK)                                                  \
+    BOTH(mknodat, 259, 33, FD, BLOCK)                                                  \
     BOTH(fchownat, 260, 54, NONE, 0)                                               \
-    X86(futimesat, 261, FD, 0)                                                     \
-    BOTH(newfstatat, 262, 79, FD, 0)                                               \
-    BOTH(unlinkat, 263, 35, FD, 0)                                                 \
-    BOTH(renameat, 264, 38, FD, 0)                                                 \
-    BOTH(linkat, 265, 37, FD, 0)                                                   \
-    BOTH(symlinkat, 266, 36, FD, 0)                                                \
-    BOTH(readlinkat, 267, 78, FD, 0)                                               \
-    BOTH(fchmodat, 268, 53, FD, 0)                                                 \
-    BOTH(faccessat, 269, 48, FD, 0)                                                \
+    X86(futimesat, 261, FD, BLOCK)                                                 \
+    BOTH(newfstatat, 262, 79, FD, BLOCK)                                               \
+    BOTH(unlinkat, 263, 35, FD, BLOCK)                                                 \
+    BOTH(renameat, 264, 38, FD, BLOCK)                                                 \
+    BOTH(linkat, 265, 37, FD, BLOCK)                                                   \
+    BOTH(symlinkat, 266, 36, FD, BLOCK)                                                \
+    BOTH(readlinkat, 267, 78, FD, BLOCK)                                               \
+    BOTH(fchmodat, 268, 53, FD, BLOCK)                                                 \
+    BOTH(faccessat, 269, 48, FD, BLOCK)                                                \
     BOTH(pselect6, 270, 72, FD, BLOCK)                                             \
     BOTH(ppoll, 271, 73, FD, BLOCK)                                                \
-    BOTH(utimensat, 280, 88, FD, 0)                                                \
+    BOTH(utimensat, 280, 88, FD, BLOCK)                                                \
     BOTH(epoll_pwait, 281, 22, FD, BLOCK)                                          \
     X86(signalfd, 282, FD, 0)                                                      \
     BOTH(timerfd_create, 283, 85, FD, 0)                                           \
     X86(eventfd, 284, FD, 0)                                                       \
-    BOTH(fallocate, 285, 47, FD, 0)                                                \
+    BOTH(fallocate, 285, 47, FD, BLOCK)                                                \
     BOTH(timerfd_settime, 286, 86, FD, 0)                                          \
     BOTH(timerfd_gettime, 287, 87, FD, 0)                                          \
     BOTH(signalfd4, 289, 74, FD, 0)                                                \
@@ -111,13 +113,13 @@
     BOTH(inotify_init1, 294, 26, FD, 0)                                            \
     BOTH(preadv, 295, 69, FD, BLOCK)                                               \
     BOTH(pwritev, 296, 70, FD, BLOCK)                                              \
-    BOTH(renameat2, 316, 276, FD, 0)                                               \
+    BOTH(renameat2, 316, 276, FD, BLOCK)                                               \
     BOTH(memfd_create, 319, 279, FD, 0)                                            \
     BOTH(preadv2, 327, 286, FD, BLOCK)                                             \
     BOTH(pwritev2, 328, 287, FD, BLOCK)                                            \
-    BOTH(statx, 332, 291, FD, 0)                                                   \
-    BOTH(faccessat2, 439, 439, FD, 0)                                              \
-    BOTH(fchmodat2, 452, 452, FD, 0)                                               \
+    BOTH(statx, 332, 291, FD, BLOCK)                                                   \
+    BOTH(faccessat2, 439, 439, FD, BLOCK)                                              \
+    BOTH(fchmodat2, 452, 452, FD, BLOCK)                                           \
     /* Sockets */                                                                  \
     BOTH(socket, 41, 198, FD, 0)                                                   \
     BOTH(connect, 42, 203, FD, BLOCK)                                              \

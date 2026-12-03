@@ -17,6 +17,13 @@ static int emulate(const X86InsnPolicy *policy, unsigned cls, uint32_t rax, uint
     return x86_insn_emulate(policy, &host, x86_trap_info(cls, 3, 0, X86_TRAP_WIDTH_32), state);
 }
 
+// Shows `cpu` on `host`, holding it to its instruction set.
+static void set_cpu(X86InsnPolicy *policy, const GuestCpuModel *cpu, const GuestCpuModel *host) {
+    GuestIsaPolicy isa;
+    guest_isa_policy_init(&isa, cpu, host, &x86_isa_translator);
+    x86_insn_policy_set_cpu(policy, cpu, &isa);
+}
+
 static void test_classify(void) {
     CHECK_EQ(x86_insn_classify(1, 0x01, 1, 0xd0), X86_INSN_XGETBV);
     CHECK_EQ(x86_insn_classify(1, 0x01, 1, 0xf9), X86_INSN_RDTSCP);
@@ -35,11 +42,11 @@ static void test_set_cpu(void) {
     X86InsnPolicy policy;
     // The host's CPU needs no emulation.
     CHECK(!x86_insn_policy_parse(NULL, &policy));
-    x86_insn_policy_set_cpu(&policy, &as_host, &host);
+    set_cpu(&policy, &as_host, &host);
     CHECK(x86_insn_policy_is_default(&policy));
     // A baseline emulates CPUID and XGETBV, and leaves a forbidden one forbidden.
     CHECK(!x86_insn_policy_parse("cpuid=forbid", &policy));
-    x86_insn_policy_set_cpu(&policy, &v1, &host);
+    set_cpu(&policy, &v1, &host);
     CHECK_EQ(policy.actions[X86_INSN_CPUID], X86_INSN_FORBID);
     CHECK_EQ(policy.actions[X86_INSN_XGETBV], X86_INSN_EMULATE);
     CHECK_EQ(policy.actions[X86_INSN_RDTSC], X86_INSN_RUN);
@@ -52,7 +59,7 @@ static void test_emulate(void) {
     X86InsnPolicy policy;
     X86ThreadState state;
     CHECK(!x86_insn_policy_parse(NULL, &policy));
-    x86_insn_policy_set_cpu(&policy, &v2, &host);
+    set_cpu(&policy, &v2, &host);
 
     // CPUID 1 on this host, as x86-64-v2 shows it: SSE4.2 but neither AVX nor OSXSAVE.
     CHECK_EQ(emulate(&policy, X86_INSN_CPUID, 1, 0, &state), 0);
@@ -67,7 +74,7 @@ static void test_emulate(void) {
 
     // CPUID 7 shows no AVX2 to v2; overrides still apply on top of the baseline.
     CHECK(!x86_insn_policy_parse("cpuid-set=7:0:ebx:0x20", &policy));
-    x86_insn_policy_set_cpu(&policy, &v2, &host);
+    set_cpu(&policy, &v2, &host);
     CHECK_EQ(emulate(&policy, X86_INSN_CPUID, 7, 0, &state), 0);
     CHECK_EQ(state.saved_rbx, 0x20);
 
@@ -76,7 +83,7 @@ static void test_emulate(void) {
         return;
     }
     CHECK(!x86_insn_policy_parse(NULL, &policy));
-    x86_insn_policy_set_cpu(&policy, &v3, &host);
+    set_cpu(&policy, &v3, &host);
     CHECK_EQ(emulate(&policy, X86_INSN_CPUID, 7, 0, &state), 0);
     CHECK(state.saved_rbx & 1u << 5);       // avx2
     CHECK(!(state.saved_rbx & 1u << 16));   // no avx512f, whatever the host has

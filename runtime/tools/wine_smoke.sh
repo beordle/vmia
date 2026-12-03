@@ -10,7 +10,8 @@
 # names the listed checks that pass now so that they can be taken off the list. It then runs the
 # smoke test's instruction set checks (smoke isa) on an x86-64-v2 guest CPU, as tests/linux/run.sh
 # does with the Linux worker, and its overlay checks with the root an overlay over a rootfs pack
-# (--rootfs-writable), when python3 is there to pack it.
+# (--rootfs-writable), when python3 is there to pack it, and the FUSE test (tests/linux/fuse.c):
+# a daemon and its clients in separate guest processes.
 #
 # Environment:
 #   ZIG         zig executable (default: zig on PATH)
@@ -111,6 +112,23 @@ for line in 'isa avx2 sigill' 'isa bmi2 sigill' 'isa movbe sigill' 'isa avx512 s
     printf 'wine smoke: smoke isa on x86-64-v2 did not print "%s" (status %s):\n' "$line" "$status"
     sed 's/^/    /' "$out/isa.out"
     problems=1
+done
+
+# FUSE inside the guest (refactor/12-fuse.md): a daemon on /dev/fuse and its clients, all guest
+# processes; the mount point is in the host directory every process sees (/shared).
+"$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$repository/tests/linux/fuse.c" -o "$out/fuse"
+fuse_command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='$prefix' WINEDEBUG=-all"
+fuse_command="$fuse_command '$wine' '$worker' run --mount '/shared=$shared' '$(windows_path "$out/fuse")' all /shared"
+status=0
+(cd "$out" && timeout "${TIMEOUT:-300}" sh -c "$fuse_command") >"$out/fuse.raw" 2>&1 </dev/null || status=$?
+tr -d '\r' <"$out/fuse.raw" >"$out/fuse.out"
+for line in 'client files checked' 'client daemon death checked' 'client umount checked' \
+        'daemon passthrough skipped: not offered' 'daemon read ends: ENODEV' PASSED; do
+    grep -qx "$line" "$out/fuse.out" && continue
+    printf 'wine smoke: fuse did not print "%s" (status %s):\n' "$line" "$status"
+    tail -n 20 "$out/fuse.out" | sed 's/^/    /'
+    problems=1
+    break
 done
 
 # The root as an overlay of a tmpfs on a pack of the lower layer "smoke overlay" expects, which

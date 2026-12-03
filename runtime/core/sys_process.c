@@ -3,7 +3,6 @@
 #include "instance.h"
 #include "signal.h"
 #include "sys_signal.h"
-#include "waiter.h"
 
 #include <stdlib.h>
 
@@ -86,29 +85,7 @@ int64_t kernel_clone_task(KernelTask *task, const KernelCloneArgs *request, int 
 
 // ---- execve and exit ----------------------------------------------------------------------------
 
-int kernel_exec_end_threads(KernelTask *task) {
-    // A thread may not see a kick that comes before its host call starts to sleep: the ones left
-    // are interrupted again after this long.
-    enum { KICK_AGAIN_NS = 10 * 1000 * 1000 };
-    KernelProcess *process = task->process;
-    if (task->exiting) return -LINUX_EINTR;
-    if (process->tasks == task && !task->next_task) return 0;
-    KernelThreadBlocker ended;
-    kernel_blocker_init(&ended);
-    process->threads_ended = &ended;
-    kernel_signal_end_others(task);
-    while (!task->exiting && (process->tasks != task || task->next_task)) {
-        // Reset under the list's locks: a thread that leaves after this wakes the wait below.
-        kernel_blocker_reset(&ended);
-        kernel_block_begin(task);
-        int woken = kernel_blocker_wait_until(&ended, kernel_clock_monotonic_ns() + KICK_AGAIN_NS);
-        kernel_block_end(task);
-        if (woken == -LINUX_ETIMEDOUT && !task->exiting) kernel_signal_end_others(task);
-    }
-    process->threads_ended = NULL;
-    kernel_blocker_destroy(&ended);
-    return task->exiting ? -LINUX_EINTR : 0;
-}
+int kernel_exec_end_threads(KernelTask *task) { return kernel_signal_stop_others(task, KERNEL_STOP_END); }
 
 void kernel_process_exec(KernelTask *task, const KernelExec *program) {
     KernelProcessTable *table = kernel_process_table(task->process);

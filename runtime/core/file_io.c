@@ -5,11 +5,16 @@
 
 enum { LINUX_ENOMEM = 12, LINUX_EFAULT = 14 };
 
+size_t guest_stream_limit(GuestFdResource resource) {
+    return resource.ops && resource.ops->transfer_limit ? resource.ops->transfer_limit : GUEST_STREAM_CHUNK;
+}
+
 int64_t guest_stream_rw(const GuestMemory *memory, GuestFdResource resource,
                         GuestAddress address, size_t count, int writing,
                         GuestStreamTransfer transfer, const void *context) {
     if (!count) return 0;
-    if (count > GUEST_STREAM_CHUNK) count = GUEST_STREAM_CHUNK;
+    size_t limit = guest_stream_limit(resource);
+    if (count > limit) count = limit;
     void *buffer = malloc(count);
     if (!buffer) return -LINUX_ENOMEM;
     void *guest = guest_memory_data(memory, address.value);
@@ -28,25 +33,33 @@ int64_t guest_stream_rw(const GuestMemory *memory, GuestFdResource resource,
 
 int64_t guest_stream_writev(const GuestMemory *memory, GuestFdResource resource, const GuestIOVec *vectors, size_t count,
                             GuestStreamTransfer transfer, const void *context) {
-    unsigned char *buffer = malloc(GUEST_STREAM_CHUNK);
+    // Gathered into one buffer of the exact size, so that a message written with writev arrives
+    // whole, as one write.
+    size_t limit = guest_stream_limit(resource), total = 0;
+    for (size_t index = 0; index < count && total < limit; ++index) {
+        size_t available = limit - total;
+        total += vectors[index].length < available ? (size_t)vectors[index].length : available;
+    }
+    if (!total) return 0;
+    unsigned char *buffer = malloc(total);
     if (!buffer) return -LINUX_ENOMEM;
     size_t used = 0;
-    for (size_t index = 0; index < count && used < GUEST_STREAM_CHUNK; ++index) {
-        size_t available = GUEST_STREAM_CHUNK - used;
+    for (size_t index = 0; index < count && used < total; ++index) {
+        size_t available = total - used;
         size_t length = vectors[index].length < available ? (size_t)vectors[index].length : available;
         if (length) memcpy(buffer + used, guest_memory_data(memory, vectors[index].base.value), length);
         used += length;
     }
-    int64_t result = used ? transfer(context, resource, buffer, used, 1) : 0;
+    int64_t result = transfer(context, resource, buffer, used, 1);
     free(buffer);
     return result;
 }
 
 int64_t guest_stream_readv(const GuestMemory *memory, GuestFdResource resource, const GuestIOVec *vectors,
                            size_t count, GuestStreamTransfer transfer, const void *context) {
-    size_t bytes = 0;
-    for (size_t index = 0; index < count && bytes < GUEST_STREAM_CHUNK; ++index) {
-        size_t remaining = GUEST_STREAM_CHUNK - bytes;
+    size_t bytes = 0, limit = guest_stream_limit(resource);
+    for (size_t index = 0; index < count && bytes < limit; ++index) {
+        size_t remaining = limit - bytes;
         bytes += vectors[index].length < remaining ? (size_t)vectors[index].length : remaining;
     }
     if (!bytes) return 0;

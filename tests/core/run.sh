@@ -35,7 +35,7 @@ set -- -std=c11 -D_GNU_SOURCE -O1 -g -Wall -Wextra -Werror -UNDEBUG ${CFLAGS:-} 
 
 mkdir -p "$out/obj"
 objects=
-for file in "$runtime"/core/*.c "$runtime"/core/fs/*.c "$runtime"/core/net/*.c "$runtime"/abi/*.c "$runtime"/abi/*/*.c $(runtime_sources "$runtime" host-linux); do
+for file in "$runtime"/core/*.c "$runtime"/core/fs/*.c "$runtime"/core/fs/fuse/*.c "$runtime"/core/net/*.c "$runtime"/abi/*.c "$runtime"/abi/*/*.c $(runtime_sources "$runtime" host-linux); do
     case " $excluded " in *" ${file##*/} "*) continue ;; esac
     object="$out/obj/$(printf '%s' "${file#"$runtime"/}" | tr / _).o"
     "$cc" "$@" -c "$file" -o "$object"

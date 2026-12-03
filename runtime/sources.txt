@@ -13,6 +13,7 @@ core/linux.c
 core/clock.c
 core/snapshot.c
 abi/cpu_model.c
+abi/isa_policy.c
 core/kernel_lock.c
 core/syscall_table.c
 core/vdso.c
@@ -35,6 +36,9 @@ core/fs/devfs.c
 core/fs/sysfs.c
 core/fs/tmpfs.c
 core/fs/imagefs.c
+core/fs/fuse/conn.c
+core/fs/fuse/dev.c
+core/fs/fuse/fusefs.c
 core/fs/overlayfs.c
 core/netlink.c
 core/net/identity.c
@@ -50,6 +54,9 @@ core/file_io.c
 core/fd_events.c
 core/socket.c
 core/process_table.c
+core/channel.c
+core/mount_space.c
+core/sys_mount.c
 core/sys_process.c
 core/net/egress.c
 core/net/socks5.c
@@ -80,6 +87,7 @@ host/win32/host_sync.c
 
 [arch-aarch64]
 arch/aarch64/shadow_emit.c
+arch/aarch64/insn_isa.c
 arch/aarch64/shadow_entry.S
 
 # A guest architecture's Linux ABI for core/ (abi/guest_abi.h), in the workers whose process

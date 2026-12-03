@@ -2,6 +2,8 @@
 
 #include "fs.h"
 #include "errno_map.h"
+#include "mount_space.h"
+#include "task.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -94,15 +96,22 @@ KernelMount *kernel_files_mount(KernelFiles *files, const char *prefix, const Ke
     return mount;
 }
 
+// The deepest mount that holds `path`. The worker's mounts are kept longest prefix first, but the
+// run-time ones are appended (core/mount_space.h), so every entry is looked at.
 const KernelMount *kernel_files_find_mount(const KernelFiles *files, const char *path, const char **rest) {
+    const KernelMount *found = NULL;
+    size_t found_length = 0;
     for (unsigned i = 0; i < files->mount_count; ++i) {
-        const char *remainder = kernel_path_below(path, files->mounts[i].prefix);
-        if (remainder) {
+        const KernelMount *mount = &files->mounts[i];
+        const char *remainder = mount->detached ? NULL : kernel_path_below(path, mount->prefix);
+        size_t length = strlen(mount->prefix);
+        if (remainder && (!found || length >= found_length)) { // a later mount covers an earlier one
             *rest = remainder;
-            return &files->mounts[i];
+            found = mount;
+            found_length = length;
         }
     }
-    return NULL;
+    return found;
 }
 
 // The mount whose file system owns the open file, with the directory node it is.
@@ -340,6 +349,9 @@ static int walk_path(Resolve *at, const char *path, unsigned flags, int *trailin
 
 int kernel_path_resolve(KernelFiles *files, int dirfd, const char *path, unsigned flags, KernelPath *out) {
     memset(out, 0, sizeof(*out));
+    // Every path is resolved in the instance's mount namespace as it is now (core/mount_space.h).
+    KernelTask *task = kernel_current;
+    if (task && task->process) kernel_files_sync(files, task->process->instance);
     if (!*path && !(flags & KERNEL_PATH_EMPTY_OK)) return -LINUX_ENOENT;
     if (strlen(path) >= KERNEL_PATH_MAX) return -LINUX_ENAMETOOLONG;
     Resolve *at = calloc(1, sizeof(*at));
