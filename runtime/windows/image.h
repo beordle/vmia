@@ -26,26 +26,16 @@
 
 typedef struct WindowsAllocation WindowsAllocation;
 
-// How a worker loads ELF files and builds the vDSO. The hooks may be NULL, unless stated.
+// How a worker loads ELF files and builds the vDSO. Its engine translates all guest code
+// (core/exec_hooks.h): guest pages are host data, writable or read-only, never host-executable.
+// The hooks may be NULL.
 typedef struct {
     GuestMachine machine;
     // What the guest is shown of its CPU (abi/cpu_model.h), in its auxiliary vector. NULL: its
     // architecture's default baseline.
     const GuestCpuModel *cpu;
-    // The host protection of pages with guest permissions `permissions` (GUEST_*). Required.
-    DWORD (*protection)(unsigned permissions);
-    // The instruction the vDSO enters the kernel with (core/vdso.h), and its page's protection.
+    // The instruction the vDSO enters the kernel with (core/vdso.h).
     uint32_t vdso_trap;
-    DWORD vdso_protection;
-    // Whether the worker runs an ELF file: what it keeps about it (WindowsMappedElf.accepted), or
-    // NULL to refuse it, which makes the program ENOEXEC and a library a plain file mapping.
-    // `interpreter` is set for a program's PT_INTERP. Without the hook every file is accepted,
-    // with NULL kept.
-    const void *(*accept)(const unsigned char *data, size_t size, int interpreter);
-    // Changes an accepted image's contents once they are copied, before its pages get their
-    // protection: guest address `low` of `plan` is at `contents` on the host. 0, or nonzero to
-    // fail the load.
-    int (*rewrite)(const void *accepted, const ElfImage *plan, unsigned char *contents, uint64_t low);
     // Reserves (MEM_RESERVE) `size` bytes for a fixed-address image (ET_EXEC) whose first page is
     // guest address `low`: returns where that page is on the host, or NULL when the image cannot
     // be placed. An address other than `low` lies inside a reservation the worker owns, which
@@ -62,7 +52,6 @@ typedef struct {
     uint64_t low;        // the address of that page in the ELF file's own terms
     size_t size;
     unsigned char *placed; // where `base` is on the host when place_fixed put it elsewhere, else NULL
-    const void *accepted;  // what WindowsLoader.accept returned for its file
     // A library mapped whole: the open file it was mapped from, which identifies it, its plan, and
     // the segments (bit i: segment i) whose MAP_FIXED file and bss mappings were already asked for.
     const GuestFileDescription *file;
@@ -86,8 +75,8 @@ typedef struct {
 // NULL, or why this host cannot run them: its pages do not divide the guest's.
 const char *windows_image_set_page_size(WindowsImage *image, const GuestAbi *abi);
 
-// WindowsLoader.protection of an engine that translates all guest code (core/exec_hooks.h,
-// translates_all): guest pages are host data, writable or read-only, never host-executable.
+// The host protection of guest pages with permissions `permissions` (GUEST_*): data, writable or
+// read-only, never host-executable (WindowsLoader).
 DWORD windows_image_data_protection(unsigned permissions);
 
 // Maps prepared `program` (its ELF file, its interpreter and a vDSO) into `image`, whose

@@ -438,7 +438,6 @@ static const ExecHooks win_exec_hooks = {
     .invalidate = invalidate_range_locked,
     .host_block = exec_no_op,
     .host_unblock = exec_no_op,
-    .translates_all = 1,
 };
 
 // ---- Program images (windows/image.h) -----------------------------------------------------------
@@ -492,9 +491,7 @@ static void calibrate_vdso(void *page, size_t size) {
 static const WindowsLoader win_loader = {
     .machine = GUEST_AARCH64,
     .cpu = &win_engine.cpu,
-    .protection = windows_image_data_protection,
     .vdso_trap = 0xd4000001u, // svc #0
-    .vdso_protection = PAGE_READONLY,
     .place_fixed = place_fixed,
     .prepare_vdso = calibrate_vdso,
 };

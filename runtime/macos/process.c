@@ -11,11 +11,9 @@
 #include <unistd.h>
 
 unsigned worker_options(void) {
-    const char *rebase = getenv(WORKER_NATIVE_REBASE_ENV);
     const char *watch = getenv("ELFRUN_CODE_WRITE_WATCH");
     return (getenv("ELFRUN_TRACE") ? WORKER_TRACE : 0) |
            (getenv("ELFRUN_SYSCALL_STATS") ? WORKER_SYSCALL_STATS : 0) |
-           (rebase && !strcmp(rebase, "1") ? WORKER_NATIVE_REBASE : 0) |
            (watch && !strcmp(watch, "0") ? WORKER_NO_WRITE_WATCH : 0);
 }
 
@@ -71,7 +69,6 @@ int worker_spawn(pid_t *pid, const char *worker, char *const argv[], int elf, in
         environment[envc++] = trace_environment;
     }
     if (options & WORKER_SYSCALL_STATS) environment[envc++] = "ELFRUN_SYSCALL_STATS=1";
-    if (options & WORKER_NATIVE_REBASE) environment[envc++] = WORKER_NATIVE_REBASE_ENV "=1";
     if (options & WORKER_NO_WRITE_WATCH) environment[envc++] = "ELFRUN_CODE_WRITE_WATCH=0";
     environment[envc] = NULL;
     if (!error) error = posix_spawn(pid, worker, &actions, &attributes, argv, environment);

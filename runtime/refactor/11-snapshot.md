@@ -17,7 +17,7 @@ elfrun-linux --restore /var/app.snap                  # 在新的 worker 里继�
 - 拍不了快照时（见"拒绝"），stderr 给出 `elfrun-linux: no snapshot: 原因`，进程照常运行。
 - 恢复时，标准流、根目录（`ELFRUN_ROOT`）和宿主 CPU 用新 worker 自己的；其余全部来自快照。恢复后的进程同样接受 `ELFRUN_CONTROL`，可以再拍。`ELFRUN_SNAPSHOT_REMAP=/,/data` 列出的挂载点不检查种类和身份，直接用新 worker 在那里挂的文件系统（见"跨主机迁移"）。
 
-Windows x64 影子 worker（`elfrun-shadow.exe`）：
+Windows x64 worker（`elfrun.exe`）：
 
 ```bat
 elfrun run --cpu=x86-64-v2 --control app --mount /=C:\vm\root C:\vm\root\app
@@ -185,7 +185,7 @@ guest 的 `CLOCK_MONOTONIC`、`_RAW`、`_COARSE` 和 `CLOCK_BOOTTIME` 等于宿�
 
 ## 跨主机迁移
 
-Linux x86-64 worker 和 Windows x64 影子 worker 写同一种快照，互相恢复。恢复的逻辑只有 core 的一份（`kernel_snapshot_restore`）；每个 worker 只提供宿主原语：在同一地址映射内存（`MmSpace`/`MmHost`，Windows 是 arena 里的 `windows/memory.c`）、用记录的寄存器建线程（`KernelSnapshotRestore.thread` 回调，然后 `x86_shadow_thread_restore`）、重新打开宿主文件（挂载表）、绑定标准流和建管道（宿主文件种类）。
+Linux x86-64 worker 和 Windows x64 worker 写同一种快照，互相恢复。恢复的逻辑只有 core 的一份（`kernel_snapshot_restore`）；每个 worker 只提供宿主原语：在同一地址映射内存（`MmSpace`/`MmHost`，Windows 是 arena 里的 `windows/memory.c`）、用记录的寄存器建线程（`KernelSnapshotRestore.thread` 回调，然后 `x86_shadow_thread_restore`）、重新打开宿主文件（挂载表）、绑定标准流和建管道（宿主文件种类）。
 
 **映射规则**（都在 core：`restore_mount` 和 `KernelSnapshotRestore.remap`）：
 
@@ -221,11 +221,11 @@ Windows worker 的根是宿主目录（`--mount /=DIR`）时没有 `/tmp` 的 tm
 zig cc -target x86_64-linux-musl -O1 -static -fPIE -pie tests/linux/snapshot.c -o $S/snapshot
 ELFRUN_ENGINE=shadow ELFRUN_CPU=x86-64-v2 ELFRUN_CONTROL=$S/ctl elfrun-linux $S/snapshot counter 60 &
 echo "snapshot-exit $S/c.snap" > $S/ctl
-wine elfrun-shadow-engine-test.exe run --mount '/=Z:\' --restore "Z:$(echo $S/c.snap | tr / '\\')"
+wine elfrun-engine-test.exe run --mount '/=Z:\' --restore "Z:$(echo $S/c.snap | tr / '\\')"
 
 # 反过来：Windows worker 上拍，Linux worker 里继续
-wine elfrun-shadow-engine-test.exe run --cpu=x86-64-v2 --control demo --mount '/=Z:\' 'Z:\...\snapshot' counter 60 &
-wine elfrun-shadow-engine-test.exe control demo snapshot-exit 'Z:\...\w.snap'
+wine elfrun-engine-test.exe run --cpu=x86-64-v2 --control demo --mount '/=Z:\' 'Z:\...\snapshot' counter 60 &
+wine elfrun-engine-test.exe control demo snapshot-exit 'Z:\...\w.snap'
 elfrun-linux --restore $S/w.snap
 
 # Alpine 的 busybox sh：Linux 上 overlay 根（目录上层），Windows 上同一个根的 pack 加同一个上层目录
@@ -233,11 +233,11 @@ ELFRUN_ENGINE=shadow ELFRUN_CPU=x86-64-v2 ELFRUN_CONTROL=$S/ctl ELFRUN_ROOT=$ALP
     elfrun-linux /bin/busybox sh -c '...' &
 echo "snapshot-exit $S/a.snap" > $S/ctl
 python3 -c '...pack_rootfs...' $ALPINE $S/alpine.bin        # windows/build.py 的 pack_rootfs
-wine elfrun-shadow-engine-test.exe run --rootfs 'Z:\...\alpine.bin' --rootfs-upper 'Z:\...\upper' --restore 'Z:\...\a.snap'
+wine elfrun-engine-test.exe run --rootfs 'Z:\...\alpine.bin' --rootfs-upper 'Z:\...\upper' --restore 'Z:\...\a.snap'
 # 根是 Linux 目录、恢复到 pack 而不要上层：--rootfs 'Z:\...\alpine.bin' --remap /
 ```
 
-`elfrun-shadow-engine-test.exe` 是不进 AppContainer 的构建（`windows/build_x86_64_shadow.sh --engine-test`），因为 Wine 没有 AppContainer；真实 Windows 上用 `elfrun-shadow.exe`，同样的参数。
+`elfrun-engine-test.exe` 是不进 AppContainer 的构建（`windows/build_x86_64.sh --engine-test`），因为 Wine 没有 AppContainer；真实 Windows 上用 `elfrun.exe`，同样的参数。
 
 **fork。** `windows/fork.c` 的 fork 本质上也是快照（父进程写匿名 section，子进程在同样的地址上重建），以后可以改用这里的流：写者和读者、寄存器编码、core 的文件种类（eventfd、timerfd、epoll、signalfd 今天在 fork 子进程里是关闭的，见 90-known-defects.md）、进程表一节。内存部分不能直接复用：fork 要共享或复制页，而不是写出内容。今天恢复的进程能 fork：子进程收到时钟偏移和 brk 起点（`ForkProcess`）。
 

@@ -16,7 +16,7 @@
 #                           (default: the writer); for an old Windows build that cannot restore its
 #                           own snapshot (one with cwd /, before the fix in windows/dir_fs.c)
 #   --linux WORKER          that build's elfrun-linux (default: build this tree's)
-#   --windows WORKER        that build's elfrun-shadow-engine-test.exe (default: build this tree's)
+#   --windows WORKER        that build's elfrun-engine-test.exe (default: build this tree's)
 #   --commit SHA            the commit those workers were built from (default: this tree's HEAD,
 #                           which must then have no changes to runtime/)
 #   --expect-user "UID GID" what the restored counter's "user" line must say (default: what the
@@ -74,9 +74,9 @@ if [ -z "$linux_worker" ]; then
     linux_worker=$work/linux/elfrun-linux
 fi
 if [ -z "$windows_worker" ] && { [ "$writer" = windows ] || case " $restorers " in *" windows "*) true ;; *) false ;; esac; }; then
-    sh "$runtime/windows/build_x86_64_shadow.sh" "$work/windows" --zig "$zig" --engine-test >"$work/build-windows.log" 2>&1 ||
+    sh "$runtime/windows/build_x86_64.sh" "$work/windows" --zig "$zig" --engine-test >"$work/build-windows.log" 2>&1 ||
         { tail -n 20 "$work/build-windows.log" >&2; exit 1; }
-    windows_worker=$work/windows/elfrun-shadow-engine-test.exe
+    windows_worker=$work/windows/elfrun-engine-test.exe
 fi
 wine=$(command -v "${WINE:-wine}" || true)
 prefix=${WINEPREFIX:-$work/wineprefix}

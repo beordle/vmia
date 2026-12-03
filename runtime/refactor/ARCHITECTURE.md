@@ -251,23 +251,9 @@ typedef struct Engine {
 } Engine;
 ```
 
-`Engine` 有两种实现，同一进程在 `execve` 时可以换用另一种（由 worker 的 `select_engine` 决定，见阶段 1.1）：
+`Engine` 只有一种实现：影子翻译引擎（含 AOT 模式）。代码页对宿主只是数据，按页或按块翻译到影子区执行；同架构、跨架构都一样（guest 的可执行映射在宿主上只是可读，`core/mm.c` 的 `host_access`）。
 
-| 引擎 | 适用 | 做法 |
-| --- | --- | --- |
-| native（原地执行） | guest 与宿主同架构 | guest 代码原地映射，宿主 CPU 直接执行。宿主不能直接执行的指令（`svc`/`syscall`、线程指针、宿主保留的寄存器）在执行前改写：补丁点来自构建期 profile，或运行时扫描。guest 改写自身代码由写监视和双映射处理 |
-| shadow（影子翻译） | 任意组合；跨架构时是唯一选择 | 代码页对宿主只是数据，按页或按块翻译到影子区执行 |
-
-两者对 kernel 呈现同一个接口。kernel 能看出差别的只有一处能力：native 引擎下 guest 的可执行映射在宿主上也是可执行的，shadow 引擎下只是可读（阶段 1.2 的 `translates_all`）。
-
-原地执行引擎分两部分：
-
-| 部分 | 位置 | 内容 |
-| --- | --- | --- |
-| 与宿主无关的部分 | `engine/native/` | 补丁点的来源（profile、运行时扫描）和应用、syscall 跳板的布局、写监视和 JIT 双映射的登记 |
-| 宿主相关的部分 | `host/darwin/`、`host/win32/` | 可执行内存的写入开关、故障捕获（信号或 VEH）、进入 guest 和返回的汇编 |
-
-现在它有两份：macOS 的 `worker.c`（`map_image`、`enter_guest`、`dispatch_syscall`）加 `guest_code.c`、`guest_jit.c`、`syscall_entry.c`、`entry.S`；Windows x64 的 `windows/worker.c` 模式 (i)。
+不再有原地执行引擎。原地执行没有安全点（快照、迁移做不到），执行不了指令策略和 guest CPU 模型，也让进程内沙箱（控制流完整性、内存限制、危险指令过滤）无从实现；它唯一的好处是速度，而翻译器已接近原生。决定、能力盘点和退役结果见 [01-engines.md](01-engines.md)：macOS 和 Windows 上的原地路径都已删除。
 
 影子翻译引擎本身分两部分：
 
@@ -320,7 +306,7 @@ groups and sessions in a table of its own (`macos/instance_jobs.c`). Refactor/07
 | abi | 寄存器记录的编码（`GuestAbi.context_encode`、`context_decode`），按 guest 架构的布局，与宿主的上下文结构无关 |
 | engine | 把记录装回线程（`x86_shadow_thread_restore`，Linux 经 `LinuxEngine.restore`，Windows 直接调用）；翻译不保存 |
 | host | 哪些页从未碰过、按地址映射内存（`MmSpace`）、宿主文件种类（标准流、宿主管道）的保存和恢复 |
-| worker | 控制通道（Linux 的 FIFO，Windows 的命名管道）和 `--restore`；启动恢复的线程。Linux x86-64 和 Windows x64 影子 worker 互相迁移 |
+| worker | 控制通道（Linux 的 FIFO，Windows 的命名管道）和 `--restore`；启动恢复的线程。Linux x86-64 和 Windows x64 worker 互相迁移 |
 
 guest 能看到的单调时间都来自 `kernel_clock_monotonic_ns`（宿主时钟加偏移），所以恢复后时钟接着走。pid 和 tid 是进程表的编号，表的字节原样进入快照。
 
@@ -353,8 +339,7 @@ worker 和 engine 不再按 syscall 号决定加什么锁。现在 Windows 的 `
 | `macos/fixed_native.c`（1714 行）：引擎适配、信号语义、线程创建混在一起 | 引擎部分进 `engine/shadow/`；语义进 `core/`；宿主部分进 `host/darwin/` |
 | `windows/worker.c` 和 `windows/aarch64_worker.c` 两个 worker | 一个 `worker/main.c`，guest 架构由 ELF 头决定 |
 | `windows/x86_shadow.c` | `engine/shadow/` 加 `arch/x86_64/`（已完成：`engine/shadow/x86_64.c`，Windows 与 Linux 共用） |
-| `macos/worker.c` 的原地执行部分、`guest_code.c`、`guest_jit.c`、`syscall_entry.c` | `engine/native/` 加 `host/darwin/` |
-| `windows/worker.c` 的模式 (i)（`find_profile`、`handle_trap` 等） | `engine/native/` 加 `host/win32/` |
+| `macos/worker.c` 的原地执行部分、`guest_code.c`、`guest_jit.c`、`syscall_entry.c`、`entry.S` | 已删除，见 [01-engines.md](01-engines.md)"退役的进度" |
 | `arch/x86_64/shadow_entry.S` 直接读 Windows 的 TEB（`gs:[0x30]`） | GS 指向线程块的跨宿主约定（已完成：`X86_THREAD_BLOCK_*`） |
 | `macos/`、`windows/` | `host/darwin/`、`host/win32/`；launcher 和沙箱设置留在各自的 `launcher/` |
 

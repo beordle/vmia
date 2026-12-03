@@ -1,7 +1,6 @@
 // The macOS worker's host files as guest open files (darwin_file.h).
 
 #include "darwin_file.h"
-#include "guest_jit.h"
 #include "instance_jobs.h"
 #include "proxy_fs.h"
 #include "tty_mode.h"
@@ -99,7 +98,6 @@ int darwin_file_seals(int fd, uint32_t *seals) {
 
 // Whether a write of `length` bytes at `offset` (-1: the file position) may change regular file `fd`.
 static int may_write(int fd, int64_t offset, size_t length) {
-    if (guest_jit_backing_fd(fd)) return -LINUX_EBADF;
     const SealEntry *entry = memfd_of(fd);
     if (!entry) return 0;
     if (entry->seals & (DARWIN_SEAL_WRITE | DARWIN_SEAL_FUTURE_WRITE)) return -LINUX_EPERM;
@@ -420,8 +418,6 @@ static int file_ftruncate(void *object, int64_t length) {
     DarwinFile *file = object;
     if (file->path_flags) return -LINUX_EBADF;
     int fd = host_fd(file);
-    int result = guest_jit_truncate(fd, (uint64_t)length);
-    if (result != -LINUX_ENOSYS) return result;
     const SealEntry *entry = memfd_of(fd);
     struct stat status;
     if (entry && !fstat(fd, &status)) {

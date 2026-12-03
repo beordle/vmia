@@ -1,11 +1,11 @@
 #!/bin/sh
-# Runs the guest smoke test (tests/linux/smoke.c) with the Windows x64 shadow worker under wine,
+# Runs the guest smoke test (tests/linux/smoke.c) with the Windows x64 worker under wine,
 # with each of its engines (--engine shadow, then aot), and compares the checks that fail with the
 # list of known failures.
 #
 #   sh runtime/tools/wine_smoke.sh [OUT_DIR]
 #
-# The worker is the engine-test build (windows/build_x86_64_shadow.sh --engine-test), which runs
+# The worker is the engine-test build (windows/build_x86_64.sh --engine-test), which runs
 # the guest without an AppContainer, since wine has none. The run fails when a check fails that
 # is not in tests/windows/smoke_expected_failures.txt, or when the guest does not finish, and it
 # names the listed checks that pass now so that they can be taken off the list. The AOT pass starts
@@ -45,7 +45,7 @@ out=$(CDPATH= cd -- "$out" && pwd)
 prefix=${WINEPREFIX:-$out/wineprefix}
 wine=$(command -v "$wine") || { printf 'wine_smoke: wine not found; set WINE\n' >&2; exit 2; }
 
-sh "$runtime/windows/build_x86_64_shadow.sh" "$out/build" --zig "$zig" --engine-test >"$out/build.log" 2>&1 || {
+sh "$runtime/windows/build_x86_64.sh" "$out/build" --zig "$zig" --engine-test >"$out/build.log" 2>&1 || {
     tail -n 30 "$out/build.log" >&2
     exit 1
 }
@@ -53,7 +53,7 @@ sh "$runtime/windows/build_x86_64_shadow.sh" "$out/build" --zig "$zig" --engine-
 
 # Wine sees the Linux file system as drive Z:.
 windows_path() { printf 'Z:%s' "$1" | tr / '\\'; }
-worker=$(windows_path "$out/build/elfrun-shadow-engine-test.exe")
+worker=$(windows_path "$out/build/elfrun-engine-test.exe")
 guest=$(windows_path "$out/smoke_pie")
 
 # The guest's standard streams are a terminal (script(1)), as when a person runs it, and its

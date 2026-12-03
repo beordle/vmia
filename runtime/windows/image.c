@@ -55,11 +55,11 @@ static void free_image_pages(unsigned char *host, size_t size, int placed) {
     else VirtualFree(host, 0, MEM_RELEASE);
 }
 
-// Maps planned ELF file `data`, which the loader accepted as `accepted`, into `image`: its segments
+// Maps planned ELF file `data` into `image`: its segments
 // get regions, its entry and program headers guest addresses, and *bias (when given) its load bias.
 // 0 or a negative Linux errno.
-static int map_elf(const WindowsLoader *loader, const unsigned char *data, ElfImage *plan, const void *accepted,
-                   WindowsImage *image, uint64_t hint, GuestAddress *bias) {
+static int map_elf(const WindowsLoader *loader, const unsigned char *data, ElfImage *plan, WindowsImage *image,
+                   uint64_t hint, GuestAddress *bias) {
     if (image->mapped_count == WINDOWS_IMAGE_ELF_LIMIT) return -LINUX_ENOMEM;
     size_t previous_count = image->memory.region_count;
     size_t total = previous_count + plan->region_count;
@@ -88,18 +88,16 @@ static int map_elf(const WindowsLoader *loader, const unsigned char *data, ElfIm
         memcpy(host + (plan->regions[i].start.value - low), data + plan->file_segments[i].offset,
                (size_t)plan->file_segments[i].size);
     }
-    if (loader->rewrite && loader->rewrite(accepted, plan, host, low)) goto failure;
     for (size_t i = 0; i < plan->region_count; ++i) {
         unsigned char *start = host + (pages[i].start.value - low);
-        DWORD protection = loader->protection(pages[i].permissions), previous;
-        if (!VirtualProtect(start, (size_t)pages[i].size, protection, &previous)) goto failure;
-        if ((protection & 0xf0) && !FlushInstructionCache(GetCurrentProcess(), start, (size_t)pages[i].size))
+        DWORD previous;
+        if (!VirtualProtect(start, (size_t)pages[i].size, windows_image_data_protection(pages[i].permissions), &previous))
             goto failure;
         pages[i].start.value = base + (pages[i].start.value - low);
     }
     image->mapped[image->mapped_count++] = (WindowsMappedElf){
         .base = (unsigned char *)(uintptr_t)base, .low = low, .size = (size_t)(high - low),
-        .placed = placed, .accepted = accepted,
+        .placed = placed,
     };
     image->memory.region_count = total;
     if (image->mapped_count == 1) image->brk = image->brk_start = base + (high - low);
@@ -112,16 +110,6 @@ failure:
     return -LINUX_ENOEXEC;
 }
 
-// Maps an ELF file the program's preparation planned: the program, or its interpreter with `bias`
-// for its load bias.
-static int map_program_file(const WindowsLoader *loader, const unsigned char *data, size_t size, ElfImage *plan,
-                            WindowsImage *image, GuestAddress *bias) {
-    const void *accepted = NULL;
-    if (loader->accept && !(accepted = loader->accept(data, size, bias != NULL))) return -LINUX_ENOEXEC;
-    // The program, which `bias` is NULL for, goes where the layout puts programs (core/mm.h).
-    return map_elf(loader, data, plan, accepted, image, bias ? 0 : MM_ARENA_PROGRAMS, bias);
-}
-
 static int install_vdso(const WindowsLoader *loader, WindowsImage *image) {
     size_t page = image->memory.page_size;
     void *address = windows_guest_alloc(&image->memory, 0, page, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
@@ -132,8 +120,7 @@ static int install_vdso(const WindowsLoader *loader, WindowsImage *image) {
         return -LINUX_EACCES;
     }
     if (loader->prepare_vdso) loader->prepare_vdso(address, page);
-    if (!VirtualProtect(address, page, loader->vdso_protection, &previous) ||
-        ((loader->vdso_protection & 0xf0) && !FlushInstructionCache(GetCurrentProcess(), address, page))) {
+    if (!VirtualProtect(address, page, PAGE_READONLY, &previous)) {
         VirtualFree(address, 0, MEM_RELEASE);
         return -LINUX_EACCES;
     }
@@ -153,12 +140,12 @@ static int install_vdso(const WindowsLoader *loader, WindowsImage *image) {
 int windows_image_build(const WindowsLoader *loader, KernelProgram *program, WindowsImage *image,
                         unsigned char *stack, GuestAddress *entry, GuestAddress *sp) {
     const KernelExec *exec = &program->exec;
-    int error = map_program_file(loader, exec->data, exec->size, &program->image, image, NULL);
+    // The program goes where the layout puts programs (core/mm.h), its interpreter anywhere.
+    int error = map_elf(loader, exec->data, &program->image, image, MM_ARENA_PROGRAMS, NULL);
     GuestAddress interpreter_base = {0};
     *entry = program->image.entry;
     if (!error && program->image.interpreter) {
-        error = map_program_file(loader, program->interpreter_data, program->interpreter_size, &program->interpreter,
-                                 image, &interpreter_base);
+        error = map_elf(loader, program->interpreter_data, &program->interpreter, image, 0, &interpreter_base);
         *entry = program->interpreter.entry;
     }
     if (!error) error = install_vdso(loader, image);
@@ -268,13 +255,11 @@ static int file_contents(GuestFdTable *files, int fd, FileContents *out) {
 }
 
 // A whole library for a MAP_PRIVATE mapping of its file at offset 0 that spans its image: its
-// base, or 0 when the mapping is not one (or the loader does not accept the file), for a copy.
+// base, or 0 when the mapping is not one, for a copy.
 static int64_t map_library(const WindowsLoader *loader, WindowsImage *image, const uint64_t args[6],
                            const FileContents *file, uint64_t size) {
     uint64_t mask = image->memory.page_size - 1;
     if (args[0] || args[5] || file->size < 4 || memcmp(file->bytes, "\177ELF", 4)) return 0;
-    const void *accepted = NULL;
-    if (loader->accept && !(accepted = loader->accept(file->bytes, file->size, 0))) return 0;
     ElfImage plan;
     if (elf_plan_library(file->bytes, file->size, loader->machine, &plan)) return 0;
     GuestRegion first = plan.regions[0], last = plan.regions[plan.region_count - 1];
@@ -285,7 +270,7 @@ static int64_t map_library(const WindowsLoader *loader, WindowsImage *image, con
         elf_plan_destroy(&plan);
         return 0;
     }
-    int result = map_elf(loader, file->bytes, &plan, accepted, image, 0, NULL);
+    int result = map_elf(loader, file->bytes, &plan, image, 0, NULL);
     if (result) {
         elf_plan_destroy(&plan);
         return result;
