@@ -68,6 +68,7 @@
 #include "../core/epoll.h"
 #include "../core/errno_map.h"
 #include "../core/fs/overlayfs.h"
+#include "../core/futex.h"
 #include "../core/guest.h"
 #include "../core/host.h"
 #include "../core/instance.h"
@@ -108,6 +109,7 @@
 #include <sys/random.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
+#include <termios.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -300,6 +302,38 @@ static int64_t futex(KernelTask *task, const uint64_t args[6]) {
     return blocking_until(task, SYS_futex, args, 3, KERNEL_CLOCK_MONOTONIC);
 }
 
+// The words of PI futexes and robust lists (core/futex.h, KernelFutexWords) are host futexes:
+// core/ reads and writes them as guest tids, and its waiters sleep in the host kernel on the
+// shared key, which every process that maps the word reaches (a process-shared mutex). A wait
+// ends for a signal or a kick as any blocking call does.
+static int host_word_wait(KernelFutexWords *words, KernelTask *task, const GuestMemory *memory, uint64_t address,
+                          uint32_t expected, const KernelTimespec *deadline, int realtime) {
+    (void)words;
+    (void)memory;
+    struct timespec at;
+    if (deadline) {
+        int64_t ns = deadline->sec * 1000000000 + deadline->nsec;
+        if (!realtime && (ns = kernel_clock_to_host(KERNEL_CLOCK_MONOTONIC, ns)) < 0) ns = 0;
+        at = (struct timespec){.tv_sec = ns / 1000000000, .tv_nsec = ns % 1000000000};
+    }
+    const uint64_t args[6] = {address, FUTEX_WAIT_BITSET | (realtime ? FUTEX_CLOCK_REALTIME : 0), expected,
+                              deadline ? (uint64_t)(uintptr_t)&at : 0, 0, FUTEX_BITSET_MATCH_ANY};
+    int64_t result = blocking_syscall(task, SYS_futex, args);
+    return result == -LINUX_ETIMEDOUT || result == -LINUX_EINTR ? (int)result : 0;
+}
+
+// Wakes waiters on either key: libc waits on a robust mutex with the shared one (glibc) or, for
+// one that is not process-shared, the private one (musl). A plain system call: the robust lists
+// of a process that a signal ends are walked in its signal handler.
+static int host_word_wake(KernelFutexWords *words, uint64_t address, int count) {
+    (void)words;
+    long shared = syscall(SYS_futex, (uint32_t *)(uintptr_t)address, FUTEX_WAKE, count, NULL, NULL, 0);
+    long private = syscall(SYS_futex, (uint32_t *)(uintptr_t)address, FUTEX_WAKE_PRIVATE, count, NULL, NULL, 0);
+    return (int)((shared > 0 ? shared : 0) + (private > 0 ? private : 0));
+}
+
+static KernelFutexWords host_words = {.wait = host_word_wait, .wake = host_word_wake, .interruptible = 1};
+
 static int64_t sleep_until(KernelTask *task, const uint64_t args[6]) {
     if (!(args[1] & TIMER_ABSTIME)) return blocking_syscall(task, SYS_clock_nanosleep, args);
     return blocking_until(task, SYS_clock_nanosleep, args, 2, (uint32_t)args[0]);
@@ -310,6 +344,11 @@ static int64_t sleep_until(KernelTask *task, const uint64_t args[6]) {
 // The engine's own: faults in guest code, which it handles (linux/shadow.c).
 static int engine_signal(int signal) {
     return signal == SIGSEGV || signal == SIGBUS || signal == SIGILL || signal == SIGFPE || signal == SIGTRAP;
+}
+
+// Whether a siginfo of the host names its sender's pid: kill's, tkill's, sigqueue's and a child's.
+static int names_sender(int signal, int code) {
+    return code == SI_USER || code == SI_TKILL || code == SI_QUEUE || (signal == SIGCHLD && code > 0);
 }
 
 // The host's handler for the signals the guest catches: posts them to the kernel, to the thread
@@ -329,8 +368,7 @@ static void catch_signal(int signal, siginfo_t *info, void *context) {
     KernelTask *task = thread ? &worker_thread(thread)->task : NULL;
     // The host's siginfo is Linux's: its fields go over as they are, but for the sender's pid,
     // which is the guest's (0 for a process outside the instance).
-    int sent = info->si_code == SI_USER || info->si_code == SI_TKILL || info->si_code == SI_QUEUE ||
-               (signal == SIGCHLD && info->si_code > 0);
+    int sent = names_sender(signal, info->si_code);
     LinuxSignalfdSiginfo record = {
         .ssi_signo = (uint32_t)signal,
         .ssi_errno = info->si_errno,
@@ -449,6 +487,12 @@ static int64_t send_signal(KernelTask *sender, HostSignalTarget kind, int32_t ta
     int signal = (int)info->ssi_signo;
     LinuxSigInfo queued;
     kernel_siginfo_encode(info, &queued); // the host's siginfo_t is Linux's
+    // rt_sigqueueinfo passes the sender's pid on as it is, and the receiver reads it as a host pid
+    // (catch_signal): the guest pid goes as its host process, 0 for none.
+    KernelPidRecord sender_record;
+    if (names_sender(signal, info->ssi_code))
+        queued.queue.pid = info->ssi_pid && !kernel_ptable_get(processes(), (int32_t)info->ssi_pid, &sender_record)
+                               ? (int32_t)sender_record.host : 0;
     long result;
     if (info->ssi_code == LINUX_SI_USER) result = kill(target, signal);
     else if (info->ssi_code == LINUX_SI_TKILL) result = group ? syscall(SYS_tgkill, group, target, signal) :
@@ -560,8 +604,17 @@ static pid_t fork_host(void) {
 // fork_host for guest process `pid`: in the parent, the table learns the child's
 // host pid before the reaper can see it end, and the reaper watches it, started at the first
 // child; it takes no signals. The child has no reaper until it forks in turn.
+//
+// The child takes no host signal until it has emptied the queues it inherited
+// (become_child_process): one its parent sends it as soon as fork returns would be posted to them
+// first, and lost.
+static sigset_t fork_mask; // the host mask the forking thread had, which the child takes back
+
 static pid_t fork_child(int32_t pid) {
     pthread_mutex_lock(&reaper.lock);
+    sigset_t all;
+    sigfillset(&all);
+    pthread_sigmask(SIG_SETMASK, &all, &fork_mask);
     pid_t host = fork_host();
     if (!host) {
         pthread_mutex_init(&reaper.lock, NULL);
@@ -569,6 +622,7 @@ static pid_t fork_child(int32_t pid) {
         reaper.running = reaper.forked_since = 0;
         return 0;
     }
+    pthread_sigmask(SIG_SETMASK, &fork_mask, NULL);
     if (host < 0) {
         int error = errno;
         pthread_mutex_unlock(&reaper.lock);
@@ -606,6 +660,7 @@ static void open_process_table(void) {
     if (shared == MAP_FAILED || kernel_local_instance_init(&worker.instance, shared, 1, &table_host, NULL))
         fail("cannot make the process table");
     worker.process.instance = &worker.instance.instance;
+    worker.process.futex_words = &host_words;
     // Host orphans come to the first worker, as guest orphans come to pid 1.
     prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
 }
@@ -685,9 +740,9 @@ static int64_t start_thread(WorkerThread *child) {
 static _Noreturn void exit_thread(LinuxGuestThread *thread, int status) {
     KernelTask *task = &worker_thread(thread)->task;
     kernel_lock_acquire(task, KSYS_LOCK_ALL);
+    kernel_task_exit(task); // its robust list first, as Linux's mm_release
     if (worker.live_threads == 1) _exit(status);
     --worker.live_threads;
-    kernel_task_exit(task);
     kernel_task_unlink(task);
     // CLONE_CHILD_CLEARTID: what pthread_join waits on, woken as Linux does (a shared futex).
     uint32_t *tid = thread->clear_child_tid;
@@ -751,6 +806,7 @@ static void become_child_process(KernelTask *task, int32_t pid) {
     kernel_vfork_forget(&worker.process, free);
     kernel_signal_on_fork(task);
     kernel_process_forked(task, pid, getpid(), gettid());
+    pthread_sigmask(SIG_SETMASK, &fork_mask, NULL); // what was sent meanwhile arrives now (fork_child)
 }
 
 // A new process (GUEST_FORK, with KernelCloneArgs and the guest pid): with CLONE_VM, a vfork child
@@ -968,6 +1024,9 @@ static void install_standard_streams(void) {
         GuestFdResource stream;
         if (host_file_open(copy, NULL, &kernel_block_hooks, &stream) || guest_fd_install(&worker.files, fd, stream, 0) < 0)
             fail("cannot install the standard streams");
+        // The host's controlling terminal is the guest's first session's too (core/sys_process.h,
+        // "Terminals"); the host's session and groups stay as they are.
+        if (isatty(fd) && tcgetsid(fd) == getsid(0)) kernel_terminal_inherit(&worker.main_thread.task, &stream);
     }
 }
 

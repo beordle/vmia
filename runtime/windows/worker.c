@@ -133,6 +133,7 @@ static struct {
     CONTEXT initial;
 #endif
     KernelFutexTable futex;
+    KernelFutexWords futex_words; // PI futexes and robust lists: core/'s, waiting in `futex`
 } worker;
 
 static int reject(const char *message) {
@@ -490,9 +491,10 @@ static int64_t exec_guest(KernelTask *task, const uint64_t args[6]) {
 #ifdef ELF_RUNTIME_X86_SHADOW
     x86_shadow_reset_all();
 #endif
+    // The point of no return: the robust list goes while the old program's memory is still there.
+    kernel_process_exec(task, program.exec.path);
     windows_image_exec_commit(&worker.image, &candidate, &worker.program, &program, &worker.mounts.vfs,
                               &worker.files, task);
-    kernel_process_exec(task, worker.program.exec.path);
     active->fs_base = 0;
     active->guest.clear_tid = 0;
 #ifdef ELF_RUNTIME_X86_SHADOW
@@ -914,6 +916,8 @@ static int join_instance(void *section, int32_t pid) {
     int error = windows_process_table_open(&worker.instance, section, &kernel_block_hooks);
     if (error) return error;
     worker.process.instance = &worker.instance.instance;
+    kernel_futex_table_words(&worker.futex_words, &worker.futex, &kernel_block_hooks, 1);
+    worker.process.futex_words = &worker.futex_words;
     worker.instance.instance.egress = kernel_egress_of(&worker.egress);
     KernelTask *task = &main_thread.guest.task;
     *task = (KernelTask){.process = &worker.process};
@@ -1091,12 +1095,10 @@ static _Noreturn void exit_guest_thread(unsigned status) {
     WindowsThread *thread = active;
     KernelTask *task = &thread->guest.task;
     kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
+    kernel_task_exit(task); // its robust list first, as Linux's mm_release
     windows_thread_clear_tid(&thread->guest, &worker.futex);
     unsigned left = windows_thread_remove(&thread->guest);
-    if (left) {
-        kernel_task_exit(task);
-        kernel_task_unlink(task);
-    }
+    if (left) kernel_task_unlink(task);
     kernel_lock_release(task);
     if (!left) exit_process(task, status);
     active = NULL;

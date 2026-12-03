@@ -95,6 +95,9 @@ enum {
 #undef DEFINE_LINUX_ERRNO
     LINUX_EWOULDBLOCK = LINUX_EAGAIN,
     LINUX_ENOTSUP = LINUX_EOPNOTSUPP,
+    // Linux's own, never seen by the guest: a system call a signal interrupted that starts again
+    // after the handler, whatever its flags (kernel_syscall_exit; FUTEX_LOCK_PI).
+    LINUX_ERESTARTNOINTR = 513,
 };
 
 #ifdef _WIN32

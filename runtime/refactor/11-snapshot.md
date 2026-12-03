@@ -148,7 +148,7 @@ Windows 不需要恢复。`windows/fork.c` 的 fork 本质上也是快照（父�
 | 没有钩子的文件 | procfs 的目录列表、没有钩子的设备：拍摄失败，错误信息给出 fd 号和名字 |
 | loopback 上的连接和监听 | 都变成 CLOSED；监听的端口要 guest 自己重新绑定 |
 | `core/pipe.c` 的管道 | 种类已预留，尚未实现 |
-| 其他线程状态 | robust list、间隔定时器（`setitimer`、POSIX 定时器）不保存；rlimit（fd 上限除外）和凭据取新 worker 的 |
+| 其他线程状态 | 间隔定时器（`setitimer`、POSIX 定时器）不保存（robust list 的头在进程表里，随表保存和恢复）；rlimit（fd 上限除外）和凭据取新 worker 的 |
 | AOT | 恢复后镜像按影子方式在首次跳入时翻译，不重新做 AOT |
 | 进程表的字节 | 按宿主字节序写入（所有支持的宿主都是小端序） |
 | macOS 和 Windows worker | 尚未接入保存和恢复 |

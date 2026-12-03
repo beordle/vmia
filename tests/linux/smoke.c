@@ -23,6 +23,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <linux/futex.h>
 #include <poll.h>
 #include <pthread.h>
 #include <setjmp.h>
@@ -36,6 +37,7 @@
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/file.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/random.h>
 #include <sys/select.h>
@@ -44,6 +46,7 @@
 #include <sys/syscall.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
+#include <termios.h>
 #include <time.h>
 #include <ucontext.h>
 #include <unistd.h>
@@ -431,6 +434,206 @@ static int exit_status(pid_t pid) {
     return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
 }
 
+// ---- Futexes whose words hold tids -------------------------------------------------------------
+//
+// A PI futex's word and a robust mutex's word hold their owner's tid as gettid gives it: the
+// kernel must read them as the process's own ids, whatever they are to the host.
+
+enum { NO_SUCH_TID = 0x3ffffff0 }; // above any pid_max
+
+static void sleep_ms(int ms);
+
+static long futex_call(uint32_t *word, int op, uint32_t value) {
+    return syscall(SYS_futex, word, op, value, NULL, NULL, 0);
+}
+
+static uint32_t pi_word;
+static volatile long pi_contender;
+
+static void *take_pi_word(void *argument) {
+    (void)argument;
+    pi_contender = syscall(SYS_gettid);
+    long taken = futex_call(&pi_word, FUTEX_LOCK_PI_PRIVATE, 0);
+    uint32_t owner = __atomic_load_n(&pi_word, __ATOMIC_SEQ_CST) & FUTEX_TID_MASK;
+    long freed = futex_call(&pi_word, FUTEX_UNLOCK_PI_PRIVATE, 0);
+    return (void *)(intptr_t)(!taken && owner == (uint32_t)pi_contender && !freed);
+}
+
+static pthread_mutex_t pi_lock;
+static long pi_counter;
+
+static void *count_under_pi(void *argument) {
+    (void)argument;
+    for (int i = 0; i < ROUNDS; ++i) {
+        pthread_mutex_lock(&pi_lock);
+        ++pi_counter;
+        pthread_mutex_unlock(&pi_lock);
+    }
+    return NULL;
+}
+
+static pthread_mutex_t robust_lock;
+
+static void *lock_and_end(void *mutex) { return (void *)(intptr_t)pthread_mutex_lock(mutex); }
+
+// Whether a robust mutex reports its owner's death, and is usable again once made consistent.
+static int owner_died(pthread_mutex_t *mutex) {
+    if (pthread_mutex_lock(mutex) != EOWNERDEAD || pthread_mutex_consistent(mutex)) return 0;
+    if (pthread_mutex_unlock(mutex) || pthread_mutex_lock(mutex)) return 0;
+    return !pthread_mutex_unlock(mutex);
+}
+
+static void *read_robust_head(void *head) {
+    void *other = NULL;
+    size_t size = 0;
+    long got = syscall(SYS_get_robust_list, getpid(), &other, &size);
+    return (void *)(intptr_t)(!got && other == *(void **)head && size == 24);
+}
+
+static void check_futexes(void) {
+    uint32_t self = (uint32_t)syscall(SYS_gettid);
+    void *head;
+    size_t size;
+    // The owner's tid decides: our own (EDEADLK), no thread at all (ESRCH), not ours to free (EPERM).
+    pi_word = self;
+    report("pi-futex-deadlock", futex_call(&pi_word, FUTEX_LOCK_PI_PRIVATE, 0) == -1 && errno == EDEADLK, "EDEADLK");
+    pi_word = NO_SUCH_TID;
+    report("pi-futex-no-owner", futex_call(&pi_word, FUTEX_LOCK_PI_PRIVATE, 0) == -1 && errno == ESRCH, "ESRCH");
+    report("pi-futex-not-owner", futex_call(&pi_word, FUTEX_UNLOCK_PI_PRIVATE, 0) == -1 && errno == EPERM, "EPERM");
+    // Contended: the waiter marks the word, and the unlock hands it over.
+    pi_word = self;
+    pthread_t thread;
+    void *result = NULL;
+    int waited = !pthread_create(&thread, NULL, take_pi_word, NULL);
+    for (int i = 0; waited && i < 5000 && !(__atomic_load_n(&pi_word, __ATOMIC_SEQ_CST) & FUTEX_WAITERS); ++i)
+        sleep_ms(1);
+    waited = waited && (pi_word & FUTEX_WAITERS) && (pi_word & FUTEX_TID_MASK) == self;
+    long freed = futex_call(&pi_word, FUTEX_UNLOCK_PI_PRIVATE, 0);
+    if (waited) pthread_join(thread, &result);
+    report("pi-futex-handoff", waited && !freed && result && !pi_word, "the waiter did not take the word");
+
+    // A priority-inheritance mutex that four threads contend for.
+    pthread_mutexattr_t attributes;
+    pthread_mutexattr_init(&attributes);
+    int made = !pthread_mutexattr_setprotocol(&attributes, PTHREAD_PRIO_INHERIT) &&
+               !pthread_mutex_init(&pi_lock, &attributes);
+    pthread_t threads[THREADS];
+    int created = 0;
+    for (int i = 0; made && i < THREADS; ++i) created += !pthread_create(&threads[i], NULL, count_under_pi, NULL);
+    for (int i = 0; i < created; ++i) pthread_join(threads[i], NULL);
+    report("pi-mutex", made && created == THREADS && pi_counter == THREADS * ROUNDS, "lost increments");
+
+    // A robust mutex whose owner thread ends.
+    pthread_mutexattr_init(&attributes);
+    made = !pthread_mutexattr_setrobust(&attributes, PTHREAD_MUTEX_ROBUST) &&
+           !pthread_mutex_init(&robust_lock, &attributes);
+    result = (void *)(intptr_t)-1;
+    if (made && !pthread_create(&thread, NULL, lock_and_end, &robust_lock)) pthread_join(thread, &result);
+    report("robust-mutex-thread", made && !result && owner_died(&robust_lock), "no EOWNERDEAD");
+
+    // A process-shared robust mutex in shared memory, whose owner process a signal ends.
+    pthread_mutex_t *shared = mmap(NULL, sizeof(*shared), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    pthread_mutexattr_init(&attributes);
+    pthread_mutexattr_setpshared(&attributes, PTHREAD_PROCESS_SHARED);
+    pthread_mutexattr_setrobust(&attributes, PTHREAD_MUTEX_ROBUST);
+    int ends[2];
+    made = shared != MAP_FAILED && !pthread_mutex_init(shared, &attributes) && !pipe(ends);
+    pid_t pid = made ? fork() : -1;
+    if (pid == 0) {
+        char locked = pthread_mutex_lock(shared) == 0;
+        if (write(ends[1], &locked, 1) != 1) _exit(1);
+        for (;;) pause();
+    }
+    char locked = 0;
+    int held = pid > 0 && read(ends[0], &locked, 1) == 1 && locked;
+    if (pid > 0) kill(pid, SIGTERM);
+    int status = exit_status(pid);
+    report("robust-mutex-process", held && status == 128 + SIGTERM && owner_died(shared), "no EOWNERDEAD");
+    if (made) {
+        close(ends[0]);
+        close(ends[1]);
+    }
+    if (shared != MAP_FAILED) munmap(shared, sizeof(*shared));
+
+    // get_robust_list: the calling thread's, and another thread's by its tid. (musl registers the
+    // list once the thread takes a process-shared robust mutex.)
+    static pthread_mutex_t registering;
+    pthread_mutexattr_init(&attributes);
+    pthread_mutexattr_setpshared(&attributes, PTHREAD_PROCESS_SHARED);
+    pthread_mutexattr_setrobust(&attributes, PTHREAD_MUTEX_ROBUST);
+    if (!pthread_mutex_init(&registering, &attributes) && !pthread_mutex_lock(&registering))
+        pthread_mutex_unlock(&registering);
+    head = NULL;
+    size = 0;
+    int listed = !syscall(SYS_get_robust_list, 0, &head, &size) && head && size == 24;
+    result = NULL;
+    if (listed && !pthread_create(&thread, NULL, read_robust_head, &head)) pthread_join(thread, &result);
+    int missing = syscall(SYS_get_robust_list, NO_SUCH_TID, &head, &size) == -1 && errno == ESRCH;
+    report("get-robust-list", listed && result && missing, "get_robust_list");
+}
+
+// ---- Terminal job control ----------------------------------------------------------------------
+
+// In a new session on the pseudo-terminal's replica `name`, as its controlling terminal: the
+// foreground group moves to another group and back, which only the session's groups may be, and a
+// background read fails. Tells the parent (`to`) the other group while it is the foreground one,
+// and waits for its word (`from`) to go on. Exits with 0 when every check held.
+static _Noreturn void terminal_session(const char *name, int to, int from) {
+    int ok = setsid() == getpid();
+    int replica = open(name, O_RDWR | O_NOCTTY);
+    ok = ok && replica >= 0 && !ioctl(replica, TIOCSCTTY, 0);
+    ok = ok && tcgetpgrp(replica) == getpid() && tcgetsid(replica) == getpid();
+    pid_t other = fork();
+    if (other == 0) {
+        setpgid(0, 0);
+        for (;;) pause();
+    }
+    setpgid(other, other);
+    ok = ok && other > 0 && !tcsetpgrp(replica, other) && tcgetpgrp(replica) == other;
+    int32_t group = (int32_t)other;
+    char go;
+    ok = ok && write(to, &group, sizeof(group)) == sizeof(group) && read(from, &go, 1) == 1;
+    // In the background now: a read with SIGTTIN ignored fails; a change with SIGTTOU blocked is
+    // allowed, to a group of the session only.
+    signal(SIGTTIN, SIG_IGN);
+    char byte;
+    ok = ok && read(replica, &byte, 1) == -1 && errno == EIO;
+    sigset_t ttou;
+    sigemptyset(&ttou);
+    sigaddset(&ttou, SIGTTOU);
+    sigprocmask(SIG_BLOCK, &ttou, NULL);
+    ok = ok && tcsetpgrp(replica, NO_SUCH_TID) == -1 && errno == ESRCH;
+    ok = ok && !tcsetpgrp(replica, getpid()) && tcgetpgrp(replica) == getpid();
+    kill(other, SIGKILL);
+    waitpid(other, NULL, 0);
+    _exit(ok ? 0 : 1);
+}
+
+static void check_terminal(void) {
+    int controller = posix_openpt(O_RDWR | O_NOCTTY);
+    const char *name = controller >= 0 && !grantpt(controller) && !unlockpt(controller) ? ptsname(controller) : NULL;
+    if (!name) {
+        printf("skip terminal-job-control: no pseudo-terminals (errno %d)\n", errno);
+        if (controller >= 0) close(controller);
+        return;
+    }
+    int up[2], down[2];
+    if (pipe(up) || pipe(down)) {
+        report("terminal-job-control", 0, "pipe");
+        return;
+    }
+    pid_t pid = fork();
+    if (pid == 0) terminal_session(name, up[1], down[0]);
+    // From the master: the replica's foreground group, as the session's own ids give it.
+    int32_t group = 0;
+    int seen = read(up[0], &group, sizeof(group)) == sizeof(group) && tcgetpgrp(controller) == group;
+    pid_t session = seen ? tcgetsid(controller) : -1;
+    int status = write(down[1], "g", 1) == 1 ? exit_status(pid) : -1;
+    report("terminal-job-control", seen && session == pid && status == 0, "tcsetpgrp, tcgetpgrp or a background read");
+    close(up[0]), close(up[1]), close(down[0]), close(down[1]);
+    close(controller);
+}
+
 static void check_processes(void) {
     int ends[2];
     char text[8] = {0};
@@ -491,6 +694,28 @@ static void check_processes(void) {
     spawned = posix_spawn(&pid, "/does/not/exist", NULL, NULL, missing, environ);
     if (!spawned) exit_status(pid);
     report("posix-spawn-missing", spawned == ENOENT, "posix_spawn did not report ENOENT");
+
+    // sigqueue names its sender by the pid the receiver knows it by. (SIGUSR2 is ignored here.)
+    // The child says when it waits, so that the signal does not race its start.
+    sigset_t usr1, previous;
+    sigemptyset(&usr1);
+    sigaddset(&usr1, SIGUSR1);
+    sigprocmask(SIG_BLOCK, &usr1, &previous);
+    int started[2];
+    if (pipe(started)) started[0] = started[1] = -1;
+    pid = fork();
+    if (pid == 0) {
+        siginfo_t info;
+        int taken = write(started[1], "w", 1) == 1 && sigwaitinfo(&usr1, &info) == SIGUSR1;
+        _exit(taken && info.si_code == SI_QUEUE && info.si_pid == getppid() && info.si_value.sival_int == 42 ? 0 : 1);
+    }
+    char started_byte;
+    int queued = pid > 0 && read(started[0], &started_byte, 1) == 1 &&
+                 !sigqueue(pid, SIGUSR1, (union sigval){.sival_int = 42});
+    report("sigqueue-sender", queued && exit_status(pid) == 0, "si_pid of sigqueue");
+    close(started[0]);
+    close(started[1]);
+    sigprocmask(SIG_SETMASK, &previous, NULL);
 }
 
 // ---- Readiness and locks -------------------------------------------------------------------------
@@ -1346,6 +1571,8 @@ int main(int argc, char **argv) {
     check_events();
     check_locks();
     check_signals();
+    check_futexes();
+    check_terminal();
     check_kicks();
     check_exec_threads();
     check_faults();

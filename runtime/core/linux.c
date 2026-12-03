@@ -2,6 +2,7 @@
 #include "abi_wire.h"
 #include "clock.h"
 #include "errno_map.h"
+#include "futex.h"
 #include "instance.h"
 #include "net/identity.h"
 #include "sys_file.h"
@@ -311,6 +312,8 @@ const char *linux_syscall_name(GuestMachine machine, uint64_t number, unsigned *
         case 269: name = "faccessat"; cat = TRACE_CAT_FS; break;
         case 270: name = "pselect6"; cat = TRACE_CAT_SYNC; break;
         case 271: name = "ppoll"; cat = TRACE_CAT_SYNC; break;
+        case 273: name = "set_robust_list"; cat = TRACE_CAT_SYNC; break;
+        case 274: name = "get_robust_list"; cat = TRACE_CAT_SYNC; break;
         case 280: name = "utimensat"; cat = TRACE_CAT_FS; break;
         case 281: name = "epoll_pwait"; cat = TRACE_CAT_SYNC; break;
         case 283: name = "timerfd_create"; cat = TRACE_CAT_SYNC; break;
@@ -501,6 +504,21 @@ static int64_t identity(KernelTask *task, const GuestHost *host, GuestOperation 
     }
     default: return -LINUX_ENOSYS;
     }
+}
+
+// futex: core/'s, for the PI commands of a process whose PI futexes it keeps (core/sys_process.h);
+// the host's operation otherwise.
+static int64_t futex_guest(KernelTask *task, const GuestHost *host, const uint64_t args[6]) {
+    if (kernel_futex_words(task->process) && kernel_futex_is_pi(args[1])) return kernel_futex_pi_call(task, args);
+    return operate(task, host, GUEST_FUTEX, args);
+}
+
+// set_robust_list and get_robust_list (`op`): core/'s where it keeps the robust lists, the host's
+// operation otherwise.
+static int64_t robust_list(KernelTask *task, const GuestHost *host, GuestOperation op, const uint64_t args[6]) {
+    if (!kernel_futex_words(task->process)) return operate(task, host, op, args);
+    return op == GUEST_SET_ROBUST_LIST ? kernel_set_robust_list(task, args[0], args[1])
+                                       : kernel_get_robust_list(task, (int32_t)args[0], args[1], args[2]);
 }
 
 static int64_t waitid_guest(KernelTask *task, const uint64_t args[6]) {
@@ -1231,9 +1249,9 @@ static GuestSyscallResult dispatch_aarch64(KernelTask *task, const GuestHost *ho
     case 94: return (GuestSyscallResult){.value = args[0] & 255, .exited = GUEST_EXIT_PROCESS};
     case 95: return (GuestSyscallResult){.value = waitid_guest(task, args)};
     case 96: return (GuestSyscallResult){.value = identity(task, host, GUEST_SET_TID_ADDRESS, args)};
-    case 98: return (GuestSyscallResult){.value = operate(task, host, GUEST_FUTEX, args)};
-    case 99: return (GuestSyscallResult){.value = operate(task, host, GUEST_SET_ROBUST_LIST, args)};
-    case 100: return (GuestSyscallResult){.value = operate(task, host, GUEST_GET_ROBUST_LIST, args)};
+    case 98: return (GuestSyscallResult){.value = futex_guest(task, host, args)};
+    case 99: return (GuestSyscallResult){.value = robust_list(task, host, GUEST_SET_ROBUST_LIST, args)};
+    case 100: return (GuestSyscallResult){.value = robust_list(task, host, GUEST_GET_ROBUST_LIST, args)};
     case 101: return (GuestSyscallResult){.value = operate(task, host, GUEST_NANOSLEEP, args)};
     case 102: return (GuestSyscallResult){.value = operate(task, host, GUEST_ITIMER,
         (const uint64_t[6]){0, args[0], args[1], 0})}; // getitimer
@@ -1508,7 +1526,7 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task, const GuestHost *hos
     case 186: return (GuestSyscallResult){.value = identity(task, host, GUEST_GETTID, args)};
     case 200: return (GuestSyscallResult){.value = kernel_tkill(task, args[0], args[1])};
     case 201: return (GuestSyscallResult){.value = operate(task, host, GUEST_TIME, args)};
-    case 202: return (GuestSyscallResult){.value = operate(task, host, GUEST_FUTEX, args)};
+    case 202: return (GuestSyscallResult){.value = futex_guest(task, host, args)};
     case 213:
         if (!host->events || !host->events->create) return (GuestSyscallResult){.value = -LINUX_ENOSYS};
         if ((int)(uint32_t)args[0] <= 0) return (GuestSyscallResult){.value = -LINUX_EINVAL};
@@ -1543,6 +1561,8 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task, const GuestHost *hos
         (const uint64_t[6]){args[0], args[1], args[2]})};
     case 270: return (GuestSyscallResult){.value = pselect_guest(task, host, args)};
     case 271: return (GuestSyscallResult){.value = poll_guest(task, host, args, 1)};
+    case 273: return (GuestSyscallResult){.value = robust_list(task, host, GUEST_SET_ROBUST_LIST, args)};
+    case 274: return (GuestSyscallResult){.value = robust_list(task, host, GUEST_GET_ROBUST_LIST, args)};
     case 280: return (GuestSyscallResult){.value = operate(task, host, GUEST_UTIMENSAT, args)};
     case 281: return (GuestSyscallResult){.value = epoll_wait_guest(task, host, args, 4, 1)};
     case 282: return (GuestSyscallResult){.value = signalfd_guest(task, host, args, 0)};
@@ -1599,6 +1619,8 @@ static GuestSyscallResult run_syscall(KernelTask *task, const GuestHost *host, c
     GuestSyscallResult result = task->exiting ? (GuestSyscallResult){0} : dispatch(task, host, call);
     if (task->exiting && result.exited != GUEST_EXIT_PROCESS)
         result = (GuestSyscallResult){.value = 0, .exited = GUEST_EXIT_THREAD};
+    // exit_group: the robust futexes of all its threads go before the host ends them together.
+    if (result.exited == GUEST_EXIT_PROCESS) kernel_process_robust_exit(process);
     return result;
 }
 

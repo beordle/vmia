@@ -40,7 +40,7 @@ enum {
     KERNEL_PID_TERMINALS = 64,    // terminals bound to sessions
     KERNEL_PID_COMM = 16,         // TASK_COMM_LEN
     KERNEL_PID_TABLE_MAGIC = 0x50544b45, // "EKTP"
-    KERNEL_PID_TABLE_VERSION = 1,
+    KERNEL_PID_TABLE_VERSION = 2,
 };
 
 typedef enum {
@@ -85,6 +85,10 @@ typedef struct {
     uint64_t user_ns, system_ns; // process: its CPU time, once ended, as the host reported it
     uint64_t start_ns;  // when it was created, on the monotonic clock
     char comm[KERNEL_PID_COMM]; // process: the program's name (/proc/PID/comm)
+    // The thread's robust futex list (set_robust_list): the guest address of its head, 0 for none.
+    // Its process walks it when the thread ends (core/sys_process.h, kernel_task_exit), and
+    // get_robust_list reads it for any thread of the instance.
+    uint64_t robust_list;
 } KernelPidRecord;
 
 // A terminal that is some session's controlling terminal, with that session's foreground group.
@@ -206,6 +210,16 @@ int kernel_ptable_list(KernelProcessTable *table, int32_t after, int threads, in
 // The guest pid of host process `host`, or 0 when it is not one of the instance's. Takes no lock:
 // callable from a signal handler.
 int32_t kernel_ptable_pid_of_host(const KernelProcessTable *table, int64_t host);
+
+// ---- Robust futex lists -------------------------------------------------------------------------
+
+// Sets the robust list head of thread `tid` (set_robust_list). 0, or -ESRCH.
+int kernel_ptable_set_robust_list(KernelProcessTable *table, int32_t tid, uint64_t head);
+
+// Calls `each` with the tid and the robust list head of every thread of process `pid` that has
+// one. Takes no lock: callable from a signal handler, when a fatal signal ends the process.
+void kernel_ptable_each_robust_list(const KernelProcessTable *table, int32_t pid,
+                                    void (*each)(void *context, int32_t tid, uint64_t head), void *context);
 
 // ---- Signals ------------------------------------------------------------------------------------
 
