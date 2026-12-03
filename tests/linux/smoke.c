@@ -285,6 +285,62 @@ static int make_overlay_lower(const char *top) {
     return 0;
 }
 
+// Path resolution through the directory entry cache (runtime/refactor/17-path-resolution.md): what
+// this process and its children change is seen at once, by both, whatever was resolved before.
+static int exists(const char *path) {
+    struct stat status;
+    return stat(path, &status) == 0;
+}
+
+static int in_child_does(int (*change)(void)) {
+    pid_t child = fork();
+    if (child == 0) _exit(change());
+    int status = 0;
+    return child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+static int child_renames(void) { return rename("/p/a", "/p/b"); }
+static int child_removes(void) { return unlink("/p/b/sub/f") || rmdir("/p/b/sub") || rmdir("/p/b"); }
+static int child_creates(void) { return mkdir("/p/later", 0755) || !write_file("/p/later/f", O_CREAT, "f"); }
+
+static void check_paths(void) {
+    mkdir("/p", 0755);
+    int made = !mkdir("/p/a", 0755) && !mkdir("/p/a/sub", 0755) && write_file("/p/a/sub/f", O_CREAT, "f");
+    report("paths-make", made, "mkdir -p /p/a/sub");
+    for (int i = 0; i < 3; ++i) exists("/p/a/sub/f"); // every directory on the way is cached now
+    report("paths-negative", !exists("/p/later/f") && errno == ENOENT, "stat of a missing directory");
+    report("paths-rename-child", in_child_does(child_renames) && !exists("/p/a/sub/f") && exists("/p/b/sub/f"),
+           "a child renames a directory the parent resolved");
+    int dir = open("/p/b/sub", O_RDONLY | O_DIRECTORY);
+    report("paths-remove-child", in_child_does(child_removes) && !exists("/p/b/sub/f") && !exists("/p/b"),
+           "a child removes what the parent resolved");
+    report("paths-removed-cwd", dir >= 0 && faccessat(dir, "f", F_OK, 0) && errno == ENOENT, "the removed directory");
+    if (dir >= 0) close(dir);
+    report("paths-create-child", in_child_does(child_creates) && !strcmp(contents("/p/later/f"), "f"),
+           "a child creates what the parent found missing");
+    report("paths-dotdot", chdir("/p/later") == 0 && exists("../../../../p/later/f") && chdir("/") == 0,
+           ".. above the root stays at the root");
+    report("paths-loop", !symlink("loop2", "/p/loop1") && !symlink("loop1", "/p/loop2") && !exists("/p/loop1/x") &&
+                             errno == ELOOP,
+           "a symbolic link loop");
+    report("paths-link-retarget",
+           !symlink("later", "/p/to") && exists("/p/to/f") && !unlink("/p/to") && !mkdir("/p/other", 0755) &&
+               !symlink("other", "/p/to") && !exists("/p/to/f") && errno == ENOENT,
+           "a symbolic link replaced by another");
+    report("paths-mount-crossing", exists("/dev/null") && exists("/dev/../p/later/f"), "into /dev and out");
+}
+
+// Changes made outside the instance, under ELFRUN_ROOT_CACHE=revalidate: the host renames /ext/a to
+// /ext/b once /ext/ready exists. The renamed directory is seen gone, and its new name appears.
+static void check_external(void) {
+    report("external-before", exists("/ext/a/f") && exists("/ext/a/f"), "stat /ext/a/f");
+    report("external-ready", write_file("/ext/ready", O_CREAT, "1"), "echo 1 > /ext/ready");
+    int seen = 0;
+    for (int i = 0; i < 2000 && !(seen = exists("/ext/b/f")); ++i) usleep(5000);
+    report("external-appears", seen, "/ext/b/f after the host renamed /ext/a");
+    report("external-gone", !exists("/ext/a/f") && errno == ENOENT, "/ext/a/f after the host renamed it");
+}
+
 // A root that is an overlay: writes copy files of the lower layer up, removals leave whiteouts.
 static void check_overlay(void) {
     struct statfs root;
@@ -2554,6 +2610,16 @@ int main(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[1], "overlay-lower")) return make_overlay_lower(argv[2]);
     if (argc == 2 && !strcmp(argv[1], "overlay")) {
         check_overlay();
+        return failures != 0;
+    }
+    if (argc == 2 && !strcmp(argv[1], "paths")) {
+        check_paths();
+        printf("%s\n", failures ? "FAILED" : "PASSED");
+        return failures != 0;
+    }
+    if (argc == 2 && !strcmp(argv[1], "external")) {
+        check_external();
+        printf("%s\n", failures ? "FAILED" : "PASSED");
         return failures != 0;
     }
     if (argc == 2 && !strcmp(argv[1], "fault")) {

@@ -268,6 +268,32 @@ for engine in shadow aot; do
 done
 expect confined-root-missing 125 env ELFRUN_ROOT=$root "$worker" "$out/smoke"
 
+# Path resolution and its cache (runtime/refactor/17-path-resolution.md) under each policy of a
+# confined root: what the guest changes is seen at once, by its other processes too. With
+# revalidate, a change made outside the instance is seen too.
+for engine in shadow aot; do
+    for cache in trust revalidate none; do
+        rm -rf "$root/p"
+        expect "$engine-paths-$cache" 0 env ELFRUN_ENGINE=$engine ELFRUN_ROOT=$root ELFRUN_ROOT_CACHE=$cache \
+            "$worker" /bin/smoke paths
+        expect_line "$engine-paths-$cache" stdout PASSED
+    done
+    if selected "$engine-paths-external"; then
+        rm -rf "$root/ext"
+        mkdir -p "$root/ext/a"
+        : >"$root/ext/a/f"
+        (for _ in $(seq 1000); do
+            if [ -e "$root/ext/ready" ]; then mv "$root/ext/a" "$root/ext/b"; break; fi
+            sleep 0.01
+        done) &
+        renamer=$!
+        expect "$engine-paths-external" 0 env ELFRUN_ENGINE=$engine ELFRUN_ROOT=$root ELFRUN_ROOT_CACHE=revalidate \
+            "$worker" /bin/smoke external
+        expect_line "$engine-paths-external" stdout PASSED
+        wait "$renamer" || true
+    fi
+done
+
 # The root as an overlay (core/fs/overlayfs.h): ELFRUN_ROOT is only read, the changes go to
 # ELFRUN_ROOT_UPPER, with whiteouts for what the guest removed.
 for engine in shadow aot; do
