@@ -61,6 +61,9 @@ core/sys_mount.c
 core/sys_process.c
 core/net/egress.c
 core/net/socks5.c
+core/net/dns_wire.c
+core/net/dns_map.c
+core/net/dns.c
 core/instance_local.c
 core/broker.c
 
