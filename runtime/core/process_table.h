@@ -74,7 +74,7 @@ enum {
     // wait sees the zombie.
     KERNEL_PID_NOTICE_PENDING = 64,
     // A vfork child that runs on host thread `host_thread` of its parent's host process
-    // (core/vfork.h, kernel_vfork_split): a signal for the process goes to that thread. Cleared
+    // (core/vfork.h, kernel_vfork_start): a signal for the process goes to that thread. Cleared
     // when it gets a host process of its own (kernel_ptable_set_host).
     KERNEL_PID_VFORK = 128,
 };
@@ -183,8 +183,10 @@ typedef struct KernelProcessTableHost {
     void (*receive)(void *context);
     // Sends `signal` from the kernel (si_code SI_KERNEL, no sender) to host process `host`: what a
     // terminal sends a group (a typed ^C, ^\ or ^Z; a hangup's SIGHUP and SIGCONT) and what an
-    // orphaned group with stopped members gets. Called with the lock released.
-    void (*signal)(void *context, int64_t host, int signal);
+    // orphaned group with stopped members gets. For a vfork child that runs on a thread of its
+    // parent's host process (KERNEL_PID_VFORK), `vfork_thread` is that host thread, which takes
+    // the signal for the child (HOST_SIGNAL_VFORK); 0 otherwise. Called with the lock released.
+    void (*signal)(void *context, int64_t host, int64_t vfork_thread, int signal);
 } KernelProcessTableHost;
 
 // A process's view of the table: the shared records, and this host's part.
@@ -405,5 +407,10 @@ int kernel_ptable_terminal_background(KernelProcessTable *table, int32_t pid, ui
 // Whether process `pid` is in the foreground group of terminal `terminal`, which its session
 // controls. Takes no lock: callable from a signal handler.
 int kernel_ptable_in_foreground(const KernelProcessTable *table, int32_t pid, uint32_t terminal);
+// The vfork children that run on threads of host process `host` (KERNEL_PID_VFORK) and are in the
+// foreground group of terminal `terminal`: the host thread of each, at most `max` of them in
+// `threads`. Returns how many. Takes no lock: callable from a signal handler.
+int kernel_ptable_foreground_vfork(const KernelProcessTable *table, int64_t host, uint32_t terminal, int64_t *threads,
+                                   int max);
 
 #endif

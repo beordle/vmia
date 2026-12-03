@@ -79,6 +79,9 @@ void windows_threads_for_each(void (*visit)(KernelTask *task, void *context), vo
     ReleaseSRWLockShared(&registry.lock);
 }
 
+void windows_threads_lock(void) { AcquireSRWLockExclusive(&registry.lock); }
+void windows_threads_unlock(void) { ReleaseSRWLockExclusive(&registry.lock); }
+
 void windows_thread_clear_tid(WindowsGuestThread *thread, KernelFutexTable *futex) {
     const GuestMemory *memory = thread->task.process->memory;
     uint64_t address = thread->clear_tid;

@@ -3,7 +3,8 @@
 // mapped the shared memory only after its execve, is killed (the mutex reads EOWNERDEAD as soon as
 // the parent's wait returns). A vfork child is a process of its own while it runs on its parent's
 // thread: the parent's other threads keep the parent's pid, children, descriptors and
-// dispositions meanwhile (vfork-sibling). Prints PASSED, or each check that failed.
+// dispositions meanwhile (vfork-sibling); a signal that kills it kills it alone (vfork-killed); and
+// it starts with nothing pending (vfork-pending). Prints PASSED, or each check that failed.
 //
 //   spawn [ROUNDS]           the checks, ROUNDS rounds of each kind (default 200)
 //   spawn child CODE         exits with CODE
@@ -22,6 +23,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -242,6 +245,151 @@ static const char *vfork_beside_sibling(int rounds) {
     return failed;
 }
 
+// ---- Signals and a vfork child ------------------------------------------------------------------
+//
+// A signal whose default action ends a vfork child before its execve ends the child alone: the
+// parent's vfork returns the child's pid, and its wait finds the child killed by the signal. The
+// child raises one, takes a fault, or is sent one while it waits, by the parent's other thread or
+// by another process.
+// The signals pending for the vforking thread are its own, not the child's, and so are those sent
+// to that thread while the child runs: the child starts with nothing pending (vfork-pending).
+
+static atomic_int child_waiting, helper_done;
+static pid_t helper_target;
+static int helper_signal;
+
+// The parent's other thread: once the vfork child waits, sends `helper_signal` to process
+// `helper_target` (0: the child) or, with a negative target, to thread -target of this process.
+static void *signal_helper(void *unused) {
+    (void)unused;
+    int64_t start = now_ns();
+    while (!atomic_load(&child_waiting) && now_ns() - start < SIBLING_PATIENCE_NS) sched_yield();
+    pid_t child = atomic_load(&child_waiting);
+    if (helper_target < 0) syscall(SYS_tgkill, getpid(), -helper_target, helper_signal);
+    else kill(helper_target ? helper_target : child, helper_signal);
+    atomic_store(&helper_done, 1);
+    return NULL;
+}
+
+// Waits, as a vfork child, until the helper has sent its signal; 121 when it never does.
+static void child_waits_for_helper(void) {
+    atomic_store(&child_waiting, getpid());
+    int64_t start = now_ns();
+    while (!atomic_load(&helper_done)) {
+        if (now_ns() - start > SIBLING_PATIENCE_NS) _exit(121);
+        sched_yield();
+    }
+}
+
+static int start_helper(pthread_t *thread, pid_t target, int signal) {
+    atomic_store(&child_waiting, 0);
+    atomic_store(&helper_done, 0);
+    helper_target = target;
+    helper_signal = signal;
+    return !pthread_create(thread, NULL, signal_helper, NULL);
+}
+
+// The calling thread's own signal, by its tid: musl's raise names the thread by the tid it keeps,
+// which in a vfork child is its parent's.
+static void raise_here(int signal) { syscall(SYS_tgkill, getpid(), syscall(SYS_gettid), signal); }
+
+static const char *vfork_child_killed(void) {
+    struct rlimit no_core = {0, 0};
+    setrlimit(RLIMIT_CORE, &no_core);
+    // It raises SIGTERM.
+    pid_t pid = vfork();
+    if (pid == 0) {
+        raise_here(SIGTERM);
+        _exit(1);
+    }
+    if (pid < 0 || exit_status(pid) != 128 + SIGTERM) return "a vfork child that raised SIGTERM did not die of it";
+    // It takes a fault.
+    pid = vfork();
+    if (pid == 0) {
+        *(volatile int *)8 = 1;
+        _exit(1);
+    }
+    if (pid < 0 || exit_status(pid) != 128 + SIGSEGV) return "a vfork child that took a fault did not die of SIGSEGV";
+    // The parent's other thread sends it SIGUSR1 while it waits.
+    pthread_t helper;
+    if (!start_helper(&helper, 0, SIGUSR1)) return "no thread";
+    pid = vfork();
+    if (pid == 0) {
+        child_waits_for_helper();
+        for (int64_t start = now_ns(); now_ns() - start < SIBLING_PATIENCE_NS;) sched_yield();
+        _exit(122);
+    }
+    pthread_join(helper, NULL);
+    int status = pid < 0 ? -1 : exit_status(pid);
+    if (status == 121) return "the other thread never saw the vfork child wait";
+    if (status != 128 + SIGUSR1) return "a vfork child sent SIGUSR1 did not die of it";
+    // Another process sends it SIGUSR2 once it has the child's pid from a pipe.
+    int ask[2];
+    if (pipe(ask)) return "no pipe";
+    pid_t sender = fork();
+    if (sender == 0) {
+        close(ask[1]);
+        pid_t target = 0;
+        _exit(read(ask[0], &target, sizeof(target)) == sizeof(target) && !kill(target, SIGUSR2) ? 0 : 1);
+    }
+    close(ask[0]);
+    pid = sender < 0 ? -1 : vfork();
+    if (pid == 0) {
+        pid_t self = getpid();
+        if (write(ask[1], &self, sizeof(self)) != sizeof(self)) _exit(124);
+        for (int64_t start = now_ns(); now_ns() - start < SIBLING_PATIENCE_NS;) sched_yield();
+        _exit(122);
+    }
+    close(ask[1]); // a sender still waiting reads the end
+    status = pid < 0 ? -1 : exit_status(pid);
+    int sent = sender < 0 ? -1 : exit_status(sender);
+    if (status != 128 + SIGUSR2 || sent != 0) return "a vfork child that another process sent SIGUSR2 did not die of it";
+    return NULL;
+}
+
+static uint64_t pending_set(void) {
+    sigset_t set;
+    sigemptyset(&set);
+    sigpending(&set);
+    uint64_t bits = 0;
+    for (int signal = 1; signal < 64; ++signal)
+        if (sigismember(&set, signal)) bits |= UINT64_C(1) << signal;
+    return bits;
+}
+
+static const char *vfork_pending(void) {
+    const int own = SIGUSR1, process = SIGUSR2, later = SIGRTMIN + 2;
+    const uint64_t all = UINT64_C(1) << own | UINT64_C(1) << process | UINT64_C(1) << later;
+    sigset_t blocked, previous;
+    sigemptyset(&blocked);
+    sigaddset(&blocked, own), sigaddset(&blocked, process), sigaddset(&blocked, later);
+    pthread_sigmask(SIG_BLOCK, &blocked, &previous);
+    // One for this thread and one for the process, pending as it vforks; and one the other thread
+    // sends this thread while the child runs.
+    raise_here(own);
+    kill(getpid(), process);
+    pthread_t helper;
+    if (!start_helper(&helper, -(pid_t)syscall(SYS_gettid), later)) return "no thread";
+    pid_t pid = vfork();
+    if (pid == 0) {
+        child_waits_for_helper();
+        _exit(pending_set() & all ? 123 : 0);
+    }
+    pthread_join(helper, NULL);
+    int status = pid < 0 ? -1 : exit_status(pid);
+    uint64_t pending = pending_set();
+    const char *failed = status == 121   ? "the other thread never saw the vfork child wait"
+                         : status == 123 ? "the vfork child has its parent's pending signals"
+                         : status != 0   ? "the vfork child's status was lost"
+                         : (pending & all) != all ? "the parent's thread lost its pending signals to the vfork child"
+                                                  : NULL;
+    // Taken, so that nothing is left pending.
+    struct timespec now = {0, 0};
+    for (int signal; (signal = sigtimedwait(&blocked, NULL, &now)) > 0;) {}
+    pthread_sigmask(SIG_SETMASK, &previous, NULL);
+    return failed;
+}
+
 static const char *owner_killed_after_exec(void) {
     char path[] = "/tmp/spawn-robust.XXXXXX";
     int fd = mkstemp(path);
@@ -343,6 +491,11 @@ int main(int argc, char **argv) {
 
     const char *beside = vfork_beside_sibling(rounds / 4 < 20 ? 20 : rounds / 4);
     report("vfork-sibling", !beside, beside ? beside : "");
+
+    const char *killed = vfork_child_killed();
+    report("vfork-killed", !killed, killed ? killed : "");
+    const char *pending = vfork_pending();
+    report("vfork-pending", !pending, pending ? pending : "");
 
     const char *failed = owner_killed_after_exec();
     report("robust-mutex-after-exec", !failed, failed ? failed : "");

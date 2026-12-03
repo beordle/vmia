@@ -227,7 +227,7 @@ descriptor table, the dispositions, the working directory and the umask. A sibli
 `waitpid` for its own child then fails with `ECHILD`. tests/linux/spawn.c saw this about one run
 in ten when one thread forked while another called `posix_spawn`, with the base tree as well. It
 was recorded in 90-known-defects.md and is fixed now: the vfork child is a process of its own
-(core/vfork.c, `kernel_vfork_split`), and spawn.c's `threads` check runs vfork and posix_spawn
+(core/vfork.c, `kernel_vfork_start`), and spawn.c's `threads` check runs vfork and posix_spawn
 too.
 
 ## Windows

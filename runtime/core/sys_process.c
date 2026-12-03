@@ -79,12 +79,11 @@ int64_t kernel_clone_task(KernelTask *task, const KernelCloneArgs *request, int 
         kernel_ptable_set_host(table, id, 0, made);
     } else if (flags & KERNEL_CLONE_VM) {
         // A vfork child, which runs on this thread in this host process until it calls execve or
-        // exits (core/vfork.h): signals for it reach this thread meanwhile. Unless it took over
-        // its parent's process (the older form), it has a process of its own, which the task
-        // moved to: a signal for it goes to this thread as its process's (KERNEL_PID_VFORK).
+        // exits (core/vfork.h), as a process of its own, which the task moved to: a signal for it
+        // goes to this thread as its process's (KERNEL_PID_VFORK).
         KernelPidRecord self;
         if (!kernel_ptable_get(table, task->tid, &self)) kernel_ptable_set_host(table, id, self.host, self.host_thread);
-        if (task->process != process) kernel_ptable_flag(table, id, KERNEL_PID_VFORK, 1);
+        kernel_ptable_flag(table, id, KERNEL_PID_VFORK, 1);
         task->process->pid = task->tid = id;
     } else {
         kernel_ptable_set_host(table, id, made, 0); // its first thread tells its own (kernel_process_forked)
@@ -265,7 +264,9 @@ int64_t kernel_process_signal(KernelTask *sender, HostSignalTarget kind, int32_t
         if (error) return error;
         // Nothing left to signal, or not started yet: as if it had arrived and been dropped.
         if (thread.zombie || !thread.host || !thread.host_thread) return 0;
-        return proc->send_signal(sender, kind, (int32_t)thread.host_thread, (int32_t)thread.host, info);
+        // A vfork child's one thread, on a thread of its parent's host process.
+        return proc->send_signal(sender, thread.vfork ? HOST_SIGNAL_VFORK_THREAD : kind, (int32_t)thread.host_thread,
+                                 (int32_t)thread.host, info);
     }
     // One process, or a group or everyone (a table's worth).
     KernelSignalTarget one, *targets = &one;

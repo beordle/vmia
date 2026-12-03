@@ -183,11 +183,14 @@ static int stops_by_default(int signal) {
 
 // The host carries out the default action of `signal`, which ends the process unless it stops it.
 // One that ends it releases the robust futexes of all its threads first, which only this process
-// can read (kernel_process_robust_exit): this may run in the host's signal handler.
+// can read (kernel_process_robust_exit): this may run in the host's signal handler. A vfork child
+// that it ends ends alone, as its thread delivers the signal (arrives leaves it pending there): the
+// host ends it as it would an exit, and the thread goes on as the parent (core/vfork.h).
 static void default_action(KernelProcess *process, int signal) {
     if (ignored_by_default(signal)) return;
     if (!stops_by_default(signal)) kernel_process_robust_exit(process);
-    process->host->proc->default_action(signal);
+    if (!stops_by_default(signal) && kernel_vfork_active(process)) kernel_vfork_kill(process, signal);
+    else process->host->proc->default_action(signal);
 }
 
 static void interrupt(KernelProcess *process, KernelTask *task) {
@@ -302,8 +305,9 @@ static int arrives(KernelProcess *process, const KernelTask *receiver, int signa
     uint64_t handler = kernel_signal_action(process, signal)->handler;
     if (handler == KERNEL_SIG_IGN) return 0;
     if (handler != KERNEL_SIG_DFL) return 1;
-    // A stop waits for a safe point ("Stops").
-    if (stops_by_default(signal) && parks_stops(process)) return 1;
+    // A stop waits for a safe point ("Stops"), and so does the end of a vfork child, which only
+    // its thread carries out (default_action).
+    if (stops_by_default(signal) ? parks_stops(process) : kernel_vfork_active(process)) return 1;
     default_action(process, signal);
     return 0;
 }
@@ -311,6 +315,14 @@ static int arrives(KernelProcess *process, const KernelTask *receiver, int signa
 int kernel_signal_post(KernelProcess *process, KernelTask *task, HostSignalTarget to, const LinuxSignalfdSiginfo *info) {
     int signal = (int)info->ssi_signo;
     if (signal < 1 || signal > 64) return 0;
+    if (task && to == HOST_SIGNAL_THREAD && task->process != process) {
+        // For the thread as `process`'s while it runs a vfork child of it: the signal waits until
+        // the thread is back (core/vfork.h), whatever its disposition, as Linux's parent thread
+        // waits in vfork.
+        KernelSignalQueue *queue = kernel_vfork_thread_pending(task, process);
+        int posted = queue ? kernel_signal_queue_post(queue, info) : 0;
+        return posted < 0 && info->ssi_code != LINUX_SI_USER ? -LINUX_EAGAIN : 0;
+    }
     if (parks_stops(process)) {
         if (signal == SIGCONT_) {
             continue_process(process);
@@ -445,7 +457,7 @@ static void deliver(KernelTask *task, GuestContext *regs, uint64_t number, int i
     const GuestAbi *abi = process->abi;
     LinuxSignalfdSiginfo info;
     int signal;
-    if (task->exiting) return;
+    if (task->exiting || kernel_vfork_killed(process)) return;
     while ((signal = take_signal(task, ~task->signal_mask, &info))) {
         const LinuxSigAction *action = kernel_signal_action(process, signal);
         int stop = stops_by_default(signal) && parks_stops(process);
@@ -454,6 +466,7 @@ static void deliver(KernelTask *task, GuestContext *regs, uint64_t number, int i
         if (action->handler == KERNEL_SIG_DFL) {
             if (stop) stop_process(task, signal); // it parks after delivery (kernel_signal_park)
             else default_action(process, signal);
+            if (kernel_vfork_killed(process)) return; // a vfork child: the host ends it
             continue;
         }
         if (interrupted) {
@@ -467,6 +480,7 @@ static void deliver(KernelTask *task, GuestContext *regs, uint64_t number, int i
             // Linux's force_sigsegv: a thread that cannot take a signal ends with SIGSEGV.
             *kernel_signal_action(process, SIGSEGV_) = (LinuxSigAction){0};
             default_action(process, SIGSEGV_);
+            if (kernel_vfork_killed(process)) return;
         }
     }
     // No handler ran: the interrupted call starts again, as if nothing had happened.
