@@ -56,6 +56,10 @@ sh "$runtime/linux/build.sh" "$out"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/cred.c" -o "$out/cred"
 # Process creation under load: fork, exec, vfork and posix_spawn, many times over.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/spawn.c" -o "$out/spawn"
+# A jobserver loop as GNU make's: waits with pselect6's, ppoll's and epoll_pwait's mask.
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/jobserver.c" -o "$out/jobserver"
+# The vDSO's clocks against the system calls (core/vdso.h).
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/vdso_clock.c" -o "$out/vdso_clock"
 # A program that loads a library with dlopen, and two builds of the library that differ in a value.
 "${CC:-cc}" -O1 "$here/dlopen.c" -o "$out/dlopen" -ldl
 for value in 1 2; do
@@ -354,6 +358,28 @@ for engine in shadow aot; do
     expect "$engine-host-sh" 0 env ELFRUN_ENGINE=$engine "$worker" /bin/sh -c "ls '$here' | grep -c 'smoke\\.c' && echo done"
     expect_line "$engine-host-sh" stdout 1
     expect_line "$engine-host-sh" stdout done
+done
+
+# The signal a wait's temporary mask lets in is delivered with that mask still in force (make -j's
+# jobserver loop spun when it was not: tests/linux/jobserver.c).
+for engine in shadow aot; do
+    expect "$engine-jobserver" 0 env ELFRUN_ENGINE=$engine "$worker" "$out/jobserver"
+    expect_line "$engine-jobserver" stdout PASSED
+done
+
+# The vDSO's clocks read the time data page the worker keeps (core/vdso.h): they agree with the
+# system calls and never step back, under every RDTSC policy. Where the host keeps its own time
+# on the TSC the page reads it directly, and a call must cost well under a system call.
+fast=
+[ "$(cat /sys/devices/system/clocksource/clocksource0/current_clocksource 2>/dev/null)" = tsc ] && fast=fast
+for engine in shadow aot; do
+    expect "$engine-vdso-clock" 0 env ELFRUN_ENGINE=$engine "$worker" "$out/vdso_clock" $fast
+    expect_line "$engine-vdso-clock" stdout PASSED
+    for policy in emulate forbid; do
+        expect "$engine-vdso-clock-$policy" 0 env ELFRUN_ENGINE=$engine ELFRUN_INSN_POLICY=rdtsc=$policy \
+            "$worker" "$out/vdso_clock"
+        expect_line "$engine-vdso-clock-$policy" stdout PASSED
+    done
 done
 
 # Terminal job control (core/sys_process.h, "Terminals"): on pseudo-terminals the guest makes

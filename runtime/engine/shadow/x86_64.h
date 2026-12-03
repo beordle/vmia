@@ -38,6 +38,7 @@
 #include "../../arch/x86_64/insn_policy.h"
 #include "../../arch/x86_64/shadow_emit.h"
 #include "../../abi/x86_64/context.h"
+#include "../../core/clock.h"
 #include "../../core/content_cache.h"
 #include "../../core/guest.h"
 
@@ -193,6 +194,15 @@ typedef struct {
 // Fails when the host lacks what the instruction policy needs, or XSAVE (the guest's vector
 // state is kept with it).
 int x86_shadow_init(const X86ShadowHost *host);
+// What the guest's RDTSC reads in translated code under `policy`, as the counter of the vDSO's
+// fast clocks (core/vdso.h), which read it with RDTSC: the host's TSC (`lfence; rdtsc`, its rate
+// measured) when RDTSC runs as the host does it, the CPU's TSC is invariant and the host keeps its
+// own clock on it (`host_tsc_trusted`: the host found it synchronized between CPUs); the
+// emulation's counter when emulated (`read_tsc`, the X86ShadowHost's, measured; or, when NULL, the
+// engine's default, the guest's monotonic nanoseconds at exactly 1 GHz); none when forbidden or
+// untrusted, and the page stays off.
+GuestVdsoCounter x86_shadow_vdso_counter(const X86InsnPolicy *policy, uint64_t (*read_tsc)(void),
+                                         int host_tsc_trusted);
 // What a worker's settings choose for the engine, from their text forms, each NULL or "" for its
 // default: `engine` "aot" (the default), "aot-wait" or "shadow" (*mode); `insn_policy` in
 // x86_insn_policy_parse's syntax (default: every instruction runs); and `cpu`, the CPU baseline

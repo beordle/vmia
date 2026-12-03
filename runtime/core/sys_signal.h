@@ -38,6 +38,15 @@ int64_t kernel_sigprocmask(KernelTask *task, uint64_t how, uint64_t set, uint64_
 
 // Sets the thread's mask, leaving out what cannot be blocked; returns the one it replaces.
 uint64_t kernel_signal_swap_mask(KernelTask *task, uint64_t mask);
+// The temporary mask of a wait that takes one (ppoll, pselect6, epoll_pwait), as Linux's
+// set_user_sigmask: in force from kernel_signal_wait_mask_begin to the end of the call. With
+// kernel_signal_wait_mask_end the thread's own comes back at once unless the call failed with
+// EINTR; then it stays in force until the signals it let in are delivered (kernel_syscall_exit),
+// whose handlers' frames hold the thread's own (restore_saved_sigmask_unless). Given back at once,
+// a signal the wait let in would stay pending and blocked, and the next wait would end at once
+// for it again: GNU make's jobserver loop (pselect6 with SIGCHLD let in) spun so.
+void kernel_signal_wait_mask_begin(KernelTask *task, uint64_t mask);
+void kernel_signal_wait_mask_end(KernelTask *task, int64_t result);
 
 // The disposition of `signal` (1..64).
 static inline LinuxSigAction *kernel_signal_action(KernelProcess *process, int signal) {
