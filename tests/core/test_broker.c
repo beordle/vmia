@@ -9,7 +9,7 @@
 #include <string.h>
 
 typedef struct {
-    int imports, adopts;
+    int imports;
     int64_t requester, source, handle;
 } Calls;
 
@@ -28,15 +28,7 @@ static int import(void *context, int64_t requester, int64_t source, int64_t hand
     return 0;
 }
 
-static int adopt(void *context, int64_t requester, int64_t process) {
-    Calls *calls = context;
-    ++calls->adopts;
-    calls->requester = requester, calls->source = process;
-    return 0;
-}
-
-static const KernelBrokerHost host = {.member = member, .import = import, .adopt = adopt};
-static const KernelBrokerHost host_without_adopt = {.member = member, .import = import};
+static const KernelBrokerHost host = {.member = member, .import = import};
 
 static int32_t serve(const KernelBrokerHost *with, Calls *calls, int64_t requester, const void *message, size_t size,
                      KernelBrokerReply *reply, int64_t *handle) {
@@ -64,9 +56,7 @@ static void check_form(void) {
     CHECK_EQ(serve(&host, &calls, 100, &bad, sizeof(bad), &reply, &handle), -LINUX_EINVAL);
     bad = request, bad.operation = 77;
     CHECK_EQ(serve(&host, &calls, 100, &bad, sizeof(bad), &reply, &handle), -LINUX_ENOSYS);
-    bad = kernel_broker_request(KERNEL_BROKER_ADOPT, 101, 0);
-    CHECK_EQ(serve(&host_without_adopt, &calls, 100, &bad, sizeof(bad), &reply, &handle), -LINUX_ENOSYS);
-    CHECK_EQ(calls.imports + calls.adopts, 0);
+    CHECK_EQ(calls.imports, 0);
 }
 
 // Membership: a sender outside the instance is refused whatever it names; a process outside it is
@@ -83,11 +73,9 @@ static void check_membership(void) {
     CHECK_EQ(serve(&host, &calls, 100, &request, sizeof(request), &reply, &handle), -LINUX_ESRCH);
     request.process = 250;
     CHECK_EQ(serve(&host, &calls, 100, &request, sizeof(request), &reply, &handle), -LINUX_ESRCH);
-    request = kernel_broker_request(KERNEL_BROKER_ADOPT, 250, 0);
-    CHECK_EQ(serve(&host, &calls, 100, &request, sizeof(request), &reply, &handle), -LINUX_ESRCH);
     request = kernel_broker_request(KERNEL_BROKER_IMPORT, 101, -1);
     CHECK_EQ(serve(&host, &calls, 100, &request, sizeof(request), &reply, &handle), -LINUX_EBADF);
-    CHECK_EQ(calls.imports + calls.adopts, 0);
+    CHECK_EQ(calls.imports, 0);
 }
 
 // What passes reaches the host as sent, and the host's answer travels back.
@@ -106,11 +94,8 @@ static void check_served(void) {
     CHECK_EQ(reply.flags, KERNEL_BROKER_REOPENED);
     request.handle = 99;
     CHECK_EQ(serve(&host, &calls, 100, &request, sizeof(request), &reply, &handle), -LINUX_EBADF);
-    request = kernel_broker_request(KERNEL_BROKER_ADOPT, 150, 0);
-    CHECK_EQ(serve(&host, &calls, 100, &request, sizeof(request), &reply, &handle), 0);
-    CHECK_EQ(calls.adopts, 1);
-    CHECK_EQ(calls.source, 150);
     CHECK_EQ(handle, -1);
+    CHECK_EQ(reply.handle, -1);
 }
 
 int main(void) {

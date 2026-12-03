@@ -1,7 +1,8 @@
 # The instance broker
 
-Status: design. Phase 1 of the broker work. Nothing here is implemented yet; section 11 lists
-what the first implementation does and what it leaves for later.
+Status: implemented on Linux (`linux/broker.c`) and Windows x64 (`windows/broker.c`), with the
+wire format and its checks in `core/broker.{h,c}`; macOS has only the shared `host/posix/ipc.c`.
+Section 12 says what was built and how it is tested, section 11 what is left for later.
 
 The broker is one host process per instance that is not a guest process. It outlives every
 guest process of the instance, holds the host's proof of who belongs to the instance, and
@@ -102,13 +103,15 @@ One member of `Instance` (core/instance.h):
 // Opens in this process the host handle `handle` that process `from` of the instance holds: a
 // file descriptor on POSIX hosts, a HANDLE value on Windows. The new handle belongs to the
 // caller (close-on-exec, not inheritable) and refers to the same open file (offset and status
-// flags shared, as after dup or DuplicateHandle). `from` is a guest pid. The handle must stay
+// flags shared, as after dup or DuplicateHandle), unless *flags says KERNEL_BROKER_REOPENED (the
+// Linux fallback of section 6), which a caller that needs the same open file refuses. `from` is
+// a guest pid. The handle must stay
 // open in `from` until the call returns; a caller that registers a handle for later imports
 // (FUSE_DEV_IOC_BACKING_OPEN) keeps a duplicate of its own for that purpose.
 // 0, or -ESRCH (`from` is not a live process of the instance), -EBADF (no such handle in it),
 // -EPERM (the broker refused), -EIO (no broker reachable).
 // NULL where the host cannot do it: macOS (section 10), and hosts without a broker.
-int (*import_handle)(Instance *instance, int32_t from, int64_t handle, int64_t *out);
+int (*import_handle)(Instance *instance, int32_t from, int64_t handle, int64_t *out, uint32_t *flags);
 ```
 
 Agreement with the FUSE design (12-fuse.md, section 9): it proposed a host primitive
@@ -273,8 +276,9 @@ int32_t kernel_instance_process_gone(Instance *instance, int64_t host, int32_t s
                                      uint64_t system_ns);
 ```
 
-It replaces direct calls of `kernel_ptable_host_exited`; until the FUSE work lands, the reporters
-below call `kernel_ptable_host_exited`, and whichever change lands second switches them.
+It replaces direct calls of `kernel_ptable_host_exited`: the broker work defines it
+(core/instance.c), with the process table as its only part until the FUSE work adds what comes
+after it, and every reporter below calls it.
 
 The reporters are whoever the host kernel reports a death to, and the broker is the reporter of
 last resort:
@@ -289,16 +293,18 @@ So the cleanest ownership is: **membership and the last word on deaths belong to
 on Linux the host parent keeps the first word for its own children because that is where the
 host delivers it. Every reporter calls the same core entry, which is idempotent.
 
-One consequence on Linux: today pid 1 is the host subreaper, so a guest orphan adopted by pid 1
-sends pid 1 a host `SIGCHLD` when it dies. With the broker as host subreaper, the host parent of
-an adopted orphan is the broker, so the `SIGCHLD` to the guest parent comes from the table's
-notice instead (`KernelProcessTableHost.notify` with `notice->signal`), the remedy 90-known-defects.md
-already names for guest subreapers. The reporter sends it when it is not the guest parent's host
-process: `rt_sigqueueinfo` cannot queue a positive `si_code` to another process, so it is queued
-as `SI_QUEUE` with the guest `si_code`, pid and status packed in `si_value`, and the receiving
-worker's `catch_signal` recognizes the broker (or another member) as the sender of a `SIGCHLD`
-with `SI_QUEUE` and unpacks it into the guest's `CLD_*` siginfo. The same path fixes the
-guest-subreaper row of 90-known-defects.md.
+One consequence on Linux: before the broker, pid 1 was the host subreaper, so a guest orphan
+adopted by pid 1 sent pid 1 a host `SIGCHLD` when it died. With the broker as host subreaper, the
+host parent of an adopted orphan is the broker, so the `SIGCHLD` to the guest parent comes from
+the table's notice instead (`KernelProcessTableHost.notify` with `notice->signal`), the remedy
+90-known-defects.md named for guest subreapers. The reporter sends it when it is not the guest
+parent's host process. The transport is the host's `rt_sigqueueinfo`, which cannot queue a
+positive `si_code` to another process: the signal goes as `SI_QUEUE`, with the guest's `CLD_*`
+code in `si_errno` and the guest pid, status and times in their own fields (`notify_parent` in
+`linux/worker.c`). The receiving worker's `catch_signal` takes a `SIGCHLD` with `SI_QUEUE` and a
+`CLD_*` value in `si_errno` for such a notice and gives the guest the `CLD_*` siginfo. The same
+path serves guest subreapers. On Windows every `SIGCHLD` already goes to the parent's mailbox
+(`windows_signal_post_to`), whoever reports.
 
 ## 8. The broker's view of instance memory
 
@@ -408,3 +414,34 @@ In order of value; none of it is in this work:
   worker until the FUSE path exists; refusal across instances (a member of one instance asks for
   a process of another: -ESRCH or -EPERM, never a handle); and the broker's death ending the
   instance.
+
+### What was built
+
+- **The Windows broker learns its members from the job's completion port**, as section 6 says:
+  `JOB_OBJECT_MSG_NEW_PROCESS` makes it open and hold the process (after `IsProcessInJob`), and
+  `JOB_OBJECT_MSG_EXIT_PROCESS` or `ABNORMAL_EXIT_PROCESS` makes it report the death with the
+  exit code and times of the handle it held, then close it. A request that names a member the
+  port has not announced yet opens it the same way, so the table of held members is only a cache
+  of what the job attests. A fork child starts suspended and runs once its parent has written
+  its host process into the table, so its death always finds its guest process; a member that
+  ended, and whose last handle was closed, before the broker read the port's message of its start
+  is reported killed by `SIGKILL`.
+  Nothing tells the broker of a member: there is no request for it.
+- **The launcher passes the worker the settings core/ reads from its own environment**
+  (`ELFRUN_FAKEROOT`, `ELFRUN_TRACE`) and nothing else: the first worker is now a child process
+  in both builds, and the engine-test build used to run it in the launcher, environment included.
+- **The test-only operation** (`GUEST_TEST_HANDLE`, core/guest.h) reaches the broker from a guest
+  before a system call does: `ioctl(fd, GUEST_TEST_IOCTL_HOST_HANDLE)` answers a descriptor's host
+  handle and `ioctl(any, GUEST_TEST_IOCTL_IMPORT, &{pid, handle})` imports one as a new
+  descriptor. The Linux worker answers it with `ELFRUN_TEST_HOOKS=1`, the Windows x64 worker in
+  its engine-test build; otherwise the requests are ordinary ioctls of the file.
+- **Tests:** `tests/core/test_broker.c` (the form, the membership rules, what reaches the host);
+  `tests/linux/broker.c` with `tests/linux/run.sh` (import from a sibling, an unknown pid, a closed
+  descriptor, an ended process, a forged table entry in a second instance refused, the second
+  instance's members ending with its broker, and the members still running when pid 1 ends
+  ending with the instance); `tests/windows/test_broker.c` under wine (import within an
+  instance, the same open file; a forged table entry in a second instance refused by its broker,
+  and by the first instance's broker asked directly); the smoke test's `broker-import` (a guest process imports a
+  sibling's host handle and reads from the sibling's offset; an unknown pid is refused) and
+  `broker-orphan` (an orphan that kills itself after its host creator is gone is reported to the
+  subreaper that adopted it), on the Linux worker and under wine.

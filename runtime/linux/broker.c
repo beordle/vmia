@@ -77,12 +77,10 @@ void linux_broker_watch(void) {
 int linux_broker_import(Instance *instance, int32_t from, int64_t handle, int64_t *out, uint32_t *flags) {
     *out = -1;
     *flags = 0;
-    KernelPidRecord source;
-    if (!instance->processes || kernel_ptable_get(instance->processes, from, &source) ||
-        source.kind != KERNEL_PID_PROCESS || source.state == KERNEL_PID_ZOMBIE || !source.host ||
-        (source.flags & KERNEL_PID_HOST_GONE))
-        return -LINUX_ESRCH;
-    KernelBrokerRequest request = kernel_broker_request(KERNEL_BROKER_IMPORT, source.host, handle);
+    int64_t source;
+    int error = kernel_instance_process_host(instance, from, &source);
+    if (error) return error;
+    KernelBrokerRequest request = kernel_broker_request(KERNEL_BROKER_IMPORT, source, handle);
     KernelBrokerReply reply;
     int file;
     if (channel < 0 || ipc_call_fds(channel, &request, sizeof(request), NULL, 0, &reply, sizeof(reply), &file))

@@ -17,7 +17,8 @@
 # L  Linux x86-64 worker builds and runs guest programs with each engine (x86-64 Linux host; zig builds
 #    the guest programs). Skipped on other machines.
 # S  Windows x64 shadow worker runs the guest smoke test under wine (tools/wine_smoke.sh), with
-#    the failures tests/windows/smoke_expected_failures.txt lists. Skipped where wine is missing.
+#    the failures tests/windows/smoke_expected_failures.txt lists, and the Windows host layer
+#    tests (tests/windows) run under wine. Skipped where wine is missing.
 # N  Windows x64 shadow worker sends guest sockets through a SOCKS5 server under wine
 #    (tests/net/run.sh; L runs the same cases with the Linux worker). Skipped where wine or
 #    python3 is missing.
@@ -37,7 +38,7 @@ only=ABCDEFGHWXLSN
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --only) only=$(printf '%s' "$2" | tr -d ', '); shift 2 ;;
-        -h|--help) sed -n '2,31p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,32p' "$0"; exit 0 ;;
         -*) printf 'unknown option: %s\n' "$1" >&2; exit 2 ;;
         *) break ;;
     esac
@@ -281,7 +282,11 @@ if want S; then
     if ! command -v "${WINE:-wine}" >/dev/null 2>&1; then
         skip S "wine not found; set SINE"
     elif need_zig S; then
-        if ZIG="$zig" sh "$runtime/tools/wine_smoke.sh" "$out/S" >"$out/S.log" 2>&1; then
+        # The Windows host layer tests too (W builds them), among them the instance broker's
+        # refusal across instances (tests/windows/test_broker.c).
+        wine_command="env -i HOME=$HOME PATH=/usr/bin:/bin WINEPREFIX=${WINEPREFIX:-$out/S/wineprefix} WINEDEBUG=-all $(command -v "${WINE:-wine}")"
+        if ZIG="$zig" sh "$runtime/tools/wine_smoke.sh" "$out/S" >"$out/S.log" 2>&1 &&
+                ZIG="$zig" WINE="$wine_command" sh "$runtime/../tests/windows/run.sh" "$out/S/host" >>"$out/S.log" 2>&1; then
             # Checks that pass now although they are listed are reported, not failed.
             grep 'passes now' "$out/S.log" | sed 's/^/  /' || true
             pass S

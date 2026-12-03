@@ -8,7 +8,8 @@
 //   own table, as a hostile worker could): refused, since the first instance's process is not a
 //   descendant of the second broker.
 // - The second instance's broker dies: its members die with it.
-// - The first process ends: the instance ends, and the program exits with its status.
+// - The first process ends: the instance ends, its other members with it (run.sh checks the ones
+//   this program prints as "lingering PID"), and the program exits with its status.
 //
 // Built against core/ and the broker by tests/linux/run.sh; exit status 0 means it passed.
 
@@ -174,6 +175,28 @@ int main(void) {
     CHECK(result == -LINUX_ESRCH, "an ended process: %d", result);
 
     unlink(path);
+
+    // Two members outlive the first process: one watches the broker, as every worker does, and one
+    // is only in the table. The instance ends with its first process, and both with it; run.sh
+    // checks that they are gone once the broker has exited.
+    for (int kind = 0; kind < 2; ++kind) {
+        int joined[2];
+        if (pipe(joined)) return 2;
+        fflush(stdout);
+        pid_t member = fork();
+        if (!member) {
+            KernelLocalInstance own;
+            if (kind == 0) linux_broker_watch();
+            else join(&own, shared, first);
+            if (write(joined[1], "x", 1) != 1) _exit(3);
+            for (;;) pause();
+        }
+        char byte;
+        CHECK(read(joined[0], &byte, 1) == 1, "a lingering member did not start");
+        printf("lingering %d\n", (int)member);
+        close(joined[0]);
+        close(joined[1]);
+    }
     printf("%s\n", failures ? "FAILED" : "PASSED");
     fflush(stdout);
     return failures ? 1 : 0;

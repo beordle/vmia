@@ -8,6 +8,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
+#include <stdarg.h>
 #include <stdio.h>
 #include <wchar.h>
 
@@ -28,9 +29,24 @@ static struct {
     HANDLE arrived;     // set when another process posts to the mailbox
 } signals;
 
-static void mailbox_names(int64_t host, wchar_t mapping[64], wchar_t event[64]) {
-    swprintf(mapping, 64, L"Local\\elfrun-signals-%lld", (long long)host);
-    swprintf(event, 64, L"Local\\elfrun-signals-%lld-event", (long long)host);
+static wchar_t object_namespace[WINDOWS_OBJECT_NAME_CHARS / 2] = L"Local\\";
+
+void windows_objects_set_namespace(const wchar_t *prefix) {
+    swprintf(object_namespace, sizeof(object_namespace) / sizeof(*object_namespace), L"%ls", prefix);
+}
+
+void windows_object_name(wchar_t name[WINDOWS_OBJECT_NAME_CHARS], const wchar_t *format, ...) {
+    int length = swprintf(name, WINDOWS_OBJECT_NAME_CHARS, L"%ls", object_namespace);
+    va_list arguments;
+    va_start(arguments, format);
+    vswprintf(name + length, WINDOWS_OBJECT_NAME_CHARS - (size_t)length, format, arguments);
+    va_end(arguments);
+}
+
+static void mailbox_names(int64_t host, wchar_t mapping[WINDOWS_OBJECT_NAME_CHARS],
+                          wchar_t event[WINDOWS_OBJECT_NAME_CHARS]) {
+    windows_object_name(mapping, L"elfrun-signals-%lld", (long long)host);
+    windows_object_name(event, L"elfrun-signals-%lld-event", (long long)host);
 }
 
 // ---- HostThread ---------------------------------------------------------------------------------
@@ -71,7 +87,7 @@ static void default_action(int signal) {
 // Posts `info` to the mailbox of the worker with Windows process id `host`. Signal 0 only checks
 // that the process is there.
 static int64_t post_to_mailbox(int64_t host, const LinuxSignalfdSiginfo *info) {
-    wchar_t mapping_name[64], event_name[64];
+    wchar_t mapping_name[WINDOWS_OBJECT_NAME_CHARS], event_name[WINDOWS_OBJECT_NAME_CHARS];
     mailbox_names(host, mapping_name, event_name);
     HANDLE mapping = OpenFileMappingW(FILE_MAP_WRITE, FALSE, mapping_name);
     if (!mapping) {
@@ -184,7 +200,7 @@ int windows_signals_init(KernelProcess *process, const KernelBlockHooks *block) 
     kernel_mutex_init(&signals.lock);
     kernel_cond_init(&signals.changed);
     process->host = &host;
-    wchar_t mapping_name[64], event_name[64];
+    wchar_t mapping_name[WINDOWS_OBJECT_NAME_CHARS], event_name[WINDOWS_OBJECT_NAME_CHARS];
     mailbox_names(GetCurrentProcessId(), mapping_name, event_name);
     // The event first: a sender that finds the mailbox finds it too. A new mailbox is empty
     // (zeroed), and what a sender posts once it is there stays; one left by a process this

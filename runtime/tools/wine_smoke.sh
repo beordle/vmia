@@ -54,7 +54,9 @@ guest=$(windows_path "$out/smoke_pie")
 rm -rf "$out/shared"
 mkdir -p "$out/shared"
 shared=$(windows_path "$out/shared")
-command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='$prefix' WINEDEBUG=-all SMOKE_ENV=yes"
+# ELFRUN_TEST_HOOKS=1 tells the guest that the worker's test-only ioctls must answer (the
+# engine-test build has them), so that the broker checks run rather than skip.
+command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='$prefix' WINEDEBUG=-all SMOKE_ENV=yes ELFRUN_TEST_HOOKS=1"
 command="$command SMOKE_SHARED_DIR=/shared '$wine' '$worker' run --mount '/shared=$shared' '$guest'"
 status=0
 (cd "$out" && timeout "${TIMEOUT:-300}" script -qfc "$command" /dev/null) >"$out/smoke.raw" 2>&1 </dev/null || status=$?

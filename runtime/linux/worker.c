@@ -169,6 +169,7 @@ static struct {
     char cpu_features[1024];
     WorkerThread main_thread;
     unsigned live_threads; // the process ends when the last one does
+    int test_hooks;        // ELFRUN_TEST_HOOKS=1: the test-only operation (GUEST_TEST_HANDLE) answers
 } worker;
 
 static GuestMemory *memory(void) { return &worker.space.memory; }
@@ -872,6 +873,24 @@ static void publish_ports(const char *list) {
     }
 }
 
+// The test-only operation (core/guest.h): a descriptor's host file descriptor, or one imported from
+// another process of the instance through its broker.
+static int64_t test_handle(const uint64_t args[6]) {
+    if (!worker.test_hooks) return -LINUX_ENOSYS;
+    if (args[0] == GUEST_TEST_HOST_HANDLE) {
+        const GuestFdResource *file = guest_fd_get(&worker.files, (int)args[1]);
+        int fd = file ? host_file_fd(file) : -1;
+        return fd >= 0 ? fd : -LINUX_EBADF;
+    }
+    Instance *instance = worker.process.instance;
+    int64_t fd;
+    uint32_t flags;
+    int error = instance->import_handle(instance, (int32_t)args[2], (int64_t)args[3], &fd, &flags);
+    GuestFdResource file;
+    if (!error) error = host_file_open((int)fd, NULL, &kernel_block_hooks, &file);
+    return error ? error : guest_fd_add(&worker.files, file, GUEST_FD_CLOEXEC);
+}
+
 static int64_t operation(KernelTask *task, GuestOperation op, const uint64_t args[6]) {
     LinuxGuestThread *thread = &task_thread(task)->guest;
     switch (op) {
@@ -900,6 +919,7 @@ static int64_t operation(KernelTask *task, GuestOperation op, const uint64_t arg
     case GUEST_FUTEX: return futex(task, args);
     case GUEST_GETRANDOM: return blocking_syscall(task, SYS_getrandom, args);
     case GUEST_YIELD: return host_result(sched_yield());
+    case GUEST_TEST_HANDLE: return test_handle(args);
     default:
         if (op >= GUEST_SOCKET && op <= GUEST_RECVMSG) return guest_socket_operation(&sockets, op, args);
         return -LINUX_ENOSYS;
@@ -1377,6 +1397,8 @@ int main(int argc, char **argv) {
     inherit_dispositions(&worker.process);
     // The instance's first process publishes its ports, before any fork.
     publish_ports(getenv("ELFRUN_PUBLISH"));
+    const char *test_hooks = getenv("ELFRUN_TEST_HOOKS");
+    worker.test_hooks = test_hooks && !strcmp(test_hooks, "1");
 
     // Setting up the process takes no lock: no other thread runs yet, and without a current task
     // (kernel_current) the block hooks have nothing to let go of.

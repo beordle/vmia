@@ -82,7 +82,8 @@ for engine in shadow aot; do
     run() { env ELFRUN_ENGINE=$engine "$@"; }
     for program in smoke smoke_pie smoke_dynamic; do
         test_name=$engine-$program
-        expect "$test_name" 0 run SMOKE_ENV=yes "$worker" "$out/$program"
+        # The broker checks import a sibling's descriptor through the worker's test-only ioctls.
+        expect "$test_name" 0 run SMOKE_ENV=yes ELFRUN_TEST_HOOKS=1 "$worker" "$out/$program"
         if ! grep -qx PASSED "$out/$test_name.out" || ! grep -qx 'smoke stderr' "$out/$test_name.err"; then
             printf '%s: FAILED (output)\n' "$test_name"
             failed="$failed $test_name-output"
@@ -222,9 +223,13 @@ if [ -n "${ELFRUN_TEST_ROOTFS:-}" ]; then
 fi
 
 # The instance broker (refactor/13-broker.md): a member imports a sibling's descriptor; another
-# instance's member cannot, and dies with its broker.
+# instance's member cannot, and dies with its broker; the members still running when the first
+# process ends end with the instance.
 expect broker 0 "$out/broker"
 expect_line broker stdout PASSED
+expect broker-instance-ended 0 sh -c 'pids=$(sed -n "s/^lingering //p" "$1"); test "$(echo $pids | wc -w)" -eq 2 || exit 2
+    for pid in $pids; do for try in 1 2 3 4 5 6 7 8 9 10; do kill -0 "$pid" 2>/dev/null || continue 2; sleep 0.1; done; exit 1; done' \
+    sh "$out/broker.out"
 
 # The guest's network (refactor/10-network.md). Its loopback is the instance's own: two processes
 # talk over 127.0.0.1 as on Linux, which the host checks first.

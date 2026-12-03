@@ -36,7 +36,9 @@
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/file.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/random.h>
 #include <sys/select.h>
 #include <sys/stat.h>
@@ -1198,6 +1200,86 @@ static int redzone_kept(int kind, int signal, const char *at) {
     return kept;
 }
 
+// ---- The instance broker (refactor/13-broker.md) --------------------------------------------------
+
+// The workers' test-only ioctls (runtime/core/guest.h), which ELFRUN_TEST_HOOKS=1 turns on in the
+// Linux worker and the Windows engine-test build has: a descriptor's host handle, and a handle
+// another process of the instance holds, imported through the broker.
+enum { TEST_HOST_HANDLE = 0x564d4901, TEST_IMPORT = 0x564d4902 };
+typedef struct {
+    int32_t pid, reserved;
+    int64_t handle;
+} TestImport;
+
+static void check_broker(void) {
+    // A process imports the host handle of a file its sibling holds, and reads through it from
+    // where the sibling's offset is: the same open file.
+    const char *hooks = getenv("ELFRUN_TEST_HOOKS"), *shared = getenv("SMOKE_SHARED_DIR");
+    int required = hooks && !strcmp(hooks, "1");
+    char path[PATH_MAX];
+    snprintf(path, sizeof(path), "%s/smoke-broker.%d", shared && *shared ? shared : "/tmp", (int)getpid());
+    int file = open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    int written = file >= 0 && write(file, "sibling's file", 14) == 14;
+    if (file >= 0) close(file);
+    int told[2], finish[2];
+    if (pipe(told) || pipe(finish)) told[0] = told[1] = finish[0] = finish[1] = -1;
+    pid_t holder = fork();
+    if (holder == 0) {
+        int fd = open(path, O_RDONLY);
+        long handle = fd >= 0 && lseek(fd, 10, SEEK_SET) == 10 ? ioctl(fd, TEST_HOST_HANDLE) : -1;
+        TestImport message = {.pid = getpid(), .reserved = handle < 0 ? errno : 0, .handle = handle};
+        char byte;
+        _exit(write(told[1], &message, sizeof(message)) == sizeof(message) && read(finish[0], &byte, 1) == 1 ? 0 : 1);
+    }
+    TestImport source = {.handle = -1};
+    int received = read(told[0], &source, sizeof(source)) == sizeof(source);
+    if (received && source.handle < 0 && (source.reserved == ENOTTY || source.reserved == EINVAL) && !required) {
+        printf("skip broker-import: no test hooks\n");
+    } else {
+        pid_t importer = fork();
+        if (importer == 0) {
+            TestImport request = {.pid = source.pid, .handle = source.handle};
+            int fd = ioctl(0, TEST_IMPORT, &request);
+            char text[8] = {0};
+            _exit(fd < 0 ? 2 : read(fd, text, sizeof(text) - 1) == 4 && !strcmp(text, "file") ? 0 : 3);
+        }
+        int imported = exit_status(importer);
+        // A process outside the instance's table: refused.
+        TestImport unknown = {.pid = 4242, .handle = source.handle};
+        errno = 0;
+        int refused = ioctl(0, TEST_IMPORT, &unknown) == -1 && errno == ESRCH;
+        report("broker-import", written && received && source.handle >= 0 && imported == 0 && refused,
+               "a sibling's host handle");
+    }
+    if (write(finish[1], "x", 1) != 1) report("broker-finish", 0, "the holder");
+    exit_status(holder);
+    unlink(path);
+    close(told[0]), close(told[1]), close(finish[0]), close(finish[1]);
+
+    // An orphan that ends abnormally, after the process that started it is gone, is reported to
+    // the process that adopted it (here a subreaper, so that the check means the same on a host).
+    prctl(PR_SET_CHILD_SUBREAPER, 1);
+    if (pipe(told)) told[0] = told[1] = -1;
+    pid_t parent = fork();
+    if (parent == 0) {
+        pid_t orphan = fork();
+        if (orphan == 0) {
+            pid_t first = getppid();
+            for (int tries = 0; tries < 1000 && getppid() == first; ++tries) sleep_ms(5);
+            kill(getpid(), SIGKILL);
+            _exit(1);
+        }
+        _exit(write(told[1], &orphan, sizeof(orphan)) == sizeof(orphan) ? 0 : 1);
+    }
+    pid_t orphan = -1;
+    int parent_status = exit_status(parent);
+    int known = read(told[0], &orphan, sizeof(orphan)) == sizeof(orphan);
+    report("broker-orphan", parent_status == 0 && known && exit_status_within(orphan, 10) == 128 + SIGKILL,
+           "an adopted orphan's abnormal end");
+    prctl(PR_SET_CHILD_SUBREAPER, 0);
+    close(told[0]), close(told[1]);
+}
+
 static void check_faults(void) {
     report("fault-sigsegv", escaped_from(SIGSEGV, segv) && fault_code == SEGV_MAPERR && fault_address == 16,
            "the SIGSEGV handler did not run with the fault's address");
@@ -1348,6 +1430,7 @@ int main(int argc, char **argv) {
     check_signals();
     check_kicks();
     check_exec_threads();
+    check_broker();
     check_faults();
     printf("%s\n", failures ? "FAILED" : "PASSED");
     return failures != 0;

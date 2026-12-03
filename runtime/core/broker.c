@@ -17,14 +17,12 @@ static int32_t serve(const KernelBrokerHost *host, void *context, int64_t reques
     memcpy(&request, message, sizeof(request));
     if (request.magic != KERNEL_BROKER_MAGIC || request.version != KERNEL_BROKER_VERSION || request.reserved)
         return -LINUX_EINVAL;
-    if (request.operation != KERNEL_BROKER_IMPORT && request.operation != KERNEL_BROKER_ADOPT) return -LINUX_ENOSYS;
-    if (request.operation == KERNEL_BROKER_ADOPT && !host->adopt) return -LINUX_ENOSYS;
+    if (request.operation != KERNEL_BROKER_IMPORT) return -LINUX_ENOSYS;
     // The sender first: a process outside the instance learns nothing about the one it names.
     int error = requester > 0 ? host->member(context, requester) : -LINUX_EPERM;
     if (error) return error == -LINUX_ESRCH ? -LINUX_EPERM : error;
     if (request.process <= 0) return -LINUX_ESRCH;
     if ((error = host->member(context, request.process))) return error;
-    if (request.operation == KERNEL_BROKER_ADOPT) return host->adopt(context, requester, request.process);
     if (request.handle < 0) return -LINUX_EBADF;
     return host->import(context, requester, request.process, request.handle, handle, flags);
 }

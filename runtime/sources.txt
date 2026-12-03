@@ -150,6 +150,7 @@ display/display_cocoa.m
 # and windows_run_fork serve), the mounts and program images, and the Windows host layer.
 [windows-common]
 windows/launcher.c
+windows/broker.c
 windows/worker_options.c
 windows/mounts.c
 windows/image.c

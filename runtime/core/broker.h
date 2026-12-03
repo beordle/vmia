@@ -23,10 +23,6 @@ enum {
 enum {
     // Opens in the requester the handle `handle` of member `process`.
     KERNEL_BROKER_IMPORT = 1,
-    // Member `process`, which the requester has just started and still holds a handle of, is the
-    // broker's to watch: it reports its end (kernel_instance_process_gone). For hosts where the
-    // broker is not the new process's parent (Windows).
-    KERNEL_BROKER_ADOPT = 2,
 };
 
 // KernelBrokerReply.flags
@@ -63,8 +59,6 @@ typedef struct {
     // IMPORT: opens `handle` of member `source` for member `requester`. Sets *handle (the
     // broker's own copy, or the value in the requester) and *flags. 0 or a negative errno.
     int (*import)(void *context, int64_t requester, int64_t source, int64_t handle, int64_t *out, uint32_t *flags);
-    // ADOPT: watch member `process`. NULL where the broker learns its members otherwise (Linux).
-    int (*adopt)(void *context, int64_t requester, int64_t process);
 } KernelBrokerHost;
 
 // A request as the requester sends it.

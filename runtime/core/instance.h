@@ -68,6 +68,10 @@ struct Instance {
 int32_t kernel_instance_process_gone(Instance *instance, int64_t host, int32_t status, uint64_t user_ns,
                                      uint64_t system_ns);
 
+// The host process of live guest process `pid` (not a zombie, its host process not gone), as a
+// broker request names it: 0 with *host, or -ESRCH. What every import_handle starts with.
+int kernel_instance_process_host(Instance *instance, int32_t pid, int64_t *host);
+
 // ---- The instance in memory its processes map (core/instance_local.c) ---------------------------
 
 typedef struct KernelLocalName KernelLocalName;

@@ -34,7 +34,8 @@ out=$(CDPATH= cd -- "$out" && pwd)
 sections="core host-win32"
 sources="$(runtime_sources "$runtime" $sections)
     $runtime/windows/nt.c $runtime/windows/host_file.c $runtime/windows/file_locks.c $runtime/windows/dir_fs.c $runtime/windows/host_pipe.c
-    $runtime/windows/threads.c"
+    $runtime/windows/threads.c $runtime/windows/signals.c $runtime/windows/children.c $runtime/windows/broker.c
+    $runtime/windows/worker_options.c"
 
 passed=0
 failed=
