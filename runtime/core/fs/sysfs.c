@@ -3,6 +3,7 @@
 #include "kernfs.h"
 #include "../abi_wire.h"
 #include "../errno_map.h"
+#include "../net/identity.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -125,15 +126,109 @@ static const Entry sys_entries[] = {
 };
 enum { SYS_COUNT = sizeof(sys_entries) / sizeof(sys_entries[0]) };
 
+// /sys/class/net: a directory for each interface of the guest's network identity
+// (core/net/identity.h), of its attribute files.
+typedef enum { NET_NONE, NET_DIRECTORY, NET_FILE } NetNode;
+
+// What `path` is below /sys/class; for an interface's directory or file, which interface and
+// attribute, and the node's inode number.
+static NetNode net_node(const char *path, const KernelNetInterface **device, const char **attribute, uint64_t *ino) {
+    *device = NULL;
+    *attribute = NULL;
+    if (!strcmp(path, "class")) return *ino = 3100, NET_DIRECTORY;
+    if (!strcmp(path, "class/net")) return *ino = 3101, NET_DIRECTORY;
+    if (strncmp(path, "class/net/", 10)) return NET_NONE;
+    char name[32];
+    const char *rest = path + 10, *slash = strchr(rest, '/');
+    size_t length = slash ? (size_t)(slash - rest) : strlen(rest);
+    if (length >= sizeof(name)) return NET_NONE;
+    memcpy(name, rest, length);
+    name[length] = 0;
+    if (!(*device = kernel_net_interface(name, 0))) return NET_NONE;
+    uint64_t base = 3200 + 32 * (uint64_t)(*device)->index;
+    if (!slash) return *ino = base, NET_DIRECTORY;
+    for (size_t i = 0; kernel_net_sys_attributes[i]; ++i)
+        if (!strcmp(slash + 1, kernel_net_sys_attributes[i])) {
+            *attribute = kernel_net_sys_attributes[i];
+            return *ino = base + 1 + i, NET_FILE;
+        }
+    return NET_NONE;
+}
+
+static int net_listing(const char *path, const KernelNetInterface *device, uint64_t ino, uint64_t kflags,
+                       KernelOpened *out) {
+    const KernelNetIdentity *identity = &kernel_net_identity;
+    size_t count = 2 + identity->interface_count + 16;
+    KernelDirEntry *entries = calloc(count, sizeof(*entries));
+    if (!entries) return -LINUX_ENOMEM;
+    size_t used = 0;
+    entries[used++] = (KernelDirEntry){".", ino, KERNEL_DT_DIR};
+    entries[used++] = (KernelDirEntry){"..", 3000, KERNEL_DT_DIR};
+    if (ino == 3100) {
+        entries[used++] = (KernelDirEntry){"net", 3101, KERNEL_DT_DIR};
+    } else if (!device) {
+        for (size_t i = 0; i < identity->interface_count; ++i) {
+            KernelDirEntry *entry = &entries[used++];
+            *entry = (KernelDirEntry){.ino = 3200 + 32 * (uint64_t)identity->interfaces[i].index, .type = KERNEL_DT_DIR};
+            snprintf(entry->name, sizeof(entry->name), "%s", identity->interfaces[i].name);
+        }
+    } else {
+        for (size_t i = 0; kernel_net_sys_attributes[i] && used < count; ++i) {
+            KernelDirEntry *entry = &entries[used++];
+            *entry = (KernelDirEntry){.ino = ino + 1 + i, .type = KERNEL_DT_REG};
+            snprintf(entry->name, sizeof(entry->name), "%s", kernel_net_sys_attributes[i]);
+        }
+    }
+    return kernel_listing_open(sys_entries, path, entries, used, ino, LINUX_SYSFS_MAGIC, kflags, out);
+}
+
 static int sysfs_open(void *fs, KernelFsNode dir, const char *path, uint64_t kflags, uint32_t mode,
                       KernelOpened *out) {
     (void)fs; (void)mode;
+    char full[KERNEL_PATH_MAX];
+    const KernelNetInterface *device;
+    const char *attribute;
+    uint64_t ino;
+    int error = kernel_generated_path(dir, path, full, sizeof(full));
+    if (error) return error;
+    switch (net_node(full, &device, &attribute, &ino)) {
+    case NET_DIRECTORY:
+        if (kflags & KOPEN_CREAT) return -LINUX_EACCES;
+        return net_listing(full, device, ino, kflags, out);
+    case NET_FILE: {
+        if (kflags & KOPEN_CREAT) return -LINUX_EACCES;
+        size_t length;
+        char *data = kernel_net_render_sys(device->name, attribute, &length);
+        return data ? kernel_blob_open(data, length, ino, LINUX_SYSFS_MAGIC, kflags, out) : -LINUX_ENOMEM;
+    }
+    case NET_NONE: break;
+    }
     return open_entry(sys_entries, SYS_COUNT, LINUX_SYSFS_MAGIC, dir, path, kflags, out);
 }
 
 static int sysfs_stat(void *fs, KernelFsNode dir, const char *path, int nofollow, KernelStat *out) {
     (void)fs; (void)nofollow;
-    return stat_entry(sys_entries, SYS_COUNT, dir, path, 0100444u, out);
+    char full[KERNEL_PATH_MAX];
+    const KernelNetInterface *device;
+    const char *attribute;
+    uint64_t ino;
+    int error = kernel_generated_path(dir, path, full, sizeof(full));
+    if (error) return error;
+    NetNode node = net_node(full, &device, &attribute, &ino);
+    if (node == NET_NONE) return stat_entry(sys_entries, SYS_COUNT, dir, path, 0100444u, out);
+    memset(out, 0, sizeof(*out));
+    out->ino = ino;
+    out->blksize = 4096;
+    out->mode = node == NET_DIRECTORY ? 0040555u : 0100444u;
+    out->nlink = node == NET_DIRECTORY ? 2 : 1;
+    if (node == NET_FILE) {
+        size_t length;
+        char *data = kernel_net_render_sys(device->name, attribute, &length);
+        if (!data) return -LINUX_ENOMEM;
+        free(data);
+        out->size = (int64_t)length;
+    }
+    return 0;
 }
 
 static int sysfs_statfs(void *fs, KernelFsNode dir, const char *path, KernelStatfs *out) {
@@ -157,14 +252,33 @@ const KernelFsOps kernel_sysfs_ops = {
 
 // ---- Default /etc files -----------------------------------------------------------------------
 
-static char *resolv_conf(size_t *length) { return copy_text("nameserver 8.8.8.8\nnameserver 1.1.1.1\n", length); }
-static char *hosts(size_t *length) { return copy_text("127.0.0.1\tlocalhost\n::1\tlocalhost\n", length); }
+// The ones that make up the guest's network identity (core/net/identity.h).
+static char *resolv_conf(size_t *length) { return kernel_net_render(KERNEL_NET_ETC_RESOLV_CONF, length); }
+static char *hosts(size_t *length) { return kernel_net_render(KERNEL_NET_ETC_HOSTS, length); }
+static char *hostname(size_t *length) { return kernel_net_render(KERNEL_NET_ETC_HOSTNAME, length); }
 
 static const Entry etc_entries[] = {
     {"resolv.conf", 4001, resolv_conf},
     {"hosts", 4002, hosts},
+    {"hostname", 4003, hostname},
 };
 enum { ETC_COUNT = sizeof(etc_entries) / sizeof(etc_entries[0]) };
+
+const char *const kernel_etc_identity_files[] = {"hosts", "hostname", "resolv.conf", NULL};
+
+int kernel_etc_identity_open(void *source, uint64_t kflags, GuestFdResource *out) {
+    for (size_t i = 0; i < ETC_COUNT; ++i) {
+        if (strcmp(etc_entries[i].path, source)) continue;
+        size_t length = 0;
+        char *data = etc_entries[i].generate(&length);
+        if (!data) return -LINUX_ENOMEM;
+        KernelOpened opened;
+        int error = kernel_blob_open(data, length, etc_entries[i].ino, LINUX_TMPFS_MAGIC, kflags, &opened);
+        if (!error) *out = opened.resource;
+        return error;
+    }
+    return -LINUX_ENOENT;
+}
 
 static int etc_open(void *fs, KernelFsNode dir, const char *path, uint64_t kflags, uint32_t mode, KernelOpened *out) {
     (void)fs; (void)mode;

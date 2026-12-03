@@ -163,9 +163,9 @@
 | ~~带 fs 前缀的 EVEX~~ | ~~翻译器拒绝~~ | 已做：fs 改写只把内存操作数的基址换成暂存寄存器（fs 基址 + 原基址），索引、比例和按原编码保留的位移都不动，所以 EVEX 的压缩 disp8 和 VSIB 都不用特殊处理；测试在 `tests/arch/x86_64/test_fs_rewrite.c`（check_build 的 X） |
 | ~~VEX 指令的 fs 改写~~ | ~~用的是 `d->rex`，VEX/EVEX 的寄存器扩展位不在那里（此前就有）~~ | 已做：解码把 REX、VEX、XOP、EVEX 的 W/R/X/B 统一放进 `ext`，vvvv 放进 `vvvv`，fs 改写和远 RIP 相对改写都从这里取。同类问题一并修了：暂存寄存器避开 vvvv 指名的寄存器、优先 rsi/rdi/rbp 以避开隐式使用的 rax 到 rdx（`shl … cl`、`cmpxchg8b`）；XOP 按前缀解码（此前当作 `pop`）；EVEX `0F 7A/7B` 有 ModRM；REX 后接旧前缀时被忽略、REX 后接 VEX/XOP/EVEX 为 #UD；无内存操作数的 fs 前缀原样保留，作用于隐式内存操作数（moffs、串指令、`xlat`、`maskmov`、`monitor`、`clzero`）的 fs 前缀翻译为 ud2。仍未处理：`call/jmp fs:[…]`（`emit_indirect_rm` 丢掉段前缀）、gs 前缀（不改写）、APX 的 REX2 |
 
-## Network egress (10-network.md)
+## Network (10-network.md)
 
-Guest sockets are host sockets; the instance's egress handler (`core/net/egress.h`) routes each destination directly, through a SOCKS5 server, or refuses it. What is not done yet:
+Guest sockets are host sockets. Those on the guest's own addresses (loopback, the wildcard, eth0's `10.0.2.15`) are the instance's loopback network (`core/net/loopback.h`); the gateway `10.0.2.2` is the host's loopback; the instance's egress handler (`core/net/egress.h`) routes every other destination directly, through a SOCKS5 server, or refuses it. The guest's interfaces, names and files come from one network identity (`core/net/identity.h`). `/dev/net/tun` opens with `ENODEV` by design. What is not done yet:
 
 | Gap | State | Handling |
 | --- | --- | --- |
@@ -182,4 +182,11 @@ Guest sockets are host sockets; the instance's egress handler (`core/net/egress.
 | Credentials in the worker's memory | in-process engines share the address space with the guest | an out-of-process relay, or isolated host memory |
 | Windows AppContainer and a loopback SOCKS5 server | the container needs `--network` and blocks loopback | a server on another address; the engine-test build has no container |
 | Linux worker has no `AF_UNIX` sockets | `GuestSockets.local_path` is not set: names would be the host's, outside the guest's root | resolve names through the mount table |
-| `connect` to `AF_UNSPEC` | `read_address` rejects it with `EAFNOSUPPORT` (before this change too); Linux dissolves a UDP socket's peer | accept it in `read_address` and clear the peer |
+| `connect` to `AF_UNSPEC` | a socket in the instance's loopback network (Linux and Windows x64 workers) dissolves a UDP peer as Linux does; elsewhere `read_address` rejects it with `EAFNOSUPPORT` | with the instance on macOS |
+| macOS guest loopback is the host's | no `Instance`, so no loopback table; the identity's addresses (`10.0.2.15`) are not its sockets' | with the macOS instance |
+| Windows `TIME_WAIT` holds a guest TCP port | the liveness probe (`host_name_free`) cannot bind past `TIME_WAIT` without `SO_REUSEADDR`, which Windows treats differently | probe with `SO_EXCLUSIVEADDRUSE`, or record closes |
+| A socket that leaves the loopback network | a TCP socket bound to a guest address and then connected outside takes a new host socket: options set before are lost, its local port is the host's | replay the options |
+| Published ports on Windows and macOS | only the Linux worker reads `ELFRUN_PUBLISH` | a launcher option |
+| `/proc/net/tcp` lists listeners only | connections are not in the table | record connections in the table |
+| `sethostname` and a per-instance identity | the identity is a build-time constant | an identity per instance, set by the launcher |
+| IPv6 on eth0, and the gateway over IPv6 | eth0 has no IPv6 address; an outside IPv6 socket reports `::` as its address | give eth0 an IPv6 address |

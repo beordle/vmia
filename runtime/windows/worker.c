@@ -649,8 +649,11 @@ static int64_t win_vfs_ppid(void) {
 
 // The guest's file systems, from the sources in worker.mounts.
 static const char *mount_file_systems(void) {
-    return windows_mounts_mount(&worker.mounts, &worker.kernel_files, &worker.files, GUEST_X86_64,
-                                &worker.image.memory, win_vfs_pid, win_vfs_ppid, &kernel_block_hooks);
+    const char *failure = windows_mounts_mount(&worker.mounts, &worker.kernel_files, &worker.files, GUEST_X86_64,
+                                               &worker.image.memory, win_vfs_pid, win_vfs_ppid, &kernel_block_hooks);
+    // /proc/net/tcp and udp list the instance's loopback names.
+    worker.mounts.vfs.proc.instance = &worker.instance.instance;
+    return failure;
 }
 
 // The guest's descriptor table, with the worker's standard handles as 0, 1 and 2 unless a fork

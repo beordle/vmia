@@ -232,7 +232,7 @@ static void check_sysfs_and_etc(KernelVfs *vfs, GuestFdTable *table) {
     CHECK_EQ(status.mode, 0040555u);
 
     CHECK_EQ(kernel_vfs_try_etc_fallback_stat(vfs, "/etc/hosts", &status), 0);
-    CHECK_EQ(status.size, 34);
+    CHECK_EQ(status.size, 78); // the guest network identity's hosts (core/net/identity.h)
     CHECK_EQ(kernel_vfs_try_etc_fallback_open(vfs, "/etc/passwd", KOPEN_RDONLY), KERNEL_VFS_PASSTHROUGH);
     CHECK_EQ(kernel_vfs_try_etc_fallback_open(vfs, "/usr/hosts", KOPEN_RDONLY), KERNEL_VFS_PASSTHROUGH);
     int hosts = (int)kernel_vfs_try_etc_fallback_open(vfs, "/etc/hosts", KOPEN_RDONLY);

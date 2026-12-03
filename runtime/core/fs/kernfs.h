@@ -65,6 +65,9 @@ typedef struct {
     // Only the macOS worker, whose files are not on the mount table yet, sets it; it goes away
     // when that worker's files are. Optional.
     int (*describe_host_fd)(GuestFdResource resource, char *out, size_t cap);
+    // The instance whose loopback network /proc/net/tcp, tcp6, udp and udp6 list
+    // (core/net/loopback.h); optional, without it they list nothing.
+    struct Instance *instance;
     // The guest CPU's features as /proc/cpuinfo lists them (abi/cpu_model.h,
     // guest_cpu_features_text); NULL for a fixed list. Lives as long as the process.
     const char *cpu_features;
@@ -101,6 +104,11 @@ int kernel_devfs_defines(const char *name);
 // Neither has state: mount them with a NULL instance.
 extern const KernelFsOps kernel_sysfs_ops;
 // resolv.conf and hosts, for a root file system that lacks them (KernelMount.fallback).
+// The default /etc files that make up the guest's network identity (core/net/identity.h): their
+// names, NULL-terminated, and the open of one of them as the source of a file mount
+// (core/fs/filemount.h), whose `source` is the name.
+extern const char *const kernel_etc_identity_files[];
+int kernel_etc_identity_open(void *source, uint64_t kflags, GuestFdResource *out);
 extern const KernelFsOps kernel_etc_defaults_ops;
 
 // ---- tmpfs ------------------------------------------------------------------------------------

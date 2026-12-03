@@ -3,6 +3,9 @@
 #include "kernfs.h"
 #include "../abi_wire.h"
 #include "../errno_map.h"
+#include "../instance.h"
+#include "../net/identity.h"
+#include "../net/loopback.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -192,6 +195,36 @@ static const struct {
     {"oom_score_adj", 1110, "0\n"},
 };
 
+// The network as the guest sees it (core/net/identity.h): its interfaces, routes and host name,
+// and the instance's sockets (core/net/loopback.h).
+static const struct {
+    const char *name;
+    uint64_t ino;
+    KernelNetFile file;
+} identity_files[] = {
+    {"net/dev", 1201, KERNEL_NET_PROC_DEV},
+    {"net/route", 1202, KERNEL_NET_PROC_ROUTE},
+    {"net/if_inet6", 1203, KERNEL_NET_PROC_IF_INET6},
+    {"sys/kernel/hostname", 1210, KERNEL_NET_PROC_HOSTNAME},
+    {"sys/kernel/domainname", 1211, KERNEL_NET_PROC_DOMAINNAME},
+};
+
+static const struct {
+    const char *name;
+    uint64_t ino;
+    int protocol, ipv6;
+} socket_files[] = {
+    {"net/tcp", 1204, KERNEL_LOOPBACK_TCP, 0},
+    {"net/tcp6", 1205, KERNEL_LOOPBACK_TCP, 1},
+    {"net/udp", 1206, KERNEL_LOOPBACK_UDP, 0},
+    {"net/udp6", 1207, KERNEL_LOOPBACK_UDP, 1},
+};
+
+static int64_t next_socket(void *context, KernelLoopbackName *cursor, KernelLoopbackName *out) {
+    Instance *instance = context;
+    return instance->loopback ? instance->loopback(instance, KERNEL_LOOPBACK_NEXT, cursor, out) : -LINUX_ENOENT;
+}
+
 // The process's own directory: "self", "thread-self" or its pid. Sets *sub to the path below it.
 static int process_directory(const KernelProcFs *fs, const char *path, const char **sub) {
     char pid[32];
@@ -215,6 +248,17 @@ static char *generate(const KernelProcFs *fs, const char *path, size_t *length, 
         if (!strcmp(path, fixed_files[i].name)) {
             *ino = fixed_files[i].ino;
             return copy_text(fixed_files[i].text, length);
+        }
+    for (size_t i = 0; i < sizeof(identity_files) / sizeof(identity_files[0]); ++i)
+        if (!strcmp(path, identity_files[i].name)) {
+            *ino = identity_files[i].ino;
+            return kernel_net_render(identity_files[i].file, length);
+        }
+    for (size_t i = 0; i < sizeof(socket_files) / sizeof(socket_files[0]); ++i)
+        if (!strcmp(path, socket_files[i].name)) {
+            *ino = socket_files[i].ino;
+            return kernel_loopback_render_proc(socket_files[i].protocol, socket_files[i].ipv6,
+                                               fs->instance ? next_socket : NULL, fs->instance, length);
         }
     if (!strcmp(path, "cpuinfo")) return *ino = 1001, cpuinfo(fs, length);
     if (!strcmp(path, "uptime")) return *ino = 1003, uptime(length);
@@ -289,6 +333,12 @@ static int open_directory(KernelProcFs *fs, const char *path, const char *sub, u
         {".", 1000, KERNEL_DT_DIR}, {"..", 1, KERNEL_DT_DIR}, {"self", 1100, KERNEL_DT_LNK},
         {"cpuinfo", 1001, KERNEL_DT_REG}, {"meminfo", 1002, KERNEL_DT_REG}, {"uptime", 1003, KERNEL_DT_REG},
         {"version", 1004, KERNEL_DT_REG}, {"loadavg", 1005, KERNEL_DT_REG}, {"stat", 1006, KERNEL_DT_REG},
+        {"net", 1200, KERNEL_DT_DIR},
+    };
+    static const KernelDirEntry net[] = {
+        {".", 1200, KERNEL_DT_DIR},       {"..", 1000, KERNEL_DT_DIR},    {"dev", 1201, KERNEL_DT_REG},
+        {"route", 1202, KERNEL_DT_REG},   {"if_inet6", 1203, KERNEL_DT_REG}, {"tcp", 1204, KERNEL_DT_REG},
+        {"tcp6", 1205, KERNEL_DT_REG},    {"udp", 1206, KERNEL_DT_REG},   {"udp6", 1207, KERNEL_DT_REG},
     };
     static const KernelDirEntry process[] = {
         {".", 1100, KERNEL_DT_DIR}, {"..", 1000, KERNEL_DT_DIR}, {"exe", 1107, KERNEL_DT_LNK},
@@ -302,7 +352,8 @@ static int open_directory(KernelProcFs *fs, const char *path, const char *sub, u
     const KernelDirEntry *fixed;
     size_t count, extra = 0;
     uint64_t ino;
-    if (!sub) fixed = root, count = sizeof(root) / sizeof(root[0]), ino = 1000;
+    if (!sub && !strcmp(path, "net")) fixed = net, count = sizeof(net) / sizeof(net[0]), ino = 1200;
+    else if (!sub) fixed = root, count = sizeof(root) / sizeof(root[0]), ino = 1000;
     else if (!*sub) fixed = process, count = sizeof(process) / sizeof(process[0]), ino = 1100;
     else if (!strcmp(sub, "fd")) fixed = descriptors, count = 2, extra = GUEST_FD_LIMIT, ino = 1108;
     else if (!strcmp(sub, "task")) fixed = task, count = 2, extra = 1, ino = 1112;
@@ -338,7 +389,7 @@ static int procfs_open(void *instance, KernelFsNode dir, const char *relative, u
     if (kflags & KOPEN_CREAT) return -LINUX_EACCES;
     const char *sub = NULL;
     int in_process = process_directory(fs, path, &sub);
-    if (!*path || (in_process && (!*sub || !strcmp(sub, "fd") || !strcmp(sub, "task"))))
+    if (!*path || !strcmp(path, "net") || (in_process && (!*sub || !strcmp(sub, "fd") || !strcmp(sub, "task"))))
         return open_directory(fs, path, in_process ? sub : NULL, kflags, out);
     if (in_process && !strncmp(sub, "fd/", 3)) {
         // A magic link: opening it yields the open file it names.
@@ -377,6 +428,7 @@ static int procfs_stat(void *instance, KernelFsNode dir, const char *relative, i
     out->gid = guest_effective_gid();
     out->blksize = 4096;
     if (!*path) return directory_stat(out, 1000, 0040555u, 2), 0;
+    if (!strcmp(path, "net")) return directory_stat(out, 1200, 0040555u, 2), 0;
     const char *sub;
     if (process_directory(fs, path, &sub)) {
         if (!*sub) {

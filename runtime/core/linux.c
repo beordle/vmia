@@ -2,6 +2,7 @@
 #include "abi_wire.h"
 #include "errno_map.h"
 #include "instance.h"
+#include "net/identity.h"
 #include "sys_file.h"
 #include "sys_process.h"
 #include "sys_task.h"
@@ -671,11 +672,12 @@ static int64_t fcntl_guest(KernelTask *task, const GuestHost *host, GuestMachine
 static int64_t uname_guest(const GuestMemory *memory, GuestAddress address, const char *machine) {
     LinuxUtsname fields = {
         .sysname = "Linux",
-        .nodename = "elfrun",
         .release = "6.6.0",
         .version = "#1",
-        .domainname = "local",
     };
+    // The node and domain names are the guest's network identity's (core/net/identity.h).
+    snprintf(fields.nodename, sizeof(fields.nodename), "%s", kernel_net_identity.hostname);
+    snprintf(fields.domainname, sizeof(fields.domainname), "%s", kernel_net_identity.domainname);
     memcpy(fields.machine, machine, strlen(machine) + 1);
     if (guest_memory_prefix(memory, address, sizeof(fields), GUEST_WRITE) != sizeof(fields))
         return -LINUX_EFAULT;

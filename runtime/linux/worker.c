@@ -9,12 +9,14 @@
 // CPU baseline the guest is shown (choose_cpu), for example ELFRUN_CPU=x86-64-v2.
 //
 // ELFRUN_EGRESS is where the guest's network traffic goes (core/net/egress.h): direct (the
-// default), deny, or socks5://[USER[:PASSWORD]@]HOST:PORT.
+// default), deny, or socks5://[USER[:PASSWORD]@]HOST:PORT. The guest's loopback is the instance's
+// own (core/net/loopback.h); ELFRUN_PUBLISH lists the ports the host reaches it at, as docker -p
+// takes them: [ADDRESS:]HOST_PORT:GUEST_PORT[/tcp|/udp], separated by commas.
 //
 // ELFRUN_ROOT is the host directory that is the guest's root file system, the host's own root
 // when unset. The guest cannot leave it (host/posix/dir_fs.h). /proc, /sys and /dev are the
 // kernel's (core/fs/kernfs.h); /dev falls back to the host's devices, such as terminals, and
-// /etc to default resolv.conf and hosts. With the host's root, the guest starts in the worker's
+// /etc/hosts, hostname and resolv.conf are the guest's network identity (core/net/identity.h). With the host's root, the guest starts in the worker's
 // working directory, otherwise at "/". A dynamically linked program starts in its interpreter
 // (PT_INTERP), loaded from the guest's root.
 //
@@ -162,8 +164,9 @@ static _Noreturn void fail(const char *message) {
 // and dropped while it blocks in the host (kernel_block_hooks, kernel_block_begin). The address
 // space's lock (KernelLocks.mm) is linux/memory.h's.
 
-// Guest sockets are host sockets (core/socket.h). Unix domain sockets are not supported yet: their
-// names would be the host's, outside the guest's root.
+// Guest sockets are host sockets (core/socket.h); those on the guest's own addresses are the
+// instance's loopback network (core/net/loopback.h). Unix domain sockets are not supported yet:
+// their names would be the host's, outside the guest's root.
 static const GuestSockets sockets = {
     .memory = &worker.space.memory, .files = &worker.files, .unlock = kernel_block_begin_current, .lock = kernel_block_end_current};
 
@@ -545,11 +548,12 @@ static const KernelProcessTableHost table_host = {
     .yield = yield_host, .alive = host_alive, .wait = wait_children, .collect = reap_host_children,
     .notify = notify_parent};
 
-// The instance's process table, in memory that the workers this one forks share with it.
+// The instance's process table and loopback network, in memory that the workers this one forks
+// share with it.
 static void open_process_table(void) {
-    KernelPidTable *records =
-        mmap(NULL, sizeof(*records), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
-    if (records == MAP_FAILED || kernel_local_instance_init(&worker.instance, records, 1, &table_host, NULL))
+    KernelInstanceShared *shared =
+        mmap(NULL, sizeof(*shared), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (shared == MAP_FAILED || kernel_local_instance_init(&worker.instance, shared, 1, &table_host, NULL))
         fail("cannot make the process table");
     worker.process.instance = &worker.instance.instance;
     // Host orphans come to the first worker, as guest orphans come to pid 1.
@@ -786,6 +790,23 @@ static int64_t exec_program(KernelTask *task, const uint64_t args[6]) {
     abort(); // enter does not return
 }
 
+// Ports the host may reach the guest's sockets at (ELFRUN_PUBLISH), as docker -p takes them:
+// "[ADDRESS:]HOST_PORT:GUEST_PORT[/tcp|/udp]", separated by commas.
+static void publish_ports(const char *list) {
+    char spec[64];
+    while (list && *list) {
+        size_t length = strcspn(list, ",");
+        KernelLoopbackName name;
+        if (length >= sizeof(spec)) fail("ELFRUN_PUBLISH: an entry is too long");
+        memcpy(spec, list, length);
+        spec[length] = 0;
+        if (kernel_loopback_parse_publish(spec, &name) ||
+            worker.instance.instance.loopback(&worker.instance.instance, KERNEL_LOOPBACK_PUBLISH, &name, &name))
+            fail("ELFRUN_PUBLISH must be [ADDRESS:]HOST_PORT:GUEST_PORT[/tcp|/udp],... with each guest port once");
+        list += length + (list[length] == ',');
+    }
+}
+
 static int64_t operation(KernelTask *task, GuestOperation op, const uint64_t args[6]) {
     LinuxGuestThread *thread = &task_thread(task)->guest;
     switch (op) {
@@ -922,8 +943,10 @@ static void mount_file_systems(void) {
     if (dir_fs_init(&worker.root, root, &kernel_block_hooks) ||
         !kernel_files_mount(files, "/", &dir_fs_ops, &worker.root, dir_fs_root(&worker.root), 0))
         fail("cannot open the root directory (ELFRUN_ROOT)");
-    kernel_vfs_init(&worker.vfs, GUEST_X86_64, KERNEL_VFS_MOUNT_PROC | KERNEL_VFS_MOUNT_DEV | KERNEL_VFS_MOUNT_SYS,
+    kernel_vfs_init(&worker.vfs, GUEST_X86_64,
+                    KERNEL_VFS_MOUNT_PROC | KERNEL_VFS_MOUNT_DEV | KERNEL_VFS_MOUNT_SYS | KERNEL_VFS_MOUNT_IDENTITY,
                     memory(), &worker.files, random_bytes, process_id, parent_process_id);
+    worker.vfs.proc.instance = &worker.instance.instance;
     if (kernel_vfs_mount(&worker.vfs, files)) fail("cannot mount the kernel's file systems");
     if (dir_fs_init(&worker.devices, "/dev", &kernel_block_hooks)) fail("cannot open the host's /dev");
     worker.host_devices = (KernelMount){
@@ -1022,6 +1045,8 @@ int main(int argc, char **argv) {
     if (kernel_process_start(&worker.main_thread.task, getpid(), gettid(), argv[1]))
         fail("cannot enter the process table");
     inherit_dispositions(&worker.process);
+    // The instance's first process publishes its ports, before any fork.
+    publish_ports(getenv("ELFRUN_PUBLISH"));
 
     // Setting up the process takes no lock: no other thread runs yet, and without a current task
     // (kernel_current) the block hooks have nothing to let go of.

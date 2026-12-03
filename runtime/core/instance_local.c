@@ -1,5 +1,6 @@
-// The instance in memory its processes map (core/instance.h): the process table over the
-// host's memory, and a table of Unix domain socket names behind a lock of this process.
+// The instance in memory its processes map (core/instance.h): the process table and the loopback
+// network's table over the host's memory, and a table of Unix domain socket names behind a lock
+// of this process.
 
 #include "instance.h"
 #include "errno_map.h"
@@ -59,12 +60,29 @@ static int64_t local_bind(Instance *instance, KernelLocalOperation operation, co
     return result;
 }
 
-int kernel_local_instance_init(KernelLocalInstance *local, KernelPidTable *records, int format,
+// The loopback table is guarded by its lock word, taken as the process table takes its own.
+static int64_t local_loopback(Instance *instance, KernelLoopbackOperation operation, KernelLoopbackName *name,
+                              KernelLoopbackName *other) {
+    KernelLocalInstance *local = local_of(instance);
+    kernel_ptable_lock_word(&local->processes, &local->shared->loopback_lock);
+    int64_t result = kernel_loopback_apply(&local->shared->loopback, operation, name, other);
+    kernel_ptable_unlock_word(&local->shared->loopback_lock);
+    return result;
+}
+
+int kernel_local_instance_init(KernelLocalInstance *local, KernelInstanceShared *shared, int format,
                                const KernelProcessTableHost *host, void *context) {
-    if (format) kernel_ptable_format(records);
-    else if (kernel_ptable_check(records)) return -LINUX_EINVAL;
-    *local = (KernelLocalInstance){.instance = {.processes = &local->processes, .local_bind = local_bind}};
-    kernel_ptable_attach(&local->processes, records, host, context);
+    if (format) {
+        kernel_ptable_format(&shared->processes);
+        atomic_store(&shared->loopback_lock, 0);
+        kernel_loopback_init(&shared->loopback);
+    } else if (kernel_ptable_check(&shared->processes)) {
+        return -LINUX_EINVAL;
+    }
+    *local = (KernelLocalInstance){
+        .instance = {.processes = &local->processes, .local_bind = local_bind, .loopback = local_loopback},
+        .shared = shared};
+    kernel_ptable_attach(&local->processes, &shared->processes, host, context);
     kernel_mutex_init(&local->lock);
     return 0;
 }
