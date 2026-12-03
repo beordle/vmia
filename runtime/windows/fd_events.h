@@ -6,12 +6,10 @@
 #include "../core/waiter.h"
 
 extern const GuestFdEventOps windows_fd_events;
+// epoll, eventfd and poll over `files`. A wait releases what the waiting thread holds: `fd_lock`
+// exclusive and `memory_lock` shared, either of which may be NULL.
 void windows_events_init(GuestFdTable *files, SRWLOCK *fd_lock, SRWLOCK *memory_lock);
-void windows_events_init_hooks(GuestFdTable *files, KernelBlockHooks hooks);
 int windows_events_is_virtual(GuestFdResource resource);
-int64_t windows_events_io(GuestFdResource resource, GuestAddress address, size_t size,
-                          int writing, const GuestMemory *memory);
-int64_t windows_events_fcntl(GuestFdResource resource, unsigned command, uint64_t value);
 void windows_events_notify(void);
 
 #endif

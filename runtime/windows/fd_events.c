@@ -1,5 +1,4 @@
 #include "fd_events.h"
-#include "rootfs.h"
 #include "host_file.h"
 #include "win_hal.h"
 #include "../core/epoll.h"
@@ -53,7 +52,7 @@ static void on_file_destroy_cb(const GuestFileDescription *file) {
     kernel_epoll_on_file_destroy(&win_epoll, file);
 }
 
-void windows_events_init_hooks(GuestFdTable *files, KernelBlockHooks hooks) {
+static void init_hooks(GuestFdTable *files, KernelBlockHooks hooks) {
     KernelHostPollOps host_poll = {
         .is_host_socket = win_is_host_socket,
         .poll_other = win_poll_other,
@@ -71,7 +70,7 @@ void windows_events_init(GuestFdTable *files, SRWLOCK *fd_lock, SRWLOCK *memory_
         .lock_after_sleep = legacy_lock,
         .ctx = &legacy_locks,
     };
-    windows_events_init_hooks(files, hooks);
+    init_hooks(files, hooks);
 }
 
 int windows_events_is_virtual(GuestFdResource resource) {
@@ -80,15 +79,6 @@ int windows_events_is_virtual(GuestFdResource resource) {
 
 void windows_events_notify(void) {
     // WaiterQueue notifications happen directly at the source object (Level 7).
-}
-
-int64_t windows_events_io(GuestFdResource resource, GuestAddress address, size_t size,
-                          int writing, const GuestMemory *memory) {
-    return windows_kernel_fd_rw(memory, resource, address, size, writing, &win_epoll.hooks);
-}
-
-int64_t windows_events_fcntl(GuestFdResource resource, unsigned command, uint64_t value) {
-    return windows_kernel_fd_fcntl(resource, command, value);
 }
 
 static int64_t ev_create(unsigned flags) {

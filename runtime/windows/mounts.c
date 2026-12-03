@@ -35,6 +35,19 @@ const char *windows_mounts_host_directory(WindowsMounts *mounts, void *root, con
     return NULL;
 }
 
+const char *windows_mounts_from_options(WindowsMounts *mounts, const WindowsWorkerOptions *options) {
+    mounts->rootfs = options->rootfs != INVALID_HANDLE_VALUE ? options->rootfs : NULL;
+    const char *failure = NULL;
+    if (options->interpreter != INVALID_HANDLE_VALUE)
+        failure = windows_mounts_bind_file(mounts, options->interpreter, options->interpreter_path);
+    if (!failure && options->replacement != INVALID_HANDLE_VALUE)
+        failure = windows_mounts_bind_file(mounts, options->replacement, options->replacement_path);
+    if (!failure && options->mount.guest_path)
+        failure = windows_mounts_host_directory(mounts, options->mount.root, options->mount.guest_path,
+                                                options->mount.read_only);
+    return failure;
+}
+
 // A bound file opens as a duplicate of its handle, which shares the handle's file pointer: read()
 // through two opens of it moves one position. Loading programs and mapping them read at offsets.
 static int open_bound_file(void *source, uint64_t kflags, GuestFdResource *out) {

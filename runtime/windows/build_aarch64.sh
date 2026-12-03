@@ -28,10 +28,10 @@ sources=$(runtime_sources "$runtime" $sections)
 cflags=$(runtime_cflags "$runtime" $sections)
 
 # shellcheck disable=SC2086 # one path per word; paths contain no spaces
-"$zig_bin" cc -target aarch64-windows-gnu \
+"$zig_bin" cc -target aarch64-windows-gnu -municode \
     -std=c11 -O2 -Wall -Wextra -Werror -Wl,--stack,4194304 \
     -I "$runtime" $cflags \
     $sources \
-    -lbcrypt -lws2_32 \
+    -lbcrypt -luserenv -lole32 -ladvapi32 -lws2_32 \
     -o "$build_dir/elfrun-arm64.exe"
 printf 'Built %s\n' "$build_dir/elfrun-arm64.exe"

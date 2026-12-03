@@ -1,0 +1,364 @@
+#include "image.h"
+#include "host_file.h"
+#include "memory.h"
+#include "../core/errno_map.h"
+#include "../core/exec_hooks.h"
+#include "../core/fs/imagefs.h"
+#include "../core/sys_exec.h"
+#include "../core/sys_signal.h"
+#include "../core/vdso.h"
+
+#include <bcrypt.h>
+#include <stdlib.h>
+#include <string.h>
+
+// ---- ELF images ---------------------------------------------------------------------------------
+
+DWORD windows_image_data_protection(unsigned permissions) {
+    if (permissions & GUEST_WRITE) return PAGE_READWRITE;
+    if (permissions & (GUEST_READ | GUEST_EXEC)) return PAGE_READONLY;
+    return PAGE_NOACCESS;
+}
+
+// Reserves the pages of `plan`, [low, low + size) in the file's terms: a fixed-address image at its
+// own guest address, anything else wherever the guest's memory goes. *placed is set when the host
+// address is not the guest address (WindowsLoader.place_fixed).
+static unsigned char *reserve_image(const WindowsLoader *loader, const ElfImage *plan, uint64_t low, size_t size,
+                                    unsigned char **placed) {
+    *placed = NULL;
+    if (!plan->fixed) return windows_guest_alloc(size, MEM_RESERVE, PAGE_NOACCESS);
+    unsigned char *host = loader->place_fixed
+        ? loader->place_fixed(low, size)
+        : VirtualAlloc((void *)(uintptr_t)low, size, MEM_RESERVE, PAGE_NOACCESS);
+    if (host && (uintptr_t)host != low) {
+        if (!loader->place_fixed) {
+            VirtualFree(host, 0, MEM_RELEASE);
+            return NULL;
+        }
+        *placed = host;
+    }
+    return host;
+}
+
+static void free_image_pages(unsigned char *host, size_t size, int placed) {
+    if (placed) VirtualFree(host, size, MEM_DECOMMIT);
+    else VirtualFree(host, 0, MEM_RELEASE);
+}
+
+// Maps planned ELF file `data`, which the loader accepted as `accepted`, into `image`: its segments
+// get regions, its entry and program headers guest addresses, and *bias (when given) its load bias.
+// 0 or a negative Linux errno.
+static int map_elf(const WindowsLoader *loader, const unsigned char *data, ElfImage *plan, const void *accepted,
+                   WindowsImage *image, GuestAddress *bias) {
+    if (image->mapped_count == WINDOWS_IMAGE_ELF_LIMIT) return -LINUX_ENOMEM;
+    size_t previous_count = image->memory.region_count;
+    size_t total = previous_count + plan->region_count;
+    GuestRegion *regions = realloc(image->memory.regions, total * sizeof(*regions));
+    if (!regions) return -LINUX_ENOMEM;
+    image->memory.regions = regions;
+    GuestRegion *pages = regions + previous_count;
+    uint64_t mask = image->memory.page_size - 1;
+    uint64_t low = plan->regions[0].start.value & ~mask;
+    uint64_t high = low;
+    for (size_t i = 0; i < plan->region_count; ++i) {
+        GuestRegion region = plan->regions[i];
+        uint64_t start = region.start.value & ~mask;
+        uint64_t end = region.start.value + region.size;
+        if (start < high || end > UINT64_MAX - mask) return -LINUX_ENOEXEC;
+        high = (end + mask) & ~mask;
+        pages[i] = (GuestRegion){{start}, high - start, region.permissions};
+    }
+    unsigned char *placed;
+    unsigned char *host = reserve_image(loader, plan, low, (size_t)(high - low), &placed);
+    if (!host) return -LINUX_ENOMEM;
+    uint64_t base = plan->fixed ? low : (uintptr_t)host;
+    for (size_t i = 0; i < plan->region_count; ++i) {
+        unsigned char *start = host + (pages[i].start.value - low);
+        if (VirtualAlloc(start, (size_t)pages[i].size, MEM_COMMIT, PAGE_READWRITE) != start) goto failure;
+        memcpy(host + (plan->regions[i].start.value - low), data + plan->file_segments[i].offset,
+               (size_t)plan->file_segments[i].size);
+    }
+    if (loader->rewrite && loader->rewrite(accepted, plan, host, low)) goto failure;
+    for (size_t i = 0; i < plan->region_count; ++i) {
+        unsigned char *start = host + (pages[i].start.value - low);
+        DWORD protection = loader->protection(pages[i].permissions), previous;
+        if (!VirtualProtect(start, (size_t)pages[i].size, protection, &previous)) goto failure;
+        if ((protection & 0xf0) && !FlushInstructionCache(GetCurrentProcess(), start, (size_t)pages[i].size))
+            goto failure;
+        pages[i].start.value = base + (pages[i].start.value - low);
+    }
+    image->mapped[image->mapped_count++] = (WindowsMappedElf){
+        .base = (unsigned char *)(uintptr_t)base, .low = low, .size = (size_t)(high - low),
+        .placed = placed, .accepted = accepted,
+    };
+    image->memory.region_count = total;
+    if (image->mapped_count == 1) image->brk = base + (high - low);
+    if (bias) bias->value = base - low;
+    plan->entry.value = base + (plan->entry.value - low);
+    plan->phdr.value = base + (plan->phdr.value - low);
+    return 0;
+failure:
+    free_image_pages(host, (size_t)(high - low), placed != NULL);
+    return -LINUX_ENOEXEC;
+}
+
+// Maps an ELF file the program's preparation planned: the program, or its interpreter with `bias`
+// for its load bias.
+static int map_program_file(const WindowsLoader *loader, const unsigned char *data, size_t size, ElfImage *plan,
+                            WindowsImage *image, GuestAddress *bias) {
+    const void *accepted = NULL;
+    if (loader->accept && !(accepted = loader->accept(data, size, bias != NULL))) return -LINUX_ENOEXEC;
+    return map_elf(loader, data, plan, accepted, image, bias);
+}
+
+static int install_vdso(const WindowsLoader *loader, WindowsImage *image) {
+    size_t page = image->memory.page_size;
+    void *address = windows_guest_alloc(page, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (!address) return -LINUX_ENOMEM;
+    DWORD previous;
+    if (guest_vdso_build(address, page, loader->machine, loader->vdso_trap)) {
+        VirtualFree(address, 0, MEM_RELEASE);
+        return -LINUX_EACCES;
+    }
+    if (loader->prepare_vdso) loader->prepare_vdso(address, page);
+    if (!VirtualProtect(address, page, loader->vdso_protection, &previous) ||
+        ((loader->vdso_protection & 0xf0) && !FlushInstructionCache(GetCurrentProcess(), address, page))) {
+        VirtualFree(address, 0, MEM_RELEASE);
+        return -LINUX_EACCES;
+    }
+    size_t count = image->memory.region_count;
+    GuestRegion *regions = realloc(image->memory.regions, (count + 1) * sizeof(*regions));
+    if (!regions) {
+        VirtualFree(address, 0, MEM_RELEASE);
+        return -LINUX_ENOMEM;
+    }
+    image->vdso = (GuestAddress){(uintptr_t)address};
+    regions[count] = (GuestRegion){image->vdso, page, GUEST_READ | GUEST_EXEC};
+    image->memory.regions = regions;
+    image->memory.region_count = count + 1;
+    return 0;
+}
+
+int windows_image_build(const WindowsLoader *loader, KernelProgram *program, WindowsImage *image,
+                        unsigned char *stack, GuestAddress *entry, GuestAddress *sp) {
+    const KernelExec *exec = &program->exec;
+    int error = map_program_file(loader, exec->data, exec->size, &program->image, image, NULL);
+    GuestAddress interpreter_base = {0};
+    *entry = program->image.entry;
+    if (!error && program->image.interpreter) {
+        error = map_program_file(loader, program->interpreter_data, program->interpreter_size, &program->interpreter,
+                                 image, &interpreter_base);
+        *entry = program->interpreter.entry;
+    }
+    if (!error) error = install_vdso(loader, image);
+    unsigned char random[16];
+    if (!error && BCryptGenRandom(NULL, random, sizeof(random), BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0)
+        error = -LINUX_EIO;
+    if (!error && guest_initial_stack(&program->image, image->memory.stack, stack, image->memory.page_size,
+                                      interpreter_base, image->vdso, loader->hwcap, random, exec->path, exec->argc,
+                                      exec->argv, exec->envc, exec->envp, sp))
+        error = -LINUX_E2BIG;
+    return error;
+}
+
+int windows_image_exec_build(const WindowsLoader *loader, KernelProgram *program, const WindowsImage *current,
+                             WindowsImage *candidate, GuestAddress *entry, GuestAddress *sp) {
+    const GuestMemory *memory = &current->memory;
+    *candidate = (WindowsImage){.memory = {
+        .page_size = memory->page_size, .stack = memory->stack, .fixed_start = memory->fixed_start,
+        .fixed_end = memory->fixed_end, .fixed_backing = memory->fixed_backing,
+    }};
+    unsigned char *stack = calloc(1, (size_t)memory->stack.size);
+    int error = stack ? windows_image_build(loader, program, candidate, stack, entry, sp) : -LINUX_ENOMEM;
+    if (error) windows_image_release(candidate);
+    else memcpy(guest_memory_data(memory, memory->stack.start.value), stack, (size_t)memory->stack.size);
+    free(stack);
+    return error;
+}
+
+void windows_image_exec_commit(WindowsImage *image, WindowsImage *candidate, KernelProgram *program,
+                               KernelProgram *next, KernelVfs *vfs, GuestFdTable *files, KernelTask *task) {
+    windows_image_release(image);
+    *image = *candidate;
+    kernel_program_release(program);
+    *program = *next;
+    kernel_program_show(vfs, program);
+    guest_fd_close_on_exec(files);
+    kernel_signal_on_exec(task);
+}
+
+void windows_image_release(WindowsImage *image) {
+    windows_release_allocations(image->allocations);
+    if (image->vdso.value) VirtualFree((void *)(uintptr_t)image->vdso.value, 0, MEM_RELEASE);
+    for (size_t index = 0; index < image->mapped_count; ++index) {
+        WindowsMappedElf *elf = &image->mapped[index];
+        free_image_pages(elf->placed ? elf->placed : elf->base, elf->size, elf->placed != NULL);
+        elf_plan_destroy(&elf->segments);
+    }
+    free(image->memory.regions);
+}
+
+// ---- File mappings ------------------------------------------------------------------------------
+
+static unsigned linux_protection(unsigned permissions) {
+    return (permissions & GUEST_READ ? 1 : 0) | (permissions & GUEST_WRITE ? 2 : 0) |
+           (permissions & GUEST_EXEC ? 4 : 0);
+}
+
+enum { MAP_FILE_PRIVATE = 0x02, MAP_FILE_FIXED = 0x12, MAP_BSS_FIXED = 0x32 };
+
+// What a private file mapping copies from: an image file's own bytes (core/fs/imagefs.h), else a
+// copy read with pread, in `owned`.
+typedef struct {
+    const GuestFileDescription *identity;
+    const unsigned char *bytes;
+    size_t size;
+    void *owned;
+} FileContents;
+
+static int file_contents(GuestFdTable *files, int fd, FileContents *out) {
+    *out = (FileContents){0};
+    const GuestFdResource *file = guest_fd_get(files, fd);
+    if (!file) return -LINUX_EBADF;
+    out->identity = guest_fd_file(files, fd);
+    const void *bytes;
+    if (!kernel_imagefs_contents(file, &bytes, &out->size)) {
+        out->bytes = bytes;
+        return 0;
+    }
+    KernelStat status;
+    if (!file->ops || !file->ops->stat || !file->ops->pread || file->ops->stat(file->metadata, &status))
+        return -LINUX_ENODEV;
+    if ((status.mode & 0170000) != 0100000) return -LINUX_ENODEV;
+    unsigned char *copy = malloc(status.size ? (size_t)status.size : 1);
+    if (!copy) return -LINUX_ENOMEM;
+    size_t done = 0;
+    while (done < (size_t)status.size) {
+        int64_t count = file->ops->pread(file->metadata, copy + done, (size_t)status.size - done, (int64_t)done);
+        if (count < 0) {
+            free(copy);
+            return (int)count;
+        }
+        if (!count) break;
+        done += (size_t)count;
+    }
+    *out = (FileContents){.identity = out->identity, .bytes = copy, .size = done, .owned = copy};
+    return 0;
+}
+
+// A whole library for a MAP_PRIVATE mapping of its file at offset 0 that spans its image: its
+// base, or 0 when the mapping is not one (or the loader does not accept the file), for a copy.
+static int64_t map_library(const WindowsLoader *loader, WindowsImage *image, const uint64_t args[6],
+                           const FileContents *file, uint64_t size) {
+    uint64_t mask = image->memory.page_size - 1;
+    if (args[0] || args[5] || file->size < 4 || memcmp(file->bytes, "\177ELF", 4)) return 0;
+    const void *accepted = NULL;
+    if (loader->accept && !(accepted = loader->accept(file->bytes, file->size, 0))) return 0;
+    ElfImage plan;
+    if (elf_plan_library(file->bytes, file->size, loader->machine, &plan)) return 0;
+    GuestRegion first = plan.regions[0], last = plan.regions[plan.region_count - 1];
+    uint64_t high = last.start.value + last.size;
+    if (plan.region_count >= 64 || first.start.value || plan.file_segments[0].offset ||
+        args[2] != linux_protection(first.permissions) || high > UINT64_MAX - mask ||
+        size != ((high + mask) & ~mask)) {
+        elf_plan_destroy(&plan);
+        return 0;
+    }
+    int result = map_elf(loader, file->bytes, &plan, accepted, image, NULL);
+    if (result) {
+        elf_plan_destroy(&plan);
+        return result;
+    }
+    WindowsMappedElf *library = &image->mapped[image->mapped_count - 1];
+    library->file = file->identity;
+    library->segments = plan;
+    return (uintptr_t)library->base;
+}
+
+static int64_t map_file(const WindowsLoader *loader, WindowsImage *image, const uint64_t args[6],
+                        const FileContents *file) {
+    uint64_t flags = args[3];
+    uint64_t mask = image->memory.page_size - 1;
+    if (!args[1] || args[1] > SIZE_MAX - mask || (args[5] & mask)) return -LINUX_EINVAL;
+    uint64_t size = (args[1] + mask) & ~mask;
+    if (flags == MAP_FILE_PRIVATE) {
+        if ((args[2] & ~UINT64_C(3)) || args[5] >= file->size) return -LINUX_EACCES;
+        int64_t library = map_library(loader, image, args, file, size);
+        if (library) return library;
+        uint64_t request[6] = {args[0], size, 3, 0x22, 0, 0};
+        int64_t address = windows_mmap(&image->memory, &image->allocations, request);
+        if (address < 0) return address;
+        size_t available = file->size - args[5];
+        memcpy((void *)(uintptr_t)address, file->bytes + args[5], size < available ? size : available);
+        image->memory.regions[image->memory.region_count - 1].permissions &= ~GUEST_ANONYMOUS;
+        int result = windows_mprotect(&image->memory, address, size, args[2]);
+        if (!result) return address;
+        windows_munmap(&image->memory, &image->allocations, address, size);
+        return result;
+    }
+    for (size_t index = 0; index < image->mapped_count; ++index) {
+        WindowsMappedElf *library = &image->mapped[index];
+        uint64_t base = (uintptr_t)library->base;
+        if (!library->file || args[0] - base >= library->size) continue;
+        if (flags == MAP_FILE_FIXED && library->file != file->identity) return -LINUX_EACCES;
+        ElfImage *plan = &library->segments;
+        for (size_t segment = 1; segment < plan->region_count; ++segment) {
+            GuestRegion region = plan->regions[segment];
+            struct ElfFileSegment contents = plan->file_segments[segment];
+            if (args[2] != linux_protection(region.permissions)) continue;
+            uint64_t start = region.start.value & ~mask;
+            uint64_t end = (region.start.value + region.size + mask) & ~mask;
+            uint64_t offset = contents.offset & ~mask;
+            uint64_t bit = UINT64_C(1) << segment;
+            uint64_t *done = &library->file_mapped;
+            if (flags == MAP_BSS_FIXED) {
+                if (!(library->file_mapped & bit) || !(region.permissions & GUEST_WRITE)) continue;
+                start = (region.start.value + contents.size + mask) & ~mask;
+                offset = 0;
+                done = &library->bss_mapped;
+            }
+            if (!(*done & bit) && start < end && args[0] == base + start && size == end - start &&
+                args[5] == offset) {
+                *done |= bit;
+                return args[0];
+            }
+        }
+        return -LINUX_EACCES;
+    }
+    if (flags != MAP_BSS_FIXED) return -LINUX_EACCES;
+    exec_invalidate(args[0], size);
+    return windows_mmap(&image->memory, &image->allocations, args);
+}
+
+int64_t windows_image_mmap(const WindowsLoader *loader, WindowsImage *image, GuestFdTable *files,
+                           const uint64_t args[6]) {
+    uint64_t flags = args[3];
+    if (flags != MAP_FILE_PRIVATE && flags != MAP_FILE_FIXED && flags != MAP_BSS_FIXED) {
+        if ((flags & 0x10) && args[0] && args[1]) exec_invalidate(args[0], args[1]);
+        return windows_mmap(&image->memory, &image->allocations, args);
+    }
+    FileContents file = {0};
+    if (flags != MAP_BSS_FIXED) {
+        int error = file_contents(files, (int)(uint32_t)args[4], &file);
+        if (error) return error;
+    }
+    int64_t result = map_file(loader, image, args, &file);
+    free(file.owned);
+    return result;
+}
+
+// ---- The first program --------------------------------------------------------------------------
+
+int windows_image_open_program(const WindowsLoader *loader, const WindowsWorkerOptions *options, KernelFiles *files,
+                               KernelVfs *vfs, KernelProgram *program) {
+    GuestFdResource resource;
+    int error = windows_file_open(options->program, KOPEN_RDONLY, 0, NULL, files->block, &resource);
+    if (error) return error;
+    GuestFileDescription *file = guest_file_create(files->table, resource);
+    if (!file) return -LINUX_ENOMEM;
+    error = kernel_exec_file(files, file, options->argv[0], options->argc, options->argv, options->envc,
+                             options->environment, &program->exec);
+    if (!error) error = kernel_program_prepare(files, loader->machine, program);
+    if (!error) kernel_program_show(vfs, program);
+    return error;
+}

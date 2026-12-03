@@ -5,6 +5,7 @@
 #include "fork.h"
 #include "host_pipe.h"
 #include "host_file.h"
+#include "image.h"
 #include "mounts.h"
 #include "signals.h"
 #include "threads.h"
@@ -73,27 +74,6 @@ typedef struct {
 
 enum { GUEST_STACK_BYTES = 1 << 20, DISPATCH_STACK_BYTES = 1 << 16 };
 
-typedef struct {
-    unsigned char *base;
-    uint64_t low;
-    size_t size;
-#ifndef ELF_RUNTIME_X86_SHADOW
-    const RewriteProfile *profile;
-#endif
-    const GuestFileDescription *file; // the open file a library was mapped from, which identifies it
-    ElfImage segments;
-    uint64_t file_mapped, bss_mapped;
-} MappedElf;
-
-typedef struct {
-    GuestMemory memory;
-    MappedElf mapped[128];
-    size_t mapped_count;
-    WindowsAllocation *allocations;
-    GuestAddress vdso;
-    uint64_t brk;
-} WindowsImage;
-
 typedef struct WindowsThread {
 #ifdef ELF_RUNTIME_X86_SHADOW
     _Alignas(16) X86ThreadState shadow;
@@ -153,9 +133,7 @@ static const RewriteProfile *find_profile(const unsigned char *data, size_t size
 
 static DWORD protection(unsigned permissions) {
 #ifdef ELF_RUNTIME_X86_SHADOW
-    if (permissions & GUEST_WRITE) return PAGE_READWRITE;
-    if (permissions & (GUEST_READ | GUEST_EXEC)) return PAGE_READONLY;
-    return PAGE_NOACCESS;
+    return windows_image_data_protection(permissions);
 #else
     if (permissions & GUEST_EXEC) return PAGE_EXECUTE_READ;
     if (permissions & GUEST_WRITE) return PAGE_READWRITE;
@@ -164,144 +142,56 @@ static DWORD protection(unsigned permissions) {
 #endif
 }
 
-static int map_elf(const unsigned char *data, ElfImage *image,
 #ifndef ELF_RUNTIME_X86_SHADOW
-                   const RewriteProfile *profile,
-#endif
-                   WindowsImage *candidate, GuestAddress *bias) {
-    if (candidate->mapped_count == sizeof(candidate->mapped) / sizeof(candidate->mapped[0])) return -8;
-    size_t previous_count = candidate->memory.region_count;
-    size_t total = previous_count + image->region_count;
-    GuestRegion *regions = realloc(candidate->memory.regions, total * sizeof(*regions));
-    if (!regions) return -12;
-    candidate->memory.regions = regions;
-    GuestRegion *pages = regions + previous_count;
-    uint64_t mask = candidate->memory.page_size - 1;
-    uint64_t low = image->regions[0].start.value & ~mask;
-    uint64_t high = low;
-    for (size_t i = 0; i < image->region_count; ++i) {
-        GuestRegion region = image->regions[i];
-        uint64_t start = region.start.value & ~mask;
-        uint64_t end = region.start.value + region.size;
-        if (start < high || end > UINT64_MAX - mask)
-            return -8;
-        high = (end + mask) & ~mask;
-        pages[i] = (GuestRegion){{start}, high - start, region.permissions};
-    }
-    unsigned char *base = windows_guest_alloc((size_t)(high - low), MEM_RESERVE, PAGE_NOACCESS);
-    if (!base) return -12;
-#ifndef ELF_RUNTIME_X86_SHADOW
-    size_t patched = 0;
-#endif
-    for (size_t i = 0; i < image->region_count; ++i) {
-        GuestRegion region = image->regions[i];
-        unsigned char *start = base + (pages[i].start.value - low);
-        if (VirtualAlloc(start, (size_t)pages[i].size, MEM_COMMIT, PAGE_READWRITE) != start)
-            goto failure;
-        unsigned char *contents = start + (region.start.value & mask);
-        size_t size = (size_t)image->file_segments[i].size;
-        memcpy(contents, data + image->file_segments[i].offset, size);
-#ifndef ELF_RUNTIME_X86_SHADOW
-        if (region.permissions & GUEST_EXEC) {
-            uint64_t address = region.start.value;
-            for (; patched < profile->count; ++patched) {
-                const TrapSite *trap = &profile->sites[patched];
-                uint64_t site = trap->address;
-                if (site >= address + size) break;
-                if (site < address || address + size - site < trap->length)
-                    goto failure;
-                unsigned char *instruction = contents + (site - address);
-                if (memcmp(instruction, trap->bytes, trap->length))
-                    goto failure;
-                instruction[0] = 0x0f;
-                instruction[1] = 0x0b; // ud2
-            }
-        }
-#endif
-        DWORD previous;
-        if (!VirtualProtect(start, (size_t)pages[i].size, protection(region.permissions), &previous))
-            goto failure;
-#ifndef ELF_RUNTIME_X86_SHADOW
-        if ((region.permissions & GUEST_EXEC) && !FlushInstructionCache(GetCurrentProcess(), start,
-                                                                        (size_t)pages[i].size))
-            goto failure;
-#endif
-        pages[i].start.value = (uintptr_t)start;
-    }
-#ifndef ELF_RUNTIME_X86_SHADOW
-    if (patched != profile->count) goto failure;
-    candidate->mapped[candidate->mapped_count++] = (MappedElf){.base = base, .low = low,
-        .size = (size_t)(high - low), .profile = profile};
-#else
-    candidate->mapped[candidate->mapped_count++] = (MappedElf){.base = base, .low = low,
-        .size = (size_t)(high - low)};
-#endif
-    candidate->memory.region_count = total;
-    if (candidate->mapped_count == 1) candidate->brk = (uintptr_t)base + (high - low);
-    if (bias) bias->value = (uintptr_t)base - low;
-    image->entry.value = (uintptr_t)(base + (image->entry.value - low));
-    image->phdr.value = (uintptr_t)(base + (image->phdr.value - low));
-    return 0;
-failure:
-    VirtualFree(base, 0, MEM_RELEASE);
-    return -8;
-}
-
-static void release_image(WindowsImage *image) {
-    windows_release_allocations(image->allocations);
-    if (image->vdso.value) VirtualFree((void *)(uintptr_t)image->vdso.value, 0, MEM_RELEASE);
-    for (size_t index = 0; index < image->mapped_count; ++index) {
-        VirtualFree(image->mapped[index].base, 0, MEM_RELEASE);
-        elf_plan_destroy(&image->mapped[index].segments);
-    }
-    free(image->memory.regions);
-}
-
-static int install_vdso(WindowsImage *image) {
-    size_t page = image->memory.page_size;
-    void *address = windows_guest_alloc(page, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-    if (!address) return -12;
-    DWORD previous;
-#ifdef ELF_RUNTIME_X86_SHADOW
-    // The shadow translator recognizes syscall itself; the trap rewriter needs a faulting ud2.
-    const uint32_t trap = GUEST_VDSO_X86_SYSCALL;
-    const DWORD vdso_protection = PAGE_READONLY;
-#else
-    const uint32_t trap = GUEST_VDSO_X86_UD2;
-    const DWORD vdso_protection = PAGE_EXECUTE_READ;
-#endif
-    if (guest_vdso_build(address, page, GUEST_X86_64, trap) ||
-        !VirtualProtect(address, page, vdso_protection, &previous) ||
-        ((vdso_protection & PAGE_EXECUTE_READ) && !FlushInstructionCache(GetCurrentProcess(), address, page))) {
-        VirtualFree(address, 0, MEM_RELEASE);
-        return -13;
-    }
-    size_t count = image->memory.region_count;
-    GuestRegion *regions = realloc(image->memory.regions, (count + 1) * sizeof(*regions));
-    if (!regions) {
-        VirtualFree(address, 0, MEM_RELEASE);
-        return -12;
-    }
-    image->vdso = (GuestAddress){(uintptr_t)address};
-    regions[count] = (GuestRegion){image->vdso, page, GUEST_READ | GUEST_EXEC};
-    image->memory.regions = regions;
-    image->memory.region_count = count + 1;
-    return 0;
-}
-
-// Maps an ELF file the program's preparation planned (core/program.h) into `output`: the program,
-// or its interpreter with `bias` for its load bias. 0 or a negative Linux errno.
-static int map_program_file(const unsigned char *data, size_t size, ElfImage *plan, WindowsImage *output,
-                            GuestAddress *bias) {
-#ifdef ELF_RUNTIME_X86_SHADOW
-    (void)size;
-    return map_elf(data, plan, output, bias) ? -LINUX_ENOEXEC : 0;
-#else
+// WindowsLoader.accept: a file a rewrite profile describes; a program's interpreter must be one
+// profiled as an interpreter.
+static const void *accept_profiled(const unsigned char *data, size_t size, int interpreter) {
     const RewriteProfile *profile = find_profile(data, size);
-    if (!profile || (bias && !profile->interpreter)) return -LINUX_ENOEXEC;
-    return map_elf(data, plan, profile, output, bias) ? -LINUX_ENOEXEC : 0;
-#endif
+    return profile && (!interpreter || profile->interpreter) ? profile : NULL;
 }
+
+// WindowsLoader.rewrite: each site the profile lists, in address order, becomes ud2, which
+// handle_trap emulates. Fails when the bytes at a site are not the profile's.
+static int rewrite_traps(const void *accepted, const ElfImage *plan, unsigned char *contents, uint64_t low) {
+    const RewriteProfile *profile = accepted;
+    size_t patched = 0;
+    for (size_t i = 0; i < plan->region_count; ++i) {
+        GuestRegion region = plan->regions[i];
+        if (!(region.permissions & GUEST_EXEC)) continue;
+        uint64_t address = region.start.value;
+        size_t size = (size_t)plan->file_segments[i].size;
+        unsigned char *segment = contents + (address - low);
+        for (; patched < profile->count; ++patched) {
+            const TrapSite *trap = &profile->sites[patched];
+            uint64_t site = trap->address;
+            if (site >= address + size) break;
+            if (site < address || address + size - site < trap->length) return -1;
+            unsigned char *instruction = segment + (site - address);
+            if (memcmp(instruction, trap->bytes, trap->length)) return -1;
+            instruction[0] = 0x0f;
+            instruction[1] = 0x0b; // ud2
+        }
+    }
+    return patched == profile->count ? 0 : -1;
+}
+#endif
+
+// How this worker loads programs (windows/image.h). The shadow engine translates every guest page
+// and recognizes syscall itself; the trap rewriter runs guest code natively, its system calls
+// rewritten to a faulting ud2.
+static const WindowsLoader loader = {
+    .machine = GUEST_X86_64,
+    .protection = protection,
+#ifdef ELF_RUNTIME_X86_SHADOW
+    .vdso_trap = GUEST_VDSO_X86_SYSCALL,
+    .vdso_protection = PAGE_READONLY,
+#else
+    .vdso_trap = GUEST_VDSO_X86_UD2,
+    .vdso_protection = PAGE_EXECUTE_READ,
+    .accept = accept_profiled,
+    .rewrite = rewrite_traps,
+#endif
+};
 
 static int mapped(uint64_t address, size_t size, unsigned permissions);
 
@@ -381,31 +271,6 @@ static void set_entry_context(CONTEXT *context, GuestAddress entry, GuestAddress
 }
 #endif
 
-// Builds a prepared program in `candidate`, a process image with its stack and nothing else: the
-// ELF file, its interpreter, the vDSO, and the initial stack, written to `stack` (the stack's
-// contents, which the caller puts in place). The program starts at *entry with *sp.
-static int build_program(KernelProgram *program, WindowsImage *candidate, unsigned char *stack,
-                         GuestAddress *entry, GuestAddress *sp) {
-    const KernelExec *exec = &program->exec;
-    int error = map_program_file(exec->data, exec->size, &program->image, candidate, NULL);
-    GuestAddress interpreter_base = {0};
-    *entry = program->image.entry;
-    if (!error && program->image.interpreter) {
-        error = map_program_file(program->interpreter_data, program->interpreter_size, &program->interpreter,
-                                 candidate, &interpreter_base);
-        *entry = program->interpreter.entry;
-    }
-    if (!error) error = install_vdso(candidate);
-    unsigned char random[16];
-    if (!error && BCryptGenRandom(NULL, random, sizeof(random), BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0)
-        error = -LINUX_EIO;
-    if (!error && guest_initial_stack(&program->image, candidate->memory.stack, stack, candidate->memory.page_size,
-                                      interpreter_base, candidate->vdso, 0, random, exec->path, exec->argc,
-                                      exec->argv, exec->envc, exec->envp, sp))
-        error = -LINUX_E2BIG;
-    return error;
-}
-
 static int64_t become_vfork_child(KernelTask *task, uint64_t number);
 
 // execve: everything that can fail is done before the old program goes.
@@ -422,29 +287,18 @@ static int64_t exec_guest(KernelTask *task, const uint64_t args[6]) {
         kernel_program_release(&program);
         return become_vfork_child(task, 59);
     }
-    WindowsImage candidate = {.memory = {.page_size = memory->page_size, .stack = memory->stack}};
-    unsigned char *stack = error ? NULL : calloc(1, (size_t)memory->stack.size);
-    if (!error && !stack) error = -LINUX_ENOMEM;
+    WindowsImage candidate;
     GuestAddress entry, sp;
-    if (!error) error = build_program(&program, &candidate, stack, &entry, &sp);
+    if (!error) error = windows_image_exec_build(&loader, &program, &worker.image, &candidate, &entry, &sp);
     if (error) {
-        release_image(&candidate);
-        free(stack);
         kernel_program_release(&program);
         return error;
     }
-    memcpy((void *)(uintptr_t)memory->stack.start.value, stack, (size_t)memory->stack.size);
-    free(stack);
 #ifdef ELF_RUNTIME_X86_SHADOW
     x86_shadow_reset_all();
 #endif
-    release_image(&worker.image);
-    worker.image = candidate;
-    kernel_program_release(&worker.program);
-    worker.program = program;
-    kernel_program_show(&worker.mounts.vfs, &worker.program);
-    guest_fd_close_on_exec(&worker.files);
-    kernel_signal_on_exec(task);
+    windows_image_exec_commit(&worker.image, &candidate, &worker.program, &program, &worker.mounts.vfs,
+                              &worker.files, task);
     active->fs_base = 0;
     active->guest.clear_tid = 0;
 #ifdef ELF_RUNTIME_X86_SHADOW
@@ -611,167 +465,6 @@ static int64_t clone_thread(const uint64_t args[6]) {
     return tid;
 }
 
-static unsigned linux_protection(unsigned protection) {
-    return (protection & GUEST_READ ? 1 : 0) | (protection & GUEST_WRITE ? 2 : 0) |
-           (protection & GUEST_EXEC ? 4 : 0);
-}
-
-enum { MAP_FILE_PRIVATE = 0x02, MAP_FILE_FIXED = 0x12, MAP_BSS_FIXED = 0x32 };
-
-// What a private file mapping copies from: an image file's own bytes (core/fs/imagefs.h), else a
-// copy read with pread, in `owned`.
-typedef struct {
-    const GuestFileDescription *identity;
-    const unsigned char *bytes;
-    size_t size;
-    void *owned;
-} FileContents;
-
-static int file_contents(int fd, FileContents *out) {
-    *out = (FileContents){0};
-    const GuestFdResource *file = guest_fd_get(&worker.files, fd);
-    if (!file) return -LINUX_EBADF;
-    out->identity = guest_fd_file(&worker.files, fd);
-    const void *bytes;
-    if (!kernel_imagefs_contents(file, &bytes, &out->size)) {
-        out->bytes = bytes;
-        return 0;
-    }
-    KernelStat status;
-    if (!file->ops || !file->ops->stat || !file->ops->pread || file->ops->stat(file->metadata, &status))
-        return -LINUX_ENODEV;
-    if ((status.mode & 0170000) != 0100000) return -LINUX_ENODEV;
-    unsigned char *copy = malloc(status.size ? (size_t)status.size : 1);
-    if (!copy) return -LINUX_ENOMEM;
-    size_t done = 0;
-    while (done < (size_t)status.size) {
-        int64_t count = file->ops->pread(file->metadata, copy + done, (size_t)status.size - done, (int64_t)done);
-        if (count < 0) {
-            free(copy);
-            return (int)count;
-        }
-        if (!count) break;
-        done += (size_t)count;
-    }
-    *out = (FileContents){.identity = out->identity, .bytes = copy, .size = done, .owned = copy};
-    return 0;
-}
-
-// The private file mappings an ELF loader makes: a whole library at once (map_elf), then the
-// MAP_FIXED segments and bss it asks for, which are already there.
-static int64_t map_file(const uint64_t args[6], const FileContents *file) {
-    WindowsImage *image = &worker.image;
-    uint64_t flags = args[3];
-    uint64_t mask = image->memory.page_size - 1;
-    if (!args[1] || args[1] > SIZE_MAX - mask || (args[5] & mask)) return -22;
-    uint64_t size = (args[1] + mask) & ~mask;
-    if (flags == MAP_FILE_PRIVATE) {
-        if ((args[2] & ~UINT64_C(3)) || args[5] >= file->size) return -13;
-#ifdef ELF_RUNTIME_X86_SHADOW
-        int is_elf = !args[0] && !args[5] && file->size >= 4 && !memcmp(file->bytes, "\177ELF", 4);
-        if (is_elf) {
-            ElfImage plan;
-            const char *error = elf_plan_library(file->bytes, file->size, GUEST_X86_64, &plan);
-            if (!error) {
-                GuestRegion first = plan.regions[0], last = plan.regions[plan.region_count - 1];
-                uint64_t high = last.start.value + last.size;
-                if (plan.region_count < 64 && !first.start.value && !plan.file_segments[0].offset &&
-                    args[2] == linux_protection(first.permissions) && high <= UINT64_MAX - mask &&
-                    size == ((high + mask) & ~mask)) {
-                    int result = map_elf(file->bytes, &plan, image, NULL);
-                    if (result) { elf_plan_destroy(&plan); return result; }
-                    MappedElf *library = &image->mapped[image->mapped_count - 1];
-                    library->file = file->identity;
-                    library->segments = plan;
-                    return (uintptr_t)library->base;
-                }
-                elf_plan_destroy(&plan);
-            }
-        }
-#else
-        const RewriteProfile *profile = !args[0] && !args[5] && file->size >= 4 &&
-            !memcmp(file->bytes, "\177ELF", 4) ? find_profile(file->bytes, file->size) : NULL;
-        if (profile) {
-            ElfImage plan;
-            const char *error = elf_plan_library(file->bytes, file->size, GUEST_X86_64, &plan);
-            if (error) return -8;
-            GuestRegion first = plan.regions[0], last = plan.regions[plan.region_count - 1];
-            uint64_t high = last.start.value + last.size;
-            if (plan.region_count < 64 && !first.start.value && !plan.file_segments[0].offset &&
-                args[2] == linux_protection(first.permissions) && high <= UINT64_MAX - mask &&
-                size == ((high + mask) & ~mask)) {
-                int result = map_elf(file->bytes, &plan, profile, image, NULL);
-                if (result) { elf_plan_destroy(&plan); return result; }
-                MappedElf *library = &image->mapped[image->mapped_count - 1];
-                library->file = file->identity;
-                library->segments = plan;
-                return (uintptr_t)library->base;
-            }
-            elf_plan_destroy(&plan);
-        }
-#endif
-        uint64_t request[6] = {args[0], size, 3, 0x22, 0, 0};
-        int64_t address = windows_mmap(&image->memory, &image->allocations, request);
-        if (address < 0) return address;
-        size_t available = file->size - args[5];
-        memcpy((void *)(uintptr_t)address, file->bytes + args[5], size < available ? size : available);
-        image->memory.regions[image->memory.region_count - 1].permissions &= ~GUEST_ANONYMOUS;
-        int result = windows_mprotect(&image->memory, address, size, args[2]);
-        if (!result) return address;
-        windows_munmap(&image->memory, &image->allocations, address, size);
-        return result;
-    }
-    for (size_t index = 0; index < image->mapped_count; ++index) {
-        MappedElf *library = &image->mapped[index];
-        uint64_t base = (uintptr_t)library->base;
-        if (!library->file || args[0] - base >= library->size) continue;
-        if (flags == MAP_FILE_FIXED && library->file != file->identity) return -13;
-        ElfImage *plan = &library->segments;
-        for (size_t segment = 1; segment < plan->region_count; ++segment) {
-            GuestRegion region = plan->regions[segment];
-            struct ElfFileSegment contents = plan->file_segments[segment];
-            if (args[2] != linux_protection(region.permissions)) continue;
-            uint64_t start = region.start.value & ~mask;
-            uint64_t end = (region.start.value + region.size + mask) & ~mask;
-            uint64_t offset = contents.offset & ~mask;
-            uint64_t bit = UINT64_C(1) << segment;
-            uint64_t *done = &library->file_mapped;
-            if (flags == MAP_BSS_FIXED) {
-                if (!(library->file_mapped & bit) || !(region.permissions & GUEST_WRITE)) continue;
-                start = (region.start.value + contents.size + mask) & ~mask;
-                offset = 0;
-                done = &library->bss_mapped;
-            }
-            if (!(*done & bit) && start < end && args[0] == base + start &&
-                size == end - start && args[5] == offset) {
-                *done |= bit;
-                return args[0];
-            }
-        }
-        return -13;
-    }
-    if (flags != MAP_BSS_FIXED) return -13;
-    exec_invalidate(args[0], size);
-    return windows_mmap(&image->memory, &image->allocations, args);
-}
-
-static int64_t mmap_guest(const uint64_t args[6]) {
-    uint64_t flags = args[3];
-    if (flags != MAP_FILE_PRIVATE && flags != MAP_FILE_FIXED && flags != MAP_BSS_FIXED) {
-        if ((flags & 0x10) && args[0] && args[1])
-            exec_invalidate(args[0], args[1]);
-        return windows_mmap(&worker.image.memory, &worker.image.allocations, args);
-    }
-    FileContents file = {0};
-    if (flags != MAP_BSS_FIXED) {
-        int error = file_contents((int)(uint32_t)args[4], &file);
-        if (error) return error;
-    }
-    int64_t result = map_file(args, &file);
-    free(file.owned);
-    return result;
-}
-
 static int64_t guest_random(const uint64_t args[6]) {
     if (args[2] & ~UINT64_C(7)) return -22;
     size_t size = args[1] > 256 * 1024 ? 256 * 1024 : (size_t)args[1];
@@ -921,7 +614,7 @@ static int64_t spawn_child(KernelTask *task, const GuestContext *regs, uint64_t 
     strcpy(process.program_path, exec->program);
     strcpy(process.cwd, worker.kernel_files.cwd.path);
     for (size_t index = 0; index < worker.image.mapped_count; ++index) {
-        const MappedElf *elf = &worker.image.mapped[index];
+        const WindowsMappedElf *elf = &worker.image.mapped[index];
         process.mapped[index].base = (uintptr_t)elf->base;
         process.mapped[index].low = elf->low;
         process.mapped[index].size = elf->size;
@@ -1055,7 +748,7 @@ static const char *restore_fork(const WindowsSnapshotView *view, const ForkThrea
     worker.image.vdso = (GuestAddress){process->vdso};
     worker.image.mapped_count = process->mapped_count;
     for (size_t index = 0; index < process->mapped_count; ++index)
-        worker.image.mapped[index] = (MappedElf){.base = (unsigned char *)(uintptr_t)process->mapped[index].base,
+        worker.image.mapped[index] = (WindowsMappedElf){.base = (unsigned char *)(uintptr_t)process->mapped[index].base,
                                                  .low = process->mapped[index].low,
                                                  .size = (size_t)process->mapped[index].size};
     const uint64_t (*allocations)[2] = windows_snapshot_find(view, PART_ALLOCATIONS, &size);
@@ -1134,7 +827,7 @@ static int64_t operation(KernelTask *task, GuestOperation op, const uint64_t arg
     case GUEST_ARCH_PRCTL: return arch_prctl(args[0], args[1]);
     case GUEST_CLONE_THREAD: return clone_thread(args);
     case GUEST_FUTEX: return futex_guest(args);
-    case GUEST_MMAP: return mmap_guest(args);
+    case GUEST_MMAP: return windows_image_mmap(&loader, &worker.image, &worker.files, args);
     case GUEST_MPROTECT:
         exec_invalidate(args[0], args[1]);
         return windows_mprotect(&worker.image.memory, args[0], args[1], args[2]);
@@ -1438,14 +1131,15 @@ static const TrapSite *find_trap(uintptr_t pc) {
     static const TrapSite vdso_syscall = {.kind = TRAP_SYSCALL, .length = 2};
     if (guest_vdso_trap(worker.image.vdso, GUEST_X86_64, pc)) return &vdso_syscall;
     for (size_t index = 0; index < worker.image.mapped_count; ++index) {
-        const MappedElf *elf = &worker.image.mapped[index];
+        const WindowsMappedElf *elf = &worker.image.mapped[index];
         uintptr_t base = (uintptr_t)elf->base;
         if (pc < base || pc - base >= elf->size) continue;
         uint64_t address = pc - base + elf->low;
-        size_t low = 0, high = elf->profile->count;
+        const RewriteProfile *profile = elf->accepted; // accept_profiled
+        size_t low = 0, high = profile->count;
         while (low < high) {
             size_t middle = low + (high - low) / 2;
-            const TrapSite *trap = &elf->profile->sites[middle];
+            const TrapSite *trap = &profile->sites[middle];
             if (trap->address == address) return trap;
             if (trap->address < address) low = middle + 1;
             else high = middle;
@@ -1553,7 +1247,7 @@ static int start_guest(void) {
     GuestMemory *memory = &worker.image.memory;
     memory->stack = (GuestRegion){{(uintptr_t)guest_stack}, GUEST_STACK_BYTES, GUEST_READ | GUEST_WRITE};
     GuestAddress entry, sp;
-    int error = build_program(&worker.program, &worker.image, guest_stack, &entry, &sp);
+    int error = windows_image_build(&loader, &worker.program, &worker.image, guest_stack, &entry, &sp);
     if (error == -LINUX_E2BIG) return reject("guest arguments exceed stack capacity");
     if (error) return reject("cannot load the program into the x86-64 guest");
     worker.process = (KernelProcess){.machine = GUEST_X86_64, .pid = (int32_t)GetCurrentProcessId(),
@@ -1616,35 +1310,19 @@ int windows_run_worker(const WindowsWorkerOptions *options) {
     worker.image.memory.page_size = system.dwPageSize;
     if (worker.image.memory.page_size != 4096) return reject("x86-64 worker requires 4 KiB native pages");
 
-    WindowsMounts *mounts = &worker.mounts;
-    mounts->rootfs = options->rootfs != INVALID_HANDLE_VALUE ? options->rootfs : NULL;
-    const char *failure = NULL;
-    if (options->interpreter != INVALID_HANDLE_VALUE)
-        failure = windows_mounts_bind_file(mounts, options->interpreter, options->interpreter_path);
-    if (!failure && options->replacement != INVALID_HANDLE_VALUE)
-        failure = windows_mounts_bind_file(mounts, options->replacement, options->replacement_path);
-    if (!failure && options->mount.guest_path)
-        failure = windows_mounts_host_directory(mounts, options->mount.root, options->mount.guest_path,
-                                                options->mount.read_only);
+    const char *failure = windows_mounts_from_options(&worker.mounts, options);
     open_descriptor_table();
     if (!failure) failure = mount_file_systems();
     if (failure) return reject(failure);
     if (windows_files_install_standard(&worker.files, &io_block_hooks))
         return reject("cannot duplicate worker standard streams");
 
-    // The program, which the worker was handed open, runs as execveat(fd, "") runs one.
-    GuestFdResource resource;
-    int error = windows_file_open(options->program, KOPEN_RDONLY, 0, NULL, &io_block_hooks, &resource);
-    GuestFileDescription *program = error ? NULL : guest_file_create(&worker.files, resource);
-    if (!program) return reject("cannot open the guest program");
-    error = kernel_exec_file(&worker.kernel_files, program, options->argv[0], options->argc, options->argv,
-                             options->envc, options->environment, &worker.program.exec);
-    if (!error) error = kernel_program_prepare(&worker.kernel_files, GUEST_X86_64, &worker.program);
+    int error = windows_image_open_program(&loader, options, &worker.kernel_files, &worker.mounts.vfs,
+                                           &worker.program);
     if (error) {
         char message[64];
         snprintf(message, sizeof(message), "cannot run the guest program (Linux errno %d)", -error);
         return reject(message);
     }
-    kernel_program_show(&worker.mounts.vfs, &worker.program);
     return start_guest();
 }
