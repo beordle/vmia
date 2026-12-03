@@ -1,7 +1,7 @@
 #include "fd_events.h"
-#include "guest_code.h"
 #include "darwin_guest.h"
 #include "../core/errno_map.h"
+#include "../core/exec_hooks.h"
 #include "../core/signal.h"
 #include "../core/socket.h"
 
@@ -363,14 +363,14 @@ static int64_t poll_files(GuestPollFd *fds, size_t count, int64_t *remaining) {
         int milliseconds = invalid ? 0 : *remaining < 0 ? -1 : rounded_ms > INT_MAX ? INT_MAX : (int)rounded_ms;
         uint64_t start = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
         if (milliseconds) {
-            guest_code_host_block();
+            exec_host_block();
             pthread_mutex_unlock(events.lock);
         }
         result = poll(native, (nfds_t)(2 * count), milliseconds);
         error = errno;
         if (milliseconds) {
             pthread_mutex_lock(events.lock);
-            guest_code_host_unblock();
+            exec_host_unblock();
         }
         if (*remaining > 0) {
             uint64_t elapsed = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - start;
@@ -444,12 +444,12 @@ static int64_t epoll_wait(int fd, GuestFdEvent *output, size_t capacity, int mil
             uint64_t remaining = deadline > now ? deadline - now : 0;
             timeout = (struct timespec){remaining / 1000000000, remaining % 1000000000};
         }
-        guest_code_host_block();
+        exec_host_block();
         pthread_mutex_unlock(events.lock);
         int count = kevent(queue->queue, NULL, 0, native, (int)capacity, milliseconds < 0 ? NULL : &timeout);
         int error = errno;
         pthread_mutex_lock(events.lock);
-        guest_code_host_unblock();
+        exec_host_unblock();
         if (count <= 0) {
             if (count < 0) ready = -darwin_linux_errno(error);
             break;
@@ -683,12 +683,12 @@ static int64_t timer_read(EventTimer *timer, GuestAddress address) {
         }
         if (timer->nonblocking) return -11;
         struct pollfd wait = {timer->queue, POLLIN, 0};
-        guest_code_host_block();
+        exec_host_block();
         pthread_mutex_unlock(events.lock);
         int result = poll(&wait, 1, -1);
         int error = errno;
         pthread_mutex_lock(events.lock);
-        guest_code_host_unblock();
+        exec_host_unblock();
         if (result < 0) return -darwin_linux_errno(error);
     }
 }
@@ -708,9 +708,9 @@ int64_t darwin_event_io(GuestFdResource resource, GuestAddress address, size_t s
         GuestEventCounter next = counter->state;
         result = writing ? guest_event_counter_write(&next, value) : guest_event_counter_read(&next, &value);
         if (result == -11 && !counter->nonblocking) {
-            guest_code_host_block();
+            exec_host_block();
             int error = pthread_cond_wait(&counter->changed, events.lock);
-            guest_code_host_unblock();
+            exec_host_unblock();
             if (error) { result = -darwin_linux_errno(error); break; }
             continue;
         }

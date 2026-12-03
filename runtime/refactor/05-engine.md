@@ -31,7 +31,7 @@
 | syscall 入口 | `aarch64_shadow_handle_syscall` | 同名 | 阶段 4 之后应当相同 |
 | 故障入口 | `fn_signal_handler`（1606） | `win_veh_handler`（565） | 宿主的故障上报方式 |
 
-`windows/x86_shadow.c` 的形态最接近目标：它已经是一个独立模块，对外只有 `x86_shadow_init`、`x86_shadow_lookup_or_translate`、`x86_shadow_invalidate_range`、`x86_shadow_reset_all`、`x86_shadow_handle_veh`、`x86_shadow_stats` 六个函数。但它直接调用 Win32 接口，并且它的进入汇编 `arch/x86_64/shadow_entry.S:120`、`210` 用 `gs:[0x30]` 取 Windows 的 TEB 来找线程状态。
+`windows/x86_shadow.c` 的形态最接近目标：它已经是一个独立模块，对外只有 `x86_shadow_init`、`x86_shadow_lookup_or_translate`、`x86_shadow_reset_all`、`x86_shadow_handle_veh`、`x86_shadow_stats` 五个函数，失效经 1.2 的 `ExecHooks`。但它直接调用 Win32 接口，并且它的进入汇编 `arch/x86_64/shadow_entry.S:120`、`210` 用 `gs:[0x30]` 取 Windows 的 TEB 来找线程状态。
 
 `fixed_native.c` 里除了引擎适配，还有三类不属于引擎的内容。它们在阶段 4 已经迁走，这里列出来是为了确认本阶段开始时它们确实不在了：
 

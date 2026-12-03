@@ -1,6 +1,7 @@
 #ifndef ELF_RUNTIME_MACOS_GUEST_CODE_H
 #define ELF_RUNTIME_MACOS_GUEST_CODE_H
 
+#include "../core/exec_hooks.h"
 #include "../core/guest.h"
 
 enum {
@@ -33,6 +34,8 @@ void guest_code_host_enter(void);
 void guest_code_host_leave(void);
 void guest_code_host_block(void);
 void guest_code_host_unblock(void);
+// Hooks of this backend; the worker registers them at start (core/exec_hooks.h).
+extern const ExecHooks guest_code_exec_hooks;
 int guest_code_write_fault(const GuestMemory *memory, uintptr_t address);
 // Publication is serialized by the worker process lock. Signal handlers may
 // look up a published PC. Published generations are immutable until exec.

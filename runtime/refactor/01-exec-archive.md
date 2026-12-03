@@ -77,53 +77,53 @@
 
 同时按 `PERFORMANCE_HANDOFF.md` 的命令测一个静态 PIE 负载在路径 4 和路径 5 下的耗时。
 
-**闸门条件。** 表中"预期通过"的用例全部通过。不满足就停下来报告，不要继续 1.2。"待确认"的用例如果失败，记录失败原因，在 1.5 决定是改写用例还是随路径 4 归档。
+**闸门条件。** 表中"预期通过"的用例全部通过。不满足就停下来报告，不要继续 1.3。（1.2 是不改行为的解耦，不依赖这个闸门，可以先做。）"待确认"的用例如果失败，记录失败原因，在 1.5 决定是改写用例还是随路径 4 归档。
 
 **完成标准。** 默认构建下，任何 ELF 启动都进入 `fixed_native_run`。路径 1 到 4 的代码还在，但默认构建下已不可达（路径 2 和 3 仍可通过环境变量进入）。
 
 ### 1.2 定义执行后端钩子，解开 `guest_code` 的转发
 
-**做什么。** 新增 `core/exec_hooks.h`：
+**状态：已完成。** 不依赖 1.1 的闸门：只把直接调用换成间接调用，不改行为。
+
+**接口。** `core/exec_hooks.h`、`core/exec_hooks.c`（清单 `core` 节）：
 
 ```c
-// 执行后端向内核层暴露的回调。平台在选定后端后填写一次。
 typedef struct ExecHooks {
-    // guest 可执行映射的内容或权限变了，后端丢弃这段范围内的翻译结果。
-    void (*invalidate)(uint64_t start, size_t size);
-    // 当前线程从 guest 代码进入宿主代码，以及返回。
-    void (*host_enter)(void);
-    void (*host_leave)(void);
-    // 当前线程即将在宿主里阻塞，以及阻塞结束。持有进程锁时调用。
-    void (*host_block)(void);
+    void (*invalidate)(uint64_t start, size_t size);  // guest 内存内容或权限变了
+    void (*host_block)(void);                         // 当前线程将在宿主里阻塞（持进程锁）
     void (*host_unblock)(void);
+    int (*thread_signal_pending)(void);               // 后端自己持有、内核信号状态还看不到的线程信号
+    int translates_all;                               // guest 代码只从翻译结果执行
 } ExecHooks;
-
-void exec_hooks_set(const ExecHooks *hooks);
+void exec_hooks_set(const ExecHooks *hooks);          // NULL 恢复空操作
 const ExecHooks *exec_hooks(void);
+// 调用方用 exec_invalidate()、exec_host_block()、exec_host_unblock()
 ```
 
-然后把下列调用点改为经过 `exec_hooks()`：
+与早先草稿的差别，以及原因：
 
-| 现在的调用 | 位置 |
-| --- | --- |
-| `guest_code_host_block`、`guest_code_host_unblock` | `darwin_guest.c:159/164`、`286/291`、`1197/1202`、`1535/1540`、`2201/2206`、`2303/2309`、`2371/2376`、`2499/2503`；`fd_events.c:366/373`、`447/452`、`686/691`、`711/713`；`guest_futex.c:22`、`29` |
-| `guest_code_invalidate`（同时也调用 `fixed_native_invalidate` 的地方一并处理） | `darwin_guest.c:1954`、`2053`、`2133`、`2322` |
-| Windows x64 的 `x86_shadow` 失效调用 | `windows/worker.c:543`、`641`、`743`、`846`、`1361`、`1371`、`1379` |
-| Windows ARM64 的失效调用 | `windows/aarch64_worker.c:439-455` |
+- **没有 `host_enter`、`host_leave`。** 它们只在后端自己的 syscall 分发里调用（`worker.c` 的 `dispatch_syscall`、`fixed_native.c` 的分发），内核层从不调用，不属于后端对内核的接口。
+- **增加了 `thread_signal_pending` 和 `translates_all`。** `darwin_guest.c` 原来直接调用 `fixed_native_has_thread_pending()`（三处阻塞等待）和 `fixed_native_active()`（`is_translated_memory`），不收进钩子就去不掉对 `fixed_native.h` 的依赖。前者在阶段 2 移入任务的信号状态，后者在阶段 5 成为 `Engine` 的能力标志。
 
-macOS 侧在 `main` 里按当前路径注册：路径 5 注册 `fixed_native_*`，其余路径注册 `guest_code_*`。`guest_code.c:208-224` 的转发逻辑随之删除。
+**注册时机：后端激活时，而不是在 `main` 里注册一次。** macOS 的执行路径会在运行时切换：路径 1 到 4 的进程 `execve` 时可以进入 `fixed_native_run`（`worker.c` 的 `replace_program` 和 `run_guest`）。所以：
 
-**不改行为。** 这一步只是把直接调用换成间接调用。
+- `worker.c` 的 `main` 先注册 `guest_code_exec_hooks`（`guest_code.c`）。
+- `fixed_native_run` 在置 `engine.active = 1` 的地方注册自己的钩子。此时进程只有一个 guest 线程（`execve` 的前提），注册不需要同步。
+- 原来两处失效都无条件调用，现在只调用当前后端的。这与原行为一致：切到 `fixed_native` 之前 `remove_program` 已经调用 `guest_code_reset`，`guest_code_invalidate` 在 `code.entries` 为 0 时什么也不做。
+- Windows x64 影子引擎在 `x86_shadow_init` 里注册。`windows/worker.c` 里六处包在 `#ifdef ELF_RUNTIME_X86_SHADOW` 里的 `x86_shadow_invalidate_range` 改为无条件的 `exec_invalidate`；静态改写构建不注册，钩子为空操作，与原来编译掉的效果相同。`x86_shadow_invalidate_range` 不再导出。
+- Windows ARM64 不改：`aarch64_worker.c` 的 `invalidate_range_locked` 是同一文件里引擎自己的调用，内核层不经过它。阶段 5 把引擎拆出时再接入。
 
-**与目标架构的关系。** `ExecHooks` 是 `Engine` 接口（见 [ARCHITECTURE.md](ARCHITECTURE.md)）的前身，只包含本阶段解开依赖所需的五个函数。它在这里是全局注册、无参数的，因为进程对象和线程对象要到阶段 2 才存在。后续的演进是固定的，不需要重新设计：
+`fixed_native.c` 的 `invalidate`、`host_*`、`has_thread_pending` 改为 `static`，只经钩子表暴露；`guest_code.c:208-224` 的转发删除。
+
+**结果。** `fd_events.c`、`guest_futex.c` 不再包含 `guest_code.h`；`darwin_guest.c` 不再包含 `fixed_native.h`。`darwin_guest.c` 仍包含 `guest_code.h`（只为 `guest_code_available`）和 `guest_jit.h`，留到 1.3。
+
+**与目标架构的关系。** `ExecHooks` 是 `Engine` 接口（见 [ARCHITECTURE.md](ARCHITECTURE.md)）的前身。它现在是全局注册、无参数的，因为进程对象和线程对象要到阶段 2 才存在。后续演进：
 
 | 阶段 | 变化 |
 | --- | --- |
-| 2.6 | 全局的 `exec_hooks()` 改为 `process->engine`，函数加上 `KernelTask *` 或 `KernelProcess *` 参数，改名为 `Engine` |
+| 2.6 | 全局的 `exec_hooks()` 改为 `process->engine`，函数加上 `KernelTask *` 或 `KernelProcess *` 参数，改名为 `Engine`；`thread_signal_pending` 并入任务的信号状态后删除 |
 | 4b、4d | 增加 `context_get`、`context_set`、`kick` |
-| 5.2 | 增加 `load`、`run`、`reset`，实现移入 `engine/shadow/` |
-
-**完成标准。** `darwin_guest.c`、`fd_events.c`、`guest_futex.c` 不再包含 `guest_code.h` 和 `fixed_native.h`（`guest_code_available`，`darwin_guest.c:1810`，以及 `guest_jit_*` 的 12 处调用留到 1.3 处理）。
+| 5.2 | 增加 `load`、`run`、`reset`，实现移入 `engine/shadow/`；`translates_all` 成为能力标志，`windows/memory.c` 里按 `ELF_RUNTIME_X86_SHADOW` 区分的权限规则改为读它 |
 
 ### 1.3 归档 macOS 的路径 1 到 4
 

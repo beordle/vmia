@@ -205,7 +205,7 @@ zig 自带的 macOS 头文件不含上面三个 SDK 头文件。**实际做法�
 
 后两个任务需要测试用的 rootfs 和 ELF，它们的来源待确认（`tests/elf-runtime/` 里哪些可以在 CI 上现场构建）。如果一时无法在 CI 上准备好，先只启用 `check`，并在 `BASELINE.md` 里写明"macOS 和 Windows 任务未启用"。不要启用一个总是跳过全部用例的任务。
 
-`macos` 任务顺带解决 0.2 里"没有 SDK 时 `darwin_guest.c` 和 `fixed_native.c` 得不到编译检查"的问题。
+`darwin_guest.c` 和 `fixed_native.c` 的编译检查已经由检查 B 和 G 借助 `tools/macos-sdk-stubs` 完成，不再依赖 `macos` 任务；`macos` 任务的价值在于真正运行。
 
 **状态。** `.github/workflows/runtime.yml` 已加入 `check` 任务：交叉编译检查、单元测试，以及单元测试在 clang、ASan 加 UBSan、TSan 下的三次运行。`macos` 和 `windows` 任务没有启用，原因同上。
 

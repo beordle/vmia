@@ -9,9 +9,9 @@
 
 extern X86BlockEntry x86_shadow_table[X86_TABLE_SIZE];
 
+// Also registers this backend's ExecHooks (core/exec_hooks.h); invalidation goes through them.
 int x86_shadow_init(GuestMemory *memory, SRWLOCK *memory_lock, int trace);
 uintptr_t x86_shadow_lookup_or_translate(uint64_t guest_rip);
-void x86_shadow_invalidate_range(uint64_t start, uint64_t size);
 void x86_shadow_reset_all(void);
 LONG WINAPI x86_shadow_handle_veh(EXCEPTION_POINTERS *exception);
 

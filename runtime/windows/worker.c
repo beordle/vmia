@@ -7,6 +7,7 @@
 #include "../core/abi_wire.h"
 #include "../core/epoll.h"
 #include "../core/errno_map.h"
+#include "../core/exec_hooks.h"
 #include "../core/file_io.h"
 #include "../core/futex.h"
 #include "../core/guest.h"
@@ -637,9 +638,7 @@ static int unmap_guest(uint64_t start, uint64_t size) {
     size = (size + mask) & ~mask;
     if (kernel_futex_has_waiter_in_range(&worker.futex, start, size))
         return -LINUX_EBUSY;
-#ifdef ELF_RUNTIME_X86_SHADOW
-    x86_shadow_invalidate_range(start, size);
-#endif
+    exec_invalidate(start, size);
     return windows_munmap(&worker.image.memory, &worker.image.allocations, start, size);
 }
 
@@ -739,10 +738,8 @@ static int64_t mmap_guest(const uint64_t args[6]) {
     WindowsImage *image = &worker.image;
     uint64_t flags = args[3];
     if (flags != FILE_PRIVATE && flags != FILE_FIXED && flags != BSS_FIXED) {
-#ifdef ELF_RUNTIME_X86_SHADOW
         if ((flags & 0x10) && args[0] && args[1])
-            x86_shadow_invalidate_range(args[0], args[1]);
-#endif
+            exec_invalidate(args[0], args[1]);
         return windows_mmap(&image->memory, &image->allocations, args);
     }
 
@@ -841,11 +838,9 @@ static int64_t mmap_guest(const uint64_t args[6]) {
         }
         return -13;
     }
-    return flags == BSS_FIXED ? (
-#ifdef ELF_RUNTIME_X86_SHADOW
-        x86_shadow_invalidate_range(args[0], size),
-#endif
-        windows_mmap(&image->memory, &image->allocations, args)) : -13;
+    if (flags != BSS_FIXED) return -13;
+    exec_invalidate(args[0], size);
+    return windows_mmap(&image->memory, &image->allocations, args);
 }
 
 static int path_argument_norm(uint64_t dir, uint64_t address, char abs_path[EXEC_PATH_MAX], int *dir_req) {
@@ -1357,9 +1352,7 @@ static int64_t operation(GuestOperation op, const uint64_t args[6]) {
     case GUEST_FUTEX: return futex_guest(args);
     case GUEST_MMAP: return mmap_guest(args);
     case GUEST_MPROTECT:
-#ifdef ELF_RUNTIME_X86_SHADOW
-        x86_shadow_invalidate_range(args[0], args[1]);
-#endif
+        exec_invalidate(args[0], args[1]);
         return windows_mprotect(&worker.image.memory, args[0], args[1], args[2]);
     case GUEST_MUNMAP: return unmap_guest(args[0], args[1]);
     case GUEST_MREMAP: {
@@ -1367,17 +1360,13 @@ static int64_t operation(GuestOperation op, const uint64_t args[6]) {
         uint64_t a_old = args[1] <= SIZE_MAX - mask ? ((args[1] + mask) & ~mask) : args[1];
         if (a_old && kernel_futex_has_waiter_in_range(&worker.futex, args[0], a_old))
             return -LINUX_EBUSY;
-#ifdef ELF_RUNTIME_X86_SHADOW
-        if (args[1]) x86_shadow_invalidate_range(args[0], args[1]);
-#endif
+        if (args[1]) exec_invalidate(args[0], args[1]);
         return windows_mremap(&worker.image.memory, &worker.image.allocations, args);
     }
     case GUEST_BRK: return worker.image.brk;
     case GUEST_GETRANDOM: return guest_random(args);
     case GUEST_MADVISE:
-#ifdef ELF_RUNTIME_X86_SHADOW
-        if (args[2] == 4) x86_shadow_invalidate_range(args[0], args[1]);
-#endif
+        if (args[2] == 4) exec_invalidate(args[0], args[1]);
         return windows_madvise(&worker.image.memory, args[0], args[1], args[2]);
     case GUEST_CLOCK_GETTIME: case GUEST_CLOCK_GETRES: case GUEST_GETTIMEOFDAY: case GUEST_TIME:
         return linux_clock_operation(&worker.image.memory, op, args, windows_sample_clock);

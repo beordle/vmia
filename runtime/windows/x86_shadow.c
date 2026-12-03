@@ -1,4 +1,5 @@
 #include "x86_shadow.h"
+#include "../core/exec_hooks.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -161,6 +162,10 @@ static int find_exec_region(uint64_t guest_rip, size_t *avail_bytes, unsigned *p
     return 0;
 }
 
+static void invalidate_range(uint64_t start, size_t size);
+static void no_op(void) {}
+static int no_signal(void) { return 0; }
+
 int x86_shadow_init(GuestMemory *memory, SRWLOCK *memory_lock, int trace) {
     memset(&engine, 0, sizeof(engine));
     memset(x86_shadow_table, 0, sizeof(x86_shadow_table));
@@ -168,6 +173,14 @@ int x86_shadow_init(GuestMemory *memory, SRWLOCK *memory_lock, int trace) {
     engine.memory_lock = memory_lock;
     engine.trace = trace;
     InitializeSRWLock(&engine.lock);
+    static const ExecHooks hooks = {
+        .invalidate = invalidate_range,
+        .host_block = no_op,
+        .host_unblock = no_op,
+        .thread_signal_pending = no_signal,
+        .translates_all = 1,
+    };
+    exec_hooks_set(&hooks);
     return 0;
 }
 
@@ -394,7 +407,7 @@ static void invalidate_range_locked(uint64_t start, uint64_t size) {
     }
 }
 
-void x86_shadow_invalidate_range(uint64_t start, uint64_t size) {
+static void invalidate_range(uint64_t start, size_t size) {
     AcquireSRWLockExclusive(&engine.lock);
     invalidate_range_locked(start, size);
     ReleaseSRWLockExclusive(&engine.lock);

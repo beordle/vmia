@@ -1,5 +1,6 @@
 #include "fixed_native.h"
 #include "../arch/aarch64/shadow_emit.h"
+#include "../core/exec_hooks.h"
 #include "../core/errno_map.h"
 #include "../core/futex.h"
 #include "../core/signal.h"
@@ -125,7 +126,7 @@ int fixed_native_active(void) {
     return engine.active;
 }
 
-int fixed_native_has_thread_pending(void) {
+static int fixed_native_has_thread_pending(void) {
     if (!current_thread) return 0;
     uint64_t tp = atomic_load_explicit(&current_thread->thread_pending, memory_order_acquire);
     return (tp & ~current_thread->signal_mask) != 0;
@@ -430,7 +431,7 @@ static void drop_watch_range(uint64_t start, size_t size) {
             engine.watches[i].protected = 0;
 }
 
-void fixed_native_invalidate(uint64_t start, size_t size) {
+static void fixed_native_invalidate(uint64_t start, size_t size) {
     if (!engine.active || !size) return;
     uint64_t mask = FN_PAGE_SIZE - 1;
     uint64_t first = start & ~mask;
@@ -466,7 +467,7 @@ void fixed_native_invalidate(uint64_t start, size_t size) {
     }
 }
 
-void fixed_native_host_enter(void) {
+static void fixed_native_host_enter(void) {
     if (!engine.active) return;
     ++host_scopes;
     ++engine.host_writers;
@@ -474,14 +475,14 @@ void fixed_native_host_enter(void) {
         if (release_watch(&engine.watches[i])) abort();
 }
 
-void fixed_native_host_leave(void) {
+static void fixed_native_host_leave(void) {
     if (!engine.active) return;
     if (!engine.host_writers || !host_scopes) abort();
     --host_scopes;
     --engine.host_writers;
 }
 
-void fixed_native_host_block(void) {
+static void fixed_native_host_block(void) {
     if (!engine.active) return;
     if (blocked_scopes) abort();
     blocked_scopes = host_scopes;
@@ -489,7 +490,7 @@ void fixed_native_host_block(void) {
     host_scopes = 0;
 }
 
-void fixed_native_host_unblock(void) {
+static void fixed_native_host_unblock(void) {
     if (!engine.active) return;
     host_scopes = blocked_scopes;
     engine.host_writers += blocked_scopes;
@@ -1664,6 +1665,15 @@ int fixed_native_run(GuestMemory *memory, GuestAddress sp, GuestAddress entry,
     engine.next_tid = (unsigned)getpid();
     engine.threads = 1;
     engine.active = 1;
+    static const ExecHooks hooks = {
+        .invalidate = fixed_native_invalidate,
+        .host_block = fixed_native_host_block,
+        .host_unblock = fixed_native_host_unblock,
+        .thread_signal_pending = fixed_native_has_thread_pending,
+        .translates_all = 1,
+    };
+    // A process can reach this from execve on another backend; from here on this one runs guest code.
+    exec_hooks_set(&hooks);
     const char *watch_env = getenv("ELFRUN_CODE_WRITE_WATCH");
     engine.watch_enabled = !watch_env || strcmp(watch_env, "0") != 0;
 

@@ -8,6 +8,7 @@
 [core]
 core/elf.c
 core/guest_memory.c
+core/exec_hooks.c
 core/linux.c
 core/vdso.c
 core/futex.c

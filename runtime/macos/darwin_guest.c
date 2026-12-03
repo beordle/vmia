@@ -1,6 +1,5 @@
 #include "darwin_guest.h"
 #include "fd_events.h"
-#include "fixed_native.h"
 #include "guest_code.h"
 #include "guest_futex.h"
 #include "guest_jit.h"
@@ -10,6 +9,7 @@
 #include "unix_message.h"
 #include "../core/abi_wire.h"
 #include "../core/errno_map.h"
+#include "../core/exec_hooks.h"
 #include "../core/file_io.h"
 #include "../core/mm.h"
 #include "../core/pipe.h"
@@ -156,12 +156,12 @@ static int64_t darwin_vfs_ppid(void) {
 
 static int darwin_vfs_describe_fd(GuestFdResource res, char *out, size_t cap);
 static void unlock_sockets(void) {
-    guest_code_host_block();
+    exec_host_block();
     pthread_mutex_unlock(task.lock);
 }
 static void lock_sockets(void) {
     pthread_mutex_lock(task.lock);
-    guest_code_host_unblock();
+    exec_host_unblock();
 }
 static void darwin_block_unlock(void *ctx) {
     (void)ctx;
@@ -283,12 +283,12 @@ void darwin_guest_on_exec(void) {
 static int64_t stream_transfer(const void *context, GuestFdResource resource, void *buffer, size_t count, int writing) {
     (void)context;
     int fd = (int)resource.handle;
-    guest_code_host_block();
+    exec_host_block();
     pthread_mutex_unlock(task.lock);
     ssize_t result = writing ? write(fd, buffer, count) : read(fd, buffer, count);
     int error = errno;
     pthread_mutex_lock(task.lock);
-    guest_code_host_unblock();
+    exec_host_unblock();
     if (result < 0 && writing && error == EPIPE && task.signals[13].handler == 0) {
         // Default SIGPIPE disposition in Linux terminates the process.
         raise(SIGPIPE);
@@ -1194,12 +1194,12 @@ static int fcntl_lock_guest(int native, uint64_t command, uint64_t argument) {
                (command == 6 || command == 37) ? F_SETLK : F_SETLKW;
     int res, err = 0;
     if (dcmd == F_SETLKW) {
-        guest_code_host_block();
+        exec_host_block();
         pthread_mutex_unlock(task.lock);
         res = fcntl(native, dcmd, &df);
         err = errno;
         pthread_mutex_lock(task.lock);
-        guest_code_host_unblock();
+        exec_host_unblock();
     } else {
         res = fcntl(native, dcmd, &df);
         err = errno;
@@ -1532,12 +1532,12 @@ static int wait_guest(int pid, uint64_t address, uint64_t options, uint64_t usag
     int error = 0;
     if (!(flags & WNOHANG)) {
         for (;;) {
-            guest_code_host_block();
+            exec_host_block();
             pthread_mutex_unlock(task.lock);
             result = wait4(pid, &status, flags, usage ? &ru : NULL);
             error = errno;
             pthread_mutex_lock(task.lock);
-            guest_code_host_unblock();
+            exec_host_unblock();
             if (result >= 0 || error != EINTR) break;
             darwin_guest_drain_host_signals();
             // Do not spuriously fail wait4 with EINTR for default-ignored SIGCHLD/SIGURG/SIGWINCH.
@@ -1552,7 +1552,7 @@ static int wait_guest(int pid, uint64_t address, uint64_t options, uint64_t usag
                 if (h == 0 && (s == 17 || s == 18 || s == 23 || s == 28)) continue;
                 actionable |= UINT64_C(1) << idx;
             }
-            if (actionable || fixed_native_has_thread_pending()) break;
+            if (actionable || exec_hooks()->thread_signal_pending()) break;
         }
     } else {
         result = wait4(pid, &status, flags, usage ? &ru : NULL);
@@ -1790,7 +1790,7 @@ int darwin_guest_next_signal(LinuxSigAction *action, uint64_t *previous_mask) {
 }
 
 static int is_translated_memory(void) {
-    return task.memory->fixed_backing != NULL || fixed_native_active();
+    return task.memory->fixed_backing != NULL || exec_hooks()->translates_all;
 }
 
 static int darwin_protection(uint64_t protection) {
@@ -1951,8 +1951,7 @@ static int64_t change_guest_memory(uint64_t start, uint64_t size, uint64_t prote
             guest_permissions(protection) | (file < 0 ? GUEST_ANONYMOUS : 0)};
     }
     void *address = guest_memory_data(task.memory, start);
-    guest_code_invalidate(start, size);
-    fixed_native_invalidate(start, size);
+    exec_invalidate(start, size);
     int result;
     if (is_replace) {
         int mflags = MAP_FIXED | (change == MEMORY_REPLACE_SHARED ? MAP_SHARED : MAP_PRIVATE) |
@@ -2050,8 +2049,7 @@ static int64_t mremap_guest(const uint64_t args[6]) {
             if (rl < new_addr) updated[used++] = (GuestRegion){{rl}, new_addr - rl, r.permissions};
             if (rh > d_end) updated[used++] = (GuestRegion){{d_end}, rh - d_end, r.permissions};
         }
-        guest_code_invalidate(new_addr, a_new);
-        fixed_native_invalidate(new_addr, a_new);
+        exec_invalidate(new_addr, a_new);
         dest_ptr = mmap((void *)(uintptr_t)new_addr, (size_t)a_new, PROT_READ | PROT_WRITE,
                         MAP_ANON | MAP_PRIVATE | MAP_FIXED, -1, 0);
         if (dest_ptr == MAP_FAILED) {
@@ -2130,8 +2128,7 @@ static int64_t guest_madvise(uint64_t start, uint64_t size, uint64_t advice) {
                          (region.permissions & GUEST_WRITE ? PROT_WRITE : 0);
         // The range is private anonymous memory owned by this worker. Replace
         // it with zero-fill pages while preserving its existing access rights.
-        guest_code_invalidate(from, to - from);
-        fixed_native_invalidate(from, to - from);
+        exec_invalidate(from, to - from);
         if (mmap(guest_memory_data(task.memory, from), to - from, protection,
                  MAP_ANON | MAP_PRIVATE | MAP_FIXED, -1, 0) == MAP_FAILED)
             return -darwin_linux_errno(errno);
@@ -2198,12 +2195,12 @@ static int64_t guest_nanosleep(uint64_t request, uint64_t remainder) {
     struct timespec delay = {time[0], time[1]}, left = {0, 0};
     int status, error;
     for (;;) {
-        guest_code_host_block();
+        exec_host_block();
         pthread_mutex_unlock(task.lock);
         status = nanosleep(&delay, &left);
         error = errno;
         pthread_mutex_lock(task.lock);
-        guest_code_host_unblock();
+        exec_host_unblock();
         if (!status || error != EINTR) break;
         darwin_guest_drain_host_signals();
         uint64_t p = kernel_signal_pending_hint(&sigstate) & ~signal_mask;
@@ -2217,7 +2214,7 @@ static int64_t guest_nanosleep(uint64_t request, uint64_t remainder) {
             if (h == 0 && (s == 17 || s == 18 || s == 23 || s == 28)) continue;
             actionable |= UINT64_C(1) << idx;
         }
-        if (actionable || fixed_native_has_thread_pending()) break;
+        if (actionable || exec_hooks()->thread_signal_pending()) break;
         delay = left;
     }
     if (!status) return 0;
@@ -2300,13 +2297,13 @@ static int sysv_open_backing(size_t total_size) {
 }
 
 static void sysv_unlock(void) {
-    guest_code_host_block();
+    exec_host_block();
     pthread_mutex_unlock(task.lock);
 }
 
 static void sysv_lock(void) {
     pthread_mutex_lock(task.lock);
-    guest_code_host_unblock();
+    exec_host_unblock();
 }
 
 static int sysv_map_add(uint64_t addr, uint64_t size, unsigned perms) {
@@ -2319,8 +2316,7 @@ static int sysv_map_add(uint64_t addr, uint64_t size, unsigned perms) {
 }
 
 static int sysv_map_remove(uint64_t addr, uint64_t size) {
-    guest_code_invalidate(addr, size);
-    fixed_native_invalidate(addr, size);
+    exec_invalidate(addr, size);
     size_t count = task.memory->region_count;
     size_t out = 0;
     uint64_t end = addr + size;
@@ -2368,12 +2364,12 @@ static int64_t guest_clock_nanosleep(uint64_t clk, uint64_t flags, uint64_t requ
     struct timespec delay = {(time_t)ds, (long)dn}, left = {0, 0};
     int status, syserr;
     for (;;) {
-        guest_code_host_block();
+        exec_host_block();
         pthread_mutex_unlock(task.lock);
         status = nanosleep(&delay, &left);
         syserr = errno;
         pthread_mutex_lock(task.lock);
-        guest_code_host_unblock();
+        exec_host_unblock();
         if (!status || syserr != EINTR) break;
         darwin_guest_drain_host_signals();
         uint64_t p = kernel_signal_pending_hint(&sigstate) & ~signal_mask;
@@ -2387,7 +2383,7 @@ static int64_t guest_clock_nanosleep(uint64_t clk, uint64_t flags, uint64_t requ
             if (h == 0 && (s == 17 || s == 18 || s == 23 || s == 28)) continue;
             actionable |= UINT64_C(1) << idx;
         }
-        if (actionable || fixed_native_has_thread_pending()) break;
+        if (actionable || exec_hooks()->thread_signal_pending()) break;
         delay = left;
     }
     return !status ? 0 : -darwin_linux_errno(syserr);
@@ -2496,11 +2492,11 @@ static int64_t operation(GuestOperation op, const uint64_t args[6]) {
     case GUEST_CAPSET: return guest_capset(args[0], args[1]);
     case GUEST_FUTEX: return darwin_futex(task.memory, task.lock, args);
     case GUEST_YIELD:
-        guest_code_host_block();
+        exec_host_block();
         pthread_mutex_unlock(task.lock);
         sched_yield();
         pthread_mutex_lock(task.lock);
-        guest_code_host_unblock();
+        exec_host_unblock();
         return 0;
     case GUEST_PIPE: return pipe_guest(args[0], args[1]);
     case GUEST_OPENAT: return open_guest(fd, args[1], args[2], (mode_t)args[3]);

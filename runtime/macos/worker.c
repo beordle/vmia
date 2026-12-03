@@ -1492,6 +1492,8 @@ int main(int argc, char **argv) {
     }
     guest.tid = next_tid = (unsigned)getpid();
     syscall_entry_set_pid(next_tid);
+    // fixed_native_run replaces these when it takes over (at start or on execve).
+    exec_hooks_set(&guest_code_exec_hooks);
 #ifdef ELF_RUNTIME_ALPINE
     if (pthread_key_create(&x18_key, NULL) || x18_key >= 4095 || bind_x18())
         return report("Darwin thread storage layout does not match the x18 stubs");

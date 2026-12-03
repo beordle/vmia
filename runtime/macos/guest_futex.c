@@ -1,5 +1,5 @@
 #include "guest_futex.h"
-#include "guest_code.h"
+#include "../core/exec_hooks.h"
 #include "../core/futex.h"
 
 static KernelFutexTable darwin_futex_table;
@@ -19,14 +19,14 @@ void darwin_futex_reset_after_fork(void) {
 
 static void unlock_process_lock(void *ctx) {
     pthread_mutex_t *lock = ctx;
-    guest_code_host_block();
+    exec_host_block();
     pthread_mutex_unlock(lock);
 }
 
 static void lock_process_lock(void *ctx) {
     pthread_mutex_t *lock = ctx;
     pthread_mutex_lock(lock);
-    guest_code_host_unblock();
+    exec_host_unblock();
 }
 
 int darwin_futex_wake(uint64_t address, int count, unsigned private_key, uint32_t mask) {
