@@ -484,8 +484,16 @@ static void route_signal(int signal, HostSignalRoute route) {
 }
 
 // The host's default action, which is Linux's: the signal is raised on this thread with it.
-// Returns once the process is continued, when the action was to stop it.
+// Returns once the process is continued, when the action was to stop it. A stop is SIGSTOP's:
+// the host drops SIGTSTP, SIGTTIN and SIGTTOU in a host group it sees as orphaned, which every
+// worker's is when the instance runs as a host session leader's (setsid), whatever the guest's
+// groups are. The kernel decided to stop, and reports the guest's signal (kernel_ptable_stopping).
 static void default_action(int signal) {
+    if (signal == SIGTSTP || signal == SIGTTIN || signal == SIGTTOU) signal = SIGSTOP;
+    if (signal == SIGSTOP) {
+        syscall(SYS_tgkill, getpid(), gettid(), SIGSTOP);
+        return;
+    }
     HostSigaction action = {.handler = SIG_DFL}, previous;
     host_sigaction(signal, &action, &previous);
     uint64_t unblock = UINT64_C(1) << (signal - 1), mask;
