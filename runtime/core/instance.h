@@ -13,6 +13,7 @@
 // Operations return what the system call returns: a value, or a negative Linux errno.
 
 #include "host_sync.h"
+#include "net/dns_map.h"
 #include "net/loopback.h"
 #include "process_table.h"
 
@@ -46,6 +47,11 @@ struct Instance {
     // Where guest AF_INET and AF_INET6 traffic goes (core/net/egress.h), as the launcher
     // configured it; NULL sends every destination directly.
     const struct KernelEgress *egress;
+    // The instance's table of names and the addresses its DNS strategies gave them
+    // (core/net/dns_map.h), one operation at a time under its lock; NULL where the instance has
+    // none. The egress handler reaches it through what it was given (kernel_egress_attach), and a
+    // snapshot saves it.
+    const KernelDnsMapAccess *dns_map;
     // signal_send and shared_object (ARCHITECTURE.md) join when their callers move here: the
     // macOS worker's signals with its remote implementation, SysV IPC with 7.3.
 };
@@ -54,15 +60,17 @@ struct Instance {
 
 typedef struct KernelLocalName KernelLocalName;
 
-// What every process of the instance maps: its process table, and its loopback network's table
-// with the lock word that guards it (kernel_ptable_lock_word). Fixed-size and without pointers,
+// What every process of the instance maps: its process table, and its loopback network's table and
+// DNS name table, each with the lock word that guards it (kernel_ptable_lock_word). Fixed-size
+// and without pointers,
 // as the process table is: Linux maps it MAP_SHARED before the first fork, Windows puts it in the
 // section each fork child inherits.
 typedef struct {
     KernelPidTable processes;
     _Atomic uint32_t loopback_lock;
-    uint32_t reserved;
+    _Atomic uint32_t dns_lock;
     KernelLoopbackTable loopback;
+    KernelDnsMap dns;
 } KernelInstanceShared;
 
 // An instance whose state this process reaches directly: the process table and the loopback
@@ -72,6 +80,7 @@ typedef struct {
 typedef struct {
     Instance instance;
     KernelInstanceShared *shared;
+    KernelDnsMapAccess dns_map; // Instance.dns_map: shared->dns under shared->dns_lock
     KernelProcessTable processes;
     KernelMutex lock; // the names
     KernelLocalName *names;
