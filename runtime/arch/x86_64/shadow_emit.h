@@ -145,6 +145,12 @@ typedef struct {
     uint64_t return_rip;
     size_t cell_count; // how many of the request's cells the block uses
     size_t boundary_count; // filled in request->boundaries
+    // Whether the code reaches guest memory relative to its own address (a RIP-relative operand
+    // kept as one, its disp32 adjusted), so that it is only valid at shadow_base. Every other
+    // address in the code is absolute or relative to the request's trampolines, table slot and
+    // cells, so code without guest-relative operands is valid at any address that keeps those at
+    // the same distance.
+    int guest_relative;
 } X86TranslateResult;
 
 // Assembly entrypoints in shadow_entry.S

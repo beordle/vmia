@@ -860,6 +860,13 @@ int aarch64_translate_page(const AArch64TranslateRequest *req, AArch64TranslateR
     return 0;
 }
 
+int aarch64_page_same_source(const AArch64ShadowPage *page, const uint32_t *source, int immutable,
+                             const unsigned char digest[32]) {
+    if (page->immutable != immutable) return 0;
+    return immutable ? !memcmp(page->digest, digest, sizeof(page->digest))
+                     : !memcmp(page->snapshot, source, FN_PAGE_SIZE);
+}
+
 uint64_t aarch64_shadow_guest_pc(const AArch64ShadowPage *page, uintptr_t host_pc) {
     uint32_t off = (uint32_t)(host_pc - page->shadow_base);
     if (off >= page->main_code_bytes && page->stub_pc_count) {
