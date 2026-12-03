@@ -322,14 +322,7 @@ static _Noreturn void shadow_resume(LinuxGuestThread *thread) {
 
 static int shadow_restore(LinuxGuestThread *thread, const unsigned char *record, size_t size) {
     ShadowThread *shadow = shadow_of(thread);
-    x86_shadow_thread_init(&shadow->state, shadow->dispatch_top, 0, 0);
-    GuestContext regs;
-    x86_shadow_save_context(&regs, &shadow->state); // the state's own vector area, to decode into
-    int error = guest_abi_x86_64.context_decode(&regs, record, size);
-    if (error) return error;
-    x86_shadow_load_context(&shadow->state, &regs);
-    shadow->state.fs_base = thread->guest_fs;
-    return 0;
+    return x86_shadow_thread_restore(&shadow->state, shadow->dispatch_top, record, size, thread->guest_fs);
 }
 
 static void shadow_detach(LinuxGuestThread *thread) {

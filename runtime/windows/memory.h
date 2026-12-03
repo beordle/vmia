@@ -17,8 +17,17 @@
 // Callers serialize the calls that change the memory and keep readers of GuestMemory out meanwhile.
 
 #include "../core/guest.h"
+#include "../core/mm.h"
 
 typedef struct WindowsAllocation WindowsAllocation;
+
+// The guest's address space as core/mm.h's memory system calls see it, with the arena as its
+// window, for what maps memory at addresses it chooses itself (a snapshot's restore).
+MmSpace windows_memory_space(GuestMemory *memory, WindowsAllocation **allocations);
+// Marks in `map`, one byte per 4 KiB page, the pages of [start, start + size) that were never
+// touched: not committed, so they read as zero (KernelSnapshotSave.untouched). 0 or a negative
+// Linux errno.
+int windows_memory_untouched(uint64_t start, uint64_t size, unsigned char *map);
 
 // New guest memory for the loader, where core/mm.h's layout puts it given what `memory` holds
 // (mm_place_with; `hint`: MM_ARENA_PROGRAMS for the program, 0 for the rest), skipping address
@@ -50,6 +59,11 @@ void windows_release_allocations(WindowsAllocation *allocations);
 // memory is already there. NULL for an empty list or no memory.
 size_t windows_allocations_list(const WindowsAllocation *allocations, uint64_t (*out)[2], size_t capacity);
 WindowsAllocation *windows_allocations_adopt(const uint64_t (*list)[2], size_t count);
+// Takes the reservations that hold part of [start, start + size) off the list: they stay as long
+// as the process does, as the loader's own do (windows_guest_alloc), and an execve does not
+// release them. For the stack of a restored process (refactor/11-snapshot.md), which the new
+// program takes over.
+void windows_allocations_keep(WindowsAllocation **allocations, uint64_t start, uint64_t size);
 
 // The host reservation (VirtualAlloc's allocation) that holds `address`, as {base, size}.
 // Returns 0 when the address is free.

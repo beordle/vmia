@@ -108,10 +108,14 @@ static int reserve(WindowsAllocation **allocations, uint64_t start, uint64_t end
             if (run.Type != MEM_PRIVATE) return -LINUX_EEXIST;
             continue;
         }
-        uint64_t free_low = (uintptr_t)run.BaseAddress, free_high = free_low + run.RegionSize;
+        // VirtualQuery describes the free block from `at`'s page on, wherever the block starts.
+        uint64_t free_high = (uintptr_t)run.BaseAddress + run.RegionSize;
         uint64_t low = at & ~(unit - 1), high = (to + unit - 1) & ~(unit - 1);
         // The unit's start belongs to a reservation that ends inside it: nothing can start there.
-        if (low < free_low) return -LINUX_EEXIST;
+        MEMORY_BASIC_INFORMATION head;
+        if (low < at && (!VirtualQuery((void *)(uintptr_t)low, &head, sizeof(head)) || head.State != MEM_FREE ||
+                         (uintptr_t)head.BaseAddress + head.RegionSize < at))
+            return -LINUX_EEXIST;
         if (high > free_high) high = free_high;
         WindowsAllocation *allocation = malloc(sizeof(*allocation));
         if (!allocation) return -LINUX_ENOMEM;
@@ -286,6 +290,20 @@ static MmSpace space_of(GuestMemory *memory, WindowsAllocation **allocations) {
                      .map_32bit_limit = map_32bit_limit, .host = &windows_host, .context = allocations};
 }
 
+MmSpace windows_memory_space(GuestMemory *memory, WindowsAllocation **allocations) {
+    return space_of(memory, allocations);
+}
+
+int windows_memory_untouched(uint64_t start, uint64_t size, unsigned char *map) {
+    uint64_t page = 4096, end = start + size;
+    MEMORY_BASIC_INFORMATION run;
+    for (uint64_t at = start, to; at < end; at = to) {
+        if (next_run(at, end, &run, &to)) return -LINUX_ENOMEM;
+        memset(map + (at - start) / page, run.State != MEM_COMMIT, (size_t)((to - at + page - 1) / page));
+    }
+    return 0;
+}
+
 int64_t windows_mmap(GuestMemory *memory, WindowsAllocation **allocations, const uint64_t args[6]) {
     enum { MAP_ANONYMOUS = 0x20 };
     if (!(args[3] & MAP_ANONYMOUS)) return -LINUX_ENODEV;
@@ -348,6 +366,18 @@ size_t windows_allocations_list(const WindowsAllocation *allocations, uint64_t (
             out[count][1] = allocations->size;
         }
     return count;
+}
+
+void windows_allocations_keep(WindowsAllocation **allocations, uint64_t start, uint64_t size) {
+    for (WindowsAllocation **slot = allocations; *slot;) {
+        WindowsAllocation *allocation = *slot;
+        if (allocation->base < start + size && allocation->base + allocation->size > start) {
+            *slot = allocation->next;
+            free(allocation);
+        } else {
+            slot = &allocation->next;
+        }
+    }
 }
 
 WindowsAllocation *windows_allocations_adopt(const uint64_t (*list)[2], size_t count) {

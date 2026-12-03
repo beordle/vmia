@@ -2,6 +2,7 @@
 #include "memory.h"
 #include "fd_events.h"
 #include "children.h"
+#include "control.h"
 #include "fork.h"
 #include "host_pipe.h"
 #include "host_file.h"
@@ -14,6 +15,7 @@
 #include "../abi/guest_abi.h"
 #include "../abi/x86_64/context.h"
 #include "../core/abi_wire.h"
+#include "../core/clock.h"
 #include "../core/epoll.h"
 #include "../core/errno_map.h"
 #include "../core/exec_hooks.h"
@@ -31,6 +33,7 @@
 #include "../core/sys_task.h"
 #include "../core/sys_signal.h"
 #include "../core/signalfd.h"
+#include "../core/snapshot.h"
 #include "../core/task.h"
 #include "../core/vdso.h"
 #include "../core/vfork.h"
@@ -706,7 +709,8 @@ typedef struct {
     int32_t pid;        // the child's guest pid
     uint32_t trace, stats, trace_mask, cpu; // cpu: the GuestCpuBaseline (choose_cpu)
     uint64_t processes; // the process table's section, inherited (windows/children.h)
-    uint64_t brk, vdso, vdso_sigreturn;
+    uint64_t brk_start, brk, vdso, vdso_sigreturn;
+    int64_t clock_offset; // the instance's (core/clock.h), which a restore may have set
     WindowsMountsRecord mounts;
     char cwd[KERNEL_PATH_MAX];
     uint32_t umask;
@@ -774,7 +778,8 @@ static int64_t spawn_child(KernelTask *task, int32_t pid, const GuestContext *re
         .pid = pid, .processes = (uintptr_t)windows_process_table_section(), .trace = (uint32_t)worker.trace,
         .stats = (uint32_t)worker.stats, .cpu = worker.cpu.baseline,
         .trace_mask = linux_trace_mask(),
-        .brk = worker.image.brk, .vdso = worker.image.vdso.value, .vdso_sigreturn = worker.process.vdso_sigreturn,
+        .brk_start = worker.image.brk_start, .brk = worker.image.brk, .vdso = worker.image.vdso.value,
+        .vdso_sigreturn = worker.process.vdso_sigreturn, .clock_offset = kernel_clock_offset_ns(),
         .umask = worker.kernel_files.umask, .mapped_count = worker.image.mapped_count,
     };
     const KernelExec *exec = &worker.program.exec;
@@ -908,15 +913,22 @@ static int64_t fork_process(KernelTask *task, const uint64_t args[6]) {
                        request.flags & KERNEL_CLONE_CHILD_SETTID ? request.child_tid : 0);
 }
 
-// Makes worker.process, once set, a process of its instance: the first one of a new instance,
-// whose table it makes, or with `section` fork child `pid`, in its parent's. Its first thread
-// is main_thread, whose host identity is its tid. Its network traffic goes where worker.egress
-// says.
-static int join_instance(void *section, int32_t pid) {
+// Gives worker.process, once set, its instance: a new one, whose table it makes, or with `section`
+// its parent's. Its network traffic goes where worker.egress says.
+static int open_instance(void *section) {
     int error = windows_process_table_open(&worker.instance, section, &kernel_block_hooks);
     if (error) return error;
     worker.process.instance = &worker.instance.instance;
     worker.instance.instance.egress = kernel_egress_of(&worker.egress);
+    return 0;
+}
+
+// Makes worker.process, once set, a process of its instance: the first one of a new instance, or
+// with `section` fork child `pid`, in its parent's. Its first thread is main_thread, whose host
+// identity is its tid.
+static int join_instance(void *section, int32_t pid) {
+    int error = open_instance(section);
+    if (error) return error;
     KernelTask *task = &main_thread.guest.task;
     *task = (KernelTask){.process = &worker.process};
     if (!section) {
@@ -951,8 +963,10 @@ static const char *restore_fork(const WindowsSnapshotView *view, const ForkThrea
     linux_trace_set_mask(process->trace_mask);
     const char *failure = choose_cpu((GuestCpuBaseline)process->cpu);
     if (failure) return failure;
+    worker.image.brk_start = process->brk_start;
     worker.image.brk = process->brk;
     worker.image.vdso = (GuestAddress){process->vdso};
+    kernel_clock_set_offset_ns(process->clock_offset);
     worker.image.mapped_count = process->mapped_count;
     for (size_t index = 0; index < process->mapped_count; ++index)
         worker.image.mapped[index] = (WindowsMappedElf){.base = (unsigned char *)(uintptr_t)process->mapped[index].base,
@@ -1040,19 +1054,18 @@ static int64_t operation(KernelTask *task, GuestOperation op, const uint64_t arg
     // out, as on Linux: the futex table is keyed by address.
     case GUEST_MUNMAP: return windows_munmap(&worker.image.memory, &worker.image.allocations, args[0], args[1]);
     case GUEST_MREMAP: return windows_mremap(&worker.image.memory, &worker.image.allocations, args);
-    case GUEST_BRK: {
-        // The heap starts where the program, the first image mapped, ends; a fork child knows both.
-        const WindowsMappedElf *program = &worker.image.mapped[0];
-        return (int64_t)windows_brk(&worker.image.memory, &worker.image.allocations,
-                                    (uintptr_t)program->base + program->size, &worker.image.brk, args[0]);
-    }
+    case GUEST_BRK:
+        // The heap starts where the program, the first image mapped, ends; a fork child and a
+        // restored process know where.
+        return (int64_t)windows_brk(&worker.image.memory, &worker.image.allocations, worker.image.brk_start,
+                                    &worker.image.brk, args[0]);
     case GUEST_GETRANDOM: return guest_random(args);
     case GUEST_MADVISE: return windows_madvise(&worker.image.memory, args[0], args[1], args[2]);
     case GUEST_MINCORE: return windows_mincore(&worker.image.memory, args[0], args[1], args[2]);
     case GUEST_CLOCK_GETTIME: case GUEST_CLOCK_GETRES: case GUEST_GETTIMEOFDAY: case GUEST_TIME:
         return linux_clock_operation(&worker.image.memory, op, args, windows_sample_clock);
     case GUEST_NANOSLEEP: return guest_nanosleep(args[0], args[1]);
-    case GUEST_CLOCK_NANOSLEEP: return args[0] > 1 || args[1] ? -38 : guest_nanosleep(args[2], args[3]);
+    case GUEST_CLOCK_NANOSLEEP: return windows_clock_nanosleep_guest(&worker.image.memory, args, &kernel_block_hooks);
     case GUEST_YIELD: SwitchToThread(); return 0;
     case GUEST_SET_TID_ADDRESS:
         if (args[0] && ((args[0] & 3) || !mapped(args[0], sizeof(uint32_t), GUEST_WRITE))) return -14;
@@ -1427,8 +1440,229 @@ static int enter_guest(void) {
     return reject("guest context did not take control");
 }
 
-// Runs worker.program, prepared, as the process's first program. Returns only if it cannot.
-static int start_guest(void) {
+// ---- Snapshots (core/snapshot.h, refactor/11-snapshot.md) ----------------------------------------
+//
+// Taking one: the control channel (windows/control.h, `elfrun run --control NAME`) asks for it;
+// core freezes every guest thread where it reaches the kernel (kernel_snapshot_take: the threads
+// park in handle_syscall and shadow_safe_point) and writes the snapshot, which goes back to the
+// client through the pipe; then the threads go on, or the process ends. Restoring one: `elfrun
+// run --restore FILE` continues a process this worker or the Linux worker froze, with its pid and
+// tids, and with this worker's standard streams, mounts (`--mount /=HOST_DIR` for a root that was a
+// host directory, `--remap`) and CPU in place of the ones it was taken with. Both need the shadow
+// engine, which steers a thread running guest code to a safe point and starts one at any
+// instruction.
+
+#ifdef ELF_RUNTIME_X86_SHADOW
+static WindowsThread *thread_of(KernelTask *task) {
+    WindowsGuestThread *guest = (WindowsGuestThread *)((char *)task - offsetof(WindowsGuestThread, task));
+    return (WindowsThread *)((char *)guest - offsetof(WindowsThread, guest));
+}
+
+static void thread_state(void *host, KernelTask *task, uint64_t *tls, uint64_t *clear_child_tid) {
+    (void)host;
+    WindowsThread *thread = thread_of(task);
+    *tls = thread->fs_base;
+    *clear_child_tid = thread->guest.clear_tid;
+}
+
+static int untouched_pages(void *host, uint64_t start, uint64_t size, unsigned char *map) {
+    (void)host;
+    return windows_memory_untouched(start, size, map);
+}
+
+// The control thread's task: not one of the process's threads, but it holds the process's locks
+// as one would while it stops them and writes the snapshot.
+static KernelTask control_task = {.process = &worker.process};
+
+// WindowsControlHost.take
+static int take_snapshot(int (*emit)(void *context, const void *data, size_t size), void *context, char *message,
+                         size_t capacity) {
+    kernel_current = &control_task; // what the waits it makes let go of
+    MmSpace space = windows_memory_space(&worker.image.memory, &worker.image.allocations);
+    KernelSnapshotSave save = {
+        .process = &worker.process, .files = &worker.kernel_files, .memory = &space,
+        .brk_start = worker.image.brk_start, .brk = worker.image.brk, .cpu = &worker.cpu,
+        .isa_enforced = worker.policy.isa.enforced, .proc = &worker.mounts.vfs.proc, .untouched = untouched_pages,
+        .thread_state = thread_state};
+    SnapshotWriter writer;
+    snapshot_writer_init(&writer, emit, context);
+    int error = kernel_snapshot_take(&control_task, &save, &writer);
+    snapshot_writer_release(&writer);
+    if (error) snprintf(message, capacity, "%s", save.message);
+    return error;
+}
+
+// WindowsControlHost.resume
+static void resume_after_snapshot(int end) {
+    if (end) {
+        kernel_process_exit(&worker.process, 0);
+        ExitProcess(0);
+    }
+    kernel_snapshot_resume(&control_task);
+}
+
+static const WindowsControlHost control_host = {.take = take_snapshot, .resume = resume_after_snapshot};
+#endif
+
+// Answers the control channel the launcher handed over (`--control`), once the process runs.
+static int start_control(HANDLE pipe) {
+    if (pipe == INVALID_HANDLE_VALUE) return 0;
+#ifdef ELF_RUNTIME_X86_SHADOW
+    if (windows_control_start(pipe, &control_host)) return reject("cannot start the control channel");
+    return 0;
+#else
+    CloseHandle(pipe);
+    return reject("a control channel needs the shadow engine (elfrun-shadow)");
+#endif
+}
+
+#ifdef ELF_RUNTIME_X86_SHADOW
+// The threads of the process being restored, main_thread first, each with the registers its
+// snapshot recorded until the engine runs and it can take them (restore_guest).
+static struct {
+    WindowsThread **threads;
+    unsigned char **records;
+    size_t *sizes;
+    size_t count;
+} restoring;
+
+// KernelSnapshotRestore.thread: a thread of the registry with the snapshot's tid, not running.
+static int restore_thread(KernelSnapshotRestore *restore, const KernelSnapshotThreadRecord *record, KernelTask **task) {
+    (void)restore;
+    if (record->tls >= MM_ARENA_END) return -LINUX_EINVAL;
+    size_t count = restoring.count;
+    WindowsThread **threads = realloc(restoring.threads, (count + 1) * sizeof(*threads));
+    if (threads) restoring.threads = threads;
+    unsigned char **records = threads ? realloc(restoring.records, (count + 1) * sizeof(*records)) : NULL;
+    if (records) restoring.records = records;
+    size_t *sizes = records ? realloc(restoring.sizes, (count + 1) * sizeof(*sizes)) : NULL;
+    if (sizes) restoring.sizes = sizes;
+    WindowsThread *thread = !sizes ? NULL : count ? calloc(1, sizeof(*thread)) : &main_thread;
+    unsigned char *regs = thread ? malloc(record->regs_size ? record->regs_size : 1) : NULL;
+    if (count && thread && !regs) free(thread);
+    if (!regs) return -LINUX_ENOMEM;
+    if (count && !(thread->ready = CreateEventW(NULL, FALSE, FALSE, NULL))) {
+        free(regs);
+        free(thread);
+        return -LINUX_ENOMEM;
+    }
+    memcpy(regs, record->regs, record->regs_size);
+    if (!count) {
+        windows_threads_start(&thread->guest, &worker.process);
+        thread->guest.tid = record->tid; // the process's first thread may have ended before
+    } else {
+        windows_thread_add(&thread->guest, &main_thread.guest, record->tid);
+        thread->in_host = 1; // until it enters guest code (enter_child)
+    }
+    thread->fs_base = record->tls;
+    thread->guest.clear_tid = record->clear_child_tid;
+    restoring.threads[count] = thread;
+    restoring.records[count] = regs;
+    restoring.sizes[count] = record->regs_size;
+    restoring.count = count + 1;
+    *task = &thread->guest.task;
+    return 0;
+}
+
+// Reads the snapshot `file` into the empty process. NULL, or what failed.
+static const char *read_snapshot(HANDLE file, const char *remap, char *message, size_t capacity) {
+    LARGE_INTEGER size;
+    HANDLE section = GetFileSizeEx(file, &size) && size.QuadPart
+                         ? CreateFileMappingW(file, NULL, PAGE_READONLY, 0, 0, NULL) : NULL;
+    const void *data = section ? MapViewOfFile(section, FILE_MAP_READ, 0, 0, 0) : NULL;
+    if (section) CloseHandle(section);
+    CloseHandle(file);
+    if (!data) return "cannot read the snapshot";
+    GuestCpuModel host;
+    uint64_t emulated[GUEST_CPU_WORDS];
+    const char *failure = x86_insn_host_cpu(&host, emulated);
+    if (failure) return failure;
+    MmSpace space = windows_memory_space(&worker.image.memory, &worker.image.allocations);
+    KernelSnapshotRestore restore = {
+        .process = &worker.process, .files = &worker.kernel_files, .memory = &space, .proc = &worker.mounts.vfs.proc,
+        .epolls = windows_events_registry(), .block = &kernel_block_hooks, .host_cpu = &host,
+        .host_emulated = emulated, .host_kinds = windows_file_snapshot_kinds,
+        .host_kind_count = sizeof(windows_file_snapshot_kinds) / sizeof(windows_file_snapshot_kinds[0]),
+        .remap = remap, .thread = restore_thread};
+    int error = kernel_snapshot_restore(&restore, data, (size_t)size.QuadPart);
+    if (!error && !restoring.count)
+        error = kernel_snapshot_fail(restore.message, sizeof(restore.message), -LINUX_EINVAL, "the snapshot has no thread");
+    if (!error) {
+        worker.cpu = restore.cpu;
+        if ((failure = x86_insn_policy_restore_cpu(&worker.policy, &worker.cpu, restore.isa_enforced)))
+            error = kernel_snapshot_fail(restore.message, sizeof(restore.message), -LINUX_ENOTSUP, "%s", failure);
+    }
+    kernel_snapshot_restore_release(&restore);
+    UnmapViewOfFile(data);
+    if (error) {
+        snprintf(message, capacity, "cannot restore the snapshot: %s", restore.message);
+        return message;
+    }
+    worker.image.brk_start = restore.brk_start;
+    worker.image.brk = restore.brk;
+    // The stack outlives the program, which an execve replaces (windows_image_exec_build).
+    const GuestRegion *stack = &worker.image.memory.stack;
+    windows_allocations_keep(&worker.image.allocations, stack->start.value, stack->size);
+    // The program, as execve and a fork child take it.
+    KernelExec *exec = &worker.program.exec;
+    snprintf(exec->path, sizeof(exec->path), "%s", worker.mounts.vfs.proc.exe_path);
+    snprintf(exec->program, sizeof(exec->program), "%s", worker.mounts.vfs.proc.exe_path);
+    return NULL;
+}
+
+// Continues the process the snapshot `options->snapshot` holds. Returns only if it cannot.
+static int restore_guest(const WindowsWorkerOptions *options) {
+    _Alignas(16) unsigned char dispatch_stack[DISPATCH_STACK_BYTES];
+    worker.process = (KernelProcess){.machine = GUEST_X86_64, .abi = &guest_abi_x86_64, .memory = &worker.image.memory};
+    // The process table comes from the snapshot: the process keeps its pid, its threads their tids.
+    if (open_instance(NULL)) return reject("cannot set up the process's instance");
+    kernel_locks_init(&worker.process.locks, KERNEL_LOCKS_FINE);
+    if (windows_signals_init(&worker.process, &kernel_block_hooks)) return reject("cannot set up signals");
+    char message[320];
+    const char *failure = read_snapshot(options->snapshot, options->remap, message, sizeof(message));
+    if (failure) return reject(failure);
+    active = &main_thread;
+    int error = start_engine();
+    if (error) return error;
+    // Each thread takes its registers, now that the engine knows the CPU's vector state.
+    for (size_t index = 0; index < restoring.count; ++index) {
+        WindowsThread *thread = restoring.threads[index];
+        if (x86_shadow_thread_restore(&thread->shadow, NULL, restoring.records[index], restoring.sizes[index],
+                                      thread->fs_base))
+            return reject("cannot restore the snapshot: a thread's registers do not fit this CPU");
+        free(restoring.records[index]);
+    }
+    set_dispatch_stack(&main_thread, dispatch_stack + sizeof(dispatch_stack));
+    KernelProcessTable *table = &worker.instance.processes;
+    int32_t host = (int32_t)GetCurrentProcessId();
+    kernel_ptable_set_host(table, worker.process.pid, host, worker.process.pid);
+    kernel_task_link(&main_thread.guest.task);
+    if (main_thread.guest.tid != (uint32_t)worker.process.pid)
+        kernel_ptable_set_host(table, (int32_t)main_thread.guest.tid, host, main_thread.guest.tid);
+    for (size_t index = 1; index < restoring.count; ++index) {
+        WindowsThread *thread = restoring.threads[index];
+        HANDLE ready = thread->ready;
+        uintptr_t native = _beginthreadex(NULL, 0, enter_child, thread, 0, NULL);
+        if (!native) return reject("cannot start a thread of the snapshot");
+        __atomic_store_n(&thread->host, (HANDLE)native, __ATOMIC_RELEASE); // closed as the thread exits
+        kernel_task_link(&thread->guest.task);
+        kernel_ptable_set_host(table, (int32_t)thread->guest.tid, host, thread->guest.tid);
+        if (!SetEvent(ready)) return reject("cannot start a thread of the snapshot");
+    }
+    free(restoring.threads);
+    free(restoring.records);
+    free(restoring.sizes);
+    restoring.threads = NULL;
+    restoring.records = NULL;
+    restoring.sizes = NULL;
+    if ((error = start_control(options->control))) return error;
+    return enter_guest();
+}
+#endif
+
+// Runs worker.program, prepared, as the process's first program, with the control channel
+// `control` (or INVALID_HANDLE_VALUE). Returns only if it cannot.
+static int start_guest(HANDLE control) {
     _Alignas(16) unsigned char dispatch_stack[DISPATCH_STACK_BYTES];
 #ifdef ELF_RUNTIME_X86_SHADOW
     // The guest's stack is memory of its own, which a fork child can have at the same address:
@@ -1452,6 +1686,7 @@ static int start_guest(void) {
     if (join_instance(NULL, 0)) return reject("cannot set up the process's instance");
     if ((error = open_process(dispatch_stack + sizeof(dispatch_stack)))) return error;
     if ((error = start_engine())) return error;
+    if ((error = start_control(control))) return error;
 #ifdef ELF_RUNTIME_X86_SHADOW
     set_entry_state(&active->shadow, entry, sp);
 #else
@@ -1496,7 +1731,11 @@ int windows_run_fork(HANDLE section) {
 }
 
 int windows_run_worker(const WindowsWorkerOptions *options) {
-    if (!options->argc) return reject("worker requires a guest program");
+    int restoring = options->snapshot != INVALID_HANDLE_VALUE;
+#ifndef ELF_RUNTIME_X86_SHADOW
+    if (restoring) return reject("restoring a snapshot needs the shadow engine (elfrun-shadow)");
+#endif
+    if (!restoring && !options->argc) return reject("worker requires a guest program");
 #ifdef ELF_RUNTIME_ENGINE_TEST
     SetErrorMode(SEM_NOGPFAULTERRORBOX | SEM_FAILCRITICALERRORS);
 #endif
@@ -1508,7 +1747,8 @@ int windows_run_worker(const WindowsWorkerOptions *options) {
     int baseline = options->cpu ? guest_cpu_baseline_parse(GUEST_X86_64, options->cpu)
                                 : (int)guest_cpu_default_baseline(GUEST_X86_64);
     if (baseline < 0) return reject("--cpu must be host, x86-64-v1, x86-64-v2, x86-64-v3 or x86-64-v4");
-    const char *cpu_failure = choose_cpu((GuestCpuBaseline)baseline);
+    // A restored guest is shown the CPU its snapshot recorded.
+    const char *cpu_failure = restoring ? NULL : choose_cpu((GuestCpuBaseline)baseline);
     if (cpu_failure) return reject(cpu_failure);
     kernel_futex_init(&worker.futex);
     const char *page_error = windows_image_set_page_size(&worker.image, &guest_abi_x86_64);
@@ -1518,6 +1758,10 @@ int windows_run_worker(const WindowsWorkerOptions *options) {
     open_descriptor_table();
     if (!failure) failure = mount_file_systems();
     if (failure) return reject(failure);
+#ifdef ELF_RUNTIME_X86_SHADOW
+    // The snapshot has the descriptors, the standard streams among them.
+    if (restoring) return restore_guest(options);
+#endif
     if (windows_files_install_standard(&worker.files, &kernel_block_hooks))
         return reject("cannot duplicate worker standard streams");
 
@@ -1528,5 +1772,5 @@ int windows_run_worker(const WindowsWorkerOptions *options) {
         snprintf(message, sizeof(message), "cannot run the guest program (Linux errno %d)", -error);
         return reject(message);
     }
-    return start_guest();
+    return start_guest(options->control);
 }

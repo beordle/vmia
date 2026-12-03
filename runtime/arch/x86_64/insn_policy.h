@@ -78,6 +78,15 @@ void x86_insn_policy_set_cpu(X86InsnPolicy *policy, const GuestCpuModel *cpu, co
 // emulating what of the baseline the host lacks where it can (x86_isa_emulated), and `policy`
 // set to show and enforce it (x86_insn_policy_set_cpu). Returns NULL, or a message.
 const char *x86_insn_policy_choose_cpu(X86InsnPolicy *policy, GuestCpuBaseline baseline, GuestCpuModel *cpu);
+// What an x86-64 guest may be shown on this host: its CPU (guest_cpu_host) and the features the
+// engines emulate where it lacks them (x86_isa_emulated), which a restore checks a snapshot's
+// model against (core/snapshot.h, KernelSnapshotRestore.host_cpu and host_emulated). NULL, or a
+// message.
+const char *x86_insn_host_cpu(GuestCpuModel *host, uint64_t emulated[GUEST_CPU_WORDS]);
+// A restored guest's CPU: shows it `cpu`, the model its snapshot recorded, on this host
+// (x86_insn_policy_set_cpu), and checks that the engine holds it to its instruction set exactly
+// when the snapshot's engine did (`enforced`). NULL, or why it cannot go on here.
+const char *x86_insn_policy_restore_cpu(X86InsnPolicy *policy, const GuestCpuModel *cpu, int enforced);
 // Nonzero when every class runs as the host does it.
 int x86_insn_policy_is_default(const X86InsnPolicy *policy);
 // Nonzero when the host provides what emulating this policy needs.

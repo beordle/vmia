@@ -1,11 +1,13 @@
 // A guest program for the snapshot tests (run.sh): it is snapshotted while it runs, killed, and
 // restored in another worker, where it must go on as if nothing had happened.
 //
-//   snapshot counter N      prints "count I" every 20 ms for I < N, then "done"; the monotonic
-//                           clock must never go back
+//   snapshot counter N      prints "ids PID TID", then "count I" every 20 ms for I < N, then
+//                           "ids PID TID" again and "done"; the monotonic clock must never go
+//                           back, and a restore keeps the pid and the tid
 //   snapshot state GO_FILE  sets up a pipe holding bytes, an eventfd, a timerfd, an epoll
 //                           instance and a thread blocked in read(), prints "ready", and waits
-//                           for GO_FILE; then checks each of them and prints "PASSED". It also
+//                           for GO_FILE; then checks each of them and prints "PASSED". The
+//                           thread prints "reader PID TID" before it blocks and after. It also
 //                           has /etc/hostname open partway, and a listening loopback socket,
 //                           which a restore closes: its port is free again
 //
@@ -20,6 +22,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/syscall.h>
 #include <sys/epoll.h>
 #include <sys/socket.h>
 #include <sys/eventfd.h>
@@ -34,6 +37,10 @@ static int64_t monotonic_ns(void) {
 }
 
 static int64_t last_ns;
+
+static void print_ids(const char *what) {
+    dprintf(1, "%s %d %ld\n", what, (int)getpid(), (long)syscall(SYS_gettid));
+}
 
 // The monotonic clock goes on from where the snapshot was taken.
 static void check_monotonic(void) {
@@ -51,6 +58,7 @@ static void pause_ms(int ms) {
 }
 
 static int counter(int count) {
+    print_ids("ids");
     for (int i = 0; i < count; ++i) {
         check_monotonic();
         dprintf(1, "count %d\n", i);
@@ -63,6 +71,7 @@ static int counter(int count) {
     if (until.tv_nsec >= 1000000000) until.tv_sec += 1, until.tv_nsec -= 1000000000;
     while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &until, NULL) == EINTR) {}
     check_monotonic();
+    print_ids("ids");
     dprintf(1, "done\n");
     return 0;
 }
@@ -72,8 +81,10 @@ static int blocked[2];
 static void *reader(void *argument) {
     (void)argument;
     char buffer[32] = {0};
+    print_ids("reader");
     ssize_t count = read(blocked[0], buffer, sizeof(buffer) - 1);
     dprintf(1, "thread read %zd: %s\n", count, count > 0 ? buffer : "");
+    print_ids("reader");
     return NULL;
 }
 

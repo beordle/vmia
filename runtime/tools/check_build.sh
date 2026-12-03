@@ -21,6 +21,9 @@
 # N  Windows x64 shadow worker sends guest sockets through a SOCKS5 server under wine
 #    (tests/net/run.sh; L runs the same cases with the Linux worker). Skipped where wine or
 #    python3 is missing.
+# M  Snapshots cross hosts: the Linux x86-64 worker's go on in the Windows x64 shadow worker under
+#    wine and the other way (tests/migrate/run.sh). Needs an x86-64 Linux host; skipped where wine
+#    is missing.
 #
 # Environment:
 #   ZIG        zig executable (default: zig on PATH). Version 0.15.2 is known to work:
@@ -29,15 +32,16 @@
 #   CC         host C compiler for checks A, E, X and L (default: cc)
 #   MACOS_SDK  path to a macOS SDK; when unset, check B uses the declaration stubs in
 #              tools/macos-sdk-stubs for the few SDK headers zig does not ship
-#   WINE       wine executable for checks S and N (default: wine on PATH); WINEPREFIX as for wine
+#   WINE       wine executable for checks S, N and M (default: wine on PATH); WINEPREFIX as for wine
+#   MIGRATE_ROOTFS  an Alpine root directory: check M also moves a busybox shell (tests/migrate/run.sh)
 set -eu
 
 runtime=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-only=ABCDEFGHWXLSN
+only=ABCDEFGHWXLSNM
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --only) only=$(printf '%s' "$2" | tr -d ', '); shift 2 ;;
-        -h|--help) sed -n '2,31p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,35p' "$0"; exit 0 ;;
         -*) printf 'unknown option: %s\n' "$1" >&2; exit 2 ;;
         *) break ;;
     esac
@@ -305,6 +309,22 @@ if want N; then
         else
             sed 's/^/    /' "$out/N.log" | tail -n 40
             fail N "guest sockets under wine"
+        fi
+    fi
+fi
+
+if want M; then
+    if [ "$(uname -s)" != Linux ] || [ "$(uname -m)" != x86_64 ]; then
+        skip M "needs an x86-64 Linux host"
+    elif ! command -v "${WINE:-wine}" >/dev/null 2>&1; then
+        skip M "wine not found; set WINE"
+    elif need_zig M; then
+        if ZIG="$zig" sh "$runtime/../tests/migrate/run.sh" "$out/M" >"$out/M.log" 2>&1; then
+            grep 'skipped' "$out/M.log" | sed 's/^/  /' || true
+            pass M
+        else
+            sed 's/^/    /' "$out/M.log" | tail -n 40
+            fail M "snapshots across hosts"
         fi
     fi
 fi

@@ -153,6 +153,11 @@ int x86_shadow_write_fault(uint64_t address);
 // Sets up a thread's state to start at `rip` with stack `rsp`. dispatch_sp is the host stack the
 // engine's own code runs on for this thread; it must be 16-byte aligned.
 void x86_shadow_thread_init(X86ThreadState *state, void *dispatch_sp, uint64_t rip, uint64_t rsp);
+// Sets up a thread of a snapshot (core/snapshot.h) to go on where `record`, the registers
+// GuestAbi.context_encode recorded, says, with FS base `fs_base`. 0, or a negative Linux errno
+// for a record this CPU cannot hold.
+int x86_shadow_thread_restore(X86ThreadState *state, void *dispatch_sp, const unsigned char *record, size_t size,
+                              uint64_t fs_base);
 // The engine's lock, which translation and invalidation hold. A host that forks holds it across
 // the fork, so the child does not inherit it held by a thread the child does not have.
 void x86_shadow_lock(void);

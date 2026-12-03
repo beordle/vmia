@@ -102,7 +102,7 @@ static int map_elf(const WindowsLoader *loader, const unsigned char *data, ElfIm
         .placed = placed, .accepted = accepted,
     };
     image->memory.region_count = total;
-    if (image->mapped_count == 1) image->brk = base + (high - low);
+    if (image->mapped_count == 1) image->brk = image->brk_start = base + (high - low);
     if (bias) bias->value = base - low;
     plan->entry.value = base + (plan->entry.value - low);
     plan->phdr.value = base + (plan->phdr.value - low);

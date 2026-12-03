@@ -6,6 +6,7 @@
 #include "epoll.h"
 #include "errno_map.h"
 #include "fs/kernfs.h"
+#include "kernel_lock.h"
 #include "signalfd.h"
 #include "sys_file.h"
 #include "sys_process.h"
@@ -364,6 +365,40 @@ static int closed_restore(KernelSnapshotRestore *restore, SnapshotReader *in, Gu
 
 static const KernelSnapshotFileKind closed_kind = {KERNEL_SNAPSHOT_FILE_CLOSED, closed_restore, NULL};
 
+// ---- The host kinds ------------------------------------------------------------------------------
+
+void kernel_snapshot_put_host_stream(SnapshotWriter *out, const KernelSnapshotHostStream *stream) {
+    snapshot_put_u32(out, KERNEL_SNAPSHOT_FILE_HOST_STREAM);
+    snapshot_put_u32(out, stream->stream);
+    snapshot_put_u32(out, stream->flags);
+}
+
+int kernel_snapshot_get_host_stream(SnapshotReader *in, KernelSnapshotHostStream *stream) {
+    stream->stream = snapshot_get_u32(in);
+    stream->flags = snapshot_get_u32(in);
+    return in->error || stream->stream > 2 ? -LINUX_EINVAL : 0;
+}
+
+enum { PIPE_END_READ = 0, PIPE_END_WRITE = 1 };
+
+void kernel_snapshot_put_host_pipe(SnapshotWriter *out, const KernelSnapshotHostPipe *pipe) {
+    snapshot_put_u32(out, KERNEL_SNAPSHOT_FILE_HOST_PIPE);
+    snapshot_put_u64(out, pipe->pipe);
+    snapshot_put_u8(out, pipe->write_end ? PIPE_END_WRITE : PIPE_END_READ);
+    snapshot_put_u32(out, pipe->flags);
+    snapshot_put_u32(out, pipe->size);
+    snapshot_put_bytes(out, pipe->held, pipe->size);
+}
+
+int kernel_snapshot_get_host_pipe(SnapshotReader *in, KernelSnapshotHostPipe *pipe) {
+    pipe->pipe = snapshot_get_u64(in) | UINT64_C(1) << 63;
+    pipe->write_end = snapshot_get_u8(in) == PIPE_END_WRITE;
+    pipe->flags = snapshot_get_u32(in);
+    pipe->size = snapshot_get_u32(in);
+    pipe->held = snapshot_get_view(in, pipe->size);
+    return in->error ? -LINUX_EINVAL : 0;
+}
+
 // ---- Taking a snapshot ---------------------------------------------------------------------------
 
 static void put_header(KernelSnapshotSave *save, SnapshotWriter *out) {
@@ -672,6 +707,40 @@ int kernel_snapshot_save(KernelSnapshotSave *save, SnapshotWriter *out) {
     return error;
 }
 
+int kernel_snapshot_take(KernelTask *control, KernelSnapshotSave *save, SnapshotWriter *out) {
+    KernelProcess *process = save->process;
+    kernel_lock_acquire(control, KSYS_LOCK_SIGNAL);
+    kernel_signal_freeze(control);
+    size_t count = 0;
+    for (KernelTask *task = process->tasks; task; task = task->next_task) ++count;
+    KernelSnapshotThread *threads = calloc(count ? count : 1, sizeof(*threads));
+    if (!threads) return FAIL(save, -LINUX_ENOMEM, "out of memory");
+    size_t parked = 0;
+    for (KernelTask *task = process->tasks; task; task = task->next_task) {
+        if (!task->regs) continue; // ending: it never parked
+        KernelSnapshotThread *thread = &threads[parked++];
+        *thread = (KernelSnapshotThread){.task = task, .regs = task->regs};
+        if (save->thread_state) save->thread_state(save->host, task, &thread->tls, &thread->clear_child_tid);
+        if (task->tid == process->pid && thread != threads) { // the first thread first
+            KernelSnapshotThread first = threads[0];
+            threads[0] = *thread;
+            *thread = first;
+        }
+    }
+    save->threads = threads;
+    save->thread_count = parked;
+    int error = parked ? kernel_snapshot_save(save, out) : FAIL(save, -LINUX_ESRCH, "the process has no thread left");
+    save->threads = NULL;
+    save->thread_count = 0;
+    free(threads);
+    return error;
+}
+
+void kernel_snapshot_resume(KernelTask *control) {
+    kernel_signal_thaw(control->process);
+    kernel_lock_release(control);
+}
+
 // ---- Restoring one -------------------------------------------------------------------------------
 
 struct KernelSnapshotObject {
@@ -880,8 +949,21 @@ static int restore_process_table(KernelSnapshotRestore *restore, SnapshotReader 
     return 0;
 }
 
+// Whether `prefix` is in the comma-separated list `remap`.
+static int remapped(const char *remap, const char *prefix) {
+    size_t length = strlen(prefix);
+    for (const char *at = remap; at && *at;) {
+        const char *end = strchr(at, ',');
+        size_t item = end ? (size_t)(end - at) : strlen(at);
+        if (item == length && !memcmp(at, prefix, length)) return 1;
+        at = end ? end + 1 : NULL;
+    }
+    return 0;
+}
+
 // The mount the snapshot names must be here, of the same kind, and the same one unless it is
-// bound anew (a host directory).
+// bound anew (a host directory); or any file system where the restore remaps it
+// (KernelSnapshotRestore.remap).
 static int restore_mount(KernelSnapshotRestore *restore, SnapshotReader *in) {
     char prefix[64];
     snapshot_get_string(in, prefix, sizeof(prefix));
@@ -895,6 +977,7 @@ static int restore_mount(KernelSnapshotRestore *restore, SnapshotReader *in) {
     for (unsigned i = 0; i < files->mount_count; ++i) {
         const KernelMount *mount = &files->mounts[i];
         if (strcmp(mount->prefix, prefix)) continue;
+        if (remapped(restore->remap, prefix)) return 0;
         KernelFsSnapshot here = {0};
         if (!mount->ops->snapshot || mount->ops->snapshot(mount->fs, &here) || strcmp(here.kind, recorded.kind))
             return FAIL(restore, -LINUX_ENODEV, "%s is not a file system of kind %s here", prefix, recorded.kind);
