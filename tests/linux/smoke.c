@@ -179,8 +179,12 @@ static void check_code(void) {
 
     // A dual-mapped JIT: one file mapped twice, written through the read-write view and run
     // through the read-execute one. The writable view is made after the code first ran, then
-    // written again once more code ran.
-    char name[] = "/tmp/smoke-dual.XXXXXX";
+    // written again once more code ran. The file is below SMOKE_SHARED_DIR, as for the other
+    // shared file mappings (check_shared_mappings): a runtime may share only the pages of host
+    // files (the Windows worker's /tmp is a tmpfs of its own, which it cannot map MAP_SHARED).
+    const char *shared = getenv("SMOKE_SHARED_DIR");
+    char name[PATH_MAX];
+    snprintf(name, sizeof(name), "%s/smoke-dual.XXXXXX", shared && *shared ? shared : "/tmp");
     int fd = mkstemp(name);
     ok = fd >= 0 && unlink(name) == 0 && ftruncate(fd, (off_t)page) == 0;
     unsigned char *rx = ok ? mmap(NULL, page, PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0) : MAP_FAILED;
