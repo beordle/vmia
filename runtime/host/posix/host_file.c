@@ -23,6 +23,7 @@
 #include <sys/xattr.h>
 #include <unistd.h>
 #ifdef __linux__
+#include <sys/syscall.h>
 #include <sys/sysmacros.h>
 #endif
 
@@ -203,14 +204,30 @@ static int file_set_flags(void *object, unsigned open_flags) {
 
 static KernelTimespec timespec_of(time_t sec, long nsec) { return (KernelTimespec){(int64_t)sec, nsec}; }
 
+// The worker's host user and group, which never change while it runs: asked once, not with every
+// stat. A race between two first callers writes the same values.
+static uid_t host_uid(void) {
+    static _Atomic long known = -1;
+    long uid = known;
+    if (uid < 0) known = uid = (long)getuid();
+    return (uid_t)uid;
+}
+
+static gid_t host_gid(void) {
+    static _Atomic long known = -1;
+    long gid = known;
+    if (gid < 0) known = gid = (long)getgid();
+    return (gid_t)gid;
+}
+
 void host_stat_to_kernel(const struct stat *host, KernelStat *out) {
     *out = (KernelStat){
         .dev = (uint64_t)host->st_dev,
         .ino = (uint64_t)host->st_ino,
         .nlink = (uint64_t)host->st_nlink,
         .mode = (uint32_t)host->st_mode,
-        .uid = host->st_uid == getuid() ? kernel_identity()->uid : 0,
-        .gid = host->st_gid == getgid() ? kernel_identity()->gid : 0,
+        .uid = host->st_uid == host_uid() ? kernel_identity()->uid : 0,
+        .gid = host->st_gid == host_gid() ? kernel_identity()->gid : 0,
         .rdev = (uint64_t)host->st_rdev,
         .size = (int64_t)host->st_size,
         .blksize = (int64_t)host->st_blksize,
@@ -351,11 +368,50 @@ static int write_owner(const OwnerName *file, const KernelOwner *owner) {
 
 static int keeps_owner(mode_t mode) { return S_ISREG(mode) || S_ISDIR(mode); }
 
+#if defined(__linux__) && defined(__x86_64__)
+// getxattrat(2) (Linux 6.13): the attribute of `name` in `dir` in one call, where the path through
+// /proc/self/fd costs a walk of procfs as well. Returns the attribute's size, or -1 with errno;
+// ENOSYS once, on an older host, and the caller takes the other way from then on.
+enum { SYS_GETXATTRAT = 464 };
+static ssize_t getxattr_at(int dir, const char *name, int nofollow, void *value, size_t size) {
+    static _Atomic int missing;
+    if (missing) {
+        errno = ENOSYS;
+        return -1;
+    }
+    struct {
+        uint64_t value;
+        uint32_t size, flags;
+    } arguments = {(uint64_t)(uintptr_t)value, (uint32_t)size, 0};
+    int itself = !strcmp(name, ".");
+    unsigned flags = (itself ? AT_EMPTY_PATH : 0) | (nofollow && !itself ? AT_SYMLINK_NOFOLLOW : 0);
+    long result = syscall(SYS_GETXATTRAT, dir, itself ? "" : name, flags, KERNEL_OWNER_XATTR, &arguments,
+                          sizeof(arguments));
+    if (result < 0 && (errno == ENOSYS || errno == EINVAL || errno == EBADF)) {
+        if (errno == ENOSYS) missing = 1;
+        errno = ENOSYS; // EBADF: an O_PATH descriptor this host does not take; the path way does
+    }
+    return result;
+}
+#endif
+
 void host_owner_apply_at(int dir, const char *name, int nofollow, KernelStat *status) {
     OwnerName file;
     KernelOwner owner;
-    if (keeps_owner((mode_t)status->mode) && !owner_name(dir, name, nofollow, &file) && read_owner(&file, &owner) > 0)
-        kernel_owner_apply(status, &owner);
+    if (!keeps_owner((mode_t)status->mode)) return;
+#if defined(__linux__) && defined(__x86_64__)
+    if (!owner_unsupported()) {
+        unsigned char bytes[KERNEL_OWNER_SIZE];
+        ssize_t size = getxattr_at(dir, name, nofollow, bytes, sizeof(bytes));
+        if (size >= 0) {
+            if (!kernel_owner_decode(bytes, (size_t)size, &owner)) kernel_owner_apply(status, &owner);
+            return;
+        }
+        if (errno != ENOSYS && errno != EACCES) return; // none, or none to be had
+        // Otherwise (EACCES, which lends a permission, or no such call) the path way below.
+    }
+#endif
+    if (!owner_name(dir, name, nofollow, &file) && read_owner(&file, &owner) > 0) kernel_owner_apply(status, &owner);
 }
 
 int host_owner_chown_at(int dir, const char *name, int nofollow, uint32_t uid, uint32_t gid, uint32_t mode) {
