@@ -567,6 +567,8 @@ class Session:
             self.rootfs = Path(args.rootfs).resolve()
         want_wine = args.matrix == 'full' and bool(shutil.which(args.wine or 'wine'))
         self.built = build(out, self.zig, self.cc, self.rootfs, want_wine)
+        # The tree as it was built, whatever changes while the cases run.
+        self.build_info = describe_build(self.built['worker'], self.zig, self.cc)
         self.roots = {'bench': str(self.built['root']), 'host': '/'}
         if self.rootfs:
             self.roots['alpine'] = str(self.rootfs)
@@ -616,7 +618,7 @@ class Session:
         args = self.args
         document = {
             'schema': SCHEMA, 'backend': 'linux', 'host': describe_host(),
-            'build': describe_build(self.built['worker'], self.zig, self.cc), 'comparators': {},
+            'build': self.build_info, 'comparators': {},
             'tools': tools_metadata(args),
             'options': {'matrix': args.matrix, 'repeat': args.repeat, 'warmup': args.warmup,
                         'budget_ms': args.budget_ms, 'pin': {k: sorted(v) for k, v in self.ctx.pins.items()}},

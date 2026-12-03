@@ -149,6 +149,15 @@ would experience them.
 `app.sqlite`, `app.python` and `app.node` run their one program directly rather than through a
 shell, so that QEMU (which cannot follow `execve`) can run them too.
 
+**Caps, found in phase 2.** The real workloads take long enough under some comparators that 10
+repetitions of each would take most of a day, so each has a repetition cap and a timeout
+(`workloads.py`): the compile cases 3 repetitions and 300 s, `app.git`, `app.sqlite` and
+`app.node` 5. A configuration that exceeds the timeout is `FAIL` with that reason and is not
+repeated. The compile cases are the reason: they take 7 s natively, but under the worker a single
+`cc1` run on one Lua file takes about a minute (shadow) to four (AOT), because the engine's
+invalidation of a guest range walks every translated block on each `munmap` and `mprotect` (the
+first full report has the profile).
+
 Pinned versions (Alpine 3.21 main/community, x86-64, as indexed today): gcc 14.2.0-r4, musl-dev
 1.2.5-r12, make 4.4.1-r2, python3 3.12.16-r0, git 2.47.3-r0, nodejs 22.23.5-r0; Lua 5.4.7 and the
 SQLite 3.48.0 source tree (for `speedtest1.c`, which is not in the amalgamation) from their
@@ -171,7 +180,7 @@ because it makes the gate portable between machines.
 | `vmia` (`linux` backend) | `runtime/linux` worker built by `runtime/linux/build.sh`; `ELFRUN_ENGINE`, `ELFRUN_CPU`, `ELFRUN_CACHE_DIR`, `ELFRUN_ROOT` for rootfs cases | yes |
 | `vmia` (`windows-wine` backend) | the Windows x64 worker's engine-test build (`windows/build_x86_64_shadow.sh --engine-test`) under wine, `--rootfs`, `--cpu=` | yes, **indicative only** (below) |
 | `runsc-systrap`, `runsc-ptrace` | gVisor `runsc run` on a generated OCI bundle whose root is the benchmark rootfs (or a minimal one holding the static programs); `--network=none` (its netstack still has loopback), `--ignore-cgroups`; the I/O work directory bind-mounted | yes: release `20241118.0` downloaded from `storage.googleapis.com/gvisor/releases` works with both platforms here. Ubuntu's `runsc` package (20230807) hangs at sandbox start and is not used. The KVM platform needs `/dev/kvm` |
-| `qemu` | `qemu-x86_64 -cpu max` (TCG: a real emulator on the same architecture); rootfs cases run QEMU inside the chroot from a static build | yes: Ubuntu's `qemu-user` 8.2.2 installs and runs |
+| `qemu` | `qemu-x86_64 -cpu max` (TCG: a real emulator on the same architecture); rootfs cases run with `-L ROOT` (QEMU loads the interpreter and libraries from the root; it does not confine the program, so the run's guest-path arguments, `/bench/...`, are passed as host paths) | yes: Ubuntu's `qemu-user` 8.2.2 installs and runs |
 | `firecracker` | a microVM booting the same rootfs as an ext4 image, whose init runs the case and prints its result line on the serial console | **no**: there is no `/dev/kvm` here (this machine is itself a Firecracker guest, kernel `6.18.44-fc`). The runner is written so the suite runs it unchanged on a KVM host (`--firecracker BIN --kernel VMLINUX`) |
 
 Not every comparator can run every case, and the report says why instead of leaving a blank:
