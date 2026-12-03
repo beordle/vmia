@@ -1,4 +1,5 @@
 #include "worker_options.h"
+#include "control.h"
 #include "broker.h"
 #include "dir_fs.h"
 #include "../core/net/dns.h"
@@ -271,7 +272,7 @@ static void drop_cache(HANDLE cache, PSID capability) {
 // process has them, and nothing else.
 enum { WORKER_ENVIRONMENT_CHARS = 1024 };
 static void worker_environment(wchar_t block[WORKER_ENVIRONMENT_CHARS]) {
-    static const wchar_t *const names[] = {L"ELFRUN_FAKEROOT", L"ELFRUN_TRACE"};
+    static const wchar_t *const names[] = {L"ELFRUN_TRACE"};
     size_t used = 0;
     for (size_t index = 0; index < sizeof(names) / sizeof(*names); ++index) {
         wchar_t value[256];
@@ -321,11 +322,12 @@ static int launch_worker(PSID sid, wchar_t *folder, wchar_t *program, const Laun
     const DWORD stream_names[3] = {STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE};
     // The worker inherits these handles and no others: its options, the files, the instance and the
     // cache directory they name, and the standard streams.
-    HANDLE allowed[11];
+    HANDLE allowed[14];
     size_t count = 0;
     if (launch) {
         const HANDLE named[] = {worker.program, worker.replacement, worker.interpreter, worker.rootfs,
-                                worker.mount.root, worker.instance, worker.cache};
+                                worker.mount.root, worker.instance, worker.cache, worker.snapshot, worker.control,
+                                worker.rootfs_upper};
         allowed[count++] = options;
         for (size_t index = 0; index < sizeof(named) / sizeof(named[0]); ++index)
             if (named[index] != INVALID_HANDLE_VALUE) allowed[count++] = named[index];
@@ -518,6 +520,13 @@ static int apply_env_option(StringList *environment, const wchar_t *option) {
     return 0;
 }
 
+// A host directory for windows/dir_fs.h, which the worker inherits.
+static HANDLE open_directory(const wchar_t *path) {
+    SECURITY_ATTRIBUTES security = {.nLength = sizeof(security), .bInheritHandle = TRUE};
+    return CreateFileW(path, WINDOWS_DIR_FS_ROOT_ACCESS, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                       &security, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+}
+
 // `--mount /GUEST=HOST_DIR[:ro]`: the host directory at guest path /GUEST. The launcher opens it,
 // with the caller's access, and the worker inherits the handle. Windows still checks each file
 // the worker opens below it against the AppContainer's token, so a sandboxed worker also needs
@@ -531,14 +540,32 @@ static int parse_mount(wchar_t *spec, WindowsWorkerOptions *worker) {
     size_t length = wcslen(host);
     worker->mount.read_only = length > 3 && !wcscmp(host + length - 3, L":ro");
     if (worker->mount.read_only) host[length - 3] = 0;
-    SECURITY_ATTRIBUTES security = {.nLength = sizeof(security), .bInheritHandle = TRUE};
-    worker->mount.root = CreateFileW(host, WINDOWS_DIR_FS_ROOT_ACCESS,
-                                     FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, &security,
-                                     OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    worker->mount.root = open_directory(host);
     if (worker->mount.root == INVALID_HANDLE_VALUE) return report("open mount directory", GetLastError());
     worker->mount.host_path = host;
     worker->mount.guest_path = windows_utf8_from_wide(spec);
     if (!worker->mount.guest_path) return report("mount guest path has no UTF-8 form", ERROR_NO_UNICODE_TRANSLATION);
+    return 0;
+}
+
+// `--remap /GUEST`: the mount at /GUEST stands for the snapshot's, whatever it is. The worker
+// takes them as one comma-separated list (KernelSnapshotRestore.remap).
+static int add_remap(WindowsWorkerOptions *worker, const wchar_t *path) {
+    char *item = windows_utf8_from_wide(path);
+    if (!item || item[0] != '/' || strchr(item, ',')) {
+        free(item);
+        return report("expected --remap /GUEST", ERROR_INVALID_PARAMETER);
+    }
+    size_t used = worker->remap ? strlen(worker->remap) : 0, length = strlen(item);
+    char *list = realloc((char *)worker->remap, used + 1 + length + 1);
+    if (!list) {
+        free(item);
+        return report("allocate options", ERROR_NOT_ENOUGH_MEMORY);
+    }
+    if (used) list[used++] = ',';
+    memcpy(list + used, item, length + 1);
+    worker->remap = list;
+    free(item);
     return 0;
 }
 
@@ -558,8 +585,12 @@ static void close_request(RunRequest *request) {
     close_handle(worker->interpreter);
     close_handle(worker->replacement);
     close_handle(worker->rootfs);
+    close_handle(worker->rootfs_upper);
     close_handle(worker->mount.root);
     close_handle(worker->cache);
+    close_handle(worker->snapshot);
+    close_handle(worker->control);
+    free((char *)worker->remap);
     free((char *)worker->mount.guest_path);
     free((char *)worker->trace);
     free((char *)worker->egress);
@@ -567,6 +598,7 @@ static void close_request(RunRequest *request) {
     free((char *)worker->cpu);
     free((char *)worker->engine);
     free((char *)worker->insn_policy);
+    free((char *)worker->user);
     free(request->interpreter_path);
     free(request->replacement_path);
     list_free(&request->arguments);
@@ -609,11 +641,13 @@ static int parse_dns(const wchar_t *value, WindowsWorkerOptions *worker) {
 }
 
 static const char USAGE[] =
-    "usage: elfrun run [--network] [--egress SETTING] [--dns RULES] [--cpu=BASELINE]\n"
-    "                  [--engine aot|shadow] [--insn-policy POLICY] [--rootfs PACK [--rootfs-writable]]\n"
+    "usage: elfrun run [--network] [--egress SETTING] [--dns RULES] [--cpu=BASELINE] [--engine aot|shadow]\n"
+    "                  [--insn-policy POLICY] [--rootfs PACK [--rootfs-writable | --rootfs-upper HOST_DIR]]\n"
+    "                  [--user UID[:GID]] [--allow-setuid]\n"
     "                  [--interp GUEST_PATH HOST_ELF] [--argv0 NAME] [--exec GUEST_PATH HOST_ELF] [--env-clear]\n"
     "                  [--env NAME[=VALUE]]... [--mount /GUEST=HOST_DIR[:ro]] [--trace[=CATEGORIES]] [--stats]\n"
-    "                  ELF [ARG...]\n"
+    "                  [--control NAME] (ELF [ARG...] | --restore SNAPSHOT [--remap /GUEST]...)\n"
+    "       elfrun control NAME (snapshot | snapshot-exit) FILE\n"
     "\n"
     "The guest gets the caller's environment, with PATH=/usr/bin:/bin and HOME=/root in place of the\n"
     "Windows values; --env-clear starts it empty, and each --env sets or passes one variable.\n"
@@ -624,13 +658,36 @@ static const char USAGE[] =
     "or rules:FILE; without it, queries go out as any other traffic.\n"
     "--cpu shows the guest a CPU baseline (host, x86-64-v1 to x86-64-v4) and holds it to its\n"
     "instruction set; the default is the host's CPU.\n"
-    "--engine chooses how the x86-64 engine translates: aot (the default) translates the program and its\n"
-    "interpreter when they load, and keeps the translation in %LOCALAPPDATA%\\vmia\\cache (or in\n"
-    "%ELFRUN_CACHE_DIR%; set and empty, no cache) for the next run; shadow translates each block when the\n"
-    "guest reaches it. --insn-policy says what the guest's CPUID, RDTSC, RDTSCP, RDRAND, RDSEED and XGETBV\n"
-    "do, for example cpuid=emulate,rdtsc=emulate,rdrand=forbid.\n"
+    "--engine chooses how the x86-64 engine translates: aot (the default) translates the program, its\n"
+    "interpreter and each library as they load, and keeps the translation in %LOCALAPPDATA%\\vmia\\cache\n"
+    "(or in %ELFRUN_CACHE_DIR%; set and empty, no cache) for the next run; shadow translates each block\n"
+    "when the guest reaches it. --insn-policy says what the guest's CPUID, RDTSC, RDTSCP, RDRAND, RDSEED\n"
+    "and XGETBV do, for example cpuid=emulate,rdtsc=emulate,rdrand=forbid.\n"
     "--rootfs-writable lets the guest change the rootfs: the changes stay in memory, over the pack,\n"
-    "and are gone when the guest exits.\n";
+    "and are gone when the guest exits; --rootfs-upper keeps them in HOST_DIR instead, for later runs.\n"
+    "--control NAME takes commands on the named pipe NAME, which `elfrun control` sends: snapshot\n"
+    "writes the guest's snapshot to FILE and lets it go on, snapshot-exit then ends it. --restore\n"
+    "continues a snapshot, from Linux or Windows, with this worker's standard streams, mounts and\n"
+    "CPU: --mount /=HOST_DIR gives a root that was a host directory, and --remap /GUEST takes the\n"
+    "file system at /GUEST here (such as the --rootfs pack at /) for the snapshot's, whatever it was.\n"
+    "--user runs the guest as UID (and GID, by default the same) instead of root, and is the owner of the\n"
+    "host's files that record none (%ELFRUN_USER% by default); --allow-setuid lets execve honor set-user-ID\n"
+    "and set-group-ID bits (%ELFRUN_ALLOW_SETUID%=1 by default).\n";
+
+// The identity options' defaults, from this process's environment: ELFRUN_USER and
+// ELFRUN_ALLOW_SETUID, as the Linux and macOS workers read them. Returns 0, or the status to exit
+// with.
+static int identity_from_environment(WindowsWorkerOptions *worker) {
+    wchar_t value[64];
+    DWORD length;
+    if (!worker->user && (length = GetEnvironmentVariableW(L"ELFRUN_USER", value, 64)) && length < 64 &&
+        !(worker->user = windows_utf8_from_wide(value)))
+        return report("ELFRUN_USER has no UTF-8 form", ERROR_NO_UNICODE_TRANSLATION);
+    if (!worker->allow_setuid && (length = GetEnvironmentVariableW(L"ELFRUN_ALLOW_SETUID", value, 64)) &&
+        length < 64 && !wcscmp(value, L"1"))
+        worker->allow_setuid = 1;
+    return 0;
+}
 
 // Reads the arguments of `elfrun run` (argv[2] on) into `request`. Returns 0, or the status to
 // exit with.
@@ -639,7 +696,9 @@ static int parse_run(RunRequest *request, int argc, wchar_t **argv) {
     *worker = (WindowsWorkerOptions){
         .program = INVALID_HANDLE_VALUE, .interpreter = INVALID_HANDLE_VALUE, .interpreter_path = "",
         .replacement = INVALID_HANDLE_VALUE, .replacement_path = "", .rootfs = INVALID_HANDLE_VALUE,
-        .mount.root = INVALID_HANDLE_VALUE, .instance = INVALID_HANDLE_VALUE, .cache = INVALID_HANDLE_VALUE,
+        .rootfs_upper = INVALID_HANDLE_VALUE, .mount.root = INVALID_HANDLE_VALUE,
+        .instance = INVALID_HANDLE_VALUE, .cache = INVALID_HANDLE_VALUE, .snapshot = INVALID_HANDLE_VALUE,
+        .control = INVALID_HANDLE_VALUE,
     };
     int program = 2, clear_environment = 0;
     wchar_t *guest_name = NULL;
@@ -657,6 +716,14 @@ static int parse_run(RunRequest *request, int argc, wchar_t **argv) {
             worker->stats = 1;
         } else if (!wcscmp(option, L"--rootfs-writable")) {
             worker->rootfs_writable = 1;
+        } else if (!wcscmp(option, L"--allow-setuid")) {
+            worker->allow_setuid = 1;
+        } else if (!wcscmp(option, L"--user")) {
+            // The worker checks the ids (kernel_identity_setup).
+            if (program == argc) error = report("option expects a value", ERROR_INVALID_PARAMETER);
+            else if (worker->user) error = report("expected one --user", ERROR_INVALID_PARAMETER);
+            else if (!(worker->user = windows_utf8_from_wide(argv[program++])))
+                error = report("user has no UTF-8 form", ERROR_NO_UNICODE_TRANSLATION);
         } else if (!wcscmp(option, L"--trace") || !wcsncmp(option, L"--trace=", 8)) {
             if (worker->trace) error = report("expected one --trace", ERROR_INVALID_PARAMETER);
             else if (!(worker->trace = option[7] ? windows_utf8_from_wide(option + 8) : _strdup("1")))
@@ -670,11 +737,32 @@ static int parse_run(RunRequest *request, int argc, wchar_t **argv) {
             clear_environment = 1;
         } else if (!wcscmp(option, L"--env") || !wcscmp(option, L"--mount") || !wcscmp(option, L"--argv0") ||
                    !wcscmp(option, L"--rootfs") || !wcscmp(option, L"--egress") || !wcscmp(option, L"--dns") ||
-                   !wcscmp(option, L"--engine") || !wcscmp(option, L"--insn-policy")) {
+                   !wcscmp(option, L"--restore") || !wcscmp(option, L"--remap") || !wcscmp(option, L"--control") ||
+                   !wcscmp(option, L"--rootfs-upper") || !wcscmp(option, L"--engine") ||
+                   !wcscmp(option, L"--insn-policy")) {
             if (program == argc) {
                 error = report("option expects a value", ERROR_INVALID_PARAMETER);
             } else if (!wcscmp(option, L"--dns")) {
                 error = parse_dns(argv[program++], worker);
+            } else if (!wcscmp(option, L"--restore")) {
+                if (worker->snapshot != INVALID_HANDLE_VALUE) error = report("expected one --restore", ERROR_INVALID_PARAMETER);
+                else if ((worker->snapshot = open_readonly(argv[program++], TRUE)) == INVALID_HANDLE_VALUE)
+                    error = report("open snapshot", GetLastError());
+            } else if (!wcscmp(option, L"--rootfs-upper")) {
+                if (worker->rootfs_upper != INVALID_HANDLE_VALUE)
+                    error = report("expected one --rootfs-upper", ERROR_INVALID_PARAMETER);
+                else if ((worker->rootfs_upper = open_directory(argv[program++])) == INVALID_HANDLE_VALUE)
+                    error = report("open rootfs upper directory", GetLastError());
+            } else if (!wcscmp(option, L"--remap")) {
+                error = add_remap(worker, argv[program++]);
+            } else if (!wcscmp(option, L"--control")) {
+                DWORD failure = 0;
+                if (worker->control != INVALID_HANDLE_VALUE) {
+                    error = report("expected one --control", ERROR_INVALID_PARAMETER);
+                } else if (!(worker->control = windows_control_create(argv[program++], &failure))) {
+                    worker->control = INVALID_HANDLE_VALUE;
+                    error = report("create the control pipe", failure);
+                }
             } else if (!wcscmp(option, L"--engine") || !wcscmp(option, L"--insn-policy")) {
                 // The worker checks them (x86_shadow_configure).
                 const char **setting = option[2] == L'e' ? &worker->engine : &worker->insn_policy;
@@ -712,15 +800,26 @@ static int parse_run(RunRequest *request, int argc, wchar_t **argv) {
             error = report("unrecognized run option", ERROR_INVALID_PARAMETER);
         }
     }
+    if (!error) error = identity_from_environment(worker);
     if (!error && !clear_environment && !inherit_environment(&request->environment))
         error = report("read the caller's environment", GetLastError());
     for (size_t index = 0; !error && index < env_count; ++index)
         error = apply_env_option(&request->environment, env_options[index]);
     free(env_options);
-    if (!error && worker->rootfs_writable && worker->rootfs == INVALID_HANDLE_VALUE)
-        error = report("--rootfs-writable needs --rootfs", ERROR_INVALID_PARAMETER);
+    if (!error && (worker->rootfs_writable || worker->rootfs_upper != INVALID_HANDLE_VALUE) &&
+        worker->rootfs == INVALID_HANDLE_VALUE)
+        error = report("--rootfs-writable and --rootfs-upper need --rootfs", ERROR_INVALID_PARAMETER);
+    if (!error && worker->rootfs_writable && worker->rootfs_upper != INVALID_HANDLE_VALUE)
+        error = report("expected --rootfs-writable or --rootfs-upper", ERROR_INVALID_PARAMETER);
+    if (!error && worker->remap && worker->snapshot == INVALID_HANDLE_VALUE)
+        error = report("--remap needs --restore", ERROR_INVALID_PARAMETER);
     if (error) return error;
 
+    if (worker->snapshot != INVALID_HANDLE_VALUE) {
+        // The snapshot has the program, its arguments and its environment.
+        if (program != argc) return report("--restore takes no ELF program", ERROR_INVALID_PARAMETER);
+        return 0;
+    }
     if (program == argc) return report("expected an ELF program", ERROR_INVALID_PARAMETER);
     worker->program = open_readonly(argv[program], TRUE);
     if (worker->program == INVALID_HANDLE_VALUE) return report("open ELF", GetLastError());
@@ -750,6 +849,7 @@ static int run_unsandboxed(const Launch *launch) {
 
 int wmain(int argc, wchar_t **argv) {
     if (argc >= 2 && !wcscmp(argv[1], L"--fork")) return fork_worker(argc, argv);
+    if (argc == 5 && !wcscmp(argv[1], L"control")) return windows_control_command(argv[2], argv[3], argv[4]);
     if (argc >= 2 && (!wcscmp(argv[1], L"--worker") || !wcscmp(argv[1], L"--probe")))
         return sandbox_worker(argc, argv);
     if (argc == 3 && !wcscmp(argv[1], L"check-isolation")) {

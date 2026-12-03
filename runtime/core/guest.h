@@ -67,11 +67,31 @@ uint64_t *elf_function_addresses(const unsigned char *bytes, size_t size, uint64
 int guest_code_image(const unsigned char *bytes, size_t size, const ElfImage *plan, uint64_t bias, size_t page_size,
                      GuestCodeImage *out);
 void guest_code_image_release(GuestCodeImage *image);
-// What the auxiliary vector says about the guest's CPU: AT_HWCAP, AT_HWCAP2 and AT_PLATFORM.
-// abi/cpu_model.h derives it from the guest's CPU model (guest_cpu_auxv).
+
+// An ELF file read in pieces, for a file that is not in memory: `read` puts up to `size` bytes
+// from `offset` at `buffer` and returns how many (fewer only at the end of the file), or a
+// negative errno.
+typedef struct {
+    int64_t (*read)(void *context, void *buffer, size_t size, uint64_t offset);
+    void *context;
+} ElfReader;
+
+// Whether a private mapping of `file` at `offset`, [start, start + size), is the code of an ELF
+// image for `machine`, as a dynamic linker maps it: the file pages of an executable PT_LOAD
+// segment, from that segment's first page, at the address the segment's virtual address puts them
+// for some load bias. Returns 1 with `image` describing that code (start..end, the part of the
+// mapping the segment's file bytes cover) and its entry points (malloc'ed; the caller frees them),
+// or 0.
+int elf_mapped_code(const ElfReader *file, GuestMachine machine, uint64_t start, uint64_t size, uint64_t offset,
+                    uint64_t page_size, GuestCodeImage *image);
+
+// What the auxiliary vector says about the guest's CPU: AT_HWCAP, AT_HWCAP2, AT_PLATFORM, and
+// AT_MINSIGSTKSZ (0: none), the stack its signal frames take (abi/signal_layout.h). abi/cpu_model.h
+// derives it from the guest's CPU model (guest_cpu_auxv).
 typedef struct {
     uint64_t hwcap, hwcap2;
     const char *platform;
+    uint64_t minsigstksz;
 } GuestCpuAux;
 
 // argc, argv, envp and the auxiliary vector of a new program at the top of `stack`. `cpu` may be
@@ -95,7 +115,6 @@ typedef struct {
     int exited;
 } GuestSyscallResult;
 enum { GUEST_EXIT_PROCESS = 1, GUEST_EXIT_THREAD = 2 };
-enum { GUEST_DEFAULT_UID = 1000, GUEST_DEFAULT_GID = 1000 };
 
 typedef struct {
     GuestAddress base;
@@ -111,7 +130,7 @@ typedef enum {
     GUEST_PIPE, GUEST_FORK, GUEST_EXECVE, GUEST_WAIT,
     GUEST_GETPPID, GUEST_SIGNALFD,
     GUEST_SET_ROBUST_LIST, GUEST_GET_ROBUST_LIST, GUEST_RLIMIT, GUEST_ITIMER, GUEST_SYSV_IPC,
-    GUEST_CAPGET, GUEST_CAPSET, GUEST_GETRUSAGE, GUEST_MSYNC,
+    GUEST_FCHOWN, GUEST_FCHOWNAT, GUEST_GETRUSAGE, GUEST_MSYNC,
     GUEST_GETCWD, GUEST_CHDIR, GUEST_GETDENTS, GUEST_ACCESSAT,
     GUEST_SETPGID, GUEST_GETPGID, GUEST_GETSID, GUEST_SETSID,
     GUEST_ARCH_PRCTL, GUEST_CLONE_THREAD, GUEST_GETTID, GUEST_SET_TID_ADDRESS, GUEST_FUTEX, GUEST_YIELD,
@@ -203,6 +222,7 @@ unsigned linux_trace_mask(void);
 // The process's name (prctl PR_SET_NAME, /proc/self/comm), NUL-terminated in 16 bytes.
 void kernel_comm_get(char out[16]);
 void kernel_comm_set(const char *name);
+// The effective uid and gid of the thread whose system call runs now (core/sys_cred.h).
 uint32_t guest_effective_uid(void);
 uint32_t guest_effective_gid(void);
 const char *linux_syscall_name(GuestMachine machine, uint64_t number, unsigned *category);

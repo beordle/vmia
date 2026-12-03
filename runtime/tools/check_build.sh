@@ -23,12 +23,15 @@
 # N  Windows x64 shadow worker sends guest sockets through a SOCKS5 server under wine
 #    (tests/net/run.sh; L runs the same cases with the Linux worker). Skipped where wine or
 #    python3 is missing.
-# M  External conformance suites (tests/external): the vendored trees match their UPSTREAM digests,
+# M  Snapshots cross hosts: the Linux x86-64 worker's go on in the Windows x64 shadow worker under
+#    wine and the other way (tests/migrate/run.sh). Needs an x86-64 Linux host; skipped where wine
+#    is missing.
+# U  External conformance suites (tests/external): the vendored trees match their UPSTREAM digests,
 #    and the smoke subsets of LTP and gVisor, built with zig, run on x86-64 linux-native (the
 #    oracle), the Linux worker (aot and shadow) and, where wine is present, the Windows x64 worker
 #    under wine, against the expectation files; the smoke subsets also build for aarch64. Needs an
 #    x86-64 Linux host and python3; skipped on other machines. Builds and the native results are
-#    kept in OUT_DIR/M, so a rerun with the same OUT_DIR is faster. The full matrix (every case of
+#    kept in OUT_DIR/U, so a rerun with the same OUT_DIR is faster. The full matrix (every case of
 #    both suites) is opt-in: sh tests/external/nightly.sh OUT.
 #
 # Environment:
@@ -38,17 +41,18 @@
 #   CC         host C compiler for checks A, E, X and L (default: cc)
 #   MACOS_SDK  path to a macOS SDK; when unset, check B uses the declaration stubs in
 #              tools/macos-sdk-stubs for the few SDK headers zig does not ship
-#   WINE       wine executable for checks S, N and M (default: wine on PATH); WINEPREFIX as for wine
+#   WINE       wine executable for checks S, N, M and U (default: wine on PATH); WINEPREFIX as for wine
+#   MIGRATE_ROOTFS  an Alpine root directory: check M also moves a busybox shell (tests/migrate/run.sh)
 #   JOBS       how many checks run at once (default: the CPU count; 1 runs them one by one). The
-#              build checks run first, then L, S, N and M; each verdict line ends with its time
+#              build checks run first, then L, S, N, M and U; each verdict line ends with its time
 set -eu
 
 runtime=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-only=ABCDEFGHWXLSNM
+only=ABCDEFGHWXLSNMU
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --only) only=$(printf '%s' "$2" | tr -d ', '); shift 2 ;;
-        -h|--help) sed -n '2,44p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,47p' "$0"; exit 0 ;;
         -*) printf 'unknown option: %s\n' "$1" >&2; exit 2 ;;
         *) break ;;
     esac
@@ -334,53 +338,69 @@ check_N() {
 check_M() {
     if [ "$(uname -s)" != Linux ] || [ "$(uname -m)" != x86_64 ]; then
         skip M "needs an x86-64 Linux host"
+    elif ! command -v "${WINE:-wine}" >/dev/null 2>&1; then
+        skip M "wine not found; set WINE"
+    elif need_zig M; then
+        if ZIG="$zig" sh "$runtime/../tests/migrate/run.sh" "$out/M" >"$out/M.log" 2>&1; then
+            grep 'skipped' "$out/M.log" | sed 's/^/  /' || true
+            pass M
+        else
+            sed 's/^/    /' "$out/M.log" | tail -n 40
+            fail M "snapshots across hosts"
+        fi
+    fi
+}
+
+check_U() {
+    if [ "$(uname -s)" != Linux ] || [ "$(uname -m)" != x86_64 ]; then
+        skip U "needs an x86-64 Linux host"
         return 0
     elif ! command -v python3 >/dev/null 2>&1; then
-        skip M "python3 not found"
+        skip U "python3 not found"
         return 0
     fi
-    need_zig M || return 0
+    need_zig U || return 0
     set -- --cell x86_64-linux-native --cell x86_64-linux-worker-aot --cell x86_64-linux-worker-shadow
     if command -v "${WINE:-wine}" >/dev/null 2>&1; then
         set -- "$@" --cell x86_64-windows-wine-shadow
     else
-        printf '  M: wine not found; the windows-wine cell is skipped\n'
+        printf '  U: wine not found; the windows-wine cell is skipped\n'
     fi
-    # The two suites run side by side, each with a quarter of the CPUs: L, S and N run guests
-    # beside M. Each builds for aarch64 after its x86-64 run.
-    m_jobs=$(( ($(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4) + 3) / 4 ))
+    # The two suites run side by side, each with a quarter of the CPUs: L, S, N and M run guests
+    # beside U. Each builds for aarch64 after its x86-64 run.
+    u_jobs=$(( ($(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4) + 3) / 4 ))
     suite=$runtime/../tests/elf-runtime/suite.py
-    m_failed=
-    python3 "$runtime/../tests/external/import.py" --check >"$out/M.log" 2>&1 || m_failed="$m_failed vendored-trees"
+    u_failed=
+    python3 "$runtime/../tests/external/import.py" --check >"$out/U.log" 2>&1 || u_failed="$u_failed vendored-trees"
     for name in ltp gvisor; do
         (
-            python3 "$suite" --suite "$name" --subset smoke "$@" --work "$out/M" --zig "$zig" --jobs "$m_jobs" \
-                >"$out/M-$name.log" 2>&1 || echo "$name" >>"$out/M-$name.failed"
+            python3 "$suite" --suite "$name" --subset smoke "$@" --work "$out/U" --zig "$zig" --jobs "$u_jobs" \
+                >"$out/U-$name.log" 2>&1 || echo "$name" >>"$out/U-$name.failed"
             python3 "$suite" --suite "$name" --subset smoke --cell aarch64-linux-native --build-only \
-                --work "$out/M" --zig "$zig" --jobs "$m_jobs" >>"$out/M-$name.log" 2>&1 ||
-                echo "$name-aarch64" >>"$out/M-$name.failed"
+                --work "$out/U" --zig "$zig" --jobs "$u_jobs" >>"$out/U-$name.log" 2>&1 ||
+                echo "$name-aarch64" >>"$out/U-$name.failed"
         ) &
     done
     wait
     for name in ltp gvisor; do
-        cat "$out/M-$name.log" >>"$out/M.log"
-        if [ -f "$out/M-$name.failed" ]; then
-            m_failed="$m_failed $(tr '\n' ' ' <"$out/M-$name.failed")"
-            rm -f "$out/M-$name.failed"
+        cat "$out/U-$name.log" >>"$out/U.log"
+        if [ -f "$out/U-$name.failed" ]; then
+            u_failed="$u_failed $(tr '\n' ' ' <"$out/U-$name.failed")"
+            rm -f "$out/U-$name.failed"
         fi
     done
-    grep -E '^x86_64-[a-z0-9@-]+: [0-9]+/[0-9]+ valid' "$out/M.log" | sed 's/^/  /' || true
-    if [ -z "$m_failed" ]; then
-        pass M
+    grep -E '^x86_64-[a-z0-9@-]+: [0-9]+/[0-9]+ valid' "$out/U.log" | sed 's/^/  /' || true
+    if [ -z "$u_failed" ]; then
+        pass U
     else
-        sed 's/^/    /' "$out/M.log" | tail -n 40
-        fail M "external suites:$m_failed"
+        sed 's/^/    /' "$out/U.log" | tail -n 40
+        fail U "external suites:$u_failed"
     fi
 }
 
 # The checks run in two stages, each check of a stage in parallel: first those that only build or
-# run unit tests, then those that run guest programs (L, S, N, M), so that the guests' timeouts do not
-# compete with the builds for the CPU. JOBS bounds how many run at once (default: the CPU count;
+# run unit tests, then those that run guest programs (L, S, N, M, U), so that the guests' timeouts do
+# not compete with the builds for the CPU. JOBS bounds how many run at once (default: the CPU count;
 # JOBS=1 runs them one after another). Each check writes its report to $out/<check>.report; the
 # reports are printed in the order below as their stage ends, with how long each check took.
 jobs=${JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)}
@@ -428,8 +448,8 @@ report_stage() {
 started=$(now)
 run_stage A B G H C D F E W X
 report_stage A B G H C D F E W X
-run_stage L S N M
-report_stage L S N M
+run_stage L S N M U
+report_stage L S N M U
 if [ -n "$failed" ]; then
     printf 'failed checks:%s [%ss]\n' "$failed" "$(( $(now) - started ))"
     exit 1

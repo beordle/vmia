@@ -78,7 +78,8 @@ typedef struct {
     size_t mapped_count;
     WindowsAllocation *allocations; // what windows_mmap reserved
     GuestAddress vdso;
-    uint64_t brk; // the end of the program's image
+    uint64_t brk_start; // where the heap starts: the end of the program's image
+    uint64_t brk;       // the heap's end (brk(2)), brk_start until the guest moves it
 } WindowsImage;
 
 // Gives `image` the page size of `abi`'s guests (GuestAbi.page_size), before anything is mapped.

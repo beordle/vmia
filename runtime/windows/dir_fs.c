@@ -158,15 +158,15 @@ static int fs_open(void *opaque, KernelFsNode dir, const char *path, uint64_t kf
     ULONG options = wanted_directory ? NT_FILE_DIRECTORY_FILE : create || writes ? NT_FILE_NON_DIRECTORY_FILE : 0;
     ULONG attributes = mode & 0222 ? FILE_ATTRIBUTE_NORMAL : FILE_ATTRIBUTE_READONLY;
 
-    // A read-only open also asks for the right to change times and mode through the file
-    // (futimens, fchmod), where the host grants it.
-    ACCESS_MASK optional = reads && !writes ? FILE_WRITE_ATTRIBUTES : 0;
+    // An open also asks for the right to change times, mode and owner through the file (futimens,
+    // fchmod, fchown) and to read the owner (fstat), where the host grants them.
+    ACCESS_MASK optional = (writes ? 0 : FILE_WRITE_ATTRIBUTES | FILE_WRITE_EA) | (reads ? 0 : FILE_READ_EA);
     Walk walk;
     HANDLE handle = NULL;
     int error = walk_path(dir, path, &walk);
     if (!error) {
         error = open_leaf(&walk, access | optional, attributes, disposition, options, &handle);
-        if (error == -LINUX_EACCES && optional) error = open_leaf(&walk, access, attributes, disposition, options, &handle);
+        if (error == -LINUX_EACCES) error = open_leaf(&walk, access, attributes, disposition, options, &handle);
     }
     walk_close(&walk);
     if (error) return error;
@@ -186,7 +186,8 @@ static int fs_open(void *opaque, KernelFsNode dir, const char *path, uint64_t kf
 static int fs_stat(void *opaque, KernelFsNode dir, const char *path, int nofollow, KernelStat *out) {
     (void)opaque, (void)nofollow;
     HANDLE handle;
-    int error = open_path(dir, path, FILE_READ_ATTRIBUTES, 0, &handle);
+    int error = open_path(dir, path, FILE_READ_ATTRIBUTES | FILE_READ_EA, 0, &handle);
+    if (error == -LINUX_EACCES) error = open_path(dir, path, FILE_READ_ATTRIBUTES, 0, &handle);
     if (error) return error;
     error = nt_stat(handle, FILE_TYPE_DISK, out);
     CloseHandle(handle);
@@ -294,9 +295,21 @@ static int fs_link(void *opaque, KernelFsNode from, const char *from_path, Kerne
 static int fs_chmod(void *opaque, KernelFsNode dir, const char *path, uint32_t mode, int nofollow) {
     (void)opaque, (void)nofollow;
     HANDLE handle;
-    int error = open_path(dir, path, FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES, 0, &handle);
+    int error = open_path(dir, path, FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | FILE_READ_EA | FILE_WRITE_EA, 0,
+                          &handle);
     if (error) return error;
-    error = nt_set_mode(handle, mode);
+    error = nt_chmod(handle, mode);
+    CloseHandle(handle);
+    return error;
+}
+
+static int fs_chown(void *opaque, KernelFsNode dir, const char *path, uint32_t uid, uint32_t gid, uint32_t mode,
+                    int nofollow) {
+    (void)opaque, (void)nofollow;
+    HANDLE handle;
+    int error = open_path(dir, path, FILE_READ_ATTRIBUTES | FILE_WRITE_EA, 0, &handle);
+    if (error) return error;
+    error = nt_set_owner(handle, uid, gid, mode);
     CloseHandle(handle);
     return error;
 }
@@ -378,6 +391,22 @@ static void fs_node_release(void *opaque, KernelFsNode node) {
     if ((HANDLE)node.handle != ((WindowsDirFs *)opaque)->root) CloseHandle((HANDLE)node.handle);
 }
 
+// A host directory, as on a POSIX host (host/posix/dir_fs.c): the restoring worker binds whichever
+// directory it is given there, of either host, so the snapshot names this one only to say where
+// it came from.
+static int fs_snapshot(void *opaque, KernelFsSnapshot *out) {
+    const WindowsDirFs *fs = opaque;
+    strcpy(out->kind, "dir");
+    out->rebind = 1;
+    wchar_t *path = malloc(HOST_PATH_MAX * sizeof(wchar_t));
+    DWORD length = path ? GetFinalPathNameByHandleW(fs->root, path, HOST_PATH_MAX, FILE_NAME_NORMALIZED) : 0;
+    if (length && length < HOST_PATH_MAX &&
+        !WideCharToMultiByte(CP_UTF8, 0, path, -1, out->identity, (int)sizeof(out->identity), NULL, NULL))
+        out->identity[0] = 0;
+    free(path);
+    return 0;
+}
+
 const KernelFsOps windows_dir_fs_ops = {
     .open = fs_open,
     .stat = fs_stat,
@@ -388,11 +417,13 @@ const KernelFsOps windows_dir_fs_ops = {
     .rename = fs_rename,
     .link = fs_link,
     .chmod = fs_chmod,
+    .chown = fs_chown,
     .utimens = fs_utimens,
     .describe = fs_describe,
     .describe_file = fs_describe_file,
     .node_of = fs_node_of,
     .node_release = fs_node_release,
+    .snapshot = fs_snapshot,
 };
 
 int windows_dir_fs_init(WindowsDirFs *fs, const wchar_t *host_path, const KernelBlockHooks *block) {

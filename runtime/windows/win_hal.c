@@ -34,7 +34,9 @@ int windows_sample_clock(uint32_t clock, int resolution, int64_t value[2]) {
         value[0] = (int64_t)(ticks / 10000000ULL);
         value[1] = (int64_t)((ticks % 10000000ULL) * 100ULL);
     } else {
-        int64_t mono_ns = kernel_clock_monotonic_ns();
+        // The host's clock: linux_clock_operation and guest_vdso_set_clock add the guest's offset
+        // (core/clock.h).
+        int64_t mono_ns = host_clock_monotonic_ns();
         value[0] = mono_ns / 1000000000LL;
         value[1] = mono_ns % 1000000000LL;
     }
@@ -95,21 +97,48 @@ const HostHal windows_host_hal = {
     .host_pid     = windows_pid,
 };
 
-int64_t windows_nanosleep_guest(const GuestMemory *memory, uint64_t req_addr, uint64_t rem_addr,
-                                const KernelBlockHooks *hooks) {
+// The guest timespec at `address` in nanoseconds: 0, or a negative Linux errno.
+static int read_timespec(const GuestMemory *memory, uint64_t address, int64_t *ns) {
     int64_t ts[2];
-    if (guest_memory_prefix(memory, (GuestAddress){req_addr}, sizeof(ts), GUEST_READ) != sizeof(ts))
+    if (guest_memory_prefix(memory, (GuestAddress){address}, sizeof(ts), GUEST_READ) != sizeof(ts))
         return -LINUX_EFAULT;
-    memcpy(ts, guest_memory_data(memory, req_addr), sizeof(ts));
+    memcpy(ts, guest_memory_data(memory, address), sizeof(ts));
     if (ts[0] < 0 || ts[1] < 0 || ts[1] >= 1000000000LL) return -LINUX_EINVAL;
     if (ts[0] > (INT64_MAX - ts[1]) / 1000000000LL) return -LINUX_EINVAL;
-    int64_t left;
-    int result = sleep_ns(ts[0] * 1000000000LL + ts[1], hooks, &left);
+    *ns = ts[0] * 1000000000LL + ts[1];
+    return 0;
+}
+
+int64_t windows_nanosleep_guest(const GuestMemory *memory, uint64_t req_addr, uint64_t rem_addr,
+                                const KernelBlockHooks *hooks) {
+    int64_t duration, left;
+    int result = read_timespec(memory, req_addr, &duration);
+    if (result) return result;
+    result = sleep_ns(duration, hooks, &left);
     if (result == -LINUX_EINTR && rem_addr) {
         int64_t rem[2] = {left / 1000000000LL, left % 1000000000LL};
         if (guest_memory_prefix(memory, (GuestAddress){rem_addr}, sizeof(rem), GUEST_WRITE) != sizeof(rem))
             return -LINUX_EFAULT;
         memcpy(guest_memory_data(memory, rem_addr), rem, sizeof(rem));
+    }
+    return result;
+}
+
+int64_t windows_clock_nanosleep_guest(const GuestMemory *memory, const uint64_t args[4],
+                                      const KernelBlockHooks *hooks) {
+    enum { TIMER_ABSTIME = 1 };
+    uint32_t clock = (uint32_t)args[0];
+    if (clock != KERNEL_CLOCK_REALTIME && !kernel_clock_is_monotonic(clock)) return -LINUX_EINVAL;
+    if (args[1] & ~(uint64_t)TIMER_ABSTIME) return -LINUX_EINVAL;
+    if (!(args[1] & TIMER_ABSTIME)) return windows_nanosleep_guest(memory, args[2], args[3], hooks);
+    // Until a time of the guest's clock (core/clock.h): what is left of it now, again after a wake
+    // that came early. A signal ends it with EINTR and nothing in rem, as on Linux.
+    int64_t until, left;
+    int result = read_timespec(memory, args[2], &until);
+    while (!result) {
+        int64_t now = clock == KERNEL_CLOCK_REALTIME ? kernel_clock_realtime_ns() : kernel_clock_monotonic_ns();
+        if (now >= until) break;
+        result = sleep_ns(until - now, hooks, &left);
     }
     return result;
 }

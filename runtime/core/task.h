@@ -9,6 +9,8 @@
 // Workers embed a KernelTask in their own thread object, which finds its way back from it, and
 // keep one KernelProcess per guest process; a fork child has the copies the host's fork made.
 
+#include "../abi/signal_layout.h"
+#include "cred.h"
 #include "guest.h"
 #include "host.h"
 #include "kernel_lock.h"
@@ -44,6 +46,9 @@ typedef struct KernelProcess {
     // threads waiting for one watch (HostThread.wait_signal).
     LinuxSigAction actions[64];
     uint64_t vdso_sigreturn; // where handlers without SA_RESTORER return: the vDSO's trampoline, or 0
+    // What its signal frames hold, from the CPU it is shown (kernel_signal_set_cpu; unset, the
+    // default model's: guest_cpu_model_default).
+    GuestSignalLayout signal_layout;
     KernelSignalQueue shared_pending;
     _Atomic uint32_t signal_events;
     // Its signalfds (core/signalfd.h), which take its signals; a spin lock guards the list.
@@ -83,6 +88,10 @@ typedef struct KernelTask {
     LinuxStackT altstack;
     uint64_t saved_mask;
     int has_saved_mask;
+    // aarch64: the syndrome (ESR_EL1) of the thread's last fault, as Linux keeps it
+    // (thread.fault_code): its frames carry an esr_context while it is not 0. Set by an engine
+    // that reports a fault with the syndrome the host gave it.
+    uint64_t fault_esr;
     // The blocker an interruptible wait of this thread sleeps on (core/waiter.h), which
     // kernel_task_interrupt wakes; a spin lock keeps it alive meanwhile.
     struct KernelThreadBlocker *sleeping;
@@ -102,6 +111,13 @@ typedef struct KernelTask {
     unsigned locks_held;
     unsigned locks_slept;
     unsigned block_depth;
+    // The thread's credentials (core/sys_cred.h): its own copy of what its process table record
+    // holds, which only it changes (kernel_cred_commit). `has_cred` is 0 in a task no one gave
+    // any, which then has the instance's initial ones (kernel_task_cred).
+    KernelCredentials cred;
+    int has_cred;
+    // The program the last execve started runs in secure mode (AT_SECURE: a set-ID program).
+    int secure_exec;
 } KernelTask;
 
 // The task whose system call this host thread runs (Linux's `current`): set as each call enters

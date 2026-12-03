@@ -7,7 +7,7 @@ Linuxulator runs LTP. The upstream tests are the specification. We build them as
 guest ELFs, run them on Linux itself and on each of our backends, and record which cases differ.
 
 This document is the design. Status: **phase 2 (built)**: the vendored trees, both bridges, the
-runner, check letter `M`, `nightly.sh` and the first baseline exist. Where the code settled a
+runner, check letter `U`, `nightly.sh` and the first baseline exist. Where the code settled a
 detail differently from the text below, "Phase 2 notes" at the end says so.
 
 ## Decisions at a glance
@@ -23,7 +23,7 @@ detail differently from the text below, "Phase 2 notes" at the end says so.
 | Runner | `tests/elf-runtime/suite.py` stays the one entry point. Its backend launch code moves into `backends.py`, shared by its own cases and the external suites |
 | Oracle | `linux-native`, same ELF, same uid, same environment. A case that does not pass natively is *invalid* in that run, not a failure of ours |
 | Expectations | One line-oriented text file per suite and cell, statuses `pass`/`fail`/`skip`/`flaky`, a reason and an optional bug. An unexpected pass is an error, as in `smoke_expected_failures.txt` |
-| CI | New check letter `M` in `runtime/tools/check_build.sh`: tree check plus a smoke subset on the x86-64 cells. The full matrix runs nightly through `tests/external/nightly.sh` and writes `summary.json` for a dashboard |
+| CI | New check letter `U` in `runtime/tools/check_build.sh`: tree check plus a smoke subset on the x86-64 cells. The full matrix runs nightly through `tests/external/nightly.sh` and writes `summary.json` for a dashboard |
 
 ## 1. Vendoring
 
@@ -42,7 +42,7 @@ tests/external/
     upstream/               verbatim LTP subset, COPYING included
     bridge.py               the LTP bridge
     expectations/           one file per cell, e.g. x86_64-linux-worker-aot.txt
-    subsets/smoke.txt       the cases check M runs
+    subsets/smoke.txt       the cases check U runs
   gvisor/
     UPSTREAM
     upstream/               verbatim test/syscalls and test/util, LICENSE included
@@ -568,12 +568,12 @@ generated reasons with real ones as failures get understood.
 
 ## 6. CI
 
-### Check letter `M` (check_build)
+### Check letter `U` (check_build)
 
 `runtime/tools/check_build.sh` gets:
 
 ```
-# M  External conformance suites (tests/external): the vendored trees match their UPSTREAM
+# U  External conformance suites (tests/external): the vendored trees match their UPSTREAM
 #    digests, and the smoke subsets of LTP and gVisor, built with zig, run on x86-64
 #    linux-native, the Linux worker (aot and shadow) and, where wine is present, the Windows x64
 #    worker under wine, against the expectation files. Needs an x86-64 Linux host; skipped on
@@ -581,9 +581,9 @@ generated reasons with real ones as failures get understood.
 ```
 
 The smoke subsets (`<suite>/subsets/smoke.txt`, the same pattern syntax as expectations, one per
-line) are chosen so `M` takes a few minutes with a warm zig cache: about 100 LTP cases covering
+line) are chosen so `U` takes a few minutes with a warm zig cache: about 100 LTP cases covering
 each syscall family once, and the gVisor binaries that `common.json` lists today plus a few more.
-`M` builds only what its subset needs. Expectations are enforced exactly as in the full run, so a
+`U` builds only what its subset needs. Expectations are enforced exactly as in the full run, so a
 fix that makes a smoke case pass must update the expectation file in the same commit. Without
 wine, the wine cell is reported as skipped, like `S` and `N`.
 
@@ -642,7 +642,7 @@ artifact so a dashboard can plot `summary.json` over time.
 3. `bridge.py`, `expectations.py`, `matrix.py`; the LTP bridge; the gVisor bridge, replacing
    `tests/elf-runtime/gvisor/` and `gvisor.common` (and their sections of
    `tests/elf-runtime/README.md`).
-4. Check letter `M` and `nightly.sh`.
+4. Check letter `U` and `nightly.sh`.
 5. First full baseline on `x86_64-linux-native` against the Linux worker (aot, shadow) and the
    Windows worker under wine; commit the expectation files; report pass counts per cell and the
    largest failure clusters.
@@ -693,10 +693,11 @@ What the implementation settled:
 - **Vendored files.** In a git checkout, a tree's digest covers the files git does not ignore:
   LTP's `configure` writes `include/lapi/syscalls.h` into its own source tree, which LTP's
   `.gitignore` lists, and that build product must not make `import.py --check` fail.
-- **Check `M`.** It runs in check_build's second stage, beside `L`, `S` and `N`. The two suites run
-  side by side, each with a quarter of the CPUs, and each builds its smoke subset for aarch64 after
-  its x86-64 cells; the worker builds under `OUT/M/backends` are taken in turns (a file lock). The
-  full matrix stays opt-in: `nightly.sh`.
+- **Check `U`.** (`M` went to the cross-host snapshot check, `tests/migrate`.) It runs in
+  check_build's second stage, beside `L`, `S`, `N` and `M`. The two suites run side by side, each
+  with a quarter of the CPUs, and each builds its smoke subset for aarch64 after its x86-64 cells;
+  the worker builds under `OUT/U/backends` are taken in turns (a file lock). The full matrix stays
+  opt-in: `nightly.sh`.
 - **Expectations.** In a run narrowed by `--subset` or `--case`, entries that match none of the
   selected cases are not reported stale; the full run checks them. `--update-expectations` writes
   `<binary>:*` when every case of a gVisor binary fails.

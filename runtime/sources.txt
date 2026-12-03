@@ -14,6 +14,7 @@ core/clock.c
 core/snapshot.c
 abi/cpu_model.c
 abi/isa_policy.c
+abi/signal_layout.c
 core/kernel_lock.c
 core/syscall_table.c
 core/vdso.c
@@ -54,6 +55,9 @@ core/file_io.c
 core/fd_events.c
 core/socket.c
 core/process_table.c
+core/cred.c
+core/sys_cred.c
+core/owner.c
 core/channel.c
 core/mount_space.c
 core/sys_mount.c
@@ -176,6 +180,7 @@ windows/dir_fs.c
 windows/memory.c
 windows/fd_events.c
 windows/host_pipe.c
+windows/control.c
 windows/content_cache.c
 
 # x86-64 worker. The static-profile build (windows/build.py) uses this

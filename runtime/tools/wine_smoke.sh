@@ -10,17 +10,22 @@
 # is not in tests/windows/smoke_expected_failures.txt, or when the guest does not finish, and it
 # names the listed checks that pass now so that they can be taken off the list. The AOT pass starts
 # with an empty translation cache (ELFRUN_CACHE_DIR=OUT_DIR/cache), which its fork children and
-# execve already read from; a later run must then find the program there ("aot cache hit"). It
-# then runs the smoke test's instruction set checks (smoke isa) on an x86-64-v2 guest CPU, as
-# tests/linux/run.sh does with the Linux worker, and its overlay checks with the root an overlay
-# over a rootfs pack (--rootfs-writable), when python3 is there to pack it, and the FUSE test
-# (tests/linux/fuse.c): a daemon and its clients in separate guest processes.
+# execve already read from; a later run must then find the program there ("aot cache hit"), and a
+# library a glibc program loads with dlopen must be translated as it is mapped, then loaded from
+# the cache ("dlopen library"). It then runs the smoke test's instruction set checks (smoke isa) on
+# an x86-64-v2 guest CPU, as tests/linux/run.sh does with the Linux worker, and its overlay checks
+# with the root an overlay over a rootfs pack (--rootfs-writable), when python3 is there to pack
+# it, the FUSE test (tests/linux/fuse.c): a daemon and its clients in separate guest processes, and
+# the credential checks (tests/linux/cred.c) that need no fork.
+# The signal frame checks (smoke xstate) run on x86-64-v2, x86-64-v3 when the host has AVX, and the
+# host's own CPU, which must give what the host kernel gives.
 #
 # Environment:
 #   ZIG         zig executable (default: zig on PATH)
 #   WINE        wine executable (default: wine on PATH)
 #   WINEPREFIX  wine prefix to run in (default: OUT_DIR/wineprefix, created on the first run)
 #   TIMEOUT     seconds the guest may run (default: 300)
+#   CC          host C compiler for the dlopen checks (default: cc; skipped without one)
 set -eu
 
 runtime=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
@@ -132,6 +137,55 @@ else
     printf 'wine smoke: aot cache hit (%d entries)\n' "$(ls "$out/cache/x86-64-image" | wc -l)"
 fi
 
+# Libraries (ExecHooks.image_mapped): the host's dynamic linker maps libc, and the program a library
+# with dlopen (tests/linux/dlopen.c), each translated as it is mapped, none of the library's blocks
+# at run time; the next run loads them from the cache. The guest's root is a directory with the
+# library, and the host's dynamic linker and libc at their own paths.
+if command -v "${CC:-cc}" >/dev/null 2>&1 && command -v ldd >/dev/null 2>&1; then
+    root=$out/dlopen-root
+    rm -rf "$root" "$out/dlopen-cache"
+    mkdir -p "$root/t"
+    "${CC:-cc}" -O1 "$repository/tests/linux/dlopen.c" -o "$root/t/dlopen" -ldl
+    "${CC:-cc}" -O1 -shared -fPIC -DLIBRARY_VALUE=1 "$repository/tests/linux/dlopen.c" -o "$root/t/libdlopen.so"
+    for file in $(ldd "$root/t/dlopen" | sed -n 's/^[^/]*\(\/[^ ]*\) (0x[0-9a-f]*)$/\1/p'); do
+        mkdir -p "$root$(dirname "$file")"
+        cp -L "$file" "$root$file"
+    done
+    dlopen_command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='$prefix' WINEDEBUG=-all"
+    dlopen_command="$dlopen_command ELFRUN_CACHE_DIR='$(windows_path "$out/dlopen-cache")'"
+    dlopen_command="$dlopen_command '$wine' '$worker' run --engine aot --trace=1 --mount '/=$(windows_path "$root")'"
+    dlopen_command="$dlopen_command '$(windows_path "$root/t/dlopen")' /t/libdlopen.so"
+    for state in 'translated ahead of time' 'loaded from the cache'; do
+        status=0
+        (cd "$out" && timeout "${TIMEOUT:-300}" sh -c "$dlopen_command") >"$out/dlopen.raw" 2>&1 </dev/null || status=$?
+        tr -d '\r' <"$out/dlopen.raw" >"$out/dlopen.out"
+        function=$(sed -n 's/.*function \(0x[0-9a-f]*\)$/\1/p' "$out/dlopen.out")
+        range=
+        for line in $(sed -n "s/^elfrun-x86-shadow: image \(0x[0-9a-f]*-0x[0-9a-f]*\): [0-9]* blocks $state\$/\1/p" \
+                "$out/dlopen.out"); do
+            if [ -n "$function" ] && [ $((function >= ${line%-*})) = 1 ] && [ $((function < ${line#*-})) = 1 ]; then
+                range=$line
+            fi
+        done
+        late=0
+        for block in $(sed -n 's/.*block \(0x[0-9a-f]*\) translated at run time$/\1/p' "$out/dlopen.out"); do
+            if [ -n "$range" ] && [ $((block >= ${range%-*})) = 1 ] && [ $((block < ${range#*-})) = 1 ]; then
+                late=$((late + 1))
+            fi
+        done
+        if [ "$status" -ne 0 ] || ! grep -qx 'value 1' "$out/dlopen.out" || [ -z "$range" ] || [ "$late" != 0 ]; then
+            printf 'wine smoke: the dlopen library was not %s (status %s, library %s at %s, %s blocks at run time):\n' \
+                "$state" "$status" "$function" "${range:-no image}" "$late"
+            grep -v 'translated at run time\|^linux syscall' "$out/dlopen.out" | tail -n 20 | sed 's/^/    /'
+            problems=1
+            break
+        fi
+        printf 'wine smoke: dlopen library %s\n' "$state"
+    done
+else
+    printf 'wine smoke: dlopen checks skipped (no host C compiler)\n'
+fi
+
 # The instruction set (arch/x86_64/insn_isa.h): what x86-64-v2 lacks raises SIGILL at the
 # instruction, with the registers before it, whose handler leaves by siglongjmp or returns past it
 # with the red zone below RSP kept. The AOT engine translates the program for this baseline
@@ -148,6 +202,38 @@ for engine in shadow aot; do
         printf 'wine smoke (%s): smoke isa on x86-64-v2 did not print "%s" (status %s):\n' "$engine" "$line" "$status"
         sed 's/^/    /' "$out/isa-$engine.out"
         problems=1
+    done
+done
+
+# The signal frame follows the guest's CPU (abi/signal_layout.h), as tests/linux/run.sh checks
+# with the Linux worker: the fpstate's components, sizes and AT_MINSIGSTKSZ of x86-64-v2 and
+# x86-64-v3, and with --cpu=host what the host kernel gives the same program.
+"$out/smoke_pie" xstate >"$out/xstate-native.out"
+xstate_cpus=x86-64-v2
+grep -q '^xstate xfeatures' "$out/xstate-native.out" && xstate_cpus="$xstate_cpus x86-64-v3"
+for engine in shadow aot; do
+    for cpu in $xstate_cpus host; do
+        case $cpu in
+        x86-64-v2) lines='xstate minsigstksz 1440|xstate fxsave 512|xstate restored xmm|xstate altstack 2048 ran' ;;
+        x86-64-v3) lines='xstate minsigstksz 1776|xstate xfeatures 0x7 size 832|xstate restored ymm|xstate altstack 2048 ran' ;;
+        host) lines=$(paste -sd '|' "$out/xstate-native.out") ;;
+        esac
+        xstate_command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='$prefix' WINEDEBUG=-all ELFRUN_CACHE_DIR='$cache'"
+        xstate_command="$xstate_command '$wine' '$worker' run --engine $engine --cpu=$cpu '$guest' xstate"
+        status=0
+        (cd "$out" && timeout "${TIMEOUT:-300}" sh -c "$xstate_command") >"$out/xstate-$engine-$cpu.raw" 2>&1 </dev/null ||
+            status=$?
+        tr -d '\r' <"$out/xstate-$engine-$cpu.raw" >"$out/xstate-$engine-$cpu.out"
+        printf '%s\n' "$lines" | tr '|' '\n' >"$out/xstate-$engine-$cpu.expected"
+        if [ "$status" -ne 0 ] || ! grep -vx -f "$out/xstate-$engine-$cpu.out" "$out/xstate-$engine-$cpu.expected" |
+                { ! grep -q .; }; then
+            printf 'wine smoke (%s): smoke xstate on %s did not print what Linux does (status %s):\n' "$engine" "$cpu" \
+                "$status"
+            sed 's/^/    /' "$out/xstate-$engine-$cpu.out"
+            printf '  expected:\n'
+            sed 's/^/    /' "$out/xstate-$engine-$cpu.expected"
+            problems=1
+        fi
     done
 done
 
@@ -168,9 +254,48 @@ for line in 'client files checked' 'client daemon death checked' 'client umount 
     break
 done
 
+# Credentials (tests/linux/cred.c, refactor/15-credentials.md): root by default, --user's ids and
+# a plain user's limits, and a chown to another owner refused on a host directory, where Wine keeps
+# no extended attribute to record it in. The checks that fork need a file system their children
+# share and that records owners, which Wine has not: tests/linux/run.sh runs those.
+"$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$repository/tests/linux/cred.c" -o "$out/cred"
+rm -rf "$out/cred-shared"
+mkdir -p "$out/cred-shared"
+cred() { # NAME LAUNCHER-OPTION... -- GUEST-ARGUMENT...: runs the guest into OUT_DIR/cred-NAME.out
+    name=$1
+    shift
+    options=
+    while [ "$1" != -- ]; do
+        options="$options '$1'"
+        shift
+    done
+    shift
+    command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='$prefix' WINEDEBUG=-all"
+    command="$command '$wine' '$worker' run --mount '/shared=$(windows_path "$out/cred-shared")' $options"
+    command="$command '$(windows_path "$out/cred")'"
+    for argument in "$@"; do command="$command '$argument'"; done
+    status=0
+    (cd "$out" && timeout "${TIMEOUT:-300}" sh -c "$command") >"$out/cred-$name.raw" 2>&1 </dev/null || status=$?
+    tr -d '\r' <"$out/cred-$name.raw" >"$out/cred-$name.out"
+}
+cred_expect() { # NAME LINE: the run printed LINE
+    grep -qx -- "$2" "$out/cred-$1.out" && return 0
+    printf 'wine smoke: cred %s did not print "%s" (status %s):\n' "$1" "$2" "$status"
+    tail -n 20 "$out/cred-$1.out" | sed 's/^/    /'
+    problems=1
+}
+cred whoami -- whoami
+cred_expect whoami 'uid=0 euid=0 suid=0 gid=0 egid=0 secure=0'
+cred user-whoami --user 1000:100 -- whoami
+cred_expect user-whoami 'uid=1000 euid=1000 suid=1000 gid=100 egid=100 secure=0'
+cred user --user 1000 -- user 1000 1000 /tmp/cred-user
+cred_expect user PASSED
+cred chown-refused -- chown-refused /shared/refused
+cred_expect chown-refused PASSED
+
 # The root as an overlay of a tmpfs on a pack of the lower layer "smoke overlay" expects, which
 # runtime/windows/build.py packs. The checks run in one process: a fork child would start from an
-# empty tmpfs. The pack's files belong to root, as the guest is here (ELFRUN_FAKEROOT).
+# empty tmpfs. The pack's files belong to root (ELFROOT3 records), as the guest is by default.
 if command -v python3 >/dev/null 2>&1; then
     rm -rf "$out/lower" "$out/rootfs.bin"
     "$out/smoke_pie" overlay-lower "$out/lower"
@@ -179,7 +304,7 @@ pack_rootfs(Path(sys.argv[2]), Path(sys.argv[3]).resolve(), (".",))' "$runtime/w
     rootfs=$(windows_path "$out/rootfs.bin")
     status=0
     (cd "$out" && timeout "${TIMEOUT:-300}" env -i HOME="$HOME" PATH=/usr/bin:/bin WINEPREFIX="$prefix" WINEDEBUG=-all \
-        ELFRUN_FAKEROOT=1 ELFRUN_CACHE_DIR="$cache" "$wine" "$worker" run --rootfs "$rootfs" --rootfs-writable "$guest" overlay) \
+        ELFRUN_CACHE_DIR="$cache" "$wine" "$worker" run --rootfs "$rootfs" --rootfs-writable "$guest" overlay) \
         >"$out/overlay.raw" 2>&1 </dev/null || status=$?
     tr -d '\r' <"$out/overlay.raw" >"$out/overlay.out"
     if [ "$status" -ne 0 ] || ! grep -qx PASSED "$out/overlay.out"; then
