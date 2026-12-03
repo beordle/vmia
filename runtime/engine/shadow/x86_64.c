@@ -3,6 +3,7 @@
 // translation is in x86_64_image.c.
 
 #include "x86_64_internal.h"
+#include "../../core/clock.h"
 #include "../../core/exec_hooks.h"
 #include "../../core/host_sync.h"
 
@@ -422,14 +423,20 @@ static uint64_t guest_vector_state(void) {
     return end <= X86_XSAVE_BYTES ? mask : 0;
 }
 
+// Emulated RDTSC and RDTSCP read nanoseconds of the guest's monotonic clock (core/clock.h), which
+// a restored process finds where it left it, unless the host has a counter of its own.
+static uint64_t guest_clock_counter(void) { return (uint64_t)kernel_clock_monotonic_ns(); }
+
 int x86_shadow_init(const X86ShadowHost *host) {
-    if (!x86_insn_policy_supported(&host->policy, &host->insn)) return -1;
+    X86ShadowHost with = *host;
+    if (!with.insn.read_tsc) with.insn.read_tsc = guest_clock_counter;
+    if (!x86_insn_policy_supported(&with.policy, &with.insn)) return -1;
     uint64_t xsave_mask = guest_vector_state();
     if (!xsave_mask) return -1;
     memset(&engine, 0, sizeof(engine));
     engine.xsave_mask = xsave_mask;
     clear_table();
-    engine.host = *host;
+    engine.host = with;
     kernel_mutex_init(&engine.lock);
     static const ExecHooks hooks = {
         .invalidate = invalidate_range,
@@ -445,7 +452,7 @@ int x86_shadow_init(const X86ShadowHost *host) {
         .image_mapped = x86_shadow_image_mapped,
         .image_machine = GUEST_X86_64,
     };
-    exec_hooks_set(host->ahead_of_time ? &ahead_of_time_hooks : &hooks);
+    exec_hooks_set(host->mode == X86_SHADOW_AHEAD_OF_TIME ? &ahead_of_time_hooks : &hooks);
     return 0;
 }
 

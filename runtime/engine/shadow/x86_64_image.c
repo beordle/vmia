@@ -32,7 +32,7 @@
 //
 // An entry is its header, its block records (by guest RIP) and link records, and then its code
 // from the bank's start, at an offset that is a multiple of X86_CODE_COMMIT_STEP and up to the end
-// of the entry. A host that can (host.cache_map) maps the code instead of copying it, so that
+// of the entry. A host that can (ContentCache.map) maps the code instead of copying it, so that
 // processes running the same image share the pages nothing writes, and only the pages the guest
 // runs are ever read; the engine keeps using the records where the host's view of the entry has
 // them. A load checks the header and the records completely (their digest, their order, and that
@@ -446,7 +446,8 @@ static unsigned char *place_entry(const ImageHeader *header, const unsigned char
     unsigned char *bank = host->allocate_code((uintptr_t)header->bank_address, X86_BANK_BYTES);
     if (!bank && header->relocatable) bank = host->allocate_code(0, X86_BANK_BYTES);
     if (!bank) return NULL;
-    if (host->cache_map) return host->cache_map(handle, header->code_offset, bank, (size_t)header->code_bytes) ? NULL : bank;
+    if (host->cache->map)
+        return host->cache->map(handle, header->code_offset, bank, (size_t)header->code_bytes) ? NULL : bank;
     // The bank's header is this process's own (x86_shadow_adopt_bank writes it); the blocks follow.
     size_t low = host->commit_code ? 0 : X86_BANK_BYTES, high = 0;
     if (x86_shadow_commit(bank, &low, &high, (size_t)header->code_bytes, 0)) return NULL;
@@ -470,7 +471,7 @@ static void release_built(void *owner) {
     free(records);
 }
 
-static void release_cached(void *owner) { x86_shadow_host()->cache_release(owner); }
+static void release_cached(void *owner) { x86_shadow_host()->cache->release(owner); }
 
 // Makes `bank`, which holds the image's code, one of the engine's, with `records` (the image's block
 // records, then its link records, as an entry has them), when guest memory still holds the copy
@@ -497,14 +498,18 @@ static int install(const GuestCodeImage *image, const CodeCopy *copy, const Imag
     return done;
 }
 
-size_t x86_shadow_translate_image(const GuestCodeImage *image) {
+// The image's translation: from the host's cache when it holds it, else, when `translate`, made
+// now and stored there.
+static size_t image_translation(const GuestCodeImage *image, int translate) {
     const X86ShadowHost *host = x86_shadow_host();
+    const ContentCache *cache = host->cache;
     // Images are not worth the last banks, which code translated at run time needs.
     CodeCopy copy;
-    if (x86_shadow_bank_count() >= X86_MAX_BANKS - X86_RUNTIME_BANKS || copy_code(image, &copy)) return 0;
-    int cacheable = host->cache_load && host->cache_release && host->cache_store;
+    if (host->mode != X86_SHADOW_AHEAD_OF_TIME || x86_shadow_bank_count() >= X86_MAX_BANKS - X86_RUNTIME_BANKS ||
+        copy_code(image, &copy))
+        return 0;
     unsigned char key[SHA256_DIGEST_BYTES] = {0};
-    if (cacheable) image_key(image, &copy, key);
+    if (cache) image_key(image, &copy, key);
 
     ImageHeader header = {0};
     unsigned char *bank = NULL;
@@ -512,18 +517,18 @@ size_t x86_shadow_translate_image(const GuestCodeImage *image) {
     const void *cached;
     size_t size = 0;
     int installed = 0, loaded = 0, translated = 0;
-    if (cacheable && !host->cache_load(key, &cached, &size, &handle)) {
+    if (cache && !cache->load(X86_SHADOW_CACHE_KIND, key, &cached, &size, &handle)) {
         loaded = !validate(&copy, cached, size, key, &header) && (bank = place_entry(&header, cached, handle));
         installed = loaded && install(image, &copy, &header, (const unsigned char *)cached + sizeof(header), bank,
                                       release_cached, handle);
-        if (!installed) host->cache_release(handle);
+        if (!installed) cache->release(handle);
     }
-    Build build;
-    if (!loaded && !build_image(image, &copy, &build)) {
+    Build build = {0};
+    if (!loaded && translate && !build_image(image, &copy, &build)) {
         translated = 1;
-        unsigned char *entry = cacheable ? serialize(key, &build, &size) : NULL;
+        unsigned char *entry = cache ? serialize(key, &build, &size) : NULL;
         if (entry) {
-            host->cache_store(key, entry, size);
+            cache->store(X86_SHADOW_CACHE_KIND, key, entry, size);
             free(entry);
             x86_shadow_lock_engine();
             ++x86_shadow_stats_mut()->image_cache_stores;
@@ -547,7 +552,7 @@ size_t x86_shadow_translate_image(const GuestCodeImage *image) {
             free(records);
         }
     }
-    if (!loaded) free_build(&build);
+    free_build(&build);
     free_copy(&copy);
     if (installed) {
         x86_shadow_lock_engine();
@@ -555,7 +560,7 @@ size_t x86_shadow_translate_image(const GuestCodeImage *image) {
         ++stats->images;
         stats->image_blocks += header.block_count;
         stats->image_cache_hits += loaded;
-        if (loaded && host->cache_map) stats->image_bytes_mapped += header.code_bytes;
+        if (loaded && cache->map) stats->image_bytes_mapped += header.code_bytes;
         x86_shadow_unlock_engine();
     }
     size_t blocks = installed ? (size_t)header.block_count : 0;
@@ -566,6 +571,10 @@ size_t x86_shadow_translate_image(const GuestCodeImage *image) {
                           : (loaded || translated ? "not installed" : "left to run time"));
     return blocks;
 }
+
+size_t x86_shadow_translate_image(const GuestCodeImage *image) { return image_translation(image, 1); }
+
+size_t x86_shadow_load_image(const GuestCodeImage *image) { return image_translation(image, 0); }
 
 // ---- Images the guest maps -------------------------------------------------------------------------
 

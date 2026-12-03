@@ -77,8 +77,14 @@ static int host_move(const MmSpace *space, uint64_t old, uint64_t old_size, uint
     return result == want ? 0 : -LINUX_ENOMEM;
 }
 
+static int host_sync(const MmSpace *space, uint64_t start, uint64_t size, uint64_t flags) {
+    (void)space;
+    return msync((void *)(uintptr_t)start, (size_t)size, (int)flags) ? -errno : 0;
+}
+
 static const MmHost linux_host = {
     .map = host_map, .unmap = host_unmap, .protect = host_protect, .advise = host_advise, .move = host_move,
+    .sync = host_sync,
 };
 
 static MmSpace view(LinuxAddressSpace *space) {
@@ -164,6 +170,14 @@ int linux_memory_mincore(LinuxAddressSpace *space, uint64_t start, uint64_t size
     linux_memory_read_lock(space);
     MmSpace memory = view(space);
     int result = mm_mincore(&memory, start, size, vector);
+    linux_memory_read_unlock(space);
+    return result;
+}
+
+int linux_memory_sync(LinuxAddressSpace *space, uint64_t start, uint64_t size, uint64_t flags) {
+    linux_memory_read_lock(space);
+    MmSpace memory = view(space);
+    int result = mm_sync(&memory, start, size, flags);
     linux_memory_read_unlock(space);
     return result;
 }

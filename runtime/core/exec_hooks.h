@@ -48,5 +48,14 @@ const ExecHooks *exec_hooks(void);
 static inline void exec_invalidate(uint64_t start, size_t size) { exec_hooks()->invalidate(start, size); }
 static inline void exec_host_block(void) { exec_hooks()->host_block(); }
 static inline void exec_host_unblock(void) { exec_hooks()->host_unblock(); }
+// Whether the backend wants to hear of the ELF images for `machine` the guest maps.
+static inline int exec_wants_images(GuestMachine machine) {
+    return exec_hooks()->image_mapped && exec_hooks()->image_machine == machine;
+}
+// The code of an ELF image for exec_hooks()->image_machine became executable: core/mm.c calls it
+// for the file mappings it makes, a host that maps a whole library its own way for that library.
+static inline void exec_image_mapped(const GuestCodeImage *image) {
+    if (exec_hooks()->image_mapped) exec_hooks()->image_mapped(image);
+}
 
 #endif

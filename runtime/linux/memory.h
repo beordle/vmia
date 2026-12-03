@@ -41,8 +41,9 @@ int linux_memory_unmap(LinuxAddressSpace *space, uint64_t start, uint64_t size);
 int linux_memory_protect(LinuxAddressSpace *space, uint64_t start, uint64_t size, uint64_t protection);
 int64_t linux_memory_remap(LinuxAddressSpace *space, const uint64_t args[6]);
 int linux_memory_advise(LinuxAddressSpace *space, uint64_t start, uint64_t size, uint64_t advice);
-// mincore(2); it only reads, so it takes the read lock and may run beside readers.
+// mincore(2) and msync(2); they only read, so they take the read lock and may run beside readers.
 int linux_memory_mincore(LinuxAddressSpace *space, uint64_t start, uint64_t size, uint64_t vector);
+int linux_memory_sync(LinuxAddressSpace *space, uint64_t start, uint64_t size, uint64_t flags);
 uint64_t linux_memory_brk(LinuxAddressSpace *space, uint64_t request);
 
 // Unmaps all guest memory, for execve.

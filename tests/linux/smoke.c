@@ -24,6 +24,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <linux/futex.h>
 #include <poll.h>
 #include <pthread.h>
 #include <setjmp.h>
@@ -48,6 +49,7 @@
 #include <sys/uio.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
+#include <termios.h>
 #include <time.h>
 #include <ucontext.h>
 #include <unistd.h>
@@ -569,6 +571,206 @@ static int exit_status(pid_t pid) {
     return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
 }
 
+// ---- Futexes whose words hold tids -------------------------------------------------------------
+//
+// A PI futex's word and a robust mutex's word hold their owner's tid as gettid gives it: the
+// kernel must read them as the process's own ids, whatever they are to the host.
+
+enum { NO_SUCH_TID = 0x3ffffff0 }; // above any pid_max
+
+static void sleep_ms(int ms);
+
+static long futex_call(uint32_t *word, int op, uint32_t value) {
+    return syscall(SYS_futex, word, op, value, NULL, NULL, 0);
+}
+
+static uint32_t pi_word;
+static volatile long pi_contender;
+
+static void *take_pi_word(void *argument) {
+    (void)argument;
+    pi_contender = syscall(SYS_gettid);
+    long taken = futex_call(&pi_word, FUTEX_LOCK_PI_PRIVATE, 0);
+    uint32_t owner = __atomic_load_n(&pi_word, __ATOMIC_SEQ_CST) & FUTEX_TID_MASK;
+    long freed = futex_call(&pi_word, FUTEX_UNLOCK_PI_PRIVATE, 0);
+    return (void *)(intptr_t)(!taken && owner == (uint32_t)pi_contender && !freed);
+}
+
+static pthread_mutex_t pi_lock;
+static long pi_counter;
+
+static void *count_under_pi(void *argument) {
+    (void)argument;
+    for (int i = 0; i < ROUNDS; ++i) {
+        pthread_mutex_lock(&pi_lock);
+        ++pi_counter;
+        pthread_mutex_unlock(&pi_lock);
+    }
+    return NULL;
+}
+
+static pthread_mutex_t robust_lock;
+
+static void *lock_and_end(void *mutex) { return (void *)(intptr_t)pthread_mutex_lock(mutex); }
+
+// Whether a robust mutex reports its owner's death, and is usable again once made consistent.
+static int owner_died(pthread_mutex_t *mutex) {
+    if (pthread_mutex_lock(mutex) != EOWNERDEAD || pthread_mutex_consistent(mutex)) return 0;
+    if (pthread_mutex_unlock(mutex) || pthread_mutex_lock(mutex)) return 0;
+    return !pthread_mutex_unlock(mutex);
+}
+
+static void *read_robust_head(void *head) {
+    void *other = NULL;
+    size_t size = 0;
+    long got = syscall(SYS_get_robust_list, getpid(), &other, &size);
+    return (void *)(intptr_t)(!got && other == *(void **)head && size == 24);
+}
+
+static void check_futexes(void) {
+    uint32_t self = (uint32_t)syscall(SYS_gettid);
+    void *head;
+    size_t size;
+    // The owner's tid decides: our own (EDEADLK), no thread at all (ESRCH), not ours to free (EPERM).
+    pi_word = self;
+    report("pi-futex-deadlock", futex_call(&pi_word, FUTEX_LOCK_PI_PRIVATE, 0) == -1 && errno == EDEADLK, "EDEADLK");
+    pi_word = NO_SUCH_TID;
+    report("pi-futex-no-owner", futex_call(&pi_word, FUTEX_LOCK_PI_PRIVATE, 0) == -1 && errno == ESRCH, "ESRCH");
+    report("pi-futex-not-owner", futex_call(&pi_word, FUTEX_UNLOCK_PI_PRIVATE, 0) == -1 && errno == EPERM, "EPERM");
+    // Contended: the waiter marks the word, and the unlock hands it over.
+    pi_word = self;
+    pthread_t thread;
+    void *result = NULL;
+    int waited = !pthread_create(&thread, NULL, take_pi_word, NULL);
+    for (int i = 0; waited && i < 5000 && !(__atomic_load_n(&pi_word, __ATOMIC_SEQ_CST) & FUTEX_WAITERS); ++i)
+        sleep_ms(1);
+    waited = waited && (pi_word & FUTEX_WAITERS) && (pi_word & FUTEX_TID_MASK) == self;
+    long freed = futex_call(&pi_word, FUTEX_UNLOCK_PI_PRIVATE, 0);
+    if (waited) pthread_join(thread, &result);
+    report("pi-futex-handoff", waited && !freed && result && !pi_word, "the waiter did not take the word");
+
+    // A priority-inheritance mutex that four threads contend for.
+    pthread_mutexattr_t attributes;
+    pthread_mutexattr_init(&attributes);
+    int made = !pthread_mutexattr_setprotocol(&attributes, PTHREAD_PRIO_INHERIT) &&
+               !pthread_mutex_init(&pi_lock, &attributes);
+    pthread_t threads[THREADS];
+    int created = 0;
+    for (int i = 0; made && i < THREADS; ++i) created += !pthread_create(&threads[i], NULL, count_under_pi, NULL);
+    for (int i = 0; i < created; ++i) pthread_join(threads[i], NULL);
+    report("pi-mutex", made && created == THREADS && pi_counter == THREADS * ROUNDS, "lost increments");
+
+    // A robust mutex whose owner thread ends.
+    pthread_mutexattr_init(&attributes);
+    made = !pthread_mutexattr_setrobust(&attributes, PTHREAD_MUTEX_ROBUST) &&
+           !pthread_mutex_init(&robust_lock, &attributes);
+    result = (void *)(intptr_t)-1;
+    if (made && !pthread_create(&thread, NULL, lock_and_end, &robust_lock)) pthread_join(thread, &result);
+    report("robust-mutex-thread", made && !result && owner_died(&robust_lock), "no EOWNERDEAD");
+
+    // A process-shared robust mutex in shared memory, whose owner process a signal ends.
+    pthread_mutex_t *shared = mmap(NULL, sizeof(*shared), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    pthread_mutexattr_init(&attributes);
+    pthread_mutexattr_setpshared(&attributes, PTHREAD_PROCESS_SHARED);
+    pthread_mutexattr_setrobust(&attributes, PTHREAD_MUTEX_ROBUST);
+    int ends[2];
+    made = shared != MAP_FAILED && !pthread_mutex_init(shared, &attributes) && !pipe(ends);
+    pid_t pid = made ? fork() : -1;
+    if (pid == 0) {
+        char locked = pthread_mutex_lock(shared) == 0;
+        if (write(ends[1], &locked, 1) != 1) _exit(1);
+        for (;;) pause();
+    }
+    char locked = 0;
+    int held = pid > 0 && read(ends[0], &locked, 1) == 1 && locked;
+    if (pid > 0) kill(pid, SIGTERM);
+    int status = exit_status(pid);
+    report("robust-mutex-process", held && status == 128 + SIGTERM && owner_died(shared), "no EOWNERDEAD");
+    if (made) {
+        close(ends[0]);
+        close(ends[1]);
+    }
+    if (shared != MAP_FAILED) munmap(shared, sizeof(*shared));
+
+    // get_robust_list: the calling thread's, and another thread's by its tid. (musl registers the
+    // list once the thread takes a process-shared robust mutex.)
+    static pthread_mutex_t registering;
+    pthread_mutexattr_init(&attributes);
+    pthread_mutexattr_setpshared(&attributes, PTHREAD_PROCESS_SHARED);
+    pthread_mutexattr_setrobust(&attributes, PTHREAD_MUTEX_ROBUST);
+    if (!pthread_mutex_init(&registering, &attributes) && !pthread_mutex_lock(&registering))
+        pthread_mutex_unlock(&registering);
+    head = NULL;
+    size = 0;
+    int listed = !syscall(SYS_get_robust_list, 0, &head, &size) && head && size == 24;
+    result = NULL;
+    if (listed && !pthread_create(&thread, NULL, read_robust_head, &head)) pthread_join(thread, &result);
+    int missing = syscall(SYS_get_robust_list, NO_SUCH_TID, &head, &size) == -1 && errno == ESRCH;
+    report("get-robust-list", listed && result && missing, "get_robust_list");
+}
+
+// ---- Terminal job control ----------------------------------------------------------------------
+
+// In a new session on the pseudo-terminal's replica `name`, as its controlling terminal: the
+// foreground group moves to another group and back, which only the session's groups may be, and a
+// background read fails. Tells the parent (`to`) the other group while it is the foreground one,
+// and waits for its word (`from`) to go on. Exits with 0 when every check held.
+static _Noreturn void terminal_session(const char *name, int to, int from) {
+    int ok = setsid() == getpid();
+    int replica = open(name, O_RDWR | O_NOCTTY);
+    ok = ok && replica >= 0 && !ioctl(replica, TIOCSCTTY, 0);
+    ok = ok && tcgetpgrp(replica) == getpid() && tcgetsid(replica) == getpid();
+    pid_t other = fork();
+    if (other == 0) {
+        setpgid(0, 0);
+        for (;;) pause();
+    }
+    setpgid(other, other);
+    ok = ok && other > 0 && !tcsetpgrp(replica, other) && tcgetpgrp(replica) == other;
+    int32_t group = (int32_t)other;
+    char go;
+    ok = ok && write(to, &group, sizeof(group)) == sizeof(group) && read(from, &go, 1) == 1;
+    // In the background now: a read with SIGTTIN ignored fails; a change with SIGTTOU blocked is
+    // allowed, to a group of the session only.
+    signal(SIGTTIN, SIG_IGN);
+    char byte;
+    ok = ok && read(replica, &byte, 1) == -1 && errno == EIO;
+    sigset_t ttou;
+    sigemptyset(&ttou);
+    sigaddset(&ttou, SIGTTOU);
+    sigprocmask(SIG_BLOCK, &ttou, NULL);
+    ok = ok && tcsetpgrp(replica, NO_SUCH_TID) == -1 && errno == ESRCH;
+    ok = ok && !tcsetpgrp(replica, getpid()) && tcgetpgrp(replica) == getpid();
+    kill(other, SIGKILL);
+    waitpid(other, NULL, 0);
+    _exit(ok ? 0 : 1);
+}
+
+static void check_terminal(void) {
+    int controller = posix_openpt(O_RDWR | O_NOCTTY);
+    const char *name = controller >= 0 && !grantpt(controller) && !unlockpt(controller) ? ptsname(controller) : NULL;
+    if (!name) {
+        printf("skip terminal-job-control: no pseudo-terminals (errno %d)\n", errno);
+        if (controller >= 0) close(controller);
+        return;
+    }
+    int up[2], down[2];
+    if (pipe(up) || pipe(down)) {
+        report("terminal-job-control", 0, "pipe");
+        return;
+    }
+    pid_t pid = fork();
+    if (pid == 0) terminal_session(name, up[1], down[0]);
+    // From the master: the replica's foreground group, as the session's own ids give it.
+    int32_t group = 0;
+    int seen = read(up[0], &group, sizeof(group)) == sizeof(group) && tcgetpgrp(controller) == group;
+    pid_t session = seen ? tcgetsid(controller) : -1;
+    int status = write(down[1], "g", 1) == 1 ? exit_status(pid) : -1;
+    report("terminal-job-control", seen && session == pid && status == 0, "tcsetpgrp, tcgetpgrp or a background read");
+    close(up[0]), close(up[1]), close(down[0]), close(down[1]);
+    close(controller);
+}
+
 static void check_processes(void) {
     int ends[2];
     char text[8] = {0};
@@ -629,6 +831,28 @@ static void check_processes(void) {
     spawned = posix_spawn(&pid, "/does/not/exist", NULL, NULL, missing, environ);
     if (!spawned) exit_status(pid);
     report("posix-spawn-missing", spawned == ENOENT, "posix_spawn did not report ENOENT");
+
+    // sigqueue names its sender by the pid the receiver knows it by. (SIGUSR2 is ignored here.)
+    // The child says when it waits, so that the signal does not race its start.
+    sigset_t usr1, previous;
+    sigemptyset(&usr1);
+    sigaddset(&usr1, SIGUSR1);
+    sigprocmask(SIG_BLOCK, &usr1, &previous);
+    int started[2];
+    if (pipe(started)) started[0] = started[1] = -1;
+    pid = fork();
+    if (pid == 0) {
+        siginfo_t info;
+        int taken = write(started[1], "w", 1) == 1 && sigwaitinfo(&usr1, &info) == SIGUSR1;
+        _exit(taken && info.si_code == SI_QUEUE && info.si_pid == getppid() && info.si_value.sival_int == 42 ? 0 : 1);
+    }
+    char started_byte;
+    int queued = pid > 0 && read(started[0], &started_byte, 1) == 1 &&
+                 !sigqueue(pid, SIGUSR1, (union sigval){.sival_int = 42});
+    report("sigqueue-sender", queued && exit_status(pid) == 0, "si_pid of sigqueue");
+    close(started[0]);
+    close(started[1]);
+    sigprocmask(SIG_SETMASK, &previous, NULL);
 }
 
 // ---- Other processes in /proc --------------------------------------------------------------------
@@ -983,6 +1207,143 @@ static void check_locks(void) {
     close(rw);
     close(ends[0]);
     close(other);
+    unlink(path);
+    rmdir(base);
+}
+
+// ---- Shared file mappings ----------------------------------------------------------------------------
+//
+// MAP_SHARED of a file: what one mapping writes is what read() returns and what another mapping,
+// in this process or another, sees; msync flushes it. The file is below SMOKE_SHARED_DIR, as for
+// the lock checks, so that every process of the test opens the same file.
+
+enum { SHARED_PAGES = 40 }; // more than two 64 KiB granules of 4 KiB pages
+
+// Byte `index` of the file as the checks write it at first.
+static unsigned char shared_pattern(size_t index) { return (unsigned char)(index * 7 + index / 4096); }
+
+// A child that opens the file itself, maps it and reads what the parent wrote, then writes its
+// own bytes through the mapping and with pwrite.
+static int shared_child_writes(const char *path) {
+    int fd = open(path, O_RDWR);
+    unsigned char *map = fd < 0 ? MAP_FAILED : mmap(NULL, 2 * 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (map == MAP_FAILED || memcmp(map, "parent", 6)) return 0;
+    memcpy(map + 4096, "child", 5);
+    return pwrite(fd, "pwrite", 6, 100) == 6 && munmap(map, 2 * 4096) == 0 && close(fd) == 0;
+}
+
+static void check_shared_mappings(void) {
+    const size_t page = 4096, size = SHARED_PAGES * page;
+    const char *shared = getenv("SMOKE_SHARED_DIR");
+    char base[PATH_MAX], path[PATH_MAX + 8];
+    snprintf(base, sizeof(base), "%s/smoke-shm.XXXXXX", shared && *shared ? shared : "/tmp");
+    if (!mkdtemp(base)) {
+        report("shared-directory", 0, "mkdtemp below the shared directory");
+        return;
+    }
+    snprintf(path, sizeof(path), "%s/file", base);
+    static unsigned char contents[SHARED_PAGES * 4096];
+    for (size_t i = 0; i < size; ++i) contents[i] = shared_pattern(i);
+    int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    size_t done = 0;
+    for (ssize_t count = 1; fd >= 0 && done < size && count > 0; done += count > 0 ? (size_t)count : 0)
+        count = write(fd, contents + done, size - done);
+    if (done != size) {
+        report("shared-file", 0, "cannot write the file");
+        return;
+    }
+
+    // Writes through the mapping are the file's, and the file's writes are the mapping's.
+    unsigned char *map = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    char text[8] = {0};
+    int mapped = map != MAP_FAILED && !memcmp(map, contents, size);
+    report("mmap-shared", mapped, "the mapping does not show the file");
+    if (!mapped) return;
+    memcpy(map, "parent", 6);
+    int read_back = pread(fd, text, 6, 0) == 6 && !memcmp(text, "parent", 6);
+    int written = pwrite(fd, "file", 4, 3 * page) == 4 && !memcmp(map + 3 * page, "file", 4);
+    report("mmap-shared-coherent", read_back && written, "mapping and read/write disagree");
+
+    // Another process with a mapping of its own, and the parent's mapping through fork.
+    int child = in_child(shared_child_writes, path);
+    report("mmap-shared-process", child && !memcmp(map + page, "child", 5) && !memcmp(map + 100, "pwrite", 6) &&
+                                      pread(fd, text, 5, page) == 5 && !memcmp(text, "child", 5),
+           "another process's writes");
+    pid_t pid = fork();
+    if (pid == 0) {
+        int saw = !memcmp(map + page, "child", 5);
+        memcpy(map + 2 * page, "forked", 6);
+        _exit(saw ? 0 : 1);
+    }
+    report("mmap-shared-fork", exit_status(pid) == 0 && !memcmp(map + 2 * page, "forked", 6) &&
+                                   pread(fd, text, 6, 2 * page) == 6 && !memcmp(text, "forked", 6),
+           "the fork child's inherited mapping");
+    unsigned char *anonymous = mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    pid = anonymous == MAP_FAILED ? -1 : fork();
+    if (pid == 0) {
+        memcpy(anonymous, "anon", 4);
+        _exit(0);
+    }
+    report("mmap-shared-anonymous-fork", exit_status(pid) == 0 && !memcmp(anonymous, "anon", 4),
+           "shared anonymous memory across fork");
+    if (anonymous != MAP_FAILED) munmap(anonymous, page);
+
+    // msync checks its arguments; MS_SYNC writes the file through, which another descriptor reads.
+    errno = 0;
+    int bad_flags = msync(map, page, MS_ASYNC | MS_SYNC) == -1 && errno == EINVAL;
+    errno = 0;
+    int unaligned = msync(map + 1, page, MS_SYNC) == -1 && errno == EINVAL;
+    memcpy(map + 5 * page, "synced", 6);
+    int synced = msync(map, size, MS_SYNC) == 0 && msync(map, size, MS_ASYNC) == 0;
+    int other = open(path, O_RDONLY);
+    report("msync", bad_flags && unaligned && synced && other >= 0 && pread(other, text, 6, 5 * page) == 6 &&
+                        !memcmp(text, "synced", 6), "msync");
+
+    // A partial munmap: the first 17 pages (past the first 64 KiB) and a page in the middle go;
+    // what stays still is the file's, and the holes are unmapped.
+    int cut = munmap(map, 17 * page) == 0 && munmap(map + 30 * page, page) == 0;
+    errno = 0;
+    int hole = msync(map + 30 * page, page, MS_SYNC) == -1 && errno == ENOMEM;
+    errno = 0;
+    int front = msync(map, page, MS_SYNC) == -1 && errno == ENOMEM;
+    memcpy(map + 29 * page, "before", 6);
+    memcpy(map + 31 * page, "after", 5);
+    int kept = !memcmp(map + 17 * page, contents + 17 * page, 16) && pread(fd, text, 6, 29 * page) == 6 &&
+               !memcmp(text, "before", 6) && pread(fd, text, 5, 31 * page) == 5 && !memcmp(text, "after", 5);
+    report("munmap-shared-partial", cut && hole && front && kept, "what stays of a partly unmapped mapping");
+    munmap(map + 17 * page, size - 17 * page);
+
+    // An offset that is a page but not 64 KiB into the file, and mapping past the end of the file.
+    unsigned char *offset = mmap(NULL, 2 * page, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 9 * page);
+    int at_offset = offset != MAP_FAILED && !memcmp(offset + 1, contents + 9 * page + 1, page - 1) &&
+                    offset[page] == contents[10 * page];
+    if (at_offset) memcpy(offset + page, "offset", 6);
+    report("mmap-shared-offset", at_offset && pread(fd, text, 6, 10 * page) == 6 && !memcmp(text, "offset", 6),
+           "a mapping at a page offset");
+    if (offset != MAP_FAILED) munmap(offset, 2 * page);
+    unsigned char *tail = mmap(NULL, 4 * page, PROT_READ, MAP_SHARED, fd, (SHARED_PAGES - 1) * page);
+    report("mmap-shared-tail", tail != MAP_FAILED && tail[0] == contents[size - page] && munmap(tail, 4 * page) == 0,
+           "a mapping that reaches past the end of the file");
+
+    // A file open for reading only: shared and readable, but never writable.
+    int readonly = open(path, O_RDONLY);
+    errno = 0;
+    int refused = mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_SHARED, readonly, 0) == MAP_FAILED && errno == EACCES;
+    unsigned char *view = mmap(NULL, page, PROT_READ, MAP_SHARED, readonly, 0);
+    int sees = view != MAP_FAILED && pwrite(fd, "seen", 4, 8) == 4 && !memcmp(view + 8, "seen", 4);
+    errno = 0;
+    int stays = view != MAP_FAILED && mprotect(view, page, PROT_READ | PROT_WRITE) == -1 && errno == EACCES;
+    report("mmap-shared-readonly", refused && sees && stays, "a shared mapping of a read-only descriptor");
+    if (view != MAP_FAILED) munmap(view, page);
+
+    // Growing the file while it is mapped; shortening it once nothing maps it.
+    view = mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    int grown = view != MAP_FAILED && ftruncate(fd, size + page) == 0 && !memcmp(view, "parent", 6);
+    int shortened = view != MAP_FAILED && munmap(view, page) == 0 && ftruncate(fd, page) == 0;
+    report("mmap-shared-truncate", grown && shortened && lseek(fd, 0, SEEK_END) == (off_t)page, "ftruncate");
+    close(readonly);
+    close(other);
+    close(fd);
     unlink(path);
     rmdir(base);
 }
@@ -1723,7 +2084,10 @@ int main(int argc, char **argv) {
     check_proc_processes();
     check_events();
     check_locks();
+    check_shared_mappings();
     check_signals();
+    check_futexes();
+    check_terminal();
     check_kicks();
     check_exec_threads();
     check_broker();

@@ -126,6 +126,8 @@ typedef struct {
     int32_t tid;        // the thread a thread-directed signal is for; 0 for the process
     const LinuxSignalfdSiginfo *info;
     int64_t result;
+    KernelTask *chosen; // the receiver a process-directed signal goes to (choose_receiver)
+    int posted;
 } Posting;
 
 static void interrupt_thread(KernelTask *task, void *context) {
@@ -140,15 +142,37 @@ static void post_to_thread(KernelTask *task, void *context) {
     posting->result = kernel_signal_post(posting->process, task, HOST_SIGNAL_THREAD, posting->info);
 }
 
+// A process-directed signal goes to a thread that does not block it, the poster when it can take
+// it, as Linux's complete_signal chooses: one that comes from another process has no poster, and
+// with no receiver the kernel would carry out its default action even while every thread blocks
+// it. The choice and the posting are made with the registry locked, so the receiver stays.
+static void choose_receiver(KernelTask *task, void *context) {
+    Posting *posting = context;
+    uint64_t bit = UINT64_C(1) << (posting->info->ssi_signo - 1);
+    if (!posting->chosen || ((posting->chosen->signal_mask & bit) && !(task->signal_mask & bit))) posting->chosen = task;
+}
+
+static void post_to_chosen(KernelTask *task, void *context) {
+    Posting *posting = context;
+    if (task != posting->chosen || posting->posted) return;
+    posting->result = kernel_signal_post(posting->process, task, HOST_SIGNAL_PROCESS, posting->info);
+    posting->posted = 1;
+}
+
 static int64_t post(Posting posting) {
     if (posting.tid) {
         posting.result = -LINUX_ESRCH;
         windows_threads_for_each(post_to_thread, &posting);
         return posting.result;
     }
-    int64_t result = kernel_signal_post(posting.process, posting.poster, HOST_SIGNAL_PROCESS, posting.info);
+    posting.chosen = posting.poster;
+    if (posting.info->ssi_signo >= 1 && posting.info->ssi_signo <= 64) {
+        windows_threads_for_each(choose_receiver, &posting);
+        if (posting.chosen != posting.poster) windows_threads_for_each(post_to_chosen, &posting);
+    }
+    if (!posting.posted) posting.result = kernel_signal_post(posting.process, posting.poster, HOST_SIGNAL_PROCESS, posting.info);
     windows_threads_for_each(interrupt_thread, NULL);
-    return result;
+    return posting.result;
 }
 
 static int64_t send_signal(KernelTask *sender, HostSignalTarget kind, int32_t target, int32_t group,

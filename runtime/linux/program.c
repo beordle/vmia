@@ -12,7 +12,7 @@
 void linux_program_release(LinuxPreparedProgram *prepared) {
     kernel_program_release(&prepared->program);
     for (size_t i = 0; i < sizeof(prepared->images) / sizeof(prepared->images[0]); ++i)
-        free((void *)prepared->images[i].entries);
+        guest_code_image_release(&prepared->images[i]);
     *prepared = (LinuxPreparedProgram){0};
 }
 
@@ -65,27 +65,6 @@ static uint64_t image_end(const LinuxAddressSpace *space, const ElfImage *image,
     return (last.start.value + last.size + bias + mask) & ~mask;
 }
 
-// An image loaded with `bias`, as the engines see it: its code and its entry points, for engines
-// that translate ahead of time.
-static int code_image(const LinuxAddressSpace *space, const unsigned char *data, size_t size, const ElfImage *image,
-                      uint64_t bias, GuestCodeImage *out) {
-    size_t count = 0;
-    uint64_t *entries = elf_function_addresses(data, size, bias, &count);
-    uint64_t *grown = realloc(entries, (count + 1) * sizeof(*entries));
-    if (!grown) {
-        free(entries);
-        return -LINUX_ENOMEM;
-    }
-    grown[count] = image->entry.value;
-    *out = (GuestCodeImage){
-        .start = (image->regions[0].start.value + bias) & ~(space->memory.page_size - 1),
-        .end = image_end(space, image, bias),
-        .entries = grown,
-        .entry_count = count + 1,
-    };
-    return 0;
-}
-
 // The vDSO, a one-page image, which `image` describes for the engines.
 static int64_t install_vdso(LinuxAddressSpace *space, GuestCodeImage *image) {
     size_t page = space->memory.page_size;
@@ -113,23 +92,22 @@ int linux_program_install(LinuxAddressSpace *space, LinuxPreparedProgram *prepar
     if (stack < 0) return (int)stack;
     int64_t bias = load_elf(space, exec->data, &program->image, MM_ARENA_PROGRAMS);
     if (bias < 0) return (int)bias;
-    *out = (LinuxProgram){.entry = program->image.entry.value, .images = prepared->images, .image_count = 1};
-    int error = code_image(space, exec->data, exec->size, &program->image, (uint64_t)bias, &prepared->images[0]);
-    if (error) return error;
+    *out = (LinuxProgram){.entry = program->image.entry.value, .images = prepared->images};
     space->brk_start = space->brk = image_end(space, &program->image, (uint64_t)bias);
 
     // A dynamically linked program starts in its interpreter, which loads the rest.
     GuestAddress interpreter_base = {0};
+    int64_t interpreter_bias = 0;
     if (program->image.interpreter) {
-        int64_t interpreter_bias = load_elf(space, program->interpreter_data, &program->interpreter, 0);
+        interpreter_bias = load_elf(space, program->interpreter_data, &program->interpreter, 0);
         if (interpreter_bias < 0) return (int)interpreter_bias;
-        if ((error = code_image(space, program->interpreter_data, program->interpreter_size, &program->interpreter,
-                                (uint64_t)interpreter_bias, &prepared->images[1])))
-            return error;
-        interpreter_base.value = prepared->images[1].start;
         out->entry = program->interpreter.entry.value;
-        out->image_count = 2;
     }
+    int count = kernel_program_code_images(program, (uint64_t)bias, (uint64_t)interpreter_bias,
+                                           space->memory.page_size, prepared->images);
+    if (count < 0) return count;
+    out->image_count = (size_t)count;
+    if (count == 2) interpreter_base.value = prepared->images[1].start;
 
     int64_t vdso = install_vdso(space, &prepared->images[out->image_count]);
     if (vdso < 0) return (int)vdso;

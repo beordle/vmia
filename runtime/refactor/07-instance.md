@@ -117,15 +117,15 @@ from it. It replaces the instance's pid counter, `core/job_control.c` (setpgid, 
 terminal job control are operations on the same records now) and `host/posix/host_instance.c`.
 
 **Layout.** `KernelPidTable`: a header (magic, version, size), the lock word, the last id handed
-out, 64 controlling-terminal records and 1024 process/thread records of 96 bytes each
+out, 64 controlling-terminal records and 1024 process/thread records of 104 bytes each
 (`KernelPidRecord`: id, thread group, parent, process group, session, terminal, state, kind,
 exit signal, flags, wait status, an event counter, uid, host process and host thread, user and
-system time, start time, `comm`), and beside each slot what its process runs
+system time, start time, `comm`, and the thread's robust list head), and beside each slot what its process runs
 (`KernelPidProgram`: the executable's path and the command line, 256 bytes each), which the
 process publishes at its start and at each `execve` and a fork inherits; other processes'
 `/proc/<pid>` reads it there rather than from that process's memory. Nothing in it is a pointer,
 so it works mapped at any address in any process, and the bytes are the snapshot:
-`kernel_ptable_check` accepts a copy whose header matches (version 2 since the program array). Ids run from 1 to 32767, then wrap to 300, skipping any id still in use as a
+`kernel_ptable_check` accepts a copy whose header matches (version 2, with the program array and the robust list heads). Ids run from 1 to 32767, then wrap to 300, skipping any id still in use as a
 pid, tid, process group or session. A record is looked up from slot `id & 1023`, with a scan
 when that slot holds another.
 
@@ -175,8 +175,13 @@ pid 1 and to a subreaper, process groups and sessions, terminals, signal routing
 non-main thread, the serialized table, taking the lock over from a dead holder, and eight real
 processes over `MAP_SHARED` memory with futex waits.
 
-**Not done.** See 90-known-defects.md, "The process table": the Linux worker's host terminals
-and PI/robust futexes still see host ids; Windows ARM64 has no table yet.
+Futex words that hold tids (PI futexes, robust lists) and terminal job control are the table's
+too, in guest ids (core/sys_process.h, "Futexes whose words hold tids" and "Terminals"): the
+Linux worker no longer hands them to the host kernel, which would read them as host ids.
+
+**Not done.** See 90-known-defects.md, "The process table": a process SIGKILL ends leaves its
+robust futexes held; host terminals' typed signals go to every guest process; Windows ARM64 has
+no table yet.
 
 ## 本阶段完成后的状态
 
