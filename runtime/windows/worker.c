@@ -386,22 +386,20 @@ static LONG WINAPI shadow_exception(EXCEPTION_POINTERS *pointers) {
 }
 
 // X86ShadowHost.safe_point: the thread's pending signals delivered, or the signal of its
-// instruction's fault, with its guest registers in `state`. The locks are handle_syscall's for
-// delivery: the memory map's for the signal frame, fd_lock for the dispositions.
+// instruction's fault, with its guest registers in `state`, under the delivery lock class
+// (KSYS_LOCK_SIGNAL: the memory map for the signal frame, the dispositions).
 static void shadow_safe_point(X86ThreadState *state, const X86ShadowSignal *signal) {
     KernelTask *task = &active->guest.task;
     // A fault the guest cannot handle: the engine has no guest registers to give its handler.
     if (signal && !signal->precise) worker.process.host->proc->default_action(signal->signal);
     GuestContext regs;
     x86_shadow_save_context(&regs, state);
-    AcquireSRWLockShared(&worker.memory_lock);
-    AcquireSRWLockExclusive(&worker.fd_lock);
+    kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
     task->regs = &regs;
     if (signal) kernel_signal_fault(task, signal->signal, signal->code, signal->address);
     else kernel_signal_deliver(task);
     task->regs = NULL;
-    ReleaseSRWLockExclusive(&worker.fd_lock);
-    ReleaseSRWLockShared(&worker.memory_lock);
+    kernel_lock_release(task);
     x86_shadow_load_context(state, &regs);
 }
 
