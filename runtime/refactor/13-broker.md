@@ -317,6 +317,19 @@ code in `si_errno` and the guest pid, status and times in their own fields (`not
 path serves guest subreapers. On Windows every `SIGCHLD` already goes to the parent's mailbox
 (`windows_signal_post_to`), whoever reports.
 
+A zombie becomes waitable only once its parent's `SIGCHLD` has gone out
+(`KERNEL_PID_NOTICE_PENDING`, core/process_table.h), and a Windows wait that returns a child
+first drains its own mailbox (`KernelProcessTableHost.receive`), so the signal is pending by the
+time the wait returns, as on Linux.
+
+On Linux, a reporter reaps a member that ended only once the member's keeper has walked the
+robust futex lists it left (`linux_reap_child`, `kernel_instance_process_ending`;
+linux/host_process.h). The keeper is a host process in the worker's address space (clone with
+`CLONE_VM`), so the worker's memory outlives a `SIGKILL`; a zombie's memory is gone even to a
+parent that waits with `WNOWAIT`, so `process_vm_readv` from the broker cannot stand in. The
+broker adopts and reaps the keepers as it does any orphan; their deaths change nothing in the
+table.
+
 ## 8. The broker's view of instance memory
 
 On Linux and Windows the broker creates and formats `KernelInstanceShared` before the first
