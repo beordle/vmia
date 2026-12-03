@@ -13,7 +13,8 @@
 # E  core/ unit tests build and pass (host C compiler)
 # W  Windows host layer tests (tests/windows) build (zig); tests/windows/run.sh also runs them under Wine
 # X  x86-64 and aarch64 translator (arch/*/) unit tests build and pass (host C compiler; x86-64
-#    Linux host, skipped on other machines)
+#    Linux host, skipped on other machines); with qemu-aarch64, aarch64 guest code translated by
+#    arch/aarch64/ also runs on several emulated CPUs (zig builds it)
 # L  Linux x86-64 worker builds and runs guest programs with each engine (x86-64 Linux host; zig builds
 #    the guest programs). Skipped on other machines.
 # S  Windows x64 shadow worker runs the guest smoke test under wine (tools/wine_smoke.sh), with
@@ -257,7 +258,7 @@ if want X; then
     if [ "$(uname -s)" != Linux ] || [ "$(uname -m)" != x86_64 ]; then
         skip X "needs an x86-64 Linux host"
     elif CC="$cc" sh "$runtime/../tests/arch/run.sh" x86_64 "$out/X/x86_64" &&
-        CC="$cc" sh "$runtime/../tests/arch/run.sh" aarch64 "$out/X/aarch64"; then
+        ZIG="$zig" CC="$cc" sh "$runtime/../tests/arch/run.sh" aarch64 "$out/X/aarch64"; then
         pass X
     else
         fail X "translator unit tests"

@@ -10,7 +10,7 @@
 
 #include <cpuid.h>
 
-static X86IsaRequirement requirement_of(const unsigned char *insn, size_t len) {
+static GuestIsaRequirement requirement_of(const unsigned char *insn, size_t len) {
     X86Decoded d;
     CHECK_EQ(x86_decode(insn, len, &d), 0);
     CHECK_EQ(d.len, len);
@@ -19,7 +19,7 @@ static X86IsaRequirement requirement_of(const unsigned char *insn, size_t len) {
 
 #define CHECK_NEEDS(feature_, encoding_, insn)                       \
     do {                                                             \
-        X86IsaRequirement r_ = requirement_of(insn);                 \
+        GuestIsaRequirement r_ = requirement_of(insn);                 \
         CHECK_EQ(r_.feature, feature_);                              \
         CHECK_EQ(r_.encoding, encoding_);                            \
     } while (0)
@@ -103,73 +103,73 @@ static GuestCpuModel model(GuestCpuBaseline baseline) {
     return out;
 }
 
-static X86IsaAction action_of(const X86IsaPolicy *policy, const unsigned char *insn, size_t len) {
-    X86IsaRequirement r = requirement_of(insn, len);
-    return x86_isa_action(policy, &r);
+static GuestIsaAction action_of(const GuestIsaPolicy *policy, const unsigned char *insn, size_t len) {
+    GuestIsaRequirement r = requirement_of(insn, len);
+    return guest_isa_action(policy, &r);
 }
 
 static void test_actions(void) {
     GuestCpuModel v1 = model(GUEST_CPU_X86_64_V1), v2 = model(GUEST_CPU_X86_64_V2), v3 = model(GUEST_CPU_X86_64_V3),
                   v4 = model(GUEST_CPU_X86_64_V4), host = model(GUEST_CPU_HOST);
-    X86IsaPolicy p1, p2, p3, p4, ph;
-    x86_isa_policy_init(&p1, &v1, NULL);
-    x86_isa_policy_init(&p2, &v2, NULL);
-    x86_isa_policy_init(&p3, &v3, NULL);
-    x86_isa_policy_init(&p4, &v4, NULL);
-    x86_isa_policy_init(&ph, &host, &host);
+    GuestIsaPolicy p1, p2, p3, p4, ph;
+    guest_isa_policy_init(&p1, &v1, NULL, &x86_isa_translator);
+    guest_isa_policy_init(&p2, &v2, NULL, &x86_isa_translator);
+    guest_isa_policy_init(&p3, &v3, NULL, &x86_isa_translator);
+    guest_isa_policy_init(&p4, &v4, NULL, &x86_isa_translator);
+    guest_isa_policy_init(&ph, &host, &host, &x86_isa_translator);
     CHECK(!ph.enforced);
     CHECK(p2.enforced);
     // The host baseline runs everything as it is.
-    CHECK_EQ(action_of(&ph, BYTES(0x62, 0xf5, 0x74, 0x48, 0x58, 0xc2)), X86_ISA_RUN);
-    CHECK_EQ(action_of(NULL, BYTES(0xc5, 0xfd, 0xfe, 0xc1)), X86_ISA_RUN);
+    CHECK_EQ(action_of(&ph, BYTES(0x62, 0xf5, 0x74, 0x48, 0x58, 0xc2)), GUEST_ISA_RUN);
+    CHECK_EQ(action_of(NULL, BYTES(0xc5, 0xfd, 0xfe, 0xc1)), GUEST_ISA_RUN);
     // v1: SSE2 but not SSE3; POPCNT is SIGILL; LZCNT is BSR.
-    CHECK_EQ(action_of(&p1, BYTES(0x66, 0x0f, 0xfe, 0xc1)), X86_ISA_RUN);
-    CHECK_EQ(action_of(&p1, BYTES(0x66, 0x0f, 0x38, 0x00, 0xc1)), X86_ISA_FORBID);
-    CHECK_EQ(action_of(&p1, BYTES(0xf3, 0x0f, 0xb8, 0xc1)), X86_ISA_FORBID);
-    CHECK_EQ(action_of(&p1, BYTES(0x48, 0x0f, 0xc7, 0x0f)), X86_ISA_FORBID);
+    CHECK_EQ(action_of(&p1, BYTES(0x66, 0x0f, 0xfe, 0xc1)), GUEST_ISA_RUN);
+    CHECK_EQ(action_of(&p1, BYTES(0x66, 0x0f, 0x38, 0x00, 0xc1)), GUEST_ISA_FORBID);
+    CHECK_EQ(action_of(&p1, BYTES(0xf3, 0x0f, 0xb8, 0xc1)), GUEST_ISA_FORBID);
+    CHECK_EQ(action_of(&p1, BYTES(0x48, 0x0f, 0xc7, 0x0f)), GUEST_ISA_FORBID);
     // v2: SSE4.2, POPCNT, CMPXCHG16B, but no VEX at all, no MOVBE, BMI.
-    CHECK_EQ(action_of(&p2, BYTES(0xf3, 0x0f, 0xb8, 0xc1)), X86_ISA_RUN);
-    CHECK_EQ(action_of(&p2, BYTES(0x66, 0x0f, 0x3a, 0x61, 0xc1, 0)), X86_ISA_RUN);
-    CHECK_EQ(action_of(&p2, BYTES(0xc5, 0xf9, 0xfe, 0xc1)), X86_ISA_FORBID);
-    CHECK_EQ(action_of(&p2, BYTES(0xc4, 0xe2, 0xf9, 0xf7, 0xc1)), X86_ISA_FORBID);
-    CHECK_EQ(action_of(&p2, BYTES(0x0f, 0x38, 0xf0, 0x07)), X86_ISA_FORBID);
-    CHECK_EQ(action_of(&p2, BYTES(0xf3, 0x0f, 0xbd, 0xc1)), X86_ISA_LEGACY);
-    CHECK_EQ(action_of(&p2, BYTES(0xf3, 0x0f, 0xbc, 0xc1)), X86_ISA_LEGACY);
-    CHECK_EQ(action_of(&p2, BYTES(0x0f, 0xae, 0x27)), X86_ISA_FORBID); // xsave: no XSAVE in v2
+    CHECK_EQ(action_of(&p2, BYTES(0xf3, 0x0f, 0xb8, 0xc1)), GUEST_ISA_RUN);
+    CHECK_EQ(action_of(&p2, BYTES(0x66, 0x0f, 0x3a, 0x61, 0xc1, 0)), GUEST_ISA_RUN);
+    CHECK_EQ(action_of(&p2, BYTES(0xc5, 0xf9, 0xfe, 0xc1)), GUEST_ISA_FORBID);
+    CHECK_EQ(action_of(&p2, BYTES(0xc4, 0xe2, 0xf9, 0xf7, 0xc1)), GUEST_ISA_FORBID);
+    CHECK_EQ(action_of(&p2, BYTES(0x0f, 0x38, 0xf0, 0x07)), GUEST_ISA_FORBID);
+    CHECK_EQ(action_of(&p2, BYTES(0xf3, 0x0f, 0xbd, 0xc1)), GUEST_ISA_LEGACY);
+    CHECK_EQ(action_of(&p2, BYTES(0xf3, 0x0f, 0xbc, 0xc1)), GUEST_ISA_LEGACY);
+    CHECK_EQ(action_of(&p2, BYTES(0x0f, 0xae, 0x27)), GUEST_ISA_FORBID); // xsave: no XSAVE in v2
     // v3: AVX2, BMI, FMA, MOVBE, LZCNT; no AVX-512, no AES or SHA, no RDTSCP or RDRAND.
-    CHECK_EQ(action_of(&p3, BYTES(0xc5, 0xfd, 0xfe, 0xc1)), X86_ISA_RUN);
-    CHECK_EQ(action_of(&p3, BYTES(0xc4, 0xe2, 0xf9, 0xf7, 0xc1)), X86_ISA_RUN);
-    CHECK_EQ(action_of(&p3, BYTES(0xf3, 0x0f, 0xbd, 0xc1)), X86_ISA_RUN);
-    CHECK_EQ(action_of(&p3, BYTES(0x0f, 0xae, 0x27)), X86_ISA_RUN);
-    CHECK_EQ(action_of(&p3, BYTES(0x0f, 0xc7, 0x27)), X86_ISA_FORBID); // xsavec
-    CHECK_EQ(action_of(&p3, BYTES(0x62, 0xf1, 0x75, 0x48, 0xfe, 0xc2)), X86_ISA_FORBID);
-    CHECK_EQ(action_of(&p3, BYTES(0xc5, 0xf8, 0x92, 0xc8)), X86_ISA_FORBID); // kmovw
-    CHECK_EQ(action_of(&p3, BYTES(0x66, 0x0f, 0x38, 0xdc, 0xc1)), X86_ISA_FORBID);
-    CHECK_EQ(action_of(&p3, BYTES(0x0f, 0x01, 0xf9)), X86_ISA_FORBID);  // rdtscp
-    CHECK_EQ(action_of(&p3, BYTES(0x0f, 0xc7, 0xf0)), X86_ISA_FORBID);  // rdrand
+    CHECK_EQ(action_of(&p3, BYTES(0xc5, 0xfd, 0xfe, 0xc1)), GUEST_ISA_RUN);
+    CHECK_EQ(action_of(&p3, BYTES(0xc4, 0xe2, 0xf9, 0xf7, 0xc1)), GUEST_ISA_RUN);
+    CHECK_EQ(action_of(&p3, BYTES(0xf3, 0x0f, 0xbd, 0xc1)), GUEST_ISA_RUN);
+    CHECK_EQ(action_of(&p3, BYTES(0x0f, 0xae, 0x27)), GUEST_ISA_RUN);
+    CHECK_EQ(action_of(&p3, BYTES(0x0f, 0xc7, 0x27)), GUEST_ISA_FORBID); // xsavec
+    CHECK_EQ(action_of(&p3, BYTES(0x62, 0xf1, 0x75, 0x48, 0xfe, 0xc2)), GUEST_ISA_FORBID);
+    CHECK_EQ(action_of(&p3, BYTES(0xc5, 0xf8, 0x92, 0xc8)), GUEST_ISA_FORBID); // kmovw
+    CHECK_EQ(action_of(&p3, BYTES(0x66, 0x0f, 0x38, 0xdc, 0xc1)), GUEST_ISA_FORBID);
+    CHECK_EQ(action_of(&p3, BYTES(0x0f, 0x01, 0xf9)), GUEST_ISA_FORBID);  // rdtscp
+    CHECK_EQ(action_of(&p3, BYTES(0x0f, 0xc7, 0xf0)), GUEST_ISA_FORBID);  // rdrand
     // v4: AVX-512 F, CD, BW, DQ, VL, and nothing past them.
-    CHECK_EQ(action_of(&p4, BYTES(0x62, 0xf1, 0x75, 0x48, 0xfe, 0xc2)), X86_ISA_RUN);
-    CHECK_EQ(action_of(&p4, BYTES(0x62, 0xf2, 0xf5, 0x48, 0x8d, 0xc2)), X86_ISA_RUN);
-    CHECK_EQ(action_of(&p4, BYTES(0xc5, 0xf8, 0x92, 0xc8)), X86_ISA_RUN);
-    CHECK_EQ(action_of(&p4, BYTES(0x62, 0xf2, 0x75, 0x48, 0x50, 0xc2)), X86_ISA_FORBID);
-    CHECK_EQ(action_of(&p4, BYTES(0x62, 0xf5, 0x74, 0x48, 0x58, 0xc2)), X86_ISA_FORBID);
-    CHECK_EQ(action_of(&p4, BYTES(0x62, 0xf2, 0x75, 0x48, 0x8d, 0xc2)), X86_ISA_FORBID);
-    CHECK_EQ(action_of(&p4, BYTES(0xc4, 0xe2, 0x78, 0x49, 0x07)), X86_ISA_FORBID);
+    CHECK_EQ(action_of(&p4, BYTES(0x62, 0xf1, 0x75, 0x48, 0xfe, 0xc2)), GUEST_ISA_RUN);
+    CHECK_EQ(action_of(&p4, BYTES(0x62, 0xf2, 0xf5, 0x48, 0x8d, 0xc2)), GUEST_ISA_RUN);
+    CHECK_EQ(action_of(&p4, BYTES(0xc5, 0xf8, 0x92, 0xc8)), GUEST_ISA_RUN);
+    CHECK_EQ(action_of(&p4, BYTES(0x62, 0xf2, 0x75, 0x48, 0x50, 0xc2)), GUEST_ISA_FORBID);
+    CHECK_EQ(action_of(&p4, BYTES(0x62, 0xf5, 0x74, 0x48, 0x58, 0xc2)), GUEST_ISA_FORBID);
+    CHECK_EQ(action_of(&p4, BYTES(0x62, 0xf2, 0x75, 0x48, 0x8d, 0xc2)), GUEST_ISA_FORBID);
+    CHECK_EQ(action_of(&p4, BYTES(0xc4, 0xe2, 0x78, 0x49, 0x07)), GUEST_ISA_FORBID);
     // A v3 guest on a host without LZCNT and POPCNT: those are emulated, AVX2 still runs.
     GuestCpuModel old = host;
     old.words[GUEST_X86_LZCNT / 64] &= ~(UINT64_C(1) << GUEST_X86_LZCNT % 64);
     old.words[GUEST_X86_POPCNT / 64] &= ~(UINT64_C(1) << GUEST_X86_POPCNT % 64);
-    X86IsaPolicy p3_old;
-    x86_isa_policy_init(&p3_old, &v3, &old);
-    CHECK_EQ(action_of(&p3_old, BYTES(0xf3, 0x0f, 0xbd, 0xc1)), X86_ISA_EMULATE);
-    CHECK_EQ(action_of(&p3_old, BYTES(0xf3, 0x0f, 0xb8, 0xc1)), X86_ISA_EMULATE);
-    CHECK_EQ(action_of(&p3_old, BYTES(0xf3, 0x0f, 0xbc, 0xc1)), X86_ISA_RUN);
-    CHECK_EQ(action_of(&p3_old, BYTES(0xc5, 0xfd, 0xfe, 0xc1)), X86_ISA_RUN);
+    GuestIsaPolicy p3_old;
+    guest_isa_policy_init(&p3_old, &v3, &old, &x86_isa_translator);
+    CHECK_EQ(action_of(&p3_old, BYTES(0xf3, 0x0f, 0xbd, 0xc1)), GUEST_ISA_EMULATE);
+    CHECK_EQ(action_of(&p3_old, BYTES(0xf3, 0x0f, 0xb8, 0xc1)), GUEST_ISA_EMULATE);
+    CHECK_EQ(action_of(&p3_old, BYTES(0xf3, 0x0f, 0xbc, 0xc1)), GUEST_ISA_RUN);
+    CHECK_EQ(action_of(&p3_old, BYTES(0xc5, 0xfd, 0xfe, 0xc1)), GUEST_ISA_RUN);
     // and a v2 guest there: POPCNT emulated, LZCNT still BSR as on any v2 CPU.
-    X86IsaPolicy p2_old;
-    x86_isa_policy_init(&p2_old, &v2, &old);
-    CHECK_EQ(action_of(&p2_old, BYTES(0xf3, 0x0f, 0xb8, 0xc1)), X86_ISA_EMULATE);
-    CHECK_EQ(action_of(&p2_old, BYTES(0xf3, 0x0f, 0xbd, 0xc1)), X86_ISA_LEGACY);
+    GuestIsaPolicy p2_old;
+    guest_isa_policy_init(&p2_old, &v2, &old, &x86_isa_translator);
+    CHECK_EQ(action_of(&p2_old, BYTES(0xf3, 0x0f, 0xb8, 0xc1)), GUEST_ISA_EMULATE);
+    CHECK_EQ(action_of(&p2_old, BYTES(0xf3, 0x0f, 0xbd, 0xc1)), GUEST_ISA_LEGACY);
 }
 
 static uint64_t trap_info(void) { return state.scratch[3]; }
@@ -177,7 +177,7 @@ static uint64_t trap_info(void) { return state.scratch[3]; }
 // Translates `insns` under `policy` and runs them, expecting the block to leave at the trap for
 // the instruction at `offset`, the guest's registers as the instructions before it left them.
 // Returns the trap's info.
-static uint64_t run_to_trap(const X86IsaPolicy *policy, const unsigned char *insns, size_t len, size_t offset) {
+static uint64_t run_to_trap(const GuestIsaPolicy *policy, const unsigned char *insns, size_t len, size_t offset) {
     test_isa = policy;
     X86TranslateResult result;
     unsigned char *entry = translate(insns, len, GUEST_RIP, &result);
@@ -208,7 +208,7 @@ static void state_from_exit(X86ThreadState *out, uint64_t rflags) {
 // ends the block in a trap at the instruction, after `mov eax, 5` ran, which the engine turns
 // into SIGILL (x86_insn_emulate fails). The same bytes under the host baseline are the
 // instructions themselves.
-static void check_forbidden(const X86IsaPolicy *policy, const unsigned char *insn, size_t len, int host_has) {
+static void check_forbidden(const GuestIsaPolicy *policy, const unsigned char *insn, size_t len, int host_has) {
     unsigned char insns[32] = {0xb8, 5, 0, 0, 0}; // mov eax, 5
     memcpy(insns + 5, insn, len);
     reset();
@@ -244,9 +244,9 @@ static void check_forbidden(const X86IsaPolicy *policy, const unsigned char *ins
 
 static void test_forbidden(void) {
     GuestCpuModel v2 = model(GUEST_CPU_X86_64_V2), v3 = model(GUEST_CPU_X86_64_V3);
-    X86IsaPolicy p2, p3;
-    x86_isa_policy_init(&p2, &v2, NULL);
-    x86_isa_policy_init(&p3, &v3, NULL);
+    GuestIsaPolicy p2, p3;
+    guest_isa_policy_init(&p2, &v2, NULL, &x86_isa_translator);
+    guest_isa_policy_init(&p3, &v3, NULL, &x86_isa_translator);
     check_forbidden(&p2, BYTES(0xc5, 0xfd, 0xfe, 0xc1), __builtin_cpu_supports("avx2"));                    // vpaddd ymm0, ymm0, ymm1
     check_forbidden(&p2, BYTES(0xc4, 0xe2, 0xf1, 0xf7, 0xc2), __builtin_cpu_supports("bmi2"));              // shlx rax, rdx, rcx
     check_forbidden(&p2, BYTES(0x62, 0xf1, 0x75, 0x48, 0xfe, 0xc2), __builtin_cpu_supports("avx512f"));     // vpaddd zmm0, zmm1, zmm2
@@ -258,8 +258,8 @@ static void test_forbidden(void) {
 // LZCNT and TZCNT on a v2 guest: BSR and BSF, whatever the host has.
 static void test_legacy(void) {
     GuestCpuModel v2 = model(GUEST_CPU_X86_64_V2);
-    X86IsaPolicy p2;
-    x86_isa_policy_init(&p2, &v2, NULL);
+    GuestIsaPolicy p2;
+    guest_isa_policy_init(&p2, &v2, NULL, &x86_isa_translator);
     test_isa = &p2;
     reset();
     test_regs_in.gpr[RCX] = 0x00f0;
@@ -286,7 +286,7 @@ enum { STATUS_FLAGS = 0x8d5, CF_ZF = 0x41 };
 
 // Emulates the instruction at GUEST_RIP (its operand in rcx, or at [rdi + 8], or fs:[rbx]) on a
 // v3 guest whose host lacks POPCNT and LZCNT, and compares rax and the flags with the CPU's own.
-static void check_emulated(const X86IsaPolicy *policy, const unsigned char *insn, size_t len, const unsigned char *mov,
+static void check_emulated(const GuestIsaPolicy *policy, const unsigned char *insn, size_t len, const unsigned char *mov,
                            size_t mov_len, uint64_t value, uint64_t native_rax, uint64_t native_flags, uint64_t compared) {
     reset();
     test_regs_in.gpr[RAX] = 0x1122334455667788ull;
@@ -332,8 +332,8 @@ static void test_emulated(void) {
     GuestCpuModel v3 = model(GUEST_CPU_X86_64_V3), old = model(GUEST_CPU_HOST);
     old.words[GUEST_X86_LZCNT / 64] &= ~(UINT64_C(1) << GUEST_X86_LZCNT % 64);
     old.words[GUEST_X86_POPCNT / 64] &= ~(UINT64_C(1) << GUEST_X86_POPCNT % 64);
-    X86IsaPolicy policy;
-    x86_isa_policy_init(&policy, &v3, &old);
+    GuestIsaPolicy policy;
+    guest_isa_policy_init(&policy, &v3, &old, &x86_isa_translator);
     static const uint64_t values[] = {0, 1, 0x80, 0xffff, 0x8000, 0x12345678, 0x80000000u, 0xffffffffu,
                                       0x100000000ull, 0x8000000000000000ull, ~0ull, 0x00ff00ff00ff00ffull};
     for (size_t i = 0; i < sizeof(values) / sizeof(values[0]); ++i) {

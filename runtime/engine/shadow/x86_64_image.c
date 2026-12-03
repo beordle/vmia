@@ -93,12 +93,7 @@ static void image_key(const GuestCodeImage *image, unsigned char key[SHA256_DIGE
         hash_u64(&hash, o->clear);
         hash_u64(&hash, o->set);
     }
-    const X86IsaPolicy *isa = &host->policy.isa;
-    hash_u64(&hash, isa->enforced);
-    for (size_t i = 0; i < GUEST_CPU_WORDS; ++i) {
-        hash_u64(&hash, isa->native[i]);
-        hash_u64(&hash, isa->emulated[i]);
-    }
+    guest_isa_policy_hash(&host->policy.isa, &hash);
     hash_u64(&hash, image->start);
     hash_u64(&hash, image->end);
     hash_u64(&hash, image->entry_count);

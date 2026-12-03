@@ -372,7 +372,7 @@ static void put_header(KernelSnapshotSave *save, SnapshotWriter *out) {
     snapshot_put_u16(out, (uint16_t)save->process->machine);
     snapshot_put_u32(out, (uint32_t)save->memory->memory->page_size);
     put_cpu(out, save->cpu);
-    snapshot_put_u8(out, (uint8_t)(save->isa_enforced != 0));
+    snapshot_put_u8(out, (uint8_t)(save->isa && save->isa->enforced));
     snapshot_end(out);
 
     snapshot_begin(out, SNAPSHOT_CLOCK, SNAPSHOT_REQUIRED);
@@ -746,20 +746,19 @@ static int restore_header(KernelSnapshotRestore *restore, SnapshotReader *in) {
     uint16_t machine = snapshot_get_u16(in);
     uint32_t page_size = snapshot_get_u32(in);
     get_cpu(in, &restore->cpu);
-    restore->isa_enforced = snapshot_get_u8(in) != 0;
+    int enforced = snapshot_get_u8(in) != 0;
     if (in->error) return FAIL(restore, in->error, "the snapshot's header is damaged");
     if (machine != (uint16_t)restore->process->machine)
         return FAIL(restore, -LINUX_ENOEXEC, "the snapshot is of another guest architecture");
     if (page_size != restore->memory->memory->page_size)
         return FAIL(restore, -LINUX_EINVAL, "the snapshot's guest page size is %u bytes, this worker's %zu", page_size,
                     restore->memory->memory->page_size);
-    if (restore->host_cpu) {
-        GuestCpuShortfall shortfall = {0};
-        const char *message = guest_cpu_model_check(&restore->cpu, restore->host_cpu, restore->host_emulated, &shortfall);
-        if (message)
-            return FAIL(restore, -LINUX_ENOTSUP, "the guest cannot run on this CPU: %s%s%s", message,
-                        shortfall.fatal ? ": " : "", shortfall.fatal ? shortfall.fatal : "");
-    }
+    GuestCpuShortfall shortfall = {0};
+    const char *message =
+        guest_isa_restore(&restore->cpu, enforced, restore->host_cpu, restore->translator, &restore->isa, &shortfall);
+    if (message)
+        return FAIL(restore, -LINUX_ENOTSUP, "the guest cannot run on this CPU: %s%s%s", message,
+                    shortfall.fatal ? ": " : "", shortfall.fatal ? shortfall.fatal : "");
     return 0;
 }
 

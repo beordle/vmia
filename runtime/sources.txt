@@ -13,6 +13,7 @@ core/linux.c
 core/clock.c
 core/snapshot.c
 abi/cpu_model.c
+abi/isa_policy.c
 core/kernel_lock.c
 core/syscall_table.c
 core/vdso.c
@@ -86,6 +87,7 @@ host/win32/host_sync.c
 
 [arch-aarch64]
 arch/aarch64/shadow_emit.c
+arch/aarch64/insn_isa.c
 arch/aarch64/shadow_entry.S
 
 # A guest architecture's Linux ABI for core/ (abi/guest_abi.h), in the workers whose process

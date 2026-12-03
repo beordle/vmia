@@ -534,9 +534,9 @@ static void emit_plain(X86Emit *e, const unsigned char *raw, const X86Decoded *d
     ebytes(e, raw, d->len);
 }
 
-// Emits the instruction without its F3 prefix (X86_ISA_LEGACY: LZCNT as BSR, TZCNT as BSF), or,
+// Emits the instruction without its F3 prefix (GUEST_ISA_LEGACY: LZCNT as BSR, TZCNT as BSF), or,
 // with `as_mov`, as a MOV that loads its source operand into its destination register
-// (X86_ISA_EMULATE: the engine then computes the result from that register). Its other prefixes,
+// (GUEST_ISA_EMULATE: the engine then computes the result from that register). Its other prefixes,
 // REX and operands stay, so its memory operand is addressed (and faults) as the guest's would be.
 // Returns 0 when the result is not an instruction the translator knows (it always is).
 static int emit_rewritten(X86Emit *e, const unsigned char *raw, const X86Decoded *d, uint64_t guest_next_rip,
@@ -637,15 +637,15 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
         //     only the host lacks goes to the engine's emulation, and LZCNT or TZCNT on a CPU
         //     without them is the older instruction their encoding is.
         if (req->isa && req->isa->enforced) {
-            X86IsaRequirement need = x86_isa_requirement(&d);
-            X86IsaAction action = x86_isa_action(req->isa, &need);
-            if (action == X86_ISA_FORBID) {
+            GuestIsaRequirement need = x86_isa_requirement(&d);
+            GuestIsaAction action = guest_isa_action(req->isa, &need);
+            if (action == GUEST_ISA_FORBID) {
                 emit_trap_exit(&e, g_rip, x86_trap_info(X86_TRAP_ISA_MISSING, (unsigned)d.len, 0, 0));
                 terminated = 1;
                 break;
             }
-            if (action != X86_ISA_RUN) {
-                int emulate = action == X86_ISA_EMULATE;
+            if (action != GUEST_ISA_RUN) {
+                int emulate = action == GUEST_ISA_EMULATE;
                 if (!emit_rewritten(&e, raw, &d, g_next, emulate)) break;
                 if (emulate) {
                     unsigned width = d.ext & 8u ? X86_TRAP_WIDTH_64 : d.has_66 ? X86_TRAP_WIDTH_16 : X86_TRAP_WIDTH_32;
