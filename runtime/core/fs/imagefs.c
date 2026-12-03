@@ -17,7 +17,6 @@
 
 enum {
     HEADER_SIZE = 24,
-    MAX_LINKS = 40, // Linux's MAXSYMLINKS
     MODE_TYPE = 0170000,
     MODE_LINK = 0120000,
     MODE_REGULAR = 0100000,
@@ -138,53 +137,43 @@ static uint64_t inode(const KernelImageFs *fs, Entry entry) {
 static int walk(const KernelImageFs *fs, Entry start, const char *path, int nofollow, Entry *out,
                 int *last_missing) {
     char current[KERNEL_PATH_MAX]; // the image path walked to, without its NUL
-    char pending[KERNEL_PATH_MAX]; // what is left to walk
     size_t length = start.length;
-    if (strlen(path) >= sizeof(pending)) return -LINUX_ENAMETOOLONG;
     memcpy(current, entry_path(fs, start), length);
-    strcpy(pending, path);
-    const char *rest = pending;
+    KernelWalk steps;
+    int error = kernel_walk_init(&steps, path);
+    if (error) return error;
     Entry entry = start;
-    int links = 0;
     for (;;) {
-        const char *slashes = rest;
-        while (*rest == '/') ++rest;
-        if (!*rest) {
+        int step = kernel_walk_next(&steps);
+        if (step < 0) return step;
+        if (step == KERNEL_WALK_END) {
             // A link's target that ends in "/" must name a directory.
-            if (rest != slashes && !is_type(entry.mode, MODE_DIRECTORY)) return -LINUX_ENOTDIR;
+            if (steps.trailing_slash && !is_type(entry.mode, MODE_DIRECTORY)) return -LINUX_ENOTDIR;
             break;
         }
-        const char *name = rest;
-        size_t name_length = strcspn(name, "/");
-        rest += name_length;
         if (!is_type(entry.mode, MODE_DIRECTORY)) return -LINUX_ENOTDIR;
-        if (name_length == 1 && name[0] == '.') continue;
-        if (name_length == 2 && name[0] == '.' && name[1] == '.') {
+        if (step == KERNEL_WALK_DOT) continue;
+        if (step == KERNEL_WALK_DOTDOT) {
             while (length && current[--length] != '/') {}
             find(fs, current, length, &entry); // a directory the walk went through
             continue;
         }
         size_t parent = length;
-        if (length + 1 + name_length >= sizeof(current)) return -LINUX_ENAMETOOLONG;
+        if (length + 1 + steps.length >= sizeof(current)) return -LINUX_ENAMETOOLONG;
         current[length++] = '/';
-        memcpy(current + length, name, name_length);
-        length += name_length;
-        int error = find(fs, current, length, &entry);
+        memcpy(current + length, steps.name, steps.length);
+        length += steps.length;
+        error = find(fs, current, length, &entry);
         if (error) {
-            if (last_missing) *last_missing = !*rest;
+            if (last_missing) *last_missing = steps.last;
             return error;
         }
-        if (!is_type(entry.mode, MODE_LINK) || (!*rest && nofollow)) continue;
-        if (++links > MAX_LINKS) return -LINUX_ELOOP;
+        if (!is_type(entry.mode, MODE_LINK) || (steps.last && nofollow)) continue;
         // Walk the target, then what followed the link.
         Record link = record_at(fs, entry.index);
-        const char *target = (const char *)fs->bytes + link.offset;
-        size_t remaining = strlen(rest);
-        if (link.length + remaining >= sizeof(pending)) return -LINUX_ENAMETOOLONG;
-        memmove(pending + link.length, rest, remaining + 1);
-        memcpy(pending, target, link.length);
-        rest = pending;
-        length = target[0] == '/' ? 0 : parent;
+        int absolute = kernel_walk_follow(&steps, (const char *)fs->bytes + link.offset, (size_t)link.length);
+        if (absolute < 0) return absolute;
+        length = absolute ? 0 : parent;
         find(fs, current, length, &entry);
     }
     *out = entry;
@@ -293,10 +282,6 @@ static int64_t file_lseek(void *object, int64_t offset, int whence) {
     return valid ? next : -LINUX_EINVAL;
 }
 
-static uint8_t dirent_type(uint32_t mode) {
-    return is_type(mode, MODE_DIRECTORY) ? KERNEL_DT_DIR : is_type(mode, MODE_LINK) ? KERNEL_DT_LNK : KERNEL_DT_REG;
-}
-
 // Positions: 0 is ".", 1 is "..", and 2 + i lists the directory from record i on.
 static int64_t file_getdents(void *object, void *buffer, size_t capacity) {
     ImageFile *file = object;
@@ -328,7 +313,7 @@ static int64_t file_getdents(void *object, void *buffer, size_t capacity) {
             name[child.name_length] = 0;
         }
         record = kernel_dirent64((uint8_t *)buffer + written, capacity - written, inode(fs, child.entry), next,
-                                 dirent_type(child.entry.mode), name);
+                                 kernel_dirent_type(child.entry.mode), name);
         if (record) file->position = next;
         written += record;
     }
@@ -453,6 +438,14 @@ static int imagefs_describe(void *instance, KernelFsNode node, char *out, size_t
     return 0;
 }
 
+static int imagefs_describe_file(void *instance, const GuestFdResource *resource, char *out, size_t cap) {
+    if (resource->ops != &file_ops) return -LINUX_ENOENT;
+    const ImageFile *file = resource->metadata;
+    if (file->fs != instance) return -LINUX_ENOENT;
+    return imagefs_describe(instance, (KernelFsNode){.handle = file->entry.index, .aux = (uint32_t)file->entry.length},
+                            out, cap);
+}
+
 static int imagefs_node_of(void *instance, const GuestFdResource *resource, KernelFsNode *out) {
     if (resource->ops != &file_ops) return -LINUX_ENOTDIR;
     const ImageFile *file = resource->metadata;
@@ -474,6 +467,7 @@ const KernelFsOps kernel_imagefs_ops = {
     .describe = imagefs_describe,
     .node_of = imagefs_node_of,
     .node_release = imagefs_node_release,
+    .describe_file = imagefs_describe_file,
 };
 
 KernelFsNode kernel_imagefs_root(const KernelImageFs *fs) {

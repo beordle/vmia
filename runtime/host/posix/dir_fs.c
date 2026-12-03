@@ -25,8 +25,6 @@
 #define DIRECTORY_FLAGS (O_RDONLY | O_DIRECTORY | O_CLOEXEC)
 #endif
 
-enum { MAX_LINKS = 40 }; // Linux's MAXSYMLINKS
-
 static int failure(void) { return -linux_errno_from_posix(errno); }
 
 static void block_begin(const DirFs *fs) {
@@ -52,7 +50,7 @@ typedef struct {
     // host call must not follow `name` when `nofollow` is set.
     const char *name;
     int nofollow;
-    char component[NAME_MAX + 1];
+    KernelWalk steps; // the components and the links followed (core/fs.h)
 } Walk;
 
 static int walk_top(const Walk *walk) { return walk->fds[walk->depth]; }
@@ -145,20 +143,6 @@ static int walk_up(const DirFs *fs, Walk *walk) {
     return 0;
 }
 
-// Replaces what is left of the path, `rest`, by `target` followed by `rest`.
-static int walk_expand(const DirFs *fs, Walk *walk, const char *target, size_t size, char *pending,
-                       const char **cursor) {
-    char joined[KERNEL_PATH_MAX];
-    size_t rest = strlen(*cursor);
-    if (size + rest + 1 > sizeof(joined)) return -LINUX_ENAMETOOLONG;
-    memcpy(joined, target, size);
-    memcpy(joined + size, *cursor, rest + 1);
-    memcpy(pending, joined, size + rest + 1);
-    *cursor = pending;
-    if (target[0] == '/') walk_reset(fs, walk);
-    return 0;
-}
-
 // Walks `path` from `dir`. With `follow`, a symbolic link in the last component is followed too.
 // Release the walk with walk_close whatever this returns.
 static int walk_path(const DirFs *fs, KernelFsNode dir, const char *path, int follow, Walk *walk) {
@@ -174,37 +158,30 @@ static int walk_path(const DirFs *fs, KernelFsNode dir, const char *path, int fo
         return 0;
     }
 
-    char pending[KERNEL_PATH_MAX];
-    if (strlen(path) >= sizeof(pending)) return -LINUX_ENAMETOOLONG;
-    strcpy(pending, path);
-    const char *cursor = pending;
-    unsigned links = 0;
+    KernelWalk *steps = &walk->steps;
+    int error = kernel_walk_init(steps, path);
+    if (error) return error;
     for (;;) {
-        while (*cursor == '/') ++cursor;
-        if (!*cursor) {
+        int step = kernel_walk_next(steps);
+        if (step < 0) return step;
+        if (step == KERNEL_WALK_END) {
             walk->name = ".";
             return 0;
         }
-        size_t count = strcspn(cursor, "/");
-        if (count >= sizeof(walk->component)) return -LINUX_ENAMETOOLONG;
-        memcpy(walk->component, cursor, count);
-        walk->component[count] = 0;
-        cursor += count;
-        int final = !cursor[strspn(cursor, "/")];
-        if (!strcmp(walk->component, ".")) continue;
-        if (!strcmp(walk->component, "..")) {
-            int error = walk_up(fs, walk);
-            if (error) return error;
+        if (step == KERNEL_WALK_DOT) continue;
+        if (step == KERNEL_WALK_DOTDOT) {
+            if ((error = walk_up(fs, walk))) return error;
             continue;
         }
-        walk->name = walk->component;
+        walk->name = steps->name;
         walk->nofollow = 1;
+        int final = steps->last;
         if (final && !follow) return 0;
 
         int parent = walk_top(walk);
-        int error = 0;
+        error = 0;
         if (!final) {
-            int fd = openat(parent, walk->component, DIRECTORY_FLAGS | O_NOFOLLOW);
+            int fd = openat(parent, steps->name, DIRECTORY_FLAGS | O_NOFOLLOW);
             if (fd >= 0) {
                 if (walk->depth + 1 == sizeof(walk->fds) / sizeof(walk->fds[0])) {
                     close(fd);
@@ -218,16 +195,16 @@ static int walk_path(const DirFs *fs, KernelFsNode dir, const char *path, int fo
             error = failure();
         }
         char target[KERNEL_PATH_MAX];
-        ssize_t size = readlinkat(parent, walk->component, target, sizeof(target));
+        ssize_t size = readlinkat(parent, steps->name, target, sizeof(target));
         if (size < 0) {
             // Not a link: the last component is what the walk ends at, missing or not.
             if (final && (errno == EINVAL || errno == ENOENT)) return 0;
             return error ? error : failure();
         }
         if ((size_t)size == sizeof(target)) return -LINUX_ENAMETOOLONG;
-        if (!size) return -LINUX_ENOENT;
-        if (++links > MAX_LINKS) return -LINUX_ELOOP;
-        if ((error = walk_expand(fs, walk, target, (size_t)size, pending, &cursor))) return error;
+        int absolute = kernel_walk_follow(steps, target, (size_t)size);
+        if (absolute < 0) return absolute;
+        if (absolute) walk_reset(fs, walk);
     }
 }
 
