@@ -1,0 +1,118 @@
+# 盘点时发现的缺陷
+
+这些问题是为写重构计划而读代码时发现的。除"已用构建验证"一节外，**都没有运行验证**，修复前先写出能复现的用例。
+
+"处理"一列说明它与重构计划的关系：
+
+- **阶段 N 消除**：按计划改完后这个问题自然不存在，不需要单独修。
+- **单独修**：与重构无关，可以随时修。
+- **单独立项**：是功能缺失，超出本计划范围。
+
+行号对应提交 `2a9b31f`。
+
+## 已用构建验证
+
+| 问题 | 位置 | 处理 |
+| --- | --- | --- |
+| Windows ARM64 worker 链接失败，缺符号 `aarch64_shadow_handle_async_signal` | `arch/aarch64/shadow_entry.S:215` 调用，只在 `macos/fixed_native.c:1028` 定义 | 阶段 0.3 |
+| `windows/build.py` 的源文件清单过时，缺 40 多个符号 | `windows/build.py:263-271` | 阶段 0.4 补全，阶段 1.4 归档 |
+| `core/` 的非 Windows 分支用了 macOS 专有接口，在 Linux 上有 5 处编译错误 | `futex.c:167`、`245`；`waiter.c:22`、`133`；`socket.c:704` | 阶段 5 |
+
+## 信号
+
+| 问题 | 位置 | 处理 |
+| --- | --- | --- |
+| Windows 两个 worker 都不向 guest 的信号处理函数投递信号。x64 只保存处置表和掩码，ARM64 连处置表都没有。排队的信号只能通过 signalfd 看到 | `windows/worker.c:984-1000`、`593-610`；`aarch64_worker.c` | 单独立项。阶段 3b 完成后状态管理已经在 `core/`，剩下的工作是在 Windows 的执行后端里加安全点和信号帧构造 |
+| Windows x64 上带信号掩码的 `ppoll`、`epoll_pwait` 返回 `ENOSYS`，`pselect` 静默忽略掩码 | `GuestHost.exchange_signal_mask` 未设置；`linux.c:770`、`817` | 阶段 3b 消除 |
+| macOS 上信号掩码存了两份，`exchange_signal_mask` 只更新其中一份 | `darwin_guest.c:80` 和 `fixed_native.c:55`；`darwin_guest.c:2763` | 阶段 2.3 消除 |
+| 进程级待决信号每个信号只有一个槽位，实时信号不排队（影子引擎的线程级队列除外） | `core/signal.h` 的 `KernelSignalState` | 阶段 3b 把队列统一到 `core/` 时一并处理 |
+| 发给其他进程的实时信号被静默丢弃 | `darwin_guest.c:2745`、`fixed_native.c:1118` | 单独修 |
+| macOS 的 `GUEST_KILL` 忽略 tid 参数 | `darwin_guest.c:2735-2738` | 阶段 3b 消除 |
+| x86-64 没有 `rt_sigreturn`，也没有路由 `sigaltstack`、`rt_sigpending`、`rt_sigsuspend`、`rt_sigtimedwait`、`rt_sigqueueinfo` | `core/linux.c` 的 x86-64 分发表 | 阶段 3b 把两个架构的分发表对齐；`rt_sigreturn` 属于 Windows 信号投递，单独立项 |
+| 影子引擎的 `sigsuspend` 和 `sigtimedwait` 每 5 毫秒轮询一次 | `fixed_native.c:1247`、`1174` | 阶段 3b 消除 |
+
+## 内存
+
+| 问题 | 位置 | 处理 |
+| --- | --- | --- |
+| `brk` 在所有平台上都不增长，只返回保存的值 | `darwin_guest.c:2660`、`windows/worker.c:1375`、`aarch64_worker.c:380` | 阶段 3e 消除 |
+| Windows x64 上有 futex 等待者时 `munmap`、`mremap` 返回 `EBUSY`，Linux 不会 | `windows/worker.c:638`、`1368` | 阶段 3e 消除 |
+| Windows 上 `MAP_FIXED_NOREPLACE` 和 `mincore` 返回 `ENOSYS`；文件映射只支持私有的拷贝方式 | `windows/memory.c:79`、`83-92` | 阶段 3e 消除前两项；共享文件映射单独立项 |
+| 影子引擎模式下，Windows 仍把匿名的可执行映射在宿主上映射为可执行，虽然 guest 代码从不在那里直接运行 | `windows/memory.c:21-28` | 单独修 |
+| 区域表不合并相邻区域 | 各平台 | 阶段 3e 消除 |
+
+## 线程和进程
+
+| 问题 | 位置 | 处理 |
+| --- | --- | --- |
+| aarch64 上 `clone` 一律转成 `GUEST_FORK`，后端必须自己拦截线程创建；`exit` 和 `exit_group` 不区分 | `linux.c:1223`、`1118` | 阶段 3d 消除 |
+| x86-64 上 `fork`、`vfork`（57、58）没有路由 | `core/linux.c` | 阶段 3f 消除路由；Windows 的 `fork` 本身单独立项 |
+| Windows ARM64 创建线程时不保存 `CLONE_CHILD_CLEARTID`，忽略 `PARENT_SETTID` 和 `CHILD_SETTID`，`pthread_join` 可能挂起（待确认） | `aarch64_worker.c:521-540` | 阶段 3d 消除 |
+| Windows ARM64 在一把全局锁下执行阻塞的标准输入读取，会卡住所有线程 | `aarch64_worker.c:322-334`、`516-560` | 阶段 4b 走 `KernelBlockHooks` 后消除 |
+| Windows x64 的线程退出不处理 robust list | `windows/worker.c:1433` | 阶段 3d 消除 |
+| 影子引擎在 `execve` 和 `fork` 前不检查线程数（待确认是否有别处保证） | `fixed_native.c:1428-1461`、`1480-1501` | 阶段 3f 在 `core/` 统一检查 |
+| 路径 1/3/4 的 `execve` 进入影子引擎时仍持有进程锁，且运行在 64 KiB 的调度栈上，可能死锁（待确认） | `worker.c:1448`、`fixed_native.c:1705` | 阶段 1.3 消除 |
+| Windows 的 `getppid` 固定返回 1；线程号从 Windows 进程号开始递增 | `windows/worker.c:1351`、`1723`；`aarch64_worker.c:379`、`727` | 单独修 |
+| `run --instance` 加 `ELFRUN_FIXED_NATIVE=1` 返回 `EINVAL` | `macos/instance.c:198-200` | 阶段 1.3 消除（该选项删除） |
+
+## 文件
+
+| 问题 | 位置 | 处理 |
+| --- | --- | --- |
+| macOS 上对内核对象的 fd 执行 `ftruncate`、`fallocate`、`flock`、`FIONREAD`、`FIONBIO`，实际操作的是宿主的 0 号 fd | `darwin_guest.c:1690-1705`、`1817`、`2599-2644` | 阶段 4b 消除 |
+| macOS 的 `statfs(path)` 返回的是当前目录所在文件系统的信息 | `darwin_guest.c:891` | 阶段 4c 消除 |
+| macOS 的 `readv`、`writev` 和 `flock` 阻塞时一直持有进程锁 | `darwin_guest.c:350`、`2643-2649` | 阶段 4b 消除 |
+| macOS 的 `mkdir`、`unlink`、`rename`、`symlink` 等不查虚拟挂载 | `mutate_guest`，`darwin_guest.c:448-462` | 阶段 4c 消除 |
+| macOS 的 `/proc/self/cmdline` 为空，因为设置进程信息时 `argc` 传的是 0（待确认） | `darwin_guest.c:246` | 阶段 3f 的 `sys_execve` 里统一设置 |
+| macOS 上 `mkfifo` 可能被应用两次 umask（待确认） | `darwin_guest.c:2514-2519`、`rootfs_ipc.c:176` | 阶段 4c 消除 |
+| macOS 的 `mknod` 对普通文件模式返回 `EPERM` | `darwin_guest.c:2514-2519` | 阶段 4c 消除 |
+| Windows 上相对于真实目录 fd 的路径一律返回 `EBADF` | `windows/worker.c:856`、`904` | 阶段 4c 消除 |
+| Windows 上 `access(X_OK)` 对 rootfs 镜像里的文件返回 `EACCES` | `windows/worker.c:1150` | 阶段 4c 消除 |
+| Windows 上 `AT_EMPTY_PATH` 加 `AT_FDCWD` 的 `stat` 得到的是根目录 | `windows/worker.c` 的 `file_status` | 阶段 4c 消除 |
+| Windows 的宿主挂载被多个操作忽略：`rename`、`symlink` 返回 `EROFS`，`getdents` 返回 `ENOTDIR`，`chdir` 不查它 | `windows/worker.c:1170-1185`、`1292`、`1207-1224` | 阶段 4a 补 `getdents`，阶段 4c 消除 `chdir`；`rename` 等单独立项 |
+| Windows 宿主挂载的 `stat` 用默认 uid 而不是有效 uid | `windows/host_dir.c` | 单独修 |
+| Windows 的 `FIONBIO` 会清掉 `O_APPEND` | `windows/win_hal.c:153` | 阶段 4b 消除 |
+| Windows 上 rootfs 镜像里已存在的文件用 `O_CREAT` 打开返回 `EROFS` | `windows/worker.c:1121-1137` | 阶段 4c 消除 |
+| Windows 的 `fcntl` 可能解引用空指针（待确认 `core/` 是否对所有命令预先检查了 `EBADF`） | `windows/worker.c:1318-1323` | 阶段 4b 消除 |
+| Windows 把 rootfs 镜像文件和宿主挂载文件报告为永远可读可写；只有 socket 和管道能加入 epoll | `windows/fd_events.c:38-65` | 单独修 |
+| `stat` 结构体的布局取决于平台而不是 guest 架构 | `darwin_guest.c` 的 `emit_stat`、`windows/worker.c` 的 `fill_kernel_stat_*` | 阶段 4b 消除 |
+| `pread`、`pwrite` 只传 fd 号，没有取文件引用，阻塞期间 fd 被关闭并复用时会操作到错误的文件 | `linux.c:517-530` | 阶段 4b 消除 |
+| 虚拟文件系统：`/dev` 下所有节点的 inode 都是 100；`access` 忽略模式；创建文件不应用 umask；`O_PATH` 不生效 | `core/vfs.c` | 单独修 |
+| `SEEK_DATA`、`SEEK_HOLE` 在所有平台被拒绝 | 各平台的 `lseek` | 单独立项 |
+
+## syscall 表的缺口
+
+`core/linux.c` 里没有路由的调用：
+
+| 架构 | 缺失 |
+| --- | --- |
+| x86-64 | `chmod`（90）、`creat`、`truncate`、`utime`、`utimes`、`getdents`（旧版）、`setrlimit`、`getrusage`、`capget`、`capset`、`setitimer`、`getitimer`、`prctl`、`sysinfo`、`sched_*`、robust list、SysV IPC |
+| aarch64 | `truncate` |
+| 两者 | `preadv`、`pwritev`、`fchmodat2` |
+
+处理：阶段 3 和 4 把语义收回 `core/` 后，两个架构的分发表各自只是"号码到 `sys_*` 函数"的映射，补齐这些只需要加表项。建议在阶段 4 结束时把两张表改成数据驱动的数组，并用一个脚本对照 Linux 的 syscall 号表检查缺口。
+
+其他不一致：
+
+- `sched_getaffinity` 和 `sysinfo` 有三套不同的假数据。
+- `prlimit_guest` 调用 `GUEST_GETPID`（`linux.c:651`），是对宿主的隐含依赖。阶段 3a 消除。
+
+## 无用代码
+
+| 内容 | 位置 | 处理 |
+| --- | --- | --- |
+| `GUEST_POLL_NOW` 和 Windows 的 `poll_now`：每个平台都设置了 `events->poll`，这条路径不会执行 | `linux.c:835-836`、`windows/worker.c:1051-1092` | 阶段 3a |
+| `run_guest` 里 `outcome == 2` 时调用 `fixed_native_run` 的分支 | `macos/worker.c:1054-1057` | 阶段 1.3 |
+| `windows_events_notify` 是空函数，仍被调用 | `windows/fd_events.c:96-98`；`windows/worker.c:425`、`451` | 单独修 |
+| Windows ARM64 的 `fd_lock` 创建后从未使用；`win_engine.trace` 从未设置 | `aarch64_worker.c:625` | 单独修 |
+| Windows ARM64 编译了 `host_dir.c` 和 `vfs.c` 但没有使用 | `windows/build_aarch64.sh` | 阶段 4c 之后它们会被用上 |
+| macOS 代理的 `DEV_NULL`、`DEV_URANDOM` 请求可能已无调用方（待确认） | `macos/rootfs.h:8-13` | 单独修 |
+| `HostHal` 五个函数里只有 `host_pid` 有调用方 | `windows/win_hal.c:74-80` | 阶段 3a |
+
+## 其他
+
+- `windows_events_is_virtual` 名不副实：它对所有内核对象都返回真，包括宿主挂载的文件和管道（`windows/fd_events.c:92-94`）。阶段 4b 之后这个函数不再需要。
+- Windows 沙箱模式下启动器用空环境启动 worker（`windows/launcher.c:202-205`），所以 `ELFRUN_MOUNT`、`ELFRUN_TRACE`、`ELFRUN_STATS` 在沙箱里永远不生效（待确认是否有意为之）。
+- `arch/x86_64/shadow_entry.S:92-94` 有一段像草稿的注释（"Wait: … No, gs:[0x28] is state!"），整理成对最终结论的说明。
+- `PERFORMANCE_HANDOFF.md:60` 把 `build_aarch64.sh` 写成了 `build_aarch64.py`。阶段 0.6。
+- native rebase 在代码里不依赖 Unicorn（`worker.c:1196`），但 `README.md:85` 和 `suite.py:1969-1971` 说它依赖。阶段 1 归档后无关。
