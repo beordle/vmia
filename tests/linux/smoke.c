@@ -2357,9 +2357,11 @@ static void check_broker(void) {
     // where the sibling's offset is: the same open file.
     const char *hooks = getenv("ELFRUN_TEST_HOOKS"), *shared = getenv("SMOKE_SHARED_DIR");
     int required = hooks && !strcmp(hooks, "1");
+    // A name of its own, as for the other files: the pid is the instance's, 1 in every instance,
+    // and the directory is the host's, which every test running at the same time shares.
     char path[PATH_MAX];
-    snprintf(path, sizeof(path), "%s/smoke-broker.%d", shared && *shared ? shared : "/tmp", (int)getpid());
-    int file = open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    snprintf(path, sizeof(path), "%s/smoke-broker.XXXXXX", shared && *shared ? shared : "/tmp");
+    int file = mkstemp(path);
     int written = file >= 0 && write(file, "sibling's file", 14) == 14;
     if (file >= 0) close(file);
     int told[2], finish[2];
