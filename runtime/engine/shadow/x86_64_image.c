@@ -569,8 +569,12 @@ static int relocate(unsigned char *bank, const ImageHeader *header, const X86Ima
 static unsigned char *place_entry(const GuestCodeImage *image, const ImageHeader *header, const unsigned char *data,
                                   void *handle) {
     const X86ShadowHost *host = x86_shadow_host();
-    unsigned char *bank = host->allocate_code((uintptr_t)(header->bank_address + (image->start - header->guest_start)),
-                                              X86_BANK_BYTES);
+    // The same bound as x86_shadow_allocate_bank's: a host can place a bank above the user address
+    // space when asked to (wine maps a section view there on a host with 5-level paging), where it
+    // cannot be committed.
+    uint64_t hint = header->bank_address + (image->start - header->guest_start);
+    unsigned char *bank = hint < UINT64_C(0x00007fff00000000) ? host->allocate_code((uintptr_t)hint, X86_BANK_BYTES)
+                                                               : NULL;
     if (!bank) bank = x86_shadow_allocate_bank((uintptr_t)image->start);
     if (!bank) return NULL;
     int placed;
