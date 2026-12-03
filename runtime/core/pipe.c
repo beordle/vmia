@@ -283,6 +283,7 @@ static int pipe_describe(void *obj, char *out, size_t cap) {
 }
 
 static const KernelFileOps pipe_ops = {
+    .scope = KSCOPE_PROCESS,
     .read = pipe_read,
     .write = pipe_write,
     .ioctl = pipe_ioctl,
@@ -527,6 +528,7 @@ static int pair_describe(void *obj, char *out, size_t cap) {
 }
 
 static const KernelFileOps pair_ops = {
+    .scope = KSCOPE_PROCESS,
     .read = pair_read,
     .write = pair_write,
     .ioctl = pair_ioctl,

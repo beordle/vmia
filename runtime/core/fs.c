@@ -4,6 +4,7 @@
 #include "errno_map.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 void kernel_files_init(KernelFiles *files, GuestFdTable *table, GuestMachine machine,
@@ -233,6 +234,38 @@ int kernel_files_install(GuestFdTable *table, KernelOpened *opened, uint64_t kfl
     unsigned flags = (kflags & KOPEN_CLOEXEC) ? GUEST_FD_CLOEXEC : 0;
     return opened->existing ? guest_fd_add_file(table, opened->existing, flags)
                             : guest_fd_add(table, opened->resource, flags);
+}
+
+static int by_address(const void *left, const void *right) {
+    uintptr_t a = (uintptr_t)*(GuestFileDescription *const *)left, b = (uintptr_t)*(GuestFileDescription *const *)right;
+    return (a > b) - (a < b);
+}
+
+// Closes every descriptor of `table` that refers to `file`.
+static void close_file(GuestFdTable *table, const GuestFileDescription *file) {
+    for (int fd = 0; fd < GUEST_FD_LIMIT; ++fd)
+        if (guest_fd_file(table, fd) == file) guest_fd_close(table, fd);
+}
+
+void kernel_files_after_fork(KernelFiles *files, int in_child) {
+    GuestFdTable *table = files->table;
+    // The descriptions that ask, each once: sorted by address, a repeat is next to its first.
+    GuestFileDescription **found = malloc(GUEST_FD_LIMIT * sizeof(*found));
+    if (!found) return;
+    size_t count = 0;
+    for (int fd = 0; fd < GUEST_FD_LIMIT; ++fd) {
+        GuestFileDescription *file = guest_fd_file(table, fd);
+        const GuestFdResource *resource = guest_file_resource(file);
+        if (resource && resource->ops && resource->ops->after_fork) found[count++] = file;
+    }
+    qsort(found, count, sizeof(*found), by_address);
+    for (size_t index = 0; index < count; ++index) {
+        GuestFileDescription *file = found[index];
+        if (index && found[index - 1] == file) continue;
+        const GuestFdResource *resource = guest_file_resource(file);
+        if (resource->ops->after_fork(resource->metadata, in_child) < 0 && in_child) close_file(table, file);
+    }
+    free(found);
 }
 
 const GuestFdResource *kernel_opened_resource(const KernelOpened *opened) {

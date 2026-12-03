@@ -948,6 +948,7 @@ static int64_t spawn_child(KernelTask *task, const GuestContext *regs, uint64_t 
     int32_t pid = 0;
     if (!error) error = windows_snapshot_spawn(snapshot, &child, &pid);
     if (!error) error = windows_child_add(child, pid);
+    if (!error) kernel_files_after_fork(&worker.kernel_files, 0);
     if (files) close_file_copies(files, file_count);
     if (process.executable_inherited) CloseHandle((HANDLE)(uintptr_t)process.executable.handle);
     windows_snapshot_free(snapshot);
@@ -1050,6 +1051,7 @@ static const char *restore_fork(const WindowsSnapshotView *view, const ForkThrea
     windows_mounts_adopt(&worker.mounts, &process->mounts);
     const char *failure = mount_file_systems();
     if (failure) return failure;
+    kernel_files_after_fork(&worker.kernel_files, 1);
     kernel_files_chdir(&worker.kernel_files, process->cwd);
     worker.kernel_files.umask = process->umask;
 

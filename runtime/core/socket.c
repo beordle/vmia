@@ -673,6 +673,7 @@ static int socket_describe(void *obj, char *out, size_t cap) {
 }
 
 static const KernelFileOps socket_file_ops = {
+    .scope = KSCOPE_DESCRIPTION,
     .read = socket_read,
     .write = socket_write,
     .poll_mask = socket_poll_mask,

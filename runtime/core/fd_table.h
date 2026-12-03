@@ -3,6 +3,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include "scope.h"
 #include "types.h"
 
 enum {
@@ -22,6 +23,15 @@ struct KernelWaiterQueue;
 typedef struct GuestFdTable GuestFdTable;
 
 typedef struct KernelFileOps {
+    // Who shares the object (core/scope.h). Every table sets it.
+    KernelScope scope;
+    // Called once for each open file description in a process's table after fork: in the parent
+    // (in_child 0) once the child exists, and in the child (in_child 1) before it runs guest code,
+    // for what fork does not carry by itself, such as a host object that the child must make
+    // again. A child's call that fails (a negative Linux errno) leaves the object unusable there:
+    // core/ closes the child's descriptors of it. Optional; a table of scope KSCOPE_PROCESS
+    // without one is on tests/core/test_scope.c's list of exemptions, with the reason.
+    int (*after_fork)(void *obj, int in_child);
     int64_t (*read)(void *obj, void *buf, size_t len, unsigned open_flags);
     int64_t (*write)(void *obj, const void *buf, size_t len, unsigned open_flags);
     int64_t (*pread)(void *obj, void *buf, size_t len, int64_t offset);

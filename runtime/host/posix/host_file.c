@@ -322,6 +322,7 @@ static int file_describe(void *obj, char *out, size_t cap) {
 }
 
 const KernelFileOps host_file_ops = {
+    .scope = KSCOPE_DESCRIPTION,
     .read = file_read,
     .write = file_write,
     .pread = file_pread,

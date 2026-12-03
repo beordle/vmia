@@ -425,6 +425,7 @@ static int nl_describe(void *obj, char *out, size_t cap) {
 }
 
 static const KernelFileOps netlink_ops = {
+    .scope = KSCOPE_PROCESS,
     .read = nl_read,
     .write = nl_write,
     .poll_mask = nl_poll_mask,

@@ -107,6 +107,7 @@ static int eventfd_describe(void *obj, char *out, size_t cap) {
 }
 
 static const KernelFileOps eventfd_ops = {
+    .scope = KSCOPE_PROCESS,
     .read = eventfd_read,
     .write = eventfd_write,
     .poll_mask = eventfd_poll_mask,
@@ -235,6 +236,7 @@ static int timerfd_describe(void *obj, char *out, size_t cap) {
 }
 
 static const KernelFileOps timerfd_ops = {
+    .scope = KSCOPE_PROCESS,
     .read = timerfd_read,
     .poll_mask = timerfd_poll_mask,
     .wait_queue = timerfd_wait_queue,
@@ -372,6 +374,7 @@ static int epoll_describe(void *obj, char *out, size_t cap) {
 }
 
 static const KernelFileOps epoll_ops = {
+    .scope = KSCOPE_PROCESS,
     .get_flags = epoll_get_flags,
     .stat = eventfd_stat,
     .describe = epoll_describe,

@@ -441,9 +441,12 @@ static _Noreturn void exit_thread(LinuxGuestThread *thread, int status) {
 }
 
 // fork in the host, with the worker's own output flushed first so that it is not written twice.
+// Both sides tell the open files (kernel_files_after_fork).
 static pid_t fork_host(void) {
     fflush(NULL);
-    return fork();
+    pid_t pid = fork();
+    if (pid >= 0) kernel_files_after_fork(&worker.kernel_files, pid == 0);
+    return pid;
 }
 
 // vfork (core/vfork.h): the child runs in this worker until it calls execve or exits; then the

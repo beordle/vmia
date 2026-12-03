@@ -141,6 +141,7 @@ static int signalfd_describe(void *obj, char *out, size_t cap) {
 }
 
 static const KernelFileOps signalfd_ops = {
+    .scope = KSCOPE_PROCESS,
     .read = signalfd_read,
     .write = signalfd_write,
     .poll_mask = signalfd_poll_mask,
