@@ -665,6 +665,10 @@ void kernel_files_file_changed(const KernelStat *status) {
     kernel_dcache_changed_inode(journal_of(), (KernelNodeId){status->dev, status->ino});
 }
 
+void kernel_files_entry_changed(KernelNodeId dir, const char *name) { kernel_dcache_changed(journal_of(), NULL, dir, name); }
+
+void kernel_files_node_changed(KernelNodeId dir) { kernel_dcache_changed_node(journal_of(), dir); }
+
 int kernel_files_directory_path(KernelFiles *files, int fd, char *out, size_t cap) {
     const KernelMount *mount;
     KernelFsNode node;

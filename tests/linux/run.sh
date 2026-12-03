@@ -517,7 +517,8 @@ for engine in shadow aot; do
         "$worker" /bin/smoke overlay
     expect_line "$engine-overlay" stdout PASSED
     expect "$engine-overlay-layers" 0 sh -c 'cd "$1" && test "$(cat lower/etc/issue)" = lower && test -f lower/etc/dir/x &&
-        test "$(cat upper/bin/ls)" = new && test -f upper/etc/dir/.wh..wh..opq && test -f upper/etc/issue && ! test -e upper/usr2' \
+        test "$(cat upper/bin/ls)" = new && test -f upper/etc/dir/.wh..wh..opq && test -f upper/etc/issue && ! test -e upper/usr2 &&
+        test -f lower/opt/deep/f && test -f upper/usr/lib/f && test -f upper/opt/deep/new && test -e upper/opt/.wh.g' \
         sh "$layers"
 done
 

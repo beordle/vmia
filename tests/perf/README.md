@@ -114,6 +114,7 @@ indirect branches, code layout, block linking. Self-timed in the guest.
 | `io.write`, `io.read` | 1 MiB sequential writes, then reads, of a 64 MiB file (MB/s): bulk data through the fd layer |
 | `io.small-files` | create, `stat`, `open`, `close`, `unlink` of 1,000 files (ns per file): path resolution and fd table |
 | `io.walk` | `nftw` over a tree of 2,000 files in 200 directories (ns per entry): `getdents64` and `stat` |
+| `io.walk-overlay` | `io.walk` with the root an overlay: the bench root as its lower layer over an empty upper layer for each run (`ELFRUN_ROOT_UPPER`; native runs it in the bench root, other comparators are n/a): the overlay's lookups and their caching (`runtime/core/fs/overlayfs.h`) |
 
 Under vmia with `ELFRUN_ROOT`, under gVisor (through its gofer) and in Firecracker (a virtio block
 device) the path differs per comparator by design; that difference is what the cases show.

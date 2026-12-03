@@ -1,11 +1,13 @@
 """The comparators of tests/perf/bench.py: each turns "run this guest command in this root" into a
 host command.
 
-A guest command is written with guest paths. There are three roots (workloads.py):
+A guest command is written with guest paths. There are four roots (workloads.py):
 
-  bench   a minimal root of the run's own (OUT/root) holding the static programs, under /bench/run
-  alpine  the benchmark rootfs (rootfs.py), with the same /bench/run copied in
-  host    the host's own file system, for programs linked against the host's C library
+  bench    a minimal root of the run's own (OUT/root) holding the static programs, under /bench/run
+  alpine   the benchmark rootfs (rootfs.py), with the same /bench/run copied in
+  host     the host's own file system, for programs linked against the host's C library
+  overlay  the bench root as the read-only lower layer of an overlay, over an upper layer made
+           empty for each run (vmia's ELFRUN_ROOT_UPPER); native runs it as the bench root
 
 Every runner gets the same small environment (ENVIRONMENT), so that what the host's shell happens
 to export does not reach one comparator and not another.
@@ -16,6 +18,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import tempfile
 import uuid
 
 ENVIRONMENT = {'PATH': '/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin', 'HOME': '/root', 'LANG': 'C', 'TERM': 'dumb'}
@@ -93,6 +96,9 @@ class Native(Runner):
         super().__init__('native', {'comparator': 'native'})
         self.root_dirs = roots
 
+    def roots(self):
+        return ('bench', 'alpine', 'host', 'overlay')
+
     def launch(self, argv, root, cwd, env=None):
         environment = {**ENVIRONMENT, **(env or {})}
         if root == 'host':
@@ -122,6 +128,9 @@ class Vmia(Runner):
         self.cache_root = Path(cache_root)
         self.cache_dir = self.cache_root / ('warm' if cache != 'cold' else 'cold') / cpu
 
+    def roots(self):
+        return ('bench', 'alpine', 'host', 'overlay')
+
     def stats_env(self):
         return {'ELFRUN_SHADOW_STATS': '1'}
 
@@ -132,6 +141,11 @@ class Vmia(Runner):
     def launch(self, argv, root, cwd, env=None):
         environment = {**ENVIRONMENT, **(env or {}), 'ELFRUN_ENGINE': self.config['engine'],
                        'ELFRUN_CPU': self.config['cpu'], 'ELFRUN_CACHE_DIR': str(self.cache_dir)}
+        cleanup = []
+        if root == 'overlay':
+            upper = tempfile.mkdtemp(prefix='vmia-perf-upper-')
+            environment['ELFRUN_ROOT_UPPER'] = upper
+            cleanup.append(lambda: shutil.rmtree(upper, ignore_errors=True))
         if root != 'host':
             environment['ELFRUN_ROOT'] = self.root_dirs[root]
             # The worker opens the program in the root; the guest's cwd is set by the host cwd only
@@ -140,7 +154,7 @@ class Vmia(Runner):
             cwd_host = guest_to_host(cwd, self.root_dirs[root])
         else:
             cwd_host = cwd
-        return Launch([str(self.worker), *argv], environment, cwd_host)
+        return Launch([str(self.worker), *argv], environment, cwd_host, cleanup=cleanup)
 
 
 class VmiaWine(Runner):

@@ -20,6 +20,7 @@
 
 #include "kernfs.h"
 #include "../abi_wire.h"
+#include "../dcache.h"
 #include "../errno_map.h"
 #include "../fd_events.h"
 #include "../host_memory.h"
@@ -1160,8 +1161,7 @@ static int tmpfs_stat(void *instance, KernelFsNode dir, const char *path, int no
 }
 
 // One step of a walk (KernelFsOps.lookup): the entry `name` of directory `dir`, and its handle when
-// it is a directory, as node_of gives one (a handle holds nothing: node_release does nothing). Nothing
-// is cached (no cache_policy): a lookup here costs what a cache's would.
+// it is a directory, as node_of gives one (a handle holds nothing: node_release does nothing).
 static int tmpfs_lookup(void *instance, KernelFsNode dir, const char *name, KernelStat *out, KernelFsNode *child) {
     KernelTmpFs *fs = instance;
     lock(fs);
@@ -1176,6 +1176,17 @@ static int tmpfs_lookup(void *instance, KernelFsNode dir, const char *name, Kern
     }
     unlock(fs);
     return error;
+}
+
+// What the directory entry cache keeps of its names (core/dcache.h): everything, until a change
+// says otherwise (TRUST). Nothing outside the instance reaches a tmpfs, and every change to its
+// names and modes is a call of core/, which reports it: in this process, and through the
+// instance's journal in the others that share its store. A store of the process's own is copied
+// by a host fork; a change one copy reports only makes the other forget more than it must.
+// kernel_tmpfs_attach forgets what was cached of a store it lets go of.
+static int tmpfs_cache_policy(void *instance) {
+    (void)instance;
+    return KERNEL_FS_CACHE_TRUST;
 }
 
 static int tmpfs_statfs(void *instance, KernelFsNode dir, const char *path, KernelStatfs *out) {
@@ -1438,6 +1449,7 @@ const KernelFsOps kernel_tmpfs_ops = {
     .utimens = tmpfs_utimens,
     .describe = tmpfs_describe,
     .lookup = tmpfs_lookup,
+    .cache_policy = tmpfs_cache_policy,
     .node_of = tmpfs_node_of,
     .node_release = tmpfs_node_release,
     .describe_file = tmpfs_describe_file,
@@ -1538,7 +1550,11 @@ int kernel_tmpfs_attach(KernelTmpFs *fs, Instance *instance, const char *name) {
     int shared = instance && instance->tmpfs && instance->processes;
     if (fs->store && !shared) return 0;
     if (fs->store && fs->files) return -LINUX_EBUSY;
-    if (fs->store) leave(fs);
+    if (fs->store) {
+        // Its names are another store's now: the cache knows them by the same file system.
+        kernel_dcache_forget_fs(fs);
+        leave(fs);
+    }
     int error = shared ? setup(fs, instance->tmpfs, instance, instance->processes, name, 0) : kernel_tmpfs_init(fs);
     if (error) return error;
     if (!shared) snprintf(mount_of(fs)->name, sizeof(mount_of(fs)->name), "%s", name);

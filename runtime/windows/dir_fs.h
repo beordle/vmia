@@ -24,6 +24,12 @@
 typedef struct {
     void *root; // HANDLE of the directory
     const KernelBlockHooks *block;
+    // What the directory entry cache keeps of its names (KernelFsCachePolicy, core/dcache.h).
+    // KERNEL_FS_CACHE_NONE unless the worker chooses KERNEL_FS_CACHE_REVALIDATE (an entry is checked
+    // by its file id and change time, fs_revalidate): the cache keeps up to 256 directory handles
+    // open, and a directory below which a handle is open may refuse to be renamed on NTFS, which
+    // has not been tried on Windows itself yet.
+    int cache;
 } WindowsDirFs;
 
 extern const KernelFsOps windows_dir_fs_ops;
