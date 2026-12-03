@@ -1,0 +1,653 @@
+# External conformance suites and the compatibility matrix
+
+Purpose: measure the runtime against Linux with test suites that other people wrote, the way gVisor
+runs its syscall tests on runsc and on native Linux, Starnix runs LTP and gVisor's tests against
+Fuchsia with per-target expectation files, Wine keeps `todo_wine` beside its tests, and FreeBSD's
+Linuxulator runs LTP. The upstream tests are the specification. We build them as ordinary Linux
+guest ELFs, run them on Linux itself and on each of our backends, and record which cases differ.
+
+This document is the design. Status: **phase 1 (design only)**. Nothing below exists yet except the
+small gVisor bridge in `tests/elf-runtime/gvisor/`, which phase 2 replaces.
+
+## Decisions at a glance
+
+| Question | Decision |
+| --- | --- |
+| Where upstream code lives | `tests/external/<component>/upstream/`, a verbatim copy, pruned by include/exclude rules recorded in `UPSTREAM` |
+| How it gets there | `tests/external/import.py`, which fetches a pinned release or commit, applies the rules and records a tree digest; `import.py --check` proves `upstream/` is unmodified |
+| Local changes | None inside `upstream/`, and **no patch files**. The bridge owns every adaptation: build configuration, the build-system services it replaces, and the case list. A test that cannot work is an expectation entry, never an edit |
+| Suites | 1. LTP `testcases/kernel/syscalls`. 2. gVisor `test/syscalls`, with googletest, abseil and Google Benchmark. Later: Python's regrtest subset and declarative real-application cases on Alpine/Debian root file systems |
+| How LTP builds | LTP's own generated `configure` and Makefiles, out of tree, with `zig cc` as the cross compiler |
+| How gVisor builds | The bridge evaluates gVisor's Bazel `BUILD` files with stub rules to get the build graph, then compiles with `zig c++`. No hand-kept file lists |
+| Runner | `tests/elf-runtime/suite.py` stays the one entry point. Its backend launch code moves into `backends.py`, shared by its own cases and the external suites |
+| Oracle | `linux-native`, same ELF, same uid, same environment. A case that does not pass natively is *invalid* in that run, not a failure of ours |
+| Expectations | One line-oriented text file per suite and cell, statuses `pass`/`fail`/`skip`/`flaky`, a reason and an optional bug. An unexpected pass is an error, as in `smoke_expected_failures.txt` |
+| CI | New check letter `M` in `runtime/tools/check_build.sh`: tree check plus a smoke subset on the x86-64 cells. The full matrix runs nightly through `tests/external/nightly.sh` and writes `summary.json` for a dashboard |
+
+## 1. Vendoring
+
+### Layout
+
+```
+tests/external/
+  README.md                 this document
+  import.py                 re-imports a component; --check verifies every upstream/ tree
+  bridge.py                 the Bridge interface, Case, Invocation and CaseResult
+  expectations.py           expectation files: parse, match, check, rewrite
+  matrix.py                 cells, scheduling, differential verdicts, result and summary JSON
+  nightly.sh                the full matrix, for CI
+  ltp/
+    UPSTREAM                where upstream/ came from, and the exact rules that cut it
+    upstream/               verbatim LTP subset, COPYING included
+    bridge.py               the LTP bridge
+    expectations/           one file per cell, e.g. x86_64-linux-worker-aot.txt
+    subsets/smoke.txt       the cases check M runs
+  gvisor/
+    UPSTREAM
+    upstream/               verbatim test/syscalls and test/util, LICENSE included
+    bridge.py
+    support/                build-system services the bridge provides (see "Adaptation")
+    expectations/
+    subsets/smoke.txt
+  googletest/  UPSTREAM  upstream/      libraries the gVisor bridge builds; reusable by any
+  abseil-cpp/  UPSTREAM  upstream/      later gtest-based suite, so they are components of their
+  benchmark/   UPSTREAM  upstream/      own rather than part of gvisor/
+```
+
+A *component* is a directory with `UPSTREAM` and `upstream/`. A *suite* is a component with a
+`bridge.py`. Libraries are components without a bridge.
+
+### `UPSTREAM`
+
+Line-oriented, one key and value per line, `#` comments; `include` and `exclude` repeat. Patterns
+are relative to the root of the upstream tree, `**` matches across directories, and a file is copied
+when it matches an `include` and no `exclude`. `tree` is the SHA-256 of the sorted list of
+`<sha256>  <path>` lines of every file in `upstream/`; `import.py` writes it, `import.py --check`
+recomputes it. This is the LTP file as phase 2 will write it:
+
+```
+# Written by tests/external/import.py. Change the pins or the rules here and re-run it;
+# never edit upstream/ by hand.
+component  ltp
+license    GPL-2.0-or-later  COPYING
+source     https://github.com/linux-test-project/ltp/releases/download/20260930/ltp-full-20260930.tar.xz
+sha256     b9837481134fa6eabce91c2fba57d96695f81360468f83e11e6982584ad4d29d
+version    20260930
+commit     2279d708c817db657611a30c427c7d06c4360049
+imported   2026-12-03
+include    COPYING
+include    VERSION
+include    Makefile
+include    configure
+include    compile
+include    missing
+include    config.guess
+include    config.sub
+include    install-sh
+include    m4/Makefile.in
+include    include/**
+include    lib/**
+include    libs/**
+include    runtest/syscalls
+include    testcases/kernel/include/**
+include    testcases/kernel/syscalls/**
+exclude    lib/newlib_tests/**
+exclude    lib/tests/**
+tree       <sha256, written by import.py>
+```
+
+The gVisor file pins a release tag (`release-YYYYMMDD.N`) and its commit, `source` being the
+GitHub archive of that commit. googletest, abseil-cpp and benchmark are pinned to the versions
+gVisor's own `MODULE.bazel` names at that commit (today: googletest 1.18.0, abseil-cpp 20260817.0,
+google_benchmark 1.10.0). `import.py gvisor` reads `MODULE.bazel` and refuses to import when the
+library components disagree with it, so the four components move together.
+
+### `import.py`
+
+```
+python3 tests/external/import.py ltp [--version 20261231]   re-import, optionally at a new pin
+python3 tests/external/import.py --check                     verify every component, no network
+```
+
+Re-import: download `source` into a fresh temporary directory, verify `sha256`, unpack, apply the
+include/exclude rules, refuse to continue unless the license file named on the `license` line is
+among the copied files, replace `upstream/` wholesale (so deleted upstream files disappear), rewrite
+`imported` and `tree`, and print the file count and size. With `--version` it first resolves the new
+`source`, `sha256` and `commit` (release tags for LTP and gVisor, tags for the libraries). The
+import is reproducible: the same `UPSTREAM` gives the same tree, byte for byte, on any machine.
+Re-importing is its own commit, followed by a commit with the expectation changes the new version
+causes (`suite.py --update-expectations`, section 5).
+
+Network is needed only for re-import. Building and running never fetch anything.
+
+**LTP comes from the release tarball, not git.** The release tarball carries the `configure`
+script generated by autoconf, so building needs only `sh`, `make` and zig, not autoconf, automake
+or pkg-config's m4 macros. It is still verbatim upstream: what LTP itself publishes. The trial below
+used exactly the include list above.
+
+### Adaptation: in the bridge, never as patches
+
+Inside `upstream/` nothing is changed, and phase 2 adds no patch files either. Reasons:
+
+- The upstream tests are the oracle. A patch to a test file changes what is being asserted, and the
+  review of that change is invisible in the matrix. If a test is wrong for us, the expectation file
+  says so, with a reason, in plain sight.
+- Patches rot. Every re-import would mean rebasing them, and a patch that applies with fuzz can
+  silently change meaning. Without patches, re-import is mechanical and `--check` is exact.
+- What really needs adapting is never the tests. It is the build system around them, which the
+  bridge replaces anyway: LTP's `configure` needs cross-compilation settings; gVisor's Bazel needs a
+  substitute that can compile its targets with zig and provide the Bazel runfiles library. Those
+  are bridge inputs, not edits.
+
+So the bridge owns exactly three kinds of adaptation:
+
+1. **Build configuration**: compiler, target, flags, `configure` arguments, include order.
+2. **Build-system services** in `<suite>/support/`, for things the upstream build system itself
+   provides and we do not run: for gVisor, the `tools/cpp/runfiles/runfiles.h` API that
+   `test/util/test_util_runfiles.cc` includes (Bazel's runfiles library; our version maps a runfile
+   path to `$RUNFILES_DIR/<path>`). Libraries that tests call (googletest, abseil, benchmark) are
+   never substituted: they are vendored components, compiled unmodified.
+3. **The case list and per-case metadata**, derived from upstream's own description
+   (`runtest/syscalls`, gVisor's `BUILD` files), plus expectation entries.
+
+A test file that does not compile with musl is not patched either. Its binary is missing, so it
+cannot pass natively, so it is invalid in every cell (section 4) and shows up in the summary as a
+build error.
+
+The existing `tests/elf-runtime/gvisor/test/util/test_util.h` is a hand-written stand-in for
+gVisor's `test/util`; phase 2 deletes it, because the real `test/util` compiles once abseil is
+vendored.
+
+### Licensing
+
+| Component | License | File kept in `upstream/` |
+| --- | --- | --- |
+| LTP | GPL-2.0-or-later (some files GPL-2.0-only) | `COPYING` |
+| gVisor | Apache-2.0 | `LICENSE` |
+| googletest | BSD-3-Clause | `LICENSE` |
+| abseil-cpp | Apache-2.0 | `LICENSE` |
+| benchmark | Apache-2.0 | `LICENSE` |
+
+What that means for this repository:
+
+- The test programs are separate programs. They are built into a work directory, run as guest
+  processes, and talk to the runtime only through the Linux system call interface and their exit
+  status and output. Nothing from `tests/external/` is compiled into or linked with anything under
+  `runtime/`. The vendored trees sit beside our code as an aggregate, each under its own license.
+- The bridges, the runner and the expectation files are our own code and data. They invoke LTP's
+  build and parse its output; they include no LTP code.
+- **Never copy LTP code into `runtime/`**, not even a helper or a table "for reference": that would
+  bring GPL code into the runtime. Reading LTP to understand Linux behaviour is fine; the runtime is
+  written from the Linux man pages and the tests' observable results. gVisor's code is
+  Apache-2.0, so borrowing from it is possible, but it needs attribution and the license notice
+  next to the borrowed code; prefer not to.
+- Built LTP binaries are GPL-2.0 works. We do not distribute them (they live in `work/` and CI
+  artifacts). If they are ever published, publish them with the corresponding `upstream/` source.
+- Every component keeps its license file, and `import.py` refuses a rule set that drops it.
+  Apache-2.0 components that ship a `NOTICE` file keep it too (none of the current ones does).
+
+### Size budget
+
+Measured on 2026-12-03 from the pinned versions (gVisor at master `ad848d9` of that day; the
+release tag phase 2 pins differs by days):
+
+| Component | Version | Subset | Files | Size |
+| --- | --- | --- | ---: | ---: |
+| LTP | 20260930 release tarball | the `UPSTREAM` rules above | 2,652 | 6.4 MiB |
+| gVisor | master, 2026-12-03 | `test/syscalls/**`, `test/util/**`, `LICENSE`, `MODULE.bazel` | 423 | 6.0 MiB |
+| abseil-cpp | 20260817.0 | `absl/**/*.{h,cc,inc}` minus `*_test*.cc`, `*_benchmark.cc`, `testdata/`; `LICENSE` | 576 | 5.8 MiB |
+| googletest | 1.18.0 | `googletest/{include,src}/**`, `googlemock/{include,src}/**`, `LICENSE` | 60 | 1.6 MiB |
+| benchmark | 1.10.0 | `include/**`, `src/**`, `LICENSE` | 55 | 0.3 MiB |
+| **Total** | | | **3,766** | **20.1 MiB** |
+
+Compressed, that is about 5.8 MiB as git loose objects and 4.1 MiB packed. The repository today is
+399 tracked files and 5.2 MiB, so vendoring makes the checkout about four times larger in bytes;
+clone size grows by roughly 4 MiB. The abseil subset is nearly all of `absl/`: the include closure of
+gVisor's `test/util` and `test/syscalls/linux` reaches 39 of its directories (strings, time,
+synchronization, flags, and through flags log, hash, crc, debugging and more), so a finer cut would
+save under 0.5 MiB and would have to be recomputed on every re-import. Budget: **25 MiB** of vendored
+source; a component that would push past it needs a narrower rule set or a decision here.
+
+Build output is not small: LTP's 1,561 x86-64 binaries are about 0.4 GiB stripped (282 KiB each as
+static PIEs) and 3.5 GiB with debug information, so the bridge links with `-s` and `-g0` and offers
+`--debug` for local investigation. gVisor's ~270 test binaries each link abseil and googletest
+statically; expect around 1 GiB per architecture.
+
+## 2. Suites, in priority order
+
+### 1. LTP syscalls
+
+What: `testcases/kernel/syscalls` (385 directories, 1,423 C files), the cases named in
+`runtest/syscalls` (1,552 entries, 1,542 distinct binaries), `lib/` (libltp) and the `libs/`
+helpers the syscall tests link (`newipc`, `ipc`, `sigwait`, `numa`, `swap`, `vdso`).
+
+Why first: it is the broadest syscall-level suite, every case is a standalone C program with a
+machine-readable exit status, and it builds with musl (LTP's own CI builds on Alpine).
+
+Trial on this host (x86-64 Linux, zig 0.15.2, the subset above): LTP's `configure` configured for
+`x86_64-linux-musl` with `CC="zig cc -target x86_64-linux-musl"`; `libltp.a` built; building every
+syscall directory produced 1,561 binaries in about 25 s on 4 cores with a warm zig cache. Two
+directories did not build, `fmtmsg` (musl has no `addseverity`) and `timer_create` (two tests),
+which are exactly the files LTP's own `ci/alpine.sh` removes. Sample native runs as an
+unprivileged user: `getpid01`, `brk01` and `clone01` pass.
+
+### 2. gVisor syscalls
+
+What: gVisor's `test/syscalls/linux` (306 `.cc` files: 2,258 `TEST`, 1,125 `TEST_F` and 1,115
+`TEST_P` macros, the last expanding to several cases each), its `test/util` support library, and
+the 259 `syscall_test` entries of `test/syscalls/BUILD` that say which binaries are tests and how
+large they are. Libraries: googletest/googlemock, abseil-cpp, Google Benchmark (three files call
+`benchmark::DoNotOptimize`, and `test_util_impl.cc` initialises benchmark flags).
+
+Migration of the existing bridge: `tests/elf-runtime/gvisor/` (`build.py`, `common.json`, the
+`test_util.h` stand-in) and the `gvisor.common` case with `--gvisor-elf` go away. The seven files
+`common.json` lists become the gVisor smoke subset, run through the real `test/util`. The
+`--gvisor-dir` and `--googletest-dir` options disappear: the sources are in the repository.
+
+Gaps phase 2 accepts: tests that gVisor itself marks `allow_native = False` are not cases. Tests that
+need `CAP_SYS_ADMIN` or root skip themselves natively when unprivileged (`SKIP_IF`), so they are
+invalid until the privileged lane exists (section 4).
+
+### Later
+
+- **Language runtimes.** CPython's `regrtest` subset (`python3 -m test <module>`), Node's own test
+  subset. These run unmodified distribution packages inside a root file system; the bridge's
+  "upstream" is the distribution package set, pinned by version and digest in its `UPSTREAM`, and
+  nothing is vendored (the rootfs is fetched once into a cache by digest).
+- **Real applications** from Alpine and Debian root file systems: busybox, coreutils, git, python,
+  node, gcc, sqlite, curl. These are declarative cases, not vendored code: one file per
+  application in `tests/external/apps/cases/`, naming the rootfs (distribution, release,
+  architecture, package list with versions), the command, its stdin, the expected exit status and
+  output patterns. The `apps` bridge reads them; the same runner, expectations and matrix apply.
+  The hand-written `rootfs.*`, `python.*`, `node.*` and `cli.*` cases in `suite.py` move here.
+
+## 3. The bridge interface
+
+Each suite's `bridge.py` defines one class implementing this interface (`tests/external/bridge.py`):
+
+```python
+@dataclass(frozen=True)
+class Case:
+    id: str                 # stable and unique in the suite: 'getpid01', 'pipe_test:PipeTest.Flags/3'
+    family: str             # what the case exercises, for clustering: 'getpid', 'pipe'
+    timeout: float          # seconds on linux-native; cells scale it
+    exclusive: bool = False # must run with no other case in parallel
+
+
+@dataclass(frozen=True)
+class Invocation:
+    argv: list[str]         # argv[0] is the ELF, as a guest path
+    env: dict[str, str]     # the guest environment, complete; nothing is inherited
+
+
+@dataclass(frozen=True)
+class Completed:
+    exit_status: int | None # None when killed by a signal or the timeout
+    signal: int | None
+    timed_out: bool
+    stdout: bytes
+    stderr: bytes
+    duration: float
+
+
+@dataclass(frozen=True)
+class CaseResult:
+    status: str             # one of STATUSES
+    signature: str = ''     # first failure, normalised (no paths, pids, addresses, numbers)
+    errnos: tuple = ()      # errno names in the failure messages, in order: ('EINVAL', 'ENOSYS')
+    detail: dict = field(default_factory=dict)   # suite-native counts and messages
+
+
+STATUSES = ('pass', 'fail', 'broken', 'unsupported', 'timeout', 'crash', 'build-error')
+
+
+class Bridge(Protocol):
+    name: str                       # 'ltp'
+    components: tuple[str, ...]     # vendored components it builds from: ('ltp',)
+
+    def build(self, arch: str, out: Path, zig: Path, cases: Collection[str] | None) -> None:
+        """Build static PIE Linux ELFs for arch ('x86_64' or 'aarch64') into out, for the given
+        case ids or all cases. Incremental, parallel, never fails as a whole because one test
+        does not compile: such cases report build-error."""
+
+    def cases(self, arch: str, out: Path) -> list[Case]:
+        """The suite's cases for a build in out."""
+
+    def invocation(self, case: Case, guest: GuestLayout) -> Invocation:
+        """How to run one case. GuestLayout gives the guest paths of the build (read-only) and of
+        the case's own scratch directory (writable, fresh, empty)."""
+
+    def result(self, case: Case, completed: Completed) -> CaseResult:
+        """Map the suite's own result to the common one."""
+```
+
+Common rules for every bridge:
+
+- **Build**: `zig cc`/`zig c++ -target <arch>-linux-musl`, static PIE (`-fPIE -static -pie`),
+  `-O2 -g0 -s`; for aarch64 also `-ffixed-x18` and `-Wl,-z,max-page-size=16384`, as the existing
+  gVisor build does, so the same ELF runs on the macOS worker. The build directory records the
+  component `tree` digests and the zig version; a mismatch rebuilds.
+- **One case, one guest process tree.** A case never shares a process with another case. Results
+  come from the exit status and the standard streams, never from files the guest writes: the
+  file system is itself under test, and a broken write path must show up as a failed case, not as
+  a runner error.
+- Results are pure functions of `Completed`, so a stored run can be re-classified offline.
+
+### LTP bridge
+
+- **Build.** In `out/`: run `upstream/configure --host=<arch>-linux-musl` with
+  `CC="zig cc -target <arch>-linux-musl"`, `AR`/`RANLIB` from zig, `PKG_CONFIG_LIBDIR` pointing at
+  an empty directory (so the host's libraries are never found: no libaio, libnuma, libcap,
+  libacl or libkeyutils, and the tests that need them compile their `TCONF` fallbacks),
+  `CFLAGS=-O2 -g0 -fPIE` and `LDFLAGS=-static -pie -s`. Then `make` in `lib/`, the needed `libs/`,
+  and each needed leaf directory of `testcases/kernel/syscalls`, out of tree
+  (`make -C out/<dir> -f upstream/<dir>/Makefile top_srcdir=… top_builddir=…`). The bridge runs the
+  leaf directories itself, in parallel and with `-k`, instead of LTP's top-level trunk Makefile,
+  which walks directories serially and stops at the first failure. The Makefiles are LTP's own, so
+  a re-import picks up upstream build changes with no bridge change.
+- **Cases.** One per `runtest/syscalls` line: id is the tag (first field), argv the rest.
+  `family` is the source directory of the binary. `timeout` comes from LTP's own per-test timeout
+  (default 30 s, scaled per cell through `LTP_TIMEOUT_MUL`) plus a margin for setup; the runner's
+  hard limit only catches a hung LTP watchdog.
+- **Run.** Environment: `TMPDIR=<scratch>`, `LTP_TIMEOUT_MUL=<cell multiplier>`,
+  `PATH=<build bin dirs>` (tests such as `execve01` run their `_child` helpers through `PATH`),
+  `LTPROOT=<build>`, `LTP_COLORIZE_OUTPUT=0`.
+- **Result.** LTP's exit status is the OR of its result flags (`TFAIL` 1, `TBROK` 2, `TWARN` 4,
+  `TCONF` 32; `TCONF` is dropped when anything passed), for new-API and legacy tests alike. Bit
+  `TBROK` → `broken`; else `TFAIL` → `fail`; else `TCONF` alone → `unsupported`; else 0 → `pass`
+  (`TWARN` is kept in `detail.warnings`). A signal death or a missing `Summary:` block from a
+  new-API test → `crash`; the timeout → `timeout`. `signature` is the first `TFAIL` or `TBROK`
+  line with the file prefix and numbers removed; `errnos` are the `E…` names in it
+  (`expected EINVAL, got ENOSYS` → `('EINVAL', 'ENOSYS')`).
+
+### gVisor bridge
+
+- **Build graph.** Evaluate `test/syscalls/BUILD`, `test/syscalls/linux/BUILD`,
+  `test/syscalls/linux/rseq/BUILD` and `test/util/BUILD` as Python with stub definitions for the
+  Starlark rules (`cc_binary`, `cc_library`, `cc_test`, `syscall_test`, `select`, `select_arch`,
+  `select_system`, `glob`; names a `load()` brings in default to inert values). That yields every
+  target's `srcs`, `hdrs`, `deps`, `defines` and `linkopts`, and each `syscall_test`'s `size`,
+  `shard_count`, `allow_native` and `args`. Tried on today's master: the four files evaluate with
+  ~20 lines of stubs, giving 273 binaries, 65 libraries and 259 syscall tests. Dependencies on
+  `@com_google_absl//absl/...`, `@com_google_googletest//...` and `@com_google_benchmark//...` map
+  to the vendored components. This keeps the bridge free of hand-kept file lists: upstream's BUILD
+  is the manifest.
+- **Build.** Compile abseil, googletest/googlemock and benchmark once per architecture into static
+  libraries (their sources are the non-test files of each component), compile `test/util` and the
+  helper libraries, then link one ELF per test target and per helper binary (`exec` workloads and
+  the like, which tests reach through `RunfilePath`). Include path: `gvisor/upstream`,
+  `gvisor/support`, the library components.
+- **Cases.** Run each test binary once with `--gtest_list_tests` on the reference backend of its
+  architecture (cached in the build directory). One case per gtest case: id
+  `<binary>:<Suite.Name>` (parameterised names keep their `/N`). `family` is the binary name
+  without `_test`. `timeout` from the `syscall_test` `size`: small 60 s, medium 300 s, large 900 s,
+  Bazel's defaults.
+- **Run.** `argv = [binary, '--gtest_filter=<Suite.Name>', '--gtest_color=no']`, environment
+  `TEST_TMPDIR=<scratch>`, `RUNFILES_DIR=TEST_SRCDIR=<build>`, `HOME=<scratch>`. Leaving
+  `TEST_ON_GVISOR` unset makes the tests assert Linux's behaviour.
+- **Result.** From googletest's standard output markers: `[       OK ] <name>` → `pass`,
+  `[  SKIPPED ] <name>` → `unsupported`, `[  FAILED  ] <name>` → `fail`; no marker with a signal or
+  an unexpected exit → `crash`; the timeout → `timeout`. `signature` is the first failure message
+  (`Value of: …  Expected: …  Actual: …`) with the source location stripped; `errnos` from
+  `SyscallFailsWithErrno(E…)` and `with errno E…`. gtest's XML and JSON reports are files the guest
+  writes; the bridge does not depend on them (common rules above).
+
+## 4. The runner
+
+### One runner: `suite.py`
+
+`tests/elf-runtime/suite.py` already runs ELFs on `linux-native`, `macos-runtime` and
+`windows-runtime` and writes JSON. It gains the external suites rather than a second runner growing
+beside it:
+
+- **`tests/elf-runtime/backends.py`** (new, extracted from `suite.py`): how to launch a guest ELF on
+  each backend: the native process, the macOS launcher, `elfrun.exe` on Windows, CrossOver, and two
+  backends `suite.py` lacks today: `linux-worker` (`runtime/linux/` with `ELFRUN_ENGINE` and
+  `ELFRUN_CPU`, as `tests/linux/run.sh` uses it) and `windows-wine` (the engine-test build of
+  `windows/build_x86_64_shadow.sh` under wine, as `runtime/tools/wine_smoke.sh` uses it). Both the
+  existing hand-written cases and the external suites launch through it, so there is one place
+  that knows how to run a guest on each host.
+- **`tests/external/matrix.py`**: cells, scheduling, differential verdicts, expectation checks and
+  the JSON output. `suite.py` calls it when `--suite` is given.
+
+```
+python3 tests/elf-runtime/suite.py --suite ltp \
+    --cell x86_64-linux-native --cell x86_64-linux-worker-aot --cell x86_64-linux-worker-shadow \
+    --cell x86_64-windows-wine-shadow \
+    --work work/external [--subset smoke] [--case 'mmap*'] [--jobs 4] \
+    [--update-expectations] [--oracle results/ltp/x86_64-linux-native.json]
+```
+
+Exit status as today: 0 all as expected, 1 a regression or unexpected pass, 2 setup error.
+
+### Matrix dimensions and cell ids
+
+A cell is `<arch>-<backend>[-<engine>][@<cpu>]`; `@host` is the default and is omitted.
+
+| Backend | Arch | Engines | CPU baselines | Status |
+| --- | --- | --- | --- | --- |
+| `linux-native` | x86_64, aarch64 | (none) | the host's | the oracle |
+| `linux-worker` | x86_64 | `aot`, `shadow` | `host`, `x86-64-v1`…`v4` (`ELFRUN_CPU`) | phase 2 |
+| `windows-wine` | x86_64 | `shadow` | `host`, `x86-64-v1`…`v4` (`--cpu=`) | phase 2 |
+| `windows-runtime` | x86_64 | `shadow` | as wine | on a Windows host, later |
+| `macos-runtime` | aarch64 | the macOS worker's | the host's | later; needs an aarch64 Linux oracle |
+
+The runner asks each backend which engines and baselines it has, and refuses cells it cannot run.
+Phase 2's baseline: `x86_64-linux-native`, `x86_64-linux-worker-aot`, `x86_64-linux-worker-shadow`,
+`x86_64-windows-wine-shadow`. Nightly adds `x86_64-linux-worker-aot@x86-64-v2`: syscall suites
+barely depend on the CPU baseline, so one cell is enough to catch translator differences there.
+
+### Guest layout contract
+
+Each run has a root directory `R` holding `R/build` (the bridge's build, read-only to the guest)
+and `R/cases/<n>/` (one fresh, empty scratch directory per case, removed after a pass). A backend
+maps `R` to a guest path: itself on `linux-native` and `linux-worker`, `/vmia-test` through the
+launcher's single `--mount` on `windows-wine`. The bridge sees only guest paths
+(`GuestLayout`), so it never knows which backend runs it. The scratch directory replaces `/tmp`
+for the suite (`TMPDIR`, `TEST_TMPDIR`): the Windows worker's `/tmp` is private to each process,
+and LTP's checkpoints and gVisor's multi-process tests need a directory every process of the case
+shares.
+
+### Differential mode
+
+The `linux-native` cell runs first, on the same ELFs, with the same environment and uid. Per case:
+
+- native `pass` → the case is **valid**; every other cell must pass it, or list it in its
+  expectations;
+- native anything else (`unsupported` because it needs root or a device, `fail` because of the
+  host kernel's own behaviour, `build-error`) → the case is **invalid** in this run and is not
+  counted against any cell. Its native status is recorded, so the summary shows how much coverage
+  is lost and why.
+
+Native results are cached under the work directory, keyed by the build's digest and the host
+kernel release, so a second run against the same build skips the oracle. `--oracle FILE` takes the
+native results from a JSON file instead, which is how a macOS or Windows host gets an oracle from
+a Linux machine of the same architecture.
+
+All cells run as the same unprivileged user. When the runner is root, it runs the native and
+`linux-worker` cases as uid/gid 65534 with no supplementary groups (root on the host kernel would
+let LTP's `swapon`, `settimeofday`, `mount` or `reboot` tests change the machine). The wine cell
+runs as the invoking user, since the guest's identity there is the worker's own. A later
+*privileged lane* runs the oracle and the cells as root inside a disposable VM, to validate the
+cases that need root (a large share of LTP).
+
+### Timeouts and parallelism
+
+- Per case, the hard timeout is the case's `timeout` × the cell's multiplier (1 for native and
+  `linux-worker`, initially 4 for wine, set in `backends.py`), plus 30 s. The same multiplier goes to the
+  suite (`LTP_TIMEOUT_MUL`) so the suite's own watchdog fires first and reports properly. A timed
+  out case is killed with its whole process group (the wine cell: with the wine process tree).
+- Cases run in parallel, `--jobs` defaulting to the CPU count, each in its own scratch directory.
+  `exclusive` cases run alone after the others. Cells run one after another.
+- `--repeat N` reruns and records each attempt; `flaky` entries (section 5) are judged on all.
+
+### Result JSON
+
+One file per suite and cell, `work/external/results/<suite>/<cell>.json`:
+
+```json
+{
+  "format": "vmia-compat-results/1",
+  "suite": "ltp",
+  "components": {"ltp": {"version": "20260930", "commit": "2279d708c817db657611a30c427c7d06c4360049",
+                         "tree": "…"}},
+  "cell": {"id": "x86_64-linux-worker-aot", "arch": "x86_64", "backend": "linux-worker",
+           "engine": "aot", "cpu": "host", "timeout_multiplier": 1},
+  "runtime": {"commit": "…", "dirty": false, "worker_sha256": "…"},
+  "host": {"system": "Linux 6.18.44 x86_64", "page_size": 4096, "cpus": 4},
+  "started": "2026-12-03T10:00:00Z",
+  "duration": 812.4,
+  "cases": [
+    {"id": "getpid01", "family": "getpid", "status": "pass", "native": "pass",
+     "verdict": "pass", "duration": 0.31},
+    {"id": "fcntl14", "family": "fcntl", "status": "fail", "native": "pass",
+     "verdict": "expected-fail", "expectation": "fail", "duration": 1.02,
+     "exit_status": 1, "signal": null,
+     "signature": "fcntl(F_SETLK) with negative l_len: expected EINVAL, got 0",
+     "errnos": ["EINVAL"], "detail": {"passed": 12, "failed": 1, "broken": 0, "warnings": 0},
+     "log": "logs/x86_64-linux-worker-aot/fcntl14.txt"},
+    {"id": "swapon01", "family": "swapon", "status": "unsupported", "native": "unsupported",
+     "verdict": "invalid", "duration": 0.08}
+  ],
+  "summary": {"cases": 1552, "valid": 0, "invalid": 0, "pass": 0, "expected-fail": 0,
+              "flaky": 0, "skipped": 0, "regression": 0, "unexpected-pass": 0, "stale-expectation": 0}
+}
+```
+
+`verdict` is one of `pass`, `expected-fail`, `flaky`, `skipped`, `invalid`, `regression` (a valid
+case that does not pass and is not listed), `unexpected-pass` (listed `fail` but passed). The last
+two make the run fail. Logs (both streams, first 64 KiB of each) are kept for every case that is not
+a `pass`.
+
+## 5. Expectations
+
+One file per suite and cell: `tests/external/<suite>/expectations/<cell>.txt`. A cell with no file
+is not allowed to run (`--update-expectations` creates it). The default for every valid case is
+`pass`; files list only the exceptions, which keeps them short and makes every new upstream case a
+real test.
+
+Format, one entry per line (the entries are illustrative):
+
+```
+# x86_64-linux-worker-shadow.txt
+include  x86_64-linux-worker-aot.txt
+
+# status  case pattern              bug         -- reason
+fail      fcntl14                   #41         -- F_SETLK with a negative l_len is accepted, not EINVAL
+fail      fcntl14_64                #41         -- same
+fail      pipe_test:Pipe*/PipeTest.OffsetCalls/*  -- pread on a pipe returns EINVAL, not ESPIPE
+skip      futex_cmp_requeue0[12]                -- hangs the worker; fix before enabling (#57)
+flaky     clock_nanosleep0[12]      #63         -- 10 ms tolerance missed when the host is loaded
+pass      mmap04                                -- fails only with aot, which the included file lists
+```
+
+- Fields are separated by whitespace. `status` is `pass`, `fail`, `skip` or `flaky`. `case pattern`
+  is a case id or an `fnmatch` pattern (`*`, `?`, `[…]`) over case ids. The optional `bug` is a
+  token starting with `#` (an issue number) or `https://`. Everything after ` -- ` is the reason,
+  which is required for every status but `pass`.
+- `include FILE` (a sibling file) inserts that file's entries at that point. **The last matching
+  entry wins**, so a cell file states what differs from the file it includes; the example's last
+  line overrides an inherited `fail`.
+- `fail`: the case must not pass. Any non-pass status (`fail`, `broken`, `crash`, `timeout`,
+  `unsupported`) satisfies it; the result JSON keeps the actual status, and the summary reports
+  changes of failure kind as information, not as errors. **A pass is an error** (`unexpected-pass`):
+  take the entry off in the commit that makes it pass, as with `smoke_expected_failures.txt` and
+  Wine's `todo_wine`.
+- `skip`: the runner does not run the case. Only for cases that endanger the run itself (hang the
+  worker beyond the timeout's reach, exhaust the host); the reason says what.
+- `flaky`: run and recorded, neither outcome is an error. A `flaky` entry should carry a bug.
+- An entry that matches no case at all is an error (`stale-expectation`): it catches renames on
+  re-import. An entry that matches only invalid cases is a warning.
+
+`--update-expectations` rewrites the cell's file from a run: it removes entries whose cases now
+pass, adds a `fail` line for each regression with the reason `baseline YYYY-MM-DD: <signature>`,
+and keeps existing reasons, bugs and comments for entries that still apply. This produces phase
+2's first baseline, and later the follow-up commit of a re-import. A human then replaces the
+generated reasons with real ones as failures get understood.
+
+## 6. CI
+
+### Check letter `M` (check_build)
+
+`runtime/tools/check_build.sh` gets:
+
+```
+# M  External conformance suites (tests/external): the vendored trees match their UPSTREAM
+#    digests, and the smoke subsets of LTP and gVisor, built with zig, run on x86-64
+#    linux-native, the Linux worker (aot and shadow) and, where wine is present, the Windows x64
+#    worker under wine, against the expectation files. Needs an x86-64 Linux host; skipped on
+#    other machines. Builds the smoke subsets for aarch64 as well.
+```
+
+The smoke subsets (`<suite>/subsets/smoke.txt`, the same pattern syntax as expectations, one per
+line) are chosen so `M` takes a few minutes with a warm zig cache: about 100 LTP cases covering
+each syscall family once, and the gVisor binaries that `common.json` lists today plus a few more.
+`M` builds only what its subset needs. Expectations are enforced exactly as in the full run, so a
+fix that makes a smoke case pass must update the expectation file in the same commit. Without
+wine, the wine cell is reported as skipped, like `S` and `N`.
+
+### Nightly full matrix
+
+```
+sh tests/external/nightly.sh OUT
+```
+
+builds every suite for x86_64 and aarch64, runs every case in every phase-2 cell plus the
+`@x86-64-v2` cell, and writes into `OUT`:
+
+- `results/<suite>/<cell>.json`, the format above;
+- `summary.json`, for a dashboard:
+
+```json
+{
+  "format": "vmia-compat-summary/1",
+  "generated": "2026-12-04T03:00:00Z",
+  "runtime": {"commit": "…"},
+  "suites": {
+    "ltp": {
+      "components": {"ltp": "20260930"},
+      "cases": 1552,
+      "invalid": {"unsupported": 0, "fail": 0, "build-error": 3},
+      "cells": {
+        "x86_64-linux-worker-aot": {"valid": 0, "pass": 0, "expected-fail": 0, "flaky": 0,
+                                    "skipped": 0, "regression": 0, "unexpected-pass": 0,
+                                    "pass_rate": 0.0}
+      }
+    }
+  },
+  "clusters": [
+    {"suite": "ltp", "family": "fcntl", "errnos": ["EINVAL"],
+     "signature": "fcntl(F_SETLK) with negative l_len: expected EINVAL, got 0",
+     "cells": ["x86_64-linux-worker-aot", "x86_64-linux-worker-shadow"], "cases": ["fcntl14", "fcntl14_64"]}
+  ]
+}
+```
+
+- `summary.md`, the same as a table of pass counts per suite and cell and the twenty largest
+  failure clusters.
+
+`pass_rate` is `pass / valid`. A *cluster* groups failing valid cases of one suite by
+`(family, errnos, signature)`, and lists the cells it occurs in, so a single missing `ENOSYS`
+path shows up as one line however many cases and cells it breaks. Clusters drive what to fix
+next. The nightly job fails on any regression or unexpected pass, and keeps the JSON as an
+artifact so a dashboard can plot `summary.json` over time.
+
+## Phase 2 work order
+
+1. `import.py` and the five components (LTP, gVisor, googletest, abseil-cpp, benchmark), with
+   `--check`. Commit the vendored trees alone.
+2. `backends.py` out of `suite.py`, behaviour unchanged for the existing cases; add
+   `linux-worker` and `windows-wine`.
+3. `bridge.py`, `expectations.py`, `matrix.py`; the LTP bridge; the gVisor bridge, replacing
+   `tests/elf-runtime/gvisor/` and `gvisor.common` (and their sections of
+   `tests/elf-runtime/README.md`).
+4. Check letter `M` and `nightly.sh`.
+5. First full baseline on `x86_64-linux-native` against the Linux worker (aot, shadow) and the
+   Windows worker under wine; commit the expectation files; report pass counts per cell and the
+   largest failure clusters.
+
+Risks known now: LTP's `configure` for aarch64 with zig is untried; gVisor's `test/util` has never
+been compiled with musl here (abseil and googletest are known to work with zig); the number of
+gVisor cases (thousands, one process each) makes the wine cell the slowest, so the nightly
+budget may need case batching per binary, which the bridge interface allows later without changing
+results (a batch that crashes is rerun case by case).
