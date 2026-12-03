@@ -1,6 +1,7 @@
 #include "fasync.h"
 #include "errno_map.h"
 #include "kernel_lock.h"
+#include "lease.h"
 #include "process_table.h"
 #include "sys_process.h"
 
@@ -46,7 +47,19 @@ static int64_t set_owner(KernelTask *task, GuestFileDescription *file, int32_t t
     async->owner_type = type;
     async->owner = id;
     watch(task, file, async->async); // SIGURG goes to the owner without O_ASYNC
+    kernel_lease_owner_changed(file);
     return 0;
+}
+
+void kernel_fasync_claim(KernelTask *task, GuestFileDescription *file) {
+    if (!guest_file_async(file)->owner) set_owner(task, file, LINUX_F_OWNER_PID, task->process->pid);
+}
+
+void kernel_fasync_disown(GuestFileDescription *file) {
+    GuestFileAsync *async = guest_file_async(file);
+    async->owner_type = LINUX_F_OWNER_PID;
+    async->owner = 0;
+    async->signal = 0;
 }
 
 int64_t kernel_fasync_fcntl(KernelTask *task, GuestFdTable *table, const GuestMemory *memory, int fd,
@@ -77,6 +90,7 @@ int64_t kernel_fasync_fcntl(KernelTask *task, GuestFdTable *table, const GuestMe
     case LINUX_F_SETSIG:
         if (argument > SIGNAL_MAX) return -LINUX_EINVAL;
         async->signal = (int32_t)argument;
+        kernel_lease_owner_changed(file);
         return 0;
     case LINUX_F_GETSIG: return async->signal;
     default: return -LINUX_EINVAL;
@@ -154,18 +168,22 @@ static void send_changes(KernelTask *task, GuestFdTable *table, KernelFasyncMatc
         free(sendings);
         return;
     }
-    kernel_block_begin(task);
-    for (size_t index = 0; index < count; ++index) {
-        const Sending *sending = &sendings[index];
-        if (!kernel_process_table(task->process)) break;
-        int32_t target = sending->owner_type == LINUX_F_OWNER_PGRP ? group_target(task, sending->owner) : sending->owner;
-        if (sending->owner_type == LINUX_F_OWNER_TID)
-            kernel_process_signal(task, HOST_SIGNAL_THREAD, target, 0, &sending->info);
-        else if (target != -1)
-            kernel_process_signal(task, HOST_SIGNAL_PROCESS, target, 0, &sending->info);
-    }
+    kernel_block_begin(task); // once for all of them: the pairs in kernel_fasync_send nest
+    for (size_t index = 0; index < count; ++index)
+        kernel_fasync_send(task, sendings[index].owner_type, sendings[index].owner, &sendings[index].info);
     kernel_block_end(task);
     free(sendings);
+}
+
+void kernel_fasync_send(KernelTask *task, int32_t owner_type, int32_t owner, const LinuxSignalfdSiginfo *info) {
+    if (!owner || !kernel_process_table(task->process)) return;
+    kernel_block_begin(task);
+    int32_t target = owner_type == LINUX_F_OWNER_PGRP ? group_target(task, owner) : owner;
+    if (owner_type == LINUX_F_OWNER_TID)
+        kernel_process_signal(task, HOST_SIGNAL_THREAD, target, 0, info);
+    else if (target != -1)
+        kernel_process_signal(task, HOST_SIGNAL_PROCESS, target, 0, info);
+    kernel_block_end(task);
 }
 
 void kernel_fasync_ready(KernelTask *task, GuestFdTable *table, KernelFasyncMatch match, void *context,

@@ -1,10 +1,9 @@
-// The broker's requests (broker.h): their form, and the membership of every process they name.
+// The broker's requests (broker.h): their form, the membership of every process they name, and
+// the handles the broker holds.
 
 #include "broker.h"
 #include "errno_map.h"
-#include "host_memory.h"
 
-#include <stdlib.h>
 #include <string.h>
 
 KernelBrokerRequest kernel_broker_request(unsigned operation, int64_t process, int64_t handle) {
@@ -12,94 +11,109 @@ KernelBrokerRequest kernel_broker_request(unsigned operation, int64_t process, i
                                  .operation = (uint16_t)operation, .process = process, .handle = handle};
 }
 
-void kernel_broker_objects_init(KernelBrokerObjects *objects) {
-    *objects = (KernelBrokerObjects){0};
-    kernel_mutex_init(&objects->lock);
+// ---- Held handles -------------------------------------------------------------------------------
+
+// A spin lock: the Windows broker serves each member on a thread of its own.
+static void lock_holds(KernelBrokerHolds *holds) {
+    uint32_t free_word = 0;
+    while (!atomic_compare_exchange_weak(&holds->lock, &free_word, 1)) free_word = 0;
 }
 
-// Where the kept object of `key` is, or objects->count. Under the table's lock.
-static size_t find_object(const KernelBrokerObjects *objects, uint64_t key) {
-    for (size_t index = 0; index < objects->count; ++index)
-        if (objects->kept[index].key == key) return index;
-    return objects->count;
-}
+static void unlock_holds(KernelBrokerHolds *holds) { atomic_store(&holds->lock, 0); }
 
-// OBJECT_NEW, OBJECT_OPEN and OBJECT_DROP for a member (checked already).
-static int32_t serve_object(const KernelBrokerHost *host, void *context, int64_t requester,
-                            const KernelBrokerRequest *request, int64_t *handle) {
-    KernelBrokerObjects *objects = host->objects;
-    uint64_t key = (uint64_t)request->handle;
-    if (!objects || !host->give) return -LINUX_ENOSYS;
-    if (!key || request->process || (request->operation != KERNEL_BROKER_OBJECT_NEW && request->reserved))
-        return -LINUX_EINVAL;
-    kernel_mutex_lock(&objects->lock);
-    size_t index = find_object(objects, key);
-    int found = index < objects->count, error = 0;
-    int64_t made;
-    switch (request->operation) {
-    case KERNEL_BROKER_OBJECT_NEW:
-        if (found) {
-            error = -LINUX_EEXIST;
-            break;
-        }
-        if (objects->count == objects->capacity) {
-            size_t capacity = objects->capacity ? 2 * objects->capacity : 64;
-            void *kept = realloc(objects->kept, capacity * sizeof(*objects->kept));
-            if (!kept) {
-                error = -LINUX_ENOMEM;
-                break;
-            }
-            objects->kept = kept;
-            objects->capacity = capacity;
-        }
-        if ((error = host_memory_create(request->reserved, &made))) break;
-        if ((error = host->give(context, requester, made, handle))) {
-            host_memory_close(made);
-            break;
-        }
-        objects->kept[objects->count].key = key;
-        objects->kept[objects->count++].handle = made;
-        break;
-    case KERNEL_BROKER_OBJECT_OPEN:
-        error = found ? host->give(context, requester, objects->kept[index].handle, handle) : -LINUX_ENOENT;
-        break;
-    default: // KERNEL_BROKER_OBJECT_DROP
-        if (!found) {
-            error = -LINUX_ENOENT;
-            break;
-        }
-        host_memory_close(objects->kept[index].handle);
-        objects->kept[index] = objects->kept[--objects->count];
+// An id names its slot in its low bits.
+static unsigned slot_of(uint64_t id) { return (unsigned)(id % KERNEL_BROKER_HOLDS); }
+
+static int hold_add(KernelBrokerHolds *holds, int64_t own, int64_t *id) {
+    lock_holds(holds);
+    int error = -LINUX_ENOBUFS;
+    for (unsigned tries = 0; tries < KERNEL_BROKER_HOLDS; ++tries) {
+        uint64_t candidate = ++holds->sequence;
+        if (!slot_of(candidate) && !(candidate / KERNEL_BROKER_HOLDS)) continue; // id 0 is none
+        unsigned slot = slot_of(candidate);
+        if (holds->slots[slot].id) continue;
+        holds->slots[slot].id = candidate;
+        holds->slots[slot].own = own;
+        *id = (int64_t)candidate;
+        error = 0;
         break;
     }
-    kernel_mutex_unlock(&objects->lock);
+    unlock_holds(holds);
     return error;
 }
 
-static int32_t serve(const KernelBrokerHost *host, void *context, int64_t requester, const void *message, size_t size,
-                     uint32_t *flags, int64_t *handle) {
+// The broker's handle of hold `id`, taken out of the table when `remove`.
+static int hold_find(KernelBrokerHolds *holds, int64_t id, int remove, int64_t *own) {
+    if (id <= 0) return -LINUX_EBADF;
+    lock_holds(holds);
+    unsigned slot = slot_of((uint64_t)id);
+    int error = holds->slots[slot].id == (uint64_t)id ? 0 : -LINUX_EBADF;
+    if (!error) {
+        *own = holds->slots[slot].own;
+        if (remove) holds->slots[slot].id = 0;
+    }
+    unlock_holds(holds);
+    return error;
+}
+
+int kernel_broker_hold_release(KernelBrokerHolds *holds, const KernelBrokerHost *host, void *context, int64_t id) {
+    int64_t own;
+    int error = hold_find(holds, id, 1, &own);
+    if (!error) host->drop(context, own);
+    return error;
+}
+
+// ---- Serving ------------------------------------------------------------------------------------
+
+static int32_t serve(const KernelBrokerHost *host, void *context, KernelBrokerHolds *holds, int64_t requester,
+                     const void *message, size_t size, int64_t received, uint32_t *flags, int64_t *handle,
+                     int64_t *id) {
     KernelBrokerRequest request;
     if (size != sizeof(request)) return -LINUX_EINVAL;
     memcpy(&request, message, sizeof(request));
     if (request.magic != KERNEL_BROKER_MAGIC || request.version != KERNEL_BROKER_VERSION) return -LINUX_EINVAL;
-    int object = request.operation >= KERNEL_BROKER_OBJECT_NEW && request.operation <= KERNEL_BROKER_OBJECT_DROP;
-    if (request.operation != KERNEL_BROKER_IMPORT && !object) return -LINUX_ENOSYS;
-    if (!object && request.reserved) return -LINUX_EINVAL;
+    unsigned operation = request.operation;
+    if (request.reserved & ~(uint64_t)(operation == KERNEL_BROKER_FETCH ? KERNEL_BROKER_FETCH_RELEASE : 0))
+        return -LINUX_EINVAL;
+    if (operation < KERNEL_BROKER_IMPORT || operation > KERNEL_BROKER_RELEASE) return -LINUX_ENOSYS;
+    if (operation != KERNEL_BROKER_IMPORT && (!holds || !host->take || !host->give || !host->drop))
+        return -LINUX_ENOSYS;
     // The sender first: a process outside the instance learns nothing about the one it names.
     int error = requester > 0 ? host->member(context, requester) : -LINUX_EPERM;
     if (error) return error == -LINUX_ESRCH ? -LINUX_EPERM : error;
-    if (object) return serve_object(host, context, requester, &request, handle);
-    if (request.process <= 0) return -LINUX_ESRCH;
-    if ((error = host->member(context, request.process))) return error;
-    if (request.handle < 0) return -LINUX_EBADF;
-    return host->import(context, requester, request.process, request.handle, handle, flags);
+    int64_t own;
+    switch (operation) {
+    case KERNEL_BROKER_IMPORT:
+        if (request.process <= 0) return -LINUX_ESRCH;
+        if ((error = host->member(context, request.process))) return error;
+        if (request.handle < 0) return -LINUX_EBADF;
+        return host->import(context, requester, request.process, request.handle, handle, flags);
+    case KERNEL_BROKER_HOLD:
+        // Only the requester's own handles: `process` names it again.
+        if (request.process != requester) return -LINUX_EPERM;
+        if (request.handle < 0 && received < 0) return -LINUX_EBADF;
+        if ((error = host->take(context, requester, request.handle, received, &own))) return error;
+        if ((error = hold_add(holds, own, id))) host->drop(context, own);
+        return error;
+    case KERNEL_BROKER_FETCH: {
+        int release = (request.reserved & KERNEL_BROKER_FETCH_RELEASE) != 0;
+        if ((error = hold_find(holds, request.handle, release, &own))) return error;
+        error = host->give(context, requester, own, handle);
+        if (release) host->drop(context, own);
+        return error;
+    }
+    default: // KERNEL_BROKER_RELEASE
+        return kernel_broker_hold_release(holds, host, context, request.handle);
+    }
 }
 
-void kernel_broker_serve(const KernelBrokerHost *host, void *context, int64_t requester, const void *message,
-                         size_t size, KernelBrokerReply *reply, int64_t *handle) {
+void kernel_broker_serve(const KernelBrokerHost *host, void *context, KernelBrokerHolds *holds, int64_t requester,
+                         const void *message, size_t size, int64_t received, KernelBrokerReply *reply,
+                         int64_t *handle) {
     *handle = -1;
     *reply = (KernelBrokerReply){.handle = -1};
-    reply->error = serve(host, context, requester, message, size, &reply->flags, handle);
+    int64_t id = -1;
+    reply->error = serve(host, context, holds, requester, message, size, received, &reply->flags, handle, &id);
     if (reply->error) *handle = -1;
-    else reply->handle = *handle;
+    else reply->handle = id >= 0 ? id : *handle;
 }

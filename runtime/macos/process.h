@@ -6,11 +6,9 @@
 enum {
     // Descriptors the worker starts with; the first one after them is free.
     WORKER_ELF_FD = 3, WORKER_BROKER_FD = 4, WORKER_LIFETIME_FD = 5, WORKER_FIRST_FREE_FD = 6,
-    WORKER_TRACE = 1, WORKER_SYSCALL_STATS = 2, WORKER_NATIVE_REBASE = 16, WORKER_NO_WRITE_WATCH = 32,
-    WORKER_OPTIONS = WORKER_TRACE | WORKER_SYSCALL_STATS | WORKER_NATIVE_REBASE | WORKER_NO_WRITE_WATCH,
+    WORKER_TRACE = 1, WORKER_SYSCALL_STATS = 2, WORKER_NO_WRITE_WATCH = 32,
+    WORKER_OPTIONS = WORKER_TRACE | WORKER_SYSCALL_STATS | WORKER_NO_WRITE_WATCH,
 };
-
-#define WORKER_NATIVE_REBASE_ENV "ELFRUN_NATIVE_REBASE"
 
 // Starts the worker with descriptors `elf` (the program, -1 when the worker opens it through the
 // broker), `broker` and `lifetime`, each of them -1 when it has none, and the standard streams.

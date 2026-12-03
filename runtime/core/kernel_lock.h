@@ -54,6 +54,11 @@ typedef struct KernelLocks {
     KernelMutex big;   // level 1 of core/waiter.h
     KernelRwLock mm;   // level 2: the address space
     KernelMutex files; // level 4: the descriptor and mount tables, cwd, umask, dispositions
+    // KERNEL_LOCKS_HOST: the host's own process lock, which its threads hold around every system
+    // call, as the hooks that let go of it and take it back (the ones it hands core/ objects that
+    // sleep). Optional; with it, a worker thread that runs no system call (a snapshot's control
+    // thread, kernel_snapshot_take) holds it as a tracked lock (kernel_lock_host).
+    const KernelBlockHooks *host;
 } KernelLocks;
 
 // The locks a task holds, as KernelTask.locks_held records them.
@@ -62,6 +67,7 @@ enum {
     KERNEL_HELD_MM_READ = 1u << 1,
     KERNEL_HELD_MM_WRITE = 1u << 2,
     KERNEL_HELD_FILES = 1u << 3,
+    KERNEL_HELD_HOST = 1u << 4, // KernelLocks.host, at level 1 like `big`
 };
 
 // Initializes the locks of a process in `mode`, before any of its threads runs.
@@ -77,6 +83,13 @@ void kernel_locks_after_fork(struct KernelTask *task);
 // after the held ones in the hierarchy; anything else, such as making a held read lock a write
 // lock, is a bug and ends the process with a message.
 void kernel_lock_acquire(struct KernelTask *task, KernelLockClass cls);
+
+// In KERNEL_LOCKS_HOST mode with KernelLocks.host, for a thread outside the host's system calls
+// that must hold what they hold (the control thread that freezes the process): takes the host's
+// lock and records it, so that kernel_block_begin lets go of it while the thread sleeps and
+// kernel_lock_release releases it. Does nothing in the other modes, or when `task` holds a lock
+// already; the dispatcher never takes it (the host takes it itself around a system call).
+void kernel_lock_host(struct KernelTask *task);
 
 // Lets go of every lock `task` holds, in reverse order, and clears the record. Not between
 // kernel_block_begin and kernel_block_end.

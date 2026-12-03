@@ -1,5 +1,6 @@
-"""Guest workload for tests/perf/run.sh: the host's python3, a large call-heavy interpreter, run
-through the worker as a dynamically linked program. Prints the milliseconds each part took."""
+"""Guest workload for tests/perf/bench.py (cpu.py-*, app.python): a large call-heavy interpreter,
+the host's python3 or Alpine's in the benchmark rootfs, both dynamically linked. Prints the
+milliseconds each part took."""
 
 import time
 

@@ -1,6 +1,6 @@
 // The snapshot stream (core/snapshot.h): what a writer puts reads back the same, little-endian
 // whatever the host; a reader skips sections it does not know unless they are required, ignores
-// the end of a record that grew, and refuses a stream that is not one, is newer, or is cut short.
+// the end of a record or nested record that grew, keeps a section's version, and refuses a stream that is not one, is newer, or is cut short.
 
 #include "check.h"
 #include "errno_map.h"
@@ -83,7 +83,44 @@ static int read_stream(const Stream *stream, int *known) {
     return more;
 }
 
+// A section's version rides in its flags; a nested record that grew reads as far as the reader
+// knows, and the next record still follows it.
+static void check_records(void) {
+    Stream stream = {0};
+    SnapshotWriter writer;
+    snapshot_writer_init(&writer, collect, &stream);
+    snapshot_begin(&writer, KNOWN, SNAPSHOT_REQUIRED | SNAPSHOT_VERSION(3));
+    size_t opened = snapshot_open_record(&writer);
+    snapshot_put_u32(&writer, 11);
+    snapshot_put_u64(&writer, 0x99); // a field this reader does not know
+    snapshot_close_record(&writer, opened);
+    opened = snapshot_open_record(&writer);
+    snapshot_put_u32(&writer, 22);
+    snapshot_close_record(&writer, opened);
+    snapshot_end(&writer);
+    CHECK_EQ(snapshot_writer_finish(&writer), 0);
+    snapshot_writer_release(&writer);
+
+    SnapshotReader reader, payload, record;
+    uint32_t type, flags;
+    CHECK_EQ(snapshot_reader_init(&reader, stream.data, stream.size), 0);
+    CHECK_EQ(snapshot_next(&reader, &type, &flags, &payload), 1);
+    CHECK(flags & SNAPSHOT_REQUIRED);
+    CHECK_EQ(snapshot_version_of(flags), 3);
+    CHECK_EQ(snapshot_get_record(&payload, &record), 0);
+    CHECK_EQ(snapshot_get_u32(&record), 11);
+    CHECK(snapshot_more(&record));
+    CHECK_EQ(snapshot_get_record(&payload, &record), 0);
+    CHECK_EQ(snapshot_get_u32(&record), 22);
+    CHECK(!snapshot_more(&record) && !snapshot_more(&payload));
+    // No whole record left.
+    CHECK_EQ(snapshot_get_record(&payload, &record), -LINUX_EINVAL);
+    CHECK_EQ(payload.error, -LINUX_EINVAL);
+    free(stream.data);
+}
+
 int main(void) {
+    check_records();
     Stream stream = write_stream(0);
     // The stream's own header, then the first section's, all little-endian.
     CHECK(stream.size > 32 && !memcmp(stream.data, "VMIASNAP", 8));

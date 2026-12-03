@@ -111,11 +111,11 @@ static int clone_from(FuseDevice *device, int fd) {
 }
 
 // FUSE_DEV_IOC_BACKING_OPEN, in Linux's order of checks: the backing file must be a host file,
-// whose handle the instance's broker can hand to the processes that open it
-// (Instance.import_handle). Without a broker the ioctl answers EOPNOTSUPP, as a kernel built
-// without passthrough does.
+// which the instance's broker holds for the processes that open it (Instance.hold_handle, as for
+// a host file in flight in an AF_UNIX socket). Without a broker the ioctl answers EOPNOTSUPP, as
+// a kernel built without passthrough does.
 static int backing_open(FuseDevice *device, const FuseBackingMap *map) {
-    if (!device->conn.instance->import_handle) return -LINUX_EOPNOTSUPP;
+    if (!device->conn.instance->hold_handle) return -LINUX_EOPNOTSUPP;
     if (!device->conn.channel) return -LINUX_EPERM; // no connection agreed on passthrough
     if (map->flags || map->padding) return -LINUX_EINVAL;
     const GuestFdResource *file = guest_fd_get(device->table, map->fd);
@@ -140,7 +140,7 @@ static int64_t device_ioctl(void *object, uint32_t request, void *argument) {
     case KERNEL_FUSE_DEV_IOC_BACKING_CLOSE: {
         int32_t id;
         memcpy(&id, argument, sizeof(id));
-        if (!device->conn.instance->import_handle) return -LINUX_EOPNOTSUPP;
+        if (!device->conn.instance->hold_handle) return -LINUX_EOPNOTSUPP;
         return device->conn.channel ? kernel_fuse_backing_close(&device->conn, id) : -LINUX_EPERM;
     }
     default:

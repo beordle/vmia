@@ -9,7 +9,7 @@
 enum {
     PROT_MASK = 7, PROT_EXEC = 4,
     MAP_SHARED = 0x01, MAP_PRIVATE = 0x02, MAP_SHARED_VALIDATE = 0x03, MAP_TYPE = 0x0f,
-    MAP_FIXED = 0x10, MAP_ANONYMOUS = 0x20, MAP_32BIT = 0x40, MAP_FIXED_NOREPLACE = 0x100000,
+    MAP_FIXED = 0x10, MAP_ANONYMOUS = 0x20, MAP_32BIT = 0x40, MAP_LOCKED = 0x2000, MAP_FIXED_NOREPLACE = 0x100000,
     MADV_DONTNEED = 4, MADV_FREE = 8, MADV_REMOVE = 9, MADV_COLLAPSE = 25, MADV_DONTNEED_LOCKED = 24,
 };
 
@@ -275,13 +275,10 @@ static unsigned guest_permissions(uint64_t protection) {
            (protection & 4 ? GUEST_EXEC : 0);
 }
 
-// What the host mapping must allow for `permissions`. When the engine only ever runs guest code
-// from its translations, guest code is data to the host and need not be host-executable
-// (exec_hooks.h).
+// What the host mapping must allow for `permissions`. The engine runs guest code only from its
+// translations, so guest code is data to the host and is never host-executable (exec_hooks.h).
 static unsigned host_access(unsigned permissions) {
-    unsigned access = permissions & (GUEST_READ | GUEST_WRITE | GUEST_EXEC);
-    if (exec_hooks()->translates_all) access &= ~(unsigned)GUEST_EXEC;
-    return access;
+    return permissions & (GUEST_READ | GUEST_WRITE);
 }
 
 static int in_window(const MmSpace *space, uint64_t start, uint64_t size) {
@@ -394,7 +391,7 @@ static int64_t map_memory(const MmSpace *space, const uint64_t args[6], const Mm
         return -LINUX_EOVERFLOW;
     }
     unsigned permissions = guest_permissions(protection) | (anonymous ? GUEST_ANONYMOUS : 0) |
-                           (type == MAP_PRIVATE ? 0 : GUEST_SHARED);
+                           (type == MAP_PRIVATE ? 0 : GUEST_SHARED) | (flags & MAP_LOCKED ? GUEST_LOCKED : 0);
     unsigned access = host_access(permissions);
     unsigned host_flags = type == MAP_PRIVATE ? 0 : MM_SHARED;
     // A shared mapping of a memory object is recorded with it, for a snapshot to map it again.
@@ -421,7 +418,10 @@ static int64_t map_memory(const MmSpace *space, const uint64_t args[6], const Mm
     }
     int64_t address = place(space, start, low, high, size, alignment_of(space, permissions),
                             lead_of(permissions, offset), access, host_flags, source, offset);
-    return address < 0 ? address : record_object(space, (uint64_t)address, size, permissions, object, offset);
+    if (address < 0) return address;
+    // A new view of a shared object can write code the engine translated from another view.
+    if (permissions & GUEST_SHARED) exec_invalidate((uint64_t)address, (size_t)size);
+    return record_object(space, (uint64_t)address, size, permissions, object, offset);
 }
 
 static int64_t read_source(void *context, void *buffer, size_t size, uint64_t offset) {
@@ -594,6 +594,16 @@ int64_t mm_remap(const MmSpace *space, const uint64_t args[6]) {
                     region.object ? region.offset + (old - region.start.value) : 0, flags, target);
 }
 
+// Whether a region with `flag` overlaps [start, start + size).
+static int touches(const GuestMemory *memory, uint64_t start, uint64_t size, unsigned flag) {
+    for (size_t i = 0; i < memory->region_count; ++i) {
+        GuestRegion region = memory->regions[i];
+        if ((region.permissions & flag) && region.start.value < start + size && start < region.start.value + region.size)
+            return 1;
+    }
+    return 0;
+}
+
 // Advice that changes what memory holds: the engine drops what it derived from it.
 static int discards(uint64_t advice) {
     return advice == MADV_DONTNEED || advice == MADV_FREE || advice == MADV_REMOVE ||
@@ -609,6 +619,9 @@ int mm_advise(const MmSpace *space, uint64_t start, uint64_t length, uint64_t ad
     if (advice > MADV_COLLAPSE || (advice > MADV_DONTNEED && advice < MADV_FREE)) return -LINUX_EINVAL;
     if (!size) return 0;
     if (!mapped(space, start, size)) return -LINUX_ENOMEM;
+    // Linux keeps locked memory resident: it refuses to drop it, except for MADV_DONTNEED_LOCKED.
+    if ((advice == MADV_DONTNEED || advice == MADV_FREE) && touches(space->memory, start, size, GUEST_LOCKED))
+        return -LINUX_EINVAL;
     if (discards(advice)) exec_invalidate(start, (size_t)size);
     return space->host->advise(space, start, size, advice);
 }
@@ -624,6 +637,8 @@ int mm_sync(const MmSpace *space, uint64_t start, uint64_t length, uint64_t flag
     uint64_t size = (length + mask) & ~mask;
     if (!size) return 0;
     if (!mapped(space, start, size)) return -LINUX_ENOMEM;
+    // Locked memory cannot be invalidated (Linux: EBUSY).
+    if ((flags & MS_INVALIDATE) && touches(memory, start, size, GUEST_LOCKED)) return -LINUX_EBUSY;
     if (!space->host->sync) return 0;
     // Only shared file mappings have anything to write back.
     uint64_t end = start + size;

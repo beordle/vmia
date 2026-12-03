@@ -590,9 +590,9 @@ static int restore_flags(int fd, uint32_t flags) {
     return (int)result_of(fcntl(fd, F_SETFL, host));
 }
 
-static int stream_restore(KernelSnapshotRestore *restore, SnapshotReader *in, GuestFdResource *out) {
+static int stream_restore(KernelSnapshotRestore *restore, uint32_t version, SnapshotReader *in, GuestFdResource *out) {
     KernelSnapshotHostStream stream;
-    if (kernel_snapshot_get_host_stream(in, &stream)) return -LINUX_EINVAL;
+    if (kernel_snapshot_get_host_stream(in, version, &stream)) return -LINUX_EINVAL;
     int fd = fcntl((int)stream.stream, F_DUPFD_CLOEXEC, 3);
     if (fd < 0)
         return kernel_snapshot_fail(restore->message, sizeof(restore->message), -LINUX_EBADF,
@@ -621,9 +621,9 @@ static void pipe_release(void *object) {
     free(pipe);
 }
 
-static int pipe_restore(KernelSnapshotRestore *restore, SnapshotReader *in, GuestFdResource *out) {
+static int pipe_restore(KernelSnapshotRestore *restore, uint32_t version, SnapshotReader *in, GuestFdResource *out) {
     KernelSnapshotHostPipe record;
-    if (kernel_snapshot_get_host_pipe(in, &record)) return -LINUX_EINVAL;
+    if (kernel_snapshot_get_host_pipe(in, version, &record)) return -LINUX_EINVAL;
     RestoredPipe *pipe = kernel_snapshot_object(restore, record.pipe);
     if (!pipe) {
         if (!(pipe = malloc(sizeof(*pipe)))) return -LINUX_ENOMEM;
@@ -656,8 +656,8 @@ static int pipe_restore(KernelSnapshotRestore *restore, SnapshotReader *in, Gues
 }
 
 const KernelSnapshotFileKind host_file_snapshot_kinds[2] = {
-    {KERNEL_SNAPSHOT_FILE_HOST_STREAM, stream_restore, NULL},
-    {KERNEL_SNAPSHOT_FILE_HOST_PIPE, pipe_restore, NULL},
+    {KERNEL_SNAPSHOT_FILE_HOST_STREAM, KERNEL_SNAPSHOT_HOST_STREAM_VERSION, stream_restore, NULL},
+    {KERNEL_SNAPSHOT_FILE_HOST_PIPE, KERNEL_SNAPSHOT_HOST_PIPE_VERSION, pipe_restore, NULL},
 };
 
 const KernelFileOps host_file_ops = {

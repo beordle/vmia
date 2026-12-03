@@ -16,6 +16,10 @@ enum {
     // A process can have this many notices from one change: its parent, and the reaper its
     // children go to; ending several host processes at once (a vfork child and its parent) more.
     NOTICES = 8,
+    // The zombies one change announces with a signal (KERNEL_PID_NOTICE_PENDING): the one that
+    // ended, and the zombie children it leaves to their reaper. Past this many, a zombie is
+    // waitable at once, as all were before.
+    PENDING = 32,
     // Groups one change hangs up (SIGHUP, and SIGCONT but for a leader's exit): a session's
     // foreground group, and groups its end orphans. More are not told.
     HANGUPS = 8,
@@ -28,12 +32,12 @@ enum {
 };
 
 _Static_assert((KERNEL_PID_SLOTS & SLOT_MASK) == 0, "KERNEL_PID_SLOTS is a power of two");
-_Static_assert(sizeof(KernelPidRecord) == 320, "the record layout is part of the snapshot format");
-_Static_assert(sizeof(KernelPidProgram) == 8 + KERNEL_PID_EXE + KERNEL_PID_CMDLINE, "so is the program's");
 
 typedef struct {
     KernelPidNotice notices[NOTICES];
     unsigned count;
+    int32_t pending[PENDING]; // the zombies these notices announce, hidden from waits until sent
+    unsigned pending_count;
     struct {
         int32_t pgid;
         int cont; // SIGCONT after SIGHUP
@@ -77,17 +81,6 @@ static void lock(KernelProcessTable *table) { kernel_ptable_lock_word(table, &ta
 static void unlock(KernelProcessTable *table) { kernel_ptable_unlock_word(&table->records->lock); }
 
 static void signal_group(KernelProcessTable *table, int32_t pgid, int signal);
-
-// The notices of a change, sent once the lock is released.
-static void deliver(KernelProcessTable *table, const Notices *notices) {
-    if (table->host && table->host->notify)
-        for (unsigned index = 0; index < notices->count; ++index)
-            table->host->notify(table->context, &notices->notices[index]);
-    for (unsigned index = 0; index < notices->hangup_count; ++index) {
-        signal_group(table, notices->hangups[index].pgid, LINUX_SIGHUP);
-        if (notices->hangups[index].cont) signal_group(table, notices->hangups[index].pgid, LINUX_SIGCONT);
-    }
-}
 
 static void add_hangup(Notices *notices, int32_t pgid, int cont) {
     if (pgid <= 0) return;
@@ -193,6 +186,16 @@ int kernel_ptable_check(const KernelPidTable *records) {
                : -LINUX_EINVAL;
 }
 
+int kernel_ptable_insert(KernelPidTable *records, const KernelPidRecord *record, const KernelPidProgram *program) {
+    if (record->id <= 0 || record->state == KERNEL_PID_FREE) return -LINUX_EINVAL;
+    if (find(records, record->id)) return -LINUX_EEXIST;
+    KernelPidRecord *slot = free_slot(records, record->id);
+    if (!slot) return -LINUX_EAGAIN;
+    *slot = *record;
+    *program_of(records, slot) = *program;
+    return 0;
+}
+
 void kernel_ptable_attach(KernelProcessTable *table, KernelPidTable *records, const KernelProcessTableHost *host,
                           void *context) {
     *table = (KernelProcessTable){.records = records, .host = host, .context = context};
@@ -200,19 +203,29 @@ void kernel_ptable_attach(KernelProcessTable *table, KernelPidTable *records, co
 
 // ---- Notices ------------------------------------------------------------------------------------
 
-// The SIGCHLD that says how child `child` changed: `code` and the exit code or signal.
-static void notice_parent(KernelPidTable *records, Notices *notices, int32_t parent_id, const KernelPidRecord *child,
-                          int code, int value) {
+// Parent `parent_id`'s waits have something new to see: its counter moves, and the change's
+// notice for it, which wakes them, is returned (signal 0 until the caller sets one). NULL for a
+// parent that is gone, or when there is no room left: its waits still see the counter change at
+// their next look.
+static KernelPidNotice *wake_parent(KernelPidTable *records, Notices *notices, int32_t parent_id) {
     KernelPidRecord *parent = live_process(records, parent_id);
-    if (!parent) return;
+    if (!parent) return NULL;
     atomic_fetch_add_explicit(&parent->events, 1, memory_order_release);
     KernelPidNotice *notice = NULL;
     for (unsigned index = 0; index < notices->count; ++index)
         if (notices->notices[index].pid == parent->id) notice = &notices->notices[index];
     if (!notice && notices->count < NOTICES) notice = &notices->notices[notices->count++];
-    if (!notice) return; // its waits still see the counter change at their next look
-    *notice = (KernelPidNotice){.pid = parent->id, .host = parent->host, .events = &parent->events,
-                                .signal = child->exit_signal};
+    if (notice) *notice = (KernelPidNotice){.pid = parent->id, .host = parent->host, .events = &parent->events};
+    return notice;
+}
+
+// The SIGCHLD that says how child `child` changed: `code` and the exit code or signal. A zombie it
+// announces stays hidden from its parent's waits until the notice is sent (deliver).
+static void notice_parent(KernelPidTable *records, Notices *notices, int32_t parent_id, KernelPidRecord *child,
+                          int code, int value) {
+    KernelPidNotice *notice = wake_parent(records, notices, parent_id);
+    if (!notice) return;
+    notice->signal = child->exit_signal;
     // Stops and continues are always reported with SIGCHLD, whatever the exit signal.
     if (code == CLD_STOPPED || code == CLD_CONTINUED) notice->signal = LINUX_SIGCHLD;
     notice->info = (LinuxSignalfdSiginfo){
@@ -220,6 +233,35 @@ static void notice_parent(KernelPidTable *records, Notices *notices, int32_t par
         .ssi_uid = child->cred.uid, .ssi_status = value,
         .ssi_utime = child->user_ns / 10000000, .ssi_stime = child->system_ns / 10000000, // clock ticks
     };
+    if (child->state == KERNEL_PID_ZOMBIE && notice->signal && notices->pending_count < PENDING) {
+        child->flags |= KERNEL_PID_NOTICE_PENDING;
+        notices->pending[notices->pending_count++] = child->id;
+    }
+}
+
+// The notices of a change, sent once the lock is released. Then the zombies they announce become
+// waitable, and their parents' waits look again: a wait never returns a child before the signal
+// its end sent has gone out to the parent.
+static void deliver(KernelProcessTable *table, const Notices *notices) {
+    int notify = table->host && table->host->notify;
+    for (unsigned index = 0; notify && index < notices->count; ++index)
+        table->host->notify(table->context, &notices->notices[index]);
+    for (unsigned index = 0; index < notices->hangup_count; ++index) {
+        signal_group(table, notices->hangups[index].pgid, LINUX_SIGHUP);
+        if (notices->hangups[index].cont) signal_group(table, notices->hangups[index].pgid, LINUX_SIGCONT);
+    }
+    if (!notices->pending_count) return;
+    Notices woken = {.count = 0};
+    lock(table);
+    for (unsigned index = 0; index < notices->pending_count; ++index) {
+        KernelPidRecord *child = find_process(table->records, notices->pending[index]);
+        if (!child || child->state != KERNEL_PID_ZOMBIE || !(child->flags & KERNEL_PID_NOTICE_PENDING)) continue;
+        child->flags &= (uint8_t)~KERNEL_PID_NOTICE_PENDING;
+        wake_parent(table->records, &woken, child->parent);
+    }
+    unlock(table);
+    for (unsigned index = 0; notify && index < woken.count; ++index)
+        table->host->notify(table->context, &woken.notices[index]);
 }
 
 // How a wait status reads in a SIGCHLD or waitid: the code and its value.
@@ -619,7 +661,14 @@ int32_t kernel_ptable_host_exited(KernelProcessTable *table, int64_t host, int32
         process->flags |= KERNEL_PID_HOST_GONE;
         process->user_ns = user_ns;
         process->system_ns = system_ns;
-        if (process->state != KERNEL_PID_ZOMBIE) end_process(table->records, process, status, &notices);
+        if (process->state != KERNEL_PID_ZOMBIE) {
+            end_process(table->records, process, status, &notices);
+        } else if (process->flags & KERNEL_PID_NOTICE_PENDING) {
+            // It ended itself (kernel_ptable_exit), and its host process went before the notice
+            // was out: the notice goes now, and the zombie becomes waitable with it.
+            int value, code = status_code(process->status, &value);
+            notice_parent(table->records, &notices, process->parent, process, code, value);
+        }
     }
     unlock(table);
     deliver(table, &notices);
@@ -756,18 +805,33 @@ int kernel_ptable_set_robust_list(KernelProcessTable *table, int32_t tid, uint64
     return record ? 0 : -LINUX_ESRCH;
 }
 
-void kernel_ptable_each_robust_list(const KernelProcessTable *table, int32_t pid,
-                                    void (*each)(void *context, int32_t tid, uint64_t head), void *context) {
-    if (!table || pid <= 0) return;
+// Whether `record` is a thread of process `pid`, or (`pid` 0) one whose host process is `host`.
+// Read without the lock.
+static int robust_selected(const KernelPidRecord *record, int32_t pid, int64_t host) {
+    if (__atomic_load_n(&record->state, __ATOMIC_RELAXED) == KERNEL_PID_FREE) return 0;
+    return pid > 0 ? __atomic_load_n(&record->tgid, __ATOMIC_RELAXED) == pid
+                   : __atomic_load_n(&record->host, __ATOMIC_RELAXED) == host;
+}
+
+void kernel_ptable_take_robust_lists(KernelProcessTable *table, int32_t pid, int64_t host,
+                                     void (*each)(void *context, int32_t tid, uint64_t head), void *context) {
+    if (!table || (pid <= 0 && !host)) return;
     for (unsigned index = 0; index < KERNEL_PID_SLOTS; ++index) {
-        const KernelPidRecord *record = &table->records->records[index];
-        if (__atomic_load_n(&record->state, __ATOMIC_RELAXED) == KERNEL_PID_FREE ||
-            __atomic_load_n(&record->tgid, __ATOMIC_RELAXED) != pid)
-            continue;
+        KernelPidRecord *record = &table->records->records[index];
+        if (!robust_selected(record, pid, host)) continue;
         int32_t tid = __atomic_load_n(&record->id, __ATOMIC_RELAXED);
-        uint64_t head = __atomic_load_n(&record->robust_list, __ATOMIC_RELAXED);
+        uint64_t head = __atomic_exchange_n(&record->robust_list, 0, __ATOMIC_ACQ_REL);
         if (tid > 0 && head) each(context, tid, head);
     }
+}
+
+int kernel_ptable_host_has_robust_lists(const KernelProcessTable *table, int64_t host) {
+    if (!table || !host) return 0;
+    for (unsigned index = 0; index < KERNEL_PID_SLOTS; ++index) {
+        const KernelPidRecord *record = &table->records->records[index];
+        if (robust_selected(record, 0, host) && __atomic_load_n(&record->robust_list, __ATOMIC_ACQUIRE)) return 1;
+    }
+    return 0;
 }
 
 // ---- Credentials --------------------------------------------------------------------------------
@@ -875,7 +939,8 @@ static int32_t look(KernelProcessTable *table, int32_t caller_id, int32_t pid, i
     FOR_EACH_PROCESS(records, child) {
         if (!caller || child->parent != caller_id || !selected(caller, child, pid, options)) continue;
         result = 0;
-        if (child->state == KERNEL_PID_ZOMBIE && (options & KERNEL_WEXITED)) {
+        if (child->state == KERNEL_PID_ZOMBIE && (options & KERNEL_WEXITED) &&
+            !(child->flags & KERNEL_PID_NOTICE_PENDING)) {
             report(child, child->status, out);
             if (!keep) release(records, child);
         } else if (child->state == KERNEL_PID_STOPPED && (child->flags & KERNEL_PID_REPORT_STOP) &&
@@ -907,6 +972,9 @@ int32_t kernel_ptable_wait(KernelProcessTable *table, struct KernelTask *task, i
         uint32_t seen = 0;
         if (table->host && table->host->collect) table->host->collect(table->context);
         int32_t result = look(table, caller, pid, options, out, &events, &seen);
+        // What the child's change sent this process is out of the host's hands before the wait
+        // returns: it went out before the child could be found (deliver).
+        if (result > 0 && table->host && table->host->receive) table->host->receive(table->context);
         if (result || (options & KERNEL_WNOHANG)) return result;
         if (!table->host || !table->host->wait) return -LINUX_ECHILD; // nothing to sleep on
         int error = table->host->wait(table->context, task, events, seen);

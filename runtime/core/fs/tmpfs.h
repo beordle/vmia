@@ -14,10 +14,11 @@
 // The bytes of a regular file, and a symbolic link's target, are in a host memory object of the
 // node's (core/host_memory.h), which a process maps to read and write and which a guest's
 // MAP_SHARED mapping of the file maps too: every reader, writer and mapping of the file sees one
-// copy of the bytes, in every process. A store of an instance names each object by a key, and the
-// instance (Instance.memory_object, the broker) makes and keeps it, so that it lasts while its node
-// does, whichever processes come and go; each process opens and maps it once and keeps that
-// (KernelTmpFs.cache) until the node lets it go.
+// copy of the bytes, in every process. In a store of an instance, the process that makes an object
+// gives the instance's broker a copy to hold (Instance.hold_handle), so that it lasts while its
+// node does, whichever processes come and go, and the node names it by the hold's id; each process
+// fetches it (Instance.fetch_handle) and maps it once and keeps that (KernelTmpFs.cache) until the
+// node lets it go (Instance.release_handle).
 //
 // One lock word guards every record of a store (kernel_ptable_lock_word, so that a process that
 // died holding it does not wedge the instance); the store of a process of its own has a mutex.
