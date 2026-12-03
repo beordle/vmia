@@ -455,7 +455,8 @@ class Run:
         if self.args.update_expectations:
             verdicts = {record['id']: record['verdict'] for record in records}
             signatures = {record['id']: record.get('signature', '') or record['status'] for record in records}
-            removed, added = expectations.update(path, verdicts, signatures, [case.id for case in cases])
+            removed, added = expectations.update(path, verdicts, signatures, [case.id for case in cases],
+                                                 every_case=None if self.filtered else [case.id for case in all_cases])
             self.log(f'{cell.id}: {path.relative_to(REPOSITORY)}: {added} entries added, {removed} removed')
             return 0
         for record in problems[:40]:
@@ -528,7 +529,9 @@ def summarize(results_dir, out_dir, top=20):
         for name in ('cells', 'cases', 'statuses'):
             cluster[name] = sorted(cluster[name])
     summary = {'format': SUMMARY_FORMAT, 'generated': now(), 'runtime': {'commit': runtime_identity()['commit']},
-               'suites': suites, 'clusters': ordered}
+               'suites': suites, 'clusters': ordered,
+               'by_family': _totals(ordered, lambda cluster: [cluster['family']]),
+               'by_errno': _totals(ordered, lambda cluster: cluster['errnos'] or ['(none)'])}
     common.write_json(out_dir / 'summary.json', summary)
 
     lines = ['# Compatibility matrix', '', f'Generated {summary["generated"]} at {summary["runtime"]["commit"][:12]}.', '']
@@ -549,8 +552,26 @@ def summarize(results_dir, out_dir, top=20):
         signature = cluster['signature'].replace('|', '\\|')[:140]
         lines.append(f'| {cluster["suite"]} | {cluster["family"]} | {" ".join(cluster["errnos"])} | '
                      f'{len(cluster["cases"])} | {", ".join(cluster["cells"])} | {signature} |')
+    for title, totals in (('syscall family', summary['by_family']), ('errno', summary['by_errno'])):
+        lines += ['', f'## Failures by {title}', '', f'| Suite | {title.capitalize()} | Cases | Failures (case × cell) |',
+                  '| --- | --- | ---: | ---: |']
+        lines += [f'| {row["suite"]} | {row["key"]} | {row["cases"]} | {row["failures"]} |' for row in totals[:top]]
     (out_dir / 'summary.md').write_text('\n'.join(lines) + '\n')
     return summary
+
+
+def _totals(clusters, keys_of):
+    """Failing cases grouped by one key of their clusters (the syscall family, or each errno named):
+    how many distinct cases, and how many case and cell pairs, largest first."""
+    groups = {}
+    for cluster in clusters:
+        for key in keys_of(cluster):
+            group = groups.setdefault((cluster['suite'], key), {'cases': set(), 'failures': 0})
+            group['cases'].update(cluster['cases'])
+            group['failures'] += len(cluster['cases']) * len(cluster['cells'])
+    rows = [{'suite': suite, 'key': key, 'cases': len(group['cases']), 'failures': group['failures']}
+            for (suite, key), group in groups.items()]
+    return sorted(rows, key=lambda row: (-row['failures'], row['suite'], row['key']))
 
 
 # Command line ---------------------------------------------------------------------------------------
