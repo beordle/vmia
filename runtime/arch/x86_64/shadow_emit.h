@@ -86,10 +86,6 @@ static inline unsigned char *x86_xsave_area(X86ThreadState *state) {
     return (unsigned char *)(((uintptr_t)state->xsave_buffer + 63) & ~(uintptr_t)63);
 }
 
-// Bump whenever the code the translator emits for the same request changes: translations saved
-// to disk (engine/shadow/x86_64_image.c) are only reused by the same translator.
-#define X86_TRANSLATOR_VERSION 16
-
 typedef struct {
     const unsigned char *bytes; // Guest bytes starting at guest_rip
     size_t max_bytes;           // Valid executable bytes available starting at guest_rip
@@ -118,15 +114,6 @@ typedef struct {
     // code then keeps nothing it still needs below RSP (x86_64_staging_jump). Elsewhere it keeps
     // guest registers below the red zone while it needs them, which costs less.
     int frames_on_stack;
-    // A position-independent translation (an AOT image's, engine/shadow/x86_64_image.c) when not
-    // NULL: room for X86_MAX_BLOCK_RELOCATIONS, where the translator lists every place in the code
-    // that depends on the guest's or the bank's address (X86Relocation) but the block's header.
-    // Its code takes the same form wherever the two are: a call pushes its return address from a
-    // literal, and every RIP-relative operand is kept as one (a disp32 the relocation adjusts) or,
-    // with far_rip_relative, rewritten to an address in a register; a block whose operand is out
-    // of reach is not translated.
-    struct X86Relocation *relocations;
-    int far_rip_relative;
     // Optional, X86_MAX_BLOCK_INSNS + 1 entries: where each guest instruction's translation
     // starts, then where the last one ends (X86TranslateResult.boundary_count of them).
     struct X86InsnBoundary *boundaries;
@@ -140,25 +127,6 @@ enum {
     X86_MAX_BLOCK_CELLS = X86_MAX_BLOCK_EXITS + 1,
     X86_MAX_BLOCK_INSNS = 64,
 };
-
-// A place in a position-independent block (X86TranslateRequest.relocations), from the start of its
-// header: 8 bytes holding a guest address, 8 bytes holding an address in the block's bank, or the
-// disp32 of a RIP-relative operand that reaches guest memory. Moving the guest by G and the bank by
-// B adds G, B, or G - B there. The header (x86_table_key of the block's RIP, then the address of
-// its entry) moves the same way, by -G and B.
-typedef enum {
-    X86_RELOCATION_GUEST64,
-    X86_RELOCATION_BANK64,
-    X86_RELOCATION_GUEST_DISP32,
-    X86_RELOCATION_KINDS,
-} X86RelocationKind;
-
-typedef struct X86Relocation {
-    uint16_t offset;
-    uint8_t kind;
-} X86Relocation;
-
-enum { X86_MAX_BLOCK_RELOCATIONS = 2 * X86_MAX_BLOCK_INSNS + 4 * X86_MAX_BLOCK_EXITS + 8 };
 
 // A guest instruction's place in the block and in its translation, from the block's guest RIP and
 // from its header. The registers are the guest's at the first byte of each translation (none of
@@ -189,13 +157,6 @@ typedef struct {
     uint64_t return_rip;
     size_t cell_count; // how many of the request's cells the block uses
     size_t boundary_count; // filled in request->boundaries
-    // Whether the code reaches guest memory relative to its own address (a RIP-relative operand
-    // kept as one, its disp32 adjusted), so that it is only valid at shadow_base. Every other
-    // address in the code is absolute or relative to the request's trampolines, table slot and
-    // cells, so code without guest-relative operands is valid at any address that keeps those at
-    // the same distance.
-    int guest_relative;
-    size_t relocation_count; // filled in request->relocations
 } X86TranslateResult;
 
 // Assembly entrypoints in shadow_entry.S

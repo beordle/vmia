@@ -63,7 +63,6 @@ static struct {
     size_t bank_committed_low[X86_MAX_BANKS];
     size_t bank_committed_high[X86_MAX_BANKS];
     uint64_t bank_home[X86_MAX_BANKS];
-    int bank_guest_relative[X86_MAX_BANKS];
     size_t bank_count;
     // How many banks there may be, and how much code each may hold: X86_MAX_BANKS and all of a
     // bank, unless a test asks for less (ELFRUN_SHADOW_BANKS, x86_shadow_init) to run out soon.
@@ -749,7 +748,6 @@ static X86Block *translate(uint64_t guest_rip, int *full) {
                            X86_BANK_BYTES - engine.bank_cells[bank_idx]);
     engine.bank_cells[bank_idx] += cell_bytes;
     engine.stats.shadow_bytes_used += code_bytes + cell_bytes;
-    engine.bank_guest_relative[bank_idx] |= res.guest_relative;
     memcpy(writable(dst, res.code_bytes), res.code, res.code_bytes);
     free(res.code);
 
@@ -881,7 +879,6 @@ static size_t reuse_retired_locked(void) {
         freed += engine.bank_used[i] - X86_BANK_HEADER_BYTES + engine.bank_cells[i];
         engine.bank_used[i] = X86_BANK_HEADER_BYTES;
         engine.bank_cells[i] = 0;
-        engine.bank_guest_relative[i] = 0;
         engine.bank_retired[i] = 0;
     }
     engine.stats.shadow_bytes_used -= freed;
@@ -1395,8 +1392,6 @@ void x86_shadow_reset_all(void) {
         engine.bank_cells[i] = 0;
     }
     engine.stats.shadow_bytes_used = engine.bank_count * X86_BANK_HEADER_BYTES;
-    // The code the calling thread ran is gone (find_instruction).
-    for (size_t i = 0; i < engine.bank_count; ++i) engine.bank_guest_relative[i] = 0;
     engine.retired_epoch = engine.epoch++;
     kernel_mutex_unlock(&engine.lock);
 }
