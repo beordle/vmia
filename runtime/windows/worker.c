@@ -1027,6 +1027,12 @@ static int64_t fork_process(KernelTask *task, const uint64_t args[6]) {
                        request.flags & KERNEL_CLONE_CHILD_SETTID ? request.child_tid : 0);
 }
 
+// Instance.open_handle: a handle is a host file as it is, opened with `kflags`.
+static int open_handle(Instance *instance, int64_t handle, uint64_t kflags, GuestFdResource *out) {
+    (void)instance;
+    return windows_file_open((HANDLE)(uintptr_t)handle, kflags, 0, NULL, &kernel_block_hooks, out);
+}
+
 // Makes worker.process, once set, a process of the instance whose table is in `section` and
 // whose broker answers at `broker`: its first process, or fork child `pid`. Its first thread is
 // main_thread, whose host identity is its tid. Its network traffic goes where worker.egress says.
@@ -1039,6 +1045,7 @@ static int join_instance(void *section, const char *broker, int32_t pid) {
     worker.process.futex_words = &worker.futex_words;
     worker.instance.instance.egress = kernel_egress_of(&worker.egress);
     worker.instance.instance.import_handle = windows_broker_import;
+    worker.instance.instance.open_handle = open_handle;
     KernelTask *task = &main_thread.guest.task;
     *task = (KernelTask){.process = &worker.process};
     if (!pid) {
@@ -1150,8 +1157,7 @@ static int64_t test_handle(const uint64_t args[6]) {
     int64_t handle;
     int error = instance->import_handle(instance, (int32_t)args[2], (int64_t)args[3], &handle);
     GuestFdResource file;
-    if (!error)
-        error = windows_file_open((HANDLE)(uintptr_t)handle, KOPEN_RDWR, 0, NULL, &kernel_block_hooks, &file);
+    if (!error) error = instance->open_handle(instance, handle, KOPEN_RDWR, &file);
     return error ? error : guest_fd_add(&worker.files, file, GUEST_FD_CLOEXEC);
 #else
     (void)args;

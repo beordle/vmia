@@ -12,6 +12,9 @@ Amendments made while implementing (they override the sections below where they 
    serves. No worker reopens `/proc/<pid>/fd/<n>`, calls `pidfd_getfd` or `DuplicateHandle` for
    FUSE. While the member is NULL (macOS, Windows ARM64) INIT does not offer `FUSE_PASSTHROUGH` and
    `FUSE_DEV_IOC_BACKING_OPEN` answers `EOPNOTSUPP`, so libfuse serves the I/O itself (section 9).
+   What an imported handle becomes is an `Instance` member too, `int (*open_handle)(Instance *,
+   int64_t handle, uint64_t kflags, GuestFdResource *out)`: a host file of the worker's own kind,
+   so fusefs stays host-neutral.
 2. **The payload pool is transient.** The message bytes are a type of their own
    (`KernelChannelPayloads`), attached beside the records and kept last in `KernelInstanceShared`.
    No snapshot ever saves them (section 10).
@@ -411,7 +414,7 @@ until umount, which is harmless (DESTROY or the daemon's exit frees them).
 shared area, so after fork parent and child share the offset and RELEASE is sent exactly once,
 by whoever drops the last hold. FLUSH is sent when a description is closed (Linux sends it on
 every `close` of a descriptor; our `KernelFileOps.close` only sees the last close of a
-description in one process; documented gap). Reads and writes always go to the daemon (all
+description in one process; documented gap). Reads and writes go to the daemon (all
 I/O behaves as `FOPEN_DIRECT_IO`); `getdents` is READDIR(PLUS) with the daemon's offsets,
 re-encoded as `linux_dirent64`.
 
@@ -426,7 +429,10 @@ INTERRUPT with `EAGAIN` gets it again; one that answers `ENOSYS` gets no more in
 required, is `-EIO` to the caller, as Linux. `/sys/fs/fuse/connections/N/abort` is out of scope.
 
 **mmap of FUSE files today.** The Linux worker maps only files with a host descriptor (else
-`ENODEV`); Windows copies the bytes. The design adds, in core's mmap path and for every file
+`ENODEV`): of a FUSE file, a passthrough open, which maps its backing file
+(`KernelFileOps.host_file`, `guest_resource_host_file`). Windows copies the bytes for a private
+mapping (for a passthrough open, read from the backing file); a shared mapping of a passthrough
+open is not served yet (see 90-known-defects.md). The design adds, in core's mmap path and for every file
 without a host mapping (tmpfs too, not FUSE-specific): `MAP_PRIVATE` and read-only `MAP_SHARED`
 are served by reading the file into an anonymous mapping (a snapshot of the contents at mmap
 time); writable `MAP_SHARED` answers `ENODEV`. With a page cache, shared mappings become
@@ -488,7 +494,7 @@ The backing file is open in the daemon's process; the client is another host pro
 connection's backing table records `{id, owner guest pid, owner host process, host handle}`, and
 a client that opens with passthrough imports the handle once into its own process, then wraps it
 as an ordinary host file (`host/posix/host_file.c` or `windows/host_file.c`) behind the FUSE
-file's `KernelFileOps`: read, write, `pread`, `pwrite`, `fsync` and mmap go straight to the host,
+file's `KernelFileOps`: read, write, `pread`, `pwrite` and mmap go straight to the host,
 with no daemon round trip and no copy through the channel. The import is the instance's, not a
 host primitive of each worker: `Instance.import_handle(instance, from_guest_pid, handle, &out)`,
 served by the instance broker (13-broker.md), which is also what SCM_RIGHTS will need. Workers do
@@ -502,10 +508,25 @@ offers `FUSE_PASSTHROUGH` there and a daemon that takes it up registers backing 
 (`tests/linux/fuse.c` checks it on both workers); where the member is NULL (macOS, Windows ARM64)
 BACKING_OPEN answers `EOPNOTSUPP` and libfuse serves the file's I/O itself. The connection side
 (offer, backing table, ids, `ENOMEM` past `KERNEL_FUSE_BACKING`) is tested with a stub import
-too (`tests/core/test_fuse_conn.c`). An OPEN reply's `backing_id` is recorded, but the open file
-does not use it yet: importing the backing handle at open and wrapping it as the open file (a
-host primitive of each worker, as the test-only import of 13-broker.md does) is the next step,
-and until then the daemon answers READ and WRITE of a passthrough open.
+too (`tests/core/test_fuse_conn.c`).
+
+A passthrough open (an OPEN or CREATE reply with `FOPEN_PASSTHROUGH`) imports the backing handle
+into the client's process when the reply arrives (`open_backing` in `core/fs/fuse/fusefs.c`:
+`kernel_fuse_backing_get`, `Instance.import_handle`, then `Instance.open_handle`, which makes it
+a host file of the worker's kind; the test-only import of 13-broker.md uses the same member).
+Each process imports its own copy: a fork child on the Linux worker inherits its parent's, which
+`after_fork` passes on to the host file. The FUSE file keeps its record (fh, the shared offset,
+the holders) and does its I/O on the backing file: `pread`/`pwrite` at the given offset, `read`
+and `write` at the record's offset, never the host file's own, which it shares with the daemon's
+descriptor. `O_APPEND`, `SEEK_END` and `fstat`'s size and blocks take the backing file's size, as
+Linux's inode does after a passthrough write. A mapping maps the backing file
+(`KernelFileOps.host_file`). Closing the description in a process closes that process's copy;
+RELEASE still goes to the daemon after the last hold; BACKING_CLOSE drops only the daemon's
+record, not the copies the clients hold. An unknown `backing_id` fails the open with `EIO`, and a
+failed import with the import's error. `tests/linux/fuse.c` reads, writes and maps a passthrough
+file in two processes on both workers and checks that no READ or WRITE reached the daemon and
+that the bytes are in the host file. Still open (90-known-defects.md): the daemon must keep its
+descriptor open while clients open the file, where Linux takes a reference at BACKING_OPEN.
 
 ## 10. Snapshot
 

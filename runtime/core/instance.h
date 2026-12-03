@@ -13,6 +13,7 @@
 // Operations return what the system call returns: a value, or a negative Linux errno.
 
 #include "channel.h"
+#include "fd_table.h"
 #include "fs/fuse/conn.h"
 #include "host_sync.h"
 #include "mount_space.h"
@@ -66,6 +67,11 @@ struct Instance {
     // refactor/12-fuse.md, section 9) is then not offered, and FUSE_DEV_IOC_BACKING_OPEN fails
     // with EOPNOTSUPP.
     int (*import_handle)(Instance *instance, int32_t from_guest_pid, int64_t handle, int64_t *out);
+    // Makes `handle`, a host handle this process owns (what import_handle gives), an open file of
+    // the host's own kind (GUEST_FILE_NATIVE) with open flags `kflags` (KOPEN_*: the access mode
+    // and status flags): what FUSE passthrough does its I/O with (refactor/12-fuse.md, section
+    // 9). Takes `handle` in every case. 0 or a negative Linux errno. Set with import_handle.
+    int (*open_handle)(Instance *instance, int64_t handle, uint64_t kflags, GuestFdResource *out);
     // signal_send and shared_object (ARCHITECTURE.md) join when their callers move here: the
     // macOS worker's signals with its remote implementation, SysV IPC with 7.3.
 };
