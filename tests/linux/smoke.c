@@ -14,6 +14,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <pthread.h>
 #include <setjmp.h>
@@ -490,10 +491,16 @@ static int hold_lock_briefly(const char *path) {
     return 1;
 }
 
+// Locks hold between processes, so the file they are on is one that every process of the test
+// opens: it is below SMOKE_SHARED_DIR when that is set, else below /tmp. A runtime whose /tmp is
+// not one file system for all of its processes (the Windows worker's is a tmpfs of each process)
+// runs the test with a shared directory there.
 static void check_locks(void) {
-    char base[] = "/tmp/smoke-lock.XXXXXX", path[64];
+    const char *shared = getenv("SMOKE_SHARED_DIR");
+    char base[PATH_MAX], path[PATH_MAX + 8];
+    snprintf(base, sizeof(base), "%s/smoke-lock.XXXXXX", shared && *shared ? shared : "/tmp");
     if (!mkdtemp(base)) {
-        report("lock-directory", 0, "mkdtemp below /tmp");
+        report("lock-directory", 0, "mkdtemp below the shared directory");
         return;
     }
     snprintf(path, sizeof(path), "%s/file", base);
@@ -547,6 +554,8 @@ static void check_locks(void) {
     lock_taken_fd = ends[1];
     pid_t pid = fork();
     if (pid == 0) _exit(hold_lock_briefly(path) ? 0 : 1);
+    // Only the child writes: a child that ends without the lock ends the read with nothing.
+    close(ends[1]);
     char byte = 0;
     int signalled = read(ends[0], &byte, 1) == 1;
     int rw = open(path, O_RDWR);
@@ -559,7 +568,6 @@ static void check_locks(void) {
     report("fcntl-setlkw", signalled && waited && elapsed_ms >= 20 && exit_status(pid) == 0, "F_SETLKW did not wait");
     close(rw);
     close(ends[0]);
-    close(ends[1]);
     close(other);
     unlink(path);
     rmdir(base);

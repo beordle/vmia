@@ -5,10 +5,13 @@
 #include "../core/check.h"
 #include "abi_wire.h"
 #include "errno_map.h"
+#include "file_lock.h"
 #include "sys_file.h"
+#include "sys_signal.h"
 #include "windows/dir_fs.h"
 #include "windows/host_file.h"
 #include "windows/host_pipe.h"
+#include "windows/threads.h"
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -494,7 +497,201 @@ static void test_pipe(void) {
     close_fd(fds[0]);
 }
 
-int main(void) {
+// ---- Advisory locks between processes ---------------------------------------------------------
+//
+// A second process is this program again (`--lock-child SCENARIO PARENT_PID [RECORD]`), which
+// opens the parent's locked file (or adopts the parent's open file description, as a fork child
+// does) and locks it through the Windows file's own operations.
+
+enum { LOCK_CHILD_HOLD_MS = 300, LOCK_CHILD_LONG_HOLD_MS = 2000 };
+
+static void locked_file_path(DWORD parent, wchar_t path[MAX_PATH]) {
+    wchar_t temporary[MAX_PATH];
+    GetTempPathW(MAX_PATH, temporary);
+    _snwprintf(path, MAX_PATH, L"%lsvmia-host-fs-%lu\\locked", temporary, parent);
+}
+
+static void held_event_name(DWORD parent, wchar_t name[64]) {
+    _snwprintf(name, 64, L"Local\\vmia-test-lock-held-%lu", parent);
+}
+
+static int64_t fcntl_lock(int64_t fd, int command, int type, int64_t start, int64_t length, LinuxFlock *answer) {
+    uint64_t address = guest_alloc(sizeof(LinuxFlock));
+    *(LinuxFlock *)host(address) = (LinuxFlock){.type = (int16_t)type, .start = start, .len = length};
+    int64_t result = call(GUEST_FCNTL, (uint64_t)fd, (uint64_t)command, address, 0, 0);
+    if (answer) memcpy(answer, host(address), sizeof(*answer));
+    return result;
+}
+
+static int child_lock(const GuestFdResource *file, int command, int type, int64_t start, int64_t length,
+                      LinuxFlock *answer) {
+    LinuxFlock request = {.type = (int16_t)type, .start = start, .len = length};
+    int result = file->ops->lock(file->metadata, command, &request);
+    if (answer) *answer = request;
+    return result;
+}
+
+// The child's side. Its exit status is 0, or the bits of the checks that failed.
+static int lock_child(int argc, char **argv) {
+    if (argc < 4) return 0x100;
+    const char *scenario = argv[2];
+    DWORD parent = strtoul(argv[3], NULL, 10);
+    GuestFdResource file;
+    if (!strcmp(scenario, "shared")) {
+        // The parent's open file description, as a fork child gets it.
+        if (argc < 8) return 0x100;
+        WindowsFileRecord record = {.handle = strtoull(argv[4], NULL, 16), .flags = strtoull(argv[5], NULL, 16),
+                                    .properties = (uint32_t)strtoul(argv[6], NULL, 16),
+                                    .description = strtoull(argv[7], NULL, 16)};
+        if (windows_file_adopt(&record, NULL, &file)) return 0x200;
+        int failed = 0;
+        // It holds the parent's flock lock already, and can give it up for both.
+        if (file.ops->flock(file.metadata, LINUX_LOCK_EX | LINUX_LOCK_NB) != 0) failed |= 1;
+        if (file.ops->flock(file.metadata, LINUX_LOCK_UN) != 0) failed |= 2;
+        return failed;
+    }
+    wchar_t path[MAX_PATH];
+    locked_file_path(parent, path);
+    HANDLE handle = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                NULL, OPEN_EXISTING, 0, NULL);
+    if (handle == INVALID_HANDLE_VALUE || windows_file_open(handle, KOPEN_RDWR, 0, NULL, NULL, &file)) return 0x200;
+    if (!strcmp(scenario, "see")) {
+        // The parent holds a write lock on bytes 0..9 and an exclusive flock lock.
+        int failed = 0;
+        LinuxFlock answer;
+        if (child_lock(&file, LINUX_F_GETLK, LINUX_F_RDLCK, 5, 1, &answer) != 0 || answer.type != LINUX_F_WRLCK ||
+            answer.start != 0 || answer.len != 10 || answer.pid != (int32_t)parent)
+            failed |= 1;
+        if (child_lock(&file, LINUX_F_SETLK, LINUX_F_RDLCK, 9, 1, NULL) != -LINUX_EAGAIN) failed |= 2;
+        // This lock stays when the child ends: the parent finds it gone with its holder.
+        if (child_lock(&file, LINUX_F_SETLK, LINUX_F_WRLCK, 10, 5, NULL) != 0) failed |= 4;
+        if (file.ops->flock(file.metadata, LINUX_LOCK_SH | LINUX_LOCK_NB) != -LINUX_EAGAIN) failed |= 8;
+        if (child_lock(&file, LINUX_F_OFD_GETLK, LINUX_F_WRLCK, 20, 0, &answer) != 0 || answer.type != LINUX_F_UNLCK)
+            failed |= 16;
+        return failed;
+    }
+    if (!strcmp(scenario, "hold") || !strcmp(scenario, "long-hold")) {
+        // Holds a write lock on the whole file a while, and ends without unlocking or closing.
+        if (child_lock(&file, LINUX_F_SETLK, LINUX_F_WRLCK, 0, 0, NULL) != 0) return 1;
+        wchar_t name[64];
+        held_event_name(parent, name);
+        HANDLE held = OpenEventW(EVENT_MODIFY_STATE, FALSE, name);
+        if (!held || !SetEvent(held)) return 2;
+        Sleep(!strcmp(scenario, "hold") ? LOCK_CHILD_HOLD_MS : LOCK_CHILD_LONG_HOLD_MS);
+        ExitProcess(0);
+    }
+    return 0x100;
+}
+
+static HANDLE start_lock_child(const char *arguments) {
+    wchar_t program[MAX_PATH], command[MAX_PATH + 256];
+    GetModuleFileNameW(NULL, program, MAX_PATH);
+    _snwprintf(command, MAX_PATH + 256, L"\"%ls\" --lock-child %hs", program, arguments);
+    STARTUPINFOW startup = {.cb = sizeof(startup)};
+    PROCESS_INFORMATION started;
+    if (!CreateProcessW(program, command, NULL, NULL, TRUE, 0, NULL, NULL, &startup, &started)) return NULL;
+    CloseHandle(started.hThread);
+    return started.hProcess;
+}
+
+static DWORD lock_child_status(HANDLE child) {
+    DWORD status = 0xdead;
+    if (child && WaitForSingleObject(child, 10000) == WAIT_OBJECT_0) GetExitCodeProcess(child, &status);
+    if (child) CloseHandle(child);
+    return status;
+}
+
+static KernelTask *interrupted;
+
+static DWORD WINAPI interrupt_later(void *argument) {
+    (void)argument;
+    Sleep(100);
+    kernel_signal_queue_post(&interrupted->pending, &(LinuxSignalfdSiginfo){.ssi_signo = 10, .ssi_code = LINUX_SI_TKILL});
+    windows_thread_interrupt(interrupted);
+    return 0;
+}
+
+static void test_locks_between_processes(void) {
+    char arguments[256];
+    DWORD self = GetCurrentProcessId();
+    int64_t fd = open_path("/locked", KOPEN_RDWR | KOPEN_CREAT);
+    int64_t other = open_path("/locked", KOPEN_RDWR);
+    CHECK(fd >= 0 && other >= 0);
+    CHECK_EQ(write_text((int)fd, "0123456789abcdefghij"), 20);
+
+    // Another process sees a record lock and a flock lock, with the holder's pid; its own lock
+    // goes when it ends.
+    CHECK_EQ(fcntl_lock(fd, LINUX_F_SETLK, LINUX_F_WRLCK, 0, 10, NULL), 0);
+    CHECK_EQ(call(GUEST_FLOCK, (uint64_t)fd, LINUX_LOCK_EX, 0, 0, 0), 0);
+    snprintf(arguments, sizeof(arguments), "see %lu", self);
+    CHECK_EQ(lock_child_status(start_lock_child(arguments)), 0);
+    CHECK_EQ(fcntl_lock(other, LINUX_F_OFD_SETLK, LINUX_F_WRLCK, 10, 5, NULL), 0);
+    CHECK_EQ(fcntl_lock(other, LINUX_F_OFD_SETLK, LINUX_F_UNLCK, 10, 5, NULL), 0);
+    // The process's own locks: its POSIX locks merge, its descriptions conflict with each other.
+    CHECK_EQ(fcntl_lock(fd, LINUX_F_SETLK, LINUX_F_WRLCK, 10, 5, NULL), 0);
+    LinuxFlock answer;
+    CHECK_EQ(fcntl_lock(other, LINUX_F_OFD_GETLK, LINUX_F_RDLCK, 12, 1, &answer), 0);
+    CHECK_EQ(answer.type, LINUX_F_WRLCK);
+    CHECK_EQ(answer.start, 0);
+    CHECK_EQ(answer.len, 15);
+    CHECK_EQ(answer.pid, (int32_t)self);
+    CHECK_EQ(call(GUEST_FLOCK, (uint64_t)other, LINUX_LOCK_SH | LINUX_LOCK_NB, 0, 0, 0), -LINUX_EAGAIN);
+    CHECK_EQ(fcntl_lock(fd, LINUX_F_SETLK, LINUX_F_UNLCK, 0, 0, NULL), 0);
+
+    // A fork child shares the open file description: it holds its flock lock, and gives it up.
+    const GuestFdResource *resource = guest_fd_get(&table, (int)fd);
+    WindowsFileRecord record;
+    CHECK_EQ(windows_file_inherit(resource, &record), 1);
+    CHECK(record.description != 0);
+    snprintf(arguments, sizeof(arguments), "shared %lu %llx %llx %x %llx", self, (unsigned long long)record.handle,
+             (unsigned long long)record.flags, record.properties, (unsigned long long)record.description);
+    CHECK_EQ(lock_child_status(start_lock_child(arguments)), 0);
+    CloseHandle((HANDLE)(uintptr_t)record.handle);
+    CHECK_EQ(call(GUEST_FLOCK, (uint64_t)other, LINUX_LOCK_EX | LINUX_LOCK_NB, 0, 0, 0), 0);
+    CHECK_EQ(call(GUEST_FLOCK, (uint64_t)other, LINUX_LOCK_UN, 0, 0, 0), 0);
+
+    // F_SETLKW waits for another process's lock, which goes when its holder ends; the file can be
+    // read and written meanwhile, as the locks are advisory.
+    wchar_t name[64];
+    held_event_name(self, name);
+    HANDLE held = CreateEventW(NULL, FALSE, FALSE, name);
+    snprintf(arguments, sizeof(arguments), "hold %lu", self);
+    HANDLE child = start_lock_child(arguments);
+    CHECK_EQ(WaitForSingleObject(held, 10000), WAIT_OBJECT_0);
+    CHECK_EQ(fcntl_lock(fd, LINUX_F_SETLK, LINUX_F_RDLCK, 0, 1, NULL), -LINUX_EAGAIN);
+    CHECK_EQ(call(GUEST_PWRITE, (uint64_t)fd, guest_string("X"), 1, 0, 0), 1);
+    CHECK_EQ(call(GUEST_PREAD, (uint64_t)fd, guest_alloc(4), 4, 0, 0), 4);
+    ULONGLONG start = GetTickCount64();
+    CHECK_EQ(fcntl_lock(fd, LINUX_F_SETLKW, LINUX_F_WRLCK, 0, 0, NULL), 0);
+    CHECK(GetTickCount64() - start >= LOCK_CHILD_HOLD_MS / 2);
+    CHECK_EQ(lock_child_status(child), 0);
+    CHECK_EQ(fcntl_lock(fd, LINUX_F_SETLK, LINUX_F_UNLCK, 0, 0, NULL), 0);
+
+    // A signal the waiting thread can take ends the wait with EINTR.
+    static KernelProcess process;
+    static WindowsGuestThread thread;
+    process.pid = (int32_t)self;
+    windows_threads_start(&thread, &process);
+    kernel_current = interrupted = &thread.task;
+    snprintf(arguments, sizeof(arguments), "long-hold %lu", self);
+    child = start_lock_child(arguments);
+    CHECK_EQ(WaitForSingleObject(held, 10000), WAIT_OBJECT_0);
+    HANDLE poster = CreateThread(NULL, 0, interrupt_later, NULL, 0, NULL);
+    start = GetTickCount64();
+    CHECK_EQ(fcntl_lock(fd, LINUX_F_SETLKW, LINUX_F_WRLCK, 0, 0, NULL), -LINUX_EINTR);
+    CHECK(GetTickCount64() - start < LOCK_CHILD_LONG_HOLD_MS / 2);
+    WaitForSingleObject(poster, INFINITE);
+    CloseHandle(poster);
+    kernel_current = NULL;
+    windows_thread_remove(&thread);
+    CHECK_EQ(lock_child_status(child), 0);
+    CloseHandle(held);
+    close_fd(fd);
+    close_fd(other);
+}
+
+int main(int argc, char **argv) {
+    if (argc > 1 && !strcmp(argv[1], "--lock-child")) return lock_child(argc, argv);
     setup();
     test_read_write();
     test_open_errors();
@@ -503,6 +700,7 @@ int main(void) {
     test_attributes();
     test_directories();
     test_pipe();
+    test_locks_between_processes();
     guest_fd_table_close_all(&table);
     windows_dir_fs_destroy(&fs);
     remove_tree(host_root);

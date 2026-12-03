@@ -9,3 +9,9 @@ link
 rename
 readdir
 cleanup
+# Reached since the lock checks no longer hang: a signal does not stop a thread that computes
+# without system calls, and execve fails (EBUSY) in a process with several threads.
+kick-pthread-kill
+kick-process-signal
+execve-threads
+execve-threads-from-thread

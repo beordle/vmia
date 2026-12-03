@@ -669,7 +669,7 @@ static int64_t sys_flock(KernelFiles *files, const uint64_t args[6]) {
     int result = resource->ops && resource->ops->flock ? resource->ops->flock(resource->metadata, operation)
                                                        : -LINUX_ENOSYS;
     if (result == -LINUX_ENOSYS) {
-        int type = kind == LINUX_LOCK_SH ? LINUX_F_RDLCK : kind == LINUX_LOCK_EX ? LINUX_F_WRLCK : LINUX_F_UNLCK;
+        int type = kernel_flock_type(operation);
         int64_t start = 0, end = INT64_MAX;
         result = kernel_file_lock(lock_file_id(resource), file, 1,
                                   operation & LINUX_LOCK_NB ? KERNEL_LOCK_TRY : KERNEL_LOCK_WAIT, &type, &start,
@@ -693,29 +693,16 @@ static int lock_in_core(const GuestFdResource *resource, const GuestFileDescript
         base = status.size;
     }
     int64_t start, end;
-    if (__builtin_add_overflow(base, request->start, &start)) return -LINUX_EOVERFLOW;
-    if (request->len == 0) {
-        end = INT64_MAX;
-    } else if (request->len > 0) {
-        if (__builtin_add_overflow(start, request->len, &end)) return -LINUX_EOVERFLOW;
-    } else {
-        end = start;
-        start += request->len;
-    }
-    if (start < 0) return -LINUX_EINVAL;
+    int error = kernel_lock_range(request, base, &start, &end);
+    if (error) return error;
     int ofd = command >= LINUX_F_OFD_GETLK;
-    KernelLockMode mode = command == LINUX_F_GETLK || command == LINUX_F_OFD_GETLK ? KERNEL_LOCK_TEST
-                          : command == LINUX_F_SETLK || command == LINUX_F_OFD_SETLK ? KERNEL_LOCK_TRY
-                                                                                     : KERNEL_LOCK_WAIT;
+    KernelLockMode mode = kernel_lock_mode(command);
     int type = request->type;
     int result = kernel_file_lock(lock_file_id(resource), ofd ? file : NULL, 0, mode, &type, &start, &end, block);
     if (!result && mode == KERNEL_LOCK_TEST) {
-        request->type = (int16_t)type;
-        if (type != LINUX_F_UNLCK) {
-            // Every lock core/ records is an open file description's: Linux reports pid -1.
-            *request = (LinuxFlock){.type = (int16_t)type, .whence = 0, .start = start,
-                                    .len = end == INT64_MAX ? 0 : end - start, .pid = -1};
-        }
+        // Every lock core/ records is an open file description's: Linux reports pid -1.
+        KernelLockRecord conflict = {.start = start, .end = end, .pid = -1, .write = type == LINUX_F_WRLCK};
+        kernel_lock_report(request, type == LINUX_F_UNLCK ? NULL : &conflict);
     }
     return result;
 }
