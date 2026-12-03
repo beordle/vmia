@@ -12,7 +12,6 @@ void windows_events_init_hooks(GuestFdTable *files, KernelBlockHooks hooks);
 // The same, for a worker that locks for itself (the ARM64 worker, until it adopts KernelLocks): a
 // wait releases `fd_lock` exclusive and `memory_lock` shared, either of which may be NULL.
 void windows_events_init(GuestFdTable *files, SRWLOCK *fd_lock, SRWLOCK *memory_lock);
-int windows_events_is_virtual(GuestFdResource resource);
 // The process's epoll instances, for a restore to make them again (KernelSnapshotRestore.epolls).
 struct KernelEpollRegistry *windows_events_registry(void);
 void windows_events_notify(void);

@@ -1,6 +1,7 @@
 #include "fd_table.h"
 #include "errno_map.h"
 #include "file_lock.h"
+#include "lease.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -135,6 +136,7 @@ const GuestFdResource *guest_resource_host_file(const GuestFdResource *resource)
 void guest_file_release(GuestFileDescription *file) {
     if (--file->references) return;
     kernel_file_locks_release(file);
+    kernel_lease_release(file);
     if (file->on_destroy) file->on_destroy(file);
     guest_resource_close(file->resource);
     free(file);

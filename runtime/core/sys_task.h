@@ -41,8 +41,9 @@ typedef enum {
 } KernelTaskKind;
 
 // The arguments of clone (x86-64 56, AArch64 220) in `raw`, the architecture's order. Returns the
-// kind of task, or a negative Linux errno: EINVAL for a combination Linux refuses, ENOSYS for one
-// this kernel does not carry out (a thread with its own files, a process sharing memory).
+// kind of task, or a negative Linux errno: EINVAL for a combination Linux refuses, and for one
+// this kernel does not carry out (a thread with its own files, a process sharing memory without
+// CLONE_VFORK, namespaces), as a Linux kernel configured without it refuses it.
 int kernel_clone_decode(GuestMachine machine, const uint64_t raw[6], KernelCloneArgs *out);
 
 // fork and vfork (x86-64 57 and 58) as clone requests.
