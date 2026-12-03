@@ -22,13 +22,13 @@
 
 | 问题 | 位置 | 处理 |
 | --- | --- | --- |
-| Windows 两个 worker 都不向 guest 的信号处理函数投递信号。x64 只保存处置表和掩码，ARM64 连处置表都没有。排队的信号只能通过 signalfd 看到 | `windows/worker.c:984-1000`、`593-610`；`aarch64_worker.c` | 阶段 5.4。阶段 4b 把选信号和构造信号帧都收进 `core/` 和 `abi/`，阶段 5 的统一引擎在安全点调用 `kernel_signal_deliver`，Windows 随之获得信号投递 |
-| Windows x64 上带信号掩码的 `ppoll`、`epoll_pwait` 返回 `ENOSYS`，`pselect` 静默忽略掩码 | `GuestHost.exchange_signal_mask` 未设置；`linux.c:770`、`817` | 阶段 4b 消除 |
+| ~~Windows 两个 worker 都不向 guest 的信号处理函数投递信号。x64 只保存处置表和掩码，ARM64 连处置表都没有。排队的信号只能通过 signalfd 看到~~ | `windows/worker.c:984-1000`、`593-610`；`aarch64_worker.c` | 已消除：两个 worker 在 syscall 出口调用 `kernel_syscall_exit`，帧在 `abi/x86_64`、`abi/aarch64` 的 `signal_frame.c`；别的线程收下的信号经 `windows_thread_interrupt` 打断可中断的等待 |
+| ~~Windows x64 上带信号掩码的 `ppoll`、`epoll_pwait` 返回 `ENOSYS`，`pselect` 静默忽略掩码~~ | `GuestHost.exchange_signal_mask` 未设置；`linux.c:770`、`817` | 已消除：掩码由 core 交换（`kernel_signal_swap_mask`） |
 | macOS 上信号掩码存了两份，`exchange_signal_mask` 只更新其中一份 | `darwin_guest.c:80` 和 `fixed_native.c:55`；`darwin_guest.c:2763` | 阶段 2.3 消除 |
-| 进程级待决信号每个信号只有一个槽位，实时信号不排队（影子引擎的线程级队列除外） | `core/signal.h` 的 `KernelSignalState` | 阶段 4b 把队列统一到 `core/` 时一并处理 |
+| ~~进程级待决信号每个信号只有一个槽位，实时信号不排队（影子引擎的线程级队列除外）~~ | `core/signal.h` 的 `KernelSignalState` | 已消除：`KernelSignalQueue`，实时信号先进先出 |
 | 发给其他进程的实时信号被静默丢弃 | `darwin_guest.c:2745`、`fixed_native.c:1118` | 单独修 |
 | macOS 的 `GUEST_KILL` 忽略 tid 参数 | `darwin_guest.c:2735-2738` | 阶段 4b 消除 |
-| x86-64 没有路由 `rt_sigtimedwait`、`rt_sigqueueinfo`；`rt_sigreturn`、`sigaltstack`、`rt_sigpending`、`rt_sigsuspend`、`pause` 只在提供 `KernelProcess.abi` 和 `host` 的 worker（目前是 Linux）上可用，其余返回 `ENOSYS` | `core/linux.c` 的 x86-64 分发表；`core/sys_signal.c` 的 `delivers` | 阶段 2.9 的描述表让两个架构共用同一组处理函数；阶段 5.4 在 Windows 上生效 |
+| ~~x86-64 没有路由 `rt_sigtimedwait`、`rt_sigqueueinfo`；`rt_sigreturn`、`sigaltstack`、`rt_sigpending`、`rt_sigsuspend`、`pause` 只在提供 `KernelProcess.abi` 和 `host` 的 worker（目前是 Linux）上可用，其余返回 `ENOSYS`~~ | `core/linux.c` 的 x86-64 分发表；`core/sys_signal.c` 的 `delivers` | 已消除：两个架构都路由到 core（`kernel_sigtimedwait`、`kernel_rt_sigqueueinfo`） |
 | 只在 syscall 出口投递：在纯计算循环里的线程收不到信号，直到它下一次进入 syscall | `core/sys_signal.h` 的 `kernel_syscall_exit`；Linux worker 没有让运行中线程回到安全点的手段 | 引擎的 `kick`（阶段 5）：宿主信号处理函数把线程引到安全点，与快照共用 |
 | 阻塞调用开始前的竞态：`blocking_syscall` 检查完可投递信号、到宿主调用真正睡下之间到达的、由别的线程收下的进程级信号，不会打断这次调用 | `linux/worker.c` 的 `blocking_syscall` | 同上：`kick` 让收下信号的宿主线程把信号转给正在阻塞的线程 |
 | guest 的 `SIGSEGV`、`SIGBUS`、`SIGILL`、`SIGFPE`、`SIGTRAP` 处理函数不会运行，无论信号是故障还是别人发来的：这五个信号的宿主处置归引擎 | `linux/shadow.c` 的 `on_fault`，`linux/worker.c` 的 `engine_signal` | 阶段 4b 的 `kernel_fault`：引擎把故障和外来的这五个信号都交给 core |
@@ -49,13 +49,15 @@
 | 问题 | 位置 | 处理 |
 | --- | --- | --- |
 | aarch64 上 `clone` 一律转成 `GUEST_FORK`，后端必须自己拦截线程创建；`exit` 和 `exit_group` 不区分 | `linux.c:1223`、`1118` | 阶段 4d 消除 |
-| x86-64 上 `fork`、`vfork`（57、58）没有路由 | `core/linux.c` | 阶段 4f 消除路由；Windows 的 `fork` 本身单独立项 |
+| ~~x86-64 上 `fork`、`vfork`（57、58）没有路由~~ | `core/linux.c` | 已消除。Windows x64 的 `fork` 已实现（`windows/fork.c` 的快照，见下一行） |
 | Windows ARM64 创建线程时不保存 `CLONE_CHILD_CLEARTID`，忽略 `PARENT_SETTID` 和 `CHILD_SETTID`，`pthread_join` 可能挂起（待确认） | `aarch64_worker.c:521-540` | 阶段 4d 消除 |
 | Windows ARM64 在一把全局锁下执行阻塞的标准输入读取，会卡住所有线程 | `aarch64_worker.c:322-334`、`516-560` | 阶段 3b 走 `KernelBlockHooks` 后消除 |
 | Windows x64 的线程退出不处理 robust list | `windows/worker.c:1433` | 阶段 4d 消除 |
 | 影子引擎在 `execve` 和 `fork` 前不检查线程数（待确认是否有别处保证） | `fixed_native.c:1428-1461`、`1480-1501` | 阶段 4f 在 `core/` 统一检查 |
 | ~~路径 1/3/4 的 `execve` 进入影子引擎时仍持有进程锁，且运行在 64 KiB 的调度栈上~~：必然死锁 | `worker.c:1448`、`fixed_native.c:1705` | 阶段 1.4 已修正 |
-| Windows 的 `getppid` 固定返回 1；线程号从 Windows 进程号开始递增 | `windows/worker.c:1351`、`1723`；`aarch64_worker.c:379`、`727` | 单独修 |
+| Windows ARM64 的 `getppid` 固定返回 1（x64 已改为父 worker 的 pid，`windows/children.c`）；线程号从 Windows 进程号开始递增 | `windows/worker.c:1351`、`1723`；`aarch64_worker.c:379`、`727` | 单独修 |
+| Windows `fork` 的限制：只有 x64 影子引擎能 `fork`（静态引擎把 guest 栈放在宿主线程栈上，ARM64 没有快照）；子进程只继承管道、宿主文件和标准流，socket、rootfs 镜像里的 fd、eventfd、timerfd、epoll 返回或变成已关闭；`execve` 只能执行 `/proc/self/exe` 和替换程序；`wait4` 的 `rusage` 全为零 | `windows/worker.c` 的 `snapshot_files`、`exec_file`；`windows/children.c` | 阶段 7 的作用域清单（7.1）和实例级对象（7.3）；`execve` 任意程序要等 Windows worker 接入挂载表 |
+| core 的 futex 等待不可中断：等在 futex 上的线程要等超时或被唤醒才看到信号 | `core/futex.c` | 改用 `kernel_blocker_wait_interruptible` |
 | ~~`run --instance` 加 `ELFRUN_FIXED_NATIVE=1` 返回 `EINVAL`~~ | `macos/instance.c:198-200` | 阶段 1.3 已消除（该选项删除） |
 
 ## 文件

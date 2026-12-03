@@ -22,7 +22,7 @@ WSL 1 is the closer reference for delegation. It hosts unmodified ELFs and trans
 | Execution and memory | ELF and TLS ABI, syscall entry, Linux page protections, fixed mappings, JIT visibility | Host threads and virtual memory. Adapt page granularity and executable mappings in each worker. |
 | Filesystem and FD I/O | Root and mount lookup, Linux symlinks and metadata, FD numbers, shared open descriptions and close-on-exec | Host-backed files and directories for mounted paths, with small synthetic `/proc`, `/sys` and `/dev` surfaces driven by workloads. |
 | Sockets and events | Linux address and option structures, errors, descriptor lifetime and epoll semantics | Host TCP/UDP and local sockets. Integrate socket readiness with epoll, kqueue or Windows I/O alongside pipes, eventfd and timers. |
-| Processes, threads and signals | `clone`, `execve`, wait status, TLS, futex keys and signal masks/delivery | Host processes, threads and wait primitives. Keep Windows `fork` semantics as a separate compatibility task. |
+| Processes, threads and signals | `clone`, `execve`, wait status, TLS, futex keys and signal masks/delivery | Host processes, threads and wait primitives. Windows `fork` rebuilds the parent from a snapshot in a new worker (x64 shadow engine). |
 | Time, entropy and CPU information | Linux clock IDs, auxv, vDSO symbol versions and output layouts | Host clocks and randomness, with Linux clock semantics and CPU data limited to what the backend supports. |
 | Graphics | Guest display protocol, buffer formats and synchronization | Host presentation and GPU APIs behind the display protocol used by the application. |
 

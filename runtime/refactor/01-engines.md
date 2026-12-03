@@ -97,7 +97,7 @@ const ExecHooks *exec_hooks(void);
 与早先草稿的差别，以及原因：
 
 - **没有 `host_enter`、`host_leave`。** 它们只在后端自己的 syscall 分发里调用（`worker.c` 的 `dispatch_syscall`、`fixed_native.c` 的分发），内核层从不调用，不属于后端对内核的接口。
-- **增加了 `thread_signal_pending` 和 `translates_all`。** `darwin_guest.c` 原来直接调用 `fixed_native_has_thread_pending()`（三处阻塞等待）和 `fixed_native_active()`（`is_translated_memory`），不收进钩子就去不掉对 `fixed_native.h` 的依赖。前者在阶段 2 移入任务的信号状态，后者在阶段 5 成为 `Engine` 的能力标志。
+- **增加了 `thread_signal_pending` 和 `translates_all`。** `darwin_guest.c` 原来直接调用 `fixed_native_has_thread_pending()`（三处阻塞等待）和 `fixed_native_active()`（`is_translated_memory`），不收进钩子就去不掉对 `fixed_native.h` 的依赖。前者在阶段 2 移入任务的信号状态，后者在阶段 5 成为 `Engine` 的能力标志。（`thread_signal_pending` 已删除：线程信号在 `KernelTask` 的队列里。）
 
 **注册时机：后端激活时，而不是在 `main` 里注册一次。** macOS 的执行路径会在运行时切换：路径 1 到 4 的进程 `execve` 时可以进入 `fixed_native_run`（`worker.c` 的 `replace_program` 和 `run_guest`）。所以：
 

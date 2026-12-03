@@ -96,19 +96,18 @@ typedef enum {
 
 **完成标准。** 7.1 的测试里豁免名单只剩 `timerfd`（如果决定暂缓）和有明确理由的条目。
 
-### 7.4 为 Windows 多进程留出的接缝
+### 7.4 Windows 多进程
 
-本计划不实现 Windows 的 `fork`。但到这里，它需要的东西已经可以列成一张清单，而不是一个模糊的"大工程"：
+Windows x64 的 `fork` 已经实现（影子引擎），不走 `HostProc.fork`，而是快照：父进程把自己写进一个匿名 section（`windows/fork.c`），以 `elfrun --fork SECTION` 启动新的 worker，子进程在同样的地址上重建 guest 内存、寄存器、fd、信号处置和 worker 的记账。guest 内存全部分配在 `windows_guest_alloc` 的专用地址区间里，所以父进程用过的地址在子进程里一定空着。`vfork` 是延后的 `fork`：子进程在父进程的线程上运行，到 `execve` 或退出时才生成真正的进程，系统调用经 `GuestAbi.syscall_restart` 在新进程里重做（`core/vfork.c` 与 Linux 共用）。
+
+还缺的东西：
 
 | 需要的东西 | 现状 |
 | --- | --- |
-| 复制地址空间 | 需要新写：`HostProc.fork` 的 Win32 实现。区域表在 `core/mm.c`（阶段 4e），可以逐区域复制 |
-| 复制 FD 表里的对象 | 7.1 的 `after_fork` 和作用域清单 |
-| 子进程里重建引擎 | 阶段 5 的 `Engine.reset` |
+| 复制 FD 表里的对象 | 管道（宿主命名管道，`windows/host_pipe.c`）、宿主文件、标准流已继承；其余对象要 7.1 的作用域清单 |
 | 实例级状态 | 7.2 的远程实现，需要一个 Win32 的 supervisor |
-| 管道、tmpfs 换成可共享的承载 | 7.3 的规则已经按 `can_fork` 选择 |
-
-把这张表写进 `runtime/ARCHITECTURE.md` 的"尚未实现的能力"一节。
+| tmpfs 换成可共享的承载 | 7.3 的规则按 `can_fork` 选择 |
+| ARM64 和静态引擎 | 没有快照；静态引擎的 guest 栈在宿主线程栈上，要先搬进 guest 区间 |
 
 ## 本阶段完成后的状态
 
