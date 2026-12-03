@@ -55,6 +55,9 @@ core/file_io.c
 core/fd_events.c
 core/socket.c
 core/process_table.c
+core/cred.c
+core/sys_cred.c
+core/owner.c
 core/channel.c
 core/mount_space.c
 core/sys_mount.c

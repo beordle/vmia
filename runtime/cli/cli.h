@@ -29,7 +29,7 @@ extern char g_containers_dir[PATH_MAX];
 void init_paths(void);
 void ensure_macos_elfrun(char out[PATH_MAX]);
 int run_x64_crossover(const char *rootfs, int cmdc, char **cmdv, int envc, char **envv,
-                      const char *workdir, const char *vol, int fakeroot);
+                      const char *workdir, const char *vol);
 
 // images.c
 int resolve_image(const char *spec, const char *req_platform, char rootfs_out[PATH_MAX], char plat_out[32]);

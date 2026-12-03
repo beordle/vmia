@@ -6,6 +6,7 @@
 // translation of NTSTATUS to Linux errnos; guest names as host names (core/namecodec.h in UTF-16);
 // and the attributes of an open handle as Linux reports them.
 
+#include "../core/owner.h"
 #include "../core/types.h"
 
 #define WIN32_LEAN_AND_MEAN
@@ -68,8 +69,9 @@ int nt_decode_name(const wchar_t *name, size_t length, char out[256]);
 int nt_attributes(HANDLE handle, DWORD *attributes);
 
 // stat(2) of an open handle of `type` (GetFileType): a disk file or directory with its real times,
-// sizes, index and volume; a pipe or a character device with only its type. Files belong to the
-// guest's user.
+// sizes, index and volume; a pipe or a character device with only its type. A file belongs to the
+// owner its attribute records (nt_owner_read), else to the standard user (--user), with the mode
+// the host's attributes give.
 int nt_stat(HANDLE handle, DWORD type, KernelStat *out);
 
 // statfs(2) of the volume an open disk handle is on.
@@ -79,6 +81,15 @@ int nt_statfs(HANDLE handle, KernelStatfs *out);
 // attributes. Needs FILE_READ_ATTRIBUTES and FILE_WRITE_ATTRIBUTES.
 int nt_set_mode(HANDLE handle, uint32_t mode);
 
+// The owner attribute of an open handle (FILE_READ_EA): 1 with *out, or 0 when it has none or the
+// host cannot say.
+int nt_owner_read(HANDLE handle, KernelOwner *out);
+// chown: records `uid`, `gid` and permission bits `mode` (07777) in the attribute (FILE_WRITE_EA).
+// -EPERM where the host keeps no attribute and the owner is not the standard user's.
+int nt_set_owner(HANDLE handle, uint32_t uid, uint32_t gid, uint32_t mode);
+// chmod: nt_set_mode, and the mode in the attribute (FILE_READ_EA, FILE_WRITE_EA,
+// FILE_READ_ATTRIBUTES and FILE_WRITE_ATTRIBUTES).
+int nt_chmod(HANDLE handle, uint32_t mode);
 // utimens: the access and modification times; one whose nsec is KERNEL_UTIME_OMIT stays.
 int nt_set_times(HANDLE handle, const KernelTimespec times[2]);
 

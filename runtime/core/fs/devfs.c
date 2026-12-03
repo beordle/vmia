@@ -5,6 +5,7 @@
 #include "../abi_wire.h"
 #include "../errno_map.h"
 #include "../fd_events.h"
+#include "../sys_process.h"
 #include "../task.h"
 #include "fuse/dev.h"
 
@@ -58,6 +59,12 @@ static int tun_path(const char *name) { return !strcmp(name, "net") ? 1 : !strcm
 enum { FUSE_INO = 108 };
 
 static int fuse_path(const char *name) { return !strcmp(name, "fuse"); }
+
+// /dev/tty is the caller's controlling terminal in the process table, where the host can open it
+// (KernelDevFs.open_terminal); otherwise the host's own.
+static int tty_path(const KernelDevFs *fs, const char *name) {
+    return fs->open_terminal && !strcmp(name, "tty") && kernel_terminal_controlling(kernel_current) != -LINUX_ENOSYS;
+}
 
 // Whether devfs defines `name` (a path below /dev) itself. The rest of /dev, terminals among
 // them, are the host's devices.
@@ -188,6 +195,13 @@ static int devfs_open(void *instance, KernelFsNode dir, const char *relative, ui
         return kernel_listing_open(fs, name, entries, 3, TUN_DIRECTORY_INO, LINUX_TMPFS_MAGIC, kflags, out);
     }
     if (tun_path(name) == 2) return -LINUX_ENODEV;
+    if (tty_path(fs, name)) {
+        if (kflags & KOPEN_DIRECTORY) return -LINUX_ENOTDIR;
+        int64_t terminal = kernel_terminal_controlling(kernel_current);
+        if (terminal < 0) return (int)terminal;
+        if (kflags & KOPEN_PATH) return -LINUX_ENOENT; // the host's /dev/tty itself
+        return fs->open_terminal((uint32_t)terminal, kflags | KOPEN_NOCTTY, out);
+    }
     if (fuse_path(name)) {
         if (kflags & KOPEN_DIRECTORY) return -LINUX_ENOTDIR;
         KernelTask *task = kernel_current;

@@ -417,12 +417,17 @@ static int copy_data(const KernelOverlayFs *fs, unsigned layer, const char *path
     return error;
 }
 
-// Gives `path` of the upper layer the mode and times of `status`.
+// Gives `path` of the upper layer the owner, mode and times of `status`. An upper layer that
+// cannot record an owner leaves the copy the standard user's (refactor/15-credentials.md).
 static int copy_attributes(const KernelOverlayFs *fs, const char *path, const KernelStat *status) {
     const KernelFsLayer *at = upper(fs);
     int error = 0;
     if (!is_type(status, MODE_LINK) && at->ops->chmod)
         error = at->ops->chmod(at->fs, at->root, path, status->mode & 07777, 1);
+    KernelStat copy;
+    if (!error && at->ops->chown && !at->ops->stat(at->fs, at->root, path, 1, &copy) &&
+        (copy.uid != status->uid || copy.gid != status->gid || (copy.mode & 07777) != (status->mode & 07777)))
+        (void)at->ops->chown(at->fs, at->root, path, status->uid, status->gid, status->mode & 07777, 1);
     KernelTimespec times[2] = {status->atime, status->mtime};
     if (!error && at->ops->utimens) error = at->ops->utimens(at->fs, at->root, path, times, 1);
     return error == -LINUX_EOPNOTSUPP ? 0 : error;
@@ -629,6 +634,7 @@ static uint32_t directory_poll_mask(void *object) {
 
 static int directory_statfs(void *object, KernelStatfs *out);
 static int directory_chmod(void *object, uint32_t mode);
+static int directory_chown(void *object, uint32_t uid, uint32_t gid, uint32_t mode);
 static int directory_utimens(void *object, const KernelTimespec times[2]);
 
 static int directory_fsync(void *object, int data_only) {
@@ -664,6 +670,7 @@ static const KernelFileOps directory_ops = {
     .statfs = directory_statfs,
     .fsync = directory_fsync,
     .chmod = directory_chmod,
+    .chown = directory_chown,
     .utimens = directory_utimens,
     .close = directory_close,
 };
@@ -723,19 +730,15 @@ static int overlay_open(void *instance, KernelFsNode node, const char *path, uin
     const KernelStat *status = &found.status;
     int path_only = (kflags & KOPEN_PATH) != 0;
     unsigned access = kflags & KOPEN_ACCMODE;
+    // core/ checked that the caller may (core/sys_file.c, "Permissions").
     if (is_directory(status)) {
         if (!path_only && (access != KOPEN_RDONLY || create)) return -LINUX_EISDIR;
-        if (!path_only && (error = kernel_fs_permitted(status->mode, status->uid, status->gid, KERNEL_ACCESS_READ)))
-            return error;
         return open_directory(fs, full, &found, kflags, out);
     }
     if ((kflags & KOPEN_DIRECTORY)) return -LINUX_ENOTDIR;
     int truncates = (kflags & KOPEN_TRUNC) && is_type(status, MODE_REGULAR);
     if (found.layer && !path_only && (access != KOPEN_RDONLY || truncates) && is_type(status, MODE_REGULAR)) {
-        // A change: the file is copied up, if the guest may change it at all. Devices and FIFOs
-        // open where they are, as on Linux.
-        unsigned wanted = KERNEL_ACCESS_WRITE | (access != KOPEN_WRONLY ? KERNEL_ACCESS_READ : 0);
-        if ((error = kernel_fs_permitted(status->mode, status->uid, status->gid, wanted))) return error;
+        // A change: the file is copied up. Devices and FIFOs open where they are, as on Linux.
         if ((error = copy_up(fs, full, truncates))) return error;
         found.layer = 0;
     }
@@ -931,6 +934,14 @@ static int change_mode(KernelOverlayFs *fs, const char *full, uint32_t mode) {
     return error ? error : at->ops->chmod(at->fs, at->root, full, mode, 1);
 }
 
+// chown of `full`, copied up first.
+static int change_owner(KernelOverlayFs *fs, const char *full, uint32_t uid, uint32_t gid, uint32_t mode) {
+    const KernelFsLayer *at = upper(fs);
+    if (!at->ops->chown) return -LINUX_EPERM;
+    int error = copy_up(fs, full, 0);
+    return error ? error : at->ops->chown(at->fs, at->root, full, uid, gid, mode, 1);
+}
+
 static int change_times(KernelOverlayFs *fs, const char *full, const KernelTimespec times[2]) {
     const KernelFsLayer *at = upper(fs);
     if (!at->ops->utimens) return -LINUX_EPERM;
@@ -949,6 +960,16 @@ static int overlay_chmod(void *instance, KernelFsNode node, const char *path, ui
     return change_mode(fs, full, mode);
 }
 
+static int overlay_chown(void *instance, KernelFsNode node, const char *path, uint32_t uid, uint32_t gid,
+                         uint32_t mode, int nofollow) {
+    (void)nofollow;
+    KernelOverlayFs *fs = instance;
+    char full[KERNEL_PATH_MAX];
+    Found found;
+    int error = resolve_existing(fs, node, path, full, &found);
+    return error ? error : change_owner(fs, full, uid, gid, mode);
+}
+
 static int overlay_utimens(void *instance, KernelFsNode node, const char *path, const KernelTimespec times[2],
                            int nofollow) {
     (void)nofollow;
@@ -964,6 +985,11 @@ static int directory_statfs(void *object, KernelStatfs *out) { return statfs_upp
 static int directory_chmod(void *object, uint32_t mode) {
     OverlayDir *dir = object;
     return dir->open_flags & KOPEN_PATH ? -LINUX_EBADF : change_mode(dir->fs, dir->path, mode);
+}
+
+static int directory_chown(void *object, uint32_t uid, uint32_t gid, uint32_t mode) {
+    OverlayDir *dir = object;
+    return change_owner(dir->fs, dir->path, uid, gid, mode);
 }
 
 static int directory_utimens(void *object, const KernelTimespec times[2]) {
@@ -1049,6 +1075,7 @@ const KernelFsOps kernel_overlayfs_ops = {
     .link = overlay_link,
     .symlink = overlay_symlink,
     .chmod = overlay_chmod,
+    .chown = overlay_chown,
     .utimens = overlay_utimens,
     .describe = overlay_describe,
     .node_of = overlay_node_of,

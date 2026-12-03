@@ -55,11 +55,16 @@ int worker_spawn(pid_t *pid, const char *worker, char *const argv[], int elf, in
             error = posix_spawn_file_actions_adddup2(&actions, copy, target);
         }
     }
-    char *environment[14], trace_environment[128];
+    char *environment[14], trace_environment[128], user_environment[64];
     size_t envc = 0;
-    const char *fakeroot = getenv("ELFRUN_FAKEROOT");
-    if (fakeroot && fakeroot[0] == '1' && fakeroot[1] == '\0')
-        environment[envc++] = "ELFRUN_FAKEROOT=1";
+    // The guest's identity (refactor/15-credentials.md), as the worker's start-up reads it.
+    const char *user = getenv("ELFRUN_USER");
+    if (user && *user && strlen(user) < sizeof(user_environment) - sizeof("ELFRUN_USER=")) {
+        snprintf(user_environment, sizeof(user_environment), "ELFRUN_USER=%s", user);
+        environment[envc++] = user_environment;
+    }
+    const char *allow_setuid = getenv("ELFRUN_ALLOW_SETUID");
+    if (allow_setuid && !strcmp(allow_setuid, "1")) environment[envc++] = "ELFRUN_ALLOW_SETUID=1";
     if (options & WORKER_TRACE) {
         const char *tv = getenv("ELFRUN_TRACE");
         snprintf(trace_environment, sizeof(trace_environment), "ELFRUN_TRACE=%s", (tv && *tv) ? tv : "1");

@@ -12,6 +12,8 @@ typedef struct KernelVfork {
     GuestContext *regs;        // at its clone call
     int32_t pid, tid;
     uint64_t signal_mask;
+    KernelCredentials cred; // the child's set*id calls are its own
+    int has_cred;
     LinuxSigAction actions[64];
     GuestFdTable files;
     void *host;
@@ -27,6 +29,8 @@ int kernel_vfork_start(KernelTask *task, GuestFdTable *files, void *host) {
         return -LINUX_ENOMEM;
     }
     parent->signal_mask = task->signal_mask;
+    parent->cred = task->cred;
+    parent->has_cred = task->has_cred;
     parent->pid = process->pid;
     parent->tid = task->tid;
     memcpy(parent->actions, process->actions, sizeof(parent->actions));
@@ -61,6 +65,8 @@ void *kernel_vfork_finish(KernelTask *task, GuestFdTable *files, int64_t *result
     memcpy(process->actions, parent->actions, sizeof(parent->actions));
     kernel_signal_route_all(process); // the child changed the host's routes with its dispositions
     task->signal_mask = parent->signal_mask;
+    task->cred = parent->cred;
+    task->has_cred = parent->has_cred;
     process->abi->context_load(task->regs, parent->regs);
     return release(parent);
 }

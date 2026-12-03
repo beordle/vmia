@@ -1,5 +1,6 @@
 #include "sysvipc.h"
 #include "errno_map.h"
+#include "sys_cred.h"
 #include "sys_process.h"
 
 #include <errno.h>
@@ -194,9 +195,29 @@ static void arena_unlock(void) {
     atomic_store_explicit(&g_arena->lock, 0u, memory_order_release);
 }
 
+// ipcperms: may the caller use an object as `flag` asks (its low nine bits: 0444 to read, 0222 to
+// write, or the bits a get asks for)? The owner's bits for its owner or creator, the group's for
+// a member of its group or its creator's, the others' else; CAP_IPC_OWNER grants all. 0 or -EACCES.
+static int ipc_permitted(const LinuxIpcPerm *p, unsigned flag) {
+    const KernelCredentials *cred = kernel_cred_current();
+    unsigned requested = (flag >> 6 | flag >> 3 | flag) & 7, granted = p->mode;
+    if (cred->euid == p->cuid || cred->euid == p->uid) granted >>= 6;
+    else if (kernel_cred_in_group(cred, p->cgid) || kernel_cred_in_group(cred, p->gid)) granted >>= 3;
+    if (requested & ~granted & 7 && !kernel_cred_capable(cred, KERNEL_CAP_IPC_OWNER)) return -LINUX_EACCES;
+    return 0;
+}
+
+// IPC_SET and IPC_RMID: the owner, the creator, or CAP_SYS_ADMIN. 0 or -EPERM.
+static int ipc_owner(const LinuxIpcPerm *p) {
+    const KernelCredentials *cred = kernel_cred_current();
+    return cred->euid == p->uid || cred->euid == p->cuid || kernel_cred_capable(cred, KERNEL_CAP_SYS_ADMIN)
+               ? 0
+               : -LINUX_EPERM;
+}
+
 static void init_perm(LinuxIpcPerm *p, int32_t key, uint32_t mode, uint16_t seq) {
-    uint32_t uid = guest_effective_uid();
-    uint32_t gid = guest_effective_gid();
+    uint32_t uid = kernel_cred_current()->euid;
+    uint32_t gid = kernel_cred_current()->egid;
     memset(p, 0, sizeof(*p));
     p->key = key;
     p->uid = p->cuid = uid;
@@ -214,10 +235,12 @@ static int64_t do_msgget(int32_t key, int32_t msgflg) {
         for (int i = 0; i < SYSV_MAX_MSGQ; ++i) {
             if (g_arena->msg[i].in_use && g_arena->msg[i].ds.msg_perm.key == key) {
                 int id = g_arena->msg[i].id;
+                LinuxIpcPerm perm = g_arena->msg[i].ds.msg_perm;
                 arena_unlock();
                 if ((msgflg & (LINUX_IPC_CREAT | LINUX_IPC_EXCL)) == (LINUX_IPC_CREAT | LINUX_IPC_EXCL))
                     return -LINUX_EEXIST;
-                return id;
+                int error = ipc_permitted(&perm, (unsigned)msgflg & 0777u);
+                return error ? error : id;
             }
         }
         if (!(msgflg & LINUX_IPC_CREAT)) { arena_unlock(); return -LINUX_ENOENT; }
@@ -249,7 +272,10 @@ static int64_t do_msgctl(const GuestMemory *m, int id, int cmd, uint64_t buf_add
     arena_lock();
     SysvMsgSlot *q = find_msg_locked(id);
     if (!q) { arena_unlock(); return -LINUX_EINVAL; }
-    int64_t ret = 0;
+    int64_t ret = cmd == LINUX_IPC_RMID || cmd == LINUX_IPC_SET ? ipc_owner(&q->ds.msg_perm)
+                  : cmd == LINUX_IPC_STAT                       ? ipc_permitted(&q->ds.msg_perm, 0444)
+                                                                : 0;
+    if (ret) { arena_unlock(); return ret; }
     if (cmd == LINUX_IPC_RMID) {
         memset(q, 0, sizeof(*q));
     } else if (cmd == LINUX_IPC_STAT) {
@@ -287,6 +313,8 @@ static int64_t do_msgsnd(const KernelSysvIpcHost *host, int id, uint64_t msgp, s
         arena_lock();
         SysvMsgSlot *q = find_msg_locked(id);
         if (!q) { arena_unlock(); return -LINUX_EINVAL; }
+        int error = ipc_permitted(&q->ds.msg_perm, 0222);
+        if (error) { arena_unlock(); return error; }
         if (q->count < SYSV_MAX_MSGS && q->ds.msg_cbytes + msgsz <= q->ds.msg_qbytes) {
             SysvMsgItem *it = &q->items[q->count++];
             it->mtype = mtype;
@@ -313,6 +341,8 @@ static int64_t do_msgrcv(const KernelSysvIpcHost *host, int id, uint64_t msgp, s
         arena_lock();
         SysvMsgSlot *q = find_msg_locked(id);
         if (!q) { arena_unlock(); return -LINUX_EINVAL; }
+        int error = ipc_permitted(&q->ds.msg_perm, 0444);
+        if (error) { arena_unlock(); return error; }
         int pick = -1;
         if (msgtyp == 0) {
             if (q->count > 0) pick = 0;
@@ -368,9 +398,12 @@ static int64_t do_semget(int32_t key, int32_t nsems, int32_t semflg) {
             if (g_arena->sem[i].in_use && g_arena->sem[i].ds.sem_perm.key == key) {
                 int id = g_arena->sem[i].id;
                 uint64_t cur_n = g_arena->sem[i].ds.sem_nsems;
+                LinuxIpcPerm perm = g_arena->sem[i].ds.sem_perm;
                 arena_unlock();
                 if ((semflg & (LINUX_IPC_CREAT | LINUX_IPC_EXCL)) == (LINUX_IPC_CREAT | LINUX_IPC_EXCL))
                     return -LINUX_EEXIST;
+                int error = ipc_permitted(&perm, (unsigned)semflg & 0777u);
+                if (error) return error;
                 if (nsems > 0 && (uint64_t)nsems > cur_n) return -LINUX_EINVAL;
                 return id;
             }
@@ -405,7 +438,9 @@ static int64_t do_semctl(const GuestMemory *m, int id, int semnum, int cmd, uint
     arena_lock();
     SysvSemSlot *s = find_sem_locked(id);
     if (!s) { arena_unlock(); return -LINUX_EINVAL; }
-    int64_t ret = 0;
+    int64_t ret = cmd == LINUX_IPC_RMID || cmd == LINUX_IPC_SET ? ipc_owner(&s->ds.sem_perm)
+                  : ipc_permitted(&s->ds.sem_perm, cmd == LINUX_SEM_SETVAL || cmd == LINUX_SEM_SETALL ? 0222 : 0444);
+    if (ret) { arena_unlock(); return ret; }
     switch (cmd) {
     case LINUX_IPC_RMID:
         memset(s, 0, sizeof(*s));
@@ -502,6 +537,10 @@ static int64_t do_semop(const KernelSysvIpcHost *host, int id, uint64_t sops_add
         arena_lock();
         SysvSemSlot *s = find_sem_locked(id);
         if (!s) { arena_unlock(); return -LINUX_EINVAL; }
+        int alters = 0;
+        for (size_t i = 0; i < nsops; ++i) alters |= sops[i].sem_op != 0;
+        int error = ipc_permitted(&s->ds.sem_perm, alters ? 0222 : 0444);
+        if (error) { arena_unlock(); return error; }
         int32_t trial[SYSV_MAX_NSEMS];
         memcpy(trial, s->val, sizeof(trial));
         int ok = 1, nowait = 0, bad_num = 0;
@@ -551,9 +590,12 @@ static int64_t do_shmget(int32_t key, size_t size, int32_t shmflg) {
                 g_arena->shm[i].ds.shm_perm.key == key) {
                 int id = g_arena->shm[i].id;
                 uint64_t cur_sz = g_arena->shm[i].ds.shm_segsz;
+                LinuxIpcPerm perm = g_arena->shm[i].ds.shm_perm;
                 arena_unlock();
                 if ((shmflg & (LINUX_IPC_CREAT | LINUX_IPC_EXCL)) == (LINUX_IPC_CREAT | LINUX_IPC_EXCL))
                     return -LINUX_EEXIST;
+                int error = ipc_permitted(&perm, (unsigned)shmflg & 0777u);
+                if (error) return error;
                 if (size > 0 && size > cur_sz) return -LINUX_EINVAL;
                 return id;
             }
@@ -605,7 +647,10 @@ static int64_t do_shmctl(const GuestMemory *m, int id, int cmd, uint64_t buf_add
     int slot = find_shm_slot_locked(id);
     if (slot < 0) { arena_unlock(); return -LINUX_EINVAL; }
     SysvShmSlot *sh = &g_arena->shm[slot];
-    int64_t ret = 0;
+    int64_t ret = cmd == LINUX_IPC_RMID || cmd == LINUX_IPC_SET ? ipc_owner(&sh->ds.shm_perm)
+                  : cmd == LINUX_IPC_STAT                       ? ipc_permitted(&sh->ds.shm_perm, 0444)
+                                                                : 0;
+    if (ret) { arena_unlock(); return ret; }
     if (cmd == LINUX_IPC_RMID) {
         sh->removed = 1;
         sh->ds.shm_perm.key = 0;
@@ -640,6 +685,8 @@ static int64_t do_shmat(const KernelSysvIpcHost *host, int id, uint64_t shmaddr,
     int slot = find_shm_slot_locked(id);
     if (slot < 0) { arena_unlock(); return -LINUX_EINVAL; }
     SysvShmSlot *sh = &g_arena->shm[slot];
+    int error = ipc_permitted(&sh->ds.shm_perm, shmflg & LINUX_SHM_RDONLY ? 0444 : 0666);
+    if (error) { arena_unlock(); return error; }
     size_t page = host->memory->page_size;
     size_t aligned = (sh->ds.shm_segsz + page - 1) & ~(page - 1);
     int prot = PROT_READ | ((shmflg & LINUX_SHM_RDONLY) ? 0 : PROT_WRITE);

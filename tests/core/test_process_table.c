@@ -285,6 +285,96 @@ static void check_terminals(void) {
     free(records);
 }
 
+// What the table's own signals (KernelProcessTableHost.signal) went to, in order.
+static struct {
+    int64_t hosts[16];
+    int signals[16];
+    unsigned count;
+} sent;
+
+static void record_signal(void *context, int64_t host, int signal) {
+    (void)context;
+    if (sent.count < 16) sent.hosts[sent.count] = host, sent.signals[sent.count++] = signal;
+}
+
+static const KernelProcessTableHost signalling = {.alive = host_alive, .notify = record_notice, .signal = record_signal};
+
+// A session leader on terminal `terminal` (host 100 * terminal + 1) with a job in a group of its
+// own (host 100 * terminal + 2) in the foreground. Returns the leader; the job in *job.
+static int32_t session_with_job(KernelProcessTable *table, uint32_t terminal, int32_t *job_out) {
+    int32_t value, leader = fork_of(table, 1);
+    job(table, leader, JOB_SET_SESSION, 0, 0);
+    kernel_ptable_job(table, leader, JOB_TTY_ATTACH, 0, terminal, 0, &value);
+    int32_t foreground = fork_of(table, leader);
+    job(table, foreground, JOB_SET_GROUP, 0, 0);
+    kernel_ptable_job(table, leader, JOB_TTY_SET_GROUP, 0, terminal, foreground, &value);
+    kernel_ptable_set_host(table, leader, 100 * terminal + 1, 0);
+    kernel_ptable_set_host(table, foreground, 100 * terminal + 2, 0);
+    *job_out = foreground;
+    return leader;
+}
+
+static void check_terminal_signals(void) {
+    KernelProcessTable table;
+    KernelPidTable *records = new_table(&table, &signalling);
+    sent.count = 0;
+    kernel_ptable_add_process(&table, 0, 0, SIGCHLD_, 0, 0, NULL);
+    int32_t foreground, value, leader = session_with_job(&table, 7, &foreground);
+    // A typed character signals the foreground group, which alone is in the foreground.
+    CHECK(kernel_ptable_in_foreground(&table, foreground, 7));
+    CHECK(!kernel_ptable_in_foreground(&table, leader, 7));
+    CHECK(!kernel_ptable_in_foreground(&table, foreground, 8));
+    kernel_ptable_signal_foreground(&table, 7, 2);
+    kernel_ptable_signal_foreground(&table, 8, 2); // no session's
+    CHECK_EQ(sent.count, 1u);
+    CHECK_EQ(sent.hosts[0], 702);
+    CHECK_EQ(sent.signals[0], 2);
+    // The background: the leader's group is orphaned (its parent is in another session); a job
+    // whose parent is the leader is not.
+    int32_t background = fork_of(&table, leader);
+    job(&table, background, JOB_SET_GROUP, 0, 0);
+    CHECK_EQ(kernel_ptable_terminal_background(&table, foreground, 7), 0);
+    CHECK_EQ(kernel_ptable_terminal_background(&table, background, 7), 1);
+    CHECK_EQ(kernel_ptable_terminal_background(&table, leader, 7), 2);
+    CHECK_EQ(kernel_ptable_terminal_background(&table, 1, 7), 0); // not its terminal
+    // TIOCNOTTY from the leader: SIGHUP and SIGCONT to the foreground group, and the session
+    // loses the terminal.
+    sent.count = 0;
+    CHECK_EQ(kernel_ptable_job(&table, leader, JOB_TTY_DETACH, 0, 7, 0, &value), 0);
+    CHECK_EQ(sent.count, 2u);
+    CHECK_EQ(sent.hosts[0], 702);
+    CHECK_EQ(sent.signals[0], 1);
+    CHECK_EQ(sent.signals[1], 18);
+    CHECK_EQ(kernel_ptable_job(&table, foreground, JOB_TTY_CURRENT, 0, 0, 0, &value), -LINUX_ENXIO);
+    // The leader of a session with a terminal ends: SIGHUP alone, as for a pseudo-terminal.
+    leader = session_with_job(&table, 9, &foreground);
+    sent.count = 0;
+    kernel_ptable_exit(&table, leader, EXITED_0);
+    CHECK_EQ(sent.count, 1u);
+    CHECK_EQ(sent.hosts[0], 902);
+    CHECK_EQ(sent.signals[0], 1);
+    CHECK_EQ(kernel_ptable_job(&table, foreground, JOB_TTY_CURRENT, 0, 0, 0, &value), -LINUX_ENXIO);
+    // A parent that ends orphans its child's group, in which a process is stopped: SIGHUP and
+    // SIGCONT. One that is not stopped gets nothing.
+    int32_t session = fork_of(&table, 1);
+    job(&table, session, JOB_SET_SESSION, 0, 0);
+    for (int stop = 1; stop >= 0; --stop) {
+        int32_t middle = fork_of(&table, session), child = fork_of(&table, middle);
+        CHECK_EQ(job(&table, middle, JOB_SET_GROUP, child, 0), 0);
+        kernel_ptable_set_host(&table, child, 5000 + stop, 0);
+        if (stop) kernel_ptable_stopped(&table, child, 20);
+        sent.count = 0;
+        kernel_ptable_exit(&table, middle, EXITED_0);
+        CHECK_EQ(sent.count, stop ? 2u : 0u);
+        if (stop) {
+            CHECK_EQ(sent.hosts[0], 5001);
+            CHECK_EQ(sent.signals[0], 1);
+            CHECK_EQ(sent.signals[1], 18);
+        }
+    }
+    free(records);
+}
+
 static void check_signal_targets(void) {
     KernelProcessTable table;
     KernelPidTable *records = new_table(&table, NULL);
@@ -505,6 +595,7 @@ int main(void) {
     check_reparenting();
     check_job_control();
     check_terminals();
+    check_terminal_signals();
     check_signal_targets();
     check_exec();
     check_programs();

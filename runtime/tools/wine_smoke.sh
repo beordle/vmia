@@ -16,7 +16,8 @@
 # its parent had, the libraries included, from the cache ("fork child"). It then runs the smoke test's instruction set checks (smoke isa) on
 # an x86-64-v2 guest CPU, as tests/linux/run.sh does with the Linux worker, and its overlay checks
 # with the root an overlay over a rootfs pack (--rootfs-writable), when python3 is there to pack
-# it, and the FUSE test (tests/linux/fuse.c): a daemon and its clients in separate guest processes.
+# it, the FUSE test (tests/linux/fuse.c): a daemon and its clients in separate guest processes, and
+# the credential checks (tests/linux/cred.c) that need no fork.
 # The signal frame checks (smoke xstate) run on x86-64-v2, x86-64-v3 when the host has AVX, and the
 # host's own CPU, which must give what the host kernel gives.
 #
@@ -276,9 +277,48 @@ for line in 'client files checked' 'client daemon death checked' 'client umount 
     break
 done
 
+# Credentials (tests/linux/cred.c, refactor/15-credentials.md): root by default, --user's ids and
+# a plain user's limits, and a chown to another owner refused on a host directory, where Wine keeps
+# no extended attribute to record it in. The checks that fork need a file system their children
+# share and that records owners, which Wine has not: tests/linux/run.sh runs those.
+"$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$repository/tests/linux/cred.c" -o "$out/cred"
+rm -rf "$out/cred-shared"
+mkdir -p "$out/cred-shared"
+cred() { # NAME LAUNCHER-OPTION... -- GUEST-ARGUMENT...: runs the guest into OUT_DIR/cred-NAME.out
+    name=$1
+    shift
+    options=
+    while [ "$1" != -- ]; do
+        options="$options '$1'"
+        shift
+    done
+    shift
+    command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='$prefix' WINEDEBUG=-all"
+    command="$command '$wine' '$worker' run --mount '/shared=$(windows_path "$out/cred-shared")' $options"
+    command="$command '$(windows_path "$out/cred")'"
+    for argument in "$@"; do command="$command '$argument'"; done
+    status=0
+    (cd "$out" && timeout "${TIMEOUT:-300}" sh -c "$command") >"$out/cred-$name.raw" 2>&1 </dev/null || status=$?
+    tr -d '\r' <"$out/cred-$name.raw" >"$out/cred-$name.out"
+}
+cred_expect() { # NAME LINE: the run printed LINE
+    grep -qx -- "$2" "$out/cred-$1.out" && return 0
+    printf 'wine smoke: cred %s did not print "%s" (status %s):\n' "$1" "$2" "$status"
+    tail -n 20 "$out/cred-$1.out" | sed 's/^/    /'
+    problems=1
+}
+cred whoami -- whoami
+cred_expect whoami 'uid=0 euid=0 suid=0 gid=0 egid=0 secure=0'
+cred user-whoami --user 1000:100 -- whoami
+cred_expect user-whoami 'uid=1000 euid=1000 suid=1000 gid=100 egid=100 secure=0'
+cred user --user 1000 -- user 1000 1000 /tmp/cred-user
+cred_expect user PASSED
+cred chown-refused -- chown-refused /shared/refused
+cred_expect chown-refused PASSED
+
 # The root as an overlay of a tmpfs on a pack of the lower layer "smoke overlay" expects, which
 # runtime/windows/build.py packs. The checks run in one process: a fork child would start from an
-# empty tmpfs. The pack's files belong to root, as the guest is here (ELFRUN_FAKEROOT).
+# empty tmpfs. The pack's files belong to root (ELFROOT3 records), as the guest is by default.
 if command -v python3 >/dev/null 2>&1; then
     rm -rf "$out/lower" "$out/rootfs.bin"
     "$out/smoke_pie" overlay-lower "$out/lower"
@@ -287,7 +327,7 @@ pack_rootfs(Path(sys.argv[2]), Path(sys.argv[3]).resolve(), (".",))' "$runtime/w
     rootfs=$(windows_path "$out/rootfs.bin")
     status=0
     (cd "$out" && timeout "${TIMEOUT:-300}" env -i HOME="$HOME" PATH=/usr/bin:/bin WINEPREFIX="$prefix" WINEDEBUG=-all \
-        ELFRUN_FAKEROOT=1 ELFRUN_CACHE_DIR="$cache" "$wine" "$worker" run --rootfs "$rootfs" --rootfs-writable "$guest" overlay) \
+        ELFRUN_CACHE_DIR="$cache" "$wine" "$worker" run --rootfs "$rootfs" --rootfs-writable "$guest" overlay) \
         >"$out/overlay.raw" 2>&1 </dev/null || status=$?
     tr -d '\r' <"$out/overlay.raw" >"$out/overlay.out"
     if [ "$status" -ne 0 ] || ! grep -qx PASSED "$out/overlay.out"; then
