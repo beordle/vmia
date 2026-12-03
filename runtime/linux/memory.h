@@ -15,6 +15,7 @@
 #include <pthread.h>
 
 #include "../core/guest.h"
+#include "../core/mm.h"
 
 typedef struct {
     GuestMemory memory;
@@ -55,5 +56,13 @@ int64_t linux_memory_map_stack(LinuxAddressSpace *space, uint64_t size);
 // when `fixed`, else where the layout puts it, at `start` if that is free (0: no preference).
 // Returns the address or a negative Linux errno.
 int64_t linux_memory_reserve(LinuxAddressSpace *space, uint64_t start, uint64_t size, int fixed);
+
+// core/mm.h's view of the space, for core/ code that maps or protects in it itself (a snapshot's
+// restore). The caller holds the process lock, and no other thread runs.
+MmSpace linux_memory_view(LinuxAddressSpace *space);
+
+// Snapshots (KernelSnapshotSave.untouched): marks the pages of [start, start + size) that this
+// process has never touched (neither present nor swapped out, /proc/self/pagemap). 0 or -errno.
+int linux_memory_untouched(uint64_t start, uint64_t size, unsigned char *map);
 
 #endif

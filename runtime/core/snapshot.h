@@ -1,0 +1,245 @@
+#ifndef ELF_RUNTIME_CORE_SNAPSHOT_H
+#define ELF_RUNTIME_CORE_SNAPSHOT_H
+
+// Snapshots of a guest process, and restoring one (refactor/11-snapshot.md).
+//
+// A snapshot is a stream that depends on no host: no host pointer, handle or path is in it, every
+// number is little-endian, and the guest's registers are in the guest architecture's own layout
+// (GuestAbi.context_encode). It holds the guest's CPU model, its memory, its threads stopped at
+// safe points, its process state, its open files and its mounts; never the engine's translations,
+// which the next host makes again (the AOT cache has them). A process restores where every one
+// of its mappings can go back to its address, which core/mm.h's layout makes true on every host.
+//
+// core/ drives both directions; a worker gives it the process with its threads stopped
+// (KernelSnapshotSave) or the empty process to fill (KernelSnapshotRestore), and does only what
+// needs the host: reading which pages were never touched, mapping memory (MmSpace), creating the
+// threads with their registers, and the open files that are host objects (host kinds).
+//
+// ---- The stream ----------------------------------------------------------------------------------
+//
+// "VMIASNAP", u32 format (SNAPSHOT_FORMAT), u32 0; then sections, each u32 type, u32 flags, u64
+// length and `length` bytes of payload; then a section of type SNAPSHOT_END. A reader skips a
+// section whose type it does not know, unless its flags say SNAPSHOT_REQUIRED: then it refuses
+// the snapshot. A record may grow at its end: a reader reads the fields it knows and ignores the
+// rest of the payload. So a newer writer adds sections and fields without changing the format
+// number, which changes only when an older reader would misread the stream.
+
+#include "../abi/cpu_model.h"
+#include "fs.h"
+#include "mm.h"
+#include "task.h"
+
+#include <stddef.h>
+#include <stdint.h>
+
+struct KernelEpollRegistry;
+struct KernelProcFs;
+typedef struct GuestContext GuestContext;
+
+enum { SNAPSHOT_FORMAT = 1 };
+
+// Section types. Recorded: never renumber them.
+enum {
+    SNAPSHOT_END = 0,
+    SNAPSHOT_HEADER = 1,        // the guest's machine, page size and CPU model
+    SNAPSHOT_CLOCK = 2,         // the guest's monotonic time when it was taken (core/clock.h)
+    SNAPSHOT_REGION = 3,        // one mapping: start, size, permissions
+    SNAPSHOT_PAGES = 4,         // the contents of a run of pages; pages in no run are zero
+    SNAPSHOT_PROCESS = 5,       // dispositions, shared pending signals, cwd, umask, brk, comm, exe
+    SNAPSHOT_PROCESS_TABLE = 6, // the instance's processes (core/instance.h); this one only, for now
+    SNAPSHOT_MOUNT = 7,         // a mount, by its kind and identity
+    SNAPSHOT_FILE = 8,          // an open file description
+    SNAPSHOT_DESCRIPTOR = 9,    // a descriptor: its number, its description, its flags
+    SNAPSHOT_THREAD = 10,       // a thread: registers, signal mask, pending signals, TLS
+};
+
+enum { SNAPSHOT_REQUIRED = 1 };
+
+typedef struct SnapshotWriter {
+    // Takes the next `size` bytes of the stream. Returns 0 or a negative Linux errno.
+    int (*emit)(void *context, const void *data, size_t size);
+    void *context;
+    unsigned char *buffer; // the open section's payload, emitted when it ends
+    size_t used, capacity;
+    uint32_t type, flags;  // the open section's
+    int open;
+    int error;             // the first error; later calls do nothing
+} SnapshotWriter;
+
+// Starts a stream: its header goes out at once.
+void snapshot_writer_init(SnapshotWriter *writer, int (*emit)(void *context, const void *data, size_t size),
+                          void *context);
+void snapshot_begin(SnapshotWriter *writer, uint32_t type, uint32_t flags);
+void snapshot_end(SnapshotWriter *writer);
+// Drops the open section, as if it had not begun.
+void snapshot_cancel(SnapshotWriter *writer);
+void snapshot_put_u8(SnapshotWriter *writer, uint8_t value);
+void snapshot_put_u16(SnapshotWriter *writer, uint16_t value);
+void snapshot_put_u32(SnapshotWriter *writer, uint32_t value);
+void snapshot_put_u64(SnapshotWriter *writer, uint64_t value);
+void snapshot_put_bytes(SnapshotWriter *writer, const void *data, size_t size);
+// u32 length, then the bytes (no NUL).
+void snapshot_put_string(SnapshotWriter *writer, const char *text);
+// The SNAPSHOT_END section. Returns 0, or the first error of the whole stream.
+int snapshot_writer_finish(SnapshotWriter *writer);
+void snapshot_writer_release(SnapshotWriter *writer);
+
+// A stream, or one section's payload, in memory. Reading past its end yields zeros and sets
+// `error` (-LINUX_EINVAL: the snapshot is truncated).
+typedef struct SnapshotReader {
+    const unsigned char *data;
+    size_t size, position;
+    int error;
+} SnapshotReader;
+
+// Checks the stream's header. 0, or -LINUX_EINVAL (not a snapshot) or -LINUX_ENOTSUP (a newer format).
+int snapshot_reader_init(SnapshotReader *reader, const void *data, size_t size);
+// The next section: its type and flags, and a reader of its payload. Returns 1, or 0 at
+// SNAPSHOT_END, or a negative Linux errno for a stream that ends without it.
+int snapshot_next(SnapshotReader *reader, uint32_t *type, uint32_t *flags, SnapshotReader *payload);
+uint8_t snapshot_get_u8(SnapshotReader *reader);
+uint16_t snapshot_get_u16(SnapshotReader *reader);
+uint32_t snapshot_get_u32(SnapshotReader *reader);
+uint64_t snapshot_get_u64(SnapshotReader *reader);
+void snapshot_get_bytes(SnapshotReader *reader, void *out, size_t size);
+// `size` bytes in place, or NULL past the end.
+const void *snapshot_get_view(SnapshotReader *reader, size_t size);
+// A string, NUL-terminated in `out`; one that does not fit sets `error`.
+void snapshot_get_string(SnapshotReader *reader, char *out, size_t capacity);
+
+// ---- Open files ----------------------------------------------------------------------------------
+//
+// An open file description is recorded by its kind, which says how a restore makes it again. Any
+// file a mount names (KernelFsOps.describe_file) is recorded by its path, offset and flags, and
+// reopened through the mount table. Objects no path names record themselves
+// (KernelFileOps.snapshot): the first thing they write is their kind's id, then what that kind's
+// restore reads. A socket without a snapshot hook is recorded as closed: after a restore it is a
+// descriptor whose every operation fails with ECONNRESET (connections do not survive). Any other
+// file makes the snapshot fail, naming it.
+//
+// Kind ids are recorded: never renumber them. core/ restores its own kinds; a host's kinds (its
+// pipes and standard streams) are restored by the KernelSnapshotFileKind table it hands the restore.
+enum {
+    KERNEL_SNAPSHOT_FILE_PATH = 1,
+    KERNEL_SNAPSHOT_FILE_CLOSED = 2,
+    KERNEL_SNAPSHOT_FILE_EVENTFD = 3,
+    KERNEL_SNAPSHOT_FILE_TIMERFD = 4,
+    KERNEL_SNAPSHOT_FILE_EPOLL = 5,
+    KERNEL_SNAPSHOT_FILE_SIGNALFD = 6,
+    KERNEL_SNAPSHOT_FILE_PIPE = 7,       // core/pipe.c, unless recorded otherwise
+    KERNEL_SNAPSHOT_FILE_HOST = 64,      // host kinds from here on
+    KERNEL_SNAPSHOT_FILE_HOST_STREAM = 64, // a standard stream of the worker (host/posix/host_file.c)
+    KERNEL_SNAPSHOT_FILE_HOST_PIPE = 65,   // an end of a host pipe, with what it holds
+};
+
+typedef struct KernelSnapshotRestore KernelSnapshotRestore;
+
+typedef struct KernelSnapshotFileKind {
+    uint32_t id;
+    // Makes the object again from what its snapshot hook wrote (after the kind id), as a resource
+    // with the description's open flags. Returns 0 or a negative Linux errno.
+    int (*restore)(KernelSnapshotRestore *restore, SnapshotReader *in, GuestFdResource *out);
+    // Optional: once every descriptor is back, finishes the object, which is open as `fd`, from the
+    // same record (epoll's interest list names other descriptors).
+    int (*link)(KernelSnapshotRestore *restore, SnapshotReader *in, int fd);
+} KernelSnapshotFileKind;
+
+// ---- Taking a snapshot ---------------------------------------------------------------------------
+
+typedef struct {
+    KernelTask *task;
+    const GuestContext *regs; // its registers at its safe point
+    uint32_t tid;
+    uint64_t tls;             // the thread pointer: the FS base on x86-64, TPIDR_EL0 on aarch64
+    uint64_t clear_child_tid; // set_tid_address's, or 0
+} KernelSnapshotThread;
+
+typedef struct {
+    KernelProcess *process;
+    KernelFiles *files;
+    const MmSpace *memory;      // its region list and stack; its host reads unreadable regions
+    uint64_t brk_start, brk;    // the heap (core/mm.h's mm_brk)
+    const GuestCpuModel *cpu; // what the guest is shown of its CPU (abi/cpu_model.h)
+    // A model of baseline GUEST_CPU_HOST restores only on a CPU with every feature this one has.
+    // Without this flag such a snapshot is refused: start the guest with a named baseline.
+    int same_cpu_only;
+    struct KernelProcFs *proc;  // the program /proc/self shows; optional
+    const KernelSnapshotThread *threads; // every thread of the process, stopped
+    size_t thread_count;
+    // Optional: marks in `map` (one byte per page) the pages of anonymous memory
+    // [start, start + size) the process has never touched, which read as zero and are left out
+    // without reading them. 0 or a negative Linux errno (then every page is read).
+    int (*untouched)(void *host, uint64_t start, uint64_t size, unsigned char *map);
+    // Optional: the number of other processes in the instance (the process table's, 07-instance.md).
+    // A snapshot holds one process: it is refused when there are others.
+    int (*other_processes)(void *host);
+    void *host;
+    char message[256]; // why the snapshot failed
+} KernelSnapshotSave;
+
+// Writes the whole snapshot. The caller holds the process lock and has every thread stopped at a
+// safe point. Returns 0, or a negative Linux errno with save->message saying why.
+int kernel_snapshot_save(KernelSnapshotSave *save, SnapshotWriter *out);
+
+// What KernelFileOps.snapshot writes into: the FILE section, kind id first.
+typedef SnapshotWriter KernelSnapshotFileOut;
+
+// ---- Restoring one -------------------------------------------------------------------------------
+
+typedef struct {
+    uint32_t tid;
+    uint64_t tls, clear_child_tid;
+    const unsigned char *regs; // GuestAbi.context_encode's record
+    size_t regs_size;
+} KernelSnapshotThreadRecord;
+
+struct KernelSnapshotObject;
+
+struct KernelSnapshotRestore {
+    // The process to continue: set up by the worker as for a new program (its abi, host,
+    // instance, memory), with nothing mapped, no thread and no descriptor; and its mount table,
+    // which the restore checks against the snapshot's.
+    KernelProcess *process;
+    KernelFiles *files;
+    const MmSpace *memory;
+    struct KernelProcFs *proc;           // optional
+    struct KernelEpollRegistry *epolls;  // for epoll instances; optional
+    const KernelBlockHooks *block;       // what host files the restore opens drop the locks with
+    // The host CPU (guest_cpu_host); NULL when the host cannot be asked: the recorded model is
+    // then taken on trust.
+    const GuestCpuModel *host_cpu;
+    const KernelSnapshotFileKind *host_kinds; // the host's file kinds
+    size_t host_kind_count;
+    // Makes a thread of the process from its record, not running yet, and returns its task of
+    // `process`; the restore then gives the task its signal state. The host links the task into
+    // the process (kernel_task_link) as it starts the thread, once the restore is done. Returns
+    // 0 or a negative Linux errno.
+    int (*thread)(KernelSnapshotRestore *restore, const KernelSnapshotThreadRecord *record, KernelTask **task);
+    void *host;
+    // Out: what the snapshot recorded.
+    GuestCpuModel cpu;             // the guest's CPU model
+    uint64_t brk_start, brk;
+    // Keyed objects that the files of one restore share (the two ends of a pipe).
+    struct KernelSnapshotObject *objects;
+    char message[256]; // why the restore failed
+};
+
+// Restores the snapshot at [data, data + size) into restore->process, which must then not run
+// any guest code until it returns 0. Order: the CPU model is checked first, so nothing changes
+// on a host that cannot run the guest. Returns 0, or a negative Linux errno with
+// restore->message saying why; what the restore made by then is the worker's to throw away (it
+// exits).
+int kernel_snapshot_restore(KernelSnapshotRestore *restore, const void *data, size_t size);
+// Releases what the restore kept (keyed objects). Call once the threads run.
+void kernel_snapshot_restore_release(KernelSnapshotRestore *restore);
+
+// The object kept under `key`, or NULL; and keeping one, which `release` frees at the end of the
+// restore (NULL: nothing to free). 0 or -LINUX_ENOMEM.
+void *kernel_snapshot_object(KernelSnapshotRestore *restore, uint64_t key);
+int kernel_snapshot_keep(KernelSnapshotRestore *restore, uint64_t key, void *object, void (*release)(void *object));
+
+// For a kind's restore: sets the message (printf-style) and returns `error`.
+int kernel_snapshot_fail(char *message, size_t capacity, int error, const char *format, ...)
+    __attribute__((format(printf, 4, 5)));
+
+#endif

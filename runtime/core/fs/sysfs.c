@@ -146,6 +146,12 @@ static int sysfs_node_of(void *fs, const GuestFdResource *file, KernelFsNode *ou
     return node_of(sys_entries, file, out);
 }
 
+static int sysfs_snapshot(void *fs, KernelFsSnapshot *out) {
+    (void)fs;
+    strcpy(out->kind, "sysfs");
+    return 0;
+}
+
 const KernelFsOps kernel_sysfs_ops = {
     .open = sysfs_open,
     .stat = sysfs_stat,
@@ -153,6 +159,7 @@ const KernelFsOps kernel_sysfs_ops = {
     .describe = kernel_generated_describe,
     .node_of = sysfs_node_of,
     .node_release = kernel_generated_node_release,
+    .snapshot = sysfs_snapshot,
 };
 
 // ---- Default /etc files -----------------------------------------------------------------------

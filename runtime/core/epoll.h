@@ -39,7 +39,7 @@ typedef struct {
                         int64_t deadline_ns);
 } KernelHostPollOps;
 
-typedef struct {
+typedef struct KernelEpollRegistry {
     GuestFdTable *files;
     KernelBlockHooks hooks;
     KernelHostPollOps host_poll;
@@ -68,6 +68,11 @@ int64_t kernel_epoll_ctl(KernelEpollRegistry *reg, int epfd, int op, int fd, Gue
 int64_t kernel_epoll_wait(KernelEpollRegistry *reg, int epfd, GuestFdEvent *events,
                           size_t capacity, int timeout_ms);
 
+// How a restore makes eventfds, timerfds and epoll instances again (core/snapshot.h). Epoll
+// instances need KernelSnapshotRestore.epolls.
+struct KernelSnapshotFileKind;
+extern const struct KernelSnapshotFileKind kernel_eventfd_snapshot_kind, kernel_timerfd_snapshot_kind,
+    kernel_epoll_snapshot_kind;
 // Unified poll / ppoll / pselect6 backend.
 int64_t kernel_poll_fds(KernelEpollRegistry *reg, GuestPollFd *fds, size_t count, int64_t *remaining_ns);
 

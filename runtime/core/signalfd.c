@@ -1,6 +1,7 @@
 #include "signalfd.h"
 #include "errno_map.h"
 #include "fd_events.h"
+#include "snapshot.h"
 #include "types.h"
 #include "waiter.h"
 
@@ -140,8 +141,19 @@ static int signalfd_describe(void *obj, char *out, size_t cap) {
     return kernel_file_anon_name("signalfd", out, cap);
 }
 
+// Snapshot: the mask and whether reads block. The signals it would read are the process's and the
+// threads' pending ones, which the snapshot records with them.
+static int signalfd_snapshot(void *object, SnapshotWriter *out) {
+    const KernelSignalfd *signalfd = object;
+    snapshot_put_u32(out, KERNEL_SNAPSHOT_FILE_SIGNALFD);
+    snapshot_put_u64(out, signalfd->mask);
+    snapshot_put_u8(out, (uint8_t)signalfd->nonblock);
+    return 0;
+}
+
 static const KernelFileOps signalfd_ops = {
     .scope = KSCOPE_PROCESS,
+    .snapshot = signalfd_snapshot,
     .read = signalfd_read,
     .write = signalfd_write,
     .poll_mask = signalfd_poll_mask,
@@ -162,6 +174,36 @@ int kernel_signalfd_notify_fd(GuestFdResource resource) {
 }
 #endif
 
+static KernelSignalfd *signalfd_new(KernelProcess *process, uint64_t mask, unsigned flags) {
+    KernelSignalfd *signalfd = calloc(1, sizeof(*signalfd));
+    if (!signalfd) return NULL;
+    signalfd->process = process;
+    signalfd->mask = mask;
+    signalfd->nonblock = (flags & KOPEN_NONBLOCK) != 0;
+    kernel_wq_init(&signalfd->wq);
+#ifndef _WIN32
+    signalfd->notify_pipe[0] = signalfd->notify_pipe[1] = -1;
+    if (pipe(signalfd->notify_pipe) == 0) {
+        for (int end = 0; end < 2; ++end) {
+            fcntl(signalfd->notify_pipe[end], F_SETFD, FD_CLOEXEC);
+            int status = fcntl(signalfd->notify_pipe[end], F_GETFL);
+            if (status >= 0) fcntl(signalfd->notify_pipe[end], F_SETFL, status | O_NONBLOCK);
+        }
+    }
+#endif
+    return signalfd;
+}
+
+// Puts a new signalfd on its process's list, which signals wake.
+static void enlist(KernelSignalfd *signalfd) {
+    KernelProcess *process = signalfd->process;
+    lock_list(process);
+    signalfd->next = process->signalfds;
+    process->signalfds = signalfd;
+    sync_locked(signalfd);
+    unlock_list(process);
+}
+
 int64_t kernel_signalfd(GuestFdTable *files, KernelProcess *process, int old_fd, uint64_t mask, unsigned flags) {
     if (flags & ~(unsigned)(KOPEN_NONBLOCK | KOPEN_CLOEXEC)) return -LINUX_EINVAL;
     mask &= ~((UINT64_C(1) << (SIGKILL_ - 1)) | (UINT64_C(1) << (SIGSTOP_ - 1)));
@@ -177,22 +219,8 @@ int64_t kernel_signalfd(GuestFdTable *files, KernelProcess *process, int old_fd,
         return old_fd; // signalfd4 on an existing one changes only its mask
     }
 
-    KernelSignalfd *signalfd = calloc(1, sizeof(*signalfd));
+    KernelSignalfd *signalfd = signalfd_new(process, mask, flags);
     if (!signalfd) return -LINUX_ENOMEM;
-    signalfd->process = process;
-    signalfd->mask = mask;
-    signalfd->nonblock = (flags & KOPEN_NONBLOCK) != 0;
-    kernel_wq_init(&signalfd->wq);
-#ifndef _WIN32
-    signalfd->notify_pipe[0] = signalfd->notify_pipe[1] = -1;
-    if (pipe(signalfd->notify_pipe) == 0) {
-        for (int end = 0; end < 2; ++end) {
-            fcntl(signalfd->notify_pipe[end], F_SETFD, FD_CLOEXEC);
-            int status = fcntl(signalfd->notify_pipe[end], F_GETFL);
-            if (status >= 0) fcntl(signalfd->notify_pipe[end], F_SETFL, status | O_NONBLOCK);
-        }
-    }
-#endif
     GuestFdResource resource = {.metadata = signalfd, .ops = &signalfd_ops, .close = signalfd_close,
                                 .kind = GUEST_FILE_KERNEL};
     int fd = guest_fd_add(files, resource, (flags & KOPEN_CLOEXEC) ? GUEST_FD_CLOEXEC : 0);
@@ -200,10 +228,20 @@ int64_t kernel_signalfd(GuestFdTable *files, KernelProcess *process, int old_fd,
         signalfd_free(signalfd);
         return fd;
     }
-    lock_list(process);
-    signalfd->next = process->signalfds;
-    process->signalfds = signalfd;
-    sync_locked(signalfd);
-    unlock_list(process);
+    enlist(signalfd);
     return fd;
 }
+
+static int signalfd_restore(KernelSnapshotRestore *restore, SnapshotReader *in, GuestFdResource *out) {
+    uint64_t mask = snapshot_get_u64(in);
+    unsigned flags = snapshot_get_u8(in) ? KOPEN_NONBLOCK : 0;
+    if (in->error) return in->error;
+    KernelSignalfd *signalfd = signalfd_new(restore->process, mask, flags);
+    if (!signalfd) return -LINUX_ENOMEM;
+    *out = (GuestFdResource){.metadata = signalfd, .ops = &signalfd_ops, .close = signalfd_close,
+                             .kind = GUEST_FILE_KERNEL};
+    enlist(signalfd);
+    return 0;
+}
+
+const KernelSnapshotFileKind kernel_signalfd_snapshot_kind = {KERNEL_SNAPSHOT_FILE_SIGNALFD, signalfd_restore, NULL};

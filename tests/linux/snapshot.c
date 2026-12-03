@@ -1,0 +1,130 @@
+// A guest program for the snapshot tests (run.sh): it is snapshotted while it runs, killed, and
+// restored in another worker, where it must go on as if nothing had happened.
+//
+//   snapshot counter N      prints "count I" every 20 ms for I < N, then "done"; the monotonic
+//                           clock must never go back
+//   snapshot state GO_FILE  sets up a pipe holding bytes, an eventfd, a timerfd, an epoll
+//                           instance and a thread blocked in read(), prints "ready", and waits
+//                           for GO_FILE; then checks each of them and prints "PASSED"
+//
+// Output goes straight to descriptor 1 (dprintf), so that no stdio buffer is in a snapshot.
+
+#define _GNU_SOURCE
+#include <errno.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
+#include <sys/timerfd.h>
+#include <time.h>
+#include <unistd.h>
+
+static int64_t monotonic_ns(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (int64_t)now.tv_sec * 1000000000 + now.tv_nsec;
+}
+
+static int64_t last_ns;
+
+// The monotonic clock goes on from where the snapshot was taken.
+static void check_monotonic(void) {
+    int64_t now = monotonic_ns();
+    if (now < last_ns) {
+        dprintf(1, "monotonic went back by %lld ns\n", (long long)(last_ns - now));
+        exit(1);
+    }
+    last_ns = now;
+}
+
+static void pause_ms(int ms) {
+    struct timespec delay = {0, ms * 1000000L};
+    while (nanosleep(&delay, &delay) && errno == EINTR) {}
+}
+
+static int counter(int count) {
+    for (int i = 0; i < count; ++i) {
+        check_monotonic();
+        dprintf(1, "count %d\n", i);
+        pause_ms(20);
+    }
+    // An absolute sleep on the monotonic clock ends soon, whatever the host's clock says.
+    struct timespec until;
+    clock_gettime(CLOCK_MONOTONIC, &until);
+    until.tv_nsec += 10000000;
+    if (until.tv_nsec >= 1000000000) until.tv_sec += 1, until.tv_nsec -= 1000000000;
+    while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &until, NULL) == EINTR) {}
+    check_monotonic();
+    dprintf(1, "done\n");
+    return 0;
+}
+
+static int blocked[2];
+
+static void *reader(void *argument) {
+    (void)argument;
+    char buffer[32] = {0};
+    ssize_t count = read(blocked[0], buffer, sizeof(buffer) - 1);
+    dprintf(1, "thread read %zd: %s\n", count, count > 0 ? buffer : "");
+    return NULL;
+}
+
+static int fail(const char *what) {
+    dprintf(1, "FAILED: %s (%s)\n", what, strerror(errno));
+    return 1;
+}
+
+static int state(const char *go) {
+    int held[2];
+    if (pipe(held) || pipe(blocked)) return fail("pipe");
+    if (write(held[1], "held bytes", 10) != 10) return fail("write");
+    int counter_fd = eventfd(7, EFD_CLOEXEC);
+    int timer = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC);
+    struct itimerspec every = {{0, 50000000}, {0, 50000000}};
+    if (counter_fd < 0 || timer < 0 || timerfd_settime(timer, 0, &every, NULL)) return fail("eventfd/timerfd");
+    int poller = epoll_create1(EPOLL_CLOEXEC);
+    struct epoll_event watch = {.events = EPOLLIN, .data.u64 = 0x5eed};
+    if (poller < 0 || epoll_ctl(poller, EPOLL_CTL_ADD, counter_fd, &watch)) return fail("epoll");
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, reader, NULL)) return fail("pthread_create");
+    pause_ms(50); // the thread is in read() by now
+    check_monotonic();
+    dprintf(1, "ready\n");
+    while (access(go, F_OK)) {
+        check_monotonic();
+        pause_ms(10);
+    }
+    dprintf(1, "go\n");
+
+    if (write(blocked[1], "unblocked", 9) != 9) return fail("write to the blocked thread");
+    if (pthread_join(thread, NULL)) return fail("pthread_join");
+    char buffer[32] = {0};
+    close(held[1]);
+    ssize_t count = read(held[0], buffer, sizeof(buffer) - 1);
+    dprintf(1, "pipe held %zd: %s\n", count, count > 0 ? buffer : "");
+    if (read(held[0], buffer, sizeof(buffer)) != 0) return fail("the pipe's end");
+    struct epoll_event ready;
+    int events = epoll_wait(poller, &ready, 1, 1000);
+    dprintf(1, "epoll %d 0x%llx\n", events, events == 1 ? (unsigned long long)ready.data.u64 : 0ull);
+    uint64_t value = 0;
+    if (read(counter_fd, &value, sizeof(value)) != sizeof(value)) return fail("eventfd read");
+    dprintf(1, "eventfd %llu\n", (unsigned long long)value);
+    if (read(timer, &value, sizeof(value)) != sizeof(value) || !value) return fail("timerfd read");
+    dprintf(1, "timerfd fired\n");
+    struct itimerspec left;
+    if (timerfd_gettime(timer, &left) || (left.it_interval.tv_nsec != 50000000)) return fail("timerfd interval");
+    check_monotonic();
+    dprintf(1, "PASSED\n");
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    last_ns = monotonic_ns();
+    if (argc == 3 && !strcmp(argv[1], "counter")) return counter(atoi(argv[2]));
+    if (argc == 3 && !strcmp(argv[1], "state")) return state(argv[2]);
+    dprintf(2, "usage: snapshot counter N | snapshot state GO_FILE\n");
+    return 2;
+}

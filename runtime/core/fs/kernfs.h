@@ -51,7 +51,7 @@ void kernel_generated_node_release(void *fs, KernelFsNode node);
 // ---- procfs -----------------------------------------------------------------------------------
 
 // What /proc shows about the process. Stage 2 takes these from KernelProcess.
-typedef struct {
+typedef struct KernelProcFs {
     GuestMachine machine;
     const GuestMemory *memory;
     GuestFdTable *files;

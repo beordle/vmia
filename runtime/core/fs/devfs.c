@@ -217,6 +217,23 @@ static int64_t devfs_readlink(void *instance, KernelFsNode dir, const char *rela
     return (int64_t)length;
 }
 
+// A device file's path inside the file system, for /proc/self/fd and snapshots.
+static int devfs_describe_file(void *instance, const GuestFdResource *file, char *out, size_t cap) {
+    (void)instance;
+    if (file->ops != &device_ops) return -LINUX_ENOENT;
+    const char *name = devices[((const Device *)file->metadata)->index].name;
+    if (strlen(name) + 2 > cap) return -LINUX_ENAMETOOLONG;
+    out[0] = '/';
+    strcpy(out + 1, name);
+    return 0;
+}
+
+static int devfs_snapshot(void *instance, KernelFsSnapshot *out) {
+    (void)instance;
+    strcpy(out->kind, "devfs");
+    return 0;
+}
+
 static int devfs_statfs(void *instance, KernelFsNode dir, const char *path, KernelStatfs *out) {
     (void)instance; (void)dir; (void)path;
     memset(out, 0, sizeof(*out));
@@ -233,6 +250,8 @@ const KernelFsOps kernel_devfs_ops = {
     .statfs = devfs_statfs,
     .readlink = devfs_readlink,
     .describe = kernel_generated_describe,
+    .describe_file = devfs_describe_file,
     .node_of = kernel_generated_node_of,
     .node_release = kernel_generated_node_release,
+    .snapshot = devfs_snapshot,
 };

@@ -19,6 +19,7 @@
 
 #include <stdint.h>
 
+#include "clock.h"
 #include "host_sync_host.h"
 
 void kernel_cond_init(KernelCond *c);
@@ -32,9 +33,7 @@ int kernel_cond_wait(KernelCond *c, KernelMutex *m);
 // negative Linux errno on failure. timeout_ns <= 0 returns -LINUX_ETIMEDOUT immediately.
 int kernel_cond_wait_ns(KernelCond *c, KernelMutex *m, int64_t timeout_ns);
 
-// Nanoseconds. The monotonic clock does not advance while the host is asleep, matching the
-// clock the existing timeouts were written against.
-int64_t kernel_clock_monotonic_ns(void);
-int64_t kernel_clock_realtime_ns(void);
+// host_sync.c also provides the host's clocks, host_clock_monotonic_ns and host_clock_realtime_ns
+// (core/clock.h), from which core/clock.c makes the guest's.
 
 #endif

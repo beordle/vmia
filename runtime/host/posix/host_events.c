@@ -177,3 +177,5 @@ void host_events_init(GuestFdTable *files, const KernelBlockHooks *block) {
     kernel_epoll_registry_init(&registry, files, *block, host);
     files->on_file_destroy = on_file_destroy;
 }
+
+KernelEpollRegistry *host_events_registry(void) { return &registry; }

@@ -52,6 +52,8 @@ typedef struct KernelProcess {
     // Set when a process-directed signal arrived at a thread that blocks it: the next thread that
     // delivers signals passes it on to one that does not (kernel_signal_post).
     _Atomic uint32_t forward_signals;
+    // Set while the host stops every thread for a snapshot (kernel_signal_freeze).
+    _Atomic uint32_t freezing;
 } KernelProcess;
 
 typedef struct KernelTask {
@@ -75,6 +77,9 @@ typedef struct KernelTask {
     // Another thread's execve ends this one (kernel_signal_end_others): the host ends it, without
     // returning to the guest, as soon as it reaches the kernel. Under the process lock.
     int exiting;
+    // Stopped for a snapshot, with its registers in `regs` (kernel_signal_park). Under the
+    // process lock.
+    int parked;
 } KernelTask;
 
 // The task whose system call this host thread runs (Linux's `current`): set as each call enters

@@ -14,7 +14,7 @@ int kernel_cond_wait(KernelCond *c, KernelMutex *m) {
 
 int kernel_cond_wait_ns(KernelCond *c, KernelMutex *m, int64_t timeout_ns) {
     if (timeout_ns <= 0) return -LINUX_ETIMEDOUT;
-    int64_t deadline = kernel_clock_monotonic_ns() + timeout_ns;
+    int64_t deadline = host_clock_monotonic_ns() + timeout_ns;
     // Milliseconds, rounded up so a short timeout still sleeps, capped below INFINITE.
     uint64_t ms = (uint64_t)((timeout_ns + 999999LL) / 1000000LL);
     DWORD slice = ms > 0x7fffffffULL ? 0x7fffffffu : (DWORD)ms;
@@ -23,10 +23,10 @@ int kernel_cond_wait_ns(KernelCond *c, KernelMutex *m, int64_t timeout_ns) {
     if (err != ERROR_TIMEOUT) return -linux_errno_from_win32(err);
     // The slice may have been capped or the wait may end slightly early; only report a timeout
     // once the requested time has really passed, otherwise let the caller loop.
-    return kernel_clock_monotonic_ns() >= deadline ? -LINUX_ETIMEDOUT : 0;
+    return host_clock_monotonic_ns() >= deadline ? -LINUX_ETIMEDOUT : 0;
 }
 
-int64_t kernel_clock_monotonic_ns(void) {
+int64_t host_clock_monotonic_ns(void) {
     LARGE_INTEGER counter, freq;
     if (!QueryPerformanceCounter(&counter) || !QueryPerformanceFrequency(&freq) || freq.QuadPart <= 0)
         return 0;
@@ -35,7 +35,7 @@ int64_t kernel_clock_monotonic_ns(void) {
     return sec * HOST_SYNC_NSEC_PER_SEC + (int64_t)(((__int128)rem * HOST_SYNC_NSEC_PER_SEC) / freq.QuadPart);
 }
 
-int64_t kernel_clock_realtime_ns(void) {
+int64_t host_clock_realtime_ns(void) {
     FILETIME ft;
     GetSystemTimePreciseAsFileTime(&ft);
     uint64_t ticks = (((uint64_t)ft.dwHighDateTime << 32) | ft.dwLowDateTime) - UINT64_C(116444736000000000);

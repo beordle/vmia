@@ -27,6 +27,9 @@ _Static_assert(sizeof(VdsoClockData) == 64, "VdsoClockData layout");
 // GUEST_VDSO_X86_UD2 (the two opcode bytes, first byte in the low bits).
 enum { GUEST_VDSO_X86_SYSCALL = 0x050f, GUEST_VDSO_X86_UD2 = 0x0b0f };
 int guest_vdso_build(void *page, size_t page_size, GuestMachine machine, uint32_t trap);
+// The data page of the fast clock_gettime (aarch64): the counter `base_cnt` at `freq_hz` was read
+// at the host's monotonic time `mono_ns` and realtime `rt_ns`. The page shows the guest's clocks
+// (core/clock.h).
 void guest_vdso_set_clock(void *page, uint64_t freq_hz, uint64_t base_cnt,
                           uint64_t mono_ns, uint64_t rt_ns);
 int guest_vdso_trap(GuestAddress base, GuestMachine machine, uintptr_t pc);

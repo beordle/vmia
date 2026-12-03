@@ -34,6 +34,16 @@ typedef struct {
     GuestFileDescription *existing;
 } KernelOpened;
 
+// What a mounted file system is, for a restore to check that the process it continues finds the
+// same one there (KernelFsOps.snapshot, core/snapshot.h).
+typedef struct {
+    char kind[32];                  // "dir", "procfs", "tmpfs", ...
+    char identity[KERNEL_PATH_MAX]; // what tells two of its kind apart, or ""
+    // The identity is where it came from, not what it must be: the restore may bind any file
+    // system of the same kind there (a host directory, which the restoring worker is given).
+    int rebind;
+} KernelFsSnapshot;
+
 // `fs` is the file system instance given at mount time. `path` is relative to `dir`, has no
 // "." or ".." components, no repeated or trailing slash, and is "" for `dir` itself. Returns 0
 // or a negative Linux errno; readlink returns the length of the target. A NULL member means the
@@ -72,6 +82,10 @@ typedef struct KernelFsOps {
     // applied). NULL when the file system has no unnamed files: EOPNOTSUPP, as Linux.
     int (*tmpfile)(void *fs, KernelFsNode dir, const char *path, uint64_t kflags, uint32_t mode,
                    KernelOpened *out);
+    // Snapshots: what this file system is (KernelFsSnapshot). Returns 0, or a negative Linux errno
+    // when its state cannot be recorded (-LINUX_ENOTSUP). NULL: no snapshot of a process that
+    // mounts it.
+    int (*snapshot)(void *fs, KernelFsSnapshot *out);
 } KernelFsOps;
 
 // What stat returns, instead of 0 or an errno, for a magic link that it is asked to follow: the

@@ -11,6 +11,7 @@
 #include "../../core/fd_events.h"
 #include "../../core/fd_table.h"
 #include "../../core/fs.h"
+#include "../../core/snapshot.h"
 #include "../../core/waiter.h"
 
 #include <sys/stat.h>
@@ -18,6 +19,12 @@
 #include <time.h>
 
 extern const KernelFileOps host_file_ops;
+
+// How a restore makes the host files no mount names again (core/snapshot.h): the worker's standard
+// streams (KERNEL_SNAPSHOT_FILE_HOST_STREAM: the restoring worker's) and pipes, with what they held
+// (KERNEL_SNAPSHOT_FILE_HOST_PIPE; Linux hosts only take snapshots of a pipe that holds bytes).
+// For KernelSnapshotRestore.host_kinds; they open files with KernelSnapshotRestore.block.
+extern const KernelSnapshotFileKind host_file_snapshot_kinds[2];
 
 // Makes `fd` a guest open file; takes `fd` in every case. `owner` is the file system that opened
 // it (host/posix/dir_fs.h), NULL for standard streams and pipes. Returns 0 or a negative Linux
