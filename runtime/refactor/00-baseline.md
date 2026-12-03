@@ -93,7 +93,7 @@ zig 自带的 macOS 头文件不含上面三个 SDK 头文件。**实际做法�
 
 已知失败登记在脚本开头的 `known_failures` 里，每条写明原因。某个已知失败的文件开始能编译时，检查会报错，提醒把它从名单里删掉，免得名单过时。
 
-用法：`ZIG=/path/to/zig sh runtime/tools/check_build.sh [--full | --only A,B,...] [OUT_DIR]`。默认是开发检查（A B C D E G W X L，约一分钟，每次改动都跑）；`--full` 再加上 wine 下运行 guest 的慢检查（S N M）和旧构建（F H），合并进主分支、改 Windows worker、网络或快照时跑，CI 也跑它。
+用法：`ZIG=/path/to/zig sh runtime/tools/check_build.sh [--full | --only A,B,...] [OUT_DIR]`。默认是开发检查（A B C D E G W X L R，约一分钟，每次改动都跑）；`--full` 再加上 wine 下运行 guest 的慢检查（S N M）和旧构建（F H），合并进主分支、改 Windows worker、网络或快照时跑，CI 也跑它。
 
 **完成标准。** 脚本退出码为 0 表示：检查 A 除已知失败的文件外无错误，检查 B 除两个待归档文件外无错误，检查 C、D、E、F、G 通过。
 

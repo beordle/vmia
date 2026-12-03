@@ -8,6 +8,8 @@ enum {
     VDSO_CLOCK_SHIFT = 24,
 };
 
+// The data page the guest's fast clock_gettime reads, at VDSO_VVAR_OFFSET. Guest-visible, and in
+// every snapshot as the guest's memory: frozen. It has no version yet (refactor/90-known-defects.md).
 typedef struct {
     uint32_t seq;
     uint32_t enabled;
