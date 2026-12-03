@@ -48,8 +48,12 @@ typedef struct KernelProcess {
     struct KernelVfork *vfork;
     // Its threads, linked through KernelTask.next_task, as far as the host lists them
     // (kernel_task_link): the threads a process-directed signal is passed on to and the ones
-    // execve ends. Under the process lock.
+    // execve ends. Under the locks of the SIGNAL class (core/kernel_lock.h: `big`, or `files` in
+    // fine mode).
     struct KernelTask *tasks;
+    // While an execve waits for the other threads to end (kernel_exec_end_threads): woken as each
+    // leaves the list. Under the same locks.
+    struct KernelThreadBlocker *threads_ended;
     // Set when a process-directed signal arrived at a thread that blocks it: the next thread that
     // delivers signals passes it on to one that does not (kernel_signal_post).
     _Atomic uint32_t forward_signals;
@@ -78,8 +82,9 @@ typedef struct KernelTask {
     _Atomic uint32_t sleeping_lock;
     // The next thread of the process (KernelProcess.tasks).
     struct KernelTask *next_task;
-    // Another thread's execve ends this one (kernel_signal_end_others): the dispatcher ends it,
-    // without returning to the guest, as soon as it reaches the kernel. Under the process lock.
+    // Another thread's execve ends this one (kernel_exec_end_threads): the dispatcher, or the
+    // host at a safe point, ends it without returning to the guest as soon as it reaches the
+    // kernel. Under the process's thread list lock (KernelProcess.tasks).
     int exiting;
     // The process's locks this thread holds (KERNEL_HELD_* of core/kernel_lock.h), the ones it
     // let go of for the sleep it is in, and how deeply kernel_block_begin calls nest. Only the
