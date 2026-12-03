@@ -47,6 +47,9 @@ sh "$runtime/linux/build.sh" "$out"
 # Terminal job control on pseudo-terminals, for the guest and, to check its expectations, the host.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/tty.c" -o "$out/tty"
 "${CC:-cc}" -O1 "$here/tty.c" -o "$out/tty_host"
+# Stops and continues of a process group that forks, for the guest and the host.
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/stop_stress.c" -o "$out/stop_stress"
+"${CC:-cc}" -O1 "$here/stop_stress.c" -o "$out/stop_stress_host"
 # The loopback and identity program, for the guest, and for the host to play a host process outside the instance.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/loopback.c" -o "$out/loopback"
 "${CC:-cc}" -O1 "$here/loopback.c" -o "$out/loopback_host"
@@ -407,6 +410,16 @@ for engine in shadow aot; do
             expect_line "$engine-tty-terminal" stdout ".*ok $check" # after the echo of what was typed
         done
     fi
+done
+
+# A guest stop takes effect only where the stopped worker holds no lock of the kernel's
+# (core/sys_signal.c, "Stops"): a process group that forks is stopped and continued again and
+# again, and nothing waits forever on a lock a stopped process holds. A hang ends at the time limit.
+expect stop-stress-host 0 timeout 60 "$out/stop_stress_host"
+expect_line stop-stress-host stdout PASSED
+for engine in shadow aot; do
+    expect "$engine-stop-stress" 0 timeout 120 env ELFRUN_ENGINE=$engine "$worker" "$out/stop_stress"
+    expect_line "$engine-stop-stress" stdout PASSED
 done
 
 # The worker's system call filter (linux/syscall_filter.h): 32-bit and x32 system calls end the
