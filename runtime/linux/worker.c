@@ -1180,13 +1180,12 @@ static KernelTask control_task = {.process = &worker.process};
 
 static void take_snapshot(const char *path, int then_exit) {
     kernel_lock_acquire(&control_task, KSYS_LOCK_SIGNAL);
-    kernel_signal_freeze(&worker.process, 1);
-    kernel_signal_wait_parked(&worker.process);
+    kernel_signal_freeze(&control_task);
     char message[256];
     int error = save_snapshot(path, message, sizeof(message));
     if (error) fprintf(stderr, "elfrun-linux: no snapshot: %s\n", message);
     else if (then_exit) _exit(0);
-    kernel_signal_freeze(&worker.process, 0);
+    kernel_signal_thaw(&worker.process);
     kernel_lock_release(&control_task);
 }
 

@@ -398,7 +398,8 @@ static _Noreturn void exit_guest_thread(unsigned status);
 // X86ShadowHost.safe_point: the thread's pending signals delivered, or the signal of its
 // instruction's fault, with its guest registers in `state`, under the delivery lock class
 // (KSYS_LOCK_SIGNAL: the memory map for the signal frame, the dispositions); or its end, when
-// another thread's execve ends it (kernel_exec_end_threads).
+// another thread's execve ends it (kernel_exec_end_threads); or where it stays while its process
+// is frozen (kernel_signal_park).
 static void shadow_safe_point(X86ThreadState *state, const X86ShadowSignal *signal) {
     KernelTask *task = &active->guest.task;
     // A fault the guest cannot handle: the engine has no guest registers to give its handler.
@@ -414,6 +415,7 @@ static void shadow_safe_point(X86ThreadState *state, const X86ShadowSignal *sign
     task->regs = &regs;
     if (signal) kernel_signal_fault(task, signal->signal, signal->code, signal->address);
     else kernel_signal_deliver(task);
+    kernel_signal_park(task, &regs); // the process is frozen (kernel_signal_freeze)
     task->regs = NULL;
     kernel_lock_release(task);
     x86_shadow_load_context(state, &regs);
@@ -1129,7 +1131,8 @@ static int unmap_exits_thread(const GuestSyscall *call, const GuestContext *regs
 }
 
 // The active thread's system call, the guest's registers at it (after the instruction) in
-// `regs`. core/ ends it (kernel_syscall_exit): the result, a restart, signal handlers. Returns 1
+// `regs`. core/ ends it (kernel_syscall_exit): the result, a restart, signal handlers; the thread
+// stays at its end while the process is frozen (kernel_signal_park). Returns 1
 // when execve replaced the program, whose registers the engine's state now holds instead.
 static int handle_syscall(GuestContext *regs) {
     KernelTask *task = &active->guest.task;
@@ -1154,7 +1157,10 @@ static int handle_syscall(GuestContext *regs) {
                 (unsigned long long)call.args[5], (long long)result.value, origin);
     }
     int replaced = call.number == 59 && result.value == 0;
-    if (!result.exited && !replaced) kernel_syscall_exit(task, call.number, result.value);
+    if (!result.exited && !replaced) {
+        kernel_syscall_exit(task, call.number, result.value);
+        kernel_signal_park(task, regs); // the process is frozen (kernel_signal_freeze)
+    }
     kernel_lock_release(task);
     if (result.exited == GUEST_EXIT_PROCESS) exit_process(task, (unsigned)result.value);
     if (result.exited == GUEST_EXIT_THREAD) exit_guest_thread((UINT)result.value);
