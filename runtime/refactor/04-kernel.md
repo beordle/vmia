@@ -183,6 +183,8 @@ void kernel_signal_swap_mask(KernelTask *task, uint64_t new_mask, uint64_t *old_
 
 **验证用例。** `signal.*`、`thread.*`；gVisor 的 `sigaction`、`sigprocmask`、`sigaltstack`、`sigtimedwait`、`kill`、`signalfd`、`ppoll`、`pselect`、`epoll`。按 `PERFORMANCE_HANDOFF.md` 复测，确认异步投递路径没有变慢。
 
+**进展。** 第一次提交（处置表、掩码）已完成：`core/sys_signal.c` 实现 `rt_sigaction`、`rt_sigprocmask`、`kernel_signal_swap_mask`（`ppoll`、`pselect6`、`epoll_pwait` 的临时掩码）和 `kernel_signal_on_exec`；处置表是 `KernelProcess.actions`，掩码是 `KernelTask.signal_mask`，新线程经 `kernel_task_clone` 继承。`GUEST_SIGACTION`、`GUEST_SIGMASK` 和 `GuestHost.exchange_signal_mask` 已删除，四个 worker 的副本随之删除；macOS 只剩一份掩码（2.3 的修正一并完成：`darwin_guest.c` 的线程局部掩码和 `DarwinThread.signal_mask` 都换成当前线程的 `KernelTask`，经 `darwin_guest_attach_task` 指定）。单元测试是 `tests/core/test_signal.c`。备用栈随第三次提交（信号帧）一起进 core，因为 `SS_ONSTACK` 要看 guest 的栈指针。
+
 **风险。** 信号投递的时序对影子引擎的正确性很敏感。分两次提交：分三次提交：第一次只搬处置表、掩码、备用栈的读写（1、5、7、8 中对应的部分）；第二次搬队列和选择逻辑（2、3、4）；第三次搬信号帧和投递编排（6、6a）。
 
 ## 4c 纯内核对象和杂项

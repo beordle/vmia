@@ -32,6 +32,7 @@
 #include "../core/guest.h"
 #include "../core/sys_file.h"
 #include "../core/sys_task.h"
+#include "../core/sys_signal.h"
 #include "../core/task.h"
 #include "../core/vdso.h"
 #include "../core/vfs.h"
@@ -75,11 +76,6 @@ static const uint64_t GUEST_BASE = 0x10000; // the usual vm.mmap_min_addr
 // valid in the cache and a run can be reproduced.
 static const uint64_t GUEST_TOP = UINT64_C(1) << 46;
 
-// struct sigaction as the x86-64 kernel sees it (rt_sigaction).
-typedef struct {
-    uint64_t handler, flags, restorer, mask;
-} GuestSigaction;
-
 // A guest thread and the host thread that runs it. `guest` is first: the engines know only it;
 // the kernel knows only `task`.
 typedef struct {
@@ -102,7 +98,6 @@ static struct {
     WorkerThread main_thread;
     unsigned live_threads; // the process ends when the last one does
     struct VforkParent *vfork; // set while a vfork child runs in this process (start_vfork)
-    GuestSigaction actions[SIGNAL_COUNT];
 } worker = {.lock = PTHREAD_MUTEX_INITIALIZER};
 
 static GuestMemory *memory(void) { return &worker.space.memory; }
@@ -182,41 +177,6 @@ static int64_t arch_control(LinuxGuestThread *thread, uint64_t code, uint64_t ar
     }
 }
 
-// Signal dispositions and masks are recorded so that libc sees consistent answers; nothing is
-// delivered to the guest yet.
-static int64_t signal_action(const uint64_t args[6]) {
-    uint32_t signal = (uint32_t)args[0];
-    if (args[3] != sizeof(uint64_t) || signal < 1 || signal > SIGNAL_COUNT) return -LINUX_EINVAL;
-    GuestSigaction *action = &worker.actions[signal - 1];
-    if (args[1] && (signal == 9 || signal == 19)) return -LINUX_EINVAL; // SIGKILL, SIGSTOP
-    if (args[1] && guest_memory_prefix(memory(), (GuestAddress){args[1]}, sizeof(*action), GUEST_READ) !=
-                       sizeof(*action))
-        return -LINUX_EFAULT;
-    if (args[2] && !writable(args[2], sizeof(*action))) return -LINUX_EFAULT;
-    GuestSigaction previous = *action;
-    if (args[1]) memcpy(action, (const void *)(uintptr_t)args[1], sizeof(*action));
-    if (args[2]) memcpy((void *)(uintptr_t)args[2], &previous, sizeof(previous));
-    return 0;
-}
-
-static int64_t signal_mask(LinuxGuestThread *thread, const uint64_t args[6]) {
-    enum { BLOCK, UNBLOCK, SETMASK };
-    if (args[3] != sizeof(uint64_t)) return -LINUX_EINVAL;
-    uint64_t previous = thread->signal_mask, set = 0;
-    if (args[1]) {
-        if (args[0] > SETMASK) return -LINUX_EINVAL;
-        if (guest_memory_prefix(memory(), (GuestAddress){args[1]}, sizeof(set), GUEST_READ) != sizeof(set))
-            return -LINUX_EFAULT;
-        memcpy(&set, (const void *)(uintptr_t)args[1], sizeof(set));
-        set &= ~((UINT64_C(1) << 8) | (UINT64_C(1) << 18)); // SIGKILL, SIGSTOP
-    }
-    if (args[2] && !writable(args[2], sizeof(previous))) return -LINUX_EFAULT;
-    if (args[1])
-        thread->signal_mask = args[0] == BLOCK ? previous | set : args[0] == UNBLOCK ? previous & ~set : set;
-    if (args[2]) memcpy((void *)(uintptr_t)args[2], &previous, sizeof(previous));
-    return 0;
-}
-
 static int sample_clock(uint32_t clock, int resolution, int64_t value[2]) {
     struct timespec time;
     if ((resolution ? clock_getres : clock_gettime)((clockid_t)clock, &time)) return -errno;
@@ -271,8 +231,7 @@ static int64_t clone_thread(LinuxGuestThread *parent, const uint64_t args[6]) {
     WorkerThread *child = calloc(1, sizeof(*child));
     if (!child) return -LINUX_ENOMEM;
     child->guest.guest_fs = request.flags & KERNEL_CLONE_SETTLS ? request.tls : parent->guest_fs;
-    child->guest.signal_mask = parent->signal_mask;
-    child->task = (KernelTask){.process = &worker.process};
+    kernel_task_clone(&child->task, &worker_thread(parent)->task);
     if (request.flags & KERNEL_CLONE_CHILD_CLEARTID)
         child->guest.clear_child_tid = (uint32_t *)(uintptr_t)request.child_tid;
     int error = worker.engine->clone(parent, &child->guest, request.stack);
@@ -333,12 +292,13 @@ static pid_t fork_host(void) {
 typedef struct VforkParent {
     struct VforkParent *outer; // the parent was itself a vfork child
     LinuxGuestThread saved;    // the parent's guest state, as clone made it for a child
-    uint64_t guest_fs, signal_mask;
+    uint64_t guest_fs;
     uint32_t *clear_child_tid;
+    uint64_t signal_mask;
+    LinuxSigAction actions[64];
     GuestFdTable files;
     char cwd[KERNEL_PATH_MAX];
     uint32_t umask;
-    GuestSigaction actions[SIGNAL_COUNT];
 } VforkParent;
 
 static int64_t start_vfork(LinuxGuestThread *thread, const KernelCloneArgs *request) {
@@ -351,12 +311,12 @@ static int64_t start_vfork(LinuxGuestThread *thread, const KernelCloneArgs *requ
         return error;
     }
     parent->guest_fs = thread->guest_fs;
-    parent->signal_mask = thread->signal_mask;
     parent->clear_child_tid = thread->clear_child_tid;
     guest_fd_table_copy(&worker.files, &parent->files);
     strcpy(parent->cwd, worker.kernel_files.cwd.path);
     parent->umask = worker.kernel_files.umask;
-    memcpy(parent->actions, worker.actions, sizeof(parent->actions));
+    parent->signal_mask = worker_thread(thread)->task.signal_mask;
+    memcpy(parent->actions, worker.process.actions, sizeof(parent->actions));
     parent->outer = worker.vfork;
     worker.vfork = parent;
     if (request->flags & KERNEL_CLONE_SETTLS) thread->guest_fs = request->tls;
@@ -374,9 +334,9 @@ static int64_t finish_vfork(LinuxGuestThread *thread, int64_t pid) {
     guest_fd_table_restore(&worker.files, &parent->files);
     if (strcmp(worker.kernel_files.cwd.path, parent->cwd)) kernel_files_chdir(&worker.kernel_files, parent->cwd);
     worker.kernel_files.umask = parent->umask;
-    memcpy(worker.actions, parent->actions, sizeof(worker.actions));
+    memcpy(worker.process.actions, parent->actions, sizeof(parent->actions));
+    worker_thread(thread)->task.signal_mask = parent->signal_mask;
     thread->guest_fs = parent->guest_fs;
-    thread->signal_mask = parent->signal_mask;
     thread->clear_child_tid = parent->clear_child_tid;
     worker.engine->restore(thread, &parent->saved);
     free(parent);
@@ -417,13 +377,6 @@ static int64_t fork_process(LinuxGuestThread *thread, const uint64_t args[6]) {
         (uint32_t *)(uintptr_t)request.child_tid : NULL;
     if (request.stack) worker.engine->set_stack(thread, request.stack);
     return 0;
-}
-
-// The guest's dispositions on execve: handled signals go back to their default action, ignored
-// ones stay ignored (the mask is the thread's and stays too).
-static void reset_signal_actions(void) {
-    for (size_t i = 0; i < SIGNAL_COUNT; ++i)
-        if (worker.actions[i].handler != (uint64_t)(uintptr_t)SIG_IGN) worker.actions[i] = (GuestSigaction){0};
 }
 
 // Ends the process as Linux does when execve fails after the old program is gone.
@@ -475,7 +428,7 @@ static int64_t exec_program(LinuxGuestThread *thread, const uint64_t args[6]) {
 
     linux_memory_reset(&worker.space);
     guest_fd_close_on_exec(&worker.files);
-    reset_signal_actions();
+    kernel_signal_on_exec(&worker.process);
     thread->guest_fs = 0;
     thread->clear_child_tid = NULL;
     linux_program_release(&current_program);
@@ -496,7 +449,7 @@ static int64_t send_signal(const uint64_t args[6]) {
     int target = (int)args[0], signal_number = (int)args[1];
     if (signal_number < 0 || signal_number > SIGNAL_COUNT) return -LINUX_EINVAL;
     int own = args[2] == KILL ? target == getpid() || target == 0 : args[2] == TKILL || (int)args[3] == getpid();
-    if (own && signal_number && worker.actions[signal_number - 1].handler) return 0;
+    if (own && signal_number && kernel_signal_action(&worker.process, signal_number)->handler) return 0;
     long result = args[2] == KILL ? kill(target, signal_number) :
                   args[2] == TKILL ? syscall(SYS_tkill, target, signal_number) :
                   syscall(SYS_tgkill, (int)args[3], target, signal_number);
@@ -532,8 +485,6 @@ static int64_t operation(KernelTask *task, GuestOperation op, const uint64_t arg
     case GUEST_FUTEX: return blocking_syscall(SYS_futex, args);
     case GUEST_GETRANDOM: return blocking_syscall(SYS_getrandom, args);
     case GUEST_YIELD: return host_result(sched_yield());
-    case GUEST_SIGACTION: return signal_action(args);
-    case GUEST_SIGMASK: return signal_mask(thread, args);
     default:
         return -LINUX_ENOSYS;
     }

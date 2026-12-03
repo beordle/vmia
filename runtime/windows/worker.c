@@ -14,6 +14,7 @@
 #include "../core/pipe.h"
 #include "../core/signal.h"
 #include "../core/sys_task.h"
+#include "../core/sys_signal.h"
 #include "../core/task.h"
 #include "../core/vdso.h"
 #include "../core/vfs.h"
@@ -91,7 +92,6 @@ typedef struct WindowsThread {
 #endif
     KernelTask task;
     uint64_t fs_base;
-    uint64_t signal_mask;
     uint32_t *clear_tid;
     uint32_t *set_tid;
     uint32_t tid;
@@ -132,8 +132,6 @@ static struct {
     char cwd[EXEC_PATH_MAX];
     SRWLOCK fd_lock;
     SRWLOCK memory_lock;
-    SRWLOCK signal_lock;
-    uint64_t sigactions[64][4];
 } worker;
 
 static int reject(const char *message) {
@@ -565,9 +563,7 @@ static int exec_guest(const uint64_t args[6]) {
         worker.image = candidate;
         guest_fd_close_on_exec(&worker.files);
         kernel_signal_clear_all(&worker.sigstate);
-        for (size_t signum = 0; signum < 64; ++signum)
-            if (worker.sigactions[signum][0] != 1)
-                memset(worker.sigactions[signum], 0, sizeof(worker.sigactions[signum]));
+        kernel_signal_on_exec(&worker.process);
         active->fs_base = 0;
         active->clear_tid = NULL;
 #ifdef ELF_RUNTIME_X86_SHADOW
@@ -607,25 +603,6 @@ static int arch_prctl(uint64_t code, uint64_t argument) {
     default:
         return -22;
     }
-}
-
-static int signal_mask(const uint64_t args[6]) {
-    uint64_t previous = active->signal_mask, set;
-    if (args[3] != sizeof(set)) return -22;
-    if (args[1]) {
-        if ((uint32_t)args[0] > 2) return -22;
-        if (!mapped(args[1], sizeof(set), GUEST_READ)) return -14;
-        memcpy(&set, (void *)(uintptr_t)args[1], sizeof(set));
-        set &= ~((UINT64_C(1) << 8) | (UINT64_C(1) << 18)); // SIGKILL and SIGSTOP
-        switch ((uint32_t)args[0]) {
-        case 0: set = previous | set; break;
-        case 1: set = previous & ~set; break;
-        }
-    }
-    if (args[2] && !mapped(args[2], sizeof(previous), GUEST_WRITE)) return -14;
-    if (args[1]) active->signal_mask = set;
-    if (args[2]) memcpy((void *)(uintptr_t)args[2], &previous, sizeof(previous));
-    return 0;
 }
 
 static void futex_unlock_memory(void *ctx) {
@@ -712,9 +689,8 @@ static int64_t clone_thread(const uint64_t args[6]) {
     HANDLE ready = child->ready;
     uint32_t tid = (uint32_t)InterlockedIncrement(&worker.next_tid);
     child->tid = tid;
-    child->task = (KernelTask){.process = &worker.process};
+    kernel_task_clone(&child->task, &active->task);
     child->fs_base = flags & SETTLS ? args[4] : active->fs_base;
-    child->signal_mask = active->signal_mask;
     if (flags & CHILD_SETTID) child->set_tid = (void *)(uintptr_t)args[3];
     if (flags & CHILD_CLEARTID) child->clear_tid = (void *)(uintptr_t)args[3];
 #ifdef ELF_RUNTIME_X86_SHADOW
@@ -985,24 +961,6 @@ static int64_t emit_windows_statfs(uint64_t output) {
     LinuxStatfs wire;
     abi_encode_statfs(&fs, &wire);
     memcpy((void *)(uintptr_t)output, &wire, sizeof(wire));
-    return 0;
-}
-
-static int64_t guest_sigaction(const uint64_t args[6]) {
-    unsigned signum = (uint32_t)args[0];
-    uint64_t next[4];
-    if (!signum || signum > 64 || args[3] != sizeof(uint64_t)) return -22;
-    if (args[1]) {
-        if (signum == 9 || signum == 19) return -22;
-        if (!mapped(args[1], sizeof(next), GUEST_READ)) return -14;
-        memcpy(next, (const void *)(uintptr_t)args[1], sizeof(next));
-    }
-    if (args[2] && !mapped(args[2], sizeof(next), GUEST_WRITE)) return -14;
-    AcquireSRWLockExclusive(&worker.signal_lock);
-    uint64_t *current = worker.sigactions[signum - 1];
-    if (args[2]) memcpy((void *)(uintptr_t)args[2], current, sizeof(next));
-    if (args[1]) memcpy(current, next, sizeof(next));
-    ReleaseSRWLockExclusive(&worker.signal_lock);
     return 0;
 }
 
@@ -1385,8 +1343,6 @@ static int64_t operation(KernelTask *task, GuestOperation op, const uint64_t arg
         return linux_clock_operation(&worker.image.memory, op, args, windows_sample_clock);
     case GUEST_NANOSLEEP: return guest_nanosleep(args[0]);
     case GUEST_CLOCK_NANOSLEEP: return args[0] > 1 || args[1] ? -38 : guest_nanosleep(args[2]);
-    case GUEST_SIGACTION: return guest_sigaction(args);
-    case GUEST_SIGMASK: return signal_mask(args);
     case GUEST_SIGNALFD:
         return kernel_signalfd_op(&worker.files, &worker.sigstate,
                                   (int)(int32_t)args[0], args[1], (unsigned)args[2]);
@@ -1453,8 +1409,11 @@ static void exit_guest_thread(unsigned status) {
     _endthreadex(status);
 }
 
+// The calls that change process-wide tables in core/ and take fd_lock for it: the fd table, and
+// with rt_sigaction (13) the signal dispositions (refactor/02-context.md 2.8 replaces this list).
 static int fd_syscall(uint64_t number) {
     switch (number) {
+    case 13:
     case 0: case 1: case 2: case 3: case 4: case 5: case 6: case 7: case 8: case 9:
     case 16: case 17: case 18: case 19: case 20: case 21: case 22: case 32: case 33: case 53: case 59:
     case 41: case 42: case 43: case 44: case 45: case 46: case 47: case 48: case 49: case 50:

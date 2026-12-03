@@ -15,6 +15,7 @@
 #include "../core/mm.h"
 #include "../core/pipe.h"
 #include "../core/signal.h"
+#include "../core/sys_signal.h"
 #include "../core/socket.h"
 #include "../core/sysvipc.h"
 #include "../core/vfs.h"
@@ -77,12 +78,12 @@ static struct {
     size_t image_size;
     DarwinGuestExec exec;
     pthread_mutex_t *lock;
-    LinuxSigAction signals[65];
     uint64_t rlimits[16][2];
     uint64_t cap_effective, cap_permitted, cap_inheritable;
     pid_t initial_pid;
 } task;
-static _Thread_local uint64_t signal_mask;
+// The guest thread this host thread runs (darwin_guest_attach_task).
+static _Thread_local KernelTask *current;
 static KernelSignalState sigstate;
 static _Atomic uint64_t host_pending_mask;
 static _Atomic int32_t host_pending_pid[64];
@@ -208,6 +209,9 @@ GuestFdResource darwin_stream_file(int fd) {
 
 KernelProcess *darwin_guest_process(void) { return &process; }
 
+void darwin_guest_attach_task(KernelTask *task) { current = task; }
+KernelTask *darwin_guest_task(void) { return current; }
+
 int darwin_guest_init(GuestMemory *memory, int rootfs, int in_instance, DarwinGuestExec exec,
                       pthread_mutex_t *process_lock) {
     process = (KernelProcess){.machine = GUEST_AARCH64, .memory = memory};
@@ -284,8 +288,7 @@ void darwin_guest_on_exec(void) {
     atomic_store_explicit(&host_pending_mask, 0, memory_order_release);
     kernel_signal_clear_all(&sigstate);
     darwin_signal_reset_cookies();
-    for (size_t index = 0; index < sizeof(task.signals) / sizeof(task.signals[0]); ++index)
-        if (task.signals[index].handler != 1) task.signals[index] = (LinuxSigAction){0};
+    kernel_signal_on_exec(&process);
 }
 
 static int64_t stream_transfer(const void *context, GuestFdResource resource, void *buffer, size_t count, int writing) {
@@ -297,7 +300,7 @@ static int64_t stream_transfer(const void *context, GuestFdResource resource, vo
     int error = errno;
     pthread_mutex_lock(task.lock);
     exec_host_unblock();
-    if (result < 0 && writing && error == EPIPE && task.signals[13].handler == 0) {
+    if (result < 0 && writing && error == EPIPE && kernel_signal_action(&process, 13)->handler == 0) {
         // Default SIGPIPE disposition in Linux terminates the process.
         raise(SIGPIPE);
     }
@@ -1524,13 +1527,13 @@ static int wait_guest(int pid, uint64_t address, uint64_t options, uint64_t usag
             if (result >= 0 || error != EINTR) break;
             darwin_guest_drain_host_signals();
             // Do not spuriously fail wait4 with EINTR for default-ignored SIGCHLD/SIGURG/SIGWINCH.
-            uint64_t p = kernel_signal_pending_hint(&sigstate) & ~signal_mask;
+            uint64_t p = kernel_signal_pending_hint(&sigstate) & ~current->signal_mask;
             uint64_t actionable = 0;
             while (p) {
                 unsigned idx = (unsigned)__builtin_ctzll(p);
                 p &= p - 1;
                 int s = (int)(idx + 1);
-                uint64_t h = task.signals[s].handler;
+                uint64_t h = kernel_signal_action(&process, s)->handler;
                 if (h == 1) continue;
                 if (h == 0 && (s == 17 || s == 18 || s == 23 || s == 28)) continue;
                 actionable |= UINT64_C(1) << idx;
@@ -1688,38 +1691,6 @@ static int64_t guest_ioctl(int fd, uint32_t request, uint64_t argument) {
     return 0;
 }
 
-static int guest_sigaction(uint64_t number, uint64_t input, uint64_t output, uint64_t size) {
-    if (!number || number > 64 || size != sizeof(uint64_t) || (input && (number == 9 || number == 19)))
-        return -22;
-    LinuxSigAction action;
-    if (input && copy_guest_value(input, &action, sizeof(action), 0)) return -14;
-    if (output && copy_guest_value(output, &task.signals[number], sizeof(action), 1)) return -14;
-    if (input) task.signals[number] = action;
-    return 0;
-}
-
-static int guest_sigmask(uint64_t how, uint64_t input, uint64_t output, uint64_t size) {
-    if (size != sizeof(uint64_t) || (input && how > 2)) return -22;
-    uint64_t mask;
-    if (input && copy_guest_value(input, &mask, sizeof(mask), 0)) return -14;
-    if (output && copy_guest_value(output, &signal_mask, sizeof(mask), 1)) return -14;
-    if (input) {
-        mask &= ~((UINT64_C(1) << 8) | (UINT64_C(1) << 18));
-        if (how == 0) signal_mask |= mask;
-        else if (how == 1) signal_mask &= ~mask;
-        else signal_mask = mask;
-    }
-    return 0;
-}
-
-uint64_t darwin_guest_signal_mask(void) {
-    return signal_mask;
-}
-
-void darwin_guest_inherit_signal_mask(uint64_t mask) {
-    signal_mask = mask & ~((UINT64_C(1) << 8) | (UINT64_C(1) << 18));
-}
-
 uint64_t darwin_guest_pending_signals(void) {
     darwin_guest_drain_host_signals();
     return kernel_signal_pending_hint(&sigstate);
@@ -1727,11 +1698,11 @@ uint64_t darwin_guest_pending_signals(void) {
 
 LinuxSigAction darwin_guest_get_sigaction(int number) {
     if (number < 1 || number > 64) return (LinuxSigAction){0};
-    return task.signals[number];
+    return *kernel_signal_action(&process, number);
 }
 
 void darwin_guest_reset_sigaction(int number) {
-    if (number >= 1 && number <= 64) task.signals[number] = (LinuxSigAction){0};
+    if (number >= 1 && number <= 64) *kernel_signal_action(&process, number) = (LinuxSigAction){0};
 }
 
 KernelSignalState *darwin_guest_signal_state(void) {
@@ -1742,7 +1713,7 @@ int darwin_guest_queue_self_signal(int pid, int number) {
     if (number < 0 || number > 64) return -LINUX_EINVAL;
     if (pid != 0 && pid != getpid()) return -LINUX_ENOSYS;
     if (!number) return 0;
-    if (task.signals[number].handler == 1 && !(signal_mask & (UINT64_C(1) << (number - 1))))
+    if (kernel_signal_action(&process, number)->handler == 1 && !(current->signal_mask & (UINT64_C(1) << (number - 1))))
         return 0;
     return kernel_signal_queue(&sigstate, number, (uint32_t)getpid(), guest_effective_uid(), LINUX_SI_USER);
 }
@@ -1752,17 +1723,17 @@ int darwin_guest_next_signal_info(LinuxSigAction *action, uint64_t *previous_mas
     darwin_guest_drain_host_signals();
     for (;;) {
         LinuxSignalfdSiginfo info = {0};
-        int number = kernel_signal_dequeue_masked(&sigstate, signal_mask, &info);
+        int number = kernel_signal_dequeue_masked(&sigstate, current->signal_mask, &info);
         if (!number) return 0;
         uint64_t bit = UINT64_C(1) << (unsigned)(number - 1);
-        *action = task.signals[number];
+        *action = *kernel_signal_action(&process, number);
         if (action->handler == 1) continue;
-        *previous_mask = signal_mask;
+        *previous_mask = current->signal_mask;
         if (info_out) *info_out = info;
         if (action->handler > 1) {
-            if (action->flags & LINUX_SA_RESETHAND) task.signals[number] = (LinuxSigAction){0};
-            darwin_guest_inherit_signal_mask(signal_mask | action->mask |
-                (action->flags & LINUX_SA_NODEFER ? 0 : bit));
+            if (action->flags & LINUX_SA_RESETHAND) *kernel_signal_action(&process, number) = (LinuxSigAction){0};
+            kernel_signal_swap_mask(current, current->signal_mask | action->mask |
+                                    (action->flags & LINUX_SA_NODEFER ? 0 : bit));
         }
         return number;
     }
@@ -2187,13 +2158,13 @@ static int64_t guest_nanosleep(uint64_t request, uint64_t remainder) {
         exec_host_unblock();
         if (!status || error != EINTR) break;
         darwin_guest_drain_host_signals();
-        uint64_t p = kernel_signal_pending_hint(&sigstate) & ~signal_mask;
+        uint64_t p = kernel_signal_pending_hint(&sigstate) & ~current->signal_mask;
         uint64_t actionable = 0;
         while (p) {
             unsigned idx = (unsigned)__builtin_ctzll(p);
             p &= p - 1;
             int s = (int)(idx + 1);
-            uint64_t h = task.signals[s].handler;
+            uint64_t h = kernel_signal_action(&process, s)->handler;
             if (h == 1) continue;
             if (h == 0 && (s == 17 || s == 18 || s == 23 || s == 28)) continue;
             actionable |= UINT64_C(1) << idx;
@@ -2356,13 +2327,13 @@ static int64_t guest_clock_nanosleep(uint64_t clk, uint64_t flags, uint64_t requ
         exec_host_unblock();
         if (!status || syserr != EINTR) break;
         darwin_guest_drain_host_signals();
-        uint64_t p = kernel_signal_pending_hint(&sigstate) & ~signal_mask;
+        uint64_t p = kernel_signal_pending_hint(&sigstate) & ~current->signal_mask;
         uint64_t actionable = 0;
         while (p) {
             unsigned idx = (unsigned)__builtin_ctzll(p);
             p &= p - 1;
             int s = (int)(idx + 1);
-            uint64_t h = task.signals[s].handler;
+            uint64_t h = kernel_signal_action(&process, s)->handler;
             if (h == 1) continue;
             if (h == 0 && (s == 17 || s == 18 || s == 23 || s == 28)) continue;
             actionable |= UINT64_C(1) << idx;
@@ -2646,11 +2617,9 @@ static int64_t operation(KernelTask *kernel_task, GuestOperation op, const uint6
     }
     case GUEST_EXECVE: return exec_guest(args);
     case GUEST_WAIT: return wait_guest(fd, args[1], args[2], args[3]);
-    case GUEST_SIGACTION: return guest_sigaction(args[0], args[1], args[2], args[3]);
-    case GUEST_SIGMASK: return guest_sigmask(args[0], args[1], args[2], args[3]);
     case GUEST_SIGPENDING: {
         if (args[1] != sizeof(uint64_t)) return -LINUX_EINVAL;
-        uint64_t p = darwin_guest_pending_signals() & signal_mask;
+        uint64_t p = darwin_guest_pending_signals() & current->signal_mask;
         return copy_guest_value(args[0], &p, sizeof(p), 1);
     }
     case GUEST_ITIMER: {
@@ -2741,13 +2710,8 @@ static int64_t operation(KernelTask *kernel_task, GuestOperation op, const uint6
     }
 }
 
-static uint64_t exchange_signal_mask(uint64_t mask) {
-    uint64_t previous = darwin_guest_signal_mask();
-    darwin_guest_inherit_signal_mask(mask);
-    return previous;
-}
 
 const GuestHost darwin_guest_host = {
     .files = &task.files, .rw = rw, .writev = write_vectors, .readv = read_vectors,
-    .operation = operation, .events = &darwin_fd_events, .exchange_signal_mask = exchange_signal_mask,
+    .operation = operation, .events = &darwin_fd_events,
 };

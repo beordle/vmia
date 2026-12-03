@@ -31,7 +31,6 @@ typedef struct LinuxGuestThread {
     union {
         struct {
             uint64_t guest_fs; // the guest's TLS pointer, as arch_prctl(ARCH_SET_FS) last set it
-            uint64_t signal_mask;
             uint32_t *clear_child_tid;
             uint32_t tid;
         };

@@ -89,7 +89,7 @@ typedef enum {
     GUEST_CLOCK_GETTIME, GUEST_CLOCK_GETRES, GUEST_GETTIMEOFDAY, GUEST_TIME,
     GUEST_NANOSLEEP, GUEST_CLOCK_NANOSLEEP, GUEST_MADVISE, GUEST_MINCORE,
     GUEST_PIPE, GUEST_FORK, GUEST_EXECVE, GUEST_WAIT,
-    GUEST_GETPPID, GUEST_SIGACTION, GUEST_SIGMASK, GUEST_SIGNALFD, GUEST_KILL,
+    GUEST_GETPPID, GUEST_SIGNALFD, GUEST_KILL,
     GUEST_SIGALTSTACK, GUEST_SIGPENDING, GUEST_SIGSUSPEND, GUEST_SIGTIMEDWAIT,
     GUEST_SET_ROBUST_LIST, GUEST_GET_ROBUST_LIST, GUEST_RLIMIT, GUEST_ITIMER, GUEST_SYSV_IPC,
     GUEST_CAPGET, GUEST_CAPSET, GUEST_GETRUSAGE, GUEST_MSYNC, GUEST_RT_SIGQUEUEINFO,
@@ -130,7 +130,6 @@ typedef struct {
     // For the calls core/ does not answer itself, on behalf of `task` (core/task.h).
     int64_t (*operation)(struct KernelTask *task, GuestOperation operation, const uint64_t args[6]);
     const GuestFdEventOps *events; // each member optional: a NULL one makes its calls ENOSYS
-    uint64_t (*exchange_signal_mask)(uint64_t new_mask);
 } GuestHost;
 
 // Callers validate the guest span and permissions before accessing the backing.
@@ -141,6 +140,9 @@ static inline void *guest_memory_data(const GuestMemory *memory, uint64_t addres
 }
 
 size_t guest_memory_prefix(const GuestMemory *memory, GuestAddress start, size_t size, unsigned required);
+// `size` bytes from or to guest memory, all of them readable or writable. 0 or -EFAULT.
+int guest_copy_in(const GuestMemory *memory, uint64_t address, void *out, size_t size);
+int guest_copy_out(const GuestMemory *memory, uint64_t address, const void *data, size_t size);
 int guest_copy_string(const GuestMemory *memory, uint64_t address, char *out, size_t capacity);
 int guest_copy_string_vector(const GuestMemory *memory, uint64_t address, char **vector, size_t slots,
                              char **cursor, size_t *remaining, size_t *count);

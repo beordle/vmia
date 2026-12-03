@@ -44,3 +44,7 @@ KernelCloneArgs kernel_clone_fork(int vfork) {
         .flags = LINUX_SIGCHLD | (vfork ? KERNEL_CLONE_VM | KERNEL_CLONE_VFORK : 0),
     };
 }
+
+void kernel_task_clone(KernelTask *child, const KernelTask *parent) {
+    *child = (KernelTask){.process = parent->process, .signal_mask = parent->signal_mask};
+}

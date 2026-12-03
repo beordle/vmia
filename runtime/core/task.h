@@ -10,16 +10,19 @@
 // keep one KernelProcess per guest process; a fork child has the copies the host's fork made.
 
 #include "guest.h"
+#include "signal.h"
 
 typedef struct KernelProcess {
     GuestMachine machine;
     // The address space as the kernel sees it. The host owns the mappings behind it and changes
     // both together (HostMem; linux/memory.h, windows/memory.c, macOS's execution memory).
     GuestMemory *memory;
+    LinuxSigAction actions[64]; // by signal number minus one (core/sys_signal.h)
 } KernelProcess;
 
 typedef struct KernelTask {
     KernelProcess *process;
+    uint64_t signal_mask; // the signals this thread blocks (core/sys_signal.h)
 } KernelTask;
 
 #endif

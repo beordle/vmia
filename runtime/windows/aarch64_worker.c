@@ -10,6 +10,7 @@
 #include "../core/guest.h"
 #include "../core/pipe.h"
 #include "../core/signal.h"
+#include "../core/sys_task.h"
 #include "../core/task.h"
 #include "../core/vdso.h"
 #include "fd_events.h"
@@ -492,14 +493,12 @@ static int64_t win_operation(KernelTask *task, GuestOperation op, const uint64_t
     }
 }
 
-static uint64_t win_exchange_sigmask(uint64_t mask) { (void)mask; return 0; }
 
 static const GuestHost win_guest_host = {
     .files = &win_engine.files,
     .rw = win_rw, .writev = win_writev, .readv = win_readv,
     .operation = win_operation,
     .events = &windows_fd_events,
-    .exchange_signal_mask = win_exchange_sigmask,
 };
 
 static WinThread *alloc_thread_state(void) {
@@ -550,6 +549,7 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
             child->arch.tls = (call.args[0] & 0x80000) ? call.args[3] : st->arch.tls;
             child->start_pc = next_pc;
             child->tid = ++win_engine.next_tid;
+            kernel_task_clone(&child->task, &st->task);
             HANDLE h = CreateThread(NULL, 0, win_thread_entry, child, 0, NULL);
             if (!h) { res.value = -11; _aligned_free(child); }
             else { CloseHandle(h); atomic_fetch_add(&win_engine.threads, 1); res.value = child->tid; }

@@ -3,6 +3,7 @@
 #include "errno_map.h"
 #include "sys_file.h"
 #include "sys_task.h"
+#include "sys_signal.h"
 #include "task.h"
 
 #include <stdatomic.h>
@@ -765,7 +766,6 @@ static int64_t epoll_wait_guest(KernelTask *task, const GuestHost *host,
     uint64_t mask = 0;
     if (set_mask) {
         if (args[5] != sizeof(mask)) return -LINUX_EINVAL;
-        if (!host->exchange_signal_mask) return -LINUX_ENOSYS;
         if (guest_memory_prefix(memory, (GuestAddress){args[4]}, sizeof(mask), GUEST_READ) != sizeof(mask))
             return -LINUX_EFAULT;
         memcpy(&mask, guest_memory_data(memory, args[4]), sizeof(mask));
@@ -779,10 +779,10 @@ static int64_t epoll_wait_guest(KernelTask *task, const GuestHost *host,
     GuestFdEvent stack_events[64];
     GuestFdEvent *events = (size_t)limit <= 64 ? stack_events : malloc((size_t)limit * sizeof(*events));
     if (!events) return -LINUX_ENOMEM;
-    uint64_t previous = set_mask ? host->exchange_signal_mask(mask) : 0;
+    uint64_t previous = set_mask ? kernel_signal_swap_mask(task, mask) : 0;
     int64_t count = host->events->wait((int)(uint32_t)args[0], events, (size_t)limit,
                                         (int)(uint32_t)args[3]);
-    if (set_mask) host->exchange_signal_mask(previous);
+    if (set_mask) kernel_signal_swap_mask(task, previous);
     if (count <= 0) {
         if (events != stack_events) free(events);
         return count;
@@ -813,8 +813,7 @@ static int64_t poll_guest(KernelTask *task, const GuestHost *host,
     if (precise) {
         if (args[3]) {
             if (args[4] != sizeof(sigmask)) return -LINUX_EINVAL;
-            if (!host->exchange_signal_mask) return -LINUX_ENOSYS;
-            if (guest_memory_prefix(memory, (GuestAddress){args[3]}, sizeof(sigmask), GUEST_READ) != sizeof(sigmask))
+                if (guest_memory_prefix(memory, (GuestAddress){args[3]}, sizeof(sigmask), GUEST_READ) != sizeof(sigmask))
                 return -LINUX_EFAULT;
             memcpy(&sigmask, guest_memory_data(memory, args[3]), sizeof(sigmask));
             set_mask = 1;
@@ -849,9 +848,9 @@ static int64_t poll_guest(KernelTask *task, const GuestHost *host,
         }
         memcpy(fds, guest_memory_data(memory, address.value), bytes);
     }
-    uint64_t previous = set_mask ? host->exchange_signal_mask(sigmask) : 0;
+    uint64_t previous = set_mask ? kernel_signal_swap_mask(task, sigmask) : 0;
     int64_t result = host->events->poll(fds, count, &remaining);
-    if (set_mask) host->exchange_signal_mask(previous);
+    if (set_mask) kernel_signal_swap_mask(task, previous);
     if (result >= 0 && bytes) {
         if (guest_memory_prefix(memory, address, bytes, GUEST_WRITE) != bytes) {
             result = -LINUX_EFAULT;
@@ -901,7 +900,7 @@ static int64_t pselect_guest(KernelTask *task, const GuestHost *host, const uint
             if (guest_memory_prefix(memory, (GuestAddress){sigarg[0]}, sizeof(mask), GUEST_READ) != sizeof(mask))
                 return -LINUX_EFAULT;
             memcpy(&mask, guest_memory_data(memory, sigarg[0]), sizeof(mask));
-            if (host->exchange_signal_mask) set_mask = 1;
+            set_mask = 1;
         }
     }
 
@@ -931,9 +930,9 @@ static int64_t pselect_guest(KernelTask *task, const GuestHost *host, const uint
         if (ev) fds[count++] = (GuestPollFd){.fd = fd, .events = ev, .revents = 0};
     }
 
-    uint64_t previous = set_mask ? host->exchange_signal_mask(mask) : 0;
+    uint64_t previous = set_mask ? kernel_signal_swap_mask(task, mask) : 0;
     int64_t result = host->events->poll(fds, count, &remaining);
-    if (set_mask) host->exchange_signal_mask(previous);
+    if (set_mask) kernel_signal_swap_mask(task, previous);
     if (result < 0) {
         if (fds != stack_fds) free(fds);
         return result;
@@ -1156,8 +1155,8 @@ static GuestSyscallResult dispatch_aarch64(KernelTask *task, const GuestHost *ho
         (const uint64_t[6]){args[0], args[2], 2, args[1]})};
     case 132: return (GuestSyscallResult){.value = operate(task, host, GUEST_SIGALTSTACK, args)};
     case 133: return (GuestSyscallResult){.value = operate(task, host, GUEST_SIGSUSPEND, args)};
-    case 134: return (GuestSyscallResult){.value = operate(task, host, GUEST_SIGACTION, args)};
-    case 135: return (GuestSyscallResult){.value = operate(task, host, GUEST_SIGMASK, args)};
+    case 134: return (GuestSyscallResult){.value = kernel_sigaction(task, args[0], args[1], args[2], args[3])};
+    case 135: return (GuestSyscallResult){.value = kernel_sigprocmask(task, args[0], args[1], args[2], args[3])};
     case 136: return (GuestSyscallResult){.value = operate(task, host, GUEST_SIGPENDING, args)};
     case 137: return (GuestSyscallResult){.value = operate(task, host, GUEST_SIGTIMEDWAIT, args)};
     case 138: return (GuestSyscallResult){.value = operate(task, host, GUEST_RT_SIGQUEUEINFO,
@@ -1280,8 +1279,8 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task, const GuestHost *hos
     case 10: return (GuestSyscallResult){.value = operate(task, host, GUEST_MPROTECT, args)};
     case 11: return (GuestSyscallResult){.value = operate(task, host, GUEST_MUNMAP, args)};
     case 12: return (GuestSyscallResult){.value = operate(task, host, GUEST_BRK, args)};
-    case 13: return (GuestSyscallResult){.value = operate(task, host, GUEST_SIGACTION, args)};
-    case 14: return (GuestSyscallResult){.value = operate(task, host, GUEST_SIGMASK, args)};
+    case 13: return (GuestSyscallResult){.value = kernel_sigaction(task, args[0], args[1], args[2], args[3])};
+    case 14: return (GuestSyscallResult){.value = kernel_sigprocmask(task, args[0], args[1], args[2], args[3])};
     case 16: return (GuestSyscallResult){.value = operate(task, host, GUEST_IOCTL, args)};
     case 17: return (GuestSyscallResult){.value = pread_pwrite(task, host, args, 0)};
     case 18: return (GuestSyscallResult){.value = pread_pwrite(task, host, args, 1)};

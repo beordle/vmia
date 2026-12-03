@@ -27,6 +27,11 @@ enum {
     LINUX_MINSIGSTKSZ_X64   = 2048,
 };
 
+// struct sigaction as rt_sigaction reads it on every 64-bit architecture.
+typedef struct {
+    uint64_t handler, flags, restorer, mask;
+} LinuxSigAction;
+
 typedef struct {
     uint64_t ss_sp;
     int32_t  ss_flags;

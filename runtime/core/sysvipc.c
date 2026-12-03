@@ -196,17 +196,6 @@ static void init_perm(LinuxIpcPerm *p, int32_t key, uint32_t mode, uint16_t seq)
     p->seq = seq;
 }
 
-static int copy_in(const GuestMemory *m, uint64_t addr, void *dst, size_t n) {
-    if (guest_memory_prefix(m, (GuestAddress){addr}, n, GUEST_READ) != n) return -LINUX_EFAULT;
-    if (n) memcpy(dst, guest_memory_data(m, addr), n);
-    return 0;
-}
-
-static int copy_out(const GuestMemory *m, uint64_t addr, const void *src, size_t n) {
-    if (guest_memory_prefix(m, (GuestAddress){addr}, n, GUEST_WRITE) != n) return -LINUX_EFAULT;
-    if (n) memcpy(guest_memory_data(m, addr), src, n);
-    return 0;
-}
 
 // ---- Message Queues ----
 
@@ -257,11 +246,11 @@ static int64_t do_msgctl(const GuestMemory *m, int id, int cmd, uint64_t buf_add
     } else if (cmd == LINUX_IPC_STAT) {
         LinuxMsqidDs snap = q->ds;
         arena_unlock();
-        return copy_out(m, buf_addr, &snap, sizeof(snap));
+        return guest_copy_out(m, buf_addr, &snap, sizeof(snap));
     } else if (cmd == LINUX_IPC_SET) {
         LinuxMsqidDs in;
         arena_unlock();
-        int err = copy_in(m, buf_addr, &in, sizeof(in));
+        int err = guest_copy_in(m, buf_addr, &in, sizeof(in));
         if (err) return err;
         arena_lock();
         q = find_msg_locked(id);
@@ -281,10 +270,10 @@ static int64_t do_msgctl(const GuestMemory *m, int id, int cmd, uint64_t buf_add
 static int64_t do_msgsnd(const KernelSysvIpcHost *host, int id, uint64_t msgp, size_t msgsz, int msgflg) {
     if (msgsz > SYSV_MAX_MSG_BYTES) return -LINUX_EINVAL;
     int64_t mtype = 0;
-    if (copy_in(host->memory, msgp, &mtype, sizeof(mtype))) return -LINUX_EFAULT;
+    if (guest_copy_in(host->memory, msgp, &mtype, sizeof(mtype))) return -LINUX_EFAULT;
     if (mtype <= 0) return -LINUX_EINVAL;
     unsigned char buf[SYSV_MAX_MSG_BYTES];
-    if (msgsz && copy_in(host->memory, msgp + sizeof(mtype), buf, msgsz)) return -LINUX_EFAULT;
+    if (msgsz && guest_copy_in(host->memory, msgp + sizeof(mtype), buf, msgsz)) return -LINUX_EFAULT;
     for (;;) {
         arena_lock();
         SysvMsgSlot *q = find_msg_locked(id);
@@ -347,8 +336,8 @@ static int64_t do_msgrcv(const KernelSysvIpcHost *host, int id, uint64_t msgp, s
             q->ds.msg_lrpid = (int32_t)getpid();
             q->ds.msg_rtime = (int64_t)time(NULL);
             arena_unlock();
-            if (copy_out(host->memory, msgp, &item.mtype, sizeof(item.mtype))) return -LINUX_EFAULT;
-            if (copy_n && copy_out(host->memory, msgp + sizeof(item.mtype), item.data, copy_n))
+            if (guest_copy_out(host->memory, msgp, &item.mtype, sizeof(item.mtype))) return -LINUX_EFAULT;
+            if (copy_n && guest_copy_out(host->memory, msgp + sizeof(item.mtype), item.data, copy_n))
                 return -LINUX_EFAULT;
             return (int64_t)copy_n;
         }
@@ -415,12 +404,12 @@ static int64_t do_semctl(const GuestMemory *m, int id, int semnum, int cmd, uint
     case LINUX_IPC_STAT: {
         LinuxSemidDs snap = s->ds;
         arena_unlock();
-        return copy_out(m, arg, &snap, sizeof(snap));
+        return guest_copy_out(m, arg, &snap, sizeof(snap));
     }
     case LINUX_IPC_SET: {
         LinuxSemidDs in;
         arena_unlock();
-        int err = copy_in(m, arg, &in, sizeof(in));
+        int err = guest_copy_in(m, arg, &in, sizeof(in));
         if (err) return err;
         arena_lock();
         s = find_sem_locked(id);
@@ -460,13 +449,13 @@ static int64_t do_semctl(const GuestMemory *m, int id, int semnum, int cmd, uint
         size_t n = (size_t)s->ds.sem_nsems;
         for (size_t i = 0; i < n; ++i) arr[i] = (uint16_t)s->val[i];
         arena_unlock();
-        return copy_out(m, arg, arr, n * sizeof(uint16_t));
+        return guest_copy_out(m, arg, arr, n * sizeof(uint16_t));
     }
     case LINUX_SEM_SETALL: {
         uint16_t arr[SYSV_MAX_NSEMS];
         size_t n = (size_t)s->ds.sem_nsems;
         arena_unlock();
-        int err = copy_in(m, arg, arr, n * sizeof(uint16_t));
+        int err = guest_copy_in(m, arg, arr, n * sizeof(uint16_t));
         if (err) return err;
         arena_lock();
         s = find_sem_locked(id);
@@ -487,12 +476,12 @@ static int64_t do_semop(const KernelSysvIpcHost *host, int id, uint64_t sops_add
                         uint64_t timeout_addr) {
     if (!nsops || nsops > 32) return -LINUX_EINVAL;
     LinuxSembuf sops[32];
-    if (copy_in(host->memory, sops_addr, sops, nsops * sizeof(sops[0]))) return -LINUX_EFAULT;
+    if (guest_copy_in(host->memory, sops_addr, sops, nsops * sizeof(sops[0]))) return -LINUX_EFAULT;
     struct timespec dl = {0, 0};
     int has_dl = 0;
     if (timeout_addr) {
         int64_t ts[2];
-        if (copy_in(host->memory, timeout_addr, ts, sizeof(ts))) return -LINUX_EFAULT;
+        if (guest_copy_in(host->memory, timeout_addr, ts, sizeof(ts))) return -LINUX_EFAULT;
         if (ts[0] < 0 || ts[1] < 0 || ts[1] >= 1000000000) return -LINUX_EINVAL;
         clock_gettime(CLOCK_MONOTONIC, &dl);
         dl.tv_sec += (time_t)ts[0];
@@ -615,11 +604,11 @@ static int64_t do_shmctl(const GuestMemory *m, int id, int cmd, uint64_t buf_add
     } else if (cmd == LINUX_IPC_STAT) {
         LinuxShmidDs snap = sh->ds;
         arena_unlock();
-        return copy_out(m, buf_addr, &snap, sizeof(snap));
+        return guest_copy_out(m, buf_addr, &snap, sizeof(snap));
     } else if (cmd == LINUX_IPC_SET) {
         LinuxShmidDs in;
         arena_unlock();
-        int err = copy_in(m, buf_addr, &in, sizeof(in));
+        int err = guest_copy_in(m, buf_addr, &in, sizeof(in));
         if (err) return err;
         arena_lock();
         slot = find_shm_slot_locked(id);

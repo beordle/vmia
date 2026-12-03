@@ -10,6 +10,8 @@
 #include "syscall_entry.h"
 #include "../core/elf_rebase.h"
 #include "../core/vdso.h"
+#include "../core/sys_signal.h"
+#include "../core/sys_task.h"
 
 #include <CommonCrypto/CommonDigest.h>
 #include <errno.h>
@@ -563,7 +565,7 @@ static void dispatch_syscall(void) {
     } else if (call.number == 139) { // rt_sigreturn
         uint64_t mask;
         if (darwin_signal_return(&execution.memory, &guest.saved, &guest.x18, &mask)) _exit(139);
-        darwin_guest_inherit_signal_mask(mask);
+        kernel_signal_swap_mask(&guest.task, mask);
         result.value = (int64_t)guest.saved.__ss.__x[0];
     } else if (mapped_library != INT64_MIN) {
         result.value = mapped_library;
@@ -1060,9 +1062,10 @@ static int run_guest(GuestAddress sp, GuestAddress entry) {
 
 typedef struct {
     _STRUCT_MCONTEXT64 saved;
-    uint64_t tls, x18, signal_mask, set_tid, clear_tid;
+    uint64_t tls, x18, set_tid, clear_tid;
     void *dispatch_stack, *signal_stack;
     unsigned tid;
+    KernelTask task;
 } ThreadStart;
 
 static void *enter_thread(void *argument) {
@@ -1071,10 +1074,10 @@ static void *enter_thread(void *argument) {
     guest.tls = start->tls;
     guest.x18 = start->x18;
     guest.tid = start->tid;
-    guest.task = (KernelTask){.process = darwin_guest_process()};
+    guest.task = start->task;
+    darwin_guest_attach_task(&guest.task);
     guest.clear_tid = start->clear_tid;
     uint64_t set_tid = start->set_tid;
-    darwin_guest_inherit_signal_mask(start->signal_mask);
     if (attach_thread_stacks(start->dispatch_stack, start->signal_stack)) _exit(125);
     free(start);
 #ifdef ELF_RUNTIME_ALPINE
@@ -1119,9 +1122,10 @@ static int64_t clone_thread(const uint64_t args[6]) {
     unsigned tid = ++next_tid;
     *start = (ThreadStart){
         .saved = guest.saved, .tls = flags & SETTLS ? args[3] : guest.tls, .x18 = guest.x18,
-        .signal_mask = darwin_guest_signal_mask(), .set_tid = flags & CHILD_SETTID ? args[4] : 0,
-        .clear_tid = flags & CHILD_CLEARTID ? args[4] : 0, .tid = tid,
+        .set_tid = flags & CHILD_SETTID ? args[4] : 0, .clear_tid = flags & CHILD_CLEARTID ? args[4] : 0,
+        .tid = tid,
     };
+    kernel_task_clone(&start->task, &guest.task);
     if (allocate_thread_stacks(&start->dispatch_stack, &start->signal_stack)) {
         free(start);
         return -12;
@@ -1496,6 +1500,7 @@ int main(int argc, char **argv) {
     }
     guest.tid = next_tid = (unsigned)getpid();
     guest.task = (KernelTask){.process = darwin_guest_process()};
+    darwin_guest_attach_task(&guest.task);
     syscall_entry_set_pid(next_tid);
     // fixed_native_run replaces these when it takes over (at start or on execve).
     exec_hooks_set(&guest_code_exec_hooks);

@@ -118,6 +118,8 @@ typedef struct KernelTask {
 - **线程计数和 tid 分配**留在各执行后端，阶段 4d 收回线程创建时再处理。
 - `DarwinThread` 的首个成员必须是 `AArch64ThreadState`（`fixed_native.c:51` 的注释），所以 `KernelTask` 作为 `DarwinThread` 的一个成员嵌入，不能放在最前面。
 
+**进展。** 2.1 和 2.6 已完成：`core/task.h` 定义 `KernelProcess` 和 `KernelTask`，`linux_*_syscall` 和 `GuestHost.operation` 收 `KernelTask *`，各 worker 在自己的线程对象里内嵌 `KernelTask`。与上面的目标结构不同的两点：`KernelProcess.memory` 是指针，映射归宿主的地址空间对象所有（`linux/memory.h` 等），它同时改映射和区域表；成员随用到它们的 syscall 收回时加入，不预先放空字段。2.3 的掩码合并随 4b 完成。
+
 ## 步骤
 
 每个子步骤是一次不改行为的提交。2.1 到 2.7 建立上下文对象；2.8 到 2.10 建立后面所有阶段都要用到的三样东西：锁的归属、syscall 描述表、guest ABI 表。

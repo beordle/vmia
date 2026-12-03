@@ -31,6 +31,18 @@ size_t guest_memory_prefix(const GuestMemory *memory, GuestAddress start, size_t
     return count;
 }
 
+int guest_copy_in(const GuestMemory *memory, uint64_t address, void *out, size_t size) {
+    if (guest_memory_prefix(memory, (GuestAddress){address}, size, GUEST_READ) != size) return -LINUX_EFAULT;
+    if (size) memcpy(out, guest_memory_data(memory, address), size);
+    return 0;
+}
+
+int guest_copy_out(const GuestMemory *memory, uint64_t address, const void *data, size_t size) {
+    if (guest_memory_prefix(memory, (GuestAddress){address}, size, GUEST_WRITE) != size) return -LINUX_EFAULT;
+    if (size) memcpy(guest_memory_data(memory, address), data, size);
+    return 0;
+}
+
 int guest_copy_string(const GuestMemory *memory, uint64_t address, char *out, size_t capacity) {
     size_t size = guest_memory_prefix(memory, (GuestAddress){address}, capacity, GUEST_READ);
     const char *bytes = guest_memory_data(memory, address);

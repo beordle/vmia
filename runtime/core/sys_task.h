@@ -5,6 +5,7 @@
 // asks for, with the arguments in one order whatever the architecture's. The flag checks are made
 // here once; hosts get only requests they can carry out.
 
+#include "task.h"
 #include "types.h"
 
 #include <stdint.h>
@@ -46,5 +47,9 @@ int kernel_clone_decode(GuestMachine machine, const uint64_t raw[6], KernelClone
 
 // fork and vfork (x86-64 57 and 58) as clone requests.
 KernelCloneArgs kernel_clone_fork(int vfork);
+
+// The KernelTask of a thread `parent` creates: in the parent's process, with what Linux passes on
+// to a new thread (the signal mask).
+void kernel_task_clone(KernelTask *child, const KernelTask *parent);
 
 #endif
