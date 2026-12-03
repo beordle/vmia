@@ -13,7 +13,11 @@
 // model's instruction set (insn_isa.h): the translator forbids, or emulates, every other
 // instruction the model lacks, through the same trap.
 //
-// SYSCALL is not policed: it is always the kernel boundary.
+// SYSCALL is not policed: it is the guest's kernel boundary, which the translator sends to the
+// engine's kernel (x86_64_shadow_handle_syscall). Every other way into a kernel, out of translated
+// code, or into the host's thread state is a system instruction (x86_insn_system): the translator
+// never copies one, whatever the policy, and the engine does what Linux does for a 64-bit process
+// (engine/shadow/x86_64_system.c; refactor/05-engine.md, "Isolation").
 
 #include "shadow_emit.h"
 #include "insn_isa.h"
@@ -65,6 +69,28 @@ typedef struct {
     int (*random)(void *buffer, size_t size); // RDRAND, RDSEED: 0 on success
 } X86InsnHost;
 
+// The system instructions: what x86_insn_system finds, and what the engine does with each
+// (x86_shadow_system), as Linux does for a 64-bit process.
+typedef enum {
+    X86_SYSTEM_NONE = 0,
+    X86_SYSTEM_INT,      // INT imm8 (CD): 3 and 4 trap (SIGTRAP, SIGSEGV), 0x80 is the 32-bit system
+                         // call (-ENOSYS: no IA32 emulation), the rest SIGSEGV
+    X86_SYSTEM_INT1,     // INT1, ICEBP (F1): SIGTRAP
+    X86_SYSTEM_SYSENTER, // SYSENTER (0F 34), SYSEXIT (0F 35), SYSRET (0F 07): SIGSEGV
+    X86_SYSTEM_FAR_CALL, // CALL m16:16/32/64 (FF /3)
+    X86_SYSTEM_FAR_JMP,  // JMP m16:16/32/64 (FF /5)
+    X86_SYSTEM_RETF,     // RETF, RETF imm16 (CB, CA)
+    X86_SYSTEM_IRET,     // IRET, IRETD, IRETQ (CF)
+    X86_SYSTEM_SEGMENT,  // a load of FS or GS: MOV Sreg (8E /4, /5), POP FS, POP GS, LFS, LGS
+    X86_SYSTEM_FSGSBASE, // RDFSBASE, RDGSBASE, WRFSBASE, WRGSBASE (F3 0F AE /0 to /3)
+    X86_SYSTEM_RDPKRU,   // 0F 01 EE
+    X86_SYSTEM_WRPKRU,   // 0F 01 EF
+    X86_SYSTEM_XRSTOR,   // XRSTOR (0F AE /5): may load PKRU
+} X86SystemOp;
+
+// The system instruction the translator decoded, or X86_SYSTEM_NONE.
+X86SystemOp x86_insn_system(const X86Decoded *d);
+
 // Parses a comma-separated policy such as
 //   cpuid=emulate,rdtsc=emulate,rdrand=forbid,cpuid-clear=1:0:ecx:0x80000000
 // Classes: cpuid rdtsc rdtscp rdrand rdseed xgetbv; actions: run emulate forbid. cpuid-clear and
@@ -95,18 +121,29 @@ int x86_insn_classify(unsigned map, unsigned opcode, int has_modrm, unsigned mod
 // it. The translator has already loaded such an instruction's source operand into its destination
 // register (a `mov` with the same operand), so the emulation works on that register alone.
 enum { X86_TRAP_WIDTH_32 = 0, X86_TRAP_WIDTH_16 = 1, X86_TRAP_WIDTH_64 = 2 };
-enum { X86_TRAP_ISA_MISSING = 0x80, X86_TRAP_ISA_EMULATE = 0x81 };
+// X86_TRAP_SYSTEM is a system instruction (x86_insn_system), its X86SystemOp in bits 24..31.
+enum { X86_TRAP_ISA_MISSING = 0x80, X86_TRAP_ISA_EMULATE = 0x81, X86_TRAP_SYSTEM = 0x82 };
 static inline uint64_t x86_trap_info(unsigned cls, unsigned length, unsigned reg, unsigned width) {
     return cls | length << 8 | (reg & 15u) << 16 | (width & 3u) << 20;
 }
 static inline uint64_t x86_trap_info_op(unsigned length, unsigned reg, unsigned width, X86IsaOp op) {
     return x86_trap_info(X86_TRAP_ISA_EMULATE, length, reg, width) | (uint64_t)(op & 0xffu) << 24;
 }
+static inline uint64_t x86_trap_info_system(unsigned length, X86SystemOp op) {
+    return x86_trap_info(X86_TRAP_SYSTEM, length, 0, 0) | (uint64_t)(op & 0xffu) << 24;
+}
 static inline unsigned x86_trap_class(uint64_t info) { return info & 0xffu; }
+static inline unsigned x86_trap_op(uint64_t info) { return (info >> 24) & 0xffu; }
 static inline unsigned x86_trap_length(uint64_t info) { return (info >> 8) & 0xffu; }
 
+// The address of the instruction's ModRM memory operand, from the guest registers in `state`:
+// with the guest's fs base for an fs: operand, and none for any other segment (gs: included, see
+// x86_insn_system); `next_rip` is where the instruction ends, for a RIP-relative operand.
+uint64_t x86_insn_operand_address(const X86Decoded *d, const unsigned char *raw, const X86ThreadState *state,
+                                  uint64_t next_rip);
+
 // Carries out one trapped instruction on the saved guest registers. Returns 0, or -1 when the
-// instruction must raise SIGILL (forbidden, or emulation failed).
+// instruction must raise SIGILL (forbidden, or emulation failed). Not for X86_TRAP_SYSTEM.
 int x86_insn_emulate(const X86InsnPolicy *policy, const X86InsnHost *host, uint64_t info,
                      X86ThreadState *state);
 

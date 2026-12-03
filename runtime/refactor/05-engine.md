@@ -153,6 +153,29 @@
 | 线程创建 | `fn_clone_thread`、`fn_thread_start`、`publish_tid`、`writable_tid` | 阶段 4d，`core/sys_task.c` 加 `HostThread` |
 | 杂项 syscall | `fn_sysinfo`、`fn_affinity` | 阶段 4c |
 
+### Isolation (translator version 11)
+
+The x86-64 engines now keep guest code to what its translation lets it do; 16-isolation.md has
+the whole of it, and what is still missing:
+
+- **Only translated code runs.** Guest memory is never host-executable, also the program, its
+  interpreter and the vDSO, which the Linux worker mapped `r-x` before its hooks were set.
+- **CFI through the lookup.** Every way out of a block reaches a block's entry or the engine (links,
+  cells keyed by guest RIP, the table, the stubs).
+- **The instruction policy** has a class of its own, `X86_TRAP_SYSTEM` (`x86_insn_system`): `INT n`,
+  `INT1`, `SYSENTER`/`SYSEXIT`/`SYSRET`, far `CALL`/`JMP`, `RETF`, `IRETQ`, loads of FS and GS,
+  FSGSBASE, `RDPKRU`/`WRPKRU` and `XRSTOR` end their block, and `engine/shadow/x86_64_system.c`
+  does what Linux does for a 64-bit process, precisely, in the engine both workers share. Segment
+  overrides other than an effective FS are dropped. PKRU is virtual (`X86ThreadState.pkru`).
+- **W^X.** A bank's code runs read-execute and is written through a second, never executable view
+  of the same memory (`X86ShadowHost.writable_code`): a memfd on Linux, a section on Windows. Cells
+  are read-write and never executable, `X86_BANK_CELL_GAP` apart. Cache entries map read-execute.
+- **seccomp.** The Linux worker and broker kill any system call that is not x86-64
+  (`linux/syscall_filter.c`; `ELFRUN_UNSAFE_NO_SECCOMP=1` is unsafe).
+- **Missing:** guest memory confinement (translated code reaches the whole worker; protection keys
+  could close that on Linux, 16-isolation.md section 6), and the aarch64 engine's mirror of all of
+  the above.
+
 ## 目标
 
 ```

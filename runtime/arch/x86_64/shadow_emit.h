@@ -58,6 +58,9 @@ typedef struct X86ThreadState {
     int32_t fault_signal, fault_code;
     uint64_t fault_address;
     int fault_after;
+    // The guest's PKRU, which RDPKRU and WRPKRU read and write when the guest's CPU has PKU
+    // (engine/shadow/x86_64_system.c): the host's is never the guest's.
+    uint32_t pkru;
 } X86ThreadState;
 
 _Static_assert(offsetof(X86ThreadState, fs_base) == X86_FS_BASE, "X86_FS_BASE");
