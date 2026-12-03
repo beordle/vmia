@@ -20,6 +20,7 @@ core/syscall_table.c
 core/vdso.c
 core/futex.c
 core/waiter.c
+core/wake.c
 core/pipe.c
 core/epoll.c
 core/mm.c
@@ -44,6 +45,8 @@ core/fs/overlayfs.c
 core/netlink.c
 core/net/identity.c
 core/net/loopback.c
+core/net/unix.c
+core/net/unix_socket.c
 core/fd_table.c
 core/file_lock.c
 core/fs.c
@@ -85,6 +88,7 @@ host/posix/content_cache.c
 [host-linux]
 include host/posix
 host/linux/host_sync.c
+host/linux/host_wake.c
 host/posix/content_cache.c
 host/posix/host_file.c
 host/posix/host_events.c
@@ -173,6 +177,7 @@ windows/win_hal.c
 windows/signals.c
 windows/threads.c
 windows/children.c
+windows/wake.c
 windows/fork.c
 windows/nt.c
 windows/host_file.c

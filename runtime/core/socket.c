@@ -6,6 +6,7 @@
 #include "net/loopback.h"
 #include "net/egress.h"
 #include "net/socks5.h"
+#include "net/unix_socket.h"
 #include "netlink.h"
 #include "sys_process.h"
 #include "sys_signal.h"
@@ -2512,17 +2513,35 @@ static int64_t kernel_socket_op(const GuestSockets *sockets, GuestFdResource res
     }
 }
 
+// The instance's AF_UNIX sockets (core/net/unix_socket.h), where the process has them.
+static KernelUnix *unix_sockets(void) {
+    KernelTask *task = kernel_current;
+    Instance *instance = task && task->process ? task->process->instance : NULL;
+    return instance ? instance->unix_sockets : NULL;
+}
+
 int64_t guest_socket_operation(const GuestSockets *sockets, GuestOperation op, const uint64_t args[6]) {
-    if (op == GUEST_SOCKET) return make_socket(sockets, args[0], args[1], args[2]);
+    KernelUnix *local = (op == GUEST_SOCKET || op == GUEST_SOCKETPAIR) && args[0] == LINUX_AF_UNIX ? unix_sockets() : NULL;
+    if (op == GUEST_SOCKET)
+        return local ? kernel_unix_socket(sockets, local, (uint32_t)args[1], (uint32_t)args[2])
+                     : make_socket(sockets, args[0], args[1], args[2]);
+    if (op == GUEST_SOCKETPAIR) {
+        if (local) return kernel_unix_socketpair(sockets, local, args);
 #ifndef _WIN32
-    if (op == GUEST_SOCKETPAIR) return make_socketpair(sockets, args);
+        return make_socketpair(sockets, args);
+#else
+        return args[0] == LINUX_AF_UNIX ? -LINUX_EOPNOTSUPP : -LINUX_EAFNOSUPPORT;
 #endif
+    }
     GuestFileDescription *file = guest_fd_acquire(sockets->files, (int)(uint32_t)args[0]);
     if (!file) return -9;
     GuestFdResource resource = *guest_file_resource(file);
-    int64_t result = guest_socket_resource(resource)
-                         ? socket_operation(sockets, resource, op, args)
-                         : (resource.kind == GUEST_FILE_KERNEL ? kernel_socket_op(sockets, resource, op, args) : -88);
+    int64_t result;
+    if (guest_socket_resource(resource)) result = socket_operation(sockets, resource, op, args);
+    else if (resource.kind != GUEST_FILE_KERNEL) result = -88;
+    else if (resource.ops && resource.ops->socket_call) // the file takes the call whole
+        result = resource.ops->socket_call(resource.metadata, sockets, op, args);
+    else result = kernel_socket_op(sockets, resource, op, args);
     guest_file_release(file);
     return result;
 }

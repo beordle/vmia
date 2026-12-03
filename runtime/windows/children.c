@@ -66,7 +66,7 @@ int windows_process_table_open(KernelLocalInstance *local, void *section, const 
     wchar_t name[WINDOWS_OBJECT_NAME_CHARS];
     changed_name(GetCurrentProcessId(), name);
     if (!(children.changed = CreateEventW(NULL, TRUE, FALSE, name))) return -LINUX_ENOMEM;
-    return kernel_local_instance_init(local, shared, 0, &table_host, NULL);
+    return kernel_local_instance_init(local, shared, 0, &table_host, kernel_wake_host(), NULL);
 }
 
 void *windows_process_table_section(void) { return children.section; }

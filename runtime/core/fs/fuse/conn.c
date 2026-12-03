@@ -40,6 +40,12 @@ static KernelFuseConnRecord *record_of(KernelFuseConn *conn) {
 
 static int32_t self_pid(KernelFuseConn *conn) { return conn->channels->table->self; }
 
+// Passthrough needs the broker's holds of handles (Instance.hold_handle and the rest).
+static int passthrough_possible(const KernelFuseConn *conn) {
+    const Instance *instance = conn->instance;
+    return instance->hold_handle && instance->fetch_handle && instance->release_handle;
+}
+
 static int64_t self_host(KernelFuseConn *conn) {
     KernelPidRecord record;
     return kernel_ptable_get(conn->channels->table, self_pid(conn), &record) ? 0 : record.host;
@@ -66,7 +72,35 @@ int kernel_fuse_conn_hold(KernelFuseConn *conn) {
     return kernel_channel_hold(conn->channels, conn->channel, self_pid(conn), self_host(conn));
 }
 
-void kernel_fuse_conn_release(KernelFuseConn *conn) { kernel_channel_release(conn->channels, conn->channel, self_pid(conn)); }
+// The backing files of the connections that ended (their channel is aborted, or free) go: the
+// broker's holds are released, as Linux drops a connection's backing files with it. The holds
+// are taken out of the records under the lock and released after it, since a release asks the
+// broker, which may be waiting for the same lock (kernel_instance_process_gone).
+static void sweep_backing(KernelFuseConn *conn) {
+    Instance *instance = conn->instance;
+    if (!instance->release_handle) return;
+    for (unsigned index = 0; index < KERNEL_CHANNELS; ++index) {
+        int64_t holds[KERNEL_FUSE_BACKING];
+        unsigned count = 0;
+        kernel_channel_lock(conn->channels);
+        KernelChannel *channel = &conn->channels->area->channels[index];
+        if (channel->state != KERNEL_CHANNEL_OPEN) {
+            KernelFuseConnRecord *record = (KernelFuseConnRecord *)channel->user;
+            for (unsigned i = 0; i < KERNEL_FUSE_BACKING; ++i)
+                if (record->backing[i].id) {
+                    holds[count++] = record->backing[i].hold;
+                    record->backing[i] = (KernelFuseBacking){0};
+                }
+        }
+        kernel_channel_unlock(conn->channels);
+        while (count) instance->release_handle(instance, holds[--count]);
+    }
+}
+
+void kernel_fuse_conn_release(KernelFuseConn *conn) {
+    kernel_channel_release(conn->channels, conn->channel, self_pid(conn));
+    sweep_backing(conn);
+}
 
 int64_t kernel_fuse_conn_read(KernelFuseConn *conn, void *buffer, size_t capacity, int nonblock,
                               struct KernelTask *task) {
@@ -110,7 +144,7 @@ static void take_init(KernelFuseConn *conn, KernelFuseConnRecord *record, int32_
     }
     uint64_t flags = out.flags;
     if (out.flags & FUSE_INIT_EXT) flags |= (uint64_t)out.flags2 << 32;
-    uint64_t ours = offered | (conn->instance->import_handle ? FUSE_PASSTHROUGH : 0);
+    uint64_t ours = offered | (passthrough_possible(conn) ? FUSE_PASSTHROUGH : 0);
     record->flags = flags & ours;
     record->minor = out.minor;
     record->max_readahead = out.max_readahead;
@@ -173,21 +207,36 @@ int64_t kernel_fuse_conn_write(KernelFuseConn *conn, const void *buffer, size_t 
     return error ? error : (int64_t)length;
 }
 
-int kernel_fuse_backing_open(KernelFuseConn *conn, int64_t handle) {
+// Whether the connection agreed on passthrough.
+static int passthrough_agreed(KernelFuseConn *conn) {
     kernel_channel_lock(conn->channels);
     KernelFuseConnRecord *record = record_of(conn);
-    int result = !conn->instance->import_handle ? -LINUX_EOPNOTSUPP : -LINUX_EPERM;
-    if (record && record->passthrough && conn->instance->import_handle) {
-        result = -LINUX_ENOMEM;
-        for (unsigned i = 0; i < KERNEL_FUSE_BACKING; ++i) {
-            if (record->backing[i].id) continue;
-            if (++record->last_backing <= 0) record->last_backing = 1;
-            record->backing[i] = (KernelFuseBacking){.id = record->last_backing, .owner = self_pid(conn), .handle = handle};
-            result = record->last_backing;
-            break;
-        }
+    int agreed = record && record->passthrough;
+    kernel_channel_unlock(conn->channels);
+    return agreed;
+}
+
+// The hold is taken first, with no lock held (it asks the broker), and released again when the
+// table has no room.
+int kernel_fuse_backing_open(KernelFuseConn *conn, int64_t handle) {
+    Instance *instance = conn->instance;
+    if (!passthrough_possible(conn)) return -LINUX_EOPNOTSUPP;
+    if (!passthrough_agreed(conn)) return -LINUX_EPERM;
+    int64_t hold;
+    int result = instance->hold_handle(instance, handle, &hold);
+    if (result) return result;
+    kernel_channel_lock(conn->channels);
+    KernelFuseConnRecord *record = record_of(conn);
+    result = record ? -LINUX_ENOMEM : -LINUX_EPERM;
+    for (unsigned i = 0; record && i < KERNEL_FUSE_BACKING; ++i) {
+        if (record->backing[i].id) continue;
+        if (++record->last_backing <= 0) record->last_backing = 1;
+        record->backing[i] = (KernelFuseBacking){.id = record->last_backing, .owner = self_pid(conn), .hold = hold};
+        result = record->last_backing;
+        break;
     }
     kernel_channel_unlock(conn->channels);
+    if (result < 0) instance->release_handle(instance, hold);
     return result;
 }
 
@@ -195,12 +244,15 @@ int kernel_fuse_backing_close(KernelFuseConn *conn, int32_t id) {
     kernel_channel_lock(conn->channels);
     KernelFuseConnRecord *record = record_of(conn);
     int result = record && record->passthrough ? -LINUX_ENOENT : -LINUX_EPERM;
+    int64_t hold = 0;
     for (unsigned i = 0; record && record->passthrough && id > 0 && i < KERNEL_FUSE_BACKING; ++i)
         if (record->backing[i].id == id) {
+            hold = record->backing[i].hold;
             record->backing[i] = (KernelFuseBacking){0};
             result = 0;
         }
     kernel_channel_unlock(conn->channels);
+    if (!result && conn->instance->release_handle) conn->instance->release_handle(conn->instance, hold);
     return result;
 }
 
@@ -234,7 +286,7 @@ int kernel_fuse_conn_mount(KernelFuseConn *conn, uint32_t max_read) {
     if (kernel_channel_aborted(conn->channels, conn->channel) || kernel_channel_reference(conn->channels, conn->channel))
         return -LINUX_EINVAL;
 
-    uint64_t flags = offered | (conn->instance->import_handle ? FUSE_PASSTHROUGH : 0);
+    uint64_t flags = offered | (passthrough_possible(conn) ? FUSE_PASSTHROUGH : 0);
     FuseInitIn body = {.major = FUSE_KERNEL_VERSION, .minor = FUSE_KERNEL_MINOR_VERSION,
                        .max_readahead = KERNEL_CHANNEL_DATA, .flags = (uint32_t)flags, .flags2 = (uint32_t)(flags >> 32)};
     FuseInHeader header = {.len = sizeof(header) + sizeof(body), .opcode = FUSE_INIT, .unique = unique,
@@ -494,4 +546,5 @@ void kernel_fuse_process_gone(struct Instance *instance, int32_t pid) {
         conn.channel = gone.channel;
         released(&conn, &gone);
     }
+    sweep_backing(&conn); // a daemon that ended without closing /dev/fuse
 }

@@ -48,7 +48,7 @@ static void setup(void) {
     KernelInstanceShared *shared =
         mmap(NULL, sizeof(*shared), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     if (shared == MAP_FAILED) abort();
-    CHECK_EQ(kernel_local_instance_init(&local, shared, 1, &host, NULL), 0);
+    CHECK_EQ(kernel_local_instance_init(&local, shared, 1, &host, NULL, NULL), 0);
     instance = &local.instance;
     local.processes.self = kernel_ptable_add_process(&local.processes, 0, 0, SIGCHLD_, getpid(), getpid(), "test");
     buffer = malloc(BUFFER);
@@ -317,11 +317,25 @@ static void check_open_files(void) {
     for (unsigned i = 0; i < KERNEL_FUSE_FILES; ++i) CHECK_EQ(local.shared->fuse.files[i].channel, 0);
 }
 
-// Passthrough is offered only when the instance can import a daemon's handle into its clients
-// (Instance.import_handle, which a broker serves). Without one, BACKING_OPEN is EOPNOTSUPP.
-static int import_stub(Instance *self, int32_t from, int64_t handle, int64_t *out) {
-    (void)self, (void)from;
-    *out = handle;
+// Passthrough is offered only when the instance's broker can hold a daemon's handle for its
+// clients (Instance.hold_handle and the rest). Without one, BACKING_OPEN is EOPNOTSUPP. The stub
+// holds handle h as h + 1000 and counts what is held.
+static int holds;
+static int hold_stub(Instance *self, int64_t handle, int64_t *id) {
+    (void)self;
+    *id = handle + 1000;
+    ++holds;
+    return 0;
+}
+static int fetch_stub(Instance *self, int64_t id, int release, int64_t *out) {
+    (void)self;
+    *out = id - 1000;
+    holds -= release != 0;
+    return 0;
+}
+static int release_stub(Instance *self, int64_t id) {
+    (void)self, (void)id;
+    --holds;
     return 0;
 }
 
@@ -334,7 +348,9 @@ static void check_passthrough(void) {
     CHECK_EQ(kernel_fuse_backing_open(&conn, 5), -LINUX_EOPNOTSUPP);
     unmounted(&conn);
 
-    instance->import_handle = import_stub;
+    instance->hold_handle = hold_stub;
+    instance->fetch_handle = fetch_stub;
+    instance->release_handle = release_stub;
     conn = mounted(&agreed, sizeof(agreed), &offered); // the daemon does not take it up
     CHECK_EQ(kernel_fuse_backing_open(&conn, 5), -LINUX_EPERM);
     CHECK_EQ(kernel_fuse_backing_close(&conn, 1), -LINUX_EPERM);
@@ -346,14 +362,21 @@ static void check_passthrough(void) {
     CHECK(id > 0);
     KernelFuseBacking backing;
     CHECK_EQ(kernel_fuse_backing_get(&conn, id, &backing), 0);
-    CHECK_EQ(backing.handle, 5);
+    CHECK_EQ(backing.hold, 1005);
     CHECK_EQ(backing.owner, local.processes.self);
     for (int i = 1; i < KERNEL_FUSE_BACKING; ++i) CHECK(kernel_fuse_backing_open(&conn, 6) > 0);
+    CHECK_EQ(holds, KERNEL_FUSE_BACKING);
     CHECK_EQ(kernel_fuse_backing_open(&conn, 7), -LINUX_ENOMEM);
+    CHECK_EQ(holds, KERNEL_FUSE_BACKING); // the hold of the one that did not fit went again
     CHECK_EQ(kernel_fuse_backing_close(&conn, id), 0);
+    CHECK_EQ(holds, KERNEL_FUSE_BACKING - 1);
     CHECK_EQ(kernel_fuse_backing_close(&conn, id), -LINUX_ENOENT);
+    // The connection's end releases the holds the daemon never closed.
     unmounted(&conn);
-    instance->import_handle = NULL;
+    CHECK_EQ(holds, 0);
+    instance->hold_handle = NULL;
+    instance->fetch_handle = NULL;
+    instance->release_handle = NULL;
 }
 
 static void check_mount_space(void) {

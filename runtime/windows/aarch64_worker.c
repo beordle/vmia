@@ -18,6 +18,7 @@
 #include "../core/exec_hooks.h"
 #include "../core/futex.h"
 #include "../core/guest.h"
+#include "../core/net/unix_socket.h"
 #include "../core/pipe.h"
 #include "../core/program.h"
 #include "../core/sha256.h"
@@ -482,6 +483,34 @@ static int64_t exec_guest(WinThread *thread, const uint64_t args[6]) {
 
 static int64_t clone_thread(WinThread *parent, const uint64_t args[6]);
 
+
+// This worker has no instance (it is its only process): its AF_UNIX socket pairs are the core's
+// over an area of its own, made at the first (core/net/unix_socket.h). No other process wakes it.
+static KernelUnix *private_unix_sockets(void) {
+    static KernelUnix view;
+    static KernelWake wake;
+    static KernelProcessTable table = {.self = 1};
+    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+    static int ready;
+    BOOL pending;
+    if (!InitOnceBeginInitialize(&once, 0, &pending, NULL)) return NULL;
+    if (pending) {
+        KernelUnixArea *area = calloc(1, sizeof(*area));
+        KernelUnixData *data = calloc(1, sizeof(*data));
+        if (area && data) {
+            kernel_unix_format(area);
+            kernel_wake_init(&wake, NULL, &table, NULL, NULL);
+            kernel_unix_attach(&view, area, data, &table, &wake);
+            ready = 1;
+        } else {
+            free(area);
+            free(data);
+        }
+        InitOnceComplete(&once, 0, NULL);
+    }
+    return ready ? &view : NULL;
+}
+
 static int64_t win_operation(KernelTask *task, GuestOperation op, const uint64_t args[6]) {
     WinThread *thread = thread_of(task);
     GuestMemory *memory = &win_engine.image.memory;
@@ -517,15 +546,15 @@ static int64_t win_operation(KernelTask *task, GuestOperation op, const uint64_t
         return 0;
     }
     case GUEST_SOCKETPAIR: {
-        enum { LINUX_AF_UNIX = 1, LINUX_SOCK_NONBLOCK = 04000, LINUX_SOCK_CLOEXEC = 02000000 };
+        enum { LINUX_AF_UNIX = 1 };
         if (args[0] != LINUX_AF_UNIX) return -LINUX_EAFNOSUPPORT;
-        if (args[2] != 0) return -LINUX_EPROTONOSUPPORT;
+        if (args[2] != 0 && args[2] != LINUX_AF_UNIX) return -LINUX_EPROTONOSUPPORT;
         int fds[2];
         if (guest_memory_prefix(memory, (GuestAddress){args[3]}, sizeof(fds), GUEST_WRITE) != sizeof(fds))
             return -LINUX_EFAULT;
-        uint64_t of = ((args[1] & LINUX_SOCK_NONBLOCK) ? KOPEN_NONBLOCK : 0) |
-                      ((args[1] & LINUX_SOCK_CLOEXEC) ? KOPEN_CLOEXEC : 0);
-        int err = kernel_socketpair_create(&win_engine.files, (int)(args[1] & 0xff), of, fds);
+        KernelUnix *view = private_unix_sockets();
+        if (!view) return -LINUX_ENOMEM;
+        int err = kernel_unix_socketpair_files(view, &win_engine.files, (uint32_t)args[1], fds);
         if (err) return err;
         memcpy(guest_memory_data(memory, args[3]), fds, sizeof(fds));
         return 0;
