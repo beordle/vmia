@@ -109,17 +109,33 @@ static int arrives(KernelProcess *process, const KernelTask *receiver, int signa
     return 0;
 }
 
+static void interrupt(KernelProcess *process, KernelTask *task) {
+    const Host *host = process->host;
+    if (task && host && host->thread && host->thread->interrupt) host->thread->interrupt(task);
+}
+
+// The signals pending threads wait for changed: they wake and look again.
+static void signals_changed(KernelProcess *process) {
+    atomic_fetch_add_explicit(&process->signal_events, 1, memory_order_release);
+    if (process->host && process->host->thread) process->host->thread->signal_posted(process);
+}
+
 int kernel_signal_post(KernelProcess *process, KernelTask *task, HostSignalTarget to, const LinuxSignalfdSiginfo *info) {
     int signal = (int)info->ssi_signo;
     if (signal < 1 || signal > 64 || !arrives(process, task, signal)) return 0;
-    KernelSignalQueue *queue = task && to == HOST_SIGNAL_THREAD ? &task->pending : &process->shared_pending;
+    int to_thread = task && to == HOST_SIGNAL_THREAD;
+    KernelSignalQueue *queue = to_thread ? &task->pending : &process->shared_pending;
     int posted = kernel_signal_queue_post(queue, info);
     // With no room for its siginfo, kill's signal is still pending: one of its number is (Linux
     // loses the info); a queued one fails.
     if (posted < 0) return info->ssi_code == LINUX_SI_USER ? 0 : -LINUX_EAGAIN;
     if (posted) {
-        atomic_fetch_add_explicit(&process->signal_events, 1, memory_order_release);
-        if (process->host && process->host->thread) process->host->thread->signal_posted(process);
+        signals_changed(process);
+        // The receiving thread takes it; when it blocks a process-directed one, it passes it on
+        // (forward) once it is interrupted. A thread-directed one it blocks waits for it.
+        int blocked = !task || (task->signal_mask & signal_bit(signal));
+        if (!to_thread && blocked) atomic_store_explicit(&process->forward_signals, 1, memory_order_release);
+        if (!to_thread || !blocked) interrupt(process, task);
     }
     return 0;
 }
@@ -176,14 +192,30 @@ static int enter_handler(KernelTask *task, GuestContext *regs, int signal, const
     return 0;
 }
 
+// Process-directed signals that arrived at threads blocking them: each goes to one thread that
+// does not block it, which is interrupted to take it. The caller, which delivers its own signals
+// first, holds the process lock, which keeps the thread list.
+static void forward(KernelTask *task) {
+    KernelProcess *process = task->process;
+    if (!atomic_exchange_explicit(&process->forward_signals, 0, memory_order_acq_rel)) return;
+    uint64_t waiting = kernel_signal_queue_pending(&process->shared_pending) & task->signal_mask;
+    for (KernelTask *other = process->tasks; other && waiting; other = other->next_task) {
+        if (other == task || other->exiting || !(waiting & ~other->signal_mask)) continue;
+        waiting &= other->signal_mask;
+        interrupt(process, other);
+    }
+}
+
 // Delivers what the thread can take now, with `regs` where the guest continues: default actions
 // carried out, handlers entered. An `interrupted` call (EINTR) returns into its handler as
-// `restart` says, or starts again when none runs.
+// `restart` says, or starts again when none runs. A thread that is to end takes nothing: the host
+// ends it.
 static void deliver(KernelTask *task, GuestContext *regs, uint64_t number, int interrupted, GuestRestart restart) {
     KernelProcess *process = task->process;
     const GuestAbi *abi = process->abi;
     LinuxSignalfdSiginfo info;
     int signal;
+    if (task->exiting) return;
     while ((signal = take_signal(task, ~task->signal_mask, &info))) {
         const LinuxSigAction *action = kernel_signal_action(process, signal);
         if (action->handler == KERNEL_SIG_IGN) continue;
@@ -209,6 +241,7 @@ static void deliver(KernelTask *task, GuestContext *regs, uint64_t number, int i
         kernel_signal_swap_mask(task, task->saved_mask);
         task->has_saved_mask = 0;
     }
+    forward(task);
 }
 
 void kernel_syscall_exit(KernelTask *task, uint64_t number, int64_t result) {
@@ -226,6 +259,40 @@ void kernel_signal_deliver(KernelTask *task) {
     if (!regs || !delivers(task->process)) return;
     task->regs = NULL;
     deliver(task, regs, 0, 0, GUEST_RESTART_NEVER);
+}
+
+void kernel_signal_fault(KernelTask *task, int signal, int32_t code, uint64_t address) {
+    KernelProcess *process = task->process;
+    GuestContext *regs = task->regs;
+    if (!regs || !delivers(process) || signal < 1 || signal > 64 || task->exiting) return;
+    task->regs = NULL;
+    LinuxSigAction *action = kernel_signal_action(process, signal);
+    int blocked = (task->signal_mask & signal_bit(signal)) != 0;
+    if (blocked || action->handler == KERNEL_SIG_IGN) {
+        *action = (LinuxSigAction){0};
+        route(process, signal);
+        if (blocked) kernel_signal_swap_mask(task, task->signal_mask & ~signal_bit(signal));
+    }
+    LinuxSignalfdSiginfo info = {.ssi_signo = (uint32_t)signal, .ssi_code = code, .ssi_addr = address};
+    if (action->handler == KERNEL_SIG_DFL) {
+        default_action(process, signal);
+    } else if (enter_handler(task, regs, signal, &info)) {
+        *kernel_signal_action(process, SIGSEGV_) = (LinuxSigAction){0};
+        default_action(process, SIGSEGV_);
+    }
+    deliver(task, regs, 0, 0, GUEST_RESTART_NEVER);
+}
+
+void kernel_signal_end_others(KernelTask *task) {
+    KernelProcess *process = task->process;
+    const LinuxSignalfdSiginfo kill = {.ssi_signo = KERNEL_SIGKILL};
+    for (KernelTask *other = process->tasks; other; other = other->next_task) {
+        if (other == task || other->exiting) continue;
+        other->exiting = 1;
+        kernel_signal_queue_post(&other->pending, &kill);
+        interrupt(process, other);
+    }
+    signals_changed(process);
 }
 
 // ---- System calls -------------------------------------------------------------------------------

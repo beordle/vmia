@@ -6,7 +6,6 @@
 #include <string.h>
 
 enum {
-    X86_MAX_BLOCK_INSNS = 64,
     // Room kept for the block's exit stubs: up to X86_MAX_BLOCK_EXITS, each with an inline table
     // probe when the block is mutable.
     X86_BLOCK_TAIL_BYTES = 1024,
@@ -827,9 +826,11 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
         .overflow = 0,
     };
 
-    // The block's header (shadow_abi.h): its key, then padding up to the entry.
+    // The block's header (shadow_abi.h): its key, then the address of its entry.
+    _Static_assert(X86_BLOCK_HEADER_BYTES == 16, "block header");
     eu64(&e, x86_table_key(req->guest_rip));
-    while (e.len < X86_BLOCK_HEADER_BYTES) eb(&e, 0xccu);
+    eu64(&e, req->shadow_base + X86_BLOCK_HEADER_BYTES);
+    size_t boundary_count = 0;
 
     DirectExit exits[X86_MAX_BLOCK_EXITS];
     size_t exit_count = 0;
@@ -844,12 +845,16 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
         if (decode_x86(req->bytes + pos, req->max_bytes - pos, &d)) {
             // Unrecognized or truncated at buffer edge: stop block here (if we emitted anything), else emit ud2.
             if (insn_count == 0) {
+                // SIGILL at the guest instruction, as the CPU would raise it.
+                if (req->boundaries) req->boundaries[boundary_count++] = (X86InsnBoundary){0, (uint16_t)e.len};
                 eb(&e, 0x0fu); eb(&e, 0x0bu);
                 pos += 1;
                 terminated = 1;
             }
             break;
         }
+        if (req->boundaries)
+            req->boundaries[boundary_count++] = (X86InsnBoundary){(uint16_t)pos, (uint16_t)e.len};
         const unsigned char *raw = req->bytes + pos;
         uint64_t g_rip = req->guest_rip + pos;
         uint64_t g_next = g_rip + d.len;
@@ -991,6 +996,7 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
         ebytes(&e, raw, d.len);
     }
 
+    if (req->boundaries) req->boundaries[boundary_count++] = (X86InsnBoundary){(uint16_t)pos, (uint16_t)e.len};
     if (!terminated) {
         exits[exit_count++] = (DirectExit){.jmp_pos = e.len, .target_rip = req->guest_rip + pos};
         eb(&e, 0xe9u); eu32(&e, 0);
@@ -1012,6 +1018,7 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
         .exit_count = exit_count,
         .return_rip = return_rip,
         .cell_count = e.cell_count,
+        .boundary_count = boundary_count,
     };
     for (size_t i = 0; i < exit_count; ++i)
         out->exits[i] = (X86BlockExit){.target_rip = exits[i].target_rip,

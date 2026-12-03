@@ -388,6 +388,12 @@ static void on_signal(int signal, siginfo_t *info, void *context) {
     caught += 1;
 }
 
+static void signal_reset(int signal) {
+    struct sigaction action = {.sa_handler = SIG_DFL};
+    sigemptyset(&action.sa_mask);
+    sigaction(signal, &action, NULL);
+}
+
 static void on_signal_escape(int signal) {
     (void)signal;
     siglongjmp(escape, 1);
@@ -582,6 +588,240 @@ static void check_signals(void) {
     signal(SIGUSR2, SIG_DFL);
 }
 
+// ---- Signals to threads that compute, and execve with threads ---------------------------------
+
+// A few seconds of computing: a signal that is not delivered by then fails the check.
+static const unsigned long long spin_limit = 4000000000ull;
+
+static volatile sig_atomic_t spin_stop, spinning;
+static volatile pthread_t stopped_on;
+
+static void on_stop(int signal) {
+    (void)signal;
+    stopped_on = pthread_self();
+    spin_stop = 1;
+}
+
+// Computes without a system call until a signal handler stops it: whether it was stopped.
+static void *spin(void *unblock) {
+    if (unblock) block(SIGUSR2, SIG_UNBLOCK);
+    spinning = 1;
+    unsigned long long round = 0;
+    while (!spin_stop && round < spin_limit) ++round;
+    return (void *)(intptr_t)(spin_stop != 0);
+}
+
+static void wait_until_spinning(void) {
+    while (!spinning) sched_yield();
+    sleep_ms(20); // into its loop
+}
+
+// A blocked read on a pipe nobody writes to until later, with SIGUSR2 let in: what it returned.
+typedef struct {
+    int fd;
+    ssize_t result;
+    int error;
+} BlockedRead;
+
+static void *read_with_signal(void *argument) {
+    BlockedRead *request = argument;
+    block(SIGUSR2, SIG_UNBLOCK);
+    char byte;
+    spinning = 1;
+    request->result = read(request->fd, &byte, 1);
+    request->error = errno;
+    return NULL;
+}
+
+static void check_kicks(void) {
+    struct sigaction action = {.sa_handler = on_stop};
+    sigemptyset(&action.sa_mask);
+    sigaction(SIGUSR1, &action, NULL);
+    sigaction(SIGUSR2, &action, NULL);
+
+    // pthread_kill to a thread in a computation loop: its handler runs while it computes.
+    pthread_t thread;
+    void *stopped = NULL;
+    spin_stop = spinning = 0;
+    int started = !pthread_create(&thread, NULL, spin, NULL);
+    if (started) wait_until_spinning();
+    int sent = started && !pthread_kill(thread, SIGUSR1);
+    if (started) pthread_join(thread, &stopped);
+    report("kick-pthread-kill", sent && stopped && pthread_equal(stopped_on, thread),
+           "the computing thread did not take its signal");
+
+    // A process-directed signal that the main thread blocks goes to the computing thread that does not.
+    block(SIGUSR2, SIG_BLOCK);
+    spin_stop = spinning = 0;
+    stopped = NULL;
+    started = !pthread_create(&thread, NULL, spin, (void *)1);
+    if (started) wait_until_spinning();
+    sent = started && !kill(getpid(), SIGUSR2);
+    if (started) pthread_join(thread, &stopped);
+    sigset_t pending;
+    sigpending(&pending);
+    int left = sigismember(&pending, SIGUSR2);
+    block(SIGUSR2, SIG_UNBLOCK);
+    report("kick-process-signal", sent && stopped && !left && pthread_equal(stopped_on, thread),
+           "the process-directed signal was not passed on to the computing thread");
+
+    // The same for a thread that waits in a host call: the signal interrupts its read.
+    int ends[2];
+    if (pipe(ends)) ends[0] = ends[1] = -1;
+    block(SIGUSR2, SIG_BLOCK);
+    spin_stop = spinning = 0;
+    BlockedRead request = {.fd = ends[0]};
+    started = !pthread_create(&thread, NULL, read_with_signal, &request);
+    if (started) wait_until_spinning();
+    sent = started && !kill(getpid(), SIGUSR2);
+    sleep_ms(200);
+    if (write(ends[1], "x", 1) != 1) sent = 0; // the read ends anyway
+    if (started) pthread_join(thread, NULL);
+    block(SIGUSR2, SIG_UNBLOCK);
+    report("kick-blocked-reader", sent && spin_stop && request.result == -1 && request.error == EINTR,
+           "the process-directed signal did not interrupt the waiting thread");
+    close(ends[0]);
+    close(ends[1]);
+    signal(SIGUSR1, SIG_DFL);
+    signal(SIGUSR2, SIG_DFL);
+}
+
+// What a child process exits with, waiting `seconds` at most; -2 when it did not end in time.
+static int exit_status_within(pid_t pid, int seconds) {
+    for (int waited = 0; pid > 0 && waited < seconds * 100; ++waited) {
+        int status;
+        pid_t ended = waitpid(pid, &status, WNOHANG);
+        if (ended == pid) return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+        if (ended < 0) return -1;
+        sleep_ms(10);
+    }
+    if (pid > 0) {
+        kill(pid, SIGKILL);
+        waitpid(pid, NULL, 0);
+    }
+    return -2;
+}
+
+static void *spin_forever(void *argument) {
+    (void)argument;
+    for (volatile unsigned long long round = 0;; ++round) {}
+    return NULL;
+}
+
+static void *wait_in_read(void *argument) {
+    (void)argument;
+    int ends[2];
+    char byte;
+    if (pipe(ends)) return NULL;
+    return (void *)(intptr_t)read(ends[0], &byte, 1);
+}
+
+static void *sleep_forever(void *argument) {
+    (void)argument;
+    for (;;) sleep(1000);
+    return NULL;
+}
+
+static void *exec_child(void *argument) {
+    (void)argument;
+    char *child[] = {"smoke", "child", "threads", NULL};
+    execve("/proc/self/exe", child, environ);
+    return NULL;
+}
+
+// In a child process: threads that compute, wait in a read and sleep, then execve from the main
+// thread or from another thread. The new program prints "child threads" and exits with 3.
+static _Noreturn void exec_with_threads(int from_thread) {
+    pthread_t thread;
+    pthread_create(&thread, NULL, spin_forever, NULL);
+    pthread_create(&thread, NULL, wait_in_read, NULL);
+    pthread_create(&thread, NULL, sleep_forever, NULL);
+    sleep_ms(30);
+    if (from_thread) {
+        pthread_create(&thread, NULL, exec_child, NULL);
+        pthread_join(thread, NULL);
+    } else {
+        exec_child(NULL);
+    }
+    _exit(1);
+}
+
+static void check_exec_threads(void) {
+    for (int from_thread = 0; from_thread <= 1; ++from_thread) {
+        fflush(NULL);
+        pid_t pid = fork();
+        if (pid == 0) exec_with_threads(from_thread);
+        report(from_thread ? "execve-threads-from-thread" : "execve-threads", exit_status_within(pid, 10) == 3,
+               "execve did not replace a process with several threads");
+    }
+}
+
+// ---- Faults and traps -------------------------------------------------------------------------------
+
+static sigjmp_buf fault_escape;
+static volatile sig_atomic_t fault_signal, fault_code;
+static volatile uintptr_t fault_address;
+
+static void on_fault_escape(int signal, siginfo_t *info, void *context) {
+    (void)context;
+    fault_signal = signal;
+    fault_code = info->si_code;
+    fault_address = (uintptr_t)info->si_addr;
+    siglongjmp(fault_escape, 1);
+}
+
+static void on_fault_record(int signal, siginfo_t *info, void *context) {
+    (void)context;
+    fault_signal = signal;
+    fault_code = info->si_code;
+    caught += 1;
+}
+
+// Runs `fault` with a handler for `signal` that jumps back out: whether the handler ran, and the
+// mask is as before.
+static int escaped_from(int signal, void (*fault)(void)) {
+    catch_with(signal, on_fault_escape, 0);
+    fault_signal = fault_code = 0;
+    fault_address = 0;
+    int escaped = 0;
+    if (sigsetjmp(fault_escape, 1)) escaped = 1;
+    else fault();
+    sigset_t mask;
+    sigprocmask(SIG_SETMASK, NULL, &mask);
+    signal_reset(signal);
+    return escaped && fault_signal == signal && !sigismember(&mask, signal);
+}
+
+static void segv(void) { *(volatile int *)16 = 1; }
+static void divide_by_zero(void) {
+    volatile int dividend = 7, zero = 0;
+    volatile int quotient = dividend / zero;
+    (void)quotient;
+}
+static void illegal(void) { __asm__ volatile("ud2"); }
+
+static void check_faults(void) {
+    report("fault-sigsegv", escaped_from(SIGSEGV, segv) && fault_code == SEGV_MAPERR && fault_address == 16,
+           "the SIGSEGV handler did not run with the fault's address");
+    report("fault-sigfpe", escaped_from(SIGFPE, divide_by_zero) && fault_code == FPE_INTDIV, "SIGFPE handler");
+    report("fault-sigill", escaped_from(SIGILL, illegal) && fault_code == ILL_ILLOPN, "SIGILL handler");
+
+    // A trap: its handler returns past the instruction.
+    catch_with(SIGTRAP, on_fault_record, 0);
+    caught = fault_signal = 0;
+    __asm__ volatile("int3");
+    report("fault-sigtrap", caught == 1 && fault_signal == SIGTRAP, "SIGTRAP handler");
+    signal_reset(SIGTRAP);
+
+    // The same signals sent by a process reach their handlers as sent signals.
+    catch_with(SIGSEGV, on_fault_record, 0);
+    caught = fault_signal = 0;
+    raise(SIGSEGV);
+    report("fault-sent-sigsegv", caught == 1 && fault_signal == SIGSEGV && fault_code == SI_TKILL,
+           "a SIGSEGV sent with tgkill did not reach its handler");
+    signal_reset(SIGSEGV);
+}
+
 static int run_policed_instructions(void) {
     unsigned eax = 1, ebx, ecx = 0, edx;
     __asm__ volatile("cpuid" : "+a"(eax), "=b"(ebx), "+c"(ecx), "=d"(edx));
@@ -622,6 +862,9 @@ int main(int argc, char **argv) {
     check_threads();
     check_processes();
     check_signals();
+    check_kicks();
+    check_exec_threads();
+    check_faults();
     printf("%s\n", failures ? "FAILED" : "PASSED");
     return failures != 0;
 }

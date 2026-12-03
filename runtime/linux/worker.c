@@ -25,9 +25,16 @@
 //
 // Signals go through the host: it ignores the ones the guest ignores (route_signal), and its
 // handler posts the others to the kernel (core/sys_signal.h), which carries out default actions
-// as they arrive and delivers the rest when a system call ends. The guest's kill and the like are
-// the host's (send_signal). Signals the engine handles (faults) are not the guest's yet: a fault
-// ends the process with its signal.
+// as they arrive and delivers the rest when a system call ends or at a safe point. The kernel
+// kicks the thread that is to take a signal (interrupt_task, LinuxEngine.kick): a host call it
+// waits in fails with EINTR, and guest code it runs stops at a safe point (safe_point), so a
+// thread computing in a loop takes its signals as promptly as one in a system call. The guest's
+// kill and the like are the host's (send_signal). Faults of guest code are delivered at a safe
+// point too (kernel_signal_fault); the engine's host handler for SIGSEGV, SIGBUS, SIGILL, SIGFPE
+// and SIGTRAP hands the ones a process sent to catch_signal.
+//
+// execve in a process with several threads ends the others first, as Linux does: the kernel marks
+// them exiting and kicks them, and each ends when it reaches the kernel (end_other_threads).
 
 #include "engine.h"
 #include "memory.h"
@@ -57,6 +64,7 @@
 #include <semaphore.h>
 #include <setjmp.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -95,6 +103,10 @@ typedef struct {
     jmp_buf exit; // where the host thread goes when the guest thread ends (run_thread)
 } WorkerThread;
 
+static WorkerThread *task_thread(KernelTask *task) {
+    return (WorkerThread *)((char *)task - offsetof(WorkerThread, task));
+}
+
 static struct {
     const LinuxEngine *engine;
     KernelProcess process;
@@ -106,9 +118,10 @@ static struct {
     DirFs devices; // the host's /dev, below the kernel's devices
     KernelMount host_devices;
     pthread_mutex_t lock;
+    pthread_cond_t thread_ended; // live_threads went down
     WorkerThread main_thread;
     unsigned live_threads; // the process ends when the last one does
-} worker = {.lock = PTHREAD_MUTEX_INITIALIZER};
+} worker = {.lock = PTHREAD_MUTEX_INITIALIZER, .thread_ended = PTHREAD_COND_INITIALIZER};
 
 static GuestMemory *memory(void) { return &worker.space.memory; }
 
@@ -195,22 +208,18 @@ static int sample_clock(uint32_t clock, int resolution, int64_t value[2]) {
     return 0;
 }
 
+static WorkerThread *worker_thread(LinuxGuestThread *thread) { return (WorkerThread *)thread; }
+
 // Calls that wait in the host kernel on guest memory: the host reads and writes the guest's
 // pointers itself and reports EFAULT for a bad one, as Linux would. A signal the guest catches
-// interrupts them (EINTR); one that is already deliverable keeps them from starting.
+// interrupts them (EINTR); one that is already deliverable keeps them from starting, and so does
+// one whose kick arrives before the host call sleeps (linux_thread_host_call).
 static int64_t blocking_syscall(KernelTask *task, long number, const uint64_t args[6]) {
     if (kernel_signal_deliverable(task)) return -LINUX_EINTR;
     block_begin();
-    long result = syscall(number, args[0], args[1], args[2], args[3], args[4], args[5]);
-    int error = errno;
+    long result = linux_thread_host_call(&task_thread(task)->guest, number, args);
     block_end();
-    return result < 0 ? -(int64_t)error : result;
-}
-
-static WorkerThread *worker_thread(LinuxGuestThread *thread) { return (WorkerThread *)thread; }
-
-static WorkerThread *task_thread(KernelTask *task) {
-    return (WorkerThread *)((char *)task - offsetof(WorkerThread, task));
+    return result;
 }
 
 // ---- Signals (core/host.h) ----------------------------------------------------------------------
@@ -221,11 +230,19 @@ static int engine_signal(int signal) {
 }
 
 // The host's handler for the signals the guest catches: posts them to the kernel, to the thread
-// it was sent to (tkill, tgkill) or the process.
+// it was sent to (tkill, tgkill) or the process. Also the handler of kicks, which share the
+// guest's signal 64 (LINUX_KICK_SIGNAL): it sends the kicked thread on toward its safe point.
 static void catch_signal(int signal, siginfo_t *info, void *context) {
-    (void)context;
     int saved_errno = errno;
     LinuxGuestThread *thread = linux_thread_current();
+    if (signal == LINUX_KICK_SIGNAL && linux_thread_is_kick(thread, info)) {
+        if (thread) {
+            linux_thread_steer_host_call(context);
+            worker.engine->interrupted(thread, context);
+        }
+        errno = saved_errno;
+        return;
+    }
     KernelTask *task = thread ? &worker_thread(thread)->task : NULL;
     // The host's siginfo is Linux's: its fields go over as they are.
     LinuxSignalfdSiginfo record = {
@@ -281,9 +298,10 @@ static void host_sigaction(int signal, const HostSigaction *update, HostSigactio
 static void route_signal(int signal, HostSignalRoute route) {
     // SIGKILL and SIGSTOP have no disposition; the engine's signals stay the engine's.
     if (signal == SIGKILL || signal == SIGSTOP || engine_signal(signal)) return;
-    // No SA_RESTART: a host call it interrupts returns EINTR, and the kernel decides.
+    // No SA_RESTART: a host call it interrupts returns EINTR, and the kernel decides. Kicks are
+    // caught whatever the guest does with its signal 64, which the kernel then drops.
     HostSigaction action = {.handler = (void *)catch_signal, .flags = SA_SIGINFO | SA_ONSTACK, .mask = ~UINT64_C(0)};
-    if (route == HOST_SIGNAL_IGNORE) action = (HostSigaction){.handler = SIG_IGN};
+    if (route == HOST_SIGNAL_IGNORE && signal != LINUX_KICK_SIGNAL) action = (HostSigaction){.handler = SIG_IGN};
     host_sigaction(signal, &action, NULL);
 }
 
@@ -329,7 +347,12 @@ static void signal_posted(KernelProcess *process) {
     syscall(SYS_futex, (uint32_t *)&process->signal_events, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
 }
 
-static const HostThread host_thread = {.wait_signal = wait_signal, .signal_posted = signal_posted};
+// Kicks a thread of the process (HostThread.interrupt). The engine is chosen before any guest
+// thread is listed or a signal is posted for one.
+static void interrupt_task(KernelTask *task) { worker.engine->kick(&task_thread(task)->guest); }
+
+static const HostThread host_thread = {
+    .wait_signal = wait_signal, .signal_posted = signal_posted, .interrupt = interrupt_task};
 // The host's kill, tkill, tgkill, rt_sigqueueinfo and rt_tgsigqueueinfo: the receiver's
 // dispositions route the signal (route_signal), this process's included.
 static int64_t send_signal(KernelTask *sender, HostSignalTarget kind, int32_t target, int32_t group,
@@ -421,6 +444,7 @@ static int64_t clone_thread(LinuxGuestThread *parent, const uint64_t args[6]) {
     sem_destroy(&start.reported);
     if (start.error) return start.error; // the thread released itself
     ++worker.live_threads;
+    kernel_task_link(&child->task); // attached now: it can be kicked
     return start.tid;
 }
 
@@ -429,6 +453,8 @@ static _Noreturn void exit_thread(LinuxGuestThread *thread, int status) {
     pthread_mutex_lock(&worker.lock);
     if (worker.live_threads == 1) _exit(status);
     --worker.live_threads;
+    kernel_task_unlink(&worker_thread(thread)->task);
+    pthread_cond_broadcast(&worker.thread_ended);
     // CLONE_CHILD_CLEARTID: what pthread_join waits on, woken as Linux does (a shared futex).
     uint32_t *tid = thread->clear_child_tid;
     if (tid && writable((uintptr_t)tid, sizeof(*tid))) {
@@ -492,6 +518,7 @@ static void become_child_process(KernelTask *task) {
     task_thread(task)->guest.tid = (uint32_t)gettid();
     worker.process.pid = getpid();
     worker.live_threads = 1;
+    kernel_task_alone(task);
     kernel_vfork_forget(&worker.process, free);
     kernel_signal_on_fork(task);
 }
@@ -524,14 +551,38 @@ static void set_process_info(void) {
     kernel_program_show(&worker.vfs, &current_program.program);
 }
 
-// execve (GUEST_EXECVE: path, argv, envp). Everything that can fail is checked before the old
-// program is unmapped; after that, the new program starts on this thread and the call does not
-// return.
+// A guest thread that another thread's execve ends (KernelTask.exiting), at the point where it
+// reaches the kernel, with the process lock held. It goes without returning to the guest.
+static _Noreturn void end_thread(LinuxGuestThread *thread) {
+    pthread_mutex_unlock(&worker.lock);
+    exit_thread(thread, 0);
+}
+
+// execve in a process with other threads: they end first, as Linux's de_thread ends them. Each is
+// kicked out of what it does (kernel_signal_end_others) and ends where it reaches the kernel
+// (end_thread). A kick can come too early for a host call that has not started to sleep yet
+// (one outside linux_thread_host_call), so the ones still there are kicked again now and then.
+// Returns 0, or -EINTR when another thread's execve ended this one meanwhile.
+static int end_other_threads(KernelTask *task) {
+    enum { KICK_AGAIN_NS = 10 * 1000 * 1000 };
+    kernel_signal_end_others(task);
+    while (worker.live_threads > 1 && !task->exiting) {
+        struct timespec until;
+        clock_gettime(CLOCK_REALTIME, &until);
+        until.tv_nsec += KICK_AGAIN_NS;
+        if (until.tv_nsec >= 1000000000) until = (struct timespec){until.tv_sec + 1, until.tv_nsec - 1000000000};
+        if (pthread_cond_timedwait(&worker.thread_ended, &worker.lock, &until) != ETIMEDOUT) continue;
+        for (KernelTask *other = worker.process.tasks; other; other = other->next_task)
+            if (other != task) interrupt_task(other);
+    }
+    return task->exiting ? -LINUX_EINTR : 0;
+}
+
+// execve (GUEST_EXECVE: path, argv, envp). Everything that can fail is checked before the other
+// threads end and the old program is unmapped; after that, the new program starts on this thread
+// and the call does not return. A vfork child is alone in the process it becomes.
 static int64_t exec_program(KernelTask *task, const uint64_t args[6]) {
     LinuxGuestThread *thread = &task_thread(task)->guest;
-    // Linux ends the other threads first; this worker cannot stop a host thread in the middle of
-    // a host call yet (90-known-defects.md). A vfork child is alone in the process it becomes.
-    if (worker.live_threads > 1 && !kernel_vfork_active(&worker.process)) return -LINUX_ENOSYS;
     LinuxPreparedProgram prepared = {0};
     int error = kernel_exec_copy(&worker.kernel_files, memory(), args[0], args[1], args[2], &prepared.program.exec);
     if (!error) error = kernel_program_prepare(&worker.kernel_files, GUEST_X86_64, &prepared.program);
@@ -546,8 +597,11 @@ static int64_t exec_program(KernelTask *task, const uint64_t args[6]) {
             become_child_process(task);
         }
     }
+    // Preparing it may have let another thread's execve in, which ends this one.
+    if (!error && !kernel_vfork_active(&worker.process) && worker.live_threads > 1) error = end_other_threads(task);
     if (error) {
         linux_program_release(&prepared);
+        if (task->exiting) end_thread(thread);
         return error;
     }
 
@@ -615,6 +669,7 @@ static const GuestHost host = {
 static void handle_syscall(LinuxGuestThread *thread, GuestSyscall *call) {
     KernelTask *task = &worker_thread(thread)->task;
     pthread_mutex_lock(&worker.lock);
+    if (task->exiting) end_thread(thread);
     GuestSyscallResult result = linux_x86_64_syscall(task, &host, call);
     if (result.exited && kernel_vfork_active(&worker.process)) {
         // A vfork child that exits becomes a process only to end with its status.
@@ -623,9 +678,26 @@ static void handle_syscall(LinuxGuestThread *thread, GuestSyscall *call) {
         result = (GuestSyscallResult){.value = finish_vfork(task, pid < 0 ? -errno : pid)};
     }
     if (!result.exited) kernel_syscall_exit(task, call->number, result.value);
+    if (task->exiting) end_thread(thread);
     pthread_mutex_unlock(&worker.lock);
     if (result.exited == GUEST_EXIT_PROCESS) _exit((int)result.value);
     if (result.exited == GUEST_EXIT_THREAD) exit_thread(thread, (int)result.value);
+}
+
+// A safe point of the guest thread (LinuxEngineConfig.safe_point): its pending signals delivered,
+// or the fault of its instruction; or its end, when another thread's execve ends it.
+static void safe_point(LinuxGuestThread *thread, GuestContext *regs, const LinuxGuestFault *fault) {
+    KernelTask *task = &worker_thread(thread)->task;
+    // A fault the guest cannot handle: the engine has no guest registers to give its handler.
+    if (fault && !fault->precise) die_by_signal(fault->signal);
+    pthread_mutex_lock(&worker.lock);
+    if (task->exiting) end_thread(thread);
+    atomic_store(&thread->interrupted, 0); // kicks that come from here on stop it again
+    task->regs = regs;
+    if (fault) kernel_signal_fault(task, fault->signal, fault->code, fault->address);
+    else kernel_signal_deliver(task);
+    task->regs = NULL;
+    pthread_mutex_unlock(&worker.lock);
 }
 
 // The host thread's part in running a guest thread, on a dispatch stack inside its own stack, so
@@ -773,6 +845,8 @@ int main(int argc, char **argv) {
     LinuxEngineConfig config = {
         .handler = handle_syscall,
         .space = &worker.space,
+        .safe_point = safe_point,
+        .sent_signal = catch_signal,
     };
     const char *message = x86_insn_policy_parse(getenv("ELFRUN_INSN_POLICY"), &config.insn_policy);
     if (message) fail(message);
@@ -795,6 +869,7 @@ int main(int argc, char **argv) {
     worker.main_thread.guest.tid = (uint32_t)gettid();
     worker.main_thread.task = (KernelTask){.process = &worker.process};
     worker.live_threads = 1;
+    kernel_task_link(&worker.main_thread.task);
     pthread_mutex_unlock(&worker.lock);
 
     run_thread(&worker.main_thread, &program, NULL);

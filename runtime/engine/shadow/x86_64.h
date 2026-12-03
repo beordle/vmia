@@ -15,6 +15,15 @@
 // all of them, and every guest register is in the engine's X86ThreadState whenever the engine's
 // own code runs (system calls, traps, lookups): the safe points a snapshot stops threads at.
 //
+// Safe points (refactor/05-engine.md, "kick"). A host that wants a thread out of guest code (to
+// deliver a signal, or to end it) calls x86_shadow_request_safe_point and then interrupts the
+// thread, for example with a host signal, and hands its interrupted registers to x86_shadow_steer.
+// The engine then brings the thread to the next block entry: at once when it is there, by
+// single-stepping it (the trap flag) through the rest of its block otherwise, and through its
+// dispatcher's check when it is in engine code. There, with every guest register in its
+// X86ThreadState, the engine calls the host's safe_point. Faults of translated code reach the
+// host the same way (x86_shadow_catch_fault): the engine finds the guest instruction that faulted.
+//
 // Each guest thread has an X86ThreadState. Translated code finds it through the GS segment: the
 // GS base is a thread block with a pointer to itself at X86_THREAD_BLOCK_SELF and the state at
 // X86_THREAD_BLOCK_STATE (arch/x86_64/shadow_abi.h). Windows' TEB has this shape; other hosts
@@ -34,6 +43,20 @@ typedef enum {
     X86_SHADOW_FAULT_INTERNAL, // the engine could not translate a block
 } X86ShadowFault;
 
+// A synchronous signal of a guest instruction, in the guest's (Linux's) numbers: a fault the host
+// caught in translated code, a forbidden instruction, a jump to memory the guest cannot execute.
+typedef struct {
+    int signal;
+    int32_t code;     // si_code
+    uint64_t address; // si_addr
+    // The host reported the PC after the instruction (a trap, such as INT3's), not at it.
+    int after;
+    // Whether the thread state holds the guest's registers at the instruction (and its RIP, or
+    // the next one's for a trap). When not, the guest cannot handle the signal: the fault was
+    // inside the engine's own code for an instruction, which has no guest state to show.
+    int precise;
+} X86ShadowSignal;
+
 typedef struct {
     const GuestMemory *memory;
     // Read-write-execute memory for translated code at exactly `address`, or anywhere when
@@ -46,6 +69,12 @@ typedef struct {
     void (*unlock_memory)(void);
     // A fault the guest has no handler for: the process dies of it. Does not return.
     void (*fault)(uint64_t guest_rip, X86ShadowFault fault);
+    // A safe point (signal NULL) or a synchronous signal of the guest instruction at
+    // state->saved_rip, on the thread's dispatch stack with every guest register in `state`: the
+    // host delivers its signals there, changing the state, or ends the thread and does not
+    // return. Optional: without it, the engine never stops threads, and the guest's faults end the
+    // process (fault).
+    void (*safe_point)(X86ThreadState *state, const X86ShadowSignal *signal);
     // The instruction policy, and what emulating it needs; all-zero runs every instruction.
     X86InsnPolicy policy;
     X86InsnHost insn;
@@ -67,6 +96,9 @@ int x86_shadow_init(const X86ShadowHost *host);
 size_t x86_shadow_translate_image(const GuestCodeImage *image);
 // The translation of the block at guest_rip, translating it first if needed.
 uintptr_t x86_shadow_lookup_or_translate(uint64_t guest_rip);
+// The same for a thread going on at state->saved_rip, as after a system call: where the guest
+// cannot execute, the host's safe_point gets SIGSEGV for it (when there is one).
+uintptr_t x86_shadow_continue(X86ThreadState *state);
 // Drops every translation (execve).
 void x86_shadow_reset_all(void);
 // A write to a watched page faulted: drops the translations from that page and makes it
@@ -82,6 +114,24 @@ void x86_shadow_unlock(void);
 // Sets up a thread created by clone: `parent`'s guest state at its system call, with RAX 0 (clone's
 // result in the child) and stack `rsp` (the parent's when 0). The dispatch stack is `dispatch_sp`.
 void x86_shadow_thread_clone(X86ThreadState *child, const X86ThreadState *parent, void *dispatch_sp, uint64_t rsp);
+
+// Asks the thread to stop at a safe point before it runs more translated code. Async-signal-safe;
+// any thread may call it. The thread does not notice until it is interrupted (x86_shadow_steer)
+// or leaves translated code by itself.
+void x86_shadow_request_safe_point(X86ThreadState *state);
+// On the thread of `state`, interrupted at `regs` (its host registers, PC in regs->rip; the vector
+// fields unused), for example in a host signal handler: changes `regs` so that the thread goes on
+// toward its safe point. In translated code at a block entry the thread is stopped at once
+// (x86_64_shadow_interrupt_trampoline); elsewhere in translated code it single-steps (the trap
+// flag): the host calls this again on each step's trap. In the dispatcher's way back into
+// translated code it goes back to the check. Returns whether it changed `regs`.
+// Async-signal-safe.
+int x86_shadow_steer(X86ThreadState *state, GuestContext *regs);
+// A host trap or fault (signal, with Linux's si_code and address) interrupted the thread of
+// `state` at `regs`: when that was in translated code and the host has safe points, changes
+// `regs` so that the thread reports it to the host's safe_point as a signal of the guest
+// instruction, and returns 1. Otherwise 0: the fault is not the guest's. Async-signal-safe.
+int x86_shadow_catch_fault(X86ThreadState *state, GuestContext *regs, const X86ShadowSignal *signal);
 
 // The guest's registers at a system call (GuestSyscall.regs), which the kernel reads and changes,
 // and back. The XSAVE area is the thread state's own.

@@ -8,8 +8,12 @@
 // translated code reads the guest's from the thread state. So C code here needs no segment
 // switching.
 //
-// Write watches on writable guest code fault with SIGSEGV; any other fault is the guest's, and
-// ends the process with that signal, as Linux does when the guest has no handler.
+// Write watches on writable guest code fault with SIGSEGV. Any other fault or trap in translated
+// code is the guest's: the engine stops the thread there (x86_shadow_catch_fault) and the worker
+// delivers the signal (LinuxEngineConfig.safe_point). The same host signals sent by a process go to
+// the worker's handler for signals. A kick (LinuxEngine.kick) asks the engine for a safe point
+// and interrupts the thread; the worker's handler of the kick signal hands the interrupted
+// registers to x86_shadow_steer, and the single-step traps on the way come here.
 
 #include "engine.h"
 #include "../abi/x86_64/context.h"
@@ -20,6 +24,8 @@
 
 #include <asm/prctl.h>
 #include <pthread.h>
+#include <signal.h>
+#include <ucontext.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -41,6 +47,8 @@ enum {
 static struct {
     LinuxSyscallHandler handler;
     LinuxAddressSpace *space;
+    LinuxSafePoint safe_point;
+    void (*sent_signal)(int signal, siginfo_t *info, void *context);
 } engine;
 
 static const char cache_kind[] = "x86-64-image";
@@ -102,18 +110,86 @@ static void cache_store(const unsigned char key[32], const void *data, size_t si
 static void lock_memory(void) { linux_memory_read_lock(engine.space); }
 static void unlock_memory(void) { linux_memory_read_unlock(engine.space); }
 
+// A host signal handler's interrupted registers, which struct sigcontext lists in GuestContext's
+// order, and back.
+_Static_assert(REG_R8 == 0 && REG_EFL == 17 && offsetof(GuestContext, rflags) == 17 * sizeof(uint64_t),
+               "ucontext_t registers");
+
+static void host_registers(GuestContext *regs, const void *context) {
+    *regs = (GuestContext){0};
+    memcpy(regs, ((const ucontext_t *)context)->uc_mcontext.gregs, 18 * sizeof(uint64_t));
+}
+
+static void set_host_registers(void *context, const GuestContext *regs) {
+    memcpy(((ucontext_t *)context)->uc_mcontext.gregs, regs, 18 * sizeof(uint64_t));
+}
+
+static X86ThreadState *thread_state(LinuxGuestThread *thread) {
+    return thread ? (X86ThreadState *)thread->engine_state : NULL;
+}
+
 static void on_fault(int signal, siginfo_t *info, void *context) {
-    (void)context;
+    enum { RFLAGS_TF = 0x100 };
     if (signal == SIGSEGV && info->si_code == SEGV_ACCERR && x86_shadow_write_fault((uintptr_t)info->si_addr))
         return; // a write watch: the write is retried on a writable page
+    if (info->si_code <= 0 && engine.sent_signal) { // kill, tkill, sigqueue: not a fault
+        engine.sent_signal(signal, info, context);
+        return;
+    }
+    X86ThreadState *state = thread_state(linux_thread_current());
+    if (state) {
+        GuestContext regs;
+        host_registers(&regs, context);
+        if (signal == SIGTRAP && info->si_code == TRAP_TRACE) {
+            // A step toward a safe point. The guest itself cannot single-step here: a trap flag it
+            // set is dropped.
+            if (!x86_shadow_steer(state, &regs)) regs.rflags &= ~(uint64_t)RFLAGS_TF;
+            set_host_registers(context, &regs);
+            return;
+        }
+        // The CPU reports traps (#BP, #DB) past the instruction, faults at it.
+        X86ShadowSignal fault = {.signal = signal, .code = info->si_code, .address = (uintptr_t)info->si_addr,
+                                 .after = signal == SIGTRAP};
+        if (x86_shadow_catch_fault(state, &regs, &fault)) {
+            set_host_registers(context, &regs);
+            return;
+        }
+    }
+    // Not guest code's: the process ends with the signal, once this handler returns.
     struct sigaction action = {.sa_handler = SIG_DFL};
     sigemptyset(&action.sa_mask);
     sigaction(signal, &action, NULL);
+    raise(signal);
+}
+
+// The thread's guest registers as a GuestContext for the worker, and back from it.
+static void worker_context(GuestContext *regs, LinuxGuestThread *thread, X86ThreadState *state) {
+    x86_shadow_save_context(regs, state);
+    thread->guest_fs = state->fs_base;
+}
+
+static void engine_context(X86ThreadState *state, LinuxGuestThread *thread, const GuestContext *regs) {
+    x86_shadow_load_context(state, regs);
+    state->fs_base = thread->guest_fs; // arch_prctl(ARCH_SET_FS)
+}
+
+static void safe_point(X86ThreadState *state, const X86ShadowSignal *signal) {
+    LinuxGuestThread *thread = linux_thread_current();
+    GuestContext regs;
+    worker_context(&regs, thread, state);
+    LinuxGuestFault fault;
+    if (signal)
+        fault = (LinuxGuestFault){.signal = signal->signal, .code = signal->code, .address = signal->address,
+                                  .precise = signal->precise};
+    engine.safe_point(thread, &regs, signal ? &fault : NULL);
+    engine_context(state, thread, &regs);
 }
 
 static const char *shadow_init(const LinuxEngineConfig *config) {
     engine.handler = config->handler;
     engine.space = config->space;
+    engine.safe_point = config->safe_point;
+    engine.sent_signal = config->sent_signal;
     const X86ShadowHost host = {
         .memory = &config->space->memory,
         .lock_memory = lock_memory,
@@ -121,6 +197,7 @@ static const char *shadow_init(const LinuxEngineConfig *config) {
         .allocate_code = allocate_code,
         .protect_page = protect_page,
         .fault = fault,
+        .safe_point = config->safe_point ? safe_point : NULL,
         .policy = config->insn_policy,
         .insn = {.read_tsc = read_tsc, .random = random_bytes},
         .cache_load = cache_load,
@@ -132,7 +209,9 @@ static const char *shadow_init(const LinuxEngineConfig *config) {
     if (pthread_atfork(x86_shadow_lock, x86_shadow_unlock, x86_shadow_unlock))
         return "cannot register the engine's fork handlers";
     struct sigaction action = {.sa_sigaction = on_fault, .sa_flags = SA_SIGINFO | SA_ONSTACK};
+    // A kick waits until the fault is dealt with: it must see where the thread goes on.
     sigemptyset(&action.sa_mask);
+    sigaddset(&action.sa_mask, LINUX_KICK_SIGNAL);
     const int caught[] = {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP};
     for (size_t i = 0; i < sizeof(caught) / sizeof(caught[0]); ++i)
         if (sigaction(caught[i], &action, NULL)) return "cannot install the engine's signal handlers";
@@ -204,18 +283,30 @@ uintptr_t x86_64_shadow_handle_syscall(X86ThreadState *state, uint64_t next_rip)
     LinuxGuestThread *thread = linux_thread_current();
     state->saved_rip = next_rip;
     GuestContext regs;
-    x86_shadow_save_context(&regs, state);
+    worker_context(&regs, thread, state);
     GuestSyscall call = {
         .number = state->saved_rax,
         .args = {state->saved_rdi, state->saved_rsi, state->saved_rdx,
                  state->saved_r10, state->saved_r8, state->saved_r9},
         .regs = &regs,
     };
-    thread->guest_fs = state->fs_base;
     engine.handler(thread, &call);
-    x86_shadow_load_context(state, &regs);
-    state->fs_base = thread->guest_fs; // arch_prctl(ARCH_SET_FS)
-    return x86_shadow_lookup_or_translate(state->saved_rip);
+    engine_context(state, thread, &regs);
+    return x86_shadow_continue(state);
+}
+
+static void shadow_kick(LinuxGuestThread *thread) {
+    X86ThreadState *state = thread_state(thread);
+    if (state) x86_shadow_request_safe_point(state);
+    linux_thread_kick(thread);
+}
+
+static void shadow_interrupted(LinuxGuestThread *thread, void *context) {
+    X86ThreadState *state = thread_state(thread);
+    if (!state) return;
+    GuestContext regs;
+    host_registers(&regs, context);
+    if (x86_shadow_steer(state, &regs)) set_host_registers(context, &regs);
 }
 
 const LinuxEngine linux_shadow_engine = {
@@ -226,6 +317,8 @@ const LinuxEngine linux_shadow_engine = {
     .clone = shadow_clone,
     .resume = shadow_resume,
     .detach = shadow_detach,
+    .kick = shadow_kick,
+    .interrupted = shadow_interrupted,
 };
 
 const LinuxEngine linux_aot_engine = {
@@ -236,4 +329,6 @@ const LinuxEngine linux_aot_engine = {
     .clone = shadow_clone,
     .resume = shadow_resume,
     .detach = shadow_detach,
+    .kick = shadow_kick,
+    .interrupted = shadow_interrupted,
 };

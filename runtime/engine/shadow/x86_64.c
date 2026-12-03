@@ -41,6 +41,11 @@ static struct {
     DirectPatch *patches;
     WatchPage *watch[X86_WATCH_BUCKETS];
     size_t watched_count;
+    // Pages made writable again after a watch, the latest 16 of them: a write another
+    // thread made at the same time faulted too, and is retried (x86_shadow_write_fault). A new
+    // watch or a change of the page (invalidate_range_locked) takes a page out.
+    uint64_t released[16];
+    size_t released_next;
     uint64_t min_block_rip;
     uint64_t max_block_end;
 
@@ -100,7 +105,8 @@ int x86_shadow_adopt_bank(const X86BankUse *use) {
     engine.banks[engine.bank_count] = use->base;
     engine.bank_used[engine.bank_count] = use->code_bytes;
     engine.bank_cells[engine.bank_count] = use->cell_bytes;
-    ++engine.bank_count;
+    // Published after the bank: x86_shadow_steer reads the banks without the lock.
+    __atomic_store_n(&engine.bank_count, engine.bank_count + 1, __ATOMIC_RELEASE);
     engine.stats.shadow_bytes_used += use->code_bytes + use->cell_bytes;
     return 0;
 }
@@ -168,7 +174,20 @@ static void clear_table(void) {
         x86_shadow_table[i] = (X86BlockEntry){.key = X86_TABLE_EMPTY_KEY};
 }
 
+// Takes the released pages in [start, end) out of engine.released.
+static void forget_released_locked(uint64_t start, uint64_t end) {
+    for (size_t i = 0; i < sizeof(engine.released) / sizeof(engine.released[0]); ++i)
+        if (engine.released[i] && engine.released[i] >= start && engine.released[i] < end) engine.released[i] = 0;
+}
+
+static int released_locked(uint64_t page) {
+    for (size_t i = 0; i < sizeof(engine.released) / sizeof(engine.released[0]); ++i)
+        if (engine.released[i] == page) return 1;
+    return 0;
+}
+
 static void watch_page_locked(uint64_t page) {
+    forget_released_locked(page, page + X86_PAGE_SIZE);
     size_t b = watch_bucket(page);
     for (WatchPage *w = engine.watch[b]; w; w = w->next)
         if (w->page == page) return;
@@ -275,6 +294,9 @@ void x86_shadow_thread_clone(X86ThreadState *child, const X86ThreadState *parent
     child->dispatch_sp = dispatch_sp;
     child->saved_rax = 0;
     if (rsp) child->saved_rsp = rsp;
+    // What the parent was asked to stop for is the parent's.
+    child->safe_point = child->stepping = 0;
+    child->fault_pc = 0;
 }
 
 // The host's fault hook ends the process; the engine never continues past it.
@@ -326,6 +348,27 @@ X86Block *x86_shadow_add_block(uint64_t guest_rip, size_t guest_bytes, uintptr_t
     return record_block(guest_rip, guest_bytes, shadow_pc, code_bytes, 1);
 }
 
+// The request that translates the block at guest_rip to `shadow_base` in bank `bank_idx`. The same
+// request translates it the same way again (find_instruction).
+static X86TranslateRequest block_request(size_t bank_idx, uintptr_t shadow_base, uint64_t guest_rip, size_t avail,
+                                         int immutable) {
+    unsigned char *bank = engine.banks[bank_idx];
+    return (X86TranslateRequest){
+        .guest_rip = guest_rip,
+        .bytes = (const unsigned char *)(uintptr_t)guest_rip,
+        .max_bytes = avail,
+        .shadow_base = shadow_base,
+        .indirect_tramp = stub(bank, X86_STUB_INDIRECT),
+        .direct_tramp = stub(bank, X86_STUB_DIRECT),
+        .syscall_tramp = stub(bank, X86_STUB_SYSCALL),
+        .trap_tramp = stub(bank, X86_STUB_TRAP),
+        .table_slot = (uintptr_t)bank + X86_BANK_TABLE_SLOT,
+        .cell_top = (uintptr_t)bank + X86_BANK_BYTES - engine.bank_cells[bank_idx],
+        .insn_actions = engine.host.policy.actions,
+        .immutable = immutable,
+    };
+}
+
 X86Block *x86_shadow_translate(uint64_t guest_rip, X86TranslateResult *info) {
     size_t avail = 0;
     unsigned perms = 0;
@@ -339,20 +382,7 @@ X86Block *x86_shadow_translate(uint64_t guest_rip, X86TranslateResult *info) {
     }
     size_t bank_idx = engine.bank_count - 1;
     unsigned char *bank = engine.banks[bank_idx], *dst = bank + engine.bank_used[bank_idx];
-    X86TranslateRequest req = {
-        .guest_rip = guest_rip,
-        .bytes = (const unsigned char *)(uintptr_t)guest_rip,
-        .max_bytes = avail,
-        .shadow_base = (uintptr_t)dst,
-        .indirect_tramp = stub(bank, X86_STUB_INDIRECT),
-        .direct_tramp = stub(bank, X86_STUB_DIRECT),
-        .syscall_tramp = stub(bank, X86_STUB_SYSCALL),
-        .trap_tramp = stub(bank, X86_STUB_TRAP),
-        .table_slot = (uintptr_t)bank + X86_BANK_TABLE_SLOT,
-        .cell_top = (uintptr_t)bank + X86_BANK_BYTES - engine.bank_cells[bank_idx],
-        .insn_actions = engine.host.policy.actions,
-        .immutable = immutable,
-    };
+    X86TranslateRequest req = block_request(bank_idx, (uintptr_t)dst, guest_rip, avail, immutable);
     X86TranslateResult res = {0};
     if (x86_64_translate_block(&req, &res)) return NULL;
 
@@ -423,19 +453,67 @@ uintptr_t x86_shadow_lookup_or_translate(uint64_t guest_rip) {
     return pc;
 }
 
+enum {
+    LINUX_SIGILL = 4,
+    LINUX_SIGSEGV = 11,
+    LINUX_ILL_ILLOPN = 2,
+    LINUX_SEGV_MAPERR = 1,
+    LINUX_SEGV_ACCERR = 2,
+};
+
+// Whether guest memory at `address` is mapped at all.
+static int guest_mapped(uint64_t address) {
+    const GuestMemory *memory = engine.host.memory;
+    for (size_t i = 0; i < memory->region_count; ++i)
+        if (address - memory->regions[i].start.value < memory->regions[i].size) return 1;
+    return 0;
+}
+
+// Hands a synchronous signal of the guest instruction at state->saved_rip, whose registers the
+// state holds, to the host, which enters the guest's handler or ends the process.
+static void raise_guest_signal(X86ThreadState *state, X86ShadowSignal signal) {
+    signal.precise = 1;
+    engine.host.safe_point(state, &signal);
+}
+
+// The translation to continue the thread at, at state->saved_rip, linking the direct branch at
+// patch_site (or 0) to it. Code the guest cannot execute raises SIGSEGV there when the host takes
+// signals (Linux reports the jump's target as the faulting RIP and address); otherwise it ends
+// the process.
+static uintptr_t continue_at(X86ThreadState *state, uintptr_t patch_site) {
+    for (;;) {
+        uint64_t rip = state->saved_rip;
+        size_t avail;
+        unsigned permissions;
+        x86_shadow_lock();
+        if (engine.host.safe_point && !x86_shadow_find_block(rip) &&
+            !x86_shadow_exec_region(rip, &avail, &permissions)) {
+            int mapped = guest_mapped(rip);
+            x86_shadow_unlock();
+            raise_guest_signal(state, (X86ShadowSignal){
+                .signal = LINUX_SIGSEGV, .code = mapped ? LINUX_SEGV_ACCERR : LINUX_SEGV_MAPERR, .address = rip});
+            patch_site = 0; // the thread continues in its handler now
+            continue;
+        }
+        X86Block *b = find_or_translate_locked(rip, patch_site ? "direct branch" : "jump");
+        publish_table_slot(rip, b->shadow_pc);
+        if (patch_site) x86_shadow_link(patch_site, b);
+        uintptr_t pc = b->shadow_pc;
+        x86_shadow_unlock();
+        return pc;
+    }
+}
+
+uintptr_t x86_shadow_continue(X86ThreadState *state) { return continue_at(state, 0); }
+
 uintptr_t x86_64_shadow_resolve_indirect(X86ThreadState *state, uint64_t guest_rip) {
-    (void)state;
-    return x86_shadow_lookup_or_translate(guest_rip);
+    state->saved_rip = guest_rip;
+    return continue_at(state, 0);
 }
 
 uintptr_t x86_64_shadow_resolve_direct(X86ThreadState *state, uintptr_t patch_site, uint64_t target_rip) {
-    (void)state;
-    x86_shadow_lock();
-    X86Block *b = find_or_translate_locked(target_rip, "direct branch");
-    if (patch_site) x86_shadow_link(patch_site, b);
-    uintptr_t target_pc = b->shadow_pc;
-    x86_shadow_unlock();
-    return target_pc;
+    state->saved_rip = target_rip;
+    return continue_at(state, patch_site);
 }
 
 int x86_shadow_add_patch(uintptr_t patch_site, int32_t orig_rel32, uint64_t target_rip, size_t target_bytes) {
@@ -470,10 +548,154 @@ uintptr_t x86_64_shadow_handle_trap(X86ThreadState *state, uint64_t guest_rip, u
         if (engine.host.trace)
             fprintf(stderr, "elfrun-x86-shadow: forbidden instruction at guest RIP %#llx\n",
                     (unsigned long long)guest_rip);
-        guest_fault(guest_rip, X86_SHADOW_FAULT_ILLEGAL);
+        if (!engine.host.safe_point) guest_fault(guest_rip, X86_SHADOW_FAULT_ILLEGAL);
+        // SIGILL at the instruction, as the CPU raises it for an instruction it does not have.
+        state->saved_rip = guest_rip;
+        raise_guest_signal(state, (X86ShadowSignal){.signal = LINUX_SIGILL, .code = LINUX_ILL_ILLOPN,
+                                                    .address = guest_rip});
+        return continue_at(state, 0);
     }
     state->saved_rip = guest_rip + x86_trap_length(info);
-    return x86_shadow_lookup_or_translate(state->saved_rip);
+    return continue_at(state, 0);
+}
+
+// ---- Safe points ----------------------------------------------------------------------------------
+
+enum { RFLAGS_TF = 0x100 };
+
+void x86_shadow_request_safe_point(X86ThreadState *state) {
+    __atomic_store_n(&state->safe_point, 1, __ATOMIC_SEQ_CST);
+}
+
+// Whether `pc` is in a code bank. Without the lock: banks are only ever added (x86_shadow_adopt_bank).
+static int in_bank(uintptr_t pc) {
+    size_t count = __atomic_load_n(&engine.bank_count, __ATOMIC_ACQUIRE);
+    for (size_t i = 0; i < count; ++i)
+        if (pc - (uintptr_t)engine.banks[i] < X86_BANK_BYTES) return 1;
+    return 0;
+}
+
+// Whether `pc`, in a code bank, is the entry of a live block, and its guest RIP: the header before
+// an entry holds the entry's address and the block's key (shadow_abi.h).
+static int block_entry(uintptr_t pc, uint64_t *guest_rip) {
+    uint64_t self;
+    if (!in_bank(pc - X86_BLOCK_HEADER_BYTES)) return 0;
+    memcpy(&self, (const void *)(pc - 8), sizeof(self));
+    if (self != pc) return 0;
+    uint64_t key = __atomic_load_n((const uint64_t *)(pc - X86_BLOCK_HEADER_BYTES), __ATOMIC_ACQUIRE);
+    if (key == X86_TABLE_EMPTY_KEY) return 0; // evicted: the thread runs it out and steps on
+    *guest_rip = 0 - key;
+    return 1;
+}
+
+// Sends the thread, interrupted at `regs`, to x86_64_shadow_interrupt_trampoline with its general
+// registers and RFLAGS in `state`, and guest_rip as its RIP.
+static void stop_at(X86ThreadState *state, GuestContext *regs, uint64_t guest_rip) {
+    regs->rflags &= ~(uint64_t)RFLAGS_TF;
+    state->stepping = 0;
+    x86_shadow_load_context(state, regs);
+    state->saved_rip = guest_rip;
+    regs->rip = (uintptr_t)x86_64_shadow_interrupt_trampoline;
+    regs->rsp = (uintptr_t)state->dispatch_sp;
+    regs->rbx = (uintptr_t)state;
+}
+
+int x86_shadow_steer(X86ThreadState *state, GuestContext *regs) {
+    uintptr_t pc = regs->rip;
+    uint64_t guest_rip;
+    if (in_bank(pc)) {
+        if (block_entry(pc, &guest_rip)) {
+            stop_at(state, regs, guest_rip);
+        } else {
+            regs->rflags |= RFLAGS_TF;
+            state->stepping = 1;
+        }
+        return 1;
+    }
+    if (pc >= (uintptr_t)x86_64_shadow_restore_check && pc < (uintptr_t)x86_64_shadow_restore_guest_flags) {
+        regs->rip = (uintptr_t)x86_64_shadow_restore_check;
+        return 1;
+    }
+    if (pc >= (uintptr_t)x86_64_shadow_restore_guest_flags && pc < (uintptr_t)x86_64_shadow_restore_end) {
+        regs->rflags |= RFLAGS_TF;
+        state->stepping = 1;
+        return 1;
+    }
+    if (!state->stepping) return 0;
+    // Stepped out of translated code into the engine's, which looks at the request itself.
+    regs->rflags &= ~(uint64_t)RFLAGS_TF;
+    state->stepping = 0;
+    return 1;
+}
+
+int x86_shadow_catch_fault(X86ThreadState *state, GuestContext *regs, const X86ShadowSignal *signal) {
+    uintptr_t pc = regs->rip;
+    if (!engine.host.safe_point || !in_bank(pc)) return 0;
+    state->fault_pc = pc;
+    state->fault_signal = signal->signal;
+    state->fault_code = signal->code;
+    state->fault_address = signal->address;
+    state->fault_after = signal->after;
+    stop_at(state, regs, 0);
+    return 1;
+}
+
+// The guest instruction whose translation faulted at host PC `pc`, and the guest RIP the fault is
+// reported at: the instruction's, or the next one's for a trap reported `after` it. 0 when the
+// fault was not at the start of an instruction's translation (there the registers need not be the
+// guest's), or when the block is gone. Translates the block again, with the request that made it,
+// to find its instructions.
+static int find_instruction(uintptr_t pc, int after, uint64_t *guest_rip) {
+    x86_shadow_lock();
+    const X86Block *found = NULL;
+    for (const X86Block *b = engine.all_blocks; b && !found; b = b->next_all)
+        if (pc - (b->shadow_pc - X86_BLOCK_HEADER_BYTES) < b->code_bytes) found = b;
+    size_t bank_idx = 0;
+    while (found && bank_idx < engine.bank_count &&
+           found->shadow_pc - (uintptr_t)engine.banks[bank_idx] >= X86_BANK_BYTES)
+        ++bank_idx;
+    int precise = 0;
+    if (found && bank_idx < engine.bank_count) {
+        X86InsnBoundary boundaries[X86_MAX_BLOCK_INSNS + 1];
+        uintptr_t base = found->shadow_pc - X86_BLOCK_HEADER_BYTES;
+        X86TranslateRequest req = block_request(bank_idx, base, found->guest_rip, found->guest_bytes, found->immutable);
+        req.boundaries = boundaries;
+        X86TranslateResult res;
+        if (!x86_64_translate_block(&req, &res)) {
+            free(res.code);
+            size_t offset = pc - base;
+            for (size_t i = 0; i + 1 < res.boundary_count && !precise; ++i) {
+                const X86InsnBoundary *at = &boundaries[i], *next = &boundaries[i + 1];
+                size_t guest_length = (size_t)next->guest_offset - at->guest_offset;
+                if (!after && at->shadow_offset == offset) {
+                    *guest_rip = found->guest_rip + at->guest_offset;
+                    precise = 1;
+                } else if (after && at->shadow_offset + guest_length == offset &&
+                           (size_t)next->shadow_offset - at->shadow_offset == guest_length) {
+                    // A trap of an instruction copied as it is: the guest's registers are past it.
+                    *guest_rip = found->guest_rip + next->guest_offset;
+                    precise = 1;
+                }
+            }
+        }
+    }
+    x86_shadow_unlock();
+    return precise;
+}
+
+uintptr_t x86_64_shadow_safe_point(X86ThreadState *state) {
+    if (state->fault_pc) {
+        X86ShadowSignal signal = {.signal = state->fault_signal, .code = state->fault_code,
+                                  .address = state->fault_address, .after = state->fault_after};
+        uintptr_t pc = state->fault_pc;
+        state->fault_pc = 0;
+        signal.precise = find_instruction(pc, signal.after, &state->saved_rip);
+        engine.host.safe_point(state, &signal);
+    } else {
+        __atomic_store_n(&state->safe_point, 0, __ATOMIC_SEQ_CST);
+        if (engine.host.safe_point) engine.host.safe_point(state, NULL);
+    }
+    return continue_at(state, 0);
 }
 
 static void invalidate_range_locked(uint64_t start, uint64_t size) {
@@ -519,6 +741,7 @@ static void invalidate_range_locked(uint64_t start, uint64_t size) {
         }
     }
 
+    forget_released_locked(start, end);
     // 3. Remove any write-watched pages in [start, end) in O(watched_count), NOT O(size/4096)!
     if (engine.watched_count) {
         uint64_t p0 = start & ~(uint64_t)(X86_PAGE_SIZE - 1);
@@ -569,6 +792,7 @@ void x86_shadow_reset_all(void) {
         }
     }
     engine.watched_count = 0;
+    memset(engine.released, 0, sizeof(engine.released));
     engine.min_block_rip = 0;
     engine.max_block_end = 0;
     for (size_t i = 0; i < engine.bank_count; ++i) {
@@ -587,6 +811,9 @@ int x86_shadow_write_fault(uint64_t address) {
         invalidate_range_locked(page, X86_PAGE_SIZE);
         engine.host.protect_page(page, 1);
         ++engine.stats.write_watch_faults;
+        engine.released[engine.released_next++ % (sizeof(engine.released) / sizeof(engine.released[0]))] = page;
+    } else {
+        watched = released_locked(page);
     }
     kernel_mutex_unlock(&engine.lock);
     return watched;
