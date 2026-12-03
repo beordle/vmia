@@ -279,8 +279,9 @@ wine elfrun-engine-test.exe run --rootfs 'Z:\...\alpine.bin' --rootfs-upper 'Z:\
 | `f480f35-windows-state` | f480f35 | Wine 下的 Windows | 第 0 版，表版本 3 |
 | `0969e86-linux-counter`、`-linux-state`、`-linux-names` | 0969e86（第一个带版本的构建） | Linux | 第 1 版 |
 | `0969e86-windows-counter`、`-windows-state` | 0969e86 | Wine 下的 Windows | 第 1 版 |
+| `7198e11-linux-shm` | 7198e11（第一个带 TMPFS 节的构建） | Linux | 第 1 版；`/dev/shm` 的文件（TMPFS 节）、打开的 tmpfs 文件（文件种类 TMPFS）和 tmpfs 文件的共享映射（REGION 的 `REGION_TMPFS_FILE`） |
 
-所有条目都由 Linux worker 和 Wine 下的 Windows worker 恢复，共 20 次。
+所有条目都由 Linux worker 和 Wine 下的 Windows worker 恢复，共 22 次。
 
 **加一个条目**（发布时，以及改了某节或某种文件记录格式的提交里）：
 
@@ -296,7 +297,7 @@ sh tests/snapshot-compat/add.sh --linux /tmp/old-linux/elfrun-linux --commit 27c
     --expect-user "4242 4242" 27c2880-linux-counter counter 30
 ```
 
-`add.sh` 用 `x86-64-v2` 跑 guest，等到 `count 10`（counter、names）或 `ready`（state）时 `snapshot-exit`，再用同一构建的 worker 恢复一次得到 `expected.out`。选项：`--expect-user "UID GID"` 改写 `user` 一行（凭据之前的构建要给 `"4242 4242"`）；`--guest SOURCE` 用旧提交自己的 `tests/linux/snapshot.c`（旧构建做不到的模式，如 signalfd）；`--restore` 只让某些 worker 恢复；`--expected-by linux` 用同一构建的 Linux worker 得到 `expected.out`（修复 `windows/dir_fs.c` 的卷根问题之前的 Windows worker 恢复不了 cwd 为 `/` 的快照）。guest 按路径找的文件放在 `/tmp/vmia-snapshot-compat`，两边的 guest 路径相同（只用小写名字，见"Windows：宿主目录里的名字"）。条目只加不改：一个条目失败说明当前构建破坏了兼容，要修读者，不能重写条目。
+`add.sh` 用 `x86-64-v2` 跑 guest，等到 `count 10`（counter、names）或 `ready`（state、shm）时 `snapshot-exit`，再用同一构建的 worker 恢复一次得到 `expected.out`。选项：`--expect-user "UID GID"` 改写 `user` 一行（凭据之前的构建要给 `"4242 4242"`）；`--guest SOURCE` 用旧提交自己的 `tests/linux/snapshot.c`（旧构建做不到的模式，如 signalfd）；`--restore` 只让某些 worker 恢复；`--expected-by linux` 用同一构建的 Linux worker 得到 `expected.out`（修复 `windows/dir_fs.c` 的卷根问题之前的 Windows worker 恢复不了 cwd 为 `/` 的快照）。guest 按路径找的文件放在 `/tmp/vmia-snapshot-compat`，两边的 guest 路径相同（只用小写名字，见"Windows：宿主目录里的名字"）。条目只加不改：一个条目失败说明当前构建破坏了兼容，要修读者，不能重写条目。
 
 ## aarch64
 
