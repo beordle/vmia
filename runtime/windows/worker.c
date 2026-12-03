@@ -127,8 +127,6 @@ static struct {
     CONTEXT initial;
 #endif
     KernelFutexTable futex;
-    SRWLOCK fd_lock;
-    SRWLOCK memory_lock;
 } worker;
 
 static int reject(const char *message) {
@@ -305,34 +303,12 @@ static int map_program_file(const unsigned char *data, size_t size, ElfImage *pl
 
 static int mapped(uint64_t address, size_t size, unsigned permissions);
 
-static void unlock_for_io(void) {
-    ReleaseSRWLockExclusive(&worker.fd_lock);
-    ReleaseSRWLockShared(&worker.memory_lock);
-}
-
-static void lock_after_io(void) {
-    AcquireSRWLockShared(&worker.memory_lock);
-    AcquireSRWLockExclusive(&worker.fd_lock);
-}
-
+// The process's locks are core's (KernelProcess.locks, fine mode): the dispatcher takes the ones
+// each system call's class names, and everything that sleeps lets go of exactly those
+// (kernel_block_hooks, kernel_block_begin_current).
 static const GuestSockets sockets = {
-    .memory = &worker.image.memory, .files = &worker.files, .unlock = unlock_for_io, .lock = lock_after_io,
-};
-
-static void unlock_for_io_ctx(void *ctx) {
-    (void)ctx;
-    unlock_for_io();
-}
-
-static void lock_after_io_ctx(void *ctx) {
-    (void)ctx;
-    lock_after_io();
-}
-
-static const KernelBlockHooks io_block_hooks = {
-    .unlock_before_sleep = unlock_for_io_ctx,
-    .lock_after_sleep = lock_after_io_ctx,
-    .ctx = NULL,
+    .memory = &worker.image.memory, .files = &worker.files,
+    .unlock = kernel_block_begin_current, .lock = kernel_block_end_current,
 };
 
 #ifdef ELF_RUNTIME_X86_SHADOW
@@ -350,8 +326,10 @@ static void shadow_protect_page(uint64_t page, int writable) {
     VirtualProtect((void *)(uintptr_t)page, 4096, writable ? PAGE_READWRITE : PAGE_READONLY, &old);
 }
 
-static void shadow_lock_memory(void) { AcquireSRWLockShared(&worker.memory_lock); }
-static void shadow_unlock_memory(void) { ReleaseSRWLockShared(&worker.memory_lock); }
+// The engine translates guest code under the address space's lock, read side: the lock the
+// dispatcher holds for writing while a system call changes the address space.
+static void shadow_lock_memory(void) { kernel_rwlock_read_lock(&worker.process.locks.mm); }
+static void shadow_unlock_memory(void) { kernel_rwlock_read_unlock(&worker.process.locks.mm); }
 
 static _Noreturn void shadow_fault(uint64_t guest_rip, X86ShadowFault fault) {
     (void)guest_rip;
@@ -485,45 +463,11 @@ static int arch_prctl(uint64_t code, uint64_t argument) {
     }
 }
 
-static void futex_unlock_memory(void *ctx) {
-    (void)ctx;
-    ReleaseSRWLockShared(&worker.memory_lock);
-}
-
-static void futex_lock_memory(void *ctx) {
-    (void)ctx;
-    AcquireSRWLockShared(&worker.memory_lock);
-}
-
 static int64_t futex_guest(const uint64_t args[6]) {
-    AcquireSRWLockShared(&worker.memory_lock);
-    KernelFutexHooks hooks = {
-        .unlock_before_sleep = futex_unlock_memory,
-        .lock_after_sleep    = futex_lock_memory,
-        .ctx                 = NULL,
-    };
-    int64_t result = kernel_futex_op(&worker.futex, &worker.image.memory, args, &hooks);
-    ReleaseSRWLockShared(&worker.memory_lock);
-    return result;
+    return kernel_futex_op(&worker.futex, &worker.image.memory, args, &kernel_block_hooks);
 }
 
 // ---- Threads and signals (windows/threads.h, windows/signals.h) -----------------------------------
-
-// A thread waiting for signals (rt_sigsuspend, pause, rt_sigtimedwait) holds the memory map's lock
-// shared, as most calls do (handle_syscall), and lets go of it while it sleeps.
-static void release_for_signal_wait(void *context) {
-    (void)context;
-    ReleaseSRWLockShared(&worker.memory_lock);
-}
-
-static void retake_after_signal_wait(void *context) {
-    (void)context;
-    AcquireSRWLockShared(&worker.memory_lock);
-}
-
-static const KernelBlockHooks signal_wait_hooks = {
-    .unlock_before_sleep = release_for_signal_wait, .lock_after_sleep = retake_after_signal_wait,
-};
 
 static void set_dispatch_stack(WindowsThread *thread, unsigned char *end) {
 #ifdef ELF_RUNTIME_X86_SHADOW
@@ -542,10 +486,10 @@ static unsigned __stdcall enter_child(void *argument) {
     CloseHandle(thread->ready);
     active = thread;
     if (thread->set_tid) {
-        AcquireSRWLockShared(&worker.memory_lock);
+        kernel_lock_acquire(&thread->guest.task, KSYS_LOCK_MM_READ);
         if (mapped((uintptr_t)thread->set_tid, sizeof(*thread->set_tid), GUEST_WRITE))
             __atomic_store_n(thread->set_tid, thread->guest.tid, __ATOMIC_RELEASE);
-        ReleaseSRWLockShared(&worker.memory_lock);
+        kernel_lock_release(&thread->guest.task);
     }
     thread->running = 1;
 #ifdef ELF_RUNTIME_X86_SHADOW
@@ -764,7 +708,7 @@ static int64_t guest_random(const uint64_t args[6]) {
 static int64_t guest_pipe(const uint64_t args[6]) {
     int fds[2];
     if (!mapped(args[0], sizeof(fds), GUEST_WRITE)) return -LINUX_EFAULT;
-    int err = windows_pipe_create(&worker.files, args[1], &io_block_hooks, fds);
+    int err = windows_pipe_create(&worker.files, args[1], &kernel_block_hooks, fds);
     if (err) return err;
     memcpy((void *)(uintptr_t)args[0], fds, sizeof(fds));
     return 0;
@@ -785,12 +729,7 @@ static int64_t guest_socketpair(const uint64_t args[6]) {
 }
 
 static int64_t guest_nanosleep(uint64_t address, uint64_t left) {
-    KernelBlockHooks hooks = {
-        .unlock_before_sleep = futex_unlock_memory,
-        .lock_after_sleep    = futex_lock_memory,
-        .ctx                 = NULL,
-    };
-    return windows_nanosleep_guest(&worker.image.memory, address, left, &hooks);
+    return windows_nanosleep_guest(&worker.image.memory, address, left, &kernel_block_hooks);
 }
 
 // ---- Files -------------------------------------------------------------------------------------
@@ -804,14 +743,14 @@ static int64_t win_vfs_ppid(void) { return windows_parent_pid(); }
 // The guest's file systems, from the sources in worker.mounts.
 static const char *mount_file_systems(void) {
     return windows_mounts_mount(&worker.mounts, &worker.kernel_files, &worker.files, GUEST_X86_64,
-                                &worker.image.memory, win_vfs_pid, win_vfs_ppid, &io_block_hooks);
+                                &worker.image.memory, win_vfs_pid, win_vfs_ppid, &kernel_block_hooks);
 }
 
 // The guest's descriptor table, with the worker's standard handles as 0, 1 and 2 unless a fork
 // child adopts its parent's.
 static void open_descriptor_table(void) {
     guest_fd_table_init(&worker.files);
-    windows_events_init(&worker.files, &worker.fd_lock, &worker.memory_lock);
+    windows_events_init_hooks(&worker.files, kernel_block_hooks);
 }
 
 // ---- fork ---------------------------------------------------------------------------------------
@@ -887,7 +826,7 @@ static void close_file_copies(ForkFile *files, size_t count) {
 // Returns its pid, or a negative errno.
 static int64_t spawn_child(KernelTask *task, const GuestContext *regs, uint64_t fs_base, uint64_t clear_tid) {
     if (regs->xsave_size > FORK_XSAVE_BYTES) return -LINUX_ENOSYS;
-    static ForkProcess process; // big, and only the forking thread writes it, under memory_lock
+    static ForkProcess process; // big, and only the forking thread writes it, under KSYS_LOCK_ALL
     process = (ForkProcess){
         .parent = worker.process.pid, .trace = (uint32_t)worker.trace, .stats = (uint32_t)worker.stats,
         .trace_mask = linux_trace_mask(),
@@ -1043,7 +982,7 @@ static const char *restore_fork(const WindowsSnapshotView *view, const ForkThrea
     const ForkFile *files = windows_snapshot_find(view, PART_FILES, &size);
     for (size_t index = 0; files && index < size / sizeof(*files); ++index) {
         GuestFdResource resource;
-        if (windows_file_adopt(&files[index].file, &io_block_hooks, &resource) ||
+        if (windows_file_adopt(&files[index].file, &kernel_block_hooks, &resource) ||
             guest_fd_install(&worker.files, files[index].fd, resource, files[index].flags) < 0)
             return "cannot adopt a file descriptor";
     }
@@ -1059,7 +998,7 @@ static const char *restore_fork(const WindowsSnapshotView *view, const ForkThrea
     memcpy(exec->program, process->program_path, sizeof(exec->program));
     if (process->executable_inherited) {
         GuestFdResource resource;
-        if (!windows_file_adopt(&process->executable, &io_block_hooks, &resource))
+        if (!windows_file_adopt(&process->executable, &kernel_block_hooks, &resource))
             exec->file = guest_file_create(&worker.files, resource);
     } else {
         kernel_files_open(&worker.kernel_files, exec->program, KOPEN_RDONLY, &exec->file);
@@ -1094,7 +1033,7 @@ static int64_t operation(KernelTask *task, GuestOperation op, const uint64_t arg
             if (!mapped(args[1], (size_t)args[2], writing ? GUEST_READ : GUEST_WRITE)) return -LINUX_EFAULT;
             int nb_msg = (args[3] & 0x40u) != 0; // MSG_DONTWAIT
             return windows_kernel_fd_rw(&worker.image.memory, *fd, (GuestAddress){args[1]},
-                                        (size_t)args[2], writing, nb_msg ? NULL : &io_block_hooks);
+                                        (size_t)args[2], writing, nb_msg ? NULL : &kernel_block_hooks);
         }
     }
     if (op >= GUEST_SOCKET && op <= GUEST_RECVMSG) return guest_socket_operation(&sockets, op, args);
@@ -1105,7 +1044,7 @@ static int64_t operation(KernelTask *task, GuestOperation op, const uint64_t arg
     case GUEST_TIMERFD_GET: return windows_timerfd_gettime_guest(&worker.files, &worker.image.memory, args);
     case GUEST_GETPPID: return windows_parent_pid();
     case GUEST_FORK: return fork_process(task, args);
-    case GUEST_WAIT: return windows_children_wait(&worker.image.memory, args, &signal_wait_hooks);
+    case GUEST_WAIT: return windows_children_wait(&worker.image.memory, args, &kernel_block_hooks);
     case GUEST_GETPID: return GetCurrentProcessId();
     case GUEST_GETTID: return active->guest.tid;
     case GUEST_EXECVE: return exec_guest(task, args);
@@ -1162,9 +1101,9 @@ static void dump_shadow_stats_if_enabled(void) {
 
 static void exit_guest_thread(unsigned status) {
     WindowsThread *thread = active;
-    AcquireSRWLockShared(&worker.memory_lock);
+    kernel_lock_acquire(&thread->guest.task, KSYS_LOCK_MM_READ);
     windows_thread_clear_tid(&thread->guest, &worker.futex);
-    ReleaseSRWLockShared(&worker.memory_lock);
+    kernel_lock_release(&thread->guest.task);
     if (!windows_thread_remove(&thread->guest)) {
         dump_shadow_stats_if_enabled();
         ExitProcess(status);
@@ -1176,25 +1115,6 @@ static void exit_guest_thread(unsigned status) {
     }
     free(thread);
     _endthreadex(status);
-}
-
-// The calls that change process-wide tables in core/ and take fd_lock for it: the fd table, and
-// with rt_sigaction (13) the signal dispositions (refactor/02-context.md 2.8 replaces this list).
-static int fd_syscall(uint64_t number) {
-    switch (number) {
-    case 13:
-    case 0: case 1: case 2: case 3: case 4: case 5: case 6: case 7: case 8: case 9:
-    case 16: case 17: case 18: case 19: case 20: case 21: case 22: case 23: case 32: case 33: case 53: case 59:
-    case 41: case 42: case 43: case 44: case 45: case 46: case 47: case 48: case 49: case 50:
-    case 51: case 52: case 54: case 55: case 56: case 57: case 58:
-    case 72: case 73: case 74: case 75: case 76: case 77: case 79: case 80: case 82: case 83: case 84:
-    case 87: case 88: case 89: case 137: case 138:
-    case 213: case 217: case 232: case 233: case 257: case 258: case 262: case 263: case 264:
-    case 266: case 267: case 269: case 270: case 271: case 281: case 282:
-    case 283: case 284: case 286: case 287: case 288: case 289: case 290: case 291: case 292: case 293:
-    case 316: case 332: case 439: return 1;
-    default: return 0;
-    }
 }
 
 // Whether munmap ends the thread: musl's __unmapself unmaps the thread's own stack, then issues
@@ -1223,23 +1143,12 @@ static int handle_syscall(GuestContext *regs) {
         .args = {regs->rdi, regs->rsi, regs->rdx, regs->r10, regs->r8, regs->r9},
         .regs = regs,
     };
-    // fork takes the memory and file descriptors as they are: nothing changes them meanwhile. So
-    // does a vfork child's exit, which becomes a process of its own (become_vfork_child).
-    int vfork_exit = (call.number == 60 || call.number == 231 || call.number == 11) &&
-                     kernel_vfork_active(&worker.process);
-    int memory_write = call.number == 9 || call.number == 10 || call.number == 11 || call.number == 12 ||
-                       call.number == 25 || call.number == 28 || call.number == 59 ||
-                       call.number == 56 || call.number == 57 || call.number == 58 || vfork_exit;
-    int futex = call.number == 202;
-    if (memory_write) AcquireSRWLockExclusive(&worker.memory_lock);
-    else if (!futex) AcquireSRWLockShared(&worker.memory_lock); // futex_guest takes it itself
-    int lock = fd_syscall(call.number) || vfork_exit;
-    if (lock) AcquireSRWLockExclusive(&worker.fd_lock);
+    // core takes the locks of the call's class and returns with them held (core/kernel_lock.h). A
+    // vfork child's exit holds them all: it becomes a process of its own (become_vfork_child).
     GuestSyscallResult result = linux_x86_64_syscall(task, &windows_host, &call);
-    if (futex) AcquireSRWLockShared(&worker.memory_lock); // for signal frames
     if (call.number == 11 && result.value == 0 && unmap_exits_thread(&call, regs))
         result.exited = GUEST_EXIT_THREAD;
-    if (result.exited && vfork_exit) // the child becomes a process only to end with its status
+    if (result.exited && kernel_vfork_active(&worker.process)) // a process only to end with its status
         result = (GuestSyscallResult){.value = become_vfork_child(task, call.number)};
     if (worker.trace) {
         const char *origin = guest_vdso_trap(worker.image.vdso, GUEST_X86_64, regs->rip - 2) ? " [vDSO]" : "";
@@ -1250,16 +1159,8 @@ static int handle_syscall(GuestContext *regs) {
                 (unsigned long long)call.args[5], (long long)result.value, origin);
     }
     int replaced = call.number == 59 && result.value == 0;
-    if (!result.exited && !replaced) {
-        // Delivery changes the dispositions (SA_RESETHAND), which fd_lock guards.
-        int deliver = !lock && kernel_signal_deliverable(task);
-        if (deliver) AcquireSRWLockExclusive(&worker.fd_lock);
-        kernel_syscall_exit(task, call.number, result.value);
-        if (deliver) ReleaseSRWLockExclusive(&worker.fd_lock);
-    }
-    if (lock) ReleaseSRWLockExclusive(&worker.fd_lock);
-    if (memory_write) ReleaseSRWLockExclusive(&worker.memory_lock);
-    else ReleaseSRWLockShared(&worker.memory_lock);
+    if (!result.exited && !replaced) kernel_syscall_exit(task, call.number, result.value);
+    kernel_lock_release(task);
     if (result.exited == GUEST_EXIT_PROCESS) {
         dump_shadow_stats_if_enabled();
         ExitProcess((UINT)result.value);
@@ -1437,10 +1338,10 @@ static LONG WINAPI handle_trap(EXCEPTION_POINTERS *exception) {
     CONTEXT *regs = exception->ContextRecord;
     uintptr_t pc = (uintptr_t)exception->ExceptionRecord->ExceptionAddress;
     if (regs->Rip != pc) return EXCEPTION_CONTINUE_SEARCH;
-    AcquireSRWLockShared(&worker.memory_lock);
+    kernel_rwlock_read_lock(&worker.process.locks.mm);
     const TrapSite *trap = find_trap(pc);
     if (!trap) {
-        ReleaseSRWLockShared(&worker.memory_lock);
+        kernel_rwlock_read_unlock(&worker.process.locks.mm);
         return EXCEPTION_CONTINUE_SEARCH;
     }
     thread->running = 0;
@@ -1448,11 +1349,11 @@ static LONG WINAPI handle_trap(EXCEPTION_POINTERS *exception) {
         regs->Rip = pc + trap->length;
         regs->EFlags &= ~0x10000u;
         emulate_fs(regs, trap);
-        ReleaseSRWLockShared(&worker.memory_lock);
+        kernel_rwlock_read_unlock(&worker.process.locks.mm);
         thread->running = 1;
         return EXCEPTION_CONTINUE_EXECUTION;
     }
-    ReleaseSRWLockShared(&worker.memory_lock);
+    kernel_rwlock_read_unlock(&worker.process.locks.mm);
     thread->saved = *regs;
     thread->saved.ContextFlags = CONTEXT_FULL;
     thread->saved.Rip = pc + trap->length;
@@ -1467,10 +1368,12 @@ static LONG WINAPI handle_trap(EXCEPTION_POINTERS *exception) {
 #endif
 
 // The process and its first thread, as a guest program starts (start_guest) or a fork child
-// (windows_run_fork) does: worker.process is filled in. The thread's registers are its caller's
-// to set; the dispatch stack is on the caller's frame, which never returns.
+// (windows_run_fork) does: worker.process is filled in, and its locks start here, in fine mode
+// (core/kernel_lock.h). The thread's registers are its caller's to set; the dispatch stack is on
+// the caller's frame, which never returns.
 static int open_process(unsigned char *dispatch_end) {
-    if (windows_signals_init(&worker.process, &signal_wait_hooks)) return reject("cannot set up signals");
+    kernel_locks_init(&worker.process.locks, KERNEL_LOCKS_FINE);
+    if (windows_signals_init(&worker.process, &kernel_block_hooks)) return reject("cannot set up signals");
     active = &main_thread;
     windows_threads_start(&active->guest, &worker.process);
     set_dispatch_stack(active, dispatch_end);
@@ -1604,12 +1507,12 @@ int windows_run_worker(const WindowsWorkerOptions *options) {
     open_descriptor_table();
     if (!failure) failure = mount_file_systems();
     if (failure) return reject(failure);
-    if (windows_files_install_standard(&worker.files, &io_block_hooks))
+    if (windows_files_install_standard(&worker.files, &kernel_block_hooks))
         return reject("cannot duplicate worker standard streams");
 
     // The program, which the worker was handed open, runs as execveat(fd, "") runs one.
     GuestFdResource resource;
-    int error = windows_file_open(options->program, KOPEN_RDONLY, 0, NULL, &io_block_hooks, &resource);
+    int error = windows_file_open(options->program, KOPEN_RDONLY, 0, NULL, &kernel_block_hooks, &resource);
     GuestFileDescription *program = error ? NULL : guest_file_create(&worker.files, resource);
     if (!program) return reject("cannot open the guest program");
     error = kernel_exec_file(&worker.kernel_files, program, options->argv[0], options->argc, options->argv,
