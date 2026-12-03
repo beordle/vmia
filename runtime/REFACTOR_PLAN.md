@@ -67,7 +67,7 @@
 
 | 引擎 | macOS | Windows x64 | Windows ARM64 |
 | --- | --- | --- | --- |
-| shadow（影子翻译，含 AOT 模式） | `fixed_native.c` | `engine/shadow/x86_64*.c`（`windows/worker.c`） | `aarch64_worker.c` |
+| shadow（影子翻译） | `fixed_native.c` | `engine/shadow/x86_64*.c`（`windows/worker.c`） | `aarch64_worker.c` |
 | native（原地执行） | 已删除（含静态 PIE 和双映射 JIT 路径；双映射代码的失效已移植到影子引擎） | 已删除 | 无 |
 
 Unicorn 加 AOT（macOS 路径 2，`fixed_elf.c`、`fixed_aot.c`）移到仓库根目录的 `archive/exec-legacy/`，冻结在归档时的状态，不参与构建。
