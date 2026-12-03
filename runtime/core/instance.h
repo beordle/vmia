@@ -46,9 +46,27 @@ struct Instance {
     // Where guest AF_INET and AF_INET6 traffic goes (core/net/egress.h), as the launcher
     // configured it; NULL sends every destination directly.
     const struct KernelEgress *egress;
+    // Opens in this process the host handle `handle` that process `from` of the instance holds (a
+    // file descriptor on POSIX hosts, a HANDLE value on Windows), through the instance's broker
+    // (core/broker.h). The new handle is the caller's: close-on-exec, not inheritable, and the
+    // same open file as the source's (shared offset and status flags) unless *flags says
+    // KERNEL_BROKER_REOPENED. `from` is a guest pid. The handle must stay open in `from` until the
+    // call returns; whoever registers one for later imports keeps a duplicate of its own.
+    // 0, or -ESRCH (`from` is not a live process of the instance), -EBADF (no such handle in it),
+    // -EPERM (the broker refused), -EIO (no broker answered). NULL where the host cannot (macOS,
+    // refactor/13-broker.md).
+    int (*import_handle)(Instance *instance, int32_t from, int64_t handle, int64_t *out, uint32_t *flags);
     // signal_send and shared_object (ARCHITECTURE.md) join when their callers move here: the
     // macOS worker's signals with its remote implementation, SysV IPC with 7.3.
 };
+
+// The host process `host` ended with host wait status `status` and these CPU times: what the host
+// tells whoever reaps or watches it (the worker that is its host parent, or the broker). The one
+// place that hears of a dead process: its guest process ends in the process table, unless it
+// ended there already, and then whatever else it held in the instance goes. Returns its pid, or 0
+// when the instance does not know `host` (a second report of the same death).
+int32_t kernel_instance_process_gone(Instance *instance, int64_t host, int32_t status, uint64_t user_ns,
+                                     uint64_t system_ns);
 
 // ---- The instance in memory its processes map (core/instance_local.c) ---------------------------
 

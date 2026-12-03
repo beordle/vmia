@@ -32,6 +32,12 @@ worker=$out/elfrun-linux
 # The loopback and identity program, for the guest, and for the host to play a host process outside the instance.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/loopback.c" -o "$out/loopback"
 "${CC:-cc}" -O1 "$here/loopback.c" -o "$out/loopback_host"
+# The instance broker in real host processes, against core/ and the broker alone.
+. "$runtime/tools/sources.sh"
+# shellcheck disable=SC2046 # one path or flag per word; paths contain no spaces
+"${CC:-cc}" -std=c11 -D_GNU_SOURCE -O1 -Wall -Wextra -Werror -I "$runtime" \
+    $(runtime_cflags "$runtime" core host-linux abi-x86_64) $(runtime_sources "$runtime" core host-linux abi-x86_64) \
+    "$runtime/linux/broker.c" "$here/broker.c" -lpthread -o "$out/broker"
 
 # Translated images go to a cache of this run's own, which starts empty.
 rm -rf "$out/cache"
@@ -167,6 +173,11 @@ if [ -n "${ELFRUN_TEST_ROOTFS:-}" ]; then
         expect_line "$engine-rootfs-network" stdout ' *inet addr:10.0.2.15  Bcast:10.0.2.255  Mask:255.255.255.0'
     done
 fi
+
+# The instance broker (refactor/13-broker.md): a member imports a sibling's descriptor; another
+# instance's member cannot, and dies with its broker.
+expect broker 0 "$out/broker"
+expect_line broker stdout PASSED
 
 # The guest's network (refactor/10-network.md). Its loopback is the instance's own: two processes
 # talk over 127.0.0.1 as on Linux, which the host checks first.

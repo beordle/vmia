@@ -49,7 +49,9 @@ core/process_table.c
 core/sys_process.c
 core/net/egress.c
 core/net/socks5.c
+core/instance.c
 core/instance_local.c
+core/broker.c
 
 # Core files that only the macOS worker builds today.
 [core-macos]
@@ -69,6 +71,7 @@ host/posix/content_cache.c
 host/posix/host_file.c
 host/posix/host_events.c
 host/posix/dir_fs.c
+host/posix/ipc.c
 
 [host-win32]
 include host/win32
@@ -110,7 +113,7 @@ macos/syscall_entry.c
 macos/rootfs.c
 macos/rootfs_ipc.c
 macos/local_namespace.c
-macos/ipc.c
+host/posix/ipc.c
 macos/instance_jobs.c
 macos/tty_mode.c
 macos/entry.S
@@ -128,7 +131,7 @@ macos/rootfs_ipc.c
 macos/local_namespace.c
 macos/instance_jobs.c
 macos/tty_mode.c
-macos/ipc.c
+host/posix/ipc.c
 host/posix/host_file.c
 host/posix/dir_fs.c
 
@@ -180,6 +183,7 @@ windows/aarch64_worker.c
 # arch-x86_64 and shadow-x86_64.
 [linux-x86_64]
 linux/worker.c
+linux/broker.c
 linux/memory.c
 linux/program.c
 linux/thread.c

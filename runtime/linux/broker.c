@@ -1,0 +1,327 @@
+// The Linux worker's instance broker (broker.h): the broker process, and a member's side of it.
+
+#include "broker.h"
+#include "../core/broker.h"
+#include "../core/errno_map.h"
+#include "../host/posix/ipc.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/prctl.h>
+#include <sys/resource.h>
+#include <sys/signalfd.h>
+#include <sys/socket.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#ifndef SYS_pidfd_send_signal
+#define SYS_pidfd_send_signal 424
+#endif
+#ifndef SYS_pidfd_open
+#define SYS_pidfd_open 434
+#endif
+#ifndef SYS_pidfd_getfd
+#define SYS_pidfd_getfd 438
+#endif
+
+enum { EXIT_BROKER_FAILURE = 125, ANCESTRY_LIMIT = 4096 };
+
+// The channel: the broker's end in the broker, the members' end in every member.
+static int channel = -1;
+
+static _Noreturn void fail(const char *message) {
+    fprintf(stderr, "elfrun-linux: broker: %s: %s\n", message, strerror(errno));
+    _exit(EXIT_BROKER_FAILURE);
+}
+
+static int linux_error(int error) { return error > 0 ? -error : -LINUX_EIO; }
+
+// ---- A member's side ----------------------------------------------------------------------------
+
+static void *watch_broker(void *argument) {
+    (void)argument;
+    struct pollfd broker = {.fd = channel};
+    while (poll(&broker, 1, -1) < 0 && errno == EINTR) {}
+    // The broker is gone, and with it the instance.
+    kill(getpid(), SIGKILL);
+    return NULL;
+}
+
+void linux_broker_watch(void) {
+    sigset_t all, previous;
+    sigfillset(&all);
+    pthread_sigmask(SIG_SETMASK, &all, &previous);
+    pthread_attr_t attributes;
+    pthread_t thread;
+    int error = pthread_attr_init(&attributes);
+    if (!error) {
+        pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
+        pthread_attr_setstacksize(&attributes, 64 << 10);
+        error = pthread_create(&thread, &attributes, watch_broker, NULL);
+        pthread_attr_destroy(&attributes);
+    }
+    pthread_sigmask(SIG_SETMASK, &previous, NULL);
+    if (error) {
+        errno = error;
+        fail("cannot watch the broker");
+    }
+}
+
+int linux_broker_import(Instance *instance, int32_t from, int64_t handle, int64_t *out, uint32_t *flags) {
+    *out = -1;
+    *flags = 0;
+    KernelPidRecord source;
+    if (!instance->processes || kernel_ptable_get(instance->processes, from, &source) ||
+        source.kind != KERNEL_PID_PROCESS || source.state == KERNEL_PID_ZOMBIE || !source.host ||
+        (source.flags & KERNEL_PID_HOST_GONE))
+        return -LINUX_ESRCH;
+    KernelBrokerRequest request = kernel_broker_request(KERNEL_BROKER_IMPORT, source.host, handle);
+    KernelBrokerReply reply;
+    int file;
+    if (channel < 0 || ipc_call_fds(channel, &request, sizeof(request), NULL, 0, &reply, sizeof(reply), &file))
+        return -LINUX_EIO;
+    if (reply.error) {
+        if (file >= 0) close(file);
+        return reply.error;
+    }
+    if (file < 0) return -LINUX_EIO;
+    *out = file;
+    *flags = reply.flags;
+    return 0;
+}
+
+// ---- The broker ---------------------------------------------------------------------------------
+
+static struct {
+    KernelLocalInstance instance; // the shared memory, which the broker reports deaths into
+    pid_t first;                  // guest pid 1's host process
+} broker;
+
+// The parent of host process `pid`, from /proc; -1 when it is gone.
+static pid_t parent_of(pid_t pid) {
+    char path[64], text[512];
+    snprintf(path, sizeof(path), "/proc/%d/stat", (int)pid);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    ssize_t size = read(fd, text, sizeof(text) - 1);
+    close(fd);
+    if (size <= 0) return -1;
+    text[size] = 0;
+    // "PID (COMM) STATE PPID ...": the name may hold anything, so the fields after it are found
+    // from its last parenthesis.
+    char *end = strrchr(text, ')');
+    char state;
+    int parent;
+    if (!end || sscanf(end + 1, " %c %d", &state, &parent) != 2) return -1;
+    return (pid_t)parent;
+}
+
+// A member is a descendant: the broker is every member's nearest subreaper, so a member's parent
+// only ever moves closer to it, and nothing outside its tree enters it.
+static int member(void *context, int64_t process) {
+    (void)context;
+    pid_t self = getpid();
+    pid_t pid = (pid_t)process;
+    if (process <= 0 || process != pid || pid == self) return -LINUX_ESRCH;
+    for (unsigned depth = 0; depth < ANCESTRY_LIMIT; ++depth) {
+        pid = parent_of(pid);
+        if (pid == self) return 0;
+        if (pid <= 1) return -LINUX_ESRCH;
+    }
+    return -LINUX_ESRCH;
+}
+
+static int alive(int pidfd) { return !syscall(SYS_pidfd_send_signal, pidfd, 0, NULL, 0); }
+
+// The descriptor opened anew through /proc, where pidfd_getfd is refused (Yama's scope 2 or 3, or
+// a kernel without it): following /proc/PID/fd/N needs only read access to the process.
+static int reopen(pid_t source, int64_t handle) {
+    char path[64], text[512];
+    snprintf(path, sizeof(path), "/proc/%d/fdinfo/%lld", (int)source, (long long)handle);
+    int info = open(path, O_RDONLY | O_CLOEXEC);
+    if (info < 0) return errno == ENOENT ? -LINUX_EBADF : linux_error(errno);
+    ssize_t size = read(info, text, sizeof(text) - 1);
+    close(info);
+    if (size <= 0) return -LINUX_EBADF;
+    text[size] = 0;
+    char *field = strstr(text, "flags:");
+    unsigned long flags = field ? strtoul(field + 6, NULL, 8) : 0;
+    snprintf(path, sizeof(path), "/proc/%d/fd/%lld", (int)source, (long long)handle);
+    int fd = open(path, (int)(flags & (O_ACCMODE | O_APPEND | O_NONBLOCK)) | O_CLOEXEC | O_NOCTTY);
+    // A socket or an anonymous inode cannot be opened by path.
+    return fd >= 0 ? fd : errno == ENOENT ? -LINUX_EBADF : -LINUX_EPERM;
+}
+
+static int import(void *context, int64_t requester, int64_t source, int64_t handle, int64_t *out, uint32_t *flags) {
+    (void)requester;
+    if (handle > INT32_MAX) return -LINUX_EBADF;
+    // The pidfd first, then the check: a pid is not reused while its process exists, so when the
+    // pidfd's process still lives after the check, the check was about it.
+    int pidfd = (int)syscall(SYS_pidfd_open, (pid_t)source, 0);
+    if (pidfd < 0 && errno != ENOSYS) return errno == ESRCH ? -LINUX_ESRCH : linux_error(errno);
+    int error = member(context, source);
+    if (!error && pidfd >= 0 && !alive(pidfd)) error = -LINUX_ESRCH;
+    int fd = -1;
+    if (!error && pidfd >= 0) {
+        fd = (int)syscall(SYS_pidfd_getfd, pidfd, (int)handle, 0);
+        if (fd < 0 && errno == EBADF) error = -LINUX_EBADF;
+        else if (fd < 0 && errno == ESRCH) error = -LINUX_ESRCH;
+        else if (fd < 0 && errno != EPERM && errno != ENOSYS) error = linux_error(errno);
+    }
+    if (!error && fd < 0) {
+        fd = reopen((pid_t)source, handle);
+        if (fd < 0) error = fd;
+        else if ((pidfd >= 0 && !alive(pidfd)) || member(context, source)) error = -LINUX_ESRCH; // the pid was another's
+        else *flags |= KERNEL_BROKER_REOPENED;
+        if (error && fd >= 0) close(fd);
+    }
+    if (pidfd >= 0) close(pidfd);
+    if (error) return error;
+    *out = fd;
+    return 0;
+}
+
+static const KernelBrokerHost broker_host = {.member = member, .import = import};
+
+// One request from the channel: answered on the reply socket that came with it.
+static void serve_request(void) {
+    unsigned char message[2 * sizeof(KernelBrokerRequest)];
+    int fds[1];
+    size_t count;
+    int64_t sender;
+    ssize_t size = ipc_receive_from(channel, message, sizeof(message), fds, 1, &count, MSG_DONTWAIT, &sender);
+    if (size < 0 || !count) return;
+    KernelBrokerReply reply;
+    int64_t handle;
+    kernel_broker_serve(&broker_host, NULL, sender, message, (size_t)size, &reply, &handle);
+    reply.handle = -1; // the descriptor itself travels with the reply
+    int fd = (int)handle;
+    ipc_send(fds[0], &reply, sizeof(reply), &fd, fd >= 0, MSG_DONTWAIT);
+    if (fd >= 0) close(fd);
+    close(fds[0]);
+}
+
+static uint64_t time_ns(struct timeval time) {
+    return (uint64_t)time.tv_sec * 1000000000 + (uint64_t)time.tv_usec * 1000;
+}
+
+// The instance ends with its first process: every member goes, the members' watch first (the
+// channel closes), then a kill for each one the table knows, in case one cannot run its watch.
+static _Noreturn void end_instance(int status) {
+    close(channel);
+    KernelProcessTable *table = &broker.instance.processes;
+    int32_t ids[256];
+    for (int32_t after = 0;;) {
+        int count = kernel_ptable_list(table, after, 0, ids, 256);
+        for (int index = 0; index < count; ++index) {
+            KernelPidRecord record;
+            if (kernel_ptable_get(table, ids[index], &record) || !record.host) continue;
+            int pidfd = (int)syscall(SYS_pidfd_open, (pid_t)record.host, 0);
+            if (pidfd < 0) continue;
+            if (!member(NULL, record.host)) syscall(SYS_pidfd_send_signal, pidfd, SIGKILL, NULL, 0);
+            close(pidfd);
+        }
+        if (count < 256) break;
+        after = ids[count - 1] + 1;
+    }
+    while (waitpid(-1, NULL, __WALL) > 0 || errno == EINTR) {}
+    if (WIFSIGNALED(status)) {
+        int signal = WTERMSIG(status);
+        struct rlimit none = {0, 0};
+        setrlimit(RLIMIT_CORE, &none); // pid 1 has dumped its core already if it did
+        sigset_t one;
+        sigemptyset(&one);
+        sigaddset(&one, signal);
+        struct sigaction action = {.sa_handler = SIG_DFL};
+        sigaction(signal, &action, NULL);
+        sigprocmask(SIG_UNBLOCK, &one, NULL);
+        kill(getpid(), signal);
+    }
+    _exit(WIFEXITED(status) ? WEXITSTATUS(status) : EXIT_BROKER_FAILURE);
+}
+
+// The broker's children: pid 1, and the orphans it adopted as the subreaper. Their ends, stops
+// and continues go to the table, as a worker's reaper reports its own children's.
+static void reap_children(void) {
+    KernelProcessTable *table = &broker.instance.processes;
+    for (;;) {
+        int status;
+        struct rusage usage;
+        pid_t pid = wait4(-1, &status, WNOHANG | WUNTRACED | WCONTINUED | __WALL, &usage);
+        if (pid <= 0) return;
+        if (WIFSTOPPED(status) || WIFCONTINUED(status)) {
+            kernel_ptable_stopped(table, kernel_ptable_pid_of_host(table, pid), WIFSTOPPED(status) ? WSTOPSIG(status) : 0);
+            // The terminal stopped the instance (^Z): the caller's shell sees its job stop, and
+            // continues the whole group.
+            int stop = WIFSTOPPED(status) ? WSTOPSIG(status) : 0;
+            if (pid == broker.first && (stop == SIGTSTP || stop == SIGTTIN || stop == SIGTTOU)) kill(getpid(), SIGSTOP);
+            continue;
+        }
+        kernel_instance_process_gone(&broker.instance.instance, pid, status, time_ns(usage.ru_utime),
+                                     time_ns(usage.ru_stime));
+        if (pid == broker.first) end_instance(status);
+    }
+}
+
+static _Noreturn void serve(void) {
+    // The terminal's signals reach the whole foreground group, pid 1 included, which decides;
+    // SIGTERM and SIGHUP sent to the broker are sent to the instance's first process.
+    const int ignored[] = {SIGINT, SIGQUIT, SIGTSTP, SIGTTIN, SIGTTOU, SIGWINCH, SIGPIPE};
+    for (size_t index = 0; index < sizeof(ignored) / sizeof(ignored[0]); ++index) signal(ignored[index], SIG_IGN);
+    sigset_t handled;
+    sigemptyset(&handled);
+    sigaddset(&handled, SIGCHLD);
+    sigaddset(&handled, SIGTERM);
+    sigaddset(&handled, SIGHUP);
+    sigprocmask(SIG_BLOCK, &handled, NULL);
+    int signals = signalfd(-1, &handled, SFD_CLOEXEC | SFD_NONBLOCK);
+    if (signals < 0) fail("cannot take signals");
+    reap_children(); // pid 1 may have ended already
+    for (;;) {
+        struct pollfd pollers[] = {{.fd = channel, .events = POLLIN}, {.fd = signals, .events = POLLIN}};
+        if (poll(pollers, 2, -1) < 0) {
+            if (errno == EINTR) continue;
+            fail("cannot wait");
+        }
+        if (pollers[0].revents & POLLIN) serve_request();
+        if (pollers[1].revents & POLLIN) {
+            struct signalfd_siginfo info;
+            while (read(signals, &info, sizeof(info)) == (ssize_t)sizeof(info))
+                if (info.ssi_signo != SIGCHLD) kill(broker.first, (int)info.ssi_signo);
+            reap_children();
+        }
+    }
+}
+
+void linux_broker_start(KernelInstanceShared *shared, const KernelProcessTableHost *table_host) {
+    int ends[2];
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, ends)) fail("cannot make the channel");
+    int on = 1;
+    if (setsockopt(ends[0], SOL_SOCKET, SO_PASSCRED, &on, sizeof(on))) fail("cannot make the channel");
+    if (kernel_local_instance_init(&broker.instance, shared, 1, table_host, NULL)) {
+        errno = EINVAL;
+        fail("cannot make the process table");
+    }
+    // Host orphans of the instance come to the broker, which keeps them its descendants.
+    if (prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)) fail("cannot be the subreaper");
+    fflush(NULL);
+    pid_t first = fork();
+    if (first < 0) fail("cannot start the first process");
+    if (!first) {
+        close(ends[0]);
+        channel = ends[1];
+        linux_broker_watch();
+        return;
+    }
+    close(ends[1]);
+    channel = ends[0];
+    broker.first = first;
+    serve();
+}
