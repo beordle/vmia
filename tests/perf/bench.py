@@ -606,7 +606,7 @@ class Session:
         self.built = build(out, self.zig, self.cc, self.rootfs, want_wine)
         # The tree as it was built, whatever changes while the cases run.
         self.build_info = describe_build(self.built['worker'], self.zig, self.cc)
-        self.roots = {'bench': str(self.built['root']), 'host': '/'}
+        self.roots = {'bench': str(self.built['root']), 'host': '/', 'overlay': str(self.built['root'])}
         if self.rootfs:
             self.roots['alpine'] = str(self.rootfs)
         state = out / 'state'
