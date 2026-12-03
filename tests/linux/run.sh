@@ -228,10 +228,64 @@ for engine in shadow aot; do
         sh "$engine" "$worker" "$out/smoke"
     # A CPU baseline (abi/cpu_model.h): CPUID 1 ECX has exactly x86-64-v2's bits, whatever the host.
     test_name=$engine-cpu-baseline
-    expect "$test_name" 0 env ELFRUN_ENGINE=$engine ELFRUN_CPU=x86-64-v2 ELFRUN_INSN_POLICY=rdrand=emulate \
+    # RDTSCP and RDRAND are not x86-64-v2's: they run only emulated.
+    expect "$test_name" 0 env ELFRUN_ENGINE=$engine ELFRUN_CPU=x86-64-v2 ELFRUN_INSN_POLICY=rdrand=emulate,rdtscp=emulate \
         "$worker" "$out/smoke" insn
     expect_line "$test_name" stdout 'cpuid-1-ecx 0x982201'
+    expect "$engine-cpu-baseline-rdtscp" 132 sh -c 'ELFRUN_ENGINE=$1 ELFRUN_CPU=x86-64-v2 "$2" "$3" insn; exit $?' \
+        sh "$engine" "$worker" "$out/smoke"
 done
+
+# The instruction set (arch/x86_64/insn_isa.h): a named baseline is the guest's, whatever the host
+# has. What it lacks raises SIGILL at the instruction, with the registers before it; LZCNT is BSR
+# on a CPU without it. The x86-64-v3 cases need a host that has x86-64-v3.
+"${CC:-cc}" -O3 -march=x86-64-v3 "$here/march.c" -o "$out/march_v3"
+host_v3=0
+env ELFRUN_CPU=x86-64-v3 "$worker" "$out/smoke" exit 0 >/dev/null 2>&1 && host_v3=1
+for engine in shadow aot; do
+    for program in smoke smoke_dynamic; do
+        test_name=$engine-isa-v2-$program
+        expect "$test_name" 0 env ELFRUN_ENGINE=$engine ELFRUN_CPU=x86-64-v2 "$worker" "$out/$program" isa
+        for name in avx2 bmi2 movbe avx512 avx512-fp16; do expect_line "$test_name" stdout "isa $name sigill"; done
+        expect_line "$test_name" stdout 'isa lzcnt 7'
+        [ "$host_v3" = 1 ] || continue
+        test_name=$engine-isa-v3-$program
+        expect "$test_name" 0 env ELFRUN_ENGINE=$engine ELFRUN_CPU=x86-64-v3 "$worker" "$out/$program" isa
+        for name in avx2 bmi2 movbe; do expect_line "$test_name" stdout "isa $name ran"; done
+        for name in avx512 avx512-fp16; do expect_line "$test_name" stdout "isa $name sigill"; done
+        expect_line "$test_name" stdout 'isa lzcnt 56'
+    done
+    # A program built for x86-64-v3 dies of SIGILL on a v2 guest; the host's C library picks its
+    # functions by CPUID (ifunc), so an ordinary program runs every check there.
+    expect "$engine-march-v3-on-v2" 132 sh -c 'ELFRUN_ENGINE=$1 ELFRUN_CPU=x86-64-v2 "$2" "$3"; exit $?' \
+        sh "$engine" "$worker" "$out/march_v3"
+    expect "$engine-dynamic-on-v2" 0 env ELFRUN_ENGINE=$engine ELFRUN_CPU=x86-64-v2 SMOKE_ENV=yes \
+        "$worker" "$out/smoke_dynamic"
+    if [ "$host_v3" = 1 ]; then
+        for cpu in x86-64-v3 host; do
+            expect "$engine-march-v3-on-$cpu" 0 env ELFRUN_ENGINE=$engine ELFRUN_CPU=$cpu "$worker" "$out/march_v3"
+            expect_line "$engine-march-v3-on-$cpu" stdout 'sum 45796237312'
+        done
+    fi
+done
+
+# AOT translations differ between baselines, and so do their cache entries.
+rm -rf "$out/cache-isa"
+for run in first second; do
+    for cpu in host x86-64-v2; do
+        test_name=aot-cache-$cpu-$run
+        expect "$test_name" 0 env ELFRUN_CACHE_DIR="$out/cache-isa" ELFRUN_SHADOW_TRACE=1 ELFRUN_CPU=$cpu \
+            "$worker" "$out/smoke" exit 0
+        if [ $run = first ]; then how='translated ahead of time'; else how='loaded from the cache'; fi
+        expect_line "$test_name" stderr "elfrun-x86-shadow: image .*: [0-9]* blocks $how"
+    done
+done
+if [ "$(ls "$out/cache-isa/x86-64-image" | wc -l)" -eq 2 ]; then
+    passed=$((passed + 1))
+else
+    printf 'aot-cache-entries: FAILED (expected one entry per baseline)\n'
+    failed="$failed aot-cache-entries"
+fi
 # Without ELFRUN_ENGINE the AOT engine runs the program.
 expect default-engine 0 env ELFRUN_SHADOW_TRACE=1 ELFRUN_INSN_POLICY=$emulate "$worker" "$out/smoke" insn
 expect_line default-engine stderr 'elfrun-x86-shadow: image .*'

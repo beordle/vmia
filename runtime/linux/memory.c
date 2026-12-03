@@ -3,7 +3,6 @@
 #include "../core/mm.h"
 
 #include <errno.h>
-#include <pthread.h>
 #include <sys/mman.h>
 
 #ifndef MAP_FIXED_NOREPLACE
@@ -15,15 +14,15 @@
 
 static const uint64_t low_2g = UINT64_C(0x80000000);
 
-void linux_memory_init(LinuxAddressSpace *space, size_t page_size, uint64_t low, uint64_t high) {
-    *space = (LinuxAddressSpace){.memory = {.page_size = page_size}, .low = low, .high = high};
-    pthread_rwlock_init(&space->lock, NULL);
+void linux_memory_init(LinuxAddressSpace *space, size_t page_size, uint64_t low, uint64_t high,
+                       KernelRwLock *lock) {
+    *space = (LinuxAddressSpace){.memory = {.page_size = page_size}, .low = low, .high = high, .lock = lock};
 }
 
-void linux_memory_read_lock(LinuxAddressSpace *space) { pthread_rwlock_rdlock(&space->lock); }
-void linux_memory_read_unlock(LinuxAddressSpace *space) { pthread_rwlock_unlock(&space->lock); }
-static void change_begin(LinuxAddressSpace *space) { pthread_rwlock_wrlock(&space->lock); }
-static void change_end(LinuxAddressSpace *space) { pthread_rwlock_unlock(&space->lock); }
+void linux_memory_read_lock(LinuxAddressSpace *space) { kernel_rwlock_read_lock(space->lock); }
+void linux_memory_read_unlock(LinuxAddressSpace *space) { kernel_rwlock_read_unlock(space->lock); }
+static void change_begin(LinuxAddressSpace *space) { kernel_rwlock_write_lock(space->lock); }
+static void change_end(LinuxAddressSpace *space) { kernel_rwlock_write_unlock(space->lock); }
 
 // ---- The host's side of core/mm.h: guest mappings are host mappings at the same addresses -------
 

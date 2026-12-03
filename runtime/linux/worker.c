@@ -136,11 +136,10 @@ static struct {
     GuestCpuModel cpu; // what the guest is shown of its CPU (choose_cpu)
     GuestCpuAux cpu_aux;
     char cpu_features[1024];
-    pthread_mutex_t lock;
-    pthread_cond_t thread_ended; // live_threads went down
+    KernelCond thread_ended; // live_threads went down
     WorkerThread main_thread;
     unsigned live_threads; // the process ends when the last one does
-} worker = {.lock = PTHREAD_MUTEX_INITIALIZER, .thread_ended = PTHREAD_COND_INITIALIZER};
+} worker;
 
 static GuestMemory *memory(void) { return &worker.space.memory; }
 
@@ -149,18 +148,16 @@ static _Noreturn void fail(const char *message) {
     _exit(EXIT_WORKER_FAILURE);
 }
 
-// The process lock is held while a system call runs, and dropped while it blocks in the host.
-static void block_begin(void) { pthread_mutex_unlock(&worker.lock); }
-static void block_end(void) { pthread_mutex_lock(&worker.lock); }
-static void unlock_process(void *context) { (void)context, block_begin(); }
-static void lock_process(void *context) { (void)context, block_end(); }
-static const KernelBlockHooks block_hooks = {.unlock_before_sleep = unlock_process, .lock_after_sleep = lock_process};
+// The process's locks are core's, in coarse mode (core/kernel_lock.h): the process lock
+// (KernelLocks.big) is held while a system call runs, at a safe point and while a thread ends,
+// and dropped while it blocks in the host (kernel_block_hooks, kernel_block_begin). The address
+// space's lock (KernelLocks.mm) is linux/memory.h's.
 
 // Guest sockets are host sockets (core/socket.h); those on the guest's own addresses are the
 // instance's loopback network (core/net/loopback.h). Unix domain sockets are not supported yet:
 // their names would be the host's, outside the guest's root.
 static const GuestSockets sockets = {
-    .memory = &worker.space.memory, .files = &worker.files, .unlock = block_begin, .lock = block_end};
+    .memory = &worker.space.memory, .files = &worker.files, .unlock = kernel_block_begin_current, .lock = kernel_block_end_current};
 
 static int64_t host_result(int64_t result) { return result < 0 ? -(int64_t)errno : result; }
 
@@ -175,12 +172,12 @@ static int64_t make_pipe(uint64_t output, uint64_t flags) {
     if (pipe2(host, O_CLOEXEC | (flags & KOPEN_NONBLOCK ? O_NONBLOCK : 0))) return -errno;
     unsigned fd_flags = flags & KOPEN_CLOEXEC ? GUEST_FD_CLOEXEC : 0;
     GuestFdResource ends[2];
-    int error = host_file_open(host[0], NULL, &block_hooks, &ends[0]);
+    int error = host_file_open(host[0], NULL, &kernel_block_hooks, &ends[0]);
     if (error) {
         close(host[1]);
         return error;
     }
-    if ((error = host_file_open(host[1], NULL, &block_hooks, &ends[1]))) {
+    if ((error = host_file_open(host[1], NULL, &kernel_block_hooks, &ends[1]))) {
         guest_resource_close(ends[0]);
         return error;
     }
@@ -241,9 +238,9 @@ static WorkerThread *worker_thread(LinuxGuestThread *thread) { return (WorkerThr
 // one whose kick arrives before the host call sleeps (linux_thread_host_call).
 static int64_t blocking_syscall(KernelTask *task, long number, const uint64_t args[6]) {
     if (kernel_signal_deliverable(task)) return -LINUX_EINTR;
-    block_begin();
+    kernel_block_begin(task);
     long result = linux_thread_host_call(&task_thread(task)->guest, number, args);
-    block_end();
+    kernel_block_end(task);
     return result;
 }
 
@@ -359,11 +356,11 @@ static int wait_signal(KernelProcess *process, uint32_t seen, int64_t *timeout_n
     struct timespec timeout = {0};
     if (timeout_ns && *timeout_ns > 0)
         timeout = (struct timespec){.tv_sec = *timeout_ns / 1000000000, .tv_nsec = *timeout_ns % 1000000000};
-    block_begin();
+    kernel_block_begin_current();
     long result = syscall(SYS_futex, (uint32_t *)&process->signal_events, FUTEX_WAIT_PRIVATE, seen,
                           timeout_ns ? &timeout : NULL, NULL, 0);
     int error = errno;
-    block_end();
+    kernel_block_end_current();
     if (timeout_ns) *timeout_ns -= monotonic_ns() - start;
     return result < 0 && error == ETIMEDOUT ? -LINUX_ETIMEDOUT : 0;
 }
@@ -475,18 +472,19 @@ static int64_t clone_thread(LinuxGuestThread *parent, const uint64_t args[6]) {
 
 // The calling guest thread ends. The last thread to end ends the process.
 static _Noreturn void exit_thread(LinuxGuestThread *thread, int status) {
-    pthread_mutex_lock(&worker.lock);
+    KernelTask *task = &worker_thread(thread)->task;
+    kernel_lock_acquire(task, KSYS_LOCK_ALL);
     if (worker.live_threads == 1) _exit(status);
     --worker.live_threads;
-    kernel_task_unlink(&worker_thread(thread)->task);
-    pthread_cond_broadcast(&worker.thread_ended);
+    kernel_task_unlink(task);
+    kernel_cond_broadcast(&worker.thread_ended);
     // CLONE_CHILD_CLEARTID: what pthread_join waits on, woken as Linux does (a shared futex).
     uint32_t *tid = thread->clear_child_tid;
     if (tid && writable((uintptr_t)tid, sizeof(*tid))) {
         __atomic_store_n(tid, 0, __ATOMIC_RELEASE);
         syscall(SYS_futex, tid, FUTEX_WAKE, 1, NULL, NULL, 0);
     }
-    pthread_mutex_unlock(&worker.lock);
+    kernel_lock_release(task);
     longjmp(worker_thread(thread)->exit, 1);
 }
 
@@ -541,8 +539,10 @@ static int64_t finish_vfork(KernelTask *task, int64_t pid) {
     return pid;
 }
 
-// The calling thread is now the only one of a new host process.
+// The calling thread is now the only one of a new host process, in the middle of a system call
+// whose locks it holds.
 static void become_child_process(KernelTask *task) {
+    kernel_locks_after_fork(task);
     task_thread(task)->guest.tid = (uint32_t)gettid();
     worker.process.pid = getpid();
     worker.live_threads = 1;
@@ -582,7 +582,7 @@ static void set_process_info(void) {
 // A guest thread that another thread's execve ends (KernelTask.exiting), at the point where it
 // reaches the kernel, with the process lock held. It goes without returning to the guest.
 static _Noreturn void end_thread(LinuxGuestThread *thread) {
-    pthread_mutex_unlock(&worker.lock);
+    kernel_lock_release(&worker_thread(thread)->task);
     exit_thread(thread, 0);
 }
 
@@ -595,11 +595,7 @@ static int end_other_threads(KernelTask *task) {
     enum { KICK_AGAIN_NS = 10 * 1000 * 1000 };
     kernel_signal_end_others(task);
     while (worker.live_threads > 1 && !task->exiting) {
-        struct timespec until;
-        clock_gettime(CLOCK_REALTIME, &until);
-        until.tv_nsec += KICK_AGAIN_NS;
-        if (until.tv_nsec >= 1000000000) until = (struct timespec){until.tv_sec + 1, until.tv_nsec - 1000000000};
-        if (pthread_cond_timedwait(&worker.thread_ended, &worker.lock, &until) != ETIMEDOUT) continue;
+        if (kernel_lock_wait_ns(task, &worker.thread_ended, KICK_AGAIN_NS) != -LINUX_ETIMEDOUT) continue;
         for (KernelTask *other = worker.process.tasks; other; other = other->next_task)
             if (other != task) interrupt_task(other);
     }
@@ -643,7 +639,7 @@ static int64_t exec_program(KernelTask *task, const uint64_t args[6]) {
     LinuxProgram program;
     if (linux_program_install(&worker.space, &current_program, &worker.cpu_aux, &program)) die_by_signal(SIGSEGV);
     set_process_info();
-    pthread_mutex_unlock(&worker.lock);
+    kernel_lock_release(task);
     worker.engine->enter(thread, &program);
     abort(); // enter does not return
 }
@@ -707,10 +703,10 @@ static const GuestHost host = {
     .operation = operation,
 };
 
+// core takes the locks of the call's class and returns with them held; it also ends a thread
+// that another thread's execve ends (GUEST_EXIT_THREAD).
 static void handle_syscall(LinuxGuestThread *thread, GuestSyscall *call) {
     KernelTask *task = &worker_thread(thread)->task;
-    pthread_mutex_lock(&worker.lock);
-    if (task->exiting) end_thread(thread);
     GuestSyscallResult result = linux_x86_64_syscall(task, &host, call);
     if (result.exited && kernel_vfork_active(&worker.process)) {
         // A vfork child that exits becomes a process only to end with its status.
@@ -719,8 +715,7 @@ static void handle_syscall(LinuxGuestThread *thread, GuestSyscall *call) {
         result = (GuestSyscallResult){.value = finish_vfork(task, pid < 0 ? -errno : pid)};
     }
     if (!result.exited) kernel_syscall_exit(task, call->number, result.value);
-    if (task->exiting) end_thread(thread);
-    pthread_mutex_unlock(&worker.lock);
+    kernel_lock_release(task);
     if (result.exited == GUEST_EXIT_PROCESS) _exit((int)result.value);
     if (result.exited == GUEST_EXIT_THREAD) exit_thread(thread, (int)result.value);
 }
@@ -731,14 +726,14 @@ static void safe_point(LinuxGuestThread *thread, GuestContext *regs, const Linux
     KernelTask *task = &worker_thread(thread)->task;
     // A fault the guest cannot handle: the engine has no guest registers to give its handler.
     if (fault && !fault->precise) die_by_signal(fault->signal);
-    pthread_mutex_lock(&worker.lock);
+    kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
     if (task->exiting) end_thread(thread);
     atomic_store(&thread->interrupted, 0); // kicks that come from here on stop it again
     task->regs = regs;
     if (fault) kernel_signal_fault(task, fault->signal, fault->code, fault->address);
     else kernel_signal_deliver(task);
     task->regs = NULL;
-    pthread_mutex_unlock(&worker.lock);
+    kernel_lock_release(task);
 }
 
 // The host thread's part in running a guest thread, on a dispatch stack inside its own stack, so
@@ -759,8 +754,8 @@ static __attribute__((noinline)) _Noreturn void run_on_dispatch_stack(WorkerThre
         longjmp(thread->exit, 1);
     }
     if (program) worker.engine->enter(&thread->guest, program);
-    pthread_mutex_lock(&worker.lock);
-    pthread_mutex_unlock(&worker.lock);
+    kernel_lock_acquire(&thread->task, KSYS_LOCK_ALL); // the creator's clone call is done
+    kernel_lock_release(&thread->task);
     worker.engine->resume(&thread->guest);
     abort(); // enter and resume do not return
 }
@@ -776,7 +771,7 @@ static void install_standard_streams(void) {
         int copy = fcntl(fd, F_DUPFD_CLOEXEC, 3);
         if (copy < 0) continue; // a closed standard stream stays closed in the guest
         GuestFdResource stream;
-        if (host_file_open(copy, NULL, &block_hooks, &stream) || guest_fd_install(&worker.files, fd, stream, 0) < 0)
+        if (host_file_open(copy, NULL, &kernel_block_hooks, &stream) || guest_fd_install(&worker.files, fd, stream, 0) < 0)
             fail("cannot install the standard streams");
     }
 }
@@ -797,10 +792,10 @@ static int64_t parent_process_id(void) { return getppid(); }
 // below / and /dev.
 static void mount_file_systems(void) {
     KernelFiles *files = &worker.kernel_files;
-    kernel_files_init(files, &worker.files, GUEST_X86_64, &block_hooks);
+    kernel_files_init(files, &worker.files, GUEST_X86_64, &kernel_block_hooks);
     const char *root = getenv("ELFRUN_ROOT");
     if (!root || !*root) root = "/";
-    if (dir_fs_init(&worker.root, root, &block_hooks) ||
+    if (dir_fs_init(&worker.root, root, &kernel_block_hooks) ||
         !kernel_files_mount(files, "/", &dir_fs_ops, &worker.root, dir_fs_root(&worker.root), 0))
         fail("cannot open the root directory (ELFRUN_ROOT)");
     kernel_vfs_init(&worker.vfs, GUEST_X86_64,
@@ -808,7 +803,7 @@ static void mount_file_systems(void) {
                     memory(), &worker.files, random_bytes, process_id, parent_process_id);
     worker.vfs.proc.instance = &host_instance;
     if (kernel_vfs_mount(&worker.vfs, files)) fail("cannot mount the kernel's file systems");
-    if (dir_fs_init(&worker.devices, "/dev", &block_hooks)) fail("cannot open the host's /dev");
+    if (dir_fs_init(&worker.devices, "/dev", &kernel_block_hooks)) fail("cannot open the host's /dev");
     worker.host_devices = (KernelMount){
         .prefix = "/dev", .ops = &dir_fs_ops, .fs = &worker.devices, .root = dir_fs_root(&worker.devices)};
     for (unsigned i = 0; i < files->mount_count; ++i) {
@@ -868,17 +863,16 @@ static const LinuxEngine *select_engine(const LinuxEngineConfig *config) {
 }
 
 // The CPU the guest is shown (abi/cpu_model.h): the baseline ELFRUN_CPU names, the host's CPU
-// when it is unset. CPUID, XGETBV, the auxiliary vector and /proc/cpuinfo all show it.
+// when it is unset. CPUID, XGETBV, the auxiliary vector and /proc/cpuinfo all show it, and a named
+// baseline is the guest's instruction set: the engines raise SIGILL for what it lacks, and
+// emulate what of it the host lacks where they can (arch/x86_64/insn_isa.h).
 static void choose_cpu(X86InsnPolicy *policy) {
     const char *name = getenv("ELFRUN_CPU");
     int baseline = name && *name ? guest_cpu_baseline_parse(GUEST_X86_64, name)
                                  : (int)guest_cpu_default_baseline(GUEST_X86_64);
     if (baseline < 0) fail("ELFRUN_CPU must be host, x86-64-v1, x86-64-v2, x86-64-v3 or x86-64-v4");
-    GuestCpuModel host;
-    if (guest_cpu_host(GUEST_X86_64, &host)) fail("cannot read the host CPU's features");
-    const char *message = guest_cpu_model_init(&worker.cpu, GUEST_X86_64, (GuestCpuBaseline)baseline, &host);
+    const char *message = x86_insn_policy_choose_cpu(policy, (GuestCpuBaseline)baseline, &worker.cpu);
     if (message) fail(message);
-    x86_insn_policy_set_cpu(policy, &worker.cpu);
     guest_cpu_auxv(&worker.cpu, &worker.cpu_aux);
     guest_cpu_features_text(&worker.cpu, worker.cpu_features, sizeof(worker.cpu_features));
     worker.vfs.proc.cpu_features = worker.cpu_features;
@@ -895,19 +889,22 @@ int main(int argc, char **argv) {
     if (lowest_mapping() < MM_ARENA_END) fail("the worker must be a position-independent executable loaded above the guest arena");
     const char *page_error = guest_abi_check_host_page(&guest_abi_x86_64, (size_t)sysconf(_SC_PAGESIZE));
     if (page_error) fail(page_error);
-    linux_memory_init(&worker.space, guest_abi_x86_64.page_size, GUEST_BASE, MM_ARENA_END);
     worker.process = (KernelProcess){
         .machine = GUEST_X86_64, .pid = getpid(), .abi = &guest_abi_x86_64, .host = &host_system,
         .instance = &host_instance, .memory = &worker.space.memory};
+    kernel_locks_init(&worker.process.locks, KERNEL_LOCKS_COARSE);
+    kernel_cond_init(&worker.thread_ended);
+    linux_memory_init(&worker.space, guest_abi_x86_64.page_size, GUEST_BASE, MM_ARENA_END,
+                      &worker.process.locks.mm);
     inherit_dispositions(&worker.process);
     // The instance's loopback network, before any fork; its first process publishes its ports.
     if (host_instance_init()) fail("cannot set up the instance's loopback network");
     publish_ports(getenv("ELFRUN_PUBLISH"));
 
-    // Setting up the process takes the process lock, as system calls do: opening files can drop it.
-    pthread_mutex_lock(&worker.lock);
+    // Setting up the process takes no lock: no other thread runs yet, and without a current task
+    // (kernel_current) the block hooks have nothing to let go of.
     guest_fd_table_init(&worker.files);
-    host_events_init(&worker.files, &block_hooks);
+    host_events_init(&worker.files, &kernel_block_hooks);
     configure_egress();
     mount_file_systems();
     install_standard_streams();
@@ -941,7 +938,6 @@ int main(int argc, char **argv) {
     worker.main_thread.task = (KernelTask){.process = &worker.process};
     worker.live_threads = 1;
     kernel_task_link(&worker.main_thread.task);
-    pthread_mutex_unlock(&worker.lock);
 
     run_thread(&worker.main_thread, &program, NULL);
     // The main thread ended and others go on: the process ends with the last of them.

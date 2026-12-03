@@ -10,6 +10,8 @@ core/elf.c
 core/guest_memory.c
 core/exec_hooks.c
 core/linux.c
+core/kernel_lock.c
+core/syscall_table.c
 core/vdso.c
 core/futex.c
 core/waiter.c
@@ -90,6 +92,8 @@ abi/cpu_model.c
 arch/x86_64/shadow_emit.c
 arch/x86_64/shadow_entry.S
 arch/x86_64/insn_policy.c
+arch/x86_64/insn_isa.c
+arch/x86_64/decode.c
 
 [macos-worker]
 macos/worker.c

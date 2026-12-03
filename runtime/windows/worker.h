@@ -36,6 +36,8 @@ typedef struct {
     // guest never sees.
     const char *egress;
     int stats;                     // print system call statistics when the guest exits
+    const char *cpu;               // the CPU baseline the guest is shown (abi/cpu_model.h), such as
+                                   // "x86-64-v3"; NULL: the worker's default
 } WindowsWorkerOptions;
 
 // The worker's entry points, which the launcher (windows/launcher.c) calls. Each worker build

@@ -11,6 +11,7 @@
 
 #include "guest.h"
 #include "host.h"
+#include "kernel_lock.h"
 #include "signal.h"
 
 struct GuestAbi;
@@ -52,6 +53,9 @@ typedef struct KernelProcess {
     // Set when a process-directed signal arrived at a thread that blocks it: the next thread that
     // delivers signals passes it on to one that does not (kernel_signal_post).
     _Atomic uint32_t forward_signals;
+    // The locks its system calls take (core/kernel_lock.h). Zeroed, they are in
+    // KERNEL_LOCKS_HOST mode: the worker locks for itself.
+    KernelLocks locks;
 } KernelProcess;
 
 typedef struct KernelTask {
@@ -72,9 +76,15 @@ typedef struct KernelTask {
     _Atomic uint32_t sleeping_lock;
     // The next thread of the process (KernelProcess.tasks).
     struct KernelTask *next_task;
-    // Another thread's execve ends this one (kernel_signal_end_others): the host ends it, without
-    // returning to the guest, as soon as it reaches the kernel. Under the process lock.
+    // Another thread's execve ends this one (kernel_signal_end_others): the dispatcher ends it,
+    // without returning to the guest, as soon as it reaches the kernel. Under the process lock.
     int exiting;
+    // The process's locks this thread holds (KERNEL_HELD_* of core/kernel_lock.h), the ones it
+    // let go of for the sleep it is in, and how deeply kernel_block_begin calls nest. Only the
+    // thread itself reads or writes them.
+    unsigned locks_held;
+    unsigned locks_slept;
+    unsigned block_depth;
 } KernelTask;
 
 // The task whose system call this host thread runs (Linux's `current`): set as each call enters

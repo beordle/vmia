@@ -7,6 +7,8 @@
 #include "sys_task.h"
 #include "sys_signal.h"
 #include "signalfd.h"
+#include "syscall_table.h"
+#include "vfork.h"
 #include "task.h"
 
 #include <stdatomic.h>
@@ -1516,14 +1518,33 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task, const GuestHost *hos
     }
 }
 
-GuestSyscallResult linux_aarch64_syscall(KernelTask *task, const GuestHost *host, const GuestSyscall *call) {
+typedef GuestSyscallResult (*Dispatch)(KernelTask *task, const GuestHost *host, const GuestSyscall *call);
+
+// Runs a system call under the locks its entry in core/syscall_table.c names, and returns with
+// them held: the host ends the call (kernel_syscall_exit) and then lets go of them
+// (kernel_lock_release). A number the table does not list fails with ENOSYS under no lock. A
+// thread that another thread's execve ends (KernelTask.exiting) ends instead of running the call
+// or returning from it.
+static GuestSyscallResult run_syscall(KernelTask *task, const GuestHost *host, const GuestSyscall *call,
+                                      GuestMachine machine, Dispatch dispatch) {
     task->regs = call->regs;
     kernel_current = task;
-    return trace_return(GUEST_AARCH64, call, dispatch_aarch64(task, host, call));
+    KernelProcess *process = task->process;
+    KernelSyscallInfo info = kernel_syscall_info(machine, call->number);
+    if (!(info.flags & KSYS_LISTED)) return (GuestSyscallResult){.value = -LINUX_ENOSYS};
+    KernelLockClass cls = (info.flags & KSYS_ENDS_VFORK) && kernel_vfork_active(process)
+                              ? KSYS_LOCK_ALL : (KernelLockClass)info.lock;
+    kernel_lock_acquire(task, cls);
+    GuestSyscallResult result = task->exiting ? (GuestSyscallResult){0} : dispatch(task, host, call);
+    if (task->exiting && result.exited != GUEST_EXIT_PROCESS)
+        result = (GuestSyscallResult){.value = 0, .exited = GUEST_EXIT_THREAD};
+    return result;
+}
+
+GuestSyscallResult linux_aarch64_syscall(KernelTask *task, const GuestHost *host, const GuestSyscall *call) {
+    return trace_return(GUEST_AARCH64, call, run_syscall(task, host, call, GUEST_AARCH64, dispatch_aarch64));
 }
 
 GuestSyscallResult linux_x86_64_syscall(KernelTask *task, const GuestHost *host, const GuestSyscall *call) {
-    task->regs = call->regs;
-    kernel_current = task;
-    return trace_return(GUEST_X86_64, call, dispatch_x86_64(task, host, call));
+    return trace_return(GUEST_X86_64, call, run_syscall(task, host, call, GUEST_X86_64, dispatch_x86_64));
 }

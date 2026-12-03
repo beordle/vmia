@@ -740,6 +740,11 @@ int windows_run_worker(const WindowsWorkerOptions *options) {
     if (!options->argc) return reject("worker requires a guest program");
     linux_trace_set_mask(linux_trace_parse_env(options->trace));
     win_engine.stats = options->stats;
+    // The aarch64 translator shows the default baseline and does not hold the guest to it
+    // (refactor/05-engine.md): another baseline would be a promise it cannot keep.
+    if (options->cpu && guest_cpu_baseline_parse(GUEST_AARCH64, options->cpu) !=
+                            (int)guest_cpu_default_baseline(GUEST_AARCH64))
+        return reject("this worker shows only its default CPU baseline, armv8-crypto");
     InitializeSRWLock(&win_engine.lock);
     // Held until the guest runs: opening the program can block, which drops it (win_arm64_hooks).
     AcquireSRWLockExclusive(&win_engine.lock);
