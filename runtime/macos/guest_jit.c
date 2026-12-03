@@ -1,3 +1,4 @@
+#include "darwin_file.h"
 #include "darwin_guest.h"
 #include "guest_jit.h"
 #include "jit_alias.h"
@@ -153,7 +154,9 @@ int guest_jit_memfd(GuestFdTable *files, const GuestMemory *memory, uint64_t nam
         close(backing);
         return -darwin_linux_errno(error);
     }
-    int fd = guest_fd_add(files, darwin_native_file(duplicate), (unsigned)flags);
+    GuestFdResource resource;
+    int fd = darwin_native_file(duplicate, &resource);
+    if (!fd) fd = guest_fd_add(files, resource, (unsigned)flags);
     if (fd < 0) {
         close(backing);
         return fd;

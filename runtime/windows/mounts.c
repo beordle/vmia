@@ -8,9 +8,6 @@
 #include <stdio.h>
 #include <string.h>
 
-// The mounts readlink("/proc/self/fd/N") describes host files of: a process has one set.
-static const WindowsMounts *described;
-
 static const char *guest_path(const char *path, char out[WINDOWS_MOUNTS_PATH]) {
     if (!path || kernel_path_normalize("/", path, out, WINDOWS_MOUNTS_PATH, NULL))
         return "invalid guest path for a file system the worker was handed";
@@ -35,25 +32,27 @@ const char *windows_mounts_host_directory(WindowsMounts *mounts, void *root, con
     return NULL;
 }
 
+const char *windows_mounts_from_options(WindowsMounts *mounts, const WindowsWorkerOptions *options) {
+    mounts->rootfs = options->rootfs != INVALID_HANDLE_VALUE ? options->rootfs : NULL;
+    const char *failure = NULL;
+    if (options->interpreter != INVALID_HANDLE_VALUE)
+        failure = windows_mounts_bind_file(mounts, options->interpreter, options->interpreter_path);
+    if (!failure && options->replacement != INVALID_HANDLE_VALUE)
+        failure = windows_mounts_bind_file(mounts, options->replacement, options->replacement_path);
+    if (!failure && options->mount.guest_path)
+        failure = windows_mounts_host_directory(mounts, options->mount.root, options->mount.guest_path,
+                                                options->mount.read_only);
+    return failure;
+}
+
 // A bound file opens as a duplicate of its handle, which shares the handle's file pointer: read()
 // through two opens of it moves one position. Loading programs and mapping them read at offsets.
 static int open_bound_file(void *source, uint64_t kflags, GuestFdResource *out) {
     const WindowsBoundFile *file = source;
-    const WindowsMounts *mounts = described;
     if ((kflags & KOPEN_ACCMODE) != KOPEN_RDONLY || (kflags & KOPEN_TRUNC)) return -LINUX_EROFS;
     HANDLE process = GetCurrentProcess(), copy;
     if (!DuplicateHandle(process, file->handle, process, &copy, 0, FALSE, DUPLICATE_SAME_ACCESS)) return -LINUX_EMFILE;
-    return windows_file_open(copy, kflags, 0, NULL, mounts->block, out);
-}
-
-static int describe_host_file(GuestFdResource resource, char *out, size_t cap) {
-    const WindowsMounts *mounts = described;
-    char inside[KERNEL_PATH_MAX];
-    if (!mounts || !mounts->host_root ||
-        windows_dir_fs_describe_file(&mounts->host, &resource, inside, sizeof(inside)))
-        return -LINUX_ENOENT;
-    int length = snprintf(out, cap, "%s%s", mounts->host_path, strcmp(inside, "/") ? inside : "");
-    return length < 0 || (size_t)length >= cap ? -LINUX_ENAMETOOLONG : 0;
+    return windows_file_open(copy, kflags, 0, NULL, file->block, out);
 }
 
 static KernelMount *mount_root(WindowsMounts *mounts, KernelFiles *files) {
@@ -76,14 +75,12 @@ const char *windows_mounts_mount(WindowsMounts *mounts, KernelFiles *files, Gues
                                  const GuestMemory *memory, int64_t (*get_pid)(void), int64_t (*get_ppid)(void),
                                  const KernelBlockHooks *block) {
     mounts->block = block;
-    described = mounts;
     kernel_files_init(files, table, machine, block);
     KernelMount *root = mount_root(mounts, files);
     if (!root) return mounts->rootfs ? "invalid read-only Linux rootfs pack" : "cannot mount the root file system";
     kernel_vfs_init(&mounts->vfs, machine,
                     KERNEL_VFS_MOUNT_PROC | KERNEL_VFS_MOUNT_DEV | KERNEL_VFS_MOUNT_SYS | KERNEL_VFS_MOUNT_TMP,
                     memory, table, windows_get_random, get_pid, get_ppid);
-    mounts->vfs.proc.describe_host_fd = describe_host_file;
     if (kernel_vfs_mount(&mounts->vfs, files)) return "cannot mount the kernel's file systems";
     // kernel_files_mount keeps the table sorted: find the root again.
     for (unsigned index = 0; index < files->mount_count; ++index)
@@ -96,6 +93,7 @@ const char *windows_mounts_mount(WindowsMounts *mounts, KernelFiles *files, Gues
     }
     for (size_t index = 0; index < mounts->bound_count; ++index) {
         WindowsBoundFile *file = &mounts->bound[index];
+        file->block = block;
         file->mount = (KernelFileMount){.open = open_bound_file, .source = file};
         if (!kernel_files_mount(files, file->path, &kernel_filemount_ops, &file->mount, (KernelFsNode){0},
                                 KERNEL_MOUNT_READ_ONLY))

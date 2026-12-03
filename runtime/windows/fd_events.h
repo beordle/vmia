@@ -9,10 +9,10 @@ extern const GuestFdEventOps windows_fd_events;
 // Sets up epoll, poll and select over `files`; their waits sleep through `hooks` (the x64
 // worker's are kernel_block_hooks, which let go of the locks the system call took).
 void windows_events_init_hooks(GuestFdTable *files, KernelBlockHooks hooks);
+// The same, for a worker that locks for itself (the ARM64 worker, until it adopts KernelLocks): a
+// wait releases `fd_lock` exclusive and `memory_lock` shared, either of which may be NULL.
+void windows_events_init(GuestFdTable *files, SRWLOCK *fd_lock, SRWLOCK *memory_lock);
 int windows_events_is_virtual(GuestFdResource resource);
-int64_t windows_events_io(GuestFdResource resource, GuestAddress address, size_t size,
-                          int writing, const GuestMemory *memory);
-int64_t windows_events_fcntl(GuestFdResource resource, unsigned command, uint64_t value);
 void windows_events_notify(void);
 
 #endif

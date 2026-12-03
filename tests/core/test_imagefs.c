@@ -336,13 +336,16 @@ static void test_nodes(void) {
     kernel_imagefs_ops.node_release(&fs, share);
     kernel_imagefs_ops.node_release(&fs, usr);
 
-    // Only directories of this file system are nodes.
+    // Only directories of this file system are nodes; any open file of it has a path.
     CHECK_EQ(open_at(root, "etc/passwd", KOPEN_RDONLY, &opened), 0);
     CHECK_EQ(kernel_imagefs_ops.node_of(&fs, &opened.resource, &usr), -LINUX_ENOTDIR);
+    CHECK_EQ(kernel_imagefs_ops.describe_file(&fs, &opened.resource, path, sizeof(path)), 0);
+    CHECK(!strcmp(path, "/etc/passwd"));
     kernel_opened_release(&opened);
     KernelImageFs other = fs;
     CHECK_EQ(open_at(root, "etc", KOPEN_RDONLY, &opened), 0);
     CHECK_EQ(kernel_imagefs_ops.node_of(&other, &opened.resource, &usr), -LINUX_ENOTDIR);
+    CHECK_EQ(kernel_imagefs_ops.describe_file(&other, &opened.resource, path, sizeof(path)), -LINUX_ENOENT);
     kernel_opened_release(&opened);
 }
 

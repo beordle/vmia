@@ -33,7 +33,7 @@ out=$(CDPATH= cd -- "$out" && pwd)
 # core/ with the Win32 host, and the Windows host layer the tests are about.
 sections="core host-win32"
 sources="$(runtime_sources "$runtime" $sections)
-    $runtime/windows/nt.c $runtime/windows/host_file.c $runtime/windows/dir_fs.c $runtime/windows/host_pipe.c
+    $runtime/windows/nt.c $runtime/windows/host_file.c $runtime/windows/file_locks.c $runtime/windows/dir_fs.c $runtime/windows/host_pipe.c
     $runtime/windows/threads.c"
 
 passed=0

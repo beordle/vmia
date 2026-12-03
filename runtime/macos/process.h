@@ -10,10 +10,11 @@ enum {
     WORKER_OPTIONS = WORKER_TRACE | WORKER_SYSCALL_STATS | WORKER_NATIVE_REBASE | WORKER_NO_WRITE_WATCH,
 };
 
-#define WORKER_ELF_MOUNT_ENV "ELFRUN_ELF_MOUNT"
 #define WORKER_NATIVE_REBASE_ENV "ELFRUN_NATIVE_REBASE"
 
-int worker_spawn(pid_t *pid, const char *worker, char *const argv[], int elf, int elf_mount, int broker, int lifetime,
+// Starts the worker with descriptors `elf` (the program, -1 when the worker opens it through the
+// broker), `broker` and `lifetime`, each of them -1 when it has none, and the standard streams.
+int worker_spawn(pid_t *pid, const char *worker, char *const argv[], int elf, int broker, int lifetime,
                  const int streams[3], unsigned options);
 unsigned worker_options(void);
 int worker_exit_status(int status);

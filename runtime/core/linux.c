@@ -1,6 +1,7 @@
 #include "guest.h"
 #include "abi_wire.h"
 #include "errno_map.h"
+#include "instance.h"
 #include "sys_file.h"
 #include "sys_task.h"
 #include "sys_signal.h"
@@ -374,13 +375,14 @@ static void put_strings(GuestRegion stack, unsigned char *storage, size_t *curso
 }
 
 int guest_initial_stack(const ElfImage *image, GuestRegion stack, unsigned char *storage,
-                        size_t page_size, GuestAddress interpreter_base, GuestAddress vdso, uint64_t hwcap,
+                        size_t page_size, GuestAddress interpreter_base, GuestAddress vdso, const GuestCpuAux *cpu,
                         const unsigned char random[16],
                         const char *execfn, size_t argc, char *const argv[],
                         size_t envc, char *const envp[], GuestAddress *sp) {
     // argc, argv, envp, and Linux auxv. Strings live above the aligned table.
-    enum { AUX_WORDS = 26, AT_HWCAP = 16, AT_SYSINFO_EHDR = 33 };
-    size_t fixed_words = 3 + AUX_WORDS + 2 + (vdso.value ? 2 : 0) + (hwcap ? 2 : 0);
+    enum { AUX_WORDS = 26, AT_PLATFORM = 15, AT_HWCAP = 16, AT_HWCAP2 = 26, AT_SYSINFO_EHDR = 33 };
+    const char *platform = cpu && cpu->platform ? cpu->platform : NULL;
+    size_t fixed_words = 3 + AUX_WORDS + 2 + (vdso.value ? 2 : 0) + (cpu ? 4 : 0) + (platform ? 2 : 0);
     size_t max_words = stack.size / sizeof(uint64_t);
     if (!argc || stack.size < 16 || argc > max_words || envc > max_words - argc ||
         max_words - argc - envc < fixed_words)
@@ -388,9 +390,11 @@ int guest_initial_stack(const ElfImage *image, GuestRegion stack, unsigned char 
     size_t words_size = (argc + envc + fixed_words) * sizeof(uint64_t);
     size_t random_start = (size_t)stack.size - 16;
     size_t execfn_size = strlen(execfn) + 1;
-    if (execfn_size > random_start) return -1;
+    size_t platform_size = platform ? strlen(platform) + 1 : 0;
+    if (execfn_size + platform_size > random_start) return -1;
     size_t execfn_start = random_start - execfn_size;
-    size_t args_start = execfn_start;
+    size_t platform_start = execfn_start - platform_size;
+    size_t args_start = platform_start;
     if (measure_strings(&args_start, argc, argv) || measure_strings(&args_start, envc, envp) ||
         words_size > args_start)
         return -1;
@@ -401,6 +405,7 @@ int guest_initial_stack(const ElfImage *image, GuestRegion stack, unsigned char 
     put_strings(stack, storage, &cursor, &words, argc, argv);
     put_strings(stack, storage, &cursor, &words, envc, envp);
     memcpy(storage + execfn_start, execfn, execfn_size);
+    if (platform) memcpy(storage + platform_start, platform, platform_size);
     memcpy(storage + random_start, random, 16);
     const uint64_t auxv[] = {
         3, image->phdr.value, 4, image->phentsize, 5, image->phnum, 6, page_size,
@@ -411,9 +416,15 @@ int guest_initial_stack(const ElfImage *image, GuestRegion stack, unsigned char 
     _Static_assert(sizeof(auxv) / sizeof(auxv[0]) == AUX_WORDS, "initial auxv size");
     memcpy(words, auxv, sizeof(auxv));
     words += AUX_WORDS;
-    if (hwcap) {
+    if (cpu) {
         *words++ = AT_HWCAP;
-        *words++ = hwcap;
+        *words++ = cpu->hwcap;
+        *words++ = AT_HWCAP2;
+        *words++ = cpu->hwcap2;
+    }
+    if (platform) {
+        *words++ = AT_PLATFORM;
+        *words++ = stack.start.value + platform_start;
     }
     if (vdso.value) {
         *words++ = AT_SYSINFO_EHDR;
@@ -454,6 +465,18 @@ static int64_t operate(KernelTask *task, const GuestHost *host, GuestOperation o
     if (host->kernel_files && kernel_files_handles(op))
         return kernel_files_operation(host->kernel_files, memory, op, args);
     return host->operation ? host->operation(task, op, args) : -LINUX_ENOSYS;
+}
+
+// setpgid, getpgid, getsid and setsid (`op`, with Linux's arguments): the process's instance's
+// (core/instance.h); the host's operation for a process without one.
+static int64_t job_control(KernelTask *task, const GuestHost *host, GuestOperation op, const uint64_t args[6]) {
+    struct Instance *instance = task->process->instance;
+    if (!instance || !instance->job_control) return operate(task, host, op, args);
+    KernelJobOperation operation = op == GUEST_SETPGID ? KERNEL_JOB_SETPGID
+                                 : op == GUEST_GETPGID ? KERNEL_JOB_GETPGID
+                                 : op == GUEST_GETSID ? KERNEL_JOB_GETSID : KERNEL_JOB_SETSID;
+    return instance->job_control(instance, task->process->pid, operation, (int64_t)(int32_t)args[0],
+                                 (int64_t)(int32_t)args[1]);
 }
 
 // A tid word clone writes: 4 bytes, aligned, writable.
@@ -1197,10 +1220,10 @@ static GuestSyscallResult dispatch_aarch64(KernelTask *task, const GuestHost *ho
         ((int32_t)args[1] == -1 || (uint32_t)args[1] == guest_effective_gid()) &&
         ((int32_t)args[2] == -1 || (uint32_t)args[2] == guest_effective_gid()) ? 0 : -LINUX_EPERM};
     case 150: return (GuestSyscallResult){.value = getres_id_guest(memory, args, guest_effective_gid())};
-    case 154: return (GuestSyscallResult){.value = operate(task, host, GUEST_SETPGID, args)};
-    case 155: return (GuestSyscallResult){.value = operate(task, host, GUEST_GETPGID, args)};
-    case 156: return (GuestSyscallResult){.value = operate(task, host, GUEST_GETSID, args)};
-    case 157: return (GuestSyscallResult){.value = operate(task, host, GUEST_SETSID, args)};
+    case 154: return (GuestSyscallResult){.value = job_control(task, host, GUEST_SETPGID, args)};
+    case 155: return (GuestSyscallResult){.value = job_control(task, host, GUEST_GETPGID, args)};
+    case 156: return (GuestSyscallResult){.value = job_control(task, host, GUEST_GETSID, args)};
+    case 157: return (GuestSyscallResult){.value = job_control(task, host, GUEST_SETSID, args)};
     case 158: return (GuestSyscallResult){.value = getgroups_guest(memory, args)};
     case 159: return (GuestSyscallResult){.value = guest_effective_uid() == 0u ? 0 : -LINUX_EPERM};
     case 160: return (GuestSyscallResult){.value = uname_guest(memory, (GuestAddress){args[0]}, "aarch64")};
@@ -1385,10 +1408,10 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task, const GuestHost *hos
     case 104: case 108: return (GuestSyscallResult){.value = guest_effective_gid()};
     case 105: return (GuestSyscallResult){.value = (uint32_t)args[0] == guest_effective_uid() ? 0 : -LINUX_EPERM};
     case 106: return (GuestSyscallResult){.value = (uint32_t)args[0] == guest_effective_gid() ? 0 : -LINUX_EPERM};
-    case 109: return (GuestSyscallResult){.value = operate(task, host, GUEST_SETPGID, args)};
+    case 109: return (GuestSyscallResult){.value = job_control(task, host, GUEST_SETPGID, args)};
     case 110: return (GuestSyscallResult){.value = operate(task, host, GUEST_GETPPID, args)};
-    case 111: return (GuestSyscallResult){.value = operate(task, host, GUEST_GETPGID, (const uint64_t[6]){0})};
-    case 112: return (GuestSyscallResult){.value = operate(task, host, GUEST_SETSID, args)};
+    case 111: return (GuestSyscallResult){.value = job_control(task, host, GUEST_GETPGID, (const uint64_t[6]){0})};
+    case 112: return (GuestSyscallResult){.value = job_control(task, host, GUEST_SETSID, args)};
     case 113: return (GuestSyscallResult){.value = ((int32_t)args[0] == -1 || (uint32_t)args[0] == guest_effective_uid()) &&
         ((int32_t)args[1] == -1 || (uint32_t)args[1] == guest_effective_uid()) ? 0 : -LINUX_EPERM};
     case 114: return (GuestSyscallResult){.value = ((int32_t)args[0] == -1 || (uint32_t)args[0] == guest_effective_gid()) &&
@@ -1403,8 +1426,8 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task, const GuestHost *hos
         ((int32_t)args[1] == -1 || (uint32_t)args[1] == guest_effective_gid()) &&
         ((int32_t)args[2] == -1 || (uint32_t)args[2] == guest_effective_gid()) ? 0 : -LINUX_EPERM};
     case 120: return (GuestSyscallResult){.value = getres_id_guest(memory, args, guest_effective_gid())};
-    case 121: return (GuestSyscallResult){.value = operate(task, host, GUEST_GETPGID, args)};
-    case 124: return (GuestSyscallResult){.value = operate(task, host, GUEST_GETSID, args)};
+    case 121: return (GuestSyscallResult){.value = job_control(task, host, GUEST_GETPGID, args)};
+    case 124: return (GuestSyscallResult){.value = job_control(task, host, GUEST_GETSID, args)};
     case 127: return (GuestSyscallResult){.value = kernel_sigpending(task, args[0], args[1])};
     case 128: return (GuestSyscallResult){.value = kernel_sigtimedwait(task, args[0], args[1], args[2], args[3])};
     case 129: return (GuestSyscallResult){.value = kernel_rt_sigqueueinfo(task, args[0], args[1], args[2])};

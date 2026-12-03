@@ -158,9 +158,28 @@ static int stat_at(KernelFiles *files, const GuestMemory *memory, uint64_t dirfd
 
 // ---- Calls by path ------------------------------------------------------------------------------
 
+// open(O_TMPFILE): an unnamed file in the directory the path names (KernelFsOps.tmpfile).
+static int64_t open_tmpfile(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
+    uint64_t kflags = args[2];
+    // As Linux: O_DIRECTORY is part of it, O_CREAT may not be, and the file is opened to write.
+    if ((kflags & (KOPEN_TMPFILE | KOPEN_CREAT)) != KOPEN_TMPFILE || (kflags & KOPEN_ACCMODE) == KOPEN_RDONLY)
+        return -LINUX_EINVAL;
+    KernelPath path;
+    int error = resolve_at(files, memory, args[0], args[1], 0, &path);
+    if (error) return error;
+    const KernelMount *mount = path.mount;
+    KernelOpened opened;
+    error = read_only(&path)        ? -LINUX_EROFS
+            : !mount->ops->tmpfile ? -LINUX_EOPNOTSUPP
+                                   : mount->ops->tmpfile(mount->fs, path.node, path.rest, kflags & ~(uint64_t)KOPEN_TMPFILE,
+                                                         (uint32_t)args[3] & 07777 & ~files->umask, &opened);
+    kernel_path_release(&path);
+    return error ? error : kernel_files_install(files->table, &opened, kflags);
+}
+
 static int64_t sys_openat(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
     uint64_t kflags = args[2];
-    if (kflags & KOPEN_TMPFILE_BIT) return -LINUX_EOPNOTSUPP;
+    if (kflags & KOPEN_TMPFILE_BIT) return open_tmpfile(files, memory, args);
     if (kflags & KOPEN_PATH) kflags &= KOPEN_PATH | KOPEN_DIRECTORY | KOPEN_NOFOLLOW | KOPEN_CLOEXEC;
     uint32_t mode = kflags & KOPEN_CREAT ? (uint32_t)args[3] & 07777 & ~files->umask : 0;
     KernelPath path;
@@ -222,17 +241,10 @@ static int64_t sys_fstat(KernelFiles *files, const GuestMemory *memory, const ui
 
 enum { ACCESS_EXECUTE = 1, ACCESS_WRITE = 2, ACCESS_READ = 4 };
 
-// Whether the guest's user may access a file with `status` as `mode` (ACCESS_*) asks.
+// Whether the guest's user may access a file with `status` as `mode` (ACCESS_*, which are
+// KERNEL_ACCESS_*) asks.
 static int permitted(const KernelStat *status, unsigned mode) {
-    uint32_t uid = guest_effective_uid();
-    if (!uid) {
-        // root: everything but executing a file that no one may execute
-        int executable = is_directory(status) || (status->mode & 0111);
-        return (mode & ACCESS_EXECUTE) && !executable ? -LINUX_EACCES : 0;
-    }
-    uint32_t granted = status->uid == uid ? status->mode >> 6 : status->gid == guest_effective_gid() ? status->mode >> 3
-                                                                                                  : status->mode;
-    return (granted & mode) == mode ? 0 : -LINUX_EACCES;
+    return kernel_fs_permitted(status->mode, status->uid, status->gid, mode);
 }
 
 static int64_t sys_accessat(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
@@ -566,6 +578,14 @@ static int64_t sys_pread_pwrite(KernelFiles *files, const GuestMemory *memory, c
     return done ? (int64_t)done : result;
 }
 
+static int get_open_flags(const GuestFdResource *resource) {
+    return resource->ops && resource->ops->get_flags ? resource->ops->get_flags(resource->metadata) : KOPEN_RDWR;
+}
+
+static int set_open_flags(const GuestFdResource *resource, unsigned flags) {
+    return resource->ops && resource->ops->set_flags ? resource->ops->set_flags(resource->metadata, flags) : 0;
+}
+
 static int64_t sys_ftruncate(KernelFiles *files, const uint64_t args[6]) {
     if ((int64_t)args[1] < 0) return -LINUX_EINVAL;
     WITH_SLOT(files, args[0], ftruncate, -LINUX_EINVAL)
@@ -597,19 +617,30 @@ static int64_t sys_truncate(KernelFiles *files, const GuestMemory *memory, const
     return error;
 }
 
+// Blocks are the host file system's to allocate: mode 0 makes the file cover the range, and
+// FALLOC_FL_KEEP_SIZE has nothing left to do. musl's posix_fallocate relies on this call.
 static int64_t sys_fallocate(KernelFiles *files, const uint64_t args[6]) {
-    if (!guest_fd_get(files->table, (int)args[0])) return -LINUX_EBADF;
-    if ((int64_t)args[2] < 0 || (int64_t)args[3] <= 0) return -LINUX_EINVAL;
-    return -LINUX_EOPNOTSUPP; // posix_fallocate writes the blocks itself
+    enum { KEEP_SIZE = 1 };
+    const GuestFdResource *resource = guest_fd_get(files->table, (int)args[0]);
+    if (!resource) return -LINUX_EBADF;
+    int64_t offset = (int64_t)args[2], length = (int64_t)args[3];
+    if (offset < 0 || length <= 0 || offset > INT64_MAX - length) return -LINUX_EINVAL;
+    if (args[1] & ~(uint64_t)KEEP_SIZE) return -LINUX_EOPNOTSUPP;
+    KernelStat status;
+    int error = stat_resource(resource, &status);
+    if (error) return error;
+    if ((status.mode & MODE_TYPE) == MODE_DIRECTORY) return -LINUX_EISDIR;
+    if ((status.mode & MODE_TYPE) == MODE_FIFO) return -LINUX_ESPIPE;
+    if ((status.mode & MODE_TYPE) != MODE_REGULAR || !resource->ops || !resource->ops->ftruncate)
+        return -LINUX_ENODEV;
+    if ((get_open_flags(resource) & KOPEN_ACCMODE) == KOPEN_RDONLY) return -LINUX_EBADF;
+    if (args[1] & KEEP_SIZE || offset + length <= status.size) return 0;
+    return resource->ops->ftruncate(resource->metadata, offset + length);
 }
 
 static int64_t sys_fsync(KernelFiles *files, const uint64_t args[6]) {
     WITH_SLOT(files, args[0], fsync, 0)
     return resource->ops->fsync(object, 0);
-}
-
-static int get_open_flags(const GuestFdResource *resource) {
-    return resource->ops && resource->ops->get_flags ? resource->ops->get_flags(resource->metadata) : KOPEN_RDWR;
 }
 
 // ---- Advisory locks -----------------------------------------------------------------------------
@@ -638,7 +669,7 @@ static int64_t sys_flock(KernelFiles *files, const uint64_t args[6]) {
     int result = resource->ops && resource->ops->flock ? resource->ops->flock(resource->metadata, operation)
                                                        : -LINUX_ENOSYS;
     if (result == -LINUX_ENOSYS) {
-        int type = kind == LINUX_LOCK_SH ? LINUX_F_RDLCK : kind == LINUX_LOCK_EX ? LINUX_F_WRLCK : LINUX_F_UNLCK;
+        int type = kernel_flock_type(operation);
         int64_t start = 0, end = INT64_MAX;
         result = kernel_file_lock(lock_file_id(resource), file, 1,
                                   operation & LINUX_LOCK_NB ? KERNEL_LOCK_TRY : KERNEL_LOCK_WAIT, &type, &start,
@@ -662,29 +693,16 @@ static int lock_in_core(const GuestFdResource *resource, const GuestFileDescript
         base = status.size;
     }
     int64_t start, end;
-    if (__builtin_add_overflow(base, request->start, &start)) return -LINUX_EOVERFLOW;
-    if (request->len == 0) {
-        end = INT64_MAX;
-    } else if (request->len > 0) {
-        if (__builtin_add_overflow(start, request->len, &end)) return -LINUX_EOVERFLOW;
-    } else {
-        end = start;
-        start += request->len;
-    }
-    if (start < 0) return -LINUX_EINVAL;
+    int error = kernel_lock_range(request, base, &start, &end);
+    if (error) return error;
     int ofd = command >= LINUX_F_OFD_GETLK;
-    KernelLockMode mode = command == LINUX_F_GETLK || command == LINUX_F_OFD_GETLK ? KERNEL_LOCK_TEST
-                          : command == LINUX_F_SETLK || command == LINUX_F_OFD_SETLK ? KERNEL_LOCK_TRY
-                                                                                     : KERNEL_LOCK_WAIT;
+    KernelLockMode mode = kernel_lock_mode(command);
     int type = request->type;
     int result = kernel_file_lock(lock_file_id(resource), ofd ? file : NULL, 0, mode, &type, &start, &end, block);
     if (!result && mode == KERNEL_LOCK_TEST) {
-        request->type = (int16_t)type;
-        if (type != LINUX_F_UNLCK) {
-            // Every lock core/ records is an open file description's: Linux reports pid -1.
-            *request = (LinuxFlock){.type = (int16_t)type, .whence = 0, .start = start,
-                                    .len = end == INT64_MAX ? 0 : end - start, .pid = -1};
-        }
+        // Every lock core/ records is an open file description's: Linux reports pid -1.
+        KernelLockRecord conflict = {.start = start, .end = end, .pid = -1, .write = type == LINUX_F_WRLCK};
+        kernel_lock_report(request, type == LINUX_F_UNLCK ? NULL : &conflict);
     }
     return result;
 }
@@ -717,10 +735,6 @@ static int64_t sys_fcntl_lock(KernelFiles *files, const GuestMemory *memory, int
     return result;
 }
 
-static int set_open_flags(const GuestFdResource *resource, unsigned flags) {
-    return resource->ops && resource->ops->set_flags ? resource->ops->set_flags(resource->metadata, flags) : 0;
-}
-
 // F_GETFL, F_SETFL (KOPEN_* flags, core/linux.c converts them) and the commands core/linux.c
 // leaves to the host.
 static int64_t sys_fcntl(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
@@ -749,19 +763,23 @@ static int64_t sys_fcntl(KernelFiles *files, const GuestMemory *memory, const ui
     case GETPIPE_SZ:
         return KERNEL_PIPE_CAP;
     default:
-        return -LINUX_EINVAL;
+        return resource->ops && resource->ops->fcntl
+            ? resource->ops->fcntl(resource->metadata, (uint32_t)args[1], args[2]) : -LINUX_EINVAL;
     }
 }
 
 static int64_t sys_ioctl(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
     // Requests passed to the file, with the size and direction of their argument in guest memory.
+    // A size of 0 is a request whose argument is a value, which the file gets as a uint64_t.
     static const struct {
         uint32_t request, size;
         int output;
     } requests[] = {
-        {KERNEL_TCGETS, 36, 1},   {KERNEL_TCSETS, 36, 0},    {KERNEL_TCSETSW, 36, 0},
-        {KERNEL_TCSETSF, 36, 0},  {KERNEL_TIOCGPGRP, 4, 1},  {KERNEL_TIOCSPGRP, 4, 0},
+        {KERNEL_TCGETS, 36, 1},    {KERNEL_TCSETS, 36, 0},    {KERNEL_TCSETSW, 36, 0},
+        {KERNEL_TCSETSF, 36, 0},   {KERNEL_TIOCGPGRP, 4, 1},  {KERNEL_TIOCSPGRP, 4, 0},
         {KERNEL_TIOCGWINSZ, 8, 1}, {KERNEL_TIOCSWINSZ, 8, 0}, {KERNEL_FIONREAD, 4, 1},
+        {KERNEL_TIOCGSID, 4, 1},   {KERNEL_TIOCGPTN, 4, 1},   {KERNEL_TIOCSPTLCK, 4, 0},
+        {KERNEL_TIOCSCTTY, 0, 0},  {KERNEL_TIOCNOTTY, 0, 0},  {KERNEL_TIOCGPTPEER, 0, 0},
     };
     int fd = (int)args[0];
     const GuestFdResource *resource = guest_fd_get(files->table, fd);
@@ -782,6 +800,10 @@ static int64_t sys_ioctl(KernelFiles *files, const GuestMemory *memory, const ui
     for (size_t i = 0; i < sizeof(requests) / sizeof(requests[0]); ++i) {
         if (requests[i].request != request) continue;
         if (!resource->ops || !resource->ops->ioctl) return -LINUX_ENOTTY;
+        if (!requests[i].size) {
+            uint64_t value = args[2];
+            return resource->ops->ioctl(resource->metadata, request, &value);
+        }
         unsigned char argument[64];
         if (!requests[i].output && get(memory, args[2], argument, requests[i].size)) return -LINUX_EFAULT;
         if (requests[i].output &&

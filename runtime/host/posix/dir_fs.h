@@ -37,8 +37,4 @@ int dir_fs_init(DirFs *fs, const char *host_path, const KernelBlockHooks *block)
 void dir_fs_destroy(DirFs *fs);
 KernelFsNode dir_fs_root(const DirFs *fs);
 
-// The path inside `fs` of an open host file of it, for readlink("/proc/self/fd/N"). Returns 0, or
-// a negative errno when `file` is not one or has no path.
-int dir_fs_describe_file(const DirFs *fs, const GuestFdResource *file, char *out, size_t cap);
-
 #endif

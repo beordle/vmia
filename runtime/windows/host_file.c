@@ -1,6 +1,7 @@
 // Windows handles as guest open files (host_file.h).
 
 #include "host_file.h"
+#include "file_locks.h"
 #include "nt.h"
 #include "threads.h"
 #include "../core/errno_map.h"
@@ -47,6 +48,7 @@ typedef struct {
     int has_pending;
     int64_t position;
     Entry pending;
+    WindowsFileLocks locks; // a disk file's advisory locks (file_locks.h)
 } WindowsFile;
 
 static int flags_of(WindowsFile *file) { return InterlockedCompareExchange(&file->flags, 0, 0); }
@@ -389,14 +391,61 @@ static int file_set_flags(void *object, unsigned open_flags) {
     return error;
 }
 
+// ---- Advisory locks -----------------------------------------------------------------------------
+//
+// A disk file's locks hold between all the processes that use the file (file_locks.h); other
+// files leave their locks to core/, which keeps them for the process (-LINUX_ENOSYS).
+
+static int file_flock(void *object, int operation) {
+    WindowsFile *file = object;
+    if (file->type != FILE_TYPE_DISK) return -LINUX_ENOSYS;
+    if (flags_of(file) & KOPEN_PATH) return -LINUX_EBADF;
+    KernelLockMode mode = operation & LINUX_LOCK_NB ? KERNEL_LOCK_TRY : KERNEL_LOCK_WAIT;
+    return windows_file_lock(file->handle, &file->locks, KERNEL_LOCK_FLOCK, mode, kernel_flock_type(operation), 0,
+                             INT64_MAX, NULL, file->block);
+}
+
+static int file_lock(void *object, int command, void *argument) {
+    WindowsFile *file = object;
+    LinuxFlock *request = argument;
+    if (file->type != FILE_TYPE_DISK) return -LINUX_ENOSYS;
+    if (flags_of(file) & KOPEN_PATH) return -LINUX_EBADF;
+    int64_t base = 0;
+    if (request->whence == 1) { // SEEK_CUR
+        base = file_lseek(file, 0, 1);
+        if (base < 0) return (int)base;
+    } else if (request->whence == 2) { // SEEK_END
+        LARGE_INTEGER size;
+        if (!GetFileSizeEx(file->handle, &size)) return last_error();
+        base = size.QuadPart;
+    }
+    int64_t start, end;
+    int error = kernel_lock_range(request, base, &start, &end);
+    if (error) return error;
+    KernelLockKind kind = command >= LINUX_F_OFD_GETLK ? KERNEL_LOCK_OFD : KERNEL_LOCK_POSIX;
+    KernelLockMode mode = kernel_lock_mode(command);
+    KernelLockRecord conflict;
+    int result = windows_file_lock(file->handle, &file->locks, kind, mode, request->type, start, end, &conflict,
+                                   file->block);
+    if (result < 0) return result;
+    if (mode == KERNEL_LOCK_TEST) kernel_lock_report(request, result ? &conflict : NULL);
+    return 0;
+}
+
 static void file_close(void *object) {
     WindowsFile *file = object;
+    windows_file_locks_close(&file->locks);
     CloseHandle(file->handle);
     free(file->batch);
     free(file);
 }
 
+static int file_describe(void *obj, char *out, size_t cap) {
+    return kernel_file_inode_name(file_stat, obj, out, cap);
+}
+
 const KernelFileOps windows_file_ops = {
+    .scope = KSCOPE_DESCRIPTION,
     .read = file_read,
     .write = file_write,
     .pread = file_pread,
@@ -413,6 +462,9 @@ const KernelFileOps windows_file_ops = {
     .fsync = file_fsync,
     .chmod = file_chmod,
     .utimens = file_utimens,
+    .describe = file_describe,
+    .flock = file_flock,
+    .lock = file_lock,
     .close = file_close,
 };
 
@@ -476,10 +528,14 @@ int windows_file_inherit(const GuestFdResource *resource, WindowsFileRecord *rec
     HANDLE process = GetCurrentProcess(), copy;
     if (!DuplicateHandle(process, file->handle, process, &copy, 0, TRUE, DUPLICATE_SAME_ACCESS)) return -LINUX_EMFILE;
     *record = (WindowsFileRecord){.handle = (uint64_t)(uintptr_t)copy, .flags = (uint64_t)flags_of(file),
-                                  .properties = file->properties};
+                                  .properties = file->properties,
+                                  .description = file->type == FILE_TYPE_DISK ? windows_file_locks_share(&file->locks) : 0};
     return 1;
 }
 
 int windows_file_adopt(const WindowsFileRecord *record, const KernelBlockHooks *block, GuestFdResource *out) {
-    return windows_file_open((HANDLE)(uintptr_t)record->handle, record->flags, record->properties, NULL, block, out);
+    int error = windows_file_open((HANDLE)(uintptr_t)record->handle, record->flags, record->properties, NULL, block, out);
+    if (!error && record->description)
+        windows_file_locks_adopt(&((WindowsFile *)out->metadata)->locks, record->description);
+    return error;
 }

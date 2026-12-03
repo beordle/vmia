@@ -43,12 +43,13 @@ core/sys_signal.c
 core/file_io.c
 core/fd_events.c
 core/socket.c
+core/job_control.c
+core/instance_local.c
 
 # Core files that only the macOS worker builds today.
 [core-macos]
 core/elf_rebase.c
 core/sysvipc.c
-core/job_control.c
 
 # Exactly one host section goes into every build that compiles core/.
 [host-darwin]
@@ -63,6 +64,7 @@ host/posix/content_cache.c
 host/posix/host_file.c
 host/posix/host_events.c
 host/posix/dir_fs.c
+host/posix/host_instance.c
 
 [host-win32]
 include host/win32
@@ -76,9 +78,11 @@ arch/aarch64/shadow_entry.S
 # sets KernelProcess.abi.
 [abi-x86_64]
 abi/x86_64/signal_frame.c
+abi/cpu_model.c
 
 [abi-aarch64]
 abi/aarch64/signal_frame.c
+abi/cpu_model.c
 
 [arch-x86_64]
 arch/x86_64/shadow_emit.c
@@ -88,6 +92,8 @@ arch/x86_64/insn_policy.c
 [macos-worker]
 macos/worker.c
 macos/darwin_guest.c
+macos/darwin_file.c
+macos/proxy_fs.c
 macos/fd_events.c
 macos/unix_message.c
 macos/guest_futex.c
@@ -102,7 +108,11 @@ macos/ipc.c
 macos/instance_jobs.c
 macos/tty_mode.c
 macos/entry.S
+host/posix/host_file.c
+host/posix/dir_fs.c
 
+# The launcher holds the guest's host directories as DirFs (macos/rootfs.h), and is built with the
+# core section for them.
 [macos-launcher]
 macos/launcher.c
 macos/instance.c
@@ -112,15 +122,26 @@ macos/rootfs_ipc.c
 macos/local_namespace.c
 macos/instance_jobs.c
 macos/tty_mode.c
-core/job_control.c
 macos/ipc.c
+host/posix/host_file.c
+host/posix/dir_fs.c
 
 [macos-cli]
 cli/vmia.c
-core/wayland.c
-macos/display_cocoa.m
+cli/images.c
+cli/instances.c
+cli/runtime_locate.c
+cli/gui.c
+display/wayland.c
+display/display_cocoa.m
 
+# Both Windows workers: the launcher (windows/worker.h, which a worker build's own windows_run_worker
+# and windows_run_fork serve), the mounts and program images, and the Windows host layer.
 [windows-common]
+windows/launcher.c
+windows/worker_options.c
+windows/mounts.c
+windows/image.c
 windows/win_hal.c
 windows/signals.c
 windows/threads.c
@@ -128,9 +149,9 @@ windows/children.c
 windows/fork.c
 windows/nt.c
 windows/host_file.c
+windows/file_locks.c
 windows/dir_fs.c
 windows/memory.c
-windows/rootfs.c
 windows/fd_events.c
 windows/host_pipe.c
 
@@ -138,9 +159,6 @@ windows/host_pipe.c
 # section without arch-x86_64 and without ELF_RUNTIME_X86_SHADOW.
 [windows-x64]
 windows/worker.c
-windows/launcher.c
-windows/worker_options.c
-windows/mounts.c
 
 # The x86-64 shadow engine's host-independent part, with its ahead-of-time mode (Windows x64
 # shadow build, Linux worker).
@@ -148,6 +166,7 @@ windows/mounts.c
 engine/shadow/x86_64.c
 engine/shadow/x86_64_image.c
 
+# AArch64 worker on the AArch64 shadow engine (windows/build_aarch64.sh).
 [windows-arm64]
 windows/aarch64_worker.c
 

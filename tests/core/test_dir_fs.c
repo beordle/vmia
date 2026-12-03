@@ -98,7 +98,7 @@ int main(void) {
     char described[256];
     CHECK_EQ(dir_fs_ops.describe(&fs, sub, described, sizeof(described)), 0);
     CHECK(!strcmp(described, "/sub"));
-    CHECK_EQ(dir_fs_describe_file(&fs, &opened.resource, described, sizeof(described)), 0);
+    CHECK_EQ(dir_fs_ops.describe_file(&fs, &opened.resource, described, sizeof(described)), 0);
     CHECK(!strcmp(described, "/sub"));
     char listing[4096];
     int64_t size = opened.resource.ops->getdents(opened.resource.metadata, listing, sizeof(listing));

@@ -4,7 +4,7 @@
 #   sh runtime/tools/check_build.sh [--only A,B,...] [OUT_DIR]
 #
 # A  core/ compiles with the host C compiler (Linux)
-# B  core/, arch/aarch64/ and macos/ compile for aarch64-macos (zig)
+# B  core/, display/, arch/aarch64/ and macos/ compile for aarch64-macos (zig)
 # C  Windows x64 shadow worker links (zig)
 # D  Windows ARM64 worker links (zig)
 # F  Windows x64 static-profile worker (windows/build.py) links (zig)
@@ -12,8 +12,8 @@
 # H  macOS worker compiles with every build-time profile option of the native engine (zig)
 # E  core/ unit tests build and pass (host C compiler)
 # W  Windows host layer tests (tests/windows) build (zig); tests/windows/run.sh also runs them under Wine
-# X  x86-64 translator (arch/x86_64/) unit tests build and pass (host C compiler; x86-64 Linux host,
-#    skipped on other machines)
+# X  x86-64 and aarch64 translator (arch/*/) unit tests build and pass (host C compiler; x86-64
+#    Linux host, skipped on other machines)
 # L  Linux x86-64 worker builds and runs guest programs with each engine (x86-64 Linux host; zig builds
 #    the guest programs). Skipped on other machines.
 # S  Windows x64 shadow worker runs the guest smoke test under wine (tools/wine_smoke.sh), with
@@ -113,7 +113,7 @@ if want A; then
 fi
 
 if want B && need_zig B; then
-    files=$(ls "$runtime"/core/*.c "$runtime"/core/fs/*.c "$runtime"/host/darwin/*.c "$runtime"/arch/aarch64/*.c "$runtime"/abi/aarch64/*.c \
+    files=$(ls "$runtime"/core/*.c "$runtime"/core/fs/*.c "$runtime"/display/*.c "$runtime"/host/darwin/*.c "$runtime"/arch/aarch64/*.c "$runtime"/abi/aarch64/*.c "$runtime"/abi/*.c \
                "$runtime"/arch/aarch64/*.S "$runtime"/macos/*.c "$runtime"/macos/*.S)
     # shellcheck disable=SC2046
     set -- "$zig" cc -target aarch64-macos -std=c11 -O2 -Wall -Wextra -Werror -I "$runtime" \
@@ -130,7 +130,7 @@ if want G && need_zig G; then
     mkdir -p "$out/G"
     if [ -n "${MACOS_SDK:-}" ]; then sdk="-isysroot $MACOS_SDK"; else sdk="-isystem $runtime/tools/macos-sdk-stubs"; fi
     g_failed=
-    for target in worker:"core core-macos host-darwin abi-aarch64 arch-aarch64 macos-worker" launcher:"host-darwin macos-launcher"; do
+    for target in worker:"core core-macos host-darwin abi-aarch64 arch-aarch64 macos-worker" launcher:"core host-darwin macos-launcher"; do
         name=${target%%:*}
         sections=${target#*:}
         files=$(runtime_sources "$runtime" $sections)
@@ -253,10 +253,11 @@ fi
 if want X; then
     if [ "$(uname -s)" != Linux ] || [ "$(uname -m)" != x86_64 ]; then
         skip X "needs an x86-64 Linux host"
-    elif CC="$cc" sh "$runtime/../tests/arch/x86_64/run.sh" "$out/X"; then
+    elif CC="$cc" sh "$runtime/../tests/arch/run.sh" x86_64 "$out/X/x86_64" &&
+        CC="$cc" sh "$runtime/../tests/arch/run.sh" aarch64 "$out/X/aarch64"; then
         pass X
     else
-        fail X "x86-64 translator unit tests"
+        fail X "translator unit tests"
     fi
 fi
 

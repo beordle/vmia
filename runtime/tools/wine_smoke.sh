@@ -45,9 +45,14 @@ guest=$(windows_path "$out/smoke_pie")
 
 # The guest's standard streams are a terminal (script(1)), as when a person runs it, and its
 # environment holds only what the run needs: the launcher passes its own environment on to the
-# guest, and the smoke test checks that SMOKE_ENV arrives.
+# guest, and the smoke test checks that SMOKE_ENV arrives. The worker's /tmp is a tmpfs of each
+# process, which a fork child does not see: the checks of files that several processes open
+# (file locks) use a host directory mounted at /shared instead (SMOKE_SHARED_DIR).
+rm -rf "$out/shared"
+mkdir -p "$out/shared"
+shared=$(windows_path "$out/shared")
 command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='$prefix' WINEDEBUG=-all SMOKE_ENV=yes"
-command="$command '$wine' '$worker' run '$guest'"
+command="$command SMOKE_SHARED_DIR=/shared '$wine' '$worker' run --mount '/shared=$shared' '$guest'"
 status=0
 (cd "$out" && timeout "${TIMEOUT:-300}" script -qfc "$command" /dev/null) >"$out/smoke.raw" 2>&1 </dev/null || status=$?
 # The terminal's output has carriage returns and wine's cursor escapes; the checks print a line each.

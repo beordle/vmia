@@ -38,15 +38,16 @@ static int run_standalone(const char *worker, const char *rootfs, char *argv[], 
     }
     Rootfs root;
     if (rootfs && rootfs_init(&root, rootfs, NULL, 0)) return failed("open rootfs", errno);
-    int mount = -1;
-    int input = rootfs ? rootfs_open(&root, argv[1], &mount) : open(argv[1], O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-    if (input < 0) return failed("open ELF", errno);
+    // With a root directory the worker opens the program itself, through it; without one, the
+    // program is a host file the worker is handed open.
+    int input = rootfs ? -1 : open(argv[1], O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (!rootfs && input < 0) return failed("open ELF", errno);
     int channel[2] = {-1, -1};
     if (rootfs && socketpair(AF_UNIX, SOCK_DGRAM, 0, channel)) return failed("open rootfs channel", errno);
     argv[0] = (char *)worker;
     pid_t child;
-    int error = worker_spawn(&child, worker, argv, input, mount, channel[1], -1, streams, options);
-    close(input);
+    int error = worker_spawn(&child, worker, argv, input, channel[1], -1, streams, options);
+    if (input >= 0) close(input);
     if (channel[1] >= 0) close(channel[1]);
     if (error) return failed("launch sandboxed worker", error);
     int status;

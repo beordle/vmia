@@ -364,6 +364,13 @@ static int fs_describe(void *opaque, KernelFsNode node, char *out, size_t cap) {
     return describe_handle(opaque, (HANDLE)node.handle, out, cap);
 }
 
+// The host knows where the file is now, so a rename shows; a file moved out of the root has no
+// path inside the file system.
+static int fs_describe_file(void *opaque, const GuestFdResource *file, char *out, size_t cap) {
+    if (windows_file_owner(file) != opaque) return -LINUX_ENOENT;
+    return describe_handle(opaque, windows_file_handle(file), out, cap);
+}
+
 static int fs_node_of(void *opaque, const GuestFdResource *file, KernelFsNode *out) {
     if (windows_file_owner(file) != opaque || !(file->ops->get_flags(file->metadata) & KOPEN_DIRECTORY))
         return -LINUX_ENOTDIR;
@@ -390,6 +397,7 @@ const KernelFsOps windows_dir_fs_ops = {
     .chmod = fs_chmod,
     .utimens = fs_utimens,
     .describe = fs_describe,
+    .describe_file = fs_describe_file,
     .node_of = fs_node_of,
     .node_release = fs_node_release,
 };
@@ -423,8 +431,3 @@ void windows_dir_fs_destroy(WindowsDirFs *fs) {
 }
 
 KernelFsNode windows_dir_fs_root(const WindowsDirFs *fs) { return (KernelFsNode){.handle = (uintptr_t)fs->root}; }
-
-int windows_dir_fs_describe_file(const WindowsDirFs *fs, const GuestFdResource *file, char *out, size_t cap) {
-    if (windows_file_owner(file) != fs) return -LINUX_ENOENT;
-    return describe_handle(fs, windows_file_handle(file), out, cap);
-}

@@ -4,6 +4,7 @@
 #include "errno_map.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 void kernel_files_init(KernelFiles *files, GuestFdTable *table, GuestMachine machine,
@@ -235,6 +236,38 @@ int kernel_files_install(GuestFdTable *table, KernelOpened *opened, uint64_t kfl
                             : guest_fd_add(table, opened->resource, flags);
 }
 
+static int by_address(const void *left, const void *right) {
+    uintptr_t a = (uintptr_t)*(GuestFileDescription *const *)left, b = (uintptr_t)*(GuestFileDescription *const *)right;
+    return (a > b) - (a < b);
+}
+
+// Closes every descriptor of `table` that refers to `file`.
+static void close_file(GuestFdTable *table, const GuestFileDescription *file) {
+    for (int fd = 0; fd < GUEST_FD_LIMIT; ++fd)
+        if (guest_fd_file(table, fd) == file) guest_fd_close(table, fd);
+}
+
+void kernel_files_after_fork(KernelFiles *files, int in_child) {
+    GuestFdTable *table = files->table;
+    // The descriptions that ask, each once: sorted by address, a repeat is next to its first.
+    GuestFileDescription **found = malloc(GUEST_FD_LIMIT * sizeof(*found));
+    if (!found) return;
+    size_t count = 0;
+    for (int fd = 0; fd < GUEST_FD_LIMIT; ++fd) {
+        GuestFileDescription *file = guest_fd_file(table, fd);
+        const GuestFdResource *resource = guest_file_resource(file);
+        if (resource && resource->ops && resource->ops->after_fork) found[count++] = file;
+    }
+    qsort(found, count, sizeof(*found), by_address);
+    for (size_t index = 0; index < count; ++index) {
+        GuestFileDescription *file = found[index];
+        if (index && found[index - 1] == file) continue;
+        const GuestFdResource *resource = guest_file_resource(file);
+        if (resource->ops->after_fork(resource->metadata, in_child) < 0 && in_child) close_file(table, file);
+    }
+    free(found);
+}
+
 const GuestFdResource *kernel_opened_resource(const KernelOpened *opened) {
     return opened->existing ? guest_file_resource(opened->existing) : &opened->resource;
 }
@@ -243,4 +276,88 @@ void kernel_opened_release(KernelOpened *opened) {
     if (opened->existing) guest_file_release(opened->existing);
     else guest_resource_close(opened->resource);
     *opened = (KernelOpened){0};
+}
+
+// The absolute guest path of `file` when `mount`'s file system describes it: the mount's prefix,
+// which is the path of its root, joined with the path inside.
+static int describe_in(const KernelMount *mount, const GuestFdResource *file, char *out, size_t cap) {
+    char inside[KERNEL_PATH_MAX];
+    if (!mount->ops->describe_file || mount->ops->describe_file(mount->fs, file, inside, sizeof(inside)))
+        return -LINUX_ENOENT;
+    const char *head = strcmp(mount->prefix, "/") ? mount->prefix : "";
+    const char *tail = *head && !strcmp(inside, "/") ? "" : inside;
+    int length = snprintf(out, cap, "%s%s", head, tail);
+    return length < 0 || (size_t)length >= cap ? -LINUX_ENAMETOOLONG : 0;
+}
+
+int kernel_files_describe_file(const KernelFiles *files, const GuestFdResource *file, char *out, size_t cap) {
+    for (unsigned i = 0; i < files->mount_count; ++i) {
+        const KernelMount *mount = &files->mounts[i];
+        int error = describe_in(mount, file, out, cap);
+        // A file the lower layer opened (KernelMount.fallback) is its file system's.
+        if (error == -LINUX_ENOENT && mount->fallback) error = describe_in(mount->fallback, file, out, cap);
+        if (error != -LINUX_ENOENT) return error;
+    }
+    return -LINUX_ENOENT;
+}
+
+// ---- Helpers for file systems -----------------------------------------------------------------
+
+int kernel_fs_permitted(uint32_t mode, uint32_t uid, uint32_t gid, unsigned access) {
+    uint32_t self = guest_effective_uid();
+    if (!self) {
+        // root: everything but executing a file that no one may execute
+        int executable = (mode & 0170000) == 0040000 || (mode & 0111);
+        return (access & KERNEL_ACCESS_EXECUTE) && !executable ? -LINUX_EACCES : 0;
+    }
+    uint32_t granted = uid == self ? mode >> 6 : gid == guest_effective_gid() ? mode >> 3 : mode;
+    return (granted & access) == access ? 0 : -LINUX_EACCES;
+}
+
+int kernel_walk_init(KernelWalk *walk, const char *path) {
+    size_t length = strlen(path);
+    if (length >= sizeof(walk->pending)) return -LINUX_ENAMETOOLONG;
+    memcpy(walk->pending, path, length + 1);
+    walk->cursor = walk->pending;
+    walk->links = 0;
+    walk->name[0] = 0;
+    walk->length = 0;
+    walk->last = 0;
+    walk->trailing_slash = 0;
+    return 0;
+}
+
+int kernel_walk_next(KernelWalk *walk) {
+    const char *start = walk->cursor;
+    while (*walk->cursor == '/') ++walk->cursor;
+    if (!*walk->cursor) {
+        // Slashes after a component, not the slash an absolute target starts with.
+        walk->trailing_slash = walk->cursor != start && start != walk->pending;
+        walk->last = 1;
+        return KERNEL_WALK_END;
+    }
+    const char *name = walk->cursor;
+    size_t length = strcspn(name, "/");
+    if (length > KERNEL_NAME_MAX) return -LINUX_ENAMETOOLONG;
+    memcpy(walk->name, name, length);
+    walk->name[length] = 0;
+    walk->length = length;
+    walk->cursor = name + length;
+    walk->last = !walk->cursor[strspn(walk->cursor, "/")];
+    walk->trailing_slash = 0;
+    if (length == 1 && name[0] == '.') return KERNEL_WALK_DOT;
+    if (length == 2 && name[0] == '.' && name[1] == '.') return KERNEL_WALK_DOTDOT;
+    return KERNEL_WALK_NAME;
+}
+
+int kernel_walk_follow(KernelWalk *walk, const char *target, size_t length) {
+    if (++walk->links > KERNEL_LINKS_MAX) return -LINUX_ELOOP;
+    if (!length) return -LINUX_ENOENT;
+    size_t rest = strlen(walk->cursor);
+    if (length + rest >= sizeof(walk->pending)) return -LINUX_ENAMETOOLONG;
+    // What is left can overlap where the target goes: move it first.
+    memmove(walk->pending + length, walk->cursor, rest + 1);
+    memcpy(walk->pending, target, length);
+    walk->cursor = walk->pending;
+    return target[0] == '/';
 }

@@ -1,7 +1,7 @@
 #ifndef ELF_RUNTIME_DISPLAY_COCOA_H
 #define ELF_RUNTIME_DISPLAY_COCOA_H
 
-#include "../core/display_hal.h"
+#include "display_hal.h"
 
 #ifdef __cplusplus
 extern "C" {

@@ -55,7 +55,7 @@ if [ "${ELFRUN_BUILD_JIT_PROBE:-0}" = 1 ]; then
         "$source_dir/macos/jit_alias.c" "$source_dir/../tests/elf-runtime/fixtures/jit_alias_macos.c"
 fi
 . "$source_dir/tools/sources.sh"
-launcher_sources=$(runtime_sources "$source_dir" host-darwin macos-launcher)
+launcher_sources=$(runtime_sources "$source_dir" core host-darwin macos-launcher)
 cli_sources=$(runtime_sources "$source_dir" host-darwin macos-cli)
 worker_sources=$(runtime_sources "$source_dir" core core-macos host-darwin abi-aarch64 arch-aarch64 macos-worker)
 host_cflags=$(runtime_cflags "$source_dir" host-darwin)

@@ -125,8 +125,7 @@ python3 tests/elf-runtime/suite.py --backend macos-runtime --rootfs "$rootfs" \
 | `io.wc` | 从标准输入读取两行，输出字节精确为 `2\n` | 同上 |
 | `io.sha256` | 对 `abc` 的摘要与独立实现一致 | 同上 |
 | `io.sha256-large` | 对固定的 16 MiB 输入，退出码为零且摘要逐字节匹配。覆盖进程静默算错的回归 | 同上 |
-| `rewrite.x18-interrupt` | 测试确认宿主信号发生在 ELF 循环里。当前 Mac 的物理 `x18` 读回 `0`，改写后读回 `12345` | macOS ARM64 原型，独立寄存器实验 |
-| `isolation.raw-open` | 对同一个新建文件，正常进程能用原始 Darwin 调用打开，worker 内的同一调用返回 `EPERM` 或 `EACCES` | macOS PoC 和新版 App Sandbox worker |
+| `isolation.raw-open` | 对同一个新建文件，正常进程能用原始 Darwin 调用打开，worker 内的同一调用返回 `EPERM` 或 `EACCES` | 新版 App Sandbox worker |
 | `isolation.inherited-fd` | 正常进程能用原始 Darwin 调用读测试传入的 FD 9，worker 内同一 FD 返回 `EBADF` | 新版 macOS worker |
 | `isolation.windows-appcontainer` | 同一个 Win32 文件打开调用在普通进程成功，在 AppContainer worker 返回拒绝。直接启动 worker 时检查 AppContainer 令牌 | Windows worker |
 | `rootfs.release`、`rootfs.shell`、`rootfs.pipe` | 使用原版 Alpine BusyBox 读取发行号、从 shell 的 stdin 运行脚本和外部命令，验证管道的输出 | 新版 macOS worker 和 Linux chroot 对照 |
@@ -174,21 +173,7 @@ python3 tests/elf-runtime/suite.py --backend linux-native --linux-chroot \
   --rootfs /path/to/alpine-rootfs --thread-fixtures /path/to/matching-musl-fixtures
 ```
 
-Python 3.9 或更新。旧版 `macos-poc` 适配器使用归档原型构建的可执行文件、配套的 `interrupt.elf` 和签名配置。测试适配器读取 BusyBox 的 `PT_INTERP` 来准备输入，PoC 通过继承的 FD 接收两个 ELF。改写表绑定到 Alpine 3.21.3 ARM64 样本，入口校验两个 ELF 的 SHA-256。 [原型源码](../../experiments/macos-native-poc/)
-
-从本工作区根目录运行：
-
-```sh
-python3 tests/elf-runtime/suite.py \
-  --backend macos-poc \
-  --rootfs work/mac-linux-smoke/arm64-rootfs \
-  --poc-dir experiments/macos-native-poc \
-  --control-dir work \
-  --thread-fixtures work/elf-runtime-fixture-build \
-  --repeat 5 --json work/elf-runtime-test-results.json
-```
-
-线程 ELF 需要与原型的改写表来自同一次构建。见 [多线程实现与验收](THREADING.md) 的构建命令。
+Python 3.9 或更新。早先的 `macos-poc` 适配器和它使用的原型已归档到 [archive/macos-native-poc](../../archive/macos-native-poc/README.md)。
 
 在 Linux 上用原生 C 编译器构建并跑独立夹具。加入同架构 Alpine rootfs 后，还会跑 BusyBox 对照。
 

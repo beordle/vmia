@@ -1,69 +1,130 @@
 #ifndef ELF_RUNTIME_ROOTFS_H
 #define ELF_RUNTIME_ROOTFS_H
 
-#define ROOTFS_PATH_MAX 4096
+// The guest's host directories, which the sandboxed worker reaches through its launcher.
+//
+// The worker cannot open files below a host directory itself, so the launcher holds each directory
+// the guest sees as a DirFs (host/posix/dir_fs.h) and answers the worker's file system operations
+// over the broker channel (process.h, WORKER_BROKER_FD). The worker mounts one proxy file system
+// per launcher mount in its mount table (proxy_fs.h): core/ resolves every guest path, chooses the
+// mount and hands the launcher a directory of that mount and a path below it, which the DirFs walks
+// without leaving the mount. The launcher trusts nothing in a request: it checks that a directory
+// the worker sends is inside the mount it names, and refuses to change a read-only mount.
+
+#include "../core/types.h"
+#include "../host/posix/dir_fs.h"
 
 #include <sys/stat.h>
 
+#define ROOTFS_PATH_MAX KERNEL_PATH_MAX
+
+// What a request asks. The file system queries are KernelFsOps calls (core/fs.h) and the calls on
+// an open file that the sandbox keeps from the worker; the socket queries serve the guest's Unix
+// socket names (local_namespace.h).
 enum RootfsQuery {
-    ROOTFS_OPEN, ROOTFS_STAT, ROOTFS_LSTAT, ROOTFS_CWD, ROOTFS_LIST, ROOTFS_DESCRIBE,
-    ROOTFS_MKDIR, ROOTFS_MKFIFO, ROOTFS_UNLINK, ROOTFS_RMDIR, ROOTFS_RENAME, ROOTFS_LINK, ROOTFS_SYMLINK, ROOTFS_READLINK, ROOTFS_CHMOD, ROOTFS_CHMOD_FD, ROOTFS_TIMES,
-    ROOTFS_SOCKET_BIND, ROOTFS_SOCKET_CONNECT, ROOTFS_SOCKET_UNLINK, ROOTFS_SOCKET_NAME,
-    ROOTFS_DEV_NULL, ROOTFS_DEV_URANDOM,
+    ROOTFS_MOUNTS,   // which mounts exist, and which of them are writable
+    ROOTFS_OPEN,     // node, path, flags (KOPEN_*), mode: the open file in the reply's descriptor
+    ROOTFS_STAT,     // node, path, flags (nonzero: do not follow)
+    ROOTFS_STATFS,   // node, path
+    ROOTFS_READLINK, // node, path
+    ROOTFS_MKDIR,    // node, path, mode
+    ROOTFS_MKNOD,    // node, path, mode
+    ROOTFS_UNLINK,   // node, path, flags (nonzero: a directory)
+    ROOTFS_RENAME,   // node, path, second node, second path, flags (KERNEL_RENAME_*)
+    ROOTFS_LINK,     // node, path, second node, second path, flags (nonzero: follow)
+    ROOTFS_SYMLINK,  // node, path, second path (the target)
+    ROOTFS_CHMOD,    // node, path, mode, flags (nonzero: do not follow)
+    ROOTFS_TIMES,    // node, path, times, flags (nonzero: do not follow)
+    ROOTFS_DESCRIBE, // node: its path inside the mount
+    ROOTFS_LIST,     // node: a snapshot of its entries, as getdents64 records
+    ROOTFS_CHMOD_FD, // node, which may be any open file of the mount, mode
+    ROOTFS_SOCKET_BIND,    // node, path, the socket
+    ROOTFS_SOCKET_CONNECT, // node, path, the socket
+    ROOTFS_SOCKET_UNLINK,  // node, path
+    ROOTFS_SOCKET_NAME,    // path: the host path a guest socket is bound to
+    ROOTFS_QUERY_COUNT,
 };
-typedef struct LocalNamespace LocalNamespace;
-typedef struct InstanceJobs InstanceJobs;
 
 enum { ROOT_MOUNT, HOME_MOUNT, TMP_MOUNT, ROOTFS_MOUNT_COUNT };
 
+// A directory of one launcher mount: a host descriptor of it, or -1 for the mount's root. The
+// descriptor is borrowed for the request.
 typedef struct {
-    const char *name;
     int fd;
-    int writable;
+    int mount;
+} RootfsNode;
+
+typedef struct {
+    enum RootfsQuery query;
+    RootfsNode nodes[2];
+    const char *paths[2];
+    uint64_t flags;
+    uint32_t mode;
+    KernelTimespec times[2];
+    int socket; // ROOTFS_SOCKET_BIND and ROOTFS_SOCKET_CONNECT; -1 otherwise
+} RootfsRequest;
+
+typedef struct {
+    // A Linux errno for the file system queries, a host errno for the socket queries (socket.c
+    // translates those itself), as a positive number; 0 on success.
+    int error;
+    union {
+        KernelStat stat;
+        KernelStatfs statfs;
+        char path[ROOTFS_PATH_MAX]; // READLINK, DESCRIBE and SOCKET_NAME, NUL-terminated
+        struct {
+            unsigned present, writable; // one bit per mount
+        } mounts;
+    };
+} RootfsReply;
+
+// The host errno of a negative Linux errno from a path lookup, for the socket queries and the other
+// callers that speak the host's errnos. Linux and Darwin share the numbers up to ERANGE.
+int rootfs_host_error(int error);
+
+// ---- The worker's side --------------------------------------------------------------------------
+
+// Sends `request` on `channel` and waits for the reply; a descriptor the reply carries is put in
+// *file, -1 when there is none. Returns reply->error, or the error of the channel itself in the
+// query's convention. A channel of -1 answers ENOENT: a worker without a root file system.
+int rootfs_call(int channel, const RootfsRequest *request, RootfsReply *reply, int *file);
+
+// ---- The launcher's side ------------------------------------------------------------------------
+
+typedef struct LocalNamespace LocalNamespace;
+typedef struct InstanceJobs InstanceJobs;
+
+typedef struct {
+    const char *prefix; // where the guest sees it
+    DirFs dir;
+    int present, writable;
 } RootfsMount;
 
 typedef struct {
     RootfsMount mounts[ROOTFS_MOUNT_COUNT];
-    char scratch[64];
+    char scratch[64]; // the instance's /tmp, removed with it
 } Rootfs;
 
-// A directory start is an owned FD tagged with the mount that supplied it.
-// During a path lookup, the handle is borrowed from the caller.
-typedef struct {
-    int fd;
-    int mount;
-} RootfsHandle;
-
-#define ROOTFS_ROOT ((RootfsHandle){.fd = -1, .mount = -1})
-
-typedef struct {
-    int error;
-    int mount;
-    int writable;
-    int directory;
-    union {
-        struct stat info;
-        char path[ROOTFS_PATH_MAX];
-    };
-} RootfsReply;
-
+// The guest's root directory `root`; with `home`, that directory as /root; in an instance, a new
+// scratch directory as /tmp. The root is writable only with ELFRUN_WRITABLE_ROOT=1. Returns 0, or
+// -1 with errno set.
 int rootfs_init(Rootfs *fs, const char *root, const char *home, int instance);
 void rootfs_destroy(Rootfs *fs);
-int rootfs_open(const Rootfs *fs, const char *path, int *mount);
-// Resolve against a guest mount table and return a Darwin errno or zero.
-int rootfs_query(const Rootfs *fs, enum RootfsQuery query, RootfsHandle start, const char *path,
-                 RootfsHandle second, const char *other, int flags, mode_t mode, RootfsReply *reply, int *file);
-int rootfs_request_open(int channel, const char *path);
-int rootfs_request(int channel, enum RootfsQuery query, const char *path, RootfsReply *reply, int *file);
-int rootfs_at(int channel, enum RootfsQuery query, RootfsHandle start, const char *path,
-              RootfsHandle second, const char *other, int flags, mode_t mode, RootfsReply *reply, int *file);
-int rootfs_request_times(int channel, RootfsHandle start, const char *path, int flags,
-                         const struct timespec times[2]);
-int rootfs_apply_times(const Rootfs *fs, RootfsHandle start, const char *path, int flags,
-                       const struct timespec times[2]);
-int rootfs_request_socket(int channel, enum RootfsQuery query, const char *path, int socket, RootfsReply *reply);
-int rootfs_socket_key(const Rootfs *fs, const char *path, char key[ROOTFS_PATH_MAX]);
-int rootfs_lstat(const Rootfs *fs, const char *path, struct stat *status);
+
+// Answers the file system queries; `nodes` are checked already. Returns 0 or a negative Linux errno.
+int rootfs_answer(const Rootfs *fs, const RootfsRequest *request, RootfsReply *reply, int *file);
+// Whether directory `node` is one of mount node.mount, as rootfs_answer needs of the nodes it is
+// given. Returns 0 or a negative Linux errno.
+int rootfs_check_node(const Rootfs *fs, RootfsNode node);
+// The guest path a socket at `path` below `node` is known by: its parent directory as the mount
+// resolves it, and its name. Returns 0 or a host errno.
+int rootfs_socket_key(const Rootfs *fs, RootfsNode node, const char *path, char key[ROOTFS_PATH_MAX]);
+// Whether something is at `path` below `node`, not following a final symbolic link. Returns 0 or
+// a host errno.
+int rootfs_exists(const Rootfs *fs, RootfsNode node, const char *path);
+
+// Answers one request waiting on `channel`: a file system or socket query, or a job call
+// (instance_jobs.h).
 void rootfs_serve(const Rootfs *fs, int channel, LocalNamespace *local, InstanceJobs *jobs);
 
 #endif

@@ -51,7 +51,8 @@ void kernel_vfs_set_process_info(KernelVfs *vfs, const char *exe_path,
 // The executable as it is open, for /proc/self/exe (kernel_procfs_set_executable).
 void kernel_vfs_set_executable(KernelVfs *vfs, GuestFileDescription *file);
 
-// Mounts the file systems mount_flags selects into `files`. Returns 0, or -LINUX_ENOMEM when the
+// Mounts the file systems mount_flags selects into `files`, which /proc/self/fd then describes
+// open files by and whose block hooks tmpfs sleeps with. Returns 0, or -LINUX_ENOMEM when the
 // mount table is full.
 int kernel_vfs_mount(KernelVfs *vfs, KernelFiles *files);
 

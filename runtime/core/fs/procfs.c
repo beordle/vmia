@@ -146,12 +146,16 @@ static char *cpuinfo(const KernelProcFs *fs, size_t *length) {
     Text text;
     if (!text_start(&text)) return NULL;
     int failed = 0;
+    int aarch64 = fs->machine == GUEST_AARCH64;
+    const char *features = fs->cpu_features ? fs->cpu_features
+                           : aarch64        ? "fp asimd aes pmull sha1 sha2 crc32"
+                                            : "fpu sse sse2 ssse3 sse4_1 sse4_2 popcnt avx";
     for (int cpu = 0; cpu < online_cpus() && !failed; ++cpu)
-        failed = fs->machine == GUEST_AARCH64
-            ? text_append(&text, "processor\t: %d\nBogoMIPS\t: 48.00\nFeatures\t: fp asimd aes pmull sha1 sha2 crc32\n"
-                                 "CPU implementer\t: 0x41\nCPU architecture: 8\n\n", cpu)
+        failed = aarch64
+            ? text_append(&text, "processor\t: %d\nBogoMIPS\t: 48.00\nFeatures\t: %s\n"
+                                 "CPU implementer\t: 0x41\nCPU architecture: 8\n\n", cpu, features)
             : text_append(&text, "processor\t: %d\nvendor_id\t: GenuineIntel\nmodel name\t: VMIA Virtual x86_64 CPU\n"
-                                 "cpu MHz\t\t: 3000.000\nflags\t\t: fpu sse sse2 ssse3 sse4_1 sse4_2 popcnt avx\n\n", cpu);
+                                 "cpu MHz\t\t: 3000.000\nflags\t\t: %s\n\n", cpu, features);
     return text_finish(&text, failed, length);
 }
 
@@ -254,10 +258,13 @@ static char *generate(const KernelProcFs *fs, const char *path, size_t *length, 
     }
     if (!strcmp(sub, "auxv")) {
         *ino = 1111;
-        static const uint64_t auxv[4] = {6, 4096, 0, 0}; // AT_PAGESZ, AT_NULL
-        char *copy = malloc(sizeof(auxv));
-        if (copy) memcpy(copy, auxv, sizeof(auxv));
-        *length = sizeof(auxv);
+        // AT_PAGESZ with the guest's page size (GuestAbi.page_size) where there is guest memory,
+        // then AT_NULL.
+        uint64_t auxv[4] = {0}, *end = auxv;
+        if (fs->memory) *end++ = 6, *end++ = fs->memory->page_size;
+        *length = (size_t)(end + 2 - auxv) * sizeof(*auxv);
+        char *copy = malloc(*length);
+        if (copy) memcpy(copy, auxv, *length);
         return copy;
     }
     return NULL;
@@ -411,7 +418,7 @@ static int64_t procfs_readlink(void *instance, KernelFsNode dir, const char *rel
     char path[KERNEL_PATH_MAX];
     int error = kernel_generated_path(dir, relative, path, sizeof(path));
     if (error) return error;
-    char target[256];
+    char target[KERNEL_PATH_MAX];
     if (!strcmp(path, "self") || !strcmp(path, "thread-self")) {
         snprintf(target, sizeof(target), "%lld", (long long)pid_of(fs));
         return copy_link(target, out, cap);
@@ -423,7 +430,11 @@ static int64_t procfs_readlink(void *instance, KernelFsNode dir, const char *rel
     int fd = descriptor_number(sub + 3);
     const GuestFdResource *resource = fd < 0 ? NULL : guest_fd_get(fs->files, fd);
     if (!resource) return -LINUX_ENOENT;
-    if (!fs->describe_host_fd || fs->describe_host_fd(*resource, target, sizeof(target)))
+    // A file of a mounted file system has its path; any other object names itself.
+    if ((!fs->mounts || kernel_files_describe_file(fs->mounts, resource, target, sizeof(target))) &&
+        (!resource->ops || !resource->ops->describe ||
+         resource->ops->describe(resource->metadata, target, sizeof(target))) &&
+        (!fs->describe_host_fd || fs->describe_host_fd(*resource, target, sizeof(target))))
         snprintf(target, sizeof(target), "anon_inode:[fd-%d]", fd);
     return copy_link(target, out, cap);
 }

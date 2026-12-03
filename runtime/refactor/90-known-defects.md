@@ -55,7 +55,7 @@
 | Windows x64 的线程退出不处理 robust list | `windows/worker.c:1433` | 阶段 4d 消除 |
 | 影子引擎在 `execve` 和 `fork` 前不检查线程数（待确认是否有别处保证） | `fixed_native.c:1428-1461`、`1480-1501` | 阶段 4f 在 `core/` 统一检查 |
 | ~~路径 1/3/4 的 `execve` 进入影子引擎时仍持有进程锁，且运行在 64 KiB 的调度栈上~~：必然死锁 | `worker.c:1448`、`fixed_native.c:1705` | 阶段 1.4 已修正 |
-| Windows ARM64 的 `getppid` 固定返回 1（x64 已改为父 worker 的 pid，`windows/children.c`）；线程号从 Windows 进程号开始递增 | `windows/worker.c:1351`、`1723`；`aarch64_worker.c:379`、`727` | 单独修 |
+| ~~Windows ARM64 的 `getppid` 固定返回 1~~；线程号从 Windows 进程号开始递增 | `windows/threads.c` | `getppid` 已消除：ARM64 也返回 `windows_parent_pid()`。线程号单独修 |
 | Windows `fork` 的限制：只有 x64 影子引擎能 `fork`（静态引擎把 guest 栈放在宿主线程栈上，ARM64 没有快照）；子进程只继承管道、宿主文件和标准流，socket、rootfs 镜像里的 fd、eventfd、timerfd、epoll 返回或变成已关闭；`execve` 只能执行 `/proc/self/exe` 和替换程序；`wait4` 的 `rusage` 全为零 | `windows/worker.c` 的 `snapshot_files`、`exec_file`；`windows/children.c` | 阶段 7 的作用域清单（7.1）和实例级对象（7.3）；`execve` 任意程序要等 Windows worker 接入挂载表 |
 | ~~core 的 futex 等待不可中断：等在 futex 上的线程要等超时或被唤醒才看到信号~~ | `core/futex.c` | 已消除：`FUTEX_WAIT`、`FUTEX_WAIT_BITSET` 睡在 `kernel_blocker_wait_interruptible` 上，可投递的信号使其返回 `EINTR`，Windows 的 `windows_thread_interrupt` 经 `kernel_task_interrupt` 也叫醒它们（单元测试 `tests/core/test_futex.c`）。`FUTEX_LOCK_PI` 仍不被信号结束：Linux 在处理函数之后重启它（`ERESTARTNOINTR`），`restart_kind` 无法按 futex 命令区分；带相对超时的 `FUTEX_WAIT` 在 `SA_RESTART` 处理函数后以完整超时重启，Linux 返回 `EINTR` |
 | ~~`run --instance` 加 `ELFRUN_FIXED_NATIVE=1` 返回 `EINVAL`~~ | `macos/instance.c:198-200` | 阶段 1.3 已消除（该选项删除） |
@@ -109,8 +109,8 @@
 | `GUEST_POLL_NOW` 和 Windows 的 `poll_now`：每个平台都设置了 `events->poll`，这条路径不会执行 | `linux.c:835-836`、`windows/worker.c:1051-1092` | 阶段 4a |
 | ~~`run_guest` 里 `outcome == 2` 时调用 `fixed_native_run` 的分支：只有 Unicorn 构建会走到~~ | `macos/worker.c:1054-1057` | 阶段 1.4 起 native 到 shadow 的 `execve` 走这里 |
 | `windows_events_notify` 是空函数，仍被调用 | `windows/fd_events.c:96-98`；`windows/worker.c:425`、`451` | 单独修 |
-| Windows ARM64 的 `fd_lock` 创建后从未使用；`win_engine.trace` 从未设置 | `aarch64_worker.c:625` | 单独修 |
-| Windows ARM64 编译了 `host_dir.c` 和 `vfs.c` 但没有使用 | `windows/build_aarch64.sh` | 阶段 3c 之后它们会被用上 |
+| ~~Windows ARM64 的 `fd_lock` 创建后从未使用；`win_engine.trace` 从未设置~~ | `aarch64_worker.c` | 已消除：两个字段都已删除，跟踪掩码来自 `WindowsWorkerOptions.trace` |
+| ~~Windows ARM64 编译了 `host_dir.c` 和 `vfs.c` 但没有使用~~ | `windows/build_aarch64.sh` | 已消除：ARM64 worker 的文件在 core 的挂载表上（`windows/mounts.h`），入口与 x64 相同（`windows/launcher.c` → `windows_run_worker`） |
 | macOS 代理的 `DEV_NULL`、`DEV_URANDOM` 请求可能已无调用方（待确认） | `macos/rootfs.h:8-13` | 单独修 |
 | `HostHal` 五个函数里只有 `host_pid` 有调用方 | `windows/win_hal.c:74-80` | 阶段 4a |
 
@@ -130,7 +130,7 @@
 | --- | --- | --- |
 | Windows x64 影子构建接入翻译缓存和指令策略 | `windows/worker.c` 的 `X86ShadowHost` 没有设 `cache_load`/`cache_store`、`policy`、`insn`；也没有调用 `x86_shadow_translate_image` | 单独立项：Win32 版内容缓存（`%LOCALAPPDATA%\elfrun`，`MoveFileEx` 原子替换），worker 增加 `aot` 模式 |
 | Windows 模式 (i)（构建期 profile 改写）改由 AOT 模式取代 | 仍是独立实现，见 05-engine.md | 阶段 5 |
-| 快照 | 安全点已具备（系统调用、陷入、查找未命中时 guest 寄存器都在 `X86ThreadState`），任一线程可用 `x86_shadow_request_safe_point` 加宿主的打断让另一线程停到安全点（Linux worker 的 `kick`，`execve` 用它结束其他线程）；core 尚不能序列化内存映射和 fd 表 | 单独立项 |
+| 快照 | 安全点已具备（系统调用、陷入、查找未命中时 guest 寄存器都在 `X86ThreadState`），任一线程可用 `x86_shadow_request_safe_point` 加宿主的打断让另一线程停到安全点（Linux worker 的 `kick`，`execve` 用它结束其他线程）；core 尚不能序列化内存映射和 fd 表。**地址布局**：跨宿主恢复的前提是布局相同：Linux 和 Windows worker 已共用 core 的布局规则（`core/mm.h`，04-kernel.md 4e），尚不相同的有：Windows 的 `execve` 在旧程序还在时装入新程序，旧程序占着的地址被跳过（Linux 先清空再装入）；Windows 不支持 `MAP_32BIT`；Windows 静态引擎的 guest 栈在宿主线程栈上；Windows ARM64 worker 的 mmap 和 macOS worker 仍由宿主选地址（macOS 的镜像装在 JIT 区间里改写，固定地址镜像有 `fixed_backing` 另一份地址），要在 macOS 机器上验证后再接入。**页大小**：guest 页大小已由 guest 架构的 ABI 决定（`GuestAbi.page_size`：x86-64 4K，aarch64 16K，04-kernel.md 4e），同一个 aarch64 进程在 macOS 和 Windows ARM64（宿主 4K 页）上的页粒度相同。**CPU**：guest 看到的 CPU 已可记录和检查（`abi/cpu_model.h` 的 `GuestCpuModel`、`guest_cpu_model_check`，见 05-engine.md"guest 的 CPU 模型"），跨机器恢复要求 guest 以具名基线启动（Linux worker 的 `ELFRUN_CPU`；默认的 `host` 只能在同型号机器上恢复）。尚缺：不问 CPUID 就执行的 AVX-512 等指令不被拦截；x86-64 信号帧的 xstate 仍按宿主；aarch64 宿主的特性无法探测（`guest_cpu_host` 返回 -1）；Windows x64 worker 不能选基线（没有指令策略） | 单独立项 |
 | 间接分支的剩余开销 | 内联查表、8 字节压返回地址、每个跳转点的格子之后（05-engine.md，翻译器第 5 版），qsort 是宿主的 1.5 倍，函数指针调用约 2 倍，直接调用加返回约 2 倍。剩下的是每次 `ret` 和间接跳转十几条指令，以及经内存的 `jmp [rsp - 160]` | (1) 返回地址栈：针对多态的 `ret`（被很多地方调用的函数），`call` 时记下（guest 返回地址，影子返回点），`ret` 先比对栈顶；(2) 改写代码的内联缓存（命中时直接 `jmp rel32`）：要处理跨核改写代码的同步和 AOT 补丁表，收益只在单一目标的跳转点，先用真实负载（rootfs 里的 busybox、python）的 perf 数据确认值得再做 |
 | 动态加载的库也做 AOT | `x86_shadow_translate_image` 以镜像为单位，但目前只对启动时的主程序调用；`ld.so` 之后 `mmap` 的库在首次跳入时按影子方式翻译 | 随根文件系统和动态链接（06-hosts.md 6.3）：可执行的文件映射建立时调用 |
 | vDSO 的 AOT | vDSO 在首次调用时翻译 | 低优先级 |
@@ -146,8 +146,6 @@
 | `vfork` 子进程的 pid | 子进程在父进程里运行到 `execve` 或退出，期间 `getpid` 仍是父进程的；`CLONE_PARENT_SETTID` 对 `vfork` 不写 | `KernelTask` 有自己的 pid 后由 core 回答 |
 | ~~Linux worker 未路由的调用~~ | ~~x86-64 的 `select`（23）、`truncate`（76）；epoll、eventfd 没有宿主实现~~ | 已消除：`select` 与 `pselect6` 共用 `core/linux.c` 的 `select_fds`，经宿主的 `poll`；`truncate`（两个架构）是 `GUEST_TRUNCATE`，`core/sys_file.c` 经挂载表打开再 `ftruncate`；epoll、eventfd、`poll` 经 `host/posix/host_events.c` 接 `core/epoll.c`，等待睡在宿主的 `poll` 上（宿主 fd 加本线程的唤醒管道，内核对象和信号写管道，`KernelHostPollOps.wait_native`）。未覆盖：fork 后父子进程不共享 eventfd、epoll 对象；timerfd 仍未接到 Linux worker |
 | ~~文件锁~~ | ~~`flock`、`fcntl` 的 `F_SETLK*` 返回成功但不加锁，`F_GETLK` 总是 `F_UNLCK`~~ | 已消除：宿主文件经 `KernelFileOps.flock`、`.lock` 用宿主的 `flock`、`fcntl` 记录锁和 OFD 锁（跨 fork 有效，等待可被信号打断）；其他文件由 `core/file_lock.c` 在进程内按打开文件描述记账（`flock` 和 OFD 锁的冲突、`F_GETLK` 报告冲突、`F_SETLKW` 可中断地等待）。未覆盖：非宿主文件上进程自己的 POSIX 锁不记账（只与其他描述的 OFD 锁比较）；没有 `F_OFD_*` 的宿主（macOS）上 OFD 锁只在进程内有效；不做死锁检测（`EDEADLK`） |
-| `fallocate` | 返回 `EOPNOTSUPP` | 宿主有 `fallocate`/`F_PREALLOCATE` 时转交 |
+| `fallocate` | `core/sys_file.c` 只检查参数，范围超出文件末尾时以 `ftruncate` 延长，不预留空间 | 宿主有 `fallocate`/`F_PREALLOCATE` 时转交 |
 | ~~带 fs 前缀的 EVEX~~ | ~~翻译器拒绝~~ | 已做：fs 改写只把内存操作数的基址换成暂存寄存器（fs 基址 + 原基址），索引、比例和按原编码保留的位移都不动，所以 EVEX 的压缩 disp8 和 VSIB 都不用特殊处理；测试在 `tests/arch/x86_64/test_fs_rewrite.c`（check_build 的 X） |
 | ~~VEX 指令的 fs 改写~~ | ~~用的是 `d->rex`，VEX/EVEX 的寄存器扩展位不在那里（此前就有）~~ | 已做：解码把 REX、VEX、XOP、EVEX 的 W/R/X/B 统一放进 `ext`，vvvv 放进 `vvvv`，fs 改写和远 RIP 相对改写都从这里取。同类问题一并修了：暂存寄存器避开 vvvv 指名的寄存器、优先 rsi/rdi/rbp 以避开隐式使用的 rax 到 rdx（`shl … cl`、`cmpxchg8b`）；XOP 按前缀解码（此前当作 `pop`）；EVEX `0F 7A/7B` 有 ModRM；REX 后接旧前缀时被忽略、REX 后接 VEX/XOP/EVEX 为 #UD；无内存操作数的 fs 前缀原样保留，作用于隐式内存操作数（moffs、串指令、`xlat`、`maskmov`、`monitor`、`clzero`）的 fs 前缀翻译为 ud2。仍未处理：`call/jmp fs:[…]`（`emit_indirect_rm` 丢掉段前缀）、gs 前缀（不改写）、APX 的 REX2 |
-| macOS 的 rootfs 遍历 | `macos/rootfs.c` 有自己的一套逐级解析 | macOS worker 改用 `dir_fs` 时删除 |
-| macOS 的 ioctl 请求号 | `macos/darwin_guest.c` 仍写数字，core 的名字在 `core/types.h`（`KERNEL_TCGETS` 等） | 同上 |

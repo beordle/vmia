@@ -28,6 +28,11 @@ size_t kernel_dirent64(void *buffer, size_t cap, uint64_t ino, int64_t next_offs
     return record;
 }
 
+uint8_t kernel_dirent_type(uint32_t mode) {
+    // Linux's DT_* are the file type bits of st_mode, shifted down.
+    return (uint8_t)((mode >> 12) & 017);
+}
+
 static uint32_t always_ready(void *object) {
     (void)object;
     return GUEST_EVENT_IN | GUEST_EVENT_OUT;
@@ -122,6 +127,7 @@ static void blob_close(void *object) {
 }
 
 static const KernelFileOps blob_ops = {
+    .scope = KSCOPE_PROCESS,
     .read = blob_read,
     .write = blob_write,
     .pread = blob_pread,
@@ -225,6 +231,7 @@ static void listing_close(void *object) {
 }
 
 static const KernelFileOps listing_ops = {
+    .scope = KSCOPE_PROCESS,
     .read = listing_read,
     .getdents = listing_getdents,
     .lseek = listing_lseek,

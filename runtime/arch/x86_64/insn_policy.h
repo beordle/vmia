@@ -8,9 +8,13 @@
 // is the basis for hiding host features and for reproducible runs (snapshots, replay); forbidding
 // is masking. An engine that runs guest code in place cannot enforce a policy.
 //
+// What emulated CPUID and XGETBV report is the guest's CPU model (abi/cpu_model.h): a policy
+// with a named baseline emulates both (x86_insn_policy_set_cpu).
+//
 // SYSCALL is not policed: it is always the kernel boundary.
 
 #include "shadow_emit.h"
+#include "../../abi/cpu_model.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -21,6 +25,7 @@ typedef enum {
     X86_INSN_RDTSCP,
     X86_INSN_RDRAND,
     X86_INSN_RDSEED,
+    X86_INSN_XGETBV,
     X86_INSN_CLASS_COUNT,
 } X86InsnClass;
 
@@ -44,6 +49,8 @@ typedef struct {
     uint8_t actions[X86_INSN_CLASS_COUNT]; // X86InsnAction; all-zero runs everything
     X86CpuidOverride cpuid[X86_CPUID_OVERRIDES];
     size_t cpuid_count;
+    // The CPU the guest is shown, which the overrides then change. All-zero is the host's.
+    GuestCpuModel cpu;
 } X86InsnPolicy;
 
 // What emulation needs from the host. Either may be NULL when the policy does not emulate the
@@ -55,9 +62,12 @@ typedef struct {
 
 // Parses a comma-separated policy such as
 //   cpuid=emulate,rdtsc=emulate,rdrand=forbid,cpuid-clear=1:0:ecx:0x80000000
-// Classes: cpuid rdtsc rdtscp rdrand rdseed; actions: run emulate forbid. cpuid-clear and
+// Classes: cpuid rdtsc rdtscp rdrand rdseed xgetbv; actions: run emulate forbid. cpuid-clear and
 // cpuid-set take LEAF:SUBLEAF:REG:MASK. Returns NULL, or a message about the first bad item.
 const char *x86_insn_policy_parse(const char *text, X86InsnPolicy *policy);
+// Shows the guest `cpu`. Unless it is the host's, CPUID and XGETBV are emulated (or stay
+// forbidden), since running them would show the host.
+void x86_insn_policy_set_cpu(X86InsnPolicy *policy, const GuestCpuModel *cpu);
 // Nonzero when every class runs as the host does it.
 int x86_insn_policy_is_default(const X86InsnPolicy *policy);
 // Nonzero when the host provides what emulating this policy needs.

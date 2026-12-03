@@ -93,6 +93,7 @@ kernel 不再有按架构区分的入口函数。架构差异全部在 `task->pr
 ```c
 typedef struct GuestAbi {
     GuestMachine machine;
+    size_t page_size; // guest 页大小（AT_PAGESZ）：x86-64 4K，aarch64 16K，与宿主无关（04-kernel.md 4e）
     // syscall 号到描述表下标的映射。
     const uint16_t *syscall_index;
     size_t syscall_count;
@@ -116,7 +117,7 @@ typedef struct GuestAbi {
 
 `GuestContext` 是一个按架构定义的寄存器结构（通用寄存器、PC、SP、标志、浮点和向量寄存器、TLS 基址）。它由 abi 层定义，engine 负责在自己的线程状态和它之间转换。
 
-已落地的部分在 `abi/guest_abi.h`（信号帧、syscall 的返回和重启，见 [04-kernel.md](04-kernel.md) 4b 的进展），x86-64 的实现在 `abi/x86_64/`。
+已落地的部分在 `abi/guest_abi.h`（信号帧、syscall 的返回和重启，见 [04-kernel.md](04-kernel.md) 4b 的进展），x86-64 的实现在 `abi/x86_64/`。guest 看到的 CPU（具名基线、CPUID 和 ID 寄存器的视图、auxv 的 AT_HWCAP、快照的记录和检查）在 `abi/cpu_model.h`，见 [05-engine.md](05-engine.md)"guest 的 CPU 模型"。
 
 ### syscall 描述表
 
@@ -282,16 +283,18 @@ typedef struct Engine {
 ### 实例服务
 
 ```c
-typedef struct Instance {
-    int64_t (*pid_alloc)(void);
-    int64_t (*job_control)(int op, int64_t pid, int64_t pgid);        // setpgid / getpgid / setsid / getsid
-    int64_t (*signal_send)(int64_t pid, int signo, int to_group, const LinuxSignalfdSiginfo *info);
-    int64_t (*local_bind)(const char *path, ...);                      // Unix 域 socket 名字空间
-    int64_t (*shared_object)(int kind, uint64_t key, ...);             // SysV IPC 等
-} Instance;
+typedef struct Instance Instance;
+struct Instance {                     // 每个函数的第一个参数是实例自身，实现据此找到自己的状态
+    int64_t (*pid_alloc)(Instance *instance);
+    int64_t (*job_control)(Instance *instance, int32_t caller, KernelJobOperation op,
+                           int64_t pid, int64_t pgid);              // setpgid / getpgid / getsid / setsid
+    int64_t (*local_bind)(Instance *instance, KernelLocalOperation op, const char *name,
+                          uintptr_t *socket);                        // Unix 域 socket 名字空间
+    // 待加入：signal_send（随 macOS 的远程实现），shared_object（随 7.3 的 SysV IPC）
+};
 ```
 
-没有 supervisor 时（单进程运行），用一份进程内的默认实现。
+已实现的部分在 `core/instance.h`。没有 supervisor 时（单进程运行），用一份进程内的默认实现 `core/instance_local.c`（Windows）；宿主进程就是 guest 进程、宿主内核就是 Linux 时，用宿主自己的作业控制（`host/posix/host_instance.c`，Linux worker）。
 
 ## 并发模型
 

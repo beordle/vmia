@@ -7,8 +7,11 @@
 #include "rootfs.h"
 #include "process.h"
 #include "syscall_entry.h"
+#include "../abi/guest_abi.h"
 #include "../abi/aarch64/context.h"
+#include "../abi/cpu_model.h"
 #include "../core/elf_rebase.h"
+#include "../core/errno_map.h"
 #include "../core/vdso.h"
 #include "../core/sys_signal.h"
 #include "../core/sys_task.h"
@@ -30,7 +33,7 @@
 #include <unistd.h>
 
 enum {
-    ELF_FD = WORKER_ELF_FD, ROOTFS_FD = WORKER_BROKER_FD,
+    ELF_FD = WORKER_ELF_FD, BROKER_FD = WORKER_BROKER_FD,
     GUEST_STACK_SIZE = 1 << 20, HOST_STACK_SIZE = 1 << 16,
     READ_TLS = 0xd53bd040, WRITE_TLS = 0xd51bd040,
     TLS_READ_TRAP = 0xd420e800, TLS_WRITE_TRAP = 0xd420ec00,
@@ -130,7 +133,7 @@ static struct {
     // Set by a successful execve; the syscall that performed it starts exec_engine on its way out.
     int exec_pending;
     EngineKind exec_engine;
-    int rootfs;
+    int broker; // the launcher's channel (process.h), -1 without a root directory
     int trace;
     int diagnostic_fd;
     int syscall_stats;
@@ -145,27 +148,6 @@ extern void enter_guest(uintptr_t sp, uintptr_t pc) __attribute__((noreturn));
 static int report(const char *what) {
     fprintf(stderr, "elfrun: %s\n", what);
     return 125;
-}
-
-static void free_elf(unsigned char *bytes, size_t size) {
-    if (bytes) munmap(bytes, size);
-}
-
-static unsigned char *read_elf(int fd, size_t *size, int executable) {
-    struct stat info;
-    if (fstat(fd, &info)) return NULL;
-    if (!S_ISREG(info.st_mode) || info.st_size <= 0 || (uint64_t)info.st_size > SIZE_MAX) {
-        errno = ENOEXEC;
-        return NULL;
-    }
-    if (executable && execution.rootfs >= 0 && !(info.st_mode & 0111)) {
-        errno = EACCES;
-        return NULL;
-    }
-    *size = (size_t)info.st_size;
-    unsigned char *bytes = mmap(NULL, *size, PROT_READ, MAP_PRIVATE, fd, 0);
-    if (bytes == MAP_FAILED) return NULL;
-    return bytes;
 }
 
 static int host_protection(unsigned permissions) {
@@ -362,9 +344,22 @@ static unsigned linux_map_protection(unsigned permissions) {
            ((permissions & GUEST_EXEC) ? 4u : 0u);
 }
 
+// A shared library the guest maps, mapped whole to be matched against the profiles.
+static unsigned char *read_library(int fd, size_t *size) {
+    struct stat info;
+    if (fstat(fd, &info)) return NULL;
+    if (!S_ISREG(info.st_mode) || info.st_size <= 0 || (uint64_t)info.st_size > SIZE_MAX) {
+        errno = ENOEXEC;
+        return NULL;
+    }
+    *size = (size_t)info.st_size;
+    unsigned char *bytes = mmap(NULL, *size, PROT_READ, MAP_PRIVATE, fd, 0);
+    return bytes == MAP_FAILED ? NULL : bytes;
+}
+
 static int64_t map_library(int fd, const struct stat *file, const uint64_t args[6]) {
     size_t size;
-    unsigned char *bytes = read_elf(fd, &size, 0);
+    unsigned char *bytes = read_library(fd, &size);
     if (!bytes) return -darwin_linux_errno(errno);
     int64_t result = INT64_MIN;
     for (size_t index = 0; index < active_application->library_count; ++index) {
@@ -421,7 +416,7 @@ static int64_t map_library(int fd, const struct stat *file, const uint64_t args[
         result = (uintptr_t)base;
         break;
     }
-    free_elf(bytes, size);
+    munmap(bytes, size);
     return result;
 }
 
@@ -1149,15 +1144,10 @@ static int64_t clone_thread(const uint64_t args[6]) {
     return tid;
 }
 
+// A program to run: the files and plans core/ prepared (core/program.h), and what this worker
+// adds to choose its engine and load it.
 typedef struct {
-    unsigned char *data;
-    size_t size;
-    ElfImage plan;
-} InputImage;
-
-typedef struct {
-    InputImage program;
-    InputImage interpreter;
+    KernelProgram *program;
     ElfRebasePlan rebase;
     int rebased;
 #ifdef ELF_RUNTIME_ALPINE
@@ -1168,48 +1158,23 @@ typedef struct {
 #endif
 } InputProgram;
 
-static const char *read_image(int fd, InputImage *image, int *failure) {
-    image->data = read_elf(fd, &image->size, 1);
-    int error = errno;
-    close(fd);
-    if (!image->data) {
-        *failure = error;
-        return error == EACCES ? "ELF descriptor is not executable" : "cannot read ELF descriptor";
-    }
-    return elf_plan_executable(image->data, image->size, GUEST_AARCH64, &image->plan);
-}
+static void destroy_input(InputProgram *input) { elf_rebase_destroy(&input->rebase); }
 
-static void destroy_input(InputProgram *input) {
-    free_elf(input->program.data, input->program.size);
-    free_elf(input->interpreter.data, input->interpreter.size);
-    elf_plan_destroy(&input->program.plan);
-    elf_plan_destroy(&input->interpreter.plan);
-    elf_rebase_destroy(&input->rebase);
-}
-
-static const char *prepare_program(int fd, InputProgram *input, int *failure) {
-    *failure = ENOEXEC;
-    const char *error = read_image(fd, &input->program, failure);
-    if (!error && input->program.plan.fixed && getenv(WORKER_NATIVE_REBASE_ENV)) {
-        const char *reason = elf_rebase_plan(input->program.data, input->program.size, &input->program.plan,
-                                             &input->rebase);
+// Checks `input->program` and chooses how to load it. Returns NULL, or what keeps it from running.
+static const char *prepare_program(InputProgram *input) {
+    const KernelProgram *program = input->program;
+    if (program->image.fixed && getenv(WORKER_NATIVE_REBASE_ENV)) {
+        const char *reason = elf_rebase_plan(program->exec.data, program->exec.size, &program->image, &input->rebase);
         input->rebased = !reason;
         if (reason && execution.trace)
             dprintf(execution.diagnostic_fd, "elfrun native rebase deferred: %s\n", reason);
     }
-    if (error || !input->program.plan.interpreter) return error;
-    if (execution.rootfs < 0) { *failure = ENOENT; return "dynamic ELF requires --rootfs"; }
-    if (input->program.plan.fixed) {
-        int interpreter = rootfs_request_open(execution.rootfs, input->program.plan.interpreter);
-        if (interpreter < 0) { *failure = errno; return "cannot open PT_INTERP in rootfs"; }
-        error = read_image(interpreter, &input->interpreter, failure);
-        if (error) return error;
-        if (input->interpreter.plan.fixed || input->interpreter.plan.interpreter)
-            return "translated ELF requires an ET_DYN interpreter without PT_INTERP";
-        return NULL;
-    }
+    if (!program->image.interpreter) return NULL;
+    if (program->interpreter.fixed || program->interpreter.interpreter)
+        return "dynamic ELF requires an ET_DYN interpreter without PT_INTERP";
+    if (program->image.fixed) return NULL;
 #ifdef ELF_RUNTIME_ALPINE
-    if (matches_profile(input->program.data, input->program.size, busybox_profile.digest))
+    if (matches_profile(program->exec.data, program->exec.size, busybox_profile.digest))
         input->rewrite = &busybox_profile;
 #ifdef ELF_RUNTIME_SHARED_LIBRARIES
     const ApplicationProfile *applications[] = {
@@ -1231,7 +1196,7 @@ static const char *prepare_program(int fd, InputProgram *input, int *failure) {
     };
     for (size_t index = 0; !input->rewrite && index < sizeof(applications) / sizeof(applications[0]); ++index) {
         const ApplicationProfile *profile = applications[index];
-        if (matches_profile(input->program.data, input->program.size, profile->program.digest)) {
+        if (matches_profile(program->exec.data, program->exec.size, profile->program.digest)) {
             input->rewrite = &profile->program;
             input->application = profile;
         }
@@ -1239,31 +1204,18 @@ static const char *prepare_program(int fd, InputProgram *input, int *failure) {
 #endif
 #ifdef ELF_RUNTIME_MUSL_FIXTURES
     for (size_t index = 0; !input->rewrite && index < sizeof(musl_fixtures) / sizeof(musl_fixtures[0]); ++index)
-        if (matches_profile(input->program.data, input->program.size, musl_fixtures[index].digest))
+        if (matches_profile(program->exec.data, program->exec.size, musl_fixtures[index].digest))
             input->rewrite = &musl_fixtures[index];
 #endif
-    if (input->rewrite && !fixed_native_active()) {
-        int interpreter = rootfs_request_open(execution.rootfs, input->program.plan.interpreter);
-        if (interpreter < 0) { *failure = errno; return "cannot open PT_INTERP in rootfs"; }
-        error = read_image(interpreter, &input->interpreter, failure);
-        if (error) return error;
-        if (!input->interpreter.plan.interpreter &&
-            matches_profile(input->interpreter.data, input->interpreter.size, musl_profile.digest))
-            return NULL;
-        // Interpreter did not match offline profile: fall through to zero-profile Route B shadow!
-        free_elf(input->interpreter.data, input->interpreter.size);
-        elf_plan_destroy(&input->interpreter.plan);
-        input->interpreter = (InputImage){0};
+    // The rewrite needs musl's profile too; without it the program runs on the shadow engine.
+    if (input->rewrite && (fixed_native_active() ||
+                           !matches_profile(program->interpreter_data, program->interpreter_size, musl_profile.digest))) {
         input->rewrite = NULL;
+#ifdef ELF_RUNTIME_SHARED_LIBRARIES
+        input->application = NULL;
+#endif
     }
 #endif
-    // Zero-profile Route B dynamic shadow path: runs ANY dynamic ARM64 ELF + PT_INTERP without offline Python profiles!
-    int interpreter = rootfs_request_open(execution.rootfs, input->program.plan.interpreter);
-    if (interpreter < 0) { *failure = errno; return "cannot open PT_INTERP in rootfs"; }
-    error = read_image(interpreter, &input->interpreter, failure);
-    if (error) return error;
-    if (input->interpreter.plan.fixed || input->interpreter.plan.interpreter)
-        return "dynamic ELF requires an ET_DYN interpreter without PT_INTERP";
     return NULL;
 }
 
@@ -1279,8 +1231,8 @@ static const char *prepare_program(int fd, InputProgram *input, int *failure) {
 //   static PIE                                           native
 static EngineKind select_engine(const InputProgram *input) {
     if (fixed_native_active()) return ENGINE_SHADOW;
-    if (input->program.plan.fixed) return input->rebased ? ENGINE_NATIVE : ENGINE_SHADOW;
-    if (!input->program.plan.interpreter) return ENGINE_NATIVE;
+    if (input->program->image.fixed) return input->rebased ? ENGINE_NATIVE : ENGINE_SHADOW;
+    if (!input->program->image.interpreter) return ENGINE_NATIVE;
 #ifdef ELF_RUNTIME_ALPINE
     // prepare_program keeps rewrite only when the interpreter matched the musl profile too.
     if (input->rewrite) return ENGINE_NATIVE;
@@ -1290,14 +1242,13 @@ static EngineKind select_engine(const InputProgram *input) {
 
 static const char *install_program(InputProgram *input, const char *execfn, size_t argc, char **argv,
                                   size_t envc, char **envp, GuestAddress *sp, GuestAddress *entry) {
-    size_t count = input->program.plan.region_count + input->interpreter.plan.region_count;
+    size_t count = input->program->image.region_count + input->program->interpreter.region_count;
     GuestRegion *mapped = calloc(count + 1, sizeof(*mapped));
     if (!mapped) return "cannot allocate guest mappings";
     GuestAddress interpreter_base = {0};
     const char *error;
 #ifdef ELF_RUNTIME_ALPINE
-    if (input->interpreter.data) {
-        if (execution.memory.page_size != 16384) return "Alpine profile expects a 16 KiB host page";
+    if (input->rewrite) {
         size_t loader_offset = alpine_image_slot, main_stubs = x18_stub_offset;
         size_t image_space = loader_offset + alpine_image_slot;
         size_t shadow_space = 0;
@@ -1313,8 +1264,8 @@ static const char *install_program(InputProgram *input, const char *execfn, size
             active_application = profile;
         }
 #endif
-        size_t main_svc = syscall_entry_bytes(input->program.data, &input->program.plan);
-        size_t loader_svc = syscall_entry_bytes(input->interpreter.data, &input->interpreter.plan);
+        size_t main_svc = syscall_entry_bytes(input->program->exec.data, &input->program->image);
+        size_t loader_svc = syscall_entry_bytes(input->program->interpreter_data, &input->program->interpreter);
         if (main_svc > SIZE_MAX - loader_svc) return "Alpine syscall stubs exceed the address range";
         size_t svc_space = syscall_space(main_svc + loader_svc);
         if (svc_space > SIZE_MAX - image_space - shadow_space - execution.memory.page_size)
@@ -1329,11 +1280,11 @@ static const char *install_program(InputProgram *input, const char *execfn, size
                                             execution.memory.page_size))
             return "cannot allocate generated code metadata";
         unsigned char *musl_base = execution.arena + loader_offset;
-        error = map_image(input->program.data, &input->program.plan, mapped, &execution.code[0],
+        error = map_image(input->program->exec.data, &input->program->image, mapped, &execution.code[0],
                           execution.arena, main_stubs, 1, NULL);
         if (!error)
-            error = map_image(input->interpreter.data, &input->interpreter.plan,
-                              mapped + input->program.plan.region_count, &execution.code[1],
+            error = map_image(input->program->interpreter_data, &input->program->interpreter,
+                              mapped + input->program->image.region_count, &execution.code[1],
                               musl_base, x18_stub_offset, 1, NULL);
         if (error) return error;
         pthread_jit_write_protect_np(0);
@@ -1346,14 +1297,14 @@ static const char *install_program(InputProgram *input, const char *execfn, size
         pthread_jit_write_protect_np(1);
         if (invalid) return "native rewrite does not match original instructions";
         interpreter_base.value = (uintptr_t)musl_base;
-        *entry = input->interpreter.plan.entry;
+        *entry = input->program->interpreter.entry;
     } else
 #endif
     {
         const ElfRebasePlan *rebase = input->rebased ? &input->rebase : NULL;
-        error = map_image(input->program.data, &input->program.plan, mapped, &execution.code[0], NULL, 0, 1, rebase);
+        error = map_image(input->program->exec.data, &input->program->image, mapped, &execution.code[0], NULL, 0, 1, rebase);
         if (error) return error;
-        *entry = input->program.plan.entry;
+        *entry = input->program->image.entry;
     }
     size_t page = execution.memory.page_size;
     unsigned char *vdso = execution.arena + execution.arena_size - page;
@@ -1378,7 +1329,7 @@ static const char *install_program(InputProgram *input, const char *execfn, size
     mapped[count] = (GuestRegion){execution.vdso, page, GUEST_READ | GUEST_EXEC};
     execution.memory.regions = mapped;
     execution.memory.region_count = count + 1;
-    GuestRegion last = mapped[input->program.plan.region_count - 1];
+    GuestRegion last = mapped[input->program->image.region_count - 1];
     darwin_guest_image((uintptr_t)execution.arena, execution.arena_size, last.start.value + last.size);
 
     size_t guard = execution.memory.page_size;
@@ -1390,8 +1341,12 @@ static const char *install_program(InputProgram *input, const char *execfn, size
     execution.memory.stack = (GuestRegion){{(uintptr_t)stack}, GUEST_STACK_SIZE, GUEST_READ | GUEST_WRITE};
     unsigned char random[16];
     arc4random_buf(random, sizeof(random));
-    if (guest_initial_stack(&input->program.plan, execution.memory.stack, stack,
-                            execution.memory.page_size, interpreter_base, execution.vdso, 0, random,
+    GuestCpuModel cpu;
+    GuestCpuAux cpu_aux;
+    guest_cpu_model_default(GUEST_AARCH64, &cpu);
+    guest_cpu_auxv(&cpu, &cpu_aux);
+    if (guest_initial_stack(&input->program->image, execution.memory.stack, stack,
+                            execution.memory.page_size, interpreter_base, execution.vdso, &cpu_aux, random,
                             execfn, argc, argv, envc, envp, sp))
         return "guest arguments exceed stack capacity";
     return NULL;
@@ -1430,14 +1385,17 @@ static void remove_program(void) {
     guest.tls = guest.x18 = guest.clear_tid = 0;
 }
 
-static int replace_program(int fd, const char *path, size_t argc, char **argv, size_t envc, char **envp) {
-    InputProgram input = {0};
-    int failure;
-    const char *error = prepare_program(fd, &input, &failure);
+// execve's DarwinGuestExec (darwin_guest.h).
+static int replace_program(KernelProgram *program) {
+    InputProgram input = {.program = program};
+    const char *path = program->exec.path;
+    size_t argc = program->exec.argc, envc = program->exec.envc;
+    char **argv = program->exec.argv, **envp = program->exec.envp;
+    const char *error = prepare_program(&input);
     if (error) {
         destroy_input(&input);
         if (execution.trace) dprintf(execution.diagnostic_fd, "elfrun exec %s: %s\n", path, error);
-        return -darwin_linux_errno(failure);
+        return -LINUX_ENOEXEC;
     }
 
     EngineKind engine = select_engine(&input);
@@ -1446,8 +1404,9 @@ static int replace_program(int fd, const char *path, size_t argc, char **argv, s
         fixed_native_reset(&execution.memory);
         darwin_guest_on_exec();
         GuestAddress new_sp = {0}, new_entry = {0};
-        error = fixed_native_install(&execution.memory, &input.program.plan, input.program.data,
-                                     &input.interpreter.plan, input.interpreter.data, path, argc, argv, envc, envp,
+        error = fixed_native_install(&execution.memory, &input.program->image, input.program->exec.data,
+                                     &input.program->interpreter, input.program->interpreter_data, path, argc, argv,
+                                     envc, envp,
                                      &new_sp, &new_entry);
         destroy_input(&input);
         if (error) _exit(report(error));
@@ -1460,8 +1419,9 @@ static int replace_program(int fd, const char *path, size_t argc, char **argv, s
     remove_program();
     darwin_guest_on_exec();
     if (engine == ENGINE_SHADOW)
-        error = fixed_native_install(&execution.memory, &input.program.plan, input.program.data,
-                                     &input.interpreter.plan, input.interpreter.data, path, argc, argv, envc, envp,
+        error = fixed_native_install(&execution.memory, &input.program->image, input.program->exec.data,
+                                     &input.program->interpreter, input.program->interpreter_data, path, argc, argv,
+                                     envc, envp,
                                      &execution.pending_sp, &execution.pending_entry);
     else
         error = install_program(&input, path, argc, argv, envc, envp,
@@ -1489,8 +1449,10 @@ int main(int argc, char **argv) {
     if (!lock_error) lock_error = pthread_mutex_init(&process_lock, &lock_attributes);
     pthread_mutexattr_destroy(&lock_attributes);
     if (lock_error) return report("cannot initialize fair guest process lock");
-    execution.memory.page_size = (size_t)getpagesize();
-    execution.rootfs = fcntl(ROOTFS_FD, F_GETFD) < 0 ? -1 : ROOTFS_FD;
+    const char *page_error = guest_abi_check_host_page(&guest_abi_aarch64, (size_t)getpagesize());
+    if (page_error) return report(page_error);
+    execution.memory.page_size = guest_abi_aarch64.page_size;
+    execution.broker = fcntl(BROKER_FD, F_GETFD) < 0 ? -1 : BROKER_FD;
     const char *trace_env = getenv("ELFRUN_TRACE");
     execution.trace = trace_env != NULL && !strcmp(trace_env, "1");
     execution.syscall_stats = getenv("ELFRUN_SYSCALL_STATS") != NULL;
@@ -1513,21 +1475,10 @@ int main(int argc, char **argv) {
     if (pthread_key_create(&x18_key, NULL) || x18_key >= 4095 || bind_x18())
         return report("Darwin thread storage layout does not match the x18 stubs");
 #endif
-    int in_instance = execution.rootfs >= 0 && fcntl(WORKER_LIFETIME_FD, F_GETFD) >= 0;
-    if (darwin_guest_init(&execution.memory, execution.rootfs, in_instance, replace_program, &process_lock))
+    int in_instance = execution.broker >= 0 && fcntl(WORKER_LIFETIME_FD, F_GETFD) >= 0;
+    pthread_mutex_lock(&process_lock);
+    if (darwin_guest_init(&execution.memory, execution.broker, in_instance, replace_program, &process_lock))
         return report("cannot initialize guest descriptors");
-    const char *mount_text = getenv(WORKER_ELF_MOUNT_ENV);
-    if (execution.rootfs >= 0 && mount_text) {
-        char *end;
-        long mount = strtol(mount_text, &end, 10);
-        if (*end || end == mount_text || mount < 0 || mount >= ROOTFS_MOUNT_COUNT ||
-            darwin_guest_set_executable(ELF_FD, (int)mount))
-            return report("cannot retain the guest executable descriptor");
-    }
-    InputProgram input = {0};
-    int failure;
-    const char *error = prepare_program(ELF_FD, &input, &failure);
-    GuestAddress sp, entry;
     const char *host_term = getenv("TERM");
     char term_env[128] = "TERM=xterm-256color";
     if (host_term && *host_term && strlen(host_term) < sizeof(term_env) - 6)
@@ -1538,18 +1489,36 @@ int main(int argc, char **argv) {
         "PWD=/",
         term_env,
     };
-    size_t envc = execution.rootfs < 0 ? 0 : sizeof(environment) / sizeof(environment[0]);
+    size_t envc = execution.broker < 0 ? 0 : sizeof(environment) / sizeof(environment[0]);
+    // With a root directory the program is a path in it; without one, the launcher hands it open.
+    KernelProgram program;
+    int failure = darwin_guest_first_program(execution.broker < 0 ? ELF_FD : -1, (size_t)argc - 1, argv + 1, envc,
+                                             environment, &program);
+    InputProgram input = {.program = &program};
+    char message[256];
+    const char *error = message;
+    if (failure)
+        snprintf(message, sizeof(message), "cannot run %s: %s", argv[1], strerror(rootfs_host_error(failure)));
+    else
+        error = prepare_program(&input);
+    GuestAddress sp, entry;
+    if (!error) darwin_guest_show_program(&program);
     if (!error && select_engine(&input) == ENGINE_SHADOW) {
-        error = fixed_native_install(&execution.memory, &input.program.plan, input.program.data,
-                                     &input.interpreter.plan, input.interpreter.data, argv[1], (size_t)argc - 1,
-                                     argv + 1, envc, environment, &sp, &entry);
+        error = fixed_native_install(&execution.memory, &program.image, program.exec.data, &program.interpreter,
+                                     program.interpreter_data, program.exec.path, program.exec.argc, program.exec.argv,
+                                     program.exec.envc, program.exec.envp, &sp, &entry);
         destroy_input(&input);
+        kernel_program_release(&program);
+        pthread_mutex_unlock(&process_lock);
         if (error) return report(error);
         return fixed_native_run(&execution.memory, sp, entry, &process_lock, execution.diagnostic_fd, execution.trace);
     }
     if (!error)
-        error = install_program(&input, argv[1], (size_t)argc - 1, argv + 1, envc, environment, &sp, &entry);
+        error = install_program(&input, program.exec.path, program.exec.argc, program.exec.argv, program.exec.envc,
+                                program.exec.envp, &sp, &entry);
     destroy_input(&input);
+    kernel_program_release(&program);
+    pthread_mutex_unlock(&process_lock);
     if (error) return report(error);
     // This engine resumes guest code with SIGUSR1 (resume_guest) and takes signals at system calls.
     static const DarwinSignalEngine native_signals = {.host_signals = 1u << (SIGUSR1 - 1)};
