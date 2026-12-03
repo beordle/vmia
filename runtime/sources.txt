@@ -20,6 +20,7 @@ core/signal.c
 core/signalfd.c
 core/vfork.c
 core/program.c
+core/fs/filemount.c
 core/namecodec.c
 core/sha256.c
 core/vfs.c

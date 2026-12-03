@@ -775,17 +775,24 @@ int kernel_file_load(GuestFileDescription *file, unsigned char **data, size_t *s
     return 0;
 }
 
-int kernel_files_load(KernelFiles *files, const char *path, unsigned char **data, size_t *size,
-                      GuestFileDescription **file) {
+int kernel_files_open(KernelFiles *files, const char *path, uint64_t kflags, GuestFileDescription **file) {
     KernelPath resolved;
     int error = kernel_path_resolve(files, KERNEL_AT_FDCWD, path, 0, &resolved);
     if (error) return error;
     KernelOpened opened;
-    error = resolved.trailing_slash ? -LINUX_ENOTDIR : open_resolved(&resolved, KOPEN_RDONLY, 0, &opened);
+    error = resolved.trailing_slash && !(kflags & KOPEN_DIRECTORY) ? -LINUX_ENOTDIR
+                                                                    : open_resolved(&resolved, kflags, 0, &opened);
     kernel_path_release(&resolved);
     if (error) return error;
-    GuestFileDescription *program = opened.existing ? opened.existing : guest_file_create(files->table, opened.resource);
-    if (!program) return -LINUX_ENOMEM;
+    *file = opened.existing ? opened.existing : guest_file_create(files->table, opened.resource);
+    return *file ? 0 : -LINUX_ENOMEM;
+}
+
+int kernel_files_load(KernelFiles *files, const char *path, unsigned char **data, size_t *size,
+                      GuestFileDescription **file) {
+    GuestFileDescription *program;
+    int error = kernel_files_open(files, path, KOPEN_RDONLY, &program);
+    if (error) return error;
     error = kernel_file_load(program, data, size);
     if (error || !file) guest_file_release(program);
     else *file = program;
