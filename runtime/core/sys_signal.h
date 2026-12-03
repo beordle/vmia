@@ -81,30 +81,47 @@ void kernel_signal_deliver(KernelTask *task);
 // for it cannot be put off. Its handler is entered first, then the other deliverable signals are
 // delivered as kernel_signal_deliver does; with the default action, the process ends.
 void kernel_signal_fault(KernelTask *task, int signal, int32_t code, uint64_t address);
-// execve (kernel_exec_end_threads): every other thread of the process (KernelProcess.tasks) is to
-// end, as Linux's zap_other_threads makes them. Each is marked exiting, has SIGKILL pending, so
-// that the kernel's waits it sleeps in end, and is interrupted (again, for one marked before).
-// Under the thread list's locks.
-void kernel_signal_end_others(KernelTask *task);
+// Stopping every thread of a process but one, so that none runs guest code: execve ends them
+// (kernel_exec_end_threads, as Linux's de_thread), a snapshot parks them until they may go on
+// (kernel_signal_freeze). One primitive does both, kernel_signal_stop_others; they differ only in
+// what becomes of a thread where it next reaches the kernel.
+typedef enum {
+    // Each is marked exiting with SIGKILL pending, so that the kernel's waits it sleeps in end;
+    // the host ends it where it reaches the kernel (the dispatcher's GUEST_EXIT_THREAD, or a safe
+    // point), and it leaves the thread list (kernel_task_unlink).
+    KERNEL_STOP_END,
+    // The process is freezing (KernelProcess.freezing): every thread counts as having a signal to
+    // take (kernel_signal_deliverable, as SIGSTOP), so the kernel's waits end with EINTR, and a
+    // system call that ends so is restarted as one a signal without a handler interrupts, or fails
+    // with EINTR where it never restarts (GuestAbi.restart_kind). The host parks each thread where
+    // it reaches the kernel (kernel_signal_park) until kernel_signal_thaw.
+    KERNEL_STOP_PARK,
+} KernelStopHow;
 
-// Snapshots (core/snapshot.h): every thread of the process is to stop at a safe point (`on`), or
-// may go on again. While the process is freezing, every thread counts as having a signal to take
-// (kernel_signal_deliverable), so the kernel's waits end with EINTR; each thread is interrupted.
-// A system call that ends so is restarted as a signal without a handler restarts it, or fails
-// with EINTR where it never restarts (GuestAbi.restart_kind); the host stops each thread where it
-// reaches the kernel, with its registers as they then are.
-void kernel_signal_freeze(KernelProcess *process, int on);
+// Stops every thread of the process (KernelProcess.tasks) but `task`, which holds the SIGNAL
+// class's locks or more: marks them as `how` says and interrupts them (HostThread.interrupt), lets
+// go of its locks while it waits (kernel_block_begin), wakes as a thread leaves the list or parks
+// (kernel_signal_stop_woken), and interrupts the ones still running every 10 ms, since an
+// interrupt can come before the host call it is to end starts to sleep. Holds its locks again on
+// return. `task` need not be in the list (a snapshot's freezer). 0 once every other thread has
+// left (KERNEL_STOP_END) or is parked or ending (KERNEL_STOP_PARK); -EINTR when another thread's
+// execve ends `task` meanwhile: the dispatcher then ends it.
+int kernel_signal_stop_others(KernelTask *task, KernelStopHow how);
+// A thread left the list or parked: a kernel_signal_stop_others waiting looks again. Under the
+// thread list's locks.
+void kernel_signal_stop_woken(KernelProcess *process);
+
+// Snapshots (core/snapshot.h): kernel_signal_stop_others(freezer, KERNEL_STOP_PARK), after which
+// the process stays frozen until kernel_signal_thaw lets its threads go on.
+void kernel_signal_freeze(KernelTask *freezer);
+void kernel_signal_thaw(KernelProcess *process);
 // Where the host stops a thread of a freezing process: at the end of a system call, after
 // kernel_syscall_exit, and at a safe point, after signal delivery, with the registers the guest
 // continues with (`regs`), before the host lets go of the call's locks (kernel_lock_release).
-// Returns at once when the process is not freezing; otherwise it takes the SIGNAL class's locks
-// and returns once the process no longer freezes, with the locks dropped meanwhile
+// Returns at once when the process is not freezing; otherwise it takes the SIGNAL class's locks,
+// parks, and returns once the process thaws, with the locks dropped meanwhile
 // (HostThread.wait_signal) and `regs` in task->regs for the snapshot.
 void kernel_signal_park(KernelTask *task, GuestContext *regs);
-// After kernel_signal_freeze(process, 1), on a thread whose kernel_current holds the SIGNAL class's
-// locks (the freezer has a task of its own, not linked into the process): returns once every
-// thread is parked. The locks are dropped meanwhile (HostThread.wait_signal).
-void kernel_signal_wait_parked(KernelProcess *process);
 
 // rt_sigreturn: the registers as the signal frame at the stack pointer saved them, with the mask
 // and alternate stack it saved. Returns what the interrupted code's result register held.

@@ -299,7 +299,7 @@ typedef struct KernelCloneArgs {
 - Windows 上 `munmap`、`mremap` 不再因 futex 等待者返回 `EBUSY`。
 - Windows 上"写隐含读"的行为在 `mem_protect` 的实现里保留（宿主限制），但区域表里记录的是 guest 请求的权限。
 
-**进展。** `core/mm.c` 已有 `MmSpace` 和七个系统调用（`mm_map`、`mm_unmap`、`mm_protect`、`mm_remap`、`mm_advise`、`mm_mincore`、`mm_brk`），加上给加载器的 `mm_place`：参数校验、地址选择（提示地址、`MAP_FIXED`、`MAP_FIXED_NOREPLACE`、`MAP_32BIT`、自顶向下）、区域表（合并相邻同权限区域）、失效通知都在 core；宿主只实现 `MmHost` 的 `map`、`unmap`、`protect`、`advise`，可选的 `move`（Linux 用 `mremap`，没有时 core 映射新区、拷贝、解除旧区）。`mremap` 按 Linux：原地缩小只解除尾部，其余要求旧范围在一个映射内（否则 `EFAULT`），支持 `MREMAP_DONTUNMAP`。Linux worker（`linux/memory.c`）和 Windows 两个 worker（`windows/memory.c`）用它；Windows 的保留粒度（64K）在 `windows/memory.c` 内处理：一个区域可以跨多个保留，`windows/fork.c` 的快照按区域覆盖的每个保留记录。guest 放在哪里由 core 的布局规则决定（见下一段），Windows 和 Linux worker 共用。macOS 和 Windows ARM64 的 `brk` 还没接入；文件映射（`map_file`）、`msync` 未做。单元测试在 `tests/core/test_mm.c`。
+**进展。** `core/mm.c` 已有 `MmSpace` 和七个系统调用（`mm_map`、`mm_unmap`、`mm_protect`、`mm_remap`、`mm_advise`、`mm_mincore`、`mm_brk`），加上给加载器的 `mm_place`：参数校验、地址选择（提示地址、`MAP_FIXED`、`MAP_FIXED_NOREPLACE`、`MAP_32BIT`、自顶向下）、区域表（合并相邻同权限区域）、失效通知都在 core；宿主只实现 `MmHost` 的 `map`、`unmap`、`protect`、`advise`，可选的 `move`（Linux 用 `mremap`，没有时 core 映射新区、拷贝、解除旧区）。`mremap` 按 Linux：原地缩小只解除尾部，其余要求旧范围在一个映射内（否则 `EFAULT`），支持 `MREMAP_DONTUNMAP`。Linux worker（`linux/memory.c`）和 Windows 两个 worker（`windows/memory.c`）用它；Windows 的保留粒度（64K）在 `windows/memory.c` 内处理：一个区域可以跨多个保留，`windows/fork.c` 的快照按区域覆盖的每个保留记录。guest 放在哪里由 core 的布局规则决定（见下一段），Windows 和 Linux worker 共用。macOS 和 Windows ARM64 的 `brk` 还没接入。`msync` 是 core 的 `mm_sync`：校验参数（未知标志、未对齐、`MS_ASYNC|MS_SYNC` 为 `EINVAL`，范围里有未映射的页为 `ENOMEM`），再对每个共享文件映射的区域调用可选的 `MmHost.sync`。共享文件映射见下面的“Windows 的共享文件映射”。单元测试在 `tests/core/test_mm.c`。
 
 **guest 地址布局（`core/mm.h`）。** guest 地址就是宿主地址，没有翻译，所以一个进程的快照只有在每个映射都能回到原地址时才能恢复，换一个宿主也一样。因此 guest 内存放在哪里是 core 的规则，不是各宿主自己的选择：
 
@@ -307,7 +307,21 @@ typedef struct KernelCloneArgs {
 - guest 不指定地址的东西都放进区间，从顶部向下，按请求的先后：栈（`MM_STACK_BYTES`，8 MiB）、加载器不指定地址的映射（解释器、vDSO）、不带 `MAP_FIXED` 的 `mmap`、`mremap` 的搬移。提示地址只在区间内且空闲时采用。`MAP_32BIT` 放在 2 GiB 以下（只有 Linux worker 的窗口有这段，Windows 上是 `ENOMEM`）。
 - 位置无关的程序放在 `MM_ARENA_PROGRAMS`（`0x400000000000`），被占时同上；`brk` 从它的末尾向上长。
 - 自带地址的保持原地址：固定地址程序（`ET_EXEC`，例如 `0x400000`）和 `MAP_FIXED`，只要在 worker 的窗口内（可以在区间以下）。这些地址在每个宿主上本来就相同。
-- 加载器的映射从粒度（`MM_GRANULE`，64 KiB，Windows 的分配粒度）边界开始，Windows 才能在那里保留。core 放置的共享映射也从粒度边界开始，并让最后一个粒度的其余部分保持空闲（区域带 `GUEST_SHARED`，查找空闲时按整粒度算）：Windows 的共享内存是 section 视图，从粒度开始、独占整个粒度、不能部分解除（`windows/memory.c` 的 `unmap_views`）。`MAP_FIXED` 的共享映射保持 Linux 语义。
+- 加载器的映射从粒度（`MM_GRANULE`，64 KiB，Windows 的分配粒度）边界开始，Windows 才能在那里保留。共享映射（区域带 `GUEST_SHARED`）占用它碰到的每个整粒度，起点和末尾都是（`taken_start`，查找空闲时按整粒度算）：Windows 的共享内存是 section 视图，从粒度开始、偏移是 64K 的倍数、独占它的粒度。core 放置的共享文件映射从粒度里的 `offset % 64K` 处开始（`lead_of`），这样视图从粒度边界、64K 对齐的文件偏移开始，任何页对齐的偏移都能映射；`mremap` 搬移共享映射时保持这个位置。`MAP_FIXED` 的共享映射保持 Linux 语义，Windows 映射不了的组合返回 `EINVAL`（见下）。
+
+**Windows 的共享文件映射（`windows/memory.c`、`windows/memory.h`）。** 区域表和语义在 core（`MmSpace`、`mm_sync`），`windows/memory.c` 只提供宿主原语：每个 `MAP_SHARED` 映射是一个 section 视图，记录在 `WindowsAllocation`（`section`、`file`、`offset`、`mapped`）。
+
+- 宿主文件：`CreateFileMapping` 打开文件的 section，视图从 64K 对齐的偏移开始，前面多出的页（lead）是 `PAGE_NOACCESS`。有占位 API（`VirtualAlloc2` 的 `MEM_RESERVE_PLACEHOLDER`、`MapViewOfFile3` 的 `MEM_REPLACE_PLACEHOLDER`、`UnmapViewOfFile2` 的 `MEM_PRESERVE_PLACEHOLDER`，从 kernelbase 取）时，视图换掉区间里切出的占位，解除时占位留下，没有空档；没有时（或 `ELFRUN_WINDOWS_PLACEHOLDERS=0`）用 `MapViewOfFileEx` 映射到空闲地址。读写与 `read()`/`write()` 一致，跨进程也一致，因为都是同一个文件的 section。
+- 匿名共享内存和 rootfs 镜像（imagefs）里的文件映射为页文件的 section；后者是内容的拷贝（镜像里的文件不会变，拷贝与文件一致），只能只读，`PROT_WRITE` 是 `EACCES`，同 Linux 上只读打开的文件。tmpfs、overlay 上层和其他不在宿主上的文件：`ENODEV`。`O_WRONLY` 的文件 `EACCES`；`O_RDONLY` 的文件可以只读共享映射，`PROT_WRITE` 是 `EACCES`（`mprotect` 加写同样）。
+- `msync`：`MS_SYNC` 是 `FlushViewOfFile` 加 `FlushFileBuffers`；`MS_ASYNC`、`MS_INVALIDATE` 不用做事（视图和文件缓存是同一份页）。
+- 部分 `munmap`：剩下的页仍在某个视图里时，解除的页设成 `PAGE_NOACCESS`；整个粒度都不再用时，解除视图，按剩下的连续粒度各映射一个新视图（复制 section 句柄），保护恢复原样。
+- `mremap`：缩小原地进行；增长和搬移要 `MmHost.move`，Windows 没有，返回 `ENOMEM`（Linux 也可能这样回答，调用者会退回 `munmap` 加 `mmap`）。
+- `fork`：子进程继承 section 和文件句柄（`windows_snapshot_inherit`），在同一地址映射同一 section（`windows_allocations_adopt`），所以父子看到同一份内存；快照不再拷贝共享区域的内容（`windows/fork.c` 的 `copied`）。
+- 文件比映射短：Windows 的视图不能越过 section，越过文件末尾的整页不映射，访问是 `SIGSEGV` 而不是 Linux 的 `SIGBUS`。映射之后文件变长，新的部分不会出现在已有的映射里。
+- `ftruncate`：变长可以；有 section 打开时（映射着，或 fork 出的子进程还持有句柄）缩短文件，Windows 拒绝（`ERROR_USER_MAPPED_FILE`），guest 得到 `EBUSY`。
+- 与粒度不兼容的组合是 `EINVAL`：`MAP_FIXED` 的共享映射与已有视图共用一个粒度但不在同一个视图里的位置；地址与偏移对 64K 不同余；私有映射放进有共享视图的粒度。
+
+验证：`tests/linux/smoke.c` 的 `check_shared_mappings`（两个进程经映射和 `read()` 共享文件、`msync` 后的持久化、`fork` 继承、非对齐偏移、部分 `munmap`、只读映射、文件末尾、映射时 `ftruncate`），在 Linux 和 wine 上运行（wine 上有占位和 `ELFRUN_WINDOWS_PLACEHOLDERS=0` 两种）；Alpine rootfs 里的 python3 用 sqlite 的 WAL 模式（`-shm` 是共享映射）在两个进程间读写，wine 上结果正确。
 
 加载顺序因此固定为：栈、程序、解释器、vDSO。Linux worker 用 `mm_place`（`linux/program.c`），Windows x64 的加载器不经 `MmSpace`，用同一套查找的 `mm_place_with`（`windows_guest_alloc`），宿主占用的地址跳过、往下找。同一个程序在两个 worker 上全新启动后布局相同，`tests/core/test_mm.c` 的 `layout` 用两种窗口逐项比对。尚不相同的部分见 90-known-defects.md 的“快照”一行。
 

@@ -197,7 +197,8 @@ FN_SYM(aarch64_shadow_trap_trampoline):
     mov x1, x26
     ldr x2, [x28, #FN_TRAP_ARG]
     bl FN_SYM(aarch64_shadow_handle_trap)
-    brk #1
+    mov x26, x0
+    b L_fn_restore_and_go
 
 // Async signal delivery trampoline: host signal handler redirects PC here when
 // interrupting a thread at an exact guest instruction boundary in shadow code.

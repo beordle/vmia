@@ -1,10 +1,12 @@
 #include "sys_signal.h"
 #include "errno_map.h"
 #include "sys_process.h"
+#include "waiter.h"
 #include "../abi/guest_abi.h"
 
 enum { SIG_BLOCK_, SIG_UNBLOCK_, SIG_SETMASK_ };
-enum { SIGSEGV_ = 11, SIGCHLD_ = 17, SIGCONT_ = 18, SIGURG_ = 23, SIGWINCH_ = 28 };
+enum { SIGSEGV_ = 11, SIGCHLD_ = 17, SIGCONT_ = 18, SIGTSTP_ = 20, SIGTTIN_ = 21, SIGTTOU_ = 22,
+       SIGURG_ = 23, SIGWINCH_ = 28 };
 enum { SS_AUTODISARM_ = (int32_t)(1u << 31) };
 
 static uint64_t signal_bit(int signal) { return UINT64_C(1) << (signal - 1); }
@@ -93,9 +95,18 @@ static int delivers(const KernelProcess *process) {
     return process->abi && process->host && process->host->thread && process->host->proc;
 }
 
+// The signals whose default action stops the process.
+static int stops_by_default(int signal) {
+    return signal == KERNEL_SIGSTOP || signal == SIGTSTP_ || signal == SIGTTIN_ || signal == SIGTTOU_;
+}
+
 // The host carries out the default action of `signal`, which ends the process unless it stops it.
+// One that ends it releases the robust futexes of all its threads first, which only this process
+// can read (kernel_process_robust_exit): this may run in the host's signal handler.
 static void default_action(KernelProcess *process, int signal) {
-    if (!ignored_by_default(signal)) process->host->proc->default_action(signal);
+    if (ignored_by_default(signal)) return;
+    if (!stops_by_default(signal)) kernel_process_robust_exit(process);
+    process->host->proc->default_action(signal);
 }
 
 // What a signal does as it arrives, as Linux decides when it is sent (sig_ignored,
@@ -231,7 +242,8 @@ static void deliver(KernelTask *task, GuestContext *regs, uint64_t number, int i
         }
         if (interrupted) {
             // The handler returns into the call again, or into its EINTR.
-            if (restart == GUEST_RESTART_SA_RESTART && (action->flags & LINUX_SA_RESTART))
+            if (restart == GUEST_RESTART_ALWAYS ||
+                (restart == GUEST_RESTART_SA_RESTART && (action->flags & LINUX_SA_RESTART)))
                 abi->syscall_restart(regs, number);
             interrupted = 0;
         }
@@ -255,8 +267,13 @@ void kernel_syscall_exit(KernelTask *task, uint64_t number, int64_t result) {
     if (!regs || !delivers(task->process)) return;
     task->regs = NULL;
     const GuestAbi *abi = task->process->abi;
-    abi->syscall_return(regs, result);
     GuestRestart restart = abi->restart_kind(number);
+    if (result == -LINUX_ERESTARTNOINTR) {
+        // Started again in any case: with a handler after it, or at once (deliver).
+        restart = GUEST_RESTART_ALWAYS;
+        result = -LINUX_EINTR;
+    }
+    abi->syscall_return(regs, result);
     // Delivery reads and changes the dispositions (SA_RESETHAND): the call's locks grow to the
     // SIGNAL class for it, and the host lets go of them all after this (kernel_lock_release).
     if (kernel_signal_deliverable(task)) kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
@@ -292,12 +309,29 @@ void kernel_signal_fault(KernelTask *task, int signal, int32_t code, uint64_t ad
     deliver(task, regs, 0, 0, GUEST_RESTART_NEVER);
 }
 
-void kernel_signal_end_others(KernelTask *task) {
+// ---- Stopping the other threads -----------------------------------------------------------------
+
+// Whether `other` is out of guest code as `how` wants it: for KERNEL_STOP_END only once it left the
+// thread list, so one still in it is not; for KERNEL_STOP_PARK once it parked, or is ending anyway.
+static int stopped(const KernelTask *other, KernelStopHow how) {
+    return how == KERNEL_STOP_PARK && (other->parked || other->exiting);
+}
+
+// Whether every thread of the process but `task` is stopped.
+static int all_stopped(const KernelTask *task, KernelStopHow how) {
+    for (const KernelTask *other = task->process->tasks; other; other = other->next_task)
+        if (other != task && !stopped(other, how)) return 0;
+    return 1;
+}
+
+// Marks the threads but `task` as `how` says, the first time, and interrupts each one not stopped.
+static void stop_others(KernelTask *task, KernelStopHow how) {
     KernelProcess *process = task->process;
     const LinuxSignalfdSiginfo kill = {.ssi_signo = KERNEL_SIGKILL};
+    if (how == KERNEL_STOP_PARK) atomic_store_explicit(&process->freezing, 1u, memory_order_release);
     for (KernelTask *other = process->tasks; other; other = other->next_task) {
-        if (other == task) continue;
-        if (!other->exiting) {
+        if (other == task || stopped(other, how)) continue;
+        if (how == KERNEL_STOP_END && !other->exiting) {
             other->exiting = 1;
             kernel_signal_queue_post(&other->pending, &kill);
         }
@@ -306,11 +340,40 @@ void kernel_signal_end_others(KernelTask *task) {
     signals_changed(process);
 }
 
-void kernel_signal_freeze(KernelProcess *process, int on) {
-    atomic_store_explicit(&process->freezing, on ? 1u : 0u, memory_order_release);
-    if (on)
-        for (KernelTask *task = process->tasks; task; task = task->next_task) interrupt(process, task);
-    signals_changed(process);
+int kernel_signal_stop_others(KernelTask *task, KernelStopHow how) {
+    // A thread may not see an interrupt that comes before its host call starts to sleep: the ones
+    // still running are interrupted again after this long.
+    enum { KICK_AGAIN_NS = 10 * 1000 * 1000 };
+    KernelProcess *process = task->process;
+    if (task->exiting) return -LINUX_EINTR;
+    // A stop that begins while another waits (an execve during a freeze) takes the wakes until it
+    // is done; the outer one still looks again every KICK_AGAIN_NS.
+    KernelThreadBlocker changed, *outer = process->stop_waiter;
+    kernel_blocker_init(&changed);
+    process->stop_waiter = &changed;
+    stop_others(task, how);
+    while (!task->exiting && !all_stopped(task, how)) {
+        // Reset under the list's locks: a thread that leaves or parks after this wakes the wait.
+        kernel_blocker_reset(&changed);
+        kernel_block_begin(task);
+        int woken = kernel_blocker_wait_until(&changed, kernel_clock_monotonic_ns() + KICK_AGAIN_NS);
+        kernel_block_end(task);
+        if (woken == -LINUX_ETIMEDOUT && !task->exiting) stop_others(task, how);
+    }
+    process->stop_waiter = outer;
+    kernel_blocker_destroy(&changed);
+    return task->exiting ? -LINUX_EINTR : 0;
+}
+
+void kernel_signal_stop_woken(KernelProcess *process) {
+    if (process->stop_waiter) kernel_blocker_signal(process->stop_waiter, 0);
+}
+
+void kernel_signal_freeze(KernelTask *freezer) { kernel_signal_stop_others(freezer, KERNEL_STOP_PARK); }
+
+void kernel_signal_thaw(KernelProcess *process) {
+    atomic_store_explicit(&process->freezing, 0u, memory_order_release);
+    signals_changed(process); // the parked threads look again
 }
 
 void kernel_signal_park(KernelTask *task, GuestContext *regs) {
@@ -323,7 +386,7 @@ void kernel_signal_park(KernelTask *task, GuestContext *regs) {
     kernel_current = task;
     task->regs = regs;
     task->parked = 1;
-    signals_changed(process); // the freezer looks again
+    kernel_signal_stop_woken(process); // the freezer looks again
     for (;;) {
         uint32_t seen = atomic_load_explicit(&process->signal_events, memory_order_acquire);
         if (!atomic_load_explicit(&process->freezing, memory_order_acquire) || task->exiting) break;
@@ -332,23 +395,6 @@ void kernel_signal_park(KernelTask *task, GuestContext *regs) {
     task->parked = 0;
     task->regs = NULL;
     kernel_current = current;
-}
-
-void kernel_signal_wait_parked(KernelProcess *process) {
-    enum { KICK_AGAIN_NS = 10 * 1000 * 1000 };
-    for (;;) {
-        uint32_t seen = atomic_load_explicit(&process->signal_events, memory_order_acquire);
-        int running = 0;
-        for (KernelTask *task = process->tasks; task; task = task->next_task) running |= !task->parked && !task->exiting;
-        if (!running) return;
-        int64_t timeout = KICK_AGAIN_NS;
-        process->host->thread->wait_signal(process, seen, &timeout);
-        // A kick can come before the host call it is to end begins to sleep: the ones still
-        // running are kicked again now and then, as kernel_exec_end_threads kicks again.
-        if (timeout <= 0)
-            for (KernelTask *task = process->tasks; task; task = task->next_task)
-                if (!task->parked && !task->exiting) interrupt(process, task);
-    }
 }
 
 // ---- System calls -------------------------------------------------------------------------------

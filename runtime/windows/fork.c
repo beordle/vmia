@@ -11,8 +11,11 @@
 #include <wchar.h>
 
 // The memory's parts: the reservations ({base, size} pairs), the regions (the stack first), and
-// one part per readable region, in the regions' order, with what it holds.
+// one part per readable private region, in the regions' order, with what it holds. A shared
+// region is a view the child maps again (windows/memory.h), not a copy.
 enum { RESERVATIONS = 0x10001, REGIONS = 0x10002, CONTENTS = 0x10003 };
+
+static int copied(GuestRegion region) { return region.size && !(region.permissions & GUEST_SHARED); }
 
 static const char MAGIC[8] = "ELFFORK1";
 
@@ -122,7 +125,7 @@ int windows_snapshot_add_memory(WindowsSnapshot *snapshot, const GuestMemory *me
     uint64_t (*reservations)[2] = NULL;
     size_t reserved = 0, capacity = 0;
     for (size_t index = 0; index < count; ++index) {
-        if (!regions[index].size) continue;
+        if (!copied(regions[index])) continue;
         int error = add_reservations(&reservations, &reserved, &capacity, regions[index].start.value,
                                      regions[index].start.value + regions[index].size);
         if (error) {
@@ -135,7 +138,7 @@ int windows_snapshot_add_memory(WindowsSnapshot *snapshot, const GuestMemory *me
     if (!error) error = add_part(snapshot, REGIONS, regions, count * sizeof(*regions), regions);
     else free(regions);
     for (size_t index = 0; !error && index < count; ++index)
-        if (regions[index].size && (regions[index].permissions & GUEST_READ))
+        if (copied(regions[index]) && (regions[index].permissions & GUEST_READ))
             error = add_part(snapshot, CONTENTS, (const void *)(uintptr_t)regions[index].start.value,
                              (size_t)regions[index].size, NULL);
     return error;
@@ -178,7 +181,7 @@ static HANDLE write_section(const WindowsSnapshot *snapshot, int *error) {
     return section;
 }
 
-int windows_snapshot_spawn(WindowsSnapshot *snapshot, void **process, int32_t *pid) {
+int windows_snapshot_spawn(WindowsSnapshot *snapshot, void **process, void **thread, int32_t *pid) {
     int error = 0;
     HANDLE section = write_section(snapshot, &error);
     if (!section) return error;
@@ -201,15 +204,15 @@ int windows_snapshot_spawn(WindowsSnapshot *snapshot, void **process, int32_t *p
     if (!error) {
         STARTUPINFOEXW startup = {.StartupInfo = {.cb = sizeof(startup)}, .lpAttributeList = attributes};
         fflush(NULL); // the worker's own output, not written twice
-        if (!CreateProcessW(program, command, NULL, NULL, TRUE, EXTENDED_STARTUPINFO_PRESENT, NULL, NULL,
-                            &startup.StartupInfo, &started))
+        if (!CreateProcessW(program, command, NULL, NULL, TRUE, EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED, NULL,
+                            NULL, &startup.StartupInfo, &started))
             error = (int)linux_error(GetLastError());
         DeleteProcThreadAttributeList(attributes);
     }
     free(attributes);
     CloseHandle(section);
     if (error) return error;
-    CloseHandle(started.hThread);
+    *thread = started.hThread;
     *process = started.hProcess;
     *pid = (int32_t)started.dwProcessId;
     return 0;
@@ -281,7 +284,7 @@ int windows_snapshot_restore_memory(const WindowsSnapshotView *view, GuestMemory
     const unsigned char *contents = NULL;
     for (size_t index = 0; index < count; ++index) {
         GuestRegion region = copy[index];
-        if (!region.size || !(region.permissions & GUEST_READ)) continue;
+        if (!copied(region) || !(region.permissions & GUEST_READ)) continue;
         size_t size;
         contents = next_part(view, contents, CONTENTS, &size);
         void *start = (void *)(uintptr_t)region.start.value;

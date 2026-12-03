@@ -39,6 +39,17 @@ typedef struct {
     int stats;                     // print system call statistics when the guest exits
     const char *cpu;               // the CPU baseline the guest is shown (abi/cpu_model.h), such as
                                    // "x86-64-v3"; NULL: the worker's default
+    // The instance the guest's first process starts (windows/broker.h): the section of its shared
+    // memory, read-write, and the name of its broker's pipe. The x86-64 worker needs both.
+    HANDLE instance;
+    const char *broker;
+    // The x86-64 engine's mode, "aot" or "shadow", and its instruction policy
+    // (x86_shadow_configure, engine/shadow/x86_64.h); NULL: the defaults.
+    const char *engine;
+    const char *insn_policy;
+    // The directory of the content cache (windows/content_cache.h), opened by the launcher;
+    // INVALID_HANDLE_VALUE: no cache.
+    HANDLE cache;
 } WindowsWorkerOptions;
 
 // The worker's entry points, which the launcher (windows/launcher.c) calls. Each worker build

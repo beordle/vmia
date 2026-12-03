@@ -1,5 +1,7 @@
 #include "futex.h"
 #include "errno_map.h"
+#include "process_table.h"
+#include "task.h"
 
 #include <limits.h>
 #include <string.h>
@@ -31,7 +33,6 @@ struct KernelFutexWaiter {
     int linked;
     int woken;
     int interrupted;
-    int pi;
     // What the waiting thread sleeps on. Wakers signal it with the waiter's bucket locked, which
     // the waiter also holds when it looks at `woken` and resets the blocker, so no wake-up is lost.
     KernelThreadBlocker blocker;
@@ -276,88 +277,6 @@ void kernel_futex_interrupt_tid(KernelFutexTable *table, uint32_t tid) {
     }
 }
 
-static void handle_robust_futex_death(KernelFutexTable *table, const GuestMemory *memory,
-                                      uint64_t futex_addr, uint32_t tid, int is_pi) {
-    if ((futex_addr & 3u) ||
-        guest_memory_prefix(memory, (GuestAddress){futex_addr}, sizeof(uint32_t),
-                            GUEST_READ | GUEST_WRITE) != sizeof(uint32_t))
-        return;
-    uint32_t *word = (uint32_t *)guest_memory_data(memory, futex_addr);
-    uint32_t bidx = futex_hash(futex_addr);
-    KernelFutexBucket *bucket = &table->buckets[bidx];
-    bucket_lock(bucket);
-    for (;;) {
-        uint32_t uval = __atomic_load_n(word, __ATOMIC_SEQ_CST);
-        if ((uval & KERNEL_FUTEX_TID_MASK) != tid) break;
-        uint32_t nval = (uval & KERNEL_FUTEX_WAITERS) | KERNEL_FUTEX_OWNER_DIED;
-        if (is_pi) {
-            // Find first PI waiter and hand off ownership with OWNER_DIED set.
-            KernelFutexWaiter *first = NULL;
-            int more = 0;
-            for (KernelFutexWaiter *w = bucket->head; w; w = w->next) {
-                if (!w->woken && w->address == futex_addr && w->pi) {
-                    if (!first) first = w;
-                    else { more = 1; break; }
-                }
-            }
-            if (first) {
-                nval = (first->tid & KERNEL_FUTEX_TID_MASK) | KERNEL_FUTEX_OWNER_DIED |
-                       (more ? KERNEL_FUTEX_WAITERS : 0u);
-                if (!__atomic_compare_exchange_n(word, &uval, nval, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
-                    continue;
-                first->woken = 1;
-                bucket_unlink(bucket, first);
-                kernel_blocker_signal(&first->blocker, 0);
-                break;
-            }
-        }
-        if (!__atomic_compare_exchange_n(word, &uval, nval, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
-            continue;
-        if (uval & KERNEL_FUTEX_WAITERS)
-            wake_bucket_locked(bucket, futex_addr, 1, 0, UINT32_MAX);
-        break;
-    }
-    bucket_unlock(bucket);
-}
-
-void kernel_futex_exit_robust_list(KernelFutexTable *table, const GuestMemory *memory,
-                                   uint64_t head_addr, uint32_t tid) {
-    if (!table->initialized || !head_addr || !tid || (head_addr & 7u)) return;
-    struct {
-        uint64_t list_next;
-        int64_t  futex_offset;
-        uint64_t list_op_pending;
-    } head;
-    if (guest_memory_prefix(memory, (GuestAddress){head_addr}, sizeof(head), GUEST_READ) != sizeof(head))
-        return;
-    memcpy(&head, guest_memory_data(memory, head_addr), sizeof(head));
-
-    uint64_t pending_raw = head.list_op_pending;
-    uint64_t pending_ptr = pending_raw & ~UINT64_C(1);
-    int pending_pi = (int)(pending_raw & 1u);
-
-    uint64_t entry_raw = head.list_next;
-    for (int count = 0; count < 2048; ++count) {
-        uint64_t entry = entry_raw & ~UINT64_C(1);
-        int is_pi = (int)(entry_raw & 1u);
-        if (!entry || entry == head_addr) break;
-        uint64_t next_raw = 0;
-        if (guest_memory_prefix(memory, (GuestAddress){entry}, sizeof(next_raw), GUEST_READ) != sizeof(next_raw))
-            break;
-        memcpy(&next_raw, guest_memory_data(memory, entry), sizeof(next_raw));
-        if (entry != pending_ptr) {
-            uint64_t faddr = (uint64_t)((int64_t)entry + head.futex_offset);
-            handle_robust_futex_death(table, memory, faddr, tid, is_pi);
-        }
-        if (next_raw == entry_raw) break;
-        entry_raw = next_raw;
-    }
-    if (pending_ptr) {
-        uint64_t faddr = (uint64_t)((int64_t)pending_ptr + head.futex_offset);
-        handle_robust_futex_death(table, memory, faddr, tid, pending_pi);
-    }
-}
-
 static inline int32_t sign_extend_12(uint32_t v) {
     v &= 0xfffu;
     if (v & 0x800u) v |= 0xfffff000u;
@@ -400,6 +319,252 @@ static int apply_wake_op(uint32_t *word, uint32_t val3, int *cmp_passed) {
     return 0;
 }
 
+// Sleeps on the word at `address` (`word` in this process) while it holds `expected`, as thread
+// `tid` with bitset `mask`: FUTEX_WAIT. 0, -EAGAIN when the word holds something else, -ETIMEDOUT,
+// or -EINTR when `interruptible` (sleep_waiter).
+static int wait_word(KernelFutexTable *table, const uint32_t *word, uint64_t address, uint32_t expected,
+                     uint32_t mask, uint32_t tid, const KernelTimespec *deadline, int realtime,
+                     const KernelFutexHooks *hooks, int interruptible) {
+    uint32_t cur_b = futex_hash(address);
+    bucket_lock(&table->buckets[cur_b]);
+    if (__atomic_load_n(word, __ATOMIC_SEQ_CST) != expected) {
+        bucket_unlock(&table->buckets[cur_b]);
+        return -LINUX_EAGAIN;
+    }
+
+    KernelFutexWaiter waiter = {
+        .address     = address,
+        .private_key = 0,
+        .mask        = mask,
+        .tid         = tid,
+        .linked      = 0,
+        .woken       = 0,
+        .interrupted = 0,
+    };
+    atomic_init(&waiter.bucket_idx, cur_b);
+    kernel_blocker_init(&waiter.blocker);
+    bucket_append(&table->buckets[cur_b], &waiter);
+
+    // Release outer lock AFTER enqueuing waiter under bucket lock (strictly outer -> bucket order).
+    if (hooks && hooks->unlock_before_sleep) hooks->unlock_before_sleep(hooks->ctx);
+
+    // A signal the thread can take ends the wait with EINTR, as in Linux. Linux restarts an
+    // untimed wait after a handler with SA_RESTART (ERESTARTSYS) and a timed one never
+    // (ERESTART_RESTARTBLOCK); restart_kind gives futex the former for both, so a relative
+    // timeout can start again from its full length: a late wake-up, which callers tolerate.
+    int wait_err = sleep_waiter(table, &waiter, &cur_b, deadline, realtime, interruptible);
+    bucket_unlock(&table->buckets[cur_b]);
+    kernel_blocker_destroy(&waiter.blocker);
+
+    // Re-acquire outer lock ONLY AFTER releasing bucket lock (no lock-order inversion).
+    if (hooks && hooks->lock_after_sleep) hooks->lock_after_sleep(hooks->ctx);
+    return wait_err;
+}
+
+// ---- Words that hold a tid: PI futexes and robust lists ------------------------------------------
+
+static int table_wait(KernelFutexWords *words, KernelTask *task, const GuestMemory *memory, uint64_t address,
+                      uint32_t expected, const KernelTimespec *deadline, int realtime) {
+    const uint32_t *word = (const uint32_t *)guest_memory_data(memory, address);
+    int error = wait_word(words->table, word, address, expected, UINT32_MAX, task ? (uint32_t)task->tid : 0,
+                          deadline, realtime, words->hooks, words->interruptible);
+    return error == -LINUX_EAGAIN ? 0 : error;
+}
+
+static int table_wake(KernelFutexWords *words, uint64_t address, int count) {
+    return kernel_futex_wake(words->table, address, count, 0, UINT32_MAX);
+}
+
+void kernel_futex_table_words(KernelFutexWords *words, KernelFutexTable *table, const KernelFutexHooks *hooks,
+                              int interruptible) {
+    *words = (KernelFutexWords){.wait = table_wait, .wake = table_wake, .interruptible = interruptible,
+                                .table = table, .hooks = hooks};
+}
+
+int kernel_futex_is_pi(uint64_t op) {
+    switch ((uint32_t)op & ~(uint32_t)(KERNEL_FUTEX_PRIVATE_FLAG | KERNEL_FUTEX_CLOCK_REALTIME)) {
+    case KERNEL_FUTEX_LOCK_PI: case KERNEL_FUTEX_LOCK_PI2: case KERNEL_FUTEX_TRYLOCK_PI: case KERNEL_FUTEX_UNLOCK_PI:
+    case KERNEL_FUTEX_WAIT_REQUEUE_PI: case KERNEL_FUTEX_CMP_REQUEUE_PI:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+// A word the kernel writes: aligned, readable and writable. NULL otherwise.
+static uint32_t *writable_word(const GuestMemory *memory, uint64_t address) {
+    if ((address & 3u) ||
+        guest_memory_prefix(memory, (GuestAddress){address}, sizeof(uint32_t), GUEST_READ | GUEST_WRITE) !=
+            sizeof(uint32_t))
+        return NULL;
+    return (uint32_t *)guest_memory_data(memory, address);
+}
+
+// Whether no thread of the instance has tid `owner`: it ended, or never was.
+static int owner_gone(KernelProcessTable *processes, uint32_t owner) {
+    KernelPidRecord record;
+    if (!processes) return 0;
+    return kernel_ptable_get(processes, (int32_t)owner, &record) || record.state == KERNEL_PID_ZOMBIE ||
+           (record.flags & KERNEL_PID_HOST_GONE);
+}
+
+// FUTEX_LOCK_PI and FUTEX_TRYLOCK_PI (`trying`) on the word at `address`.
+static int64_t lock_pi(KernelFutexWords *words, KernelTask *task, const GuestMemory *memory, uint64_t address,
+                       uint32_t tid, const KernelTimespec *deadline, int realtime, int trying,
+                       KernelProcessTable *processes) {
+    uint32_t *word = writable_word(memory, address);
+    if (!word) return -LINUX_EFAULT;
+    for (;;) {
+        uint32_t value = __atomic_load_n(word, __ATOMIC_SEQ_CST);
+        uint32_t owner = value & KERNEL_FUTEX_TID_MASK;
+        if (!owner) {
+            // Free, perhaps after its owner died: taken, with FUTEX_OWNER_DIED kept. The waiters,
+            // which an unlock or the robust list woke, mark it again as they go back to sleep.
+            if (__atomic_compare_exchange_n(word, &value, tid | (value & KERNEL_FUTEX_OWNER_DIED), 0,
+                                            __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+                return 0;
+            continue;
+        }
+        if (owner == tid) return -LINUX_EDEADLK;
+        // An owner that is no thread of the instance: one that died without a robust list to
+        // free the word, or a tid that never was.
+        if (owner_gone(processes, owner)) {
+            if (__atomic_load_n(word, __ATOMIC_SEQ_CST) == value) return -LINUX_ESRCH;
+            continue;
+        }
+        if (trying) return -LINUX_EAGAIN;
+        if (!(value & KERNEL_FUTEX_WAITERS)) {
+            if (!__atomic_compare_exchange_n(word, &value, value | KERNEL_FUTEX_WAITERS, 0, __ATOMIC_SEQ_CST,
+                                            __ATOMIC_SEQ_CST))
+                continue;
+            value |= KERNEL_FUTEX_WAITERS;
+        }
+        int error = words->wait(words, task, memory, address, value, deadline, realtime);
+        // A signal: the call starts again after the handler (Linux's ERESTARTNOINTR).
+        if (error == -LINUX_EINTR) return -LINUX_ERESTARTNOINTR;
+        if (error) return error;
+    }
+}
+
+static int64_t unlock_pi(KernelFutexWords *words, const GuestMemory *memory, uint64_t address, uint32_t tid) {
+    uint32_t *word = writable_word(memory, address);
+    if (!word) return -LINUX_EFAULT;
+    for (;;) {
+        uint32_t value = __atomic_load_n(word, __ATOMIC_SEQ_CST);
+        if ((value & KERNEL_FUTEX_TID_MASK) != tid) return -LINUX_EPERM;
+        if (!__atomic_compare_exchange_n(word, &value, 0, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) continue;
+        if (value & KERNEL_FUTEX_WAITERS) words->wake(words, address, INT_MAX);
+        return 0;
+    }
+}
+
+int64_t kernel_futex_pi(KernelFutexWords *words, KernelTask *task, const GuestMemory *memory,
+                        const uint64_t args[6], uint32_t tid, KernelProcessTable *processes) {
+    uint64_t address = args[0];
+    uint32_t op = (uint32_t)args[1];
+    int realtime = (op & KERNEL_FUTEX_CLOCK_REALTIME) != 0;
+    uint32_t cmd = op & ~(uint32_t)(KERNEL_FUTEX_PRIVATE_FLAG | KERNEL_FUTEX_CLOCK_REALTIME);
+    if (realtime && cmd != KERNEL_FUTEX_LOCK_PI && cmd != KERNEL_FUTEX_LOCK_PI2 && cmd != KERNEL_FUTEX_WAIT_REQUEUE_PI)
+        return -LINUX_ENOSYS;
+    if (address & 3u) return -LINUX_EINVAL;
+    tid &= KERNEL_FUTEX_TID_MASK;
+    if (!tid) return -LINUX_EPERM; // a thread the kernel has no tid for cannot own a PI futex
+    // Timeouts are absolute: FUTEX_LOCK_PI's on the realtime clock, the others' on the monotonic one
+    // unless FUTEX_CLOCK_REALTIME.
+    KernelTimespec deadline;
+    int timed = cmd != KERNEL_FUTEX_TRYLOCK_PI && cmd != KERNEL_FUTEX_UNLOCK_PI &&
+                cmd != KERNEL_FUTEX_CMP_REQUEUE_PI && args[3];
+    if (cmd == KERNEL_FUTEX_LOCK_PI) realtime = 1;
+    if (timed) {
+        int error = parse_deadline(memory, args[3], 1, realtime, &deadline);
+        if (error) return error;
+    }
+    switch (cmd) {
+    case KERNEL_FUTEX_LOCK_PI: case KERNEL_FUTEX_LOCK_PI2: case KERNEL_FUTEX_TRYLOCK_PI:
+        return lock_pi(words, task, memory, address, tid, timed ? &deadline : NULL, realtime,
+                       cmd == KERNEL_FUTEX_TRYLOCK_PI, processes);
+    case KERNEL_FUTEX_UNLOCK_PI:
+        return unlock_pi(words, memory, address, tid);
+    case KERNEL_FUTEX_WAIT_REQUEUE_PI: {
+        // Waits on the condition's word, then takes the PI futex the requeue would have moved it to.
+        uint64_t target = args[4];
+        if (target == address || (target & 3u)) return -LINUX_EINVAL;
+        if (!writable_word(memory, target)) return -LINUX_EFAULT;
+        if (guest_memory_prefix(memory, (GuestAddress){address}, sizeof(uint32_t), GUEST_READ) != sizeof(uint32_t))
+            return -LINUX_EFAULT;
+        const uint32_t *word = (const uint32_t *)guest_memory_data(memory, address);
+        if (__atomic_load_n(word, __ATOMIC_SEQ_CST) != (uint32_t)args[2]) return -LINUX_EAGAIN;
+        int error = words->wait(words, task, memory, address, (uint32_t)args[2], timed ? &deadline : NULL, realtime);
+        if (error == -LINUX_EINTR) return -LINUX_ERESTARTNOINTR;
+        if (error) return error;
+        return lock_pi(words, task, memory, target, tid, timed ? &deadline : NULL, realtime, 0, processes);
+    }
+    case KERNEL_FUTEX_CMP_REQUEUE_PI: {
+        // Wakes the condition's waiters (FUTEX_WAIT_REQUEUE_PI), each of which takes the PI futex.
+        uint64_t target = args[4];
+        uint32_t moved = (uint32_t)args[3];
+        if ((uint32_t)args[2] != 1 || target == address || (target & 3u) || (int32_t)moved < 0) return -LINUX_EINVAL;
+        if (!writable_word(memory, target)) return -LINUX_EFAULT;
+        if (guest_memory_prefix(memory, (GuestAddress){address}, sizeof(uint32_t), GUEST_READ) != sizeof(uint32_t))
+            return -LINUX_EFAULT;
+        if (__atomic_load_n((const uint32_t *)guest_memory_data(memory, address), __ATOMIC_SEQ_CST) != (uint32_t)args[5])
+            return -LINUX_EAGAIN;
+        return words->wake(words, address, moved >= INT_MAX - 1 ? INT_MAX : (int)moved + 1);
+    }
+    default:
+        return -LINUX_ENOSYS;
+    }
+}
+
+// One futex of a robust list whose owner, thread `tid`, ended (Linux's handle_futex_death).
+static void robust_futex_died(KernelFutexWords *words, const GuestMemory *memory, uint64_t address, uint32_t tid,
+                              int pi, int pending) {
+    uint32_t *word = writable_word(memory, address);
+    if (!word) return;
+    for (;;) {
+        uint32_t value = __atomic_load_n(word, __ATOMIC_SEQ_CST);
+        // The owner was freeing it and died before it woke a waiter: wake one now.
+        if (pending && !pi && !value) {
+            words->wake(words, address, 1);
+            return;
+        }
+        if ((value & KERNEL_FUTEX_TID_MASK) != tid) return;
+        uint32_t died = (value & KERNEL_FUTEX_WAITERS) | KERNEL_FUTEX_OWNER_DIED;
+        if (!__atomic_compare_exchange_n(word, &value, died, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) continue;
+        // A PI futex's waiters all wake and take it in turn (lock_pi).
+        if (value & KERNEL_FUTEX_WAITERS) words->wake(words, address, pi ? INT_MAX : 1);
+        return;
+    }
+}
+
+void kernel_futex_exit_robust_list(KernelFutexWords *words, const GuestMemory *memory, uint64_t head_addr,
+                                   uint32_t tid) {
+    enum { ROBUST_LIST_LIMIT = 2048 };
+    struct {
+        uint64_t list_next;
+        int64_t futex_offset;
+        uint64_t list_op_pending;
+    } head;
+    tid &= KERNEL_FUTEX_TID_MASK;
+    if (!head_addr || !tid || (head_addr & 7u) || guest_copy_in(memory, head_addr, &head, sizeof(head))) return;
+    // Each entry's low bit says whether its futex is a PI one.
+    uint64_t pending = head.list_op_pending & ~UINT64_C(1);
+    uint64_t entry_raw = head.list_next;
+    for (int count = 0; count < ROBUST_LIST_LIMIT; ++count) {
+        uint64_t entry = entry_raw & ~UINT64_C(1);
+        if (!entry || entry == head_addr) break;
+        uint64_t next_raw;
+        if (guest_copy_in(memory, entry, &next_raw, sizeof(next_raw))) break;
+        // The pending entry, which may or may not be on the list yet, is handled last.
+        if (entry != pending)
+            robust_futex_died(words, memory, (uint64_t)((int64_t)entry + head.futex_offset), tid, (int)(entry_raw & 1u), 0);
+        entry_raw = next_raw;
+    }
+    if (pending)
+        robust_futex_died(words, memory, (uint64_t)((int64_t)pending + head.futex_offset), tid,
+                          (int)(head.list_op_pending & 1u), 1);
+}
+
 int64_t kernel_futex_op_tid(KernelFutexTable *table, const GuestMemory *memory,
                             const uint64_t args[6], const KernelFutexHooks *hooks, uint32_t tid) {
     if (!table->initialized) return -LINUX_ENOSYS;
@@ -413,12 +578,13 @@ int64_t kernel_futex_op_tid(KernelFutexTable *table, const GuestMemory *memory,
     int is_wake    = (cmd == KERNEL_FUTEX_WAKE || cmd == KERNEL_FUTEX_WAKE_BITSET);
     int is_requeue = (cmd == KERNEL_FUTEX_REQUEUE || cmd == KERNEL_FUTEX_CMP_REQUEUE);
     int is_wake_op = (cmd == KERNEL_FUTEX_WAKE_OP);
-    int is_lock_pi = (cmd == KERNEL_FUTEX_LOCK_PI || cmd == KERNEL_FUTEX_LOCK_PI2 || cmd == KERNEL_FUTEX_TRYLOCK_PI);
-    int is_unlock_pi = (cmd == KERNEL_FUTEX_UNLOCK_PI);
-    if (!is_wait && !is_wake && !is_requeue && !is_wake_op && !is_lock_pi && !is_unlock_pi)
-        return -LINUX_ENOSYS;
-    if (realtime && cmd != KERNEL_FUTEX_WAIT_BITSET && cmd != KERNEL_FUTEX_LOCK_PI && cmd != KERNEL_FUTEX_LOCK_PI2)
-        return -LINUX_ENOSYS;
+    if (kernel_futex_is_pi(op)) {
+        KernelFutexWords words;
+        kernel_futex_table_words(&words, table, hooks, 0);
+        return kernel_futex_pi(&words, NULL, memory, args, tid, NULL);
+    }
+    if (!is_wait && !is_wake && !is_requeue && !is_wake_op) return -LINUX_ENOSYS;
+    if (realtime && cmd != KERNEL_FUTEX_WAIT_BITSET) return -LINUX_ENOSYS;
 
     uint32_t mask = (cmd == KERNEL_FUTEX_WAIT_BITSET || cmd == KERNEL_FUTEX_WAKE_BITSET)
                         ? (uint32_t)args[5]
@@ -426,118 +592,9 @@ int64_t kernel_futex_op_tid(KernelFutexTable *table, const GuestMemory *memory,
     if ((address & 3u) || !mask) return -LINUX_EINVAL;
     const uint32_t *word = NULL;
     if (!is_wake && !is_wake_op) {
-        unsigned req_access = (is_lock_pi || is_unlock_pi) ? (GUEST_READ | GUEST_WRITE) : GUEST_READ;
-        if (guest_memory_prefix(memory, (GuestAddress){address}, sizeof(uint32_t), req_access) != sizeof(uint32_t))
+        if (guest_memory_prefix(memory, (GuestAddress){address}, sizeof(uint32_t), GUEST_READ) != sizeof(uint32_t))
             return -LINUX_EFAULT;
         word = (const uint32_t *)guest_memory_data(memory, address);
-    }
-
-    if (is_unlock_pi) {
-        uint32_t *mword = (uint32_t *)guest_memory_data(memory, address);
-        uint32_t cur_b = futex_hash(address);
-        KernelFutexBucket *bucket = &table->buckets[cur_b];
-        bucket_lock(bucket);
-        uint32_t uval = __atomic_load_n(mword, __ATOMIC_SEQ_CST);
-        if ((uval & KERNEL_FUTEX_TID_MASK) != (tid & KERNEL_FUTEX_TID_MASK)) {
-            bucket_unlock(bucket);
-            return -LINUX_EPERM;
-        }
-        KernelFutexWaiter *first = NULL;
-        int more = 0;
-        for (KernelFutexWaiter *w = bucket->head; w; w = w->next) {
-            if (!w->woken && w->address == address && w->pi) {
-                if (!first) first = w;
-                else { more = 1; break; }
-            }
-        }
-        if (first) {
-            uint32_t nval = (first->tid & KERNEL_FUTEX_TID_MASK) | (more ? KERNEL_FUTEX_WAITERS : 0u);
-            __atomic_store_n(mword, nval, __ATOMIC_SEQ_CST);
-            first->woken = 1;
-            bucket_unlink(bucket, first);
-            kernel_blocker_signal(&first->blocker, 0);
-        } else {
-            __atomic_store_n(mword, 0u, __ATOMIC_SEQ_CST);
-        }
-        bucket_unlock(bucket);
-        return 0;
-    }
-
-    if (is_lock_pi) {
-        uint32_t *mword = (uint32_t *)guest_memory_data(memory, address);
-        uint32_t my_tid = tid & KERNEL_FUTEX_TID_MASK;
-        if (!my_tid) my_tid = 1;
-        int pi_realtime = (cmd == KERNEL_FUTEX_LOCK_PI) ? 1 : realtime;
-        KernelTimespec deadline = {0, 0};
-        int has_timeout = (cmd != KERNEL_FUTEX_TRYLOCK_PI && args[3] != 0);
-        if (has_timeout) {
-            int err = parse_deadline(memory, args[3], 1, pi_realtime, &deadline);
-            if (err) return err;
-        }
-        uint32_t cur_b = futex_hash(address);
-        KernelFutexBucket *bucket = &table->buckets[cur_b];
-        bucket_lock(bucket);
-        for (;;) {
-            uint32_t uval = __atomic_load_n(mword, __ATOMIC_SEQ_CST);
-            uint32_t owner = uval & KERNEL_FUTEX_TID_MASK;
-            if (owner == my_tid) {
-                bucket_unlock(bucket);
-                return -LINUX_EDEADLK;
-            }
-            if (owner == 0) {
-                int has_other = 0;
-                for (KernelFutexWaiter *w = bucket->head; w; w = w->next)
-                    if (!w->woken && w->address == address && w->pi) { has_other = 1; break; }
-                uint32_t nval = my_tid | (uval & KERNEL_FUTEX_OWNER_DIED) |
-                                (has_other ? KERNEL_FUTEX_WAITERS : 0u);
-                if (__atomic_compare_exchange_n(mword, &uval, nval, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
-                    bucket_unlock(bucket);
-                    return 0;
-                }
-                continue;
-            }
-            if (cmd == KERNEL_FUTEX_TRYLOCK_PI) {
-                bucket_unlock(bucket);
-                return -LINUX_EAGAIN;
-            }
-            if (!(uval & KERNEL_FUTEX_WAITERS)) {
-                if (!__atomic_compare_exchange_n(mword, &uval, uval | KERNEL_FUTEX_WAITERS, 0,
-                                                 __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
-                    continue;
-            }
-            break;
-        }
-        KernelFutexWaiter waiter = {
-            .address = address, .private_key = private_key, .mask = UINT32_MAX,
-            .tid = my_tid, .linked = 0, .woken = 0, .interrupted = 0, .pi = 1,
-        };
-        atomic_init(&waiter.bucket_idx, cur_b);
-        kernel_blocker_init(&waiter.blocker);
-        bucket_append(bucket, &waiter);
-        if (hooks && hooks->unlock_before_sleep) hooks->unlock_before_sleep(hooks->ctx);
-        // Signals do not end this wait. Linux interrupts FUTEX_LOCK_PI but restarts it after the
-        // handler whatever the handler's flags (ERESTARTNOINTR), so the caller never sees EINTR;
-        // GuestAbi.restart_kind cannot say that for one futex command, and libc takes an EINTR
-        // here for having the lock. Signals for this thread wait until it has the lock or the
-        // timeout passes.
-        int wait_err = sleep_waiter(table, &waiter, &cur_b, has_timeout ? &deadline : NULL, pi_realtime, 0);
-        int got_lock = waiter.woken;
-        if (!got_lock) {
-            // If no more PI waiters remain, clear FUTEX_WAITERS if still held by someone else.
-            int any = 0;
-            for (KernelFutexWaiter *w = bucket->head; w; w = w->next)
-                if (!w->woken && w->address == address && w->pi) { any = 1; break; }
-            if (!any) {
-                uint32_t uval = __atomic_load_n(mword, __ATOMIC_SEQ_CST);
-                if ((uval & KERNEL_FUTEX_WAITERS) && (uval & KERNEL_FUTEX_TID_MASK) != my_tid)
-                    __atomic_compare_exchange_n(mword, &uval, uval & ~KERNEL_FUTEX_WAITERS, 0,
-                                                __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
-            }
-        }
-        bucket_unlock(bucket);
-        kernel_blocker_destroy(&waiter.blocker);
-        if (hooks && hooks->lock_after_sleep) hooks->lock_after_sleep(hooks->ctx);
-        return got_lock ? 0 : wait_err;
     }
 
     if (is_wake) {
@@ -619,42 +676,8 @@ int64_t kernel_futex_op_tid(KernelFutexTable *table, const GuestMemory *memory,
         if (err) return err;
     }
 
-    uint32_t cur_b = futex_hash(address);
-    bucket_lock(&table->buckets[cur_b]);
-    if (__atomic_load_n(word, __ATOMIC_SEQ_CST) != (uint32_t)args[2]) {
-        bucket_unlock(&table->buckets[cur_b]);
-        return -LINUX_EAGAIN;
-    }
-
-    KernelFutexWaiter waiter = {
-        .address     = address,
-        .private_key = private_key,
-        .mask        = mask,
-        .tid         = tid,
-        .linked      = 0,
-        .woken       = 0,
-        .interrupted = 0,
-        .pi          = 0,
-    };
-    atomic_init(&waiter.bucket_idx, cur_b);
-    kernel_blocker_init(&waiter.blocker);
-    bucket_append(&table->buckets[cur_b], &waiter);
-
-    // Release outer lock AFTER enqueuing waiter under bucket lock (strictly outer -> bucket order).
-    if (hooks && hooks->unlock_before_sleep) hooks->unlock_before_sleep(hooks->ctx);
-
-    // A signal the thread can take ends the wait with EINTR, as in Linux. Linux restarts an
-    // untimed wait after a handler with SA_RESTART (ERESTARTSYS) and a timed one never
-    // (ERESTART_RESTARTBLOCK); restart_kind gives futex the former for both, so a relative
-    // timeout can start again from its full length: a late wake-up, which callers tolerate.
-    int wait_err = sleep_waiter(table, &waiter, &cur_b, has_timeout ? &deadline : NULL, realtime, 1);
-    bucket_unlock(&table->buckets[cur_b]);
-    kernel_blocker_destroy(&waiter.blocker);
-
-    // Re-acquire outer lock ONLY AFTER releasing bucket lock (no lock-order inversion).
-    if (hooks && hooks->lock_after_sleep) hooks->lock_after_sleep(hooks->ctx);
-
-    return wait_err;
+    return wait_word(table, word, address, (uint32_t)args[2], mask, tid, has_timeout ? &deadline : NULL, realtime,
+                     hooks, 1);
 }
 
 int64_t kernel_futex_op(KernelFutexTable *table, const GuestMemory *memory,

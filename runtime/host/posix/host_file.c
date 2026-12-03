@@ -32,6 +32,9 @@ typedef struct {
     struct dirent pending;
     long pending_next;
     int has_pending;
+    // Linux: which terminal it is (file_terminal), once looked at.
+    int terminal_known, master;
+    uint32_t terminal;
 } HostFile;
 
 static int64_t result_of(int64_t value) { return value < 0 ? -(int64_t)linux_errno_from_posix(errno) : value; }
@@ -145,6 +148,35 @@ static int64_t file_ioctl(void *object, uint32_t request, void *argument) {
     return result_of(ioctl(file->fd, request, argument));
 #else
     return -LINUX_ENOTTY;
+#endif
+}
+
+// A Linux host's terminals: the process table keeps their job control by the guest's groups and
+// sessions (core/sys_process.h), the host's never change. A terminal's id is its device number as
+// Linux encodes it (new_encode_dev), a pseudo-terminal master's its replica's, /dev/pts/N.
+static uint32_t file_terminal(void *object, int *master) {
+    HostFile *file = object;
+#ifdef __linux__
+    if (!__atomic_load_n(&file->terminal_known, __ATOMIC_ACQUIRE)) {
+        enum { PTMX_MAJOR = 5, PTMX_MINOR = 2, PTS_MAJOR = 136 };
+        struct stat status;
+        unsigned pty = 0;
+        uint32_t id = 0;
+        if (!fstat(file->fd, &status) && S_ISCHR(status.st_mode) && isatty(file->fd)) {
+            unsigned major_number = major(status.st_rdev), minor_number = minor(status.st_rdev);
+            file->master = major_number == PTMX_MAJOR && minor_number == PTMX_MINOR;
+            if (file->master && !ioctl(file->fd, TIOCGPTN, &pty)) major_number = PTS_MAJOR, minor_number = pty;
+            id = (minor_number & 0xff) | (major_number << 8) | ((minor_number & ~0xffu) << 12);
+        }
+        file->terminal = id;
+        __atomic_store_n(&file->terminal_known, 1, __ATOMIC_RELEASE);
+    }
+    *master = file->master;
+    return file->terminal;
+#else
+    (void)file;
+    *master = 0;
+    return 0;
 #endif
 }
 
@@ -482,6 +514,7 @@ const KernelFileOps host_file_ops = {
     .getdents = file_getdents,
     .ftruncate = file_ftruncate,
     .ioctl = file_ioctl,
+    .terminal = file_terminal,
     .set_flags = file_set_flags,
     .get_flags = file_get_flags,
     .stat = file_stat,

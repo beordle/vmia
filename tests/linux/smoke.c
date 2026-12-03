@@ -13,6 +13,7 @@
 //                    RDRAND) and print what they return, for tests/linux/run.sh to compare
 //   smoke child X    print "child X" and exit with status 3 when the thread is the process's first
 //                    (4 when not): what the process checks execute
+//   smoke pause      wait for a signal: a program other processes look at in /proc
 //   smoke overlay    run the checks of a root file system that is an overlay (core/fs/overlayfs.h)
 //                    over the lower layer "smoke overlay-lower" makes; they change the overlay
 //   smoke overlay-lower DIR
@@ -23,6 +24,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <linux/futex.h>
 #include <poll.h>
 #include <pthread.h>
 #include <setjmp.h>
@@ -36,14 +38,18 @@
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/file.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/random.h>
 #include <sys/select.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/syscall.h>
+#include <sys/uio.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
+#include <termios.h>
 #include <time.h>
 #include <ucontext.h>
 #include <unistd.h>
@@ -360,6 +366,140 @@ static void check_filesystem(void) {
     report("dotdot-root", chdir("/../..") == 0 && getcwd(cwd, sizeof(cwd)) && !strcmp(cwd, "/"), ".. above /");
 }
 
+// The older and vectored file calls, made directly: utime, utimes, futimesat, the old getdents, preadv,
+// pwritev, preadv2, pwritev2 and fchmodat2.
+#ifndef SYS_fchmodat2
+#define SYS_fchmodat2 452
+#endif
+#ifndef RWF_HIPRI
+#define RWF_HIPRI 1
+#define RWF_DSYNC 2
+#endif
+
+// The old getdents's records in `buffer`: whether it lists `name` with type `type`, and how many.
+static int old_dirents_list(const char *buffer, long length, const char *name, unsigned char type, int *count) {
+    int found = 0;
+    *count = 0;
+    for (long at = 0; at < length;) {
+        unsigned short size;
+        memcpy(&size, buffer + at + 16, sizeof(size));
+        if (size < 20 || at + size > length) return 0;
+        found |= !strcmp(buffer + at + 18, name) && (unsigned char)buffer[at + size - 1] == type;
+        ++*count;
+        at += size;
+    }
+    return found;
+}
+
+static void check_old_file_calls(void) {
+    char base[] = "/tmp/smoke-calls.XXXXXX", path[64], link_path[64];
+    report("calls-mkdtemp", mkdtemp(base) != NULL, "mkdtemp below /tmp");
+    snprintf(path, sizeof(path), "%s/file", base);
+    snprintf(link_path, sizeof(link_path), "%s/link", base);
+    int fd = open(path, O_RDWR | O_CREAT, 0644);
+    report("calls-create", fd >= 0 && write(fd, "hello world", 11) == 11 && symlink("file", link_path) == 0,
+           "the file and a link to it");
+    struct stat status;
+
+    long times[2] = {100, 200};
+    report("utime", syscall(SYS_utime, path, times) == 0 && stat(path, &status) == 0 && status.st_atime == 100 &&
+                    status.st_mtim.tv_sec == 200 && status.st_mtim.tv_nsec == 0, "utime");
+    time_t now = time(NULL);
+    report("utime-now", syscall(SYS_utime, path, NULL) == 0 && stat(path, &status) == 0 &&
+                        status.st_mtime >= now - 5, "utime with no times");
+    errno = 0;
+    report("utime-missing", syscall(SYS_utime, "/definitely/missing", times) == -1 && errno == ENOENT,
+           "expected ENOENT");
+    struct timeval values[2] = {{300, 5}, {400, 999999}};
+    report("utimes", syscall(SYS_utimes, path, values) == 0 && stat(path, &status) == 0 &&
+                     status.st_atim.tv_nsec == 5000 && status.st_mtim.tv_sec == 400 &&
+                     status.st_mtim.tv_nsec == 999999000, "utimes");
+    int directory = open(base, O_RDONLY | O_DIRECTORY);
+    values[0].tv_sec = 500;
+    report("futimesat", syscall(SYS_futimesat, directory, "file", values) == 0 && stat(path, &status) == 0 &&
+                        status.st_atime == 500 && status.st_mtime == 400, "futimesat relative to a directory");
+    values[1].tv_usec = 1000000;
+    errno = 0;
+    report("utimes-invalid", syscall(SYS_utimes, path, values) == -1 && errno == EINVAL, "expected EINVAL");
+    errno = 0;
+    report("utimes-fault", syscall(SYS_utimes, path, (void *)16) == -1 && errno == EFAULT, "expected EFAULT");
+
+    char entries[1024];
+    long length = directory >= 0 ? syscall(SYS_getdents, directory, entries, sizeof(entries)) : -1;
+    int count = 0;
+    report("getdents-old", length > 0 && old_dirents_list(entries, length, "file", DT_REG, &count) &&
+                           old_dirents_list(entries, length, ".", DT_DIR, &count) &&
+                           old_dirents_list(entries, length, "link", DT_LNK, &count) && count == 4,
+           "the old getdents's records");
+    report("getdents-old-end", directory >= 0 && syscall(SYS_getdents, directory, entries, sizeof(entries)) == 0,
+           "end of the directory");
+    errno = 0;
+    report("getdents-old-notdir", syscall(SYS_getdents, fd, entries, sizeof(entries)) == -1 && errno == ENOTDIR,
+           "expected ENOTDIR");
+    errno = 0;
+    report("getdents-old-badf", syscall(SYS_getdents, 999, entries, sizeof(entries)) == -1 && errno == EBADF,
+           "expected EBADF");
+    if (directory >= 0) close(directory);
+
+    char first[5] = {0}, second[7] = {0};
+    struct iovec parts[2] = {{first, 5}, {second, 6}};
+    lseek(fd, 3, SEEK_SET);
+    report("preadv", syscall(SYS_preadv, fd, parts, 2, 0L, 0L) == 11 && !memcmp(first, "hello", 5) &&
+                     !strcmp(second, " world") && lseek(fd, 0, SEEK_CUR) == 3, "preadv, the offset untouched");
+    struct iovec patch[2] = {{"W", 1}, {"ORLD", 4}};
+    char text[16] = {0};
+    report("pwritev", syscall(SYS_pwritev, fd, patch, 2, 6L, 0L) == 5 && pread(fd, text, 11, 0) == 11 &&
+                      !strcmp(text, "hello WORLD") && lseek(fd, 0, SEEK_CUR) == 3, "pwritev");
+    errno = 0;
+    report("preadv-negative", syscall(SYS_preadv, fd, parts, 2, -1L, 0L) == -1 && errno == EINVAL, "expected EINVAL");
+    int ends[2];
+    errno = 0;
+    report("preadv-pipe", pipe(ends) == 0 && syscall(SYS_preadv, ends[0], parts, 1, 0L, 0L) == -1 && errno == ESPIPE,
+           "expected ESPIPE");
+    close(ends[0]);
+    close(ends[1]);
+    errno = 0;
+    report("preadv-badf", syscall(SYS_preadv, 999, parts, 1, 0L, 0L) == -1 && errno == EBADF, "expected EBADF");
+    errno = 0;
+    report("preadv-count", syscall(SYS_preadv, fd, parts, 1025, 0L, 0L) == -1 && errno == EINVAL, "expected EINVAL");
+    // The v2 forms: offset -1 is the file's own, which moves; RWF_* flags.
+    memset(first, 0, sizeof(first));
+    struct iovec one = {first, 3};
+    report("preadv2", syscall(SYS_preadv2, fd, &one, 1, -1L, 0L, 0) == 3 && !memcmp(first, "lo ", 3) &&
+                      lseek(fd, 0, SEEK_CUR) == 6, "preadv2 at the file's offset");
+    report("preadv2-offset", syscall(SYS_preadv2, fd, &one, 1, 0L, 0L, RWF_HIPRI) == 3 && !memcmp(first, "hel", 3) &&
+                             lseek(fd, 0, SEEK_CUR) == 6, "preadv2 at an offset, RWF_HIPRI");
+    struct iovec tail = {"!", 1};
+    report("pwritev2", syscall(SYS_pwritev2, fd, &tail, 1, 11L, 0L, RWF_DSYNC) == 1 && pread(fd, text, 12, 0) == 12 &&
+                       !memcmp(text, "hello WORLD!", 12), "pwritev2 with RWF_DSYNC");
+    errno = 0;
+    report("preadv2-flags", syscall(SYS_preadv2, fd, &one, 1, 0L, 0L, 0x40000000) == -1 && errno == EOPNOTSUPP,
+           "expected EOPNOTSUPP");
+
+    report("fchmodat2", syscall(SYS_fchmodat2, AT_FDCWD, path, 0604, 0) == 0 && stat(path, &status) == 0 &&
+                        (status.st_mode & 07777) == 0604, "fchmodat2");
+    report("fchmodat2-nofollow", syscall(SYS_fchmodat2, AT_FDCWD, path, 0600, AT_SYMLINK_NOFOLLOW) == 0 &&
+                                 stat(path, &status) == 0 && (status.st_mode & 07777) == 0600,
+           "fchmodat2 of a file with AT_SYMLINK_NOFOLLOW");
+    errno = 0;
+    report("fchmodat2-link", syscall(SYS_fchmodat2, AT_FDCWD, link_path, 0600, AT_SYMLINK_NOFOLLOW) == -1 &&
+                             errno == EOPNOTSUPP, "expected EOPNOTSUPP for a link");
+    report("fchmodat2-empty", syscall(SYS_fchmodat2, fd, "", 0640, AT_EMPTY_PATH) == 0 && stat(path, &status) == 0 &&
+                              (status.st_mode & 07777) == 0640, "fchmodat2 of the open file");
+    errno = 0;
+    report("fchmodat2-flags", syscall(SYS_fchmodat2, AT_FDCWD, path, 0600, 1) == -1 && errno == EINVAL,
+           "expected EINVAL");
+    errno = 0;
+    report("fchmodat2-missing", syscall(SYS_fchmodat2, AT_FDCWD, "/definitely/missing", 0600, 0) == -1 &&
+                                errno == ENOENT, "expected ENOENT");
+    // fchmodat has no flags: whatever its fourth register holds does not count.
+    report("fchmodat-noflags", syscall(SYS_fchmodat, AT_FDCWD, path, 0644, 0x5a5a) == 0 && stat(path, &status) == 0 &&
+                               (status.st_mode & 07777) == 0644, "fchmodat with junk after its arguments");
+
+    if (fd >= 0) close(fd);
+    report("calls-cleanup", unlink(link_path) == 0 && unlink(path) == 0 && rmdir(base) == 0, "removing the files");
+}
+
 static void check_time(void) {
     struct timespec start, end, rest = {0, 10 * 1000 * 1000};
     report("clock-gettime", clock_gettime(CLOCK_MONOTONIC, &start) == 0, "vDSO clock_gettime");
@@ -431,6 +571,206 @@ static int exit_status(pid_t pid) {
     return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
 }
 
+// ---- Futexes whose words hold tids -------------------------------------------------------------
+//
+// A PI futex's word and a robust mutex's word hold their owner's tid as gettid gives it: the
+// kernel must read them as the process's own ids, whatever they are to the host.
+
+enum { NO_SUCH_TID = 0x3ffffff0 }; // above any pid_max
+
+static void sleep_ms(int ms);
+
+static long futex_call(uint32_t *word, int op, uint32_t value) {
+    return syscall(SYS_futex, word, op, value, NULL, NULL, 0);
+}
+
+static uint32_t pi_word;
+static volatile long pi_contender;
+
+static void *take_pi_word(void *argument) {
+    (void)argument;
+    pi_contender = syscall(SYS_gettid);
+    long taken = futex_call(&pi_word, FUTEX_LOCK_PI_PRIVATE, 0);
+    uint32_t owner = __atomic_load_n(&pi_word, __ATOMIC_SEQ_CST) & FUTEX_TID_MASK;
+    long freed = futex_call(&pi_word, FUTEX_UNLOCK_PI_PRIVATE, 0);
+    return (void *)(intptr_t)(!taken && owner == (uint32_t)pi_contender && !freed);
+}
+
+static pthread_mutex_t pi_lock;
+static long pi_counter;
+
+static void *count_under_pi(void *argument) {
+    (void)argument;
+    for (int i = 0; i < ROUNDS; ++i) {
+        pthread_mutex_lock(&pi_lock);
+        ++pi_counter;
+        pthread_mutex_unlock(&pi_lock);
+    }
+    return NULL;
+}
+
+static pthread_mutex_t robust_lock;
+
+static void *lock_and_end(void *mutex) { return (void *)(intptr_t)pthread_mutex_lock(mutex); }
+
+// Whether a robust mutex reports its owner's death, and is usable again once made consistent.
+static int owner_died(pthread_mutex_t *mutex) {
+    if (pthread_mutex_lock(mutex) != EOWNERDEAD || pthread_mutex_consistent(mutex)) return 0;
+    if (pthread_mutex_unlock(mutex) || pthread_mutex_lock(mutex)) return 0;
+    return !pthread_mutex_unlock(mutex);
+}
+
+static void *read_robust_head(void *head) {
+    void *other = NULL;
+    size_t size = 0;
+    long got = syscall(SYS_get_robust_list, getpid(), &other, &size);
+    return (void *)(intptr_t)(!got && other == *(void **)head && size == 24);
+}
+
+static void check_futexes(void) {
+    uint32_t self = (uint32_t)syscall(SYS_gettid);
+    void *head;
+    size_t size;
+    // The owner's tid decides: our own (EDEADLK), no thread at all (ESRCH), not ours to free (EPERM).
+    pi_word = self;
+    report("pi-futex-deadlock", futex_call(&pi_word, FUTEX_LOCK_PI_PRIVATE, 0) == -1 && errno == EDEADLK, "EDEADLK");
+    pi_word = NO_SUCH_TID;
+    report("pi-futex-no-owner", futex_call(&pi_word, FUTEX_LOCK_PI_PRIVATE, 0) == -1 && errno == ESRCH, "ESRCH");
+    report("pi-futex-not-owner", futex_call(&pi_word, FUTEX_UNLOCK_PI_PRIVATE, 0) == -1 && errno == EPERM, "EPERM");
+    // Contended: the waiter marks the word, and the unlock hands it over.
+    pi_word = self;
+    pthread_t thread;
+    void *result = NULL;
+    int waited = !pthread_create(&thread, NULL, take_pi_word, NULL);
+    for (int i = 0; waited && i < 5000 && !(__atomic_load_n(&pi_word, __ATOMIC_SEQ_CST) & FUTEX_WAITERS); ++i)
+        sleep_ms(1);
+    waited = waited && (pi_word & FUTEX_WAITERS) && (pi_word & FUTEX_TID_MASK) == self;
+    long freed = futex_call(&pi_word, FUTEX_UNLOCK_PI_PRIVATE, 0);
+    if (waited) pthread_join(thread, &result);
+    report("pi-futex-handoff", waited && !freed && result && !pi_word, "the waiter did not take the word");
+
+    // A priority-inheritance mutex that four threads contend for.
+    pthread_mutexattr_t attributes;
+    pthread_mutexattr_init(&attributes);
+    int made = !pthread_mutexattr_setprotocol(&attributes, PTHREAD_PRIO_INHERIT) &&
+               !pthread_mutex_init(&pi_lock, &attributes);
+    pthread_t threads[THREADS];
+    int created = 0;
+    for (int i = 0; made && i < THREADS; ++i) created += !pthread_create(&threads[i], NULL, count_under_pi, NULL);
+    for (int i = 0; i < created; ++i) pthread_join(threads[i], NULL);
+    report("pi-mutex", made && created == THREADS && pi_counter == THREADS * ROUNDS, "lost increments");
+
+    // A robust mutex whose owner thread ends.
+    pthread_mutexattr_init(&attributes);
+    made = !pthread_mutexattr_setrobust(&attributes, PTHREAD_MUTEX_ROBUST) &&
+           !pthread_mutex_init(&robust_lock, &attributes);
+    result = (void *)(intptr_t)-1;
+    if (made && !pthread_create(&thread, NULL, lock_and_end, &robust_lock)) pthread_join(thread, &result);
+    report("robust-mutex-thread", made && !result && owner_died(&robust_lock), "no EOWNERDEAD");
+
+    // A process-shared robust mutex in shared memory, whose owner process a signal ends.
+    pthread_mutex_t *shared = mmap(NULL, sizeof(*shared), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    pthread_mutexattr_init(&attributes);
+    pthread_mutexattr_setpshared(&attributes, PTHREAD_PROCESS_SHARED);
+    pthread_mutexattr_setrobust(&attributes, PTHREAD_MUTEX_ROBUST);
+    int ends[2];
+    made = shared != MAP_FAILED && !pthread_mutex_init(shared, &attributes) && !pipe(ends);
+    pid_t pid = made ? fork() : -1;
+    if (pid == 0) {
+        char locked = pthread_mutex_lock(shared) == 0;
+        if (write(ends[1], &locked, 1) != 1) _exit(1);
+        for (;;) pause();
+    }
+    char locked = 0;
+    int held = pid > 0 && read(ends[0], &locked, 1) == 1 && locked;
+    if (pid > 0) kill(pid, SIGTERM);
+    int status = exit_status(pid);
+    report("robust-mutex-process", held && status == 128 + SIGTERM && owner_died(shared), "no EOWNERDEAD");
+    if (made) {
+        close(ends[0]);
+        close(ends[1]);
+    }
+    if (shared != MAP_FAILED) munmap(shared, sizeof(*shared));
+
+    // get_robust_list: the calling thread's, and another thread's by its tid. (musl registers the
+    // list once the thread takes a process-shared robust mutex.)
+    static pthread_mutex_t registering;
+    pthread_mutexattr_init(&attributes);
+    pthread_mutexattr_setpshared(&attributes, PTHREAD_PROCESS_SHARED);
+    pthread_mutexattr_setrobust(&attributes, PTHREAD_MUTEX_ROBUST);
+    if (!pthread_mutex_init(&registering, &attributes) && !pthread_mutex_lock(&registering))
+        pthread_mutex_unlock(&registering);
+    head = NULL;
+    size = 0;
+    int listed = !syscall(SYS_get_robust_list, 0, &head, &size) && head && size == 24;
+    result = NULL;
+    if (listed && !pthread_create(&thread, NULL, read_robust_head, &head)) pthread_join(thread, &result);
+    int missing = syscall(SYS_get_robust_list, NO_SUCH_TID, &head, &size) == -1 && errno == ESRCH;
+    report("get-robust-list", listed && result && missing, "get_robust_list");
+}
+
+// ---- Terminal job control ----------------------------------------------------------------------
+
+// In a new session on the pseudo-terminal's replica `name`, as its controlling terminal: the
+// foreground group moves to another group and back, which only the session's groups may be, and a
+// background read fails. Tells the parent (`to`) the other group while it is the foreground one,
+// and waits for its word (`from`) to go on. Exits with 0 when every check held.
+static _Noreturn void terminal_session(const char *name, int to, int from) {
+    int ok = setsid() == getpid();
+    int replica = open(name, O_RDWR | O_NOCTTY);
+    ok = ok && replica >= 0 && !ioctl(replica, TIOCSCTTY, 0);
+    ok = ok && tcgetpgrp(replica) == getpid() && tcgetsid(replica) == getpid();
+    pid_t other = fork();
+    if (other == 0) {
+        setpgid(0, 0);
+        for (;;) pause();
+    }
+    setpgid(other, other);
+    ok = ok && other > 0 && !tcsetpgrp(replica, other) && tcgetpgrp(replica) == other;
+    int32_t group = (int32_t)other;
+    char go;
+    ok = ok && write(to, &group, sizeof(group)) == sizeof(group) && read(from, &go, 1) == 1;
+    // In the background now: a read with SIGTTIN ignored fails; a change with SIGTTOU blocked is
+    // allowed, to a group of the session only.
+    signal(SIGTTIN, SIG_IGN);
+    char byte;
+    ok = ok && read(replica, &byte, 1) == -1 && errno == EIO;
+    sigset_t ttou;
+    sigemptyset(&ttou);
+    sigaddset(&ttou, SIGTTOU);
+    sigprocmask(SIG_BLOCK, &ttou, NULL);
+    ok = ok && tcsetpgrp(replica, NO_SUCH_TID) == -1 && errno == ESRCH;
+    ok = ok && !tcsetpgrp(replica, getpid()) && tcgetpgrp(replica) == getpid();
+    kill(other, SIGKILL);
+    waitpid(other, NULL, 0);
+    _exit(ok ? 0 : 1);
+}
+
+static void check_terminal(void) {
+    int controller = posix_openpt(O_RDWR | O_NOCTTY);
+    const char *name = controller >= 0 && !grantpt(controller) && !unlockpt(controller) ? ptsname(controller) : NULL;
+    if (!name) {
+        printf("skip terminal-job-control: no pseudo-terminals (errno %d)\n", errno);
+        if (controller >= 0) close(controller);
+        return;
+    }
+    int up[2], down[2];
+    if (pipe(up) || pipe(down)) {
+        report("terminal-job-control", 0, "pipe");
+        return;
+    }
+    pid_t pid = fork();
+    if (pid == 0) terminal_session(name, up[1], down[0]);
+    // From the master: the replica's foreground group, as the session's own ids give it.
+    int32_t group = 0;
+    int seen = read(up[0], &group, sizeof(group)) == sizeof(group) && tcgetpgrp(controller) == group;
+    pid_t session = seen ? tcgetsid(controller) : -1;
+    int status = write(down[1], "g", 1) == 1 ? exit_status(pid) : -1;
+    report("terminal-job-control", seen && session == pid && status == 0, "tcsetpgrp, tcgetpgrp or a background read");
+    close(up[0]), close(up[1]), close(down[0]), close(down[1]);
+    close(controller);
+}
+
 static void check_processes(void) {
     int ends[2];
     char text[8] = {0};
@@ -491,6 +831,185 @@ static void check_processes(void) {
     spawned = posix_spawn(&pid, "/does/not/exist", NULL, NULL, missing, environ);
     if (!spawned) exit_status(pid);
     report("posix-spawn-missing", spawned == ENOENT, "posix_spawn did not report ENOENT");
+
+    // sigqueue names its sender by the pid the receiver knows it by. (SIGUSR2 is ignored here.)
+    // The child says when it waits, so that the signal does not race its start.
+    sigset_t usr1, previous;
+    sigemptyset(&usr1);
+    sigaddset(&usr1, SIGUSR1);
+    sigprocmask(SIG_BLOCK, &usr1, &previous);
+    int started[2];
+    if (pipe(started)) started[0] = started[1] = -1;
+    pid = fork();
+    if (pid == 0) {
+        siginfo_t info;
+        int taken = write(started[1], "w", 1) == 1 && sigwaitinfo(&usr1, &info) == SIGUSR1;
+        _exit(taken && info.si_code == SI_QUEUE && info.si_pid == getppid() && info.si_value.sival_int == 42 ? 0 : 1);
+    }
+    char started_byte;
+    int queued = pid > 0 && read(started[0], &started_byte, 1) == 1 &&
+                 !sigqueue(pid, SIGUSR1, (union sigval){.sival_int = 42});
+    report("sigqueue-sender", queued && exit_status(pid) == 0, "si_pid of sigqueue");
+    close(started[0]);
+    close(started[1]);
+    sigprocmask(SIG_SETMASK, &previous, NULL);
+}
+
+// ---- Other processes in /proc --------------------------------------------------------------------
+
+// The bytes of the file at `path`, NULs included; -1 when it does not open or read.
+static ssize_t read_all(const char *path, char *buffer, size_t size) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -1;
+    ssize_t total = 0, length = 0;
+    while (total < (ssize_t)size && (length = read(fd, buffer + total, size - total)) > 0) total += length;
+    close(fd);
+    return length < 0 ? -1 : total;
+}
+
+typedef struct {
+    int pid, ppid, pgrp, session;
+    char state, comm[32];
+} ProcStat;
+
+// /proc/`pid`[/task/`tid`]/stat's leading fields; 0 when it does not read.
+static int proc_stat(pid_t pid, pid_t tid, ProcStat *stat) {
+    char path[64], text[1024];
+    if (tid) snprintf(path, sizeof(path), "/proc/%d/task/%d/stat", pid, tid);
+    else snprintf(path, sizeof(path), "/proc/%d/stat", pid);
+    ssize_t length = read_all(path, text, sizeof(text) - 1);
+    if (length <= 0) return 0;
+    text[length] = 0;
+    char *open = strchr(text, '('), *close = strrchr(text, ')');
+    if (!open || !close || close - open - 1 >= (long)sizeof(stat->comm)) return 0;
+    memcpy(stat->comm, open + 1, close - open - 1);
+    stat->comm[close - open - 1] = 0;
+    stat->pid = atoi(text);
+    return sscanf(close + 1, " %c %d %d %d", &stat->state, &stat->ppid, &stat->pgrp, &stat->session) == 4;
+}
+
+// Waits a while for /proc/`pid`/stat to show `state`.
+static int proc_state_becomes(pid_t pid, char state) {
+    ProcStat stat;
+    for (int tries = 0; tries < 200; ++tries) {
+        if (proc_stat(pid, 0, &stat) && stat.state == state) return 1;
+        struct timespec nap = {0, 10 * 1000000L};
+        nanosleep(&nap, NULL);
+    }
+    return 0;
+}
+
+static void *block_on(void *fd) {
+    char byte;
+    return (void *)(intptr_t)read(*(int *)fd, &byte, 1);
+}
+
+static void check_proc_processes(void) {
+    char own_comm[32] = {0}, own_exe[PATH_MAX] = {0}, path[64], text[256];
+    snprintf(own_comm, sizeof(own_comm), "%s", contents("/proc/self/comm"));
+    own_comm[strcspn(own_comm, "\n")] = 0;
+    report("proc-own-exe", readlink("/proc/self/exe", own_exe, sizeof(own_exe) - 1) > 0, "/proc/self/exe");
+
+    // A child blocked reading a pipe: its own entry in the listing, sleeping, with this process
+    // as its parent and its group and session.
+    int ends[2];
+    if (pipe(ends)) ends[0] = ends[1] = -1;
+    pid_t pid = fork();
+    if (pid == 0) {
+        char byte;
+        _exit(read(ends[0], &byte, 1) == 1 ? 0 : 1);
+    }
+    snprintf(path, sizeof(path), "%d", pid);
+    report("proc-list-child", lists("/proc", path) == 1, "/proc does not list the child");
+    ProcStat stat = {0};
+    report("proc-child-sleeping", proc_state_becomes(pid, 'S'), "the child's state is not S");
+    report("proc-child-stat", proc_stat(pid, 0, &stat) && stat.pid == pid && stat.ppid == getpid() &&
+                              stat.pgrp == getpgrp() && stat.session == getsid(0) && !strcmp(stat.comm, own_comm),
+           "the child's pid, parent, group, session or name");
+    snprintf(path, sizeof(path), "/proc/%d/status", pid);
+    ssize_t length = read_all(path, text, sizeof(text) - 1);
+    if (length < 0) length = 0;
+    text[length] = 0;
+    char expected[64];
+    snprintf(expected, sizeof(expected), "\nPPid:\t%d\n", getpid());
+    report("proc-child-status", strstr(text, expected) != NULL, "the child's status has no PPid line");
+    kill(pid, SIGSTOP);
+    report("proc-child-stopped", proc_state_becomes(pid, 'T'), "a stopped child's state is not T");
+    kill(pid, SIGCONT);
+    report("proc-child-continued", proc_state_becomes(pid, 'S'), "a continued child's state is not S");
+    int written = write(ends[1], "x", 1) == 1;
+    report("proc-child-exit", written && exit_status(pid) == 0, "the child did not read its byte");
+    close(ends[0]);
+    close(ends[1]);
+
+    // A child that runs this program again: the program it runs now.
+    pid = fork();
+    if (pid == 0) {
+        char *pause_argv[] = {"smoke", "pause", NULL};
+        execve("/proc/self/exe", pause_argv, environ);
+        _exit(1);
+    }
+    snprintf(path, sizeof(path), "/proc/%d/cmdline", pid);
+    int shown = 0;
+    for (int tries = 0; tries < 200 && !shown; ++tries) {
+        shown = read_all(path, text, sizeof(text)) == 12 && !memcmp(text, "smoke\0pause\0", 12);
+        if (!shown) nanosleep(&(struct timespec){0, 10 * 1000000L}, NULL);
+    }
+    report("proc-child-cmdline", shown, "the child's command line");
+    // Its name is the last part of the path execve was given; its program, the file that runs.
+    snprintf(path, sizeof(path), "/proc/%d/comm", pid);
+    report("proc-child-comm", !strcmp(contents(path), "exe\n"), "the child's name");
+    char exe[PATH_MAX] = {0};
+    snprintf(path, sizeof(path), "/proc/%d/exe", pid);
+    report("proc-child-exe", readlink(path, exe, sizeof(exe) - 1) > 0 && !strcmp(exe, own_exe),
+           "the child's program");
+    kill(pid, SIGTERM);
+    report("proc-child-term", exit_status(pid) == 128 + SIGTERM, "the child did not end on SIGTERM");
+
+    // A zombie: state Z, no command line; gone once reaped.
+    pid = fork();
+    if (pid == 0) _exit(5);
+    siginfo_t info;
+    int waited = waitid(P_PID, pid, &info, WEXITED | WNOWAIT) == 0;
+    report("proc-zombie", waited && proc_stat(pid, 0, &stat) && stat.state == 'Z' && stat.ppid == getpid(),
+           "a zombie's state is not Z");
+    snprintf(path, sizeof(path), "/proc/%d/cmdline", pid);
+    report("proc-zombie-cmdline", read_all(path, text, sizeof(text)) == 0, "a zombie's command line is not empty");
+    exit_status(pid);
+    snprintf(path, sizeof(path), "/proc/%d/stat", pid);
+    errno = 0;
+    report("proc-reaped", open(path, O_RDONLY) == -1 && errno == ENOENT, "a reaped child's entry remains");
+
+    // This process's threads: each under task/, with the process's count in status.
+    if (pipe(ends)) ends[0] = ends[1] = -1;
+    pthread_t thread;
+    int created = !pthread_create(&thread, NULL, block_on, &ends[0]);
+    int listed = 0, counted = 0;
+    for (int tries = 0; created && tries < 200 && !(listed && counted); ++tries) {
+        DIR *directory = opendir("/proc/self/task");
+        int threads = 0;
+        listed = 0;
+        for (struct dirent *entry; directory && (entry = readdir(directory));) {
+            if (entry->d_name[0] == '.') continue;
+            ++threads;
+            int tid = atoi(entry->d_name);
+            listed |= tid != getpid() && proc_stat(getpid(), tid, &stat) && stat.pid == tid;
+        }
+        if (directory) closedir(directory);
+        char status[2048];
+        length = read_all("/proc/self/status", status, sizeof(status) - 1);
+        status[length > 0 ? length : 0] = 0;
+        counted = threads == 2 && strstr(status, "\nThreads:\t2\n") != NULL;
+        if (!(listed && counted)) nanosleep(&(struct timespec){0, 10 * 1000000L}, NULL);
+    }
+    report("proc-task-list", listed, "/proc/self/task does not list the thread");
+    report("proc-task-count", counted, "status does not count two threads");
+    if (created) {
+        written = write(ends[1], "x", 1) == 1;
+        pthread_join(thread, NULL);
+    }
+    close(ends[0]);
+    close(ends[1]);
 }
 
 // ---- Readiness and locks -------------------------------------------------------------------------
@@ -688,6 +1207,143 @@ static void check_locks(void) {
     close(rw);
     close(ends[0]);
     close(other);
+    unlink(path);
+    rmdir(base);
+}
+
+// ---- Shared file mappings ----------------------------------------------------------------------------
+//
+// MAP_SHARED of a file: what one mapping writes is what read() returns and what another mapping,
+// in this process or another, sees; msync flushes it. The file is below SMOKE_SHARED_DIR, as for
+// the lock checks, so that every process of the test opens the same file.
+
+enum { SHARED_PAGES = 40 }; // more than two 64 KiB granules of 4 KiB pages
+
+// Byte `index` of the file as the checks write it at first.
+static unsigned char shared_pattern(size_t index) { return (unsigned char)(index * 7 + index / 4096); }
+
+// A child that opens the file itself, maps it and reads what the parent wrote, then writes its
+// own bytes through the mapping and with pwrite.
+static int shared_child_writes(const char *path) {
+    int fd = open(path, O_RDWR);
+    unsigned char *map = fd < 0 ? MAP_FAILED : mmap(NULL, 2 * 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (map == MAP_FAILED || memcmp(map, "parent", 6)) return 0;
+    memcpy(map + 4096, "child", 5);
+    return pwrite(fd, "pwrite", 6, 100) == 6 && munmap(map, 2 * 4096) == 0 && close(fd) == 0;
+}
+
+static void check_shared_mappings(void) {
+    const size_t page = 4096, size = SHARED_PAGES * page;
+    const char *shared = getenv("SMOKE_SHARED_DIR");
+    char base[PATH_MAX], path[PATH_MAX + 8];
+    snprintf(base, sizeof(base), "%s/smoke-shm.XXXXXX", shared && *shared ? shared : "/tmp");
+    if (!mkdtemp(base)) {
+        report("shared-directory", 0, "mkdtemp below the shared directory");
+        return;
+    }
+    snprintf(path, sizeof(path), "%s/file", base);
+    static unsigned char contents[SHARED_PAGES * 4096];
+    for (size_t i = 0; i < size; ++i) contents[i] = shared_pattern(i);
+    int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    size_t done = 0;
+    for (ssize_t count = 1; fd >= 0 && done < size && count > 0; done += count > 0 ? (size_t)count : 0)
+        count = write(fd, contents + done, size - done);
+    if (done != size) {
+        report("shared-file", 0, "cannot write the file");
+        return;
+    }
+
+    // Writes through the mapping are the file's, and the file's writes are the mapping's.
+    unsigned char *map = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    char text[8] = {0};
+    int mapped = map != MAP_FAILED && !memcmp(map, contents, size);
+    report("mmap-shared", mapped, "the mapping does not show the file");
+    if (!mapped) return;
+    memcpy(map, "parent", 6);
+    int read_back = pread(fd, text, 6, 0) == 6 && !memcmp(text, "parent", 6);
+    int written = pwrite(fd, "file", 4, 3 * page) == 4 && !memcmp(map + 3 * page, "file", 4);
+    report("mmap-shared-coherent", read_back && written, "mapping and read/write disagree");
+
+    // Another process with a mapping of its own, and the parent's mapping through fork.
+    int child = in_child(shared_child_writes, path);
+    report("mmap-shared-process", child && !memcmp(map + page, "child", 5) && !memcmp(map + 100, "pwrite", 6) &&
+                                      pread(fd, text, 5, page) == 5 && !memcmp(text, "child", 5),
+           "another process's writes");
+    pid_t pid = fork();
+    if (pid == 0) {
+        int saw = !memcmp(map + page, "child", 5);
+        memcpy(map + 2 * page, "forked", 6);
+        _exit(saw ? 0 : 1);
+    }
+    report("mmap-shared-fork", exit_status(pid) == 0 && !memcmp(map + 2 * page, "forked", 6) &&
+                                   pread(fd, text, 6, 2 * page) == 6 && !memcmp(text, "forked", 6),
+           "the fork child's inherited mapping");
+    unsigned char *anonymous = mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    pid = anonymous == MAP_FAILED ? -1 : fork();
+    if (pid == 0) {
+        memcpy(anonymous, "anon", 4);
+        _exit(0);
+    }
+    report("mmap-shared-anonymous-fork", exit_status(pid) == 0 && !memcmp(anonymous, "anon", 4),
+           "shared anonymous memory across fork");
+    if (anonymous != MAP_FAILED) munmap(anonymous, page);
+
+    // msync checks its arguments; MS_SYNC writes the file through, which another descriptor reads.
+    errno = 0;
+    int bad_flags = msync(map, page, MS_ASYNC | MS_SYNC) == -1 && errno == EINVAL;
+    errno = 0;
+    int unaligned = msync(map + 1, page, MS_SYNC) == -1 && errno == EINVAL;
+    memcpy(map + 5 * page, "synced", 6);
+    int synced = msync(map, size, MS_SYNC) == 0 && msync(map, size, MS_ASYNC) == 0;
+    int other = open(path, O_RDONLY);
+    report("msync", bad_flags && unaligned && synced && other >= 0 && pread(other, text, 6, 5 * page) == 6 &&
+                        !memcmp(text, "synced", 6), "msync");
+
+    // A partial munmap: the first 17 pages (past the first 64 KiB) and a page in the middle go;
+    // what stays still is the file's, and the holes are unmapped.
+    int cut = munmap(map, 17 * page) == 0 && munmap(map + 30 * page, page) == 0;
+    errno = 0;
+    int hole = msync(map + 30 * page, page, MS_SYNC) == -1 && errno == ENOMEM;
+    errno = 0;
+    int front = msync(map, page, MS_SYNC) == -1 && errno == ENOMEM;
+    memcpy(map + 29 * page, "before", 6);
+    memcpy(map + 31 * page, "after", 5);
+    int kept = !memcmp(map + 17 * page, contents + 17 * page, 16) && pread(fd, text, 6, 29 * page) == 6 &&
+               !memcmp(text, "before", 6) && pread(fd, text, 5, 31 * page) == 5 && !memcmp(text, "after", 5);
+    report("munmap-shared-partial", cut && hole && front && kept, "what stays of a partly unmapped mapping");
+    munmap(map + 17 * page, size - 17 * page);
+
+    // An offset that is a page but not 64 KiB into the file, and mapping past the end of the file.
+    unsigned char *offset = mmap(NULL, 2 * page, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 9 * page);
+    int at_offset = offset != MAP_FAILED && !memcmp(offset + 1, contents + 9 * page + 1, page - 1) &&
+                    offset[page] == contents[10 * page];
+    if (at_offset) memcpy(offset + page, "offset", 6);
+    report("mmap-shared-offset", at_offset && pread(fd, text, 6, 10 * page) == 6 && !memcmp(text, "offset", 6),
+           "a mapping at a page offset");
+    if (offset != MAP_FAILED) munmap(offset, 2 * page);
+    unsigned char *tail = mmap(NULL, 4 * page, PROT_READ, MAP_SHARED, fd, (SHARED_PAGES - 1) * page);
+    report("mmap-shared-tail", tail != MAP_FAILED && tail[0] == contents[size - page] && munmap(tail, 4 * page) == 0,
+           "a mapping that reaches past the end of the file");
+
+    // A file open for reading only: shared and readable, but never writable.
+    int readonly = open(path, O_RDONLY);
+    errno = 0;
+    int refused = mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_SHARED, readonly, 0) == MAP_FAILED && errno == EACCES;
+    unsigned char *view = mmap(NULL, page, PROT_READ, MAP_SHARED, readonly, 0);
+    int sees = view != MAP_FAILED && pwrite(fd, "seen", 4, 8) == 4 && !memcmp(view + 8, "seen", 4);
+    errno = 0;
+    int stays = view != MAP_FAILED && mprotect(view, page, PROT_READ | PROT_WRITE) == -1 && errno == EACCES;
+    report("mmap-shared-readonly", refused && sees && stays, "a shared mapping of a read-only descriptor");
+    if (view != MAP_FAILED) munmap(view, page);
+
+    // Growing the file while it is mapped; shortening it once nothing maps it.
+    view = mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    int grown = view != MAP_FAILED && ftruncate(fd, size + page) == 0 && !memcmp(view, "parent", 6);
+    int shortened = view != MAP_FAILED && munmap(view, page) == 0 && ftruncate(fd, page) == 0;
+    report("mmap-shared-truncate", grown && shortened && lseek(fd, 0, SEEK_END) == (off_t)page, "ftruncate");
+    close(readonly);
+    close(other);
+    close(fd);
     unlink(path);
     rmdir(base);
 }
@@ -1198,6 +1854,86 @@ static int redzone_kept(int kind, int signal, const char *at) {
     return kept;
 }
 
+// ---- The instance broker (refactor/13-broker.md) --------------------------------------------------
+
+// The workers' test-only ioctls (runtime/core/guest.h), which ELFRUN_TEST_HOOKS=1 turns on in the
+// Linux worker and the Windows engine-test build has: a descriptor's host handle, and a handle
+// another process of the instance holds, imported through the broker.
+enum { TEST_HOST_HANDLE = 0x564d4901, TEST_IMPORT = 0x564d4902 };
+typedef struct {
+    int32_t pid, reserved;
+    int64_t handle;
+} TestImport;
+
+static void check_broker(void) {
+    // A process imports the host handle of a file its sibling holds, and reads through it from
+    // where the sibling's offset is: the same open file.
+    const char *hooks = getenv("ELFRUN_TEST_HOOKS"), *shared = getenv("SMOKE_SHARED_DIR");
+    int required = hooks && !strcmp(hooks, "1");
+    char path[PATH_MAX];
+    snprintf(path, sizeof(path), "%s/smoke-broker.%d", shared && *shared ? shared : "/tmp", (int)getpid());
+    int file = open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    int written = file >= 0 && write(file, "sibling's file", 14) == 14;
+    if (file >= 0) close(file);
+    int told[2], finish[2];
+    if (pipe(told) || pipe(finish)) told[0] = told[1] = finish[0] = finish[1] = -1;
+    pid_t holder = fork();
+    if (holder == 0) {
+        int fd = open(path, O_RDONLY);
+        long handle = fd >= 0 && lseek(fd, 10, SEEK_SET) == 10 ? ioctl(fd, TEST_HOST_HANDLE) : -1;
+        TestImport message = {.pid = getpid(), .reserved = handle < 0 ? errno : 0, .handle = handle};
+        char byte;
+        _exit(write(told[1], &message, sizeof(message)) == sizeof(message) && read(finish[0], &byte, 1) == 1 ? 0 : 1);
+    }
+    TestImport source = {.handle = -1};
+    int received = read(told[0], &source, sizeof(source)) == sizeof(source);
+    if (received && source.handle < 0 && (source.reserved == ENOTTY || source.reserved == EINVAL) && !required) {
+        printf("skip broker-import: no test hooks\n");
+    } else {
+        pid_t importer = fork();
+        if (importer == 0) {
+            TestImport request = {.pid = source.pid, .handle = source.handle};
+            int fd = ioctl(0, TEST_IMPORT, &request);
+            char text[8] = {0};
+            _exit(fd < 0 ? 2 : read(fd, text, sizeof(text) - 1) == 4 && !strcmp(text, "file") ? 0 : 3);
+        }
+        int imported = exit_status(importer);
+        // A process outside the instance's table: refused.
+        TestImport unknown = {.pid = 4242, .handle = source.handle};
+        errno = 0;
+        int refused = ioctl(0, TEST_IMPORT, &unknown) == -1 && errno == ESRCH;
+        report("broker-import", written && received && source.handle >= 0 && imported == 0 && refused,
+               "a sibling's host handle");
+    }
+    if (write(finish[1], "x", 1) != 1) report("broker-finish", 0, "the holder");
+    exit_status(holder);
+    unlink(path);
+    close(told[0]), close(told[1]), close(finish[0]), close(finish[1]);
+
+    // An orphan that ends abnormally, after the process that started it is gone, is reported to
+    // the process that adopted it (here a subreaper, so that the check means the same on a host).
+    prctl(PR_SET_CHILD_SUBREAPER, 1);
+    if (pipe(told)) told[0] = told[1] = -1;
+    pid_t parent = fork();
+    if (parent == 0) {
+        pid_t orphan = fork();
+        if (orphan == 0) {
+            pid_t first = getppid();
+            for (int tries = 0; tries < 1000 && getppid() == first; ++tries) sleep_ms(5);
+            kill(getpid(), SIGKILL);
+            _exit(1);
+        }
+        _exit(write(told[1], &orphan, sizeof(orphan)) == sizeof(orphan) ? 0 : 1);
+    }
+    pid_t orphan = -1;
+    int parent_status = exit_status(parent);
+    int known = read(told[0], &orphan, sizeof(orphan)) == sizeof(orphan);
+    report("broker-orphan", parent_status == 0 && known && exit_status_within(orphan, 10) == 128 + SIGKILL,
+           "an adopted orphan's abnormal end");
+    prctl(PR_SET_CHILD_SUBREAPER, 0);
+    close(told[0]), close(told[1]);
+}
+
 static void check_faults(void) {
     report("fault-sigsegv", escaped_from(SIGSEGV, segv) && fault_code == SEGV_MAPERR && fault_address == 16,
            "the SIGSEGV handler did not run with the fault's address");
@@ -1325,6 +2061,7 @@ int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "isa")) return run_isa_instructions();
     if (argc == 2 && !strcmp(argv[1], "insn")) return run_policed_instructions();
     if (argc == 3 && !strcmp(argv[1], "child")) return run_child(argv[2]);
+    if (argc == 2 && !strcmp(argv[1], "pause")) return pause();
     if (argc == 3 && !strcmp(argv[1], "overlay-lower")) return make_overlay_lower(argv[2]);
     if (argc == 2 && !strcmp(argv[1], "overlay")) {
         check_overlay();
@@ -1339,15 +2076,21 @@ int main(int argc, char **argv) {
     check_code();
     check_files();
     check_filesystem();
+    check_old_file_calls();
     check_time();
     check_process();
     check_threads();
     check_processes();
+    check_proc_processes();
     check_events();
     check_locks();
+    check_shared_mappings();
     check_signals();
+    check_futexes();
+    check_terminal();
     check_kicks();
     check_exec_threads();
+    check_broker();
     check_faults();
     printf("%s\n", failures ? "FAILED" : "PASSED");
     return failures != 0;

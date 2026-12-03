@@ -7,10 +7,12 @@
 // ELFRUN_CONTROL names a FIFO on which the worker takes commands, such as "snapshot FILE"; a
 // snapshot continues in another worker with --restore (see "Snapshots" below).
 //
-// ELFRUN_ENGINE=shadow|aot chooses the engine; see select_engine. ELFRUN_INSN_POLICY sets
-// what the engines do with host-revealing instructions (x86_insn_policy_parse), for
-// example ELFRUN_INSN_POLICY=cpuid=emulate,rdtsc=emulate,rdrand=forbid. ELFRUN_CPU names the
-// CPU baseline the guest is shown (choose_cpu), for example ELFRUN_CPU=x86-64-v2.
+// ELFRUN_ENGINE=aot|shadow chooses the engine's mode (aot by default); ELFRUN_INSN_POLICY sets
+// what the engine does with host-revealing instructions (x86_insn_policy_parse), for
+// example ELFRUN_INSN_POLICY=cpuid=emulate,rdtsc=emulate,rdrand=forbid; ELFRUN_CPU names the
+// CPU baseline the guest is shown, for example ELFRUN_CPU=x86-64-v2. The engine reads all three
+// (x86_shadow_configure; configure_engine) as the Windows x64 worker reads --engine,
+// --insn-policy and --cpu.
 //
 // ELFRUN_EGRESS is where the guest's network traffic goes (core/net/egress.h): direct (the
 // default), deny, or socks5://[USER[:PASSWORD]@]HOST:PORT. The guest's loopback is the instance's
@@ -41,8 +43,10 @@
 // whatever the host numbers it. The table knows each one's host pid and tid; core/ routes kill and
 // tgkill through it, and the senders' host pids in signals the host delivers are translated back
 // (catch_signal). Each worker reaps its own host children (the reaper thread, reap_host_children),
-// so one that a host signal ends leaves a zombie in the table, not a ghost; the first worker is the
-// host's child subreaper, so host orphans come to it as guest orphans come to pid 1.
+// so one that a host signal ends leaves a zombie in the table, not a ghost. Before the first guest
+// process starts, elfrun-linux forks the instance's broker (linux/broker.h), which stays what the
+// caller started: it is the host's child subreaper, so host orphans come to it and it reports
+// them, and it opens one member's descriptors in another (Instance.import_handle).
 //
 // Signals go through the host: it ignores the ones the guest ignores (route_signal), and its
 // handler posts the others to the kernel (core/sys_signal.h), which carries out default actions
@@ -58,6 +62,7 @@
 // them exiting and kicks them, and each ends when it reaches the kernel (kernel_exec_end_threads):
 // at a system call (exit_thread) or a safe point (end_thread).
 
+#include "broker.h"
 #include "engine.h"
 #include "memory.h"
 #include "program.h"
@@ -68,6 +73,7 @@
 #include "../core/epoll.h"
 #include "../core/errno_map.h"
 #include "../core/fs/overlayfs.h"
+#include "../core/futex.h"
 #include "../core/guest.h"
 #include "../core/host.h"
 #include "../core/instance.h"
@@ -103,11 +109,11 @@
 #include <string.h>
 #include <sys/auxv.h>
 #include <sys/mman.h>
-#include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/random.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
+#include <termios.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -162,11 +168,12 @@ static struct {
     KernelOverlayFs overlay;
     DirFs devices; // the host's /dev, below the kernel's devices
     KernelMount host_devices;
-    GuestCpuModel cpu; // what the guest is shown of its CPU (choose_cpu)
+    GuestCpuModel cpu; // what the guest is shown of its CPU (configure_engine)
     GuestCpuAux cpu_aux;
     char cpu_features[1024];
     WorkerThread main_thread;
     unsigned live_threads; // the process ends when the last one does
+    int test_hooks;        // ELFRUN_TEST_HOOKS=1: the test-only operation (GUEST_TEST_HANDLE) answers
 } worker;
 
 static GuestMemory *memory(void) { return &worker.space.memory; }
@@ -300,6 +307,38 @@ static int64_t futex(KernelTask *task, const uint64_t args[6]) {
     return blocking_until(task, SYS_futex, args, 3, KERNEL_CLOCK_MONOTONIC);
 }
 
+// The words of PI futexes and robust lists (core/futex.h, KernelFutexWords) are host futexes:
+// core/ reads and writes them as guest tids, and its waiters sleep in the host kernel on the
+// shared key, which every process that maps the word reaches (a process-shared mutex). A wait
+// ends for a signal or a kick as any blocking call does.
+static int host_word_wait(KernelFutexWords *words, KernelTask *task, const GuestMemory *memory, uint64_t address,
+                          uint32_t expected, const KernelTimespec *deadline, int realtime) {
+    (void)words;
+    (void)memory;
+    struct timespec at;
+    if (deadline) {
+        int64_t ns = deadline->sec * 1000000000 + deadline->nsec;
+        if (!realtime && (ns = kernel_clock_to_host(KERNEL_CLOCK_MONOTONIC, ns)) < 0) ns = 0;
+        at = (struct timespec){.tv_sec = ns / 1000000000, .tv_nsec = ns % 1000000000};
+    }
+    const uint64_t args[6] = {address, FUTEX_WAIT_BITSET | (realtime ? FUTEX_CLOCK_REALTIME : 0), expected,
+                              deadline ? (uint64_t)(uintptr_t)&at : 0, 0, FUTEX_BITSET_MATCH_ANY};
+    int64_t result = blocking_syscall(task, SYS_futex, args);
+    return result == -LINUX_ETIMEDOUT || result == -LINUX_EINTR ? (int)result : 0;
+}
+
+// Wakes waiters on either key: libc waits on a robust mutex with the shared one (glibc) or, for
+// one that is not process-shared, the private one (musl). A plain system call: the robust lists
+// of a process that a signal ends are walked in its signal handler.
+static int host_word_wake(KernelFutexWords *words, uint64_t address, int count) {
+    (void)words;
+    long shared = syscall(SYS_futex, (uint32_t *)(uintptr_t)address, FUTEX_WAKE, count, NULL, NULL, 0);
+    long private = syscall(SYS_futex, (uint32_t *)(uintptr_t)address, FUTEX_WAKE_PRIVATE, count, NULL, NULL, 0);
+    return (int)((shared > 0 ? shared : 0) + (private > 0 ? private : 0));
+}
+
+static KernelFutexWords host_words = {.wait = host_word_wait, .wake = host_word_wake, .interruptible = 1};
+
 static int64_t sleep_until(KernelTask *task, const uint64_t args[6]) {
     if (!(args[1] & TIMER_ABSTIME)) return blocking_syscall(task, SYS_clock_nanosleep, args);
     return blocking_until(task, SYS_clock_nanosleep, args, 2, (uint32_t)args[0]);
@@ -310,6 +349,11 @@ static int64_t sleep_until(KernelTask *task, const uint64_t args[6]) {
 // The engine's own: faults in guest code, which it handles (linux/shadow.c).
 static int engine_signal(int signal) {
     return signal == SIGSEGV || signal == SIGBUS || signal == SIGILL || signal == SIGFPE || signal == SIGTRAP;
+}
+
+// Whether a siginfo of the host names its sender's pid: kill's, tkill's, sigqueue's and a child's.
+static int names_sender(int signal, int code) {
+    return code == SI_USER || code == SI_TKILL || code == SI_QUEUE || (signal == SIGCHLD && code > 0);
 }
 
 // The host's handler for the signals the guest catches: posts them to the kernel, to the thread
@@ -327,14 +371,17 @@ static void catch_signal(int signal, siginfo_t *info, void *context) {
         return;
     }
     KernelTask *task = thread ? &worker_thread(thread)->task : NULL;
+    // A SIGCHLD the process table sent (notify_parent) carries the table's own siginfo, with the
+    // guest's pid; its code travels in si_errno, since only a negative si_code can be queued.
+    int notice = signal == SIGCHLD && info->si_code == SI_QUEUE && info->si_errno >= CLD_EXITED &&
+                 info->si_errno <= CLD_CONTINUED;
     // The host's siginfo is Linux's: its fields go over as they are, but for the sender's pid,
     // which is the guest's (0 for a process outside the instance).
-    int sent = info->si_code == SI_USER || info->si_code == SI_TKILL || info->si_code == SI_QUEUE ||
-               (signal == SIGCHLD && info->si_code > 0);
+    int sent = !notice && names_sender(signal, info->si_code);
     LinuxSignalfdSiginfo record = {
         .ssi_signo = (uint32_t)signal,
-        .ssi_errno = info->si_errno,
-        .ssi_code = info->si_code,
+        .ssi_errno = notice ? 0 : info->si_errno,
+        .ssi_code = notice ? info->si_errno : info->si_code,
         .ssi_pid = sent ? (uint32_t)kernel_ptable_pid_of_host(processes(), info->si_pid) : (uint32_t)info->si_pid,
         .ssi_uid = info->si_uid,
         .ssi_status = info->si_status,
@@ -449,6 +496,12 @@ static int64_t send_signal(KernelTask *sender, HostSignalTarget kind, int32_t ta
     int signal = (int)info->ssi_signo;
     LinuxSigInfo queued;
     kernel_siginfo_encode(info, &queued); // the host's siginfo_t is Linux's
+    // rt_sigqueueinfo passes the sender's pid on as it is, and the receiver reads it as a host pid
+    // (catch_signal): the guest pid goes as its host process, 0 for none.
+    KernelPidRecord sender_record;
+    if (names_sender(signal, info->ssi_code))
+        queued.queue.pid = info->ssi_pid && !kernel_ptable_get(processes(), (int32_t)info->ssi_pid, &sender_record)
+                               ? (int32_t)sender_record.host : 0;
     long result;
     if (info->ssi_code == LINUX_SI_USER) result = kill(target, signal);
     else if (info->ssi_code == LINUX_SI_TKILL) result = group ? syscall(SYS_tgkill, group, target, signal) :
@@ -487,15 +540,37 @@ static void yield_host(void) { sched_yield(); }
 // signal ends it as any blocking call (blocking_syscall).
 static int wait_children(void *context, KernelTask *task, _Atomic uint32_t *events, uint32_t seen) {
     (void)context;
+    if (!task) { // a sleep signals do not end: a kick or a host signal only returns early
+        kernel_block_begin(kernel_current);
+        syscall(SYS_futex, (uint32_t *)events, FUTEX_WAIT, seen, NULL, NULL, 0);
+        kernel_block_end(kernel_current);
+        return 0;
+    }
     const uint64_t args[6] = {(uintptr_t)events, FUTEX_WAIT, seen};
     return blocking_syscall(task, SYS_futex, args) == -LINUX_EINTR ? -LINUX_EINTR : 0;
 }
 
-// The host sends the parent its SIGCHLD itself (its host parent is its guest parent, since the
-// first worker is the host's subreaper): what is left is to wake its waits.
+// Wakes the parent's waits, and sends it the notice's SIGCHLD unless the host has: the host sends
+// it to a process's host parent, which is the one reporting the change when it is the guest
+// parent too. Otherwise (an orphan the broker reaped, whose guest parent is pid 1 or a subreaper)
+// the table's siginfo goes as it is, but for its code, which travels in si_errno: the host queues
+// a signal for another process only with a negative si_code (catch_signal undoes it). Called by
+// the workers and the broker alike.
 static void notify_parent(void *context, const KernelPidNotice *notice) {
     (void)context;
     syscall(SYS_futex, (uint32_t *)notice->events, FUTEX_WAKE, INT_MAX, NULL, NULL, 0);
+    if (!notice->signal || notice->host == getpid() || notice->host <= 0) return;
+    siginfo_t info;
+    memset(&info, 0, sizeof(info));
+    info.si_signo = notice->signal;
+    info.si_code = SI_QUEUE;
+    info.si_errno = notice->info.ssi_code;
+    info.si_pid = (pid_t)notice->info.ssi_pid;
+    info.si_uid = notice->info.ssi_uid;
+    info.si_status = notice->info.ssi_status;
+    info.si_utime = (clock_t)notice->info.ssi_utime;
+    info.si_stime = (clock_t)notice->info.ssi_stime;
+    syscall(SYS_rt_sigqueueinfo, (pid_t)notice->host, notice->signal, &info);
 }
 
 // This worker's host children, reaped as they end, stop or continue: what the table learns from
@@ -523,7 +598,8 @@ static void reap_host_children(void *context) {
             kernel_ptable_stopped(processes(), kernel_ptable_pid_of_host(processes(), pid),
                                   WIFSTOPPED(status) ? WSTOPSIG(status) : 0);
         else
-            kernel_ptable_host_exited(processes(), pid, status, time_ns(usage.ru_utime), time_ns(usage.ru_stime));
+            kernel_instance_process_gone(&worker.instance.instance, pid, status, time_ns(usage.ru_utime),
+                                         time_ns(usage.ru_stime));
     }
     pthread_mutex_unlock(&reaper.lock);
 }
@@ -549,48 +625,49 @@ static void *reaper_main(void *argument) {
 }
 
 // fork in the host, with the worker's own output flushed first so that it is not written twice.
-// Both sides tell the open files (kernel_files_after_fork).
+// The parent tells the open files (kernel_files_after_fork); the child does once it knows its
+// guest pid (become_child_process).
 static pid_t fork_host(void) {
     fflush(NULL);
     pid_t pid = fork();
-    if (pid >= 0) kernel_files_after_fork(&worker.kernel_files, pid == 0);
+    if (pid > 0) kernel_files_after_fork(&worker.kernel_files, 0);
     return pid;
 }
 
-// fork_host for guest process `pid`: in the parent, the table learns the child's
-// host pid before the reaper can see it end, and the reaper watches it, started at the first
-// child; it takes no signals. The child has no reaper until it forks in turn.
-static pid_t fork_child(int32_t pid) {
+// fork_host for guest process `pid`, which `task` forks: in the parent, the table learns the
+// child's host pid before the reaper can see it end, and the reaper watches it, started at the
+// first child; it takes no signals. The child has no reaper until it forks in turn. The child
+// starts with no signals pending, as on Linux, and keeps one sent to it as soon as the parent has
+// its pid: the host's signals stay blocked until the child's queues are cleared
+// (kernel_signal_on_fork), so such a signal reaches the child's after that.
+static pid_t fork_child(KernelTask *task, int32_t pid) {
+    sigset_t all, previous;
+    sigfillset(&all);
+    pthread_sigmask(SIG_SETMASK, &all, &previous);
     pthread_mutex_lock(&reaper.lock);
     pid_t host = fork_host();
+    int error = errno;
     if (!host) {
         pthread_mutex_init(&reaper.lock, NULL);
         pthread_cond_init(&reaper.forked, NULL);
         reaper.running = reaper.forked_since = 0;
-        return 0;
+        kernel_signal_on_fork(task);
+    } else if (host > 0) {
+        kernel_ptable_set_host(processes(), pid, host, 0);
+        reaper.forked_since = 1;
+        pthread_cond_signal(&reaper.forked);
+        if (!reaper.running) { // with every signal blocked, as the thread starts
+            pthread_t thread;
+            pthread_attr_t attributes;
+            pthread_attr_init(&attributes);
+            pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
+            reaper.running = !pthread_create(&thread, &attributes, reaper_main, NULL);
+            pthread_attr_destroy(&attributes);
+        }
     }
-    if (host < 0) {
-        int error = errno;
-        pthread_mutex_unlock(&reaper.lock);
-        errno = error;
-        return host;
-    }
-    kernel_ptable_set_host(processes(), pid, host, 0);
-    reaper.forked_since = 1;
-    pthread_cond_signal(&reaper.forked);
-    if (!reaper.running) {
-        sigset_t all, previous;
-        sigfillset(&all);
-        pthread_sigmask(SIG_SETMASK, &all, &previous);
-        pthread_t thread;
-        pthread_attr_t attributes;
-        pthread_attr_init(&attributes);
-        pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
-        reaper.running = !pthread_create(&thread, &attributes, reaper_main, NULL);
-        pthread_attr_destroy(&attributes);
-        pthread_sigmask(SIG_SETMASK, &previous, NULL);
-    }
-    pthread_mutex_unlock(&reaper.lock);
+    if (host) pthread_mutex_unlock(&reaper.lock);
+    pthread_sigmask(SIG_SETMASK, &previous, NULL);
+    errno = error;
     return host;
 }
 
@@ -598,16 +675,17 @@ static const KernelProcessTableHost table_host = {
     .yield = yield_host, .alive = host_alive, .wait = wait_children, .collect = reap_host_children,
     .notify = notify_parent};
 
-// The instance's process table and loopback network, in memory that the workers this one forks
-// share with it.
-static void open_process_table(void) {
+// The instance: its process table and loopback network, in memory that the broker and every
+// worker share, which the broker formats before it forks this process, its first.
+static void open_instance(void) {
     KernelInstanceShared *shared =
         mmap(NULL, sizeof(*shared), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
-    if (shared == MAP_FAILED || kernel_local_instance_init(&worker.instance, shared, 1, &table_host, NULL))
-        fail("cannot make the process table");
+    if (shared == MAP_FAILED) fail("cannot make the process table");
+    linux_broker_start(shared, &table_host);
+    if (kernel_local_instance_init(&worker.instance, shared, 0, &table_host, NULL)) fail("cannot open the process table");
+    worker.instance.instance.import_handle = linux_broker_import;
     worker.process.instance = &worker.instance.instance;
-    // Host orphans come to the first worker, as guest orphans come to pid 1.
-    prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
+    worker.process.futex_words = &host_words;
 }
 
 // ---- Threads and processes ----------------------------------------------------------------------
@@ -685,9 +763,9 @@ static int64_t start_thread(WorkerThread *child) {
 static _Noreturn void exit_thread(LinuxGuestThread *thread, int status) {
     KernelTask *task = &worker_thread(thread)->task;
     kernel_lock_acquire(task, KSYS_LOCK_ALL);
+    kernel_task_exit(task); // its robust list first, as Linux's mm_release
     if (worker.live_threads == 1) _exit(status);
     --worker.live_threads;
-    kernel_task_exit(task);
     kernel_task_unlink(task);
     // CLONE_CHILD_CLEARTID: what pthread_join waits on, woken as Linux does (a shared futex).
     uint32_t *tid = thread->clear_child_tid;
@@ -748,9 +826,10 @@ static void become_child_process(KernelTask *task, int32_t pid) {
     task_thread(task)->guest.tid = (uint32_t)gettid();
     worker.live_threads = 1;
     kernel_task_alone(task);
+    linux_broker_watch(); // threads do not survive fork
     kernel_vfork_forget(&worker.process, free);
-    kernel_signal_on_fork(task);
     kernel_process_forked(task, pid, getpid(), gettid());
+    kernel_files_after_fork(&worker.kernel_files, 1);
 }
 
 // A new process (GUEST_FORK, with KernelCloneArgs and the guest pid): with CLONE_VM, a vfork child
@@ -762,7 +841,7 @@ static int64_t fork_process(KernelTask *task, const uint64_t args[6]) {
     if ((request.flags & KERNEL_CLONE_SETTLS) && request.tls >= worker.space.high) return -LINUX_EPERM;
     if (!task->regs) return -LINUX_ENOSYS; // the engine always hands them over
     if (request.flags & KERNEL_CLONE_VM) return start_vfork(task, &request);
-    pid_t pid = fork_child((int32_t)args[5]);
+    pid_t pid = fork_child(task, (int32_t)args[5]);
     if (pid < 0) return -errno;
     if (pid) return pid;
     become_child_process(task, (int32_t)args[5]);
@@ -800,7 +879,7 @@ static int64_t exec_program(KernelTask *task, const uint64_t args[6]) {
     if (!error) error = kernel_program_prepare(&worker.kernel_files, GUEST_X86_64, &prepared.program);
     if (!error && kernel_vfork_active(&worker.process)) {
         // The vfork child becomes a process of its own, which runs the new program.
-        pid_t pid = fork_child(worker.process.pid);
+        pid_t pid = fork_child(task, worker.process.pid);
         if (pid < 0) error = -errno;
         else if (pid) {
             linux_program_release(&prepared);
@@ -815,7 +894,7 @@ static int64_t exec_program(KernelTask *task, const uint64_t args[6]) {
         return error;
     }
 
-    kernel_process_exec(task, prepared.program.exec.path);
+    kernel_process_exec(task, &prepared.program.exec);
     linux_memory_reset(&worker.space);
     guest_fd_close_on_exec(&worker.files);
     kernel_signal_on_exec(task);
@@ -848,6 +927,23 @@ static void publish_ports(const char *list) {
     }
 }
 
+// The test-only operation (core/guest.h): a descriptor's host file descriptor, or one imported from
+// another process of the instance through its broker.
+static int64_t test_handle(const uint64_t args[6]) {
+    if (!worker.test_hooks) return -LINUX_ENOSYS;
+    if (args[0] == GUEST_TEST_HOST_HANDLE) {
+        const GuestFdResource *file = guest_fd_get(&worker.files, (int)args[1]);
+        int fd = file ? host_file_fd(file) : -1;
+        return fd >= 0 ? fd : -LINUX_EBADF;
+    }
+    Instance *instance = worker.process.instance;
+    int64_t fd;
+    int error = instance->import_handle(instance, (int32_t)args[2], (int64_t)args[3], &fd);
+    GuestFdResource file;
+    if (!error) error = host_file_open((int)fd, NULL, &kernel_block_hooks, &file);
+    return error ? error : guest_fd_add(&worker.files, file, GUEST_FD_CLOEXEC);
+}
+
 static int64_t operation(KernelTask *task, GuestOperation op, const uint64_t args[6]) {
     LinuxGuestThread *thread = &task_thread(task)->guest;
     switch (op) {
@@ -857,6 +953,7 @@ static int64_t operation(KernelTask *task, GuestOperation op, const uint64_t arg
     case GUEST_MREMAP: return linux_memory_remap(&worker.space, args);
     case GUEST_MADVISE: return linux_memory_advise(&worker.space, args[0], args[1], args[2]);
     case GUEST_MINCORE: return linux_memory_mincore(&worker.space, args[0], args[1], args[2]);
+    case GUEST_MSYNC: return linux_memory_sync(&worker.space, args[0], args[1], args[2]);
     case GUEST_BRK: return (int64_t)linux_memory_brk(&worker.space, args[0]);
     case GUEST_ARCH_PRCTL: return arch_control(thread, args[0], args[1]);
     case GUEST_SET_TID_ADDRESS: // core/ answers with the guest tid
@@ -876,6 +973,7 @@ static int64_t operation(KernelTask *task, GuestOperation op, const uint64_t arg
     case GUEST_FUTEX: return futex(task, args);
     case GUEST_GETRANDOM: return blocking_syscall(task, SYS_getrandom, args);
     case GUEST_YIELD: return host_result(sched_yield());
+    case GUEST_TEST_HANDLE: return test_handle(args);
     default:
         if (op >= GUEST_SOCKET && op <= GUEST_RECVMSG) return guest_socket_operation(&sockets, op, args);
         return -LINUX_ENOSYS;
@@ -896,7 +994,7 @@ static void handle_syscall(LinuxGuestThread *thread, GuestSyscall *call) {
     GuestSyscallResult result = linux_x86_64_syscall(task, &host, call);
     if (result.exited && kernel_vfork_active(&worker.process)) {
         // A vfork child that exits becomes a process only to end with its status.
-        pid_t pid = fork_child(worker.process.pid);
+        pid_t pid = fork_child(task, worker.process.pid);
         if (!pid) _exit((int)result.value);
         result = (GuestSyscallResult){.value = finish_vfork(task, pid < 0 ? -errno : pid)};
     }
@@ -968,6 +1066,9 @@ static void install_standard_streams(void) {
         GuestFdResource stream;
         if (host_file_open(copy, NULL, &kernel_block_hooks, &stream) || guest_fd_install(&worker.files, fd, stream, 0) < 0)
             fail("cannot install the standard streams");
+        // The host's controlling terminal is the guest's first session's too (core/sys_process.h,
+        // "Terminals"); the host's session and groups stay as they are.
+        if (isatty(fd) && tcgetsid(fd) == getsid(0)) kernel_terminal_inherit(&worker.main_thread.task, &stream);
     }
 }
 
@@ -1055,36 +1156,27 @@ static uint64_t lowest_mapping(void) {
     return strtoull(buffer, NULL, 16);
 }
 
-// Which engine runs the process: the one ELFRUN_ENGINE names (shadow or aot), aot when it is
-// unset. The choice is made before the guest starts.
-static const LinuxEngine *select_engine(const LinuxEngineConfig *config) {
-    const char *wanted = getenv("ELFRUN_ENGINE");
-    if (!wanted || !*wanted) wanted = linux_aot_engine.name;
-    const LinuxEngine *engines[] = {&linux_shadow_engine, &linux_aot_engine};
-    for (size_t i = 0; i < sizeof(engines) / sizeof(engines[0]); ++i) {
-        const LinuxEngine *engine = engines[i];
-        if (strcmp(wanted, engine->name)) continue;
-        const char *error = engine->init(config);
-        if (error) fail(error);
-        return engine;
-    }
-    fail("ELFRUN_ENGINE must be shadow or aot");
-}
-
 static void show_cpu(void);
 
-// The CPU the guest is shown (abi/cpu_model.h): the baseline ELFRUN_CPU names, the host's CPU
-// when it is unset. CPUID, XGETBV, the auxiliary vector and /proc/cpuinfo all show it, and a named
-// baseline is the guest's instruction set: the engines raise SIGILL for what it lacks, and
-// emulate what of it the host lacks where they can (arch/x86_64/insn_isa.h).
-static void choose_cpu(X86InsnPolicy *policy) {
-    const char *name = getenv("ELFRUN_CPU");
-    int baseline = name && *name ? guest_cpu_baseline_parse(GUEST_X86_64, name)
-                                 : (int)guest_cpu_default_baseline(GUEST_X86_64);
-    if (baseline < 0) fail("ELFRUN_CPU must be host, x86-64-v1, x86-64-v2, x86-64-v3 or x86-64-v4");
-    const char *message = x86_insn_policy_choose_cpu(policy, (GuestCpuBaseline)baseline, &worker.cpu);
+// The engine's settings (x86_shadow_configure): its mode from ELFRUN_ENGINE, its instruction
+// policy from ELFRUN_INSN_POLICY, and the CPU the guest is shown (abi/cpu_model.h) from ELFRUN_CPU,
+// the host's when it is unset. CPUID, XGETBV, the auxiliary vector and /proc/cpuinfo all show
+// the CPU, and a named baseline is the guest's instruction set: the engine raises SIGILL for what
+// it lacks, and emulates what of it the host lacks where it can (arch/x86_64/insn_isa.h). A
+// restored process is shown the CPU its snapshot recorded instead (restore_snapshot).
+static void configure_engine(LinuxEngineConfig *config, int restore) {
+    const char *message = x86_shadow_configure(getenv("ELFRUN_ENGINE"), getenv("ELFRUN_INSN_POLICY"),
+                                               restore ? NULL : getenv("ELFRUN_CPU"), &config->mode,
+                                               &config->insn_policy, &worker.cpu);
     if (message) fail(message);
     show_cpu();
+}
+
+// Starts the engine, before the guest does.
+static const LinuxEngine *start_engine(const LinuxEngineConfig *config) {
+    const char *error = linux_shadow_engine.init(config);
+    if (error) fail(error);
+    return &linux_shadow_engine;
 }
 
 // What the auxiliary vector and /proc/cpuinfo show of worker.cpu.
@@ -1107,7 +1199,7 @@ static void show_cpu(void) {
 // with.
 
 // The instruction set the engines hold the guest to (X86InsnPolicy.isa), which a snapshot records.
-static X86IsaPolicy guest_isa;
+static GuestIsaPolicy guest_isa;
 
 static int write_all(void *context, const void *data, size_t size) {
     int fd = *(const int *)context;
@@ -1156,7 +1248,7 @@ static int save_snapshot(const char *path, char *message, size_t capacity) {
     KernelSnapshotSave save = {
         .process = &worker.process, .files = &worker.kernel_files, .memory = &space,
         .brk_start = worker.space.brk_start, .brk = worker.space.brk, .cpu = &worker.cpu,
-        .isa_enforced = guest_isa.enforced, .same_cpu_only = same_cpu && !strcmp(same_cpu, "1"),
+        .isa = &guest_isa, .same_cpu_only = same_cpu && !strcmp(same_cpu, "1"),
         .proc = &worker.vfs.proc, .threads = threads, .thread_count = count, .untouched = untouched_pages};
     SnapshotWriter writer;
     snapshot_writer_init(&writer, write_all, &fd);
@@ -1180,13 +1272,12 @@ static KernelTask control_task = {.process = &worker.process};
 
 static void take_snapshot(const char *path, int then_exit) {
     kernel_lock_acquire(&control_task, KSYS_LOCK_SIGNAL);
-    kernel_signal_freeze(&worker.process, 1);
-    kernel_signal_wait_parked(&worker.process);
+    kernel_signal_freeze(&control_task);
     char message[256];
     int error = save_snapshot(path, message, sizeof(message));
     if (error) fprintf(stderr, "elfrun-linux: no snapshot: %s\n", message);
     else if (then_exit) _exit(0);
-    kernel_signal_freeze(&worker.process, 0);
+    kernel_signal_thaw(&worker.process);
     kernel_lock_release(&control_task);
 }
 
@@ -1279,12 +1370,11 @@ static void restore_snapshot(const char *path, X86InsnPolicy *policy) {
     // What the guest's CPU may have: the host's features, and the ones the engine emulates.
     GuestCpuModel host;
     if (guest_cpu_host(GUEST_X86_64, &host)) fail("cannot read the host CPU's features");
-    uint64_t emulated[GUEST_CPU_WORDS];
-    x86_isa_emulated(emulated);
     MmSpace space = linux_memory_view(&worker.space);
     KernelSnapshotRestore restore = {
         .process = &worker.process, .files = &worker.kernel_files, .memory = &space, .proc = &worker.vfs.proc,
-        .epolls = host_events_registry(), .block = &kernel_block_hooks, .host_cpu = &host, .host_emulated = emulated,
+        .epolls = host_events_registry(), .block = &kernel_block_hooks, .host_cpu = &host,
+        .translator = &x86_isa_translator,
         .host_kinds = host_file_snapshot_kinds,
         .host_kind_count = sizeof(host_file_snapshot_kinds) / sizeof(host_file_snapshot_kinds[0]),
         .thread = restore_thread};
@@ -1293,11 +1383,7 @@ static void restore_snapshot(const char *path, X86InsnPolicy *policy) {
                                                                  "the snapshot has no thread");
     if (!error) {
         worker.cpu = restore.cpu;
-        x86_insn_policy_set_cpu(policy, &worker.cpu, &host);
-        if (policy->isa.enforced != restore.isa_enforced)
-            error = kernel_snapshot_fail(restore.message, sizeof(restore.message), -LINUX_ENOTSUP,
-                                         "the snapshot's instruction set is %senforced, and would %sbe here",
-                                         restore.isa_enforced ? "" : "not ", policy->isa.enforced ? "" : "not ");
+        x86_insn_policy_set_cpu(policy, &worker.cpu, &restore.isa);
     }
     if (error) {
         fprintf(stderr, "elfrun-linux: cannot restore %s: %s\n", path, restore.message);
@@ -1345,14 +1431,16 @@ int main(int argc, char **argv) {
     kernel_locks_init(&worker.process.locks, KERNEL_LOCKS_COARSE);
     linux_memory_init(&worker.space, guest_abi_x86_64.page_size, GUEST_BASE, MM_ARENA_END,
                       &worker.process.locks.mm);
-    open_process_table();
+    open_instance();
     worker.main_thread.task = (KernelTask){.process = &worker.process};
     // A restored process has the pid and tids its snapshot recorded (restore_snapshot).
-    if (!restore && kernel_process_start(&worker.main_thread.task, getpid(), gettid(), argv[1]))
+    if (!restore && kernel_process_start(&worker.main_thread.task, getpid(), gettid(), NULL))
         fail("cannot enter the process table");
     inherit_dispositions(&worker.process);
     // The instance's first process publishes its ports, before any fork.
     publish_ports(getenv("ELFRUN_PUBLISH"));
+    const char *test_hooks = getenv("ELFRUN_TEST_HOOKS");
+    worker.test_hooks = test_hooks && !strcmp(test_hooks, "1");
 
     // Setting up the process takes no lock: no other thread runs yet, and without a current task
     // (kernel_current) the block hooks have nothing to let go of.
@@ -1367,19 +1455,17 @@ int main(int argc, char **argv) {
         .safe_point = safe_point,
         .sent_signal = catch_signal,
     };
-    const char *message = x86_insn_policy_parse(getenv("ELFRUN_INSN_POLICY"), &config.insn_policy);
-    if (message) fail(message);
+    configure_engine(&config, restore);
     if (restore) {
         restore_snapshot(argv[2], &config.insn_policy);
         guest_isa = config.insn_policy.isa;
-        worker.engine = select_engine(&config);
+        worker.engine = start_engine(&config);
         start_restored_threads();
         start_control();
         run_thread(&worker.main_thread, NULL, NULL);
         pthread_exit(NULL);
     }
     install_standard_streams();
-    choose_cpu(&config.insn_policy);
     guest_isa = config.insn_policy.isa;
     size_t envc = 0;
     while (environ[envc]) ++envc;
@@ -1390,13 +1476,14 @@ int main(int argc, char **argv) {
         fprintf(stderr, "elfrun-linux: cannot run %s: %s\n", argv[1], strerror(-error));
         _exit(EXIT_WORKER_FAILURE);
     }
+    kernel_process_show(&worker.process, &current_program.program.exec);
     LinuxProgram program;
     if ((error = linux_program_install(&worker.space, &current_program, &worker.cpu_aux, &program))) {
         fprintf(stderr, "elfrun-linux: cannot load %s: %s\n", argv[1], strerror(-error));
         _exit(EXIT_WORKER_FAILURE);
     }
     set_process_info();
-    worker.engine = select_engine(&config);
+    worker.engine = start_engine(&config);
     worker.main_thread.guest.tid = (uint32_t)gettid();
     worker.live_threads = 1;
     kernel_task_link(&worker.main_thread.task);
