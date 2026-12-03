@@ -112,6 +112,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/auxv.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/random.h>
@@ -178,6 +179,9 @@ static struct {
     WorkerThread main_thread;
     unsigned live_threads; // the process ends when the last one does
     int test_hooks;        // ELFRUN_TEST_HOOKS=1: the test-only operation (GUEST_TEST_HANDLE) answers
+    // The host's controlling terminal as the table knows it (kernel_terminal_inherit), whose
+    // signals reach only its guest foreground group (catch_signal); 0 when the guest does not have it.
+    uint32_t host_terminal;
 } worker;
 
 static GuestMemory *memory(void) { return &worker.space.memory; }
@@ -364,6 +368,16 @@ static int names_sender(int signal, int code) {
     return code == SI_USER || code == SI_TKILL || code == SI_QUEUE || (signal == SIGCHLD && code > 0);
 }
 
+// What a terminal sends its foreground group: the host's line discipline sends it to the host's,
+// which holds every worker of the instance (core/sys_process.h, "Terminals").
+static int terminal_signal(int signal) {
+    return signal == SIGINT || signal == SIGQUIT || signal == SIGTSTP || signal == SIGWINCH;
+}
+
+// The process table's own signals (KernelProcessTableHost.signal) go as sigqueue's, which alone
+// reaches another process, marked by this si_errno; the receiver reads them as the kernel's.
+enum { KERNEL_SENT = SI_KERNEL };
+
 // The host's handler for the signals the guest catches: posts them to the kernel, to the thread
 // it was sent to (tkill, tgkill) or the process. Also the handler of kicks, which share the
 // guest's signal 64 (LINUX_KICK_SIGNAL): it sends the kicked thread on toward its safe point.
@@ -379,10 +393,19 @@ static void catch_signal(int signal, siginfo_t *info, void *context) {
         return;
     }
     KernelTask *task = thread ? &worker_thread(thread)->task : NULL;
+    // The host's terminal signals its whole foreground group; the guest's foreground group alone
+    // takes it.
+    if (info->si_code == SI_KERNEL && terminal_signal(signal) &&
+        !kernel_terminal_signal_reaches(&worker.process, worker.host_terminal)) {
+        errno = saved_errno;
+        return;
+    }
     // A SIGCHLD the process table sent (notify_parent) carries the table's own siginfo, with the
-    // guest's pid; its code travels in si_errno, since only a negative si_code can be queued.
+    // guest's pid; its code travels in si_errno, since only a negative si_code can be queued. So
+    // does the code of the table's other signals (send_kernel_signal).
     int notice = signal == SIGCHLD && info->si_code == SI_QUEUE && info->si_errno >= CLD_EXITED &&
                  info->si_errno <= CLD_CONTINUED;
+    notice |= info->si_code == SI_QUEUE && info->si_errno == KERNEL_SENT && !info->si_pid;
     // The host's siginfo is Linux's: its fields go over as they are, but for the sender's pid,
     // which is the guest's (0 for a process outside the instance).
     int sent = !notice && names_sender(signal, info->si_code);
@@ -686,9 +709,21 @@ static pid_t fork_child(KernelTask *task, int32_t pid) {
     return host;
 }
 
+// The table's own signals (a terminal's, a hangup's), as the kernel sends them: SI_KERNEL, from
+// nobody. Called by the workers and the broker alike.
+static void send_kernel_signal(void *context, int64_t host, int signal) {
+    (void)context;
+    siginfo_t info;
+    memset(&info, 0, sizeof(info));
+    info.si_signo = signal;
+    info.si_code = SI_QUEUE;
+    info.si_errno = KERNEL_SENT;
+    syscall(SYS_rt_sigqueueinfo, (pid_t)host, signal, &info);
+}
+
 static const KernelProcessTableHost table_host = {
     .yield = yield_host, .alive = host_alive, .wait = wait_children, .collect = reap_host_children,
-    .notify = notify_parent};
+    .notify = notify_parent, .signal = send_kernel_signal};
 
 // Instance.open_handle (FUSE passthrough, a host file received in SCM_RIGHTS): a descriptor is a
 // host file as it is; its own status flags say how it reads and writes, so `kflags` adds nothing.
@@ -1096,8 +1131,37 @@ static void install_standard_streams(void) {
             fail("cannot install the standard streams");
         // The host's controlling terminal is the guest's first session's too (core/sys_process.h,
         // "Terminals"); the host's session and groups stay as they are.
-        if (isatty(fd) && tcgetsid(fd) == getsid(0)) kernel_terminal_inherit(&worker.main_thread.task, &stream);
+        if (isatty(fd) && tcgetsid(fd) == getsid(0) && !worker.host_terminal)
+            worker.host_terminal = kernel_terminal_inherit(&worker.main_thread.task, &stream);
     }
+}
+
+// /dev/tty (KernelDevFs.open_terminal): the guest's controlling terminal `terminal`, a device
+// number as file_terminal (host/posix/host_file.c) gives it. A pseudo-terminal replica opens by
+// its name; any other terminal only when it is the host's own controlling terminal.
+static int open_terminal(uint32_t terminal, uint64_t kflags, KernelOpened *out) {
+    enum { PTS_MAJOR = 136, PTS_MAJORS = 8 };
+    unsigned major_number = (terminal >> 8) & 0xfff, minor_number = (terminal & 0xff) | ((terminal >> 12) & 0xfff00);
+    int flags = host_open_flags(kflags);
+    if (flags < 0) return -LINUX_EINVAL;
+    int fd;
+    if (major_number >= PTS_MAJOR && major_number < PTS_MAJOR + PTS_MAJORS) {
+        char path[32];
+        snprintf(path, sizeof(path), "/dev/pts/%u", (major_number - PTS_MAJOR) * 256 + minor_number);
+        fd = open(path, flags);
+    } else {
+        unsigned device = 0;
+        fd = open("/dev/tty", flags);
+        // TIOCGDEV answers in the kernel's dev_t: 12 bits of major, 20 of minor.
+        if (fd >= 0 && (ioctl(fd, TIOCGDEV, &device) || (device >> 20) != major_number ||
+                        (device & 0xfffff) != minor_number)) {
+            close(fd);
+            return -LINUX_ENXIO;
+        }
+    }
+    if (fd < 0) return errno == ENOENT ? -LINUX_ENXIO : (int)host_result(-1);
+    *out = (KernelOpened){0};
+    return host_file_open(fd, NULL, &kernel_block_hooks, &out->resource);
 }
 
 static int random_bytes(void *buffer, size_t length) {
@@ -1140,6 +1204,7 @@ static void mount_file_systems(void) {
                     KERNEL_VFS_MOUNT_PROC | KERNEL_VFS_MOUNT_DEV | KERNEL_VFS_MOUNT_SYS | KERNEL_VFS_MOUNT_IDENTITY,
                     memory(), &worker.files, random_bytes, process_id, parent_process_id);
     worker.vfs.proc.instance = &worker.instance.instance;
+    worker.vfs.dev.open_terminal = open_terminal;
     if (kernel_vfs_mount(&worker.vfs, files)) fail("cannot mount the kernel's file systems");
     if (dir_fs_init(&worker.devices, "/dev", &kernel_block_hooks)) fail("cannot open the host's /dev");
     worker.host_devices = (KernelMount){

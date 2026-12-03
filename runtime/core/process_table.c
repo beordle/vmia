@@ -16,6 +16,12 @@ enum {
     // A process can have this many notices from one change: its parent, and the reaper its
     // children go to; ending several host processes at once (a vfork child and its parent) more.
     NOTICES = 8,
+    // Groups one change hangs up (SIGHUP, and SIGCONT but for a leader's exit): a session's
+    // foreground group, and groups its end orphans. More are not told.
+    HANGUPS = 8,
+    LINUX_SIGHUP = 1, LINUX_SIGCONT = 18,
+    // A pass over the records sends to this many host processes at most (signal_group).
+    SIGNAL_BATCH = 64,
     // Spins before the lock's holder is checked: each yields once spinning has not been enough.
     SPINS_BEFORE_YIELD = 64,
     YIELDS_BEFORE_CHECK = 1024,
@@ -28,6 +34,11 @@ _Static_assert(sizeof(KernelPidProgram) == 8 + KERNEL_PID_EXE + KERNEL_PID_CMDLI
 typedef struct {
     KernelPidNotice notices[NOTICES];
     unsigned count;
+    struct {
+        int32_t pgid;
+        int cont; // SIGCONT after SIGHUP
+    } hangups[HANGUPS];
+    unsigned hangup_count;
 } Notices;
 
 // ---- The lock -----------------------------------------------------------------------------------
@@ -65,10 +76,30 @@ void kernel_ptable_unlock_word(_Atomic uint32_t *word) { atomic_store_explicit(w
 static void lock(KernelProcessTable *table) { kernel_ptable_lock_word(table, &table->records->lock); }
 static void unlock(KernelProcessTable *table) { kernel_ptable_unlock_word(&table->records->lock); }
 
+static void signal_group(KernelProcessTable *table, int32_t pgid, int signal);
+
 // The notices of a change, sent once the lock is released.
 static void deliver(KernelProcessTable *table, const Notices *notices) {
-    if (!table->host || !table->host->notify) return;
-    for (unsigned index = 0; index < notices->count; ++index) table->host->notify(table->context, &notices->notices[index]);
+    if (table->host && table->host->notify)
+        for (unsigned index = 0; index < notices->count; ++index)
+            table->host->notify(table->context, &notices->notices[index]);
+    for (unsigned index = 0; index < notices->hangup_count; ++index) {
+        signal_group(table, notices->hangups[index].pgid, LINUX_SIGHUP);
+        if (notices->hangups[index].cont) signal_group(table, notices->hangups[index].pgid, LINUX_SIGCONT);
+    }
+}
+
+static void add_hangup(Notices *notices, int32_t pgid, int cont) {
+    if (pgid <= 0) return;
+    for (unsigned index = 0; index < notices->hangup_count; ++index)
+        if (notices->hangups[index].pgid == pgid) {
+            notices->hangups[index].cont |= cont;
+            return;
+        }
+    if (notices->hangup_count < HANGUPS) {
+        notices->hangups[notices->hangup_count].pgid = pgid;
+        notices->hangups[notices->hangup_count++].cont = cont;
+    }
 }
 
 // ---- Records ------------------------------------------------------------------------------------
@@ -404,11 +435,110 @@ static void hangup(KernelPidTable *records, uint32_t id) {
     FOR_EACH_PROCESS(records, record) if (record->terminal == id) record->terminal = 0;
 }
 
+// Its session leader lets go of terminal `id`: the foreground group gets SIGHUP, and SIGCONT too
+// unless the leader ends (TIOCNOTTY), and the session loses the terminal, as Linux's
+// disassociate_ctty does for a pseudo-terminal (the guest's terminals; the host's own are left to
+// the host's hangup).
+static void leader_hangup(KernelPidTable *records, uint32_t id, int on_exit, Notices *notices) {
+    const KernelPidTerminal *terminal = bound_terminal(records, id);
+    if (terminal && group_member(records, terminal->foreground)) add_hangup(notices, terminal->foreground, !on_exit);
+    hangup(records, id);
+}
+
+// Whether group `pgid` is orphaned: none of its live members has a parent in another group of the
+// same session, which could continue it (Linux's will_become_orphaned_pgrp).
+static int orphaned(KernelPidTable *records, int32_t pgid) {
+    FOR_EACH_PROCESS(records, member) {
+        if (member->pgid != pgid || member->state == KERNEL_PID_ZOMBIE) continue;
+        const KernelPidRecord *parent = live_process(records, member->parent);
+        if (parent && parent->pgid != pgid && parent->sid == member->sid) return 0;
+    }
+    return 1;
+}
+
+static int has_stopped(KernelPidTable *records, int32_t pgid) {
+    FOR_EACH_PROCESS(records, member) if (member->pgid == pgid && member->state == KERNEL_PID_STOPPED) return 1;
+    return 0;
+}
+
+// Group `pgid`, which `outside` (a process of another group of its session) connected, may be
+// orphaned now: when it is and has a stopped member, it gets SIGHUP and SIGCONT, as Linux's
+// kill_orphaned_pgrp sends them.
+static void check_orphaned(KernelPidTable *records, int32_t pgid, const KernelPidRecord *outside, Notices *notices) {
+    if (!outside || outside->pgid == pgid || !group_member(records, pgid)) return;
+    if (orphaned(records, pgid) && has_stopped(records, pgid)) add_hangup(notices, pgid, 1);
+}
+
 void kernel_ptable_hangup(KernelProcessTable *table, uint32_t terminal) {
     if (!terminal) return;
     lock(table);
     hangup(table->records, terminal);
     unlock(table);
+}
+
+// Sends `signal` from the kernel to every live process of group `pgid`, without the lock: a pass
+// takes the host processes of a batch of records under it, and sends once it is released.
+static void signal_group(KernelProcessTable *table, int32_t pgid, int signal) {
+    if (!table->host || !table->host->signal || pgid <= 0) return;
+    for (unsigned next = 0; next < KERNEL_PID_SLOTS;) {
+        int64_t hosts[SIGNAL_BATCH];
+        unsigned count = 0;
+        lock(table);
+        for (; next < KERNEL_PID_SLOTS && count < SIGNAL_BATCH; ++next) {
+            const KernelPidRecord *record = &table->records->records[next];
+            if (record->state == KERNEL_PID_FREE || record->state == KERNEL_PID_ZOMBIE ||
+                record->kind != KERNEL_PID_PROCESS || record->pgid != pgid || !record->host ||
+                (record->flags & KERNEL_PID_HOST_GONE))
+                continue;
+            hosts[count++] = record->host;
+        }
+        unlock(table);
+        for (unsigned index = 0; index < count; ++index) table->host->signal(table->context, hosts[index], signal);
+    }
+}
+
+void kernel_ptable_signal_foreground(KernelProcessTable *table, uint32_t terminal, int signal) {
+    lock(table);
+    const KernelPidTerminal *bound = bound_terminal(table->records, terminal);
+    int32_t foreground = bound && group_member(table->records, bound->foreground) ? bound->foreground : 0;
+    unlock(table);
+    signal_group(table, foreground, signal);
+}
+
+int kernel_ptable_terminal_background(KernelProcessTable *table, int32_t pid, uint32_t terminal) {
+    KernelPidTable *records = table->records;
+    int answer = 0;
+    lock(table);
+    const KernelPidRecord *process = live_process(records, pid);
+    const KernelPidTerminal *bound = process && terminal && process->terminal == terminal
+                                         ? session_terminal(records, process->sid) : NULL;
+    if (bound && bound->id == terminal && bound->foreground != process->pgid &&
+        group_member(records, bound->foreground))
+        answer = orphaned(records, process->pgid) ? 2 : 1;
+    unlock(table);
+    return answer;
+}
+
+int kernel_ptable_in_foreground(const KernelProcessTable *table, int32_t pid, uint32_t terminal) {
+    if (!table || pid <= 0 || !terminal) return 0;
+    const KernelPidTable *records = table->records;
+    for (unsigned index = 0; index < KERNEL_PID_SLOTS; ++index) {
+        const KernelPidRecord *record = &records->records[((unsigned)pid + index) & SLOT_MASK];
+        if (__atomic_load_n(&record->state, __ATOMIC_RELAXED) == KERNEL_PID_FREE ||
+            __atomic_load_n(&record->id, __ATOMIC_RELAXED) != pid ||
+            __atomic_load_n(&record->kind, __ATOMIC_RELAXED) != KERNEL_PID_PROCESS)
+            continue;
+        int32_t pgid = __atomic_load_n(&record->pgid, __ATOMIC_RELAXED);
+        int32_t sid = __atomic_load_n(&record->sid, __ATOMIC_RELAXED);
+        for (unsigned slot = 0; slot < KERNEL_PID_TERMINALS; ++slot) {
+            const KernelPidTerminal *bound = &records->terminals[slot];
+            if (__atomic_load_n(&bound->id, __ATOMIC_RELAXED) == terminal)
+                return __atomic_load_n(&bound->sid, __ATOMIC_RELAXED) == sid &&
+                       __atomic_load_n(&bound->foreground, __ATOMIC_RELAXED) == pgid;
+        }
+        return 0;
+    }
+    return 0;
 }
 
 // ---- Exit and reparenting -----------------------------------------------------------------------
@@ -436,12 +566,20 @@ static void end_process(KernelPidTable *records, KernelPidRecord *process, int32
     process->state = KERNEL_PID_ZOMBIE;
     process->status = status;
     process->flags &= (uint8_t)~(KERNEL_PID_REPORT_STOP | KERNEL_PID_REPORT_CONT);
-    if (process->sid == process->id && process->terminal) hangup(records, process->terminal);
+    if (process->sid == process->id && process->terminal) leader_hangup(records, process->terminal, 1, notices);
     int32_t reaper = reaper_of(records, process);
+    int32_t groups[HANGUPS]; // the children's groups in its session, which it may have orphaned
+    unsigned group_count = 0;
     FOR_EACH_PROCESS(records, child) {
         if (child->parent != process->id) continue;
         child->parent = reaper;
-        if (child->state != KERNEL_PID_ZOMBIE) continue;
+        if (child->state != KERNEL_PID_ZOMBIE) {
+            unsigned index = 0;
+            while (index < group_count && groups[index] != child->pgid) ++index;
+            if (index == group_count && group_count < HANGUPS && child->sid == process->sid)
+                groups[group_count++] = child->pgid;
+            continue;
+        }
         // A zombie the new parent hears of, or that nobody will wait for.
         if (reaped_at_once(records, reaper)) release(records, child);
         else {
@@ -449,6 +587,11 @@ static void end_process(KernelPidTable *records, KernelPidRecord *process, int32
             notice_parent(records, notices, reaper, child, code, value);
         }
     }
+    // The groups this end may orphan: its own, which its parent may have been the last to
+    // connect, and its children's, which it may have been.
+    KernelPidRecord *parent = live_process(records, process->parent);
+    if (parent && parent->sid == process->sid) check_orphaned(records, process->pgid, parent, notices);
+    for (unsigned index = 0; index < group_count; ++index) check_orphaned(records, groups[index], process, notices);
     int value, code = status_code(status, &value);
     notice_parent(records, notices, process->parent, process, code, value);
     if (reaped_at_once(records, process->parent)) release(records, process);
@@ -799,7 +942,7 @@ static int move_group(KernelPidTable *records, KernelPidRecord *caller, int32_t 
 }
 
 static int terminal_operation(KernelPidTable *records, KernelPidRecord *caller, enum GuestJobOperation operation,
-                              int32_t target, uint32_t id, int32_t argument, int32_t *value) {
+                              int32_t target, uint32_t id, int32_t argument, int32_t *value, Notices *notices) {
     switch (operation) {
     case JOB_TTY_CURRENT:
         if (!caller->terminal) return -LINUX_ENXIO;
@@ -819,7 +962,7 @@ static int terminal_operation(KernelPidTable *records, KernelPidRecord *caller, 
     }
     case JOB_TTY_DETACH:
         if (caller->terminal != id) return -LINUX_ENOTTY;
-        if (caller->sid == caller->id) hangup(records, id);
+        if (caller->sid == caller->id) leader_hangup(records, id, 0, notices);
         else caller->terminal = 0;
         return 0;
     case JOB_TTY_GET_GROUP: case JOB_TTY_GET_SESSION: {
@@ -851,6 +994,7 @@ static int terminal_operation(KernelPidTable *records, KernelPidRecord *caller, 
 int kernel_ptable_job(KernelProcessTable *table, int32_t caller_id, enum GuestJobOperation operation, int32_t target,
                       uint32_t terminal, int32_t argument, int32_t *value) {
     KernelPidTable *records = table->records;
+    Notices notices = {.count = 0};
     *value = 0;
     int result = 0;
     lock(table);
@@ -873,9 +1017,10 @@ int kernel_ptable_job(KernelProcessTable *table, int32_t caller_id, enum GuestJo
             if (!result) *value = caller->id;
             break;
         default:
-            result = terminal_operation(records, caller, operation, target, terminal, argument, value);
+            result = terminal_operation(records, caller, operation, target, terminal, argument, value, &notices);
         }
     }
     unlock(table);
+    deliver(table, &notices);
     return result;
 }
