@@ -98,6 +98,31 @@ NtStatus nt_set_information(HANDLE handle, void *information, ULONG size, ULONG 
     return ntdll.set_information(handle, &status, information, size, information_class);
 }
 
+NtStatus nt_rename(HANDLE handle, HANDLE root, const wchar_t *name, size_t length, int replace) {
+    // FILE_RENAME_INFORMATION(_EX). The whole structure goes to the host, which may insist on its
+    // declared size even for short names.
+    enum { REPLACE_IF_EXISTS = 0x1, POSIX_SEMANTICS = 0x2, IGNORE_READONLY_ATTRIBUTE = 0x40 };
+    struct {
+        union {
+            BOOLEAN replace; // FILE_RENAME_INFORMATION
+            ULONG flags;     // FILE_RENAME_INFORMATION_EX
+        };
+        HANDLE root;
+        ULONG size;
+        wchar_t name[NT_NAME_MAX];
+    } information = {.root = root, .size = (ULONG)(length * sizeof(wchar_t))};
+    if (length >= NT_NAME_MAX) return STATUS_NAME_TOO_LONG_;
+    memcpy(information.name, name, information.size);
+    information.flags = replace ? REPLACE_IF_EXISTS | POSIX_SEMANTICS | IGNORE_READONLY_ATTRIBUTE : 0;
+    NtStatus status = nt_set_information(handle, &information, sizeof(information), NT_FILE_RENAME_INFORMATION_EX);
+    if (status < 0 && nt_unsupported(status)) {
+        information.flags = 0;
+        information.replace = replace != 0;
+        status = nt_set_information(handle, &information, sizeof(information), NT_FILE_RENAME_INFORMATION);
+    }
+    return status;
+}
+
 int nt_unsupported(NtStatus status) {
     return status == STATUS_INVALID_INFO_CLASS_ || status == STATUS_NOT_IMPLEMENTED_ ||
            status == STATUS_INVALID_PARAMETER_ || status == STATUS_NOT_SUPPORTED_;

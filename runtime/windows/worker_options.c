@@ -6,9 +6,10 @@
 
 // The section holds a Header and then NUL-terminated UTF-8 strings, in this order: the interpreter
 // path, the replacement path, the trace setting, the mount's guest path, the mount's host path,
-// the egress setting, the CPU baseline, the broker's pipe, argv, and the environment. A string
-// that is absent (no trace, no mount, no egress setting, no CPU baseline, no broker) is written
-// empty, and the flags say which are present.
+// the egress setting, the CPU baseline, the broker's pipe, the engine, the instruction policy,
+// argv, and the environment. A string that is absent (no trace, no mount, no egress setting, no
+// CPU baseline, no broker, no engine, no instruction policy) is written empty, and the flags say
+// which are present.
 enum {
     OPTION_TRACE = 1,
     OPTION_STATS = 2,
@@ -18,14 +19,16 @@ enum {
     OPTION_CPU = 32,
     OPTION_ROOTFS_WRITABLE = 64,
     OPTION_BROKER = 128,
+    OPTION_ENGINE = 256,
+    OPTION_INSN_POLICY = 512,
 };
 enum {
     HANDLE_PROGRAM, HANDLE_INTERPRETER, HANDLE_REPLACEMENT, HANDLE_ROOTFS, HANDLE_MOUNT, HANDLE_INSTANCE,
-    HANDLE_COUNT
+    HANDLE_CACHE, HANDLE_COUNT
 };
-enum { FIXED_STRINGS = 8 };
+enum { FIXED_STRINGS = 10 };
 
-static const char MAGIC[8] = "VMIAWOP4";
+static const char MAGIC[8] = "VMIAWOP5";
 
 typedef struct {
     char magic[8];
@@ -79,6 +82,8 @@ static int each_string(const WindowsWorkerOptions *options, const char *mount_ho
         options->egress ? options->egress : "",
         options->cpu ? options->cpu : "",
         options->broker ? options->broker : "",
+        options->engine ? options->engine : "",
+        options->insn_policy ? options->insn_policy : "",
     };
     for (size_t index = 0; index < FIXED_STRINGS; ++index)
         if (!visit(context, fixed[index])) return 0;
@@ -129,14 +134,15 @@ HANDLE windows_worker_options_write(const WindowsWorkerOptions *options, DWORD *
                 handle_value(options->program), handle_value(options->interpreter),
                 handle_value(options->replacement), handle_value(options->rootfs),
                 options->mount.guest_path ? handle_value(options->mount.root) : 0,
-                handle_value(options->instance),
+                handle_value(options->instance), handle_value(options->cache),
             },
             .flags = (options->trace ? OPTION_TRACE : 0) | (options->stats ? OPTION_STATS : 0) |
                      (options->egress ? OPTION_EGRESS : 0) |
                      (options->rootfs_writable ? OPTION_ROOTFS_WRITABLE : 0) |
                      (options->mount.guest_path ? OPTION_MOUNT : 0) |
                      (options->mount.guest_path && options->mount.read_only ? OPTION_MOUNT_READ_ONLY : 0) |
-                     (options->cpu ? OPTION_CPU : 0) | (options->broker ? OPTION_BROKER : 0),
+                     (options->cpu ? OPTION_CPU : 0) | (options->broker ? OPTION_BROKER : 0) |
+                     (options->engine ? OPTION_ENGINE : 0) | (options->insn_policy ? OPTION_INSN_POLICY : 0),
             .argc = (uint32_t)options->argc,
             .envc = (uint32_t)options->envc,
         };
@@ -230,6 +236,9 @@ static DWORD read_view(const unsigned char *view, SIZE_T mapped, WindowsWorkerOp
         .cpu = header.flags & OPTION_CPU ? fixed[6] : NULL,
         .instance = handle_from(header.handles[HANDLE_INSTANCE]),
         .broker = header.flags & OPTION_BROKER ? fixed[7] : NULL,
+        .engine = header.flags & OPTION_ENGINE ? fixed[8] : NULL,
+        .insn_policy = header.flags & OPTION_INSN_POLICY ? fixed[9] : NULL,
+        .cache = handle_from(header.handles[HANDLE_CACHE]),
     };
     return ERROR_SUCCESS;
 }

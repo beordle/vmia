@@ -7,10 +7,12 @@
 // ELFRUN_CONTROL names a FIFO on which the worker takes commands, such as "snapshot FILE"; a
 // snapshot continues in another worker with --restore (see "Snapshots" below).
 //
-// ELFRUN_ENGINE=shadow|aot chooses the engine; see select_engine. ELFRUN_INSN_POLICY sets
-// what the engines do with host-revealing instructions (x86_insn_policy_parse), for
-// example ELFRUN_INSN_POLICY=cpuid=emulate,rdtsc=emulate,rdrand=forbid. ELFRUN_CPU names the
-// CPU baseline the guest is shown (choose_cpu), for example ELFRUN_CPU=x86-64-v2.
+// ELFRUN_ENGINE=aot|shadow chooses the engine's mode (aot by default); ELFRUN_INSN_POLICY sets
+// what the engine does with host-revealing instructions (x86_insn_policy_parse), for
+// example ELFRUN_INSN_POLICY=cpuid=emulate,rdtsc=emulate,rdrand=forbid; ELFRUN_CPU names the
+// CPU baseline the guest is shown, for example ELFRUN_CPU=x86-64-v2. The engine reads all three
+// (x86_shadow_configure; configure_engine) as the Windows x64 worker reads --engine,
+// --insn-policy and --cpu.
 //
 // ELFRUN_EGRESS is where the guest's network traffic goes (core/net/egress.h): direct (the
 // default), deny, or socks5://[USER[:PASSWORD]@]HOST:PORT. The guest's loopback is the instance's
@@ -164,7 +166,7 @@ static struct {
     KernelOverlayFs overlay;
     DirFs devices; // the host's /dev, below the kernel's devices
     KernelMount host_devices;
-    GuestCpuModel cpu; // what the guest is shown of its CPU (choose_cpu)
+    GuestCpuModel cpu; // what the guest is shown of its CPU (configure_engine)
     GuestCpuAux cpu_aux;
     char cpu_features[1024];
     WorkerThread main_thread;
@@ -1105,36 +1107,27 @@ static uint64_t lowest_mapping(void) {
     return strtoull(buffer, NULL, 16);
 }
 
-// Which engine runs the process: the one ELFRUN_ENGINE names (shadow or aot), aot when it is
-// unset. The choice is made before the guest starts.
-static const LinuxEngine *select_engine(const LinuxEngineConfig *config) {
-    const char *wanted = getenv("ELFRUN_ENGINE");
-    if (!wanted || !*wanted) wanted = linux_aot_engine.name;
-    const LinuxEngine *engines[] = {&linux_shadow_engine, &linux_aot_engine};
-    for (size_t i = 0; i < sizeof(engines) / sizeof(engines[0]); ++i) {
-        const LinuxEngine *engine = engines[i];
-        if (strcmp(wanted, engine->name)) continue;
-        const char *error = engine->init(config);
-        if (error) fail(error);
-        return engine;
-    }
-    fail("ELFRUN_ENGINE must be shadow or aot");
-}
-
 static void show_cpu(void);
 
-// The CPU the guest is shown (abi/cpu_model.h): the baseline ELFRUN_CPU names, the host's CPU
-// when it is unset. CPUID, XGETBV, the auxiliary vector and /proc/cpuinfo all show it, and a named
-// baseline is the guest's instruction set: the engines raise SIGILL for what it lacks, and
-// emulate what of it the host lacks where they can (arch/x86_64/insn_isa.h).
-static void choose_cpu(X86InsnPolicy *policy) {
-    const char *name = getenv("ELFRUN_CPU");
-    int baseline = name && *name ? guest_cpu_baseline_parse(GUEST_X86_64, name)
-                                 : (int)guest_cpu_default_baseline(GUEST_X86_64);
-    if (baseline < 0) fail("ELFRUN_CPU must be host, x86-64-v1, x86-64-v2, x86-64-v3 or x86-64-v4");
-    const char *message = x86_insn_policy_choose_cpu(policy, (GuestCpuBaseline)baseline, &worker.cpu);
+// The engine's settings (x86_shadow_configure): its mode from ELFRUN_ENGINE, its instruction
+// policy from ELFRUN_INSN_POLICY, and the CPU the guest is shown (abi/cpu_model.h) from ELFRUN_CPU,
+// the host's when it is unset. CPUID, XGETBV, the auxiliary vector and /proc/cpuinfo all show
+// the CPU, and a named baseline is the guest's instruction set: the engine raises SIGILL for what
+// it lacks, and emulates what of it the host lacks where it can (arch/x86_64/insn_isa.h). A
+// restored process is shown the CPU its snapshot recorded instead (restore_snapshot).
+static void configure_engine(LinuxEngineConfig *config, int restore) {
+    const char *message = x86_shadow_configure(getenv("ELFRUN_ENGINE"), getenv("ELFRUN_INSN_POLICY"),
+                                               restore ? NULL : getenv("ELFRUN_CPU"), &config->mode,
+                                               &config->insn_policy, &worker.cpu);
     if (message) fail(message);
     show_cpu();
+}
+
+// Starts the engine, before the guest does.
+static const LinuxEngine *start_engine(const LinuxEngineConfig *config) {
+    const char *error = linux_shadow_engine.init(config);
+    if (error) fail(error);
+    return &linux_shadow_engine;
 }
 
 // What the auxiliary vector and /proc/cpuinfo show of worker.cpu.
@@ -1413,19 +1406,17 @@ int main(int argc, char **argv) {
         .safe_point = safe_point,
         .sent_signal = catch_signal,
     };
-    const char *message = x86_insn_policy_parse(getenv("ELFRUN_INSN_POLICY"), &config.insn_policy);
-    if (message) fail(message);
+    configure_engine(&config, restore);
     if (restore) {
         restore_snapshot(argv[2], &config.insn_policy);
         guest_isa = config.insn_policy.isa;
-        worker.engine = select_engine(&config);
+        worker.engine = start_engine(&config);
         start_restored_threads();
         start_control();
         run_thread(&worker.main_thread, NULL, NULL);
         pthread_exit(NULL);
     }
     install_standard_streams();
-    choose_cpu(&config.insn_policy);
     guest_isa = config.insn_policy.isa;
     size_t envc = 0;
     while (environ[envc]) ++envc;
@@ -1443,7 +1434,7 @@ int main(int argc, char **argv) {
         _exit(EXIT_WORKER_FAILURE);
     }
     set_process_info();
-    worker.engine = select_engine(&config);
+    worker.engine = start_engine(&config);
     worker.main_thread.guest.tid = (uint32_t)gettid();
     worker.live_threads = 1;
     kernel_task_link(&worker.main_thread.task);
