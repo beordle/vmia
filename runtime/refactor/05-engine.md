@@ -143,7 +143,7 @@
 >
 > 第 9 版的实测（Linux worker，AVX-512 和 AMX 宿主，glibc 2.39 的动态链接程序，`ld.so --list-diagnostics`）：`host` 下 `isa_1=0xf`，glibc-hwcaps 的 v4、v3、v2 子目录都可用；`ELFRUN_CPU=x86-64-v2` 下 `isa_1=0x3`，只有 v2 子目录可用，`xsave_state_size=0`（用 fxsave 跳板），`__builtin_cpu_supports("avx2")` 为 0，AT_HWCAP 是 `0x7888111`，`/proc/cpuinfo` 的 flags 只有 v2 的特性；`x86-64-v3` 下 `isa_1=0x7`，AVX2 可用而 AVX-512 不可用，`xsave_state_size` 是宿主的完整大小（XSAVE 跳板，不是 XSAVEC）。
 
-> **Engine audit fixes (translator versions 11 to 15).** Findings 4 to 10 of the x86-64 engine audit, each with a test that failed before its fix:
+> **Engine audit fixes (translator versions 11 to 16; 16 after the merge with position-independent AOT entries).** Findings 4 to 10 of the x86-64 engine audit, each with a test that failed before its fix:
 >
 > - **Lookup race** (#6): the inline probe read the key and then the PC of a table entry, so a concurrent refill for a colliding RIP sent a thread once to the wrong block. Table entries are block headers now (`{key = -rip, entry}`), the same pointers cells hold: one 8-byte load gives the key and the entry together. `tests/arch/x86_64/test_lookup_race.c` (32 million lookups against refills, none to the wrong block; translator version 11).
 > - **XBEGIN** (#7): its rel32 was copied unchanged, so an abort jumped into the bank relative to the translation. The fallback is an exit to the guest's fallback RIP now (translator version 12).
