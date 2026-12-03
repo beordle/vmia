@@ -1,5 +1,6 @@
 #include "fd_table.h"
 #include "errno_map.h"
+#include "file_lock.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -102,6 +103,7 @@ void guest_resource_close(GuestFdResource resource) {
 
 void guest_file_release(GuestFileDescription *file) {
     if (--file->references) return;
+    kernel_file_locks_release(file);
     if (file->on_destroy) file->on_destroy(file);
     guest_resource_close(file->resource);
     free(file);

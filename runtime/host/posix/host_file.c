@@ -2,15 +2,18 @@
 
 #include "host_file.h"
 #include "../../core/errno_map.h"
+#include "../../core/file_lock.h"
 #include "../../core/fs/kernfs.h"
 #include "../../core/guest.h"
+#include "../../core/sys_signal.h"
+#include "../../core/task.h"
 
 #include <dirent.h>
 #include <errno.h>
-#include <poll.h>
 #include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/time.h>
 #include <unistd.h>
@@ -251,6 +254,62 @@ static int file_utimens(void *object, const KernelTimespec times[2]) {
     return (int)result_of(futimens(((HostFile *)object)->fd, host));
 }
 
+// A lock that may wait: not begun when the calling thread can take a signal already, and ended by
+// one that comes meanwhile, whose host handler interrupts the host call (EINTR).
+static int may_wait(void) { return !(kernel_current && kernel_signal_deliverable(kernel_current)); }
+
+// flock(2) of the host, on the host's open file description, which a forked process shares.
+static int file_flock(void *object, int operation) {
+    HostFile *file = object;
+    int kind = operation & ~LINUX_LOCK_NB;
+    int host = (kind == LINUX_LOCK_SH ? LOCK_SH : kind == LINUX_LOCK_EX ? LOCK_EX : LOCK_UN) |
+               (operation & LINUX_LOCK_NB ? LOCK_NB : 0);
+    int waits = kind != LINUX_LOCK_UN && !(operation & LINUX_LOCK_NB);
+    if (waits && !may_wait()) return -LINUX_EINTR;
+    if (waits) block_begin(file);
+    int result = (int)result_of(flock(file->fd, host));
+    if (waits) block_end(file);
+    return result;
+}
+
+// fcntl record locks of the host: F_SETLK and the like belong to the host process, which is the
+// guest process, and the F_OFD_ forms to the host's open file description. A host without OFD
+// locks leaves those to core/ (-LINUX_ENOSYS).
+static int file_lock(void *object, int command, void *argument) {
+    HostFile *file = object;
+    LinuxFlock *request = argument;
+    int host_command;
+    switch (command) {
+    case LINUX_F_GETLK: host_command = F_GETLK; break;
+    case LINUX_F_SETLK: host_command = F_SETLK; break;
+    case LINUX_F_SETLKW: host_command = F_SETLKW; break;
+#ifdef F_OFD_SETLK
+    case LINUX_F_OFD_GETLK: host_command = F_OFD_GETLK; break;
+    case LINUX_F_OFD_SETLK: host_command = F_OFD_SETLK; break;
+    case LINUX_F_OFD_SETLKW: host_command = F_OFD_SETLKW; break;
+#endif
+    default: return -LINUX_ENOSYS;
+    }
+    struct flock host = {
+        .l_type = (short)(request->type == LINUX_F_RDLCK ? F_RDLCK : request->type == LINUX_F_WRLCK ? F_WRLCK : F_UNLCK),
+        .l_whence = (short)request->whence, // SEEK_SET, SEEK_CUR and SEEK_END are 0, 1 and 2 everywhere
+        .l_start = (off_t)request->start,
+        .l_len = (off_t)request->len,
+        .l_pid = (pid_t)request->pid,
+    };
+    int waits = command == LINUX_F_SETLKW || command == LINUX_F_OFD_SETLKW;
+    if (waits && !may_wait()) return -LINUX_EINTR;
+    if (waits) block_begin(file);
+    int result = (int)result_of(fcntl(file->fd, host_command, &host));
+    if (waits) block_end(file);
+    if (!result && (command == LINUX_F_GETLK || command == LINUX_F_OFD_GETLK)) {
+        *request = (LinuxFlock){
+            .type = (int16_t)(host.l_type == F_RDLCK ? LINUX_F_RDLCK : host.l_type == F_WRLCK ? LINUX_F_WRLCK : LINUX_F_UNLCK),
+            .whence = host.l_whence, .start = host.l_start, .len = host.l_len, .pid = host.l_pid};
+    }
+    return result;
+}
+
 static void file_close(void *object) {
     HostFile *file = object;
     if (file->listing) closedir(file->listing);
@@ -274,6 +333,8 @@ const KernelFileOps host_file_ops = {
     .fsync = file_fsync,
     .chmod = file_chmod,
     .utimens = file_utimens,
+    .flock = file_flock,
+    .lock = file_lock,
     .close = file_close,
 };
 
@@ -322,87 +383,4 @@ int host_open_flags(uint64_t kflags) {
     if (kflags & KOPEN_PATH) flags = O_PATH | O_CLOEXEC | (flags & (O_DIRECTORY | O_NOFOLLOW));
 #endif
     return flags;
-}
-
-// ---- poll ---------------------------------------------------------------------------------------
-
-enum {
-    // The poll bits POSIX hosts share with Linux.
-    POLL_SHARED = GUEST_EVENT_IN | 0x002 /* PRI */ | GUEST_EVENT_OUT | GUEST_EVENT_ERR | GUEST_EVENT_HUP,
-    POLL_INVALID = 0x020, // POLLNVAL
-};
-_Static_assert(POLLIN == GUEST_EVENT_IN && POLLPRI == 0x002 && POLLOUT == GUEST_EVENT_OUT && POLLERR == GUEST_EVENT_ERR &&
-                   POLLHUP == GUEST_EVENT_HUP && POLLNVAL == POLL_INVALID,
-               "poll bits");
-
-static int64_t now_ns(void) {
-    struct timespec now;
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    return (int64_t)now.tv_sec * 1000000000 + now.tv_nsec;
-}
-
-int64_t host_files_poll(const GuestFdTable *table, GuestPollFd *fds, size_t count, int64_t *remaining_ns,
-                        const KernelBlockHooks *block) {
-    struct pollfd local[64];
-    GuestFileDescription *held_local[64];
-    struct pollfd *host = count <= 64 ? local : malloc(count * sizeof(*host));
-    GuestFileDescription **held = count <= 64 ? held_local : calloc(count, sizeof(*held));
-    if (!host || !held) {
-        if (host != local) free(host);
-        if (held != held_local) free(held);
-        return -LINUX_ENOMEM;
-    }
-    // Each file is held while the locks are dropped, so that its descriptor stays the same.
-    int ready = 0;
-    for (size_t i = 0; i < count; ++i) {
-        fds[i].revents = 0;
-        host[i] = (struct pollfd){.fd = -1};
-        held[i] = NULL;
-        if (fds[i].fd < 0) continue;
-        GuestFileDescription *file = guest_fd_acquire(table, fds[i].fd);
-        if (!file) {
-            fds[i].revents = POLL_INVALID;
-            ++ready;
-            continue;
-        }
-        held[i] = file;
-        int descriptor = host_file_fd(guest_file_resource(file));
-        if (descriptor < 0) {
-            fds[i].revents = fds[i].events & (GUEST_EVENT_IN | GUEST_EVENT_OUT);
-            ready += fds[i].revents != 0;
-            continue;
-        }
-        host[i] = (struct pollfd){.fd = descriptor, .events = (short)(fds[i].events & POLL_SHARED)};
-    }
-
-    int64_t wait = ready ? 0 : *remaining_ns;
-    struct timespec limit = {(time_t)(wait / 1000000000), (long)(wait % 1000000000)};
-    int64_t start = now_ns();
-    int blocking = wait != 0;
-    if (blocking && block) block->unlock_before_sleep(block->ctx);
-#ifdef __linux__
-    int result = ppoll(host, (nfds_t)count, wait < 0 ? NULL : &limit, NULL);
-#else
-    int result = poll(host, (nfds_t)count, wait < 0 ? -1 : (int)((wait + 999999) / 1000000));
-    (void)limit;
-#endif
-    int error = errno;
-    if (blocking && block) block->lock_after_sleep(block->ctx);
-    if (*remaining_ns > 0) {
-        int64_t left = *remaining_ns - (now_ns() - start);
-        *remaining_ns = left > 0 ? left : 0;
-    }
-
-    int64_t answer = result < 0 ? -(int64_t)linux_errno_from_posix(error) : 0;
-    if (result >= 0) {
-        for (size_t i = 0; i < count; ++i) {
-            if (host[i].fd >= 0) fds[i].revents = (uint16_t)(host[i].revents & (POLL_SHARED | POLL_INVALID));
-            answer += fds[i].revents != 0;
-        }
-    }
-    for (size_t i = 0; i < count; ++i)
-        if (held[i]) guest_file_release(held[i]);
-    if (host != local) free(host);
-    if (held != held_local) free(held);
-    return answer;
 }

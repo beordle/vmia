@@ -4,6 +4,7 @@
 #include "abi_wire.h"
 #include "errno_map.h"
 #include "file_io.h"
+#include "file_lock.h"
 #include "pipe.h"
 
 #include <stdlib.h>
@@ -571,6 +572,31 @@ static int64_t sys_ftruncate(KernelFiles *files, const uint64_t args[6]) {
     return resource->ops->ftruncate(object, (int64_t)args[1]);
 }
 
+// truncate: the file at the path, opened for writing as Linux requires of it, is cut to length.
+static int64_t sys_truncate(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
+    if ((int64_t)args[1] < 0) return -LINUX_EINVAL;
+    KernelPath path;
+    int error = resolve_at(files, memory, (uint64_t)(int64_t)KERNEL_AT_FDCWD, args[0], 0, &path);
+    if (error) return error;
+    KernelStat status;
+    error = stat_resolved(&path, 0, &status);
+    if (!error) {
+        if (is_directory(&status)) error = -LINUX_EISDIR;
+        else if (path.trailing_slash) error = -LINUX_ENOTDIR;
+        else if ((status.mode & MODE_TYPE) != MODE_REGULAR) error = -LINUX_EINVAL;
+        else if (read_only(&path)) error = -LINUX_EROFS;
+    }
+    KernelOpened opened;
+    if (!error) error = open_resolved(&path, KOPEN_WRONLY | KOPEN_NOCTTY | KOPEN_NONBLOCK, 0, &opened);
+    kernel_path_release(&path);
+    if (error) return error;
+    const GuestFdResource *resource = kernel_opened_resource(&opened);
+    error = resource->ops && resource->ops->ftruncate ? resource->ops->ftruncate(resource->metadata, (int64_t)args[1])
+                                                      : -LINUX_EINVAL;
+    kernel_opened_release(&opened);
+    return error;
+}
+
 static int64_t sys_fallocate(KernelFiles *files, const uint64_t args[6]) {
     if (!guest_fd_get(files->table, (int)args[0])) return -LINUX_EBADF;
     if ((int64_t)args[2] < 0 || (int64_t)args[3] <= 0) return -LINUX_EINVAL;
@@ -582,16 +608,113 @@ static int64_t sys_fsync(KernelFiles *files, const uint64_t args[6]) {
     return resource->ops->fsync(object, 0);
 }
 
-static int64_t sys_flock(KernelFiles *files, const uint64_t args[6]) {
-    enum { SHARED = 1, EXCLUSIVE = 2, NONBLOCKING = 4, UNLOCK = 8 };
-    if (!guest_fd_get(files->table, (int)args[0])) return -LINUX_EBADF;
-    uint64_t operation = args[1] & ~(uint64_t)NONBLOCKING;
-    if (operation != SHARED && operation != EXCLUSIVE && operation != UNLOCK) return -LINUX_EINVAL;
-    return 0; // one process: no other holder to wait for
-}
-
 static int get_open_flags(const GuestFdResource *resource) {
     return resource->ops && resource->ops->get_flags ? resource->ops->get_flags(resource->metadata) : KOPEN_RDWR;
+}
+
+// ---- Advisory locks -----------------------------------------------------------------------------
+//
+// The file takes them in the host when it can (KernelFileOps.flock, .lock), so that they hold
+// against other processes too; otherwise core/ keeps them for the process (file_lock.h). The open
+// file is held while a lock waits with the process locks dropped, so that it outlives the wait.
+
+// Which file `resource` is, to locks: its device and inode, or its address for an object without.
+static KernelFileId lock_file_id(const GuestFdResource *resource) {
+    KernelStat status;
+    if (resource->ops && resource->ops->stat && !resource->ops->stat(resource->metadata, &status))
+        return (KernelFileId){status.dev, status.ino};
+    return (KernelFileId){UINT64_MAX, (uint64_t)(uintptr_t)resource->metadata};
+}
+
+static int64_t sys_flock(KernelFiles *files, const uint64_t args[6]) {
+    int operation = (int)args[1];
+    int kind = operation & ~LINUX_LOCK_NB;
+    if (kind != LINUX_LOCK_SH && kind != LINUX_LOCK_EX && kind != LINUX_LOCK_UN) {
+        return guest_fd_get(files->table, (int)args[0]) ? -LINUX_EINVAL : -LINUX_EBADF;
+    }
+    GuestFileDescription *file = guest_fd_acquire(files->table, (int)args[0]);
+    if (!file) return -LINUX_EBADF;
+    const GuestFdResource *resource = guest_file_resource(file);
+    int result = resource->ops && resource->ops->flock ? resource->ops->flock(resource->metadata, operation)
+                                                       : -LINUX_ENOSYS;
+    if (result == -LINUX_ENOSYS) {
+        int type = kind == LINUX_LOCK_SH ? LINUX_F_RDLCK : kind == LINUX_LOCK_EX ? LINUX_F_WRLCK : LINUX_F_UNLCK;
+        int64_t start = 0, end = INT64_MAX;
+        result = kernel_file_lock(lock_file_id(resource), file, 1,
+                                  operation & LINUX_LOCK_NB ? KERNEL_LOCK_TRY : KERNEL_LOCK_WAIT, &type, &start,
+                                  &end, files->block);
+    }
+    guest_file_release(file);
+    return result;
+}
+
+// A record lock that core/ keeps: `request` as fcntl `command` gives it, made absolute.
+static int lock_in_core(const GuestFdResource *resource, const GuestFileDescription *file, int command,
+                        LinuxFlock *request, const KernelBlockHooks *block) {
+    int64_t base = 0;
+    if (request->whence == 1) { // SEEK_CUR
+        base = resource->ops && resource->ops->lseek ? resource->ops->lseek(resource->metadata, 0, 1) : -LINUX_ESPIPE;
+        if (base < 0) return (int)base;
+    } else if (request->whence == 2) { // SEEK_END
+        KernelStat status;
+        int error = stat_resource(resource, &status);
+        if (error) return error;
+        base = status.size;
+    }
+    int64_t start, end;
+    if (__builtin_add_overflow(base, request->start, &start)) return -LINUX_EOVERFLOW;
+    if (request->len == 0) {
+        end = INT64_MAX;
+    } else if (request->len > 0) {
+        if (__builtin_add_overflow(start, request->len, &end)) return -LINUX_EOVERFLOW;
+    } else {
+        end = start;
+        start += request->len;
+    }
+    if (start < 0) return -LINUX_EINVAL;
+    int ofd = command >= LINUX_F_OFD_GETLK;
+    KernelLockMode mode = command == LINUX_F_GETLK || command == LINUX_F_OFD_GETLK ? KERNEL_LOCK_TEST
+                          : command == LINUX_F_SETLK || command == LINUX_F_OFD_SETLK ? KERNEL_LOCK_TRY
+                                                                                     : KERNEL_LOCK_WAIT;
+    int type = request->type;
+    int result = kernel_file_lock(lock_file_id(resource), ofd ? file : NULL, 0, mode, &type, &start, &end, block);
+    if (!result && mode == KERNEL_LOCK_TEST) {
+        request->type = (int16_t)type;
+        if (type != LINUX_F_UNLCK) {
+            // Every lock core/ records is an open file description's: Linux reports pid -1.
+            *request = (LinuxFlock){.type = (int16_t)type, .whence = 0, .start = start,
+                                    .len = end == INT64_MAX ? 0 : end - start, .pid = -1};
+        }
+    }
+    return result;
+}
+
+// F_GETLK, F_SETLK, F_SETLKW and their F_OFD_ forms, with the struct flock at `address`.
+static int64_t sys_fcntl_lock(KernelFiles *files, const GuestMemory *memory, int fd, int command, uint64_t address) {
+    LinuxFlock request;
+    if (!guest_fd_get(files->table, fd)) return -LINUX_EBADF;
+    if (get(memory, address, &request, sizeof(request))) return -LINUX_EFAULT;
+    int testing = command == LINUX_F_GETLK || command == LINUX_F_OFD_GETLK;
+    if (request.type != LINUX_F_RDLCK && request.type != LINUX_F_WRLCK && request.type != LINUX_F_UNLCK)
+        return -LINUX_EINVAL;
+    if ((testing && request.type == LINUX_F_UNLCK) || request.whence < 0 || request.whence > 2 ||
+        (command >= LINUX_F_OFD_GETLK && request.pid))
+        return -LINUX_EINVAL;
+    GuestFileDescription *file = guest_fd_acquire(files->table, fd);
+    const GuestFdResource *resource = guest_file_resource(file);
+    int access = get_open_flags(resource) & KOPEN_ACCMODE;
+    int result;
+    if (!testing && ((request.type == LINUX_F_RDLCK && access == KOPEN_WRONLY) ||
+                     (request.type == LINUX_F_WRLCK && access == KOPEN_RDONLY))) {
+        result = -LINUX_EBADF; // a lock needs the access it guards
+    } else {
+        result = resource->ops && resource->ops->lock ? resource->ops->lock(resource->metadata, command, &request)
+                                                      : -LINUX_ENOSYS;
+        if (result == -LINUX_ENOSYS) result = lock_in_core(resource, file, command, &request, files->block);
+    }
+    guest_file_release(file);
+    if (!result && testing) result = put(memory, address, &request, sizeof(request));
+    return result;
 }
 
 static int set_open_flags(const GuestFdResource *resource, unsigned flags) {
@@ -601,11 +724,7 @@ static int set_open_flags(const GuestFdResource *resource, unsigned flags) {
 // F_GETFL, F_SETFL (KOPEN_* flags, core/linux.c converts them) and the commands core/linux.c
 // leaves to the host.
 static int64_t sys_fcntl(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
-    enum {
-        GETFL = 3, SETFL = 4, GETLK = 5, SETLK = 6, SETLKW = 7, SETOWN = 8, GETOWN = 9,
-        OFD_GETLK = 36, OFD_SETLK = 37, OFD_SETLKW = 38, SETPIPE_SZ = 1031, GETPIPE_SZ = 1032,
-        UNLOCKED = 2,
-    };
+    enum { GETFL = 3, SETFL = 4, SETOWN = 8, GETOWN = 9, SETPIPE_SZ = 1031, GETPIPE_SZ = 1032 };
     const GuestFdResource *resource = guest_fd_get(files->table, (int)args[0]);
     if (!resource) return -LINUX_EBADF;
     switch (args[1]) {
@@ -616,16 +735,13 @@ static int64_t sys_fcntl(KernelFiles *files, const GuestMemory *memory, const ui
         unsigned changeable = KOPEN_APPEND | KOPEN_NONBLOCK | KOPEN_FASYNC | KOPEN_DIRECT | KOPEN_NOATIME;
         return set_open_flags(resource, ((unsigned)current & ~changeable) | ((unsigned)args[2] & changeable));
     }
-    case GETLK:
-    case OFD_GETLK: {
-        // One process holds every lock: the lock asked about could always be placed.
-        int16_t type = UNLOCKED;
-        return put(memory, args[2], &type, sizeof(type));
-    }
-    case SETLK:
-    case SETLKW:
-    case OFD_SETLK:
-    case OFD_SETLKW:
+    case LINUX_F_GETLK:
+    case LINUX_F_SETLK:
+    case LINUX_F_SETLKW:
+    case LINUX_F_OFD_GETLK:
+    case LINUX_F_OFD_SETLK:
+    case LINUX_F_OFD_SETLKW:
+        return sys_fcntl_lock(files, memory, (int)args[0], (int)args[1], args[2]);
     case SETOWN:
     case GETOWN:
         return 0;
@@ -688,7 +804,7 @@ int kernel_files_handles(GuestOperation op) {
     case GUEST_CHDIR: case GUEST_FCHDIR: case GUEST_UNLINKAT: case GUEST_MKDIRAT: case GUEST_MKNODAT:
     case GUEST_UMASK: case GUEST_RENAMEAT: case GUEST_LINKAT: case GUEST_SYMLINKAT: case GUEST_READLINKAT:
     case GUEST_FCHMODAT: case GUEST_UTIMENSAT: case GUEST_FSYNC: case GUEST_FTRUNCATE: case GUEST_FALLOCATE:
-    case GUEST_FLOCK:
+    case GUEST_FLOCK: case GUEST_TRUNCATE:
         return 1;
     default:
         return 0;
@@ -733,6 +849,7 @@ int64_t kernel_files_operation(KernelFiles *files, const GuestMemory *memory, Gu
     case GUEST_FTRUNCATE: return sys_ftruncate(files, args);
     case GUEST_FALLOCATE: return sys_fallocate(files, args);
     case GUEST_FLOCK: return sys_flock(files, args);
+    case GUEST_TRUNCATE: return sys_truncate(files, memory, args);
     default: return -LINUX_ENOSYS;
     }
 }

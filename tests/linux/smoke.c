@@ -24,8 +24,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/auxv.h>
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/random.h>
+#include <sys/select.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/syscall.h>
@@ -369,6 +373,198 @@ static void check_processes(void) {
     report("posix-spawn-missing", spawned == ENOENT, "posix_spawn did not report ENOENT");
 }
 
+// ---- Readiness and locks -------------------------------------------------------------------------
+
+// Writes one byte to a descriptor after a while, from another thread.
+static void *write_later(void *fd) {
+    struct timespec time = {0, 30 * 1000000L};
+    nanosleep(&time, NULL);
+    uint64_t one = 1; // eight bytes, for an eventfd
+    return (void *)(intptr_t)write(*(int *)fd, &one, sizeof(one));
+}
+
+static void check_events(void) {
+    int ends[2];
+    if (pipe(ends)) ends[0] = ends[1] = -1;
+    // select through the C library and through the system call itself (x86-64's select, 23).
+    fd_set readable;
+    FD_ZERO(&readable);
+    FD_SET(ends[0], &readable);
+    struct timeval wait = {0, 10000};
+    int idle = select(ends[0] + 1, &readable, NULL, NULL, &wait);
+    int written = write(ends[1], "x", 1) == 1;
+    FD_ZERO(&readable);
+    FD_SET(ends[0], &readable);
+    fd_set writable;
+    FD_ZERO(&writable);
+    FD_SET(ends[1], &writable);
+    wait = (struct timeval){1, 0};
+    long ready = syscall(SYS_select, ends[1] + 1, &readable, &writable, NULL, &wait);
+    report("select", idle == 0 && written && ready == 2 && FD_ISSET(ends[0], &readable) && FD_ISSET(ends[1], &writable) &&
+                     wait.tv_sec <= 1, "pipe readiness through select");
+    char byte;
+    if (read(ends[0], &byte, 1) != 1) report("select-read", 0, "the byte select saw");
+
+    // epoll: an idle pipe has no event, a byte written from another thread wakes a blocked wait.
+    int epoll = epoll_create1(EPOLL_CLOEXEC);
+    struct epoll_event event = {.events = EPOLLIN, .data.u64 = 77}, got[2];
+    int added = epoll >= 0 && epoll_ctl(epoll, EPOLL_CTL_ADD, ends[0], &event) == 0;
+    int none = epoll_wait(epoll, got, 2, 0) == 0;
+    pthread_t thread;
+    pthread_create(&thread, NULL, write_later, &ends[1]);
+    int woken = epoll_wait(epoll, got, 2, 2000) == 1 && got[0].data.u64 == 77 && (got[0].events & EPOLLIN);
+    pthread_join(thread, NULL);
+    char drained[8];
+    ssize_t taken = read(ends[0], drained, sizeof(drained));
+    errno = 0;
+    int deleted = epoll_ctl(epoll, EPOLL_CTL_DEL, ends[0], NULL) == 0 &&
+                  epoll_ctl(epoll, EPOLL_CTL_DEL, ends[0], NULL) == -1 && errno == ENOENT;
+    report("epoll", added && none && woken && taken == 8 && deleted, "epoll on a pipe");
+
+    // eventfd: writes add up, a read takes the sum, a nonblocking read of zero fails; it wakes
+    // poll and epoll waits like any other descriptor.
+    int counter = eventfd(0, EFD_CLOEXEC);
+    uint64_t value = 0, three = 3, four = 4;
+    int summed = counter >= 0 && write(counter, &three, 8) == 8 && write(counter, &four, 8) == 8 &&
+                 read(counter, &value, 8) == 8 && value == 7;
+    int nonblocking = eventfd(0, EFD_NONBLOCK);
+    errno = 0;
+    int empty = nonblocking >= 0 && read(nonblocking, &value, 8) == -1 && errno == EAGAIN;
+    report("eventfd", summed && empty, "eventfd counting");
+    struct pollfd watched[2] = {{.fd = ends[0], .events = POLLIN}, {.fd = counter, .events = POLLIN}};
+    pthread_create(&thread, NULL, write_later, &counter);
+    int polled = poll(watched, 2, 2000) == 1 && watched[1].revents == POLLIN && !watched[0].revents;
+    pthread_join(thread, NULL);
+    event = (struct epoll_event){.events = EPOLLIN, .data.u64 = 5};
+    int watched_counter = epoll_ctl(epoll, EPOLL_CTL_ADD, counter, &event) == 0 && epoll_wait(epoll, got, 2, 0) == 1 &&
+                          got[0].data.u64 == 5 && read(counter, &value, 8) == 8 && value == 1 &&
+                          epoll_wait(epoll, got, 2, 0) == 0;
+    report("eventfd-wait", polled && watched_counter, "poll and epoll on an eventfd");
+    close(counter);
+    close(nonblocking);
+    close(epoll);
+    close(ends[0]);
+    close(ends[1]);
+}
+
+// What a forked child reports by its exit status: 0 for yes, 1 for no.
+static int in_child(int (*question)(const char *path), const char *path) {
+    pid_t pid = fork();
+    if (pid == 0) _exit(question(path) ? 0 : 1);
+    return exit_status(pid) == 0;
+}
+
+static int flock_refused(const char *path) {
+    int fd = open(path, O_RDONLY);
+    return fd >= 0 && flock(fd, LOCK_SH | LOCK_NB) == -1 && errno == EWOULDBLOCK;
+}
+
+static int flock_granted(const char *path) {
+    int fd = open(path, O_RDONLY);
+    return fd >= 0 && flock(fd, LOCK_SH | LOCK_NB) == 0;
+}
+
+// The parent's write lock on bytes 0..9, as F_GETLK and F_SETLK see it from another process.
+static int record_lock_seen(const char *path) {
+    int fd = open(path, O_RDWR);
+    struct flock lock = {.l_type = F_RDLCK, .l_whence = SEEK_SET, .l_start = 5, .l_len = 1};
+    int reported = fd >= 0 && fcntl(fd, F_GETLK, &lock) == 0 && lock.l_type == F_WRLCK && lock.l_start == 0 &&
+                   lock.l_len == 10 && lock.l_pid == getppid();
+    struct flock beyond = {.l_type = F_WRLCK, .l_whence = SEEK_SET, .l_start = 10, .l_len = 5};
+    struct flock inside = {.l_type = F_RDLCK, .l_whence = SEEK_SET, .l_start = 9, .l_len = 1};
+    errno = 0;
+    return reported && fcntl(fd, F_SETLK, &beyond) == 0 && fcntl(fd, F_SETLK, &inside) == -1 &&
+           (errno == EAGAIN || errno == EACCES);
+}
+
+static int lock_taken_fd; // where hold_lock_briefly says it has the lock
+
+// Takes a write lock on the whole file, says so, and holds it a while before the child exits,
+// which releases it.
+static int hold_lock_briefly(const char *path) {
+    int fd = open(path, O_RDWR);
+    struct flock lock = {.l_type = F_WRLCK, .l_whence = SEEK_SET};
+    if (fd < 0 || fcntl(fd, F_SETLK, &lock) || write(lock_taken_fd, "l", 1) != 1) return 0;
+    struct timespec time = {0, 50 * 1000000L};
+    nanosleep(&time, NULL);
+    return 1;
+}
+
+static void check_locks(void) {
+    char base[] = "/tmp/smoke-lock.XXXXXX", path[64];
+    if (!mkdtemp(base)) {
+        report("lock-directory", 0, "mkdtemp below /tmp");
+        return;
+    }
+    snprintf(path, sizeof(path), "%s/file", base);
+    int fd = open(path, O_RDWR | O_CREAT, 0600);
+    report("truncate", fd >= 0 && write(fd, "hello world", 11) == 11 && truncate(path, 3) == 0 &&
+                       lseek(fd, 0, SEEK_END) == 3 && syscall(SYS_truncate, path, 7L) == 0 &&
+                       lseek(fd, 0, SEEK_END) == 7, "truncate by path");
+    errno = 0;
+    report("truncate-directory", truncate(base, 0) == -1 && errno == EISDIR, "expected EISDIR");
+
+    // flock: between open file descriptions of this process, and of another process.
+    int other = open(path, O_RDONLY);
+    int held = flock(fd, LOCK_EX) == 0;
+    errno = 0;
+    int refused_here = flock(other, LOCK_SH | LOCK_NB) == -1 && errno == EWOULDBLOCK;
+    int copy = dup(fd);
+    int dup_shares = flock(copy, LOCK_EX | LOCK_NB) == 0; // the same description already holds it
+    close(copy);
+    report("flock", held && refused_here && dup_shares, "flock between open files");
+    int refused_there = in_child(flock_refused, path);
+    flock(fd, LOCK_UN);
+    report("flock-fork", refused_there && in_child(flock_granted, path) && flock(other, LOCK_SH | LOCK_NB) == 0,
+           "flock across processes");
+    flock(other, LOCK_UN);
+
+    // fcntl record locks: another process sees them with F_GETLK and is refused by F_SETLK.
+    struct flock lock = {.l_type = F_WRLCK, .l_whence = SEEK_SET, .l_start = 0, .l_len = 10};
+    int locked = fcntl(fd, F_SETLK, &lock) == 0;
+    report("fcntl-getlk", locked && in_child(record_lock_seen, path), "a record lock seen from another process");
+    lock.l_type = F_UNLCK;
+    fcntl(fd, F_SETLK, &lock);
+
+    // Open file description locks conflict within one process; F_OFD_GETLK reports pid -1.
+    struct flock ofd = {.l_type = F_WRLCK, .l_whence = SEEK_SET, .l_start = 2, .l_len = 2};
+    int placed = fcntl(fd, F_OFD_SETLK, &ofd) == 0;
+    struct flock probe = {.l_type = F_RDLCK, .l_whence = SEEK_SET, .l_start = 0, .l_len = 0};
+    int seen = fcntl(other, F_OFD_GETLK, &probe) == 0 && probe.l_type == F_WRLCK && probe.l_start == 2 &&
+               probe.l_len == 2 && probe.l_pid == -1;
+    errno = 0;
+    probe = (struct flock){.l_type = F_RDLCK, .l_whence = SEEK_SET, .l_start = 3, .l_len = 1};
+    int refused = fcntl(other, F_OFD_SETLK, &probe) == -1 && errno == EAGAIN;
+    report("fcntl-ofd", placed && seen && refused, "open file description locks");
+    close(fd); // releases the OFD lock: the description is gone
+    report("fcntl-ofd-close", fcntl(other, F_OFD_SETLK, &probe) == 0, "the lock outlived its description");
+    probe.l_type = F_UNLCK;
+    fcntl(other, F_OFD_SETLK, &probe);
+
+    // F_SETLKW waits for another process's lock to go.
+    int ends[2];
+    if (pipe(ends)) ends[0] = ends[1] = -1;
+    lock_taken_fd = ends[1];
+    pid_t pid = fork();
+    if (pid == 0) _exit(hold_lock_briefly(path) ? 0 : 1);
+    char byte = 0;
+    int signalled = read(ends[0], &byte, 1) == 1;
+    int rw = open(path, O_RDWR);
+    struct flock wanted = {.l_type = F_WRLCK, .l_whence = SEEK_SET};
+    struct timespec start, end;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    int waited = fcntl(rw, F_SETLKW, &wanted) == 0;
+    clock_gettime(CLOCK_MONOTONIC, &end);
+    long elapsed_ms = (end.tv_sec - start.tv_sec) * 1000 + (end.tv_nsec - start.tv_nsec) / 1000000;
+    report("fcntl-setlkw", signalled && waited && elapsed_ms >= 20 && exit_status(pid) == 0, "F_SETLKW did not wait");
+    close(rw);
+    close(ends[0]);
+    close(ends[1]);
+    close(other);
+    unlink(path);
+    rmdir(base);
+}
+
 // ---- Signals ---------------------------------------------------------------------------------------
 
 static volatile sig_atomic_t caught, caught_signal, caught_code, caught_pid, caught_on_stack;
@@ -621,6 +817,8 @@ int main(int argc, char **argv) {
     check_process();
     check_threads();
     check_processes();
+    check_events();
+    check_locks();
     check_signals();
     printf("%s\n", failures ? "FAILED" : "PASSED");
     return failures != 0;

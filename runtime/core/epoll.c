@@ -559,6 +559,39 @@ static void unsubscribe_all(SubscribedWaiter *subs, size_t count) {
     }
 }
 
+// Holds the open file at `fd` for a wait on its host resource and adds that to `natives`, when
+// the host can sleep on it (KernelHostPollOps.wait_native).
+static void hold_native(KernelEpollRegistry *reg, int fd, GuestFdResource res, uint32_t events,
+                        SubscribedWaiter *subs, size_t *nsubs, KernelHostWait *natives, size_t *nnatives) {
+    if (!reg->host_poll.wait_native || res.kind == GUEST_FILE_KERNEL) return;
+    uintptr_t sock = 0;
+    if (reg->host_poll.is_host_socket && reg->host_poll.is_host_socket(res, &sock)) return;
+    subs[*nsubs] = (SubscribedWaiter){.ref = guest_fd_acquire(reg->files, fd)};
+    if (!subs[*nsubs].ref) return;
+    ++*nsubs;
+    natives[(*nnatives)++] = (KernelHostWait){.resource = res, .events = events};
+}
+
+#ifndef _WIN32
+// The sleep of epoll_wait and poll, with the process locks dropped: on `blocker` until
+// `deadline_ns`, and on the host resources in `natives` through KernelHostPollOps.wait_native.
+// Without it, `has_native` (host resources are watched) caps the sleep at 5 ms.
+static void sleep_on(KernelEpollRegistry *reg, KernelThreadBlocker *blocker, const KernelHostWait *natives,
+                     size_t nnatives, int has_native, int64_t deadline_ns) {
+    if (reg->hooks.unlock_before_sleep) reg->hooks.unlock_before_sleep(reg->hooks.ctx);
+    if (nnatives) {
+        reg->host_poll.wait_native(natives, nnatives, blocker, deadline_ns);
+    } else {
+        if (has_native) {
+            int64_t cap = kernel_clock_monotonic_ns() + 5000000LL;
+            if (deadline_ns < 0 || cap < deadline_ns) deadline_ns = cap;
+        }
+        kernel_blocker_wait_interruptible(blocker, deadline_ns);
+    }
+    if (reg->hooks.lock_after_sleep) reg->hooks.lock_after_sleep(reg->hooks.ctx);
+}
+#endif
+
 int64_t kernel_epoll_wait(KernelEpollRegistry *reg, int epfd, GuestFdEvent *events,
                           size_t capacity, int timeout_ms) {
     const GuestFdResource *ep_res = guest_fd_get(reg->files, epfd);
@@ -646,12 +679,20 @@ int64_t kernel_epoll_wait(KernelEpollRegistry *reg, int epfd, GuestFdEvent *even
             break;
         }
 
-        // Subscribe to epoll's ctrl_wq + all watched kernel objects' WaiterQueues.
+        // Subscribe to epoll's ctrl_wq + all watched kernel objects' WaiterQueues, and hold the
+        // host resources the host sleeps on.
         size_t max_subs = 1 + ep->watch_count * 2;
         SubscribedWaiter stack_subs[64];
+        KernelHostWait stack_natives[32];
         SubscribedWaiter *subs = max_subs <= 64 ? stack_subs : calloc(max_subs, sizeof(*subs));
-        if (!subs) { result = -LINUX_ENOMEM; break; }
-        size_t nsubs = 0;
+        KernelHostWait *natives = ep->watch_count <= 32 ? stack_natives : calloc(ep->watch_count, sizeof(*natives));
+        if (!subs || !natives) {
+            if (subs != stack_subs) free(subs);
+            if (natives != stack_natives) free(natives);
+            result = -LINUX_ENOMEM;
+            break;
+        }
+        size_t nsubs = 0, nnatives = 0;
 
         kernel_blocker_reset(&blocker);
 #ifdef _WIN32
@@ -659,8 +700,7 @@ int64_t kernel_epoll_wait(KernelEpollRegistry *reg, int epfd, GuestFdEvent *even
         blocker.wake_cb = use_wsapoll ? win_self_wake_cb : NULL;
         blocker.wake_ctx = use_wsapoll ? reg : NULL;
 #endif
-        subs[nsubs].q = &ep->ctrl_wq;
-        subs[nsubs].w = (KernelWaiter){.blocker = &blocker, .interest_mask = 0};
+        subs[nsubs] = (SubscribedWaiter){.q = &ep->ctrl_wq, .w = {.blocker = &blocker, .interest_mask = 0}};
         kernel_wq_add(&ep->ctrl_wq, &subs[nsubs].w);
         ++nsubs;
 
@@ -668,6 +708,7 @@ int64_t kernel_epoll_wait(KernelEpollRegistry *reg, int epfd, GuestFdEvent *even
         for (EpollWatch *w = ep->watches; w; w = w->next) {
             if (!w->armed) continue;
             GuestFdResource res = *guest_file_resource(w->file);
+            hold_native(reg, w->fd, res, w->event.flags, subs, &nsubs, natives, &nnatives);
             if (res.kind == GUEST_FILE_KERNEL && res.ops && res.ops->wait_queue) {
                 KernelWaiterQueue *q_rd = res.ops->wait_queue(res.metadata, 0);
                 KernelWaiterQueue *q_wr = res.ops->wait_queue(res.metadata, 1);
@@ -697,6 +738,7 @@ int64_t kernel_epoll_wait(KernelEpollRegistry *reg, int epfd, GuestFdEvent *even
         if (any_ready_after_sub) {
             unsubscribe_all(subs, nsubs);
             if (subs != stack_subs) free(subs);
+            if (natives != stack_natives) free(natives);
             continue;
         }
 
@@ -749,18 +791,12 @@ int64_t kernel_epoll_wait(KernelEpollRegistry *reg, int epfd, GuestFdEvent *even
             if (reg->hooks.lock_after_sleep) reg->hooks.lock_after_sleep(reg->hooks.ctx);
         }
 #else
-        int64_t sleep_dl = effective_deadline_ns;
-        if (has_other_native || host_sock_count > 0) {
-            int64_t cap = kernel_clock_monotonic_ns() + 5000000LL;
-            if (sleep_dl < 0 || cap < sleep_dl) sleep_dl = cap;
-        }
-        if (reg->hooks.unlock_before_sleep) reg->hooks.unlock_before_sleep(reg->hooks.ctx);
-        kernel_blocker_wait_interruptible(&blocker, sleep_dl);
-        if (reg->hooks.lock_after_sleep) reg->hooks.lock_after_sleep(reg->hooks.ctx);
+        sleep_on(reg, &blocker, natives, nnatives, has_other_native || host_sock_count > 0, effective_deadline_ns);
 #endif
 
         unsubscribe_all(subs, nsubs);
         if (subs != stack_subs) free(subs);
+        if (natives != stack_natives) free(natives);
     }
 
     kernel_blocker_destroy(&blocker);
@@ -823,9 +859,16 @@ int64_t kernel_poll_fds(KernelEpollRegistry *reg, GuestPollFd *fds, size_t count
 
         size_t max_subs = count * 2 + 1;
         SubscribedWaiter stack_subs[64];
+        KernelHostWait stack_natives[32];
         SubscribedWaiter *subs = max_subs <= 64 ? stack_subs : calloc(max_subs, sizeof(*subs));
-        if (!subs) { ready_count = -LINUX_ENOMEM; break; }
-        size_t nsubs = 0;
+        KernelHostWait *natives = count <= 32 ? stack_natives : calloc(count, sizeof(*natives));
+        if (!subs || !natives) {
+            if (subs != stack_subs) free(subs);
+            if (natives != stack_natives) free(natives);
+            ready_count = -LINUX_ENOMEM;
+            break;
+        }
+        size_t nsubs = 0, nnatives = 0;
 
         kernel_blocker_reset(&blocker);
 #ifdef _WIN32
@@ -837,6 +880,7 @@ int64_t kernel_poll_fds(KernelEpollRegistry *reg, GuestPollFd *fds, size_t count
         for (size_t i = 0; i < count; ++i) {
             if (fds[i].fd < 0) continue;
             const GuestFdResource *res = guest_fd_get(reg->files, fds[i].fd);
+            if (res) hold_native(reg, fds[i].fd, *res, fds[i].events, subs, &nsubs, natives, &nnatives);
             if (!res || res->kind != GUEST_FILE_KERNEL || !res->ops || !res->ops->wait_queue) continue;
             KernelWaiterQueue *q_rd = res->ops->wait_queue(res->metadata, 0);
             KernelWaiterQueue *q_wr = res->ops->wait_queue(res->metadata, 1);
@@ -862,6 +906,7 @@ int64_t kernel_poll_fds(KernelEpollRegistry *reg, GuestPollFd *fds, size_t count
         if (any_ready_after_sub) {
             unsubscribe_all(subs, nsubs);
             if (subs != stack_subs) free(subs);
+            if (natives != stack_natives) free(natives);
             continue;
         }
 
@@ -914,18 +959,12 @@ int64_t kernel_poll_fds(KernelEpollRegistry *reg, GuestPollFd *fds, size_t count
             if (reg->hooks.lock_after_sleep) reg->hooks.lock_after_sleep(reg->hooks.ctx);
         }
 #else
-        int64_t sleep_dl = effective_deadline_ns;
-        if (has_other_native || host_sock_count > 0) {
-            int64_t cap = kernel_clock_monotonic_ns() + 5000000LL;
-            if (sleep_dl < 0 || cap < sleep_dl) sleep_dl = cap;
-        }
-        if (reg->hooks.unlock_before_sleep) reg->hooks.unlock_before_sleep(reg->hooks.ctx);
-        kernel_blocker_wait_interruptible(&blocker, sleep_dl);
-        if (reg->hooks.lock_after_sleep) reg->hooks.lock_after_sleep(reg->hooks.ctx);
+        sleep_on(reg, &blocker, natives, nnatives, has_other_native || host_sock_count > 0, effective_deadline_ns);
 #endif
 
         unsubscribe_all(subs, nsubs);
         if (subs != stack_subs) free(subs);
+        if (natives != stack_natives) free(natives);
     }
 
     if (remaining_ns && *remaining_ns > 0) {
