@@ -1,0 +1,386 @@
+// overlayfs (core/fs/overlayfs.h) through the file system calls: an upper tmpfs over a middle
+// tmpfs over an image (imagefs), mounted at "/". The layers are also mounted on their own, at
+// /upper and /middle, to look at what the overlay leaves in them.
+
+#include "guest_calls.h"
+#include "fs/imagefs.h"
+#include "fs/kernfs.h"
+#include "fs/overlayfs.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static KernelTmpFs upper_fs, middle_fs;
+static KernelImageFs image_fs;
+static KernelOverlayFs overlay;
+static unsigned char image[4096];
+
+// ---- The image ----------------------------------------------------------------------------------
+
+typedef struct {
+    const char *path;
+    uint32_t mode;
+    const char *data;
+} ImageRecord;
+
+// The bottom layer, sorted by path.
+static const ImageRecord image_records[] = {
+    {"/bin", 040755, NULL},
+    {"/bin/ls", 0100755, "ls"},
+    {"/bin/sh", 0100755, "sh-image"},
+    {"/etc", 040755, NULL},
+    {"/etc/dir", 040755, NULL},
+    {"/etc/dir/x", 0100644, "x"},
+    {"/etc/hosts", 0100644, "127.0.0.1 localhost\n"},
+    {"/etc/link", 0120777, "/etc/hosts"},
+    {"/etc/secret", 0100600, "secret"},
+    {"/usr", 040755, NULL},
+    {"/usr/lib", 040755, NULL},
+    {"/usr/lib/a", 0100644, "a"},
+};
+
+static void put64(unsigned char *at, uint64_t value) {
+    for (int i = 0; i < 8; ++i) at[i] = (unsigned char)(value >> (8 * i));
+}
+
+static void put32(unsigned char *at, uint32_t value) {
+    for (int i = 0; i < 4; ++i) at[i] = (unsigned char)(value >> (8 * i));
+}
+
+static size_t build_image(void) {
+    enum { COUNT = sizeof(image_records) / sizeof(image_records[0]) };
+    size_t pool = 24 + COUNT * 32, cursor = pool;
+    for (size_t i = 0; i < COUNT; ++i) cursor += strlen(image_records[i].path) + 1;
+    size_t pool_end = cursor;
+    memcpy(image, "ELFROOT2", 8);
+    put64(image + 8, COUNT);
+    put64(image + 16, pool_end);
+    for (size_t i = 0, name = pool; i < COUNT; ++i) {
+        const ImageRecord *record = &image_records[i];
+        unsigned char *at = image + 24 + i * 32;
+        size_t length = record->data ? strlen(record->data) : 0;
+        put64(at, name);
+        put64(at + 8, cursor);
+        put64(at + 16, length);
+        put32(at + 24, record->mode);
+        strcpy((char *)image + name, record->path);
+        name += strlen(record->path) + 1;
+        if (length) memcpy(image + cursor, record->data, length);
+        cursor += length;
+    }
+    return cursor;
+}
+
+static void setup(void) {
+    guest_calls_init();
+    CHECK_EQ(kernel_imagefs_init(&image_fs, image, build_image()), 0);
+    CHECK_EQ(kernel_tmpfs_init(&upper_fs), 0);
+    CHECK_EQ(kernel_tmpfs_init(&middle_fs), 0);
+    KernelFsLayer upper = {&kernel_tmpfs_ops, &upper_fs, {0, 0}};
+    KernelFsLayer lowers[] = {{&kernel_tmpfs_ops, &middle_fs, {0, 0}},
+                              {&kernel_imagefs_ops, &image_fs, kernel_imagefs_root(&image_fs)}};
+    CHECK_EQ(kernel_overlayfs_init(&overlay, upper, lowers, 0), -LINUX_EINVAL);
+    CHECK_EQ(kernel_overlayfs_init(&overlay, upper, lowers, 2), 0);
+    CHECK(kernel_files_mount(&files, "/", &kernel_overlayfs_ops, &overlay, kernel_overlayfs_root(&overlay), 0));
+    CHECK(kernel_files_mount(&files, "/upper", &kernel_tmpfs_ops, &upper_fs, (KernelFsNode){0}, 0));
+    CHECK(kernel_files_mount(&files, "/middle", &kernel_tmpfs_ops, &middle_fs, (KernelFsNode){0}, 0));
+}
+
+// ---- Helpers ------------------------------------------------------------------------------------
+
+static void make_file(const char *path, const char *text) {
+    int64_t fd = open_path(path, KOPEN_WRONLY | KOPEN_CREAT | KOPEN_TRUNC, 0644);
+    CHECK(fd >= 0);
+    CHECK_EQ(write_text(fd, text), (int64_t)strlen(text));
+    close_fd(fd);
+}
+
+static const char *contents(const char *path) {
+    static char text[256];
+    int64_t fd = open_path(path, KOPEN_RDONLY, 0);
+    text[0] = 0;
+    if (fd >= 0) strcpy(text, read_text(fd, sizeof(text) - 1));
+    close_fd(fd);
+    return text;
+}
+
+// The names directory `path` lists, sorted as the overlay lists them, each followed by a space.
+static const char *listing(const char *path) {
+    static char names[1024];
+    int64_t fd = open_path(path, KOPEN_RDONLY | KOPEN_DIRECTORY, 0);
+    names[0] = 0;
+    if (fd >= 0) list_dir(fd, names, sizeof(names), 64); // small buffers: several getdents
+    close_fd(fd);
+    return names;
+}
+
+static int exists(const char *path) {
+    LinuxStatX86_64 status;
+    return lstat_path(path, &status) == 0;
+}
+
+static int64_t change_mode(const char *path, uint32_t mode) {
+    return call(GUEST_FCHMODAT, CWD, guest_string(path), mode, 0, 0);
+}
+
+// ---- Tests --------------------------------------------------------------------------------------
+
+static void test_merge(void) {
+    // The middle layer adds names, and has one the image has: the middle one wins.
+    CHECK_EQ(make_dir("/middle/bin", 0755), 0);
+    make_file("/middle/bin/sh", "sh-middle");
+    make_file("/middle/bin/busybox", "bb");
+    make_file("/middle/top", "top");
+    CHECK(!strcmp(listing("/bin"), ". .. busybox ls sh "));
+    CHECK(!strcmp(listing("/"), ". .. bin etc top usr "));
+    CHECK(!strcmp(contents("/bin/sh"), "sh-middle"));
+    CHECK(!strcmp(contents("/bin/ls"), "ls"));
+    CHECK(!strcmp(contents("/etc/link"), "127.0.0.1 localhost\n"));
+    int64_t result;
+    CHECK(!strcmp(read_link("/etc/link", &result), "/etc/hosts"));
+    // Nothing is in the upper layer yet.
+    CHECK(!strcmp(listing("/upper"), ". .. "));
+    // A file shadows a directory of a layer below; a whiteout of the middle layer hides the image's.
+    make_file("/middle/usr", "file");
+    CHECK(!strcmp(contents("/usr"), "file"));
+    CHECK_EQ(unlink_at("/middle/usr", 0), 0);
+    CHECK(!strcmp(listing("/usr/lib"), ". .. a "));
+    CHECK_EQ(make_dir("/middle/usr", 0755), 0);
+    make_file("/middle/usr/.wh.lib", "");
+    CHECK(!exists("/usr/lib"));
+    CHECK(!strcmp(listing("/usr"), ". .. "));
+    CHECK_EQ(unlink_at("/middle/usr/.wh.lib", 0), 0);
+    CHECK(exists("/usr/lib/a"));
+    // Reserved names are neither shown nor made.
+    CHECK(!exists("/usr/.wh.lib"));
+    CHECK_EQ(open_path("/.wh.x", KOPEN_WRONLY | KOPEN_CREAT, 0644), -LINUX_EINVAL);
+    CHECK_EQ(make_dir("/etc/.wh..wh..opq", 0755), -LINUX_EINVAL);
+}
+
+static void test_stat(void) {
+    LinuxStatX86_64 before, after, upper;
+    // A directory keeps its device and inode number when it is copied up.
+    CHECK_EQ(stat_path("/etc", &before), 0);
+    CHECK_EQ(stat_path("/upper", &upper), 0);
+    CHECK(before.st_dev != upper.st_dev);
+    make_file("/etc/new", "new");
+    CHECK(exists("/upper/etc/new"));
+    CHECK_EQ(stat_path("/etc", &after), 0);
+    CHECK(before.st_ino == after.st_ino && before.st_dev == after.st_dev);
+    // An open directory's fstat agrees with stat.
+    int64_t fd = open_path("/etc", KOPEN_RDONLY | KOPEN_DIRECTORY, 0);
+    CHECK_EQ(stat_fd(fd, &after), 0);
+    CHECK(before.st_ino == after.st_ino && before.st_dev == after.st_dev);
+    close_fd(fd);
+    // A file is its layer's: fstat of it open agrees with stat.
+    CHECK_EQ(stat_path("/bin/ls", &before), 0);
+    fd = open_path("/bin/ls", KOPEN_RDONLY, 0);
+    CHECK_EQ(stat_fd(fd, &after), 0);
+    CHECK(before.st_ino == after.st_ino && before.st_dev == after.st_dev);
+    close_fd(fd);
+    // statfs is the upper layer's, as an overlay.
+    uint64_t buffer = guest_alloc(sizeof(LinuxStatfs));
+    CHECK_EQ(call(GUEST_STATFS, guest_string("/bin"), buffer, 0, 0, 0), 0);
+    CHECK_EQ(((LinuxStatfs *)host(buffer))->f_type, 0x794c7630);
+}
+
+static void test_copy_up(void) {
+    // A read before the copy-up keeps reading what it opened.
+    int64_t reader = open_path("/etc/hosts", KOPEN_RDONLY, 0);
+    CHECK(reader >= 0);
+    int64_t writer = open_path("/etc/hosts", KOPEN_WRONLY | KOPEN_APPEND, 0);
+    CHECK(writer >= 0);
+    CHECK_EQ(write_text(writer, "10.0.0.1 x\n"), 11);
+    CHECK(!strcmp(contents("/etc/hosts"), "127.0.0.1 localhost\n10.0.0.1 x\n"));
+    CHECK(!strcmp(contents("/upper/etc/hosts"), "127.0.0.1 localhost\n10.0.0.1 x\n"));
+    CHECK(!strcmp(read_text(reader, 64), "127.0.0.1 localhost\n"));
+    // The writer keeps writing to the copy after other opens.
+    int64_t again = open_path("/etc/hosts", KOPEN_RDWR, 0);
+    CHECK_EQ(write_text(writer, "y\n"), 2);
+    CHECK(!strcmp(read_text(again, 64), "127.0.0.1 localhost\n10.0.0.1 x\ny\n"));
+    close_fd(again);
+    close_fd(writer);
+    close_fd(reader);
+    // Mode and times go with the copy; the hidden copy's name does not stay.
+    LinuxStatX86_64 status;
+    CHECK_EQ(stat_path("/upper/etc/hosts", &status), 0);
+    CHECK_EQ(status.st_mode, 0100644);
+    CHECK_EQ(count_entries("/upper/etc"), 4); // ., .., hosts and new
+    // O_TRUNC copies no data; truncate, chmod and utimens copy up.
+    make_file("/bin/sh", "new-sh");
+    CHECK(!strcmp(contents("/bin/sh"), "new-sh"));
+    CHECK(!strcmp(contents("/middle/bin/sh"), "sh-middle"));
+    CHECK_EQ(call(GUEST_TRUNCATE, guest_string("/usr/lib/a"), 0, 0, 0, 0), 0);
+    CHECK(exists("/upper/usr/lib/a"));
+    CHECK_EQ(change_mode("/etc/dir/x", 0600), 0);
+    CHECK_EQ(stat_path("/etc/dir/x", &status), 0);
+    CHECK_EQ(status.st_mode, 0100600);
+    CHECK(!strcmp(contents("/upper/etc/dir/x"), "x"));
+    CHECK_EQ(set_times("/bin/ls", 5, 7, 0), 0);
+    CHECK_EQ(stat_path("/bin/ls", &status), 0);
+    CHECK(status.st_mtime_sec == 7 && !strcmp(contents("/upper/bin/ls"), "ls"));
+    // A directory's chmod copies it up alone.
+    CHECK_EQ(change_mode("/usr", 0700), 0);
+    CHECK_EQ(stat_path("/upper/usr", &status), 0);
+    CHECK_EQ(status.st_mode, 040700);
+    CHECK_EQ(change_mode("/usr", 0755), 0);
+    // Opening a link for writing writes its target.
+    int64_t fd = open_path("/etc/link", KOPEN_WRONLY | KOPEN_TRUNC, 0);
+    CHECK(fd >= 0);
+    close_fd(fd);
+    CHECK(!strcmp(contents("/etc/hosts"), ""));
+    CHECK_EQ(lstat_path("/etc/link", &status), 0);
+    CHECK_EQ(status.st_mode & 0170000, 0120000);
+}
+
+static void test_whiteouts(void) {
+    // rm /bin/ls: the image's file is hidden by a whiteout in the upper layer.
+    CHECK_EQ(unlink_at("/upper/bin/ls", 0), 0); // as if it had never been copied up
+    CHECK(!strcmp(contents("/bin/ls"), "ls"));
+    CHECK_EQ(unlink_at("/bin/ls", 0), 0);
+    CHECK(!exists("/bin/ls"));
+    CHECK(!strcmp(listing("/bin"), ". .. busybox sh "));
+    CHECK(exists("/upper/bin/.wh.ls"));
+    CHECK_EQ(unlink_at("/bin/ls", 0), -LINUX_ENOENT);
+    // A new file where the whiteout is takes the name back.
+    make_file("/bin/ls", "new-ls");
+    CHECK(!strcmp(contents("/bin/ls"), "new-ls"));
+    CHECK(!exists("/upper/bin/.wh.ls"));
+    // Removing a file only the upper layer has leaves no whiteout.
+    CHECK_EQ(unlink_at("/etc/new", 0), 0);
+    CHECK(!exists("/upper/etc/.wh.new"));
+    // A file that was copied up and removed needs one.
+    CHECK_EQ(unlink_at("/bin/sh", 0), 0);
+    CHECK(!exists("/bin/sh") && exists("/upper/bin/.wh.sh"));
+}
+
+static void test_directories(void) {
+    // rmdir needs the merged directory to be empty.
+    CHECK_EQ(remove_dir("/etc/dir"), -LINUX_ENOTEMPTY);
+    CHECK_EQ(unlink_at("/etc/dir/x", 0), 0);
+    CHECK_EQ(remove_dir("/etc/dir"), 0);
+    CHECK(!exists("/etc/dir") && exists("/upper/etc/.wh.dir"));
+    // A directory made where a whiteout is is opaque: the image's x stays hidden.
+    CHECK_EQ(make_dir("/etc/dir", 0755), 0);
+    CHECK(!strcmp(listing("/etc/dir"), ". .. "));
+    CHECK(!exists("/etc/dir/x"));
+    CHECK(exists("/upper/etc/dir/.wh..wh..opq"));
+    make_file("/etc/dir/y", "y");
+    CHECK(!strcmp(listing("/etc/dir"), ". .. y "));
+    // rmdir of an opaque directory removes its marker with it.
+    CHECK_EQ(unlink_at("/etc/dir/y", 0), 0);
+    CHECK_EQ(remove_dir("/etc/dir"), 0);
+    CHECK(!exists("/etc/dir"));
+    // rm -r of a lower directory.
+    CHECK_EQ(unlink_at("/usr/lib/a", 0), 0);
+    CHECK_EQ(remove_dir("/usr/lib"), 0);
+    CHECK(!strcmp(listing("/usr"), ". .. "));
+    CHECK_EQ(remove_dir("/"), -LINUX_EBUSY);
+}
+
+static void test_rename(void) {
+    // A directory of a lower layer cannot move.
+    CHECK_EQ(rename_at("/bin", "/bin2", 0), -LINUX_EXDEV);
+    CHECK_EQ(rename_at("/usr", "/usr2", 0), -LINUX_EXDEV);
+    // One only the upper layer has can.
+    CHECK_EQ(make_dir("/new", 0755), 0);
+    make_file("/new/f", "f");
+    CHECK_EQ(rename_at("/new", "/new2", 0), 0);
+    CHECK(!strcmp(contents("/new2/f"), "f"));
+    // A file of a lower layer moves by copy-up, and leaves a whiteout.
+    CHECK_EQ(rename_at("/top", "/new2/top", 0), 0);
+    CHECK(!exists("/top") && exists("/upper/.wh.top"));
+    CHECK(!strcmp(contents("/new2/top"), "top"));
+    // Onto a lower file: it is replaced.
+    make_file("/etc/a", "a");
+    CHECK_EQ(rename_at("/etc/a", "/etc/secret", 0), 0);
+    CHECK(!strcmp(contents("/etc/secret"), "a") && !exists("/etc/a"));
+    // A link moves as a link.
+    CHECK_EQ(rename_at("/etc/link", "/etc/link2", 0), 0);
+    LinuxStatX86_64 status;
+    CHECK_EQ(lstat_path("/etc/link2", &status), 0);
+    CHECK_EQ(status.st_mode & 0170000, 0120000);
+    CHECK(!exists("/etc/link"));
+    // An upper directory moved onto the name of a removed lower directory hides what was there.
+    CHECK_EQ(make_dir("/d", 0755), 0);
+    CHECK_EQ(rename_at("/d", "/usr/lib", 0), 0);
+    CHECK(!strcmp(listing("/usr/lib"), ". .. "));
+    CHECK_EQ(remove_dir("/usr/lib"), 0);
+    // Exchanging names, NOREPLACE, into itself.
+    make_file("/p", "p");
+    make_file("/q", "q");
+    CHECK_EQ(rename_at("/p", "/q", KERNEL_RENAME_NOREPLACE), -LINUX_EEXIST);
+    CHECK_EQ(rename_at("/new2", "/new2/sub", 0), -LINUX_EINVAL);
+    CHECK_EQ(rename_at("/p", "/bin", 0), -LINUX_EISDIR);
+    CHECK_EQ(rename_at("/new2", "/p", 0), -LINUX_ENOTDIR);
+}
+
+static void test_links(void) {
+    // A hard link to a lower file copies it up; the two names are one file after.
+    make_file("/middle/bin/tool", "tool");
+    CHECK_EQ(link_at("/bin/tool", "/bin/tool2", 0), 0);
+    LinuxStatX86_64 one, two;
+    CHECK_EQ(stat_path("/bin/tool", &one), 0);
+    CHECK_EQ(stat_path("/bin/tool2", &two), 0);
+    CHECK(one.st_ino == two.st_ino && one.st_dev == two.st_dev && two.st_nlink == 2);
+    CHECK_EQ(link_at("/bin", "/bin3", 0), -LINUX_EPERM);
+    CHECK_EQ(link_at("/bin/tool", "/bin/tool2", 0), -LINUX_EEXIST);
+    // Symbolic links are made in the upper layer.
+    CHECK_EQ(symlink_at("/bin/tool", "/etc/tool"), 0);
+    CHECK(!strcmp(contents("/etc/tool"), "tool"));
+}
+
+static void test_open_directories(void) {
+    // An open directory goes on listing after its directory is copied up and changed.
+    int64_t fd = open_path("/etc", KOPEN_RDONLY | KOPEN_DIRECTORY, 0);
+    char names[512];
+    CHECK(list_dir(fd, names, sizeof(names), 4096) > 0);
+    make_file("/etc/later", "l");
+    CHECK_EQ(seek(fd, 0, SEEK_SET_), 0);
+    CHECK(list_dir(fd, names, sizeof(names), 4096) > 0);
+    CHECK(strstr(names, "later ") != NULL);
+    // A directory descriptor is a working dirfd.
+    int64_t file = open_at(fd, "later", KOPEN_RDONLY, 0);
+    CHECK(file >= 0 && !strcmp(read_text(file, 8), "l"));
+    close_fd(file);
+    CHECK_EQ(change_dir("/etc"), 0);
+    CHECK(!strcmp(cwd(), "/etc"));
+    CHECK(!strcmp(contents("later"), "l"));
+    CHECK_EQ(change_dir("/"), 0);
+    close_fd(fd);
+}
+
+// A guest that is not root may not change root's files: copy-up asks the lower file's permission.
+static int test_not_root(void) {
+    setup();
+    CHECK_EQ(open_path("/etc/hosts", KOPEN_WRONLY, 0), -LINUX_EACCES);
+    CHECK_EQ(open_path("/etc/hosts", KOPEN_RDONLY | KOPEN_TRUNC, 0), -LINUX_EACCES);
+    CHECK_EQ(call(GUEST_TRUNCATE, guest_string("/etc/hosts"), 0, 0, 0, 0), -LINUX_EACCES);
+    CHECK(!strcmp(contents("/etc/hosts"), "127.0.0.1 localhost\n"));
+    CHECK(!exists("/upper/etc"));
+    return check_result();
+}
+
+int main(void) {
+    // The guest's user is chosen once per process (guest_effective_uid): a child runs as the
+    // default user, then this process as root.
+    pid_t child = fork();
+    if (!child) _exit(test_not_root());
+    int status = 0;
+    CHECK(child > 0 && waitpid(child, &status, 0) == child);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    setenv("ELFRUN_FAKEROOT", "1", 1);
+    setup();
+    test_merge();
+    test_stat();
+    test_copy_up();
+    test_whiteouts();
+    test_directories();
+    test_rename();
+    test_links();
+    test_open_directories();
+    guest_fd_table_close_all(&table);
+    return check_result();
+}
