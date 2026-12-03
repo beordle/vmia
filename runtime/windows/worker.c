@@ -1131,6 +1131,7 @@ static const char *restore_fork(const WindowsSnapshotView *view, const ForkThrea
 
     worker.process = (KernelProcess){.machine = GUEST_X86_64, .abi = &guest_abi_x86_64, .memory = &worker.image.memory,
                                      .vdso_sigreturn = process->vdso_sigreturn};
+    if (kernel_signal_set_cpu(&worker.process, &worker.cpu)) return "the fork snapshot's CPU has no signal frame layout";
     memcpy(worker.process.actions, process->actions, sizeof(process->actions));
     const char *egress = windows_snapshot_find(view, PART_EGRESS, &size);
     if (egress && (!size || egress[size - 1])) return "fork snapshot with a malformed egress setting";
@@ -1615,6 +1616,7 @@ static int start_guest(const WindowsWorkerOptions *options) {
     if (error == -LINUX_E2BIG) return reject("guest arguments exceed stack capacity");
     if (error) return reject("cannot load the program into the x86-64 guest");
     worker.process = (KernelProcess){.machine = GUEST_X86_64, .abi = &guest_abi_x86_64, .memory = &worker.image.memory};
+    if (kernel_signal_set_cpu(&worker.process, &worker.cpu)) return reject("the guest's CPU has no signal frame layout");
     if (join_instance(options->instance, options->broker, 0)) return reject("cannot set up the process's instance");
     if ((error = open_process(dispatch_stack + sizeof(dispatch_stack)))) return error;
     if ((error = start_engine())) return error;

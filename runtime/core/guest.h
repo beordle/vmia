@@ -67,11 +67,13 @@ uint64_t *elf_function_addresses(const unsigned char *bytes, size_t size, uint64
 int guest_code_image(const unsigned char *bytes, size_t size, const ElfImage *plan, uint64_t bias, size_t page_size,
                      GuestCodeImage *out);
 void guest_code_image_release(GuestCodeImage *image);
-// What the auxiliary vector says about the guest's CPU: AT_HWCAP, AT_HWCAP2 and AT_PLATFORM.
-// abi/cpu_model.h derives it from the guest's CPU model (guest_cpu_auxv).
+// What the auxiliary vector says about the guest's CPU: AT_HWCAP, AT_HWCAP2, AT_PLATFORM, and
+// AT_MINSIGSTKSZ (0: none), the stack its signal frames take (abi/signal_layout.h). abi/cpu_model.h
+// derives it from the guest's CPU model (guest_cpu_auxv).
 typedef struct {
     uint64_t hwcap, hwcap2;
     const char *platform;
+    uint64_t minsigstksz;
 } GuestCpuAux;
 
 // argc, argv, envp and the auxiliary vector of a new program at the top of `stack`. `cpu` may be

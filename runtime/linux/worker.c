@@ -1188,8 +1188,9 @@ static const LinuxEngine *start_engine(const LinuxEngineConfig *config) {
     return &linux_shadow_engine;
 }
 
-// What the auxiliary vector and /proc/cpuinfo show of worker.cpu.
+// What the auxiliary vector, /proc/cpuinfo and the signal frames show of worker.cpu.
 static void show_cpu(void) {
+    if (kernel_signal_set_cpu(&worker.process, &worker.cpu)) fail("the guest's CPU has no signal frame layout");
     guest_cpu_auxv(&worker.cpu, &worker.cpu_aux);
     guest_cpu_features_text(&worker.cpu, worker.cpu_features, sizeof(worker.cpu_features));
     worker.vfs.proc.cpu_features = worker.cpu_features;
