@@ -57,7 +57,7 @@
 | ~~路径 1/3/4 的 `execve` 进入影子引擎时仍持有进程锁，且运行在 64 KiB 的调度栈上~~：必然死锁 | `worker.c:1448`、`fixed_native.c:1705` | 阶段 1.4 已修正 |
 | Windows ARM64 的 `getppid` 固定返回 1（x64 已改为父 worker 的 pid，`windows/children.c`）；线程号从 Windows 进程号开始递增 | `windows/worker.c:1351`、`1723`；`aarch64_worker.c:379`、`727` | 单独修 |
 | Windows `fork` 的限制：只有 x64 影子引擎能 `fork`（静态引擎把 guest 栈放在宿主线程栈上，ARM64 没有快照）；子进程只继承管道、宿主文件和标准流，socket、rootfs 镜像里的 fd、eventfd、timerfd、epoll 返回或变成已关闭；`execve` 只能执行 `/proc/self/exe` 和替换程序；`wait4` 的 `rusage` 全为零 | `windows/worker.c` 的 `snapshot_files`、`exec_file`；`windows/children.c` | 阶段 7 的作用域清单（7.1）和实例级对象（7.3）；`execve` 任意程序要等 Windows worker 接入挂载表 |
-| core 的 futex 等待不可中断：等在 futex 上的线程要等超时或被唤醒才看到信号 | `core/futex.c` | 改用 `kernel_blocker_wait_interruptible` |
+| ~~core 的 futex 等待不可中断：等在 futex 上的线程要等超时或被唤醒才看到信号~~ | `core/futex.c` | 已消除：`FUTEX_WAIT`、`FUTEX_WAIT_BITSET` 睡在 `kernel_blocker_wait_interruptible` 上，可投递的信号使其返回 `EINTR`，Windows 的 `windows_thread_interrupt` 经 `kernel_task_interrupt` 也叫醒它们（单元测试 `tests/core/test_futex.c`）。`FUTEX_LOCK_PI` 仍不被信号结束：Linux 在处理函数之后重启它（`ERESTARTNOINTR`），`restart_kind` 无法按 futex 命令区分；带相对超时的 `FUTEX_WAIT` 在 `SA_RESTART` 处理函数后以完整超时重启，Linux 返回 `EINTR` |
 | ~~`run --instance` 加 `ELFRUN_FIXED_NATIVE=1` 返回 `EINVAL`~~ | `macos/instance.c:198-200` | 阶段 1.3 已消除（该选项删除） |
 
 ## 文件
@@ -91,8 +91,8 @@
 
 | 架构 | 缺失 |
 | --- | --- |
-| x86-64 | `chmod`（90）、`creat`、`truncate`、`utime`、`utimes`、`getdents`（旧版）、`setrlimit`、`getrusage`、`capget`、`capset`、`setitimer`、`getitimer`、`prctl`、`sysinfo`、`sched_*`、robust list、SysV IPC |
-| aarch64 | `truncate` |
+| x86-64 | `chmod`（90）、`creat`、~~`truncate`~~（已路由）、`utime`、`utimes`、`getdents`（旧版）、`setrlimit`、`getrusage`、`capget`、`capset`、`setitimer`、`getitimer`、`prctl`、`sysinfo`、`sched_*`、robust list、SysV IPC |
+| aarch64 | ~~`truncate`~~（已路由，`GUEST_TRUNCATE`） |
 | 两者 | `preadv`、`pwritev`、`fchmodat2` |
 
 处理：阶段 2.9 引入与架构无关的 syscall 描述表，每个架构只有一张"号码到表项"的映射。处理函数迁入描述表之后，补齐另一个架构只需要在它的号表里加一行。阶段 2.9 同时提供一个脚本，对照 Linux 的 syscall 号表列出每个架构的缺口。
@@ -144,8 +144,8 @@
 | 打开时阻塞期间的当前目录 | `dir_fs` 的 `open` 阻塞时会释放进程锁，此时另一个线程 `chdir` 可能释放起点目录的描述符 | 起点节点带引用计数，或打开前复制描述符 |
 | 多线程进程的 `execve` | Linux worker 返回 `ENOSYS`（`vfork` 的子进程除外） | 先让其他线程停在安全点并退出，再替换镜像；与快照的"所有线程停在安全点"共用机制 |
 | `vfork` 子进程的 pid | 子进程在父进程里运行到 `execve` 或退出，期间 `getpid` 仍是父进程的；`CLONE_PARENT_SETTID` 对 `vfork` 不写 | `KernelTask` 有自己的 pid 后由 core 回答 |
-| Linux worker 未路由的调用 | x86-64 的 `select`（23）、`truncate`（76）；epoll、eventfd 没有宿主实现 | `select` 经 `poll` 实现；epoll 接 `core/epoll.c` |
-| 文件锁 | `flock`、`fcntl` 的 `F_SETLK*` 返回成功但不加锁，`F_GETLK` 总是 `F_UNLCK` | 单进程内记账；多进程时交给宿主的 OFD 锁 |
+| ~~Linux worker 未路由的调用~~ | ~~x86-64 的 `select`（23）、`truncate`（76）；epoll、eventfd 没有宿主实现~~ | 已消除：`select` 与 `pselect6` 共用 `core/linux.c` 的 `select_fds`，经宿主的 `poll`；`truncate`（两个架构）是 `GUEST_TRUNCATE`，`core/sys_file.c` 经挂载表打开再 `ftruncate`；epoll、eventfd、`poll` 经 `host/posix/host_events.c` 接 `core/epoll.c`，等待睡在宿主的 `poll` 上（宿主 fd 加本线程的唤醒管道，内核对象和信号写管道，`KernelHostPollOps.wait_native`）。未覆盖：fork 后父子进程不共享 eventfd、epoll 对象；timerfd 仍未接到 Linux worker |
+| ~~文件锁~~ | ~~`flock`、`fcntl` 的 `F_SETLK*` 返回成功但不加锁，`F_GETLK` 总是 `F_UNLCK`~~ | 已消除：宿主文件经 `KernelFileOps.flock`、`.lock` 用宿主的 `flock`、`fcntl` 记录锁和 OFD 锁（跨 fork 有效，等待可被信号打断）；其他文件由 `core/file_lock.c` 在进程内按打开文件描述记账（`flock` 和 OFD 锁的冲突、`F_GETLK` 报告冲突、`F_SETLKW` 可中断地等待）。未覆盖：非宿主文件上进程自己的 POSIX 锁不记账（只与其他描述的 OFD 锁比较）；没有 `F_OFD_*` 的宿主（macOS）上 OFD 锁只在进程内有效；不做死锁检测（`EDEADLK`） |
 | `fallocate` | 返回 `EOPNOTSUPP` | 宿主有 `fallocate`/`F_PREALLOCATE` 时转交 |
 | 带 fs 前缀的 EVEX | 翻译器拒绝 | 有实际程序用到再做 |
 | VEX 指令的 fs 改写 | 用的是 `d->rex`，VEX/EVEX 的寄存器扩展位不在那里（此前就有） | 改为从解码出的扩展位取 |

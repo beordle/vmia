@@ -51,6 +51,10 @@ typedef KernelBlockHooks KernelFutexHooks;
 void kernel_futex_init(KernelFutexTable *table);
 void kernel_futex_reset_after_fork(KernelFutexTable *table);
 
+// futex(2) for thread `tid`. FUTEX_WAIT and FUTEX_WAIT_BITSET sleep interruptibly: a signal the
+// calling thread (kernel_current) can take ends them with -LINUX_EINTR, also one that
+// kernel_task_interrupt announces from another thread. FUTEX_LOCK_PI is not ended by signals
+// (Linux restarts it after the handler); only its timeout ends it without the lock.
 int64_t kernel_futex_op_tid(KernelFutexTable *table, const GuestMemory *memory,
                             const uint64_t args[6], const KernelFutexHooks *hooks, uint32_t tid);
 

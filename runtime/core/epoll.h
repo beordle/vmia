@@ -13,6 +13,12 @@
 
 typedef struct KernelEpoll KernelEpoll;
 
+// A host resource that a wait sleeps on, and the events (GUEST_EVENT_*) it waits for.
+typedef struct {
+    GuestFdResource resource;
+    uint32_t events;
+} KernelHostWait;
+
 // Host-specific poller adapter for non-kernel FDs (e.g. Winsock SOCKET or inherited Win32 pipes).
 typedef struct {
     // Returns 1 if `resource` is a native host socket and writes its native handle to `*out_sock`.
@@ -24,6 +30,13 @@ typedef struct {
     uint32_t (*poll_socket_now)(GuestFdResource resource, uint32_t requested);
     // Returns 1 if resource can be added to epoll (0 = EPERM).
     int (*can_epoll)(GuestFdResource resource);
+    // Optional. Sleeps until one of the `count` host resources (neither kernel objects nor host
+    // sockets) is ready for its events, `blocker` is signaled, the calling thread can take a
+    // signal (as kernel_blocker_wait_interruptible), or monotonic `deadline_ns` (-1: none) passes.
+    // The process locks are dropped and each resource is held open meanwhile. Without it, epoll
+    // and poll look at such resources again every 5 ms while they sleep.
+    void (*wait_native)(const KernelHostWait *waits, size_t count, KernelThreadBlocker *blocker,
+                        int64_t deadline_ns);
 } KernelHostPollOps;
 
 typedef struct {

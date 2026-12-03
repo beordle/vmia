@@ -6,7 +6,7 @@
 
 本阶段分四步，顺序固定：3a 给宿主文件补 `ops` 表 → 3b 收回按 fd 的操作 → 3c 建立挂载表并收回按路径的操作 → 3d 管道和 memfd。
 
-> **进度。** 3b、3c 的 syscall 层已完成：`core/sys_file.c` 实现上面列出的全部按 fd 和按路径的操作，宿主设置 `GuestHost.kernel_files` 后 `core/linux.c` 把它们（以及 `read`、`write`、`readv`、`writev`）交给它。Linux worker 已全部改走这条路，宿主的目录文件系统和宿主文件是 `host/posix/dir_fs.c`、`host/posix/host_file.c`（06-hosts.md 6.3）。mac、win 仍走 `GuestHost.operation`，各自改用 `KernelFsOps` 后删掉它们的文件分支。与下文的差别：`flock` 和 `fcntl` 的记录锁目前是空操作，`fallocate` 返回 `EOPNOTSUPP`（90-known-defects.md）。
+> **进度。** 3b、3c 的 syscall 层已完成：`core/sys_file.c` 实现上面列出的全部按 fd 和按路径的操作，宿主设置 `GuestHost.kernel_files` 后 `core/linux.c` 把它们（以及 `read`、`write`、`readv`、`writev`）交给它。Linux worker 已全部改走这条路，宿主的目录文件系统和宿主文件是 `host/posix/dir_fs.c`、`host/posix/host_file.c`（06-hosts.md 6.3）。mac、win 仍走 `GuestHost.operation`，各自改用 `KernelFsOps` 后删掉它们的文件分支。与下文的差别：文件锁的槽位是 `KernelFileOps.flock` 和 `.lock`（宿主文件交给宿主的 `flock` 和 `fcntl` 锁，OFD 锁在有 `F_OFD_SETLK` 的宿主上），没有这两个槽位的文件由 `core/file_lock.c` 在进程内记账；`fallocate` 返回 `EOPNOTSUPP`（90-known-defects.md）。
 
 ## 现状
 

@@ -95,6 +95,7 @@ const char *linux_syscall_name(GuestMachine machine, uint64_t number, unsigned *
         case 38:  name = "renameat"; cat = TRACE_CAT_FS; break;
         case 43:  name = "statfs"; cat = TRACE_CAT_FS; break;
         case 44:  name = "fstatfs"; cat = TRACE_CAT_FS; break;
+        case 45:  name = "truncate"; cat = TRACE_CAT_FS; break;
         case 46:  name = "ftruncate"; cat = TRACE_CAT_FS; break;
         case 48:  name = "faccessat"; cat = TRACE_CAT_FS; break;
         case 49:  name = "chdir"; cat = TRACE_CAT_FS; break;
@@ -213,6 +214,7 @@ const char *linux_syscall_name(GuestMachine machine, uint64_t number, unsigned *
         case 20:  name = "writev"; cat = TRACE_CAT_FS; break;
         case 21:  name = "access"; cat = TRACE_CAT_FS; break;
         case 22:  name = "pipe"; cat = TRACE_CAT_FS; break;
+        case 23:  name = "select"; cat = TRACE_CAT_SYNC; break;
         case 24:  name = "sched_yield"; cat = TRACE_CAT_PROC; break;
         case 25:  name = "mremap"; cat = TRACE_CAT_MEM; break;
         case 28:  name = "madvise"; cat = TRACE_CAT_MEM; break;
@@ -244,6 +246,7 @@ const char *linux_syscall_name(GuestMachine machine, uint64_t number, unsigned *
         case 73:  name = "flock"; cat = TRACE_CAT_FS; break;
         case 74:  name = "fsync"; cat = TRACE_CAT_FS; break;
         case 75:  name = "fdatasync"; cat = TRACE_CAT_FS; break;
+        case 76:  name = "truncate"; cat = TRACE_CAT_FS; break;
         case 77:  name = "ftruncate"; cat = TRACE_CAT_FS; break;
         case 79:  name = "getcwd"; cat = TRACE_CAT_FS; break;
         case 80:  name = "chdir"; cat = TRACE_CAT_FS; break;
@@ -871,39 +874,16 @@ static int64_t poll_guest(KernelTask *task, const GuestHost *host,
     return result;
 }
 
-static int64_t pselect_guest(KernelTask *task, const GuestHost *host, const uint64_t args[6]) {
+// select and pselect6 through the host's poll: `nfds` and the three fd sets at args[0..3], with
+// *remaining_ns the time to wait (-1 for no limit), updated, and `mask` the signal mask to wait
+// with (NULL for the thread's own). Returns the number of bits set or a negative errno.
+static int64_t select_fds(KernelTask *task, const GuestHost *host, const uint64_t args[6], int64_t *remaining_ns,
+                          const uint64_t *mask) {
     const GuestMemory *memory = task->process->memory;
     if (!host->events || !host->events->poll) return -LINUX_ENOSYS;
     int32_t nfds = (int32_t)args[0];
-    if (nfds < 0 || nfds > GUEST_FD_LIMIT) return -LINUX_EINVAL;
-
-    int64_t remaining = -1;
-    int64_t timeout[2] = {0, 0};
-    GuestAddress time_address = {args[4]};
-    if (time_address.value) {
-        if (guest_memory_prefix(memory, time_address, sizeof(timeout), GUEST_READ) != sizeof(timeout))
-            return -LINUX_EFAULT;
-        memcpy(timeout, guest_memory_data(memory, time_address.value), sizeof(timeout));
-        if (timeout[0] < 0 || timeout[1] < 0 || timeout[1] >= 1000000000) return -LINUX_EINVAL;
-        remaining = timeout[0] > (INT64_MAX - timeout[1]) / 1000000000 ?
-            INT64_MAX : timeout[0] * 1000000000 + timeout[1];
-    }
-
-    int set_mask = 0;
-    uint64_t mask = 0;
-    if (args[5]) {
-        uint64_t sigarg[2];
-        if (guest_memory_prefix(memory, (GuestAddress){args[5]}, sizeof(sigarg), GUEST_READ) != sizeof(sigarg))
-            return -LINUX_EFAULT;
-        memcpy(sigarg, guest_memory_data(memory, args[5]), sizeof(sigarg));
-        if (sigarg[0]) {
-            if (sigarg[1] != sizeof(mask)) return -LINUX_EINVAL;
-            if (guest_memory_prefix(memory, (GuestAddress){sigarg[0]}, sizeof(mask), GUEST_READ) != sizeof(mask))
-                return -LINUX_EFAULT;
-            memcpy(&mask, guest_memory_data(memory, sigarg[0]), sizeof(mask));
-            set_mask = 1;
-        }
-    }
+    if (nfds < 0) return -LINUX_EINVAL;
+    if (nfds > GUEST_FD_LIMIT) nfds = GUEST_FD_LIMIT; // no descriptor lies above it
 
     size_t set_bytes = ((size_t)nfds + 7) / 8;
     unsigned char in_sets[3][GUEST_FD_LIMIT / 8];
@@ -931,9 +911,9 @@ static int64_t pselect_guest(KernelTask *task, const GuestHost *host, const uint
         if (ev) fds[count++] = (GuestPollFd){.fd = fd, .events = ev, .revents = 0};
     }
 
-    uint64_t previous = set_mask ? kernel_signal_swap_mask(task, mask) : 0;
-    int64_t result = host->events->poll(fds, count, &remaining);
-    if (set_mask) kernel_signal_swap_mask(task, previous);
+    uint64_t previous = mask ? kernel_signal_swap_mask(task, *mask) : 0;
+    int64_t result = host->events->poll(fds, count, remaining_ns);
+    if (mask) kernel_signal_swap_mask(task, previous);
     if (result < 0) {
         if (fds != stack_fds) free(fds);
         return result;
@@ -968,13 +948,58 @@ static int64_t pselect_guest(KernelTask *task, const GuestHost *host, const uint
             return -LINUX_EFAULT;
         memcpy(guest_memory_data(memory, args[1 + s]), out_sets[s], set_bytes);
     }
-    if (time_address.value && (timeout[0] || timeout[1]) &&
-        guest_memory_prefix(memory, time_address, sizeof(timeout), GUEST_WRITE) == sizeof(timeout)) {
-        timeout[0] = remaining / 1000000000;
-        timeout[1] = remaining % 1000000000;
-        memcpy(guest_memory_data(memory, time_address.value), timeout, sizeof(timeout));
-    }
     return ready_bits;
+}
+
+// The timeout of select or pselect6 at `address`, a timeval (`unit` 1000 nanoseconds) or a
+// timespec (1), in nanoseconds: -1 for none (a null pointer).
+static int read_select_timeout(const GuestMemory *memory, uint64_t address, int64_t unit, int64_t *out) {
+    int64_t value[2];
+    *out = -1;
+    if (!address) return 0;
+    if (guest_copy_in(memory, address, value, sizeof(value))) return -LINUX_EFAULT;
+    if (value[0] < 0 || value[1] < 0 || value[1] >= 1000000000 / unit) return -LINUX_EINVAL;
+    *out = value[0] > (INT64_MAX - value[1] * unit) / 1000000000 ? INT64_MAX : value[0] * 1000000000 + value[1] * unit;
+    return 0;
+}
+
+// What is left of the timeout goes back to the guest, as Linux does for select and pselect6.
+static void write_select_timeout(const GuestMemory *memory, uint64_t address, int64_t unit, int64_t remaining) {
+    if (!address || remaining < 0) return;
+    int64_t value[2] = {remaining / 1000000000, remaining % 1000000000 / unit};
+    if (guest_memory_prefix(memory, (GuestAddress){address}, sizeof(value), GUEST_WRITE) == sizeof(value))
+        memcpy(guest_memory_data(memory, address), value, sizeof(value));
+}
+
+static int64_t select_guest(KernelTask *task, const GuestHost *host, const uint64_t args[6]) {
+    const GuestMemory *memory = task->process->memory;
+    int64_t remaining;
+    int error = read_select_timeout(memory, args[4], 1000, &remaining);
+    if (error) return error;
+    int64_t result = select_fds(task, host, args, &remaining, NULL);
+    write_select_timeout(memory, args[4], 1000, remaining);
+    return result;
+}
+
+static int64_t pselect_guest(KernelTask *task, const GuestHost *host, const uint64_t args[6]) {
+    const GuestMemory *memory = task->process->memory;
+    int64_t remaining;
+    int error = read_select_timeout(memory, args[4], 1, &remaining);
+    if (error) return error;
+    uint64_t mask = 0;
+    int set_mask = 0;
+    if (args[5]) {
+        uint64_t sigarg[2];
+        if (guest_copy_in(memory, args[5], sigarg, sizeof(sigarg))) return -LINUX_EFAULT;
+        if (sigarg[0]) {
+            if (sigarg[1] != sizeof(mask)) return -LINUX_EINVAL;
+            if (guest_copy_in(memory, sigarg[0], &mask, sizeof(mask))) return -LINUX_EFAULT;
+            set_mask = 1;
+        }
+    }
+    int64_t result = select_fds(task, host, args, &remaining, set_mask ? &mask : NULL);
+    write_select_timeout(memory, args[4], 1, remaining);
+    return result;
 }
 
 uint32_t guest_effective_uid(void) {
@@ -1081,6 +1106,7 @@ static GuestSyscallResult dispatch_aarch64(KernelTask *task, const GuestHost *ho
         (const uint64_t[6]){args[0], args[1], args[2], args[3]})};
     case 43: return (GuestSyscallResult){.value = operate(task, host, GUEST_STATFS, args)};
     case 44: return (GuestSyscallResult){.value = operate(task, host, GUEST_FSTATFS, args)};
+    case 45: return (GuestSyscallResult){.value = operate(task, host, GUEST_TRUNCATE, args)};
     case 46: return (GuestSyscallResult){.value = operate(task, host, GUEST_FTRUNCATE, args)};
     case 47: return (GuestSyscallResult){.value = operate(task, host, GUEST_FALLOCATE, args)};
     case 48: return (GuestSyscallResult){.value = operate(task, host, GUEST_ACCESSAT,
@@ -1283,6 +1309,7 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task, const GuestHost *hos
     case 21: return (GuestSyscallResult){.value = operate(task, host, GUEST_ACCESSAT,
         (const uint64_t[6]){(uint64_t)(int64_t)KERNEL_AT_FDCWD, args[0], args[1]})};
     case 22: return (GuestSyscallResult){.value = operate(task, host, GUEST_PIPE, (const uint64_t[6]){args[0]})};
+    case 23: return (GuestSyscallResult){.value = select_guest(task, host, args)};
     case 24: return (GuestSyscallResult){.value = operate(task, host, GUEST_YIELD, args)};
     case 25: return (GuestSyscallResult){.value = operate(task, host, GUEST_MREMAP, args)};
     case 26: return (GuestSyscallResult){.value = 0}; // msync
@@ -1321,6 +1348,7 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task, const GuestHost *hos
     case 72: return (GuestSyscallResult){.value = fcntl_guest(task, host, GUEST_X86_64, args)};
     case 73: return (GuestSyscallResult){.value = operate(task, host, GUEST_FLOCK, args)};
     case 74: case 75: return (GuestSyscallResult){.value = operate(task, host, GUEST_FSYNC, args)};
+    case 76: return (GuestSyscallResult){.value = operate(task, host, GUEST_TRUNCATE, args)};
     case 77: return (GuestSyscallResult){.value = operate(task, host, GUEST_FTRUNCATE, args)};
     case 79: return (GuestSyscallResult){.value = operate(task, host, GUEST_GETCWD, args)};
     case 80: return (GuestSyscallResult){.value = operate(task, host, GUEST_CHDIR, args)};

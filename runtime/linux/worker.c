@@ -46,6 +46,7 @@
 #include "../core/vdso.h"
 #include "../core/vfs.h"
 #include "../host/posix/dir_fs.h"
+#include "../host/posix/host_events.h"
 #include "../host/posix/host_file.h"
 
 #include <errno.h>
@@ -599,15 +600,9 @@ static int64_t operation(KernelTask *task, GuestOperation op, const uint64_t arg
     }
 }
 
-static int64_t poll_files(GuestPollFd *fds, size_t count, int64_t *remaining_ns) {
-    return host_files_poll(&worker.files, fds, count, remaining_ns, &block_hooks);
-}
-
-static const GuestFdEventOps events = {.poll = poll_files};
-
 static const GuestHost host = {
     .files = &worker.files,
-    .events = &events,
+    .events = &host_events,
     .kernel_files = &worker.kernel_files,
     .operation = operation,
 };
@@ -767,6 +762,7 @@ int main(int argc, char **argv) {
     // Setting up the process takes the process lock, as system calls do: opening files can drop it.
     pthread_mutex_lock(&worker.lock);
     guest_fd_table_init(&worker.files);
+    host_events_init(&worker.files, &block_hooks);
     mount_file_systems();
     install_standard_streams();
 

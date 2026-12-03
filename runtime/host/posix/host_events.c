@@ -1,0 +1,179 @@
+// Events of a POSIX host's open files (host_events.h).
+
+#include "host_events.h"
+#include "host_file.h"
+#include "../../core/errno_map.h"
+#include "../../core/sys_signal.h"
+#include "../../core/task.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <pthread.h>
+#include <stdlib.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+enum {
+    // The poll bits POSIX hosts share with Linux.
+    POLL_SHARED = GUEST_EVENT_IN | 0x002 /* PRI */ | GUEST_EVENT_OUT | GUEST_EVENT_ERR | GUEST_EVENT_HUP,
+};
+_Static_assert(POLLIN == GUEST_EVENT_IN && POLLPRI == 0x002 && POLLOUT == GUEST_EVENT_OUT && POLLERR == GUEST_EVENT_ERR &&
+                   POLLHUP == GUEST_EVENT_HUP,
+               "poll bits");
+
+static KernelEpollRegistry registry;
+
+// ---- What core/epoll.c asks of host files (KernelHostPollOps) -----------------------------------
+
+static int poll_other(GuestFdResource resource, uint32_t requested, uint32_t *out) {
+    int fd = host_file_fd(&resource);
+    if (fd < 0) return 0; // not a host file: core/ takes it as always ready
+    struct pollfd entry = {.fd = fd, .events = (short)(requested & POLL_SHARED)};
+    *out = poll(&entry, 1, 0) > 0 ? (uint32_t)entry.revents & POLL_SHARED : 0;
+    return 1;
+}
+
+// Linux's epoll refuses regular files and directories (EPERM): they are always ready.
+static int can_epoll(GuestFdResource resource) {
+    int fd = host_file_fd(&resource);
+    struct stat status;
+    return fd >= 0 && !fstat(fd, &status) && !S_ISREG(status.st_mode) && !S_ISDIR(status.st_mode);
+}
+
+// The calling thread's wake-up pipe: a blocker's wake callback writes to it, and a wait polls it
+// with the host descriptors. It lives as long as the thread, since a wake-up can come late, after
+// the wait it was for. A forked process makes its own: the copy is the parent's pipe.
+typedef struct {
+    int read, write;
+    pid_t owner;
+} WakePipe;
+
+static pthread_key_t wake_key;
+static pthread_once_t wake_once = PTHREAD_ONCE_INIT;
+
+static void wake_pipe_close(void *value) {
+    WakePipe *pipe = value;
+    close(pipe->read);
+    close(pipe->write);
+    free(pipe);
+}
+
+static void wake_key_create(void) { pthread_key_create(&wake_key, wake_pipe_close); }
+
+static int nonblocking_cloexec(int fd) {
+    int flags = fcntl(fd, F_GETFL);
+    return flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) || fcntl(fd, F_SETFD, FD_CLOEXEC) ? -1 : 0;
+}
+
+static WakePipe *wake_pipe(void) {
+    pthread_once(&wake_once, wake_key_create);
+    WakePipe *wake = pthread_getspecific(wake_key);
+    if (wake && wake->owner == getpid()) return wake;
+    if (wake) {
+        pthread_setspecific(wake_key, NULL);
+        wake_pipe_close(wake);
+    }
+    int ends[2];
+    if (pipe(ends)) return NULL;
+    wake = malloc(sizeof(*wake));
+    if (!wake || nonblocking_cloexec(ends[0]) || nonblocking_cloexec(ends[1]) || pthread_setspecific(wake_key, wake)) {
+        close(ends[0]);
+        close(ends[1]);
+        free(wake);
+        return NULL;
+    }
+    *wake = (WakePipe){.read = ends[0], .write = ends[1], .owner = getpid()};
+    return wake;
+}
+
+static void wake_up(void *context, uint32_t events) {
+    (void)events;
+    char byte = 1;
+    ssize_t written = write(((WakePipe *)context)->write, &byte, 1);
+    (void)written; // a full pipe already wakes the waiter
+}
+
+static void drain(int fd) {
+    char bytes[64];
+    while (read(fd, bytes, sizeof(bytes)) > 0) {}
+}
+
+static void set_wake_callback(KernelThreadBlocker *blocker, KernelWakeCallback callback, void *context,
+                              int *signaled) {
+    kernel_mutex_lock(&blocker->lock);
+    blocker->wake_cb = callback;
+    blocker->wake_ctx = context;
+    if (signaled) *signaled = blocker->signaled;
+    kernel_mutex_unlock(&blocker->lock);
+}
+
+// A sleep on `blocker` alone, when the host descriptors cannot be waited on: they are looked at
+// again in 5 ms.
+static void sleep_briefly(KernelThreadBlocker *blocker, int64_t deadline_ns) {
+    int64_t cap = kernel_clock_monotonic_ns() + 5000000;
+    kernel_blocker_wait_interruptible(blocker, deadline_ns < 0 || cap < deadline_ns ? cap : deadline_ns);
+}
+
+// KernelHostPollOps.wait_native. The callback goes on the blocker before it is looked at, so a
+// wake-up after that writes to the pipe; one before it left the blocker signaled.
+static void wait_native(const KernelHostWait *waits, size_t count, KernelThreadBlocker *blocker, int64_t deadline_ns) {
+    WakePipe *wake = wake_pipe();
+    struct pollfd local[33];
+    struct pollfd *entries = count < 33 ? local : malloc((count + 1) * sizeof(*entries));
+    if (!wake || !entries) {
+        if (entries != local) free(entries);
+        sleep_briefly(blocker, deadline_ns);
+        return;
+    }
+    entries[0] = (struct pollfd){.fd = wake->read, .events = POLLIN};
+    for (size_t i = 0; i < count; ++i)
+        entries[i + 1] = (struct pollfd){.fd = host_file_fd(&waits[i].resource),
+                                         .events = (short)(waits[i].events & POLL_SHARED)};
+    drain(wake->read);
+    int signaled;
+    set_wake_callback(blocker, wake_up, wake, &signaled);
+    kernel_blocker_enter_interruptible(blocker);
+    if (!signaled && !(kernel_current && kernel_signal_deliverable(kernel_current))) {
+        int timeout = -1;
+        if (deadline_ns >= 0) {
+            int64_t left = deadline_ns - kernel_clock_monotonic_ns();
+            int64_t ms = left <= 0 ? 0 : (left + 999999) / 1000000;
+            timeout = ms > 0x7fffffff ? 0x7fffffff : (int)ms;
+        }
+        // EINTR: a host signal, which the caller looks for.
+        poll(entries, (nfds_t)count + 1, timeout);
+    }
+    kernel_blocker_leave_interruptible();
+    set_wake_callback(blocker, NULL, NULL, NULL);
+    if (entries != local) free(entries);
+}
+
+// ---- GuestFdEventOps ----------------------------------------------------------------------------
+
+static void on_file_destroy(const GuestFileDescription *file) { kernel_epoll_on_file_destroy(&registry, file); }
+
+static int64_t create(unsigned flags) { return kernel_epoll_create(&registry, flags); }
+
+static int64_t counter(uint32_t initial, unsigned flags) { return kernel_eventfd_create(registry.files, initial, flags); }
+
+static int64_t control(int epfd, int operation, int fd, GuestFdEvent event) {
+    return kernel_epoll_ctl(&registry, epfd, operation, fd, event);
+}
+
+static int64_t wait(int epfd, GuestFdEvent *events, size_t capacity, int milliseconds) {
+    return kernel_epoll_wait(&registry, epfd, events, capacity, milliseconds);
+}
+
+static int64_t poll_files(GuestPollFd *fds, size_t count, int64_t *remaining_ns) {
+    return kernel_poll_fds(&registry, fds, count, remaining_ns);
+}
+
+const GuestFdEventOps host_events = {
+    .create = create, .counter = counter, .control = control, .wait = wait, .poll = poll_files};
+
+void host_events_init(GuestFdTable *files, const KernelBlockHooks *block) {
+    KernelHostPollOps host = {.poll_other = poll_other, .can_epoll = can_epoll, .wait_native = wait_native};
+    kernel_epoll_registry_init(&registry, files, *block, host);
+    files->on_file_destroy = on_file_destroy;
+}

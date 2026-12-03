@@ -33,7 +33,8 @@ int main(void) {
     guest_fd_table_init(&files);
     KernelEpollRegistry reg;
     kernel_epoll_registry_init(&reg, &files, (KernelBlockHooks){0},
-                               (KernelHostPollOps){no_host_socket, no_other, no_poll, can_epoll});
+                               (KernelHostPollOps){.is_host_socket = no_host_socket, .poll_other = no_other,
+                                                   .poll_socket_now = no_poll, .can_epoll = can_epoll});
 
     int efd = (int)kernel_eventfd_create(&files, 0, GUEST_EVENT_NONBLOCK);
     int epfd = (int)kernel_epoll_create(&reg, 0);

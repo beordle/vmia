@@ -32,7 +32,9 @@ struct KernelFutexWaiter {
     int woken;
     int interrupted;
     int pi;
-    KernelCond cond;
+    // What the waiting thread sleeps on. Wakers signal it with the waiter's bucket locked, which
+    // the waiter also holds when it looks at `woken` and resets the blocker, so no wake-up is lost.
+    KernelThreadBlocker blocker;
 };
 
 static inline uint32_t futex_hash(uint64_t address) {
@@ -134,11 +136,9 @@ static int parse_deadline(const GuestMemory *memory, uint64_t timeout_addr, int 
     return 0;
 }
 
-// Returns 0 on wakeup/spurious, -LINUX_ETIMEDOUT on timeout, or negative Linux errno.
-static int wait_on_bucket(KernelFutexWaiter *waiter, KernelFutexBucket *bucket,
-                          const KernelTimespec *deadline, int realtime) {
-    if (!deadline) return kernel_cond_wait(&waiter->cond, &bucket->lock);
-
+// Converts `deadline`, on the realtime or the monotonic clock, to a monotonic deadline as of now.
+// Returns -LINUX_ETIMEDOUT when it has passed.
+static int monotonic_deadline(const KernelTimespec *deadline, int realtime, int64_t *out) {
     KernelTimespec now;
     int err = now_timespec(realtime, &now);
     if (err) return err;
@@ -150,11 +150,58 @@ static int wait_on_bucket(KernelFutexWaiter *waiter, KernelFutexBucket *bucket,
     }
     if (rem_sec < 0 || (rem_sec == 0 && rem_nsec <= 0))
         return -LINUX_ETIMEDOUT;
-    // The remaining time is measured on the deadline's clock and slept on the monotonic clock,
-    // so a realtime deadline is re-evaluated against the realtime clock on every wake-up.
-    int64_t rem = rem_sec > INT64_MAX / FUTEX_NSEC_PER_SEC - 1 ? INT64_MAX
-                                                               : rem_sec * FUTEX_NSEC_PER_SEC + rem_nsec;
-    return kernel_cond_wait_ns(&waiter->cond, &bucket->lock, rem);
+    int64_t base = realtime ? kernel_clock_monotonic_ns() : now.sec * FUTEX_NSEC_PER_SEC + now.nsec;
+    if (rem_sec > (INT64_MAX - base) / FUTEX_NSEC_PER_SEC - 1) {
+        *out = -1; // too far away to tell from forever
+        return 0;
+    }
+    *out = base + rem_sec * FUTEX_NSEC_PER_SEC + rem_nsec;
+    return 0;
+}
+
+// Sleeps until `waiter`, queued in the bucket *bucket_index names and with that bucket locked, is
+// woken (0), `deadline` passes on its own clock (-LINUX_ETIMEDOUT), or, when `interruptible`, the
+// waiter is interrupted (kernel_futex_interrupt_*) or the calling thread can take a signal
+// (-LINUX_EINTR, as kernel_blocker_wait_interruptible). The bucket is unlocked while it sleeps.
+// FUTEX_REQUEUE may move the waiter to another bucket meanwhile: on return *bucket_index names the
+// bucket that held it, still locked, and the waiter is no longer queued. A realtime deadline is
+// converted again after every wake-up, so a change of the realtime clock moves it.
+static int sleep_waiter(KernelFutexTable *table, KernelFutexWaiter *waiter, uint32_t *bucket_index,
+                        const KernelTimespec *deadline, int realtime, int interruptible) {
+    uint64_t start_gen = atomic_load_explicit(&table->interrupt_gen, memory_order_acquire);
+    uint32_t cur = *bucket_index;
+    int result = 0;
+    for (;;) {
+        for (;;) {
+            uint32_t owner = atomic_load_explicit(&waiter->bucket_idx, memory_order_acquire);
+            if (owner == cur) break;
+            bucket_unlock(&table->buckets[cur]);
+            cur = owner;
+            bucket_lock(&table->buckets[cur]);
+        }
+        if (waiter->woken) {
+            result = 0;
+            break;
+        }
+        if (result) break;
+        if (interruptible && (waiter->interrupted ||
+                              atomic_load_explicit(&table->interrupt_gen, memory_order_acquire) != start_gen)) {
+            result = -LINUX_EINTR;
+            break;
+        }
+        int64_t until = -1;
+        if (deadline && (result = monotonic_deadline(deadline, realtime, &until))) break;
+        kernel_blocker_reset(&waiter->blocker);
+        bucket_unlock(&table->buckets[cur]);
+        result = interruptible ? kernel_blocker_wait_interruptible(&waiter->blocker, until)
+                               : kernel_blocker_wait_until(&waiter->blocker, until);
+        // The deadline's own clock decides whether it has passed, on the next round.
+        if (result == -LINUX_ETIMEDOUT) result = 0;
+        bucket_lock(&table->buckets[cur]);
+    }
+    bucket_unlink(&table->buckets[cur], waiter);
+    *bucket_index = cur;
+    return result;
 }
 
 static int wake_bucket_locked(KernelFutexBucket *bucket, uint64_t address, int count,
@@ -167,7 +214,7 @@ static int wake_bucket_locked(KernelFutexBucket *bucket, uint64_t address, int c
             (cur->mask & mask)) {
             cur->woken = 1;
             bucket_unlink(bucket, cur);
-            kernel_cond_signal(&cur->cond);
+            kernel_blocker_signal(&cur->blocker, 0);
             ++woken;
         }
         cur = next;
@@ -209,7 +256,7 @@ void kernel_futex_interrupt_all(KernelFutexTable *table) {
         KernelFutexBucket *b = &table->buckets[i];
         bucket_lock(b);
         for (KernelFutexWaiter *w = b->head; w; w = w->next)
-            kernel_cond_signal(&w->cond);
+            kernel_blocker_signal(&w->blocker, 0);
         bucket_unlock(b);
     }
 }
@@ -222,7 +269,7 @@ void kernel_futex_interrupt_tid(KernelFutexTable *table, uint32_t tid) {
         for (KernelFutexWaiter *w = b->head; w; w = w->next) {
             if (w->tid == tid) {
                 w->interrupted = 1;
-                kernel_cond_signal(&w->cond);
+                kernel_blocker_signal(&w->blocker, 0);
             }
         }
         bucket_unlock(b);
@@ -260,7 +307,7 @@ static void handle_robust_futex_death(KernelFutexTable *table, const GuestMemory
                     continue;
                 first->woken = 1;
                 bucket_unlink(bucket, first);
-                kernel_cond_signal(&first->cond);
+                kernel_blocker_signal(&first->blocker, 0);
                 break;
             }
         }
@@ -408,7 +455,7 @@ int64_t kernel_futex_op_tid(KernelFutexTable *table, const GuestMemory *memory,
             __atomic_store_n(mword, nval, __ATOMIC_SEQ_CST);
             first->woken = 1;
             bucket_unlink(bucket, first);
-            kernel_cond_signal(&first->cond);
+            kernel_blocker_signal(&first->blocker, 0);
         } else {
             __atomic_store_n(mword, 0u, __ATOMIC_SEQ_CST);
         }
@@ -465,16 +512,15 @@ int64_t kernel_futex_op_tid(KernelFutexTable *table, const GuestMemory *memory,
             .tid = my_tid, .linked = 0, .woken = 0, .interrupted = 0, .pi = 1,
         };
         atomic_init(&waiter.bucket_idx, cur_b);
-        kernel_cond_init(&waiter.cond);
+        kernel_blocker_init(&waiter.blocker);
         bucket_append(bucket, &waiter);
         if (hooks && hooks->unlock_before_sleep) hooks->unlock_before_sleep(hooks->ctx);
-        int wait_err = 0;
-        for (;;) {
-            if (waiter.woken) { wait_err = 0; break; }
-            if (wait_err) break;
-            wait_err = wait_on_bucket(&waiter, bucket, has_timeout ? &deadline : NULL, pi_realtime);
-        }
-        bucket_unlink(bucket, &waiter);
+        // Signals do not end this wait. Linux interrupts FUTEX_LOCK_PI but restarts it after the
+        // handler whatever the handler's flags (ERESTARTNOINTR), so the caller never sees EINTR;
+        // GuestAbi.restart_kind cannot say that for one futex command, and libc takes an EINTR
+        // here for having the lock. Signals for this thread wait until it has the lock or the
+        // timeout passes.
+        int wait_err = sleep_waiter(table, &waiter, &cur_b, has_timeout ? &deadline : NULL, pi_realtime, 0);
         int got_lock = waiter.woken;
         if (!got_lock) {
             // If no more PI waiters remain, clear FUTEX_WAITERS if still held by someone else.
@@ -489,7 +535,7 @@ int64_t kernel_futex_op_tid(KernelFutexTable *table, const GuestMemory *memory,
             }
         }
         bucket_unlock(bucket);
-        kernel_cond_destroy(&waiter.cond);
+        kernel_blocker_destroy(&waiter.blocker);
         if (hooks && hooks->lock_after_sleep) hooks->lock_after_sleep(hooks->ctx);
         return got_lock ? 0 : wait_err;
     }
@@ -529,9 +575,8 @@ int64_t kernel_futex_op_tid(KernelFutexTable *table, const GuestMemory *memory,
                     if (b1 != b2) {
                         bucket_unlink(src, cur);
                         bucket_append(dst, cur);
+                        // The waiter follows bucket_idx when it next wakes (sleep_waiter).
                         atomic_store_explicit(&cur->bucket_idx, b2, memory_order_release);
-                        // Wake waiter under b1 so it migrates its condvar wait to b2 safely.
-                        kernel_cond_signal(&cur->cond);
                     }
                     ++moved;
                 }
@@ -592,47 +637,24 @@ int64_t kernel_futex_op_tid(KernelFutexTable *table, const GuestMemory *memory,
         .pi          = 0,
     };
     atomic_init(&waiter.bucket_idx, cur_b);
-    kernel_cond_init(&waiter.cond);
+    kernel_blocker_init(&waiter.blocker);
     bucket_append(&table->buckets[cur_b], &waiter);
-
-    uint64_t start_gen = atomic_load_explicit(&table->interrupt_gen, memory_order_acquire);
 
     // Release outer lock AFTER enqueuing waiter under bucket lock (strictly outer -> bucket order).
     if (hooks && hooks->unlock_before_sleep) hooks->unlock_before_sleep(hooks->ctx);
 
-    int wait_err = 0;
-    for (;;) {
-        // Re-sync bucket lock if a cross-bucket FUTEX_REQUEUE moved us.
-        for (;;) {
-            uint32_t owner = atomic_load_explicit(&waiter.bucket_idx, memory_order_acquire);
-            if (owner == cur_b) break;
-            bucket_unlock(&table->buckets[cur_b]);
-            cur_b = owner;
-            bucket_lock(&table->buckets[cur_b]);
-        }
-        if (waiter.woken) {
-            wait_err = 0;
-            break;
-        }
-        if (wait_err) break;
-        if (waiter.interrupted ||
-            atomic_load_explicit(&table->interrupt_gen, memory_order_acquire) != start_gen) {
-            wait_err = -LINUX_EINTR;
-            break;
-        }
-        wait_err = wait_on_bucket(&waiter, &table->buckets[cur_b],
-                                  has_timeout ? &deadline : NULL, realtime);
-    }
-
-    bucket_unlink(&table->buckets[cur_b], &waiter);
-    int was_woken = waiter.woken;
+    // A signal the thread can take ends the wait with EINTR, as in Linux. Linux restarts an
+    // untimed wait after a handler with SA_RESTART (ERESTARTSYS) and a timed one never
+    // (ERESTART_RESTARTBLOCK); restart_kind gives futex the former for both, so a relative
+    // timeout can start again from its full length: a late wake-up, which callers tolerate.
+    int wait_err = sleep_waiter(table, &waiter, &cur_b, has_timeout ? &deadline : NULL, realtime, 1);
     bucket_unlock(&table->buckets[cur_b]);
-    kernel_cond_destroy(&waiter.cond);
+    kernel_blocker_destroy(&waiter.blocker);
 
     // Re-acquire outer lock ONLY AFTER releasing bucket lock (no lock-order inversion).
     if (hooks && hooks->lock_after_sleep) hooks->lock_after_sleep(hooks->ctx);
 
-    return was_woken ? 0 : wait_err;
+    return wait_err;
 }
 
 int64_t kernel_futex_op(KernelFutexTable *table, const GuestMemory *memory,

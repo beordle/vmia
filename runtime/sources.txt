@@ -31,6 +31,7 @@ core/fs/sysfs.c
 core/fs/tmpfs.c
 core/netlink.c
 core/fd_table.c
+core/file_lock.c
 core/fs.c
 core/sys_file.c
 core/sys_task.c
@@ -57,6 +58,7 @@ include host/posix
 host/linux/host_sync.c
 host/posix/content_cache.c
 host/posix/host_file.c
+host/posix/host_events.c
 host/posix/dir_fs.c
 
 [host-win32]

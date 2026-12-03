@@ -28,13 +28,6 @@ int host_file_open(int fd, const void *owner, const KernelBlockHooks *block, Gue
 const void *host_file_owner(const GuestFdResource *resource);
 int host_file_fd(const GuestFdResource *resource);
 
-// poll(2) over open files of `table` (GuestFdEventOps.poll): host files by their descriptors, other
-// open files, such as the kernel's generated ones, as always ready to read and write. *remaining_ns
-// is the time left to wait, -1 for no limit, and is updated. The process locks are dropped while it
-// waits (`block`). Returns the number of ready entries or a negative Linux errno.
-int64_t host_files_poll(const GuestFdTable *table, GuestPollFd *fds, size_t count, int64_t *remaining_ns,
-                        const KernelBlockHooks *block);
-
 // A host `struct stat` as Linux reports it. Files the host user owns belong to the guest user.
 void host_stat_to_kernel(const struct stat *host, KernelStat *out);
 
