@@ -140,9 +140,11 @@ static struct {
     // The content cache's directory (windows/content_cache.h), which fork children inherit, or
     // INVALID_HANDLE_VALUE.
     HANDLE cache;
-    // The code images of the program and its interpreter (core/guest.h), which the AOT engine
-    // translated as they started (translate_program) and a fork child loads from the cache.
-    GuestCodeImage images[2];
+    // The code images of the program, its interpreter and the vDSO (core/guest.h), which the AOT
+    // engine translated as they started (translate_program) and a fork child loads from the cache.
+    // Libraries the guest maps later reach the engine as core/mm.c and windows/image.c map them
+    // (ExecHooks.image_mapped).
+    GuestCodeImage images[3];
     size_t image_count;
 #else
     CONTEXT initial;
@@ -721,8 +723,8 @@ static const char *configure_engine(const WindowsWorkerOptions *options) {
 }
 
 #ifdef ELF_RUNTIME_X86_SHADOW
-// The AOT engine's translation of the program that runs now and its interpreter, as they start
-// (x86_shadow_translate_image), from the cache when it has them. Called with no lock held: the
+// The AOT engine's translation of the program that runs now, its interpreter and the vDSO, as they
+// start (x86_shadow_translate_image), from the cache when it has them. Called with no lock held: the
 // engine takes the address space's. The images stay in worker.images for fork children.
 static void translate_program(void) {
     for (size_t index = 0; index < worker.image_count; ++index) guest_code_image_release(&worker.images[index]);
@@ -735,6 +737,8 @@ static void translate_program(void) {
                                            worker.images);
     if (count < 0) return; // left to be translated on demand
     worker.image_count = (size_t)count;
+    if (worker.image.vdso.value)
+        guest_vdso_code_image(worker.image.vdso, worker.image.memory.page_size, &worker.images[worker.image_count++]);
     for (size_t index = 0; index < worker.image_count; ++index) x86_shadow_translate_image(&worker.images[index]);
 }
 #endif
@@ -846,7 +850,8 @@ static void adopt_images(const WindowsSnapshotView *view) {
     size_t size;
     const uint64_t *words = windows_snapshot_find(view, PART_IMAGES, &size);
     size_t count = words ? size / sizeof(uint64_t) : 0;
-    for (size_t at = 0; worker.image_count < 2 && count - at >= 3 && words[at + 2] <= count - at - 3;) {
+    size_t limit = sizeof(worker.images) / sizeof(worker.images[0]);
+    for (size_t at = 0; worker.image_count < limit && count - at >= 3 && words[at + 2] <= count - at - 3;) {
         size_t entries = (size_t)words[at + 2];
         uint64_t *copy = malloc((entries ? entries : 1) * sizeof(uint64_t));
         if (!copy) break;
@@ -1146,6 +1151,7 @@ static const char *restore_fork(const WindowsSnapshotView *view, const ForkThrea
 
     worker.process = (KernelProcess){.machine = GUEST_X86_64, .abi = &guest_abi_x86_64, .memory = &worker.image.memory,
                                      .vdso_sigreturn = process->vdso_sigreturn};
+    if (kernel_signal_set_cpu(&worker.process, &worker.cpu)) return "the fork snapshot's CPU has no signal frame layout";
     memcpy(worker.process.actions, process->actions, sizeof(process->actions));
     const char *egress = windows_snapshot_find(view, PART_EGRESS, &size);
     if (egress && (!size || egress[size - 1])) return "fork snapshot with a malformed egress setting";
@@ -1632,6 +1638,7 @@ static int start_guest(const WindowsWorkerOptions *options) {
     if (error == -LINUX_E2BIG) return reject("guest arguments exceed stack capacity");
     if (error) return reject("cannot load the program into the x86-64 guest");
     worker.process = (KernelProcess){.machine = GUEST_X86_64, .abi = &guest_abi_x86_64, .memory = &worker.image.memory};
+    if (kernel_signal_set_cpu(&worker.process, &worker.cpu)) return reject("the guest's CPU has no signal frame layout");
     if (join_instance(options->instance, options->broker, 0)) return reject("cannot set up the process's instance");
     if ((error = open_process(dispatch_stack + sizeof(dispatch_stack)))) return error;
     if ((error = start_engine())) return error;

@@ -260,8 +260,8 @@ int nt_chmod(HANDLE handle, uint32_t mode) {
 }
 
 int nt_stat(HANDLE handle, DWORD type, KernelStat *out) {
-    const KernelIdentity *standard = kernel_identity();
-    *out = (KernelStat){.nlink = 1, .uid = standard->uid, .gid = standard->gid, .blksize = 4096};
+    const KernelIdentity *standard_user = kernel_identity();
+    *out = (KernelStat){.nlink = 1, .uid = standard_user->uid, .gid = standard_user->gid, .blksize = 4096};
     if (type != FILE_TYPE_DISK) {
         out->mode = type == FILE_TYPE_PIPE ? 0010600 : type == FILE_TYPE_CHAR ? 0020620 : 0600;
         return 0;

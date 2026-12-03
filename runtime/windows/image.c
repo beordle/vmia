@@ -230,6 +230,7 @@ enum { MAP_FILE_PRIVATE = 0x02, MAP_FILE_FIXED = 0x12, MAP_BSS_FIXED = 0x32 };
 // copy read with pread, in `owned`.
 typedef struct {
     const GuestFileDescription *identity;
+    const GuestFdResource *resource; // the guest's open file (MmSource.file)
     const unsigned char *bytes;
     size_t size;
     void *owned;
@@ -240,6 +241,7 @@ static int file_contents(GuestFdTable *files, int fd, FileContents *out) {
     const GuestFdResource *file = guest_fd_get(files, fd);
     if (!file) return -LINUX_EBADF;
     out->identity = guest_fd_file(files, fd);
+    out->resource = file;
     const void *bytes;
     if (!kernel_imagefs_contents(file, &bytes, &out->size)) {
         out->bytes = bytes;
@@ -261,7 +263,7 @@ static int file_contents(GuestFdTable *files, int fd, FileContents *out) {
         if (!count) break;
         done += (size_t)count;
     }
-    *out = (FileContents){.identity = out->identity, .bytes = copy, .size = done, .owned = copy};
+    *out = (FileContents){.identity = out->identity, .resource = file, .bytes = copy, .size = done, .owned = copy};
     return 0;
 }
 
@@ -291,6 +293,15 @@ static int64_t map_library(const WindowsLoader *loader, WindowsImage *image, con
     WindowsMappedElf *library = &image->mapped[image->mapped_count - 1];
     library->file = file->identity;
     library->segments = plan;
+    // Its code is executable now, as after a dynamic linker's mappings of its segments on Linux,
+    // which core/mm.c announces: the engine hears of it the same way.
+    GuestCodeImage code;
+    if (exec_wants_images(loader->machine) &&
+        !guest_code_image(file->bytes, file->size, &plan, (uintptr_t)library->base - library->low,
+                          image->memory.page_size, &code)) {
+        exec_image_mapped(&code);
+        guest_code_image_release(&code);
+    }
     return (uintptr_t)library->base;
 }
 
@@ -304,7 +315,7 @@ static int64_t map_file(const WindowsLoader *loader, WindowsImage *image, const 
         if ((args[2] & ~UINT64_C(3)) || args[5] >= file->size) return -LINUX_EACCES;
         int64_t library = map_library(loader, image, args, file, size);
         if (library) return library;
-        MmSource copy = {.host_file = -1, .contents = file->bytes, .length = file->size};
+        MmSource copy = {.host_file = -1, .contents = file->bytes, .length = file->size, .file = file->resource};
         return windows_mmap_file(&image->memory, &image->allocations, args, &copy);
     }
     for (size_t index = 0; index < image->mapped_count; ++index) {
@@ -328,8 +339,11 @@ static int64_t map_file(const WindowsLoader *loader, WindowsImage *image, const 
                 offset = 0;
                 done = &library->bss_mapped;
             }
-            if (!(*done & bit) && start < end && args[0] == base + start && size == end - start &&
-                args[5] == offset) {
+            // A segment's file mapping spans its memory (musl's loader) or only its file bytes, with
+            // the rest anonymous (glibc's: the bss mapping above).
+            uint64_t file_end = (region.start.value + contents.size + mask) & ~mask;
+            int spans = size == end - start || (flags == MAP_FILE_FIXED && size == file_end - start);
+            if (!(*done & bit) && start < end && args[0] == base + start && spans && args[5] == offset) {
                 *done |= bit;
                 return args[0];
             }
@@ -350,7 +364,7 @@ static int64_t map_shared_file(WindowsImage *image, GuestFdTable *files, int fd,
     const void *bytes;
     size_t size;
     if (!kernel_imagefs_contents(file, &bytes, &size)) {
-        MmSource copy = {.host_file = -1, .contents = bytes, .length = size};
+        MmSource copy = {.host_file = -1, .contents = bytes, .length = size, .file = file};
         return windows_mmap_file(&image->memory, &image->allocations, args, &copy);
     }
     // The host file behind the open file: itself, or a FUSE passthrough open's backing file.
@@ -363,13 +377,20 @@ static int64_t map_shared_file(WindowsImage *image, GuestFdTable *files, int fd,
         return -LINUX_ENODEV;
     // As Linux: the file must be open for reading, and for writing too to be written through.
     if ((flags & KOPEN_ACCMODE) == KOPEN_WRONLY) return -LINUX_EACCES;
-    MmSource source = {.host_file = (int64_t)(uintptr_t)handle, .writable = (flags & KOPEN_ACCMODE) == KOPEN_RDWR};
+    MmSource source = {.host_file = (int64_t)(uintptr_t)handle, .file = file,
+                       .writable = (flags & KOPEN_ACCMODE) == KOPEN_RDWR};
     return windows_mmap_file(&image->memory, &image->allocations, args, &source);
 }
 
 int64_t windows_image_mmap(const WindowsLoader *loader, WindowsImage *image, GuestFdTable *files,
-                           const uint64_t args[6]) {
+                           const uint64_t call[6]) {
     enum { MAP_TYPE = 0x0f, MAP_SHARED = 0x01, MAP_SHARED_VALIDATE = 0x03, MAP_ANONYMOUS = 0x20 };
+    // Flags Linux ignores, which glibc's dynamic linker still passes (MAP_DENYWRITE) when it maps
+    // a library.
+    enum { MAP_DENYWRITE = 0x800, MAP_EXECUTABLE = 0x1000 };
+    uint64_t args[6];
+    memcpy(args, call, sizeof(args));
+    args[3] &= ~(uint64_t)(MAP_DENYWRITE | MAP_EXECUTABLE);
     uint64_t flags = args[3];
     uint64_t type = flags & MAP_TYPE;
     if (!(flags & MAP_ANONYMOUS) && (type == MAP_SHARED || type == MAP_SHARED_VALIDATE))

@@ -448,7 +448,12 @@ static int run_chown_refused(const char *file) {
     report("chown-refused", fd >= 0 && chown(file, 1234, 1234) == -1 && errno == EPERM, "chown");
     struct stat status;
     report("chown-same-owner", !chown(file, getuid(), getgid()), "chown to the owner it has");
-    report("chmod-still", !chmod(file, 0640) && !stat(file, &status) && (status.st_mode & 0777) == 0640, "chmod");
+    // chmod still reaches the bits the host keeps: all of 0777 on Linux, only the write bits (the
+    // read-only attribute) on Windows.
+    errno = 0;
+    report("chmod-still", !chmod(file, 0444) && !stat(file, &status) && !(status.st_mode & 0222) &&
+                              !chmod(file, 0640) && !stat(file, &status) && (status.st_mode & 0200),
+           "chmod");
     return finish();
 }
 

@@ -788,6 +788,10 @@ static int restore_header(KernelSnapshotRestore *restore, SnapshotReader *in) {
     if (message)
         return FAIL(restore, -LINUX_ENOTSUP, "the guest cannot run on this CPU: %s%s%s", message,
                     shortfall.fatal ? ": " : "", shortfall.fatal ? shortfall.fatal : "");
+    // Its signal frames, the ones on its stacks now among them, are laid out as on the CPU it was
+    // shown, which a named baseline fixes whatever the host (abi/signal_layout.h).
+    if (kernel_signal_set_cpu(restore->process, &restore->cpu))
+        return FAIL(restore, -LINUX_ENOTSUP, "the guest's CPU model has signal frames this worker cannot lay out");
     return 0;
 }
 

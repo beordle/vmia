@@ -2,7 +2,9 @@
 // guest gets.
 
 #include "cpu_model.h"
+#include "signal_layout.h"
 
+#include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -419,6 +421,8 @@ const char *guest_cpu_model_check(const GuestCpuModel *recorded, const GuestCpuM
 }
 
 void guest_cpu_auxv(const GuestCpuModel *model, GuestCpuAux *out) {
+    GuestSignalLayout frame;
+    guest_signal_layout(model, &frame);
     if (model->machine == GUEST_AARCH64) {
         *out = (GuestCpuAux){.hwcap = model->words[GUEST_CPU_AARCH64_HWCAP],
                              .hwcap2 = model->words[GUEST_CPU_AARCH64_HWCAP2], .platform = "aarch64"};
@@ -427,6 +431,7 @@ void guest_cpu_auxv(const GuestCpuModel *model, GuestCpuAux *out) {
         // engines keep the guest's FS base themselves.
         *out = (GuestCpuAux){.hwcap = (uint32_t)model->words[GUEST_CPU_X86_LEAF1], .hwcap2 = 0, .platform = "x86_64"};
     }
+    out->minsigstksz = frame.min_stack;
 }
 
 size_t guest_cpu_features_text(const GuestCpuModel *model, char *out, size_t size) {
@@ -447,21 +452,99 @@ static int is_x86_named(const GuestCpuModel *model) {
     return model->machine == GUEST_X86_64 && model->baseline != GUEST_CPU_HOST;
 }
 
-// CPUID 0xd, the XSAVE leaf: only the components the guest's XCR0 has.
+// The standard-format XSAVE area's user components where Intel defined them (CPUID 0xd), which
+// AMD's CPUs share up to AVX: offset and size. The supervisor ones (8, 10 to 16) are not here.
+static const struct {
+    uint16_t offset, bytes;
+} x86_standard_xstate[GUEST_X86_XSTATE_COMPONENTS] = {
+    [2] = {576, 256},   [3] = {960, 64},     [4] = {1024, 64}, [5] = {1088, 64},    [6] = {1152, 512},
+    [7] = {1664, 1024}, [9] = {2688, 8},     [17] = {2752, 64}, [18] = {2816, 8192},
+};
+
+// The area of `features` with each component where the table puts it, or where the host's CPUID
+// says (`host`, on an x86-64 host only). Components neither knows are left out.
+static void xstate_layout(GuestX86Xstate *out, uint64_t features, int host) {
+    memset(out, 0, sizeof(*out));
+    out->size = GUEST_X86_XSTATE_LEGACY;
+    if (!features) return;
+    out->features = features & 3;
+    out->size = GUEST_X86_XSTATE_LEGACY + GUEST_X86_XSTATE_HEADER;
+    for (unsigned c = 2; c < GUEST_X86_XSTATE_COMPONENTS; ++c) {
+        if (!(features >> c & 1)) continue;
+        uint32_t offset = x86_standard_xstate[c].offset, bytes = x86_standard_xstate[c].bytes;
+#if HOST_X86_64
+        if (host) {
+            unsigned a, b, ecx, d;
+            __cpuid_count(0xd, c, a, b, ecx, d);
+            if (ecx & 1) continue; // a supervisor component, which no user area has
+            offset = b, bytes = a;
+        }
+#else
+        (void)host;
+#endif
+        if (!bytes || offset < GUEST_X86_XSTATE_LEGACY + GUEST_X86_XSTATE_HEADER) continue;
+        out->features |= UINT64_C(1) << c;
+        out->offset[c] = offset;
+        out->bytes[c] = bytes;
+        if (offset + bytes > out->size) out->size = offset + bytes;
+    }
+}
+
+void guest_cpu_x86_xstate(const GuestCpuModel *model, GuestX86Xstate *out) {
+    int xsave = model->machine == GUEST_X86_64 && (model->words[GUEST_CPU_X86_LEAF1] & HIGH(X86_OSXSAVE_BIT));
+    xstate_layout(out, xsave ? model->words[GUEST_CPU_X86_XCR0] : 0, model->baseline == GUEST_CPU_HOST);
+}
+
+int guest_cpu_x86_host_xstate(GuestX86Xstate *out) {
+#if HOST_X86_64
+    // CPUID is slow in a virtual machine, and signal frames ask for every signal: the first caller
+    // keeps what it found (0: not yet, 1: being found, 2: kept).
+    static GuestX86Xstate kept;
+    static _Atomic int state;
+    if (atomic_load_explicit(&state, memory_order_acquire) == 2) {
+        *out = kept;
+        return 0;
+    }
+    unsigned a, b, c, d;
+    __cpuid(1, a, b, c, d);
+    xstate_layout(out, c & 1u << X86_OSXSAVE_BIT ? host_xgetbv0() : 0, 1);
+    int expected = 0;
+    if (atomic_compare_exchange_strong_explicit(&state, &expected, 1, memory_order_acq_rel, memory_order_acquire)) {
+        kept = *out;
+        atomic_store_explicit(&state, 2, memory_order_release);
+    }
+    return 0;
+#else
+    xstate_layout(out, 0xe7, 0); // x87, SSE, AVX and AVX-512, where the table puts them
+    return -1;
+#endif
+}
+
+// CPUID 0xd, the XSAVE leaf: only the components the guest's XCR0 has, where its area has them
+// (guest_cpu_x86_xstate).
 static void x86_xsave_leaf(const GuestCpuModel *model, uint32_t subleaf, uint32_t regs[4]) {
-    uint64_t xcr0 = model->words[GUEST_CPU_X86_XCR0];
+    GuestX86Xstate area;
+    guest_cpu_x86_xstate(model, &area);
+    uint64_t xcr0 = area.features;
     if (!(model->words[GUEST_CPU_X86_LEAF1] & HIGH(X86_XSAVE_BIT))) {
         memset(regs, 0, 4 * sizeof(regs[0]));
     } else if (subleaf == 0) {
         regs[0] = (uint32_t)xcr0;
         regs[3] = (uint32_t)(xcr0 >> 32);
-        if (regs[1] < X86_XSAVE_PORTABLE_BYTES) regs[1] = X86_XSAVE_PORTABLE_BYTES;
-        if (regs[2] < X86_XSAVE_PORTABLE_BYTES) regs[2] = X86_XSAVE_PORTABLE_BYTES;
+        // What XSAVE writes here (the host's) and what the guest's area takes, whichever is bigger.
+        for (int i = 1; i <= 2; ++i) {
+            if (regs[i] < area.size) regs[i] = area.size;
+            if (regs[i] < X86_XSAVE_PORTABLE_BYTES) regs[i] = X86_XSAVE_PORTABLE_BYTES;
+        }
     } else if (subleaf == 1) {
         regs[0] &= (uint32_t)model->words[GUEST_CPU_X86_XSAVE];
         regs[1] = regs[2] = regs[3] = 0; // no XSAVES, so no supervisor components
-    } else if (subleaf >= 64 || !(xcr0 >> subleaf & 1)) {
+    } else if (subleaf >= GUEST_X86_XSTATE_COMPONENTS || !(xcr0 >> subleaf & 1)) {
         memset(regs, 0, 4 * sizeof(regs[0]));
+    } else {
+        regs[0] = area.bytes[subleaf];
+        regs[1] = area.offset[subleaf];
+        regs[2] = regs[3] = 0; // a user component, not aligned in a compacted area
     }
 }
 
