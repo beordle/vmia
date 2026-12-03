@@ -261,6 +261,24 @@ for engine in shadow aot; do
     done
 done
 
+# Instructions that would leave translated code, enter a kernel or change the host's thread state
+# (tests/linux/escape.c, refactor/05-engine.md "Isolation"): each does what it does on 64-bit
+# Linux, through the shared engine, with both engines.
+"$zig" cc -target x86_64-linux-musl -O1 -static "$repository/tests/linux/escape.c" -o "$out/escape"
+for engine in shadow aot; do
+    escape_command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='$prefix' WINEDEBUG=-all"
+    escape_command="$escape_command '$wine' '$worker' run --engine $engine '$(windows_path "$out/escape")'"
+    status=0
+    (cd "$out" && timeout "${TIMEOUT:-300}" sh -c "$escape_command") >"$out/escape-$engine.raw" 2>&1 </dev/null ||
+        status=$?
+    tr -d '\r' <"$out/escape-$engine.raw" >"$out/escape-$engine.out"
+    if [ "$status" -ne 0 ] || ! grep -qx PASSED "$out/escape-$engine.out"; then
+        printf 'wine smoke (%s): escape failed (status %s):\n' "$engine" "$status"
+        tail -n 20 "$out/escape-$engine.out" | sed 's/^/    /'
+        problems=1
+    fi
+done
+
 # FUSE inside the guest (refactor/12-fuse.md): a daemon on /dev/fuse and its clients, all guest
 # processes; the mount point is in the host directory every process sees (/shared).
 "$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$repository/tests/linux/fuse.c" -o "$out/fuse"

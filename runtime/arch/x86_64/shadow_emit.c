@@ -595,6 +595,30 @@ static int emit_rewritten(X86Emit *e, const unsigned char *raw, const X86Decoded
     return 1;
 }
 
+// Whether the instruction names the fs or gs segment among its prefixes.
+static int has_fs_gs_prefix(const unsigned char *raw, const X86Decoded *d) {
+    for (size_t i = 0; i < d->prefix_end; ++i)
+        if (raw[i] == 0x64u || raw[i] == 0x65u) return 1;
+    return 0;
+}
+
+// The instruction with only the segment override the guest's Linux gives a meaning to: an fs: that
+// applies stays (emit_plain rewrites it to the guest's fs base), every other override goes. The
+// guest's gs base is 0, as Linux starts a process with it, and nothing can change it
+// (x86_insn_system: WRGSBASE, loads of GS; the kernel refuses ARCH_SET_GS), so a gs: operand is the
+// address itself. The host's GS base is the engine's thread block, which a guest gs: must never
+// reach. Returns 0 with the instruction in `bytes` and `d`, or -1.
+static int drop_segment_overrides(const unsigned char *raw, X86Decoded *d, unsigned char bytes[16]) {
+    size_t n = 0;
+    for (size_t i = 0; i < d->len; ++i) {
+        unsigned char b = raw[i];
+        int segment = b == 0x26u || b == 0x2eu || b == 0x36u || b == 0x3eu || b == 0x64u || b == 0x65u;
+        if (i < d->prefix_end && segment && !(b == 0x64u && d->has_fs)) continue;
+        bytes[n++] = b;
+    }
+    return x86_decode(bytes, n, d);
+}
+
 int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *out) {
     unsigned char *buf = malloc(X86_MAX_BLOCK_BYTES);
     if (!buf) return -1;
@@ -648,6 +672,16 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
         uint64_t g_next = g_rip + d.len;
         pos += d.len;
         ++insn_count;
+        // From here on, d.len is the length of the instruction as translated, which may be shorter
+        // than the guest's (g_next is where the guest's ends).
+        unsigned char normalized[16];
+        if (has_fs_gs_prefix(raw, &d)) {
+            if (drop_segment_overrides(raw, &d, normalized)) {
+                e.overflow = 1; // cannot happen: fewer prefixes decode as well
+                break;
+            }
+            raw = normalized;
+        }
 
         // 1. SYSCALL (0F 05) -> ZERO VEH, ZERO Red-Zone touch!
         if (d.map == 1 && d.opcode == 0x05u && !d.has_vex) {
@@ -658,12 +692,22 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
             break;
         }
 
+        // 1a. A system instruction (insn_policy.h, x86_insn_system): one that would enter the host's
+        //     kernel, leave translated code or change the host's state. Never copied: the engine
+        //     does what Linux does for it, whatever the policy.
+        X86SystemOp system = x86_insn_system(&d);
+        if (system != X86_SYSTEM_NONE) {
+            emit_trap_exit(&e, g_rip, x86_trap_info_system((unsigned)(g_next - g_rip), system));
+            terminated = 1;
+            break;
+        }
+
         // 1b. An instruction the policy emulates or forbids: the engine takes over.
         int policed = x86_insn_classify(d.map, d.opcode, d.has_modrm, d.modrm);
         if (policed >= 0 && !d.has_vex && req->insn_actions && req->insn_actions[policed] != X86_INSN_RUN) {
             unsigned width = d.ext & 8u ? X86_TRAP_WIDTH_64 : d.has_66 ? X86_TRAP_WIDTH_16 : X86_TRAP_WIDTH_32;
             unsigned reg = (d.modrm & 7u) | (d.ext & 1u) << 3;
-            emit_trap_exit(&e, g_rip, x86_trap_info((unsigned)policed, (unsigned)d.len, reg, width));
+            emit_trap_exit(&e, g_rip, x86_trap_info((unsigned)policed, (unsigned)(g_next - g_rip), reg, width));
             terminated = 1;
             break;
         }
@@ -675,7 +719,7 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
             GuestIsaRequirement need = x86_isa_requirement(&d);
             GuestIsaAction action = guest_isa_action(req->isa, &need);
             if (action == GUEST_ISA_FORBID) {
-                emit_trap_exit(&e, g_rip, x86_trap_info(X86_TRAP_ISA_MISSING, (unsigned)d.len, 0, 0));
+                emit_trap_exit(&e, g_rip, x86_trap_info(X86_TRAP_ISA_MISSING, (unsigned)(g_next - g_rip), 0, 0));
                 terminated = 1;
                 break;
             }
@@ -684,7 +728,7 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
                 if (!emit_rewritten(&e, raw, &d, g_next, emulate)) break;
                 if (emulate) {
                     unsigned width = d.ext & 8u ? X86_TRAP_WIDTH_64 : d.has_66 ? X86_TRAP_WIDTH_16 : X86_TRAP_WIDTH_32;
-                    emit_trap_exit(&e, g_rip, x86_trap_info_op((unsigned)d.len, modrm_reg(&d), width, (X86IsaOp)need.op));
+                    emit_trap_exit(&e, g_rip, x86_trap_info_op((unsigned)(g_next - g_rip), modrm_reg(&d), width, (X86IsaOp)need.op));
                     terminated = 1;
                     break;
                 }
