@@ -77,7 +77,7 @@
 | Windows 把 rootfs 镜像文件和宿主挂载文件报告为永远可读可写；只有 socket 和管道能加入 epoll | `windows/fd_events.c:38-65` | 单独修 |
 | `stat` 结构体的布局取决于平台而不是 guest 架构 | `darwin_guest.c` 的 `emit_stat`、`windows/worker.c` 的 `fill_kernel_stat_*` | 阶段 3b 消除 |
 | `pread`、`pwrite` 只传 fd 号，没有取文件引用，阻塞期间 fd 被关闭并复用时会操作到错误的文件 | `linux.c:517-530` | 阶段 3b 消除 |
-| 虚拟文件系统：`/dev` 下所有节点的 inode 都是 100；`access` 忽略模式；创建文件不应用 umask；`O_PATH` 不生效 | `core/vfs.c` | 单独修 |
+| 虚拟文件系统：`access` 忽略模式；创建文件不应用 umask；tmpfs 不跟随符号链接（打开得到 `ELOOP`） | `core/vfs.c`、`core/fs/tmpfs.c` | 前两项由阶段 3c 的 core 路径 syscall 消除；`/dev` inode 已修 |
 | `SEEK_DATA`、`SEEK_HOLE` 在所有平台被拒绝 | 各平台的 `lseek` | 单独立项 |
 
 ## syscall 表的缺口

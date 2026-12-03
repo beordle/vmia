@@ -55,9 +55,7 @@ int kernel_path_normalize(const char *cwd, const char *path, char *out, size_t c
     return 0;
 }
 
-// The part of normalized `path` below `prefix` ("" for the prefix itself), or NULL when `path`
-// is not at or below it.
-static const char *below(const char *path, const char *prefix) {
+const char *kernel_path_below(const char *path, const char *prefix) {
     if (!strcmp(prefix, "/")) return path + 1;
     size_t length = strlen(prefix);
     if (strncmp(path, prefix, length)) return NULL;
@@ -95,9 +93,9 @@ KernelMount *kernel_files_mount(KernelFiles *files, const char *prefix, const Ke
     return mount;
 }
 
-static const KernelMount *mount_for(const KernelFiles *files, const char *path, const char **rest) {
+const KernelMount *kernel_files_find_mount(const KernelFiles *files, const char *path, const char **rest) {
     for (unsigned i = 0; i < files->mount_count; ++i) {
-        const char *remainder = below(path, files->mounts[i].prefix);
+        const char *remainder = kernel_path_below(path, files->mounts[i].prefix);
         if (remainder) {
             *rest = remainder;
             return &files->mounts[i];
@@ -171,7 +169,7 @@ int kernel_path_resolve(KernelFiles *files, int dirfd, const char *path, unsigne
     int error = *path ? kernel_path_normalize(start_path, path, normalized, sizeof(normalized), &out->trailing_slash)
                       : (strcpy(normalized, start_path), 0);
     const char *rest = NULL;
-    const KernelMount *mount = error ? NULL : mount_for(files, normalized, &rest);
+    const KernelMount *mount = error ? NULL : kernel_files_find_mount(files, normalized, &rest);
     if (!error && !mount) error = -LINUX_ENOENT;
     if (error) {
         if (start_owned) release_node(start_mount, start_node);
@@ -181,7 +179,7 @@ int kernel_path_resolve(KernelFiles *files, int dirfd, const char *path, unsigne
     // A relative path that stays below its start directory, in the same mount, is resolved from
     // that directory: the result does not depend on the directory's recorded path, which a
     // rename can make stale. Anything else goes from the root of the mount it lands in.
-    const char *from_start = start_mount == mount ? below(normalized, start_path) : NULL;
+    const char *from_start = start_mount == mount ? kernel_path_below(normalized, start_path) : NULL;
     if (from_start) {
         out->node = start_node;
         out->node_owned = start_owned;
@@ -199,4 +197,30 @@ int kernel_path_resolve(KernelFiles *files, int dirfd, const char *path, unsigne
 void kernel_path_release(KernelPath *path) {
     if (path->node_owned) release_node(path->mount, path->node);
     path->node_owned = 0;
+}
+
+int kernel_files_directory_path(KernelFiles *files, int fd, char *out, size_t cap) {
+    const KernelMount *mount;
+    KernelFsNode node;
+    int error = directory_of(files, fd, &mount, &node);
+    if (error) return error;
+    error = absolute_path(mount, node, out, cap);
+    release_node(mount, node);
+    return error;
+}
+
+int kernel_files_install(GuestFdTable *table, KernelOpened *opened, uint64_t kflags) {
+    unsigned flags = (kflags & KOPEN_CLOEXEC) ? GUEST_FD_CLOEXEC : 0;
+    return opened->existing ? guest_fd_add_file(table, opened->existing, flags)
+                            : guest_fd_add(table, opened->resource, flags);
+}
+
+const GuestFdResource *kernel_opened_resource(const KernelOpened *opened) {
+    return opened->existing ? guest_file_resource(opened->existing) : &opened->resource;
+}
+
+void kernel_opened_release(KernelOpened *opened) {
+    if (opened->existing) guest_file_release(opened->existing);
+    else guest_resource_close(opened->resource);
+    *opened = (KernelOpened){0};
 }

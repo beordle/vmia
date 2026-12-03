@@ -80,12 +80,15 @@ GuestFileDescription *guest_fd_acquire(const GuestFdTable *table, int fd) {
     return file;
 }
 
+void guest_resource_close(GuestFdResource resource) {
+    if (resource.close) resource.close(resource);
+    else if (resource.ops && resource.ops->close) resource.ops->close(resource.metadata);
+}
+
 void guest_file_release(GuestFileDescription *file) {
     if (--file->references) return;
     if (file->on_destroy) file->on_destroy(file);
-    if (file->resource.close) file->resource.close(file->resource);
-    else if (file->resource.ops && file->resource.ops->close)
-        file->resource.ops->close(file->resource.metadata);
+    guest_resource_close(file->resource);
     free(file);
 }
 
@@ -107,14 +110,12 @@ static int install(GuestFdTable *table, int fd, GuestFileDescription *file, unsi
 
 int guest_fd_install(GuestFdTable *table, int fd, GuestFdResource resource, unsigned flags) {
     if (!in_range(fd)) {
-        if (resource.close) resource.close(resource);
-        else if (resource.ops && resource.ops->close) resource.ops->close(resource.metadata);
+        guest_resource_close(resource);
         return -LINUX_EBADF;
     }
     GuestFileDescription *file = malloc(sizeof(*file));
     if (!file) {
-        if (resource.close) resource.close(resource);
-        else if (resource.ops && resource.ops->close) resource.ops->close(resource.metadata);
+        guest_resource_close(resource);
         return -LINUX_ENOMEM;
     }
     *file = (GuestFileDescription){.resource = resource, .on_destroy = table->on_file_destroy, .references = 1};
@@ -124,8 +125,7 @@ int guest_fd_install(GuestFdTable *table, int fd, GuestFdResource resource, unsi
 int guest_fd_add(GuestFdTable *table, GuestFdResource resource, unsigned flags) {
     int fd = find_free(table, 0);
     if (fd >= 0) return guest_fd_install(table, fd, resource, flags);
-    if (resource.close) resource.close(resource);
-    else if (resource.ops && resource.ops->close) resource.ops->close(resource.metadata);
+    guest_resource_close(resource);
     return fd;
 }
 

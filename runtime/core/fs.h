@@ -36,8 +36,8 @@ typedef struct {
 
 // `fs` is the file system instance given at mount time. `path` is relative to `dir`, has no
 // "." or ".." components, no repeated or trailing slash, and is "" for `dir` itself. Returns 0
-// or a negative Linux errno; open and readlink return a count or an errno. A NULL member means
-// the file system does not support the operation (see kernel_fs_* for the errno core/ returns).
+// or a negative Linux errno; readlink returns the length of the target. A NULL member means the
+// file system does not support the operation, which then fails with EPERM (readlink: EINVAL).
 typedef struct KernelFsOps {
     int (*open)(void *fs, KernelFsNode dir, const char *path, uint64_t kflags, uint32_t mode,
                 KernelOpened *out);
@@ -53,6 +53,8 @@ typedef struct KernelFsOps {
                 int follow);
     int (*symlink)(void *fs, const char *target, KernelFsNode dir, const char *path);
     int (*chmod)(void *fs, KernelFsNode dir, const char *path, uint32_t mode, int nofollow);
+    // core/ has applied umask to mkdir's and open's mode, and replaced UTIME_NOW in `times` by
+    // the current time; a time whose nsec is KERNEL_UTIME_OMIT stays as it is.
     int (*utimens)(void *fs, KernelFsNode dir, const char *path, const KernelTimespec times[2], int nofollow);
     // The path of `node` inside this file system: "/" for its root, else "/a/b".
     int (*describe)(void *fs, KernelFsNode node, char *out, size_t cap);
@@ -61,6 +63,14 @@ typedef struct KernelFsOps {
     int (*node_of)(void *fs, const GuestFdResource *file, KernelFsNode *out);
     void (*node_release)(void *fs, KernelFsNode node);
 } KernelFsOps;
+
+// What stat returns, instead of 0 or an errno, for a magic link that it is asked to follow: the
+// file system cannot know what the open file the link names is, so the caller stats the result
+// of opening the path (KernelOpened.existing) instead.
+enum { KERNEL_FS_STAT_OPENED = 1 };
+
+enum { KERNEL_UTIME_OMIT = (1 << 30) - 2 }; // Linux UTIME_OMIT
+enum { KERNEL_RENAME_NOREPLACE = 1, KERNEL_RENAME_EXCHANGE = 2 }; // rename's flags, as Linux's
 
 enum { KERNEL_MOUNT_READ_ONLY = 1 };
 
@@ -114,6 +124,18 @@ typedef struct {
 
 enum { KERNEL_PATH_EMPTY_OK = 1 }; // AT_EMPTY_PATH: "" names dirfd itself
 
+// The mount a normalized absolute path is in, with the path below the mount's prefix; NULL when
+// no mount holds it.
+const KernelMount *kernel_files_find_mount(const KernelFiles *files, const char *path, const char **rest);
+// The absolute guest path of the directory open as `fd`.
+int kernel_files_directory_path(KernelFiles *files, int fd, char *out, size_t cap);
+// Gives what open produced the lowest free descriptor (O_CLOEXEC from kflags), taking it over
+// in every case. Returns the descriptor or a negative errno.
+int kernel_files_install(GuestFdTable *table, KernelOpened *opened, uint64_t kflags);
+// The open file that open produced, and giving it back without installing it.
+const GuestFdResource *kernel_opened_resource(const KernelOpened *opened);
+void kernel_opened_release(KernelOpened *opened);
+
 // Resolves `path` (a host string) relative to dirfd (KERNEL_AT_FDCWD or a descriptor).
 int kernel_path_resolve(KernelFiles *files, int dirfd, const char *path, unsigned flags, KernelPath *out);
 void kernel_path_release(KernelPath *path);
@@ -121,5 +143,8 @@ void kernel_path_release(KernelPath *path);
 // path with no ".", "..", repeated or trailing slashes ("/" stays "/"). Sets *dir_required when
 // `path` ends in a slash. "" is -LINUX_ENOENT.
 int kernel_path_normalize(const char *cwd, const char *path, char *out, size_t cap, int *dir_required);
+// The part of normalized `path` below `prefix` ("" for the prefix itself), or NULL when `path` is
+// not at or below it.
+const char *kernel_path_below(const char *path, const char *prefix);
 
 #endif

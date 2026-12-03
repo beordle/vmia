@@ -227,7 +227,7 @@ int darwin_guest_init(GuestMemory *memory, int rootfs, int in_instance, DarwinGu
     kernel_vfs_init(&vfs, GUEST_AARCH64,
                     KERNEL_VFS_MOUNT_PROC | KERNEL_VFS_MOUNT_DEV | KERNEL_VFS_MOUNT_SYS,
                     memory, &task.files, darwin_vfs_random, darwin_vfs_pid, darwin_vfs_ppid);
-    vfs.describe_host_fd = darwin_vfs_describe_fd;
+    vfs.proc.describe_host_fd = darwin_vfs_describe_fd;
     darwin_fd_events_init(&task.files, memory, process_lock);
     for (int fd = 0; fd < 3; ++fd)
         if (fcntl(fd, F_GETFD) >= 0 && guest_fd_install(&task.files, fd, darwin_stream_file(fd), 0) < 0)
@@ -401,7 +401,7 @@ static int guest_path(int dir, uint64_t address, GuestPath *path) {
         const GuestFdResource *resource = guest_fd_get(&task.files, dir);
         if (!resource) return -9;
         char vbase[128];
-        if (resource->kind == GUEST_FILE_KERNEL && kernel_vfs_dir_path(*resource, vbase, sizeof(vbase)) == 0) {
+        if (resource->kind == GUEST_FILE_KERNEL && kernel_vfs_dir_path(&vfs, dir, vbase, sizeof(vbase)) == 0) {
             char combined[ROOTFS_PATH_MAX];
             int n = snprintf(combined, sizeof(combined), "%s%s%s",
                              vbase, strcmp(vbase, "/") ? "/" : "", path->name);

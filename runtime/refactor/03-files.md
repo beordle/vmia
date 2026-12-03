@@ -127,7 +127,7 @@ int64_t windows_host_mount_unlink(WindowsHostMount *m, const char *abs, int rmdi
 
 | 表 | 位置 |
 | --- | --- |
-| `blob_ops`、`vdir_ops`、`dev_ops`、`tmp_ops` | `core/vfs.c:187`、`299`、`401`、`726` |
+| `blob_ops`、`listing_ops`、`device_ops`、tmpfs 的 `file_ops` | `core/fs/kernfs.c`、`devfs.c`、`tmpfs.c` |
 | `eventfd_ops`、`timerfd_ops`、`epoll_ops` | `core/epoll.c:100`、`222`、`353` |
 | `pipe_ops`、`pair_ops` | `core/pipe.c:245`、`384` |
 | `signalfd_ops` | `core/signal.c:284` |
@@ -254,11 +254,11 @@ KernelCwd cwd;                          // { const KernelMount *mount; KernelFsN
 
 | 文件系统 | 位置 | 来源 |
 | --- | --- | --- |
-| procfs | `core/fs/procfs.c` | `core/vfs.c` 里 `/proc` 的部分 |
-| sysfs | `core/fs/sysfs.c` | `core/vfs.c` 里 `/sys` 的部分 |
-| devfs | `core/fs/devfs.c` | `core/vfs.c` 里 `/dev` 的部分，加设备表（见下） |
-| tmpfs | `core/fs/tmpfs.c` | `core/vfs.c` 的 `tmp_ops`（726 行起）和相关的目录结构 |
-| etc 回退 | `core/fs/etcfs.c` | `kernel_vfs_try_etc_fallback_open`。它是一个只读文件系统，提供 `passwd`、`group`、`resolv.conf` 等的默认内容，叠在根文件系统之上，见"叠加"一段 |
+| 公共部件 | `core/fs/kernfs.c` | 生成文件（blob）、目录列表、以路径为节点的目录节点操作，procfs、devfs、sysfs、etc 默认文件共用。**已完成** |
+| procfs | `core/fs/procfs.c` | 原 `core/vfs.c` 里 `/proc` 的部分。**已完成** |
+| sysfs、etc 默认文件 | `core/fs/sysfs.c` | 原 `/sys` 部分和 `kernel_vfs_try_etc_fallback_*`；两者都是固定条目表。**已完成**（etc 目前只有 `resolv.conf`、`hosts`） |
+| devfs | `core/fs/devfs.c` | 原 `/dev` 部分，设备表带各自的 inode 和次设备号；`stdin`、`fd/N` 是魔法链接，打开得到已有的打开文件。**已完成** |
+| tmpfs | `core/fs/tmpfs.c` | 原 `tmp_ops` 和目录树；目录节点就是树节点，可作 dirfd、可 rename 后仍有效。**已完成** |
 | Darwin 代理文件系统 | `macos/proxy_fs.c` | `darwin_guest.c` 里对 `rootfs_at` 的调用 |
 | Windows 镜像文件系统 | `windows/image_fs.c` | `windows/rootfs.c` |
 | Windows 目录文件系统 | `windows/dir_fs.c` | `windows/host_dir.c` |
@@ -440,3 +440,9 @@ macOS 的实现返回两个宿主管道 fd 包成的流对象（取自 `pipe_gue
 方案：macOS 改为与 Windows 相同的结构，kqueue 只用来等待宿主 fd 就绪，记账交给 `core/epoll.c`。`timerfd` 随之统一到 `core/epoll.c` 的 `timerfd_ops`。
 
 评估时需要回答：`macos/fd_events.c` 里有多少逻辑是在弥补 kqueue 与 epoll 的语义差异；改造后 Node 和 Bun 的事件循环性能是否下降。
+
+### 过渡：`kernel_vfs_try_*`（已完成）
+
+`core/vfs.c` 现在只剩容器 `KernelVfs`（各内核文件系统实例）和按路径的入口 `kernel_vfs_try_*`。入口内部是一张只含这些挂载的 `KernelFiles`，用 `kernel_files_find_mount` 找挂载再调 `KernelFsOps`，所以 macOS 和 Windows 不改调用方式就已经跑在新模型上。`/dev` 下 devfs 不定义的名字（终端等）仍返回 `KERNEL_VFS_PASSTHROUGH` 交给宿主。接入挂载表的宿主改用 `kernel_vfs_mount` 把同一批实例挂进自己的 `KernelFiles`，不再调用 `kernel_vfs_try_*`；所有宿主迁完后删掉这些入口。
+
+`stat` 跟随魔法链接时，文件系统不知道目标打开文件是什么，返回 `KERNEL_FS_STAT_OPENED`，由调用方对打开结果做 `fstat`。

@@ -83,6 +83,8 @@ const GuestFdResource *guest_fd_get(const GuestFdTable *table, int fd);
 GuestFileDescription *guest_fd_acquire(const GuestFdTable *table, int fd);
 const GuestFdResource *guest_file_resource(const GuestFileDescription *file);
 void guest_file_release(GuestFileDescription *file);
+// Closes a resource that is not (or no longer) in an open file.
+void guest_resource_close(GuestFdResource resource);
 // Install and add take ownership even on failure.
 int guest_fd_install(GuestFdTable *table, int fd, GuestFdResource resource, unsigned flags);
 int guest_fd_add(GuestFdTable *table, GuestFdResource resource, unsigned flags);

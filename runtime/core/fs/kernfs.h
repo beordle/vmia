@@ -1,0 +1,105 @@
+#ifndef ELF_RUNTIME_CORE_KERNFS_H
+#define ELF_RUNTIME_CORE_KERNFS_H
+
+// The file systems the kernel itself provides, as KernelFsOps (core/fs.h): procfs, devfs, sysfs,
+// tmpfs and the default /etc files. Each instance is plain state that a process mounts into its
+// KernelFiles; none of them touches the host file system.
+//
+// procfs, devfs, sysfs and the /etc defaults generate their contents from a path. Their
+// directory nodes are paths inside the file system (handle 0 is the root, otherwise an owned
+// string), so one set of node operations serves all of them. tmpfs keeps a tree of nodes in
+// memory and its directory nodes are those nodes.
+
+#include "../fs.h"
+#include "../guest.h"
+#include "../waiter.h"
+
+#include <stddef.h>
+#include <stdint.h>
+
+// ---- Building blocks for generated file systems ----------------------------------------------
+
+enum { KERNEL_DT_CHR = 2, KERNEL_DT_DIR = 4, KERNEL_DT_REG = 8, KERNEL_DT_LNK = 10 };
+
+// Writes one linux_dirent64 record; returns its length, or 0 when it does not fit in `cap`.
+size_t kernel_dirent64(void *buffer, size_t cap, uint64_t ino, int64_t next_offset, uint8_t type,
+                       const char *name);
+
+// A read-only file whose contents were generated at open. Takes `data` (malloc'd) in every case.
+int kernel_blob_open(char *data, size_t size, uint64_t ino, int64_t fs_magic, uint64_t kflags,
+                     KernelOpened *out);
+
+typedef struct {
+    char name[64];
+    uint64_t ino;
+    uint8_t type; // KERNEL_DT_*
+} KernelDirEntry;
+
+// A directory of a generated file system, listing `entries` (malloc'd, taken in every case).
+// `fs` and `path` (the directory's path inside fs, "" for its root) make it usable as a dirfd.
+int kernel_listing_open(const void *fs, const char *path, KernelDirEntry *entries, size_t count, uint64_t ino,
+                        int64_t fs_magic, uint64_t kflags, KernelOpened *out);
+
+// Node operations of generated file systems, and the path inside fs that (dir, path) names.
+int kernel_generated_path(KernelFsNode dir, const char *path, char *out, size_t cap);
+int kernel_generated_describe(void *fs, KernelFsNode node, char *out, size_t cap);
+int kernel_generated_node_of(void *fs, const GuestFdResource *file, KernelFsNode *out);
+void kernel_generated_node_release(void *fs, KernelFsNode node);
+
+// ---- procfs -----------------------------------------------------------------------------------
+
+// What /proc shows about the process. Stage 2 takes these from KernelProcess.
+typedef struct {
+    GuestMachine machine;
+    const GuestMemory *memory;
+    GuestFdTable *files;
+    int64_t (*get_pid)(void);
+    int64_t (*get_ppid)(void);
+    // The path an open host file has, for readlink("/proc/self/fd/N"); optional.
+    int (*describe_host_fd)(GuestFdResource resource, char *out, size_t cap);
+    char exe_path[KERNEL_PATH_MAX];
+    char cmdline[4096];
+    size_t cmdline_len;
+} KernelProcFs;
+
+extern const KernelFsOps kernel_procfs_ops;
+
+void kernel_procfs_init(KernelProcFs *fs, GuestMachine machine, const GuestMemory *memory, GuestFdTable *files,
+                        int64_t (*get_pid)(void), int64_t (*get_ppid)(void));
+void kernel_procfs_set_process(KernelProcFs *fs, const char *exe_path, size_t argc, char *const argv[]);
+
+// ---- devfs ------------------------------------------------------------------------------------
+
+typedef struct {
+    GuestFdTable *files;
+    int (*get_random)(void *buffer, size_t length);
+} KernelDevFs;
+
+extern const KernelFsOps kernel_devfs_ops;
+
+// Whether devfs defines `name` (a path below /dev) itself. The rest of /dev, terminals among
+// them, are the host's devices.
+int kernel_devfs_defines(const char *name);
+
+// ---- sysfs and the default /etc files ---------------------------------------------------------
+
+// Neither has state: mount them with a NULL instance.
+extern const KernelFsOps kernel_sysfs_ops;
+// resolv.conf and hosts, for a root file system that lacks them (KernelMount.fallback).
+extern const KernelFsOps kernel_etc_defaults_ops;
+
+// ---- tmpfs ------------------------------------------------------------------------------------
+
+typedef struct KernelTmpNode KernelTmpNode;
+
+typedef struct {
+    KernelMutex lock;
+    KernelTmpNode *root;
+    uint64_t next_ino;
+} KernelTmpFs;
+
+extern const KernelFsOps kernel_tmpfs_ops;
+
+int kernel_tmpfs_init(KernelTmpFs *fs);
+
+#endif

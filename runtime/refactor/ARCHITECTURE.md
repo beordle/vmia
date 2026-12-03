@@ -212,7 +212,7 @@ typedef struct KernelFiles {           // 一个进程的文件状态；阶段 2
 
 | 实现 | 位置 | 说明 |
 | --- | --- | --- |
-| procfs、sysfs、devfs、tmpfs | `core/fs/` | 由现在的 `core/vfs.c` 拆分而来 |
+| procfs、sysfs、devfs、tmpfs、etc 默认文件 | `core/fs/` | 已从 `core/vfs.c` 拆出 |
 | Darwin 代理文件系统 | `host/darwin/` | 每个函数对应一次 rootfs 代理请求 |
 | Windows 镜像文件系统 | `host/win32/` | 只读的打包 rootfs |
 | Windows 目录文件系统 | `host/win32/` | 现在的 `host_dir.c` |
@@ -313,7 +313,7 @@ worker 和 engine 不再按 syscall 号决定加什么锁。现在 Windows 的 `
 | `linux_aarch64_syscall`、`linux_x86_64_syscall` | `kernel_syscall` |
 | `GuestHost`、`GuestOperation` | 删除 |
 | `HostHal` | `Host` 接口族 |
-| `core/vfs.c` 的 `kernel_vfs_try_*` | `core/fs/` 下的四个 `KernelFsOps` 实现 |
+| `core/vfs.c` 的 `kernel_vfs_try_*` | `core/fs/` 下的 `KernelFsOps` 实现（已完成；入口暂留给未迁移的宿主） |
 | `macos/darwin_guest.c`（2772 行） | 语义进 `core/sys_*.c`；宿主部分进 `host/darwin/` |
 | `macos/signal_frame.c`，以 Darwin 的 `mcontext` 为寄存器容器 | `abi/aarch64/signal_frame.c`，以 `GuestContext` 为寄存器容器 |
 | `macos/fixed_native.c`（1714 行）：引擎适配、信号语义、线程创建混在一起 | 引擎部分进 `engine/shadow/`；语义进 `core/`；宿主部分进 `host/darwin/` |

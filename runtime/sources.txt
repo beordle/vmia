@@ -19,6 +19,11 @@ core/mm.c
 core/signal.c
 core/namecodec.c
 core/vfs.c
+core/fs/kernfs.c
+core/fs/procfs.c
+core/fs/devfs.c
+core/fs/sysfs.c
+core/fs/tmpfs.c
 core/netlink.c
 core/fd_table.c
 core/fs.c
