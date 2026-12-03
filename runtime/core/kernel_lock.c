@@ -36,12 +36,12 @@ static unsigned class_locks(KernelLocksMode mode, KernelLockClass cls) {
 static unsigned rank(unsigned held) {
     if (held & KERNEL_HELD_FILES) return 3;
     if (held & (KERNEL_HELD_MM_READ | KERNEL_HELD_MM_WRITE)) return 2;
-    if (held & KERNEL_HELD_BIG) return 1;
+    if (held & (KERNEL_HELD_BIG | KERNEL_HELD_HOST)) return 1;
     return 0;
 }
 
 static unsigned lowest_rank(unsigned locks) {
-    if (locks & KERNEL_HELD_BIG) return 1;
+    if (locks & (KERNEL_HELD_BIG | KERNEL_HELD_HOST)) return 1;
     if (locks & (KERNEL_HELD_MM_READ | KERNEL_HELD_MM_WRITE)) return 2;
     if (locks & KERNEL_HELD_FILES) return 3;
     return 0;
@@ -54,6 +54,7 @@ static _Noreturn void lock_bug(const char *what, unsigned held, unsigned wanted)
 
 // Takes `locks`, in the order of the hierarchy.
 static void take(KernelLocks *locks, unsigned set) {
+    if ((set & KERNEL_HELD_HOST) && locks->host->lock_after_sleep) locks->host->lock_after_sleep(locks->host->ctx);
     if (set & KERNEL_HELD_BIG) kernel_mutex_lock(&locks->big);
     if (set & KERNEL_HELD_MM_READ) kernel_rwlock_read_lock(&locks->mm);
     if (set & KERNEL_HELD_MM_WRITE) kernel_rwlock_write_lock(&locks->mm);
@@ -66,6 +67,7 @@ static void drop(KernelLocks *locks, unsigned set) {
     if (set & KERNEL_HELD_MM_WRITE) kernel_rwlock_write_unlock(&locks->mm);
     if (set & KERNEL_HELD_MM_READ) kernel_rwlock_read_unlock(&locks->mm);
     if (set & KERNEL_HELD_BIG) kernel_mutex_unlock(&locks->big);
+    if ((set & KERNEL_HELD_HOST) && locks->host->unlock_before_sleep) locks->host->unlock_before_sleep(locks->host->ctx);
 }
 
 void kernel_lock_acquire(KernelTask *task, KernelLockClass cls) {
@@ -82,6 +84,14 @@ void kernel_lock_acquire(KernelTask *task, KernelLockClass cls) {
     if (rank(held) >= lowest_rank(missing)) lock_bug("lock order", held, wanted);
     take(locks, missing);
     task->locks_held = held | missing;
+}
+
+void kernel_lock_host(KernelTask *task) {
+    KernelLocks *locks = &task->process->locks;
+    if (locks->mode != KERNEL_LOCKS_HOST || !locks->host || task->locks_held) return;
+    if (task->block_depth) lock_bug("acquire while blocked", task->locks_held, KERNEL_HELD_HOST);
+    take(locks, KERNEL_HELD_HOST);
+    task->locks_held = KERNEL_HELD_HOST;
 }
 
 void kernel_locks_after_fork(KernelTask *task) {

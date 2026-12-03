@@ -492,9 +492,9 @@ static int open_standard(uint32_t stream, uint64_t kflags, const KernelBlockHook
     return windows_file_open(copy, kflags, WINDOWS_FILE_IMPORTED | (WINDOWS_FILE_STDIN << stream), NULL, block, out);
 }
 
-static int stream_restore(KernelSnapshotRestore *restore, SnapshotReader *in, GuestFdResource *out) {
+static int stream_restore(KernelSnapshotRestore *restore, uint32_t version, SnapshotReader *in, GuestFdResource *out) {
     KernelSnapshotHostStream stream;
-    if (kernel_snapshot_get_host_stream(in, &stream)) return -LINUX_EINVAL;
+    if (kernel_snapshot_get_host_stream(in, version, &stream)) return -LINUX_EINVAL;
     int error = open_standard(stream.stream, stream.flags, restore->block, out);
     if (error > 0)
         return kernel_snapshot_fail(restore->message, sizeof(restore->message), -LINUX_EBADF,
@@ -503,8 +503,8 @@ static int stream_restore(KernelSnapshotRestore *restore, SnapshotReader *in, Gu
 }
 
 const KernelSnapshotFileKind windows_file_snapshot_kinds[2] = {
-    {KERNEL_SNAPSHOT_FILE_HOST_STREAM, stream_restore, NULL},
-    {KERNEL_SNAPSHOT_FILE_HOST_PIPE, windows_pipe_snapshot_restore, NULL},
+    {KERNEL_SNAPSHOT_FILE_HOST_STREAM, KERNEL_SNAPSHOT_HOST_STREAM_VERSION, stream_restore, NULL},
+    {KERNEL_SNAPSHOT_FILE_HOST_PIPE, KERNEL_SNAPSHOT_HOST_PIPE_VERSION, windows_pipe_snapshot_restore, NULL},
 };
 
 const KernelFileOps windows_file_ops = {

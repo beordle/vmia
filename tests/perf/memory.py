@@ -1,4 +1,4 @@
-"""Memory of a process tree, for tests/perf/run.sh.
+"""Memory of a process tree, for tests/perf/bench.py (the mem.* cases), which imports it.
 
     python3 memory.py PID...
 
@@ -59,19 +59,25 @@ def measure(pid):
     return totals
 
 
-def main():
-    pids = [pid for root in sys.argv[1:] for pid in descendants(int(root))]
-    sums = {"Rss": 0, "Pss": 0, "Private": 0, "Commit": 0}
-    count = 0
+def tree(roots):
+    """Sums over ROOTS and all their descendants: {"processes", "Rss", "Pss", "Private", "Commit"}."""
+    pids = [pid for root in roots for pid in descendants(int(root))]
+    sums = {"processes": 0, "Rss": 0, "Pss": 0, "Private": 0, "Commit": 0}
     for pid in pids:
         m = measure(pid)
         if m is None:
             continue
-        count += 1
-        for key in sums:
+        sums["processes"] += 1
+        for key in m:
             sums[key] += m[key]
-    print(f"processes {count} rss {sums['Rss']} pss {sums['Pss']} private {sums['Private']} "
+    return sums
+
+
+def main():
+    sums = tree(sys.argv[1:])
+    print(f"processes {sums['processes']} rss {sums['Rss']} pss {sums['Pss']} private {sums['Private']} "
           f"commit {sums['Commit']}")
 
 
-main()
+if __name__ == "__main__":
+    main()

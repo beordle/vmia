@@ -834,15 +834,17 @@ static const KernelFileOps file_ops = {
     .close = file_close,
 };
 
-// FOPEN_PASSTHROUGH: backing file `id`, open in the daemon's process, imported into this one and
-// made a host file (refactor/12-fuse.md, section 9). Each process imports its own copy.
+// FOPEN_PASSTHROUGH: backing file `id`, which the instance's broker holds since BACKING_OPEN
+// (Instance.hold_handle), fetched into this process and made a host file (refactor/12-fuse.md,
+// section 9). Each process fetches its own copy; the daemon may have closed its descriptor, or
+// exited, since it registered the file.
 static int open_backing(FuseFs *fs, int32_t id, uint64_t kflags, GuestFdResource *out) {
     Instance *instance = fs->conn.instance;
     KernelFuseBacking backing;
     // A daemon that names no registered backing file broke the protocol.
-    if (!instance->import_handle || kernel_fuse_backing_get(&fs->conn, id, &backing)) return -LINUX_EIO;
+    if (!instance->fetch_handle || kernel_fuse_backing_get(&fs->conn, id, &backing)) return -LINUX_EIO;
     int64_t handle;
-    int error = instance->import_handle(instance, backing.owner, backing.handle, &handle);
+    int error = instance->fetch_handle(instance, backing.hold, 0, &handle);
     return error ? error : instance->open_handle(instance, handle, kflags, out);
 }
 
@@ -893,7 +895,7 @@ static int open_found(FuseFs *fs, const Found *found, const char *path, uint64_t
     int no_open = result == -LINUX_ENOSYS && (connection.flags & (directory ? FUSE_NO_OPENDIR_SUPPORT
                                                                               : FUSE_NO_OPEN_SUPPORT));
     if (result < 0 && !no_open) return (int)result;
-    // FOPEN_PASSTHROUGH (offered only with a broker, Instance.import_handle): make_file imports
+    // FOPEN_PASSTHROUGH (offered only with a broker, Instance.hold_handle): make_file fetches
     // the backing file, and the daemon answers no READ or WRITE of this open.
     KernelFuseFile shared = {.fh = opened.fh, .nodeid = found->nodeid, .open_flags = opened.open_flags,
                              .daemon_flags = linux_open_flags(fs, kflags), .backing_id = opened.backing_id,

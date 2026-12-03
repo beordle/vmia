@@ -71,6 +71,10 @@ int x86_shadow_rel32(const unsigned char *site, uintptr_t site_address, uintptr_
 // is locked for writing (ExecHooks).
 void x86_shadow_lock_engine(void);
 void x86_shadow_unlock_engine(void);
+// Under the engine's lock: sleeps until x86_shadow_wake_locked (spurious wake-ups allowed), and
+// wakes the sleepers.
+void x86_shadow_wait_locked(void);
+void x86_shadow_wake_locked(void);
 
 // Images the guest maps (x86_64_image.c). The hook (ExecHooks.image_mapped) notes the image;
 // x86_shadow_translate_mapped, which needs no lock held, translates the noted images;
@@ -78,12 +82,15 @@ void x86_shadow_unlock_engine(void);
 void x86_shadow_image_mapped(const GuestCodeImage *image);
 void x86_shadow_translate_mapped(void);
 void x86_shadow_forget_mapped_locked(void);
+// Under the engine's lock: forgets the images x86_shadow_each_image lists (execve).
+void x86_shadow_forget_images_locked(void);
 
 // An image translated ahead of time: a bank of blocks translated from read-only code, and the
 // direct branches between them already linked. The records are those of a cached entry (the
-// format is x86_64_image.c's).
+// format is x86_64_image.c's), which name guest code by its offset from the image's start, so
+// that they hold wherever the image is.
 typedef struct {
-    uint64_t guest_rip;
+    uint64_t guest_offset; // the block's RIP, from the image's start
     uint64_t code_offset; // of the block's header, from the bank's start
     uint32_t guest_bytes;
     uint32_t code_bytes; // its header included
@@ -91,7 +98,7 @@ typedef struct {
 
 typedef struct {
     uint64_t site_offset; // of the linked `jmp rel32`, from the bank's start
-    uint64_t target_rip;
+    uint64_t target_offset; // the target block's RIP, from the image's start
     uint32_t target_bytes;
     int32_t orig_rel32; // what undoes the link
 } X86ImagePatch;
@@ -99,10 +106,14 @@ typedef struct {
 typedef struct {
     uint64_t start, end; // the image's code
     unsigned char *bank;
-    const X86ImageBlock *blocks; // by guest RIP, each in [start, end)
+    const X86ImageBlock *blocks; // by guest offset, each in [start, end)
     size_t block_count;
     const X86ImagePatch *patches;
     size_t patch_count;
+    // How the blocks were translated (X86TranslateRequest): position independent, with every
+    // RIP-relative operand rewritten when far_rip_relative. find_instruction translates a block
+    // again the same way.
+    int far_rip_relative;
     // Frees what blocks and patches point to, once the engine is done with them.
     void (*release)(void *owner);
     void *owner;

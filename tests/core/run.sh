@@ -33,26 +33,48 @@ excluded='wayland.c'
 set -- -std=c11 -D_GNU_SOURCE -O1 -g -Wall -Wextra -Werror -UNDEBUG ${CFLAGS:-} \
     -I "$runtime" -I "$runtime/core" -I "$here" $(runtime_cflags "$runtime" host-linux)
 
-mkdir -p "$out/obj"
-objects=
+# The library and the tests compile many at once, through the shared cache of objects
+# (tools/objects.sh); the tests then run one by one.
+. "$runtime/tools/objects.sh"
+objects_init "$runtime"
+sources=
 for file in "$runtime"/core/*.c "$runtime"/core/fs/*.c "$runtime"/core/fs/fuse/*.c "$runtime"/core/net/*.c "$runtime"/abi/*.c "$runtime"/abi/*/*.c $(runtime_sources "$runtime" host-linux); do
     case " $excluded " in *" ${file##*/} "*) continue ;; esac
-    object="$out/obj/$(printf '%s' "${file#"$runtime"/}" | tr / _).o"
-    "$cc" "$@" -c "$file" -o "$object"
-    objects="$objects $object"
+    sources="$sources $file"
 done
+# shellcheck disable=SC2086 # one path per word; paths contain no spaces
+if ! objects=$(objects_compile "$out/obj" "$cc" "$@" -- $sources); then
+    # shellcheck disable=SC2086
+    objects_failed "$out/obj" $sources
+    printf 'core unit tests: the library does not build\n'
+    exit 1
+fi
 rm -f "$out/libcore.a"
 # shellcheck disable=SC2086
 ar rcs "$out/libcore.a" $objects
 
 tests=
 for name in "$here"/test_*.c; do tests="$tests $name"; done
+# shellcheck disable=SC2086
+objects_compile "$out/tests" "$cc" "$@" -- $tests >/dev/null || :
+for test in $tests; do
+    name=$(basename "$test" .c)
+    object=$(objects_name "$out/tests" "$test")
+    rm -f "$out/$name" "$out/$name.build.failed"
+    if [ -f "$object" ]; then
+        { "$cc" "$object" "$out/libcore.a" -lpthread -o "$out/$name" || : >"$out/$name.build.failed"; } >"$out/$name.build.log" 2>&1 &
+    else
+        cp "${object%.o}.log" "$out/$name.build.log"
+        : >"$out/$name.build.failed"
+    fi
+done
+wait
 
 passed=0
 failed=
 for test in $tests; do
     name=$(basename "$test" .c)
-    if ! "$cc" "$@" "$test" "$out/libcore.a" -lpthread -o "$out/$name" 2>"$out/$name.build.log"; then
+    if [ -f "$out/$name.build.failed" ]; then
         sed 's/^/    /' "$out/$name.build.log"
         printf '%s: build FAILED\n' "$name"
         failed="$failed $name"

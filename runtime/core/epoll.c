@@ -154,7 +154,8 @@ int64_t kernel_eventfd_create(GuestFdTable *table, uint32_t initial, unsigned fl
                         (flags & KOPEN_CLOEXEC) ? GUEST_FD_CLOEXEC : 0);
 }
 
-static int eventfd_restore(KernelSnapshotRestore *restore, SnapshotReader *in, GuestFdResource *out) {
+static int eventfd_restore(KernelSnapshotRestore *restore, uint32_t version, SnapshotReader *in, GuestFdResource *out) {
+    (void)version; // its only version so far
     (void)restore;
     GuestEventCounter state = {.value = snapshot_get_u64(in)};
     state.semaphore = snapshot_get_u8(in) != 0;
@@ -166,7 +167,7 @@ static int eventfd_restore(KernelSnapshotRestore *restore, SnapshotReader *in, G
     return 0;
 }
 
-const KernelSnapshotFileKind kernel_eventfd_snapshot_kind = {KERNEL_SNAPSHOT_FILE_EVENTFD, eventfd_restore, NULL};
+const KernelSnapshotFileKind kernel_eventfd_snapshot_kind = {KERNEL_SNAPSHOT_FILE_EVENTFD, 0, eventfd_restore, NULL};
 
 // ============================================================================
 // 2. Pure Core KernelTimerfd (zero background threads, folds into epoll/poll)
@@ -322,7 +323,8 @@ static KernelTimerfd *timerfd_new(int clockid, unsigned open_flags) {
     return t;
 }
 
-static int timerfd_restore(KernelSnapshotRestore *restore, SnapshotReader *in, GuestFdResource *out) {
+static int timerfd_restore(KernelSnapshotRestore *restore, uint32_t version, SnapshotReader *in, GuestFdResource *out) {
+    (void)version; // its only version so far
     (void)restore;
     int clockid = (int)snapshot_get_u32(in);
     int armed = snapshot_get_u8(in) != 0;
@@ -339,7 +341,7 @@ static int timerfd_restore(KernelSnapshotRestore *restore, SnapshotReader *in, G
     return 0;
 }
 
-const KernelSnapshotFileKind kernel_timerfd_snapshot_kind = {KERNEL_SNAPSHOT_FILE_TIMERFD, timerfd_restore, NULL};
+const KernelSnapshotFileKind kernel_timerfd_snapshot_kind = {KERNEL_SNAPSHOT_FILE_TIMERFD, 0, timerfd_restore, NULL};
 
 int64_t kernel_timerfd_create(GuestFdTable *table, int clockid, unsigned flags) {
     if (clockid != 0 && clockid != 1 && clockid != 7) return -LINUX_EINVAL;
@@ -625,7 +627,8 @@ int64_t kernel_epoll_ctl(KernelEpollRegistry *reg, int epfd, int op, int fd, Gue
     return 0;
 }
 
-static int epoll_restore(KernelSnapshotRestore *restore, SnapshotReader *in, GuestFdResource *out) {
+static int epoll_restore(KernelSnapshotRestore *restore, uint32_t version, SnapshotReader *in, GuestFdResource *out) {
+    (void)version; // its only version so far
     (void)in;
     if (!restore->epolls) return -LINUX_ENOTSUP;
     KernelEpoll *ep = epoll_new(restore->epolls);
@@ -636,7 +639,8 @@ static int epoll_restore(KernelSnapshotRestore *restore, SnapshotReader *in, Gue
 
 // The interest list back, once every descriptor is: a watch whose one-shot event was delivered
 // stays disarmed; an edge-triggered one reports its file's state once more.
-static int epoll_link(KernelSnapshotRestore *restore, SnapshotReader *in, int epfd) {
+static int epoll_link(KernelSnapshotRestore *restore, uint32_t version, SnapshotReader *in, int epfd) {
+    (void)version; // its only version so far
     uint32_t count = snapshot_get_u32(in);
     for (uint32_t i = 0; i < count && !in->error; ++i) {
         int fd = (int)snapshot_get_u32(in);
@@ -653,7 +657,7 @@ static int epoll_link(KernelSnapshotRestore *restore, SnapshotReader *in, int ep
     return in->error;
 }
 
-const KernelSnapshotFileKind kernel_epoll_snapshot_kind = {KERNEL_SNAPSHOT_FILE_EPOLL, epoll_restore, epoll_link};
+const KernelSnapshotFileKind kernel_epoll_snapshot_kind = {KERNEL_SNAPSHOT_FILE_EPOLL, 0, epoll_restore, epoll_link};
 
 static uint32_t poll_resource_now(KernelEpollRegistry *reg, GuestFdResource res, uint32_t req_mask) {
     if (res.kind == GUEST_FILE_KERNEL && res.ops && res.ops->poll_mask)

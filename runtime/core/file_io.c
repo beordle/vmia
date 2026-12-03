@@ -9,10 +9,17 @@ size_t guest_stream_limit(GuestFdResource resource) {
     return resource.ops && resource.ops->transfer_limit ? resource.ops->transfer_limit : GUEST_STREAM_CHUNK;
 }
 
+// A write of nothing is nothing, but to a socket that takes socket calls (an AF_UNIX socket): there it
+// is a record of its own, as Linux's sock_write_iter sends an empty seqpacket or datagram.
+static int64_t write_nothing(GuestFdResource resource, GuestStreamTransfer transfer, const void *context) {
+    static unsigned char none;
+    return resource.ops && resource.ops->socket_call ? transfer(context, resource, &none, 0, 1) : 0;
+}
+
 int64_t guest_stream_rw(const GuestMemory *memory, GuestFdResource resource,
                         GuestAddress address, size_t count, int writing,
                         GuestStreamTransfer transfer, const void *context) {
-    if (!count) return 0;
+    if (!count) return writing ? write_nothing(resource, transfer, context) : 0;
     size_t limit = guest_stream_limit(resource);
     if (count > limit) count = limit;
     void *buffer = malloc(count);
@@ -40,7 +47,7 @@ int64_t guest_stream_writev(const GuestMemory *memory, GuestFdResource resource,
         size_t available = limit - total;
         total += vectors[index].length < available ? (size_t)vectors[index].length : available;
     }
-    if (!total) return 0;
+    if (!total) return write_nothing(resource, transfer, context);
     unsigned char *buffer = malloc(total);
     if (!buffer) return -LINUX_ENOMEM;
     size_t used = 0;
