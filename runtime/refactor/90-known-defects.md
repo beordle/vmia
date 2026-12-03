@@ -241,7 +241,6 @@ by the broker. The Linux worker and the Windows x64 worker (wine) run the same t
 | Windows ARM64 | No instance: `socketpair` uses a private area of the process (`kernel_unix_private`), `socket(AF_UNIX)` is `EAFNOSUPPORT` | With an instance on that worker |
 | Snapshots | A snapshot refuses while the process holds an `AF_UNIX` socket (`snapshot-unix` in `tests/linux/run.sh`); nothing is lost silently | Save the area's records and chunks in use, endpoint references in the descriptor records, re-identify path bindings at restore, refuse while a host file is in flight (14-unix-sockets.md, section 10) |
 | Latency | A socketpair ping-pong between two processes takes about 33 µs per round trip on the Linux worker against 3.6 µs natively (3.1 GB/s against 13.5 GB/s for 64 KiB writes): each wake-up crosses the relay thread of the receiving process | Let a blocked thread sleep on the shared point itself (a futex on the endpoint's word on Linux) when it is its process's only waiter, and keep the relay for poll and epoll |
-| Credentials | `kernel_unix_credentials` takes uid and gid from `guest_effective_uid()`/`guest_effective_gid()`, the process's, not the calling thread's | Change only that function when per-thread credentials land |
 | Files that cannot travel | `SCM_RIGHTS` of a process-scoped kernel object fails the whole `sendmsg` with `EOPNOTSUPP`: epoll, eventfd, timerfd, signalfd, inotify, `core/pipe.c` pipes, procfs and sysfs files, tmpfs files on Windows, `/dev/fuse`, FUSE files, internet and netlink sockets. Linux passes any open file. Host files, host pipes and `AF_UNIX` sockets travel | Make those objects instance-scoped (or hold their state in the instance) one kind at a time |
 | Unsupported options | `MSG_OOB` (`EOPNOTSUPP` on send, `EINVAL` on receive), `SO_PEEK_OFF`, `SO_PEERSEC`/`SCM_SECURITY`, `SO_PEERGROUPS`, `SIOCOUTQ`; `SO_LINGER`, `SO_RCVLOWAT` and the like are accepted and ignored | When a program needs them |
 | `/dev/fuse` readiness | `poll`/`epoll` on `/dev/fuse` is not on `core/wake.h` yet (FUSE section below) | Give the channel a wake point |
@@ -267,3 +266,17 @@ A FUSE daemon is an ordinary guest process: `/dev/fuse` (10:229), `mount(2)`/`um
 | Cache coherence is coarse | Each process keeps its own entry and attribute caches; a change of names anywhere (unlink, rename, rmdir, an invalidation) drops every process's entry cache, a change of attributes expires every process's attributes | per-node generations, or an instance-scoped cache |
 | Capacities | `core/instance_limits.h`: 16 connections (`ENFILE`), 64 messages in flight (callers wait), 16 holders per connection and 8 processes per open file (`ENFILE`), 256 open files (`ENFILE`), 16 backing files (`ENOMEM`), 8 runtime mounts (`ENOSPC`) | raise them when a workload needs it |
 | libfuse, go-fuse in the tests | The end-to-end daemon speaks the raw protocol; no libfuse program runs in the tests | add Alpine's `fuse3` examples to a test rootfs |
+
+## Credentials (15-credentials.md)
+
+Per-thread credentials live in the process table (record v3); core/ makes every permission decision (`core/cred.c`, `core/sys_file.c`); host files keep their guest owner in `user.vmia.owner` (Linux, macOS) or the `VMIA.OWNER` EA (Windows). What is not done yet:
+
+| Gap | State | Handling |
+| --- | --- | --- |
+| `nosuid` does not reach `execve` | `kernel_cred_on_exec` passes `nosuid` 0: with `--allow-setuid`, a set-ID file on a `nosuid` mount (a user's `mount`) counts | pass the mount's `KERNEL_MOUNT_NOSUID` from `exec_credentials` |
+| The standard user's files have no record | A file of the `--user` identity without special bits stores nothing, so it changes owner with the next instance's `--user` | by design (15-credentials.md, section 4); a shared directory used under different `--user`s sees it |
+| `fchown`/`fchmod` through an overlay's lower-layer descriptor | A read-only open of a lower file returns the lower file system's descriptor: the change reaches the lower layer (or fails on an image) where Linux copies up | wrap lower descriptors, or copy up on `fchown`/`fchmod` |
+| Start directory and root not search-checked | Only the directories a path passes through are; `chdir` checks its target | check the cwd and root when a relative or absolute walk starts |
+| Tar owners through the macOS CLI | `vmia import`/`vmia pull` extract with the host's tar as the host user: owners are lost (the standard user's). `windows/build.py pack_rootfs_tar` keeps them in `ELFROOT3` | write `user.vmia.owner` after extraction, or pack from the tar |
+| Windows EAs untested | `nt_owner_read`/`nt_set_owner` are linked, not run: Wine has neither `NtQueryEaFile` nor `NtSetEaFile`, so the wine smoke covers only the fallback (standard user, `EPERM` for another owner) | run tests/linux/cred.c's host-directory cases on Windows |
+| Credentials without a table | Windows ARM64 and macOS keep credentials in the task: `kill` permission against other processes uses host pids there | with an instance on those workers |

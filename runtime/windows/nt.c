@@ -2,10 +2,11 @@
 
 #include "nt.h"
 #include "../core/abi_wire.h"
+#include "../core/cred.h"
 #include "../core/errno_map.h"
 #include "../core/fs.h"
-#include "../core/guest.h"
 #include "../core/namecodec.h"
+#include "../core/owner.h"
 
 #include <string.h>
 
@@ -37,12 +38,17 @@ typedef NtStatus(NTAPI *NtCreateFileCall)(HANDLE *, ACCESS_MASK, NtObjectAttribu
 typedef NtStatus(NTAPI *NtSetInformationFileCall)(HANDLE, NtIoStatusBlock *, PVOID, ULONG, ULONG);
 typedef NtStatus(NTAPI *NtQueryVolumeInformationFileCall)(HANDLE, NtIoStatusBlock *, PVOID, ULONG, ULONG);
 typedef ULONG(NTAPI *RtlNtStatusToDosErrorCall)(NtStatus);
+typedef NtStatus(NTAPI *NtQueryEaFileCall)(HANDLE, NtIoStatusBlock *, PVOID, ULONG, BOOLEAN, PVOID, ULONG, PULONG,
+                                           BOOLEAN);
+typedef NtStatus(NTAPI *NtSetEaFileCall)(HANDLE, NtIoStatusBlock *, PVOID, ULONG);
 
 static struct {
     NtCreateFileCall create;
     NtSetInformationFileCall set_information;
     NtQueryVolumeInformationFileCall query_volume;
     RtlNtStatusToDosErrorCall to_win32;
+    NtQueryEaFileCall query_ea; // NULL on a host without them: no file records an owner
+    NtSetEaFileCall set_ea;
 } ntdll;
 
 static BOOL CALLBACK resolve(INIT_ONCE *once, void *parameter, void **context) {
@@ -54,6 +60,8 @@ static BOOL CALLBACK resolve(INIT_ONCE *once, void *parameter, void **context) {
     ntdll.query_volume =
         (NtQueryVolumeInformationFileCall)(void *)GetProcAddress(module, "NtQueryVolumeInformationFile");
     ntdll.to_win32 = (RtlNtStatusToDosErrorCall)(void *)GetProcAddress(module, "RtlNtStatusToDosError");
+    ntdll.query_ea = (NtQueryEaFileCall)(void *)GetProcAddress(module, "NtQueryEaFile");
+    ntdll.set_ea = (NtSetEaFileCall)(void *)GetProcAddress(module, "NtSetEaFile");
     return ntdll.create && ntdll.set_information && ntdll.query_volume && ntdll.to_win32;
 }
 
@@ -61,6 +69,8 @@ enum {
     STATUS_NOT_IMPLEMENTED_ = (NtStatus)0xC0000002,
     STATUS_INVALID_INFO_CLASS_ = (NtStatus)0xC0000003,
     STATUS_INVALID_PARAMETER_ = (NtStatus)0xC000000D,
+    STATUS_ACCESS_DENIED_ = (NtStatus)0xC0000022,
+    STATUS_EAS_NOT_SUPPORTED_ = (NtStatus)0xC000004F,
     STATUS_OBJECT_NAME_INVALID_ = (NtStatus)0xC0000033,
     STATUS_OBJECT_NAME_NOT_FOUND_ = (NtStatus)0xC0000034,
     STATUS_OBJECT_NAME_COLLISION_ = (NtStatus)0xC0000035,
@@ -191,8 +201,67 @@ static LARGE_INTEGER host_time(KernelTimespec time) {
     return (LARGE_INTEGER){.QuadPart = time.sec * TICKS_PER_SECOND + time.nsec / 100 + UNIX_EPOCH_TICKS};
 }
 
+// ---- Owners -------------------------------------------------------------------------------------
+//
+// A file's guest owner, group and mode are its VMIA.OWNER extended attribute (core/owner.h), with
+// the full mode, since the host keeps none. FILE_FULL_EA_INFORMATION and FILE_GET_EA_INFORMATION:
+enum { EA_NAME_LENGTH = sizeof(KERNEL_OWNER_EA) - 1, EA_HEADER = 8 };
+
+int nt_owner_read(HANDLE handle, KernelOwner *out) {
+    if (!resolved() || !ntdll.query_ea) return 0;
+    _Alignas(8) unsigned char get[8 + sizeof(KERNEL_OWNER_EA)] = {0};
+    get[4] = EA_NAME_LENGTH;
+    memcpy(get + 5, KERNEL_OWNER_EA, sizeof(KERNEL_OWNER_EA));
+    _Alignas(8) unsigned char full[EA_HEADER + sizeof(KERNEL_OWNER_EA) + KERNEL_OWNER_SIZE + 8] = {0};
+    NtIoStatusBlock io;
+    NtStatus status = ntdll.query_ea(handle, &io, full, sizeof(full), TRUE, get, sizeof(get), NULL, TRUE);
+    if (status < 0) return 0;
+    // An absent attribute comes back with no value.
+    size_t name_length = full[5], value_length = (size_t)full[6] | (size_t)full[7] << 8;
+    if (name_length != EA_NAME_LENGTH || value_length != KERNEL_OWNER_SIZE) return 0;
+    return !kernel_owner_decode(full + EA_HEADER + name_length + 1, value_length, out);
+}
+
+// Sets (or with NULL removes) the attribute. 0, -EPERM where the host cannot keep it, or another
+// negative Linux errno.
+static int owner_write(HANDLE handle, const KernelOwner *owner) {
+    if (!resolved() || !ntdll.set_ea) return -LINUX_EPERM;
+    _Alignas(8) unsigned char full[EA_HEADER + sizeof(KERNEL_OWNER_EA) + KERNEL_OWNER_SIZE] = {0};
+    full[5] = EA_NAME_LENGTH;
+    full[6] = owner ? KERNEL_OWNER_SIZE : 0;
+    memcpy(full + EA_HEADER, KERNEL_OWNER_EA, sizeof(KERNEL_OWNER_EA));
+    if (owner) kernel_owner_encode(owner, full + EA_HEADER + sizeof(KERNEL_OWNER_EA));
+    NtIoStatusBlock io;
+    NtStatus status = ntdll.set_ea(handle, &io, full, (ULONG)(owner ? sizeof(full) : sizeof(full) - KERNEL_OWNER_SIZE));
+    if (status >= 0) return 0;
+    // No attributes on this file system (FAT, a network share), or none at all (Wine).
+    if (status == STATUS_EAS_NOT_SUPPORTED_ || status == STATUS_ACCESS_DENIED_ || nt_unsupported(status))
+        return -LINUX_EPERM;
+    return -nt_errno(status);
+}
+
+int nt_set_owner(HANDLE handle, uint32_t uid, uint32_t gid, uint32_t mode) {
+    KernelOwner record;
+    kernel_owner_record(uid, gid, mode, 1, &record);
+    int error = owner_write(handle, &record);
+    // Where the host keeps no attribute, the standard user's file without special bits is what
+    // the host shows anyway, but for its exact permission bits.
+    if (error == -LINUX_EPERM && !kernel_owner_record(uid, gid, mode, 0, &record)) error = 0;
+    return error;
+}
+
+int nt_chmod(HANDLE handle, uint32_t mode) {
+    int error = nt_set_mode(handle, mode);
+    if (error) return error;
+    KernelOwner owner;
+    const KernelIdentity *standard = kernel_identity();
+    if (!nt_owner_read(handle, &owner)) owner = (KernelOwner){.uid = standard->uid, .gid = standard->gid};
+    return nt_set_owner(handle, owner.uid, owner.gid, mode & 07777);
+}
+
 int nt_stat(HANDLE handle, DWORD type, KernelStat *out) {
-    *out = (KernelStat){.nlink = 1, .uid = guest_effective_uid(), .gid = guest_effective_gid(), .blksize = 4096};
+    const KernelIdentity *standard_user = kernel_identity();
+    *out = (KernelStat){.nlink = 1, .uid = standard_user->uid, .gid = standard_user->gid, .blksize = 4096};
     if (type != FILE_TYPE_DISK) {
         out->mode = type == FILE_TYPE_PIPE ? 0010600 : type == FILE_TYPE_CHAR ? 0020620 : 0600;
         return 0;
@@ -219,6 +288,8 @@ int nt_stat(HANDLE handle, DWORD type, KernelStat *out) {
     out->ctime = unix_time(basic.ChangeTime.QuadPart ? basic.ChangeTime : basic.LastWriteTime);
     out->btime = unix_time(basic.CreationTime);
     out->has_btime = 1;
+    KernelOwner owner;
+    if (nt_owner_read(handle, &owner)) kernel_owner_apply(out, &owner);
     return 0;
 }
 

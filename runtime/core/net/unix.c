@@ -4,6 +4,7 @@
 #include "../errno_map.h"
 #include "../fd_events.h"
 #include "../guest.h"
+#include "../sys_cred.h"
 #include "../task.h"
 
 #include <string.h>
@@ -615,11 +616,26 @@ void kernel_unix_attach(KernelUnix *view, KernelUnixArea *area, KernelUnixData *
     kernel_mutex_init(&view->locals_lock);
 }
 
-void kernel_unix_credentials(KernelUnixCredentials *out) {
+void kernel_unix_credentials(KernelUnixCredentials *out, int real) {
     KernelTask *task = kernel_current;
+    const KernelCredentials *cred = kernel_cred_current();
     out->pid = task && task->process ? task->process->pid : 0;
-    out->uid = guest_effective_uid();
-    out->gid = guest_effective_gid();
+    out->uid = real ? cred->uid : cred->euid;
+    out->gid = real ? cred->gid : cred->egid;
+}
+
+int kernel_unix_credentials_allowed(const KernelUnixCredentials *given) {
+    KernelTask *task = kernel_current;
+    const KernelCredentials *cred = kernel_cred_current();
+    int32_t pid = task && task->process ? task->process->pid : 0;
+    if (given->pid != pid && !kernel_cred_capable(cred, KERNEL_CAP_SYS_ADMIN)) return -LINUX_EPERM;
+    if (given->uid != cred->uid && given->uid != cred->euid && given->uid != cred->suid &&
+        !kernel_cred_capable(cred, KERNEL_CAP_SETUID))
+        return -LINUX_EPERM;
+    if (given->gid != cred->gid && given->gid != cred->egid && given->gid != cred->sgid &&
+        !kernel_cred_capable(cred, KERNEL_CAP_SETGID))
+        return -LINUX_EPERM;
+    return 0;
 }
 
 static int valid_type(unsigned type) {

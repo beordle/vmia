@@ -3,6 +3,7 @@
 #include "conn.h"
 #include "../../errno_map.h"
 #include "../../instance.h"
+#include "../../sys_cred.h"
 #include "../../task.h"
 
 #include <stdlib.h>
@@ -381,7 +382,7 @@ int64_t kernel_fuse_request(KernelFuseConn *conn, uint32_t opcode, uint64_t node
     }
     KernelTask *task = kernel_current;
     FuseInHeader header = {.len = (uint32_t)length, .opcode = opcode, .unique = unique, .nodeid = nodeid,
-                           .uid = guest_effective_uid(), .gid = guest_effective_gid(),
+                           .uid = kernel_cred_current()->fsuid, .gid = kernel_cred_current()->fsgid,
                            .pid = task && task->process ? (uint32_t)task->process->pid : 0};
     all[0] = (KernelChannelPart){&header, sizeof(header)};
 

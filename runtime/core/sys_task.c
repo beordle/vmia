@@ -49,7 +49,8 @@ KernelCloneArgs kernel_clone_fork(int vfork) {
 }
 
 void kernel_task_clone(KernelTask *child, const KernelTask *parent) {
-    *child = (KernelTask){.process = parent->process, .signal_mask = parent->signal_mask};
+    *child = (KernelTask){.process = parent->process, .signal_mask = parent->signal_mask, .cred = parent->cred,
+                          .has_cred = parent->has_cred};
 }
 
 void kernel_task_link(KernelTask *task) {

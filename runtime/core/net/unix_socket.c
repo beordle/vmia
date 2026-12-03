@@ -224,6 +224,7 @@ typedef struct {
     const KernelUnixRight *rights;
     unsigned right_count;
     int rights_sent;
+    const KernelUnixCredentials *given; // a send's own SCM_CREDENTIALS, else NULL
     KernelUnixRight *received; // a receive's files
     unsigned capacity;
     KernelUnixReceived info;
@@ -267,7 +268,8 @@ static int64_t try_send(UnixFile *file, void *context, uint32_t *wait) {
     int error = host_vectors(transfer, 1, &count, &total);
     if (error) return error;
     KernelUnixCredentials credentials;
-    kernel_unix_credentials(&credentials);
+    if (transfer->given) credentials = *transfer->given;
+    else kernel_unix_credentials(&credentials, 1);
     unsigned limit = GUEST_FD_LIMIT;
     int with_rights = !transfer->rights_sent && transfer->right_count;
     int64_t result = kernel_unix_send(file->view, file->ref, transfer->to, transfer->host, count, total,
@@ -653,10 +655,12 @@ static int read_vectors(const GuestSockets *sockets, uint64_t address, uint64_t 
     return 0;
 }
 
-// The control messages of a send: the files of SCM_RIGHTS (at most 253) and a check of
-// SCM_CREDENTIALS, which may name only the sender unless it is root.
-static int read_control(const GuestSockets *sockets, uint64_t control, uint64_t length, int32_t *fds, unsigned *count) {
+// The control messages of a send: the files of SCM_RIGHTS (at most 253), and SCM_CREDENTIALS
+// (*given_set), which name the sender's own ids unless it has the capabilities to claim others.
+static int read_control(const GuestSockets *sockets, uint64_t control, uint64_t length, int32_t *fds, unsigned *count,
+                        KernelUnixCredentials *given, int *given_set) {
     *count = 0;
+    *given_set = 0;
     if (!length) return 0;
     if (length > 64 * 1024) return -LINUX_ENOBUFS;
     unsigned char *bytes = malloc((size_t)length);
@@ -682,13 +686,11 @@ static int read_control(const GuestSockets *sockets, uint64_t control, uint64_t 
                 *count += (unsigned)more;
             }
         } else if (level == LINUX_SOL_SOCKET && type == LINUX_SCM_CREDENTIALS) {
-            KernelUnixCredentials given, own;
-            if (data_size != sizeof(given)) error = -LINUX_EINVAL;
+            if (data_size != sizeof(*given)) error = -LINUX_EINVAL;
             else {
-                memcpy(&given, data, sizeof(given));
-                kernel_unix_credentials(&own);
-                if (own.uid && (given.pid != own.pid || given.uid != own.uid || given.gid != own.gid))
-                    error = -LINUX_EPERM;
+                memcpy(given, data, sizeof(*given));
+                error = kernel_unix_credentials_allowed(given);
+                *given_set = !error;
             }
         } else if (level == LINUX_SOL_SOCKET) {
             error = -LINUX_EINVAL;
@@ -710,12 +712,14 @@ static int64_t send_message(UnixFile *file, const GuestSockets *sockets, const G
     if (has_name && file->type == KERNEL_UNIX_DGRAM && (error = target_name(sockets, &address))) return error;
     int32_t fds[KERNEL_UNIX_SCM_MAX];
     unsigned right_count = 0;
-    if ((error = read_control(sockets, control, control_length, fds, &right_count))) return error;
+    KernelUnixCredentials given;
+    int given_set;
+    if ((error = read_control(sockets, control, control_length, fds, &right_count, &given, &given_set))) return error;
     KernelUnixRight rights[KERNEL_UNIX_SCM_MAX];
     if (right_count && (error = collect_rights(file, sockets, fds, right_count, rights))) return error;
     Transfer transfer = {.memory = sockets->memory, .vectors = vectors, .count = count, .total = total,
                          .flags = flags, .to = has_name ? &address.name : NULL, .rights = rights,
-                         .right_count = right_count};
+                         .right_count = right_count, .given = given_set ? &given : NULL};
     int64_t result = send_transfer(file, &transfer, nonblocking(file, flags & LINUX_MSG_DONTWAIT ? KOPEN_NONBLOCK : 0));
     if (!transfer.rights_sent) release_rights(rights, right_count);
     return result;
@@ -983,7 +987,7 @@ static int64_t do_connect(UnixFile *file, const GuestSockets *sockets, uint64_t 
     int error = read_address(sockets, address_value, length, &address);
     if (error) return error;
     ConnectTry connect = {.name = NULL};
-    kernel_unix_credentials(&connect.credentials);
+    kernel_unix_credentials(&connect.credentials, 0);
     if (address.unspecified) {
         if (file->type != KERNEL_UNIX_DGRAM) return -LINUX_EINVAL;
     } else {
@@ -1021,7 +1025,7 @@ static int64_t unix_socket_call(void *obj, const struct GuestSockets *sockets, u
     case GUEST_CONNECT: return do_connect(file, sockets, args[1], args[2]);
     case GUEST_LISTEN: {
         KernelUnixCredentials credentials;
-        kernel_unix_credentials(&credentials);
+        kernel_unix_credentials(&credentials, 0);
         int backlog = (int)(int32_t)args[1];
         if (backlog < 0) backlog = 0;
         if (file->type != KERNEL_UNIX_DGRAM) {
@@ -1102,7 +1106,7 @@ int kernel_unix_socketpair_files(KernelUnix *view, GuestFdTable *files, uint32_t
     int error = socket_type(type, &kind);
     if (error) return error;
     KernelUnixCredentials credentials;
-    kernel_unix_credentials(&credentials);
+    kernel_unix_credentials(&credentials, 0);
     uint32_t refs[2];
     if ((error = kernel_unix_pair(view, kind, &credentials, refs))) return error;
     unsigned open_flags = type & GUEST_EVENT_NONBLOCK ? KOPEN_NONBLOCK : 0;

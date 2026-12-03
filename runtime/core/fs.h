@@ -75,6 +75,12 @@ typedef struct KernelFsOps {
                 int follow);
     int (*symlink)(void *fs, const char *target, KernelFsNode dir, const char *path);
     int (*chmod)(void *fs, KernelFsNode dir, const char *path, uint32_t mode, int nofollow);
+    // The owner, group and mode bits (07777) of the file: what chown leaves it with, and a new
+    // file's owner (refactor/15-credentials.md, section 4). core/ has checked that the caller may.
+    // -LINUX_EPERM when the file system cannot record an owner it is given; a symbolic link that
+    // cannot hold one keeps the standard user's, without an error. NULL: -EPERM.
+    int (*chown)(void *fs, KernelFsNode dir, const char *path, uint32_t uid, uint32_t gid, uint32_t mode,
+                 int nofollow);
     // core/ has applied umask to mkdir's and open's mode, and replaced UTIME_NOW in `times` by
     // the current time; a time whose nsec is KERNEL_UTIME_OMIT stays as it is.
     int (*utimens)(void *fs, KernelFsNode dir, const char *path, const KernelTimespec times[2], int nofollow);
@@ -109,6 +115,9 @@ typedef struct KernelFsOps {
     // or KERNEL_FS_ACCESS_BY_MODE to leave it to core/, which decides from what stat says, as it
     // does for every file system without this slot. A read-only mount was checked already.
     int (*access)(void *fs, KernelFsNode dir, const char *path, int nofollow, unsigned mode);
+    // Whether this mount decides every permission itself (FUSE without default_permissions):
+    // core/ then checks none of open, create, remove, chmod, chown and utimes for it. NULL: no.
+    int (*decides_permissions)(void *fs);
     // Snapshots: what this file system is (KernelFsSnapshot). Returns 0, or a negative Linux errno
     // when its state cannot be recorded (-LINUX_ENOTSUP), with the reason in out->identity when it
     // has one to give. NULL: no snapshot of a process that mounts it.
@@ -249,10 +258,9 @@ const char *kernel_path_below(const char *path, const char *prefix);
 
 // ---- Helpers for file systems -----------------------------------------------------------------
 
-// Whether a file whose st_mode, owner and group are `mode`, `uid` and `gid` grants the guest's
-// user every access in `access` (KERNEL_ACCESS_*), as Linux decides without capabilities but
-// root's: root may do anything, except execute a file no one may execute. Returns 0 or
-// -LINUX_EACCES.
+// Whether a file whose st_mode, owner and group are `mode`, `uid` and `gid` grants the calling
+// thread every access in `access` (KERNEL_ACCESS_*), as Linux's generic_permission decides with
+// the thread's file-system ids, groups and capabilities (core/cred.h). Returns 0 or -LINUX_EACCES.
 enum { KERNEL_ACCESS_EXECUTE = 1, KERNEL_ACCESS_WRITE = 2, KERNEL_ACCESS_READ = 4 };
 int kernel_fs_permitted(uint32_t mode, uint32_t uid, uint32_t gid, unsigned access);
 

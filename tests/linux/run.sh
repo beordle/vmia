@@ -32,7 +32,7 @@ part=${LINUX_TEST_PART:-}
 built=$out
 if [ -n "$part" ]; then
     built=$LINUX_TEST_BUILT
-    for file in elfrun-linux smoke smoke_pie smoke_dynamic loopback loopback_host broker; do
+    for file in elfrun-linux smoke smoke_pie smoke_dynamic loopback loopback_host broker cred; do
         ln -sf "$built/$file" "$out/$file"
     done
 else
@@ -45,6 +45,8 @@ sh "$runtime/linux/build.sh" "$out"
 # The loopback and identity program, for the guest, and for the host to play a host process outside the instance.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/loopback.c" -o "$out/loopback"
 "${CC:-cc}" -O1 "$here/loopback.c" -o "$out/loopback_host"
+# Credentials, ownership and permissions (runtime/refactor/15-credentials.md).
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/cred.c" -o "$out/cred"
 # The instance broker in real host processes, against core/ and the broker alone.
 . "$runtime/tools/sources.sh"
 # shellcheck disable=SC2046 # one path or flag per word; paths contain no spaces
@@ -256,6 +258,68 @@ for engine in shadow aot; do
         sh "$layers"
 done
 
+# Credentials (runtime/refactor/15-credentials.md). The expectations are Linux's: as root, the host
+# kernel checks them first.
+# The checks switch to other users, who must be able to reach their directories: where a directory
+# above OUT_DIR is closed to others, they work in a directory of their own under /tmp.
+cred_base=$out
+path=$out
+while [ "$path" != / ]; do
+    case $(stat -c %A "$path") in
+        *[xt]) ;;
+        *) cred_base=$(mktemp -d /tmp/vmia-cred.XXXXXX) && chmod 755 "$cred_base" && break ;;
+    esac
+    path=$(dirname "$path")
+done
+if [ "$(id -u)" = 0 ] && selected cred-host-root; then
+    rm -rf "$cred_base/cred-host"
+    mkdir -m 755 "$cred_base/cred-host"
+    expect cred-host-root 0 "$out/cred" root "$cred_base/cred-host"
+    expect_line cred-host-root stdout PASSED
+fi
+for engine in shadow aot; do
+    cred() { # [NAME=VALUE...] MODE ARGS...: the guest program, with those variables for the worker
+        assignments=
+        while case $1 in *=*) true ;; *) false ;; esac; do
+            assignments="$assignments $1"
+            shift
+        done
+        # shellcheck disable=SC2086 # NAME=VALUE words without spaces
+        env ELFRUN_ENGINE=$engine $assignments "$worker" "$out/cred" "$@"
+    }
+    selected "$engine-cred-root" || continue
+    dir=$cred_base/cred-$engine
+    rm -rf "$dir"
+    mkdir -m 755 "$dir" "$dir/root" "$dir/user" "$dir/setuid-off" "$dir/setuid-on"
+    # root by default: set*id, capabilities, prctl, groups, DAC, the sticky bit and kill.
+    expect "$engine-cred-root" 0 cred root "$dir/root"
+    expect_line "$engine-cred-root" stdout PASSED
+    expect "$engine-cred-whoami" 0 cred whoami
+    expect_line "$engine-cred-whoami" stdout 'uid=0 euid=0 suid=0 gid=0 egid=0 secure=0'
+    # --user: a plain user, without capabilities, owning the host's files and what it makes.
+    expect "$engine-cred-user" 0 cred ELFRUN_USER=1000:1000 user 1000 1000 "$dir/user"
+    expect_line "$engine-cred-user" stdout PASSED
+    expect "$engine-cred-user-whoami" 0 cred ELFRUN_USER=1000:100 whoami
+    expect_line "$engine-cred-user-whoami" stdout 'uid=1000 euid=1000 suid=1000 gid=100 egid=100 secure=0'
+    # An owner the guest gives a host file stays with the file (its user.vmia.owner attribute),
+    # whatever identity a later run has.
+    expect "$engine-cred-chown" 0 cred chown "$dir/owned" 1234 5678
+    expect "$engine-cred-owner" 0 cred owner "$dir/owned" 1234 5678 644
+    expect "$engine-cred-owner-user" 0 cred ELFRUN_USER=1000 owner "$dir/owned" 1234 5678 644
+    # A file of another user's, mode 0600: closed to a plain user, through either identity.
+    expect "$engine-cred-secret" 0 cred chown "$dir/secret" 1 1
+    chmod 600 "$dir/secret"
+    expect "$engine-cred-unreadable" 0 cred unreadable "$dir/secret"
+    expect "$engine-cred-unreadable-user" 0 cred ELFRUN_USER=1000 unreadable "$dir/secret"
+    # A host file system that cannot record owners refuses a chown that would change one.
+    expect "$engine-cred-chown-refused" 0 cred ELFRUN_TEST_HOOKS=owner-unsupported chown-refused "$dir/refused"
+    # Set-ID bits count only with ELFRUN_ALLOW_SETUID, and then not under no_new_privs.
+    expect "$engine-cred-setuid-off" 0 cred setuid-exec "$dir/setuid-off" 0
+    expect "$engine-cred-setuid-on" 0 cred ELFRUN_ALLOW_SETUID=1 setuid-exec "$dir/setuid-on" 1
+    expect_line "$engine-cred-setuid-on" stdout 'ok setuid-exec-no-new-privs'
+done
+[ "$cred_base" = "$out" ] || rm -rf "$cred_base"
+
 if [ -n "${ELFRUN_TEST_ROOTFS:-}" ]; then
     for engine in shadow aot; do
         rootfs() { env ELFRUN_ENGINE=$engine ELFRUN_ROOT=$ELFRUN_TEST_ROOTFS "$worker" "$@"; }
@@ -305,12 +369,12 @@ if [ -n "${ELFRUN_TEST_ROOTFS:-}" ]; then
         expect_line "$engine-rootfs-processes" stdout 'top 2'
         expect_line "$engine-rootfs-processes" stdout gone
         # The rootfs under an overlay: the shell and apk change it, a later run sees the changes,
-        # and the rootfs itself stays as it was. apk wants root (ELFRUN_FAKEROOT).
+        # and the rootfs itself stays as it was. apk wants root, the default identity.
         upper=$out/rootfs-upper-$engine
         rm -rf "$upper"
         mkdir -p "$upper"
         overlay() {
-            env ELFRUN_ENGINE=$engine ELFRUN_FAKEROOT=1 ELFRUN_ROOT=$ELFRUN_TEST_ROOTFS ELFRUN_ROOT_UPPER=$upper \
+            env ELFRUN_ENGINE=$engine ELFRUN_ROOT=$ELFRUN_TEST_ROOTFS ELFRUN_ROOT_UPPER=$upper \
                 "$worker" "$@"
         }
         expect "$engine-overlay-sh" 0 overlay /bin/sh -c \
@@ -334,6 +398,22 @@ if [ -n "${ELFRUN_TEST_ROOTFS:-}" ]; then
         expect "$engine-overlay-identity" 0 overlay /bin/sh -c 'cat /etc/hostname; echo x > /etc/hostname || echo refused'
         expect_line "$engine-overlay-identity" stdout elfrun
         expect_line "$engine-overlay-identity" stdout refused
+        # Users (refactor/15-credentials.md): root adds one, su becomes it, and it meets the
+        # permission bits; the owners stay in the upper layer for the next run.
+        expect "$engine-overlay-users" 0 overlay /bin/sh -c '
+            adduser -D -s /bin/sh alice && id alice
+            echo secret > /root/secret && chmod 600 /root/secret
+            su alice -c "id; cat /root/secret || echo cat refused; touch /etc/x || echo touch refused
+                         touch /home/alice/mine && ls -ln /home/alice/mine"
+            setpriv --nnp su alice -c "setpriv -d" | grep no_new_privs'
+        expect_line "$engine-overlay-users" stdout 'uid=1000(alice) gid=1000(alice) groups=1000(alice)'
+        expect_line "$engine-overlay-users" stdout 'cat refused'
+        expect_line "$engine-overlay-users" stdout 'touch refused'
+        expect_line "$engine-overlay-users" stdout '-rw-r--r-- *1 1000 *1000 .* /home/alice/mine'
+        expect_line "$engine-overlay-users" stdout 'no_new_privs: 1'
+        expect "$engine-overlay-users-again" 0 overlay /bin/sh -c 'stat -c "%U %G %a" /root/secret /home/alice/mine'
+        expect_line "$engine-overlay-users-again" stdout 'root root 600'
+        expect_line "$engine-overlay-users-again" stdout 'alice alice 644'
         # The guest's network identity, as busybox's tools read it from netlink, ioctls and files.
         expect "$engine-rootfs-network" 0 rootfs /bin/sh -c 'hostname; hostname -i; ip addr; ip route; ifconfig eth0'
         expect_line "$engine-rootfs-network" stdout elfrun

@@ -49,7 +49,7 @@ int kernel_clone_decode(GuestMachine machine, const uint64_t raw[6], KernelClone
 KernelCloneArgs kernel_clone_fork(int vfork);
 
 // The KernelTask of a thread `parent` creates: in the parent's process, with what Linux passes on
-// to a new thread (the signal mask).
+// to a new thread (the signal mask, the credentials).
 void kernel_task_clone(KernelTask *child, const KernelTask *parent);
 
 // The process's thread list (KernelProcess.tasks), which a host that interrupts threads

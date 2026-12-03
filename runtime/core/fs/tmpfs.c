@@ -17,6 +17,7 @@
 #include "../errno_map.h"
 #include "../fd_events.h"
 #include "../pipe.h"
+#include "../sys_cred.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -86,21 +87,8 @@ static KernelTimespec now(void) {
 static int is_type(const KernelTmpNode *node, uint32_t type) { return (node->mode & MODE_TYPE) == type; }
 static int is_directory(const KernelTmpNode *node) { return is_type(node, MODE_DIRECTORY); }
 
-static int may(const KernelTmpNode *node, unsigned access) {
-    return kernel_fs_permitted(node->mode, node->uid, node->gid, access);
-}
-
-// Whether the guest's user owns the node, or is root: who may change its mode.
-static int owns(const KernelTmpNode *node) {
-    uint32_t self = guest_effective_uid();
-    return !self || node->uid == self;
-}
-
-// Whether a directory's sticky bit stops the guest's user removing or replacing `node` in it.
-static int sticky_denies(const KernelTmpNode *dir, const KernelTmpNode *node) {
-    uint32_t self = guest_effective_uid();
-    return (dir->mode & MODE_STICKY) && self && node->uid != self && dir->uid != self;
-}
+// Who may do what to a node is core/'s to decide, from what stat says (core/sys_file.c,
+// "Permissions"): a tmpfs checks nothing itself.
 
 // Linux's relatime: a read updates the access time once it is not after the last change, or a
 // day old.
@@ -116,17 +104,14 @@ static void touch_atime(KernelTmpNode *node) {
 
 static void changed(KernelTmpNode *node) { node->mtime = node->ctime = now(); }
 
-// A new node, with the caller's reference. Its group is the directory's when that is set-group-ID.
+// A new node, with the caller's reference: the calling thread's file-system ids, or the
+// directory's group when that is set-group-ID (kernel_cred_new_owner).
 static KernelTmpNode *node_new(KernelTmpFs *fs, uint32_t mode, const KernelTmpNode *dir) {
     KernelTmpNode *node = calloc(1, sizeof(*node));
     if (!node) return NULL;
+    KernelStat directory = {.mode = dir ? dir->mode : 0, .uid = dir ? dir->uid : 0, .gid = dir ? dir->gid : 0};
+    kernel_cred_new_owner(kernel_cred_current(), dir ? &directory : NULL, &mode, &node->uid, &node->gid);
     node->mode = mode;
-    node->uid = guest_effective_uid();
-    node->gid = guest_effective_gid();
-    if (dir && (dir->mode & MODE_SETGID)) {
-        node->gid = dir->gid;
-        if ((mode & MODE_TYPE) == MODE_DIRECTORY) node->mode |= MODE_SETGID;
-    }
     node->ino = ++fs->next_ino;
     node->refcount = 1;
     node->next_cookie = 2;
@@ -287,7 +272,6 @@ static int walk(KernelTmpFs *fs, KernelTmpNode *start, const char *path, int fol
             return 0;
         }
         if (!is_directory(current)) return -LINUX_ENOTDIR;
-        if ((error = may(current, KERNEL_ACCESS_EXECUTE))) return error;
         out->dir = NULL;
         out->entry = NULL;
         if (step == KERNEL_WALK_DOT) {
@@ -333,8 +317,7 @@ static int lookup_new(KernelTmpFs *fs, KernelFsNode dir, const char *path, TmpLo
     int error = walk(fs, directory(fs, dir), path, 0, out);
     if (error) return error;
     if (out->node || !out->dir) return -LINUX_EEXIST;
-    if (!attached(fs, out->dir)) return -LINUX_ENOENT;
-    return may(out->dir, KERNEL_ACCESS_WRITE | KERNEL_ACCESS_EXECUTE);
+    return attached(fs, out->dir) ? 0 : -LINUX_ENOENT;
 }
 
 // ---- Describing -------------------------------------------------------------------------------
@@ -416,7 +399,6 @@ static int resize(KernelTmpFs *fs, KernelTmpNode *node, size_t size) {
 }
 
 static int set_mode(KernelTmpNode *node, uint32_t mode) {
-    if (!owns(node)) return -LINUX_EPERM;
     node->mode = (node->mode & MODE_TYPE) | (mode & 07777);
     node->ctime = now();
     return 0;
@@ -625,6 +607,21 @@ static int file_chmod(void *object, uint32_t mode) {
     return error;
 }
 
+static void set_owner(KernelTmpNode *node, uint32_t uid, uint32_t gid, uint32_t mode) {
+    node->uid = uid;
+    node->gid = gid;
+    node->mode = (node->mode & MODE_TYPE) | (mode & 07777);
+    node->ctime = now();
+}
+
+static int file_chown(void *object, uint32_t uid, uint32_t gid, uint32_t mode) {
+    TmpFile *file = object;
+    kernel_mutex_lock(&file->fs->lock);
+    set_owner(file->node, uid, gid, mode);
+    kernel_mutex_unlock(&file->fs->lock);
+    return 0;
+}
+
 static int file_utimens(void *object, const KernelTimespec times[2]) {
     TmpFile *file = object;
     kernel_mutex_lock(&file->fs->lock);
@@ -668,6 +665,7 @@ static const KernelFileOps file_ops = {
     .statfs = file_statfs,
     .fsync = file_fsync,
     .chmod = file_chmod,
+    .chown = file_chown,
     .utimens = file_utimens,
     .close = file_close,
 };
@@ -712,7 +710,6 @@ static int open_locked(KernelTmpFs *fs, KernelFsNode dir, const char *path, uint
         if (found.trailing_slash) return -LINUX_EISDIR;
         if (kflags & KOPEN_DIRECTORY) return -LINUX_EINVAL;
         if (!attached(fs, found.dir)) return -LINUX_ENOENT;
-        if ((error = may(found.dir, KERNEL_ACCESS_WRITE | KERNEL_ACCESS_EXECUTE))) return error;
         if (!(node = node_new(fs, MODE_REGULAR | (mode & 07777), found.dir))) return -LINUX_ENOMEM;
         entry = link_node(found.dir, found.walk.name, node);
         node_unref(fs, node);
@@ -729,9 +726,6 @@ static int open_locked(KernelTmpFs *fs, KernelFsNode dir, const char *path, uint
         int truncates = (kflags & KOPEN_TRUNC) && is_type(node, MODE_REGULAR);
         if (is_directory(node) && (access != KOPEN_RDONLY || create)) return -LINUX_EISDIR;
         if (is_type(node, MODE_SOCKET)) return -LINUX_ENXIO;
-        unsigned wanted = (access != KOPEN_WRONLY ? KERNEL_ACCESS_READ : 0) |
-                          (access != KOPEN_RDONLY || truncates ? KERNEL_ACCESS_WRITE : 0);
-        if ((error = may(node, wanted))) return error;
         if (is_type(node, MODE_FIFO)) {
             ++node->refcount;
             *fifo = node;
@@ -773,7 +767,6 @@ static int tmpfs_tmpfile(void *instance, KernelFsNode dir, const char *path, uin
     KernelTmpNode *parent = found.node;
     if (!error && !is_directory(parent)) error = -LINUX_ENOTDIR;
     if (!error && !attached(fs, parent)) error = -LINUX_ENOENT;
-    if (!error) error = may(parent, KERNEL_ACCESS_WRITE | KERNEL_ACCESS_EXECUTE);
     KernelTmpNode *node = error ? NULL : node_new(fs, MODE_REGULAR | (mode & 07777), parent);
     if (!error && !node) error = -LINUX_ENOMEM;
     if (!error) {
@@ -871,9 +864,6 @@ static int tmpfs_unlink(void *instance, KernelFsNode dir, const char *path, int 
         if (remove_directory && !is_directory(node)) error = -LINUX_ENOTDIR;
         else if (!remove_directory && is_directory(node)) error = -LINUX_EISDIR;
         else if (node->first) error = -LINUX_ENOTEMPTY;
-        else if (!(error = may(found.dir, KERNEL_ACCESS_WRITE | KERNEL_ACCESS_EXECUTE)) &&
-                 sticky_denies(found.dir, node))
-            error = -LINUX_EPERM;
     }
     if (!error) unlink_entry(fs, found.entry);
     kernel_mutex_unlock(&fs->lock);
@@ -887,16 +877,12 @@ static int contains(const KernelTmpFs *fs, const KernelTmpNode *node, const Kern
     return 0;
 }
 
-// What moving `node` out of directory `from` into directory `to` needs.
+// Whether `node` may move out of directory `from` into directory `to`: a directory not below
+// itself.
 static int may_move(const KernelTmpFs *fs, const KernelTmpNode *from, const KernelTmpNode *node,
                     const KernelTmpNode *to) {
-    int error = may(from, KERNEL_ACCESS_WRITE | KERNEL_ACCESS_EXECUTE);
-    if (error) return error;
-    if (sticky_denies(from, node)) return -LINUX_EPERM;
     if (!is_directory(node) || from == to) return 0;
-    // A directory that moves changes its "..": it must not go below itself, and needs writing.
-    if (contains(fs, node, to)) return -LINUX_EINVAL;
-    return may(node, KERNEL_ACCESS_WRITE);
+    return contains(fs, node, to) ? -LINUX_EINVAL : 0;
 }
 
 static int rename_locked(KernelTmpFs *fs, KernelFsNode from, const char *from_path, KernelFsNode to,
@@ -913,8 +899,6 @@ static int rename_locked(KernelTmpFs *fs, KernelFsNode from, const char *from_pa
     // Two names of one file: nothing to do, as POSIX says.
     if (replaced == moved) return 0;
     if ((error = may_move(fs, source->dir, moved, target->dir))) return error;
-    if ((error = may(target->dir, KERNEL_ACCESS_WRITE | KERNEL_ACCESS_EXECUTE))) return error;
-    if (replaced && sticky_denies(target->dir, replaced)) return -LINUX_EPERM;
     if (flags & KERNEL_RENAME_EXCHANGE) {
         // The other file moves the other way.
         if ((error = may_move(fs, target->dir, replaced, source->dir))) return error;
@@ -978,6 +962,17 @@ static int tmpfs_chmod(void *instance, KernelFsNode dir, const char *path, uint3
     // Linux has no mode for a symbolic link to change.
     if (!error && is_type(found.node, MODE_LINK)) error = -LINUX_EOPNOTSUPP;
     if (!error) error = set_mode(found.node, mode);
+    kernel_mutex_unlock(&fs->lock);
+    return error;
+}
+
+static int tmpfs_chown(void *instance, KernelFsNode dir, const char *path, uint32_t uid, uint32_t gid, uint32_t mode,
+                       int nofollow) {
+    KernelTmpFs *fs = instance;
+    kernel_mutex_lock(&fs->lock);
+    TmpLookup found;
+    int error = lookup(fs, dir, path, !nofollow, &found);
+    if (!error) set_owner(found.node, uid, gid, is_type(found.node, MODE_LINK) ? 0777 : mode);
     kernel_mutex_unlock(&fs->lock);
     return error;
 }
@@ -1058,6 +1053,7 @@ const KernelFsOps kernel_tmpfs_ops = {
     .link = tmpfs_link,
     .symlink = tmpfs_symlink,
     .chmod = tmpfs_chmod,
+    .chown = tmpfs_chown,
     .utimens = tmpfs_utimens,
     .describe = tmpfs_describe,
     .node_of = tmpfs_node_of,

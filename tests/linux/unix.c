@@ -480,9 +480,21 @@ static void check_cycle(void) {
     close(watch[0]);
     close(pair[0]);
     close(pair[1]);
+    // Ours collects at the close; Linux's collector runs later, from a work queue that a later
+    // send of files may start: such sends nudge it while the end has not come.
     char byte;
     struct pollfd poll_watch = {.fd = watch[1], .events = POLLIN};
-    CHECK(poll(&poll_watch, 1, 2000) == 1);
+    int ready = 0;
+    for (int tries = 0; tries < 50 && !(ready = poll(&poll_watch, 1, 100)); ++tries) {
+        int nudge[2], received;
+        if (socketpair(AF_UNIX, SOCK_DGRAM, 0, nudge)) break;
+        int sent = nudge[1];
+        if (send_fds(nudge[0], &sent, 1, "n") == 1 && receive_fds(nudge[1], &received, 1, 0, &(int){0}, &(char){0}, 1) == 1)
+            close(received);
+        close(nudge[0]);
+        close(nudge[1]);
+    }
+    CHECK(ready == 1);
     CHECK(read(watch[1], &byte, 1) == 0);
     close(watch[1]);
     passed("cycle", before);
@@ -519,6 +531,50 @@ static void check_credentials(void) {
     CHECK(send(pair[0], "d", 1, 0) == 1);
     message.msg_controllen = sizeof(control);
     CHECK(recvmsg(pair[1], &message, 0) == 1 && message.msg_controllen == 0);
+    // As root: a child with real uid 1000 and effective uid 2000 (gid 100). A message carries the
+    // real ids, or those the sender gives when it may claim them; SO_PEERCRED the effective ones.
+    if (getuid() == 0) {
+        on = 1;
+        CHECK(setsockopt(pair[1], SOL_SOCKET, SO_PASSCRED, &on, sizeof(on)) == 0);
+        child = fork();
+        if (!child) {
+            int ok = setgid(100) == 0 && setresuid(1000, 2000, 1000) == 0;
+            struct ucred claim = {.pid = getpid(), .uid = 0, .gid = 100};
+            char out_control[CMSG_SPACE(sizeof(claim))];
+            struct iovec out_vector = {"g", 1};
+            struct msghdr out = {.msg_iov = &out_vector, .msg_iovlen = 1, .msg_control = out_control,
+                                 .msg_controllen = sizeof(out_control)};
+            struct cmsghdr *claimed = CMSG_FIRSTHDR(&out);
+            claimed->cmsg_level = SOL_SOCKET;
+            claimed->cmsg_type = SCM_CREDENTIALS;
+            claimed->cmsg_len = CMSG_LEN(sizeof(claim));
+            memcpy(CMSG_DATA(claimed), &claim, sizeof(claim));
+            ok = ok && sendmsg(pair[0], &out, 0) == -1 && errno == EPERM; // uid 0 is none of its own
+            claim.uid = 2000;
+            memcpy(CMSG_DATA(claimed), &claim, sizeof(claim));
+            ok = ok && sendmsg(pair[0], &out, 0) == 1;
+            ok = ok && send(pair[0], "r", 1, 0) == 1;
+            int own[2];
+            struct ucred seen;
+            socklen_t seen_length = sizeof(seen);
+            ok = ok && socketpair(AF_UNIX, SOCK_STREAM, 0, own) == 0 &&
+                 getsockopt(own[0], SOL_SOCKET, SO_PEERCRED, &seen, &seen_length) == 0 && seen.uid == 2000 &&
+                 seen.gid == 100;
+            _exit(ok ? 0 : 1);
+        }
+        wait_child(child, 0);
+        for (int index = 0; index < 2; ++index) {
+            message.msg_controllen = sizeof(control);
+            CHECK(recvmsg(pair[1], &message, 0) == 1);
+            header = CMSG_FIRSTHDR(&message);
+            CHECK(header && header->cmsg_type == SCM_CREDENTIALS);
+            if (header) {
+                struct ucred credentials;
+                memcpy(&credentials, CMSG_DATA(header), sizeof(credentials));
+                CHECK(credentials.pid == child && credentials.uid == (index ? 1000u : 2000u) && credentials.gid == 100);
+            }
+        }
+    }
     close(pair[0]);
     close(pair[1]);
     passed("credentials", before);

@@ -149,16 +149,21 @@ its socket).
 
 ## 5. Credentials
 
-`kernel_unix_credentials(KernelUnixCredentials *out)` (core/net/unix.c) is the only place that
-reads who the caller is: the guest pid from the process (`KernelProcess.pid`), uid and gid from
-`guest_effective_uid()`/`guest_effective_gid()`. When per-thread credentials arrive, only that
-function changes.
+`kernel_unix_credentials(KernelUnixCredentials *out, int real)` (core/net/unix.c) is the only
+place that reads who the caller is: the guest pid from the process (`KernelProcess.pid`), and the
+calling thread's credentials (`kernel_cred_current()`, refactor/15-credentials.md): its effective
+uid and gid, or with `real` its real ones. `kernel_unix_credentials_allowed` beside it checks what
+a sender claims. (Until the credentials work merged, uid and gid were the process's
+`guest_effective_uid()`/`gid`; the merge changed only these two functions.)
 
-- Peer credentials (`SO_PEERCRED`) are captured at `socketpair`, `listen` and `connect`, and
-  handed over at `accept`.
-- Every message records its sender's credentials (needed for the stream merge rule). A
-  receiver with `SO_PASSCRED` gets them as `SCM_CREDENTIALS`; without it, nothing. A sender may
-  pass `SCM_CREDENTIALS` itself: its own pid, uid and gid only, unless it is root (`EPERM`).
+- Peer credentials (`SO_PEERCRED`) are the effective ids, as Linux's `sk_peer_cred`, captured at
+  `socketpair`, `listen` and `connect`, and handed over at `accept`.
+- Every message records its sender's credentials (needed for the stream merge rule): the real
+  ids, as Linux's `scm_send` stamps them. A receiver with `SO_PASSCRED` gets them as
+  `SCM_CREDENTIALS`; without it, nothing. A sender may pass `SCM_CREDENTIALS` itself, which the
+  message then carries: its own pid (else `CAP_SYS_ADMIN`), one of its real, effective or saved
+  uids (else `CAP_SETUID`) and gids (else `CAP_SETGID`); otherwise `EPERM`, as Linux's
+  `scm_check_creds`.
 - All ids are guest ids; no host id reaches a queue.
 
 ## 6. Files in flight (`SCM_RIGHTS`)

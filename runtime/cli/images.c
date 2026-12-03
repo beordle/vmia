@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 
 #include "cli.h"
@@ -78,14 +79,16 @@ int resolve_image(const char *spec, const char *req_platform, char rootfs_out[PA
     return -1;
 }
 
-// The guest's libraries and configuration as an ELFROOT2 image (core/fs/imagefs.h), as
+// The guest's libraries and configuration as an ELFROOT3 image (core/fs/imagefs.h), as
 // windows/build.py pack_rootfs makes it: directories, regular files and symbolic links keep their
-// modes, links stay links wherever they point, and hard links share one copy of their data.
+// modes, links stay links wherever they point, and hard links share one copy of their data. A file
+// is root's unless the guest gave it an owner (its user.vmia.owner attribute, core/owner.h).
 typedef struct {
     char *guest_name;
     char *host_path; // a regular file's, else NULL
     char *target;    // a symbolic link's, else NULL
     uint32_t mode;
+    uint32_t uid, gid;
     uint64_t size;   // of the data: the file's contents or the link's target
     dev_t dev;
     ino_t ino;
@@ -94,6 +97,23 @@ typedef struct {
     uint64_t path_off;
     uint64_t data_off;
 } PackEntry;
+
+static uint32_t le32_at(const unsigned char *bytes) {
+    return (uint32_t)bytes[0] | (uint32_t)bytes[1] << 8 | (uint32_t)bytes[2] << 16 | (uint32_t)bytes[3] << 24;
+}
+
+// The owner the guest recorded for a host file (core/owner.h: version 1, flags, uid at 4, gid at
+// 8, mode bits at 12), over the mode's permission bits; root's when there is none.
+static void pack_owner(const char *path, PackEntry *entry) {
+    unsigned char record[16];
+    if (getxattr(path, "user.vmia.owner", record, sizeof(record), 0, XATTR_NOFOLLOW) != (ssize_t)sizeof(record) ||
+        record[0] != 1)
+        return;
+    entry->uid = le32_at(record + 4);
+    entry->gid = le32_at(record + 8);
+    uint32_t bits = le32_at(record + 12);
+    entry->mode = record[1] & 1 ? (entry->mode & ~07777u) | (bits & 07777u) : entry->mode | (bits & 07000u);
+}
 
 static int cmp_pack_entry(const void *a, const void *b) {
     const PackEntry *pa = a, *pb = b;
@@ -119,6 +139,7 @@ static int pack_add(PackEntry **entries, size_t *count, size_t *cap, const FTSEN
     } else if (ent->fts_info != FTS_D) {
         return 0;
     }
+    pack_owner(ent->fts_path, &entry);
     entry.guest_name = strdup(ent->fts_path + root_len);
     if (entry.guest_name && *count == *cap) {
         size_t grown_cap = *cap ? *cap * 2 : 128;
@@ -140,7 +161,7 @@ static int pack_add(PackEntry **entries, size_t *count, size_t *cap, const FTSEN
 
 static int pack_write(FILE *out, PackEntry *entries, size_t count) {
     qsort(entries, count, sizeof(*entries), cmp_pack_entry);
-    uint64_t path_cursor = 24 + 32 * (uint64_t)count;
+    uint64_t path_cursor = 24 + 40 * (uint64_t)count;
     uint64_t pool_end = path_cursor;
     for (size_t i = 0; i < count; ++i) pool_end += strlen(entries[i].guest_name) + 1;
     uint64_t data_cursor = pool_end;
@@ -158,14 +179,14 @@ static int pack_write(FILE *out, PackEntry *entries, size_t count) {
         if (!entries[i].duplicate) data_cursor += entries[i].size;
     }
 
-    fwrite("ELFROOT2", 1, 8, out);
+    fwrite("ELFROOT3", 1, 8, out);
     uint64_t hdr[2] = {(uint64_t)count, pool_end};
     fwrite(hdr, sizeof(uint64_t), 2, out);
     for (size_t i = 0; i < count; ++i) {
         uint64_t rec[3] = {entries[i].path_off, entries[i].data_off, entries[i].size};
-        uint32_t mode[2] = {entries[i].mode, 0};
+        uint32_t mode[4] = {entries[i].mode, 0, entries[i].uid, entries[i].gid};
         fwrite(rec, sizeof(uint64_t), 3, out);
-        fwrite(mode, sizeof(uint32_t), 2, out);
+        fwrite(mode, sizeof(uint32_t), 4, out);
     }
     for (size_t i = 0; i < count; ++i)
         fwrite(entries[i].guest_name, 1, strlen(entries[i].guest_name) + 1, out);

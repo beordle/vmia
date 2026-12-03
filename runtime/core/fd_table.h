@@ -74,6 +74,8 @@ typedef struct KernelFileOps {
     int (*statfs)(void *obj, KernelStatfs *out);
     int (*fsync)(void *obj, int data_only);
     int (*chmod)(void *obj, uint32_t mode);
+    // As KernelFsOps.chown, of the open file.
+    int (*chown)(void *obj, uint32_t uid, uint32_t gid, uint32_t mode);
     // As KernelFsOps.utimens: UTIME_NOW already replaced, KERNEL_UTIME_OMIT kept.
     int (*utimens)(void *obj, const KernelTimespec times[2]);
     // Advisory locks that the file takes in the host, so that other processes see them: flock(2)

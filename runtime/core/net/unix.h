@@ -188,8 +188,13 @@ int kernel_unix_check(const KernelUnixArea *area);
 void kernel_unix_attach(KernelUnix *unix_view, KernelUnixArea *area, KernelUnixData *data, KernelProcessTable *table,
                         KernelWake *wake);
 
-// The credentials of the calling thread: the one place that knows who the caller is.
-void kernel_unix_credentials(KernelUnixCredentials *out);
+// Who the calling thread is (refactor/15-credentials.md): the one place that knows. Its guest pid,
+// and its effective ids (`SO_PEERCRED`, captured at socketpair, listen and connect) or, with
+// `real`, its real ids (what a message carries as SCM_CREDENTIALS, as Linux's scm_send stamps).
+void kernel_unix_credentials(KernelUnixCredentials *out, int real);
+// Whether the caller may send `given` as its SCM_CREDENTIALS: its own pid (or CAP_SYS_ADMIN), one
+// of its real, effective or saved uids (or CAP_SETUID) and gids (or CAP_SETGID). 0 or -EPERM.
+int kernel_unix_credentials_allowed(const KernelUnixCredentials *given);
 
 // A new endpoint of `type`, held once by this process. ENFILE when the table is full.
 int kernel_unix_open(KernelUnix *unix_view, unsigned type, uint32_t *ref);

@@ -438,7 +438,7 @@ In order of value; none of it is in this work:
   is reported killed by `SIGKILL`.
   Nothing tells the broker of a member: there is no request for it.
 - **The launcher passes the worker the settings core/ reads from its own environment**
-  (`ELFRUN_FAKEROOT`, `ELFRUN_TRACE`) and nothing else: the first worker is now a child process
+  (`ELFRUN_TRACE`; the identity is now in the options, refactor/15-credentials.md) and nothing else: the first worker is now a child process
   in both builds, and the engine-test build used to run it in the launcher, environment included.
 - **The test-only operation** (`GUEST_TEST_HANDLE`, core/guest.h) reaches the broker from a guest
   before a system call does: `ioctl(fd, GUEST_TEST_IOCTL_HOST_HANDLE)` answers a descriptor's host
