@@ -61,6 +61,7 @@ enum {
     SNAPSHOT_DESCRIPTOR = 9,    // a descriptor: its number, its description, its flags
     SNAPSHOT_THREAD = 10,       // a thread: registers, signal mask, pending signals, TLS
     SNAPSHOT_DNS_MAP = 11,      // the instance's fake-ip names (core/net/dns_map.h): pools, then names
+    SNAPSHOT_TMPFS = 12,        // a tmpfs mount's files (core/fs/tmpfs.h), by the mount's name
 };
 
 enum { SNAPSHOT_REQUIRED = 1 };
@@ -161,6 +162,7 @@ enum {
     KERNEL_SNAPSHOT_FILE_SIGNALFD = 6,
     KERNEL_SNAPSHOT_FILE_PIPE = 7,       // core/pipe.c, unless recorded otherwise
     KERNEL_SNAPSHOT_FILE_GENERATED = 8,  // a generated file (core/fs/kernfs.c): its text and offset
+    KERNEL_SNAPSHOT_FILE_TMPFS = 9,      // a tmpfs file (core/fs/tmpfs.h): mount name, ino, offset, flags
     KERNEL_SNAPSHOT_FILE_HOST = 64,      // host kinds from here on
     KERNEL_SNAPSHOT_FILE_HOST_STREAM = 64, // a standard stream of the worker (host/posix/host_file.c)
     KERNEL_SNAPSHOT_FILE_HOST_PIPE = 65,   // an end of a host pipe, with what it holds

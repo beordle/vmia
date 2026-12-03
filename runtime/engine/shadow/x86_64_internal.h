@@ -7,7 +7,7 @@
 #include "x86_64.h"
 
 enum {
-    X86_BANK_BYTES = 64u << 20, // one read-write-execute code bank
+    X86_BANK_BYTES = 64u << 20, // one code bank: its code, then its cells
     X86_PAGE_SIZE = 4096,
     // Each bank starts with a stub per trampoline (`jmp [rip]` and its target), and blocks reach
     // the trampolines through them; the lookup table's address follows them, then an empty block
@@ -16,8 +16,8 @@ enum {
     // valid.
     //
     // Blocks fill the bank upwards from its header; indirect branch cells (shadow_abi.h) fill it
-    // downwards from its end, at least a page away from any code, so that updating a cell never
-    // looks like a write to code the CPU is running.
+    // downwards from its end. Code is read-execute and cells read-write (X86ShadowHost), so the
+    // two are committed apart: at least a commit step of neither lies between them.
     X86_STUB_INDIRECT = 0,
     X86_STUB_DIRECT,
     X86_STUB_SYSCALL,
@@ -27,7 +27,7 @@ enum {
     X86_BANK_TABLE_SLOT = X86_STUB_COUNT * X86_STUB_BYTES,
     X86_BANK_EMPTY_HEADER = X86_BANK_TABLE_SLOT + 8,
     X86_BANK_HEADER_BYTES = X86_BANK_EMPTY_HEADER + 8,
-    X86_BANK_CELL_GAP = X86_PAGE_SIZE,
+    X86_BANK_CELL_GAP = 2 * X86_CODE_COMMIT_STEP,
     // Banks are only ever added (x86_shadow_steer reads them without the lock). Each image
     // translated ahead of time takes one; the last X86_RUNTIME_BANKS are left to code translated
     // at run time.
@@ -45,6 +45,9 @@ const X86ShadowHost *x86_shadow_host(void);
 void *x86_shadow_allocate_bank(uintptr_t hint);
 // Points the cells at [from, to) from the bank's start to its empty header, which no key matches.
 void x86_shadow_empty_cells(unsigned char *bank, size_t from, size_t to);
+// Where the engine writes [address, address + size) of a bank's committed code
+// (X86ShadowHost.writable_code).
+unsigned char *x86_shadow_writable(void *address, size_t size);
 // Commits what a bank needs to hold `code` bytes of code and `cells` bytes of cells, in steps of
 // X86_CODE_COMMIT_STEP, given that [0, *committed_low) and the last *committed_high bytes are
 // committed already, and updates those; the gap between the two parts stays reserved only.
@@ -68,6 +71,10 @@ int x86_shadow_rel32(const unsigned char *site, uintptr_t site_address, uintptr_
 // is locked for writing (ExecHooks).
 void x86_shadow_lock_engine(void);
 void x86_shadow_unlock_engine(void);
+// Under the engine's lock: sleeps until x86_shadow_wake_locked (spurious wake-ups allowed), and
+// wakes the sleepers.
+void x86_shadow_wait_locked(void);
+void x86_shadow_wake_locked(void);
 
 // Images the guest maps (x86_64_image.c). The hook (ExecHooks.image_mapped) notes the image;
 // x86_shadow_translate_mapped, which needs no lock held, translates the noted images;
@@ -75,12 +82,15 @@ void x86_shadow_unlock_engine(void);
 void x86_shadow_image_mapped(const GuestCodeImage *image);
 void x86_shadow_translate_mapped(void);
 void x86_shadow_forget_mapped_locked(void);
+// Under the engine's lock: forgets the images x86_shadow_each_image lists (execve).
+void x86_shadow_forget_images_locked(void);
 
 // An image translated ahead of time: a bank of blocks translated from read-only code, and the
 // direct branches between them already linked. The records are those of a cached entry (the
-// format is x86_64_image.c's).
+// format is x86_64_image.c's), which name guest code by its offset from the image's start, so
+// that they hold wherever the image is.
 typedef struct {
-    uint64_t guest_rip;
+    uint64_t guest_offset; // the block's RIP, from the image's start
     uint64_t code_offset; // of the block's header, from the bank's start
     uint32_t guest_bytes;
     uint32_t code_bytes; // its header included
@@ -88,7 +98,7 @@ typedef struct {
 
 typedef struct {
     uint64_t site_offset; // of the linked `jmp rel32`, from the bank's start
-    uint64_t target_rip;
+    uint64_t target_offset; // the target block's RIP, from the image's start
     uint32_t target_bytes;
     int32_t orig_rel32; // what undoes the link
 } X86ImagePatch;
@@ -96,10 +106,14 @@ typedef struct {
 typedef struct {
     uint64_t start, end; // the image's code
     unsigned char *bank;
-    const X86ImageBlock *blocks; // by guest RIP, each in [start, end)
+    const X86ImageBlock *blocks; // by guest offset, each in [start, end)
     size_t block_count;
     const X86ImagePatch *patches;
     size_t patch_count;
+    // How the blocks were translated (X86TranslateRequest): position independent, with every
+    // RIP-relative operand rewritten when far_rip_relative. find_instruction translates a block
+    // again the same way.
+    int far_rip_relative;
     // Frees what blocks and patches point to, once the engine is done with them.
     void (*release)(void *owner);
     void *owner;
@@ -127,6 +141,9 @@ typedef struct {
 } X86BankUse;
 
 size_t x86_shadow_bank_count(void);
+// Whether an image translated ahead of time may take a bank of its own: it leaves the last ones
+// to code translated at run time.
+int x86_shadow_image_bank_free(void);
 // Adds use->base (X86_BANK_BYTES from host.allocate_code) as a bank with
 // use->code_bytes of code and use->cell_bytes of cells: commits that much memory, writes its
 // header and empties the cells. The code after the header is the caller's to fill.
@@ -134,5 +151,19 @@ size_t x86_shadow_bank_count(void);
 long x86_shadow_adopt_bank(const X86BankUse *use);
 
 X86ShadowStats *x86_shadow_stats_mut(void);
+
+// The system instructions (x86_64_system.c). x86_shadow_system carries out the one at guest_rip,
+// whose trap info is `info` (X86_TRAP_SYSTEM), on the guest registers in `state`, as Linux does for
+// a 64-bit process: the state then holds where the guest goes on (state->saved_rip), in its signal
+// handler if the instruction raised one. Needs no lock held.
+void x86_shadow_system(X86ThreadState *state, uint64_t guest_rip, uint64_t info);
+// A synchronous signal of the guest instruction at state->saved_rip: the host delivers it (the
+// state then holds the handler's registers), or the process ends of it when the host has no
+// safe points.
+void x86_shadow_raise(X86ThreadState *state, X86ShadowSignal signal);
+// The XSAVE components a thread state keeps (X86ThreadState.xsave_mask).
+uint64_t x86_shadow_xsave_mask(void);
+// Linux's PKRU for a new process: every protection key but 0 denies access.
+enum { X86_INIT_PKRU = 0x55555554 };
 
 #endif

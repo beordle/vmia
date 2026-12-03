@@ -414,7 +414,7 @@ int main(void) {
     CHECK_EQ(mm_find_free(&search, 0x10000, 0x100000, 2 * PAGE), 0x100000 - 2 * PAGE);
     CHECK_EQ(mm_record_map(&search, 0xf0000, 0x10000, RW), 0);
     CHECK_EQ(mm_find_free(&search, 0x10000, 0x100000, 2 * PAGE), 0xf0000 - 2 * PAGE);
-    search.stack = (GuestRegion){{0xe0000}, 0x10000, RW};
+    search.stack = (GuestRegion){.start = {0xe0000}, .size = 0x10000, .permissions = RW};
     CHECK_EQ(mm_find_free(&search, 0x10000, 0x100000, 2 * PAGE), 0xe0000 - 2 * PAGE);
     // A gap too small for the request is skipped.
     CHECK_EQ(mm_record_map(&search, 0xd0000, 0xf000, RW), 0);

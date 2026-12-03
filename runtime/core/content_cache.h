@@ -24,8 +24,8 @@ typedef struct ContentCache {
     int (*load)(const char *kind, const unsigned char key[32], const void **data, size_t *size, void **handle);
     void (*release)(void *handle);
     // Puts the `size` bytes at `offset` in a loaded entry at host address `address` (memory the
-    // caller reserved), readable, writable and executable and copy-on-write: the pages nothing
-    // writes stay shared with every process that maps the same entry. `offset` and `address` are
+    // caller reserved), read-execute and private: its pages stay shared with every process that
+    // maps the same entry. `offset` and `address` are
     // multiples of 64 KiB; what follows `size` up to the host's next page boundary is unspecified.
     // Returns 0, or -1 when it cannot. Optional: a host without it leaves the caller to copy.
     int (*map)(void *handle, uint64_t offset, void *address, size_t size);

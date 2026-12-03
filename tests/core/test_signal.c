@@ -699,9 +699,9 @@ static void check_ignored_routes(void) {
 int main(void) {
     check_queue();
     check_queue_concurrency();
-    stack_region = (GuestRegion){{(uint64_t)(uintptr_t)stack}, sizeof(stack), GUEST_READ | GUEST_WRITE};
+    stack_region = (GuestRegion){.start = {(uint64_t)(uintptr_t)stack}, .size = sizeof(stack), .permissions = GUEST_READ | GUEST_WRITE};
     stack_memory = (GuestMemory){.regions = &stack_region, .region_count = 1, .page_size = 4096};
-    region = (GuestRegion){{(uint64_t)(uintptr_t)guest}, sizeof(guest), GUEST_READ | GUEST_WRITE};
+    region = (GuestRegion){.start = {(uint64_t)(uintptr_t)guest}, .size = sizeof(guest), .permissions = GUEST_READ | GUEST_WRITE};
     memory = (GuestMemory){.regions = &region, .region_count = 1, .page_size = 4096};
     process = (KernelProcess){.machine = GUEST_X86_64, .memory = &memory};
     KernelTask task = {.process = &process};

@@ -8,8 +8,8 @@
 #
 #   ENTRY     the entry's directory, tests/snapshot-compat/ENTRY: lowercase letters, digits and '-',
 #             by convention COMMIT-WRITER-MODE (27c2880-linux-counter)
-#   MODE ARGUMENT   the guest: counter N, state, or names N (tests/linux/snapshot.c; state's file to
-#             wait for is the corpus's own)
+#   MODE ARGUMENT   the guest: counter N, state, names N, or shm (tests/linux/snapshot.c; the file
+#             that state and shm wait for is the corpus's own)
 #
 #   --writer linux|windows  the worker that freezes the guest (default linux); windows needs wine
 #   --expected-by linux|windows  the worker of the same build whose restore gives expected.out
@@ -56,7 +56,7 @@ if [ "$#" -lt 2 ] || [ "$#" -gt 3 ]; then
 fi
 entry=$1 mode=$2 argument=${3:-}
 case $entry in *[!a-z0-9-]*|'') printf 'add.sh: ENTRY takes lowercase letters, digits and -\n' >&2; exit 2 ;; esac
-case $mode in counter|names|state) ;; *) printf 'add.sh: MODE is counter, names or state\n' >&2; exit 2 ;; esac
+case $mode in counter|names|state|shm) ;; *) printf 'add.sh: MODE is counter, names, state or shm\n' >&2; exit 2 ;; esac
 dir=$here/$entry
 [ ! -e "$dir" ] || { printf 'add.sh: %s exists\n' "$dir" >&2; exit 1; }
 
@@ -94,7 +94,7 @@ egress= dns= go=
 case $mode in
     counter) ready='count 10' ;;
     names) ready='count 10' egress=socks5://127.0.0.1:9 dns='.test fake-ip:198.18.0.0/16' ;;
-    state)
+    state|shm)
         ready=ready
         go=$compat_guest_dir/$entry.go
         argument=$go

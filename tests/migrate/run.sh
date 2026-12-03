@@ -4,7 +4,8 @@
 # goes on in the Linux worker, with its count, its monotonic clock, its pid and tids, its pipes,
 # eventfd, timerfd, epoll instance and a thread blocked in read(), and a signal handler it was in,
 # whose frame keeps the layout of the CPU model it was saved with; and the fake-ip names it
-# resolved. A shared file mapping is refused.
+# resolved; and /dev/shm's files, with a shared mapping of one and an unlinked one still open and
+# mapped. A shared mapping of a host file is refused.
 #
 #   sh tests/migrate/run.sh OUT_DIR
 #
@@ -229,6 +230,35 @@ else
     fail_case "$name" "the Windows worker wrote no snapshot"
 fi
 
+# /dev/shm's files (SNAPSHOT_TMPFS): the restoring worker's /dev/shm gets them, and the shared
+# mappings and open files of them are theirs again.
+check_shm() { # name
+    if grep -qx PASSED "$out/$1.out"; then
+        passed=$((passed + 1))
+        printf '%s: ok\n' "$1"
+    else
+        fail_case "$1" "no line \"PASSED\""
+    fi
+}
+
+name=linux-to-windows-shm
+rm -f "$guest_dir/$name.go"
+if freeze_linux "$name" ready "$linux_worker" "$guest_dir/snapshot" shm "$guest_dir/$name.go"; then
+    touch "$guest_dir/$name.go"
+    restore_windows "$name" --mount "$root" && check_shm "$name"
+else
+    fail_case "$name" "the Linux worker wrote no snapshot"
+fi
+
+name=windows-to-linux-shm
+rm -f "$guest_dir/$name.go"
+if freeze_windows "$name" ready --mount "$root" "$(windows_path "$guest_dir/snapshot")" shm "$guest_dir/$name.go"; then
+    touch "$guest_dir/$name.go"
+    restore_linux "$name" && check_shm "$name"
+else
+    fail_case "$name" "the Windows worker wrote no snapshot"
+fi
+
 # The instance's fake-ip names (DNS_MAP): the egress is a SOCKS5 server that is never reached, since
 # the guest only resolves names. A restore without the rules is refused.
 egress=socks5://127.0.0.1:9
@@ -265,7 +295,7 @@ name=windows-shared-file
 if freeze_windows "$name" 'count 5' --mount "$root" "$(windows_path "$guest_dir/snapshot")" mapped "$guest_dir/$name.map"
 then
     fail_case "$name" "the Windows worker took a snapshot of a shared file mapping"
-elif ! grep -q 'a shared file mapping at 0x[0-9a-f]*: shared file mappings are not saved' "$out/$name-run.err"; then
+elif ! grep -q 'a shared file mapping at 0x[0-9a-f]*: only shared mappings of tmpfs files are saved' "$out/$name-run.err"; then
     fail_case "$name" "the Windows worker's refusal does not say why"
 elif ! grep -qx done "$out/$name-run.out"; then
     fail_case "$name" "the guest did not go on after the refusal"

@@ -3,6 +3,9 @@
 #
 # A line "include DIR" adds DIR to the include path of every build that uses
 # the section. Host sections use it to select host_sync_host.h (core/host_sync.h).
+#
+# A line "identity NAME DIR..." defines NAME, in every build that uses the section, as a hash of
+# the sources under the DIRs (runtime_identity in tools/sources.sh).
 
 [core]
 core/elf.c
@@ -84,12 +87,14 @@ core/sysvipc.c
 include host/posix
 host/darwin/host_sync.c
 host/posix/content_cache.c
+host/posix/host_memory.c
 
 [host-linux]
 include host/posix
 host/linux/host_sync.c
 host/linux/host_wake.c
 host/posix/content_cache.c
+host/posix/host_memory.c
 host/posix/host_file.c
 host/posix/host_events.c
 host/posix/dir_fs.c
@@ -98,6 +103,7 @@ host/posix/ipc.c
 [host-win32]
 include host/win32
 host/win32/host_sync.c
+host/win32/host_memory.c
 
 [arch-aarch64]
 arch/aarch64/shadow_emit.c
@@ -195,7 +201,11 @@ windows/worker.c
 [shadow-x86_64]
 engine/shadow/x86_64.c
 engine/shadow/x86_64_image.c
+engine/shadow/x86_64_system.c
 engine/shadow/x86_64_config.c
+# The translator's build identity, part of every AOT cache key (x86_64_image.c): the code an entry
+# holds, and the bank around it, depend on these sources and nothing else the build has.
+identity X86_TRANSLATOR_BUILD arch/x86_64 engine/shadow abi
 
 # AArch64 worker on the AArch64 shadow engine (windows/build_aarch64.sh).
 [windows-arm64]
@@ -211,3 +221,4 @@ linux/memory.c
 linux/program.c
 linux/thread.c
 linux/shadow.c
+linux/syscall_filter.c

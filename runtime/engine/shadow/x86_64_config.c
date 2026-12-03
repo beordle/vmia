@@ -10,8 +10,9 @@
 const char *x86_shadow_configure(const char *engine, const char *insn_policy, const char *cpu, X86ShadowMode *mode,
                                  X86InsnPolicy *policy, GuestCpuModel *model) {
     if (!engine || !*engine || !strcmp(engine, "aot")) *mode = X86_SHADOW_AHEAD_OF_TIME;
+    else if (!strcmp(engine, "aot-wait")) *mode = X86_SHADOW_AHEAD_OF_TIME_WAIT;
     else if (!strcmp(engine, "shadow")) *mode = X86_SHADOW_ON_DEMAND;
-    else return "the engine must be aot or shadow";
+    else return "the engine must be aot, aot-wait or shadow";
     const char *message = x86_insn_policy_parse(insn_policy, policy);
     if (message) return message;
     int baseline = cpu && *cpu ? guest_cpu_baseline_parse(GUEST_X86_64, cpu)
