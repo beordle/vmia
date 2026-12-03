@@ -6,11 +6,11 @@
 // instruction whose feature the guest's CPU model (abi/cpu_model.h) has or lacks is shared
 // (guest_isa_action).
 //
-// The check runs once per instruction when a block is translated (shadow and AOT alike), never
-// when translated code runs, and depends only on the guest's model: an instruction the model
-// lacks raises SIGILL (ILL_ILLOPN, at the instruction, with the guest's registers) as on a CPU
-// without it, on every host. So a guest started with a named baseline behaves the same on any
-// machine it is moved to. The `host` baseline enforces nothing and skips the lookup.
+// The check runs once per instruction when a block is translated, never when translated code
+// runs, and depends only on the guest's model: an instruction the model lacks raises SIGILL
+// (ILL_ILLOPN, at the instruction, with the guest's registers) as on a CPU without it, on every
+// host. So a guest started with a named baseline behaves the same on any machine it is moved to.
+// The `host` baseline enforces nothing and skips the lookup.
 //
 // Where the host lacks a feature the guest's model has, the engine can make up for some of them
 // (x86_isa_translator.emulated): the translator sends such an instruction to a slow-path helper

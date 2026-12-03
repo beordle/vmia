@@ -314,8 +314,7 @@ static _Noreturn void end_instance(int status) {
         after = ids[count - 1] + 1;
     }
     // The instance's processes are all in the broker's host process group (the guest's groups are
-    // the process table's); a process of the engine's that outlives its worker to finish its
-    // translations for the cache leaves it (linux/shadow.c, run_apart), and is not waited for.
+    // the process table's).
     while (waitpid(0, NULL, __WALL) > 0 || errno == EINTR) {}
     if (WIFSIGNALED(status)) {
         int signal = WTERMSIG(status);
