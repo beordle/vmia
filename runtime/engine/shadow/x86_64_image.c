@@ -349,7 +349,7 @@ static const X86ImageBlock *build_block(Build *build, uint64_t guest_rip, X86Tra
     x86_shadow_empty_cells(build->bank, X86_BANK_BYTES - build->cell_bytes - cell_bytes,
                            X86_BANK_BYTES - build->cell_bytes);
     build->cell_bytes += cell_bytes;
-    memcpy(dst, res->code, res->code_bytes);
+    memcpy(x86_shadow_writable(dst, res->code_bytes), res->code, res->code_bytes);
     free(res->code);
     res->code = NULL;
     build->code_bytes += code_bytes;
@@ -369,7 +369,7 @@ static void link_built(Build *build, uint64_t site_offset, uint64_t target_rip) 
     build->patches[build->patch_count++] = (X86ImagePatch){.site_offset = site_offset,
                                                            .target_offset = target_rip - build->start,
                                                            .target_bytes = target->guest_bytes, .orig_rel32 = orig_rel};
-    memcpy(site + 1, &rel, 4);
+    memcpy(x86_shadow_writable(site + 1, 4), &rel, 4);
 }
 
 static int by_guest_offset(const void *a, const void *b) {
@@ -389,7 +389,6 @@ static void free_build(Build *build) {
 // links the direct branches between them. Returns 0 with at least one block, ordered by guest
 // offset, or -1 with nothing to free.
 static int build_image(const GuestCodeImage *image, const CodeCopy *copy, Build *build) {
-    const X86ShadowHost *host = x86_shadow_host();
     *build = (Build){.copy = copy, .start = image->start, .code_bytes = X86_BANK_HEADER_BYTES};
     build->bank = x86_shadow_allocate_bank((uintptr_t)image->start);
     if (!build->bank) return -1;
@@ -398,7 +397,6 @@ static int build_image(const GuestCodeImage *image, const CodeCopy *copy, Build 
     uint64_t distance = (uintptr_t)build->bank > image->start ? (uintptr_t)build->bank - image->start
                                                                : image->start - (uintptr_t)build->bank;
     build->far_rip_relative = distance > (UINT64_C(1) << 30);
-    if (!host->commit_code) build->committed_low = X86_BANK_BYTES; // committed from the start
     AddressList work = {0}, sites = {0}, targets = {0};
     for (size_t i = 0; i < image->entry_count; ++i)
         if (code_at(copy, image->entries[i])) list_push(&work, image->entries[i]);
@@ -538,6 +536,10 @@ static int relocate(unsigned char *bank, const ImageHeader *header, const X86Ima
                     const uint32_t *relocations, uint64_t guest_start) {
     uint64_t guest_delta = guest_start - header->guest_start, bank_delta = (uintptr_t)bank - header->bank_address;
     if (!guest_delta && !bank_delta) return 0;
+    // Every block's header changes, so every page of the code does: all of it through the writable
+    // view (a cache entry's pages become this process's own).
+    unsigned char *code = bank;
+    bank = x86_shadow_writable(code, (size_t)header->code_bytes);
     for (uint64_t i = 0; i < header->relocation_count; ++i) {
         unsigned char *at = bank + (relocations[i] >> 2);
         switch (relocations[i] & 3) {
@@ -567,8 +569,12 @@ static int relocate(unsigned char *bank, const ImageHeader *header, const X86Ima
 static unsigned char *place_entry(const GuestCodeImage *image, const ImageHeader *header, const unsigned char *data,
                                   void *handle) {
     const X86ShadowHost *host = x86_shadow_host();
-    unsigned char *bank = host->allocate_code((uintptr_t)(header->bank_address + (image->start - header->guest_start)),
-                                              X86_BANK_BYTES);
+    // The same bound as x86_shadow_allocate_bank's: a host can place a bank above the user address
+    // space when asked to (wine maps a section view there on a host with 5-level paging), where it
+    // cannot be committed.
+    uint64_t hint = header->bank_address + (image->start - header->guest_start);
+    unsigned char *bank = hint < UINT64_C(0x00007fff00000000) ? host->allocate_code((uintptr_t)hint, X86_BANK_BYTES)
+                                                               : NULL;
     if (!bank) bank = x86_shadow_allocate_bank((uintptr_t)image->start);
     if (!bank) return NULL;
     int placed;
@@ -576,11 +582,11 @@ static unsigned char *place_entry(const GuestCodeImage *image, const ImageHeader
         placed = !host->cache->map(handle, header->code_offset, bank, (size_t)header->code_bytes);
     } else {
         // The bank's header is this process's own (x86_shadow_adopt_bank writes it); the blocks follow.
-        size_t low = host->commit_code ? 0 : X86_BANK_BYTES, high = 0;
+        size_t low = 0, high = 0, size = (size_t)header->code_bytes - X86_BANK_HEADER_BYTES;
         placed = !x86_shadow_commit(bank, &low, &high, (size_t)header->code_bytes, 0);
         if (placed)
-            memcpy(bank + X86_BANK_HEADER_BYTES, data + header->code_offset + X86_BANK_HEADER_BYTES,
-                   (size_t)header->code_bytes - X86_BANK_HEADER_BYTES);
+            memcpy(x86_shadow_writable(bank + X86_BANK_HEADER_BYTES, size),
+                   data + header->code_offset + X86_BANK_HEADER_BYTES, size);
     }
     const X86ImageBlock *blocks = (const X86ImageBlock *)(data + sizeof(*header));
     const uint32_t *relocations = (const uint32_t *)((const X86ImagePatch *)(blocks + header->block_count) +
