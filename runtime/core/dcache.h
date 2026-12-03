@@ -1,7 +1,7 @@
 #ifndef ELF_RUNTIME_CORE_DCACHE_H
 #define ELF_RUNTIME_CORE_DCACHE_H
 
-// The directory entry cache (refactor/17-path-resolution.md): what kernel_path_resolve
+// The directory entry cache (refactor/18-path-resolution.md): what kernel_path_resolve
 // (core/fs.c) learned of each name it looked up, as Linux's dcache keeps it, so that walking the
 // same path again asks no file system anything.
 //

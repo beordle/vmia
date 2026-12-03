@@ -268,7 +268,7 @@ for engine in shadow aot; do
 done
 expect confined-root-missing 125 env ELFRUN_ROOT=$root "$worker" "$out/smoke"
 
-# Path resolution and its cache (runtime/refactor/17-path-resolution.md) under each policy of a
+# Path resolution and its cache (runtime/refactor/18-path-resolution.md) under each policy of a
 # confined root: what the guest changes is seen at once, by its other processes too. With
 # revalidate, a change made outside the instance is seen too.
 for engine in shadow aot; do

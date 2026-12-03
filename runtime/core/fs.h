@@ -14,7 +14,7 @@
 // holds (readlink). A file system with a lookup operation is asked by node, as Linux's
 // inode_operations.lookup: "this name in this directory", one call per component, from the
 // directory node the previous component produced; its answers are kept in the directory entry
-// cache (core/dcache.h, refactor/17-path-resolution.md) as far as its cache policy allows, and
+// cache (core/dcache.h, refactor/18-path-resolution.md) as far as its cache policy allows, and
 // search permission is checked against the attributes the lookup returned. Without one it is
 // asked by path (KernelFsOps.stat without following). A link's target goes on from the directory
 // that holds it, or from the guest's root when it is absolute, through whatever mounts it
