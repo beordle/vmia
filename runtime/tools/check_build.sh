@@ -36,6 +36,11 @@
 #    is restored by this build's Linux x86-64 worker and, under wine, its Windows x64 shadow worker,
 #    and goes on as it did (runtime/refactor/11-snapshot.md, "黄金快照"). Runs after M, with M's
 #    workers. Needs an x86-64 Linux host; without wine, the Linux worker alone.
+# P  performance gate (tests/perf/bench.py gate): a fixed subset of the benchmark suite, native
+#    and the Linux worker's engines, each case's ratio to native compared with
+#    tests/perf/baseline/linux-x86_64.json; fails above 1.75x the baseline ratio after a retry,
+#    warns above 1.25x. Skipped where L is, and when not root (native cases run in a chroot).
+#    Not in the default set: run it with --only P (tests/perf/README.md says why).
 #
 # Environment:
 #   ZIG        zig executable (default: zig on PATH). Version 0.15.2 is known to work:
@@ -47,7 +52,8 @@
 #   WINE       wine executable for checks S, N, M and R (default: wine on PATH); WINEPREFIX as for wine
 #   MIGRATE_ROOTFS  an Alpine root directory: check M also moves a busybox shell (tests/migrate/run.sh)
 #   JOBS       how many checks run at once (default: the CPU count; 1 runs them one by one). The
-#              build checks run first, then L, S, N and M, then R; each verdict line ends with its time
+#              build checks run first, then L, S, N and M, then R, then P alone; each verdict
+#              line ends with its time
 set -eu
 
 runtime=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
@@ -392,10 +398,31 @@ check_R() {
     fi
 }
 
-# The checks run in three stages, each check of a stage in parallel: first those that only build or
+check_P() {
+    if [ "$(uname -s)" != Linux ] || [ "$(uname -m)" != x86_64 ]; then
+        skip P "needs an x86-64 Linux host"
+    elif [ "$(id -u)" != 0 ]; then
+        skip P "needs root"
+    elif ! command -v python3 >/dev/null 2>&1; then
+        skip P "python3 not found"
+    elif need_zig P; then
+        if ZIG="$zig" CC="$cc" python3 "$runtime/../tests/perf/bench.py" gate --out "$out/P" >"$out/P.log" 2>&1; then
+            grep '^gate: \(warning\|improved\)' "$out/P.log" | sed 's/^/  /' || true
+            pass P
+        else
+            grep '^gate: ' "$out/P.log" | sed 's/^/    /'
+            tail -n 20 "$out/P.log" | grep -v '^gate: ' | sed 's/^/    /'
+            fail P "performance gate"
+        fi
+    fi
+}
+
+# The checks run in stages, each check of a stage in parallel: first those that only build or
 # run unit tests, then those that run guest programs (L, S, N, M), so that the guests' timeouts do
-# not compete with the builds for the CPU, then R, which restores with M's workers. JOBS bounds how many run at once (default: the CPU count;
-# JOBS=1 runs them one after another). Each check writes its report to $out/<check>.report; the
+# not compete with the builds for the CPU, then R, which restores with M's workers, and last the
+# performance gate (P) on its own, since it measures. JOBS bounds how many run at once (default:
+# the CPU count; JOBS=1 runs them one after another). Each check writes its report to
+# $out/<check>.report; the
 # reports are printed in the order below as their stage ends, with how long each check took.
 jobs=${JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)}
 now() { date +%s; }
@@ -446,6 +473,8 @@ run_stage L S N M
 report_stage L S N M
 run_stage R
 report_stage R
+run_stage P
+report_stage P
 if [ -n "$failed" ]; then
     printf 'failed checks:%s [%ss]\n' "$failed" "$(( $(now) - started ))"
     exit 1
