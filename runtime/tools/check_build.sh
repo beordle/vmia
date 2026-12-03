@@ -1,13 +1,20 @@
 #!/bin/sh
 # Build checks that run on any Linux machine. Every refactoring step must pass them.
 #
-#   sh runtime/tools/check_build.sh [--full | --only A,B,...] [OUT_DIR]
+#   sh runtime/tools/check_build.sh [--full | --all-quick | --only A,B,...] [OUT_DIR]
 #
-# Two levels. The default is the development check, run on every change: everything builds on
+# Levels. The default checks what the changes call for: the letters that the table "scenarios"
+# below gives the paths changed since the merge base with CHECK_BASE (committed or not, and new
+# files), with one line that says which letters and for which paths; a path the table does not
+# know checks the development level. --all-quick is the development level: everything builds on
 # every host (A B C D G W), the unit tests pass (E X), the Linux worker runs its guests (L), and
-# the golden snapshots restore (R); about a minute. --full adds the slow checks that run guests
-# under wine (S N M): run it when merging into the main branch, or for a change to the Windows
-# worker, networking or snapshots. --only picks letters.
+# the golden snapshots restore (R). --full adds the slow checks that run guests under wine (S N M);
+# CI runs it, and it is the level for merging into the main branch.
+# --only picks letters.
+#
+# Every C compilation goes through a cache of objects that all runs share (tools/objects.sh:
+# keyed on the compiler, its arguments and the preprocessed source), and every zig through zig's
+# own cache (ZIG_GLOBAL_CACHE_DIR): a second run recompiles only what changed.
 #
 # A  core/ compiles with the host C compiler (Linux)
 # B  core/, display/, arch/aarch64/ and macos/ compile for aarch64-macos (zig)
@@ -49,6 +56,9 @@
 #              tools/macos-sdk-stubs for the few SDK headers zig does not ship
 #   WINE       wine executable for checks S, N, M and R (default: wine on PATH); WINEPREFIX as for wine
 #   MIGRATE_ROOTFS  an Alpine root directory: check M also moves a busybox shell (tests/migrate/run.sh)
+#   CHECK_BASE the branch the default level compares with (default: origin/claude/wonderful-gates-ph48lt)
+#   VMIA_OBJECT_CACHE  the cache of objects (default: ~/.cache/vmia/objects; off turns it off)
+#   BUILD_JOBS how many compilations one build runs at once (default: the CPU count)
 #   JOBS       how many checks run at once (default: the CPU count; 1 runs them one by one). The
 #              build checks run first, then L, S, N and M, then R, then P alone; each verdict
 #              line ends with its time
@@ -57,16 +67,101 @@ set -eu
 runtime=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 quick=ABCDEGWXLR
 full=ABCDEGWXLSNMR
-only=$quick
+
+# What a changed path makes the default level check: the first pattern that matches it decides,
+# "*" being the development level (--all-quick) and "-" none. Patterns are the shell's, on paths
+# relative to the repository; a path that none matches checks the development level. The letters
+# follow the builds' sections (sources.txt) and what each test script reads. A header counts for
+# every build that can include it: abi/ and core/ include headers of arch/ and engine/, and every
+# build has core/, so those headers check everything.
+scenarios='
+*.md                                -
+runtime/refactor/*                  -
+.github/*                           -
+tests/elf-runtime/*                 -
+tests/perf/*                        -
+runtime/cli/*                       -
+runtime/tools/macos-sdk-stubs/*     BG
+runtime/tools/wine_smoke.sh         S
+runtime/core/snapshot*              *M
+runtime/core/*                      *
+runtime/abi/*                       *
+runtime/arch/*.h                    *
+runtime/arch/x86_64/*               CLRX
+runtime/arch/aarch64/*              BDGX
+runtime/engine/*.h                  *
+runtime/engine/*                    CLR
+runtime/host/posix/*                ABEGLR
+runtime/host/linux/*                AELR
+runtime/host/darwin/*               BG
+runtime/host/win32/*                CDWS
+runtime/linux/*                     LR
+runtime/windows/build.py            CS
+runtime/windows/snapshot*           CDWSRM
+runtime/windows/*                   CDWS
+runtime/macos/*                     BG
+runtime/display/*                   B
+tests/core/*                        EX
+tests/arch/*                        X
+tests/windows/*                     WS
+tests/linux/net.c                   LN
+tests/linux/loopback.c              LN
+tests/linux/*                       L
+tests/net/*                         LN
+tests/migrate/*                     M
+tests/snapshot-compat/*             R
+'
+
+# The default level: the letters that the changes since the merge base with CHECK_BASE (default:
+# origin/claude/wonderful-gates-ph48lt) call for, committed or not, with the files git does not
+# track yet. Sets only, and prints one line that says which letters and for which paths.
+choose_by_changes() {
+    base_ref=${CHECK_BASE:-origin/claude/wonderful-gates-ph48lt}
+    top=$(CDPATH= cd -- "$runtime/.." && pwd)
+    if ! base=$(cd "$top" && git merge-base HEAD "$base_ref" 2>/dev/null); then
+        only=$quick
+        printf 'checks: %s (no merge base with %s; set CHECK_BASE)\n' "$only" "$base_ref"
+        return
+    fi
+    changed=$(cd "$top" && { git diff --name-only "$base" && git ls-files --others --exclude-standard; } | sort -u)
+    only= why=
+    for path in $changed; do
+        letters='*' pattern='(unlisted)'
+        # The table's lines are two words each, and its patterns stay patterns.
+        set -f
+        # shellcheck disable=SC2086
+        set -- $scenarios
+        set +f
+        while [ "$#" -ge 2 ]; do
+            # shellcheck disable=SC2254 # the table holds patterns
+            case $path in $1) pattern=$1 letters=$2; break ;; esac
+            shift 2
+        done
+        [ "$pattern" != '(unlisted)' ] || pattern=$path
+        case $letters in -) continue ;; \**) letters="$quick${letters#\*}" ;; esac
+        only="$only$letters"
+        case " $why " in *" $pattern "*) ;; *) why="$why $pattern" ;; esac
+    done
+    only=$(printf '%s' "$only" | fold -w1 | sort -u | tr -d '\n')
+    if [ -z "$changed" ]; then
+        printf 'checks: none, nothing changed since %s (--all-quick or --full check anyway)\n' "$base_ref"
+    else
+        printf 'checks: %s, for what changed since %s:%s\n' "${only:-none}" "$base_ref" "$why"
+    fi
+}
+
+only=
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --full) only=$full; shift ;;
+        --all-quick) only=$quick; shift ;;
         --only) only=$(printf '%s' "$2" | tr -d ', '); shift 2 ;;
         -h|--help) sed -n '2,/^set -eu/{/^set -eu/!p}' "$0"; exit 0 ;;
         -*) printf 'unknown option: %s\n' "$1" >&2; exit 2 ;;
         *) break ;;
     esac
 done
+[ -n "$only" ] || choose_by_changes
 if [ "$#" -gt 0 ]; then
     out=$1
     mkdir -p "$out"
@@ -80,6 +175,8 @@ cc=${CC:-cc}
 failed=
 
 . "$runtime/tools/sources.sh"
+. "$runtime/tools/objects.sh"
+objects_init "$runtime"
 
 want() { case "$only" in *"$1"*) return 0 ;; esac; return 1; }
 pass() { printf 'check %s: ok\n' "$1"; }
@@ -101,16 +198,18 @@ known() { # check path -> prints reason or nothing
     printf '%s\n' "$known_failures" | awk -F: -v c="$1" -v p="$2" '$1 == c && $2 == p { sub(/^[^:]*:[^:]*:/, ""); print }'
 }
 
-# compile_each CHECK LOG_DIR COMMAND... -- FILES : compile each file separately so one
-# failure does not hide the others; known failures are reported but tolerated.
+# compile_each CHECK DIR COMMAND... : compiles each of $files separately, many at once and through
+# the shared cache of objects (tools/objects.sh), so that one failure does not hide the others;
+# known failures are reported but tolerated.
 compile_each() {
     check=$1; dir=$2; shift 2
-    mkdir -p "$dir"
+    # shellcheck disable=SC2086 # one path per word; paths contain no spaces
+    objects_compile "$dir" "$@" -- $files >/dev/null || :
     errors=0
     for file in $files; do
         rel=${file#"$runtime"/}
-        log="$dir/$(printf '%s' "$rel" | tr / _).log"
-        if "$@" -c "$file" -o "$log.o" >"$log" 2>&1; then
+        object=$(objects_name "$dir" "$file")
+        if [ ! -f "${object%.o}.failed" ]; then
             if [ -n "$(known "$check" "$rel")" ]; then
                 printf '  %s: listed as a known failure but compiles now; remove it from known_failures\n' "$rel"
                 errors=$((errors + 1))
@@ -121,7 +220,7 @@ compile_each() {
                 printf '  %s: known failure (%s)\n' "$rel" "$reason"
             else
                 printf '  %s: error\n' "$rel"
-                sed 's/^/    /' "$log" | head -n 20
+                sed 's/^/    /' "${object%.o}.log" | head -n 20
                 errors=$((errors + 1))
             fi
         fi

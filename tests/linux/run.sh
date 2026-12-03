@@ -52,15 +52,36 @@ sh "$runtime/linux/build.sh" "$out"
 "${CC:-cc}" -O1 "$here/loopback.c" -o "$out/loopback_host"
 # Credentials, ownership and permissions (runtime/refactor/15-credentials.md).
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/cred.c" -o "$out/cred"
+# A program that loads a library with dlopen, and two builds of the library that differ in a value.
+"${CC:-cc}" -O1 "$here/dlopen.c" -o "$out/dlopen" -ldl
+for value in 1 2; do
+    "${CC:-cc}" -O1 -shared -fPIC -DLIBRARY_VALUE="$value" "$here/dlopen.c" -o "$out/libdlopen-$value.so"
+done
+# A program built for x86-64-v3.
+"${CC:-cc}" -O3 -march=x86-64-v3 "$here/march.c" -o "$out/march_v3"
+# Snapshots, FUSE and AF_UNIX sockets in the guest.
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/snapshot.c" -o "$out/snapshot"
+"${CC:-cc}" -O1 -pthread "$here/snapshot.c" -o "$out/snapshot_dynamic"
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/fuse.c" -o "$out/fuse"
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/unix.c" -o "$out/unix"
 # The instance broker in real host processes, against core/ and the broker alone.
 . "$runtime/tools/sources.sh"
-# shellcheck disable=SC2046 # one path or flag per word; paths contain no spaces
-"${CC:-cc}" -std=c11 -D_GNU_SOURCE -O1 -Wall -Wextra -Werror -I "$runtime" \
-    $(runtime_cflags "$runtime" core host-linux abi-x86_64) $(runtime_sources "$runtime" core host-linux abi-x86_64) \
-    "$runtime/linux/broker.c" "$runtime/linux/host_process.c" "$here/broker.c" -lpthread -o "$out/broker"
+. "$runtime/tools/objects.sh"
+objects_init "$runtime"
+broker_sources="$(runtime_sources "$runtime" core host-linux abi-x86_64) $runtime/linux/broker.c $runtime/linux/host_process.c $here/broker.c"
+# shellcheck disable=SC2046,SC2086 # one path or flag per word; paths contain no spaces
+if ! objects=$(objects_compile "$out/broker-obj" "${CC:-cc}" -std=c11 -D_GNU_SOURCE -O1 -Wall -Wextra -Werror -I "$runtime" \
+        $(runtime_cflags "$runtime" core host-linux abi-x86_64) -- $broker_sources); then
+    # shellcheck disable=SC2086
+    objects_failed "$out/broker-obj" $broker_sources
+    exit 1
+fi
+# shellcheck disable=SC2086
+"${CC:-cc}" $objects -lpthread -o "$out/broker"
 fi
 worker=$built/elfrun-linux
 
+# Every program is built before any part starts: the parts only run them.
 # The run that built starts the parts, each in its own directory and with its own cache, and reports
 # them together.
 if [ -z "$part" ] && [ "${LINUX_TEST_PARTS:-}" != all ]; then
@@ -196,7 +217,6 @@ done
 # A library the program loads with dlopen is translated when the dynamic linker maps it: none of its
 # blocks waits for its first run, not even one only a pointer reaches. The next run loads it from
 # the cache, and a library of the same name and address with other contents is another entry.
-"${CC:-cc}" -O1 "$here/dlopen.c" -o "$out/dlopen" -ldl
 # Checks that the last run of test NAME mapped the library at the image whose state is STATE, and
 # translated none of its blocks at run time.
 expect_library() { # name state
@@ -221,7 +241,7 @@ expect_library() { # name state
 fresh_cache dlopen
 for round in 1-translate 1-load 2-translate 2-load; do
     value=${round%-*}
-    "${CC:-cc}" -O1 -shared -fPIC -DLIBRARY_VALUE="$value" "$here/dlopen.c" -o "$out/libdlopen.so"
+    cp "$out/libdlopen-$value.so" "$out/libdlopen.so"
     [ "${round#*-}" = translate ] && state='translated ahead of time' || state='loaded from the cache'
     test_name=aot-dlopen-$round
     expect "$test_name" 0 env ELFRUN_ENGINE=aot-wait ELFRUN_SHADOW_TRACE=1 "$worker" "$out/dlopen" "$out/libdlopen.so"
@@ -617,7 +637,6 @@ done
 # The instruction set (arch/x86_64/insn_isa.h): a named baseline is the guest's, whatever the host
 # has. What it lacks raises SIGILL at the instruction, with the registers before it; LZCNT is BSR
 # on a CPU without it. The x86-64-v3 cases need a host that has x86-64-v3.
-"${CC:-cc}" -O3 -march=x86-64-v3 "$here/march.c" -o "$out/march_v3"
 host_v3=0
 env ELFRUN_CPU=x86-64-v3 "$worker" "$out/smoke" exit 0 >/dev/null 2>&1 && host_v3=1
 for engine in shadow aot; do
@@ -733,8 +752,6 @@ fi
 # Snapshots (runtime/refactor/11-snapshot.md): a guest is snapshotted through its control FIFO,
 # killed, and restored in a new worker, where it goes on. Each runs on a named CPU baseline, which
 # a snapshot needs.
-"$zig" cc -target x86_64-linux-musl -O1 -static "$here/snapshot.c" -o "$out/snapshot"
-"${CC:-cc}" -O1 -pthread "$here/snapshot.c" -o "$out/snapshot_dynamic"
 # Waits up to 10 seconds for a line matching PATTERN in FILE.
 wait_line() { # file pattern
     tries=0
@@ -840,7 +857,6 @@ expect_line "$test_name-no-overlay" stderr '.*/ is not a file system of kind ove
 
 # FUSE inside the guest (refactor/12-fuse.md): a raw-protocol daemon and its clients, all guest
 # processes; the host's FUSE is never used.
-"$zig" cc -target x86_64-linux-musl -O1 -static "$here/fuse.c" -o "$out/fuse"
 for engine in shadow aot; do
     expect "$engine-fuse" 0 env ELFRUN_ENGINE=$engine "$worker" "$out/fuse" all
     expect_line "$engine-fuse" stdout PASSED
@@ -856,7 +872,6 @@ done
 # AF_UNIX sockets (refactor/14-unix-sockets.md): the instance's own, in its shared memory. The
 # program's expectations are Linux's: checked on the host kernel first. The ping-pong prints the
 # latency and throughput of a socketpair stream between two processes.
-"$zig" cc -target x86_64-linux-musl -O1 -static "$here/unix.c" -o "$out/unix"
 expect unix-host 0 "$out/unix" all
 for engine in shadow aot; do
     expect "$engine-unix" 0 env ELFRUN_ENGINE=$engine "$worker" "$out/unix" all
