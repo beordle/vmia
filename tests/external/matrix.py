@@ -192,6 +192,13 @@ def time_limit(cases, natives, multiplier):
     return seconds * multiplier + HARD_TIMEOUT_MARGIN
 
 
+def judge_completed(bridge, case, completed):
+    """The suite's result for a case, or crash when the runner stopped it for a limit."""
+    if completed.stopped:
+        return common.CaseResult('crash', f'runner: {completed.stopped}')
+    return bridge.result(case, completed)
+
+
 def run_case(bridge, backend, stage, case, multiplier, natives):
     """Runs one case alone. Returns (Completed, CaseResult)."""
     scratch = stage.scratch(backend.cell)
@@ -199,7 +206,7 @@ def run_case(bridge, backend, stage, case, multiplier, natives):
     fields = backends.execute(backend.launch(stage.root, invocation), scratch,
                               time_limit([case], natives, multiplier))
     completed = common.Completed(**fields)
-    result = bridge.result(case, completed)
+    result = judge_completed(bridge, case, completed)
     if result.status == 'pass':
         shutil.rmtree(scratch, ignore_errors=True)
     return completed, result
@@ -214,11 +221,12 @@ def run_batch(bridge, backend, stage, cases, multiplier, natives):
     invocation = bridge.batch_invocation(cases, layout(backend, stage, scratch), multiplier)
     fields = backends.execute(backend.launch(stage.root, invocation), scratch,
                               time_limit(cases, natives, multiplier))
-    parts = bridge.split(cases, common.Completed(**fields))
+    # A batch the runner stopped decides nothing: each case runs again alone.
+    parts = {} if fields['stopped'] else bridge.split(cases, common.Completed(**fields))
     outcomes = {}
     for case in cases:
         if case.id in parts:
-            outcomes[case.id] = (parts[case.id], bridge.result(case, parts[case.id]))
+            outcomes[case.id] = (parts[case.id], judge_completed(bridge, case, parts[case.id]))
         else:
             outcomes[case.id] = run_case(bridge, backend, stage, case, multiplier, natives)
     if all(result.status == 'pass' for _, result in outcomes.values()):

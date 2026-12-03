@@ -51,6 +51,7 @@ class Completed:
     stdout: bytes
     stderr: bytes
     duration: float
+    stopped: str = ''        # the limit the runner stopped the case for (backends.execute), or ''
 
 
 @dataclass(frozen=True)
