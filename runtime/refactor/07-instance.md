@@ -120,9 +120,12 @@ terminal job control are operations on the same records now) and `host/posix/hos
 out, 64 controlling-terminal records and 1024 process/thread records of 96 bytes each
 (`KernelPidRecord`: id, thread group, parent, process group, session, terminal, state, kind,
 exit signal, flags, wait status, an event counter, uid, host process and host thread, user and
-system time, start time, `comm`). Nothing in it is a pointer, so it works mapped at any address
-in any process, and the bytes are the snapshot: `kernel_ptable_check` accepts a copy whose
-header matches. Ids run from 1 to 32767, then wrap to 300, skipping any id still in use as a
+system time, start time, `comm`), and beside each slot what its process runs
+(`KernelPidProgram`: the executable's path and the command line, 256 bytes each), which the
+process publishes at its start and at each `execve` and a fork inherits; other processes'
+`/proc/<pid>` reads it there rather than from that process's memory. Nothing in it is a pointer,
+so it works mapped at any address in any process, and the bytes are the snapshot:
+`kernel_ptable_check` accepts a copy whose header matches (version 2 since the program array). Ids run from 1 to 32767, then wrap to 300, skipping any id still in use as a
 pid, tid, process group or session. A record is looked up from slot `id & 1023`, with a scan
 when that slot holds another.
 

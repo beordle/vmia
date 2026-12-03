@@ -133,7 +133,36 @@ typedef enum {
     GUEST_GETPEERNAME, GUEST_SENDTO, GUEST_RECVFROM, GUEST_SHUTDOWN, GUEST_SETSOCKOPT, GUEST_GETSOCKOPT,
     GUEST_SOCKETPAIR, GUEST_SENDMSG, GUEST_RECVMSG,
     GUEST_TRUNCATE,
+    // mount(2) and umount2(2), with Linux's arguments.
+    GUEST_MOUNT, GUEST_UMOUNT,
+    // setxattr, getxattr, listxattr and removexattr with Linux's arguments, and in args[5] how
+    // the file is named (GUEST_XATTR_*): their l* and f* forms are the same operations.
+    GUEST_SETXATTR, GUEST_GETXATTR, GUEST_LISTXATTR, GUEST_REMOVEXATTR,
+    // Test-only (GUEST_TEST_IOCTL_*): args[0] GUEST_TEST_HOST_HANDLE answers the host handle of
+    // descriptor args[1]; GUEST_TEST_IMPORT imports host handle args[3] of guest process args[2]
+    // (Instance.import_handle) as a new descriptor. A worker that does not enable it answers
+    // -ENOSYS, and the ioctl goes to the file as any other.
+    GUEST_TEST_HANDLE,
 } GuestOperation;
+
+enum { GUEST_XATTR_PATH, GUEST_XATTR_LINK, GUEST_XATTR_FD };
+
+// The ioctl requests that reach GUEST_TEST_HANDLE, on any descriptor, where the worker enables it
+// (the Linux worker with ELFRUN_TEST_HOOKS=1, the Windows engine-test build): what lets the guest
+// tests reach the instance broker (core/broker.h) before a system call uses it.
+//   ioctl(fd, GUEST_TEST_IOCTL_HOST_HANDLE): fd's host handle (a file descriptor, a HANDLE value)
+//   ioctl(any, GUEST_TEST_IOCTL_IMPORT, &request): a new descriptor, close-on-exec
+enum {
+    GUEST_TEST_IOCTL_HOST_HANDLE = 0x564d4901,
+    GUEST_TEST_IOCTL_IMPORT = 0x564d4902,
+    GUEST_TEST_HOST_HANDLE = 0,
+    GUEST_TEST_IMPORT = 1,
+};
+typedef struct {
+    int32_t pid;     // the guest process that holds the handle
+    int32_t reserved;
+    int64_t handle;  // its host handle there
+} GuestTestImport;
 
 enum {
     TRACE_CAT_SYS  = 1u << 0,

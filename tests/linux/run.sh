@@ -33,6 +33,12 @@ worker=$out/elfrun-linux
 # The loopback and identity program, for the guest, and for the host to play a host process outside the instance.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/loopback.c" -o "$out/loopback"
 "${CC:-cc}" -O1 "$here/loopback.c" -o "$out/loopback_host"
+# The instance broker in real host processes, against core/ and the broker alone.
+. "$runtime/tools/sources.sh"
+# shellcheck disable=SC2046 # one path or flag per word; paths contain no spaces
+"${CC:-cc}" -std=c11 -D_GNU_SOURCE -O1 -Wall -Wextra -Werror -I "$runtime" \
+    $(runtime_cflags "$runtime" core host-linux abi-x86_64) $(runtime_sources "$runtime" core host-linux abi-x86_64) \
+    "$runtime/linux/broker.c" "$here/broker.c" -lpthread -o "$out/broker"
 
 # Translated images go to a cache of this run's own, which starts empty.
 rm -rf "$out/cache"
@@ -76,7 +82,8 @@ for engine in shadow aot; do
     run() { env ELFRUN_ENGINE=$engine "$@"; }
     for program in smoke smoke_pie smoke_dynamic; do
         test_name=$engine-$program
-        expect "$test_name" 0 run SMOKE_ENV=yes "$worker" "$out/$program"
+        # The broker checks import a sibling's descriptor through the worker's test-only ioctls.
+        expect "$test_name" 0 run SMOKE_ENV=yes ELFRUN_TEST_HOOKS=1 "$worker" "$out/$program"
         if ! grep -qx PASSED "$out/$test_name.out" || ! grep -qx 'smoke stderr' "$out/$test_name.err"; then
             printf '%s: FAILED (output)\n' "$test_name"
             failed="$failed $test_name-output"
@@ -215,6 +222,35 @@ if [ -n "${ELFRUN_TEST_ROOTFS:-}" ]; then
             'trap "echo trapped" USR1; kill -USR1 $$; sleep 5 & kill -TERM $!; wait $!; echo "status $?"'
         expect_line "$engine-rootfs-signals" stdout trapped
         expect_line "$engine-rootfs-signals" stdout 'status 143'
+        # busybox's process tools read every process of the instance from /proc: two children of
+        # the shell, one stopped, each with its parent and state; then killed by what pidof finds.
+        expect "$engine-rootfs-processes" 0 rootfs /bin/sh -c '
+            sleep 30 & a=$!; sleep 31 & b=$!
+            for pid in $a $b; do
+                until [ "$(cat /proc/$pid/comm)" = sleep ]; do sleep 0.1; done
+            done
+            kill -STOP $b
+            both=$(printf "%s\n" $a $b | sort -n | tr "\n" " ")
+            for try in 1 2 3 4 5 6 7 8 9 10; do
+                ps -o pid,stat | grep -q "^ *$b T" && break
+                sleep 0.1
+            done
+            ps -o pid,ppid,stat,comm,args | awk -v a=$a -v b=$b -v shell=$$ "
+                \$1 == a && \$2 == shell { print \"running\", substr(\$3, 1, 1), \$4, \$5, \$6 }
+                \$1 == b && \$2 == shell { print \"stopped\", substr(\$3, 1, 1), \$4, \$5, \$6 }"
+            test "$(pgrep -P $$ sleep | sort -n | tr "\n" " ")" = "$both" && echo pgrep
+            test "$(pgrep -f "^sleep 31$")" = $b && echo pgrep-f
+            test "$(pidof sleep | tr " " "\n" | sort -n | tr "\n" " ")" = "$both" && echo pidof
+            echo "top $(top -b -n 1 | grep -c " sleep 3[01]$")"
+            kill -CONT $b; kill $(pidof sleep); wait
+            pidof sleep || echo gone'
+        expect_line "$engine-rootfs-processes" stdout 'running S sleep sleep 30'
+        expect_line "$engine-rootfs-processes" stdout 'stopped T sleep sleep 31'
+        expect_line "$engine-rootfs-processes" stdout pgrep
+        expect_line "$engine-rootfs-processes" stdout pgrep-f
+        expect_line "$engine-rootfs-processes" stdout pidof
+        expect_line "$engine-rootfs-processes" stdout 'top 2'
+        expect_line "$engine-rootfs-processes" stdout gone
         # The rootfs under an overlay: the shell and apk change it, a later run sees the changes,
         # and the rootfs itself stays as it was. apk wants root (ELFRUN_FAKEROOT).
         upper=$out/rootfs-upper-$engine
@@ -257,6 +293,15 @@ if [ -n "${ELFRUN_TEST_ROOTFS:-}" ]; then
     done
 fi
 
+# The instance broker (refactor/13-broker.md): a member imports a sibling's descriptor; another
+# instance's member cannot, and dies with its broker; the members still running when the first
+# process ends end with the instance.
+expect broker 0 "$out/broker"
+expect_line broker stdout PASSED
+expect broker-instance-ended 0 sh -c 'pids=$(sed -n "s/^lingering //p" "$1"); test "$(echo $pids | wc -w)" -eq 2 || exit 2
+    for pid in $pids; do for try in 1 2 3 4 5 6 7 8 9 10; do kill -0 "$pid" 2>/dev/null || continue 2; sleep 0.1; done; exit 1; done' \
+    sh "$out/broker.out"
+
 # The guest's network (refactor/10-network.md). Its loopback is the instance's own: two processes
 # talk over 127.0.0.1 as on Linux, which the host checks first.
 expect net-loopback-host 0 "$out/loopback_host" all
@@ -283,9 +328,12 @@ serve_and_connect() { # guest-port host-port [publish]
     wait "$server" 2>/dev/null || true
     cat "$out/net-serve.log"
 }
-expect net-unpublished 0 serve_and_connect 18081 18081
+# Host ports are picked free at run time: other runs of these tests may be using the host's ports.
+host_port=$("$out/loopback_host" free-port)
+expect net-unpublished 0 serve_and_connect "$host_port" "$host_port"
 expect_line net-unpublished stdout 'connect: refused'
-expect net-published 0 serve_and_connect 8082 18082 18082:8082
+host_port=$("$out/loopback_host" free-port)
+expect net-published 0 serve_and_connect 8082 "$host_port" "$host_port:8082"
 expect_line net-published stdout 'connect: served'
 expect_line net-published stdout 'served 10\.0\.2\.2:[0-9]*'
 expect net-bad-publish 125 env ELFRUN_PUBLISH=8082 "$worker" "$out/loopback" all
@@ -476,6 +524,28 @@ expect "$test_name" 0 overlay_root "$worker" --restore "$out/$test_name.snap"
 expect_line "$test_name" stdout done
 expect "$test_name-no-overlay" 125 env ELFRUN_ROOT="$layers/lower" "$worker" --restore "$out/$test_name.snap"
 expect_line "$test_name-no-overlay" stderr '.*/ is not a file system of kind overlay here.*'
+
+# FUSE inside the guest (refactor/12-fuse.md): a raw-protocol daemon and its clients, all guest
+# processes; the host's FUSE is never used.
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/fuse.c" -o "$out/fuse"
+for engine in shadow aot; do
+    expect "$engine-fuse" 0 env ELFRUN_ENGINE=$engine "$worker" "$out/fuse" all
+    expect_line "$engine-fuse" stdout PASSED
+    expect_line "$engine-fuse" stdout 'client files checked'
+    expect_line "$engine-fuse" stdout 'client daemon death checked'
+    expect_line "$engine-fuse" stdout 'client umount checked'
+    expect_line "$engine-fuse" stdout 'daemon passthrough checked'
+    expect_line "$engine-fuse" stdout 'daemon destroy'
+    expect_line "$engine-fuse" stdout 'daemon read ends: ENODEV'
+    expect_line "$engine-fuse" stdout 'daemon getxattr requests 1'
+done
+# A snapshot refuses while a FUSE mount exists (here one whose daemon is gone, in the instance's
+# only process), and the guest goes on.
+test_name=snapshot-fuse
+point=$(mktemp -d /tmp/vmia-fuse.XXXXXX)
+snapshot_run "$test_name" 'orphan mounted' env ELFRUN_CPU=x86-64-v2 "$worker" "$out/fuse" orphan "$point"
+expect_line "$test_name-run" stderr "elfrun-linux: no snapshot: a fuse file system is mounted at $point: .*"
+rmdir "$point"
 
 expect worker-usage 2 "$worker"
 expect worker-missing-program 125 "$worker" "$out/does-not-exist"

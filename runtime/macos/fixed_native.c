@@ -1,4 +1,5 @@
 #include "fixed_native.h"
+#include "../arch/aarch64/insn_isa.h"
 #include "../engine/shadow/aarch64.h"
 #include "../core/sha256.h"
 #include "../core/exec_hooks.h"
@@ -99,6 +100,11 @@ static struct {
     int diagnostic_fd, trace, active, watch_enabled;
     int exec_pending;
     GuestAddress pending_sp, pending_entry;
+    // The CPU the guest is shown and the instruction set it is held to (abi/isa_policy.h): the
+    // default baseline, as far as the translator carries the host's features (guest_isa_choose).
+    GuestCpuModel cpu;
+    GuestIsaPolicy isa;
+    int cpu_chosen;
 } engine;
 
 static _Thread_local size_t host_scopes, blocked_scopes;
@@ -307,12 +313,14 @@ const char *fixed_native_install(GuestMemory *memory, const ElfImage *program, c
     memory->stack = (GuestRegion){{(uintptr_t)stack}, FN_TRANSLATED_STACK_SIZE, GUEST_READ | GUEST_WRITE};
     unsigned char random[16];
     arc4random_buf(random, sizeof(random));
-    // The guest is shown the default CPU baseline, which the translator's ID registers also
-    // show (AArch64TranslateRequest.cpu is NULL).
-    GuestCpuModel cpu;
+    // The guest is shown the CPU the translator's ID registers also show.
+    if (!engine.cpu_chosen &&
+        guest_isa_choose(&aarch64_isa_translator, guest_cpu_default_baseline(GUEST_AARCH64), &engine.cpu, &engine.isa,
+                         NULL))
+        return "cannot read the host CPU's features";
+    engine.cpu_chosen = 1;
     GuestCpuAux cpu_aux;
-    guest_cpu_model_default(GUEST_AARCH64, &cpu);
-    guest_cpu_auxv(&cpu, &cpu_aux);
+    guest_cpu_auxv(&engine.cpu, &cpu_aux);
     if (guest_initial_stack(&prog_view, memory->stack, stack, page, (GuestAddress){loader_bias}, vdso_addr,
                             &cpu_aux, random, path, argc, argv, envc, envp, sp))
         return "guest arguments exceed stack capacity";
@@ -574,7 +582,7 @@ static AArch64ShadowPage *translate_page_locked(uint64_t guest_page) {
         .source = immutable ? source : snapshot, .guest_page = guest_page,
         .bank_base = (uintptr_t)bank->base, .shadow_base = shadow_base,
         .fixed_bias = engine.fixed_bias, .redirect_low_window = (engine.fixed_bias != 0),
-        .immutable = immutable,
+        .immutable = immutable, .cpu = &engine.cpu, .isa = &engine.isa,
     };
     AArch64TranslateResult res;
     if (aarch64_translate_page(&req, &res)) {
@@ -691,10 +699,17 @@ uintptr_t aarch64_shadow_resolve_direct(AArch64ThreadState *state, uintptr_t pat
     return shadow;
 }
 
-void aarch64_shadow_handle_trap(AArch64ThreadState *state, uint64_t guest_pc, uint64_t kind) {
-    (void)state;
+uintptr_t aarch64_shadow_handle_trap(AArch64ThreadState *state, uint64_t guest_pc, uint64_t kind) {
+    uint64_t pc;
+    pthread_mutex_lock(engine.lock);
+    uintptr_t shadow = 0;
+    if (!aarch64_shadow_trap_signal(&((DarwinThread *)state)->thread.task, state, guest_pc, kind, &pc))
+        shadow = enter_guest_pc_locked(state, pc);
+    pthread_mutex_unlock(engine.lock);
+    if (shadow) return shadow;
     if (kind == FN_TRAP_RAW_SVC) fatal_guest_stop(guest_pc, 0, SIGILL, "expected Linux SVC");
     if (kind == FN_TRAP_BRK) fatal_guest_stop(guest_pc, guest_pc, SIGTRAP, "guest BRK");
+    if (kind == FN_TRAP_ILLEGAL) fatal_guest_stop(guest_pc, guest_pc, SIGILL, "an instruction the guest's CPU lacks");
     fatal_guest_stop(guest_pc, guest_pc, SIGILL, "unsupported instruction");
 }
 

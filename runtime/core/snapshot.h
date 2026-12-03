@@ -24,7 +24,7 @@
 // rest of the payload. So a newer writer adds sections and fields without changing the format
 // number, which changes only when an older reader would misread the stream.
 
-#include "../abi/cpu_model.h"
+#include "../abi/isa_policy.h"
 #include "fs.h"
 #include "mm.h"
 #include "task.h"
@@ -160,9 +160,9 @@ typedef struct {
     const MmSpace *memory;      // its region list and stack; its host reads unreadable regions
     uint64_t brk_start, brk;    // the heap (core/mm.h's mm_brk)
     const GuestCpuModel *cpu; // what the guest is shown of its CPU (abi/cpu_model.h)
-    // Whether the engine holds the guest to the model's instruction set (SIGILL for the rest:
-    // arch/x86_64/insn_isa.h), which the restoring engine must do too.
-    int isa_enforced;
+    // The instruction set the engine holds the guest to (abi/isa_policy.h): whether it is
+    // enforced is recorded, and the restoring engine must hold the guest as this one did.
+    const GuestIsaPolicy *isa;
     // A model of baseline GUEST_CPU_HOST restores only on a CPU with every feature this one has.
     // Without this flag such a snapshot is refused: start the guest with a named baseline.
     int same_cpu_only;
@@ -208,9 +208,9 @@ struct KernelSnapshotRestore {
     // The host CPU (guest_cpu_host); NULL when the host cannot be asked: the recorded model is
     // then taken on trust.
     const GuestCpuModel *host_cpu;
-    // The features the engine emulates where the host lacks them (as guest_cpu_model_check takes
-    // them); NULL for none.
-    const uint64_t *host_emulated;
+    // What the restoring engine's translator can do (abi/isa_policy.h): what it emulates where
+    // the host lacks it counts as had (guest_isa_restore).
+    const GuestIsaTranslator *translator;
     const KernelSnapshotFileKind *host_kinds; // the host's file kinds
     size_t host_kind_count;
     // Makes a thread of the process from its record, not running yet, and returns its task of
@@ -221,7 +221,7 @@ struct KernelSnapshotRestore {
     void *host;
     // Out: what the snapshot recorded.
     GuestCpuModel cpu;             // the guest's CPU model
-    int isa_enforced;              // and whether its instruction set was enforced
+    GuestIsaPolicy isa;            // and the instruction set to hold it to here, as it was held
     uint64_t brk_start, brk;
     // Keyed objects that the files of one restore share (the two ends of a pipe).
     struct KernelSnapshotObject *objects;
