@@ -242,9 +242,37 @@ ERRNO_NAME = re.compile(r'\bE[A-Z0-9]{2,15}\b')
 NOT_ERRNOS = {'EOF', 'ELF', 'EXIT', 'ERROR', 'EXPECT', 'EXPECTED', 'EQ', 'ENV', 'ELF64'}
 
 
+# Linux's errno numbers (asm-generic/errno-base.h and errno.h; x86-64 and aarch64 share them), not
+# the host's: the runner may run on macOS, whose numbers differ.
+LINUX_ERRNOS = (
+    'EPERM ENOENT ESRCH EINTR EIO ENXIO E2BIG ENOEXEC EBADF ECHILD EAGAIN ENOMEM EACCES EFAULT ENOTBLK '
+    'EBUSY EEXIST EXDEV ENODEV ENOTDIR EISDIR EINVAL ENFILE EMFILE ENOTTY ETXTBSY EFBIG ENOSPC ESPIPE EROFS '
+    'EMLINK EPIPE EDOM ERANGE EDEADLK ENAMETOOLONG ENOLCK ENOSYS ENOTEMPTY ELOOP - ENOMSG EIDRM ECHRNG '
+    'EL2NSYNC EL3HLT EL3RST ELNRNG EUNATCH ENOCSI EL2HLT EBADE EBADR EXFULL ENOANO EBADRQC EBADSLT - EBFONT '
+    'ENOSTR ENODATA ETIME ENOSR ENONET ENOPKG EREMOTE ENOLINK EADV ESRMNT ECOMM EPROTO EMULTIHOP EDOTDOT '
+    'EBADMSG EOVERFLOW ENOTUNIQ EBADFD EREMCHG ELIBACC ELIBBAD ELIBSCN ELIBMAX ELIBEXEC EILSEQ ERESTART '
+    'ESTRPIPE EUSERS ENOTSOCK EDESTADDRREQ EMSGSIZE EPROTOTYPE ENOPROTOOPT EPROTONOSUPPORT ESOCKTNOSUPPORT '
+    'EOPNOTSUPP EPFNOSUPPORT EAFNOSUPPORT EADDRINUSE EADDRNOTAVAIL ENETDOWN ENETUNREACH ENETRESET '
+    'ECONNABORTED ECONNRESET ENOBUFS EISCONN ENOTCONN ESHUTDOWN ETOOMANYREFS ETIMEDOUT ECONNREFUSED '
+    'EHOSTDOWN EHOSTUNREACH EALREADY EINPROGRESS ESTALE EUCLEAN ENOTNAM ENAVAIL EISNAM EREMOTEIO EDQUOT '
+    'ENOMEDIUM EMEDIUMTYPE ECANCELED ENOKEY EKEYEXPIRED EKEYREVOKED EKEYREJECTED EOWNERDEAD '
+    'ENOTRECOVERABLE ERFKILL EHWPOISON').split()
+# An errno given as a number: gVisor's 'PosixError(errno=97 ...)', LTP's 'errno=22', 'errno 22'.
+ERRNO_NUMBER = re.compile(r'\b(errno[= ]?)(\d+)\b')
+
+
+def errno_numbers_named(text):
+    """text with errno numbers replaced by their Linux names, so failures cluster by errno."""
+    def name(match):
+        number = int(match.group(2))
+        known = 0 < number <= len(LINUX_ERRNOS) and LINUX_ERRNOS[number - 1] != '-'
+        return match.group(1) + (LINUX_ERRNOS[number - 1] if known else match.group(2))
+    return ERRNO_NUMBER.sub(name, text)
+
+
 def errno_names(text):
     names = []
-    for name in ERRNO_NAME.findall(text):
+    for name in ERRNO_NAME.findall(errno_numbers_named(text)):
         if name not in NOT_ERRNOS and name not in names:
             names.append(name)
     return tuple(names)
@@ -252,6 +280,7 @@ def errno_names(text):
 
 def normalise(text):
     """A failure message without what changes from run to run: paths, numbers, addresses."""
+    text = errno_numbers_named(text)
     text = re.sub(r'(/[\w.+-]+)+/', '', text)
     text = re.sub(r'0x[0-9a-fA-F]+', 'ADDR', text)
     text = re.sub(r'\b\d+\b', 'N', text)
