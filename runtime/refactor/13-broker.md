@@ -103,15 +103,14 @@ One member of `Instance` (core/instance.h):
 // Opens in this process the host handle `handle` that process `from` of the instance holds: a
 // file descriptor on POSIX hosts, a HANDLE value on Windows. The new handle belongs to the
 // caller (close-on-exec, not inheritable) and refers to the same open file (offset and status
-// flags shared, as after dup or DuplicateHandle), unless *flags says KERNEL_BROKER_REOPENED (the
-// Linux fallback of section 6), which a caller that needs the same open file refuses. `from` is
-// a guest pid. The handle must stay
+// flags shared, as after dup or DuplicateHandle), but for the Linux fallback of section 6, which
+// opens the same file anew. `from` is a guest pid. The handle must stay
 // open in `from` until the call returns; a caller that registers a handle for later imports
 // (FUSE_DEV_IOC_BACKING_OPEN) keeps a duplicate of its own for that purpose.
 // 0, or -ESRCH (`from` is not a live process of the instance), -EBADF (no such handle in it),
 // -EPERM (the broker refused), -EIO (no broker reachable).
 // NULL where the host cannot do it: macOS (section 10), and hosts without a broker.
-int (*import_handle)(Instance *instance, int32_t from, int64_t handle, int64_t *out, uint32_t *flags);
+int (*import_handle)(Instance *instance, int32_t from, int64_t handle, int64_t *out);
 ```
 
 Agreement with the FUSE design (12-fuse.md, section 9): it proposed a host primitive
@@ -276,9 +275,9 @@ int32_t kernel_instance_process_gone(Instance *instance, int64_t host, int32_t s
                                      uint64_t system_ns);
 ```
 
-It replaces direct calls of `kernel_ptable_host_exited`: the broker work defines it
-(core/instance.c), with the process table as its only part until the FUSE work adds what comes
-after it, and every reporter below calls it.
+It replaces direct calls of `kernel_ptable_host_exited`: the FUSE work defines it
+(core/instance_local.c, returning nothing: the process table, then the channels, then FUSE's open
+file holds), and every reporter below, the brokers included, calls it.
 
 The reporters are whoever the host kernel reports a death to, and the broker is the reporter of
 last resort:
@@ -435,6 +434,12 @@ In order of value; none of it is in this work:
   handle and `ioctl(any, GUEST_TEST_IOCTL_IMPORT, &{pid, handle})` imports one as a new
   descriptor. The Linux worker answers it with `ELFRUN_TEST_HOOKS=1`, the Windows x64 worker in
   its engine-test build; otherwise the requests are ordinary ioctls of the file.
+- **The member keeps the FUSE work's shape** (four arguments). The reply's
+  `KERNEL_BROKER_REOPENED` travels on the wire, but the member does not pass it on: passthrough's
+  positioned I/O does not mind a new open; `SCM_RIGHTS`, which does, adds it when it comes.
+- **FUSE passthrough is offered** on both workers (12-fuse.md, section 9), and a daemon's
+  backing files register (`tests/linux/fuse.c`); a passthrough open does not use the imported
+  handle yet.
 - **Tests:** `tests/core/test_broker.c` (the form, the membership rules, what reaches the host);
   `tests/linux/broker.c` with `tests/linux/run.sh` (import from a sibling, an unknown pid, a closed
   descriptor, an ended process, a forged table entry in a second instance refused, the second

@@ -6,6 +6,7 @@
 #include "epoll.h"
 #include "errno_map.h"
 #include "fs/kernfs.h"
+#include "mount_space.h"
 #include "signalfd.h"
 #include "sys_file.h"
 #include "sys_process.h"
@@ -519,6 +520,17 @@ static int put_process_table(KernelSnapshotSave *save, SnapshotWriter *out) {
 }
 
 static int put_mounts(KernelSnapshotSave *save, SnapshotWriter *out) {
+    // A mount made at run time (mount(2)) is the instance's, whether this process looked at it
+    // yet or not. Neither the mount namespace nor what serves it (a FUSE daemon's connection,
+    // core/channel.h, whose message bytes are never saved) is part of a snapshot.
+    KernelMountRecord record;
+    if (!kernel_mount_space_any(save->process->instance, &record)) {
+        const KernelFsType *type = kernel_fs_type_at(record.type);
+        return FAIL(save, -LINUX_ENOTSUP,
+                    "a %s file system is mounted at %s: mounts made at run time, and the daemons that serve "
+                    "them, are not saved; unmount it first",
+                    type ? type->name : "runtime", record.prefix);
+    }
     const KernelFiles *files = save->files;
     for (unsigned i = 0; i < files->mount_count; ++i) {
         const KernelMount *mount = &files->mounts[i];

@@ -400,7 +400,8 @@ static _Noreturn void exit_guest_thread(unsigned status);
 // X86ShadowHost.safe_point: the thread's pending signals delivered, or the signal of its
 // instruction's fault, with its guest registers in `state`, under the delivery lock class
 // (KSYS_LOCK_SIGNAL: the memory map for the signal frame, the dispositions); or its end, when
-// another thread's execve ends it (kernel_exec_end_threads).
+// another thread's execve ends it (kernel_exec_end_threads); or where it stays while its process
+// is frozen (kernel_signal_park).
 static void shadow_safe_point(X86ThreadState *state, const X86ShadowSignal *signal) {
     KernelTask *task = &active->guest.task;
     // A fault the guest cannot handle: the engine has no guest registers to give its handler.
@@ -416,6 +417,7 @@ static void shadow_safe_point(X86ThreadState *state, const X86ShadowSignal *sign
     task->regs = &regs;
     if (signal) kernel_signal_fault(task, signal->signal, signal->code, signal->address);
     else kernel_signal_deliver(task);
+    kernel_signal_park(task, &regs); // the process is frozen (kernel_signal_freeze)
     task->regs = NULL;
     kernel_lock_release(task);
     x86_shadow_load_context(state, &regs);
@@ -980,7 +982,6 @@ static const char *restore_fork(const WindowsSnapshotView *view, const ForkThrea
     windows_mounts_adopt(&worker.mounts, &process->mounts);
     failure = mount_file_systems();
     if (failure) return failure;
-    kernel_files_after_fork(&worker.kernel_files, 1);
     kernel_files_chdir(&worker.kernel_files, process->cwd);
     worker.kernel_files.umask = process->umask;
 
@@ -1013,6 +1014,8 @@ static const char *restore_fork(const WindowsSnapshotView *view, const ForkThrea
     if (!broker || !size || broker[size - 1]) return "fork snapshot without its broker";
     if (join_instance((HANDLE)(uintptr_t)process->processes, broker, process->pid))
         return "cannot set up the process's instance";
+    // The open files learn of the fork once the process is guest process `pid`.
+    kernel_files_after_fork(&worker.kernel_files, 1);
     return NULL;
 }
 
@@ -1027,8 +1030,7 @@ static int64_t test_handle(const uint64_t args[6]) {
     }
     Instance *instance = worker.process.instance;
     int64_t handle;
-    uint32_t flags;
-    int error = instance->import_handle(instance, (int32_t)args[2], (int64_t)args[3], &handle, &flags);
+    int error = instance->import_handle(instance, (int32_t)args[2], (int64_t)args[3], &handle);
     GuestFdResource file;
     if (!error)
         error = windows_file_open((HANDLE)(uintptr_t)handle, KOPEN_RDWR, 0, NULL, &kernel_block_hooks, &file);
@@ -1165,7 +1167,8 @@ static int unmap_exits_thread(const GuestSyscall *call, const GuestContext *regs
 }
 
 // The active thread's system call, the guest's registers at it (after the instruction) in
-// `regs`. core/ ends it (kernel_syscall_exit): the result, a restart, signal handlers. Returns 1
+// `regs`. core/ ends it (kernel_syscall_exit): the result, a restart, signal handlers; the thread
+// stays at its end while the process is frozen (kernel_signal_park). Returns 1
 // when execve replaced the program, whose registers the engine's state now holds instead.
 static int handle_syscall(GuestContext *regs) {
     KernelTask *task = &active->guest.task;
@@ -1190,7 +1193,10 @@ static int handle_syscall(GuestContext *regs) {
                 (unsigned long long)call.args[5], (long long)result.value, origin);
     }
     int replaced = call.number == 59 && result.value == 0;
-    if (!result.exited && !replaced) kernel_syscall_exit(task, call.number, result.value);
+    if (!result.exited && !replaced) {
+        kernel_syscall_exit(task, call.number, result.value);
+        kernel_signal_park(task, regs); // the process is frozen (kernel_signal_freeze)
+    }
     kernel_lock_release(task);
     if (result.exited == GUEST_EXIT_PROCESS) exit_process(task, (unsigned)result.value);
     if (result.exited == GUEST_EXIT_THREAD) exit_guest_thread((UINT)result.value);

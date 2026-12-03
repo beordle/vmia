@@ -45,6 +45,6 @@ int windows_broker_join(const char *name);
 const char *windows_broker_joined(void);
 
 // Instance.import_handle (core/instance.h) for a worker.
-int windows_broker_import(Instance *instance, int32_t from, int64_t handle, int64_t *out, uint32_t *flags);
+int windows_broker_import(Instance *instance, int32_t from, int64_t handle, int64_t *out);
 
 #endif

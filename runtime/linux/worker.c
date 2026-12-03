@@ -494,6 +494,12 @@ static void yield_host(void) { sched_yield(); }
 // signal ends it as any blocking call (blocking_syscall).
 static int wait_children(void *context, KernelTask *task, _Atomic uint32_t *events, uint32_t seen) {
     (void)context;
+    if (!task) { // a sleep signals do not end: a kick or a host signal only returns early
+        kernel_block_begin(kernel_current);
+        syscall(SYS_futex, (uint32_t *)events, FUTEX_WAIT, seen, NULL, NULL, 0);
+        kernel_block_end(kernel_current);
+        return 0;
+    }
     const uint64_t args[6] = {(uintptr_t)events, FUTEX_WAIT, seen};
     return blocking_syscall(task, SYS_futex, args) == -LINUX_EINTR ? -LINUX_EINTR : 0;
 }
@@ -573,11 +579,12 @@ static void *reaper_main(void *argument) {
 }
 
 // fork in the host, with the worker's own output flushed first so that it is not written twice.
-// Both sides tell the open files (kernel_files_after_fork).
+// The parent tells the open files (kernel_files_after_fork); the child does once it knows its
+// guest pid (become_child_process).
 static pid_t fork_host(void) {
     fflush(NULL);
     pid_t pid = fork();
-    if (pid >= 0) kernel_files_after_fork(&worker.kernel_files, pid == 0);
+    if (pid > 0) kernel_files_after_fork(&worker.kernel_files, 0);
     return pid;
 }
 
@@ -776,6 +783,7 @@ static void become_child_process(KernelTask *task, int32_t pid) {
     kernel_vfork_forget(&worker.process, free);
     kernel_signal_on_fork(task);
     kernel_process_forked(task, pid, getpid(), gettid());
+    kernel_files_after_fork(&worker.kernel_files, 1);
 }
 
 // A new process (GUEST_FORK, with KernelCloneArgs and the guest pid): with CLONE_VM, a vfork child
@@ -884,8 +892,7 @@ static int64_t test_handle(const uint64_t args[6]) {
     }
     Instance *instance = worker.process.instance;
     int64_t fd;
-    uint32_t flags;
-    int error = instance->import_handle(instance, (int32_t)args[2], (int64_t)args[3], &fd, &flags);
+    int error = instance->import_handle(instance, (int32_t)args[2], (int64_t)args[3], &fd);
     GuestFdResource file;
     if (!error) error = host_file_open((int)fd, NULL, &kernel_block_hooks, &file);
     return error ? error : guest_fd_add(&worker.files, file, GUEST_FD_CLOEXEC);
@@ -1224,13 +1231,12 @@ static KernelTask control_task = {.process = &worker.process};
 
 static void take_snapshot(const char *path, int then_exit) {
     kernel_lock_acquire(&control_task, KSYS_LOCK_SIGNAL);
-    kernel_signal_freeze(&worker.process, 1);
-    kernel_signal_wait_parked(&worker.process);
+    kernel_signal_freeze(&control_task);
     char message[256];
     int error = save_snapshot(path, message, sizeof(message));
     if (error) fprintf(stderr, "elfrun-linux: no snapshot: %s\n", message);
     else if (then_exit) _exit(0);
-    kernel_signal_freeze(&worker.process, 0);
+    kernel_signal_thaw(&worker.process);
     kernel_lock_release(&control_task);
 }
 

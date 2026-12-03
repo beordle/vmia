@@ -397,9 +397,8 @@ static int call(const KernelBrokerRequest *request, KernelBrokerReply *reply) {
     return ok ? 0 : -LINUX_EIO;
 }
 
-int windows_broker_import(Instance *instance, int32_t from, int64_t handle, int64_t *out, uint32_t *flags) {
+int windows_broker_import(Instance *instance, int32_t from, int64_t handle, int64_t *out) {
     *out = -1;
-    *flags = 0;
     int64_t source;
     int error = kernel_instance_process_host(instance, from, &source);
     if (error) return error;
@@ -408,6 +407,5 @@ int windows_broker_import(Instance *instance, int32_t from, int64_t handle, int6
     if ((error = call(&request, &reply))) return error;
     if (reply.error) return reply.error;
     *out = reply.handle;
-    *flags = reply.flags;
     return 0;
 }

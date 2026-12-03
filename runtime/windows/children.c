@@ -36,7 +36,8 @@ static int wait_children(void *context, KernelTask *task, _Atomic uint32_t *even
     if (atomic_load(events) != seen) return 0;
     const KernelBlockHooks *block = &children.block;
     if (block->unlock_before_sleep) block->unlock_before_sleep(block->ctx);
-    int woken = windows_wait_interruptible(&children.changed, 1, INFINITE);
+    int woken = task ? windows_wait_interruptible(&children.changed, 1, INFINITE)
+                     : (WaitForSingleObject(children.changed, INFINITE), 0); // signals do not end it
     if (block->lock_after_sleep) block->lock_after_sleep(block->ctx);
     return woken == -LINUX_EINTR ? woken : 0;
 }

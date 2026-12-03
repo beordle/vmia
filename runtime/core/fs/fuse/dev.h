@@ -1,0 +1,28 @@
+#ifndef ELF_RUNTIME_CORE_FS_FUSE_DEV_H
+#define ELF_RUNTIME_CORE_FS_FUSE_DEV_H
+
+// /dev/fuse, the misc device 10:229 (refactor/12-fuse.md, section 2): the daemon's end of a FUSE
+// connection (core/fs/fuse/conn.h). An open of the device is not attached to a connection yet,
+// as on Linux: mount(2) with its descriptor as "fd=" makes the connection, and
+// FUSE_DEV_IOC_CLONE attaches another open of the device to an existing one. Reads take
+// requests, writes give replies and notifications; neither is split (KernelFileOps.transfer_limit).
+
+#include "../../fs.h"
+
+#include <stdint.h>
+
+struct Instance;
+
+enum { KERNEL_FUSE_DEVICE_MAJOR = 10, KERNEL_FUSE_DEVICE_MINOR = 229 };
+
+// Opens the device for the calling process (devfs's open of "fuse"). `table` is the process's
+// descriptors, which FUSE_DEV_IOC_CLONE looks in. -ENODEV when the instance has no shared memory
+// to put connections in.
+int kernel_fuse_device_open(struct Instance *instance, GuestFdTable *table, uint64_t kflags, KernelOpened *out);
+
+// The connection of the device open as `resource`: the channel's handle, -EINVAL when `resource`
+// is not /dev/fuse or, without `make`, not attached to a connection yet. With `make` (mount's
+// "fd="), an open without one gets a new connection: -ENFILE when every channel is in use.
+int64_t kernel_fuse_device_connection(const GuestFdResource *resource, int make);
+
+#endif

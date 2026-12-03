@@ -91,16 +91,14 @@ static int member(const char *section, const char *pipe, const char *report, con
     LARGE_INTEGER offset = {.QuadPart = 2}, moved;
     int result = 0;
     int64_t imported = -1;
-    uint32_t flags = 0;
     if (file == INVALID_HANDLE_VALUE || !SetFilePointerEx(file, offset, NULL, FILE_BEGIN)) result = 10;
-    else if (local.instance.import_handle(&local.instance, local.processes.self, (int64_t)(uintptr_t)file, &imported,
-                                          &flags) ||
-             flags || (HANDLE)(uintptr_t)imported == file)
+    else if (local.instance.import_handle(&local.instance, local.processes.self, (int64_t)(uintptr_t)file, &imported) ||
+             (HANDLE)(uintptr_t)imported == file)
         result = 11;
     else if (!SetFilePointerEx((HANDLE)(uintptr_t)imported, (LARGE_INTEGER){0}, &moved, FILE_CURRENT) ||
              moved.QuadPart != 2)
         result = 12; // not the same open file
-    else if (local.instance.import_handle(&local.instance, 4242, (int64_t)(uintptr_t)file, &imported, &flags) !=
+    else if (local.instance.import_handle(&local.instance, 4242, (int64_t)(uintptr_t)file, &imported) !=
              -LINUX_ESRCH)
         result = 13;
     Report message = {GetCurrentProcessId(), result, (uint64_t)(uintptr_t)file};
@@ -129,8 +127,7 @@ static int intruder(const char *section, const char *pipe, const char *victim, c
     int32_t forged = kernel_ptable_add_process(&local.processes, 0, local.processes.self, 17, strtoll(victim, NULL, 10),
                                                0, "forged");
     int64_t out = -1;
-    uint32_t flags = 0;
-    int error = local.instance.import_handle(&local.instance, forged, strtoll(handle, NULL, 10), &out, &flags);
+    int error = local.instance.import_handle(&local.instance, forged, strtoll(handle, NULL, 10), &out);
     if (error != -LINUX_ESRCH || out != -1) return 30;
     // The first instance's broker, asked directly by a member of this instance (a child of this
     // one, and so in this instance's job), which names the forged record.
@@ -143,9 +140,8 @@ static int direct(const char *section, const char *first_pipe, const char *forge
     KernelLocalInstance local;
     join(&local, section, first_pipe);
     int64_t out = -1;
-    uint32_t flags = 0;
     int error = local.instance.import_handle(&local.instance, (int32_t)strtol(forged, NULL, 10),
-                                             strtoll(handle, NULL, 10), &out, &flags);
+                                             strtoll(handle, NULL, 10), &out);
     return error == -LINUX_EPERM && out == -1 ? 0 : 40;
 }
 

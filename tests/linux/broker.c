@@ -97,8 +97,7 @@ static void second_instance(pid_t victim, int victim_fd, int report) {
     // A forged record: the victim's host pid under a pid of this instance.
     int32_t forged = kernel_ptable_add_process(&local.processes, 0, 1, SIGCHLD, victim, 0, "forged");
     int64_t fd = -1;
-    uint32_t flags = 0;
-    int result = local.instance.import_handle(&local.instance, forged, victim_fd, &fd, &flags);
+    int result = local.instance.import_handle(&local.instance, forged, victim_fd, &fd);
     int32_t message[2] = {result, (int32_t)getpid()};
     if (write(report, message, sizeof(message)) != (ssize_t)sizeof(message)) _exit(3);
     for (;;) pause();
@@ -138,21 +137,19 @@ int main(void) {
     int32_t sibling_pid = told[0];
     int sibling_fd = told[1];
 
-    // The import: the same open file, offset included.
+    // The import: the same open file, offset included (a new open would read from the start).
     int64_t imported = -1;
-    uint32_t flags = 99;
-    int result = local.instance.import_handle(&local.instance, sibling_pid, sibling_fd, &imported, &flags);
+    int result = local.instance.import_handle(&local.instance, sibling_pid, sibling_fd, &imported);
     CHECK(result == 0, "import: %d", result);
     if (!result) {
         char text[16] = {0};
         CHECK(read((int)imported, text, sizeof(text) - 1) == 4 && !strcmp(text, "file"), "read '%s'", text);
-        CHECK(flags == 0, "flags %u: not the same open file", flags);
         CHECK(fcntl((int)imported, F_GETFD) == FD_CLOEXEC, "not close-on-exec");
         close((int)imported);
     }
-    result = local.instance.import_handle(&local.instance, sibling_pid, 1000, &imported, &flags);
+    result = local.instance.import_handle(&local.instance, sibling_pid, 1000, &imported);
     CHECK(result == -LINUX_EBADF, "a closed descriptor: %d", result);
-    result = local.instance.import_handle(&local.instance, 4242, 0, &imported, &flags);
+    result = local.instance.import_handle(&local.instance, 4242, 0, &imported);
     CHECK(result == -LINUX_ESRCH, "an unknown pid: %d", result);
 
     // Another instance cannot reach this one's processes, even by forging its own table.
@@ -171,7 +168,7 @@ int main(void) {
     // The sibling ends: what it held cannot be imported any more.
     CHECK(write(finish[1], "x", 1) == 1, "finish");
     waitpid(sibling, NULL, 0);
-    result = local.instance.import_handle(&local.instance, sibling_pid, sibling_fd, &imported, &flags);
+    result = local.instance.import_handle(&local.instance, sibling_pid, sibling_fd, &imported);
     CHECK(result == -LINUX_ESRCH, "an ended process: %d", result);
 
     unlink(path);

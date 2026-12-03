@@ -1,6 +1,7 @@
 #include "sys_signal.h"
 #include "errno_map.h"
 #include "sys_process.h"
+#include "waiter.h"
 #include "../abi/guest_abi.h"
 
 enum { SIG_BLOCK_, SIG_UNBLOCK_, SIG_SETMASK_ };
@@ -292,12 +293,29 @@ void kernel_signal_fault(KernelTask *task, int signal, int32_t code, uint64_t ad
     deliver(task, regs, 0, 0, GUEST_RESTART_NEVER);
 }
 
-void kernel_signal_end_others(KernelTask *task) {
+// ---- Stopping the other threads -----------------------------------------------------------------
+
+// Whether `other` is out of guest code as `how` wants it: for KERNEL_STOP_END only once it left the
+// thread list, so one still in it is not; for KERNEL_STOP_PARK once it parked, or is ending anyway.
+static int stopped(const KernelTask *other, KernelStopHow how) {
+    return how == KERNEL_STOP_PARK && (other->parked || other->exiting);
+}
+
+// Whether every thread of the process but `task` is stopped.
+static int all_stopped(const KernelTask *task, KernelStopHow how) {
+    for (const KernelTask *other = task->process->tasks; other; other = other->next_task)
+        if (other != task && !stopped(other, how)) return 0;
+    return 1;
+}
+
+// Marks the threads but `task` as `how` says, the first time, and interrupts each one not stopped.
+static void stop_others(KernelTask *task, KernelStopHow how) {
     KernelProcess *process = task->process;
     const LinuxSignalfdSiginfo kill = {.ssi_signo = KERNEL_SIGKILL};
+    if (how == KERNEL_STOP_PARK) atomic_store_explicit(&process->freezing, 1u, memory_order_release);
     for (KernelTask *other = process->tasks; other; other = other->next_task) {
-        if (other == task) continue;
-        if (!other->exiting) {
+        if (other == task || stopped(other, how)) continue;
+        if (how == KERNEL_STOP_END && !other->exiting) {
             other->exiting = 1;
             kernel_signal_queue_post(&other->pending, &kill);
         }
@@ -306,11 +324,40 @@ void kernel_signal_end_others(KernelTask *task) {
     signals_changed(process);
 }
 
-void kernel_signal_freeze(KernelProcess *process, int on) {
-    atomic_store_explicit(&process->freezing, on ? 1u : 0u, memory_order_release);
-    if (on)
-        for (KernelTask *task = process->tasks; task; task = task->next_task) interrupt(process, task);
-    signals_changed(process);
+int kernel_signal_stop_others(KernelTask *task, KernelStopHow how) {
+    // A thread may not see an interrupt that comes before its host call starts to sleep: the ones
+    // still running are interrupted again after this long.
+    enum { KICK_AGAIN_NS = 10 * 1000 * 1000 };
+    KernelProcess *process = task->process;
+    if (task->exiting) return -LINUX_EINTR;
+    // A stop that begins while another waits (an execve during a freeze) takes the wakes until it
+    // is done; the outer one still looks again every KICK_AGAIN_NS.
+    KernelThreadBlocker changed, *outer = process->stop_waiter;
+    kernel_blocker_init(&changed);
+    process->stop_waiter = &changed;
+    stop_others(task, how);
+    while (!task->exiting && !all_stopped(task, how)) {
+        // Reset under the list's locks: a thread that leaves or parks after this wakes the wait.
+        kernel_blocker_reset(&changed);
+        kernel_block_begin(task);
+        int woken = kernel_blocker_wait_until(&changed, kernel_clock_monotonic_ns() + KICK_AGAIN_NS);
+        kernel_block_end(task);
+        if (woken == -LINUX_ETIMEDOUT && !task->exiting) stop_others(task, how);
+    }
+    process->stop_waiter = outer;
+    kernel_blocker_destroy(&changed);
+    return task->exiting ? -LINUX_EINTR : 0;
+}
+
+void kernel_signal_stop_woken(KernelProcess *process) {
+    if (process->stop_waiter) kernel_blocker_signal(process->stop_waiter, 0);
+}
+
+void kernel_signal_freeze(KernelTask *freezer) { kernel_signal_stop_others(freezer, KERNEL_STOP_PARK); }
+
+void kernel_signal_thaw(KernelProcess *process) {
+    atomic_store_explicit(&process->freezing, 0u, memory_order_release);
+    signals_changed(process); // the parked threads look again
 }
 
 void kernel_signal_park(KernelTask *task, GuestContext *regs) {
@@ -323,7 +370,7 @@ void kernel_signal_park(KernelTask *task, GuestContext *regs) {
     kernel_current = task;
     task->regs = regs;
     task->parked = 1;
-    signals_changed(process); // the freezer looks again
+    kernel_signal_stop_woken(process); // the freezer looks again
     for (;;) {
         uint32_t seen = atomic_load_explicit(&process->signal_events, memory_order_acquire);
         if (!atomic_load_explicit(&process->freezing, memory_order_acquire) || task->exiting) break;
@@ -332,23 +379,6 @@ void kernel_signal_park(KernelTask *task, GuestContext *regs) {
     task->parked = 0;
     task->regs = NULL;
     kernel_current = current;
-}
-
-void kernel_signal_wait_parked(KernelProcess *process) {
-    enum { KICK_AGAIN_NS = 10 * 1000 * 1000 };
-    for (;;) {
-        uint32_t seen = atomic_load_explicit(&process->signal_events, memory_order_acquire);
-        int running = 0;
-        for (KernelTask *task = process->tasks; task; task = task->next_task) running |= !task->parked && !task->exiting;
-        if (!running) return;
-        int64_t timeout = KICK_AGAIN_NS;
-        process->host->thread->wait_signal(process, seen, &timeout);
-        // A kick can come before the host call it is to end begins to sleep: the ones still
-        // running are kicked again now and then, as kernel_exec_end_threads kicks again.
-        if (timeout <= 0)
-            for (KernelTask *task = process->tasks; task; task = task->next_task)
-                if (!task->parked && !task->exiting) interrupt(process, task);
-    }
 }
 
 // ---- System calls -------------------------------------------------------------------------------

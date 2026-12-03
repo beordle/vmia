@@ -30,8 +30,8 @@ out=$(CDPATH= cd -- "$out" && pwd)
 
 . "$runtime/tools/sources.sh"
 
-# core/ with the Win32 host, and the Windows host layer the tests are about.
-sections="core host-win32"
+# core/ with the Win32 host and the x86-64 ABI, and the Windows host layer the tests are about.
+sections="core host-win32 abi-x86_64"
 sources="$(runtime_sources "$runtime" $sections)
     $runtime/windows/nt.c $runtime/windows/host_file.c $runtime/windows/file_locks.c $runtime/windows/dir_fs.c $runtime/windows/host_pipe.c
     $runtime/windows/threads.c $runtime/windows/signals.c $runtime/windows/children.c $runtime/windows/broker.c

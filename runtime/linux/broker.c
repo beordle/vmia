@@ -74,9 +74,8 @@ void linux_broker_watch(void) {
     }
 }
 
-int linux_broker_import(Instance *instance, int32_t from, int64_t handle, int64_t *out, uint32_t *flags) {
+int linux_broker_import(Instance *instance, int32_t from, int64_t handle, int64_t *out) {
     *out = -1;
-    *flags = 0;
     int64_t source;
     int error = kernel_instance_process_host(instance, from, &source);
     if (error) return error;
@@ -91,7 +90,6 @@ int linux_broker_import(Instance *instance, int32_t from, int64_t handle, int64_
     }
     if (file < 0) return -LINUX_EIO;
     *out = file;
-    *flags = reply.flags;
     return 0;
 }
 

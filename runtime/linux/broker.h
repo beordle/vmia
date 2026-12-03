@@ -26,6 +26,6 @@ void linux_broker_start(KernelInstanceShared *shared, const KernelProcessTableHo
 void linux_broker_watch(void);
 
 // Instance.import_handle (core/instance.h) for a member.
-int linux_broker_import(Instance *instance, int32_t from, int64_t handle, int64_t *out, uint32_t *flags);
+int linux_broker_import(Instance *instance, int32_t from, int64_t handle, int64_t *out);
 
 #endif
