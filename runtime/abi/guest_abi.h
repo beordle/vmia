@@ -11,6 +11,7 @@
 
 #include "../core/guest.h"
 #include "../core/signal.h"
+#include "signal_layout.h"
 
 typedef struct GuestContext GuestContext;
 
@@ -23,6 +24,12 @@ typedef struct {
     uint64_t saved_mask;   // the mask sigreturn restores
     uint64_t stack;        // where the frame goes: the top of the alternate stack, or 0 for below sp
     LinuxStackT altstack;  // the thread's, for uc_stack
+    // The bottom of the alternate stack when the frame goes on it (entering it, or on it already),
+    // else 0: Linux's x86 kernel lets no frame overflow it (the push fails, and the thread ends
+    // with SIGSEGV); its arm64 kernel checks nothing.
+    uint64_t stack_base;
+    const GuestSignalLayout *layout; // the frame's contents, from the guest's CPU model
+    uint64_t fault_esr;              // aarch64: the thread's KernelTask.fault_esr
 } KernelSignalDelivery;
 
 // How a system call that a signal interrupted (it returned EINTR) continues, after Linux's
@@ -42,7 +49,10 @@ typedef struct GuestAbi {
     // its memory the same way on every host and a snapshot taken on one host restores on another
     // (refactor/04-kernel.md, 4e). Each worker sets GuestMemory.page_size to it.
     size_t page_size;
-    size_t min_signal_stack; // MINSIGSTKSZ: the smallest alternate stack sigaltstack takes
+    // MINSIGSTKSZ: the smallest alternate stack sigaltstack takes, Linux's constant for the
+    // architecture (2048, 5120), whatever the CPU. A frame larger than the stack is caught when it
+    // is pushed (KernelSignalDelivery.stack_base); AT_MINSIGSTKSZ tells the guest what it takes.
+    size_t min_signal_stack;
     uint64_t (*stack_pointer)(const GuestContext *regs);
     void (*set_stack_pointer)(GuestContext *regs, uint64_t sp);
     // The system call's result register.
@@ -55,11 +65,14 @@ typedef struct GuestAbi {
     // NULL. And back, into registers that have their own vector storage.
     GuestContext *(*context_save)(const GuestContext *regs);
     void (*context_load)(GuestContext *regs, const GuestContext *saved);
-    // Writes the frame on the guest's stack and points `regs` at the handler. 0 or -EFAULT.
+    // Writes the frame on the guest's stack, laid out as delivery->layout says, and points `regs` at
+    // the handler. 0 or -EFAULT.
     int (*signal_frame_push)(const GuestMemory *memory, GuestContext *regs, const KernelSignalDelivery *delivery);
     // rt_sigreturn: `regs` as the frame at its stack pointer saved them, with the mask and the
-    // alternate stack it saved. 0 or -EFAULT.
-    int (*signal_frame_pop)(const GuestMemory *memory, GuestContext *regs, uint64_t *mask, LinuxStackT *altstack);
+    // alternate stack it saved; of the vector state only what `layout` lets a frame hold. 0 or
+    // -EFAULT (also for state a CPU of the model would refuse to load).
+    int (*signal_frame_pop)(const GuestMemory *memory, const GuestSignalLayout *layout, GuestContext *regs,
+                            uint64_t *mask, LinuxStackT *altstack);
     // Snapshots (core/snapshot.h): the registers as a record that does not depend on the host,
     // little-endian, with the vector state in the architecture's own layout rather than the host
     // CPU's (refactor/11-snapshot.md). encode returns the record's size, and writes it only when

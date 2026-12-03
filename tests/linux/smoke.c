@@ -9,6 +9,9 @@
 //   smoke isa        run one instruction of each of AVX2, BMI2, MOVBE, AVX-512 and AVX512-FP16,
 //                    and LZCNT, and print what came of each, for tests/linux/run.sh to compare;
 //                    then AVX2 again under a SIGILL handler that returns past it (isa skip)
+//   smoke xstate     check the signal frame's fpstate against CPUID and XGETBV, AT_MINSIGSTKSZ,
+//                    vector registers coming back from the frame, and a small alternate stack;
+//                    print what it found, exit 0 if it is as Linux has it on this CPU
 //   smoke insn       run the instructions an instruction policy covers (CPUID, RDTSC, RDTSCP,
 //                    RDRAND) and print what they return, for tests/linux/run.sh to compare
 //   smoke child X    print "child X" and exit with status 3 when the thread is the process's first
@@ -2047,6 +2050,176 @@ static int run_isa_instructions(void) {
     return 0;
 }
 
+// ---- The signal frame's extended state ------------------------------------------------------------
+//
+// What a handler finds in its frame's fpstate, held against what CPUID and XGETBV say of the CPU,
+// as Linux lays it out: an FXSAVE image without XSAVE; with it, an XSAVE image of the components
+// XCR0 enables (AMX's tile data left out), where CPUID 0xd puts them, its size and features in
+// the software bytes and FP_XSTATE_MAGIC2 after it. AT_MINSIGSTKSZ is Linux's worst case for that
+// area. A register the handler changes in the frame comes back from it, YMM1's upper half too
+// where the CPU has AVX. And a signal on an alternate stack of MINSIGSTKSZ (2048) bytes runs its
+// handler when the frame fits, and ends the process with SIGSEGV when it does not.
+
+enum { XSTATE_MAGIC1 = 0x46505853, XSTATE_MAGIC2 = 0x46505845, XSTATE_TILEDATA = 18 };
+
+static void xstate_cpuid(unsigned leaf, unsigned subleaf, unsigned regs[4]) {
+    __asm__ volatile("cpuid" : "=a"(regs[0]), "=b"(regs[1]), "=c"(regs[2]), "=d"(regs[3]) : "a"(leaf), "c"(subleaf));
+}
+
+static struct {
+    int ran;
+    unsigned long uc_flags, fpstate;
+    uint32_t magic1, extended_size, xstate_size, magic2;
+    uint64_t xfeatures, xstate_bv;
+} xstate_seen;
+static uint32_t xstate_avx_offset; // where YMM1's upper half is: CPUID 0xd.2 EBX + 16
+
+static void on_xstate_signal(int signal, siginfo_t *info, void *context) {
+    (void)signal, (void)info;
+    ucontext_t *uc = context;
+    unsigned char *fpstate = (unsigned char *)uc->uc_mcontext.fpregs;
+    xstate_seen.ran = 1;
+    xstate_seen.uc_flags = uc->uc_flags;
+    xstate_seen.fpstate = (unsigned long)fpstate;
+    memcpy(&xstate_seen.magic1, fpstate + 464, 4);
+    memcpy(&xstate_seen.extended_size, fpstate + 468, 4);
+    memcpy(&xstate_seen.xfeatures, fpstate + 472, 8);
+    memcpy(&xstate_seen.xstate_size, fpstate + 480, 4);
+    int xsave = xstate_seen.magic1 == XSTATE_MAGIC1;
+    if (xsave) {
+        memcpy(&xstate_seen.magic2, fpstate + xstate_seen.xstate_size, 4);
+        memcpy(&xstate_seen.xstate_bv, fpstate + 512, 8);
+    }
+    // XMM1, in the legacy area, and YMM1's upper half where the frame has AVX: what sigreturn
+    // loads into the registers.
+    memset(fpstate + 160 + 16, 0x11, 16);
+    if (xsave && (xstate_seen.xfeatures & 4)) {
+        memset(fpstate + xstate_avx_offset, 0x22, 16);
+        uint64_t bv = xstate_seen.xstate_bv | 4;
+        memcpy(fpstate + 512, &bv, 8);
+    }
+}
+
+static volatile int xstate_altstack_ran;
+static void on_xstate_altstack(int signal) {
+    (void)signal;
+    xstate_altstack_ran = 1;
+}
+
+// A child that takes SIGUSR1 on an alternate stack of `size` bytes: 0 when the handler ran, or
+// the signal that ended it.
+static int xstate_altstack_child(size_t size) {
+    pid_t pid = fork();
+    if (pid < 0) return -1;
+    if (!pid) {
+        // The handler may overflow the stack's bottom a little; the pages below it take that.
+        static _Alignas(4096) unsigned char memory[16 * 4096];
+        stack_t stack = {.ss_sp = memory + sizeof(memory) - size, .ss_size = size};
+        if (sigaltstack(&stack, NULL)) _exit(2);
+        struct sigaction action = {.sa_handler = on_xstate_altstack, .sa_flags = SA_ONSTACK};
+        sigemptyset(&action.sa_mask);
+        sigaction(SIGUSR1, &action, NULL);
+        syscall(SYS_kill, getpid(), SIGUSR1);
+        _exit(xstate_altstack_ran ? 0 : 3);
+    }
+    int status;
+    if (waitpid(pid, &status, 0) != pid) return -1;
+    if (WIFSIGNALED(status)) return WTERMSIG(status);
+    return WEXITSTATUS(status) ? 100 + WEXITSTATUS(status) : 0;
+}
+
+static int run_xstate(void) {
+    unsigned regs[4];
+    xstate_cpuid(1, 0, regs);
+    int osxsave = regs[2] >> 27 & 1, avx_cpu = regs[2] >> 28 & 1;
+    uint64_t xcr0 = 0;
+    if (osxsave) {
+        uint32_t low, high;
+        __asm__ volatile("xgetbv" : "=a"(low), "=d"(high) : "c"(0));
+        xcr0 = (uint64_t)high << 32 | low;
+    }
+    // What Linux's frame and AT_MINSIGSTKSZ are on this CPU, from CPUID alone.
+    uint64_t frame_features = xcr0 & ~(UINT64_C(1) << XSTATE_TILEDATA);
+    uint32_t frame_size = osxsave ? 576 : 512, all_size = frame_size;
+    for (unsigned c = 2; osxsave && c < 64; ++c) {
+        if (!(xcr0 >> c & 1)) continue;
+        xstate_cpuid(0xd, c, regs);
+        if (regs[1] + regs[0] > all_size) all_size = regs[1] + regs[0];
+        if (c != XSTATE_TILEDATA && regs[1] + regs[0] > frame_size) frame_size = regs[1] + regs[0];
+        if (c == 2) xstate_avx_offset = regs[1] + 16;
+    }
+    unsigned long min_stack = (736 + 15 + all_size + (osxsave ? 4 : 0) + 112 + 63 + 15) & ~15ul;
+    unsigned long auxv = getauxval(51); // AT_MINSIGSTKSZ
+    printf("xstate minsigstksz %lu\n", auxv);
+
+    // A signal at a system call, with XMM1 and YMM1 holding a pattern: the handler looks at the
+    // frame and changes them in it.
+    catch_with(SIGUSR1, on_xstate_signal, 0);
+    unsigned char in[32], out[32];
+    memset(in, 0x5a, sizeof(in));
+    memset(out, 0, sizeof(out));
+    int avx = avx_cpu && osxsave && (xcr0 & 6) == 6;
+    long pid = getpid();
+    if (avx)
+        __asm__ volatile("vmovdqu %1, %%ymm1\n\tmov %2, %%rdi\n\tmov $10, %%esi\n\tmov $62, %%eax\n\tsyscall\n\t"
+                         "vmovdqu %%ymm1, %0\n\tvzeroupper"
+                         : "=m"(out) : "m"(in), "r"(pid)
+                         : "rax", "rcx", "rdx", "rsi", "rdi", "r11", "xmm1", "memory");
+    else
+        __asm__ volatile("movdqu %1, %%xmm1\n\tmov %2, %%rdi\n\tmov $10, %%esi\n\tmov $62, %%eax\n\tsyscall\n\t"
+                         "movdqu %%xmm1, %0"
+                         : "=m"(out) : "m"(in), "r"(pid)
+                         : "rax", "rcx", "rdx", "rsi", "rdi", "r11", "xmm1", "memory");
+    if (!xstate_seen.ran) {
+        printf("xstate FAIL: the handler did not run\n");
+        return 1;
+    }
+    int bad = 0;
+#define XSTATE_EXPECT(what, cond)                                                                            \
+    do {                                                                                                     \
+        if (!(cond)) {                                                                                       \
+            printf("xstate FAIL: %s\n", what);                                                               \
+            bad = 1;                                                                                         \
+        }                                                                                                    \
+    } while (0)
+    XSTATE_EXPECT("AT_MINSIGSTKSZ: Linux's worst case for the CPUID's XSAVE area", auxv == min_stack);
+    XSTATE_EXPECT("fpstate 64-byte aligned", xstate_seen.fpstate % 64 == 0);
+    XSTATE_EXPECT("UC_FP_XSTATE as XSAVE", !!(xstate_seen.uc_flags & 1) == osxsave);
+    if (osxsave) {
+        XSTATE_EXPECT("magic1", xstate_seen.magic1 == XSTATE_MAGIC1);
+        XSTATE_EXPECT("xfeatures: XCR0 without AMX tile data", xstate_seen.xfeatures == frame_features);
+        XSTATE_EXPECT("xstate_size: where CPUID ends the last component", xstate_seen.xstate_size == frame_size);
+        XSTATE_EXPECT("extended_size", xstate_seen.extended_size == frame_size + 4);
+        XSTATE_EXPECT("magic2 after the image", xstate_seen.magic2 == XSTATE_MAGIC2);
+        XSTATE_EXPECT("xstate_bv: x87 and SSE, nothing beyond xfeatures",
+                      (xstate_seen.xstate_bv & 3) == 3 && !(xstate_seen.xstate_bv & ~frame_features));
+        printf("xstate xfeatures %#llx size %u\n", (unsigned long long)xstate_seen.xfeatures, xstate_seen.xstate_size);
+    } else {
+        XSTATE_EXPECT("no XSAVE: no magic1", xstate_seen.magic1 != XSTATE_MAGIC1);
+        printf("xstate fxsave 512\n");
+    }
+    unsigned char want[32];
+    memset(want, 0x11, 16);
+    memset(want + 16, avx ? 0x22 : 0, 16);
+    XSTATE_EXPECT("XMM1 from the frame", !memcmp(out, want, 16));
+    if (avx) XSTATE_EXPECT("YMM1's upper half from the frame", !memcmp(out + 16, want + 16, 16));
+    printf("xstate restored %s\n", avx ? "ymm" : "xmm");
+
+    // MINSIGSTKSZ: Linux runs the handler when the frame fits, else the process ends with SIGSEGV.
+    // The frame takes the fpstate (64-byte aligned below the stack's top), struct rt_sigframe
+    // (440 bytes, 16-byte aligned, then 8 as after a call): it must stay above the stack's bottom.
+    unsigned long need = ((frame_size + (osxsave ? 4 : 0) + 63) & ~63ul) + 448 + 8;
+    int got = xstate_altstack_child(2048);
+    int expected = need < 2048 ? 0 : SIGSEGV;
+    XSTATE_EXPECT("a signal on a 2048-byte alternate stack", got == expected);
+    printf("xstate altstack 2048 %s\n", got == 0 ? "ran" : got == SIGSEGV ? "sigsegv" : "other");
+    // sigaltstack refuses less than MINSIGSTKSZ (2048) with ENOMEM, whatever AT_MINSIGSTKSZ says.
+    got = xstate_altstack_child(auxv > 2048 ? auxv : 2048);
+    XSTATE_EXPECT("a signal on an alternate stack of AT_MINSIGSTKSZ", got == 0);
+#undef XSTATE_EXPECT
+    return bad;
+}
+
 // The program a check executes: it prints "child WHAT" and exits with 3 when its thread is the
 // process's first, whose tid is the pid and which a signal sent to that tid reaches (execve from a
 // thread makes it so), or with 4 when not.
@@ -2066,6 +2239,7 @@ static int run_child(const char *what) {
 int main(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[1], "exit")) return atoi(argv[2]);
     if (argc == 2 && !strcmp(argv[1], "isa")) return run_isa_instructions();
+    if (argc == 2 && !strcmp(argv[1], "xstate")) return run_xstate();
     if (argc == 2 && !strcmp(argv[1], "insn")) return run_policed_instructions();
     if (argc == 3 && !strcmp(argv[1], "child")) return run_child(argv[2]);
     if (argc == 2 && !strcmp(argv[1], "pause")) return pause();

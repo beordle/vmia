@@ -16,6 +16,8 @@
 # an x86-64-v2 guest CPU, as tests/linux/run.sh does with the Linux worker, and its overlay checks
 # with the root an overlay over a rootfs pack (--rootfs-writable), when python3 is there to pack
 # it, and the FUSE test (tests/linux/fuse.c): a daemon and its clients in separate guest processes.
+# The signal frame checks (smoke xstate) run on x86-64-v2, x86-64-v3 when the host has AVX, and the
+# host's own CPU, which must give what the host kernel gives.
 #
 # Environment:
 #   ZIG         zig executable (default: zig on PATH)
@@ -199,6 +201,38 @@ for engine in shadow aot; do
         printf 'wine smoke (%s): smoke isa on x86-64-v2 did not print "%s" (status %s):\n' "$engine" "$line" "$status"
         sed 's/^/    /' "$out/isa-$engine.out"
         problems=1
+    done
+done
+
+# The signal frame follows the guest's CPU (abi/signal_layout.h), as tests/linux/run.sh checks
+# with the Linux worker: the fpstate's components, sizes and AT_MINSIGSTKSZ of x86-64-v2 and
+# x86-64-v3, and with --cpu=host what the host kernel gives the same program.
+"$out/smoke_pie" xstate >"$out/xstate-native.out"
+xstate_cpus=x86-64-v2
+grep -q '^xstate xfeatures' "$out/xstate-native.out" && xstate_cpus="$xstate_cpus x86-64-v3"
+for engine in shadow aot; do
+    for cpu in $xstate_cpus host; do
+        case $cpu in
+        x86-64-v2) lines='xstate minsigstksz 1440|xstate fxsave 512|xstate restored xmm|xstate altstack 2048 ran' ;;
+        x86-64-v3) lines='xstate minsigstksz 1776|xstate xfeatures 0x7 size 832|xstate restored ymm|xstate altstack 2048 ran' ;;
+        host) lines=$(paste -sd '|' "$out/xstate-native.out") ;;
+        esac
+        xstate_command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='$prefix' WINEDEBUG=-all ELFRUN_CACHE_DIR='$cache'"
+        xstate_command="$xstate_command '$wine' '$worker' run --engine $engine --cpu=$cpu '$guest' xstate"
+        status=0
+        (cd "$out" && timeout "${TIMEOUT:-300}" sh -c "$xstate_command") >"$out/xstate-$engine-$cpu.raw" 2>&1 </dev/null ||
+            status=$?
+        tr -d '\r' <"$out/xstate-$engine-$cpu.raw" >"$out/xstate-$engine-$cpu.out"
+        printf '%s\n' "$lines" | tr '|' '\n' >"$out/xstate-$engine-$cpu.expected"
+        if [ "$status" -ne 0 ] || ! grep -vx -f "$out/xstate-$engine-$cpu.out" "$out/xstate-$engine-$cpu.expected" |
+                { ! grep -q .; }; then
+            printf 'wine smoke (%s): smoke xstate on %s did not print what Linux does (status %s):\n' "$engine" "$cpu" \
+                "$status"
+            sed 's/^/    /' "$out/xstate-$engine-$cpu.out"
+            printf '  expected:\n'
+            sed 's/^/    /' "$out/xstate-$engine-$cpu.expected"
+            problems=1
+        fi
     done
 done
 

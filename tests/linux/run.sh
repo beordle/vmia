@@ -459,6 +459,48 @@ for engine in shadow aot; do
     fi
 done
 
+# The signal frame follows the guest's CPU (abi/signal_layout.h): its fpstate holds the components
+# the guest's XCR0 has, where its CPUID puts them, and AT_MINSIGSTKSZ is Linux's for that CPU. The
+# program checks the frame against CPUID itself; the lines are the baselines' sizes. A 2048-byte
+# sigaltstack holds a v3 frame but not a v4 one (SIGSEGV, as on Linux). The host baseline gives
+# what the host kernel gives.
+expect xstate-host 0 "$out/smoke" xstate
+host_v4=0
+env ELFRUN_CPU=x86-64-v4 "$worker" "$out/smoke" exit 0 >/dev/null 2>&1 && host_v4=1
+for engine in shadow aot; do
+    test_name=$engine-xstate-v2
+    expect "$test_name" 0 env ELFRUN_ENGINE=$engine ELFRUN_CPU=x86-64-v2 "$worker" "$out/smoke" xstate
+    expect_line "$test_name" stdout 'xstate minsigstksz 1440'
+    expect_line "$test_name" stdout 'xstate fxsave 512'
+    expect_line "$test_name" stdout 'xstate restored xmm'
+    expect_line "$test_name" stdout 'xstate altstack 2048 ran'
+    if [ "$host_v3" = 1 ]; then
+        test_name=$engine-xstate-v3
+        expect "$test_name" 0 env ELFRUN_ENGINE=$engine ELFRUN_CPU=x86-64-v3 "$worker" "$out/smoke" xstate
+        expect_line "$test_name" stdout 'xstate minsigstksz 1776'
+        expect_line "$test_name" stdout 'xstate xfeatures 0x7 size 832'
+        expect_line "$test_name" stdout 'xstate restored ymm'
+        expect_line "$test_name" stdout 'xstate altstack 2048 ran'
+    fi
+    if [ "$host_v4" = 1 ]; then
+        test_name=$engine-xstate-v4
+        expect "$test_name" 0 env ELFRUN_ENGINE=$engine ELFRUN_CPU=x86-64-v4 "$worker" "$out/smoke" xstate
+        expect_line "$test_name" stdout 'xstate minsigstksz 3632'
+        expect_line "$test_name" stdout 'xstate xfeatures 0xe7 size 2688'
+        expect_line "$test_name" stdout 'xstate restored ymm'
+        expect_line "$test_name" stdout 'xstate altstack 2048 sigsegv'
+    fi
+    test_name=$engine-xstate-host
+    expect "$test_name" 0 env ELFRUN_ENGINE=$engine ELFRUN_CPU=host "$worker" "$out/smoke" xstate
+    if cmp -s "$out/xstate-host.out" "$out/$test_name.out"; then
+        passed=$((passed + 1))
+    else
+        printf '%s: FAILED (not what the host kernel gives)\n' "$test_name"
+        diff "$out/xstate-host.out" "$out/$test_name.out" | sed 's/^/    /'
+        failed="$failed $test_name-output"
+    fi
+done
+
 # AOT translations differ between baselines, and so do their cache entries.
 rm -rf "$out/cache-isa"
 for run in first second; do
@@ -550,6 +592,15 @@ for engine in shadow aot; do
     for line in 'thread read 9: unblocked' 'pipe held 10: held bytes' 'epoll 1 0x5eed' 'eventfd 7' 'timerfd fired' 'hostname continued' 'socket reset, port free' PASSED; do
         expect_line "$test_name" stdout "$line"
     done
+    # A signal frame on the stack at the snapshot: the restored process returns through it with the
+    # layout of the CPU it was saved with, not the restoring worker's (the host's).
+    [ "$host_v3" = 1 ] || continue
+    test_name=$engine-snapshot-signal
+    rm -f "$out/$test_name.go"
+    snapshot_run "$test_name" 'in handler' env ELFRUN_ENGINE=$engine ELFRUN_CPU=x86-64-v3 "$worker" "$out/snapshot" signal "$out/$test_name.go"
+    touch "$out/$test_name.go"
+    expect "$test_name" 0 env ELFRUN_ENGINE=$engine "$worker" --restore "$out/$test_name.snap"
+    expect_line "$test_name" stdout PASSED
 done
 # What a snapshot cannot hold is refused, and the guest goes on: another process, and the host's
 # own CPU unless the snapshot may restore only on this CPU.
