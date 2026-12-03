@@ -155,13 +155,8 @@ uint64_t linux_memory_brk(LinuxAddressSpace *space, uint64_t request) {
 int64_t linux_memory_reserve(LinuxAddressSpace *space, uint64_t start, uint64_t size, int fixed) {
     change_begin(space);
     MmSpace memory = view(space);
-    // Recorded like a file mapping: the loader fills it with ELF segments. A fixed image goes
-    // exactly at `start` or nowhere.
-    const unsigned permissions = GUEST_READ | GUEST_WRITE;
-    int64_t result = fixed && start > UINT64_MAX - size
-                         ? -LINUX_ENOMEM
-                         : mm_place(&memory, start, fixed ? start : space->low, fixed ? start + size : space->high,
-                                    size, permissions);
+    // Recorded like a file mapping: the loader fills it with ELF segments.
+    int64_t result = mm_place(&memory, start, size, GUEST_READ | GUEST_WRITE, fixed);
     change_end(space);
     return result;
 }
@@ -170,7 +165,7 @@ int64_t linux_memory_map_stack(LinuxAddressSpace *space, uint64_t size) {
     change_begin(space);
     MmSpace memory = view(space);
     const unsigned permissions = GUEST_READ | GUEST_WRITE;
-    int64_t address = mm_place(&memory, 0, space->low, space->high, size, permissions);
+    int64_t address = mm_place(&memory, 0, size, permissions, 0);
     // GuestMemory keeps the stack apart from the region list.
     int error = address < 0 ? 0 : mm_record_unmap(&space->memory, (uint64_t)address, size);
     if (error) address = error;

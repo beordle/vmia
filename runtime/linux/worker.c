@@ -45,6 +45,7 @@
 #include "../core/errno_map.h"
 #include "../core/guest.h"
 #include "../core/host.h"
+#include "../core/mm.h"
 #include "../core/sys_file.h"
 #include "../core/sys_task.h"
 #include "../core/sys_signal.h"
@@ -89,12 +90,15 @@ enum {
     ARCH_GET_FS = 0x1003,
     EXIT_WORKER_FAILURE = 125,
 };
+// The guest's window is [GUEST_BASE, MM_ARENA_END): core/mm.h's arena, where the guest's memory
+// goes unless it names an address, and below it room for fixed-address programs and MAP_FIXED.
+// The layout is core's, the same on every run and every host: the stack, the program and every
+// mapping land at the same addresses, so translated images stay valid in the cache, a run can be
+// reproduced, and a snapshot can be restored on another host. The worker itself lies above the
+// window: Linux loads a PIE at two thirds of the 47-bit space (0x555555554000 and up, wherever
+// ASLR puts it) with its brk heap right after it, and its libraries, thread stacks and other
+// mappings higher still, top-down from below the stack.
 static const uint64_t GUEST_BASE = 0x10000; // the usual vm.mmap_min_addr
-// The top of guest memory when the worker lies above it, as a PIE normally does (at 0x55... and
-// up, wherever ASLR puts it). A fixed top gives the guest the same layout on every run: the
-// stack, the program and every mapping land at the same addresses, so translated images stay
-// valid in the cache and a run can be reproduced.
-static const uint64_t GUEST_TOP = UINT64_C(1) << 46;
 
 // A guest thread and the host thread that runs it. `guest` is first: the engines know only it;
 // the kernel knows only `task`.
@@ -822,10 +826,10 @@ int main(int argc, char **argv) {
         return 2;
     }
     linux_trace_set_mask(linux_trace_parse_env(getenv("ELFRUN_TRACE")));
-    uint64_t guest_limit = lowest_mapping() & ~((UINT64_C(1) << 30) - 1);
-    if (guest_limit < (UINT64_C(1) << 32)) fail("the worker must be a position-independent executable loaded high");
-    if (guest_limit > GUEST_TOP) guest_limit = GUEST_TOP;
-    linux_memory_init(&worker.space, GUEST_BASE, guest_limit);
+    // The window lies below every host mapping. It does not under Linux's legacy layout (an
+    // unlimited stack rlimit), which maps libraries bottom-up from a third of the address space.
+    if (lowest_mapping() < MM_ARENA_END) fail("the worker must be a position-independent executable loaded above the guest arena");
+    linux_memory_init(&worker.space, GUEST_BASE, MM_ARENA_END);
     worker.process = (KernelProcess){
         .machine = GUEST_X86_64, .pid = getpid(), .abi = &guest_abi_x86_64, .host = &host_system,
         .memory = &worker.space.memory};

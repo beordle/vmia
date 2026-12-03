@@ -1,5 +1,6 @@
 #include "program.h"
 #include "../core/errno_map.h"
+#include "../core/mm.h"
 #include "../core/sys_file.h"
 #include "../core/vdso.h"
 
@@ -8,8 +9,6 @@
 #include <sys/auxv.h>
 #include <sys/mman.h>
 #include <sys/random.h>
-
-enum { STACK_BYTES = 8 << 20 };
 
 void linux_program_release(LinuxPreparedProgram *prepared) {
     kernel_program_release(&prepared->program);
@@ -99,14 +98,12 @@ static int64_t install_vdso(LinuxAddressSpace *space) {
 int linux_program_install(LinuxAddressSpace *space, LinuxPreparedProgram *prepared, LinuxProgram *out) {
     KernelProgram *program = &prepared->program;
     KernelExec *exec = &program->exec;
-    // The layout Linux uses: the stack at the top, a position-independent program two thirds of
-    // the way up with the heap (brk) growing above it, other mappings, the interpreter among them,
-    // top-down below the stack.
-    int64_t stack = linux_memory_map_stack(space, STACK_BYTES);
+    // The layout every worker uses (core/mm.h), in its order: the stack at the top of the arena, a
+    // position-independent program at MM_ARENA_PROGRAMS with the heap (brk) growing above it, the
+    // interpreter and the vDSO top-down below the stack.
+    int64_t stack = linux_memory_map_stack(space, MM_STACK_BYTES);
     if (stack < 0) return (int)stack;
-    uint64_t window = space->high - space->low;
-    uint64_t program_base = (space->low + window / 3 * 2) & ~(space->memory.page_size - 1);
-    int64_t bias = load_elf(space, exec->data, &program->image, program_base);
+    int64_t bias = load_elf(space, exec->data, &program->image, MM_ARENA_PROGRAMS);
     if (bias < 0) return (int)bias;
     *out = (LinuxProgram){.entry = program->image.entry.value, .images = prepared->images, .image_count = 1};
     int error = code_image(space, exec->data, exec->size, &program->image, (uint64_t)bias, &prepared->images[0]);

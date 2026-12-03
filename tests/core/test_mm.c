@@ -1,4 +1,5 @@
-// Region bookkeeping, free-range search and the memory system calls (core/mm.c).
+// Region bookkeeping, free-range search, the memory system calls and the guest address layout
+// (core/mm.c).
 
 #include "check.h"
 #include "errno_map.h"
@@ -53,8 +54,16 @@ static int fake_move(const MmSpace *space, uint64_t old, uint64_t old_size, uint
 }
 static const MmHost fake_host = {fake_map, fake_change, fake_protect, fake_advise, fake_move};
 
-enum { LOW = 0x100000, HIGH = 0x1000000, PROT_RW = 3, ANONYMOUS_PRIVATE = 0x22, FIXED = 0x10,
-       NOREPLACE = 0x100000 };
+static int fake_take(void *context, uint64_t start, uint64_t size) {
+    (void)context, (void)size;
+    return start == taken ? -LINUX_EEXIST : 0;
+}
+
+enum { PROT_RW = 3, ANONYMOUS_PRIVATE = 0x22, ANONYMOUS_SHARED = 0x21, FIXED = 0x10, NOREPLACE = 0x100000,
+       MAP_32BIT = 0x40 };
+
+// A window at the top of the arena, where mmap places memory.
+static const uint64_t LOW = MM_ARENA_END - 0xf00000, HIGH = MM_ARENA_END;
 
 static void system_calls(void) {
     GuestMemory memory = empty();
@@ -112,7 +121,7 @@ static void system_calls(void) {
     CHECK_EQ(mm_protect(&space, LOW, 2 * PAGE, 1), -LINUX_ENOMEM);
 
     // brk grows after `start`, shrinks back, and ignores requests below `start`.
-    uint64_t start = 0x200000, brk = start;
+    uint64_t start = LOW + 0x100000, brk = start;
     CHECK_EQ(mm_brk(&space, start, &brk, start + PAGE + 1), start + PAGE + 1);
     CHECK_EQ(permissions_at(&memory, start + PAGE), RW | GUEST_ANONYMOUS);
     CHECK_EQ(mm_brk(&space, start, &brk, start - PAGE), start + PAGE + 1);
@@ -126,6 +135,79 @@ static void system_calls(void) {
     CHECK_EQ(mm_brk(&space, start, &brk, start + 2 * PAGE), start + 2 * PAGE);
 
     free(memory.regions);
+}
+
+// The layout two workers give the same loader and system calls: one whose window is the arena
+// (Windows) and one whose window reaches below it (Linux). Both must place everything at the same
+// addresses, so that a snapshot of either restores on the other.
+static void layout(void) {
+    const uint64_t granule = MM_GRANULE, stack_bytes = MM_STACK_BYTES;
+    GuestMemory arena_memory = empty(), wide_memory = empty();
+    MmSpace arena = {.memory = &arena_memory, .low = MM_ARENA, .high = MM_ARENA_END,
+                     .map_32bit_limit = 0x80000000, .host = &fake_host};
+    MmSpace wide = {.memory = &wide_memory, .low = 0x10000, .high = MM_ARENA_END,
+                    .map_32bit_limit = 0x80000000, .host = &fake_host};
+    MmSpace *spaces[] = {&arena, &wide};
+    for (size_t i = 0; i < 2; ++i) {
+        const MmSpace *space = spaces[i];
+        // The stack first, at the top; the program at MM_ARENA_PROGRAMS; the interpreter and the
+        // vDSO top-down below the stack, each starting on a granule.
+        CHECK_EQ(mm_place(space, 0, stack_bytes, RW, 0), MM_ARENA_END - stack_bytes);
+        CHECK_EQ(mm_place(space, MM_ARENA_PROGRAMS, 0x23000, RX, 0), MM_ARENA_PROGRAMS);
+        uint64_t interpreter = MM_ARENA_END - stack_bytes - 0x30000;
+        CHECK_EQ(mm_place(space, 0, 0x2d000, RX, 0), interpreter);
+        CHECK_EQ(mm_place(space, 0, PAGE, RX, 0), interpreter - granule);
+        // A taken program address moves the program top-down too.
+        CHECK_EQ(mm_place(space, MM_ARENA_PROGRAMS, PAGE, RX, 0), interpreter - 2 * granule);
+
+        // mmap fills the arena top-down below the stack, a page at a time, first in the rest of
+        // the interpreter's last granule.
+        uint64_t below_stack = MM_ARENA_END - stack_bytes;
+        uint64_t args[6] = {0, PAGE, PROT_RW, ANONYMOUS_PRIVATE, 0, 0};
+        CHECK_EQ(mm_map(space, args, NULL), below_stack - PAGE);
+        // A hint is taken in the arena, and not below it, where Windows has no room.
+        args[0] = MM_ARENA + 0x100000;
+        CHECK_EQ(mm_map(space, args, NULL), MM_ARENA + 0x100000);
+        args[0] = 0x10000000;
+        CHECK_EQ(mm_map(space, args, NULL), below_stack - 2 * PAGE);
+
+        // A shared mapping the kernel places starts on a granule and keeps the rest of it free:
+        // a private one placed after it, by hint or not, goes elsewhere.
+        uint64_t shared[6] = {0, PAGE, PROT_RW, ANONYMOUS_SHARED, 0, 0};
+        uint64_t shared_at = interpreter - 3 * granule;
+        CHECK_EQ(mm_map(space, shared, NULL), shared_at);
+        CHECK_EQ(permissions_at(space->memory, shared_at), RW | GUEST_ANONYMOUS | GUEST_SHARED);
+        args[0] = shared_at + PAGE;
+        CHECK_EQ(mm_map(space, args, NULL), below_stack - 3 * PAGE);
+        // Its hint is rounded down to a granule; a MAP_FIXED shared mapping keeps its address.
+        shared[0] = MM_ARENA + 0x200000 + PAGE;
+        CHECK_EQ(mm_map(space, shared, NULL), MM_ARENA + 0x200000);
+        shared[0] = MM_ARENA + 0x300000 + PAGE;
+        shared[3] = ANONYMOUS_SHARED | FIXED;
+        CHECK_EQ(mm_map(space, shared, NULL), MM_ARENA + 0x300000 + PAGE);
+        // An unmapped shared granule is free again.
+        CHECK_EQ(mm_unmap(space, shared_at, PAGE), 0);
+        args[0] = shared_at;
+        CHECK_EQ(mm_map(space, args, NULL), shared_at);
+    }
+    CHECK_EQ(arena_memory.region_count, wide_memory.region_count);
+
+    // Where the windows differ: a fixed-address program and MAP_32BIT need room below the arena.
+    CHECK_EQ(mm_place(&wide, 0x400000, 0x10000, RX, 1), 0x400000);
+    CHECK_EQ(mm_place(&arena, 0x400000, 0x10000, RX, 1), -LINUX_ENOMEM);
+    uint64_t low[6] = {0, PAGE, PROT_RW, ANONYMOUS_PRIVATE | MAP_32BIT, 0, 0};
+    CHECK_EQ(mm_map(&wide, low, NULL), 0x80000000 - PAGE);
+    CHECK_EQ(mm_map(&arena, low, NULL), -LINUX_ENOMEM);
+
+    // A loader without an MmSpace (Windows) gets the same places, skipping what the host has.
+    GuestMemory loader = empty();
+    taken = MM_ARENA_END - stack_bytes;
+    CHECK_EQ(mm_place_with(&loader, 0, stack_bytes, fake_take, NULL), MM_ARENA_END - 2 * stack_bytes);
+    taken = 0;
+    CHECK_EQ(mm_place_with(&loader, MM_ARENA_PROGRAMS, 0x23000, fake_take, NULL), MM_ARENA_PROGRAMS);
+
+    free(arena_memory.regions);
+    free(wide_memory.regions);
 }
 
 int main(void) {
@@ -199,5 +281,6 @@ int main(void) {
     free(memory.regions);
     free(search.regions);
     system_calls();
+    layout();
     return check_result();
 }

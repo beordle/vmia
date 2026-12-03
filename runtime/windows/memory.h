@@ -20,11 +20,12 @@
 
 typedef struct WindowsAllocation WindowsAllocation;
 
-// New guest memory for the loader, below the programs loaded before it in the arena, so that the
-// space above the first program stays free for its heap (brk) and for mmap, which fills the
-// arena from the top. VirtualAlloc's arguments and result; the reservation spans whole units of
-// the allocation granularity.
-void *windows_guest_alloc(size_t size, unsigned long type, unsigned long protection);
+// New guest memory for the loader, where core/mm.h's layout puts it given what `memory` holds
+// (mm_place_with; `hint`: MM_ARENA_PROGRAMS for the program, 0 for the rest), skipping address
+// space that is not free. VirtualAlloc's `type` and `protection`, and its result; the
+// reservation spans whole units of the allocation granularity.
+void *windows_guest_alloc(const GuestMemory *memory, uint64_t hint, size_t size, unsigned long type,
+                          unsigned long protection);
 
 // mmap(2) of anonymous memory with Linux's x86-64 argument order; -LINUX_ENODEV for a file, which
 // the caller maps itself, and -LINUX_ENOSYS for shared memory, which Windows cannot hand to a

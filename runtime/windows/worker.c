@@ -18,6 +18,7 @@
 #include "../core/file_io.h"
 #include "../core/futex.h"
 #include "../core/guest.h"
+#include "../core/mm.h"
 #include "../core/pipe.h"
 #include "../core/program.h"
 #include "../core/signal.h"
@@ -71,7 +72,14 @@ typedef struct {
 #include "static_profile.h"
 #endif
 
-enum { GUEST_STACK_BYTES = 1 << 20, DISPATCH_STACK_BYTES = 1 << 16 };
+enum {
+#ifdef ELF_RUNTIME_X86_SHADOW
+    GUEST_STACK_BYTES = MM_STACK_BYTES, // in the arena, where core/mm.h's layout puts it
+#else
+    GUEST_STACK_BYTES = 1 << 20, // in the Windows thread's reserved stack (start_guest)
+#endif
+    DISPATCH_STACK_BYTES = 1 << 16,
+};
 
 typedef struct {
     unsigned char *base;
@@ -188,7 +196,9 @@ static int map_elf(const unsigned char *data, ElfImage *image,
         high = (end + mask) & ~mask;
         pages[i] = (GuestRegion){{start}, high - start, region.permissions};
     }
-    unsigned char *base = windows_guest_alloc((size_t)(high - low), MEM_RESERVE, PAGE_NOACCESS);
+    // The program, which `bias` is NULL for, goes where the layout puts programs (core/mm.h).
+    unsigned char *base = windows_guest_alloc(&candidate->memory, bias ? 0 : MM_ARENA_PROGRAMS, (size_t)(high - low),
+                                              MEM_RESERVE, PAGE_NOACCESS);
     if (!base) return -12;
 #ifndef ELF_RUNTIME_X86_SHADOW
     size_t patched = 0;
@@ -259,7 +269,7 @@ static void release_image(WindowsImage *image) {
 
 static int install_vdso(WindowsImage *image) {
     size_t page = image->memory.page_size;
-    void *address = windows_guest_alloc(page, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    void *address = windows_guest_alloc(&image->memory, 0, page, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     if (!address) return -12;
     DWORD previous;
 #ifdef ELF_RUNTIME_X86_SHADOW
@@ -1517,8 +1527,10 @@ static int start_guest(void) {
     _Alignas(16) unsigned char dispatch_stack[DISPATCH_STACK_BYTES];
 #ifdef ELF_RUNTIME_X86_SHADOW
     // The guest's stack is memory of its own, which a fork child can have at the same address:
-    // the Windows thread's stack is where the child's own thread stack is.
-    unsigned char *guest_stack = windows_guest_alloc(GUEST_STACK_BYTES, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    // the Windows thread's stack is where the child's own thread stack is. It is the first guest
+    // memory, which the layout (core/mm.h) puts at the top of the arena.
+    unsigned char *guest_stack = windows_guest_alloc(&worker.image.memory, 0, GUEST_STACK_BYTES,
+                                                     MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     if (!guest_stack) return reject("cannot allocate the guest stack");
 #else
     // In the Windows thread's reserved stack: exception dispatch uses guest RSP before the

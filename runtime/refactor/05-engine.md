@@ -39,7 +39,7 @@
 > - **磁盘缓存**：键是 SHA-256（`core/sha256.c`），覆盖翻译器版本（`X86_TRANSLATOR_VERSION`）、指令策略、入口点、镜像代码区的地址、权限和内容。每个银行开头有一组跳板桩（`X86_STUB_*`），块经桩到达跳板，所以代码只依赖银行地址和 guest 地址；下次运行在同一地址映射银行即可原样使用，地址拿不到就当未命中。宿主只提供按键存取字节块（`X86ShadowHost.cache_load/cache_store`；POSIX 的实现是 `host/posix/content_cache.c`）。缓存条目整体校验（格式、键、载荷摘要、每个块和补丁的边界）后才使用。
 > - **指令策略**（`arch/x86_64/insn_policy.c`）：CPUID、RDTSC、RDTSCP、RDRAND、RDSEED 各自放行、模拟或禁止（SIGILL）。翻译器在这类指令处结束块，经 `x86_64_shadow_trap_trampoline` 交给引擎，此时全部 guest 寄存器都在 `X86ThreadState` 里。影子模式和 AOT 模式都执行同一张表。
 > - **快照的安全点**：系统调用、陷入、间接分支未命中三处入口都已把全部 guest 寄存器存进 `X86ThreadState`，引擎持有线程状态；快照在这些点停住线程，由 core 序列化内存映射和 fd 表（尚未实现）。
-> - **kick**（`engine/shadow/x86_64.h`）：别的线程调用 `x86_shadow_request_safe_point` 后打断目标线程，宿主把被打断的寄存器交给 `x86_shadow_steer`（与宿主无关）：在块入口立即停下，块中间用 TF 单步到下一个块入口，调度器回到翻译代码之前在 `L_x86_restore_and_go` 检查请求。停下时全部 guest 寄存器在 `X86ThreadState` 里，引擎调用 `X86ShadowHost.safe_point`。翻译代码里的故障走同一条路（`x86_shadow_catch_fault`），引擎重新翻译该块找出出错的 guest 指令。Linux 的宿主部分是一个实时信号（`linux/thread.c`），Windows 可以用挂起线程、改写上下文实现同一组调用。Linux worker 把 guest 地址空间上限固定在 2^46，guest 布局每次运行都相同，这既是缓存命中的前提，也是快照和重放的前提。
+> - **kick**（`engine/shadow/x86_64.h`）：别的线程调用 `x86_shadow_request_safe_point` 后打断目标线程，宿主把被打断的寄存器交给 `x86_shadow_steer`（与宿主无关）：在块入口立即停下，块中间用 TF 单步到下一个块入口，调度器回到翻译代码之前在 `L_x86_restore_and_go` 检查请求。停下时全部 guest 寄存器在 `X86ThreadState` 里，引擎调用 `X86ShadowHost.safe_point`。翻译代码里的故障走同一条路（`x86_shadow_catch_fault`），引擎重新翻译该块找出出错的 guest 指令。Linux 的宿主部分是一个实时信号（`linux/thread.c`），Windows 可以用挂起线程、改写上下文实现同一组调用。guest 布局由 core 的规则固定（`core/mm.h`，04-kernel.md 4e），每次运行、每个宿主都相同，这既是缓存命中的前提，也是快照和重放的前提。
 >
 > Linux 上两个引擎（`ELFRUN_ENGINE=shadow|aot`，默认 aot）跑同一组测试（`tests/linux/run.sh`），另有缓存命中、策略模拟和禁止的测试。Windows 的 x64 影子构建用同一份引擎，但还没有接缓存和策略的宿主部分；Windows 的模式 (i)（构建期 profile 改写）以后可以由 AOT 模式取代。
 >
