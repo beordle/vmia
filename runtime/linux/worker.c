@@ -295,6 +295,16 @@ static int64_t arch_control(LinuxGuestThread *thread, uint64_t code, uint64_t ar
     }
 }
 
+// Whether the host kernel keeps its clocks on the TSC: it found the TSC synchronized between CPUs
+// and steady, so the vDSO's clocks may read it too (x86_shadow_vdso_counter).
+static int host_keeps_time_on_tsc(void) {
+    char source[16] = {0};
+    int fd = open("/sys/devices/system/clocksource/clocksource0/current_clocksource", O_RDONLY | O_CLOEXEC);
+    ssize_t count = fd < 0 ? -1 : read(fd, source, sizeof(source) - 1);
+    if (fd >= 0) close(fd);
+    return count >= 3 && !strcmp(source, "tsc\n");
+}
+
 static int sample_clock(uint32_t clock, int resolution, int64_t value[2]) {
     struct timespec time;
     if ((resolution ? clock_getres : clock_gettime)((clockid_t)clock, &time)) return -errno;
@@ -1035,6 +1045,7 @@ static int64_t finish_vfork(KernelTask *task, int64_t pid) {
 // middle of a system call whose locks it holds.
 static void become_child_process(KernelTask *task, int32_t pid) {
     kernel_locks_after_fork(task);
+    guest_vdso_clock_forked();
     task_thread(task)->guest.tid = (uint32_t)gettid();
     worker.live_threads = 1;
     kernel_task_alone(task);
@@ -1207,6 +1218,7 @@ static const GuestHost host = {
 // that another thread's execve ends (GUEST_EXIT_THREAD).
 static void handle_syscall(LinuxGuestThread *thread, GuestSyscall *call) {
     KernelTask *task = &worker_thread(thread)->task;
+    guest_vdso_clock_tick(); // the vDSO's clocks kept current, before the call takes any lock
     GuestSyscallResult result = linux_x86_64_syscall(task, &host, call);
     if (result.exited && kernel_vfork_active(&worker.process)) {
         // A vfork child that exits becomes a process only to end with its status.
@@ -1737,6 +1749,8 @@ int main(int argc, char **argv) {
         .sent_signal = catch_signal,
     };
     configure_engine(&config, restore);
+    GuestVdsoCounter counter = x86_shadow_vdso_counter(&config.insn_policy, NULL, host_keeps_time_on_tsc());
+    guest_vdso_clock_setup(&counter);
     if (restore) {
         restore_snapshot(argv[2], &config.insn_policy);
         guest_isa = config.insn_policy.isa;

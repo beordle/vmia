@@ -182,6 +182,11 @@ typedef struct {
     int (*sync)(const MmSpace *space, uint64_t start, uint64_t size, uint64_t flags);
 } MmHost;
 
+// What the host mapping must allow for a region's `permissions`. The engine runs guest code only
+// from its translations, so guest code is data to the host and is never host-executable
+// (exec_hooks.h).
+unsigned mm_host_access(unsigned permissions);
+
 struct MmSpace {
     GuestMemory *memory;
     uint64_t low, high;       // the window
