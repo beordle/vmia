@@ -1840,19 +1840,27 @@ static void drain_signals(const sigset_t *set) {
 }
 
 // A connected pair of TCP sockets on the loopback, or -1s.
-static void tcp_pair(int pair[2]) {
+// A connected pair of loopback TCP sockets: pair[0] accepted, pair[1] connected. A nonzero
+// `buffer` sets the receive buffer of pair[0] and the send buffer of pair[1].
+static void tcp_pair_sized(int pair[2], int buffer) {
     struct sockaddr_in address = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
     socklen_t size = sizeof(address);
     int listener = socket(AF_INET, SOCK_STREAM, 0);
     pair[0] = pair[1] = -1;
+    if (buffer && listener >= 0) setsockopt(listener, SOL_SOCKET, SO_RCVBUF, &buffer, sizeof(buffer));
     if (listener < 0 || bind(listener, (struct sockaddr *)&address, sizeof(address)) || listen(listener, 1) ||
         getsockname(listener, (struct sockaddr *)&address, &size)) {
         close(listener);
         return;
     }
     pair[1] = socket(AF_INET, SOCK_STREAM, 0);
+    if (buffer && pair[1] >= 0) setsockopt(pair[1], SOL_SOCKET, SO_SNDBUF, &buffer, sizeof(buffer));
     if (pair[1] >= 0 && !connect(pair[1], (struct sockaddr *)&address, sizeof(address))) pair[0] = accept(listener, NULL, NULL);
     close(listener);
+}
+
+static void tcp_pair(int pair[2]) {
+    tcp_pair_sized(pair, 0);
 }
 
 // An open file with O_ASYNC sends its owner a signal as it becomes ready: the F_SETSIG one, with
@@ -1950,6 +1958,29 @@ static void check_async_io(void) {
     on = fcntl(pair[0], F_SETFL, fcntl(pair[0], F_GETFL) & ~O_ASYNC) == 0 && !(fcntl(pair[0], F_GETFL) & O_ASYNC);
     signal = send(pair[1], "u", 1, MSG_OOB) == 1 ? sigtimedwait(&io, &info, &patience) : -1;
     report("async-urgent", on && signal == SIGURG, "no SIGURG for out-of-band data");
+    close(pair[0]);
+    close(pair[1]);
+    drain_signals(&io);
+
+    // The urgent pointer ahead of its byte: with the receiver's window shut, the sender's window
+    // probe carries the pointer alone. Linux sends SIGURG as the pointer arrives; the byte is not
+    // there yet (a peek at it fails with EAGAIN) and poll shows no POLLPRI.
+    tcp_pair_sized(pair, 4096);
+    on = fcntl(pair[0], F_SETOWN, getpid()) == 0 && fcntl(pair[1], F_SETFL, fcntl(pair[1], F_GETFL) | O_NONBLOCK) == 0;
+    static char chunk[512], held[1 << 16];
+    int receiver_holds = -1;
+    // Send until what the receiver holds stays the same while the sender still takes data.
+    for (int rounds = 0, still = 0; on && rounds < 1000 && still < 5; ++rounds) {
+        int before = receiver_holds;
+        ssize_t sent = send(pair[1], chunk, sizeof(chunk), 0);
+        struct timespec nap = {0, 200 * 1000};
+        nanosleep(&nap, NULL);
+        receiver_holds = (int)recv(pair[0], held, sizeof(held), MSG_PEEK | MSG_DONTWAIT);
+        still = receiver_holds == before && sent > 0 ? still + 1 : 0;
+    }
+    signal = on && send(pair[1], "u", 1, MSG_OOB) == 1 ? sigtimedwait(&io, &info, &patience) : -1;
+    int ahead = recv(pair[0], &byte, 1, MSG_OOB | MSG_PEEK | MSG_DONTWAIT) == -1 && errno == EAGAIN;
+    report("async-urgent-ahead", signal == SIGURG && ahead, "no SIGURG for an urgent pointer ahead of its byte");
     close(pair[0]);
     close(pair[1]);
     drain_signals(&io);
