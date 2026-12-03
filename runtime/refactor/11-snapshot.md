@@ -273,7 +273,10 @@ wine elfrun-shadow-engine-test.exe run --rootfs 'Z:\...\alpine.bin' --rootfs-upp
 | `27c2880-windows-counter` | 27c2880 | Wine 下的 Windows | 第 0 版，表版本 2 |
 | `f480f35-linux-counter` | f480f35 | Linux | 第 0 版，表版本 3 |
 | `f480f35-windows-state` | f480f35 | Wine 下的 Windows | 第 0 版，表版本 3 |
-| `HEAD 提交-*` | 本系列提交之后的构建 | Linux 和 Windows | 第 1 版 |
+| `0969e86-linux-counter`、`-linux-state`、`-linux-names` | 0969e86（第一个带版本的构建） | Linux | 第 1 版 |
+| `0969e86-windows-counter`、`-windows-state` | 0969e86 | Wine 下的 Windows | 第 1 版 |
+
+所有条目都由 Linux worker 和 Wine 下的 Windows worker 恢复，共 20 次。
 
 **加一个条目**（发布时，以及改了某节或某种文件记录格式的提交里）：
 
