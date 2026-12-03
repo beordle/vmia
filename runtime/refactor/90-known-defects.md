@@ -147,7 +147,7 @@
 | Linux worker 未路由的调用 | x86-64 的 `select`（23）、`truncate`（76）；epoll、eventfd 没有宿主实现 | `select` 经 `poll` 实现；epoll 接 `core/epoll.c` |
 | 文件锁 | `flock`、`fcntl` 的 `F_SETLK*` 返回成功但不加锁，`F_GETLK` 总是 `F_UNLCK` | 单进程内记账；多进程时交给宿主的 OFD 锁 |
 | `fallocate` | 返回 `EOPNOTSUPP` | 宿主有 `fallocate`/`F_PREALLOCATE` 时转交 |
-| 带 fs 前缀的 EVEX | 翻译器拒绝 | 有实际程序用到再做 |
-| VEX 指令的 fs 改写 | 用的是 `d->rex`，VEX/EVEX 的寄存器扩展位不在那里（此前就有） | 改为从解码出的扩展位取 |
+| ~~带 fs 前缀的 EVEX~~ | ~~翻译器拒绝~~ | 已做：fs 改写只把内存操作数的基址换成暂存寄存器（fs 基址 + 原基址），索引、比例和按原编码保留的位移都不动，所以 EVEX 的压缩 disp8 和 VSIB 都不用特殊处理；测试在 `tests/arch/x86_64/test_fs_rewrite.c`（check_build 的 X） |
+| ~~VEX 指令的 fs 改写~~ | ~~用的是 `d->rex`，VEX/EVEX 的寄存器扩展位不在那里（此前就有）~~ | 已做：解码把 REX、VEX、XOP、EVEX 的 W/R/X/B 统一放进 `ext`，vvvv 放进 `vvvv`，fs 改写和远 RIP 相对改写都从这里取。同类问题一并修了：暂存寄存器避开 vvvv 指名的寄存器、优先 rsi/rdi/rbp 以避开隐式使用的 rax 到 rdx（`shl … cl`、`cmpxchg8b`）；XOP 按前缀解码（此前当作 `pop`）；EVEX `0F 7A/7B` 有 ModRM；REX 后接旧前缀时被忽略、REX 后接 VEX/XOP/EVEX 为 #UD；无内存操作数的 fs 前缀原样保留，作用于隐式内存操作数（moffs、串指令、`xlat`、`maskmov`、`monitor`、`clzero`）的 fs 前缀翻译为 ud2。仍未处理：`call/jmp fs:[…]`（`emit_indirect_rm` 丢掉段前缀）、gs 前缀（不改写）、APX 的 REX2 |
 | macOS 的 rootfs 遍历 | `macos/rootfs.c` 有自己的一套逐级解析 | macOS worker 改用 `dir_fs` 时删除 |
 | macOS 的 ioctl 请求号 | `macos/darwin_guest.c` 仍写数字，core 的名字在 `core/types.h`（`KERNEL_TCGETS` 等） | 同上 |

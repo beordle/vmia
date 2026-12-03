@@ -12,6 +12,8 @@
 # H  macOS worker compiles with every build-time profile option of the native engine (zig)
 # E  core/ unit tests build and pass (host C compiler)
 # W  Windows host layer tests (tests/windows) build (zig); tests/windows/run.sh also runs them under Wine
+# X  x86-64 translator (arch/x86_64/) unit tests build and pass (host C compiler; x86-64 Linux host,
+#    skipped on other machines)
 # L  Linux x86-64 worker builds and runs guest programs with each engine (x86-64 Linux host; zig builds
 #    the guest programs). Skipped on other machines.
 # S  Windows x64 shadow worker runs the guest smoke test under wine (tools/wine_smoke.sh), with
@@ -21,18 +23,18 @@
 #   ZIG        zig executable (default: zig on PATH). Version 0.15.2 is known to work:
 #                pip download ziglang==0.15.2 -d "$tmp/whl" --no-deps
 #                pip install --target "$tmp/zigpkg" "$tmp"/whl/*.whl
-#   CC         host C compiler for checks A, E and L (default: cc)
+#   CC         host C compiler for checks A, E, X and L (default: cc)
 #   MACOS_SDK  path to a macOS SDK; when unset, check B uses the declaration stubs in
 #              tools/macos-sdk-stubs for the few SDK headers zig does not ship
 #   WINE       wine executable for check S (default: wine on PATH); WINEPREFIX as for wine
 set -eu
 
 runtime=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-only=ABCDEFGHWLS
+only=ABCDEFGHWXLS
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --only) only=$(printf '%s' "$2" | tr -d ', '); shift 2 ;;
-        -h|--help) sed -n '2,26p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,28p' "$0"; exit 0 ;;
         -*) printf 'unknown option: %s\n' "$1" >&2; exit 2 ;;
         *) break ;;
     esac
@@ -245,6 +247,16 @@ if want W && need_zig W; then
     else
         sed 's/^/    /' "$out/W.log" | tail -n 30
         fail W "Windows host layer tests"
+    fi
+fi
+
+if want X; then
+    if [ "$(uname -s)" != Linux ] || [ "$(uname -m)" != x86_64 ]; then
+        skip X "needs an x86-64 Linux host"
+    elif CC="$cc" sh "$runtime/../tests/arch/x86_64/run.sh" "$out/X"; then
+        pass X
+    else
+        fail X "x86-64 translator unit tests"
     fi
 fi
 
