@@ -14,13 +14,13 @@
 //   x86-64   CPUID leaves 1, 7, 0xd and 0x80000001 (guest_cpu_x86_cpuid) and XGETBV
 //            (guest_cpu_x86_xcr0), when the engine emulates them (arch/x86_64/insn_policy.h);
 //   aarch64  the ID registers MRS reads (guest_cpu_aarch64_id_register), which the translator
-//            always emulates;
+//            always emulates, as Linux does (so every aarch64 model has HWCAP_CPUID);
 //   both     AT_HWCAP, AT_HWCAP2 and AT_PLATFORM (guest_cpu_auxv) and the feature list of
 //            /proc/cpuinfo (guest_cpu_features_text).
 //
 // A named baseline is also the guest's instruction set: the translators look up what each
 // instruction needs (GuestCpuFeature) when they translate it, and one the model lacks raises
-// SIGILL, as on a CPU without it, whatever the host has (arch/x86_64/insn_isa.h,
+// SIGILL, as on a CPU without it, whatever the host has (abi/isa_policy.h, arch/*/insn_isa.c,
 // refactor/05-engine.md). The `host` baseline enforces nothing.
 
 #include "../core/guest.h"
@@ -30,13 +30,14 @@
 
 // Named baselines. The values are recorded in snapshots: never renumber them.
 typedef enum {
-    GUEST_CPU_HOST = 0,          // x86-64: the host's CPU as it is; nothing is hidden
+    GUEST_CPU_HOST = 0,          // the host's CPU as it is (aarch64: what the translator carries of it)
     GUEST_CPU_X86_64_V1 = 1,     // the x86-64 psABI levels
     GUEST_CPU_X86_64_V2 = 2,
     GUEST_CPU_X86_64_V3 = 3,
     GUEST_CPU_X86_64_V4 = 4,
-    GUEST_CPU_ARMV8 = 16,        // aarch64: FP and Advanced SIMD
-    GUEST_CPU_ARMV8_CRYPTO = 17, // and AES, PMULL, SHA1, SHA2, CRC32
+    GUEST_CPU_ARMV8 = 16,            // aarch64: FP and Advanced SIMD
+    GUEST_CPU_ARMV8_CRYPTO = 17,     // and AES, PMULL, SHA1, SHA2, CRC32
+    GUEST_CPU_ARMV8_CRYPTO_LSE = 18, // and the LSE atomics (emulated where the host lacks them)
 } GuestCpuBaseline;
 
 // The feature words of a model. x86-64 keeps CPUID registers as they read, two to a word;
@@ -156,12 +157,14 @@ enum {
 };
 #undef GUEST_X86
 
-// The aarch64 features the instruction tables name, at their AT_HWCAP and AT_HWCAP2 bits.
+// The aarch64 features, at their Linux AT_HWCAP and AT_HWCAP2 bits (arch/arm64/include/uapi/asm/
+// hwcap.h): the vocabulary of aarch64 models and of the instruction table (arch/aarch64/insn_isa.c).
 #define GUEST_A64(bit) GUEST_CPU_FEATURE(GUEST_CPU_AARCH64_HWCAP, bit)
 #define GUEST_A64_2(bit) GUEST_CPU_FEATURE(GUEST_CPU_AARCH64_HWCAP2, bit)
 enum {
     GUEST_A64_FP = GUEST_A64(0),
     GUEST_A64_ASIMD = GUEST_A64(1),
+    GUEST_A64_EVTSTRM = GUEST_A64(2),
     GUEST_A64_AES = GUEST_A64(3),
     GUEST_A64_PMULL = GUEST_A64(4),
     GUEST_A64_SHA1 = GUEST_A64(5),
@@ -170,10 +173,12 @@ enum {
     GUEST_A64_ATOMICS = GUEST_A64(8),
     GUEST_A64_FPHP = GUEST_A64(9),
     GUEST_A64_ASIMDHP = GUEST_A64(10),
+    GUEST_A64_CPUID = GUEST_A64(11),
     GUEST_A64_ASIMDRDM = GUEST_A64(12),
     GUEST_A64_JSCVT = GUEST_A64(13),
     GUEST_A64_FCMA = GUEST_A64(14),
     GUEST_A64_LRCPC = GUEST_A64(15),
+    GUEST_A64_DCPOP = GUEST_A64(16),
     GUEST_A64_SHA3 = GUEST_A64(17),
     GUEST_A64_SM3 = GUEST_A64(18),
     GUEST_A64_SM4 = GUEST_A64(19),
@@ -181,11 +186,50 @@ enum {
     GUEST_A64_SHA512 = GUEST_A64(21),
     GUEST_A64_SVE = GUEST_A64(22),
     GUEST_A64_ASIMDFHM = GUEST_A64(23),
+    GUEST_A64_DIT = GUEST_A64(24),
+    GUEST_A64_USCAT = GUEST_A64(25),
+    GUEST_A64_ILRCPC = GUEST_A64(26),
     GUEST_A64_FLAGM = GUEST_A64(27),
+    GUEST_A64_SSBS = GUEST_A64(28),
+    GUEST_A64_SB = GUEST_A64(29),
+    GUEST_A64_PACA = GUEST_A64(30),
+    GUEST_A64_PACG = GUEST_A64(31),
+    GUEST_A64_DCPODP = GUEST_A64_2(0),
+    GUEST_A64_SVE2 = GUEST_A64_2(1),
+    GUEST_A64_SVEAES = GUEST_A64_2(2),
+    GUEST_A64_SVEPMULL = GUEST_A64_2(3),
+    GUEST_A64_SVEBITPERM = GUEST_A64_2(4),
+    GUEST_A64_SVESHA3 = GUEST_A64_2(5),
+    GUEST_A64_SVESM4 = GUEST_A64_2(6),
+    GUEST_A64_FLAGM2 = GUEST_A64_2(7),
     GUEST_A64_FRINT = GUEST_A64_2(8),
+    GUEST_A64_SVEI8MM = GUEST_A64_2(9),
+    GUEST_A64_SVEF32MM = GUEST_A64_2(10),
+    GUEST_A64_SVEF64MM = GUEST_A64_2(11),
+    GUEST_A64_SVEBF16 = GUEST_A64_2(12),
     GUEST_A64_I8MM = GUEST_A64_2(13),
     GUEST_A64_BF16 = GUEST_A64_2(14),
+    GUEST_A64_DGH = GUEST_A64_2(15),
     GUEST_A64_RNG = GUEST_A64_2(16),
+    GUEST_A64_BTI = GUEST_A64_2(17),
+    GUEST_A64_MTE = GUEST_A64_2(18),
+    GUEST_A64_ECV = GUEST_A64_2(19),
+    GUEST_A64_AFP = GUEST_A64_2(20),
+    GUEST_A64_RPRES = GUEST_A64_2(21),
+    GUEST_A64_MTE3 = GUEST_A64_2(22),
+    GUEST_A64_SME = GUEST_A64_2(23),
+    GUEST_A64_WFXT = GUEST_A64_2(31),
+    GUEST_A64_EBF16 = GUEST_A64_2(32),
+    GUEST_A64_SVE_EBF16 = GUEST_A64_2(33),
+    GUEST_A64_CSSC = GUEST_A64_2(34),
+    GUEST_A64_RPRFM = GUEST_A64_2(35),
+    GUEST_A64_SVE2P1 = GUEST_A64_2(36),
+    GUEST_A64_SME2 = GUEST_A64_2(37),
+    GUEST_A64_MOPS = GUEST_A64_2(43),
+    GUEST_A64_HBC = GUEST_A64_2(44),
+    GUEST_A64_SVE_B16B16 = GUEST_A64_2(45),
+    GUEST_A64_LRCPC3 = GUEST_A64_2(46),
+    GUEST_A64_LSE128 = GUEST_A64_2(47),
 };
 #undef GUEST_A64
 #undef GUEST_A64_2
@@ -211,19 +255,21 @@ typedef struct {
 
 _Static_assert(sizeof(GuestCpuModel) == 56, "GuestCpuModel is recorded as it is");
 
-// The baseline a worker uses unless told otherwise: GUEST_CPU_HOST on x86-64 (see
-// refactor/05-engine.md for why), GUEST_CPU_ARMV8_CRYPTO on aarch64.
+// The baseline a worker uses unless told otherwise: GUEST_CPU_HOST (see refactor/05-engine.md for
+// why). A guest that is to move between machines is started with a named one.
 GuestCpuBaseline guest_cpu_default_baseline(GuestMachine machine);
 // The baseline `name` names for `machine` ("host", "x86-64-v2", "armv8-crypto", ...), or -1.
 int guest_cpu_baseline_parse(GuestMachine machine, const char *name);
 const char *guest_cpu_baseline_name(GuestCpuBaseline baseline);
 
-// The host's CPU as a model of baseline GUEST_CPU_HOST: every feature it has. Returns -1 when
-// the host cannot be asked from here: it is not an x86-64 CPU, or `machine` is aarch64, whose
-// ID registers user code cannot read everywhere.
+// The host's CPU as a model of baseline GUEST_CPU_HOST: every feature it has. x86-64 asks CPUID;
+// aarch64, whose ID registers user code cannot read everywhere, asks the host system (Linux's
+// AT_HWCAP, macOS's hw.optional sysctls, Windows' processor features). Returns -1 when the host
+// cannot be asked from here: its CPU is not of `machine`.
 int guest_cpu_host(GuestMachine machine, GuestCpuModel *out);
 
-// The model of the default baseline on this host: what a worker without a choice shows.
+// The model of the default baseline on this host, as an engine that runs guest code as it is
+// shows it (a translating engine shows what it carries: guest_isa_choose).
 const char *guest_cpu_model_default(GuestMachine machine, GuestCpuModel *model);
 
 // The model a guest of `machine` sees with `baseline` on `host` (from guest_cpu_host; NULL when
@@ -263,9 +309,13 @@ void guest_cpu_x86_cpuid(const GuestCpuModel *model, uint32_t leaf, uint32_t sub
 // may not execute it (its CPU has no XSAVE, or `index` is not one it has).
 int guest_cpu_x86_xgetbv(const GuestCpuModel *model, uint32_t index, uint64_t host_value, uint64_t *value);
 
-// aarch64: what an MRS of a CPU ID register (S3_0_C0_C0..7_*, which Linux lets user code read)
-// reads. `mrs` is the instruction with its Rt field cleared. NULL `model` is the default
-// baseline's. Returns -1 for an instruction that reads no such register.
+// aarch64: what an MRS of a CPU ID register (S3_0_C0_C0..7_*, which Linux lets user code read and
+// emulates with sanitised values) reads: the fields of the model's features, as Linux shows them
+// (Documentation/arch/arm64/cpu-feature-registers.rst: ID_AA64ISAR0..2, PFR0..1, ZFR0, MMFR0..2,
+// DFR0; MIDR_EL1 a fixed Cortex-A53, MPIDR_EL1 as Linux's safe value, every other one 0), and
+// nothing of the host's: HWCAP and the ID registers always agree. `mrs` is the instruction with
+// its Rt field cleared. NULL `model`: the armv8 baseline. Returns -1 for an instruction that reads
+// no such register.
 int guest_cpu_aarch64_id_register(const GuestCpuModel *model, uint32_t mrs, uint64_t *value);
 
 #endif

@@ -89,7 +89,8 @@ static const struct {
     {"clock_nanosleep", 230, 115}, {"wait4", 61, 260}, {"accept", 43, 202}, {"accept4", 288, 242},
     {"connect", 42, 203}, {"recvfrom", 45, 207}, {"recvmsg", 47, 212}, {"sendto", 44, 206},
     {"sendmsg", 46, 211}, {"flock", 73, 32}, {"fcntl (F_SETLKW)", 72, 25}, {"rt_sigsuspend", 130, 133},
-    {"pause", 34, -1}, {"rt_sigtimedwait", 128, 137}, {"getrandom", 318, 278},
+    {"pause", 34, -1}, {"rt_sigtimedwait", 128, 137}, {"getrandom", 318, 278}, {"preadv", 295, 69},
+    {"pwritev", 296, 70}, {"preadv2", 327, 286}, {"pwritev2", 328, 287},
 };
 
 static void check_blocking(void) {
@@ -119,6 +120,11 @@ static void check_classes(void) {
     CHECK_EQ(kernel_syscall_info(GUEST_X86_64, 202).lock, KSYS_LOCK_MM_READ); // futex
     CHECK_EQ(kernel_syscall_info(GUEST_AARCH64, 222).lock, KSYS_LOCK_ALL);    // mmap
     CHECK_EQ(kernel_syscall_info(GUEST_AARCH64, 134).lock, KSYS_LOCK_SIGNAL); // rt_sigaction
+    // utime, utimes, futimesat, getdents and fchmodat2 resolve paths or look up descriptors.
+    const int fd_calls[] = {132, 235, 261, 78, 452};
+    for (size_t i = 0; i < sizeof(fd_calls) / sizeof(fd_calls[0]); ++i)
+        CHECK_EQ(kernel_syscall_info(GUEST_X86_64, (uint64_t)fd_calls[i]).lock, KSYS_LOCK_FD);
+    CHECK_EQ(kernel_syscall_info(GUEST_AARCH64, 452).lock, KSYS_LOCK_FD);
     // exit, exit_group and munmap end a vfork child.
     CHECK(kernel_syscall_info(GUEST_X86_64, 60).flags & KSYS_ENDS_VFORK);
     CHECK(kernel_syscall_info(GUEST_X86_64, 231).flags & KSYS_ENDS_VFORK);

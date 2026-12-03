@@ -24,7 +24,9 @@
 #include "types.h"
 #include "waiter.h"
 
-enum { KERNEL_MOUNT_MAX = 16, KERNEL_PATH_MAX = 4096 };
+// Mounts in one process's table: the worker's start-up mounts and the instance's run-time ones
+// (core/mount_space.h, KERNEL_RUNTIME_MOUNTS).
+enum { KERNEL_MOUNT_MAX = 24, KERNEL_PATH_MAX = 4096 };
 
 // A directory inside one file system. The file system decides what the fields mean (a host
 // directory descriptor, an in-memory node). Nodes the mount table holds are borrowed; a node a
@@ -92,11 +94,28 @@ typedef struct KernelFsOps {
     // applied). NULL when the file system has no unnamed files: EOPNOTSUPP, as Linux.
     int (*tmpfile)(void *fs, KernelFsNode dir, const char *path, uint64_t kflags, uint32_t mode,
                    KernelOpened *out);
+    // Extended attributes of the file at `path` (its symbolic link itself with `nofollow`), as
+    // getxattr(2) and its kin define them: getxattr and listxattr return the value's or list's
+    // length (with `cap` 0, the length it would have; -ERANGE when it does not fit), setxattr and
+    // removexattr 0. NULL: -EOPNOTSUPP, as Linux answers on a file system without them.
+    int64_t (*getxattr)(void *fs, KernelFsNode dir, const char *path, int nofollow, const char *name, void *out,
+                        size_t cap);
+    int (*setxattr)(void *fs, KernelFsNode dir, const char *path, int nofollow, const char *name, const void *value,
+                    size_t size, int flags);
+    int64_t (*listxattr)(void *fs, KernelFsNode dir, const char *path, int nofollow, char *out, size_t cap);
+    int (*removexattr)(void *fs, KernelFsNode dir, const char *path, int nofollow, const char *name);
+    // access(2) of the file at `path` for `mode` (KERNEL_ACCESS_*, not 0), for a file system that
+    // decides it itself (FUSE without default_permissions asks its daemon): 0 or a negative errno,
+    // or KERNEL_FS_ACCESS_BY_MODE to leave it to core/, which decides from what stat says, as it
+    // does for every file system without this slot. A read-only mount was checked already.
+    int (*access)(void *fs, KernelFsNode dir, const char *path, int nofollow, unsigned mode);
     // Snapshots: what this file system is (KernelFsSnapshot). Returns 0, or a negative Linux errno
     // when its state cannot be recorded (-LINUX_ENOTSUP), with the reason in out->identity when it
     // has one to give. NULL: no snapshot of a process that mounts it.
     int (*snapshot)(void *fs, KernelFsSnapshot *out);
 } KernelFsOps;
+
+enum { KERNEL_FS_ACCESS_BY_MODE = 1 };
 
 // What stat returns, instead of 0 or an errno, for a magic link that it is asked to follow: the
 // file system cannot know what the open file the link names is, so the caller stats the result
@@ -106,7 +125,7 @@ enum { KERNEL_FS_STAT_OPENED = 1 };
 enum { KERNEL_UTIME_OMIT = (1 << 30) - 2 }; // Linux UTIME_OMIT
 enum { KERNEL_RENAME_NOREPLACE = 1, KERNEL_RENAME_EXCHANGE = 2 }; // rename's flags, as Linux's
 
-enum { KERNEL_MOUNT_READ_ONLY = 1 };
+enum { KERNEL_MOUNT_READ_ONLY = 1, KERNEL_MOUNT_NOSUID = 2, KERNEL_MOUNT_NODEV = 4, KERNEL_MOUNT_NOEXEC = 8 };
 
 typedef struct KernelMount {
     char prefix[64];          // where it is mounted, "/" or "/a/b"
@@ -118,6 +137,13 @@ typedef struct KernelMount {
     // own prefix: a read-only lower layer, such as default /etc files under a root file system
     // that lacks them, or the host's devices under the kernel's /dev. Not in the mount table.
     const struct KernelMount *fallback;
+    // A mount the instance's mount namespace made at run time (core/mount_space.h): its record's
+    // id, and the type that attached its file system; 0 and NULL for the worker's own mounts.
+    uint32_t runtime_id;
+    const struct KernelFsType *type;
+    // Its record is gone (umount): no path leads into it any more, but the working directory
+    // may still be in it, as after Linux's lazy unmount.
+    int detached;
 } KernelMount;
 
 typedef struct {
@@ -136,6 +162,8 @@ typedef struct KernelFiles {
     unsigned mount_count;
     KernelCwd cwd;
     uint32_t umask;
+    // The generation of the instance's mount namespace this table last took in (kernel_files_sync).
+    uint32_t space_seen;
     // Drop and retake the process locks around a call that blocks in the host.
     const KernelBlockHooks *block;
 } KernelFiles;
@@ -187,8 +215,8 @@ int kernel_files_fchdir(KernelFiles *files, int fd);
 // in every case. Returns the descriptor or a negative errno.
 int kernel_files_install(GuestFdTable *table, KernelOpened *opened, uint64_t kflags);
 // What fork leaves to the open files (KernelFileOps.after_fork): called by a host that forks, in
-// the parent (in_child 0) once the child exists and in the child (in_child 1) before it runs guest
-// code, with the process's files as the child has them. Each open file description is told once,
+// the parent (in_child 0) once the child exists and in the child (in_child 1) once the process
+// table knows it as its own guest process (kernel_process_forked) and before it runs guest code, with the process's files as the child has them. Each open file description is told once,
 // however many descriptors refer to it; in the child, the descriptors of one that fails close.
 void kernel_files_after_fork(KernelFiles *files, int in_child);
 // The open file that open produced, and giving it back without installing it.

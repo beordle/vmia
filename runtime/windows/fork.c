@@ -181,7 +181,7 @@ static HANDLE write_section(const WindowsSnapshot *snapshot, int *error) {
     return section;
 }
 
-int windows_snapshot_spawn(WindowsSnapshot *snapshot, void **process, int32_t *pid) {
+int windows_snapshot_spawn(WindowsSnapshot *snapshot, void **process, void **thread, int32_t *pid) {
     int error = 0;
     HANDLE section = write_section(snapshot, &error);
     if (!section) return error;
@@ -204,15 +204,15 @@ int windows_snapshot_spawn(WindowsSnapshot *snapshot, void **process, int32_t *p
     if (!error) {
         STARTUPINFOEXW startup = {.StartupInfo = {.cb = sizeof(startup)}, .lpAttributeList = attributes};
         fflush(NULL); // the worker's own output, not written twice
-        if (!CreateProcessW(program, command, NULL, NULL, TRUE, EXTENDED_STARTUPINFO_PRESENT, NULL, NULL,
-                            &startup.StartupInfo, &started))
+        if (!CreateProcessW(program, command, NULL, NULL, TRUE, EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED, NULL,
+                            NULL, &startup.StartupInfo, &started))
             error = (int)linux_error(GetLastError());
         DeleteProcThreadAttributeList(attributes);
     }
     free(attributes);
     CloseHandle(section);
     if (error) return error;
-    CloseHandle(started.hThread);
+    *thread = started.hThread;
     *process = started.hProcess;
     *pid = (int32_t)started.dwProcessId;
     return 0;

@@ -34,9 +34,10 @@ int windows_snapshot_add_memory(WindowsSnapshot *snapshot, const GuestMemory *me
 // A handle the child inherits, at the same value: it must be inheritable. The caller keeps it.
 int windows_snapshot_inherit(WindowsSnapshot *snapshot, void *handle);
 
-// Starts the child: its process handle (SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION and
-// more) and pid. 0, or a negative Linux errno.
-int windows_snapshot_spawn(WindowsSnapshot *snapshot, void **process, int32_t *pid);
+// Starts the child, suspended: its process handle (SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION
+// and more), the handle of its thread, which the caller resumes and closes, and its pid. 0, or a
+// negative Linux errno.
+int windows_snapshot_spawn(WindowsSnapshot *snapshot, void **process, void **thread, int32_t *pid);
 
 // ---- In the child -------------------------------------------------------------------------------
 
