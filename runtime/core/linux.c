@@ -1116,8 +1116,8 @@ static GuestSyscallResult dispatch_aarch64(KernelTask *task, const GuestHost *ho
     case 88: return (GuestSyscallResult){.value = operate(task, host, GUEST_UTIMENSAT, args)};
     case 90: return (GuestSyscallResult){.value = operate(task, host, GUEST_CAPGET, args)};
     case 91: return (GuestSyscallResult){.value = operate(task, host, GUEST_CAPSET, args)};
-    case 93: case 94:
-        return (GuestSyscallResult){.value = args[0] & 255, .exited = 1};
+    case 93: return (GuestSyscallResult){.value = args[0] & 255, .exited = GUEST_EXIT_THREAD};
+    case 94: return (GuestSyscallResult){.value = args[0] & 255, .exited = GUEST_EXIT_PROCESS};
     case 96: return (GuestSyscallResult){.value = operate(task, host, GUEST_SET_TID_ADDRESS, args)};
     case 98: return (GuestSyscallResult){.value = operate(task, host, GUEST_FUTEX, args)};
     case 99: return (GuestSyscallResult){.value = operate(task, host, GUEST_SET_ROBUST_LIST, args)};
