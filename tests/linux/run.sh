@@ -181,6 +181,14 @@ expect unknown-engine 125 env ELFRUN_ENGINE=native "$worker" "$out/smoke"
 expect bad-policy 125 env ELFRUN_INSN_POLICY=rdtsc=sometimes "$worker" "$out/smoke" insn
 expect bad-cpu 125 env ELFRUN_CPU=armv8 "$worker" "$out/smoke" insn
 
+# Guest sockets through the instance's egress handler (runtime/core/net/egress.h), with a SOCKS5
+# server (tests/net/run.sh).
+if command -v python3 >/dev/null 2>&1; then
+    expect net 0 env ZIG="$zig" sh "$here/../net/run.sh" linux "$worker" "$out/net"
+else
+    printf 'net: skipped (no python3 for the SOCKS5 server)\n'
+fi
+
 expect worker-usage 2 "$worker"
 expect worker-missing-program 125 "$worker" "$out/does-not-exist"
 

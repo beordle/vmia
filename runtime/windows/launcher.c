@@ -396,6 +396,7 @@ static void close_request(RunRequest *request) {
     close_handle(worker->mount.root);
     free((char *)worker->mount.guest_path);
     free((char *)worker->trace);
+    free((char *)worker->egress);
     free(request->interpreter_path);
     free(request->replacement_path);
     list_free(&request->arguments);
@@ -403,12 +404,14 @@ static void close_request(RunRequest *request) {
 }
 
 static const char USAGE[] =
-    "usage: elfrun run [--network] [--rootfs PACK] [--interp GUEST_PATH HOST_ELF] [--argv0 NAME]\n"
-    "                  [--exec GUEST_PATH HOST_ELF] [--env-clear] [--env NAME[=VALUE]]...\n"
+    "usage: elfrun run [--network] [--egress SETTING] [--rootfs PACK] [--interp GUEST_PATH HOST_ELF]\n"
+    "                  [--argv0 NAME] [--exec GUEST_PATH HOST_ELF] [--env-clear] [--env NAME[=VALUE]]...\n"
     "                  [--mount /GUEST=HOST_DIR[:ro]] [--trace[=CATEGORIES]] [--stats] ELF [ARG...]\n"
     "\n"
     "The guest gets the caller's environment, with PATH=/usr/bin:/bin and HOME=/root in place of the\n"
-    "Windows values; --env-clear starts it empty, and each --env sets or passes one variable.\n";
+    "Windows values; --env-clear starts it empty, and each --env sets or passes one variable.\n"
+    "--egress says where the guest's network traffic goes: direct (the default), deny, or\n"
+    "socks5://[USER[:PASSWORD]@]HOST:PORT; the worker reaches a SOCKS5 server only with --network.\n";
 
 // Reads the arguments of `elfrun run` (argv[2] on) into `request`. Returns 0, or the status to
 // exit with.
@@ -440,9 +443,13 @@ static int parse_run(RunRequest *request, int argc, wchar_t **argv) {
         } else if (!wcscmp(option, L"--env-clear")) {
             clear_environment = 1;
         } else if (!wcscmp(option, L"--env") || !wcscmp(option, L"--mount") || !wcscmp(option, L"--argv0") ||
-                   !wcscmp(option, L"--rootfs")) {
+                   !wcscmp(option, L"--rootfs") || !wcscmp(option, L"--egress")) {
             if (program == argc) {
                 error = report("option expects a value", ERROR_INVALID_PARAMETER);
+            } else if (!wcscmp(option, L"--egress")) {
+                if (worker->egress) error = report("expected one --egress", ERROR_INVALID_PARAMETER);
+                else if (!(worker->egress = windows_utf8_from_wide(argv[program++])))
+                    error = report("egress setting has no UTF-8 form", ERROR_NO_UNICODE_TRANSLATION);
             } else if (!wcscmp(option, L"--env")) {
                 env_options[env_count++] = argv[program++];
             } else if (!wcscmp(option, L"--mount")) {

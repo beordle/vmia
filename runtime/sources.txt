@@ -41,6 +41,8 @@ core/sys_signal.c
 core/file_io.c
 core/fd_events.c
 core/socket.c
+core/net/egress.c
+core/net/socks5.c
 core/job_control.c
 core/instance_local.c
 

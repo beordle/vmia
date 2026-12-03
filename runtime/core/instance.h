@@ -2,10 +2,11 @@
 #define ELF_RUNTIME_CORE_INSTANCE_H
 
 // The kernel state every process of one instance shares (refactor/07-instance.md, 7.2;
-// refactor/ARCHITECTURE.md, "Instance"): pids, process groups and sessions, and the names of
-// Unix domain sockets. A process reaches it only through KernelProcess.instance, whatever holds
-// it: this process (core/instance_local.c, for a worker that is its instance's only process),
-// the host (a host whose processes are the guest's, as Linux's), or a supervisor over IPC.
+// refactor/ARCHITECTURE.md, "Instance"): pids, process groups and sessions, the names of Unix
+// domain sockets, and where network traffic goes. A process reaches it only through
+// KernelProcess.instance, whatever holds it: this process (core/instance_local.c, for a worker
+// that is its instance's only process), the host (a host whose processes are the guest's, as
+// Linux's), or a supervisor over IPC.
 //
 // Operations return what the system call returns: a value, or a negative Linux errno. `caller`
 // is the calling process's pid (KernelProcess.pid).
@@ -32,6 +33,8 @@ typedef enum {
     KERNEL_LOCAL_UNBIND,
 } KernelLocalOperation;
 
+struct KernelEgress;
+
 typedef struct Instance Instance;
 struct Instance {
     // A pid no process of the instance has had, for a host whose processes are not numbered by
@@ -43,6 +46,9 @@ struct Instance {
     // with EADDRINUSE for a name in use; CONNECT sets *socket, or fails with ECONNREFUSED; UNBIND
     // frees the name when *socket holds it. NULL where the host's own sockets carry the names.
     int64_t (*local_bind)(Instance *instance, KernelLocalOperation operation, const char *name, uintptr_t *socket);
+    // Where guest AF_INET and AF_INET6 traffic goes (core/net/egress.h), as the launcher
+    // configured it; NULL sends every destination directly.
+    const struct KernelEgress *egress;
     // signal_send and shared_object (ARCHITECTURE.md) join when their callers move here: the
     // macOS worker's signals with its remote implementation, SysV IPC with 7.3.
 };
