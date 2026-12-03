@@ -59,6 +59,7 @@ class CaseResult:
     signature: str = ''
     errnos: tuple = ()
     detail: dict = field(default_factory=dict)
+    call: str = ''           # the call that failed, constants kept: failing_call()
 
 
 class BuildError(Exception):
@@ -276,6 +277,53 @@ def errno_names(text):
         if name not in NOT_ERRNOS and name not in names:
             names.append(name)
     return tuple(names)
+
+
+CALL = re.compile(r'\b([a-z_][a-z0-9_]*)\(')
+NOT_CALLS = {'PosixError', 'sizeof', 'errno', 'Value', 'IsPosixErrorOkAndHolds', 'SyscallSucceeds',
+             'SyscallFails', 'SyscallFailsWithErrno', 'SyscallSucceedsWithValue', 'ASSERT_NO_ERRNO_AND_VALUE'}
+CONSTANT = re.compile(r'-?\d+|0x[0-9a-fA-F]+')
+
+
+def failing_call(message):
+    """The call a failure message names, with the constants among its arguments kept and every
+    other argument (a variable, an expression, a pointer, a path) as _: socket(1, 5, 0),
+    getsockopt(_, 6, 9, _, _). The call right after gVisor's 'PosixError(...)' when there is one,
+    else the first call; '' when there is none. Summaries group failures by it, which tells apart
+    what a message normalised to N hides: which socket type, which option, which syscall."""
+    calls = []
+    for match in CALL.finditer(message):
+        depth, end = 0, match.end() - 1
+        for end in range(match.end() - 1, len(message)):
+            depth += {'(': 1, ')': -1}.get(message[end], 0)
+            if depth == 0:
+                break
+        else:
+            continue
+        calls.append((match.start(), match.group(1), message[match.end():end]))
+    after_error = [call for call in calls if message[:call[0]].rstrip().endswith(')')
+                   and 'PosixError(' in message[:call[0]]]
+    chosen = next((call for call in after_error + calls if call[1] not in NOT_CALLS), None)
+    if not chosen:
+        return ''
+    arguments, depth, current = [], 0, ''
+    for char in chosen[2]:
+        if char == ',' and depth == 0:
+            arguments.append(current)
+            current = ''
+            continue
+        depth += {'(': 1, ')': -1}.get(char, 0)
+        current += char
+    if current.strip():
+        arguments.append(current)
+    shown = []
+    for argument in (argument.strip() for argument in arguments):
+        if CONSTANT.fullmatch(argument):
+            value = int(argument, 0)
+            shown.append(argument if -4096 < value < 1 << 16 else 'N')
+        else:
+            shown.append('_')
+    return f'{chosen[1]}({", ".join(shown)})'
 
 
 def normalise(text):

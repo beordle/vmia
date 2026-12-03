@@ -424,7 +424,8 @@ class Run:
                 record['attempts'] = attempts
             if record['status'] != 'pass':
                 record.update(exit_status=completed.exit_status, signal=completed.signal,
-                              signature=result.signature, errnos=list(result.errnos), detail=result.detail)
+                              signature=result.signature, errnos=list(result.errnos), call=result.call,
+                              detail=result.detail)
                 path = log_dir / f'{safe_name(case.id)}.txt'
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(b'--- argv: ' + ' '.join(case.argv).encode() + b'\n--- stdout\n'
@@ -568,9 +569,11 @@ def summarize(results_dir, out_dir, top=20):
         for record in report['cases']:
             if record['verdict'] not in ('expected-fail', 'regression', 'flaky') or record['status'] == 'pass':
                 continue
-            key = (report['suite'], record['family'], tuple(record.get('errnos', ())), record.get('signature', ''))
+            key = (report['suite'], record['family'], tuple(record.get('errnos', ())), record.get('signature', ''),
+                   record.get('call', ''))
             cluster = clusters.setdefault(key, {'suite': key[0], 'family': key[1], 'errnos': list(key[2]),
-                                                'signature': key[3], 'statuses': set(), 'cells': set(), 'cases': set()})
+                                                'signature': key[3], 'call': key[4],
+                                                'statuses': set(), 'cells': set(), 'cases': set()})
             cluster['cells'].add(cell)
             cluster['cases'].add(record['id'])
             cluster['statuses'].add(record['status'])
@@ -582,7 +585,8 @@ def summarize(results_dir, out_dir, top=20):
                'suites': suites, 'clusters': ordered,
                'by_family': _totals(ordered, lambda cluster: [cluster['family']]),
                'by_errno': _totals(ordered, lambda cluster: cluster['errnos'] or ['(none)']),
-               'by_message': _totals(ordered, lambda cluster: [cluster['signature'] or '(none)'])}
+               'by_message': _totals(ordered, lambda cluster: [cluster['signature'] or '(none)']),
+               'by_call': _totals(ordered, lambda cluster: [' '.join([cluster['call'] or '(none)', *cluster['errnos']])])}
     common.write_json(out_dir / 'summary.json', summary)
 
     lines = ['# Compatibility matrix', '', f'Generated {summary["generated"]} at {summary["runtime"]["commit"][:12]}.', '']
@@ -603,8 +607,8 @@ def summarize(results_dir, out_dir, top=20):
         signature = cluster['signature'].replace('|', '\\|')[:140]
         lines.append(f'| {cluster["suite"]} | {cluster["family"]} | {" ".join(cluster["errnos"])} | '
                      f'{len(cluster["cases"])} | {", ".join(cluster["cells"])} | {signature} |')
-    for title, totals in (('message', summary['by_message']), ('syscall family', summary['by_family']),
-                          ('errno', summary['by_errno'])):
+    for title, totals in (('message', summary['by_message']), ('call', summary['by_call']),
+                          ('syscall family', summary['by_family']), ('errno', summary['by_errno'])):
         lines += ['', f'## Failures by {title}', '', f'| Suite | {title.capitalize()} | Cases | Failures (case × cell) |',
                   '| --- | --- | ---: | ---: |']
         lines += [f'| {row["suite"]} | {row["key"][:140].replace("|", "\\|")} | {row["cases"]} | {row["failures"]} |' for row in totals[:top]]

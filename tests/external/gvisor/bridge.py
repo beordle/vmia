@@ -402,14 +402,15 @@ class Gvisor(common.Bridge):
         message = _first_failure(text)
         signature = common.normalise(message) if message else ''
         errnos = common.errno_names(message) if message else ()
+        call = common.failing_call(message)
         if completed.timed_out:
-            return common.CaseResult('timeout', signature or 'timeout', errnos, detail)
+            return common.CaseResult('timeout', signature or 'timeout', errnos, detail, call)
         if completed.signal is not None:
-            return common.CaseResult('crash', signature or f'signal {completed.signal}', errnos, detail)
+            return common.CaseResult('crash', signature or f'signal {completed.signal}', errnos, detail, call)
         if detail['failed']:
-            return common.CaseResult('fail', signature, errnos, detail)
+            return common.CaseResult('fail', signature, errnos, detail, call)
         if completed.exit_status != 0:
-            return common.CaseResult('crash', signature or f'exit {completed.exit_status}', errnos, detail)
+            return common.CaseResult('crash', signature or f'exit {completed.exit_status}', errnos, detail, call)
         if detail['skipped'] and not detail['passed']:
             return common.CaseResult('unsupported', signature, (), detail)
         if detail['passed']:

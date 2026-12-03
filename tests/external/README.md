@@ -298,6 +298,7 @@ class CaseResult:
     signature: str = ''     # first failure, normalised (no paths, pids, addresses, numbers)
     errnos: tuple = ()      # errno names in the failure messages, in order: ('EINVAL', 'ENOSYS')
     detail: dict = field(default_factory=dict)   # suite-native counts and messages
+    call: str = ''          # the call that failed, constants kept: socket(1, 5, 0), getsockopt(_, 6, 9, _, _)
 
 
 STATUSES = ('pass', 'fail', 'broken', 'unsupported', 'timeout', 'crash', 'build-error')
@@ -634,7 +635,7 @@ builds every suite for x86_64 and aarch64, runs every case in every phase-2 cell
   failure clusters.
 
 `pass_rate` is `pass / valid`. A *cluster* groups failing valid cases of one suite by
-`(family, errnos, signature)`, and lists the cells it occurs in, so a single missing `ENOSYS`
+`(family, errnos, signature, call)`, and lists the cells it occurs in, so a single missing `ENOSYS`
 path shows up as one line however many cases and cells it breaks. Clusters drive what to fix
 next. The nightly job fails on any regression or unexpected pass, and keeps the JSON as an
 artifact so a dashboard can plot `summary.json` over time.
@@ -716,8 +717,11 @@ What the implementation settled:
   selected cases are not reported stale; the full run checks them, and `--update-expectations` on
   a full run removes them. `--update-expectations` writes `<binary>:*` when every case of a gVisor
   binary fails.
-- **Summary.** Besides the clusters (family, errnos, signature), `summary.json` has `by_message`,
-  `by_family` and `by_errno`: the failing cases, and the case and cell pairs, per signature, per
-  syscall family and per errno named, largest first; `summary.md` prints the three tables after the
-  clusters. One root cause (a setup step every test shares) is one `by_message` row however many
-  families it breaks.
+- **Summary.** Besides the clusters (family, errnos, signature, call), `summary.json` has
+  `by_message`, `by_call`, `by_family` and `by_errno`: the failing cases, and the case and cell
+  pairs, per signature, per failing call and its errnos, per syscall family and per errno named,
+  largest first; `summary.md` prints the four tables after the clusters. One root cause (a setup
+  step every test shares) is one `by_message` row however many families it breaks. `by_call` keeps
+  what a signature normalises away: `socket(1, 5, 0) EAFNOSUPPORT` is a missing SOCK_SEQPACKET,
+  `getsockopt(_, 6, 9, _, _) ENOPROTOOPT` a missing TCP option, `shmget() ENOSYS` a missing syscall
+  (`bridge.py`, `failing_call`).

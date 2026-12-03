@@ -201,19 +201,20 @@ class Ltp(common.Bridge):
         message = first.group(2).replace(case.id, 'TEST').replace(case.argv[0], 'TEST') if first else ''
         signature = common.normalise(f'{first.group(1)}: {message}') if first else ''
         errnos = common.errno_names(first.group(2)) if first else ()
+        call = common.failing_call(first.group(2)) if first else ''
         if completed.timed_out or 'Test timeouted, sending SIGKILL' in text:
-            return common.CaseResult('timeout', signature or 'timeout', errnos, detail)
+            return common.CaseResult('timeout', signature or 'timeout', errnos, detail, call)
         if completed.signal is not None:
-            return common.CaseResult('crash', f'signal {completed.signal}', errnos, detail)
+            return common.CaseResult('crash', f'signal {completed.signal}', errnos, detail, call)
         status = completed.exit_status
         if status > SIGNALLED:
-            return common.CaseResult('crash', f'signal {status - SIGNALLED}', errnos, detail)
+            return common.CaseResult('crash', f'signal {status - SIGNALLED}', errnos, detail, call)
         if status & ~(TFAIL | TBROK | TWARN | TCONF):
-            return common.CaseResult('broken', signature or f'exit {status}', errnos, detail)
+            return common.CaseResult('broken', signature or f'exit {status}', errnos, detail, call)
         if status & TBROK:
-            return common.CaseResult('broken', signature, errnos, detail)
+            return common.CaseResult('broken', signature, errnos, detail, call)
         if status & TFAIL:
-            return common.CaseResult('fail', signature, errnos, detail)
+            return common.CaseResult('fail', signature, errnos, detail, call)
         if status & TCONF:
             first_conf = re.search(r'\bTCONF:?\s*(.*)$', text, re.M)
             return common.CaseResult('unsupported', common.normalise(first_conf.group(1)) if first_conf else '',
