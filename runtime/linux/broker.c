@@ -317,18 +317,34 @@ static void reap_children(void) {
         pid_t pid = linux_reap_child(&broker.instance.instance, &status, &usage);
         if (pid <= 0) return;
         if (WIFSTOPPED(status) || WIFCONTINUED(status)) {
-            // The guest's stop signal, which its host stop (SIGSTOP) does not say.
-            int stop = kernel_ptable_stopped(table, kernel_ptable_pid_of_host(table, pid),
-                                             WIFSTOPPED(status) ? WSTOPSIG(status) : 0);
-            // The terminal stopped the instance (^Z): the caller's shell sees its job stop, and
-            // continues the whole group.
-            if (pid == broker.first && (stop == SIGTSTP || stop == SIGTTIN || stop == SIGTTOU)) kill(getpid(), SIGSTOP);
+            // A host stop, from outside the instance (the instance's own stops are the kernel's).
+            kernel_ptable_stopped(table, kernel_ptable_pid_of_host(table, pid), WIFSTOPPED(status) ? WSTOPSIG(status) : 0);
             continue;
         }
         kernel_instance_process_gone(&broker.instance.instance, pid, status, time_ns(usage.ru_utime),
                                      time_ns(usage.ru_stime));
         if (pid == broker.first) end_instance(status);
     }
+}
+
+// Pid 1 stopped by the terminal (^Z, or a background read or write), which its worker tells the
+// broker (SIGCHLD): the broker stops too, as the host stops a job, so that the caller's shell sees
+// its job stop and continues the whole group, pid 1 included. The host drops the SIGTSTP when the
+// broker's group is orphaned, as it would the job's own. Once for each stop of pid 1.
+static void follow_first(void) {
+    static int followed;
+    KernelProcessTable *table = &broker.instance.processes;
+    int32_t first = kernel_ptable_pid_of_host(table, broker.first);
+    int stop = first > 0 ? kernel_ptable_stop_signal(table, first) : 0;
+    if (stop != SIGTSTP && stop != SIGTTIN && stop != SIGTTOU) {
+        followed = 0;
+        return;
+    }
+    if (followed) return;
+    followed = 1;
+    signal(SIGTSTP, SIG_DFL);
+    raise(SIGTSTP);
+    signal(SIGTSTP, SIG_IGN);
 }
 
 static _Noreturn void serve(void) {
@@ -357,6 +373,7 @@ static _Noreturn void serve(void) {
             while (read(signals, &info, sizeof(info)) == (ssize_t)sizeof(info))
                 if (info.ssi_signo != SIGCHLD) kill(broker.first, (int)info.ssi_signo);
             reap_children();
+            follow_first();
         }
     }
 }

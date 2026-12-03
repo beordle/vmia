@@ -55,8 +55,16 @@ typedef struct HostProc {
                            const LinuxSignalfdSiginfo *info);
     // Carries out the default action of `signal` on this process: ends it as killed by the
     // signal (with a core dump where that is the action), or stops it until it is continued, and
-    // then returns.
+    // then returns. Never a stop signal on a host with `job_stopped`.
     void (*default_action)(int signal);
+    // Optional. A host that has it leaves stops to the kernel (core/sys_signal.c, "Stops"): the
+    // process's threads park at their safe points, holding no lock, until SIGCONT, and no host
+    // stop ever lands on a worker inside a critical section. The kernel calls it as the process
+    // stops by `signal`, and with 0 as it is continued, for the host's own job control; it returns
+    // at once. Such a host must never stop a worker for the guest: a guest's SIGSTOP crosses
+    // workers as a signal the receiver catches (HostProc.send_signal), and SIGCONT is caught
+    // whatever the guest's disposition (HostProc.route_signal is told to catch it).
+    void (*job_stopped)(int signal);
 } HostProc;
 
 // Signal-driven I/O (core/fasync.h).
