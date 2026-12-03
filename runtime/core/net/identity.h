@@ -26,35 +26,41 @@ typedef struct {
     uint8_t bytes[16];
 } KernelNetAddress;
 
-// An address and a port, in host byte order.
+// An internet socket address: what Linux's sockaddr_in and sockaddr_in6 carry, in one form, with
+// the port in host byte order. (A destination that may also be a domain name, as egress takes it,
+// is a KernelNetEndpoint, core/net/egress.h.)
 typedef struct {
     KernelNetAddress address;
     uint16_t port;
-} KernelNetEndpoint;
+} KernelNetSockaddr;
 
 KernelNetAddress kernel_net_ipv4(const uint8_t ip[4]);
 int kernel_net_is_ipv4(const KernelNetAddress *address);
 int kernel_net_address_equal(const KernelNetAddress *a, const KernelNetAddress *b);
-int kernel_net_endpoint_equal(const KernelNetEndpoint *a, const KernelNetEndpoint *b);
+int kernel_net_sockaddr_equal(const KernelNetSockaddr *a, const KernelNetSockaddr *b);
 
 // Linux's struct sockaddr_in and sockaddr_in6 in guest memory, as bytes (LINUX_AF_INET 2,
 // LINUX_AF_INET6 10). The flow information and scope of an IPv6 address are not kept.
 // From: 0, or -EAFNOSUPPORT for another family, -EINVAL when `size` is short.
-int kernel_net_endpoint_from_linux(const void *bytes, size_t size, KernelNetEndpoint *out, int *family);
+int kernel_net_sockaddr_from_linux(const void *bytes, size_t size, KernelNetSockaddr *out, int *family);
 // To: the sockaddr of `family` (an IPv4 endpoint in an IPv6 one is v4-mapped). Returns its size,
 // or 0 when an IPv6 address cannot be an IPv4 sockaddr.
-size_t kernel_net_endpoint_to_linux(const KernelNetEndpoint *endpoint, int family, void *out);
+size_t kernel_net_sockaddr_to_linux(const KernelNetSockaddr *endpoint, int family, void *out);
 
 // Where an address is, seen from the guest.
 typedef enum {
     KERNEL_NET_ANY,      // 0.0.0.0 or ::
     KERNEL_NET_LOOPBACK, // 127.0.0.0/8 or ::1
     KERNEL_NET_GUEST,    // the address of one of the guest's own interfaces (eth0)
+    KERNEL_NET_HOST,     // the gateway (10.0.2.2): the host itself, at its loopback, as QEMU's user
+                         // network has it
     KERNEL_NET_OUTSIDE,  // anything else: reached through egress (core/net/egress.h)
 } KernelNetClass;
 
-// The seam between the loopback network and egress: ANY, LOOPBACK and GUEST name the instance's
-// own sockets (core/net/loopback.h); OUTSIDE goes out through the host.
+// The one place that says where a destination is: ANY, LOOPBACK and GUEST name the instance's own
+// sockets (core/net/loopback.h); HOST is the host's loopback, reached directly; only OUTSIDE goes
+// out through the host's network, where the instance's egress handler sees it (core/net/egress.h,
+// kernel_net_is_local).
 KernelNetClass kernel_net_classify(const KernelNetAddress *address);
 
 // ---- The identity -------------------------------------------------------------------------------

@@ -39,8 +39,8 @@ typedef struct {
     uint32_t id;       // 0: none
     uint8_t protocol;  // KERNEL_LOOPBACK_TCP or _UDP
     uint8_t flags;
-    KernelNetEndpoint guest; // the guest's name for it
-    KernelNetEndpoint host;  // where the host socket is reached; port 0 until ATTACH
+    KernelNetSockaddr guest; // the guest's name for it
+    KernelNetSockaddr host;  // where the host socket is reached; port 0 until ATTACH
 } KernelLoopbackName;
 
 typedef enum {

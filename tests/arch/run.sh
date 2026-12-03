@@ -1,15 +1,18 @@
 #!/bin/sh
-# Builds the x86-64 translator (runtime/arch/x86_64/) into each tests/arch/x86_64/test_*.c and
+# Builds the translator for ARCH (runtime/arch/ARCH/, its C files), with the CPU model the
+# translator shows the guest (runtime/abi/cpu_model.c), into each tests/arch/ARCH/test_*.c and
 # runs it.
 #
-#   sh tests/arch/x86_64/run.sh [OUT_DIR]
+#   sh tests/arch/run.sh ARCH [OUT_DIR]
 #
-# Needs an x86-64 Linux host: the tests run translated code, with the GS base set as the Linux
-# worker sets it. Tests include tests/core/check.h. CC selects the compiler (default: cc); CFLAGS
-# adds flags.
+# Needs an x86-64 Linux host for x86_64: those tests run translated code, with the GS base set as
+# the Linux worker sets it. The aarch64 tests only inspect what the translator emits, on any host.
+# Tests include tests/core/check.h. CC selects the compiler (default: cc); CFLAGS adds flags.
 set -eu
 
-here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+arch=$1
+shift
+here=$(CDPATH= cd -- "$(dirname -- "$0")/$arch" && pwd)
 runtime=$(CDPATH= cd -- "$here/../../../runtime" && pwd)
 cc=${CC:-cc}
 if [ "$#" -gt 0 ]; then
@@ -26,7 +29,7 @@ out=$(CDPATH= cd -- "$out" && pwd)
 # shellcheck disable=SC2086 # CFLAGS is a list of words
 set -- -std=c11 -D_GNU_SOURCE -O1 -g -Wall -Wextra -Werror -UNDEBUG ${CFLAGS:-} \
     -I "$runtime" -I "$here/../../core"
-translator=$(runtime_sources "$runtime" arch-x86_64 | grep -v '\.S$')
+translator="$(runtime_sources "$runtime" "arch-$arch" | grep -v '\.S$') $runtime/abi/cpu_model.c"
 
 passed=0
 failed=
@@ -51,7 +54,7 @@ for test in "$here"/test_*.c; do
 done
 
 if [ -n "$failed" ]; then
-    printf 'x86-64 translator tests failed:%s\n' "$failed"
+    printf '%s translator tests failed:%s\n' "$arch" "$failed"
     exit 1
 fi
-printf 'x86-64 translator tests: %d passed\n' "$passed"
+printf '%s translator tests: %d passed\n' "$arch" "$passed"

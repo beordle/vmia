@@ -13,6 +13,7 @@
 #include <windows.h>
 
 #include "worker.h"
+#include "../abi/guest_abi.h"
 #include "../core/fs.h"
 #include "../core/guest.h"
 #include "../core/program.h"
@@ -32,8 +33,6 @@ typedef struct {
     // The instruction the vDSO enters the kernel with (core/vdso.h), and its page's protection.
     uint32_t vdso_trap;
     DWORD vdso_protection;
-    // AT_HWCAP on the initial stack.
-    uint64_t hwcap;
     // Whether the worker runs an ELF file: what it keeps about it (WindowsMappedElf.accepted), or
     // NULL to refuse it, which makes the program ENOEXEC and a library a plain file mapping.
     // `interpreter` is set for a program's PT_INTERP. Without the hook every file is accepted,
@@ -77,6 +76,10 @@ typedef struct {
     GuestAddress vdso;
     uint64_t brk; // the end of the program's image
 } WindowsImage;
+
+// Gives `image` the page size of `abi`'s guests (GuestAbi.page_size), before anything is mapped.
+// NULL, or why this host cannot run them: its pages do not divide the guest's.
+const char *windows_image_set_page_size(WindowsImage *image, const GuestAbi *abi);
 
 // WindowsLoader.protection of an engine that translates all guest code (core/exec_hooks.h,
 // translates_all): guest pages are host data, writable or read-only, never host-executable.

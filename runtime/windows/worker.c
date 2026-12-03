@@ -20,6 +20,8 @@
 #include "../core/futex.h"
 #include "../core/guest.h"
 #include "../core/instance.h"
+#include "../core/mm.h"
+#include "../core/net/egress.h"
 #include "../core/pipe.h"
 #include "../core/program.h"
 #include "../core/signal.h"
@@ -73,7 +75,14 @@ typedef struct {
 #include "static_profile.h"
 #endif
 
-enum { GUEST_STACK_BYTES = 1 << 20, DISPATCH_STACK_BYTES = 1 << 16 };
+enum {
+#ifdef ELF_RUNTIME_X86_SHADOW
+    GUEST_STACK_BYTES = MM_STACK_BYTES, // in the arena, where core/mm.h's layout puts it
+#else
+    GUEST_STACK_BYTES = 1 << 20, // in the Windows thread's reserved stack (start_guest)
+#endif
+    DISPATCH_STACK_BYTES = 1 << 16,
+};
 
 typedef struct WindowsThread {
 #ifdef ELF_RUNTIME_X86_SHADOW
@@ -100,6 +109,10 @@ static struct {
     // The process's instance: this process alone (core/instance.h), in its parent's process
     // group and session.
     KernelLocalInstance instance;
+    // Where guest network traffic goes (instance.instance.egress), and the setting it was read
+    // from, which a fork child reads again.
+    KernelEgressConfig egress;
+    char *egress_setting;
     WindowsImage image;
     GuestFdTable files;
     KernelFiles kernel_files; // the mount table, working directory and umask over `files`
@@ -211,7 +224,6 @@ static void lock_after_io(void) {
 
 static const GuestSockets sockets = {
     .memory = &worker.image.memory, .files = &worker.files, .unlock = unlock_for_io, .lock = lock_after_io,
-    .instance = &worker.instance.instance,
 };
 
 static void unlock_for_io_ctx(void *ctx) {
@@ -236,8 +248,14 @@ static void set_entry_state(X86ThreadState *state, GuestAddress entry, GuestAddr
 }
 
 // The Win32 side of the shadow engine (engine/shadow/x86_64.h). The TEB is the thread block.
+// Code banks are reserved only; the engine commits the parts it uses (shadow_commit_code), and
+// only those count against the commit limit.
 static void *shadow_allocate_code(uintptr_t address, size_t size) {
-    return VirtualAlloc((void *)address, size, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+    return VirtualAlloc((void *)address, size, MEM_RESERVE, PAGE_NOACCESS);
+}
+
+static int shadow_commit_code(void *address, size_t size) {
+    return VirtualAlloc(address, size, MEM_COMMIT, PAGE_EXECUTE_READWRITE) == address ? 0 : -1;
 }
 
 static void shadow_protect_page(uint64_t page, int writable) {
@@ -534,7 +552,7 @@ static void open_descriptor_table(void) {
 // process, the signal dispositions, and what the worker keeps about them. The calling thread is
 // the child's only one.
 
-enum { PART_PROCESS = 1, PART_THREAD, PART_FILES, PART_ALLOCATIONS, PART_ARGV };
+enum { PART_PROCESS = 1, PART_THREAD, PART_FILES, PART_ALLOCATIONS, PART_ARGV, PART_EGRESS };
 
 typedef struct {
     int32_t parent;
@@ -651,6 +669,8 @@ static int64_t spawn_child(KernelTask *task, const GuestContext *regs, uint64_t 
     }
     if (!error) error = windows_mounts_inherit(&worker.mounts, snapshot, &process.mounts);
     if (!error) error = windows_snapshot_add(snapshot, PART_ARGV, argv, argv_size);
+    if (!error && worker.egress_setting)
+        error = windows_snapshot_add(snapshot, PART_EGRESS, worker.egress_setting, strlen(worker.egress_setting) + 1);
     if (!error) error = windows_snapshot_add(snapshot, PART_PROCESS, &process, sizeof(process));
     if (!error) error = windows_snapshot_add(snapshot, PART_THREAD, &thread, sizeof(thread));
     if (!error) error = windows_snapshot_add(snapshot, PART_FILES, files, file_count * sizeof(*files));
@@ -729,11 +749,20 @@ static int64_t fork_process(KernelTask *task, const uint64_t args[6]) {
                        request.flags & KERNEL_CLONE_CHILD_CLEARTID ? request.child_tid : 0);
 }
 
-// Makes worker.process, once set, a member of an instance of its own (KernelLocalInstance).
+// Makes worker.process, once set, a member of an instance of its own (KernelLocalInstance), whose
+// network traffic goes where worker.egress says.
 static int join_instance(void) {
     int error = kernel_local_instance_init(&worker.instance, worker.process.pid, windows_parent_pid());
     if (!error) worker.process.instance = &worker.instance.instance;
+    worker.instance.instance.egress = kernel_egress_of(&worker.egress);
     return error;
+}
+
+// Reads the egress setting (core/net/egress.h; NULL: directly). Returns NULL or what is wrong.
+static const char *configure_egress(const char *setting) {
+    const char *message = kernel_egress_parse(setting, &worker.egress);
+    if (!message && setting && !(worker.egress_setting = _strdup(setting))) message = "cannot keep the egress setting";
+    return message;
 }
 
 // The fork child's start: everything the snapshot says, put back where it was. Returns only on
@@ -799,6 +828,9 @@ static const char *restore_fork(const WindowsSnapshotView *view, const ForkThrea
                                      .abi = &guest_abi_x86_64, .memory = &worker.image.memory,
                                      .vdso_sigreturn = process->vdso_sigreturn};
     memcpy(worker.process.actions, process->actions, sizeof(process->actions));
+    const char *egress = windows_snapshot_find(view, PART_EGRESS, &size);
+    if (egress && (!size || egress[size - 1])) return "fork snapshot with a malformed egress setting";
+    if ((failure = configure_egress(egress))) return failure;
     if (join_instance()) return "cannot set up the process's instance";
     return NULL;
 }
@@ -871,15 +903,7 @@ static const GuestHost windows_host = {
 
 static void dump_shadow_stats_if_enabled(void) {
 #ifdef ELF_RUNTIME_X86_SHADOW
-    if (!worker.stats) return;
-    X86ShadowStats st = x86_shadow_stats();
-    fprintf(stderr,
-            "elfrun-x86-shadow stats: blocks=%llu direct_patches=%llu invalidations=%llu watch_faults=%llu shadow_bytes=%llu\n",
-            (unsigned long long)st.blocks_translated,
-            (unsigned long long)st.direct_patches,
-            (unsigned long long)st.invalidations,
-            (unsigned long long)st.write_watch_faults,
-            (unsigned long long)st.shadow_bytes_used);
+    if (worker.stats) x86_shadow_print_stats();
 #endif
 }
 
@@ -1207,6 +1231,7 @@ static int start_engine(void) {
     const X86ShadowHost shadow_host = {
         .memory = &worker.image.memory,
         .allocate_code = shadow_allocate_code,
+        .commit_code = shadow_commit_code,
         .protect_page = shadow_protect_page,
         .lock_memory = shadow_lock_memory,
         .unlock_memory = shadow_unlock_memory,
@@ -1242,7 +1267,9 @@ static int start_guest(void) {
 #ifdef ELF_RUNTIME_X86_SHADOW
     // The guest's stack is memory of its own, which a fork child can have at the same address:
     // the Windows thread's stack is where the child's own thread stack is.
-    unsigned char *guest_stack = windows_guest_alloc(GUEST_STACK_BYTES, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    // It is the first guest memory, which the layout (core/mm.h) puts at the top of the arena.
+    unsigned char *guest_stack = windows_guest_alloc(&worker.image.memory, 0, GUEST_STACK_BYTES,
+                                                     MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     if (!guest_stack) return reject("cannot allocate the guest stack");
 #else
     // In the Windows thread's reserved stack: exception dispatch uses guest RSP before the
@@ -1273,11 +1300,9 @@ int windows_run_fork(HANDLE section) {
     WindowsSnapshotView view;
     if (windows_snapshot_open(section, &view)) return reject("invalid fork snapshot");
     kernel_futex_init(&worker.futex);
-    SYSTEM_INFO system;
-    GetSystemInfo(&system);
-    worker.image.memory.page_size = system.dwPageSize;
     const ForkThread *thread;
-    const char *failure = restore_fork(&view, &thread);
+    const char *failure = windows_image_set_page_size(&worker.image, &guest_abi_x86_64);
+    if (!failure) failure = restore_fork(&view, &thread);
     if (failure) return reject(failure);
     int error = open_process(dispatch_stack + sizeof(dispatch_stack));
     if (error) return error;
@@ -1310,11 +1335,11 @@ int windows_run_worker(const WindowsWorkerOptions *options) {
     worker.trace = options->trace && !strcmp(options->trace, "1");
     linux_trace_set_mask(linux_trace_parse_env(options->trace));
     worker.stats = options->stats;
+    const char *setting_error = configure_egress(options->egress);
+    if (setting_error) return reject(setting_error);
     kernel_futex_init(&worker.futex);
-    SYSTEM_INFO system;
-    GetSystemInfo(&system);
-    worker.image.memory.page_size = system.dwPageSize;
-    if (worker.image.memory.page_size != 4096) return reject("x86-64 worker requires 4 KiB native pages");
+    const char *page_error = windows_image_set_page_size(&worker.image, &guest_abi_x86_64);
+    if (page_error) return reject(page_error);
 
     const char *failure = windows_mounts_from_options(&worker.mounts, options);
     open_descriptor_table();

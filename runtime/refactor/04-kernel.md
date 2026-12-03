@@ -299,7 +299,21 @@ typedef struct KernelCloneArgs {
 - Windows 上 `munmap`、`mremap` 不再因 futex 等待者返回 `EBUSY`。
 - Windows 上"写隐含读"的行为在 `mem_protect` 的实现里保留（宿主限制），但区域表里记录的是 guest 请求的权限。
 
-**进展。** `core/mm.c` 已有 `MmSpace` 和七个系统调用（`mm_map`、`mm_unmap`、`mm_protect`、`mm_remap`、`mm_advise`、`mm_mincore`、`mm_brk`），加上给加载器的 `mm_place`：参数校验、地址选择（提示地址、`MAP_FIXED`、`MAP_FIXED_NOREPLACE`、`MAP_32BIT`、自顶向下）、区域表（合并相邻同权限区域）、失效通知都在 core；宿主只实现 `MmHost` 的 `map`、`unmap`、`protect`、`advise`，可选的 `move`（Linux 用 `mremap`，没有时 core 映射新区、拷贝、解除旧区）。`mremap` 按 Linux：原地缩小只解除尾部，其余要求旧范围在一个映射内（否则 `EFAULT`），支持 `MREMAP_DONTUNMAP`。Linux worker（`linux/memory.c`）和 Windows 两个 worker（`windows/memory.c`）用它；Windows 的保留粒度（64K）在 `windows/memory.c` 内处理：一个区域可以跨多个保留，`windows/fork.c` 的快照按区域覆盖的每个保留记录。Windows 的 guest 区间里程序从三分之二处向下装入，`mmap` 从顶部向下，堆在第一个程序之上增长。macOS 和 Windows ARM64 的 `brk` 还没接入；文件映射（`map_file`）、`msync` 未做。单元测试在 `tests/core/test_mm.c`。
+**进展。** `core/mm.c` 已有 `MmSpace` 和七个系统调用（`mm_map`、`mm_unmap`、`mm_protect`、`mm_remap`、`mm_advise`、`mm_mincore`、`mm_brk`），加上给加载器的 `mm_place`：参数校验、地址选择（提示地址、`MAP_FIXED`、`MAP_FIXED_NOREPLACE`、`MAP_32BIT`、自顶向下）、区域表（合并相邻同权限区域）、失效通知都在 core；宿主只实现 `MmHost` 的 `map`、`unmap`、`protect`、`advise`，可选的 `move`（Linux 用 `mremap`，没有时 core 映射新区、拷贝、解除旧区）。`mremap` 按 Linux：原地缩小只解除尾部，其余要求旧范围在一个映射内（否则 `EFAULT`），支持 `MREMAP_DONTUNMAP`。Linux worker（`linux/memory.c`）和 Windows 两个 worker（`windows/memory.c`）用它；Windows 的保留粒度（64K）在 `windows/memory.c` 内处理：一个区域可以跨多个保留，`windows/fork.c` 的快照按区域覆盖的每个保留记录。guest 放在哪里由 core 的布局规则决定（见下一段），Windows 和 Linux worker 共用。macOS 和 Windows ARM64 的 `brk` 还没接入；文件映射（`map_file`）、`msync` 未做。单元测试在 `tests/core/test_mm.c`。
+
+**guest 地址布局（`core/mm.h`）。** guest 地址就是宿主地址，没有翻译，所以一个进程的快照只有在每个映射都能回到原地址时才能恢复，换一个宿主也一样。因此 guest 内存放在哪里是 core 的规则，不是各宿主自己的选择：
+
+- 区间（arena）`[MM_ARENA, MM_ARENA_END)` = `[0x100000000000, 0x500000000000)`，16 TiB 到 80 TiB，在每个 worker 里只放 guest 内存。Windows 把这段留给主动要它的程序；Linux worker 是 PIE，Linux 把它装在 47 位空间的三分之二处（`0x555555554000` 起，ASLR 再加至多 1 TiB），`brk` 堆紧跟其后，库、线程栈和其他映射更高，所以区间止于 80 TiB；macOS 自己的内存在低处，nano malloc 区在 96 TiB。Linux worker 的窗口是 `[0x10000, MM_ARENA_END)`，启动时检查自己的映射都在其上（Linux 的 legacy 布局，即栈 rlimit 无限时，库从三分之一处向上排，会被拒绝）。
+- guest 不指定地址的东西都放进区间，从顶部向下，按请求的先后：栈（`MM_STACK_BYTES`，8 MiB）、加载器不指定地址的映射（解释器、vDSO）、不带 `MAP_FIXED` 的 `mmap`、`mremap` 的搬移。提示地址只在区间内且空闲时采用。`MAP_32BIT` 放在 2 GiB 以下（只有 Linux worker 的窗口有这段，Windows 上是 `ENOMEM`）。
+- 位置无关的程序放在 `MM_ARENA_PROGRAMS`（`0x400000000000`），被占时同上；`brk` 从它的末尾向上长。
+- 自带地址的保持原地址：固定地址程序（`ET_EXEC`，例如 `0x400000`）和 `MAP_FIXED`，只要在 worker 的窗口内（可以在区间以下）。这些地址在每个宿主上本来就相同。
+- 加载器的映射从粒度（`MM_GRANULE`，64 KiB，Windows 的分配粒度）边界开始，Windows 才能在那里保留。core 放置的共享映射也从粒度边界开始，并让最后一个粒度的其余部分保持空闲（区域带 `GUEST_SHARED`，查找空闲时按整粒度算）：Windows 的共享内存是 section 视图，从粒度开始、独占整个粒度、不能部分解除（`windows/memory.c` 的 `unmap_views`）。`MAP_FIXED` 的共享映射保持 Linux 语义。
+
+加载顺序因此固定为：栈、程序、解释器、vDSO。Linux worker 用 `mm_place`（`linux/program.c`），Windows x64 的加载器不经 `MmSpace`，用同一套查找的 `mm_place_with`（`windows_guest_alloc`），宿主占用的地址跳过、往下找。同一个程序在两个 worker 上全新启动后布局相同，`tests/core/test_mm.c` 的 `layout` 用两种窗口逐项比对。尚不相同的部分见 90-known-defects.md 的“快照”一行。
+
+**guest 页大小。** 页大小属于 guest 架构的 ABI，不随宿主变化：`GuestAbi.page_size`（`abi/<arch>/signal_frame.c`）是唯一出处，x86-64 是 4K，aarch64 是 16K。每个 worker 把 `GuestMemory.page_size` 设成它（Windows 的两个 worker 经 `windows_image_set_page_size`），并在 guest 启动前用 `guest_abi_check_host_page` 检查宿主页能整除它（宿主页不大于 guest 页），否则拒绝运行。此后 `mmap`、`munmap`、`mprotect`、`mremap`、`madvise`、`mincore`、`brk` 的对齐检查和长度取整（`core/mm.c`）、ELF 段的布局（`linux/program.c` 的 `load_elf`，Windows 共用的 `windows/image.c`，macOS 的加载器）、vDSO 和栈保护页、`AT_PAGESZ`（`guest_initial_stack`，`/proc/self/auxv`）都按 guest 页：宿主只会收到整 guest 页的范围，例如 aarch64 guest 在 4K 页的 Windows 上，只按 4K 对齐的地址是 `EINVAL`，长度取整到 16K。aarch64 取 16K 是因为 macOS 宿主只能是 16K，这样 macOS、Linux、Windows 上同一个 aarch64 进程的内存布局相同，跨系统的快照和恢复才可能；x86-64 在所有宿主上都是 4K。
+
+兼容性：在 aarch64 上写死 4K 页的软件可能出错，例如按 `max-page-size=4096` 链接、两个 `PT_LOAD` 段落在同一个 16K 页里的 ELF（各 worker 的加载器都以 `ENOEXEC` 或错误拒绝装入），或者自己假设 4K 对齐的 `mmap` 调用方和分配器。这与 Linux 自己的情况一致：RHEL 的 aarch64 内核用 64K 页，Asahi Linux 用 16K 页，主流发行版的 aarch64 软件已为此调整。引擎的翻译和代码页监视单位（`FN_PAGE_SIZE`，Windows ARM64 上 4K）是引擎内部的事，只要整除 guest 页，与这里无关。
 
 **完成标准。** 8 个枚举项删除；`grep -n 'regions\[' macos/darwin_guest.c windows/memory.c windows/worker.c` 无结果（区域表只由 `core/mm.c` 修改）；平台代码里没有 `process->engine->invalidate` 以外的失效调用，且这些调用也都在 `core/`。
 

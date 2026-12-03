@@ -226,6 +226,11 @@ for engine in shadow aot; do
     expect_line "$test_name" stdout 'rdrand ready'
     expect "$engine-policy-forbid" 132 sh -c 'ELFRUN_ENGINE=$1 ELFRUN_INSN_POLICY=rdtsc=forbid "$2" "$3" insn; exit $?' \
         sh "$engine" "$worker" "$out/smoke"
+    # A CPU baseline (abi/cpu_model.h): CPUID 1 ECX has exactly x86-64-v2's bits, whatever the host.
+    test_name=$engine-cpu-baseline
+    expect "$test_name" 0 env ELFRUN_ENGINE=$engine ELFRUN_CPU=x86-64-v2 ELFRUN_INSN_POLICY=rdrand=emulate \
+        "$worker" "$out/smoke" insn
+    expect_line "$test_name" stdout 'cpuid-1-ecx 0x982201'
 done
 # Without ELFRUN_ENGINE the AOT engine runs the program.
 expect default-engine 0 env ELFRUN_SHADOW_TRACE=1 ELFRUN_INSN_POLICY=$emulate "$worker" "$out/smoke" insn
@@ -233,6 +238,15 @@ expect_line default-engine stderr 'elfrun-x86-shadow: image .*'
 expect_line default-engine stdout 'cpuid-1-ecx 0'
 expect unknown-engine 125 env ELFRUN_ENGINE=native "$worker" "$out/smoke"
 expect bad-policy 125 env ELFRUN_INSN_POLICY=rdtsc=sometimes "$worker" "$out/smoke" insn
+expect bad-cpu 125 env ELFRUN_CPU=armv8 "$worker" "$out/smoke" insn
+
+# Guest sockets through the instance's egress handler (runtime/core/net/egress.h), with a SOCKS5
+# server (tests/net/run.sh).
+if command -v python3 >/dev/null 2>&1; then
+    expect net 0 env ZIG="$zig" sh "$here/../net/run.sh" linux "$worker" "$out/net"
+else
+    printf 'net: skipped (no python3 for the SOCKS5 server)\n'
+fi
 
 expect worker-usage 2 "$worker"
 expect worker-missing-program 125 "$worker" "$out/does-not-exist"

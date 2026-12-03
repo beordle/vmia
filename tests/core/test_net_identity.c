@@ -46,9 +46,9 @@ static void check_classify(void) {
     CHECK_EQ(kernel_net_classify(&address), KERNEL_NET_LOOPBACK);
     address = kernel_net_ipv4(own);
     CHECK_EQ(kernel_net_classify(&address), KERNEL_NET_GUEST);
-    // The gateway is the host's side: outside, where egress goes.
+    // The gateway is the host, which the guest reaches directly, not through egress.
     address = kernel_net_ipv4(gateway);
-    CHECK_EQ(kernel_net_classify(&address), KERNEL_NET_OUTSIDE);
+    CHECK_EQ(kernel_net_classify(&address), KERNEL_NET_HOST);
     address = kernel_net_ipv4(outside);
     CHECK_EQ(kernel_net_classify(&address), KERNEL_NET_OUTSIDE);
     KernelNetAddress guest_address = kernel_net_guest_address(), own_address = kernel_net_ipv4(own),
@@ -60,23 +60,23 @@ static void check_classify(void) {
 static void check_sockaddr(void) {
     // struct sockaddr_in for 127.0.0.1:8080, and back as IPv4 and as v4-mapped IPv6.
     const uint8_t in[16] = {2, 0, 0x1f, 0x90, 127, 0, 0, 1};
-    KernelNetEndpoint endpoint;
+    KernelNetSockaddr endpoint;
     int family;
-    CHECK_EQ(kernel_net_endpoint_from_linux(in, sizeof(in), &endpoint, &family), 0);
+    CHECK_EQ(kernel_net_sockaddr_from_linux(in, sizeof(in), &endpoint, &family), 0);
     CHECK_EQ(family, 2);
     CHECK_EQ(endpoint.port, 8080);
     CHECK(kernel_net_is_ipv4(&endpoint.address));
     uint8_t out[28];
-    CHECK_EQ(kernel_net_endpoint_to_linux(&endpoint, 2, out), 16);
+    CHECK_EQ(kernel_net_sockaddr_to_linux(&endpoint, 2, out), 16);
     CHECK(!memcmp(out, in, 8));
-    CHECK_EQ(kernel_net_endpoint_to_linux(&endpoint, 10, out), 28);
+    CHECK_EQ(kernel_net_sockaddr_to_linux(&endpoint, 10, out), 28);
     CHECK_EQ(out[0], 10);
     CHECK_EQ(out[18], 0xff);
     CHECK_EQ(out[19], 0xff);
     CHECK_EQ(out[20], 127);
-    CHECK_EQ(kernel_net_endpoint_from_linux(in, 8, &endpoint, &family), -LINUX_EINVAL);
+    CHECK_EQ(kernel_net_sockaddr_from_linux(in, 8, &endpoint, &family), -LINUX_EINVAL);
     const uint8_t unix_family[16] = {1, 0};
-    CHECK_EQ(kernel_net_endpoint_from_linux(unix_family, sizeof(unix_family), &endpoint, &family), -LINUX_EAFNOSUPPORT);
+    CHECK_EQ(kernel_net_sockaddr_from_linux(unix_family, sizeof(unix_family), &endpoint, &family), -LINUX_EAFNOSUPPORT);
 }
 
 static void check_files(void) {

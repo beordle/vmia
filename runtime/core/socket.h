@@ -24,10 +24,6 @@ typedef struct {
     void (*lock)(void);
     // Resolve pathname operations in the current instance.
     int (*local_path)(enum GuestLocalOperation op, int socket, const char *path, char *name);
-    // The process's instance. With its loopback network (Instance.loopback), TCP and UDP sockets
-    // on the guest's own addresses are the instance's (core/net/loopback.h) and report the guest's
-    // names (core/net/identity.h); without it they are the host's. Optional.
-    struct Instance *instance;
 } GuestSockets;
 
 int guest_socket_resource(GuestFdResource resource);
@@ -36,7 +32,13 @@ uintptr_t guest_socket_handle(GuestFdResource resource);
 int guest_socket_passcred(GuestFdResource resource);
 int guest_socket_import(const GuestSockets *sockets, uintptr_t handle, unsigned flags);
 int guest_socket_fcntl(GuestFdResource resource, unsigned command, uint64_t value);
+// Readiness (GUEST_EVENT_*) of a socket for `events`. A connection the instance's egress handler
+// sends through a proxy (core/net/egress.h) moves its handshake along here, and is not ready
+// until the proxy has answered.
 uint32_t guest_socket_poll(GuestFdResource resource, uint32_t events);
+// The host events (GUEST_EVENT_*) a wait for `requested` sleeps on with the socket's host handle:
+// `requested`, or while a proxy handshake goes on, what the handshake waits for.
+uint32_t guest_socket_wait_events(GuestFdResource resource, uint32_t requested);
 int64_t guest_socket_rw(const GuestSockets *sockets, GuestFdResource resource, GuestAddress address,
                         size_t size, int writing);
 int64_t guest_socket_writev(const GuestSockets *sockets, GuestFdResource resource,

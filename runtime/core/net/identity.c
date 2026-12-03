@@ -58,11 +58,11 @@ int kernel_net_address_equal(const KernelNetAddress *a, const KernelNetAddress *
     return !memcmp(a->bytes, b->bytes, sizeof(a->bytes));
 }
 
-int kernel_net_endpoint_equal(const KernelNetEndpoint *a, const KernelNetEndpoint *b) {
+int kernel_net_sockaddr_equal(const KernelNetSockaddr *a, const KernelNetSockaddr *b) {
     return a->port == b->port && kernel_net_address_equal(&a->address, &b->address);
 }
 
-int kernel_net_endpoint_from_linux(const void *bytes, size_t size, KernelNetEndpoint *out, int *family) {
+int kernel_net_sockaddr_from_linux(const void *bytes, size_t size, KernelNetSockaddr *out, int *family) {
     const uint8_t *in = bytes;
     if (size < 2) return -LINUX_EINVAL;
     uint16_t kind;
@@ -81,7 +81,7 @@ int kernel_net_endpoint_from_linux(const void *bytes, size_t size, KernelNetEndp
     return 0;
 }
 
-size_t kernel_net_endpoint_to_linux(const KernelNetEndpoint *endpoint, int family, void *out) {
+size_t kernel_net_sockaddr_to_linux(const KernelNetSockaddr *endpoint, int family, void *out) {
     uint8_t *bytes = out;
     uint16_t kind = (uint16_t)family;
     if (family == LINUX_AF_INET) {
@@ -113,7 +113,8 @@ KernelNetClass kernel_net_classify(const KernelNetAddress *address) {
         return KERNEL_NET_LOOPBACK;
     for (size_t i = 0; i < kernel_net_identity.interface_count; ++i)
         if (!(interfaces[i].flags & IFF_LOOPBACK) && interface_has(&interfaces[i], address)) return KERNEL_NET_GUEST;
-    return KERNEL_NET_OUTSIDE;
+    KernelNetAddress gateway = kernel_net_gateway_address();
+    return kernel_net_address_equal(address, &gateway) ? KERNEL_NET_HOST : KERNEL_NET_OUTSIDE;
 }
 
 const KernelNetInterface *kernel_net_interface(const char *name, int32_t index) {

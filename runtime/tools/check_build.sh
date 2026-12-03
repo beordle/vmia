@@ -12,12 +12,15 @@
 # H  macOS worker compiles with every build-time profile option of the native engine (zig)
 # E  core/ unit tests build and pass (host C compiler)
 # W  Windows host layer tests (tests/windows) build (zig); tests/windows/run.sh also runs them under Wine
-# X  x86-64 translator (arch/x86_64/) unit tests build and pass (host C compiler; x86-64 Linux host,
-#    skipped on other machines)
+# X  x86-64 and aarch64 translator (arch/*/) unit tests build and pass (host C compiler; x86-64
+#    Linux host, skipped on other machines)
 # L  Linux x86-64 worker builds and runs guest programs with each engine (x86-64 Linux host; zig builds
 #    the guest programs). Skipped on other machines.
 # S  Windows x64 shadow worker runs the guest smoke test under wine (tools/wine_smoke.sh), with
 #    the failures tests/windows/smoke_expected_failures.txt lists. Skipped where wine is missing.
+# N  Windows x64 shadow worker sends guest sockets through a SOCKS5 server under wine
+#    (tests/net/run.sh; L runs the same cases with the Linux worker). Skipped where wine or
+#    python3 is missing.
 #
 # Environment:
 #   ZIG        zig executable (default: zig on PATH). Version 0.15.2 is known to work:
@@ -26,15 +29,15 @@
 #   CC         host C compiler for checks A, E, X and L (default: cc)
 #   MACOS_SDK  path to a macOS SDK; when unset, check B uses the declaration stubs in
 #              tools/macos-sdk-stubs for the few SDK headers zig does not ship
-#   WINE       wine executable for check S (default: wine on PATH); WINEPREFIX as for wine
+#   WINE       wine executable for checks S and N (default: wine on PATH); WINEPREFIX as for wine
 set -eu
 
 runtime=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-only=ABCDEFGHWXLS
+only=ABCDEFGHWXLSN
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --only) only=$(printf '%s' "$2" | tr -d ', '); shift 2 ;;
-        -h|--help) sed -n '2,28p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,31p' "$0"; exit 0 ;;
         -*) printf 'unknown option: %s\n' "$1" >&2; exit 2 ;;
         *) break ;;
     esac
@@ -113,7 +116,7 @@ if want A; then
 fi
 
 if want B && need_zig B; then
-    files=$(ls "$runtime"/core/*.c "$runtime"/core/fs/*.c "$runtime"/core/net/*.c "$runtime"/display/*.c "$runtime"/host/darwin/*.c "$runtime"/arch/aarch64/*.c "$runtime"/abi/aarch64/*.c \
+    files=$(ls "$runtime"/core/*.c "$runtime"/core/fs/*.c "$runtime"/core/net/*.c "$runtime"/display/*.c "$runtime"/host/darwin/*.c "$runtime"/arch/aarch64/*.c "$runtime"/abi/aarch64/*.c "$runtime"/abi/*.c \
                "$runtime"/arch/aarch64/*.S "$runtime"/macos/*.c "$runtime"/macos/*.S)
     # shellcheck disable=SC2046
     set -- "$zig" cc -target aarch64-macos -std=c11 -O2 -Wall -Wextra -Werror -I "$runtime" \
@@ -253,10 +256,11 @@ fi
 if want X; then
     if [ "$(uname -s)" != Linux ] || [ "$(uname -m)" != x86_64 ]; then
         skip X "needs an x86-64 Linux host"
-    elif CC="$cc" sh "$runtime/../tests/arch/x86_64/run.sh" "$out/X"; then
+    elif CC="$cc" sh "$runtime/../tests/arch/run.sh" x86_64 "$out/X/x86_64" &&
+        CC="$cc" sh "$runtime/../tests/arch/run.sh" aarch64 "$out/X/aarch64"; then
         pass X
     else
-        fail X "x86-64 translator unit tests"
+        fail X "translator unit tests"
     fi
 fi
 
@@ -284,6 +288,23 @@ if want S; then
         else
             sed 's/^/    /' "$out/S.log" | tail -n 40
             fail S "wine smoke test"
+        fi
+    fi
+fi
+
+if want N; then
+    if ! command -v "${WINE:-wine}" >/dev/null 2>&1; then
+        skip N "wine not found; set WINE"
+    elif ! command -v python3 >/dev/null 2>&1; then
+        skip N "python3 not found"
+    elif need_zig N; then
+        if sh "$runtime/windows/build_x86_64_shadow.sh" "$out/N/build" --zig "$zig" --engine-test >"$out/N.log" 2>&1 &&
+                ZIG="$zig" sh "$runtime/../tests/net/run.sh" wine "$out/N/build/elfrun-shadow-engine-test.exe" \
+                    "$out/N" >>"$out/N.log" 2>&1; then
+            pass N
+        else
+            sed 's/^/    /' "$out/N.log" | tail -n 40
+            fail N "guest sockets under wine"
         fi
     fi
 fi

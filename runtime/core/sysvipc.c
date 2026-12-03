@@ -150,7 +150,7 @@ static LocalShmAttach g_attaches[SYSV_MAX_ATTACH];
 
 static int ensure_arena(const KernelSysvIpcHost *host) {
     if (g_arena) return 0;
-    size_t page = host->memory->page_size ? host->memory->page_size : 16384;
+    size_t page = host->memory->page_size;
     size_t hdr_aligned = (sizeof(SysvArenaHeader) + page - 1) & ~(page - 1);
     size_t total = hdr_aligned + (size_t)SYSV_MAX_SHM * SYSV_SHM_SLOT_SIZE;
     int fd = host->open_backing(total);
@@ -631,7 +631,7 @@ static int64_t do_shmat(const KernelSysvIpcHost *host, int id, uint64_t shmaddr,
     int slot = find_shm_slot_locked(id);
     if (slot < 0) { arena_unlock(); return -LINUX_EINVAL; }
     SysvShmSlot *sh = &g_arena->shm[slot];
-    size_t page = host->memory->page_size ? host->memory->page_size : 16384;
+    size_t page = host->memory->page_size;
     size_t aligned = (sh->ds.shm_segsz + page - 1) & ~(page - 1);
     int prot = PROT_READ | ((shmflg & LINUX_SHM_RDONLY) ? 0 : PROT_WRITE);
     unsigned perms = GUEST_READ | ((shmflg & LINUX_SHM_RDONLY) ? 0 : GUEST_WRITE);

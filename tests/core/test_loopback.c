@@ -9,12 +9,12 @@
 
 static KernelLoopbackTable *table;
 
-static KernelNetEndpoint ipv4(uint8_t a, uint8_t b, uint8_t c, uint8_t d, uint16_t port) {
+static KernelNetSockaddr ipv4(uint8_t a, uint8_t b, uint8_t c, uint8_t d, uint16_t port) {
     const uint8_t ip[4] = {a, b, c, d};
-    return (KernelNetEndpoint){kernel_net_ipv4(ip), port};
+    return (KernelNetSockaddr){kernel_net_ipv4(ip), port};
 }
 
-static KernelNetEndpoint ipv6_any(uint16_t port) { return (KernelNetEndpoint){{{0}}, port}; }
+static KernelNetSockaddr ipv6_any(uint16_t port) { return (KernelNetSockaddr){{{0}}, port}; }
 
 static int64_t apply(KernelLoopbackOperation operation, KernelLoopbackName *name, KernelLoopbackName *other) {
     KernelLoopbackName ignored;
@@ -22,7 +22,7 @@ static int64_t apply(KernelLoopbackOperation operation, KernelLoopbackName *name
 }
 
 // Binds `guest`, attaches it at host port `host_port` of 127.0.0.1, and returns the name.
-static KernelLoopbackName bind_name(int protocol, KernelNetEndpoint guest, uint8_t flags, uint16_t host_port,
+static KernelLoopbackName bind_name(int protocol, KernelNetSockaddr guest, uint8_t flags, uint16_t host_port,
                                     int64_t *result) {
     KernelLoopbackName name = {.protocol = (uint8_t)protocol, .flags = flags, .guest = guest};
     *result = apply(KERNEL_LOOPBACK_BIND, &name, NULL);
@@ -148,10 +148,10 @@ static void check_publish(void) {
     CHECK_EQ(rule.protocol, KERNEL_LOOPBACK_TCP);
     CHECK_EQ(rule.guest.port, 80);
     CHECK_EQ(rule.host.port, 8080);
-    CHECK(kernel_net_endpoint_equal(&rule.host, &(KernelNetEndpoint){ipv4(0, 0, 0, 0, 8080).address, 8080}));
+    CHECK(kernel_net_sockaddr_equal(&rule.host, &(KernelNetSockaddr){ipv4(0, 0, 0, 0, 8080).address, 8080}));
     CHECK_EQ(kernel_loopback_parse_publish("127.0.0.1:5353:53/udp", &rule), 0);
     CHECK_EQ(rule.protocol, KERNEL_LOOPBACK_UDP);
-    CHECK(kernel_net_endpoint_equal(&rule.host, &(KernelNetEndpoint){ipv4(127, 0, 0, 1, 5353).address, 5353}));
+    CHECK(kernel_net_sockaddr_equal(&rule.host, &(KernelNetSockaddr){ipv4(127, 0, 0, 1, 5353).address, 5353}));
     CHECK_EQ(kernel_loopback_parse_publish("80", &rule), -LINUX_EINVAL);
     CHECK_EQ(kernel_loopback_parse_publish("8080:80/sctp", &rule), -LINUX_EINVAL);
     CHECK_EQ(kernel_loopback_parse_publish("x:8080:80", &rule), -LINUX_EINVAL);

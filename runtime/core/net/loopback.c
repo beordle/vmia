@@ -109,7 +109,7 @@ static int64_t bind_name(KernelLoopbackTable *table, KernelLoopbackName *name, K
         }
     }
     if (!slot) return -LINUX_ENOBUFS;
-    name->host = (KernelNetEndpoint){0};
+    name->host = (KernelNetSockaddr){0};
     const KernelLoopbackName *rule = publication(table, name);
     if (rule) {
         name->host = rule->host;
@@ -162,7 +162,7 @@ static int64_t peer_name(KernelLoopbackTable *table, const KernelLoopbackName *n
     for (size_t i = 0; i < KERNEL_LOOPBACK_NAMES; ++i) {
         const KernelLoopbackName *held = &table->names[i];
         if (held->id && held->protocol == name->protocol && held->host.port &&
-            kernel_net_endpoint_equal(&held->host, &name->host)) {
+            kernel_net_sockaddr_equal(&held->host, &name->host)) {
             *other = *held;
             return 0;
         }

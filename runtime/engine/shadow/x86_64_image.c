@@ -14,6 +14,16 @@
 // executable regions. The code depends only on those and on its bank's address (trampolines are
 // reached through the bank's stubs), so a later run that gets the same bank address uses it as it
 // is. Branches out of the image go through the engine and are linked at run time, never saved.
+// When no block reaches guest memory relative to its own address (X86TranslateResult), which is
+// so whenever the bank is too far from the image for that, the code depends on the bank's address
+// only through the bank itself: the entry is relocatable, and any bank address does.
+//
+// An entry is its header, its block and link records, and then its code from the bank's start, at
+// an offset that is a multiple of X86_CODE_COMMIT_STEP and up to the end of the entry: a host that
+// can (host.cache_map) maps the code instead of copying it, so that processes running the same
+// image share the pages nothing writes. Each process writes its own bank header (the stubs reach
+// its own engine), so the first page is always its own; links made at run time copy the pages
+// they patch.
 
 #include "x86_64_internal.h"
 #include "../../core/sha256.h"
@@ -22,7 +32,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { IMAGE_FORMAT = 2 };
+enum { IMAGE_FORMAT = 3 };
 
 static const char image_magic[8] = {'E', 'L', 'F', 'R', 'X', '8', '6', 'I'};
 
@@ -32,7 +42,9 @@ typedef struct {
     uint32_t translator;
     unsigned char key[SHA256_DIGEST_BYTES];
     uint64_t bank_address;
-    uint64_t code_bytes; // the start of the bank, its stubs included
+    uint64_t relocatable; // whether the code is valid in a bank at any address
+    uint64_t code_offset; // where the code starts in the entry
+    uint64_t code_bytes;  // the start of the bank, its stubs included
     uint64_t cell_bytes; // indirect branch cells at the bank's end, which start empty
     uint64_t block_count;
     uint64_t patch_count;
@@ -116,9 +128,13 @@ static int list_push(AddressList *list, uint64_t value) {
     return 0;
 }
 
-// Translates every block of the image reachable from its entries, then links the direct branches
-// between them.
-static size_t translate_reachable(const GuestCodeImage *image) {
+static int in_bank(uintptr_t address, const unsigned char *bank, size_t used) {
+    return address >= (uintptr_t)bank && address - (uintptr_t)bank < used;
+}
+
+// Translates every block of the image reachable from its entries into the bank, then links the
+// direct branches between them.
+static size_t translate_reachable(const GuestCodeImage *image, size_t bank_index) {
     AddressList work = {0}, sites = {0}, targets = {0};
     size_t translated = 0;
     for (size_t i = 0; i < image->entry_count; ++i)
@@ -127,7 +143,7 @@ static size_t translate_reachable(const GuestCodeImage *image) {
         uint64_t rip = work.items[--work.count];
         if (x86_shadow_find_block(rip)) continue;
         X86TranslateResult info;
-        X86Block *block = x86_shadow_translate(rip, &info);
+        X86Block *block = x86_shadow_translate_in(bank_index, rip, &info);
         if (!block) continue; // left to run time, which reports it if the guest ever gets there
         ++translated;
         for (size_t i = 0; i < info.exit_count; ++i) {
@@ -139,9 +155,14 @@ static size_t translate_reachable(const GuestCodeImage *image) {
         }
         if (info.return_rip && is_image_code(image, info.return_rip)) list_push(&work, info.return_rip);
     }
+    // A target in another bank was translated before the image; a link to it would not be valid in
+    // another process.
+    X86BankUse use;
+    x86_shadow_bank(bank_index, &use);
     for (size_t i = 0; i < sites.count && i < targets.count; ++i) {
         const X86Block *target = x86_shadow_find_block(targets.items[i]);
-        if (target) x86_shadow_link((uintptr_t)sites.items[i], target);
+        if (target && in_bank(target->shadow_pc, use.base, X86_BANK_BYTES))
+            x86_shadow_link((uintptr_t)sites.items[i], target);
     }
     free(work.items);
     free(sites.items);
@@ -149,8 +170,10 @@ static size_t translate_reachable(const GuestCodeImage *image) {
     return translated;
 }
 
-static int in_bank(uintptr_t address, const unsigned char *bank, size_t used) {
-    return address >= (uintptr_t)bank && address - (uintptr_t)bank < used;
+// Where the code starts in an entry with these records.
+static uint64_t code_offset(uint64_t block_count, uint64_t patch_count) {
+    uint64_t records = sizeof(ImageHeader) + block_count * sizeof(ImageBlock) + patch_count * sizeof(ImagePatch);
+    return (records + X86_CODE_COMMIT_STEP - 1) / X86_CODE_COMMIT_STEP * X86_CODE_COMMIT_STEP;
 }
 
 // The image's bank: its code, and the blocks and links in it.
@@ -166,13 +189,16 @@ static void *serialize(const unsigned char key[SHA256_DIGEST_BYTES], size_t bank
         ++block_count;
     }
     for (const X86DirectPatch *p = x86_shadow_patches(); p; p = p->next) patch_count += in_bank(p->patch_site, bank, used);
-    size_t size = sizeof(ImageHeader) + used + block_count * sizeof(ImageBlock) + patch_count * sizeof(ImagePatch);
-    unsigned char *data = malloc(size);
+    uint64_t offset = code_offset(block_count, patch_count);
+    size_t size = (size_t)offset + used;
+    unsigned char *data = calloc(1, size);
     if (!data) return NULL;
     ImageHeader header = {
         .format = IMAGE_FORMAT,
         .translator = X86_TRANSLATOR_VERSION,
         .bank_address = (uintptr_t)bank,
+        .relocatable = !use.guest_relative,
+        .code_offset = offset,
         .code_bytes = used,
         .cell_bytes = use.cell_bytes,
         .block_count = block_count,
@@ -180,9 +206,8 @@ static void *serialize(const unsigned char key[SHA256_DIGEST_BYTES], size_t bank
     };
     memcpy(header.magic, image_magic, sizeof(image_magic));
     memcpy(header.key, key, SHA256_DIGEST_BYTES);
+    memcpy(data + offset, bank, used);
     unsigned char *cursor = data + sizeof(header);
-    memcpy(cursor, bank, used);
-    cursor += used;
     for (const X86Block *b = x86_shadow_blocks(); b; b = b->next_all) {
         if (!in_bank(b->shadow_pc, bank, used)) continue;
         ImageBlock record = {.guest_rip = b->guest_rip,
@@ -215,15 +240,14 @@ static int validate(const GuestCodeImage *image, const unsigned char *data, size
         return -1;
     if (header.code_bytes < X86_BANK_HEADER_BYTES || header.code_bytes > X86_BANK_BYTES - X86_BANK_CELL_GAP ||
         header.cell_bytes % 8 || header.cell_bytes > X86_BANK_BYTES - X86_BANK_CELL_GAP - header.code_bytes ||
-        header.block_count > X86_BANK_BYTES || header.patch_count > X86_BANK_BYTES)
+        header.block_count > X86_BANK_BYTES || header.patch_count > X86_BANK_BYTES ||
+        header.code_offset != code_offset(header.block_count, header.patch_count) ||
+        size != header.code_offset + header.code_bytes)
         return -1;
-    size_t expected = sizeof(header) + header.code_bytes + header.block_count * sizeof(ImageBlock) +
-                      header.patch_count * sizeof(ImagePatch);
-    if (size != expected) return -1;
     unsigned char digest[SHA256_DIGEST_BYTES];
     sha256(data + sizeof(header), size - sizeof(header), digest);
     if (memcmp(digest, header.payload_digest, sizeof(digest))) return -1;
-    const unsigned char *blocks = data + sizeof(header) + header.code_bytes;
+    const unsigned char *blocks = data + sizeof(header);
     for (uint64_t i = 0; i < header.block_count; ++i) {
         ImageBlock b;
         memcpy(&b, blocks + i * sizeof(b), sizeof(b));
@@ -242,21 +266,31 @@ static int validate(const GuestCodeImage *image, const unsigned char *data, size
     return 0;
 }
 
-// Installs a cached image: its bank at the address it was translated for, its blocks and links.
-// Returns 0 without changing anything when the entry does not fit; after that, only running out
-// of memory stops it, which ends the process.
-static size_t install(const GuestCodeImage *image, const unsigned char *data, size_t size,
+// Installs a cached image: its bank at the address it was translated for (any address when the
+// entry is relocatable), its blocks and links. Returns 0 without changing anything the engine
+// uses when the entry does not fit; after that, only running out of memory stops it, which ends
+// the process.
+static size_t install(const GuestCodeImage *image, const unsigned char *data, size_t size, void *handle,
                       const unsigned char key[SHA256_DIGEST_BYTES]) {
     ImageHeader checked;
     if (validate(image, data, size, key, &checked)) return 0;
     const ImageHeader *header = &checked;
     const X86ShadowHost *host = x86_shadow_host();
     unsigned char *bank = host->allocate_code((uintptr_t)header->bank_address, X86_BANK_BYTES);
+    if (!bank && header->relocatable) bank = host->allocate_code(0, X86_BANK_BYTES);
     if (!bank) return 0;
-    memcpy(bank, data + sizeof(*header), (size_t)header->code_bytes);
-    X86BankUse use = {bank, (size_t)header->code_bytes, (size_t)header->cell_bytes};
-    if (x86_shadow_adopt_bank(&use)) return 0; // the bank stays unused
-    const unsigned char *blocks = data + sizeof(*header) + header->code_bytes;
+    // Mapped before the bank is adopted, which then writes the bank's header over the entry's.
+    int mapped = host->cache_map != NULL;
+    if (mapped && host->cache_map(handle, header->code_offset, bank, (size_t)header->code_bytes)) return 0;
+    X86BankUse use = {bank, (size_t)header->code_bytes, (size_t)header->cell_bytes, image->start,
+                      !header->relocatable};
+    if (x86_shadow_adopt_bank(&use) < 0) return 0; // the bank stays unused
+    if (mapped)
+        x86_shadow_stats_mut()->image_bytes_mapped += header->code_bytes;
+    else // the bank's header is this process's own (x86_shadow_adopt_bank wrote it); the blocks follow
+        memcpy(bank + X86_BANK_HEADER_BYTES, data + header->code_offset + X86_BANK_HEADER_BYTES,
+               (size_t)header->code_bytes - X86_BANK_HEADER_BYTES);
+    const unsigned char *blocks = data + sizeof(*header);
     for (uint64_t i = 0; i < header->block_count; ++i) {
         ImageBlock b;
         memcpy(&b, blocks + i * sizeof(b), sizeof(b));
@@ -277,26 +311,26 @@ static size_t install(const GuestCodeImage *image, const unsigned char *data, si
 size_t x86_shadow_translate_image(const GuestCodeImage *image) {
     const X86ShadowHost *host = x86_shadow_host();
     X86ShadowStats *stats = x86_shadow_stats_mut();
-    int cacheable = host->cache_load && host->cache_store;
+    int cacheable = host->cache_load && host->cache_release && host->cache_store;
     unsigned char key[SHA256_DIGEST_BYTES];
     x86_shadow_lock();
     if (cacheable) image_key(image, key);
 
     size_t blocks = 0;
-    void *cached = NULL;
+    const void *cached = NULL;
     size_t cached_size = 0;
-    if (cacheable && !host->cache_load(key, &cached, &cached_size)) {
-        blocks = install(image, cached, cached_size, key);
-        free(cached);
+    void *handle = NULL;
+    if (cacheable && !host->cache_load(key, &cached, &cached_size, &handle)) {
+        blocks = install(image, cached, cached_size, handle, key);
+        host->cache_release(handle);
         if (blocks) ++stats->image_cache_hits;
     }
     int loaded = blocks != 0;
-    if (!loaded && x86_shadow_open_bank(image->start)) {
-        size_t bank_index = x86_shadow_bank_count() - 1;
-        blocks = translate_reachable(image);
-        // Saved only when the image fits its bank: then the bank is self-contained.
+    long bank_index = loaded ? -1 : x86_shadow_open_bank(image->start);
+    if (bank_index >= 0) {
+        blocks = translate_reachable(image, (size_t)bank_index);
         size_t size = 0;
-        void *data = cacheable && x86_shadow_bank_count() == bank_index + 1 ? serialize(key, bank_index, &size) : NULL;
+        void *data = cacheable ? serialize(key, (size_t)bank_index, &size) : NULL;
         if (data) {
             host->cache_store(key, data, size);
             ++stats->image_cache_stores;

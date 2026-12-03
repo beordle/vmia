@@ -5,12 +5,18 @@
 //
 // ELFRUN_ENGINE=shadow|aot chooses the engine; see select_engine. ELFRUN_INSN_POLICY sets
 // what the engines do with host-revealing instructions (x86_insn_policy_parse), for
-// example ELFRUN_INSN_POLICY=cpuid=emulate,rdtsc=emulate,rdrand=forbid.
+// example ELFRUN_INSN_POLICY=cpuid=emulate,rdtsc=emulate,rdrand=forbid. ELFRUN_CPU names the
+// CPU baseline the guest is shown (choose_cpu), for example ELFRUN_CPU=x86-64-v2.
+//
+// ELFRUN_EGRESS is where the guest's network traffic goes (core/net/egress.h): direct (the
+// default), deny, or socks5://[USER[:PASSWORD]@]HOST:PORT. The guest's loopback is the instance's
+// own (core/net/loopback.h); ELFRUN_PUBLISH lists the ports the host reaches it at, as docker -p
+// takes them: [ADDRESS:]HOST_PORT:GUEST_PORT[/tcp|/udp], separated by commas.
 //
 // ELFRUN_ROOT is the host directory that is the guest's root file system, the host's own root
 // when unset. The guest cannot leave it (host/posix/dir_fs.h). /proc, /sys and /dev are the
 // kernel's (core/fs/kernfs.h); /dev falls back to the host's devices, such as terminals, and
-// /etc to default resolv.conf and hosts. With the host's root, the guest starts in the worker's
+// /etc/hosts, hostname and resolv.conf are the guest's network identity (core/net/identity.h). With the host's root, the guest starts in the worker's
 // working directory, otherwise at "/". A dynamically linked program starts in its interpreter
 // (PT_INTERP), loaded from the guest's root.
 //
@@ -45,6 +51,9 @@
 #include "../core/errno_map.h"
 #include "../core/guest.h"
 #include "../core/host.h"
+#include "../core/mm.h"
+#include "../core/net/egress.h"
+#include "../core/socket.h"
 #include "../core/sys_file.h"
 #include "../core/sys_task.h"
 #include "../core/sys_signal.h"
@@ -91,12 +100,15 @@ enum {
     ARCH_GET_FS = 0x1003,
     EXIT_WORKER_FAILURE = 125,
 };
+// The guest's window is [GUEST_BASE, MM_ARENA_END): core/mm.h's arena, where the guest's memory
+// goes unless it names an address, and below it room for fixed-address programs and MAP_FIXED.
+// The layout is core's, the same on every run and every host: the stack, the program and every
+// mapping land at the same addresses, so translated images stay valid in the cache, a run can be
+// reproduced, and a snapshot can be restored on another host. The worker itself lies above the
+// window: Linux loads a PIE at two thirds of the 47-bit space (0x555555554000 and up, wherever
+// ASLR puts it) with its brk heap right after it, and its libraries, thread stacks and other
+// mappings higher still, top-down from below the stack.
 static const uint64_t GUEST_BASE = 0x10000; // the usual vm.mmap_min_addr
-// The top of guest memory when the worker lies above it, as a PIE normally does (at 0x55... and
-// up, wherever ASLR puts it). A fixed top gives the guest the same layout on every run: the
-// stack, the program and every mapping land at the same addresses, so translated images stay
-// valid in the cache and a run can be reproduced.
-static const uint64_t GUEST_TOP = UINT64_C(1) << 46;
 
 // A guest thread and the host thread that runs it. `guest` is first: the engines know only it;
 // the kernel knows only `task`.
@@ -117,9 +129,13 @@ static struct {
     GuestFdTable files;
     KernelFiles kernel_files;
     KernelVfs vfs;
+    KernelEgressConfig egress; // where guest network traffic goes (host_instance.egress)
     DirFs root;    // the guest's root file system
     DirFs devices; // the host's /dev, below the kernel's devices
     KernelMount host_devices;
+    GuestCpuModel cpu; // what the guest is shown of its CPU (choose_cpu)
+    GuestCpuAux cpu_aux;
+    char cpu_features[1024];
     pthread_mutex_t lock;
     pthread_cond_t thread_ended; // live_threads went down
     WorkerThread main_thread;
@@ -139,6 +155,12 @@ static void block_end(void) { pthread_mutex_lock(&worker.lock); }
 static void unlock_process(void *context) { (void)context, block_begin(); }
 static void lock_process(void *context) { (void)context, block_end(); }
 static const KernelBlockHooks block_hooks = {.unlock_before_sleep = unlock_process, .lock_after_sleep = lock_process};
+
+// Guest sockets are host sockets (core/socket.h); those on the guest's own addresses are the
+// instance's loopback network (core/net/loopback.h). Unix domain sockets are not supported yet:
+// their names would be the host's, outside the guest's root.
+static const GuestSockets sockets = {
+    .memory = &worker.space.memory, .files = &worker.files, .unlock = block_begin, .lock = block_end};
 
 static int64_t host_result(int64_t result) { return result < 0 ? -(int64_t)errno : result; }
 
@@ -619,20 +641,12 @@ static int64_t exec_program(KernelTask *task, const uint64_t args[6]) {
     linux_program_release(&current_program);
     current_program = prepared;
     LinuxProgram program;
-    if (linux_program_install(&worker.space, &current_program, &program)) die_by_signal(SIGSEGV);
+    if (linux_program_install(&worker.space, &current_program, &worker.cpu_aux, &program)) die_by_signal(SIGSEGV);
     set_process_info();
     pthread_mutex_unlock(&worker.lock);
     worker.engine->enter(thread, &program);
     abort(); // enter does not return
 }
-
-// TCP and UDP sockets (core/socket.h), on the host's sockets: those on the guest's own addresses in
-// the instance's loopback network (core/net/loopback.h), the others out through the host. Blocking
-// calls drop the process lock.
-static const GuestSockets sockets = {
-    .memory = &worker.space.memory, .files = &worker.files, .unlock = block_begin, .lock = block_end,
-    .instance = &host_instance,
-};
 
 // Ports the host may reach the guest's sockets at (ELFRUN_PUBLISH), as docker -p takes them:
 // "[ADDRESS:]HOST_PORT:GUEST_PORT[/tcp|/udp]", separated by commas.
@@ -653,7 +667,6 @@ static void publish_ports(const char *list) {
 
 static int64_t operation(KernelTask *task, GuestOperation op, const uint64_t args[6]) {
     LinuxGuestThread *thread = &task_thread(task)->guest;
-    if (op >= GUEST_SOCKET && op <= GUEST_RECVMSG) return guest_socket_operation(&sockets, op, args);
     switch (op) {
     case GUEST_MMAP: return map(args);
     case GUEST_MUNMAP: return linux_memory_unmap(&worker.space, args[0], args[1]);
@@ -682,6 +695,7 @@ static int64_t operation(KernelTask *task, GuestOperation op, const uint64_t arg
     case GUEST_GETRANDOM: return blocking_syscall(task, SYS_getrandom, args);
     case GUEST_YIELD: return host_result(sched_yield());
     default:
+        if (op >= GUEST_SOCKET && op <= GUEST_RECVMSG) return guest_socket_operation(&sockets, op, args);
         return -LINUX_ENOSYS;
     }
 }
@@ -808,6 +822,20 @@ static void mount_file_systems(void) {
     if (!worker.root.confined && getcwd(directory, sizeof(directory))) kernel_files_chdir(files, directory);
 }
 
+// ELFRUN_EGRESS says where the guest's network traffic goes (kernel_egress_parse); unset, it goes
+// directly. The setting may hold a proxy's credentials, so it leaves the environment the guest
+// starts with, and its text is wiped from the worker's memory.
+static void configure_egress(void) {
+    char *spec = getenv("ELFRUN_EGRESS");
+    const char *message = kernel_egress_parse(spec, &worker.egress);
+    if (message) fail(message);
+    host_instance.egress = kernel_egress_of(&worker.egress);
+    if (spec) {
+        memset(spec, 0, strlen(spec));
+        unsetenv("ELFRUN_EGRESS");
+    }
+}
+
 // The lowest address any mapping of this process starts at. The worker (a PIE), its heap,
 // libraries and stacks all lie above it, and the kernel places later host mappings top-down
 // below the stack, far above it. Guest memory goes below it.
@@ -839,16 +867,35 @@ static const LinuxEngine *select_engine(const LinuxEngineConfig *config) {
     fail("ELFRUN_ENGINE must be shadow or aot");
 }
 
+// The CPU the guest is shown (abi/cpu_model.h): the baseline ELFRUN_CPU names, the host's CPU
+// when it is unset. CPUID, XGETBV, the auxiliary vector and /proc/cpuinfo all show it.
+static void choose_cpu(X86InsnPolicy *policy) {
+    const char *name = getenv("ELFRUN_CPU");
+    int baseline = name && *name ? guest_cpu_baseline_parse(GUEST_X86_64, name)
+                                 : (int)guest_cpu_default_baseline(GUEST_X86_64);
+    if (baseline < 0) fail("ELFRUN_CPU must be host, x86-64-v1, x86-64-v2, x86-64-v3 or x86-64-v4");
+    GuestCpuModel host;
+    if (guest_cpu_host(GUEST_X86_64, &host)) fail("cannot read the host CPU's features");
+    const char *message = guest_cpu_model_init(&worker.cpu, GUEST_X86_64, (GuestCpuBaseline)baseline, &host);
+    if (message) fail(message);
+    x86_insn_policy_set_cpu(policy, &worker.cpu);
+    guest_cpu_auxv(&worker.cpu, &worker.cpu_aux);
+    guest_cpu_features_text(&worker.cpu, worker.cpu_features, sizeof(worker.cpu_features));
+    worker.vfs.proc.cpu_features = worker.cpu_features;
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) {
         fprintf(stderr, "usage: elfrun-linux PROGRAM [ARG...]\n");
         return 2;
     }
     linux_trace_set_mask(linux_trace_parse_env(getenv("ELFRUN_TRACE")));
-    uint64_t guest_limit = lowest_mapping() & ~((UINT64_C(1) << 30) - 1);
-    if (guest_limit < (UINT64_C(1) << 32)) fail("the worker must be a position-independent executable loaded high");
-    if (guest_limit > GUEST_TOP) guest_limit = GUEST_TOP;
-    linux_memory_init(&worker.space, GUEST_BASE, guest_limit);
+    // The window lies below every host mapping. It does not under Linux's legacy layout (an
+    // unlimited stack rlimit), which maps libraries bottom-up from a third of the address space.
+    if (lowest_mapping() < MM_ARENA_END) fail("the worker must be a position-independent executable loaded above the guest arena");
+    const char *page_error = guest_abi_check_host_page(&guest_abi_x86_64, (size_t)sysconf(_SC_PAGESIZE));
+    if (page_error) fail(page_error);
+    linux_memory_init(&worker.space, guest_abi_x86_64.page_size, GUEST_BASE, MM_ARENA_END);
     worker.process = (KernelProcess){
         .machine = GUEST_X86_64, .pid = getpid(), .abi = &guest_abi_x86_64, .host = &host_system,
         .instance = &host_instance, .memory = &worker.space.memory};
@@ -856,12 +903,12 @@ int main(int argc, char **argv) {
     // The instance's loopback network, before any fork; its first process publishes its ports.
     if (host_instance_init()) fail("cannot set up the instance's loopback network");
     publish_ports(getenv("ELFRUN_PUBLISH"));
-    if ((size_t)sysconf(_SC_PAGESIZE) != memory()->page_size) fail("the host page size is not 4 KiB");
 
     // Setting up the process takes the process lock, as system calls do: opening files can drop it.
     pthread_mutex_lock(&worker.lock);
     guest_fd_table_init(&worker.files);
     host_events_init(&worker.files, &block_hooks);
+    configure_egress();
     mount_file_systems();
     install_standard_streams();
 
@@ -873,6 +920,7 @@ int main(int argc, char **argv) {
     };
     const char *message = x86_insn_policy_parse(getenv("ELFRUN_INSN_POLICY"), &config.insn_policy);
     if (message) fail(message);
+    choose_cpu(&config.insn_policy);
     size_t envc = 0;
     while (environ[envc]) ++envc;
     int error = kernel_exec_open(&worker.kernel_files, argv[1], (size_t)argc - 1, argv + 1, envc, environ,
@@ -883,7 +931,7 @@ int main(int argc, char **argv) {
         _exit(EXIT_WORKER_FAILURE);
     }
     LinuxProgram program;
-    if ((error = linux_program_install(&worker.space, &current_program, &program))) {
+    if ((error = linux_program_install(&worker.space, &current_program, &worker.cpu_aux, &program))) {
         fprintf(stderr, "elfrun-linux: cannot load %s: %s\n", argv[1], strerror(-error));
         _exit(EXIT_WORKER_FAILURE);
     }

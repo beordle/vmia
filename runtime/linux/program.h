@@ -17,9 +17,10 @@ typedef struct {
 } LinuxPreparedProgram;
 
 // Maps the prepared program into `space`, which holds no guest mappings, and builds the initial
-// stack. Returns 0 with `out` ready for LinuxEngine.enter, or a negative Linux errno, after which
-// the space is in no state to run.
-int linux_program_install(LinuxAddressSpace *space, LinuxPreparedProgram *prepared, LinuxProgram *out);
+// stack, whose auxiliary vector describes the guest's CPU with `cpu`. Returns 0 with `out` ready
+// for LinuxEngine.enter, or a negative Linux errno, after which the space is in no state to run.
+int linux_program_install(LinuxAddressSpace *space, LinuxPreparedProgram *prepared, const GuestCpuAux *cpu,
+                          LinuxProgram *out);
 
 void linux_program_release(LinuxPreparedProgram *prepared);
 

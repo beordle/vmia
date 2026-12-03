@@ -4,7 +4,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-static const char *const class_names[X86_INSN_CLASS_COUNT] = {"cpuid", "rdtsc", "rdtscp", "rdrand", "rdseed"};
+static const char *const class_names[X86_INSN_CLASS_COUNT] = {"cpuid", "rdtsc", "rdtscp", "rdrand", "rdseed",
+                                                               "xgetbv"};
 static const char *const action_names[] = {"run", "emulate", "forbid"};
 static const char *const register_names[] = {"eax", "ebx", "ecx", "edx"};
 
@@ -68,6 +69,13 @@ const char *x86_insn_policy_parse(const char *text, X86InsnPolicy *policy) {
     return NULL;
 }
 
+void x86_insn_policy_set_cpu(X86InsnPolicy *policy, const GuestCpuModel *cpu) {
+    policy->cpu = *cpu;
+    if (cpu->baseline == GUEST_CPU_HOST) return;
+    if (policy->actions[X86_INSN_CPUID] == X86_INSN_RUN) policy->actions[X86_INSN_CPUID] = X86_INSN_EMULATE;
+    if (policy->actions[X86_INSN_XGETBV] == X86_INSN_RUN) policy->actions[X86_INSN_XGETBV] = X86_INSN_EMULATE;
+}
+
 int x86_insn_policy_is_default(const X86InsnPolicy *policy) {
     for (size_t i = 0; i < X86_INSN_CLASS_COUNT; ++i)
         if (policy->actions[i] != X86_INSN_RUN) return 0;
@@ -88,7 +96,7 @@ int x86_insn_classify(unsigned map, unsigned opcode, int has_modrm, unsigned mod
     switch (opcode) {
     case 0xa2: return X86_INSN_CPUID;
     case 0x31: return X86_INSN_RDTSC;
-    case 0x01: return has_modrm && modrm == 0xf9 ? X86_INSN_RDTSCP : -1;
+    case 0x01: return !has_modrm ? -1 : modrm == 0xf9 ? X86_INSN_RDTSCP : modrm == 0xd0 ? X86_INSN_XGETBV : -1;
     case 0xc7: // register forms of group 9: /6 RDRAND, /7 RDSEED
         if (!has_modrm || modrm >> 6 != 3) return -1;
         if (((modrm >> 3) & 7) == 6) return X86_INSN_RDRAND;
@@ -110,6 +118,7 @@ static int emulate_cpuid(const X86InsnPolicy *policy, X86ThreadState *state) {
     uint32_t leaf = (uint32_t)state->saved_rax, subleaf = (uint32_t)state->saved_rcx;
     unsigned out[4] = {0};
     __cpuid_count(leaf, subleaf, out[0], out[1], out[2], out[3]);
+    guest_cpu_x86_cpuid(&policy->cpu, leaf, subleaf, out);
     for (size_t i = 0; i < policy->cpuid_count; ++i) {
         const X86CpuidOverride *o = &policy->cpuid[i];
         if (o->leaf != leaf || o->subleaf != subleaf) continue;
@@ -119,6 +128,23 @@ static int emulate_cpuid(const X86InsnPolicy *policy, X86ThreadState *state) {
     state->saved_rbx = out[1];
     state->saved_rcx = out[2];
     state->saved_rdx = out[3];
+    return 0;
+}
+
+// XGETBV 0 (XCR0) and 1 (XINUSE, when the host has it); the host's would fault on any other.
+static int emulate_xgetbv(const X86InsnPolicy *policy, X86ThreadState *state) {
+    uint32_t index = (uint32_t)state->saved_rcx;
+    unsigned eax, ebx, ecx, edx;
+    if (index > 1) return -1;
+    if (index == 1) {
+        __cpuid_count(0xd, 1, eax, ebx, ecx, edx);
+        if (!(eax & 4u)) return -1;
+    }
+    uint32_t low, high;
+    __asm__ volatile("xgetbv" : "=a"(low), "=d"(high) : "c"(index));
+    uint64_t value;
+    if (guest_cpu_x86_xgetbv(&policy->cpu, index, (uint64_t)high << 32 | low, &value)) return -1;
+    set_edx_eax(state, value);
     return 0;
 }
 
@@ -148,6 +174,7 @@ int x86_insn_emulate(const X86InsnPolicy *policy, const X86InsnHost *host, uint6
         return 0;
     case X86_INSN_RDRAND:
     case X86_INSN_RDSEED: return emulate_random(host, info, state);
+    case X86_INSN_XGETBV: return emulate_xgetbv(policy, state);
     default: return -1;
     }
 }

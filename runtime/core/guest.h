@@ -8,7 +8,8 @@
 #include "fd_events.h"
 
 enum { GUEST_EXEC = 1, GUEST_WRITE = 2, GUEST_READ = 4 };
-enum { GUEST_ANONYMOUS = 8, GUEST_SHADOW_EXEC = 16, GUEST_WIPEONFORK = 32 };
+// GUEST_SHARED: a shared mapping (MAP_SHARED), which core/mm.h places on whole granules.
+enum { GUEST_ANONYMOUS = 8, GUEST_SHADOW_EXEC = 16, GUEST_WIPEONFORK = 32, GUEST_SHARED = 64 };
 
 typedef struct {
     GuestAddress start;
@@ -59,8 +60,17 @@ typedef struct {
 // entry points of its code for engines that translate ahead of time. Returns a malloc'ed array
 // with *count entries, or NULL when there are none (stripped images have only .dynsym, or none).
 uint64_t *elf_function_addresses(const unsigned char *bytes, size_t size, uint64_t bias, size_t *count);
+// What the auxiliary vector says about the guest's CPU: AT_HWCAP, AT_HWCAP2 and AT_PLATFORM.
+// abi/cpu_model.h derives it from the guest's CPU model (guest_cpu_auxv).
+typedef struct {
+    uint64_t hwcap, hwcap2;
+    const char *platform;
+} GuestCpuAux;
+
+// argc, argv, envp and the auxiliary vector of a new program at the top of `stack`. `cpu` may be
+// NULL: the vector then says nothing about the CPU.
 int guest_initial_stack(const ElfImage *image, GuestRegion stack, unsigned char *storage,
-                        size_t page_size, GuestAddress interpreter_base, GuestAddress vdso, uint64_t hwcap,
+                        size_t page_size, GuestAddress interpreter_base, GuestAddress vdso, const GuestCpuAux *cpu,
                         const unsigned char random[16],
                         const char *execfn, size_t argc, char *const argv[],
                         size_t envc, char *const envp[], GuestAddress *sp);

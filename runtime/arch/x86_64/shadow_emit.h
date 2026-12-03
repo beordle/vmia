@@ -79,7 +79,7 @@ static inline unsigned char *x86_xsave_area(X86ThreadState *state) {
 
 // Bump whenever the code the translator emits for the same request changes: translations saved
 // to disk (engine/shadow/x86_64_image.c) are only reused by the same translator.
-#define X86_TRANSLATOR_VERSION 8
+#define X86_TRANSLATOR_VERSION 9
 
 typedef struct {
     const unsigned char *bytes; // Guest bytes starting at guest_rip
@@ -145,6 +145,12 @@ typedef struct {
     uint64_t return_rip;
     size_t cell_count; // how many of the request's cells the block uses
     size_t boundary_count; // filled in request->boundaries
+    // Whether the code reaches guest memory relative to its own address (a RIP-relative operand
+    // kept as one, its disp32 adjusted), so that it is only valid at shadow_base. Every other
+    // address in the code is absolute or relative to the request's trampolines, table slot and
+    // cells, so code without guest-relative operands is valid at any address that keeps those at
+    // the same distance.
+    int guest_relative;
 } X86TranslateResult;
 
 // Assembly entrypoints in shadow_entry.S

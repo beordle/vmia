@@ -130,7 +130,7 @@
 | --- | --- | --- |
 | Windows x64 影子构建接入翻译缓存和指令策略 | `windows/worker.c` 的 `X86ShadowHost` 没有设 `cache_load`/`cache_store`、`policy`、`insn`；也没有调用 `x86_shadow_translate_image` | 单独立项：Win32 版内容缓存（`%LOCALAPPDATA%\elfrun`，`MoveFileEx` 原子替换），worker 增加 `aot` 模式 |
 | Windows 模式 (i)（构建期 profile 改写）改由 AOT 模式取代 | 仍是独立实现，见 05-engine.md | 阶段 5 |
-| 快照 | 安全点已具备（系统调用、陷入、查找未命中时 guest 寄存器都在 `X86ThreadState`），任一线程可用 `x86_shadow_request_safe_point` 加宿主的打断让另一线程停到安全点（Linux worker 的 `kick`，`execve` 用它结束其他线程）；core 尚不能序列化内存映射和 fd 表 | 单独立项 |
+| 快照 | 安全点已具备（系统调用、陷入、查找未命中时 guest 寄存器都在 `X86ThreadState`），任一线程可用 `x86_shadow_request_safe_point` 加宿主的打断让另一线程停到安全点（Linux worker 的 `kick`，`execve` 用它结束其他线程）；core 尚不能序列化内存映射和 fd 表。**地址布局**：跨宿主恢复的前提是布局相同：Linux 和 Windows worker 已共用 core 的布局规则（`core/mm.h`，04-kernel.md 4e），尚不相同的有：Windows 的 `execve` 在旧程序还在时装入新程序，旧程序占着的地址被跳过（Linux 先清空再装入）；Windows 不支持 `MAP_32BIT`；Windows 静态引擎的 guest 栈在宿主线程栈上；Windows ARM64 worker 的 mmap 和 macOS worker 仍由宿主选地址（macOS 的镜像装在 JIT 区间里改写，固定地址镜像有 `fixed_backing` 另一份地址），要在 macOS 机器上验证后再接入。**页大小**：guest 页大小已由 guest 架构的 ABI 决定（`GuestAbi.page_size`：x86-64 4K，aarch64 16K，04-kernel.md 4e），同一个 aarch64 进程在 macOS 和 Windows ARM64（宿主 4K 页）上的页粒度相同。**CPU**：guest 看到的 CPU 已可记录和检查（`abi/cpu_model.h` 的 `GuestCpuModel`、`guest_cpu_model_check`，见 05-engine.md"guest 的 CPU 模型"），跨机器恢复要求 guest 以具名基线启动（Linux worker 的 `ELFRUN_CPU`；默认的 `host` 只能在同型号机器上恢复）。尚缺：不问 CPUID 就执行的 AVX-512 等指令不被拦截；x86-64 信号帧的 xstate 仍按宿主；aarch64 宿主的特性无法探测（`guest_cpu_host` 返回 -1）；Windows x64 worker 不能选基线（没有指令策略） | 单独立项 |
 | 间接分支的剩余开销 | 内联查表、8 字节压返回地址、每个跳转点的格子之后（05-engine.md，翻译器第 5 版），qsort 是宿主的 1.5 倍，函数指针调用约 2 倍，直接调用加返回约 2 倍。剩下的是每次 `ret` 和间接跳转十几条指令，以及经内存的 `jmp [rsp - 160]` | (1) 返回地址栈：针对多态的 `ret`（被很多地方调用的函数），`call` 时记下（guest 返回地址，影子返回点），`ret` 先比对栈顶；(2) 改写代码的内联缓存（命中时直接 `jmp rel32`）：要处理跨核改写代码的同步和 AOT 补丁表，收益只在单一目标的跳转点，先用真实负载（rootfs 里的 busybox、python）的 perf 数据确认值得再做 |
 | 动态加载的库也做 AOT | `x86_shadow_translate_image` 以镜像为单位，但目前只对启动时的主程序调用；`ld.so` 之后 `mmap` 的库在首次跳入时按影子方式翻译 | 随根文件系统和动态链接（06-hosts.md 6.3）：可执行的文件映射建立时调用 |
 | vDSO 的 AOT | vDSO 在首次调用时翻译 | 低优先级 |
@@ -149,3 +149,32 @@
 | `fallocate` | `core/sys_file.c` 只检查参数，范围超出文件末尾时以 `ftruncate` 延长，不预留空间 | 宿主有 `fallocate`/`F_PREALLOCATE` 时转交 |
 | ~~带 fs 前缀的 EVEX~~ | ~~翻译器拒绝~~ | 已做：fs 改写只把内存操作数的基址换成暂存寄存器（fs 基址 + 原基址），索引、比例和按原编码保留的位移都不动，所以 EVEX 的压缩 disp8 和 VSIB 都不用特殊处理；测试在 `tests/arch/x86_64/test_fs_rewrite.c`（check_build 的 X） |
 | ~~VEX 指令的 fs 改写~~ | ~~用的是 `d->rex`，VEX/EVEX 的寄存器扩展位不在那里（此前就有）~~ | 已做：解码把 REX、VEX、XOP、EVEX 的 W/R/X/B 统一放进 `ext`，vvvv 放进 `vvvv`，fs 改写和远 RIP 相对改写都从这里取。同类问题一并修了：暂存寄存器避开 vvvv 指名的寄存器、优先 rsi/rdi/rbp 以避开隐式使用的 rax 到 rdx（`shl … cl`、`cmpxchg8b`）；XOP 按前缀解码（此前当作 `pop`）；EVEX `0F 7A/7B` 有 ModRM；REX 后接旧前缀时被忽略、REX 后接 VEX/XOP/EVEX 为 #UD；无内存操作数的 fs 前缀原样保留，作用于隐式内存操作数（moffs、串指令、`xlat`、`maskmov`、`monitor`、`clzero`）的 fs 前缀翻译为 ud2。仍未处理：`call/jmp fs:[…]`（`emit_indirect_rm` 丢掉段前缀）、gs 前缀（不改写）、APX 的 REX2 |
+
+## Network (10-network.md)
+
+Guest sockets are host sockets. Those on the guest's own addresses (loopback, the wildcard, eth0's `10.0.2.15`) are the instance's loopback network (`core/net/loopback.h`); the gateway `10.0.2.2` is the host's loopback; the instance's egress handler (`core/net/egress.h`) routes every other destination directly, through a SOCKS5 server, or refuses it. The guest's interfaces, names and files come from one network identity (`core/net/identity.h`). `/dev/net/tun` opens with `ENODEV` by design. What is not done yet:
+
+| Gap | State | Handling |
+| --- | --- | --- |
+| macOS does not take an egress setting | the kqueue event layer (`macos/`) waits on host descriptors without `guest_socket_poll`/`guest_socket_wait_events`, so readiness would not follow a SOCKS5 handshake | wire it as `host/posix/host_events.c` does, then read the setting in the macOS launcher |
+| Windows ARM64 worker has no egress | it has no `Instance` (`aarch64_worker.c`) | with its instance |
+| SOCKS5 BIND, raw sockets, ICMP | `listen`/`accept` stay local; raw sockets are not supported | separate project |
+| A proxied connection across a snapshot restore | no worker carries sockets across a restore yet; the rule is `ECONNRESET` on next use (10-network.md) | with snapshots of sockets |
+| SOCKS5 server given by name | `kernel_egress_parse` accepts only numeric addresses | resolve at launch, outside the guest |
+| IPv6 SOCKS5 server for an `AF_INET` socket | the handshake runs on the guest's own host socket, which is IPv4: `EAFNOSUPPORT` | a separate host socket for the server, or an IPv6 one for every proxied socket |
+| Options lost after a failed proxied `connect` | the next `connect` takes a new host socket (`renew_handle`) | replay the options the guest set |
+| UDP association waits | the first proxied datagram of a nonblocking socket waits for the association with the locks dropped | an association state that `poll` reports |
+| DNS hook sees UDP only | a TCP query (`connect` to port 53) can only be routed, not answered | a stream answer path on the socket |
+| Configured handler has no DNS strategy | `KernelEgressConfig` leaves `dns_query` NULL | a handler with one of the strategies in 10-network.md |
+| Credentials in the worker's memory | in-process engines share the address space with the guest | an out-of-process relay, or isolated host memory |
+| Windows AppContainer and a loopback SOCKS5 server | the container needs `--network` and blocks loopback | a server on another address; the engine-test build has no container |
+| Linux worker has no `AF_UNIX` sockets | `GuestSockets.local_path` is not set: names would be the host's, outside the guest's root | resolve names through the mount table |
+| `connect` to `AF_UNSPEC` | a socket in the instance's loopback network (Linux and Windows x64 workers) dissolves a UDP peer as Linux does; elsewhere `read_address` rejects it with `EAFNOSUPPORT` | with the instance on macOS |
+| macOS guest loopback is the host's | no `Instance`, so no loopback table; the identity's addresses (`10.0.2.15`) are not its sockets' | with the macOS instance |
+| Windows x64 fork child's loopback | its own instance, so an empty table: it cannot reach its parent's listeners by guest name | instance shared across processes (7.3) |
+| Windows `TIME_WAIT` holds a guest TCP port | the liveness probe (`host_name_free`) cannot bind past `TIME_WAIT` without `SO_REUSEADDR`, which Windows treats differently | probe with `SO_EXCLUSIVEADDRUSE`, or record closes |
+| A socket that leaves the loopback network | a TCP socket bound to a guest address and then connected outside takes a new host socket: options set before are lost, its local port is the host's | replay the options |
+| Published ports on Windows and macOS | only the Linux worker reads `ELFRUN_PUBLISH` | a launcher option |
+| `/proc/net/tcp` lists listeners only | connections are not in the table | record connections in the table |
+| `sethostname` and a per-instance identity | the identity is a build-time constant | an identity per instance, set by the launcher |
+| IPv6 on eth0, and the gateway over IPv6 | eth0 has no IPv6 address; an outside IPv6 socket reports `::` as its address | give eth0 an IPv6 address |

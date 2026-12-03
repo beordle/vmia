@@ -20,6 +20,7 @@
 #include "../core/guest.h"
 #include "../core/pipe.h"
 #include "../core/program.h"
+#include "../core/sha256.h"
 #include "../core/sys_signal.h"
 #include "../core/sys_task.h"
 #include "../core/task.h"
@@ -41,10 +42,6 @@ enum {
     WIN_BANK_BYTES = 64 << 20,
     WIN_RESERVE_PAGE_BYTES = FN_PAGE_WORDS * 24 * sizeof(uint32_t),
 };
-
-static const uint64_t win_arm64_hwcap = (UINT64_C(1) << 0) | (UINT64_C(1) << 1) |
-    (UINT64_C(1) << 3) | (UINT64_C(1) << 4) | (UINT64_C(1) << 5) |
-    (UINT64_C(1) << 6) | (UINT64_C(1) << 7);
 
 typedef struct WinThread {
     AArch64ThreadState arch; // Must be first so AArch64ThreadState* == WinThread*.
@@ -205,19 +202,24 @@ static AArch64ShadowPage *translate_page_locked(uint64_t guest_page) {
     int writable = guest_memory_prefix(&win_engine.image.memory, (GuestAddress){guest_page}, FN_PAGE_SIZE, GUEST_WRITE) == FN_PAGE_SIZE;
     if (writable) arm_watch_locked(guest_page);
 
+    unsigned char digest[SHA256_DIGEST_BYTES] = {0};
+    if (immutable) sha256(source, FN_PAGE_SIZE, digest);
     for (WinCodeBank *b = atomic_load_explicit(&win_engine.banks, memory_order_relaxed); b; b = b->next) {
         for (AArch64ShadowPage *p = b->pages; p; p = p->next_in_bank) {
-            if (p->guest_page == guest_page && p->immutable == immutable &&
-                !memcmp(source, p->snapshot, FN_PAGE_SIZE)) {
+            if (p->guest_page == guest_page && aarch64_page_same_source(p, source, immutable, digest)) {
                 atomic_store_explicit(&shadow_table[table_index(guest_page)], p, memory_order_release);
                 return p;
             }
         }
     }
 
-    uint32_t *snapshot = malloc(FN_PAGE_SIZE);
-    if (!snapshot) return NULL;
-    memcpy(snapshot, source, FN_PAGE_SIZE);
+    // A page the guest cannot write is translated in place (see AArch64ShadowPage.snapshot).
+    uint32_t *snapshot = NULL;
+    if (!immutable) {
+        snapshot = malloc(FN_PAGE_SIZE);
+        if (!snapshot) return NULL;
+        memcpy(snapshot, source, FN_PAGE_SIZE);
+    }
 
     WinCodeBank *bank = atomic_load_explicit(&win_engine.banks, memory_order_relaxed);
     if (!bank || bank->capacity - bank->used < WIN_RESERVE_PAGE_BYTES) {
@@ -227,7 +229,7 @@ static AArch64ShadowPage *translate_page_locked(uint64_t guest_page) {
 
     uintptr_t shadow_base = (uintptr_t)(bank->base + bank->used);
     AArch64TranslateRequest req = {
-        .source = snapshot, .guest_page = guest_page,
+        .source = immutable ? source : snapshot, .guest_page = guest_page,
         .bank_base = (uintptr_t)bank->base, .shadow_base = shadow_base,
         .fixed_bias = win_engine.fixed_bias,
         .redirect_low_window = win_engine.redirect_low_window,
@@ -255,6 +257,7 @@ static AArch64ShadowPage *translate_page_locked(uint64_t guest_page) {
         .stub_pcs = res.stub_pcs, .stub_pc_count = res.stub_pc_count,
         .snapshot = snapshot, .immutable = immutable, .next_in_bank = bank->pages,
     };
+    memcpy(page->digest, digest, sizeof(page->digest));
     bank->pages = page;
     ++win_engine.translated_pages;
     atomic_store_explicit(&shadow_table[table_index(guest_page)], page, memory_order_release);
@@ -423,7 +426,6 @@ static const WindowsLoader win_loader = {
     .protection = windows_image_data_protection,
     .vdso_trap = 0xd4000001u, // svc #0
     .vdso_protection = PAGE_READONLY,
-    .hwcap = win_arm64_hwcap,
     .place_fixed = place_fixed,
     .prepare_vdso = calibrate_vdso,
 };
@@ -705,7 +707,8 @@ static int64_t win_vfs_ppid(void) { return windows_parent_pid(); }
 static int start_guest(void) {
     GuestMemory *memory = &win_engine.image.memory;
     size_t page = memory->page_size;
-    unsigned char *stack = windows_guest_alloc(page + WIN_GUEST_STACK_SIZE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    unsigned char *stack = windows_guest_alloc(memory, 0, page + WIN_GUEST_STACK_SIZE, MEM_RESERVE | MEM_COMMIT,
+                                               PAGE_READWRITE);
     DWORD previous;
     if (!stack || !VirtualProtect(stack, page, PAGE_NOACCESS, &previous)) return reject("cannot allocate the guest stack");
     stack += page; // below it, a guard page
@@ -741,11 +744,11 @@ int windows_run_worker(const WindowsWorkerOptions *options) {
     // Held until the guest runs: opening the program can block, which drops it (win_arm64_hooks).
     AcquireSRWLockExclusive(&win_engine.lock);
     kernel_futex_init(&win_engine.futex);
-    win_engine.image.memory.page_size = FN_PAGE_SIZE;
 
     guest_fd_table_init(&win_engine.files);
     windows_events_init(&win_engine.files, &win_engine.lock, NULL);
-    const char *failure = windows_mounts_from_options(&win_engine.mounts, options);
+    const char *failure = windows_image_set_page_size(&win_engine.image, &guest_abi_aarch64);
+    if (!failure) failure = windows_mounts_from_options(&win_engine.mounts, options);
     if (!failure)
         failure = windows_mounts_mount(&win_engine.mounts, &win_engine.kernel_files, &win_engine.files, GUEST_AARCH64,
                                        &win_engine.image.memory, win_vfs_pid, win_vfs_ppid, &win_arm64_hooks);
