@@ -453,18 +453,6 @@ static int64_t sys_symlinkat(KernelFiles *files, const GuestMemory *memory, cons
     return error;
 }
 
-static int64_t sys_fchmodat(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
-    KernelPath path;
-    int error = resolve_at(files, memory, args[0], args[1], KERNEL_PATH_FOLLOW, &path);
-    if (error) return error;
-    const KernelMount *mount = path.mount;
-    error = read_only(&path) ? -LINUX_EROFS
-            : mount->ops->chmod ? mount->ops->chmod(mount->fs, path.node, path.rest, (uint32_t)args[2] & 07777, 0)
-                                : -LINUX_EPERM;
-    kernel_path_release(&path);
-    return error;
-}
-
 static int64_t sys_fchmod(KernelFiles *files, const uint64_t args[6]) {
     const GuestFdResource *resource = guest_fd_get(files->table, (int)args[0]);
     if (!resource) return -LINUX_EBADF;
@@ -472,18 +460,69 @@ static int64_t sys_fchmod(KernelFiles *files, const uint64_t args[6]) {
     return resource->ops->chmod(resource->metadata, (uint32_t)args[1] & 07777);
 }
 
-static int64_t sys_utimensat(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
-    enum { UTIME_NOW = (1 << 30) - 1, NANOSECONDS = 1000000000 };
-    if (args[3] & ~(uint64_t)(KERNEL_AT_SYMLINK_NOFOLLOW | KERNEL_AT_EMPTY_PATH)) return -LINUX_EINVAL;
-    KernelTimespec times[2] = {{0, UTIME_NOW}, {0, UTIME_NOW}};
-    if (args[2] && get(memory, args[2], times, sizeof(times))) return -LINUX_EFAULT;
+// fchmodat2(dirfd, path, mode, flags); fchmodat and chmod come with flags 0.
+static int64_t sys_fchmodat(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
+    uint64_t flags = args[3];
+    if (flags & ~(uint64_t)(KERNEL_AT_SYMLINK_NOFOLLOW | KERNEL_AT_EMPTY_PATH)) return -LINUX_EINVAL;
+    uint32_t mode = (uint32_t)args[2] & 07777;
+    char name[KERNEL_PATH_MAX];
+    int error = guest_copy_string(memory, args[1], name, sizeof(name));
+    if (error) return error;
+    if (!*name && (flags & KERNEL_AT_EMPTY_PATH) && (int)args[0] != KERNEL_AT_FDCWD)
+        return sys_fchmod(files, (const uint64_t[6]){args[0], mode});
+    KernelPath path;
+    error = kernel_path_resolve(files, (int)args[0], name,
+                                (flags & KERNEL_AT_EMPTY_PATH ? KERNEL_PATH_EMPTY_OK : 0) |
+                                    (flags & KERNEL_AT_SYMLINK_NOFOLLOW ? 0 : KERNEL_PATH_FOLLOW),
+                                &path);
+    if (error) return error;
+    const KernelMount *mount = path.mount;
+    int nofollow = (flags & KERNEL_AT_SYMLINK_NOFOLLOW) && !path.trailing_slash;
+    KernelStat status;
+    if (read_only(&path)) error = -LINUX_EROFS;
+    // A symbolic link's mode cannot change, as on Linux.
+    else if (nofollow && !stat_resolved(&path, 1, &status) && (status.mode & MODE_TYPE) == 0120000)
+        error = -LINUX_EOPNOTSUPP;
+    else error = mount->ops->chmod ? mount->ops->chmod(mount->fs, path.node, path.rest, mode, nofollow) : -LINUX_EPERM;
+    kernel_path_release(&path);
+    return error;
+}
+
+// The times utimensat, utimes and utime set, which args[4] says how the guest wrote at args[2]
+// (KERNEL_TIMES_*); with args[2] NULL, now. Each comes back a timespec, UTIME_NOW replaced.
+static int read_times(const GuestMemory *memory, const uint64_t args[6], KernelTimespec times[2]) {
+    enum { UTIME_NOW = (1 << 30) - 1, NANOSECONDS = 1000000000, MICROSECONDS = 1000000 };
+    times[0] = times[1] = (KernelTimespec){0, UTIME_NOW};
+    int64_t words[4];
+    if (args[2] && get(memory, args[2], words, args[4] == KERNEL_TIMES_UTIMBUF ? 2 * sizeof(*words) : sizeof(words)))
+        return -LINUX_EFAULT;
+    for (int i = 0; i < 2 && args[2]; ++i) {
+        if (args[4] == KERNEL_TIMES_UTIMBUF) {
+            times[i] = (KernelTimespec){words[i], 0};
+        } else if (args[4] == KERNEL_TIMES_TIMEVAL) {
+            if (words[2 * i + 1] < 0 || words[2 * i + 1] >= MICROSECONDS) return -LINUX_EINVAL;
+            times[i] = (KernelTimespec){words[2 * i], words[2 * i + 1] * 1000};
+        } else {
+            times[i] = (KernelTimespec){words[2 * i], words[2 * i + 1]};
+            if (times[i].nsec != UTIME_NOW && times[i].nsec != KERNEL_UTIME_OMIT &&
+                (times[i].nsec < 0 || times[i].nsec >= NANOSECONDS))
+                return -LINUX_EINVAL;
+        }
+    }
     struct timespec now;
     timespec_get(&now, TIME_UTC);
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < 2; ++i)
         if (times[i].nsec == UTIME_NOW) times[i] = (KernelTimespec){now.tv_sec, now.tv_nsec};
-        else if (times[i].nsec != KERNEL_UTIME_OMIT && (times[i].nsec < 0 || times[i].nsec >= NANOSECONDS))
-            return -LINUX_EINVAL;
-    }
+    return 0;
+}
+
+// utimensat(dirfd, path, times, flags); utimes and utime come as utimensat(AT_FDCWD, path,
+// times, 0) with their layout of `times` in args[4].
+static int64_t sys_utimensat(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
+    if (args[3] & ~(uint64_t)(KERNEL_AT_SYMLINK_NOFOLLOW | KERNEL_AT_EMPTY_PATH)) return -LINUX_EINVAL;
+    KernelTimespec times[2];
+    int invalid = read_times(memory, args, times);
+    if (invalid) return invalid;
     char name[KERNEL_PATH_MAX] = "";
     if (args[1]) {
         int error = guest_copy_string(memory, args[1], name, sizeof(name));
@@ -555,6 +594,25 @@ static int64_t sys_getcwd(KernelFiles *files, const GuestMemory *memory, const u
     if (!resource->ops || !resource->ops->slot) return (missing);                 \
     void *object = resource->metadata;
 
+// The records getdents64 wrote (linux_dirent64), rewritten in place as the old getdents writes
+// them (linux_dirent): the name one byte earlier, and the type in the record's last byte. Each
+// record keeps its length: both layouts take 8 + 8 + 2 bytes, the name, its NUL and the type,
+// rounded up to 8.
+static void old_dirents(unsigned char *records, size_t length) {
+    enum { NAME = 18 }; // offsetof(linux_dirent, d_name), where linux_dirent64 has d_type
+    for (size_t at = 0; length - at > NAME;) {
+        unsigned char *record = records + at;
+        uint16_t size;
+        memcpy(&size, record + 16, sizeof(size));
+        if (size <= NAME + 1 || size > length - at) break;
+        unsigned char type = record[NAME];
+        memmove(record + NAME, record + NAME + 1, size - NAME - 1u);
+        record[size - 1] = type;
+        at += size;
+    }
+}
+
+// getdents64(fd, buffer, size); with args[3], the old getdents.
 static int64_t sys_getdents(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
     WITH_SLOT(files, args[0], getdents, -LINUX_ENOTDIR)
     size_t capacity = args[2] < GUEST_STREAM_CHUNK ? (size_t)args[2] : GUEST_STREAM_CHUNK;
@@ -562,6 +620,7 @@ static int64_t sys_getdents(KernelFiles *files, const GuestMemory *memory, const
     void *buffer = malloc(capacity ? capacity : 1);
     if (!buffer) return -LINUX_ENOMEM;
     int64_t result = resource->ops->getdents(object, buffer, capacity);
+    if (result > 0 && args[3]) old_dirents(buffer, (size_t)result);
     if (result > 0) memcpy(guest_memory_data(memory, args[1]), buffer, (size_t)result);
     free(buffer);
     return result;
@@ -573,35 +632,43 @@ static int64_t sys_lseek(KernelFiles *files, const uint64_t args[6]) {
     return resource->ops->lseek(object, (int64_t)args[1], (int)args[2]);
 }
 
-// pread and pwrite through a staging buffer, a chunk at a time; `count` is checked already.
-static int64_t sys_pread_pwrite(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6], int writing) {
-    const GuestFdResource *resource = guest_fd_get(files->table, (int)args[0]);
-    if (!resource) return -LINUX_EBADF;
-    if (!resource->ops || (writing ? !resource->ops->pwrite : !resource->ops->pread)) return -LINUX_ESPIPE;
-    size_t count = (size_t)args[2];
-    if (!count) return 0;
-    size_t chunk = count < GUEST_STREAM_CHUNK ? count : GUEST_STREAM_CHUNK;
-    unsigned char *buffer = malloc(chunk);
+int64_t kernel_files_transfer_at(const GuestMemory *memory, GuestFdResource resource, const GuestIOVec *vectors,
+                                 size_t count, int writing, int64_t offset) {
+    if (!resource.ops || (writing ? !resource.ops->pwrite : !resource.ops->pread)) return -LINUX_ESPIPE;
+    size_t total = 0;
+    for (size_t index = 0; index < count; ++index) total += (size_t)vectors[index].length;
+    if (!total) return 0;
+    unsigned char *buffer = malloc(total < GUEST_STREAM_CHUNK ? total : GUEST_STREAM_CHUNK);
     if (!buffer) return -LINUX_ENOMEM;
     size_t done = 0;
     int64_t result = 0;
-    while (done < count) {
-        size_t length = count - done < chunk ? count - done : chunk;
-        unsigned char *guest = guest_memory_data(memory, args[1] + done);
-        int64_t offset = (int64_t)args[3] + (int64_t)done;
-        if (writing) {
-            memcpy(buffer, guest, length);
-            result = resource->ops->pwrite(resource->metadata, buffer, length, offset);
-        } else {
-            result = resource->ops->pread(resource->metadata, buffer, length, offset);
-            if (result > 0) memcpy(guest, buffer, (size_t)result);
+    int stopped = 0; // by an error, or a transfer shorter than asked
+    for (size_t index = 0; index < count && !stopped; ++index) {
+        size_t length = (size_t)vectors[index].length;
+        for (size_t at = 0; at < length && !stopped;) {
+            size_t chunk = length - at < GUEST_STREAM_CHUNK ? length - at : GUEST_STREAM_CHUNK;
+            unsigned char *guest = guest_memory_data(memory, vectors[index].base.value + at);
+            if (writing) {
+                memcpy(buffer, guest, chunk);
+                result = resource.ops->pwrite(resource.metadata, buffer, chunk, offset + (int64_t)done);
+            } else {
+                result = resource.ops->pread(resource.metadata, buffer, chunk, offset + (int64_t)done);
+                if (result > 0) memcpy(guest, buffer, (size_t)result);
+            }
+            stopped = result <= 0 || (size_t)result < chunk;
+            if (result > 0) done += (size_t)result, at += (size_t)result;
         }
-        if (result <= 0) break;
-        done += (size_t)result;
-        if ((size_t)result < length) break;
     }
     free(buffer);
     return done ? (int64_t)done : result;
+}
+
+// pread(fd, buffer, count, offset) and pwrite: one vector, checked already.
+static int64_t sys_pread_pwrite(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6], int writing) {
+    const GuestFdResource *resource = guest_fd_get(files->table, (int)args[0]);
+    if (!resource) return -LINUX_EBADF;
+    GuestIOVec vector = {{args[1]}, args[2]};
+    return kernel_files_transfer_at(memory, *resource, &vector, 1, writing, (int64_t)args[3]);
 }
 
 static int get_open_flags(const GuestFdResource *resource) {

@@ -12,14 +12,21 @@ KernelProcessTable *kernel_process_table(const KernelProcess *process) {
     return process && process->instance ? process->instance->processes : NULL;
 }
 
-int kernel_process_start(KernelTask *task, int64_t host, int64_t host_thread, const char *program) {
+int kernel_process_start(KernelTask *task, int64_t host, int64_t host_thread, const KernelExec *program) {
     KernelProcess *process = task->process;
     KernelProcessTable *table = kernel_process_table(process);
     if (!table) return -LINUX_ENOSYS;
-    int32_t pid = kernel_ptable_add_process(table, 0, 0, LINUX_SIGCHLD, host, host_thread, program);
+    int32_t pid = kernel_ptable_add_process(table, 0, 0, LINUX_SIGCHLD, host, host_thread, NULL);
     if (pid < 0) return pid;
     process->pid = task->tid = table->self = pid;
+    if (program) kernel_process_show(process, program);
     return 0;
+}
+
+void kernel_process_show(KernelProcess *process, const KernelExec *program) {
+    KernelProcessTable *table = kernel_process_table(process);
+    if (table && process->pid > 0)
+        kernel_ptable_set_program(table, process->pid, program->path, program->program, program->argc, program->argv);
 }
 
 void kernel_process_forked(KernelTask *task, int32_t pid, int64_t host, int64_t host_thread) {
@@ -80,10 +87,11 @@ int64_t kernel_clone_task(KernelTask *task, const KernelCloneArgs *request, int 
 
 int kernel_exec_end_threads(KernelTask *task) { return kernel_signal_stop_others(task, KERNEL_STOP_END); }
 
-void kernel_process_exec(KernelTask *task, const char *program) {
+void kernel_process_exec(KernelTask *task, const KernelExec *program) {
     KernelProcessTable *table = kernel_process_table(task->process);
     if (!table) return;
-    kernel_ptable_exec(table, task->process->pid, task->tid, program);
+    kernel_ptable_exec(table, task->process->pid, task->tid, program->path);
+    kernel_process_show(task->process, program);
     task->tid = task->process->pid;
 }
 

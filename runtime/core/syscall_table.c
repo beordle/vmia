@@ -37,6 +37,7 @@
     BOTH(fdatasync, 75, 83, FD, BLOCK)                                                 \
     BOTH(truncate, 76, 45, FD, BLOCK)                                                  \
     BOTH(ftruncate, 77, 46, FD, BLOCK)                                                 \
+    X86(getdents, 78, FD, BLOCK)                                                   \
     BOTH(getcwd, 79, 17, FD, 0)                                                    \
     BOTH(chdir, 80, 49, FD, BLOCK)                                                     \
     BOTH(fchdir, 81, 50, FD, BLOCK)                                                    \
@@ -54,6 +55,7 @@
     BOTH(fchown, 93, 55, NONE, 0)                                                  \
     X86(lchown, 94, NONE, 0)                                                       \
     BOTH(umask, 95, 166, FD, 0)                                                    \
+    X86(utime, 132, FD, BLOCK)                                                     \
     X86(mknod, 133, FD, BLOCK)                                                         \
     BOTH(statfs, 137, 43, FD, BLOCK)                                                   \
     BOTH(fstatfs, 138, 44, FD, BLOCK)                                                  \
@@ -76,6 +78,7 @@
     BOTH(getdents64, 217, 61, FD, BLOCK)                                               \
     X86(epoll_wait, 232, FD, BLOCK)                                                \
     BOTH(epoll_ctl, 233, 21, FD, 0)                                                \
+    X86(utimes, 235, FD, BLOCK)                                                    \
     X86(inotify_init, 253, FD, 0)                                                  \
     BOTH(inotify_add_watch, 254, 27, FD, 0)                                        \
     BOTH(inotify_rm_watch, 255, 28, FD, 0)                                         \
@@ -83,6 +86,7 @@
     BOTH(mkdirat, 258, 34, FD, BLOCK)                                                  \
     BOTH(mknodat, 259, 33, FD, BLOCK)                                                  \
     BOTH(fchownat, 260, 54, NONE, 0)                                               \
+    X86(futimesat, 261, FD, BLOCK)                                                 \
     BOTH(newfstatat, 262, 79, FD, BLOCK)                                               \
     BOTH(unlinkat, 263, 35, FD, BLOCK)                                                 \
     BOTH(renameat, 264, 38, FD, BLOCK)                                                 \
@@ -107,10 +111,15 @@
     BOTH(dup3, 292, 24, FD, 0)                                                     \
     BOTH(pipe2, 293, 59, FD, 0)                                                    \
     BOTH(inotify_init1, 294, 26, FD, 0)                                            \
+    BOTH(preadv, 295, 69, FD, BLOCK)                                               \
+    BOTH(pwritev, 296, 70, FD, BLOCK)                                              \
     BOTH(renameat2, 316, 276, FD, BLOCK)                                               \
     BOTH(memfd_create, 319, 279, FD, 0)                                            \
+    BOTH(preadv2, 327, 286, FD, BLOCK)                                             \
+    BOTH(pwritev2, 328, 287, FD, BLOCK)                                            \
     BOTH(statx, 332, 291, FD, BLOCK)                                                   \
     BOTH(faccessat2, 439, 439, FD, BLOCK)                                              \
+    BOTH(fchmodat2, 452, 452, FD, BLOCK)                                           \
     /* Sockets */                                                                  \
     BOTH(socket, 41, 198, FD, 0)                                                   \
     BOTH(connect, 42, 203, FD, BLOCK)                                              \
