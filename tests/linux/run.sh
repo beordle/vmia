@@ -286,9 +286,12 @@ serve_and_connect() { # guest-port host-port [publish]
     wait "$server" 2>/dev/null || true
     cat "$out/net-serve.log"
 }
-expect net-unpublished 0 serve_and_connect 18081 18081
+# Host ports are picked free at run time: other runs of these tests may be using the host's ports.
+host_port=$("$out/loopback_host" free-port)
+expect net-unpublished 0 serve_and_connect "$host_port" "$host_port"
 expect_line net-unpublished stdout 'connect: refused'
-expect net-published 0 serve_and_connect 8082 18082 18082:8082
+host_port=$("$out/loopback_host" free-port)
+expect net-published 0 serve_and_connect 8082 "$host_port" "$host_port:8082"
 expect_line net-published stdout 'connect: served'
 expect_line net-published stdout 'served 10\.0\.2\.2:[0-9]*'
 expect net-bad-publish 125 env ELFRUN_PUBLISH=8082 "$worker" "$out/loopback" all
