@@ -841,7 +841,7 @@ static int path_argument_norm(uint64_t dir, uint64_t address, char abs_path[EXEC
     if (error) return error;
     if (!*raw) return -LINUX_ENOENT;
     if (*raw != '/' && (int)(uint32_t)dir != KERNEL_AT_FDCWD) return -LINUX_EBADF;
-    return kernel_vfs_normalize(worker.cwd[0] ? worker.cwd : "/", raw, abs_path, EXEC_PATH_MAX, dir_req);
+    return kernel_path_normalize(worker.cwd[0] ? worker.cwd : "/", raw, abs_path, EXEC_PATH_MAX, dir_req);
 }
 
 static int path_argument(uint64_t dir, uint64_t address, char *path) {
@@ -891,7 +891,7 @@ static int fill_kernel_stat_path(uint64_t dir, uint64_t path_addr, uint64_t flag
         if (*path != '/' && (int)(uint32_t)dir != KERNEL_AT_FDCWD) return -LINUX_EBADF;
     }
     char abs_path[EXEC_PATH_MAX];
-    error = kernel_vfs_normalize(worker.cwd[0] ? worker.cwd : "/", path, abs_path, sizeof(abs_path), NULL);
+    error = kernel_path_normalize(worker.cwd[0] ? worker.cwd : "/", path, abs_path, sizeof(abs_path), NULL);
     if (error) return error;
     int64_t vr = kernel_vfs_try_stat(&worker.vfs, abs_path, (flags & KERNEL_AT_SYMLINK_NOFOLLOW) != 0, ks);
     if (vr != KERNEL_VFS_PASSTHROUGH) return (int)vr;

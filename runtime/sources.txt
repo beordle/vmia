@@ -21,6 +21,7 @@ core/namecodec.c
 core/vfs.c
 core/netlink.c
 core/fd_table.c
+core/fs.c
 core/file_io.c
 core/fd_events.c
 core/socket.c

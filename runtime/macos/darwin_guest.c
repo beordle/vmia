@@ -620,10 +620,10 @@ static int darwin_vfs_describe_fd(GuestFdResource res, char *out, size_t cap) {
 
 static int resolve_abs_guest_path(const GuestPath *gp, char out[KERNEL_VFS_PATH_MAX], int *dir_req) {
     if (gp->name[0] == '/' || gp->start.fd < 0)
-        return kernel_vfs_normalize("/", gp->name, out, KERNEL_VFS_PATH_MAX, dir_req);
+        return kernel_path_normalize("/", gp->name, out, KERNEL_VFS_PATH_MAX, dir_req);
     RootfsReply base;
     if (describe_path(gp->start, &base)) return -LINUX_ENOENT;
-    return kernel_vfs_normalize(base.path, gp->name, out, KERNEL_VFS_PATH_MAX, dir_req);
+    return kernel_path_normalize(base.path, gp->name, out, KERNEL_VFS_PATH_MAX, dir_req);
 }
 
 static int64_t open_guest(int dir, uint64_t address, uint64_t flags, mode_t mode) {

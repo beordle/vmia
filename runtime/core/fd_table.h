@@ -86,6 +86,9 @@ void guest_file_release(GuestFileDescription *file);
 // Install and add take ownership even on failure.
 int guest_fd_install(GuestFdTable *table, int fd, GuestFdResource resource, unsigned flags);
 int guest_fd_add(GuestFdTable *table, GuestFdResource resource, unsigned flags);
+// Gives the lowest free descriptor to an open file that already exists; takes over the caller's
+// reference, and releases it on failure.
+int guest_fd_add_file(GuestFdTable *table, GuestFileDescription *file, unsigned flags);
 int guest_fd_close(GuestFdTable *table, int fd);
 void guest_fd_close_on_exec(GuestFdTable *table);
 int guest_fd_get_flags(const GuestFdTable *table, int fd);

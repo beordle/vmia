@@ -2,6 +2,7 @@
 #define ELF_RUNTIME_CORE_VFS_H
 
 #include "fd_table.h"
+#include "fs.h"
 #include "guest.h"
 #include "waiter.h"
 
@@ -48,9 +49,6 @@ void kernel_vfs_init(KernelVfs *vfs, GuestMachine machine, unsigned mount_flags,
 void kernel_vfs_set_process_info(KernelVfs *vfs, const char *exe_path,
                                  size_t argc, char *const argv[]);
 
-// Normalize path against cwd into absolute canonical Linux path.
-// Sets *dir_required = 1 if path had a trailing '/'.
-int kernel_vfs_normalize(const char *cwd, const char *path, char *out, size_t cap, int *dir_required);
 
 // Virtual VFS dispatch entrypoints.
 // Return KERNEL_VFS_PASSTHROUGH if path does not belong to an in-memory VFS mount.

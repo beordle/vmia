@@ -129,6 +129,15 @@ int guest_fd_add(GuestFdTable *table, GuestFdResource resource, unsigned flags) 
     return fd;
 }
 
+int guest_fd_add_file(GuestFdTable *table, GuestFileDescription *file, unsigned flags) {
+    int fd = find_free(table, 0);
+    if (fd < 0) {
+        guest_file_release(file);
+        return fd;
+    }
+    return install(table, fd, file, flags);
+}
+
 void guest_fd_close_on_exec(GuestFdTable *table) {
     for (unsigned word = 0; word < GUEST_FD_BITMAP_WORDS; ++word) {
         uint64_t bits = table->used_bitmap[word];

@@ -160,33 +160,55 @@ typedef struct Host {
 
 所有文件系统实现同一个接口，登记在进程的挂载表里。路径解析先按最长前缀选挂载，再把剩余路径交给该挂载。
 
+定义在 `core/fs.h`（已实现，这里是摘要）：
+
 ```c
-typedef struct KernelFsOps {
-    int64_t (*open)(KernelFsNode dir, const char *path, uint64_t kflags, uint32_t mode, GuestFdResource *out);
-    int64_t (*stat)(KernelFsNode dir, const char *path, int nofollow, KernelStat *out);
-    int64_t (*statfs)(KernelFsNode dir, const char *path, KernelStatfs *out);
-    int64_t (*readlink)(KernelFsNode dir, const char *path, char *out, size_t cap);
-    int64_t (*mkdir)(KernelFsNode dir, const char *path, uint32_t mode);
-    int64_t (*mknod)(KernelFsNode dir, const char *path, uint32_t mode, uint64_t dev);
-    int64_t (*unlink)(KernelFsNode dir, const char *path, int remove_dir);
-    int64_t (*rename)(KernelFsNode from, const char *from_path, KernelFsNode to, const char *to_path, unsigned flags);
-    int64_t (*link)(KernelFsNode from, const char *from_path, KernelFsNode to, const char *to_path, int follow);
-    int64_t (*symlink)(const char *target, KernelFsNode dir, const char *path);
-    int64_t (*chmod)(KernelFsNode dir, const char *path, uint32_t mode, int nofollow);
-    int64_t (*utimens)(KernelFsNode dir, const char *path, const KernelTimespec times[2], int nofollow);
-    int64_t (*describe)(KernelFsNode dir, char *out, size_t cap);
-    int64_t (*node_of)(const GuestFdResource *file, KernelFsNode *out);
-    void (*node_release)(KernelFsNode node);
+typedef struct { uintptr_t handle; uint32_t aux; } KernelFsNode;   // 某个文件系统里的一个目录
+
+typedef struct {                       // 打开的结果：新的打开文件，或者路径指向的已有打开文件
+    GuestFdResource resource;          // （魔法链接 /proc/self/fd/N、/dev/stdin 打开的是原来那个）
+    GuestFileDescription *existing;
+} KernelOpened;
+
+typedef struct KernelFsOps {           // fs 是挂载时给的实例；path 相对 dir，不含 "." ".."、重复或结尾的 "/"
+    int (*open)(void *fs, KernelFsNode dir, const char *path, uint64_t kflags, uint32_t mode, KernelOpened *out);
+    int (*stat)(void *fs, KernelFsNode dir, const char *path, int nofollow, KernelStat *out);
+    int (*statfs)(void *fs, KernelFsNode dir, const char *path, KernelStatfs *out);
+    int64_t (*readlink)(void *fs, KernelFsNode dir, const char *path, char *out, size_t cap);
+    int (*mkdir)(void *fs, KernelFsNode dir, const char *path, uint32_t mode);
+    int (*mknod)(void *fs, KernelFsNode dir, const char *path, uint32_t mode, uint64_t device);
+    int (*unlink)(void *fs, KernelFsNode dir, const char *path, int remove_directory);
+    int (*rename)(void *fs, KernelFsNode from, const char *from_path, KernelFsNode to, const char *to_path, unsigned flags);
+    int (*link)(void *fs, KernelFsNode from, const char *from_path, KernelFsNode to, const char *to_path, int follow);
+    int (*symlink)(void *fs, const char *target, KernelFsNode dir, const char *path);
+    int (*chmod)(void *fs, KernelFsNode dir, const char *path, uint32_t mode, int nofollow);
+    int (*utimens)(void *fs, KernelFsNode dir, const char *path, const KernelTimespec times[2], int nofollow);
+    int (*describe)(void *fs, KernelFsNode node, char *out, size_t cap);       // 文件系统内的路径
+    int (*node_of)(void *fs, const GuestFdResource *file, KernelFsNode *out);  // 打开的目录 → 节点
+    void (*node_release)(void *fs, KernelFsNode node);
 } KernelFsOps;
 
 typedef struct KernelMount {
-    const char *prefix;            // guest 里的挂载点
+    char prefix[64];                   // guest 里的挂载点
     const KernelFsOps *ops;
+    void *fs;                          // 文件系统实例
     KernelFsNode root;
-    unsigned flags;                // 只读等
+    unsigned flags;                    // 只读等
     const struct KernelMount *fallback;   // 主文件系统返回 ENOENT 时再问它；只支持只读的下层
 } KernelMount;
+
+typedef struct KernelFiles {           // 一个进程的文件状态；阶段 2 成为 KernelProcess 的成员
+    GuestFdTable *table;
+    KernelMount mounts[KERNEL_MOUNT_MAX];   // 最长前缀在前
+    unsigned mount_count;
+    KernelCwd cwd;                     // { mount, node, 记录的绝对路径 }
+    uint32_t umask;
+    const KernelBlockHooks *block;     // 在宿主里阻塞时释放进程锁
+    ...
+} KernelFiles;
 ```
+
+与最初的草案相比有两处改动：每个函数多了文件系统实例参数 `fs`，否则每个节点都要自带实例指针；`open` 的结果可以是已有的打开文件，因为魔法链接在 Linux 上打开的是它指向的那个打开文件，而不是新的。
 
 | 实现 | 位置 | 说明 |
 | --- | --- | --- |

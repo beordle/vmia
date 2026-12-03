@@ -22,45 +22,6 @@ enum {
 // Path normalization & helpers
 // ============================================================================
 
-int kernel_vfs_normalize(const char *cwd, const char *path, char *out, size_t cap, int *dir_required) {
-    if (!path || !out || cap < 2) return -LINUX_EINVAL;
-    if (!*path) return -LINUX_ENOENT;
-    size_t plen = strlen(path);
-    if (dir_required) *dir_required = (plen > 0 && path[plen - 1] == '/');
-
-    char combined[KERNEL_VFS_PATH_MAX];
-    if (path[0] == '/') {
-        if (plen >= sizeof(combined)) return -LINUX_ENAMETOOLONG;
-        memcpy(combined, path, plen + 1);
-    } else {
-        const char *base = (cwd && cwd[0] == '/') ? cwd : "/";
-        int n = snprintf(combined, sizeof(combined), "%s%s%s",
-                         base, strcmp(base, "/") ? "/" : "", path);
-        if (n < 0 || (size_t)n >= sizeof(combined)) return -LINUX_ENAMETOOLONG;
-    }
-
-    char *dst = out;
-    const char *p = combined;
-    while (*p) {
-        while (*p == '/') ++p;
-        if (!*p) break;
-        const char *seg = p;
-        while (*p && *p != '/') ++p;
-        size_t slen = (size_t)(p - seg);
-        if (slen == 1 && seg[0] == '.') continue;
-        if (slen == 2 && seg[0] == '.' && seg[1] == '.') {
-            while (dst > out && *--dst != '/') {}
-            continue;
-        }
-        if ((size_t)(dst - out) + 1 + slen >= cap) return -LINUX_ENAMETOOLONG;
-        *dst++ = '/';
-        memcpy(dst, seg, slen);
-        dst += slen;
-    }
-    if (dst == out) *dst++ = '/';
-    *dst = '\0';
-    return 0;
-}
 
 static int path_matches_mount(const char *abs_path, const char *mount, const char **rest) {
     size_t mlen = strlen(mount);
