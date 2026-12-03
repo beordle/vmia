@@ -176,6 +176,25 @@ static int on_altstack(const KernelTask *task, uint64_t sp) {
     return stack->ss_size && sp > stack->ss_sp && sp - stack->ss_sp <= stack->ss_size; // it grows down
 }
 
+int kernel_signal_set_cpu(KernelProcess *process, const GuestCpuModel *model) {
+    GuestSignalLayout layout;
+    if (model->machine != (uint16_t)process->machine || guest_signal_layout(model, &layout)) return -1;
+    process->signal_layout = layout;
+    return 0;
+}
+
+// The process's frame layout: the default model's until it is shown one (kernel_signal_set_cpu).
+static const GuestSignalLayout *signal_layout(KernelProcess *process) {
+    if (!process->signal_layout.machine) {
+        GuestCpuModel model;
+        if (!guest_cpu_model_default(process->machine, &model)) kernel_signal_set_cpu(process, &model);
+        // A host that cannot be asked (another architecture's): the architecture's smallest frame.
+        if (!process->signal_layout.machine)
+            guest_signal_layout(&(GuestCpuModel){.machine = (uint16_t)process->machine}, &process->signal_layout);
+    }
+    return &process->signal_layout;
+}
+
 // Enters the handler of `signal`: its frame on the guest's stack, the handler's mask in force.
 // Returns 0, or -EFAULT when the frame does not fit.
 static int enter_handler(KernelTask *task, GuestContext *regs, int signal, const LinuxSignalfdSiginfo *info) {
@@ -188,12 +207,16 @@ static int enter_handler(KernelTask *task, GuestContext *regs, int signal, const
         .restorer = action->flags & LINUX_SA_RESTORER ? action->restorer : process->vdso_sigreturn,
         .saved_mask = task->has_saved_mask ? task->saved_mask : task->signal_mask,
         .altstack = task->altstack,
+        .layout = signal_layout(process),
+        .fault_esr = task->fault_esr,
     };
+    int on_stack = on_altstack(task, process->abi->stack_pointer(regs));
     if (!task->altstack.ss_size) delivery.altstack.ss_flags = LINUX_SS_DISABLE;
-    else if (on_altstack(task, process->abi->stack_pointer(regs))) delivery.altstack.ss_flags = LINUX_SS_ONSTACK;
-    if ((action->flags & LINUX_SA_ONSTACK) && task->altstack.ss_size &&
-        !on_altstack(task, process->abi->stack_pointer(regs)))
+    else if (on_stack) delivery.altstack.ss_flags = LINUX_SS_ONSTACK;
+    if ((action->flags & LINUX_SA_ONSTACK) && task->altstack.ss_size && !on_stack)
         delivery.stack = task->altstack.ss_sp + task->altstack.ss_size;
+    // The frame must stay on the alternate stack it goes on (or is on already).
+    if (delivery.stack || on_stack) delivery.stack_base = task->altstack.ss_sp;
     int error = process->abi->signal_frame_push(process->memory, regs, &delivery);
     if (error) return error;
     if (delivery.stack && (task->altstack.ss_flags & SS_AUTODISARM_)) task->altstack = (LinuxStackT){0};
@@ -435,9 +458,12 @@ int64_t kernel_sigreturn(KernelTask *task) {
     if (!delivers(process) || !regs) return -LINUX_ENOSYS;
     uint64_t mask;
     LinuxStackT altstack;
-    if (process->abi->signal_frame_pop(process->memory, regs, &mask, &altstack)) {
+    if (process->abi->signal_frame_pop(process->memory, signal_layout(process), regs, &mask, &altstack)) {
+        // A frame that cannot be read back (or holds state the CPU would refuse) ends the thread;
+        // what it says of the mask and the alternate stack is not to be trusted either.
         *kernel_signal_action(process, SIGSEGV_) = (LinuxSigAction){0};
         default_action(process, SIGSEGV_);
+        return process->abi->syscall_value(regs);
     }
     kernel_signal_swap_mask(task, mask);
     set_altstack(task, &altstack, process->abi->stack_pointer(regs)); // as Linux: errors are ignored

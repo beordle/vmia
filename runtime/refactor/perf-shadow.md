@@ -139,11 +139,11 @@
 
 剩下的问题（按大小排序）：
 
-1. **AOT 的元数据**：python 3.13 的 41 万个 `X86Block` 和 57 万个链接记录逐个 malloc，每进程约 46 MB 私有堆（`metadata_bytes`），比翻译代码本身还大。计划：镜像块不再建 `X86Block`，引擎从映射的条目里直接查块（`ImageBlock` 按 guest 地址排序，二分查找；块头的键也在代码里），只给失效或运行时重新链接的块建记录；镜像内部链接的撤销信息（`ImagePatch`）同样留在映射里，只在镜像失效时遍历。
+1. ~~**AOT 的元数据**：python 3.13 的 41 万个 `X86Block` 和 57 万个链接记录逐个 malloc，每进程约 46 MB 私有堆（`metadata_bytes`），比翻译代码本身还大。~~ 已按计划做完（第 5 步）：镜像块不再预先建 `X86Block`，引擎从映射的条目里二分查找（`X86ImageBlock`），只给实际执行的块建记录；链接的撤销信息（`X86ImagePatch`）留在映射里，只在镜像失效时遍历。
 2. **大镜像的布局**：py-dicts 在 AOT 下仍比 shadow 慢 30–60%（噪声大）。提前翻译按深度优先的发现顺序排块，热代码散布在 67 MB 里，而 shadow 只翻译实际执行的 7 MB；对照实验显示与"映射还是复制"无关。改进方向：只提前翻译上次运行实际执行过的块（缓存里记一份执行过的入口），或按 guest 地址顺序排块。
 3. **映射页的提交量**：可写的私有文件映射计入 commit（上表 aot 的 commit 仍有 672 MB，其中 4 × 64 MB 是映射的代码）。若映射成只读执行、在链接和失效改写代码前临时 `mprotect` 那一页，就不计入；这需要引擎在所有写代码的地方（`x86_shadow_link`、撤销链接、失效时改块头）调用一个新的宿主原语。
 4. **guest 镜像本身**：Linux worker 把 ELF 段读进私有匿名内存（python 3.13 每进程 26 MB），与引擎无关，但比翻译代码还大；用文件映射加载只读段可以同样共享。
-5. **Windows**：Windows worker 已有缓存（`windows/content_cache.c`：启动器打开目录，worker 经句柄相对读写，条目以只读视图装入，见 05-engine.md"进度（Windows x64 的 AOT 引擎）"），但没有 `map`，每个进程复制代码。要共享页时：启动器（在 AppContainer 之外）以 `GENERIC_READ|GENERIC_EXECUTE` 打开缓存文件，`CreateFileMapping(PAGE_EXECUTE_WRITECOPY)`，把只有 `SECTION_MAP_READ|SECTION_MAP_EXECUTE` 权限的句柄复制给 worker（写时复制视图 `FILE_MAP_COPY` 只需要节的读权限，worker 无法改写文件本身）；worker 的 `cache_load` 用 `MapViewOfFile(FILE_MAP_READ)` 做视图，`cache_map` 用 `MapViewOfFile3(FILE_MAP_COPY|FILE_MAP_EXECUTE)` 映射到银行。视图不能放进已有的保留区里，所以 `allocate_code` 要用 `VirtualAlloc2(MEM_RESERVE|MEM_RESERVE_PLACEHOLDER)` 保留银行，`cache_map` 先 `VirtualFree(MEM_RELEASE|MEM_PRESERVE_PLACEHOLDER)` 把代码部分拆成单独的占位区，再 `MapViewOfFile3(MEM_REPLACE_PLACEHOLDER)`；代码在条目里的偏移已经按 64 KiB（Windows 的分配粒度）对齐。
+5. **Windows**：Windows worker 已有缓存（`windows/content_cache.c`：启动器打开目录，worker 经句柄相对读写，条目以只读视图装入，见 05-engine.md"进度（Windows x64 的 AOT 引擎）"），但没有 `map`，每个进程复制代码。要共享页时：启动器（在 AppContainer 之外）以 `GENERIC_READ|GENERIC_EXECUTE` 打开缓存文件，`CreateFileMapping(PAGE_EXECUTE_WRITECOPY)`，把只有 `SECTION_MAP_READ|SECTION_MAP_EXECUTE` 权限的句柄复制给 worker（写时复制视图 `FILE_MAP_COPY` 只需要节的读权限，worker 无法改写文件本身）；worker 的 `ContentCache.load` 用 `MapViewOfFile(FILE_MAP_READ)` 做视图，`ContentCache.map` 用 `MapViewOfFile3(FILE_MAP_COPY|FILE_MAP_EXECUTE)` 映射到银行。视图不能放进已有的保留区里，所以 `allocate_code` 要用 `VirtualAlloc2(MEM_RESERVE|MEM_RESERVE_PLACEHOLDER)` 保留银行，`map` 先 `VirtualFree(MEM_RELEASE|MEM_PRESERVE_PLACEHOLDER)` 把代码部分拆成单独的占位区，再 `MapViewOfFile3(MEM_REPLACE_PLACEHOLDER)`；代码在条目里的偏移已经按 64 KiB（Windows 的分配粒度）对齐。
 
 ## 第 4 步：aarch64 页元数据
 
@@ -159,6 +159,32 @@ aarch64 引擎（macOS 的 `fixed_native.c`、Windows ARM64 的 `aarch64_worker.
 | 不可写页 | offset_map 16 KiB + 副本 16 KiB + stub_pcs | offset_map 16 KiB + 32 字节摘要 + stub_pcs |
 | 可写页 | 同上 | 不变 |
 
+## 第 5 步：映射的每个镜像都提前翻译
+
+设计见 05-engine.md"进度（AOT）"：core 的 `mm_map` 发现可执行的 ELF 文件映射（`ExecHooks.image_mapped`），引擎在线程离开内核时在副本上翻译或载入，安装时只短暂取锁。测量用 `ELFRUN_SHADOW_STATS` 和墙钟时间（中位数，毫秒；4 核机器负载约 15，单次波动可达 ±30%）。
+
+| 程序 | 引擎 | 冷 | 热 | 热启动的运行时翻译块数 |
+| --- | --- | --- | --- | --- |
+| 动态 glibc hello | shadow | | 6 | 2497 |
+| | aot 之前 | 21 | 12 | 1926 |
+| | aot 之后 | 76 | 12 | 115 |
+| 动态 musl hello（Alpine） | shadow | | 5 | 639 |
+| | aot 之前 | 57 | 25 | 48 |
+| | aot 之后 | 41 | 6 | 48 |
+| python3 `-c pass`（Alpine，3.12） | shadow | | 64（之前 104） | 28550 |
+| | aot 之前 | 167 | 178 | 26741 |
+| | aot 之后 | 242 | 49 | 1821 |
+
+一路上找到并去掉的开销（python 热启动，当时的数字）：
+
+- **SHA-256**：缓存键要哈希镜像全部代码，软件实现 117 MB/s；改用 SHA-NI（`core/sha256.c` 按 CPUID 选择）后 16 MB 从 136 ms 降到 11 ms。
+- **条目摘要**：原来每次载入都哈希整个条目（记录加代码）。改为只哈希记录（镜像格式第 4 版），代码由条目只整体写入、按新名替换保证。
+- **失效扫描**：每次 `munmap` 都遍历全部块找要失效的。`invalidate_range_locked` 先看范围里有没有可执行区域（`holds_code`），没有就跳过。python 热启动 425 → 136 ms，shadow 也受益（131 → 90 ms）。
+- **安装开销**：逐块建 `X86Block` 和链接记录，libpython 15.5 万块约 25 ms。改为镜像表按需登记（上文第 3 步剩下的问题 1），安装与镜像大小无关，`metadata_bytes` 4.8 MB → 0.6 MB。
+- **入口点**：只用符号时 glibc hello 还有 1316 个块在运行时翻译（ld.so 没有符号表，IFUNC 变体是 static）。加上 `.eh_frame_hdr` 的 FDE 起点后降到 115。
+
+稳态（`tests/perf/calls.c`、1M 项 qsort 回调，动态 glibc 和 musl）在噪声之内没有差别。冷启动更慢：整库翻译（glibc 的 libc 8.8 万块、libpython 15.5 万块），每个库的每个版本只付一次。
+
 ## 小结
 
 | 项 | 之前 | 之后 |
@@ -170,5 +196,7 @@ aarch64 引擎（macOS 的 `fixed_native.c`、Windows ARM64 的 `aarch64_worker.
 | python3 py-dicts（aot） | 443 ms | 约 110–200 ms |
 | 非 PIE 程序的 AOT 缓存命中 | 从不 | 每次 |
 | aarch64 只读代码页的元数据 | 约 32 KiB | 约 16 KiB |
+| python3 启动（aot，热缓存） | 178 ms | 49 ms |
+| python3 启动的 AOT 私有元数据 | 4.8 MB | 0.6 MB |
 
 调用和返回路径（第 2 步）经实测不是瓶颈，没有改动。

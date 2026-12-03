@@ -122,6 +122,7 @@ static struct {
     // from, which a fork child reads again.
     KernelEgressConfig egress;
     char *egress_setting;
+    char *dns_setting;
     WindowsImage image;
     GuestFdTable files;
     KernelFiles kernel_files; // the mount table, working directory and umask over `files`
@@ -138,9 +139,11 @@ static struct {
     // The content cache's directory (windows/content_cache.h), which fork children inherit, or
     // INVALID_HANDLE_VALUE.
     HANDLE cache;
-    // The code images of the program and its interpreter (core/guest.h), which the AOT engine
-    // translated as they started (translate_program) and a fork child loads from the cache.
-    GuestCodeImage images[2];
+    // The code images of the program, its interpreter and the vDSO (core/guest.h), which the AOT
+    // engine translated as they started (translate_program) and a fork child loads from the cache.
+    // Libraries the guest maps later reach the engine as core/mm.c and windows/image.c map them
+    // (ExecHooks.image_mapped).
+    GuestCodeImage images[3];
     size_t image_count;
 #else
     CONTEXT initial;
@@ -719,8 +722,8 @@ static const char *configure_engine(const WindowsWorkerOptions *options) {
 }
 
 #ifdef ELF_RUNTIME_X86_SHADOW
-// The AOT engine's translation of the program that runs now and its interpreter, as they start
-// (x86_shadow_translate_image), from the cache when it has them. Called with no lock held: the
+// The AOT engine's translation of the program that runs now, its interpreter and the vDSO, as they
+// start (x86_shadow_translate_image), from the cache when it has them. Called with no lock held: the
 // engine takes the address space's. The images stay in worker.images for fork children.
 static void translate_program(void) {
     for (size_t index = 0; index < worker.image_count; ++index) guest_code_image_release(&worker.images[index]);
@@ -733,6 +736,8 @@ static void translate_program(void) {
                                            worker.images);
     if (count < 0) return; // left to be translated on demand
     worker.image_count = (size_t)count;
+    if (worker.image.vdso.value)
+        guest_vdso_code_image(worker.image.vdso, worker.image.memory.page_size, &worker.images[worker.image_count++]);
     for (size_t index = 0; index < worker.image_count; ++index) x86_shadow_translate_image(&worker.images[index]);
 }
 #endif
@@ -745,7 +750,8 @@ static void translate_program(void) {
 // the child's only one.
 
 enum {
-    PART_PROCESS = 1, PART_THREAD, PART_FILES, PART_ALLOCATIONS, PART_ARGV, PART_EGRESS, PART_BROKER, PART_IMAGES
+    PART_PROCESS = 1, PART_THREAD, PART_FILES, PART_ALLOCATIONS, PART_ARGV, PART_EGRESS, PART_BROKER, PART_IMAGES,
+    PART_DNS
 };
 
 typedef struct {
@@ -843,7 +849,8 @@ static void adopt_images(const WindowsSnapshotView *view) {
     size_t size;
     const uint64_t *words = windows_snapshot_find(view, PART_IMAGES, &size);
     size_t count = words ? size / sizeof(uint64_t) : 0;
-    for (size_t at = 0; worker.image_count < 2 && count - at >= 3 && words[at + 2] <= count - at - 3;) {
+    size_t limit = sizeof(worker.images) / sizeof(worker.images[0]);
+    for (size_t at = 0; worker.image_count < limit && count - at >= 3 && words[at + 2] <= count - at - 3;) {
         size_t entries = (size_t)words[at + 2];
         uint64_t *copy = malloc((entries ? entries : 1) * sizeof(uint64_t));
         if (!copy) break;
@@ -928,6 +935,8 @@ static int64_t spawn_child(KernelTask *task, int32_t pid, const GuestContext *re
     if (!error) error = windows_snapshot_add(snapshot, PART_BROKER, broker, strlen(broker) + 1);
     if (!error && worker.egress_setting)
         error = windows_snapshot_add(snapshot, PART_EGRESS, worker.egress_setting, strlen(worker.egress_setting) + 1);
+    if (!error && worker.dns_setting)
+        error = windows_snapshot_add(snapshot, PART_DNS, worker.dns_setting, strlen(worker.dns_setting) + 1);
 #ifdef ELF_RUNTIME_X86_SHADOW
     size_t images_size = 0;
     uint64_t *images = error ? NULL : image_words(&images_size);
@@ -1027,9 +1036,16 @@ static int64_t fork_process(KernelTask *task, const uint64_t args[6]) {
                        request.flags & KERNEL_CLONE_CHILD_SETTID ? request.child_tid : 0);
 }
 
+// Instance.open_handle: a handle is a host file as it is, opened with `kflags`.
+static int open_handle(Instance *instance, int64_t handle, uint64_t kflags, GuestFdResource *out) {
+    (void)instance;
+    return windows_file_open((HANDLE)(uintptr_t)handle, kflags, 0, NULL, &kernel_block_hooks, out);
+}
+
 // Makes worker.process, once set, a process of the instance whose table is in `section` and
 // whose broker answers at `broker`: its first process, or fork child `pid`. Its first thread is
-// main_thread, whose host identity is its tid. Its network traffic goes where worker.egress says.
+// main_thread, whose host identity is its tid. Its network traffic goes where worker.egress says,
+// and fake-ip's names go in the instance's table, which its processes share.
 static int join_instance(void *section, const char *broker, int32_t pid) {
     int error = windows_process_table_open(&worker.instance, section, &kernel_block_hooks);
     if (!error) error = windows_broker_join(broker);
@@ -1037,8 +1053,10 @@ static int join_instance(void *section, const char *broker, int32_t pid) {
     worker.process.instance = &worker.instance.instance;
     kernel_futex_table_words(&worker.futex_words, &worker.futex, &kernel_block_hooks, 1);
     worker.process.futex_words = &worker.futex_words;
+    if (kernel_egress_attach(&worker.egress, worker.instance.instance.dns_map)) return -LINUX_EINVAL;
     worker.instance.instance.egress = kernel_egress_of(&worker.egress);
     worker.instance.instance.import_handle = windows_broker_import;
+    worker.instance.instance.open_handle = open_handle;
     KernelTask *task = &main_thread.guest.task;
     *task = (KernelTask){.process = &worker.process};
     if (!pid) {
@@ -1050,10 +1068,18 @@ static int join_instance(void *section, const char *broker, int32_t pid) {
     return 0;
 }
 
-// Reads the egress setting (core/net/egress.h; NULL: directly). Returns NULL or what is wrong.
-static const char *configure_egress(const char *setting) {
+// Reads the egress setting (core/net/egress.h; NULL: directly) and the DNS rules (core/net/dns.h;
+// NULL: none), and keeps both for a fork child. Returns NULL or what is wrong.
+static const char *configure_egress(const char *setting, const char *dns) {
     const char *message = kernel_egress_parse(setting, &worker.egress);
     if (!message && setting && !(worker.egress_setting = _strdup(setting))) message = "cannot keep the egress setting";
+    unsigned line = 0;
+    if (!message && (message = kernel_egress_set_dns(&worker.egress, dns, &line)) && line) {
+        static char located[160];
+        snprintf(located, sizeof(located), "--dns, line %u: %s", line, message);
+        message = located;
+    }
+    if (!message && dns && !(worker.dns_setting = _strdup(dns))) message = "cannot keep the DNS rules";
     return message;
 }
 
@@ -1124,10 +1150,13 @@ static const char *restore_fork(const WindowsSnapshotView *view, const ForkThrea
 
     worker.process = (KernelProcess){.machine = GUEST_X86_64, .abi = &guest_abi_x86_64, .memory = &worker.image.memory,
                                      .vdso_sigreturn = process->vdso_sigreturn};
+    if (kernel_signal_set_cpu(&worker.process, &worker.cpu)) return "the fork snapshot's CPU has no signal frame layout";
     memcpy(worker.process.actions, process->actions, sizeof(process->actions));
     const char *egress = windows_snapshot_find(view, PART_EGRESS, &size);
     if (egress && (!size || egress[size - 1])) return "fork snapshot with a malformed egress setting";
-    if ((failure = configure_egress(egress))) return failure;
+    const char *dns = windows_snapshot_find(view, PART_DNS, &size);
+    if (dns && (!size || dns[size - 1])) return "fork snapshot with malformed DNS rules";
+    if ((failure = configure_egress(egress, dns))) return failure;
     const char *broker = windows_snapshot_find(view, PART_BROKER, &size);
     if (!broker || !size || broker[size - 1]) return "fork snapshot without its broker";
     if (join_instance((HANDLE)(uintptr_t)process->processes, broker, process->pid))
@@ -1150,8 +1179,7 @@ static int64_t test_handle(const uint64_t args[6]) {
     int64_t handle;
     int error = instance->import_handle(instance, (int32_t)args[2], (int64_t)args[3], &handle);
     GuestFdResource file;
-    if (!error)
-        error = windows_file_open((HANDLE)(uintptr_t)handle, KOPEN_RDWR, 0, NULL, &kernel_block_hooks, &file);
+    if (!error) error = instance->open_handle(instance, handle, KOPEN_RDWR, &file);
     return error ? error : guest_fd_add(&worker.files, file, GUEST_FD_CLOEXEC);
 #else
     (void)args;
@@ -1609,6 +1637,7 @@ static int start_guest(const WindowsWorkerOptions *options) {
     if (error == -LINUX_E2BIG) return reject("guest arguments exceed stack capacity");
     if (error) return reject("cannot load the program into the x86-64 guest");
     worker.process = (KernelProcess){.machine = GUEST_X86_64, .abi = &guest_abi_x86_64, .memory = &worker.image.memory};
+    if (kernel_signal_set_cpu(&worker.process, &worker.cpu)) return reject("the guest's CPU has no signal frame layout");
     if (join_instance(options->instance, options->broker, 0)) return reject("cannot set up the process's instance");
     if ((error = open_process(dispatch_stack + sizeof(dispatch_stack)))) return error;
     if ((error = start_engine())) return error;
@@ -1668,7 +1697,7 @@ int windows_run_worker(const WindowsWorkerOptions *options) {
     worker.trace = options->trace && !strcmp(options->trace, "1");
     linux_trace_set_mask(linux_trace_parse_env(options->trace));
     worker.stats = options->stats;
-    const char *setting_error = configure_egress(options->egress);
+    const char *setting_error = configure_egress(options->egress, options->dns);
     if (!setting_error) setting_error = configure_engine(options);
     if (setting_error) return reject(setting_error);
 #ifdef ELF_RUNTIME_X86_SHADOW

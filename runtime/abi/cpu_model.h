@@ -294,7 +294,8 @@ typedef struct {
 const char *guest_cpu_model_check(const GuestCpuModel *recorded, const GuestCpuModel *host,
                                   const uint64_t emulated[GUEST_CPU_WORDS], GuestCpuShortfall *shortfall);
 
-// AT_HWCAP, AT_HWCAP2 and AT_PLATFORM as Linux gives them on that CPU.
+// AT_HWCAP, AT_HWCAP2 and AT_PLATFORM as Linux gives them on that CPU, and AT_MINSIGSTKSZ for its
+// signal frames (abi/signal_layout.h).
 void guest_cpu_auxv(const GuestCpuModel *model, GuestCpuAux *out);
 
 // The guest's features by their Linux /proc/cpuinfo names ("fpu vme ... avx2" or
@@ -308,6 +309,31 @@ void guest_cpu_x86_cpuid(const GuestCpuModel *model, uint32_t leaf, uint32_t sub
 // x86-64: XGETBV as the guest sees it, from what the host's returned. Returns -1 when the guest
 // may not execute it (its CPU has no XSAVE, or `index` is not one it has).
 int guest_cpu_x86_xgetbv(const GuestCpuModel *model, uint32_t index, uint64_t host_value, uint64_t *value);
+
+// x86-64: the XSAVE area of a CPU in its standard (non-compacted) format, as CPUID 0xd describes
+// it: which components XCR0 enables, and where each one is. The user components are 0 to 18 (x87,
+// SSE, AVX, MPX, AVX-512, PKRU, AMX); 0 and 1 are the 512-byte legacy area, a 64-byte header
+// follows it, and the rest are at their own offsets.
+enum {
+    GUEST_X86_XSTATE_COMPONENTS = 19,
+    GUEST_X86_XSTATE_LEGACY = 512,  // the x87 and SSE state, FXSAVE's layout
+    GUEST_X86_XSTATE_HEADER = 64,   // XSTATE_BV, XCOMP_BV and reserved bytes, after the legacy area
+    GUEST_X86_XTILEDATA = 18,       // AMX's tile data, which Linux enables per process (a dynamic feature)
+};
+typedef struct {
+    uint64_t features; // XCR0: the components the area has; 0 for a CPU without XSAVE
+    uint32_t size;     // the area's bytes with all of them (FXSAVE's 512 without XSAVE)
+    uint32_t offset[GUEST_X86_XSTATE_COMPONENTS], bytes[GUEST_X86_XSTATE_COMPONENTS]; // components 2 and up
+} GuestX86Xstate;
+
+// The XSAVE area a guest of `model` has, which CPUID 0xd shows it (guest_cpu_x86_cpuid) and its
+// signal frames hold (abi/signal_layout.h). A named baseline's components are where every CPU of
+// its level has them (the offsets Intel defined, which most CPUs keep), whatever the host does,
+// so the guest's view does not change when it moves; the `host` baseline's are the host's.
+void guest_cpu_x86_xstate(const GuestCpuModel *model, GuestX86Xstate *out);
+// The host's own XSAVE area, where XSAVE puts what the engines keep of the guest's registers.
+// Returns -1 on a host that is not x86-64 (*out then has the named baselines' layout).
+int guest_cpu_x86_host_xstate(GuestX86Xstate *out);
 
 // aarch64: what an MRS of a CPU ID register (S3_0_C0_C0..7_*, which Linux lets user code read and
 // emulates with sanitised values) reads: the fields of the model's features, as Linux shows them

@@ -32,7 +32,9 @@ struct WindowsAllocation {
     int shared;
     unsigned access;
     HANDLE section, file;
-    uint64_t offset, mapped;
+    // The view: `mapped` bytes from `offset`, whole guest pages. `section_size` is the section's
+    // own size, a file's to the byte, which the view may not pass (view_map).
+    uint64_t offset, mapped, section_size;
 };
 
 #if defined(__x86_64__)
@@ -309,17 +311,20 @@ static void release_placeholders(uint64_t low, uint64_t high) {
 static int view_map(const WindowsAllocation *view, DWORD protection) {
     if (!view->mapped) return 0;
     void *base = (void *)(uintptr_t)view->base, *at;
+    // A view may not ask for more than the section has (STATUS_INVALID_VIEW_SIZE, which Win32
+    // reports as ERROR_ACCESS_DENIED): a file's section ends with the file, inside its last page.
+    // The view still covers that whole page, as the guest's mapping does.
+    SIZE_T bytes = (SIZE_T)lesser(view->mapped, view->section_size - view->offset);
     const Placeholders *api = placeholders();
     if (api) {
         int error = carve(view->base, view->base + view->mapped);
         if (error) return error;
-        at = api->map(view->section, GetCurrentProcess(), base, view->offset, (SIZE_T)view->mapped,
-                      MEM_REPLACE_PLACEHOLDER, protection, NULL, 0);
+        at = api->map(view->section, GetCurrentProcess(), base, view->offset, bytes, MEM_REPLACE_PLACEHOLDER,
+                      protection, NULL, 0);
     } else {
         DWORD access = FILE_MAP_READ | (view->access & GUEST_WRITE ? FILE_MAP_WRITE : 0) |
                        (view->access & GUEST_EXEC ? FILE_MAP_EXECUTE : 0);
-        at = MapViewOfFileEx(view->section, access, (DWORD)(view->offset >> 32), (DWORD)view->offset,
-                             (SIZE_T)view->mapped, base);
+        at = MapViewOfFileEx(view->section, access, (DWORD)(view->offset >> 32), (DWORD)view->offset, bytes, base);
     }
     if (at == base) return 0;
     DWORD error = GetLastError();
@@ -440,7 +445,7 @@ static int cut_view(const GuestMemory *memory, WindowsAllocation **slot, uint64_
         *piece = (WindowsAllocation){
             .base = (uintptr_t)run_low, .size = (size_t)(run_high - run_low), .shared = 1, .access = view->access,
             .section = inheritable_copy(view->section), .file = inheritable_copy(view->file),
-            .offset = view->offset + (run_low - low),
+            .offset = view->offset + (run_low - low), .section_size = view->section_size,
             .mapped = mapped_end > run_low ? lesser(mapped_end, run_high) - run_low : 0,
         };
         *tail = piece;
@@ -493,13 +498,13 @@ static int private_fits(const MmSpace *space, uint64_t start, uint64_t end) {
 }
 
 // The section a new shared mapping [base + lead, end) maps from `base`, `source`'s at `offset`
-// (anonymous memory without a source): it fills in `view`'s section, file, access and mapped
-// bytes. A host file's section ends with the file; it has none when the file ends before
+// (anonymous memory without a source): it fills in `view`'s section, its size, file, access and
+// mapped bytes. A host file's section ends with the file; it has none when the file ends before
 // `offset`.
 static int open_section(WindowsAllocation *view, const MmSource *source, uint64_t offset, uint64_t end) {
     SECURITY_ATTRIBUTES inherit = {.nLength = sizeof(inherit), .bInheritHandle = TRUE};
     view->access = GUEST_READ | GUEST_WRITE | GUEST_EXEC;
-    view->mapped = end - view->base;
+    view->mapped = view->section_size = end - view->base;
     if (!source || source->contents) {
         // Anonymous memory, or a copy of a file that never changes, which is never written.
         if (source) view->access = GUEST_READ | GUEST_EXEC;
@@ -513,6 +518,7 @@ static int open_section(WindowsAllocation *view, const MmSource *source, uint64_
     uint64_t page = host_page(), size = (uint64_t)length.QuadPart;
     uint64_t available = size > offset ? ((size - offset) + page - 1) & ~(page - 1) : 0;
     view->offset = offset;
+    view->section_size = size;
     view->mapped = lesser(view->mapped, available);
     view->access = source->writable ? GUEST_READ | GUEST_WRITE | GUEST_EXEC : GUEST_READ | GUEST_EXEC;
     if (!view->mapped) return 0;
@@ -772,7 +778,8 @@ size_t windows_allocations_list(const WindowsAllocation *allocations, WindowsAll
         if (count < capacity)
             out[count] = (WindowsAllocationRecord){
                 .base = allocations->base, .size = allocations->size, .offset = allocations->offset,
-                .mapped = allocations->mapped, .section = (uintptr_t)allocations->section,
+                .mapped = allocations->mapped, .section_size = allocations->section_size,
+                .section = (uintptr_t)allocations->section,
                 .file = (uintptr_t)allocations->file, .shared = (uint32_t)allocations->shared,
                 .access = allocations->access,
             };
@@ -810,6 +817,7 @@ int windows_allocations_adopt(const WindowsAllocationRecord *list, size_t count,
             .base = (uintptr_t)record.base, .size = (size_t)record.size, .next = allocations,
             .shared = (int)record.shared, .access = record.access, .section = (HANDLE)(uintptr_t)record.section,
             .file = (HANDLE)(uintptr_t)record.file, .offset = record.offset, .mapped = record.mapped,
+            .section_size = record.section_size,
         };
         allocations = allocation;
         if (allocation->shared) error = adopt_view(allocation, memory, protection);

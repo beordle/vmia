@@ -27,6 +27,10 @@ _Static_assert(sizeof(VdsoClockData) == 64, "VdsoClockData layout");
 // GUEST_VDSO_X86_UD2 (the two opcode bytes, first byte in the low bits).
 enum { GUEST_VDSO_X86_SYSCALL = 0x050f, GUEST_VDSO_X86_UD2 = 0x0b0f };
 int guest_vdso_build(void *page, size_t page_size, GuestMachine machine, uint32_t trap);
+// The vDSO page guest_vdso_build built at guest address `base` as a code image (core/guest.h),
+// with its functions as entries, for engines that translate ahead of time. Its entries may be
+// NULL (none); free them with guest_code_image_release.
+void guest_vdso_code_image(GuestAddress base, size_t page_size, GuestCodeImage *out);
 // The data page of the fast clock_gettime (aarch64): the counter `base_cnt` at `freq_hz` was read
 // at the host's monotonic time `mono_ns` and realtime `rt_ns`. The page shows the guest's clocks
 // (core/clock.h).

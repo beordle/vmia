@@ -37,6 +37,9 @@
 #   MACOS_SDK  path to a macOS SDK; when unset, check B uses the declaration stubs in
 #              tools/macos-sdk-stubs for the few SDK headers zig does not ship
 #   WINE       wine executable for checks S and N (default: wine on PATH); WINEPREFIX as for wine
+#   JOBS       how many checks run at once (default: the CPU count; 1 runs them one by one). The
+#              build checks run first, then L, S and N, then P alone; each verdict line ends with
+#              its time
 set -eu
 
 runtime=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
@@ -44,7 +47,7 @@ only=ABCDEFGHWXLSN
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --only) only=$(printf '%s' "$2" | tr -d ', '); shift 2 ;;
-        -h|--help) sed -n '2,39p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,42p' "$0"; exit 0 ;;
         -*) printf 'unknown option: %s\n' "$1" >&2; exit 2 ;;
         *) break ;;
     esac
@@ -111,7 +114,7 @@ compile_each() {
     return "$errors"
 }
 
-if want A; then
+check_A() {
     files="$(ls "$runtime"/core/*.c "$runtime"/core/fs/*.c "$runtime"/core/fs/fuse/*.c "$runtime"/core/net/*.c) $(runtime_sources "$runtime" host-linux)"
     # shellcheck disable=SC2046 # "-I DIR" pairs; paths contain no spaces
     if compile_each A "$out/A" "$cc" -std=c11 -D_GNU_SOURCE -O1 -Wall -Wextra -Werror -I "$runtime" \
@@ -120,9 +123,10 @@ if want A; then
     else
         fail A "core/ does not compile on Linux"
     fi
-fi
+}
 
-if want B && need_zig B; then
+check_B() {
+    need_zig B || return 0
     files=$(ls "$runtime"/core/*.c "$runtime"/core/fs/*.c "$runtime"/core/fs/fuse/*.c "$runtime"/core/net/*.c "$runtime"/display/*.c "$runtime"/host/darwin/*.c "$runtime"/arch/aarch64/*.c "$runtime"/abi/aarch64/*.c "$runtime"/abi/*.c \
                "$runtime"/arch/aarch64/*.S "$runtime"/macos/*.c "$runtime"/macos/*.S)
     # shellcheck disable=SC2046
@@ -134,9 +138,10 @@ if want B && need_zig B; then
         set -- "$@" -isystem "$runtime/tools/macos-sdk-stubs"
     fi
     if compile_each B "$out/B" "$@"; then pass B; else fail B "macOS objects"; fi
-fi
+}
 
-if want G && need_zig G; then
+check_G() {
+    need_zig G || return 0
     mkdir -p "$out/G"
     if [ -n "${MACOS_SDK:-}" ]; then sdk="-isysroot $MACOS_SDK"; else sdk="-isystem $runtime/tools/macos-sdk-stubs"; fi
     g_failed=
@@ -153,9 +158,10 @@ if want G && need_zig G; then
         fi
     done
     if [ -z "$g_failed" ]; then pass G; else fail G "macOS link:$g_failed"; fi
-fi
+}
 
-if want H && need_zig H; then
+check_H() {
+    need_zig H || return 0
     # build.sh generates these headers from a real Alpine rootfs (macos/rewrite_x18.py). For a
     # compile check, one placeholder entry per profile is enough; the layout constants match the
     # generator's.
@@ -199,27 +205,30 @@ if want H && need_zig H; then
         sed 's/^/    /' "$out/H.log" | head -n 30
         fail H "macOS worker with build-time profiles"
     fi
-fi
+}
 
-if want C && need_zig C; then
+check_C() {
+    need_zig C || return 0
     if sh "$runtime/windows/build_x86_64_shadow.sh" "$out/C" --zig "$zig" >"$out/C.log" 2>&1; then
         pass C
     else
         sed 's/^/    /' "$out/C.log" | tail -n 30
         fail C "Windows x64 shadow worker"
     fi
-fi
+}
 
-if want D && need_zig D; then
+check_D() {
+    need_zig D || return 0
     if sh "$runtime/windows/build_aarch64.sh" "$out/D" --zig "$zig" >"$out/D.log" 2>&1; then
         pass D
     else
         sed 's/^/    /' "$out/D.log" | tail -n 30
         fail D "Windows ARM64 worker"
     fi
-fi
+}
 
-if want F && need_zig F; then
+check_F() {
+    need_zig F || return 0
     # windows/build.py generates static_profile.h from real ELFs, which needs objdump and the
     # test fixtures. For a link check one empty profile is enough.
     mkdir -p "$out/F"
@@ -241,26 +250,27 @@ EOF
         sed 's/^/    /' "$out/F.log" | tail -n 30
         fail F "Windows x64 static-profile worker"
     fi
-fi
+}
 
-if want E; then
+check_E() {
     if [ -x "$runtime/../tests/core/run.sh" ] || [ -f "$runtime/../tests/core/run.sh" ]; then
         if CC="$cc" sh "$runtime/../tests/core/run.sh" "$out/E"; then pass E; else fail E "core unit tests"; fi
     else
         fail E "tests/core/run.sh is missing"
     fi
-fi
+}
 
-if want W && need_zig W; then
+check_W() {
+    need_zig W || return 0
     if ZIG="$zig" sh "$runtime/../tests/windows/run.sh" --build-only "$out/W" >"$out/W.log" 2>&1; then
         pass W
     else
         sed 's/^/    /' "$out/W.log" | tail -n 30
         fail W "Windows host layer tests"
     fi
-fi
+}
 
-if want X; then
+check_X() {
     if [ "$(uname -s)" != Linux ] || [ "$(uname -m)" != x86_64 ]; then
         skip X "needs an x86-64 Linux host"
     elif CC="$cc" sh "$runtime/../tests/arch/run.sh" x86_64 "$out/X/x86_64" &&
@@ -269,9 +279,9 @@ if want X; then
     else
         fail X "translator unit tests"
     fi
-fi
+}
 
-if want L; then
+check_L() {
     if [ "$(uname -s)" != Linux ] || [ "$(uname -m)" != x86_64 ]; then
         skip L "needs an x86-64 Linux host"
     elif need_zig L; then
@@ -282,9 +292,9 @@ if want L; then
             fail L "Linux worker engines"
         fi
     fi
-fi
+}
 
-if want S; then
+check_S() {
     if ! command -v "${WINE:-wine}" >/dev/null 2>&1; then
         skip S "wine not found; set SINE"
     elif need_zig S; then
@@ -301,9 +311,9 @@ if want S; then
             fail S "wine smoke test"
         fi
     fi
-fi
+}
 
-if want N; then
+check_N() {
     if ! command -v "${WINE:-wine}" >/dev/null 2>&1; then
         skip N "wine not found; set WINE"
     elif ! command -v python3 >/dev/null 2>&1; then
@@ -318,9 +328,9 @@ if want N; then
             fail N "guest sockets under wine"
         fi
     fi
-fi
+}
 
-if want P; then
+check_P() {
     if [ "$(uname -s)" != Linux ] || [ "$(uname -m)" != x86_64 ]; then
         skip P "needs an x86-64 Linux host"
     elif [ "$(id -u)" != 0 ]; then
@@ -337,10 +347,65 @@ if want P; then
             fail P "performance gate"
         fi
     fi
-fi
+}
 
+# The checks run in stages, each check of a stage in parallel: first those that only build or
+# run unit tests, then those that run guest programs (L, S, N), so that the guests' timeouts do not
+# compete with the builds for the CPU, and last the performance gate (P) on its own, since it
+# measures. JOBS bounds how many run at once (default: the CPU count; JOBS=1 runs them one after
+# another). Each check writes its report to $out/<check>.report; the
+# reports are printed in the order below as their stage ends, with how long each check took.
+jobs=${JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)}
+now() { date +%s; }
+
+run_stage() {
+    pids=
+    for check in "$@"; do
+        want "$check" || continue
+        # POSIX sh cannot wait for whichever job ends first: when the stage is full, wait for the
+        # oldest one still listed.
+        set -- $pids
+        if [ "$#" -ge "$jobs" ]; then
+            wait "$1" || true
+            shift
+            pids=$*
+        fi
+        (
+            began=$(now)
+            "check_$check"
+            printf '%s\n' "$(( $(now) - began ))" >"$out/$check.seconds"
+        ) >"$out/$check.report" 2>&1 &
+        pids="$pids $!"
+    done
+    wait
+}
+
+# Prints the reports of the checks given, in that order, and notes the failed ones.
+report_stage() {
+    for check in "$@"; do
+        want "$check" || continue
+        seconds=$(cat "$out/$check.seconds" 2>/dev/null || echo '?')
+        # The verdict line gains the time; detail lines print as they are.
+        sed "s/^\(check $check: .*\)\$/\1 [${seconds}s]/" "$out/$check.report"
+        if grep -q "^check $check: FAILED" "$out/$check.report"; then
+            failed="$failed $check"
+        elif ! grep -q "^check $check: " "$out/$check.report"; then
+            # The check stopped before its verdict (set -e in its subshell).
+            printf 'check %s: FAILED (stopped before its verdict) [%ss]\n' "$check" "$seconds"
+            failed="$failed $check"
+        fi
+    done
+}
+
+started=$(now)
+run_stage A B G H C D F E W X
+report_stage A B G H C D F E W X
+run_stage L S N
+report_stage L S N
+run_stage P
+report_stage P
 if [ -n "$failed" ]; then
-    printf 'failed checks:%s\n' "$failed"
+    printf 'failed checks:%s [%ss]\n' "$failed" "$(( $(now) - started ))"
     exit 1
 fi
-printf 'all requested checks passed\n'
+printf 'all requested checks passed [%ss]\n' "$(( $(now) - started ))"

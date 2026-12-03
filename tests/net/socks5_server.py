@@ -16,6 +16,10 @@ brackets), so that tests can name addresses no host route reaches and still be s
     192.0.2.11:80                                       the HTTP server, after the reply is held back 300 ms
     192.0.2.12:80                                       refused (reply 5, connection refused)
     192.0.2.13:80                                       not allowed (reply 2)
+    192.0.2.53:53, 8.8.8.8:53, 1.1.1.1:53               a name server, over UDP and TCP: every name
+                                                        under .test has the A record 192.0.2.10,
+                                                        no other name exists
+The name server is also on 127.0.0.1 itself, at the --ready file's fourth port.
 """
 
 import argparse
@@ -289,14 +293,84 @@ def start_fixtures(server):
 
     threading.Thread(target=serve_http, daemon=True).start()
     threading.Thread(target=serve_echo, daemon=True).start()
+    dns_port = start_dns()
     http_target = ('127.0.0.1', http.getsockname()[1])
     for dest in ('192.0.2.10:80', '[2001:db8::10]:80', 'example.test:80', '192.0.2.11:80'):
         server.map[canonical(*parse_hostport(dest))] = http_target
     server.map[canonical('192.0.2.10', 7)] = ('127.0.0.1', echo.getsockname()[1])
     server.map[canonical('192.0.2.12', 80)] = 5
     server.map[canonical('192.0.2.13', 80)] = 2
+    for dest in ('192.0.2.53', '8.8.8.8', '1.1.1.1'):
+        server.map[canonical(dest, 53)] = ('127.0.0.1', dns_port)
     server.delay[canonical('192.0.2.11', 80)] = 0.3
-    return http.getsockname()[1], echo.getsockname()[1]
+    return http.getsockname()[1], echo.getsockname()[1], dns_port
+
+
+def dns_answer(query):
+    """The fixture name server's reply to `query`: names under .test have the A record 192.0.2.10
+    (and no other records), any other name does not exist. None for a message it ignores."""
+    if len(query) < 12 or query[2] & 0x80 or struct.unpack('!H', query[4:6])[0] != 1:
+        return None
+    labels, at = [], 12
+    while at < len(query) and query[at]:
+        labels.append(query[at + 1:at + 1 + query[at]].decode('ascii', 'replace').lower())
+        at += 1 + query[at]
+    at += 1
+    if at + 4 > len(query):
+        return None
+    qtype = struct.unpack('!H', query[at:at + 2])[0]
+    question = query[12:at + 4]
+    name = '.'.join(labels)
+    exists = name == 'test' or name.endswith('.test')
+    answers = b''
+    if exists and qtype == 1:
+        answers = b'\xc0\x0c' + struct.pack('!HHIH', 1, 1, 60, 4) + bytes([192, 0, 2, 10])
+    flags = 0x8180 | (0 if exists else 3)  # QR, RD, RA; NOERROR or NXDOMAIN
+    return query[:2] + struct.pack('!HHHHH', flags, 1, 1 if answers else 0, 0, 0) + question + answers
+
+
+def start_dns():
+    """The fixture name server, over UDP and TCP on one port of 127.0.0.1; returns the port."""
+    while True:
+        udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        udp.bind(('127.0.0.1', 0))
+        tcp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        tcp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            tcp.bind(('127.0.0.1', udp.getsockname()[1]))
+            break
+        except OSError:
+            udp.close()
+            tcp.close()
+    tcp.listen(16)
+
+    def serve_udp():
+        while True:
+            data, source = udp.recvfrom(65536)
+            answer = dns_answer(data)
+            if answer:
+                udp.sendto(answer, source)
+
+    def serve_tcp():
+        while True:
+            conn, _ = tcp.accept()
+
+            def answer(conn=conn):
+                try:
+                    while True:
+                        length = struct.unpack('!H', recv_exact(conn, 2))[0]
+                        reply = dns_answer(recv_exact(conn, length))
+                        if reply:
+                            conn.sendall(struct.pack('!H', len(reply)) + reply)
+                except (ConnectionError, OSError):
+                    pass
+                finally:
+                    conn.close()
+            threading.Thread(target=answer, daemon=True).start()
+
+    threading.Thread(target=serve_udp, daemon=True).start()
+    threading.Thread(target=serve_tcp, daemon=True).start()
+    return udp.getsockname()[1]
 
 
 def main():
@@ -305,16 +379,16 @@ def main():
     parser.add_argument('--password', default='')
     parser.add_argument('--map', action='append', default=[])
     parser.add_argument('--fixtures', action='store_true')
-    parser.add_argument('--ready', help='file to write "SOCKS_PORT HTTP_PORT ECHO_PORT" to')
+    parser.add_argument('--ready', help='file to write "SOCKS_PORT HTTP_PORT ECHO_PORT DNS_PORT" to')
     parser.add_argument('--log')
     args = parser.parse_args()
     server = Server(args)
-    ports = start_fixtures(server) if args.fixtures else (0, 0)
+    ports = start_fixtures(server) if args.fixtures else (0, 0, 0)
     listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     listener.bind(('127.0.0.1', 0))
     listener.listen(64)
-    line = '%d %d %d\n' % (listener.getsockname()[1], ports[0], ports[1])
+    line = '%d %d %d %d\n' % ((listener.getsockname()[1],) + tuple(ports))
     if args.ready:
         with open(args.ready + '.tmp', 'w') as out:
             out.write(line)

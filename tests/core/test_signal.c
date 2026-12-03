@@ -400,6 +400,163 @@ static void check_delivery(KernelTask *task) {
     CHECK_EQ(default_actions[(default_count - 1) & 7], 11);
 }
 
+// The frame as Linux writes it on a CPU of the guest's model (abi/signal_layout.h): x86-64-v2 has
+// no XSAVE, so an FXSAVE image; v3 an XSAVE image of x87, SSE and AVX; v4 one with AVX-512's
+// components as well. The engine's area here keeps x87, SSE and AVX (at the host's offset).
+static void check_frames(KernelTask *task) {
+    enum { UC_FP_XSTATE = 1, UC_FPSTATE = 8 + 40 + 184, MAGIC1 = 0x46505853, MAGIC2 = 0x46505845 };
+    GuestX86Xstate host;
+    guest_cpu_x86_host_xstate(&host);
+    // Whether the engine's area can keep AVX on this host.
+    int avx = (host.features >> 2 & 1) && host.offset[2] + 256 <= sizeof(xsave);
+    static const struct {
+        GuestCpuBaseline baseline;
+        uint64_t features;
+        uint32_t size;
+    } models[] = {{GUEST_CPU_X86_64_V2, 0, 512}, {GUEST_CPU_X86_64_V3, 0x7, 832}, {GUEST_CPU_X86_64_V4, 0xe7, 2688}};
+    handle(SIGUSR1_, LINUX_SA_SIGINFO, 0);
+    task->signal_mask = 0;
+    for (size_t i = 0; i < sizeof(models) / sizeof(models[0]); ++i) {
+        GuestCpuModel model;
+        CHECK(!guest_cpu_model_init(&model, GUEST_X86_64, models[i].baseline, NULL, NULL));
+        CHECK_EQ(kernel_signal_set_cpu(&process, &model), 0);
+        GuestContext regs = at_syscall(READ_);
+        if (avx) {
+            uint64_t in_use = 7;
+            memcpy(xsave + 512, &in_use, sizeof(in_use));
+            memset(xsave + host.offset[2], 0x5a, 256); // the upper halves of YMM0..15
+        }
+        task->regs = &regs;
+        kernel_signal_post(&process, task, HOST_SIGNAL_THREAD, &(LinuxSignalfdSiginfo){.ssi_signo = SIGUSR1_});
+        kernel_syscall_exit(task, READ_, 3);
+        CHECK_EQ(regs.rip, HANDLER);
+        unsigned char *frame = (unsigned char *)(uintptr_t)(regs.rsp);
+        uint64_t uc_flags, fpstate_at;
+        memcpy(&uc_flags, frame + 8, sizeof(uc_flags));
+        memcpy(&fpstate_at, frame + UC_FPSTATE, sizeof(fpstate_at));
+        CHECK_EQ((uc_flags & UC_FP_XSTATE) != 0, models[i].features != 0);
+        CHECK_EQ(fpstate_at % 64, 0);
+        CHECK(fpstate_at > regs.rsp + 440);
+        unsigned char *fpstate = (unsigned char *)(uintptr_t)fpstate_at;
+        CHECK_EQ(fpstate[160], 0xab); // XMM0
+        uint32_t magic1, extended, size, magic2;
+        uint64_t xfeatures, present;
+        memcpy(&magic1, fpstate + 464, 4);
+        memcpy(&extended, fpstate + 468, 4);
+        memcpy(&xfeatures, fpstate + 472, 8);
+        memcpy(&size, fpstate + 480, 4);
+        if (models[i].features) {
+            CHECK_EQ(magic1, MAGIC1);
+            CHECK_EQ(extended, models[i].size + 4);
+            CHECK_EQ(xfeatures, models[i].features);
+            CHECK_EQ(size, models[i].size);
+            memcpy(&magic2, fpstate + models[i].size, 4);
+            CHECK_EQ(magic2, MAGIC2);
+            memcpy(&present, fpstate + 512, 8);
+            CHECK_EQ(present, avx ? 7 : 3); // AVX-512's are not in use (the engine keeps none here)
+            if (avx) CHECK_EQ(fpstate[576 + 255], 0x5a);
+        } else {
+            CHECK_EQ(magic1, 0); // no software bytes in an FXSAVE image
+            CHECK_EQ(xfeatures, 0);
+        }
+        // The handler changes XMM0, and YMM0's upper half where the model has it, in the frame;
+        // and the registers themselves, which sigreturn undoes.
+        memset(fpstate + 160, 0xcd, 16);
+        if (models[i].features) memset(fpstate + 576, 0x77, 16);
+        memset(xsave + 160, 0, 16);
+        if (avx) memset(xsave + host.offset[2], 0, 256);
+        CHECK_EQ(handler_returns(task, &regs), 3);
+        CHECK_EQ(xsave[160], 0xcd);
+        memcpy(&present, xsave + 512, 8);
+        if (avx && models[i].features) {
+            CHECK_EQ(present & 4, 4);
+            CHECK_EQ(xsave[host.offset[2]], 0x77);
+            CHECK_EQ(xsave[host.offset[2] + 16], 0x5a);
+        } else {
+            CHECK_EQ(present & 4, 0); // no AVX in the model: it starts over, nothing comes from the frame
+        }
+    }
+
+    // sigreturn refuses what XRSTOR on a v3 CPU would: a component its XCR0 lacks (AVX-512's
+    // opmask), a dirty header, a reserved MXCSR bit. The thread ends with SIGSEGV.
+    GuestCpuModel v3;
+    CHECK(!guest_cpu_model_init(&v3, GUEST_X86_64, GUEST_CPU_X86_64_V3, NULL, NULL));
+    kernel_signal_set_cpu(&process, &v3);
+    for (int bad = 0; bad < 3; ++bad) {
+        GuestContext regs = at_syscall(READ_);
+        task->regs = &regs;
+        kernel_signal_post(&process, task, HOST_SIGNAL_THREAD, &(LinuxSignalfdSiginfo){.ssi_signo = SIGUSR1_});
+        kernel_syscall_exit(task, READ_, 0);
+        uint64_t fpstate_at;
+        memcpy(&fpstate_at, (unsigned char *)(uintptr_t)regs.rsp + UC_FPSTATE, sizeof(fpstate_at));
+        unsigned char *fpstate = (unsigned char *)(uintptr_t)fpstate_at;
+        if (bad == 0) fpstate[512] |= 0x20;
+        if (bad == 1) fpstate[512 + 30] = 1;
+        if (bad == 2) fpstate[24 + 3] = 0x80;
+        int defaults = default_count;
+        handler_returns(task, &regs);
+        CHECK_EQ(default_count, defaults + 1);
+        CHECK_EQ(default_actions[defaults & 7], 11);
+        task->signal_mask = 0; // the thread would be gone; this one goes on with the handler's mask undone
+    }
+    // Without its magic words the image is taken as FXSAVE's: x87 and SSE come back, AVX starts over.
+    {
+        GuestContext regs = at_syscall(READ_);
+        task->regs = &regs;
+        kernel_signal_post(&process, task, HOST_SIGNAL_THREAD, &(LinuxSignalfdSiginfo){.ssi_signo = SIGUSR1_});
+        kernel_syscall_exit(task, READ_, 0);
+        uint64_t fpstate_at, present = 7;
+        memcpy(&fpstate_at, (unsigned char *)(uintptr_t)regs.rsp + UC_FPSTATE, sizeof(fpstate_at));
+        unsigned char *fpstate = (unsigned char *)(uintptr_t)fpstate_at;
+        memset(fpstate + 464, 0, 4); // magic1
+        memcpy(fpstate + 512, &present, sizeof(present));
+        int defaults = default_count;
+        handler_returns(task, &regs);
+        CHECK_EQ(default_count, defaults);
+        CHECK_EQ(xsave[160], 0xab);
+        memcpy(&present, xsave + 512, 8);
+        CHECK_EQ(present, 3);
+    }
+
+    // Linux's x86 kernel lets no frame overflow the alternate stack: MINSIGSTKSZ (2048) holds a
+    // v3 frame, not a v4 one, whose thread ends with SIGSEGV. AT_MINSIGSTKSZ says what holds one.
+    handle(SIGUSR1_, LINUX_SA_ONSTACK, 0);
+    for (int level = 3; level <= 4; ++level) {
+        GuestCpuModel model;
+        CHECK(!guest_cpu_model_init(&model, GUEST_X86_64, level == 3 ? GUEST_CPU_X86_64_V3 : GUEST_CPU_X86_64_V4,
+                                    NULL, NULL));
+        kernel_signal_set_cpu(&process, &model);
+        LinuxStackT alt = {.ss_sp = (uint64_t)(uintptr_t)(stack + 12288), .ss_size = 2048};
+        memcpy(stack, &alt, sizeof(alt));
+        GuestContext regs = at_syscall(131);
+        task->regs = &regs;
+        CHECK_EQ(kernel_sigaltstack(task, (uint64_t)(uintptr_t)stack, 0), 0);
+        kernel_syscall_exit(task, 131, 0);
+        regs = at_syscall(READ_);
+        task->regs = &regs;
+        int defaults = default_count;
+        kernel_signal_post(&process, task, HOST_SIGNAL_THREAD, &(LinuxSignalfdSiginfo){.ssi_signo = SIGUSR1_});
+        kernel_syscall_exit(task, READ_, 0);
+        if (level == 3) {
+            CHECK_EQ(regs.rip, HANDLER);
+            CHECK(regs.rsp > alt.ss_sp && regs.rsp < alt.ss_sp + alt.ss_size);
+            handler_returns(task, &regs);
+            CHECK_EQ(default_count, defaults);
+        } else {
+            CHECK_EQ(default_count, defaults + 1);
+            CHECK_EQ(default_actions[defaults & 7], 11);
+        }
+        regs = at_syscall(131);
+        task->regs = &regs;
+        alt.ss_flags = LINUX_SS_DISABLE;
+        memcpy(stack, &alt, sizeof(alt));
+        CHECK_EQ(kernel_sigaltstack(task, (uint64_t)(uintptr_t)stack, 0), 0);
+        kernel_syscall_exit(task, 131, 0);
+    }
+    *kernel_signal_action(&process, SIGUSR1_) = (LinuxSigAction){0};
+    task->regs = NULL;
+}
+
 // What a signal does as it arrives; sigtimedwait; signals the guest sends.
 static void check_arrival_and_sending(KernelTask *task) {
     enum { RT = 40, TIMEDWAIT_ = 128 };
@@ -507,6 +664,7 @@ int main(void) {
     check_sigprocmask(&task);
     check_exec_and_clone(&task);
     check_delivery(&task);
+    check_frames(&task);
     check_arrival_and_sending(&task);
     return check_result();
 }

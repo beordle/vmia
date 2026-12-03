@@ -739,6 +739,7 @@ static int start_guest(void) {
         .machine = GUEST_AARCH64, .pid = (int32_t)GetCurrentProcessId(), .abi = &guest_abi_aarch64,
         .memory = memory, .vdso_sigreturn = guest_vdso_arm64_sigreturn(win_engine.image.vdso).value,
     };
+    if (kernel_signal_set_cpu(&win_engine.process, &win_engine.cpu)) return reject("the guest's CPU has no signal frame layout");
     if (windows_signals_init(&win_engine.process, &win_arm64_hooks)) return reject("cannot set up signals");
     WinThread *main_thread = alloc_thread_state(); // after the program decided fixed_bias
     if (!main_thread) return reject("cannot allocate the main thread");

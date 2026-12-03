@@ -187,12 +187,23 @@ static void test_cpuid(void) {
     host_cpuid(0xd, 2, r);
     guest_cpu_x86_cpuid(&v3, 0xd, 2, r); // AVX state: kept
     CHECK_EQ(r[0], 256);
+    CHECK_EQ(r[1], 576);
     host_cpuid(0xd, 5, r);
     guest_cpu_x86_cpuid(&v3, 0xd, 5, r); // opmask: hidden from v3
     CHECK_EQ(r[0], 0);
+    // A component is where the model's area has it, whatever the host says (this one's are all
+    // at 576): the guest's signal frames have it there too (test_xstate_layout).
     host_cpuid(0xd, 5, r);
     guest_cpu_x86_cpuid(&v4, 0xd, 5, r);
-    CHECK_EQ(r[0], 256);
+    CHECK_EQ(r[0], 64);
+    CHECK_EQ(r[1], 1088);
+    host_cpuid(0xd, 7, r);
+    guest_cpu_x86_cpuid(&v4, 0xd, 7, r);
+    CHECK_EQ(r[0], 1024);
+    CHECK_EQ(r[1], 1664);
+    host_cpuid(0xd, 9, r);
+    guest_cpu_x86_cpuid(&v4, 0xd, 9, r); // PKRU: no level has it
+    CHECK(!r[0] && !r[1] && !r[2] && !r[3]);
 
     // 0x80000001: lahf_lm for v2, lzcnt for v3; never rdtscp or 1 GiB pages.
     host_cpuid(0x80000001u, 0, r);
