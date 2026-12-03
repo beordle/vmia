@@ -13,8 +13,10 @@ void kernel_vfs_init(KernelVfs *vfs, GuestMachine machine, unsigned mount_flags,
     memset(vfs, 0, sizeof(*vfs));
     kernel_procfs_init(&vfs->proc, machine, memory, files, get_pid, get_ppid);
     vfs->dev = (KernelDevFs){.files = files, .get_random = get_random};
-    if ((mount_flags & KERNEL_VFS_MOUNT_TMP) && (kernel_tmpfs_init(&vfs->tmp) || kernel_tmpfs_init(&vfs->shm)))
+    if ((mount_flags & KERNEL_VFS_MOUNT_TMP) && kernel_tmpfs_attach(&vfs->tmp, NULL, "/tmp"))
         mount_flags &= ~(unsigned)KERNEL_VFS_MOUNT_TMP;
+    // Every worker has /dev/shm, where POSIX shared memory (shm_open) lives.
+    vfs->shm_mounted = (mount_flags & KERNEL_VFS_MOUNT_DEV) && !kernel_tmpfs_attach(&vfs->shm, NULL, "/dev/shm");
     vfs->mount_flags = mount_flags;
     vfs->etc = (KernelMount){.prefix = "/etc", .ops = &kernel_etc_defaults_ops, .flags = KERNEL_MOUNT_READ_ONLY};
 }
@@ -38,10 +40,10 @@ int kernel_vfs_mount(KernelVfs *vfs, KernelFiles *files) {
         {KERNEL_VFS_MOUNT_DEV, "/dev", &kernel_devfs_ops, &vfs->dev},
         {KERNEL_VFS_MOUNT_SYS, "/sys", &kernel_sysfs_ops, NULL},
         {KERNEL_VFS_MOUNT_TMP, "/tmp", &kernel_tmpfs_ops, &vfs->tmp},
-        {KERNEL_VFS_MOUNT_TMP, "/dev/shm", &kernel_tmpfs_ops, &vfs->shm},
+        {KERNEL_VFS_MOUNT_DEV, "/dev/shm", &kernel_tmpfs_ops, &vfs->shm},
     };
     for (size_t i = 0; i < sizeof(mounts) / sizeof(mounts[0]); ++i)
-        if ((vfs->mount_flags & mounts[i].flag) &&
+        if ((vfs->mount_flags & mounts[i].flag) && (mounts[i].fs != &vfs->shm || vfs->shm_mounted) &&
             !kernel_files_mount(files, mounts[i].prefix, mounts[i].ops, mounts[i].fs, (KernelFsNode){0}, 0))
             return -LINUX_ENOMEM;
     if (vfs->mount_flags & KERNEL_VFS_MOUNT_IDENTITY) {
@@ -56,8 +58,20 @@ int kernel_vfs_mount(KernelVfs *vfs, KernelFiles *files) {
                 return -LINUX_ENOMEM;
         }
     }
-    if (vfs->mount_flags & KERNEL_VFS_MOUNT_TMP) vfs->tmp.block = vfs->shm.block = files->block;
+    vfs->tmp.block = vfs->shm.block = files->block;
     // /proc/self/fd describes files by the table they were opened from: the last one mounted.
     vfs->proc.mounts = files;
     return 0;
+}
+
+int kernel_vfs_join(KernelVfs *vfs, struct Instance *instance) {
+    int error = 0;
+    if (vfs->mount_flags & KERNEL_VFS_MOUNT_TMP) error = kernel_tmpfs_attach(&vfs->tmp, instance, "/tmp");
+    if (!error && vfs->shm_mounted) error = kernel_tmpfs_attach(&vfs->shm, instance, "/dev/shm");
+    return error;
+}
+
+void kernel_vfs_exit(KernelVfs *vfs) {
+    kernel_tmpfs_process_exit(&vfs->tmp);
+    kernel_tmpfs_process_exit(&vfs->shm);
 }

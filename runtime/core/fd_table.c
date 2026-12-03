@@ -1,6 +1,7 @@
 #include "fd_table.h"
 #include "errno_map.h"
 #include "file_lock.h"
+#include "lease.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -10,6 +11,7 @@ struct GuestFileDescription {
     GuestFdResource resource;
     void (*on_destroy)(const GuestFileDescription *file);
     unsigned references;
+    GuestFileAsync async;
 };
 
 static inline int in_range(int fd) {
@@ -72,6 +74,8 @@ const GuestFdResource *guest_file_resource(const GuestFileDescription *file) {
     return file ? &file->resource : NULL;
 }
 
+GuestFileAsync *guest_file_async(GuestFileDescription *file) { return &file->async; }
+
 const GuestFdResource *guest_fd_get(const GuestFdTable *table, int fd) {
     return guest_file_resource(guest_fd_file(table, fd));
 }
@@ -132,6 +136,7 @@ const GuestFdResource *guest_resource_host_file(const GuestFdResource *resource)
 void guest_file_release(GuestFileDescription *file) {
     if (--file->references) return;
     kernel_file_locks_release(file);
+    kernel_lease_release(file);
     if (file->on_destroy) file->on_destroy(file);
     guest_resource_close(file->resource);
     free(file);

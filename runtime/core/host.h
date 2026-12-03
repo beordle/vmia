@@ -12,6 +12,7 @@
 
 struct KernelProcess;
 struct KernelTask;
+struct GuestFdResource;
 
 typedef struct HostThread {
     // Sleeps until process->signal_events is no longer `seen` (a signal was posted to the
@@ -58,9 +59,19 @@ typedef struct HostProc {
     void (*default_action)(int signal);
 } HostProc;
 
+// Signal-driven I/O (core/fasync.h).
+typedef struct HostAsync {
+    // Watches the host object of `resource` for the process: while `async`, the host tells the
+    // kernel each change of its readiness (kernel_fasync_ready); either way, out-of-band data on a
+    // socket (kernel_fasync_urgent). Called as an open file gets an owner or O_ASYNC is set or
+    // cleared on it. 0, or a negative Linux errno (-ENOTSUP for a file it cannot watch).
+    int (*watch)(const struct GuestFdResource *resource, int async);
+} HostAsync;
+
 typedef struct Host {
     const HostThread *thread;
     const HostProc *proc;
+    const HostAsync *async; // optional
 } Host;
 
 #endif

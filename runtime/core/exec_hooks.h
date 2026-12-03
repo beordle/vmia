@@ -4,10 +4,11 @@
 // Callbacks that the active execution backend (the code that runs guest instructions) exposes to
 // the kernel layer. The kernel calls them; it never names a backend.
 //
-// A backend registers its hooks when it becomes the one running guest code. On macOS the backend
-// can change at runtime: a process started on the guest_code path may execve into fixed_native.
-// Registration therefore happens where a backend is activated, not once in main. Until a backend
-// registers, every hook is a no-op.
+// A backend registers its hooks when it starts running guest code. Until it does, every hook is a
+// no-op.
+//
+// Every backend runs guest code only from its translations: guest executable memory is data to it,
+// mapped readable on the host and never host-executable (core/mm.c).
 //
 // Registration is not synchronized: it must happen while the process has a single guest thread
 // (process start, or execve, which requires that).
@@ -29,9 +30,6 @@ typedef struct ExecHooks {
     // blocked thread would otherwise keep open (for example writable code pages).
     void (*host_block)(void);
     void (*host_unblock)(void);
-    // Nonzero when guest code only ever runs from translations: guest executable memory is data
-    // to the backend, so it is mapped readable on the host and never host-executable.
-    int translates_all;
     // A private file mapping made an ELF image's code for `image_machine` executable
     // (core/mm.c, elf_mapped_code): `image` is that code and its entry points, valid during the
     // call. A backend that translates ahead of time takes note, and translates it once the calling

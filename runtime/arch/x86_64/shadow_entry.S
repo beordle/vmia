@@ -10,6 +10,7 @@
 //   [rdx + X86_SCRATCH2] holds guest rsp
 //   rsp is currently on host dispatch_sp with guest RFLAGS already saved in [rdx + X86_SAVED_RFLAGS]
 .macro x86_save_body
+    mov dword ptr [rdx + X86_RUNNING], 0 // out of translated code
     mov rax, [rdx + X86_SCRATCH0]
     mov [rdx + X86_SAVED_RAX], rax
     mov rax, [rdx + X86_SCRATCH1]
@@ -78,15 +79,19 @@ X86_SYM(x86_64_shadow_restore_guest_flags):
     mov r15, [rbx + X86_SAVED_R15]
     mov rsp, [rbx + X86_SAVED_RSP]       // switch to guest RSP (Red Zone untouched!)
     // Jump to the shadow PC with every guest register restored and no register to spare: stage
-    // the target just below the red zone ([rsp - 144]; [rsp - 136] holds guest rax meanwhile).
-    // The guest stack is valid here, except after a munmap of it, which only __unmapself does,
-    // and that is answered as a thread exit in C before coming back.
-    mov [rsp - 136], rax
+    // the target below the red zone, with RSP below it so that no exception frame lands on it
+    // (shadow_emit.c, emit_staging_jump: the same two last instructions, which
+    // x86_64_staging_jump steps over). The guest stack is valid here, except after a munmap of
+    // it, which only __unmapself does, and that is answered as a thread exit in C before coming
+    // back.
+    lea rsp, [rsp - 160]
+    mov [rsp + 24], rax
     mov rax, [rbx + X86_SCRATCH3]
-    mov [rsp - 144], rax
-    mov rax, [rsp - 136]
+    mov [rsp], rax
+    mov rax, [rsp + 24]
     mov rbx, [rbx + X86_SAVED_RBX]
-    jmp qword ptr [rsp - 144]
+    .byte 0x48, 0x8d, 0xa4, 0x24, 0xa0, 0x00, 0x00, 0x00 // lea rsp, [rsp + 160]
+    .byte 0xff, 0xa4, 0x24, 0x60, 0xff, 0xff, 0xff       // jmp qword ptr [rsp - 160]
 .globl X86_SYM(x86_64_shadow_restore_end)
 X86_SYM(x86_64_shadow_restore_end):
 
@@ -103,6 +108,7 @@ X86_SYM(x86_64_shadow_interrupt_trampoline):
     xsaveopt64 [r8]
 // A safe point with every guest register in the state (rbx), on the dispatch stack.
 L_x86_safe_point:
+    mov dword ptr [rbx + X86_RUNNING], 0 // out of translated code
     mov X86_ARG1, rbx                    // X86ThreadState *state
     sub rsp, X86_CALL_SPACE
     cld

@@ -1,15 +1,16 @@
 #!/bin/sh
 # Snapshots that cross hosts (runtime/refactor/11-snapshot.md, "跨主机迁移"): a guest frozen by
-# the Linux x86-64 worker goes on in the Windows x64 shadow worker under wine, and one frozen there
+# the Linux x86-64 worker goes on in the Windows x64 worker under wine, and one frozen there
 # goes on in the Linux worker, with its count, its monotonic clock, its pid and tids, its pipes,
 # eventfd, timerfd, epoll instance and a thread blocked in read(), and a signal handler it was in,
 # whose frame keeps the layout of the CPU model it was saved with; and the fake-ip names it
-# resolved. A shared file mapping is refused.
+# resolved; and /dev/shm's files, with a shared mapping of one and an unlinked one still open and
+# mapped. A shared mapping of a host file is refused.
 #
 #   sh tests/migrate/run.sh OUT_DIR
 #
 # Needs an x86-64 Linux host, wine, and zig (ZIG, default: zig on PATH) for the workers and the
-# guest program. The Windows worker is the engine-test build (windows/build_x86_64_shadow.sh
+# guest program. The Windows worker is the engine-test build (windows/build_x86_64.sh
 # --engine-test), which runs the guest without an AppContainer: wine has none.
 #
 # Environment:
@@ -36,7 +37,7 @@ wine=$(command -v "${WINE:-wine}") || { printf 'migrate: wine not found; set WIN
 prefix=${WINEPREFIX:-$out/wineprefix}
 
 sh "$runtime/linux/build.sh" "$out/linux" >"$out/build-linux.log" 2>&1 || { tail -n 30 "$out/build-linux.log" >&2; exit 1; }
-sh "$runtime/windows/build_x86_64_shadow.sh" "$out/windows" --zig "$zig" --engine-test >"$out/build-windows.log" 2>&1 ||
+sh "$runtime/windows/build_x86_64.sh" "$out/windows" --zig "$zig" --engine-test >"$out/build-windows.log" 2>&1 ||
     { tail -n 30 "$out/build-windows.log" >&2; exit 1; }
 # Position-independent: the Windows worker's guest addresses are all in its arena, which a
 # fixed-address program's are not.
@@ -54,7 +55,7 @@ trap 'rm -rf "$guest_dir"' EXIT
 linux_worker=$out/linux/elfrun-linux
 # Wine sees the Linux file system as drive Z:.
 windows_path() { printf 'Z:%s' "$1" | tr / '\\'; }
-windows_worker=$(windows_path "$out/windows/elfrun-shadow-engine-test.exe")
+windows_worker=$(windows_path "$out/windows/elfrun-engine-test.exe")
 on_wine() { env -i HOME="$HOME" PATH=/usr/bin:/bin WINEPREFIX="$prefix" WINEDEBUG=-all "$wine" "$windows_worker" "$@"; }
 
 passed=0
@@ -136,7 +137,7 @@ check_counter() { # name
 check_state() { # name
     for line in 'thread read 9: unblocked' 'pipe held 10: held bytes' 'epoll 1 0x5eed' 'eventfd 7' 'timerfd fired' \
             'hostname continued' 'socket reset, port free' \
-            'shared kept' 'shared after fork' 'robust list kept' PASSED; do
+            'signalfd 12' 'directory kept' 'shared kept' 'shared after fork' 'robust list kept' PASSED; do
         if ! grep -qx -- "$line" "$out/$1.out"; then
             fail_case "$1" "no line \"$line\""
             return
@@ -229,6 +230,35 @@ else
     fail_case "$name" "the Windows worker wrote no snapshot"
 fi
 
+# /dev/shm's files (SNAPSHOT_TMPFS): the restoring worker's /dev/shm gets them, and the shared
+# mappings and open files of them are theirs again.
+check_shm() { # name
+    if grep -qx PASSED "$out/$1.out"; then
+        passed=$((passed + 1))
+        printf '%s: ok\n' "$1"
+    else
+        fail_case "$1" "no line \"PASSED\""
+    fi
+}
+
+name=linux-to-windows-shm
+rm -f "$guest_dir/$name.go"
+if freeze_linux "$name" ready "$linux_worker" "$guest_dir/snapshot" shm "$guest_dir/$name.go"; then
+    touch "$guest_dir/$name.go"
+    restore_windows "$name" --mount "$root" && check_shm "$name"
+else
+    fail_case "$name" "the Linux worker wrote no snapshot"
+fi
+
+name=windows-to-linux-shm
+rm -f "$guest_dir/$name.go"
+if freeze_windows "$name" ready --mount "$root" "$(windows_path "$guest_dir/snapshot")" shm "$guest_dir/$name.go"; then
+    touch "$guest_dir/$name.go"
+    restore_linux "$name" && check_shm "$name"
+else
+    fail_case "$name" "the Windows worker wrote no snapshot"
+fi
+
 # The instance's fake-ip names (DNS_MAP): the egress is a SOCKS5 server that is never reached, since
 # the guest only resolves names. A restore without the rules is refused.
 egress=socks5://127.0.0.1:9
@@ -265,7 +295,7 @@ name=windows-shared-file
 if freeze_windows "$name" 'count 5' --mount "$root" "$(windows_path "$guest_dir/snapshot")" mapped "$guest_dir/$name.map"
 then
     fail_case "$name" "the Windows worker took a snapshot of a shared file mapping"
-elif ! grep -q 'a shared file mapping at 0x[0-9a-f]*: shared file mappings are not saved' "$out/$name-run.err"; then
+elif ! grep -q 'a shared file mapping at 0x[0-9a-f]*: only shared mappings of tmpfs files are saved' "$out/$name-run.err"; then
     fail_case "$name" "the Windows worker's refusal does not say why"
 elif ! grep -qx done "$out/$name-run.out"; then
     fail_case "$name" "the guest did not go on after the refusal"

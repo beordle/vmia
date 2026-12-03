@@ -590,9 +590,9 @@ static int restore_flags(int fd, uint32_t flags) {
     return (int)result_of(fcntl(fd, F_SETFL, host));
 }
 
-static int stream_restore(KernelSnapshotRestore *restore, SnapshotReader *in, GuestFdResource *out) {
+static int stream_restore(KernelSnapshotRestore *restore, uint32_t version, SnapshotReader *in, GuestFdResource *out) {
     KernelSnapshotHostStream stream;
-    if (kernel_snapshot_get_host_stream(in, &stream)) return -LINUX_EINVAL;
+    if (kernel_snapshot_get_host_stream(in, version, &stream)) return -LINUX_EINVAL;
     int fd = fcntl((int)stream.stream, F_DUPFD_CLOEXEC, 3);
     if (fd < 0)
         return kernel_snapshot_fail(restore->message, sizeof(restore->message), -LINUX_EBADF,
@@ -621,9 +621,9 @@ static void pipe_release(void *object) {
     free(pipe);
 }
 
-static int pipe_restore(KernelSnapshotRestore *restore, SnapshotReader *in, GuestFdResource *out) {
+static int pipe_restore(KernelSnapshotRestore *restore, uint32_t version, SnapshotReader *in, GuestFdResource *out) {
     KernelSnapshotHostPipe record;
-    if (kernel_snapshot_get_host_pipe(in, &record)) return -LINUX_EINVAL;
+    if (kernel_snapshot_get_host_pipe(in, version, &record)) return -LINUX_EINVAL;
     RestoredPipe *pipe = kernel_snapshot_object(restore, record.pipe);
     if (!pipe) {
         if (!(pipe = malloc(sizeof(*pipe)))) return -LINUX_ENOMEM;
@@ -656,8 +656,8 @@ static int pipe_restore(KernelSnapshotRestore *restore, SnapshotReader *in, Gues
 }
 
 const KernelSnapshotFileKind host_file_snapshot_kinds[2] = {
-    {KERNEL_SNAPSHOT_FILE_HOST_STREAM, stream_restore, NULL},
-    {KERNEL_SNAPSHOT_FILE_HOST_PIPE, pipe_restore, NULL},
+    {KERNEL_SNAPSHOT_FILE_HOST_STREAM, KERNEL_SNAPSHOT_HOST_STREAM_VERSION, stream_restore, NULL},
+    {KERNEL_SNAPSHOT_FILE_HOST_PIPE, KERNEL_SNAPSHOT_HOST_PIPE_VERSION, pipe_restore, NULL},
 };
 
 const KernelFileOps host_file_ops = {
@@ -720,6 +720,11 @@ int host_open_flags(uint64_t kflags) {
     if (kflags & KOPEN_CREAT) flags |= O_CREAT;
     if (kflags & KOPEN_EXCL) flags |= O_EXCL;
     if (kflags & KOPEN_NOCTTY) flags |= O_NOCTTY;
+#ifdef __linux__
+    // Which session a terminal controls is the process table's (core/sys_process.h, "Terminals"):
+    // the host's sessions never get one from the guest.
+    flags |= O_NOCTTY;
+#endif
     if (kflags & KOPEN_TRUNC) flags |= O_TRUNC;
     if (kflags & KOPEN_APPEND) flags |= O_APPEND;
     if (kflags & KOPEN_NONBLOCK) flags |= O_NONBLOCK;

@@ -7,9 +7,11 @@
 //
 //   shadow  guest code is translated block by block and runs from a code bank; system calls
 //           and the FS base are the translator's
-//   aot     the same, with the program's code translated before it starts, or read back from the
-//           translation cache (engine/shadow/x86_64_image.c); later code, such as a JIT's, is
-//           translated as the shadow engine does
+//   aot     the same, with each image's code (the program's, its libraries') read back from the
+//           translation cache (engine/shadow/x86_64_image.c) when it is mapped, or translated whole
+//           on a host thread of the engine's while the guest goes on as with the shadow engine, and
+//           installed when done; later code, such as a JIT's, is translated as the shadow engine
+//           does. aot-wait has the guest wait for each image's translation instead.
 //
 // Both keep guest code and data at the guest's own addresses and enforce an instruction policy
 // (arch/x86_64/insn_policy.h); the kernel layer behind the LinuxSyscallHandler is the same for both.
@@ -132,6 +134,10 @@ typedef struct {
     // In the handler of LINUX_KICK_SIGNAL on the kicked thread, with the handler's ucontext_t:
     // sends the thread on toward its safe point from where the signal interrupted it.
     void (*interrupted)(LinuxGuestThread *thread, void *context);
+    // The process is about to end (its last thread, or exit_group), with no lock held: what the
+    // engine still does for later runs (images it translates for the cache) is finished, here or
+    // in a process apart.
+    void (*finish)(void);
 } LinuxEngine;
 
 extern const LinuxEngine linux_shadow_engine;

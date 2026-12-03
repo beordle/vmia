@@ -68,7 +68,8 @@ static KernelMount *mount_host(WindowsMounts *mounts, KernelFiles *files) {
 
 static KernelMount *mount_root(WindowsMounts *mounts, KernelFiles *files) {
     if (host_root(mounts)) return mount_host(mounts, files);
-    if ((!mounts->rootfs || (mounts->rootfs_writable && !mounts->rootfs_upper)) && kernel_tmpfs_init(&mounts->empty_root))
+    if ((!mounts->rootfs || (mounts->rootfs_writable && !mounts->rootfs_upper)) &&
+        kernel_tmpfs_attach(&mounts->empty_root, NULL, "/"))
         return NULL;
     if (!mounts->rootfs)
         return kernel_files_mount(files, "/", &kernel_tmpfs_ops, &mounts->empty_root, (KernelFsNode){0}, 0);
@@ -90,6 +91,19 @@ static KernelMount *mount_root(WindowsMounts *mounts, KernelFiles *files) {
     if (kernel_overlayfs_init(&mounts->overlay, upper, &image, 1)) return NULL;
     return kernel_files_mount(files, "/", &kernel_overlayfs_ops, &mounts->overlay,
                               kernel_overlayfs_root(&mounts->overlay), 0);
+}
+
+int windows_mounts_join(WindowsMounts *mounts, struct Instance *instance) {
+    int error = kernel_vfs_join(&mounts->vfs, instance);
+    if (!error && mounts->empty_root.store) error = kernel_tmpfs_attach(&mounts->empty_root, instance, "/");
+    return error;
+}
+
+KernelTmpFs *windows_mounts_tmpfs(WindowsMounts *mounts, const char *name) {
+    KernelTmpFs *candidates[] = {&mounts->vfs.shm, &mounts->vfs.tmp, &mounts->empty_root};
+    for (size_t index = 0; index < sizeof(candidates) / sizeof(candidates[0]); ++index)
+        if (candidates[index]->store && !strcmp(kernel_tmpfs_name(candidates[index]), name)) return candidates[index];
+    return NULL;
 }
 
 const char *windows_mounts_mount(WindowsMounts *mounts, KernelFiles *files, GuestFdTable *table, GuestMachine machine,

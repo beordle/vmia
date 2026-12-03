@@ -711,8 +711,11 @@ What the implementation settled:
 - **Check `U`.** (`M` went to the cross-host snapshot check, `tests/migrate`.) It runs in
   check_build's second stage, beside `L`, `S`, `N` and `M`. The two suites run side by side, each
   with a quarter of the CPUs, and each builds its smoke subset for aarch64 after its x86-64 cells;
-  the worker builds under `OUT/U/backends` are taken in turns (a file lock). The full matrix stays
-  opt-in: `nightly.sh`.
+  the worker builds under `OUT/U/backends` are taken in turns (a file lock). `U` is in `--full`
+  (CI, and merges into the main branch), not in the development level (`--all-quick`): a cold run
+  builds both suites, which takes minutes. The default level picks it when `tests/external/`,
+  `tests/elf-runtime/backends.py` or `suite.py` changed. The full matrix stays opt-in:
+  `nightly.sh`.
 - **Expectations.** In a run narrowed by `--subset` or `--case`, entries that match none of the
   selected cases are not reported stale; the full run checks them, and `--update-expectations` on
   a full run removes them. `--update-expectations` writes `<binary>:*` when every case of a gVisor

@@ -26,7 +26,7 @@ sh tests/external/nightly.sh work/nightly
 
 `net.udp-arm64` 在 IPv4 和 IPv6 回环上检查连接和无连接 UDP、来源地址、截断、窥视、零长度报文和非阻塞返回。 `app.claude-install-arm64` 另走真实公网。它让客机解析下载域名，用带 CA 校验的原版 Alpine curl 获取官方脚本，再让原版 Bash 执行安装。在宿主侧核对已安装 ELF 的大小和 SHA-256，最后重启实例并通过客机启动器运行 `--version`。测试使用临时的可写 `$HOME`。
 
-准备 Alpine 3.21.3 ARM64 rootfs，加入 Bash、curl、CA 证书，以及与 `libssl3` 和 `libcrypto3` 同版本的 `openssl-dbg`。可安装 zstd 以覆盖官方脚本的压缩下载分支。这些工具仍在客机中执行。
+准备 Alpine 3.21.3 ARM64 rootfs，加入 Bash、curl 和 CA 证书。可安装 zstd 以覆盖官方脚本的压缩下载分支。这些工具仍在客机中执行。
 
 ```sh
 python3 tests/elf-runtime/suite.py --backend macos-runtime --rootfs "$rootfs" \
@@ -38,7 +38,7 @@ python3 tests/elf-runtime/suite.py --backend macos-runtime --rootfs "$rootfs" \
 
 ## Claude Code 交互启动基准
 
-`claude_startup.py` 为每次启动创建同等大小的空项目、独立配置和同尺寸 PTY。计时从启动进程开始，分别记首个输出、提示符和界面回显未提交的测试文字。测试凭据只指向回环端点。对照两份同版本的原版二进制，并用启用了 Alpine rootfs profile 的 macOS worker。
+`claude_startup.py` 为每次启动创建同等大小的空项目、独立配置和同尺寸 PTY。计时从启动进程开始，分别记首个输出、提示符和界面回显未提交的测试文字。测试凭据只指向回环端点。对照两份同版本的原版二进制，客机一侧用 macOS worker。
 
 ```sh
 python3 tests/elf-runtime/claude_startup.py --mode native --mode dbt \
@@ -51,8 +51,6 @@ python3 tests/elf-runtime/claude_startup.py --mode native --mode dbt \
 加上 `--cpu-time` 可以在首次输入回显后记录 Claude 主进程或客机主 worker 的累计 CPU 时间。子进程单独消耗的 CPU 时间不计入该字段。
 
 ## 固定地址 ELF 与原版 Claude Code
-
-`loader.native-rebase-arm64` 对照同一份静态 `ET_EXEC` 的两种链接产物。保留静态重定位时直接修补代码和数据指针所在的槽位。裁掉重定位时，验证构造表修补、旧地址间接跳转、索引加载和单寄存器及成对访存的写回。测试还覆盖成对写入跨进只读页时的 Linux 退出状态、独立入口和实例入口。
 
 `loader.fixed-arm64` 检查 `ET_EXEC` 的绝对指针、`AT_ENTRY`、低地址 syscall 缓冲区以及 `mprotect` 后的写入故障。macOS 用例同时验证宿主 SVC 指令被拦截，并检查 worker 的 App Sandbox 签名。 `app.claude-version-arm64` 校验官方 Linux ARM64 musl ELF 的 SHA-256，运行 `--version`，要求 stdout 精确匹配版本、stderr 为空且退出状态为 0。 [固定 ELF 源码](fixtures/fixed_exec_aarch64.S)
 
@@ -105,11 +103,8 @@ python3 tests/elf-runtime/suite.py --backend macos-runtime --rootfs "$rootfs" \
 | `rewrite.generated-code-x86-64` | 匿名页从 RW 切为 RX，执行得到 41。改写并重新发布得到 42。相邻页撤销权限后丢弃，恢复读写时读到零，并保留原有的执行页 | x86-64 Linux 和 Windows worker |
 | `fd.epoll-eventfd-x86-64` | 跨线程唤醒、超时、管道可读和关闭、FD 复用，以及 eventfd 的计数和阻塞语义 | x86-64 Linux 和 Windows worker |
 | `node.version-x86-64`、`node.eval-x86-64`、`node.v8-jit-x86-64` | 原版 Alpine Node 版本号、默认模式求值退出、TurboFan 优化日志、Wasm 返回 42，以及 JIT 和 jitless 热循环计时 | 带 `--nodejs` 配置和 x86-64 rootfs 的 Windows worker |
-| `rewrite.jit-alias-macos` | 从 RW 地址改写，从逻辑 RX 地址执行，结果从 41 变成 42。同一个宿主页里的相邻 4 KiB 槽继续命中缓存 | macOS ARM64 签名 worker，16 KiB 宿主页 |
-| `rewrite.jit-cross-thread-macos` | 两个 pthread 交替发布，执行线程验证 200 个版本。每次写入触发一次保护故障，相邻槽保持一次发布 | macOS ARM64 签名 worker，16 KiB 宿主页 |
-| `rewrite.elf-jit-alias-aarch64` | AArch64 Linux ELF 用 `memfd_create`、`dup` 和 `mmap` 建立 RW/RX 别名。检查 1、2 和跨 4 KiB 边界的 8 字节存储、代码更新及 RX 写保护 | macOS worker，ARM64 Linux 对照 |
-| `rewrite.elf-jit-inflight-aarch64` | ELF 的 `clone` 子线程卡在版本 41，父线程先发布并执行 42，子线程随后仍返回 41。继续交替发布 600 个版本并检查槽回收 | macOS worker |
-| `rewrite.elf-jit-hot-aarch64` | 同一个 ELF 分别走分派桩和强制取指故障，各计时 65,536 次调用。检查改写前后值、精确的取指陷出数和热循环耗时 | macOS worker |
+| `rewrite.elf-jit-alias-aarch64` | AArch64 Linux ELF 用 `memfd_create`、`dup` 和 `mmap` 建立 RW/RX 别名。检查 1、2 和跨 4 KiB 边界的 8 字节存储、经 RX 别名看到的代码更新及 RX 写保护 | macOS worker（影子引擎），ARM64 Linux 对照 |
+| `rewrite.elf-jit-inflight-aarch64` | ELF 的 `clone` 子线程卡在版本 41，父线程先改写并执行 42，子线程随后仍返回 41。继续交替改写 600 个版本 | macOS worker（影子引擎） |
 | `thread.tls-x86-64` | 通过 `ARCH_SET_FS` 切换 TLS 块，检查 `ARCH_GET_FS`、正负偏移和 `fs:` 读写 | Windows worker 和 Linux x86-64 对照 |
 | `thread.clone-tls-x86-64` | 两个线程分别保存 TLS，检查 `CLONE_SETTLS` 和父子 TID 写入。私有 futex 只接受对应模式的唤醒，线程退出清 TID 后唤醒非私有等待 | Windows worker 和 Linux x86-64 对照 |
 | `core.fd-table` | 验证同一打开文件描述的多个 FD、独立的 `CLOEXEC`、保留引用时复用 FD 编号，以及最后一份引用释放后关闭资源 | macOS 和 Linux |
@@ -157,7 +152,7 @@ python tests/elf-runtime/suite.py --backend windows-runtime --windows-dir work/w
 python3 tests/elf-runtime/suite.py --backend macos-runtime --control-dir work
 ```
 
-加入 `--rootfs` 会构建 Alpine 3.21.3 AArch64 的改写配置，再用原版 BusyBox 和 musl 跑 shell、管道和根目录用例。原生 Linux 可以在有 `chroot` 权限的测试环境里加 `--linux-chroot`，使用同一份解包目录对照。
+加入 `--rootfs` 会用 Alpine 3.21.3 AArch64 的原版 BusyBox 和 musl 跑 shell、管道和根目录用例。原生 Linux 可以在有 `chroot` 权限的测试环境里加 `--linux-chroot`，使用同一份解包目录对照。
 
 ```sh
 python3 tests/elf-runtime/suite.py --backend macos-runtime --control-dir work \
@@ -219,16 +214,9 @@ python3 tests/elf-runtime/suite.py --backend linux-native \
 
 省略 `--fd-events-elf` 时，测试会从共享源码构建 ELF。当前用例在签名的 macOS worker 和原生 ARM64 Linux 各通过 30 轮。 [夹具源码](fixtures/fd_events.c)
 
-### macOS syscall 入口桩和原版 Node/V8
+### 原版 Node/V8
 
-`syscall.veneer-aarch64` 用同一个真实 Linux ELF 跑两种 `getpid` 调用点，各执行 50,000 次。入口桩热循环只有 4 次用于校验和退出的信号分派，信号路径共 50,004 次。Apple Silicon macOS 26.0.1 上 10 轮中位耗时约为 2.7 ns 和 8.2 µs 每次。计时包含循环和校验指令，测量范围是这个 ELF 的 syscall 调用点。回归断言分派次数、寄存器与条件标志、不同 syscall 号的回退、fork 后的 PID，以及独立的随机数和时钟检查。
-
-```sh
-python3 tests/elf-runtime/suite.py --backend macos-runtime \
-  --case syscall.veneer-aarch64 --repeat 10 --json /tmp/elf-syscall.json
-```
-
-Node 用例需要原版 Alpine 3.21.3 AArch64 rootfs，再装入 `nodejs-22.23.5-r0` 及依赖。macOS 构建还需要与 rootfs 内 `libcrypto.so.3` 匹配的 `openssl-dbg`，本轮在 rootfs 副本中使用 Alpine 签名的 OpenSSL 3.3.7-r2 软件包。两端使用相同的 `/usr/bin/node`，报告记录其 SHA-256。
+Node 用例需要原版 Alpine 3.21.3 AArch64 rootfs，再装入 `nodejs-22.23.5-r0` 及依赖。两端使用相同的 `/usr/bin/node`，报告记录其 SHA-256。
 
 ```sh
 python3 tests/elf-runtime/suite.py --backend macos-runtime --rootfs "$rootfs" \
@@ -243,7 +231,7 @@ sudo python3 tests/elf-runtime/suite.py --backend linux-native --linux-chroot --
 
 ### Alpine Python3
 
-在对应架构的 Alpine 3.21.3 rootfs 安装原版 `python3`。macOS 还需要与 `libcrypto3`、`libssl3` 同构建版本的 `openssl-dbg`。回归使用 Alpine CPython 3.12，报告记录实际运行的 ELF SHA-256。
+在对应架构的 Alpine 3.21.3 rootfs 安装原版 `python3`。回归使用 Alpine CPython 3.12，报告记录实际运行的 ELF SHA-256。
 
 ```sh
 python3 tests/elf-runtime/suite.py --backend macos-runtime --rootfs "$arm64_rootfs" \
@@ -287,17 +275,6 @@ Linux 对照使用 `--backend linux-native --linux-chroot --rootfs "$rootfs"`。
 | P1 图形 | 先让 SDL/EGL 小程序创建窗口、呈现一帧、处理尺寸变化和退出事件。记录画面校验和以及每帧的跨边界次数 | 用客机图形协议和宿主图形后端连接，单独验证缓冲区所有权、同步和复制开销 |
 
 当前 red zone 探针在 Linux 对照和 CrossOver 通过。原生 Windows 与异步恢复是下一阶段的判定条件。JIT 探针在 Linux 对照通过，CrossOver 在第一次 `mprotect(RX)` 返回错误。
-
-### macOS JIT 双映射和跨线程失效
-
-```sh
-python3 tests/elf-runtime/suite.py --backend macos-runtime \
-  --case rewrite.jit-alias-macos --case rewrite.jit-cross-thread-macos --repeat 20
-```
-
-这两个用例通过 `ELFRUN_BUILD_JIT_PROBE=1` 启用 `--jit-probe` 入口，保留最初的宿主机制对照。这个入口直接运行 [原型夹具](fixtures/jit_alias_macos.c)，在两个宿主 pthread 上测试已知的 AArch64 指令和显式提交的 32 位写入。
-
-两个逻辑地址映射同一个匿名后备对象。RX 地址在宿主上是只读数据，翻译出的指令从独立的 `MAP_JIT` 区执行。首次发布后，worker 对整个 16 KiB 写别名加保护。受控写入触发宿主保护故障，worker 按后备对象中的 4 KiB 偏移推进对应版本，再暂时恢复写权限完成写入。执行入口只重发版本落后的槽，并同步指令缓存。原型用一把锁串行化改写、发布和短函数执行，便于验证版本和在途代码的生命周期。
 
 ### 真实 Linux ELF 的 JIT 失效和执行租约
 
@@ -393,21 +370,12 @@ python3 tests/elf-runtime/suite.py --backend linux-native \
 
 ```sh
 python3 tests/elf-runtime/suite.py --backend macos-runtime \
-  --case rewrite.elf-jit-alias-aarch64 --case rewrite.elf-jit-inflight-aarch64 \
-  --case rewrite.elf-jit-hot-aarch64 --repeat 10 --json work/macos-elf-jit-fast-results.json
+  --case rewrite.elf-jit-alias-aarch64 --case rewrite.elf-jit-inflight-aarch64 --repeat 10
 ```
 
-[ELF 夹具](fixtures/jit_alias_aarch64.S) 走常规的 `elfrun run`。Linux `memfd_create` 在沙箱内获得一个立即解除目录链接的临时文件。两个 guest `MAP_SHARED` 地址用设备号和 inode 匹配后备对象。两个宿主映射都是只读且不可执行，worker 另持有一个 RW 数据映射和同一 `MAP_JIT` arena 里的独立执行槽。
+[ELF 夹具](fixtures/jit_alias_aarch64.S) 走常规的 `elfrun run`。Linux `memfd_create` 在沙箱内获得一个立即解除目录链接的临时文件，`dup` 后两次 `MAP_SHARED` 得到 RW 和 RX 两个 guest 地址。影子引擎从共享的可执行映射翻译代码时，把所有可写的共享映射在宿主上设成只读；对 RW 别名的第一次写入故障，引擎放开保护并丢弃全部共享代码，下一次经 RX 别名执行时重新翻译（[01-engines.md](../../runtime/refactor/01-engines.md)"退役的进度"）。用例只断言 guest 看到的结果：经 RX 调用得到最新写入的代码，跨边界的 8 字节写入两边都生效，写 RX 别名得到 `SIGSEGV`；线程用例里在途的旧版本照常返回，之后的调用看到新版本。x86-64 上同样的情形由 `tests/linux/smoke.c` 的 `code-dual-mapped` 检查。
 
-Darwin 报告写故障后，worker 从保存的 PC 取 `STR` 或 `STUR` 指令，用操作数宽度、基址和立即数还原写入的完整区间。对于跨边界的 8 字节写入，一个故障会让两个 4 KiB 槽同时失效。重放经内部 RW 映射完成，客机可写别名所在的 16 KiB 宿主页继续受保护。测试检查页失效和重新发布日志，也检查 RX 写入、未知存储形式和不受支持的生成代码都会以客机 `SIGSEGV` 退出。
-
-第一次 `memfd_create` 成功后，worker 趁唯一的客机线程还在 syscall 分派中，把可达的静态 `BLR x0` 到 `BLR x29` 改写成分派桩调用。命中时，分派桩在短临界区内取得版本引用，执行 `isb` 后直接调用 `MAP_JIT` 槽，返回时原子释放引用。首次执行和失效后的空入口走原 RX 地址的取指故障。常规间接调用退回原目标，保留输入寄存器和标志。原生 `BR` 和超出直接分支距离的调用通过取指故障路径执行。 [Arm 跨线程指令同步](https://developer.arm.com/community/arm-community-blogs/b/architectures-and-processors-blog/posts/caches-self-modifying-code-working-with-threads)
-
-写入使旧版本脱离入口表，新调用可立刻发布到另一槽。最后一个执行者返回后才回收旧槽。线程用例先预热旧入口，再让子线程从快路径进入。断言包含实际返回值、在途时不同的槽、退役槽复用，以及 602 次发布只有 602 次取指陷出。ARM64 Linux 对照运行双映射和权限用例。
-
-热循环在各代首次执行之后开始计时。快路径整个进程只有 2 次取指陷出，显式使用 `BR` 的对照包含 65,538 次。两组循环从客机硬件计时器读取经过时间，按每调用纳秒写进 JSON。陷出次数是回归判定条件，耗时作为微基准记录。
-
-此入口覆盖一个 16 KiB 共享后备对象、4 KiB 缓存粒度、标量立即数存储和两个受验证的 AArch64 叶函数形式。线程入口覆盖共享地址空间的 `clone` 子集。全局客机页大小和 `AT_PAGESZ` 沿用 16 KiB 宿主设置。
+这些用例在删除原地执行之后还没有在 Apple Silicon 上运行过（[90-known-defects.md](../../runtime/refactor/90-known-defects.md)"原地执行退役之后"）。
 
 ### 同一个 ELF 验收不同访存后端
 

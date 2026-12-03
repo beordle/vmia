@@ -36,13 +36,29 @@ set -- -std=c11 -D_GNU_SOURCE -O1 -g -Wall -Wextra -Werror -UNDEBUG ${CFLAGS:-} 
     -I "$runtime" -I "$here/../../core"
 translator="$(runtime_sources "$runtime" "arch-$arch" | grep -v '\.S$') $runtime/abi/cpu_model.c $runtime/abi/signal_layout.c $runtime/abi/isa_policy.c $runtime/core/sha256.c"
 
+# The translator and the tests compile once each, many at once, through the shared cache of
+# objects (tools/objects.sh); each test links with the translator's objects.
+. "$runtime/tools/objects.sh"
+objects_init "$runtime"
+tests=$(ls "$here"/test_*.c)
+# shellcheck disable=SC2086 # one path per word; paths contain no spaces
+objects_compile "$out/obj" "$cc" "$@" -- $translator $tests >/dev/null || :
+translator_objects=$(for source in $translator; do objects_name "$out/obj" "$source"; done)
+translator_built=1
+for object in $translator_objects; do [ -f "$object" ] || translator_built=0; done
+
 passed=0
 failed=
-for test in "$here"/test_*.c; do
+for test in $tests; do
     name=$(basename "$test" .c)
+    object=$(objects_name "$out/obj" "$test")
+    rm -f "$out/$name.build.log"
     # shellcheck disable=SC2086 # one path per word; paths contain no spaces
-    if ! "$cc" "$@" "$test" $translator -o "$out/$name" 2>"$out/$name.build.log"; then
-        sed 's/^/    /' "$out/$name.build.log"
+    if [ "$translator_built" = 0 ] || [ ! -f "$object" ] ||
+            ! "$cc" "$object" $translator_objects -o "$out/$name" 2>"$out/$name.build.log"; then
+        # shellcheck disable=SC2086
+        objects_failed "$out/obj" $translator "$test" | sed 's/^/  /'
+        sed 's/^/    /' "$out/$name.build.log" 2>/dev/null || :
         printf '%s: build FAILED\n' "$name"
         failed="$failed $name"
         continue

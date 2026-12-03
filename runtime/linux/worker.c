@@ -7,7 +7,7 @@
 // ELFRUN_CONTROL names a FIFO on which the worker takes commands, such as "snapshot FILE"; a
 // snapshot continues in another worker with --restore (see "Snapshots" below).
 //
-// ELFRUN_ENGINE=aot|shadow chooses the engine's mode (aot by default); ELFRUN_INSN_POLICY sets
+// ELFRUN_ENGINE=aot|aot-wait|shadow chooses the engine's mode (aot by default); ELFRUN_INSN_POLICY sets
 // what the engine does with host-revealing instructions (x86_insn_policy_parse), for
 // example ELFRUN_INSN_POLICY=cpuid=emulate,rdtsc=emulate,rdrand=forbid; ELFRUN_CPU names the
 // CPU baseline the guest is shown, for example ELFRUN_CPU=x86-64-v2. The engine reads all three
@@ -49,7 +49,9 @@
 // so one that a host signal ends leaves a zombie in the table, not a ghost. Before the first guest
 // process starts, elfrun-linux forks the instance's broker (linux/broker.h), which stays what the
 // caller started: it is the host's child subreaper, so host orphans come to it and it reports
-// them, and it opens one member's descriptors in another (Instance.import_handle).
+// them, and it opens one member's descriptors in another (Instance.import_handle). Each worker has
+// a keeper (linux/host_process.h): a host process in its address space that walks the robust futex
+// lists SIGKILL or a crash of the worker left, which its reaper waits for before it reaps.
 //
 // Signals go through the host: it ignores the ones the guest ignores (route_signal), and its
 // handler posts the others to the kernel (core/sys_signal.h), which carries out default actions
@@ -67,14 +69,17 @@
 
 #include "broker.h"
 #include "engine.h"
+#include "host_process.h"
 #include "memory.h"
 #include "program.h"
+#include "syscall_filter.h"
 #include "../abi/guest_abi.h"
 #include "../abi/x86_64/context.h"
 #include "../core/abi_wire.h"
 #include "../core/clock.h"
 #include "../core/epoll.h"
 #include "../core/errno_map.h"
+#include "../core/fasync.h"
 #include "../core/fs/overlayfs.h"
 #include "../core/futex.h"
 #include "../core/guest.h"
@@ -102,6 +107,7 @@
 #include <limits.h>
 #include <pthread.h>
 #include <linux/futex.h>
+#include <poll.h>
 #include <sched.h>
 #include <semaphore.h>
 #include <setjmp.h>
@@ -112,6 +118,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/auxv.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/random.h>
@@ -131,6 +138,16 @@ enum {
     ARCH_SET_FS = 0x1002,
     ARCH_GET_FS = 0x1003,
     EXIT_WORKER_FAILURE = 125,
+    // Every signal a worker sends a worker (queue_guest_signal) carries the guest's own siginfo:
+    // Linux's layout with the guest's pid and uid, fixed by its sender when it sends, as Linux's
+    // is. The host queues a signal for another process only with a negative si_code, so it goes
+    // as SI_QUEUE, and si_errno holds GUEST_SIGINFO_TAG in its upper half, the guest's code
+    // (biased, for the negative ones) and whether it is for one thread. guest_record undoes it.
+    GUEST_SIGINFO_TAG = 0x4b43,
+    GUEST_SIGINFO_TAG_SHIFT = 16,
+    GUEST_SIGINFO_CODE = 0xfff,
+    GUEST_SIGINFO_BIAS = 0x800,
+    GUEST_SIGINFO_THREAD = 0x1000,
 };
 // The guest's window is [GUEST_BASE, MM_ARENA_END): core/mm.h's arena, where the guest's memory
 // goes unless it names an address, and below it room for fixed-address programs and MAP_FIXED.
@@ -178,6 +195,9 @@ static struct {
     WorkerThread main_thread;
     unsigned live_threads; // the process ends when the last one does
     int test_hooks;        // ELFRUN_TEST_HOOKS=1: the test-only operation (GUEST_TEST_HANDLE) answers
+    // The host's controlling terminal as the table knows it (kernel_terminal_inherit), whose
+    // signals reach only its guest foreground group (catch_signal); 0 when the guest does not have it.
+    uint32_t host_terminal;
 } worker;
 
 static GuestMemory *memory(void) { return &worker.space.memory; }
@@ -194,10 +214,13 @@ static _Noreturn void fail(const char *message) {
 // space's lock (KernelLocks.mm) is linux/memory.h's.
 
 // Guest sockets are host sockets (core/socket.h); those on the guest's own addresses are the
-// instance's loopback network (core/net/loopback.h). Unix domain sockets are not supported yet:
-// their names would be the host's, outside the guest's root.
-static const GuestSockets sockets = {
-    .memory = &worker.space.memory, .files = &worker.files, .unlock = kernel_block_begin_current, .lock = kernel_block_end_current};
+// instance's loopback network (core/net/loopback.h). AF_UNIX sockets are the instance's own, in
+// its shared memory (core/net/unix_socket.h), named in the guest's mounts.
+static const GuestSockets sockets = {.memory = &worker.space.memory,
+                                     .files = &worker.files,
+                                     .kernel_files = &worker.kernel_files,
+                                     .unlock = kernel_block_begin_current,
+                                     .lock = kernel_block_end_current};
 
 static int64_t host_result(int64_t result) { return result < 0 ? -(int64_t)errno : result; }
 
@@ -243,6 +266,15 @@ static int64_t map(const uint64_t args[6]) {
     // The host file holds the pages (a FUSE passthrough open's is its backing file); the guest's
     // open file is what the engine looks at for an ELF image.
     MmSource source = {.host_file = host_file_fd(guest_resource_host_file(file)), .file = file};
+    // A file whose bytes are a memory object (a tmpfs file) maps the object: a memfd.
+    if (source.host_file < 0 && file->ops && file->ops->memory_object) {
+        int64_t handle;
+        uint64_t end = args[5] > UINT64_MAX - args[1] ? UINT64_MAX : args[5] + args[1];
+        uint64_t capacity;
+        int error = file->ops->memory_object(file->metadata, end, &handle, &capacity, &source.object);
+        if (error) return error;
+        source.host_file = handle;
+    }
     if (source.host_file < 0) return -LINUX_ENODEV;
     return linux_memory_map(&worker.space, args, &source);
 }
@@ -361,6 +393,35 @@ static int names_sender(int signal, int code) {
     return code == SI_USER || code == SI_TKILL || code == SI_QUEUE || (signal == SIGCHLD && code > 0);
 }
 
+// What a terminal sends its foreground group: the host's line discipline sends it to the host's,
+// which holds every worker of the instance (core/sys_process.h, "Terminals").
+static int terminal_signal(int signal) {
+    return signal == SIGINT || signal == SIGQUIT || signal == SIGTSTP || signal == SIGWINCH;
+}
+
+// The guest's siginfo of host signal `signal` with `info`, and whether it is for one thread.
+static LinuxSignalfdSiginfo guest_record(int signal, const siginfo_t *info, int *to_thread) {
+    LinuxSigInfo raw; // the host's siginfo_t is Linux's
+    memcpy(&raw, info, sizeof(raw));
+    LinuxSignalfdSiginfo record;
+    uint32_t word = (uint32_t)raw.error;
+    if (raw.code == SI_QUEUE && word >> GUEST_SIGINFO_TAG_SHIFT == GUEST_SIGINFO_TAG) {
+        // A worker's (queue_guest_signal): the guest's siginfo as its sender gave it.
+        raw.code = (int32_t)(word & GUEST_SIGINFO_CODE) - GUEST_SIGINFO_BIAS;
+        raw.error = 0;
+        kernel_siginfo_decode(&raw, &record);
+        *to_thread = (word & GUEST_SIGINFO_THREAD) != 0;
+        return record;
+    }
+    // The host kernel's, or a process's outside the instance: Linux's siginfo, but for the
+    // sender's pid, a host pid, which is the guest's (0 for a process outside the instance).
+    kernel_siginfo_decode(&raw, &record);
+    if (names_sender(signal, info->si_code))
+        record.ssi_pid = (uint32_t)kernel_ptable_pid_of_host(processes(), info->si_pid);
+    *to_thread = info->si_code == SI_TKILL;
+    return record;
+}
+
 // The host's handler for the signals the guest catches: posts them to the kernel, to the thread
 // it was sent to (tkill, tgkill) or the process. Also the handler of kicks, which share the
 // guest's signal 64 (LINUX_KICK_SIGNAL): it sends the kicked thread on toward its safe point.
@@ -376,29 +437,16 @@ static void catch_signal(int signal, siginfo_t *info, void *context) {
         return;
     }
     KernelTask *task = thread ? &worker_thread(thread)->task : NULL;
-    // A SIGCHLD the process table sent (notify_parent) carries the table's own siginfo, with the
-    // guest's pid; its code travels in si_errno, since only a negative si_code can be queued.
-    int notice = signal == SIGCHLD && info->si_code == SI_QUEUE && info->si_errno >= CLD_EXITED &&
-                 info->si_errno <= CLD_CONTINUED;
-    // The host's siginfo is Linux's: its fields go over as they are, but for the sender's pid,
-    // which is the guest's (0 for a process outside the instance).
-    int sent = !notice && names_sender(signal, info->si_code);
-    LinuxSignalfdSiginfo record = {
-        .ssi_signo = (uint32_t)signal,
-        .ssi_errno = notice ? 0 : info->si_errno,
-        .ssi_code = notice ? info->si_errno : info->si_code,
-        .ssi_pid = sent ? (uint32_t)kernel_ptable_pid_of_host(processes(), info->si_pid) : (uint32_t)info->si_pid,
-        .ssi_uid = info->si_uid,
-        .ssi_status = info->si_status,
-        .ssi_utime = (uint64_t)info->si_utime,
-        .ssi_stime = (uint64_t)info->si_stime,
-        .ssi_ptr = (uint64_t)(uintptr_t)info->si_value.sival_ptr,
-        .ssi_int = info->si_value.sival_int,
-        .ssi_tid = (uint32_t)info->si_timerid,
-        .ssi_overrun = (uint32_t)info->si_overrun,
-    };
-    kernel_signal_post(&worker.process, task, info->si_code == SI_TKILL ? HOST_SIGNAL_THREAD : HOST_SIGNAL_PROCESS,
-                       &record);
+    // The host's terminal signals its whole foreground group; the guest's foreground group alone
+    // takes it.
+    if (info->si_code == SI_KERNEL && terminal_signal(signal) &&
+        !kernel_terminal_signal_reaches(&worker.process, worker.host_terminal)) {
+        errno = saved_errno;
+        return;
+    }
+    int to_thread;
+    LinuxSignalfdSiginfo record = guest_record(signal, info, &to_thread);
+    kernel_signal_post(&worker.process, task, to_thread ? HOST_SIGNAL_THREAD : HOST_SIGNAL_PROCESS, &record);
     errno = saved_errno;
 }
 
@@ -446,8 +494,16 @@ static void route_signal(int signal, HostSignalRoute route) {
 }
 
 // The host's default action, which is Linux's: the signal is raised on this thread with it.
-// Returns once the process is continued, when the action was to stop it.
+// Returns once the process is continued, when the action was to stop it. A stop is SIGSTOP's:
+// the host drops SIGTSTP, SIGTTIN and SIGTTOU in a host group it sees as orphaned, which every
+// worker's is when the instance runs as a host session leader's (setsid), whatever the guest's
+// groups are. The kernel decided to stop, and reports the guest's signal (kernel_ptable_stopping).
 static void default_action(int signal) {
+    if (signal == SIGTSTP || signal == SIGTTIN || signal == SIGTTOU) signal = SIGSTOP;
+    if (signal == SIGSTOP) {
+        syscall(SYS_tgkill, getpid(), gettid(), SIGSTOP);
+        return;
+    }
     HostSigaction action = {.handler = SIG_DFL}, previous;
     host_sigaction(signal, &action, &previous);
     uint64_t unblock = UINT64_C(1) << (signal - 1), mask;
@@ -493,32 +549,152 @@ static void interrupt_task(KernelTask *task) { worker.engine->kick(&task_thread(
 
 static const HostThread host_thread = {
     .wait_signal = wait_signal, .signal_posted = signal_posted, .interrupt = interrupt_task};
-// The host's kill, tkill, tgkill, rt_sigqueueinfo and rt_tgsigqueueinfo: the receiver's
-// dispositions route the signal (route_signal), this process's included.
+// Queues the guest's signal `info` for host process `target`, or for its thread `target` of
+// process `group` (GUEST_SIGINFO_TAG). Every guest signal one worker sends a worker goes this way.
+static long queue_guest_signal(HostSignalTarget kind, pid_t target, pid_t group, const LinuxSignalfdSiginfo *info) {
+    LinuxSigInfo queued;
+    kernel_siginfo_encode(info, &queued);
+    queued.code = SI_QUEUE;
+    queued.error = (int32_t)((uint32_t)GUEST_SIGINFO_TAG << GUEST_SIGINFO_TAG_SHIFT | ((uint32_t)(info->ssi_code + GUEST_SIGINFO_BIAS) & GUEST_SIGINFO_CODE) |
+                             (kind == HOST_SIGNAL_THREAD ? GUEST_SIGINFO_THREAD : 0));
+    int signal = (int)info->ssi_signo;
+    if (kind == HOST_SIGNAL_PROCESS) return syscall(SYS_rt_sigqueueinfo, target, signal, &queued);
+    return syscall(SYS_rt_tgsigqueueinfo, group ? group : getpid(), target, signal, &queued);
+}
+
+// The host's side of kill, tkill, tgkill, rt_sigqueueinfo and rt_tgsigqueueinfo: the guest's
+// siginfo, with the sender's guest pid and uid, to the receiver's host identity; its dispositions
+// route the signal (route_signal), this process's included.
 static int64_t send_signal(KernelTask *sender, HostSignalTarget kind, int32_t target, int32_t group,
                            const LinuxSignalfdSiginfo *info) {
     (void)sender;
-    int signal = (int)info->ssi_signo;
-    LinuxSigInfo queued;
-    kernel_siginfo_encode(info, &queued); // the host's siginfo_t is Linux's
-    // rt_sigqueueinfo passes the sender's pid on as it is, and the receiver reads it as a host pid
-    // (catch_signal): the guest pid goes as its host process, 0 for none.
-    KernelPidRecord sender_record;
-    if (names_sender(signal, info->ssi_code))
-        queued.queue.pid = info->ssi_pid && !kernel_ptable_get(processes(), (int32_t)info->ssi_pid, &sender_record)
-                               ? (int32_t)sender_record.host : 0;
-    long result;
-    if (info->ssi_code == LINUX_SI_USER) result = kill(target, signal);
-    else if (info->ssi_code == LINUX_SI_TKILL) result = group ? syscall(SYS_tgkill, group, target, signal) :
-                                                               syscall(SYS_tkill, target, signal);
-    else if (kind == HOST_SIGNAL_PROCESS) result = syscall(SYS_rt_sigqueueinfo, target, signal, &queued);
-    else result = syscall(SYS_rt_tgsigqueueinfo, group, target, signal, &queued);
-    return host_result(result);
+    return host_result(queue_guest_signal(kind, target, group, info));
 }
 
 static const HostProc host_proc = {
     .route_signal = route_signal, .default_action = default_action, .send_signal = send_signal};
-static const Host host_system = {.thread = &host_thread, .proc = &host_proc};
+
+// ---- Signal-driven I/O (core/fasync.h) ---------------------------------------------------------
+//
+// The host kernel watches the files: a file with an owner or O_ASYNC is owned in the host by the
+// worker's watch thread (F_SETOWN_EX, F_OWNER_TID), which gets ASYNC_SIGNAL with the host
+// descriptor and the band for each change while O_ASYNC is set (F_SETSIG), SIGIO when the host's
+// queue of them overflowed, and SIGURG for out-of-band data on a socket. It blocks them all and
+// takes them with sigwaitinfo, under the process's FD locks, and core sends the guest's signals.
+// sigwaitinfo also takes one of those numbers sent to the process (a guest's kill, or core's own
+// signal-driven I/O, which send_signal queues): the watch thread posts it to a guest thread that
+// does not block it. A fork child's thread starts as one of its files is watched; the files it
+// inherited stay the parent's to watch until then.
+
+enum { ASYNC_SIGNAL = 63 };
+
+static struct {
+    pthread_mutex_t lock;
+    pid_t tid; // the watch thread's host tid, 0 before it starts
+    sem_t started;
+} async_watch = {.lock = PTHREAD_MUTEX_INITIALIZER};
+
+// The watch thread's task: not one of the process's threads, but it holds the FD locks as one.
+static KernelTask async_task = {.process = &worker.process};
+
+// The host descriptor of a host file or a socket; -1 for anything else.
+static int async_host_fd(const GuestFdResource *resource) {
+    int fd = host_file_fd(resource);
+    if (fd < 0 && guest_socket_resource(*resource)) fd = (int)guest_socket_handle(*resource);
+    return fd;
+}
+
+static int same_host_fd(const GuestFdResource *resource, void *context) {
+    return async_host_fd(resource) == *(const int *)context;
+}
+
+// A socket with out-of-band data waiting (POLLPRI): what SIGURG was for.
+static int has_urgent_data(const GuestFdResource *resource, void *context) {
+    (void)context;
+    struct pollfd urgent = {.fd = async_host_fd(resource), .events = POLLPRI};
+    return guest_socket_resource(*resource) && urgent.fd >= 0 && poll(&urgent, 1, 0) == 1 && (urgent.revents & POLLPRI);
+}
+
+static void *async_main(void *argument) {
+    (void)argument;
+    sigset_t wanted;
+    sigemptyset(&wanted);
+    sigaddset(&wanted, ASYNC_SIGNAL);
+    sigaddset(&wanted, SIGIO);
+    sigaddset(&wanted, SIGURG);
+    kernel_current = &async_task;
+    async_watch.tid = gettid();
+    sem_post(&async_watch.started);
+    for (;;) {
+        siginfo_t info;
+        int signal = sigwaitinfo(&wanted, &info);
+        if (signal < 0) continue;
+        // One sent to the process, which a thread in sigwaitinfo takes as well as one sent to it:
+        // the guest's, posted to a thread that does not block it, as the host would have given it.
+        if (info.si_code <= 0) {
+            int to_thread;
+            LinuxSignalfdSiginfo record = guest_record(signal, &info, &to_thread);
+            kernel_lock_acquire(&async_task, KSYS_LOCK_SIGNAL);
+            KernelTask *receiver = worker.process.tasks;
+            for (KernelTask *task = worker.process.tasks; task; task = task->next_task)
+                if (!(task->signal_mask & (UINT64_C(1) << (signal - 1)))) {
+                    receiver = task;
+                    break;
+                }
+            kernel_signal_post(&worker.process, receiver, HOST_SIGNAL_PROCESS, &record);
+            kernel_lock_release(&async_task);
+            continue;
+        }
+        kernel_lock_acquire(&async_task, KSYS_LOCK_FD);
+        if (signal == ASYNC_SIGNAL) {
+            int fd = info.si_fd;
+            kernel_fasync_ready(&async_task, &worker.files, same_host_fd, &fd, info.si_code, info.si_band);
+        } else if (signal == SIGURG) {
+            kernel_fasync_urgent(&async_task, &worker.files, has_urgent_data, NULL);
+        } else {
+            kernel_fasync_overflow(&async_task, &worker.files);
+        }
+        kernel_lock_release(&async_task);
+    }
+    return NULL;
+}
+
+// The watch thread's tid, which it starts with every signal blocked; 0 when it cannot.
+static pid_t async_thread(void) {
+    pthread_mutex_lock(&async_watch.lock);
+    if (!async_watch.tid) {
+        sigset_t all, previous;
+        sigfillset(&all);
+        pthread_sigmask(SIG_SETMASK, &all, &previous);
+        pthread_t thread;
+        pthread_attr_t attributes;
+        pthread_attr_init(&attributes);
+        pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
+        sem_init(&async_watch.started, 0, 0);
+        if (!pthread_create(&thread, &attributes, async_main, NULL))
+            while (sem_wait(&async_watch.started) && errno == EINTR) {}
+        pthread_attr_destroy(&attributes);
+        pthread_sigmask(SIG_SETMASK, &previous, NULL);
+    }
+    pid_t tid = async_watch.tid;
+    pthread_mutex_unlock(&async_watch.lock);
+    return tid;
+}
+
+// HostAsync.watch: the watch thread owns the host file, and gets its changes while `async`.
+static int watch_async(const GuestFdResource *resource, int async) {
+    int fd = async_host_fd(resource);
+    if (fd < 0) return -LINUX_ENOTSUP;
+    pid_t tid = async_thread();
+    if (!tid) return -LINUX_EAGAIN;
+    struct f_owner_ex owner = {.type = F_OWNER_TID, .pid = tid};
+    int flags = fcntl(fd, F_GETFL);
+    if (flags < 0 || fcntl(fd, F_SETOWN_EX, &owner) || fcntl(fd, F_SETSIG, ASYNC_SIGNAL)) return -errno;
+    return fcntl(fd, F_SETFL, async ? flags | O_ASYNC : flags & ~O_ASYNC) ? -errno : 0;
+}
+
+static const HostAsync host_async = {.watch = watch_async};
+static const Host host_system = {.thread = &host_thread, .proc = &host_proc, .async = &host_async};
 
 // The guest starts with the host's ignored signals ignored, as a program execve starts does, and
 // the host with the guest's dispositions.
@@ -533,11 +709,6 @@ static void inherit_dispositions(KernelProcess *process) {
 }
 
 // ---- The process table (core/process_table.h) ---------------------------------------------------
-
-static int host_alive(void *context, int64_t host) {
-    (void)context;
-    return !kill((pid_t)host, 0) || errno == EPERM;
-}
 
 static void yield_host(void) { sched_yield(); }
 
@@ -565,17 +736,9 @@ static void notify_parent(void *context, const KernelPidNotice *notice) {
     (void)context;
     syscall(SYS_futex, (uint32_t *)notice->events, FUTEX_WAKE, INT_MAX, NULL, NULL, 0);
     if (!notice->signal || notice->host == getpid() || notice->host <= 0) return;
-    siginfo_t info;
-    memset(&info, 0, sizeof(info));
-    info.si_signo = notice->signal;
-    info.si_code = SI_QUEUE;
-    info.si_errno = notice->info.ssi_code;
-    info.si_pid = (pid_t)notice->info.ssi_pid;
-    info.si_uid = notice->info.ssi_uid;
-    info.si_status = notice->info.ssi_status;
-    info.si_utime = (clock_t)notice->info.ssi_utime;
-    info.si_stime = (clock_t)notice->info.ssi_stime;
-    syscall(SYS_rt_sigqueueinfo, (pid_t)notice->host, notice->signal, &info);
+    LinuxSignalfdSiginfo info = notice->info;
+    info.ssi_signo = (uint32_t)notice->signal;
+    queue_guest_signal(HOST_SIGNAL_PROCESS, (pid_t)notice->host, 0, &info);
 }
 
 // This worker's host children, reaped as they end, stop or continue: what the table learns from
@@ -597,7 +760,7 @@ static void reap_host_children(void *context) {
     for (;;) {
         int status;
         struct rusage usage;
-        pid_t pid = wait4(-1, &status, WNOHANG | WUNTRACED | WCONTINUED | __WALL, &usage);
+        pid_t pid = linux_reap_child(&worker.instance.instance, &status, &usage);
         if (pid <= 0) break;
         if (WIFSTOPPED(status) || WIFCONTINUED(status))
             kernel_ptable_stopped(processes(), kernel_ptable_pid_of_host(processes(), pid),
@@ -646,12 +809,19 @@ static pid_t fork_host(void) {
 // its pid: the host's signals stay blocked until the child's queues are cleared
 // (kernel_signal_on_fork), so such a signal reaches the child's after that.
 static pid_t fork_child(KernelTask *task, int32_t pid) {
+    // The instance's holders of the files the child inherits (AF_UNIX sockets) count it first.
+    int prepared = kernel_files_fork_prepare(&worker.kernel_files, pid, 0);
+    if (prepared < 0) {
+        errno = -prepared == LINUX_ENFILE ? ENFILE : ENOMEM;
+        return -1;
+    }
     sigset_t all, previous;
     sigfillset(&all);
     pthread_sigmask(SIG_SETMASK, &all, &previous);
     pthread_mutex_lock(&reaper.lock);
     pid_t host = fork_host();
     int error = errno;
+    if (host < 0) kernel_files_fork_prepare(&worker.kernel_files, pid, 1);
     if (!host) {
         pthread_mutex_init(&reaper.lock, NULL);
         pthread_cond_init(&reaper.forked, NULL);
@@ -676,12 +846,20 @@ static pid_t fork_child(KernelTask *task, int32_t pid) {
     return host;
 }
 
-static const KernelProcessTableHost table_host = {
-    .yield = yield_host, .alive = host_alive, .wait = wait_children, .collect = reap_host_children,
-    .notify = notify_parent};
+// The table's own signals (a terminal's, a hangup's), as the kernel sends them: SI_KERNEL, from
+// nobody. Called by the workers and the broker alike.
+static void send_kernel_signal(void *context, int64_t host, int signal) {
+    (void)context;
+    LinuxSignalfdSiginfo info = {.ssi_signo = (uint32_t)signal, .ssi_code = SI_KERNEL};
+    queue_guest_signal(HOST_SIGNAL_PROCESS, (pid_t)host, 0, &info);
+}
 
-// Instance.open_handle: a descriptor is a host file as it is; its own status flags say how it
-// reads and writes, so `kflags` adds nothing.
+static const KernelProcessTableHost table_host = {
+    .yield = yield_host, .alive = linux_host_alive, .wait = wait_children, .collect = reap_host_children,
+    .notify = notify_parent, .signal = send_kernel_signal};
+
+// Instance.open_handle (FUSE passthrough, a host file received in SCM_RIGHTS): a descriptor is a
+// host file as it is; its own status flags say how it reads and writes, so `kflags` adds nothing.
 static int open_handle(Instance *instance, int64_t handle, uint64_t kflags, GuestFdResource *out) {
     (void)instance;
     (void)kflags;
@@ -695,11 +873,15 @@ static void open_instance(void) {
         mmap(NULL, sizeof(*shared), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     if (shared == MAP_FAILED) fail("cannot make the process table");
     linux_broker_start(shared, &table_host);
-    if (kernel_local_instance_init(&worker.instance, shared, 0, &table_host, NULL)) fail("cannot open the process table");
+    if (kernel_local_instance_init(&worker.instance, shared, 0, &table_host, kernel_wake_host(), NULL)) fail("cannot open the process table");
     worker.instance.instance.import_handle = linux_broker_import;
+    worker.instance.instance.hold_handle = linux_broker_hold;
+    worker.instance.instance.fetch_handle = linux_broker_fetch;
+    worker.instance.instance.release_handle = linux_broker_release;
     worker.instance.instance.open_handle = open_handle;
     worker.process.instance = &worker.instance.instance;
     worker.process.futex_words = &host_words;
+    linux_keeper_start(&worker.process);
 }
 
 // ---- Threads and processes ----------------------------------------------------------------------
@@ -773,12 +955,28 @@ static int64_t start_thread(WorkerThread *child) {
     return start.tid;
 }
 
+// The process ends: the engine finishes what it does for later runs first (LinuxEngine.finish).
+static void finish_engine(void) {
+    if (worker.engine->finish) worker.engine->finish();
+}
+
+// The process ends: what it holds of the instance's tmpfs goes first (a host exit closes no guest
+// file), then the engine finishes.
+static _Noreturn void exit_process(int status) {
+    kernel_vfs_exit(&worker.vfs);
+    finish_engine();
+    _exit(status);
+}
+
 // The calling guest thread ends. The last thread to end ends the process.
 static _Noreturn void exit_thread(LinuxGuestThread *thread, int status) {
     KernelTask *task = &worker_thread(thread)->task;
     kernel_lock_acquire(task, KSYS_LOCK_ALL);
     kernel_task_exit(task); // its robust list first, as Linux's mm_release
-    if (worker.live_threads == 1) _exit(status);
+    if (worker.live_threads == 1) {
+        kernel_lock_release(task);
+        exit_process(status);
+    }
     --worker.live_threads;
     kernel_task_unlink(task);
     // CLONE_CHILD_CLEARTID: what pthread_join waits on, woken as Linux does (a shared futex).
@@ -840,8 +1038,12 @@ static void become_child_process(KernelTask *task, int32_t pid) {
     task_thread(task)->guest.tid = (uint32_t)gettid();
     worker.live_threads = 1;
     kernel_task_alone(task);
-    linux_broker_watch(); // threads do not survive fork
+    linux_broker_watch(); // threads do not survive fork, nor does the keeper
+    linux_keeper_start(&worker.process);
+    async_watch.tid = 0;
+    pthread_mutex_init(&async_watch.lock, NULL);
     kernel_vfork_forget(&worker.process, free);
+    kernel_local_instance_forked(&worker.instance);
     kernel_process_forked(task, pid, getpid(), gettid());
     kernel_files_after_fork(&worker.kernel_files, 1);
 }
@@ -1017,7 +1219,7 @@ static void handle_syscall(LinuxGuestThread *thread, GuestSyscall *call) {
         kernel_signal_park(task, call->regs); // a snapshot is being taken (take_snapshot)
     }
     kernel_lock_release(task);
-    if (result.exited == GUEST_EXIT_PROCESS) _exit((int)result.value);
+    if (result.exited == GUEST_EXIT_PROCESS) exit_process((int)result.value);
     if (result.exited == GUEST_EXIT_THREAD) exit_thread(thread, (int)result.value);
 }
 
@@ -1082,8 +1284,37 @@ static void install_standard_streams(void) {
             fail("cannot install the standard streams");
         // The host's controlling terminal is the guest's first session's too (core/sys_process.h,
         // "Terminals"); the host's session and groups stay as they are.
-        if (isatty(fd) && tcgetsid(fd) == getsid(0)) kernel_terminal_inherit(&worker.main_thread.task, &stream);
+        if (isatty(fd) && tcgetsid(fd) == getsid(0) && !worker.host_terminal)
+            worker.host_terminal = kernel_terminal_inherit(&worker.main_thread.task, &stream);
     }
+}
+
+// /dev/tty (KernelDevFs.open_terminal): the guest's controlling terminal `terminal`, a device
+// number as file_terminal (host/posix/host_file.c) gives it. A pseudo-terminal replica opens by
+// its name; any other terminal only when it is the host's own controlling terminal.
+static int open_terminal(uint32_t terminal, uint64_t kflags, KernelOpened *out) {
+    enum { PTS_MAJOR = 136, PTS_MAJORS = 8 };
+    unsigned major_number = (terminal >> 8) & 0xfff, minor_number = (terminal & 0xff) | ((terminal >> 12) & 0xfff00);
+    int flags = host_open_flags(kflags);
+    if (flags < 0) return -LINUX_EINVAL;
+    int fd;
+    if (major_number >= PTS_MAJOR && major_number < PTS_MAJOR + PTS_MAJORS) {
+        char path[32];
+        snprintf(path, sizeof(path), "/dev/pts/%u", (major_number - PTS_MAJOR) * 256 + minor_number);
+        fd = open(path, flags);
+    } else {
+        unsigned device = 0;
+        fd = open("/dev/tty", flags);
+        // TIOCGDEV answers in the kernel's dev_t: 12 bits of major, 20 of minor.
+        if (fd >= 0 && (ioctl(fd, TIOCGDEV, &device) || (device >> 20) != major_number ||
+                        (device & 0xfffff) != minor_number)) {
+            close(fd);
+            return -LINUX_ENXIO;
+        }
+    }
+    if (fd < 0) return errno == ENOENT ? -LINUX_ENXIO : (int)host_result(-1);
+    *out = (KernelOpened){0};
+    return host_file_open(fd, NULL, &kernel_block_hooks, &out->resource);
 }
 
 static int random_bytes(void *buffer, size_t length) {
@@ -1126,7 +1357,10 @@ static void mount_file_systems(void) {
                     KERNEL_VFS_MOUNT_PROC | KERNEL_VFS_MOUNT_DEV | KERNEL_VFS_MOUNT_SYS | KERNEL_VFS_MOUNT_IDENTITY,
                     memory(), &worker.files, random_bytes, process_id, parent_process_id);
     worker.vfs.proc.instance = &worker.instance.instance;
+    worker.vfs.dev.open_terminal = open_terminal;
     if (kernel_vfs_mount(&worker.vfs, files)) fail("cannot mount the kernel's file systems");
+    // /dev/shm is the instance's: every process of it sees the same files.
+    if (kernel_vfs_join(&worker.vfs, &worker.instance.instance)) fail("cannot mount /dev/shm");
     if (dir_fs_init(&worker.devices, "/dev", &kernel_block_hooks)) fail("cannot open the host's /dev");
     worker.host_devices = (KernelMount){
         .prefix = "/dev", .ops = &dir_fs_ops, .fs = &worker.devices, .root = dir_fs_root(&worker.devices)};
@@ -1438,6 +1672,8 @@ static void start_restored_threads(void) {
     worker.main_thread.guest.tid = (uint32_t)gettid();
     worker.live_threads = 1;
     kernel_task_link(&worker.main_thread.task);
+    // The process, then its first thread here, which is not the process's own when that one ended.
+    kernel_ptable_set_host(processes(), worker.process.pid, getpid(), 0);
     kernel_ptable_set_host(processes(), worker.main_thread.task.tid, getpid(), gettid());
     for (size_t i = 1; i < restoring.count; ++i) {
         int32_t tid = restoring.threads[i]->task.tid;
@@ -1447,6 +1683,12 @@ static void start_restored_threads(void) {
     }
     free(restoring.threads);
     restoring.threads = NULL;
+}
+
+// The worker's system call filter (linux/syscall_filter.h), once its setup is done and before the
+// runs.
+static void install_filter(void) {
+    if (linux_syscall_filter_install()) fail("cannot install the system call filter (ELFRUN_UNSAFE_NO_SECCOMP=1 runs without it)");
 }
 
 int main(int argc, char **argv) {
@@ -1501,6 +1743,7 @@ int main(int argc, char **argv) {
         worker.engine = start_engine(&config);
         start_restored_threads();
         start_control();
+        install_filter();
         run_thread(&worker.main_thread, NULL, NULL);
         pthread_exit(NULL);
     }
@@ -1527,6 +1770,7 @@ int main(int argc, char **argv) {
     worker.live_threads = 1;
     kernel_task_link(&worker.main_thread.task);
     start_control();
+    install_filter();
 
     run_thread(&worker.main_thread, &program, NULL);
     // The main thread ended and others go on: the process ends with the last of them.

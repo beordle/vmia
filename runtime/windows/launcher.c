@@ -272,7 +272,8 @@ static void drop_cache(HANDLE cache, PSID capability) {
 // process has them, and nothing else.
 enum { WORKER_ENVIRONMENT_CHARS = 1024 };
 static void worker_environment(wchar_t block[WORKER_ENVIRONMENT_CHARS]) {
-    static const wchar_t *const names[] = {L"ELFRUN_TRACE"};
+    // ELFRUN_SHADOW_BANKS: a test's limit on the x86-64 engine's code space (engine/shadow/x86_64.c).
+    static const wchar_t *const names[] = {L"ELFRUN_TRACE", L"ELFRUN_SHADOW_BANKS"};
     size_t used = 0;
     for (size_t index = 0; index < sizeof(names) / sizeof(*names); ++index) {
         wchar_t value[256];
