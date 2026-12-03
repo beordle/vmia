@@ -10,6 +10,7 @@
 #include "../core/guest.h"
 #include "../core/pipe.h"
 #include "../core/signal.h"
+#include "../core/task.h"
 #include "../core/vdso.h"
 #include "fd_events.h"
 #include "memory.h"
@@ -38,6 +39,7 @@ static const uint64_t win_arm64_hwcap = (UINT64_C(1) << 0) | (UINT64_C(1) << 1) 
 typedef struct WinThread {
     AArch64ThreadState arch; // Must be first so AArch64ThreadState* == WinThread*.
     void *dispatch_stack;
+    KernelTask task;
     uint64_t set_tid;
     uint64_t clear_tid;
     uint64_t start_pc;
@@ -66,6 +68,7 @@ typedef struct {
 static _Atomic(AArch64ShadowPage *) shadow_table[FN_TABLE_SIZE];
 
 static struct {
+    KernelProcess process; // its memory is `memory`
     GuestMemory memory;
     GuestFdTable files;
     WindowsAllocation *allocations;
@@ -384,7 +387,8 @@ static const KernelBlockHooks win_arm64_hooks = {
     .ctx                 = NULL,
 };
 
-static int64_t win_operation(GuestOperation op, const uint64_t args[6]) {
+static int64_t win_operation(KernelTask *task, GuestOperation op, const uint64_t args[6]) {
+    (void)task;
     switch (op) {
     case GUEST_GETPID: return windows_host_hal.host_pid();
     case GUEST_GETPPID: return 1;
@@ -507,6 +511,7 @@ static WinThread *alloc_thread_state(void) {
     st->arch.dispatch_sp = (unsigned char *)st->dispatch_stack + WIN_DISPATCH_STACK_SIZE;
     st->arch.fixed_bias = win_engine.fixed_bias;
     st->arch.table_base = (uintptr_t)shadow_table;
+    st->task = (KernelTask){.process = &win_engine.process};
     return st;
 }
 
@@ -550,7 +555,7 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
             else { CloseHandle(h); atomic_fetch_add(&win_engine.threads, 1); res.value = child->tid; }
         }
     } else {
-        res = linux_aarch64_syscall(&win_engine.memory, &win_guest_host, &call);
+        res = linux_aarch64_syscall(&st->task, &win_guest_host, &call);
     }
 
     if (res.exited) {
@@ -735,6 +740,7 @@ int main(int argc, char **argv) {
     }
 
     AddVectoredExceptionHandler(1, win_veh_handler);
+    win_engine.process = (KernelProcess){.machine = GUEST_AARCH64, .memory = &win_engine.memory};
     win_engine.next_tid = GetCurrentProcessId();
     atomic_store(&win_engine.threads, 1);
 

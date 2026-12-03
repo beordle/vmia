@@ -3,6 +3,7 @@
 #include "errno_map.h"
 #include "sys_file.h"
 #include "sys_task.h"
+#include "task.h"
 
 #include <stdatomic.h>
 #include <stdio.h>
@@ -441,10 +442,11 @@ int64_t linux_clock_operation(const GuestMemory *memory, GuestOperation op, cons
 
 // An operation of the host, or of core/ for the file operations of a process whose files are on
 // the mount table.
-static int64_t operate(const GuestMemory *memory, const GuestHost *host, GuestOperation op, const uint64_t args[6]) {
+static int64_t operate(KernelTask *task, const GuestHost *host, GuestOperation op, const uint64_t args[6]) {
+    const GuestMemory *memory = task->process->memory;
     if (host->kernel_files && kernel_files_handles(op))
         return kernel_files_operation(host->kernel_files, memory, op, args);
-    return host->operation ? host->operation(op, args) : -LINUX_ENOSYS;
+    return host->operation ? host->operation(task, op, args) : -LINUX_ENOSYS;
 }
 
 // A tid word clone writes: 4 bytes, aligned, writable.
@@ -460,31 +462,33 @@ static void store_tid(const GuestMemory *memory, uint64_t address, int64_t tid) 
 // clone, fork and vfork (sys_task.h). The host creates the task (GUEST_CLONE_THREAD, GUEST_FORK
 // with KernelCloneArgs) and core/ writes the tids. A new thread runs no guest code before this
 // returns in its parent, so it finds them written; a new process writes its own CHILD_SETTID.
-static int64_t clone_guest(const GuestMemory *memory, const GuestHost *host, KernelCloneArgs request, int kind) {
+static int64_t clone_guest(KernelTask *task, const GuestHost *host, KernelCloneArgs request, int kind) {
+    const GuestMemory *memory = task->process->memory;
     uint64_t flags = request.flags;
     if ((flags & KERNEL_CLONE_PARENT_SETTID) && !tid_word(memory, request.parent_tid)) return -LINUX_EFAULT;
     if ((flags & (KERNEL_CLONE_CHILD_SETTID | KERNEL_CLONE_CHILD_CLEARTID)) && !tid_word(memory, request.child_tid))
         return -LINUX_EFAULT;
     const uint64_t args[6] = {flags, request.stack, request.parent_tid, request.child_tid, request.tls};
-    int64_t tid = operate(memory, host, kind == KERNEL_TASK_THREAD ? GUEST_CLONE_THREAD : GUEST_FORK, args);
+    int64_t tid = operate(task, host, kind == KERNEL_TASK_THREAD ? GUEST_CLONE_THREAD : GUEST_FORK, args);
     if (tid < 0) return tid;
     if (tid > 0 && (flags & KERNEL_CLONE_PARENT_SETTID)) store_tid(memory, request.parent_tid, tid);
     if (flags & KERNEL_CLONE_CHILD_SETTID) {
         if (kind == KERNEL_TASK_THREAD) store_tid(memory, request.child_tid, tid);
-        else if (tid == 0) store_tid(memory, request.child_tid, operate(memory, host, GUEST_GETTID, args));
+        else if (tid == 0) store_tid(memory, request.child_tid, operate(task, host, GUEST_GETTID, args));
     }
     return tid;
 }
 
-static int64_t clone_syscall(const GuestMemory *memory, const GuestHost *host, GuestMachine machine,
+static int64_t clone_syscall(KernelTask *task, const GuestHost *host, GuestMachine machine,
                              const uint64_t args[6]) {
     KernelCloneArgs request;
     int kind = kernel_clone_decode(machine, args, &request);
-    return kind < 0 ? kind : clone_guest(memory, host, request, kind);
+    return kind < 0 ? kind : clone_guest(task, host, request, kind);
 }
 
-static int64_t read_write(const GuestMemory *memory, const GuestHost *host,
+static int64_t read_write(KernelTask *task, const GuestHost *host,
                           const GuestSyscall *call, int writing) {
+    const GuestMemory *memory = task->process->memory;
     int fd = (int)(uint32_t)call->args[0];
     if (!guest_fd_file(host->files, fd)) return -LINUX_EBADF;
     size_t max_count = (size_t)INT32_MAX & ~(memory->page_size - 1);
@@ -502,8 +506,9 @@ static int64_t read_write(const GuestMemory *memory, const GuestHost *host,
     return result;
 }
 
-static int64_t pread_pwrite(const GuestMemory *memory, const GuestHost *host,
+static int64_t pread_pwrite(KernelTask *task, const GuestHost *host,
                             const uint64_t args[6], int writing) {
+    const GuestMemory *memory = task->process->memory;
     int fd = (int)(uint32_t)args[0];
     if (!guest_fd_file(host->files, fd)) return -LINUX_EBADF;
     if ((int64_t)args[3] < 0) return -LINUX_EINVAL;
@@ -514,10 +519,11 @@ static int64_t pread_pwrite(const GuestMemory *memory, const GuestHost *host,
         ? guest_memory_prefix(memory, address, requested, writing ? GUEST_READ : GUEST_WRITE) : 0;
     if (requested && !count) return -LINUX_EFAULT;
     uint64_t norm[6] = {args[0], args[1], (uint64_t)count, args[3], 0, 0};
-    return operate(memory, host, writing ? GUEST_PWRITE : GUEST_PREAD, norm);
+    return operate(task, host, writing ? GUEST_PWRITE : GUEST_PREAD, norm);
 }
 
-static int64_t io_vectors(const GuestMemory *memory, const GuestHost *host, const uint64_t args[6], int writing) {
+static int64_t io_vectors(KernelTask *task, const GuestHost *host, const uint64_t args[6], int writing) {
+    const GuestMemory *memory = task->process->memory;
     enum { MAX_VECTORS = 1024 };
     int64_t (*transfer)(GuestFdResource, const GuestIOVec *, size_t) = writing ? host->writev : host->readv;
     if (!transfer && !host->kernel_files) return -LINUX_ENOSYS;
@@ -568,7 +574,7 @@ static int dup3_guest(GuestFdTable *files, const uint64_t args[6]) {
     return guest_fd_dup_exact(files, fd, (int)args[1], flags);
 }
 
-static int64_t fcntl_guest(const GuestMemory *memory, const GuestHost *host, GuestMachine machine, const uint64_t args[6]) {
+static int64_t fcntl_guest(KernelTask *task, const GuestHost *host, GuestMachine machine, const uint64_t args[6]) {
     int fd = (int)(uint32_t)args[0];
     switch (args[1]) {
     case LINUX_F_DUPFD:
@@ -581,7 +587,7 @@ static int64_t fcntl_guest(const GuestMemory *memory, const GuestHost *host, Gue
     case LINUX_F_SETFD: return guest_fd_set_flags(host->files, fd, (unsigned)args[2]);
     case LINUX_F_GETFL: {
         if (!guest_fd_get(host->files, fd)) return -LINUX_EBADF;
-        int64_t flags = operate(memory, host, GUEST_FCNTL, args);
+        int64_t flags = operate(task, host, GUEST_FCNTL, args);
         return flags < 0 ? flags : (int64_t)kernel_open_flags_to_arch(machine, (uint64_t)flags);
     }
     case LINUX_F_SETFL: {
@@ -590,11 +596,11 @@ static int64_t fcntl_guest(const GuestMemory *memory, const GuestHost *host, Gue
             args[0], args[1], kernel_open_flags_from_arch(machine, args[2]),
             args[3], args[4], args[5],
         };
-        return operate(memory, host, GUEST_FCNTL, norm);
+        return operate(task, host, GUEST_FCNTL, norm);
     }
     default:
         if (!guest_fd_get(host->files, fd)) return -LINUX_EBADF;
-        return operate(memory, host, GUEST_FCNTL, args);
+        return operate(task, host, GUEST_FCNTL, args);
     }
 }
 
@@ -635,9 +641,10 @@ static int64_t get_limit(const GuestMemory *memory, uint32_t resource, uint64_t 
     return 0;
 }
 
-static int64_t prlimit_guest(const GuestMemory *memory, const GuestHost *host, const uint64_t args[6]) {
+static int64_t prlimit_guest(KernelTask *task, const GuestHost *host, const uint64_t args[6]) {
+    const GuestMemory *memory = task->process->memory;
     int32_t pid = (int32_t)args[0];
-    if (pid && pid != operate(memory, host, GUEST_GETPID, args)) return -LINUX_EPERM;
+    if (pid && pid != operate(task, host, GUEST_GETPID, args)) return -LINUX_EPERM;
     if (args[3]) {
         int64_t err = get_limit(memory, (uint32_t)args[1], args[3]);
         if (err < 0) return err;
@@ -733,8 +740,9 @@ static int64_t sched_getaffinity_guest(const GuestMemory *memory, const uint64_t
     return (int64_t)sizeof(uint64_t);
 }
 
-static int64_t epoll_control(const GuestMemory *memory, const GuestHost *host,
+static int64_t epoll_control(KernelTask *task, const GuestHost *host,
                              const uint64_t args[6], size_t data_offset) {
+    const GuestMemory *memory = task->process->memory;
     if (!host->events || !host->events->control) return -LINUX_ENOSYS;
     int operation = (int)(uint32_t)args[1];
     GuestFdEvent event = {0};
@@ -749,8 +757,9 @@ static int64_t epoll_control(const GuestMemory *memory, const GuestHost *host,
     return host->events->control((int)(uint32_t)args[0], operation, (int)(uint32_t)args[2], event);
 }
 
-static int64_t epoll_wait_guest(const GuestMemory *memory, const GuestHost *host,
+static int64_t epoll_wait_guest(KernelTask *task, const GuestHost *host,
                                 const uint64_t args[6], size_t data_offset, int masked) {
+    const GuestMemory *memory = task->process->memory;
     if (!host->events || !host->events->wait) return -LINUX_ENOSYS;
     int set_mask = masked && args[4];
     uint64_t mask = 0;
@@ -793,8 +802,9 @@ static int64_t epoll_wait_guest(const GuestMemory *memory, const GuestHost *host
     return count;
 }
 
-static int64_t poll_guest(const GuestMemory *memory, const GuestHost *host,
+static int64_t poll_guest(KernelTask *task, const GuestHost *host,
                           const uint64_t args[6], int precise) {
+    const GuestMemory *memory = task->process->memory;
     int64_t remaining = -1;
     int64_t timeout[2];
     GuestAddress time_address = {0};
@@ -822,7 +832,7 @@ static int64_t poll_guest(const GuestMemory *memory, const GuestHost *host,
         remaining = (int64_t)(int32_t)args[2] * 1000000;
     }
     if (!host->events || !host->events->poll)
-        return remaining == 0 ? operate(memory, host, GUEST_POLL_NOW, args) : -LINUX_ENOSYS;
+        return remaining == 0 ? operate(task, host, GUEST_POLL_NOW, args) : -LINUX_ENOSYS;
 
     _Static_assert(sizeof(GuestPollFd) == 8, "Linux pollfd layout");
     uint32_t count = (uint32_t)args[1];
@@ -861,7 +871,8 @@ static int64_t poll_guest(const GuestMemory *memory, const GuestHost *host,
     return result;
 }
 
-static int64_t pselect_guest(const GuestMemory *memory, const GuestHost *host, const uint64_t args[6]) {
+static int64_t pselect_guest(KernelTask *task, const GuestHost *host, const uint64_t args[6]) {
+    const GuestMemory *memory = task->process->memory;
     if (!host->events || !host->events->poll) return -LINUX_ENOSYS;
     int32_t nfds = (int32_t)args[0];
     if (nfds < 0 || nfds > GUEST_FD_LIMIT) return -LINUX_EINVAL;
@@ -1008,8 +1019,9 @@ static int64_t chroot_guest(const GuestMemory *memory, uint64_t path_addr) {
     return -LINUX_EPERM;
 }
 
-static int64_t signalfd_guest(const GuestMemory *memory, const GuestHost *host,
+static int64_t signalfd_guest(KernelTask *task, const GuestHost *host,
                               const uint64_t args[6], int has_flags) {
+    const GuestMemory *memory = task->process->memory;
     if (!host->operation) return -LINUX_ENOSYS;
     if (args[2] != sizeof(uint64_t)) return -LINUX_EINVAL;
     uint64_t mask = 0;
@@ -1017,7 +1029,7 @@ static int64_t signalfd_guest(const GuestMemory *memory, const GuestHost *host,
         return -LINUX_EFAULT;
     memcpy(&mask, guest_memory_data(memory, args[1]), sizeof(mask));
     uint64_t norm[6] = {args[0], mask, has_flags ? args[3] : 0, 0, 0, 0};
-    return operate(memory, host, GUEST_SIGNALFD, norm);
+    return operate(task, host, GUEST_SIGNALFD, norm);
 }
 
 static int64_t inotify_init_guest(const GuestHost *host, uint32_t flags) {
@@ -1041,86 +1053,87 @@ static int64_t inotify_rm_watch_guest(const GuestHost *host, int fd) {
     return 0;
 }
 
-static GuestSyscallResult dispatch_aarch64(const GuestMemory *memory, const GuestHost *host,
+static GuestSyscallResult dispatch_aarch64(KernelTask *task, const GuestHost *host,
                                            const GuestSyscall *call) {
+    const GuestMemory *memory = task->process->memory;
     const uint64_t *args = call->args;
     switch (call->number) {
     // setxattr .. fremovexattr: no file system has extended attributes.
     case 5: case 6: case 7: case 8: case 9: case 10: case 11: case 12: case 13: case 14: case 15: case 16:
         return (GuestSyscallResult){.value = -LINUX_EOPNOTSUPP};
-    case 17: return (GuestSyscallResult){.value = operate(memory, host, GUEST_GETCWD, args)};
+    case 17: return (GuestSyscallResult){.value = operate(task, host, GUEST_GETCWD, args)};
     case 19: return (GuestSyscallResult){.value = host->events && host->events->counter
         ? host->events->counter((uint32_t)args[0], (uint32_t)args[1]) : -LINUX_ENOSYS};
     case 20: return (GuestSyscallResult){.value = host->events && host->events->create
         ? host->events->create((uint32_t)args[0]) : -LINUX_ENOSYS};
-    case 21: return (GuestSyscallResult){.value = epoll_control(memory, host, args, 8)};
-    case 22: return (GuestSyscallResult){.value = epoll_wait_guest(memory, host, args, 8, 1)};
+    case 21: return (GuestSyscallResult){.value = epoll_control(task, host, args, 8)};
+    case 22: return (GuestSyscallResult){.value = epoll_wait_guest(task, host, args, 8, 1)};
     case 23: return (GuestSyscallResult){.value = guest_fd_dup(host->files, (int)(uint32_t)args[0], 0, 0)};
     case 24: return (GuestSyscallResult){.value = dup3_guest(host->files, args)};
-    case 25: return (GuestSyscallResult){.value = fcntl_guest(memory, host, GUEST_AARCH64, args)};
+    case 25: return (GuestSyscallResult){.value = fcntl_guest(task, host, GUEST_AARCH64, args)};
     case 26: return (GuestSyscallResult){.value = inotify_init_guest(host, (uint32_t)args[0])};
     case 27: return (GuestSyscallResult){.value = inotify_add_watch_guest(host, (int)(uint32_t)args[0])};
     case 28: return (GuestSyscallResult){.value = inotify_rm_watch_guest(host, (int)(uint32_t)args[0])};
-    case 29: return (GuestSyscallResult){.value = operate(memory, host, GUEST_IOCTL, args)};
-    case 32: return (GuestSyscallResult){.value = operate(memory, host, GUEST_FLOCK, args)};
-    case 33: return (GuestSyscallResult){.value = operate(memory, host, GUEST_MKNODAT, args)};
-    case 34: return (GuestSyscallResult){.value = operate(memory, host, GUEST_MKDIRAT, args)};
-    case 35: return (GuestSyscallResult){.value = operate(memory, host, GUEST_UNLINKAT, args)};
-    case 36: return (GuestSyscallResult){.value = operate(memory, host, GUEST_SYMLINKAT, args)};
-    case 37: return (GuestSyscallResult){.value = operate(memory, host, GUEST_LINKAT, args)};
-    case 38: return (GuestSyscallResult){.value = operate(memory, host, GUEST_RENAMEAT,
+    case 29: return (GuestSyscallResult){.value = operate(task, host, GUEST_IOCTL, args)};
+    case 32: return (GuestSyscallResult){.value = operate(task, host, GUEST_FLOCK, args)};
+    case 33: return (GuestSyscallResult){.value = operate(task, host, GUEST_MKNODAT, args)};
+    case 34: return (GuestSyscallResult){.value = operate(task, host, GUEST_MKDIRAT, args)};
+    case 35: return (GuestSyscallResult){.value = operate(task, host, GUEST_UNLINKAT, args)};
+    case 36: return (GuestSyscallResult){.value = operate(task, host, GUEST_SYMLINKAT, args)};
+    case 37: return (GuestSyscallResult){.value = operate(task, host, GUEST_LINKAT, args)};
+    case 38: return (GuestSyscallResult){.value = operate(task, host, GUEST_RENAMEAT,
         (const uint64_t[6]){args[0], args[1], args[2], args[3]})};
-    case 43: return (GuestSyscallResult){.value = operate(memory, host, GUEST_STATFS, args)};
-    case 44: return (GuestSyscallResult){.value = operate(memory, host, GUEST_FSTATFS, args)};
-    case 46: return (GuestSyscallResult){.value = operate(memory, host, GUEST_FTRUNCATE, args)};
-    case 47: return (GuestSyscallResult){.value = operate(memory, host, GUEST_FALLOCATE, args)};
-    case 48: return (GuestSyscallResult){.value = operate(memory, host, GUEST_ACCESSAT,
+    case 43: return (GuestSyscallResult){.value = operate(task, host, GUEST_STATFS, args)};
+    case 44: return (GuestSyscallResult){.value = operate(task, host, GUEST_FSTATFS, args)};
+    case 46: return (GuestSyscallResult){.value = operate(task, host, GUEST_FTRUNCATE, args)};
+    case 47: return (GuestSyscallResult){.value = operate(task, host, GUEST_FALLOCATE, args)};
+    case 48: return (GuestSyscallResult){.value = operate(task, host, GUEST_ACCESSAT,
         (const uint64_t[6]){args[0], args[1], args[2]})};
-    case 49: return (GuestSyscallResult){.value = operate(memory, host, GUEST_CHDIR, args)};
-    case 50: return (GuestSyscallResult){.value = operate(memory, host, GUEST_FCHDIR, args)};
+    case 49: return (GuestSyscallResult){.value = operate(task, host, GUEST_CHDIR, args)};
+    case 50: return (GuestSyscallResult){.value = operate(task, host, GUEST_FCHDIR, args)};
     case 51: return (GuestSyscallResult){.value = chroot_guest(memory, args[0])};
-    case 52: return (GuestSyscallResult){.value = operate(memory, host, GUEST_FCHMOD, args)};
-    case 53: return (GuestSyscallResult){.value = operate(memory, host, GUEST_FCHMODAT, args)};
+    case 52: return (GuestSyscallResult){.value = operate(task, host, GUEST_FCHMOD, args)};
+    case 53: return (GuestSyscallResult){.value = operate(task, host, GUEST_FCHMODAT, args)};
     case 54: case 55: return (GuestSyscallResult){.value = 0}; // fchownat / fchown no-op in unprivileged rootfs
-    case 56: return (GuestSyscallResult){.value = operate(memory, host, GUEST_OPENAT,
+    case 56: return (GuestSyscallResult){.value = operate(task, host, GUEST_OPENAT,
         (const uint64_t[6]){args[0], args[1], kernel_open_flags_from_aarch64(args[2]), args[3]})};
     case 57: return (GuestSyscallResult){.value = guest_fd_close(host->files, (int)(uint32_t)args[0])};
-    case 59: return (GuestSyscallResult){.value = operate(memory, host, GUEST_PIPE, args)};
-    case 61: return (GuestSyscallResult){.value = operate(memory, host, GUEST_GETDENTS, args)};
-    case 62: return (GuestSyscallResult){.value = operate(memory, host, GUEST_LSEEK, args)};
-    case 63: return (GuestSyscallResult){.value = read_write(memory, host, call, 0)};
-    case 64: return (GuestSyscallResult){.value = read_write(memory, host, call, 1)};
-    case 65: return (GuestSyscallResult){.value = io_vectors(memory, host, args, 0)};
-    case 66: return (GuestSyscallResult){.value = io_vectors(memory, host, args, 1)};
-    case 67: return (GuestSyscallResult){.value = pread_pwrite(memory, host, args, 0)};
-    case 68: return (GuestSyscallResult){.value = pread_pwrite(memory, host, args, 1)};
-    case 72: return (GuestSyscallResult){.value = pselect_guest(memory, host, args)};
-    case 73: return (GuestSyscallResult){.value = poll_guest(memory, host, args, 1)};
-    case 74: return (GuestSyscallResult){.value = signalfd_guest(memory, host, args, 1)};
-    case 78: return (GuestSyscallResult){.value = operate(memory, host, GUEST_READLINKAT, args)};
-    case 79: return (GuestSyscallResult){.value = operate(memory, host, GUEST_STATAT, args)};
-    case 80: return (GuestSyscallResult){.value = operate(memory, host, GUEST_FSTAT, args)};
-    case 82: case 83: return (GuestSyscallResult){.value = operate(memory, host, GUEST_FSYNC, args)};
-    case 85: return (GuestSyscallResult){.value = operate(memory, host, GUEST_TIMERFD_CREATE, args)};
-    case 86: return (GuestSyscallResult){.value = operate(memory, host, GUEST_TIMERFD_SET, args)};
-    case 87: return (GuestSyscallResult){.value = operate(memory, host, GUEST_TIMERFD_GET, args)};
-    case 88: return (GuestSyscallResult){.value = operate(memory, host, GUEST_UTIMENSAT, args)};
-    case 90: return (GuestSyscallResult){.value = operate(memory, host, GUEST_CAPGET, args)};
-    case 91: return (GuestSyscallResult){.value = operate(memory, host, GUEST_CAPSET, args)};
+    case 59: return (GuestSyscallResult){.value = operate(task, host, GUEST_PIPE, args)};
+    case 61: return (GuestSyscallResult){.value = operate(task, host, GUEST_GETDENTS, args)};
+    case 62: return (GuestSyscallResult){.value = operate(task, host, GUEST_LSEEK, args)};
+    case 63: return (GuestSyscallResult){.value = read_write(task, host, call, 0)};
+    case 64: return (GuestSyscallResult){.value = read_write(task, host, call, 1)};
+    case 65: return (GuestSyscallResult){.value = io_vectors(task, host, args, 0)};
+    case 66: return (GuestSyscallResult){.value = io_vectors(task, host, args, 1)};
+    case 67: return (GuestSyscallResult){.value = pread_pwrite(task, host, args, 0)};
+    case 68: return (GuestSyscallResult){.value = pread_pwrite(task, host, args, 1)};
+    case 72: return (GuestSyscallResult){.value = pselect_guest(task, host, args)};
+    case 73: return (GuestSyscallResult){.value = poll_guest(task, host, args, 1)};
+    case 74: return (GuestSyscallResult){.value = signalfd_guest(task, host, args, 1)};
+    case 78: return (GuestSyscallResult){.value = operate(task, host, GUEST_READLINKAT, args)};
+    case 79: return (GuestSyscallResult){.value = operate(task, host, GUEST_STATAT, args)};
+    case 80: return (GuestSyscallResult){.value = operate(task, host, GUEST_FSTAT, args)};
+    case 82: case 83: return (GuestSyscallResult){.value = operate(task, host, GUEST_FSYNC, args)};
+    case 85: return (GuestSyscallResult){.value = operate(task, host, GUEST_TIMERFD_CREATE, args)};
+    case 86: return (GuestSyscallResult){.value = operate(task, host, GUEST_TIMERFD_SET, args)};
+    case 87: return (GuestSyscallResult){.value = operate(task, host, GUEST_TIMERFD_GET, args)};
+    case 88: return (GuestSyscallResult){.value = operate(task, host, GUEST_UTIMENSAT, args)};
+    case 90: return (GuestSyscallResult){.value = operate(task, host, GUEST_CAPGET, args)};
+    case 91: return (GuestSyscallResult){.value = operate(task, host, GUEST_CAPSET, args)};
     case 93: case 94:
         return (GuestSyscallResult){.value = args[0] & 255, .exited = 1};
-    case 96: return (GuestSyscallResult){.value = operate(memory, host, GUEST_SET_TID_ADDRESS, args)};
-    case 98: return (GuestSyscallResult){.value = operate(memory, host, GUEST_FUTEX, args)};
-    case 99: return (GuestSyscallResult){.value = operate(memory, host, GUEST_SET_ROBUST_LIST, args)};
-    case 100: return (GuestSyscallResult){.value = operate(memory, host, GUEST_GET_ROBUST_LIST, args)};
-    case 101: return (GuestSyscallResult){.value = operate(memory, host, GUEST_NANOSLEEP, args)};
-    case 102: return (GuestSyscallResult){.value = operate(memory, host, GUEST_ITIMER,
+    case 96: return (GuestSyscallResult){.value = operate(task, host, GUEST_SET_TID_ADDRESS, args)};
+    case 98: return (GuestSyscallResult){.value = operate(task, host, GUEST_FUTEX, args)};
+    case 99: return (GuestSyscallResult){.value = operate(task, host, GUEST_SET_ROBUST_LIST, args)};
+    case 100: return (GuestSyscallResult){.value = operate(task, host, GUEST_GET_ROBUST_LIST, args)};
+    case 101: return (GuestSyscallResult){.value = operate(task, host, GUEST_NANOSLEEP, args)};
+    case 102: return (GuestSyscallResult){.value = operate(task, host, GUEST_ITIMER,
         (const uint64_t[6]){0, args[0], args[1], 0})}; // getitimer
-    case 103: return (GuestSyscallResult){.value = operate(memory, host, GUEST_ITIMER,
+    case 103: return (GuestSyscallResult){.value = operate(task, host, GUEST_ITIMER,
         (const uint64_t[6]){1, args[0], args[1], args[2]})}; // setitimer
-    case 113: return (GuestSyscallResult){.value = operate(memory, host, GUEST_CLOCK_GETTIME, args)};
-    case 114: return (GuestSyscallResult){.value = operate(memory, host, GUEST_CLOCK_GETRES, args)};
-    case 115: return (GuestSyscallResult){.value = operate(memory, host, GUEST_CLOCK_NANOSLEEP, args)};
+    case 113: return (GuestSyscallResult){.value = operate(task, host, GUEST_CLOCK_GETTIME, args)};
+    case 114: return (GuestSyscallResult){.value = operate(task, host, GUEST_CLOCK_GETRES, args)};
+    case 115: return (GuestSyscallResult){.value = operate(task, host, GUEST_CLOCK_NANOSLEEP, args)};
     case 118: case 119: return (GuestSyscallResult){.value = 0}; // sched_setparam / sched_setscheduler
     case 120: return (GuestSyscallResult){.value = 0}; // sched_getscheduler (SCHED_OTHER)
     case 121: { // sched_getparam
@@ -1132,22 +1145,22 @@ static GuestSyscallResult dispatch_aarch64(const GuestMemory *memory, const Gues
     }
     case 122: return (GuestSyscallResult){.value = 0}; // sched_setaffinity
     case 123: return (GuestSyscallResult){.value = sched_getaffinity_guest(memory, args)};
-    case 124: return (GuestSyscallResult){.value = operate(memory, host, GUEST_YIELD, args)};
+    case 124: return (GuestSyscallResult){.value = operate(task, host, GUEST_YIELD, args)};
     case 125: return (GuestSyscallResult){.value = (args[0] == 1 || args[0] == 2) ? 99 : 0}; // sched_get_priority_max
     case 126: return (GuestSyscallResult){.value = (args[0] == 1 || args[0] == 2) ? 1 : 0};  // sched_get_priority_min
-    case 129: return (GuestSyscallResult){.value = operate(memory, host, GUEST_KILL,
+    case 129: return (GuestSyscallResult){.value = operate(task, host, GUEST_KILL,
         (const uint64_t[6]){args[0], args[1], 0, 0})};
-    case 130: return (GuestSyscallResult){.value = operate(memory, host, GUEST_KILL,
+    case 130: return (GuestSyscallResult){.value = operate(task, host, GUEST_KILL,
         (const uint64_t[6]){args[0], args[1], 1, 0})};
-    case 131: return (GuestSyscallResult){.value = operate(memory, host, GUEST_KILL,
+    case 131: return (GuestSyscallResult){.value = operate(task, host, GUEST_KILL,
         (const uint64_t[6]){args[0], args[2], 2, args[1]})};
-    case 132: return (GuestSyscallResult){.value = operate(memory, host, GUEST_SIGALTSTACK, args)};
-    case 133: return (GuestSyscallResult){.value = operate(memory, host, GUEST_SIGSUSPEND, args)};
-    case 134: return (GuestSyscallResult){.value = operate(memory, host, GUEST_SIGACTION, args)};
-    case 135: return (GuestSyscallResult){.value = operate(memory, host, GUEST_SIGMASK, args)};
-    case 136: return (GuestSyscallResult){.value = operate(memory, host, GUEST_SIGPENDING, args)};
-    case 137: return (GuestSyscallResult){.value = operate(memory, host, GUEST_SIGTIMEDWAIT, args)};
-    case 138: return (GuestSyscallResult){.value = operate(memory, host, GUEST_RT_SIGQUEUEINFO,
+    case 132: return (GuestSyscallResult){.value = operate(task, host, GUEST_SIGALTSTACK, args)};
+    case 133: return (GuestSyscallResult){.value = operate(task, host, GUEST_SIGSUSPEND, args)};
+    case 134: return (GuestSyscallResult){.value = operate(task, host, GUEST_SIGACTION, args)};
+    case 135: return (GuestSyscallResult){.value = operate(task, host, GUEST_SIGMASK, args)};
+    case 136: return (GuestSyscallResult){.value = operate(task, host, GUEST_SIGPENDING, args)};
+    case 137: return (GuestSyscallResult){.value = operate(task, host, GUEST_SIGTIMEDWAIT, args)};
+    case 138: return (GuestSyscallResult){.value = operate(task, host, GUEST_RT_SIGQUEUEINFO,
         (const uint64_t[6]){0, args[0], 0, args[1], args[2], 0})}; // rt_sigqueueinfo
     case 140: return (GuestSyscallResult){.value = 0}; // setpriority
     case 141: return (GuestSyscallResult){.value = 20}; // getpriority (nice 0)
@@ -1163,78 +1176,78 @@ static GuestSyscallResult dispatch_aarch64(const GuestMemory *memory, const Gues
         ((int32_t)args[1] == -1 || (uint32_t)args[1] == guest_effective_gid()) &&
         ((int32_t)args[2] == -1 || (uint32_t)args[2] == guest_effective_gid()) ? 0 : -LINUX_EPERM};
     case 150: return (GuestSyscallResult){.value = getres_id_guest(memory, args, guest_effective_gid())};
-    case 154: return (GuestSyscallResult){.value = operate(memory, host, GUEST_SETPGID, args)};
-    case 155: return (GuestSyscallResult){.value = operate(memory, host, GUEST_GETPGID, args)};
-    case 156: return (GuestSyscallResult){.value = operate(memory, host, GUEST_GETSID, args)};
-    case 157: return (GuestSyscallResult){.value = operate(memory, host, GUEST_SETSID, args)};
+    case 154: return (GuestSyscallResult){.value = operate(task, host, GUEST_SETPGID, args)};
+    case 155: return (GuestSyscallResult){.value = operate(task, host, GUEST_GETPGID, args)};
+    case 156: return (GuestSyscallResult){.value = operate(task, host, GUEST_GETSID, args)};
+    case 157: return (GuestSyscallResult){.value = operate(task, host, GUEST_SETSID, args)};
     case 158: return (GuestSyscallResult){.value = getgroups_guest(memory, args)};
     case 159: return (GuestSyscallResult){.value = guest_effective_uid() == 0u ? 0 : -LINUX_EPERM};
     case 160: return (GuestSyscallResult){.value = uname_guest(memory, (GuestAddress){args[0]}, "aarch64")};
     case 163: { // getrlimit
-        int64_t r = operate(memory, host, GUEST_RLIMIT, (const uint64_t[6]){0, args[0], 0, args[1]});
+        int64_t r = operate(task, host, GUEST_RLIMIT, (const uint64_t[6]){0, args[0], 0, args[1]});
         return (GuestSyscallResult){.value = r == -LINUX_ENOSYS ? get_limit(memory, (uint32_t)args[0], args[1]) : r};
     }
     case 164: { // setrlimit
-        int64_t r = operate(memory, host, GUEST_RLIMIT, (const uint64_t[6]){0, args[0], args[1], 0});
+        int64_t r = operate(task, host, GUEST_RLIMIT, (const uint64_t[6]){0, args[0], args[1], 0});
         return (GuestSyscallResult){.value = r == -LINUX_ENOSYS ? 0 : r};
     }
-    case 165: return (GuestSyscallResult){.value = operate(memory, host, GUEST_GETRUSAGE, args)};
-    case 166: return (GuestSyscallResult){.value = operate(memory, host, GUEST_UMASK, args)};
+    case 165: return (GuestSyscallResult){.value = operate(task, host, GUEST_GETRUSAGE, args)};
+    case 166: return (GuestSyscallResult){.value = operate(task, host, GUEST_UMASK, args)};
     case 167: return (GuestSyscallResult){.value = prctl_guest(memory, args)};
-    case 169: return (GuestSyscallResult){.value = operate(memory, host, GUEST_GETTIMEOFDAY, args)};
-    case 172: return (GuestSyscallResult){.value = operate(memory, host, GUEST_GETPID, args)};
-    case 173: return (GuestSyscallResult){.value = operate(memory, host, GUEST_GETPPID, args)};
+    case 169: return (GuestSyscallResult){.value = operate(task, host, GUEST_GETTIMEOFDAY, args)};
+    case 172: return (GuestSyscallResult){.value = operate(task, host, GUEST_GETPID, args)};
+    case 173: return (GuestSyscallResult){.value = operate(task, host, GUEST_GETPPID, args)};
     case 174: case 175: return (GuestSyscallResult){.value = guest_effective_uid()};
     case 176: case 177: return (GuestSyscallResult){.value = guest_effective_gid()};
-    case 178: return (GuestSyscallResult){.value = operate(memory, host, GUEST_GETTID, args)};
+    case 178: return (GuestSyscallResult){.value = operate(task, host, GUEST_GETTID, args)};
     case 179: return (GuestSyscallResult){.value = sysinfo_guest(memory, args[0])};
     case 186: case 187: case 188: case 189: // msgget, msgctl, msgrcv, msgsnd
     case 190: case 191: case 192: case 193: // semget, semctl, semtimedop, semop
     case 194: case 195: case 196: case 197: // shmget, shmctl, shmat, shmdt
-        return (GuestSyscallResult){.value = operate(memory, host, GUEST_SYSV_IPC,
+        return (GuestSyscallResult){.value = operate(task, host, GUEST_SYSV_IPC,
             (const uint64_t[6]){call->number - 186, args[0], args[1], args[2], args[3], args[4]})};
-    case 198: return (GuestSyscallResult){.value = operate(memory, host, GUEST_SOCKET, args)};
-    case 199: return (GuestSyscallResult){.value = operate(memory, host, GUEST_SOCKETPAIR, args)};
-    case 200: return (GuestSyscallResult){.value = operate(memory, host, GUEST_BIND, args)};
-    case 201: return (GuestSyscallResult){.value = operate(memory, host, GUEST_LISTEN, args)};
-    case 202: return (GuestSyscallResult){.value = operate(memory, host, GUEST_ACCEPT4,
+    case 198: return (GuestSyscallResult){.value = operate(task, host, GUEST_SOCKET, args)};
+    case 199: return (GuestSyscallResult){.value = operate(task, host, GUEST_SOCKETPAIR, args)};
+    case 200: return (GuestSyscallResult){.value = operate(task, host, GUEST_BIND, args)};
+    case 201: return (GuestSyscallResult){.value = operate(task, host, GUEST_LISTEN, args)};
+    case 202: return (GuestSyscallResult){.value = operate(task, host, GUEST_ACCEPT4,
         (const uint64_t[6]){args[0], args[1], args[2]})};
-    case 203: return (GuestSyscallResult){.value = operate(memory, host, GUEST_CONNECT, args)};
-    case 204: return (GuestSyscallResult){.value = operate(memory, host, GUEST_GETSOCKNAME, args)};
-    case 205: return (GuestSyscallResult){.value = operate(memory, host, GUEST_GETPEERNAME, args)};
-    case 206: return (GuestSyscallResult){.value = operate(memory, host, GUEST_SENDTO, args)};
-    case 207: return (GuestSyscallResult){.value = operate(memory, host, GUEST_RECVFROM, args)};
-    case 208: return (GuestSyscallResult){.value = operate(memory, host, GUEST_SETSOCKOPT, args)};
-    case 209: return (GuestSyscallResult){.value = operate(memory, host, GUEST_GETSOCKOPT, args)};
-    case 210: return (GuestSyscallResult){.value = operate(memory, host, GUEST_SHUTDOWN, args)};
-    case 211: return (GuestSyscallResult){.value = operate(memory, host, GUEST_SENDMSG, args)};
-    case 212: return (GuestSyscallResult){.value = operate(memory, host, GUEST_RECVMSG, args)};
-    case 214: return (GuestSyscallResult){.value = operate(memory, host, GUEST_BRK, args)};
-    case 215: return (GuestSyscallResult){.value = operate(memory, host, GUEST_MUNMAP, args)};
-    case 216: return (GuestSyscallResult){.value = operate(memory, host, GUEST_MREMAP, args)};
-    case 220: return (GuestSyscallResult){.value = clone_syscall(memory, host, GUEST_AARCH64, args)};
-    case 221: return (GuestSyscallResult){.value = operate(memory, host, GUEST_EXECVE, args)};
-    case 222: return (GuestSyscallResult){.value = operate(memory, host, GUEST_MMAP, args)};
-    case 226: return (GuestSyscallResult){.value = operate(memory, host, GUEST_MPROTECT, args)};
-    case 227: return (GuestSyscallResult){.value = operate(memory, host, GUEST_MSYNC, args)};
+    case 203: return (GuestSyscallResult){.value = operate(task, host, GUEST_CONNECT, args)};
+    case 204: return (GuestSyscallResult){.value = operate(task, host, GUEST_GETSOCKNAME, args)};
+    case 205: return (GuestSyscallResult){.value = operate(task, host, GUEST_GETPEERNAME, args)};
+    case 206: return (GuestSyscallResult){.value = operate(task, host, GUEST_SENDTO, args)};
+    case 207: return (GuestSyscallResult){.value = operate(task, host, GUEST_RECVFROM, args)};
+    case 208: return (GuestSyscallResult){.value = operate(task, host, GUEST_SETSOCKOPT, args)};
+    case 209: return (GuestSyscallResult){.value = operate(task, host, GUEST_GETSOCKOPT, args)};
+    case 210: return (GuestSyscallResult){.value = operate(task, host, GUEST_SHUTDOWN, args)};
+    case 211: return (GuestSyscallResult){.value = operate(task, host, GUEST_SENDMSG, args)};
+    case 212: return (GuestSyscallResult){.value = operate(task, host, GUEST_RECVMSG, args)};
+    case 214: return (GuestSyscallResult){.value = operate(task, host, GUEST_BRK, args)};
+    case 215: return (GuestSyscallResult){.value = operate(task, host, GUEST_MUNMAP, args)};
+    case 216: return (GuestSyscallResult){.value = operate(task, host, GUEST_MREMAP, args)};
+    case 220: return (GuestSyscallResult){.value = clone_syscall(task, host, GUEST_AARCH64, args)};
+    case 221: return (GuestSyscallResult){.value = operate(task, host, GUEST_EXECVE, args)};
+    case 222: return (GuestSyscallResult){.value = operate(task, host, GUEST_MMAP, args)};
+    case 226: return (GuestSyscallResult){.value = operate(task, host, GUEST_MPROTECT, args)};
+    case 227: return (GuestSyscallResult){.value = operate(task, host, GUEST_MSYNC, args)};
     case 228: case 229: return (GuestSyscallResult){.value = 0}; // mlock, munlock
     case 230: return (GuestSyscallResult){.value = (args[0] == 0 || (args[0] & ~UINT64_C(7))) ? -LINUX_EINVAL : 0}; // mlockall
     case 231: return (GuestSyscallResult){.value = 0}; // munlockall
-    case 232: return (GuestSyscallResult){.value = operate(memory, host, GUEST_MINCORE, args)};
-    case 233: return (GuestSyscallResult){.value = operate(memory, host, GUEST_MADVISE, args)};
-    case 240: return (GuestSyscallResult){.value = operate(memory, host, GUEST_RT_SIGQUEUEINFO,
+    case 232: return (GuestSyscallResult){.value = operate(task, host, GUEST_MINCORE, args)};
+    case 233: return (GuestSyscallResult){.value = operate(task, host, GUEST_MADVISE, args)};
+    case 240: return (GuestSyscallResult){.value = operate(task, host, GUEST_RT_SIGQUEUEINFO,
         (const uint64_t[6]){1, args[0], args[1], args[2], args[3], 0})}; // rt_tgsigqueueinfo
-    case 242: return (GuestSyscallResult){.value = operate(memory, host, GUEST_ACCEPT4, args)};
-    case 260: return (GuestSyscallResult){.value = operate(memory, host, GUEST_WAIT, args)};
+    case 242: return (GuestSyscallResult){.value = operate(task, host, GUEST_ACCEPT4, args)};
+    case 260: return (GuestSyscallResult){.value = operate(task, host, GUEST_WAIT, args)};
     case 261: {
-        int64_t r = operate(memory, host, GUEST_RLIMIT, args);
-        return (GuestSyscallResult){.value = r == -LINUX_ENOSYS ? prlimit_guest(memory, host, args) : r};
+        int64_t r = operate(task, host, GUEST_RLIMIT, args);
+        return (GuestSyscallResult){.value = r == -LINUX_ENOSYS ? prlimit_guest(task, host, args) : r};
     }
-    case 276: return (GuestSyscallResult){.value = operate(memory, host, GUEST_RENAMEAT, args)};
-    case 278: return (GuestSyscallResult){.value = operate(memory, host, GUEST_GETRANDOM, args)};
-    case 279: return (GuestSyscallResult){.value = operate(memory, host, GUEST_MEMFD_CREATE, args)};
-    case 291: return (GuestSyscallResult){.value = operate(memory, host, GUEST_STATX, args)};
-    case 439: return (GuestSyscallResult){.value = operate(memory, host, GUEST_ACCESSAT, args)};
+    case 276: return (GuestSyscallResult){.value = operate(task, host, GUEST_RENAMEAT, args)};
+    case 278: return (GuestSyscallResult){.value = operate(task, host, GUEST_GETRANDOM, args)};
+    case 279: return (GuestSyscallResult){.value = operate(task, host, GUEST_MEMFD_CREATE, args)};
+    case 291: return (GuestSyscallResult){.value = operate(task, host, GUEST_STATX, args)};
+    case 439: return (GuestSyscallResult){.value = operate(task, host, GUEST_ACCESSAT, args)};
     // Explicitly unsupported modern syscalls with safe libc fallbacks:
     case 283: // membarrier
     case 293: // rseq
@@ -1246,112 +1259,113 @@ static GuestSyscallResult dispatch_aarch64(const GuestMemory *memory, const Gues
     }
 }
 
-static GuestSyscallResult dispatch_x86_64(const GuestMemory *memory, const GuestHost *host,
+static GuestSyscallResult dispatch_x86_64(KernelTask *task, const GuestHost *host,
                                           const GuestSyscall *call) {
+    const GuestMemory *memory = task->process->memory;
     const uint64_t *args = call->args;
     switch (call->number) {
-    case 0:  return (GuestSyscallResult){.value = read_write(memory, host, call, 0)};
-    case 1:  return (GuestSyscallResult){.value = read_write(memory, host, call, 1)};
-    case 2:  return (GuestSyscallResult){.value = operate(memory, host, GUEST_OPENAT,
+    case 0:  return (GuestSyscallResult){.value = read_write(task, host, call, 0)};
+    case 1:  return (GuestSyscallResult){.value = read_write(task, host, call, 1)};
+    case 2:  return (GuestSyscallResult){.value = operate(task, host, GUEST_OPENAT,
         (const uint64_t[6]){(uint64_t)(int64_t)KERNEL_AT_FDCWD, args[0],
                             kernel_open_flags_from_x86_64(args[1]), args[2]})};
     case 3:  return (GuestSyscallResult){.value = guest_fd_close(host->files, (int)(uint32_t)args[0])};
-    case 4: case 6: return (GuestSyscallResult){.value = operate(memory, host, GUEST_STATAT,
+    case 4: case 6: return (GuestSyscallResult){.value = operate(task, host, GUEST_STATAT,
         (const uint64_t[6]){(uint64_t)(int64_t)KERNEL_AT_FDCWD, args[0], args[1],
                             call->number == 6 ? KERNEL_AT_SYMLINK_NOFOLLOW : 0})};
-    case 5:  return (GuestSyscallResult){.value = operate(memory, host, GUEST_FSTAT, args)};
-    case 7:  return (GuestSyscallResult){.value = poll_guest(memory, host, args, 0)};
-    case 8:  return (GuestSyscallResult){.value = operate(memory, host, GUEST_LSEEK, args)};
-    case 9:  return (GuestSyscallResult){.value = operate(memory, host, GUEST_MMAP, args)};
-    case 10: return (GuestSyscallResult){.value = operate(memory, host, GUEST_MPROTECT, args)};
-    case 11: return (GuestSyscallResult){.value = operate(memory, host, GUEST_MUNMAP, args)};
-    case 12: return (GuestSyscallResult){.value = operate(memory, host, GUEST_BRK, args)};
-    case 13: return (GuestSyscallResult){.value = operate(memory, host, GUEST_SIGACTION, args)};
-    case 14: return (GuestSyscallResult){.value = operate(memory, host, GUEST_SIGMASK, args)};
-    case 16: return (GuestSyscallResult){.value = operate(memory, host, GUEST_IOCTL, args)};
-    case 17: return (GuestSyscallResult){.value = pread_pwrite(memory, host, args, 0)};
-    case 18: return (GuestSyscallResult){.value = pread_pwrite(memory, host, args, 1)};
-    case 19: return (GuestSyscallResult){.value = io_vectors(memory, host, args, 0)};
-    case 20: return (GuestSyscallResult){.value = io_vectors(memory, host, args, 1)};
-    case 21: return (GuestSyscallResult){.value = operate(memory, host, GUEST_ACCESSAT,
+    case 5:  return (GuestSyscallResult){.value = operate(task, host, GUEST_FSTAT, args)};
+    case 7:  return (GuestSyscallResult){.value = poll_guest(task, host, args, 0)};
+    case 8:  return (GuestSyscallResult){.value = operate(task, host, GUEST_LSEEK, args)};
+    case 9:  return (GuestSyscallResult){.value = operate(task, host, GUEST_MMAP, args)};
+    case 10: return (GuestSyscallResult){.value = operate(task, host, GUEST_MPROTECT, args)};
+    case 11: return (GuestSyscallResult){.value = operate(task, host, GUEST_MUNMAP, args)};
+    case 12: return (GuestSyscallResult){.value = operate(task, host, GUEST_BRK, args)};
+    case 13: return (GuestSyscallResult){.value = operate(task, host, GUEST_SIGACTION, args)};
+    case 14: return (GuestSyscallResult){.value = operate(task, host, GUEST_SIGMASK, args)};
+    case 16: return (GuestSyscallResult){.value = operate(task, host, GUEST_IOCTL, args)};
+    case 17: return (GuestSyscallResult){.value = pread_pwrite(task, host, args, 0)};
+    case 18: return (GuestSyscallResult){.value = pread_pwrite(task, host, args, 1)};
+    case 19: return (GuestSyscallResult){.value = io_vectors(task, host, args, 0)};
+    case 20: return (GuestSyscallResult){.value = io_vectors(task, host, args, 1)};
+    case 21: return (GuestSyscallResult){.value = operate(task, host, GUEST_ACCESSAT,
         (const uint64_t[6]){(uint64_t)(int64_t)KERNEL_AT_FDCWD, args[0], args[1]})};
-    case 22: return (GuestSyscallResult){.value = operate(memory, host, GUEST_PIPE, (const uint64_t[6]){args[0]})};
-    case 24: return (GuestSyscallResult){.value = operate(memory, host, GUEST_YIELD, args)};
-    case 25: return (GuestSyscallResult){.value = operate(memory, host, GUEST_MREMAP, args)};
+    case 22: return (GuestSyscallResult){.value = operate(task, host, GUEST_PIPE, (const uint64_t[6]){args[0]})};
+    case 24: return (GuestSyscallResult){.value = operate(task, host, GUEST_YIELD, args)};
+    case 25: return (GuestSyscallResult){.value = operate(task, host, GUEST_MREMAP, args)};
     case 26: return (GuestSyscallResult){.value = 0}; // msync
-    case 27: return (GuestSyscallResult){.value = operate(memory, host, GUEST_MINCORE, args)};
-    case 28: return (GuestSyscallResult){.value = operate(memory, host, GUEST_MADVISE, args)};
+    case 27: return (GuestSyscallResult){.value = operate(task, host, GUEST_MINCORE, args)};
+    case 28: return (GuestSyscallResult){.value = operate(task, host, GUEST_MADVISE, args)};
     case 32: return (GuestSyscallResult){.value = guest_fd_dup(host->files, (int)(uint32_t)args[0], 0, 0)};
     case 33: return (GuestSyscallResult){.value = dup2_guest(host->files, args)};
-    case 35: return (GuestSyscallResult){.value = operate(memory, host, GUEST_NANOSLEEP, args)};
-    case 39: return (GuestSyscallResult){.value = operate(memory, host, GUEST_GETPID, args)};
-    case 41: return (GuestSyscallResult){.value = operate(memory, host, GUEST_SOCKET, args)};
-    case 42: return (GuestSyscallResult){.value = operate(memory, host, GUEST_CONNECT, args)};
-    case 43: return (GuestSyscallResult){.value = operate(memory, host, GUEST_ACCEPT4,
+    case 35: return (GuestSyscallResult){.value = operate(task, host, GUEST_NANOSLEEP, args)};
+    case 39: return (GuestSyscallResult){.value = operate(task, host, GUEST_GETPID, args)};
+    case 41: return (GuestSyscallResult){.value = operate(task, host, GUEST_SOCKET, args)};
+    case 42: return (GuestSyscallResult){.value = operate(task, host, GUEST_CONNECT, args)};
+    case 43: return (GuestSyscallResult){.value = operate(task, host, GUEST_ACCEPT4,
         (const uint64_t[6]){args[0], args[1], args[2]})};
-    case 44: return (GuestSyscallResult){.value = operate(memory, host, GUEST_SENDTO, args)};
-    case 45: return (GuestSyscallResult){.value = operate(memory, host, GUEST_RECVFROM, args)};
-    case 46: return (GuestSyscallResult){.value = operate(memory, host, GUEST_SENDMSG, args)};
-    case 47: return (GuestSyscallResult){.value = operate(memory, host, GUEST_RECVMSG, args)};
-    case 48: return (GuestSyscallResult){.value = operate(memory, host, GUEST_SHUTDOWN, args)};
-    case 49: return (GuestSyscallResult){.value = operate(memory, host, GUEST_BIND, args)};
-    case 50: return (GuestSyscallResult){.value = operate(memory, host, GUEST_LISTEN, args)};
-    case 51: return (GuestSyscallResult){.value = operate(memory, host, GUEST_GETSOCKNAME, args)};
-    case 52: return (GuestSyscallResult){.value = operate(memory, host, GUEST_GETPEERNAME, args)};
-    case 53: return (GuestSyscallResult){.value = operate(memory, host, GUEST_SOCKETPAIR, args)};
-    case 54: return (GuestSyscallResult){.value = operate(memory, host, GUEST_SETSOCKOPT, args)};
-    case 55: return (GuestSyscallResult){.value = operate(memory, host, GUEST_GETSOCKOPT, args)};
-    case 56: return (GuestSyscallResult){.value = clone_syscall(memory, host, GUEST_X86_64, args)};
+    case 44: return (GuestSyscallResult){.value = operate(task, host, GUEST_SENDTO, args)};
+    case 45: return (GuestSyscallResult){.value = operate(task, host, GUEST_RECVFROM, args)};
+    case 46: return (GuestSyscallResult){.value = operate(task, host, GUEST_SENDMSG, args)};
+    case 47: return (GuestSyscallResult){.value = operate(task, host, GUEST_RECVMSG, args)};
+    case 48: return (GuestSyscallResult){.value = operate(task, host, GUEST_SHUTDOWN, args)};
+    case 49: return (GuestSyscallResult){.value = operate(task, host, GUEST_BIND, args)};
+    case 50: return (GuestSyscallResult){.value = operate(task, host, GUEST_LISTEN, args)};
+    case 51: return (GuestSyscallResult){.value = operate(task, host, GUEST_GETSOCKNAME, args)};
+    case 52: return (GuestSyscallResult){.value = operate(task, host, GUEST_GETPEERNAME, args)};
+    case 53: return (GuestSyscallResult){.value = operate(task, host, GUEST_SOCKETPAIR, args)};
+    case 54: return (GuestSyscallResult){.value = operate(task, host, GUEST_SETSOCKOPT, args)};
+    case 55: return (GuestSyscallResult){.value = operate(task, host, GUEST_GETSOCKOPT, args)};
+    case 56: return (GuestSyscallResult){.value = clone_syscall(task, host, GUEST_X86_64, args)};
     case 57: case 58:
-        return (GuestSyscallResult){.value = clone_guest(memory, host, kernel_clone_fork(call->number == 58),
+        return (GuestSyscallResult){.value = clone_guest(task, host, kernel_clone_fork(call->number == 58),
                                                          KERNEL_TASK_PROCESS)};
-    case 59: return (GuestSyscallResult){.value = operate(memory, host, GUEST_EXECVE, args)};
+    case 59: return (GuestSyscallResult){.value = operate(task, host, GUEST_EXECVE, args)};
     case 60: return (GuestSyscallResult){.value = args[0] & 255, .exited = GUEST_EXIT_THREAD};
-    case 61: return (GuestSyscallResult){.value = operate(memory, host, GUEST_WAIT, args)};
-    case 62: return (GuestSyscallResult){.value = operate(memory, host, GUEST_KILL,
+    case 61: return (GuestSyscallResult){.value = operate(task, host, GUEST_WAIT, args)};
+    case 62: return (GuestSyscallResult){.value = operate(task, host, GUEST_KILL,
         (const uint64_t[6]){args[0], args[1], 0, 0})};
     case 63: return (GuestSyscallResult){.value = uname_guest(memory, (GuestAddress){args[0]}, "x86_64")};
-    case 72: return (GuestSyscallResult){.value = fcntl_guest(memory, host, GUEST_X86_64, args)};
-    case 73: return (GuestSyscallResult){.value = operate(memory, host, GUEST_FLOCK, args)};
-    case 74: case 75: return (GuestSyscallResult){.value = operate(memory, host, GUEST_FSYNC, args)};
-    case 77: return (GuestSyscallResult){.value = operate(memory, host, GUEST_FTRUNCATE, args)};
-    case 79: return (GuestSyscallResult){.value = operate(memory, host, GUEST_GETCWD, args)};
-    case 80: return (GuestSyscallResult){.value = operate(memory, host, GUEST_CHDIR, args)};
-    case 81: return (GuestSyscallResult){.value = operate(memory, host, GUEST_FCHDIR, args)};
-    case 82: return (GuestSyscallResult){.value = operate(memory, host, GUEST_RENAMEAT,
+    case 72: return (GuestSyscallResult){.value = fcntl_guest(task, host, GUEST_X86_64, args)};
+    case 73: return (GuestSyscallResult){.value = operate(task, host, GUEST_FLOCK, args)};
+    case 74: case 75: return (GuestSyscallResult){.value = operate(task, host, GUEST_FSYNC, args)};
+    case 77: return (GuestSyscallResult){.value = operate(task, host, GUEST_FTRUNCATE, args)};
+    case 79: return (GuestSyscallResult){.value = operate(task, host, GUEST_GETCWD, args)};
+    case 80: return (GuestSyscallResult){.value = operate(task, host, GUEST_CHDIR, args)};
+    case 81: return (GuestSyscallResult){.value = operate(task, host, GUEST_FCHDIR, args)};
+    case 82: return (GuestSyscallResult){.value = operate(task, host, GUEST_RENAMEAT,
         (const uint64_t[6]){(uint64_t)(int64_t)KERNEL_AT_FDCWD, args[0],
                             (uint64_t)(int64_t)KERNEL_AT_FDCWD, args[1], 0})};
-    case 83: return (GuestSyscallResult){.value = operate(memory, host, GUEST_MKDIRAT,
+    case 83: return (GuestSyscallResult){.value = operate(task, host, GUEST_MKDIRAT,
         (const uint64_t[6]){(uint64_t)(int64_t)KERNEL_AT_FDCWD, args[0], args[1]})};
-    case 84: return (GuestSyscallResult){.value = operate(memory, host, GUEST_UNLINKAT,
+    case 84: return (GuestSyscallResult){.value = operate(task, host, GUEST_UNLINKAT,
         (const uint64_t[6]){(uint64_t)(int64_t)KERNEL_AT_FDCWD, args[0], KERNEL_AT_REMOVEDIR})};
-    case 86: return (GuestSyscallResult){.value = operate(memory, host, GUEST_LINKAT,
+    case 86: return (GuestSyscallResult){.value = operate(task, host, GUEST_LINKAT,
         (const uint64_t[6]){(uint64_t)(int64_t)KERNEL_AT_FDCWD, args[0],
                             (uint64_t)(int64_t)KERNEL_AT_FDCWD, args[1], 0})};
-    case 87: return (GuestSyscallResult){.value = operate(memory, host, GUEST_UNLINKAT,
+    case 87: return (GuestSyscallResult){.value = operate(task, host, GUEST_UNLINKAT,
         (const uint64_t[6]){(uint64_t)(int64_t)KERNEL_AT_FDCWD, args[0], 0})};
-    case 88: return (GuestSyscallResult){.value = operate(memory, host, GUEST_SYMLINKAT,
+    case 88: return (GuestSyscallResult){.value = operate(task, host, GUEST_SYMLINKAT,
         (const uint64_t[6]){args[0], (uint64_t)(int64_t)KERNEL_AT_FDCWD, args[1]})};
-    case 89: return (GuestSyscallResult){.value = operate(memory, host, GUEST_READLINKAT,
+    case 89: return (GuestSyscallResult){.value = operate(task, host, GUEST_READLINKAT,
         (const uint64_t[6]){(uint64_t)(int64_t)KERNEL_AT_FDCWD, args[0], args[1], args[2]})};
-    case 85: return (GuestSyscallResult){.value = operate(memory, host, GUEST_OPENAT,
+    case 85: return (GuestSyscallResult){.value = operate(task, host, GUEST_OPENAT,
         (const uint64_t[6]){(uint64_t)(int64_t)KERNEL_AT_FDCWD, args[0],
                             KOPEN_WRONLY | KOPEN_CREAT | KOPEN_TRUNC, args[1]})}; // creat
-    case 90: return (GuestSyscallResult){.value = operate(memory, host, GUEST_FCHMODAT,
+    case 90: return (GuestSyscallResult){.value = operate(task, host, GUEST_FCHMODAT,
         (const uint64_t[6]){(uint64_t)(int64_t)KERNEL_AT_FDCWD, args[0], args[1]})}; // chmod
-    case 91: return (GuestSyscallResult){.value = operate(memory, host, GUEST_FCHMOD, args)};
+    case 91: return (GuestSyscallResult){.value = operate(task, host, GUEST_FCHMOD, args)};
     case 92: case 93: case 94: return (GuestSyscallResult){.value = 0}; // chown/fchown/lchown no-op
-    case 95: return (GuestSyscallResult){.value = operate(memory, host, GUEST_UMASK, args)};
-    case 96: return (GuestSyscallResult){.value = operate(memory, host, GUEST_GETTIMEOFDAY, args)};
+    case 95: return (GuestSyscallResult){.value = operate(task, host, GUEST_UMASK, args)};
+    case 96: return (GuestSyscallResult){.value = operate(task, host, GUEST_GETTIMEOFDAY, args)};
     case 97: return (GuestSyscallResult){.value = get_limit(memory, (uint32_t)args[0], args[1])};
     case 102: case 107: return (GuestSyscallResult){.value = guest_effective_uid()};
     case 104: case 108: return (GuestSyscallResult){.value = guest_effective_gid()};
     case 105: return (GuestSyscallResult){.value = (uint32_t)args[0] == guest_effective_uid() ? 0 : -LINUX_EPERM};
     case 106: return (GuestSyscallResult){.value = (uint32_t)args[0] == guest_effective_gid() ? 0 : -LINUX_EPERM};
-    case 109: return (GuestSyscallResult){.value = operate(memory, host, GUEST_SETPGID, args)};
-    case 110: return (GuestSyscallResult){.value = operate(memory, host, GUEST_GETPPID, args)};
-    case 111: return (GuestSyscallResult){.value = operate(memory, host, GUEST_GETPGID, (const uint64_t[6]){0})};
-    case 112: return (GuestSyscallResult){.value = operate(memory, host, GUEST_SETSID, args)};
+    case 109: return (GuestSyscallResult){.value = operate(task, host, GUEST_SETPGID, args)};
+    case 110: return (GuestSyscallResult){.value = operate(task, host, GUEST_GETPPID, args)};
+    case 111: return (GuestSyscallResult){.value = operate(task, host, GUEST_GETPGID, (const uint64_t[6]){0})};
+    case 112: return (GuestSyscallResult){.value = operate(task, host, GUEST_SETSID, args)};
     case 113: return (GuestSyscallResult){.value = ((int32_t)args[0] == -1 || (uint32_t)args[0] == guest_effective_uid()) &&
         ((int32_t)args[1] == -1 || (uint32_t)args[1] == guest_effective_uid()) ? 0 : -LINUX_EPERM};
     case 114: return (GuestSyscallResult){.value = ((int32_t)args[0] == -1 || (uint32_t)args[0] == guest_effective_gid()) &&
@@ -1366,81 +1380,81 @@ static GuestSyscallResult dispatch_x86_64(const GuestMemory *memory, const Guest
         ((int32_t)args[1] == -1 || (uint32_t)args[1] == guest_effective_gid()) &&
         ((int32_t)args[2] == -1 || (uint32_t)args[2] == guest_effective_gid()) ? 0 : -LINUX_EPERM};
     case 120: return (GuestSyscallResult){.value = getres_id_guest(memory, args, guest_effective_gid())};
-    case 121: return (GuestSyscallResult){.value = operate(memory, host, GUEST_GETPGID, args)};
-    case 124: return (GuestSyscallResult){.value = operate(memory, host, GUEST_GETSID, args)};
-    case 133: return (GuestSyscallResult){.value = operate(memory, host, GUEST_MKNODAT,
+    case 121: return (GuestSyscallResult){.value = operate(task, host, GUEST_GETPGID, args)};
+    case 124: return (GuestSyscallResult){.value = operate(task, host, GUEST_GETSID, args)};
+    case 133: return (GuestSyscallResult){.value = operate(task, host, GUEST_MKNODAT,
         (const uint64_t[6]){(uint64_t)(int64_t)KERNEL_AT_FDCWD, args[0], args[1], args[2]})};
-    case 137: return (GuestSyscallResult){.value = operate(memory, host, GUEST_STATFS, args)};
-    case 138: return (GuestSyscallResult){.value = operate(memory, host, GUEST_FSTATFS, args)};
-    case 158: return (GuestSyscallResult){.value = operate(memory, host, GUEST_ARCH_PRCTL, args)};
+    case 137: return (GuestSyscallResult){.value = operate(task, host, GUEST_STATFS, args)};
+    case 138: return (GuestSyscallResult){.value = operate(task, host, GUEST_FSTATFS, args)};
+    case 158: return (GuestSyscallResult){.value = operate(task, host, GUEST_ARCH_PRCTL, args)};
     // setxattr .. fremovexattr: no file system has extended attributes.
     case 188: case 189: case 190: case 191: case 192: case 193: case 194: case 195: case 196: case 197:
     case 198: case 199:
         return (GuestSyscallResult){.value = -LINUX_EOPNOTSUPP};
     case 161: return (GuestSyscallResult){.value = chroot_guest(memory, args[0])};
-    case 186: return (GuestSyscallResult){.value = operate(memory, host, GUEST_GETTID, args)};
-    case 200: return (GuestSyscallResult){.value = operate(memory, host, GUEST_KILL,
+    case 186: return (GuestSyscallResult){.value = operate(task, host, GUEST_GETTID, args)};
+    case 200: return (GuestSyscallResult){.value = operate(task, host, GUEST_KILL,
         (const uint64_t[6]){args[0], args[1], 1, 0})};
-    case 201: return (GuestSyscallResult){.value = operate(memory, host, GUEST_TIME, args)};
-    case 202: return (GuestSyscallResult){.value = operate(memory, host, GUEST_FUTEX, args)};
+    case 201: return (GuestSyscallResult){.value = operate(task, host, GUEST_TIME, args)};
+    case 202: return (GuestSyscallResult){.value = operate(task, host, GUEST_FUTEX, args)};
     case 213:
         if (!host->events || !host->events->create) return (GuestSyscallResult){.value = -LINUX_ENOSYS};
         if ((int)(uint32_t)args[0] <= 0) return (GuestSyscallResult){.value = -LINUX_EINVAL};
         return (GuestSyscallResult){.value = host->events->create(0)};
-    case 217: return (GuestSyscallResult){.value = operate(memory, host, GUEST_GETDENTS, args)};
-    case 218: return (GuestSyscallResult){.value = operate(memory, host, GUEST_SET_TID_ADDRESS, args)};
-    case 228: return (GuestSyscallResult){.value = operate(memory, host, GUEST_CLOCK_GETTIME, args)};
-    case 229: return (GuestSyscallResult){.value = operate(memory, host, GUEST_CLOCK_GETRES, args)};
-    case 230: return (GuestSyscallResult){.value = operate(memory, host, GUEST_CLOCK_NANOSLEEP, args)};
+    case 217: return (GuestSyscallResult){.value = operate(task, host, GUEST_GETDENTS, args)};
+    case 218: return (GuestSyscallResult){.value = operate(task, host, GUEST_SET_TID_ADDRESS, args)};
+    case 228: return (GuestSyscallResult){.value = operate(task, host, GUEST_CLOCK_GETTIME, args)};
+    case 229: return (GuestSyscallResult){.value = operate(task, host, GUEST_CLOCK_GETRES, args)};
+    case 230: return (GuestSyscallResult){.value = operate(task, host, GUEST_CLOCK_NANOSLEEP, args)};
     case 231: return (GuestSyscallResult){.value = args[0] & 255, .exited = GUEST_EXIT_PROCESS};
-    case 232: return (GuestSyscallResult){.value = epoll_wait_guest(memory, host, args, 4, 0)};
-    case 233: return (GuestSyscallResult){.value = epoll_control(memory, host, args, 4)};
-    case 234: return (GuestSyscallResult){.value = operate(memory, host, GUEST_KILL,
+    case 232: return (GuestSyscallResult){.value = epoll_wait_guest(task, host, args, 4, 0)};
+    case 233: return (GuestSyscallResult){.value = epoll_control(task, host, args, 4)};
+    case 234: return (GuestSyscallResult){.value = operate(task, host, GUEST_KILL,
         (const uint64_t[6]){args[0], args[2], 2, args[1]})};
     case 253: return (GuestSyscallResult){.value = inotify_init_guest(host, 0)};
     case 254: return (GuestSyscallResult){.value = inotify_add_watch_guest(host, (int)(uint32_t)args[0])};
     case 255: return (GuestSyscallResult){.value = inotify_rm_watch_guest(host, (int)(uint32_t)args[0])};
-    case 257: return (GuestSyscallResult){.value = operate(memory, host, GUEST_OPENAT,
+    case 257: return (GuestSyscallResult){.value = operate(task, host, GUEST_OPENAT,
         (const uint64_t[6]){args[0], args[1], kernel_open_flags_from_x86_64(args[2]), args[3]})};
-    case 258: return (GuestSyscallResult){.value = operate(memory, host, GUEST_MKDIRAT, args)};
-    case 259: return (GuestSyscallResult){.value = operate(memory, host, GUEST_MKNODAT, args)};
+    case 258: return (GuestSyscallResult){.value = operate(task, host, GUEST_MKDIRAT, args)};
+    case 259: return (GuestSyscallResult){.value = operate(task, host, GUEST_MKNODAT, args)};
     case 260: return (GuestSyscallResult){.value = 0}; // fchownat no-op
-    case 262: return (GuestSyscallResult){.value = operate(memory, host, GUEST_STATAT, args)};
-    case 263: return (GuestSyscallResult){.value = operate(memory, host, GUEST_UNLINKAT, args)};
-    case 264: return (GuestSyscallResult){.value = operate(memory, host, GUEST_RENAMEAT,
+    case 262: return (GuestSyscallResult){.value = operate(task, host, GUEST_STATAT, args)};
+    case 263: return (GuestSyscallResult){.value = operate(task, host, GUEST_UNLINKAT, args)};
+    case 264: return (GuestSyscallResult){.value = operate(task, host, GUEST_RENAMEAT,
         (const uint64_t[6]){args[0], args[1], args[2], args[3], 0})};
-    case 265: return (GuestSyscallResult){.value = operate(memory, host, GUEST_LINKAT, args)};
-    case 266: return (GuestSyscallResult){.value = operate(memory, host, GUEST_SYMLINKAT, args)};
-    case 267: return (GuestSyscallResult){.value = operate(memory, host, GUEST_READLINKAT, args)};
-    case 268: return (GuestSyscallResult){.value = operate(memory, host, GUEST_FCHMODAT, args)};
-    case 269: return (GuestSyscallResult){.value = operate(memory, host, GUEST_ACCESSAT,
+    case 265: return (GuestSyscallResult){.value = operate(task, host, GUEST_LINKAT, args)};
+    case 266: return (GuestSyscallResult){.value = operate(task, host, GUEST_SYMLINKAT, args)};
+    case 267: return (GuestSyscallResult){.value = operate(task, host, GUEST_READLINKAT, args)};
+    case 268: return (GuestSyscallResult){.value = operate(task, host, GUEST_FCHMODAT, args)};
+    case 269: return (GuestSyscallResult){.value = operate(task, host, GUEST_ACCESSAT,
         (const uint64_t[6]){args[0], args[1], args[2]})};
-    case 270: return (GuestSyscallResult){.value = pselect_guest(memory, host, args)};
-    case 271: return (GuestSyscallResult){.value = poll_guest(memory, host, args, 1)};
-    case 280: return (GuestSyscallResult){.value = operate(memory, host, GUEST_UTIMENSAT, args)};
-    case 281: return (GuestSyscallResult){.value = epoll_wait_guest(memory, host, args, 4, 1)};
-    case 282: return (GuestSyscallResult){.value = signalfd_guest(memory, host, args, 0)};
-    case 283: return (GuestSyscallResult){.value = operate(memory, host, GUEST_TIMERFD_CREATE, args)};
+    case 270: return (GuestSyscallResult){.value = pselect_guest(task, host, args)};
+    case 271: return (GuestSyscallResult){.value = poll_guest(task, host, args, 1)};
+    case 280: return (GuestSyscallResult){.value = operate(task, host, GUEST_UTIMENSAT, args)};
+    case 281: return (GuestSyscallResult){.value = epoll_wait_guest(task, host, args, 4, 1)};
+    case 282: return (GuestSyscallResult){.value = signalfd_guest(task, host, args, 0)};
+    case 283: return (GuestSyscallResult){.value = operate(task, host, GUEST_TIMERFD_CREATE, args)};
     case 284: return (GuestSyscallResult){.value = host->events && host->events->counter
         ? host->events->counter((uint32_t)args[0], 0) : -LINUX_ENOSYS};
-    case 285: return (GuestSyscallResult){.value = operate(memory, host, GUEST_FALLOCATE, args)};
-    case 286: return (GuestSyscallResult){.value = operate(memory, host, GUEST_TIMERFD_SET, args)};
-    case 287: return (GuestSyscallResult){.value = operate(memory, host, GUEST_TIMERFD_GET, args)};
-    case 288: return (GuestSyscallResult){.value = operate(memory, host, GUEST_ACCEPT4, args)};
-    case 289: return (GuestSyscallResult){.value = signalfd_guest(memory, host, args, 1)};
+    case 285: return (GuestSyscallResult){.value = operate(task, host, GUEST_FALLOCATE, args)};
+    case 286: return (GuestSyscallResult){.value = operate(task, host, GUEST_TIMERFD_SET, args)};
+    case 287: return (GuestSyscallResult){.value = operate(task, host, GUEST_TIMERFD_GET, args)};
+    case 288: return (GuestSyscallResult){.value = operate(task, host, GUEST_ACCEPT4, args)};
+    case 289: return (GuestSyscallResult){.value = signalfd_guest(task, host, args, 1)};
     case 290: return (GuestSyscallResult){.value = host->events && host->events->counter
         ? host->events->counter((uint32_t)args[0], (uint32_t)args[1]) : -LINUX_ENOSYS};
     case 291: return (GuestSyscallResult){.value = host->events && host->events->create
         ? host->events->create((uint32_t)args[0]) : -LINUX_ENOSYS};
     case 292: return (GuestSyscallResult){.value = dup3_guest(host->files, args)};
-    case 293: return (GuestSyscallResult){.value = operate(memory, host, GUEST_PIPE, args)};
+    case 293: return (GuestSyscallResult){.value = operate(task, host, GUEST_PIPE, args)};
     case 294: return (GuestSyscallResult){.value = inotify_init_guest(host, (uint32_t)args[0])};
-    case 302: return (GuestSyscallResult){.value = prlimit_guest(memory, host, args)};
-    case 316: return (GuestSyscallResult){.value = operate(memory, host, GUEST_RENAMEAT, args)};
-    case 318: return (GuestSyscallResult){.value = operate(memory, host, GUEST_GETRANDOM, args)};
-    case 319: return (GuestSyscallResult){.value = operate(memory, host, GUEST_MEMFD_CREATE, args)};
-    case 332: return (GuestSyscallResult){.value = operate(memory, host, GUEST_STATX, args)};
-    case 439: return (GuestSyscallResult){.value = operate(memory, host, GUEST_ACCESSAT, args)};
+    case 302: return (GuestSyscallResult){.value = prlimit_guest(task, host, args)};
+    case 316: return (GuestSyscallResult){.value = operate(task, host, GUEST_RENAMEAT, args)};
+    case 318: return (GuestSyscallResult){.value = operate(task, host, GUEST_GETRANDOM, args)};
+    case 319: return (GuestSyscallResult){.value = operate(task, host, GUEST_MEMFD_CREATE, args)};
+    case 332: return (GuestSyscallResult){.value = operate(task, host, GUEST_STATX, args)};
+    case 439: return (GuestSyscallResult){.value = operate(task, host, GUEST_ACCESSAT, args)};
     // Explicitly unsupported modern syscalls with safe libc fallbacks:
     case 324: // membarrier
     case 334: // rseq
@@ -1452,12 +1466,10 @@ static GuestSyscallResult dispatch_x86_64(const GuestMemory *memory, const Guest
     }
 }
 
-GuestSyscallResult linux_aarch64_syscall(const GuestMemory *memory, const GuestHost *host,
-                                       const GuestSyscall *call) {
-    return trace_return(GUEST_AARCH64, call, dispatch_aarch64(memory, host, call));
+GuestSyscallResult linux_aarch64_syscall(KernelTask *task, const GuestHost *host, const GuestSyscall *call) {
+    return trace_return(GUEST_AARCH64, call, dispatch_aarch64(task, host, call));
 }
 
-GuestSyscallResult linux_x86_64_syscall(const GuestMemory *memory, const GuestHost *host,
-                                      const GuestSyscall *call) {
-    return trace_return(GUEST_X86_64, call, dispatch_x86_64(memory, host, call));
+GuestSyscallResult linux_x86_64_syscall(KernelTask *task, const GuestHost *host, const GuestSyscall *call) {
+    return trace_return(GUEST_X86_64, call, dispatch_x86_64(task, host, call));
 }

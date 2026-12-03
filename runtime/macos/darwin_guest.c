@@ -61,6 +61,10 @@ typedef struct {
     unsigned path_flags;
 } GuestVfsFile;
 
+static KernelProcess process;
+
+// What the macOS worker still keeps for the process itself; moves into `process` as its system
+// calls move into core/ (refactor/02-context.md, 2.2).
 static struct {
     GuestMemory *memory;
     GuestFdTable files;
@@ -202,8 +206,11 @@ GuestFdResource darwin_stream_file(int fd) {
     return resource;
 }
 
+KernelProcess *darwin_guest_process(void) { return &process; }
+
 int darwin_guest_init(GuestMemory *memory, int rootfs, int in_instance, DarwinGuestExec exec,
                       pthread_mutex_t *process_lock) {
+    process = (KernelProcess){.machine = GUEST_AARCH64, .memory = memory};
     task.memory = memory;
     task.rootfs = rootfs;
     task.in_instance = in_instance;
@@ -2447,7 +2454,8 @@ static int64_t guest_capset(uint64_t hdr_addr, uint64_t data_addr) {
     return 0;
 }
 
-static int64_t operation(GuestOperation op, const uint64_t args[6]) {
+static int64_t operation(KernelTask *kernel_task, GuestOperation op, const uint64_t args[6]) {
+    (void)kernel_task; // the calling thread is the one this runs on
     if (op == GUEST_SENDMSG || op == GUEST_RECVMSG) {
         const GuestFdResource *resource = guest_fd_get(&task.files, (int)(uint32_t)args[0]);
         if (resource && guest_socket_is_local(*resource)) return darwin_unix_message(&sockets, op, args);

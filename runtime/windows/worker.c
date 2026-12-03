@@ -14,6 +14,7 @@
 #include "../core/pipe.h"
 #include "../core/signal.h"
 #include "../core/sys_task.h"
+#include "../core/task.h"
 #include "../core/vdso.h"
 #include "../core/vfs.h"
 #include "../core/socket.h"
@@ -88,6 +89,7 @@ typedef struct WindowsThread {
     CONTEXT saved;
     uintptr_t dispatch_sp;
 #endif
+    KernelTask task;
     uint64_t fs_base;
     uint64_t signal_mask;
     uint32_t *clear_tid;
@@ -111,6 +113,7 @@ static _Thread_local WindowsThread *active;
 static WindowsThread main_thread;
 
 static struct {
+    KernelProcess process; // its memory is image.memory
     WindowsImage image;
     GuestFdTable files;
     int trace;
@@ -709,6 +712,7 @@ static int64_t clone_thread(const uint64_t args[6]) {
     HANDLE ready = child->ready;
     uint32_t tid = (uint32_t)InterlockedIncrement(&worker.next_tid);
     child->tid = tid;
+    child->task = (KernelTask){.process = &worker.process};
     child->fs_base = flags & SETTLS ? args[4] : active->fs_base;
     child->signal_mask = active->signal_mask;
     if (flags & CHILD_SETTID) child->set_tid = (void *)(uintptr_t)args[3];
@@ -1103,7 +1107,8 @@ static int64_t guest_nanosleep(uint64_t address) {
     return windows_nanosleep_guest(&worker.image.memory, address, &hooks);
 }
 
-static int64_t operation(GuestOperation op, const uint64_t args[6]) {
+static int64_t operation(KernelTask *task, GuestOperation op, const uint64_t args[6]) {
+    (void)task; // the calling thread is `active`
     if (op == GUEST_SOCKETPAIR) return guest_socketpair(args);
     if (op == GUEST_SHUTDOWN || op == GUEST_SENDTO || op == GUEST_RECVFROM) {
         const GuestFdResource *fd = guest_fd_get(&worker.files, (int)(uint32_t)args[0]);
@@ -1488,7 +1493,7 @@ uintptr_t x86_64_shadow_handle_syscall(X86ThreadState *state, uint64_t next_rip)
     else if (!futex) AcquireSRWLockShared(&worker.memory_lock);
     int lock = fd_syscall(call.number);
     if (lock) AcquireSRWLockExclusive(&worker.fd_lock);
-    GuestSyscallResult result = linux_x86_64_syscall(&worker.image.memory, &windows_host, &call);
+    GuestSyscallResult result = linux_x86_64_syscall(&active->task, &windows_host, &call);
     if (call.number == 11 && result.value == 0 && unmap_exits_thread(&call, state->saved_rsp, state->saved_rip))
         result.exited = GUEST_EXIT_THREAD;
     if (worker.trace) {
@@ -1628,7 +1633,7 @@ static void dispatch(void) {
     else if (!futex) AcquireSRWLockShared(&worker.memory_lock);
     int lock = fd_syscall(call.number);
     if (lock) AcquireSRWLockExclusive(&worker.fd_lock);
-    GuestSyscallResult result = linux_x86_64_syscall(&worker.image.memory, &windows_host, &call);
+    GuestSyscallResult result = linux_x86_64_syscall(&active->task, &windows_host, &call);
     if (call.number == 11 && result.value == 0 && unmap_exits_thread(&call, regs))
         result.exited = GUEST_EXIT_THREAD;
     if (worker.trace) {
@@ -1715,7 +1720,9 @@ static int start_guest(const ElfImage *image, GuestAddress entry, GuestAddress i
     // uses guest RSP before the handler can switch to an ordinary Win64 frame.
     GuestMemory *memory = &worker.image.memory;
     memory->stack = (GuestRegion){{(uintptr_t)guest_stack}, sizeof(guest_stack), GUEST_READ | GUEST_WRITE};
+    worker.process = (KernelProcess){.machine = GUEST_X86_64, .memory = &worker.image.memory};
     active = &main_thread;
+    active->task = (KernelTask){.process = &worker.process};
     active->tid = GetCurrentProcessId();
     worker.next_tid = (LONG)active->tid;
     worker.live_threads = 1;

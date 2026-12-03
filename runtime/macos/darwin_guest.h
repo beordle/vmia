@@ -4,10 +4,13 @@
 #include <pthread.h>
 #include "../core/guest.h"
 #include "../core/signal.h"
+#include "../core/task.h"
 
 extern const GuestHost darwin_guest_host;
 typedef struct { uint64_t handler, flags, restorer, mask; } LinuxSigAction;
 typedef int (*DarwinGuestExec)(int fd, const char *path, size_t argc, char **argv, size_t envc, char **envp);
+// The guest process this worker runs (core/task.h), set up by darwin_guest_init.
+KernelProcess *darwin_guest_process(void);
 int darwin_guest_init(GuestMemory *memory, int rootfs, int in_instance, DarwinGuestExec exec,
                       pthread_mutex_t *process_lock);
 GuestFdResource darwin_native_file(int fd);

@@ -104,6 +104,7 @@ typedef struct {
     volatile sig_atomic_t phase;
     volatile sig_atomic_t status;
     unsigned tid;
+    KernelTask task;
 } GuestThread;
 
 static _Thread_local GuestThread guest;
@@ -570,7 +571,7 @@ static void dispatch_syscall(void) {
         // The fork path has no sibling guest threads. No host lock is carried
         // to either branch of fork, including the child that resumes this frame.
         if (fork_only) pthread_mutex_unlock(&process_lock);
-        result = linux_aarch64_syscall(&execution.memory, &darwin_guest_host, &call);
+        result = linux_aarch64_syscall(&guest.task, &darwin_guest_host, &call);
         if (fork_only) {
             pthread_mutex_lock(&process_lock);
             if (result.value == 0) {
@@ -1070,6 +1071,7 @@ static void *enter_thread(void *argument) {
     guest.tls = start->tls;
     guest.x18 = start->x18;
     guest.tid = start->tid;
+    guest.task = (KernelTask){.process = darwin_guest_process()};
     guest.clear_tid = start->clear_tid;
     uint64_t set_tid = start->set_tid;
     darwin_guest_inherit_signal_mask(start->signal_mask);
@@ -1493,6 +1495,7 @@ int main(int argc, char **argv) {
         if (fd >= 0) execution.diagnostic_fd = fd;
     }
     guest.tid = next_tid = (unsigned)getpid();
+    guest.task = (KernelTask){.process = darwin_guest_process()};
     syscall_entry_set_pid(next_tid);
     // fixed_native_run replaces these when it takes over (at start or on execve).
     exec_hooks_set(&guest_code_exec_hooks);

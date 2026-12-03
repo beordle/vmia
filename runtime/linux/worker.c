@@ -32,6 +32,7 @@
 #include "../core/guest.h"
 #include "../core/sys_file.h"
 #include "../core/sys_task.h"
+#include "../core/task.h"
 #include "../core/vdso.h"
 #include "../core/vfs.h"
 #include "../host/posix/dir_fs.h"
@@ -44,6 +45,7 @@
 #include <sched.h>
 #include <semaphore.h>
 #include <setjmp.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -78,14 +80,17 @@ typedef struct {
     uint64_t handler, flags, restorer, mask;
 } GuestSigaction;
 
-// A guest thread and the host thread that runs it. `guest` is first: the engines know only it.
+// A guest thread and the host thread that runs it. `guest` is first: the engines know only it;
+// the kernel knows only `task`.
 typedef struct {
     LinuxGuestThread guest;
+    KernelTask task;
     jmp_buf exit; // where the host thread goes when the guest thread ends (run_thread)
 } WorkerThread;
 
 static struct {
     const LinuxEngine *engine;
+    KernelProcess process;
     LinuxAddressSpace space;
     GuestFdTable files;
     KernelFiles kernel_files;
@@ -230,9 +235,11 @@ static int64_t blocking_syscall(long number, const uint64_t args[6]) {
     return result < 0 ? -(int64_t)error : result;
 }
 
-static LinuxGuestThread *calling_thread(void) { return linux_thread_current(); }
-
 static WorkerThread *worker_thread(LinuxGuestThread *thread) { return (WorkerThread *)thread; }
+
+static WorkerThread *task_thread(KernelTask *task) {
+    return (WorkerThread *)((char *)task - offsetof(WorkerThread, task));
+}
 
 // ---- Threads and processes ----------------------------------------------------------------------
 
@@ -265,6 +272,7 @@ static int64_t clone_thread(LinuxGuestThread *parent, const uint64_t args[6]) {
     if (!child) return -LINUX_ENOMEM;
     child->guest.guest_fs = request.flags & KERNEL_CLONE_SETTLS ? request.tls : parent->guest_fs;
     child->guest.signal_mask = parent->signal_mask;
+    child->task = (KernelTask){.process = &worker.process};
     if (request.flags & KERNEL_CLONE_CHILD_CLEARTID)
         child->guest.clear_child_tid = (uint32_t *)(uintptr_t)request.child_tid;
     int error = worker.engine->clone(parent, &child->guest, request.stack);
@@ -495,8 +503,8 @@ static int64_t send_signal(const uint64_t args[6]) {
     return host_result(result);
 }
 
-static int64_t operation(GuestOperation op, const uint64_t args[6]) {
-    LinuxGuestThread *thread = calling_thread();
+static int64_t operation(KernelTask *task, GuestOperation op, const uint64_t args[6]) {
+    LinuxGuestThread *thread = &task_thread(task)->guest;
     switch (op) {
     case GUEST_MMAP: return map(args);
     case GUEST_MUNMAP: return linux_memory_unmap(&worker.space, args[0], args[1]);
@@ -546,7 +554,7 @@ static const GuestHost host = {
 
 static int64_t handle_syscall(LinuxGuestThread *thread, const GuestSyscall *call) {
     pthread_mutex_lock(&worker.lock);
-    GuestSyscallResult result = linux_x86_64_syscall(memory(), &host, call);
+    GuestSyscallResult result = linux_x86_64_syscall(&worker_thread(thread)->task, &host, call);
     if (result.exited && worker.vfork) {
         // A vfork child that exits becomes a process only to end with its status.
         pid_t pid = fork_host();
@@ -689,6 +697,7 @@ int main(int argc, char **argv) {
     if (guest_limit < (UINT64_C(1) << 32)) fail("the worker must be a position-independent executable loaded high");
     if (guest_limit > GUEST_TOP) guest_limit = GUEST_TOP;
     linux_memory_init(&worker.space, GUEST_BASE, guest_limit);
+    worker.process = (KernelProcess){.machine = GUEST_X86_64, .memory = &worker.space.memory};
     if ((size_t)sysconf(_SC_PAGESIZE) != memory()->page_size) fail("the host page size is not 4 KiB");
 
     // Setting up the process takes the process lock, as system calls do: opening files can drop it.
@@ -720,6 +729,7 @@ int main(int argc, char **argv) {
     set_process_info();
     worker.engine = select_engine(&config);
     worker.main_thread.guest.tid = (uint32_t)gettid();
+    worker.main_thread.task = (KernelTask){.process = &worker.process};
     worker.live_threads = 1;
     pthread_mutex_unlock(&worker.lock);
 

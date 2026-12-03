@@ -53,6 +53,7 @@ typedef struct DarwinThread {
     void *dispatch_stack;
     void *signal_stack;
     pthread_t host_thread;
+    KernelTask task;
     uint64_t signal_mask;
     _Atomic uint64_t thread_pending;
     LinuxSignalfdSiginfo thread_pending_info[64];
@@ -746,6 +747,7 @@ static int allocate_thread_state(DarwinThread **out) {
     DarwinThread *st = NULL;
     if (posix_memalign((void **)&st, 64, sizeof(*st))) return -1;
     memset(st, 0, sizeof(*st));
+    st->task = (KernelTask){.process = darwin_guest_process()};
     void *dstack = mmap(NULL, FN_DISPATCH_STACK_SIZE, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
     void *sstack = mmap(NULL, FN_SIGNAL_STACK_SIZE, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
     if (dstack == MAP_FAILED || sstack == MAP_FAILED) {
@@ -1278,7 +1280,7 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
     if (call.number == 113 && (call.args[0] <= 7) && call.args[1]) {
         pthread_mutex_lock(engine.lock);
         ++engine.syscalls;
-        GuestSyscallResult res = linux_aarch64_syscall(engine.memory, &darwin_guest_host, &call);
+        GuestSyscallResult res = linux_aarch64_syscall(&state->task, &darwin_guest_host, &call);
         arch_state->saved_x[0] = (uint64_t)res.value;
         uintptr_t shadow = enter_guest_pc_locked(arch_state, next_pc);
         pthread_mutex_unlock(engine.lock);
@@ -1328,7 +1330,7 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
         if (call.args[1] == 0 && !call.args[2] && fn_has_deliverable_signal_locked(state)) {
             result.value = -LINUX_EINTR;
         } else {
-            result = linux_aarch64_syscall(engine.memory, &darwin_guest_host, &call);
+            result = linux_aarch64_syscall(&state->task, &darwin_guest_host, &call);
         }
         break;
     case 96:
@@ -1386,7 +1388,7 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
         result.value = fn_sigsuspend_locked(state, call.args);
         break;
     case 135: // rt_sigprocmask
-        result = linux_aarch64_syscall(engine.memory, &darwin_guest_host, &call);
+        result = linux_aarch64_syscall(&state->task, &darwin_guest_host, &call);
         state->signal_mask = darwin_guest_signal_mask();
         break;
     case 136: { // rt_sigpending
@@ -1430,7 +1432,7 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
         int is_fork_like = (call.args[0] == 17 && !call.args[1]) ||
                            (call.args[0] == 0x4111 || call.args[0] == 0x4011); // musl posix_spawn vfork-clone
         if (is_fork_like) {
-            result = linux_aarch64_syscall(engine.memory, &darwin_guest_host, &call);
+            result = linux_aarch64_syscall(&state->task, &darwin_guest_host, &call);
             if (result.value == 0) {
                 // Child process after fork(): macOS does not preserve MAP_JIT across fork(),
                 // and any contended pthread_mutex_t carries stale parent waiter/owner state.
@@ -1466,7 +1468,7 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
         break;
     }
     default:
-        result = linux_aarch64_syscall(engine.memory, &darwin_guest_host, &call);
+        result = linux_aarch64_syscall(&state->task, &darwin_guest_host, &call);
         break;
     }
 

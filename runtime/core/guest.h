@@ -117,6 +117,7 @@ enum {
 };
 
 struct KernelFiles;
+struct KernelTask;
 
 typedef struct {
     GuestFdTable *files;
@@ -126,7 +127,8 @@ typedef struct {
     int64_t (*rw)(GuestFdResource resource, GuestAddress start, size_t size, int writing);
     int64_t (*writev)(GuestFdResource resource, const GuestIOVec *vectors, size_t count);
     int64_t (*readv)(GuestFdResource resource, const GuestIOVec *vectors, size_t count);
-    int64_t (*operation)(GuestOperation operation, const uint64_t args[6]);
+    // For the calls core/ does not answer itself, on behalf of `task` (core/task.h).
+    int64_t (*operation)(struct KernelTask *task, GuestOperation operation, const uint64_t args[6]);
     const GuestFdEventOps *events; // each member optional: a NULL one makes its calls ENOSYS
     uint64_t (*exchange_signal_mask)(uint64_t new_mask);
 } GuestHost;
@@ -150,9 +152,8 @@ unsigned linux_trace_mask(void);
 uint32_t guest_effective_uid(void);
 uint32_t guest_effective_gid(void);
 const char *linux_syscall_name(GuestMachine machine, uint64_t number, unsigned *category);
-GuestSyscallResult linux_aarch64_syscall(const GuestMemory *memory, const GuestHost *host,
-                                       const GuestSyscall *call);
-GuestSyscallResult linux_x86_64_syscall(const GuestMemory *memory, const GuestHost *host,
-                                      const GuestSyscall *call);
+// A system call of `task`, in its process's memory.
+GuestSyscallResult linux_aarch64_syscall(struct KernelTask *task, const GuestHost *host, const GuestSyscall *call);
+GuestSyscallResult linux_x86_64_syscall(struct KernelTask *task, const GuestHost *host, const GuestSyscall *call);
 
 #endif
