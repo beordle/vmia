@@ -48,6 +48,9 @@
 #include <sys/prctl.h>
 #include <sys/random.h>
 #include <sys/select.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/syscall.h>
@@ -1659,8 +1662,174 @@ static void check_signals(void) {
     int timed_out = sigtimedwait(&waited_for, &got, &short_time) == -1 && errno == EAGAIN;
     sigprocmask(SIG_SETMASK, &mask, NULL);
     report("signal-sigtimedwait", first && in_order && timed_out, "sigtimedwait");
+
+    // An ignored signal another process sends waits while the receiver blocks it, as one not
+    // ignored does: sigwaitinfo takes it. SIGCHLD too, which a child's end then does not send.
+    sigset_t ignored_set;
+    sigemptyset(&ignored_set);
+    sigaddset(&ignored_set, SIGUSR1);
+    sigaddset(&ignored_set, SIGCHLD);
+    signal(SIGUSR1, SIG_IGN);
+    signal(SIGCHLD, SIG_IGN);
+    sigprocmask(SIG_BLOCK, &ignored_set, &mask);
+    int sent[2];
+    pid = pipe(sent) == 0 ? fork() : -1;
+    if (pid == 0) {
+        kill(getppid(), SIGUSR1);
+        kill(getppid(), SIGCHLD);
+        _exit(write(sent[1], "k", 1) == 1 ? 0 : 1);
+    }
+    close(sent[1]);
+    char sent_mark = 0;
+    int sends = read(sent[0], &sent_mark, 1) == 1;
+    close(sent[0]);
+    struct timespec patience = {2, 0};
+    siginfo_t first_info = {0}, second_info = {0};
+    int first_signal = sigtimedwait(&ignored_set, &first_info, &patience);
+    int second_signal = sigtimedwait(&ignored_set, &second_info, &patience);
+    // The child is reaped as it ends: waitpid waits for that, and finds no child.
+    int reaped = waitpid(pid, NULL, 0) == -1 && errno == ECHILD;
+    sigprocmask(SIG_SETMASK, &mask, NULL);
+    signal(SIGCHLD, SIG_DFL);
+    signal(SIGUSR1, SIG_DFL);
+    char what[160];
+    snprintf(what, sizeof(what),
+             "an ignored signal sent while blocked was lost: child %d sent %d, took %d (code %d, pid %d) and %d "
+             "(code %d, pid %d), reaped %d",
+             (int)pid, sends, first_signal, first_info.si_code, (int)first_info.si_pid, second_signal,
+             second_info.si_code, (int)second_info.si_pid, reaped);
+    report("signal-ignored-blocked",
+           pid > 0 && sends && first_signal == SIGUSR1 && first_info.si_code == SI_USER && first_info.si_pid == pid &&
+               second_signal == SIGCHLD && second_info.si_code == SI_USER && second_info.si_pid == pid && reaped,
+           what);
     signal(SIGUSR1, SIG_DFL);
     signal(SIGUSR2, SIG_DFL);
+}
+
+// ---- Signal-driven I/O ------------------------------------------------------------------------
+
+// Takes the signals of `set` that are pending now, so that none is left for the next check.
+static void drain_signals(const sigset_t *set) {
+    struct timespec none = {0, 0};
+    siginfo_t info;
+    while (sigtimedwait(set, &info, &none) > 0) {}
+}
+
+// A connected pair of TCP sockets on the loopback, or -1s.
+static void tcp_pair(int pair[2]) {
+    struct sockaddr_in address = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    socklen_t size = sizeof(address);
+    int listener = socket(AF_INET, SOCK_STREAM, 0);
+    pair[0] = pair[1] = -1;
+    if (listener < 0 || bind(listener, (struct sockaddr *)&address, sizeof(address)) || listen(listener, 1) ||
+        getsockname(listener, (struct sockaddr *)&address, &size)) {
+        close(listener);
+        return;
+    }
+    pair[1] = socket(AF_INET, SOCK_STREAM, 0);
+    if (pair[1] >= 0 && !connect(pair[1], (struct sockaddr *)&address, sizeof(address))) pair[0] = accept(listener, NULL, NULL);
+    close(listener);
+}
+
+// An open file with O_ASYNC sends its owner a signal as it becomes ready: the F_SETSIG one, with
+// the descriptor O_ASYNC was set through (si_fd), what happened (si_code POLL_IN) and the band, or
+// SIGIO with no siginfo of the file's (SI_KERNEL). The owner stays with the open file; it may be
+// another process. A socket with out-of-band data sends SIGURG to its owner.
+static void check_async_io(void) {
+    int rt = SIGRTMIN + 3;
+    sigset_t io, mask;
+    sigemptyset(&io);
+    sigaddset(&io, SIGIO);
+    sigaddset(&io, SIGURG);
+    sigaddset(&io, rt);
+    sigprocmask(SIG_BLOCK, &io, &mask);
+    struct timespec patience = {2, 0};
+    siginfo_t info;
+
+    int ends[2];
+    if (pipe(ends)) ends[0] = ends[1] = -1;
+    int fresh = fcntl(ends[0], F_GETOWN) == 0 && fcntl(ends[0], F_GETSIG) == 0;
+    int owned = fcntl(ends[0], F_SETOWN, getpid()) == 0 && fcntl(ends[0], F_GETOWN) == getpid();
+    struct f_owner_ex owner = {.type = F_OWNER_TID, .pid = (pid_t)syscall(SYS_gettid)}, read_back = {0};
+    int group = fcntl(ends[0], F_SETOWN, -getpgrp()) == 0 && fcntl(ends[0], F_GETOWN) == -getpgrp() &&
+                fcntl(ends[0], F_GETOWN_EX, &read_back) == 0 && read_back.type == F_OWNER_PGRP &&
+                read_back.pid == getpgrp();
+    int thread = fcntl(ends[0], F_SETOWN_EX, &owner) == 0 && fcntl(ends[0], F_GETOWN_EX, &read_back) == 0 &&
+                 read_back.type == F_OWNER_TID && read_back.pid == owner.pid;
+    int missing = fcntl(ends[0], F_SETOWN, 0x3fffffff) == -1 && errno == ESRCH;
+    int bad_signal = fcntl(ends[0], F_SETSIG, 65) == -1 && errno == EINVAL;
+    report("async-owner", fresh && owned && group && thread && missing && bad_signal,
+           "F_SETOWN, F_GETOWN, F_SETOWN_EX, F_GETOWN_EX or F_SETSIG");
+
+    // A pipe a child writes to: its reader gets F_SETSIG's signal with the reader's descriptor.
+    int on = fcntl(ends[0], F_SETOWN, getpid()) == 0 && fcntl(ends[0], F_SETSIG, SIGIO) == 0 &&
+             fcntl(ends[0], F_SETFL, fcntl(ends[0], F_GETFL) | O_ASYNC) == 0 &&
+             (fcntl(ends[0], F_GETFL) & O_ASYNC) && fcntl(ends[0], F_GETSIG) == SIGIO;
+    pid_t pid = fork();
+    if (pid == 0) _exit(write(ends[1], "x", 1) == 1 ? 0 : 1);
+    int signal = sigtimedwait(&io, &info, &patience);
+    report("async-pipe",
+           on && signal == SIGIO && info.si_code == POLL_IN && info.si_fd == ends[0] && (info.si_band & POLLIN) &&
+               exit_status(pid) == 0,
+           "the reader got no SIGIO naming its descriptor");
+    char byte;
+    if (read(ends[0], &byte, 1) != 1) byte = 0;
+    drain_signals(&io);
+
+    // Another process owns it: the signal goes to it, through the process table.
+    pid = fork();
+    if (pid == 0) {
+        siginfo_t got;
+        struct timespec longer = {5, 0};
+        _exit(sigtimedwait(&io, &got, &longer) == SIGIO && got.si_code == POLL_IN && got.si_fd == ends[0] ? 0 : 1);
+    }
+    int other = fcntl(ends[0], F_SETOWN, pid) == 0 && write(ends[1], "y", 1) == 1;
+    report("async-other-owner", other && exit_status(pid) == 0, "the owning process got no SIGIO");
+    if (read(ends[0], &byte, 1) != 1) byte = 0;
+    close(ends[0]);
+    close(ends[1]);
+    drain_signals(&io);
+
+    // A pseudo-terminal's master, as its replica writes.
+    int controller = posix_openpt(O_RDWR | O_NOCTTY);
+    const char *name = controller >= 0 && !grantpt(controller) && !unlockpt(controller) ? ptsname(controller) : NULL;
+    int replica = name ? open(name, O_RDWR | O_NOCTTY) : -1;
+    if (replica < 0) {
+        printf("skip async-terminal: no pseudo-terminals (errno %d)\n", errno);
+    } else {
+        on = fcntl(controller, F_SETOWN, getpid()) == 0 && fcntl(controller, F_SETSIG, SIGIO) == 0 &&
+             fcntl(controller, F_SETFL, fcntl(controller, F_GETFL) | O_ASYNC) == 0;
+        signal = write(replica, "t\n", 2) == 2 ? sigtimedwait(&io, &info, &patience) : -1;
+        report("async-terminal", on && signal == SIGIO && info.si_code == POLL_IN && info.si_fd == controller,
+               "the master got no SIGIO naming it");
+    }
+    if (replica >= 0) close(replica);
+    if (controller >= 0) close(controller);
+    drain_signals(&io);
+
+    // A socket without F_SETSIG sends plain SIGIO; with a real-time signal, one per change.
+    int pair[2];
+    tcp_pair(pair);
+    on = fcntl(pair[0], F_SETOWN, getpid()) == 0 && fcntl(pair[0], F_SETFL, fcntl(pair[0], F_GETFL) | O_ASYNC) == 0;
+    signal = write(pair[1], "z", 1) == 1 ? sigtimedwait(&io, &info, &patience) : -1;
+    report("async-socket", on && signal == SIGIO && info.si_code == SI_KERNEL, "no plain SIGIO from a socket");
+    if (read(pair[0], &byte, 1) != 1) byte = 0;
+    drain_signals(&io);
+    on = fcntl(pair[0], F_SETSIG, rt) == 0;
+    signal = write(pair[1], "w", 1) == 1 ? sigtimedwait(&io, &info, &patience) : -1;
+    report("async-socket-rt", on && signal == rt && info.si_code == POLL_IN && info.si_fd == pair[0],
+           "no real-time signal naming the socket");
+    if (read(pair[0], &byte, 1) != 1) byte = 0;
+    drain_signals(&io);
+
+    // Out-of-band data: SIGURG to the owner, O_ASYNC or not.
+    on = fcntl(pair[0], F_SETFL, fcntl(pair[0], F_GETFL) & ~O_ASYNC) == 0 && !(fcntl(pair[0], F_GETFL) & O_ASYNC);
+    signal = send(pair[1], "u", 1, MSG_OOB) == 1 ? sigtimedwait(&io, &info, &patience) : -1;
+    report("async-urgent", on && signal == SIGURG, "no SIGURG for out-of-band data");
+    close(pair[0]);
+    close(pair[1]);
+    drain_signals(&io);
+    sigprocmask(SIG_SETMASK, &mask, NULL);
 }
 
 // ---- Signals to threads that compute, and execve with threads ---------------------------------
@@ -2377,6 +2546,7 @@ int main(int argc, char **argv) {
     check_locks();
     check_shared_mappings();
     check_signals();
+    check_async_io();
     check_futexes();
     check_terminal();
     check_kicks();

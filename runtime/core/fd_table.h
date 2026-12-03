@@ -113,6 +113,15 @@ struct GuestFdResource {
 
 typedef struct GuestFileDescription GuestFileDescription;
 
+// What fcntl's signal-driven I/O commands keep with an open file description (core/fasync.h).
+typedef struct {
+    int32_t owner_type; // LINUX_F_OWNER_TID, _PID or _PGRP
+    int32_t owner;      // its id, 0 for no owner
+    int32_t signal;     // F_SETSIG: 0 sends SIGIO without the file's siginfo
+    int32_t fd;         // the descriptor O_ASYNC was last set through, which the siginfo names
+    int32_t async;      // O_ASYNC
+} GuestFileAsync;
+
 typedef struct {
     GuestFileDescription *file;
     unsigned flags;
@@ -134,6 +143,8 @@ const GuestFdResource *guest_fd_get(const GuestFdTable *table, int fd);
 // Take an owned reference before dropping the lock. Release it after reacquiring the lock.
 GuestFileDescription *guest_fd_acquire(const GuestFdTable *table, int fd);
 const GuestFdResource *guest_file_resource(const GuestFileDescription *file);
+// Its signal-driven I/O state, zero at first. Under the process's FD lock.
+GuestFileAsync *guest_file_async(GuestFileDescription *file);
 // An open file that is in no descriptor yet, with one reference; takes over `resource` even on
 // failure (NULL).
 GuestFileDescription *guest_file_create(GuestFdTable *table, GuestFdResource resource);

@@ -12,3 +12,10 @@ proc-child-exe
 # its timeout (90-known-defects.md, "PI and robust futex owner tids"). The mutex itself does read
 # EOWNERDEAD once its owner is killed (robust-mutex-process).
 robust-mutex-process-waiter
+# Signal-driven I/O (core/fasync.h): the Windows workers have no HostAsync yet, so fcntl keeps the
+# owner, the signal and O_ASYNC (async-owner passes), but no file sends SIGIO or SIGURG.
+async-pipe
+async-other-owner
+async-socket
+async-socket-rt
+async-urgent
