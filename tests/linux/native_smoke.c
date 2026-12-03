@@ -1,0 +1,159 @@
+// Guest program for tests/linux/run.sh: exercises the system calls the Linux native engine
+// answers. Built as a static musl x86-64 executable, both ET_EXEC and static PIE.
+//
+//   native_smoke            run every check, print "ok NAME" or "FAIL NAME: ...", exit 0 if all pass
+//   native_smoke exit N     exit with status N
+//   native_smoke fault      dereference a null pointer
+
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/auxv.h>
+#include <sys/mman.h>
+#include <sys/random.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/utsname.h>
+#include <time.h>
+#include <unistd.h>
+
+static int failures;
+
+static void report(const char *name, int ok, const char *detail) {
+    if (ok) printf("ok %s\n", name);
+    else {
+        printf("FAIL %s: %s (errno %d)\n", name, detail, errno);
+        ++failures;
+    }
+}
+
+static __thread int thread_local_value = 7;
+
+static void check_startup(int argc, char **argv) {
+    report("argv", argc == 1 && argv[0] && strstr(argv[0], "native_smoke"), argv[0] ? argv[0] : "null");
+    const char *env = getenv("SMOKE_ENV");
+    report("environment", env && !strcmp(env, "yes"), "SMOKE_ENV missing");
+    report("auxv", getauxval(AT_PAGESZ) == 4096 && getauxval(AT_RANDOM) && getauxval(AT_SYSINFO_EHDR) &&
+                   getauxval(AT_ENTRY), "page size, random, vDSO or entry missing");
+    thread_local_value += 1;
+    report("tls", thread_local_value == 8, "thread-local variable");
+}
+
+static void check_memory(void) {
+    char *small = malloc(100);
+    char *large = malloc(1 << 20);
+    report("malloc", small && large, "malloc failed");
+    if (large) memset(large, 0x5a, 1 << 20);
+    free(small);
+    free(large);
+
+    // musl's sbrk only answers sbrk(0), so grow the heap with the system call itself.
+    uintptr_t before = (uintptr_t)syscall(SYS_brk, 0);
+    int grown_heap = before && (uintptr_t)syscall(SYS_brk, before + 8192) == before + 8192;
+    report("brk", grown_heap, "brk did not grow the heap");
+    if (grown_heap) *((volatile char *)before + 8191) = 1;
+    report("brk-shrink", (uintptr_t)syscall(SYS_brk, before) == before, "brk did not shrink");
+
+    size_t page = 4096;
+    unsigned char *map = mmap(NULL, 4 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    report("mmap", map != MAP_FAILED, "anonymous mmap");
+    if (map == MAP_FAILED) return;
+    for (size_t i = 0; i < 4 * page; ++i) map[i] = (unsigned char)i;
+    report("mprotect", mprotect(map + page, page, PROT_READ) == 0, "mprotect read-only");
+    unsigned char *fixed = mmap(map + 2 * page, page, PROT_READ | PROT_WRITE,
+                                MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    report("mmap-fixed", fixed == map + 2 * page && fixed[0] == 0 && map[3 * page] == (unsigned char)(3 * page),
+           "MAP_FIXED did not replace exactly one page");
+    // mremap needs one mapping with uniform protection: after the mprotect above, `map` is three.
+    errno = 0;
+    report("mremap-span", mremap(map, 4 * page, 8 * page, MREMAP_MAYMOVE) == MAP_FAILED && errno == EFAULT,
+           "expected EFAULT across mappings");
+    munmap(map, 4 * page);
+    unsigned char *block = mmap(NULL, 4 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    for (size_t i = 0; block != MAP_FAILED && i < 4 * page; ++i) block[i] = (unsigned char)i;
+    unsigned char *grown = block == MAP_FAILED ? MAP_FAILED : mremap(block, 4 * page, 64 * page, MREMAP_MAYMOVE);
+    report("mremap", grown != MAP_FAILED && grown[page + 5] == (unsigned char)(page + 5) &&
+                     grown[4 * page - 1] == (unsigned char)(4 * page - 1), "contents lost");
+    if (grown != MAP_FAILED) {
+        grown[63 * page] = 1;
+        unsigned char *shrunk = mremap(grown, 64 * page, page, 0);
+        report("mremap-shrink", shrunk == grown && shrunk[5] == 5, "in-place shrink");
+        report("munmap", munmap(grown, page) == 0, "munmap");
+    }
+    errno = 0;
+    report("munmap-unaligned", munmap((char *)map + 1, page) == -1 && errno == EINVAL, "expected EINVAL");
+}
+
+static void check_files(void) {
+    int fds[2];
+    report("pipe", pipe(fds) == 0, "pipe");
+    char buffer[16] = {0};
+    report("pipe-io", write(fds[1], "through", 7) == 7 && read(fds[0], buffer, sizeof(buffer)) == 7 &&
+                      !memcmp(buffer, "through", 7), "data did not come back");
+    report("pipe-close", close(fds[1]) == 0 && read(fds[0], buffer, 1) == 0 && close(fds[0]) == 0,
+           "end of file after the writer closed");
+    int nonblocking[2];
+    report("pipe2-nonblock", pipe2(nonblocking, O_NONBLOCK | O_CLOEXEC) == 0 &&
+                             read(nonblocking[0], buffer, 1) == -1 && errno == EAGAIN, "expected EAGAIN");
+    report("fcntl-getfl", (fcntl(nonblocking[0], F_GETFL) & O_NONBLOCK) && (fcntl(nonblocking[0], F_GETFD) & FD_CLOEXEC),
+           "flags lost");
+    int copy = dup(nonblocking[1]);
+    report("dup", copy > 2 && write(copy, "x", 1) == 1 && read(nonblocking[0], buffer, 1) == 1, "dup");
+    close(copy);
+    close(nonblocking[0]);
+    close(nonblocking[1]);
+    struct stat status;
+    report("fstat", fstat(1, &status) == 0, "fstat on standard output");
+    errno = 0;
+    report("open-missing", open("/definitely/missing", O_RDONLY) == -1 && errno == ENOENT, "expected ENOENT");
+    report("write-stderr", write(2, "smoke stderr\n", 13) == 13, "write to standard error");
+}
+
+static void check_time(void) {
+    struct timespec start, end, rest = {0, 10 * 1000 * 1000};
+    report("clock-gettime", clock_gettime(CLOCK_MONOTONIC, &start) == 0, "vDSO clock_gettime");
+    report("nanosleep", nanosleep(&rest, NULL) == 0, "nanosleep");
+    clock_gettime(CLOCK_MONOTONIC, &end);
+    int64_t elapsed = (end.tv_sec - start.tv_sec) * 1000000000LL + (end.tv_nsec - start.tv_nsec);
+    report("clock-advances", elapsed >= 10 * 1000 * 1000, "monotonic clock did not advance across the sleep");
+    report("time", time(NULL) > 1600000000, "wall clock");
+}
+
+static void check_process(void) {
+    unsigned char random[16] = {0}, zero[16] = {0};
+    report("getrandom", getrandom(random, sizeof(random), 0) == sizeof(random) && memcmp(random, zero, 16),
+           "getrandom");
+    struct utsname name;
+    report("uname", uname(&name) == 0 && !strcmp(name.machine, "x86_64"), name.machine);
+    report("pid", getpid() > 0 && getpid() == getpid(), "getpid");
+    sigset_t set, old;
+    sigemptyset(&set);
+    sigaddset(&set, SIGUSR1);
+    report("sigprocmask", sigprocmask(SIG_BLOCK, &set, &old) == 0 && sigprocmask(SIG_SETMASK, &old, &set) == 0 &&
+                          sigismember(&set, SIGUSR1), "mask did not round-trip");
+    struct sigaction action = {.sa_handler = SIG_IGN}, previous;
+    report("sigaction", sigaction(SIGUSR2, &action, NULL) == 0 && sigaction(SIGUSR2, NULL, &previous) == 0 &&
+                        previous.sa_handler == SIG_IGN, "disposition did not round-trip");
+    char cwd[4096];
+    report("getcwd", getcwd(cwd, sizeof(cwd)) && cwd[0] == '/', "getcwd");
+}
+
+int main(int argc, char **argv) {
+    if (argc == 3 && !strcmp(argv[1], "exit")) return atoi(argv[2]);
+    if (argc == 2 && !strcmp(argv[1], "fault")) {
+        volatile int *null = NULL;
+        return *null;
+    }
+    check_startup(argc, argv);
+    check_memory();
+    check_files();
+    check_time();
+    check_process();
+    printf("%s\n", failures ? "FAILED" : "PASSED");
+    return failures != 0;
+}

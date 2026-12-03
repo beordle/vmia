@@ -9,7 +9,8 @@ permissions:
 
 jobs:
   check:
-    # Cross-compile checks for macOS and Windows, plus runtime/core unit tests on Linux.
+    # Cross-compile checks for macOS and Windows, runtime/core unit tests on Linux, and guest
+    # programs run in place by the Linux x86-64 worker (check L).
     # macOS and Windows jobs that run the regression suite are not enabled yet: the suite
     # needs prepared rootfs images (see runtime/refactor/00-baseline.md, 0.9).
     runs-on: ubuntu-latest

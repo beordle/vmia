@@ -106,3 +106,10 @@ windows/x86_shadow.c
 
 [windows-arm64]
 windows/aarch64_worker.c
+
+# Linux x86-64 worker: the native engine on a Linux host (linux/build.sh).
+[linux-x86_64]
+linux/worker.c
+linux/memory.c
+linux/native.c
+linux/native_x86_64.S

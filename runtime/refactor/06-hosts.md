@@ -35,7 +35,7 @@
 | --- | --- | --- |
 | `futex.c:167`、`waiter.c:22` | `CLOCK_UPTIME_RAW` | `CLOCK_MONOTONIC` |
 | `futex.c:245`、`waiter.c:133` | `pthread_cond_timedwait_relative_np` | 用 `pthread_condattr_setclock(CLOCK_MONOTONIC)` 初始化条件变量，再用 `pthread_cond_timedwait` 传绝对时间 |
-| `socket.c:704` | `getpeereid` | `getsockopt(SO_PEERCRED)` |
+| `socket.c:704` | `getpeereid` | `getsockopt(SO_PEERCRED)`（已在 `socket.c` 的 `peer_ids` 里按宿主选择，6.1 移到 `host_net.c`） |
 
 `core/sysvipc.c` 直接调用 POSIX `mmap` 和 `shm` 相关接口（158、642、649、675 行），Windows 构建不包含这个文件。
 
@@ -76,6 +76,18 @@
 3. `worker/main.c`（阶段 5.3 产出）加上 Linux 的装配。不做沙箱和 launcher：Linux 宿主的用途是开发和验证，不是产品。这一点写进 `runtime/README.md`。
 4. `tests/elf-runtime/suite.py` 增加 `--backend linux-runtime`。
 5. CI 的 `check` 任务增加：在 Linux 上跑回归套件和 gVisor 测试。x86-64 的 CI 机器跑 x86-64 guest；aarch64 guest 需要 aarch64 的 CI 机器，没有的话只在本地跑。
+
+**提前完成的部分：Linux x86-64 原地引擎。** 原地执行是必备的执行方式，Linux 宿主又是让回归套件进 CI 的前提，所以 x86-64 的这一半在阶段 2 之前先做了，放在 `linux/`（与 `macos/`、`windows/` 平级；阶段 5 统一整理三个 worker 时再归入 `worker/` 和 `engine/`）。
+
+| 部分 | 文件 | 做法 |
+| --- | --- | --- |
+| 陷入 | `linux/native.c`、`linux/native_x86_64.S` | Syscall User Dispatch（Linux 5.11）：宿主地址范围以外的 `syscall` 指令产生 `SIGSYS`，处理函数经 `linux_x86_64_syscall` 应答。宿主范围是从最低的宿主映射到用户空间顶端；worker 必须是 PIE |
+| 线程指针 | 同上 | FS 基址归 guest。宿主的 FS 基址存在线程块里，GS 基址指向线程块（FSGSBASE 指令）。信号入口桩在进入 C 之前切到宿主 FS，返回前恢复 guest FS（内核在 sigreturn 时不恢复 FS 基址） |
+| 地址空间 | `linux/memory.c`，`core/mm.c` 的 `mm_record_*`、`mm_find_free` | guest 地址就是宿主地址。宿主先改映射，再把结果记进 `GuestMemory`；区域记账是宿主无关的，有单元测试（`tests/core/test_mm.c`），以后 Windows 的 `memory.c` 也可以改用它。布局同 Linux：栈在顶端，PIE 主程序在 2/3 处，`brk` 在它上方增长，其他映射自顶向下 |
+| 进程 | `linux/worker.c` | `GuestHost` 的实现。标准流和管道是宿主描述符，阻塞调用（读写、futex、睡眠）把 guest 的指针直接交给宿主内核：地址相同，坏指针由宿主内核报 `EFAULT`，与 Linux 一致 |
+| 验证 | `tests/linux/run.sh`，`check_build.sh` 的检查 L | 同一个测试程序编成 `ET_EXEC` 和静态 PIE，先在宿主内核上原生运行确认预期就是 Linux 的行为，再经 worker 运行 |
+
+还没有做的，按顺序：根文件系统（上面第 2 条）和动态链接程序；线程（`clone` 时每个宿主线程调用 `linux_native_attach`）；guest 信号投递（信号帧在 `abi/` 里，阶段 2.5）；`fork` 和 `execve`（`execve` 可以直接改写 `ucontext` 里的 RIP、RSP 和线程块里的 FS）。这些都只改 `linux/`，`core/` 的改动只有缺陷修复。
 
 **原地执行引擎。** 阶段 5.5 之后 native 引擎的宿主相关部分只剩可执行内存的写入开关、故障捕获和进入返回的汇编。Linux aarch64 宿主上它只需要 `host/linux/` 提供这几项，是 Linux 宿主上最先能跑起来的引擎；x86-64 宿主同理。它不是本步骤的完成条件，但前置探针里 x18 的结论同样适用于它。
 

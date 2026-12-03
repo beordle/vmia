@@ -63,7 +63,7 @@ chmod +x "$tmp/zigpkg/ziglang/zig"
 | `core/futex.c:245`、`core/waiter.c:133` | `pthread_cond_timedwait_relative_np` 是 macOS 专有 |
 | `core/socket.c:704` | `getpeereid` 是 BSD 专有 |
 
-前 4 处在 0.7 修复。`socket.c` 那一处要等阶段 6.1 把宿主 socket 调用拆出去，在那之前脚本把 `socket.c` 列为唯一的"已知失败"，其他文件出现新错误就算检查失败。
+前 4 处在 0.7 修复。`socket.c` 那一处原计划等阶段 6.1 把宿主 socket 调用拆出去，期间脚本把它列为唯一的"已知失败"。Linux x86-64 原地引擎（见 06-hosts.md 6.3）要链接完整的 `core/`，所以提前在 `socket.c` 里加了 `peer_ids`：Linux 用 `SO_PEERCRED`，其他系统用 `getpeereid`。检查 A 不再有已知失败，`tests/core/` 也把 `socket.c` 编进了库；6.1 把 `peer_ids` 移到 `host/posix/host_net.c` 的 `peer_credentials`。
 
 检查 B 中无法编译的 6 个文件：
 
@@ -89,6 +89,7 @@ zig 自带的 macOS 头文件不含上面三个 SDK 头文件。**实际做法�
 - 检查 F：`windows/build.py` 那个静态 profile 版 worker 的链接检查。0.4 补全了它的源文件清单。它是 Windows x64 的 native 引擎，回归套件在用它，长期保留。生成 `static_profile.h` 需要 objdump 和测试 ELF，检查里用一个只含一条空记录的占位头文件。
 - 检查 E：`tests/core/run.sh`，见 0.8。
 - 检查 H（阶段 1.1 加入）：用占位的 profile 头文件，在打开全部构建期 profile 开关（`ELF_RUNTIME_ALPINE`、`NODE`、`PYTHON`、`CLI_TOOLS`、`INSTALL_TOOLS`、`INSTALL_ZSTD`、`MUSL_FIXTURES`）的情况下编译 `macos/worker.c`。这是 native 引擎实际使用的配置，检查 B 只覆盖默认配置。
+- 检查 L（Linux x86-64 原地引擎提前完成时加入，见 06-hosts.md 6.3）：`tests/linux/run.sh` 构建 `linux/` 的 worker，用 zig 把测试程序编成 musl 静态的 `ET_EXEC` 和静态 PIE，先在宿主内核上原生运行确认预期，再经 worker 运行。只在 x86-64 Linux 上执行，其他机器上报告"skipped"。
 
 已知失败登记在脚本开头的 `known_failures` 里，每条写明原因。某个已知失败的文件开始能编译时，检查会报错，提醒把它从名单里删掉，免得名单过时。
 

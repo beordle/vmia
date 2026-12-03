@@ -101,6 +101,20 @@ The event layer supplies `poll` and `ppoll` readiness for native FDs and eventfd
 
 The common ELF builder publishes a versioned RX image through `AT_SYSINFO_EHDR` on each launch and `execve`. The ARM64 image exports `__kernel_clock_gettime`, `__kernel_clock_getres`, `__kernel_gettimeofday` and `__kernel_rt_sigreturn` under `LINUX_2.6.39`. The x86-64 image exports the corresponding clock functions and `__vdso_time` under `LINUX_2.6`. The clock exports enter the same Linux clock adapter as the raw syscalls. A fast clock can use a host-specific entry or a read-only calibration page, with the syscall route available for unsupported clocks. gVisor maps such a parameter page and publishes calibrated clock values using a sequence counter. [Linux vDSO ABI](https://www.kernel.org/doc/html/latest/admin-guide/abi-stable.html#vdso) · [Linux ARM64 exports](https://github.com/torvalds/linux/blob/master/arch/arm64/kernel/vdso/vdso.lds.S) · [gVisor parameter page](https://github.com/google/gvisor/blob/5b3efba64e90f2845228f40020347220c527f9e8/pkg/sentry/kernel/vdso.go)
 
+## Linux x86-64 host
+
+`linux/` runs x86-64 Linux programs on an x86-64 Linux host with the native engine: guest code executes in place at its own addresses. It exists for development and verification, so the regression suite and syscall tests can run in any container and in CI. It is not a product: there is no launcher and no sandbox, and the guest's standard streams and pipes are host descriptors.
+
+The engine catches guest system calls with Syscall User Dispatch: every `syscall` instruction outside the host's address range raises `SIGSYS`, and the handler answers it through `core/`. Guest memory lives below the lowest host mapping, so the worker must be a position-independent executable. The guest owns the FS base; the host's is kept in a per-thread block that the GS base points to, and the signal entry stub swaps the two. The host needs Linux 5.11 or later and a CPU whose FSGSBASE instructions the kernel enables. [Syscall User Dispatch](https://docs.kernel.org/admin-guide/syscall-user-dispatch.html) · [FSGSBASE](https://docs.kernel.org/arch/x86/x86_64/fsgs.html)
+
+```sh
+sh runtime/linux/build.sh "$build"
+"$build/elfrun-linux" ./static-program arg...
+sh tests/linux/run.sh            # builds the worker and the guest programs (needs zig), runs them
+```
+
+It runs static programs, both fixed-address `ET_EXEC` and static PIE. Not implemented yet: a root filesystem (`open` fails with `ENOENT`), dynamically linked programs, threads, `fork`, `execve`, and guest signal delivery (a guest fault ends the process with that signal, as Linux does without a handler). The plan for the rest is [refactor/06-hosts.md](refactor/06-hosts.md#63-linux-宿主).
+
 ## Windows x86-64 smoke backend
 
 The Windows path uses the same ELF loader, Linux initial stack, and guest memory checks. The build records SHA-256 digests and decoded instruction sites for its supported x86-64 ELF images. The worker maps each image with Win32 memory APIs, rewrites verified syscalls and selected `fs:` instructions to two-byte traps, and makes executable pages read-only before entering the guest. Syscall traps restore the Linux `RCX` and `R11` results. TLS traps preserve those registers and use the guest thread's saved FS base.
