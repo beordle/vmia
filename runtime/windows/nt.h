@@ -73,6 +73,10 @@ int nt_attributes(HANDLE handle, DWORD *attributes);
 // owner its attribute records (nt_owner_read), else to the standard user (--user), with the mode
 // the host's attributes give.
 int nt_stat(HANDLE handle, DWORD type, KernelStat *out);
+// What tells a disk file from another and from itself changed: its volume (dev), file id (ino),
+// change time (ctime) and whether it is a directory (mode's type), as nt_stat gives them, without
+// the rest (the owner nt_stat reads from extended attributes). 0 or a negative Linux errno.
+int nt_stat_identity(HANDLE handle, KernelStat *out);
 
 // statfs(2) of the volume an open disk handle is on.
 int nt_statfs(HANDLE handle, KernelStatfs *out);

@@ -217,6 +217,29 @@ static int fs_lookup(void *opaque, KernelFsNode dir, const char *name, KernelSta
     return 0;
 }
 
+// What core/ may keep of the directory's names (core/dcache.h): what the worker set.
+static int fs_cache_policy(void *opaque) { return ((const WindowsDirFs *)opaque)->cache; }
+
+// For KERNEL_FS_CACHE_REVALIDATE: entry `name` of `dir` is still the file `cached` describes,
+// unchanged, when it has the same volume, file id (FileId) and change time (ChangeTime, which the
+// host moves for a rename and for a change of attributes or of the extended attributes that hold
+// the mode and owner), and is still a directory or not. One open and two queries.
+static int fs_revalidate(void *opaque, KernelFsNode dir, const char *name, const KernelStat *cached) {
+    (void)opaque;
+    wchar_t leaf[NT_NAME_MAX];
+    int length = nt_encode_name(name, strlen(name), leaf);
+    HANDLE handle;
+    if (length < 0 ||
+        nt_open((HANDLE)dir.handle, leaf, (size_t)length, FILE_READ_ATTRIBUTES, 0, NT_FILE_OPEN, 0, &handle) < 0)
+        return 0;
+    KernelStat now;
+    int error = nt_stat_identity(handle, &now);
+    CloseHandle(handle);
+    return !error && now.dev == cached->dev && now.ino == cached->ino && now.ctime.sec == cached->ctime.sec &&
+           now.ctime.nsec == cached->ctime.nsec &&
+           ((now.mode & 0170000) == 0040000) == ((cached->mode & 0170000) == 0040000);
+}
+
 static int fs_statfs(void *opaque, KernelFsNode dir, const char *path, KernelStatfs *out) {
     (void)opaque;
     HANDLE handle;
@@ -434,6 +457,8 @@ const KernelFsOps windows_dir_fs_ops = {
     .open = fs_open,
     .stat = fs_stat,
     .lookup = fs_lookup,
+    .cache_policy = fs_cache_policy,
+    .revalidate = fs_revalidate,
     .statfs = fs_statfs,
     .readlink = fs_readlink,
     .mkdir = fs_mkdir,

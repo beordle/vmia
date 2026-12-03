@@ -293,6 +293,21 @@ int nt_stat(HANDLE handle, DWORD type, KernelStat *out) {
     return 0;
 }
 
+int nt_stat_identity(HANDLE handle, KernelStat *out) {
+    FILE_BASIC_INFO basic;
+    BY_HANDLE_FILE_INFORMATION identity;
+    if (!GetFileInformationByHandleEx(handle, FileBasicInfo, &basic, sizeof(basic)) ||
+        !GetFileInformationByHandle(handle, &identity))
+        return last_error();
+    *out = (KernelStat){
+        .mode = basic.FileAttributes & FILE_ATTRIBUTE_DIRECTORY ? 0040000 : 0100000,
+        .dev = identity.dwVolumeSerialNumber,
+        .ino = (uint64_t)identity.nFileIndexHigh << 32 | identity.nFileIndexLow,
+        .ctime = unix_time(basic.ChangeTime.QuadPart ? basic.ChangeTime : basic.LastWriteTime),
+    };
+    return 0;
+}
+
 int nt_statfs(HANDLE handle, KernelStatfs *out) {
     enum { FILE_FS_SIZE_INFORMATION = 3, FILE_FS_FULL_SIZE_INFORMATION = 7 };
     struct {
