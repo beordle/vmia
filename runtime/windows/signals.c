@@ -1,4 +1,5 @@
 #include "signals.h"
+#include "threads.h"
 #include "../core/errno_map.h"
 #include "../core/host_sync.h"
 #include "../core/sys_signal.h"
@@ -20,7 +21,7 @@ typedef struct {
 
 static struct {
     KernelProcess *process;
-    WindowsSignalWorker worker;
+    KernelBlockHooks block;
     KernelMutex lock;   // with `changed`: threads waiting for signals
     KernelCond changed;
     Mailbox *mailbox;
@@ -35,7 +36,7 @@ static void mailbox_names(int32_t pid, wchar_t mapping[64], wchar_t event[64]) {
 // ---- HostThread ---------------------------------------------------------------------------------
 
 static int wait_signal(KernelProcess *process, uint32_t seen, int64_t *timeout_ns) {
-    const KernelBlockHooks *block = &signals.worker.block;
+    const KernelBlockHooks *block = &signals.block;
     if (block->unlock_before_sleep) block->unlock_before_sleep(block->ctx);
     int64_t start = kernel_clock_monotonic_ns();
     int result = 0;
@@ -93,7 +94,7 @@ static int64_t send_signal(KernelTask *sender, HostSignalTarget kind, int32_t ta
     KernelProcess *process = sender->process;
     if (kind == HOST_SIGNAL_THREAD) {
         if (group && group != process->pid) return post_to_mailbox(group, info);
-        KernelTask *thread = signals.worker.find_thread(target);
+        KernelTask *thread = windows_thread_find(target);
         if (!thread) return -LINUX_ESRCH;
         int64_t result = kernel_signal_post(process, thread, HOST_SIGNAL_THREAD, info);
         kernel_task_interrupt(thread);
@@ -119,14 +120,14 @@ static DWORD WINAPI drain_mailbox(void *argument) {
         if (WaitForSingleObject(signals.arrived, INFINITE) != WAIT_OBJECT_0) return 1;
         LinuxSignalfdSiginfo info;
         while (kernel_signal_queue_take(&signals.mailbox->queue, ~UINT64_C(0), &info))
-            kernel_signal_post(signals.process, signals.worker.find_thread(signals.process->pid),
+            kernel_signal_post(signals.process, windows_thread_find(signals.process->pid),
                                HOST_SIGNAL_PROCESS, &info);
     }
 }
 
-int windows_signals_init(KernelProcess *process, const WindowsSignalWorker *worker) {
+int windows_signals_init(KernelProcess *process, const KernelBlockHooks *block) {
     signals.process = process;
-    signals.worker = *worker;
+    signals.block = *block;
     kernel_mutex_init(&signals.lock);
     kernel_cond_init(&signals.changed);
     process->host = &host;

@@ -2,23 +2,27 @@
 #include <windows.h>
 #include <bcrypt.h>
 
-#include "../arch/aarch64/shadow_emit.h"
+#include "../abi/guest_abi.h"
 #include "../core/epoll.h"
 #include "../core/errno_map.h"
 #include "../core/file_io.h"
 #include "../core/futex.h"
 #include "../core/guest.h"
 #include "../core/pipe.h"
-#include "../core/signal.h"
+#include "../core/sys_signal.h"
 #include "../core/sys_task.h"
 #include "../core/task.h"
 #include "../core/vdso.h"
+#include "../engine/shadow/aarch64.h"
 #include "fd_events.h"
 #include "memory.h"
 #include "rootfs.h"
+#include "signals.h"
+#include "threads.h"
 #include "win_hal.h"
 
 #include <stdatomic.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -40,12 +44,13 @@ static const uint64_t win_arm64_hwcap = (UINT64_C(1) << 0) | (UINT64_C(1) << 1) 
 typedef struct WinThread {
     AArch64ThreadState arch; // Must be first so AArch64ThreadState* == WinThread*.
     void *dispatch_stack;
-    KernelTask task;
-    uint64_t set_tid;
-    uint64_t clear_tid;
+    WindowsGuestThread guest;
     uint64_t start_pc;
-    unsigned tid;
 } WinThread;
+
+static WinThread *thread_of(KernelTask *task) {
+    return (WinThread *)((char *)task - offsetof(WinThread, guest.task));
+}
 
 typedef struct WinCodeBank {
     unsigned char *base;
@@ -76,7 +81,6 @@ static struct {
     SRWLOCK lock;
     SRWLOCK fd_lock;
     KernelFutexTable futex;
-    KernelSignalState sigstate;
     uintptr_t reservation;
     size_t reservation_size;
     uintptr_t fixed_bias;
@@ -89,8 +93,6 @@ static struct {
     size_t patch_count, patch_capacity;
     uint64_t brk;
     uint64_t translated_pages, indirect_misses, direct_patches, syscalls;
-    unsigned next_tid;
-    _Atomic(unsigned) threads;
     int trace;
 } win_engine;
 
@@ -317,8 +319,8 @@ uintptr_t aarch64_shadow_resolve_direct(AArch64ThreadState *state, uintptr_t pat
 }
 
 // Entry point of the shared async-signal trampoline (arch/aarch64/shadow_entry.S).
-// This worker never redirects a thread there because it does not deliver
-// signals yet, so resuming at the interrupted guest PC is the complete contract.
+// This worker delivers signals only where a system call ends (kernel_syscall_exit) and never
+// redirects a thread there, so resuming at the interrupted guest PC is the complete contract.
 uintptr_t aarch64_shadow_handle_async_signal(AArch64ThreadState *state, uint64_t guest_pc) {
     AcquireSRWLockExclusive(&win_engine.lock);
     uintptr_t shadow = enter_guest_pc_locked(state, guest_pc);
@@ -388,10 +390,21 @@ static const KernelBlockHooks win_arm64_hooks = {
     .ctx                 = NULL,
 };
 
+static int64_t clone_thread(WinThread *parent, const uint64_t args[6]);
+
 static int64_t win_operation(KernelTask *task, GuestOperation op, const uint64_t args[6]) {
-    (void)task;
+    WinThread *thread = thread_of(task);
     switch (op) {
-    case GUEST_GETPID: return windows_host_hal.host_pid();
+    case GUEST_GETPID: return task->process->pid;
+    case GUEST_GETTID: return thread->guest.tid;
+    case GUEST_SET_TID_ADDRESS:
+        if (args[0] && ((args[0] & 3) ||
+                        guest_memory_prefix(&win_engine.memory, (GuestAddress){args[0]}, sizeof(uint32_t),
+                                            GUEST_WRITE) != sizeof(uint32_t)))
+            return -LINUX_EFAULT;
+        thread->guest.clear_tid = args[0];
+        return thread->guest.tid;
+    case GUEST_CLONE_THREAD: return clone_thread(thread, args);
     case GUEST_GETPPID: return 1;
     case GUEST_BRK: return (int64_t)win_engine.brk;
     case GUEST_FUTEX:
@@ -471,23 +484,6 @@ static int64_t win_operation(KernelTask *task, GuestOperation op, const uint64_t
         invalidate_range_locked(args[0], (size_t)args[1]);
         return windows_madvise(&win_engine.memory, args[0], args[1], args[2]);
     }
-    case GUEST_SIGNALFD:
-        return kernel_signalfd_op(&win_engine.files, &win_engine.sigstate,
-                                  (int)(int32_t)args[0], args[1], (unsigned)args[2]);
-    case GUEST_KILL: {
-        int32_t target = (int32_t)args[0];
-        int32_t sig = (int32_t)args[1];
-        if (sig < 0 || sig > 64) return -LINUX_EINVAL;
-        DWORD self = GetCurrentProcessId();
-        // Signals are the process's here: a thread's go to it too (GUEST_KILL, core/guest.h).
-        int own = args[2] == GUEST_SIGNAL_KILL ? target == 0 || (DWORD)target == self :
-                  args[2] == GUEST_SIGNAL_TGKILL ? (DWORD)args[3] == self : (DWORD)target == self;
-        if (own) {
-            return sig ? kernel_signal_queue(&win_engine.sigstate, sig, (uint32_t)self,
-                                             GUEST_DEFAULT_UID, args[2] ? LINUX_SI_TKILL : LINUX_SI_USER) : 0;
-        }
-        return -LINUX_ESRCH;
-    }
     case GUEST_YIELD:
         SwitchToThread();
         return 0;
@@ -513,8 +509,12 @@ static WinThread *alloc_thread_state(void) {
     st->arch.dispatch_sp = (unsigned char *)st->dispatch_stack + WIN_DISPATCH_STACK_SIZE;
     st->arch.fixed_bias = win_engine.fixed_bias;
     st->arch.table_base = (uintptr_t)shadow_table;
-    st->task = (KernelTask){.process = &win_engine.process};
     return st;
+}
+
+static void free_thread_state(WinThread *st) {
+    VirtualFree(st->dispatch_stack, 0, MEM_RELEASE);
+    _aligned_free(st);
 }
 
 static DWORD WINAPI win_thread_entry(LPVOID param) {
@@ -526,58 +526,61 @@ static DWORD WINAPI win_thread_entry(LPVOID param) {
     aarch64_shadow_enter_asm(&st->arch, shadow);
 }
 
+// GUEST_CLONE_THREAD: core/ checked the flags and writes the tid words (core/sys_task.h); args
+// are KernelCloneArgs. The child starts with the parent's registers at the call, which
+// win_engine.lock keeps it from running before the call returns.
+static int64_t clone_thread(WinThread *parent, const uint64_t args[6]) {
+    WinThread *child = alloc_thread_state();
+    if (!child) return -LINUX_ENOMEM;
+    child->start_pc = aarch64_shadow_load_context(&child->arch, parent->guest.task.regs);
+    child->arch.saved_x[0] = 0;
+    if (args[1]) child->arch.saved_sp = args[1];
+    child->arch.tls = (args[0] & KERNEL_CLONE_SETTLS) ? args[4] : parent->arch.tls;
+    if (args[0] & KERNEL_CLONE_CHILD_CLEARTID) child->guest.clear_tid = args[3];
+    uint32_t tid = windows_thread_add(&child->guest, &parent->guest);
+    HANDLE native = CreateThread(NULL, 0, win_thread_entry, child, 0, NULL);
+    if (!native) {
+        windows_thread_remove(&child->guest);
+        free_thread_state(child);
+        return -LINUX_EAGAIN;
+    }
+    CloseHandle(native);
+    return tid;
+}
+
+// exit and exit_group, with win_engine.lock held. The thread's state stays allocated: its
+// dispatch stack is the one this runs on.
+static _Noreturn void exit_guest(WinThread *thread, GuestSyscallResult result) {
+    if (result.exited == GUEST_EXIT_PROCESS) ExitProcess((UINT)result.value);
+    windows_thread_clear_tid(&thread->guest, &win_engine.futex);
+    if (!windows_thread_remove(&thread->guest)) ExitProcess((UINT)result.value);
+    ReleaseSRWLockExclusive(&win_engine.lock);
+    ExitThread(0);
+}
+
+// The thread's system call, `next_pc` after its SVC. core/ runs it and ends it
+// (kernel_syscall_exit) in a GuestContext of the thread's state: the result, a restart, signal
+// handlers; the state and the pc to continue at come back from it.
 uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t next_pc) {
-    WinThread *st = (WinThread *)arch_state;
-    GuestSyscall call = {.number = arch_state->saved_x[8]};
-    for (int i = 0; i < 6; ++i) call.args[i] = arch_state->saved_x[i];
+    WinThread *thread = (WinThread *)arch_state;
+    KernelTask *task = &thread->guest.task;
+    GuestContext regs;
+    aarch64_shadow_save_context(&regs, arch_state, next_pc);
+    GuestSyscall call = {
+        .number = regs.x[8],
+        .args = {regs.x[0], regs.x[1], regs.x[2], regs.x[3], regs.x[4], regs.x[5]},
+        .regs = &regs,
+    };
 
     AcquireSRWLockExclusive(&win_engine.lock);
     ++win_engine.syscalls;
-    GuestSyscallResult res = {0};
-    if (call.number == 96) { st->clear_tid = call.args[0]; res.value = st->tid; }
-    else if (call.number == 178) { res.value = st->tid; }
-    else if (call.number == 220 && (call.args[0] & 0x10f00) == 0x10f00) {
-        WinThread *child = alloc_thread_state();
-        if (!child) {
-            res.value = -12;
-        } else {
-            memcpy(child->arch.virt_x, st->arch.virt_x, sizeof(child->arch.virt_x));
-            memcpy(child->arch.saved_x, st->arch.saved_x, sizeof(child->arch.saved_x));
-            memcpy(child->arch.saved_v, st->arch.saved_v, sizeof(child->arch.saved_v));
-            child->arch.saved_x[0] = 0;
-            child->arch.saved_sp = call.args[1];
-            child->arch.saved_nzcv = st->arch.saved_nzcv;
-            child->arch.saved_fpcr = st->arch.saved_fpcr;
-            child->arch.saved_fpsr = st->arch.saved_fpsr;
-            child->arch.tls = (call.args[0] & 0x80000) ? call.args[3] : st->arch.tls;
-            child->start_pc = next_pc;
-            child->tid = ++win_engine.next_tid;
-            kernel_task_clone(&child->task, &st->task);
-            HANDLE h = CreateThread(NULL, 0, win_thread_entry, child, 0, NULL);
-            if (!h) { res.value = -11; _aligned_free(child); }
-            else { CloseHandle(h); atomic_fetch_add(&win_engine.threads, 1); res.value = child->tid; }
-        }
-    } else {
-        res = linux_aarch64_syscall(&st->task, &win_guest_host, &call);
-    }
-
-    if (res.exited) {
-        int status = (int)res.value;
-        if (st->clear_tid &&
-            guest_memory_prefix(&win_engine.memory, (GuestAddress){st->clear_tid}, sizeof(uint32_t), GUEST_WRITE) == sizeof(uint32_t)) {
-            uint32_t *ctid = (uint32_t *)guest_memory_data(&win_engine.memory, st->clear_tid);
-            __atomic_store_n(ctid, 0, __ATOMIC_RELEASE);
-            kernel_futex_wake(&win_engine.futex, st->clear_tid, 1, 0, UINT32_MAX);
-        }
-        if (call.number == 94 || atomic_fetch_sub(&win_engine.threads, 1) == 1)
-            ExitProcess((UINT)status);
-        ReleaseSRWLockExclusive(&win_engine.lock);
-        ExitThread(0);
-    }
-    arch_state->saved_x[0] = (uint64_t)res.value;
-    uintptr_t shadow = enter_guest_pc_locked(arch_state, next_pc);
+    GuestSyscallResult result = linux_aarch64_syscall(task, &win_guest_host, &call);
+    if (result.exited) exit_guest(thread, result);
+    kernel_syscall_exit(task, call.number, result.value);
+    uint64_t pc = aarch64_shadow_load_context(arch_state, &regs);
+    uintptr_t shadow = enter_guest_pc_locked(arch_state, pc);
     ReleaseSRWLockExclusive(&win_engine.lock);
-    if (!shadow) fatal_stop(next_pc, next_pc, 139, "invalid continuation PC");
+    if (!shadow) fatal_stop(pc, pc, 139, "invalid continuation PC");
     return shadow;
 }
 
@@ -643,7 +646,6 @@ int main(int argc, char **argv) {
     InitializeSRWLock(&win_engine.lock);
     InitializeSRWLock(&win_engine.fd_lock);
     kernel_futex_init(&win_engine.futex);
-    kernel_signal_state_init(&win_engine.sigstate);
     guest_fd_table_init(&win_engine.files);
     windows_events_init_hooks(&win_engine.files, win_arm64_hooks);
     static const DWORD std_ids[3] = {STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE};
@@ -743,12 +745,18 @@ int main(int argc, char **argv) {
     }
 
     AddVectoredExceptionHandler(1, win_veh_handler);
-    win_engine.process = (KernelProcess){.machine = GUEST_AARCH64, .memory = &win_engine.memory};
-    win_engine.next_tid = GetCurrentProcessId();
-    atomic_store(&win_engine.threads, 1);
+    win_engine.process = (KernelProcess){
+        .machine = GUEST_AARCH64, .pid = (int32_t)GetCurrentProcessId(), .abi = &guest_abi_aarch64,
+        .memory = &win_engine.memory, .vdso_sigreturn = guest_vdso_arm64_sigreturn(vdso_addr).value,
+    };
+    if (windows_signals_init(&win_engine.process, &win_arm64_hooks)) {
+        fprintf(stderr, "cannot set up signals\n");
+        return 125;
+    }
 
     WinThread *main_t = alloc_thread_state();
-    main_t->tid = win_engine.next_tid;
+    if (!main_t) { fprintf(stderr, "cannot allocate the main thread\n"); return 125; }
+    windows_threads_start(&main_t->guest, &win_engine.process);
     main_t->arch.saved_sp = sp.value;
     AcquireSRWLockExclusive(&win_engine.lock);
     uintptr_t shadow_entry = enter_guest_pc_locked(&main_t->arch, plan.entry.value);

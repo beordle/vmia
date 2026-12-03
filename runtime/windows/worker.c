@@ -4,6 +4,7 @@
 #include "fd_events.h"
 #include "host_dir.h"
 #include "signals.h"
+#include "threads.h"
 #include "win_hal.h"
 #include "../abi/guest_abi.h"
 #include "../abi/x86_64/context.h"
@@ -94,14 +95,11 @@ typedef struct WindowsThread {
     CONTEXT saved;
     uintptr_t dispatch_sp;
 #endif
-    KernelTask task;
+    WindowsGuestThread guest;
     uint64_t fs_base;
-    uint32_t *clear_tid;
     uint32_t *set_tid;
-    uint32_t tid;
     HANDLE ready;
     int running;
-    struct WindowsThread *next; // in worker.threads
 } WindowsThread;
 
 typedef struct {
@@ -128,11 +126,7 @@ static struct {
 #ifndef ELF_RUNTIME_X86_SHADOW
     CONTEXT initial;
 #endif
-    volatile LONG live_threads;
-    volatile LONG next_tid;
     KernelFutexTable futex;
-    WindowsThread *threads; // the live ones, for signals sent to one (threads_lock)
-    SRWLOCK threads_lock;
     KernelVfs vfs;
     WindowsHostMount host_mount;
     char cwd[EXEC_PATH_MAX];
@@ -519,7 +513,7 @@ static void set_entry_context(CONTEXT *context, GuestAddress entry, GuestAddress
 #endif
 
 static int exec_guest(const uint64_t args[6]) {
-    if (active != &main_thread || InterlockedCompareExchange(&worker.live_threads, 0, 0) != 1)
+    if (active != &main_thread || windows_thread_count() != 1)
         return -16;
     const GuestMemory *memory = &worker.image.memory;
     char path[EXEC_PATH_MAX];
@@ -568,9 +562,9 @@ static int exec_guest(const uint64_t args[6]) {
         release_image(&worker.image);
         worker.image = candidate;
         guest_fd_close_on_exec(&worker.files);
-        kernel_signal_on_exec(&active->task);
+        kernel_signal_on_exec(&active->guest.task);
         active->fs_base = 0;
-        active->clear_tid = NULL;
+        active->guest.clear_tid = 0;
 #ifdef ELF_RUNTIME_X86_SHADOW
         set_entry_state(&active->shadow, elf.entry, sp);
 #else
@@ -642,30 +636,7 @@ static int unmap_guest(uint64_t start, uint64_t size) {
     return windows_munmap(&worker.image.memory, &worker.image.allocations, start, size);
 }
 
-// ---- Threads and signals (windows/signals.h) ----------------------------------------------------
-
-static void register_thread(WindowsThread *thread) {
-    AcquireSRWLockExclusive(&worker.threads_lock);
-    thread->next = worker.threads;
-    worker.threads = thread;
-    ReleaseSRWLockExclusive(&worker.threads_lock);
-}
-
-static void unregister_thread(WindowsThread *thread) {
-    AcquireSRWLockExclusive(&worker.threads_lock);
-    WindowsThread **link = &worker.threads;
-    while (*link && *link != thread) link = &(*link)->next;
-    if (*link) *link = thread->next;
-    ReleaseSRWLockExclusive(&worker.threads_lock);
-}
-
-static KernelTask *find_thread(int32_t tid) {
-    AcquireSRWLockShared(&worker.threads_lock);
-    WindowsThread *thread = worker.threads;
-    while (thread && thread->tid != (uint32_t)tid) thread = thread->next;
-    ReleaseSRWLockShared(&worker.threads_lock);
-    return thread ? &thread->task : NULL;
-}
+// ---- Threads and signals (windows/threads.h, windows/signals.h) -----------------------------------
 
 // A thread waiting for signals (rt_sigsuspend, pause, rt_sigtimedwait) holds the memory map's lock
 // shared, as most calls do (handle_syscall), and lets go of it while it sleeps.
@@ -679,9 +650,8 @@ static void retake_after_signal_wait(void *context) {
     AcquireSRWLockShared(&worker.memory_lock);
 }
 
-static const WindowsSignalWorker signal_worker = {
-    .find_thread = find_thread,
-    .block = {.unlock_before_sleep = release_for_signal_wait, .lock_after_sleep = retake_after_signal_wait},
+static const KernelBlockHooks signal_wait_hooks = {
+    .unlock_before_sleep = release_for_signal_wait, .lock_after_sleep = retake_after_signal_wait,
 };
 
 static void set_dispatch_stack(WindowsThread *thread, unsigned char *end) {
@@ -703,7 +673,7 @@ static unsigned __stdcall enter_child(void *argument) {
     if (thread->set_tid) {
         AcquireSRWLockShared(&worker.memory_lock);
         if (mapped((uintptr_t)thread->set_tid, sizeof(*thread->set_tid), GUEST_WRITE))
-            __atomic_store_n(thread->set_tid, thread->tid, __ATOMIC_RELEASE);
+            __atomic_store_n(thread->set_tid, thread->guest.tid, __ATOMIC_RELEASE);
         ReleaseSRWLockShared(&worker.memory_lock);
     }
     thread->running = 1;
@@ -734,12 +704,9 @@ static int64_t clone_thread(const uint64_t args[6]) {
         return -11;
     }
     HANDLE ready = child->ready;
-    uint32_t tid = (uint32_t)InterlockedIncrement(&worker.next_tid);
-    child->tid = tid;
-    kernel_task_clone(&child->task, &active->task);
     child->fs_base = flags & SETTLS ? args[4] : active->fs_base;
     if (flags & CHILD_SETTID) child->set_tid = (void *)(uintptr_t)args[3];
-    if (flags & CHILD_CLEARTID) child->clear_tid = (void *)(uintptr_t)args[3];
+    if (flags & CHILD_CLEARTID) child->guest.clear_tid = args[3];
 #ifdef ELF_RUNTIME_X86_SHADOW
     // The dispatch stack is the child's own, set when it starts (enter_child).
     x86_shadow_thread_clone(&child->shadow, &active->shadow, NULL, args[1]);
@@ -749,12 +716,10 @@ static int64_t clone_thread(const uint64_t args[6]) {
     child->saved.Rsp = args[1];
     child->saved.Rax = 0;
 #endif
-    InterlockedIncrement(&worker.live_threads);
-    register_thread(child);
+    uint32_t tid = windows_thread_add(&child->guest, &active->guest);
     uintptr_t native = _beginthreadex(NULL, 0, enter_child, child, 0, NULL);
     if (!native) {
-        unregister_thread(child);
-        InterlockedDecrement(&worker.live_threads);
+        windows_thread_remove(&child->guest);
         CloseHandle(ready);
         free(child);
         return -11;
@@ -1365,7 +1330,7 @@ static int64_t operation(KernelTask *task, GuestOperation op, const uint64_t arg
     }
     case GUEST_GETPPID: return 1;
     case GUEST_GETPID: return GetCurrentProcessId();
-    case GUEST_GETTID: return active->tid;
+    case GUEST_GETTID: return active->guest.tid;
     case GUEST_EXECVE: return exec_guest(args);
     case GUEST_ARCH_PRCTL: return arch_prctl(args[0], args[1]);
     case GUEST_CLONE_THREAD: return clone_thread(args);
@@ -1395,8 +1360,8 @@ static int64_t operation(KernelTask *task, GuestOperation op, const uint64_t arg
     case GUEST_YIELD: SwitchToThread(); return 0;
     case GUEST_SET_TID_ADDRESS:
         if (args[0] && ((args[0] & 3) || !mapped(args[0], sizeof(uint32_t), GUEST_WRITE))) return -14;
-        active->clear_tid = (void *)(uintptr_t)args[0];
-        return active->tid;
+        active->guest.clear_tid = args[0];
+        return active->guest.tid;
     default:
         return -38;
     }
@@ -1424,13 +1389,9 @@ static void dump_shadow_stats_if_enabled(void) {
 static void exit_guest_thread(unsigned status) {
     WindowsThread *thread = active;
     AcquireSRWLockShared(&worker.memory_lock);
-    if (thread->clear_tid && mapped((uintptr_t)thread->clear_tid, sizeof(*thread->clear_tid), GUEST_WRITE)) {
-        __atomic_store_n(thread->clear_tid, 0, __ATOMIC_RELEASE);
-        kernel_futex_wake(&worker.futex, (uintptr_t)thread->clear_tid, 1, 0, UINT32_MAX);
-    }
+    windows_thread_clear_tid(&thread->guest, &worker.futex);
     ReleaseSRWLockShared(&worker.memory_lock);
-    unregister_thread(thread);
-    if (!InterlockedDecrement(&worker.live_threads)) {
+    if (!windows_thread_remove(&thread->guest)) {
         dump_shadow_stats_if_enabled();
         ExitProcess(status);
     }
@@ -1482,7 +1443,7 @@ static int unmap_exits_thread(const GuestSyscall *call, const GuestContext *regs
 // `regs`. core/ ends it (kernel_syscall_exit): the result, a restart, signal handlers. Returns 1
 // when execve replaced the program, whose registers the engine's state now holds instead.
 static int handle_syscall(GuestContext *regs) {
-    KernelTask *task = &active->task;
+    KernelTask *task = &active->guest.task;
     GuestSyscall call = {
         .number = regs->rax,
         .args = {regs->rdi, regs->rsi, regs->rdx, regs->r10, regs->r8, regs->r9},
@@ -1734,13 +1695,9 @@ static int start_guest(const ElfImage *image, GuestAddress entry, GuestAddress i
     memory->stack = (GuestRegion){{(uintptr_t)guest_stack}, sizeof(guest_stack), GUEST_READ | GUEST_WRITE};
     worker.process = (KernelProcess){.machine = GUEST_X86_64, .pid = (int32_t)GetCurrentProcessId(),
                                      .abi = &guest_abi_x86_64, .memory = &worker.image.memory};
-    if (windows_signals_init(&worker.process, &signal_worker)) return reject("cannot set up signals");
+    if (windows_signals_init(&worker.process, &signal_wait_hooks)) return reject("cannot set up signals");
     active = &main_thread;
-    active->task = (KernelTask){.process = &worker.process};
-    active->tid = GetCurrentProcessId();
-    register_thread(active);
-    worker.next_tid = (LONG)active->tid;
-    worker.live_threads = 1;
+    windows_threads_start(&active->guest, &worker.process);
     set_dispatch_stack(active, dispatch_stack + sizeof(dispatch_stack));
     unsigned char random[16];
     if (BCryptGenRandom(NULL, random, sizeof(random), BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0)

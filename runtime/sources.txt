@@ -116,6 +116,7 @@ macos/display_cocoa.m
 [windows-common]
 windows/win_hal.c
 windows/signals.c
+windows/threads.c
 windows/host_dir.c
 windows/memory.c
 windows/rootfs.c

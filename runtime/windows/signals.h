@@ -13,16 +13,11 @@
 #include "../core/task.h"
 #include "../core/waiter.h"
 
-typedef struct {
-    // The thread of this process with guest tid `tid`, or NULL. Called with no worker lock held.
-    KernelTask *(*find_thread)(int32_t tid);
-    // Releases and retakes what the worker holds during a system call, around a wait for signals.
-    KernelBlockHooks block;
-} WindowsSignalWorker;
-
 // Gives `process` the Windows host (process->host) and opens its mailbox, named after
-// process->pid. 0, or -1 when the mailbox cannot be made.
-int windows_signals_init(KernelProcess *process, const WindowsSignalWorker *worker);
+// process->pid. Signals sent to a thread find it in the registry (windows/threads.h); `block`
+// releases and retakes what the worker holds during a system call, around a wait for signals.
+// 0, or -1 when the mailbox cannot be made.
+int windows_signals_init(KernelProcess *process, const KernelBlockHooks *block);
 
 // The exit status of a process a signal ended, which no exit status a guest chooses (0..255) is,
 // and back: the signal, or 0 for an ordinary exit.
