@@ -1,0 +1,107 @@
+# Source manifest for every runtime build. Paths are relative to runtime/.
+# Build scripts select sections by name; see tools/sources.sh and
+# windows/build.py. Keep this the only place that lists translation units.
+#
+# A line "include DIR" adds DIR to the include path of every build that uses
+# the section. Host sections use it to select host_sync_host.h (core/host_sync.h).
+
+[core]
+core/elf.c
+core/guest_memory.c
+core/linux.c
+core/vdso.c
+core/futex.c
+core/waiter.c
+core/pipe.c
+core/epoll.c
+core/mm.c
+core/signal.c
+core/namecodec.c
+core/vfs.c
+core/netlink.c
+core/fd_table.c
+core/file_io.c
+core/fd_events.c
+core/socket.c
+
+# Core files that only the macOS worker builds today.
+[core-macos]
+core/elf_rebase.c
+core/sysvipc.c
+core/job_control.c
+
+# Exactly one host section goes into every build that compiles core/.
+[host-darwin]
+include host/posix
+host/darwin/host_sync.c
+
+[host-linux]
+include host/posix
+host/linux/host_sync.c
+
+[host-win32]
+include host/win32
+host/win32/host_sync.c
+
+[arch-aarch64]
+arch/aarch64/shadow_emit.c
+arch/aarch64/shadow_entry.S
+
+[arch-x86_64]
+arch/x86_64/shadow_emit.c
+arch/x86_64/shadow_entry.S
+
+[macos-worker]
+macos/worker.c
+macos/darwin_guest.c
+macos/fd_events.c
+macos/unix_message.c
+macos/guest_futex.c
+macos/guest_jit.c
+macos/guest_code.c
+macos/fixed_native.c
+macos/syscall_entry.c
+macos/signal_frame.c
+macos/rootfs.c
+macos/rootfs_ipc.c
+macos/local_namespace.c
+macos/ipc.c
+macos/instance_jobs.c
+macos/tty_mode.c
+macos/entry.S
+
+[macos-launcher]
+macos/launcher.c
+macos/instance.c
+macos/process.c
+macos/rootfs.c
+macos/rootfs_ipc.c
+macos/local_namespace.c
+macos/instance_jobs.c
+macos/tty_mode.c
+core/job_control.c
+macos/ipc.c
+
+[macos-cli]
+cli/vmia.c
+core/wayland.c
+macos/display_cocoa.m
+
+[windows-common]
+windows/win_hal.c
+windows/host_dir.c
+windows/memory.c
+windows/rootfs.c
+windows/fd_events.c
+
+# x86-64 worker. The static-profile build (windows/build.py) uses this
+# section without arch-x86_64 and without ELF_RUNTIME_X86_SHADOW.
+[windows-x64]
+windows/worker.c
+windows/launcher.c
+
+[windows-x64-shadow]
+windows/x86_shadow.c
+
+[windows-arm64]
+windows/aarch64_worker.c

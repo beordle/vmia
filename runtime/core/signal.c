@@ -45,19 +45,11 @@ void kernel_srop_reset(KernelSropCookieStack *stack) {
 // ---- Platform Lock Helpers ----
 
 static inline void sig_lock(KernelSignalState *s) {
-#ifdef _WIN32
-    AcquireSRWLockExclusive(&s->lock);
-#else
-    pthread_mutex_lock(&s->lock);
-#endif
+    kernel_mutex_lock(&s->lock);
 }
 
 static inline void sig_unlock(KernelSignalState *s) {
-#ifdef _WIN32
-    ReleaseSRWLockExclusive(&s->lock);
-#else
-    pthread_mutex_unlock(&s->lock);
-#endif
+    kernel_mutex_unlock(&s->lock);
 }
 
 // ---- KernelSignalfd ----
@@ -100,29 +92,19 @@ static void sync_all_signalfds_locked(KernelSignalState *state) {
 void kernel_signal_state_init(KernelSignalState *state) {
     memset(state, 0, sizeof(*state));
     atomic_init(&state->pending_hint, 0);
-#ifdef _WIN32
-    InitializeSRWLock(&state->lock);
-#else
-    pthread_mutex_init(&state->lock, NULL);
-    pthread_cond_init(&state->changed, NULL);
-#endif
+    kernel_mutex_init(&state->lock);
+    kernel_cond_init(&state->changed);
 }
 
 void kernel_signal_state_destroy(KernelSignalState *state) {
-#ifndef _WIN32
-    pthread_cond_destroy(&state->changed);
-    pthread_mutex_destroy(&state->lock);
-#else
-    (void)state;
-#endif
+    kernel_cond_destroy(&state->changed);
+    kernel_mutex_destroy(&state->lock);
 }
 
 void kernel_signal_state_reset_after_fork(KernelSignalState *state) {
     atomic_store_explicit(&state->pending_hint, 0, memory_order_release);
-#ifndef _WIN32
-    pthread_mutex_init(&state->lock, NULL);
-    pthread_cond_init(&state->changed, NULL);
-#endif
+    kernel_mutex_init(&state->lock);
+    kernel_cond_init(&state->changed);
     state->pending_mask = 0;
     memset(state->pending_info, 0, sizeof(state->pending_info));
     for (KernelSignalfd *s = state->signalfds; s; s = s->next)
@@ -143,9 +125,7 @@ int kernel_signal_queue(KernelSignalState *state, int signo, uint32_t pid, uint3
     info->ssi_pid = pid;
     info->ssi_uid = uid;
     sync_all_signalfds_locked(state);
-#ifndef _WIN32
-    pthread_cond_broadcast(&state->changed);
-#endif
+    kernel_cond_broadcast(&state->changed);
     sig_unlock(state);
     return 0;
 }
@@ -185,13 +165,9 @@ int kernel_signal_dequeue_set(KernelSignalState *state, uint64_t wanted_mask, Li
 }
 
 void kernel_signal_notify_waiters(KernelSignalState *state) {
-#ifndef _WIN32
     sig_lock(state);
-    pthread_cond_broadcast(&state->changed);
+    kernel_cond_broadcast(&state->changed);
     sig_unlock(state);
-#else
-    (void)state;
-#endif
 }
 
 void kernel_signal_clear_all(KernelSignalState *state) {

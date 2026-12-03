@@ -5,13 +5,6 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#ifdef _WIN32
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
-#else
-#include <pthread.h>
-#endif
-
 #include "abi_wire.h"
 #include "fd_table.h"
 #include "waiter.h"
@@ -56,12 +49,8 @@ typedef struct KernelSignalfd KernelSignalfd;
 
 typedef struct KernelSignalState {
     _Atomic uint64_t pending_hint;
-#ifdef _WIN32
-    SRWLOCK lock;
-#else
-    pthread_mutex_t lock;
-    pthread_cond_t changed;
-#endif
+    KernelMutex lock;
+    KernelCond changed;
     uint64_t pending_mask;
     LinuxSignalfdSiginfo pending_info[64];
     KernelSignalfd *signalfds;

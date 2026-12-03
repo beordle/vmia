@@ -24,36 +24,17 @@ build_dir=$(CDPATH= cd -- "$build_dir" && pwd)
 platform=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 runtime=$(CDPATH= cd -- "$platform/.." && pwd)
 
+. "$runtime/tools/sources.sh"
+sections="core host-win32 arch-x86_64 windows-common windows-x64 windows-x64-shadow"
+sources=$(runtime_sources "$runtime" $sections)
+cflags=$(runtime_cflags "$runtime" $sections)
+
+# shellcheck disable=SC2086 # one path per word; paths contain no spaces
 set -- "$zig_bin" cc -target x86_64-windows-gnu -municode \
     -std=c11 -O2 -Wall -Wextra -Werror -Wl,--stack,4194304 \
     -DELF_RUNTIME_X86_SHADOW \
-    -I "$runtime" \
-    "$runtime/core/elf.c" \
-    "$runtime/core/linux.c" \
-    "$runtime/core/futex.c" \
-    "$runtime/core/waiter.c" \
-    "$runtime/core/pipe.c" \
-    "$runtime/core/epoll.c" \
-    "$runtime/core/mm.c" \
-    "$runtime/core/signal.c" \
-    "$runtime/core/namecodec.c" \
-    "$runtime/core/vfs.c" \
-    "$runtime/core/netlink.c" \
-    "$runtime/core/vdso.c" \
-    "$runtime/core/fd_table.c" \
-    "$runtime/core/file_io.c" \
-    "$runtime/core/fd_events.c" \
-    "$runtime/core/socket.c" \
-    "$runtime/arch/x86_64/shadow_emit.c" \
-    "$runtime/arch/x86_64/shadow_entry.S" \
-    "$platform/x86_shadow.c" \
-    "$platform/win_hal.c" \
-    "$platform/host_dir.c" \
-    "$platform/worker.c" \
-    "$platform/memory.c" \
-    "$platform/rootfs.c" \
-    "$platform/fd_events.c" \
-    "$platform/launcher.c" \
+    -I "$runtime" $cflags \
+    $sources \
     -lbcrypt -luserenv -lole32 -ladvapi32 -lws2_32
 
 "$@" -o "$build_dir/elfrun-shadow.exe"

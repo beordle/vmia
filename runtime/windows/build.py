@@ -14,6 +14,28 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from elf_dependencies import CLI_TOOLS, cli_images, python_images
 
+
+def runtime_manifest(runtime, *sections):
+    """(files, include dirs) of the named sections of runtime/sources.txt (see tools/sources.sh)."""
+    files, includes, section, missing = [], [], None, set(sections)
+    for line in (runtime / 'sources.txt').read_text(encoding='utf-8').splitlines():
+        line = line.strip()
+        if not line or line.startswith('#'):
+            continue
+        if line.startswith('['):
+            section = line[1:-1]
+            missing.discard(section)
+        elif section in sections:
+            words = line.split()
+            if words[0] == 'include':
+                includes.append(runtime / words[1])
+            else:
+                files.append(runtime / words[0])
+    if missing:
+        raise SystemExit(f'sources.txt: no section {sorted(missing)}')
+    return files, includes
+
+
 def fs_operand(raw):
     prefixes = re.match(rb'[\x64\x66]+', raw)
     if not prefixes or prefixes[0].count(b'\x64') != 1:
@@ -260,15 +282,13 @@ def main():
         data += f'    {{{name}_sha256, {name}_sites, {site_count}, {int(name == "alpine_musl")}}},\n'
     (directory / 'static_profile.h').write_text(data + '};\n', encoding='ascii')
 
+    sources, includes = runtime_manifest(runtime, 'core', 'host-win32', 'windows-common', 'windows-x64')
     command = [args.zig, 'cc', '-target', 'x86_64-windows-gnu', '-municode',
                '-std=c11', '-O2', '-Wall', '-Wextra', '-Werror', '-Wl,--stack,4194304',
-               '-I', str(directory),
-               str(runtime / 'core/elf.c'), str(runtime / 'core/linux.c'), str(runtime / 'core/vdso.c'),
-               str(runtime / 'core/fd_table.c'), str(runtime / 'core/file_io.c'),
-               str(runtime / 'core/fd_events.c'), str(runtime / 'core/socket.c'),
-               str(platform / 'worker.c'), str(platform / 'memory.c'), str(platform / 'rootfs.c'),
-               str(platform / 'fd_events.c'),
-               str(platform / 'launcher.c'), '-lbcrypt', '-luserenv', '-lole32', '-ladvapi32', '-lws2_32']
+               '-I', str(directory), '-I', str(runtime),
+               *(arg for path in includes for arg in ('-I', str(path))),
+               *map(str, sources),
+               '-lbcrypt', '-luserenv', '-lole32', '-ladvapi32', '-lws2_32']
     subprocess.run([*command, '-o', str(directory / 'elfrun.exe')], check=True)
     if args.engine_test:
         subprocess.run([*command, '-DELF_RUNTIME_ENGINE_TEST', '-o', str(directory / 'elfrun-engine-test.exe')],

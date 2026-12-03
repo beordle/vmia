@@ -7,18 +7,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#ifdef _WIN32
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
-typedef SRWLOCK KernelMutex;
-typedef CONDITION_VARIABLE KernelCond;
-#else
-#include <pthread.h>
-typedef pthread_mutex_t KernelMutex;
-typedef pthread_cond_t KernelCond;
-#endif
+#include "host_sync.h"
 
 // ============================================================================
 // Global 8-Level Monotonic Lock Hierarchy (strictly Level i -> Level j, i < j)
@@ -33,41 +22,8 @@ typedef pthread_cond_t KernelCond;
 // Rule: NEVER acquire a lower-numbered lock while holding a higher-numbered one.
 // ============================================================================
 
-static inline void kernel_mutex_init(KernelMutex *m) {
-#ifdef _WIN32
-    InitializeSRWLock(m);
-#else
-    pthread_mutex_init(m, NULL);
-#endif
-}
-
-static inline void kernel_mutex_destroy(KernelMutex *m) {
-#ifdef _WIN32
-    (void)m;
-#else
-    pthread_mutex_destroy(m);
-#endif
-}
-
-static inline void kernel_mutex_lock(KernelMutex *m) {
-#ifdef _WIN32
-    AcquireSRWLockExclusive(m);
-#else
-    pthread_mutex_lock(m);
-#endif
-}
-
-static inline void kernel_mutex_unlock(KernelMutex *m) {
-#ifdef _WIN32
-    ReleaseSRWLockExclusive(m);
-#else
-    pthread_mutex_unlock(m);
-#endif
-}
-
-// Monotonic & realtime clocks in nanoseconds (consistent across futex, timerfd, epoll, ppoll).
-int64_t kernel_clock_monotonic_ns(void);
-int64_t kernel_clock_realtime_ns(void);
+// kernel_clock_monotonic_ns and kernel_clock_realtime_ns (host_sync.h) are the clocks used
+// consistently across futex, timerfd, epoll and ppoll.
 
 // Optional callback for waking an external poller (e.g. Windows WSAPoll self-wake socket or kqueue).
 typedef void (*KernelWakeCallback)(void *ctx, uint32_t events);

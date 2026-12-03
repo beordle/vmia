@@ -415,41 +415,6 @@ int guest_initial_stack(const ElfImage *image, GuestRegion stack, unsigned char 
     return 0;
 }
 
-static uint64_t available(GuestRegion region, uint64_t address, unsigned required) {
-    if ((region.permissions & required) != required || address < region.start.value) return 0;
-    uint64_t displacement = address - region.start.value;
-    return displacement < region.size ? region.size - displacement : 0;
-}
-
-size_t guest_memory_prefix(const GuestMemory *memory, GuestAddress start, size_t requested,
-                           unsigned required) {
-    uint64_t address = start.value;
-    if (memory->fixed_backing && address < memory->fixed_end) {
-        uint64_t limit = address < memory->fixed_start ? memory->fixed_start : memory->fixed_end;
-        if (requested > limit - address) requested = (size_t)(limit - address);
-    }
-    size_t count = 0;
-    while (count < requested) {
-        uint64_t bytes = available(memory->stack, address, required);
-        for (size_t index = 0; !bytes && index < memory->region_count; ++index)
-            bytes = available(memory->regions[index], address, required);
-        if (!bytes) break;
-        if (bytes >= requested - count) return requested;
-        count += (size_t)bytes;
-        address += bytes;
-    }
-    return count;
-}
-
-int guest_copy_string(const GuestMemory *memory, uint64_t address, char *out, size_t capacity) {
-    size_t size = guest_memory_prefix(memory, (GuestAddress){address}, capacity, GUEST_READ);
-    const char *bytes = guest_memory_data(memory, address);
-    const char *end = size ? memchr(bytes, 0, size) : NULL;
-    if (!end) return size == capacity ? -LINUX_ENAMETOOLONG : -LINUX_EFAULT;
-    memcpy(out, bytes, (size_t)(end - bytes) + 1);
-    return 0;
-}
-
 int64_t linux_clock_operation(const GuestMemory *memory, GuestOperation op, const uint64_t args[6],
                               int (*sample)(uint32_t clock, int resolution, int64_t value[2])) {
     int timespec = op == GUEST_CLOCK_GETTIME || op == GUEST_CLOCK_GETRES;
@@ -470,32 +435,6 @@ int64_t linux_clock_operation(const GuestMemory *memory, GuestOperation op, cons
     if (output) memcpy(guest_memory_data(memory, output), value, bytes);
     if (zone) memcpy(guest_memory_data(memory, zone), utc, sizeof(utc));
     return op == GUEST_TIME ? value[0] : 0;
-}
-
-int guest_copy_string_vector(const GuestMemory *memory, uint64_t address, char **vector, size_t slots,
-                             char **cursor, size_t *remaining, size_t *count) {
-    *count = 0;
-    if (!address) return 0;
-    for (size_t index = 0; index < slots; ++index) {
-        uint64_t pointer;
-        GuestAddress item = {address + index * sizeof(pointer)};
-        if (item.value < address ||
-            guest_memory_prefix(memory, item, sizeof(pointer), GUEST_READ) != sizeof(pointer))
-            return -LINUX_EFAULT;
-        memcpy(&pointer, guest_memory_data(memory, item.value), sizeof(pointer));
-        if (!pointer) {
-            *count = index;
-            return 0;
-        }
-        if (!*remaining || index + 1 == slots) return -LINUX_E2BIG;
-        int error = guest_copy_string(memory, pointer, *cursor, *remaining);
-        if (error) return error == -LINUX_ENAMETOOLONG ? -LINUX_E2BIG : error;
-        vector[index] = *cursor;
-        size_t size = strlen(*cursor) + 1;
-        *cursor += size;
-        *remaining -= size;
-    }
-    return -LINUX_E2BIG;
 }
 
 static int64_t read_write(const GuestMemory *memory, const GuestHost *host,

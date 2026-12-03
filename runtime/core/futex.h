@@ -8,19 +8,6 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#ifdef _WIN32
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
-typedef SRWLOCK KernelFutexMutex;
-typedef CONDITION_VARIABLE KernelFutexCond;
-#else
-#include <pthread.h>
-typedef pthread_mutex_t KernelFutexMutex;
-typedef pthread_cond_t KernelFutexCond;
-#endif
-
 enum {
     KERNEL_FUTEX_BUCKETS = 64,
     KERNEL_FUTEX_WAIT        = 0,
@@ -44,7 +31,7 @@ enum {
 typedef struct KernelFutexWaiter KernelFutexWaiter;
 
 typedef struct {
-    KernelFutexMutex lock;
+    KernelMutex lock;
     KernelFutexWaiter *head;
     KernelFutexWaiter *tail;
 } KernelFutexBucket;

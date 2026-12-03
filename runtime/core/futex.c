@@ -4,10 +4,6 @@
 #include <limits.h>
 #include <string.h>
 
-#ifndef _WIN32
-#include <time.h>
-#endif
-
 enum {
     FUTEX_NSEC_PER_SEC = 1000000000LL,
     FUTEX_OP_SET       = 0,
@@ -36,7 +32,7 @@ struct KernelFutexWaiter {
     int woken;
     int interrupted;
     int pi;
-    KernelFutexCond cond;
+    KernelCond cond;
 };
 
 static inline uint32_t futex_hash(uint64_t address) {
@@ -44,45 +40,8 @@ static inline uint32_t futex_hash(uint64_t address) {
     return (uint32_t)(mixed >> 58) & (KERNEL_FUTEX_BUCKETS - 1);
 }
 
-static inline void bucket_lock(KernelFutexBucket *b) {
-#ifdef _WIN32
-    AcquireSRWLockExclusive(&b->lock);
-#else
-    pthread_mutex_lock(&b->lock);
-#endif
-}
-
-static inline void bucket_unlock(KernelFutexBucket *b) {
-#ifdef _WIN32
-    ReleaseSRWLockExclusive(&b->lock);
-#else
-    pthread_mutex_unlock(&b->lock);
-#endif
-}
-
-static inline void cond_init(KernelFutexCond *c) {
-#ifdef _WIN32
-    InitializeConditionVariable(c);
-#else
-    pthread_cond_init(c, NULL);
-#endif
-}
-
-static inline void cond_destroy(KernelFutexCond *c) {
-#ifdef _WIN32
-    (void)c;
-#else
-    pthread_cond_destroy(c);
-#endif
-}
-
-static inline void cond_signal(KernelFutexCond *c) {
-#ifdef _WIN32
-    WakeConditionVariable(c);
-#else
-    pthread_cond_signal(c);
-#endif
-}
+static inline void bucket_lock(KernelFutexBucket *b) { kernel_mutex_lock(&b->lock); }
+static inline void bucket_unlock(KernelFutexBucket *b) { kernel_mutex_unlock(&b->lock); }
 
 static void lock_two_buckets(KernelFutexTable *table, uint32_t b1, uint32_t b2) {
     if (b1 == b2) {
@@ -131,11 +90,7 @@ static void bucket_unlink(KernelFutexBucket *b, KernelFutexWaiter *w) {
 void kernel_futex_init(KernelFutexTable *table) {
     memset(table, 0, sizeof(*table));
     for (size_t i = 0; i < KERNEL_FUTEX_BUCKETS; ++i) {
-#ifdef _WIN32
-        InitializeSRWLock(&table->buckets[i].lock);
-#else
-        pthread_mutex_init(&table->buckets[i].lock, NULL);
-#endif
+        kernel_mutex_init(&table->buckets[i].lock);
     }
     atomic_store_explicit(&table->interrupt_gen, 0, memory_order_relaxed);
     table->initialized = 1;
@@ -146,31 +101,11 @@ void kernel_futex_reset_after_fork(KernelFutexTable *table) {
 }
 
 static int now_timespec(int realtime, KernelTimespec *out) {
-#ifdef _WIN32
-    if (realtime) {
-        FILETIME ft;
-        GetSystemTimePreciseAsFileTime(&ft);
-        uint64_t ticks = (((uint64_t)ft.dwHighDateTime << 32) | ft.dwLowDateTime) -
-                         UINT64_C(116444736000000000);
-        out->sec  = (int64_t)(ticks / 10000000ULL);
-        out->nsec = (int64_t)((ticks % 10000000ULL) * 100ULL);
-        return 0;
-    }
-    LARGE_INTEGER counter, freq;
-    if (!QueryPerformanceCounter(&counter) || !QueryPerformanceFrequency(&freq) || freq.QuadPart <= 0)
-        return -LINUX_EIO;
-    out->sec  = counter.QuadPart / freq.QuadPart;
-    int64_t rem = counter.QuadPart % freq.QuadPart;
-    out->nsec = (int64_t)(((__int128)rem * FUTEX_NSEC_PER_SEC) / freq.QuadPart);
+    int64_t ns = realtime ? kernel_clock_realtime_ns() : kernel_clock_monotonic_ns();
+    if (ns <= 0) return -LINUX_EIO;
+    out->sec  = ns / FUTEX_NSEC_PER_SEC;
+    out->nsec = ns % FUTEX_NSEC_PER_SEC;
     return 0;
-#else
-    clockid_t clk = realtime ? CLOCK_REALTIME : CLOCK_UPTIME_RAW;
-    struct timespec ts;
-    if (clock_gettime(clk, &ts)) return -linux_errno_from_posix(errno);
-    out->sec  = ts.tv_sec;
-    out->nsec = ts.tv_nsec;
-    return 0;
-#endif
 }
 
 static int parse_deadline(const GuestMemory *memory, uint64_t timeout_addr, int absolute,
@@ -202,16 +137,7 @@ static int parse_deadline(const GuestMemory *memory, uint64_t timeout_addr, int 
 // Returns 0 on wakeup/spurious, -LINUX_ETIMEDOUT on timeout, or negative Linux errno.
 static int wait_on_bucket(KernelFutexWaiter *waiter, KernelFutexBucket *bucket,
                           const KernelTimespec *deadline, int realtime) {
-    if (!deadline) {
-#ifdef _WIN32
-        return SleepConditionVariableSRW(&waiter->cond, &bucket->lock, INFINITE, 0)
-                   ? 0
-                   : -linux_errno_from_win32(GetLastError());
-#else
-        int rc = pthread_cond_wait(&waiter->cond, &bucket->lock);
-        return rc ? -linux_errno_from_posix(rc) : 0;
-#endif
-    }
+    if (!deadline) return kernel_cond_wait(&waiter->cond, &bucket->lock);
 
     KernelTimespec now;
     int err = now_timespec(realtime, &now);
@@ -224,29 +150,11 @@ static int wait_on_bucket(KernelFutexWaiter *waiter, KernelFutexBucket *bucket,
     }
     if (rem_sec < 0 || (rem_sec == 0 && rem_nsec <= 0))
         return -LINUX_ETIMEDOUT;
-
-#ifdef _WIN32
-    uint64_t ms = (uint64_t)rem_sec * 1000ULL + (uint64_t)((rem_nsec + 999999LL) / 1000000LL);
-    if (ms == 0) ms = 1;
-    DWORD slice = ms > 0x7fffffffULL ? 0x7fffffffu : (DWORD)ms;
-    if (SleepConditionVariableSRW(&waiter->cond, &bucket->lock, slice, 0))
-        return 0;
-    DWORD win_err = GetLastError();
-    if (win_err == ERROR_TIMEOUT) {
-        // Re-check clock in case we capped the sleep slice or woke slightly early.
-        if (now_timespec(realtime, &now) == 0 &&
-            (now.sec > deadline->sec || (now.sec == deadline->sec && now.nsec >= deadline->nsec)))
-            return -LINUX_ETIMEDOUT;
-        return 0;
-    }
-    return -linux_errno_from_win32(win_err);
-#else
-    struct timespec rel = {.tv_sec = (time_t)rem_sec, .tv_nsec = (long)rem_nsec};
-    int rc = pthread_cond_timedwait_relative_np(&waiter->cond, &bucket->lock, &rel);
-    if (rc == 0) return 0;
-    if (rc == ETIMEDOUT) return -LINUX_ETIMEDOUT;
-    return -linux_errno_from_posix(rc);
-#endif
+    // The remaining time is measured on the deadline's clock and slept on the monotonic clock,
+    // so a realtime deadline is re-evaluated against the realtime clock on every wake-up.
+    int64_t rem = rem_sec > INT64_MAX / FUTEX_NSEC_PER_SEC - 1 ? INT64_MAX
+                                                               : rem_sec * FUTEX_NSEC_PER_SEC + rem_nsec;
+    return kernel_cond_wait_ns(&waiter->cond, &bucket->lock, rem);
 }
 
 static int wake_bucket_locked(KernelFutexBucket *bucket, uint64_t address, int count,
@@ -259,7 +167,7 @@ static int wake_bucket_locked(KernelFutexBucket *bucket, uint64_t address, int c
             (cur->mask & mask)) {
             cur->woken = 1;
             bucket_unlink(bucket, cur);
-            cond_signal(&cur->cond);
+            kernel_cond_signal(&cur->cond);
             ++woken;
         }
         cur = next;
@@ -301,7 +209,7 @@ void kernel_futex_interrupt_all(KernelFutexTable *table) {
         KernelFutexBucket *b = &table->buckets[i];
         bucket_lock(b);
         for (KernelFutexWaiter *w = b->head; w; w = w->next)
-            cond_signal(&w->cond);
+            kernel_cond_signal(&w->cond);
         bucket_unlock(b);
     }
 }
@@ -314,7 +222,7 @@ void kernel_futex_interrupt_tid(KernelFutexTable *table, uint32_t tid) {
         for (KernelFutexWaiter *w = b->head; w; w = w->next) {
             if (w->tid == tid) {
                 w->interrupted = 1;
-                cond_signal(&w->cond);
+                kernel_cond_signal(&w->cond);
             }
         }
         bucket_unlock(b);
@@ -352,7 +260,7 @@ static void handle_robust_futex_death(KernelFutexTable *table, const GuestMemory
                     continue;
                 first->woken = 1;
                 bucket_unlink(bucket, first);
-                cond_signal(&first->cond);
+                kernel_cond_signal(&first->cond);
                 break;
             }
         }
@@ -500,7 +408,7 @@ int64_t kernel_futex_op_tid(KernelFutexTable *table, const GuestMemory *memory,
             __atomic_store_n(mword, nval, __ATOMIC_SEQ_CST);
             first->woken = 1;
             bucket_unlink(bucket, first);
-            cond_signal(&first->cond);
+            kernel_cond_signal(&first->cond);
         } else {
             __atomic_store_n(mword, 0u, __ATOMIC_SEQ_CST);
         }
@@ -557,7 +465,7 @@ int64_t kernel_futex_op_tid(KernelFutexTable *table, const GuestMemory *memory,
             .tid = my_tid, .linked = 0, .woken = 0, .interrupted = 0, .pi = 1,
         };
         atomic_init(&waiter.bucket_idx, cur_b);
-        cond_init(&waiter.cond);
+        kernel_cond_init(&waiter.cond);
         bucket_append(bucket, &waiter);
         if (hooks && hooks->unlock_before_sleep) hooks->unlock_before_sleep(hooks->ctx);
         int wait_err = 0;
@@ -581,7 +489,7 @@ int64_t kernel_futex_op_tid(KernelFutexTable *table, const GuestMemory *memory,
             }
         }
         bucket_unlock(bucket);
-        cond_destroy(&waiter.cond);
+        kernel_cond_destroy(&waiter.cond);
         if (hooks && hooks->lock_after_sleep) hooks->lock_after_sleep(hooks->ctx);
         return got_lock ? 0 : wait_err;
     }
@@ -623,7 +531,7 @@ int64_t kernel_futex_op_tid(KernelFutexTable *table, const GuestMemory *memory,
                         bucket_append(dst, cur);
                         atomic_store_explicit(&cur->bucket_idx, b2, memory_order_release);
                         // Wake waiter under b1 so it migrates its condvar wait to b2 safely.
-                        cond_signal(&cur->cond);
+                        kernel_cond_signal(&cur->cond);
                     }
                     ++moved;
                 }
@@ -684,7 +592,7 @@ int64_t kernel_futex_op_tid(KernelFutexTable *table, const GuestMemory *memory,
         .pi          = 0,
     };
     atomic_init(&waiter.bucket_idx, cur_b);
-    cond_init(&waiter.cond);
+    kernel_cond_init(&waiter.cond);
     bucket_append(&table->buckets[cur_b], &waiter);
 
     uint64_t start_gen = atomic_load_explicit(&table->interrupt_gen, memory_order_acquire);
@@ -719,7 +627,7 @@ int64_t kernel_futex_op_tid(KernelFutexTable *table, const GuestMemory *memory,
     bucket_unlink(&table->buckets[cur_b], &waiter);
     int was_woken = waiter.woken;
     bucket_unlock(&table->buckets[cur_b]);
-    cond_destroy(&waiter.cond);
+    kernel_cond_destroy(&waiter.cond);
 
     // Re-acquire outer lock ONLY AFTER releasing bucket lock (no lock-order inversion).
     if (hooks && hooks->lock_after_sleep) hooks->lock_after_sleep(hooks->ctx);
