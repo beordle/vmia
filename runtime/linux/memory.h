@@ -6,23 +6,24 @@
 // mapping (linux/engine.h). The memory system calls are core/mm.h's on this window; this file
 // gives them the host's mmap, munmap, mprotect, madvise and mremap.
 //
-// Callers of the functions that change it hold the process lock (worker.c), so changes never
-// overlap. They also take `lock` for writing while they change the host's mappings and
-// GuestMemory, so that code that reads guest memory without the process lock, the engine
-// translating guest code on another thread, holds it for reading and sees both agree.
-
-#include <pthread.h>
+// Callers of the functions that change it hold the process lock (worker.c, KernelLocks.big in
+// coarse mode), so changes never overlap. They also take `lock`, the process's KernelLocks.mm,
+// for writing while they change the host's mappings and GuestMemory, so that code that reads
+// guest memory without the process lock, the engine translating guest code on another thread,
+// holds it for reading and sees both agree.
 
 #include "../core/guest.h"
+#include "../core/host_sync.h"
 
 typedef struct {
     GuestMemory memory;
     uint64_t low, high;
     uint64_t brk_start, brk;
-    pthread_rwlock_t lock;
+    KernelRwLock *lock;
 } LinuxAddressSpace;
 
-void linux_memory_init(LinuxAddressSpace *space, uint64_t low, uint64_t high);
+// The guest window [low, high), with `lock` (the process's KernelLocks.mm) guarding it.
+void linux_memory_init(LinuxAddressSpace *space, uint64_t low, uint64_t high, KernelRwLock *lock);
 
 // For readers that do not hold the process lock. Writers (the functions below) must not be
 // called while holding it.
