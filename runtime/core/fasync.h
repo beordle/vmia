@@ -51,6 +51,14 @@ typedef int (*KernelFasyncMatch)(const GuestFdResource *resource, void *context)
 // while the signals are sent.
 void kernel_fasync_ready(KernelTask *task, GuestFdTable *table, KernelFasyncMatch match, void *context,
                          int32_t code, int64_t band);
+// Sends `info` to an owner as F_SETOWN names one (LINUX_F_OWNER_* `owner_type`, its `owner`), from
+// `task`, with the locks it holds let go of meanwhile: what a lease break sends its holder
+// (core/lease.h). An owner of 0 gets nothing.
+void kernel_fasync_send(KernelTask *task, int32_t owner_type, int32_t owner, const LinuxSignalfdSiginfo *info);
+// F_SETLEASE makes the caller's process the owner of `file` when it has none (Linux's lease_setup,
+// __f_setown without force); removing the lease clears the owner and the F_SETSIG signal.
+void kernel_fasync_claim(KernelTask *task, GuestFileDescription *file);
+void kernel_fasync_disown(GuestFileDescription *file);
 // Out-of-band data arrived at the sockets `match` names: SIGURG to each one's owner.
 void kernel_fasync_urgent(KernelTask *task, GuestFdTable *table, KernelFasyncMatch match, void *context);
 // The host lost what changed (its queue of them was full): SIGIO, with no siginfo of the file's,
