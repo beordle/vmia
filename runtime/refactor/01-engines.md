@@ -120,6 +120,8 @@ const ExecHooks *exec_hooks(void);
 
 ### 1.3 归档 Unicorn 加 AOT（路径 2）
 
+**状态：已完成**（与 1.5 同一次提交）。`loader.fixed-arm64`、`app.claude-*` 改走影子引擎后尚未在 macOS 上运行。
+
 只在设置 `ELFRUN_UNICORN` 的构建里存在，默认构建不包含，也不在回归套件的默认运行里。归档不需要真实宿主上的闸门。
 
 **归档目录。** `archive/exec-legacy/`，保持原有相对结构（`runtime/...`、`tests/...`）。新增 `archive/exec-legacy/README.md`，写明：归档时的提交号、路径简介、当时的构建命令、"冻结状态，不保证能与当前代码一起编译"。
@@ -156,6 +158,8 @@ const ExecHooks *exec_hooks(void);
 **验证。** 需要 macOS：从静态 PIE `execve` 一个动态 PIE（无 profile），以及反复 `execve` 的用例。执行者没有 macOS 时只提交代码，在提交说明里写明未在 macOS 运行。
 
 ### 1.5 迁移测试和文档（只涉及路径 2）
+
+**状态：已完成。** 删除的用例代码和文档段落原样放在 `archive/exec-legacy/`（`tests/elf-runtime/suite_excerpts.py`、`README.md`）。`loader.fixed-arm64` 去掉了 `UC_ERR_*` 断言和轨迹编译部分，其余断言不变；影子引擎的故障信息同样以 `elfrun: translated ARM64 stopped at` 开头。
 
 | 用例（`suite.py` 行号） | 处理 |
 | --- | --- |

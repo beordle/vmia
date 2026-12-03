@@ -37,42 +37,23 @@ Windows 构建命令需要 Zig、`llvm-objdump` 和 `ld.lld`。在同架构 Linu
 
 ```sh
 python3 tests/elf-runtime/suite.py --backend macos-runtime --rootfs "$rootfs" \
-  --unicorn "$unicorn" --case net.udp-arm64 --case app.claude-install-arm64 \
+  --case net.udp-arm64 --case app.claude-install-arm64 \
   --json install-results.json
 ```
 
 安装用例默认从 macOS 的 `/etc/resolv.conf` 配置客机解析器，也接受 `--dns-config`。版本随着官方发布通道变化，报告记录实际版本、脚本哈希和已安装 ELF 的哈希。
-
-## 固定地址 ARM64 ELF 的加载时 AOT
-
-`rewrite.fixed-aot-arm64` 在签名 macOS worker 中对照纯 Unicorn 和加载时 AOT。两个 `ET_EXEC` 用不同的指针寄存器、计数寄存器和分支写法验证批量清零，同时检查越权访存和只反复清零同一块时的回退。报告分别记录 AOT 编译时间和两条执行路径的热循环时间。`app.claude-version-arm64` 用原版 Linux ELF 记录实际命中次数。
-
-回归还验证跨 70 多条指令的多基本块区域、用高位客机寄存器做标量读写和指针递增、离线包在新进程与实例中的命中，以及客机字节或生成代码不一致时重新编译。调度用例在 `clone` 前后走同一个忙等块，兄弟线程执行超过一个调度时间片的 AOT 循环后，须从正确地址恢复并唤醒主线程。`pack=hit` 应同时报告 `scanned_words=0`。
-
-整数 SIMD 用例在标量计数每次减二的循环中跨越九个向量寄存器，验证双 lane 结果及 NZCV，覆盖首次编译与离线包命中。指针循环用例使用运行时步长和非对齐的结束位置，验证末次写入及只读页上的回退。
-
-嵌套循环用例使用寄存器索引的向量读写。页内版本须一次完成整个区域，跨页版本从原访存 PC 继续，写只读页须收到客机故障。兄弟线程的用例还验证嵌套区域耗尽时间片后能准确恢复。
-
-位集合遍历用例验证逐位清除、`RBIT` 与 `CLZ`、带扩展的索引运算以及写回，整个循环由离线包一次执行。
-
-```sh
-python3 tests/elf-runtime/suite.py --backend macos-runtime --unicorn "$unicorn" \
-  --case rewrite.fixed-aot-arm64 --case loader.fixed-arm64 --repeat 3 --json fixed-aot.json
-```
-
-ARM64 Linux 可用 `--backend linux-native --case rewrite.fixed-aot-arm64` 验证原生结果。
 
 ## Claude Code 交互启动基准
 
 `claude_startup.py` 为每次启动创建同等大小的空项目、独立配置和同尺寸 PTY。计时从启动进程开始，分别记首个输出、提示符和界面回显未提交的测试文字。测试凭据只指向回环端点。对照两份同版本的原版二进制，并用启用了 Alpine rootfs profile 的 macOS worker。
 
 ```sh
-python3 tests/elf-runtime/claude_startup.py --mode native --mode dbt --mode pack \
+python3 tests/elf-runtime/claude_startup.py --mode native --mode dbt \
   --native "$claude_darwin" --guest "$claude_linux" --rootfs "$rootfs" \
-  --launcher "$build/elfrun" --pack "$claude_pack" --json startup.json
+  --launcher "$build/elfrun" --json startup.json
 ```
 
-生成离线包的命令见[运行时文档](../../runtime/README.md#offline-packages-and-rocksdb)。可以用 `--mode aot` 比较启动时扫描并编译的路径。
+`dbt` 模式在 macOS worker 里运行客机程序（固定地址的 Claude Code 走影子引擎）。
 
 加上 `--cpu-time` 可以在首次输入回显后记录 Claude 主进程或客机主 worker 的累计 CPU 时间。子进程单独消耗的 CPU 时间不计入该字段。
 
@@ -82,13 +63,11 @@ python3 tests/elf-runtime/claude_startup.py --mode native --mode dbt --mode pack
 
 `loader.fixed-arm64` 检查 `ET_EXEC` 的绝对指针、`AT_ENTRY`、低地址 syscall 缓冲区以及 `mprotect` 后的写入故障。macOS 用例同时验证宿主 SVC 指令被拦截，并检查 worker 的 App Sandbox 签名。 `app.claude-version-arm64` 校验官方 Linux ARM64 musl ELF 的 SHA-256，运行 `--version`，要求 stdout 精确匹配版本、stderr 为空且退出状态为 0。 [固定 ELF 源码](fixtures/fixed_exec_aarch64.S)
 
-在 Apple Silicon 上解包 ARM64 Unicorn 2.1.4 wheel，使用其中的头文件和静态库。 `$claude` 指向官方 Claude Code 2.1.334 的 Linux ARM64 musl 可执行文件。
+固定地址 ELF 在 macOS worker 里走影子引擎。 `$claude` 指向官方 Claude Code 2.1.334 的 Linux ARM64 musl 可执行文件。
 
 ```sh
-python3 -m pip download --no-deps --only-binary=:all: 'unicorn==2.1.4' -d "$deps"
-python3 -m zipfile -e "$deps"/unicorn-2.1.4-*-macosx_11_0_arm64.whl "$deps"
 python3 tests/elf-runtime/suite.py --backend macos-runtime --rootfs "$rootfs" \
-  --unicorn "$deps/unicorn" --claude-elf "$claude" \
+  --claude-elf "$claude" \
   --case loader.fixed-arm64 --case app.claude-version-arm64
 ```
 
@@ -350,23 +329,19 @@ python3 tests/elf-runtime/suite.py --backend macos-runtime \
 
 `fixtures/bun_jsc_jit.js` 为 Bun 的独立对照。它验证带不同对象形状的优化编译、32 位结果和 Wasm 加法。可用 Linux ARM64 的 Bun 对同一份脚本运行默认模式及 `BUN_JSC_useJIT=false`，对照各自输出的 checksum。
 
-原版 Bun 1.3.10 ARM64 musl ELF 通过固定地址后端在 macOS worker 中执行。musl 在客机内完成共享库映射和动态链接，Bun 从 broker 读取 `/dev/urandom`，并通过 `timerfd` 集成到 epoll。回归校验发行版 ELF 的 SHA-256，检查 `--version`、三组 JS 校验值、DFG 编译和 Wasm 返回值。每轮记录进程启动到退出的墙钟时间。带运行时扩展的 Unicorn 同时报告 RWX 写入检查数，以及这些写入实际撤销的翻译块数，每次运行都要求两项为正。
+原版 Bun 1.3.10 ARM64 musl ELF 在 macOS worker 中经影子引擎执行。musl 在客机内完成共享库映射和动态链接，Bun 从 broker 读取 `/dev/urandom`，并通过 `timerfd` 集成到 epoll。回归校验发行版 ELF 的 SHA-256，检查 `--version`、三组 JS 校验值、DFG 编译和 Wasm 返回值。每轮记录进程启动到退出的墙钟时间。
 
-在 Alpine ARM64 rootfs 中准备原版 `/usr/bin/bun`、musl、`libstdc++.so.6` 和 `libgcc_s.so.1`。按运行时 README 中的 Unicorn 2.1.4 构建步骤应用扩展，使用下列命令执行 macOS worker 回归和原生 ARM64 Linux 对照。
+在 Alpine ARM64 rootfs 中准备原版 `/usr/bin/bun`、musl、`libstdc++.so.6` 和 `libgcc_s.so.1`。用 `runtime/build.sh` 构建 worker，使用下列命令执行 macOS worker 回归和原生 ARM64 Linux 对照。
 
 ```sh
 python3 tests/elf-runtime/bun_jsc.py --rootfs "$bun_rootfs" \
-  --unicorn "$unicorn" --repeat 2 --json "$mac_report"
+  --worker "$build/elfrun" --repeat 2 --json "$mac_report"
 python3 tests/elf-runtime/bun_jsc.py --bun "$bun" --repeat 2 --json "$linux_report"
 ```
 
-在本机的 Apple Silicon macOS worker 和 ARM64 Linux 对照中，三组种子各运行两轮，结果全部通过。macOS 每次记录 10,795 至 11,601 次 RWX 写入检查和 40 至 42 个实际失效的翻译块。整条命令的中位耗时分别为 8.25 秒和 42.1 毫秒，包含进程启动、DFG 编译、JS 执行和 Wasm。样本有调度波动。
-
 两条命令都支持 `--phases`。这个模式从宿主启动命令计时到收到首条 JS 输出，再从客机内部计时 DFG 预热、混合对象形状的校验和 Wasm。稳态部分使用相同的整数运算和固定对象形状，先训练两轮，然后测三轮，每轮 262,144 次调用。基准保留函数调用，验证每轮的结果，并要求被测循环在计时前已完成 DFG 编译、计时结束后 DFG 计数一致。
 
-同一 Bun ELF 在两端各完成六次分段测试。macOS worker 从启动到首条 JS 输出的中位数为 925 毫秒，ARM64 Linux 为 22.9 毫秒。DFG 预热中位数分别为 1.02 秒和 12.2 毫秒，稳态中位数为每次迭代 957 纳秒和 14.3 纳秒。计时样本和原始写入、失效计数保存在报告中。
-
-`loader.fixed-arm64` 用同一个固定地址 ELF 覆盖写入快路径的权限和缓存边界。它复用同一条写指令，检查跨页写入、页改为只读后的同页和跨页故障、RW 页提升为 RWX 后首次执行和改写，以及通过 `MAP_FIXED` 替换代码后继续写入普通数据。带运行时扩展的 worker 还要报告这次改写实际撤销了翻译块。
+`loader.fixed-arm64` 用同一个固定地址 ELF 覆盖写入快路径的权限和缓存边界。它复用同一条写指令，检查跨页写入、页改为只读后的同页和跨页故障、RW 页提升为 RWX 后首次执行和改写，以及通过 `MAP_FIXED` 替换代码后继续写入普通数据。
 
 同一个 ELF 的 `thread-budget` 用例让两个线程靠原子读写握手。父线程在跨过数个调度片后校验含前向分支的循环计数，两个线程也分别校验自己的 `x18`。支持折叠统计的 worker 必须实际折叠前向分支。`protection` 先执行含前向分支的写入，再撤销数据页的写权限，检查客机故障恢复到目标块中那条写指令的真实地址。
 
@@ -375,12 +350,6 @@ python3 tests/elf-runtime/bun_jsc.py --bun "$bun" --repeat 2 --json "$linux_repo
 寄存器对用例覆盖同页的 8 字节对齐访问、前后索引写回、非对齐访问、目的寄存器与地址重叠及零寄存器写入。跨页用例先以原权限访问成功，再让第二个地址触发读或写故障。macOS worker 必须报告该地址和对应的 `LDP/STP` 指令 PC。RWX 用例在同一条 `STP` 上改写两段已经执行过的代码，并验证两个入口都返回新值。
 
 跳转回归复用同一条 `BR` 在两个可执行页之间来回跳转，再改写其中一个页内的前向分支目标。它检查 RWX 改写后执行新代码，`MAP_FIXED` 替换成 RW 后触发取指故障，以及同一地址重新发布后执行新映射里的代码。
-
-`hot-trace` 先让一个 `B.cond` 学习常走的一边，再反转后校验退化和重训。它还在 RWX 页改写热路径指令与分支自身，检查失效后按新指令执行。`alternating` 交替执行两条边，要求训练在有限样本内结束且没有发布特化区域。 [轨迹模型](../../runtime/TRACE_COMPILATION.md)
-
-在同一台 Mac 上，用链接同一份 Unicorn 的两个 worker 对照普通私有数据页是否启用直接写入。单页 `STR` 循环的线程 CPU 时间中位数从每轮 40.3 ns 降到 5.63 ns。原版 Bun 的三个种子中有两个热循环更快，线程 CPU 时间中位数从每轮 1,226 ns 降到 633 ns。并发宿主负载下的启动到退出墙钟结果波动较大。
-
-固定地址后端的计数来自 Unicorn 翻译缓存。原生 `MAP_JIT` 路径仍在验证固定地址重定位，Bun 的 JSC 初始化会比较保存在数据段的绝对地址和运行时计算出的地址。
 
 macOS worker 默认对私有匿名 RWX 源页启用写监控。客机保留逻辑写权限，准入代码缓存时宿主页设为只读。写入权限故障先撤销快入口，再开放源页，最后重试原来的机器指令。下一次调用在源页重新只读后取快照并发布新版本。检测覆盖原生标量、SIMD 和原子写指令，覆盖生成代码自身的写入，也覆盖省略 cache flush 的改写。
 

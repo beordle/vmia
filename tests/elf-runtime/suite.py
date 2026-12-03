@@ -53,7 +53,6 @@ INSTANCE_CASE = 'instance.unix'
 VFS_INSTALL_CASE = 'vfs.install'
 FIXED_ELF_CASE = 'loader.fixed-arm64'
 NATIVE_REBASE_CASE = 'loader.native-rebase-arm64'
-FIXED_AOT_CASE = 'rewrite.fixed-aot-arm64'
 CLAUDE_VERSION_CASE = 'app.claude-version-arm64'
 CLAUDE_VERSION = '2.1.334'
 CLAUDE_SHA256 = '2d3320f20fbfa7ef690862cab0fa4d64ba87ccef7aab12920bb0028eccdb53ab'
@@ -166,8 +165,7 @@ def find_fixture(rootfs):
 def clean_environment(**overrides):
     environment = os.environ.copy()
     for name in ('KEEP_PHYSICAL_X18', 'TRACE_GUEST', 'ELFRUN_TRACE', 'ELFRUN_SYSCALL_STATS', 'ELFRUN_CODE_WRITE_WATCH',
-                 'ELFRUN_FIXED_AOT', 'ELFRUN_AOT_PACK', 'ELFRUN_NATIVE_REBASE',
-                 'ELFRUN_HOT_TRACES',
+                 'ELFRUN_NATIVE_REBASE',
                  'LD_PRELOAD', 'LD_LIBRARY_PATH', 'NODE_OPTIONS', 'PYTHONHOME', 'PYTHONPATH', 'PYTHONOPTIMIZE'):
         environment.pop(name, None)
     return environment | overrides
@@ -212,7 +210,7 @@ def sandboxed_worker(poc):
 
 @contextmanager
 def runtime_launcher(runtime, rootfs, jit_probe=False, node_profile=False, thread_fixtures=None,
-                     network=False, python_profile=False, cli_profile=False, test_elf=None, unicorn=None, install_tools=False):
+                     network=False, python_profile=False, cli_profile=False, test_elf=None, install_tools=False):
     with tempfile.TemporaryDirectory(prefix='elf-runtime-build-', dir='/private/tmp') as temporary:
         command = ['/bin/sh', runtime / 'build.sh', temporary]
         if rootfs:
@@ -224,7 +222,6 @@ def runtime_launcher(runtime, rootfs, jit_probe=False, node_profile=False, threa
                                         ELFRUN_ALPINE_CLI_PROFILE='1' if cli_profile else '0',
                                         ELFRUN_MUSL_FIXTURES=str(thread_fixtures) if thread_fixtures else '',
                                         ELFRUN_MUSL_TEST_ELF=str(test_elf) if test_elf else '',
-                                        ELFRUN_UNICORN=str(unicorn) if unicorn else '',
                                         ELFRUN_ALPINE_INSTALL_TOOLS='1' if install_tools else '0')
         expect(run(command, environment=environment, timeout=120), 0)
         yield Path(temporary) / 'elfrun'
@@ -906,14 +903,6 @@ def check_worker_sandbox(launcher):
             'worker changed hardened runtime protections')
 
 
-def aot_pack_report(stderr, status):
-    metrics = re.search(rb'elfrun AOT pack=(\w+) scanned_words=(\d+) region_runs=(\d+)\n', stderr)
-    require(metrics and metrics[1] == status.encode(), f'unexpected AOT pack status {stderr[-800:]!r}')
-    scanned, regions = int(metrics[2]), int(metrics[3])
-    require((scanned == 0) == (status == 'hit'), 'unexpected amount of AOT discovery work')
-    return regions
-
-
 def check_claude_version(binary, interpreter, launcher):
     with tempfile.TemporaryDirectory(prefix='elfrun-claude-', dir='/private/tmp' if launcher else None) as temporary:
         root = Path(temporary)
@@ -925,226 +914,7 @@ def check_claude_version(binary, interpreter, launcher):
         result = run([*command, '/claude', '--version'], timeout=120)
         expect(result, 0, f'{CLAUDE_VERSION} (Claude Code)\n'.encode())
         require(not result.stderr, f'Claude --version wrote to stderr: {result.stderr[:500]!r}')
-        metrics = {'elapsed_seconds': round(time.monotonic() - start, 3)}
-        if launcher:
-            environment = clean_environment(ELFRUN_FIXED_AOT='1', ELFRUN_TRACE='1')
-            result = run([*command, '/claude', '--version'], environment=environment, timeout=120)
-            expect(result, 0, f'{CLAUDE_VERSION} (Claude Code)\n'.encode())
-            zero = re.search(rb'elfrun AOT zero_runs=(\d+) zero_bytes=(\d+)\n', result.stderr)
-            require(zero, 'missing Claude AOT counters')
-            metrics.update(aot_zero_runs=int(zero[1]), aot_zero_bytes=int(zero[2]))
-            head = re.search(rb'elfrun AOT head_runs=(\d+)\n', result.stderr)
-            require(head, 'missing AOT side-exit counters')
-            metrics.update(aot_head_runs=int(head[1]))
-            pinned_interpreter = file_sha256(interpreter) == ALPINE_ARM64[ARM64_MUSL_PATH]
-            if pinned_interpreter:
-                require(metrics['aot_zero_runs'] > 0, 'Claude --version did not hit the native zero loop')
-                require(metrics['aot_head_runs'] > 0, 'Claude --version did not hit a region with side exits')
-            pack = run([launcher, 'aot-pack', '--rootfs', root, '/claude'], timeout=120)
-            expect(pack, 0)
-            path = Path(temporary) / 'claude.aot'
-            path.write_bytes(pack.stdout)
-            result = run([*command, '/claude', '--version'], timeout=120,
-                         environment=environment | {'ELFRUN_AOT_PACK': str(path)})
-            expect(result, 0, f'{CLAUDE_VERSION} (Claude Code)\n'.encode())
-            aot_pack_report(result.stderr, 'hit')
-            cached_zero = re.search(rb'elfrun AOT zero_runs=(\d+) zero_bytes=(\d+)\n', result.stderr)
-            require(cached_zero, 'missing cached Claude AOT counters')
-            cached_head = re.search(rb'elfrun AOT head_runs=(\d+)\n', result.stderr)
-            require(cached_head, 'missing cached Claude side-exit counters')
-            # These are independent launches of a multithreaded application.
-            # The fixed ELF fixture separately checks exact deterministic counts.
-            if pinned_interpreter:
-                require(int(cached_zero[1]) > 0 and int(cached_head[1]) > 0, 'cached Claude missed the native regions')
-            metrics.update(aot_pack_bytes=path.stat().st_size, aot_pack_status='hit',
-                           aot_cached_zero_runs=int(cached_zero[1]), aot_cached_zero_bytes=int(cached_zero[2]),
-                           aot_cached_head_runs=int(cached_head[1]))
-        return metrics
-
-
-def check_fixed_aot(binary, variant, launcher):
-    prefix = b'fixed ELF AOT preserved registers and flags\n'
-    command = [launcher, 'run', binary] if launcher else [binary]
-
-    def timed(environment):
-        result = run(command, environment=environment, timeout=60)
-        expect(result, 0)
-        require(result.stdout.startswith(prefix) and len(result.stdout) == len(prefix) + 8,
-                f'bad AOT fixture output {result.stdout!r}')
-        elapsed, = struct.unpack('<Q', result.stdout[len(prefix):])
-        require(elapsed > 0, 'missing hot loop elapsed time')
-        return result.stderr, elapsed
-
-    def counters(stderr, entered, invalidated):
-        stats = re.search(rb'elfrun AOT compiled=(\d+) entered=(\d+) invalidated=(\d+) compile_ns=(\d+)\n',
-                          stderr)
-        require(stats and int(stats[1]) >= 6 and int(stats[3]) == invalidated and
-                (int(stats[2]) > 0 if entered is None else int(stats[2]) == entered),
-                f'unexpected AOT counters {stderr[-800:]!r}')
-        return int(stats[4])
-
-    def nested_counters(stderr):
-        stats = re.search(rb'elfrun AOT nested_runs=(\d+) nested_blocks=(\d+) nested_fuel_exits=(\d+) '
-                          rb'nested_memory_exits=(\d+)\n', stderr)
-        require(stats, f'missing nested-region counters {stderr[-800:]!r}')
-        return tuple(map(int, stats.groups()))
-
-    def inherited_terminal(command):
-        master, slave = os.openpty()
-        try:
-            result = subprocess.run([*command, 'termios'], stdin=slave, stdout=slave,
-                                    stderr=subprocess.PIPE, timeout=10, env=clean_environment())
-            require(result.returncode == 0, f'inherited termios exit={result.returncode}, stderr={result.stderr[:700]!r}')
-        finally:
-            os.close(slave)
-            os.close(master)
-
-    baseline_stderr, baseline_ns = timed(clean_environment())
-    require(not baseline_stderr, f'unexpected baseline stderr {baseline_stderr[-500:]!r}')
-    expect(run([*command, 'multi-block']), 0, b'')
-    expect(run([*command, 'data-loop']), 0, b'')
-    expect(run([*command, 'fair-scheduling'], timeout=10), 0, b'')
-    expect(run([*command, 'anonymous-code-discard']), 0, b'')
-    expect(run([*command, 'vector-loop']), 0, b'')
-    expect(run([*command, 'pointer-loop']), 0, b'')
-    for mode in ('loop-in-page', 'cross-page'):
-        expect(run([*command, mode]), 0, b'')
-    expect(run([*command, 'scan-bitset']), 0, b'')
-    for mode in ('equal', 'exit-early'):
-        expect(run([*command, mode]), 0, b'')
-    zero_commands = command, ([launcher, 'run', variant] if launcher else [variant])
-    if not launcher:
-        inherited_terminal(command)
-        expect(run([*command, 'revoke']), -11, b'')
-        expect(run([*command, 'guard-data']), -11, b'')
-        expect(run([*command, 'keep-pointer-read-only']), -11, b'')
-        expect(run([*command, 'blocked-nested-write']), -11, b'')
-        expect(run([*command, 'x-page-fault']), -11, b'')
-        zero_statuses = []
-        for target in zero_commands:
-            zero = run([*target, 'zero'])
-            require(zero.returncode in (0, 77) and not zero.stdout, 'Linux cache-line zero failed')
-            zero_statuses.append(zero.returncode)
-            if zero.returncode == 0:
-                expect(run([*target, 'write-protected']), -11, b'')
-        if zero_statuses[-1] == 0:
-            expect(run([*zero_commands[-1], 'near-miss']), 0, b'')
-        return {'native_loop_ns': baseline_ns, 'zero_line_tested': zero_statuses == [0, 0]}
-
-    environment = clean_environment(ELFRUN_FIXED_AOT='1', ELFRUN_TRACE='1')
-    stderr, aot_ns = timed(environment)
-    compilation_ns = counters(stderr, entered=None, invalidated=0)
-    require(nested_counters(stderr)[1] > 0, 'hot loop did not fuse across the outer backedge')
-    require(b'elfrun translated fast_clocks=2\n' in stderr, 'translated clock calls missed the fast path')
-    scheduled = run([*command, 'fair-scheduling'], environment=environment, timeout=10)
-    expect(scheduled, 0, b'')
-    entered, _, fuel_exits, _ = nested_counters(scheduled.stderr)
-    require(entered > 0 and fuel_exits > 0, 'sibling missed the nested-region scheduling boundary')
-    revoked = run([*command, 'revoke'], environment=environment)
-    expect(revoked, 139, b'')
-    counters(revoked.stderr, entered=1, invalidated=1)
-    for target in zero_commands:
-        expect(run([*target, 'zero']), 0, b'')
-        zero = run([*target, 'zero'], environment=environment)
-        expect(zero, 0, b'')
-        counters(zero.stderr, entered=1, invalidated=0)
-        require(b'elfrun AOT zero_runs=1 zero_bytes=320\n' in zero.stderr, 'zero fill did not run natively')
-        protected = run([*target, 'write-protected'], environment=environment)
-        expect(protected, 139, b'')
-        counters(protected.stderr, entered=0, invalidated=0)
-    different_base = run([*zero_commands[-1], 'near-miss'], environment=environment)
-    expect(different_base, 0, b'')
-    counters(different_base.stderr, entered=0, invalidated=0)
-    region = run([*command, 'multi-block'], environment=environment)
-    expect(region, 0, b'')
-    require(aot_pack_report(region.stderr, 'none') == 1, 'did not run the linked region')
-    vector = run([*command, 'vector-loop'], environment=environment)
-    expect(vector, 0, b'')
-    require(b'elfrun AOT vector_runs=1\n' in vector.stderr, 'integer SIMD region missed the AOT path')
-    with tempfile.TemporaryDirectory(prefix='elfrun-aot-pack-', dir='/private/tmp') as temporary:
-        root = Path(temporary)
-        compiled = run([launcher, 'aot-pack', binary])
-        expect(compiled, 0)
-        expect(run([launcher, 'aot-pack', binary]), 0, compiled.stdout)
-        pack = root / 'fixture.aot'
-        pack.write_bytes(compiled.stdout)
-        cached = environment | {'ELFRUN_AOT_PACK': str(pack)}
-        region = run([*command, 'multi-block'], environment=cached)
-        expect(region, 0, b'')
-        require(aot_pack_report(region.stderr, 'hit') == 1, 'did not run the cached linked region')
-        vector = run([*command, 'vector-loop'], environment=cached)
-        expect(vector, 0, b'')
-        require(aot_pack_report(vector.stderr, 'hit') == 0 and b'elfrun AOT vector_runs=1\n' in vector.stderr,
-                'cached integer SIMD region missed the AOT path')
-        pointer = run([*command, 'pointer-loop'], environment=cached)
-        expect(pointer, 0, b'')
-        require(aot_pack_report(pointer.stderr, 'hit') == 0 and b'elfrun AOT pointer_runs=1\n' in pointer.stderr,
-                'cached pointer loop missed the AOT path')
-        readonly = run([*command, 'keep-pointer-read-only'], environment=cached)
-        expect(readonly, 139, b'')
-        require(aot_pack_report(readonly.stderr, 'hit') == 0 and b'elfrun AOT pointer_runs=0\n' in readonly.stderr,
-                'pointer loop accepted a store into read-only guest data')
-        nested = run([*command, 'loop-in-page'], environment=cached)
-        expect(nested, 0, b'')
-        aot_pack_report(nested.stderr, 'hit')
-        entries, blocks, fuel, memory = nested_counters(nested.stderr)
-        require(entries == 1 and blocks >= 12 and fuel == memory == 0,
-                'nested loop left the validated page or split into multiple entries')
-        crossed = run([*command, 'cross-page'], environment=cached)
-        expect(crossed, 0, b'')
-        require(nested_counters(crossed.stderr)[3] > 0, 'cross-page access missed the precise fallback')
-        fault = run([*command, 'x-page-fault'], environment=cached)
-        expect(fault, 139, b'')
-        require(nested_counters(fault.stderr)[3] == 1 and b'elfrun: translated ARM64 stopped' in fault.stderr,
-                'cross-page fault did not return through the guest fault path')
-        readonly = run([*command, 'blocked-nested-write'], environment=cached)
-        expect(readonly, 139, b'')
-        require(nested_counters(readonly.stderr)[0] == 0, 'nested region entered with a read-only window')
-        bitset = run([*command, 'scan-bitset'], environment=cached)
-        expect(bitset, 0, b'')
-        aot_pack_report(bitset.stderr, 'hit')
-        stats = re.search(rb'elfrun AOT bitset_runs=1 bitset_blocks=(\d+)\n', bitset.stderr)
-        require(stats and int(stats[1]) >= 3, 'bitset walk missed the guarded native region')
-        for mode in ('equal', 'exit-early'):
-            compare = run([*command, mode], environment=cached)
-            expect(compare, 0, b'')
-            require(b'elfrun AOT head_runs=1\n' in compare.stderr, 'side-exit region missed the AOT path')
-        data_region = run([*command, 'data-loop'], environment=cached)
-        expect(data_region, 0, b'')
-        require(aot_pack_report(data_region.stderr, 'hit') == 1, 'did not run the cached scalar memory region')
-        guarded = run([*command, 'guard-data'], environment=cached)
-        expect(guarded, 139, b'')
-        require(aot_pack_report(guarded.stderr, 'hit') == 0, 'accepted a store into read-only guest data')
-        revoked = run([*command, 'revoke'], environment=cached)
-        expect(revoked, 139, b'')
-        counters(revoked.stderr, entered=1, invalidated=1)
-        aot_pack_report(revoked.stderr, 'hit')
-        other = run([*zero_commands[-1], 'multi-block'], environment=cached)
-        expect(other, 0, b'')
-        require(aot_pack_report(other.stderr, 'rejected') == 1, 'mismatched ELF did not rebuild')
-        supervisors = []
-        control = root / 'control.sock'
-        rootfs = root / 'rootfs'
-        rootfs.mkdir()
-        shutil.copy2(binary, rootfs / 'fixture')
-        inherited_terminal([launcher, 'run', '--rootfs', rootfs, '/fixture'])
-        try:
-            start_instance(launcher, rootfs, control, supervisors)
-            region = run([launcher, 'run', '--instance', control, '/fixture', 'multi-block'], environment=cached)
-            expect(region, 0, b'')
-            require(aot_pack_report(region.stderr, 'hit') == 1, 'instance did not use the cache')
-        finally:
-            clean_instances(supervisors)
-        # The final word is the emitted return in the last region. A mismatch
-        # must discard the entire cache, even when earlier records were accepted.
-        corrupted = bytearray(compiled.stdout)
-        corrupted[-1] ^= 1
-        pack.write_bytes(corrupted)
-        result = run([*command, 'multi-block'], environment=cached)
-        expect(result, 0, b'')
-        require(aot_pack_report(result.stderr, 'rejected') == 1, 'modified native text was accepted')
-    return {'dbt_loop_ns': baseline_ns, 'aot_loop_ns': aot_ns, 'aot_compilation_ns': compilation_ns,
-            'aot_pack_bytes': len(compiled.stdout), 'aot_pack_status': 'hit', 'sandbox': 'App Sandbox'}
+        return {'elapsed_seconds': round(time.monotonic() - start, 3)}
 
 
 def check_claude_install(launcher, rootfs, resolver):
@@ -1392,9 +1162,6 @@ def execute(args, cases, fixture, host_arch, worker=None):
                                     guest_pc, = struct.unpack('<Q', protected.stdout)
                                     require(f'elfrun: translated ARM64 stopped at {guest_pc:#x} '.encode()
                                             in protected.stderr, 'the store fault must restore its exact guest PC')
-                                if mode == 'xpage-noexec':
-                                    require(b'UC_ERR_FETCH_PROT' in protected.stderr,
-                                            'the warm cross-page branch must fault when it fetches RW code')
                             if mode == 'protection' and folded:
                                 protection_folds = re.search(rb'translated folded_branches=(\d+)', protected.stderr)
                                 require(protection_folds and int(protection_folds[1]) > 0,
@@ -1419,7 +1186,7 @@ def execute(args, cases, fixture, host_arch, worker=None):
                                     'warm same-page pairs must hit, while unaligned and crossing pairs must miss')
                             record.update(pair_loads=loads, pair_stores=paired_stores,
                                           slow_pair_loads=slow_loads, slow_pair_stores=slow_stores)
-                        for mode, access in (('jump-load-fault', 'READ'), ('kill-store-fault', 'WRITE')):
+                        for mode in ('jump-load-fault', 'kill-store-fault'):
                             fault = run([*command, mode], environment=stats_env)
                             expect(fault, 139 if macos else -11)
                             require(len(fault.stdout) == 16, f'{mode} did not report the pair PC and fault address')
@@ -1428,8 +1195,6 @@ def execute(args, cases, fixture, host_arch, worker=None):
                                 location = f'elfrun: translated ARM64 stopped at {pc:#x} (address {address:#x})'
                                 require(location.encode() in fault.stderr,
                                         f'{mode} must restore the pair instruction PC and fault on the second access')
-                                require(f'UC_ERR_{access}_'.encode() in fault.stderr,
-                                        f'{mode} must report a guest {access.lower()} fault')
                         pair_rwx = run([*command, 'vm-pair-rwx'], environment=stats_env)
                         expect(pair_rwx, 0, b'')
                         if invalidation:
@@ -1440,44 +1205,9 @@ def execute(args, cases, fixture, host_arch, worker=None):
                             require(pair_writes >= 2 and pair_blocks > 0,
                                     'the pair must check both writes and invalidate cached code')
                             record.update(pair_rwx_write_checks=pair_writes, pair_invalidated_blocks=pair_blocks)
-                        trace_pattern = (rb'translated traces samples=(\d+) promotions=(\d+) compiled=(\d+) '
-                                         rb'side_exits=(\d+) demotions=(\d+)')
-                        trace_env = stats_env | {'ELFRUN_HOT_TRACES': '1'}
-                        for mode in ('hot-trace', 'alternating'):
-                            result = run([*command, mode], environment=trace_env)
-                            expect(result, 0, b'')
-                            trace = re.search(trace_pattern, result.stderr)
-                            if not trace:
-                                continue
-                            samples, promotions, compiled, side_exits, demotions = map(int, trace.groups())
-                            if mode == 'hot-trace':
-                                require(promotions >= 4 and compiled > promotions and side_exits >= 16 and demotions > 0,
-                                        f'trace did not retrain or recompile after an RWX write: {trace.groups()!r}')
-                                record.update(trace_samples=samples, trace_promotions=promotions,
-                                              trace_compilations=compiled, trace_side_exits=side_exits,
-                                              trace_demotions=demotions)
-                            else:
-                                require(0 < samples <= 16 and promotions == compiled == side_exits == demotions == 0,
-                                        f'balanced branch should finish training without a trace: {trace.groups()!r}')
-                                record['balanced_trace_samples'] = samples
                         if macos:
                             expect(run([*command, 'raw-svc']), 132, b'')
                             record['sandbox'] = 'App Sandbox'
-                            if 'trace_promotions' in record:
-                                with tempfile.TemporaryDirectory(prefix='elfrun-trace-', dir='/private/tmp') as temporary_root:
-                                    root = Path(temporary_root)
-                                    shutil.copy2(binary, root / 'guest')
-                                    control = root / 'control.sock'
-                                    supervisors = []
-                                    try:
-                                        start_instance(worker, root, control, supervisors)
-                                        cmd = [worker, 'run', '--instance', control, '/guest', 'hot-trace']
-                                        result = run(cmd, environment=trace_env)
-                                        expect(result, 0, b'')
-                                        require(re.search(trace_pattern, result.stderr),
-                                                'instance did not forward the trace option')
-                                    finally:
-                                        clean_instances(supervisors)
                     elif case == NATIVE_REBASE_CASE:
                         source = 'native_rebase_aarch64.S'
                         lazy = cross_compile_pie(source, fixed=True)
@@ -1521,20 +1251,6 @@ def execute(args, cases, fixture, host_arch, worker=None):
                                 clean_instances(supervisors)
                         record.update(fixture_sha256=file_sha256(lazy), static_reloc_sha256=file_sha256(eager),
                                       sandbox='App Sandbox')
-                    elif case == FIXED_AOT_CASE:
-                        source = 'fixed_aot_aarch64.S'
-                        if worker:
-                            binary = cross_compile_pie(source, fixed=True)
-                            variant = cross_compile_pie(source, fixed=True, defines=('AOT_ZERO_VARIANT',))
-                        else:
-                            flags = ('-nostdlib', '-no-pie', '-Wl,-Ttext-segment=0x200000,-z,max-page-size=16384')
-                            binary = compile_fixture(source, *flags, output='fixed-aot')
-                            variant = compile_fixture(source, *flags, '-DAOT_ZERO_VARIANT', output='fixed-aot-variant')
-                        check_fixed_binary(binary)
-                        check_fixed_binary(variant)
-                        record['fixture_sha256'] = file_sha256(binary)
-                        record['variant_sha256'] = file_sha256(variant)
-                        record.update(check_fixed_aot(binary, variant, worker))
                     elif case == CLAUDE_VERSION_CASE:
                         binary = args.claude_elf
                         check_fixed_binary(binary)
@@ -1857,8 +1573,6 @@ def main():
                         help='reuse the same prebuilt TCP test ELF on macOS and Linux')
     parser.add_argument('--instance-elf', type=lambda path: Path(path).resolve(),
                         help='reuse the same prebuilt Unix socket ELF on macOS and Linux')
-    parser.add_argument('--unicorn', type=lambda path: Path(path).resolve(),
-                        help='ARM64 Unicorn installation containing headers and a static library')
     parser.add_argument('--fixed-elf', type=lambda path: Path(path).resolve(),
                         help='reuse the exact fixed-address ARM64 fixture')
     parser.add_argument('--claude-elf', type=lambda path: Path(path).resolve(),
@@ -1878,7 +1592,7 @@ def main():
                         choices=(ABI_CASES + MAC_CASES + NATIVE_CASES + tuple(THREAD_CASES)
                                  + ('isolation.inherited-fd',) + ALPINE_CASES + ALPINE_MAC_ONLY
                                  + X86_LINUX_CASES + tuple(MAC_JIT_CASES) + ELF_JIT_CASES
-                                 + (ELF_JIT_SHADOW, ELF_JIT_BATCH, MAC_SYSCALL_CASE, FIXED_ELF_CASE, FIXED_AOT_CASE,
+                                 + (ELF_JIT_SHADOW, ELF_JIT_BATCH, MAC_SYSCALL_CASE, FIXED_ELF_CASE,
                                     CLAUDE_VERSION_CASE, NATIVE_REBASE_CASE)
                                  + NODE_CASES + WINDOWS_NODE_CASES + PYTHON_CASES + CLI_CASES
                                  + (FD_EVENTS_CASE, TCP_HTTP_CASE, UDP_CASE, INSTANCE_CASE, VFS_INSTALL_CASE, GVISOR_COMMON_CASE, WINDOWS_ISOLATION_CASE,
@@ -1892,13 +1606,12 @@ def main():
     if args.list:
         print(f'{TCP_HTTP_CASE}\tlinux-native, macos-runtime, windows-runtime')
         print(f'{UDP_CASE}\tlinux-native, macos-runtime (AArch64)')
-        print(f'{CLAUDE_INSTALL_CASE}\tmacos-runtime (live HTTPS, Alpine install-tools rootfs, --unicorn)')
+        print(f'{CLAUDE_INSTALL_CASE}\tmacos-runtime (live HTTPS, Alpine install-tools rootfs)')
         print(f'{INSTANCE_CASE}\tmacos-runtime, linux-native (with chroot permission)')
         print(f'{VFS_INSTALL_CASE}\tmacos-runtime (with --rootfs and --vfs-elf)')
-        print(f'{FIXED_ELF_CASE}\tmacos-runtime (with --unicorn), linux-native (AArch64)')
-        print(f'{FIXED_AOT_CASE}\tmacos-runtime (with --unicorn), linux-native (AArch64)')
-        print(f'{NATIVE_REBASE_CASE}\tmacos-runtime (with --unicorn)')
-        print(f'{CLAUDE_VERSION_CASE}\tmacos-runtime (with --unicorn), linux-native (with --linux-chroot)')
+        print(f'{FIXED_ELF_CASE}\tmacos-runtime, linux-native (AArch64)')
+        print(f'{NATIVE_REBASE_CASE}\tmacos-runtime (AArch64)')
+        print(f'{CLAUDE_VERSION_CASE}\tmacos-runtime, linux-native (with --linux-chroot)')
         print(f'{GVISOR_COMMON_CASE}\tlinux-native, macos-runtime, windows-runtime (with --gvisor-elf)')
         for case in ABI_CASES:
             print(f'{case}\tmacos-poc, macos-runtime, windows-runtime, linux-native (with rootfs)')
@@ -1959,17 +1672,15 @@ def main():
         parser.error('--linux-chroot requires linux-native and --rootfs')
     host_arch = MACHINE_ALIASES.get(platform.machine(), platform.machine())
     install_selected = CLAUDE_INSTALL_CASE in (args.case or ())
-    if install_selected and (args.backend != 'macos-runtime' or not args.rootfs or not args.unicorn):
-        parser.error('app.claude-install-arm64 requires macos-runtime with --rootfs and --unicorn')
+    if install_selected and (args.backend != 'macos-runtime' or not args.rootfs):
+        parser.error('app.claude-install-arm64 requires macos-runtime with --rootfs')
     if UDP_CASE in (args.case or ()) and args.backend not in ('macos-runtime', 'linux-native'):
         parser.error('net.udp-arm64 requires macos-runtime or linux-native')
-    fixed_selected = bool(set(args.case or ()) & {FIXED_ELF_CASE, FIXED_AOT_CASE, CLAUDE_VERSION_CASE, CLAUDE_INSTALL_CASE})
-    if fixed_selected and (host_arch != 'aarch64' or args.backend not in ('macos-runtime', 'linux-native')
-                           or (args.backend == 'macos-runtime' and not args.unicorn)):
-        parser.error('fixed ARM64 cases require linux-native or macos-runtime with --unicorn')
-    if NATIVE_REBASE_CASE in (args.case or ()) and (
-            args.backend != 'macos-runtime' or host_arch != 'aarch64' or not args.unicorn):
-        parser.error('native rebase requires macos-runtime with ARM64 --unicorn')
+    fixed_selected = bool(set(args.case or ()) & {FIXED_ELF_CASE, CLAUDE_VERSION_CASE, CLAUDE_INSTALL_CASE})
+    if fixed_selected and (host_arch != 'aarch64' or args.backend not in ('macos-runtime', 'linux-native')):
+        parser.error('fixed ARM64 cases require linux-native or macos-runtime on AArch64')
+    if NATIVE_REBASE_CASE in (args.case or ()) and (args.backend != 'macos-runtime' or host_arch != 'aarch64'):
+        parser.error('native rebase requires macos-runtime on AArch64')
     if CLAUDE_VERSION_CASE in (args.case or ()) and (
             not args.claude_elf or not args.rootfs or (args.backend == 'linux-native' and not args.linux_chroot)):
         parser.error('app.claude-version-arm64 requires --claude-elf and --rootfs (with --linux-chroot on Linux)')
@@ -2008,7 +1719,7 @@ def main():
         cases = args.case or available
         choices = (available + NODE_CASES + PYTHON_CASES + CLI_CASES
                    + (GVISOR_COMMON_CASE, TCP_HTTP_CASE, INSTANCE_CASE, VFS_INSTALL_CASE,
-                      FIXED_ELF_CASE, FIXED_AOT_CASE, CLAUDE_VERSION_CASE, CLAUDE_INSTALL_CASE, UDP_CASE, NATIVE_REBASE_CASE))
+                      FIXED_ELF_CASE, CLAUDE_VERSION_CASE, CLAUDE_INSTALL_CASE, UDP_CASE, NATIVE_REBASE_CASE))
         if set(cases) - set(choices):
             parser.error('the selected fixtures are unavailable on macos-runtime')
         if set(cases) & set(('isolation.raw-open', 'isolation.inherited-fd') + ALPINE_MAC_ONLY) and not args.control_dir:
@@ -2057,7 +1768,7 @@ def main():
             with runtime_launcher(args.runtime_dir, args.rootfs, jit_probe, node_selected,
                                   args.thread_fixtures, network=bool(set(cases) & {TCP_HTTP_CASE, NODE_HTTP_CASE, UDP_CASE, CLAUDE_INSTALL_CASE}),
                                   python_profile=python_selected, cli_profile=cli_selected,
-                                  test_elf=args.vfs_elf, unicorn=args.unicorn, install_tools=install_selected) as launcher:
+                                  test_elf=args.vfs_elf, install_tools=install_selected) as launcher:
                 if fixed_selected:
                     check_worker_sandbox(launcher)
                 results = execute(args, cases, fixture, host_arch, launcher)

@@ -41,7 +41,6 @@ out=$(CDPATH= cd -- "$out" && pwd)
 zig=${ZIG:-zig}
 cc=${CC:-cc}
 failed=
-skipped=
 
 . "$runtime/tools/sources.sh"
 
@@ -105,15 +104,8 @@ if want A; then
 fi
 
 if want B && need_zig B; then
-    # Files of execution paths that are being archived (stage 1); they need Unicorn.
-    unchecked='macos/fixed_elf.c macos/fixed_aot.c'
-    files=
-    for file in "$runtime"/core/*.c "$runtime"/host/darwin/*.c "$runtime"/arch/aarch64/*.c \
-                "$runtime"/arch/aarch64/*.S "$runtime"/macos/*.c "$runtime"/macos/*.S; do
-        rel=${file#"$runtime"/}
-        case " $unchecked " in *" $rel "*) skipped="$skipped B:$rel"; continue ;; esac
-        files="$files $file"
-    done
+    files=$(ls "$runtime"/core/*.c "$runtime"/host/darwin/*.c "$runtime"/arch/aarch64/*.c \
+               "$runtime"/arch/aarch64/*.S "$runtime"/macos/*.c "$runtime"/macos/*.S)
     # shellcheck disable=SC2046
     set -- "$zig" cc -target aarch64-macos -std=c11 -O2 -Wall -Wextra -Werror -I "$runtime" \
         $(runtime_cflags "$runtime" host-darwin)
@@ -194,11 +186,6 @@ if want E; then
     fi
 fi
 
-if [ -n "$skipped" ]; then
-    printf 'not checked:'
-    printf ' %s' $skipped
-    printf '\n'
-fi
 if [ -n "$failed" ]; then
     printf 'failed checks:%s\n' "$failed"
     exit 1

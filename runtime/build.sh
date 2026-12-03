@@ -54,16 +54,6 @@ if [ "${ELFRUN_BUILD_JIT_PROBE:-0}" = 1 ]; then
     set -- "$@" -DELF_RUNTIME_JIT_PROBE -I "$source_dir/macos" \
         "$source_dir/macos/jit_alias.c" "$source_dir/../tests/elf-runtime/fixtures/jit_alias_macos.c"
 fi
-translator_library=
-if [ -n "${ELFRUN_UNICORN:-}" ]; then
-    if [ ! -f "$ELFRUN_UNICORN/include/unicorn/unicorn.h" ] || [ ! -f "$ELFRUN_UNICORN/lib/libunicorn.a" ]; then
-        printf '%s\n' 'ELFRUN_UNICORN must point to an ARM64 Unicorn installation with headers and lib/libunicorn.a' >&2
-        exit 2
-    fi
-    translator_library="$ELFRUN_UNICORN/lib/libunicorn.a"
-    set -- "$@" -DELF_RUNTIME_FIXED_ARM64 -isystem "$ELFRUN_UNICORN/include" \
-        "$source_dir/macos/fixed_elf.c" "$source_dir/macos/fixed_aot.c"
-fi
 . "$source_dir/tools/sources.sh"
 launcher_sources=$(runtime_sources "$source_dir" host-darwin macos-launcher)
 cli_sources=$(runtime_sources "$source_dir" host-darwin macos-cli)
@@ -77,7 +67,7 @@ xcrun clang -std=c11 -O2 -Wall -Wextra -Werror $host_cflags $cli_sources \
 # shellcheck disable=SC2086
 xcrun clang -O2 -Wall -Wextra -Werror $host_cflags \
     "$@" \
-    $worker_sources ${translator_library:+"$translator_library"} -o "$bundle/Contents/MacOS/ELFRuntimeWorker"
+    $worker_sources -o "$bundle/Contents/MacOS/ELFRuntimeWorker"
 entitlements="$source_dir/macos/sandbox.plist"
 if [ "${ELFRUN_BUILD_NETWORK:-0}" = 1 ]; then
     entitlements="$build_dir/network-sandbox.plist"

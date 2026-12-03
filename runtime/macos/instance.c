@@ -94,10 +94,8 @@ static int transact(const char *control, unsigned op, FILE *args) {
         return failure("create instance reply channel", error);
     }
     Request request = {REQUEST_MAGIC, op, op == START ? worker_options() : 0};
-    int pack = op == START ? worker_open_aot_pack() : -1;
-    const int files[] = {peer[1], args ? fileno(args) : -1, STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO, pack};
-    int error = ipc_send(fd, &request, sizeof(request), files, args ? (pack >= 0 ? 6 : 5) : 1, 0) ? errno : 0;
-    if (pack >= 0) close(pack);
+    const int files[] = {peer[1], args ? fileno(args) : -1, STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO};
+    int error = ipc_send(fd, &request, sizeof(request), files, args ? 5 : 1, 0) ? errno : 0;
     close(fd);
     close(peer[1]);
     Reply reply = {0};
@@ -135,7 +133,7 @@ int instance_stop(const char *control) {
     return transact(control, STOP, NULL);
 }
 
-static int start_member(Member *member, const char *worker, const Rootfs *root, int broker, int fds[5], int pack, unsigned options,
+static int start_member(Member *member, const char *worker, const Rootfs *root, int broker, int fds[5], unsigned options,
                         InstanceJobs *jobs) {
     struct stat info;
     if (fstat(fds[1], &info)) return errno;
@@ -162,7 +160,7 @@ static int start_member(Member *member, const char *worker, const Rootfs *root, 
         return error;
     }
     pid_t pid;
-    error = worker_spawn(&pid, worker, args, input, mount, broker, lifetime[1], pack, fds + 2, options);
+    error = worker_spawn(&pid, worker, args, input, mount, broker, lifetime[1], fds + 2, options);
     close(input);
     close(lifetime[1]);
     if (!error) {
@@ -179,9 +177,9 @@ static int start_member(Member *member, const char *worker, const Rootfs *root, 
 
 static void request_member(int control, const char *worker, const Rootfs *root, int broker, Member *members, int *stop, InstanceJobs *jobs) {
     Request request;
-    int fds[6];
+    int fds[5];
     size_t count;
-    ssize_t size = ipc_receive(control, &request, sizeof(request), fds, 6, &count, MSG_DONTWAIT);
+    ssize_t size = ipc_receive(control, &request, sizeof(request), fds, 5, &count, MSG_DONTWAIT);
     if (size < 0 || !count) return;
     uid_t uid;
     gid_t gid;
@@ -195,13 +193,11 @@ static void request_member(int control, const char *worker, const Rootfs *root, 
             *stop = fds[0];
             return;
         }
-        if (request.operation == START && (count == 5 || (count == 6 && (request.options & WORKER_FIXED_AOT))) &&
-            !(request.options & ~(WORKER_TRACE | WORKER_SYSCALL_STATS | WORKER_FIXED_AOT | WORKER_NATIVE_REBASE |
-                                  WORKER_NO_WRITE_WATCH | WORKER_HOT_TRACES))) {
+        if (request.operation == START && count == 5 && !(request.options & ~WORKER_OPTIONS)) {
             size_t index = 0;
             while (index < MEMBER_LIMIT && members[index].leader) ++index;
             error = index < MEMBER_LIMIT ? start_member(&members[index], worker, root, broker, fds,
-                                                        count == 6 ? fds[5] : -1, request.options, jobs) : EAGAIN;
+                                                        request.options, jobs) : EAGAIN;
         }
     }
     if (error) reply_and_close(fds[0], error, 125);

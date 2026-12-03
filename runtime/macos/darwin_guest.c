@@ -1789,8 +1789,9 @@ int darwin_guest_next_signal(LinuxSigAction *action, uint64_t *previous_mask) {
     return darwin_guest_next_signal_info(action, previous_mask, NULL);
 }
 
+// The shadow engine runs guest code only from translations; the native engine executes it in place.
 static int is_translated_memory(void) {
-    return task.memory->fixed_backing != NULL || exec_hooks()->translates_all;
+    return exec_hooks()->translates_all;
 }
 
 static int darwin_protection(uint64_t protection) {

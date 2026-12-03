@@ -44,73 +44,20 @@ Changes to trap entry, context switching and code publication belong in the exec
 
 The FD layer uses one `GuestFileDescription` per open. An FD slot contains a reference to it and its own `FD_CLOEXEC` bit. `dup` shares the description and with it the backing offset and status flags. A blocking operation takes a reference before releasing the worker locks. The FD slot can be reused while that operation still owns the original description. `core/file_io.c` stages buffers for native streams and TCP and validates the guest destination again after the locks are restored. The final reference removes epoll interests before closing the backing resource. [Linux close semantics](https://www.man7.org/linux/man-pages/man2/close.2.html) · [Linux epoll identity](https://www.man7.org/linux/man-pages/man7/epoll.7.html)
 
-### Fixed-address AArch64 ELF on macOS
+### Execution engines on macOS
 
-The optional Unicorn backend runs low-address `ET_EXEC` images through the signed worker. The loader retains the ELF guest virtual addresses in its load plan and the initial auxiliary vector. It stores the image at a separate host address and gives the translator access to registered guest ranges. Linux `svc #0` enters the existing Linux ABI and Darwin providers. Memory protection changes invalidate translated mappings. The worker retains App Sandbox and its existing JIT entitlement.
+The worker has two engines and picks one per program, at start and again at every `execve`.
 
-This route supports process startup with a fixed image below 4 GiB, with an optional `ET_DYN` interpreter from the rootfs. It currently uses the worker's 16 KiB page granularity. Translated pthreads share the guest mappings and FD table. The worker switches CPU contexts under the process lock and releases the lock during blocking host I/O. Native fork children can exec a translated ELF and retain their guest descriptors and working directory. The native PIE path continues to handle its existing profiles. The opt-in build statically links the supplied ARM64 Unicorn library. [Unicorn API](https://github.com/unicorn-engine/unicorn/blob/2.1.4/include/unicorn/unicorn.h) · [Unicorn license](https://github.com/unicorn-engine/unicorn/blob/2.1.4/COPYING)
+| Engine | Programs | How it runs guest code |
+| --- | --- | --- |
+| native (in place) | static PIEs; dynamic PIEs whose program and musl match a build-time profile; static `ET_EXEC` with `ELFRUN_NATIVE_REBASE=1` | Maps the image and executes it directly. Instructions the host cannot run as-is (`svc`, `TPIDR_EL0`, `x18`) are rewritten before execution, from a build-time profile or by a runtime scan. Guest JIT code goes through write watches and a dual mapping (`guest_code.c`, `guest_jit.c`). |
+| shadow (translation) | dynamic PIEs without a profile; fixed-address `ET_EXEC`; everything a shadow-engine process `execve`s | Guest code pages are data to the host. Each page is translated into a shadow bank and run from there (`fixed_native.c` with `arch/aarch64/`). The image keeps its guest addresses; a 4 GiB reservation backs low fixed addresses. |
 
-```sh
-ELFRUN_UNICORN="$unicorn" sh runtime/build.sh "$build" "$rootfs"
-"$build/elfrun" run --rootfs "$rootfs" /usr/local/bin/claude --version
-```
-
-The `$unicorn` directory contains `include/unicorn/unicorn.h` and `lib/libunicorn.a`. The Claude regression uses the manifest-pinned Linux ARM64 musl release 2.1.334. [Fixed-address ELF regressions](../tests/elf-runtime/README.md#固定地址-elf-与原版-claude-code)
-
-For multithreaded guest performance, the worker can also use the AArch64 block-budget extension built from Unicorn 2.1.4. The engine checks the scheduling budget at translated block boundaries and emits worker callbacks only for AOT entry addresses. Apply the extension in a clean Unicorn 2.1.4 checkout. [Unicorn 2.1.4](https://github.com/unicorn-engine/unicorn/tree/2.1.4)
-
-The fixed-address worker can fold unconditional AArch64 forward branches into one translated region within an aligned 256-byte window on the same guest code page. The region shares one entry check and one budget unit. Backedges and indirect entries go through their normal checks. This mode is used when the translated worker has no AOT block callbacks. Each translated instruction records its own guest PC, and writes to the region's byte range invalidate it.
-
-The same worker can train conditional branches from their actual unlinked exits and retranslate a dominant edge into that region. See [Adaptive trace compilation](TRACE_COMPILATION.md) for the profile, publication and exit rules.
-
-Eligible AArch64 indirect and cross-page direct branches probe Unicorn's existing per-CPU jump cache through a shared generated dispatch routine. With 1 KiB internal pages, the hash uses aligned instruction-position bits within each page group. A hit checks the guest PC, execution mode, translation flags and tracing state before branching to the translated block. The normal lookup handles misses and BTI-capable CPUs. Code writes and address-map changes use Unicorn's existing cache invalidation.
-
-For ordinary loads and stores in the serialized AArch64 worker, a software TLB hit performs the host access and continues. The slow path checks for a requested exit after the memory helper, using the inline access address to recover the guest instruction. Block entries still observe pending requests and consume the scheduling budget. The generated entry prologue binds the budget pointer for the current execution run and every entry commits its decrement to memory.
-
-With this extension, the worker also registers private read-write image data, the stack, and private anonymous data for direct stores. A matching software TLB entry lets generated ARM64 code execute a host store using the cached mapping. Cross-page accesses and pages with executable permissions use the existing checked write path. Mapping changes discard the old TLB entries, and a write overlapping translated executable bytes invalidates the corresponding blocks.
-
-Little-endian AArch64 integer `LDP/STP` with 64-bit operands can check the full 16-byte span in one software TLB probe and issue a host pair instruction. The pair tags admit reads from non-executable RAM and writes to registered private RAM. Addresses with less than 8-byte alignment, page crossings, executable pages and instrumented accesses use the original ordered element helpers. Both loads must complete before either destination register is committed.
-
-```sh
-git -C "$unicorn_src" apply "$PWD/runtime/macos/unicorn-2.1.4-block-budget.patch"
-cmake -S "$unicorn_src" -B "$unicorn_build" -DCMAKE_BUILD_TYPE=Release \
-  -DCMAKE_OSX_ARCHITECTURES=arm64 -DUNICORN_ARCH=aarch64 -DUNICORN_BUILD_TESTS=OFF \
-  -DBUILD_SHARED_LIBS=OFF -DCMAKE_INSTALL_PREFIX="$unicorn"
-cmake --build "$unicorn_build"
-cmake --install "$unicorn_build"
-```
+A native process can `execve` into the shadow engine; a shadow process stays on it. The selection rules and the plan for them are in [refactor/01-engines.md](refactor/01-engines.md). The former Unicorn backend for fixed-address ELF and its load-time AOT are archived in [archive/exec-legacy](../archive/exec-legacy/README.md).
 
 ### Experimental native rebase for static ARM64 ELF
 
-`ELFRUN_NATIVE_REBASE=1` selects native execution for a static `ET_EXEC` on the Unicorn-enabled macOS worker. The loader slides the whole image and adjusts pointer slots described by retained static relocations or ELF constructor and destructor tables. A fault on an old linked address can resolve a guest code target or replay a supported integer load or store, including register pairs, after checking permissions across the full access. The application must follow the native worker's ARM64 register ABI. This prototype resolves individual faults through the runtime. Fixed dynamic images and AOT packs select translated execution.
-
-### Load-time AOT for fixed ARM64 ELF
-
-Set `ELFRUN_FIXED_AOT=1` on the launcher to enable this path in a Unicorn-enabled worker. Before guest execution, the worker searches the read-only executable mappings of the fixed image and its interpreter. It joins bounded integer loops with internal forward branches into regions of up to 1,024 instructions and publishes them in a separate `MAP_JIT` mapping. When Unicorn reaches an eligible guest PC, the worker passes the guest registers and flags to the native region and resumes Unicorn at the original exit PC.
-
-The worker maps up to sixteen guest integer registers and twenty-four 128-bit guest vector registers per region to caller-saved host registers. The emitter preserves NZCV and supports integer AdvSIMD arithmetic, variable shifts and bitwise operations. Scalar loads and stores with immediate offsets use an invariant base, a constant pointer step or a positive register-provided stride with an invariant end pointer. The worker checks the full access span and rejects address wraparound before entry. Loops with a counter check at the header can branch out early and resume at the exact destination. Counted `DC ZVA` loops use the emulated CPU's zero-block size and the same range validation.
-
-The worker also builds guarded regions of up to 96 instructions around compiled inner loops and bitset walks. Internal backedges stay in native code. A region can use a validated guest page to translate scalar and indexed vector loads and stores. The emitter checks the effective address and access width before each access, then uses the corresponding host page and offset. An address outside the page resumes at the original guest instruction. Basic blocks debit the running thread's scheduling budget, and an exhausted region resumes at the next guest block. Unicorn handles other instructions. Changing a source mapping invalidates overlapping compiled regions. `ELFRUN_TRACE=1` reports compilation time, region executions, zeroed bytes, invalidations, and nested-region exits. [AOT regression](../tests/elf-runtime/README.md#固定地址-arm64-elf-的加载时-aot)
-
-#### Offline packages and RocksDB
-
-```sh
-"$build/elfrun" aot-pack --rootfs "$rootfs" /usr/bin/program > program.aot
-ELFRUN_AOT_PACK="$PWD/program.aot" "$build/elfrun" run --rootfs "$rootfs" /usr/bin/program
-```
-
-`aot-pack` compiles inside the signed worker and exits before guest execution. The package uses a versioned ARM64 format with mapping-relative offsets, exact guest instruction bytes and position-independent host text. The worker rebinds offsets to the current mappings and verifies each record and its canonical host instructions before execution. Rejected packages fall back to local compilation. The same `ELFRUN_AOT_PACK` setting works with `run --instance`.
-
-For a persistent host cache, install the optional `rocksdict` package in a Python environment. The store indexes packages by their SHA-256 and uses the same validated worker entry point.
-
-```sh
-key=$(python3 runtime/aot_cache.py --db "$cache" import program.aot)
-python3 runtime/aot_cache.py --db "$cache" export "$key" > exported.aot
-python3 runtime/aot_cache.py --db "$cache" run "$key" -- \
-  "$build/elfrun" run --rootfs "$rootfs" /usr/bin/program
-```
-
-Keep Unicorn-generated blocks in the current engine. The portable package contains regions compiled by this runtime's AOT compiler.
+`ELFRUN_NATIVE_REBASE=1` selects the native engine for a static `ET_EXEC` instead of the shadow engine. The loader slides the whole image and adjusts pointer slots described by retained static relocations or ELF constructor and destructor tables. A fault on an old linked address can resolve a guest code target or replay a supported integer load or store, including register pairs, after checking permissions across the full access. The application must follow the native worker's ARM64 register ABI. This prototype resolves individual faults through the runtime. Fixed dynamic images and images whose rebase plan fails use the shadow engine.
 
 ### UDP, DNS and the Claude Code installer on macOS
 
@@ -119,7 +66,7 @@ The network-enabled worker uses Darwin IPv4 and IPv6 UDP sockets. The Linux FD l
 With an Alpine 3.21.3 ARM64 rootfs containing Bash, curl, CA certificates and the matching OpenSSL debug package, enable the install-tool profiles and the existing sandbox network entitlements. The profiles also cover the Alpine zstd executable when present.
 
 ```sh
-ELFRUN_BUILD_NETWORK=1 ELFRUN_ALPINE_INSTALL_TOOLS=1 ELFRUN_UNICORN="$unicorn" \
+ELFRUN_BUILD_NETWORK=1 ELFRUN_ALPINE_INSTALL_TOOLS=1 \
   sh runtime/build.sh "$build" "$rootfs"
 "$build/elfrun" instance --rootfs "$rootfs" --home "$home" /tmp/elfrun-install.sock
 ```

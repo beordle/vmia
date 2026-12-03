@@ -1,6 +1,6 @@
 # VMIA 性能排查与并行工作
 
-基线为 `78f8ad1` 的 macOS ARM64 固定地址 worker，包含 64 位整数 `LDP/STP` 同页快路径。以下记录区分已测结果、采样线索和待验证的因果关系。实现与故障恢复约束见 [热区设计](TRACE_COMPILATION.md)。
+基线为 `78f8ad1` 的 macOS ARM64 固定地址 worker，包含 64 位整数 `LDP/STP` 同页快路径。以下记录区分已测结果、采样线索和待验证的因果关系。前三节记录的是已归档的 Unicorn worker（见 [archive/exec-legacy](../archive/exec-legacy/README.md)，热区设计也在那里），留作路线 B 的对照基线；仍在维护的是"路线 B"一节。
 
 ## 已测结果
 
@@ -56,7 +56,7 @@ TLB 探测仍是这次采样中最大的已归类项。主线程还有 178 个�
 在确认 Unicorn/TCG 路径受制于 1 KiB 软件 TLB、块边界寄存器回写与 `softfloat` helper 后，新增了不依赖 Unicorn 的同架构 AArch64→AArch64 变长影子页引擎，并已将 OS 无关的指令翻译与汇编分发层抽离到公共目录：
 
 - `runtime/arch/aarch64/`：`shadow_abi.h`、`shadow_emit.h`、`shadow_emit.c`、`shadow_entry.S`（与宿主 OS 无关，支持 macOS 16 KiB 与 Windows/Linux 4 KiB 页粒度，支持可选低 4 GiB 访存重定向、虚拟化 `x18/x26/x27/x28`、1 指令 `TPIDR_EL0` TLS、直接函数调用 syscall 跳板、Bank 内联无锁间接分发、跨页直接分支就地回填与冷路径低地址访存桩）。
-- `runtime/macos/fixed_native.c`：Darwin 宿主适配（4 GiB+128 KiB `PROT_NONE` 保留窗、`MAP_JIT` 出版、RWX 写监控、真正并发的 `pthread` 线程与零拷贝 `mmap` ELF 装载）。未链接 `ELFRUN_UNICORN` 时自动启用；同时链接 Unicorn 时可用 `ELFRUN_FIXED_NATIVE=1` 切换。
+- `runtime/macos/fixed_native.c`：Darwin 宿主适配（4 GiB+128 KiB `PROT_NONE` 保留窗、`MAP_JIT` 出版、RWX 写监控、真正并发的 `pthread` 线程与零拷贝 `mmap` ELF 装载）。固定地址 `ET_EXEC`、无 profile 的动态 PIE，以及从影子引擎里 `execve` 的程序都走它。
 - `runtime/windows/aarch64_worker.c` + `runtime/windows/build_aarch64.sh`：复用同一套 `runtime/arch/aarch64/` 与 `runtime/core/` 的 Windows ARM64 worker（Zig 0.15.2 交叉编译生成 `PE32+ Aarch64` `elfrun-arm64.exe`，由 `runtime/tools/check_build.sh` 的检查 D 持续验证；早先记录的"已交叉编译通过"在补上 `aarch64_shadow_handle_async_signal` 之前并不成立；注：本机 CrossOver 仅包含 `i386-windows`/`x86_64-windows` 加载器，不支持运行 `Aarch64` PE，需在原生 Windows ARM64 或 Windows 11 ARM64 虚拟机中实机运行）。
 
 ### 严格交错 A/B 实测（Unicorn 基线 vs 路线 B，同机交错）
@@ -80,8 +80,8 @@ python3 tests/elf-runtime/bun_jsc.py --rootfs "$bun_rootfs" \
   --worker "$launcher" --phases --repeat 6 --json "$result"
 python3 tests/elf-runtime/claude_startup.py --mode dbt --launcher "$launcher" \
   --rootfs "$claude_rootfs" --guest "$claude_elf" --cpu-time --repeat 5 --json "$result"
-python3 tests/elf-runtime/suite.py --backend macos-runtime --unicorn "$unicorn" \
-  --case loader.fixed-arm64 --case rewrite.fixed-aot-arm64 \
+python3 tests/elf-runtime/suite.py --backend macos-runtime \
+  --case loader.fixed-arm64 \
   --case rewrite.elf-jit-shadow-aarch64 --case rewrite.elf-jit-batch-aarch64 --repeat 3
 ```
 

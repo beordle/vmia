@@ -45,9 +45,7 @@ static int run_standalone(const char *worker, const char *rootfs, char *argv[], 
     if (rootfs && socketpair(AF_UNIX, SOCK_DGRAM, 0, channel)) return failed("open rootfs channel", errno);
     argv[0] = (char *)worker;
     pid_t child;
-    int pack = options & WORKER_AOT_EXPORT ? -1 : worker_open_aot_pack();
-    int error = worker_spawn(&child, worker, argv, input, mount, channel[1], -1, pack, streams, options);
-    if (pack >= 0) close(pack);
+    int error = worker_spawn(&child, worker, argv, input, mount, channel[1], -1, streams, options);
     close(input);
     if (channel[1] >= 0) close(channel[1]);
     if (error) return failed("launch sandboxed worker", error);
@@ -77,16 +75,14 @@ int main(int argc, char **argv) {
         return instance_serve(worker, argv[3], NULL, argv[4]);
     if (argc == 7 && !strcmp(argv[1], "instance") && !strcmp(argv[2], "--rootfs") && !strcmp(argv[4], "--home"))
         return instance_serve(worker, argv[3], argv[5], argv[6]);
-    int offline = argc >= 2 && !strcmp(argv[1], "aot-pack");
-    if (argc >= 3 && (offline || !strcmp(argv[1], "run"))) {
-        unsigned options = worker_options() | (offline ? WORKER_AOT_EXPORT | WORKER_FIXED_AOT : 0);
-        if (argc >= 5 && !strcmp(argv[2], "--rootfs") && (!offline || argc == 5))
+    if (argc >= 3 && !strcmp(argv[1], "run")) {
+        unsigned options = worker_options();
+        if (argc >= 5 && !strcmp(argv[2], "--rootfs"))
             return run_standalone(worker, argv[3], argv + 3, options);
-        if (strcmp(argv[2], "--rootfs") && strcmp(argv[2], "--instance") && (!offline || argc == 3))
+        if (strcmp(argv[2], "--rootfs") && strcmp(argv[2], "--instance"))
             return run_standalone(worker, NULL, argv + 1, options);
     }
     fputs("usage: elfrun run [--rootfs DIRECTORY | --instance CONTROL] ELF [ARG...]\n"
-          "       elfrun aot-pack [--rootfs DIRECTORY] ELF > PACKAGE\n"
           "       elfrun instance --rootfs DIRECTORY [--home DIRECTORY] CONTROL\n"
           "       elfrun instance-stop CONTROL\n", stderr);
     return 2;

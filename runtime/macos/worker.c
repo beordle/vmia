@@ -1,7 +1,4 @@
 #include "darwin_guest.h"
-#ifdef ELF_RUNTIME_FIXED_ARM64
-#include "fixed_elf.h"
-#endif
 #include "fixed_native.h"
 #include "guest_code.h"
 #include "guest_futex.h"
@@ -1037,29 +1034,15 @@ static int install_signals(void) {
     return 0;
 }
 
-static int use_fixed_native(void) {
-#ifdef ELF_RUNTIME_FIXED_ARM64
-    return getenv(WORKER_FIXED_NATIVE_ENV) != NULL;
-#else
-    return 1;
-#endif
-}
-
 static int run_guest(GuestAddress sp, GuestAddress entry) {
     int outcome = sigsetjmp(guest.completed, 1);
     if (!outcome) {
         guest.phase = GUEST;
         enter_guest((uintptr_t)sp.value, (uintptr_t)entry.value);
     }
-    if (outcome == 2) {
-        if (use_fixed_native())
-            return fixed_native_run(&execution.memory, execution.pending_sp, execution.pending_entry,
-                                    &process_lock, execution.diagnostic_fd, execution.trace);
-#ifdef ELF_RUNTIME_FIXED_ARM64
-        return fixed_elf_run(&execution.memory, execution.pending_sp, execution.pending_entry,
-                             &process_lock, execution.diagnostic_fd, execution.trace);
-#endif
-    }
+    if (outcome == 2)
+        return fixed_native_run(&execution.memory, execution.pending_sp, execution.pending_entry,
+                                &process_lock, execution.diagnostic_fd, execution.trace);
     pthread_mutex_lock(&process_lock);
     while (live_threads > 1) pthread_cond_wait(&thread_exited, &process_lock);
     pthread_mutex_unlock(&process_lock);
@@ -1193,8 +1176,7 @@ static void destroy_input(InputProgram *input) {
 static const char *prepare_program(int fd, InputProgram *input, int *failure) {
     *failure = ENOEXEC;
     const char *error = read_image(fd, &input->program, failure);
-    if (!error && input->program.plan.fixed && getenv(WORKER_NATIVE_REBASE_ENV) &&
-        !getenv(WORKER_AOT_EXPORT_ENV) && !getenv("ELFRUN_FIXED_AOT")) {
+    if (!error && input->program.plan.fixed && getenv(WORKER_NATIVE_REBASE_ENV)) {
         const char *reason = elf_rebase_plan(input->program.data, input->program.size, &input->program.plan,
                                              &input->rebase);
         input->rebased = !reason;
@@ -1439,21 +1421,13 @@ static int replace_program(int fd, const char *path, size_t argc, char **argv, s
     remove_program();
     darwin_guest_on_exec();
     if (input.use_shadow || (input.program.plan.fixed && !input.rebased)) {
-        if (input.use_shadow || use_fixed_native()) {
-            error = fixed_native_install(&execution.memory, &input.program.plan, input.program.data,
-                                         &input.interpreter.plan, input.interpreter.data, path, argc, argv, envc, envp,
-                                         &execution.pending_sp, &execution.pending_entry);
-            destroy_input(&input);
-            if (error) _exit(report(error));
-            _exit(fixed_native_run(&execution.memory, execution.pending_sp, execution.pending_entry,
-                                   &process_lock, execution.diagnostic_fd, execution.trace));
-        }
-#ifdef ELF_RUNTIME_FIXED_ARM64
-        else
-            error = fixed_elf_install(&execution.memory, &input.program.plan, input.program.data,
-                                      &input.interpreter.plan, input.interpreter.data, path, argc, argv, envc, envp,
-                                      &execution.pending_sp, &execution.pending_entry);
-#endif
+        error = fixed_native_install(&execution.memory, &input.program.plan, input.program.data,
+                                     &input.interpreter.plan, input.interpreter.data, path, argc, argv, envc, envp,
+                                     &execution.pending_sp, &execution.pending_entry);
+        destroy_input(&input);
+        if (error) _exit(report(error));
+        _exit(fixed_native_run(&execution.memory, execution.pending_sp, execution.pending_entry,
+                               &process_lock, execution.diagnostic_fd, execution.trace));
     } else
         error = install_program(&input, path, argc, argv, envc, envp,
                                 &execution.pending_sp, &execution.pending_entry);
@@ -1487,7 +1461,7 @@ int main(int argc, char **argv) {
     execution.diagnostic_fd = STDERR_FILENO;
     if (execution.trace || execution.syscall_stats) {
         // Guest dup2 and close may replace standard error after a fork.
-        int fd = fcntl(STDERR_FILENO, F_DUPFD_CLOEXEC, WORKER_AOT_FD + 1);
+        int fd = fcntl(STDERR_FILENO, F_DUPFD_CLOEXEC, WORKER_FIRST_FREE_FD);
         if (fd >= 0) execution.diagnostic_fd = fd;
     }
     guest.tid = next_tid = (unsigned)getpid();
@@ -1525,24 +1499,13 @@ int main(int argc, char **argv) {
     };
     size_t envc = execution.rootfs < 0 ? 0 : sizeof(environment) / sizeof(environment[0]);
     if (!error && (input.use_shadow || (input.program.plan.fixed && !input.rebased))) {
-        if (input.use_shadow || use_fixed_native()) {
-            error = fixed_native_install(&execution.memory, &input.program.plan, input.program.data,
-                                         &input.interpreter.plan, input.interpreter.data, argv[1], (size_t)argc - 1,
-                                         argv + 1, envc, environment, &sp, &entry);
-            destroy_input(&input);
-            if (error) return report(error);
-            return fixed_native_run(&execution.memory, sp, entry, &process_lock, execution.diagnostic_fd, execution.trace);
-        }
-#ifdef ELF_RUNTIME_FIXED_ARM64
-        error = fixed_elf_install(&execution.memory, &input.program.plan, input.program.data,
-                                 &input.interpreter.plan, input.interpreter.data, argv[1], (size_t)argc - 1,
-                                 argv + 1, envc, environment, &sp, &entry);
+        error = fixed_native_install(&execution.memory, &input.program.plan, input.program.data,
+                                     &input.interpreter.plan, input.interpreter.data, argv[1], (size_t)argc - 1,
+                                     argv + 1, envc, environment, &sp, &entry);
         destroy_input(&input);
         if (error) return report(error);
-        return fixed_elf_run(&execution.memory, sp, entry, &process_lock, execution.diagnostic_fd, execution.trace);
-#endif
+        return fixed_native_run(&execution.memory, sp, entry, &process_lock, execution.diagnostic_fd, execution.trace);
     }
-    if (!error && getenv(WORKER_AOT_EXPORT_ENV)) error = "AOT pack requires a fixed ARM64 ELF and a Unicorn-enabled worker";
     if (!error)
         error = install_program(&input, argv[1], (size_t)argc - 1, argv + 1, envc, environment, &sp, &entry);
     destroy_input(&input);
