@@ -434,6 +434,28 @@ expect_line "$test_name" stdout done
 expect "$test_name-no-overlay" 125 env ELFRUN_ROOT="$layers/lower" "$worker" --restore "$out/$test_name.snap"
 expect_line "$test_name-no-overlay" stderr '.*/ is not a file system of kind overlay here.*'
 
+# FUSE inside the guest (refactor/12-fuse.md): a raw-protocol daemon and its clients, all guest
+# processes; the host's FUSE is never used.
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/fuse.c" -o "$out/fuse"
+for engine in shadow aot; do
+    expect "$engine-fuse" 0 env ELFRUN_ENGINE=$engine "$worker" "$out/fuse" all
+    expect_line "$engine-fuse" stdout PASSED
+    expect_line "$engine-fuse" stdout 'client files checked'
+    expect_line "$engine-fuse" stdout 'client daemon death checked'
+    expect_line "$engine-fuse" stdout 'client umount checked'
+    expect_line "$engine-fuse" stdout 'daemon passthrough skipped: not offered'
+    expect_line "$engine-fuse" stdout 'daemon destroy'
+    expect_line "$engine-fuse" stdout 'daemon read ends: ENODEV'
+    expect_line "$engine-fuse" stdout 'daemon getxattr requests 1'
+done
+# A snapshot refuses while a FUSE mount exists (here one whose daemon is gone, in the instance's
+# only process), and the guest goes on.
+test_name=snapshot-fuse
+point=$(mktemp -d /tmp/vmia-fuse.XXXXXX)
+snapshot_run "$test_name" 'orphan mounted' env ELFRUN_CPU=x86-64-v2 "$worker" "$out/fuse" orphan "$point"
+expect_line "$test_name-run" stderr "elfrun-linux: no snapshot: a fuse file system is mounted at $point: .*"
+rmdir "$point"
+
 expect worker-usage 2 "$worker"
 expect worker-missing-program 125 "$worker" "$out/does-not-exist"
 

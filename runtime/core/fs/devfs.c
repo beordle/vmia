@@ -5,6 +5,8 @@
 #include "../abi_wire.h"
 #include "../errno_map.h"
 #include "../fd_events.h"
+#include "../task.h"
+#include "fuse/dev.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -52,10 +54,15 @@ enum { TUN_DIRECTORY_INO = 106, TUN_INO = 107 };
 
 static int tun_path(const char *name) { return !strcmp(name, "net") ? 1 : !strcmp(name, "net/tun") ? 2 : 0; }
 
+// /dev/fuse, the misc device 10:229 (core/fs/fuse/dev.h), of the calling process's instance.
+enum { FUSE_INO = 108 };
+
+static int fuse_path(const char *name) { return !strcmp(name, "fuse"); }
+
 // Whether devfs defines `name` (a path below /dev) itself. The rest of /dev, terminals among
 // them, are the host's devices.
 static int defines(const char *name) {
-    return !*name || device_index(name) >= 0 || magic_link(name) != -1 || tun_path(name);
+    return !*name || device_index(name) >= 0 || magic_link(name) != -1 || tun_path(name) || fuse_path(name);
 }
 
 // ---- Device files -----------------------------------------------------------------------------
@@ -157,6 +164,7 @@ static int devfs_open(void *instance, KernelFsNode dir, const char *relative, ui
             {".", 10, KERNEL_DT_DIR},       {"..", 1, KERNEL_DT_DIR},        {"null", 100, KERNEL_DT_CHR},
             {"zero", 101, KERNEL_DT_CHR},   {"full", 102, KERNEL_DT_CHR},    {"urandom", 103, KERNEL_DT_CHR},
             {"random", 104, KERNEL_DT_CHR}, {"shm", 105, KERNEL_DT_DIR},     {"net", TUN_DIRECTORY_INO, KERNEL_DT_DIR},
+            {"fuse", FUSE_INO, KERNEL_DT_CHR},
         };
         KernelDirEntry *entries = malloc(sizeof(fixed));
         if (!entries) return -LINUX_ENOMEM;
@@ -180,6 +188,11 @@ static int devfs_open(void *instance, KernelFsNode dir, const char *relative, ui
         return kernel_listing_open(fs, name, entries, 3, TUN_DIRECTORY_INO, LINUX_TMPFS_MAGIC, kflags, out);
     }
     if (tun_path(name) == 2) return -LINUX_ENODEV;
+    if (fuse_path(name)) {
+        if (kflags & KOPEN_DIRECTORY) return -LINUX_ENOTDIR;
+        KernelTask *task = kernel_current;
+        return kernel_fuse_device_open(task && task->process ? task->process->instance : NULL, fs->files, kflags, out);
+    }
     int index = device_index(name);
     if (index < 0) return -LINUX_ENOENT;
     if (kflags & KOPEN_DIRECTORY) return -LINUX_ENOTDIR;
@@ -224,6 +237,14 @@ static int devfs_stat(void *instance, KernelFsNode dir, const char *relative, in
         out->mode = 0020666u;
         out->rdev_major = 10;
         out->rdev_minor = 200;
+        out->rdev = ((uint64_t)out->rdev_major << 8) | out->rdev_minor;
+        return 0;
+    }
+    if (fuse_path(name)) {
+        out->ino = FUSE_INO;
+        out->mode = 0020666u;
+        out->rdev_major = KERNEL_FUSE_DEVICE_MAJOR;
+        out->rdev_minor = KERNEL_FUSE_DEVICE_MINOR;
         out->rdev = ((uint64_t)out->rdev_major << 8) | out->rdev_minor;
         return 0;
     }

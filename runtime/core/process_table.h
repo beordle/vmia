@@ -121,7 +121,10 @@ typedef struct KernelProcessTableHost {
     // Whether host process `host` is still there; a lock whose holder is gone is taken over.
     int (*alive)(void *context, int64_t host);
     // Sleeps until *events is no longer `seen`, or a signal `task` can take arrives (-EINTR).
-    // Releases what the worker holds during a system call meanwhile. 0 or -EINTR.
+    // Releases what the worker holds during a system call meanwhile. 0 or -EINTR. With a NULL
+    // `task` signals do not end the sleep (it may still return 0 early; the caller looks again).
+    // Besides wait4, the instance's channels sleep through it (core/channel.h): it is the host's
+    // "sleep on a word in shared memory", and notify its "wake the process sleeping on it".
     int (*wait)(void *context, struct KernelTask *task, _Atomic uint32_t *events, uint32_t seen);
     // Tells the table what the host knows of its child processes and has not told it yet (one
     // that a host signal killed: kernel_ptable_host_exited), before a wait looks.

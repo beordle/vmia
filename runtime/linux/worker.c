@@ -487,6 +487,12 @@ static void yield_host(void) { sched_yield(); }
 // signal ends it as any blocking call (blocking_syscall).
 static int wait_children(void *context, KernelTask *task, _Atomic uint32_t *events, uint32_t seen) {
     (void)context;
+    if (!task) { // a sleep signals do not end: a kick or a host signal only returns early
+        kernel_block_begin(kernel_current);
+        syscall(SYS_futex, (uint32_t *)events, FUTEX_WAIT, seen, NULL, NULL, 0);
+        kernel_block_end(kernel_current);
+        return 0;
+    }
     const uint64_t args[6] = {(uintptr_t)events, FUTEX_WAIT, seen};
     return blocking_syscall(task, SYS_futex, args) == -LINUX_EINTR ? -LINUX_EINTR : 0;
 }
@@ -523,7 +529,8 @@ static void reap_host_children(void *context) {
             kernel_ptable_stopped(processes(), kernel_ptable_pid_of_host(processes(), pid),
                                   WIFSTOPPED(status) ? WSTOPSIG(status) : 0);
         else
-            kernel_ptable_host_exited(processes(), pid, status, time_ns(usage.ru_utime), time_ns(usage.ru_stime));
+            kernel_instance_process_gone(&worker.instance.instance, pid, status, time_ns(usage.ru_utime),
+                                         time_ns(usage.ru_stime));
     }
     pthread_mutex_unlock(&reaper.lock);
 }
@@ -549,11 +556,12 @@ static void *reaper_main(void *argument) {
 }
 
 // fork in the host, with the worker's own output flushed first so that it is not written twice.
-// Both sides tell the open files (kernel_files_after_fork).
+// The parent tells the open files (kernel_files_after_fork); the child does once it knows its
+// guest pid (become_child_process).
 static pid_t fork_host(void) {
     fflush(NULL);
     pid_t pid = fork();
-    if (pid >= 0) kernel_files_after_fork(&worker.kernel_files, pid == 0);
+    if (pid > 0) kernel_files_after_fork(&worker.kernel_files, 0);
     return pid;
 }
 
@@ -751,6 +759,7 @@ static void become_child_process(KernelTask *task, int32_t pid) {
     kernel_vfork_forget(&worker.process, free);
     kernel_signal_on_fork(task);
     kernel_process_forked(task, pid, getpid(), gettid());
+    kernel_files_after_fork(&worker.kernel_files, 1);
 }
 
 // A new process (GUEST_FORK, with KernelCloneArgs and the guest pid): with CLONE_VM, a vfork child

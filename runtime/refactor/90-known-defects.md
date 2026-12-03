@@ -196,3 +196,21 @@ Guest sockets are host sockets. Those on the guest's own addresses (loopback, th
 | `/proc/net/tcp` lists listeners only | connections are not in the table | record connections in the table |
 | `sethostname` and a per-instance identity | the identity is a build-time constant | an identity per instance, set by the launcher |
 | IPv6 on eth0, and the gateway over IPv6 | eth0 has no IPv6 address; an outside IPv6 socket reports `::` as its address | give eth0 an IPv6 address |
+
+## FUSE (12-fuse.md)
+
+A FUSE daemon is an ordinary guest process: `/dev/fuse` (10:229), `mount(2)`/`umount2(2)` and the instance's mount namespace are core code (`core/fs/fuse/`, `core/channel.c`, `core/mount_space.c`, `core/sys_mount.c`) over `KernelInstanceShared`; the Linux worker and the Windows x64 worker (wine) run the same end-to-end test (`tests/linux/fuse.c`). What is not done yet:
+
+| Gap | State | Handling |
+| --- | --- | --- |
+| Passthrough (`FUSE_PASSTHROUGH`) | Not offered while `Instance.import_handle` is NULL, which it is on every worker: `FUSE_DEV_IOC_BACKING_OPEN` answers `EOPNOTSUPP` and the daemon serves reads and writes (tested); `tests/linux/fuse.c` checks passthrough only once a broker offers it, `tests/core/test_fuse_conn.c` with a stub import | the instance broker (13-broker.md) serves `import_handle`; then a passthrough open wraps the imported handle as a host file |
+| `poll`/`epoll` on `/dev/fuse` woken from another process | A blocking `read` sleeps on the channel's event word and wakes from any process; a `poll`/`epoll` sleeps on its process's `KernelThreadBlocker` and is woken only by a request from its own process (the channel's listener). The hook is `wake_receivers` in `core/channel.c`, which bumps the word and notifies every holder's host process | a host step that reaches a holder process's pollers (a thread that waits on the words of the channels the process holds, or `futex_waitv`); documented in `core/channel.h`, "Readiness" |
+| macOS and Windows ARM64 | No `KernelInstanceShared`: `/dev/fuse` answers `ENODEV`, `mount(2)` `EPERM` | with an instance on those workers |
+| Snapshots | `core/snapshot.c` refuses while the instance has a runtime mount ("a fuse file system is mounted at …"); a `/dev/fuse` descriptor cannot be saved either. The channel records are pointer-free, and the payload pool (`KernelChannelPayloads`) is transient and kept last, never saved | drain, then save the channel records and the mount space (12-fuse.md, section 10) |
+| Mount points of 64 bytes or more | `KernelMountRecord.prefix` is `KernelMount.prefix` (64 bytes): `mount(2)` answers `ENAMETOOLONG` | longer prefixes in both tables |
+| No page cache, no `mmap` | Every read and write is a request (direct I/O). `mmap` of a FUSE file answers `ENODEV` on the Linux worker, as for every file without a host descriptor (tmpfs too) | 12-fuse.md, section 6: `MAP_PRIVATE` and read-only `MAP_SHARED` as a copy made at mmap time, for every such file; then an instance-scoped page cache keyed by nodeid |
+| FLUSH once per description and process | `KernelFileOps.close` sees the last close of a description in a process; Linux sends FLUSH on every `close` of a descriptor | a per-descriptor close hook |
+| Every unmount is lazy | `umount2` without `MNT_DETACH` succeeds with open files (Linux: `EBUSY`); they stay usable until closed | count a mount's open files in the mount space |
+| Cache coherence is coarse | Each process keeps its own entry and attribute caches; a change of names anywhere (unlink, rename, rmdir, an invalidation) drops every process's entry cache, a change of attributes expires every process's attributes | per-node generations, or an instance-scoped cache |
+| Capacities | `core/instance_limits.h`: 16 connections (`ENFILE`), 64 messages in flight (callers wait), 16 holders per connection and 8 processes per open file (`ENFILE`), 256 open files (`ENFILE`), 16 backing files (`ENOMEM`), 8 runtime mounts (`ENOSPC`) | raise them when a workload needs it |
+| libfuse, go-fuse in the tests | The end-to-end daemon speaks the raw protocol; no libfuse program runs in the tests | add Alpine's `fuse3` examples to a test rootfs |

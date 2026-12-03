@@ -476,6 +476,16 @@ static int64_t operate(KernelTask *task, const GuestHost *host, GuestOperation o
     return host->operation ? host->operation(task, op, args) : -LINUX_ENOSYS;
 }
 
+// setxattr .. fremovexattr, the `index`th of the twelve calls in Linux's order (set, get, list and
+// remove, each by path, by path without following a link, and by descriptor). The files of a
+// process whose host keeps its own have none.
+static int64_t xattr(KernelTask *task, const GuestHost *host, uint64_t index, const uint64_t args[6]) {
+    static const GuestOperation operations[] = {GUEST_SETXATTR, GUEST_GETXATTR, GUEST_LISTXATTR, GUEST_REMOVEXATTR};
+    if (!host->kernel_files) return -LINUX_EOPNOTSUPP;
+    const uint64_t normalized[6] = {args[0], args[1], args[2], args[3], args[4], index % 3};
+    return operate(task, host, operations[index / 3], normalized);
+}
+
 // setpgid, getpgid, getsid and setsid (`op`, with Linux's arguments): the process table's
 // (core/sys_process.h); the host's operation for a process without one.
 static int64_t job_control(KernelTask *task, const GuestHost *host, GuestOperation op, const uint64_t args[6]) {
@@ -1164,9 +1174,10 @@ static GuestSyscallResult dispatch_aarch64(KernelTask *task, const GuestHost *ho
     const GuestMemory *memory = task->process->memory;
     const uint64_t *args = call->args;
     switch (call->number) {
-    // setxattr .. fremovexattr: no file system has extended attributes.
     case 5: case 6: case 7: case 8: case 9: case 10: case 11: case 12: case 13: case 14: case 15: case 16:
-        return (GuestSyscallResult){.value = -LINUX_EOPNOTSUPP};
+        return (GuestSyscallResult){.value = xattr(task, host, call->number - 5, args)};
+    case 39: return (GuestSyscallResult){.value = operate(task, host, GUEST_UMOUNT, args)};
+    case 40: return (GuestSyscallResult){.value = operate(task, host, GUEST_MOUNT, args)};
     case 17: return (GuestSyscallResult){.value = operate(task, host, GUEST_GETCWD, args)};
     case 19: return (GuestSyscallResult){.value = host->events && host->events->counter
         ? host->events->counter((uint32_t)args[0], (uint32_t)args[1]) : -LINUX_ENOSYS};
@@ -1500,10 +1511,11 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task, const GuestHost *hos
     case 138: return (GuestSyscallResult){.value = operate(task, host, GUEST_FSTATFS, args)};
     case 157: return (GuestSyscallResult){.value = prctl_task(task, args)};
     case 158: return (GuestSyscallResult){.value = operate(task, host, GUEST_ARCH_PRCTL, args)};
-    // setxattr .. fremovexattr: no file system has extended attributes.
+    case 165: return (GuestSyscallResult){.value = operate(task, host, GUEST_MOUNT, args)};
+    case 166: return (GuestSyscallResult){.value = operate(task, host, GUEST_UMOUNT, args)};
     case 188: case 189: case 190: case 191: case 192: case 193: case 194: case 195: case 196: case 197:
     case 198: case 199:
-        return (GuestSyscallResult){.value = -LINUX_EOPNOTSUPP};
+        return (GuestSyscallResult){.value = xattr(task, host, call->number - 188, args)};
     case 161: return (GuestSyscallResult){.value = chroot_guest(memory, args[0])};
     case 186: return (GuestSyscallResult){.value = identity(task, host, GUEST_GETTID, args)};
     case 200: return (GuestSyscallResult){.value = kernel_tkill(task, args[0], args[1])};

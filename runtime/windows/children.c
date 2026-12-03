@@ -10,7 +10,7 @@
 #include <wchar.h>
 
 static struct {
-    KernelProcessTable *table;
+    Instance *instance; // where a dead child is reported (kernel_instance_process_gone)
     KernelBlockHooks block;
     HANDLE section;
     HANDLE changed; // this process's: set when a child of a process it runs changes
@@ -40,7 +40,8 @@ static int wait_children(void *context, KernelTask *task, _Atomic uint32_t *even
     if (atomic_load(events) != seen) return 0;
     const KernelBlockHooks *block = &children.block;
     if (block->unlock_before_sleep) block->unlock_before_sleep(block->ctx);
-    int woken = windows_wait_interruptible(&children.changed, 1, INFINITE);
+    int woken = task ? windows_wait_interruptible(&children.changed, 1, INFINITE)
+                     : (WaitForSingleObject(children.changed, INFINITE), 0); // signals do not end it
     if (block->lock_after_sleep) block->lock_after_sleep(block->ctx);
     return woken == -LINUX_EINTR ? woken : 0;
 }
@@ -75,7 +76,7 @@ int windows_process_table_open(KernelLocalInstance *local, void *section, const 
     changed_name(GetCurrentProcessId(), name);
     if (!(children.changed = CreateEventW(NULL, TRUE, FALSE, name))) return -LINUX_ENOMEM;
     int error = kernel_local_instance_init(local, shared, format, &table_host, NULL);
-    if (!error) children.table = &local->processes;
+    if (!error) children.instance = &local->instance;
     return error;
 }
 
@@ -114,8 +115,8 @@ static void CALLBACK child_ended(void *context, BOOLEAN timed_out) {
         user_ns = time_ns(user);
         system_ns = time_ns(kernel);
     }
-    kernel_ptable_host_exited(children.table, child->host, signal ? signal : (int32_t)((code & 0xff) << 8), user_ns,
-                              system_ns);
+    kernel_instance_process_gone(children.instance, child->host, signal ? signal : (int32_t)((code & 0xff) << 8),
+                                 user_ns, system_ns);
     release(child);
 }
 
