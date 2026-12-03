@@ -2,7 +2,7 @@
 
 目的：把一个运行中的 guest 进程写成一个与宿主无关的文件，之后在同一台或另一台机器上的新 worker 里从停下的地方继续运行。guest 看不出自己被停过：寄存器、内存、打开的文件、信号状态、pid 和 tid、单调时钟都接得上。
 
-代码：`core/snapshot.{h,c}`（流格式、保存和恢复的全部逻辑）、`core/clock.{h,c}`（guest 时钟）、`core/sys_signal.c` 的 `kernel_signal_stop_others`（与 `execve` 共用的停线程原语）和它之上的 `kernel_signal_freeze`、`kernel_signal_park`、`kernel_signal_thaw`（冻结）、`abi/*/signal_frame.c` 的 `context_encode`/`context_decode`（寄存器记录）、各文件对象的 `KernelFileOps.snapshot` 和各文件系统的 `KernelFsOps.snapshot`，`core/snapshot.c` 的 `kernel_snapshot_take`/`kernel_snapshot_resume`（冻结、按顺序列出线程、写快照，两个 worker 共用），以及各 worker 里只管宿主原语的接线：Linux worker（`linux/worker.c` 的"Snapshots"一节）、Windows x64 影子 worker（`windows/worker.c` 的"Snapshots"一节、`windows/control.{h,c}` 的控制管道、`windows/host_file.c` 和 `windows/host_pipe.c` 的宿主文件种类）。线程寄存器在两个 worker 上都由 `x86_shadow_thread_restore`（`engine/shadow/x86_64.h`）装回，CPU 模型和指令集由 core 按 `KernelSnapshotRestore.translator`（`x86_isa_translator`）检查，再由 `x86_insn_policy_set_cpu` 装上。测试：`tests/core/test_snapshot.c`（流）、`tests/core/test_process_table.c`（进程表的字节往返）、`tests/linux/run.sh` 的快照部分（端到端，`tests/linux/snapshot.c`）、`tests/migrate/run.sh`（Linux 和 Wine 下的 Windows 之间双向迁移，check_build 的 M）、`tests/windows/test_thread_stop.c`（Windows 线程的冻结和放行）。
+代码：`core/snapshot.{h,c}`（流格式、保存和恢复的全部逻辑）、`core/clock.{h,c}`（guest 时钟）、`core/sys_signal.c` 的 `kernel_signal_stop_others`（与 `execve` 共用的停线程原语）和它之上的 `kernel_signal_freeze`、`kernel_signal_park`、`kernel_signal_thaw`（冻结）、`abi/*/signal_frame.c` 的 `context_encode`/`context_decode`（寄存器记录）、各文件对象的 `KernelFileOps.snapshot` 和各文件系统的 `KernelFsOps.snapshot`，`core/snapshot.c` 的 `kernel_snapshot_take`/`kernel_snapshot_resume`（冻结、按顺序列出线程、写快照，两个 worker 共用），以及各 worker 里只管宿主原语的接线：Linux worker（`linux/worker.c` 的"Snapshots"一节）、Windows x64 worker（`windows/worker.c` 的"Snapshots"一节、`windows/control.{h,c}` 的控制管道、`windows/host_file.c` 和 `windows/host_pipe.c` 的宿主文件种类）。线程寄存器在两个 worker 上都由 `x86_shadow_thread_restore`（`engine/shadow/x86_64.h`）装回，CPU 模型和指令集由 core 按 `KernelSnapshotRestore.translator`（`x86_isa_translator`）检查，再由 `x86_insn_policy_set_cpu` 装上。测试：`tests/core/test_snapshot.c`（流）、`tests/core/test_process_table.c`（进程表的字节往返）、`tests/linux/run.sh` 的快照部分（端到端，`tests/linux/snapshot.c`）、`tests/migrate/run.sh`（Linux 和 Wine 下的 Windows 之间双向迁移，check_build 的 M）、`tests/windows/test_thread_stop.c`（Windows 线程的冻结和放行）。
 
 ## 用法
 
@@ -17,7 +17,7 @@ elfrun-linux --restore /var/app.snap                  # 在新的 worker 里继�
 - 拍不了快照时（见"拒绝"），stderr 给出 `elfrun-linux: no snapshot: 原因`，进程照常运行。
 - 恢复时，标准流、根目录（`ELFRUN_ROOT`）和宿主 CPU 用新 worker 自己的；其余全部来自快照。恢复后的进程同样接受 `ELFRUN_CONTROL`，可以再拍。`ELFRUN_SNAPSHOT_REMAP=/,/data` 列出的挂载点不检查种类和身份，直接用新 worker 在那里挂的文件系统（见"跨主机迁移"）。
 
-Windows x64 影子 worker（`elfrun-shadow.exe`）：
+Windows x64 worker（`elfrun.exe`）：
 
 ```bat
 elfrun run --cpu=x86-64-v2 --control app --mount /=C:\vm\root C:\vm\root\app
@@ -146,7 +146,7 @@ guest 的 `CLOCK_MONOTONIC`、`_RAW`、`_COARSE` 和 `CLOCK_BOOTTIME` 等于宿�
 
 ## 跨主机迁移
 
-Linux x86-64 worker 和 Windows x64 影子 worker 写同一种快照，互相恢复。恢复的逻辑只有 core 的一份（`kernel_snapshot_restore`）；每个 worker 只提供宿主原语：在同一地址映射内存（`MmSpace`/`MmHost`，Windows 是 arena 里的 `windows/memory.c`）、用记录的寄存器建线程（`KernelSnapshotRestore.thread` 回调，然后 `x86_shadow_thread_restore`）、重新打开宿主文件（挂载表）、绑定标准流和建管道（宿主文件种类）。
+Linux x86-64 worker 和 Windows x64 worker 写同一种快照，互相恢复。恢复的逻辑只有 core 的一份（`kernel_snapshot_restore`）；每个 worker 只提供宿主原语：在同一地址映射内存（`MmSpace`/`MmHost`，Windows 是 arena 里的 `windows/memory.c`）、用记录的寄存器建线程（`KernelSnapshotRestore.thread` 回调，然后 `x86_shadow_thread_restore`）、重新打开宿主文件（挂载表）、绑定标准流和建管道（宿主文件种类）。
 
 **映射规则**（都在 core：`restore_mount` 和 `KernelSnapshotRestore.remap`）：
 
@@ -182,11 +182,11 @@ Windows worker 的根是宿主目录（`--mount /=DIR`）时没有 `/tmp` 的 tm
 zig cc -target x86_64-linux-musl -O1 -static -fPIE -pie tests/linux/snapshot.c -o $S/snapshot
 ELFRUN_ENGINE=shadow ELFRUN_CPU=x86-64-v2 ELFRUN_CONTROL=$S/ctl elfrun-linux $S/snapshot counter 60 &
 echo "snapshot-exit $S/c.snap" > $S/ctl
-wine elfrun-shadow-engine-test.exe run --mount '/=Z:\' --restore "Z:$(echo $S/c.snap | tr / '\\')"
+wine elfrun-engine-test.exe run --mount '/=Z:\' --restore "Z:$(echo $S/c.snap | tr / '\\')"
 
 # 反过来：Windows worker 上拍，Linux worker 里继续
-wine elfrun-shadow-engine-test.exe run --cpu=x86-64-v2 --control demo --mount '/=Z:\' 'Z:\...\snapshot' counter 60 &
-wine elfrun-shadow-engine-test.exe control demo snapshot-exit 'Z:\...\w.snap'
+wine elfrun-engine-test.exe run --cpu=x86-64-v2 --control demo --mount '/=Z:\' 'Z:\...\snapshot' counter 60 &
+wine elfrun-engine-test.exe control demo snapshot-exit 'Z:\...\w.snap'
 elfrun-linux --restore $S/w.snap
 
 # Alpine 的 busybox sh：Linux 上 overlay 根（目录上层），Windows 上同一个根的 pack 加同一个上层目录
@@ -194,11 +194,11 @@ ELFRUN_ENGINE=shadow ELFRUN_CPU=x86-64-v2 ELFRUN_CONTROL=$S/ctl ELFRUN_ROOT=$ALP
     elfrun-linux /bin/busybox sh -c '...' &
 echo "snapshot-exit $S/a.snap" > $S/ctl
 python3 -c '...pack_rootfs...' $ALPINE $S/alpine.bin        # windows/build.py 的 pack_rootfs
-wine elfrun-shadow-engine-test.exe run --rootfs 'Z:\...\alpine.bin' --rootfs-upper 'Z:\...\upper' --restore 'Z:\...\a.snap'
+wine elfrun-engine-test.exe run --rootfs 'Z:\...\alpine.bin' --rootfs-upper 'Z:\...\upper' --restore 'Z:\...\a.snap'
 # 根是 Linux 目录、恢复到 pack 而不要上层：--rootfs 'Z:\...\alpine.bin' --remap /
 ```
 
-`elfrun-shadow-engine-test.exe` 是不进 AppContainer 的构建（`windows/build_x86_64_shadow.sh --engine-test`），因为 Wine 没有 AppContainer；真实 Windows 上用 `elfrun-shadow.exe`，同样的参数。
+`elfrun-engine-test.exe` 是不进 AppContainer 的构建（`windows/build_x86_64.sh --engine-test`），因为 Wine 没有 AppContainer；真实 Windows 上用 `elfrun.exe`，同样的参数。
 
 **fork。** `windows/fork.c` 的 fork 本质上也是快照（父进程写匿名 section，子进程在同样的地址上重建），以后可以改用这里的流：写者和读者、寄存器编码、core 的文件种类（eventfd、timerfd、epoll、signalfd 今天在 fork 子进程里是关闭的，见 90-known-defects.md）、进程表一节。内存部分不能直接复用：fork 要共享或复制页，而不是写出内容。今天恢复的进程能 fork：子进程收到时钟偏移和 brk 起点（`ForkProcess`）。
 
@@ -220,7 +220,7 @@ wine elfrun-shadow-engine-test.exe run --rootfs 'Z:\...\alpine.bin' --rootfs-upp
 | 其他线程状态 | 间隔定时器（`setitimer`、POSIX 定时器）不保存（robust list 的头在进程表里，随表保存和恢复）；rlimit（fd 上限除外）和凭据取新 worker 的 |
 | AOT | 恢复后镜像按影子方式在首次跳入时翻译，不重新做 AOT |
 | 进程表的字节 | 按宿主字节序写入（所有支持的宿主都是小端序） |
-| 其他 worker | Linux x86-64 和 Windows x64 影子 worker 互相迁移；macOS worker 尚未接入；Windows ARM64 worker 没有线程表，`--control`、`--restore` 被拒绝；静态配置的 x64 worker（非影子引擎）不能拍也不能恢复：它的线程在 guest 代码里时停不下来，也不能从任意指令开始 |
+| 其他 worker | Linux x86-64 和 Windows x64 worker 互相迁移；macOS worker 尚未接入；Windows ARM64 worker 没有线程表，`--control`、`--restore` 被拒绝；静态配置的 x64 worker（非影子引擎）不能拍也不能恢复：它的线程在 guest 代码里时停不下来，也不能从任意指令开始 |
 | Windows：固定地址程序 | `ET_EXEC` 的映射在 arena 之外，恢复被拒绝；用 PIE |
 | Windows：共享映射 | 共享匿名映射恢复成页文件 section 的视图；Linux 上 `MAP_FIXED` 放进共享映射粒度里的私有映射在 Windows 上放不下，恢复失败（见"内存"） |
 | Windows：恢复后的库列表 | 恢复的镜像没有"整体映射的库"列表（`WindowsImage.mapped`）：库的页都是匿名内存。拍摄时正在 `dlopen` 中途（已整体映射、还没逐段 `MAP_FIXED`）的库，恢复后的逐段映射找不到它，`dlopen` 失败 |

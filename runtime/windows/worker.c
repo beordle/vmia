@@ -49,65 +49,23 @@
 #include <stdlib.h>
 #include <string.h>
 
-#ifdef ELF_RUNTIME_X86_SHADOW
 #include "../engine/shadow/x86_64.h"
-#else
-enum TrapKind {
-    TRAP_SYSCALL, TRAP_FS_MOVE, TRAP_FS_ADD, TRAP_FS_SUB, TRAP_FS_CMP, TRAP_FS_XCHG,
-    TRAP_FS_MOVHPS, TRAP_FS_MOVUPS, TRAP_FS_TEST, TRAP_FS_INC,
-};
-enum FsOperands { FS_MEMORY_DESTINATION = 1, FS_IMMEDIATE = 2, FS_HIGH_BYTE = 4 };
-
-typedef struct {
-    uint64_t address;
-    enum TrapKind kind;
-    uint8_t length;
-    uint8_t reg;
-    uint8_t width;
-    uint8_t destination_width;
-    int8_t base, index;
-    uint8_t scale;
-    int32_t displacement;
-    uint8_t operands;
-    int64_t immediate;
-    unsigned char bytes[15];
-} TrapSite;
-
-typedef struct {
-    const unsigned char *digest;
-    const TrapSite *sites;
-    size_t count;
-    int interpreter;
-} RewriteProfile;
-
-#include "static_profile.h"
-#endif
 
 enum {
-#ifdef ELF_RUNTIME_X86_SHADOW
     GUEST_STACK_BYTES = MM_STACK_BYTES, // in the arena, where core/mm.h's layout puts it
-#else
-    GUEST_STACK_BYTES = 1 << 20, // in the Windows thread's reserved stack (start_guest)
-#endif
     DISPATCH_STACK_BYTES = 1 << 16,
 };
 
 typedef struct WindowsThread {
-#ifdef ELF_RUNTIME_X86_SHADOW
     _Alignas(16) X86ThreadState shadow;
     // The Windows thread, which a kick suspends to steer it (kick_thread). Set once it exists.
     HANDLE host;
     // Non-zero while the thread is in the worker's own code (a system call, or not started yet):
     // it passes the engine's safe-point check before it runs guest code again.
     volatile LONG in_host;
-#else
-    CONTEXT saved;
-    uintptr_t dispatch_sp;
-#endif
     WindowsGuestThread guest;
     uint64_t fs_base;
     HANDLE ready;
-    int running;
 } WindowsThread;
 
 static _Thread_local WindowsThread *active;
@@ -135,7 +93,6 @@ static struct {
     int trace;
     int stats;
     GuestCpuModel cpu; // what the guest is shown of its CPU (configure_engine)
-#ifdef ELF_RUNTIME_X86_SHADOW
     // The engine's settings (configure_engine): its mode, and its instruction policy, which shows
     // the guest `cpu` and holds it to its instruction set.
     X86ShadowMode mode;
@@ -149,9 +106,6 @@ static struct {
     // (ExecHooks.image_mapped).
     GuestCodeImage images[3];
     size_t image_count;
-#else
-    CONTEXT initial;
-#endif
     KernelFutexTable futex;
     KernelFutexWords futex_words; // PI futexes and robust lists: core/'s, waiting in `futex`
 } worker;
@@ -161,82 +115,12 @@ static int reject(const char *message) {
     return 125;
 }
 
-#ifndef ELF_RUNTIME_X86_SHADOW
-static const RewriteProfile *find_profile(const unsigned char *data, size_t size) {
-    if (size > UINT32_MAX) return NULL;
-    BCRYPT_ALG_HANDLE algorithm;
-    if (BCryptOpenAlgorithmProvider(&algorithm, BCRYPT_SHA256_ALGORITHM, NULL, 0) < 0) return NULL;
-    unsigned char digest[32];
-    NTSTATUS status = BCryptHash(algorithm, NULL, 0, (unsigned char *)data, (ULONG)size, digest, sizeof(digest));
-    BCryptCloseAlgorithmProvider(algorithm, 0);
-    if (status < 0) return NULL;
-    for (size_t index = 0; index < sizeof(profiles) / sizeof(profiles[0]); ++index)
-        if (!memcmp(digest, profiles[index].digest, sizeof(digest))) return &profiles[index];
-    return NULL;
-}
-#endif
-
-static DWORD protection(unsigned permissions) {
-#ifdef ELF_RUNTIME_X86_SHADOW
-    return windows_image_data_protection(permissions);
-#else
-    if (permissions & GUEST_EXEC) return PAGE_EXECUTE_READ;
-    if (permissions & GUEST_WRITE) return PAGE_READWRITE;
-    if (permissions & GUEST_READ) return PAGE_READONLY;
-    return PAGE_NOACCESS;
-#endif
-}
-
-#ifndef ELF_RUNTIME_X86_SHADOW
-// WindowsLoader.accept: a file a rewrite profile describes; a program's interpreter must be one
-// profiled as an interpreter.
-static const void *accept_profiled(const unsigned char *data, size_t size, int interpreter) {
-    const RewriteProfile *profile = find_profile(data, size);
-    return profile && (!interpreter || profile->interpreter) ? profile : NULL;
-}
-
-// WindowsLoader.rewrite: each site the profile lists, in address order, becomes ud2, which
-// handle_trap emulates. Fails when the bytes at a site are not the profile's.
-static int rewrite_traps(const void *accepted, const ElfImage *plan, unsigned char *contents, uint64_t low) {
-    const RewriteProfile *profile = accepted;
-    size_t patched = 0;
-    for (size_t i = 0; i < plan->region_count; ++i) {
-        GuestRegion region = plan->regions[i];
-        if (!(region.permissions & GUEST_EXEC)) continue;
-        uint64_t address = region.start.value;
-        size_t size = (size_t)plan->file_segments[i].size;
-        unsigned char *segment = contents + (address - low);
-        for (; patched < profile->count; ++patched) {
-            const TrapSite *trap = &profile->sites[patched];
-            uint64_t site = trap->address;
-            if (site >= address + size) break;
-            if (site < address || address + size - site < trap->length) return -1;
-            unsigned char *instruction = segment + (site - address);
-            if (memcmp(instruction, trap->bytes, trap->length)) return -1;
-            instruction[0] = 0x0f;
-            instruction[1] = 0x0b; // ud2
-        }
-    }
-    return patched == profile->count ? 0 : -1;
-}
-#endif
-
-// How this worker loads programs (windows/image.h). The shadow engine translates every guest page
-// and recognizes syscall itself; the trap rewriter runs guest code natively, its system calls
-// rewritten to a faulting ud2.
+// How this worker loads programs (windows/image.h). The engine translates every guest page and
+// recognizes syscall itself.
 static const WindowsLoader loader = {
     .machine = GUEST_X86_64,
     .cpu = &worker.cpu,
-    .protection = protection,
-#ifdef ELF_RUNTIME_X86_SHADOW
     .vdso_trap = GUEST_VDSO_X86_SYSCALL,
-    .vdso_protection = PAGE_READONLY,
-#else
-    .vdso_trap = GUEST_VDSO_X86_UD2,
-    .vdso_protection = PAGE_EXECUTE_READ,
-    .accept = accept_profiled,
-    .rewrite = rewrite_traps,
-#endif
 };
 
 static int mapped(uint64_t address, size_t size, unsigned permissions);
@@ -249,7 +133,6 @@ static const GuestSockets sockets = {
     .unlock = kernel_block_begin_current, .lock = kernel_block_end_current,
 };
 
-#ifdef ELF_RUNTIME_X86_SHADOW
 static void set_entry_state(X86ThreadState *state, GuestAddress entry, GuestAddress sp) {
     x86_shadow_thread_init(state, state->dispatch_sp, entry.value, sp.value);
 }
@@ -475,19 +358,6 @@ static void kick_thread(WindowsGuestThread *guest) {
         SwitchToThread();
     }
 }
-#else
-static void set_entry_context(CONTEXT *context, GuestAddress entry, GuestAddress sp) {
-    *context = worker.initial;
-    context->ContextFlags = CONTEXT_FULL;
-    context->Rax = context->Rbx = context->Rcx = context->Rdx = 0;
-    context->R8 = context->R9 = context->R10 = context->R11 = 0;
-    context->R12 = context->R13 = context->R14 = context->R15 = 0;
-    context->Rsi = context->Rdi = context->Rbp = 0;
-    context->EFlags = 0x202;
-    context->Rip = entry.value;
-    context->Rsp = sp.value;
-}
-#endif
 
 static int64_t become_vfork_child(KernelTask *task, uint64_t number);
 
@@ -515,20 +385,14 @@ static int64_t exec_guest(KernelTask *task, const uint64_t args[6]) {
         kernel_program_release(&program);
         return error;
     }
-#ifdef ELF_RUNTIME_X86_SHADOW
     x86_shadow_reset_all();
-#endif
     // The point of no return: the robust list goes while the old program's memory is still there.
     kernel_process_exec(task, &program.exec);
     windows_image_exec_commit(&worker.image, &candidate, &worker.program, &program, &worker.mounts.vfs,
                               &worker.files, task);
     active->fs_base = 0;
     active->guest.clear_tid = 0;
-#ifdef ELF_RUNTIME_X86_SHADOW
     set_entry_state(&active->shadow, entry, sp);
-#else
-    set_entry_context(&active->saved, entry, sp);
-#endif
     return 0;
 }
 
@@ -542,9 +406,7 @@ static int user_base(uint64_t address) {
 
 static void set_fs_base(uint64_t base) {
     active->fs_base = base;
-#ifdef ELF_RUNTIME_X86_SHADOW
     active->shadow.fs_base = base;
-#endif
 }
 
 static int arch_prctl(uint64_t code, uint64_t argument) {
@@ -569,12 +431,7 @@ static int64_t futex_guest(const uint64_t args[6]) {
 // ---- Threads and signals (windows/threads.h, windows/signals.h) -----------------------------------
 
 static void set_dispatch_stack(WindowsThread *thread, unsigned char *end) {
-#ifdef ELF_RUNTIME_X86_SHADOW
     thread->shadow.dispatch_sp = (void *)(((uintptr_t)end & ~(uintptr_t)15) - 16);
-#else
-    thread->dispatch_sp = ((uintptr_t)end & ~(uintptr_t)15) - 40;
-    *(uintptr_t *)thread->dispatch_sp = 0;
-#endif
 }
 
 static unsigned __stdcall enter_child(void *argument) {
@@ -584,14 +441,9 @@ static unsigned __stdcall enter_child(void *argument) {
     if (WaitForSingleObject(thread->ready, INFINITE) != WAIT_OBJECT_0) ExitProcess(125);
     CloseHandle(thread->ready);
     active = thread;
-    thread->running = 1;
-#ifdef ELF_RUNTIME_X86_SHADOW
     uintptr_t shadow_pc = x86_shadow_lookup_or_translate(thread->shadow.saved_rip);
     InterlockedExchange(&thread->in_host, 0); // the entry passes the safe-point check
     x86_64_shadow_enter_asm(&thread->shadow, shadow_pc);
-#else
-    RtlRestoreContext(&thread->saved, NULL);
-#endif
     ExitProcess(125);
 }
 
@@ -614,16 +466,10 @@ static int64_t clone_thread(const uint64_t args[6]) {
     HANDLE ready = child->ready;
     child->fs_base = flags & SETTLS ? args[4] : active->fs_base;
     if (flags & CHILD_CLEARTID) child->guest.clear_tid = args[3];
-#ifdef ELF_RUNTIME_X86_SHADOW
     // The dispatch stack is the child's own, set when it starts (enter_child).
     x86_shadow_thread_clone(&child->shadow, &active->shadow, NULL, args[1]);
     child->shadow.fs_base = child->fs_base;
     child->in_host = 1;
-#else
-    child->saved = active->saved;
-    child->saved.Rsp = args[1];
-    child->saved.Rax = 0;
-#endif
     uint32_t tid = windows_thread_add(&child->guest, &active->guest, (uint32_t)args[5]);
     uintptr_t native = _beginthreadex(NULL, 0, enter_child, child, 0, NULL);
     if (!native) {
@@ -632,11 +478,7 @@ static int64_t clone_thread(const uint64_t args[6]) {
         free(child);
         return -11;
     }
-#ifdef ELF_RUNTIME_X86_SHADOW
     __atomic_store_n(&child->host, (HANDLE)native, __ATOMIC_RELEASE); // closed as the thread exits
-#else
-    CloseHandle((HANDLE)native);
-#endif
     kernel_task_link(&child->guest.task); // under clone's locks; it can be interrupted now
     if (!SetEvent(ready)) ExitProcess(125);
     return tid;
@@ -711,21 +553,12 @@ static void open_descriptor_table(void) {
 // x86-64 worker of the shadow engine reads them (x86_shadow_configure): its mode, its instruction
 // policy, and the CPU the guest is shown (abi/cpu_model.h), which CPUID, XGETBV and the auxiliary
 // vector show. A named baseline is also the guest's instruction set, which the engine holds it to
-// (arch/x86_64/insn_isa.h). The trap rewriter runs guest code as it is: it has neither modes nor
-// policies, and shows only the host's CPU. NULL, or what failed.
+// (arch/x86_64/insn_isa.h). NULL, or what failed.
 static const char *configure_engine(const WindowsWorkerOptions *options) {
-#ifdef ELF_RUNTIME_X86_SHADOW
     return x86_shadow_configure(options->engine, options->insn_policy, options->cpu, &worker.mode, &worker.policy,
                                 &worker.cpu);
-#else
-    if (options->engine || options->insn_policy) return "--engine and --insn-policy need the shadow engine (elfrun-shadow)";
-    if (options->cpu && guest_cpu_baseline_parse(GUEST_X86_64, options->cpu) != GUEST_CPU_HOST)
-        return "a CPU baseline needs the shadow engine (elfrun-shadow)";
-    return guest_cpu_model_default(GUEST_X86_64, &worker.cpu) ? "cannot read the host CPU's features" : NULL;
-#endif
 }
 
-#ifdef ELF_RUNTIME_X86_SHADOW
 // The AOT engine's translation of the program that runs now, its interpreter and the vDSO, as they
 // start (x86_shadow_translate_image), from the cache when it has them. Called with no lock held: the
 // engine takes the address space's. The images stay in worker.images for fork children.
@@ -744,7 +577,6 @@ static void translate_program(void) {
         guest_vdso_code_image(worker.image.vdso, worker.image.memory.page_size, &worker.images[worker.image_count++]);
     for (size_t index = 0; index < worker.image_count; ++index) x86_shadow_translate_image(&worker.images[index]);
 }
-#endif
 
 // ---- fork ---------------------------------------------------------------------------------------
 //
@@ -762,11 +594,9 @@ typedef struct {
     int32_t pid;        // the child's guest pid
     uint32_t trace, stats, trace_mask;
     GuestCpuModel cpu;
-#ifdef ELF_RUNTIME_X86_SHADOW
     X86InsnPolicy policy;
     uint32_t mode;
     uint64_t cache; // the content cache's directory, inherited
-#endif
     uint64_t processes; // the process table's section, inherited (windows/children.h)
     uint64_t brk_start, brk, vdso, vdso_sigreturn;
     int64_t clock_offset; // the instance's (core/clock.h), which a restore may have set
@@ -827,7 +657,6 @@ static void close_file_copies(ForkFile *files, size_t count) {
     free(files);
 }
 
-#ifdef ELF_RUNTIME_X86_SHADOW
 // The program's code images, for the child to load from the cache (adopt_images): each one's
 // start, end and entry count, and then its entries. NULL without memory; else free it once the
 // child has started.
@@ -866,7 +695,6 @@ static void adopt_images(const WindowsSnapshotView *view) {
     }
     for (size_t index = 0; index < worker.image_count; ++index) x86_shadow_load_image(&worker.images[index]);
 }
-#endif
 
 // Starts guest process `pid`, a process that is this one but for its thread: `regs`, its TLS and
 // its tid words. Returns its Windows process id, its host identity, or a negative errno.
@@ -877,9 +705,7 @@ static int64_t spawn_child(KernelTask *task, int32_t pid, const GuestContext *re
     process = (ForkProcess){
         .pid = pid, .processes = (uintptr_t)windows_process_table_section(), .trace = (uint32_t)worker.trace,
         .stats = (uint32_t)worker.stats, .cpu = worker.cpu,
-#ifdef ELF_RUNTIME_X86_SHADOW
         .policy = worker.policy, .mode = worker.mode, .cache = (uintptr_t)worker.cache,
-#endif
         .trace_mask = linux_trace_mask(),
         .brk_start = worker.image.brk_start, .brk = worker.image.brk, .vdso = worker.image.vdso.value,
         .vdso_sigreturn = worker.process.vdso_sigreturn, .clock_offset = kernel_clock_offset_ns(),
@@ -943,13 +769,11 @@ static int64_t spawn_child(KernelTask *task, int32_t pid, const GuestContext *re
         error = windows_snapshot_add(snapshot, PART_EGRESS, worker.egress_setting, strlen(worker.egress_setting) + 1);
     if (!error && worker.dns_setting)
         error = windows_snapshot_add(snapshot, PART_DNS, worker.dns_setting, strlen(worker.dns_setting) + 1);
-#ifdef ELF_RUNTIME_X86_SHADOW
     size_t images_size = 0;
     uint64_t *images = error ? NULL : image_words(&images_size);
     if (!error && !images) error = -LINUX_ENOMEM;
     if (!error && worker.cache != INVALID_HANDLE_VALUE) error = windows_snapshot_inherit(snapshot, worker.cache);
     if (!error && images_size) error = windows_snapshot_add(snapshot, PART_IMAGES, images, images_size);
-#endif
     if (!error) error = windows_snapshot_add(snapshot, PART_PROCESS, &process, sizeof(process));
     if (!error) error = windows_snapshot_add(snapshot, PART_THREAD, &thread, sizeof(thread));
     if (!error) error = windows_snapshot_add(snapshot, PART_FILES, files, file_count * sizeof(*files));
@@ -971,9 +795,7 @@ static int64_t spawn_child(KernelTask *task, int32_t pid, const GuestContext *re
     if (files) close_file_copies(files, file_count);
     if (process.executable_inherited) CloseHandle((HANDLE)(uintptr_t)process.executable.handle);
     windows_snapshot_free(snapshot);
-#ifdef ELF_RUNTIME_X86_SHADOW
     free(images);
-#endif
     free(argv);
     free(allocations);
     return error ? error : host;
@@ -1104,18 +926,16 @@ static const char *restore_fork(const WindowsSnapshotView *view, const ForkThrea
     if (!process || size != sizeof(*process)) return "fork snapshot without its process";
     *thread = windows_snapshot_find(view, PART_THREAD, &size);
     if (!*thread || size != sizeof(**thread)) return "fork snapshot without its thread";
-    if (windows_snapshot_restore_memory(view, &worker.image.memory, protection))
+    if (windows_snapshot_restore_memory(view, &worker.image.memory, windows_image_data_protection))
         return "an address of the parent is taken in the child";
 
     worker.trace = (int)process->trace;
     worker.stats = (int)process->stats;
     linux_trace_set_mask(process->trace_mask);
     worker.cpu = process->cpu;
-#ifdef ELF_RUNTIME_X86_SHADOW
     worker.policy = process->policy;
     worker.mode = (X86ShadowMode)process->mode;
     worker.cache = process->cache ? (HANDLE)(uintptr_t)process->cache : INVALID_HANDLE_VALUE;
-#endif
     worker.image.brk_start = process->brk_start;
     worker.image.brk = process->brk;
     worker.image.vdso = (GuestAddress){process->vdso};
@@ -1127,7 +947,7 @@ static const char *restore_fork(const WindowsSnapshotView *view, const ForkThrea
                                                  .size = (size_t)process->mapped[index].size};
     const WindowsAllocationRecord *allocations = windows_snapshot_find(view, PART_ALLOCATIONS, &size);
     if (allocations && windows_allocations_adopt(allocations, size / sizeof(*allocations), &worker.image.memory,
-                                                 protection, &worker.image.allocations))
+                                                 windows_image_data_protection, &worker.image.allocations))
         return "a shared mapping of the parent cannot be mapped in the child";
 
     open_descriptor_table();
@@ -1268,9 +1088,7 @@ static const GuestHost windows_host = {
 };
 
 static void dump_shadow_stats_if_enabled(void) {
-#ifdef ELF_RUNTIME_X86_SHADOW
     if (worker.stats) x86_shadow_print_stats();
-#endif
 }
 
 // The guest process ends with exit status `status`: the table hears it first (windows/children.h).
@@ -1303,9 +1121,7 @@ static _Noreturn void exit_guest_thread(unsigned status) {
         // The initial guest stack is mapped on this thread until the process ends.
         for (;;) Sleep(INFINITE);
     }
-#ifdef ELF_RUNTIME_X86_SHADOW
     CloseHandle(thread->host); // out of the thread list and the registry: no kick uses it any more
-#endif
     free(thread);
     _endthreadex(status);
     abort(); // _endthreadex does not return
@@ -1314,13 +1130,7 @@ static _Noreturn void exit_guest_thread(unsigned status) {
 // Whether munmap ends the thread: musl's __unmapself unmaps the thread's own stack, then issues
 // exit(0) without touching it.
 static int unmap_exits_thread(const GuestSyscall *call, const GuestContext *regs) {
-#ifdef ELF_RUNTIME_X86_SHADOW
     static const unsigned char tail[] = {0x48, 0x31, 0xff, 0xb8, 0x3c, 0, 0, 0, 0x0f, 0x05};
-#else
-    // The rewritten syscall traps (ud2): a second trap would need that stack, so the verified
-    // tail ends here.
-    static const unsigned char tail[] = {0x48, 0x31, 0xff, 0xb8, 0x3c, 0, 0, 0, 0x0f, 0x0b};
-#endif
     size_t mask = worker.image.memory.page_size - 1;
     size_t size = (call->args[1] + mask) & ~mask;
     return regs->rsp - call->args[0] < size && mapped(regs->rip, sizeof(tail), GUEST_READ | GUEST_EXEC) &&
@@ -1364,7 +1174,6 @@ static int handle_syscall(GuestContext *regs) {
     return replaced;
 }
 
-#ifdef ELF_RUNTIME_X86_SHADOW
 uintptr_t x86_64_shadow_handle_syscall(X86ThreadState *state, uint64_t next_rip) {
     InterlockedExchange(&active->in_host, 1);
     state->saved_rip = next_rip;
@@ -1377,196 +1186,6 @@ uintptr_t x86_64_shadow_handle_syscall(X86ThreadState *state, uint64_t next_rip)
     InterlockedExchange(&active->in_host, 0);
     return pc;
 }
-#else
-// The legacy XSAVE area of CONTEXT, with an XSAVE header after it for the signal frame: x87 and
-// SSE state only.
-enum { CONTEXT_XSAVE_BYTES = 576 };
-
-static void save_context(GuestContext *regs, const CONTEXT *context, unsigned char *xsave) {
-    *regs = (GuestContext){
-        .r8 = context->R8, .r9 = context->R9, .r10 = context->R10, .r11 = context->R11,
-        .r12 = context->R12, .r13 = context->R13, .r14 = context->R14, .r15 = context->R15,
-        .rdi = context->Rdi, .rsi = context->Rsi, .rbp = context->Rbp, .rbx = context->Rbx,
-        .rdx = context->Rdx, .rax = context->Rax, .rcx = context->Rcx, .rsp = context->Rsp,
-        .rip = context->Rip, .rflags = context->EFlags,
-        .xsave = xsave, .xsave_size = CONTEXT_XSAVE_BYTES, .xsave_features = 3,
-    };
-    memset(xsave, 0, CONTEXT_XSAVE_BYTES);
-    memcpy(xsave, &context->FltSave, sizeof(context->FltSave));
-    xsave[512] = 3; // XSTATE_BV: x87 and SSE
-}
-
-static void load_context(CONTEXT *context, const GuestContext *regs) {
-    context->R8 = regs->r8, context->R9 = regs->r9, context->R10 = regs->r10, context->R11 = regs->r11;
-    context->R12 = regs->r12, context->R13 = regs->r13, context->R14 = regs->r14, context->R15 = regs->r15;
-    context->Rdi = regs->rdi, context->Rsi = regs->rsi, context->Rbp = regs->rbp, context->Rbx = regs->rbx;
-    context->Rdx = regs->rdx, context->Rax = regs->rax, context->Rcx = regs->rcx, context->Rsp = regs->rsp;
-    context->Rip = regs->rip;
-    context->EFlags = (DWORD)regs->rflags;
-    memcpy(&context->FltSave, regs->xsave, sizeof(context->FltSave));
-}
-
-static void dispatch(void) {
-    CONTEXT *context = &active->saved;
-    _Alignas(64) unsigned char xsave[CONTEXT_XSAVE_BYTES];
-    GuestContext regs;
-    save_context(&regs, context, xsave);
-    if (!handle_syscall(&regs)) load_context(context, &regs);
-    active->running = 1;
-    RtlRestoreContext(&active->saved, NULL);
-    ExitProcess(125);
-}
-
-static uint64_t *integer_register(CONTEXT *regs, unsigned index) {
-    static const size_t offsets[] = {
-        offsetof(CONTEXT, Rax), offsetof(CONTEXT, Rcx), offsetof(CONTEXT, Rdx), offsetof(CONTEXT, Rbx),
-        offsetof(CONTEXT, Rsp), offsetof(CONTEXT, Rbp), offsetof(CONTEXT, Rsi), offsetof(CONTEXT, Rdi),
-        offsetof(CONTEXT, R8), offsetof(CONTEXT, R9), offsetof(CONTEXT, R10), offsetof(CONTEXT, R11),
-        offsetof(CONTEXT, R12), offsetof(CONTEXT, R13), offsetof(CONTEXT, R14), offsetof(CONTEXT, R15),
-        offsetof(CONTEXT, Rip),
-    };
-    return (void *)((unsigned char *)regs + offsets[index]);
-}
-
-static void store_register(uint64_t *reg, uint64_t value, unsigned width, int high_byte) {
-    if (width == 8) *reg = value;
-    else if (width == 4) *reg = (uint32_t)value;
-    else memcpy((unsigned char *)reg + high_byte, &value, width);
-}
-
-static void emulate_fs(CONTEXT *regs, const TrapSite *trap) {
-    uint64_t address = active->fs_base + (uint64_t)(int64_t)trap->displacement;
-    if (trap->base >= 0) address += *integer_register(regs, trap->base);
-    if (trap->index >= 0) address += *integer_register(regs, trap->index) * trap->scale;
-    int writing = trap->operands & FS_MEMORY_DESTINATION;
-    int high_byte = !!(trap->operands & FS_HIGH_BYTE);
-    unsigned required = writing && trap->kind != TRAP_FS_CMP ? GUEST_WRITE : GUEST_READ;
-    if (!user_base(address) || !mapped(address, trap->width, required)) {
-        if (worker.trace) fprintf(stderr, "linux invalid FS address %#llx at %#llx\n", address, trap->address);
-        ExitProcess(139);
-    }
-    uint64_t *reg = integer_register(regs, trap->reg);
-    void *memory = (void *)(uintptr_t)address;
-    if (trap->kind == TRAP_FS_MOVUPS) {
-        memcpy(memory, &regs->FltSave.XmmRegisters[trap->reg], trap->width);
-        return;
-    }
-    uint64_t value = 0, operand = high_byte ? *reg >> 8 : *reg;
-    if (trap->operands & FS_IMMEDIATE) operand = trap->immediate;
-    if (trap->kind == TRAP_FS_XCHG) {
-        switch (trap->width) {
-        case 1: value = __atomic_exchange_n((uint8_t *)memory, operand, __ATOMIC_SEQ_CST); break;
-        case 2: value = __atomic_exchange_n((uint16_t *)memory, operand, __ATOMIC_SEQ_CST); break;
-        case 4: value = __atomic_exchange_n((uint32_t *)memory, operand, __ATOMIC_SEQ_CST); break;
-        case 8: value = __atomic_exchange_n((uint64_t *)memory, operand, __ATOMIC_SEQ_CST); break;
-        }
-        store_register(reg, value, trap->width, high_byte);
-        return;
-    }
-    if (trap->kind == TRAP_FS_MOVE && writing) {
-        memcpy(memory, &operand, trap->width);
-        return;
-    }
-    memcpy(&value, memory, trap->width);
-    if (trap->kind == TRAP_FS_MOVE) {
-        store_register(reg, value, trap->destination_width, high_byte);
-        return;
-    }
-    if (trap->kind == TRAP_FS_MOVHPS) {
-        regs->FltSave.XmmRegisters[trap->reg].High = value;
-        return;
-    }
-    if (trap->kind == TRAP_FS_TEST) {
-        unsigned byte = (uint8_t)(operand & value);
-        const DWORD test_flags = 0x8c5; // CF, PF, ZF, SF and OF
-        DWORD result_flags = (byte ? 0 : 0x40) | (byte & 0x80) |
-                             (__builtin_parity(byte) ? 0 : 0x4);
-        regs->EFlags = (regs->EFlags & ~test_flags) | result_flags;
-        return;
-    }
-    uint64_t result = writing ? value : operand;
-    uint64_t rhs = writing ? operand : value;
-    if (trap->kind == TRAP_FS_INC) rhs = 1;
-    uint64_t flags = 0;
-#define FS_ARITHMETIC(suffix, part)                                                           \
-    if (trap->kind == TRAP_FS_ADD || trap->kind == TRAP_FS_INC)                                 \
-        __asm__ volatile("add" suffix " %" part "2, %" part "0; pushfq; popq %1"              \
-                         : "+r"(result), "=&r"(flags) : "r"(rhs) : "cc", "memory");          \
-    else                                                                                       \
-        __asm__ volatile("sub" suffix " %" part "2, %" part "0; pushfq; popq %1"              \
-                         : "+r"(result), "=&r"(flags) : "r"(rhs) : "cc", "memory");
-    switch (trap->width) {
-    case 1: FS_ARITHMETIC("b", "b"); break;
-    case 2: FS_ARITHMETIC("w", "w"); break;
-    case 4: FS_ARITHMETIC("l", "k"); break;
-    case 8: FS_ARITHMETIC("q", "q"); break;
-    }
-#undef FS_ARITHMETIC
-    const DWORD arithmetic_flags = trap->kind == TRAP_FS_INC ? 0x8d4 : 0x8d5;
-    regs->EFlags = (regs->EFlags & ~arithmetic_flags) | ((DWORD)flags & arithmetic_flags);
-    if (trap->kind != TRAP_FS_CMP) {
-        if (writing) memcpy(memory, &result, trap->width);
-        else store_register(reg, result, trap->width, high_byte);
-    }
-}
-
-static const TrapSite *find_trap(uintptr_t pc) {
-    static const TrapSite vdso_syscall = {.kind = TRAP_SYSCALL, .length = 2};
-    if (guest_vdso_trap(worker.image.vdso, GUEST_X86_64, pc)) return &vdso_syscall;
-    for (size_t index = 0; index < worker.image.mapped_count; ++index) {
-        const WindowsMappedElf *elf = &worker.image.mapped[index];
-        uintptr_t base = (uintptr_t)elf->base;
-        if (pc < base || pc - base >= elf->size) continue;
-        uint64_t address = pc - base + elf->low;
-        const RewriteProfile *profile = elf->accepted; // accept_profiled
-        size_t low = 0, high = profile->count;
-        while (low < high) {
-            size_t middle = low + (high - low) / 2;
-            const TrapSite *trap = &profile->sites[middle];
-            if (trap->address == address) return trap;
-            if (trap->address < address) low = middle + 1;
-            else high = middle;
-        }
-    }
-    return NULL;
-}
-
-static LONG WINAPI handle_trap(EXCEPTION_POINTERS *exception) {
-    WindowsThread *thread = active;
-    if (!thread || !thread->running ||
-        exception->ExceptionRecord->ExceptionCode != EXCEPTION_ILLEGAL_INSTRUCTION)
-        return EXCEPTION_CONTINUE_SEARCH;
-    CONTEXT *regs = exception->ContextRecord;
-    uintptr_t pc = (uintptr_t)exception->ExceptionRecord->ExceptionAddress;
-    if (regs->Rip != pc) return EXCEPTION_CONTINUE_SEARCH;
-    kernel_rwlock_read_lock(&worker.process.locks.mm);
-    const TrapSite *trap = find_trap(pc);
-    if (!trap) {
-        kernel_rwlock_read_unlock(&worker.process.locks.mm);
-        return EXCEPTION_CONTINUE_SEARCH;
-    }
-    thread->running = 0;
-    if (trap->kind != TRAP_SYSCALL) {
-        regs->Rip = pc + trap->length;
-        regs->EFlags &= ~0x10000u;
-        emulate_fs(regs, trap);
-        kernel_rwlock_read_unlock(&worker.process.locks.mm);
-        thread->running = 1;
-        return EXCEPTION_CONTINUE_EXECUTION;
-    }
-    kernel_rwlock_read_unlock(&worker.process.locks.mm);
-    thread->saved = *regs;
-    thread->saved.ContextFlags = CONTEXT_FULL;
-    thread->saved.Rip = pc + trap->length;
-    thread->saved.EFlags &= ~0x10000u; // RF is supplied by the exception machinery.
-    thread->saved.Rcx = pc + 2;
-    thread->saved.R11 = thread->saved.EFlags;
-    regs->Rip = (uintptr_t)dispatch;
-    regs->Rsp = thread->dispatch_sp;
-    regs->EFlags &= ~0x10500u; // Clear RF, TF and DF before entering Win64 C code.
-    return EXCEPTION_CONTINUE_EXECUTION;
-}
-#endif
 
 // The process and its first thread, as a guest program starts (start_guest) or a fork child
 // (windows_run_fork) does: worker.process is filled in, and its locks start here, in fine mode
@@ -1584,7 +1203,6 @@ static int open_process(unsigned char *dispatch_end) {
 
 // Starts the engine: 0, or the worker's failure.
 static int start_engine(void) {
-#ifdef ELF_RUNTIME_X86_SHADOW
     const X86ShadowHost shadow_host = {
         .memory = &worker.image.memory,
         .allocate_code = shadow_allocate_code,
@@ -1608,23 +1226,14 @@ static int start_engine(void) {
                          THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT, FALSE, 0))
         return reject("cannot open the guest's first thread");
     windows_threads_set_kick(kick_thread);
-#else
-    if (!AddVectoredExceptionHandler(1, handle_trap)) return reject("cannot register guest exception handler");
-    RtlCaptureContext(&worker.initial);
-#endif
     return 0;
 }
 
 // Runs the guest on the first thread, from the registers it was given. Returns only if it cannot.
 static int enter_guest(void) {
-    active->running = 1;
-#ifdef ELF_RUNTIME_X86_SHADOW
     uintptr_t shadow_pc = x86_shadow_lookup_or_translate(active->shadow.saved_rip);
     InterlockedExchange(&active->in_host, 0); // the entry passes the safe-point check
     x86_64_shadow_enter_asm(&active->shadow, shadow_pc);
-#else
-    RtlRestoreContext(&active->saved, NULL);
-#endif
     return reject("guest context did not take control");
 }
 
@@ -1640,7 +1249,6 @@ static int enter_guest(void) {
 // engine, which steers a thread running guest code to a safe point and starts one at any
 // instruction.
 
-#ifdef ELF_RUNTIME_X86_SHADOW
 static WindowsThread *thread_of(KernelTask *task) {
     WindowsGuestThread *guest = (WindowsGuestThread *)((char *)task - offsetof(WindowsGuestThread, task));
     return (WindowsThread *)((char *)guest - offsetof(WindowsThread, guest));
@@ -1690,21 +1298,14 @@ static void resume_after_snapshot(int end) {
 }
 
 static const WindowsControlHost control_host = {.take = take_snapshot, .resume = resume_after_snapshot};
-#endif
 
 // Answers the control channel the launcher handed over (`--control`), once the process runs.
 static int start_control(HANDLE pipe) {
     if (pipe == INVALID_HANDLE_VALUE) return 0;
-#ifdef ELF_RUNTIME_X86_SHADOW
     if (windows_control_start(pipe, &control_host)) return reject("cannot start the control channel");
     return 0;
-#else
-    CloseHandle(pipe);
-    return reject("a control channel needs the shadow engine (elfrun-shadow)");
-#endif
 }
 
-#ifdef ELF_RUNTIME_X86_SHADOW
 // The threads of the process being restored, main_thread first, each with the registers its
 // snapshot recorded until the engine runs and it can take them (restore_guest).
 static struct {
@@ -1858,24 +1459,17 @@ static int restore_guest(const WindowsWorkerOptions *options) {
     if ((error = start_control(options->control))) return error;
     return enter_guest();
 }
-#endif
 
 // Runs worker.program, prepared, as the first program of the first process of the instance
 // `options` name. Returns only if it cannot.
 static int start_guest(const WindowsWorkerOptions *options) {
     _Alignas(16) unsigned char dispatch_stack[DISPATCH_STACK_BYTES];
-#ifdef ELF_RUNTIME_X86_SHADOW
     // The guest's stack is memory of its own, which a fork child can have at the same address:
     // the Windows thread's stack is where the child's own thread stack is.
     // It is the first guest memory, which the layout (core/mm.h) puts at the top of the arena.
     unsigned char *guest_stack = windows_guest_alloc(&worker.image.memory, 0, GUEST_STACK_BYTES,
                                                      MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     if (!guest_stack) return reject("cannot allocate the guest stack");
-#else
-    // In the Windows thread's reserved stack: exception dispatch uses guest RSP before the
-    // handler can switch to an ordinary Win64 frame. A fork child cannot have it there.
-    _Alignas(16) unsigned char guest_stack[GUEST_STACK_BYTES];
-#endif
     GuestMemory *memory = &worker.image.memory;
     memory->stack = (GuestRegion){{(uintptr_t)guest_stack}, GUEST_STACK_BYTES, GUEST_READ | GUEST_WRITE};
     GuestAddress entry, sp;
@@ -1888,12 +1482,8 @@ static int start_guest(const WindowsWorkerOptions *options) {
     if ((error = open_process(dispatch_stack + sizeof(dispatch_stack)))) return error;
     if ((error = start_engine())) return error;
     if ((error = start_control(options->control))) return error;
-#ifdef ELF_RUNTIME_X86_SHADOW
     translate_program();
     set_entry_state(&active->shadow, entry, sp);
-#else
-    set_entry_context(&active->saved, entry, sp);
-#endif
     return enter_guest();
 }
 
@@ -1917,29 +1507,19 @@ int windows_run_fork(HANDLE section) {
         __atomic_store_n((uint32_t *)(uintptr_t)thread->set_tid, (uint32_t)worker.process.pid, __ATOMIC_RELEASE);
     active->fs_base = thread->fs_base;
     if ((error = start_engine())) return error;
-#ifdef ELF_RUNTIME_X86_SHADOW
     adopt_images(&view);
-#endif
     GuestContext regs = thread->regs;
     regs.xsave = (unsigned char *)thread->xsave;
-#ifdef ELF_RUNTIME_X86_SHADOW
     set_entry_state(&active->shadow, (GuestAddress){regs.rip}, (GuestAddress){regs.rsp});
     x86_shadow_load_context(&active->shadow, &regs);
     memcpy(x86_xsave_area(&active->shadow), thread->xsave, X86_XSAVE_BYTES);
     active->shadow.fs_base = thread->fs_base;
-#else
-    set_entry_context(&active->saved, (GuestAddress){regs.rip}, (GuestAddress){regs.rsp});
-    load_context(&active->saved, &regs);
-#endif
     windows_snapshot_close(&view);
     return enter_guest();
 }
 
 int windows_run_worker(const WindowsWorkerOptions *options) {
     int restoring = options->snapshot != INVALID_HANDLE_VALUE;
-#ifndef ELF_RUNTIME_X86_SHADOW
-    if (restoring) return reject("restoring a snapshot needs the shadow engine (elfrun-shadow)");
-#endif
     if (!restoring && !options->argc) return reject("worker requires a guest program");
     if (options->instance == INVALID_HANDLE_VALUE || !options->broker) return reject("worker requires its instance");
 #ifdef ELF_RUNTIME_ENGINE_TEST
@@ -1954,9 +1534,7 @@ int windows_run_worker(const WindowsWorkerOptions *options) {
     const char *setting_error = configure_egress(options->egress, options->dns);
     if (!setting_error) setting_error = configure_engine(options);
     if (setting_error) return reject(setting_error);
-#ifdef ELF_RUNTIME_X86_SHADOW
     worker.cache = options->cache;
-#endif
     kernel_futex_init(&worker.futex);
     const char *page_error = windows_image_set_page_size(&worker.image, &guest_abi_x86_64);
     if (page_error) return reject(page_error);
@@ -1965,10 +1543,8 @@ int windows_run_worker(const WindowsWorkerOptions *options) {
     open_descriptor_table();
     if (!failure) failure = mount_file_systems();
     if (failure) return reject(failure);
-#ifdef ELF_RUNTIME_X86_SHADOW
     // The snapshot has the descriptors, the standard streams among them.
     if (restoring) return restore_guest(options);
-#endif
     if (windows_files_install_standard(&worker.files, &kernel_block_hooks))
         return reject("cannot duplicate worker standard streams");
 

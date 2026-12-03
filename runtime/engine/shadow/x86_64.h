@@ -234,6 +234,7 @@ typedef struct {
     uint64_t direct_patches;
     uint64_t invalidations;
     uint64_t write_watch_faults;
+    uint64_t shared_code_drops; // a write or a change of memory dropped all code of shared mappings
     uint64_t shadow_bytes_used; // code and cells in the banks
     uint64_t traps;
     uint64_t images;           // installed: translated ahead of time or loaded from the cache

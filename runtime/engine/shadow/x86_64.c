@@ -18,6 +18,8 @@ enum {
     X86_WATCH_BUCKETS = 1u << 12,    // 4096 hash buckets for RWX write-watch pages
 };
 
+enum { SHARED_NONE, SHARED_ARMED, SHARED_DROPPED };
+
 typedef struct X86Block {
     uint64_t guest_rip;
     size_t guest_bytes;
@@ -78,6 +80,16 @@ static struct {
     // watch or a change of the page (invalidate_range_locked) takes a page out.
     uint64_t released[16];
     size_t released_next;
+    // Shared code: blocks translated from a shared executable mapping, which another mapping of
+    // the same object may write at another address (a dual-mapped JIT writes through an RW view
+    // and runs an RX one). The engine does not know which mappings share an object, so while it
+    // holds such blocks (SHARED_ARMED) every writable shared mapping is write-protected, and a
+    // write to one, or any change of guest memory, drops all of shared code (drop_shared_locked).
+    // `shared` holds the shared mappings as they were when it was armed; after a write dropped it
+    // (SHARED_DROPPED) it still tells a write another thread made at the same time to retry.
+    GuestRegion *shared;
+    size_t shared_count;
+    int shared_state;
     uint64_t min_block_rip;
     uint64_t max_block_end;
     LoadedImage *images;
@@ -443,13 +455,11 @@ int x86_shadow_init(const X86ShadowHost *host) {
         .invalidate = invalidate_range,
         .host_block = no_op,
         .host_unblock = no_op,
-        .translates_all = 1,
     };
     static const ExecHooks ahead_of_time_hooks = {
         .invalidate = invalidate_range,
         .host_block = no_op,
         .host_unblock = no_op,
-        .translates_all = 1,
         .image_mapped = x86_shadow_image_mapped,
         .image_machine = GUEST_X86_64,
     };
@@ -568,6 +578,62 @@ static X86TranslateRequest block_request(size_t bank_idx, uintptr_t shadow_base,
                               (const unsigned char *)(uintptr_t)guest_rip, avail, immutable);
 }
 
+static void invalidate_range_locked(uint64_t start, uint64_t size);
+
+static void protect_pages(GuestRegion region, int writable) {
+    for (uint64_t page = region.start.value; page - region.start.value < region.size; page += X86_PAGE_SIZE)
+        engine.host.protect_page(page, writable);
+}
+
+// Shared code is about to be translated: write-protects every writable shared mapping, unless
+// that is done already. 0, or -1 without memory for the list.
+//
+// Mirror: macos/fixed_native.c arm_shared_locked; the same scheme on the aarch64 engine.
+static int arm_shared_locked(void) {
+    if (engine.shared_state == SHARED_ARMED) return 0;
+    const GuestMemory *memory = engine.host.memory;
+    size_t count = 0;
+    for (size_t i = 0; i < memory->region_count; ++i) count += !!(memory->regions[i].permissions & GUEST_SHARED);
+    GuestRegion *list = realloc(engine.shared, count * sizeof(*list));
+    if (!list) return -1;
+    engine.shared = list;
+    engine.shared_count = 0;
+    for (size_t i = 0; i < memory->region_count; ++i) {
+        GuestRegion region = memory->regions[i];
+        if (!(region.permissions & GUEST_SHARED)) continue;
+        list[engine.shared_count++] = region;
+        if (region.permissions & GUEST_WRITE) protect_pages(region, 0);
+    }
+    __atomic_store_n(&engine.shared_state, SHARED_ARMED, __ATOMIC_RELEASE);
+    return 0;
+}
+
+// Makes the writable shared mappings writable again and drops every block of shared code.
+// `keep`: the list stays, to retry writes that faulted at the same time (a write dropped it);
+// otherwise guest memory is about to change and the list goes.
+static void drop_shared_locked(int keep) {
+    if (engine.shared_state == SHARED_ARMED) {
+        for (size_t i = 0; i < engine.shared_count; ++i)
+            if (engine.shared[i].permissions & GUEST_WRITE) protect_pages(engine.shared[i], 1);
+        for (size_t i = 0; i < engine.shared_count; ++i)
+            if (engine.shared[i].permissions & GUEST_EXEC)
+                invalidate_range_locked(engine.shared[i].start.value, engine.shared[i].size);
+        ++engine.stats.shared_code_drops;
+    }
+    if (!keep) engine.shared_count = 0;
+    __atomic_store_n(&engine.shared_state, keep && engine.shared_count ? SHARED_DROPPED : SHARED_NONE,
+                     __ATOMIC_RELEASE);
+}
+
+// Whether `address` is in a writable shared mapping of the list.
+static int in_shared_locked(uint64_t address) {
+    for (size_t i = 0; i < engine.shared_count; ++i) {
+        GuestRegion region = engine.shared[i];
+        if ((region.permissions & GUEST_WRITE) && address - region.start.value < region.size) return 1;
+    }
+    return 0;
+}
+
 // Translates the block at guest_rip into the newest bank whose home is nearest it, or into a new
 // bank next to that one when it has no room.
 static X86Block *translate(uint64_t guest_rip) {
@@ -577,7 +643,9 @@ static X86Block *translate(uint64_t guest_rip) {
     size_t avail = 0;
     unsigned perms = 0;
     if (!exec_region(guest_rip, &avail, &perms)) return NULL;
-    int immutable = !(perms & GUEST_WRITE);
+    // Shared code can change through another mapping, so it is never immutable.
+    int immutable = !(perms & (GUEST_WRITE | GUEST_SHARED));
+    if ((perms & GUEST_SHARED) && arm_shared_locked()) return NULL;
     // The translator needs the block's address before it emits it: the end of the bank's code.
     if (!bank_fits(bank_idx, X86_MAX_BLOCK_BYTES, 8 * X86_MAX_BLOCK_CELLS)) return NULL;
     unsigned char *bank = engine.banks[bank_idx], *dst = bank + engine.bank_used[bank_idx];
@@ -600,7 +668,7 @@ static X86Block *translate(uint64_t guest_rip) {
     memcpy(dst, res.code, res.code_bytes);
     free(res.code);
 
-    if (!immutable) {
+    if (perms & GUEST_WRITE) {
         uint64_t p0 = guest_rip & ~(uint64_t)(X86_PAGE_SIZE - 1);
         uint64_t p1 = (guest_rip + res.guest_bytes - 1) & ~(uint64_t)(X86_PAGE_SIZE - 1);
         for (uint64_t p = p0; p <= p1; p += X86_PAGE_SIZE)
@@ -1061,6 +1129,12 @@ static int holds_code(uint64_t start, size_t size) {
 // write watches, comes from executable memory, so a change elsewhere, as most of a program's
 // mmap, munmap and mprotect are, leaves it alone without looking at its blocks.
 static void invalidate_range(uint64_t start, size_t size) {
+    // Any change may add or remove a mapping of the objects shared code comes from.
+    if (__atomic_load_n(&engine.shared_state, __ATOMIC_ACQUIRE) != SHARED_NONE) {
+        kernel_mutex_lock(&engine.lock);
+        drop_shared_locked(0);
+        kernel_mutex_unlock(&engine.lock);
+    }
     if (!holds_code(start, size)) return;
     kernel_mutex_lock(&engine.lock);
     invalidate_range_locked(start, size);
@@ -1092,6 +1166,8 @@ void x86_shadow_reset_all(void) {
     }
     engine.watched_count = 0;
     memset(engine.released, 0, sizeof(engine.released));
+    engine.shared_count = 0;
+    engine.shared_state = SHARED_NONE;
     engine.min_block_rip = 0;
     engine.max_block_end = 0;
     for (size_t i = 0; i < engine.bank_count; ++i) {
@@ -1105,6 +1181,12 @@ void x86_shadow_reset_all(void) {
 int x86_shadow_write_fault(uint64_t address) {
     uint64_t page = address & ~(uint64_t)(X86_PAGE_SIZE - 1);
     kernel_mutex_lock(&engine.lock);
+    if (engine.shared_state != SHARED_NONE && in_shared_locked(address)) {
+        // A write to a writable shared mapping (or a retry of one that faulted with it).
+        drop_shared_locked(1);
+        kernel_mutex_unlock(&engine.lock);
+        return 1;
+    }
     int watched = unwatch_page_locked(page);
     if (watched) {
         invalidate_range_locked(page, X86_PAGE_SIZE);
@@ -1130,13 +1212,14 @@ void x86_shadow_print_stats(void) {
     fprintf(stderr,
             "elfrun-x86-shadow: stats blocks=%llu images=%llu image_blocks=%llu image_hits=%llu image_stores=%llu "
             "image_mapped=%llu direct_patches=%llu invalidations=%llu "
-            "watch_faults=%llu traps=%llu lookups=%llu indirect_misses=%llu shadow_bytes=%llu "
+            "watch_faults=%llu shared_drops=%llu traps=%llu lookups=%llu indirect_misses=%llu shadow_bytes=%llu "
             "bank_reserved=%llu bank_committed=%llu metadata_bytes=%llu table_bytes=%llu\n",
             (unsigned long long)s.blocks_translated, (unsigned long long)s.images, (unsigned long long)s.image_blocks,
             (unsigned long long)s.image_cache_hits, (unsigned long long)s.image_cache_stores,
             (unsigned long long)s.image_bytes_mapped,
             (unsigned long long)s.direct_patches, (unsigned long long)s.invalidations,
-            (unsigned long long)s.write_watch_faults, (unsigned long long)s.traps, (unsigned long long)s.lookups,
+            (unsigned long long)s.write_watch_faults, (unsigned long long)s.shared_code_drops,
+            (unsigned long long)s.traps, (unsigned long long)s.lookups,
             (unsigned long long)s.indirect_misses, (unsigned long long)s.shadow_bytes_used,
             (unsigned long long)s.bank_bytes_reserved, (unsigned long long)s.bank_bytes_committed,
             (unsigned long long)s.metadata_bytes, (unsigned long long)sizeof(x86_shadow_table));

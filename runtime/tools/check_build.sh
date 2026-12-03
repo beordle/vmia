@@ -5,11 +5,9 @@
 #
 # A  core/ compiles with the host C compiler (Linux)
 # B  core/, display/, arch/aarch64/ and macos/ compile for aarch64-macos (zig)
-# C  Windows x64 shadow worker links (zig)
+# C  Windows x64 worker links (zig)
 # D  Windows ARM64 worker links (zig)
-# F  Windows x64 static-profile worker (windows/build.py) links (zig)
 # G  macOS worker and launcher link (zig; unsigned, catches missing symbols)
-# H  macOS worker compiles with every build-time profile option of the native engine (zig)
 # E  core/ unit tests build and pass (host C compiler)
 # W  Windows host layer tests (tests/windows) build (zig); tests/windows/run.sh also runs them under Wine
 # X  x86-64 and aarch64 translator (arch/*/) unit tests build and pass (host C compiler; x86-64
@@ -17,13 +15,13 @@
 #    arch/aarch64/ also runs on several emulated CPUs (zig builds it)
 # L  Linux x86-64 worker builds and runs guest programs with each engine (x86-64 Linux host; zig builds
 #    the guest programs). Skipped on other machines.
-# S  Windows x64 shadow worker runs the guest smoke test under wine (tools/wine_smoke.sh), with
+# S  Windows x64 worker runs the guest smoke test under wine (tools/wine_smoke.sh), with
 #    the failures tests/windows/smoke_expected_failures.txt lists, and the Windows host layer
 #    tests (tests/windows) run under wine. Skipped where wine is missing.
-# N  Windows x64 shadow worker sends guest sockets through a SOCKS5 server under wine
+# N  Windows x64 worker sends guest sockets through a SOCKS5 server under wine
 #    (tests/net/run.sh; L runs the same cases with the Linux worker). Skipped where wine or
 #    python3 is missing.
-# M  Snapshots cross hosts: the Linux x86-64 worker's go on in the Windows x64 shadow worker under
+# M  Snapshots cross hosts: the Linux x86-64 worker's go on in the Windows x64 worker under
 #    wine and the other way (tests/migrate/run.sh). Needs an x86-64 Linux host; skipped where wine
 #    is missing.
 #
@@ -41,11 +39,11 @@
 set -eu
 
 runtime=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-only=ABCDEFGHWXLSNM
+only=ABCDEGWXLSNM
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --only) only=$(printf '%s' "$2" | tr -d ', '); shift 2 ;;
-        -h|--help) sed -n '2,40p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,38p' "$0"; exit 0 ;;
         -*) printf 'unknown option: %s\n' "$1" >&2; exit 2 ;;
         *) break ;;
     esac
@@ -126,7 +124,7 @@ check_A() {
 check_B() {
     need_zig B || return 0
     files=$(ls "$runtime"/core/*.c "$runtime"/core/fs/*.c "$runtime"/core/fs/fuse/*.c "$runtime"/core/net/*.c "$runtime"/display/*.c "$runtime"/host/darwin/*.c "$runtime"/arch/aarch64/*.c "$runtime"/abi/aarch64/*.c "$runtime"/abi/*.c \
-               "$runtime"/arch/aarch64/*.S "$runtime"/macos/*.c "$runtime"/macos/*.S)
+               "$runtime"/arch/aarch64/*.S "$runtime"/macos/*.c)
     # shellcheck disable=SC2046
     set -- "$zig" cc -target aarch64-macos -std=c11 -O2 -Wall -Wextra -Werror -I "$runtime" \
         $(runtime_cflags "$runtime" host-darwin)
@@ -158,60 +156,13 @@ check_G() {
     if [ -z "$g_failed" ]; then pass G; else fail G "macOS link:$g_failed"; fi
 }
 
-check_H() {
-    need_zig H || return 0
-    # build.sh generates these headers from a real Alpine rootfs (macos/rewrite_x18.py). For a
-    # compile check, one placeholder entry per profile is enough; the layout constants match the
-    # generator's.
-    mkdir -p "$out/H"
-    {
-        echo 'enum { x18_stub_offset = 0x180000, x18_cell_offset = 0x7fc000, guest_stack_region = 0x200000 };'
-        echo 'enum { alpine_image_slot = 0x400000 };'
-        for name in busybox musl pthread_tls; do
-            echo "static const struct x18_site ${name}_sites[1];"
-            echo "static const uint32_t ${name}_stubs[1];"
-            echo "static const unsigned char ${name}_sha256[32];"
-        done
-        echo 'static const X18Profile musl_fixtures[] = { X18_PROFILE(pthread_tls) };'
-    } >"$out/H/alpine_profile.h"
-    placeholder_application() { # header libraries app...
-        header=$1 libraries=$2; shift 2
-        {
-            echo "static const LibraryProfile ${libraries}_libraries[1];"
-            for app in "$@"; do
-                echo "static const struct x18_site ${app}_sites[1];"
-                echo "static const uint32_t ${app}_stubs[1];"
-                echo "static const unsigned char ${app}_sha256[32];"
-                echo "static const ApplicationProfile ${app}_profile = { X18_PROFILE(${app}), 0, 0, 0, 0,"
-                echo "    ${libraries}_libraries, 1 };"
-            done
-        } >"$out/H/$header"
-    }
-    placeholder_application node_profile.h node node
-    placeholder_application python_profile.h python python
-    placeholder_application cli_profile.h cli rg tmux vim
-    placeholder_application install_tools_profile.h install_tools bash curl zstd
-    if [ -n "${MACOS_SDK:-}" ]; then sdk="-isysroot $MACOS_SDK"; else sdk="-isystem $runtime/tools/macos-sdk-stubs"; fi
-    # shellcheck disable=SC2046,SC2086
-    if "$zig" cc -target aarch64-macos -std=c11 -O2 -Wall -Wextra -Werror -I "$runtime" -I "$out/H" \
-            $(runtime_cflags "$runtime" host-darwin) $sdk \
-            -DELF_RUNTIME_ALPINE -DELF_RUNTIME_MUSL_FIXTURES -DELF_RUNTIME_NODE -DELF_RUNTIME_PYTHON \
-            -DELF_RUNTIME_CLI_TOOLS -DELF_RUNTIME_INSTALL_TOOLS -DELF_RUNTIME_INSTALL_ZSTD \
-            -c "$runtime/macos/worker.c" -o "$out/H/worker.o" >"$out/H.log" 2>&1; then
-        pass H
-    else
-        sed 's/^/    /' "$out/H.log" | head -n 30
-        fail H "macOS worker with build-time profiles"
-    fi
-}
-
 check_C() {
     need_zig C || return 0
-    if sh "$runtime/windows/build_x86_64_shadow.sh" "$out/C" --zig "$zig" >"$out/C.log" 2>&1; then
+    if sh "$runtime/windows/build_x86_64.sh" "$out/C" --zig "$zig" >"$out/C.log" 2>&1; then
         pass C
     else
         sed 's/^/    /' "$out/C.log" | tail -n 30
-        fail C "Windows x64 shadow worker"
+        fail C "Windows x64 worker"
     fi
 }
 
@@ -222,31 +173,6 @@ check_D() {
     else
         sed 's/^/    /' "$out/D.log" | tail -n 30
         fail D "Windows ARM64 worker"
-    fi
-}
-
-check_F() {
-    need_zig F || return 0
-    # windows/build.py generates static_profile.h from real ELFs, which needs objdump and the
-    # test fixtures. For a link check one empty profile is enough.
-    mkdir -p "$out/F"
-    cat >"$out/F/static_profile.h" <<'EOF'
-/* Placeholder used by tools/check_build.sh: no rewrite profiles. */
-static const unsigned char placeholder_sha256[32];
-static const TrapSite placeholder_sites[1];
-static const RewriteProfile profiles[] = {{placeholder_sha256, placeholder_sites, 0, 0}};
-EOF
-    sections="core host-win32 abi-x86_64 windows-common windows-x64"
-    files=$(runtime_sources "$runtime" $sections)
-    cflags=$(runtime_cflags "$runtime" $sections)
-    # shellcheck disable=SC2086 # one path per word; paths contain no spaces
-    if "$zig" cc -target x86_64-windows-gnu -municode -std=c11 -O2 -Wall -Wextra -Werror \
-            -Wl,--stack,4194304 -I "$out/F" -I "$runtime" $cflags $files \
-            -lbcrypt -luserenv -lole32 -ladvapi32 -lws2_32 -o "$out/F/elfrun.exe" >"$out/F.log" 2>&1; then
-        pass F
-    else
-        sed 's/^/    /' "$out/F.log" | tail -n 30
-        fail F "Windows x64 static-profile worker"
     fi
 }
 
@@ -317,8 +243,8 @@ check_N() {
     elif ! command -v python3 >/dev/null 2>&1; then
         skip N "python3 not found"
     elif need_zig N; then
-        if sh "$runtime/windows/build_x86_64_shadow.sh" "$out/N/build" --zig "$zig" --engine-test >"$out/N.log" 2>&1 &&
-                ZIG="$zig" sh "$runtime/../tests/net/run.sh" wine "$out/N/build/elfrun-shadow-engine-test.exe" \
+        if sh "$runtime/windows/build_x86_64.sh" "$out/N/build" --zig "$zig" --engine-test >"$out/N.log" 2>&1 &&
+                ZIG="$zig" sh "$runtime/../tests/net/run.sh" wine "$out/N/build/elfrun-engine-test.exe" \
                     "$out/N" >>"$out/N.log" 2>&1; then
             pass N
         else
@@ -392,8 +318,8 @@ report_stage() {
 }
 
 started=$(now)
-run_stage A B G H C D F E W X
-report_stage A B G H C D F E W X
+run_stage A B G C D E W X
+report_stage A B G C D E W X
 run_stage L S N M
 report_stage L S N M
 if [ -n "$failed" ]; then

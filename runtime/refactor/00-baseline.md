@@ -86,9 +86,9 @@ zig 自带的 macOS 头文件不含上面三个 SDK 头文件。**实际做法�
 
 **实际增加的检查。** 除上面四项外，脚本还有：
 
-- 检查 F：`windows/build.py` 那个静态 profile 版 worker 的链接检查。0.4 补全了它的源文件清单。它是 Windows x64 的 native 引擎，回归套件在用它，长期保留。生成 `static_profile.h` 需要 objdump 和测试 ELF，检查里用一个只含一条空记录的占位头文件。
+- 检查 F：`windows/build.py` 那个静态 profile 版 worker 的链接检查。0.4 补全了它的源文件清单。生成 `static_profile.h` 需要 objdump 和测试 ELF，检查里用一个只含一条空记录的占位头文件。**已删除：** 原地执行退役时这个 worker 随 Windows x64 模式 (i) 删除（[01-engines.md](01-engines.md)"退役的进度"）。
 - 检查 E：`tests/core/run.sh`，见 0.8。
-- 检查 H（阶段 1.1 加入）：用占位的 profile 头文件，在打开全部构建期 profile 开关（`ELF_RUNTIME_ALPINE`、`NODE`、`PYTHON`、`CLI_TOOLS`、`INSTALL_TOOLS`、`INSTALL_ZSTD`、`MUSL_FIXTURES`）的情况下编译 `macos/worker.c`。这是 native 引擎实际使用的配置，检查 B 只覆盖默认配置。
+- 检查 H（阶段 1.1 加入）：用占位的 profile 头文件，在打开全部构建期 profile 开关（`ELF_RUNTIME_ALPINE`、`NODE`、`PYTHON`、`CLI_TOOLS`、`INSTALL_TOOLS`、`INSTALL_ZSTD`、`MUSL_FIXTURES`）的情况下编译 `macos/worker.c`。这是 native 引擎实际使用的配置，检查 B 只覆盖默认配置。**已删除：** 构建期 profile 随 macOS 路径 1 删除（[01-engines.md](01-engines.md)"退役的进度"）。
 - 检查 L（Linux x86-64 原地引擎提前完成时加入，见 06-hosts.md 6.3）：`tests/linux/run.sh` 构建 `linux/` 的 worker，用 zig 把测试程序编成 musl 静态的 `ET_EXEC` 和静态 PIE，先在宿主内核上原生运行确认预期，再经 worker 运行。只在 x86-64 Linux 上执行，其他机器上报告"skipped"。
 
 已知失败登记在脚本开头的 `known_failures` 里，每条写明原因。某个已知失败的文件开始能编译时，检查会报错，提醒把它从名单里删掉，免得名单过时。
@@ -129,6 +129,8 @@ zig 自带的 macOS 头文件不含上面三个 SDK 头文件。**实际做法�
 **为什么 `build.py` 不能直接删。** 它还负责三件套件依赖的事：构建测试用的 ELF（186-221 行）、打包 rootfs 镜像 `*-rootfs.bin`（132-157、235、243、252 行）、生成 `static_profile.h`。`suite.py` 通过 `--windows-dir` 使用这些产物，并且只运行 `elfrun.exe` 或 `elfrun-engine-test.exe`（`suite.py:1206-1212`），从不运行影子引擎的可执行文件。
 
 **完成标准。** 仓库里只有 `sources.txt` 一处列出 `core/*.c`；补全后的 `build.py` 清单经交叉编译验证能链接（生成 `static_profile.h` 需要 objdump 和测试 ELF，交叉编译验证时可以用一个只含一条空记录的占位头文件）。
+
+**后来。** 原地执行退役后 `build.py` 不再编译 worker，也不生成 `static_profile.h`：它构建测试 ELF、打包 rootfs，再调用 `windows/build_x86_64.sh`（原 `build_x86_64_shadow.sh`），产出 `elfrun.exe` 和 `elfrun-engine-test.exe`（[01-engines.md](01-engines.md)）。
 
 ## 0.5 编译产物移出仓库
 

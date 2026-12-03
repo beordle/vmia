@@ -142,7 +142,7 @@
 
 aarch64 引擎（macOS 的 `fixed_native.c`、Windows ARM64 的 `aarch64_worker.c`）每翻译一个 16 KiB guest 页，除代码外还分配：4096 项 `uint32_t` 的 `offset_map`（16 KiB）、冷桩的 `stub_pcs`（每个桩 8 字节）和 guest 页的完整副本 `snapshot`（16 KiB）。副本有两个用途：翻译从副本读（guest 可能同时改写页），以及以后再翻译同一页时判断内容是否没变、可以复用旧翻译。
 
-- **不可写页不再保留副本**：guest 不能写的页（`immutable`：整页可执行且不可写）直接从 guest 内存翻译，只保留 32 字节的 SHA-256 摘要用于复用判断；可写页照旧。判断集中在 `aarch64_page_same_source`，两个 worker 共用。每个代码页（几乎都是只读的库和程序代码）省 16 KiB，页元数据从约 32 KiB 降到约 16 KiB。macOS 的另一套 `guest_code.c`（逐字槽位翻译）有自己的副本，它要用副本里的原指令报告故障位置，没有改。
+- **不可写页不再保留副本**：guest 不能写的页（`immutable`：整页可执行、不可写，也不是共享映射）直接从 guest 内存翻译，只保留 32 字节的 SHA-256 摘要用于复用判断；可写页照旧。判断集中在 `aarch64_page_same_source`，两个 worker 共用。每个代码页（几乎都是只读的库和程序代码）省 16 KiB，页元数据从约 32 KiB 降到约 16 KiB。macOS 当时的另一套 `guest_code.c`（逐字槽位翻译，已随原地执行删除）有自己的副本。
 - **offset_map 没有缩小**：`shadow_entry.S` 的间接分支查找直接用 `ldr w17, [offset_map, 页内偏移]` 取 4 字节字节偏移。一页翻译最多 `FN_MAX_PAGE_WORDS` = 98304 个字，字节偏移和字偏移都超出 `uint16_t`，单纯换类型不行。可行的设计是两级表：每 64 个 guest 字一个 `uint32_t` 基址（64 项，256 字节），加 4096 项 `uint16_t` 的组内字偏移（64 条 guest 指令最多展开成 64 × 24 个字，远小于 65536），共 8.25 KiB，省一半；代价是查找路径多三四条指令和一个寄存器，以及 `aarch64_shadow_guest_pc` 和 macOS 故障路径里的二分查找改成按组查找。这要改汇编热路径，而这里只能编译检查（check B/D/G/H），不能运行，所以只记录设计。新的单元测试 `tests/arch/aarch64/test_page_metadata.c`（check X 运行）已经固定了它依赖的不变量：`offset_map` 严格递增、以 0 开始、都在主代码区内，并且 `aarch64_shadow_guest_pc` 能把每个偏移映射回原 guest 字。
 
 内存（按页计算，未能在 aarch64 上实测）：

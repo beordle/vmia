@@ -18,7 +18,7 @@
 
 ## 宿主原语
 
-`Host` 接口族的结构见 [ARCHITECTURE.md](ARCHITECTURE.md)。现在的 `core/host_hal.h` 只有 5 个函数，只有 `windows/win_hal.c:74-80` 实现，只有一个调用点（`aarch64_worker.c:378`）。阶段 2.1 已经把它改成 `Host` 并挂在 `KernelProcess` 上。本阶段每个子步骤给其中一张表加自己需要的成员：
+`Host` 接口族的结构见 [ARCHITECTURE.md](ARCHITECTURE.md)。原来的 `core/host_hal.h`（5 个函数，只有 `windows/win_hal.c` 实现，没有调用方）已删除。本阶段每个子步骤给其中一张表加自己需要的成员：
 
 ```c
 typedef struct HostClock {                                    // 4a

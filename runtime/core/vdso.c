@@ -165,7 +165,7 @@ int guest_vdso_build(void *page, size_t page_size, GuestMachine machine, uint32_
     int arm = machine == GUEST_AARCH64;
     if (page_size < VDSO_VVAR_OFFSET + sizeof(VdsoClockData) || (!arm && machine != GUEST_X86_64))
         return -1;
-    if (!arm && trap != GUEST_VDSO_X86_SYSCALL && trap != GUEST_VDSO_X86_UD2) return -1;
+    if (!arm && trap != GUEST_VDSO_X86_SYSCALL) return -1;
     memset(page, 0, VDSO_VVAR_OFFSET + sizeof(VdsoClockData));
     Vdso *elf = page;
     elf->header = (ElfHeader){.ident = {0x7f, 'E', 'L', 'F', 2, 1, 1}, .type = ELF_DYN,
