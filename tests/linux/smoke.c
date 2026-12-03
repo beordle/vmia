@@ -176,6 +176,41 @@ static void check_code(void) {
     munmap(flip, page);
 }
 
+// A transaction (RTM) that aborts goes on at XBEGIN's fallback, relative to XBEGIN as a branch is,
+// with the abort's status in eax: for an XABORT, its code in bits 31:24 and bit 0 set. A
+// transaction may abort for other reasons too (the translation of code it reaches for the first
+// time aborts it), but it never goes anywhere else. Without RTM in the CPU the guest is shown,
+// there is nothing to check.
+static void check_transaction(void) {
+    unsigned a, b, c, d;
+    __asm__("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(0), "c"(0));
+    int rtm = 0;
+    if (a >= 7) {
+        __asm__("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(7), "c"(0));
+        rtm = (b >> 11) & 1;
+    }
+    if (!rtm) {
+        printf("ok code-xbegin-abort (no RTM)\n");
+        return;
+    }
+    int ok = 1;
+    for (int attempt = 0; attempt < 100 && ok; ++attempt) {
+        unsigned status, fell_back;
+        // The fallback is past a branch, in another block of the translation.
+        __asm__ volatile("xor %%ecx, %%ecx\n\t"
+                         "mov $0xffffffff, %%eax\n\t"
+                         ".byte 0xc7, 0xf8\n\t.long 1f - 2f\n" // xbegin 1f
+                         "2:\n\t.byte 0xc6, 0xf8, 0x5a\n\t"    // xabort $0x5a
+                         ".byte 0x0f, 0x01, 0xd5\n\t"         // xend
+                         "jmp 3f\n"
+                         "1:\n\tmov $1, %%ecx\n"
+                         "3:\n\tmov %%eax, %0\n\tmov %%ecx, %1"
+                         : "=r"(status), "=r"(fell_back) : : "rax", "rcx", "memory");
+        ok = fell_back && (!(status & 1) || status >> 24 == 0x5a);
+    }
+    report("code-xbegin-abort", ok, "an aborted transaction did not go on at its fallback");
+}
+
 static void check_files(void) {
     int fds[2];
     report("pipe", pipe(fds) == 0, "pipe");
@@ -2424,6 +2459,7 @@ int main(int argc, char **argv) {
     check_startup(argc, argv);
     check_memory();
     check_code();
+    check_transaction();
     check_files();
     check_filesystem();
     check_old_file_calls();

@@ -717,6 +717,23 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
             break;
         }
 
+        // 5b. XBEGIN rel32 (C7 F8), or rel16 with 66: a transaction whose abort goes on at the
+        //     fallback, a branch target like a Jcc's. Its rel32 points to an exit stub for the
+        //     fallback (the stub patches it as the rel32 of a `jmp`, which ends at the same place;
+        //     a link never replaces it, since only a `jmp` links). The block ends after it.
+        if (!d.has_vex && d.map == 0 && d.opcode == 0xc7u && d.has_modrm && d.modrm == 0xf8u) {
+            int64_t rel;
+            if (d.imm_size == 2) rel = (int16_t)(raw[d.imm_pos] | raw[d.imm_pos + 1] << 8);
+            else { int32_t r32; memcpy(&r32, raw + d.imm_pos, 4); rel = r32; }
+            eb(&e, 0xc7u); eb(&e, 0xf8u);
+            exits[exit_count++] = (DirectExit){.jmp_pos = e.len - 1, .target_rip = g_next + (uint64_t)rel};
+            eu32(&e, 0);
+            exits[exit_count++] = (DirectExit){.jmp_pos = e.len, .target_rip = g_next};
+            eb(&e, 0xe9u); eu32(&e, 0);
+            terminated = 1;
+            break;
+        }
+
         // 6. RET (C3) / RET imm16 (C2)
         if (!d.has_vex && d.map == 0 && (d.opcode == 0xc3u || d.opcode == 0xc2u)) {
             uint16_t pop_extra = 0;
