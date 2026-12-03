@@ -15,6 +15,7 @@
 #include "channel.h"
 #include "fd_table.h"
 #include "fs/fuse/conn.h"
+#include "fs/tmpfs.h"
 #include "host_sync.h"
 #include "mount_space.h"
 #include "net/dns_map.h"
@@ -26,6 +27,13 @@
 
 // The Unix domain socket name space: bind a name to a socket, find the socket bound to a name
 // (connect), and free a name (the socket closed).
+// The instance's memory objects (Instance.memory_object).
+typedef enum {
+    KERNEL_OBJECT_NEW = 1,
+    KERNEL_OBJECT_OPEN,
+    KERNEL_OBJECT_DROP,
+} KernelObjectOperation;
+
 typedef enum {
     KERNEL_LOCAL_BIND,
     KERNEL_LOCAL_CONNECT,
@@ -78,6 +86,18 @@ struct Instance {
     // and status flags): what FUSE passthrough does its I/O with (refactor/12-fuse.md, section
     // 9). Takes `handle` in every case. 0 or a negative Linux errno. Set with import_handle.
     int (*open_handle)(Instance *instance, int64_t handle, uint64_t kflags, GuestFdResource *out);
+    // The tmpfs records every process of the instance shares (core/fs/tmpfs.h): every tmpfs the
+    // workers mount is one of its mounts, by name. NULL where the instance has no shared memory:
+    // each process then keeps its tmpfs to itself.
+    KernelTmpStore *tmpfs;
+    // The memory objects that hold the bytes of the tmpfs files (core/host_memory.h), by key, which
+    // last until dropped whichever processes come and go. Served by the instance broker
+    // (refactor/13-broker.md, KERNEL_BROKER_OBJECT_*). NEW makes one of `capacity` bytes and OPEN
+    // opens it, both as a handle of this process (*handle), which the caller closes; DROP lets go of
+    // it (open handles keep it). 0, or -EEXIST, -ENOENT (no such key), -ENOMEM, -EIO (no broker
+    // answered). NULL where there is no broker: a process makes its objects itself.
+    int (*memory_object)(Instance *instance, KernelObjectOperation operation, uint64_t key, uint64_t capacity,
+                         int64_t *handle);
     // signal_send and shared_object (ARCHITECTURE.md) join when their callers move here: the
     // macOS worker's signals with its remote implementation, SysV IPC with 7.3.
 };
@@ -94,8 +114,9 @@ typedef struct KernelLocalName KernelLocalName;
 //
 // Layout: every record first, then, last and in a type of its own (KernelChannelPayloads), the
 // channels' message bytes, which a process attaches separately (kernel_channels_attach). Those
-// are transient: no snapshot ever saves them. Today a snapshot saves `processes` and `dns`, and
-// refuses while a runtime mount exists (core/snapshot.c); one that saves more records stops
+// are transient: no snapshot ever saves them. Today a snapshot saves `processes`, `dns` and the
+// files of the tmpfs mounts of `tmpfs` (not the records' bytes), and refuses while a runtime mount
+// exists (core/snapshot.c); one that saves more records stops
 // before `payloads`, because freezing drains or requeues every message first
 // (refactor/12-fuse.md, section 10), and a restored instance starts with them zeroed.
 typedef struct {
@@ -107,6 +128,7 @@ typedef struct {
     KernelChannelArea channels;
     KernelMountSpace mounts;
     KernelFuseShared fuse;
+    KernelTmpStore tmpfs;
     // Transient, and last: see above.
     KernelChannelPayloads payloads;
 } KernelInstanceShared;

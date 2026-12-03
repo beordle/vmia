@@ -152,6 +152,15 @@ for engine in shadow aot; do
     done
 done
 
+# POSIX shared memory on the instance's /dev/shm: shm_open, O_EXCL, MAP_SHARED shared with fork
+# children, with processes that open it by name and with exec'd programs, and unlink while mapped.
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/shm.c" -o "$out/shm"
+expect shm-host 0 "$out/shm"
+for engine in shadow aot; do
+    expect "$engine-shm" 0 env ELFRUN_ENGINE=$engine "$worker" "$out/shm"
+    expect_line "$engine-shm" stdout PASSED
+done
+
 # The AOT engine translates the program before it starts, and the next run loads that translation
 # from the cache (the guest layout is the same on every run).
 for program in smoke smoke_pie; do
@@ -745,7 +754,17 @@ snapshot_run "$test_name" 'count 5' env ELFRUN_CPU=host "$worker" "$out/snapshot
 expect_line "$test_name-run" stderr 'elfrun-linux: no snapshot: the guest sees the host.s own CPU: .*'
 test_name=snapshot-shared-file
 snapshot_run "$test_name" 'count 5' env ELFRUN_CPU=x86-64-v2 "$worker" "$out/snapshot" mapped "$out/$test_name.map"
-expect_line "$test_name-run" stderr 'elfrun-linux: no snapshot: a shared file mapping at 0x[0-9a-f]*: shared file mappings are not saved'
+expect_line "$test_name-run" stderr 'elfrun-linux: no snapshot: a shared file mapping at 0x[0-9a-f]*: only shared mappings of tmpfs files are saved'
+# /dev/shm's files are in the snapshot, and its shared mappings and open files are its files again,
+# an unlinked one's included.
+for engine in shadow aot; do
+    test_name=$engine-snapshot-shm
+    rm -f "$out/$test_name.go"
+    snapshot_run "$test_name" ready env ELFRUN_ENGINE=$engine ELFRUN_CPU=x86-64-v2 "$worker" "$out/snapshot" shm "$out/$test_name.go"
+    touch "$out/$test_name.go"
+    expect "$test_name" 0 env ELFRUN_ENGINE=$engine "$worker" --restore "$out/$test_name.snap"
+    expect_line "$test_name" stdout PASSED
+done
 test_name=snapshot-same-cpu
 snapshot_run "$test_name" 'count 5' env ELFRUN_CPU=host ELFRUN_SNAPSHOT_SAME_CPU=1 "$worker" "$out/snapshot" counter 60
 expect "$test_name" 0 "$worker" --restore "$out/$test_name.snap"

@@ -199,6 +199,13 @@ static struct {
 static GuestMemory *memory(void) { return &worker.space.memory; }
 static KernelProcessTable *processes(void) { return &worker.instance.processes; }
 
+// The process ends without closing its descriptors: what its open tmpfs files hold in the
+// instance's tmpfs goes first (kernel_vfs_exit).
+static _Noreturn void exit_process(int status) {
+    kernel_vfs_exit(&worker.vfs);
+    _exit(status);
+}
+
 static _Noreturn void fail(const char *message) {
     fprintf(stderr, "elfrun-linux: %s\n", message);
     _exit(EXIT_WORKER_FAILURE);
@@ -259,6 +266,15 @@ static int64_t map(const uint64_t args[6]) {
     // The host file holds the pages (a FUSE passthrough open's is its backing file); the guest's
     // open file is what the engine looks at for an ELF image.
     MmSource source = {.host_file = host_file_fd(guest_resource_host_file(file)), .file = file};
+    // A file whose bytes are a memory object (a tmpfs file) maps the object: a memfd.
+    if (source.host_file < 0 && file->ops && file->ops->memory_object) {
+        int64_t handle;
+        uint64_t end = args[5] > UINT64_MAX - args[1] ? UINT64_MAX : args[5] + args[1];
+        uint64_t capacity;
+        int error = file->ops->memory_object(file->metadata, end, &handle, &capacity, &source.object);
+        if (error) return error;
+        source.host_file = handle;
+    }
     if (source.host_file < 0) return -LINUX_ENODEV;
     return linux_memory_map(&worker.space, args, &source);
 }
@@ -849,6 +865,7 @@ static void open_instance(void) {
     linux_broker_start(shared, &table_host);
     if (kernel_local_instance_init(&worker.instance, shared, 0, &table_host, NULL)) fail("cannot open the process table");
     worker.instance.instance.import_handle = linux_broker_import;
+    worker.instance.instance.memory_object = linux_broker_object;
     worker.instance.instance.open_handle = open_handle;
     worker.process.instance = &worker.instance.instance;
     worker.process.futex_words = &host_words;
@@ -930,7 +947,7 @@ static _Noreturn void exit_thread(LinuxGuestThread *thread, int status) {
     KernelTask *task = &worker_thread(thread)->task;
     kernel_lock_acquire(task, KSYS_LOCK_ALL);
     kernel_task_exit(task); // its robust list first, as Linux's mm_release
-    if (worker.live_threads == 1) _exit(status);
+    if (worker.live_threads == 1) exit_process(status);
     --worker.live_threads;
     kernel_task_unlink(task);
     // CLONE_CHILD_CLEARTID: what pthread_join waits on, woken as Linux does (a shared futex).
@@ -1171,7 +1188,7 @@ static void handle_syscall(LinuxGuestThread *thread, GuestSyscall *call) {
         kernel_signal_park(task, call->regs); // a snapshot is being taken (take_snapshot)
     }
     kernel_lock_release(task);
-    if (result.exited == GUEST_EXIT_PROCESS) _exit((int)result.value);
+    if (result.exited == GUEST_EXIT_PROCESS) exit_process((int)result.value);
     if (result.exited == GUEST_EXIT_THREAD) exit_thread(thread, (int)result.value);
 }
 
@@ -1311,6 +1328,8 @@ static void mount_file_systems(void) {
     worker.vfs.proc.instance = &worker.instance.instance;
     worker.vfs.dev.open_terminal = open_terminal;
     if (kernel_vfs_mount(&worker.vfs, files)) fail("cannot mount the kernel's file systems");
+    // /dev/shm is the instance's: every process of it sees the same files.
+    if (kernel_vfs_join(&worker.vfs, &worker.instance.instance)) fail("cannot mount /dev/shm");
     if (dir_fs_init(&worker.devices, "/dev", &kernel_block_hooks)) fail("cannot open the host's /dev");
     worker.host_devices = (KernelMount){
         .prefix = "/dev", .ops = &dir_fs_ops, .fs = &worker.devices, .root = dir_fs_root(&worker.devices)};

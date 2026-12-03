@@ -179,7 +179,7 @@ static const char *map_image(const unsigned char *bytes, ElfImage *image, GuestR
         end = (end + page_mask) & ~page_mask;
         if (index && start < highest)
             return "PT_LOAD segments are out of order or share a Darwin page";
-        mapped[index] = (GuestRegion){{start}, end - start, region.permissions};
+        mapped[index] = (GuestRegion){.start = {start}, .size = end - start, .permissions = region.permissions};
         if (start < lowest) lowest = start;
         if (end > highest) highest = end;
     }
@@ -269,7 +269,7 @@ static const char *map_image(const unsigned char *bytes, ElfImage *image, GuestR
             if (execution.syscalls.used != old_stubs)
                 sys_icache_invalidate(execution.syscalls.base + old_stubs, execution.syscalls.used - old_stubs);
             pthread_jit_write_protect_np(1);
-            *code = (GuestRegion){{(uintptr_t)data}, file->size, region.permissions};
+            *code = (GuestRegion){.start = {(uintptr_t)data}, .size = file->size, .permissions = region.permissions};
         } else if (mprotect(storage, (size_t)pages.size, host_protection(region.permissions))) {
             return "cannot protect PT_LOAD";
         }
@@ -279,7 +279,7 @@ static const char *map_image(const unsigned char *bytes, ElfImage *image, GuestR
     image->phdr.value = (uintptr_t)(arena + (image->phdr.value - lowest));
     if (rebase) {
         if (next_patch != rebase->count) return "native rebase did not consume all pointer fixups";
-        execution.linked_image = (GuestRegion){{lowest}, span, 0};
+        execution.linked_image = (GuestRegion){.start = {lowest}, .size = span, .permissions = 0};
         execution.rebased_image = (uintptr_t)arena;
         if (execution.trace)
             dprintf(execution.diagnostic_fd, "elfrun native rebase: linked=%#llx mapped=%p fixups=%zu\n",
@@ -1327,7 +1327,7 @@ static const char *install_program(InputProgram *input, const char *execfn, size
     if (invalid_vdso) return "cannot build the Linux vDSO";
     execution.vdso = (GuestAddress){(uintptr_t)vdso};
     darwin_guest_process()->vdso_sigreturn = guest_vdso_arm64_sigreturn(execution.vdso).value;
-    mapped[count] = (GuestRegion){execution.vdso, page, GUEST_READ | GUEST_EXEC};
+    mapped[count] = (GuestRegion){.start = execution.vdso, .size = page, .permissions = GUEST_READ | GUEST_EXEC};
     execution.memory.regions = mapped;
     execution.memory.region_count = count + 1;
     GuestRegion last = mapped[input->program->image.region_count - 1];
@@ -1339,7 +1339,7 @@ static const char *install_program(InputProgram *input, const char *execfn, size
     if (stack == MAP_FAILED || mprotect(stack + guard, GUEST_STACK_SIZE, PROT_READ | PROT_WRITE))
         return "cannot allocate guest stack";
     stack += guard;
-    execution.memory.stack = (GuestRegion){{(uintptr_t)stack}, GUEST_STACK_SIZE, GUEST_READ | GUEST_WRITE};
+    execution.memory.stack = (GuestRegion){.start = {(uintptr_t)stack}, .size = GUEST_STACK_SIZE, .permissions = GUEST_READ | GUEST_WRITE};
     unsigned char random[16];
     arc4random_buf(random, sizeof(random));
     GuestCpuModel cpu;

@@ -196,7 +196,20 @@ static int import(void *context, int64_t requester, int64_t source, int64_t hand
     return 0;
 }
 
-static const KernelBrokerHost host = {.member = member, .import = import};
+// OBJECT_NEW and OBJECT_OPEN: the broker's section goes into the requester, as an import does.
+static int give(void *context, int64_t requester, int64_t kept, int64_t *out) {
+    const Connection *connection = context;
+    if (!connection->requester || GetProcessId(connection->requester) != (DWORD)requester) return -LINUX_EPERM;
+    HANDLE copy = NULL;
+    if (!DuplicateHandle(GetCurrentProcess(), (HANDLE)(uintptr_t)kept, connection->requester, &copy, 0, FALSE,
+                         DUPLICATE_SAME_ACCESS))
+        return (int)linux_error(GetLastError());
+    *out = (int64_t)(uintptr_t)copy;
+    return 0;
+}
+
+static KernelBrokerObjects objects;
+static const KernelBrokerHost host = {.member = member, .import = import, .give = give, .objects = &objects};
 
 // Serves one connection until its member closes it.
 static DWORD WINAPI serve_connection(void *argument) {
@@ -309,6 +322,7 @@ DWORD windows_broker_open(PSID sandbox) {
     JOBOBJECT_ASSOCIATE_COMPLETION_PORT port = {.CompletionKey = broker.job, .CompletionPort = broker.port};
     if (!SetInformationJobObject(broker.job, JobObjectAssociateCompletionPortInformation, &port, sizeof(port)))
         return GetLastError();
+    kernel_broker_objects_init(&objects);
     SECURITY_ATTRIBUTES inherit = {sizeof(inherit), NULL, TRUE};
     broker.section = CreateFileMappingW(INVALID_HANDLE_VALUE, &inherit, PAGE_READWRITE, 0,
                                         sizeof(KernelInstanceShared), NULL);
@@ -395,6 +409,27 @@ static int call(const KernelBrokerRequest *request, KernelBrokerReply *reply) {
     }
     ReleaseSRWLockExclusive(&member_state.lock);
     return ok ? 0 : -LINUX_EIO;
+}
+
+int windows_broker_object(Instance *instance, KernelObjectOperation operation, uint64_t key, uint64_t capacity,
+                          int64_t *out) {
+    (void)instance;
+    *out = -1;
+    static const uint16_t operations[] = {
+        [KERNEL_OBJECT_NEW] = KERNEL_BROKER_OBJECT_NEW,
+        [KERNEL_OBJECT_OPEN] = KERNEL_BROKER_OBJECT_OPEN,
+        [KERNEL_OBJECT_DROP] = KERNEL_BROKER_OBJECT_DROP,
+    };
+    if (operation < KERNEL_OBJECT_NEW || operation > KERNEL_OBJECT_DROP || !key || key > INT64_MAX)
+        return -LINUX_EINVAL;
+    KernelBrokerRequest request = kernel_broker_request(operations[operation], 0, (int64_t)key);
+    request.reserved = operation == KERNEL_OBJECT_NEW ? capacity : 0;
+    KernelBrokerReply reply;
+    int error = call(&request, &reply);
+    if (error) return error;
+    if (reply.error) return reply.error;
+    if (operation != KERNEL_OBJECT_DROP) *out = reply.handle;
+    return 0;
 }
 
 int windows_broker_import(Instance *instance, int32_t from, int64_t handle, int64_t *out) {

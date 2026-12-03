@@ -209,7 +209,7 @@ int64_t guest_jit_map(GuestMemory *memory, int fd, const uint64_t args[6]) {
     *alias = view;
     // Ordinary syscall copy-out must not write through the protected alias.
     unsigned permissions = GUEST_READ | (args[2] == 5 ? GUEST_EXEC : 0);
-    regions[memory->region_count++] = (GuestRegion){{(uintptr_t)view}, JIT_HOST_PAGE_SIZE, permissions};
+    regions[memory->region_count++] = (GuestRegion){.start = {(uintptr_t)view}, .size = JIT_HOST_PAGE_SIZE, .permissions = permissions};
     if (alias == &jit.executable) atomic_store_explicit(&guest_jit_fast.rx, (uintptr_t)view, memory_order_release);
     return (intptr_t)view;
 }

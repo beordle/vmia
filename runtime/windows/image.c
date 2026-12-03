@@ -76,7 +76,7 @@ static int map_elf(const WindowsLoader *loader, const unsigned char *data, ElfIm
         uint64_t end = region.start.value + region.size;
         if (start < high || end > UINT64_MAX - mask) return -LINUX_ENOEXEC;
         high = (end + mask) & ~mask;
-        pages[i] = (GuestRegion){{start}, high - start, region.permissions};
+        pages[i] = (GuestRegion){.start = {start}, .size = high - start, .permissions = region.permissions};
     }
     unsigned char *placed;
     unsigned char *host = reserve_image(loader, image, plan, hint, low, (size_t)(high - low), &placed);
@@ -144,7 +144,7 @@ static int install_vdso(const WindowsLoader *loader, WindowsImage *image) {
         return -LINUX_ENOMEM;
     }
     image->vdso = (GuestAddress){(uintptr_t)address};
-    regions[count] = (GuestRegion){image->vdso, page, GUEST_READ | GUEST_EXEC};
+    regions[count] = (GuestRegion){.start = image->vdso, .size = page, .permissions = GUEST_READ | GUEST_EXEC};
     image->memory.regions = regions;
     image->memory.region_count = count + 1;
     return 0;
@@ -366,6 +366,16 @@ static int64_t map_shared_file(WindowsImage *image, GuestFdTable *files, int fd,
     if (!kernel_imagefs_contents(file, &bytes, &size)) {
         MmSource copy = {.host_file = -1, .contents = bytes, .length = size, .file = file};
         return windows_mmap_file(&image->memory, &image->allocations, args, &copy);
+    }
+    int open_flags = file->ops && file->ops->get_flags ? file->ops->get_flags(file->metadata) : 0;
+    // A file whose bytes are a memory object (a tmpfs file): its section.
+    if (file->ops && file->ops->memory_object && !(open_flags & KOPEN_PATH)) {
+        if ((open_flags & KOPEN_ACCMODE) == KOPEN_WRONLY) return -LINUX_EACCES;
+        uint64_t end = args[5] > UINT64_MAX - args[1] ? UINT64_MAX : args[5] + args[1];
+        MmSource object = {.file = file, .writable = (open_flags & KOPEN_ACCMODE) == KOPEN_RDWR};
+        int error = file->ops->memory_object(file->metadata, end, &object.host_file, &object.length, &object.object);
+        if (error) return error;
+        return windows_mmap_file(&image->memory, &image->allocations, args, &object);
     }
     // The host file behind the open file: itself, or a FUSE passthrough open's backing file.
     const GuestFdResource *host = guest_resource_host_file(file);

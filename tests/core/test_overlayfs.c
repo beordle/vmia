@@ -374,13 +374,13 @@ static void test_open_directories(void) {
     close_fd(fd);
 }
 
-// A snapshot records an overlay by its layers; a tmpfs upper layer, whose files are in memory,
-// cannot be recorded, and the reason names it.
+// A snapshot records an overlay by its layers; a tmpfs upper layer by its name, whose files the
+// snapshot's SNAPSHOT_TMPFS section holds.
 static void test_snapshot(void) {
     KernelFsSnapshot what = {0};
-    CHECK_EQ(kernel_overlayfs_ops.snapshot(&overlay, &what), -LINUX_ENOTSUP);
+    CHECK_EQ(kernel_overlayfs_ops.snapshot(&overlay, &what), 0);
     CHECK(!strcmp(what.kind, "overlay"));
-    CHECK(!strcmp(what.identity, "the overlay's upper layer is a tmpfs, whose files only this process's memory holds"));
+    CHECK(!strncmp(what.identity, "tmpfs:tmpfs,", 12));
     KernelOverlayFs images;
     KernelFsLayer image = {&kernel_imagefs_ops, &image_fs, kernel_imagefs_root(&image_fs)};
     CHECK_EQ(kernel_overlayfs_init(&images, image, &image, 1), 0);

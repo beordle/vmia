@@ -15,6 +15,11 @@ typedef struct {
     GuestAddress start;
     uint64_t size;
     unsigned permissions;
+    // A shared mapping of a file whose bytes are a memory object (KernelFileOps.memory_object, a
+    // tmpfs file): the file's identity, and the offset in it of `start`, which a snapshot records.
+    // 0 for every other mapping.
+    uint64_t object;
+    uint64_t offset;
 } GuestRegion;
 
 typedef struct {

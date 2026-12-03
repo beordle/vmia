@@ -27,5 +27,8 @@ void linux_broker_watch(void);
 
 // Instance.import_handle (core/instance.h) for a member.
 int linux_broker_import(Instance *instance, int32_t from, int64_t handle, int64_t *out);
+// Instance.memory_object for a member: the broker keeps the instance's memory objects (memfds).
+int linux_broker_object(Instance *instance, KernelObjectOperation operation, uint64_t key, uint64_t capacity,
+                        int64_t *out);
 
 #endif

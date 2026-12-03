@@ -152,15 +152,18 @@ enum {
     KERNEL_BROKER_MAGIC = 0x52424d56, // "VMBR"
     KERNEL_BROKER_VERSION = 1,
     KERNEL_BROKER_IMPORT = 1,         // operations; numbers are never reused
+    KERNEL_BROKER_OBJECT_NEW = 2,     // the instance's memory objects (below)
+    KERNEL_BROKER_OBJECT_OPEN = 3,
+    KERNEL_BROKER_OBJECT_DROP = 4,
 };
 
 typedef struct {
     uint32_t magic;
     uint16_t version;
     uint16_t operation;
-    int64_t process;   // IMPORT: the source's host process (Linux pid, Windows process id)
-    int64_t handle;    // IMPORT: the handle in the source (fd number, HANDLE value)
-    uint64_t reserved; // zero
+    int64_t process;   // IMPORT: the source's host process (Linux pid, Windows process id); OBJECT_*: 0
+    int64_t handle;    // IMPORT: the handle in the source (fd number, HANDLE value); OBJECT_*: the key
+    uint64_t reserved; // zero; OBJECT_NEW: the object's capacity
 } KernelBrokerRequest;  // 32 bytes
 
 typedef struct {
@@ -178,6 +181,22 @@ operation and reserved fields (-EINVAL), checks the requester (`host->member`), 
 process (`host->member`) and calls `host->import`. The host part of a broker is then only its
 transport, its membership test and its import primitive. A request with an unknown operation is
 answered -ENOSYS, so newer members can probe older brokers.
+
+**Memory objects.** The bytes of the instance's tmpfs files (`/dev/shm`, and Windows' `/tmp` and
+root tmpfs; core/fs/tmpfs.h, 03-files.md "tmpfs") are host memory objects (core/host_memory.h): a
+memfd on Linux (a deleted temporary file where there is none), a pagefile-backed section made with
+`SEC_RESERVE` on Windows, a deleted temporary file on macOS. They must outlive the process that
+made them, and every member must be able to open them by name, so the broker keeps them: the
+members' records in the shared tmpfs store (`KernelInstanceShared.tmpfs`) name an object by a key,
+`OBJECT_NEW` makes the object of a key and opens it in the requester, `OBJECT_OPEN` opens the kept
+object of a key in the requester (each member opens a key once and keeps the handle and a view,
+until the store says the key was dropped), and `OBJECT_DROP` closes the broker's handle (members'
+handles and mappings keep the object alive, as an unlinked file's mapping does on Linux). The broker
+makes the object with `host_memory_create` and gives it to the requester with its host's `give`
+callback, the same transfer `import` makes (`dup` then `SCM_RIGHTS` on Linux, `DuplicateHandle`
+into the requester on Windows); `KernelBrokerObjects` is its table. Members reach this through
+`Instance.memory_object` (`linux_broker_object`, `windows_broker_object`). A worker without a broker
+(macOS, Windows ARM64) keeps a store of its own and makes its objects itself.
 
 | Host | Request travels as | Reply travels as |
 | --- | --- | --- |

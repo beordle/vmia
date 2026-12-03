@@ -15,8 +15,9 @@
 # the cache ("dlopen library"). It then runs the smoke test's instruction set checks (smoke isa) on
 # an x86-64-v2 guest CPU, as tests/linux/run.sh does with the Linux worker, and its overlay checks
 # with the root an overlay over a rootfs pack (--rootfs-writable), when python3 is there to pack
-# it, the FUSE test (tests/linux/fuse.c): a daemon and its clients in separate guest processes, and
-# the credential checks (tests/linux/cred.c) that need no fork.
+# it, the FUSE test (tests/linux/fuse.c): a daemon and its clients in separate guest processes, the
+# POSIX shared memory test (tests/linux/shm.c), and the credential checks (tests/linux/cred.c) that
+# need no fork.
 # The signal frame checks (smoke xstate) run on x86-64-v2, x86-64-v3 when the host has AVX, and the
 # host's own CPU, which must give what the host kernel gives.
 #
@@ -57,9 +58,9 @@ guest=$(windows_path "$out/smoke_pie")
 
 # The guest's standard streams are a terminal (script(1)), as when a person runs it, and its
 # environment holds only what the run needs: the launcher passes its own environment on to the
-# guest, and the smoke test checks that SMOKE_ENV arrives. The worker's /tmp is a tmpfs of each
-# process, which a fork child does not see: the checks of files that several processes open
-# (file locks) use a host directory mounted at /shared instead (SMOKE_SHARED_DIR).
+# guest, and the smoke test checks that SMOKE_ENV arrives. The worker's /tmp is the instance's
+# tmpfs; the checks of files that several processes open (file locks) use a host directory
+# mounted at /shared (SMOKE_SHARED_DIR).
 # ELFRUN_TEST_HOOKS=1 tells the guest that the worker's test-only ioctls must answer (the
 # engine-test build has them), so that the broker checks run rather than skip.
 sed -e 's/#.*//' -e 's/[[:space:]]//g' -e '/^$/d' "$expected_list" | sort -u >"$out/expected"
@@ -253,6 +254,20 @@ for line in 'client files checked' 'client daemon death checked' 'client umount 
     problems=1
     break
 done
+
+# POSIX shared memory on /dev/shm (tests/linux/shm.c): the instance's tmpfs, whose files are
+# sections every process of the instance maps, fork children and exec'd programs included.
+"$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$repository/tests/linux/shm.c" -o "$out/shm"
+shm_command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='$prefix' WINEDEBUG=-all"
+shm_command="$shm_command '$wine' '$worker' run '$(windows_path "$out/shm")'"
+status=0
+(cd "$out" && timeout "${TIMEOUT:-300}" sh -c "$shm_command") >"$out/shm.raw" 2>&1 </dev/null || status=$?
+tr -d '\r' <"$out/shm.raw" >"$out/shm.out"
+if ! grep -qx PASSED "$out/shm.out"; then
+    printf 'wine smoke: shm did not print "PASSED" (status %s):\n' "$status"
+    grep -v '^ok ' "$out/shm.out" | tail -n 20 | sed 's/^/    /'
+    problems=1
+fi
 
 # Credentials (tests/linux/cred.c, refactor/15-credentials.md): root by default, --user's ids and
 # a plain user's limits, and a chown to another owner refused on a host directory, where Wine keeps

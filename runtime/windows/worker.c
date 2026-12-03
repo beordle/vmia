@@ -755,7 +755,7 @@ static void translate_program(void) {
 
 enum {
     PART_PROCESS = 1, PART_THREAD, PART_FILES, PART_ALLOCATIONS, PART_ARGV, PART_EGRESS, PART_BROKER, PART_IMAGES,
-    PART_DNS
+    PART_DNS, PART_TMPFS_FILES
 };
 
 typedef struct {
@@ -820,6 +820,54 @@ static int snapshot_files(WindowsSnapshot *snapshot, ForkFile **files, size_t *c
         if (error) return error;
     }
     return 0;
+}
+
+// A descriptor of a tmpfs file: the child opens the same inode of the instance's tmpfs of that
+// name again (an open file of its own, at the parent's offset).
+typedef struct {
+    int32_t fd;
+    uint32_t flags; // GUEST_FD_CLOEXEC
+    char mount[KERNEL_TMPFS_MOUNT_NAME];
+    uint64_t ino;
+    int64_t offset;
+    uint32_t open_flags;
+} ForkTmpFile;
+
+static int snapshot_tmpfs_files(ForkTmpFile **files, size_t *count) {
+    *files = calloc(GUEST_FD_LIMIT, sizeof(**files));
+    *count = 0;
+    if (!*files) return -LINUX_ENOMEM;
+    for (int fd = 0; fd < GUEST_FD_LIMIT; ++fd) {
+        const GuestFdResource *resource = guest_fd_get(&worker.files, fd);
+        ForkTmpFile *file = &(*files)[*count];
+        unsigned open_flags;
+        if (!resource || kernel_tmpfs_file_identity(resource, file->mount, sizeof(file->mount), &file->ino,
+                                                    &file->offset, &open_flags))
+            continue;
+        file->fd = fd;
+        file->flags = (uint32_t)guest_fd_get_flags(&worker.files, fd);
+        file->open_flags = open_flags;
+        ++*count;
+    }
+    return 0;
+}
+
+// The child's tmpfs descriptors, once its tmpfs mounts are the instance's.
+static const char *adopt_tmpfs_files(const WindowsSnapshotView *view) {
+    size_t size;
+    const ForkTmpFile *files = windows_snapshot_find(view, PART_TMPFS_FILES, &size);
+    for (size_t index = 0; files && index < size / sizeof(*files); ++index) {
+        const ForkTmpFile *file = &files[index];
+        char mount[KERNEL_TMPFS_MOUNT_NAME];
+        memcpy(mount, file->mount, sizeof(mount));
+        mount[sizeof(mount) - 1] = 0;
+        KernelTmpFs *fs = windows_mounts_tmpfs(&worker.mounts, mount);
+        GuestFdResource resource;
+        if (!fs || kernel_tmpfs_open_node(fs, file->ino, file->open_flags, file->offset, &resource) ||
+            guest_fd_install(&worker.files, file->fd, resource, file->flags) < 0)
+            return "cannot adopt a tmpfs file descriptor";
+    }
+    return NULL;
 }
 
 static void close_file_copies(ForkFile *files, size_t count) {
@@ -908,6 +956,8 @@ static int64_t spawn_child(KernelTask *task, int32_t pid, const GuestContext *re
     WindowsSnapshot *snapshot = windows_snapshot_new();
     ForkFile *files = NULL;
     size_t file_count = 0;
+    ForkTmpFile *tmpfs_files = NULL;
+    size_t tmpfs_file_count = 0;
     size_t argv_size = 0;
     for (size_t index = 0; index < exec->argc; ++index) argv_size += strlen(exec->argv[index]) + 1;
     char *argv = malloc(argv_size ? argv_size : 1);
@@ -920,6 +970,7 @@ static int64_t spawn_child(KernelTask *task, int32_t pid, const GuestContext *re
     if (!error) {
         windows_allocations_list(worker.image.allocations, allocations, allocation_count);
         error = snapshot_files(snapshot, &files, &file_count);
+        if (!error) error = snapshot_tmpfs_files(&tmpfs_files, &tmpfs_file_count);
     }
     // Shared mappings: the child maps their sections again.
     for (size_t index = 0; !error && index < allocation_count; ++index) {
@@ -953,6 +1004,8 @@ static int64_t spawn_child(KernelTask *task, int32_t pid, const GuestContext *re
     if (!error) error = windows_snapshot_add(snapshot, PART_PROCESS, &process, sizeof(process));
     if (!error) error = windows_snapshot_add(snapshot, PART_THREAD, &thread, sizeof(thread));
     if (!error) error = windows_snapshot_add(snapshot, PART_FILES, files, file_count * sizeof(*files));
+    if (!error && tmpfs_file_count)
+        error = windows_snapshot_add(snapshot, PART_TMPFS_FILES, tmpfs_files, tmpfs_file_count * sizeof(*tmpfs_files));
     if (!error) error = windows_snapshot_add(snapshot, PART_ALLOCATIONS, allocations,
                                              allocation_count * sizeof(*allocations));
     if (!error) error = windows_snapshot_add_memory(snapshot, &worker.image.memory);
@@ -969,6 +1022,7 @@ static int64_t spawn_child(KernelTask *task, int32_t pid, const GuestContext *re
     }
     if (!error) kernel_files_after_fork(&worker.kernel_files, 0);
     if (files) close_file_copies(files, file_count);
+    free(tmpfs_files);
     if (process.executable_inherited) CloseHandle((HANDLE)(uintptr_t)process.executable.handle);
     windows_snapshot_free(snapshot);
 #ifdef ELF_RUNTIME_X86_SHADOW
@@ -1062,7 +1116,9 @@ static int open_instance(void *section, const char *broker) {
     worker.instance.instance.egress = kernel_egress_of(&worker.egress);
     worker.instance.instance.import_handle = windows_broker_import;
     worker.instance.instance.open_handle = open_handle;
-    return 0;
+    worker.instance.instance.memory_object = windows_broker_object;
+    // The tmpfs mounts become the instance's, which all its processes share.
+    return windows_mounts_join(&worker.mounts, &worker.instance.instance);
 }
 
 // Makes worker.process, once set, a process of that instance: its first process, or fork child
@@ -1141,6 +1197,23 @@ static const char *restore_fork(const WindowsSnapshotView *view, const ForkThrea
     windows_mounts_adopt(&worker.mounts, &process->mounts);
     const char *failure = mount_file_systems();
     if (failure) return failure;
+
+    worker.process = (KernelProcess){.machine = GUEST_X86_64, .abi = &guest_abi_x86_64, .memory = &worker.image.memory,
+                                     .vdso_sigreturn = process->vdso_sigreturn};
+    if (kernel_signal_set_cpu(&worker.process, &worker.cpu)) return "the fork snapshot's CPU has no signal frame layout";
+    memcpy(worker.process.actions, process->actions, sizeof(process->actions));
+    const char *egress = windows_snapshot_find(view, PART_EGRESS, &size);
+    if (egress && (!size || egress[size - 1])) return "fork snapshot with a malformed egress setting";
+    const char *dns = windows_snapshot_find(view, PART_DNS, &size);
+    if (dns && (!size || dns[size - 1])) return "fork snapshot with malformed DNS rules";
+    if ((failure = configure_egress(egress, dns))) return failure;
+    const char *broker = windows_snapshot_find(view, PART_BROKER, &size);
+    if (!broker || !size || broker[size - 1]) return "fork snapshot without its broker";
+    if (join_instance((HANDLE)(uintptr_t)process->processes, broker, process->pid))
+        return "cannot set up the process's instance";
+    // The working directory, the tmpfs files and the program once the tmpfs mounts are the
+    // instance's (open_instance).
+    if ((failure = adopt_tmpfs_files(view))) return failure;
     kernel_files_chdir(&worker.kernel_files, process->cwd);
     worker.kernel_files.umask = process->umask;
 
@@ -1162,20 +1235,6 @@ static const char *restore_fork(const WindowsSnapshotView *view, const ForkThrea
     for (size_t at = 0; exec->argc < argc; at += strlen(argv + at) + 1)
         if (!(exec->argv[exec->argc++] = _strdup(argv + at))) return "cannot allocate the arguments";
     kernel_program_show(&worker.mounts.vfs, &worker.program);
-
-    worker.process = (KernelProcess){.machine = GUEST_X86_64, .abi = &guest_abi_x86_64, .memory = &worker.image.memory,
-                                     .vdso_sigreturn = process->vdso_sigreturn};
-    if (kernel_signal_set_cpu(&worker.process, &worker.cpu)) return "the fork snapshot's CPU has no signal frame layout";
-    memcpy(worker.process.actions, process->actions, sizeof(process->actions));
-    const char *egress = windows_snapshot_find(view, PART_EGRESS, &size);
-    if (egress && (!size || egress[size - 1])) return "fork snapshot with a malformed egress setting";
-    const char *dns = windows_snapshot_find(view, PART_DNS, &size);
-    if (dns && (!size || dns[size - 1])) return "fork snapshot with malformed DNS rules";
-    if ((failure = configure_egress(egress, dns))) return failure;
-    const char *broker = windows_snapshot_find(view, PART_BROKER, &size);
-    if (!broker || !size || broker[size - 1]) return "fork snapshot without its broker";
-    if (join_instance((HANDLE)(uintptr_t)process->processes, broker, process->pid))
-        return "cannot set up the process's instance";
     // The open files learn of the fork once the process is guest process `pid`.
     kernel_files_after_fork(&worker.kernel_files, 1);
     return NULL;
@@ -1877,7 +1936,7 @@ static int start_guest(const WindowsWorkerOptions *options) {
     _Alignas(16) unsigned char guest_stack[GUEST_STACK_BYTES];
 #endif
     GuestMemory *memory = &worker.image.memory;
-    memory->stack = (GuestRegion){{(uintptr_t)guest_stack}, GUEST_STACK_BYTES, GUEST_READ | GUEST_WRITE};
+    memory->stack = (GuestRegion){.start = {(uintptr_t)guest_stack}, .size = GUEST_STACK_BYTES, .permissions = GUEST_READ | GUEST_WRITE};
     GuestAddress entry, sp;
     int error = windows_image_build(&loader, &worker.program, &worker.image, guest_stack, &entry, &sp);
     if (error == -LINUX_E2BIG) return reject("guest arguments exceed stack capacity");

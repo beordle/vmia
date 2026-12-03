@@ -725,6 +725,17 @@ static int64_t map_guest(const uint64_t args[6]) {
         const GuestFdResource *res = guest_fd_get(&task.files, (int)(uint32_t)args[4]);
         if (!res) return -LINUX_EBADF;
         fd = darwin_file_mappable(res);
+        // A file whose bytes are a memory object (a tmpfs file) maps the object, a file of the
+        // host's, by what the guest's open file allows.
+        int object_access = -1;
+        if (fd < 0 && res->ops && res->ops->memory_object && res->ops->get_flags) {
+            int64_t handle;
+            uint64_t capacity, inode;
+            int error = res->ops->memory_object(res->metadata, args[5] + size, &handle, &capacity, &inode);
+            if (error) return error;
+            fd = (int)handle;
+            object_access = res->ops->get_flags(res->metadata) & O_ACCMODE;
+        }
         if (fd < 0) return -LINUX_ENODEV;
         if (is_shared && guest_jit_backing_fd(fd)) return guest_jit_map(task.memory, fd, args);
         struct stat info;
@@ -733,6 +744,8 @@ static int64_t map_guest(const uint64_t args[6]) {
         int acc = fcntl(fd, F_GETFL);
         if (acc < 0) return -darwin_linux_errno(errno);
         acc &= O_ACCMODE;
+        // Linux's O_ACCMODE values are the host's (0, 1, 2).
+        if (object_access >= 0) acc = object_access;
         if (acc == O_WRONLY) return -LINUX_EACCES;
         if (is_shared && (args[2] & 2u) && acc == O_RDONLY) return -LINUX_EACCES;
         if (is_shared && (args[2] & 2u)) {
@@ -765,7 +778,7 @@ static int64_t map_guest(const uint64_t args[6]) {
     void *address = mmap(hint, size, darwin_protection(args[2]), flags, fd, is_anon ? 0 : (off_t)args[5]);
     if (address == MAP_FAILED) return -darwin_linux_errno(errno);
     unsigned permissions = guest_permissions(args[2]) | (is_anon ? GUEST_ANONYMOUS : 0);
-    regions[task.memory->region_count++] = (GuestRegion){{(uintptr_t)address}, size, permissions};
+    regions[task.memory->region_count++] = (GuestRegion){.start = {(uintptr_t)address}, .size = size, .permissions = permissions};
     return (intptr_t)address;
 }
 
@@ -817,16 +830,15 @@ static int64_t change_guest_memory(uint64_t start, uint64_t size, uint64_t prote
         }
         uint64_t from = low > start ? low : start;
         uint64_t to = high < end ? high : end;
-        if (low < from) updated[used++] = (GuestRegion){{low}, from - low, region.permissions};
+        if (low < from) updated[used++] = (GuestRegion){.start = {low}, .size = from - low, .permissions = region.permissions};
         if (change == MEMORY_PROTECT) {
             unsigned anonymous = region.permissions & GUEST_ANONYMOUS;
-            updated[used++] = (GuestRegion){{from}, to - from, guest_permissions(protection) | anonymous};
+            updated[used++] = (GuestRegion){.start = {from}, .size = to - from, .permissions = guest_permissions(protection) | anonymous};
         }
-        if (high > to) updated[used++] = (GuestRegion){{to}, high - to, region.permissions};
+        if (high > to) updated[used++] = (GuestRegion){.start = {to}, .size = high - to, .permissions = region.permissions};
     }
     if (is_replace) {
-        updated[used++] = (GuestRegion){{start}, size,
-            guest_permissions(protection) | (file < 0 ? GUEST_ANONYMOUS : 0)};
+        updated[used++] = (GuestRegion){.start = {start}, .size = size, .permissions = guest_permissions(protection) | (file < 0 ? GUEST_ANONYMOUS : 0)};
     }
     void *address = guest_memory_data(task.memory, start);
     exec_invalidate(start, size);
@@ -888,7 +900,7 @@ static int64_t mremap_guest(const uint64_t args[6]) {
                 }
                 task.memory->regions = regions;
                 regions[task.memory->region_count++] =
-                    (GuestRegion){{tail}, grow, guest_permissions(prot) | GUEST_ANONYMOUS};
+                    (GuestRegion){.start = {tail}, .size = grow, .permissions = guest_permissions(prot) | GUEST_ANONYMOUS};
                 return (int64_t)old_addr;
             }
             if (ext != MAP_FAILED) munmap(ext, (size_t)grow);
@@ -924,8 +936,8 @@ static int64_t mremap_guest(const uint64_t args[6]) {
                 free(updated);
                 return -LINUX_EACCES;
             }
-            if (rl < new_addr) updated[used++] = (GuestRegion){{rl}, new_addr - rl, r.permissions};
-            if (rh > d_end) updated[used++] = (GuestRegion){{d_end}, rh - d_end, r.permissions};
+            if (rl < new_addr) updated[used++] = (GuestRegion){.start = {rl}, .size = new_addr - rl, .permissions = r.permissions};
+            if (rh > d_end) updated[used++] = (GuestRegion){.start = {d_end}, .size = rh - d_end, .permissions = r.permissions};
         }
         exec_invalidate(new_addr, a_new);
         dest_ptr = mmap((void *)(uintptr_t)new_addr, (size_t)a_new, PROT_READ | PROT_WRITE,
@@ -938,7 +950,7 @@ static int64_t mremap_guest(const uint64_t args[6]) {
         mm_copy_readable(task.memory, dest_ptr, old_addr, copy_len);
         if (darwin_protection(prot) != (PROT_READ | PROT_WRITE))
             mprotect(dest_ptr, (size_t)a_new, darwin_protection(prot));
-        updated[used++] = (GuestRegion){{new_addr}, a_new, guest_permissions(prot) | GUEST_ANONYMOUS};
+        updated[used++] = (GuestRegion){.start = {new_addr}, .size = a_new, .permissions = guest_permissions(prot) | GUEST_ANONYMOUS};
         free(task.memory->regions);
         task.memory->regions = updated;
         task.memory->region_count = used;
@@ -960,7 +972,7 @@ static int64_t mremap_guest(const uint64_t args[6]) {
         return -darwin_linux_errno(e);
     }
     task.memory->regions[task.memory->region_count++] =
-        (GuestRegion){{(uintptr_t)dest_ptr}, a_new, guest_permissions(prot) | GUEST_ANONYMOUS};
+        (GuestRegion){.start = {(uintptr_t)dest_ptr}, .size = a_new, .permissions = guest_permissions(prot) | GUEST_ANONYMOUS};
     change_guest_memory(old_addr, a_old, 0, MEMORY_UNMAP, -1, 0);
     return (int64_t)(uintptr_t)dest_ptr;
 }
@@ -1187,7 +1199,7 @@ static int sysv_map_add(uint64_t addr, uint64_t size, unsigned perms) {
     GuestRegion *regions = realloc(task.memory->regions, (task.memory->region_count + 1) * sizeof(*regions));
     if (!regions) return -LINUX_ENOMEM;
     task.memory->regions = regions;
-    regions[task.memory->region_count++] = (GuestRegion){{addr}, size, perms};
+    regions[task.memory->region_count++] = (GuestRegion){.start = {addr}, .size = size, .permissions = perms};
     return 0;
 }
 

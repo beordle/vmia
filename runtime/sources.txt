@@ -81,11 +81,13 @@ core/sysvipc.c
 include host/posix
 host/darwin/host_sync.c
 host/posix/content_cache.c
+host/posix/host_memory.c
 
 [host-linux]
 include host/posix
 host/linux/host_sync.c
 host/posix/content_cache.c
+host/posix/host_memory.c
 host/posix/host_file.c
 host/posix/host_events.c
 host/posix/dir_fs.c
@@ -94,6 +96,7 @@ host/posix/ipc.c
 [host-win32]
 include host/win32
 host/win32/host_sync.c
+host/win32/host_memory.c
 
 [arch-aarch64]
 arch/aarch64/shadow_emit.c

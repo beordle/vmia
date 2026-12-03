@@ -207,7 +207,7 @@ int64_t linux_memory_map_stack(LinuxAddressSpace *space, uint64_t size) {
     // GuestMemory keeps the stack apart from the region list.
     int error = address < 0 ? 0 : mm_record_unmap(&space->memory, (uint64_t)address, size);
     if (error) address = error;
-    else if (address >= 0) space->memory.stack = (GuestRegion){{(uint64_t)address}, size, permissions};
+    else if (address >= 0) space->memory.stack = (GuestRegion){.start = {(uint64_t)address}, .size = size, .permissions = permissions};
     change_end(space);
     return address;
 }

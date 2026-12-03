@@ -93,6 +93,32 @@ int linux_broker_import(Instance *instance, int32_t from, int64_t handle, int64_
     return 0;
 }
 
+int linux_broker_object(Instance *instance, KernelObjectOperation operation, uint64_t key, uint64_t capacity,
+                        int64_t *out) {
+    (void)instance;
+    *out = -1;
+    static const uint16_t operations[] = {
+        [KERNEL_OBJECT_NEW] = KERNEL_BROKER_OBJECT_NEW,
+        [KERNEL_OBJECT_OPEN] = KERNEL_BROKER_OBJECT_OPEN,
+        [KERNEL_OBJECT_DROP] = KERNEL_BROKER_OBJECT_DROP,
+    };
+    if (operation < KERNEL_OBJECT_NEW || operation > KERNEL_OBJECT_DROP || !key || key > INT64_MAX)
+        return -LINUX_EINVAL;
+    KernelBrokerRequest request = kernel_broker_request(operations[operation], 0, (int64_t)key);
+    request.reserved = operation == KERNEL_OBJECT_NEW ? capacity : 0;
+    KernelBrokerReply reply;
+    int file;
+    if (channel < 0 || ipc_call_fds(channel, &request, sizeof(request), NULL, 0, &reply, sizeof(reply), &file))
+        return -LINUX_EIO;
+    if (reply.error || operation == KERNEL_OBJECT_DROP) {
+        if (file >= 0) close(file);
+        return reply.error;
+    }
+    if (file < 0) return -LINUX_EIO;
+    *out = file;
+    return 0;
+}
+
 // ---- The broker ---------------------------------------------------------------------------------
 
 static struct {
@@ -184,7 +210,17 @@ static int import(void *context, int64_t requester, int64_t source, int64_t hand
     return 0;
 }
 
-static const KernelBrokerHost broker_host = {.member = member, .import = import};
+// OBJECT_NEW and OBJECT_OPEN: a copy of the broker's descriptor, which travels with the reply.
+static int give(void *context, int64_t requester, int64_t kept, int64_t *out) {
+    (void)context, (void)requester;
+    int fd = fcntl((int)kept, F_DUPFD_CLOEXEC, 0);
+    if (fd < 0) return errno == EMFILE || errno == ENFILE ? -LINUX_EMFILE : linux_error(errno);
+    *out = fd;
+    return 0;
+}
+
+static KernelBrokerObjects objects;
+static const KernelBrokerHost broker_host = {.member = member, .import = import, .give = give, .objects = &objects};
 
 // One request from the channel: answered on the reply socket that came with it.
 static void serve_request(void) {
@@ -319,5 +355,6 @@ void linux_broker_start(KernelInstanceShared *shared, const KernelProcessTableHo
     close(ends[1]);
     channel = ends[0];
     broker.first = first;
+    kernel_broker_objects_init(&objects);
     serve();
 }

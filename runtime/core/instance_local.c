@@ -92,13 +92,15 @@ int kernel_local_instance_init(KernelLocalInstance *local, KernelInstanceShared 
         kernel_channel_format(&shared->channels);
         kernel_mount_space_format(&shared->mounts);
         memset(&shared->fuse, 0, sizeof(shared->fuse));
-    } else if (kernel_ptable_check(&shared->processes) || kernel_channel_check(&shared->channels)) {
+        kernel_tmpfs_store_format(&shared->tmpfs);
+    } else if (kernel_ptable_check(&shared->processes) || kernel_channel_check(&shared->channels) ||
+               kernel_tmpfs_store_check(&shared->tmpfs)) {
         return -LINUX_EINVAL;
     }
     *local = (KernelLocalInstance){
         .instance = {.processes = &local->processes, .local_bind = local_bind, .loopback = local_loopback,
                      .dns_map = &local->dns_map, .channels = &local->channels, .mounts = &shared->mounts,
-                     .fuse = &shared->fuse},
+                     .fuse = &shared->fuse, .tmpfs = &shared->tmpfs},
         .shared = shared,
         .dns_map = {.apply = local_dns_map}};
     kernel_ptable_attach(&local->processes, &shared->processes, host, context);

@@ -124,7 +124,8 @@ static size_t coalesce(GuestRegion *regions, size_t count) {
     for (size_t i = 0; i < count; ++i) {
         GuestRegion *last = used ? &regions[used - 1] : NULL;
         if (last && last->start.value + last->size == regions[i].start.value &&
-            last->permissions == regions[i].permissions)
+            last->permissions == regions[i].permissions && last->object == regions[i].object &&
+            (!last->object || last->offset + last->size == regions[i].offset))
             last->size += regions[i].size;
         else
             regions[used++] = regions[i];
@@ -132,9 +133,17 @@ static size_t coalesce(GuestRegion *regions, size_t count) {
     return used;
 }
 
+// The part [at, at + size) of region `r`, with `permissions`: a piece of a mapping of an object keeps
+// its place in the object.
+static GuestRegion piece(GuestRegion r, uint64_t at, uint64_t size, unsigned permissions) {
+    return (GuestRegion){.start = {at}, .size = size, .permissions = permissions, .object = r.object,
+                         .offset = r.object ? r.offset + (at - r.start.value) : 0};
+}
+
 // Rebuilds the region list with [start, end) changed by `mode`. A region that straddles a bound
 // splits in two, so the new list has at most two more entries than the old one.
-static int record(GuestMemory *memory, uint64_t start, uint64_t size, int mode, unsigned bits) {
+static int record(GuestMemory *memory, uint64_t start, uint64_t size, int mode, unsigned bits, uint64_t object,
+                  uint64_t offset) {
     if (!size || size > UINT64_MAX - start) return -LINUX_EINVAL;
     uint64_t end = start + size;
     size_t count = memory->region_count;
@@ -151,12 +160,14 @@ static int record(GuestMemory *memory, uint64_t start, uint64_t size, int mode, 
             continue;
         }
         uint64_t from = low > start ? low : start, to = high < end ? high : end;
-        if (low < from) updated[used++] = (GuestRegion){{low}, from - low, r.permissions};
+        if (low < from) updated[used++] = piece(r, low, from - low, r.permissions);
         if (mode == RECORD_PROTECT)
-            updated[used++] = (GuestRegion){{from}, to - from, (r.permissions & ~access) | (bits & access)};
-        if (high > to) updated[used++] = (GuestRegion){{to}, high - to, r.permissions};
+            updated[used++] = piece(r, from, to - from, (r.permissions & ~access) | (bits & access));
+        if (high > to) updated[used++] = piece(r, to, high - to, r.permissions);
     }
-    if (mode == RECORD_MAP) updated[used++] = (GuestRegion){{start}, size, bits};
+    if (mode == RECORD_MAP)
+        updated[used++] =
+            (GuestRegion){.start = {start}, .size = size, .permissions = bits, .object = object, .offset = object ? offset : 0};
     free(memory->regions);
     memory->regions = updated;
     memory->region_count = coalesce(updated, used);
@@ -164,15 +175,20 @@ static int record(GuestMemory *memory, uint64_t start, uint64_t size, int mode, 
 }
 
 int mm_record_map(GuestMemory *memory, uint64_t start, uint64_t size, unsigned permissions) {
-    return record(memory, start, size, RECORD_MAP, permissions);
+    return record(memory, start, size, RECORD_MAP, permissions, 0, 0);
+}
+
+int mm_record_map_object(GuestMemory *memory, uint64_t start, uint64_t size, unsigned permissions, uint64_t object,
+                         uint64_t offset) {
+    return record(memory, start, size, RECORD_MAP, permissions, object, offset);
 }
 
 int mm_record_unmap(GuestMemory *memory, uint64_t start, uint64_t size) {
-    return record(memory, start, size, RECORD_UNMAP, 0);
+    return record(memory, start, size, RECORD_UNMAP, 0, 0, 0);
 }
 
 int mm_record_protect(GuestMemory *memory, uint64_t start, uint64_t size, unsigned access) {
-    return record(memory, start, size, RECORD_PROTECT, access);
+    return record(memory, start, size, RECORD_PROTECT, access, 0, 0);
 }
 
 // What `region` takes from the layout: a shared mapping takes the whole granules it touches (mm.h).
@@ -330,12 +346,17 @@ static int64_t place(const MmSpace *space, uint64_t hint, uint64_t low, uint64_t
 
 // Records the new mapping [start, start + size) the host made. When the list cannot take it, the
 // mapping goes again, so that the host and the list still agree.
-static int64_t record_new(const MmSpace *space, uint64_t start, uint64_t size, unsigned permissions) {
-    int error = mm_record_map(space->memory, start, size, permissions);
+static int64_t record_object(const MmSpace *space, uint64_t start, uint64_t size, unsigned permissions,
+                             uint64_t object, uint64_t offset) {
+    int error = mm_record_map_object(space->memory, start, size, permissions, object, offset);
     if (!error) return (int64_t)start;
     space->host->unmap(space, start, size);
     mm_record_unmap(space->memory, start, size);
     return error;
+}
+
+static int64_t record_new(const MmSpace *space, uint64_t start, uint64_t size, unsigned permissions) {
+    return record_object(space, start, size, permissions, 0, 0);
 }
 
 int64_t mm_place(const MmSpace *space, uint64_t start, uint64_t size, unsigned permissions, int fixed) {
@@ -376,6 +397,8 @@ static int64_t map_memory(const MmSpace *space, const uint64_t args[6], const Mm
                            (type == MAP_PRIVATE ? 0 : GUEST_SHARED);
     unsigned access = host_access(permissions);
     unsigned host_flags = type == MAP_PRIVATE ? 0 : MM_SHARED;
+    // A shared mapping of a memory object is recorded with it, for a snapshot to map it again.
+    uint64_t object = type != MAP_PRIVATE && source ? source->object : 0;
     if (flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) {
         if (start & mask) return -LINUX_EINVAL;
         if (!in_window(space, start, size) || stack_overlap(memory, start, size)) return -LINUX_ENOMEM;
@@ -387,7 +410,7 @@ static int64_t map_memory(const MmSpace *space, const uint64_t args[6], const Mm
             exec_invalidate(start, (size_t)size);
         }
         int error = space->host->map(space, start, size, access, host_flags, source, offset);
-        return error ? error : record_new(space, start, size, permissions);
+        return error ? error : record_object(space, start, size, permissions, object, offset);
     }
     uint64_t low, high;
     if ((flags & MAP_32BIT) && space->map_32bit_limit) {
@@ -398,7 +421,7 @@ static int64_t map_memory(const MmSpace *space, const uint64_t args[6], const Mm
     }
     int64_t address = place(space, start, low, high, size, alignment_of(space, permissions),
                             lead_of(permissions, offset), access, host_flags, source, offset);
-    return address < 0 ? address : record_new(space, (uint64_t)address, size, permissions);
+    return address < 0 ? address : record_object(space, (uint64_t)address, size, permissions, object, offset);
 }
 
 static int64_t read_source(void *context, void *buffer, size_t size, uint64_t offset) {
@@ -479,7 +502,7 @@ int mm_protect(const MmSpace *space, uint64_t start, uint64_t length, uint64_t p
 // replacing what is there) or else to a free range, and records the move. Returns the new address
 // or a negative Linux errno.
 static int64_t relocate(const MmSpace *space, uint64_t old, uint64_t old_size, uint64_t new_size,
-                        unsigned permissions, uint64_t flags, uint64_t target) {
+                        unsigned permissions, uint64_t object, uint64_t offset, uint64_t flags, uint64_t target) {
     GuestMemory *memory = space->memory;
     const MmHost *host = space->host;
     int fixed = (flags & LINUX_MREMAP_FIXED) != 0, keep = (flags & LINUX_MREMAP_DONTUNMAP) != 0;
@@ -516,7 +539,7 @@ static int64_t relocate(const MmSpace *space, uint64_t old, uint64_t old_size, u
     }
     if (error) return error;
     // The destination is recorded before the old range goes, so that the host sees it in use.
-    int64_t result = record_new(space, destination, new_size, permissions);
+    int64_t result = record_object(space, destination, new_size, permissions, object, offset);
     if (result < 0) return result;
     if (!host->move)
         error = keep ? host->map(space, old, old_size, access, MM_REPLACE, NULL, 0) : host->unmap(space, old, old_size);
@@ -558,7 +581,8 @@ int64_t mm_remap(const MmSpace *space, const uint64_t args[6]) {
             error = space->host->move ? space->host->move(space, old, old_size, old, new_size, 0)
                                       : space->host->map(space, tail, grow, host_access(permissions), 0, NULL, 0);
             if (!error) {
-                error = mm_record_map(memory, tail, grow, permissions);
+                error = mm_record_map_object(memory, tail, grow, permissions, region.object,
+                                             region.object ? region.offset + (tail - region.start.value) : 0);
                 if (!error) return (int64_t)old;
                 space->host->unmap(space, tail, grow);
                 return error;
@@ -566,7 +590,8 @@ int64_t mm_remap(const MmSpace *space, const uint64_t args[6]) {
         }
         if (!(flags & LINUX_MREMAP_MAYMOVE)) return -LINUX_ENOMEM;
     }
-    return relocate(space, old, old_size, new_size, permissions, flags, target);
+    return relocate(space, old, old_size, new_size, permissions, region.object,
+                    region.object ? region.offset + (old - region.start.value) : 0, flags, target);
 }
 
 // Advice that changes what memory holds: the engine drops what it derived from it.
