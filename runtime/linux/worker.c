@@ -7,7 +7,7 @@
 // ELFRUN_CONTROL names a FIFO on which the worker takes commands, such as "snapshot FILE"; a
 // snapshot continues in another worker with --restore (see "Snapshots" below).
 //
-// ELFRUN_ENGINE=aot|shadow chooses the engine's mode (aot by default); ELFRUN_INSN_POLICY sets
+// ELFRUN_ENGINE=aot|aot-wait|shadow chooses the engine's mode (aot by default); ELFRUN_INSN_POLICY sets
 // what the engine does with host-revealing instructions (x86_insn_policy_parse), for
 // example ELFRUN_INSN_POLICY=cpuid=emulate,rdtsc=emulate,rdrand=forbid; ELFRUN_CPU names the
 // CPU baseline the guest is shown, for example ELFRUN_CPU=x86-64-v2. The engine reads all three
@@ -49,7 +49,9 @@
 // so one that a host signal ends leaves a zombie in the table, not a ghost. Before the first guest
 // process starts, elfrun-linux forks the instance's broker (linux/broker.h), which stays what the
 // caller started: it is the host's child subreaper, so host orphans come to it and it reports
-// them, and it opens one member's descriptors in another (Instance.import_handle).
+// them, and it opens one member's descriptors in another (Instance.import_handle). Each worker has
+// a keeper (linux/host_process.h): a host process in its address space that walks the robust futex
+// lists SIGKILL or a crash of the worker left, which its reaper waits for before it reaps.
 //
 // Signals go through the host: it ignores the ones the guest ignores (route_signal), and its
 // handler posts the others to the kernel (core/sys_signal.h), which carries out default actions
@@ -67,6 +69,7 @@
 
 #include "broker.h"
 #include "engine.h"
+#include "host_process.h"
 #include "memory.h"
 #include "program.h"
 #include "syscall_filter.h"
@@ -211,10 +214,13 @@ static _Noreturn void fail(const char *message) {
 // space's lock (KernelLocks.mm) is linux/memory.h's.
 
 // Guest sockets are host sockets (core/socket.h); those on the guest's own addresses are the
-// instance's loopback network (core/net/loopback.h). Unix domain sockets are not supported yet:
-// their names would be the host's, outside the guest's root.
-static const GuestSockets sockets = {
-    .memory = &worker.space.memory, .files = &worker.files, .unlock = kernel_block_begin_current, .lock = kernel_block_end_current};
+// instance's loopback network (core/net/loopback.h). AF_UNIX sockets are the instance's own, in
+// its shared memory (core/net/unix_socket.h), named in the guest's mounts.
+static const GuestSockets sockets = {.memory = &worker.space.memory,
+                                     .files = &worker.files,
+                                     .kernel_files = &worker.kernel_files,
+                                     .unlock = kernel_block_begin_current,
+                                     .lock = kernel_block_end_current};
 
 static int64_t host_result(int64_t result) { return result < 0 ? -(int64_t)errno : result; }
 
@@ -687,11 +693,6 @@ static void inherit_dispositions(KernelProcess *process) {
 
 // ---- The process table (core/process_table.h) ---------------------------------------------------
 
-static int host_alive(void *context, int64_t host) {
-    (void)context;
-    return !kill((pid_t)host, 0) || errno == EPERM;
-}
-
 static void yield_host(void) { sched_yield(); }
 
 // A wait sleeps on the counter in shared memory: a futex that other workers wake. A kick or a
@@ -742,7 +743,7 @@ static void reap_host_children(void *context) {
     for (;;) {
         int status;
         struct rusage usage;
-        pid_t pid = wait4(-1, &status, WNOHANG | WUNTRACED | WCONTINUED | __WALL, &usage);
+        pid_t pid = linux_reap_child(&worker.instance.instance, &status, &usage);
         if (pid <= 0) break;
         if (WIFSTOPPED(status) || WIFCONTINUED(status))
             kernel_ptable_stopped(processes(), kernel_ptable_pid_of_host(processes(), pid),
@@ -791,12 +792,19 @@ static pid_t fork_host(void) {
 // its pid: the host's signals stay blocked until the child's queues are cleared
 // (kernel_signal_on_fork), so such a signal reaches the child's after that.
 static pid_t fork_child(KernelTask *task, int32_t pid) {
+    // The instance's holders of the files the child inherits (AF_UNIX sockets) count it first.
+    int prepared = kernel_files_fork_prepare(&worker.kernel_files, pid, 0);
+    if (prepared < 0) {
+        errno = -prepared == LINUX_ENFILE ? ENFILE : ENOMEM;
+        return -1;
+    }
     sigset_t all, previous;
     sigfillset(&all);
     pthread_sigmask(SIG_SETMASK, &all, &previous);
     pthread_mutex_lock(&reaper.lock);
     pid_t host = fork_host();
     int error = errno;
+    if (host < 0) kernel_files_fork_prepare(&worker.kernel_files, pid, 1);
     if (!host) {
         pthread_mutex_init(&reaper.lock, NULL);
         pthread_cond_init(&reaper.forked, NULL);
@@ -830,11 +838,11 @@ static void send_kernel_signal(void *context, int64_t host, int signal) {
 }
 
 static const KernelProcessTableHost table_host = {
-    .yield = yield_host, .alive = host_alive, .wait = wait_children, .collect = reap_host_children,
+    .yield = yield_host, .alive = linux_host_alive, .wait = wait_children, .collect = reap_host_children,
     .notify = notify_parent, .signal = send_kernel_signal};
 
-// Instance.open_handle: a descriptor is a host file as it is; its own status flags say how it
-// reads and writes, so `kflags` adds nothing.
+// Instance.open_handle (FUSE passthrough, a host file received in SCM_RIGHTS): a descriptor is a
+// host file as it is; its own status flags say how it reads and writes, so `kflags` adds nothing.
 static int open_handle(Instance *instance, int64_t handle, uint64_t kflags, GuestFdResource *out) {
     (void)instance;
     (void)kflags;
@@ -848,11 +856,15 @@ static void open_instance(void) {
         mmap(NULL, sizeof(*shared), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     if (shared == MAP_FAILED) fail("cannot make the process table");
     linux_broker_start(shared, &table_host);
-    if (kernel_local_instance_init(&worker.instance, shared, 0, &table_host, NULL)) fail("cannot open the process table");
+    if (kernel_local_instance_init(&worker.instance, shared, 0, &table_host, kernel_wake_host(), NULL)) fail("cannot open the process table");
     worker.instance.instance.import_handle = linux_broker_import;
+    worker.instance.instance.hold_handle = linux_broker_hold;
+    worker.instance.instance.fetch_handle = linux_broker_fetch;
+    worker.instance.instance.release_handle = linux_broker_release;
     worker.instance.instance.open_handle = open_handle;
     worker.process.instance = &worker.instance.instance;
     worker.process.futex_words = &host_words;
+    linux_keeper_start(&worker.process);
 }
 
 // ---- Threads and processes ----------------------------------------------------------------------
@@ -926,12 +938,21 @@ static int64_t start_thread(WorkerThread *child) {
     return start.tid;
 }
 
+// The process ends: the engine finishes what it does for later runs first (LinuxEngine.finish).
+static void finish_engine(void) {
+    if (worker.engine->finish) worker.engine->finish();
+}
+
 // The calling guest thread ends. The last thread to end ends the process.
 static _Noreturn void exit_thread(LinuxGuestThread *thread, int status) {
     KernelTask *task = &worker_thread(thread)->task;
     kernel_lock_acquire(task, KSYS_LOCK_ALL);
     kernel_task_exit(task); // its robust list first, as Linux's mm_release
-    if (worker.live_threads == 1) _exit(status);
+    if (worker.live_threads == 1) {
+        kernel_lock_release(task);
+        finish_engine();
+        _exit(status);
+    }
     --worker.live_threads;
     kernel_task_unlink(task);
     // CLONE_CHILD_CLEARTID: what pthread_join waits on, woken as Linux does (a shared futex).
@@ -993,10 +1014,12 @@ static void become_child_process(KernelTask *task, int32_t pid) {
     task_thread(task)->guest.tid = (uint32_t)gettid();
     worker.live_threads = 1;
     kernel_task_alone(task);
-    linux_broker_watch(); // threads do not survive fork
+    linux_broker_watch(); // threads do not survive fork, nor does the keeper
+    linux_keeper_start(&worker.process);
     async_watch.tid = 0;
     pthread_mutex_init(&async_watch.lock, NULL);
     kernel_vfork_forget(&worker.process, free);
+    kernel_local_instance_forked(&worker.instance);
     kernel_process_forked(task, pid, getpid(), gettid());
     kernel_files_after_fork(&worker.kernel_files, 1);
 }
@@ -1172,7 +1195,10 @@ static void handle_syscall(LinuxGuestThread *thread, GuestSyscall *call) {
         kernel_signal_park(task, call->regs); // a snapshot is being taken (take_snapshot)
     }
     kernel_lock_release(task);
-    if (result.exited == GUEST_EXIT_PROCESS) _exit((int)result.value);
+    if (result.exited == GUEST_EXIT_PROCESS) {
+        finish_engine();
+        _exit((int)result.value);
+    }
     if (result.exited == GUEST_EXIT_THREAD) exit_thread(thread, (int)result.value);
 }
 
@@ -1623,6 +1649,8 @@ static void start_restored_threads(void) {
     worker.main_thread.guest.tid = (uint32_t)gettid();
     worker.live_threads = 1;
     kernel_task_link(&worker.main_thread.task);
+    // The process, then its first thread here, which is not the process's own when that one ended.
+    kernel_ptable_set_host(processes(), worker.process.pid, getpid(), 0);
     kernel_ptable_set_host(processes(), worker.main_thread.task.tid, getpid(), gettid());
     for (size_t i = 1; i < restoring.count; ++i) {
         int32_t tid = restoring.threads[i]->task.tid;

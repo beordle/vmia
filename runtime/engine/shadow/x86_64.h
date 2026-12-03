@@ -11,9 +11,10 @@
 // The same engine is the AOT engine in X86_SHADOW_AHEAD_OF_TIME mode, when the host calls
 // x86_shadow_translate_image before the guest starts: each image, the program and its interpreter
 // before the guest starts and every ELF image's code the guest maps later (the libraries a dynamic
-// linker loads, ExecHooks.image_mapped), is translated whole up front (or read back from a cache),
-// with its direct branches linked, and only code the walk from its entry points does not reach,
-// and code the guest makes at run time, is translated when the guest first jumps there. Either
+// linker loads, ExecHooks.image_mapped), is translated whole (or read back from a cache), with
+// its direct branches linked: up front, or on the engine's own thread while the guest goes on.
+// Only code the walk from its entry points does not reach, and code the guest makes at run time,
+// is translated when the guest first jumps there. Either
 // way no guest instruction runs untranslated, so the instruction policy (insn_policy.h) holds for
 // all of them, and every guest register is in the engine's X86ThreadState whenever the engine's
 // own code runs (system calls, traps, lookups): the safe points a snapshot stops threads at.
@@ -92,10 +93,15 @@ typedef struct {
 // How the engine translates. On demand (the shadow engine, ELFRUN_ENGINE=shadow, --engine shadow)
 // it translates each block when the guest first reaches it. Ahead of time (the AOT engine, the
 // default) it also translates each image as a whole when the host hands it over
-// (x86_shadow_translate_image), or loads its translation from the host's cache.
+// (x86_shadow_translate_image), or loads its translation from the host's cache. An image the
+// cache does not have yet is translated on a host thread of its own (X86ShadowHost.start_thread)
+// while the guest goes on as on demand, and installed when it is done; with
+// X86_SHADOW_AHEAD_OF_TIME_WAIT (aot-wait), or a host without threads or a cache, the guest waits
+// for it instead.
 typedef enum {
     X86_SHADOW_AHEAD_OF_TIME = 0,
     X86_SHADOW_ON_DEMAND = 1,
+    X86_SHADOW_AHEAD_OF_TIME_WAIT = 2,
 } X86ShadowMode;
 
 // The kind of the engine's entries in the host's content cache.
@@ -127,6 +133,9 @@ typedef struct {
     // process forks or the code was mapped from the cache (ContentCache.map). Never fails: a host
     // that cannot make the memory its own ends the process.
     unsigned char *(*writable_code)(void *address, size_t size);
+    // Gives back [address, address + size), all of what one allocate_code returned, with its
+    // writable view. Optional: without it, a bank the engine cannot use stays reserved.
+    void (*release_code)(void *address, size_t size);
     // Makes one guest page read-only while code translated from it is live, and writable again.
     void (*protect_page)(uint64_t page, int writable);
     // Held around translation, so the guest memory map does not change meanwhile. Optional.
@@ -149,13 +158,24 @@ typedef struct {
     // engine also translates the code of each ELF image the guest maps (ExecHooks.image_mapped:
     // libraries the dynamic linker or dlopen maps) when the thread that mapped it leaves the
     // kernel, in x86_shadow_continue, x86_64_shadow_handle_syscall's way back into translated
-    // code. That holds no lock (x86_shadow_translate_image), so it blocks no other thread.
+    // code. That holds no lock (x86_shadow_translate_image), so it blocks no other thread; an image
+// the cache does not have is left to the engine's thread unless the mode is aot-wait.
     X86ShadowMode mode;
     // Where translated images are kept between runs and shared between processes, under kind
     // X86_SHADOW_CACHE_KIND (core/content_cache.h). Optional: without it every run translates its
     // images again. ContentCache.map puts code in memory from allocate_code, read-execute; without
     // it, the engine copies the entry.
     const ContentCache *cache;
+    // Runs run(argument) on a new host thread that is no guest thread: it takes no signals and
+    // never runs guest code. Returns 0, or -1 when it cannot. Optional: without it, the guest waits
+    // for each image's translation (X86_SHADOW_AHEAD_OF_TIME_WAIT).
+    int (*start_thread)(void (*run)(void *argument), void *argument);
+    // Runs run(argument) in a copy of this process that outlives it, made now from the calling
+    // thread, as fork makes one: alone, with no guest descriptor, terminal or wait of the guest's,
+    // and gone once run returns. Returns 0 in this process once the copy has started, -1 when it
+    // cannot. Optional: without it, a process that ends waits for the images still being translated
+    // (x86_shadow_finish_images).
+    int (*run_apart)(void (*run)(void *argument), void *argument);
     int trace;
 } X86ShadowHost;
 
@@ -164,7 +184,7 @@ typedef struct {
 // state is kept with it).
 int x86_shadow_init(const X86ShadowHost *host);
 // What a worker's settings choose for the engine, from their text forms, each NULL or "" for its
-// default: `engine` "aot" (the default) or "shadow" (*mode); `insn_policy` in
+// default: `engine` "aot" (the default), "aot-wait" or "shadow" (*mode); `insn_policy` in
 // x86_insn_policy_parse's syntax (default: every instruction runs); and `cpu`, the CPU baseline
 // the guest is shown (guest_cpu_baseline_parse; default: the host's), set on the policy after
 // `insn_policy` by x86_insn_policy_choose_cpu, which also gives the model in *model. Every
@@ -186,6 +206,18 @@ size_t x86_shadow_translate_image(const GuestCodeImage *image);
 // image (a fork child that is not a copy of its memory) finds its translation there, and leaves
 // the image to be translated on demand otherwise. Returns the number of blocks loaded.
 size_t x86_shadow_load_image(const GuestCodeImage *image);
+// The guest process is about to end (exit_group): the images still being translated on the
+// engine's thread are finished so that the cache has them, in a copy of the process
+// (X86ShadowHost.run_apart) when the host can make one, else here before it returns. Call with no
+// lock held.
+void x86_shadow_finish_images(void);
+// The images handed to x86_shadow_translate_image or x86_shadow_load_image since the program
+// started (x86_shadow_reset_all), mapped or not, under the engine's lock: what a fork child that
+// is not a copy of this process's memory loads from the cache (x86_shadow_load_image).
+void x86_shadow_each_image(void (*each)(const GuestCodeImage *image, void *context), void *context);
+// In the child of a host fork, the only thread: what x86_shadow_lock took is let go, and the
+// engine's thread, which the child does not have, leaves its work to the parent.
+void x86_shadow_fork_child(void);
 // The translation of the block at guest_rip, translating it first if needed.
 uintptr_t x86_shadow_lookup_or_translate(uint64_t guest_rip);
 // The same for a thread going on at state->saved_rip, as after a system call: where the guest
@@ -247,11 +279,16 @@ typedef struct {
     uint64_t direct_patches;
     uint64_t invalidations;
     uint64_t write_watch_faults;
+    uint64_t shared_code_drops; // a write or a change of memory dropped all code of shared mappings
     uint64_t shadow_bytes_used; // code and cells in the banks
     uint64_t traps;
     uint64_t images;           // installed: translated ahead of time or loaded from the cache
     uint64_t image_blocks;     // the blocks in them
     uint64_t image_cache_hits; // images loaded from the cache
+    // Of those, images loaded at another guest address than they were translated for, their code
+    // fixed up for it (x86_64_image.c).
+    uint64_t image_relocations;
+    uint64_t image_background; // images translated on the engine's thread and installed
     uint64_t image_cache_stores;
     // Bytes of code mapped from the cache (ContentCache.map) rather than copied.
     uint64_t image_bytes_mapped;

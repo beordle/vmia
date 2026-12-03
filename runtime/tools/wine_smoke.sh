@@ -1,22 +1,24 @@
 #!/bin/sh
-# Runs the guest smoke test (tests/linux/smoke.c) with the Windows x64 shadow worker under wine,
+# Runs the guest smoke test (tests/linux/smoke.c) with the Windows x64 worker under wine,
 # with each of its engines (--engine shadow, then aot), and compares the checks that fail with the
 # list of known failures.
 #
 #   sh runtime/tools/wine_smoke.sh [OUT_DIR]
 #
-# The worker is the engine-test build (windows/build_x86_64_shadow.sh --engine-test), which runs
+# The worker is the engine-test build (windows/build_x86_64.sh --engine-test), which runs
 # the guest without an AppContainer, since wine has none. The run fails when a check fails that
 # is not in tests/windows/smoke_expected_failures.txt, or when the guest does not finish, and it
 # names the listed checks that pass now so that they can be taken off the list. The AOT pass starts
 # with an empty translation cache (ELFRUN_CACHE_DIR=OUT_DIR/cache), which its fork children and
 # execve already read from; a later run must then find the program there ("aot cache hit"), and a
-# library a glibc program loads with dlopen must be translated as it is mapped, then loaded from
-# the cache ("dlopen library"). It then runs the smoke test's instruction set checks (smoke isa) on
+# library a glibc program loads with dlopen must be translated as it is mapped (aot-wait), then
+# loaded from the cache ("dlopen library"), and a fork child of that program must load every image
+# its parent had, the libraries included, from the cache ("fork child"). It then runs the smoke test's instruction set checks (smoke isa) on
 # an x86-64-v2 guest CPU, as tests/linux/run.sh does with the Linux worker, and its overlay checks
 # with the root an overlay over a rootfs pack (--rootfs-writable), when python3 is there to pack
-# it, the FUSE test (tests/linux/fuse.c): a daemon and its clients in separate guest processes, and
-# the credential checks (tests/linux/cred.c) that need no fork.
+# it, the FUSE test (tests/linux/fuse.c): a daemon and its clients in separate guest processes,
+# the AF_UNIX test (tests/linux/unix.c) and the credential checks (tests/linux/cred.c) that need no
+# fork.
 # The signal frame checks (smoke xstate) run on x86-64-v2, x86-64-v3 when the host has AVX, and the
 # host's own CPU, which must give what the host kernel gives.
 #
@@ -44,7 +46,7 @@ out=$(CDPATH= cd -- "$out" && pwd)
 prefix=${WINEPREFIX:-$out/wineprefix}
 wine=$(command -v "$wine") || { printf 'wine_smoke: wine not found; set WINE\n' >&2; exit 2; }
 
-sh "$runtime/windows/build_x86_64_shadow.sh" "$out/build" --zig "$zig" --engine-test >"$out/build.log" 2>&1 || {
+sh "$runtime/windows/build_x86_64.sh" "$out/build" --zig "$zig" --engine-test >"$out/build.log" 2>&1 || {
     tail -n 30 "$out/build.log" >&2
     exit 1
 }
@@ -52,7 +54,7 @@ sh "$runtime/windows/build_x86_64_shadow.sh" "$out/build" --zig "$zig" --engine-
 
 # Wine sees the Linux file system as drive Z:.
 windows_path() { printf 'Z:%s' "$1" | tr / '\\'; }
-worker=$(windows_path "$out/build/elfrun-shadow-engine-test.exe")
+worker=$(windows_path "$out/build/elfrun-engine-test.exe")
 guest=$(windows_path "$out/smoke_pie")
 
 # The guest's standard streams are a terminal (script(1)), as when a person runs it, and its
@@ -153,26 +155,30 @@ if command -v "${CC:-cc}" >/dev/null 2>&1 && command -v ldd >/dev/null 2>&1; the
     done
     dlopen_command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='$prefix' WINEDEBUG=-all"
     dlopen_command="$dlopen_command ELFRUN_CACHE_DIR='$(windows_path "$out/dlopen-cache")'"
-    dlopen_command="$dlopen_command '$wine' '$worker' run --engine aot --trace=1 --mount '/=$(windows_path "$root")'"
+    dlopen_command="$dlopen_command '$wine' '$worker' run --engine aot-wait --trace=1 --mount '/=$(windows_path "$root")'"
     dlopen_command="$dlopen_command '$(windows_path "$root/t/dlopen")' /t/libdlopen.so"
-    for state in 'translated ahead of time' 'loaded from the cache'; do
-        status=0
-        (cd "$out" && timeout "${TIMEOUT:-300}" sh -c "$dlopen_command") >"$out/dlopen.raw" 2>&1 </dev/null || status=$?
-        tr -d '\r' <"$out/dlopen.raw" >"$out/dlopen.out"
+    # The number of trace lines of the last run for the image that holds the library's function
+    # with STATE, and of the library's blocks translated at run time.
+    library_lines() { # state
         function=$(sed -n 's/.*function \(0x[0-9a-f]*\)$/\1/p' "$out/dlopen.out")
-        range=
-        for line in $(sed -n "s/^elfrun-x86-shadow: image \(0x[0-9a-f]*-0x[0-9a-f]*\): [0-9]* blocks $state\$/\1/p" \
+        lines=0 late=0 range=
+        for line in $(sed -n "s/^elfrun-x86-shadow: image \(0x[0-9a-f]*-0x[0-9a-f]*\): [0-9]* blocks $1\$/\1/p" \
                 "$out/dlopen.out"); do
             if [ -n "$function" ] && [ $((function >= ${line%-*})) = 1 ] && [ $((function < ${line#*-})) = 1 ]; then
-                range=$line
+                range=$line lines=$((lines + 1))
             fi
         done
-        late=0
         for block in $(sed -n 's/.*block \(0x[0-9a-f]*\) translated at run time$/\1/p' "$out/dlopen.out"); do
             if [ -n "$range" ] && [ $((block >= ${range%-*})) = 1 ] && [ $((block < ${range#*-})) = 1 ]; then
                 late=$((late + 1))
             fi
         done
+    }
+    for state in 'translated ahead of time' 'loaded from the cache'; do
+        status=0
+        (cd "$out" && timeout "${TIMEOUT:-300}" sh -c "$dlopen_command") >"$out/dlopen.raw" 2>&1 </dev/null || status=$?
+        tr -d '\r' <"$out/dlopen.raw" >"$out/dlopen.out"
+        library_lines "$state"
         if [ "$status" -ne 0 ] || ! grep -qx 'value 1' "$out/dlopen.out" || [ -z "$range" ] || [ "$late" != 0 ]; then
             printf 'wine smoke: the dlopen library was not %s (status %s, library %s at %s, %s blocks at run time):\n' \
                 "$state" "$status" "$function" "${range:-no image}" "$late"
@@ -182,6 +188,24 @@ if command -v "${CC:-cc}" >/dev/null 2>&1 && command -v ldd >/dev/null 2>&1; the
         fi
         printf 'wine smoke: dlopen library %s\n' "$state"
     done
+    # A fork child is a new worker: it loads from the cache every image its parent had, the
+    # libraries the dynamic linker and dlopen mapped included, here just after the parent stored
+    # them, and translates none of the library's blocks at run time.
+    rm -rf "$out/dlopen-cache"
+    status=0
+    (cd "$out" && timeout "${TIMEOUT:-300}" sh -c "$dlopen_command fork") >"$out/dlopen.raw" 2>&1 </dev/null || status=$?
+    tr -d '\r' <"$out/dlopen.raw" >"$out/dlopen.out"
+    library_lines 'loaded from the cache'
+    if [ "$status" -ne 0 ] || ! grep -qx 'child value 1' "$out/dlopen.out" || [ "$lines" != 1 ] || [ "$late" != 0 ] ||
+        [ "$(grep -c '^elfrun-x86-shadow: image .* blocks loaded from the cache$' "$out/dlopen.out")" -lt 4 ]; then
+        printf 'wine smoke: the fork child did not load the libraries from the cache (status %s, library %s at %s, %s blocks at run time):\n' \
+            "$status" "$function" "${range:-no image}" "$late"
+        grep -v 'translated at run time\|^linux syscall' "$out/dlopen.out" | tail -n 20 | sed 's/^/    /'
+        problems=1
+    else
+        printf 'wine smoke: fork child loaded %s images from the cache\n' \
+            "$(grep -c '^elfrun-x86-shadow: image .* blocks loaded from the cache$' "$out/dlopen.out")"
+    fi
 else
     printf 'wine smoke: dlopen checks skipped (no host C compiler)\n'
 fi
@@ -268,6 +292,25 @@ for line in 'client files checked' 'client daemon death checked' 'client umount 
     grep -qx "$line" "$out/fuse.out" && continue
     printf 'wine smoke: fuse did not print "%s" (status %s):\n' "$line" "$status"
     tail -n 20 "$out/fuse.out" | sed 's/^/    /'
+    problems=1
+    break
+done
+
+# AF_UNIX sockets (refactor/14-unix-sockets.md): the instance's own, across guest processes; the
+# host file sent in SCM_RIGHTS is in the host directory every process sees (/shared). A host
+# directory cannot hold a socket node on Windows (90-known-defects.md, AF_UNIX), so the pathname
+# sockets are in the process's own /tmp, and the connection across fork uses an abstract name.
+"$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$repository/tests/linux/unix.c" -o "$out/unix"
+unix_command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='$prefix' WINEDEBUG=-all"
+unix_command="$unix_command '$wine' '$worker' run --mount '/shared=$shared' '$(windows_path "$out/unix")' all /shared /tmp"
+status=0
+(cd "$out" && timeout "${TIMEOUT:-300}" sh -c "$unix_command") >"$out/unix.raw" 2>&1 </dev/null || status=$?
+tr -d '\r' <"$out/unix.raw" >"$out/unix.out"
+for line in 'check stream' 'check seqpacket' 'check dgram' 'check names' 'check fork' 'check rights' 'check cycle' \
+        'check credentials' 'check blocking' PASSED; do
+    grep -qx "$line" "$out/unix.out" && continue
+    printf 'wine smoke: unix did not print "%s" (status %s):\n' "$line" "$status"
+    tail -n 20 "$out/unix.out" | sed 's/^/    /'
     problems=1
     break
 done

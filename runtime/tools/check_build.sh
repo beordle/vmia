@@ -1,15 +1,26 @@
 #!/bin/sh
 # Build checks that run on any Linux machine. Every refactoring step must pass them.
 #
-#   sh runtime/tools/check_build.sh [--only A,B,...] [OUT_DIR]
+#   sh runtime/tools/check_build.sh [--full | --all-quick | --only A,B,...] [OUT_DIR]
+#
+# Levels. The default checks what the changes call for: the letters that the table "scenarios"
+# below gives the paths changed since the merge base with CHECK_BASE (committed or not, and new
+# files), with one line that says which letters and for which paths; a path the table does not
+# know checks the development level. --all-quick is the development level: everything builds on
+# every host (A B C D G W), the unit tests pass (E X), the Linux worker runs its guests (L), and
+# the golden snapshots restore (R). --full adds the slow checks that run guests under wine (S N M);
+# CI runs it, and it is the level for merging into the main branch.
+# --only picks letters.
+#
+# Every C compilation goes through a cache of objects that all runs share (tools/objects.sh:
+# keyed on the compiler, its arguments and the preprocessed source), and every zig through zig's
+# own cache (ZIG_GLOBAL_CACHE_DIR): a second run recompiles only what changed.
 #
 # A  core/ compiles with the host C compiler (Linux)
 # B  core/, display/, arch/aarch64/ and macos/ compile for aarch64-macos (zig)
-# C  Windows x64 shadow worker links (zig)
+# C  Windows x64 worker links (zig)
 # D  Windows ARM64 worker links (zig)
-# F  Windows x64 static-profile worker (windows/build.py) links (zig)
 # G  macOS worker and launcher link (zig; unsigned, catches missing symbols)
-# H  macOS worker compiles with every build-time profile option of the native engine (zig)
 # E  core/ unit tests build and pass (host C compiler)
 # W  Windows host layer tests (tests/windows) build (zig); tests/windows/run.sh also runs them under Wine
 # X  x86-64 and aarch64 translator (arch/*/) unit tests build and pass (host C compiler; x86-64
@@ -17,15 +28,24 @@
 #    arch/aarch64/ also runs on several emulated CPUs (zig builds it)
 # L  Linux x86-64 worker builds and runs guest programs with each engine (x86-64 Linux host; zig builds
 #    the guest programs). Skipped on other machines.
-# S  Windows x64 shadow worker runs the guest smoke test under wine (tools/wine_smoke.sh), with
+# S  Windows x64 worker runs the guest smoke test under wine (tools/wine_smoke.sh), with
 #    the failures tests/windows/smoke_expected_failures.txt lists, and the Windows host layer
 #    tests (tests/windows) run under wine. Skipped where wine is missing.
-# N  Windows x64 shadow worker sends guest sockets through a SOCKS5 server under wine
+# N  Windows x64 worker sends guest sockets through a SOCKS5 server under wine
 #    (tests/net/run.sh; L runs the same cases with the Linux worker). Skipped where wine or
 #    python3 is missing.
-# M  Snapshots cross hosts: the Linux x86-64 worker's go on in the Windows x64 shadow worker under
+# M  Snapshots cross hosts: the Linux x86-64 worker's go on in the Windows x64 worker under
 #    wine and the other way (tests/migrate/run.sh). Needs an x86-64 Linux host; skipped where wine
 #    is missing.
+# R  Golden snapshots (tests/snapshot-compat): every snapshot that older builds and this one wrote
+#    is restored by this build's Linux x86-64 worker and, under wine, its Windows x64 shadow worker,
+#    and goes on as it did (runtime/refactor/11-snapshot.md, "黄金快照"). Runs after M, with M's
+#    workers. Needs an x86-64 Linux host; without wine, the Linux worker alone.
+# P  performance gate (tests/perf/bench.py gate): a fixed subset of the benchmark suite, native
+#    and the Linux worker's engines, each case's ratio to native compared with
+#    tests/perf/baseline/linux-x86_64.json; fails above 1.75x the baseline ratio after a retry,
+#    warns above 1.25x. Skipped where L is, and when not root (native cases run in a chroot).
+#    Not in the default set: run it with --only P (tests/perf/README.md says why).
 #
 # Environment:
 #   ZIG        zig executable (default: zig on PATH). Version 0.15.2 is known to work:
@@ -34,22 +54,114 @@
 #   CC         host C compiler for checks A, E, X and L (default: cc)
 #   MACOS_SDK  path to a macOS SDK; when unset, check B uses the declaration stubs in
 #              tools/macos-sdk-stubs for the few SDK headers zig does not ship
-#   WINE       wine executable for checks S, N and M (default: wine on PATH); WINEPREFIX as for wine
+#   WINE       wine executable for checks S, N, M and R (default: wine on PATH); WINEPREFIX as for wine
 #   MIGRATE_ROOTFS  an Alpine root directory: check M also moves a busybox shell (tests/migrate/run.sh)
+#   CHECK_BASE the branch the default level compares with (default: origin/claude/wonderful-gates-ph48lt)
+#   VMIA_OBJECT_CACHE  the cache of objects (default: ~/.cache/vmia/objects; off turns it off)
+#   BUILD_JOBS how many compilations one build runs at once (default: the CPU count)
 #   JOBS       how many checks run at once (default: the CPU count; 1 runs them one by one). The
-#              build checks run first, then L, S, N and M; each verdict line ends with its time
+#              build checks run first, then L, S, N and M, then R, then P alone; each verdict
+#              line ends with its time
 set -eu
 
 runtime=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-only=ABCDEFGHWXLSNM
+quick=ABCDEGWXLR
+full=ABCDEGWXLSNMR
+
+# What a changed path makes the default level check: the first pattern that matches it decides,
+# "*" being the development level (--all-quick) and "-" none. Patterns are the shell's, on paths
+# relative to the repository; a path that none matches checks the development level. The letters
+# follow the builds' sections (sources.txt) and what each test script reads. A header counts for
+# every build that can include it: abi/ and core/ include headers of arch/ and engine/, and every
+# build has core/, so those headers check everything.
+scenarios='
+*.md                                -
+runtime/refactor/*                  -
+.github/*                           -
+tests/elf-runtime/*                 -
+tests/perf/*                        -
+runtime/cli/*                       -
+runtime/tools/macos-sdk-stubs/*     BG
+runtime/tools/wine_smoke.sh         S
+runtime/core/snapshot*              *M
+runtime/core/*                      *
+runtime/abi/*                       *
+runtime/arch/*.h                    *
+runtime/arch/x86_64/*               CLRX
+runtime/arch/aarch64/*              BDGX
+runtime/engine/*.h                  *
+runtime/engine/*                    CLR
+runtime/host/posix/*                ABEGLR
+runtime/host/linux/*                AELR
+runtime/host/darwin/*               BG
+runtime/host/win32/*                CDWS
+runtime/linux/*                     LR
+runtime/windows/build.py            CS
+runtime/windows/snapshot*           CDWSRM
+runtime/windows/*                   CDWS
+runtime/macos/*                     BG
+runtime/display/*                   B
+tests/core/*                        EX
+tests/arch/*                        X
+tests/windows/*                     WS
+tests/linux/net.c                   LN
+tests/linux/loopback.c              LN
+tests/linux/*                       L
+tests/net/*                         LN
+tests/migrate/*                     M
+tests/snapshot-compat/*             R
+'
+
+# The default level: the letters that the changes since the merge base with CHECK_BASE (default:
+# origin/claude/wonderful-gates-ph48lt) call for, committed or not, with the files git does not
+# track yet. Sets only, and prints one line that says which letters and for which paths.
+choose_by_changes() {
+    base_ref=${CHECK_BASE:-origin/claude/wonderful-gates-ph48lt}
+    top=$(CDPATH= cd -- "$runtime/.." && pwd)
+    if ! base=$(cd "$top" && git merge-base HEAD "$base_ref" 2>/dev/null); then
+        only=$quick
+        printf 'checks: %s (no merge base with %s; set CHECK_BASE)\n' "$only" "$base_ref"
+        return
+    fi
+    changed=$(cd "$top" && { git diff --name-only "$base" && git ls-files --others --exclude-standard; } | sort -u)
+    only= why=
+    for path in $changed; do
+        letters='*' pattern='(unlisted)'
+        # The table's lines are two words each, and its patterns stay patterns.
+        set -f
+        # shellcheck disable=SC2086
+        set -- $scenarios
+        set +f
+        while [ "$#" -ge 2 ]; do
+            # shellcheck disable=SC2254 # the table holds patterns
+            case $path in $1) pattern=$1 letters=$2; break ;; esac
+            shift 2
+        done
+        [ "$pattern" != '(unlisted)' ] || pattern=$path
+        case $letters in -) continue ;; \**) letters="$quick${letters#\*}" ;; esac
+        only="$only$letters"
+        case " $why " in *" $pattern "*) ;; *) why="$why $pattern" ;; esac
+    done
+    only=$(printf '%s' "$only" | fold -w1 | sort -u | tr -d '\n')
+    if [ -z "$changed" ]; then
+        printf 'checks: none, nothing changed since %s (--all-quick or --full check anyway)\n' "$base_ref"
+    else
+        printf 'checks: %s, for what changed since %s:%s\n' "${only:-none}" "$base_ref" "$why"
+    fi
+}
+
+only=
 while [ "$#" -gt 0 ]; do
     case "$1" in
+        --full) only=$full; shift ;;
+        --all-quick) only=$quick; shift ;;
         --only) only=$(printf '%s' "$2" | tr -d ', '); shift 2 ;;
-        -h|--help) sed -n '2,40p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,/^set -eu/{/^set -eu/!p}' "$0"; exit 0 ;;
         -*) printf 'unknown option: %s\n' "$1" >&2; exit 2 ;;
         *) break ;;
     esac
 done
+[ -n "$only" ] || choose_by_changes
 if [ "$#" -gt 0 ]; then
     out=$1
     mkdir -p "$out"
@@ -63,6 +175,8 @@ cc=${CC:-cc}
 failed=
 
 . "$runtime/tools/sources.sh"
+. "$runtime/tools/objects.sh"
+objects_init "$runtime"
 
 want() { case "$only" in *"$1"*) return 0 ;; esac; return 1; }
 pass() { printf 'check %s: ok\n' "$1"; }
@@ -84,16 +198,18 @@ known() { # check path -> prints reason or nothing
     printf '%s\n' "$known_failures" | awk -F: -v c="$1" -v p="$2" '$1 == c && $2 == p { sub(/^[^:]*:[^:]*:/, ""); print }'
 }
 
-# compile_each CHECK LOG_DIR COMMAND... -- FILES : compile each file separately so one
-# failure does not hide the others; known failures are reported but tolerated.
+# compile_each CHECK DIR COMMAND... : compiles each of $files separately, many at once and through
+# the shared cache of objects (tools/objects.sh), so that one failure does not hide the others;
+# known failures are reported but tolerated.
 compile_each() {
     check=$1; dir=$2; shift 2
-    mkdir -p "$dir"
+    # shellcheck disable=SC2086 # one path per word; paths contain no spaces
+    objects_compile "$dir" "$@" -- $files >/dev/null || :
     errors=0
     for file in $files; do
         rel=${file#"$runtime"/}
-        log="$dir/$(printf '%s' "$rel" | tr / _).log"
-        if "$@" -c "$file" -o "$log.o" >"$log" 2>&1; then
+        object=$(objects_name "$dir" "$file")
+        if [ ! -f "${object%.o}.failed" ]; then
             if [ -n "$(known "$check" "$rel")" ]; then
                 printf '  %s: listed as a known failure but compiles now; remove it from known_failures\n' "$rel"
                 errors=$((errors + 1))
@@ -104,7 +220,7 @@ compile_each() {
                 printf '  %s: known failure (%s)\n' "$rel" "$reason"
             else
                 printf '  %s: error\n' "$rel"
-                sed 's/^/    /' "$log" | head -n 20
+                sed 's/^/    /' "${object%.o}.log" | head -n 20
                 errors=$((errors + 1))
             fi
         fi
@@ -126,7 +242,7 @@ check_A() {
 check_B() {
     need_zig B || return 0
     files=$(ls "$runtime"/core/*.c "$runtime"/core/fs/*.c "$runtime"/core/fs/fuse/*.c "$runtime"/core/net/*.c "$runtime"/display/*.c "$runtime"/host/darwin/*.c "$runtime"/arch/aarch64/*.c "$runtime"/abi/aarch64/*.c "$runtime"/abi/*.c \
-               "$runtime"/arch/aarch64/*.S "$runtime"/macos/*.c "$runtime"/macos/*.S)
+               "$runtime"/arch/aarch64/*.S "$runtime"/macos/*.c)
     # shellcheck disable=SC2046
     set -- "$zig" cc -target aarch64-macos -std=c11 -O2 -Wall -Wextra -Werror -I "$runtime" \
         $(runtime_cflags "$runtime" host-darwin)
@@ -158,60 +274,13 @@ check_G() {
     if [ -z "$g_failed" ]; then pass G; else fail G "macOS link:$g_failed"; fi
 }
 
-check_H() {
-    need_zig H || return 0
-    # build.sh generates these headers from a real Alpine rootfs (macos/rewrite_x18.py). For a
-    # compile check, one placeholder entry per profile is enough; the layout constants match the
-    # generator's.
-    mkdir -p "$out/H"
-    {
-        echo 'enum { x18_stub_offset = 0x180000, x18_cell_offset = 0x7fc000, guest_stack_region = 0x200000 };'
-        echo 'enum { alpine_image_slot = 0x400000 };'
-        for name in busybox musl pthread_tls; do
-            echo "static const struct x18_site ${name}_sites[1];"
-            echo "static const uint32_t ${name}_stubs[1];"
-            echo "static const unsigned char ${name}_sha256[32];"
-        done
-        echo 'static const X18Profile musl_fixtures[] = { X18_PROFILE(pthread_tls) };'
-    } >"$out/H/alpine_profile.h"
-    placeholder_application() { # header libraries app...
-        header=$1 libraries=$2; shift 2
-        {
-            echo "static const LibraryProfile ${libraries}_libraries[1];"
-            for app in "$@"; do
-                echo "static const struct x18_site ${app}_sites[1];"
-                echo "static const uint32_t ${app}_stubs[1];"
-                echo "static const unsigned char ${app}_sha256[32];"
-                echo "static const ApplicationProfile ${app}_profile = { X18_PROFILE(${app}), 0, 0, 0, 0,"
-                echo "    ${libraries}_libraries, 1 };"
-            done
-        } >"$out/H/$header"
-    }
-    placeholder_application node_profile.h node node
-    placeholder_application python_profile.h python python
-    placeholder_application cli_profile.h cli rg tmux vim
-    placeholder_application install_tools_profile.h install_tools bash curl zstd
-    if [ -n "${MACOS_SDK:-}" ]; then sdk="-isysroot $MACOS_SDK"; else sdk="-isystem $runtime/tools/macos-sdk-stubs"; fi
-    # shellcheck disable=SC2046,SC2086
-    if "$zig" cc -target aarch64-macos -std=c11 -O2 -Wall -Wextra -Werror -I "$runtime" -I "$out/H" \
-            $(runtime_cflags "$runtime" host-darwin) $sdk \
-            -DELF_RUNTIME_ALPINE -DELF_RUNTIME_MUSL_FIXTURES -DELF_RUNTIME_NODE -DELF_RUNTIME_PYTHON \
-            -DELF_RUNTIME_CLI_TOOLS -DELF_RUNTIME_INSTALL_TOOLS -DELF_RUNTIME_INSTALL_ZSTD \
-            -c "$runtime/macos/worker.c" -o "$out/H/worker.o" >"$out/H.log" 2>&1; then
-        pass H
-    else
-        sed 's/^/    /' "$out/H.log" | head -n 30
-        fail H "macOS worker with build-time profiles"
-    fi
-}
-
 check_C() {
     need_zig C || return 0
-    if sh "$runtime/windows/build_x86_64_shadow.sh" "$out/C" --zig "$zig" >"$out/C.log" 2>&1; then
+    if sh "$runtime/windows/build_x86_64.sh" "$out/C" --zig "$zig" >"$out/C.log" 2>&1; then
         pass C
     else
         sed 's/^/    /' "$out/C.log" | tail -n 30
-        fail C "Windows x64 shadow worker"
+        fail C "Windows x64 worker"
     fi
 }
 
@@ -222,31 +291,6 @@ check_D() {
     else
         sed 's/^/    /' "$out/D.log" | tail -n 30
         fail D "Windows ARM64 worker"
-    fi
-}
-
-check_F() {
-    need_zig F || return 0
-    # windows/build.py generates static_profile.h from real ELFs, which needs objdump and the
-    # test fixtures. For a link check one empty profile is enough.
-    mkdir -p "$out/F"
-    cat >"$out/F/static_profile.h" <<'EOF'
-/* Placeholder used by tools/check_build.sh: no rewrite profiles. */
-static const unsigned char placeholder_sha256[32];
-static const TrapSite placeholder_sites[1];
-static const RewriteProfile profiles[] = {{placeholder_sha256, placeholder_sites, 0, 0}};
-EOF
-    sections="core host-win32 abi-x86_64 windows-common windows-x64"
-    files=$(runtime_sources "$runtime" $sections)
-    cflags=$(runtime_cflags "$runtime" $sections)
-    # shellcheck disable=SC2086 # one path per word; paths contain no spaces
-    if "$zig" cc -target x86_64-windows-gnu -municode -std=c11 -O2 -Wall -Wextra -Werror \
-            -Wl,--stack,4194304 -I "$out/F" -I "$runtime" $cflags $files \
-            -lbcrypt -luserenv -lole32 -ladvapi32 -lws2_32 -o "$out/F/elfrun.exe" >"$out/F.log" 2>&1; then
-        pass F
-    else
-        sed 's/^/    /' "$out/F.log" | tail -n 30
-        fail F "Windows x64 static-profile worker"
     fi
 }
 
@@ -317,8 +361,8 @@ check_N() {
     elif ! command -v python3 >/dev/null 2>&1; then
         skip N "python3 not found"
     elif need_zig N; then
-        if sh "$runtime/windows/build_x86_64_shadow.sh" "$out/N/build" --zig "$zig" --engine-test >"$out/N.log" 2>&1 &&
-                ZIG="$zig" sh "$runtime/../tests/net/run.sh" wine "$out/N/build/elfrun-shadow-engine-test.exe" \
+        if sh "$runtime/windows/build_x86_64.sh" "$out/N/build" --zig "$zig" --engine-test >"$out/N.log" 2>&1 &&
+                ZIG="$zig" sh "$runtime/../tests/net/run.sh" wine "$out/N/build/elfrun-engine-test.exe" \
                     "$out/N" >>"$out/N.log" 2>&1; then
             pass N
         else
@@ -344,10 +388,66 @@ check_M() {
     fi
 }
 
-# The checks run in two stages, each check of a stage in parallel: first those that only build or
+check_R() {
+    if [ "$(uname -s)" != Linux ] || [ "$(uname -m)" != x86_64 ]; then
+        skip R "needs an x86-64 Linux host"
+        return
+    fi
+    # M's workers when M built them (R runs after it), else its own.
+    linux=$out/M/linux/elfrun-linux windows=$out/M/windows/elfrun-engine-test.exe
+    if [ ! -x "$linux" ]; then
+        linux=$out/R/linux/elfrun-linux
+        if ! sh "$runtime/linux/build.sh" "$out/R/linux" >"$out/R.log" 2>&1; then
+            sed 's/^/    /' "$out/R.log" | tail -n 40
+            fail R "Linux worker build"
+            return
+        fi
+    fi
+    if ! command -v "${WINE:-wine}" >/dev/null 2>&1; then
+        windows=
+    elif [ ! -f "$windows" ]; then
+        windows=$out/R/windows/elfrun-engine-test.exe
+        need_zig R || return 0
+        if ! sh "$runtime/windows/build_x86_64.sh" "$out/R/windows" --zig "$zig" --engine-test >>"$out/R.log" 2>&1; then
+            sed 's/^/    /' "$out/R.log" | tail -n 40
+            fail R "Windows worker build"
+            return
+        fi
+    fi
+    if sh "$runtime/../tests/snapshot-compat/run.sh" --linux "$linux" ${windows:+--windows "$windows"} "$out/R" >>"$out/R.log" 2>&1; then
+        [ -n "$windows" ] || printf '  restored by the Linux worker only: wine not found; set WINE\n'
+        pass R
+    else
+        sed 's/^/    /' "$out/R.log" | tail -n 40
+        fail R "golden snapshots"
+    fi
+}
+
+check_P() {
+    if [ "$(uname -s)" != Linux ] || [ "$(uname -m)" != x86_64 ]; then
+        skip P "needs an x86-64 Linux host"
+    elif [ "$(id -u)" != 0 ]; then
+        skip P "needs root"
+    elif ! command -v python3 >/dev/null 2>&1; then
+        skip P "python3 not found"
+    elif need_zig P; then
+        if ZIG="$zig" CC="$cc" python3 "$runtime/../tests/perf/bench.py" gate --out "$out/P" >"$out/P.log" 2>&1; then
+            grep '^gate: \(warning\|improved\)' "$out/P.log" | sed 's/^/  /' || true
+            pass P
+        else
+            grep '^gate: ' "$out/P.log" | sed 's/^/    /'
+            tail -n 20 "$out/P.log" | grep -v '^gate: ' | sed 's/^/    /'
+            fail P "performance gate"
+        fi
+    fi
+}
+
+# The checks run in stages, each check of a stage in parallel: first those that only build or
 # run unit tests, then those that run guest programs (L, S, N, M), so that the guests' timeouts do
-# not compete with the builds for the CPU. JOBS bounds how many run at once (default: the CPU count;
-# JOBS=1 runs them one after another). Each check writes its report to $out/<check>.report; the
+# not compete with the builds for the CPU, then R, which restores with M's workers, and last the
+# performance gate (P) on its own, since it measures. JOBS bounds how many run at once (default:
+# the CPU count; JOBS=1 runs them one after another). Each check writes its report to
+# $out/<check>.report; the
 # reports are printed in the order below as their stage ends, with how long each check took.
 jobs=${JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)}
 now() { date +%s; }
@@ -392,10 +492,14 @@ report_stage() {
 }
 
 started=$(now)
-run_stage A B G H C D F E W X
-report_stage A B G H C D F E W X
+run_stage A B G C D E W X
+report_stage A B G C D E W X
 run_stage L S N M
 report_stage L S N M
+run_stage R
+report_stage R
+run_stage P
+report_stage P
 if [ -n "$failed" ]; then
     printf 'failed checks:%s [%ss]\n' "$failed" "$(( $(now) - started ))"
     exit 1

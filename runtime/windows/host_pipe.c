@@ -119,9 +119,9 @@ static int fill(HANDLE handle, const void *bytes, DWORD size) {
     return done && written == size ? 0 : -LINUX_EIO;
 }
 
-int windows_pipe_snapshot_restore(KernelSnapshotRestore *restore, SnapshotReader *in, GuestFdResource *out) {
+int windows_pipe_snapshot_restore(KernelSnapshotRestore *restore, uint32_t version, SnapshotReader *in, GuestFdResource *out) {
     KernelSnapshotHostPipe record;
-    if (kernel_snapshot_get_host_pipe(in, &record)) return -LINUX_EINVAL;
+    if (kernel_snapshot_get_host_pipe(in, version, &record)) return -LINUX_EINVAL;
     RestoredPipe *pipe = kernel_snapshot_object(restore, record.pipe);
     if (!pipe) {
         if (!(pipe = calloc(1, sizeof(*pipe)))) return -LINUX_ENOMEM;

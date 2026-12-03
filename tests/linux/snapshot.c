@@ -2,8 +2,8 @@
 // restored in another worker, where it must go on as if nothing had happened.
 //
 //   snapshot counter N      prints "ids PID TID", then "count I" every 20 ms for I < N, then
-//                           "ids PID TID" again and "done"; the monotonic clock must never go
-//                           back, and a restore keeps the pid and the tid
+//                           "ids PID TID" again, "user UID GID" and "done"; the monotonic clock
+//                           must never go back, and a restore keeps the pid and the tid
 //   snapshot state GO_FILE  sets up a pipe holding bytes, an eventfd, a timerfd, an epoll
 //                           instance and a thread blocked in read(), prints "ready", and waits
 //                           for GO_FILE; then checks each of them and prints "PASSED". The
@@ -13,7 +13,9 @@
 //                           anonymous mapping split into three regions and a hole in one
 //                           granule keeps its bytes, its protections and the hole, and stays
 //                           shared with a fork child ("shared kept", "shared after fork"); the
-//                           main thread's robust list head stays ("robust list kept")
+//                           main thread's robust list head stays ("robust list kept"); a
+//                           signalfd reads the SIGUSR2 left pending ("signalfd 12"), and a
+//                           directory open by its path is one still ("directory kept")
 //   snapshot signal GO_FILE on an x86-64-v3 guest: sets YMM1, raises SIGUSR1, and in the handler
 //                           writes new values for YMM1 into the frame, prints "in handler" and
 //                           waits for GO_FILE; after the handler returns, YMM1 must hold them.
@@ -45,6 +47,8 @@
 #include <sys/epoll.h>
 #include <sys/socket.h>
 #include <sys/eventfd.h>
+#include <sys/signalfd.h>
+#include <sys/stat.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
 #include <sys/timerfd.h>
@@ -93,6 +97,9 @@ static int counter(int count) {
     while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &until, NULL) == EINTR) {}
     check_monotonic();
     print_ids("ids");
+    // Who the restored process is: the credentials its snapshot recorded, or, for a snapshot of a
+    // build that recorded none, those the restoring worker gives a first process.
+    dprintf(1, "user %d %d\n", (int)getuid(), (int)getgid());
     dprintf(1, "done\n");
     return 0;
 }
@@ -168,6 +175,14 @@ static int state(const char *go) {
     if (listener < 0 || bind(listener, (struct sockaddr *)&address, sizeof(address)) || listen(listener, 1) ||
         getsockname(listener, (struct sockaddr *)&address, &size))
         return fail("loopback listener");
+    // A signalfd for SIGUSR2, which is blocked and pending; and a directory open by its path.
+    sigset_t usr2;
+    sigemptyset(&usr2);
+    sigaddset(&usr2, SIGUSR2);
+    int signals = sigprocmask(SIG_BLOCK, &usr2, NULL) ? -1 : signalfd(-1, &usr2, SFD_CLOEXEC);
+    if (signals < 0 || raise(SIGUSR2)) return fail("signalfd");
+    int root = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (root < 0) return fail("open /");
     pthread_t thread;
     if (pthread_create(&thread, NULL, reader, NULL)) return fail("pthread_create");
     pause_ms(50); // the thread is in read() by now
@@ -236,6 +251,13 @@ static int state(const char *go) {
     if (syscall(SYS_get_robust_list, 0, &head, &head_size) || head != &robust_head || head_size != sizeof(robust_head))
         return fail("the robust list after the restore");
     dprintf(1, "robust list kept\n");
+    struct signalfd_siginfo pending;
+    if (read(signals, &pending, sizeof(pending)) != sizeof(pending) || pending.ssi_signo != SIGUSR2)
+        return fail("the signalfd after the restore");
+    dprintf(1, "signalfd %u\n", pending.ssi_signo);
+    struct stat directory;
+    if (fstat(root, &directory) || !S_ISDIR(directory.st_mode) || fchdir(root) || chdir("/")) return fail("the open directory");
+    dprintf(1, "directory kept\n");
     check_monotonic();
     dprintf(1, "PASSED\n");
     return 0;

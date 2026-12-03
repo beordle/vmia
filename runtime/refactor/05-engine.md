@@ -1,6 +1,6 @@
 # 阶段 5：统一执行引擎和 worker
 
-目的：影子翻译引擎的骨架只写一次；原地执行引擎成为一份独立的 `Engine` 实现；三个 worker 合并成一个，引擎在运行时选择；Windows 获得信号投递。
+目的：影子翻译引擎的骨架只写一次；三个 worker 合并成一个；Windows 获得信号投递。原地执行已决定退役（[01-engines.md](01-engines.md)），guest 代码一律经翻译引擎执行。
 
 前置：阶段 4 完成。到这时 worker 里已经没有 Linux 语义，剩下的只有"引擎适配"和"宿主装配"两类代码，本阶段把它们分开。
 
@@ -38,12 +38,12 @@
 > - **整镜像预翻译**（`engine/shadow/x86_64_image.c`，`x86_shadow_translate_image`）：输入是 `core/guest.h` 的 `GuestCodeImage`（镜像的代码范围加入口点：ELF 入口、符号表和动态符号表里的函数、`.eh_frame_hdr`（`PT_GNU_EH_FRAME`）二分表里每个 FDE 的起点，后者覆盖 static 函数、ld.so 和 IFUNC 的各个变体）。从入口沿直接分支和调用返回地址递归下降，翻译进镜像自己的代码银行，结束后把镜像内的直接分支全部链接。只经指针可达而又没有 FDE 的代码和运行期生成的代码在第一次跳到时翻译，任何 guest 指令都不会未经翻译就执行。
 > - **每个映射的镜像都做**：不只是启动时的程序和解释器，ld.so 之后 `mmap` 的库、`dlopen` 的库和 vDSO 都是镜像。检测在 core，与宿主无关：`core/mm.c` 的 `mm_map` 对每个私有、可执行的文件映射调用 `elf_mapped_code`（`core/elf.c`，经 `ElfReader` 读文件，找出偏移对上的 `PF_X` 段，算出入口），再交给 `ExecHooks.image_mapped`（`core/exec_hooks.h`，`image_machine` 选架构）。`MmSource.file` 是映射的 guest fd 资源，worker 只需把它填上。这个钩子在 mm 写锁和内核锁下被调用，所以引擎只把镜像记进队列（只取引擎自己的锁）；映射它的线程从系统调用回到翻译代码时（`x86_shadow_continue`，`x86_shadow_translate_mapped`）才翻译或载入，此时不持有任何内核锁。翻译在镜像代码的私有副本上进行（副本在锁内取），写进引擎还不知道的私有银行；安装时才再取锁，确认 guest 内存仍与副本相同（同一权限的区域覆盖每段、内容相同），然后收养银行并登记镜像。所以大库翻译或载入时不阻塞其他线程。镜像银行占用银行表，最后 `X86_RUNTIME_BANKS` 个留给运行时翻译。引擎在提前翻译模式（`X86ShadowHost.mode` 为 `X86_SHADOW_AHEAD_OF_TIME`）下注册这个钩子；worker 只需在文件映射的 `MmSource` 里填上 `file`，Linux 和 Windows x64 worker 都已填上。Windows 的装载器把一个库的整段 `MAP_PRIVATE` 映射一次装成整个镜像（`windows/image.c` 的 `map_library`，之后各段的 `MAP_FIXED` 映射已经在那里），不经 `mm_map`，所以它自己用 `guest_code_image` 算出镜像，同样经 `exec_image_mapped` 交给引擎；排队、翻译、缓存和安装只有引擎里的一份。为此 Windows 装载器还接受了 glibc 的 ld.so 的映射方式：忽略 Linux 也忽略的 `MAP_DENYWRITE`、`MAP_EXECUTABLE`，数据段的文件映射只到文件字节的末页（其余是匿名的 bss 映射），库的 `PT_INTERP` 不影响装载（glibc 的 `libc.so.6` 有一个，`elf_plan_library` 以前拒绝它）。vDSO 的镜像两边都由 `guest_vdso_code_image`（`core/vdso.c`）给出。缓存只有一条路径、一种键：`x86_shadow_translate_image` 经 `ContentCache`（种类 `X86_SHADOW_CACHE_KIND`）存取，键由引擎算，宿主只存字节。
 > - **镜像块按需登记**：`X86Image`（`engine/shadow/x86_64_internal.h`）是银行加按 guest RIP 排序的块记录和链接记录，记录就是缓存条目里的那些（条目被映射时直接用视图里的，不复制）。引擎查块时先查哈希，再在活的镜像里二分查找，找到才建 `X86Block`；`find_instruction` 也按银行地址找。所以安装一个镜像的开销与其大小无关，私有元数据只与实际执行的块数成正比（python 3.12 从 4.8 MB 降到 0.6 MB）。guest 内存变化碰到镜像时，镜像整体作废：撤销指向变化区域的内部链接，清空该区域内块的块头键，以后不再从它取块。`execve` 时释放（`X86Image.release`：自建的记录数组，或缓存视图的句柄）。
-> - **磁盘缓存**：键是 SHA-256（`core/sha256.c`，x86-64 宿主有 SHA 扩展时用 SHA-NI，16 MB 约 11 ms，软件实现约 136 ms），覆盖翻译器版本（`X86_TRANSLATOR_VERSION`）、镜像格式、指令策略（含执行的指令集，见"guest 的指令集"）、入口点、镜像代码区的地址、权限和内容。每个银行开头有一组跳板桩（`X86_STUB_*`），块经桩到达跳板，所以代码只依赖银行地址和 guest 地址；下次运行在同一地址映射银行即可原样使用，地址拿不到就当未命中（可重定位的条目除外）。库的内容一变，键就变，旧条目不再命中。宿主只提供按种类和键存取字节块（`X86ShadowHost.cache`，core 的接口 `ContentCache`，`core/content_cache.h`；种类名 `X86_SHADOW_CACHE_KIND` 由引擎定；POSIX 的实现是 `host/posix/content_cache.c`，Windows 的是 `windows/content_cache.c`）。载入时完整校验头部和记录（格式、键、记录摘要、块按 RIP 严格递增、每个块在镜像代码内、每个补丁的边界），不哈希代码本身：条目只由本引擎整体写进用户自己的缓存、以新名字替换，而每次启动都哈希大库的全部代码比条目省下的还多（镜像格式第 4 版）。
+> - **磁盘缓存**：键是 SHA-256（`core/sha256.c`，x86-64 宿主有 SHA 扩展时用 SHA-NI，16 MB 约 11 ms，软件实现约 136 ms），覆盖翻译器版本（`X86_TRANSLATOR_VERSION`）、镜像格式、翻译器的构建标识（`X86_TRANSLATOR_BUILD`：构建时对 `arch/x86_64`、`engine/shadow`、`abi` 下全部 `.c`、`.h`、`.S` 的路径和内容取 SHA-256 的前 64 位，由 `sources.txt` 的 `identity` 行经 `tools/sources.sh` 的 `runtime_cflags` 定义；改了生成的代码或银行布局而忘了升版本号时，别的构建写下的条目也只是未命中，条目头部同样记下并校验它）、指令策略（含执行的指令集，见"guest 的指令集"）、入口点、镜像代码区相对镜像起点的位置、权限和内容，不含镜像的地址：条目与位置无关，装入时按重定位表修正（下文"冷启动和位置无关的条目"），同一个库在任何地址都命中同一条目。每个银行开头有一组跳板桩（`X86_STUB_*`），块经桩到达跳板。库的内容一变，键就变，旧条目不再命中。宿主只提供按种类和键存取字节块（`X86ShadowHost.cache`，core 的接口 `ContentCache`，`core/content_cache.h`；种类名 `X86_SHADOW_CACHE_KIND` 由引擎定；POSIX 的实现是 `host/posix/content_cache.c`，Windows 的是 `windows/content_cache.c`）。载入时完整校验头部和记录（格式、键、记录摘要、块按 RIP 严格递增、每个块在镜像代码内、每个补丁的边界），不哈希代码本身：条目只由本引擎整体写进用户自己的缓存、以新名字替换，而每次启动都哈希大库的全部代码比条目省下的还多（镜像格式第 4 版）。
 > - **指令策略**（`arch/x86_64/insn_policy.c`）：CPUID、RDTSC、RDTSCP、RDRAND、RDSEED 各自放行、模拟或禁止（SIGILL）。翻译器在这类指令处结束块，经 `x86_64_shadow_trap_trampoline` 交给引擎，此时全部 guest 寄存器都在 `X86ThreadState` 里。影子模式和 AOT 模式都执行同一张表。
 > - **快照的安全点**：系统调用、陷入、间接分支未命中三处入口都已把全部 guest 寄存器存进 `X86ThreadState`，引擎持有线程状态；快照在这些点停住线程，由 core 序列化内存映射和 fd 表（尚未实现）。
 > - **kick**（`engine/shadow/x86_64.h`）：别的线程调用 `x86_shadow_request_safe_point` 后打断目标线程，宿主把被打断的寄存器交给 `x86_shadow_steer`（与宿主无关）：在块入口立即停下，块中间用 TF 单步到下一个块入口，调度器回到翻译代码之前在 `L_x86_restore_and_go` 检查请求。停下时全部 guest 寄存器在 `X86ThreadState` 里，引擎调用 `X86ShadowHost.safe_point`。翻译代码里的故障走同一条路（`x86_shadow_catch_fault`），引擎重新翻译该块找出出错的 guest 指令。Linux 的宿主部分是一个实时信号（`linux/thread.c`），Windows 可以用挂起线程、改写上下文实现同一组调用。guest 布局由 core 的规则固定（`core/mm.h`，04-kernel.md 4e），每次运行、每个宿主都相同，这既是缓存命中的前提，也是快照和重放的前提。
 >
-> Linux 上两个引擎（`ELFRUN_ENGINE=shadow|aot`，默认 aot）跑同一组测试（`tests/linux/run.sh`），另有缓存命中、策略模拟和禁止的测试，以及 `dlopen` 的库（`tests/linux/dlopen.c`）：映射时提前翻译（它的代码范围里没有一个块在运行时翻译，包括只经函数指针到达的 static 函数）、第二次运行从缓存载入、库内容改变后重新翻译并得到新结果。启动时间（毫秒，中位数，4 核机器负载约 15，噪声大；冷：缓存清空）：
+> Linux 上两个引擎（`ELFRUN_ENGINE=shadow|aot|aot-wait`，默认 aot）跑同一组测试（`tests/linux/run.sh`），另有缓存命中、策略模拟和禁止的测试，以及 `dlopen` 的库（`tests/linux/dlopen.c`）：映射时提前翻译（它的代码范围里没有一个块在运行时翻译，包括只经函数指针到达的 static 函数）、第二次运行从缓存载入、库内容改变后重新翻译并得到新结果。启动时间（毫秒，中位数，4 核机器负载约 15，噪声大；冷：缓存清空）：
 >
 > | 程序 | shadow | 之前 aot 冷 / 热 | 之后 aot 冷 / 热 |
 > | --- | --- | --- | --- |
@@ -51,19 +51,42 @@
 > | 动态 musl hello（Alpine） | 5 | 57 / 25 | 41 / 6 |
 > | python3 `-c pass`（Alpine） | 64–104 | 167 / 178 | 242 / 49 |
 >
-> 之前的 aot 只提前翻译程序和解释器，库（libc、libpython）在运行时逐块翻译，每次启动都重新翻译。之后只有冷启动多付整库的翻译（glibc 的 libc 8.8 万块），热启动的运行时翻译块数从 1926 / 26741 降到 115 / 1821。稳态（calls.c、qsort 回调）在噪声之内没有差别。Windows 的 x64 影子构建用同一份引擎，两种模式、缓存和指令策略都已接上（下一段）；Windows 的模式 (i)（构建期 profile 改写）以后可以由 AOT 模式取代。
+> 之前的 aot 只提前翻译程序和解释器，库（libc、libpython）在运行时逐块翻译，每次启动都重新翻译。之后只有冷启动多付整库的翻译（glibc 的 libc 8.8 万块），热启动的运行时翻译块数从 1926 / 26741 降到 115 / 1821。稳态（calls.c、qsort 回调）在噪声之内没有差别。Windows 的 x64 影子构建用同一份引擎，两种模式、缓存和指令策略都已接上（下一段）；Windows 原来的模式 (i)（构建期 profile 改写）已随原地执行退役删除。
+>
+> **进度（AOT 冷启动和位置无关的条目，翻译器第 11 版、镜像格式第 5 版）。** 上表"之后"的冷启动比 shadow 慢得多（glibc hello 76 ms 对 6 ms），因为 guest 要等整个 libc 翻译完才继续；条目的键又含加载地址，库换了地址就不命中。两处改动，Linux 和 Windows worker 走同一份代码（`engine/shadow/x86_64_image.c`），宿主只多三个可选原语：
+>
+> - **后台翻译**：缓存命中的镜像照旧在线程离开内核时装入。未命中的镜像不再让 guest 等：它成为一个作业，交给引擎自己的宿主线程（`X86ShadowHost.start_thread`，Linux 是屏蔽了全部信号的 pthread，Windows 是 `_beginthreadex`），guest 继续，用到的块像 shadow 一样在运行时翻译。线程一个接一个地在副本上翻译镜像、序列化条目，然后安装：取引擎锁，确认 guest 内存仍与副本相同（与原来的安装同一个检查，`copy_current`），才收养银行、登记镜像；不同就不装（银行经 `X86ShadowHost.release_code` 释放），条目照样存进缓存，因为它的键只描述副本。装上以后，运行时已经翻译的块继续用，其余的块从镜像取。所以冷启动的代价接近 shadow，下一次运行全部从缓存装入。
+> - **进程结束时**（`x86_shadow_finish_images`，Linux worker 在 `exit_group` 和最后一个线程退出前、Windows worker 在 `exit_process` 里调用）：还没做完的作业交给 `X86ShadowHost.run_apart`。Linux 上它 fork 出一个进程副本（`setsid`、关闭全部 fd、0–2 指向 `/dev/null`，经管道确认已起来），副本做完剩下的翻译并存进缓存，不安装；guest 进程立即退出，退出码和时间都不受影响。broker 的 `end_instance` 改为只等自己进程组里的进程（`waitpid(0)`），脱离了进程组的副本不拖住实例。宿主没有 `run_apart`（Windows）时等作业做完再退出。副本翻译一个镜像前先查缓存里是否已有（`cached`），并行运行的几个进程不重复翻译。
+> - **模式**：`aot`（默认）是上面的后台翻译；新的 `aot-wait`（`X86_SHADOW_AHEAD_OF_TIME_WAIT`，`ELFRUN_ENGINE=aot-wait`、`--engine aot-wait`）保留原来的同步行为，测试用它得到确定的"提前翻译"结果。没有线程或没有缓存时 `aot` 也同步翻译。guest 的 fork 子进程（Linux 经 `pthread_atfork`：fork 前取引擎锁，子进程里 `x86_shadow_fork_child` 放开锁、丢掉作业）不继承父进程的作业，它们由父进程做完。
+> - **位置无关的条目**：翻译请求可以要求可重定位（`X86TranslateRequest.relocations`），翻译器把代码里每个含 guest 地址、银行地址或两者距离的位置记成一条重定位（`X86Relocation`：`GUEST64` 是 64 位 guest 地址，如字面量、出口桩的目标、陷入和系统调用的 guest RIP；`BANK64` 是 64 位银行地址，如出口桩的补丁位置、远跳板；`GUEST_DISP32` 是近 RIP 相对操作数的 disp32），`call` 压返回地址一律用字面量。块头不用记：键随 guest 地址、入口指针随银行地址移动，装入时统一修正。条目的块记录和链接记录用相对镜像起点的偏移（`X86ImageBlock.guest_offset`、`X86ImagePatch.target_offset`），头部记下翻译时的镜像起点和银行地址，重定位按 `uint32_t`（偏移 << 2 | 种类）存。键只有一种：它哈希相对镜像起点的一切，不含地址。
+> - **装入时**：镜像在原地址时条目原样使用。换了地址时，银行先放在与镜像保持原距离的位置（RIP 相对操作数的 disp32 不变），拿不到就放在镜像附近，再按重定位表修正；距离超出 disp32 就当未命中。银行离镜像超过 1 GiB 时翻译器把每个 RIP 相对操作数都改写成经寄存器的远形式（`far_rip_relative`，头部记下），这样的条目放在任何地址都行；Windows 的银行总在 guest 代码 ±2 GiB 之外，它的条目都是这种。映射的代码（`ContentCache.map`）只有修正过的页被复制。
+> - **银行保留区**：未能安装的镜像（代码在翻译期间变了、银行表满了、条目放不下）、没有块的镜像和收养失败的银行都经 `release_code` 释放（Linux `munmap`，Windows `VirtualFree`），不再留下 64 MiB 的空保留区。
+>
+> 启动时间（毫秒，中位数和最小–最大，除注明外各 7 次，4 核机器与其他任务共用，单次波动可达 ±50%；冷：每次运行前清空缓存，并等上一次的后台副本结束；热：先跑一次不计时）：
+>
+| 程序 | shadow | 之前 aot 冷 | 之前 aot 热 | 之后 aot 冷 | 之后 aot 热 |
+> | --- | --- | --- | --- | --- | --- |
+> | 动态 glibc hello | 9.7（7.4–14.6） | 87.3（80.6–183.4） | 13.7（13.3–19.9） | 21.2（12.2–24.4） | 24.5（23.4–39.3），交错复测 14.3 对之前 14.2 |
+> | 动态 musl hello（Alpine） | 8.8（6.7–20.4） | 23.4（22.1–26.4） | 8.7（7.0–14.3） | 7.8（6.8–11.2） | 8.1（7.1–12.1） |
+> | python3 `-c pass`（Alpine） | 76.5（53.8–95.4） | 209.1（180.4–237.0） | 54.4（43.4–64.3，5 次） | 未测 | 未测 |
+>
+> 之后的 glibc 热启动那一组（24.5）比其余各组都慢，而同样从缓存装入 4 个镜像、运行时翻译块数相同（115）；不持锁、两个构建交错各跑 15 次复测，中位数之前 14.2、之后 14.3 ms，所以按噪声处理。python 的之后两行因共用机器的锁队列没有测完，留待机器空闲时补测。冷启动时 glibc 只有程序本身（26 块）在 guest 退出前装上，libc、ld.so 由退出后的副本补进缓存；musl 同样。
+>
+> 缓存跨地址命中（宿主 glibc，先跑 hello 填缓存，再跑多链接了 libm、libresolv 的程序，libc 因此从 `0x4fffff5c5000` 移到 `0x4fffff4ca000`）：之前三个共有镜像（ld.so、vDSO、libc）命中两个，libc 的 79707 块重新翻译；之后三个都命中，libc 经重定位装入。`dlopen` 的库换地址（`tests/linux/dlopen.c` 的 `shift`）同样：之前 5 个镜像命中 4 个，之后 5 个。
+>
+> 测试（`tests/linux/run.sh`）：`aot-relocate` 在两个地址装入同一个库，第二次从缓存装入、经重定位（`image_relocations`），函数地址不同、结果正确；`aot-background-translate` 在 guest 睡眠时后台翻译完并装入（"translated in the background"，`image_background`），下一次全部从缓存装入；`aot-apart` 跑 `/bin/true`，进程退出后由副本补齐缓存，下一次全部从缓存装入。原来依赖同步翻译的测试改用 `aot-wait`。`tools/wine_smoke.sh` 新增 fork 子进程的检查：`dlopen` 测试程序在 fork 子进程里调用父进程 `dlopen` 的库，子进程从缓存装入全部镜像，库的范围里没有运行时翻译的块。
 >
 > **进度（Windows x64 的 AOT 引擎）。** Windows x64 worker 与 Linux worker 有了同样的引擎能力，设置和装配只有一份，worker 只提供宿主原语：
 >
-> - **设置一处读**：`x86_shadow_configure`（`engine/shadow/x86_64_config.c`）从三段文本得到模式、指令策略和 guest 的 CPU 模型（先 `x86_insn_policy_parse`，再在其上 `x86_insn_policy_choose_cpu`）。Linux worker 传 `ELFRUN_ENGINE`、`ELFRUN_INSN_POLICY`、`ELFRUN_CPU`，Windows x64 worker 传 `elfrun run --engine aot|shadow --insn-policy POLICY --cpu=BASELINE`（经 worker 选项，`OPTION_ENGINE`、`OPTION_INSN_POLICY`，格式 `VMIAWOP8`，含快照的 `--restore`、`--remap`、`--control`、`--dns`，以及身份的 `--user`、`--allow-setuid`）。两边默认都是 aot。`--cpu` 在 Windows 上原来就经 `x86_insn_policy_choose_cpu`，现在与 Linux 走同一个函数，同一条错误信息；静态改写构建拒绝 `--engine`、`--insn-policy` 和 `host` 以外的基线，ARM64 worker 拒绝前两者。
+> - **设置一处读**：`x86_shadow_configure`（`engine/shadow/x86_64_config.c`）从三段文本得到模式、指令策略和 guest 的 CPU 模型（先 `x86_insn_policy_parse`，再在其上 `x86_insn_policy_choose_cpu`）。Linux worker 传 `ELFRUN_ENGINE`、`ELFRUN_INSN_POLICY`、`ELFRUN_CPU`，Windows x64 worker 传 `elfrun run --engine aot|shadow --insn-policy POLICY --cpu=BASELINE`（经 worker 选项，`OPTION_ENGINE`、`OPTION_INSN_POLICY`，格式 `VMIAWOP8`，含快照的 `--restore`、`--remap`、`--control`、`--dns`，以及身份的 `--user`、`--allow-setuid`）。两边默认都是 aot。`--cpu` 在 Windows 上原来就经 `x86_insn_policy_choose_cpu`，现在与 Linux 走同一个函数，同一条错误信息；ARM64 worker 拒绝 `--engine`、`--insn-policy`。
 > - **模式属于引擎**（`X86ShadowHost.mode`）：按需模式下 `x86_shadow_translate_image` 什么也不做，所以调用它的地方（worker 装入程序时，以及以后在建立可执行文件映射时）不分模式。Linux 的两个 `LinuxEngine` 因此合成一个。指令策略的宿主部分：模拟的 RDTSC 默认读 guest 的单调时钟（引擎自己的默认，Linux 不再单独提供），RDRAND 和 RDSEED 用宿主的随机数（Windows 是 `BCryptGenRandom`）。
 > - **镜像**：`kernel_program_code_images`（`core/program.c`；单个 ELF 是 `core/elf.c` 的 `guest_code_image`）给出程序和解释器的 `GuestCodeImage`，原来 Linux 的 `code_image` 移到这里，两个 worker 共用。Windows worker 在引擎启动后、guest 开始前翻译程序、解释器和 vDSO（`translate_program`），之后 ld.so 和 `dlopen` 映射的库经上面的钩子翻译；`execve` 时 core 持有地址空间的写锁，而翻译要拿读锁，所以翻译放到系统调用返回、锁放开之后。
 > - **缓存**：Windows 的 `ContentCache` 在启动器打开的目录里，句柄经 worker 选项（`HANDLE_CACHE`）交给 worker；worker 不知道路径，只经句柄相对打开、创建和改名（`nt_open`、`nt_rename`，`windows/nt.h`），这也是 AppContainer 里的 worker 唯一能做的。条目以只读视图装入（`MapViewOfFile`）。写入先写本进程自己的 `KEY.PID-N.tmp`，再改名到条目上（`FILE_RENAME_INFORMATION_EX`，替换、POSIX 语义；宿主不支持时退回 `FILE_RENAME_INFORMATION`）。几个 worker 同时写同一条目时总有一个赢，读者看到的是完整的旧条目或新条目；改名失败（条目正被别的进程映射而宿主没有 POSIX 语义）就删掉临时文件，原条目同样有效，因为键覆盖了条目依赖的一切（镜像内容和地址、特性集即指令策略和执行的指令集、翻译器和格式版本）。
 > - **目录**是 `%ELFRUN_CACHE_DIR%`（设为空串则不用缓存），否则 `%LOCALAPPDATA%\vmia\cache`，不在启动器旁边：缓存属于一个用户和一台机器，Windows 的缓存都放在 LocalAppData；启动器所在的目录可能只读，又被所有用户共用（Program Files），一个用户不应执行另一个用户写下的翻译。AppContainer 里的 worker 经句柄打开条目时，Windows 仍按它的令牌检查，所以启动器给目录加一条可继承的 ACE，授予启动器自己的能力（`DeriveCapabilitySidsFromName("vmiaContentCache")`），只有它启动的 worker 带这个能力；任何一步失败，worker 就不带缓存运行。这条路径没有在真实 Windows 上跑过：wine 没有 AppContainer，engine-test 构建不走它。
-> - **fork 子进程**：父进程把程序、解释器和 vDSO 的镜像（起止和入口）连同指令策略、模式和缓存目录的句柄放进 fork 快照（`PART_IMAGES`），子进程用 `x86_shadow_load_image` 只从缓存装入，缓存里没有就按需翻译，不为一个可能马上 `execve` 的子进程提前翻译整个镜像。代码银行不是 guest 内存，不在快照里，父进程银行的地址在子进程里是空的。Windows 的 `allocate_code` 现在像 Linux 一样不把银行放进 arena（`core/mm.h`：arena 只放 guest 内存；以前银行会放在镜像起点之后 64 MiB 处，挤占布局给之后映射的位置），银行离 guest 代码超过 ±2 GiB，条目都可重定位，地址被占时装到别处。子进程之间不共享页：没有 `ContentCache.map`（视图不能放进已保留的银行，要用 `VirtualAlloc2` 的占位区，见 perf-shadow.md 第 3 步第 5 点），每个进程复制条目的代码。父进程之后映射的库不在快照的镜像里，子进程里按需翻译（90-known-defects.md）。
+> - **fork 子进程**：父进程把引擎知道的全部镜像（`x86_shadow_each_image`：程序、解释器、vDSO，以及之后映射的库，各自的起止和入口）连同指令策略、模式和缓存目录的句柄放进 fork 快照（`PART_IMAGES`），子进程用 `x86_shadow_load_image` 只从缓存装入，缓存里没有就按需翻译，不为一个可能马上 `execve` 的子进程提前翻译整个镜像。父进程还在后台翻译的镜像，子进程里也是缓存未命中，按需翻译。代码银行不是 guest 内存，不在快照里，父进程银行的地址在子进程里是空的。Windows 的 `allocate_code` 现在像 Linux 一样不把银行放进 arena（`core/mm.h`：arena 只放 guest 内存；以前银行会放在镜像起点之后 64 MiB 处，挤占布局给之后映射的位置），银行离 guest 代码超过 ±2 GiB，条目都可重定位，地址被占时装到别处。子进程之间不共享页：没有 `ContentCache.map`（视图不能放进已保留的银行，要用 `VirtualAlloc2` 的占位区，见 perf-shadow.md 第 3 步第 5 点），每个进程复制条目的代码（90-known-defects.md）。
 > - **测试**：`tools/wine_smoke.sh` 用两种模式各跑一遍 smoke（`--engine shadow`，然后 `--engine aot`，缓存从空开始，fork 子进程和 `execve` 后的程序已经从缓存装入），再跑一次检查程序从缓存装入（"aot cache hit"）；再用宿主 glibc 编译的 `tests/linux/dlopen.c` 跑两次（guest 的根是只放了宿主 ld.so、libc 和测试库的目录）：第一次 libc 和 `dlopen` 的库都在映射时提前翻译，库的范围里没有一个块在运行时翻译，第二次都从缓存装入（"dlopen library"）；x86-64-v2 的指令集检查也两种模式各一遍。wine 下的启动时间（仅供参考，见 90-known-defects.md 引擎待办）：从进程启动到退出，engine-test worker，wineserver 常驻，4 核开发机上各跑 11 次，单位秒，最好 / 中位：静态 PIE（`smoke isa`，缓存一项）影子 0.115 / 0.119，AOT 冷 0.125 / 0.130，AOT 热 0.119 / 0.167；动态 busybox（`true`，musl 装载器约两万个块，缓存两项）影子 0.053 / 0.116，AOT 冷 0.127 / 0.158，AOT 热 0.141 / 0.151。冷热之差就是整映像翻译的十几到几十毫秒；这样短的程序由 wine 的进程启动主导，热缓存也不比影子快：Windows 上缓存项是复制进代码区的（没有 `map`），装入两万个块的代价和影子只翻译用到的几百个块相当。AOT 的收益在跑得久、用到的代码多的程序上（没有运行时的翻译停顿），这里没有量。
 >
-> **Linux 原地引擎已退役。** 它（Syscall User Dispatch + FSGSBASE）让 guest 指令直接在宿主 CPU 上执行，因此无法执行指令策略，也没有快照需要的安全点；Linux 宿主又只用于开发和验证，没有产品路径依赖它。翻译引擎同样让 guest 留在自己的地址上。实测（静态 musl 程序，单位秒，宿主 / 原地 / 影子 / AOT）：递归 fib(32) 0.01 / 0.01 / 0.05 / 0.05，紧循环 0.05 / 0.06 / 0.05 / 0.05，qsort 200 万项 0.61 / 0.72 / 5.66 / 5.46，函数指针调用 1 亿次 0.11 / 0.11 / 2.23 / 2.21。直线代码没有可测的开销，间接跳转、经指针调用和返回当时慢 8 到 20 倍：每次都经调度器切栈、`pushfq`/`popfq`、查表。macOS 和 Windows 的原地路径是产品路径，在 aarch64 有 AOT 之前保留。
+> **Linux 原地引擎已退役。** 它（Syscall User Dispatch + FSGSBASE）让 guest 指令直接在宿主 CPU 上执行，因此无法执行指令策略，也没有快照需要的安全点；Linux 宿主又只用于开发和验证，没有产品路径依赖它。翻译引擎同样让 guest 留在自己的地址上。实测（静态 musl 程序，单位秒，宿主 / 原地 / 影子 / AOT）：递归 fib(32) 0.01 / 0.01 / 0.05 / 0.05，紧循环 0.05 / 0.06 / 0.05 / 0.05，qsort 200 万项 0.61 / 0.72 / 5.66 / 5.46，函数指针调用 1 亿次 0.11 / 0.11 / 2.23 / 2.21。直线代码没有可测的开销，间接跳转、经指针调用和返回当时慢 8 到 20 倍：每次都经调度器切栈、`pushfq`/`popfq`、查表（下面几版翻译器把这几项降到接近原生）。macOS 和 Windows 的原地路径后来以同样的理由退役（[01-engines.md](01-engines.md)）。
 >
 > **间接分支优化（翻译器第 4 版）。** 三处改动，影子模式和 AOT 模式同时受益：
 >
@@ -85,7 +108,7 @@
 > - **基线只含用户代码能用、该级别每颗 CPU 都有的特性。** hypervisor、HTT、APIC 一类信息位，以及 RDTSCP、1 GiB 页、ERMS、FSGSBASE 都隐藏。具名基线的 guest 看到的就是基线本身，不是宿主与基线的交集；宿主缺基线的任何一位，worker 启动失败。没有 XSAVE 的基线（v1、v2）整个 0xd leaf 为零，XGETBV 得到 SIGILL；v3、v4 的 0xd.0 只报基线的 XCR0 分量，0xd.1 只有 XSAVEOPT：XSAVEC 不是每颗 v3、v4 CPU 都有，而 glibc 一看到它就把 `_dl_runtime_resolve_xsavec` 写进 GOT。hypervisor 的 leaf（0x40000000 起）为零。厂商串、品牌串、缓存和拓扑的 leaf 仍是宿主的：glibc 只用它们调参数，选哪份实现仍受特性位约束。
 > - **XSAVE 区的大小不缩小。** 硬件 XSAVE 按宿主真实的 XCR0 写，与 guest 从 CPUID 得知的无关；glibc 的延迟绑定跳板用固定掩码（含 AVX-512）存进按 CPUID 0xd 定大小的缓冲区。所以 0xd.0 的 EBX、ECX 取宿主值与 2696（标准格式到 PKRU 为止）中较大的一个，guest 的缓冲区在它可能搬去的任何宿主上都够大。各分量的位置和大小（0xd.2 起的子 leaf）是模型的 XSAVE 区（`guest_cpu_x86_xstate`）：具名基线用 Intel 标准格式的位置，与宿主无关；`host` 用宿主 CPUID 给的位置。
 > - **信号帧随 CPU 模型。** 信号帧的布局由同一个模型导出（`abi/signal_layout.h` 的 `guest_signal_layout`，不另设表），进程在 `kernel_signal_set_cpu` 时记下（`KernelProcess.signal_layout`，worker 在建好模型后调用，快照恢复时按记录的模型重设）。x86-64：模型没有 XSAVE（v1、v2）时 fpstate 是 512 字节的 FXSAVE 映像，`uc_flags` 不含 `UC_FP_XSTATE`，sw_reserved 为零；有 XSAVE 时是模型 XCR0 的分量（不含 AMX 的 XTILEDATA，Linux 要进程申请后才放进帧），位置同 CPUID 0xd，`xstate_size` 是最后一个分量的结尾，`FP_XSTATE_MAGIC2` 紧随其后，`extended_size` 多 4 字节。帧里的值来自引擎的 XSAVE 区（宿主格式），按分量搬到模型的位置；`rt_sigreturn` 按 Linux 的 `check_xstate_in_sigframe` 检查（magic 不对时只恢复传统区），只恢复 `xfeatures` 与模型共有的分量，其余回到初始状态；XSAVE 头或 MXCSR 不合法（`XRSTOR` 会 #GP）得到 SIGSEGV。`AT_MINSIGSTKSZ` 按 Linux 的公式（`sigframe_ia32` 的上界加 fpstate、magic2 和对齐）：v1、v2 1440，v3 1776，v4 3632，有 AMX 的宿主 11952。备用栈放不下帧时得到 SIGSEGV，与 Linux 一致。帧的大小：v1、v2 是 512 字节，v3 是 832（`xfeatures` 0x7），v4 是 2688（0xe7）。aarch64：帧是 `fpsimd_context`，同步故障后加 `esr_context`，再加终止记录，都在 `__reserved` 之内；`AT_MINSIGSTKSZ` 是 4720，与没有 SVE、SME 的 Linux 相同。模型有 SVE、SME 时没有布局，worker 拒绝启动。单元测试是 `tests/core/test_signal_layout.c` 和 `tests/core/test_signal.c`，guest 测试是 `smoke xstate`（`tests/linux/run.sh` 和 `tools/wine_smoke.sh` 在各基线、两个引擎上运行，`host` 的输出与宿主内核的相同）。
-> - **x86-64 默认仍是 `host`**：CPUID 照常直接执行，不陷入，也不隐藏任何特性。隐藏 AVX2 会让每个 guest 失去最快的字符串函数，而快照还没有实现；快照落地时，由快照命令要求 guest 以具名基线启动。Linux worker 用 `ELFRUN_CPU`（`host`、`x86-64-v1` 到 `x86-64-v4`）选择，Windows x64 影子 worker 用 `elfrun run --cpu=BASELINE`（模型和策略随 fork 快照传给子进程，auxv 按所选模型给）；两者都经 `x86_shadow_configure` 读设置，由 `x86_insn_policy_choose_cpu` 建模型和策略。Windows x64 的静态改写 worker 原样执行 guest 代码，只接受 `host`。aarch64 的默认同样是 `host`（见下文"aarch64 的指令集"）：Windows ARM64 worker 用 `--cpu=BASELINE` 选择，macOS 的翻译路径（`fixed_native.c`）只用默认；macOS 的原地路径原样执行 guest 代码，看到宿主的全部特性。
+> - **x86-64 默认仍是 `host`**：CPUID 照常直接执行，不陷入，也不隐藏任何特性。隐藏 AVX2 会让每个 guest 失去最快的字符串函数，而快照还没有实现；快照落地时，由快照命令要求 guest 以具名基线启动。Linux worker 用 `ELFRUN_CPU`（`host`、`x86-64-v1` 到 `x86-64-v4`）选择，Windows x64 worker 用 `elfrun run --cpu=BASELINE`（模型和策略随 fork 快照传给子进程，auxv 按所选模型给）；两者都经 `x86_shadow_configure` 读设置，由 `x86_insn_policy_choose_cpu` 建模型和策略。aarch64 的默认同样是 `host`（见下文"aarch64 的指令集"）：Windows ARM64 worker 用 `--cpu=BASELINE` 选择，macOS 的翻译路径（`fixed_native.c`）只用默认；macOS 尚存的原地路径（静态 PIE，[01-engines.md](01-engines.md)）原样执行 guest 代码，看到宿主的全部特性。
 > - **指令策略**新增 `xgetbv` 类（`0F 01 D0`）。`x86_insn_policy_set_cpu` 对具名基线把 CPUID 和 XGETBV 改为模拟（已禁止的保持禁止）；`cpuid-set`、`cpuid-clear` 在基线之后应用。翻译出的代码不含 CPUID 的结果（模拟发生在运行时），所以 AOT 缓存键不含模型本身，只含动作表和下文执行的指令集；翻译器版本升到 9，因为多了一类结束块的指令。
 > - **快照记录**：`GuestCpuModel` 是 56 字节、没有填充的定长结构，按原样写入。`guest_cpu_model_check(recorded, host, emulated, &shortfall)` 判断 guest 能否在这台宿主上继续运行（同一架构，记录里的每一位宿主都有，或引擎能模拟），`shortfall.fatal` 给出第一个宿主缺而无法模拟的特性名（不能恢复），`shortfall.emulated` 给出第一个靠模拟补上的（能恢复，这些指令走慢路径）。`host` 基线的记录要求新宿主有原宿主的全部特性位，信息位也算，所以它实际上只能在同型号的机器上恢复。
 > - **隐藏也是拿走**（翻译器第 10 版，见下一段）：具名基线下，不问 CPUID 就执行基线没有的指令同样得到 SIGILL，在任何宿主上都一样。另有一处仍按宿主：aarch64 宿主的特性由 `guest_cpu_host` 探测：Linux 用 `getauxval(AT_HWCAP/AT_HWCAP2)`，macOS 用 `hw.optional.arm.FEAT_*`，Windows 用 `IsProcessorFeaturePresent`（只认得加密、CRC32、LSE、点积、JSCVT、LRCPC）。
@@ -114,7 +137,7 @@
 >
 > 实测（翻译器第 10 版，Linux worker，AVX-512、AMX 和 AVX512-FP16 宿主）：
 >
-> - `tests/linux/smoke.c` 的 `isa` 模式逐条执行 AVX2、BMI2、MOVBE、AVX-512、AVX512-FP16 指令，影子和 AOT 引擎、静态和动态链接结果相同：v1、v2 下五条都得到 SIGILL，`si_code`、`si_addr`、RIP 和执行前设的 rax 都对，LZCNT 按 BSR 得 7；v3 下 AVX2、BMI2、MOVBE 执行，AVX-512 和 FP16 得到 SIGILL；v4 下只有 FP16 得到 SIGILL；`host` 下全部执行，LZCNT 得 56。Windows x64 影子 worker（wine）在 v2、v3、v4 下分别在 AVX2、AVX-512、FP16 那条指令以 132 退出，`host` 下全部执行。
+> - `tests/linux/smoke.c` 的 `isa` 模式逐条执行 AVX2、BMI2、MOVBE、AVX-512、AVX512-FP16 指令，影子和 AOT 引擎、静态和动态链接结果相同：v1、v2 下五条都得到 SIGILL，`si_code`、`si_addr`、RIP 和执行前设的 rax 都对，LZCNT 按 BSR 得 7；v3 下 AVX2、BMI2、MOVBE 执行，AVX-512 和 FP16 得到 SIGILL；v4 下只有 FP16 得到 SIGILL；`host` 下全部执行，LZCNT 得 56。Windows x64 worker（wine）在 v2、v3、v4 下分别在 AVX2、AVX-512、FP16 那条指令以 132 退出，`host` 下全部执行。
 > - `-march=x86-64-v3` 编译的 glibc 程序（`tests/linux/march.c`）在 v2 下死于 SIGILL（132），在 v3 和 `host` 下输出正确；普通的 glibc 程序、python3、sh 在 v1 到 v4 下都正常运行。
 > - 翻译开销：逐块翻译 python3.11 的 `.text`（3 MB，84 万条指令），`host`（不查表）每条指令 46–48 ns，v3 50–52 ns，即翻译时间多约 7%（每条 3.5 ns），只在翻译时付出；冷启动 AOT 翻译 python3 加其库，两者的差别在噪声之内（220–300 ms）。运行时没有差别：翻译出的代码与 `host` 相同，只有被禁止或模拟的指令不同。
 >
@@ -248,7 +271,7 @@ int worker_main(const WorkerConfig *config) {          // worker/main.c
     KernelProcess *process = kernel_process_create(host, instance);
     kernel_mounts_setup(process, config->mounts, config->mount_count);   // 挂载表
     const GuestAbi *abi = guest_abi_for(config->image);  // 由 ELF 头里的 e_machine 决定
-    const Engine *engine = engine_select(abi, config->image, NULL);  // native 或 shadow，规则见阶段 1.1
+    const Engine *engine = engine_for(abi, config->engine);  // 影子引擎，按需或 AOT 模式
     kernel_process_bind(process, abi, engine);
     return kernel_exec_initial(process, config->argv, config->envp);     // 不返回，直到进程退出
 }
@@ -280,7 +303,7 @@ int worker_main(const WorkerConfig *config) {          // worker/main.c
 3. 故障类信号（`SIGSEGV`、`SIGBUS`、`SIGFPE`、`SIGILL`）：VEH 回调经 `fault.c` 分类后调用 `kernel_fault`。
 4. `kernel_block_begin` 返回"被信号打断"时，syscall 返回 `-EINTR` 或按 `SA_RESTART` 重启，这部分已经在 `core/` 里。
 
-> **进度（Windows x64 影子 worker）。** 故障和 kick 已接上，走与 Linux 相同的引擎路径：
+> **进度（Windows x64 worker）。** 故障和 kick 已接上，走与 Linux 相同的引擎路径：
 >
 > - **故障**：`windows/worker.c` 的 VEH（`shadow_exception`）只做翻译：写监视交给 `x86_shadow_write_fault`；单步陷阱交给 `x86_shadow_steer`；其余异常由 `exception_of` 把 Windows 异常记录翻成处理器异常（`X86Exception`：#DE、#BP、#UD、#GP、#PF、#AC、浮点），交给 `x86_shadow_catch_exception`。由异常得出信号号、`si_code`、`si_addr` 的规则（MAPERR 和 ACCERR 按 guest 内存映射区分，#GP 是 `SI_KERNEL`，#BP 报在指令之后）在引擎里（`exception_signal`），按 Linux 的陷阱处理函数写；Linux worker 的宿主信号已经带着内核给的这些值，仍走 `x86_shadow_catch_fault`。两条路都在安全点由宿主的 `safe_point` 调 `kernel_signal_fault`。`windows/` 里没有 Linux 信号号。顺带修了引擎的两处：`si_addr` 是宿主 PC 的故障（SIGILL、SIGFPE）在安全点换成 guest 指令的地址；`x86_shadow_write_fault` 曾把第 0 页当成刚释放的写监视页（空槽是 0），访问地址 16 的写在 Windows 上因此无限重试，这就是 wine 下 SIGSEGV 处理函数"挂住"的原因。
 > - **kick**：`windows_threads_set_kick` 挂在 `windows_thread_interrupt` 上。`kick_thread` 先 `x86_shadow_request_safe_point`，线程在 worker 自己的代码里（系统调用中、尚未进入 guest）就到此为止，它回 guest 之前会经过检查；否则 `SuspendThread`、`GetThreadContext`、`x86_shadow_steer`、`SetThreadContext`、`ResumeThread`。线程正在异常分派里或引擎的 C 代码里（steer 移不动它）时，让出时间片后重试，直到它回到翻译代码或已经取走安全点，次数有上限；写监视的 VEH 返回前自己也查一次请求。没有选"在块入口和回边检查标志"的协作式方案：它让每个 guest 循环多一次内存读取，而挂起线程在 Windows 和 wine 上都可用（wine 用宿主信号实现挂起，与 Linux worker 的做法相同）。
@@ -293,29 +316,24 @@ int worker_main(const WorkerConfig *config) {          // worker/main.c
 - 回归套件里 `signal.*` 的用例在 Windows 上通过；gVisor 的 `sigaction`、`sigaltstack`、`sigreturn`、`kill`（对自身）、`alarm`、`itimer`、`fault` 套件在 Windows 上的失败名单与 macOS 一致。
 - `windows/` 或 `host/win32/` 里没有任何 Linux 信号号和信号帧结构。
 
-### 5.5 原地执行引擎
+### 5.5 原地执行退役
 
-**前置。** 5.3 完成（只有一个 worker 入口）。可以与 5.4 并行。
+原计划把 macOS 和 Windows x64 的原地执行整理成 `Engine` 的一份实现，与影子引擎在运行时选择。这个计划取消：原地执行退役，guest 代码一律经翻译引擎执行，理由、能力盘点和进度在 [01-engines.md](01-engines.md)。
 
-**做什么。**
+- **Windows x64。** 模式 (i)（`find_profile`、陷阱改写、`handle_trap`）已删除，`ELF_RUNTIME_X86_SHADOW` 随之删除。只有一个构建 `windows/build_x86_64.sh`，产出 `elfrun.exe`（及测试用的 `elfrun-engine-test.exe`），回归套件运行它。
+- **macOS。** 构建期 profile（路径 1）、原地 rebase（路径 3）和静态 PIE 的原地执行（路径 4，`map_image`、`enter_guest`、`dispatch_syscall`，以及 `guest_code.c`、`guest_jit.c`、`syscall_entry.c`、`entry.S`、`jit_alias.c`）都已删除，`macos/worker.c` 只装入影子引擎。
+- **双映射 JIT。** 同一共享对象的 RW 和 RX 两个别名：从共享可执行映射翻译的代码不算不可变，翻译时把可写共享映射写保护，写任何一个就丢弃全部共享代码（`engine/shadow/x86_64.c` 和 `macos/fixed_native.c` 的 `arm_shared_locked`，01-engines.md"退役的进度"）。x86-64 有 `tests/linux/smoke.c` 的 `code-dual-mapped`；aarch64 只编译过。
+- **完成标准。** 前两条已做到。尚待在 Apple Silicon 上确认：回归套件的失败名单不增加，`rewrite.elf-jit-alias-aarch64`、`rewrite.elf-jit-inflight-aarch64` 在影子引擎上通过（[90-known-defects.md](90-known-defects.md)"原地执行退役之后"）。
 
-1. **macOS。** 把 `macos/worker.c` 里原地执行的部分（`map_image`、`install_x18`、`map_library`、`enter_guest`、`dispatch_syscall`、`clone_thread`、`capture_signal`、`dispatch_fault`），连同 `guest_code.c`、`guest_jit.c`、`syscall_entry.c`、`entry.S`，整理成 `Engine` 的一份实现：
-   - 与宿主无关的部分（补丁点的来源和应用、syscall 跳板布局、写监视和 JIT 双映射的登记）进 `engine/native/`；
-   - `MAP_JIT`、`pthread_jit_write_protect_np`、信号捕获、进入和返回的汇编进 `host/darwin/`。
-   - `darwin_guest.c` 剩下的 `guest_code_available` 和 `guest_jit_*` 调用改为经 `Engine` 的能力接口（可执行映射、JIT 双映射）。
-2. **Windows x64。** 模式 (i) 的 `find_profile`、陷阱改写、`handle_trap` 按同样的划分进 `engine/native/` 和 `host/win32/`。`ELF_RUNTIME_X86_SHADOW` 删除：一个可执行文件同时链接两个引擎，`engine_select` 在运行时选择——有匹配 profile 时用 native，否则用 shadow。`windows/build.py` 和 `build_x86_64_shadow.sh` 合并成一个构建，回归套件改为运行这一个可执行文件。
-3. 补丁点的来源抽象成一个接口，profile 和运行时扫描是它的两份实现。两个平台的构建期 profile 生成（`macos/rewrite_x18.py`、`windows/build.py` 的 objdump 部分）共用这个格式。
+**后续（性能，来自删除的原地双映射实现，01-engines.md"JIT 改写代码的代价"）。** 都不影响正确性，这次没有移植：
 
-**完成标准。**
-
-- `engine/native/` 不包含任何宿主头文件。
-- macOS 和 Windows x64 各只有一个 worker 可执行文件，引擎在运行时选择。
-- `grep -rn ELF_RUNTIME_X86_SHADOW runtime/` 无结果。
-- 回归套件在两个平台上的失败名单不增加；按 `PERFORMANCE_HANDOFF.md` 复测静态 PIE 在 native 引擎下的耗时，不下降。
+1. **按共享对象记录别名。** 今天的失效是全局的：一旦有共享可执行代码，每个可写共享映射都被写保护，写任何一个都丢弃全部共享代码，重译时再全部武装。改为按对象（文件的 dev/ino，memfd 的身份）记录哪些可写映射是哪些可执行映射的别名，只保护和失效同一对象的映射；写别处的共享内存（共享环形缓冲、数据库页）就不再付代价。`mm_map` 已经知道映射的文件，记录要放在 `GuestRegion` 旁或 core 的映射表里，两种架构共用。
+2. **经另一个视图重放写入，不解除保护。** 写故障时解码存储指令，经一个不受保护的宿主视图（同一对象的第二个宿主映射）写入，页保持只读，下一次写照样被看见。省去"解除保护、整页失效、重新武装"的来回；JIT 交替写和执行时这是主要代价。需要每个架构的存储指令解码（原实现是 aarch64 的 `guest_jit_store`，只解码单寄存器的存储，`STP` 这样的形式让 guest 收到 `SIGSEGV`；移植时要覆盖全部形式，否则不如今天的做法），以及宿主上的第二个视图（Darwin 的 `mach_vm_remap`，Linux 的 memfd 再映射一次，Windows 的 section 视图）。
+3. **按 4 KiB 子页发布带版本的翻译。** 16 KiB 的页里只失效写到的子页；旧版本被正在执行它的线程持有，调用返回后再回收，所以不需要停下其他线程。aarch64 的 16 KiB 页上收益最大；x86 的页本来就是 4 KiB。
 
 ## 本阶段完成后的状态
 
-- 两个引擎：原地执行和影子翻译。影子翻译有一个骨架、两个翻译器。一个 worker 入口，引擎在运行时选择。
+- 一个引擎：影子翻译（含 AOT 模式），一个骨架、两个翻译器。一个 worker 入口。
 - 增加一个宿主不需要写引擎代码；增加一个 guest 架构不需要写宿主代码。
 - 三个宿主和架构的组合（Darwin 上的 aarch64、Win32 上的 aarch64、Win32 上的 x86-64）在功能上的差异只来自宿主原语的能力，例如 Windows 没有 `fork`。
 
@@ -328,14 +346,14 @@ int worker_main(const WorkerConfig *config) {          // worker/main.c
 | `macos/fixed_native.c` | 1239（正文写 1714） | 引擎适配、装载、`execve` 复位、线程、故障，以及阶段 4 没有迁走的若干 syscall |
 | `windows/aarch64_worker.c` | 779（正文写 738） | 引擎适配、装载、线程，以及仍经 `GuestOperation` 的 syscall |
 | `engine/shadow/aarch64.h` | 45 | 只有 `aarch64_shadow_save_context` 和 `_load_context` 两个内联函数，已被两个 worker 共用 |
-| `macos/guest_code.c` | 583 | **不属于影子引擎**，见下文第 4 条 |
+| `macos/guest_code.c` | 583 | **不属于影子引擎**，见下文第 4 条（已随原地执行删除） |
 
 ### 正文与代码不符之处
 
 1. **"阶段 4 已经迁走"的表不成立。** 信号那一行成立（`fn_dequeue_signal_locked` 等已不在 `fixed_native.c`）。线程和杂项两行不成立：`fn_clone_thread`、`fn_thread_start`、`publish_tid`、`writable_tid`、`fn_sysinfo`、`fn_affinity` 仍在 `fixed_native.c`。`aarch64_shadow_handle_syscall`（macOS）自己回答 `set_tid_address`（96）、`set_robust_list`/`get_robust_list`（99、100）、`gettid`（178）、`sched_getaffinity`（123）、`sysinfo`（179）、`clone`（220，含 fork 和建线程）和 `ppoll`（73）的一个特例，还自己处理线程退出（robust list、`clear_tid`、futex 唤醒）。Windows ARM64 的 syscall 仍经 `GuestHost`/`win_operation` 的 `GuestOperation` 分支，所以 M3 的"`GuestOperation` 删除"对这个 worker 没有达到。这些都是 kernel 语义，不是引擎差异，不计入闸门（见下文"不计入闸门的部分"），但它们决定了 `aarch64_shadow_handle_syscall` 本阶段还不能进引擎。
 2. **正文现状表的"写监视"一行配错了函数。** Windows 一侧没有 `handle_write_watch_fault` 的对应函数，写故障的处理直接写在 `win_veh_handler` 里；`page_is_immutable` 两边都有，与写监视无关。fork 后的重建不在 `fixed_native.c:1434`，在 `aarch64_shadow_handle_syscall` 的 `case 220` 里。
 3. **每线程指针。** 正文目标表写 aarch64 用 x18。影子引擎不用 x18，也不用任何宿主 TLS：进入 guest 后线程状态一直在宿主 x28（`shadow_entry.S`，guest 的 x18、x26..x28 虚拟化在 `virt_x` 里）。所以 aarch64 不需要 `SHADOW_LOAD_THREAD_STATE` 之类的宏，快路径里也没有宿主名字。x18 是 macOS 原地执行路径的约定。只有宿主的异步信号处理函数要从宿主线程找到线程状态，macOS 现在用 `darwin_guest_thread_current()`，也可以直接从 ucontext 读 x28。
-4. **`macos/guest_code.c` 不是这个引擎的一部分。** 它是原地执行路径（路径 1 和 4）的代码缓存：每条 guest 指令 8 个字的槽、自己的 veneer 和门，不调用 `arch/aarch64/shadow_emit.c`，调用者是 `macos/worker.c`。它归 5.5。但它的写监视和宿主作用域（`watch_source`、`release_watch`、`guest_code_host_enter/leave/block/unblock`、`guest_code_write_fault`）与 `fixed_native.c` 里的几乎逐行相同，是第三份；见下文"x86 与 aarch64 共用骨架"。
+4. **`macos/guest_code.c` 不是这个引擎的一部分。**（已随原地执行删除。）它是原地执行路径（当时的路径 1 和 4）的代码缓存：每条 guest 指令 8 个字的槽、自己的 veneer 和门，不调用 `arch/aarch64/shadow_emit.c`，调用者是 `macos/worker.c`。它归 5.5。但它的写监视和宿主作用域（`watch_source`、`release_watch`、`guest_code_host_enter/leave/block/unblock`、`guest_code_write_fault`）与 `fixed_native.c` 里的几乎逐行相同，是第三份；见下文"x86 与 aarch64 共用骨架"。
 5. **`arch/` 里有宿主名字。** `arch/aarch64/shadow_abi.h` 用 `#ifdef __APPLE__` 选 `FN_PAGE_SHIFT`（14 或 12）和符号前缀 `FN_SYM`。页大小必须是编译期常量（快路径的 `ubfx` 直接用它），但应当由构建传入（`-DAARCH64_SHADOW_PAGE_SHIFT=14`），而不是由宿主宏推出。符号前缀是目标文件格式的事，可以留着。
 
 ### 差异表
@@ -352,7 +370,7 @@ int worker_main(const WorkerConfig *config) {          // worker/main.c
 | 6 | 按范围失效：回填撤销 | `fixed_native_invalidate`：成批时只切一次 `pthread_jit_write_protect_np`，`sys_icache_invalidate` | `invalidate_range_locked`：直接写，`FlushInstructionCache` | 写代码的方式 | A | 同 2 |
 | 7 | 按范围失效：大范围 | 范围超过表大小时扫表（`FN_TABLE_SIZE` 项） | 总是逐页循环；`munmap` 几 GiB 的保留区要循环上百万次 | 结果相同，Windows 慢 | = | 取 macOS |
 | 8 | 按范围失效：写监视 | `drop_watch_range` 只清 `protected` 标志，不恢复宿主保护 | 对 `protected` 的页 `VirtualProtect(PAGE_READWRITE)` 后清标志 | macOS 依赖调用者紧接着重设保护（`darwin_guest.c` 里每个 `exec_invalidate` 后面都是 `mmap(MAP_FIXED)`、`mprotect` 或 `munmap`）。原因可解释，但 `core/mm.c` 的 `mm_advise` 在 `exec_invalidate` 之后调 `host->advise`，POSIX 的 `MADV_DONTNEED` 不改保护：macOS 一旦改用 `core/mm.c`，被监视的页会保持只读而监视表认为它已打开，guest 写它就会无限重试（`handle_write_watch_fault` 对未保护的监视页返回"已处理"） | 可解释 | 取 Windows 语义：失效时恢复宿主保护 |
-| 9 | 失效从哪里来 | 登记 `ExecHooks`（`invalidate`、`host_block`、`host_unblock`、`translates_all = 1`），由 `core/mm.c` 和 `darwin_guest.c` 调用 | 不登记 `ExecHooks`；在 `win_operation` 的 `GUEST_MMAP/MPROTECT/MUNMAP/MREMAP/MADVISE` 里直接调 `invalidate_range_locked` | Windows ARM64 还没移植到 `ExecHooks`。副作用：`windows/memory.c` 已经走 `core/mm.c`，那里的 `exec_invalidate` 在这个 worker 上是空操作；`translates_all` 为 0，guest 的 `PROT_EXEC` 映射在宿主上也是可执行的 | = | 引擎登记 `ExecHooks`，删除 `win_operation` 里的显式调用 |
+| 9 | 失效从哪里来 | 登记 `ExecHooks`（`invalidate`、`host_block`、`host_unblock`），由 `core/mm.c` 和 `darwin_guest.c` 调用 | 不登记 `ExecHooks`；在 `win_operation` 的 `GUEST_MMAP/MPROTECT/MUNMAP/MREMAP/MADVISE` 里直接调 `invalidate_range_locked` | Windows ARM64 还没移植到 `ExecHooks`。副作用：`windows/memory.c` 已经走 `core/mm.c`，那里的 `exec_invalidate` 在这个 worker 上是空操作；`translates_all` 为 0，guest 的 `PROT_EXEC` 映射在宿主上也是可执行的 | = | 引擎登记 `ExecHooks`，删除 `win_operation` 里的显式调用 |
 | 10 | `mmap(MAP_FIXED)` 的失效时机 | 映射**之前**（`core/mm.c` 的 `mm_map`、`darwin_guest.c`） | 映射**之后**（`win_operation` 的 `GUEST_MMAP`：先 `windows_mmap`，再 `invalidate_range_locked`）。按 #8，失效会把原来被监视的页 `VirtualProtect` 成 `PAGE_READWRITE`，覆盖新映射的保护：`MAP_FIXED` 映射成 `PROT_READ` 的页在宿主上可写，guest 写它不会得到 `SIGSEGV` | C1 | 按 #9 改走 `ExecHooks` 后自然消除；给 Windows 加回归用例 |
 | 11 | 武装写监视 | `arm_watch`：`ELFRUN_CODE_WRITE_WATCH=0` 可关；有宿主作用域打开时（`host_writers` 非 0）不武装 | `arm_watch_locked`：总是武装 | 开关和宿主作用域，见 #13 | B | 引擎；开关进 `AArch64ShadowHost.watch_enabled` |
 | 12 | 写故障 | `handle_write_watch_fault`：页在监视表里但 guest 无写权限，返回 0（真正的故障）；页已被另一个线程打开（`!protected`），返回 1 重试；否则 `release_watch`（先淘汰再 `mprotect`）并计数 | `win_veh_handler` 内联：只匹配 `protected` 的监视页；找不到就 `EXCEPTION_CONTINUE_SEARCH` | 两个线程同时写同一个被监视页：第二个线程拿到锁时页已打开，Windows 不认这个故障，进程以未处理的访问违例结束。代码和提交里都没有说明 | C2 | 取 macOS |
@@ -445,7 +463,7 @@ typedef struct {
 #### 引擎接口
 
 ```c
-int  aarch64_shadow_init(const AArch64ShadowHost *host);   // 登记 ExecHooks：invalidate、host_block、host_unblock、translates_all = 1
+int  aarch64_shadow_init(const AArch64ShadowHost *host);   // 登记 ExecHooks：invalidate、host_block、host_unblock
 // 装载者确定低 4 GiB 窗口之后（进程开始和每次 execve）。bias 为 0 表示不重定向。
 void aarch64_shadow_set_window(uintptr_t fixed_bias, uintptr_t reservation, size_t reservation_size);
 void aarch64_shadow_thread_init(AArch64ThreadState *state, void *dispatch_sp);  // dispatch_sp、fixed_bias、table_base
@@ -543,7 +561,7 @@ typedef struct ShadowUnit {
 | 机制 | 今天 | 共用后 |
 | --- | --- | --- |
 | 代码银行 | x86：最多 32 个，靠近 guest 代码分配，头部桩、格子从末端向下长；aarch64：链表，无上限，头部一页 | `shadow_bank.c`：从宿主分配、按字节递增、写入时经 `code_write_begin/end` 和 `flush_code`。头部内容和格子区由翻译器决定 |
-| 写监视和宿主作用域 | 三份：x86 的散列表（`WatchPage`，最好的一份）、`fixed_native.c` 的数组、`guest_code.c` 的数组；宿主作用域只有后两份 | `shadow_watch.c`：散列表加宿主作用域计数，页大小作参数。5.5 的原地引擎也用它，第三份随之消失。注意 x86 引擎今天没有宿主作用域：Linux 的 x86 worker 若把 guest 指针直接交给 `read(2)`，写进被监视页会得到 `EFAULT`，值得在 Linux 上写个用例确认 |
+| 写监视和宿主作用域 | 两份（第三份 `guest_code.c` 已随原地执行删除）：x86 的散列表（`WatchPage`，最好的一份）、`fixed_native.c` 的数组；宿主作用域只有后者。共享代码的武装和丢弃（`arm_shared_locked`、`drop_shared_locked`）两边各一份，互相用 "Mirror:" 注释指着 | `shadow_watch.c`：散列表加宿主作用域计数，页大小作参数，连同共享代码的武装和丢弃。注意 x86 引擎今天没有宿主作用域：Linux 的 x86 worker 若把 guest 指针直接交给 `read(2)`，写进被监视页会得到 `EFAULT`，值得在 Linux 上写个用例确认 |
 | 回填日志 | x86：链表，记 4 字节 rel32；aarch64：数组，记 4 字节指令 | `shadow_patch.c`：记地址、原字节（最多 8 字节）、目标的 guest 范围；撤销是"把原字节写回并刷新" |
 | 按 guest 范围失效 | x86：扫全部块；aarch64：逐页或扫表 | 上文的按页单元索引 |
 | 统计 | 各自的结构 | 公共前缀（单元数、回填、失效、写故障、银行字节），各自再加字段 |

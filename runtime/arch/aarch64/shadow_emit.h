@@ -102,6 +102,9 @@ extern void aarch64_shadow_dispatch_indirect(void);
 extern void aarch64_shadow_direct_trampoline(void);
 extern void aarch64_shadow_syscall_trampoline(void);
 extern void aarch64_shadow_trap_trampoline(void);
+// Where a worker steers a thread interrupted in translated code, its guest pc in FN_TRAP_ARG: it
+// calls the worker's aarch64_shadow_handle_async_signal (engine/shadow/aarch64.h, "Safe points").
+extern void aarch64_shadow_async_signal_trampoline(void);
 
 // Host callbacks invoked by shadow_entry.S on cold misses, syscalls, and traps. Each returns the
 // shadow address to go on at, with the guest's registers as `state` then holds them. A trap
@@ -120,5 +123,9 @@ int aarch64_translate_page(const AArch64TranslateRequest *req, AArch64TranslateR
 int aarch64_page_same_source(const AArch64ShadowPage *page, const uint32_t *source, int immutable,
                              const unsigned char digest[32]);
 uint64_t aarch64_shadow_guest_pc(const AArch64ShadowPage *page, uintptr_t host_pc);
+// Whether `host_pc`, in the page's translation, is where the translation of one of its guest
+// instructions starts, which only a safe point may interrupt the thread at (engine/shadow/
+// aarch64.h); its guest pc in *guest_pc when it is.
+int aarch64_shadow_guest_pc_exact(const AArch64ShadowPage *page, uintptr_t host_pc, uint64_t *guest_pc);
 
 #endif
