@@ -13,6 +13,7 @@
 //                    RDRAND) and print what they return, for tests/linux/run.sh to compare
 //   smoke child X    print "child X" and exit with status 3 when the thread is the process's first
 //                    (4 when not): what the process checks execute
+//   smoke pause      wait for a signal: a program other processes look at in /proc
 //   smoke overlay    run the checks of a root file system that is an overlay (core/fs/overlayfs.h)
 //                    over the lower layer "smoke overlay-lower" makes; they change the overlay
 //   smoke overlay-lower DIR
@@ -42,6 +43,7 @@
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/syscall.h>
+#include <sys/uio.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -360,6 +362,140 @@ static void check_filesystem(void) {
     report("dotdot-root", chdir("/../..") == 0 && getcwd(cwd, sizeof(cwd)) && !strcmp(cwd, "/"), ".. above /");
 }
 
+// The older and vectored file calls, made directly: utime, utimes, futimesat, the old getdents, preadv,
+// pwritev, preadv2, pwritev2 and fchmodat2.
+#ifndef SYS_fchmodat2
+#define SYS_fchmodat2 452
+#endif
+#ifndef RWF_HIPRI
+#define RWF_HIPRI 1
+#define RWF_DSYNC 2
+#endif
+
+// The old getdents's records in `buffer`: whether it lists `name` with type `type`, and how many.
+static int old_dirents_list(const char *buffer, long length, const char *name, unsigned char type, int *count) {
+    int found = 0;
+    *count = 0;
+    for (long at = 0; at < length;) {
+        unsigned short size;
+        memcpy(&size, buffer + at + 16, sizeof(size));
+        if (size < 20 || at + size > length) return 0;
+        found |= !strcmp(buffer + at + 18, name) && (unsigned char)buffer[at + size - 1] == type;
+        ++*count;
+        at += size;
+    }
+    return found;
+}
+
+static void check_old_file_calls(void) {
+    char base[] = "/tmp/smoke-calls.XXXXXX", path[64], link_path[64];
+    report("calls-mkdtemp", mkdtemp(base) != NULL, "mkdtemp below /tmp");
+    snprintf(path, sizeof(path), "%s/file", base);
+    snprintf(link_path, sizeof(link_path), "%s/link", base);
+    int fd = open(path, O_RDWR | O_CREAT, 0644);
+    report("calls-create", fd >= 0 && write(fd, "hello world", 11) == 11 && symlink("file", link_path) == 0,
+           "the file and a link to it");
+    struct stat status;
+
+    long times[2] = {100, 200};
+    report("utime", syscall(SYS_utime, path, times) == 0 && stat(path, &status) == 0 && status.st_atime == 100 &&
+                    status.st_mtim.tv_sec == 200 && status.st_mtim.tv_nsec == 0, "utime");
+    time_t now = time(NULL);
+    report("utime-now", syscall(SYS_utime, path, NULL) == 0 && stat(path, &status) == 0 &&
+                        status.st_mtime >= now - 5, "utime with no times");
+    errno = 0;
+    report("utime-missing", syscall(SYS_utime, "/definitely/missing", times) == -1 && errno == ENOENT,
+           "expected ENOENT");
+    struct timeval values[2] = {{300, 5}, {400, 999999}};
+    report("utimes", syscall(SYS_utimes, path, values) == 0 && stat(path, &status) == 0 &&
+                     status.st_atim.tv_nsec == 5000 && status.st_mtim.tv_sec == 400 &&
+                     status.st_mtim.tv_nsec == 999999000, "utimes");
+    int directory = open(base, O_RDONLY | O_DIRECTORY);
+    values[0].tv_sec = 500;
+    report("futimesat", syscall(SYS_futimesat, directory, "file", values) == 0 && stat(path, &status) == 0 &&
+                        status.st_atime == 500 && status.st_mtime == 400, "futimesat relative to a directory");
+    values[1].tv_usec = 1000000;
+    errno = 0;
+    report("utimes-invalid", syscall(SYS_utimes, path, values) == -1 && errno == EINVAL, "expected EINVAL");
+    errno = 0;
+    report("utimes-fault", syscall(SYS_utimes, path, (void *)16) == -1 && errno == EFAULT, "expected EFAULT");
+
+    char entries[1024];
+    long length = directory >= 0 ? syscall(SYS_getdents, directory, entries, sizeof(entries)) : -1;
+    int count = 0;
+    report("getdents-old", length > 0 && old_dirents_list(entries, length, "file", DT_REG, &count) &&
+                           old_dirents_list(entries, length, ".", DT_DIR, &count) &&
+                           old_dirents_list(entries, length, "link", DT_LNK, &count) && count == 4,
+           "the old getdents's records");
+    report("getdents-old-end", directory >= 0 && syscall(SYS_getdents, directory, entries, sizeof(entries)) == 0,
+           "end of the directory");
+    errno = 0;
+    report("getdents-old-notdir", syscall(SYS_getdents, fd, entries, sizeof(entries)) == -1 && errno == ENOTDIR,
+           "expected ENOTDIR");
+    errno = 0;
+    report("getdents-old-badf", syscall(SYS_getdents, 999, entries, sizeof(entries)) == -1 && errno == EBADF,
+           "expected EBADF");
+    if (directory >= 0) close(directory);
+
+    char first[5] = {0}, second[7] = {0};
+    struct iovec parts[2] = {{first, 5}, {second, 6}};
+    lseek(fd, 3, SEEK_SET);
+    report("preadv", syscall(SYS_preadv, fd, parts, 2, 0L, 0L) == 11 && !memcmp(first, "hello", 5) &&
+                     !strcmp(second, " world") && lseek(fd, 0, SEEK_CUR) == 3, "preadv, the offset untouched");
+    struct iovec patch[2] = {{"W", 1}, {"ORLD", 4}};
+    char text[16] = {0};
+    report("pwritev", syscall(SYS_pwritev, fd, patch, 2, 6L, 0L) == 5 && pread(fd, text, 11, 0) == 11 &&
+                      !strcmp(text, "hello WORLD") && lseek(fd, 0, SEEK_CUR) == 3, "pwritev");
+    errno = 0;
+    report("preadv-negative", syscall(SYS_preadv, fd, parts, 2, -1L, 0L) == -1 && errno == EINVAL, "expected EINVAL");
+    int ends[2];
+    errno = 0;
+    report("preadv-pipe", pipe(ends) == 0 && syscall(SYS_preadv, ends[0], parts, 1, 0L, 0L) == -1 && errno == ESPIPE,
+           "expected ESPIPE");
+    close(ends[0]);
+    close(ends[1]);
+    errno = 0;
+    report("preadv-badf", syscall(SYS_preadv, 999, parts, 1, 0L, 0L) == -1 && errno == EBADF, "expected EBADF");
+    errno = 0;
+    report("preadv-count", syscall(SYS_preadv, fd, parts, 1025, 0L, 0L) == -1 && errno == EINVAL, "expected EINVAL");
+    // The v2 forms: offset -1 is the file's own, which moves; RWF_* flags.
+    memset(first, 0, sizeof(first));
+    struct iovec one = {first, 3};
+    report("preadv2", syscall(SYS_preadv2, fd, &one, 1, -1L, 0L, 0) == 3 && !memcmp(first, "lo ", 3) &&
+                      lseek(fd, 0, SEEK_CUR) == 6, "preadv2 at the file's offset");
+    report("preadv2-offset", syscall(SYS_preadv2, fd, &one, 1, 0L, 0L, RWF_HIPRI) == 3 && !memcmp(first, "hel", 3) &&
+                             lseek(fd, 0, SEEK_CUR) == 6, "preadv2 at an offset, RWF_HIPRI");
+    struct iovec tail = {"!", 1};
+    report("pwritev2", syscall(SYS_pwritev2, fd, &tail, 1, 11L, 0L, RWF_DSYNC) == 1 && pread(fd, text, 12, 0) == 12 &&
+                       !memcmp(text, "hello WORLD!", 12), "pwritev2 with RWF_DSYNC");
+    errno = 0;
+    report("preadv2-flags", syscall(SYS_preadv2, fd, &one, 1, 0L, 0L, 0x40000000) == -1 && errno == EOPNOTSUPP,
+           "expected EOPNOTSUPP");
+
+    report("fchmodat2", syscall(SYS_fchmodat2, AT_FDCWD, path, 0604, 0) == 0 && stat(path, &status) == 0 &&
+                        (status.st_mode & 07777) == 0604, "fchmodat2");
+    report("fchmodat2-nofollow", syscall(SYS_fchmodat2, AT_FDCWD, path, 0600, AT_SYMLINK_NOFOLLOW) == 0 &&
+                                 stat(path, &status) == 0 && (status.st_mode & 07777) == 0600,
+           "fchmodat2 of a file with AT_SYMLINK_NOFOLLOW");
+    errno = 0;
+    report("fchmodat2-link", syscall(SYS_fchmodat2, AT_FDCWD, link_path, 0600, AT_SYMLINK_NOFOLLOW) == -1 &&
+                             errno == EOPNOTSUPP, "expected EOPNOTSUPP for a link");
+    report("fchmodat2-empty", syscall(SYS_fchmodat2, fd, "", 0640, AT_EMPTY_PATH) == 0 && stat(path, &status) == 0 &&
+                              (status.st_mode & 07777) == 0640, "fchmodat2 of the open file");
+    errno = 0;
+    report("fchmodat2-flags", syscall(SYS_fchmodat2, AT_FDCWD, path, 0600, 1) == -1 && errno == EINVAL,
+           "expected EINVAL");
+    errno = 0;
+    report("fchmodat2-missing", syscall(SYS_fchmodat2, AT_FDCWD, "/definitely/missing", 0600, 0) == -1 &&
+                                errno == ENOENT, "expected ENOENT");
+    // fchmodat has no flags: whatever its fourth register holds does not count.
+    report("fchmodat-noflags", syscall(SYS_fchmodat, AT_FDCWD, path, 0644, 0x5a5a) == 0 && stat(path, &status) == 0 &&
+                               (status.st_mode & 07777) == 0644, "fchmodat with junk after its arguments");
+
+    if (fd >= 0) close(fd);
+    report("calls-cleanup", unlink(link_path) == 0 && unlink(path) == 0 && rmdir(base) == 0, "removing the files");
+}
+
 static void check_time(void) {
     struct timespec start, end, rest = {0, 10 * 1000 * 1000};
     report("clock-gettime", clock_gettime(CLOCK_MONOTONIC, &start) == 0, "vDSO clock_gettime");
@@ -491,6 +627,163 @@ static void check_processes(void) {
     spawned = posix_spawn(&pid, "/does/not/exist", NULL, NULL, missing, environ);
     if (!spawned) exit_status(pid);
     report("posix-spawn-missing", spawned == ENOENT, "posix_spawn did not report ENOENT");
+}
+
+// ---- Other processes in /proc --------------------------------------------------------------------
+
+// The bytes of the file at `path`, NULs included; -1 when it does not open or read.
+static ssize_t read_all(const char *path, char *buffer, size_t size) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -1;
+    ssize_t total = 0, length = 0;
+    while (total < (ssize_t)size && (length = read(fd, buffer + total, size - total)) > 0) total += length;
+    close(fd);
+    return length < 0 ? -1 : total;
+}
+
+typedef struct {
+    int pid, ppid, pgrp, session;
+    char state, comm[32];
+} ProcStat;
+
+// /proc/`pid`[/task/`tid`]/stat's leading fields; 0 when it does not read.
+static int proc_stat(pid_t pid, pid_t tid, ProcStat *stat) {
+    char path[64], text[1024];
+    if (tid) snprintf(path, sizeof(path), "/proc/%d/task/%d/stat", pid, tid);
+    else snprintf(path, sizeof(path), "/proc/%d/stat", pid);
+    ssize_t length = read_all(path, text, sizeof(text) - 1);
+    if (length <= 0) return 0;
+    text[length] = 0;
+    char *open = strchr(text, '('), *close = strrchr(text, ')');
+    if (!open || !close || close - open - 1 >= (long)sizeof(stat->comm)) return 0;
+    memcpy(stat->comm, open + 1, close - open - 1);
+    stat->comm[close - open - 1] = 0;
+    stat->pid = atoi(text);
+    return sscanf(close + 1, " %c %d %d %d", &stat->state, &stat->ppid, &stat->pgrp, &stat->session) == 4;
+}
+
+// Waits a while for /proc/`pid`/stat to show `state`.
+static int proc_state_becomes(pid_t pid, char state) {
+    ProcStat stat;
+    for (int tries = 0; tries < 200; ++tries) {
+        if (proc_stat(pid, 0, &stat) && stat.state == state) return 1;
+        struct timespec nap = {0, 10 * 1000000L};
+        nanosleep(&nap, NULL);
+    }
+    return 0;
+}
+
+static void *block_on(void *fd) {
+    char byte;
+    return (void *)(intptr_t)read(*(int *)fd, &byte, 1);
+}
+
+static void check_proc_processes(void) {
+    char own_comm[32] = {0}, own_exe[PATH_MAX] = {0}, path[64], text[256];
+    snprintf(own_comm, sizeof(own_comm), "%s", contents("/proc/self/comm"));
+    own_comm[strcspn(own_comm, "\n")] = 0;
+    report("proc-own-exe", readlink("/proc/self/exe", own_exe, sizeof(own_exe) - 1) > 0, "/proc/self/exe");
+
+    // A child blocked reading a pipe: its own entry in the listing, sleeping, with this process
+    // as its parent and its group and session.
+    int ends[2];
+    if (pipe(ends)) ends[0] = ends[1] = -1;
+    pid_t pid = fork();
+    if (pid == 0) {
+        char byte;
+        _exit(read(ends[0], &byte, 1) == 1 ? 0 : 1);
+    }
+    snprintf(path, sizeof(path), "%d", pid);
+    report("proc-list-child", lists("/proc", path) == 1, "/proc does not list the child");
+    ProcStat stat = {0};
+    report("proc-child-sleeping", proc_state_becomes(pid, 'S'), "the child's state is not S");
+    report("proc-child-stat", proc_stat(pid, 0, &stat) && stat.pid == pid && stat.ppid == getpid() &&
+                              stat.pgrp == getpgrp() && stat.session == getsid(0) && !strcmp(stat.comm, own_comm),
+           "the child's pid, parent, group, session or name");
+    snprintf(path, sizeof(path), "/proc/%d/status", pid);
+    ssize_t length = read_all(path, text, sizeof(text) - 1);
+    if (length < 0) length = 0;
+    text[length] = 0;
+    char expected[64];
+    snprintf(expected, sizeof(expected), "\nPPid:\t%d\n", getpid());
+    report("proc-child-status", strstr(text, expected) != NULL, "the child's status has no PPid line");
+    kill(pid, SIGSTOP);
+    report("proc-child-stopped", proc_state_becomes(pid, 'T'), "a stopped child's state is not T");
+    kill(pid, SIGCONT);
+    report("proc-child-continued", proc_state_becomes(pid, 'S'), "a continued child's state is not S");
+    int written = write(ends[1], "x", 1) == 1;
+    report("proc-child-exit", written && exit_status(pid) == 0, "the child did not read its byte");
+    close(ends[0]);
+    close(ends[1]);
+
+    // A child that runs this program again: the program it runs now.
+    pid = fork();
+    if (pid == 0) {
+        char *pause_argv[] = {"smoke", "pause", NULL};
+        execve("/proc/self/exe", pause_argv, environ);
+        _exit(1);
+    }
+    snprintf(path, sizeof(path), "/proc/%d/cmdline", pid);
+    int shown = 0;
+    for (int tries = 0; tries < 200 && !shown; ++tries) {
+        shown = read_all(path, text, sizeof(text)) == 12 && !memcmp(text, "smoke\0pause\0", 12);
+        if (!shown) nanosleep(&(struct timespec){0, 10 * 1000000L}, NULL);
+    }
+    report("proc-child-cmdline", shown, "the child's command line");
+    // Its name is the last part of the path execve was given; its program, the file that runs.
+    snprintf(path, sizeof(path), "/proc/%d/comm", pid);
+    report("proc-child-comm", !strcmp(contents(path), "exe\n"), "the child's name");
+    char exe[PATH_MAX] = {0};
+    snprintf(path, sizeof(path), "/proc/%d/exe", pid);
+    report("proc-child-exe", readlink(path, exe, sizeof(exe) - 1) > 0 && !strcmp(exe, own_exe),
+           "the child's program");
+    kill(pid, SIGTERM);
+    report("proc-child-term", exit_status(pid) == 128 + SIGTERM, "the child did not end on SIGTERM");
+
+    // A zombie: state Z, no command line; gone once reaped.
+    pid = fork();
+    if (pid == 0) _exit(5);
+    siginfo_t info;
+    int waited = waitid(P_PID, pid, &info, WEXITED | WNOWAIT) == 0;
+    report("proc-zombie", waited && proc_stat(pid, 0, &stat) && stat.state == 'Z' && stat.ppid == getpid(),
+           "a zombie's state is not Z");
+    snprintf(path, sizeof(path), "/proc/%d/cmdline", pid);
+    report("proc-zombie-cmdline", read_all(path, text, sizeof(text)) == 0, "a zombie's command line is not empty");
+    exit_status(pid);
+    snprintf(path, sizeof(path), "/proc/%d/stat", pid);
+    errno = 0;
+    report("proc-reaped", open(path, O_RDONLY) == -1 && errno == ENOENT, "a reaped child's entry remains");
+
+    // This process's threads: each under task/, with the process's count in status.
+    if (pipe(ends)) ends[0] = ends[1] = -1;
+    pthread_t thread;
+    int created = !pthread_create(&thread, NULL, block_on, &ends[0]);
+    int listed = 0, counted = 0;
+    for (int tries = 0; created && tries < 200 && !(listed && counted); ++tries) {
+        DIR *directory = opendir("/proc/self/task");
+        int threads = 0;
+        listed = 0;
+        for (struct dirent *entry; directory && (entry = readdir(directory));) {
+            if (entry->d_name[0] == '.') continue;
+            ++threads;
+            int tid = atoi(entry->d_name);
+            listed |= tid != getpid() && proc_stat(getpid(), tid, &stat) && stat.pid == tid;
+        }
+        if (directory) closedir(directory);
+        char status[2048];
+        length = read_all("/proc/self/status", status, sizeof(status) - 1);
+        status[length > 0 ? length : 0] = 0;
+        counted = threads == 2 && strstr(status, "\nThreads:\t2\n") != NULL;
+        if (!(listed && counted)) nanosleep(&(struct timespec){0, 10 * 1000000L}, NULL);
+    }
+    report("proc-task-list", listed, "/proc/self/task does not list the thread");
+    report("proc-task-count", counted, "status does not count two threads");
+    if (created) {
+        written = write(ends[1], "x", 1) == 1;
+        pthread_join(thread, NULL);
+    }
+    close(ends[0]);
+    close(ends[1]);
 }
 
 // ---- Readiness and locks -------------------------------------------------------------------------
@@ -1325,6 +1618,7 @@ int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "isa")) return run_isa_instructions();
     if (argc == 2 && !strcmp(argv[1], "insn")) return run_policed_instructions();
     if (argc == 3 && !strcmp(argv[1], "child")) return run_child(argv[2]);
+    if (argc == 2 && !strcmp(argv[1], "pause")) return pause();
     if (argc == 3 && !strcmp(argv[1], "overlay-lower")) return make_overlay_lower(argv[2]);
     if (argc == 2 && !strcmp(argv[1], "overlay")) {
         check_overlay();
@@ -1339,10 +1633,12 @@ int main(int argc, char **argv) {
     check_code();
     check_files();
     check_filesystem();
+    check_old_file_calls();
     check_time();
     check_process();
     check_threads();
     check_processes();
+    check_proc_processes();
     check_events();
     check_locks();
     check_signals();

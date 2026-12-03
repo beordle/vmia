@@ -39,8 +39,10 @@ enum {
     KERNEL_PID_MAX = 32768,       // ids are 1 .. KERNEL_PID_MAX - 1, then wrap around
     KERNEL_PID_TERMINALS = 64,    // terminals bound to sessions
     KERNEL_PID_COMM = 16,         // TASK_COMM_LEN
+    KERNEL_PID_EXE = 256,         // the longest executable path a process shows others
+    KERNEL_PID_CMDLINE = 256,     // what of its arguments it shows others
     KERNEL_PID_TABLE_MAGIC = 0x50544b45, // "EKTP"
-    KERNEL_PID_TABLE_VERSION = 1,
+    KERNEL_PID_TABLE_VERSION = 2,
 };
 
 typedef enum {
@@ -87,6 +89,20 @@ typedef struct {
     char comm[KERNEL_PID_COMM]; // process: the program's name (/proc/PID/comm)
 } KernelPidRecord;
 
+// The program a process runs, as other processes see it in /proc/PID (core/fs/procfs.c): what
+// Linux reads from the process's memory (its arguments) or its mm (its executable) lives in
+// another host process here, so the process publishes a bounded copy when it starts a program
+// (kernel_ptable_set_program), and a fork child starts with its parent's. The process itself
+// shows its own, whole, from its own memory.
+typedef struct {
+    uint32_t cmdline_length; // bytes in `cmdline`
+    uint32_t reserved;
+    char exe[KERNEL_PID_EXE]; // the executable's absolute path; "" when it is longer
+    // The arguments, each followed by a NUL, as /proc/PID/cmdline reads, cut after
+    // KERNEL_PID_CMDLINE bytes (the last of which is then a NUL).
+    char cmdline[KERNEL_PID_CMDLINE];
+} KernelPidProgram;
+
 // A terminal that is some session's controlling terminal, with that session's foreground group.
 typedef struct {
     uint32_t id;
@@ -103,6 +119,7 @@ typedef struct {
     uint64_t reserved2;
     KernelPidTerminal terminals[KERNEL_PID_TERMINALS];
     KernelPidRecord records[KERNEL_PID_SLOTS];
+    KernelPidProgram programs[KERNEL_PID_SLOTS]; // of the process record in the same slot
 } KernelPidTable;
 
 // A change a parent hears about: wake its waits (`events`), and send it `info` when `signal`.
@@ -175,6 +192,13 @@ int kernel_ptable_set_host(KernelProcessTable *table, int32_t id, int64_t host, 
 void kernel_ptable_discard(KernelProcessTable *table, int32_t pid);
 // A thread other than the first ended: its record goes.
 void kernel_ptable_remove_thread(KernelProcessTable *table, int32_t tid);
+// Process `pid` runs a new program: `comm` (its name's last component; NULL keeps it), the
+// executable's path `exe`, and its arguments, kept as far as they fit (KernelPidProgram).
+// 0 or -ESRCH.
+int kernel_ptable_set_program(KernelProcessTable *table, int32_t pid, const char *comm, const char *exe,
+                              size_t argc, char *const argv[]);
+// Thread or process `id` took the name `name` (PR_SET_NAME), cut to KERNEL_PID_COMM - 1 bytes.
+int kernel_ptable_set_comm(KernelProcessTable *table, int32_t id, const char *name);
 // Thread `tid` of process `pid` called execve, which ended the other threads: the process takes
 // the program's name, and the thread becomes its first one, with the pid as its tid. Returns the
 // pid.
@@ -203,6 +227,19 @@ int kernel_ptable_get(KernelProcessTable *table, int32_t id, KernelPidRecord *ou
 // The ids of the processes (threads too with `threads`) from `after` up, in order, at most `max`:
 // how many. For /proc.
 int kernel_ptable_list(KernelProcessTable *table, int32_t after, int threads, int32_t *ids, int max);
+// The ids of the threads of process `pid`, its own first, in order, at most `max`: how many, or
+// -ESRCH. For /proc/PID/task.
+int kernel_ptable_threads(KernelProcessTable *table, int32_t pid, int32_t *ids, int max);
+// What /proc/ID shows of process or thread `id`, read at once.
+typedef struct {
+    KernelPidRecord task;    // the record of `id`: the process's own, or one of its threads'
+    KernelPidRecord process; // its process's
+    KernelPidProgram program;
+    int32_t threads;         // how many threads the process has
+    int32_t foreground;      // the foreground group of its controlling terminal; -1 without one
+} KernelPidView;
+// 0, or -ESRCH.
+int kernel_ptable_view(KernelProcessTable *table, int32_t id, KernelPidView *out);
 // The guest pid of host process `host`, or 0 when it is not one of the instance's. Takes no lock:
 // callable from a signal handler.
 int32_t kernel_ptable_pid_of_host(const KernelProcessTable *table, int64_t host);

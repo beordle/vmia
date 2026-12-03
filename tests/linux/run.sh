@@ -173,6 +173,35 @@ if [ -n "${ELFRUN_TEST_ROOTFS:-}" ]; then
             'trap "echo trapped" USR1; kill -USR1 $$; sleep 5 & kill -TERM $!; wait $!; echo "status $?"'
         expect_line "$engine-rootfs-signals" stdout trapped
         expect_line "$engine-rootfs-signals" stdout 'status 143'
+        # busybox's process tools read every process of the instance from /proc: two children of
+        # the shell, one stopped, each with its parent and state; then killed by what pidof finds.
+        expect "$engine-rootfs-processes" 0 rootfs /bin/sh -c '
+            sleep 30 & a=$!; sleep 31 & b=$!
+            for pid in $a $b; do
+                until [ "$(cat /proc/$pid/comm)" = sleep ]; do sleep 0.1; done
+            done
+            kill -STOP $b
+            both=$(printf "%s\n" $a $b | sort -n | tr "\n" " ")
+            for try in 1 2 3 4 5 6 7 8 9 10; do
+                ps -o pid,stat | grep -q "^ *$b T" && break
+                sleep 0.1
+            done
+            ps -o pid,ppid,stat,comm,args | awk -v a=$a -v b=$b -v shell=$$ "
+                \$1 == a && \$2 == shell { print \"running\", substr(\$3, 1, 1), \$4, \$5, \$6 }
+                \$1 == b && \$2 == shell { print \"stopped\", substr(\$3, 1, 1), \$4, \$5, \$6 }"
+            test "$(pgrep -P $$ sleep | sort -n | tr "\n" " ")" = "$both" && echo pgrep
+            test "$(pgrep -f "^sleep 31$")" = $b && echo pgrep-f
+            test "$(pidof sleep | tr " " "\n" | sort -n | tr "\n" " ")" = "$both" && echo pidof
+            echo "top $(top -b -n 1 | grep -c " sleep 3[01]$")"
+            kill -CONT $b; kill $(pidof sleep); wait
+            pidof sleep || echo gone'
+        expect_line "$engine-rootfs-processes" stdout 'running S sleep sleep 30'
+        expect_line "$engine-rootfs-processes" stdout 'stopped T sleep sleep 31'
+        expect_line "$engine-rootfs-processes" stdout pgrep
+        expect_line "$engine-rootfs-processes" stdout pgrep-f
+        expect_line "$engine-rootfs-processes" stdout pidof
+        expect_line "$engine-rootfs-processes" stdout 'top 2'
+        expect_line "$engine-rootfs-processes" stdout gone
         # The rootfs under an overlay: the shell and apk change it, a later run sees the changes,
         # and the rootfs itself stays as it was. apk wants root (ELFRUN_FAKEROOT).
         upper=$out/rootfs-upper-$engine

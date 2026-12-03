@@ -71,7 +71,8 @@
 | Orphans after their handle owner died on Windows | The worker that started a host process holds its handle. A process that ends abnormally (killed, a fault) after that worker is gone is not marked ended: its parent (pid 1 or a subreaper) waits for it forever. An ordinary exit is recorded by the process itself | Have pid 1 hold a duplicate of every handle, or check orphans' hosts with `KernelProcessTableHost.alive` in `collect` |
 | Wait before the host process is gone on Windows | A Windows worker closes its guest descriptors (and with them its file locks, pipe ends and sockets) and then ends its guest process in the table, just before `ExitProcess`: a parent's wait can return while the host process still holds other handles (its image, memory sections), and the child's CPU times (`rusage`) are filled in only when its handle owner sees it die | Linux waits for the host process instead; Windows could too, once orphans have a handle owner (above) |
 | `SO_PEERCRED` | Answers the guest pid of the pair's creator for `socketpair`; a pathname or abstract socket's peer reads pid 0 (core/socket.c) | On the Linux worker, translate the host's peer pid with `kernel_pid_of_host` |
-| `/proc/<pid>` of other processes | Only `/proc/self` (and the process's own pid) is served; the table could list the others (`kernel_ptable_list`) | Serve stat/status/cmdline for every process in the table |
+| ~~`/proc/<pid>` of other processes~~ | core/fs/procfs.c | Fixed: `/proc` lists every process of the table, and each pid serves `stat`, `status`, `comm`, `cmdline`, `exe` and `task/<tid>` from it (guest pid, ppid, pgrp, sid, state, threads, exit code). The table owns what another process could only tell from its memory: a process publishes its program's path and command line (`KernelPidProgram`, 256 bytes each, cut at a whole byte with a NUL) at its start and at each `execve` (`kernel_process_show`), and a fork inherits its parent's. A process's own `/proc/self` still reads its own (`KernelProcFs`, a 4096-byte command line). A zombie's `cmdline` is empty and its `exe` is `ENOENT`, as on Linux. What only another process's memory or descriptors could answer (`environ`, `maps`, `statm`, `limits`, `auxv`, `cwd`, `fd/`) is `EACCES`, as Linux answers for a process that is not dumpable |
+| What `/proc/<pid>` of another process leaves out | `vsize` and `rss` read 0 (busybox `ps` shows such a process as `W`, a kernel thread); `cmdline` and `exe` stop at 256 bytes (a longer `exe` reads `ENOENT`); `Uid`/`Gid` are the reader's (the table keeps no credentials); `tty_nr` is 0; `utime`/`stime` are those the table recorded at exit; a sleeping process reads `S` whether it sleeps or runs; `thread-self` names the process, not the thread; without a table (macOS, Windows ARM64) only the process itself is listed; on Windows no process reads `T` (it cannot stop one), and a program exec'd through `/proc/self/exe` shows that path for `exe`, since its file is a host file no guest mount names | Publish credentials, memory sizes and the controlling terminal in the table when a tool needs them |
 | macOS orphans' `getppid` | The supervisor's table (macos/instance_jobs.c) reparents orphans to pid 1, which is not a process there: `getppid` reads 0, where the old job table answered 1 | Mark the instance's first process a child subreaper |
 
 ## 文件
@@ -101,15 +102,21 @@
 
 ## syscall 表的缺口
 
-`core/linux.c` 里没有路由的调用：
+`sh runtime/tools/syscall_gaps.sh`（需要 `ZIG`）对照 zig 自带的 Linux UAPI `<asm/unistd.h>`，列出 `core/syscall_table.c` 没有表项的调用号；有表项但故意返回 `ENOSYS` 的不算缺口。下表按该脚本的输出整理（x86-64 共 379 个调用，没有表项的 186 个；aarch64 共 322 个，没有表项的 130 个）。`chmod`、`creat`、`truncate`、`prctl` 早已路由；`utime`、`utimes`、`futimesat`、旧版 `getdents`、`preadv`、`pwritev`、`preadv2`、`pwritev2`、`fchmodat2` 已路由到 `utimensat`、`getdents64`、`pread`/`pwrite` 和 `fchmodat` 的 core 路径。
 
-| 架构 | 缺失 |
-| --- | --- |
-| x86-64 | `chmod`（90）、`creat`、~~`truncate`~~（已路由）、`utime`、`utimes`、`getdents`（旧版）、`setrlimit`、`getrusage`、`capget`、`capset`、`setitimer`、`getitimer`、`prctl`、`sysinfo`、`sched_*`、robust list、SysV IPC |
-| aarch64 | ~~`truncate`~~（已路由，`GUEST_TRUNCATE`） |
-| 两者 | `preadv`、`pwritev`、`fchmodat2` |
+| 类别 | 只缺 x86-64 | 两个架构都缺 |
+| --- | --- | --- |
+| 资源和计时 | `getrusage`、`setrlimit`、`sysinfo`、`getitimer`、`setitimer`、`alarm`、`getpriority`、`setpriority` | `times`、`timer_create` 一族、`clock_settime`、`clock_adjtime`、`settimeofday`、`adjtimex` |
+| 调度和内存 | `sched_setparam`、`sched_getparam`、`sched_setscheduler`、`sched_getscheduler`、`sched_get_priority_max`、`sched_get_priority_min`、`sched_setaffinity`、`sched_getaffinity`、`mlock`、`munlock`、`mlockall`、`munlockall`、`modify_ldt`、`set_thread_area`、`get_thread_area` | `sched_rr_get_interval`、`sched_setattr`、`sched_getattr`、`mlock2`、`mbind`、`set_mempolicy`、`get_mempolicy`、`migrate_pages`、`move_pages`、`remap_file_pages`、`pkey_*`、`mseal`、`map_shadow_stack` |
+| 线程和进程 | `set_robust_list`、`get_robust_list`、`capget`、`capset` | `execveat`、`pidfd_open`、`pidfd_send_signal`、`pidfd_getfd`、`process_vm_readv`、`process_vm_writev`、`kcmp`、`unshare`、`setns`、`futex_waitv`、`futex_wait`、`futex_wake`、`futex_requeue`、`restart_syscall`、`ptrace`、`seccomp`、`setfsuid`、`setfsgid`、`personality`；aarch64 另缺 `setregid` |
+| 文件 | — | `sendfile`、`splice`、`tee`、`vmsplice`、`copy_file_range`、`close_range`、`sync`、`syncfs`、`sync_file_range`、`readahead`、`fadvise64`、`name_to_handle_at`、`open_by_handle_at`、`fanotify_*`、`*xattrat`、`cachestat` |
+| I/O 和事件 | — | `epoll_pwait2`、`recvmmsg`、`sendmmsg`、`io_setup` 一族、`io_uring_*` |
+| IPC | SysV 的 `shm*`、`sem*`、`msg*` | `mq_*` |
+| 挂载、模块和系统管理 | `ustat`、`sysfs`、`_sysctl`、`iopl`、`ioperm` 和已废弃的号码 | `mount`、`umount2`、`pivot_root`、`open_tree`、`move_mount`、`fs*`、`mount_setattr`、`statmount`、`listmount`、`swapon`、`swapoff`、`reboot`、`sethostname`、`setdomainname`、`syslog`、`acct`、`quotactl`、`*_module`、`kexec_*`、`bpf`、`perf_event_open`、`userfaultfd`、`landlock_*`、`lsm_*`、`keyctl` 一族 |
 
-处理：阶段 2.9 引入与架构无关的 syscall 描述表，每个架构只有一张"号码到表项"的映射。处理函数迁入描述表之后，补齐另一个架构只需要在它的号表里加一行。阶段 2.9 同时提供一个脚本，对照 Linux 的 syscall 号表列出每个架构的缺口。
+`preadv2`、`pwritev2` 接受 `RWF_HIPRI`、`RWF_DSYNC`、`RWF_SYNC`（后两者写完后 `fsync`），其余标志（`RWF_NOWAIT`、`RWF_APPEND`、`RWF_NOAPPEND`）返回 `EOPNOTSUPP`。
+
+处理：只缺 x86-64 的调用多数已有 aarch64 的处理函数，补一行号表即可；两个架构都缺的按需要逐个立项。
 
 其他不一致：
 

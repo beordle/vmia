@@ -14,6 +14,14 @@
 // Whether `op` is one kernel_files_operation answers.
 int kernel_files_handles(GuestOperation op);
 
+// Where the arguments differ from the system call's own:
+//   GUEST_UTIMENSAT  args[4] is how `times` is laid out: utimensat's timespecs, utimes's timevals
+//                    or utime's utimbuf (KERNEL_TIMES_*); utimes and utime come with AT_FDCWD
+//                    and flags 0
+//   GUEST_GETDENTS   args[3] nonzero asks for the old getdents's linux_dirent records
+//   GUEST_FCHMODAT   args[3] is fchmodat2's flags, 0 for fchmodat and chmod
+enum { KERNEL_TIMES_TIMESPEC = 0, KERNEL_TIMES_TIMEVAL = 1, KERNEL_TIMES_UTIMBUF = 2 };
+
 int64_t kernel_files_operation(KernelFiles *files, const GuestMemory *memory, GuestOperation op,
                                const uint64_t args[6]);
 
@@ -21,6 +29,10 @@ int64_t kernel_files_operation(KernelFiles *files, const GuestMemory *memory, Gu
 // a staging buffer. The process locks are dropped while the file waits (KernelFiles.block).
 int64_t kernel_files_transfer(KernelFiles *files, const GuestMemory *memory, GuestFdResource resource,
                               const GuestIOVec *vectors, size_t count, int writing);
+// pread, pwrite, preadv, pwritev and their v2 forms at an offset: the same, at file offset
+// `offset` (not negative), the file's own offset untouched. -ESPIPE for a file without one.
+int64_t kernel_files_transfer_at(const GuestMemory *memory, GuestFdResource resource, const GuestIOVec *vectors,
+                                 size_t count, int writing, int64_t offset);
 
 // chdir to `path`, a host string: for setting a process's first working directory.
 int kernel_files_chdir(KernelFiles *files, const char *path);

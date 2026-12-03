@@ -557,40 +557,40 @@ static pid_t fork_host(void) {
     return pid;
 }
 
-// fork_host for guest process `pid`: in the parent, the table learns the child's
-// host pid before the reaper can see it end, and the reaper watches it, started at the first
-// child; it takes no signals. The child has no reaper until it forks in turn.
-static pid_t fork_child(int32_t pid) {
+// fork_host for guest process `pid`, which `task` forks: in the parent, the table learns the
+// child's host pid before the reaper can see it end, and the reaper watches it, started at the
+// first child; it takes no signals. The child has no reaper until it forks in turn. The child
+// starts with no signals pending, as on Linux, and keeps one sent to it as soon as the parent has
+// its pid: the host's signals stay blocked until the child's queues are cleared
+// (kernel_signal_on_fork), so such a signal reaches the child's after that.
+static pid_t fork_child(KernelTask *task, int32_t pid) {
+    sigset_t all, previous;
+    sigfillset(&all);
+    pthread_sigmask(SIG_SETMASK, &all, &previous);
     pthread_mutex_lock(&reaper.lock);
     pid_t host = fork_host();
+    int error = errno;
     if (!host) {
         pthread_mutex_init(&reaper.lock, NULL);
         pthread_cond_init(&reaper.forked, NULL);
         reaper.running = reaper.forked_since = 0;
-        return 0;
+        kernel_signal_on_fork(task);
+    } else if (host > 0) {
+        kernel_ptable_set_host(processes(), pid, host, 0);
+        reaper.forked_since = 1;
+        pthread_cond_signal(&reaper.forked);
+        if (!reaper.running) { // with every signal blocked, as the thread starts
+            pthread_t thread;
+            pthread_attr_t attributes;
+            pthread_attr_init(&attributes);
+            pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
+            reaper.running = !pthread_create(&thread, &attributes, reaper_main, NULL);
+            pthread_attr_destroy(&attributes);
+        }
     }
-    if (host < 0) {
-        int error = errno;
-        pthread_mutex_unlock(&reaper.lock);
-        errno = error;
-        return host;
-    }
-    kernel_ptable_set_host(processes(), pid, host, 0);
-    reaper.forked_since = 1;
-    pthread_cond_signal(&reaper.forked);
-    if (!reaper.running) {
-        sigset_t all, previous;
-        sigfillset(&all);
-        pthread_sigmask(SIG_SETMASK, &all, &previous);
-        pthread_t thread;
-        pthread_attr_t attributes;
-        pthread_attr_init(&attributes);
-        pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
-        reaper.running = !pthread_create(&thread, &attributes, reaper_main, NULL);
-        pthread_attr_destroy(&attributes);
-        pthread_sigmask(SIG_SETMASK, &previous, NULL);
-    }
-    pthread_mutex_unlock(&reaper.lock);
+    if (host) pthread_mutex_unlock(&reaper.lock);
+    pthread_sigmask(SIG_SETMASK, &previous, NULL);
+    errno = error;
     return host;
 }
 
@@ -749,7 +749,6 @@ static void become_child_process(KernelTask *task, int32_t pid) {
     worker.live_threads = 1;
     kernel_task_alone(task);
     kernel_vfork_forget(&worker.process, free);
-    kernel_signal_on_fork(task);
     kernel_process_forked(task, pid, getpid(), gettid());
 }
 
@@ -762,7 +761,7 @@ static int64_t fork_process(KernelTask *task, const uint64_t args[6]) {
     if ((request.flags & KERNEL_CLONE_SETTLS) && request.tls >= worker.space.high) return -LINUX_EPERM;
     if (!task->regs) return -LINUX_ENOSYS; // the engine always hands them over
     if (request.flags & KERNEL_CLONE_VM) return start_vfork(task, &request);
-    pid_t pid = fork_child((int32_t)args[5]);
+    pid_t pid = fork_child(task, (int32_t)args[5]);
     if (pid < 0) return -errno;
     if (pid) return pid;
     become_child_process(task, (int32_t)args[5]);
@@ -800,7 +799,7 @@ static int64_t exec_program(KernelTask *task, const uint64_t args[6]) {
     if (!error) error = kernel_program_prepare(&worker.kernel_files, GUEST_X86_64, &prepared.program);
     if (!error && kernel_vfork_active(&worker.process)) {
         // The vfork child becomes a process of its own, which runs the new program.
-        pid_t pid = fork_child(worker.process.pid);
+        pid_t pid = fork_child(task, worker.process.pid);
         if (pid < 0) error = -errno;
         else if (pid) {
             linux_program_release(&prepared);
@@ -815,7 +814,7 @@ static int64_t exec_program(KernelTask *task, const uint64_t args[6]) {
         return error;
     }
 
-    kernel_process_exec(task, prepared.program.exec.path);
+    kernel_process_exec(task, &prepared.program.exec);
     linux_memory_reset(&worker.space);
     guest_fd_close_on_exec(&worker.files);
     kernel_signal_on_exec(task);
@@ -896,7 +895,7 @@ static void handle_syscall(LinuxGuestThread *thread, GuestSyscall *call) {
     GuestSyscallResult result = linux_x86_64_syscall(task, &host, call);
     if (result.exited && kernel_vfork_active(&worker.process)) {
         // A vfork child that exits becomes a process only to end with its status.
-        pid_t pid = fork_child(worker.process.pid);
+        pid_t pid = fork_child(task, worker.process.pid);
         if (!pid) _exit((int)result.value);
         result = (GuestSyscallResult){.value = finish_vfork(task, pid < 0 ? -errno : pid)};
     }
@@ -1348,7 +1347,7 @@ int main(int argc, char **argv) {
     open_process_table();
     worker.main_thread.task = (KernelTask){.process = &worker.process};
     // A restored process has the pid and tids its snapshot recorded (restore_snapshot).
-    if (!restore && kernel_process_start(&worker.main_thread.task, getpid(), gettid(), argv[1]))
+    if (!restore && kernel_process_start(&worker.main_thread.task, getpid(), gettid(), NULL))
         fail("cannot enter the process table");
     inherit_dispositions(&worker.process);
     // The instance's first process publishes its ports, before any fork.
@@ -1390,6 +1389,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "elfrun-linux: cannot run %s: %s\n", argv[1], strerror(-error));
         _exit(EXIT_WORKER_FAILURE);
     }
+    kernel_process_show(&worker.process, &current_program.program.exec);
     LinuxProgram program;
     if ((error = linux_program_install(&worker.space, &current_program, &worker.cpu_aux, &program))) {
         fprintf(stderr, "elfrun-linux: cannot load %s: %s\n", argv[1], strerror(-error));

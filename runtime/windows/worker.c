@@ -492,7 +492,7 @@ static int64_t exec_guest(KernelTask *task, const uint64_t args[6]) {
 #endif
     windows_image_exec_commit(&worker.image, &candidate, &worker.program, &program, &worker.mounts.vfs,
                               &worker.files, task);
-    kernel_process_exec(task, worker.program.exec.path);
+    kernel_process_exec(task, &worker.program.exec);
     active->fs_base = 0;
     active->guest.clear_tid = 0;
 #ifdef ELF_RUNTIME_X86_SHADOW
@@ -919,7 +919,7 @@ static int join_instance(void *section, int32_t pid) {
     *task = (KernelTask){.process = &worker.process};
     if (!section) {
         int32_t host = (int32_t)GetCurrentProcessId();
-        if ((error = kernel_process_start(task, host, 0, worker.program.exec.path))) return error;
+        if ((error = kernel_process_start(task, host, 0, &worker.program.exec))) return error;
         return kernel_ptable_set_host(&worker.instance.processes, worker.process.pid, host, worker.process.pid);
     }
     kernel_process_forked(task, pid, GetCurrentProcessId(), pid);
