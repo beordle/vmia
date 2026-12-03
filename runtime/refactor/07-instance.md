@@ -114,3 +114,17 @@ Windows x64 的 `fork` 已经实现（影子引擎），不走 `HostProc.fork`�
 - 每个内核对象的作用域有声明、有测试。
 - 实例级状态只经 `Instance` 访问。
 - 决策 D2（两种管道后端）和"macOS 不启用内存 tmpfs"不再是两条孤立的平台配置，而是同一条规则的两个结果：**进程级的对象只能用在不会 `fork` 的宿主上**。
+
+## 进展
+
+**打开文件自己报告名字（7.1 的前置）。** `readlink("/proc/self/fd/N")` 依次问：挂载表（`KernelFsOps.describe_file`，连同每个挂载的下层 `KernelMount.fallback`）；打开文件自己（`KernelFileOps.describe`，管道、socket 和内核的匿名对象给出 Linux 的 `pipe:[ino]`、`socket:[ino]`、`anon_inode:[eventfd]` 等形式）；最后才是 `KernelProcFs.describe_host_fd`，现在只有 macOS worker 设置它。Linux worker 和 Windows worker 的 `describe_host_file` 已删除，`windows/mounts.c` 的全局指针 `described` 随之删除。
+
+**7.1 已完成（macOS 除外）。** `core/scope.h` 定义 `KernelScope`；`KernelFileOps` 有 `scope` 和可选的 `after_fork`。`core/`、`host/posix/`、`windows/` 的每一张表都填了作用域。`kernel_files_after_fork`（`core/fs.h`）对每个打开文件描述各调用一次 `after_fork`，子进程里失败的描述被关闭；Linux worker 在 `fork_host` 的父子两侧调用，Windows x64 worker 在 `spawn_child` 成功之后和 `restore_fork` 收养描述符之后调用。`tests/core/test_scope.c` 从源代码里找出所有表（所以 Windows 的表在 Linux 上也受检查），豁免名单逐条写明理由，名单里多余的条目同样算失败。目前这两个宿主上没有对象需要 `after_fork`。
+
+**7.2 的本地部分已完成。** `core/instance.h` 定义 `Instance`（每个函数带实例自身作参数，见 ARCHITECTURE.md）；`KernelProcess.instance`；`core/linux.c` 的 setpgid、getpgid、getpgrp、getsid、setsid 经 `task->process->instance`，进程没有实例时仍交给 worker 的操作（macOS）。`core/instance_local.c` 持有 `GuestJobs`、本地 socket 名字表和 pid 计数器；`core/job_control.c` 因此从 `[core-macos]` 移到 `[core]`。Windows x64 worker 用它：第一个进程有父进程时加入父进程的进程组和会话，没有时自己领导一个会话；fork 子进程以同样的方式建立自己的实例（单进程语义：不认识其他 worker 进程，对它们的操作是 ESRCH）。Linux worker 用 `host/posix/host_instance.c`，作业控制直接是宿主的。Windows ARM64 worker 还没有实例（仍是 ENOSYS）。本地名字表还没有调用方：Windows 没有路径名的 AF_UNIX socket。
+
+**macOS 剩下的步骤**（另一个执行者正在把 macOS worker 迁到挂载表上，合并之后做）：
+
+1. 文件全部经挂载表打开后，删除 `macos/darwin_guest.c` 里的 `darwin_vfs_describe_fd`、它的前置声明和 `vfs.proc.describe_host_fd = darwin_vfs_describe_fd;`；memfd 的 `/memfd:NAME (deleted)` 改由 memfd 对象的 `KernelFileOps.describe` 给出（不在任何挂载里，`describe_file` 不会认领它）。然后删除 `KernelProcFs.describe_host_fd`（`core/fs/kernfs.h`）和 `procfs_readlink` 里对它的调用。
+2. 给 macOS 自己的 `KernelFileOps` 表填 `scope`，从 `tests/core/test_scope.c` 的 `skipped_directories` 删掉 `macos`。`darwin_fd_events_after_fork` 改为 epoll 对象的 `after_fork`，`darwin_guest.c` 的两处 fork 路径改为调用 `kernel_files_after_fork`。
+3. 远程实现 `host/darwin/instance_remote.c`：`instance_job_call` → `Instance.job_control`（`GUEST_SETPGID` 等四个操作从 `darwin_guest.c` 的 `operation` 里删除，worker 设置 `KernelProcess.instance`）；`rootfs_request_socket` → `Instance.local_bind`；宿主 `kill` → 新增的 `Instance.signal_send`。

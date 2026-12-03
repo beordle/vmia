@@ -336,6 +336,18 @@ static void check_processes(void) {
     close(ends[0]);
     close(ends[1]);
 
+    // Process groups and sessions, in children that start in their parent's: a group of its
+    // own; a session of its own, after which it may not change its group.
+    pid = fork();
+    if (pid == 0) _exit(setpgid(0, 0) == 0 && getpgid(0) == getpid() && getpgrp() == getpid() && getsid(0) > 0 ? 0 : 1);
+    report("setpgid", exit_status(pid) == 0, "a child's own process group");
+    pid = fork();
+    if (pid == 0) {
+        int led = setsid() == getpid() && getsid(0) == getpid() && getpgid(0) == getpid();
+        _exit(led && setpgid(0, 0) == -1 && errno == EPERM ? 0 : 1);
+    }
+    report("setsid", exit_status(pid) == 0, "a child's own session");
+
     struct pollfd watched[1];
     if (pipe(ends)) ends[0] = ends[1] = -1;
     watched[0] = (struct pollfd){.fd = ends[0], .events = POLLIN};

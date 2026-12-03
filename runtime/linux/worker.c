@@ -48,6 +48,7 @@
 #include "../host/posix/dir_fs.h"
 #include "../host/posix/host_events.h"
 #include "../host/posix/host_file.h"
+#include "../host/posix/host_instance.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -749,7 +750,7 @@ int main(int argc, char **argv) {
     linux_memory_init(&worker.space, GUEST_BASE, guest_limit);
     worker.process = (KernelProcess){
         .machine = GUEST_X86_64, .pid = getpid(), .abi = &guest_abi_x86_64, .host = &host_system,
-        .memory = &worker.space.memory};
+        .instance = &host_instance, .memory = &worker.space.memory};
     inherit_dispositions(&worker.process);
     if ((size_t)sysconf(_SC_PAGESIZE) != memory()->page_size) fail("the host page size is not 4 KiB");
 
