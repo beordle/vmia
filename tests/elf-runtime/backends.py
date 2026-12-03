@@ -321,6 +321,10 @@ def kill_session(session):
 
 
 RUNNING = set()            # sessions of the launches running now
+# A case may have at most this many processes at once. A guest that forks without bound would take
+# the host's memory before its timeout: under wine every guest process is a wine process of about
+# 20 MB, and a few hundred of them, beside the other cases, exhaust the machine.
+PROCESS_LIMIT = 256
 
 
 def kill_running():
@@ -331,8 +335,9 @@ def kill_running():
 
 def execute(launch, cwd, timeout, limit=1 << 20):
     """Runs a launch in a session of its own, with no standard input, and kills the session at the
-    timeout. Standard streams are kept up to limit bytes each. Returns the fields of
-    tests/external/bridge.py's Completed."""
+    timeout, or when it has more than PROCESS_LIMIT processes (Completed.stopped says so). Standard
+    streams are kept up to limit bytes each. Returns the fields of tests/external/bridge.py's
+    Completed."""
     started = time.monotonic()
     extra = {}
     if launch.user is not None:
@@ -340,18 +345,28 @@ def execute(launch, cwd, timeout, limit=1 << 20):
     process = subprocess.Popen(launch.argv, cwd=cwd, env=launch.env, stdin=subprocess.DEVNULL,
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True, **extra)
     RUNNING.add(process.pid)
-    timed_out = False
+    timed_out, stopped = False, ''
     try:
-        stdout, stderr = process.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        # A process left behind can hold the streams open after the case itself ended.
-        timed_out = process.poll() is None
-        kill_session(process.pid)
-        stdout, stderr = process.communicate()
+        while True:
+            try:
+                stdout, stderr = process.communicate(timeout=min(1.0, max(0.0, started + timeout - time.monotonic())))
+                break
+            except subprocess.TimeoutExpired:
+                if time.monotonic() >= started + timeout:
+                    # A process left behind can hold the streams open after the case itself ended.
+                    timed_out = process.poll() is None
+                elif len(_session_members(process.pid)) > PROCESS_LIMIT:
+                    stopped = f'more than {PROCESS_LIMIT} processes'
+                else:
+                    continue
+                kill_session(process.pid)
+                stdout, stderr = process.communicate()
+                break
     finally:
         kill_session(process.pid)
         RUNNING.discard(process.pid)
     status = process.returncode
     return {'exit_status': None if status < 0 or timed_out else status,
             'signal': -status if status < 0 and not timed_out else None, 'timed_out': timed_out,
-            'stdout': stdout[:limit], 'stderr': stderr[:limit], 'duration': time.monotonic() - started}
+            'stdout': stdout[:limit], 'stderr': stderr[:limit], 'duration': time.monotonic() - started,
+            'stopped': stopped}
