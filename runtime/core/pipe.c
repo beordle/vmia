@@ -356,6 +356,8 @@ int kernel_fifo_open(KernelFifo *fifo, unsigned open_flags, const KernelBlockHoo
         return -LINUX_ENXIO;
     }
     uint64_t opens = access == KOPEN_RDONLY ? fifo->writer_opens : fifo->reader_opens;
+    // The other end open now partners this one, even if it closes before this open looks again.
+    int partnered = access == KOPEN_RDONLY ? ring->writers > 0 : ring->readers > 0;
     if (access != KOPEN_WRONLY) ++ring->readers, ++fifo->reader_opens;
     if (access != KOPEN_RDONLY) ++ring->writers, ++fifo->writer_opens;
     kernel_mutex_unlock(&ring->lock);
@@ -368,7 +370,8 @@ int kernel_fifo_open(KernelFifo *fifo, unsigned open_flags, const KernelBlockHoo
         .open_flags = access | (open_flags & KOPEN_NONBLOCK),
     };
     *out = (GuestFdResource){.metadata = end, .kind = GUEST_FILE_KERNEL, .ops = &pipe_ops};
-    if (access == KOPEN_RDWR || (open_flags & KOPEN_NONBLOCK) || fifo_partnered(fifo, access, opens)) return 0;
+    if (access == KOPEN_RDWR || (open_flags & KOPEN_NONBLOCK) || partnered || fifo_partnered(fifo, access, opens))
+        return 0;
 
     // A blocking open waits for the other end.
     int error = 0;
