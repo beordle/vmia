@@ -1033,6 +1033,24 @@ int aarch64_page_same_source(const AArch64ShadowPage *page, const uint32_t *sour
                      : !memcmp(page->snapshot, source, FN_PAGE_SIZE);
 }
 
+// Mirror: engine/shadow/x86_64.c:x86_shadow_steer
+int aarch64_shadow_guest_pc_exact(const AArch64ShadowPage *page, uintptr_t host_pc, uint64_t *guest_pc) {
+    if (host_pc < page->shadow_base || host_pc >= page->shadow_base + page->main_code_bytes) return 0;
+    uint32_t off = (uint32_t)(host_pc - page->shadow_base);
+    size_t lo = 0, hi = FN_PAGE_WORDS;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        uint32_t at = page->offset_map[mid];
+        if (at == off) {
+            *guest_pc = page->guest_page + mid * 4u;
+            return 1;
+        }
+        if (at < off) lo = mid + 1;
+        else hi = mid;
+    }
+    return 0;
+}
+
 uint64_t aarch64_shadow_guest_pc(const AArch64ShadowPage *page, uintptr_t host_pc) {
     uint32_t off = (uint32_t)(host_pc - page->shadow_base);
     if (off >= page->main_code_bytes && page->stub_pc_count) {

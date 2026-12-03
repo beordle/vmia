@@ -9,6 +9,7 @@
 #include "memory.h"
 #include "mounts.h"
 #include "signals.h"
+#include "snapshot.h"
 #include "threads.h"
 #include "win_hal.h"
 #include "../abi/guest_abi.h"
@@ -49,7 +50,11 @@ typedef struct WinThread {
     AArch64ThreadState arch; // Must be first so AArch64ThreadState* == WinThread*.
     void *dispatch_stack;
     WindowsGuestThread guest;
+    // Where the thread enters translated code next, until it does (engine/shadow/aarch64.h).
     uint64_t start_pc;
+    // The Windows thread, which a kick suspends to steer it to a safe point (kick_thread). Set once
+    // it exists; closed as the thread exits.
+    HANDLE host;
 } WinThread;
 
 static WinThread *thread_of(KernelTask *task) {
@@ -79,7 +84,8 @@ static _Atomic(AArch64ShadowPage *) shadow_table[FN_TABLE_SIZE];
 
 // The worker's one lock, `lock`, is held by every thread that runs anything but guest code: system
 // calls, translation and the write-watch fault handler. A call that blocks in the host drops it
-// (win_arm64_hooks).
+// (win_arm64_hooks). The process's locks are in KERNEL_LOCKS_HOST mode with this lock as theirs
+// (KernelLocks.host), so that a snapshot's control thread holds it as core/ expects.
 static struct {
     KernelProcess process; // its memory is image.memory
     WindowsImage image;
@@ -334,11 +340,11 @@ uintptr_t aarch64_shadow_resolve_direct(AArch64ThreadState *state, uintptr_t pat
     return shadow;
 }
 
-// Entry point of the shared async-signal trampoline (arch/aarch64/shadow_entry.S).
-// This worker delivers signals only where a system call ends (kernel_syscall_exit) and never
-// redirects a thread there, so resuming at the interrupted guest PC is the complete contract.
+// Entry point of the shared async-signal trampoline (arch/aarch64/shadow_entry.S), where a kick
+// steered the thread (kick_thread): its safe point (engine/shadow/aarch64.h).
 uintptr_t aarch64_shadow_handle_async_signal(AArch64ThreadState *state, uint64_t guest_pc) {
     AcquireSRWLockExclusive(&win_engine.lock);
+    guest_pc = aarch64_shadow_safe_point(&((WinThread *)state)->guest.task, state, guest_pc);
     uintptr_t shadow = enter_guest_pc_locked(state, guest_pc);
     ReleaseSRWLockExclusive(&win_engine.lock);
     if (!shadow) fatal_stop(guest_pc, guest_pc, 139, "invalid async signal target PC");
@@ -358,6 +364,53 @@ uintptr_t aarch64_shadow_handle_trap(AArch64ThreadState *state, uint64_t guest_p
     if (kind == FN_TRAP_BRK) fatal_stop(guest_pc, guest_pc, 133, "guest BRK");
     if (kind == FN_TRAP_ILLEGAL) fatal_stop(guest_pc, guest_pc, 132, "an instruction the guest's CPU lacks");
     fatal_stop(guest_pc, guest_pc, 132, "unsupported instruction");
+}
+
+// ---- Kicks: a thread in translated code to its safe point --------------------------------------
+//
+// windows_threads_set_kick: SuspendThread, GetThreadContext, and where the thread is at the start
+// of a guest instruction's translation (aarch64_shadow_guest_pc_exact), SetThreadContext to the
+// async signal trampoline with that guest pc (engine/shadow/aarch64.h). The same steering as
+// macOS's interrupt_guest in a host signal handler (macos/fixed_native.c). A thread that is not in
+// translated code reaches the kernel by itself, or goes back into translated code, where the next
+// kick (kernel_signal_stop_others kicks every 10 ms) finds it; one in translated code between two
+// instruction starts is tried again until it reaches one.
+
+// The guest pc of the instruction whose translation starts at `host_pc`, if one does. The pages
+// are only added to, each before it is published (translate_page_locked).
+static int exact_guest_pc(uintptr_t host_pc, uint64_t *guest_pc, int *in_bank) {
+    for (WinCodeBank *b = atomic_load_explicit(&win_engine.banks, memory_order_acquire); b; b = b->next) {
+        if (host_pc < (uintptr_t)b->base || host_pc >= (uintptr_t)b->base + b->capacity) continue;
+        *in_bank = 1;
+        for (AArch64ShadowPage *p = b->pages; p; p = p->next_in_bank)
+            if (host_pc >= p->shadow_base && host_pc < p->shadow_base + p->shadow_bytes)
+                return aarch64_shadow_guest_pc_exact(p, host_pc, guest_pc);
+        return 0;
+    }
+    return 0;
+}
+
+// Mirror: windows/worker.c:kick_thread
+static void kick_thread(WindowsGuestThread *guest) {
+    enum { KICK_ATTEMPTS = 200 };
+    WinThread *thread = (WinThread *)((char *)guest - offsetof(WinThread, guest));
+    HANDLE host = __atomic_load_n(&thread->host, __ATOMIC_ACQUIRE);
+    // The thread itself (a signal it posts to itself) takes its signals as its system call ends.
+    if (!host || GetThreadId(host) == GetCurrentThreadId()) return;
+    for (int attempt = 0; attempt < KICK_ATTEMPTS; ++attempt) {
+        if (SuspendThread(host) == (DWORD)-1) return;
+        CONTEXT context = {.ContextFlags = CONTEXT_CONTROL};
+        int in_bank = 0, steered = 0;
+        uint64_t guest_pc;
+        if (GetThreadContext(host, &context) && exact_guest_pc((uintptr_t)context.Pc, &guest_pc, &in_bank)) {
+            thread->arch.trap_arg = guest_pc;
+            context.Pc = (DWORD64)(uintptr_t)aarch64_shadow_async_signal_trampoline;
+            steered = SetThreadContext(host, &context) != 0;
+        }
+        ResumeThread(host);
+        if (steered || !in_bank) return;
+        SwitchToThread();
+    }
 }
 
 static void win_arm64_futex_unlock(void *ctx) {
@@ -651,7 +704,8 @@ static int64_t clone_thread(WinThread *parent, const uint64_t args[6]) {
         free_thread_state(child);
         return -LINUX_EAGAIN;
     }
-    CloseHandle(native);
+    __atomic_store_n(&child->host, native, __ATOMIC_RELEASE);
+    kernel_task_link(&child->guest.task); // under the worker's lock; it can be interrupted now
     return tid;
 }
 
@@ -674,6 +728,10 @@ static _Noreturn void exit_guest(WinThread *thread, GuestSyscallResult result) {
         dump_stats_if_enabled();
         ExitProcess((UINT)result.value);
     }
+    kernel_task_unlink(&thread->guest.task); // which wakes a freeze waiting for it
+    HANDLE host = thread->host;
+    __atomic_store_n(&thread->host, NULL, __ATOMIC_RELEASE); // out of the registry: no kick uses it
+    if (host) CloseHandle(host);
     ReleaseSRWLockExclusive(&win_engine.lock);
     ExitThread(0);
 }
@@ -702,6 +760,8 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
         pc = thread->start_pc;
     } else {
         kernel_syscall_exit(task, call.number, result.value);
+        kernel_signal_park(task, &regs); // the process is frozen (kernel_signal_freeze)
+        task->regs = NULL;
         pc = aarch64_shadow_load_context(arch_state, &regs);
     }
     uintptr_t shadow = enter_guest_pc_locked(arch_state, pc);
@@ -746,9 +806,116 @@ static int reject(const char *message) {
 static int64_t win_vfs_pid(void) { return (int64_t)GetCurrentProcessId(); }
 static int64_t win_vfs_ppid(void) { return 0; }
 
+// The process, with nothing in it yet (start_guest, restore_guest). NULL, or what failed.
+static const char *open_process(void) {
+    win_engine.process = (KernelProcess){
+        .machine = GUEST_AARCH64, .pid = (int32_t)GetCurrentProcessId(), .abi = &guest_abi_aarch64,
+        .memory = &win_engine.image.memory};
+    win_engine.process.locks.host = &win_arm64_hooks; // KERNEL_LOCKS_HOST: win_engine.lock
+    if (windows_signals_init(&win_engine.process, &win_arm64_hooks)) return "cannot set up signals";
+    windows_threads_set_kick(kick_thread);
+    return NULL;
+}
+
+static void thread_state(void *host, KernelTask *task, uint64_t *tls, uint64_t *clear_child_tid) {
+    (void)host;
+    WinThread *thread = thread_of(task);
+    *tls = thread->arch.tls;
+    *clear_child_tid = thread->guest.clear_tid;
+}
+
+static const WindowsSnapshotProcess snapshot_process = {
+    .process = &win_engine.process, .files = &win_engine.kernel_files, .image = &win_engine.image,
+    .proc = &win_engine.mounts.vfs.proc, .program = &win_engine.program, .cpu = &win_engine.cpu,
+    .isa = &win_engine.isa, .thread_state = thread_state};
+
+// The process's first thread runs guest code from its start_pc, the others started already
+// (waiting for win_engine.lock, which this holds); and the control channel answers. Returns only
+// if it cannot.
+static int run_main_thread(WinThread *main_thread, const WindowsWorkerOptions *options) {
+    if (!AddVectoredExceptionHandler(1, win_veh_handler)) return reject("cannot register the write-watch handler");
+    exec_hooks_set(&win_exec_hooks);
+    if (!DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &main_thread->host,
+                         THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT | THREAD_QUERY_LIMITED_INFORMATION,
+                         FALSE, 0))
+        return reject("cannot open the guest's first thread");
+    kernel_task_link(&main_thread->guest.task);
+    if (windows_snapshot_control(options->control, &snapshot_process)) return reject("cannot start the control channel");
+    win_engine.started = 1;
+    uint64_t pc = main_thread->start_pc;
+    uintptr_t shadow_entry = enter_guest_pc_locked(&main_thread->arch, pc);
+    ReleaseSRWLockExclusive(&win_engine.lock);
+    if (!shadow_entry) fatal_stop(pc, pc, 139, "cannot translate entry");
+    aarch64_shadow_enter_asm(&main_thread->arch, shadow_entry);
+}
+
+// ---- Snapshots (core/snapshot.h, refactor/11-snapshot.md) ----------------------------------------
+//
+// As the x64 shadow worker's (windows/worker.c), through the same shared code (windows/snapshot.h):
+// the control channel freezes every thread where it reaches the kernel (handle_syscall) or at its
+// safe point, which a kick steers it to (kick_thread, aarch64_shadow_handle_async_signal); `--restore
+// FILE` continues a process this worker or the macOS worker froze. Only the registers are the
+// engine's (aarch64_shadow_thread_restore). A fixed-address program whose addresses Windows had
+// taken runs from the low window (place_fixed), which a restore does not open: its snapshot is
+// refused ("a mapping of the snapshot lies outside the guest's window"), as on the x64 worker.
+
+// The threads of the process being restored, the first one first.
+static KernelSnapshotRestoredThreads restoring;
+
+// KernelSnapshotRestore.thread: a thread of the registry with the snapshot's tid, not running.
+// Mirror: windows/worker.c:restore_thread
+static int restore_thread(KernelSnapshotRestore *restore, const KernelSnapshotThreadRecord *record, KernelTask **task) {
+    (void)restore;
+    WinThread *thread = alloc_thread_state();
+    if (!thread) return -LINUX_ENOMEM;
+    if (kernel_snapshot_threads_add(&restoring, thread, record)) {
+        free_thread_state(thread);
+        return -LINUX_ENOMEM;
+    }
+    if (restoring.count == 1) {
+        windows_threads_start(&thread->guest, &win_engine.process);
+        thread->guest.tid = record->tid; // the process's first thread may have ended before
+    } else {
+        windows_thread_add(&thread->guest, &((WinThread *)restoring.threads[0].thread)->guest, record->tid);
+    }
+    thread->arch.tls = record->tls;
+    thread->guest.clear_tid = record->clear_child_tid;
+    *task = &thread->guest.task;
+    return 0;
+}
+
+// Continues the process the snapshot `options->snapshot` holds, with win_engine.lock held. Returns
+// only if it cannot.
+// Mirror: windows/worker.c:restore_guest
+static int restore_guest(const WindowsWorkerOptions *options) {
+    const char *failure = open_process();
+    if (failure) return reject(failure);
+    char message[320];
+    failure = windows_snapshot_restore(options->snapshot, &snapshot_process, options->remap, &aarch64_isa_translator,
+                                       restore_thread, &restoring, &win_engine.isa, message, sizeof(message));
+    if (failure) return reject(failure);
+    guest_cpu_features_text(&win_engine.cpu, win_engine.cpu_features, sizeof(win_engine.cpu_features));
+    for (size_t index = 0; index < restoring.count; ++index) {
+        WinThread *thread = restoring.threads[index].thread;
+        if (aarch64_shadow_thread_restore(&thread->arch, restoring.threads[index].regs,
+                                          restoring.threads[index].regs_size, thread->arch.tls, &thread->start_pc))
+            return reject("cannot restore the snapshot: a thread's registers are damaged");
+    }
+    WinThread *main_thread = restoring.threads[0].thread;
+    for (size_t index = 1; index < restoring.count; ++index) {
+        WinThread *thread = restoring.threads[index].thread;
+        HANDLE native = CreateThread(NULL, 0, win_thread_entry, thread, 0, NULL); // waits for the lock
+        if (!native) return reject("cannot start a thread of the snapshot");
+        __atomic_store_n(&thread->host, native, __ATOMIC_RELEASE);
+        kernel_task_link(&thread->guest.task);
+    }
+    kernel_snapshot_threads_release(&restoring);
+    return run_main_thread(main_thread, options);
+}
+
 // Runs win_engine.program, prepared, as the process's first program, with win_engine.lock held.
 // Returns only if it cannot.
-static int start_guest(void) {
+static int start_guest(const WindowsWorkerOptions *options) {
     GuestMemory *memory = &win_engine.image.memory;
     size_t page = memory->page_size;
     unsigned char *stack = windows_guest_alloc(memory, 0, page + WIN_GUEST_STACK_SIZE, MEM_RESERVE | MEM_COMMIT,
@@ -762,27 +929,20 @@ static int start_guest(void) {
     if (error == -LINUX_E2BIG) return reject("guest arguments exceed stack capacity");
     if (error) return reject("cannot load the program into the AArch64 guest");
 
-    if (!AddVectoredExceptionHandler(1, win_veh_handler)) return reject("cannot register the write-watch handler");
-    exec_hooks_set(&win_exec_hooks);
-    win_engine.process = (KernelProcess){
-        .machine = GUEST_AARCH64, .pid = (int32_t)GetCurrentProcessId(), .abi = &guest_abi_aarch64,
-        .memory = memory, .vdso_sigreturn = guest_vdso_arm64_sigreturn(win_engine.image.vdso).value,
-    };
+    const char *failure = open_process();
+    if (failure) return reject(failure);
+    win_engine.process.vdso_sigreturn = guest_vdso_arm64_sigreturn(win_engine.image.vdso).value;
     if (kernel_signal_set_cpu(&win_engine.process, &win_engine.cpu)) return reject("the guest's CPU has no signal frame layout");
-    if (windows_signals_init(&win_engine.process, &win_arm64_hooks)) return reject("cannot set up signals");
     WinThread *main_thread = alloc_thread_state(); // after the program decided fixed_bias
     if (!main_thread) return reject("cannot allocate the main thread");
     windows_threads_start(&main_thread->guest, &win_engine.process);
     set_entry_state(main_thread, entry, sp);
-    win_engine.started = 1;
-    uintptr_t shadow_entry = enter_guest_pc_locked(&main_thread->arch, main_thread->start_pc);
-    ReleaseSRWLockExclusive(&win_engine.lock);
-    if (!shadow_entry) fatal_stop(entry.value, entry.value, 139, "cannot translate entry");
-    aarch64_shadow_enter_asm(&main_thread->arch, shadow_entry);
+    return run_main_thread(main_thread, options);
 }
 
 int windows_run_worker(const WindowsWorkerOptions *options) {
-    if (!options->argc) return reject("worker requires a guest program");
+    int restoring_snapshot = options->snapshot != INVALID_HANDLE_VALUE;
+    if (!restoring_snapshot && !options->argc) return reject("worker requires a guest program");
     linux_trace_set_mask(linux_trace_parse_env(options->trace));
     win_engine.stats = options->stats;
     if (kernel_identity_setup(options->user, options->allow_setuid ? "1" : NULL))
@@ -812,6 +972,8 @@ int windows_run_worker(const WindowsWorkerOptions *options) {
                                        &win_engine.image.memory, win_vfs_pid, win_vfs_ppid, &win_arm64_hooks);
     if (failure) return reject(failure);
     win_engine.mounts.vfs.proc.cpu_features = win_engine.cpu_features;
+    // The snapshot has the descriptors, the standard streams among them, and the CPU.
+    if (restoring_snapshot) return restore_guest(options);
     if (windows_files_install_standard(&win_engine.files, &win_arm64_hooks))
         return reject("cannot duplicate worker standard streams");
     int error = windows_image_open_program(&win_loader, options, &win_engine.kernel_files, &win_engine.mounts.vfs,
@@ -821,7 +983,7 @@ int windows_run_worker(const WindowsWorkerOptions *options) {
         snprintf(message, sizeof(message), "cannot run the guest program (Linux errno %d)", -error);
         return reject(message);
     }
-    return start_guest();
+    return start_guest(options);
 }
 
 // This worker does not fork (GUEST_FORK is ENOSYS), so no snapshot is ever made for a child of it.
