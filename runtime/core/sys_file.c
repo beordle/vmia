@@ -1416,7 +1416,8 @@ int kernel_file_stat(GuestFileDescription *file, KernelStat *out) {
     return resource ? stat_resource(resource, out) : -LINUX_EBADF;
 }
 
-int kernel_file_load(GuestFileDescription *file, unsigned char **data, size_t *size) {
+int kernel_file_load(GuestFileDescription *file, KernelFileBytes *bytes) {
+    *bytes = (KernelFileBytes){0};
     const GuestFdResource *resource = guest_file_resource(file);
     KernelStat status;
     int error = stat_resource(resource, &status);
@@ -1425,20 +1426,31 @@ int kernel_file_load(GuestFileDescription *file, unsigned char **data, size_t *s
     if (!error && (!resource->ops || !resource->ops->pread)) error = -LINUX_EACCES;
     if (error) return error;
     size_t length = (size_t)status.size;
-    unsigned char *bytes = malloc(length ? length : 1);
-    if (!bytes) return -LINUX_ENOMEM;
+    const unsigned char *view = length && resource->ops->view && resource->ops->unview ?
+        resource->ops->view(resource->metadata, length) : NULL;
+    if (view) {
+        *bytes = (KernelFileBytes){.data = view, .size = length, .unview = resource->ops->unview};
+        return 0;
+    }
+    unsigned char *copy = malloc(length ? length : 1);
+    if (!copy) return -LINUX_ENOMEM;
     for (size_t done = 0; done < length;) {
-        int64_t result = resource->ops->pread(resource->metadata, bytes + done, length - done, (int64_t)done);
+        int64_t result = resource->ops->pread(resource->metadata, copy + done, length - done, (int64_t)done);
         if (result < 0) {
-            free(bytes);
+            free(copy);
             return (int)result;
         }
         if (!result) length = done; // shorter than it was
         else done += (size_t)result;
     }
-    *data = bytes;
-    *size = length;
+    *bytes = (KernelFileBytes){.data = copy, .size = length};
     return 0;
+}
+
+void kernel_file_bytes_release(KernelFileBytes *bytes) {
+    if (bytes->unview) bytes->unview(bytes->data, bytes->size);
+    else free((void *)bytes->data);
+    *bytes = (KernelFileBytes){0};
 }
 
 int kernel_files_open(KernelFiles *files, const char *path, uint64_t kflags, GuestFileDescription **file) {
@@ -1454,12 +1466,11 @@ int kernel_files_open(KernelFiles *files, const char *path, uint64_t kflags, Gue
     return *file ? 0 : -LINUX_ENOMEM;
 }
 
-int kernel_files_load(KernelFiles *files, const char *path, unsigned char **data, size_t *size,
-                      GuestFileDescription **file) {
+int kernel_files_load(KernelFiles *files, const char *path, KernelFileBytes *bytes, GuestFileDescription **file) {
     GuestFileDescription *program;
     int error = kernel_files_open(files, path, KOPEN_RDONLY, &program);
     if (error) return error;
-    error = kernel_file_load(program, data, size);
+    error = kernel_file_load(program, bytes);
     if (error || !file) guest_file_release(program);
     else *file = program;
     return error;
