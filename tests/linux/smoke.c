@@ -2206,7 +2206,8 @@ static int run_xstate(void) {
     int expected = need < 2048 ? 0 : SIGSEGV;
     XSTATE_EXPECT("a signal on a 2048-byte alternate stack", got == expected);
     printf("xstate altstack 2048 %s\n", got == 0 ? "ran" : got == SIGSEGV ? "sigsegv" : "other");
-    got = xstate_altstack_child(auxv ? auxv : 2048);
+    // sigaltstack refuses less than MINSIGSTKSZ (2048) with ENOMEM, whatever AT_MINSIGSTKSZ says.
+    got = xstate_altstack_child(auxv > 2048 ? auxv : 2048);
     XSTATE_EXPECT("a signal on an alternate stack of AT_MINSIGSTKSZ", got == 0);
 #undef XSTATE_EXPECT
     return bad;

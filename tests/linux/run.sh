@@ -495,6 +495,15 @@ for engine in shadow aot; do
     for line in 'thread read 9: unblocked' 'pipe held 10: held bytes' 'epoll 1 0x5eed' 'eventfd 7' 'timerfd fired' 'hostname continued' 'socket reset, port free' PASSED; do
         expect_line "$test_name" stdout "$line"
     done
+    # A signal frame on the stack at the snapshot: the restored process returns through it with the
+    # layout of the CPU it was saved with, not the restoring worker's (the host's).
+    [ "$host_v3" = 1 ] || continue
+    test_name=$engine-snapshot-signal
+    rm -f "$out/$test_name.go"
+    snapshot_run "$test_name" 'in handler' env ELFRUN_ENGINE=$engine ELFRUN_CPU=x86-64-v3 "$worker" "$out/snapshot" signal "$out/$test_name.go"
+    touch "$out/$test_name.go"
+    expect "$test_name" 0 env ELFRUN_ENGINE=$engine "$worker" --restore "$out/$test_name.snap"
+    expect_line "$test_name" stdout PASSED
 done
 # What a snapshot cannot hold is refused, and the guest goes on: another process, and the host's
 # own CPU unless the snapshot may restore only on this CPU.
