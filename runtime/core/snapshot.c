@@ -297,6 +297,11 @@ static int closed_not_connected(void *obj, const void *addr, uint32_t addrlen) {
     return -LINUX_ECONNRESET;
 }
 
+static int closed_getsockname(void *obj, void *addr, uint32_t *addrlen) {
+    (void)obj, (void)addr, (void)addrlen;
+    return -LINUX_ECONNRESET;
+}
+
 static int closed_shutdown(void *obj, int how) {
     (void)obj, (void)how;
     return -LINUX_ENOTCONN;
@@ -339,6 +344,7 @@ static const KernelFileOps closed_socket_ops = {
     .recvfrom = closed_recvfrom,
     .connect = closed_not_connected,
     .bind = closed_not_connected,
+    .getsockname = closed_getsockname,
     .shutdown = closed_shutdown,
     .stat = closed_stat,
     .get_flags = closed_get_flags,
@@ -517,8 +523,14 @@ static int put_mounts(KernelSnapshotSave *save, SnapshotWriter *out) {
     for (unsigned i = 0; i < files->mount_count; ++i) {
         const KernelMount *mount = &files->mounts[i];
         KernelFsSnapshot what = {0};
-        int error = mount->ops->snapshot ? mount->ops->snapshot(mount->fs, &what) : -LINUX_ENOTSUP;
-        if (error) return FAIL(save, error, "the file system mounted at %s cannot be saved", mount->prefix);
+        if (!mount->ops->snapshot)
+            return FAIL(save, -LINUX_ENOTSUP, "the file system mounted at %s cannot be saved: its kind has no snapshot",
+                        mount->prefix);
+        int error = mount->ops->snapshot(mount->fs, &what);
+        if (error)
+            return FAIL(save, error, "the file system mounted at %s cannot be saved: %s%s%s", mount->prefix,
+                        what.kind[0] ? "a " : "its state cannot be recorded", what.kind,
+                        what.kind[0] ? " file system's state cannot be recorded" : "");
         snapshot_begin(out, SNAPSHOT_MOUNT, SNAPSHOT_REQUIRED);
         snapshot_put_string(out, mount->prefix);
         snapshot_put_u32(out, mount->flags);
@@ -896,7 +908,7 @@ static int restore_mount(KernelSnapshotRestore *restore, SnapshotReader *in) {
 static const KernelSnapshotFileKind *find_kind(const KernelSnapshotRestore *restore, uint32_t id) {
     static const KernelSnapshotFileKind *const core_kinds[] = {
         &closed_kind, &kernel_eventfd_snapshot_kind, &kernel_timerfd_snapshot_kind, &kernel_epoll_snapshot_kind,
-        &kernel_signalfd_snapshot_kind,
+        &kernel_signalfd_snapshot_kind, &kernel_generated_snapshot_kind,
     };
     for (size_t i = 0; i < sizeof(core_kinds) / sizeof(core_kinds[0]); ++i)
         if (core_kinds[i]->id == id) return core_kinds[i];

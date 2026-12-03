@@ -127,6 +127,7 @@ enum {
     KERNEL_SNAPSHOT_FILE_EPOLL = 5,
     KERNEL_SNAPSHOT_FILE_SIGNALFD = 6,
     KERNEL_SNAPSHOT_FILE_PIPE = 7,       // core/pipe.c, unless recorded otherwise
+    KERNEL_SNAPSHOT_FILE_GENERATED = 8,  // a generated file (core/fs/kernfs.c): its text and offset
     KERNEL_SNAPSHOT_FILE_HOST = 64,      // host kinds from here on
     KERNEL_SNAPSHOT_FILE_HOST_STREAM = 64, // a standard stream of the worker (host/posix/host_file.c)
     KERNEL_SNAPSHOT_FILE_HOST_PIPE = 65,   // an end of a host pipe, with what it holds

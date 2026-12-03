@@ -55,12 +55,15 @@ elfrun-linux --restore /var/app.snap                  # 在新的 worker 里继�
 
 **进程表和身份。** guest 的 pid 和 tid 是进程表的编号（07-instance.md 7.5），从 1 开始。表本身是一块无指针、固定大小的内存，它的字节就是快照：恢复时 `kernel_ptable_check` 检查版本，然后原样拷回，进程保留原来的 pid，每个线程保留原来的 tid。worker 启动每个线程时用 `kernel_ptable_set_host` 告诉表新的宿主身份。
 
+**实例的共享状态。** 实例的进程都映射同一个 `KernelInstanceShared`（`core/instance.h`）：进程表，以及 loopback 网络的表和它的锁字（10-network.md）。快照只保存其中的进程表。loopback 表不保存：恢复后的 worker 照常格式化一张新表，只含它自己的 `ELFRUN_PUBLISH` 端口。这是正确的，因为 socket 本来就不跨恢复存在（见下面的 CLOSED），表里原先的每一项都属于已经关闭的 socket；guest 关闭的端口在恢复后可以重新绑定（`tests/linux/snapshot.c` 检查这一点）。
+
 **挂载。** 每个挂载点按种类和身份记录，恢复时要求新 worker 在同一前缀有同种、同身份的文件系统：
 
 | 文件系统 | 种类 | 身份 | 恢复时 |
 | --- | --- | --- | --- |
 | `dir_fs` | `dir` | 宿主路径 | 可重新绑定：`ELFRUN_ROOT` 可以指向别处 |
 | procfs、sysfs、devfs | 各自的名字 | 无 | 总是相同 |
+| `/etc/hosts`、`/etc/hostname`、`/etc/resolv.conf`（网络身份的文件挂载，`core/fs/filemount.h`） | `etc-identity` | 文件名 | 内容由 `core/net/identity.h` 生成，各处相同，只需同名 |
 | imagefs | `imagefs` | 镜像的 sha256 | 必须是同一个镜像 |
 | tmpfs | — | — | 没有快照钩子，**拍摄被拒绝** |
 
@@ -69,16 +72,17 @@ elfrun-linux --restore /var/app.snap                  # 在新的 worker 里继�
 | 种类 | 编号 | 保存 | 恢复 |
 | --- | --- | --- | --- |
 | PATH | 1 | 挂载表里的路径（`describe_file`）、偏移、打开标志 | 经挂载表重新打开（去掉 `O_CREAT`、`O_EXCL`、`O_TRUNC`），再 seek 回去；已删除的文件（` (deleted)`）拒绝 |
-| CLOSED | 2 | 没有快照钩子的 socket | 一个每次操作都返回 `ECONNRESET` 的描述：连接不跨恢复存在（10-network.md） |
+| CLOSED | 2 | 没有快照钩子的 socket，包括 loopback 映射的 socket | 一个读、写、收发、`connect`、`bind`、`getsockname` 都返回 `ECONNRESET`、poll 报告出错的描述：连接不跨恢复存在（10-network.md）。`listen` 和 `accept` 得到 `EOPNOTSUPP`，因为 `core/socket.c` 不把它们转给内核 socket |
 | EVENTFD | 3 | 计数值、semaphore 标志、打开标志 | 同值重建 |
 | TIMERFD | 4 | 时钟、是否启动、到期时间（guest 时钟上的）、间隔 | 同值重建；因为 guest 单调时钟接得上，到期时间不需要换算 |
 | EPOLL | 5 | 每个关注项：目标 FILE 的序号、fd、事件、data | 所有文件建好后再关联 |
 | SIGNALFD | 6 | 掩码、打开标志 | 同值重建 |
 | PIPE | 7 | 预留给 `core/pipe.c` | 尚未实现 |
+| GENERATED | 8 | 生成的文件（`core/fs/kernfs.c` 的 blob：procfs、sysfs、`/etc` 的身份文件）：打开时生成的文本、偏移、inode、打开标志 | 原样重建，从原来的偏移继续读；和 Linux 不同，打开之后内容不再变化本来就是 blob 的语义 |
 | HOST_STREAM | 64 | worker 的哪个标准流（按 dev/ino 认出 fd 0–2）、打开标志 | 绑定到新 worker 自己的标准流 |
 | HOST_PIPE | 65 | 宿主管道的 inode、哪一端、打开标志，以及**管道里尚未读走的字节** | 一对新管道，两端按 inode 配对，字节写回 |
 
-宿主管道的内容用 `tee()` 复制到一个临时管道再读出，不会动 guest 的管道。其他文件（procfs 下打开的文件、没有钩子的设备等）使快照失败，错误信息给出 fd 号和名字。
+宿主管道的内容用 `tee()` 复制到一个临时管道再读出，不会动 guest 的管道。其他文件（没有钩子的设备、procfs 的目录等）使快照失败，错误信息给出 fd 号和名字。
 
 core 恢复自己的种类，宿主种类由 worker 交给恢复的 `host_kinds` 表（`host/posix/host_file.c` 的 `host_file_snapshot_kinds`）恢复。
 
@@ -139,7 +143,8 @@ Windows 不需要恢复。`windows/fork.c` 的 fork 本质上也是快照（父�
 | tmpfs | 内容不保存，挂载 tmpfs 的实例不能拍 |
 | 宿主管道的内容 | 用 Linux 的 `tee()` 读取，其他宿主上没有 |
 | 文件映射 | 共享文件映射拒绝；私有文件映射恢复成匿名内存（之后 `/proc/self/maps` 不再显示文件名） |
-| procfs 里打开的文件 | 拍摄失败 |
+| 没有钩子的文件 | procfs 的目录列表、没有钩子的设备：拍摄失败，错误信息给出 fd 号和名字 |
+| loopback 上的连接和监听 | 都变成 CLOSED；监听的端口要 guest 自己重新绑定 |
 | `core/pipe.c` 的管道 | 种类已预留，尚未实现 |
 | 其他线程状态 | robust list、间隔定时器（`setitimer`、POSIX 定时器）不保存；rlimit（fd 上限除外）和凭据取新 worker 的 |
 | AOT | 恢复后镜像按影子方式在首次跳入时翻译，不重新做 AOT |

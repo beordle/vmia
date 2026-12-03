@@ -353,7 +353,7 @@ for engine in shadow aot; do
     snapshot_run "$test_name" ready env ELFRUN_ENGINE=$engine ELFRUN_CPU=x86-64-v2 "$worker" "$out/snapshot" state "$out/$test_name.go"
     touch "$out/$test_name.go"
     expect "$test_name" 0 env ELFRUN_ENGINE=$engine "$worker" --restore "$out/$test_name.snap"
-    for line in 'thread read 9: unblocked' 'pipe held 10: held bytes' 'epoll 1 0x5eed' 'eventfd 7' 'timerfd fired' PASSED; do
+    for line in 'thread read 9: unblocked' 'pipe held 10: held bytes' 'epoll 1 0x5eed' 'eventfd 7' 'timerfd fired' 'hostname continued' 'socket reset, port free' PASSED; do
         expect_line "$test_name" stdout "$line"
     done
 done

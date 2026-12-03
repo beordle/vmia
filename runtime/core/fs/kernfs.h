@@ -30,6 +30,8 @@ uint8_t kernel_dirent_type(uint32_t mode);
 // A read-only file whose contents were generated at open. Takes `data` (malloc'd) in every case.
 int kernel_blob_open(char *data, size_t size, uint64_t ino, int64_t fs_magic, uint64_t kflags,
                      KernelOpened *out);
+// Its snapshot kind (core/snapshot.h): the text as it was opened, read as far as it was.
+extern const struct KernelSnapshotFileKind kernel_generated_snapshot_kind;
 
 typedef struct {
     char name[64];
@@ -109,6 +111,7 @@ extern const KernelFsOps kernel_sysfs_ops;
 // (core/fs/filemount.h), whose `source` is the name.
 extern const char *const kernel_etc_identity_files[];
 int kernel_etc_identity_open(void *source, uint64_t kflags, GuestFdResource *out);
+int kernel_etc_identity_snapshot(void *source, KernelFsSnapshot *out);
 extern const KernelFsOps kernel_etc_defaults_ops;
 
 // ---- tmpfs ------------------------------------------------------------------------------------

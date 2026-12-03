@@ -287,6 +287,13 @@ int kernel_etc_identity_open(void *source, uint64_t kflags, GuestFdResource *out
     return -LINUX_ENOENT;
 }
 
+// An identity file is the same everywhere (core/net/identity.h): its name is all it is.
+int kernel_etc_identity_snapshot(void *source, KernelFsSnapshot *out) {
+    snprintf(out->kind, sizeof(out->kind), "etc-identity");
+    snprintf(out->identity, sizeof(out->identity), "%s", (const char *)source);
+    return 0;
+}
+
 static int etc_open(void *fs, KernelFsNode dir, const char *path, uint64_t kflags, uint32_t mode, KernelOpened *out) {
     (void)fs; (void)mode;
     return open_entry(etc_entries, ETC_COUNT, LINUX_TMPFS_MAGIC, dir, path, kflags, out);

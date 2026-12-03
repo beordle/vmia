@@ -5,18 +5,23 @@
 //                           clock must never go back
 //   snapshot state GO_FILE  sets up a pipe holding bytes, an eventfd, a timerfd, an epoll
 //                           instance and a thread blocked in read(), prints "ready", and waits
-//                           for GO_FILE; then checks each of them and prints "PASSED"
+//                           for GO_FILE; then checks each of them and prints "PASSED". It also
+//                           has /etc/hostname open partway, and a listening loopback socket,
+//                           which a restore closes: its port is free again
 //
 // Output goes straight to descriptor 1 (dprintf), so that no stdio buffer is in a snapshot.
 
 #define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
+#include <netinet/in.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/epoll.h>
+#include <sys/socket.h>
 #include <sys/eventfd.h>
 #include <sys/timerfd.h>
 #include <time.h>
@@ -88,6 +93,15 @@ static int state(const char *go) {
     int poller = epoll_create1(EPOLL_CLOEXEC);
     struct epoll_event watch = {.events = EPOLLIN, .data.u64 = 0x5eed};
     if (poller < 0 || epoll_ctl(poller, EPOLL_CTL_ADD, counter_fd, &watch)) return fail("epoll");
+    int hostname = open("/etc/hostname", O_RDONLY | O_CLOEXEC);
+    char first[2];
+    if (hostname < 0 || read(hostname, first, 2) != 2) return fail("/etc/hostname");
+    struct sockaddr_in address = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    socklen_t size = sizeof(address);
+    int listener = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (listener < 0 || bind(listener, (struct sockaddr *)&address, sizeof(address)) || listen(listener, 1) ||
+        getsockname(listener, (struct sockaddr *)&address, &size))
+        return fail("loopback listener");
     pthread_t thread;
     if (pthread_create(&thread, NULL, reader, NULL)) return fail("pthread_create");
     pause_ms(50); // the thread is in read() by now
@@ -116,6 +130,21 @@ static int state(const char *go) {
     dprintf(1, "timerfd fired\n");
     struct itimerspec left;
     if (timerfd_gettime(timer, &left) || (left.it_interval.tv_nsec != 50000000)) return fail("timerfd interval");
+    // The open identity file goes on where it was.
+    char rest[256] = {0}, whole[256] = {0};
+    ssize_t rest_size = read(hostname, rest, sizeof(rest) - 1);
+    int again = open("/etc/hostname", O_RDONLY | O_CLOEXEC);
+    ssize_t whole_size = again < 0 ? -1 : read(again, whole, sizeof(whole) - 1);
+    if (rest_size < 0 || whole_size != rest_size + 2 || memcmp(whole, first, 2) || strcmp(whole + 2, rest))
+        return fail("/etc/hostname after the restore");
+    dprintf(1, "hostname continued\n");
+    // A socket does not survive a restore, and the port it held is free.
+    errno = 0;
+    if (read(listener, buffer, 1) >= 0 || errno != ECONNRESET) return fail("read from a restored socket");
+    int second = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (second < 0 || bind(second, (struct sockaddr *)&address, sizeof(address)) || listen(second, 1))
+        return fail("the restored socket's port");
+    dprintf(1, "socket reset, port free\n");
     check_monotonic();
     dprintf(1, "PASSED\n");
     return 0;

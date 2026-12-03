@@ -52,6 +52,7 @@ int kernel_vfs_mount(KernelVfs *vfs, KernelFiles *files) {
             char prefix[64];
             snprintf(prefix, sizeof(prefix), "/etc/%s", kernel_etc_identity_files[i]);
             vfs->identity[i] = (KernelFileMount){.open = kernel_etc_identity_open,
+                                                 .snapshot = kernel_etc_identity_snapshot,
                                                  .source = (void *)kernel_etc_identity_files[i]};
             if (!kernel_files_mount(files, prefix, &kernel_filemount_ops, &vfs->identity[i], (KernelFsNode){0},
                                     KERNEL_MOUNT_READ_ONLY))
