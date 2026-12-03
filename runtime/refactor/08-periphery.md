@@ -37,6 +37,8 @@
 
 `experiments/macos-native-poc/` 是更早的概念验证，根 `README.md` 已标为归档。移到 `archive/macos-native-poc/`，与 `archive/exec-legacy/` 放在一起，删除 `experiments/` 目录。`suite.py` 的 `--backend macos-poc` 和 `--poc-dir`（1835、1837 行）及相关的 `check_interrupt`、`check_isolation`、`sandboxed_worker` 随之归档（待确认 `isolation.*` 用例是否还依赖它们）。
 
+**状态：已完成，未在 macOS 上运行。** 已确认 `isolation.*` 不依赖探针：`isolation.raw-open` 和 `isolation.inherited-fd` 在 `macos-runtime` 上走 `check_runtime_isolation`，`isolation.windows-appcontainer` 走 `check_windows_isolation`；`check_isolation` 只在 `macos-poc` 后端上被调用。探针的文件用 `git mv` 原样移到 `archive/macos-native-poc/`（`build.sh` 按自身位置找文件，不受影响），`experiments/` 删除。`suite.py` 删除 `--backend macos-poc`、`--poc-dir`，以及只为它服务的 `sandboxed_worker`、`check_interrupt`、`check_isolation`、`macos_fixture`、`with_fds`、`ALPINE_ARM64`、`guest()` 的 `executable` 参数、ABI 用例的双跑分支、线程用例的 `--thread-fixture` 分支，和只能在探针上运行的用例 `rewrite.x18-interrupt`（`MAC_CASES` 随之删除，`isolation.raw-open` 直接列出）。删掉的代码原样放在 `archive/macos-native-poc/tests/elf-runtime/suite_excerpts.py`。用例分派的末尾原来落到 `check_isolation`，现在对没有运行方式的用例报 FAIL，而不是在 `None / 'run'` 上抛出未捕获的异常。`tests/elf-runtime/README.md`、`THREADING.md`、根 `README.md`、`.gitignore` 同步更新。在 Linux 上 `suite.py --list` 和 `--backend linux-native` 的线程、信号、`loader.dlopen` 用例正常；`core.fd-table` 在 Linux 上失败（找不到 `host_sync_host.h`），改动前同样失败，与本步无关。
+
 ## 8.5 目录归位
 
 前面各阶段在现有目录里按目标接口重组代码，新文件直接放在目标位置，旧文件原地不动。这一步把剩下的文件搬到 [ARCHITECTURE.md](ARCHITECTURE.md) 规定的目录。**只移动和改名，不改任何一行逻辑**，这样 `git log --follow` 和 `git blame` 仍然可用。

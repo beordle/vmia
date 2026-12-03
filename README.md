@@ -8,4 +8,4 @@ VMIA runs Linux ELF programs through user-mode runtime workers. The Apple Silico
 - [Performance investigation and parallel tasks](runtime/PERFORMANCE_HANDOFF.md)
 - [Runtime refactoring plan](runtime/REFACTOR_PLAN.md)
 - [Cross-platform Linux and Android runtime design](outputs/cross-platform-linux-android-runtime.md)
-- [Archived macOS native probe](experiments/macos-native-poc/)
+- [Archived macOS native probe](archive/macos-native-poc/README.md)

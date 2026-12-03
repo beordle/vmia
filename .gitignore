@@ -8,6 +8,6 @@ __pycache__/
 *.o
 
 # Outputs from the archived probe's build script.
-/experiments/macos-native-poc/run
-/experiments/macos-native-poc/interrupt.elf
-/experiments/macos-native-poc/x18_patches.h
+/archive/macos-native-poc/run
+/archive/macos-native-poc/interrupt.elf
+/archive/macos-native-poc/x18_patches.h

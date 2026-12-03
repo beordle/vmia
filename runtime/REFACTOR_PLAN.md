@@ -13,7 +13,7 @@
 | [refactor/05-engine.md](refactor/05-engine.md) | 阶段 5：统一执行引擎和 worker，Windows 的信号投递 |
 | [refactor/06-hosts.md](refactor/06-hosts.md) | 阶段 6：宿主层收尾，Linux 成为第一等宿主 |
 | [refactor/07-instance.md](refactor/07-instance.md) | 阶段 7：对象作用域和实例级服务 |
-| [refactor/08-periphery.md](refactor/08-periphery.md) | 阶段 8：外围整理和目录归位（已完成：8.1、8.2） |
+| [refactor/08-periphery.md](refactor/08-periphery.md) | 阶段 8：外围整理和目录归位（已完成：8.1、8.2、8.4） |
 | [refactor/90-known-defects.md](refactor/90-known-defects.md) | 盘点时发现的缺陷清单 |
 
 ## 事实来源和可信度
