@@ -545,8 +545,9 @@ static int64_t win_operation(KernelTask *task, GuestOperation op, const uint64_t
         return windows_image_mmap(&win_loader, &win_engine.image, &win_engine.files, args);
     case GUEST_MPROTECT: {
         invalidate_range_locked(args[0], (size_t)args[1]);
-        return windows_mprotect(memory, args[0], args[1], args[2]);
+        return windows_mprotect(memory, &win_engine.image.allocations, args[0], args[1], args[2]);
     }
+    case GUEST_MSYNC: return windows_msync(memory, &win_engine.image.allocations, args[0], args[1], args[2]);
     case GUEST_MUNMAP: {
         invalidate_range_locked(args[0], (size_t)args[1]);
         return windows_munmap(memory, &win_engine.image.allocations, args[0], args[1]);
@@ -557,7 +558,7 @@ static int64_t win_operation(KernelTask *task, GuestOperation op, const uint64_t
     }
     case GUEST_MADVISE: {
         invalidate_range_locked(args[0], (size_t)args[1]);
-        return windows_madvise(memory, args[0], args[1], args[2]);
+        return windows_madvise(memory, &win_engine.image.allocations, args[0], args[1], args[2]);
     }
     case GUEST_YIELD:
         SwitchToThread();
@@ -762,6 +763,8 @@ int windows_run_worker(const WindowsWorkerOptions *options) {
                                                &win_engine.isa, NULL);
     if (cpu_failure) return reject(cpu_failure);
     guest_cpu_features_text(&win_engine.cpu, win_engine.cpu_features, sizeof(win_engine.cpu_features));
+    if (options->engine || options->insn_policy)
+        return reject("--engine and --insn-policy choose the x86-64 engine's mode and policy");
     InitializeSRWLock(&win_engine.lock);
     // Held until the guest runs: opening the program can block, which drops it (win_arm64_hooks).
     AcquireSRWLockExclusive(&win_engine.lock);

@@ -1,7 +1,8 @@
-// The shadow and AOT engines on a Linux x86-64 host (linux/engine.h): the host side of
-// engine/shadow/x86_64.h. They differ only in that the AOT engine translates the program before
-// it starts (x86_shadow_translate_image), with translated images kept in the content cache
-// (host/posix/content_cache.h, kind "x86-64-image").
+// The x86-64 engine on a Linux x86-64 host (linux/engine.h): the host side of
+// engine/shadow/x86_64.h, in either of its modes (LinuxEngineConfig.mode): the shadow engine,
+// and the AOT engine, which translates the program and its interpreter before they start
+// (x86_shadow_translate_image), with translated images kept in the host's content cache
+// (host/posix/content_cache.h).
 //
 // Translated code reaches the thread's X86ThreadState through the GS base, which points to the
 // thread's LinuxGuestThread (its `self` and `engine_state` fields). The FS base stays the host's:
@@ -19,7 +20,6 @@
 #include "../abi/guest_abi.h"
 #include "../abi/x86_64/context.h"
 #include "../arch/x86_64/shadow_abi.h"
-#include "../core/clock.h"
 #include "../core/errno_map.h"
 #include "../engine/shadow/x86_64.h"
 #include "../host/posix/content_cache.h"
@@ -54,8 +54,6 @@ static struct {
     // ELFRUN_SHADOW_STATS: the engine's statistics go to stderr when the guest calls exit_group.
     int print_stats;
 } engine;
-
-static const char cache_kind[] = "x86-64-image";
 
 // Each guest thread's translator state and the top of the host stack its engine code runs on. The
 // state is first: the thread block's engine_state points to both.
@@ -99,57 +97,8 @@ static _Noreturn void fault(uint64_t guest_rip, X86ShadowFault kind) {
     _exit(128 + signal_number);
 }
 
-// The counter emulated RDTSC reads: nanoseconds of the guest's monotonic clock (core/clock.h), which
-// a restored process finds where it left it.
-static uint64_t read_tsc(void) { return (uint64_t)kernel_clock_monotonic_ns(); }
-
 static int random_bytes(void *buffer, size_t size) {
     return getrandom(buffer, size, 0) == (ssize_t)size ? 0 : -1;
-}
-
-// A loaded cache entry: its descriptor, and a shared read-only view of all of it.
-typedef struct {
-    int fd;
-    void *view;
-    size_t size;
-} CacheEntry;
-
-static int cache_load(const unsigned char key[32], const void **data, size_t *size, void **handle) {
-    CacheEntry entry = {.fd = posix_content_cache_open(cache_kind, key, &entry.size)};
-    if (entry.fd < 0) return -1;
-    CacheEntry *copy = malloc(sizeof(*copy));
-    entry.view = mmap(NULL, entry.size, PROT_READ, MAP_SHARED, entry.fd, 0);
-    if (!copy || entry.view == MAP_FAILED) {
-        if (entry.view != MAP_FAILED) munmap(entry.view, entry.size);
-        close(entry.fd);
-        free(copy);
-        return -1;
-    }
-    *copy = entry;
-    *data = entry.view;
-    *size = entry.size;
-    *handle = copy;
-    return 0;
-}
-
-static void cache_release(void *handle) {
-    CacheEntry *entry = handle;
-    munmap(entry->view, entry->size);
-    close(entry->fd);
-    free(entry);
-}
-
-// A private mapping of the file: its pages stay the page cache's, shared with every process
-// mapping the entry, until something writes one.
-static int cache_map(void *handle, uint64_t offset, void *address, size_t size) {
-    const CacheEntry *entry = handle;
-    void *mapped = mmap(address, size, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_FIXED, entry->fd,
-                        (off_t)offset);
-    return mapped == address ? 0 : -1;
-}
-
-static void cache_store(const unsigned char key[32], const void *data, size_t size) {
-    posix_content_cache_store(cache_kind, key, data, size);
 }
 
 static void lock_memory(void) { linux_memory_read_lock(engine.space); }
@@ -246,11 +195,9 @@ static const char *shadow_init(const LinuxEngineConfig *config) {
         .fault = fault,
         .safe_point = config->safe_point ? safe_point : NULL,
         .policy = config->insn_policy,
-        .insn = {.read_tsc = read_tsc, .random = random_bytes},
-        .cache_load = cache_load,
-        .cache_release = cache_release,
-        .cache_store = cache_store,
-        .cache_map = cache_map,
+        .insn = {.random = random_bytes},
+        .mode = config->mode,
+        .cache = &posix_content_cache,
         .trace = getenv("ELFRUN_SHADOW_TRACE") != NULL,
     };
     if (x86_shadow_init(&host)) return "cannot start the shadow engine";
@@ -295,15 +242,12 @@ static int shadow_attach(LinuxGuestThread *thread, void *dispatch_top) {
 }
 
 static _Noreturn void shadow_enter(LinuxGuestThread *thread, const LinuxProgram *program) {
+    // The AOT engine translates the images first; the shadow engine as the guest reaches them.
+    for (size_t i = 0; i < program->image_count; ++i) x86_shadow_translate_image(&program->images[i]);
     ShadowThread *shadow = shadow_of(thread);
     x86_shadow_thread_init(&shadow->state, shadow->dispatch_top, program->entry, program->sp);
     shadow->state.fs_base = thread->guest_fs;
     x86_64_shadow_enter_asm(&shadow->state, x86_shadow_lookup_or_translate(program->entry));
-}
-
-static _Noreturn void aot_enter(LinuxGuestThread *thread, const LinuxProgram *program) {
-    for (size_t i = 0; i < program->image_count; ++i) x86_shadow_translate_image(&program->images[i]);
-    shadow_enter(thread, program);
 }
 
 static int shadow_clone(LinuxGuestThread *parent, LinuxGuestThread *child, uint64_t stack) {
@@ -365,7 +309,7 @@ static void shadow_interrupted(LinuxGuestThread *thread, void *context) {
 }
 
 const LinuxEngine linux_shadow_engine = {
-    .name = "shadow",
+    .name = "x86-64",
     .init = shadow_init,
     .attach = shadow_attach,
     .enter = shadow_enter,
@@ -377,15 +321,3 @@ const LinuxEngine linux_shadow_engine = {
     .interrupted = shadow_interrupted,
 };
 
-const LinuxEngine linux_aot_engine = {
-    .name = "aot",
-    .init = shadow_init,
-    .attach = shadow_attach,
-    .enter = aot_enter,
-    .clone = shadow_clone,
-    .resume = shadow_resume,
-    .restore = shadow_restore,
-    .detach = shadow_detach,
-    .kick = shadow_kick,
-    .interrupted = shadow_interrupted,
-};

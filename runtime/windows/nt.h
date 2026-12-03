@@ -43,6 +43,12 @@ NtStatus nt_open(HANDLE root, const wchar_t *name, size_t length, ACCESS_MASK ac
 // which SetFileInformationByHandle does not pass through on every host.
 NtStatus nt_set_information(HANDLE handle, void *information, ULONG size, ULONG information_class);
 
+// Gives the file open as `handle` (with DELETE access) the name `name` (`length` UTF-16 units)
+// in directory `root`: with `replace`, over a file there, atomically, with POSIX semantics where
+// the host has them (an open file may be replaced) and without them elsewhere (Wine, older
+// Windows). Returns the NTSTATUS.
+NtStatus nt_rename(HANDLE handle, HANDLE root, const wchar_t *name, size_t length, int replace);
+
 // Whether a failed NtSetInformationFile means the host lacks that information class (an older
 // Windows, or Wine), so that the caller falls back to an older one.
 int nt_unsupported(NtStatus status);

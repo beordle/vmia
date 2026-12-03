@@ -3,8 +3,8 @@
 
 // A Windows worker's process image, whatever its guest architecture: the ELF files of its program
 // and their interpreter (core/program.h), the libraries its dynamic loader maps whole, its vDSO
-// and its anonymous memory (windows/memory.h), all of it described by one GuestMemory; and the
-// private file mappings an ELF loader asks for. What differs between workers is a WindowsLoader.
+// and its anonymous and shared memory (windows/memory.h), all of it described by one GuestMemory;
+// and the file mappings the guest asks for. What differs between workers is a WindowsLoader.
 //
 // Guest addresses are host addresses, except for the pages of a fixed-address image that the
 // worker's WindowsLoader.place_fixed puts elsewhere, which GuestMemory.fixed_backing finds.
@@ -113,11 +113,12 @@ void windows_image_exec_commit(WindowsImage *image, WindowsImage *candidate, Ker
 // Frees everything `image` maps and its region table.
 void windows_image_release(WindowsImage *image);
 
-// mmap, its arguments in `args`: anonymous mappings (windows/memory.h), and the private file
-// mappings of ELF loaders, from the descriptors in `files`: a library at once (mapped whole, as
-// windows_image_build maps a program), then the MAP_FIXED segment and bss mappings that loader asks
-// for in it, which are already there; any other private file mapping is a copy. The address or a
-// negative Linux errno.
+// mmap, its arguments in `args`: anonymous mappings (windows/memory.h); shared file mappings of
+// the descriptors in `files`, of host files and image files (windows/memory.h; ENODEV for the
+// files of other file systems); and the private file mappings of ELF loaders: a library at once
+// (mapped whole, as windows_image_build maps a program), then the MAP_FIXED segment and bss
+// mappings that loader asks for in it, which are already there; any other private file mapping is
+// a copy. The address or a negative Linux errno.
 int64_t windows_image_mmap(const WindowsLoader *loader, WindowsImage *image, GuestFdTable *files,
                            const uint64_t args[6]);
 

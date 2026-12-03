@@ -59,13 +59,13 @@ elfrun run --mount /=C:\vm\root --restore C:\vm\app.snap
 
 ## 保存什么
 
-**内存。** 每个映射写一个 REGION。内容只写碰过且不全为零的页：Linux worker 用 `/proc/self/pagemap` 判断哪些页从未碰过（`linux_memory_untouched`，第 62、63 位），这些页和全零页都不写。保存时暂时给不可读的页加上读权限。私有文件映射按内容保存，恢复成匿名内存；**共享文件映射会被拒绝**。
+**内存。** 每个映射写一个 REGION。内容只写碰过且不全为零的页：Linux worker 用 `/proc/self/pagemap` 判断哪些页从未碰过（`linux_memory_untouched`，第 62、63 位），这些页和全零页都不写。保存时暂时给不可读的页加上读权限。私有文件映射按内容保存，恢复成匿名内存；**共享文件映射会被拒绝**（"a shared file mapping at 0x...: shared file mappings are not saved"：文件的内容不在快照里，而恢复的映射必须仍是那个文件的视图，写入要到达文件）。共享匿名映射（`MAP_SHARED|MAP_ANONYMOUS`、SysV 共享内存）按内容保存，恢复成共享映射（`MM_SHARED`）：Linux 上是共享的匿名内存，Windows 上是页文件 section 的视图（`windows/memory.c`）。Windows 的视图以 64 KiB 粒度为单位、占满它碰到的粒度，所以一个被 guest 切开的共享映射（`mprotect` 一部分、`munmap` 中间一页）的几段 REGION 若落在同样的粒度里，恢复时合成一次映射（`core/snapshot.c` 的 `shared_run_end`：后面的 REGION 只要是共享的、起点在已映射的粒度里，就并入），段之间的空隙在所有页写入后再 `unmap`；快照里只有一个进程，这几段原来是不是同一个对象看不出来。Linux worker 上 `MAP_FIXED` 放进共享映射粒度里的私有映射，Windows 放不下（`windows/memory.h`），恢复报 "cannot map guest memory at 0x...: its address is taken, or this host cannot place it there"。
 
 **线程。** 寄存器按 guest 架构自己的布局编码（`GuestAbi.context_encode`）。x86-64 记录（格式 1）包含通用寄存器、一个特性字、512 字节的传统 FXSAVE 区，以及 XSAVE 的 2、5、6、7 号分量（AVX、AVX-512），分量位置按 CPUID 0xd 决定。aarch64 有自己的记录格式。另外保存信号掩码、线程级待决信号（含 `siginfo`，按原顺序重新排队）、备用栈、TLS（`fs` 基址）和 `clear_child_tid`。引擎的翻译不保存：新宿主会重新翻译（AOT 缓存里已有的直接加载）。
 
 **进程。** 信号处置、进程级待决信号、cwd、umask、brk、comm、exe、cmdline、fd 软上限。
 
-**进程表和身份。** guest 的 pid 和 tid 是进程表的编号（07-instance.md 7.5），从 1 开始。表本身是一块无指针、固定大小的内存，它的字节就是快照：恢复时 `kernel_ptable_check` 检查版本，然后原样拷回，进程保留原来的 pid，每个线程保留原来的 tid。worker 启动每个线程时用 `kernel_ptable_set_host` 告诉表新的宿主身份。
+**进程表和身份。** guest 的 pid 和 tid 是进程表的编号（07-instance.md 7.5），从 1 开始。表本身是一块无指针、固定大小的内存，它的字节就是快照：恢复时 `kernel_ptable_check` 检查魔数、版本和大小，然后原样拷回，进程保留原来的 pid，每个线程保留原来的 tid。worker 启动每个线程时用 `kernel_ptable_set_host` 告诉表新的宿主身份。表是第 2 版（`KERNEL_PID_TABLE_VERSION`）：104 字节的记录带线程的 robust list 头（`set_robust_list`，`KernelPidRecord.robust_list`），每个进程记录同一槽位有 `KernelPidProgram`（别的进程在 `/proc/PID` 看到的 exe 和 cmdline），所以两者都随表恢复：恢复的线程结束时照样走它的 robust list（`kernel_task_exit`），`get_robust_list` 读得到原来的头。版本、记录大小或表的大小不同的快照（例如第 2 版定稿之前、记录还是 96 字节的构建写的）被拒绝："the snapshot's process table is of another version, or damaged"。
 
 **实例的共享状态。** 实例的进程都映射同一个 `KernelInstanceShared`（`core/instance.h`）：进程表，以及 loopback 网络的表和它的锁字（10-network.md）。快照只保存其中的进程表。loopback 表不保存：恢复后的 worker 照常格式化一张新表，只含它自己的 `ELFRUN_PUBLISH` 端口。这是正确的，因为 socket 本来就不跨恢复存在（见下面的 CLOSED），表里原先的每一项都属于已经关闭的 socket；guest 关闭的端口在恢复后可以重新绑定（`tests/linux/snapshot.c` 检查这一点）。
 
@@ -159,7 +159,7 @@ Windows worker 的根是宿主目录（`--mount /=DIR`）时没有 `/tmp` 的 tm
 
 **CPU。** 两个 worker 给恢复同样的宿主 CPU（`guest_cpu_host`）和同一个翻译器描述（`x86_isa_translator`）；core 检查记录的模型能否在这里运行（翻译器能模拟的特性算作有），并给出照记录持有的指令集（`KernelSnapshotRestore.isa`），worker 用 `x86_insn_policy_set_cpu` 装上，guest 看到的仍是记录的模型。跨主机请用具名基线（`--cpu=x86-64-v2`、`ELFRUN_CPU=x86-64-v2`）。
 
-**翻译。** 引擎的翻译不在快照里。恢复的线程从记录的 RIP 起按影子方式翻译；AOT 缓存里有的照常加载，缓存为空时就是懒翻译。
+**翻译。** 引擎的翻译不在快照里。恢复的线程从记录的 RIP 起按影子方式翻译（两个 worker 都是）：AOT 以镜像为单位翻译和查缓存（`x86_shadow_translate_image`），而恢复的进程只有内存，没有镜像的装入信息，所以不查缓存，懒翻译；恢复后 `execve` 的新程序照常 AOT。
 
 **时钟。** 见"时钟"一节：偏移按新宿主的单调时钟重算，跨宿主照样单调。
 
@@ -209,11 +209,11 @@ wine elfrun-shadow-engine-test.exe run --rootfs 'Z:\...\alpine.bin' --rootfs-upp
 | 没有钩子的文件 | procfs 的目录列表、没有钩子的设备：拍摄失败，错误信息给出 fd 号和名字 |
 | loopback 上的连接和监听 | 都变成 CLOSED；监听的端口要 guest 自己重新绑定 |
 | `core/pipe.c` 的管道 | 种类已预留，尚未实现 |
-| 其他线程状态 | robust list、间隔定时器（`setitimer`、POSIX 定时器）不保存；rlimit（fd 上限除外）和凭据取新 worker 的 |
+| 其他线程状态 | 间隔定时器（`setitimer`、POSIX 定时器）不保存（robust list 的头在进程表里，随表保存和恢复）；rlimit（fd 上限除外）和凭据取新 worker 的 |
 | AOT | 恢复后镜像按影子方式在首次跳入时翻译，不重新做 AOT |
 | 进程表的字节 | 按宿主字节序写入（所有支持的宿主都是小端序） |
 | 其他 worker | Linux x86-64 和 Windows x64 影子 worker 互相迁移；macOS worker 尚未接入；Windows ARM64 worker 没有线程表，`--control`、`--restore` 被拒绝；静态配置的 x64 worker（非影子引擎）不能拍也不能恢复：它的线程在 guest 代码里时停不下来，也不能从任意指令开始 |
 | Windows：固定地址程序 | `ET_EXEC` 的映射在 arena 之外，恢复被拒绝；用 PIE |
-| Windows：共享映射 | Windows worker 的 `MAP_SHARED` 还没有接入恢复（`MmHost.map` 对 `MM_SHARED` 返回 `ENOSYS`），有共享匿名映射的快照在 Windows 上恢复失败 |
+| Windows：共享映射 | 共享匿名映射恢复成页文件 section 的视图；Linux 上 `MAP_FIXED` 放进共享映射粒度里的私有映射在 Windows 上放不下，恢复失败（见"内存"） |
 | Windows：恢复后的库列表 | 恢复的镜像没有"整体映射的库"列表（`WindowsImage.mapped`）：库的页都是匿名内存。拍摄时正在 `dlopen` 中途（已整体映射、还没逐段 `MAP_FIXED`）的库，恢复后的逐段映射找不到它，`dlopen` 失败 |
 | Windows：符号链接 | Windows 的 `dir_fs` 没有符号链接：以宿主目录为根时，经符号链接的路径（如 Alpine 的 `/bin/sh`）打不开，用 pack 或 `/bin/busybox` |

@@ -22,7 +22,7 @@ enum {
 };
 
 _Static_assert((KERNEL_PID_SLOTS & SLOT_MASK) == 0, "KERNEL_PID_SLOTS is a power of two");
-_Static_assert(sizeof(KernelPidRecord) == 96, "the record layout is part of the snapshot format");
+_Static_assert(sizeof(KernelPidRecord) == 104, "the record layout is part of the snapshot format");
 _Static_assert(sizeof(KernelPidProgram) == 8 + KERNEL_PID_EXE + KERNEL_PID_CMDLINE, "so is the program's");
 
 typedef struct {
@@ -351,6 +351,7 @@ int32_t kernel_ptable_exec(KernelProcessTable *table, int32_t pid, int32_t tid, 
         if (thread && thread->tgid == pid) process->host_thread = thread->host_thread;
         remove_threads(records, pid);
         process->flags |= KERNEL_PID_EXECED;
+        __atomic_store_n(&process->robust_list, 0, __ATOMIC_RELAXED); // the old program's
         copy_comm(process->comm, comm);
     }
     unlock(table);
@@ -597,6 +598,30 @@ int32_t kernel_ptable_pid_of_host(const KernelProcessTable *table, int64_t host)
         if (!found || id < found) found = id;
     }
     return found;
+}
+
+// ---- Robust futex lists -------------------------------------------------------------------------
+
+int kernel_ptable_set_robust_list(KernelProcessTable *table, int32_t tid, uint64_t head) {
+    lock(table);
+    KernelPidRecord *record = find(table->records, tid);
+    if (record) __atomic_store_n(&record->robust_list, head, __ATOMIC_RELAXED);
+    unlock(table);
+    return record ? 0 : -LINUX_ESRCH;
+}
+
+void kernel_ptable_each_robust_list(const KernelProcessTable *table, int32_t pid,
+                                    void (*each)(void *context, int32_t tid, uint64_t head), void *context) {
+    if (!table || pid <= 0) return;
+    for (unsigned index = 0; index < KERNEL_PID_SLOTS; ++index) {
+        const KernelPidRecord *record = &table->records->records[index];
+        if (__atomic_load_n(&record->state, __ATOMIC_RELAXED) == KERNEL_PID_FREE ||
+            __atomic_load_n(&record->tgid, __ATOMIC_RELAXED) != pid)
+            continue;
+        int32_t tid = __atomic_load_n(&record->id, __ATOMIC_RELAXED);
+        uint64_t head = __atomic_load_n(&record->robust_list, __ATOMIC_RELAXED);
+        if (tid > 0 && head) each(context, tid, head);
+    }
 }
 
 // ---- Signals ------------------------------------------------------------------------------------

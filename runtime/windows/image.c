@@ -304,7 +304,8 @@ static int64_t map_file(const WindowsLoader *loader, WindowsImage *image, const 
         if ((args[2] & ~UINT64_C(3)) || args[5] >= file->size) return -LINUX_EACCES;
         int64_t library = map_library(loader, image, args, file, size);
         if (library) return library;
-        return windows_mmap_copy(&image->memory, &image->allocations, args, file->bytes, file->size);
+        MmSource copy = {.host_file = -1, .contents = file->bytes, .length = file->size};
+        return windows_mmap_file(&image->memory, &image->allocations, args, &copy);
     }
     for (size_t index = 0; index < image->mapped_count; ++index) {
         WindowsMappedElf *library = &image->mapped[index];
@@ -339,9 +340,37 @@ static int64_t map_file(const WindowsLoader *loader, WindowsImage *image, const 
     return windows_mmap(&image->memory, &image->allocations, args);
 }
 
+// A shared mapping of the file open as `fd` (windows/memory.h): a host file's own pages; the
+// bytes of an image file, which never changes; nothing else (ENODEV), since a copy of a file that
+// changes would not see the changes, nor make its own.
+static int64_t map_shared_file(WindowsImage *image, GuestFdTable *files, int fd, const uint64_t args[6]) {
+    const GuestFdResource *file = guest_fd_get(files, fd);
+    if (!file) return -LINUX_EBADF;
+    const void *bytes;
+    size_t size;
+    if (!kernel_imagefs_contents(file, &bytes, &size)) {
+        MmSource copy = {.host_file = -1, .contents = bytes, .length = size};
+        return windows_mmap_file(&image->memory, &image->allocations, args, &copy);
+    }
+    KernelStat status;
+    void *handle = windows_file_handle(file);
+    int flags = handle && file->ops->get_flags ? file->ops->get_flags(file->metadata) : 0;
+    if (flags & KOPEN_PATH) return -LINUX_EBADF;
+    if (!handle || file->ops->stat(file->metadata, &status) || (status.mode & 0170000) != 0100000)
+        return -LINUX_ENODEV;
+    // As Linux: the file must be open for reading, and for writing too to be written through.
+    if ((flags & KOPEN_ACCMODE) == KOPEN_WRONLY) return -LINUX_EACCES;
+    MmSource source = {.host_file = (int64_t)(uintptr_t)handle, .writable = (flags & KOPEN_ACCMODE) == KOPEN_RDWR};
+    return windows_mmap_file(&image->memory, &image->allocations, args, &source);
+}
+
 int64_t windows_image_mmap(const WindowsLoader *loader, WindowsImage *image, GuestFdTable *files,
                            const uint64_t args[6]) {
+    enum { MAP_TYPE = 0x0f, MAP_SHARED = 0x01, MAP_SHARED_VALIDATE = 0x03, MAP_ANONYMOUS = 0x20 };
     uint64_t flags = args[3];
+    uint64_t type = flags & MAP_TYPE;
+    if (!(flags & MAP_ANONYMOUS) && (type == MAP_SHARED || type == MAP_SHARED_VALIDATE))
+        return map_shared_file(image, files, (int)(uint32_t)args[4], args);
     if (flags != MAP_FILE_PRIVATE && flags != MAP_FILE_FIXED && flags != MAP_BSS_FIXED) {
         return windows_mmap(&image->memory, &image->allocations, args);
     }

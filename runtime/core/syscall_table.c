@@ -143,8 +143,7 @@
     BOTH(munmap, 11, 215, MMW, VFORK)                                              \
     BOTH(brk, 12, 214, MMW, 0)                                                     \
     BOTH(mremap, 25, 216, MMW, 0)                                                  \
-    X86(msync, 26, NONE, 0) /* answered 0 without looking at memory */             \
-    A64(msync, 227, MMR, 0)                                                        \
+    BOTH(msync, 26, 227, MMR, 0)                                                   \
     BOTH(mincore, 27, 232, MMR, 0)                                                 \
     BOTH(madvise, 28, 233, MMW, 0)                                                 \
     A64(mlock, 228, NONE, 0)                                                       \
@@ -172,8 +171,8 @@
     A64(sysinfo, 179, MMR, 0)                                                      \
     X86(arch_prctl, 158, MMR, 0)                                                   \
     BOTH(set_tid_address, 218, 96, MMR, 0)                                         \
-    A64(set_robust_list, 99, MMR, 0)                                               \
-    A64(get_robust_list, 100, MMR, 0)                                              \
+    BOTH(set_robust_list, 273, 99, MMR, 0)                                         \
+    BOTH(get_robust_list, 274, 100, MMR, 0)                                        \
     A64(capget, 90, MMR, 0)                                                        \
     A64(capset, 91, MMR, 0)                                                        \
     BOTH(getpid, 39, 172, NONE, 0)                                                 \

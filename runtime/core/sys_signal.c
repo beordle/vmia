@@ -5,7 +5,8 @@
 #include "../abi/guest_abi.h"
 
 enum { SIG_BLOCK_, SIG_UNBLOCK_, SIG_SETMASK_ };
-enum { SIGSEGV_ = 11, SIGCHLD_ = 17, SIGCONT_ = 18, SIGURG_ = 23, SIGWINCH_ = 28 };
+enum { SIGSEGV_ = 11, SIGCHLD_ = 17, SIGCONT_ = 18, SIGTSTP_ = 20, SIGTTIN_ = 21, SIGTTOU_ = 22,
+       SIGURG_ = 23, SIGWINCH_ = 28 };
 enum { SS_AUTODISARM_ = (int32_t)(1u << 31) };
 
 static uint64_t signal_bit(int signal) { return UINT64_C(1) << (signal - 1); }
@@ -94,9 +95,18 @@ static int delivers(const KernelProcess *process) {
     return process->abi && process->host && process->host->thread && process->host->proc;
 }
 
+// The signals whose default action stops the process.
+static int stops_by_default(int signal) {
+    return signal == KERNEL_SIGSTOP || signal == SIGTSTP_ || signal == SIGTTIN_ || signal == SIGTTOU_;
+}
+
 // The host carries out the default action of `signal`, which ends the process unless it stops it.
+// One that ends it releases the robust futexes of all its threads first, which only this process
+// can read (kernel_process_robust_exit): this may run in the host's signal handler.
 static void default_action(KernelProcess *process, int signal) {
-    if (!ignored_by_default(signal)) process->host->proc->default_action(signal);
+    if (ignored_by_default(signal)) return;
+    if (!stops_by_default(signal)) kernel_process_robust_exit(process);
+    process->host->proc->default_action(signal);
 }
 
 // What a signal does as it arrives, as Linux decides when it is sent (sig_ignored,
@@ -232,7 +242,8 @@ static void deliver(KernelTask *task, GuestContext *regs, uint64_t number, int i
         }
         if (interrupted) {
             // The handler returns into the call again, or into its EINTR.
-            if (restart == GUEST_RESTART_SA_RESTART && (action->flags & LINUX_SA_RESTART))
+            if (restart == GUEST_RESTART_ALWAYS ||
+                (restart == GUEST_RESTART_SA_RESTART && (action->flags & LINUX_SA_RESTART)))
                 abi->syscall_restart(regs, number);
             interrupted = 0;
         }
@@ -256,8 +267,13 @@ void kernel_syscall_exit(KernelTask *task, uint64_t number, int64_t result) {
     if (!regs || !delivers(task->process)) return;
     task->regs = NULL;
     const GuestAbi *abi = task->process->abi;
-    abi->syscall_return(regs, result);
     GuestRestart restart = abi->restart_kind(number);
+    if (result == -LINUX_ERESTARTNOINTR) {
+        // Started again in any case: with a handler after it, or at once (deliver).
+        restart = GUEST_RESTART_ALWAYS;
+        result = -LINUX_EINTR;
+    }
+    abi->syscall_return(regs, result);
     // Delivery reads and changes the dispositions (SA_RESETHAND): the call's locks grow to the
     // SIGNAL class for it, and the host lets go of them all after this (kernel_lock_release).
     if (kernel_signal_deliverable(task)) kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);

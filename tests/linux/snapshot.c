@@ -9,7 +9,11 @@
 //                           for GO_FILE; then checks each of them and prints "PASSED". The
 //                           thread prints "reader PID TID" before it blocks and after. It also
 //                           has /etc/hostname open partway, and a listening loopback socket,
-//                           which a restore closes: its port is free again
+//                           which a restore closes: its port is free again. A shared
+//                           anonymous mapping split into three regions and a hole in one
+//                           granule keeps its bytes, its protections and the hole, and stays
+//                           shared with a fork child ("shared kept", "shared after fork"); the
+//                           main thread's robust list head stays ("robust list kept")
 //
 // Output goes straight to descriptor 1 (dprintf), so that no stdio buffer is in a snapshot.
 
@@ -26,6 +30,8 @@
 #include <sys/epoll.h>
 #include <sys/socket.h>
 #include <sys/eventfd.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
 #include <sys/timerfd.h>
 #include <time.h>
 #include <unistd.h>
@@ -93,7 +99,21 @@ static int fail(const char *what) {
     return 1;
 }
 
+// A robust list with no entry: its head points at itself.
+static struct {
+    void *next;
+    long futex_offset;
+    void *pending;
+} robust_head = {&robust_head, 0, NULL};
+
 static int state(const char *go) {
+    // Four shared pages: 0 read-write, 1 read-only, 2 unmapped, 3 read-write.
+    long page = sysconf(_SC_PAGESIZE);
+    unsigned char *shared = mmap(NULL, 4 * page, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (shared == MAP_FAILED) return fail("shared mmap");
+    for (int i = 0; i < 4; ++i) memset(shared + i * page, 0x40 + i, page);
+    if (mprotect(shared + page, page, PROT_READ) || munmap(shared + 2 * page, page)) return fail("shared split");
+    if (syscall(SYS_set_robust_list, &robust_head, sizeof(robust_head))) return fail("set_robust_list");
     int held[2];
     if (pipe(held) || pipe(blocked)) return fail("pipe");
     if (write(held[1], "held bytes", 10) != 10) return fail("write");
@@ -156,6 +176,31 @@ static int state(const char *go) {
     if (second < 0 || bind(second, (struct sockaddr *)&address, sizeof(address)) || listen(second, 1))
         return fail("the restored socket's port");
     dprintf(1, "socket reset, port free\n");
+    // The shared mapping: its bytes, and the hole, which mincore finds unmapped (ENOMEM).
+    unsigned char vector;
+    if (shared[0] != 0x40 || shared[page] != 0x41 || shared[3 * page + page - 1] != 0x43)
+        return fail("the shared mapping's bytes");
+    errno = 0;
+    if (mincore(shared + 2 * page, page, &vector) == 0 || errno != ENOMEM) return fail("the shared mapping's hole");
+    if (mincore(shared + page, page, &vector)) return fail("the shared mapping's read-only page");
+    dprintf(1, "shared kept\n");
+    pid_t child = fork();
+    if (child < 0) return fail("fork");
+    if (!child) {
+        shared[0] = 0x50;
+        shared[3 * page] = 0x53;
+        _exit(0);
+    }
+    int status;
+    if (waitpid(child, &status, 0) != child || !WIFEXITED(status) || WEXITSTATUS(status))
+        return fail("the fork child");
+    if (shared[0] != 0x50 || shared[3 * page] != 0x53) return fail("the shared mapping after a fork");
+    dprintf(1, "shared after fork\n");
+    void *head = NULL;
+    size_t head_size = 0;
+    if (syscall(SYS_get_robust_list, 0, &head, &head_size) || head != &robust_head || head_size != sizeof(robust_head))
+        return fail("the robust list after the restore");
+    dprintf(1, "robust list kept\n");
     check_monotonic();
     dprintf(1, "PASSED\n");
     return 0;

@@ -286,9 +286,12 @@ serve_and_connect() { # guest-port host-port [publish]
     wait "$server" 2>/dev/null || true
     cat "$out/net-serve.log"
 }
-expect net-unpublished 0 serve_and_connect 18081 18081
+# Host ports are picked free at run time: other runs of these tests may be using the host's ports.
+host_port=$("$out/loopback_host" free-port)
+expect net-unpublished 0 serve_and_connect "$host_port" "$host_port"
 expect_line net-unpublished stdout 'connect: refused'
-expect net-published 0 serve_and_connect 8082 18082 18082:8082
+host_port=$("$out/loopback_host" free-port)
+expect net-published 0 serve_and_connect 8082 "$host_port" "$host_port:8082"
 expect_line net-published stdout 'connect: served'
 expect_line net-published stdout 'served 10\.0\.2\.2:[0-9]*'
 expect net-bad-publish 125 env ELFRUN_PUBLISH=8082 "$worker" "$out/loopback" all
@@ -447,7 +450,8 @@ for engine in shadow aot; do
     snapshot_run "$test_name" ready env ELFRUN_ENGINE=$engine ELFRUN_CPU=x86-64-v2 "$worker" "$out/snapshot" state "$out/$test_name.go"
     touch "$out/$test_name.go"
     expect "$test_name" 0 env ELFRUN_ENGINE=$engine "$worker" --restore "$out/$test_name.snap"
-    for line in 'thread read 9: unblocked' 'pipe held 10: held bytes' 'epoll 1 0x5eed' 'eventfd 7' 'timerfd fired' 'hostname continued' 'socket reset, port free' PASSED; do
+    for line in 'thread read 9: unblocked' 'pipe held 10: held bytes' 'epoll 1 0x5eed' 'eventfd 7' 'timerfd fired' 'hostname continued' 'socket reset, port free' \
+            'shared kept' 'shared after fork' 'robust list kept' PASSED; do
         expect_line "$test_name" stdout "$line"
     done
 done

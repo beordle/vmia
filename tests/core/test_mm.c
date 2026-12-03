@@ -63,7 +63,15 @@ static int fake_move(const MmSpace *space, uint64_t old, uint64_t old_size, uint
     ++moves;
     return 0;
 }
-static const MmHost fake_host = {fake_map, fake_change, fake_protect, fake_advise, fake_move};
+static uint64_t synced; // the bytes fake_sync was given
+static int fake_sync(const MmSpace *space, uint64_t start, uint64_t size, uint64_t flags) {
+    (void)flags;
+    synced += size;
+    return fake_change(space, start, size);
+}
+static const MmHost fake_host = {fake_map, fake_change, fake_protect, fake_advise, fake_move, fake_sync};
+// A host that cannot move mappings (Windows).
+static const MmHost copying_host = {fake_map, fake_change, fake_protect, fake_advise, NULL, fake_sync};
 
 static int fake_take(void *context, uint64_t start, uint64_t size) {
     (void)context, (void)size;
@@ -145,6 +153,31 @@ static void system_calls(void) {
     CHECK_EQ(mm_brk(&space, start, &brk, start + 4 * PAGE), start);
     CHECK_EQ(mm_brk(&space, start, &brk, start + 2 * PAGE), start + 2 * PAGE);
 
+    // msync checks its flags, its start and that the range is mapped, and gives the host only
+    // the shared file mappings in it.
+    CHECK_EQ(mm_sync(&space, LOW, PAGE, 1 | 4), -LINUX_EINVAL);
+    CHECK_EQ(mm_sync(&space, LOW, PAGE, 8), -LINUX_EINVAL);
+    CHECK_EQ(mm_sync(&space, LOW + 1, PAGE, 4), -LINUX_EINVAL);
+    CHECK_EQ(mm_sync(&space, LOW + PAGE, PAGE, 4), -LINUX_ENOMEM);
+    CHECK_EQ(mm_sync(&space, LOW, 0, 4), 0);
+    MmSource source = {.host_file = 3};
+    uint64_t file[6] = {0, 2 * PAGE, PROT_RW, 0x01, 3, 0};
+    int64_t shared = mm_map(&space, file, &source);
+    CHECK(shared > 0);
+    synced = 0;
+    CHECK_EQ(mm_sync(&space, LOW, PAGE, 4), 0);
+    CHECK_EQ(synced, 0);
+    CHECK_EQ(mm_sync(&space, (uint64_t)shared, 2 * PAGE - 1, 4), 0);
+    CHECK_EQ(synced, 2 * PAGE);
+
+    // A host that cannot move mappings cannot grow or move a shared one; it can shrink it.
+    MmSpace copying = space;
+    copying.host = &copying_host;
+    uint64_t grow_shared[6] = {(uint64_t)shared, 2 * PAGE, 4 * PAGE, 1, 0, 0};
+    CHECK_EQ(mm_remap(&copying, grow_shared), -LINUX_ENOMEM);
+    grow_shared[2] = PAGE;
+    CHECK_EQ(mm_remap(&copying, grow_shared), shared);
+
     free(memory.regions);
 }
 
@@ -200,6 +233,18 @@ static void layout(void) {
         CHECK_EQ(mm_unmap(space, shared_at, PAGE), 0);
         args[0] = shared_at;
         CHECK_EQ(mm_map(space, args, NULL), shared_at);
+
+        // A shared file mapping starts as far into its granule as its offset is into one, and
+        // the granules it touches stay its own: the first, before it, too.
+        MmSource source = {.host_file = 3};
+        uint64_t file[6] = {0, 3 * PAGE, PROT_RW, 0x01, 3, 0x29000};
+        uint64_t file_granule = interpreter - 4 * granule;
+        CHECK_EQ(mm_map(space, file, &source), file_granule + 0x9000);
+        args[0] = file_granule;
+        CHECK_EQ(mm_map(space, args, NULL), interpreter - PAGE);
+        // Its hint keeps the offset's place too.
+        file[0] = MM_ARENA + 0x400000;
+        CHECK_EQ(mm_map(space, file, &source), MM_ARENA + 0x409000);
     }
     CHECK_EQ(arena_memory.region_count, wide_memory.region_count);
 

@@ -44,6 +44,13 @@ typedef struct {
     // memory, read-write, and the name of its broker's pipe. The x86-64 worker needs both.
     HANDLE instance;
     const char *broker;
+    // The x86-64 engine's mode, "aot" or "shadow", and its instruction policy
+    // (x86_shadow_configure, engine/shadow/x86_64.h); NULL: the defaults.
+    const char *engine;
+    const char *insn_policy;
+    // The directory of the content cache (windows/content_cache.h), opened by the launcher;
+    // INVALID_HANDLE_VALUE: no cache.
+    HANDLE cache;
     // Snapshots (refactor/11-snapshot.md). `snapshot` is one to continue, read-only, in place of
     // `program`, which is then absent, as are the arguments and environment: the snapshot has
     // them. `remap` lists the mounts that stand for the snapshot's whatever they are
