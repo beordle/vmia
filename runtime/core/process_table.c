@@ -561,24 +561,28 @@ int kernel_ptable_terminal_background(KernelProcessTable *table, int32_t pid, ui
     return answer;
 }
 
+// The record of process `pid`, found without the lock (a signal handler's): NULL for none.
+static KernelPidRecord *peek_process(KernelPidTable *records, int32_t pid) {
+    for (unsigned index = 0; pid > 0 && index < KERNEL_PID_SLOTS; ++index) {
+        KernelPidRecord *record = &records->records[((unsigned)pid + index) & SLOT_MASK];
+        if (__atomic_load_n(&record->state, __ATOMIC_RELAXED) != KERNEL_PID_FREE &&
+            __atomic_load_n(&record->id, __ATOMIC_RELAXED) == pid &&
+            __atomic_load_n(&record->kind, __ATOMIC_RELAXED) == KERNEL_PID_PROCESS)
+            return record;
+    }
+    return NULL;
+}
+
 int kernel_ptable_in_foreground(const KernelProcessTable *table, int32_t pid, uint32_t terminal) {
-    if (!table || pid <= 0 || !terminal) return 0;
-    const KernelPidTable *records = table->records;
-    for (unsigned index = 0; index < KERNEL_PID_SLOTS; ++index) {
-        const KernelPidRecord *record = &records->records[((unsigned)pid + index) & SLOT_MASK];
-        if (__atomic_load_n(&record->state, __ATOMIC_RELAXED) == KERNEL_PID_FREE ||
-            __atomic_load_n(&record->id, __ATOMIC_RELAXED) != pid ||
-            __atomic_load_n(&record->kind, __ATOMIC_RELAXED) != KERNEL_PID_PROCESS)
-            continue;
-        int32_t pgid = __atomic_load_n(&record->pgid, __ATOMIC_RELAXED);
-        int32_t sid = __atomic_load_n(&record->sid, __ATOMIC_RELAXED);
-        for (unsigned slot = 0; slot < KERNEL_PID_TERMINALS; ++slot) {
-            const KernelPidTerminal *bound = &records->terminals[slot];
-            if (__atomic_load_n(&bound->id, __ATOMIC_RELAXED) == terminal)
-                return __atomic_load_n(&bound->sid, __ATOMIC_RELAXED) == sid &&
-                       __atomic_load_n(&bound->foreground, __ATOMIC_RELAXED) == pgid;
-        }
-        return 0;
+    const KernelPidRecord *record = table && terminal ? peek_process(table->records, pid) : NULL;
+    if (!record) return 0;
+    int32_t pgid = __atomic_load_n(&record->pgid, __ATOMIC_RELAXED);
+    int32_t sid = __atomic_load_n(&record->sid, __ATOMIC_RELAXED);
+    for (unsigned slot = 0; slot < KERNEL_PID_TERMINALS; ++slot) {
+        const KernelPidTerminal *bound = &table->records->terminals[slot];
+        if (__atomic_load_n(&bound->id, __ATOMIC_RELAXED) == terminal)
+            return __atomic_load_n(&bound->sid, __ATOMIC_RELAXED) == sid &&
+                   __atomic_load_n(&bound->foreground, __ATOMIC_RELAXED) == pgid;
     }
     return 0;
 }
@@ -675,10 +679,17 @@ int32_t kernel_ptable_host_exited(KernelProcessTable *table, int64_t host, int32
     return found;
 }
 
-void kernel_ptable_stopped(KernelProcessTable *table, int32_t pid, int signal) {
+void kernel_ptable_stopping(KernelProcessTable *table, int32_t pid, int signal) {
+    KernelPidRecord *process = table ? peek_process(table->records, pid) : NULL;
+    if (process) __atomic_store_n(&process->stop_signal, (uint32_t)signal, __ATOMIC_RELEASE);
+}
+
+int kernel_ptable_stopped(KernelProcessTable *table, int32_t pid, int signal) {
     Notices notices = {.count = 0};
     lock(table);
     KernelPidRecord *process = live_process(table->records, pid);
+    uint32_t own = process ? __atomic_exchange_n(&process->stop_signal, 0, __ATOMIC_ACQ_REL) : 0;
+    if (process && signal && own) signal = (int)own;
     if (process && signal) {
         process->state = KERNEL_PID_STOPPED;
         process->status = (signal << 8) | 0x7f;
@@ -692,6 +703,7 @@ void kernel_ptable_stopped(KernelProcessTable *table, int32_t pid, int signal) {
     }
     unlock(table);
     deliver(table, &notices);
+    return signal;
 }
 
 int kernel_ptable_flag(KernelProcessTable *table, int32_t pid, unsigned flag, int set) {
