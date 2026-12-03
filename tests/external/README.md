@@ -41,6 +41,7 @@ tests/external/
     UPSTREAM                where upstream/ came from, and the exact rules that cut it
     upstream/               verbatim LTP subset, COPYING included
     bridge.py               the LTP bridge
+    support/init.c          the init every case runs under (see "LTP bridge", Run)
     expectations/           one file per cell, e.g. x86_64-linux-worker-aot.txt
     subsets/smoke.txt       the cases check U runs
   gvisor/
@@ -353,6 +354,11 @@ Common rules for every bridge:
 - **Run.** Environment: `TMPDIR=<scratch>`, `LTP_TIMEOUT_MUL=<cell multiplier>`,
   `PATH=<build bin dirs>` (tests such as `execve01` run their `_child` helpers through `PATH`),
   `LTPROOT=<build>`, `LTP_COLORIZE_OUTPUT=0`.
+  Every case runs under `support/init.c`, a fork-and-wait init: a guest's first process is pid 1,
+  and LTP's library takes `getppid() == 1` in a test's main process for its own process having
+  exited. The init runs on every cell, native included (there as a subreaper), so the oracle runs
+  what the cells run; a case killed by a signal the init (as pid 1) cannot raise on itself exits
+  128 + the signal, which the result reads as `crash`.
 - **Result.** LTP's exit status is the OR of its result flags (`TFAIL` 1, `TBROK` 2, `TWARN` 4,
   `TCONF` 32; `TCONF` is dropped when anything passed), for new-API and legacy tests alike. Bit
   `TBROK` → `broken`; else `TFAIL` → `fail`; else `TCONF` alone → `unsupported`; else 0 → `pass`

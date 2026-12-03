@@ -4,7 +4,8 @@ Build: LTP's generated configure, out of tree, with zig as the cross compiler an
 pkg-config path, then libltp, the libs/ the tests link, and every needed leaf directory of
 testcases/kernel/syscalls in parallel (README.md, "LTP bridge"). The binaries are then linked into
 LTPROOT/testcases/bin, LTP's installed layout, which is the PATH of every case and where LTP's
-library finds the helpers a test copies (resource files). Cases are the lines of runtest/syscalls.
+library finds the helpers a test copies (resource files). Cases are the lines of runtest/syscalls;
+each runs under support/init.c, so that its parent is not pid 1.
 """
 
 import fnmatch
@@ -24,6 +25,7 @@ import bridge as common  # noqa: E402
 UPSTREAM = common.EXTERNAL / 'ltp' / 'upstream'
 SYSCALLS = 'testcases/kernel/syscalls'
 BIN = 'ltproot/testcases/bin'    # LTPROOT/testcases/bin of a build
+INIT = 'ltproot/init'            # support/init.c, built
 DEFAULT_TIMEOUT = 30         # lib/tst_test.c: DEFAULT_TIMEOUT
 RUNTIME_MUL = 0.1            # LTP_RUNTIME_MUL: long-running stress loops run a tenth of their time
 VARIANT_ALLOWANCE = 2        # a test with variants runs its whole timeout once per variant
@@ -31,6 +33,7 @@ SUFFIXES = ('_64', '_16')    # runtest names for the same source built with anot
 
 # Bits of an LTP exit status (include/tst_res_flags.h).
 TFAIL, TBROK, TWARN, TCONF = 1, 2, 4, 32
+SIGNALLED = 128              # init's status for a case killed by a signal it could not raise itself
 # A failure line of the new API ('file.c:12: TFAIL: message') or the legacy one
 # ('tag  1  TFAIL  :  file.c:12: message').
 RESULT_LINE = re.compile(r'^(?:\S+:\d+: |\S+\s+\d+\s+)?(TFAIL|TBROK)\b\s*:?\s*(?:\S+:\d+: )?(.*)$', re.M)
@@ -65,6 +68,7 @@ class Ltp(common.Bridge):
         directories = self._directories(patterns)
         self._make(out, directories, jobs, log)
         self._install(out, directories)
+        self._init(out, tool, arch)
 
     def _make(self, out, directories, jobs, log):
         commands = []
@@ -130,6 +134,13 @@ class Ltp(common.Bridge):
                 if path.is_file() and os.access(path, os.X_OK) and not (bin_dir / path.name).exists():
                     shutil.copy2(path, bin_dir / path.name)
 
+    def _init(self, out, tool, arch):
+        source = common.EXTERNAL / 'ltp' / 'support' / 'init.c'
+        result = subprocess.run([*shlex.split(tool.cc), *common.guest_flags(arch), *common.guest_link_flags(arch),
+                                 '-o', out / INIT, source], capture_output=True, text=True, errors='replace')
+        if result.returncode:
+            raise common.BuildError(f'LTP init for {arch} did not build:\n{result.stderr[-2000:]}')
+
     # Cases ------------------------------------------------------------------------------------------
 
     def _runtest(self):
@@ -171,7 +182,7 @@ class Ltp(common.Bridge):
     def invocation(self, case, guest, timeout_multiplier):
         bin_dir = f'{guest.build}/{BIN}'
         return common.Invocation(
-            argv=[f'{bin_dir}/{case.argv[0]}', *case.argv[1:]],
+            argv=[f'{guest.build}/{INIT}', f'{bin_dir}/{case.argv[0]}', *case.argv[1:]],
             env={'PATH': f'{bin_dir}:/usr/bin:/bin', 'TMPDIR': guest.scratch, 'HOME': guest.scratch,
                  'LTPROOT': f'{guest.build}/ltproot', 'LTP_COLORIZE_OUTPUT': '0',
                  'LTP_TIMEOUT_MUL': str(timeout_multiplier), 'LTP_RUNTIME_MUL': str(RUNTIME_MUL),
@@ -195,6 +206,8 @@ class Ltp(common.Bridge):
         if completed.signal is not None:
             return common.CaseResult('crash', f'signal {completed.signal}', errnos, detail)
         status = completed.exit_status
+        if status > SIGNALLED:
+            return common.CaseResult('crash', f'signal {status - SIGNALLED}', errnos, detail)
         if status & ~(TFAIL | TBROK | TWARN | TCONF):
             return common.CaseResult('broken', signature or f'exit {status}', errnos, detail)
         if status & TBROK:
