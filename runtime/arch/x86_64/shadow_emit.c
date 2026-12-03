@@ -102,10 +102,10 @@ static const uint8_t op2_flags[256] = {
     // 0F 60..6F (SSE/MMX)
     F_MODRM, F_MODRM, F_MODRM, F_MODRM, F_MODRM, F_MODRM, F_MODRM, F_MODRM,
     F_MODRM, F_MODRM, F_MODRM, F_MODRM, F_MODRM, F_MODRM, F_MODRM, F_MODRM,
-    // 0F 70..7F
+    // 0F 70..7F (7A and 7B only exist in EVEX: VCVTUDQ2PD, VCVTUSI2SD and their kin)
     F_MODRM | F_IMM8, F_MODRM | F_IMM8, F_MODRM | F_IMM8, F_MODRM | F_IMM8,
     F_MODRM, F_MODRM, F_MODRM, F_NONE,
-    F_MODRM, F_MODRM, F_NONE, F_NONE, F_MODRM, F_MODRM, F_MODRM, F_MODRM,
+    F_MODRM, F_MODRM, F_MODRM, F_MODRM, F_MODRM, F_MODRM, F_MODRM, F_MODRM,
     // 0F 80..8F (Jcc rel32)
     F_IMM32, F_IMM32, F_IMM32, F_IMM32, F_IMM32, F_IMM32, F_IMM32, F_IMM32,
     F_IMM32, F_IMM32, F_IMM32, F_IMM32, F_IMM32, F_IMM32, F_IMM32, F_IMM32,
@@ -140,13 +140,20 @@ typedef struct {
     size_t modrm_pos;    // index of ModRM byte (if has_modrm)
     size_t disp_pos;     // index of disp (if disp_size > 0)
     size_t imm_pos;      // index of imm (if imm_size > 0)
-    uint8_t rex;
+    uint8_t rex;         // the REX byte itself, when has_rex
     uint8_t has_rex;
-    uint8_t has_vex;     // 2 or 3: a VEX prefix of that many bytes; 4: EVEX (62 P0 P1 P2)
+    // 2 or 3: a VEX prefix of that many bytes (C5, C4), or with 3 also AMD's XOP (8F), which has
+    // the layout of the three-byte VEX; 4: EVEX (62 P0 P1 P2).
+    uint8_t has_vex;
+    // The W, R, X and B bits as REX has them (8, 4, 2, 1), whichever prefix carries them: REX, or
+    // the (inverted) fields of a VEX, XOP or EVEX prefix. Everything that needs a register number
+    // takes the extension bits from here.
+    uint8_t ext;
+    uint8_t vvvv;        // VEX, XOP or EVEX: the register vvvv names (without EVEX's V')
     uint8_t has_66;
     uint8_t has_67;
     uint8_t has_fs;
-    uint8_t map;         // 0=1-byte, 1=0F, 2=0F38, 3=0F3A
+    uint8_t map;         // 0=1-byte, 1=0F, 2=0F38, 3=0F3A, 5 and 6 EVEX's FP16 maps, 8 to 10 XOP's
     uint8_t opcode;
     uint8_t has_modrm;
     uint8_t modrm;
@@ -157,17 +164,53 @@ typedef struct {
     uint8_t is_rip_rel;
 } X86Decoded;
 
+static int is_legacy_prefix(uint8_t b) {
+    return b == 0xf0 || b == 0xf2 || b == 0xf3 || b == 0x2e || b == 0x36 || b == 0x3e || b == 0x26 ||
+           b == 0x64 || b == 0x65 || b == 0x66 || b == 0x67;
+}
+
+// Whether the bytes at `buf` start an XOP prefix rather than POP r/m (8F /0): XOP's map field,
+// where POP has the low bits of its ModRM, is 8 or more.
+static int is_xop(const unsigned char *buf, size_t max_len) {
+    return max_len > 3 && buf[0] == 0x8fu && (buf[1] & 0x1fu) >= 8;
+}
+
+// Takes the register fields of a three-byte VEX, XOP or EVEX prefix: `rxb` is the byte with the
+// inverted R, X and B in bits 7 to 5, `wvvvv` the one with W in bit 7 and the inverted vvvv in
+// bits 6 to 3.
+static void decode_vex_fields(X86Decoded *d, uint8_t rxb, uint8_t wvvvv) {
+    d->ext = (uint8_t)((((unsigned)~rxb >> 5) & 7u) | ((wvvvv >> 4) & 8u));
+    d->vvvv = (uint8_t)(((unsigned)~wvvvv >> 3) & 15u);
+}
+
+// Whether the instruction addresses memory other than through ModRM, with a segment override
+// that applies to that operand: MOV with moffs, the string instructions, XLAT, MASKMOVQ and
+// (V)MASKMOVDQU, MONITOR, MONITORX and CLZERO. The fs: rewrite (emit_fs_rewritten) only handles a
+// ModRM memory operand, so these are not translated with an fs prefix.
+static int has_implicit_memory_operand(const X86Decoded *d) {
+    if (d->has_vex == 4 || d->map > 1) return 0;
+    if (d->map == 1)
+        return d->opcode == 0xf7u ||
+               (d->opcode == 0x01u && (d->modrm == 0xc8u || d->modrm == 0xfau || d->modrm == 0xfcu));
+    if (d->has_vex) return 0;
+    uint8_t op = d->opcode;
+    return (op >= 0xa0u && op <= 0xa7u) || (op >= 0xaau && op <= 0xafu) || (op >= 0x6cu && op <= 0x6fu) ||
+           op == 0xd7u;
+}
+
 static int decode_x86(const unsigned char *buf, size_t max_len, X86Decoded *d) {
     memset(d, 0, sizeof(*d));
     size_t pos = 0;
-    // 1. Legacy prefixes
+    // 1. Legacy prefixes. A REX byte followed by one of them is not right before the opcode, and
+    // the CPU ignores it.
     while (pos < max_len) {
         uint8_t b = buf[pos];
-        if (b == 0xf0 || b == 0xf2 || b == 0xf3 || b == 0x2e || b == 0x36 ||
-            b == 0x3e || b == 0x26 || b == 0x64 || b == 0x65 || b == 0x66 || b == 0x67) {
+        if (is_legacy_prefix(b)) {
             if (b == 0x64) d->has_fs = 1;
             if (b == 0x66) d->has_66 = 1;
             if (b == 0x67) d->has_67 = 1;
+            ++pos;
+        } else if ((b & 0xf0u) == 0x40u && pos + 1 < max_len && is_legacy_prefix(buf[pos + 1])) {
             ++pos;
         } else {
             break;
@@ -177,10 +220,13 @@ static int decode_x86(const unsigned char *buf, size_t max_len, X86Decoded *d) {
     if (pos >= max_len) return -1;
 
     uint8_t flags = F_NONE;
-    // 2. VEX / REX / Opcode
+    // 2. VEX / XOP / EVEX / REX / Opcode
     if (buf[pos] == 0xc5 && pos + 2 < max_len) {
-        // 2-byte VEX (map = 0F)
+        // 2-byte VEX (map = 0F): inverted R and vvvv; X and B are 0.
+        uint8_t b1 = buf[pos + 1];
         d->has_vex = 2;
+        d->ext = (uint8_t)(((unsigned)~b1 >> 5) & 4u);
+        d->vvvv = (uint8_t)(((unsigned)~b1 >> 3) & 15u);
         d->map = 1;
         pos += 2;
         d->opcode_pos = pos;
@@ -189,6 +235,7 @@ static int decode_x86(const unsigned char *buf, size_t max_len, X86Decoded *d) {
     } else if (buf[pos] == 0xc4 && pos + 3 < max_len) {
         // 3-byte VEX
         d->has_vex = 3;
+        decode_vex_fields(d, buf[pos + 1], buf[pos + 2]);
         d->map = buf[pos + 1] & 0x1fu;
         pos += 3;
         d->opcode_pos = pos;
@@ -197,15 +244,26 @@ static int decode_x86(const unsigned char *buf, size_t max_len, X86Decoded *d) {
         else if (d->map == 2) flags = F_MODRM;
         else if (d->map == 3) flags = F_MODRM | F_IMM8;
         else return -1;
+    } else if (is_xop(buf + pos, max_len - pos)) {
+        // XOP (AMD): map 8 takes an imm8, map 9 none, map 10 an imm32 (BEXTR, LWPINS, LWPVAL).
+        d->has_vex = 3;
+        decode_vex_fields(d, buf[pos + 1], buf[pos + 2]);
+        d->map = buf[pos + 1] & 0x1fu;
+        pos += 3;
+        d->opcode_pos = pos;
+        d->opcode = buf[pos++];
+        if (d->map == 8) flags = F_MODRM | F_IMM8;
+        else if (d->map == 9) flags = F_MODRM;
+        else if (d->map == 10) flags = F_MODRM | F_IMM32;
+        else return -1;
     } else if (buf[pos] == 0x62 && pos + 4 < max_len) {
         // EVEX (AVX-512): 62 is never BOUND in 64-bit mode. P0 is R X B R' 0 m m m, with the
         // register bits inverted as in VEX; P1 holds W, vvvv and pp, P2 masking and vector
         // length. A disp8 is scaled by the operand size, but it is still one byte.
         uint8_t p0 = buf[pos + 1], p1 = buf[pos + 2];
         if ((p0 & 0x08u) || !(p1 & 0x04u)) return -1; // APX's extended EVEX, or not EVEX
-        // An fs: operand would need its displacement unscaled (emit_fs_rewritten): not supported.
-        if (d->has_fs) return -1;
         d->has_vex = 4;
+        decode_vex_fields(d, p0, p1);
         d->map = p0 & 7u;
         pos += 4;
         d->opcode_pos = pos;
@@ -218,7 +276,11 @@ static int decode_x86(const unsigned char *buf, size_t max_len, X86Decoded *d) {
         if ((buf[pos] & 0xf0u) == 0x40u) {
             d->has_rex = 1;
             d->rex = buf[pos++];
+            d->ext = d->rex & 15u;
             if (pos >= max_len) return -1;
+            // A REX prefix before VEX, XOP or EVEX makes the instruction invalid (#UD).
+            if (buf[pos] == 0xc4u || buf[pos] == 0xc5u || buf[pos] == 0x62u || is_xop(buf + pos, max_len - pos))
+                return -1;
         }
         d->opcode_pos = pos;
         uint8_t op = buf[pos++];
@@ -290,14 +352,15 @@ static int decode_x86(const unsigned char *buf, size_t max_len, X86Decoded *d) {
     d->imm_pos = pos;
     if (flags & F_IMM8) d->imm_size = 1;
     else if (flags & F_IMM16) d->imm_size = 2;
-    else if (flags & F_IMM32) d->imm_size = (d->has_66 && !(d->rex & 8u) && d->map == 0 && d->opcode != 0xe8 && d->opcode != 0xe9) ? 2 : 4;
-    else if (flags & F_IMM64) d->imm_size = (d->rex & 8u) ? 8 : (d->has_66 ? 2 : 4);
+    else if (flags & F_IMM32) d->imm_size = (d->has_66 && !(d->ext & 8u) && d->map == 0 && d->opcode != 0xe8 && d->opcode != 0xe9) ? 2 : 4;
+    else if (flags & F_IMM64) d->imm_size = (d->ext & 8u) ? 8 : (d->has_66 ? 2 : 4);
     else if (flags & F_MOFFS) d->imm_size = d->has_67 ? 4 : 8;
     else if (flags & F_ENTER) d->imm_size = 3;
 
     if (pos + d->imm_size > max_len) return -1;
     pos += d->imm_size;
     if (pos > 15) return -1;
+    if (d->has_fs && has_implicit_memory_operand(d)) return -1;
     d->len = pos;
     return 0;
 }
@@ -582,27 +645,123 @@ static void emit_trap_exit(X86Emit *e, uint64_t guest_rip, uint64_t info) {
     emit_jmp_abs_via_disp_tramp(e, e->trap_tramp);
 }
 
-static unsigned pick_free_tmp(uint32_t avoid_mask, int allow_r8_r11) {
-    if (allow_r8_r11) {
-        static const unsigned high_cands[] = {11, 10, 9, 8, 1, 2, 3, 6, 7};
-        for (size_t i = 0; i < sizeof(high_cands) / sizeof(high_cands[0]); ++i)
-            if (!(avoid_mask & (1u << high_cands[i]))) return high_cands[i];
-    }
-    // Must not require REX.B (avoid turning ah/ch/dh/bh into spl/bpl/sil/dil!)
-    static const unsigned low_cands[] = {1, 2, 3, 6, 7, 0};
-    for (size_t i = 0; i < sizeof(low_cands) / sizeof(low_cands[0]); ++i)
-        if (!(avoid_mask & (1u << low_cands[i]))) return low_cands[i];
-    return 11;
+// The general register in ModRM's reg field (or the extension of its opcode, for some).
+static unsigned modrm_reg(const X86Decoded *d) { return ((d->modrm >> 3) & 7u) | ((d->ext & 4u) << 1); }
+
+// The base register of a memory operand, or -1 when it has none (RIP-relative, or a SIB without
+// a base).
+static int mem_base(const X86Decoded *d) {
+    if (d->is_rip_rel) return -1;
+    if (!d->has_sib) return (int)((d->modrm & 7u) | ((d->ext & 1u) << 3));
+    if ((d->modrm >> 6) == 0 && (d->sib & 7u) == 5) return -1;
+    return (int)((d->sib & 7u) | ((d->ext & 1u) << 3));
 }
 
-// Rewrite an instruction with a `64` (fs:) prefix into native instructions using gs:[0x28]->fs_base!
-// Zero VEH, zero RFLAGS clobber, zero Red-Zone touch!
+// The registers a scratch register must not be: RSP, and every general register the instruction
+// names, so that the instruction still sees and sets their guest values. That is the one in
+// ModRM's reg field, the one vvvv names in a VEX or XOP instruction (BMI and TBM have them), and a
+// memory operand's base and index. These may name vector registers instead, which costs nothing
+// but a candidate; registers an instruction uses implicitly are left to pick_free_tmp's order.
+static uint32_t named_gprs(const X86Decoded *d) {
+    uint32_t mask = 1u << 4 | 1u << modrm_reg(d);
+    if (d->has_vex) mask |= 1u << d->vvvv;
+    int base = mem_base(d);
+    if (base >= 0) mask |= 1u << (unsigned)base;
+    if (d->has_sib) mask |= 1u << (((d->sib >> 3) & 7u) | ((d->ext & 2u) << 2));
+    return mask;
+}
+
+// A scratch register for addressing a memory operand: the first candidate not in `avoid`. A
+// register from r8 to r15 needs the B bit, which an instruction without REX, or with a two-byte
+// VEX, has no room for (and adding a REX would turn ah, ch, dh and bh into spl, bpl, sil and dil),
+// so those only take rax to rdi. Of those, rsi, rdi and rbp come first: no instruction with a
+// ModRM memory operand uses them implicitly, while CMPXCHG, MUL, DIV, shifts by cl, CMPXCHG8B and
+// MULX use rax, rbx, rcx or rdx. RSP and r12 are never picked, so the register can be a base
+// without a SIB. named_gprs avoids at most five registers, which always leaves a candidate.
+static unsigned pick_free_tmp(uint32_t avoid, int allow_r8_r15) {
+    static const unsigned candidates[] = {11, 10, 9, 8, 6, 7, 5, 3, 2, 1, 0};
+    size_t i = allow_r8_r15 ? 0 : 4;
+    while (avoid & (1u << candidates[i])) ++i;
+    return candidates[i];
+}
+
+static int can_use_r8_r15(const X86Decoded *d) { return d->has_rex || d->has_vex >= 3; }
+
+// How far a PUSH or POP with a memory operand moves RSP: a scratch register saved below RSP before
+// the instruction is found that much further from RSP after it.
+static int32_t rsp_change(const X86Decoded *d) {
+    if (d->has_vex || d->map != 0 || !d->has_modrm) return 0;
+    if (d->opcode == 0xffu && ((d->modrm >> 3) & 7u) == 6u) return -8;
+    if (d->opcode == 0x8fu && ((d->modrm >> 3) & 7u) == 0u) return 8;
+    return 0;
+}
+
+// Emit: lea dst, [reg + dst], which adds reg to dst without touching RFLAGS (dst is never RSP).
+static void emit_lea_add(X86Emit *e, unsigned dst, unsigned reg) {
+    unsigned mod = (reg & 7u) == 5 ? 1u : 0u; // rbp and r13 as a base need a displacement
+    eb(e, (uint8_t)(0x48u | ((dst >> 3) << 2) | ((dst >> 3) << 1) | (reg >> 3)));
+    eb(e, 0x8du);
+    eb(e, (uint8_t)(mod << 6 | (dst & 7u) << 3 | 4u));
+    eb(e, (uint8_t)((dst & 7u) << 3 | (reg & 7u)));
+    if (mod) eb(e, 0);
+}
+
+// Re-emits an instruction that has a memory operand with `base` as the operand's base register in
+// place of the one it had (none, or RIP, included), and without an fs prefix. Only the B bit
+// changes in its REX, VEX, XOP or EVEX prefix, which all keep it in the same place; the index
+// register with its X bit (and EVEX's V' for a vector index), the scale, and the displacement as
+// encoded, which EVEX scales by the size of the operand, all stay. A RIP-relative operand becomes
+// [base]: its whole address is in the register. `base` comes from pick_free_tmp, so it is r8 to
+// r15 only when can_use_r8_r15. A REX byte the CPU ignored among the legacy prefixes is left out:
+// right before the opcode it would count.
+static void emit_insn_with_base(X86Emit *e, const unsigned char *raw, const X86Decoded *d, unsigned base) {
+    for (size_t i = 0; i < d->prefix_end; ++i)
+        if (raw[i] != 0x64u && is_legacy_prefix(raw[i])) eb(e, raw[i]);
+    const unsigned char *lead = raw + d->prefix_end;
+    if (d->has_vex == 2) {
+        ebytes(e, lead, 2);
+    } else if (d->has_vex) {
+        eb(e, lead[0]);
+        eb(e, (uint8_t)((lead[1] & ~0x20u) | ((~base >> 3) & 1u) << 5));
+        ebytes(e, lead + 2, d->has_vex == 4 ? 2 : 1);
+    } else if (d->has_rex) {
+        eb(e, (uint8_t)((d->rex & ~1u) | base >> 3));
+    }
+    ebytes(e, raw + d->opcode_pos, d->modrm_pos - d->opcode_pos);
+
+    unsigned mod = d->modrm >> 6;
+    size_t disp_size = d->disp_size;
+    if (d->is_rip_rel) {
+        mod = 0;
+        disp_size = 0;
+    } else if (mem_base(d) < 0) {
+        mod = 2; // a SIB without a base: its disp32 stays, now with a base
+    }
+    int zero_disp8 = mod == 0 && (base & 7u) == 5;
+    if (zero_disp8) mod = 1;
+    if (d->has_sib) {
+        eb(e, (uint8_t)(mod << 6 | (d->modrm & 0x38u) | 4u));
+        eb(e, (uint8_t)((d->sib & ~7u) | (base & 7u)));
+    } else {
+        eb(e, (uint8_t)(mod << 6 | (d->modrm & 0x38u) | (base & 7u)));
+    }
+    if (zero_disp8) eb(e, 0);
+    else ebytes(e, raw + d->disp_pos, disp_size);
+    if (d->imm_size) ebytes(e, raw + d->imm_pos, d->imm_size);
+}
+
+// Rewrites an instruction whose memory operand has an fs prefix to address the guest's fs base,
+// which the thread state holds (gs:[X86_THREAD_BLOCK_SELF]), without touching RFLAGS or the
+// guest's red zone: a scratch register, saved below the red zone, takes fs base + base (or + the
+// RIP-relative address), and the instruction runs with it as its base. This works the same for
+// every encoding, EVEX's compressed displacement and VSIB's vector index included, since only the
+// base changes.
 static void emit_fs_rewritten(X86Emit *e, const unsigned char *raw, const X86Decoded *d, uint64_t guest_next_rip) {
     // Fast path: mov r64, fs:[disp32]  (64 48/4C 8B [mod=0,rm=4] 25 [disp32])
-    if (d->map == 0 && d->opcode == 0x8bu && d->has_rex && (d->rex & 8u) &&
+    if (d->map == 0 && d->opcode == 0x8bu && d->has_rex && (d->ext & 8u) &&
         d->has_modrm && (d->modrm >> 6) == 0 && (d->modrm & 7u) == 4 &&
         d->has_sib && d->sib == 0x25u && d->disp_size == 4) {
-        unsigned dst = ((d->modrm >> 3) & 7u) | ((d->rex & 4u) << 1);
+        unsigned dst = modrm_reg(d);
         int32_t disp32;
         memcpy(&disp32, raw + d->disp_pos, 4);
         emit_load_teb_state(e, dst);
@@ -620,157 +779,40 @@ static void emit_fs_rewritten(X86Emit *e, const unsigned char *raw, const X86Dec
         return;
     }
 
-    // General fs: rewrite: compute effective address = fs_base + [base] + [index*scale] + [disp] into `tmp`.
-    uint8_t mod = d->modrm >> 6;
-    uint8_t rm = d->modrm & 7u;
-    unsigned reg_field = ((d->modrm >> 3) & 7u) | ((d->rex & 4u) << 1);
-    int base = -1, index = -1;
-    uint8_t scale = 0;
-    int32_t disp = 0;
-    if (d->disp_size == 1) disp = (int8_t)raw[d->disp_pos];
-    else if (d->disp_size == 4) memcpy(&disp, raw + d->disp_pos, 4);
-
-    if (d->has_sib) {
-        uint8_t sb = d->sib & 7u;
-        uint8_t si = (d->sib >> 3) & 7u;
-        scale = d->sib >> 6;
-        if (!(mod == 0 && sb == 5)) base = (int)(sb | ((d->rex & 1u) << 3));
-        unsigned full_idx = si | ((d->rex & 2u) << 2);
-        if (full_idx != 4) index = (int)full_idx;
-    } else if (d->is_rip_rel) {
-        // fs:[rip + disp32] -> base is guest_next_rip (unusual, handle cleanly!)
-        base = -2;
-    } else {
-        base = (int)(rm | ((d->rex & 1u) << 3));
-    }
-
-    uint32_t avoid = (1u << 4) | (1u << reg_field); // never pick RSP or reg_field
-    if (base >= 0) avoid |= 1u << (unsigned)base;
-    if (index >= 0) avoid |= 1u << (unsigned)index;
-    // Avoid implicit rax/rcx/rdx if no REX (preserves ah/ch/dh/bh without needing REX!).
-    int allow_high = d->has_rex || d->has_vex == 3;
-    unsigned tmp = pick_free_tmp(avoid, allow_high);
-    int32_t rsp_delta = 0;
-    if (!d->has_vex && d->map == 0 && d->opcode == 0xffu && ((d->modrm >> 3) & 7u) == 6u) rsp_delta = -8;
-    else if (!d->has_vex && d->map == 0 && d->opcode == 0x8fu && ((d->modrm >> 3) & 7u) == 0u) rsp_delta = 8;
-
+    uint32_t avoid = named_gprs(d);
+    unsigned tmp = pick_free_tmp(avoid, can_use_r8_r15(d));
     emit_save_reg_redzone(e, tmp, -144);
     emit_load_teb_state(e, tmp);
     emit_load_mem_disp8(e, tmp, tmp, X86_FS_BASE);
-
-    // Add [base] + [index * (1 << scale)] + disp using LEA (zero RFLAGS clobber!).
-    if (base == -2) {
-        // fs:[rip + disp32]: add guest_next_rip + disp via second scratch? Save tmp2 at -144.
-        unsigned tmp2 = pick_free_tmp(avoid | (1u << tmp), 1);
+    int base = mem_base(d);
+    if (d->is_rip_rel) {
+        // fs:[rip + disp32]: add the guest address it names through a second scratch register.
+        int32_t disp32;
+        memcpy(&disp32, raw + d->disp_pos, 4);
+        unsigned tmp2 = pick_free_tmp(avoid | 1u << tmp, 1);
         emit_save_reg_redzone(e, tmp2, -152);
-        emit_movabs(e, tmp2, guest_next_rip + (uint64_t)(int64_t)disp);
-        // lea tmp, [tmp + tmp2]
-        eb(e, 0x48u | ((tmp >> 3) << 2) | ((tmp2 >> 3) << 1) | (tmp >> 3));
-        eb(e, 0x8du);
-        eb(e, 0x04u | ((tmp & 7u) << 3));
-        eb(e, ((tmp2 & 7u) << 3) | (tmp & 7u));
+        emit_movabs(e, tmp2, guest_next_rip + (uint64_t)(int64_t)disp32);
+        emit_lea_add(e, tmp, tmp2);
         emit_load_reg_redzone(e, tmp2, -152);
-        disp = 0;
-    } else {
-        if (base >= 0 && base != 4) {
-            // lea tmp, [tmp + base]  (SIB: index=base, base=tmp)
-            eb(e, 0x48u | ((tmp >> 3) << 2) | (((unsigned)base >> 3) << 1) | (tmp >> 3));
-            eb(e, 0x8du);
-            eb(e, 0x04u | ((tmp & 7u) << 3));
-            eb(e, (((unsigned)base & 7u) << 3) | (tmp & 7u));
-        } else if (base == 4) {
-            // base == RSP: lea tmp, [rsp + tmp] (SIB: index=tmp, base=rsp)
-            eb(e, 0x48u | ((tmp >> 3) << 2) | ((tmp >> 3) << 1));
-            eb(e, 0x8du);
-            eb(e, 0x04u | ((tmp & 7u) << 3));
-            eb(e, ((tmp & 7u) << 3) | 4u);
-        }
-        if (index >= 0) {
-            // lea tmp, [tmp + index*(1<<scale)]
-            eb(e, 0x48u | ((tmp >> 3) << 2) | (((unsigned)index >> 3) << 1) | (tmp >> 3));
-            eb(e, 0x8du);
-            eb(e, 0x04u | ((tmp & 7u) << 3));
-            eb(e, (scale << 6) | (((unsigned)index & 7u) << 3) | (tmp & 7u));
-        }
+    } else if (base >= 0) {
+        emit_lea_add(e, tmp, (unsigned)base);
     }
-
-    // Re-emit original instruction WITHOUT 0x64 prefix, with memory operand replaced by [tmp + disp]!
-    for (size_t i = 0; i < d->prefix_end; ++i)
-        if (raw[i] != 0x64u) eb(e, raw[i]);
-    if (d->has_vex == 2) {
-        eb(e, raw[d->prefix_end]);
-        eb(e, raw[d->prefix_end + 1]);
-    } else if (d->has_vex == 3) {
-        uint8_t b1 = raw[d->prefix_end + 1];
-        b1 = (uint8_t)((b1 & 0x9fu) | 0x40u | (((tmp >> 3) ^ 1u) << 5)); // ~X=1, ~B=!(tmp>>3)
-        eb(e, 0xc4u);
-        eb(e, b1);
-        eb(e, raw[d->prefix_end + 2]);
-    } else if (d->has_rex) {
-        uint8_t new_rex = (d->rex & ~3u) | (tmp >> 3); // clear X & B, set B = tmp>>3
-        eb(e, new_rex);
-    } else if (tmp >= 8) {
-        eb(e, 0x41u); // REX.B
-    }
-    // Emit opcode bytes (from opcode_pos up to modrm_pos)
-    ebytes(e, raw + d->opcode_pos, d->modrm_pos - d->opcode_pos);
-    // Emit new ModRM: keep reg[5:3], set rm = tmp & 7, mod = (disp != 0 ? 2 : 0)
-    if (disp != 0 || (tmp & 7u) == 5) {
-        eb(e, (d->modrm & 0x38u) | 0x80u | (tmp & 7u));
-        eu32(e, (uint32_t)disp);
-    } else {
-        eb(e, (d->modrm & 0x38u) | (tmp & 7u));
-    }
-    // Emit trailing immediate bytes if any
-    if (d->imm_size) ebytes(e, raw + d->imm_pos, d->imm_size);
-
-    emit_load_reg_redzone(e, tmp, -144 - rsp_delta);
+    emit_insn_with_base(e, raw, d, tmp);
+    emit_load_reg_redzone(e, tmp, -144 - rsp_change(d));
 }
 
 // Rewrite a RIP-relative instruction when target is outside +-2 GiB of shadow_base!
 static void emit_far_rip_rel(X86Emit *e, const unsigned char *raw, const X86Decoded *d, uint64_t target) {
-    unsigned reg_field = ((d->modrm >> 3) & 7u) | ((d->rex & 4u) << 1);
     // Fast path for `lea r64, [rip + disp32]` -> `movabs r64, target`!
-    if (d->map == 0 && d->opcode == 0x8du && d->has_rex && (d->rex & 8u) && !d->has_vex) {
-        emit_movabs(e, reg_field, target);
+    if (d->map == 0 && d->opcode == 0x8du && d->has_rex && (d->ext & 8u) && !d->has_vex) {
+        emit_movabs(e, modrm_reg(d), target);
         return;
     }
-    uint32_t avoid = (1u << 4) | (1u << reg_field);
-    if (d->has_vex == 2) {
-        unsigned vvvv = ((unsigned)(~raw[d->prefix_end + 1]) >> 3) & 15u;
-        avoid |= 1u << vvvv;
-    } else if (d->has_vex >= 3) {
-        unsigned vvvv = ((unsigned)(~raw[d->prefix_end + 2]) >> 3) & 15u;
-        avoid |= 1u << vvvv;
-    }
-    int allow_high = d->has_rex || d->has_vex >= 3;
-    unsigned tmp = pick_free_tmp(avoid, allow_high);
-    int32_t rsp_delta = 0;
-    if (!d->has_vex && d->map == 0 && d->opcode == 0xffu && ((d->modrm >> 3) & 7u) == 6u) rsp_delta = -8;
-    else if (!d->has_vex && d->map == 0 && d->opcode == 0x8fu && ((d->modrm >> 3) & 7u) == 0u) rsp_delta = 8;
+    unsigned tmp = pick_free_tmp(named_gprs(d), can_use_r8_r15(d));
     emit_save_reg_redzone(e, tmp, -144);
     emit_movabs(e, tmp, target);
-    for (size_t i = 0; i < d->prefix_end; ++i) eb(e, raw[i]);
-    if (d->has_vex == 2) {
-        eb(e, raw[d->prefix_end]);
-        eb(e, raw[d->prefix_end + 1]);
-    } else if (d->has_vex >= 3) {
-        // VEX's second byte and EVEX's P0 hold ~X and ~B at the same bits: no index, base tmp.
-        uint8_t b1 = raw[d->prefix_end + 1];
-        b1 = (uint8_t)((b1 & 0x9fu) | 0x40u | (((tmp >> 3) ^ 1u) << 5));
-        eb(e, raw[d->prefix_end]);
-        eb(e, b1);
-        eb(e, raw[d->prefix_end + 2]);
-        if (d->has_vex == 4) eb(e, raw[d->prefix_end + 3]);
-    } else if (d->has_rex) {
-        eb(e, (d->rex & ~3u) | (tmp >> 3));
-    } else if (tmp >= 8) {
-        eb(e, 0x41u);
-    }
-    ebytes(e, raw + d->opcode_pos, d->modrm_pos - d->opcode_pos);
-    eb(e, (d->modrm & 0x38u) | (tmp & 7u)); // [tmp]
-    if (d->imm_size) ebytes(e, raw + d->imm_pos, d->imm_size);
-    emit_load_reg_redzone(e, tmp, -144 - rsp_delta);
+    emit_insn_with_base(e, raw, d, tmp);
+    emit_load_reg_redzone(e, tmp, -144 - rsp_change(d));
 }
 
 // `call r/m64` (FF /2) or `jmp r/m64` (FF /4): loads the target into rax with the instruction's own
@@ -790,7 +832,7 @@ static void emit_indirect_rm(X86Emit *e, const unsigned char *raw, const X86Deco
         emit_movabs(e, 0, slot_addr);
         eb(e, 0x48u); eb(e, 0x8bu); eb(e, 0x00u); // mov rax, [rax]
     } else if (mod == 3) {
-        unsigned src = rm | ((d->rex & 1u) << 3);
+        unsigned src = rm | ((d->ext & 1u) << 3);
         if (src != 0) {
             eb(e, 0x48u | ((src >> 3) << 2));
             eb(e, 0x89u);
@@ -798,7 +840,7 @@ static void emit_indirect_rm(X86Emit *e, const unsigned char *raw, const X86Deco
         }
     } else {
         // Memory operand [mem]: emit `mov rax, [mem]` (preserve prefixes if fs:? handle fs: via rare case)
-        uint8_t new_rex = 0x48u | (d->rex & 3u); // REX.W=1, R=0 (rax), keep X & B
+        uint8_t new_rex = 0x48u | (d->ext & 3u); // REX.W=1, R=0 (rax), keep X & B
         eb(e, new_rex);
         eb(e, 0x8bu);
         eb(e, (d->modrm & 0xc7u)); // reg=0 (rax), keep mod & rm
@@ -868,8 +910,8 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
         // 1b. An instruction the policy emulates or forbids: the engine takes over.
         int policed = x86_insn_classify(d.map, d.opcode, d.has_modrm, d.modrm);
         if (policed >= 0 && !d.has_vex && req->insn_actions && req->insn_actions[policed] != X86_INSN_RUN) {
-            unsigned width = d.rex & 8u ? X86_TRAP_WIDTH_64 : d.has_66 ? X86_TRAP_WIDTH_16 : X86_TRAP_WIDTH_32;
-            unsigned reg = (d.modrm & 7u) | (d.rex & 1u) << 3;
+            unsigned width = d.ext & 8u ? X86_TRAP_WIDTH_64 : d.has_66 ? X86_TRAP_WIDTH_16 : X86_TRAP_WIDTH_32;
+            unsigned reg = (d.modrm & 7u) | (d.ext & 1u) << 3;
             emit_trap_exit(&e, g_rip, x86_trap_info((unsigned)policed, (unsigned)d.len, reg, width));
             terminated = 1;
             break;
@@ -962,8 +1004,9 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
             }
         }
 
-        // 8. FS-prefixed instruction (64 ...) -> ZERO VEH inline rewrite!
-        if (d.has_fs) {
+        // 8. An fs: memory operand -> inline rewrite. On an instruction without one, the prefix
+        //    does nothing (has_implicit_memory_operand rejects the ones it would apply to).
+        if (d.has_fs && d.has_modrm && (d.modrm >> 6) != 3) {
             emit_fs_rewritten(&e, raw, &d, g_next);
             continue;
         }
