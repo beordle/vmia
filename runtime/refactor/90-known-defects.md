@@ -139,7 +139,12 @@
 
 | 待办 | 现状 | 处理 |
 | --- | --- | --- |
-| 绝对符号链接经挂载表解析 | `dir_fs` 把绝对目标解析在它自己之内，不经 guest 的挂载表；rootfs 里指向 `/proc/...` 的链接因此找不到 | core 的路径解析遇到符号链接时由 `KernelFsOps` 报告目标，core 从挂载表的根重新解析 |
+| ~~绝对符号链接经挂载表解析~~ | ~~`dir_fs` 把绝对目标解析在它自己之内，不经 guest 的挂载表；rootfs 里指向 `/proc/...` 的链接因此找不到~~ | 已消除：`core/fs.c` 的 `kernel_path_resolve` 逐个分量解析、自己跟随符号链接，绝对目标从挂载表的根重新开始（03-files.md"路径解析"）。代价是每个分量一次 `stat`，macOS 的代理文件系统上是每个分量一次 IPC；要减少可以给 `KernelFsOps` 加一个可选的批量查找（一次请求走完一段不含挂载点的路径，遇到链接时返回） |
+| procfs 的 `describe` 带链接名 | 经 `/proc/self/...` 打开的目录，`describe` 给出的路径里还是 `self`，`..` 从它往上走时按字面解析 | 低优先级 |
+| overlayfs：tmpfs 上层不跨 `fork` | Windows 的 `--rootfs-writable` 上层是进程内的 tmpfs，`fork` 的子进程从空的上层开始，看不到父进程的改动（shell 里先改文件再运行别的程序就看不到）；Linux worker 只接宿主目录做上层，没有这个问题 | 随阶段 7.3 的实例级 tmpfs；或者上层改用宿主目录 |
+| overlayfs：属主和权限 | 运行时没有 `chown`，复制上提的文件和目录属于 guest 的用户；之后对它们的检查按副本的属主，所以非 root 的 guest 可以在复制上提过的 root 目录里建文件。以写方式打开下层文件时按下层文件的权限检查 | 有 `chown` 之后复制属主 |
+| overlayfs：复制上提 | 一次复制整个文件（大文件也是）；之前以只读打开的描述符继续读旧数据；非目录的 `st_ino` 在复制上提后改变；下层的硬链接复制上提后不再共享 | 按需：元数据先上提、数据延迟复制，见 overlayfs 的 `metacopy` |
+| overlayfs：目录改名 | 下层有的目录改名是 `EXDEV`（没有 `redirect_dir`）；打开的 overlay 目录按路径记位置，目录被改名后它看到的是新路径上的东西 | 需要时实现 redirect 标记 |
 | `/proc/self/fd/N` 的描述 | 宿主文件的路径经 worker 的回调（`describe_host_file`）取得 | `KernelFileOps` 加 `describe` 槽位，打开它的文件系统负责 |
 | 打开时阻塞期间的当前目录 | `dir_fs` 的 `open` 阻塞时会释放进程锁，此时另一个线程 `chdir` 可能释放起点目录的描述符 | 起点节点带引用计数，或打开前复制描述符 |
 | ~~多线程进程的 `execve`~~ | ~~Linux worker 返回 `ENOSYS`（`vfork` 的子进程除外）~~ | 已消除：新程序准备好之后，`kernel_signal_end_others` 把其他线程标为 `exiting`、给它们挂上 SIGKILL（core 的等待因此结束）并 kick；它们一到内核（系统调用入口或出口、安全点）就结束而不回到 guest，worker 等它们走完（每 10 毫秒再 kick 一次剩下的）才替换镜像。两个线程同时 `execve` 时后者被前者结束。限制：从非主线程 `execve` 后，`gettid` 仍是该宿主线程的 tid，不等于 pid |

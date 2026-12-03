@@ -6,7 +6,8 @@
 # Needs an x86-64 Linux host, and zig to build the static musl guest programs (ZIG, default: zig on PATH).
 # CC selects the compiler for the worker and for the dynamically linked guest programs, which use the
 # host's own C library and dynamic linker. ELFRUN_TEST_ROOTFS names an x86-64 Linux root file system
-# (an unpacked Alpine minirootfs, for one) to also run its programs under ELFRUN_ROOT.
+# (an unpacked Alpine minirootfs, for one) to also run its programs under ELFRUN_ROOT, and with it
+# as the lower layer of an overlay (ELFRUN_ROOT_UPPER).
 set -eu
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -134,6 +135,22 @@ for engine in shadow aot; do
 done
 expect confined-root-missing 125 env ELFRUN_ROOT=$root "$worker" "$out/smoke"
 
+# The root as an overlay (core/fs/overlayfs.h): ELFRUN_ROOT is only read, the changes go to
+# ELFRUN_ROOT_UPPER, with whiteouts for what the guest removed.
+for engine in shadow aot; do
+    layers=$out/overlay-$engine
+    rm -rf "$layers"
+    mkdir -p "$layers/upper"
+    "$out/smoke" overlay-lower "$layers/lower"
+    cp "$out/smoke" "$layers/lower/bin/smoke"
+    expect "$engine-overlay" 0 env ELFRUN_ENGINE=$engine ELFRUN_ROOT=$layers/lower ELFRUN_ROOT_UPPER=$layers/upper \
+        "$worker" /bin/smoke overlay
+    expect_line "$engine-overlay" stdout PASSED
+    expect "$engine-overlay-layers" 0 sh -c 'cd "$1" && test "$(cat lower/etc/hosts)" = lower && test -f lower/etc/dir/x &&
+        test "$(cat upper/bin/ls)" = new && test -f upper/etc/dir/.wh..wh..opq && test -f upper/etc/hosts && ! test -e upper/usr2' \
+        sh "$layers"
+done
+
 if [ -n "${ELFRUN_TEST_ROOTFS:-}" ]; then
     for engine in shadow aot; do
         rootfs() { env ELFRUN_ENGINE=$engine ELFRUN_ROOT=$ELFRUN_TEST_ROOTFS "$worker" "$@"; }
@@ -153,6 +170,32 @@ if [ -n "${ELFRUN_TEST_ROOTFS:-}" ]; then
             'trap "echo trapped" USR1; kill -USR1 $$; sleep 5 & kill -TERM $!; wait $!; echo "status $?"'
         expect_line "$engine-rootfs-signals" stdout trapped
         expect_line "$engine-rootfs-signals" stdout 'status 143'
+        # The rootfs under an overlay: the shell and apk change it, a later run sees the changes,
+        # and the rootfs itself stays as it was. apk wants root (ELFRUN_FAKEROOT).
+        upper=$out/rootfs-upper-$engine
+        rm -rf "$upper"
+        mkdir -p "$upper"
+        overlay() {
+            env ELFRUN_ENGINE=$engine ELFRUN_FAKEROOT=1 ELFRUN_ROOT=$ELFRUN_TEST_ROOTFS ELFRUN_ROOT_UPPER=$upper \
+                "$worker" "$@"
+        }
+        expect "$engine-overlay-sh" 0 overlay /bin/sh -c \
+            'echo x > /etc/hosts; rm /bin/ls; ls /bin; echo "ls $?"; busybox ls /bin; cat /etc/hosts'
+        expect_line "$engine-overlay-sh" stdout 'ls 127'
+        expect_line "$engine-overlay-sh" stdout cat
+        expect_line "$engine-overlay-sh" stdout x
+        expect "$engine-overlay-sh-no-ls" 1 grep -qx ls "$out/$engine-overlay-sh.out"
+        expect "$engine-overlay-apk" 0 overlay /bin/sh -c \
+            'apk --no-network del libc-utils >/dev/null 2>&1; echo "del $?"; apk info 2>/dev/null | grep -c libc-utils
+             mv /etc/apk /etc/apk2 && cat /etc/apk2/world'
+        expect_line "$engine-overlay-apk" stdout 'del 0'
+        expect_line "$engine-overlay-apk" stdout 0
+        expect_line "$engine-overlay-apk" stdout alpine-baselayout
+        expect "$engine-overlay-again" 0 overlay /bin/sh -c 'cat /etc/hosts; test -e /etc/apk || echo moved'
+        expect_line "$engine-overlay-again" stdout x
+        expect_line "$engine-overlay-again" stdout moved
+        expect "$engine-overlay-lower" 0 sh -c 'test -f "$1/etc/apk/world" && test -L "$1/bin/ls" && ! grep -qx x "$1/etc/hosts"' \
+            sh "$ELFRUN_TEST_ROOTFS"
     done
 fi
 

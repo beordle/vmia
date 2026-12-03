@@ -18,6 +18,10 @@
 // working directory, otherwise at "/". A dynamically linked program starts in its interpreter
 // (PT_INTERP), loaded from the guest's root.
 //
+// ELFRUN_ROOT_UPPER, a host directory, makes the root an overlay (core/fs/overlayfs.h): ELFRUN_ROOT
+// is only read, and what the guest changes goes to ELFRUN_ROOT_UPPER, which keeps it for later
+// runs. A forked child shares it, as it shares every host directory.
+//
 // The Linux host is for development and verification, not a product: there is no launcher and
 // no sandbox beyond the root directory (refactor/06-hosts.md). Open files are host files
 // (host/posix/host_file.h); core/ answers every file system call (core/sys_file.h).
@@ -47,6 +51,7 @@
 #include "../abi/x86_64/context.h"
 #include "../core/abi_wire.h"
 #include "../core/errno_map.h"
+#include "../core/fs/overlayfs.h"
 #include "../core/guest.h"
 #include "../core/host.h"
 #include "../core/mm.h"
@@ -127,7 +132,9 @@ static struct {
     KernelFiles kernel_files;
     KernelVfs vfs;
     KernelEgressConfig egress; // where guest network traffic goes (host_instance.egress)
-    DirFs root;    // the guest's root file system
+    DirFs root;    // the guest's root file system; with ELFRUN_ROOT_UPPER, its lower layer
+    DirFs upper;   // ELFRUN_ROOT_UPPER, the overlay's upper layer
+    KernelOverlayFs overlay;
     DirFs devices; // the host's /dev, below the kernel's devices
     KernelMount host_devices;
     GuestCpuModel cpu; // what the guest is shown of its CPU (choose_cpu)
@@ -774,9 +781,20 @@ static void mount_file_systems(void) {
     kernel_files_init(files, &worker.files, GUEST_X86_64, &kernel_block_hooks);
     const char *root = getenv("ELFRUN_ROOT");
     if (!root || !*root) root = "/";
-    if (dir_fs_init(&worker.root, root, &kernel_block_hooks) ||
-        !kernel_files_mount(files, "/", &dir_fs_ops, &worker.root, dir_fs_root(&worker.root), 0))
-        fail("cannot open the root directory (ELFRUN_ROOT)");
+    if (dir_fs_init(&worker.root, root, &kernel_block_hooks)) fail("cannot open the root directory (ELFRUN_ROOT)");
+    const char *upper = getenv("ELFRUN_ROOT_UPPER");
+    if (upper && *upper) {
+        if (dir_fs_init(&worker.upper, upper, &kernel_block_hooks))
+            fail("cannot open the upper directory (ELFRUN_ROOT_UPPER)");
+        KernelFsLayer lower = {&dir_fs_ops, &worker.root, dir_fs_root(&worker.root)};
+        KernelFsLayer changes = {&dir_fs_ops, &worker.upper, dir_fs_root(&worker.upper)};
+        if (kernel_overlayfs_init(&worker.overlay, changes, &lower, 1) ||
+            !kernel_files_mount(files, "/", &kernel_overlayfs_ops, &worker.overlay,
+                                kernel_overlayfs_root(&worker.overlay), 0))
+            fail("cannot mount the root overlay (ELFRUN_ROOT_UPPER)");
+    } else if (!kernel_files_mount(files, "/", &dir_fs_ops, &worker.root, dir_fs_root(&worker.root), 0)) {
+        fail("cannot mount the root directory (ELFRUN_ROOT)");
+    }
     kernel_vfs_init(&worker.vfs, GUEST_X86_64, KERNEL_VFS_MOUNT_PROC | KERNEL_VFS_MOUNT_DEV | KERNEL_VFS_MOUNT_SYS,
                     memory(), &worker.files, random_bytes, process_id, parent_process_id);
     if (kernel_vfs_mount(&worker.vfs, files)) fail("cannot mount the kernel's file systems");

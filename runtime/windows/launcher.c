@@ -404,14 +404,16 @@ static void close_request(RunRequest *request) {
 }
 
 static const char USAGE[] =
-    "usage: elfrun run [--network] [--egress SETTING] [--rootfs PACK] [--interp GUEST_PATH HOST_ELF]\n"
-    "                  [--argv0 NAME] [--exec GUEST_PATH HOST_ELF] [--env-clear] [--env NAME[=VALUE]]...\n"
+    "usage: elfrun run [--network] [--egress SETTING] [--rootfs PACK [--rootfs-writable]]\n"
+    "                  [--interp GUEST_PATH HOST_ELF] [--argv0 NAME] [--exec GUEST_PATH HOST_ELF] [--env-clear] [--env NAME[=VALUE]]...\n"
     "                  [--mount /GUEST=HOST_DIR[:ro]] [--trace[=CATEGORIES]] [--stats] ELF [ARG...]\n"
     "\n"
     "The guest gets the caller's environment, with PATH=/usr/bin:/bin and HOME=/root in place of the\n"
     "Windows values; --env-clear starts it empty, and each --env sets or passes one variable.\n"
     "--egress says where the guest's network traffic goes: direct (the default), deny, or\n"
-    "socks5://[USER[:PASSWORD]@]HOST:PORT; the worker reaches a SOCKS5 server only with --network.\n";
+    "socks5://[USER[:PASSWORD]@]HOST:PORT; the worker reaches a SOCKS5 server only with --network.\n"
+    "--rootfs-writable lets the guest change the rootfs: the changes stay in memory, over the pack,\n"
+    "and are gone when the guest exits.\n";
 
 // Reads the arguments of `elfrun run` (argv[2] on) into `request`. Returns 0, or the status to
 // exit with.
@@ -436,6 +438,8 @@ static int parse_run(RunRequest *request, int argc, wchar_t **argv) {
             request->launch.network = 1;
         } else if (!wcscmp(option, L"--stats")) {
             worker->stats = 1;
+        } else if (!wcscmp(option, L"--rootfs-writable")) {
+            worker->rootfs_writable = 1;
         } else if (!wcscmp(option, L"--trace") || !wcsncmp(option, L"--trace=", 8)) {
             if (worker->trace) error = report("expected one --trace", ERROR_INVALID_PARAMETER);
             else if (!(worker->trace = option[7] ? windows_utf8_from_wide(option + 8) : _strdup("1")))
@@ -482,6 +486,8 @@ static int parse_run(RunRequest *request, int argc, wchar_t **argv) {
     for (size_t index = 0; !error && index < env_count; ++index)
         error = apply_env_option(&request->environment, env_options[index]);
     free(env_options);
+    if (!error && worker->rootfs_writable && worker->rootfs == INVALID_HANDLE_VALUE)
+        error = report("--rootfs-writable needs --rootfs", ERROR_INVALID_PARAMETER);
     if (error) return error;
 
     if (program == argc) return report("expected an ELF program", ERROR_INVALID_PARAMETER);

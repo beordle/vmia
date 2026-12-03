@@ -14,6 +14,7 @@ enum {
     OPTION_MOUNT = 4,
     OPTION_MOUNT_READ_ONLY = 8,
     OPTION_EGRESS = 16,
+    OPTION_ROOTFS_WRITABLE = 32,
 };
 enum { HANDLE_PROGRAM, HANDLE_INTERPRETER, HANDLE_REPLACEMENT, HANDLE_ROOTFS, HANDLE_MOUNT, HANDLE_COUNT };
 enum { FIXED_STRINGS = 6 };
@@ -123,6 +124,7 @@ HANDLE windows_worker_options_write(const WindowsWorkerOptions *options, DWORD *
             },
             .flags = (options->trace ? OPTION_TRACE : 0) | (options->stats ? OPTION_STATS : 0) |
                      (options->egress ? OPTION_EGRESS : 0) |
+                     (options->rootfs_writable ? OPTION_ROOTFS_WRITABLE : 0) |
                      (options->mount.guest_path ? OPTION_MOUNT : 0) |
                      (options->mount.guest_path && options->mount.read_only ? OPTION_MOUNT_READ_ONLY : 0),
             .argc = (uint32_t)options->argc,
@@ -201,6 +203,7 @@ static DWORD read_view(const unsigned char *view, SIZE_T mapped, WindowsWorkerOp
         .replacement = handle_from(header.handles[HANDLE_REPLACEMENT]),
         .replacement_path = fixed[1],
         .rootfs = handle_from(header.handles[HANDLE_ROOTFS]),
+        .rootfs_writable = (header.flags & OPTION_ROOTFS_WRITABLE) != 0,
         .argc = header.argc,
         .argv = argv,
         .envc = header.envc,
