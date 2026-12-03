@@ -1,6 +1,6 @@
 # Isolation of the translating engines
 
-Status: first step built for the x86-64 shadow and AOT engines (`engine/shadow/x86_64.c`, the
+Status: first step built for the x86-64 shadow engine (`engine/shadow/x86_64.c`, the
 Linux worker and the Windows x64 shadow worker). Section 6 lists what is still missing; the
 aarch64 engine's gaps are pointers only ("Mirror:"), work for whoever changes that engine.
 
@@ -27,8 +27,7 @@ exactly that, and ran guest code natively with no instruction policy at all
 Every way out of a translated block reaches either another block's entry or the engine:
 
 - direct branches are `jmp rel32` to the engine's direct trampoline (through the stub in the bank
-  header) until `link_block` points them at a block's entry, `X86Block.shadow_pc`; AOT images link
-  only between their own blocks' entries (`link_built`);
+  header) until `link_block` points them at a block's entry, `X86Block.shadow_pc`;
 - indirect branches and returns compare the guest RIP with the key in the header of the block their
   cell points to, then with the engine's table (`x86_shadow_table`), and otherwise go to the
   dispatcher, which translates or finds the block for that guest RIP;
@@ -84,17 +83,13 @@ the CPU runs it:
 
 - a bank's code is read-execute where it runs, and the engine writes it through a second view of the
   same memory at another address, read-write and never executable (`writable_code`): every block
-  copied in, every link patched and undone, every block header emptied, every AOT entry placed;
+  copied in, every link patched and undone, every block header emptied;
 - its indirect branch cells, at its end, are read-write and never executable, and at least
   `X86_BANK_CELL_GAP` (two commit steps) lies between them and the code, so the two are committed
   with different permissions and never share a page;
 - the Linux worker's code memory is a memfd mapped twice (`linux/shadow.c`), the cells private
   anonymous memory; the Windows worker's is a section of the paging file with `SEC_RESERVE`, mapped
   twice, committed as the engine uses it (`windows/worker.c`);
-- an AOT cache entry is mapped read-execute and private (`ContentCache.map`,
-  `host/posix/content_cache.c`), so processes running the same image still share its pages; the
-  engine's first write to one of its pages (the bank's header, a link made at run time) makes that
-  page the memfd's: copied into the write view, mapped from the memfd where it runs;
 - a host fork shares a memfd where it would have copied private memory. The fork is counted with the
   engine's lock held, and each process's first write to a bank after it gives the bank a new memfd
   for its write view; each page it writes is copied there and mapped from it where it runs, so
@@ -151,8 +146,6 @@ server, AMD since Zen 3; Windows has no user API for them):
 **Other gaps.**
 
 - The cells and the lookup table are written by translated code (section 2): see above.
-- AOT cache entries are written by the worker and run by later workers (90-known-defects.md,
-  "缓存条目由 worker 写"): a worker that escaped can plant code for the next run.
 - Descriptor-table and other informational instructions (`SGDT`, `SIDT`, `SLDT`, `STR`, `SMSW`,
   `LAR`, `LSL`, `VERR`, `VERW`, `RDPID`, `RDSSPQ`) run as they are: the host's answers, which under
   Linux are the same as for any process.

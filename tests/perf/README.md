@@ -50,16 +50,17 @@ case's number (and ratio); the time to exit is recorded beside it (`extra.exit_m
 
 | Case | Program | Isolates |
 | --- | --- | --- |
-| `start.static` | `hello.c`, static musl, non-PIE | worker start, loader, first translation (shadow) or cache load (AOT) |
-| `start.static-pie` | same, static PIE | the same with a relocated image (AOT cache relocation path) |
+| `start.static` | `hello.c`, static musl, non-PIE | worker start, loader, first translation |
+| `start.static-pie` | same, static PIE | the same with a relocated image |
 | `start.dynamic-musl` | `hello.c` linked against Alpine's musl, run in the rootfs | dynamic loader, a second image, `ELFRUN_ROOT` path resolution |
 | `start.dynamic-glibc` | `hello.c` with the host's cc and glibc | glibc's heavier startup (ifunc resolution, more relocations, more mmaps) |
 | `start.python` | `python3 -c 'print("hello")'` in the rootfs | a large real program: many images, many pages of code |
 
-The AOT engine is measured twice: **cold**, every repetition on a new, empty `ELFRUN_CACHE_DIR`
-(the translate-ahead cost a first run pays), and **warm**, on a cache primed by one unmeasured run.
-The host page cache is warm in both (the files have just been read); we do not drop caches,
-because what we want to isolate is the translator, not the disk. The shadow engine has no cache.
+The worker keeps no translation between runs, so every repetition translates what it runs, as a
+first run does. The host page cache is warm (the files have just been read); we do not drop
+caches, because what we want to isolate is the translator, not the disk. (Until the AOT engine was
+retired, runtime/refactor/05-engine.md "AOT 退役", it was measured here too, with a cold and a warm
+translation cache; `results/f457797-linux-x86_64.md` is such a run.)
 
 ### System calls (`sys.*`), from `micro.c`
 
@@ -81,7 +82,7 @@ warmup batch, and prints `ns/op`. The loop is in the guest, so the comparators' 
 | Case | Isolates |
 | --- | --- |
 | `proc.fork-exit-wait` | fork of a small process, child `_exit`, parent `wait4`: address-space copy, engine state inheritance, the process table |
-| `proc.fork-exec` | fork then `execve` of `hello` (static): adds a new image and its loading (and, for AOT, a cache lookup) |
+| `proc.fork-exec` | fork then `execve` of `hello` (static): adds a new image and its loading |
 | `proc.posix-spawn` | `posix_spawn` of `hello`: musl uses `clone(CLONE_VM|CLONE_VFORK)`, the worker's vfork path |
 | `proc.thread` | `pthread_create` + `pthread_join` of an empty thread: clone of a thread, its engine thread block, TLS |
 
@@ -92,7 +93,7 @@ warmup batch, and prints `ns/op`. The loop is in the guest, so the comparators' 
 | `mem.mmap-munmap` (micro) | map and unmap 64 KiB anonymous: the kernel layer's VMA bookkeeping |
 | `mem.page-fault` (micro) | touch each page of a fresh 64 MiB mapping: first-touch faults, ns per page (the worker maps guest memory with host mappings, so this should be the host's own cost) |
 | `mem.forks-static`, `mem.forks-dynamic` | `forks.c`: RSS, PSS, private and commit per process of a forked tree (what each extra guest process costs) |
-| `mem.python-instances` | four separate python3 processes: what unrelated processes share (AOT code mapped from the cache) |
+| `mem.python-instances` | four separate python3 processes: what unrelated processes share |
 
 Memory cases report KiB, not time, and are taken once per repetition from `/proc` on the host
 (`memory.py`). The case's number is the tree's PSS divided by the number of guest processes (17 for
@@ -140,7 +141,7 @@ would experience them.
 | Case | What runs | Isolates |
 | --- | --- | --- |
 | `app.compile` | `make` of Lua 5.4 (about 35 C files) with Alpine's gcc, `-j1` | a fork/exec-heavy pipeline of short processes (`cc1`, `as`, `ld`) on many images: startup and translation dominate |
-| `app.compile-j4` | the same with `-j4` | the same under parallel processes (shared AOT cache, loopback/process table contention) |
+| `app.compile-j4` | the same with `-j4` | the same under parallel processes (loopback/process table contention) |
 | `app.python` | `pyloop.py` on Alpine's python3 (its bare startup is `start.python`) | a large interpreter: startup and steady state |
 | `app.sqlite` | `speedtest1 --size 25` on a database file in the work directory (built in the rootfs from the pinned SQLite source) | a mix of CPU, `pread`/`pwrite` and `fsync` |
 | `app.git` | in a repository of the Lua tree: `git init`, `add`, `commit`, `status`, `clone` (local, `--no-hardlinks`), `log -p` | many small files, `stat`-heavy, fork/exec of helpers |
@@ -180,7 +181,7 @@ because it makes the gate portable between machines.
 | Comparator | How it runs a case | Available here |
 | --- | --- | --- |
 | `native` | the program directly; rootfs cases with `chroot` (the harness runs as root here; elsewhere `unshare -r` with a bind mount) | yes |
-| `vmia` (`linux` backend) | `runtime/linux` worker built by `runtime/linux/build.sh`; `ELFRUN_ENGINE`, `ELFRUN_CPU`, `ELFRUN_CACHE_DIR`, `ELFRUN_ROOT` for rootfs cases | yes |
+| `vmia` (`linux` backend) | `runtime/linux` worker built by `runtime/linux/build.sh`; `ELFRUN_CPU`, `ELFRUN_ROOT` for rootfs cases | yes |
 | `vmia` (`windows-wine` backend) | the Windows x64 worker's engine-test build (`windows/build_x86_64.sh --engine-test`) under wine, `--rootfs`, `--cpu=` | yes, **indicative only** (below) |
 | `runsc-systrap`, `runsc-ptrace` | gVisor `runsc run` on a generated OCI bundle whose root is the benchmark rootfs (or a minimal one holding the static programs); `--network=none` (its netstack still has loopback), `--ignore-cgroups`; the I/O work directory bind-mounted | yes: release `20241118.0` downloaded from `storage.googleapis.com/gvisor/releases` works with both platforms here. Ubuntu's `runsc` package (20230807) hangs at sandbox start and is not used. The KVM platform needs `/dev/kvm` |
 | `qemu` | `qemu-x86_64 -cpu max` (TCG: a real emulator on the same architecture); rootfs cases run with `-L ROOT` (QEMU loads the interpreter and libraries from the root; it does not confine the program, so the run's guest-path arguments, `/bench/...`, are passed as host paths) | yes: Ubuntu's `qemu-user` 8.2.2 installs and runs |
@@ -206,8 +207,8 @@ Not every comparator can run every case, and the report says why instead of leav
   new process. We report **median** and **p95** (nearest rank; with 10 samples it is the largest
   but one, and the report says so), plus min, max and the coefficient of variation. No best-of-N:
   minimums flatter whichever comparator is noisiest.
-- **Interleaving.** Repetitions go round-robin over the configurations of a case (native, vmia
-  aot, vmia shadow, runsc, qemu, native, ...), not one configuration after another, so slow drift
+- **Interleaving.** Repetitions go round-robin over the configurations of a case (native, vmia,
+  runsc, qemu, native, ...), not one configuration after another, so slow drift
   of the machine spreads over all of them instead of landing on one.
 - **CPU pinning.** Single-threaded cases run on one CPU (`sched_setaffinity` in the child before
   exec, as `taskset -c K` does; the same CPU for every comparator; children inherit it);
@@ -230,12 +231,11 @@ Not every comparator can run every case, and the report says why instead of leav
 - **What every result records.** Host (OS, kernel, virtualization: CPUID hypervisor bit,
   `systemd-detect-virt` if present), CPU model, flags and highest x86-64 level, core count, memory;
   repository commit and whether the tree is dirty; SHA-256 of the worker binary; engine, CPU
-  baseline, cache state; compiler versions (zig, cc), comparator versions (runsc, qemu, wine);
+  baseline; compiler versions (zig, cc), comparator versions (runsc, qemu, wine);
   pinning; harness schema version; timestamps.
 - **Engine statistics.** For each vmia configuration one extra unmeasured run with
   `ELFRUN_SHADOW_STATS=1` (stats are printed at `exit_group`, so this run is not timed); the parsed
-  fields (`blocks`, `image_blocks`, `lookups`, `indirect_misses`, bank and metadata bytes, cache
-  hits) are attached to the result. Overheads are explained from these, not guessed.
+  fields (`blocks`, `lookups`, `indirect_misses`, bank and metadata bytes) are attached to the result. Overheads are explained from these, not guessed.
 - **Profiles.** `bench.py run --perf-record LABEL...` samples one extra run of each named
   configuration (for example `vmia-shadow`) per case with `perf record -e cpu-clock`, keeps the
   `perf report` in `OUT/profiles/` and attaches the hottest symbols to the result.
@@ -250,14 +250,13 @@ Not every comparator can run every case, and the report says why instead of leav
 | Axis | Values |
 | --- | --- |
 | backend | `linux` (Linux x86-64 worker); `windows-wine` (Windows x64 worker under wine) |
-| engine | `aot`, `shadow` on `linux`; `shadow` on `windows-wine` (the Windows worker has no AOT engine) |
+| engine | `shadow` (the only one) |
 | CPU baseline | `host` (default); `x86-64-v2`; `x86-64-v3` where the host has it (here it has up to v4) |
-| AOT cache | `cold`, `warm` (startup cases); `warm` elsewhere |
 
 A full run does not take the full product; each axis is crossed only with the cases it can change:
 
-- `linux` × {aot, shadow} × `host`: every case.
-- CPU baseline sweep (`x86-64-v2`, `x86-64-v3`) on `linux` × {aot, shadow}: `start.*` and `cpu.*`
+- `linux` × `host`: every case.
+- CPU baseline sweep (`x86-64-v2`, `x86-64-v3`) on `linux`: `start.*` and `cpu.*`
   only. The baseline changes which instructions the guest is allowed and what CPUID says (so which
   ifunc variants glibc picks), which shows in CPU-bound code and in startup, not in syscall costs.
 - `windows-wine` × shadow × `host`: `start.static`, `sys.*`, `proc.fork-exit-wait`, `cpu.*`. Every
@@ -287,7 +286,7 @@ One file per run, schema `vmia-perf/1`:
   "noise": {"probes": [], "loadavg_before": [], "loadavg_after": []},
   "results": [
     {"case": "sys.getpid", "result": "PASS",
-     "config": {"comparator": "vmia", "backend": "linux", "engine": "aot", "cpu": "host", "cache": "warm"},
+     "config": {"comparator": "vmia", "backend": "linux", "engine": "shadow", "cpu": "host"},
      "unit": "ns/op", "better": "lower",
      "samples": [], "median": 0, "p95": 0, "min": 0, "max": 0, "cv": 0, "noisy": false,
      "ratio_to_native": 0, "engine_stats": {}}
@@ -304,7 +303,7 @@ A new letter in `runtime/tools/check_build.sh`, skipped where L is skipped (not 
 host). It builds the Linux worker and runs `bench.py gate`: a fixed subset that takes under a
 minute, native and vmia only, `--repeat 5`:
 
-`start.static` (aot warm and cold, shadow), `sys.getpid`, `sys.pipe-rw`, `proc.fork-exit-wait`,
+`start.static`, `sys.getpid`, `sys.pipe-rw`, `proc.fork-exit-wait`,
 `mem.page-fault`, `cpu.fib`, `cpu.dispatch`, `mem.forks-static` (PSS per process).
 
 It compares each **ratio to native** (not absolute time, so the baseline holds across machines of

@@ -7,6 +7,9 @@ fork, exec, signals, robust lists or snapshots.
 The perf report had these ratios to native: fork+exit+wait 10x, fork+exec 21–25x, posix_spawn
 38–44x.
 
+The AOT engine has since been retired (05-engine.md, "AOT 退役"): the shadow engine is the only
+one. The AOT columns and profiles below are a record of what was measured then.
+
 ## How it was measured
 
 - **Per-op CPU time and page faults.** A guest program loops over one way of making a process,
@@ -181,9 +184,8 @@ These are the levers, in order of size:
    lookup table is the obstacle: its empty key is 1 (`X86_TABLE_EMPTY_KEY`), so an empty table
    is not a zero page. With an empty key of 0, or a table mapped on its own and replaced at
    exec, the reset copies nothing. This is engine work, left to its owner.
-2. **The AOT cache key.** `image_key` hashes every code range on every exec. Keying by file
-   identity (device, inode, size, mtime) or caching the hash per file would remove nearly all of
-   the 8.8%. This belongs to the agent that owns the AOT cache key.
+2. ~~**The AOT cache key.**~~ `image_key` hashed every code range on every exec (8.8%). Resolved
+   by removal: the AOT engine and its cache are retired.
 3. **A worker with one thread.** The reaper thread is why fork and copy-on-write send IPIs. A
    reaper driven by the host's `SIGCHLD` (the worker catches it already) instead of
    a thread blocked in `waitid` would leave a parent that forks single-threaded, unless the
@@ -203,11 +205,11 @@ These are the levers, in order of size:
 Considered and not done:
 
 - **A zygote**, a pre-started worker that forks for each spawn. A fresh worker costs about
-  5 ms to start, much more than a fork of the current one, so it pays only if the zygote
-  already holds the AOT image of the new program. That is the role exec's reuse of the host
-  process already plays.
-- **Sharing the code cache between processes with `MAP_SHARED`.** The AOT banks are already
-  file mappings, which fork does not copy. Shadow banks are written per process.
+  5 ms to start, much more than a fork of the current one. That is the role exec's reuse of the
+  host process already plays.
+- **Sharing translated code between processes with `MAP_SHARED`.** Banks are written per
+  process; sharing them would need the persistent cache the project decided against
+  (17-persistent-shadow.md).
 
 ## A defect found on the way
 
@@ -233,8 +235,8 @@ Linux worker's per-fork threads exist there. What does carry over:
 
 ## Tests
 
-tests/linux/spawn.c runs on the host and on both engines (check L, `shadow-spawn` and
-`aot-spawn`), 200 rounds of each:
+tests/linux/spawn.c runs on the host and on the worker (check L, `shadow-spawn`), 200 rounds of
+each:
 
 - fork, fork+exec, vfork+exec, and posix_spawn with file actions;
 - nested fork+exec;

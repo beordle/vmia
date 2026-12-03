@@ -32,7 +32,6 @@
 | 控制通道 | `windows/snapshot.c:windows_snapshot_control`（两个 Windows worker 共用）、`linux/worker.c` 的 FIFO | 同 Windows；macOS 没有 | x86 | |
 | fork | `windows/fork.c`、Linux 的宿主 `fork` | Windows ARM64 无；macOS 的宿主 `fork` | x86 | |
 | CPU 模型和指令集策略 | `abi/cpu_model.h`、`arch/x86_64/insn_isa.c`、`arch/x86_64/insn_policy.c:x86_insn_policy_set_cpu` | `arch/aarch64/insn_isa.c`、`aarch64_isa_translator` | x86 | 模型检查共享（`guest_cpu_model_check`）；aarch64 的 worker 只编译过 SIGILL 投递 |
-| AOT 和翻译缓存 | `engine/shadow/x86_64_image.c`（整镜像翻译，按 sha256 键缓存） | 无 | x86 | |
 
 **Mirror 对照表**（`// Mirror:` 注释现已加上的成对函数）：
 
@@ -59,7 +58,6 @@
 | 安全点和停驻 | 冷（只在有信号或冻结时） | 已共享：core 的 `kernel_signal_park` 等；各架构只保留上下文转换 | 已有 |
 | kick | 冷 | 有意重复（宿主不同：`SuspendThread`/`SetThreadContext` 与信号处理函数）；Windows 两个 worker 的骨架可合成 `windows/threads.c` 的一个函数，把“pc 是否可改道”作为编译期选择的 `static inline` | `windows_kick(guest, steer)`，`steer` 按 worker 编译期确定 |
 | 故障到 pc | 冷（故障时） | 有意重复（x86 变长解码、aarch64 用 `offset_map`）；出口统一为 `GuestContext` 加 `KernelTask.fault_*` | 已有 |
-| 翻译和 AOT 缓存 | 冷（装入时） | 缓存键、文件格式、sha256 共享（`x86_64_image.c` 的 `image_key`、`copy_code` 中与架构无关的部分）；翻译器本身重复 | `shadow_cache_key(image, isa, out)`、`shadow_cache_open/store` |
 | CPU 模型和指令策略 | 冷 | 已共享（`abi/cpu_model.h`、`GuestIsaTranslator`）；aarch64 补上 `--cpu` 入口 | 已有 |
 | 控制通道 | 冷 | 已共享到 Windows 两个 worker（`windows/snapshot.c`）；macOS 接入时用 core 的流，宿主部分（FIFO）照 Linux | 已有 |
 
@@ -79,7 +77,7 @@
 3. **源码页比较共享**，x86 在失效后再翻译前先比较摘要。测试：`tests/linux` 的自修改代码用例，`pyloop.py` 计时。
 4. **写监视状态机**抽成 `static inline` 头文件，两边包含。这是热路径，单独一步，必须有 perf 对比。
 5. **代码区分配**共享。
-6. **AOT 缓存键和存储**共享，然后给 aarch64 做整页预翻译的缓存（新功能，另行立项）。
+6. ~~AOT 缓存键和存储共享~~：x86 的 AOT 和翻译缓存已退役（05-engine.md"AOT 退役"），没有可共享的了。
 7. **Windows kick 骨架**合并。
 
 ## 5. 风险
@@ -93,6 +91,5 @@
 ## 6. 后续（不在本次范围）
 
 - aarch64 的 `aarch64_page_same_source` 机制更好，x86 应采用（第 3 步）。
-- x86 的整镜像 AOT 和缓存，aarch64 应采用（第 6 步）。
 - aarch64 引擎核心在 `macos/fixed_native.c` 和 `windows/aarch64_worker.c` 里各有一份（第 2 步）。
 - macOS 的快照：guest 内存还不在 `core/mm.h` 的 `MmSpace` 上（`mmap(NULL)` 由宿主选地址），控制通道和 `--restore` 要动 `macos/worker.c`（11-snapshot.md“aarch64”）。
