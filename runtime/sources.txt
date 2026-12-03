@@ -3,6 +3,9 @@
 #
 # A line "include DIR" adds DIR to the include path of every build that uses
 # the section. Host sections use it to select host_sync_host.h (core/host_sync.h).
+#
+# A line "identity NAME DIR..." defines NAME, in every build that uses the section, as a hash of
+# the sources under the DIRs (runtime_identity in tools/sources.sh).
 
 [core]
 core/elf.c
@@ -55,6 +58,7 @@ core/sys_task.c
 core/sys_exec.c
 core/sys_signal.c
 core/fasync.c
+core/lease.c
 core/file_io.c
 core/fd_events.c
 core/socket.c
@@ -195,6 +199,9 @@ windows/worker.c
 engine/shadow/x86_64.c
 engine/shadow/x86_64_image.c
 engine/shadow/x86_64_config.c
+# The translator's build identity, part of every AOT cache key (x86_64_image.c): the code an entry
+# holds, and the bank around it, depend on these sources and nothing else the build has.
+identity X86_TRANSLATOR_BUILD arch/x86_64 engine/shadow abi
 
 # AArch64 worker on the AArch64 shadow engine (windows/build_aarch64.sh).
 [windows-arm64]

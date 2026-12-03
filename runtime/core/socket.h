@@ -30,6 +30,9 @@ typedef struct GuestSockets {
 } GuestSockets;
 
 int guest_socket_resource(GuestFdResource resource);
+// Whether a kernel file (GUEST_FILE_KERNEL) is a socket: a netlink socket, an end of a socketpair
+// that core keeps, a socket a snapshot restored closed. Its stat says S_IFSOCK.
+int guest_socket_kernel(GuestFdResource resource);
 int guest_socket_is_local(GuestFdResource resource);
 uintptr_t guest_socket_handle(GuestFdResource resource);
 int guest_socket_passcred(GuestFdResource resource);

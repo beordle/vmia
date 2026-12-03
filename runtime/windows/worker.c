@@ -102,9 +102,9 @@ static struct {
     // INVALID_HANDLE_VALUE.
     HANDLE cache;
     // The code images of the program, its interpreter and the vDSO (core/guest.h), which the AOT
-    // engine translated as they started (translate_program) and a fork child loads from the cache.
-    // Libraries the guest maps later reach the engine as core/mm.c and windows/image.c map them
-    // (ExecHooks.image_mapped).
+    // engine translates as they start (translate_program). Libraries the guest maps later reach the
+    // engine as core/mm.c and windows/image.c map them (ExecHooks.image_mapped). A fork child loads
+    // all of them from the cache (x86_shadow_each_image, adopt_images).
     GuestCodeImage images[3];
     size_t image_count;
     KernelFutexTable futex;
@@ -158,10 +158,43 @@ static void set_entry_state(X86ThreadState *state, GuestAddress entry, GuestAddr
 static void *shadow_allocate_code(uintptr_t address, size_t size) {
     // Code banks never go in the arena, which holds guest memory only (core/mm.h): a bank there
     // would move what the layout puts after it, as on Linux, where they stay out of the guest's
-    // window (linux/shadow.c). Away from the guest's code, a bank's translations do not reach
-    // guest memory relative to their own address, which makes AOT cache entries relocatable.
+    // window (linux/shadow.c). Away from the guest's code, an image's translation reaches guest
+    // memory through registers, not RIP-relative operands (engine/shadow/x86_64_image.c), and its
+    // bank can go anywhere.
     if (address && address + size > MM_ARENA && address < MM_ARENA_END) return NULL;
     return VirtualAlloc((void *)address, size, MEM_RESERVE, PAGE_NOACCESS);
+}
+
+static void shadow_release_code(void *address, size_t size) {
+    (void)size;
+    VirtualFree(address, 0, MEM_RELEASE);
+}
+
+// The engine's thread (X86ShadowHost.start_thread). It is in no thread list of the worker's, so no
+// signal or kick reaches it.
+typedef struct {
+    void (*run)(void *argument);
+    void *argument;
+} ShadowThreadStart;
+
+static unsigned __stdcall shadow_thread_main(void *start) {
+    ShadowThreadStart what = *(ShadowThreadStart *)start;
+    free(start);
+    what.run(what.argument);
+    return 0;
+}
+
+static int shadow_start_thread(void (*run)(void *argument), void *argument) {
+    ShadowThreadStart *start = malloc(sizeof(*start));
+    if (!start) return -1;
+    *start = (ShadowThreadStart){run, argument};
+    uintptr_t thread = _beginthreadex(NULL, 0, shadow_thread_main, start, 0, NULL);
+    if (!thread) {
+        free(start);
+        return -1;
+    }
+    CloseHandle((HANDLE)thread);
+    return 0;
 }
 
 static int shadow_commit_code(void *address, size_t size) {
@@ -586,7 +619,7 @@ static const char *configure_engine(const WindowsWorkerOptions *options) {
 static void translate_program(void) {
     for (size_t index = 0; index < worker.image_count; ++index) guest_code_image_release(&worker.images[index]);
     worker.image_count = 0;
-    if (worker.mode != X86_SHADOW_AHEAD_OF_TIME) return;
+    if (worker.mode == X86_SHADOW_ON_DEMAND) return;
     const WindowsMappedElf *mapped = worker.image.mapped;
     uint64_t bias = (uintptr_t)mapped[0].base - mapped[0].low;
     uint64_t interpreter_bias = worker.image.mapped_count > 1 ? (uintptr_t)mapped[1].base - mapped[1].low : 0;
@@ -727,43 +760,61 @@ static void close_file_copies(ForkFile *files, size_t count) {
     free(files);
 }
 
-// The program's code images, for the child to load from the cache (adopt_images): each one's
-// start, end and entry count, and then its entries. NULL without memory; else free it once the
-// child has started.
-static uint64_t *image_words(size_t *size) {
-    *size = 0;
-    for (size_t index = 0; index < worker.image_count; ++index)
-        *size += (3 + worker.images[index].entry_count) * sizeof(uint64_t);
-    uint64_t *words = malloc(*size ? *size : 1), *at = words;
-    if (!words) return NULL;
-    for (size_t index = 0; index < worker.image_count; ++index) {
-        const GuestCodeImage *image = &worker.images[index];
-        *at++ = image->start;
-        *at++ = image->end;
-        *at++ = image->entry_count;
-        memcpy(at, image->entries, image->entry_count * sizeof(uint64_t));
-        at += image->entry_count;
+// The code images the engine has had since the program started, the libraries the guest mapped
+// included (x86_shadow_each_image), for the child to load from the cache (adopt_images): each
+// one's start, end and entry count, and then its entries.
+typedef struct {
+    uint64_t *words;
+    size_t count; // words
+    int fill;
+} ImageWords;
+
+static void add_image_words(const GuestCodeImage *image, void *context) {
+    ImageWords *list = context;
+    if (list->fill) {
+        uint64_t *at = list->words + list->count;
+        at[0] = image->start;
+        at[1] = image->end;
+        at[2] = image->entry_count;
+        memcpy(at + 3, image->entries, image->entry_count * sizeof(uint64_t));
     }
-    return words;
+    list->count += 3 + image->entry_count;
 }
 
-// A fork child's images (image_words), loaded from the cache where the parent, or an earlier
-// run, left their translation (x86_shadow_load_image); what is not there is translated on demand.
+// NULL without memory; else free it once the child has started.
+static uint64_t *image_words(size_t *size) {
+    ImageWords list = {0};
+    // Images the guest maps meanwhile wait for the lock: the count is taken again with it.
+    for (;;) {
+        x86_shadow_each_image(add_image_words, &list);
+        size_t needed = list.count;
+        list = (ImageWords){.words = malloc((needed ? needed : 1) * sizeof(uint64_t)), .fill = 1};
+        if (!list.words) return NULL;
+        x86_shadow_each_image(add_image_words, &list);
+        if (list.count <= needed) break;
+        free(list.words);
+        list = (ImageWords){0};
+    }
+    *size = list.count * sizeof(uint64_t);
+    return list.words;
+}
+
+// A fork child's images (image_words), each loaded from the cache where the parent, or an earlier
+// run, left its translation (x86_shadow_load_image); what is not there is translated on demand.
 static void adopt_images(const WindowsSnapshotView *view) {
     size_t size;
     const uint64_t *words = windows_snapshot_find(view, PART_IMAGES, &size);
     size_t count = words ? size / sizeof(uint64_t) : 0;
-    size_t limit = sizeof(worker.images) / sizeof(worker.images[0]);
-    for (size_t at = 0; worker.image_count < limit && count - at >= 3 && words[at + 2] <= count - at - 3;) {
+    for (size_t at = 0; count - at >= 3 && words[at + 2] <= count - at - 3;) {
         size_t entries = (size_t)words[at + 2];
         uint64_t *copy = malloc((entries ? entries : 1) * sizeof(uint64_t));
         if (!copy) break;
         memcpy(copy, words + at + 3, entries * sizeof(uint64_t));
-        worker.images[worker.image_count++] =
-            (GuestCodeImage){.start = words[at], .end = words[at + 1], .entries = copy, .entry_count = entries};
+        const GuestCodeImage image = {.start = words[at], .end = words[at + 1], .entries = copy, .entry_count = entries};
+        x86_shadow_load_image(&image);
+        free(copy);
         at += 3 + entries;
     }
-    for (size_t index = 0; index < worker.image_count; ++index) x86_shadow_load_image(&worker.images[index]);
 }
 
 // Starts guest process `pid`, a process that is this one but for its thread: `regs`, its TLS and
@@ -1110,11 +1161,13 @@ static int64_t operation(KernelTask *task, GuestOperation op, const uint64_t arg
     (void)task; // the calling thread is `active`
     if (op == GUEST_SHUTDOWN || op == GUEST_SENDTO || op == GUEST_RECVFROM) {
         const GuestFdResource *fd = guest_fd_get(&worker.files, (int)(uint32_t)args[0]);
-        // A file that takes socket calls whole (an AF_UNIX socket) gets them through core.
-        if (fd && windows_events_is_virtual(*fd) && !(fd->ops && fd->ops->socket_call)) {
+        // A socket that core keeps as a kernel file (a socketpair end) sends and receives as it
+        // writes and reads; one that takes socket calls whole (an AF_UNIX socket) gets them through
+        // core, and any other file is not a socket (ENOTSOCK, from core).
+        if (fd && guest_socket_kernel(*fd) && !(fd->ops && fd->ops->socket_call)) {
             if (op == GUEST_SHUTDOWN)
-                return (fd->ops && fd->ops->shutdown) ? fd->ops->shutdown(fd->metadata, (int)args[1]) : -LINUX_ENOTSOCK;
-            if (fd->ops && (op == GUEST_SENDTO ? fd->ops->sendto != NULL : fd->ops->recvfrom != NULL))
+                return fd->ops->shutdown ? fd->ops->shutdown(fd->metadata, (int)args[1]) : -LINUX_EOPNOTSUPP;
+            if (op == GUEST_SENDTO ? fd->ops->sendto != NULL : fd->ops->recvfrom != NULL)
                 return guest_socket_operation(&sockets, op, args);
             int writing = (op == GUEST_SENDTO);
             if (!mapped(args[1], (size_t)args[2], writing ? GUEST_READ : GUEST_WRITE)) return -LINUX_EFAULT;
@@ -1184,6 +1237,9 @@ static _Noreturn void exit_process(KernelTask *task, unsigned status) {
     guest_fd_table_close_all(&worker.files);
     kernel_lock_release(task);
     kernel_process_exit(&worker.process, (int32_t)((status & 0xff) << 8));
+    // The guest's parent sees the end already; the process stays until the images the engine
+    // translates for the cache are done.
+    x86_shadow_finish_images();
     ExitProcess(status);
 }
 
@@ -1292,6 +1348,7 @@ static int start_engine(void) {
     const X86ShadowHost shadow_host = {
         .memory = &worker.image.memory,
         .allocate_code = shadow_allocate_code,
+        .release_code = shadow_release_code,
         .commit_code = shadow_commit_code,
         .protect_page = shadow_protect_page,
         .lock_memory = shadow_lock_memory,
@@ -1302,6 +1359,7 @@ static int start_engine(void) {
         .insn = {.random = windows_get_random},
         .mode = worker.mode,
         .cache = windows_content_cache(worker.cache),
+        .start_thread = shadow_start_thread,
         .trace = worker.trace,
     };
     if (x86_shadow_init(&shadow_host))

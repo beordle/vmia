@@ -16,6 +16,7 @@
 #include "fd_table.h"
 #include "fs/fuse/conn.h"
 #include "host_sync.h"
+#include "lease.h"
 #include "mount_space.h"
 #include "net/dns_map.h"
 #include "net/loopback.h"
@@ -79,6 +80,9 @@ struct Instance {
     // The keepers of the instance's host processes (above). NULL where the instance has no shared
     // memory: nothing keeps a process's memory then.
     KernelKeepers *keepers;
+    // The instance's file leases (core/lease.h), under the lock word in the table. NULL where the
+    // instance has no shared memory: each process then keeps its own.
+    KernelLeaseTable *leases;
     // Served by the instance broker (refactor/13-broker.md): makes the host handle `handle`, open
     // in the host process of guest process `from_guest_pid`, a handle of this process (*out):
     // close-on-exec, not inheritable, the same open file (shared offset and status flags), but
@@ -139,6 +143,7 @@ typedef struct {
     KernelUnixArea unix_sockets;
     KernelUnixData unix_data;
     KernelKeepers keepers; // host state, which no snapshot saves
+    KernelLeaseTable leases;
     // Transient, and last: see above.
     KernelChannelPayloads payloads;
 } KernelInstanceShared;
