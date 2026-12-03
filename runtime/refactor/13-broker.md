@@ -119,8 +119,34 @@ is not a process-table operation, and the process table's host part runs in ever
 import has to run in the broker. The FUSE backing table keeps what it planned (`{id, owner guest
 pid, owner host process, host handle}`); fusefs calls `instance->import_handle(instance, owner,
 handle, &out)` and treats NULL like a failed import: `FUSE_DEV_IOC_BACKING_OPEN` answers
-`EOPNOTSUPP`, and libfuse serves the file without passthrough. `SCM_RIGHTS` on the Linux
-worker's `AF_UNIX` sockets will use the same member, with the sender's pid and its host fd.
+`EOPNOTSUPP`, and libfuse serves the file without passthrough.
+
+**Holding a handle** (added with AF_UNIX, 14-unix-sockets.md, section 9). A host file in flight
+in an `AF_UNIX` socket must outlive its sender, and a FUSE backing file the daemon's descriptor,
+so import from the owner's process is not enough. Three more operations: `HOLD` (2) gives the
+broker a copy of the requester's handle (Linux: the descriptor travels with the request in
+`SCM_RIGHTS`; Windows: `DuplicateHandle` from the requester) and answers its id; `FETCH` (3)
+gives the requester a copy of a hold (bit 0 of `reserved`: release it too); `RELEASE` (4) closes
+the broker's copy. The table is `KernelBrokerHolds` in core/broker.c (`KERNEL_BROKER_HOLDS` =
+32768 handles, `ENOBUFS` beyond; ids never reused within an instance); the members are
+`Instance.hold_handle`, `.fetch_handle` and `.release_handle`, and the broker's own `Instance`
+releases into its table directly (a dead process's in-flight files are released by whoever
+reports the death, the broker included). FUSE `BACKING_OPEN`/`BACKING_CLOSE` and `SCM_RIGHTS`
+use the same hold.
+
+**Memory objects.** The bytes of the instance's tmpfs files (`/dev/shm`, and Windows' `/tmp` and
+root tmpfs; core/fs/tmpfs.h, 03-files.md "tmpfs") are host memory objects (core/host_memory.h): a
+memfd on Linux (a deleted temporary file where there is none), a pagefile-backed section made with
+`SEC_RESERVE` on Windows, a deleted temporary file on macOS. They must outlive the process that
+made them, and every member must be able to open them, so they are holds: the member that makes
+one (`host_memory_create`) gives the broker a copy with `HOLD`, and the node's record in the shared
+tmpfs store (`KernelInstanceShared.tmpfs`) names the object by the hold's id; another member
+`FETCH`es it once (without releasing) and keeps the handle and a view until the store says the
+object was dropped; the member that drops it (the file deleted and closed, or moved to a larger
+object) `RELEASE`s the hold (members' handles and mappings keep the object alive, as an unlinked
+file's mapping does on Linux). So every tmpfs file with bytes takes one hold, which is why the
+table is as large as it is. A worker without a broker (macOS, Windows ARM64) keeps a store of its
+own and its objects itself.
 
 The member's implementation is host code in the calling member, beside the process table's host
 part: it translates `from` to a host process through the process table (`kernel_ptable_get`;
@@ -152,18 +178,15 @@ enum {
     KERNEL_BROKER_MAGIC = 0x52424d56, // "VMBR"
     KERNEL_BROKER_VERSION = 1,
     KERNEL_BROKER_IMPORT = 1,         // operations; numbers are never reused
-    KERNEL_BROKER_OBJECT_NEW = 2,     // the instance's memory objects (below)
-    KERNEL_BROKER_OBJECT_OPEN = 3,
-    KERNEL_BROKER_OBJECT_DROP = 4,
 };
 
 typedef struct {
     uint32_t magic;
     uint16_t version;
     uint16_t operation;
-    int64_t process;   // IMPORT: the source's host process (Linux pid, Windows process id); OBJECT_*: 0
-    int64_t handle;    // IMPORT: the handle in the source (fd number, HANDLE value); OBJECT_*: the key
-    uint64_t reserved; // zero; OBJECT_NEW: the object's capacity
+    int64_t process;   // IMPORT: the source's host process (Linux pid, Windows process id)
+    int64_t handle;    // IMPORT: the handle in the source (fd number, HANDLE value)
+    uint64_t reserved; // zero
 } KernelBrokerRequest;  // 32 bytes
 
 typedef struct {
@@ -181,22 +204,6 @@ operation and reserved fields (-EINVAL), checks the requester (`host->member`), 
 process (`host->member`) and calls `host->import`. The host part of a broker is then only its
 transport, its membership test and its import primitive. A request with an unknown operation is
 answered -ENOSYS, so newer members can probe older brokers.
-
-**Memory objects.** The bytes of the instance's tmpfs files (`/dev/shm`, and Windows' `/tmp` and
-root tmpfs; core/fs/tmpfs.h, 03-files.md "tmpfs") are host memory objects (core/host_memory.h): a
-memfd on Linux (a deleted temporary file where there is none), a pagefile-backed section made with
-`SEC_RESERVE` on Windows, a deleted temporary file on macOS. They must outlive the process that
-made them, and every member must be able to open them by name, so the broker keeps them: the
-members' records in the shared tmpfs store (`KernelInstanceShared.tmpfs`) name an object by a key,
-`OBJECT_NEW` makes the object of a key and opens it in the requester, `OBJECT_OPEN` opens the kept
-object of a key in the requester (each member opens a key once and keeps the handle and a view,
-until the store says the key was dropped), and `OBJECT_DROP` closes the broker's handle (members'
-handles and mappings keep the object alive, as an unlinked file's mapping does on Linux). The broker
-makes the object with `host_memory_create` and gives it to the requester with its host's `give`
-callback, the same transfer `import` makes (`dup` then `SCM_RIGHTS` on Linux, `DuplicateHandle`
-into the requester on Windows); `KernelBrokerObjects` is its table. Members reach this through
-`Instance.memory_object` (`linux_broker_object`, `windows_broker_object`). A worker without a broker
-(macOS, Windows ARM64) keeps a store of its own and makes its objects itself.
 
 | Host | Request travels as | Reply travels as |
 | --- | --- | --- |
@@ -324,6 +331,19 @@ code in `si_errno` and the guest pid, status and times in their own fields (`not
 path serves guest subreapers. On Windows every `SIGCHLD` already goes to the parent's mailbox
 (`windows_signal_post_to`), whoever reports.
 
+A zombie becomes waitable only once its parent's `SIGCHLD` has gone out
+(`KERNEL_PID_NOTICE_PENDING`, core/process_table.h), and a Windows wait that returns a child
+first drains its own mailbox (`KernelProcessTableHost.receive`), so the signal is pending by the
+time the wait returns, as on Linux.
+
+On Linux, a reporter reaps a member that ended only once the member's keeper has walked the
+robust futex lists it left (`linux_reap_child`, `kernel_instance_process_ending`;
+linux/host_process.h). The keeper is a host process in the worker's address space (clone with
+`CLONE_VM`), so the worker's memory outlives a `SIGKILL`; a zombie's memory is gone even to a
+parent that waits with `WNOWAIT`, so `process_vm_readv` from the broker cannot stand in. The
+broker adopts and reaps the keepers as it does any orphan; their deaths change nothing in the
+table.
+
 ## 8. The broker's view of instance memory
 
 On Linux and Windows the broker creates and formats `KernelInstanceShared` before the first
@@ -402,7 +422,6 @@ In order of value; none of it is in this work:
 
 | Service | Now | In the broker |
 | --- | --- | --- |
-| `SCM_RIGHTS` for `AF_UNIX` on the Linux worker | missing (no `AF_UNIX` there, 90-known-defects.md) | `import_handle` for each descriptor of a message, the sender's pid and host fd recorded with the message in instance memory |
 | Snapshot coordination | one process, the worker's own control thread | section 9 |
 | Egress credentials | in every worker's memory (90-known-defects.md, "Credentials in the worker's memory") | the broker relays the SOCKS5 handshake, or hands members connected sockets: the credentials never enter a member |
 | Published ports | the first process applies `ELFRUN_PUBLISH` before its first fork | the broker, which formats the loopback table, applies them, as launcher configuration of the instance |

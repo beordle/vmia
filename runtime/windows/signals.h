@@ -21,6 +21,11 @@
 // the mailbox cannot be made.
 int windows_signals_init(KernelProcess *process, const KernelBlockHooks *block);
 
+// Hands the kernel, from the calling thread, what other processes sent this one and the mailbox
+// still holds, as the mailbox's thread would: once it returns, every signal sent to this process
+// before the call is pending in it. Nothing without a mailbox (the broker).
+void windows_signals_receive(void);
+
 // The names of what the instance's processes share by name (the mailboxes here, the process
 // table's events, windows/children.h): NAME in the namespace the prefix begins. A worker's is
 // "Local\", which Windows puts in the namespace of the worker's AppContainer; the broker, which

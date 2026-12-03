@@ -8,9 +8,7 @@
 #include "darwin_guest.h"
 #include "darwin_file.h"
 #include "fd_events.h"
-#include "guest_code.h"
 #include "guest_futex.h"
-#include "guest_jit.h"
 #include "instance_jobs.h"
 #include "proxy_fs.h"
 #include "unix_message.h"
@@ -669,27 +667,21 @@ static int copy_guest_value(uint64_t address, void *value, size_t size, int writ
     return 0;
 }
 
-// The shadow engine runs guest code only from translations; the native engine executes it in place.
-static int is_translated_memory(void) {
-    return exec_hooks()->translates_all;
-}
-
+// The engine runs guest code only from translations (fixed_native.c): executable guest memory is
+// data it reads.
 static int darwin_protection(uint64_t protection) {
     int result = 0;
-    if ((protection & 1) || ((protection & 4) && is_translated_memory())) result |= PROT_READ;
+    if (protection & 5) result |= PROT_READ;
     if (protection & 2) result |= PROT_WRITE;
     return result;
 }
 
 static unsigned guest_permissions(uint64_t protection) {
     return ((protection & 1) ? GUEST_READ : 0) | ((protection & 2) ? GUEST_WRITE : 0) |
-           ((protection & 4) ? GUEST_EXEC | (is_translated_memory() ? 0 : GUEST_SHADOW_EXEC) : 0);
+           ((protection & 4) ? GUEST_EXEC : 0);
 }
 
-static int can_protect(uint64_t protection) {
-    return !(protection & ~UINT64_C(7)) &&
-           (!(protection & 4) || is_translated_memory() || ((protection & 1) && guest_code_available()));
-}
+static int can_protect(uint64_t protection) { return !(protection & ~UINT64_C(7)); }
 
 enum MemoryChange { MEMORY_PROTECT, MEMORY_UNMAP, MEMORY_REPLACE, MEMORY_REPLACE_SHARED };
 static int64_t change_guest_memory(uint64_t start, uint64_t size, uint64_t protection, enum MemoryChange change,
@@ -720,7 +712,6 @@ static int64_t map_guest(const uint64_t args[6]) {
     if (!can_protect(args[2])) return -LINUX_EINVAL;
     if ((args[5] & mask) || args[5] > INT64_MAX) return -LINUX_EINVAL;
 
-    int translated = is_translated_memory();
     if (!is_anon) {
         const GuestFdResource *res = guest_fd_get(&task.files, (int)(uint32_t)args[4]);
         if (!res) return -LINUX_EBADF;
@@ -737,7 +728,6 @@ static int64_t map_guest(const uint64_t args[6]) {
             object_access = res->ops->get_flags(res->metadata) & O_ACCMODE;
         }
         if (fd < 0) return -LINUX_ENODEV;
-        if (is_shared && guest_jit_backing_fd(fd)) return guest_jit_map(task.memory, fd, args);
         struct stat info;
         if (fstat(fd, &info)) return -darwin_linux_errno(errno);
         if (!S_ISREG(info.st_mode)) return -LINUX_ENODEV;
@@ -762,7 +752,6 @@ static int64_t map_guest(const uint64_t args[6]) {
     } else {
         if (is_fixed || is_fixed_noreplace) {
             if (is_fixed_noreplace && !mm_range_free(task.memory, args[0], size)) return -LINUX_EEXIST;
-            if (((args[2] & 4u) && !translated) || guest_jit_overlaps(args[0], size)) return -LINUX_EACCES;
             enum MemoryChange mc = is_shared ? MEMORY_REPLACE_SHARED : MEMORY_REPLACE;
             int64_t result = change_guest_memory(args[0], size, args[2], mc, -1, 0);
             return result ? result : (int64_t)args[0];
@@ -774,11 +763,13 @@ static int64_t map_guest(const uint64_t args[6]) {
     GuestRegion *regions = realloc(task.memory->regions, (task.memory->region_count + 1) * sizeof(*regions));
     if (!regions) return -LINUX_ENOMEM;
     task.memory->regions = regions;
-    void *hint = translated && is_anon ? (void *)(uintptr_t)args[0] : NULL;
+    void *hint = is_anon ? (void *)(uintptr_t)args[0] : NULL;
     void *address = mmap(hint, size, darwin_protection(args[2]), flags, fd, is_anon ? 0 : (off_t)args[5]);
     if (address == MAP_FAILED) return -darwin_linux_errno(errno);
-    unsigned permissions = guest_permissions(args[2]) | (is_anon ? GUEST_ANONYMOUS : 0);
+    unsigned permissions = guest_permissions(args[2]) | (is_anon ? GUEST_ANONYMOUS : 0) | (is_shared ? GUEST_SHARED : 0);
     regions[task.memory->region_count++] = (GuestRegion){.start = {(uintptr_t)address}, .size = size, .permissions = permissions};
+    // A new view of a shared object can write code the engine translated from another view.
+    if (is_shared) exec_invalidate((uintptr_t)address, size);
     return (intptr_t)address;
 }
 
@@ -793,7 +784,6 @@ static int64_t change_guest_memory(uint64_t start, uint64_t size, uint64_t prote
     uint64_t end = start + size;
     if (start < task.image_base + task.image_size && task.image_base < end) {
         if (change != MEMORY_PROTECT) return -22;
-        if (guest_jit_active()) return -13;
     }
     int is_replace = (change == MEMORY_REPLACE || change == MEMORY_REPLACE_SHARED);
     GuestMemory without_stack = *task.memory;
@@ -813,7 +803,6 @@ static int64_t change_guest_memory(uint64_t start, uint64_t size, uint64_t prote
     GuestRegion *updated = malloc((count + 3) * sizeof(*updated));
     if (!updated) return -12;
     size_t used = 0;
-    int translated = is_translated_memory();
     for (size_t index = 0; index < count; ++index) {
         GuestRegion region = task.memory->regions[index];
         uint64_t low = region.start.value, high = low + region.size;
@@ -821,24 +810,19 @@ static int64_t change_guest_memory(uint64_t start, uint64_t size, uint64_t prote
             updated[used++] = region;
             continue;
         }
-        if ((is_replace && file < 0 && !translated && !(region.permissions & GUEST_ANONYMOUS)) ||
-            (!translated && (region.permissions & GUEST_EXEC) &&
-             !(region.permissions & GUEST_SHADOW_EXEC)) ||
-            (!translated && (protection & 4) && !(region.permissions & GUEST_ANONYMOUS))) {
-            free(updated);
-            return -13;
-        }
         uint64_t from = low > start ? low : start;
         uint64_t to = high < end ? high : end;
         if (low < from) updated[used++] = (GuestRegion){.start = {low}, .size = from - low, .permissions = region.permissions};
         if (change == MEMORY_PROTECT) {
-            unsigned anonymous = region.permissions & GUEST_ANONYMOUS;
-            updated[used++] = (GuestRegion){.start = {from}, .size = to - from, .permissions = guest_permissions(protection) | anonymous};
+            unsigned kind = region.permissions & (GUEST_ANONYMOUS | GUEST_SHARED);
+            updated[used++] = (GuestRegion){.start = {from}, .size = to - from, .permissions = guest_permissions(protection) | kind};
         }
         if (high > to) updated[used++] = (GuestRegion){.start = {to}, .size = high - to, .permissions = region.permissions};
     }
     if (is_replace) {
-        updated[used++] = (GuestRegion){.start = {start}, .size = size, .permissions = guest_permissions(protection) | (file < 0 ? GUEST_ANONYMOUS : 0)};
+        updated[used++] = (GuestRegion){.start = {start}, .size = size,
+                                        .permissions = guest_permissions(protection) | (file < 0 ? GUEST_ANONYMOUS : 0) |
+                                                       (change == MEMORY_REPLACE_SHARED ? GUEST_SHARED : 0)};
     }
     void *address = guest_memory_data(task.memory, start);
     exec_invalidate(start, size);
@@ -869,8 +853,7 @@ static int64_t mremap_guest(const uint64_t args[6]) {
     int err = mm_validate_mremap(task.memory, old_addr, old_size, new_size, flags, new_addr,
                                  &a_old, &a_new, &perms);
     if (err) return err;
-    if ((old_addr < task.image_base + task.image_size && task.image_base < old_addr + a_old) ||
-        guest_jit_overlaps(old_addr, a_old))
+    if (old_addr < task.image_base + task.image_size && task.image_base < old_addr + a_old)
         return -LINUX_EINVAL;
 
     unsigned prot = mm_linux_prot_from_perms(perms);
@@ -911,8 +894,7 @@ static int64_t mremap_guest(const uint64_t args[6]) {
     uint64_t copy_len = a_old < a_new ? a_old : a_new;
     void *dest_ptr = MAP_FAILED;
     if (fixed) {
-        if ((new_addr < task.image_base + task.image_size && task.image_base < new_addr + a_new) ||
-            guest_jit_overlaps(new_addr, a_new))
+        if (new_addr < task.image_base + task.image_size && task.image_base < new_addr + a_new)
             return -LINUX_EINVAL;
         if (task.memory->stack.size &&
             new_addr < task.memory->stack.start.value + task.memory->stack.size &&
@@ -1013,8 +995,7 @@ static int64_t guest_madvise(uint64_t start, uint64_t size, uint64_t advice) {
         if (low >= end || high <= start) continue;
         uint64_t from = low > start ? low : start;
         uint64_t to = high < end ? high : end;
-        unsigned read = GUEST_READ | (is_translated_memory() ? GUEST_EXEC : 0);
-        int protection = (region.permissions & read ? PROT_READ : 0) |
+        int protection = (region.permissions & (GUEST_READ | GUEST_EXEC) ? PROT_READ : 0) |
                          (region.permissions & GUEST_WRITE ? PROT_WRITE : 0);
         // The range is private anonymous memory owned by this worker. Replace
         // it with zero-fill pages while preserving its existing access rights.
@@ -1323,17 +1304,10 @@ static int64_t operation(KernelTask *kernel_task, GuestOperation op, const uint6
     case GUEST_MMAP: return map_guest(args);
     case GUEST_MADVISE: return guest_madvise(args[0], args[1], args[2]);
     case GUEST_MINCORE: return guest_mincore(args[0], args[1], args[2]);
-    case GUEST_MPROTECT:
-        if (guest_jit_overlaps(args[0], args[1])) return -13;
-        return change_guest_memory(args[0], args[1], args[2], MEMORY_PROTECT, -1, 0);
-    case GUEST_MUNMAP:
-        if (guest_jit_overlaps(args[0], args[1])) return guest_jit_unmap(task.memory, args[0], args[1]);
-        return change_guest_memory(args[0], args[1], 0, MEMORY_UNMAP, -1, 0);
+    case GUEST_MPROTECT: return change_guest_memory(args[0], args[1], args[2], MEMORY_PROTECT, -1, 0);
+    case GUEST_MUNMAP: return change_guest_memory(args[0], args[1], 0, MEMORY_UNMAP, -1, 0);
     case GUEST_MREMAP: return mremap_guest(args);
-    case GUEST_MEMFD_CREATE: {
-        int r = guest_jit_memfd(&task.files, task.memory, args[0], args[1]);
-        return r != -LINUX_ENOSYS ? r : memfd_create_guest(args[0], args[1]);
-    }
+    case GUEST_MEMFD_CREATE: return memfd_create_guest(args[0], args[1]);
     case GUEST_GETPID: return getpid();
     case GUEST_GETPPID:
         if (!task.in_instance) return getpid() == task.initial_pid ? 1 : getppid();

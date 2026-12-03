@@ -1,6 +1,6 @@
 #!/bin/sh
 # Snapshots that cross hosts (runtime/refactor/11-snapshot.md, "跨主机迁移"): a guest frozen by
-# the Linux x86-64 worker goes on in the Windows x64 shadow worker under wine, and one frozen there
+# the Linux x86-64 worker goes on in the Windows x64 worker under wine, and one frozen there
 # goes on in the Linux worker, with its count, its monotonic clock, its pid and tids, its pipes,
 # eventfd, timerfd, epoll instance and a thread blocked in read(), and a signal handler it was in,
 # whose frame keeps the layout of the CPU model it was saved with; and the fake-ip names it
@@ -10,7 +10,7 @@
 #   sh tests/migrate/run.sh OUT_DIR
 #
 # Needs an x86-64 Linux host, wine, and zig (ZIG, default: zig on PATH) for the workers and the
-# guest program. The Windows worker is the engine-test build (windows/build_x86_64_shadow.sh
+# guest program. The Windows worker is the engine-test build (windows/build_x86_64.sh
 # --engine-test), which runs the guest without an AppContainer: wine has none.
 #
 # Environment:
@@ -37,7 +37,7 @@ wine=$(command -v "${WINE:-wine}") || { printf 'migrate: wine not found; set WIN
 prefix=${WINEPREFIX:-$out/wineprefix}
 
 sh "$runtime/linux/build.sh" "$out/linux" >"$out/build-linux.log" 2>&1 || { tail -n 30 "$out/build-linux.log" >&2; exit 1; }
-sh "$runtime/windows/build_x86_64_shadow.sh" "$out/windows" --zig "$zig" --engine-test >"$out/build-windows.log" 2>&1 ||
+sh "$runtime/windows/build_x86_64.sh" "$out/windows" --zig "$zig" --engine-test >"$out/build-windows.log" 2>&1 ||
     { tail -n 30 "$out/build-windows.log" >&2; exit 1; }
 # Position-independent: the Windows worker's guest addresses are all in its arena, which a
 # fixed-address program's are not.
@@ -55,7 +55,7 @@ trap 'rm -rf "$guest_dir"' EXIT
 linux_worker=$out/linux/elfrun-linux
 # Wine sees the Linux file system as drive Z:.
 windows_path() { printf 'Z:%s' "$1" | tr / '\\'; }
-windows_worker=$(windows_path "$out/windows/elfrun-shadow-engine-test.exe")
+windows_worker=$(windows_path "$out/windows/elfrun-engine-test.exe")
 on_wine() { env -i HOME="$HOME" PATH=/usr/bin:/bin WINEPREFIX="$prefix" WINEDEBUG=-all "$wine" "$windows_worker" "$@"; }
 
 passed=0
@@ -137,7 +137,7 @@ check_counter() { # name
 check_state() { # name
     for line in 'thread read 9: unblocked' 'pipe held 10: held bytes' 'epoll 1 0x5eed' 'eventfd 7' 'timerfd fired' \
             'hostname continued' 'socket reset, port free' \
-            'shared kept' 'shared after fork' 'robust list kept' PASSED; do
+            'signalfd 12' 'directory kept' 'shared kept' 'shared after fork' 'robust list kept' PASSED; do
         if ! grep -qx -- "$line" "$out/$1.out"; then
             fail_case "$1" "no line \"$line\""
             return

@@ -76,27 +76,6 @@ static int sleep_ns(int64_t duration_ns, const KernelBlockHooks *hooks, int64_t 
     return result;
 }
 
-static int windows_nanosleep_ns(int64_t duration_ns, const KernelBlockHooks *hooks) {
-    int64_t left;
-    return sleep_ns(duration_ns, hooks, &left);
-}
-
-static void windows_yield(void) {
-    SwitchToThread();
-}
-
-static int64_t windows_pid(void) {
-    return (int64_t)GetCurrentProcessId();
-}
-
-const HostHal windows_host_hal = {
-    .sample_clock = windows_sample_clock,
-    .get_random   = windows_get_random,
-    .nanosleep_ns = windows_nanosleep_ns,
-    .yield_thread = windows_yield,
-    .host_pid     = windows_pid,
-};
-
 // The guest timespec at `address` in nanoseconds: 0, or a negative Linux errno.
 static int read_timespec(const GuestMemory *memory, uint64_t address, int64_t *ns) {
     int64_t ts[2];
@@ -149,48 +128,4 @@ int64_t windows_kernel_fd_rw(const GuestMemory *memory, GuestFdResource resource
     void *buf = guest_memory_data(memory, start.value);
     return writing ? kernel_file_write(resource, buf, size, hooks)
                    : kernel_file_read(resource, buf, size, hooks);
-}
-
-int64_t windows_kernel_fd_iov(const GuestMemory *memory, GuestFdResource resource,
-                              const GuestIOVec *vectors, size_t count, int writing,
-                              const KernelBlockHooks *hooks) {
-    int64_t total = 0;
-    for (size_t i = 0; i < count; ++i) {
-        if (!vectors[i].length) continue;
-        // Only block on the first chunk; subsequent chunks return partial progress if EAGAIN.
-        int64_t n = windows_kernel_fd_rw(memory, resource, vectors[i].base,
-                                         (size_t)vectors[i].length, writing, total == 0 ? hooks : NULL);
-        if (n < 0) return total ? total : n;
-        total += n;
-        if ((uint64_t)n < vectors[i].length) break;
-    }
-    return total;
-}
-
-int64_t windows_kernel_fd_fcntl(GuestFdResource resource, unsigned command, uint64_t value) {
-    if (resource.kind != GUEST_FILE_KERNEL || !resource.ops) return -LINUX_EINVAL;
-    if (command == 3) return resource.ops->get_flags ? resource.ops->get_flags(resource.metadata) : 0;
-    if (command == 4) return resource.ops->set_flags ? resource.ops->set_flags(resource.metadata, (unsigned)value) : -LINUX_EINVAL;
-    return -LINUX_EINVAL;
-}
-
-int64_t windows_kernel_fd_ioctl(const GuestMemory *memory, GuestFdResource resource,
-                                uint32_t req, uint64_t arg_addr) {
-    if (resource.kind != GUEST_FILE_KERNEL || !resource.ops) return -LINUX_ENOTTY;
-    if (req == KERNEL_FIONBIO) {
-        int setting = 0;
-        if (guest_memory_prefix(memory, (GuestAddress){arg_addr}, sizeof(setting), GUEST_READ) != sizeof(setting))
-            return -LINUX_EFAULT;
-        memcpy(&setting, guest_memory_data(memory, arg_addr), sizeof(setting));
-        return windows_kernel_fd_fcntl(resource, 4, setting ? KOPEN_NONBLOCK : 0);
-    }
-    if (req == KERNEL_FIONREAD && resource.ops->ioctl) {
-        int32_t avail = 0;
-        if (guest_memory_prefix(memory, (GuestAddress){arg_addr}, sizeof(avail), GUEST_WRITE) != sizeof(avail))
-            return -LINUX_EFAULT;
-        int64_t rc = resource.ops->ioctl(resource.metadata, req, &avail);
-        if (rc == 0) memcpy(guest_memory_data(memory, arg_addr), &avail, sizeof(avail));
-        return rc;
-    }
-    return -LINUX_ENOTTY;
 }

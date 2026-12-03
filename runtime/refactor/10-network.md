@@ -506,7 +506,8 @@ Egress:
   be of a family the socket can reach.
 - UDP associations are made synchronously (above). FRAG ≠ 0 datagrams are dropped.
 - A failed proxied TCP connection replaces the host socket; options set before are lost.
-- The Linux worker has no `AF_UNIX` sockets (its `GuestSockets` has no `local_path`).
+- `AF_UNIX` sockets are the instance's own on the Linux and Windows workers, in its shared
+  memory, named in the guest's mounts (14-unix-sockets.md); macOS still uses host sockets.
 - macOS is not wired: its event layer (kqueue, `macos/`) waits on host descriptors without
   `guest_socket_poll`, so readiness would not follow the handshake. It needs the same two calls
   `host/posix/host_events.c` uses before the setting can be accepted there.

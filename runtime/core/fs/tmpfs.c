@@ -97,9 +97,11 @@ static uint32_t root_of(const KernelTmpFs *fs) { return mount_of(fs)->root; }
 static int is_type(const Node *node, uint32_t type) { return (node->mode & MODE_TYPE) == type; }
 static int is_directory(const Node *node) { return is_type(node, MODE_DIRECTORY); }
 
-// The instance's broker makes the objects, when the store is the instance's.
+// The instance's broker holds the objects, when the store is the instance's: a node's object is
+// then the id of the broker's hold of it (Instance.hold_handle), which any process fetches.
 static int objects_shared(const KernelTmpFs *fs) {
-    return fs->table && fs->instance && fs->instance->memory_object;
+    return fs->table && fs->instance && fs->instance->hold_handle && fs->instance->fetch_handle &&
+           fs->instance->release_handle;
 }
 
 // ---- The lock, and this process's handles and views ----------------------------------------------
@@ -158,8 +160,7 @@ static void drop_object(KernelTmpFs *fs, uint32_t index, uint64_t key) {
     TmpCached *slot = fs->cache && index <= fs->cache->high ? &fs->cache->slots[index - 1] : NULL;
     if (slot && slot->object == key) release_slot(slot);
     if (objects_shared(fs)) {
-        int64_t none;
-        fs->instance->memory_object(fs->instance, KERNEL_OBJECT_DROP, key, 0, &none);
+        fs->instance->release_handle(fs->instance, (int64_t)key);
         dropped(fs);
     }
 }
@@ -175,8 +176,8 @@ static int handle_of(KernelTmpFs *fs, uint32_t index, TmpCached **out) {
         // Another process made it: a store of this process's own has none it did not make.
         if (!objects_shared(fs)) return -LINUX_EIO;
         int64_t handle;
-        int error = fs->instance->memory_object(fs->instance, KERNEL_OBJECT_OPEN, node->object, 0, &handle);
-        if (error) return error == -LINUX_ENOENT ? -LINUX_EIO : error;
+        int error = fs->instance->fetch_handle(fs->instance, (int64_t)node->object, 0, &handle);
+        if (error) return error == -LINUX_EBADF ? -LINUX_EIO : error;
         slot->object = node->object;
         slot->handle = handle;
     }
@@ -215,11 +216,17 @@ static int new_object(KernelTmpFs *fs, uint32_t index, uint64_t size) {
     uint64_t want = size < CAPACITY_MIN ? CAPACITY_MIN : size;
     // Twice what it needs, where the host fixes the capacity: a file that keeps growing moves seldom.
     if (want <= UINT64_MAX / 2) want *= 2;
-    uint64_t key = ++fs->store->next_object, capacity = host_memory_capacity(want);
-    int64_t handle;
-    int error = objects_shared(fs) ? fs->instance->memory_object(fs->instance, KERNEL_OBJECT_NEW, key, want, &handle)
-                                   : host_memory_create(want, &handle);
+    uint64_t key = 0, capacity = host_memory_capacity(want);
+    int64_t handle, id;
+    int error = host_memory_create(want, &handle);
     if (error) return error == -LINUX_ENOMEM ? -LINUX_ENOSPC : error;
+    // The broker keeps a copy, which outlives this process; its hold's id names the object.
+    if (!objects_shared(fs)) key = ++fs->store->next_object;
+    else if (!(error = fs->instance->hold_handle(fs->instance, handle, &id))) key = (uint64_t)id;
+    if (error) {
+        host_memory_close(handle);
+        return error == -LINUX_ENOBUFS ? -LINUX_ENOSPC : error;
+    }
     TmpCached fresh = {.object = key, .handle = handle};
     if (size) {
         fresh.length = view_length(capacity, size);
@@ -232,10 +239,7 @@ static int new_object(KernelTmpFs *fs, uint32_t index, uint64_t size) {
     TmpCached *slot = error ? NULL : cached(fs, index);
     if (!slot) {
         release_slot(&fresh);
-        if (objects_shared(fs)) {
-            int64_t none;
-            fs->instance->memory_object(fs->instance, KERNEL_OBJECT_DROP, key, 0, &none);
-        }
+        if (objects_shared(fs)) fs->instance->release_handle(fs->instance, (int64_t)key);
         return error ? error : -LINUX_ENOMEM;
     }
     if (node->object) drop_object(fs, index, node->object);

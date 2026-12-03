@@ -39,6 +39,7 @@ static struct {
     SRWLOCK lock;                      // members
     Member *members;
     size_t count, capacity;
+    KernelBrokerHolds holds;           // HOLD's handles, the broker's own copies
 } broker = {.lock = SRWLOCK_INIT};
 
 // One member's connection: the process at its other end.
@@ -196,20 +197,43 @@ static int import(void *context, int64_t requester, int64_t source, int64_t hand
     return 0;
 }
 
-// OBJECT_NEW and OBJECT_OPEN: the broker's section goes into the requester, as an import does.
-static int give(void *context, int64_t requester, int64_t kept, int64_t *out) {
+// HOLD: the broker's own copy of the requester's handle.
+static int take(void *context, int64_t requester, int64_t handle, int64_t received, int64_t *own) {
+    const Connection *connection = context;
+    (void)received;
+    if (!connection->requester || GetProcessId(connection->requester) != (DWORD)requester) return -LINUX_EPERM;
+    HANDLE copy = NULL;
+    if (!DuplicateHandle(connection->requester, (HANDLE)(uintptr_t)handle, GetCurrentProcess(), &copy, 0, FALSE,
+                         DUPLICATE_SAME_ACCESS))
+        return (int)linux_error(GetLastError());
+    *own = (int64_t)(uintptr_t)copy;
+    return 0;
+}
+
+// FETCH: a copy in the requester, as IMPORT's.
+static int give(void *context, int64_t requester, int64_t own, int64_t *out) {
     const Connection *connection = context;
     if (!connection->requester || GetProcessId(connection->requester) != (DWORD)requester) return -LINUX_EPERM;
     HANDLE copy = NULL;
-    if (!DuplicateHandle(GetCurrentProcess(), (HANDLE)(uintptr_t)kept, connection->requester, &copy, 0, FALSE,
+    if (!DuplicateHandle(GetCurrentProcess(), (HANDLE)(uintptr_t)own, connection->requester, &copy, 0, FALSE,
                          DUPLICATE_SAME_ACCESS))
         return (int)linux_error(GetLastError());
     *out = (int64_t)(uintptr_t)copy;
     return 0;
 }
 
-static KernelBrokerObjects objects;
-static const KernelBrokerHost host = {.member = member, .import = import, .give = give, .objects = &objects};
+static void drop(void *context, int64_t own) {
+    (void)context;
+    CloseHandle((HANDLE)(uintptr_t)own);
+}
+
+static const KernelBrokerHost host = {.member = member, .import = import, .take = take, .give = give, .drop = drop};
+
+// What the broker's own view of the instance lets go of (a dead member's queued messages).
+static int release_own(Instance *instance, int64_t id) {
+    (void)instance;
+    return kernel_broker_hold_release(&broker.holds, &host, NULL, id);
+}
 
 // Serves one connection until its member closes it.
 static DWORD WINAPI serve_connection(void *argument) {
@@ -231,7 +255,7 @@ static DWORD WINAPI serve_connection(void *argument) {
         }
         KernelBrokerReply reply;
         int64_t handle;
-        kernel_broker_serve(&host, &connection, pid, message, size, &reply, &handle);
+        kernel_broker_serve(&host, &connection, &broker.holds, pid, message, size, -1, &reply, &handle);
         DWORD written;
         if (!WriteFile(connection.pipe, &reply, sizeof(reply), &written, NULL)) break;
     }
@@ -322,15 +346,15 @@ DWORD windows_broker_open(PSID sandbox) {
     JOBOBJECT_ASSOCIATE_COMPLETION_PORT port = {.CompletionKey = broker.job, .CompletionPort = broker.port};
     if (!SetInformationJobObject(broker.job, JobObjectAssociateCompletionPortInformation, &port, sizeof(port)))
         return GetLastError();
-    kernel_broker_objects_init(&objects);
     SECURITY_ATTRIBUTES inherit = {sizeof(inherit), NULL, TRUE};
     broker.section = CreateFileMappingW(INVALID_HANDLE_VALUE, &inherit, PAGE_READWRITE, 0,
                                         sizeof(KernelInstanceShared), NULL);
     if (!broker.section) return GetLastError();
     KernelInstanceShared *shared = MapViewOfFile(broker.section, FILE_MAP_WRITE, 0, 0, sizeof(KernelInstanceShared));
     if (!shared) return GetLastError();
-    if (kernel_local_instance_init(&broker.instance, shared, 1, windows_process_table_host(), NULL))
+    if (kernel_local_instance_init(&broker.instance, shared, 1, windows_process_table_host(), kernel_wake_host(), NULL))
         return ERROR_INVALID_DATA;
+    broker.instance.instance.release_handle = release_own;
 
     unsigned char random[16];
     if (BCryptGenRandom(NULL, random, sizeof(random), BCRYPT_USE_SYSTEM_PREFERRED_RNG)) return ERROR_GEN_FAILURE;
@@ -411,25 +435,34 @@ static int call(const KernelBrokerRequest *request, KernelBrokerReply *reply) {
     return ok ? 0 : -LINUX_EIO;
 }
 
-int windows_broker_object(Instance *instance, KernelObjectOperation operation, uint64_t key, uint64_t capacity,
-                          int64_t *out) {
+int windows_broker_hold(Instance *instance, int64_t handle, int64_t *id) {
     (void)instance;
-    *out = -1;
-    static const uint16_t operations[] = {
-        [KERNEL_OBJECT_NEW] = KERNEL_BROKER_OBJECT_NEW,
-        [KERNEL_OBJECT_OPEN] = KERNEL_BROKER_OBJECT_OPEN,
-        [KERNEL_OBJECT_DROP] = KERNEL_BROKER_OBJECT_DROP,
-    };
-    if (operation < KERNEL_OBJECT_NEW || operation > KERNEL_OBJECT_DROP || !key || key > INT64_MAX)
-        return -LINUX_EINVAL;
-    KernelBrokerRequest request = kernel_broker_request(operations[operation], 0, (int64_t)key);
-    request.reserved = operation == KERNEL_OBJECT_NEW ? capacity : 0;
+    KernelBrokerRequest request = kernel_broker_request(KERNEL_BROKER_HOLD, GetCurrentProcessId(), handle);
     KernelBrokerReply reply;
     int error = call(&request, &reply);
     if (error) return error;
-    if (reply.error) return reply.error;
-    if (operation != KERNEL_OBJECT_DROP) *out = reply.handle;
-    return 0;
+    if (!reply.error) *id = reply.handle;
+    return reply.error;
+}
+
+int windows_broker_fetch(Instance *instance, int64_t id, int release, int64_t *out) {
+    (void)instance;
+    *out = -1;
+    KernelBrokerRequest request = kernel_broker_request(KERNEL_BROKER_FETCH, GetCurrentProcessId(), id);
+    request.reserved = release ? KERNEL_BROKER_FETCH_RELEASE : 0;
+    KernelBrokerReply reply;
+    int error = call(&request, &reply);
+    if (error) return error;
+    if (!reply.error) *out = reply.handle;
+    return reply.error;
+}
+
+int windows_broker_release(Instance *instance, int64_t id) {
+    (void)instance;
+    KernelBrokerRequest request = kernel_broker_request(KERNEL_BROKER_RELEASE, GetCurrentProcessId(), id);
+    KernelBrokerReply reply;
+    int error = call(&request, &reply);
+    return error ? error : reply.error;
 }
 
 int windows_broker_import(Instance *instance, int32_t from, int64_t handle, int64_t *out) {

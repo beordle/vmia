@@ -41,8 +41,6 @@ static const char *const exemptions[][2] = {
     {"core/netlink.c:netlink_ops", "replies are made per request from the host's state, so a copy answers alike"},
     {"core/pipe.c:pipe_ops", "the in-memory pipe (tmpfs FIFOs, socketpair-less hosts); guest pipes of forking "
                              "workers are host pipes (decision D2, 7.3)"},
-    {"core/pipe.c:pair_ops", "the in-memory socketpair of the Windows worker, which its fork child does not "
-                             "inherit (7.3)"},
 };
 
 enum { EXEMPTIONS = sizeof(exemptions) / sizeof(exemptions[0]) };

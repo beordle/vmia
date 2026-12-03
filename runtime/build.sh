@@ -1,8 +1,8 @@
 #!/bin/sh
 set -eu
 
-if [ "$#" -lt 1 ] || [ "$#" -gt 2 ]; then
-    printf '%s\n' 'usage: sh runtime/build.sh BUILD_DIRECTORY [ALPINE_ROOTFS]' >&2
+if [ "$#" -ne 1 ]; then
+    printf '%s\n' 'usage: sh runtime/build.sh BUILD_DIRECTORY' >&2
     exit 2
 fi
 if [ "$(uname -s)" != Darwin ] || [ "$(uname -m)" != arm64 ]; then
@@ -16,44 +16,6 @@ build_dir=$(CDPATH= cd -- "$1" && pwd)
 bundle="$build_dir/ELFRuntimeWorker.app"
 mkdir -p "$bundle/Contents/MacOS"
 cp "$source_dir/macos/Info.plist" "$bundle/Contents/Info.plist"
-if [ "$#" -eq 2 ]; then
-    rootfs=$2
-    fixture_define=
-    set -- --alpine-profile "$rootfs"
-    if [ -n "${ELFRUN_MUSL_FIXTURES:-}" ]; then
-        set -- "$@" "$ELFRUN_MUSL_FIXTURES"
-        fixture_define=-DELF_RUNTIME_MUSL_FIXTURES
-    fi
-    if [ -n "${ELFRUN_MUSL_TEST_ELF:-}" ]; then
-        set -- "$@" --test-elf "$ELFRUN_MUSL_TEST_ELF"
-        fixture_define=-DELF_RUNTIME_MUSL_FIXTURES
-    fi
-    python3 "$source_dir/macos/rewrite_x18.py" "$@" >"$build_dir/alpine_profile.h"
-    set -- -DELF_RUNTIME_ALPINE ${fixture_define:+"$fixture_define"} -I "$build_dir"
-    if [ "${ELFRUN_ALPINE_NODE_PROFILE:-0}" = 1 ]; then
-        python3 "$source_dir/macos/rewrite_x18.py" --node-profile "$rootfs" >"$build_dir/node_profile.h"
-        set -- "$@" -DELF_RUNTIME_NODE
-    fi
-    if [ "${ELFRUN_ALPINE_PYTHON_PROFILE:-0}" = 1 ]; then
-        python3 "$source_dir/macos/rewrite_x18.py" --python-profile "$rootfs" >"$build_dir/python_profile.h"
-        set -- "$@" -DELF_RUNTIME_PYTHON
-    fi
-    if [ "${ELFRUN_ALPINE_CLI_PROFILE:-0}" = 1 ]; then
-        python3 "$source_dir/macos/rewrite_x18.py" --cli-profile "$rootfs" >"$build_dir/cli_profile.h"
-        set -- "$@" -DELF_RUNTIME_CLI_TOOLS
-    fi
-    if [ "${ELFRUN_ALPINE_INSTALL_TOOLS:-0}" = 1 ]; then
-        python3 "$source_dir/macos/rewrite_x18.py" --install-tools-profile "$rootfs" >"$build_dir/install_tools_profile.h"
-        set -- "$@" -DELF_RUNTIME_INSTALL_TOOLS
-        if [ -f "$rootfs/usr/bin/zstd" ]; then set -- "$@" -DELF_RUNTIME_INSTALL_ZSTD; fi
-    fi
-else
-    set --
-fi
-if [ "${ELFRUN_BUILD_JIT_PROBE:-0}" = 1 ]; then
-    set -- "$@" -DELF_RUNTIME_JIT_PROBE -I "$source_dir/macos" \
-        "$source_dir/macos/jit_alias.c" "$source_dir/../tests/elf-runtime/fixtures/jit_alias_macos.c"
-fi
 . "$source_dir/tools/sources.sh"
 launcher_sources=$(runtime_sources "$source_dir" core host-darwin macos-launcher)
 cli_sources=$(runtime_sources "$source_dir" host-darwin macos-cli)
@@ -65,9 +27,7 @@ xcrun clang -O2 -Wall -Wextra -Werror $host_cflags $launcher_sources -o "$build_
 xcrun clang -std=c11 -O2 -Wall -Wextra -Werror $host_cflags $cli_sources \
     -fobjc-arc -framework Cocoa -framework QuartzCore -framework IOSurface -o "$build_dir/vmia"
 # shellcheck disable=SC2086
-xcrun clang -O2 -Wall -Wextra -Werror $host_cflags \
-    "$@" \
-    $worker_sources -o "$bundle/Contents/MacOS/ELFRuntimeWorker"
+xcrun clang -O2 -Wall -Wextra -Werror $host_cflags $worker_sources -o "$bundle/Contents/MacOS/ELFRuntimeWorker"
 entitlements="$source_dir/macos/sandbox.plist"
 if [ "${ELFRUN_BUILD_NETWORK:-0}" = 1 ]; then
     entitlements="$build_dir/network-sandbox.plist"
