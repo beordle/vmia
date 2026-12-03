@@ -131,9 +131,13 @@ static void serve(const struct fuse_in_header *in, const void *body) {
         if (flags & FUSE_INIT_EXT) flags |= (uint64_t)init->flags2 << 32;
         passthrough_offered = (flags & FUSE_PASSTHROUGH) != 0;
         printf("daemon init %u.%u\n", init->major, init->minor);
+        // Passthrough is taken when offered, so that BACKING_OPEN registers (check_attached).
+        uint64_t agreed = flags & (FUSE_BIG_WRITES | FUSE_PASSTHROUGH);
+        if (agreed >> 32) agreed |= FUSE_INIT_EXT;
         struct fuse_init_out out = {.major = FUSE_KERNEL_VERSION, .minor = FUSE_KERNEL_MINOR_VERSION,
-                                    .max_readahead = init->max_readahead, .flags = (uint32_t)(flags & FUSE_BIG_WRITES),
-                                    .max_write = MAX_WRITE, .time_gran = 1};
+                                    .max_readahead = init->max_readahead, .flags = (uint32_t)agreed,
+                                    .flags2 = (uint32_t)(agreed >> 32), .max_write = MAX_WRITE, .time_gran = 1,
+                                    .max_stack_depth = agreed & FUSE_PASSTHROUGH ? 1 : 0};
         return reply(in->unique, 0, &out, sizeof(out));
     }
     case FUSE_DESTROY:
@@ -315,8 +319,9 @@ static void check_device(int fd) {
           minor(status.st_rdev) == 229);
 }
 
-// Once mounted: CLONE joins the connection, a small read buffer is EINVAL, and BACKING_OPEN is
-// EOPNOTSUPP while the instance cannot hand host files between processes.
+// Once mounted: CLONE joins the connection, a small read buffer is EINVAL, and BACKING_OPEN
+// registers a backing file when the instance offers passthrough (its broker imports host handles
+// between processes), else answers EOPNOTSUPP.
 static void check_attached(int fd) {
     int clone = open("/dev/fuse", O_RDWR);
     uint32_t other = (uint32_t)fd;

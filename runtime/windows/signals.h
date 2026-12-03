@@ -21,6 +21,15 @@
 // the mailbox cannot be made.
 int windows_signals_init(KernelProcess *process, const KernelBlockHooks *block);
 
+// The names of what the instance's processes share by name (the mailboxes here, the process
+// table's events, windows/children.h): NAME in the namespace the prefix begins. A worker's is
+// "Local\", which Windows puts in the namespace of the worker's AppContainer; the broker, which
+// runs outside it (windows/broker.h), sets that AppContainer's own before it makes any name.
+enum { WINDOWS_OBJECT_NAME_CHARS = 256 };
+void windows_objects_set_namespace(const wchar_t *prefix);
+// Writes the name `format` makes, in the namespace, into `name`.
+void windows_object_name(wchar_t name[WINDOWS_OBJECT_NAME_CHARS], const wchar_t *format, ...);
+
 // Posts a process-directed signal from any host thread: to this process, or to the mailbox of the
 // worker with Windows process id `host`. 0 or a negative Linux errno.
 void windows_signal_post(const LinuxSignalfdSiginfo *info);

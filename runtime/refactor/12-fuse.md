@@ -10,7 +10,7 @@ Amendments made while implementing (they override the sections below where they 
 1. **Handle import is an `Instance` member**, `int (*import_handle)(Instance *, int32_t
    from_guest_pid, int64_t handle, int64_t *out)`, which the instance broker (13-broker.md)
    serves. No worker reopens `/proc/<pid>/fd/<n>`, calls `pidfd_getfd` or `DuplicateHandle` for
-   FUSE. While the member is NULL (every worker today) INIT does not offer `FUSE_PASSTHROUGH` and
+   FUSE. While the member is NULL (macOS, Windows ARM64) INIT does not offer `FUSE_PASSTHROUGH` and
    `FUSE_DEV_IOC_BACKING_OPEN` answers `EOPNOTSUPP`, so libfuse serves the I/O itself (section 9).
 2. **The payload pool is transient.** The message bytes are a type of their own
    (`KernelChannelPayloads`), attached beside the records and kept last in `KernelInstanceShared`.
@@ -497,12 +497,15 @@ backing file that is a host file can be registered (a descriptor of kind `GUEST_
 kernel object (tmpfs, pipe) answers `EOPNOTSUPP` from BACKING_OPEN, as Linux answers for a file
 without `read_iter`; a connection whose daemon did not take passthrough up answers `EPERM`.
 
-State: the member is NULL on every worker, so INIT does not offer `FUSE_PASSTHROUGH`,
-BACKING_OPEN answers `EOPNOTSUPP` and libfuse serves the file's I/O itself
-(`tests/linux/fuse.c` checks this, and checks passthrough instead once a broker offers it). The
-connection side (offer, backing table, ids, `ENOMEM` past `KERNEL_FUSE_BACKING`) is implemented
-and tested with a stub import (`tests/core/test_fuse_conn.c`); an OPEN reply's `backing_id` is
-recorded, and wrapping the imported handle as the open file is the broker's step.
+State: the brokers of the Linux and Windows x64 workers serve the member (13-broker.md), so INIT
+offers `FUSE_PASSTHROUGH` there and a daemon that takes it up registers backing files
+(`tests/linux/fuse.c` checks it on both workers); where the member is NULL (macOS, Windows ARM64)
+BACKING_OPEN answers `EOPNOTSUPP` and libfuse serves the file's I/O itself. The connection side
+(offer, backing table, ids, `ENOMEM` past `KERNEL_FUSE_BACKING`) is tested with a stub import
+too (`tests/core/test_fuse_conn.c`). An OPEN reply's `backing_id` is recorded, but the open file
+does not use it yet: importing the backing handle at open and wrapping it as the open file (a
+host primitive of each worker, as the test-only import of 13-broker.md does) is the next step,
+and until then the daemon answers READ and WRITE of a passthrough open.
 
 ## 10. Snapshot
 

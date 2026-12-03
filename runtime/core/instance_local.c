@@ -109,3 +109,13 @@ void kernel_instance_process_gone(Instance *instance, int64_t host, int status, 
     if (instance->channels) kernel_channel_process_gone(instance->channels, pid, host);
     kernel_fuse_process_gone(instance, pid);
 }
+
+int kernel_instance_process_host(Instance *instance, int32_t pid, int64_t *host) {
+    KernelPidRecord record;
+    if (!instance->processes || kernel_ptable_get(instance->processes, pid, &record) ||
+        record.kind != KERNEL_PID_PROCESS || record.state == KERNEL_PID_ZOMBIE || !record.host ||
+        (record.flags & KERNEL_PID_HOST_GONE))
+        return -LINUX_ESRCH;
+    *host = record.host;
+    return 0;
+}
