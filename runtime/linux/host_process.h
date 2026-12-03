@@ -2,7 +2,8 @@
 #define ELF_RUNTIME_LINUX_HOST_PROCESS_H
 
 // The host processes of a Linux instance, as its workers and its broker (linux/broker.h) see them:
-// whether one is still there, its parent, reaping one, and the keeper that each worker has.
+// whether one is still there, its parent, reaping one, and the keeper of a worker with shared
+// memory.
 //
 // The keeper (core/instance.h, "Keepers") is a host process that shares the worker's address space
 // (clone with CLONE_VM, but not a thread of it), so the worker's memory outlives the worker. It
@@ -37,10 +38,20 @@ int linux_host_alive(void *context, int64_t pid);
 pid_t linux_host_parent(pid_t pid);
 
 // Starts this host process's keeper for `process`, whose instance it registers with
-// (kernel_instance_keep), and returns once it has. Where the host cannot make one (a kernel
-// without pidfd_open, no room left) the process goes without it. Threads do not survive fork, nor
-// does the keeper: a fork child calls it again.
+// (kernel_instance_keep), and returns once it has; nothing when the process has one already, or
+// tried to. Where the host cannot make one (a kernel without pidfd_open, no room left) the process
+// goes without it. Threads do not survive fork, nor does the keeper: a fork child that needs one
+// calls it again.
+//
+// Only a process that has a shared mapping needs one (worker.c, keep_shared_memory): a walk
+// changes nothing another process can see unless a word it writes is in memory another process
+// maps, and a robust futex in private memory dies with the process. Its worker calls this before
+// the guest can reach such memory: in the mmap that makes the first shared mapping, as a fork
+// child that inherited one starts, and as a snapshot with one is restored.
 void linux_keeper_start(KernelProcess *process);
+
+// In a new host process that fork made: it has no keeper yet, whatever its parent had.
+void linux_keeper_forked(void);
 
 // Reaps a child of this host process that ended, stopped or continued (as wait4 with WNOHANG,
 // WUNTRACED, WCONTINUED and __WALL), one that ended once its keeper is done

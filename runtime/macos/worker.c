@@ -52,8 +52,8 @@ static int replace_program(KernelProgram *program) {
     fixed_native_reset(&execution.memory);
     darwin_guest_on_exec();
     GuestAddress sp = {0}, entry = {0};
-    error = fixed_native_install(&execution.memory, &program->image, program->exec.data, &program->interpreter,
-                                 program->interpreter_data, program->exec.path, program->exec.argc,
+    error = fixed_native_install(&execution.memory, &program->image, program->exec.contents.data, &program->interpreter,
+                                 program->interpreter_contents.data, program->exec.path, program->exec.argc,
                                  program->exec.argv, program->exec.envc, program->exec.envp, &sp, &entry);
     if (error) _exit(report(error));
     fixed_native_set_pending_exec(sp, entry);
@@ -115,8 +115,8 @@ int main(int argc, char **argv) {
     GuestAddress sp, entry;
     if (!error) {
         darwin_guest_show_program(&program);
-        error = fixed_native_install(&execution.memory, &program.image, program.exec.data, &program.interpreter,
-                                     program.interpreter_data, program.exec.path, program.exec.argc, program.exec.argv,
+        error = fixed_native_install(&execution.memory, &program.image, program.exec.contents.data, &program.interpreter,
+                                     program.interpreter_contents.data, program.exec.path, program.exec.argc, program.exec.argv,
                                      program.exec.envc, program.exec.envp, &sp, &entry);
     }
     if (!failure) kernel_program_release(&program);

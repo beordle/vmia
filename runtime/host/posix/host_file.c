@@ -19,6 +19,7 @@
 #include <string.h>
 #include <sys/file.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/time.h>
 #include <sys/xattr.h>
 #include <unistd.h>
@@ -73,6 +74,17 @@ static int64_t file_write(void *object, const void *buffer, size_t length, unsig
 
 static int64_t file_pread(void *object, void *buffer, size_t length, int64_t offset) {
     return result_of(pread(((HostFile *)object)->fd, buffer, length, (off_t)offset));
+}
+
+// The page cache's pages, copy-on-write, of which the loader touches only those it reads: an
+// ELF file's headers, segments and symbols, not its debugging sections.
+static const unsigned char *file_view(void *object, size_t size) {
+    void *view = mmap(NULL, size, PROT_READ, MAP_PRIVATE, ((HostFile *)object)->fd, 0);
+    return view == MAP_FAILED ? NULL : view;
+}
+
+static void file_unview(const unsigned char *view, size_t size) {
+    munmap((void *)view, size);
 }
 
 static int64_t file_pwrite(void *object, const void *buffer, size_t length, int64_t offset) {
@@ -683,6 +695,8 @@ const KernelFileOps host_file_ops = {
     .flock = file_flock,
     .lock = file_lock,
     .describe = file_describe,
+    .view = file_view,
+    .unview = file_unview,
     .close = file_close,
 };
 

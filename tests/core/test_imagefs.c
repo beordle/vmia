@@ -359,12 +359,11 @@ static void test_mounted(void) {
     kernel_files_init(&files, &table, GUEST_X86_64, NULL);
     CHECK(kernel_files_mount(&files, "/", &kernel_imagefs_ops, &fs, kernel_imagefs_root(&fs), KERNEL_MOUNT_READ_ONLY));
 
-    unsigned char *data;
-    size_t size;
-    CHECK_EQ(kernel_files_load(&files, "/etc/../etc/chain", &data, &size, NULL), 0);
-    CHECK(size == 7 && !memcmp(data, "BUSYBOX", 7));
-    free(data);
-    CHECK_EQ(kernel_files_load(&files, "/etc/passwd", &data, &size, NULL), -LINUX_EACCES); // not executable
+    KernelFileBytes bytes;
+    CHECK_EQ(kernel_files_load(&files, "/etc/../etc/chain", &bytes, NULL), 0);
+    CHECK(bytes.size == 7 && !memcmp(bytes.data, "BUSYBOX", 7));
+    kernel_file_bytes_release(&bytes);
+    CHECK_EQ(kernel_files_load(&files, "/etc/passwd", &bytes, NULL), -LINUX_EACCES); // not executable
 
     // openat of a directory, then paths relative to it.
     KernelPath path;
