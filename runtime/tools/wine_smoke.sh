@@ -11,8 +11,9 @@
 # names the listed checks that pass now so that they can be taken off the list. The AOT pass starts
 # with an empty translation cache (ELFRUN_CACHE_DIR=OUT_DIR/cache), which its fork children and
 # execve already read from; a later run must then find the program there ("aot cache hit"), and a
-# library a glibc program loads with dlopen must be translated as it is mapped, then loaded from
-# the cache ("dlopen library"). It then runs the smoke test's instruction set checks (smoke isa) on
+# library a glibc program loads with dlopen must be translated as it is mapped (aot-wait), then
+# loaded from the cache ("dlopen library"), and a fork child of that program must load every image
+# its parent had, the libraries included, from the cache ("fork child"). It then runs the smoke test's instruction set checks (smoke isa) on
 # an x86-64-v2 guest CPU, as tests/linux/run.sh does with the Linux worker, and its overlay checks
 # with the root an overlay over a rootfs pack (--rootfs-writable), when python3 is there to pack
 # it, the FUSE test (tests/linux/fuse.c): a daemon and its clients in separate guest processes,
@@ -154,26 +155,30 @@ if command -v "${CC:-cc}" >/dev/null 2>&1 && command -v ldd >/dev/null 2>&1; the
     done
     dlopen_command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='$prefix' WINEDEBUG=-all"
     dlopen_command="$dlopen_command ELFRUN_CACHE_DIR='$(windows_path "$out/dlopen-cache")'"
-    dlopen_command="$dlopen_command '$wine' '$worker' run --engine aot --trace=1 --mount '/=$(windows_path "$root")'"
+    dlopen_command="$dlopen_command '$wine' '$worker' run --engine aot-wait --trace=1 --mount '/=$(windows_path "$root")'"
     dlopen_command="$dlopen_command '$(windows_path "$root/t/dlopen")' /t/libdlopen.so"
-    for state in 'translated ahead of time' 'loaded from the cache'; do
-        status=0
-        (cd "$out" && timeout "${TIMEOUT:-300}" sh -c "$dlopen_command") >"$out/dlopen.raw" 2>&1 </dev/null || status=$?
-        tr -d '\r' <"$out/dlopen.raw" >"$out/dlopen.out"
+    # The number of trace lines of the last run for the image that holds the library's function
+    # with STATE, and of the library's blocks translated at run time.
+    library_lines() { # state
         function=$(sed -n 's/.*function \(0x[0-9a-f]*\)$/\1/p' "$out/dlopen.out")
-        range=
-        for line in $(sed -n "s/^elfrun-x86-shadow: image \(0x[0-9a-f]*-0x[0-9a-f]*\): [0-9]* blocks $state\$/\1/p" \
+        lines=0 late=0 range=
+        for line in $(sed -n "s/^elfrun-x86-shadow: image \(0x[0-9a-f]*-0x[0-9a-f]*\): [0-9]* blocks $1\$/\1/p" \
                 "$out/dlopen.out"); do
             if [ -n "$function" ] && [ $((function >= ${line%-*})) = 1 ] && [ $((function < ${line#*-})) = 1 ]; then
-                range=$line
+                range=$line lines=$((lines + 1))
             fi
         done
-        late=0
         for block in $(sed -n 's/.*block \(0x[0-9a-f]*\) translated at run time$/\1/p' "$out/dlopen.out"); do
             if [ -n "$range" ] && [ $((block >= ${range%-*})) = 1 ] && [ $((block < ${range#*-})) = 1 ]; then
                 late=$((late + 1))
             fi
         done
+    }
+    for state in 'translated ahead of time' 'loaded from the cache'; do
+        status=0
+        (cd "$out" && timeout "${TIMEOUT:-300}" sh -c "$dlopen_command") >"$out/dlopen.raw" 2>&1 </dev/null || status=$?
+        tr -d '\r' <"$out/dlopen.raw" >"$out/dlopen.out"
+        library_lines "$state"
         if [ "$status" -ne 0 ] || ! grep -qx 'value 1' "$out/dlopen.out" || [ -z "$range" ] || [ "$late" != 0 ]; then
             printf 'wine smoke: the dlopen library was not %s (status %s, library %s at %s, %s blocks at run time):\n' \
                 "$state" "$status" "$function" "${range:-no image}" "$late"
@@ -183,6 +188,24 @@ if command -v "${CC:-cc}" >/dev/null 2>&1 && command -v ldd >/dev/null 2>&1; the
         fi
         printf 'wine smoke: dlopen library %s\n' "$state"
     done
+    # A fork child is a new worker: it loads from the cache every image its parent had, the
+    # libraries the dynamic linker and dlopen mapped included, here just after the parent stored
+    # them, and translates none of the library's blocks at run time.
+    rm -rf "$out/dlopen-cache"
+    status=0
+    (cd "$out" && timeout "${TIMEOUT:-300}" sh -c "$dlopen_command fork") >"$out/dlopen.raw" 2>&1 </dev/null || status=$?
+    tr -d '\r' <"$out/dlopen.raw" >"$out/dlopen.out"
+    library_lines 'loaded from the cache'
+    if [ "$status" -ne 0 ] || ! grep -qx 'child value 1' "$out/dlopen.out" || [ "$lines" != 1 ] || [ "$late" != 0 ] ||
+        [ "$(grep -c '^elfrun-x86-shadow: image .* blocks loaded from the cache$' "$out/dlopen.out")" -lt 4 ]; then
+        printf 'wine smoke: the fork child did not load the libraries from the cache (status %s, library %s at %s, %s blocks at run time):\n' \
+            "$status" "$function" "${range:-no image}" "$late"
+        grep -v 'translated at run time\|^linux syscall' "$out/dlopen.out" | tail -n 20 | sed 's/^/    /'
+        problems=1
+    else
+        printf 'wine smoke: fork child loaded %s images from the cache\n' \
+            "$(grep -c '^elfrun-x86-shadow: image .* blocks loaded from the cache$' "$out/dlopen.out")"
+    fi
 else
     printf 'wine smoke: dlopen checks skipped (no host C compiler)\n'
 fi
