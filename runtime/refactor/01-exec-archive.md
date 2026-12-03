@@ -115,6 +115,14 @@ macOS 侧在 `main` 里按当前路径注册：路径 5 注册 `fixed_native_*`�
 
 **不改行为。** 这一步只是把直接调用换成间接调用。
 
+**与目标架构的关系。** `ExecHooks` 是 `Engine` 接口（见 [ARCHITECTURE.md](ARCHITECTURE.md)）的前身，只包含本阶段解开依赖所需的五个函数。它在这里是全局注册、无参数的，因为进程对象和线程对象要到阶段 2 才存在。后续的演进是固定的，不需要重新设计：
+
+| 阶段 | 变化 |
+| --- | --- |
+| 2.6 | 全局的 `exec_hooks()` 改为 `process->engine`，函数加上 `KernelTask *` 或 `KernelProcess *` 参数，改名为 `Engine` |
+| 4b、4d | 增加 `context_get`、`context_set`、`kick` |
+| 5.2 | 增加 `load`、`run`、`reset`，实现移入 `engine/shadow/` |
+
 **完成标准。** `darwin_guest.c`、`fd_events.c`、`guest_futex.c` 不再包含 `guest_code.h` 和 `fixed_native.h`（`guest_code_available`，`darwin_guest.c:1810`，以及 `guest_jit_*` 的 12 处调用留到 1.3 处理）。
 
 ### 1.3 归档 macOS 的路径 1 到 4

@@ -1,0 +1,285 @@
+# 目标架构
+
+本文定义重构完成后的结构，是各阶段细则里所有接口的唯一出处。细则只说明"怎么从现状走到这里"，不重新定义接口。
+
+## 一句话
+
+运行时由五层组成，每层只依赖它下面的层，**每一个扩展方向只需要改一层**。
+
+```mermaid
+flowchart TB
+    W["worker<br/>进程入口：装配各层，启动第一个线程"]
+    K["kernel<br/>Linux 语义：对象、syscall 处理函数、挂载表"]
+    A["abi<br/>guest 架构相关：syscall 号表、结构体编码、信号帧"]
+    E["engine<br/>执行 guest 指令：翻译缓存、分发、失效"]
+    H["host<br/>宿主原语：内存、线程、文件、网络、时钟、同步"]
+    W --> K
+    W --> E
+    K --> A
+    K --> H
+    E --> A
+    E --> H
+```
+
+| 层 | 目录 | 知道什么 | 不知道什么 |
+| --- | --- | --- | --- |
+| kernel | `core/` | Linux 的对象模型和语义 | guest 是什么架构，宿主是什么系统，指令怎么执行 |
+| abi | `abi/aarch64/`、`abi/x86_64/` | 某个 guest 架构的 Linux ABI：syscall 号、参数寄存器、结构体布局、信号帧布局 | 宿主，执行方式 |
+| engine | `engine/`、`arch/` | 怎么把 guest 指令跑起来，guest 寄存器存在哪里 | Linux 语义，宿主是什么系统 |
+| host | `host/darwin/`、`host/win32/`、`host/linux/`、`host/posix/` | 一个宿主系统的原语 | Linux 的任何常量和结构体 |
+| worker | `worker/` | 怎么把上面四层装起来 | 具体语义 |
+
+## 扩展方向和它们落在哪一层
+
+这张表是衡量设计是否到位的标准。任何一项如果需要改两层以上，说明接口划错了。
+
+| 要增加的东西 | 只改哪一层 | 需要实现什么 |
+| --- | --- | --- |
+| 新的宿主系统（例如 Linux 宿主） | host | `Host` 接口族的一份实现 |
+| 新的 guest 架构（例如 32 位 ARM，供 Android 使用） | abi，外加 arch 里的翻译器 | 一张 syscall 号表、一组结构体编码、一个信号帧编码 |
+| 新的执行方式（例如跨架构翻译，或在 Linux 宿主上直接原生执行） | engine | `Engine` 接口的一份实现 |
+| 新的文件系统（例如 overlay、Android 的 binderfs） | kernel | `KernelFsOps` 的一份实现，挂到挂载表 |
+| 新的设备（例如 `/dev/binder`、`/dev/ashmem`、GPU） | kernel | 一张 `KernelFileOps`，注册到设备表 |
+| 新的 syscall | kernel | 一个处理函数，在描述表里加一行；每个架构的号表各加一项 |
+| 跨进程共享的新内核对象 | kernel 加实例服务 | 对象声明为实例级，经 `Instance` 接口访问 |
+
+## 所有权和作用域
+
+每一份内核状态都必须明确属于下面四个作用域之一。作用域决定它的生命周期、谁能访问、放在哪个对象里。
+
+| 作用域 | 对象 | 生命周期 | 包含 |
+| --- | --- | --- | --- |
+| 线程 | `KernelTask` | 一个 guest 线程 | 信号掩码、备用栈、线程级待决信号、tid、`clear_child_tid`、robust list、线程名 |
+| 进程 | `KernelProcess` | 一个 guest 进程 | 地址空间、FD 表、挂载表视图、cwd、umask、信号处置表、进程级待决信号、rlimit、capabilities、futex 表 |
+| 打开文件描述 | `GuestFileDescription` | 引用计数 | 偏移、状态标志、后端对象 |
+| 实例 | `Instance` 接口背后的服务 | 一个容器实例 | pid 分配、进程组和会话、Unix 域 socket 名字空间、SysV IPC、需要跨进程共享的文件内容 |
+
+**实例级作用域的规则。** 一个 guest 进程对应一个宿主进程，所以进程内的内存对象在 `fork` 之后是两份互不相通的拷贝。凡是 Linux 语义要求父子进程或无关进程看到同一份状态的对象，都属于实例级，必须满足下面两条之一：
+
+1. 由宿主可跨进程共享的资源承载（宿主管道、宿主文件、共享内存），或者
+2. 由实例服务持有，进程经 `Instance` 接口访问。
+
+今天已经存在的实例服务：macOS 的 supervisor（`macos/instance.c` 加 `core/job_control.c`）提供进程组和会话；rootfs 代理提供文件访问；`macos/local_namespace.c` 提供 Unix 域 socket 名字空间。它们目前是三套各不相同的 IPC，阶段 7 把它们收敛到一个接口之下。
+
+这条规则直接决定了几个设计：
+
+- macOS 的管道必须是宿主管道。Windows 的 `core/pipe.c` 内存管道只有在不支持 `fork` 时才正确。
+- `core/vfs.c` 的内存 tmpfs 只有在不支持 `fork` 时才正确，所以 macOS 没有启用它，`/tmp` 走宿主挂载。
+- 将来 Windows 支持 `fork`、或者支持 Android 的 binder，都不需要改 kernel 层的对象模型，只需要让对应对象的后端换成实例级的实现。
+
+## 接口
+
+下面的签名是目标形态。类型名在各阶段第一次引入时创建，之后只增不改。
+
+### kernel 向外暴露的入口
+
+```c
+// 唯一的 syscall 入口。engine 在 guest 执行 syscall 指令时调用。
+// regs 是 engine 提供的 guest 寄存器视图，abi 层用它取参数和写返回值。
+void kernel_syscall(KernelTask *task, GuestContext *regs);
+
+// engine 在安全点调用：如果有可投递的信号，kernel 负责选信号、算掩码，
+// 再经 abi 层在 guest 栈上构造信号帧并改写 regs。返回是否投递了信号。
+int kernel_signal_deliver(KernelTask *task, GuestContext *regs);
+
+// guest 访问内存出错时 engine 调用。kernel 按地址空间判断是 SIGSEGV 还是 SIGBUS 并排入。
+void kernel_fault(KernelTask *task, GuestContext *regs, uint64_t address, int access);
+```
+
+kernel 不再有按架构区分的入口函数。架构差异全部在 `task->process->abi` 指向的表里。
+
+### abi
+
+```c
+typedef struct GuestAbi {
+    GuestMachine machine;
+    // syscall 号到描述表下标的映射。
+    const uint16_t *syscall_index;
+    size_t syscall_count;
+    // 从寄存器取 syscall 号和六个参数，写返回值。
+    void (*syscall_args)(const GuestContext *regs, uint64_t *number, uint64_t args[6]);
+    void (*syscall_return)(GuestContext *regs, int64_t value);
+    void (*syscall_restart)(GuestContext *regs);              // SA_RESTART：把 PC 退回 syscall 指令
+    // 结构体编码。入参是 kernel 的规范类型，出参是这个架构的字节布局。
+    size_t (*encode_stat)(const KernelStat *in, void *out);
+    size_t (*encode_statfs)(const KernelStatfs *in, void *out);
+    uint64_t (*open_flags_to_kernel)(uint64_t raw);
+    uint64_t (*open_flags_from_kernel)(uint64_t kflags);
+    // 信号帧：在 guest 栈上写入并改写 regs；rt_sigreturn 时读回。
+    int (*signal_frame_push)(KernelTask *task, GuestContext *regs, const KernelSignalDelivery *delivery);
+    int (*signal_frame_pop)(KernelTask *task, GuestContext *regs, uint64_t *restored_mask);
+    // clone 的参数顺序在两个架构上不同。
+    void (*clone_args)(const uint64_t args[6], KernelCloneArgs *out);
+} GuestAbi;
+```
+
+`GuestContext` 是一个按架构定义的寄存器结构（通用寄存器、PC、SP、标志、浮点和向量寄存器、TLS 基址）。它由 abi 层定义，engine 负责在自己的线程状态和它之间转换。
+
+### syscall 描述表
+
+所有 syscall 处理函数登记在一张与架构无关的表里：
+
+```c
+// 需要读写寄存器的少数处理函数（clone、execve、rt_sigreturn）用 task->regs。
+typedef int64_t (*KernelSyscallFn)(KernelTask *task, const uint64_t args[6]);
+
+typedef struct KernelSyscallDesc {
+    const char *name;
+    KernelSyscallFn handler;
+    uint8_t lock;          // KSYS_LOCK_NONE / MM_READ / MM_WRITE / FD / ...
+    uint8_t trace;         // TRACE_CAT_*
+    uint8_t flags;         // KSYS_RESTARTABLE | KSYS_MAY_BLOCK | KSYS_NORETURN
+} KernelSyscallDesc;
+```
+
+这张表同时是：分发的依据、加锁策略的依据、`SA_RESTART` 的依据、跟踪输出的名字来源、"哪些 syscall 还没实现"的清单。
+
+### host
+
+宿主原语按领域分成几张表，统一挂在一个 `Host` 结构上。host 层的任何函数都不出现 Linux 常量；错误以 kernel 定义的规范错误码返回。
+
+```c
+typedef struct Host {
+    const HostClock *clock;     // 时钟、休眠、随机数
+    const HostMem *mem;         // 保留、提交、保护、文件映射、丢弃、释放、粒度；可执行内存的分配和写入开关
+    const HostThread *thread;   // 创建、退出、打断（让线程回到安全点）、故障上报、取 CPU 时间
+    const HostProc *proc;       // 能否 fork、fork、等待子进程、终止
+    const HostNet *net;         // socket 原语
+    const HostIpc *ipc;         // 管道、匿名文件、共享内存：fork 后或跨进程仍然共享的对象
+    const HostEvents *events;   // 等待一组宿主对象就绪
+} Host;
+```
+
+同步原语（互斥锁、条件变量、单调时钟）不走函数表，由每个宿主提供同名函数的实现，见 `core/host_sync.h`。原因是它们被内嵌在内核对象里，而且调用频率极高。
+
+三类事情不在 `Host` 里：宿主文件访问是文件系统的一种，见下；引擎相关的事情（失效、寄存器、安全点）在 `Engine` 里；跨进程的事情（给别的进程发信号、进程组、名字空间）在 `Instance` 里。
+
+每张子表的成员在各阶段细则里第一次用到时给出：`HostClock`、`HostThread`、`HostMem`、`HostProc` 在 [04-kernel.md](04-kernel.md)，引擎需要的可执行内存和故障上报在 [05-engine.md](05-engine.md)，`HostIpc` 在 [03-files.md](03-files.md) 的 3d，`HostNet` 在 [06-hosts.md](06-hosts.md)。
+
+### 文件系统和设备
+
+所有文件系统实现同一个接口，登记在进程的挂载表里。路径解析先按最长前缀选挂载，再把剩余路径交给该挂载。
+
+```c
+typedef struct KernelFsOps {
+    int64_t (*open)(KernelFsNode dir, const char *path, uint64_t kflags, uint32_t mode, GuestFdResource *out);
+    int64_t (*stat)(KernelFsNode dir, const char *path, int nofollow, KernelStat *out);
+    int64_t (*statfs)(KernelFsNode dir, const char *path, KernelStatfs *out);
+    int64_t (*readlink)(KernelFsNode dir, const char *path, char *out, size_t cap);
+    int64_t (*mkdir)(KernelFsNode dir, const char *path, uint32_t mode);
+    int64_t (*mknod)(KernelFsNode dir, const char *path, uint32_t mode, uint64_t dev);
+    int64_t (*unlink)(KernelFsNode dir, const char *path, int remove_dir);
+    int64_t (*rename)(KernelFsNode from, const char *from_path, KernelFsNode to, const char *to_path, unsigned flags);
+    int64_t (*link)(KernelFsNode from, const char *from_path, KernelFsNode to, const char *to_path, int follow);
+    int64_t (*symlink)(const char *target, KernelFsNode dir, const char *path);
+    int64_t (*chmod)(KernelFsNode dir, const char *path, uint32_t mode, int nofollow);
+    int64_t (*utimens)(KernelFsNode dir, const char *path, const KernelTimespec times[2], int nofollow);
+    int64_t (*describe)(KernelFsNode dir, char *out, size_t cap);
+    int64_t (*node_of)(const GuestFdResource *file, KernelFsNode *out);
+    void (*node_release)(KernelFsNode node);
+} KernelFsOps;
+
+typedef struct KernelMount {
+    const char *prefix;            // guest 里的挂载点
+    const KernelFsOps *ops;
+    KernelFsNode root;
+    unsigned flags;                // 只读等
+    const struct KernelMount *fallback;   // 主文件系统返回 ENOENT 时再问它；只支持只读的下层
+} KernelMount;
+```
+
+| 实现 | 位置 | 说明 |
+| --- | --- | --- |
+| procfs、sysfs、devfs、tmpfs | `core/fs/` | 由现在的 `core/vfs.c` 拆分而来 |
+| Darwin 代理文件系统 | `host/darwin/` | 每个函数对应一次 rootfs 代理请求 |
+| Windows 镜像文件系统 | `host/win32/` | 只读的打包 rootfs |
+| Windows 目录文件系统 | `host/win32/` | 现在的 `host_dir.c` |
+| POSIX 目录文件系统 | `host/posix/` | Linux 宿主用，Darwin 的代理进程一侧也可以复用 |
+
+现在"先问虚拟文件系统，返回 `PASSTHROUGH` 再问宿主"的约定，以及 Windows 上"先试宿主挂载再试镜像"的顺序，都变成挂载表里的几行配置。`KERNEL_VFS_PASSTHROUGH` 不再存在。
+
+设备节点通过设备表登记：`(主设备号, 次设备号)` 或路径名对应一个"打开"函数，返回带 `KernelFileOps` 的对象。终端（`/dev/tty`、`/dev/ptmx`、`/dev/pts/N`）由宿主提供实现并登记，kernel 不再有针对它们的特殊分支。
+
+打开的文件对象统一由 `KernelFileOps` 描述，socket 专有的操作在单独的 `KernelSocketOps` 里。`GuestFdResource.kind` 只用于调试输出。
+
+### engine
+
+```c
+typedef struct Engine {
+    // 把一个已规划的 ELF 镜像装入地址空间，返回入口和初始栈。
+    const char *(*load)(KernelProcess *process, const KernelExecImage *image, GuestContext *initial);
+    // 在当前宿主线程上运行一个 guest 线程，直到它退出。
+    int (*run)(KernelTask *task, const GuestContext *initial);
+    // 取得和写回一个停在安全点的线程的寄存器。
+    void (*context_get)(KernelTask *task, GuestContext *out);
+    void (*context_set)(KernelTask *task, const GuestContext *in);
+    // 请求目标线程尽快到达安全点（用于信号投递）。
+    void (*kick)(KernelTask *task);
+    // 一段 guest 内存的内容或权限变了。
+    void (*invalidate)(KernelProcess *process, uint64_t start, uint64_t size);
+    // 当前线程即将在宿主里阻塞 / 阻塞结束。
+    void (*block_enter)(KernelTask *task);
+    void (*block_leave)(KernelTask *task);
+    // execve 之后丢弃全部翻译结果和线程状态。
+    void (*reset)(KernelProcess *process);
+} Engine;
+```
+
+影子翻译引擎本身分两部分：
+
+| 部分 | 位置 | 内容 |
+| --- | --- | --- |
+| 与架构、宿主都无关的引擎骨架 | `engine/shadow/` | 翻译缓存的管理（代码银行、页表或块表、淘汰）、直接跳转的回填、写监视和失效、线程状态的登记、syscall 和陷入的入口、与 kernel 的对接 |
+| 架构相关的翻译器 | `arch/aarch64/`、`arch/x86_64/` | 指令翻译、进入和分发的汇编、线程状态结构 |
+
+引擎骨架需要的宿主能力（可执行内存的分配和写入开关、写监视、每线程指针的存取、故障的捕获）来自 `HostMem` 和 `HostThread`。
+
+现在这部分有三份各自独立的实现：`macos/fixed_native.c`、`windows/aarch64_worker.c`、`windows/x86_shadow.c`。前两份针对同一个翻译器，连函数名都相同（`allocate_bank`、`evict_page_from_table`、`translate_page_locked`、`enter_guest_pc_locked`、`arm_watch` 等）。
+
+### 实例服务
+
+```c
+typedef struct Instance {
+    int64_t (*pid_alloc)(void);
+    int64_t (*job_control)(int op, int64_t pid, int64_t pgid);        // setpgid / getpgid / setsid / getsid
+    int64_t (*signal_send)(int64_t pid, int signo, int to_group, const LinuxSignalfdSiginfo *info);
+    int64_t (*local_bind)(const char *path, ...);                      // Unix 域 socket 名字空间
+    int64_t (*shared_object)(int kind, uint64_t key, ...);             // SysV IPC 等
+} Instance;
+```
+
+没有 supervisor 时（单进程运行），用一份进程内的默认实现。
+
+## 并发模型
+
+**锁属于 kernel。** `KernelProcess` 持有 `core/waiter.h` 定义的各级锁。syscall 分发器按描述表里的 `lock` 字段在调用处理函数之前加锁、之后解锁。处理函数在可能阻塞之前调用 `kernel_block_begin(task)`，它释放分发器加的锁并通知 engine；返回前调用 `kernel_block_end(task)`。
+
+worker 和 engine 不再按 syscall 号决定加什么锁。现在 Windows 的 `fd_syscall()`（`windows/worker.c:1454`）和它旁边的"哪些 syscall 修改内存"的号码列表，就是这种知识放错了层的例子。
+
+**锁粒度是可配置的。** 分发器支持两种模式：
+
+| 模式 | 行为 | 等价于现在的 |
+| --- | --- | --- |
+| 粗粒度 | 所有锁类别映射到同一把进程锁 | macOS |
+| 细粒度 | 内存读写锁、FD 表锁、信号锁分开 | Windows x64 |
+
+迁移时每个平台保持自己现在的模式，不改变并发行为。全部迁移完成后，再评估把 macOS 切到细粒度。
+
+## 对现状的映射
+
+| 现在 | 目标 |
+| --- | --- |
+| `core/linux.c` 的两个大 `switch` | `abi/*/syscall_table.c` 的号表，加 `core/sys_*.c` 的处理函数 |
+| `linux_aarch64_syscall`、`linux_x86_64_syscall` | `kernel_syscall` |
+| `GuestHost`、`GuestOperation` | 删除 |
+| `HostHal` | `Host` 接口族 |
+| `core/vfs.c` 的 `kernel_vfs_try_*` | `core/fs/` 下的四个 `KernelFsOps` 实现 |
+| `macos/darwin_guest.c`（2772 行） | 语义进 `core/sys_*.c`；宿主部分进 `host/darwin/` |
+| `macos/signal_frame.c`，以 Darwin 的 `mcontext` 为寄存器容器 | `abi/aarch64/signal_frame.c`，以 `GuestContext` 为寄存器容器 |
+| `macos/fixed_native.c`（1714 行）：引擎适配、信号语义、线程创建混在一起 | 引擎部分进 `engine/shadow/`；语义进 `core/`；宿主部分进 `host/darwin/` |
+| `windows/worker.c` 和 `windows/aarch64_worker.c` 两个 worker | 一个 `worker/main.c`，guest 架构由 ELF 头决定 |
+| `windows/x86_shadow.c` | `engine/shadow/` 加 `arch/x86_64/` |
+| `arch/x86_64/shadow_entry.S` 直接读 Windows 的 TEB（`gs:[0x30]`） | 每线程指针的存取由宿主提供，汇编里用宏 |
+| `macos/`、`windows/` | `host/darwin/`、`host/win32/`；launcher 和沙箱设置留在各自的 `launcher/` |
+
+目录改名放在最后做（阶段 8.5）。前面各阶段新建的文件直接放在目标位置，已有的文件留在原地按目标接口重组，避免"搬家"和"改逻辑"混在同一次提交里。

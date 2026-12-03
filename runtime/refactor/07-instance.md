@@ -1,0 +1,117 @@
+# 阶段 7：实例级服务
+
+目的：给"跨进程共享的内核状态"一个明确的归属和一个统一的接口。完成后，每一种内核对象的作用域都写在代码里，新增跨进程对象有固定的做法。
+
+前置：阶段 5 完成（`worker_main` 里已经有 `instance_connect`，但它背后还是现有的几套机制）。
+
+## 为什么需要这个阶段
+
+一个 guest 进程是一个宿主进程。`core/` 里的对象都活在某一个宿主进程的内存里，`fork` 之后父子各有一份，互不相通。Linux 语义里有不少状态要求多个进程看到同一份：
+
+| 状态 | Linux 语义 | 现在怎么处理 |
+| --- | --- | --- |
+| 管道、socket 的内容 | 父子进程、无关进程共享 | macOS 用宿主管道和宿主 socket，正确。Windows 用进程内的 `core/pipe.c`，因为 Windows 不支持 `fork`，暂时不出错 |
+| 文件偏移 | `fork` 后父子共享同一个打开文件描述的偏移 | macOS 靠宿主 fd 在 `fork` 时共享，正确 |
+| 进程组、会话、控制终端 | 实例内全局 | macOS：supervisor 持有 `GuestJobs`（`core/job_control.c`），worker 经 rootfs 代理的通道调用（`instance_job_call`，`darwin_guest.c:266`、`1645`） |
+| Unix 域 socket 的路径名字空间 | 实例内全局 | macOS：`macos/local_namespace.c`，同样由代理进程提供（`rootfs_serve` 的参数里带着它） |
+| pid 的分配和可见性 | 实例内全局 | macOS：直接用宿主 pid |
+| 信号的跨进程投递 | 实例内全局 | macOS：宿主 `kill`，外加经 supervisor 的进程组投递 |
+| SysV 消息队列、信号量、共享内存 | 系统级全局 | `core/sysvipc.c`，跨进程是否真的共享待确认（它直接调用 POSIX `mmap` 和 `shm` 接口，Windows 不构建这个文件） |
+| tmpfs 的内容（`/tmp`、`/dev/shm`） | 系统级全局 | Windows 用 `core/vfs.c` 的内存 tmpfs；macOS 不启用它，走宿主目录 |
+| `eventfd`、`timerfd`、`epoll` 实例 | `fork` 后父子共享同一个对象 | 进程内对象，`fork` 后变成两份。`eventfd` 在父子间用作通知时会出错（待确认现在是否有用例覆盖） |
+| `flock` 和 `fcntl` 记录锁 | 系统级全局 | 交给宿主文件锁 |
+| futex（`MAP_SHARED` 上的） | 映射同一页的进程共享 | 待确认 |
+
+这些机制各自是对的或者暂时够用，问题在于**没有一个地方写着"这个对象是什么作用域"**。于是每加一个对象，都要重新想一遍 `fork` 之后会怎样；Windows 将来支持多进程时，没有清单可以对照。
+
+## 目标
+
+1. `core/` 里每个内核对象类型声明自己的作用域。
+2. 实例级的对象经一个接口访问：`Instance`（定义见 [ARCHITECTURE.md](ARCHITECTURE.md)）。
+3. `Instance` 有两个实现：进程内的默认实现（没有 supervisor 时用），和经 IPC 访问 supervisor 的实现。
+
+## 步骤
+
+### 7.1 作用域清单
+
+**做什么。** 在 `core/scope.h` 定义：
+
+```c
+typedef enum {
+    KSCOPE_TASK,          // 属于一个线程
+    KSCOPE_PROCESS,       // 属于一个进程，fork 时复制
+    KSCOPE_DESCRIPTION,   // 属于一个打开文件描述，fork 后父子共享
+    KSCOPE_INSTANCE,      // 属于一个实例，实例内所有进程共享
+} KernelScope;
+```
+
+给 `KernelFileOps` 增加一个只读成员 `KernelScope scope` 和一个可选函数 `int (*after_fork)(void *obj, int in_child)`。每一张 `ops` 表填写：
+
+| 对象 | 作用域 | `fork` 之后 |
+| --- | --- | --- |
+| 宿主文件、宿主目录、宿主管道、宿主 socket、终端 | `DESCRIPTION` | 宿主 fd 已经共享，不需要处理 |
+| `core/pipe.c` 的内存管道 | `PROCESS` | 在支持 `fork` 的宿主上不允许使用，见 7.3 |
+| `eventfd`、`timerfd` | 按 Linux 应当是 `DESCRIPTION`，现在的实现是 `PROCESS` | 见 7.3 |
+| epoll 实例 | `DESCRIPTION` | macOS 的 kqueue 不随 `fork` 继承，现有的 `darwin_fd_events_after_fork` 负责重建，改为这个对象的 `after_fork` |
+| `signalfd`、`inotify` | `PROCESS`（它们观察的是本进程的状态） | 子进程里重新绑定到子进程的信号状态 |
+| procfs、sysfs 的文件 | `PROCESS` | 无 |
+| tmpfs 的文件 | `INSTANCE` | 见 7.3 |
+| memfd | `DESCRIPTION` | macOS 用宿主临时文件承载，已经共享 |
+
+`sys_fork` 在子进程里遍历 FD 表，对每个对象调用 `after_fork`。现在散落在平台代码里的"`fork` 之后要重建什么"的知识全部收到这张表里。
+
+**检查。** 新增单元测试 `tests/core/test_scope.c`：遍历所有登记的 `ops` 表，断言每一张都填了 `scope`；作用域为 `PROCESS` 且没有 `after_fork` 的对象必须在一张明确的豁免名单里，名单里的每一项写明理由。
+
+### 7.2 `Instance` 接口和两个实现
+
+**做什么。**
+
+1. 新增 `core/instance.h`，内容是 ARCHITECTURE.md 里的 `Instance`。`KernelProcess` 增加 `Instance *instance`。
+2. **进程内实现** `core/instance_local.c`：直接持有一个 `GuestJobs`、一张本地 socket 名字表、一个 pid 计数器。单进程运行（没有 supervisor）时用它。Windows 现在就属于这种情况。
+3. **远程实现** `host/darwin/instance_remote.c`：把现有三处调用收进来：
+   - `instance_job_call`（`macos/instance_jobs.h`）→ `Instance.job_control` 和 `Instance.signal_send`。
+   - `rootfs_request_socket`（`macos/rootfs_ipc.c:125`）→ `Instance.local_bind`。
+   - `darwin_guest.c` 里直接调用宿主 `kill` 的地方 → `Instance.signal_send`。
+4. `core/` 里的调用方只通过 `task->process->instance`。阶段 4f 给 `HostProc` 留的 `job_control` 原语删除，它本来就不是宿主原语。
+
+**传输层不动。** 现在作业控制和本地 socket 都搭在 rootfs 代理的通道上。本步骤只是在 worker 一侧把它们从"文件系统请求"里分出来，归到 `Instance` 名下。supervisor 一侧的服务循环（`rootfs_serve`，`macos/rootfs_ipc.c:221`）不改。把实例服务拆成独立通道是可选的后续工作。
+
+**完成标准。**
+
+- `core/` 里没有 `instance_job_call`、没有直接的 `kill`。
+- Windows 上 `setpgid`、`getpgid`、`setsid`、`getsid` 经进程内实现可用（单进程内的语义）。
+- 单元测试：用进程内实现跑 `core/job_control.c` 的现有用例。
+
+### 7.3 把作用域不对的对象改对
+
+按 7.1 的清单，逐个处理现在作用域与 Linux 语义不一致的对象。每个对象一次提交。
+
+| 对象 | 现在 | 改为 | 做法 |
+| --- | --- | --- | --- |
+| `eventfd` | 进程内计数器 | `DESCRIPTION` | 在支持 `fork` 的宿主上用 `HostIpc` 的共享内存加一个宿主管道做通知；不支持 `fork` 的宿主继续用进程内实现。由 `HostProc` 的能力标志 `can_fork` 选择 |
+| `timerfd` | 进程内 | `DESCRIPTION` | 同上。优先级低，`fork` 之后共享 `timerfd` 的程序很少，先在 7.1 的豁免名单里写明 |
+| 内存管道 | `PROCESS` | 保持，但只在 `can_fork` 为假时使用 | `sys_pipe2` 调用 `HostIpc.pipe_create`；Windows 的实现返回内存管道，其他宿主返回宿主管道。这就是决策 D2 的落点 |
+| tmpfs | `PROCESS` | `INSTANCE` | `can_fork` 为真的宿主不挂载内存 tmpfs，用宿主目录文件系统挂在 `/tmp` 和 `/dev/shm`。macOS 现在已经如此，这一步是把它从"macOS 的配置"变成"由 `can_fork` 推导出的规则" |
+| SysV IPC | 待确认 | `INSTANCE` | 先确认 `core/sysvipc.c` 现在的跨进程行为。段和队列的登记经 `Instance.shared_object`，共享内存的承载用 `HostIpc` |
+
+**完成标准。** 7.1 的测试里豁免名单只剩 `timerfd`（如果决定暂缓）和有明确理由的条目。
+
+### 7.4 为 Windows 多进程留出的接缝
+
+本计划不实现 Windows 的 `fork`。但到这里，它需要的东西已经可以列成一张清单，而不是一个模糊的"大工程"：
+
+| 需要的东西 | 现状 |
+| --- | --- |
+| 复制地址空间 | 需要新写：`HostProc.fork` 的 Win32 实现。区域表在 `core/mm.c`（阶段 4e），可以逐区域复制 |
+| 复制 FD 表里的对象 | 7.1 的 `after_fork` 和作用域清单 |
+| 子进程里重建引擎 | 阶段 5 的 `Engine.reset` |
+| 实例级状态 | 7.2 的远程实现，需要一个 Win32 的 supervisor |
+| 管道、tmpfs 换成可共享的承载 | 7.3 的规则已经按 `can_fork` 选择 |
+
+把这张表写进 `runtime/ARCHITECTURE.md` 的"尚未实现的能力"一节。
+
+## 本阶段完成后的状态
+
+- 每个内核对象的作用域有声明、有测试。
+- 实例级状态只经 `Instance` 访问。
+- 决策 D2（两种管道后端）和"macOS 不启用内存 tmpfs"不再是两条孤立的平台配置，而是同一条规则的两个结果：**进程级的对象只能用在不会 `fork` 的宿主上**。

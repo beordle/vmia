@@ -1,10 +1,10 @@
-# 阶段 4：收回文件类操作
+# 阶段 3：文件、挂载表和设备
 
-目的：路径解析、标志校验、`stat` 编码、`fcntl` 语义等只在 `core/` 实现一次。平台只提供"按目录句柄加相对路径访问宿主文件"的原语，以及每种宿主文件的 `KernelFileOps` 表。
+目的：路径解析、标志校验、`stat` 编码、`fcntl` 语义等只在 `core/` 实现一次。所有文件系统（虚拟的和宿主的）实现同一个 `KernelFsOps` 接口，登记在挂载表里；所有打开的文件对象实现 `KernelFileOps`；设备节点登记在设备表里。
 
-前置：阶段 2 完成。与阶段 3 没有依赖，可以并行。行号是阶段 1 之前的，按函数名定位。下文 "mac" 指 `macos/darwin_guest.c`，"win" 指 `windows/worker.c`。
+前置：阶段 2 完成。本阶段排在阶段 4 之前，因为阶段 4 的 `mmap`（映射文件）和 `execve`（按路径打开可执行文件）需要本阶段的接口。行号是阶段 1 之前的，按函数名定位。下文 "mac" 指 `macos/darwin_guest.c`，"win" 指 `windows/worker.c`。
 
-本阶段分四步，顺序固定：4a 给宿主文件补 `ops` 表 → 4b 收回按 fd 的操作 → 4c 定义 `HostFs` 并收回按路径的操作 → 4d 管道和 memfd。
+本阶段分四步，顺序固定：3a 给宿主文件补 `ops` 表 → 3b 收回按 fd 的操作 → 3c 建立挂载表并收回按路径的操作 → 3d 管道和 memfd。
 
 ## 现状
 
@@ -144,7 +144,7 @@ int64_t windows_host_mount_unlink(WindowsHostMount *m, const char *abs, int rmdi
 - win：419-424、446-450、456-469、869-881、1105-1117、1203、1248、1263-1274、1291、1302、1318-1323、1329、1066、752；另有 `windows/rootfs.c:130`、`windows/fd_events.c:39`、`64`、`93`、`windows/win_hal.c:144`、`152`。
 - ARM64：323-325、421、427。
 
-## 4a 给所有文件对象补齐 `ops` 表
+## 3a 给所有文件对象补齐 `ops` 表
 
 **做什么。**
 
@@ -158,7 +158,7 @@ int (*fallocate)(void *obj, int mode, int64_t offset, int64_t length);
 int (*chmod)(void *obj, uint32_t mode);
 int (*utimens)(void *obj, const KernelTimespec times[2]);
 int (*describe)(void *obj, char *out, size_t cap);          // guest 可见的路径，供 /proc/self/fd/N 和 getcwd
-int (*host_mapping)(void *obj, HostMapSource *out);         // 阶段 3e 的 mem_map_file 使用
+int (*host_mapping)(void *obj, HostMapSource *out);         // 阶段 4e 的 mem_map_file 使用
 ```
 
 2. 把 socket 专用的槽位（`shutdown`、`sendto`、`recvfrom`、`bind`、`getsockname`、`listen`、`connect`、`accept`）移到单独的 `KernelSocketOps`，`KernelFileOps` 里放一个可为空的指针 `const KernelSocketOps *socket`。`netlink_ops` 和 `pair_ops` 相应调整。
@@ -182,7 +182,7 @@ int (*host_mapping)(void *obj, HostMapSource *out);         // 阶段 3e 的 mem
 
 **完成标准。** 每个 `GuestFileKind` 的对象都有非空的 `ops`；`KernelFileOps` 里没有 socket 槽位。
 
-## 4b 收回按 fd 的操作
+## 3b 收回按 fd 的操作
 
 **涉及的操作。** `FSTAT`、`FSTATFS`、`PREAD`、`PWRITE`、`LSEEK`、`FCNTL`、`IOCTL`、`GETDENTS`、`FTRUNCATE`、`FALLOCATE`、`FSYNC`、`FLOCK`、`FCHMOD`，以及 `GuestHost` 的 `rw`、`readv`、`writev`。
 
@@ -201,7 +201,7 @@ int (*host_mapping)(void *obj, HostMapSource *out);         // 阶段 3e 的 mem
 | `sys_fsync`、`sys_fdatasync` | | 返回 0 |
 | `sys_flock` | 操作码校验 | 返回 0 |
 | `sys_fchmod` | | `EPERM`（待确认应取的值） |
-| `sys_fcntl` | 在现有 `fcntl_guest` 的基础上，把锁命令（`F_GETLK` 等及 OFD 版本）的 `struct flock` 解码放进 `core/`，调用 `ops->setlk`；`F_ADD_SEALS`、`F_GET_SEALS` 调用对象上的封印槽位（4d 定义） | 锁：返回 0（Windows 现在的行为）；其他未知命令 `EINVAL` |
+| `sys_fcntl` | 在现有 `fcntl_guest` 的基础上，把锁命令（`F_GETLK` 等及 OFD 版本）的 `struct flock` 解码放进 `core/`，调用 `ops->setlk`；`F_ADD_SEALS`、`F_GET_SEALS` 调用对象上的封印槽位（3d 定义） | 锁：返回 0（Windows 现在的行为）；其他未知命令 `EINVAL` |
 | `sys_ioctl` | `FIONBIO`、`FIONREAD`、`FIOCLEX`、`FIONCLEX` 在 `core/` 里处理；其余请求号原样交给 `ops->ioctl`，参数的 guest 内存拷贝按请求号的方向和长度在 `core/` 完成（终端类请求的表取自 `guest_ioctl` 1599-1706） | `ENOTTY` |
 
 改完后：
@@ -220,53 +220,81 @@ int (*host_mapping)(void *obj, HostMapSource *out);         // 阶段 3e 的 mem
 
 **验证用例。** `fixtures/fd_table.c`、`fd_events.c`；`rootfs.*`；`python.*`、`node.*`；`cli.*`（`vim`、`tmux` 覆盖终端 ioctl）；gVisor 的 `read`、`write`、`pread64`、`pwrite64`、`lseek`、`fcntl`、`ioctl`、`getdents`、`stat`、`flock`、`fallocate`、`ftruncate`、`fsync`。
 
-## 4c 定义 `HostFs`，收回按路径的操作
+## 3c 挂载表，收回按路径的操作
 
 **涉及的操作。** `OPENAT`、`ACCESSAT`、`STATAT`、`STATX`、`STATFS`、`READLINKAT`、`MKDIRAT`、`MKNODAT`、`UNLINKAT`、`RENAMEAT`、`LINKAT`、`SYMLINKAT`、`FCHMODAT`、`UTIMENSAT`、`CHDIR`、`FCHDIR`、`GETCWD`、`UMASK`。
 
+### 现在的结构和它的问题
+
+现在按路径的操作有两层约定，都写在调用方的控制流里：
+
+1. 先调用 `kernel_vfs_try_xxx`。它覆盖 `/proc`、`/sys`、`/dev`，以及 Windows 上的 tmpfs 和 `/etc` 回退。返回 `KERNEL_VFS_PASSTHROUGH` 表示"不归我管"。
+2. 再问宿主。Windows 上宿主又分两层：先试宿主目录挂载（`windows_host_mount_*`），它也返回 `PASSTHROUGH`，再试 rootfs 镜像。
+
+这种写法的后果：每个操作都要记得按顺序问一遍，漏问就是缺陷（macOS 的 `mkdir`、`unlink`、`rename`、`symlink` 不查虚拟挂载，`darwin_guest.c:448-462`；Windows 的宿主挂载被 `rename`、`getdents`、`chdir` 忽略）。增加一种文件系统要改每一个操作。
+
 ### 接口
 
-新增 `core/host_fs.h`。粒度与 macOS 代理的请求一一对应，保证一次 syscall 仍然只有一次 IPC：
+`KernelFsOps`、`KernelFsNode`、`KernelMount` 的定义见 [ARCHITECTURE.md](ARCHITECTURE.md)。要点：
+
+- `KernelFsNode { uintptr_t handle; uint32_t aux; }` 是某个文件系统里的一个目录位置，内容由该文件系统解释。
+- 每个操作的参数是"目录位置加相对路径"。这个粒度与 macOS 代理的请求一一对应，保证一次 syscall 仍然只有一次 IPC。
+- `open` 成功时返回带 `KernelFileOps` 的资源，尚未装入 FD 表。传入的 `mode` 已经应用过 umask。
+- 某个文件系统不支持的操作，函数指针留空，`core/` 统一返回 `-EROFS`（只读挂载上的修改类操作）或 `-EPERM`。
+
+`KernelProcess` 增加：
 
 ```c
-// 宿主文件系统里的一个目录位置。内容由平台解释。
-typedef struct HostDir { uintptr_t handle; uint32_t mount; } HostDir;
-
-typedef struct HostFs {
-    HostDir root;
-
-    // 打开文件。成功时 *out 是带 ops 的资源，尚未装入 FD 表。mode 已经应用过 umask。
-    int64_t (*open)(HostDir dir, const char *path, uint64_t kflags, uint32_t mode, GuestFdResource *out);
-    int64_t (*stat)(HostDir dir, const char *path, int nofollow, KernelStat *out);
-    int64_t (*statfs)(HostDir dir, const char *path, KernelStatfs *out);
-    int64_t (*readlink)(HostDir dir, const char *path, char *out, size_t cap);
-    int64_t (*mkdir)(HostDir dir, const char *path, uint32_t mode);
-    int64_t (*mkfifo)(HostDir dir, const char *path, uint32_t mode);
-    int64_t (*unlink)(HostDir dir, const char *path, int remove_dir);
-    int64_t (*rename)(HostDir from, const char *from_path, HostDir to, const char *to_path, unsigned flags);
-    int64_t (*link)(HostDir from, const char *from_path, HostDir to, const char *to_path, int follow);
-    int64_t (*symlink)(const char *target, HostDir dir, const char *path);
-    int64_t (*chmod)(HostDir dir, const char *path, uint32_t mode, int nofollow);
-    int64_t (*utimens)(HostDir dir, const char *path, const KernelTimespec times[2], int nofollow);
-
-    // 把目录位置转成 guest 可见的绝对路径。getcwd 和虚拟挂载判断用。
-    int64_t (*describe)(HostDir dir, char *out, size_t cap);
-    // 从一个已打开的目录文件得到目录位置。openat 的 dirfd 和 fchdir 用。
-    int64_t (*dir_of)(const GuestFdResource *file, HostDir *out);
-    // 释放 dir_of 或 chdir 得到的目录位置。
-    void (*dir_release)(HostDir dir);
-} HostFs;
+KernelMount mounts[KERNEL_MOUNT_MAX];   // 按前缀长度从长到短排序
+unsigned mount_count;
+KernelCwd cwd;                          // { const KernelMount *mount; KernelFsNode node; }
 ```
 
-`KernelProcess` 增加 `const HostFs *fs;`、`HostDir cwd;`，`umask` 已在阶段 2 加入。
+### 文件系统的实现
 
-### `core/` 一侧
+| 文件系统 | 位置 | 来源 |
+| --- | --- | --- |
+| procfs | `core/fs/procfs.c` | `core/vfs.c` 里 `/proc` 的部分 |
+| sysfs | `core/fs/sysfs.c` | `core/vfs.c` 里 `/sys` 的部分 |
+| devfs | `core/fs/devfs.c` | `core/vfs.c` 里 `/dev` 的部分，加设备表（见下） |
+| tmpfs | `core/fs/tmpfs.c` | `core/vfs.c` 的 `tmp_ops`（726 行起）和相关的目录结构 |
+| etc 回退 | `core/fs/etcfs.c` | `kernel_vfs_try_etc_fallback_open`。它是一个只读文件系统，提供 `passwd`、`group`、`resolv.conf` 等的默认内容，叠在根文件系统之上，见"叠加"一段 |
+| Darwin 代理文件系统 | `macos/proxy_fs.c` | `darwin_guest.c` 里对 `rootfs_at` 的调用 |
+| Windows 镜像文件系统 | `windows/image_fs.c` | `windows/rootfs.c` |
+| Windows 目录文件系统 | `windows/dir_fs.c` | `windows/host_dir.c` |
+
+拆分 `core/vfs.c` 分两次提交：第一次只搬代码，四个新文件各自仍然导出原来的 `kernel_vfs_try_*` 分支；第二次改成 `KernelFsOps`。
+
+**叠加。** `/etc` 回退的语义是"根文件系统里没有这个文件时，用内置的默认内容"。挂载表的一个表项可以带一个 `fallback` 指针，指向另一个文件系统；`open` 和 `stat` 在主文件系统返回 `-ENOENT` 时再问它。这是一个最小的叠加机制，只支持只读的下层。完整的 overlay 文件系统以后可以作为一个独立的 `KernelFsOps` 实现加入，不需要改挂载表。
+
+**设备表。** `core/fs/devfs.c` 持有一张表：
+
+```c
+typedef struct KernelDevice {
+    const char *name;                    // "null"、"zero"、"tty"、"ptmx"、"pts/%u"
+    uint32_t major, minor;
+    uint32_t mode;
+    int64_t (*open)(KernelTask *task, const char *name, uint64_t kflags, GuestFdResource *out);
+} KernelDevice;
+
+int kernel_device_register(KernelProcess *process, const KernelDevice *device);
+```
+
+`null`、`zero`、`full`、`random`、`urandom` 由 `core/` 登记。终端设备（`tty`、`ptmx`、`pts/N`）由宿主在初始化时登记：macOS 的实现取自 `darwin_guest.c:534-599`。`sys_openat` 里不再有任何针对 `/dev/` 路径的分支。
+
+### 路径解析
 
 新增 `core/sys_path.c`。所有按路径的 syscall 共用一个解析函数：
 
 ```c
-// 把 (dirfd, guest 路径地址, AT_* 标志) 解析成下列三种结果之一：
-//   虚拟挂载里的绝对路径；宿主文件系统里的 (HostDir, 相对路径)；错误。
+typedef struct KernelPath {
+    const KernelMount *mount;
+    KernelFsNode node;        // 起点目录，属于 mount
+    const char *rest;         // 相对 node 的路径，指向 buffer 内部
+    char buffer[KERNEL_VFS_PATH_MAX];
+    int node_owned;           // 为真时调用方用完要 node_release
+} KernelPath;
+
 int64_t kernel_path_resolve(KernelTask *task, int dirfd, uint64_t path_address, unsigned at_flags,
                             KernelPath *out);
 ```
@@ -274,59 +302,65 @@ int64_t kernel_path_resolve(KernelTask *task, int dirfd, uint64_t path_address, 
 它负责的事情，现在分散在 mac 的 `guest_path`（394-417）、`resolve_abs_guest_path`（621）和 win 的 `path_argument_norm`（851）里：
 
 1. 从 guest 内存拷贝路径，长度上限 `KERNEL_VFS_PATH_MAX`，空路径和 `AT_EMPTY_PATH` 的处理。
-2. 确定起点：绝对路径用根；`AT_FDCWD` 用 `process->cwd`；其他 `dirfd` 取文件引用，虚拟目录用 `kernel_vfs_dir_path` 得到字符串前缀，宿主目录用 `fs->dir_of`。
-3. 判断目标是否落在虚拟挂载里：需要绝对路径时调用 `fs->describe` 取起点的路径，再用 `kernel_vfs_normalize` 拼接。**macOS 上这是一次额外的 IPC**。只有当路径可能进入虚拟挂载时才需要：给 `KernelVfs` 增加一个便宜的前缀检查，起点不在虚拟挂载之下、且相对路径不含 `..` 时可以跳过。现在的 mac 实现在 `open_guest` 里对每次打开都调用一次 `DESCRIBE`（621），所以这不会比现状更差。
+2. 确定起点。绝对路径：规范化之后按最长前缀选挂载，起点是该挂载的根，`rest` 是去掉前缀后的部分。相对路径：起点是 `process->cwd` 或 `dirfd` 对应的 `(mount, node)`，后者用该文件系统的 `node_of` 从打开的目录对象取得。
+3. **相对路径是否会离开起点所在的挂载。** 只有两种情况会：路径里有 `..` 分量；或者起点所在的挂载之下还嵌着别的挂载，并且路径的第一个分量正好是通往某个嵌套挂载点的下一级目录名。这两种情况下调用起点文件系统的 `describe` 取得起点的绝对路径，拼接、规范化，再按绝对路径处理。其他情况直接把相对路径交给起点所在的文件系统。
 
-每个 syscall 的语义：
+第 3 条的规则决定了 macOS 上的 IPC 次数。`describe` 是一次代理请求。按上面的规则，`open("lib/x.py")`、`stat("./foo")` 这类相对路径不需要它。现在的 mac 实现在 `open_guest` 里对每次打开都调用一次 `DESCRIBE`（621 行），所以新规则只会减少请求数。
 
-| 函数 | `core/` 负责 | 宿主调用 |
+**沙箱边界。** `core/` 的规范化只用来选挂载。宿主文件系统收到的 `rest` 仍然可能包含 `..` 和符号链接，**必须由宿主文件系统自己保证解析不越过它的根**：Darwin 的代理进程现在已经这样做，Windows 的镜像文件系统和目录文件系统也各自负责。不能因为 `core/` 做过规范化就放松宿主一侧的检查。
+
+### 每个 syscall 的语义
+
+下表里"文件系统调用"一列是 `kernel_path_resolve` 之后调用的 `KernelFsOps` 函数。
+
+| 函数 | `core/` 负责 | 文件系统调用 |
 | --- | --- | --- |
-| `sys_openat` | `O_PATH` 时屏蔽无关标志；标志合法性校验（取自 mac 645 行，Windows 现在没有校验）；`O_CREAT` 时应用 umask；先 `kernel_vfs_try_open`，再设备节点（`/dev/tty`、`/dev/ptmx`、`/dev/pts/N`，mac 534-599，经一个平台提供的 `open_device` 钩子），再 `fs->open`，`ENOENT` 时 `kernel_vfs_try_etc_fallback_open`；装入 FD 表并设置 `O_CLOEXEC`、`O_NONBLOCK` | `open` |
-| `sys_faccessat`、`faccessat2` | 模式和标志校验；先虚拟挂载；用 `stat` 的结果和有效 uid 判断读、写、执行位；只读挂载上请求写返回 `EROFS` | `stat` |
-| `sys_newfstatat`、`sys_statx` | 标志校验；`AT_EMPTY_PATH`；先虚拟挂载；按 guest 架构编码 | `stat` |
-| `sys_statfs` | 先虚拟挂载 | `statfs`，**针对目标路径**（mac 现在用的是 cwd，891 行） |
-| `sys_readlinkat` | `/proc/self/exe`、`/proc/self/fd/N`（后者用文件的 `ops->describe`）；先虚拟挂载；结果截断不加终止符 | `readlink` |
-| `sys_mkdirat` | 应用 umask；**先 `kernel_vfs_try_mkdir`**（mac 现在不查虚拟挂载） | `mkdir` |
-| `sys_mknodat` | 应用 umask；只支持 FIFO，普通文件模式走 `open(O_CREAT|O_EXCL)`（mac 现在返回 `EPERM`），其余返回 `EPERM` | `mkfifo` |
-| `sys_unlinkat` | 标志校验；先 `kernel_vfs_try_unlink` | `unlink` |
-| `sys_renameat2` | 标志校验；两端都在虚拟挂载时 `kernel_vfs_try_rename`，一端虚拟一端宿主返回 `EXDEV` | `rename` |
-| `sys_linkat` | 标志校验 | `link` |
-| `sys_symlinkat` | 先 `kernel_vfs_try_symlink` | `symlink` |
+| `sys_openat` | `O_PATH` 时屏蔽无关标志；标志合法性校验（取自 mac 645 行，Windows 现在没有校验）；`O_CREAT` 时应用 umask；装入 FD 表并设置 `O_CLOEXEC`、`O_NONBLOCK` | `open` |
+| `sys_faccessat`、`faccessat2` | 模式和标志校验；用 `stat` 的结果和有效 uid 判断读、写、执行位；只读挂载上请求写返回 `EROFS` | `stat` |
+| `sys_newfstatat`、`sys_statx` | 标志校验；`AT_EMPTY_PATH`；经 `abi->encode_stat` 按 guest 架构编码 | `stat` |
+| `sys_statfs` | 经 `abi->encode_statfs` 编码 | `statfs`，**针对目标路径**（mac 现在用的是 cwd，891 行） |
+| `sys_readlinkat` | 结果截断不加终止符。`/proc/self/exe`、`/proc/self/fd/N` 由 procfs 自己实现，后者用文件的 `ops->describe` | `readlink` |
+| `sys_mkdirat` | 应用 umask | `mkdir` |
+| `sys_mknodat` | 应用 umask；普通文件模式改走 `open(O_CREAT|O_EXCL)`（mac 现在返回 `EPERM`）；FIFO 交给文件系统；字符设备和块设备返回 `EPERM` | `mknod` |
+| `sys_unlinkat` | 标志校验 | `unlink` |
+| `sys_renameat2` | 标志校验；两端不在同一个挂载返回 `EXDEV` | `rename` |
+| `sys_linkat` | 标志校验；两端不在同一个挂载返回 `EXDEV` | `link` |
+| `sys_symlinkat` | | `symlink` |
 | `sys_fchmodat` | | `chmod` |
 | `sys_utimensat` | `UTIME_NOW`、`UTIME_OMIT` 解码；路径为空时走文件的 `ops->utimens` | `utimens` |
-| `sys_chdir`、`sys_fchdir` | 目标必须是目录；更新 `process->cwd`，释放旧的；虚拟目录作为 cwd 时记录字符串（Windows 现在支持，mac 不支持） | `stat`、`dir_of` |
+| `sys_chdir`、`sys_fchdir` | 目标必须是目录；更新 `process->cwd`，释放旧的 | `stat`、`node_of` |
 | `sys_getcwd` | 长度校验，`ERANGE` | `describe` |
 | `sys_umask` | 读写 `process->umask` | 无 |
 
-`kernel_vfs_try_*` 和 `KERNEL_VFS_PASSTHROUGH` 从 `core/vfs.h` 的公开接口移到 `core/` 内部头文件，平台不再可见。
+`kernel_vfs_try_*` 和 `KERNEL_VFS_PASSTHROUGH` 删除。
 
 ### macOS 的实现
 
-新文件 `macos/host_fs.c`，每个函数是对 `rootfs_at` 的一层包装：
+新文件 `macos/proxy_fs.c`，每个函数是对 `rootfs_at` 的一层包装：
 
-| `HostFs` 函数 | 代理请求 | 说明 |
+| `KernelFsOps` 函数 | 代理请求 | 说明 |
 | --- | --- | --- |
 | `open` | `ROOTFS_OPEN` | `KOPEN_*` → Darwin `O_*` 的转换取自 `open_guest` 652-659；按 `reply.directory` 和 `fstat` 的结果选 `ops` 表（文件、目录、流） |
 | `stat` | `ROOTFS_STAT`、`ROOTFS_LSTAT` | Darwin `struct stat` → `KernelStat` 的转换取自 `kernel_stat_from_darwin`（682） |
 | `statfs` | 待确认：现有代理没有按路径的 `statfs` 请求。可以先 `open(O_PATH)` 再 `fstatfs`，或给代理加一个请求 |
 | `readlink` | `ROOTFS_READLINK` | |
-| `mkdir`、`mkfifo`、`unlink`、`rename`、`link`、`symlink`、`chmod` | 同名请求 | 取自 `mutate_guest`（448-462）。`link` 的 follow 标志现在借用 `mode` 参数传 `0x400`，保持不变 |
+| `mkdir`、`mknod`（只支持 FIFO）、`unlink`、`rename`、`link`、`symlink`、`chmod` | 同名请求 | 取自 `mutate_guest`（448-462）。`link` 的 follow 标志现在借用 `mode` 参数传 `0x400`，保持不变 |
 | `utimens` | `rootfs_request_times` | |
 | `describe` | `ROOTFS_DESCRIBE` | |
-| `dir_of` | 从文件的私有数据里取 `RootfsHandle` | |
+| `node_of` | 从文件的私有数据里取 `RootfsHandle` | |
 
-`RootfsHandle` 和 `HostDir` 字段一致（fd 加挂载号），可以直接转换。
+`RootfsHandle` 和 `KernelFsNode` 字段一致（fd 加一个 32 位的号），可以直接转换。`RootfsHandle` 里的"挂载号"是代理进程一侧的卷挂载，对 `core/` 的挂载表不可见：在 `core/` 看来，整个代理是一个挂在 `/` 的文件系统。
 
 **umask 的两处注意。** 代理进程只在 `MKDIR` 和带 `O_CREAT` 的 `OPEN` 时清掉自己的 umask（`rootfs_ipc.c:176`）；`MKFIFO` 可能被应用两次 umask（待确认）。`core/` 应用 umask 之后，代理一侧应当对所有创建类请求都清掉自己的 umask。
 
 ### Windows 的实现
 
-新文件 `windows/host_fs.c`。Windows 没有目录句柄，`HostDir.handle` 指向一个引用计数的规范化绝对路径字符串：
+两个文件系统各自实现 `KernelFsOps`：`windows/image_fs.c`（只读的打包 rootfs）和 `windows/dir_fs.c`（宿主目录）。Windows 没有目录句柄，两者的 `KernelFsNode.handle` 都指向一个引用计数的、相对本文件系统根的规范化路径字符串。
 
-- `dir_of`：从文件的私有数据里取路径。**这要求宿主挂载的文件和 rootfs 镜像里的目录在打开时记住自己的路径**，现在没有（`worker.c` 里"没有每个 fd 的元数据"）。`host_dir.c` 和 `rootfs.c` 的打开函数各加一个路径字段。
-- 每个操作：把 `HostDir` 的路径和相对路径拼成绝对路径，先试宿主挂载（`windows_host_mount_*`），返回 `PASSTHROUGH` 再试 rootfs 镜像。
+- `node_of`：从文件的私有数据里取路径。**这要求目录在打开时记住自己的路径**，现在没有（`worker.c` 里"没有每个 fd 的元数据"）。两个文件系统的打开函数各加一个路径字段。
 - `windows_host_mount_open` 现在自己把 fd 装进表（`host_dir.h:27`），改为返回 `GuestFdResource`。
-- 宿主挂载上没有的操作（`rename`、`link`、`symlink`、`readlink`、`chmod`、`utimens`）返回 `-EROFS` 或 `-ENOSYS`，与现状一致。补齐它们不在本计划范围内。
+- 现在"先试宿主挂载，返回 `PASSTHROUGH` 再试镜像"的顺序变成挂载表里的表项：每个宿主目录挂载是一个表项，镜像挂在 `/`。
+- 镜像文件系统是只读的，修改类的函数指针留空。目录文件系统上现在没有的操作（`rename`、`link`、`symlink`、`readlink`、`chmod`、`utimens`）也先留空，与现状一致，补齐它们是独立的功能工作。
 
 **这一步自然消除的 Windows 缺陷。**
 
@@ -336,15 +370,27 @@ int64_t kernel_path_resolve(KernelTask *task, int dirfd, uint64_t path_address, 
 - `open` 有标志校验。
 - `access(X_OK)` 在 rootfs 镜像上不再一律返回 `EACCES`（`worker.c:1150` 的判断是 `args[2] & 3`）。
 
-### 虚拟挂载的启用项
+### 挂载表的初始内容
 
-`kernel_vfs_init` 的 `mount_flags` 两个平台不同（mac 没有 tmpfs 和 `/etc` 回退）。这是平台配置，保持不变，仍由平台在初始化时传入。
+由 worker 在启动时按配置建立。现在两个平台 `kernel_vfs_init` 的 `mount_flags` 不同，改成挂载表之后就是下面这张表：
+
+| 挂载点 | macOS | Windows |
+| --- | --- | --- |
+| `/` | 代理文件系统 | 镜像文件系统，带 etc 回退 |
+| `/proc`、`/sys`、`/dev` | procfs、sysfs、devfs | 同左 |
+| `/tmp`、`/dev/shm` | 不单独挂载，落在代理文件系统里 | tmpfs |
+| 用户指定的卷 | 由代理进程处理，`core/` 不可见 | 每个卷一个目录文件系统的表项 |
+
+`/tmp` 的差异来自作用域规则：内存 tmpfs 是进程级对象，只能用在不会 `fork` 的宿主上。见 ARCHITECTURE.md 的"所有权和作用域"和阶段 7.3。
 
 **完成标准。**
 
 - 18 个枚举项删除。`darwin_guest.c` 里没有 `guest_path`、`open_guest`、`mutate_guest`、`stat_guest_path`、`statx_guest`、`readlink_guest`、`chdir_guest`、`getcwd_guest`、`access_guest_path`、`set_guest_times`。
 - `windows/worker.c` 里没有 `path_argument`、`path_argument_norm`、`fill_kernel_stat_path`、`file_status`、`file_statx`、`worker.cwd`。
-- `core/vfs.h` 不再导出 `kernel_vfs_try_*`。
+- `kernel_vfs_try_*`、`KERNEL_VFS_PASSTHROUGH`、`windows_host_mount_*` 不再存在；`core/vfs.c` 拆成 `core/fs/` 下的文件。
+- `sys_openat` 里没有以 `/dev/`、`/proc/` 开头的字符串比较。
+- 单元测试 `tests/core/test_path.c`：用内存里的假文件系统建一张三层嵌套的挂载表，覆盖 `..` 越过挂载点、越过根、重复斜杠、尾部斜杠、`AT_EMPTY_PATH`、相对于嵌套挂载点父目录的路径、跨挂载的 `rename` 返回 `EXDEV`。
+- 单元测试 `tests/core/test_stat_layout.c`：`stat`、`statfs`、`dirent64` 在两个 guest 架构下的编码，逐字段对照 Linux 头文件里的偏移。
 
 **验证用例。** `rootfs.*`、`vfs.install`、`isolation.*`（验证沙箱边界没有被新的路径解析绕过）；`python.*`（大量 `stat`、`openat`）；`app.claude-install-arm64`；gVisor 的 `open`、`open_create`、`stat`、`statfs`、`mkdir`、`unlink`、`rename`、`link`、`symlink`、`readlink`、`chdir`、`getcwd`、`access`、`chmod`、`utimes`、`mknod`。
 
@@ -352,15 +398,15 @@ int64_t kernel_path_resolve(KernelTask *task, int dirfd, uint64_t path_address, 
 
 **风险。**
 
-- 路径解析是沙箱边界的一部分。`isolation.*` 和 `check_rootfs_boundary`（`suite.py:623`）必须通过；另外手工检查 `..` 越过根、符号链接指向挂载之外这两种情况仍然由代理一侧拒绝。`core/` 的规范化只用于判断是否进入虚拟挂载，**不能**用它的结果替代代理的解析。
+- 路径解析是沙箱边界的一部分。`isolation.*` 和 `check_rootfs_boundary`（`suite.py:623`）必须通过；另外手工检查 `..` 越过根、符号链接指向挂载之外这两种情况仍然由代理一侧拒绝。`core/` 的规范化只用于选挂载，**不能**用它的结果替代宿主文件系统自己的解析。
 - Windows 改用路径字符串当目录位置后，目录被重命名时 cwd 会失效，这与现状一致。
 
-## 4d 管道和 memfd
+## 3d 管道和 memfd
 
 **`PIPE`。** 按决策 D2 保留两种后端。`core/` 的 `sys_pipe2` 负责标志校验、把两个 fd 装表、写回 guest；创建一对端点交给一个宿主原语：
 
 ```c
-int64_t (*pipe_create)(unsigned kflags, GuestFdResource ends[2]);   // 加入 HostHal
+int64_t (*pipe_create)(unsigned kflags, GuestFdResource ends[2]);   // HostIpc 的成员
 ```
 
 macOS 的实现返回两个宿主管道 fd 包成的流对象（取自 `pipe_guest` 1364）；Windows 两个 worker 的实现调用 `kernel_pipe_create` 的内部部分。`socketpair`（`windows/worker.c:1037-1049` 的 `kernel_socketpair_create`）同样处理。
@@ -368,23 +414,20 @@ macOS 的实现返回两个宿主管道 fd 包成的流对象（取自 `pipe_gue
 **`MEMFD_CREATE`。** 现在只有 mac 实现（1284）：在 Darwin 临时目录 `mkstemp`，绕过代理；封印用一张表加扩展属性模拟（1240-1241）。
 
 - `core/` 的 `sys_memfd_create` 负责名字和标志校验。
-- 对象的创建交给宿主原语 `memfd_create(GuestFdResource *out)`。mac 的实现取自现有代码；Windows 可以用 `tmp_ops` 的内存文件（`core/vfs.c:726`）实现，使 memfd 在 Windows 上可用。
+- 对象的创建交给 `HostIpc.anon_file_create(GuestFdResource *out)`：一个没有名字、可以映射、`fork` 后共享的文件。mac 的实现取自现有代码；Windows 用 tmpfs 的内存文件实现，使 memfd 在 Windows 上可用。
 - 封印状态是对象的属性：在 `KernelFileOps` 增加 `get_seals`、`add_seals`，`sys_fcntl` 调用它们；写、截断、可写共享映射时的检查放在对象自己的 `write`、`ftruncate`、`host_mapping` 实现里。`darwin_guest.c:1240-1241` 的全局封印表改为对象的私有数据。
 
 **完成标准。** `PIPE`、`MEMFD_CREATE` 及 socket 类之外的所有枚举项删除。
 
-## 收尾：删除 `GuestOperation`
+## 收尾：删除 `GuestOperation`（阶段 4 之后）
 
-阶段 3 和阶段 4 完成后，枚举里只剩 socket 类（`GUEST_SOCKET` 到 `GUEST_RECVMSG`）。它们在两个平台上已经统一交给 `core/socket.c` 的 `guest_socket_operation`（mac 2482，win 1119）。
+3a 到 3d 完成后，文件类的枚举项全部删除；阶段 4 完成后，枚举里只剩 socket 类（`GUEST_SOCKET` 到 `GUEST_RECVMSG`）。它们在两个平台上已经统一交给 `core/socket.c` 的 `guest_socket_operation`（mac 2482，win 1119）。
 
 1. `linux.c` 的分发表直接调用 `core/socket.c` 里按操作拆开的函数。
 2. 删除 `GuestOperation` 枚举、`GuestHost.operation`、三个平台的 `operation()`。
-3. `GuestHost` 此时只剩 `files` 和 `events`。`files` 已在 `KernelProcess` 里；`events`（`GuestFdEventOps`）移入 `HostHal` 或 `KernelProcess`。删除 `GuestHost`，syscall 入口的签名变为：
+3. `GuestHost` 此时只剩 `files` 和 `events`。`files` 已在 `KernelProcess` 里；`events`（`GuestFdEventOps`）改为 `Host.events`。删除 `GuestHost`。
 
-```c
-GuestSyscallResult linux_aarch64_syscall(KernelTask *task, const GuestSyscall *call);
-GuestSyscallResult linux_x86_64_syscall(KernelTask *task, const GuestSyscall *call);
-```
+这一小节要等阶段 4 完成才能做，列在这里是因为它收的是本阶段开的头。
 
 **完成标准。** `grep -rn 'GuestOperation\|GuestHost\|GUEST_OPENAT' runtime/` 无结果（归档目录除外）。
 

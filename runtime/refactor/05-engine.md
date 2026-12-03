@@ -1,0 +1,184 @@
+# 阶段 5：统一执行引擎和 worker
+
+目的：影子翻译引擎的骨架只写一次；三个 worker 合并成一个；Windows 获得信号投递。
+
+前置：阶段 4 完成。到这时 worker 里已经没有 Linux 语义，剩下的只有"引擎适配"和"宿主装配"两类代码，本阶段把它们分开。
+
+行号对应提交 `2a9b31f`，按函数名定位。
+
+## 现状
+
+同一个引擎有三份适配代码：
+
+| 文件 | 行数 | guest 架构 | 宿主 | 翻译粒度 |
+| --- | --- | --- | --- | --- |
+| `macos/fixed_native.c` | 1714 | aarch64 | Darwin | 按页（`translate_page_locked`，550） |
+| `windows/aarch64_worker.c` | 738 | aarch64 | Win32 | 按页（`translate_page_locked`，190） |
+| `windows/x86_shadow.c` 加 `windows/worker.c` 的一部分 | 458 加若干 | x86-64 | Win32 | 按基本块（`translate_block_locked`，174） |
+
+前两份针对同一个翻译器 `arch/aarch64/shadow_emit.c`，函数名都相同：
+
+| 职责 | `macos/fixed_native.c` | `windows/aarch64_worker.c` | 两份的差别只在 |
+| --- | --- | --- | --- |
+| 分配代码银行 | `allocate_bank`（385） | `allocate_bank`（103） | `mmap(MAP_JIT)` 对 `VirtualAlloc(PAGE_EXECUTE_READWRITE)` |
+| 页表下标 | `table_index` | `table_index` | 无 |
+| 淘汰一页并撤销指向它的回填 | `evict_page_from_table`（406） | `evict_page_from_table`（122） | 写代码前后的 `pthread_jit_write_protect_np` 和刷新指令缓存的调用 |
+| 翻译一页 | `translate_page_locked`（550） | `translate_page_locked`（190） | 同上 |
+| 取得某个 guest PC 的影子地址 | `enter_guest_pc_locked`（616） | `enter_guest_pc_locked`（252） | 无 |
+| 间接跳转、直接跳转回填 | `aarch64_shadow_resolve_indirect`、`_direct` | 同名 | 写代码的方式 |
+| 写监视 | `arm_watch`（502）、`handle_write_watch_fault`（526） | `arm_watch_locked`、`page_is_immutable` | `mprotect` 对 `VirtualProtect`；故障来自信号对来自 VEH |
+| 陷入 | `aarch64_shadow_handle_trap` | 同名 | 无 |
+| syscall 入口 | `aarch64_shadow_handle_syscall` | 同名 | 阶段 4 之后应当相同 |
+| 故障入口 | `fn_signal_handler`（1606） | `win_veh_handler`（565） | 宿主的故障上报方式 |
+
+`windows/x86_shadow.c` 的形态最接近目标：它已经是一个独立模块，对外只有 `x86_shadow_init`、`x86_shadow_lookup_or_translate`、`x86_shadow_invalidate_range`、`x86_shadow_reset_all`、`x86_shadow_handle_veh`、`x86_shadow_stats` 六个函数。但它直接调用 Win32 接口，并且它的进入汇编 `arch/x86_64/shadow_entry.S:120`、`210` 用 `gs:[0x30]` 取 Windows 的 TEB 来找线程状态。
+
+`fixed_native.c` 里除了引擎适配，还有三类不属于引擎的内容。它们在阶段 4 已经迁走，这里列出来是为了确认本阶段开始时它们确实不在了：
+
+| 内容 | 函数 | 去向 |
+| --- | --- | --- |
+| 信号语义 | `fn_dequeue_signal_locked`、`fn_has_deliverable_signal_locked`、`fn_sigaltstack_locked`、`fn_kill_locked`、`fn_rt_sigqueueinfo_locked`、`fn_sigtimedwait_locked`、`fn_sigsuspend_locked` | 阶段 4b，`core/signal.c` |
+| 线程创建 | `fn_clone_thread`、`fn_thread_start`、`publish_tid`、`writable_tid` | 阶段 4d，`core/sys_task.c` 加 `HostThread` |
+| 杂项 syscall | `fn_sysinfo`、`fn_affinity` | 阶段 4c |
+
+## 目标
+
+```
+engine/shadow/
+    engine.c        Engine 接口的实现：load、run、kick、invalidate、block_enter、block_leave、reset
+    cache.c         代码银行、guest PC 到影子地址的查找表、淘汰
+    patch.c         直接跳转的回填和撤销
+    watch.c         写监视的登记和触发后的失效
+    threads.c       线程状态的登记，按 tid 查找，安全点
+    fault.c         把宿主上报的故障分类：写监视命中、guest 的内存错误、引擎自身的错误
+    translator.h    每个 guest 架构的翻译器要实现的接口
+arch/aarch64/       翻译器、进入和分发的汇编、AArch64ThreadState
+arch/x86_64/        同上
+```
+
+引擎骨架与翻译器之间的接口：
+
+```c
+typedef struct ShadowTranslator {
+    size_t thread_state_size, thread_state_align;
+    size_t bank_header_bytes;
+    int (*build_bank_header)(void *buf, size_t cap);
+    // 从 guest_pc 开始翻译一个单元。单元的大小由翻译器决定：aarch64 是一页，x86-64 是一个基本块。
+    int (*translate)(const ShadowTranslateRequest *req, ShadowTranslateResult *out);
+    // 把一个尚未解析的直接跳转改成直达目标，以及撤销。
+    void (*patch_direct)(void *site, uintptr_t target);
+    void (*unpatch_direct)(void *site);
+    // 由影子代码里的宿主 PC 反查 guest PC（异步信号和故障用）。
+    uint64_t (*guest_pc_of)(const ShadowUnit *unit, uintptr_t host_pc);
+    // 线程状态与 GuestContext 之间的转换。
+    void (*context_get)(const void *thread_state, GuestContext *out);
+    void (*context_set)(void *thread_state, const GuestContext *in);
+    // 进入影子代码，不返回。
+    _Noreturn void (*enter)(void *thread_state, uintptr_t shadow_pc);
+} ShadowTranslator;
+```
+
+引擎骨架需要的宿主能力全部来自 `Host`：
+
+| 能力 | 接口 | Darwin | Win32 |
+| --- | --- | --- | --- |
+| 分配可执行内存 | `HostMem.exec_alloc` | `mmap(MAP_JIT)` | `VirtualAlloc` |
+| 写代码前后的开关 | `HostMem.exec_write_begin`、`exec_write_end` | `pthread_jit_write_protect_np`，结束时 `sys_icache_invalidate` | 结束时 `FlushInstructionCache` |
+| 写监视 | `HostMem.protect` | `mprotect` | `VirtualProtect` |
+| 故障上报 | `HostThread.set_fault_handler`，回调参数是宿主无关的 `HostFault { address, access, host_pc, 寄存器的读写函数 }` | `sigaction(SIGSEGV, SIGBUS)` | 向量化异常处理 |
+| 让目标线程到达安全点 | `HostThread.interrupt` | `pthread_kill` 加信号处理函数 | 挂起线程、改写上下文、恢复 |
+| 每线程指针 | 见 5.1 | x18 | x18（ARM64）、TEB 槽（x64） |
+
+## 步骤
+
+### 5.1 闸门：确认 aarch64 的两份适配可以合并
+
+**做什么。** 逐函数对比上表列出的十组同名函数，写出一张差异表，放进本文件的附录。每一处差异归入下面三类之一：
+
+| 类别 | 处理 |
+| --- | --- |
+| 宿主原语不同（分配、保护、刷新缓存） | 进 `Host` |
+| 一边有、另一边没有的功能（例如 macOS 的代码银行在 `fork` 之后需要重建，`fixed_native.c:1434`） | 进引擎骨架，由宿主能力标志控制 |
+| 行为不同且说不清原因 | 停下来报告 |
+
+同时处理每线程指针：`arch/x86_64/shadow_entry.S` 里 `gs:[0x30]` 加 `X86_TEB_STATE_OFF` 的两处，改成一个宏 `SHADOW_LOAD_THREAD_STATE reg`，定义在由 `-I` 路径选择的 `shadow_host.inc` 里。Win32 的定义就是现在的两条指令。这样汇编文件本身不再出现宿主名字。
+
+**闸门。** 第三类差异超过五处，或者合并后的骨架需要超过三个"宿主能力标志"，说明两份实现的差距比表面上大。停下来报告，本阶段改为只做 5.3 和 5.4。
+
+### 5.2 抽出引擎骨架
+
+顺序固定，每一步之后三个目标都能构建并通过回归：
+
+1. **以 `windows/x86_shadow.c` 为起点。** 它已经是独立模块。把其中的 Win32 调用换成 `Host` 的调用，把对 `arch/x86_64` 的直接调用换成经 `ShadowTranslator`。移到 `engine/shadow/`。这一步只影响 Windows x64。
+2. **Windows ARM64 接入。** 给 `arch/aarch64` 写 `ShadowTranslator` 实现，`windows/aarch64_worker.c` 删除自己的十组函数，改用 `engine/shadow/`。这个 worker 功能最少、用户最少，适合先验证骨架对"按页翻译"也成立。
+3. **macOS 接入。** `macos/fixed_native.c` 删除同样的十组函数。这是风险最大的一步，单独提交，按 `PERFORMANCE_HANDOFF.md` 复测。
+
+骨架里"翻译单元"的抽象要同时容纳按页和按块两种粒度：查找表的键是 guest PC，值是影子地址；淘汰和失效按 guest 地址范围进行。翻译器在 `ShadowTranslateResult` 里报告这个单元覆盖的 guest 地址范围。
+
+**性能约束。** 间接跳转的快路径在汇编里，不经过骨架的 C 代码。骨架只在未命中、回填、失效时被调用。本步骤不得改变快路径的指令序列；每一步之后对比 `PERFORMANCE_HANDOFF.md` 里的指标，下降超过 2% 就停下来查原因。
+
+**完成标准。**
+
+- `allocate_bank`、`evict_page_from_table`、`translate_page_locked`、`enter_guest_pc_locked` 在仓库里各只有一份定义。
+- `engine/shadow/` 不包含任何宿主头文件。
+- `arch/` 不包含任何宿主头文件，汇编文件里没有 `gs:[0x30]`。
+
+### 5.3 合并 worker
+
+到这时三个 worker 的 `main` 做的是同一件事，只有装配的对象不同：
+
+```c
+int worker_main(const WorkerConfig *config) {          // worker/main.c
+    const Host *host = host_get();                       // 由链接进来的宿主目录提供
+    Instance *instance = instance_connect(config);       // 有 supervisor 时连接，否则用进程内默认实现
+    KernelProcess *process = kernel_process_create(host, instance);
+    kernel_mounts_setup(process, config->mounts, config->mount_count);   // 挂载表
+    const GuestAbi *abi = guest_abi_for(config->image);  // 由 ELF 头里的 e_machine 决定
+    const Engine *engine = engine_for(abi->machine);     // 现在只有影子引擎
+    kernel_process_bind(process, abi, engine);
+    return kernel_exec_initial(process, config->argv, config->envp);     // 不返回，直到进程退出
+}
+```
+
+**做什么。**
+
+1. 新增 `worker/main.c`，内容如上。
+2. 每个宿主提供 `host/<name>/worker_entry.c`：解析启动参数和环境变量，填好 `WorkerConfig`（rootfs 的位置、挂载列表、标准输入输出、是否在实例里），调用 `worker_main`。沙箱相关的初始化（macOS 上与 launcher 的握手，Windows 上 AppContainer 内的初始化）留在这里。
+3. `macos/worker.c`、`windows/worker.c`、`windows/aarch64_worker.c` 删除。
+4. **Windows 的两个 worker 合并成一个可执行文件的源码**：guest 架构由 ELF 头决定，不再由"编译的是哪个 worker"决定。一个宿主架构的构建产物只链接它能运行的翻译器（ARM64 宿主链接 `arch/aarch64`，x64 宿主链接 `arch/x86_64`）。跨架构翻译不在本计划范围内，但到这时它只是"再链接一个翻译器"。
+
+**这一步自然消除的差异。** Windows ARM64 的 worker 现在缺少大量功能（没有信号处置表，创建线程时不保存 `CLONE_CHILD_CLEARTID`，阻塞读取时持有全局锁）。合并后它与 x64 走同一份代码，这些差异不再存在。
+
+**完成标准。**
+
+- 仓库里只有一个 `worker_main`。
+- `runtime/sources.txt` 里 `windows-x64` 和 `windows-arm64` 两段的区别只有 `arch/` 下的文件。
+- Windows ARM64 的回归套件失败名单不长于 x64 的。
+
+### 5.4 Windows 的信号投递
+
+**为什么现在可以做。** 阶段 4b 之后，选信号、算掩码、默认动作、`SA_RESTART`、信号帧的编码都在 `core/` 和 `abi/` 里，引擎只需要做两件事：在安全点调用 `kernel_signal_deliver`，以及实现 `kick`。5.2 之后这两件事在引擎骨架里只写一次，macOS 上已经验证过。Windows 缺的只有宿主原语。
+
+**做什么。**
+
+1. `abi/x86_64/signal_frame.c`：实现 `GuestAbi.signal_frame_push` 和 `signal_frame_pop`，布局按 Linux x86-64 的 `rt_sigframe`（`ucontext` 加 `siginfo`，浮点状态用 `FXSAVE` 格式）。在 Linux 上写单元测试：构造一个帧，再解析回来，寄存器应当一致；另外用一个真实的 Linux x86-64 程序在信号处理函数里把自己的帧打印出来，对比偏移。
+2. `HostThread.interrupt` 的 Win32 实现：`SuspendThread`，`GetThreadContext`，判断线程是否停在影子代码里（PC 落在代码银行内）。在影子代码里就把 PC 改到引擎的异步信号跳板再 `ResumeThread`；在宿主代码里就只设置待处理标志，线程回到 guest 之前的安全点会检查它。阻塞在宿主等待里的线程由 `KernelThreadBlocker` 的唤醒机制处理（`core/waiter.h`）。
+3. 故障类信号（`SIGSEGV`、`SIGBUS`、`SIGFPE`、`SIGILL`）：VEH 回调经 `fault.c` 分类后调用 `kernel_fault`。
+4. `kernel_block_begin` 返回"被信号打断"时，syscall 返回 `-EINTR` 或按 `SA_RESTART` 重启，这部分已经在 `core/` 里。
+
+**不做的事。** 不实现"Windows 进程之间"的信号。Windows 上 guest 进程之间发信号需要实例服务，见阶段 7。本步骤完成后，进程给自己发信号、线程之间发信号、定时器信号、故障信号、终端产生的 `SIGINT` 可用。
+
+**完成标准。**
+
+- 回归套件里 `signal.*` 的用例在 Windows 上通过；gVisor 的 `sigaction`、`sigaltstack`、`sigreturn`、`kill`（对自身）、`alarm`、`itimer`、`fault` 套件在 Windows 上的失败名单与 macOS 一致。
+- `windows/` 或 `host/win32/` 里没有任何 Linux 信号号和信号帧结构。
+
+## 本阶段完成后的状态
+
+- 一个引擎骨架，两个翻译器，一个 worker 入口。
+- 增加一个宿主不需要写引擎代码；增加一个 guest 架构不需要写宿主代码。
+- 三个宿主和架构的组合（Darwin 上的 aarch64、Win32 上的 aarch64、Win32 上的 x86-64）在功能上的差异只来自宿主原语的能力，例如 Windows 没有 `fork`。
+
+## 附录：5.1 的差异表
+
+由执行者在 5.1 填写。
