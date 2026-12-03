@@ -1,5 +1,5 @@
-// A program that loads a library at run time (dlopen), for tests/linux/run.sh: the AOT engine
-// translates the library when the dynamic linker maps it, as it does the program's own images.
+// A program that loads a library at run time (dlopen), for tests/linux/run.sh: the engine runs
+// code the dynamic linker mapped after start, including at a shifted address and in a fork child.
 //
 //   dlopen PROGRAM: dlopen LIBRARY [shift|fork]
 //                                    prints "function ADDRESS" (the library's library_value) and
