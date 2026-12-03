@@ -1,13 +1,19 @@
 // A guest program for the snapshot tests (run.sh): it is snapshotted while it runs, killed, and
 // restored in another worker, where it must go on as if nothing had happened.
 //
-//   snapshot counter N      prints "count I" every 20 ms for I < N, then "done"; the monotonic
-//                           clock must never go back
+//   snapshot counter N      prints "ids PID TID", then "count I" every 20 ms for I < N, then
+//                           "ids PID TID" again and "done"; the monotonic clock must never go
+//                           back, and a restore keeps the pid and the tid
 //   snapshot state GO_FILE  sets up a pipe holding bytes, an eventfd, a timerfd, an epoll
 //                           instance and a thread blocked in read(), prints "ready", and waits
-//                           for GO_FILE; then checks each of them and prints "PASSED". It also
+//                           for GO_FILE; then checks each of them and prints "PASSED". The
+//                           thread prints "reader PID TID" before it blocks and after. It also
 //                           has /etc/hostname open partway, and a listening loopback socket,
-//                           which a restore closes: its port is free again
+//                           which a restore closes: its port is free again. A shared
+//                           anonymous mapping split into three regions and a hole in one
+//                           granule keeps its bytes, its protections and the hole, and stays
+//                           shared with a fork child ("shared kept", "shared after fork"); the
+//                           main thread's robust list head stays ("robust list kept")
 //   snapshot signal GO_FILE on an x86-64-v3 guest: sets YMM1, raises SIGUSR1, and in the handler
 //                           writes new values for YMM1 into the frame, prints "in handler" and
 //                           waits for GO_FILE; after the handler returns, YMM1 must hold them.
@@ -16,6 +22,9 @@
 //                           "before ADDRESS", counts as counter N does, then looks up before.test
 //                           and after.test and prints "again ADDRESS" and "after ADDRESS"; exits 0
 //                           when before.test kept its address and after.test has another
+//   snapshot mapped FILE    maps a page of FILE (created) MAP_SHARED, writes into it, and counts
+//                           as counter 60 does: a snapshot must refuse the shared file mapping,
+//                           and the guest go on
 //
 // Output goes straight to descriptor 1 (dprintf), so that no stdio buffer is in a snapshot.
 
@@ -32,9 +41,12 @@
 #include <string.h>
 #include <signal.h>
 #include <sys/auxv.h>
+#include <sys/syscall.h>
 #include <sys/epoll.h>
 #include <sys/socket.h>
 #include <sys/eventfd.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
 #include <sys/timerfd.h>
 #include <time.h>
 #include <unistd.h>
@@ -46,6 +58,10 @@ static int64_t monotonic_ns(void) {
 }
 
 static int64_t last_ns;
+
+static void print_ids(const char *what) {
+    dprintf(1, "%s %d %ld\n", what, (int)getpid(), (long)syscall(SYS_gettid));
+}
 
 // The monotonic clock goes on from where the snapshot was taken.
 static void check_monotonic(void) {
@@ -63,6 +79,7 @@ static void pause_ms(int ms) {
 }
 
 static int counter(int count) {
+    print_ids("ids");
     for (int i = 0; i < count; ++i) {
         check_monotonic();
         dprintf(1, "count %d\n", i);
@@ -75,6 +92,7 @@ static int counter(int count) {
     if (until.tv_nsec >= 1000000000) until.tv_sec += 1, until.tv_nsec -= 1000000000;
     while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &until, NULL) == EINTR) {}
     check_monotonic();
+    print_ids("ids");
     dprintf(1, "done\n");
     return 0;
 }
@@ -104,8 +122,10 @@ static int blocked[2];
 static void *reader(void *argument) {
     (void)argument;
     char buffer[32] = {0};
+    print_ids("reader");
     ssize_t count = read(blocked[0], buffer, sizeof(buffer) - 1);
     dprintf(1, "thread read %zd: %s\n", count, count > 0 ? buffer : "");
+    print_ids("reader");
     return NULL;
 }
 
@@ -114,7 +134,21 @@ static int fail(const char *what) {
     return 1;
 }
 
+// A robust list with no entry: its head points at itself.
+static struct {
+    void *next;
+    long futex_offset;
+    void *pending;
+} robust_head = {&robust_head, 0, NULL};
+
 static int state(const char *go) {
+    // Four shared pages: 0 read-write, 1 read-only, 2 unmapped, 3 read-write.
+    long page = sysconf(_SC_PAGESIZE);
+    unsigned char *shared = mmap(NULL, 4 * page, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (shared == MAP_FAILED) return fail("shared mmap");
+    for (int i = 0; i < 4; ++i) memset(shared + i * page, 0x40 + i, page);
+    if (mprotect(shared + page, page, PROT_READ) || munmap(shared + 2 * page, page)) return fail("shared split");
+    if (syscall(SYS_set_robust_list, &robust_head, sizeof(robust_head))) return fail("set_robust_list");
     int held[2];
     if (pipe(held) || pipe(blocked)) return fail("pipe");
     if (write(held[1], "held bytes", 10) != 10) return fail("write");
@@ -177,6 +211,31 @@ static int state(const char *go) {
     if (second < 0 || bind(second, (struct sockaddr *)&address, sizeof(address)) || listen(second, 1))
         return fail("the restored socket's port");
     dprintf(1, "socket reset, port free\n");
+    // The shared mapping: its bytes, and the hole, which mincore finds unmapped (ENOMEM).
+    unsigned char vector;
+    if (shared[0] != 0x40 || shared[page] != 0x41 || shared[3 * page + page - 1] != 0x43)
+        return fail("the shared mapping's bytes");
+    errno = 0;
+    if (mincore(shared + 2 * page, page, &vector) == 0 || errno != ENOMEM) return fail("the shared mapping's hole");
+    if (mincore(shared + page, page, &vector)) return fail("the shared mapping's read-only page");
+    dprintf(1, "shared kept\n");
+    pid_t child = fork();
+    if (child < 0) return fail("fork");
+    if (!child) {
+        shared[0] = 0x50;
+        shared[3 * page] = 0x53;
+        _exit(0);
+    }
+    int status;
+    if (waitpid(child, &status, 0) != child || !WIFEXITED(status) || WEXITSTATUS(status))
+        return fail("the fork child");
+    if (shared[0] != 0x50 || shared[3 * page] != 0x53) return fail("the shared mapping after a fork");
+    dprintf(1, "shared after fork\n");
+    void *head = NULL;
+    size_t head_size = 0;
+    if (syscall(SYS_get_robust_list, 0, &head, &head_size) || head != &robust_head || head_size != sizeof(robust_head))
+        return fail("the robust list after the restore");
+    dprintf(1, "robust list kept\n");
     check_monotonic();
     dprintf(1, "PASSED\n");
     return 0;
@@ -234,12 +293,24 @@ static int signal_frame(const char *go) {
     return 0;
 }
 
+static int mapped(const char *path) {
+    int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0 || ftruncate(fd, 4096)) return fail("cannot create the file to map");
+    char *page = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (page == MAP_FAILED) return fail("cannot map the file shared");
+    close(fd);
+    strcpy(page, "mapped");
+    return counter(60);
+}
+
 int main(int argc, char **argv) {
     last_ns = monotonic_ns();
     if (argc == 3 && !strcmp(argv[1], "counter")) return counter(atoi(argv[2]));
     if (argc == 3 && !strcmp(argv[1], "state")) return state(argv[2]);
     if (argc == 3 && !strcmp(argv[1], "signal")) return signal_frame(argv[2]);
     if (argc == 3 && !strcmp(argv[1], "names")) return names(atoi(argv[2]));
-    dprintf(2, "usage: snapshot counter N | snapshot state GO_FILE | snapshot signal GO_FILE | snapshot names N\n");
+    if (argc == 3 && !strcmp(argv[1], "mapped")) return mapped(argv[2]);
+    dprintf(2, "usage: snapshot counter N | snapshot state GO_FILE | snapshot signal GO_FILE | snapshot names N |"
+               " snapshot mapped FILE\n");
     return 2;
 }

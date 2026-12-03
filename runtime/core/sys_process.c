@@ -1,9 +1,12 @@
 #include "sys_process.h"
+#include "sys_cred.h"
 #include "errno_map.h"
 #include "futex.h"
 #include "instance.h"
 #include "signal.h"
 #include "sys_signal.h"
+#include "sys_exec.h"
+#include "sys_file.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -21,6 +24,7 @@ int kernel_process_start(KernelTask *task, int64_t host, int64_t host_thread, co
     int32_t pid = kernel_ptable_add_process(table, 0, 0, LINUX_SIGCHLD, host, host_thread, NULL);
     if (pid < 0) return pid;
     process->pid = task->tid = table->self = pid;
+    kernel_cred_start(task);
     if (program) kernel_process_show(process, program);
     return 0;
 }
@@ -36,6 +40,7 @@ void kernel_process_forked(KernelTask *task, int32_t pid, int64_t host, int64_t 
     if (!table) return;
     task->process->pid = task->tid = table->self = pid;
     kernel_ptable_set_host(table, pid, host, host_thread);
+    kernel_cred_adopt(task);
 }
 
 // ---- clone --------------------------------------------------------------------------------------
@@ -55,6 +60,8 @@ int64_t kernel_clone_task(KernelTask *task, const KernelCloneArgs *request, int 
     int32_t id = thread ? kernel_ptable_add_thread(table, process->pid, 0)
                         : kernel_ptable_add_process(table, 0, process->pid, (int)(flags & KERNEL_CSIGNAL), 0, 0, NULL);
     if (id < 0) return id;
+    // The child's credentials are the calling thread's, which may differ from its process's.
+    kernel_ptable_set_cred(table, id, kernel_task_cred(task));
     const uint64_t args[6] = {flags, request->stack, request->parent_tid, request->child_tid, request->tls,
                               (uint64_t)id};
     int64_t made = create(task, kind, args, context);
@@ -91,13 +98,25 @@ int kernel_exec_end_threads(KernelTask *task) { return kernel_signal_stop_others
 
 static void robust_exit(KernelTask *task);
 
+// The credentials the new program runs with (kernel_cred_on_exec), from the set-ID bits of the
+// file that runs.
+static void exec_credentials(KernelTask *task, const KernelExec *program) {
+    KernelStat file = {0};
+    if (program->file && kernel_file_stat(program->file, &file)) file = (KernelStat){0};
+    kernel_cred_on_exec(task, &file);
+}
+
 void kernel_process_exec(KernelTask *task, const KernelExec *program) {
     KernelProcessTable *table = kernel_process_table(task->process);
-    if (!table) return;
+    if (!table) {
+        exec_credentials(task, program);
+        return;
+    }
     robust_exit(task); // in the old program's memory, still there
     kernel_ptable_exec(table, task->process->pid, task->tid, program->path);
     kernel_process_show(task->process, program);
     task->tid = task->process->pid;
+    exec_credentials(task, program);
 }
 
 void kernel_task_exit(KernelTask *task) {
@@ -222,13 +241,24 @@ int64_t kernel_waitid(KernelTask *task, const uint64_t args[6]) {
 
 // ---- Signals ------------------------------------------------------------------------------------
 
+// May `sender` signal `target` (kill(2)'s check_kill_permission)? Its own process always.
+static int may_signal(const KernelTask *sender, int32_t session, const KernelSignalTarget *target, int signal) {
+    if (target->tgid == sender->process->pid) return 0;
+    return kernel_cred_may_signal(kernel_task_cred(sender), target->uid, target->suid, signal,
+                                  session && target->sid == session);
+}
+
 int64_t kernel_process_signal(KernelTask *sender, HostSignalTarget kind, int32_t target, int32_t group,
                               const LinuxSignalfdSiginfo *info) {
     KernelProcessTable *table = kernel_process_table(sender->process);
     const HostProc *proc = sender->process->host->proc;
+    KernelPidRecord self;
+    int32_t session = kernel_ptable_get(table, sender->process->pid, &self) ? 0 : self.sid;
+    int signal = (int)info->ssi_signo;
     if (kind == HOST_SIGNAL_THREAD) {
         KernelSignalTarget thread;
         int error = kernel_ptable_thread_target(table, group, target, &thread);
+        if (!error) error = may_signal(sender, session, &thread, signal);
         if (error) return error;
         // Nothing left to signal, or not started yet: as if it had arrived and been dropped.
         if (thread.zombie || !thread.host || !thread.host_thread) return 0;
@@ -245,9 +275,13 @@ int64_t kernel_process_signal(KernelTask *sender, HostSignalTarget kind, int32_t
     int64_t result = count < 0 ? count : -LINUX_ESRCH;
     int sent = 0;
     for (int index = 0; index < count; ++index) {
-        int64_t error = targets[index].zombie || !targets[index].host
-                            ? 0
-                            : proc->send_signal(sender, kind, (int32_t)targets[index].host, 0, info);
+        // A group or everyone: those the sender may not signal are left out, and EPERM only when
+        // that is all of them.
+        int64_t error = may_signal(sender, session, &targets[index], signal);
+        if (!error)
+            error = targets[index].zombie || !targets[index].host
+                        ? 0
+                        : proc->send_signal(sender, kind, (int32_t)targets[index].host, 0, info);
         if (!error) sent = 1;
         else result = error;
     }
@@ -277,12 +311,17 @@ int64_t kernel_set_robust_list(KernelTask *task, uint64_t head, uint64_t size) {
 int64_t kernel_get_robust_list(KernelTask *task, int32_t tid, uint64_t head_out, uint64_t size_out) {
     KernelProcess *process = task->process;
     KernelProcessTable *table = kernel_process_table(process);
-    KernelPidRecord target, caller;
+    KernelPidRecord target;
     if (tid < 0) return -LINUX_ESRCH;
     int error = kernel_ptable_get(table, tid ? tid : task->tid, &target);
     if (error) return error;
-    // Another user's threads are not the caller's to look at (Linux asks ptrace's permission).
-    if (tid && !kernel_ptable_get(table, process->pid, &caller) && caller.uid && caller.uid != target.uid)
+    // Another user's threads are not the caller's to look at: ptrace's permission with the
+    // caller's real ids (PTRACE_MODE_READ_REALCREDS).
+    const KernelCredentials *mine = kernel_task_cred(task);
+    const KernelCredentials *theirs = &target.cred;
+    if (tid && !kernel_cred_capable(mine, KERNEL_CAP_SYS_PTRACE) &&
+        (mine->uid != theirs->uid || mine->uid != theirs->euid || mine->uid != theirs->suid ||
+         mine->gid != theirs->gid || mine->gid != theirs->egid || mine->gid != theirs->sgid))
         return -LINUX_EPERM;
     uint64_t size = ROBUST_LIST_HEAD_SIZE;
     if (guest_copy_out(process->memory, size_out, &size, sizeof(size)) ||
@@ -313,7 +352,11 @@ void kernel_process_robust_exit(KernelProcess *process) {
 
 // ---- Terminals ----------------------------------------------------------------------------------
 
-enum { LINUX_SIGTTIN = 21, LINUX_SIGTTOU = 22, LINUX_TOSTOP = 0x100, TERMIOS_LFLAG = 12, TERMIOS_SIZE = 36 };
+enum {
+    LINUX_SIGINT = 2, LINUX_SIGQUIT = 3, LINUX_SIGTSTP = 20, LINUX_SIGTTIN = 21, LINUX_SIGTTOU = 22,
+    LINUX_ISIG = 0x1, LINUX_TOSTOP = 0x100, LINUX_VINTR = 0, LINUX_VQUIT = 1, LINUX_VSUSP = 10,
+    TERMIOS_LFLAG = 12, TERMIOS_CC = 17, TERMIOS_SIZE = 36,
+};
 
 // The id of the table's terminal that `resource` is, for a process with a table; else 0.
 static uint32_t terminal_of(const KernelTask *task, const GuestFdResource *resource, int *master) {
@@ -322,13 +365,19 @@ static uint32_t terminal_of(const KernelTask *task, const GuestFdResource *resou
     return resource->ops->terminal(resource->metadata, master);
 }
 
+// The terminal's modes (a pseudo-terminal master's are its replica's), with its local modes in
+// *local: 0, or -1 when it has none.
+static int terminal_modes(const GuestFdResource *resource, unsigned char termios[TERMIOS_SIZE], uint32_t *local) {
+    if (!resource->ops->ioctl || resource->ops->ioctl(resource->metadata, KERNEL_TCGETS, termios) < 0) return -1;
+    memcpy(local, termios + TERMIOS_LFLAG, sizeof(*local));
+    return 0;
+}
+
 // Whether the terminal's local modes have TOSTOP.
 static int stops_output(const GuestFdResource *resource) {
     unsigned char termios[TERMIOS_SIZE];
     uint32_t local;
-    if (!resource->ops->ioctl || resource->ops->ioctl(resource->metadata, KERNEL_TCGETS, termios) < 0) return 0;
-    memcpy(&local, termios + TERMIOS_LFLAG, sizeof(local));
-    return (local & LINUX_TOSTOP) != 0;
+    return !terminal_modes(resource, termios, &local) && (local & LINUX_TOSTOP);
 }
 
 int kernel_terminal_access(KernelTask *task, const GuestFdResource *resource, KernelTerminalAccess access) {
@@ -336,16 +385,17 @@ int kernel_terminal_access(KernelTask *task, const GuestFdResource *resource, Ke
     uint32_t id = terminal_of(task, resource, &master);
     if (!id || master) return 0;
     KernelProcessTable *table = kernel_process_table(task->process);
-    int32_t pid = task->process->pid, foreground, group;
+    int32_t pid = task->process->pid, group;
     // Only the caller's controlling terminal, with a foreground group that is not the caller's.
-    if (kernel_ptable_job(table, pid, JOB_TTY_GET_GROUP, 0, id, 0, &foreground) || !foreground ||
-        kernel_ptable_job(table, pid, JOB_GET_GROUP, 0, 0, 0, &group) || group == foreground)
-        return 0;
+    int background = kernel_ptable_terminal_background(table, pid, id);
+    if (!background || kernel_ptable_job(table, pid, JOB_GET_GROUP, 0, 0, 0, &group)) return 0;
     if (access == KERNEL_TERMINAL_WRITE && !stops_output(resource)) return 0;
     int signal = access == KERNEL_TERMINAL_READ ? LINUX_SIGTTIN : LINUX_SIGTTOU;
     if (kernel_signal_action(task->process, signal)->handler == KERNEL_SIG_IGN ||
         (task->signal_mask & (UINT64_C(1) << (signal - 1))))
         return access == KERNEL_TERMINAL_READ ? -LINUX_EIO : 0;
+    // An orphaned group would stay stopped, with nobody of its session to continue it.
+    if (background == 2) return -LINUX_EIO;
     kernel_kill(task, -(int64_t)group, (uint64_t)signal);
     return -LINUX_EINTR;
 }
@@ -377,7 +427,49 @@ int64_t kernel_terminal_ioctl(KernelTask *task, const GuestFdResource *resource,
     return error;
 }
 
-void kernel_terminal_inherit(KernelTask *task, const GuestFdResource *resource) {
+uint32_t kernel_terminal_inherit(KernelTask *task, const GuestFdResource *resource) {
+    int32_t ignored, master;
+    uint32_t id = terminal_of(task, resource, &master);
+    return id && !master && !kernel_terminal_ioctl(task, resource, KERNEL_TIOCSCTTY, &ignored) ? id : 0;
+}
+
+void kernel_terminal_opened(KernelTask *task, const GuestFdResource *resource) {
+    int master;
+    uint32_t id = terminal_of(task, resource, &master);
     int32_t ignored;
-    kernel_terminal_ioctl(task, resource, KERNEL_TIOCSCTTY, &ignored);
+    // A session leader without one takes it, unless another session has it (JOB_TTY_ATTACH's
+    // refusals): nothing to report either way.
+    if (id && !master)
+        kernel_ptable_job(kernel_process_table(task->process), task->process->pid, JOB_TTY_ATTACH, 0, id, 0, &ignored);
+}
+
+int64_t kernel_terminal_controlling(KernelTask *task) {
+    KernelProcessTable *table = task ? kernel_process_table(task->process) : NULL;
+    int32_t id;
+    if (!table) return -LINUX_ENOSYS;
+    int error = kernel_ptable_job(table, task->process->pid, JOB_TTY_CURRENT, 0, 0, 0, &id);
+    return error ? error : (int64_t)(uint32_t)id;
+}
+
+void kernel_terminal_typed(KernelTask *task, const GuestFdResource *resource, const void *bytes, size_t count) {
+    int master;
+    uint32_t id = terminal_of(task, resource, &master);
+    unsigned char termios[TERMIOS_SIZE];
+    uint32_t local;
+    if (!id || !master || !count || terminal_modes(resource, termios, &local) || !(local & LINUX_ISIG)) return;
+    const unsigned char *control = termios + TERMIOS_CC, *typed = bytes;
+    for (size_t index = 0; index < count; ++index) {
+        unsigned char byte = typed[index];
+        int signal = !byte                           ? 0 // a disabled character (_POSIX_VDISABLE)
+                     : byte == control[LINUX_VINTR] ? LINUX_SIGINT
+                     : byte == control[LINUX_VQUIT] ? LINUX_SIGQUIT
+                     : byte == control[LINUX_VSUSP] ? LINUX_SIGTSTP
+                                                    : 0;
+        if (signal) kernel_ptable_signal_foreground(kernel_process_table(task->process), id, signal);
+    }
+}
+
+int kernel_terminal_signal_reaches(const KernelProcess *process, uint32_t terminal) {
+    const KernelProcessTable *table = kernel_process_table(process);
+    return !table || !terminal || kernel_ptable_in_foreground(table, process->pid, terminal);
 }

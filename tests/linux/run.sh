@@ -32,8 +32,10 @@ part=${LINUX_TEST_PART:-}
 built=$out
 if [ -n "$part" ]; then
     built=$LINUX_TEST_BUILT
-    for file in elfrun-linux smoke smoke_pie smoke_dynamic loopback loopback_host broker; do
-        ln -sf "$built/$file" "$out/$file"
+    # Every program the build made, so a new one needs no list. The parts' own logs are not the build's.
+    for file in "$built"/*; do
+        case $file in "$built"/part-*) continue ;; esac
+        if [ -f "$file" ]; then ln -sf "$file" "$out/${file##*/}"; fi
     done
 else
 sh "$runtime/linux/build.sh" "$out"
@@ -42,9 +44,14 @@ sh "$runtime/linux/build.sh" "$out"
 "$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$here/smoke.c" -o "$out/smoke_pie"
 # And one the host's dynamic linker loads, with the host's C library.
 "${CC:-cc}" -O1 -pthread "$here/smoke.c" -o "$out/smoke_dynamic"
+# Terminal job control on pseudo-terminals, for the guest and, to check its expectations, the host.
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/tty.c" -o "$out/tty"
+"${CC:-cc}" -O1 "$here/tty.c" -o "$out/tty_host"
 # The loopback and identity program, for the guest, and for the host to play a host process outside the instance.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/loopback.c" -o "$out/loopback"
 "${CC:-cc}" -O1 "$here/loopback.c" -o "$out/loopback_host"
+# Credentials, ownership and permissions (runtime/refactor/15-credentials.md).
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/cred.c" -o "$out/cred"
 # The instance broker in real host processes, against core/ and the broker alone.
 . "$runtime/tools/sources.sh"
 # shellcheck disable=SC2046 # one path or flag per word; paths contain no spaces
@@ -229,6 +236,27 @@ for engine in shadow aot; do
     expect_line "$engine-host-sh" stdout done
 done
 
+# Terminal job control (core/sys_process.h, "Terminals"): on pseudo-terminals the guest makes
+# (tests/linux/tty.c), and on the terminal the worker runs on, which pty_expect.py makes the
+# controlling terminal of a login shell's job: ^C and ^Z typed at it reach the guest's foreground
+# job, not its parent. Linux's answers first.
+terminal() { python3 "$here/pty_expect.py" 30 expect:ready "send:\x03" expect:ready "send:\x1a" expect:done -- "$@" foreground; }
+expect tty-host 0 "$out/tty_host"
+expect_line tty-host stdout PASSED
+if command -v python3 >/dev/null 2>&1; then
+    expect tty-host-terminal 0 terminal "$out/tty_host"
+fi
+for engine in shadow aot; do
+    expect "$engine-tty" 0 env ELFRUN_ENGINE=$engine "$worker" "$out/tty"
+    expect_line "$engine-tty" stdout PASSED
+    if command -v python3 >/dev/null 2>&1; then
+        expect "$engine-tty-terminal" 0 terminal env ELFRUN_ENGINE=$engine "$worker" "$out/tty"
+        for check in terminal-sigint terminal-sigtstp terminal-foreground-only; do
+            expect_line "$engine-tty-terminal" stdout ".*ok $check" # after the echo of what was typed
+        done
+    fi
+done
+
 # A root file system of the guest's own, which its paths, ".." and symbolic links cannot leave.
 root=$out/root
 rm -rf "$root"
@@ -256,12 +284,95 @@ for engine in shadow aot; do
         sh "$layers"
 done
 
+# Credentials (runtime/refactor/15-credentials.md). The expectations are Linux's: as root, the host
+# kernel checks them first.
+# The checks switch to other users, who must be able to reach their directories: where a directory
+# above OUT_DIR is closed to others, they work in a directory of their own under /tmp.
+cred_base=$out
+path=$out
+while [ "$path" != / ]; do
+    case $(stat -c %A "$path") in
+        *[xt]) ;;
+        *) cred_base=$(mktemp -d /tmp/vmia-cred.XXXXXX) && chmod 755 "$cred_base" && break ;;
+    esac
+    path=$(dirname "$path")
+done
+if [ "$(id -u)" = 0 ] && selected cred-host-root; then
+    rm -rf "$cred_base/cred-host"
+    mkdir -m 755 "$cred_base/cred-host"
+    expect cred-host-root 0 "$out/cred" root "$cred_base/cred-host"
+    expect_line cred-host-root stdout PASSED
+fi
+for engine in shadow aot; do
+    cred() { # [NAME=VALUE...] MODE ARGS...: the guest program, with those variables for the worker
+        assignments=
+        while case $1 in *=*) true ;; *) false ;; esac; do
+            assignments="$assignments $1"
+            shift
+        done
+        # shellcheck disable=SC2086 # NAME=VALUE words without spaces
+        env ELFRUN_ENGINE=$engine $assignments "$worker" "$out/cred" "$@"
+    }
+    selected "$engine-cred-root" || continue
+    dir=$cred_base/cred-$engine
+    rm -rf "$dir"
+    mkdir -m 755 "$dir" "$dir/root" "$dir/user" "$dir/setuid-off" "$dir/setuid-on"
+    # root by default: set*id, capabilities, prctl, groups, DAC, the sticky bit and kill.
+    expect "$engine-cred-root" 0 cred root "$dir/root"
+    expect_line "$engine-cred-root" stdout PASSED
+    expect "$engine-cred-whoami" 0 cred whoami
+    expect_line "$engine-cred-whoami" stdout 'uid=0 euid=0 suid=0 gid=0 egid=0 secure=0'
+    # --user: a plain user, without capabilities, owning the host's files and what it makes.
+    expect "$engine-cred-user" 0 cred ELFRUN_USER=1000:1000 user 1000 1000 "$dir/user"
+    expect_line "$engine-cred-user" stdout PASSED
+    expect "$engine-cred-user-whoami" 0 cred ELFRUN_USER=1000:100 whoami
+    expect_line "$engine-cred-user-whoami" stdout 'uid=1000 euid=1000 suid=1000 gid=100 egid=100 secure=0'
+    # An owner the guest gives a host file stays with the file (its user.vmia.owner attribute),
+    # whatever identity a later run has.
+    expect "$engine-cred-chown" 0 cred chown "$dir/owned" 1234 5678
+    expect "$engine-cred-owner" 0 cred owner "$dir/owned" 1234 5678 644
+    expect "$engine-cred-owner-user" 0 cred ELFRUN_USER=1000 owner "$dir/owned" 1234 5678 644
+    # A file of another user's, mode 0600: closed to a plain user, through either identity.
+    expect "$engine-cred-secret" 0 cred chown "$dir/secret" 1 1
+    chmod 600 "$dir/secret"
+    expect "$engine-cred-unreadable" 0 cred unreadable "$dir/secret"
+    expect "$engine-cred-unreadable-user" 0 cred ELFRUN_USER=1000 unreadable "$dir/secret"
+    # A host file system that cannot record owners refuses a chown that would change one.
+    expect "$engine-cred-chown-refused" 0 cred ELFRUN_TEST_HOOKS=owner-unsupported chown-refused "$dir/refused"
+    # Set-ID bits count only with ELFRUN_ALLOW_SETUID, and then not under no_new_privs.
+    expect "$engine-cred-setuid-off" 0 cred setuid-exec "$dir/setuid-off" 0
+    expect "$engine-cred-setuid-on" 0 cred ELFRUN_ALLOW_SETUID=1 setuid-exec "$dir/setuid-on" 1
+    expect_line "$engine-cred-setuid-on" stdout 'ok setuid-exec-no-new-privs'
+done
+[ "$cred_base" = "$out" ] || rm -rf "$cred_base"
+
 if [ -n "${ELFRUN_TEST_ROOTFS:-}" ]; then
     for engine in shadow aot; do
         rootfs() { env ELFRUN_ENGINE=$engine ELFRUN_ROOT=$ELFRUN_TEST_ROOTFS "$worker" "$@"; }
         expect "$engine-rootfs-sh" 0 rootfs /bin/sh -c 'cd /etc/../.. && pwd && echo $((6 * 7))'
         expect_line "$engine-rootfs-sh" stdout /
         expect_line "$engine-rootfs-sh" stdout 42
+        # An interactive busybox sh with job control, on the terminal the worker runs on and on a
+        # pseudo-terminal the guest makes (tty.c, from an overlay over the rootfs): ^C ends its
+        # foreground "sleep 100", and the shell prompts again and runs the next command; ^Z stops it.
+        # The job says when it runs, in the foreground ("25ready", which the shell's echo of the
+        # line does not show).
+        if command -v python3 >/dev/null 2>&1; then
+            expect "$engine-rootfs-tty-interrupt" 0 env ELFRUN_ENGINE=$engine ELFRUN_ROOT=$ELFRUN_TEST_ROOTFS \
+                python3 "$here/pty_expect.py" 30 'expect:[#$] ' 'send:(echo $((5*5))ready; exec sleep 100)\n' expect:25ready 'send:\x03' 'expect:[#$] ' \
+                'send:echo alive$((40+2))\n' expect:alive42 'send:exit\n' -- "$worker" /bin/sh -i
+            expect "$engine-rootfs-tty-stop" 0 env ELFRUN_ENGINE=$engine ELFRUN_ROOT=$ELFRUN_TEST_ROOTFS \
+                python3 "$here/pty_expect.py" 30 'expect:[#$] ' 'send:(echo $((5*5))ready; exec sleep 100)\n' expect:25ready 'send:\x1a' expect:Stopped \
+                'expect:[#$] ' 'send:kill -9 %1; wait; echo gone$((1+1))\n' expect:gone2 'send:exit\n' sleep:1 \
+                'send:exit\n' -- "$worker" /bin/sh -i
+        fi
+        upper=$out/rootfs-tty-$engine
+        rm -rf "$upper"
+        mkdir -p "$upper"
+        cp "$out/tty" "$upper/tty"
+        expect "$engine-rootfs-tty-shell" 0 env ELFRUN_ENGINE=$engine ELFRUN_ROOT=$ELFRUN_TEST_ROOTFS \
+            ELFRUN_ROOT_UPPER=$upper "$worker" /tty shell /bin/sh
+        expect_line "$engine-rootfs-tty-shell" stdout 'ok shell-survives-interrupt'
         expect "$engine-rootfs-ls" 0 rootfs /bin/ls /
         expect_line "$engine-rootfs-ls" stdout etc
         expect "$engine-rootfs-cat" 0 rootfs /bin/cat /etc/os-release
@@ -305,12 +416,12 @@ if [ -n "${ELFRUN_TEST_ROOTFS:-}" ]; then
         expect_line "$engine-rootfs-processes" stdout 'top 2'
         expect_line "$engine-rootfs-processes" stdout gone
         # The rootfs under an overlay: the shell and apk change it, a later run sees the changes,
-        # and the rootfs itself stays as it was. apk wants root (ELFRUN_FAKEROOT).
+        # and the rootfs itself stays as it was. apk wants root, the default identity.
         upper=$out/rootfs-upper-$engine
         rm -rf "$upper"
         mkdir -p "$upper"
         overlay() {
-            env ELFRUN_ENGINE=$engine ELFRUN_FAKEROOT=1 ELFRUN_ROOT=$ELFRUN_TEST_ROOTFS ELFRUN_ROOT_UPPER=$upper \
+            env ELFRUN_ENGINE=$engine ELFRUN_ROOT=$ELFRUN_TEST_ROOTFS ELFRUN_ROOT_UPPER=$upper \
                 "$worker" "$@"
         }
         expect "$engine-overlay-sh" 0 overlay /bin/sh -c \
@@ -334,6 +445,22 @@ if [ -n "${ELFRUN_TEST_ROOTFS:-}" ]; then
         expect "$engine-overlay-identity" 0 overlay /bin/sh -c 'cat /etc/hostname; echo x > /etc/hostname || echo refused'
         expect_line "$engine-overlay-identity" stdout elfrun
         expect_line "$engine-overlay-identity" stdout refused
+        # Users (refactor/15-credentials.md): root adds one, su becomes it, and it meets the
+        # permission bits; the owners stay in the upper layer for the next run.
+        expect "$engine-overlay-users" 0 overlay /bin/sh -c '
+            adduser -D -s /bin/sh alice && id alice
+            echo secret > /root/secret && chmod 600 /root/secret
+            su alice -c "id; cat /root/secret || echo cat refused; touch /etc/x || echo touch refused
+                         touch /home/alice/mine && ls -ln /home/alice/mine"
+            setpriv --nnp su alice -c "setpriv -d" | grep no_new_privs'
+        expect_line "$engine-overlay-users" stdout 'uid=1000(alice) gid=1000(alice) groups=1000(alice)'
+        expect_line "$engine-overlay-users" stdout 'cat refused'
+        expect_line "$engine-overlay-users" stdout 'touch refused'
+        expect_line "$engine-overlay-users" stdout '-rw-r--r-- *1 1000 *1000 .* /home/alice/mine'
+        expect_line "$engine-overlay-users" stdout 'no_new_privs: 1'
+        expect "$engine-overlay-users-again" 0 overlay /bin/sh -c 'stat -c "%U %G %a" /root/secret /home/alice/mine'
+        expect_line "$engine-overlay-users-again" stdout 'root root 600'
+        expect_line "$engine-overlay-users-again" stdout 'alice alice 644'
         # The guest's network identity, as busybox's tools read it from netlink, ioctls and files.
         expect "$engine-rootfs-network" 0 rootfs /bin/sh -c 'hostname; hostname -i; ip addr; ip route; ifconfig eth0'
         expect_line "$engine-rootfs-network" stdout elfrun
@@ -562,7 +689,7 @@ snapshot_run() { # name ready command...
     selected "$1" || return 0
     name=$1 ready=$2
     shift 2
-    rm -f "$out/$name.snap" "$out/$name.ctl"
+    rm -f "$out/$name.snap" "$out/$name.ctl" "$out/$name-run.out" "$out/$name-run.err"
     env ELFRUN_CONTROL="$out/$name.ctl" "$@" >"$out/$name-run.out" 2>"$out/$name-run.err" </dev/null &
     guest=$!
     wait_line "$out/$name-run.out" "$ready" &&
@@ -594,7 +721,8 @@ for engine in shadow aot; do
     snapshot_run "$test_name" ready env ELFRUN_ENGINE=$engine ELFRUN_CPU=x86-64-v2 "$worker" "$out/snapshot" state "$out/$test_name.go"
     touch "$out/$test_name.go"
     expect "$test_name" 0 env ELFRUN_ENGINE=$engine "$worker" --restore "$out/$test_name.snap"
-    for line in 'thread read 9: unblocked' 'pipe held 10: held bytes' 'epoll 1 0x5eed' 'eventfd 7' 'timerfd fired' 'hostname continued' 'socket reset, port free' PASSED; do
+    for line in 'thread read 9: unblocked' 'pipe held 10: held bytes' 'epoll 1 0x5eed' 'eventfd 7' 'timerfd fired' 'hostname continued' 'socket reset, port free' \
+            'shared kept' 'shared after fork' 'robust list kept' PASSED; do
         expect_line "$test_name" stdout "$line"
     done
     # A signal frame on the stack at the snapshot: the restored process returns through it with the
@@ -607,14 +735,17 @@ for engine in shadow aot; do
     expect "$test_name" 0 env ELFRUN_ENGINE=$engine "$worker" --restore "$out/$test_name.snap"
     expect_line "$test_name" stdout PASSED
 done
-# What a snapshot cannot hold is refused, and the guest goes on: another process, and the host's
-# own CPU unless the snapshot may restore only on this CPU.
+# What a snapshot cannot hold is refused, and the guest goes on: another process, a shared file
+# mapping, and the host's own CPU unless the snapshot may restore only on this CPU.
 test_name=snapshot-other-process
 snapshot_run "$test_name" started env ELFRUN_CPU=x86-64-v2 "$worker" /bin/sh -c 'sleep 2 & echo started; wait'
 expect_line "$test_name-run" stderr 'elfrun-linux: no snapshot: the instance has another process (pid [0-9]*): .*'
 test_name=snapshot-host-cpu
 snapshot_run "$test_name" 'count 5' env ELFRUN_CPU=host "$worker" "$out/snapshot" counter 60
 expect_line "$test_name-run" stderr 'elfrun-linux: no snapshot: the guest sees the host.s own CPU: .*'
+test_name=snapshot-shared-file
+snapshot_run "$test_name" 'count 5' env ELFRUN_CPU=x86-64-v2 "$worker" "$out/snapshot" mapped "$out/$test_name.map"
+expect_line "$test_name-run" stderr 'elfrun-linux: no snapshot: a shared file mapping at 0x[0-9a-f]*: shared file mappings are not saved'
 test_name=snapshot-same-cpu
 snapshot_run "$test_name" 'count 5' env ELFRUN_CPU=host ELFRUN_SNAPSHOT_SAME_CPU=1 "$worker" "$out/snapshot" counter 60
 expect "$test_name" 0 "$worker" --restore "$out/$test_name.snap"

@@ -57,7 +57,7 @@
 - `core/errno_map.h` 里的 `linux_errno_from_posix` 和 `linux_errno_from_win32` 是宿主 errno 到 Linux errno 的映射。它们只应被宿主一侧的代码调用。移到宿主目录（`host/posix/errno_map.h`、`host/win32/errno_map.h`）；`core/` 里只留 `LINUX_E*` 常量。阶段 0.7 和 6.1 完成后 `core/` 应当已经没有调用点。
 - `core/vfs.c` 的 2 处 `_WIN32`：读代码确认用途后，改为经 `Host` 的现有原语，或下沉到宿主目录。
 - `core/sysvipc.c`：共享内存段的创建和附着改为调用 `HostIpc` 的两个原语（创建可跨进程共享的内存对象、按名字打开它）和 `HostMem` 的映射原语。Windows 用具名的文件映射对象实现。段的登记属于实例级，见阶段 7。
-- `core/linux.c:981` 用 `getenv("ELFRUN_FAKEROOT")` 决定有效 uid。改为平台在初始化 `KernelProcess` 时传入。
+- ~~`core/linux.c:981` 用 `getenv("ELFRUN_FAKEROOT")` 决定有效 uid。~~ 已由凭据模型取代（15-credentials.md）：每个 worker 启动时调用 `kernel_identity_setup`（`--user`、`ELFRUN_USER`），`ELFRUN_FAKEROOT` 已删除。
 
 ## 6.3 Linux 宿主
 
