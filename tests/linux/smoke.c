@@ -176,6 +176,35 @@ static void check_code(void) {
     ok = ok && mprotect(flip, page, PROT_READ | PROT_EXEC) == 0 && call_generated(run) == 44;
     report("code-wx", ok, "a page made executable again ran its old code");
     munmap(flip, page);
+
+    // A dual-mapped JIT: one file mapped twice, written through the read-write view and run
+    // through the read-execute one. The writable view is made after the code first ran, then
+    // written again once more code ran.
+    char name[] = "/tmp/smoke-dual.XXXXXX";
+    int fd = mkstemp(name);
+    ok = fd >= 0 && unlink(name) == 0 && ftruncate(fd, (off_t)page) == 0;
+    unsigned char *rx = ok ? mmap(NULL, page, PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0) : MAP_FAILED;
+    unsigned char *rw = MAP_FAILED;
+    int values[3] = {0};
+    if (rx != MAP_FAILED) {
+        Generated dual = (Generated)(uintptr_t)rx;
+        unsigned char code[16] = {0};
+        emit_return(code, 41);
+        ok = pwrite(fd, code, sizeof(code), 0) == (ssize_t)sizeof(code);
+        values[0] = ok ? call_generated(dual) : 0;
+        rw = mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (rw != MAP_FAILED) {
+            emit_return(rw, 42);
+            values[1] = call_generated(dual);
+            emit_return(rw, 43);
+            values[2] = call_generated(dual);
+        }
+    }
+    report("code-dual-mapped", values[0] == 41 && values[1] == 42 && values[2] == 43,
+           "code written through one view ran old code through the other");
+    if (rw != MAP_FAILED) munmap(rw, page);
+    if (rx != MAP_FAILED) munmap(rx, page);
+    if (fd >= 0) close(fd);
 }
 
 static void check_files(void) {

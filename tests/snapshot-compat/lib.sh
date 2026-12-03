@@ -3,7 +3,7 @@
 # in either (runtime/refactor/11-snapshot.md, "黄金快照").
 #
 # The callers set: linux_worker (elfrun-linux), windows_worker (the engine-test build's
-# elfrun-shadow-engine-test.exe, or empty), wine (the wine executable) and prefix (WINEPREFIX).
+# elfrun-engine-test.exe, or empty), wine (the wine executable) and prefix (WINEPREFIX).
 
 # The files the guests reach by path: the same guest path on both workers, which a Windows host
 # directory can only give with lowercase names (core/namecodec.h).

@@ -259,13 +259,10 @@ static unsigned guest_permissions(uint64_t protection) {
            (protection & 4 ? GUEST_EXEC : 0);
 }
 
-// What the host mapping must allow for `permissions`. When the engine only ever runs guest code
-// from its translations, guest code is data to the host and need not be host-executable
-// (exec_hooks.h).
+// What the host mapping must allow for `permissions`. The engine runs guest code only from its
+// translations, so guest code is data to the host and is never host-executable (exec_hooks.h).
 static unsigned host_access(unsigned permissions) {
-    unsigned access = permissions & (GUEST_READ | GUEST_WRITE | GUEST_EXEC);
-    if (exec_hooks()->translates_all) access &= ~(unsigned)GUEST_EXEC;
-    return access;
+    return permissions & (GUEST_READ | GUEST_WRITE);
 }
 
 static int in_window(const MmSpace *space, uint64_t start, uint64_t size) {
@@ -398,7 +395,10 @@ static int64_t map_memory(const MmSpace *space, const uint64_t args[6], const Mm
     }
     int64_t address = place(space, start, low, high, size, alignment_of(space, permissions),
                             lead_of(permissions, offset), access, host_flags, source, offset);
-    return address < 0 ? address : record_new(space, (uint64_t)address, size, permissions);
+    if (address < 0) return address;
+    // A new view of a shared object can write code the engine translated from another view.
+    if (permissions & GUEST_SHARED) exec_invalidate((uint64_t)address, (size_t)size);
+    return record_new(space, (uint64_t)address, size, permissions);
 }
 
 static int64_t read_source(void *context, void *buffer, size_t size, uint64_t offset) {

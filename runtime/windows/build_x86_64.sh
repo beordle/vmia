@@ -1,8 +1,13 @@
 #!/bin/sh
+# Builds the Windows x64 worker, which runs x86-64 Linux programs with the shadow engine or its
+# ahead-of-time mode (engine/shadow/x86_64.h); with --engine-test also the build that runs without
+# the AppContainer (Wine has none) and answers the tests' test-only operation.
+#
+#   sh runtime/windows/build_x86_64.sh BUILD_DIR [--zig ZIG] [--engine-test]
 set -eu
 
 if [ "$#" -lt 1 ]; then
-    printf '%s\n' 'usage: sh runtime/windows/build_x86_64_shadow.sh BUILD_DIR [--zig ZIG] [--engine-test]' >&2
+    printf '%s\n' 'usage: sh runtime/windows/build_x86_64.sh BUILD_DIR [--zig ZIG] [--engine-test]' >&2
     exit 2
 fi
 
@@ -32,15 +37,14 @@ cflags=$(runtime_cflags "$runtime" $sections)
 # shellcheck disable=SC2086 # one path per word; paths contain no spaces
 set -- "$zig_bin" cc -target x86_64-windows-gnu -municode \
     -std=c11 -O2 -Wall -Wextra -Werror -Wl,--stack,4194304 \
-    -DELF_RUNTIME_X86_SHADOW \
     -I "$runtime" $cflags \
     $sources \
     -lbcrypt -luserenv -lole32 -ladvapi32 -lws2_32
 
-"$@" -o "$build_dir/elfrun-shadow.exe"
-printf 'Built %s\n' "$build_dir/elfrun-shadow.exe"
+"$@" -o "$build_dir/elfrun.exe"
+printf 'Built %s\n' "$build_dir/elfrun.exe"
 
 if [ "$engine_test" = 1 ]; then
-    "$@" -DELF_RUNTIME_ENGINE_TEST -o "$build_dir/elfrun-shadow-engine-test.exe"
-    printf 'Built %s\n' "$build_dir/elfrun-shadow-engine-test.exe"
+    "$@" -DELF_RUNTIME_ENGINE_TEST -o "$build_dir/elfrun-engine-test.exe"
+    printf 'Built %s\n' "$build_dir/elfrun-engine-test.exe"
 fi

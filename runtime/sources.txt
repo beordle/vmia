@@ -1,6 +1,5 @@
 # Source manifest for every runtime build. Paths are relative to runtime/.
-# Build scripts select sections by name; see tools/sources.sh and
-# windows/build.py. Keep this the only place that lists translation units.
+# Build scripts select sections by name; see tools/sources.sh. Keep this the only place that lists translation units.
 #
 # A line "include DIR" adds DIR to the include path of every build that uses
 # the section. Host sections use it to select host_sync_host.h (core/host_sync.h).
@@ -77,7 +76,6 @@ core/broker.c
 
 # Core files that only the macOS worker builds today.
 [core-macos]
-core/elf_rebase.c
 core/sysvipc.c
 
 # Exactly one host section goes into every build that compiles core/.
@@ -128,17 +126,13 @@ macos/proxy_fs.c
 macos/fd_events.c
 macos/unix_message.c
 macos/guest_futex.c
-macos/guest_jit.c
-macos/guest_code.c
 macos/fixed_native.c
-macos/syscall_entry.c
 macos/rootfs.c
 macos/rootfs_ipc.c
 macos/local_namespace.c
 host/posix/ipc.c
 macos/instance_jobs.c
 macos/tty_mode.c
-macos/entry.S
 host/posix/host_file.c
 host/posix/dir_fs.c
 
@@ -191,13 +185,12 @@ windows/control.c
 windows/snapshot.c
 windows/content_cache.c
 
-# x86-64 worker. The static-profile build (windows/build.py) uses this
-# section without arch-x86_64 and without ELF_RUNTIME_X86_SHADOW.
+# x86-64 worker on the x86-64 shadow engine (windows/build_x86_64.sh).
 [windows-x64]
 windows/worker.c
 
 # The x86-64 shadow engine's host-independent part, with its ahead-of-time mode (Windows x64
-# shadow build, Linux worker).
+# worker, Linux worker).
 [shadow-x86_64]
 engine/shadow/x86_64.c
 engine/shadow/x86_64_image.c

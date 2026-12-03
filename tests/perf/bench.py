@@ -164,9 +164,9 @@ def build(out, zig, cc, rootfs, wine):
             shutil.copy(HERE / script, rootfs / 'bench' / script)
     built = {'worker': out / 'build/elfrun-linux', 'root': root, 'host': host}
     if wine:
-        subprocess.run(['sh', str(REPOSITORY / 'runtime/windows/build_x86_64_shadow.sh'), str(out / 'win'),
+        subprocess.run(['sh', str(REPOSITORY / 'runtime/windows/build_x86_64.sh'), str(out / 'win'),
                         '--zig', zig, '--engine-test'], check=True, stdout=subprocess.DEVNULL)
-        built['wine_worker'] = out / 'win/elfrun-shadow-engine-test.exe'
+        built['wine_worker'] = out / 'win/elfrun-engine-test.exe'
     return built
 
 
