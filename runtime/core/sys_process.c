@@ -308,7 +308,14 @@ static void robust_list_ends(void *context, int32_t tid, uint64_t head) {
 
 void kernel_process_robust_exit(KernelProcess *process) {
     if (kernel_futex_words(process))
-        kernel_ptable_each_robust_list(kernel_process_table(process), process->pid, robust_list_ends, process);
+        kernel_ptable_take_robust_lists(kernel_process_table(process), process->pid, 0, robust_list_ends, process);
+}
+
+void kernel_process_robust_gone(KernelProcess *process, int64_t host, int64_t keeper) {
+    if (!kernel_instance_keeping(process->instance, host, keeper)) return;
+    if (kernel_futex_words(process))
+        kernel_ptable_take_robust_lists(kernel_process_table(process), 0, host, robust_list_ends, process);
+    kernel_instance_kept(process->instance, host, keeper);
 }
 
 // ---- Terminals ----------------------------------------------------------------------------------

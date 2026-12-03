@@ -1,6 +1,7 @@
 // The Linux worker's instance broker (broker.h): the broker process, and a member's side of it.
 
 #include "broker.h"
+#include "host_process.h"
 #include "../core/broker.h"
 #include "../core/errno_map.h"
 #include "../host/posix/ipc.h"
@@ -100,25 +101,6 @@ static struct {
     pid_t first;                  // guest pid 1's host process
 } broker;
 
-// The parent of host process `pid`, from /proc; -1 when it is gone.
-static pid_t parent_of(pid_t pid) {
-    char path[64], text[512];
-    snprintf(path, sizeof(path), "/proc/%d/stat", (int)pid);
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return -1;
-    ssize_t size = read(fd, text, sizeof(text) - 1);
-    close(fd);
-    if (size <= 0) return -1;
-    text[size] = 0;
-    // "PID (COMM) STATE PPID ...": the name may hold anything, so the fields after it are found
-    // from its last parenthesis.
-    char *end = strrchr(text, ')');
-    char state;
-    int parent;
-    if (!end || sscanf(end + 1, " %c %d", &state, &parent) != 2) return -1;
-    return (pid_t)parent;
-}
-
 // A member is a descendant: the broker is every member's nearest subreaper, so a member's parent
 // only ever moves closer to it, and nothing outside its tree enters it.
 static int member(void *context, int64_t process) {
@@ -127,7 +109,7 @@ static int member(void *context, int64_t process) {
     pid_t pid = (pid_t)process;
     if (process <= 0 || process != pid || pid == self) return -LINUX_ESRCH;
     for (unsigned depth = 0; depth < ANCESTRY_LIMIT; ++depth) {
-        pid = parent_of(pid);
+        pid = linux_host_parent(pid);
         if (pid == self) return 0;
         if (pid <= 1) return -LINUX_ESRCH;
     }
@@ -250,7 +232,7 @@ static void reap_children(void) {
     for (;;) {
         int status;
         struct rusage usage;
-        pid_t pid = wait4(-1, &status, WNOHANG | WUNTRACED | WCONTINUED | __WALL, &usage);
+        pid_t pid = linux_reap_child(&broker.instance.instance, &status, &usage);
         if (pid <= 0) return;
         if (WIFSTOPPED(status) || WIFCONTINUED(status)) {
             kernel_ptable_stopped(table, kernel_ptable_pid_of_host(table, pid), WIFSTOPPED(status) ? WSTOPSIG(status) : 0);

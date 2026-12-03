@@ -154,6 +154,20 @@ static int reject(const char *message) {
     return 125;
 }
 
+// The worker dies of a fault that is no guest signal: its threads' robust lists are walked first,
+// as Linux's exit would (core/sys_process.h), since nobody walks them once it is gone.
+static _Noreturn void crash(UINT code) {
+    kernel_process_robust_exit(&worker.process);
+    ExitProcess(code);
+}
+
+// A host exception that no handler took: the worker crashes, and walks its robust lists.
+static LONG WINAPI unhandled_exception(EXCEPTION_POINTERS *exception) {
+    (void)exception;
+    kernel_process_robust_exit(&worker.process);
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
 #ifndef ELF_RUNTIME_X86_SHADOW
 static const RewriteProfile *find_profile(const unsigned char *data, size_t size) {
     if (size > UINT32_MAX) return NULL;
@@ -276,7 +290,7 @@ static void shadow_unlock_memory(void) { kernel_rwlock_read_unlock(&worker.proce
 static _Noreturn void shadow_fault(uint64_t guest_rip, X86ShadowFault fault) {
     (void)guest_rip;
     // The exit statuses of the signals Linux would kill the process with.
-    ExitProcess(fault == X86_SHADOW_FAULT_INTERNAL ? 125 : fault == X86_SHADOW_FAULT_ILLEGAL ? 132 : 139);
+    crash(fault == X86_SHADOW_FAULT_INTERNAL ? 125 : fault == X86_SHADOW_FAULT_ILLEGAL ? 132 : 139);
 }
 
 // ---- Faults, traps and kicks of guest threads --------------------------------------------------
@@ -1407,7 +1421,7 @@ static void emulate_fs(CONTEXT *regs, const TrapSite *trap) {
     unsigned required = writing && trap->kind != TRAP_FS_CMP ? GUEST_WRITE : GUEST_READ;
     if (!user_base(address) || !mapped(address, trap->width, required)) {
         if (worker.trace) fprintf(stderr, "linux invalid FS address %#llx at %#llx\n", address, trap->address);
-        ExitProcess(139);
+        crash(139);
     }
     uint64_t *reg = integer_register(regs, trap->reg);
     void *memory = (void *)(uintptr_t)address;
@@ -1539,6 +1553,7 @@ static LONG WINAPI handle_trap(EXCEPTION_POINTERS *exception) {
 static int open_process(unsigned char *dispatch_end) {
     kernel_locks_init(&worker.process.locks, KERNEL_LOCKS_FINE);
     if (windows_signals_init(&worker.process, &kernel_block_hooks)) return reject("cannot set up signals");
+    SetUnhandledExceptionFilter(unhandled_exception);
     active = &main_thread;
     windows_threads_start(&active->guest, &worker.process);
     kernel_task_link(&active->guest.task);

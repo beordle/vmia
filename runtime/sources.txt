@@ -196,6 +196,7 @@ windows/aarch64_worker.c
 [linux-x86_64]
 linux/worker.c
 linux/broker.c
+linux/host_process.c
 linux/memory.c
 linux/program.c
 linux/thread.c

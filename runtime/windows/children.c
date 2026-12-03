@@ -53,8 +53,20 @@ static void notify_parent(void *context, const KernelPidNotice *notice) {
     CloseHandle(changed);
 }
 
+// A child's SIGCHLD went to this process's mailbox before the child became waitable: a wait that
+// returns the child posts it first, as Linux has it pending by then. Without what the system call
+// holds, as the mailbox's thread posts.
+static void receive_signals(void *context) {
+    (void)context;
+    const KernelBlockHooks *block = &children.block;
+    if (block->unlock_before_sleep) block->unlock_before_sleep(block->ctx);
+    windows_signals_receive();
+    if (block->lock_after_sleep) block->lock_after_sleep(block->ctx);
+}
+
 static const KernelProcessTableHost table_host = {
-    .yield = yield_host, .alive = host_alive, .wait = wait_children, .notify = notify_parent};
+    .yield = yield_host, .alive = host_alive, .wait = wait_children, .notify = notify_parent,
+    .receive = receive_signals};
 
 const KernelProcessTableHost *windows_process_table_host(void) { return &table_host; }
 
