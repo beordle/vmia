@@ -7,8 +7,10 @@
 #include "errno_map.h"
 #include "fs/kernfs.h"
 #include "instance.h"
+#include "kernel_lock.h"
 #include "mount_space.h"
 #include "signalfd.h"
+#include "sys_cred.h"
 #include "sys_file.h"
 #include "sys_process.h"
 #include "sys_signal.h"
@@ -366,6 +368,40 @@ static int closed_restore(KernelSnapshotRestore *restore, SnapshotReader *in, Gu
 
 static const KernelSnapshotFileKind closed_kind = {KERNEL_SNAPSHOT_FILE_CLOSED, closed_restore, NULL};
 
+// ---- The host kinds ------------------------------------------------------------------------------
+
+void kernel_snapshot_put_host_stream(SnapshotWriter *out, const KernelSnapshotHostStream *stream) {
+    snapshot_put_u32(out, KERNEL_SNAPSHOT_FILE_HOST_STREAM);
+    snapshot_put_u32(out, stream->stream);
+    snapshot_put_u32(out, stream->flags);
+}
+
+int kernel_snapshot_get_host_stream(SnapshotReader *in, KernelSnapshotHostStream *stream) {
+    stream->stream = snapshot_get_u32(in);
+    stream->flags = snapshot_get_u32(in);
+    return in->error || stream->stream > 2 ? -LINUX_EINVAL : 0;
+}
+
+enum { PIPE_END_READ = 0, PIPE_END_WRITE = 1 };
+
+void kernel_snapshot_put_host_pipe(SnapshotWriter *out, const KernelSnapshotHostPipe *pipe) {
+    snapshot_put_u32(out, KERNEL_SNAPSHOT_FILE_HOST_PIPE);
+    snapshot_put_u64(out, pipe->pipe);
+    snapshot_put_u8(out, pipe->write_end ? PIPE_END_WRITE : PIPE_END_READ);
+    snapshot_put_u32(out, pipe->flags);
+    snapshot_put_u32(out, pipe->size);
+    snapshot_put_bytes(out, pipe->held, pipe->size);
+}
+
+int kernel_snapshot_get_host_pipe(SnapshotReader *in, KernelSnapshotHostPipe *pipe) {
+    pipe->pipe = snapshot_get_u64(in) | UINT64_C(1) << 63;
+    pipe->write_end = snapshot_get_u8(in) == PIPE_END_WRITE;
+    pipe->flags = snapshot_get_u32(in);
+    pipe->size = snapshot_get_u32(in);
+    pipe->held = snapshot_get_view(in, pipe->size);
+    return in->error ? -LINUX_EINVAL : 0;
+}
+
 // ---- Taking a snapshot ---------------------------------------------------------------------------
 
 static void put_header(KernelSnapshotSave *save, SnapshotWriter *out) {
@@ -712,6 +748,40 @@ int kernel_snapshot_save(KernelSnapshotSave *save, SnapshotWriter *out) {
     return error;
 }
 
+int kernel_snapshot_take(KernelTask *control, KernelSnapshotSave *save, SnapshotWriter *out) {
+    KernelProcess *process = save->process;
+    kernel_lock_acquire(control, KSYS_LOCK_SIGNAL);
+    kernel_signal_freeze(control);
+    size_t count = 0;
+    for (KernelTask *task = process->tasks; task; task = task->next_task) ++count;
+    KernelSnapshotThread *threads = calloc(count ? count : 1, sizeof(*threads));
+    if (!threads) return FAIL(save, -LINUX_ENOMEM, "out of memory");
+    size_t parked = 0;
+    for (KernelTask *task = process->tasks; task; task = task->next_task) {
+        if (!task->regs) continue; // ending: it never parked
+        KernelSnapshotThread *thread = &threads[parked++];
+        *thread = (KernelSnapshotThread){.task = task, .regs = task->regs};
+        if (save->thread_state) save->thread_state(save->host, task, &thread->tls, &thread->clear_child_tid);
+        if (task->tid == process->pid && thread != threads) { // the first thread first
+            KernelSnapshotThread first = threads[0];
+            threads[0] = *thread;
+            *thread = first;
+        }
+    }
+    save->threads = threads;
+    save->thread_count = parked;
+    int error = parked ? kernel_snapshot_save(save, out) : FAIL(save, -LINUX_ESRCH, "the process has no thread left");
+    save->threads = NULL;
+    save->thread_count = 0;
+    free(threads);
+    return error;
+}
+
+void kernel_snapshot_resume(KernelTask *control) {
+    kernel_signal_thaw(control->process);
+    kernel_lock_release(control);
+}
+
 // ---- Restoring one -------------------------------------------------------------------------------
 
 struct KernelSnapshotObject {
@@ -757,6 +827,13 @@ typedef struct {
     size_t file_count, file_capacity;
     GuestRegion *regions;
     size_t region_count, region_capacity;
+    // The run of shared mappings that one host mapping holds (restore_region): it is mapped up to
+    // `shared_end`, and its next region may start at `shared_next`. Within it, the gaps between
+    // its regions, which go once every region is in (finish_memory).
+    uint64_t shared_end, shared_next;
+    uint64_t (*gaps)[2];
+    size_t gap_count, gap_capacity;
+    const SnapshotReader *stream; // the stream, read ahead to find a run's end
     int header, clock;
 } RestoreState;
 
@@ -802,6 +879,31 @@ static int restore_clock(KernelSnapshotRestore *restore, SnapshotReader *in) {
     return 0;
 }
 
+static uint64_t granule_up(uint64_t address) { return (address + MM_GRANULE - 1) & ~(MM_GRANULE - 1); }
+
+// Where the run of shared mappings that starts with one ending at `end` ends: the regions that
+// follow it in the stream (with their pages between them) while each is shared and starts in a
+// granule the run touches. One shared mapping that the guest split (mprotect, munmap of a page in
+// its middle) is several regions in the same granules, which a host that maps shared memory a
+// granule at a time (windows/memory.h) can only map again as one; for a single process, that the
+// pieces share one object or not makes no difference.
+static uint64_t shared_run_end(const SnapshotReader *stream, uint64_t end) {
+    SnapshotReader ahead = *stream, in;
+    uint32_t type, flags;
+    while (snapshot_next(&ahead, &type, &flags, &in) > 0) {
+        if (type == SNAPSHOT_PAGES) continue;
+        if (type != SNAPSHOT_REGION) break;
+        uint64_t start = snapshot_get_u64(&in), size = snapshot_get_u64(&in);
+        uint32_t permissions = snapshot_get_u32(&in);
+        int stack = snapshot_get_u8(&in) != 0;
+        if (in.error || stack || !(permissions & GUEST_SHARED) || start < end || start >= granule_up(end) ||
+            size > UINT64_MAX - start)
+            break;
+        end = start + size;
+    }
+    return end;
+}
+
 static int restore_region(KernelSnapshotRestore *restore, RestoreState *state, SnapshotReader *in) {
     GuestRegion region = {{snapshot_get_u64(in)}, snapshot_get_u64(in), snapshot_get_u32(in)};
     int stack = snapshot_get_u8(in) != 0;
@@ -810,12 +912,28 @@ static int restore_region(KernelSnapshotRestore *restore, RestoreState *state, S
     if (in->error || !region.size || (region.start.value | region.size) % page ||
         region.start.value < space->low || region.size > space->high - region.start.value)
         return FAIL(restore, -LINUX_EINVAL, "a mapping of the snapshot lies outside the guest's window");
-    // Filled read-write first; its own protection comes once every page is in (finish_memory).
-    unsigned flags = region.permissions & GUEST_SHARED ? MM_SHARED : 0;
-    int error = space->host->map(space, region.start.value, region.size, GUEST_READ | GUEST_WRITE, flags, NULL, 0);
-    if (error)
-        return FAIL(restore, error, "cannot map guest memory at 0x%llx (%llu bytes) on this host",
-                    (unsigned long long)region.start.value, (unsigned long long)region.size);
+    // Filled read-write first; its own protection comes once every page is in (finish_memory). A
+    // shared mapping is mapped with the regions that share its granules (shared_run_end).
+    uint64_t start = region.start.value, end = start + region.size;
+    int shared = !stack && (region.permissions & GUEST_SHARED), error = 0;
+    if (shared && start >= state->shared_next && start < state->shared_end && end <= state->shared_end) {
+        if (start > state->shared_next) {
+            if ((error = grow((void **)&state->gaps, &state->gap_capacity, state->gap_count, sizeof(*state->gaps))))
+                return FAIL(restore, error, "out of memory");
+            state->gaps[state->gap_count][0] = state->shared_next;
+            state->gaps[state->gap_count++][1] = start;
+        }
+    } else {
+        if (shared) end = state->stream ? shared_run_end(state->stream, end) : end;
+        error = space->host->map(space, start, end - start, GUEST_READ | GUEST_WRITE, shared ? MM_SHARED : 0, NULL, 0);
+        if (error)
+            return FAIL(restore, error, "cannot map guest memory at 0x%llx (%llu bytes) on this host: %s",
+                        (unsigned long long)start, (unsigned long long)(end - start),
+                        error == -LINUX_EEXIST || error == -LINUX_EINVAL
+                            ? "its address is taken, or this host cannot place it there" : "out of memory");
+        if (shared) state->shared_end = end;
+    }
+    if (shared) state->shared_next = region.start.value + region.size;
     if (stack) space->memory->stack = region;
     else if ((error = mm_record_map(space->memory, region.start.value, region.size, region.permissions)))
         return FAIL(restore, error, "cannot record a mapping");
@@ -844,6 +962,11 @@ static int restore_pages(KernelSnapshotRestore *restore, const RestoreState *sta
 
 static int finish_memory(KernelSnapshotRestore *restore, const RestoreState *state) {
     const MmSpace *space = restore->memory;
+    // What a run of shared mappings held between its regions was not the guest's.
+    for (size_t i = 0; i < state->gap_count; ++i) {
+        int error = space->host->unmap(space, state->gaps[i][0], state->gaps[i][1] - state->gaps[i][0]);
+        if (error) return FAIL(restore, error, "cannot unmap guest memory at 0x%llx", (unsigned long long)state->gaps[i][0]);
+    }
     for (size_t i = 0; i < state->region_count; ++i) {
         GuestRegion region = state->regions[i];
         unsigned access = region.permissions & (GUEST_READ | GUEST_WRITE | GUEST_EXEC);
@@ -923,6 +1046,18 @@ static int restore_process_table(KernelSnapshotRestore *restore, SnapshotReader 
     return 0;
 }
 
+// Whether `prefix` is in the comma-separated list `remap`.
+static int remapped(const char *remap, const char *prefix) {
+    size_t length = strlen(prefix);
+    for (const char *at = remap; at && *at;) {
+        const char *end = strchr(at, ',');
+        size_t item = end ? (size_t)(end - at) : strlen(at);
+        if (item == length && !memcmp(at, prefix, length)) return 1;
+        at = end ? end + 1 : NULL;
+    }
+    return 0;
+}
+
 // The instance's fake-ip names, back at their indexes: this worker's DNS setting must give the
 // instance the same pools.
 static int restore_dns_map(KernelSnapshotRestore *restore, SnapshotReader *in) {
@@ -953,7 +1088,8 @@ static int restore_dns_map(KernelSnapshotRestore *restore, SnapshotReader *in) {
 }
 
 // The mount the snapshot names must be here, of the same kind, and the same one unless it is
-// bound anew (a host directory).
+// bound anew (a host directory); or any file system where the restore remaps it
+// (KernelSnapshotRestore.remap).
 static int restore_mount(KernelSnapshotRestore *restore, SnapshotReader *in) {
     char prefix[64];
     snapshot_get_string(in, prefix, sizeof(prefix));
@@ -967,6 +1103,7 @@ static int restore_mount(KernelSnapshotRestore *restore, SnapshotReader *in) {
     for (unsigned i = 0; i < files->mount_count; ++i) {
         const KernelMount *mount = &files->mounts[i];
         if (strcmp(mount->prefix, prefix)) continue;
+        if (remapped(restore->remap, prefix)) return 0;
         KernelFsSnapshot here = {0};
         if (!mount->ops->snapshot || mount->ops->snapshot(mount->fs, &here) || strcmp(here.kind, recorded.kind))
             return FAIL(restore, -LINUX_ENODEV, "%s is not a file system of kind %s here", prefix, recorded.kind);
@@ -1083,6 +1220,7 @@ static int restore_thread(KernelSnapshotRestore *restore, SnapshotReader *in) {
         return error;
     }
     task->tid = (int32_t)record.tid; // the process table's (restore_process_table)
+    kernel_cred_adopt(task);          // its credentials, and the instance's identity, likewise
     task->signal_mask = mask & ~KERNEL_SIGNAL_UNBLOCKABLE;
     task->saved_mask = saved_mask;
     task->has_saved_mask = has_saved_mask;
@@ -1099,7 +1237,7 @@ int kernel_snapshot_restore(KernelSnapshotRestore *restore, const void *data, si
     SnapshotReader stream;
     int error = snapshot_reader_init(&stream, data, size);
     if (error) return FAIL(restore, error, error == -LINUX_ENOTSUP ? "the snapshot is of a newer format" : "not a snapshot");
-    RestoreState state = {0};
+    RestoreState state = {.stream = &stream};
     uint32_t type, flags;
     SnapshotReader in;
     int more;
@@ -1131,5 +1269,6 @@ int kernel_snapshot_restore(KernelSnapshotRestore *restore, const void *data, si
     if (!error) error = finish_memory(restore, &state);
     free(state.files);
     free(state.regions);
+    free(state.gaps);
     return error;
 }

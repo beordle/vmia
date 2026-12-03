@@ -13,17 +13,22 @@
 //
 // All integers are little-endian. An image is a header, a record table, a string pool and data:
 //
-//   offset 0   char     magic[8]   "ELFROOT2" ("ELFROOT1": see below)
+//   offset 0   char     magic[8]   "ELFROOT3" ("ELFROOT2", "ELFROOT1": see below)
 //          8   uint64   count      number of records
 //         16   uint64   pool_end   end of the string pool, where data may start
 //         24   record   records[count]
 //
-//   record (ELFROOT2, 32 bytes):        record (ELFROOT1, 24 bytes):
+//   record (ELFROOT3, 40 bytes):        record (ELFROOT1, 24 bytes):
 //          0   uint64   path                  0   uint64   path
 //          8   uint64   offset                8   uint64   offset
 //         16   uint64   length               16   uint64   length
 //         24   uint32   mode
 //         28   uint32   reserved, 0
+//         32   uint32   uid
+//         36   uint32   gid
+//
+// An ELFROOT2 record is the first 32 bytes of an ELFROOT3 one: its files are root's (uid and gid
+// 0). The packers take the owners from a tar archive's headers (refactor/15-credentials.md).
 //
 // `path` is the image offset of a NUL-terminated absolute path in the string pool, which runs from
 // the end of the record table to pool_end. Paths are normalized ("/a/b": no empty, "." or ".."
@@ -37,7 +42,7 @@
 // may share it.
 //
 // A directory need not have a record: every proper prefix of a path that ends before a "/" is a
-// directory, with mode 0755 unless a record gives it one. The root is such a directory. A record
+// directory, with mode 0755 and owned by root unless a record says otherwise. The root is such a directory. A record
 // that is not a directory has nothing below it.
 //
 // ELFROOT1 images have no mode: each record is a regular file with mode 0755, so that the guest
@@ -51,8 +56,8 @@
 // climbs the directories the walk went through, stopping at the root. More than 40 links in one
 // lookup is ELOOP.
 //
-// Opening for writing, truncating and creating fail with EROFS. Files are owned by root, have no
-// times (0), and inode numbers that stay the same for the life of the image.
+// Opening for writing, truncating and creating fail with EROFS. Files are owned as their records
+// say, have no times (0), and inode numbers that stay the same for the life of the image.
 
 #include "../fs.h"
 
@@ -62,7 +67,7 @@ typedef struct {
     const unsigned char *bytes;
     size_t size;
     size_t count;       // records
-    size_t record_size; // 24 (ELFROOT1) or 32 (ELFROOT2)
+    size_t record_size; // 24 (ELFROOT1), 32 (ELFROOT2) or 40 (ELFROOT3)
 } KernelImageFs;
 
 extern const KernelFsOps kernel_imagefs_ops;

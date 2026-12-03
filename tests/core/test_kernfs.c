@@ -441,7 +441,12 @@ static void check_sysfs_and_etc(KernelVfs *vfs, GuestFdTable *table) {
     CHECK_EQ(etc->ops->stat(etc->fs, etc->root, "hosts", 0, &status), 0);
     CHECK_EQ(status.size, 78); // the guest network identity's hosts (core/net/identity.h)
     KernelOpened opened;
-    CHECK_EQ(etc->ops->open(etc->fs, etc->root, "passwd", KOPEN_RDONLY, 0, &opened), -LINUX_ENOENT);
+    CHECK_EQ(etc->ops->open(etc->fs, etc->root, "shadow", KOPEN_RDONLY, 0, &opened), -LINUX_ENOENT);
+    // The users the instance's ids are (refactor/15-credentials.md): root, by default alone.
+    CHECK_EQ(etc->ops->open(etc->fs, etc->root, "passwd", KOPEN_RDONLY, 0, &opened), 0);
+    int passwd = kernel_files_install(table, &opened, 0);
+    CHECK(passwd >= 0 && read_fd(table, passwd, buffer, 11) == 11 && !memcmp(buffer, "root:x:0:0:", 11));
+    guest_fd_close(table, passwd);
     CHECK_EQ(etc->ops->open(etc->fs, etc->root, "hosts", KOPEN_RDONLY, 0, &opened), 0);
     int hosts = kernel_files_install(table, &opened, 0);
     CHECK(hosts >= 0 && read_fd(table, hosts, buffer, 9) == 9 && !memcmp(buffer, "127.0.0.1", 9));

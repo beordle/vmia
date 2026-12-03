@@ -1,6 +1,7 @@
 #include "sys_signal.h"
 #include "errno_map.h"
 #include "sys_process.h"
+#include "sys_cred.h"
 #include "waiter.h"
 #include "../abi/guest_abi.h"
 
@@ -551,7 +552,7 @@ static int64_t send_from(KernelTask *task, HostSignalTarget kind, int64_t target
 // What kill and tkill send: who sent it.
 static LinuxSignalfdSiginfo sent_by(const KernelTask *task, int32_t code) {
     return (LinuxSignalfdSiginfo){.ssi_code = code, .ssi_pid = (uint32_t)task->process->pid,
-                                  .ssi_uid = guest_effective_uid()};
+                                  .ssi_uid = kernel_task_cred(task)->uid};
 }
 
 int64_t kernel_kill(KernelTask *task, int64_t pid, uint64_t signal) {

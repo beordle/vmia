@@ -191,7 +191,7 @@ static void append_win_quoted(char *dst, size_t cap, const char *s) {
 }
 
 int run_x64_crossover(const char *rootfs, int cmdc, char **cmdv, int envc, char **envv,
-                             const char *workdir, const char *vol, int fakeroot) {
+                             const char *workdir, const char *vol) {
     const char *wine = "/Applications/CrossOver.app/Contents/SharedSupport/CrossOver/bin/wine";
     char bottle_dir[PATH_MAX], bottle_check[PATH_MAX];
     snprintf(bottle_dir, sizeof(bottle_dir), "%s/work/windows-runtime-bottles", g_repo_root);
@@ -286,7 +286,6 @@ int run_x64_crossover(const char *rootfs, int cmdc, char **cmdv, int envc, char 
 
     setenv("CX_BOTTLE_PATH", bottle_dir, 1);
     setenv("WINEDEBUG", "-all", 1);
-    if (fakeroot) setenv("ELFRUN_FAKEROOT", "1", 1);
     if (workdir)
         fprintf(stderr, "[vmia] note: --workdir '%s' is advisory in x86-64 single-process mode\n", workdir);
 

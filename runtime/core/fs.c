@@ -3,6 +3,7 @@
 #include "fs.h"
 #include "errno_map.h"
 #include "mount_space.h"
+#include "sys_cred.h"
 #include "task.h"
 
 #include <stdio.h>
@@ -341,6 +342,9 @@ static int walk_path(Resolve *at, const char *path, unsigned flags, int *trailin
             at->lexical = 1;
         } else if (!error && !last && type != 0040000) {
             return -LINUX_ENOTDIR;
+        } else if (!error && !last && (error = kernel_cred_permission(kernel_cred_current(), status.mode, status.uid,
+                                                                      status.gid, KERNEL_MAY_EXECUTE))) {
+            return error; // search permission in the directory the walk goes on in
         }
         // The last component, missing or not, is the call's to deal with.
         if ((error = push(at, name))) return error;
@@ -499,14 +503,7 @@ int kernel_files_describe_file(const KernelFiles *files, const GuestFdResource *
 // ---- Helpers for file systems -----------------------------------------------------------------
 
 int kernel_fs_permitted(uint32_t mode, uint32_t uid, uint32_t gid, unsigned access) {
-    uint32_t self = guest_effective_uid();
-    if (!self) {
-        // root: everything but executing a file that no one may execute
-        int executable = (mode & 0170000) == 0040000 || (mode & 0111);
-        return (access & KERNEL_ACCESS_EXECUTE) && !executable ? -LINUX_EACCES : 0;
-    }
-    uint32_t granted = uid == self ? mode >> 6 : gid == guest_effective_gid() ? mode >> 3 : mode;
-    return (granted & access) == access ? 0 : -LINUX_EACCES;
+    return kernel_cred_permission(kernel_cred_current(), mode, uid, gid, access);
 }
 
 int kernel_walk_init(KernelWalk *walk, const char *path) {

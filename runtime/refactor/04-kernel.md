@@ -75,7 +75,7 @@ typedef struct HostProc {                                     // 4f
 | --- | --- | --- | --- | --- |
 | 时钟类 | `darwin_guest.c:2489` → `linux_clock_operation`（`linux.c:453`）加 `sample_clock`（2174） | `worker.c:1382` 加 `windows_sample_clock`（`win_hal.c:13`） | 383 | 语义已在 `core/`，但三个平台各自绕一圈调用 `linux_clock_operation` |
 | `NANOSLEEP` | 2491 → 2194 | 1384 → 1094 → `win_hal.c:82` | 385 | macOS 有 `EINTR` 和"是否有会被投递的信号"的判断，同样的代码出现三次（1534-1556、2200-2222、2370-2392）；Windows 没有 `EINTR`，不回写剩余时间 |
-| `CLOCK_NANOSLEEP` | 2492 → 2354 | 1385，`clock > 1` 或带标志时返回 `ENOSYS` | 387 | Windows 不支持 `TIMER_ABSTIME` |
+| `CLOCK_NANOSLEEP` | 2492 → 2354 | 1385，`clock > 1` 或带标志时返回 `ENOSYS` | 387 | ~~Windows 不支持 `TIMER_ABSTIME`~~ 已支持（`windows/win_hal.c` 的 `windows_clock_nanosleep_guest`，按 guest 时钟） |
 | `GETRANDOM` | 2488 → 2163 | 1376 → 1002 | 431 | 三份实现，长度上限不同 |
 | `GETPPID` | 2651，问 supervisor | 1351，固定返回 1 | 379，固定返回 1 | |
 | `GETTID` | 后端在进入 `linux_*_syscall` 之前拦截（`fixed_native.c:1366`） | 1353 | 拦截，520 | |

@@ -2,6 +2,7 @@
 // whose root is another tmpfs, and driven through core's file system calls (core/sys_file.h).
 // The first case is the guest smoke test's check_filesystem (tests/linux/smoke.c), call for call.
 
+#include "cred.h"
 #include "guest_calls.h"
 #include "pipe.h"
 #include "sys_file.h"
@@ -416,8 +417,8 @@ static void test_attributes(void) {
 }
 
 static void test_permissions(void) {
-    // The tests run as an ordinary user (no ELFRUN_FAKEROOT).
-    CHECK(guest_effective_uid() != 0);
+    // The tests run as an ordinary user (main, --user 1000).
+    CHECK(guest_effective_uid() == 1000);
     int64_t fd = open_path("/tmp/locked", KOPEN_WRONLY | KOPEN_CREAT, 0000);
     CHECK(fd >= 0); // the open that creates a file can write it whatever its mode
     close_fd(fd);
@@ -458,7 +459,8 @@ static void test_tmpfile_and_fifo(void) {
     LinuxStatX86_64 status;
     int64_t result;
     CHECK_EQ(open_path("/tmp", KOPEN_TMPFILE | KOPEN_RDONLY, 0600), -LINUX_EINVAL);
-    CHECK_EQ(open_path("/proc", KOPEN_TMPFILE | KOPEN_RDWR, 0600), -LINUX_EOPNOTSUPP);
+    // A plain user may not write in /proc, which Linux asks before whether it has O_TMPFILE.
+    CHECK_EQ(open_path("/proc", KOPEN_TMPFILE | KOPEN_RDWR, 0600), -LINUX_EACCES);
     int64_t fd = open_path("/tmp", KOPEN_TMPFILE | KOPEN_RDWR, 0600);
     CHECK(fd >= 0);
     CHECK_EQ(write_text(fd, "scratch"), 7);
@@ -514,6 +516,9 @@ static void test_tmpfile_and_fifo(void) {
 }
 
 int main(void) {
+    // An ordinary user, as --user 1000 makes the instance's first process: core/ checks its
+    // permissions (core/sys_file.c), whatever the file system.
+    kernel_identity_configure(&(KernelIdentity){.uid = 1000, .gid = 1000});
     setup();
     test_smoke_sequence();
     test_links_and_unlinked_files();

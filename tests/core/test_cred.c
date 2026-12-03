@@ -1,0 +1,386 @@
+// Credentials (core/cred.c): the id transitions, capabilities, prctl, execve of set-ID files, the
+// permission rules, the owner record (core/owner.c) and --user's parsing. The expected values are
+// Linux's (kernel/sys.c, security/commoncap.c, fs/namei.c, fs/attr.c).
+
+#include "check.h"
+#include "cred.h"
+#include "errno_map.h"
+#include "owner.h"
+
+#include <string.h>
+
+static const uint32_t KEEP = (uint32_t)KERNEL_ID_KEEP;
+
+static KernelCredentials root(void) { return kernel_cred_make(0, 0); }
+static KernelCredentials user(uint32_t uid) { return kernel_cred_make(uid, uid); }
+static KernelStat file(uint32_t mode, uint32_t uid, uint32_t gid) {
+    KernelStat status;
+    memset(&status, 0, sizeof(status));
+    status.mode = mode;
+    status.uid = uid;
+    status.gid = gid;
+    return status;
+}
+
+static void test_identity(void) {
+    KernelIdentity identity;
+    CHECK_EQ(kernel_identity_parse("1000", &identity), 0);
+    CHECK_EQ(identity.uid, 1000);
+    CHECK_EQ(identity.gid, 1000); // the gid defaults to the uid
+    CHECK_EQ(kernel_identity_parse("1000:50", &identity), 0);
+    CHECK_EQ(identity.uid, 1000);
+    CHECK_EQ(identity.gid, 50);
+    CHECK_EQ(kernel_identity_parse("0", &identity), 0);
+    CHECK_EQ(identity.uid, 0);
+    CHECK_EQ(kernel_identity_parse("alice", &identity), -LINUX_EINVAL);
+    CHECK_EQ(kernel_identity_parse("1000:", &identity), -LINUX_EINVAL);
+    CHECK_EQ(kernel_identity_parse("", &identity), -LINUX_EINVAL);
+    CHECK_EQ(kernel_identity_parse("4294967295", &identity), -LINUX_EINVAL); // (uid_t)-1 is no id
+
+    CHECK_EQ(kernel_identity_setup(NULL, NULL), 0);
+    CHECK_EQ(kernel_identity()->uid, 0);
+    CHECK_EQ(kernel_identity()->allow_setuid, 0);
+    CHECK_EQ(kernel_cred_initial()->cap_effective, KERNEL_CAP_FULL);
+    CHECK_EQ(kernel_identity_setup("1000:100", "1"), 0);
+    CHECK_EQ(kernel_identity()->uid, 1000);
+    CHECK_EQ(kernel_identity()->gid, 100);
+    CHECK_EQ(kernel_identity()->allow_setuid, 1);
+    CHECK_EQ(kernel_cred_initial()->euid, 1000);
+    CHECK_EQ(kernel_cred_initial()->egid, 100);
+    CHECK_EQ(kernel_cred_initial()->cap_effective, 0);
+    CHECK_EQ(kernel_cred_initial()->cap_bounding, KERNEL_CAP_FULL);
+    CHECK_EQ(kernel_identity_setup("x", NULL), -LINUX_EINVAL);
+    CHECK_EQ(kernel_identity_setup(NULL, NULL), 0);
+}
+
+static void test_setuid(void) {
+    // root's setuid sets every uid and, without keepcaps, clears the capabilities.
+    KernelCredentials cred = root();
+    CHECK_EQ(kernel_cred_setuid(&cred, 1000), 0);
+    CHECK_EQ(cred.uid, 1000);
+    CHECK_EQ(cred.euid, 1000);
+    CHECK_EQ(cred.suid, 1000);
+    CHECK_EQ(cred.fsuid, 1000);
+    CHECK_EQ(cred.cap_permitted, 0);
+    CHECK_EQ(cred.cap_effective, 0);
+    CHECK_EQ(cred.cap_bounding, KERNEL_CAP_FULL);
+    // There is no way back.
+    CHECK_EQ(kernel_cred_setuid(&cred, 0), -LINUX_EPERM);
+    CHECK_EQ(cred.uid, 1000);
+
+    // A user may set the effective uid to its real or saved uid only.
+    cred = user(1000);
+    CHECK_EQ(kernel_cred_setresuid(&cred, KEEP, KEEP, 2000), -LINUX_EPERM);
+    CHECK_EQ(kernel_cred_setuid(&cred, 2000), -LINUX_EPERM);
+    CHECK_EQ(kernel_cred_setuid(&cred, 1000), 0);
+
+    // setresuid keeping a saved uid of 0: the permitted set stays, the effective one goes, and
+    // setting the effective uid back to 0 restores it.
+    cred = root();
+    CHECK_EQ(kernel_cred_setresuid(&cred, 1000, 1000, 0), 0);
+    CHECK_EQ(cred.suid, 0);
+    CHECK_EQ(cred.cap_effective, 0);
+    CHECK_EQ(cred.cap_permitted, KERNEL_CAP_FULL);
+    CHECK_EQ(kernel_cred_setresuid(&cred, KEEP, 0, KEEP), 0);
+    CHECK_EQ(cred.euid, 0);
+    CHECK_EQ(cred.cap_effective, KERNEL_CAP_FULL);
+
+    // setreuid: changing the real uid (or the effective one to other than the real) sets the saved
+    // uid to the new effective one.
+    cred = root();
+    CHECK_EQ(kernel_cred_setreuid(&cred, 1000, 2000), 0);
+    CHECK_EQ(cred.uid, 1000);
+    CHECK_EQ(cred.euid, 2000);
+    CHECK_EQ(cred.suid, 2000);
+    // An unprivileged swap of real and effective uids.
+    CHECK_EQ(kernel_cred_setreuid(&cred, 2000, 1000), 0);
+    CHECK_EQ(cred.uid, 2000);
+    CHECK_EQ(cred.euid, 1000);
+    CHECK_EQ(kernel_cred_setreuid(&cred, 3000, KEEP), -LINUX_EPERM);
+
+    // PR_SET_KEEPCAPS keeps the permitted set through setuid; the effective set still goes.
+    cred = root();
+    uint64_t args[6] = {8, 1}; // PR_SET_KEEPCAPS
+    int changed = 0;
+    CHECK_EQ(kernel_cred_prctl(&cred, 8, args, &changed), 0);
+    CHECK(changed);
+    uint64_t get[6] = {7}; // PR_GET_KEEPCAPS
+    CHECK_EQ(kernel_cred_prctl(&cred, 7, get, &changed), 1);
+    CHECK_EQ(kernel_cred_setresuid(&cred, 1000, 1000, 1000), 0);
+    CHECK_EQ(cred.cap_permitted, KERNEL_CAP_FULL);
+    CHECK_EQ(cred.cap_effective, 0);
+    CHECK_EQ(kernel_cred_capset(&cred, KERNEL_CAP_BIT(KERNEL_CAP_SETUID), KERNEL_CAP_FULL, 0), 0);
+    CHECK(kernel_cred_capable(&cred, KERNEL_CAP_SETUID));
+    CHECK(!kernel_cred_capable(&cred, KERNEL_CAP_CHOWN));
+}
+
+static void test_setgid_groups(void) {
+    KernelCredentials cred = root();
+    uint32_t groups[] = {30, 10, 20};
+    CHECK_EQ(kernel_cred_setgroups(&cred, groups, 3), 0);
+    CHECK_EQ(cred.ngroups, 3);
+    CHECK_EQ(cred.groups[0], 10); // sorted
+    CHECK_EQ(cred.groups[2], 30);
+    CHECK(kernel_cred_in_group(&cred, 20));
+    CHECK(!kernel_cred_in_group(&cred, 40));
+    uint32_t many[KERNEL_CRED_GROUPS + 1] = {0};
+    CHECK_EQ(kernel_cred_setgroups(&cred, many, KERNEL_CRED_GROUPS + 1), -LINUX_EINVAL);
+    CHECK_EQ(kernel_cred_setgid(&cred, 100), 0);
+    CHECK_EQ(cred.gid, 100);
+    CHECK_EQ(cred.egid, 100);
+    CHECK_EQ(cred.sgid, 100);
+    CHECK_EQ(cred.fsgid, 100);
+
+    cred = user(1000);
+    CHECK_EQ(kernel_cred_setgroups(&cred, groups, 1), -LINUX_EPERM);
+    CHECK_EQ(kernel_cred_setgid(&cred, 0), -LINUX_EPERM);
+    CHECK_EQ(kernel_cred_setresgid(&cred, 1000, 1000, 1000), 0);
+    CHECK_EQ(kernel_cred_setregid(&cred, KEEP, 5), -LINUX_EPERM);
+}
+
+static void test_fsuid(void) {
+    // setfsuid returns the old id; root's fsuid leaving 0 drops the file-system capabilities.
+    KernelCredentials cred = root();
+    CHECK_EQ(kernel_cred_setfsuid(&cred, 1000), 0);
+    CHECK_EQ(cred.fsuid, 1000);
+    CHECK(!kernel_cred_capable(&cred, KERNEL_CAP_DAC_OVERRIDE));
+    CHECK(!kernel_cred_capable(&cred, KERNEL_CAP_CHOWN));
+    CHECK(kernel_cred_capable(&cred, KERNEL_CAP_SETUID));
+    CHECK_EQ(kernel_cred_setfsuid(&cred, 0), 1000);
+    CHECK(kernel_cred_capable(&cred, KERNEL_CAP_DAC_OVERRIDE));
+    // A user may not take another's fsuid; the call still reports its own.
+    cred = user(1000);
+    CHECK_EQ(kernel_cred_setfsuid(&cred, 0), 1000);
+    CHECK_EQ(cred.fsuid, 1000);
+    CHECK_EQ(kernel_cred_setfsgid(&cred, 1000), 1000);
+}
+
+static void test_capabilities(void) {
+    KernelCredentials cred = root();
+    // capset may lower, not raise beyond the permitted set, and effective must be within it.
+    CHECK_EQ(kernel_cred_capset(&cred, 0, KERNEL_CAP_BIT(KERNEL_CAP_CHOWN), 0), 0);
+    CHECK_EQ(cred.cap_permitted, KERNEL_CAP_BIT(KERNEL_CAP_CHOWN));
+    CHECK_EQ(kernel_cred_capset(&cred, 0, KERNEL_CAP_FULL, 0), -LINUX_EPERM);
+    CHECK_EQ(kernel_cred_capset(&cred, KERNEL_CAP_BIT(KERNEL_CAP_KILL), KERNEL_CAP_BIT(KERNEL_CAP_CHOWN), 0),
+             -LINUX_EPERM);
+
+    // The bounding set: PR_CAPBSET_READ, then a drop needs CAP_SETPCAP.
+    cred = root();
+    int changed = 0;
+    uint64_t read[6] = {23, KERNEL_CAP_CHOWN}; // PR_CAPBSET_READ
+    CHECK_EQ(kernel_cred_prctl(&cred, 23, read, &changed), 1);
+    uint64_t drop[6] = {24, KERNEL_CAP_CHOWN}; // PR_CAPBSET_DROP
+    CHECK_EQ(kernel_cred_prctl(&cred, 24, drop, &changed), 0);
+    CHECK(changed);
+    CHECK_EQ(kernel_cred_prctl(&cred, 23, read, &changed), 0);
+    uint64_t bad[6] = {23, 63};
+    CHECK_EQ(kernel_cred_prctl(&cred, 23, bad, &changed), -LINUX_EINVAL);
+    KernelCredentials plain = user(1000);
+    CHECK_EQ(kernel_cred_prctl(&plain, 24, drop, &changed), -LINUX_EPERM);
+
+    // no_new_privs: set once, never cleared.
+    uint64_t set[6] = {38, 1}; // PR_SET_NO_NEW_PRIVS
+    uint64_t get[6] = {39};    // PR_GET_NO_NEW_PRIVS
+    CHECK_EQ(kernel_cred_prctl(&plain, 39, get, &changed), 0);
+    CHECK_EQ(kernel_cred_prctl(&plain, 38, set, &changed), 0);
+    CHECK_EQ(kernel_cred_prctl(&plain, 39, get, &changed), 1);
+    uint64_t clear[6] = {38, 0};
+    CHECK_EQ(kernel_cred_prctl(&plain, 38, clear, &changed), -LINUX_EINVAL);
+    uint64_t other[6] = {15}; // PR_SET_NAME is not a credential's
+    CHECK_EQ(kernel_cred_prctl(&plain, 15, other, &changed), -LINUX_ENOSYS);
+}
+
+static void test_exec(void) {
+    KernelStat program = file(0104755, 0, 0); // set-user-ID root
+    int secure = -1;
+
+    // Set-ID bits count only with --allow-setuid.
+    CHECK_EQ(kernel_identity_setup(NULL, NULL), 0);
+    KernelCredentials cred = user(1000);
+    kernel_cred_exec(&cred, &program, 0, &secure);
+    CHECK_EQ(cred.euid, 1000);
+    CHECK_EQ(secure, 0);
+
+    CHECK_EQ(kernel_identity_setup(NULL, "1"), 0);
+    cred = user(1000);
+    kernel_cred_exec(&cred, &program, 0, &secure);
+    CHECK_EQ(cred.uid, 1000);
+    CHECK_EQ(cred.euid, 0);
+    CHECK_EQ(cred.suid, 0);
+    CHECK_EQ(cred.cap_effective, KERNEL_CAP_FULL); // root's euid brings every capability
+    CHECK_EQ(secure, 1);
+
+    // Not on a nosuid mount, nor with no_new_privs.
+    cred = user(1000);
+    kernel_cred_exec(&cred, &program, 1, &secure);
+    CHECK_EQ(cred.euid, 1000);
+    CHECK_EQ(secure, 0);
+    cred = user(1000);
+    cred.no_new_privs = 1;
+    kernel_cred_exec(&cred, &program, 0, &secure);
+    CHECK_EQ(cred.euid, 1000);
+
+    // Set-group-ID needs the group execute bit.
+    KernelStat sgid = file(0102755, 0, 50);
+    cred = user(1000);
+    kernel_cred_exec(&cred, &sgid, 0, &secure);
+    CHECK_EQ(cred.egid, 50);
+    CHECK_EQ(cred.sgid, 50);
+    CHECK_EQ(secure, 1);
+
+    // root running an ordinary file keeps its capabilities; the saved ids follow the effective.
+    cred = root();
+    KernelStat plain = file(0100755, 1000, 1000);
+    kernel_cred_exec(&cred, &plain, 0, &secure);
+    CHECK_EQ(cred.cap_effective, KERNEL_CAP_FULL);
+    CHECK_EQ(secure, 0);
+    // A user's ambient-less exec leaves no capabilities.
+    cred = user(1000);
+    kernel_cred_exec(&cred, &plain, 0, &secure);
+    CHECK_EQ(cred.cap_permitted, 0);
+    CHECK_EQ(kernel_identity_setup(NULL, NULL), 0);
+}
+
+static void test_permission(void) {
+    KernelCredentials alice = user(1000), bob = user(2000), admin = root();
+    uint32_t groups[] = {50};
+    CHECK_EQ(kernel_cred_setgroups(&admin, groups, 1), 0);
+    KernelCredentials member = user(3000);
+    member.groups[0] = 50;
+    member.ngroups = 1;
+
+    // Owner, group, other: the first class that matches decides, even when it grants less.
+    CHECK_EQ(kernel_cred_permission(&alice, 0640, 1000, 50, KERNEL_MAY_READ), 0);
+    CHECK_EQ(kernel_cred_permission(&alice, 0640, 1000, 50, KERNEL_MAY_EXECUTE), -LINUX_EACCES);
+    CHECK_EQ(kernel_cred_permission(&member, 0640, 1000, 50, KERNEL_MAY_READ), 0);
+    CHECK_EQ(kernel_cred_permission(&member, 0640, 1000, 50, KERNEL_MAY_WRITE), -LINUX_EACCES);
+    CHECK_EQ(kernel_cred_permission(&bob, 0640, 1000, 50, KERNEL_MAY_READ), -LINUX_EACCES);
+    CHECK_EQ(kernel_cred_permission(&alice, 0074, 1000, 1000, KERNEL_MAY_READ), -LINUX_EACCES);
+
+    // CAP_DAC_OVERRIDE grants read and write, execute only when someone may execute.
+    CHECK_EQ(kernel_cred_permission(&admin, 0100000, 1000, 1000, KERNEL_MAY_READ | KERNEL_MAY_WRITE), 0);
+    CHECK_EQ(kernel_cred_permission(&admin, 0100600, 1000, 1000, KERNEL_MAY_EXECUTE), -LINUX_EACCES);
+    CHECK_EQ(kernel_cred_permission(&admin, 0100601, 1000, 1000, KERNEL_MAY_EXECUTE), 0);
+    CHECK_EQ(kernel_cred_permission(&admin, 0040000, 1000, 1000, KERNEL_MAY_EXECUTE), 0); // directories
+    CHECK(kernel_cred_overrides(&admin));
+    CHECK(!kernel_cred_overrides(&alice));
+
+    // Creating and deleting: write and search on the directory; the sticky bit.
+    KernelStat tmp = file(0041777, 0, 0), own = file(0100644, 1000, 1000), theirs = file(0100644, 2000, 2000);
+    CHECK_EQ(kernel_cred_may_create(&alice, &tmp), 0);
+    CHECK_EQ(kernel_cred_may_delete(&alice, &tmp, &own), 0);
+    CHECK_EQ(kernel_cred_may_delete(&alice, &tmp, &theirs), -LINUX_EPERM);
+    CHECK_EQ(kernel_cred_may_delete(&admin, &tmp, &theirs), 0);
+    KernelStat home = file(0040755, 2000, 2000);
+    CHECK_EQ(kernel_cred_may_create(&alice, &home), -LINUX_EACCES);
+    CHECK_EQ(kernel_cred_may_delete(&alice, &home, &own), -LINUX_EACCES);
+    KernelStat alices = file(0041777, 1000, 1000);
+    CHECK_EQ(kernel_cred_may_delete(&alice, &alices, &theirs), 0); // the directory's owner may
+
+    // chmod: the owner or CAP_FOWNER; a set-group-ID bit for a group the caller is not in goes.
+    uint32_t mode = 02755;
+    CHECK_EQ(kernel_cred_may_chmod(&alice, &theirs, &mode), -LINUX_EPERM);
+    KernelStat other_group = file(0100644, 1000, 50);
+    mode = 02755;
+    CHECK_EQ(kernel_cred_may_chmod(&alice, &other_group, &mode), 0);
+    CHECK_EQ(mode, 0755);
+    mode = 02755;
+    CHECK_EQ(kernel_cred_may_chmod(&admin, &other_group, &mode), 0);
+    CHECK_EQ(mode, 02755);
+
+    // chown: only CAP_CHOWN changes the owner; the owner may change the group to one of its own.
+    uint32_t uid = 2000, gid = KEEP;
+    CHECK_EQ(kernel_cred_may_chown(&alice, &own, &uid, &gid, &mode), -LINUX_EPERM);
+    uid = KEEP, gid = 50;
+    CHECK_EQ(kernel_cred_may_chown(&alice, &own, &uid, &gid, &mode), -LINUX_EPERM);
+    uid = KEEP, gid = 1000;
+    CHECK_EQ(kernel_cred_may_chown(&alice, &own, &uid, &gid, &mode), 0);
+    CHECK_EQ(uid, 1000);
+    // Set-ID bits go on a chown of an executable, CAP_FSETID or not.
+    KernelStat setuid_program = file(0104755, 1000, 1000);
+    uid = 2000, gid = 2000;
+    CHECK_EQ(kernel_cred_may_chown(&admin, &setuid_program, &uid, &gid, &mode), 0);
+    CHECK_EQ(uid, 2000);
+    CHECK_EQ(gid, 2000);
+    CHECK_EQ(mode & 07000, 0);
+
+    // utimes: explicit times need the owner; "now" needs write permission.
+    KernelStat shared = file(0100666, 2000, 2000);
+    CHECK_EQ(kernel_cred_may_utimes(&alice, &shared, 1, 0), -LINUX_EPERM);
+    CHECK_EQ(kernel_cred_may_utimes(&alice, &shared, 0, 1), 0);
+    CHECK_EQ(kernel_cred_may_utimes(&alice, &theirs, 0, 1), -LINUX_EACCES);
+    CHECK_EQ(kernel_cred_may_utimes(&alice, &own, 1, 0), 0);
+
+    // New files: the caller's fsuid and fsgid, or a set-group-ID directory's group, which a new
+    // directory inherits.
+    KernelStat shared_dir = file(0042775, 0, 50);
+    uint32_t new_mode = 0040755, new_uid = 0, new_gid = 0;
+    kernel_cred_new_owner(&alice, &shared_dir, &new_mode, &new_uid, &new_gid);
+    CHECK_EQ(new_uid, 1000);
+    CHECK_EQ(new_gid, 50);
+    CHECK_EQ(new_mode & 02000, 02000);
+    new_mode = 0100644;
+    kernel_cred_new_owner(&alice, &tmp, &new_mode, &new_uid, &new_gid);
+    CHECK_EQ(new_gid, 1000);
+    CHECK_EQ(new_mode, 0100644);
+
+    // kill: the sender's real or effective uid is the target's real or saved uid, or CAP_KILL.
+    CHECK_EQ(kernel_cred_may_signal(&alice, 1000, 1000, 15, 0), 0);
+    CHECK_EQ(kernel_cred_may_signal(&alice, 2000, 1000, 15, 0), 0);
+    CHECK_EQ(kernel_cred_may_signal(&alice, 2000, 2000, 15, 0), -LINUX_EPERM);
+    CHECK_EQ(kernel_cred_may_signal(&alice, 2000, 2000, 18, 1), 0); // SIGCONT in the session
+    CHECK_EQ(kernel_cred_may_signal(&admin, 2000, 2000, 9, 0), 0);
+}
+
+static void test_owner_record(void) {
+    CHECK_EQ(kernel_identity_setup("1000", NULL), 0);
+    KernelOwner owner;
+    // The standard user and group with plain bits need no record.
+    CHECK_EQ(kernel_owner_record(1000, 1000, 0644, 0, &owner), 0);
+    CHECK_EQ(kernel_owner_record(0, 0, 0644, 0, &owner), 1);
+    CHECK_EQ(owner.uid, 0);
+    CHECK_EQ(kernel_owner_record(1000, 1000, 04755, 0, &owner), 1);
+    CHECK_EQ(owner.mode, 04000);
+    CHECK_EQ(owner.flags, 0);
+    CHECK_EQ(kernel_owner_record(1000, 1000, 0640, 1, &owner), 1);
+    CHECK_EQ(owner.mode, 0640);
+    CHECK_EQ(owner.flags, KERNEL_OWNER_FULL_MODE);
+
+    // The encoding round-trips; a wrong size or version is no record.
+    owner = (KernelOwner){.uid = 70000, .gid = 42, .mode = 06000, .flags = 0};
+    unsigned char bytes[KERNEL_OWNER_SIZE];
+    kernel_owner_encode(&owner, bytes);
+    CHECK_EQ(bytes[0], KERNEL_OWNER_VERSION);
+    KernelOwner decoded;
+    CHECK_EQ(kernel_owner_decode(bytes, sizeof(bytes), &decoded), 0);
+    CHECK_EQ(decoded.uid, 70000);
+    CHECK_EQ(decoded.gid, 42);
+    CHECK_EQ(decoded.mode, 06000);
+    CHECK_EQ(kernel_owner_decode(bytes, 8, &decoded), -LINUX_EINVAL);
+    bytes[0] = 9;
+    CHECK_EQ(kernel_owner_decode(bytes, sizeof(bytes), &decoded), -LINUX_EINVAL);
+
+    // Applied to a host stat: the owner, and the special bits over the host's mode.
+    KernelStat status = file(0100755, 1000, 1000);
+    kernel_owner_apply(&status, &owner);
+    CHECK_EQ(status.uid, 70000);
+    CHECK_EQ(status.gid, 42);
+    CHECK_EQ(status.mode, 0106755);
+    KernelOwner full = {.uid = 1, .gid = 1, .mode = 0600, .flags = KERNEL_OWNER_FULL_MODE};
+    status = file(0100777, 1000, 1000);
+    kernel_owner_apply(&status, &full);
+    CHECK_EQ(status.mode, 0100600);
+    CHECK_EQ(kernel_identity_setup(NULL, NULL), 0);
+}
+
+int main(void) {
+    test_identity();
+    test_setuid();
+    test_setgid_groups();
+    test_fsuid();
+    test_capabilities();
+    test_exec();
+    test_permission();
+    test_owner_record();
+    return check_result();
+}

@@ -21,6 +21,7 @@ typedef struct {
     const char *replacement_path;  // "" when there is no replacement
     HANDLE rootfs;                 // read-only Linux root file system pack (core/fs/imagefs.h)
     int rootfs_writable;           // the pack is the lower layer of an overlay over a tmpfs (core/fs/overlayfs.h)
+    HANDLE rootfs_upper;           // or over this host directory, which keeps the changes (FILE_LIST_DIRECTORY)
     size_t argc;
     char **argv;                   // the guest's argv; argv[0] is the name it was started by
     size_t envc;
@@ -50,9 +51,22 @@ typedef struct {
     // (x86_shadow_configure, engine/shadow/x86_64.h); NULL: the defaults.
     const char *engine;
     const char *insn_policy;
+    // The guest's identity (refactor/15-credentials.md): "UID" or "UID:GID" as --user takes it;
+    // NULL: root. And whether execve honors set-ID bits (--allow-setuid).
+    const char *user;
+    int allow_setuid;
     // The directory of the content cache (windows/content_cache.h), opened by the launcher;
     // INVALID_HANDLE_VALUE: no cache.
     HANDLE cache;
+    // Snapshots (refactor/11-snapshot.md). `snapshot` is one to continue, read-only, in place of
+    // `program`, which is then absent, as are the arguments and environment: the snapshot has
+    // them. `remap` lists the mounts that stand for the snapshot's whatever they are
+    // (KernelSnapshotRestore.remap); NULL: none. `control` is the server end of a named pipe the
+    // worker takes control commands on (windows/control.h), such as taking a snapshot; absent:
+    // none.
+    HANDLE snapshot;
+    const char *remap;
+    HANDLE control;
 } WindowsWorkerOptions;
 
 // The worker's entry points, which the launcher (windows/launcher.c) calls. Each worker build

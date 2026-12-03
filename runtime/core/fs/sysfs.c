@@ -2,9 +2,11 @@
 
 #include "kernfs.h"
 #include "../abi_wire.h"
+#include "../cred.h"
 #include "../errno_map.h"
 #include "../net/identity.h"
 
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -264,10 +266,44 @@ static char *resolv_conf(size_t *length) { return kernel_net_render(KERNEL_NET_E
 static char *hosts(size_t *length) { return kernel_net_render(KERNEL_NET_ETC_HOSTS, length); }
 static char *hostname(size_t *length) { return kernel_net_render(KERNEL_NET_ETC_HOSTNAME, length); }
 
+// The users and groups: root, the instance's user when --user names another (refactor/
+// 15-credentials.md), and nobody, so that the ids programs see have names.
+static char *render(size_t *length, const char *format, ...) __attribute__((format(printf, 2, 3)));
+static char *render(size_t *length, const char *format, ...) {
+    char *text = malloc(512);
+    if (!text) return NULL;
+    va_list arguments;
+    va_start(arguments, format);
+    int written = vsnprintf(text, 512, format, arguments);
+    va_end(arguments);
+    if (written < 0 || written >= 512) {
+        free(text);
+        return NULL;
+    }
+    *length = (size_t)written;
+    return text;
+}
+
+static char *passwd(size_t *length) {
+    const KernelIdentity *user = kernel_identity();
+    char line[128] = "";
+    if (user->uid) snprintf(line, sizeof(line), "user:x:%u:%u:user:/home/user:/bin/sh\n", user->uid, user->gid);
+    return render(length, "root:x:0:0:root:/root:/bin/sh\n%snobody:x:65534:65534:nobody:/:/sbin/nologin\n", line);
+}
+
+static char *group(size_t *length) {
+    const KernelIdentity *user = kernel_identity();
+    char line[64] = "";
+    if (user->gid) snprintf(line, sizeof(line), "user:x:%u:\n", user->gid);
+    return render(length, "root:x:0:root\n%snogroup:x:65534:\n", line);
+}
+
 static const Entry etc_entries[] = {
     {"resolv.conf", 4001, resolv_conf},
     {"hosts", 4002, hosts},
     {"hostname", 4003, hostname},
+    {"passwd", 4004, passwd},
+    {"group", 4005, group},
 };
 enum { ETC_COUNT = sizeof(etc_entries) / sizeof(etc_entries[0]) };
 

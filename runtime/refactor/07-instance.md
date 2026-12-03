@@ -182,9 +182,10 @@ Linux worker no longer hands them to the host kernel, which would read them as h
 A process that SIGKILL or a crash of its worker ends has its robust lists walked by its keeper
 (core/instance.h, "Keepers"; linux/host_process.h) before its parent's wait can return it.
 
-**Not done.** See 90-known-defects.md, "The process table": host terminals' typed signals go to
-every guest process; Windows ARM64 has no table yet; a Windows worker that another program
-terminates leaves its robust lists unwalked.
+**Not done.** See 90-known-defects.md, "The process table": terminal job control has the gaps
+listed there (a worker that leads its host session cannot stop, no SIGWINCH from a guest
+pseudo-terminal, none on Windows); Windows ARM64 has no table yet; a Windows worker that another
+program terminates leaves its robust lists unwalked.
 
 ## 本阶段完成后的状态
 

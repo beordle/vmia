@@ -115,6 +115,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/auxv.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/random.h>
@@ -181,6 +182,9 @@ static struct {
     WorkerThread main_thread;
     unsigned live_threads; // the process ends when the last one does
     int test_hooks;        // ELFRUN_TEST_HOOKS=1: the test-only operation (GUEST_TEST_HANDLE) answers
+    // The host's controlling terminal as the table knows it (kernel_terminal_inherit), whose
+    // signals reach only its guest foreground group (catch_signal); 0 when the guest does not have it.
+    uint32_t host_terminal;
 } worker;
 
 static GuestMemory *memory(void) { return &worker.space.memory; }
@@ -364,6 +368,16 @@ static int names_sender(int signal, int code) {
     return code == SI_USER || code == SI_TKILL || code == SI_QUEUE || (signal == SIGCHLD && code > 0);
 }
 
+// What a terminal sends its foreground group: the host's line discipline sends it to the host's,
+// which holds every worker of the instance (core/sys_process.h, "Terminals").
+static int terminal_signal(int signal) {
+    return signal == SIGINT || signal == SIGQUIT || signal == SIGTSTP || signal == SIGWINCH;
+}
+
+// The process table's own signals (KernelProcessTableHost.signal) go as sigqueue's, which alone
+// reaches another process, marked by this si_errno; the receiver reads them as the kernel's.
+enum { KERNEL_SENT = SI_KERNEL };
+
 // The host's handler for the signals the guest catches: posts them to the kernel, to the thread
 // it was sent to (tkill, tgkill) or the process. Also the handler of kicks, which share the
 // guest's signal 64 (LINUX_KICK_SIGNAL): it sends the kicked thread on toward its safe point.
@@ -379,10 +393,19 @@ static void catch_signal(int signal, siginfo_t *info, void *context) {
         return;
     }
     KernelTask *task = thread ? &worker_thread(thread)->task : NULL;
+    // The host's terminal signals its whole foreground group; the guest's foreground group alone
+    // takes it.
+    if (info->si_code == SI_KERNEL && terminal_signal(signal) &&
+        !kernel_terminal_signal_reaches(&worker.process, worker.host_terminal)) {
+        errno = saved_errno;
+        return;
+    }
     // A SIGCHLD the process table sent (notify_parent) carries the table's own siginfo, with the
-    // guest's pid; its code travels in si_errno, since only a negative si_code can be queued.
+    // guest's pid; its code travels in si_errno, since only a negative si_code can be queued. So
+    // does the code of the table's other signals (send_kernel_signal).
     int notice = signal == SIGCHLD && info->si_code == SI_QUEUE && info->si_errno >= CLD_EXITED &&
                  info->si_errno <= CLD_CONTINUED;
+    notice |= info->si_code == SI_QUEUE && info->si_errno == KERNEL_SENT && !info->si_pid;
     // The host's siginfo is Linux's: its fields go over as they are, but for the sender's pid,
     // which is the guest's (0 for a process outside the instance).
     int sent = !notice && names_sender(signal, info->si_code);
@@ -674,9 +697,21 @@ static pid_t fork_child(KernelTask *task, int32_t pid) {
     return host;
 }
 
+// The table's own signals (a terminal's, a hangup's), as the kernel sends them: SI_KERNEL, from
+// nobody. Called by the workers and the broker alike.
+static void send_kernel_signal(void *context, int64_t host, int signal) {
+    (void)context;
+    siginfo_t info;
+    memset(&info, 0, sizeof(info));
+    info.si_signo = signal;
+    info.si_code = SI_QUEUE;
+    info.si_errno = KERNEL_SENT;
+    syscall(SYS_rt_sigqueueinfo, (pid_t)host, signal, &info);
+}
+
 static const KernelProcessTableHost table_host = {
     .yield = yield_host, .alive = linux_host_alive, .wait = wait_children, .collect = reap_host_children,
-    .notify = notify_parent};
+    .notify = notify_parent, .signal = send_kernel_signal};
 
 // Instance.open_handle: a descriptor is a host file as it is; its own status flags say how it
 // reads and writes, so `kflags` adds nothing.
@@ -1082,8 +1117,37 @@ static void install_standard_streams(void) {
             fail("cannot install the standard streams");
         // The host's controlling terminal is the guest's first session's too (core/sys_process.h,
         // "Terminals"); the host's session and groups stay as they are.
-        if (isatty(fd) && tcgetsid(fd) == getsid(0)) kernel_terminal_inherit(&worker.main_thread.task, &stream);
+        if (isatty(fd) && tcgetsid(fd) == getsid(0) && !worker.host_terminal)
+            worker.host_terminal = kernel_terminal_inherit(&worker.main_thread.task, &stream);
     }
+}
+
+// /dev/tty (KernelDevFs.open_terminal): the guest's controlling terminal `terminal`, a device
+// number as file_terminal (host/posix/host_file.c) gives it. A pseudo-terminal replica opens by
+// its name; any other terminal only when it is the host's own controlling terminal.
+static int open_terminal(uint32_t terminal, uint64_t kflags, KernelOpened *out) {
+    enum { PTS_MAJOR = 136, PTS_MAJORS = 8 };
+    unsigned major_number = (terminal >> 8) & 0xfff, minor_number = (terminal & 0xff) | ((terminal >> 12) & 0xfff00);
+    int flags = host_open_flags(kflags);
+    if (flags < 0) return -LINUX_EINVAL;
+    int fd;
+    if (major_number >= PTS_MAJOR && major_number < PTS_MAJOR + PTS_MAJORS) {
+        char path[32];
+        snprintf(path, sizeof(path), "/dev/pts/%u", (major_number - PTS_MAJOR) * 256 + minor_number);
+        fd = open(path, flags);
+    } else {
+        unsigned device = 0;
+        fd = open("/dev/tty", flags);
+        // TIOCGDEV answers in the kernel's dev_t: 12 bits of major, 20 of minor.
+        if (fd >= 0 && (ioctl(fd, TIOCGDEV, &device) || (device >> 20) != major_number ||
+                        (device & 0xfffff) != minor_number)) {
+            close(fd);
+            return -LINUX_ENXIO;
+        }
+    }
+    if (fd < 0) return errno == ENOENT ? -LINUX_ENXIO : (int)host_result(-1);
+    *out = (KernelOpened){0};
+    return host_file_open(fd, NULL, &kernel_block_hooks, &out->resource);
 }
 
 static int random_bytes(void *buffer, size_t length) {
@@ -1126,6 +1190,7 @@ static void mount_file_systems(void) {
                     KERNEL_VFS_MOUNT_PROC | KERNEL_VFS_MOUNT_DEV | KERNEL_VFS_MOUNT_SYS | KERNEL_VFS_MOUNT_IDENTITY,
                     memory(), &worker.files, random_bytes, process_id, parent_process_id);
     worker.vfs.proc.instance = &worker.instance.instance;
+    worker.vfs.dev.open_terminal = open_terminal;
     if (kernel_vfs_mount(&worker.vfs, files)) fail("cannot mount the kernel's file systems");
     if (dir_fs_init(&worker.devices, "/dev", &kernel_block_hooks)) fail("cannot open the host's /dev");
     worker.host_devices = (KernelMount){
@@ -1271,32 +1336,26 @@ static int untouched_pages(void *host, uint64_t start, uint64_t size, unsigned c
     return linux_memory_untouched(start, size, map);
 }
 
-// Writes the snapshot of the stopped process. Returns 0 or a negative Linux errno, with `message`.
-static int save_snapshot(const char *path, char *message, size_t capacity) {
-    size_t count = 0;
-    for (KernelTask *task = worker.process.tasks; task; task = task->next_task) ++count;
-    KernelSnapshotThread *threads = calloc(count ? count : 1, sizeof(*threads));
+static void thread_state(void *host, KernelTask *task, uint64_t *tls, uint64_t *clear_child_tid) {
+    (void)host;
+    LinuxGuestThread *thread = &task_thread(task)->guest;
+    *tls = thread->guest_fs;
+    *clear_child_tid = (uint64_t)(uintptr_t)thread->clear_child_tid;
+}
+
+// The control thread's task: not one of the process's threads, but it holds the process's locks
+// as one would while it stops them and writes the snapshot.
+static KernelTask control_task = {.process = &worker.process};
+
+// Writes the snapshot of the process to `path`.partial, and renames it `path` once it is whole;
+// then lets the process go on, or ends it with `then_exit`.
+static void take_snapshot(const char *path, int then_exit) {
     char partial[KERNEL_PATH_MAX];
-    if (!threads || snprintf(partial, sizeof(partial), "%s.partial", path) >= (int)sizeof(partial)) {
-        free(threads);
-        return kernel_snapshot_fail(message, capacity, -LINUX_ENOMEM, "out of memory, or the path is too long");
-    }
-    size_t index = 0;
-    for (KernelTask *task = worker.process.tasks; task; task = task->next_task, ++index) {
-        LinuxGuestThread *thread = &task_thread(task)->guest;
-        threads[index] = (KernelSnapshotThread){.task = task, .regs = task->regs, .tls = thread->guest_fs,
-                                                .clear_child_tid = (uint64_t)(uintptr_t)thread->clear_child_tid};
-        // The main thread first: a restore runs the first on its main host thread.
-        if (task->tid == worker.process.pid) {
-            KernelSnapshotThread first = threads[0];
-            threads[0] = threads[index];
-            threads[index] = first;
-        }
-    }
-    int fd = open(partial, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    int fd = snprintf(partial, sizeof(partial), "%s.partial", path) < (int)sizeof(partial)
+                 ? open(partial, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600) : -1;
     if (fd < 0) {
-        free(threads);
-        return kernel_snapshot_fail(message, capacity, -errno, "cannot create %s: %s", partial, strerror(errno));
+        fprintf(stderr, "elfrun-linux: no snapshot: cannot create %s.partial: %s\n", path, strerror(errno));
+        return;
     }
     const char *same_cpu = getenv("ELFRUN_SNAPSHOT_SAME_CPU");
     MmSpace space = linux_memory_view(&worker.space);
@@ -1304,36 +1363,22 @@ static int save_snapshot(const char *path, char *message, size_t capacity) {
         .process = &worker.process, .files = &worker.kernel_files, .memory = &space,
         .brk_start = worker.space.brk_start, .brk = worker.space.brk, .cpu = &worker.cpu,
         .isa = &guest_isa, .same_cpu_only = same_cpu && !strcmp(same_cpu, "1"),
-        .proc = &worker.vfs.proc, .threads = threads, .thread_count = count, .untouched = untouched_pages};
+        .proc = &worker.vfs.proc, .untouched = untouched_pages, .thread_state = thread_state};
     SnapshotWriter writer;
     snapshot_writer_init(&writer, write_all, &fd);
-    int error = kernel_snapshot_save(&save, &writer);
+    int error = kernel_snapshot_take(&control_task, &save, &writer);
     snapshot_writer_release(&writer);
-    free(threads);
     if (!error && fsync(fd)) error = kernel_snapshot_fail(save.message, sizeof(save.message), -errno, "cannot write %s", partial);
     close(fd);
     if (!error && rename(partial, path))
         error = kernel_snapshot_fail(save.message, sizeof(save.message), -errno, "cannot rename %s", partial);
     if (error) {
         unlink(partial);
-        snprintf(message, capacity, "%s", save.message);
+        fprintf(stderr, "elfrun-linux: no snapshot: %s\n", save.message);
+    } else if (then_exit) {
+        _exit(0);
     }
-    return error;
-}
-
-// The control thread's task: not one of the process's threads, but it holds the process's locks
-// as one would while it stops them and writes the snapshot.
-static KernelTask control_task = {.process = &worker.process};
-
-static void take_snapshot(const char *path, int then_exit) {
-    kernel_lock_acquire(&control_task, KSYS_LOCK_SIGNAL);
-    kernel_signal_freeze(&control_task);
-    char message[256];
-    int error = save_snapshot(path, message, sizeof(message));
-    if (error) fprintf(stderr, "elfrun-linux: no snapshot: %s\n", message);
-    else if (then_exit) _exit(0);
-    kernel_signal_thaw(&worker.process);
-    kernel_lock_release(&control_task);
+    kernel_snapshot_resume(&control_task);
 }
 
 // The control thread: reads commands from the FIFO, one a line. It takes no signal: the guest's go
@@ -1412,7 +1457,8 @@ static int restore_thread(KernelSnapshotRestore *restore, const KernelSnapshotTh
 }
 
 // Restores the snapshot at `path` into the empty process, and shows and holds the guest to the CPU
-// it recorded.
+// it recorded. ELFRUN_SNAPSHOT_REMAP lists the mounts that stand for the snapshot's whatever they
+// are (KernelSnapshotRestore.remap).
 static void restore_snapshot(const char *path, X86InsnPolicy *policy) {
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     struct stat status;
@@ -1422,7 +1468,6 @@ static void restore_snapshot(const char *path, X86InsnPolicy *policy) {
         fprintf(stderr, "elfrun-linux: cannot read %s\n", path);
         _exit(EXIT_WORKER_FAILURE);
     }
-    // What the guest's CPU may have: the host's features, and the ones the engine emulates.
     GuestCpuModel host;
     if (guest_cpu_host(GUEST_X86_64, &host)) fail("cannot read the host CPU's features");
     MmSpace space = linux_memory_view(&worker.space);
@@ -1432,7 +1477,7 @@ static void restore_snapshot(const char *path, X86InsnPolicy *policy) {
         .translator = &x86_isa_translator,
         .host_kinds = host_file_snapshot_kinds,
         .host_kind_count = sizeof(host_file_snapshot_kinds) / sizeof(host_file_snapshot_kinds[0]),
-        .thread = restore_thread};
+        .remap = getenv("ELFRUN_SNAPSHOT_REMAP"), .thread = restore_thread};
     int error = kernel_snapshot_restore(&restore, data, (size_t)status.st_size);
     if (!error && !restoring.count) error = kernel_snapshot_fail(restore.message, sizeof(restore.message), -LINUX_EINVAL,
                                                                  "the snapshot has no thread");
@@ -1476,6 +1521,10 @@ int main(int argc, char **argv) {
         return 2;
     }
     linux_trace_set_mask(linux_trace_parse_env(getenv("ELFRUN_TRACE")));
+    // Who the guest's first process is (--user), and whether execve honors set-ID bits; a restore
+    // takes both from its snapshot instead (kernel_cred_adopt).
+    if (kernel_identity_setup(getenv("ELFRUN_USER"), getenv("ELFRUN_ALLOW_SETUID")))
+        fail("ELFRUN_USER is not UID or UID:GID");
     // The window lies below every host mapping. It does not under Linux's legacy layout (an
     // unlimited stack rlimit), which maps libraries bottom-up from a third of the address space.
     if (lowest_mapping() < MM_ARENA_END) fail("the worker must be a position-independent executable loaded above the guest arena");

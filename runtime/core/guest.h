@@ -115,7 +115,6 @@ typedef struct {
     int exited;
 } GuestSyscallResult;
 enum { GUEST_EXIT_PROCESS = 1, GUEST_EXIT_THREAD = 2 };
-enum { GUEST_DEFAULT_UID = 1000, GUEST_DEFAULT_GID = 1000 };
 
 typedef struct {
     GuestAddress base;
@@ -131,7 +130,7 @@ typedef enum {
     GUEST_PIPE, GUEST_FORK, GUEST_EXECVE, GUEST_WAIT,
     GUEST_GETPPID, GUEST_SIGNALFD,
     GUEST_SET_ROBUST_LIST, GUEST_GET_ROBUST_LIST, GUEST_RLIMIT, GUEST_ITIMER, GUEST_SYSV_IPC,
-    GUEST_CAPGET, GUEST_CAPSET, GUEST_GETRUSAGE, GUEST_MSYNC,
+    GUEST_FCHOWN, GUEST_FCHOWNAT, GUEST_GETRUSAGE, GUEST_MSYNC,
     GUEST_GETCWD, GUEST_CHDIR, GUEST_GETDENTS, GUEST_ACCESSAT,
     GUEST_SETPGID, GUEST_GETPGID, GUEST_GETSID, GUEST_SETSID,
     GUEST_ARCH_PRCTL, GUEST_CLONE_THREAD, GUEST_GETTID, GUEST_SET_TID_ADDRESS, GUEST_FUTEX, GUEST_YIELD,
@@ -223,6 +222,7 @@ unsigned linux_trace_mask(void);
 // The process's name (prctl PR_SET_NAME, /proc/self/comm), NUL-terminated in 16 bytes.
 void kernel_comm_get(char out[16]);
 void kernel_comm_set(const char *name);
+// The effective uid and gid of the thread whose system call runs now (core/sys_cred.h).
 uint32_t guest_effective_uid(void);
 uint32_t guest_effective_gid(void);
 const char *linux_syscall_name(GuestMachine machine, uint64_t number, unsigned *category);
