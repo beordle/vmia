@@ -2,6 +2,10 @@
 // linux/engine.h.
 //
 //   elfrun-linux PROGRAM [ARG...]
+//   elfrun-linux --restore SNAPSHOT
+//
+// ELFRUN_CONTROL names a FIFO on which the worker takes commands, such as "snapshot FILE"; a
+// snapshot continues in another worker with --restore (see "Snapshots" below).
 //
 // ELFRUN_ENGINE=shadow|aot chooses the engine; see select_engine. ELFRUN_INSN_POLICY sets
 // what the engines do with host-revealing instructions (x86_insn_policy_parse), for
@@ -19,6 +23,10 @@
 // /etc/hosts, hostname and resolv.conf are the guest's network identity (core/net/identity.h). With the host's root, the guest starts in the worker's
 // working directory, otherwise at "/". A dynamically linked program starts in its interpreter
 // (PT_INTERP), loaded from the guest's root.
+//
+// ELFRUN_ROOT_UPPER, a host directory, makes the root an overlay (core/fs/overlayfs.h): ELFRUN_ROOT
+// is only read, and what the guest changes goes to ELFRUN_ROOT_UPPER, which keeps it for later
+// runs. A forked child shares it, as it shares every host directory.
 //
 // The Linux host is for development and verification, not a product: there is no launcher and
 // no sandbox beyond the root directory (refactor/06-hosts.md). Open files are host files
@@ -55,12 +63,16 @@
 #include "../abi/guest_abi.h"
 #include "../abi/x86_64/context.h"
 #include "../core/abi_wire.h"
+#include "../core/clock.h"
+#include "../core/epoll.h"
 #include "../core/errno_map.h"
+#include "../core/fs/overlayfs.h"
 #include "../core/guest.h"
 #include "../core/host.h"
 #include "../core/instance.h"
 #include "../core/mm.h"
 #include "../core/net/egress.h"
+#include "../core/snapshot.h"
 #include "../core/socket.h"
 #include "../core/sys_file.h"
 #include "../core/sys_process.h"
@@ -125,6 +137,10 @@ typedef struct {
     LinuxGuestThread guest;
     KernelTask task;
     jmp_buf exit; // where the host thread goes when the guest thread ends (run_thread)
+    // A thread of a restored snapshot: its registers, as the snapshot recorded them, until it
+    // starts (LinuxEngine.restore). NULL otherwise.
+    unsigned char *restored;
+    size_t restored_size;
 } WorkerThread;
 
 static WorkerThread *task_thread(KernelTask *task) {
@@ -140,7 +156,9 @@ static struct {
     KernelVfs vfs;
     KernelLocalInstance instance; // its process table is in memory every worker of the instance maps
     KernelEgressConfig egress; // where guest network traffic goes (instance.instance.egress)
-    DirFs root;    // the guest's root file system
+    DirFs root;    // the guest's root file system; with ELFRUN_ROOT_UPPER, its lower layer
+    DirFs upper;   // ELFRUN_ROOT_UPPER, the overlay's upper layer
+    KernelOverlayFs overlay;
     DirFs devices; // the host's /dev, below the kernel's devices
     KernelMount host_devices;
     GuestCpuModel cpu; // what the guest is shown of its CPU (choose_cpu)
@@ -253,6 +271,38 @@ static int64_t blocking_syscall(KernelTask *task, long number, const uint64_t ar
     long result = linux_thread_host_call(&task_thread(task)->guest, number, args);
     kernel_block_end(task);
     return result;
+}
+
+// The same for a call whose args[slot] points to an absolute time of `clock`: the host waits for
+// the time its own clock tells, which a restored guest's monotonic clocks are ahead of or behind
+// (core/clock.h).
+static int64_t blocking_until(KernelTask *task, long number, const uint64_t args[6], int slot, uint32_t clock) {
+    struct timespec at;
+    if (!args[slot] || !kernel_clock_is_monotonic(clock) || !kernel_clock_offset_ns())
+        return blocking_syscall(task, number, args);
+    if (guest_copy_in(memory(), args[slot], &at, sizeof(at))) return -LINUX_EFAULT;
+    if (at.tv_nsec < 0 || at.tv_nsec >= 1000000000) return -LINUX_EINVAL;
+    int64_t host = kernel_clock_to_host(clock, (int64_t)at.tv_sec * 1000000000 + at.tv_nsec);
+    if (host < 0) host = 0;
+    at = (struct timespec){.tv_sec = host / 1000000000, .tv_nsec = host % 1000000000};
+    uint64_t host_args[6];
+    memcpy(host_args, args, sizeof(host_args));
+    host_args[slot] = (uint64_t)(uintptr_t)&at;
+    return blocking_syscall(task, number, host_args);
+}
+
+// futex: the waits whose timeout is an absolute time of CLOCK_MONOTONIC.
+static int64_t futex(KernelTask *task, const uint64_t args[6]) {
+    enum { WAIT_BITSET = 9, WAIT_REQUEUE_PI = 11, LOCK_PI2 = 13, COMMAND = 127, CLOCK_REALTIME_FLAG = 256 };
+    unsigned command = (unsigned)args[1] & COMMAND;
+    int absolute = command == WAIT_BITSET || command == WAIT_REQUEUE_PI || command == LOCK_PI2;
+    if (!absolute || (args[1] & CLOCK_REALTIME_FLAG)) return blocking_syscall(task, SYS_futex, args);
+    return blocking_until(task, SYS_futex, args, 3, KERNEL_CLOCK_MONOTONIC);
+}
+
+static int64_t sleep_until(KernelTask *task, const uint64_t args[6]) {
+    if (!(args[1] & TIMER_ABSTIME)) return blocking_syscall(task, SYS_clock_nanosleep, args);
+    return blocking_until(task, SYS_clock_nanosleep, args, 2, (uint32_t)args[0]);
 }
 
 // ---- Signals (core/host.h) ----------------------------------------------------------------------
@@ -571,6 +621,7 @@ typedef struct {
 } ThreadStart;
 
 static void run_thread(WorkerThread *thread, const LinuxProgram *program, ThreadStart *start);
+static int64_t start_thread(WorkerThread *child);
 
 static void *thread_main(void *argument) {
     ThreadStart *start = argument;
@@ -599,6 +650,13 @@ static int64_t clone_thread(LinuxGuestThread *parent, const uint64_t args[6]) {
         free(child);
         return error;
     }
+    return start_thread(child);
+}
+
+// Runs `child` on a new host thread, which waits for the process lock before it runs guest code,
+// and links it into the process. Returns its host tid, or a negative Linux errno with `child` freed.
+static int64_t start_thread(WorkerThread *child) {
+    int error = 0;
     ThreadStart start = {.thread = child};
     pthread_attr_t attributes;
     pthread_t host;
@@ -825,11 +883,14 @@ static int64_t operation(KernelTask *task, GuestOperation op, const uint64_t arg
     case GUEST_FORK: return fork_process(task, args);
     case GUEST_EXECVE: return exec_program(task, args);
     case GUEST_PIPE: return make_pipe(args[0], args[1]);
+    case GUEST_TIMERFD_CREATE: return kernel_timerfd_create(&worker.files, (int)(uint32_t)args[0], (unsigned)args[1]);
+    case GUEST_TIMERFD_SET: return kernel_timerfd_settime_guest(&worker.files, memory(), args);
+    case GUEST_TIMERFD_GET: return kernel_timerfd_gettime_guest(&worker.files, memory(), args);
     case GUEST_CLOCK_GETTIME: case GUEST_CLOCK_GETRES: case GUEST_GETTIMEOFDAY: case GUEST_TIME:
         return linux_clock_operation(memory(), op, args, sample_clock);
     case GUEST_NANOSLEEP: return blocking_syscall(task, SYS_nanosleep, args);
-    case GUEST_CLOCK_NANOSLEEP: return blocking_syscall(task, SYS_clock_nanosleep, args);
-    case GUEST_FUTEX: return blocking_syscall(task, SYS_futex, args);
+    case GUEST_CLOCK_NANOSLEEP: return sleep_until(task, args);
+    case GUEST_FUTEX: return futex(task, args);
     case GUEST_GETRANDOM: return blocking_syscall(task, SYS_getrandom, args);
     case GUEST_YIELD: return host_result(sched_yield());
     default:
@@ -856,7 +917,10 @@ static void handle_syscall(LinuxGuestThread *thread, GuestSyscall *call) {
         if (!pid) _exit((int)result.value);
         result = (GuestSyscallResult){.value = finish_vfork(task, pid < 0 ? -errno : pid)};
     }
-    if (!result.exited) kernel_syscall_exit(task, call->number, result.value);
+    if (!result.exited) {
+        kernel_syscall_exit(task, call->number, result.value);
+        kernel_signal_park(task, call->regs); // a snapshot is being taken (take_snapshot)
+    }
     kernel_lock_release(task);
     if (result.exited == GUEST_EXIT_PROCESS) _exit((int)result.value);
     if (result.exited == GUEST_EXIT_THREAD) exit_thread(thread, (int)result.value);
@@ -874,6 +938,7 @@ static void safe_point(LinuxGuestThread *thread, GuestContext *regs, const Linux
     task->regs = regs;
     if (fault) kernel_signal_fault(task, fault->signal, fault->code, fault->address);
     else kernel_signal_deliver(task);
+    kernel_signal_park(task, regs); // a snapshot is being taken (take_snapshot)
     task->regs = NULL;
     kernel_lock_release(task);
 }
@@ -886,13 +951,18 @@ static __attribute__((noinline)) _Noreturn void run_on_dispatch_stack(WorkerThre
                                                                       ThreadStart *start) {
     _Alignas(16) unsigned char dispatch[DISPATCH_STACK_BYTES];
     int error = worker.engine->attach(&thread->guest, dispatch + sizeof(dispatch));
+    if (!error && thread->restored) {
+        error = worker.engine->restore(&thread->guest, thread->restored, thread->restored_size);
+        free(thread->restored);
+        thread->restored = NULL;
+    }
     if (start) {
         start->error = error;
         start->tid = thread->guest.tid;
         sem_post(&start->reported); // `start` belongs to the creator from here on
     }
     if (error) {
-        if (program) fail("cannot start the guest thread");
+        if (!start) fail("cannot start the guest thread");
         longjmp(thread->exit, 1);
     }
     if (program) worker.engine->enter(&thread->guest, program);
@@ -940,9 +1010,20 @@ static void mount_file_systems(void) {
     kernel_files_init(files, &worker.files, GUEST_X86_64, &kernel_block_hooks);
     const char *root = getenv("ELFRUN_ROOT");
     if (!root || !*root) root = "/";
-    if (dir_fs_init(&worker.root, root, &kernel_block_hooks) ||
-        !kernel_files_mount(files, "/", &dir_fs_ops, &worker.root, dir_fs_root(&worker.root), 0))
-        fail("cannot open the root directory (ELFRUN_ROOT)");
+    if (dir_fs_init(&worker.root, root, &kernel_block_hooks)) fail("cannot open the root directory (ELFRUN_ROOT)");
+    const char *upper = getenv("ELFRUN_ROOT_UPPER");
+    if (upper && *upper) {
+        if (dir_fs_init(&worker.upper, upper, &kernel_block_hooks))
+            fail("cannot open the upper directory (ELFRUN_ROOT_UPPER)");
+        KernelFsLayer lower = {&dir_fs_ops, &worker.root, dir_fs_root(&worker.root)};
+        KernelFsLayer changes = {&dir_fs_ops, &worker.upper, dir_fs_root(&worker.upper)};
+        if (kernel_overlayfs_init(&worker.overlay, changes, &lower, 1) ||
+            !kernel_files_mount(files, "/", &kernel_overlayfs_ops, &worker.overlay,
+                                kernel_overlayfs_root(&worker.overlay), 0))
+            fail("cannot mount the root overlay (ELFRUN_ROOT_UPPER)");
+    } else if (!kernel_files_mount(files, "/", &dir_fs_ops, &worker.root, dir_fs_root(&worker.root), 0)) {
+        fail("cannot mount the root directory (ELFRUN_ROOT)");
+    }
     kernel_vfs_init(&worker.vfs, GUEST_X86_64,
                     KERNEL_VFS_MOUNT_PROC | KERNEL_VFS_MOUNT_DEV | KERNEL_VFS_MOUNT_SYS | KERNEL_VFS_MOUNT_IDENTITY,
                     memory(), &worker.files, random_bytes, process_id, parent_process_id);
@@ -1007,6 +1088,8 @@ static const LinuxEngine *select_engine(const LinuxEngineConfig *config) {
     fail("ELFRUN_ENGINE must be shadow or aot");
 }
 
+static void show_cpu(void);
+
 // The CPU the guest is shown (abi/cpu_model.h): the baseline ELFRUN_CPU names, the host's CPU
 // when it is unset. CPUID, XGETBV, the auxiliary vector and /proc/cpuinfo all show it, and a named
 // baseline is the guest's instruction set: the engines raise SIGILL for what it lacks, and
@@ -1018,14 +1101,254 @@ static void choose_cpu(X86InsnPolicy *policy) {
     if (baseline < 0) fail("ELFRUN_CPU must be host, x86-64-v1, x86-64-v2, x86-64-v3 or x86-64-v4");
     const char *message = x86_insn_policy_choose_cpu(policy, (GuestCpuBaseline)baseline, &worker.cpu);
     if (message) fail(message);
+    show_cpu();
+}
+
+// What the auxiliary vector and /proc/cpuinfo show of worker.cpu.
+static void show_cpu(void) {
     guest_cpu_auxv(&worker.cpu, &worker.cpu_aux);
     guest_cpu_features_text(&worker.cpu, worker.cpu_features, sizeof(worker.cpu_features));
     worker.vfs.proc.cpu_features = worker.cpu_features;
 }
 
+// ---- Snapshots (core/snapshot.h, refactor/11-snapshot.md) ----------------------------------------
+//
+// Taking one: a line "snapshot FILE" on the control FIFO (ELFRUN_CONTROL) stops every guest thread
+// where it reaches the kernel (kernel_signal_freeze; the threads park in handle_syscall and
+// safe_point), writes the snapshot to FILE.partial, renames it FILE once it is whole, and lets the
+// threads go on; "snapshot-exit FILE" ends the process instead, with status 0. A snapshot that
+// cannot be taken says why on stderr, and the process goes on. Restoring one: elfrun-linux
+// --restore FILE continues the process in this worker, with its pid and tids, and with the
+// worker's standard streams, root directory (ELFRUN_ROOT, and ELFRUN_ROOT_UPPER for an overlay
+// root, which the snapshot records as its layers) and host CPU in place of the ones it was taken
+// with.
+
+// The instruction set the engines hold the guest to (X86InsnPolicy.isa), which a snapshot records.
+static X86IsaPolicy guest_isa;
+
+static int write_all(void *context, const void *data, size_t size) {
+    int fd = *(const int *)context;
+    for (size_t done = 0; done < size;) {
+        ssize_t count = write(fd, (const char *)data + done, size - done);
+        if (count < 0 && errno != EINTR) return -errno;
+        if (count > 0) done += (size_t)count;
+    }
+    return 0;
+}
+
+static int untouched_pages(void *host, uint64_t start, uint64_t size, unsigned char *map) {
+    (void)host;
+    return linux_memory_untouched(start, size, map);
+}
+
+// Writes the snapshot of the stopped process. Returns 0 or a negative Linux errno, with `message`.
+static int save_snapshot(const char *path, char *message, size_t capacity) {
+    size_t count = 0;
+    for (KernelTask *task = worker.process.tasks; task; task = task->next_task) ++count;
+    KernelSnapshotThread *threads = calloc(count ? count : 1, sizeof(*threads));
+    char partial[KERNEL_PATH_MAX];
+    if (!threads || snprintf(partial, sizeof(partial), "%s.partial", path) >= (int)sizeof(partial)) {
+        free(threads);
+        return kernel_snapshot_fail(message, capacity, -LINUX_ENOMEM, "out of memory, or the path is too long");
+    }
+    size_t index = 0;
+    for (KernelTask *task = worker.process.tasks; task; task = task->next_task, ++index) {
+        LinuxGuestThread *thread = &task_thread(task)->guest;
+        threads[index] = (KernelSnapshotThread){.task = task, .regs = task->regs, .tls = thread->guest_fs,
+                                                .clear_child_tid = (uint64_t)(uintptr_t)thread->clear_child_tid};
+        // The main thread first: a restore runs the first on its main host thread.
+        if (task->tid == worker.process.pid) {
+            KernelSnapshotThread first = threads[0];
+            threads[0] = threads[index];
+            threads[index] = first;
+        }
+    }
+    int fd = open(partial, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        free(threads);
+        return kernel_snapshot_fail(message, capacity, -errno, "cannot create %s: %s", partial, strerror(errno));
+    }
+    const char *same_cpu = getenv("ELFRUN_SNAPSHOT_SAME_CPU");
+    MmSpace space = linux_memory_view(&worker.space);
+    KernelSnapshotSave save = {
+        .process = &worker.process, .files = &worker.kernel_files, .memory = &space,
+        .brk_start = worker.space.brk_start, .brk = worker.space.brk, .cpu = &worker.cpu,
+        .isa_enforced = guest_isa.enforced, .same_cpu_only = same_cpu && !strcmp(same_cpu, "1"),
+        .proc = &worker.vfs.proc, .threads = threads, .thread_count = count, .untouched = untouched_pages};
+    SnapshotWriter writer;
+    snapshot_writer_init(&writer, write_all, &fd);
+    int error = kernel_snapshot_save(&save, &writer);
+    snapshot_writer_release(&writer);
+    free(threads);
+    if (!error && fsync(fd)) error = kernel_snapshot_fail(save.message, sizeof(save.message), -errno, "cannot write %s", partial);
+    close(fd);
+    if (!error && rename(partial, path))
+        error = kernel_snapshot_fail(save.message, sizeof(save.message), -errno, "cannot rename %s", partial);
+    if (error) {
+        unlink(partial);
+        snprintf(message, capacity, "%s", save.message);
+    }
+    return error;
+}
+
+// The control thread's task: not one of the process's threads, but it holds the process's locks
+// as one would while it stops them and writes the snapshot.
+static KernelTask control_task = {.process = &worker.process};
+
+static void take_snapshot(const char *path, int then_exit) {
+    kernel_lock_acquire(&control_task, KSYS_LOCK_SIGNAL);
+    kernel_signal_freeze(&worker.process, 1);
+    kernel_signal_wait_parked(&worker.process);
+    char message[256];
+    int error = save_snapshot(path, message, sizeof(message));
+    if (error) fprintf(stderr, "elfrun-linux: no snapshot: %s\n", message);
+    else if (then_exit) _exit(0);
+    kernel_signal_freeze(&worker.process, 0);
+    kernel_lock_release(&control_task);
+}
+
+// The control thread: reads commands from the FIFO, one a line. It takes no signal: the guest's go
+// to its own threads.
+// It reads with read(), not stdio: a fork flushes every stdio stream (fork_host), and would wait
+// for one this thread sleeps reading from.
+static void *control_main(void *argument) {
+    int fd = (int)(intptr_t)argument;
+    kernel_current = &control_task; // what the waits it makes let go of (HostThread.wait_signal)
+    char line[KERNEL_PATH_MAX + 32];
+    size_t used = 0;
+    for (;;) {
+        ssize_t count = read(fd, line + used, sizeof(line) - 1 - used);
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) return NULL;
+        used += (size_t)count;
+        char *end;
+        while ((end = memchr(line, '\n', used))) {
+            *end = 0;
+            if (!strncmp(line, "snapshot ", 9)) take_snapshot(line + 9, 0);
+            else if (!strncmp(line, "snapshot-exit ", 14)) take_snapshot(line + 14, 1);
+            else if (*line) fprintf(stderr, "elfrun-linux: unknown control command: %s\n", line);
+            used -= (size_t)(end + 1 - line);
+            memmove(line, end + 1, used);
+        }
+        if (used == sizeof(line) - 1) used = 0; // a line longer than any command
+    }
+}
+
+// ELFRUN_CONTROL names the control FIFO, which the worker makes when it is not there.
+static void start_control(void) {
+    const char *path = getenv("ELFRUN_CONTROL");
+    if (!path || !*path) return;
+    if (mkfifo(path, 0600) && errno != EEXIST) fail("cannot make the control FIFO (ELFRUN_CONTROL)");
+    // Open for writing too, so that the FIFO never reads as ended between two writers.
+    int fd = open(path, O_RDWR | O_CLOEXEC);
+    if (fd < 0) fail("cannot open the control FIFO (ELFRUN_CONTROL)");
+    sigset_t all, previous;
+    sigfillset(&all);
+    pthread_sigmask(SIG_SETMASK, &all, &previous);
+    pthread_t thread;
+    int error = pthread_create(&thread, NULL, control_main, (void *)(intptr_t)fd);
+    pthread_sigmask(SIG_SETMASK, &previous, NULL);
+    if (error) fail("cannot start the control thread");
+    pthread_detach(thread);
+}
+
+// The threads of the process being restored, the first to run on the main host thread.
+static struct {
+    WorkerThread **threads;
+    size_t count;
+} restoring;
+
+static int restore_thread(KernelSnapshotRestore *restore, const KernelSnapshotThreadRecord *record, KernelTask **task) {
+    (void)restore;
+    if (record->tls >= worker.space.high) return -LINUX_EINVAL;
+    WorkerThread **threads = realloc(restoring.threads, (restoring.count + 1) * sizeof(*threads));
+    if (!threads) return -LINUX_ENOMEM;
+    restoring.threads = threads;
+    WorkerThread *thread = restoring.count ? calloc(1, sizeof(*thread)) : &worker.main_thread;
+    unsigned char *regs = malloc(record->regs_size ? record->regs_size : 1);
+    if (!thread || !regs) {
+        if (thread != &worker.main_thread) free(thread);
+        free(regs);
+        return -LINUX_ENOMEM;
+    }
+    memcpy(regs, record->regs, record->regs_size);
+    thread->restored = regs;
+    thread->restored_size = record->regs_size;
+    thread->guest.guest_fs = record->tls;
+    thread->guest.clear_child_tid = (uint32_t *)(uintptr_t)record->clear_child_tid;
+    thread->task = (KernelTask){.process = &worker.process};
+    threads[restoring.count++] = thread;
+    *task = &thread->task;
+    return 0;
+}
+
+// Restores the snapshot at `path` into the empty process, and shows and holds the guest to the CPU
+// it recorded.
+static void restore_snapshot(const char *path, X86InsnPolicy *policy) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    struct stat status;
+    void *data = fd < 0 || fstat(fd, &status) || !status.st_size ? MAP_FAILED :
+        mmap(NULL, (size_t)status.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (data == MAP_FAILED) {
+        fprintf(stderr, "elfrun-linux: cannot read %s\n", path);
+        _exit(EXIT_WORKER_FAILURE);
+    }
+    // What the guest's CPU may have: the host's features, and the ones the engine emulates.
+    GuestCpuModel host;
+    if (guest_cpu_host(GUEST_X86_64, &host)) fail("cannot read the host CPU's features");
+    uint64_t emulated[GUEST_CPU_WORDS];
+    x86_isa_emulated(emulated);
+    MmSpace space = linux_memory_view(&worker.space);
+    KernelSnapshotRestore restore = {
+        .process = &worker.process, .files = &worker.kernel_files, .memory = &space, .proc = &worker.vfs.proc,
+        .epolls = host_events_registry(), .block = &kernel_block_hooks, .host_cpu = &host, .host_emulated = emulated,
+        .host_kinds = host_file_snapshot_kinds,
+        .host_kind_count = sizeof(host_file_snapshot_kinds) / sizeof(host_file_snapshot_kinds[0]),
+        .thread = restore_thread};
+    int error = kernel_snapshot_restore(&restore, data, (size_t)status.st_size);
+    if (!error && !restoring.count) error = kernel_snapshot_fail(restore.message, sizeof(restore.message), -LINUX_EINVAL,
+                                                                 "the snapshot has no thread");
+    if (!error) {
+        worker.cpu = restore.cpu;
+        x86_insn_policy_set_cpu(policy, &worker.cpu, &host);
+        if (policy->isa.enforced != restore.isa_enforced)
+            error = kernel_snapshot_fail(restore.message, sizeof(restore.message), -LINUX_ENOTSUP,
+                                         "the snapshot's instruction set is %senforced, and would %sbe here",
+                                         restore.isa_enforced ? "" : "not ", policy->isa.enforced ? "" : "not ");
+    }
+    if (error) {
+        fprintf(stderr, "elfrun-linux: cannot restore %s: %s\n", path, restore.message);
+        _exit(EXIT_WORKER_FAILURE);
+    }
+    kernel_snapshot_restore_release(&restore);
+    munmap(data, (size_t)status.st_size);
+    close(fd);
+    worker.space.brk_start = restore.brk_start;
+    worker.space.brk = restore.brk;
+    show_cpu();
+}
+
+// Starts the restored threads; the first runs on this host thread once it calls run_thread. The
+// process table learns their host identities.
+static void start_restored_threads(void) {
+    worker.main_thread.guest.tid = (uint32_t)gettid();
+    worker.live_threads = 1;
+    kernel_task_link(&worker.main_thread.task);
+    kernel_ptable_set_host(processes(), worker.main_thread.task.tid, getpid(), gettid());
+    for (size_t i = 1; i < restoring.count; ++i) {
+        int32_t tid = restoring.threads[i]->task.tid;
+        int64_t host = start_thread(restoring.threads[i]);
+        if (host < 0) fail("cannot start a thread of the snapshot");
+        kernel_ptable_set_host(processes(), tid, getpid(), host);
+    }
+    free(restoring.threads);
+    restoring.threads = NULL;
+}
+
 int main(int argc, char **argv) {
-    if (argc < 2) {
-        fprintf(stderr, "usage: elfrun-linux PROGRAM [ARG...]\n");
+    int restore = argc == 3 && !strcmp(argv[1], "--restore");
+    if (argc < 2 || (!restore && argv[1][0] == '-' && argv[1][1] == '-')) {
+        fprintf(stderr, "usage: elfrun-linux PROGRAM [ARG...]\n       elfrun-linux --restore SNAPSHOT\n");
         return 2;
     }
     linux_trace_set_mask(linux_trace_parse_env(getenv("ELFRUN_TRACE")));
@@ -1042,7 +1365,8 @@ int main(int argc, char **argv) {
                       &worker.process.locks.mm);
     open_process_table();
     worker.main_thread.task = (KernelTask){.process = &worker.process};
-    if (kernel_process_start(&worker.main_thread.task, getpid(), gettid(), argv[1]))
+    // A restored process has the pid and tids its snapshot recorded (restore_snapshot).
+    if (!restore && kernel_process_start(&worker.main_thread.task, getpid(), gettid(), argv[1]))
         fail("cannot enter the process table");
     inherit_dispositions(&worker.process);
     // The instance's first process publishes its ports, before any fork.
@@ -1054,7 +1378,6 @@ int main(int argc, char **argv) {
     host_events_init(&worker.files, &kernel_block_hooks);
     configure_egress();
     mount_file_systems();
-    install_standard_streams();
 
     LinuxEngineConfig config = {
         .handler = handle_syscall,
@@ -1064,7 +1387,18 @@ int main(int argc, char **argv) {
     };
     const char *message = x86_insn_policy_parse(getenv("ELFRUN_INSN_POLICY"), &config.insn_policy);
     if (message) fail(message);
+    if (restore) {
+        restore_snapshot(argv[2], &config.insn_policy);
+        guest_isa = config.insn_policy.isa;
+        worker.engine = select_engine(&config);
+        start_restored_threads();
+        start_control();
+        run_thread(&worker.main_thread, NULL, NULL);
+        pthread_exit(NULL);
+    }
+    install_standard_streams();
     choose_cpu(&config.insn_policy);
+    guest_isa = config.insn_policy.isa;
     size_t envc = 0;
     while (environ[envc]) ++envc;
     int error = kernel_exec_open(&worker.kernel_files, argv[1], (size_t)argc - 1, argv + 1, envc, environ,
@@ -1084,6 +1418,7 @@ int main(int argc, char **argv) {
     worker.main_thread.guest.tid = (uint32_t)gettid();
     worker.live_threads = 1;
     kernel_task_link(&worker.main_thread.task);
+    start_control();
 
     run_thread(&worker.main_thread, &program, NULL);
     // The main thread ended and others go on: the process ends with the last of them.

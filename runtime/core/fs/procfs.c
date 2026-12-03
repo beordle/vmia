@@ -501,6 +501,13 @@ static int procfs_statfs(void *instance, KernelFsNode dir, const char *path, Ker
     return 0;
 }
 
+// What it shows is the process's own: a restore finds it in the process it continues.
+static int procfs_snapshot(void *instance, KernelFsSnapshot *out) {
+    (void)instance;
+    strcpy(out->kind, "procfs");
+    return 0;
+}
+
 const KernelFsOps kernel_procfs_ops = {
     .open = procfs_open,
     .stat = procfs_stat,
@@ -509,4 +516,5 @@ const KernelFsOps kernel_procfs_ops = {
     .describe = kernel_generated_describe,
     .node_of = kernel_generated_node_of,
     .node_release = kernel_generated_node_release,
+    .snapshot = procfs_snapshot,
 };

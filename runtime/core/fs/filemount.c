@@ -53,10 +53,16 @@ static int fm_node_of(void *fs, const GuestFdResource *file, KernelFsNode *out) 
     return -LINUX_ENOTDIR;
 }
 
+static int fm_snapshot(void *fs, KernelFsSnapshot *out) {
+    const KernelFileMount *mount = fs;
+    return mount->snapshot ? mount->snapshot(mount->source, out) : -LINUX_ENOTSUP;
+}
+
 const KernelFsOps kernel_filemount_ops = {
     .open = fm_open,
     .stat = fm_stat,
     .statfs = fm_statfs,
     .describe = fm_describe,
     .node_of = fm_node_of,
+    .snapshot = fm_snapshot,
 };

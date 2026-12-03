@@ -148,6 +148,55 @@ static int frame_pop(const GuestMemory *memory, GuestContext *regs, uint64_t *ma
     return 0;
 }
 
+// ---- The registers in a snapshot (GuestAbi.context_encode) --------------------------------------
+//
+// Record format 1, little-endian: u32 format; x0..x30, sp, pc, pstate and the system call's
+// original x0 (u64 each); FPSR and FPCR (u32 each); V0..V31 (16 bytes each).
+
+enum { CONTEXT_RECORD_FORMAT = 1, CONTEXT_RECORD_BYTES = 4 + 35 * 8 + 2 * 4 + GUEST_AARCH64_VECTOR_BYTES };
+
+static void put(unsigned char *out, uint64_t value, int bytes) {
+    for (int i = 0; i < bytes; ++i) out[i] = (unsigned char)(value >> (8 * i));
+}
+
+static uint64_t get(const unsigned char *in, int bytes) {
+    uint64_t value = 0;
+    for (int i = 0; i < bytes; ++i) value |= (uint64_t)in[i] << (8 * i);
+    return value;
+}
+
+static size_t context_encode(const GuestContext *regs, unsigned char *out, size_t capacity) {
+    if (capacity < CONTEXT_RECORD_BYTES) return CONTEXT_RECORD_BYTES;
+    unsigned char *cursor = out;
+    put(cursor, CONTEXT_RECORD_FORMAT, 4);
+    cursor += 4;
+    for (int i = 0; i < 31; ++i, cursor += 8) put(cursor, regs->x[i], 8);
+    const uint64_t special[] = {regs->sp, regs->pc, regs->pstate, regs->orig_x0};
+    for (int i = 0; i < 4; ++i, cursor += 8) put(cursor, special[i], 8);
+    put(cursor, regs->fpsr, 4);
+    put(cursor + 4, regs->fpcr, 4);
+    cursor += 8;
+    if (regs->v) memcpy(cursor, regs->v, GUEST_AARCH64_VECTOR_BYTES);
+    else memset(cursor, 0, GUEST_AARCH64_VECTOR_BYTES);
+    return CONTEXT_RECORD_BYTES;
+}
+
+static int context_decode(GuestContext *regs, const unsigned char *in, size_t size) {
+    if (size < CONTEXT_RECORD_BYTES || get(in, 4) != CONTEXT_RECORD_FORMAT) return -LINUX_EINVAL;
+    const unsigned char *cursor = in + 4;
+    for (int i = 0; i < 31; ++i, cursor += 8) regs->x[i] = get(cursor, 8);
+    regs->sp = get(cursor, 8);
+    regs->pc = get(cursor + 8, 8);
+    regs->pstate = get(cursor + 16, 8) & NZCV;
+    regs->orig_x0 = get(cursor + 24, 8);
+    cursor += 32;
+    regs->fpsr = (uint32_t)get(cursor, 4);
+    regs->fpcr = (uint32_t)get(cursor + 4, 4);
+    cursor += 8;
+    if (regs->v) memcpy(regs->v, cursor, GUEST_AARCH64_VECTOR_BYTES);
+    return 0;
+}
+
 const GuestAbi guest_abi_aarch64 = {
     .machine = GUEST_AARCH64,
     .page_size = PAGE_SIZE,
@@ -162,4 +211,6 @@ const GuestAbi guest_abi_aarch64 = {
     .context_load = context_load,
     .signal_frame_push = frame_push,
     .signal_frame_pop = frame_pop,
+    .context_encode = context_encode,
+    .context_decode = context_decode,
 };

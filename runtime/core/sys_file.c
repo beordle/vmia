@@ -148,7 +148,9 @@ static int stat_at(KernelFiles *files, const GuestMemory *memory, uint64_t dirfd
         return resource ? stat_resource(resource, out) : -LINUX_EBADF;
     }
     KernelPath path;
-    error = kernel_path_resolve(files, (int)dirfd, name, flags & KERNEL_AT_EMPTY_PATH ? KERNEL_PATH_EMPTY_OK : 0,
+    error = kernel_path_resolve(files, (int)dirfd, name,
+                                (flags & KERNEL_AT_EMPTY_PATH ? KERNEL_PATH_EMPTY_OK : 0) |
+                                    (flags & KERNEL_AT_SYMLINK_NOFOLLOW ? 0 : KERNEL_PATH_FOLLOW),
                                 &path);
     if (error) return error;
     error = stat_resolved(&path, (flags & KERNEL_AT_SYMLINK_NOFOLLOW) && !path.trailing_slash, out);
@@ -167,7 +169,7 @@ static int64_t open_tmpfile(KernelFiles *files, const GuestMemory *memory, const
     if ((kflags & (KOPEN_TMPFILE | KOPEN_CREAT)) != KOPEN_TMPFILE || (kflags & KOPEN_ACCMODE) == KOPEN_RDONLY)
         return -LINUX_EINVAL;
     KernelPath path;
-    int error = resolve_at(files, memory, args[0], args[1], 0, &path);
+    int error = resolve_at(files, memory, args[0], args[1], KERNEL_PATH_FOLLOW, &path);
     if (error) return error;
     const KernelMount *mount = path.mount;
     KernelOpened opened;
@@ -184,8 +186,11 @@ static int64_t sys_openat(KernelFiles *files, const GuestMemory *memory, const u
     if (kflags & KOPEN_TMPFILE_BIT) return open_tmpfile(files, memory, args);
     if (kflags & KOPEN_PATH) kflags &= KOPEN_PATH | KOPEN_DIRECTORY | KOPEN_NOFOLLOW | KOPEN_CLOEXEC;
     uint32_t mode = kflags & KOPEN_CREAT ? (uint32_t)args[3] & 07777 & ~files->umask : 0;
+    // O_CREAT with O_EXCL makes the name, so a link there is not followed, as O_NOFOLLOW.
+    int exclusive = (kflags & (KOPEN_CREAT | KOPEN_EXCL)) == (KOPEN_CREAT | KOPEN_EXCL);
+    unsigned follow = (kflags & KOPEN_NOFOLLOW) || exclusive ? 0 : KERNEL_PATH_FOLLOW;
     KernelPath path;
-    int error = resolve_at(files, memory, args[0], args[1], 0, &path);
+    int error = resolve_at(files, memory, args[0], args[1], follow, &path);
     if (error) return error;
     if (path.trailing_slash) {
         if (kflags & KOPEN_CREAT) error = -LINUX_EISDIR;
@@ -264,7 +269,7 @@ static int64_t sys_accessat(KernelFiles *files, const GuestMemory *memory, const
 
 static int64_t sys_statfs(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
     KernelPath path;
-    int error = resolve_at(files, memory, (uint64_t)(int64_t)KERNEL_AT_FDCWD, args[0], 0, &path);
+    int error = resolve_at(files, memory, (uint64_t)(int64_t)KERNEL_AT_FDCWD, args[0], KERNEL_PATH_FOLLOW, &path);
     if (error) return error;
     KernelStatfs status = {.f_type = 0x01021994, .f_bsize = 4096, .f_namelen = 255, .f_frsize = 4096};
     const KernelMount *mount = path.mount;
@@ -300,8 +305,8 @@ static int64_t sys_readlinkat(KernelFiles *files, const GuestMemory *memory, con
 
 // A path that is changed: resolved, on a writable mount, and not a mount point.
 static int resolve_change(KernelFiles *files, const GuestMemory *memory, uint64_t dirfd, uint64_t address,
-                          KernelPath *path) {
-    int error = resolve_at(files, memory, dirfd, address, 0, path);
+                          unsigned flags, KernelPath *path) {
+    int error = resolve_at(files, memory, dirfd, address, flags, path);
     if (error) return error;
     if (read_only(path)) error = -LINUX_EROFS;
     else if (!*path->rest && path->node.handle == path->mount->root.handle) error = -LINUX_EBUSY;
@@ -311,7 +316,7 @@ static int resolve_change(KernelFiles *files, const GuestMemory *memory, uint64_
 
 static int64_t sys_mkdirat(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
     KernelPath path;
-    int error = resolve_change(files, memory, args[0], args[1], &path);
+    int error = resolve_change(files, memory, args[0], args[1], KERNEL_PATH_ENTRY, &path);
     if (error) return error == -LINUX_EBUSY ? -LINUX_EEXIST : error;
     const KernelMount *mount = path.mount;
     error = mount->ops->mkdir ? mount->ops->mkdir(mount->fs, path.node, path.rest,
@@ -341,7 +346,7 @@ static int64_t sys_mknodat(KernelFiles *files, const GuestMemory *memory, const 
         return -LINUX_EINVAL;
     }
     KernelPath path;
-    int error = resolve_change(files, memory, args[0], args[1], &path);
+    int error = resolve_change(files, memory, args[0], args[1], KERNEL_PATH_ENTRY, &path);
     if (error) return error == -LINUX_EBUSY ? -LINUX_EEXIST : error;
     const KernelMount *mount = path.mount;
     error = mount->ops->mknod ? mount->ops->mknod(mount->fs, path.node, path.rest, type | mode, args[3]) : -LINUX_EPERM;
@@ -353,7 +358,7 @@ static int64_t sys_unlinkat(KernelFiles *files, const GuestMemory *memory, const
     if (args[2] & ~(uint64_t)KERNEL_AT_REMOVEDIR) return -LINUX_EINVAL;
     int remove_directory = (args[2] & KERNEL_AT_REMOVEDIR) != 0;
     KernelPath path;
-    int error = resolve_change(files, memory, args[0], args[1], &path);
+    int error = resolve_change(files, memory, args[0], args[1], KERNEL_PATH_ENTRY, &path);
     if (error) return error == -LINUX_EBUSY && !remove_directory ? -LINUX_EISDIR : error;
     const KernelMount *mount = path.mount;
     if (path.trailing_slash && !remove_directory) {
@@ -368,12 +373,13 @@ static int64_t sys_unlinkat(KernelFiles *files, const GuestMemory *memory, const
     return error;
 }
 
-// Two paths of one operation: both changed, both in one mount.
-static int resolve_pair(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6], KernelPath *from,
-                        KernelPath *to) {
-    int error = resolve_change(files, memory, args[0], args[1], from);
+// Two paths of one operation: both changed, both in one mount. The first is resolved as
+// `from_flags` say, the second names an entry.
+static int resolve_pair(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6], unsigned from_flags,
+                        KernelPath *from, KernelPath *to) {
+    int error = resolve_change(files, memory, args[0], args[1], from_flags, from);
     if (error) return error;
-    error = resolve_change(files, memory, args[2], args[3], to);
+    error = resolve_change(files, memory, args[2], args[3], KERNEL_PATH_ENTRY, to);
     if (!error && from->mount != to->mount) {
         kernel_path_release(to);
         error = -LINUX_EXDEV;
@@ -387,7 +393,7 @@ static int64_t sys_renameat(KernelFiles *files, const GuestMemory *memory, const
     if (flags & ~(unsigned)(KERNEL_RENAME_NOREPLACE | KERNEL_RENAME_EXCHANGE)) return -LINUX_EINVAL;
     if ((flags & KERNEL_RENAME_NOREPLACE) && (flags & KERNEL_RENAME_EXCHANGE)) return -LINUX_EINVAL;
     KernelPath from, to;
-    int error = resolve_pair(files, memory, args, &from, &to);
+    int error = resolve_pair(files, memory, args, KERNEL_PATH_ENTRY, &from, &to);
     if (error) return error;
     const KernelMount *mount = from.mount;
     error = mount->ops->rename ? mount->ops->rename(mount->fs, from.node, from.rest, to.node, to.rest, flags)
@@ -401,12 +407,12 @@ static int64_t sys_linkat(KernelFiles *files, const GuestMemory *memory, const u
     if (args[4] & ~(uint64_t)(KERNEL_AT_SYMLINK_FOLLOW | KERNEL_AT_EMPTY_PATH)) return -LINUX_EINVAL;
     if (args[4] & KERNEL_AT_EMPTY_PATH) return -LINUX_ENOENT; // needs CAP_DAC_READ_SEARCH
     KernelPath from, to;
-    int error = resolve_pair(files, memory, args, &from, &to);
+    int follow = (args[4] & KERNEL_AT_SYMLINK_FOLLOW) != 0;
+    int error = resolve_pair(files, memory, args, follow ? KERNEL_PATH_FOLLOW : KERNEL_PATH_ENTRY, &from, &to);
     if (error) return error;
     const KernelMount *mount = from.mount;
     error = to.trailing_slash ? -LINUX_ENOENT
-            : mount->ops->link ? mount->ops->link(mount->fs, from.node, from.rest, to.node, to.rest,
-                                                  (args[4] & KERNEL_AT_SYMLINK_FOLLOW) != 0)
+            : mount->ops->link ? mount->ops->link(mount->fs, from.node, from.rest, to.node, to.rest, follow)
                                : -LINUX_EPERM;
     kernel_path_release(&to);
     kernel_path_release(&from);
@@ -419,7 +425,7 @@ static int64_t sys_symlinkat(KernelFiles *files, const GuestMemory *memory, cons
     if (error) return error;
     if (!*target) return -LINUX_ENOENT;
     KernelPath path;
-    error = resolve_change(files, memory, args[1], args[2], &path);
+    error = resolve_change(files, memory, args[1], args[2], KERNEL_PATH_ENTRY, &path);
     if (error) return error == -LINUX_EBUSY ? -LINUX_EEXIST : error;
     const KernelMount *mount = path.mount;
     error = path.trailing_slash ? -LINUX_ENOENT
@@ -431,7 +437,7 @@ static int64_t sys_symlinkat(KernelFiles *files, const GuestMemory *memory, cons
 
 static int64_t sys_fchmodat(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
     KernelPath path;
-    int error = resolve_at(files, memory, args[0], args[1], 0, &path);
+    int error = resolve_at(files, memory, args[0], args[1], KERNEL_PATH_FOLLOW, &path);
     if (error) return error;
     const KernelMount *mount = path.mount;
     error = read_only(&path) ? -LINUX_EROFS
@@ -474,12 +480,12 @@ static int64_t sys_utimensat(KernelFiles *files, const GuestMemory *memory, cons
                                                        : -LINUX_EPERM;
     }
     KernelPath path;
-    int error = kernel_path_resolve(files, (int)args[0], name, 0, &path);
+    int nofollow = (args[3] & KERNEL_AT_SYMLINK_NOFOLLOW) != 0;
+    int error = kernel_path_resolve(files, (int)args[0], name, nofollow ? 0 : KERNEL_PATH_FOLLOW, &path);
     if (error) return error;
     const KernelMount *mount = path.mount;
     error = read_only(&path) ? -LINUX_EROFS
-            : mount->ops->utimens ? mount->ops->utimens(mount->fs, path.node, path.rest, times,
-                                                        (args[3] & KERNEL_AT_SYMLINK_NOFOLLOW) != 0)
+            : mount->ops->utimens ? mount->ops->utimens(mount->fs, path.node, path.rest, times, nofollow)
                                   : -LINUX_EPERM;
     kernel_path_release(&path);
     return error;
@@ -489,7 +495,7 @@ static int64_t sys_utimensat(KernelFiles *files, const GuestMemory *memory, cons
 
 int kernel_files_chdir(KernelFiles *files, const char *name) {
     KernelPath path;
-    int error = kernel_path_resolve(files, KERNEL_AT_FDCWD, name, 0, &path);
+    int error = kernel_path_resolve(files, KERNEL_AT_FDCWD, name, KERNEL_PATH_FOLLOW, &path);
     if (error) return error;
     const KernelMount *mount = path.mount;
     if (!*path.rest) {
@@ -598,7 +604,7 @@ static int64_t sys_ftruncate(KernelFiles *files, const uint64_t args[6]) {
 static int64_t sys_truncate(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
     if ((int64_t)args[1] < 0) return -LINUX_EINVAL;
     KernelPath path;
-    int error = resolve_at(files, memory, (uint64_t)(int64_t)KERNEL_AT_FDCWD, args[0], 0, &path);
+    int error = resolve_at(files, memory, (uint64_t)(int64_t)KERNEL_AT_FDCWD, args[0], KERNEL_PATH_FOLLOW, &path);
     if (error) return error;
     KernelStat status;
     error = stat_resolved(&path, 0, &status);
@@ -928,7 +934,7 @@ int kernel_file_load(GuestFileDescription *file, unsigned char **data, size_t *s
 
 int kernel_files_open(KernelFiles *files, const char *path, uint64_t kflags, GuestFileDescription **file) {
     KernelPath resolved;
-    int error = kernel_path_resolve(files, KERNEL_AT_FDCWD, path, 0, &resolved);
+    int error = kernel_path_resolve(files, KERNEL_AT_FDCWD, path, KERNEL_PATH_FOLLOW, &resolved);
     if (error) return error;
     KernelOpened opened;
     error = resolved.trailing_slash && !(kflags & KOPEN_DIRECTORY) ? -LINUX_ENOTDIR
