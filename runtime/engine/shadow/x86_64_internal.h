@@ -76,8 +76,8 @@ int x86_shadow_bank(size_t index, X86BankUse *use);
 // Makes a new, empty bank current, preferably near `hint`. Returns it, or NULL.
 unsigned char *x86_shadow_open_bank(uintptr_t hint);
 // Makes use->base (X86_BANK_BYTES from host.allocate_code) the current bank, with
-// use->code_bytes already holding code and use->cell_bytes of cells; rewrites its header and
-// empties the cells.
+// use->code_bytes of code and use->cell_bytes of cells: commits that much memory, writes its
+// header and empties the cells. The code after the header is the caller's to fill.
 int x86_shadow_adopt_bank(const X86BankUse *use);
 
 X86ShadowStats *x86_shadow_stats_mut(void);

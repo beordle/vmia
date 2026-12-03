@@ -253,9 +253,11 @@ static size_t install(const GuestCodeImage *image, const unsigned char *data, si
     const X86ShadowHost *host = x86_shadow_host();
     unsigned char *bank = host->allocate_code((uintptr_t)header->bank_address, X86_BANK_BYTES);
     if (!bank) return 0;
-    memcpy(bank, data + sizeof(*header), (size_t)header->code_bytes);
     X86BankUse use = {bank, (size_t)header->code_bytes, (size_t)header->cell_bytes};
     if (x86_shadow_adopt_bank(&use)) return 0; // the bank stays unused
+    // The bank's header is this process's own (x86_shadow_adopt_bank wrote it); the blocks follow.
+    memcpy(bank + X86_BANK_HEADER_BYTES, data + sizeof(*header) + X86_BANK_HEADER_BYTES,
+           (size_t)header->code_bytes - X86_BANK_HEADER_BYTES);
     const unsigned char *blocks = data + sizeof(*header) + header->code_bytes;
     for (uint64_t i = 0; i < header->block_count; ++i) {
         ImageBlock b;

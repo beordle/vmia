@@ -41,6 +41,8 @@ enum {
 static struct {
     LinuxSyscallHandler handler;
     LinuxAddressSpace *space;
+    // ELFRUN_SHADOW_STATS: the engine's statistics go to stderr when the guest calls exit_group.
+    int print_stats;
 } engine;
 
 static const char cache_kind[] = "x86-64-image";
@@ -52,17 +54,24 @@ typedef struct {
     void *dispatch_top;
 } ShadowThread;
 
+// Code banks are reserved without access and without commit charge (MAP_NORESERVE); commit_code
+// makes the parts the engine uses read-write-execute, and only those count against the commit
+// limit.
 static void *allocate_code(uintptr_t address, size_t size) {
     // Code banks never go inside the guest's address range: the guest could map over them.
     if (address && address + size > engine.space->low && address < engine.space->high) return NULL;
-    void *code = mmap((void *)address, size, PROT_READ | PROT_WRITE | PROT_EXEC,
-                      MAP_PRIVATE | MAP_ANONYMOUS | (address ? MAP_FIXED_NOREPLACE : 0), -1, 0);
+    void *code = mmap((void *)address, size, PROT_NONE,
+                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | (address ? MAP_FIXED_NOREPLACE : 0), -1, 0);
     if (code == MAP_FAILED) return NULL;
     if (address && (uintptr_t)code != address) { // a kernel without MAP_FIXED_NOREPLACE
         munmap(code, size);
         return NULL;
     }
     return code;
+}
+
+static int commit_code(void *address, size_t size) {
+    return mprotect(address, size, PROT_READ | PROT_WRITE | PROT_EXEC) ? -1 : 0;
 }
 
 static void protect_page(uint64_t page, int writable) {
@@ -114,11 +123,13 @@ static void on_fault(int signal, siginfo_t *info, void *context) {
 static const char *shadow_init(const LinuxEngineConfig *config) {
     engine.handler = config->handler;
     engine.space = config->space;
+    engine.print_stats = getenv("ELFRUN_SHADOW_STATS") != NULL;
     const X86ShadowHost host = {
         .memory = &config->space->memory,
         .lock_memory = lock_memory,
         .unlock_memory = unlock_memory,
         .allocate_code = allocate_code,
+        .commit_code = commit_code,
         .protect_page = protect_page,
         .fault = fault,
         .policy = config->insn_policy,
@@ -212,6 +223,7 @@ uintptr_t x86_64_shadow_handle_syscall(X86ThreadState *state, uint64_t next_rip)
         .regs = &regs,
     };
     thread->guest_fs = state->fs_base;
+    if (engine.print_stats && call.number == SYS_exit_group) x86_shadow_print_stats();
     engine.handler(thread, &call);
     x86_shadow_load_context(state, &regs);
     state->fs_base = thread->guest_fs; // arch_prctl(ARCH_SET_FS)

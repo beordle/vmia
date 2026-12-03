@@ -341,8 +341,14 @@ static void set_entry_state(X86ThreadState *state, GuestAddress entry, GuestAddr
 }
 
 // The Win32 side of the shadow engine (engine/shadow/x86_64.h). The TEB is the thread block.
+// Code banks are reserved only; the engine commits the parts it uses (shadow_commit_code), and
+// only those count against the commit limit.
 static void *shadow_allocate_code(uintptr_t address, size_t size) {
-    return VirtualAlloc((void *)address, size, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+    return VirtualAlloc((void *)address, size, MEM_RESERVE, PAGE_NOACCESS);
+}
+
+static int shadow_commit_code(void *address, size_t size) {
+    return VirtualAlloc(address, size, MEM_COMMIT, PAGE_EXECUTE_READWRITE) == address ? 0 : -1;
 }
 
 static void shadow_protect_page(uint64_t page, int writable) {
@@ -1173,15 +1179,7 @@ static const GuestHost windows_host = {
 
 static void dump_shadow_stats_if_enabled(void) {
 #ifdef ELF_RUNTIME_X86_SHADOW
-    if (!worker.stats) return;
-    X86ShadowStats st = x86_shadow_stats();
-    fprintf(stderr,
-            "elfrun-x86-shadow stats: blocks=%llu direct_patches=%llu invalidations=%llu watch_faults=%llu shadow_bytes=%llu\n",
-            (unsigned long long)st.blocks_translated,
-            (unsigned long long)st.direct_patches,
-            (unsigned long long)st.invalidations,
-            (unsigned long long)st.write_watch_faults,
-            (unsigned long long)st.shadow_bytes_used);
+    if (worker.stats) x86_shadow_print_stats();
 #endif
 }
 
@@ -1508,6 +1506,7 @@ static int start_engine(void) {
     const X86ShadowHost shadow_host = {
         .memory = &worker.image.memory,
         .allocate_code = shadow_allocate_code,
+        .commit_code = shadow_commit_code,
         .protect_page = shadow_protect_page,
         .lock_memory = shadow_lock_memory,
         .unlock_memory = shadow_unlock_memory,

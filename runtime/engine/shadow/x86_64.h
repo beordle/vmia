@@ -34,11 +34,19 @@ typedef enum {
     X86_SHADOW_FAULT_INTERNAL, // the engine could not translate a block
 } X86ShadowFault;
 
+// The granularity in which the engine commits code memory (X86ShadowHost.commit_code).
+enum { X86_CODE_COMMIT_STEP = 64 * 1024 };
+
 typedef struct {
     const GuestMemory *memory;
-    // Read-write-execute memory for translated code at exactly `address`, or anywhere when
-    // `address` is 0. Returns NULL when that is not possible.
+    // Address space for translated code at exactly `address`, or anywhere when `address` is 0;
+    // NULL when that is not possible. With commit_code, it only needs to be reserved: the engine
+    // commits what it uses. Without commit_code, all of it must be read-write-execute memory.
     void *(*allocate_code)(uintptr_t address, size_t size);
+    // Makes [address, address + size) of memory from allocate_code read-write-execute, which
+    // takes it from the commit limit. Both are multiples of X86_CODE_COMMIT_STEP. Returns 0, or
+    // -1 when the memory is not available. Optional.
+    int (*commit_code)(void *address, size_t size);
     // Makes one guest page read-only while code translated from it is live, and writable again.
     void (*protect_page)(uint64_t page, int writable);
     // Held around translation, so the guest memory map does not change meanwhile. Optional.
@@ -93,13 +101,24 @@ typedef struct {
     uint64_t direct_patches;
     uint64_t invalidations;
     uint64_t write_watch_faults;
-    uint64_t shadow_bytes_used;
+    uint64_t shadow_bytes_used; // code and cells in the banks
     uint64_t traps;
     uint64_t image_blocks;     // translated ahead of time
     uint64_t image_cache_hits; // images loaded from the cache
     uint64_t image_cache_stores;
+    uint64_t bank_bytes_reserved;  // address space of the banks
+    uint64_t bank_bytes_committed; // of that, what the host has made usable (commit charge)
+    // Heap memory of the engine's records: blocks, links and watched pages. The lookup table
+    // (X86_TABLE_SIZE entries) is a fixed X86_TABLE_SIZE * 16 bytes on top.
+    uint64_t metadata_bytes;
+    // Calls of the engine's lookup from its own code (system calls, traps, misses), and of those
+    // the misses of translated code's inline probes (x86_64_shadow_dispatch_indirect).
+    uint64_t lookups;
+    uint64_t indirect_misses;
 } X86ShadowStats;
 
 X86ShadowStats x86_shadow_stats(void);
+// Writes the statistics as one line to stderr, starting with "elfrun-x86-shadow: stats ".
+void x86_shadow_print_stats(void);
 
 #endif
