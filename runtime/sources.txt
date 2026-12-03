@@ -123,8 +123,12 @@ host/posix/dir_fs.c
 
 [macos-cli]
 cli/vmia.c
-core/wayland.c
-macos/display_cocoa.m
+cli/images.c
+cli/instances.c
+cli/runtime_locate.c
+cli/gui.c
+display/wayland.c
+display/display_cocoa.m
 
 [windows-common]
 windows/win_hal.c

@@ -4,7 +4,7 @@
 #   sh runtime/tools/check_build.sh [--only A,B,...] [OUT_DIR]
 #
 # A  core/ compiles with the host C compiler (Linux)
-# B  core/, arch/aarch64/ and macos/ compile for aarch64-macos (zig)
+# B  core/, display/, arch/aarch64/ and macos/ compile for aarch64-macos (zig)
 # C  Windows x64 shadow worker links (zig)
 # D  Windows ARM64 worker links (zig)
 # F  Windows x64 static-profile worker (windows/build.py) links (zig)
@@ -113,7 +113,7 @@ if want A; then
 fi
 
 if want B && need_zig B; then
-    files=$(ls "$runtime"/core/*.c "$runtime"/core/fs/*.c "$runtime"/host/darwin/*.c "$runtime"/arch/aarch64/*.c "$runtime"/abi/aarch64/*.c \
+    files=$(ls "$runtime"/core/*.c "$runtime"/core/fs/*.c "$runtime"/display/*.c "$runtime"/host/darwin/*.c "$runtime"/arch/aarch64/*.c "$runtime"/abi/aarch64/*.c \
                "$runtime"/arch/aarch64/*.S "$runtime"/macos/*.c "$runtime"/macos/*.S)
     # shellcheck disable=SC2046
     set -- "$zig" cc -target aarch64-macos -std=c11 -O2 -Wall -Wextra -Werror -I "$runtime" \

@@ -31,7 +31,8 @@ header="$stage/embedded_runtime.h"
 } >"$header"
 
 xcrun clang -std=c11 -O2 -Wall -Wextra -Werror -DVMIA_EMBED_RUNTIME -I "$stage" \
-    "$source_dir/cli/vmia.c" "$source_dir/core/wayland.c" "$source_dir/macos/display_cocoa.m" \
+    "$source_dir/cli/vmia.c" "$source_dir/cli/images.c" "$source_dir/cli/instances.c" \
+    "$source_dir/cli/runtime_locate.c" "$source_dir/cli/gui.c" "$source_dir/display/wayland.c" "$source_dir/display/display_cocoa.m" \
     -fobjc-arc -framework Cocoa -framework QuartzCore -framework IOSurface -o "$out_path"
 strip -x "$out_path"
 codesign --force --sign - "$out_path"
