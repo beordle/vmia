@@ -119,6 +119,7 @@ static struct {
     // from, which a fork child reads again.
     KernelEgressConfig egress;
     char *egress_setting;
+    char *dns_setting;
     WindowsImage image;
     GuestFdTable files;
     KernelFiles kernel_files; // the mount table, working directory and umask over `files`
@@ -700,7 +701,7 @@ static const char *choose_cpu(GuestCpuBaseline baseline) {
 // process, the signal dispositions, and what the worker keeps about them. The calling thread is
 // the child's only one.
 
-enum { PART_PROCESS = 1, PART_THREAD, PART_FILES, PART_ALLOCATIONS, PART_ARGV, PART_EGRESS };
+enum { PART_PROCESS = 1, PART_THREAD, PART_FILES, PART_ALLOCATIONS, PART_ARGV, PART_EGRESS, PART_DNS };
 
 typedef struct {
     int32_t pid;        // the child's guest pid
@@ -824,6 +825,8 @@ static int64_t spawn_child(KernelTask *task, int32_t pid, const GuestContext *re
     if (!error) error = windows_snapshot_add(snapshot, PART_ARGV, argv, argv_size);
     if (!error && worker.egress_setting)
         error = windows_snapshot_add(snapshot, PART_EGRESS, worker.egress_setting, strlen(worker.egress_setting) + 1);
+    if (!error && worker.dns_setting)
+        error = windows_snapshot_add(snapshot, PART_DNS, worker.dns_setting, strlen(worker.dns_setting) + 1);
     if (!error) error = windows_snapshot_add(snapshot, PART_PROCESS, &process, sizeof(process));
     if (!error) error = windows_snapshot_add(snapshot, PART_THREAD, &thread, sizeof(thread));
     if (!error) error = windows_snapshot_add(snapshot, PART_FILES, files, file_count * sizeof(*files));
@@ -911,11 +914,12 @@ static int64_t fork_process(KernelTask *task, const uint64_t args[6]) {
 // Makes worker.process, once set, a process of its instance: the first one of a new instance,
 // whose table it makes, or with `section` fork child `pid`, in its parent's. Its first thread
 // is main_thread, whose host identity is its tid. Its network traffic goes where worker.egress
-// says.
+// says, and fake-ip's names go in the instance's table, which its processes share.
 static int join_instance(void *section, int32_t pid) {
     int error = windows_process_table_open(&worker.instance, section, &kernel_block_hooks);
     if (error) return error;
     worker.process.instance = &worker.instance.instance;
+    if (kernel_egress_attach(&worker.egress, worker.instance.instance.dns_map)) return -LINUX_EINVAL;
     worker.instance.instance.egress = kernel_egress_of(&worker.egress);
     KernelTask *task = &main_thread.guest.task;
     *task = (KernelTask){.process = &worker.process};
@@ -928,10 +932,18 @@ static int join_instance(void *section, int32_t pid) {
     return 0;
 }
 
-// Reads the egress setting (core/net/egress.h; NULL: directly). Returns NULL or what is wrong.
-static const char *configure_egress(const char *setting) {
+// Reads the egress setting (core/net/egress.h; NULL: directly) and the DNS rules (core/net/dns.h;
+// NULL: none), and keeps both for a fork child. Returns NULL or what is wrong.
+static const char *configure_egress(const char *setting, const char *dns) {
     const char *message = kernel_egress_parse(setting, &worker.egress);
     if (!message && setting && !(worker.egress_setting = _strdup(setting))) message = "cannot keep the egress setting";
+    unsigned line = 0;
+    if (!message && (message = kernel_egress_set_dns(&worker.egress, dns, &line)) && line) {
+        static char located[160];
+        snprintf(located, sizeof(located), "--dns, line %u: %s", line, message);
+        message = located;
+    }
+    if (!message && dns && !(worker.dns_setting = _strdup(dns))) message = "cannot keep the DNS rules";
     return message;
 }
 
@@ -1000,7 +1012,9 @@ static const char *restore_fork(const WindowsSnapshotView *view, const ForkThrea
     memcpy(worker.process.actions, process->actions, sizeof(process->actions));
     const char *egress = windows_snapshot_find(view, PART_EGRESS, &size);
     if (egress && (!size || egress[size - 1])) return "fork snapshot with a malformed egress setting";
-    if ((failure = configure_egress(egress))) return failure;
+    const char *dns = windows_snapshot_find(view, PART_DNS, &size);
+    if (dns && (!size || dns[size - 1])) return "fork snapshot with malformed DNS rules";
+    if ((failure = configure_egress(egress, dns))) return failure;
     if (join_instance((HANDLE)(uintptr_t)process->processes, process->pid))
         return "cannot set up the process's instance";
     return NULL;
@@ -1503,7 +1517,7 @@ int windows_run_worker(const WindowsWorkerOptions *options) {
     worker.trace = options->trace && !strcmp(options->trace, "1");
     linux_trace_set_mask(linux_trace_parse_env(options->trace));
     worker.stats = options->stats;
-    const char *setting_error = configure_egress(options->egress);
+    const char *setting_error = configure_egress(options->egress, options->dns);
     if (setting_error) return reject(setting_error);
     int baseline = options->cpu ? guest_cpu_baseline_parse(GUEST_X86_64, options->cpu)
                                 : (int)guest_cpu_default_baseline(GUEST_X86_64);
