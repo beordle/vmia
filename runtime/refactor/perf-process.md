@@ -131,6 +131,18 @@ under AOT.
    - Clearing a signal queue resets its counters and frees only the entries that are not free
      already, instead of a memset of the whole queue.
    - Faults: fork 114 → 109, vfork+exec 286 → 263, posix_spawn 306 → 283.
+4. **The engine drops the old program at once at execve** (`x86_shadow_reset_all`, called through
+   `LinuxEngine.exec` before `linux_memory_reset`; 05-engine.md, "execve 复位"). Measured on the
+   shadow engine after the AOT engine was retired, two interleaved runs of tests/perf/bench.py
+   each, medians:
+   - The lookup table's empty entry is 0 (an entry is the header's distance from the table, whose
+     address holds the empty header), and the table and the block buckets are memory the host
+     empties without writing it (`MADV_DONTNEED`). The banks are unmapped whole.
+   - posix_spawn: 850 and 1033 → 547 and 612 µs (24.1x and 23.7x → 16.1x and 17.2x native).
+     fork+exec: 777 and 677 → 557 and 641 µs (14.9x and 13.8x → 11.3x and 12.0x).
+   - Per op, outside the harness: posix_spawn 395 → 275 faults, about 1.7 → 1.35 ms of CPU;
+     fork+exec 329 → 248 faults.
+   - `start.*` and `cpu.*` are unchanged within the noise.
 Tried and dropped: having `route_signal` remember what it last set for each signal, and skip
 the host `rt_sigaction` when nothing changes. It cut posix_spawn from 291 to 175 host system
 calls per op, about 3% of CPU and below this machine's noise. But it is wrong. glibc sets its own
@@ -177,13 +189,9 @@ Profile of posix_spawn under AOT after the changes:
 
 These are the levers, in order of size:
 
-1. **An engine exec reset that writes nothing of the old program.** In a process that execve
-   replaces, nothing of the old translations will run again. Instead of evicting block by block,
-   the engine could drop its banks and record pages (`MADV_DONTNEED`, which needs no copy) and
-   start from empty. This would remove most of the 19.6% and about 150 faults per exec. The
-   lookup table is the obstacle: its empty key is 1 (`X86_TABLE_EMPTY_KEY`), so an empty table
-   is not a zero page. With an empty key of 0, or a table mapped on its own and replaced at
-   exec, the reset copies nothing. This is engine work, left to its owner.
+1. ~~**An engine exec reset that writes nothing of the old program.**~~ Done: "What was
+   changed", item 4. The block and link records are still freed one by one; they are small heap
+   blocks, a few hundred in the test programs.
 2. ~~**The AOT cache key.**~~ `image_key` hashed every code range on every exec (8.8%). Resolved
    by removal: the AOT engine and its cache are retired.
 3. **A worker with one thread.** The reaper thread is why fork and copy-on-write send IPIs. A
@@ -230,8 +238,9 @@ Linux worker's per-fork threads exist there. What does carry over:
   core/ changes, so they apply as they are.
 - **The program file.** `kernel_file_load` gets a view where the file offers one. The Windows
   worker keeps the contents for its translation, as before.
-- **The exec engine reset** (`x86_shadow_reset_all`). It writes the whole 1 MiB lookup table,
-  so lever 1 above would pay there too.
+- **The exec engine reset** (`x86_shadow_reset_all`). It used to write the whole lookup table
+  and the block buckets (1 MiB). Now it decommits and commits them again, which leaves them
+  zero, and unmaps the banks (item 4 above).
 
 ## Tests
 

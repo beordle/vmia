@@ -29,7 +29,7 @@ Every way out of a translated block reaches either another block's entry or the 
 - direct branches are `jmp rel32` to the engine's direct trampoline (through the stub in the bank
   header) until `link_block` points them at a block's entry, `X86Block.shadow_pc`;
 - indirect branches and returns compare the guest RIP with the key in the header of the block their
-  cell points to, then with the engine's table (`x86_shadow_table`), and otherwise go to the
+  cell points to, then with the engine's lookup table, and otherwise go to the
   dispatcher, which translates or finds the block for that guest RIP;
 - system calls, traps and the system instructions of section 3 end their block and enter the engine
   through the bank's stubs, with every guest register in the thread state.

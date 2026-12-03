@@ -47,14 +47,22 @@ typedef struct WatchPage {
     struct WatchPage *next;
 } WatchPage;
 
-// The lookup table (shadow_abi.h): the header of a block for each entry, or of no block.
-static uintptr_t x86_shadow_table[X86_TABLE_SIZE];
-static const uint64_t empty_header[2] = {X86_TABLE_EMPTY_KEY, 0};
+// The engine's tables, in memory the host empties without writing it (X86ShadowHost.allocate_tables):
+// a page whose last X86_TABLE_ENTRIES bytes are the lookup table's empty header, the table's
+// address (shadow_abi.h); the lookup table's entries after it; then the block buckets.
+enum {
+    TABLE_PAGE_BYTES = 4096,
+    TABLE_ENTRY_BYTES = X86_TABLE_SIZE * 8,
+    TABLE_BUCKET_BYTES = X86_BLOCK_BUCKETS * sizeof(void *),
+};
 
 static struct {
     X86ShadowHost host;
     KernelMutex lock;
     uint64_t xsave_mask; // the guest vector state threads keep (guest_vector_state)
+
+    unsigned char *table; // the lookup table's address: its empty header
+    uintptr_t *table_entries;
 
     unsigned char *banks[X86_MAX_BANKS];
     size_t bank_used[X86_MAX_BANKS];
@@ -81,7 +89,7 @@ static struct {
     KernelMutex pause_lock; // what a thread that waits for others sleeps on
     KernelCond pause;
 
-    X86Block *buckets[X86_BLOCK_BUCKETS];
+    X86Block **buckets; // X86_BLOCK_BUCKETS of them, after the lookup table's entries
     X86Block *all_blocks;
     DirectPatch *patches;
     WatchPage *watch[X86_WATCH_BUCKETS];
@@ -150,7 +158,7 @@ static void write_header(unsigned char *bank) {
         memcpy(stub + 6, &targets[i], 8);
         stub[14] = stub[15] = 0xcc;
     }
-    const uintptr_t table = (uintptr_t)x86_shadow_table;
+    const uintptr_t table = (uintptr_t)engine.table;
     memcpy(bank + X86_BANK_TABLE_SLOT, &table, sizeof(table));
     const uint64_t empty = X86_TABLE_EMPTY_KEY;
     memcpy(bank + X86_BANK_EMPTY_HEADER, &empty, sizeof(empty));
@@ -218,14 +226,14 @@ static void *allocate_bank(uintptr_t hint) {
 static long adopt_bank(void *mem, uintptr_t home) {
     size_t index = engine.bank_count;
     if (index >= X86_MAX_BANKS) {
-        if (engine.host.release_code) engine.host.release_code(mem, X86_BANK_BYTES);
+        engine.host.release_code(mem, X86_BANK_BYTES);
         return -1;
     }
     engine.banks[index] = mem;
     engine.bank_committed_low[index] = engine.bank_committed_high[index] = 0;
     engine.bank_used[index] = engine.bank_cells[index] = 0;
     if (bank_commit(index, X86_BANK_HEADER_BYTES, 0)) {
-        if (engine.host.release_code) engine.host.release_code(mem, X86_BANK_BYTES);
+        engine.host.release_code(mem, X86_BANK_BYTES);
         return -1;
     }
     write_header(mem);
@@ -286,23 +294,39 @@ static X86Block *find_block(uint64_t guest_rip) {
     return NULL;
 }
 
-// An entry is the block's header, which translated code checks the key in (shadow_abi.h): one
-// 8-byte store, which every thread sees whole.
+// The entry for the block at shadow_pc: its header's distance from the table (shadow_abi.h).
+static uintptr_t table_entry(uintptr_t shadow_pc) {
+    return shadow_pc - X86_BLOCK_HEADER_BYTES - (uintptr_t)engine.table;
+}
+
+// An entry leads to the block's header, which translated code checks the key in: one 8-byte
+// store, which every thread sees whole.
 static void publish_table_slot(uint64_t guest_rip, uintptr_t shadow_pc) {
-    __atomic_store_n(&x86_shadow_table[x86_table_index(guest_rip)], shadow_pc - X86_BLOCK_HEADER_BYTES,
-                     __ATOMIC_RELEASE);
+    __atomic_store_n(&engine.table_entries[x86_table_index(guest_rip)], table_entry(shadow_pc), __ATOMIC_RELEASE);
 }
 
 // Empties the block's entry, if it is the block's.
 static void evict_table_slot(uint64_t guest_rip, uintptr_t shadow_pc) {
-    uintptr_t header = shadow_pc - X86_BLOCK_HEADER_BYTES;
-    __atomic_compare_exchange_n(&x86_shadow_table[x86_table_index(guest_rip)], &header, (uintptr_t)empty_header, 0,
-                                __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    uintptr_t entry = table_entry(shadow_pc);
+    __atomic_compare_exchange_n(&engine.table_entries[x86_table_index(guest_rip)], &entry, 0, 0, __ATOMIC_ACQ_REL,
+                                __ATOMIC_ACQUIRE);
 }
 
-static void clear_table(void) {
-    for (size_t i = 0; i < X86_TABLE_SIZE; ++i)
-        __atomic_store_n(&x86_shadow_table[i], (uintptr_t)empty_header, __ATOMIC_RELAXED);
+// Empties every entry of the lookup table, without writing them.
+static void empty_table(void) { engine.host.clear_tables(engine.table_entries, TABLE_ENTRY_BYTES); }
+
+// The tables' memory, from the host (zero: every entry and bucket empty), and the lookup table's
+// empty header.
+static int allocate_tables(void) {
+    unsigned char *memory = engine.host.allocate_tables(TABLE_PAGE_BYTES + TABLE_ENTRY_BYTES + TABLE_BUCKET_BYTES);
+    if (!memory) return -1;
+    engine.table = memory + TABLE_PAGE_BYTES - X86_TABLE_ENTRIES;
+    engine.table_entries = (uintptr_t *)(memory + TABLE_PAGE_BYTES);
+    engine.buckets = (X86Block **)(memory + TABLE_PAGE_BYTES + TABLE_ENTRY_BYTES);
+    const uint64_t empty_header[2] = {X86_TABLE_EMPTY_KEY, 0};
+    _Static_assert(sizeof(empty_header) <= X86_TABLE_ENTRIES, "the empty header");
+    memcpy(engine.table, empty_header, sizeof(empty_header));
+    return 0;
 }
 
 // Sets of pages (the watched ones, the released ones): a hash of WatchPage records.
@@ -470,8 +494,8 @@ int x86_shadow_init(const X86ShadowHost *host) {
         if (bytes >= X86_BANK_HEADER_BYTES + X86_MAX_BLOCK_BYTES && bytes < X86_BANK_BYTES)
             engine.bank_code_limit = bytes;
     }
-    clear_table();
     engine.host = with;
+    if (allocate_tables()) return -1;
     kernel_mutex_init(&engine.lock);
     kernel_mutex_init(&engine.pause_lock);
     kernel_cond_init(&engine.pause);
@@ -812,7 +836,7 @@ static void empty_retired_cells_locked(void) {
 
 // Step 1, for the banks marked retired.
 static void drop_retired_locked(void) {
-    clear_table();
+    empty_table();
     X86Block **aslot = &engine.all_blocks;
     while (*aslot) {
         X86Block *b = *aslot;
@@ -1097,7 +1121,8 @@ void x86_shadow_request_safe_point(X86ThreadState *state) {
     __atomic_store_n(&state->safe_point, 1, __ATOMIC_SEQ_CST);
 }
 
-// Whether `pc` is in a code bank. Without the lock: banks are only ever added (x86_shadow_adopt_bank).
+// Whether `pc` is in a code bank. Without the lock: banks are only ever added (adopt_bank), but
+// for x86_shadow_reset_all, which drops them all while no other thread runs.
 static int in_bank(uintptr_t pc) {
     size_t count = __atomic_load_n(&engine.bank_count, __ATOMIC_ACQUIRE);
     for (size_t i = 0; i < count; ++i)
@@ -1369,8 +1394,7 @@ static void invalidate_range(uint64_t start, size_t size) {
 
 void x86_shadow_reset_all(void) {
     kernel_mutex_lock(&engine.lock);
-    clear_table();
-    memset(engine.buckets, 0, sizeof(engine.buckets));
+    engine.host.clear_tables(engine.table_entries, TABLE_ENTRY_BYTES + TABLE_BUCKET_BYTES);
     while (engine.all_blocks) {
         X86Block *next = engine.all_blocks->next_all;
         free_record(engine.all_blocks, sizeof(X86Block));
@@ -1387,11 +1411,11 @@ void x86_shadow_reset_all(void) {
     engine.shared_state = SHARED_NONE;
     engine.min_block_rip = 0;
     engine.max_block_end = 0;
-    for (size_t i = 0; i < engine.bank_count; ++i) {
-        engine.bank_used[i] = X86_BANK_HEADER_BYTES;
-        engine.bank_cells[i] = 0;
-    }
-    engine.stats.shadow_bytes_used = engine.bank_count * X86_BANK_HEADER_BYTES;
+    // The banks go whole: the next program opens its own near its code, and a process a host fork
+    // made copies none of the old ones' pages.
+    for (size_t i = 0; i < engine.bank_count; ++i) engine.host.release_code(engine.banks[i], X86_BANK_BYTES);
+    __atomic_store_n(&engine.bank_count, 0, __ATOMIC_RELEASE);
+    engine.stats.shadow_bytes_used = engine.stats.bank_bytes_reserved = engine.stats.bank_bytes_committed = 0;
     engine.retired_epoch = engine.epoch++;
     kernel_mutex_unlock(&engine.lock);
 }
@@ -1441,7 +1465,7 @@ void x86_shadow_print_stats(void) {
             (unsigned long long)s.indirect_misses, (unsigned long long)s.recycles,
             (unsigned long long)s.shadow_bytes_used,
             (unsigned long long)s.bank_bytes_reserved, (unsigned long long)s.bank_bytes_committed,
-            (unsigned long long)s.metadata_bytes, (unsigned long long)sizeof(x86_shadow_table));
+            (unsigned long long)s.metadata_bytes, (unsigned long long)TABLE_ENTRY_BYTES);
     // The host may end the process right after (ExitProcess), with stderr buffered.
     fflush(stderr);
 }

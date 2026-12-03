@@ -26,7 +26,8 @@ enum {
     X86_BANK_EMPTY_HEADER = X86_BANK_TABLE_SLOT + 8,
     X86_BANK_HEADER_BYTES = X86_BANK_EMPTY_HEADER + 8,
     X86_BANK_CELL_GAP = 2 * X86_CODE_COMMIT_STEP,
-    // Banks are only ever added (x86_shadow_steer reads them without the lock).
+    // Banks are only ever added (x86_shadow_steer reads them without the lock), but all of them go
+    // at once at execve (x86_shadow_reset_all).
     X86_MAX_BANKS = 256,
 };
 

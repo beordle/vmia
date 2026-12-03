@@ -111,8 +111,14 @@ typedef struct {
     // process forks. Never fails: a host that cannot make the memory its own ends the process.
     unsigned char *(*writable_code)(void *address, size_t size);
     // Gives back [address, address + size), all of what one allocate_code returned, with its
-    // writable view. Optional: without it, a bank the engine cannot use stays reserved.
+    // writable view, without writing to it.
     void (*release_code)(void *address, size_t size);
+    // `size` bytes of read-write memory, zero and page aligned, for the engine's tables; NULL
+    // when there is none.
+    void *(*allocate_tables)(size_t size);
+    // Makes [address, address + size), whole pages of what allocate_tables returned, zero again
+    // without writing to them, so that a process a host fork made copies none of them.
+    void (*clear_tables)(void *address, size_t size);
     // Makes one guest page read-only while code translated from it is live, and writable again.
     // Returns 0, or -1 when the host could not (Linux: the map count limit).
     int (*protect_page)(uint64_t page, int writable);
@@ -177,7 +183,8 @@ void x86_shadow_thread_exit(X86ThreadState *state);
 // whose state is `state` (NULL: none listed yet) is the only one. The host lets the lock go after
 // (x86_shadow_unlock).
 void x86_shadow_thread_alone(X86ThreadState *state);
-// Drops every translation (execve). No other thread may run translated code meanwhile.
+// Drops every translation and gives back the banks (execve), without writing to what it drops.
+// No other thread may run translated code meanwhile.
 void x86_shadow_reset_all(void);
 // A write to a watched page faulted: drops the translations from that page and makes it
 // writable again. Returns 1 when the fault was the engine's (retry the write), 0 otherwise.
@@ -238,8 +245,8 @@ typedef struct {
     uint64_t traps;
     uint64_t bank_bytes_reserved;  // address space of the banks
     uint64_t bank_bytes_committed; // of that, what the host has made usable (commit charge)
-    // Heap memory of the engine's records: blocks, links and watched pages. The lookup table
-    // (X86_TABLE_SIZE entries) is a fixed X86_TABLE_SIZE * 16 bytes on top.
+    // Heap memory of the engine's records: blocks, links and watched pages. The lookup table and
+    // the block buckets (X86ShadowHost.allocate_tables) are a fixed X86_TABLE_SIZE * 16 bytes on top.
     uint64_t metadata_bytes;
     // Calls of the engine's lookup from its own code (system calls, traps, misses), and of those
     // the misses of translated code's inline probes (x86_64_shadow_dispatch_indirect).

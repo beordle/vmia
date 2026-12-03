@@ -98,6 +98,10 @@ typedef struct {
     // Makes the calling host thread run `thread`, with its engine code on the 16-byte aligned
     // stack ending at `dispatch_top`. Returns 0 or a negative Linux errno.
     int (*attach)(LinuxGuestThread *thread, void *dispatch_top);
+    // At execve, once the calling thread is the process's only one and before the old program's
+    // memory goes: drops everything the engine made of the old program, at once rather than as
+    // its memory goes.
+    void (*exec)(void);
     // Starts `program` on `thread`, in the state Linux starts a process. Also execve's: the
     // thread's earlier state is dropped. Does not return.
     void (*enter)(LinuxGuestThread *thread, const LinuxProgram *program);

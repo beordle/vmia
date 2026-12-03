@@ -174,13 +174,15 @@ static void *shadow_allocate_code(uintptr_t address, size_t size) {
     unsigned char *write = exec ? MapViewOfFileEx(section, FILE_MAP_WRITE, 0, 0, size, NULL) : NULL;
     CloseHandle(section); // the views keep it
     AcquireSRWLockExclusive(&code_banks.lock);
-    int listed = write && code_banks.count < MAX_CODE_BANKS;
+    // The slot of a released bank (size 0), or a new one.
+    size_t index = 0;
+    while (index < code_banks.count && code_banks.list[index].size) ++index;
+    int listed = write && index < MAX_CODE_BANKS;
     if (listed) {
-        size_t index = code_banks.count;
         code_banks.list[index].exec = exec;
         code_banks.list[index].write = write;
-        code_banks.list[index].size = size;
-        __atomic_store_n(&code_banks.count, index + 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&code_banks.list[index].size, size, __ATOMIC_RELEASE);
+        if (index == code_banks.count) __atomic_store_n(&code_banks.count, index + 1, __ATOMIC_RELEASE);
     }
     ReleaseSRWLockExclusive(&code_banks.lock);
     if (listed) return exec;
@@ -189,11 +191,14 @@ static void *shadow_allocate_code(uintptr_t address, size_t size) {
     return NULL;
 }
 
-// The bank holding `address`, by its index, or -1. Banks are only ever added.
+// The bank holding `address`, by its index, or -1. The engine calls its host under its lock, so
+// no bank comes or goes meanwhile.
 static long code_bank_of(const void *address) {
     size_t count = __atomic_load_n(&code_banks.count, __ATOMIC_ACQUIRE);
-    for (size_t i = 0; i < count; ++i)
-        if ((uintptr_t)address - (uintptr_t)code_banks.list[i].exec < code_banks.list[i].size) return (long)i;
+    for (size_t i = 0; i < count; ++i) {
+        size_t size = __atomic_load_n(&code_banks.list[i].size, __ATOMIC_ACQUIRE); // 0: released
+        if ((uintptr_t)address - (uintptr_t)code_banks.list[i].exec < size) return (long)i;
+    }
     return -1;
 }
 
@@ -215,14 +220,24 @@ static unsigned char *shadow_writable_code(void *address, size_t size) {
     return code_banks.list[index].write + ((unsigned char *)address - code_banks.list[index].exec);
 }
 
-// A bank's slot stays, empty: the banks are found without the lock.
+// A bank's slot stays, empty, for the next bank (shadow_allocate_code).
 static void shadow_release_code(void *address, size_t size) {
     (void)size;
     long index = code_bank_of(address);
     if (index < 0) return;
-    __atomic_store_n(&code_banks.list[index].size, 0, __ATOMIC_RELEASE);
     UnmapViewOfFile(code_banks.list[index].write);
     UnmapViewOfFile(address);
+    __atomic_store_n(&code_banks.list[index].size, 0, __ATOMIC_RELEASE);
+}
+
+static void *shadow_allocate_tables(size_t size) {
+    return VirtualAlloc(NULL, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+}
+
+// Decommitted and committed again, the pages are zero when first touched.
+static void shadow_clear_tables(void *address, size_t size) {
+    if (!VirtualFree(address, size, MEM_DECOMMIT) || VirtualAlloc(address, size, MEM_COMMIT, PAGE_READWRITE) != address)
+        ExitProcess(125);
 }
 
 static int shadow_protect_page(uint64_t page, int writable) {
@@ -1359,6 +1374,8 @@ static int start_engine(void) {
         .memory = &worker.image.memory,
         .allocate_code = shadow_allocate_code,
         .release_code = shadow_release_code,
+        .allocate_tables = shadow_allocate_tables,
+        .clear_tables = shadow_clear_tables,
         .commit_code = shadow_commit_code,
         .writable_code = shadow_writable_code,
         .protect_page = shadow_protect_page,

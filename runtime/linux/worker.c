@@ -1158,6 +1158,7 @@ static int64_t exec_program(KernelTask *task, const uint64_t args[6]) {
     }
 
     kernel_process_exec(task, &prepared.program.exec);
+    worker.engine->exec();
     linux_memory_reset(&worker.space);
     guest_fd_close_on_exec(&worker.files);
     kernel_signal_on_exec(task);
