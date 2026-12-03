@@ -41,13 +41,22 @@ int kernel_files_chdir(KernelFiles *files, const char *path);
 // file, with a reference, in *file. Returns 0 or a negative errno.
 int kernel_files_open(KernelFiles *files, const char *path, uint64_t kflags, GuestFileDescription **file);
 
+// The whole contents of a file that execve loads: a view the host mapped (KernelFileOps.view),
+// or a copy. Read-only either way.
+typedef struct {
+    const unsigned char *data;
+    size_t size;
+    void (*unview)(const unsigned char *view, size_t size); // NULL for a copy (malloc'ed)
+} KernelFileBytes;
+
 // The whole contents of the regular file at guest path `path`, which the guest may execute, for
-// loading programs and their interpreters. *data is malloc'ed; with `file`, *file is the open file
-// it was read from, with a reference (for /proc/self/exe). Returns 0 or a negative errno.
-int kernel_files_load(KernelFiles *files, const char *path, unsigned char **data, size_t *size,
-                      GuestFileDescription **file);
+// loading programs and their interpreters; with `file`, *file is the open file it was read from,
+// with a reference (for /proc/self/exe). Returns 0 or a negative errno. Release the bytes with
+// kernel_file_bytes_release.
+int kernel_files_load(KernelFiles *files, const char *path, KernelFileBytes *bytes, GuestFileDescription **file);
 // The same of an open file: a program a host was handed open rather than by path.
-int kernel_file_load(GuestFileDescription *file, unsigned char **data, size_t *size);
+int kernel_file_load(GuestFileDescription *file, KernelFileBytes *bytes);
+void kernel_file_bytes_release(KernelFileBytes *bytes);
 // The stat of an open file, as fstat reports it.
 int kernel_file_stat(GuestFileDescription *file, KernelStat *out);
 
