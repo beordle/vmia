@@ -379,6 +379,7 @@ typedef struct {
     size_t cell_count;
     int immutable;
     int overflow;
+    int guest_relative; // see X86TranslateResult
     // 8-byte constants the block reads RIP-relative, placed after its code: where each disp32 is
     // and the value it addresses.
     struct { size_t disp_pos; uint64_t value; } literals[X86_MAX_BLOCK_LITERALS];
@@ -1021,6 +1022,7 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
             if (new_disp >= INT32_MIN && new_disp <= INT32_MAX) {
                 size_t start = e.len;
                 ebytes(&e, raw, d.len);
+                e.guest_relative = 1;
                 int32_t nd = (int32_t)new_disp;
                 if (!e.overflow) memcpy(e.buf + start + d.disp_pos, &nd, 4);
             } else {
@@ -1055,6 +1057,7 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
         .exit_count = exit_count,
         .return_rip = return_rip,
         .cell_count = e.cell_count,
+        .guest_relative = e.guest_relative,
     };
     for (size_t i = 0; i < exit_count; ++i)
         out->exits[i] = (X86BlockExit){.target_rip = exits[i].target_rip,

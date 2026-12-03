@@ -100,8 +100,45 @@ static int random_bytes(void *buffer, size_t size) {
     return getrandom(buffer, size, 0) == (ssize_t)size ? 0 : -1;
 }
 
-static int cache_load(const unsigned char key[32], void **data, size_t *size) {
-    return posix_content_cache_load(cache_kind, key, data, size);
+// A loaded cache entry: its descriptor, and a shared read-only view of all of it.
+typedef struct {
+    int fd;
+    void *view;
+    size_t size;
+} CacheEntry;
+
+static int cache_load(const unsigned char key[32], const void **data, size_t *size, void **handle) {
+    CacheEntry entry = {.fd = posix_content_cache_open(cache_kind, key, &entry.size)};
+    if (entry.fd < 0) return -1;
+    CacheEntry *copy = malloc(sizeof(*copy));
+    entry.view = mmap(NULL, entry.size, PROT_READ, MAP_SHARED, entry.fd, 0);
+    if (!copy || entry.view == MAP_FAILED) {
+        if (entry.view != MAP_FAILED) munmap(entry.view, entry.size);
+        close(entry.fd);
+        free(copy);
+        return -1;
+    }
+    *copy = entry;
+    *data = entry.view;
+    *size = entry.size;
+    *handle = copy;
+    return 0;
+}
+
+static void cache_release(void *handle) {
+    CacheEntry *entry = handle;
+    munmap(entry->view, entry->size);
+    close(entry->fd);
+    free(entry);
+}
+
+// A private mapping of the file: its pages stay the page cache's, shared with every process
+// mapping the entry, until something writes one.
+static int cache_map(void *handle, uint64_t offset, void *address, size_t size) {
+    const CacheEntry *entry = handle;
+    void *mapped = mmap(address, size, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_FIXED, entry->fd,
+                        (off_t)offset);
+    return mapped == address ? 0 : -1;
 }
 
 static void cache_store(const unsigned char key[32], const void *data, size_t size) {
@@ -135,7 +172,9 @@ static const char *shadow_init(const LinuxEngineConfig *config) {
         .policy = config->insn_policy,
         .insn = {.read_tsc = read_tsc, .random = random_bytes},
         .cache_load = cache_load,
+        .cache_release = cache_release,
         .cache_store = cache_store,
+        .cache_map = cache_map,
         .trace = getenv("ELFRUN_SHADOW_TRACE") != NULL,
     };
     if (x86_shadow_init(&host)) return "cannot start the shadow engine";

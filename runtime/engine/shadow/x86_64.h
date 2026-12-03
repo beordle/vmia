@@ -57,10 +57,20 @@ typedef struct {
     // The instruction policy, and what emulating it needs; all-zero runs every instruction.
     X86InsnPolicy policy;
     X86InsnHost insn;
-    // A store for translated images, keyed by content (x86_shadow_translate_image). Optional.
-    // cache_load returns 0 with a malloc'ed copy of what cache_store stored under the key.
-    int (*cache_load)(const unsigned char key[32], void **data, size_t *size);
+    // A store for translated images, keyed by content (x86_shadow_translate_image). Optional:
+    // all of cache_load, cache_release and cache_store, or none. cache_load returns 0 with a
+    // read-only view of what cache_store stored under the key, `size` bytes at `data`, which
+    // stays the same until cache_release(handle) ends it.
+    int (*cache_load)(const unsigned char key[32], const void **data, size_t *size, void **handle);
+    void (*cache_release)(void *handle);
     void (*cache_store)(const unsigned char key[32], const void *data, size_t size);
+    // Puts the `size` bytes at `offset` in a loaded entry at `address`, memory from allocate_code,
+    // readable, writable and executable and copy-on-write: the pages nothing writes stay shared
+    // with every process that maps the same entry. offset and address are multiples of
+    // X86_CODE_COMMIT_STEP; what follows `size` up to the host's next page boundary is
+    // unspecified. Returns 0, or -1 when it cannot; the engine then leaves that memory unused.
+    // Optional: without it, the engine copies the entry.
+    int (*cache_map)(void *handle, uint64_t offset, void *address, size_t size);
     int trace;
 } X86ShadowHost;
 
@@ -106,6 +116,8 @@ typedef struct {
     uint64_t image_blocks;     // translated ahead of time
     uint64_t image_cache_hits; // images loaded from the cache
     uint64_t image_cache_stores;
+    // Bytes of code mapped from the cache (host.cache_map) rather than copied.
+    uint64_t image_bytes_mapped;
     uint64_t bank_bytes_reserved;  // address space of the banks
     uint64_t bank_bytes_committed; // of that, what the host has made usable (commit charge)
     // Heap memory of the engine's records: blocks, links and watched pages. The lookup table

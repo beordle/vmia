@@ -10,7 +10,8 @@
 # and python3. CC selects the compiler for the worker and the dynamically linked programs.
 # PERF_SCALE multiplies the work of calls.c (default 1); PERF_REPEAT is how often each timing runs,
 # of which the fastest is reported (default 3); PERF_FORKS is the number of children forks.c
-# starts (default 16); PERF_ENGINES the engines to run (default "native shadow aot").
+# starts (default 16); PERF_INSTANCES the number of separate python3 processes whose memory is
+# measured together (default 4); PERF_ENGINES the engines to run (default "native shadow aot").
 set -eu
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -19,6 +20,7 @@ zig=${ZIG:-zig}
 scale=${PERF_SCALE:-1}
 repeat=${PERF_REPEAT:-3}
 forks=${PERF_FORKS:-16}
+instances=${PERF_INSTANCES:-4}
 engines=${PERF_ENGINES:-native shadow aot}
 if [ "$#" -gt 0 ]; then
     out=$1
@@ -109,4 +111,39 @@ for program in forks forks_dynamic; do
         wait "$pid" || printf '%s %s: exit status %s\n' "$program" "$engine" "$?" >&2
         rm -f "$fifo"
     done
+done
+
+# Memory of separate processes running the same large program, the host's python3, once each has
+# started: what they share is only what the host shares between unrelated processes (with AOT, the
+# translated code mapped from the cache).
+printf '== python3 instances (%s processes; KiB)\n' "$instances"
+for engine in $engines; do
+    fifo=$out/instances.fifo
+    rm -f "$fifo"
+    mkfifo "$fifo"
+    pids=
+    instance=0
+    while [ "$instance" -lt "$instances" ]; do
+        run_engine "$engine" "$python" -S -c 'import sys; print("ready", flush=True); sys.stdin.read()' \
+            <"$fifo" >"$out/instance.$instance.out" 2>/dev/null &
+        pids="$pids $!"
+        instance=$((instance + 1))
+    done
+    exec 3>"$fifo"
+    instance=0
+    tries=0
+    while [ "$instance" -lt "$instances" ] && [ "$tries" -le 600 ]; do
+        if grep -q '^ready' "$out/instance.$instance.out" 2>/dev/null; then
+            instance=$((instance + 1))
+        else
+            tries=$((tries + 1))
+            sleep 0.1
+        fi
+    done
+    # shellcheck disable=SC2086
+    printf '%-7s %s\n' "$engine" "$(python3 "$here/memory.py" $pids)"
+    exec 3>&-
+    # shellcheck disable=SC2086
+    wait $pids || printf 'instances %s: exit status %s\n' "$engine" "$?" >&2
+    rm -f "$fifo"
 done

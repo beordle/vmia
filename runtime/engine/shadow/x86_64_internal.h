@@ -52,8 +52,12 @@ const X86ShadowHost *x86_shadow_host(void);
 
 // Everything below needs the lock.
 X86Block *x86_shadow_find_block(uint64_t guest_rip);
-// Translates the block at guest_rip; `info` receives the translator's result without its code.
+// Translates the block at guest_rip into the newest bank whose home is nearest it, or into a new
+// bank next to that one when it has no room; `info` receives the translator's result without its
+// code.
 X86Block *x86_shadow_translate(uint64_t guest_rip, X86TranslateResult *info);
+// Translates the block at guest_rip into bank `index`. NULL when that bank has no room.
+X86Block *x86_shadow_translate_in(size_t index, uint64_t guest_rip, X86TranslateResult *info);
 // Whether guest_rip is in executable guest memory, and how much of it follows.
 int x86_shadow_exec_region(uint64_t guest_rip, size_t *avail_bytes, unsigned *permissions);
 // Points the `jmp rel32` at patch_site to `target`, remembering how to undo it.
@@ -64,21 +68,27 @@ int x86_shadow_add_patch(uintptr_t patch_site, int32_t orig_rel32, uint64_t targ
 const X86DirectPatch *x86_shadow_patches(void);
 const X86Block *x86_shadow_blocks(void);
 
-// Banks. New blocks go into the last one, the current bank.
+// Banks. Each has a home, the guest address it was opened for: a block goes into the bank whose
+// home is nearest its guest address, so that blocks which branch to each other, which are usually
+// near each other in guest memory, end up within reach of a direct `jmp rel32`.
 typedef struct {
     unsigned char *base;
     size_t code_bytes; // [base, base + code_bytes): the header and blocks
     size_t cell_bytes; // [base + X86_BANK_BYTES - cell_bytes, base + X86_BANK_BYTES): cells
+    uint64_t home;
+    // Whether a block in the bank is only valid at the bank's address (X86TranslateResult).
+    int guest_relative;
 } X86BankUse;
 
 size_t x86_shadow_bank_count(void);
 int x86_shadow_bank(size_t index, X86BankUse *use);
-// Makes a new, empty bank current, preferably near `hint`. Returns it, or NULL.
-unsigned char *x86_shadow_open_bank(uintptr_t hint);
-// Makes use->base (X86_BANK_BYTES from host.allocate_code) the current bank, with
+// Adds a new, empty bank whose home is `hint`, preferably near it. Returns its index, or -1.
+long x86_shadow_open_bank(uintptr_t hint);
+// Adds use->base (X86_BANK_BYTES from host.allocate_code) as a bank with
 // use->code_bytes of code and use->cell_bytes of cells: commits that much memory, writes its
 // header and empties the cells. The code after the header is the caller's to fill.
-int x86_shadow_adopt_bank(const X86BankUse *use);
+// Returns its index, or -1.
+long x86_shadow_adopt_bank(const X86BankUse *use);
 
 X86ShadowStats *x86_shadow_stats_mut(void);
 

@@ -1,8 +1,8 @@
 """Memory of a process tree, for tests/perf/run.sh.
 
-    python3 memory.py PID
+    python3 memory.py PID...
 
-Prints, summed over PID and all its descendants: the number of processes, Rss, Pss, private
+Prints, summed over each PID and all its descendants: the number of processes, Rss, Pss, private
 memory (clean and dirty), and the size of private writable mappings, which is what Linux charges
 to the commit limit (Committed_AS) for them. Sizes are in KiB.
 """
@@ -60,7 +60,7 @@ def measure(pid):
 
 
 def main():
-    pids = descendants(int(sys.argv[1]))
+    pids = [pid for root in sys.argv[1:] for pid in descendants(int(root))]
     sums = {"Rss": 0, "Pss": 0, "Private": 0, "Commit": 0}
     count = 0
     for pid in pids:

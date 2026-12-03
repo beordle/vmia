@@ -46,29 +46,18 @@ static int entry_path(const char *kind, const unsigned char key[32], char out[PA
     return length > 0 && length < PATH_BYTES ? 0 : -1;
 }
 
-int posix_content_cache_load(const char *kind, const unsigned char key[32], void **data, size_t *size) {
+int posix_content_cache_open(const char *kind, const unsigned char key[32], size_t *size) {
     char path[PATH_BYTES];
     if (entry_path(kind, key, path)) return -1;
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return -1;
     struct stat info;
-    unsigned char *buffer = NULL;
-    if (!fstat(fd, &info) && S_ISREG(info.st_mode) && info.st_size > 0 && info.st_size <= MAX_ENTRY_BYTES)
-        buffer = malloc((size_t)info.st_size);
-    size_t done = 0;
-    while (buffer && done < (size_t)info.st_size) {
-        ssize_t n = read(fd, buffer + done, (size_t)info.st_size - done);
-        if (n <= 0 && !(n < 0 && errno == EINTR)) break;
-        if (n > 0) done += (size_t)n;
-    }
-    close(fd);
-    if (!buffer || done != (size_t)info.st_size) {
-        free(buffer);
+    if (fstat(fd, &info) || !S_ISREG(info.st_mode) || info.st_size <= 0 || info.st_size > MAX_ENTRY_BYTES) {
+        close(fd);
         return -1;
     }
-    *data = buffer;
-    *size = done;
-    return 0;
+    *size = (size_t)info.st_size;
+    return fd;
 }
 
 void posix_content_cache_store(const char *kind, const unsigned char key[32], const void *data, size_t size) {

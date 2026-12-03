@@ -37,6 +37,8 @@ static struct {
     // How much of each bank is committed: bytes from its start, and bytes before its end.
     size_t bank_committed_low[X86_MAX_BANKS];
     size_t bank_committed_high[X86_MAX_BANKS];
+    uint64_t bank_home[X86_MAX_BANKS];
+    int bank_guest_relative[X86_MAX_BANKS];
     size_t bank_count;
 
     X86Block *buckets[X86_BLOCK_BUCKETS];
@@ -134,7 +136,7 @@ static int bank_fits(size_t index, size_t code, size_t cells) {
 
 static uintptr_t stub(const unsigned char *bank, size_t which) { return (uintptr_t)bank + which * X86_STUB_BYTES; }
 
-int x86_shadow_adopt_bank(const X86BankUse *use) {
+long x86_shadow_adopt_bank(const X86BankUse *use) {
     if (engine.bank_count >= X86_MAX_BANKS || use->code_bytes < X86_BANK_HEADER_BYTES || use->cell_bytes % 8 ||
         use->code_bytes > X86_BANK_BYTES - X86_BANK_CELL_GAP ||
         use->cell_bytes > X86_BANK_BYTES - X86_BANK_CELL_GAP - use->code_bytes)
@@ -151,21 +153,24 @@ int x86_shadow_adopt_bank(const X86BankUse *use) {
     empty_cells(use->base, X86_BANK_BYTES - use->cell_bytes, X86_BANK_BYTES);
     engine.bank_used[index] = use->code_bytes;
     engine.bank_cells[index] = use->cell_bytes;
+    engine.bank_home[index] = use->home;
+    engine.bank_guest_relative[index] = use->guest_relative;
     ++engine.bank_count;
     engine.stats.shadow_bytes_used += use->code_bytes + use->cell_bytes;
-    return 0;
+    return (long)index;
 }
 
 size_t x86_shadow_bank_count(void) { return engine.bank_count; }
 
 int x86_shadow_bank(size_t index, X86BankUse *use) {
     if (index >= engine.bank_count) return -1;
-    *use = (X86BankUse){engine.banks[index], engine.bank_used[index], engine.bank_cells[index]};
+    *use = (X86BankUse){engine.banks[index], engine.bank_used[index], engine.bank_cells[index], engine.bank_home[index],
+                        engine.bank_guest_relative[index]};
     return 0;
 }
 
-unsigned char *x86_shadow_open_bank(uintptr_t hint_addr) {
-    if (engine.bank_count >= X86_MAX_BANKS) return NULL;
+long x86_shadow_open_bank(uintptr_t hint_addr) {
+    if (engine.bank_count >= X86_MAX_BANKS) return -1;
     void *mem = NULL;
     // Prefer a bank within +-1 GiB of the guest code, so RIP-relative operands keep a disp32.
     if (hint_addr) {
@@ -176,8 +181,32 @@ unsigned char *x86_shadow_open_bank(uintptr_t hint_addr) {
         }
     }
     if (!mem) mem = engine.host.allocate_code(0, X86_BANK_BYTES);
-    if (!mem) return NULL;
-    return x86_shadow_adopt_bank(&(X86BankUse){.base = mem, .code_bytes = X86_BANK_HEADER_BYTES}) ? NULL : mem;
+    if (!mem) return -1;
+    return x86_shadow_adopt_bank(&(X86BankUse){.base = mem, .code_bytes = X86_BANK_HEADER_BYTES, .home = hint_addr});
+}
+
+// The bank for a block at guest_rip: the newest of the banks whose home is nearest it, or, when
+// that one has no room, a new bank with the same home next to it, within reach of a `jmp rel32`.
+// -1 when there is no bank and none can be opened.
+static long bank_for(uint64_t guest_rip) {
+    long best = -1;
+    uint64_t best_distance = 0;
+    for (size_t i = 0; i < engine.bank_count; ++i) {
+        uint64_t home = engine.bank_home[i];
+        uint64_t distance = guest_rip > home ? guest_rip - home : home - guest_rip;
+        if (best < 0 || distance <= best_distance) {
+            best = (long)i;
+            best_distance = distance;
+        }
+    }
+    if (best < 0) return x86_shadow_open_bank((uintptr_t)guest_rip);
+    if (bank_fits((size_t)best, X86_MAX_BLOCK_BYTES, 8 * X86_MAX_BLOCK_CELLS)) return best;
+    if (engine.bank_count >= X86_MAX_BANKS) return -1;
+    uintptr_t full = (uintptr_t)engine.banks[best], home = engine.bank_home[best];
+    void *mem = engine.host.allocate_code(full + X86_BANK_BYTES, X86_BANK_BYTES);
+    if (!mem && full >= X86_BANK_BYTES) mem = engine.host.allocate_code(full - X86_BANK_BYTES, X86_BANK_BYTES);
+    if (!mem) return x86_shadow_open_bank(home);
+    return x86_shadow_adopt_bank(&(X86BankUse){.base = mem, .code_bytes = X86_BANK_HEADER_BYTES, .home = home});
 }
 
 X86Block *x86_shadow_find_block(uint64_t guest_rip) {
@@ -366,17 +395,17 @@ X86Block *x86_shadow_add_block(uint64_t guest_rip, size_t guest_bytes, uintptr_t
 }
 
 X86Block *x86_shadow_translate(uint64_t guest_rip, X86TranslateResult *info) {
+    long index = bank_for(guest_rip);
+    return index < 0 ? NULL : x86_shadow_translate_in((size_t)index, guest_rip, info);
+}
+
+X86Block *x86_shadow_translate_in(size_t bank_idx, uint64_t guest_rip, X86TranslateResult *info) {
     size_t avail = 0;
     unsigned perms = 0;
     if (!x86_shadow_exec_region(guest_rip, &avail, &perms)) return NULL;
     int immutable = !(perms & GUEST_WRITE);
-
-    // Reserve a preliminary shadow address by checking current bank head (we need exact shadow_base
-    // BEFORE emitting RIP-relative disp32 and direct jmp patch sites!).
-    if (engine.bank_count == 0 || !bank_fits(engine.bank_count - 1, X86_MAX_BLOCK_BYTES, 8 * X86_MAX_BLOCK_CELLS)) {
-        if (!x86_shadow_open_bank((uintptr_t)guest_rip)) return NULL;
-    }
-    size_t bank_idx = engine.bank_count - 1;
+    // The translator needs the block's address before it emits it: the end of the bank's code.
+    if (!bank_fits(bank_idx, X86_MAX_BLOCK_BYTES, 8 * X86_MAX_BLOCK_CELLS)) return NULL;
     unsigned char *bank = engine.banks[bank_idx], *dst = bank + engine.bank_used[bank_idx];
     X86TranslateRequest req = {
         .guest_rip = guest_rip,
@@ -406,6 +435,7 @@ X86Block *x86_shadow_translate(uint64_t guest_rip, X86TranslateResult *info) {
                 X86_BANK_BYTES - engine.bank_cells[bank_idx]);
     engine.bank_cells[bank_idx] += cell_bytes;
     engine.stats.shadow_bytes_used += code_bytes + cell_bytes;
+    engine.bank_guest_relative[bank_idx] |= res.guest_relative;
     memcpy(dst, res.code, res.code_bytes);
     free(res.code);
     res.code = NULL;
@@ -642,10 +672,11 @@ X86ShadowStats x86_shadow_stats(void) {
 void x86_shadow_print_stats(void) {
     X86ShadowStats s = x86_shadow_stats();
     fprintf(stderr,
-            "elfrun-x86-shadow: stats blocks=%llu image_blocks=%llu direct_patches=%llu invalidations=%llu "
+            "elfrun-x86-shadow: stats blocks=%llu image_blocks=%llu image_hits=%llu image_mapped=%llu direct_patches=%llu invalidations=%llu "
             "watch_faults=%llu traps=%llu lookups=%llu indirect_misses=%llu shadow_bytes=%llu "
             "bank_reserved=%llu bank_committed=%llu metadata_bytes=%llu table_bytes=%llu\n",
             (unsigned long long)s.blocks_translated, (unsigned long long)s.image_blocks,
+            (unsigned long long)s.image_cache_hits, (unsigned long long)s.image_bytes_mapped,
             (unsigned long long)s.direct_patches, (unsigned long long)s.invalidations,
             (unsigned long long)s.write_watch_faults, (unsigned long long)s.traps, (unsigned long long)s.lookups,
             (unsigned long long)s.indirect_misses, (unsigned long long)s.shadow_bytes_used,

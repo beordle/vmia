@@ -100,3 +100,40 @@
 2. 运行时翻译的新块进当前（最后）银行，即最后安装的镜像银行（ld.so 的），与 python 镜像银行相距超过 2 GiB。`x86_shadow_link` 在距离超出 rel32 时拒绝链接，这些直接出口每次执行都经过直接跳转蹦床。
 
 后续（见第 3 步）：镜像代码与位置无关之后，第 1 点自然解决；第 2 点需要"新块优先放进覆盖其 guest 地址的镜像银行"，或者为远目标生成经内存的远跳转桩。
+
+## 第 3 步：可重定位的 AOT 镜像、银行就近选择和共享映射
+
+先核对代码对银行地址的依赖：翻译代码里到桩、查找表槽和单元格的引用都相对银行（桩在银行头部，单元格在银行尾部），guest 返回地址和远 RIP 相对操作数是绝对地址；唯一依赖"银行相对 guest 的位置"的，是近距离时保留为 RIP 相对、只改 disp32 的 guest 操作数（`shadow_emit.c` 第 9 类）。所以不需要改生成的代码（翻译器版本仍是 7），只要知道一个银行里有没有这种操作数：
+
+- `X86TranslateResult.guest_relative` 报告块里是否有这种操作数；引擎按银行累计（`X86BankUse.guest_relative`）。没有的银行在任何地址都有效。银行离 guest 代码超过 ±2 GiB 时必然如此，Linux worker 上非 PIE 程序（guest 窗口从 0x10000 开始，银行只能放在窗口外）总是这种情况。
+- 缓存格式升到 3：头部记录 `relocatable`；记录在前，代码在后，代码从 `X86_CODE_COMMIT_STEP`（64 KiB）对齐的偏移开始，一直到文件末尾。可重定位的条目在原地址拿不到时装到任意地址。以前这类程序的缓存永远不命中，每次运行都重新"提前翻译"整个镜像。
+- 宿主原语改为：`cache_load` 返回条目的只读视图和句柄（`cache_release` 结束），新增可选的 `cache_map(handle, offset, address, size)`，把条目里的代码以可读写执行、写时复制的方式映射到银行。Linux：`posix_content_cache_open` 打开条目，`mmap(PROT_READ, MAP_SHARED)` 做视图（摘要校验读它，不复制），`mmap(MAP_PRIVATE|MAP_FIXED, PROT_RWX)` 映射代码。没有写过的页一直是页缓存的页，所有运行同一镜像的进程共享。每个进程在第一页写自己的银行头部（桩指向本进程的引擎），运行时建立的链接也只复制它改写的那一页。条目只替换不改写（`rename`），视图和映射在打开期间不会变。
+- **银行就近选择**：每个银行有一个"家"（为之打开的 guest 地址；镜像银行是镜像起点）。新块进家离它的 guest 地址最近的银行；那个银行满了，就在它旁边（紧挨着的 64 MiB）开一个同家的新银行，保持 `jmp rel32` 可达。以前新块总进最后一个银行，即最后安装的镜像（ld.so）的银行，与 python 镜像银行相距超过 2 GiB，这些直接出口无法链接，每次执行都经过蹦床。镜像的提前翻译用 `x86_shadow_translate_in` 指定银行，只链接同一银行里的目标，所以保存下来的条目总是自洽的。
+
+结果（`/usr/local/bin/python3`，即 python 3.13，代码 28 MB；提前翻译 41 万块，67 MB，填满一个银行）：
+
+| 负载 | shadow | aot 之前 | aot 之后 |
+| --- | --- | --- | --- |
+| py-calls | 12.9 | 169.2 | 13.5 |
+| py-dicts | 121.9 | 442.6 | 198.1（单独测 112–168） |
+
+4 个独立的 python3 进程同时运行（`run.sh` 的"python3 instances"一节，KiB，含 4 个 shell 子进程）：
+
+| 引擎 | 版本 | rss | pss | private | commit |
+| --- | --- | --- | --- | --- | --- |
+| native | | 43084 | 14311 | 9740 | 19744 |
+| shadow | 基线 | 314256 | 294768 | 294032 | 466048 |
+| shadow | 第 1、3 步后 | 314260 | 294856 | 294068 | 227712 |
+| aot | 基线 | 1054800 | 1035320 | 1034580 | 1317668 |
+| aot | 第 1、3 步后 | 603260 | 502888 | 475100 | 672056 |
+
+- 映射后，每个进程 26 MB 驻留的镜像代码由 4 个进程共享（rss 与 private 之差约 128 MB）。`ELFRUN_SHADOW_STATS` 里 `image_hits=2 image_mapped=67203024`。
+- 静态 `calls` 的镜像现在每次都命中缓存并映射（`image_hits=1 image_mapped=168432`），时间在噪声以内与 shadow 相同。
+
+剩下的问题（按大小排序）：
+
+1. **AOT 的元数据**：python 3.13 的 41 万个 `X86Block` 和 57 万个链接记录逐个 malloc，每进程约 46 MB 私有堆（`metadata_bytes`），比翻译代码本身还大。计划：镜像块不再建 `X86Block`，引擎从映射的条目里直接查块（`ImageBlock` 按 guest 地址排序，二分查找；块头的键也在代码里），只给失效或运行时重新链接的块建记录；镜像内部链接的撤销信息（`ImagePatch`）同样留在映射里，只在镜像失效时遍历。
+2. **大镜像的布局**：py-dicts 在 AOT 下仍比 shadow 慢 30–60%（噪声大）。提前翻译按深度优先的发现顺序排块，热代码散布在 67 MB 里，而 shadow 只翻译实际执行的 7 MB；对照实验显示与"映射还是复制"无关。改进方向：只提前翻译上次运行实际执行过的块（缓存里记一份执行过的入口），或按 guest 地址顺序排块。
+3. **映射页的提交量**：可写的私有文件映射计入 commit（上表 aot 的 commit 仍有 672 MB，其中 4 × 64 MB 是映射的代码）。若映射成只读执行、在链接和失效改写代码前临时 `mprotect` 那一页，就不计入；这需要引擎在所有写代码的地方（`x86_shadow_link`、撤销链接、失效时改块头）调用一个新的宿主原语。
+4. **guest 镜像本身**：Linux worker 把 ELF 段读进私有匿名内存（python 3.13 每进程 26 MB），与引擎无关，但比翻译代码还大；用文件映射加载只读段可以同样共享。
+5. **Windows**：Windows worker 现在不设缓存原语。实现时：启动器（在 AppContainer 之外）以 `GENERIC_READ|GENERIC_EXECUTE` 打开缓存文件，`CreateFileMapping(PAGE_EXECUTE_WRITECOPY)`，把只有 `SECTION_MAP_READ|SECTION_MAP_EXECUTE` 权限的句柄复制给 worker（写时复制视图 `FILE_MAP_COPY` 只需要节的读权限，worker 无法改写文件本身）；worker 的 `cache_load` 用 `MapViewOfFile(FILE_MAP_READ)` 做视图，`cache_map` 用 `MapViewOfFile3(FILE_MAP_COPY|FILE_MAP_EXECUTE)` 映射到银行。视图不能放进已有的保留区里，所以 `allocate_code` 要用 `VirtualAlloc2(MEM_RESERVE|MEM_RESERVE_PLACEHOLDER)` 保留银行，`cache_map` 先 `VirtualFree(MEM_RELEASE|MEM_PRESERVE_PLACEHOLDER)` 把代码部分拆成单独的占位区，再 `MapViewOfFile3(MEM_REPLACE_PLACEHOLDER)`；代码在条目里的偏移已经按 64 KiB（Windows 的分配粒度）对齐。
