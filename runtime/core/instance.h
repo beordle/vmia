@@ -12,10 +12,14 @@
 //
 // Operations return what the system call returns: a value, or a negative Linux errno.
 
+#include "channel.h"
+#include "fs/fuse/conn.h"
 #include "host_sync.h"
+#include "mount_space.h"
 #include "net/loopback.h"
 #include "process_table.h"
 
+#include <stddef.h>
 #include <stdint.h>
 
 // The Unix domain socket name space: bind a name to a socket, find the socket bound to a name
@@ -46,6 +50,19 @@ struct Instance {
     // Where guest AF_INET and AF_INET6 traffic goes (core/net/egress.h), as the launcher
     // configured it; NULL sends every destination directly.
     const struct KernelEgress *egress;
+    // The instance's message channels (core/channel.h), its mount namespace (core/mount_space.h)
+    // and the open files of its FUSE mounts (core/fs/fuse/conn.h): state its processes share, in
+    // memory they all map. NULL where the instance has no such memory (macOS, Windows ARM64):
+    // /dev/fuse then answers ENODEV and mount(2) adds nothing.
+    KernelChannels *channels;
+    KernelMountSpace *mounts;
+    KernelFuseShared *fuse;
+    // Served by the instance broker (refactor/13-broker.md): makes the host handle `handle`, open
+    // in the host process of guest process `from_guest_pid`, a handle of this process (*out). 0
+    // or a negative errno. NULL where there is no broker: what needs it (FUSE passthrough,
+    // refactor/12-fuse.md, section 9) is then not offered, and FUSE_DEV_IOC_BACKING_OPEN fails
+    // with EOPNOTSUPP.
+    int (*import_handle)(Instance *instance, int32_t from_guest_pid, int64_t handle, int64_t *out);
     // signal_send and shared_object (ARCHITECTURE.md) join when their callers move here: the
     // macOS worker's signals with its remote implementation, SysV IPC with 7.3.
 };
@@ -58,12 +75,25 @@ typedef struct KernelLocalName KernelLocalName;
 // with the lock word that guards it (kernel_ptable_lock_word). Fixed-size and without pointers,
 // as the process table is: Linux maps it MAP_SHARED before the first fork, Windows puts it in the
 // section each fork child inherits.
+//
+// Layout: every record first, then, last and on its own, the channels' message bytes. Those are
+// transient: a snapshot stops at `payloads` and never saves them, because freezing drains or
+// requeues every message first (refactor/12-fuse.md, section 10); a restored instance starts
+// with them zeroed.
 typedef struct {
     KernelPidTable processes;
     _Atomic uint32_t loopback_lock;
     uint32_t reserved;
     KernelLoopbackTable loopback;
+    KernelChannelArea channels;
+    KernelMountSpace mounts;
+    KernelFuseShared fuse;
+    // Transient, and last: see above.
+    KernelChannelPayloads payloads;
 } KernelInstanceShared;
+
+// The bytes of KernelInstanceShared a snapshot saves: everything before the payloads.
+#define KERNEL_INSTANCE_SHARED_RECORDS offsetof(KernelInstanceShared, payloads)
 
 // An instance whose state this process reaches directly: the process table and the loopback
 // network in `shared`, which the host maps in every process of the instance (or which is this
@@ -73,6 +103,7 @@ typedef struct {
     Instance instance;
     KernelInstanceShared *shared;
     KernelProcessTable processes;
+    KernelChannels channels;
     KernelMutex lock; // the names
     KernelLocalName *names;
 } KernelLocalInstance;
@@ -83,5 +114,14 @@ typedef struct {
 int kernel_local_instance_init(KernelLocalInstance *local, KernelInstanceShared *shared, int format,
                                const KernelProcessTableHost *host, void *context);
 void kernel_local_instance_destroy(KernelLocalInstance *local);
+
+// The host process `host` of the instance ended with wait status `status`, as the worker that
+// reaped it saw: the one place a dead process is reported. The process table learns it first
+// (kernel_ptable_host_exited), then the instance's other shared state lets go of what the process
+// held (its channel holds and messages, core/channel.h), then whatever joins later. Returns its
+// guest pid, or 0 when it was
+// not one of the instance's.
+int32_t kernel_instance_process_gone(Instance *instance, int64_t host, int status, uint64_t user_ns,
+                                     uint64_t system_ns);
 
 #endif

@@ -76,13 +76,18 @@ int kernel_local_instance_init(KernelLocalInstance *local, KernelInstanceShared 
         kernel_ptable_format(&shared->processes);
         atomic_store(&shared->loopback_lock, 0);
         kernel_loopback_init(&shared->loopback);
-    } else if (kernel_ptable_check(&shared->processes)) {
+        kernel_channel_format(&shared->channels);
+        kernel_mount_space_format(&shared->mounts);
+        memset(&shared->fuse, 0, sizeof(shared->fuse));
+    } else if (kernel_ptable_check(&shared->processes) || kernel_channel_check(&shared->channels)) {
         return -LINUX_EINVAL;
     }
     *local = (KernelLocalInstance){
-        .instance = {.processes = &local->processes, .local_bind = local_bind, .loopback = local_loopback},
+        .instance = {.processes = &local->processes, .local_bind = local_bind, .loopback = local_loopback,
+                     .channels = &local->channels, .mounts = &shared->mounts, .fuse = &shared->fuse},
         .shared = shared};
     kernel_ptable_attach(&local->processes, &shared->processes, host, context);
+    kernel_channels_attach(&local->channels, &shared->channels, &shared->payloads, &local->processes);
     kernel_mutex_init(&local->lock);
     return 0;
 }
@@ -94,4 +99,12 @@ void kernel_local_instance_destroy(KernelLocalInstance *local) {
         free(name);
     }
     kernel_mutex_destroy(&local->lock);
+}
+
+int32_t kernel_instance_process_gone(Instance *instance, int64_t host, int status, uint64_t user_ns,
+                                     uint64_t system_ns) {
+    if (!instance || !instance->processes) return 0;
+    int32_t pid = kernel_ptable_host_exited(instance->processes, host, status, user_ns, system_ns);
+    if (pid > 0 && instance->channels) kernel_channel_process_gone(instance->channels, pid, host);
+    return pid;
 }

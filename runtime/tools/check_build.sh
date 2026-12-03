@@ -105,7 +105,7 @@ compile_each() {
 }
 
 if want A; then
-    files="$(ls "$runtime"/core/*.c "$runtime"/core/fs/*.c "$runtime"/core/net/*.c) $(runtime_sources "$runtime" host-linux)"
+    files="$(ls "$runtime"/core/*.c "$runtime"/core/fs/*.c "$runtime"/core/fs/fuse/*.c "$runtime"/core/net/*.c) $(runtime_sources "$runtime" host-linux)"
     # shellcheck disable=SC2046 # "-I DIR" pairs; paths contain no spaces
     if compile_each A "$out/A" "$cc" -std=c11 -D_GNU_SOURCE -O1 -Wall -Wextra -Werror -I "$runtime" \
             $(runtime_cflags "$runtime" host-linux); then
@@ -116,7 +116,7 @@ if want A; then
 fi
 
 if want B && need_zig B; then
-    files=$(ls "$runtime"/core/*.c "$runtime"/core/fs/*.c "$runtime"/core/net/*.c "$runtime"/display/*.c "$runtime"/host/darwin/*.c "$runtime"/arch/aarch64/*.c "$runtime"/abi/aarch64/*.c "$runtime"/abi/*.c \
+    files=$(ls "$runtime"/core/*.c "$runtime"/core/fs/*.c "$runtime"/core/fs/fuse/*.c "$runtime"/core/net/*.c "$runtime"/display/*.c "$runtime"/host/darwin/*.c "$runtime"/arch/aarch64/*.c "$runtime"/abi/aarch64/*.c "$runtime"/abi/*.c \
                "$runtime"/arch/aarch64/*.S "$runtime"/macos/*.c "$runtime"/macos/*.S)
     # shellcheck disable=SC2046
     set -- "$zig" cc -target aarch64-macos -std=c11 -O2 -Wall -Wextra -Werror -I "$runtime" \

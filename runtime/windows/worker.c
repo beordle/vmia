@@ -955,7 +955,6 @@ static const char *restore_fork(const WindowsSnapshotView *view, const ForkThrea
     windows_mounts_adopt(&worker.mounts, &process->mounts);
     failure = mount_file_systems();
     if (failure) return failure;
-    kernel_files_after_fork(&worker.kernel_files, 1);
     kernel_files_chdir(&worker.kernel_files, process->cwd);
     worker.kernel_files.umask = process->umask;
 
@@ -986,6 +985,8 @@ static const char *restore_fork(const WindowsSnapshotView *view, const ForkThrea
     if ((failure = configure_egress(egress))) return failure;
     if (join_instance((HANDLE)(uintptr_t)process->processes, process->pid))
         return "cannot set up the process's instance";
+    // The open files learn of the fork once the process is guest process `pid`.
+    kernel_files_after_fork(&worker.kernel_files, 1);
     return NULL;
 }
 

@@ -1,0 +1,83 @@
+#ifndef ELF_RUNTIME_CORE_MOUNT_SPACE_H
+#define ELF_RUNTIME_CORE_MOUNT_SPACE_H
+
+// The instance's mount namespace (refactor/12-fuse.md, section 5).
+//
+// Linux shares one mount table among every process of a namespace: a mount one process makes
+// is seen by all, also by those that existed before it. A process's KernelFiles (core/fs.h)
+// holds the mounts the worker made at start, which every process of an instance has alike, and
+// the mounts made at run time come from this table, which belongs to the instance
+// (KSCOPE_INSTANCE, in KernelInstanceShared). It is plain memory without pointers, so it is part of
+// the snapshot; a process builds its own file system objects from the records
+// (KernelFsType.attach) whenever the table's generation moved since it last looked
+// (kernel_files_sync).
+//
+// Every operation returns 0 or a negative Linux errno.
+
+#include "fs.h"
+#include "instance_limits.h"
+
+#include <stdint.h>
+
+struct Instance;
+
+enum { KERNEL_MOUNT_OPTIONS = 192 };
+
+typedef struct {
+    uint32_t id;        // 0: a free record
+    uint32_t type;      // index of its type in the registry (kernel_fs_type_named)
+    uint32_t flags;     // KERNEL_MOUNT_* (core/fs.h)
+    uint32_t key;       // the type's own: the FUSE connection's channel
+    int32_t owner_uid;  // who mounted it (umount by a user other than root)
+    uint32_t reserved;
+    char prefix[64];    // as KernelMount.prefix
+    unsigned char options[KERNEL_MOUNT_OPTIONS]; // the type's own, parsed
+} KernelMountRecord;
+
+typedef struct KernelMountSpace {
+    _Atomic uint32_t lock;       // kernel_ptable_lock_word
+    _Atomic uint32_t generation; // moves with every mount and umount
+    uint32_t last_id;
+    uint32_t reserved;
+    KernelMountRecord records[KERNEL_RUNTIME_MOUNTS];
+} KernelMountSpace;
+
+// A type of file system mount(2) can make. `mount` checks mount(2)'s `data` (the options
+// string), makes what the mount needs in the instance (FUSE: takes the connection of the
+// descriptor "fd=" names, in the caller's `files`) and fills in record->key and
+// record->options; `unmount` gives that back once umount took the record away (`force`:
+// MNT_FORCE, which aborts what is in flight). `attach` builds this process's file system for a
+// record (an owned `fs`, its ops and root); `detach` gives one back once its mount is gone from
+// this process (the file system counts its own users, the open files among them, and goes when
+// the last one does). A type with `user_mountable` may be mounted by users other than root, when
+// its `mount` agrees (core/sys_mount.h).
+typedef struct KernelFsType {
+    const char *name;
+    int user_mountable;
+    int (*mount)(struct Instance *instance, GuestFdTable *files, const char *source, const char *data,
+                 KernelMountRecord *record);
+    void (*unmount)(struct Instance *instance, const KernelMountRecord *record, int force);
+    int (*attach)(struct Instance *instance, const KernelMountRecord *record, void **fs, const KernelFsOps **ops,
+                  KernelFsNode *root);
+    void (*detach)(void *fs);
+} KernelFsType;
+
+void kernel_mount_space_format(KernelMountSpace *space);
+
+// The registry: the type `name` names ("fuse" and "fuse.SUBTYPE" are one), or NULL.
+const KernelFsType *kernel_fs_type_named(const char *name, uint32_t *index);
+const KernelFsType *kernel_fs_type_at(uint32_t index);
+
+// Adds a record (prefix, type, flags, key, owner_uid and options set; id is chosen). Returns the
+// id, -EBUSY when something is mounted at that prefix already, -ENOSPC when the table is full.
+int64_t kernel_mount_space_add(struct Instance *instance, const KernelMountRecord *record);
+// Removes the record mounted at `prefix` and copies it to `out`: 0 or -EINVAL (nothing mounted there).
+int kernel_mount_space_remove(struct Instance *instance, const char *prefix, KernelMountRecord *out);
+// The record mounted at `prefix`: 0 or -EINVAL.
+int kernel_mount_space_find(struct Instance *instance, const char *prefix, KernelMountRecord *out);
+
+// Brings `files` up to date with the instance's mount namespace: attaches the records it has not
+// seen, and takes away the mounts whose records are gone. Cheap when nothing changed.
+void kernel_files_sync(KernelFiles *files, struct Instance *instance);
+
+#endif

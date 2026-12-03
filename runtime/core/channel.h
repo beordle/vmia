@@ -1,0 +1,214 @@
+#ifndef ELF_RUNTIME_CORE_CHANNEL_H
+#define ELF_RUNTIME_CORE_CHANNEL_H
+
+// Message channels between the processes of one instance (refactor/12-fuse.md, section 4).
+//
+// A guest process is a host process, so a request one process makes of another (a FUSE client
+// of its daemon) cannot travel through pointers or in-process queues. A channel is a queue of
+// messages in the instance's shared memory (KernelInstanceShared): any process of the instance
+// may call (send a message and sleep until it is answered) or send one-way; the processes that
+// hold the channel's receiving end receive messages and reply to them. FUSE is the first user;
+// the same area serves anything that needs request/reply or one-way messages between guest
+// processes that did not inherit a host channel from each other.
+//
+// Storage. The records (KernelChannelArea) are fixed-size and hold no pointers; they are part of
+// the instance's snapshot. The message bytes (KernelChannelPayloads) are transient: a snapshot
+// never saves them, because freezing drains or requeues every message first (12-fuse.md, section
+// 10), so the struct keeps them last, after every record.
+//
+// Locking and sleeping. One lock word guards the records, taken with kernel_ptable_lock_word, so
+// a process that died holding it does not wedge the instance; it is never held across a copy of
+// a payload or a sleep. Sleeps and wake-ups go through the process table's host
+// (KernelProcessTableHost.wait and .notify): a waiter sleeps on a 32-bit event word in the
+// records, and whoever changes what it waits for bumps the word and notifies the waiter's host
+// process. A sleeping caller holds no kernel lock (the host's wait lets go of them).
+//
+// Death. kernel_channel_process_gone forgets a process that ended without letting go: its holds
+// (a channel whose last receiving process is gone is aborted: its calls fail with ENOTCONN) and
+// its messages.
+//
+// Readiness. kernel_channel_ready says whether a receive would not sleep. A receiving process
+// that sleeps in poll or epoll rather than in receive is woken through its listener
+// (kernel_channel_listen) when the message comes from a thread of its own process. Waking a poll
+// of another process needs one more host step: the host's poll must also wait on the channel's
+// event word (KernelChannel.event), which every enqueue bumps and notifies. Until a host does
+// that, a receiver in another process notices new messages only by receiving (FUSE daemons read
+// /dev/fuse with blocking reads, which do sleep on the word).
+//
+// Every operation returns a value, or a negative Linux errno.
+
+#include "instance_limits.h"
+#include "process_table.h"
+
+#include <stddef.h>
+#include <stdint.h>
+
+struct KernelTask;
+
+typedef enum {
+    KERNEL_SLOT_FREE = 0,
+    KERNEL_SLOT_FILLING,   // a caller is copying its message in
+    KERNEL_SLOT_QUEUED,    // waiting to be received
+    KERNEL_SLOT_TAKING,    // a receiver is copying it out
+    KERNEL_SLOT_TAKEN,     // received; waiting for the reply
+    KERNEL_SLOT_REPLYING,  // a receiver is copying the reply in
+    KERNEL_SLOT_REPLIED,   // the caller may take the reply
+} KernelChannelSlotState;
+
+typedef struct {
+    uint32_t state;      // KernelChannelSlotState
+    uint32_t channel;    // the channel's handle
+    uint64_t id;         // the caller's id for the message (FUSE's unique)
+    uint64_t sequence;   // order of queueing
+    uint32_t priority;   // receive takes the highest first
+    uint32_t one_way;    // no reply: freed once received
+    int32_t sender;      // the caller's guest pid; 0 for one-way or once the caller is gone
+    uint32_t abandoned;  // the caller is gone: the reply frees the slot
+    int64_t sender_host; // the caller's host process, for notify
+    _Atomic uint32_t event; // the caller sleeps on it
+    uint32_t length;     // the message's length, then the reply's
+    int32_t error;       // the channel's own outcome: 0, or -ENOTCONN when aborted
+    uint32_t reserved;
+} KernelChannelSlot;
+
+typedef struct {
+    int32_t pid;
+    uint32_t count;
+    int64_t host;
+} KernelChannelHolder;
+
+enum {
+    KERNEL_CHANNEL_FREE = 0,
+    KERNEL_CHANNEL_OPEN,
+    KERNEL_CHANNEL_ABORTED, // calls fail with ENOTCONN; receive answers shut_error
+};
+
+typedef struct {
+    uint32_t state;
+    uint32_t generation;  // part of the handle, so a stale handle is not another channel's
+    _Atomic uint32_t event; // receivers sleep on it
+    uint32_t references;  // holds that are not processes (a FUSE mount)
+    int32_t shut_error;   // what receive answers once shut or aborted and empty; 0 while open
+    uint32_t reserved;
+    KernelChannelHolder holders[KERNEL_CHANNEL_HOLDERS];
+    // The user's record (core/fs/fuse/conn.h), under the area's lock (kernel_channel_lock).
+    uint64_t user[KERNEL_CHANNEL_USER / 8];
+} KernelChannel;
+
+typedef struct {
+    uint32_t magic, version, size, reserved;
+    _Atomic uint32_t lock;       // kernel_ptable_lock_word
+    // Moves when a slot is freed or a user record changes (kernel_channel_user_changed): callers
+    // waiting for a free slot, or for their user's record, sleep on it.
+    _Atomic uint32_t change_event;
+    uint64_t sequence;
+    KernelChannel channels[KERNEL_CHANNELS];
+    KernelChannelSlot slots[KERNEL_CHANNEL_SLOTS];
+    struct {
+        int64_t host;
+        uint32_t count;
+        uint32_t reserved;
+    } slot_waiters[KERNEL_CHANNEL_SLOT_WAITERS];
+} KernelChannelArea;
+
+// The message bytes, one buffer per slot. Transient: never part of a snapshot.
+typedef struct {
+    unsigned char bytes[KERNEL_CHANNEL_SLOTS][KERNEL_CHANNEL_PAYLOAD];
+} KernelChannelPayloads;
+
+// A process's view of the instance's channels.
+typedef struct KernelChannels {
+    KernelChannelArea *area;
+    KernelChannelPayloads *payloads;
+    KernelProcessTable *table; // the lock's owner names, liveness, wait and notify
+    // This process's listener (kernel_channel_listen).
+    void (*listener)(void *context, uint32_t channel);
+    void *listener_context;
+} KernelChannels;
+
+// A part of a message, gathered in order.
+typedef struct {
+    const void *data;
+    size_t length;
+} KernelChannelPart;
+
+enum { KERNEL_CHANNEL_AREA_MAGIC = 0x4e48434b, KERNEL_CHANNEL_AREA_VERSION = 1 }; // "KCHN"
+
+void kernel_channel_format(KernelChannelArea *area);
+int kernel_channel_check(const KernelChannelArea *area);
+void kernel_channels_attach(KernelChannels *channels, KernelChannelArea *area, KernelChannelPayloads *payloads,
+                            KernelProcessTable *table);
+
+// A new channel, with process `pid` (host `host`) holding its receiving end once. Returns the
+// channel's handle (> 0), or -ENFILE when every channel is in use.
+int64_t kernel_channel_open(KernelChannels *channels, int32_t pid, int64_t host);
+// Another hold of the receiving end by `pid` (a dup, a fork child): 0, -ENFILE when the channel
+// has KERNEL_CHANNEL_HOLDERS holders, -EBADF for a channel that is gone.
+int kernel_channel_hold(KernelChannels *channels, uint32_t channel, int32_t pid, int64_t host);
+// Gives back one hold of `pid`. The channel is aborted when its last holder goes, and freed when
+// nothing references it either.
+void kernel_channel_release(KernelChannels *channels, uint32_t channel, int32_t pid);
+// A hold that is not a process (a FUSE mount), and giving it back.
+int kernel_channel_reference(KernelChannels *channels, uint32_t channel);
+void kernel_channel_unreference(KernelChannels *channels, uint32_t channel);
+
+// Aborts the channel: every queued or received call ends with -ENOTCONN, later calls too, and
+// receive answers `shut_error` (a negative errno; FUSE: -ENODEV).
+void kernel_channel_abort(KernelChannels *channels, uint32_t channel, int shut_error);
+// Shuts the receiving end without failing calls in flight: once nothing is queued, receive
+// answers `shut_error` (FUSE: -ENODEV after umount).
+void kernel_channel_shut(KernelChannels *channels, uint32_t channel, int shut_error);
+// Whether the channel is aborted.
+int kernel_channel_aborted(KernelChannels *channels, uint32_t channel);
+
+// What a caller does when a signal interrupts its wait for a message that was already received:
+// `interrupted` is called once (FUSE sends INTERRUPT), and the wait goes on without signals.
+typedef struct {
+    void (*interrupted)(void *context, uint64_t id);
+    void *context;
+} KernelChannelCall;
+
+// Sends a message made of `parts` and sleeps until it is answered; copies the reply (at most
+// `capacity` bytes) to `reply`. `task` is the calling thread (signals end the wait), or NULL
+// for a call that signals do not interrupt. Returns the reply's full length, -ENOTCONN when the
+// channel is or becomes aborted, -EINTR when a signal came before the message was received (it
+// is then withdrawn), -EMSGSIZE for a message larger than KERNEL_CHANNEL_PAYLOAD.
+int64_t kernel_channel_call(KernelChannels *channels, uint32_t channel, uint64_t id, uint32_t priority,
+                            const KernelChannelPart *parts, size_t count, void *reply, size_t capacity,
+                            struct KernelTask *task, const KernelChannelCall *call);
+// A message without a reply. 0, -ENOTCONN, -EMSGSIZE.
+int kernel_channel_send(KernelChannels *channels, uint32_t channel, uint64_t id, uint32_t priority,
+                        const KernelChannelPart *parts, size_t count);
+// Takes the next message, highest priority first and in order within one: copies it to
+// `buffer` and returns its length. Sleeps when none is queued, unless `nonblock` (-EAGAIN);
+// returns the channel's shut_error once it is shut or aborted and empty, -EINTR for a signal. A
+// message longer than `capacity` fails its caller with -EIO and the receive with -EINVAL.
+int64_t kernel_channel_receive(KernelChannels *channels, uint32_t channel, void *buffer, size_t capacity,
+                               int nonblock, struct KernelTask *task);
+// Answers message `id`: 0, or -ENOENT when no received message has that id (it was withdrawn,
+// answered, or never was), -EINVAL for a reply longer than KERNEL_CHANNEL_PAYLOAD.
+int kernel_channel_reply(KernelChannels *channels, uint32_t channel, uint64_t id, const KernelChannelPart *parts,
+                         size_t count);
+// Whether a receive would not sleep: a message is queued, or the channel is shut or aborted.
+int kernel_channel_ready(KernelChannels *channels, uint32_t channel);
+// This process's listener, told after a thread of this process queued a message on any channel
+// (and after an abort or shut): a receiver's poll in this process wakes from it.
+void kernel_channel_listen(KernelChannels *channels, void (*listener)(void *context, uint32_t channel),
+                           void *context);
+
+// Process `pid` (host process `host`) is gone: its holds go (a channel left without holders is
+// aborted), its queued calls are withdrawn and its received ones abandoned.
+void kernel_channel_process_gone(KernelChannels *channels, int32_t pid, int64_t host);
+
+// The area's lock, for the user's record in KernelChannel.user, and that record.
+void kernel_channel_lock(KernelChannels *channels);
+void kernel_channel_unlock(KernelChannels *channels);
+void *kernel_channel_user(KernelChannels *channels, uint32_t channel);
+// Under the lock: the user changed its record; unlocks, and wakes kernel_channel_wait_user.
+void kernel_channel_user_changed(KernelChannels *channels);
+// Sleeps until `ready` (called under the lock with the channel's user record) is true: 0, or
+// -ENOTCONN when the channel is aborted, -EBADF when it is gone, -EINTR for a signal (`task`).
+int kernel_channel_wait_user(KernelChannels *channels, uint32_t channel, int (*ready)(const void *user),
+                             struct KernelTask *task);
+
+#endif

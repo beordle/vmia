@@ -32,6 +32,9 @@ core/fs/devfs.c
 core/fs/sysfs.c
 core/fs/tmpfs.c
 core/fs/imagefs.c
+core/fs/fuse/conn.c
+core/fs/fuse/dev.c
+core/fs/fuse/fusefs.c
 core/netlink.c
 core/net/identity.c
 core/net/loopback.c
@@ -46,6 +49,9 @@ core/file_io.c
 core/fd_events.c
 core/socket.c
 core/process_table.c
+core/channel.c
+core/mount_space.c
+core/sys_mount.c
 core/sys_process.c
 core/net/egress.c
 core/net/socks5.c

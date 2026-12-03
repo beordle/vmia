@@ -116,7 +116,14 @@ typedef enum {
     GUEST_GETPEERNAME, GUEST_SENDTO, GUEST_RECVFROM, GUEST_SHUTDOWN, GUEST_SETSOCKOPT, GUEST_GETSOCKOPT,
     GUEST_SOCKETPAIR, GUEST_SENDMSG, GUEST_RECVMSG,
     GUEST_TRUNCATE,
+    // mount(2) and umount2(2), with Linux's arguments.
+    GUEST_MOUNT, GUEST_UMOUNT,
+    // setxattr, getxattr, listxattr and removexattr with Linux's arguments, and in args[5] how
+    // the file is named (GUEST_XATTR_*): their l* and f* forms are the same operations.
+    GUEST_SETXATTR, GUEST_GETXATTR, GUEST_LISTXATTR, GUEST_REMOVEXATTR,
 } GuestOperation;
+
+enum { GUEST_XATTR_PATH, GUEST_XATTR_LINK, GUEST_XATTR_FD };
 
 enum {
     TRACE_CAT_SYS  = 1u << 0,
