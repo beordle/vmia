@@ -12,6 +12,7 @@
 #include "threads.h"
 #include "win_hal.h"
 #include "../abi/guest_abi.h"
+#include "../core/cred.h"
 #include "../core/epoll.h"
 #include "../core/errno_map.h"
 #include "../core/exec_hooks.h"
@@ -755,6 +756,8 @@ int windows_run_worker(const WindowsWorkerOptions *options) {
     if (!options->argc) return reject("worker requires a guest program");
     linux_trace_set_mask(linux_trace_parse_env(options->trace));
     win_engine.stats = options->stats;
+    if (kernel_identity_setup(options->user, options->allow_setuid ? "1" : NULL))
+        return reject("--user takes UID or UID:GID");
     // The CPU the guest is shown: a named baseline is also its instruction set, which the
     // translator holds it to (arch/aarch64/insn_isa.h).
     int baseline = options->cpu ? guest_cpu_baseline_parse(GUEST_AARCH64, options->cpu)

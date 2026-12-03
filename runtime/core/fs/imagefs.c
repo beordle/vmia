@@ -32,6 +32,7 @@ enum {
 typedef struct {
     uint64_t path, offset, length;
     uint32_t mode, reserved;
+    uint32_t uid, gid; // root's before ELFROOT3
 } Record;
 
 typedef struct {
@@ -56,11 +57,16 @@ static uint64_t le64(const unsigned char *bytes) {
 
 static Record record_at(const KernelImageFs *fs, size_t index) {
     const unsigned char *bytes = fs->bytes + HEADER_SIZE + index * fs->record_size;
-    Record record = {le64(bytes), le64(bytes + 8), le64(bytes + 16), ELFROOT1_FILE, 0};
+    Record record = {le64(bytes), le64(bytes + 8), le64(bytes + 16), ELFROOT1_FILE, 0, 0, 0};
     if (fs->record_size > 24) {
         uint64_t word = le64(bytes + 24);
         record.mode = (uint32_t)word;
         record.reserved = (uint32_t)(word >> 32);
+    }
+    if (fs->record_size > 32) {
+        uint64_t word = le64(bytes + 32);
+        record.uid = (uint32_t)word;
+        record.gid = (uint32_t)(word >> 32);
     }
     return record;
 }
@@ -222,6 +228,11 @@ static void fill_stat(const KernelImageFs *fs, Entry entry, KernelStat *out) {
     out->dev_minor = DEVICE_MINOR;
     out->ino = inode(fs, entry);
     out->mode = entry.mode;
+    if (has_record(fs, entry)) { // a directory the paths imply is root's
+        Record record = record_at(fs, entry.index);
+        out->uid = record.uid;
+        out->gid = record.gid;
+    }
     out->nlink = 1;
     if (is_type(entry.mode, MODE_DIRECTORY)) {
         out->nlink = 2;
@@ -537,6 +548,7 @@ int kernel_imagefs_init(KernelImageFs *fs, const void *bytes, size_t size) {
     if (size < HEADER_SIZE) return -LINUX_ENOEXEC;
     if (!memcmp(bytes, "ELFROOT1", 8)) fs->record_size = 24;
     else if (!memcmp(bytes, "ELFROOT2", 8)) fs->record_size = 32;
+    else if (!memcmp(bytes, "ELFROOT3", 8)) fs->record_size = 40;
     else return -LINUX_ENOEXEC;
     uint64_t count = le64(fs->bytes + 8), pool_end = le64(fs->bytes + 16);
     if (count > (size - HEADER_SIZE) / fs->record_size) return -LINUX_EINVAL;

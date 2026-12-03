@@ -337,7 +337,15 @@ static int file_ftruncate(void *object, int64_t length) {
 static int file_chmod(void *object, uint32_t mode) {
     WindowsFile *file = object;
     if (flags_of(file) & KOPEN_PATH) return -LINUX_EBADF;
-    return file->type == FILE_TYPE_DISK ? nt_set_mode(file->handle, mode) : 0;
+    return file->type == FILE_TYPE_DISK ? nt_chmod(file->handle, mode) : 0;
+}
+
+static int file_chown(void *object, uint32_t uid, uint32_t gid, uint32_t mode) {
+    WindowsFile *file = object;
+    KernelOwner record;
+    if (file->type == FILE_TYPE_DISK) return nt_set_owner(file->handle, uid, gid, mode);
+    // A pipe or a terminal is the standard user's, which nothing records.
+    return kernel_owner_record(uid, gid, mode, 0, &record) ? -LINUX_EPERM : 0;
 }
 
 static int file_utimens(void *object, const KernelTimespec times[2]) {
@@ -517,6 +525,7 @@ const KernelFileOps windows_file_ops = {
     .statfs = file_statfs,
     .fsync = file_fsync,
     .chmod = file_chmod,
+    .chown = file_chown,
     .utimens = file_utimens,
     .describe = file_describe,
     .flock = file_flock,

@@ -6,6 +6,7 @@
 #include "../instance.h"
 #include "../net/identity.h"
 #include "../net/loopback.h"
+#include "../sys_cred.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -264,6 +265,7 @@ static int view_of(const KernelProcFs *fs, int32_t id, KernelPidView *out) {
     out->process = (KernelPidRecord){.id = own, .tgid = own, .parent = (int32_t)ppid_of(fs), .pgid = own,
                                      .sid = own, .state = KERNEL_PID_RUNNING, .kind = KERNEL_PID_PROCESS,
                                      .exit_signal = 17};
+    out->process.cred = *kernel_cred_current(); // the process's, which is the caller
     const char *slash = strrchr(fs->exe_path, '/');
     snprintf(out->process.comm, sizeof(out->process.comm), "%.15s", slash ? slash + 1 : fs->exe_path);
     out->task = out->process;
@@ -348,15 +350,25 @@ static char *process_status(const Target *target, size_t *length) {
     const KernelPidRecord *task = &target->view.task, *process = &target->view.process;
     const char *name;
     char state = state_of(target, &name);
-    uint32_t uid = guest_effective_uid(), gid = guest_effective_gid(); // the instance's, for all
+    const KernelCredentials *cred = &task->cred; // the thread's, as its process table record has them
     Text text;
     if (!text_start(&text)) return NULL;
     int failed = text_append(&text,
                              "Name:\t%s\nState:\t%c (%s)\nTgid:\t%d\nNgid:\t0\nPid:\t%d\nPPid:\t%d\nTracerPid:\t0\n"
                              "Uid:\t%u\t%u\t%u\t%u\nGid:\t%u\t%u\t%u\t%u\nFDSize:\t%d\nNSpid:\t%d\nNSpgid:\t%d\n"
                              "NSsid:\t%d\n",
-                             task->comm, state, name, process->id, task->id, process->parent, uid, uid, uid, uid,
-                             gid, gid, gid, gid, GUEST_FD_LIMIT, task->id, process->pgid, process->sid);
+                             task->comm, state, name, process->id, task->id, process->parent, cred->uid, cred->euid,
+                             cred->suid, cred->fsuid, cred->gid, cred->egid, cred->sgid, cred->fsgid, GUEST_FD_LIMIT,
+                             task->id, process->pgid, process->sid);
+    if (!failed) failed = text_append(&text, "Groups:\t");
+    for (uint32_t index = 0; !failed && index < cred->ngroups && index < KERNEL_CRED_GROUPS; ++index)
+        failed = text_append(&text, "%u ", cred->groups[index]);
+    if (!failed)
+        failed = text_append(&text, "\nCapInh:\t%016llx\nCapPrm:\t%016llx\nCapEff:\t%016llx\nCapBnd:\t%016llx\n"
+                                    "CapAmb:\t%016llx\nNoNewPrivs:\t%u\n",
+                             (unsigned long long)cred->cap_inheritable, (unsigned long long)cred->cap_permitted,
+                             (unsigned long long)cred->cap_effective, (unsigned long long)cred->cap_bounding,
+                             (unsigned long long)cred->cap_ambient, (unsigned)cred->no_new_privs);
     if (!failed && target->own) failed = text_append(&text, "VmSize:\t65536 kB\nVmRSS:\t16384 kB\n");
     if (!failed) failed = text_append(&text, "Threads:\t%d\n", target->view.threads);
     return text_finish(&text, failed, length);
@@ -641,9 +653,7 @@ static int procfs_stat(void *instance, KernelFsNode dir, const char *relative, i
     char path[KERNEL_PATH_MAX];
     int error = kernel_generated_path(dir, relative, path, sizeof(path));
     if (error) return error;
-    memset(out, 0, sizeof(*out));
-    out->uid = guest_effective_uid();
-    out->gid = guest_effective_gid();
+    memset(out, 0, sizeof(*out)); // root's, but a process's own files (below)
     out->blksize = 4096;
     if (!*path) return directory_stat(out, 1000, 0040555u, 2), 0;
     if (!strcmp(path, "net")) return directory_stat(out, 1200, 0040555u, 2), 0;
@@ -662,6 +672,9 @@ static int procfs_stat(void *instance, KernelFsNode dir, const char *relative, i
     }
     int32_t id = target.view.task.id;
     const char *sub = target.sub;
+    // A process's files are its effective user's, as Linux's (task_dump_owner).
+    out->uid = target.view.task.cred.euid;
+    out->gid = target.view.task.cred.egid;
     if (!*sub) {
         int link = nofollow && (!strcmp(path, "self") || !strcmp(path, "thread-self"));
         return directory_stat(out, link ? 1100 : process_ino(id, INO_DIRECTORY), link ? 0120777u : 0040555u,

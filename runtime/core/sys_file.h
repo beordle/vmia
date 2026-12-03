@@ -48,5 +48,7 @@ int kernel_files_load(KernelFiles *files, const char *path, unsigned char **data
                       GuestFileDescription **file);
 // The same of an open file: a program a host was handed open rather than by path.
 int kernel_file_load(GuestFileDescription *file, unsigned char **data, size_t *size);
+// The stat of an open file, as fstat reports it.
+int kernel_file_stat(GuestFileDescription *file, KernelStat *out);
 
 #endif

@@ -5,6 +5,7 @@
 #include "../../core/file_lock.h"
 #include "../../core/fs/kernfs.h"
 #include "../../core/guest.h"
+#include "../../core/owner.h"
 #include "../../core/snapshot.h"
 #include "../../core/sys_signal.h"
 #include "../../core/task.h"
@@ -12,11 +13,14 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/time.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 #ifdef __linux__
 #include <sys/sysmacros.h>
@@ -205,8 +209,8 @@ void host_stat_to_kernel(const struct stat *host, KernelStat *out) {
         .ino = (uint64_t)host->st_ino,
         .nlink = (uint64_t)host->st_nlink,
         .mode = (uint32_t)host->st_mode,
-        .uid = host->st_uid == getuid() ? guest_effective_uid() : 0,
-        .gid = host->st_gid == getgid() ? guest_effective_gid() : 0,
+        .uid = host->st_uid == getuid() ? kernel_identity()->uid : 0,
+        .gid = host->st_gid == getgid() ? kernel_identity()->gid : 0,
         .rdev = (uint64_t)host->st_rdev,
         .size = (int64_t)host->st_size,
         .blksize = (int64_t)host->st_blksize,
@@ -229,10 +233,166 @@ void host_stat_to_kernel(const struct stat *host, KernelStat *out) {
     };
 }
 
+// ---- Owners (core/owner.h) ------------------------------------------------------------------------
+//
+// The owner of a host file that the guest gave it is in the file's KERNEL_OWNER_XATTR attribute;
+// a file without one is the standard user's. Linux and macOS keep user attributes on regular
+// files and directories; a symbolic link or a special file has none.
+
+// ELFRUN_TEST_HOOKS=owner-unsupported: the host file system keeps no attributes, for the tests of
+// what a chown does there.
+static int owner_unsupported(void) {
+    static int known = -1;
+    if (known < 0) {
+        const char *hooks = getenv("ELFRUN_TEST_HOOKS");
+        known = hooks && strstr(hooks, "owner-unsupported") != NULL;
+    }
+    return known;
+}
+
+static int no_attribute(int error) {
+#ifdef ENOATTR
+    if (error == ENOATTR) return 1;
+#endif
+    return error == ENODATA || error == ENOTSUP || error == EOPNOTSUPP || error == EPERM || error == ENOENT;
+}
+
+// A file named by directory `dir` and `name` (".": the directory itself), or by `fd` alone when
+// `dir` is -1, as the host's path calls take it. Linux names it through /proc/self/fd, which also
+// reaches a descriptor opened with O_PATH.
+typedef struct {
+    char path[KERNEL_PATH_MAX + 64];
+    int nofollow;
+} OwnerName;
+
+static int owner_name(int dir, const char *name, int nofollow, OwnerName *out) {
+    out->nofollow = nofollow;
+#ifdef __linux__
+    int length = strcmp(name, ".") ? snprintf(out->path, sizeof(out->path), "/proc/self/fd/%d/%s", dir, name)
+                                   : snprintf(out->path, sizeof(out->path), "/proc/self/fd/%d", dir);
+    if (!strcmp(name, ".")) out->nofollow = 0; // the magic link is the directory
+#else
+    char directory[PATH_MAX];
+    if (fcntl(dir, F_GETPATH, directory)) return -linux_errno_from_posix(errno);
+    int length = strcmp(name, ".") ? snprintf(out->path, sizeof(out->path), "%s/%s", directory, name)
+                                   : snprintf(out->path, sizeof(out->path), "%s", directory);
+#endif
+    return length < 0 || (size_t)length >= sizeof(out->path) ? -LINUX_ENAMETOOLONG : 0;
+}
+
+static ssize_t get_attribute(const OwnerName *file, void *value, size_t size) {
+#ifdef __APPLE__
+    return getxattr(file->path, KERNEL_OWNER_XATTR, value, size, 0, file->nofollow ? XATTR_NOFOLLOW : 0);
+#else
+    return file->nofollow ? lgetxattr(file->path, KERNEL_OWNER_XATTR, value, size)
+                          : getxattr(file->path, KERNEL_OWNER_XATTR, value, size);
+#endif
+}
+
+static int set_attribute(const OwnerName *file, const void *value, size_t size) {
+#ifdef __APPLE__
+    return setxattr(file->path, KERNEL_OWNER_XATTR, value, size, 0, file->nofollow ? XATTR_NOFOLLOW : 0);
+#else
+    return file->nofollow ? lsetxattr(file->path, KERNEL_OWNER_XATTR, value, size, 0)
+                          : setxattr(file->path, KERNEL_OWNER_XATTR, value, size, 0);
+#endif
+}
+
+static int remove_attribute(const OwnerName *file) {
+#ifdef __APPLE__
+    return removexattr(file->path, KERNEL_OWNER_XATTR, file->nofollow ? XATTR_NOFOLLOW : 0);
+#else
+    return file->nofollow ? lremovexattr(file->path, KERNEL_OWNER_XATTR) : removexattr(file->path, KERNEL_OWNER_XATTR);
+#endif
+}
+
+// The host refuses the attribute of a file its user owns without read (or write) permission:
+// core/ allowed the guest, so the owner's bit is lent for the call.
+static int lend_permission(const OwnerName *file, mode_t bit, mode_t *restore) {
+    struct stat status;
+    if ((file->nofollow ? lstat(file->path, &status) : stat(file->path, &status)) || status.st_uid != geteuid() ||
+        S_ISLNK(status.st_mode) || (status.st_mode & bit))
+        return 0;
+    *restore = status.st_mode & 07777;
+    return !chmod(file->path, *restore | bit);
+}
+
+static int read_owner(const OwnerName *file, KernelOwner *out) {
+    if (owner_unsupported()) return 0;
+    unsigned char bytes[KERNEL_OWNER_SIZE];
+    ssize_t size = get_attribute(file, bytes, sizeof(bytes));
+    mode_t restore;
+    if (size < 0 && errno == EACCES && lend_permission(file, S_IRUSR, &restore)) {
+        size = get_attribute(file, bytes, sizeof(bytes));
+        int saved = errno;
+        (void)chmod(file->path, restore);
+        errno = saved;
+    }
+    if (size < 0) return no_attribute(errno) ? 0 : -linux_errno_from_posix(errno);
+    return kernel_owner_decode(bytes, (size_t)size, out) ? 0 : 1;
+}
+
+static int write_owner(const OwnerName *file, const KernelOwner *owner) {
+    if (owner_unsupported()) return owner ? -LINUX_EPERM : 0;
+    unsigned char bytes[KERNEL_OWNER_SIZE];
+    if (owner) kernel_owner_encode(owner, bytes);
+    int result = owner ? set_attribute(file, bytes, sizeof(bytes)) : remove_attribute(file);
+    mode_t restore;
+    if (result && errno == EACCES && lend_permission(file, S_IWUSR, &restore)) {
+        result = owner ? set_attribute(file, bytes, sizeof(bytes)) : remove_attribute(file);
+        int saved = errno;
+        (void)chmod(file->path, restore);
+        errno = saved;
+    }
+    if (!result || (!owner && no_attribute(errno))) return 0;
+    // A host file system without user attributes cannot record another owner.
+    return errno == ENOTSUP || errno == EOPNOTSUPP || errno == EPERM ? -LINUX_EPERM : -linux_errno_from_posix(errno);
+}
+
+static int keeps_owner(mode_t mode) { return S_ISREG(mode) || S_ISDIR(mode); }
+
+void host_owner_apply_at(int dir, const char *name, int nofollow, KernelStat *status) {
+    OwnerName file;
+    KernelOwner owner;
+    if (keeps_owner((mode_t)status->mode) && !owner_name(dir, name, nofollow, &file) && read_owner(&file, &owner) > 0)
+        kernel_owner_apply(status, &owner);
+}
+
+int host_owner_chown_at(int dir, const char *name, int nofollow, uint32_t uid, uint32_t gid, uint32_t mode) {
+    int itself = !strcmp(name, "."); // `dir` is the file, open
+    struct stat status;
+    if (itself ? fstat(dir, &status) : fstatat(dir, name, &status, nofollow ? AT_SYMLINK_NOFOLLOW : 0))
+        return -linux_errno_from_posix(errno);
+    KernelOwner owner;
+    int needed = kernel_owner_record(uid, gid, mode, 0, &owner);
+    // A symbolic link keeps no owner: it stays the standard user's, as Linux's chown of a link
+    // would succeed.
+    if (S_ISLNK(status.st_mode)) return 0;
+    if (!keeps_owner(status.st_mode)) return needed ? -LINUX_EPERM : 0;
+    OwnerName file;
+    int error = owner_name(dir, name, nofollow, &file);
+    if (!error) error = write_owner(&file, needed ? &owner : NULL);
+    if (!error && (status.st_mode & 07777) != (mode & 07777) &&
+        (itself ? fchmod(dir, (mode_t)(mode & 07777)) : fchmodat(dir, name, (mode_t)(mode & 07777), 0)))
+        error = -linux_errno_from_posix(errno);
+    return error;
+}
+
+void host_owner_chmod_at(int dir, const char *name, int nofollow, uint32_t mode) {
+    OwnerName file;
+    KernelOwner owner;
+    if (owner_name(dir, name, nofollow, &file) || read_owner(&file, &owner) <= 0) return;
+    // The record holds the bits the host may drop (set-ID); it changes with the mode.
+    int needed = kernel_owner_record(owner.uid, owner.gid, mode, 0, &owner);
+    (void)write_owner(&file, needed ? &owner : NULL);
+}
+
 static int file_stat(void *object, KernelStat *out) {
+    int fd = ((HostFile *)object)->fd;
     struct stat host;
-    if (fstat(((HostFile *)object)->fd, &host)) return (int)result_of(-1);
+    if (fstat(fd, &host)) return (int)result_of(-1);
     host_stat_to_kernel(&host, out);
+    host_owner_apply_at(fd, ".", 0, out);
     return 0;
 }
 
@@ -272,7 +432,14 @@ static int file_fsync(void *object, int data_only) {
 }
 
 static int file_chmod(void *object, uint32_t mode) {
-    return (int)result_of(fchmod(((HostFile *)object)->fd, (mode_t)(mode & 07777)));
+    int fd = ((HostFile *)object)->fd;
+    if (fchmod(fd, (mode_t)(mode & 07777))) return (int)result_of(-1);
+    host_owner_chmod_at(fd, ".", 0, mode);
+    return 0;
+}
+
+static int file_chown(void *object, uint32_t uid, uint32_t gid, uint32_t mode) {
+    return host_owner_chown_at(((HostFile *)object)->fd, ".", 0, uid, gid, mode);
 }
 
 void host_times_from_kernel(const KernelTimespec times[2], struct timespec out[2]) {
@@ -511,6 +678,7 @@ const KernelFileOps host_file_ops = {
     .statfs = file_statfs,
     .fsync = file_fsync,
     .chmod = file_chmod,
+    .chown = file_chown,
     .utimens = file_utimens,
     .flock = file_flock,
     .lock = file_lock,

@@ -51,9 +51,9 @@
     X86(readlink, 89, FD, BLOCK)                                                       \
     X86(chmod, 90, FD, BLOCK)                                                          \
     BOTH(fchmod, 91, 52, FD, BLOCK)                                                    \
-    X86(chown, 92, NONE, 0)                                                        \
-    BOTH(fchown, 93, 55, NONE, 0)                                                  \
-    X86(lchown, 94, NONE, 0)                                                       \
+    X86(chown, 92, FD, BLOCK)                                                      \
+    BOTH(fchown, 93, 55, FD, BLOCK)                                                \
+    X86(lchown, 94, FD, BLOCK)                                                     \
     BOTH(umask, 95, 166, FD, 0)                                                    \
     X86(utime, 132, FD, BLOCK)                                                     \
     X86(mknod, 133, FD, BLOCK)                                                         \
@@ -85,7 +85,7 @@
     BOTH(openat, 257, 56, FD, BLOCK)                                                   \
     BOTH(mkdirat, 258, 34, FD, BLOCK)                                                  \
     BOTH(mknodat, 259, 33, FD, BLOCK)                                                  \
-    BOTH(fchownat, 260, 54, NONE, 0)                                               \
+    BOTH(fchownat, 260, 54, FD, BLOCK)                                             \
     X86(futimesat, 261, FD, BLOCK)                                                 \
     BOTH(newfstatat, 262, 79, FD, BLOCK)                                               \
     BOTH(unlinkat, 263, 35, FD, BLOCK)                                                 \
@@ -173,8 +173,8 @@
     BOTH(set_tid_address, 218, 96, MMR, 0)                                         \
     BOTH(set_robust_list, 273, 99, MMR, 0)                                         \
     BOTH(get_robust_list, 274, 100, MMR, 0)                                        \
-    A64(capget, 90, MMR, 0)                                                        \
-    A64(capset, 91, MMR, 0)                                                        \
+    BOTH(capget, 125, 90, MMR, 0)                                                  \
+    BOTH(capset, 126, 91, MMR, 0)                                                  \
     BOTH(getpid, 39, 172, NONE, 0)                                                 \
     BOTH(getppid, 110, 173, NONE, 0)                                               \
     BOTH(gettid, 186, 178, NONE, 0)                                                \
@@ -190,9 +190,11 @@
     BOTH(geteuid, 107, 175, NONE, 0)                                               \
     BOTH(getegid, 108, 177, NONE, 0)                                               \
     BOTH(setreuid, 113, 145, NONE, 0)                                              \
-    X86(setregid, 114, NONE, 0)                                                    \
+    BOTH(setregid, 114, 143, NONE, 0)                                              \
+    BOTH(setfsuid, 122, 151, NONE, 0)                                              \
+    BOTH(setfsgid, 123, 152, NONE, 0)                                              \
     BOTH(getgroups, 115, 158, MMR, 0)                                              \
-    BOTH(setgroups, 116, 159, NONE, 0)                                             \
+    BOTH(setgroups, 116, 159, MMR, 0)                                              \
     BOTH(setresuid, 117, 147, NONE, 0)                                             \
     BOTH(getresuid, 118, 148, MMR, 0)                                              \
     BOTH(setresgid, 119, 149, NONE, 0)                                             \

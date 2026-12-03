@@ -18,6 +18,7 @@
 #include "../abi/x86_64/context.h"
 #include "../core/abi_wire.h"
 #include "../core/clock.h"
+#include "../core/cred.h"
 #include "../core/epoll.h"
 #include "../core/errno_map.h"
 #include "../core/exec_hooks.h"
@@ -1947,6 +1948,9 @@ int windows_run_worker(const WindowsWorkerOptions *options) {
     worker.trace = options->trace && !strcmp(options->trace, "1");
     linux_trace_set_mask(linux_trace_parse_env(options->trace));
     worker.stats = options->stats;
+    // The instance's identity, which its process table keeps for the processes it starts.
+    if (kernel_identity_setup(options->user, options->allow_setuid ? "1" : NULL))
+        return reject("--user takes UID or UID:GID");
     const char *setting_error = configure_egress(options->egress, options->dns);
     if (!setting_error) setting_error = configure_engine(options);
     if (setting_error) return reject(setting_error);

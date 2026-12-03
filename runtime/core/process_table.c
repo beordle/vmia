@@ -22,7 +22,7 @@ enum {
 };
 
 _Static_assert((KERNEL_PID_SLOTS & SLOT_MASK) == 0, "KERNEL_PID_SLOTS is a power of two");
-_Static_assert(sizeof(KernelPidRecord) == 104, "the record layout is part of the snapshot format");
+_Static_assert(sizeof(KernelPidRecord) == 320, "the record layout is part of the snapshot format");
 _Static_assert(sizeof(KernelPidProgram) == 8 + KERNEL_PID_EXE + KERNEL_PID_CMDLINE, "so is the program's");
 
 typedef struct {
@@ -186,7 +186,7 @@ static void notice_parent(KernelPidTable *records, Notices *notices, int32_t par
     if (code == CLD_STOPPED || code == CLD_CONTINUED) notice->signal = LINUX_SIGCHLD;
     notice->info = (LinuxSignalfdSiginfo){
         .ssi_signo = (uint32_t)notice->signal, .ssi_code = code, .ssi_pid = (uint32_t)child->id,
-        .ssi_uid = child->uid, .ssi_status = value,
+        .ssi_uid = child->cred.uid, .ssi_status = value,
         .ssi_utime = child->user_ns / 10000000, .ssi_stime = child->system_ns / 10000000, // clock ticks
     };
 }
@@ -233,7 +233,7 @@ int32_t kernel_ptable_add_process(KernelProcessTable *table, int32_t pid, int32_
             record->pgid = parent->pgid;
             record->sid = parent->sid;
             record->terminal = parent->terminal;
-            record->uid = parent->uid;
+            record->cred = parent->cred;
             memcpy(record->comm, parent->comm, sizeof(record->comm));
             *program_of(records, record) = *program_of(records, parent);
         }
@@ -252,7 +252,7 @@ int32_t kernel_ptable_add_thread(KernelProcessTable *table, int32_t tgid, int64_
     if (tid > 0 && !record) tid = -LINUX_EAGAIN;
     if (record)
         *record = (KernelPidRecord){.id = tid, .tgid = tgid, .state = KERNEL_PID_RUNNING, .kind = KERNEL_PID_THREAD,
-                                    .host = process->host, .host_thread = host_thread, .uid = process->uid,
+                                    .host = process->host, .host_thread = host_thread, .cred = process->cred,
                                     .start_ns = (uint64_t)kernel_clock_monotonic_ns()};
     if (record) memcpy(record->comm, process->comm, sizeof(record->comm));
     unlock(table);
@@ -348,7 +348,10 @@ int32_t kernel_ptable_exec(KernelProcessTable *table, int32_t pid, int32_t tid, 
     KernelPidRecord *process = live_process(records, pid);
     if (process) {
         KernelPidRecord *thread = tid != pid ? find(records, tid) : NULL;
-        if (thread && thread->tgid == pid) process->host_thread = thread->host_thread;
+        if (thread && thread->tgid == pid) {
+            process->host_thread = thread->host_thread;
+            process->cred = thread->cred; // the thread's, which the process's first thread is now
+        }
         remove_threads(records, pid);
         process->flags |= KERNEL_PID_EXECED;
         __atomic_store_n(&process->robust_list, 0, __ATOMIC_RELAXED); // the old program's
@@ -624,12 +627,41 @@ void kernel_ptable_each_robust_list(const KernelProcessTable *table, int32_t pid
     }
 }
 
+// ---- Credentials --------------------------------------------------------------------------------
+
+int kernel_ptable_set_cred(KernelProcessTable *table, int32_t id, const KernelCredentials *cred) {
+    lock(table);
+    KernelPidRecord *record = find(table->records, id);
+    if (record) record->cred = *cred;
+    unlock(table);
+    return record ? 0 : -LINUX_ESRCH;
+}
+
+void kernel_ptable_set_identity(KernelProcessTable *table, const KernelIdentity *identity) {
+    KernelPidTable *records = table->records;
+    lock(table);
+    records->standard_uid = identity->uid;
+    records->standard_gid = identity->gid;
+    if (identity->allow_setuid) records->flags |= KERNEL_PID_TABLE_SETUID;
+    else records->flags &= ~(uint32_t)KERNEL_PID_TABLE_SETUID;
+    unlock(table);
+}
+
+void kernel_ptable_identity(const KernelProcessTable *table, KernelIdentity *out) {
+    const KernelPidTable *records = table->records;
+    *out = (KernelIdentity){.uid = records->standard_uid, .gid = records->standard_gid,
+                            .allow_setuid = (records->flags & KERNEL_PID_TABLE_SETUID) != 0};
+}
+
 // ---- Signals ------------------------------------------------------------------------------------
 
-static KernelSignalTarget target_of(const KernelPidRecord *record) {
+static KernelSignalTarget target_of(KernelPidTable *records, const KernelPidRecord *record) {
+    const KernelPidRecord *process = record->kind == KERNEL_PID_THREAD ? find_process(records, record->tgid) : record;
     return (KernelSignalTarget){.id = record->id, .host = record->host, .host_thread = record->host_thread,
                                 .zombie = record->state == KERNEL_PID_ZOMBIE ||
-                                          (record->flags & KERNEL_PID_HOST_GONE)};
+                                          (record->flags & KERNEL_PID_HOST_GONE),
+                                .uid = record->cred.uid, .suid = record->cred.suid,
+                                .sid = process ? process->sid : 0, .tgid = process ? process->id : record->id};
 }
 
 int kernel_ptable_kill_targets(KernelProcessTable *table, int32_t caller_id, int32_t pid, KernelSignalTarget *out,
@@ -641,7 +673,7 @@ int kernel_ptable_kill_targets(KernelProcessTable *table, int32_t caller_id, int
         // A thread's id names its process, as Linux's kill does.
         KernelPidRecord *record = find(records, pid);
         if (record && record->kind == KERNEL_PID_THREAD) record = find_process(records, record->tgid);
-        if (record && max > 0) out[count++] = target_of(record);
+        if (record && max > 0) out[count++] = target_of(records, record);
     } else {
         KernelPidRecord *caller = find_process(records, caller_id);
         int32_t group = pid == 0 ? (caller ? caller->pgid : 0) : -pid;
@@ -650,7 +682,7 @@ int kernel_ptable_kill_targets(KernelProcessTable *table, int32_t caller_id, int
             if (pid == -1 ? record->id == 1 || record->id == caller_id || record->state == KERNEL_PID_ZOMBIE
                           : record->pgid != group)
                 continue;
-            out[count++] = target_of(record);
+            out[count++] = target_of(records, record);
         }
     }
     unlock(table);
@@ -661,7 +693,7 @@ int kernel_ptable_thread_target(KernelProcessTable *table, int32_t tgid, int32_t
     lock(table);
     KernelPidRecord *record = find(table->records, tid);
     int found = record && (!tgid || record->tgid == tgid);
-    if (found) *out = target_of(record);
+    if (found) *out = target_of(table->records, record);
     unlock(table);
     return found ? 0 : -LINUX_ESRCH;
 }
@@ -680,7 +712,7 @@ static int selected(const KernelPidRecord *caller, const KernelPidRecord *child,
 static void report(const KernelPidRecord *child, int32_t status, KernelWaitResult *out) {
     int value;
     int code = status_code(status, &value);
-    *out = (KernelWaitResult){.pid = child->id, .status = status, .uid = (int32_t)child->uid, .code = code,
+    *out = (KernelWaitResult){.pid = child->id, .status = status, .uid = (int32_t)child->cred.uid, .code = code,
                               .value = value, .user_ns = child->user_ns,
                               .system_ns = child->system_ns};
 }
