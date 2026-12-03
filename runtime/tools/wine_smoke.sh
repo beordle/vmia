@@ -1,7 +1,6 @@
 #!/bin/sh
 # Runs the guest smoke test (tests/linux/smoke.c) with the Windows x64 shadow worker under wine,
-# and compares the checks that fail with the list of known failures. Then runs its instruction set
-# checks (smoke isa) on an x86-64-v2 guest CPU, as tests/linux/run.sh does with the Linux worker.
+# and compares the checks that fail with the list of known failures.
 #
 #   sh runtime/tools/wine_smoke.sh [OUT_DIR]
 #
@@ -9,8 +8,9 @@
 # the guest without an AppContainer, since wine has none. The run fails when a check fails that
 # is not in tests/windows/smoke_expected_failures.txt, or when the guest does not finish, and it
 # names the listed checks that pass now so that they can be taken off the list. It then runs the
-# smoke test's overlay checks with the root an overlay over a rootfs pack (--rootfs-writable),
-# when python3 is there to pack it.
+# smoke test's instruction set checks (smoke isa) on an x86-64-v2 guest CPU, as tests/linux/run.sh
+# does with the Linux worker, and its overlay checks with the root an overlay over a rootfs pack
+# (--rootfs-writable), when python3 is there to pack it.
 #
 # Environment:
 #   ZIG         zig executable (default: zig on PATH)
@@ -97,7 +97,6 @@ done
 for name in $(comm -23 "$out/expected" "$out/failed" | comm -23 - "$out/passed"); do
     printf 'wine smoke: %s is a known failure but did not run\n' "$name"
 done
-<<<<<<< HEAD
 # The instruction set (arch/x86_64/insn_isa.h): what x86-64-v2 lacks raises SIGILL at the
 # instruction, with the registers before it, whose handler leaves by siglongjmp or returns past it
 # with the red zone below RSP kept.
@@ -114,7 +113,6 @@ for line in 'isa avx2 sigill' 'isa bmi2 sigill' 'isa movbe sigill' 'isa avx512 s
     problems=1
 done
 
-=======
 # The root as an overlay of a tmpfs on a pack of the lower layer "smoke overlay" expects, which
 # runtime/windows/build.py packs. The checks run in one process: a fork child would start from an
 # empty tmpfs. The pack's files belong to root, as the guest is here (ELFRUN_FAKEROOT).
@@ -139,7 +137,6 @@ pack_rootfs(Path(sys.argv[2]), Path(sys.argv[3]).resolve(), (".",))' "$runtime/w
 else
     printf 'wine smoke: overlay checks skipped (no python3 to pack a rootfs)\n'
 fi
->>>>>>> claude/wonderful-gates-ph48lt
 printf 'wine smoke: %d checks passed, %d failed (%d known)\n' "$(wc -l <"$out/passed")" \
     "$(wc -l <"$out/failed")" "$(comm -12 "$out/failed" "$out/expected" | wc -l)"
 exit "$problems"
