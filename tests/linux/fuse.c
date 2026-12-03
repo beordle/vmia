@@ -594,10 +594,21 @@ static void check_passthrough(void) {
     CHECK(lseek(fd, 0, SEEK_END) == 12 && write(fd, "!", 1) == 1);
     CHECK(fstat(fd, &status) == 0 && status.st_size == 13);
     CHECK(pread(fd, text, sizeof(text), 0) == 13 && !memcmp(text, "PASSing-data!", 13));
-    // Private: the Windows worker maps a file only as a private copy (runtime/refactor/04-kernel.md).
-    void *map = mmap(NULL, 13, PROT_READ, MAP_PRIVATE, fd, 0);
+    // A private mapping: the contents as they are at mmap.
+    char *map = mmap(NULL, 13, PROT_READ, MAP_PRIVATE, fd, 0);
     CHECK(map != MAP_FAILED && !memcmp(map, "PASSing-data!", 13));
     if (map != MAP_FAILED) munmap(map, 13);
+    // A shared mapping is the backing file's pages: a later write through the fd shows in it, and
+    // a store into it is what the fd reads.
+    map = mmap(NULL, 13, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (map == MAP_FAILED) printf("FAIL client passthrough MAP_SHARED: errno %d\n", errno);
+    CHECK(map != MAP_FAILED && !memcmp(map, "PASSing-data!", 13));
+    if (map != MAP_FAILED) {
+        CHECK(pwrite(fd, "Pass", 4, 0) == 4 && !memcmp(map, "Passing-data!", 13));
+        memcpy(map, "PASS", 4);
+        CHECK(pread(fd, text, 13, 0) == 13 && !memcmp(text, "PASSing-data!", 13));
+        CHECK(munmap(map, 13) == 0);
+    }
     // Another process imports a copy of its own.
     pid_t other = fork();
     if (!other) {

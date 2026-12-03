@@ -34,9 +34,9 @@ void linux_memory_init(LinuxAddressSpace *space, size_t page_size, uint64_t low,
 void linux_memory_read_lock(LinuxAddressSpace *space);
 void linux_memory_read_unlock(LinuxAddressSpace *space);
 
-// mmap(2) with the Linux x86-64 argument layout. host_fd is the host descriptor behind args[4]
-// for a file mapping, or -1.
-int64_t linux_memory_map(LinuxAddressSpace *space, const uint64_t args[6], int host_fd);
+// mmap(2) with the Linux x86-64 argument layout. `source` is the file behind args[4] for a file
+// mapping (its host descriptor and the guest's open file), or NULL.
+int64_t linux_memory_map(LinuxAddressSpace *space, const uint64_t args[6], const MmSource *source);
 int linux_memory_unmap(LinuxAddressSpace *space, uint64_t start, uint64_t size);
 int linux_memory_protect(LinuxAddressSpace *space, uint64_t start, uint64_t size, uint64_t protection);
 int64_t linux_memory_remap(LinuxAddressSpace *space, const uint64_t args[6]);

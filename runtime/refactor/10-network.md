@@ -9,8 +9,10 @@ sees how its traffic leaves (a proxy, its credentials) or which host ports carry
 Code: `core/net/identity.h` (the identity, and `kernel_net_classify`: where an address is),
 `core/net/loopback.h` (the instance's loopback table), `core/net/egress.h` (the egress interface,
 the configured handler and its setting), `core/net/socks5.h` (the SOCKS5 client, pure),
-`core/socket.c` (where they meet the host socket). Tests: `tests/core/test_loopback.c`,
-`tests/core/test_net_identity.c`, `tests/core/test_egress.c`, `tests/core/test_socket_egress.c`,
+`core/net/dns.h` (the DNS strategies and their rules), `core/net/dns_wire.h` (DNS messages),
+`core/net/dns_map.h` (fake-ip's table of names), `core/socket.c` (where they meet the host socket).
+Tests: `tests/core/test_loopback.c`, `tests/core/test_net_identity.c`, `tests/core/test_egress.c`,
+`tests/core/test_dns.c`, `tests/core/test_socket_egress.c`, `tests/core/test_instance.c`,
 `tests/linux/loopback.c`, `tests/net/`.
 
 ## Where a destination is
@@ -55,8 +57,9 @@ policy can only act on what the socket calls see (no packet inspection, no per-s
 directly, exactly as before this change. It belongs to the instance: every process of an instance
 uses the same handler, and a fork child gets it again from the launcher's setting (Windows: the
 `PART_EGRESS` part of the fork snapshot; Linux: the child is a `fork` of the worker). State a
-handler builds up (a DNS map, say) therefore lives as long as the instance, not as one process. The
-socket keeps only its own connection state (`SocketEgress` on the `SocketObject`).
+handler builds up (fake-ip's names) is the instance's, in memory all its processes share
+(`Instance.dns_map`), and lives as long as the instance, not as one process. The socket keeps only
+its own connection state (`SocketEgress` on the `SocketObject`).
 
 The handler is consulted:
 
@@ -64,7 +67,7 @@ The handler is consulted:
 | --- | --- | --- |
 | `connect` of a TCP socket | `KERNEL_EGRESS_STREAM` | each `connect` |
 | `sendto`, `sendmsg` of a UDP socket | `KERNEL_EGRESS_DATAGRAM` | each datagram with an address |
-| `connect` of a UDP socket | `KERNEL_EGRESS_DATAGRAM` | sets the route its later `send`s use |
+| `connect` of a UDP socket | `KERNEL_EGRESS_DATAGRAM` | sets the route its later `send`s use; to port 53 with a DNS hook, each query instead (DNS) |
 
 It is not consulted for destinations that are not outside (above: loopback, the unspecified
 addresses, the guest's own address and the gateway), for `AF_UNIX` sockets, nor for `bind`, `listen`
@@ -188,38 +191,141 @@ a port the instance publishes (Loopback).
 
 ## DNS
 
-`KernelEgress.dns_query` is the hook. Every UDP datagram a guest sends to port 53 reaches it first,
-including one to a loopback name server (a `127.0.0.53` stub in `resolv.conf`) and one on a socket
-the handler would send directly. It answers in one of three ways:
+There is no resolver in the runtime and no stack to put one in. DNS is controlled where every
+other destination is, at the socket calls: a query is a message to port 53, and the kernel sees it
+on its way out.
 
-- with a reply, which the socket receives as if the name server had sent it (the next `recvfrom`
-  returns it from `server`; the socket polls readable);
-- with 0: the datagram is routed like any other (`route`, then direct, proxy or refuse);
-- with a negative errno, which the send fails with.
+### The hook
 
-A query over TCP (`connect` to port 53) is routed by `route` like any connection.
+`KernelEgress.dns_query` sees every query first, before any route:
 
-The interface does not prescribe how names are resolved. The hook sees the queries; `route` sees
-every destination and may rewrite it to a name; the proxy connection carries an address or a name.
-Strategies that fit this shape, interchangeably, and none of which is built in:
+- each UDP datagram to port 53, also one to a loopback name server (a `127.0.0.53` stub in
+  `resolv.conf`) and one on a socket the handler would send directly. A UDP `connect` to port 53 is
+  not routed: it records the peer, and each query the socket then sends reaches the hook;
+- each message of a TCP connection to port 53 outside (the stream answer path, below).
 
-- **Forward through the proxy.** Leave the query alone (`dns_query` returns 0) and route port 53
-  through the proxy: UDP queries over UDP ASSOCIATE, TCP queries over CONNECT, to the guest's own
-  name server or one the handler substitutes (by rewriting the destination). Resolution happens
-  where the traffic exits.
-- **DNS over HTTPS or TLS.** Answer the query from an upstream DoH/DoT resolver. The hook must not
-  block, so this needs an answer the handler already has or an asynchronous completion (a later
-  extension of the hook: the socket already queues answers).
-- **Static hosts map, allow and deny lists.** Answer known names from a table, `NXDOMAIN` or
-  `REFUSED` for denied ones, and let the rest through.
-- **Real addresses with an address-to-name memo.** Let the query resolve normally, read the answer
-  on its way back, and remember which name each address came from; `route` then decides by name
-  for a later `connect` to that address, and may hand the proxy the name.
-- **Synthetic addresses.** Answer each name with an address from a reserved pool and remember the
-  pair; `route` maps the address back to the name, and the proxy resolves it.
+It gets the message, how it came (`KernelEgressDns.transport`) and the name server the guest asked,
+and returns a `KernelEgressDnsVerdict`:
 
-The memo and the pool are instance state, held by the handler, so every process of the instance
-agrees on them.
+| Verdict | What happens |
+| --- | --- |
+| `PASS` | the query is routed as any message to that server (`route`: direct, proxy or refuse) |
+| `ANSWER` | `answer[0..size)` is the reply: the socket receives it from the server the guest asked (the next `recvfrom`; the socket polls readable), or reads it framed on the TCP stream |
+| `FORWARD` | the query goes to `server` along `route`, over `transport`: by UDP (directly, or by the socket's UDP association), or by a TCP exchange of its own (directly, or by a SOCKS5 CONNECT). The guest receives the reply from its own server |
+| `DROP` | nothing is sent and nothing comes back (not a query at all) |
+
+A negative errno fails the send. A UDP query forwarded to another server is answered by that one;
+the socket remembers which server stands in for which (`EgressStandIn`, the last four), and a reply
+from the stand-in comes to the guest from the server it asked, past the filter of a connected
+socket. A query forwarded over TCP is a whole exchange, waited for with the process locks dropped
+(5 seconds a step); when the query came over UDP its reply is cut to the client's UDP size (with TC
+set, so that it asks again over TCP); a failed exchange is answered `SERVFAIL`.
+
+### The stream answer path
+
+When the handler has a DNS hook, a TCP `connect` to port 53 of an outside address is not routed:
+it succeeds at once, and the guest socket's host socket becomes one end of a host stream pair
+(`socketpair` on POSIX, a connection over the host's loopback on Windows), put in its place as
+`loopback_leave` does (`replace_handle`); the kernel keeps the other end (`SocketEgress.replies`).
+What the guest writes is taken apart into messages by their 2-byte length; each goes to the hook
+(`transport` `STREAM`), and its reply, framed alike, is written to the other end, where the guest
+reads it. A message the hook passes or forwards is exchanged with the server over TCP (above).
+Reads, readiness and close are the pair's own. `getpeername` is the server the guest asked;
+`getsockname` is `10.0.2.15` with port 0, since no host port carries the connection.
+
+### Strategies and the rule chain
+
+The configured handler (`kernel_egress_parse`) has a DNS hook, which applies rules
+(`core/net/dns.h`) to each query. The rules know no particular strategy: a strategy
+(`KernelDnsStrategy`) takes a parsed query (name, type, class, id) and decides one of four things
+(`KernelDnsVerdict`):
+
+- **answer**: records of the type asked (none: no data of that type);
+- **forward**: as it is, by the route (`PASS`), through the proxy or from the host;
+- **rewrite**: ask for another name (a CNAME chain in the answer, at most 8 deep), or ask another
+  name server;
+- **refuse**: `NXDOMAIN` or `REFUSED` (`SERVFAIL` when a strategy cannot answer).
+
+Rules compose strategies as an ordered chain: each matches names and query types and names a
+strategy; the first that matches decides; a query no rule matches goes on as it is. Built in:
+
+| Rule | Strategy |
+| --- | --- |
+| `fake-ip[:POOL[,POOL6]]` | an address of `POOL` (default `198.18.0.0/15`, RFC 2544's benchmark network) for each name, and of `POOL6` for AAAA when given; no data of other types. TTL 60 |
+| `answer:ADDRESS[,ADDRESS]...` | these addresses (A for IPv4, AAAA for IPv6), TTL 300 |
+| `ADDRESS NAME...` | a hosts-file line: `answer` for each name; later lines for a name add addresses |
+| `nodata`, `nxdomain`, `refuse` | no records; no such name; `REFUSED` |
+| `forward` | as it is, routed as any datagram |
+| `remote[:SERVER]` | through the egress handler's SOCKS5 server, to `SERVER` or the guest's own |
+| `direct[:SERVER]` | from the host, to `SERVER` or the guest's own, never through the proxy |
+| `alias:NAME` | `NAME`'s answer, behind a CNAME |
+
+`SERVER` is `IPV4[:PORT]` or `[IPV6][:PORT]` (port 53 by default), then `/udp` (the default: UDP
+ASSOCIATE through a proxy) or `/tcp` (a TCP connection, through a proxy by CONNECT). A query that
+came over TCP goes on over TCP. A new strategy is a new entry of `kernel_dns_strategies`.
+
+DNS messages are read and written in one place, `core/net/dns_wire.h`: bounds-checked throughout,
+a name at most 255 bytes on the wire with labels of at most 63, and every compression pointer
+pointing before the place it is read at, so no message can make the reader loop or overrun. A
+malformed query is answered `FORMERR`, another opcode `NOTIMP`, a response is dropped, and a class
+other than IN is passed on. A UDP reply larger than the client's size (512, or its EDNS size) is
+cut to the question with TC set.
+
+### fake-ip
+
+fake-ip answers each name with an address of a reserved pool and keeps the pair in the instance's
+table (`core/net/dns_map.h`): one index per name, the IPv4 address the IPv4 pool's base plus the
+index, the IPv6 address likewise. `route` maps a connection to such an address back to the name and
+hands the proxy the name (SOCKS ATYP 3), which the proxy resolves; the guest goes on seeing the
+fake address. An address of the pool that no name has (any more) is refused, `EHOSTUNREACH`. So
+fake-ip needs egress through a SOCKS5 server (the setting is refused otherwise), as does `remote`.
+
+The table holds 4096 names; when it is full, the name used longest ago gives its index up. It is
+instance state, plain memory without pointers, so it lives in `KernelInstanceShared` beside the
+process table and the loopback table, with a lock word of its own (`dns_lock`), taken as the
+loopback table's is (`kernel_ptable_lock_word`: taken over from a holder whose host process is
+gone). Every process of the instance, also one that is a host process of its own, therefore agrees
+on every name. A snapshot keeps the table (`SNAPSHOT_DNS_MAP`, 11-snapshot.md); a restore needs the
+same pools and refuses otherwise.
+
+The rules are configuration, an immutable value every process reads alike; what fake-ip gave out is
+the table's, which the rules do not hold. So the rules can be replaced as a whole later (from the
+instance's control channel, the broker) while every mapping a guest may still use stays.
+
+### Audit
+
+`KernelEgressConfig.audit` is an optional callback: it sees each query with its decision (the name,
+the type, the strategy's keyword, where it was sent, the addresses answered) and each routed
+connection (its destination, the name a fake address stands for, the action). It runs in the
+system call, with the process locks held, and must not block.
+
+### Configuration
+
+The rules are a setting of their own beside the egress setting, rather than part of it: what names
+become is orthogonal to where traffic goes (the same rules serve a proxy or none); the rules hold
+no secret, while the egress setting is wiped from memory for its credentials; and they may be long,
+so they can come from a file. Without the setting nothing changes: no query is intercepted, and the
+handler is what the egress setting alone makes. Changing that is one setting.
+
+```
+'*.ads.example nxdomain; .corp.example direct:10.0.0.53; fake-ip'
+'blocked.test nxdomain
+ .test fake-ip:198.18.0.0/16      # anything under .test
+ type=AAAA nodata
+ 192.0.2.7 printer printer.lan'
+rules:/path/to/dns.rules
+```
+
+Statements are separated by newlines or `;`, `#` starts a comment, a statement is
+`[PATTERN] [type=TYPE[,TYPE]...] ACTION[:ARGUMENT]` or a hosts line. A pattern is a name, `.SUFFIX`
+(the name and every name below it), a glob with `*` and `?`, or none (`*`): every name. A rule that
+is wrong stops the worker with its line (status 125).
+
+- Linux worker: `ELFRUN_DNS`; the worker reads `rules:FILE` itself.
+- Windows launcher: `elfrun run --dns RULES`; the launcher reads `rules:FILE` and passes the text in
+  the options section, since the sandboxed worker cannot open it. A fork child gets the rules again
+  (`PART_DNS`).
+- macOS: not wired (the egress setting is not either).
 
 ## Loopback
 
@@ -354,8 +460,8 @@ reports `10.0.2.15` as its own address, with the host's port, whatever host addr
 (an IPv6 one reports `::`, since eth0 has no IPv6 address). Its peer is the real destination.
 
 DNS is consistent with the hook: the name servers of `resolv.conf` are outside addresses, so a
-query to them is an ordinary UDP datagram to port 53, which reaches `KernelEgress.dns_query` first
-and is then routed like any other. A guest that names a loopback name server reaches it too, and
+query to them is an ordinary message to port 53, which reaches `KernelEgress.dns_query` first and,
+left alone, is routed like any other. A guest that names a loopback name server reaches it too, and
 the hook sees that query before the instance's loopback does; left alone, it goes to the instance's
 socket on that port, or is dropped when there is none.
 
@@ -367,7 +473,9 @@ restore. The rule for when sockets are carried across a restore: a proxied TCP s
 association makes a new one on its next proxied datagram. Today no worker carries sockets across a
 restore: a Windows fork child's sockets are closed (`90-known-defects.md`, threads and processes),
 and a Linux fork child shares the parent's host sockets, so a proxied connection simply continues.
-The handler itself is instance state and comes back with the instance.
+The handler itself comes back from the worker's settings. fake-ip's table is in the snapshot
+(`SNAPSHOT_DNS_MAP`): a guest that holds fake addresses connects to them after a restore as before,
+and the restoring worker must have the same fake-ip pools.
 
 ## Limits
 
@@ -398,8 +506,6 @@ Egress:
   be of a family the socket can reach.
 - UDP associations are made synchronously (above). FRAG ≠ 0 datagrams are dropped.
 - A failed proxied TCP connection replaces the host socket; options set before are lost.
-- The DNS hook sees UDP queries only; a TCP query cannot be answered locally yet, only routed.
-- The configured handler has no `dns_query`; the hook is the extension point.
 - The Linux worker has no `AF_UNIX` sockets (its `GuestSockets` has no `local_path`).
 - macOS is not wired: its event layer (kqueue, `macos/`) waits on host descriptors without
   `guest_socket_poll`, so readiness would not follow the handshake. It needs the same two calls
@@ -410,3 +516,22 @@ Egress:
   use a server on another address, or the engine-test build, which runs without a container.
 - The credentials live in the worker's memory, which an in-process engine shares with the guest
   (above).
+
+DNS:
+
+- The hook must not block: a query the rules send on (remote, direct) waits for its reply over TCP
+  with the locks dropped, or goes out over UDP and comes back as any datagram; an asynchronous
+  upstream (DNS over HTTPS) has no strategy yet.
+- The stream answer path answers TCP connections to port 53 only when the handler has a DNS hook;
+  its host socket is a stream pair, so TCP socket options (`TCP_NODELAY`, keepalive) on it are the
+  pair's and may fail on POSIX hosts (`EOPNOTSUPP`).
+- A UDP query forwarded to another server remembers the last four stand-ins per socket; a reply
+  from a fifth comes from that server's own address.
+- `remote` without a server sends to the guest's own name server (`8.8.8.8`, `1.1.1.1`) through the
+  proxy, which must reach it.
+- fake-ip holds 4096 names; a name that gives up its index leaves a guest that kept its address
+  unable to reach it (`EHOSTUNREACH`). Fake addresses are IPv4 unless a pool for IPv6 is given.
+- The rules are fixed for the instance's life; replacing them at runtime (the broker) is designed
+  for (the rules hold no state) but not built.
+- The audit callback is a core interface; no launcher sets one yet.
+- macOS and the Windows ARM64 worker take no DNS setting (they take no egress setting either).

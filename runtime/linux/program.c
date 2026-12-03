@@ -11,7 +11,8 @@
 
 void linux_program_release(LinuxPreparedProgram *prepared) {
     kernel_program_release(&prepared->program);
-    for (size_t i = 0; i < 2; ++i) guest_code_image_release(&prepared->images[i]);
+    for (size_t i = 0; i < sizeof(prepared->images) / sizeof(prepared->images[0]); ++i)
+        guest_code_image_release(&prepared->images[i]);
     *prepared = (LinuxPreparedProgram){0};
 }
 
@@ -64,13 +65,17 @@ static uint64_t image_end(const LinuxAddressSpace *space, const ElfImage *image,
     return (last.start.value + last.size + bias + mask) & ~mask;
 }
 
-static int64_t install_vdso(LinuxAddressSpace *space) {
+// The vDSO, a one-page image, which `image` describes for the engines.
+static int64_t install_vdso(LinuxAddressSpace *space, GuestCodeImage *image) {
     size_t page = space->memory.page_size;
     int64_t address = linux_memory_reserve(space, 0, page, 0);
     if (address < 0) return address;
-    if (guest_vdso_build((void *)(uintptr_t)address, page, GUEST_X86_64, GUEST_VDSO_X86_SYSCALL)) return -LINUX_ENOMEM;
+    void *vdso = (void *)(uintptr_t)address;
+    if (guest_vdso_build(vdso, page, GUEST_X86_64, GUEST_VDSO_X86_SYSCALL)) return -LINUX_ENOMEM;
     int error = linux_memory_protect(space, (uint64_t)address, page, PROT_READ | PROT_EXEC);
-    return error ? error : address;
+    if (error) return error;
+    guest_vdso_code_image((GuestAddress){(uint64_t)address}, page, image);
+    return address;
 }
 
 int linux_program_install(LinuxAddressSpace *space, LinuxPreparedProgram *prepared, const GuestCpuAux *cpu,
@@ -101,8 +106,9 @@ int linux_program_install(LinuxAddressSpace *space, LinuxPreparedProgram *prepar
     out->image_count = (size_t)count;
     if (count == 2) interpreter_base.value = prepared->images[1].start;
 
-    int64_t vdso = install_vdso(space);
+    int64_t vdso = install_vdso(space, &prepared->images[out->image_count]);
     if (vdso < 0) return (int)vdso;
+    if (prepared->images[out->image_count].entry_count) ++out->image_count;
     unsigned char random[16];
     if (getrandom(random, sizeof(random), 0) != sizeof(random)) return -LINUX_EIO;
     GuestAddress sp;

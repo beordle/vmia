@@ -428,11 +428,13 @@ INTERRUPT with `EAGAIN` gets it again; one that answers `ENOSYS` gets no more in
 `-ENODEV`. A reply with a positive or out-of-range error, or a short reply where a fixed struct is
 required, is `-EIO` to the caller, as Linux. `/sys/fs/fuse/connections/N/abort` is out of scope.
 
-**mmap of FUSE files today.** The Linux worker maps only files with a host descriptor (else
-`ENODEV`): of a FUSE file, a passthrough open, which maps its backing file
-(`KernelFileOps.host_file`, `guest_resource_host_file`). Windows copies the bytes for a private
-mapping (for a passthrough open, read from the backing file); a shared mapping of a passthrough
-open is not served yet (see 90-known-defects.md). The design adds, in core's mmap path and for every file
+**mmap of FUSE files today.** Of a FUSE file, only a passthrough open is mapped (else
+`ENODEV`): both workers find its backing file through `KernelFileOps.host_file`
+(`guest_resource_host_file`). The Linux worker maps that file's descriptor, private or shared;
+the Windows worker copies the bytes for a private mapping (read from the backing file) and maps
+a shared one as a view of the backing file's section (windows/image.c `map_shared_file`,
+04-kernel.md "Windows 的共享文件映射"), so a write through the fd shows in the mapping and a
+store into it is what the fd reads (`tests/linux/fuse.c`, both workers). The design adds, in core's mmap path and for every file
 without a host mapping (tmpfs too, not FUSE-specific): `MAP_PRIVATE` and read-only `MAP_SHARED`
 are served by reading the file into an anonymous mapping (a snapshot of the contents at mmap
 time); writable `MAP_SHARED` answers `ENODEV`. With a page cache, shared mappings become

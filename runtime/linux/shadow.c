@@ -1,8 +1,9 @@
 // The x86-64 engine on a Linux x86-64 host (linux/engine.h): the host side of
 // engine/shadow/x86_64.h, in either of its modes (LinuxEngineConfig.mode): the shadow engine,
-// and the AOT engine, which translates the program and its interpreter before they start
-// (x86_shadow_translate_image), with translated images kept in the host's content cache
-// (host/posix/content_cache.h).
+// and the AOT engine, which translates each image whole ahead of time (x86_shadow_translate_image):
+// the program, its interpreter and the vDSO before it starts, and each library the guest maps
+// when the thread that maps it leaves the kernel (ExecHooks.image_mapped), with translated images
+// kept in the host's content cache (host/posix/content_cache.h).
 //
 // Translated code reaches the thread's X86ThreadState through the GS base, which points to the
 // thread's LinuxGuestThread (its `self` and `engine_state` fields). The FS base stays the host's:
