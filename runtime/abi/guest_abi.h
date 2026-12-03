@@ -58,7 +58,17 @@ typedef struct GuestAbi {
     // rt_sigreturn: `regs` as the frame at its stack pointer saved them, with the mask and the
     // alternate stack it saved. 0 or -EFAULT.
     int (*signal_frame_pop)(const GuestMemory *memory, GuestContext *regs, uint64_t *mask, LinuxStackT *altstack);
+    // Snapshots (core/snapshot.h): the registers as a record that does not depend on the host,
+    // little-endian, with the vector state in the architecture's own layout rather than the host
+    // CPU's (refactor/11-snapshot.md). encode returns the record's size, and writes it only when
+    // that is at most `capacity` (GUEST_CONTEXT_RECORD_MAX always is). decode fills `regs`, whose
+    // vector storage is the engine's, and returns 0 or a negative Linux errno: -LINUX_EINVAL for a
+    // record it cannot read, -LINUX_ENOTSUP for state this host cannot hold.
+    size_t (*context_encode)(const GuestContext *regs, unsigned char *out, size_t capacity);
+    int (*context_decode)(GuestContext *regs, const unsigned char *in, size_t size);
 } GuestAbi;
+
+enum { GUEST_CONTEXT_RECORD_MAX = 4096 };
 
 // Whether a host whose pages are `host_page` bytes can run guests of `abi`: its pages must divide
 // the guest's, so that each guest page is whole host pages that map, unmap and change protection

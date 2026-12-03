@@ -1,7 +1,30 @@
 # FUSE inside the guest
 
-Status: design, not implemented. This document settles the model, the module boundaries and
-the per-host needs before any code is written.
+Status: implemented on the Linux worker and the Windows x64 worker, with the amendments below;
+what is still missing is listed in 90-known-defects.md ("FUSE"). Tests: `tests/core/test_channel.c`,
+`tests/core/test_fuse_conn.c`, and the guest end-to-end test `tests/linux/fuse.c` (run by
+`tests/linux/run.sh` and `tools/wine_smoke.sh`).
+
+Amendments made while implementing (they override the sections below where they differ):
+
+1. **Handle import is an `Instance` member**, `int (*import_handle)(Instance *, int32_t
+   from_guest_pid, int64_t handle, int64_t *out)`, which the instance broker (13-broker.md)
+   serves. No worker reopens `/proc/<pid>/fd/<n>`, calls `pidfd_getfd` or `DuplicateHandle` for
+   FUSE. While the member is NULL (every worker today) INIT does not offer `FUSE_PASSTHROUGH` and
+   `FUSE_DEV_IOC_BACKING_OPEN` answers `EOPNOTSUPP`, so libfuse serves the I/O itself (section 9).
+2. **The payload pool is transient.** The message bytes are a type of their own
+   (`KernelChannelPayloads`), attached beside the records and kept last in `KernelInstanceShared`.
+   No snapshot ever saves them (section 10).
+3. **Readiness across processes is the channel's**, not FUSE's: the hook is `wake_receivers` in
+   `core/channel.c` (section 4, "Readiness").
+4. **Capacities** are named constants in `core/instance_limits.h`, each failing with Linux's errno
+   for that resource (section 4, "Capacities").
+5. **One fan-out for a dead process**: `kernel_instance_process_gone(Instance *, int64_t host, int
+   status, uint64_t user_ns, uint64_t system_ns)` (core/instance.h) ends the process in the table,
+   then lets the channels drop its holds and messages, then the FUSE open files it held. Workers
+   call it instead of `kernel_ptable_host_exited`.
+6. **Snapshots refuse** while the instance has a runtime mount, with a message that names it
+   (section 10).
 
 Goal: an unmodified Linux FUSE daemon (libfuse3 high-level or low-level, go-fuse, rclone, sshfs,
 s3fs) runs as an ordinary guest process, opens `/dev/fuse`, mounts with `mount(2)`, and serves a
@@ -98,11 +121,12 @@ holder whose host process died can be subtracted without its cooperation:
   serves); `close` subtracts.
 - **Daemon death** is "the daemon-side holder count reaches zero". It is reached either by the
   last close, or by the generic host-death report: where a worker learns that a guest process's
-  host process is gone (`kernel_ptable_host_exited` on Linux in the reaper, `windows/children.c`
-  on Windows), it calls a new core entry `kernel_instance_process_gone(instance, pid)` instead of
-  the bare table call. That entry ends the process in the table and drops every channel hold and
-  every waiting message of that pid. This is the only worker change for death, and it is not
-  FUSE code: AF_UNIX and SysV queues get the same cleanup for free.
+  host process is gone (the reaper on Linux, `windows/children.c` on Windows), it calls the core
+  entry `kernel_instance_process_gone(instance, host, status, user_ns, system_ns)` instead of the
+  bare table call. That entry ends the process in the table, drops every channel hold and every
+  waiting message of that pid, and gives back its holds of FUSE open files (RELEASE when it held
+  the last). This is the only worker change for death, and it is not FUSE code: AF_UNIX and SysV
+  queues get the same cleanup for free.
 - **Abort** marks the channel aborted, completes every queued and in-flight call with
   `-ENOTCONN`, and wakes every waiter. Afterwards every FUSE operation on the mount answers
   `ENOTCONN` (Linux's behaviour), until `umount`.
@@ -185,6 +209,41 @@ typedef struct {
 The area lock is held only while records change, never across a copy of a large payload into
 guest memory and never across a wait. Payload copies happen with the slot owned (TAKEN by the
 receiver or not yet QUEUED by the caller), outside the lock.
+
+### Readiness
+
+A blocking receive sleeps on the channel's event word, so a request from any process wakes it.
+Every change a receiver waits for goes through `wake_receivers` (core/channel.c): it bumps the
+word and notifies the host process of every holder. That is the hook for `poll`/`epoll` across
+processes: a poller sleeps on its own process's `KernelThreadBlocker`, which only that process can
+signal, so a host must also carry the notification to the holder's pollers (a thread per process
+that waits on the words of the channels it holds and calls the channel's listener, or a poll that
+also waits on the word through `futex_waitv`). Until then the listener (`kernel_channel_listen`)
+wakes pollers for requests from the receiver's own process only; FUSE daemons read with blocking
+reads.
+
+### Capacities
+
+All in `core/instance_limits.h`; each limit fails with the errno Linux gives when its own resource
+of that kind runs out:
+
+| Constant | Value | When reached |
+| --- | --- | --- |
+| `KERNEL_CHANNELS` | 16 | `open("/dev/fuse")`'s mount: `ENFILE` |
+| `KERNEL_CHANNEL_SLOTS` | 64 | callers wait for a free slot (never an error) |
+| `KERNEL_CHANNEL_HOLDERS` | 16 | fork or CLONE of a `/dev/fuse` description: `ENFILE` |
+| `KERNEL_CHANNEL_SLOT_WAITERS` | 16 | more waiting processes yield instead of sleeping |
+| `KERNEL_CHANNEL_DATA`, `KERNEL_CHANNEL_PAYLOAD` | 128 KiB, + 4 KiB | `max_write`, `max_read`; a larger message: `EMSGSIZE` |
+| `KERNEL_CHANNEL_USER` | 1 KiB | the connection record (a static assertion) |
+| `KERNEL_FUSE_FILES` | 256 | open of a FUSE file: `ENFILE` |
+| `KERNEL_FUSE_FILE_HOLDERS` | 8 | processes sharing one open file through fork: the child's descriptor closes, `ENFILE` |
+| `KERNEL_FUSE_BACKING` | 16 | `FUSE_DEV_IOC_BACKING_OPEN`: `ENOMEM` |
+| `KERNEL_RUNTIME_MOUNTS` | 8 | `mount(2)`: `ENOSPC` |
+
+The open files of FUSE mounts are not in the connection record but in `KernelFuseShared` beside
+the channel area (fh, offset, holders per process), so that fork shares them as Linux shares an
+open file description and RELEASE goes once, posted without a waiter
+(`kernel_channel_post`).
 
 ### Size limits
 
@@ -430,17 +489,28 @@ connection's backing table records `{id, owner guest pid, owner host process, ho
 a client that opens with passthrough imports the handle once into its own process, then wraps it
 as an ordinary host file (`host/posix/host_file.c` or `windows/host_file.c`) behind the FUSE
 file's `KernelFileOps`: read, write, `pread`, `pwrite`, `fsync` and mmap go straight to the host,
-with no daemon round trip and no copy through the channel. That needs one new generic host
-primitive, beside `alive`: `int64_t import(void *context, int64_t host_process, int64_t handle)`
-(Linux: `pidfd_open` + `pidfd_getfd`, falling back to opening `/proc/<pid>/fd/<n>`; Windows:
-`DuplicateHandle` from the owner). It is also what SCM_RIGHTS will need. Only a backing file that
-is a host file can be registered (`KernelFileOps` gains `host_handle(obj)`, which host files
-answer); a kernel object (tmpfs, pipe) answers `EOPNOTSUPP` from BACKING_OPEN, and the daemon
-falls back to normal I/O. Implemented in the first cut if the import primitive works on both the
-Linux worker and under wine; otherwise BACKING_OPEN answers `EOPNOTSUPP` (libfuse then serves the
-file normally) and this section is the plan.
+with no daemon round trip and no copy through the channel. The import is the instance's, not a
+host primitive of each worker: `Instance.import_handle(instance, from_guest_pid, handle, &out)`,
+served by the instance broker (13-broker.md), which is also what SCM_RIGHTS will need. Workers do
+not reopen `/proc/<pid>/fd/<n>`, call `pidfd_getfd` or `DuplicateHandle` themselves. Only a
+backing file that is a host file can be registered (a descriptor of kind `GUEST_FILE_NATIVE`); a
+kernel object (tmpfs, pipe) answers `EOPNOTSUPP` from BACKING_OPEN, as Linux answers for a file
+without `read_iter`; a connection whose daemon did not take passthrough up answers `EPERM`.
 
-## 10. Snapshot (for the snapshot work; nothing implemented here)
+State: the member is NULL on every worker, so INIT does not offer `FUSE_PASSTHROUGH`,
+BACKING_OPEN answers `EOPNOTSUPP` and libfuse serves the file's I/O itself
+(`tests/linux/fuse.c` checks this, and checks passthrough instead once a broker offers it). The
+connection side (offer, backing table, ids, `ENOMEM` past `KERNEL_FUSE_BACKING`) is implemented
+and tested with a stub import (`tests/core/test_fuse_conn.c`); an OPEN reply's `backing_id` is
+recorded, and wrapping the imported handle as the open file is the broker's step.
+
+## 10. Snapshot
+
+Implemented: `core/snapshot.c` refuses while the instance's mount space holds a record ("a fuse
+file system is mounted at PATH: mounts made at run time, and the daemons that serve them, are not
+saved; unmount it first"), and a FUSE file system's `KernelFsOps.snapshot` refuses as tmpfs's
+does; a `/dev/fuse` descriptor has no snapshot either. `tests/linux/run.sh` checks the refusal.
+What follows is the plan for saving a connection.
 
 Everything shared is pointer-free: the channel area, the connection records inside it, the
 mount space. Process-local state (attached file systems, nodes, caches) is rebuilt after
@@ -461,7 +531,14 @@ At freeze time a FUSE connection needs:
 4. Waiters' `sender_host` and holders' host ids are host identities and must be re-mapped through
    the restored process table; passthrough backing handles must be re-imported.
 
-## 11. Tests (planned)
+## 11. Tests
+
+Done: `tests/core/test_channel.c` (the list's first item, with real processes for a holder's
+death), `tests/core/test_fuse_conn.c` (INIT, requests, ENOSYS cache, notifications, open file
+records and a dead holder, umount, abort, passthrough with and without `import_handle`, and the
+mount table), and `tests/linux/fuse.c` (read, write, list, stat, rename, links, a client in another
+process, daemon kill → `ENOTCONN`, umount → `ENODEV`, and the snapshot refusal), on the Linux worker
+with both engines and under wine. The plan as it was written:
 
 - `tests/core/test_channel.c`: call/receive/reply, priorities, one-way, withdraw on EINTR, abort
   completes calls with ENOTCONN, a dead holder's death, slot exhaustion; with real forked
@@ -494,5 +571,5 @@ At freeze time a FUSE connection needs:
   (no instance-shared memory there yet).
 - Blocking `poll`/`epoll` on `/dev/fuse` across processes: readiness (`poll_mask`) is exact, but a
   daemon sleeping in `epoll_wait` is woken by a request only when the client is in the same
-  process; libfuse, go-fuse and rclone read `/dev/fuse` with blocking reads on worker threads, so
-  this is a documented gap until the host can wake another process's poller.
+  process; libfuse, go-fuse and rclone read `/dev/fuse` with blocking reads on worker threads.
+  The hook is in the channel (section 4, "Readiness").

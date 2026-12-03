@@ -1,5 +1,6 @@
 #include "guest.h"
 #include "abi_wire.h"
+#include "clock.h"
 #include "errno_map.h"
 #include "instance.h"
 #include "net/identity.h"
@@ -445,6 +446,12 @@ int64_t linux_clock_operation(const GuestMemory *memory, GuestOperation op, cons
     int64_t value[2];
     int error = sample(clock, op == GUEST_CLOCK_GETRES, value);
     if (error) return error;
+    if (op == GUEST_CLOCK_GETTIME && kernel_clock_is_monotonic(clock) && kernel_clock_offset_ns()) {
+        // The host sampled its own clock; the guest's runs ahead of it by the offset (core/clock.h).
+        int64_t ns = value[0] * 1000000000 + value[1] + kernel_clock_offset_ns();
+        value[0] = ns / 1000000000;
+        value[1] = ns % 1000000000;
+    }
     uint64_t output = timespec ? args[1] : args[0];
     size_t bytes = op == GUEST_TIME ? sizeof(value[0]) : sizeof(value);
     if (op == GUEST_GETTIMEOFDAY) value[1] /= 1000;
@@ -768,6 +775,14 @@ static int64_t sysinfo_guest(const GuestMemory *memory, uint64_t address) {
 }
 
 static char guest_comm_name[16] = "vmia";
+
+void kernel_comm_get(char out[16]) { memcpy(out, guest_comm_name, sizeof(guest_comm_name)); }
+
+void kernel_comm_set(const char *name) {
+    size_t i = 0;
+    for (; i < 15 && name[i]; ++i) guest_comm_name[i] = name[i];
+    guest_comm_name[i] = '\0';
+}
 
 static int64_t prctl_guest(const GuestMemory *memory, const uint64_t args[6]) {
     int opt = (int)(uint32_t)args[0];

@@ -1,4 +1,5 @@
 #include "vdso.h"
+#include "clock.h"
 #include "elf_format.h"
 
 #include <stdatomic.h>
@@ -250,8 +251,11 @@ void guest_vdso_set_clock(void *page, uint64_t freq_hz, uint64_t base_cnt,
     vvar->mult = mult;
     vvar->shift = VDSO_CLOCK_SHIFT;
     vvar->mono_base_cnt = base_cnt;
-    vvar->mono_base_ns = mono_ns;
-    vvar->rt_offset_ns = (int64_t)rt_ns - (int64_t)mono_ns;
+    // The guest's monotonic clock runs ahead of the host's by the offset (core/clock.h); the
+    // realtime clock is the host's.
+    uint64_t guest_mono_ns = mono_ns + (uint64_t)kernel_clock_offset_ns();
+    vvar->mono_base_ns = guest_mono_ns;
+    vvar->rt_offset_ns = (int64_t)rt_ns - (int64_t)guest_mono_ns;
     vvar->freq_hz = freq_hz;
     vvar->enabled = 1;
     atomic_thread_fence(memory_order_release);

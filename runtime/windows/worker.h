@@ -20,6 +20,7 @@ typedef struct {
     HANDLE replacement;            // the ELF a guest execve of replacement_path runs
     const char *replacement_path;  // "" when there is no replacement
     HANDLE rootfs;                 // read-only Linux root file system pack (core/fs/imagefs.h)
+    int rootfs_writable;           // the pack is the lower layer of an overlay over a tmpfs (core/fs/overlayfs.h)
     size_t argc;
     char **argv;                   // the guest's argv; argv[0] is the name it was started by
     size_t envc;

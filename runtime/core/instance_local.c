@@ -101,11 +101,11 @@ void kernel_local_instance_destroy(KernelLocalInstance *local) {
     kernel_mutex_destroy(&local->lock);
 }
 
-int32_t kernel_instance_process_gone(Instance *instance, int64_t host, int status, uint64_t user_ns,
-                                     uint64_t system_ns) {
-    if (!instance || !instance->processes) return 0;
+void kernel_instance_process_gone(Instance *instance, int64_t host, int status, uint64_t user_ns,
+                                  uint64_t system_ns) {
+    if (!instance || !instance->processes) return;
     int32_t pid = kernel_ptable_host_exited(instance->processes, host, status, user_ns, system_ns);
-    if (pid > 0 && instance->channels) kernel_channel_process_gone(instance->channels, pid, host);
-    if (pid > 0) kernel_fuse_process_gone(instance, pid);
-    return pid;
+    if (pid <= 0) return;
+    if (instance->channels) kernel_channel_process_gone(instance->channels, pid, host);
+    kernel_fuse_process_gone(instance, pid);
 }

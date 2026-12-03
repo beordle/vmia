@@ -111,8 +111,9 @@ int64_t kernel_fuse_conn_read(KernelFuseConn *conn, void *buffer, size_t capacit
 int64_t kernel_fuse_conn_write(KernelFuseConn *conn, const void *buffer, size_t length);
 int kernel_fuse_conn_ready(KernelFuseConn *conn);
 // FUSE_DEV_IOC_BACKING_OPEN of a host file whose handle in the calling process is `handle`: the
-// backing id, or -EOPNOTSUPP when passthrough was not agreed (it is offered only when the
-// instance can import handles, Instance.import_handle), -ENOMEM when the table is full.
+// backing id, or -EOPNOTSUPP when the instance cannot import handles (Instance.import_handle:
+// passthrough is not offered at all), -EPERM when the daemon did not agree to it, -ENOMEM when
+// the table is full. BACKING_CLOSE: 0, -EPERM likewise, -ENOENT for an id not registered.
 int kernel_fuse_backing_open(KernelFuseConn *conn, int64_t handle);
 int kernel_fuse_backing_close(KernelFuseConn *conn, int32_t id);
 

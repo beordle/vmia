@@ -7,8 +7,9 @@
 // is seen by all, also by those that existed before it. A process's KernelFiles (core/fs.h)
 // holds the mounts the worker made at start, which every process of an instance has alike, and
 // the mounts made at run time come from this table, which belongs to the instance
-// (KSCOPE_INSTANCE, in KernelInstanceShared). It is plain memory without pointers, so it is part of
-// the snapshot; a process builds its own file system objects from the records
+// (KSCOPE_INSTANCE, in KernelInstanceShared). It is plain memory without pointers; a snapshot
+// refuses while it holds a record (core/snapshot.c). A process builds its own file system objects
+// from the records
 // (KernelFsType.attach) whenever the table's generation moved since it last looked
 // (kernel_files_sync).
 //
@@ -75,6 +76,8 @@ int64_t kernel_mount_space_add(struct Instance *instance, const KernelMountRecor
 int kernel_mount_space_remove(struct Instance *instance, const char *prefix, KernelMountRecord *out);
 // The record mounted at `prefix`: 0 or -EINVAL.
 int kernel_mount_space_find(struct Instance *instance, const char *prefix, KernelMountRecord *out);
+// Some record of the table, when it has any (a snapshot refuses then): 0 or -ENOENT.
+int kernel_mount_space_any(struct Instance *instance, KernelMountRecord *out);
 
 // Brings `files` up to date with the instance's mount namespace: attaches the records it has not
 // seen, and takes away the mounts whose records are gone. Cheap when nothing changed.

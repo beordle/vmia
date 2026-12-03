@@ -171,6 +171,9 @@ int64_t linux_clock_operation(const GuestMemory *memory, GuestOperation op, cons
 unsigned linux_trace_parse_env(const char *env_value);
 void linux_trace_set_mask(unsigned mask);
 unsigned linux_trace_mask(void);
+// The process's name (prctl PR_SET_NAME, /proc/self/comm), NUL-terminated in 16 bytes.
+void kernel_comm_get(char out[16]);
+void kernel_comm_set(const char *name);
 uint32_t guest_effective_uid(void);
 uint32_t guest_effective_gid(void);
 const char *linux_syscall_name(GuestMachine machine, uint64_t number, unsigned *category);

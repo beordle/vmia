@@ -33,6 +33,16 @@ int64_t kernel_clone_task(KernelTask *task, const KernelCloneArgs *request, int 
                           int64_t (*create)(KernelTask *task, int kind, const uint64_t args[6], void *context),
                           void *context);
 
+// execve, once the new program is known to be loadable: every other thread of the process ends,
+// as Linux's de_thread ends them. Each is marked exiting, gets SIGKILL and is interrupted
+// (kernel_signal_end_others), and the host ends it where it next reaches the kernel: a system
+// call's entry or end (the dispatcher returns GUEST_EXIT_THREAD for it), or a safe point of its
+// engine. Meanwhile `task` lets go of its locks (kernel_block_begin) and waits for each to leave
+// the thread list (kernel_task_unlink), interrupting the ones left again now and then; it holds
+// its locks again on return. 0 once `task` is the only thread, or -EINTR when another thread's
+// execve ends `task` first: the dispatcher then ends it.
+int kernel_exec_end_threads(KernelTask *task);
+
 // execve went past the point of no return in `task`: the process runs `program` now, and the
 // thread is its first one, whose tid is the pid.
 void kernel_process_exec(KernelTask *task, const char *program);

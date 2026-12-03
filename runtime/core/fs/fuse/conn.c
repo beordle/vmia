@@ -175,7 +175,7 @@ int64_t kernel_fuse_conn_write(KernelFuseConn *conn, const void *buffer, size_t 
 int kernel_fuse_backing_open(KernelFuseConn *conn, int64_t handle) {
     kernel_channel_lock(conn->channels);
     KernelFuseConnRecord *record = record_of(conn);
-    int result = -LINUX_EOPNOTSUPP;
+    int result = !conn->instance->import_handle ? -LINUX_EOPNOTSUPP : -LINUX_EPERM;
     if (record && record->passthrough && conn->instance->import_handle) {
         result = -LINUX_ENOMEM;
         for (unsigned i = 0; i < KERNEL_FUSE_BACKING; ++i) {
@@ -193,8 +193,8 @@ int kernel_fuse_backing_open(KernelFuseConn *conn, int64_t handle) {
 int kernel_fuse_backing_close(KernelFuseConn *conn, int32_t id) {
     kernel_channel_lock(conn->channels);
     KernelFuseConnRecord *record = record_of(conn);
-    int result = -LINUX_ENOENT;
-    for (unsigned i = 0; record && id > 0 && i < KERNEL_FUSE_BACKING; ++i)
+    int result = record && record->passthrough ? -LINUX_ENOENT : -LINUX_EPERM;
+    for (unsigned i = 0; record && record->passthrough && id > 0 && i < KERNEL_FUSE_BACKING; ++i)
         if (record->backing[i].id == id) {
             record->backing[i] = (KernelFuseBacking){0};
             result = 0;

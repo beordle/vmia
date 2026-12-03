@@ -120,8 +120,8 @@ static void interrupt_thread(KernelTask *task, void *context) {
 static void post_to_thread(KernelTask *task, void *context) {
     Posting *posting = context;
     if (posting->result != -LINUX_ESRCH || windows_thread_tid(task) != posting->tid) return;
+    // The kernel interrupts the thread when it may take the signal (HostThread.interrupt).
     posting->result = kernel_signal_post(posting->process, task, HOST_SIGNAL_THREAD, posting->info);
-    windows_thread_interrupt(task);
 }
 
 static int64_t post(Posting posting) {
@@ -158,7 +158,10 @@ int64_t windows_signal_post_to(int64_t host, const LinuxSignalfdSiginfo *info) {
     return post_to_mailbox(host, info);
 }
 
-static const HostThread host_thread = {.wait_signal = wait_signal, .signal_posted = signal_posted};
+// The kernel interrupts threads of the process list (KernelProcess.tasks) for the signals it
+// passes on to them and for execve, which ends them (core/sys_process.h).
+static const HostThread host_thread = {
+    .wait_signal = wait_signal, .signal_posted = signal_posted, .interrupt = windows_thread_interrupt};
 static const HostProc host_proc = {.default_action = default_action, .send_signal = send_signal};
 static const Host host = {.thread = &host_thread, .proc = &host_proc};
 

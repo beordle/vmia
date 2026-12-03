@@ -154,7 +154,6 @@ static void abort_locked(KernelChannels *channels, KernelChannel *channel, uint3
     KernelChannelArea *area = channels->area;
     channel->state = KERNEL_CHANNEL_ABORTED;
     if (!channel->shut_error) channel->shut_error = shut_error;
-    int freed = 0;
     for (unsigned index = 0; index < KERNEL_CHANNEL_SLOTS; ++index) {
         KernelChannelSlot *slot = &area->slots[index];
         if (slot->channel != handle) continue;
@@ -163,7 +162,6 @@ static void abort_locked(KernelChannels *channels, KernelChannel *channel, uint3
         case KERNEL_SLOT_TAKEN:
             if (slot->one_way || slot->abandoned) {
                 slot->state = KERNEL_SLOT_FREE;
-                freed = 1;
             } else {
                 slot->state = KERNEL_SLOT_REPLIED;
                 slot->error = -LINUX_ENOTCONN;
@@ -174,7 +172,6 @@ static void abort_locked(KernelChannels *channels, KernelChannel *channel, uint3
         default: break; // FILLING, TAKING and REPLYING finish and look again
         }
     }
-    (void)freed;
     wake_slot_waiters(wakeups, area); // freed slots, and waits on the user's record
     wake_receivers(wakeups, channel, handle);
 }

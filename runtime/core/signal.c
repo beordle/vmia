@@ -177,3 +177,14 @@ void kernel_signal_queue_clear(KernelSignalQueue *queue) {
     memset(queue, 0, sizeof(*queue));
 }
 
+void kernel_signal_queue_each(const KernelSignalQueue *queue,
+                              void (*each)(void *context, uint64_t order, const LinuxSignalfdSiginfo *info),
+                              void *context) {
+    for (size_t index = 0; index < 64; ++index)
+        if (atomic_load(&queue->slot[index].state) == ENTRY_PENDING)
+            each(context, queue->slot[index].order, &queue->slot[index].info);
+    for (size_t index = 0; index < KERNEL_SIGNAL_QUEUE_EXTRA; ++index)
+        if (atomic_load(&queue->extra[index].state) == ENTRY_PENDING)
+            each(context, queue->extra[index].order, &queue->extra[index].info);
+}
+

@@ -11,10 +11,12 @@
 // the same area serves anything that needs request/reply or one-way messages between guest
 // processes that did not inherit a host channel from each other.
 //
-// Storage. The records (KernelChannelArea) are fixed-size and hold no pointers; they are part of
-// the instance's snapshot. The message bytes (KernelChannelPayloads) are transient: a snapshot
-// never saves them, because freezing drains or requeues every message first (12-fuse.md, section
-// 10), so the struct keeps them last, after every record.
+// Storage. The records (KernelChannelArea) are fixed-size and hold no pointers, so they can be
+// saved as bytes. The message bytes (KernelChannelPayloads) are a region of their own, attached
+// beside the records (kernel_channels_attach) and kept last in KernelInstanceShared: they are
+// transient, and no snapshot ever saves them, because freezing drains or requeues every message
+// first (12-fuse.md, section 10). Today's snapshot saves neither: it refuses while the instance
+// has a runtime mount, whose connection is a channel (core/snapshot.c).
 //
 // Locking and sleeping. One lock word guards the records, taken with kernel_ptable_lock_word, so
 // a process that died holding it does not wedge the instance; it is never held across a copy of
@@ -29,11 +31,19 @@
 //
 // Readiness. kernel_channel_ready says whether a receive would not sleep. A receiving process
 // that sleeps in poll or epoll rather than in receive is woken through its listener
-// (kernel_channel_listen) when the message comes from a thread of its own process. Waking a poll
-// of another process needs one more host step: the host's poll must also wait on the channel's
-// event word (KernelChannel.event), which every enqueue bumps and notifies. Until a host does
-// that, a receiver in another process notices new messages only by receiving (FUSE daemons read
-// /dev/fuse with blocking reads, which do sleep on the word).
+// (kernel_channel_listen) when the message comes from a thread of its own process.
+//
+// Readiness across processes: the hook is wake_receivers (channel.c). Every change a receiver
+// waits for (a message queued, an abort, a shut) bumps the channel's event word
+// (KernelChannel.event) and notifies the host process of every holder through
+// KernelProcessTableHost.notify, with the lock released. A blocking receive sleeps on that word,
+// so it is woken from any process. A poll or epoll in a holder's process sleeps on its own
+// KernelThreadBlocker, which another process cannot signal: waking it needs the host's notify to
+// reach that process's pollers as well (a host thread per process that sleeps on the event words
+// of the channels the process holds and calls its listener, or a poll that also waits on the
+// word, as futex_waitv can). No host does that yet, so such a poll learns of a message from
+// another process only at its next look (refactor/90-known-defects.md). FUSE daemons (libfuse,
+// go-fuse, rclone) read /dev/fuse with blocking reads.
 //
 // Every operation returns a value, or a negative Linux errno.
 

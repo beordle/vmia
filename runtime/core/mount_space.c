@@ -92,6 +92,16 @@ int kernel_mount_space_find(struct Instance *instance, const char *prefix, Kerne
     return record ? 0 : -LINUX_EINVAL;
 }
 
+int kernel_mount_space_any(struct Instance *instance, KernelMountRecord *out) {
+    if (lock(instance)) return -LINUX_ENOENT;
+    const KernelMountRecord *found = NULL;
+    for (unsigned i = 0; i < KERNEL_RUNTIME_MOUNTS && !found; ++i)
+        if (instance->mounts->records[i].id) found = &instance->mounts->records[i];
+    if (found) *out = *found;
+    unlock(instance);
+    return found ? 0 : -LINUX_ENOENT;
+}
+
 // ---- A process's view ---------------------------------------------------------------------------
 
 // Takes entry `index` out of the table: its file system is given back to its type.

@@ -1238,6 +1238,16 @@ static int fuse_access(void *instance, KernelFsNode dir, const char *path, int n
     return result == -LINUX_ENOSYS ? 0 : result < 0 ? (int)result : 0; // as Linux: no ACCESS grants
 }
 
+// A FUSE file system's files are its daemon's, served over a connection that a snapshot does not
+// record (core/snapshot.c refuses while the instance has a runtime mount at all; this answers for
+// one lazily unmounted that a working directory still holds).
+static int fuse_snapshot(void *instance, KernelFsSnapshot *out) {
+    (void)instance;
+    strcpy(out->kind, "fuse");
+    snprintf(out->identity, sizeof(out->identity), "a FUSE file system, whose files its daemon serves");
+    return -LINUX_ENOTSUP;
+}
+
 static const KernelFsOps fuse_ops = {
     .open = fuse_open,
     .stat = fuse_stat,
@@ -1260,6 +1270,7 @@ static const KernelFsOps fuse_ops = {
     .listxattr = fuse_listxattr,
     .removexattr = fuse_removexattr,
     .access = fuse_access,
+    .snapshot = fuse_snapshot,
 };
 
 // ---- Mount options ------------------------------------------------------------------------------

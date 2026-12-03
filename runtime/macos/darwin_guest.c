@@ -424,7 +424,9 @@ static int local_socket_path(enum GuestLocalOperation op, int socket, const char
         KernelPath resolved;
         if (path[0] == '@') {
             error = rootfs_call(task.broker, &request, &reply, &file);
-        } else if ((error = kernel_path_resolve(&task.kernel_files, KERNEL_AT_FDCWD, path, 0, &resolved))) {
+        } else if ((error = kernel_path_resolve(&task.kernel_files, KERNEL_AT_FDCWD, path,
+                                                op == GUEST_LOCAL_BIND ? KERNEL_PATH_ENTRY : KERNEL_PATH_FOLLOW,
+                                                &resolved))) {
             error = rootfs_host_error(error);
         } else {
             const ProxyFs *fs = resolved.mount->ops == &proxy_fs_ops ? resolved.mount->fs : NULL;
@@ -1141,7 +1143,8 @@ static int sysv_open_backing(size_t total_size) {
     int fd = -1;
     if (task.broker >= 0) {
         KernelPath path;
-        int error = kernel_path_resolve(&task.kernel_files, KERNEL_AT_FDCWD, "/tmp/.vmia-sysvipc", 0, &path);
+        int error = kernel_path_resolve(&task.kernel_files, KERNEL_AT_FDCWD, "/tmp/.vmia-sysvipc", KERNEL_PATH_FOLLOW,
+                                        &path);
         if (error) return error;
         KernelOpened opened = {0};
         const KernelMount *mount = path.mount;

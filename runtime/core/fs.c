@@ -147,6 +147,206 @@ static int absolute_path(const KernelMount *mount, KernelFsNode node, char *out,
     return 0;
 }
 
+// ---- Path resolution ---------------------------------------------------------------------------
+//
+// The walk keeps where it is as a directory `sub` below `node` of `mount`, with that directory's
+// guest path, by which it finds the mounts it enters. `sub` holds only components it has seen to
+// be directories, so dropping its last one is what ".." does there. Only above `node` does ".."
+// ask the file system (describe), and only at a mount's root does it leave the mount.
+
+typedef struct {
+    KernelFiles *files;
+    const KernelMount *mount;
+    KernelFsNode node;
+    int owned;   // node is released with the walk
+    int lexical; // the file system cannot be asked (no stat, or a missing directory on the way)
+    char sub[KERNEL_PATH_MAX];      // relative to node, "" for node itself
+    char absolute[KERNEL_PATH_MAX]; // the guest path of node and sub
+    char scratch[KERNEL_PATH_MAX];  // sub and one more component, to ask the file system about
+    char candidate[KERNEL_PATH_MAX]; // the guest path of the component the walk is at
+    char target[KERNEL_PATH_MAX];   // a link's target
+    KernelWalk walk;                // what is left of the path
+} Resolve;
+
+static void leave_node(Resolve *at) {
+    if (at->owned) release_node(at->mount, at->node);
+    at->owned = 0;
+}
+
+// Moves to the root of `mount`, whose guest path is its prefix.
+static void enter_mount(Resolve *at, const KernelMount *mount) {
+    leave_node(at);
+    at->mount = mount;
+    at->node = mount->root;
+    at->lexical = !mount->ops->stat;
+    at->sub[0] = 0;
+    strcpy(at->absolute, mount->prefix);
+}
+
+static int enter_root(Resolve *at) {
+    const char *rest;
+    const KernelMount *root = kernel_files_find_mount(at->files, "/", &rest);
+    if (!root) return -LINUX_ENOENT;
+    enter_mount(at, root);
+    return 0;
+}
+
+// The mount whose prefix is `path`, or NULL.
+static const KernelMount *mount_at(const KernelFiles *files, const char *path) {
+    for (unsigned i = 0; i < files->mount_count; ++i)
+        if (!strcmp(files->mounts[i].prefix, path)) return &files->mounts[i];
+    return NULL;
+}
+
+// Whether a mount lies below guest path `path`, which then leads somewhere even where the file
+// system that holds it has no such directory.
+static int leads_to_mount(const KernelFiles *files, const char *path) {
+    for (unsigned i = 0; i < files->mount_count; ++i) {
+        const char *below = kernel_path_below(files->mounts[i].prefix, path);
+        if (below && *below) return 1;
+    }
+    return 0;
+}
+
+// `base`, "/" unless it is "" or "/", and `name`, into `out` of KERNEL_PATH_MAX bytes.
+static int join(char *out, const char *base, const char *name) {
+    int length = snprintf(out, KERNEL_PATH_MAX, "%s%s%s", base, *base && strcmp(base, "/") ? "/" : "", name);
+    return length < 0 || length >= KERNEL_PATH_MAX ? -LINUX_ENAMETOOLONG : 0;
+}
+
+// Drops the last component: "a/b" -> "a", "a" -> "", "/a" -> "/".
+static void drop_last(char *path) {
+    char *slash = strrchr(path, '/');
+    if (!slash) path[0] = 0;
+    else if (slash == path) path[1] = 0;
+    else *slash = 0;
+}
+
+// Goes down into component `name`, whose guest path is at->candidate.
+static int push(Resolve *at, const char *name) {
+    if (join(at->scratch, at->sub, name)) return -LINUX_ENAMETOOLONG;
+    strcpy(at->sub, at->scratch);
+    strcpy(at->absolute, at->candidate);
+    return 0;
+}
+
+static int at_mount_root(const Resolve *at) {
+    return !at->sub[0] && at->node.handle == at->mount->root.handle && at->node.aux == at->mount->root.aux;
+}
+
+// "..": the directory above where the walk is.
+static int go_up(Resolve *at) {
+    if (at->sub[0]) {
+        drop_last(at->sub);
+        drop_last(at->absolute);
+        return 0;
+    }
+    if (!at_mount_root(at)) {
+        // Above the directory the walk started at: its file system knows where that is.
+        char inside[KERNEL_PATH_MAX];
+        const KernelMount *mount = at->mount;
+        int error = mount->ops->describe ? mount->ops->describe(mount->fs, at->node, inside, sizeof(inside))
+                                         : -LINUX_ENOENT;
+        if (error) return error;
+        if (strcmp(inside, "/")) {
+            enter_mount(at, mount);
+            drop_last(inside);
+            strcpy(at->sub, inside + 1);
+            return join(at->absolute, mount->prefix, at->sub);
+        }
+    }
+    if (!strcmp(at->mount->prefix, "/")) {
+        enter_mount(at, at->mount); // the root's ".." is the root
+        return 0;
+    }
+    // Out of the mount, into the directory it covers.
+    char parent[KERNEL_PATH_MAX];
+    strcpy(parent, at->mount->prefix);
+    drop_last(parent);
+    const char *rest;
+    const KernelMount *mount = kernel_files_find_mount(at->files, parent, &rest);
+    if (!mount) return -LINUX_ENOENT;
+    enter_mount(at, mount);
+    strcpy(at->sub, rest);
+    strcpy(at->absolute, parent);
+    return 0;
+}
+
+// What component `name` of the directory the walk is in is.
+static int ask_stat(Resolve *at, const char *name, int nofollow, KernelStat *out) {
+    if (join(at->scratch, at->sub, name)) return -LINUX_ENAMETOOLONG;
+    return at->mount->ops->stat(at->mount->fs, at->node, at->scratch, nofollow, out);
+}
+
+// Puts the target of link `name` in front of what is left of the walk.
+static int follow_link(Resolve *at, const char *name) {
+    const KernelMount *mount = at->mount;
+    if (!mount->ops->readlink) return -LINUX_EINVAL;
+    if (join(at->scratch, at->sub, name)) return -LINUX_ENAMETOOLONG;
+    int64_t length = mount->ops->readlink(mount->fs, at->node, at->scratch, at->target, sizeof(at->target));
+    if (length < 0) return (int)length;
+    if ((size_t)length >= sizeof(at->target)) return -LINUX_ENAMETOOLONG;
+    int absolute = kernel_walk_follow(&at->walk, at->target, (size_t)length);
+    return absolute < 0 ? absolute : absolute ? enter_root(at) : 0;
+}
+
+// Walks `path` from where `at` is. Returns 0 with `at` at what the path names; sets *trailing
+// when its last component is followed by a slash.
+static int walk_path(Resolve *at, const char *path, unsigned flags, int *trailing) {
+    int error = kernel_walk_init(&at->walk, path);
+    if (error) return error;
+    for (;;) {
+        int step = kernel_walk_next(&at->walk);
+        if (step < 0) return step;
+        if (step == KERNEL_WALK_END) {
+            *trailing |= at->walk.trailing_slash;
+            return 0;
+        }
+        if (step == KERNEL_WALK_DOT) continue;
+        if (step == KERNEL_WALK_DOTDOT) {
+            if ((error = go_up(at))) return error;
+            continue;
+        }
+        char name[KERNEL_NAME_MAX + 1];
+        strcpy(name, at->walk.name);
+        int last = at->walk.last, slash = last && *at->walk.cursor == '/';
+        if (last) *trailing = slash;
+        if (join(at->candidate, at->absolute, name)) return -LINUX_ENAMETOOLONG;
+        const KernelMount *mount = mount_at(at->files, at->candidate);
+        if (mount) {
+            // A mount covers whatever its directory holds, or does not hold.
+            enter_mount(at, mount);
+            continue;
+        }
+        int follow = !last || (flags & KERNEL_PATH_FOLLOW) || (slash && !(flags & KERNEL_PATH_ENTRY));
+        if (at->lexical || !follow) {
+            if ((error = push(at, name))) return error;
+            continue;
+        }
+        KernelStat status;
+        error = ask_stat(at, name, 1, &status);
+        uint32_t type = error ? 0 : status.mode & 0170000;
+        if (!error && type == 0120000) {
+            // A magic link opens what it names, which only its file system can do.
+            if (last && ask_stat(at, name, 0, &status) == KERNEL_FS_STAT_OPENED) {
+                if ((error = push(at, name))) return error;
+                continue;
+            }
+            if ((error = follow_link(at, name))) return error;
+            continue;
+        }
+        if (error && !last) {
+            // Only a lower layer or a deeper mount can still make sense of the rest.
+            if (!at->mount->fallback && !leads_to_mount(at->files, at->candidate)) return error;
+            at->lexical = 1;
+        } else if (!error && !last && type != 0040000) {
+            return -LINUX_ENOTDIR;
+        }
+        // The last component, missing or not, is the call's to deal with.
+        if ((error = push(at, name))) return error;
+    }
+}
+
 int kernel_path_resolve(KernelFiles *files, int dirfd, const char *path, unsigned flags, KernelPath *out) {
     memset(out, 0, sizeof(*out));
     // Every path is resolved in the instance's mount namespace as it is now (core/mount_space.h).
@@ -154,57 +354,40 @@ int kernel_path_resolve(KernelFiles *files, int dirfd, const char *path, unsigne
     if (task && task->process) kernel_files_sync(files, task->process->instance);
     if (!*path && !(flags & KERNEL_PATH_EMPTY_OK)) return -LINUX_ENOENT;
     if (strlen(path) >= KERNEL_PATH_MAX) return -LINUX_ENAMETOOLONG;
-
-    // Where a relative path starts, and that directory's absolute path.
-    const KernelMount *start_mount = NULL;
-    KernelFsNode start_node = {0};
-    int start_owned = 0;
-    char start_path[KERNEL_PATH_MAX] = "/";
-    if (path[0] != '/') {
-        if (dirfd == KERNEL_AT_FDCWD) {
-            if (!files->cwd.mount) return -LINUX_ENOENT;
-            start_mount = files->cwd.mount;
-            start_node = files->cwd.node;
-            strcpy(start_path, files->cwd.path);
-        } else {
-            int error = directory_of(files, dirfd, &start_mount, &start_node);
-            if (error) return error;
-            start_owned = 1;
-            error = absolute_path(start_mount, start_node, start_path, sizeof(start_path));
-            if (error) {
-                release_node(start_mount, start_node);
-                return error;
-            }
+    Resolve *at = calloc(1, sizeof(*at));
+    if (!at) return -LINUX_ENOMEM;
+    at->files = files;
+    int error = 0;
+    if (path[0] == '/') {
+        error = enter_root(at);
+    } else if (dirfd == KERNEL_AT_FDCWD) {
+        if (!files->cwd.mount) error = -LINUX_ENOENT;
+        else {
+            at->mount = files->cwd.mount;
+            at->node = files->cwd.node;
+            strcpy(at->absolute, files->cwd.path);
         }
+    } else if (!(error = directory_of(files, dirfd, &at->mount, &at->node))) {
+        at->owned = 1;
+        error = absolute_path(at->mount, at->node, at->absolute, sizeof(at->absolute));
     }
-
-    char normalized[KERNEL_PATH_MAX];
-    int error = *path ? kernel_path_normalize(start_path, path, normalized, sizeof(normalized), &out->trailing_slash)
-                      : (strcpy(normalized, start_path), 0);
-    const char *rest = NULL;
-    const KernelMount *mount = error ? NULL : kernel_files_find_mount(files, normalized, &rest);
-    if (!error && !mount) error = -LINUX_ENOENT;
-    if (error) {
-        if (start_owned) release_node(start_mount, start_node);
-        return error;
+    if (!error) {
+        at->lexical = !at->mount->ops->stat;
+        size_t length = strlen(path);
+        out->trailing_slash = length && path[length - 1] == '/';
+        error = walk_path(at, path, flags, &out->trailing_slash);
     }
-
-    // A relative path that stays below its start directory, in the same mount, is resolved from
-    // that directory: the result does not depend on the directory's recorded path, which a
-    // rename can make stale. Anything else goes from the root of the mount it lands in.
-    const char *from_start = start_mount == mount ? kernel_path_below(normalized, start_path) : NULL;
-    if (from_start) {
-        out->node = start_node;
-        out->node_owned = start_owned;
-        rest = from_start;
-    } else {
-        if (start_owned) release_node(start_mount, start_node);
-        out->node = mount->root;
+    if (!error) {
+        out->mount = at->mount;
+        out->node = at->node;
+        out->node_owned = at->owned;
+        strcpy(out->buffer, at->sub);
+        out->rest = out->buffer;
+    } else if (at->mount) {
+        leave_node(at);
     }
-    out->mount = mount;
-    memmove(out->buffer, rest, strlen(rest) + 1);
-    out->rest = out->buffer;
-    return 0;
+    free(at);
+    return error;
 }
 
 void kernel_path_release(KernelPath *path) {

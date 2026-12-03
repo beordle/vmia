@@ -2,10 +2,15 @@
 // /dev/fuse, and clients in other processes that use its mount. Run by tests/linux/run.sh under
 // the worker (and by tools/wine_smoke.sh under the Windows worker):
 //
-//   fuse all   mounts, reads, writes, lists, renames and stats through the daemon; checks the
-//              device's own rules (read buffer, CLONE, BACKING_OPEN); kills the daemon and sees
-//              ENOTCONN, also in a client that was waiting on it; unmounts; then mounts again
-//              and unmounts while the daemon runs, which ends it with ENODEV.
+//   fuse all [PARENT]
+//              mounts in a new directory of PARENT (/tmp by default); reads, writes, lists,
+//              renames and stats through the daemon; checks the device's own rules (read buffer,
+//              CLONE, BACKING_OPEN); kills the daemon and sees ENOTCONN, also in a client that
+//              was waiting on it; unmounts; then mounts again and unmounts while the daemon runs,
+//              which ends it with ENODEV.
+//   fuse orphan DIRECTORY
+//              mounts at DIRECTORY, kills the daemon, prints "orphan mounted" and waits 20
+//              seconds: a snapshot taken meanwhile is refused.
 //
 // The daemon writes "daemon ..." lines and the client "client ..." lines; the program prints
 // PASSED when every check held.
@@ -560,13 +565,31 @@ static void check_umount(void) {
     printf("client umount checked\n");
 }
 
+// A mount whose daemon is gone, in a process that is then the instance's only one: a snapshot
+// refuses it (the mount and its connection are not saved), and the guest goes on.
+static int orphan(const char *directory) {
+    if (strlen(directory) >= sizeof(point)) return 2; // mount points are held to 63 bytes
+    snprintf(point, sizeof(point), "%s", directory);
+    pid_t daemon = start_daemon();
+    CHECK(kill(daemon, SIGKILL) == 0);
+    int status;
+    CHECK(waitpid(daemon, &status, 0) == daemon);
+    printf("orphan mounted\n");
+    for (int second = 0; second < 20; ++second) sleep(1);
+    CHECK(umount2(point, 0) == 0);
+    return failures ? 1 : 0;
+}
+
 int main(int argc, char **argv) {
-    if (argc < 2 || strcmp(argv[1], "all")) {
-        fprintf(stderr, "usage: fuse all\n");
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    if (argc == 3 && !strcmp(argv[1], "orphan")) return orphan(argv[2]);
+    if (argc < 2 || argc > 3 || strcmp(argv[1], "all")) {
+        fprintf(stderr, "usage: fuse all [PARENT] | fuse orphan DIRECTORY\n");
         return 2;
     }
-    setvbuf(stdout, NULL, _IOLBF, 0);
-    snprintf(point, sizeof(point), "/tmp/fuse-test-XXXXXX");
+    // The mount point's parent must be a directory every process of the instance sees (the
+    // Windows worker's /tmp is a tmpfs of each process).
+    snprintf(point, sizeof(point), "%s/fuse-test-XXXXXX", argc == 3 ? argv[2] : "/tmp");
     CHECK(mkdtemp(point) != NULL);
     pid_t daemon = start_daemon();
     check_files();

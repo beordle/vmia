@@ -15,6 +15,7 @@
 | [refactor/07-instance.md](refactor/07-instance.md) | 阶段 7：对象作用域和实例级服务 |
 | [refactor/08-periphery.md](refactor/08-periphery.md) | 阶段 8：外围整理和目录归位（已完成：8.1、8.2、8.4） |
 | [refactor/10-network.md](refactor/10-network.md) | Network egress: no network stack, the instance's egress handler, SOCKS5, the DNS hook |
+| [refactor/11-snapshot.md](refactor/11-snapshot.md) | 快照和恢复：流格式、保存什么、guest 时钟、冻结、恢复的前提 |
 | [refactor/90-known-defects.md](refactor/90-known-defects.md) | 盘点时发现的缺陷清单 |
 
 ## 事实来源和可信度

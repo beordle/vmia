@@ -2,13 +2,15 @@
 #define ELF_RUNTIME_WINDOWS_MOUNTS_H
 
 // What a Windows worker mounts on core's mount table (core/fs.h), whatever its guest
-// architecture: the read-only rootfs pack at "/" (core/fs/imagefs.h), or an empty tmpfs without
-// one, with the default /etc files below it; the kernel's file systems (core/vfs.h); the host
+// architecture: the read-only rootfs pack at "/" (core/fs/imagefs.h), or with rootfs_writable an
+// overlay of a tmpfs on the pack (core/fs/overlayfs.h), or an empty tmpfs without a pack, with
+// the default /etc files below it; the kernel's file systems (core/vfs.h); the host
 // directory the launcher opened (windows/dir_fs.h); and each file the worker was handed, at its
 // guest path (core/fs/filemount.h).
 //
 // Every source is a handle the worker owns, never a host path: a sandboxed worker cannot open
-// paths. A fork child inherits the handles and mounts the same (WindowsMountsRecord).
+// paths. A fork child inherits the handles and mounts the same (WindowsMountsRecord); a tmpfs is
+// the parent's memory, which the child does not inherit: it starts from an empty one.
 
 #include "dir_fs.h"
 #include "fork.h"
@@ -16,6 +18,7 @@
 #include "../core/fs.h"
 #include "../core/fs/filemount.h"
 #include "../core/fs/imagefs.h"
+#include "../core/fs/overlayfs.h"
 #include "../core/vfs.h"
 
 #include <stdint.h>
@@ -33,6 +36,7 @@ typedef struct {
 typedef struct {
     // The sources: handles that belong to the mounts, NULL when absent.
     void *rootfs;
+    int rootfs_writable;
     WindowsBoundFile bound[WINDOWS_MOUNTS_BOUND];
     size_t bound_count;
     void *host_root;
@@ -42,7 +46,8 @@ typedef struct {
     const KernelBlockHooks *block;
     const unsigned char *rootfs_view;
     KernelImageFs image;
-    KernelTmpFs empty_root;
+    KernelTmpFs empty_root; // the root without a pack; the overlay's upper layer with rootfs_writable
+    KernelOverlayFs overlay;
     WindowsDirFs host;
     KernelVfs vfs;
 } WindowsMounts;
@@ -68,7 +73,7 @@ typedef struct {
     uint64_t bound_count;
     struct { uint64_t handle; char path[WINDOWS_MOUNTS_PATH]; } bound[WINDOWS_MOUNTS_BOUND];
     char host_path[WINDOWS_MOUNTS_PATH];
-    uint32_t host_read_only, reserved;
+    uint32_t host_read_only, rootfs_writable;
 } WindowsMountsRecord;
 
 // Fills `record` and lists the sources' handles in `snapshot` for a fork child. 0 or a negative

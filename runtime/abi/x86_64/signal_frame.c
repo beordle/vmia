@@ -189,6 +189,104 @@ static int frame_pop(const GuestMemory *memory, GuestContext *regs, uint64_t *ma
     return 0;
 }
 
+// ---- The registers in a snapshot (GuestAbi.context_encode) --------------------------------------
+//
+// Record format 1, little-endian: u32 format; the 18 general registers in GuestContext's order;
+// u64 the XSAVE components that follow; the legacy area (x87 and SSE, 512 bytes, FXSAVE's layout,
+// which every x86-64 CPU shares); then each further component in the set, in number order, in
+// its architectural size. Where a component sits in an XSAVE area is the host CPU's business
+// (CPUID 0xd), so the record leaves it out: a snapshot restores on any CPU that has the
+// components, whatever its layout.
+
+enum { CONTEXT_RECORD_FORMAT = 1, LEGACY_BYTES = 512, XSTATE_BV = XSAVE_HEADER, XSAVE_HEADER_BYTES = 64 };
+
+// The components the record carries beyond the legacy area: AVX's upper halves, and AVX-512's
+// opmask, upper ZMM halves and ZMM16..31. Their sizes are architectural; their offsets in a
+// standard-format area are what every CPU so far uses, which CPUID confirms on an x86-64 host.
+static const struct {
+    unsigned component;
+    uint32_t size, offset;
+} components[] = {{2, 256, 576}, {5, 64, 1088}, {6, 512, 1152}, {7, 1024, 1664}};
+
+static uint32_t component_offset(unsigned index) {
+#if defined(__x86_64__)
+    unsigned eax, ebx, ecx, edx;
+    __asm__("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(0xd), "c"(components[index].component));
+    if (eax == components[index].size && ebx) return ebx;
+#endif
+    return components[index].offset;
+}
+
+static void put64(unsigned char *out, uint64_t value) {
+    for (int i = 0; i < 8; ++i) out[i] = (unsigned char)(value >> (8 * i));
+}
+
+static uint64_t get64(const unsigned char *in) {
+    uint64_t value = 0;
+    for (int i = 0; i < 8; ++i) value |= (uint64_t)in[i] << (8 * i);
+    return value;
+}
+
+static size_t context_encode(const GuestContext *regs, unsigned char *out, size_t capacity) {
+    uint64_t features = 0;
+    if (regs->xsave && regs->xsave_size >= XSAVE_HEADER + XSAVE_HEADER_BYTES) {
+        memcpy(&features, regs->xsave + XSTATE_BV, sizeof(features));
+        features &= regs->xsave_features;
+    }
+    size_t size = 4 + 18 * 8 + 8 + LEGACY_BYTES;
+    for (size_t i = 0; i < sizeof(components) / sizeof(components[0]); ++i)
+        if (features & (UINT64_C(1) << components[i].component)) size += components[i].size;
+    if (size > capacity) return size;
+    unsigned char *cursor = out;
+    uint32_t format = CONTEXT_RECORD_FORMAT;
+    for (int i = 0; i < 4; ++i) *cursor++ = (unsigned char)(format >> (8 * i));
+    const uint64_t *general = &regs->r8;
+    for (int i = 0; i < 18; ++i, cursor += 8) put64(cursor, general[i]);
+    put64(cursor, features & ~(uint64_t)3); // x87 and SSE are in the legacy area, always
+    cursor += 8;
+    if (regs->xsave) memcpy(cursor, regs->xsave, LEGACY_BYTES);
+    else memset(cursor, 0, LEGACY_BYTES);
+    cursor += LEGACY_BYTES;
+    for (size_t i = 0; i < sizeof(components) / sizeof(components[0]); ++i) {
+        if (!(features & (UINT64_C(1) << components[i].component))) continue;
+        uint32_t offset = component_offset(i);
+        if (offset + components[i].size <= regs->xsave_size) memcpy(cursor, regs->xsave + offset, components[i].size);
+        else memset(cursor, 0, components[i].size);
+        cursor += components[i].size;
+    }
+    return size;
+}
+
+static int context_decode(GuestContext *regs, const unsigned char *in, size_t size) {
+    if (size < 4 + 18 * 8 + 8 + LEGACY_BYTES) return -LINUX_EINVAL;
+    uint32_t format = (uint32_t)in[0] | (uint32_t)in[1] << 8 | (uint32_t)in[2] << 16 | (uint32_t)in[3] << 24;
+    if (format != CONTEXT_RECORD_FORMAT) return -LINUX_EINVAL;
+    const unsigned char *cursor = in + 4;
+    uint64_t *general = &regs->r8;
+    for (int i = 0; i < 18; ++i, cursor += 8) general[i] = get64(cursor);
+    uint64_t features = get64(cursor);
+    cursor += 8;
+    if (!regs->xsave || regs->xsave_size < XSAVE_HEADER + XSAVE_HEADER_BYTES) return features ? -LINUX_ENOTSUP : 0;
+    // Components the host does not save cannot be restored: the CPU model check keeps such a
+    // snapshot from getting here.
+    if (features & ~regs->xsave_features) return -LINUX_ENOTSUP;
+    memset(regs->xsave, 0, regs->xsave_size);
+    memcpy(regs->xsave, cursor, LEGACY_BYTES);
+    cursor += LEGACY_BYTES;
+    uint64_t present = features | 3;
+    memcpy(regs->xsave + XSTATE_BV, &present, sizeof(present));
+    for (size_t i = 0; i < sizeof(components) / sizeof(components[0]); ++i) {
+        if (!(features & (UINT64_C(1) << components[i].component))) continue;
+        if ((size_t)(cursor - in) + components[i].size > size) return -LINUX_EINVAL;
+        uint32_t offset = component_offset(i);
+        if (offset + components[i].size > regs->xsave_size) return -LINUX_ENOTSUP;
+        memcpy(regs->xsave + offset, cursor, components[i].size);
+        cursor += components[i].size;
+    }
+    sanitize_xsave(regs);
+    return 0;
+}
+
 const GuestAbi guest_abi_x86_64 = {
     .machine = GUEST_X86_64,
     .page_size = PAGE_SIZE,
@@ -203,4 +301,6 @@ const GuestAbi guest_abi_x86_64 = {
     .context_load = context_load,
     .signal_frame_push = frame_push,
     .signal_frame_pop = frame_pop,
+    .context_encode = context_encode,
+    .context_decode = context_decode,
 };

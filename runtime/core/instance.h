@@ -76,10 +76,12 @@ typedef struct KernelLocalName KernelLocalName;
 // as the process table is: Linux maps it MAP_SHARED before the first fork, Windows puts it in the
 // section each fork child inherits.
 //
-// Layout: every record first, then, last and on its own, the channels' message bytes. Those are
-// transient: a snapshot stops at `payloads` and never saves them, because freezing drains or
-// requeues every message first (refactor/12-fuse.md, section 10); a restored instance starts
-// with them zeroed.
+// Layout: every record first, then, last and in a type of its own (KernelChannelPayloads), the
+// channels' message bytes, which a process attaches separately (kernel_channels_attach). Those
+// are transient: no snapshot ever saves them. Today a snapshot saves only `processes` and refuses
+// while a runtime mount exists (core/snapshot.c); one that saves more records stops before
+// `payloads`, because freezing drains or requeues every message first (refactor/12-fuse.md,
+// section 10), and a restored instance starts with them zeroed.
 typedef struct {
     KernelPidTable processes;
     _Atomic uint32_t loopback_lock;
@@ -91,9 +93,6 @@ typedef struct {
     // Transient, and last: see above.
     KernelChannelPayloads payloads;
 } KernelInstanceShared;
-
-// The bytes of KernelInstanceShared a snapshot saves: everything before the payloads.
-#define KERNEL_INSTANCE_SHARED_RECORDS offsetof(KernelInstanceShared, payloads)
 
 // An instance whose state this process reaches directly: the process table and the loopback
 // network in `shared`, which the host maps in every process of the instance (or which is this
@@ -117,11 +116,11 @@ void kernel_local_instance_destroy(KernelLocalInstance *local);
 
 // The host process `host` of the instance ended with wait status `status`, as the worker that
 // reaped it saw: the one place a dead process is reported. The process table learns it first
-// (kernel_ptable_host_exited), then the instance's other shared state lets go of what the process
-// held (its channel holds and messages, core/channel.h), then whatever joins later. Returns its
-// guest pid, or 0 when it was
-// not one of the instance's.
-int32_t kernel_instance_process_gone(Instance *instance, int64_t host, int status, uint64_t user_ns,
-                                     uint64_t system_ns);
+// (kernel_ptable_host_exited), then the instance's channels let go of what the process held (its
+// holds and messages, core/channel.h), then the channels' users (the FUSE open files it held,
+// core/fs/fuse/conn.h). Workers call this, never the table alone. A host process that was not one
+// of the instance's is ignored.
+void kernel_instance_process_gone(Instance *instance, int64_t host, int status, uint64_t user_ns,
+                                  uint64_t system_ns);
 
 #endif

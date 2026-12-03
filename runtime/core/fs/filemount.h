@@ -13,6 +13,9 @@
 typedef struct {
     // A new open file of the file, with open flags `kflags` (KOPEN_*). 0 or a negative Linux errno.
     int (*open)(void *source, uint64_t kflags, GuestFdResource *out);
+    // Snapshots: what the file is (KernelFsOps.snapshot). NULL: no snapshot of a process that
+    // mounts it.
+    int (*snapshot)(void *source, KernelFsSnapshot *out);
     void *source;
 } KernelFileMount;
 

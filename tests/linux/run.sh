@@ -6,7 +6,8 @@
 # Needs an x86-64 Linux host, and zig to build the static musl guest programs (ZIG, default: zig on PATH).
 # CC selects the compiler for the worker and for the dynamically linked guest programs, which use the
 # host's own C library and dynamic linker. ELFRUN_TEST_ROOTFS names an x86-64 Linux root file system
-# (an unpacked Alpine minirootfs, for one) to also run its programs under ELFRUN_ROOT.
+# (an unpacked Alpine minirootfs, for one) to also run its programs under ELFRUN_ROOT, and with it
+# as the lower layer of an overlay (ELFRUN_ROOT_UPPER).
 set -eu
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -137,6 +138,22 @@ for engine in shadow aot; do
 done
 expect confined-root-missing 125 env ELFRUN_ROOT=$root "$worker" "$out/smoke"
 
+# The root as an overlay (core/fs/overlayfs.h): ELFRUN_ROOT is only read, the changes go to
+# ELFRUN_ROOT_UPPER, with whiteouts for what the guest removed.
+for engine in shadow aot; do
+    layers=$out/overlay-$engine
+    rm -rf "$layers"
+    mkdir -p "$layers/upper"
+    "$out/smoke" overlay-lower "$layers/lower"
+    cp "$out/smoke" "$layers/lower/bin/smoke"
+    expect "$engine-overlay" 0 env ELFRUN_ENGINE=$engine ELFRUN_ROOT=$layers/lower ELFRUN_ROOT_UPPER=$layers/upper \
+        "$worker" /bin/smoke overlay
+    expect_line "$engine-overlay" stdout PASSED
+    expect "$engine-overlay-layers" 0 sh -c 'cd "$1" && test "$(cat lower/etc/issue)" = lower && test -f lower/etc/dir/x &&
+        test "$(cat upper/bin/ls)" = new && test -f upper/etc/dir/.wh..wh..opq && test -f upper/etc/issue && ! test -e upper/usr2' \
+        sh "$layers"
+done
+
 if [ -n "${ELFRUN_TEST_ROOTFS:-}" ]; then
     for engine in shadow aot; do
         rootfs() { env ELFRUN_ENGINE=$engine ELFRUN_ROOT=$ELFRUN_TEST_ROOTFS "$worker" "$@"; }
@@ -156,6 +173,36 @@ if [ -n "${ELFRUN_TEST_ROOTFS:-}" ]; then
             'trap "echo trapped" USR1; kill -USR1 $$; sleep 5 & kill -TERM $!; wait $!; echo "status $?"'
         expect_line "$engine-rootfs-signals" stdout trapped
         expect_line "$engine-rootfs-signals" stdout 'status 143'
+        # The rootfs under an overlay: the shell and apk change it, a later run sees the changes,
+        # and the rootfs itself stays as it was. apk wants root (ELFRUN_FAKEROOT).
+        upper=$out/rootfs-upper-$engine
+        rm -rf "$upper"
+        mkdir -p "$upper"
+        overlay() {
+            env ELFRUN_ENGINE=$engine ELFRUN_FAKEROOT=1 ELFRUN_ROOT=$ELFRUN_TEST_ROOTFS ELFRUN_ROOT_UPPER=$upper \
+                "$worker" "$@"
+        }
+        expect "$engine-overlay-sh" 0 overlay /bin/sh -c \
+            'echo x > /etc/issue; rm /bin/ls; ls /bin; echo "ls $?"; busybox ls /bin; cat /etc/issue'
+        expect_line "$engine-overlay-sh" stdout 'ls 127'
+        expect_line "$engine-overlay-sh" stdout cat
+        expect_line "$engine-overlay-sh" stdout x
+        expect "$engine-overlay-sh-no-ls" 1 grep -qx ls "$out/$engine-overlay-sh.out"
+        expect "$engine-overlay-apk" 0 overlay /bin/sh -c \
+            'apk --no-network del libc-utils >/dev/null 2>&1; echo "del $?"; apk info 2>/dev/null | grep -c libc-utils
+             mv /etc/apk /etc/apk2 && cat /etc/apk2/world'
+        expect_line "$engine-overlay-apk" stdout 'del 0'
+        expect_line "$engine-overlay-apk" stdout 0
+        expect_line "$engine-overlay-apk" stdout alpine-baselayout
+        expect "$engine-overlay-again" 0 overlay /bin/sh -c 'cat /etc/issue; test -e /etc/apk || echo moved'
+        expect_line "$engine-overlay-again" stdout x
+        expect_line "$engine-overlay-again" stdout moved
+        expect "$engine-overlay-lower" 0 sh -c 'test -f "$1/etc/apk/world" && test -L "$1/bin/ls" && ! grep -qx x "$1/etc/issue"' \
+            sh "$ELFRUN_TEST_ROOTFS"
+        # The network identity's files stay mounted over the overlay, read-only.
+        expect "$engine-overlay-identity" 0 overlay /bin/sh -c 'cat /etc/hostname; echo x > /etc/hostname || echo refused'
+        expect_line "$engine-overlay-identity" stdout elfrun
+        expect_line "$engine-overlay-identity" stdout refused
         # The guest's network identity, as busybox's tools read it from netlink, ioctls and files.
         expect "$engine-rootfs-network" 0 rootfs /bin/sh -c 'hostname; hostname -i; ip addr; ip route; ifconfig eth0'
         expect_line "$engine-rootfs-network" stdout elfrun
@@ -248,12 +295,14 @@ for engine in shadow aot; do
         expect "$test_name" 0 env ELFRUN_ENGINE=$engine ELFRUN_CPU=x86-64-v2 "$worker" "$out/$program" isa
         for name in avx2 bmi2 movbe avx512 avx512-fp16; do expect_line "$test_name" stdout "isa $name sigill"; done
         expect_line "$test_name" stdout 'isa lzcnt 7'
+        expect_line "$test_name" stdout 'isa skip red zone 16'
         [ "$host_v3" = 1 ] || continue
         test_name=$engine-isa-v3-$program
         expect "$test_name" 0 env ELFRUN_ENGINE=$engine ELFRUN_CPU=x86-64-v3 "$worker" "$out/$program" isa
         for name in avx2 bmi2 movbe; do expect_line "$test_name" stdout "isa $name ran"; done
         for name in avx512 avx512-fp16; do expect_line "$test_name" stdout "isa $name sigill"; done
         expect_line "$test_name" stdout 'isa lzcnt 56'
+        expect_line "$test_name" stdout 'isa skip ran'
     done
     # A program built for x86-64-v3 dies of SIGILL on a v2 guest; the host's C library picks its
     # functions by CPUID (ifunc), so an ordinary program runs every check there.
@@ -302,6 +351,89 @@ else
     printf 'net: skipped (no python3 for the SOCKS5 server)\n'
 fi
 
+# Snapshots (runtime/refactor/11-snapshot.md): a guest is snapshotted through its control FIFO,
+# killed, and restored in a new worker, where it goes on. Each runs on a named CPU baseline, which
+# a snapshot needs.
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/snapshot.c" -o "$out/snapshot"
+"${CC:-cc}" -O1 -pthread "$here/snapshot.c" -o "$out/snapshot_dynamic"
+# Waits up to 10 seconds for a line matching PATTERN in FILE.
+wait_line() { # file pattern
+    tries=0
+    until grep -q -- "$2" "$1" 2>/dev/null; do
+        tries=$((tries + 1))
+        [ "$tries" -le 200 ] || return 1
+        sleep 0.05
+    done
+}
+# Runs a guest until it prints READY, asks for a snapshot in $out/NAME.snap, and kills it once the
+# snapshot is whole, or once it said why it took none (NAME-run.err).
+snapshot_run() { # name ready command...
+    name=$1 ready=$2
+    shift 2
+    rm -f "$out/$name.snap" "$out/$name.ctl"
+    env ELFRUN_CONTROL="$out/$name.ctl" "$@" >"$out/$name-run.out" 2>"$out/$name-run.err" </dev/null &
+    guest=$!
+    wait_line "$out/$name-run.out" "$ready" &&
+        timeout 10 sh -c 'echo "snapshot $1" >"$2"' sh "$out/$name.snap" "$out/$name.ctl"
+    tries=0
+    until [ -f "$out/$name.snap" ] || grep -q 'no snapshot' "$out/$name-run.err" || [ "$tries" -gt 200 ]; do
+        tries=$((tries + 1))
+        sleep 0.05
+    done
+    kill -9 "$guest" 2>/dev/null || :
+    wait "$guest" 2>/dev/null || :
+}
+for engine in shadow aot; do
+    for program in snapshot snapshot_dynamic; do
+        # A counting loop goes on from where it was, and its monotonic clock never goes back.
+        test_name=$engine-$program-counter
+        snapshot_run "$test_name" 'count 10' env ELFRUN_ENGINE=$engine ELFRUN_CPU=x86-64-v2 "$worker" "$out/$program" counter 60
+        expect "$test_name" 0 env ELFRUN_ENGINE=$engine "$worker" --restore "$out/$test_name.snap"
+        expect_line "$test_name" stdout 'count 59'
+        expect_line "$test_name" stdout done
+        if grep -qx 'count 0' "$out/$test_name.out"; then
+            printf '%s: FAILED (the restored process started over)\n' "$test_name"
+            failed="$failed $test_name-continued"
+        fi
+    done
+    # A pipe with bytes in it, an eventfd, a timerfd, an epoll instance and a thread blocked in read().
+    test_name=$engine-snapshot-state
+    rm -f "$out/$test_name.go"
+    snapshot_run "$test_name" ready env ELFRUN_ENGINE=$engine ELFRUN_CPU=x86-64-v2 "$worker" "$out/snapshot" state "$out/$test_name.go"
+    touch "$out/$test_name.go"
+    expect "$test_name" 0 env ELFRUN_ENGINE=$engine "$worker" --restore "$out/$test_name.snap"
+    for line in 'thread read 9: unblocked' 'pipe held 10: held bytes' 'epoll 1 0x5eed' 'eventfd 7' 'timerfd fired' 'hostname continued' 'socket reset, port free' PASSED; do
+        expect_line "$test_name" stdout "$line"
+    done
+done
+# What a snapshot cannot hold is refused, and the guest goes on: another process, and the host's
+# own CPU unless the snapshot may restore only on this CPU.
+test_name=snapshot-other-process
+snapshot_run "$test_name" started env ELFRUN_CPU=x86-64-v2 "$worker" /bin/sh -c 'sleep 2 & echo started; wait'
+expect_line "$test_name-run" stderr 'elfrun-linux: no snapshot: the instance has another process (pid [0-9]*): .*'
+test_name=snapshot-host-cpu
+snapshot_run "$test_name" 'count 5' env ELFRUN_CPU=host "$worker" "$out/snapshot" counter 60
+expect_line "$test_name-run" stderr 'elfrun-linux: no snapshot: the guest sees the host.s own CPU: .*'
+test_name=snapshot-same-cpu
+snapshot_run "$test_name" 'count 5' env ELFRUN_CPU=host ELFRUN_SNAPSHOT_SAME_CPU=1 "$worker" "$out/snapshot" counter 60
+expect "$test_name" 0 "$worker" --restore "$out/$test_name.snap"
+expect_line "$test_name" stdout done
+expect snapshot-missing 125 "$worker" --restore "$out/does-not-exist.snap"
+# An overlay root of host directories is saved as its layers; the restoring worker is given them
+# again, and refuses without an overlay there.
+test_name=snapshot-overlay
+layers=$out/$test_name
+rm -rf "$layers"
+mkdir -p "$layers/lower/bin" "$layers/upper"
+cp "$out/snapshot" "$layers/lower/bin/snapshot"
+overlay_root() { env ELFRUN_ROOT="$layers/lower" ELFRUN_ROOT_UPPER="$layers/upper" "$@"; }
+snapshot_run "$test_name" 'count 10' env ELFRUN_ROOT="$layers/lower" ELFRUN_ROOT_UPPER="$layers/upper" \
+    ELFRUN_CPU=x86-64-v2 "$worker" /bin/snapshot counter 60
+expect "$test_name" 0 overlay_root "$worker" --restore "$out/$test_name.snap"
+expect_line "$test_name" stdout done
+expect "$test_name-no-overlay" 125 env ELFRUN_ROOT="$layers/lower" "$worker" --restore "$out/$test_name.snap"
+expect_line "$test_name-no-overlay" stderr '.*/ is not a file system of kind overlay here.*'
+
 # FUSE inside the guest (refactor/12-fuse.md): a raw-protocol daemon and its clients, all guest
 # processes; the host's FUSE is never used.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/fuse.c" -o "$out/fuse"
@@ -316,6 +448,13 @@ for engine in shadow aot; do
     expect_line "$engine-fuse" stdout 'daemon read ends: ENODEV'
     expect_line "$engine-fuse" stdout 'daemon getxattr requests 1'
 done
+# A snapshot refuses while a FUSE mount exists (here one whose daemon is gone, in the instance's
+# only process), and the guest goes on.
+test_name=snapshot-fuse
+point=$(mktemp -d /tmp/vmia-fuse.XXXXXX)
+snapshot_run "$test_name" 'orphan mounted' env ELFRUN_CPU=x86-64-v2 "$worker" "$out/fuse" orphan "$point"
+expect_line "$test_name-run" stderr "elfrun-linux: no snapshot: a fuse file system is mounted at $point: .*"
+rmdir "$point"
 
 expect worker-usage 2 "$worker"
 expect worker-missing-program 125 "$worker" "$out/does-not-exist"

@@ -113,9 +113,13 @@ typedef struct {
     // During a clone system call of `parent`: gives `child` the parent's guest state with clone
     // returning 0 there, on `stack` (the parent's when 0). Returns 0 or a negative Linux errno.
     int (*clone)(LinuxGuestThread *parent, LinuxGuestThread *child, uint64_t stack);
-    // Continues `thread` (attached on this host thread) from the state clone gave it. Does not
-    // return.
+    // Continues `thread` (attached on this host thread) from the state clone or restore gave it.
+    // Does not return.
     void (*resume)(LinuxGuestThread *thread);
+    // A snapshot's restore (core/snapshot.h): gives `thread`, attached on this host thread, the
+    // registers of the record GuestAbi.context_encode made, and its guest_fs. Returns 0 or a
+    // negative Linux errno (-LINUX_ENOTSUP: the record has vector state this host does not keep).
+    int (*restore)(LinuxGuestThread *thread, const unsigned char *record, size_t size);
     // Releases what attach and clone allocated, once the thread runs no more guest code.
     void (*detach)(LinuxGuestThread *thread);
     // Brings `thread`, attached on another host thread or this one, to its safe point soon.
