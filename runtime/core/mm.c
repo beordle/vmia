@@ -259,9 +259,7 @@ static unsigned guest_permissions(uint64_t protection) {
            (protection & 4 ? GUEST_EXEC : 0);
 }
 
-// What the host mapping must allow for `permissions`. The engine runs guest code only from its
-// translations, so guest code is data to the host and is never host-executable (exec_hooks.h).
-static unsigned host_access(unsigned permissions) {
+unsigned mm_host_access(unsigned permissions) {
     return permissions & (GUEST_READ | GUEST_WRITE);
 }
 
@@ -345,7 +343,7 @@ int64_t mm_place(const MmSpace *space, uint64_t start, uint64_t size, unsigned p
     } else {
         arena_of(space, &low, &high);
     }
-    int64_t address = place(space, start, low, high, size, alignment, 0, host_access(permissions), 0, NULL, 0);
+    int64_t address = place(space, start, low, high, size, alignment, 0, mm_host_access(permissions), 0, NULL, 0);
     return address < 0 ? address : record_new(space, (uint64_t)address, size, permissions);
 }
 
@@ -371,7 +369,7 @@ static int64_t map_memory(const MmSpace *space, const uint64_t args[6], const Mm
     }
     unsigned permissions = guest_permissions(protection) | (anonymous ? GUEST_ANONYMOUS : 0) |
                            (type == MAP_PRIVATE ? 0 : GUEST_SHARED);
-    unsigned access = host_access(permissions);
+    unsigned access = mm_host_access(permissions);
     unsigned host_flags = type == MAP_PRIVATE ? 0 : MM_SHARED;
     if (flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) {
         if (start & mask) return -LINUX_EINVAL;
@@ -468,7 +466,7 @@ int mm_protect(const MmSpace *space, uint64_t start, uint64_t length, uint64_t p
     if (stack < 0) return -LINUX_EINVAL;
     unsigned permissions = guest_permissions(protection);
     exec_invalidate(start, (size_t)size);
-    int error = space->host->protect(space, start, size, host_access(permissions));
+    int error = space->host->protect(space, start, size, mm_host_access(permissions));
     if (error) return error;
     const unsigned access = GUEST_READ | GUEST_WRITE | GUEST_EXEC;
     if (stack) memory->stack.permissions = (memory->stack.permissions & ~access) | permissions;
@@ -483,7 +481,7 @@ static int64_t relocate(const MmSpace *space, uint64_t old, uint64_t old_size, u
     GuestMemory *memory = space->memory;
     const MmHost *host = space->host;
     int fixed = (flags & LINUX_MREMAP_FIXED) != 0, keep = (flags & LINUX_MREMAP_DONTUNMAP) != 0;
-    unsigned access = host_access(permissions);
+    unsigned access = mm_host_access(permissions);
     uint64_t destination = target, low, high, alignment = alignment_of(space, permissions);
     arena_of(space, &low, &high);
     int error;
@@ -556,7 +554,7 @@ int64_t mm_remap(const MmSpace *space, const uint64_t args[6]) {
         uint64_t tail = old + old_size, grow = new_size - old_size;
         if (in_window(space, tail, grow) && mm_range_free(memory, tail, grow)) {
             error = space->host->move ? space->host->move(space, old, old_size, old, new_size, 0)
-                                      : space->host->map(space, tail, grow, host_access(permissions), 0, NULL, 0);
+                                      : space->host->map(space, tail, grow, mm_host_access(permissions), 0, NULL, 0);
             if (!error) {
                 error = mm_record_map(memory, tail, grow, permissions);
                 if (!error) return (int64_t)old;
@@ -637,7 +635,7 @@ uint64_t mm_brk(const MmSpace *space, uint64_t start, uint64_t *brk, uint64_t re
         if (!in_window(space, current_end, size) || !mm_range_free(space->memory, current_end, size))
             return *brk;
         const unsigned permissions = GUEST_READ | GUEST_WRITE | GUEST_ANONYMOUS;
-        if (space->host->map(space, current_end, size, host_access(permissions), 0, NULL, 0) ||
+        if (space->host->map(space, current_end, size, mm_host_access(permissions), 0, NULL, 0) ||
             record_new(space, current_end, size, permissions) < 0)
             return *brk;
     } else if (wanted_end < current_end && unmap_range(space, wanted_end, current_end - wanted_end)) {

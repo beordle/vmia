@@ -440,6 +440,29 @@ static uint64_t guest_vector_state(void) {
 // a restored process finds where it left it, unless the host has a counter of its own.
 static uint64_t guest_clock_counter(void) { return (uint64_t)kernel_clock_monotonic_ns(); }
 
+static uint64_t host_tsc(void) {
+    uint32_t low, high;
+    __asm__ volatile("lfence\n\trdtsc" : "=a"(low), "=d"(high)::"memory");
+    return (uint64_t)high << 32 | low;
+}
+
+GuestVdsoCounter x86_shadow_vdso_counter(const X86InsnPolicy *policy, uint64_t (*read_tsc)(void),
+                                         int host_tsc_trusted) {
+    GuestVdsoCounter none = {0};
+    switch (policy->actions[X86_INSN_RDTSC]) {
+    case X86_INSN_RUN: {
+        unsigned eax, ebx, ecx, edx;
+        int invariant = __get_cpuid(0x80000007, &eax, &ebx, &ecx, &edx) && (edx & (1u << 8));
+        return invariant && host_tsc_trusted ? (GuestVdsoCounter){.read = host_tsc} : none;
+    }
+    case X86_INSN_EMULATE:
+        if (read_tsc) return (GuestVdsoCounter){.read = read_tsc};
+        return (GuestVdsoCounter){.read = guest_clock_counter, .hz = UINT64_C(1000000000)};
+    default:
+        return none;
+    }
+}
+
 int x86_shadow_init(const X86ShadowHost *host) {
     X86ShadowHost with = *host;
     if (!with.insn.read_tsc) with.insn.read_tsc = guest_clock_counter;

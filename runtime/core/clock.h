@@ -49,6 +49,17 @@ int kernel_clock_is_monotonic(uint32_t clock);
 
 // A time of the guest's `clock` in nanoseconds as the host's same clock tells it, for an absolute
 // deadline handed to the host: monotonic clocks lose the offset, the others stay as they are.
+// A counter of the guest's time: what the guest's RDTSC reads in translated code, which the
+// vDSO's clock keeper (core/vdso.h) shows the guest's clocks with. Here, not in vdso.h, so that
+// the translator (arch/x86_64/insn_policy.h) names it without the host's locks.
+typedef struct {
+    // The counter the guest's RDTSC reads in translated code; NULL keeps the vDSO page off.
+    uint64_t (*read)(void);
+    // Its rate in counts per second when exactly known, or 0 for the keeper to measure it against
+    // the host's monotonic clock.
+    uint64_t hz;
+} GuestVdsoCounter;
+
 static inline int64_t kernel_clock_to_host(uint32_t clock, int64_t guest_ns) {
     return kernel_clock_is_monotonic(clock) ? guest_ns - kernel_clock_offset_ns() : guest_ns;
 }
