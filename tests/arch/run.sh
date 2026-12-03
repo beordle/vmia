@@ -6,8 +6,13 @@
 #   sh tests/arch/run.sh ARCH [OUT_DIR]
 #
 # Needs an x86-64 Linux host for x86_64: those tests run translated code, with the GS base set as
-# the Linux worker sets it. The aarch64 tests only inspect what the translator emits, on any host.
-# Tests include tests/core/check.h. CC selects the compiler (default: cc); CFLAGS adds flags.
+# the Linux worker sets it. The aarch64 test_*.c only inspect what the translator emits, on any host;
+# its guest_*.c run translated code on an aarch64 CPU: built by zig for aarch64 Linux and run under
+# qemu-aarch64 as each CPU of QEMU_CPUS (default: cortex-a57, without LSE, so the translator
+# emulates it; neoverse-n1, with it; max), or natively on an aarch64 Linux host. Skipped, and
+# said so, where neither zig nor qemu-aarch64 (on another host) is found.
+# Tests include tests/core/check.h. CC selects the compiler (default: cc); CFLAGS adds flags; ZIG
+# the zig executable (default: zig on PATH).
 set -eu
 
 arch=$1
@@ -51,6 +56,49 @@ for test in "$here"/test_*.c; do
         printf '%s: FAILED\n' "$name"
         failed="$failed $name"
     fi
+done
+
+# guest_*.c: on an aarch64 CPU (see above).
+guests=$(ls "$here"/guest_*.c 2>/dev/null || true)
+zig=${ZIG:-zig}
+if [ -n "$guests" ]; then
+    if [ "$(uname -m)" = "$arch" ]; then
+        runner=
+        cpus=host
+    elif command -v "qemu-$arch" >/dev/null 2>&1; then
+        runner=qemu-$arch
+        cpus=${QEMU_CPUS:-cortex-a57 neoverse-n1 max}
+    else
+        runner=none
+    fi
+    if [ "$runner" = none ] || ! command -v "$zig" >/dev/null 2>&1; then
+        printf '%s guest tests skipped: needs zig and qemu-%s (or an %s host)\n' "$arch" "$arch" "$arch"
+        guests=
+    fi
+fi
+translator="$(runtime_sources "$runtime" "arch-$arch") $runtime/abi/cpu_model.c $runtime/abi/isa_policy.c $runtime/core/sha256.c"
+for test in $guests; do
+    name=$(basename "$test" .c)
+    # shellcheck disable=SC2086 # one path per word; paths contain no spaces
+    if ! "$zig" cc -target "$arch-linux-musl" "$@" "$test" $translator -o "$out/$name" \
+        2>"$out/$name.build.log"; then
+        sed 's/^/    /' "$out/$name.build.log"
+        printf '%s: build FAILED\n' "$name"
+        failed="$failed $name"
+        continue
+    fi
+    for cpu in $cpus; do
+        # shellcheck disable=SC2086 # runner and its option are words, or none
+        if ${runner:+$runner -cpu $cpu} "$out/$name" >"$out/$name.$cpu.log" 2>&1; then
+            passed=$((passed + 1))
+            printf '%s (%s): ok\n' "$name" "$cpu"
+            sed 's/^/    /' "$out/$name.$cpu.log"
+        else
+            sed 's/^/    /' "$out/$name.$cpu.log"
+            printf '%s (%s): FAILED\n' "$name" "$cpu"
+            failed="$failed $name($cpu)"
+        fi
+    done
 done
 
 if [ -n "$failed" ]; then
