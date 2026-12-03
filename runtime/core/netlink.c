@@ -420,6 +420,10 @@ static void nl_close(void *obj) {
     free(nl);
 }
 
+static int nl_describe(void *obj, char *out, size_t cap) {
+    return kernel_file_inode_name(nl_stat, obj, out, cap);
+}
+
 static const KernelFileOps netlink_ops = {
     .read = nl_read,
     .write = nl_write,
@@ -432,6 +436,7 @@ static const KernelFileOps netlink_ops = {
     .recvfrom = nl_recvfrom,
     .bind = nl_bind,
     .getsockname = nl_getsockname,
+    .describe = nl_describe,
     .close = nl_close,
 };
 

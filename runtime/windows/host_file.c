@@ -396,6 +396,10 @@ static void file_close(void *object) {
     free(file);
 }
 
+static int file_describe(void *obj, char *out, size_t cap) {
+    return kernel_file_inode_name(file_stat, obj, out, cap);
+}
+
 const KernelFileOps windows_file_ops = {
     .read = file_read,
     .write = file_write,
@@ -413,6 +417,7 @@ const KernelFileOps windows_file_ops = {
     .fsync = file_fsync,
     .chmod = file_chmod,
     .utimens = file_utimens,
+    .describe = file_describe,
     .close = file_close,
 };
 

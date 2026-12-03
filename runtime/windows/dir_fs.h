@@ -41,8 +41,4 @@ int windows_dir_fs_adopt(WindowsDirFs *fs, void *root, const KernelBlockHooks *b
 void windows_dir_fs_destroy(WindowsDirFs *fs);
 KernelFsNode windows_dir_fs_root(const WindowsDirFs *fs);
 
-// The path inside `fs` of an open Windows file of it, for readlink("/proc/self/fd/N"). Returns 0,
-// or a negative errno when `file` is not one.
-int windows_dir_fs_describe_file(const WindowsDirFs *fs, const GuestFdResource *file, char *out, size_t cap);
-
 #endif

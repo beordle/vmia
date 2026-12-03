@@ -668,6 +668,10 @@ static int socket_stat(void *obj, KernelStat *out) {
     return 0;
 }
 
+static int socket_describe(void *obj, char *out, size_t cap) {
+    return kernel_file_inode_name(socket_stat, obj, out, cap);
+}
+
 static const KernelFileOps socket_file_ops = {
     .read = socket_read,
     .write = socket_write,
@@ -675,6 +679,7 @@ static const KernelFileOps socket_file_ops = {
     .get_flags = socket_get_flags,
     .set_flags = socket_set_flags,
     .stat = socket_stat,
+    .describe = socket_describe,
 };
 
 static int connect_guest(const GuestSockets *sockets, GuestFdResource resource,

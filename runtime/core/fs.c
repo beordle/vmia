@@ -245,16 +245,25 @@ void kernel_opened_release(KernelOpened *opened) {
     *opened = (KernelOpened){0};
 }
 
+// The absolute guest path of `file` when `mount`'s file system describes it: the mount's prefix,
+// which is the path of its root, joined with the path inside.
+static int describe_in(const KernelMount *mount, const GuestFdResource *file, char *out, size_t cap) {
+    char inside[KERNEL_PATH_MAX];
+    if (!mount->ops->describe_file || mount->ops->describe_file(mount->fs, file, inside, sizeof(inside)))
+        return -LINUX_ENOENT;
+    const char *head = strcmp(mount->prefix, "/") ? mount->prefix : "";
+    const char *tail = *head && !strcmp(inside, "/") ? "" : inside;
+    int length = snprintf(out, cap, "%s%s", head, tail);
+    return length < 0 || (size_t)length >= cap ? -LINUX_ENAMETOOLONG : 0;
+}
+
 int kernel_files_describe_file(const KernelFiles *files, const GuestFdResource *file, char *out, size_t cap) {
     for (unsigned i = 0; i < files->mount_count; ++i) {
         const KernelMount *mount = &files->mounts[i];
-        char inside[KERNEL_PATH_MAX];
-        if (!mount->ops->describe_file || mount->ops->describe_file(mount->fs, file, inside, sizeof(inside))) continue;
-        // A mount's root is its prefix.
-        const char *head = strcmp(mount->prefix, "/") ? mount->prefix : "";
-        const char *tail = *head && !strcmp(inside, "/") ? "" : inside;
-        int length = snprintf(out, cap, "%s%s", head, tail);
-        return length < 0 || (size_t)length >= cap ? -LINUX_ENAMETOOLONG : 0;
+        int error = describe_in(mount, file, out, cap);
+        // A file the lower layer opened (KernelMount.fallback) is its file system's.
+        if (error == -LINUX_ENOENT && mount->fallback) error = describe_in(mount->fallback, file, out, cap);
+        if (error != -LINUX_ENOENT) return error;
     }
     return -LINUX_ENOENT;
 }

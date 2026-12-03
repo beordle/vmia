@@ -101,6 +101,11 @@ static void eventfd_close(void *obj) {
     free(ev);
 }
 
+static int eventfd_describe(void *obj, char *out, size_t cap) {
+    (void)obj;
+    return kernel_file_anon_name("eventfd", out, cap);
+}
+
 static const KernelFileOps eventfd_ops = {
     .read = eventfd_read,
     .write = eventfd_write,
@@ -109,6 +114,7 @@ static const KernelFileOps eventfd_ops = {
     .set_flags = eventfd_set_flags,
     .get_flags = eventfd_get_flags,
     .stat = eventfd_stat,
+    .describe = eventfd_describe,
     .close = eventfd_close,
 };
 
@@ -223,6 +229,11 @@ static void timerfd_close(void *obj) {
     free(t);
 }
 
+static int timerfd_describe(void *obj, char *out, size_t cap) {
+    (void)obj;
+    return kernel_file_anon_name("timerfd", out, cap);
+}
+
 static const KernelFileOps timerfd_ops = {
     .read = timerfd_read,
     .poll_mask = timerfd_poll_mask,
@@ -231,6 +242,7 @@ static const KernelFileOps timerfd_ops = {
     .set_flags = timerfd_set_flags,
     .get_flags = timerfd_get_flags,
     .stat = eventfd_stat,
+    .describe = timerfd_describe,
     .close = timerfd_close,
 };
 
@@ -354,9 +366,15 @@ static int epoll_get_flags(void *obj) {
     return KOPEN_RDWR;
 }
 
+static int epoll_describe(void *obj, char *out, size_t cap) {
+    (void)obj;
+    return kernel_file_anon_name("eventpoll", out, cap);
+}
+
 static const KernelFileOps epoll_ops = {
     .get_flags = epoll_get_flags,
     .stat = eventfd_stat,
+    .describe = epoll_describe,
     .close = epoll_close,
 };
 

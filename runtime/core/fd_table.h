@@ -58,6 +58,12 @@ typedef struct KernelFileOps {
     int (*listen)(void *obj, int backlog);
     int (*connect)(void *obj, const void *addr, uint32_t addrlen);
     int (*accept)(void *obj, GuestFdTable *files, unsigned flags, void *addr, uint32_t *addrlen);
+    // The name readlink("/proc/self/fd/N") shows for an open file that no file system names
+    // (KernelFsOps.describe_file names the others): Linux's "pipe:[ino]", "socket:[ino]" or
+    // "anon_inode:[eventfd]", written NUL-terminated (kernel_file_inode_name,
+    // kernel_file_anon_name). Returns 0 or a negative Linux errno; NULL or an error leaves the
+    // file without a name of its own.
+    int (*describe)(void *obj, char *out, size_t cap);
     void (*close)(void *obj);
 } KernelFileOps;
 
@@ -98,6 +104,12 @@ const GuestFdResource *guest_file_resource(const GuestFileDescription *file);
 GuestFileDescription *guest_file_create(GuestFdTable *table, GuestFdResource resource);
 GuestFileDescription *guest_file_retain(GuestFileDescription *file);
 void guest_file_release(GuestFileDescription *file);
+// Linux's name for an open file that no path names, from what `stat` (its KernelFileOps.stat)
+// says of `obj`: "pipe:[ino]" for a FIFO, "socket:[ino]" for a socket. -LINUX_ENOENT for any
+// other type, -LINUX_ENAMETOOLONG when the name does not fit in `cap` bytes.
+int kernel_file_inode_name(int (*stat)(void *obj, KernelStat *out), void *obj, char *out, size_t cap);
+// Linux's name for an object on its anonymous inode: "anon_inode:[name]".
+int kernel_file_anon_name(const char *name, char *out, size_t cap);
 // Closes a resource that is not (or no longer) in an open file.
 void guest_resource_close(GuestFdResource resource);
 // Install and add take ownership even on failure.

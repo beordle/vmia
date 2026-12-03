@@ -435,6 +435,13 @@ static int fs_describe(void *opaque, KernelFsNode node, char *out, size_t cap) {
     return describe_fd(opaque, (int)node.handle, out, cap);
 }
 
+// The host knows where the file is now, so a rename shows; a file moved out of the root, or
+// whose name was removed, has no path inside the file system.
+static int fs_describe_file(void *opaque, const GuestFdResource *file, char *out, size_t cap) {
+    if (host_file_owner(file) != opaque) return -LINUX_ENOENT;
+    return describe_fd(opaque, host_file_fd(file), out, cap);
+}
+
 static int fs_node_of(void *opaque, const GuestFdResource *file, KernelFsNode *out) {
     if (host_file_owner(file) != opaque) return -LINUX_ENOTDIR;
     int fd = host_file_fd(file);
@@ -465,6 +472,7 @@ const KernelFsOps dir_fs_ops = {
     .chmod = fs_chmod,
     .utimens = fs_utimens,
     .describe = fs_describe,
+    .describe_file = fs_describe_file,
     .node_of = fs_node_of,
     .node_release = fs_node_release,
 };
@@ -496,8 +504,3 @@ void dir_fs_destroy(DirFs *fs) {
 }
 
 KernelFsNode dir_fs_root(const DirFs *fs) { return (KernelFsNode){.handle = (uintptr_t)fs->root}; }
-
-int dir_fs_describe_file(const DirFs *fs, const GuestFdResource *file, char *out, size_t cap) {
-    if (host_file_owner(file) != fs) return -LINUX_ENOENT;
-    return describe_fd(fs, host_file_fd(file), out, cap);
-}

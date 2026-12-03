@@ -317,6 +317,10 @@ static void file_close(void *object) {
     free(file);
 }
 
+static int file_describe(void *obj, char *out, size_t cap) {
+    return kernel_file_inode_name(file_stat, obj, out, cap);
+}
+
 const KernelFileOps host_file_ops = {
     .read = file_read,
     .write = file_write,
@@ -335,6 +339,7 @@ const KernelFileOps host_file_ops = {
     .utimens = file_utimens,
     .flock = file_flock,
     .lock = file_lock,
+    .describe = file_describe,
     .close = file_close,
 };
 

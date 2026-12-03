@@ -676,15 +676,6 @@ static int random_bytes(void *buffer, size_t length) {
 static int64_t process_id(void) { return getpid(); }
 static int64_t parent_process_id(void) { return getppid(); }
 
-// The guest path of an open host file, for /proc/self/fd.
-static int describe_host_file(GuestFdResource resource, char *out, size_t cap) {
-    if (!dir_fs_describe_file(&worker.root, &resource, out, cap)) return 0;
-    char inside[KERNEL_PATH_MAX];
-    if (dir_fs_describe_file(&worker.devices, &resource, inside, sizeof(inside))) return -LINUX_ENOENT;
-    int length = snprintf(out, cap, "%s%s", worker.host_devices.prefix, strcmp(inside, "/") ? inside : "");
-    return length < 0 || (size_t)length >= cap ? -LINUX_ENAMETOOLONG : 0;
-}
-
 // The guest's mount table: its root directory, the kernel's file systems, and the lower layers
 // below / and /dev.
 static void mount_file_systems(void) {
@@ -697,7 +688,6 @@ static void mount_file_systems(void) {
         fail("cannot open the root directory (ELFRUN_ROOT)");
     kernel_vfs_init(&worker.vfs, GUEST_X86_64, KERNEL_VFS_MOUNT_PROC | KERNEL_VFS_MOUNT_DEV | KERNEL_VFS_MOUNT_SYS,
                     memory(), &worker.files, random_bytes, process_id, parent_process_id);
-    worker.vfs.proc.describe_host_fd = describe_host_file;
     if (kernel_vfs_mount(&worker.vfs, files)) fail("cannot mount the kernel's file systems");
     if (dir_fs_init(&worker.devices, "/dev", &block_hooks)) fail("cannot open the host's /dev");
     worker.host_devices = (KernelMount){

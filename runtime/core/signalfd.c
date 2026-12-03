@@ -135,6 +135,11 @@ static void signalfd_close(GuestFdResource resource) {
     signalfd_free(signalfd);
 }
 
+static int signalfd_describe(void *obj, char *out, size_t cap) {
+    (void)obj;
+    return kernel_file_anon_name("signalfd", out, cap);
+}
+
 static const KernelFileOps signalfd_ops = {
     .read = signalfd_read,
     .write = signalfd_write,
@@ -143,6 +148,7 @@ static const KernelFileOps signalfd_ops = {
     .get_flags = signalfd_get_flags,
     .set_flags = signalfd_set_flags,
     .stat = signalfd_stat,
+    .describe = signalfd_describe,
 };
 
 int kernel_signalfd_is_resource(GuestFdResource resource) {

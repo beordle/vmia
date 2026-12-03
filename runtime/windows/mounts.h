@@ -24,7 +24,9 @@ enum { WINDOWS_MOUNTS_BOUND = 2, WINDOWS_MOUNTS_PATH = sizeof(((KernelMount *)0)
 typedef struct {
     void *handle; // the file, read-only
     char path[WINDOWS_MOUNTS_PATH];
+    // Set when mounted: the mount, and the locks its open files drop while they wait.
     KernelFileMount mount;
+    const KernelBlockHooks *block;
 } WindowsBoundFile;
 
 typedef struct {

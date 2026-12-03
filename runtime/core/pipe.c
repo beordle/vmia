@@ -278,6 +278,10 @@ static void pipe_close(void *obj) {
     free(end);
 }
 
+static int pipe_describe(void *obj, char *out, size_t cap) {
+    return kernel_file_inode_name(pipe_stat, obj, out, cap);
+}
+
 static const KernelFileOps pipe_ops = {
     .read = pipe_read,
     .write = pipe_write,
@@ -287,6 +291,7 @@ static const KernelFileOps pipe_ops = {
     .set_flags = pipe_set_flags,
     .get_flags = pipe_get_flags,
     .stat = pipe_stat,
+    .describe = pipe_describe,
     .close = pipe_close,
 };
 
@@ -517,6 +522,10 @@ static void pair_close(void *obj) {
     free(end);
 }
 
+static int pair_describe(void *obj, char *out, size_t cap) {
+    return kernel_file_inode_name(pair_stat, obj, out, cap);
+}
+
 static const KernelFileOps pair_ops = {
     .read = pair_read,
     .write = pair_write,
@@ -527,6 +536,7 @@ static const KernelFileOps pair_ops = {
     .get_flags = pair_get_flags,
     .stat = pair_stat,
     .shutdown = pair_shutdown,
+    .describe = pair_describe,
     .close = pair_close,
 };
 

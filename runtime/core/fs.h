@@ -135,8 +135,9 @@ typedef struct {
 
 enum { KERNEL_PATH_EMPTY_OK = 1 }; // AT_EMPTY_PATH: "" names dirfd itself
 
-// The absolute guest path of `file`, an open file of any mount's file system that describes its
-// files (KernelFsOps.describe_file). Returns 0, or -LINUX_ENOENT when no mount knows the file.
+// The absolute guest path of `file`, an open file of any mount's file system, or of a mount's
+// lower layer (KernelMount.fallback), that describes its files (KernelFsOps.describe_file).
+// Returns 0, or -LINUX_ENOENT when no mount knows the file.
 int kernel_files_describe_file(const KernelFiles *files, const GuestFdResource *file, char *out, size_t cap);
 
 // The mount a normalized absolute path is in, with the path below the mount's prefix; NULL when
