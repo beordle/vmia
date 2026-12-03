@@ -460,12 +460,84 @@ static char *generate(const KernelProcFs *fs, const char *path, size_t *length, 
             return kernel_loopback_render_proc(socket_files[i].protocol, socket_files[i].ipv6,
                                                fs->instance ? next_socket : NULL, fs->instance, length);
         }
+    if (!strcmp(path, "sys/fs/lease-break-time")) {
+        char line[16];
+        snprintf(line, sizeof(line), "%u\n", kernel_lease_break_time(fs->instance));
+        return *ino = 1009, copy_text(line, length);
+    }
     if (!strcmp(path, "cpuinfo")) return *ino = 1001, cpuinfo(fs, length);
     if (!strcmp(path, "uptime")) return *ino = 1003, uptime(length);
     return NULL;
 }
 
 // ---- Directories ------------------------------------------------------------------------------
+
+// /proc/sys and the directories below it hold the generated files whose names start with "sys/".
+static size_t sys_names(const char **names) {
+    size_t count = 0;
+    for (size_t i = 0; i < sizeof(fixed_files) / sizeof(fixed_files[0]); ++i)
+        if (!strncmp(fixed_files[i].name, "sys/", 4)) names[count++] = fixed_files[i].name;
+    for (size_t i = 0; i < sizeof(identity_files) / sizeof(identity_files[0]); ++i)
+        if (!strncmp(identity_files[i].name, "sys/", 4)) names[count++] = identity_files[i].name;
+    names[count++] = "sys/fs/lease-break-time";
+    return count;
+}
+enum { SYS_NAMES = sizeof(fixed_files) / sizeof(fixed_files[0]) + sizeof(identity_files) / sizeof(identity_files[0]) + 1 };
+
+// The name below `directory` that `name` starts with, as its length, or 0 when it is not below.
+static size_t below(const char *directory, const char *name) {
+    size_t length = strlen(directory);
+    if (strncmp(name, directory, length) || name[length] != '/') return 0;
+    const char *slash = strchr(name + length + 1, '/');
+    return slash ? (size_t)(slash - name) : strlen(name);
+}
+
+// A directory's inode: 1300 for /proc/sys, and one from its name for those below it.
+static uint64_t sys_ino(const char *path) {
+    uint64_t hash = 5381;
+    for (const char *p = path; *p; ++p) hash = hash * 33 + (unsigned char)*p;
+    return strcmp(path, "sys") ? 1301 + hash % 699 : 1300;
+}
+
+static int sys_directory(const char *path) {
+    const char *names[SYS_NAMES];
+    size_t count = sys_names(names);
+    for (size_t i = 0; i < count; ++i)
+        if (below(path, names[i])) return 1;
+    return 0;
+}
+
+static int sys_entries(const KernelProcFs *fs, const char *path, KernelDirEntry **entries, size_t *count) {
+    const char *names[SYS_NAMES];
+    size_t total = sys_names(names);
+    if (!(*entries = malloc((total + 2) * sizeof(**entries)))) return -LINUX_ENOMEM;
+    const char *parent_end = strrchr(path, '/');
+    char parent[KERNEL_PATH_MAX];
+    snprintf(parent, sizeof(parent), "%.*s", parent_end ? (int)(parent_end - path) : 0, path);
+    (*entries)[0] = (KernelDirEntry){".", sys_ino(path), KERNEL_DT_DIR};
+    (*entries)[1] = (KernelDirEntry){"..", parent_end ? sys_ino(parent) : 1000, KERNEL_DT_DIR};
+    *count = 2;
+    for (size_t i = 0; i < total; ++i) {
+        size_t end = below(path, names[i]);
+        if (!end) continue;
+        char child[KERNEL_PATH_MAX];
+        snprintf(child, sizeof(child), "%.*s", (int)end, names[i]);
+        const char *leaf = child + strlen(path) + 1;
+        int seen = 0;
+        for (size_t j = 2; j < *count && !seen; ++j) seen = !strcmp((*entries)[j].name, leaf);
+        if (seen) continue;
+        KernelDirEntry *entry = &(*entries)[(*count)++];
+        *entry = (KernelDirEntry){.ino = sys_ino(child), .type = KERNEL_DT_DIR};
+        if (!names[i][end]) {
+            size_t length = 0;
+            char *data = generate(fs, child, &length, &entry->ino);
+            free(data);
+            entry->type = KERNEL_DT_REG;
+        }
+        snprintf(entry->name, sizeof(entry->name), "%s", leaf);
+    }
+    return 0;
+}
 
 static KernelDirEntry *grow_entries(KernelDirEntry *entries, size_t count, size_t more) {
     KernelDirEntry *grown = realloc(entries, (count + more) * sizeof(*entries));
@@ -490,7 +562,7 @@ static int root_entries(const KernelProcFs *fs, KernelDirEntry **entries, size_t
         {".", 1000, KERNEL_DT_DIR}, {"..", 1, KERNEL_DT_DIR}, {"self", 1100, KERNEL_DT_LNK},
         {"thread-self", 1101, KERNEL_DT_LNK}, {"cpuinfo", 1001, KERNEL_DT_REG}, {"meminfo", 1002, KERNEL_DT_REG},
         {"uptime", 1003, KERNEL_DT_REG}, {"version", 1004, KERNEL_DT_REG}, {"loadavg", 1005, KERNEL_DT_REG},
-        {"stat", 1006, KERNEL_DT_REG}, {"net", 1200, KERNEL_DT_DIR},
+        {"stat", 1006, KERNEL_DT_REG}, {"net", 1200, KERNEL_DT_DIR}, {"sys", 1300, KERNEL_DT_DIR},
     };
     *count = sizeof(root) / sizeof(root[0]);
     if (!(*entries = malloc(sizeof(root)))) return -LINUX_ENOMEM;
@@ -587,6 +659,9 @@ static int procfs_open(void *instance, KernelFsNode dir, const char *relative, u
             count = sizeof(net) / sizeof(net[0]);
             if ((entries = malloc(sizeof(net)))) memcpy(entries, net, sizeof(net));
             else error = -LINUX_ENOMEM;
+        } else if (sys_directory(path)) {
+            ino = sys_ino(path);
+            error = sys_entries(fs, path, &entries, &count);
         } else {
             size_t length = 0;
             char *data = generate(fs, path, &length, &ino);
@@ -657,6 +732,7 @@ static int procfs_stat(void *instance, KernelFsNode dir, const char *relative, i
     out->blksize = 4096;
     if (!*path) return directory_stat(out, 1000, 0040555u, 2), 0;
     if (!strcmp(path, "net")) return directory_stat(out, 1200, 0040555u, 2), 0;
+    if (sys_directory(path)) return directory_stat(out, sys_ino(path), 0040555u, 2), 0;
     Target target;
     int in_process = process_target(fs, path, &target);
     if (in_process < 0) return in_process;
