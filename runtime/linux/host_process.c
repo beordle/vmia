@@ -4,6 +4,8 @@
 #include "../core/sys_process.h"
 
 #include <errno.h>
+#include <linux/futex.h>
+#include <stdatomic.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
@@ -16,6 +18,7 @@
 #include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #ifndef SYS_pidfd_open
@@ -92,10 +95,14 @@ static struct {
     pid_t worker;
     int pidfd;  // the worker's
     sem_t started;
+    // Set by the keeper once it has closed the descriptors it was made with, copies of the
+    // worker's: until then it holds their open files (an open file description lock, a pipe's
+    // end), so the worker does not go on before (spawn_keeper).
+    _Atomic uint32_t closed;
 } keeper;
 
 static void close_all_but(int kept) {
-    if (!syscall(SYS_close_range, 0, kept - 1, 0) && !syscall(SYS_close_range, kept + 1, ~0U, 0)) return;
+    if ((!kept || !syscall(SYS_close_range, 0, kept - 1, 0)) && !syscall(SYS_close_range, kept + 1, ~0U, 0)) return;
     for (int fd = 0; fd < DESCRIPTORS_WITHOUT_CLOSE_RANGE; ++fd)
         if (fd != kept) close(fd);
 }
@@ -104,6 +111,8 @@ static void close_all_but(int kept) {
 static int keeper_main(void *argument) {
     (void)argument;
     close_all_but(keeper.pidfd);
+    atomic_store(&keeper.closed, 1);
+    syscall(SYS_futex, &keeper.closed, FUTEX_WAKE, 1, NULL, NULL, 0);
     prctl(PR_SET_NAME, "elfrun-keeper", 0, 0, 0);
     // The worker's pidfd reads as ready once its last thread is gone. Every signal is blocked, so
     // nothing interrupts the wait. The system call itself: the C library's would take part in the
@@ -122,7 +131,11 @@ static void *spawn_keeper(void *argument) {
     void *stack = mmap(NULL, KEEPER_STACK_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK, -1, 0);
     // No exit signal: a keeper that ends before the worker tells it nothing (its reaper finds it
     // all the same), and the broker that adopts it gets SIGCHLD, as for any orphan.
+    atomic_store(&keeper.closed, 0);
     pid_t pid = stack == MAP_FAILED ? -1 : clone(keeper_main, (char *)stack + KEEPER_STACK_BYTES, CLONE_VM, NULL);
+    struct timespec check = {.tv_nsec = 100 * 1000 * 1000}; // a keeper killed meanwhile never sets it
+    while (pid > 0 && !atomic_load(&keeper.closed) && linux_host_alive(NULL, pid))
+        syscall(SYS_futex, &keeper.closed, FUTEX_WAIT, 0, &check, NULL, 0);
     close(keeper.pidfd);
     if (pid > 0 && kernel_instance_keep(keeper.process->instance, keeper.worker, pid)) {
         // No room to say who keeps the worker: the keeper would walk unawaited. It goes.

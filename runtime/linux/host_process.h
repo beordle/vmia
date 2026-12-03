@@ -16,7 +16,8 @@
 // pid and its guest tids are still its own.
 //
 // The keeper shares nothing else: it has its own descriptor table, with only a pidfd of the worker
-// in it, blocks every signal, and takes no lock, since the worker may have died holding any. It
+// in it (the copies of the worker's descriptors it starts with are closed before the worker goes
+// on, so that none of the worker's open files outlives the worker's own descriptors), blocks every signal, and takes no lock, since the worker may have died holding any. It
 // runs on the thread-local storage of a host thread of the worker that never ends (the one that
 // starts it), so what the walk's C library calls write there stays valid. It is the worker's
 // child: when the worker is gone, the instance's broker, the host subreaper, adopts and reaps it.

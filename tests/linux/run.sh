@@ -50,7 +50,7 @@ sh "$runtime/linux/build.sh" "$out"
 # shellcheck disable=SC2046 # one path or flag per word; paths contain no spaces
 "${CC:-cc}" -std=c11 -D_GNU_SOURCE -O1 -Wall -Wextra -Werror -I "$runtime" \
     $(runtime_cflags "$runtime" core host-linux abi-x86_64) $(runtime_sources "$runtime" core host-linux abi-x86_64) \
-    "$runtime/linux/broker.c" "$here/broker.c" -lpthread -o "$out/broker"
+    "$runtime/linux/broker.c" "$runtime/linux/host_process.c" "$here/broker.c" -lpthread -o "$out/broker"
 fi
 worker=$built/elfrun-linux
 
