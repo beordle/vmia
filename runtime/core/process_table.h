@@ -153,6 +153,10 @@ typedef struct KernelProcessTableHost {
     // Wakes the waits of process `notice->pid` on notice->events and sends it the signal. Called
     // with the lock released.
     void (*notify)(void *context, const KernelPidNotice *notice);
+    // Sends `signal` from the kernel (si_code SI_KERNEL, no sender) to host process `host`: what a
+    // terminal sends a group (a typed ^C, ^\ or ^Z; a hangup's SIGHUP and SIGCONT) and what an
+    // orphaned group with stopped members gets. Called with the lock released.
+    void (*signal)(void *context, int64_t host, int signal);
 } KernelProcessTableHost;
 
 // A process's view of the table: the shared records, and this host's part.
@@ -212,7 +216,11 @@ int kernel_ptable_set_comm(KernelProcessTable *table, int32_t id, const char *na
 int32_t kernel_ptable_exec(KernelProcessTable *table, int32_t pid, int32_t tid, const char *comm);
 // Process `pid` ended with wait status `status`: its threads go, it becomes a zombie its parent
 // is told about, and its children go to their reaper. A process whose parent reaps nothing
-// (KERNEL_PID_NOCLDWAIT, or no parent) goes at once.
+// (KERNEL_PID_NOCLDWAIT, or no parent) goes at once. As on Linux, a session leader's controlling
+// terminal hangs up: its foreground group gets SIGHUP, and the session loses it; and
+// a group that the exit orphans (no member keeps a parent in another group of its session) and
+// that has a stopped member gets SIGHUP and SIGCONT (KernelProcessTableHost.signal). The same goes
+// for kernel_ptable_host_exited.
 void kernel_ptable_exit(KernelProcessTable *table, int32_t pid, int32_t status);
 // The host process `host` ended with `status` (its host wait status, which is Linux's): what the
 // worker that owns the host child sees when it reaps it. A process that did not end through
@@ -322,10 +330,24 @@ enum GuestJobOperation {
     JOB_TTY_GET_MODE, JOB_TTY_SET_MODE, JOB_TTY_BYTES, JOB_TTY_IDENTIFY,
 };
 
-// Returns 0 or a negative Linux errno, the answer in *value.
+// Returns 0 or a negative Linux errno, the answer in *value. JOB_TTY_DETACH (TIOCNOTTY) from the
+// session leader hangs the terminal up: its foreground group gets SIGHUP and SIGCONT, and every
+// process of the session loses it.
 int kernel_ptable_job(KernelProcessTable *table, int32_t caller, enum GuestJobOperation operation, int32_t target,
                       uint32_t terminal, int32_t argument, int32_t *value);
 // Terminal `terminal` hung up: it is nobody's controlling terminal any more.
 void kernel_ptable_hangup(KernelProcessTable *table, uint32_t terminal);
+// Sends `signal` from the kernel to the foreground group of terminal `terminal`, the controlling
+// terminal of some session (KernelProcessTableHost.signal): what a character typed at it
+// generates. Nothing when no session has it.
+void kernel_ptable_signal_foreground(KernelProcessTable *table, uint32_t terminal, int signal);
+// Whether process `pid` is in a background group of terminal `terminal`, its controlling terminal,
+// for job control's checks (kernel_terminal_access): 0 when not (another terminal, no foreground
+// group, or the foreground one), 1 when it is, 2 when it is and its group is orphaned: no member
+// has a parent in another group of the session, which would continue a stopped job.
+int kernel_ptable_terminal_background(KernelProcessTable *table, int32_t pid, uint32_t terminal);
+// Whether process `pid` is in the foreground group of terminal `terminal`, which its session
+// controls. Takes no lock: callable from a signal handler.
+int kernel_ptable_in_foreground(const KernelProcessTable *table, int32_t pid, uint32_t terminal);
 
 #endif

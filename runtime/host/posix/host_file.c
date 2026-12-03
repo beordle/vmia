@@ -562,6 +562,11 @@ int host_open_flags(uint64_t kflags) {
     if (kflags & KOPEN_CREAT) flags |= O_CREAT;
     if (kflags & KOPEN_EXCL) flags |= O_EXCL;
     if (kflags & KOPEN_NOCTTY) flags |= O_NOCTTY;
+#ifdef __linux__
+    // Which session a terminal controls is the process table's (core/sys_process.h, "Terminals"):
+    // the host's sessions never get one from the guest.
+    flags |= O_NOCTTY;
+#endif
     if (kflags & KOPEN_TRUNC) flags |= O_TRUNC;
     if (kflags & KOPEN_APPEND) flags |= O_APPEND;
     if (kflags & KOPEN_NONBLOCK) flags |= O_NONBLOCK;
