@@ -720,7 +720,6 @@ static int64_t clone_thread(const uint64_t args[6]) {
 #ifdef ELF_RUNTIME_X86_SHADOW
     child->shadow = active->shadow;
     child->shadow.fs_base = child->fs_base;
-    child->shadow.table_base = (uintptr_t)x86_shadow_table;
     child->shadow.saved_rsp = args[1];
     child->shadow.saved_rax = 0;
 #else

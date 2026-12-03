@@ -10,15 +10,17 @@ enum {
     X86_BANK_BYTES = 64u << 20, // one read-write-execute code bank
     X86_PAGE_SIZE = 4096,
     // Each bank starts with a stub per trampoline (`jmp [rip]` and its target), and blocks reach
-    // the trampolines through them. So what a block contains depends on the bank's address and
-    // the guest's, not on where the host loaded the engine: a cached image stays valid.
+    // the trampolines through them; the lookup table's address follows them. So what a block
+    // contains depends on the bank's address and the guest's, not on where the host loaded the
+    // engine: a cached image stays valid.
     X86_STUB_INDIRECT = 0,
     X86_STUB_DIRECT,
     X86_STUB_SYSCALL,
     X86_STUB_TRAP,
     X86_STUB_COUNT,
     X86_STUB_BYTES = 16,
-    X86_BANK_HEADER_BYTES = 64,
+    X86_BANK_TABLE_SLOT = X86_STUB_COUNT * X86_STUB_BYTES,
+    X86_BANK_HEADER_BYTES = X86_BANK_TABLE_SLOT + 16,
 };
 
 typedef struct X86Block {

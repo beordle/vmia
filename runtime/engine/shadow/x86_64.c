@@ -23,7 +23,7 @@ typedef struct WatchPage {
     struct WatchPage *next;
 } WatchPage;
 
-X86BlockEntry x86_shadow_table[X86_TABLE_SIZE];
+static X86BlockEntry x86_shadow_table[X86_TABLE_SIZE];
 
 static struct {
     X86ShadowHost host;
@@ -44,10 +44,6 @@ static struct {
     X86ShadowStats stats;
 } engine;
 
-static inline size_t table_slot(uint64_t guest_rip) {
-    return (size_t)((guest_rip ^ (guest_rip >> 12)) & (X86_TABLE_SIZE - 1));
-}
-
 static inline size_t block_bucket(uint64_t guest_rip) {
     return (size_t)((guest_rip ^ (guest_rip >> 11) ^ (guest_rip >> 23)) & (X86_BLOCK_BUCKETS - 1));
 }
@@ -64,7 +60,7 @@ static void write_stubs(unsigned char *bank) {
         [X86_STUB_SYSCALL] = (uintptr_t)x86_64_shadow_syscall_trampoline,
         [X86_STUB_TRAP] = (uintptr_t)x86_64_shadow_trap_trampoline,
     };
-    _Static_assert(X86_STUB_COUNT * X86_STUB_BYTES <= X86_BANK_HEADER_BYTES, "bank header");
+    _Static_assert(X86_BANK_TABLE_SLOT + 8 <= X86_BANK_HEADER_BYTES, "bank header");
     for (size_t i = 0; i < X86_STUB_COUNT; ++i) {
         unsigned char *stub = bank + i * X86_STUB_BYTES;
         static const unsigned char jump[6] = {0xff, 0x25, 0, 0, 0, 0};
@@ -72,6 +68,8 @@ static void write_stubs(unsigned char *bank) {
         memcpy(stub + 6, &targets[i], 8);
         stub[14] = stub[15] = 0xcc;
     }
+    const uintptr_t table = (uintptr_t)x86_shadow_table;
+    memcpy(bank + X86_BANK_TABLE_SLOT, &table, sizeof(table));
 }
 
 static uintptr_t stub(const unsigned char *bank, size_t which) { return (uintptr_t)bank + which * X86_STUB_BYTES; }
@@ -128,11 +126,25 @@ X86Block *x86_shadow_find_block(uint64_t guest_rip) {
     return NULL;
 }
 
+// Translated code reads an entry's key, then its shadow PC (shadow_emit.c): the key is published
+// last, so a reader that sees it also sees the PC that goes with it.
 static void publish_table_slot(uint64_t guest_rip, uintptr_t shadow_pc) {
-    size_t idx = table_slot(guest_rip);
-    __atomic_store_n(&x86_shadow_table[idx].shadow_pc, 0, __ATOMIC_RELEASE);
-    __atomic_store_n(&x86_shadow_table[idx].guest_rip, guest_rip, __ATOMIC_RELEASE);
-    __atomic_store_n(&x86_shadow_table[idx].shadow_pc, shadow_pc, __ATOMIC_RELEASE);
+    X86BlockEntry *entry = &x86_shadow_table[x86_table_index(guest_rip)];
+    __atomic_store_n(&entry->key, (uint64_t)X86_TABLE_EMPTY_KEY, __ATOMIC_RELEASE);
+    __atomic_store_n(&entry->shadow_pc, shadow_pc, __ATOMIC_RELEASE);
+    __atomic_store_n(&entry->key, x86_table_key(guest_rip), __ATOMIC_RELEASE);
+}
+
+static void evict_table_slot(uint64_t guest_rip) {
+    X86BlockEntry *entry = &x86_shadow_table[x86_table_index(guest_rip)];
+    uint64_t key = x86_table_key(guest_rip);
+    __atomic_compare_exchange_n(&entry->key, &key, (uint64_t)X86_TABLE_EMPTY_KEY, 0, __ATOMIC_ACQ_REL,
+                                __ATOMIC_ACQUIRE);
+}
+
+static void clear_table(void) {
+    for (size_t i = 0; i < X86_TABLE_SIZE; ++i)
+        x86_shadow_table[i] = (X86BlockEntry){.key = X86_TABLE_EMPTY_KEY};
 }
 
 static void watch_page_locked(uint64_t page) {
@@ -186,7 +198,7 @@ static int no_signal(void) { return 0; }
 int x86_shadow_init(const X86ShadowHost *host) {
     if (!x86_insn_policy_supported(&host->policy, &host->insn)) return -1;
     memset(&engine, 0, sizeof(engine));
-    memset(x86_shadow_table, 0, sizeof(x86_shadow_table));
+    clear_table();
     engine.host = *host;
     kernel_mutex_init(&engine.lock);
     static const ExecHooks hooks = {
@@ -203,7 +215,6 @@ int x86_shadow_init(const X86ShadowHost *host) {
 void x86_shadow_thread_init(X86ThreadState *state, void *dispatch_sp, uint64_t rip, uint64_t rsp) {
     memset(state, 0, sizeof(*state));
     state->dispatch_sp = dispatch_sp;
-    state->table_base = (uintptr_t)x86_shadow_table;
     state->saved_rflags = 0x202;
     state->saved_rip = rip;
     state->saved_rsp = rsp;
@@ -280,6 +291,7 @@ X86Block *x86_shadow_translate(uint64_t guest_rip, X86TranslateResult *info) {
         .direct_tramp = stub(bank, X86_STUB_DIRECT),
         .syscall_tramp = stub(bank, X86_STUB_SYSCALL),
         .trap_tramp = stub(bank, X86_STUB_TRAP),
+        .table_slot = (uintptr_t)bank + X86_BANK_TABLE_SLOT,
         .insn_actions = engine.host.policy.actions,
         .immutable = immutable,
     };
@@ -426,11 +438,7 @@ static void invalidate_range_locked(uint64_t start, uint64_t size) {
             X86Block *b = *aslot;
             uint64_t b_end = b->guest_rip + b->guest_bytes;
             if (b->guest_rip < end && b_end > start) {
-                size_t idx = table_slot(b->guest_rip);
-                if (__atomic_load_n(&x86_shadow_table[idx].guest_rip, __ATOMIC_ACQUIRE) == b->guest_rip) {
-                    __atomic_store_n(&x86_shadow_table[idx].shadow_pc, 0, __ATOMIC_RELEASE);
-                    __atomic_store_n(&x86_shadow_table[idx].guest_rip, 0, __ATOMIC_RELEASE);
-                }
+                evict_table_slot(b->guest_rip);
                 size_t bkt = block_bucket(b->guest_rip);
                 X86Block **bslot = &engine.buckets[bkt];
                 while (*bslot && *bslot != b) bslot = &(*bslot)->next_bucket;
@@ -474,7 +482,7 @@ static void invalidate_range(uint64_t start, size_t size) {
 
 void x86_shadow_reset_all(void) {
     kernel_mutex_lock(&engine.lock);
-    memset(x86_shadow_table, 0, sizeof(x86_shadow_table));
+    clear_table();
     memset(engine.buckets, 0, sizeof(engine.buckets));
     while (engine.all_blocks) {
         X86Block *next = engine.all_blocks->next_all;

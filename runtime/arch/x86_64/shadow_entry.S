@@ -107,8 +107,9 @@ X86_SYM(x86_64_shadow_enter_asm):
     mov rax, X86_ARG2
     jmp L_x86_restore_and_go
 
-// Fast lock-free indirect branch / RET dispatcher!
-// Entry contract (set up by emitter):
+// Indirect branch / RET whose target translated code did not find in the lookup table (the
+// emitter's emit_indirect_jump probes it inline): translate the target and continue there.
+// Entry contract (set up by the emitter):
 //   rax = guest target RIP
 //   rdx = X86ThreadState *state
 //   [rdx + X86_SCRATCH0] = guest rax
@@ -119,32 +120,7 @@ X86_SYM(x86_64_shadow_enter_asm):
 X86_SYM(x86_64_shadow_dispatch_indirect):
     mov [rdx + X86_SCRATCH2], rsp        // save guest RSP
     mov rsp, [rdx + X86_DISPATCH_SP]     // switch to host stack (Red Zone 100% untouched!)
-    pushfq                               // save guest RFLAGS on host stack
-    mov [rdx + X86_SCRATCH3], rcx        // borrow rcx briefly
-    // Hash guest RIP in rax: ((rax ^ (rax >> 12)) & (X86_TABLE_SIZE - 1)) * 16
-    mov rcx, rax
-    shr rcx, 12
-    xor rcx, rax
-    and rcx, (X86_TABLE_SIZE - 1)
-    shl rcx, 4
-    add rcx, [rdx + X86_TABLE_BASE]
-    cmp [rcx + X86_ENTRY_GUEST], rax
-    jne L_ind_miss
-    mov rcx, [rcx + X86_ENTRY_SHADOW]
-    test rcx, rcx
-    jz L_ind_miss
-    mov rax, rcx
-    // Fast HIT!
-    mov rcx, [rdx + X86_SCRATCH3]        // restore guest rcx
-    popfq                                // restore guest RFLAGS
-    mov rsp, [rdx + X86_SCRATCH2]        // restore guest RSP
-    mov [rsp - 144], rax                 // target shadow_pc outside Red Zone
-    mov rax, [rdx + X86_SCRATCH0]        // restore guest rax
-    mov rdx, [rdx + X86_SCRATCH1]        // restore guest rdx
-    jmp qword ptr [rsp - 144]
-
-L_ind_miss:
-    mov rcx, [rdx + X86_SCRATCH3]        // restore guest rcx
+    pushfq
     pop qword ptr [rdx + X86_SAVED_RFLAGS]
     mov [rdx + X86_SCRATCH3], rax        // save target guest_rip across macro
     x86_save_body

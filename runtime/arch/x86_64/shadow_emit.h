@@ -7,18 +7,26 @@
 #include <stdint.h>
 
 typedef struct {
-    uint64_t guest_rip;
+    uint64_t key; // x86_table_key(guest RIP), or X86_TABLE_EMPTY_KEY
     uintptr_t shadow_pc;
 } X86BlockEntry;
 
 _Static_assert(sizeof(X86BlockEntry) == 16, "X86BlockEntry size");
-_Static_assert(offsetof(X86BlockEntry, guest_rip) == X86_ENTRY_GUEST, "X86_ENTRY_GUEST");
+_Static_assert(X86_TABLE_BITS == 16, "translated code indexes the table with 16-bit movzx");
+_Static_assert(offsetof(X86BlockEntry, key) == X86_ENTRY_KEY, "X86_ENTRY_KEY");
 _Static_assert(offsetof(X86BlockEntry, shadow_pc) == X86_ENTRY_SHADOW, "X86_ENTRY_SHADOW");
+
+// The lookup table's index and key for a guest RIP (shadow_abi.h); translated code computes the
+// same (shadow_emit.c, emit_indirect_jump).
+static inline size_t x86_table_index(uint64_t rip) {
+    uint32_t low = (uint32_t)rip;
+    return (size_t)((low + (__builtin_bswap32(low) & 0xffffu)) & 0xffffu);
+}
+static inline uint64_t x86_table_key(uint64_t rip) { return 0 - rip; }
 
 typedef struct X86ThreadState {
     uint64_t fs_base;
     void *dispatch_sp;
-    uintptr_t table_base;
     uint64_t scratch[4];
     uint64_t saved_rax;
     uint64_t saved_rcx;
@@ -43,7 +51,6 @@ typedef struct X86ThreadState {
 
 _Static_assert(offsetof(X86ThreadState, fs_base) == X86_FS_BASE, "X86_FS_BASE");
 _Static_assert(offsetof(X86ThreadState, dispatch_sp) == X86_DISPATCH_SP, "X86_DISPATCH_SP");
-_Static_assert(offsetof(X86ThreadState, table_base) == X86_TABLE_BASE, "X86_TABLE_BASE");
 _Static_assert(offsetof(X86ThreadState, scratch) == X86_SCRATCH0, "X86_SCRATCH0");
 _Static_assert(offsetof(X86ThreadState, saved_rax) == X86_SAVED_RAX, "X86_SAVED_RAX");
 _Static_assert(offsetof(X86ThreadState, saved_rsp) == X86_SAVED_RSP, "X86_SAVED_RSP");
@@ -53,7 +60,7 @@ _Static_assert(offsetof(X86ThreadState, saved_xmm) == X86_SAVED_XMM, "X86_SAVED_
 
 // Bump whenever the code the translator emits for the same request changes: translations saved
 // to disk (engine/shadow/x86_64_image.c) are only reused by the same translator.
-#define X86_TRANSLATOR_VERSION 2
+#define X86_TRANSLATOR_VERSION 4
 
 typedef struct {
     const unsigned char *bytes; // Guest bytes starting at guest_rip
@@ -66,6 +73,9 @@ typedef struct {
     uintptr_t direct_tramp;
     uintptr_t syscall_tramp;
     uintptr_t trap_tramp;
+    // The address of 8 bytes holding the lookup table's address (shadow_abi.h), for the inline
+    // probe of indirect branches. Like the trampolines, it lies in the block's bank.
+    uintptr_t table_slot;
     // X86InsnAction for each X86InsnClass (arch/x86_64/insn_policy.h); NULL runs every instruction.
     const uint8_t *insn_actions;
     int immutable;              // Non-zero for read-only RX code (allows direct jump patching)

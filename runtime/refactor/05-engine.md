@@ -42,7 +42,15 @@
 >
 > Linux 上两个引擎（`ELFRUN_ENGINE=shadow|aot`，默认 aot）跑同一组测试（`tests/linux/run.sh`），另有缓存命中、策略模拟和禁止的测试。Windows 的 x64 影子构建用同一份引擎，但还没有接缓存和策略的宿主部分；Windows 的模式 (i)（构建期 profile 改写）以后可以由 AOT 模式取代。
 >
-> **Linux 原地引擎已退役。** 它（Syscall User Dispatch + FSGSBASE）让 guest 指令直接在宿主 CPU 上执行，因此无法执行指令策略，也没有快照需要的安全点；Linux 宿主又只用于开发和验证，没有产品路径依赖它。翻译引擎同样让 guest 留在自己的地址上。实测（静态 musl 程序，单位秒，宿主 / 原地 / 影子 / AOT）：递归 fib(32) 0.01 / 0.01 / 0.05 / 0.05，紧循环 0.05 / 0.06 / 0.05 / 0.05，qsort 200 万项 0.61 / 0.72 / 5.66 / 5.46，函数指针调用 1 亿次 0.11 / 0.11 / 2.23 / 2.21。直线代码没有可测的开销，间接跳转、经指针调用和返回慢 8 到 20 倍，原因见 90-known-defects.md 的"间接分支经调度器"。macOS 和 Windows 的原地路径是产品路径，在 aarch64 有 AOT、间接分支优化完成并重新测量之前保留。
+> **Linux 原地引擎已退役。** 它（Syscall User Dispatch + FSGSBASE）让 guest 指令直接在宿主 CPU 上执行，因此无法执行指令策略，也没有快照需要的安全点；Linux 宿主又只用于开发和验证，没有产品路径依赖它。翻译引擎同样让 guest 留在自己的地址上。实测（静态 musl 程序，单位秒，宿主 / 原地 / 影子 / AOT）：递归 fib(32) 0.01 / 0.01 / 0.05 / 0.05，紧循环 0.05 / 0.06 / 0.05 / 0.05，qsort 200 万项 0.61 / 0.72 / 5.66 / 5.46，函数指针调用 1 亿次 0.11 / 0.11 / 2.23 / 2.21。直线代码没有可测的开销，间接跳转、经指针调用和返回当时慢 8 到 20 倍：每次都经调度器切栈、`pushfq`/`popfq`、查表。macOS 和 Windows 的原地路径是产品路径，在 aarch64 有 AOT 之前保留。
+>
+> **间接分支优化（翻译器第 4 版）。** 三处改动，影子模式和 AOT 模式同时受益：
+>
+> 1. 查找表在生成代码里内联探测，只用不改 RFLAGS 的指令：表项存 guest RIP 的相反数，`lea` 求和后 `jrcxz`；下标是 RIP 低 16 位加上 `bswap` 后的 16..31 位，`bswap`、`movzx`、`lea` 就能算。表地址放在每个代码银行头部，用 RIP 相对寻址读；guest 的 rax、rcx、rdx 暂存在红区以下。命中路径不碰线程状态，不切栈，不保存 RFLAGS；未命中才进 `x86_64_shadow_dispatch_indirect`。
+> 2. `call` 压 guest 返回地址改成一次 8 字节写（`push imm32` 或 `push [rip + 字面量]`，字面量放在块尾）。原来是两次 4 字节写，被调用者 `ret` 的 8 字节读无法从存储转发，每次调用都停顿十几个周期，直接调用加返回因此比宿主慢 17 倍。
+> 3. 线程状态去掉 `table_base`；`x86_shadow_table` 只在引擎内部可见。
+>
+> 优化后（单位秒，宿主 / 影子 / AOT，取三次最好）：fib(32) 0.01 / 0.01 / 0.01，紧循环 0.05 / 0.05 / 0.05，qsort 200 万项 0.62 / 0.92 / 0.94，函数指针调用 1 亿次 0.10 / 0.24 / 0.24；直接调用加返回 1 亿次 0.05 / 0.14。返回地址栈和每个调用点的内联缓存还没做，记在 90-known-defects.md。
 
 `windows/x86_shadow.c`（现 `engine/shadow/x86_64.c`）原来的形态最接近目标：它已经是一个独立模块，对外只有 `x86_shadow_init`、`x86_shadow_lookup_or_translate`、`x86_shadow_reset_all`、`x86_shadow_handle_veh`、`x86_shadow_stats` 五个函数，失效经 1.2 的 `ExecHooks`。但它直接调用 Win32 接口，并且它的进入汇编 `arch/x86_64/shadow_entry.S:120`、`210` 用 `gs:[0x30]` 取 Windows 的 TEB 来找线程状态。
 

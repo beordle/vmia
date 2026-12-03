@@ -55,9 +55,6 @@ typedef struct {
     int trace;
 } X86ShadowHost;
 
-// The lookup table translated code probes; X86ThreadState.table_base points here.
-extern X86BlockEntry x86_shadow_table[X86_TABLE_SIZE];
-
 // Also registers this engine's ExecHooks (core/exec_hooks.h); invalidation goes through them.
 // Fails when the host lacks what the instruction policy needs.
 int x86_shadow_init(const X86ShadowHost *host);

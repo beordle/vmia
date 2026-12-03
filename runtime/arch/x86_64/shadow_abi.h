@@ -27,40 +27,46 @@
 #define X86_CALL_SPACE 0
 #endif
 
-// Lock-free block lookup table (power-of-two size, 16-byte entries: {guest_rip, shadow_pc}).
+// Lock-free block lookup table: 2^16 entries of 16 bytes, {key, shadow_pc}, where key is the
+// two's complement negation of the guest RIP, so that `lea rcx, [rcx + rip]` is zero on a match
+// and translated code can test it with `jrcxz` without touching RFLAGS. The index is the low 16
+// bits of the RIP plus its byte-swapped bits 16..31 (x86_table_index), which `bswap`, `movzx` and
+// `lea` compute without touching RFLAGS either. An empty entry holds X86_TABLE_EMPTY_KEY, the key
+// of RIP 2^64 - 1, which no user-space code has.
 #define X86_TABLE_BITS 16
 #define X86_TABLE_SIZE (1 << X86_TABLE_BITS)
 
 // Offsets inside X86ThreadState.
 #define X86_FS_BASE 0
 #define X86_DISPATCH_SP 8
-#define X86_TABLE_BASE 16
-#define X86_SCRATCH0 24
-#define X86_SCRATCH1 32
-#define X86_SCRATCH2 40
-#define X86_SCRATCH3 48
-#define X86_SAVED_RAX 56
-#define X86_SAVED_RCX 64
-#define X86_SAVED_RDX 72
-#define X86_SAVED_RBX 80
-#define X86_SAVED_RSP 88
-#define X86_SAVED_RBP 96
-#define X86_SAVED_RSI 104
-#define X86_SAVED_RDI 112
-#define X86_SAVED_R8 120
-#define X86_SAVED_R9 128
-#define X86_SAVED_R10 136
-#define X86_SAVED_R11 144
-#define X86_SAVED_R12 152
-#define X86_SAVED_R13 160
-#define X86_SAVED_R14 168
-#define X86_SAVED_R15 176
-#define X86_SAVED_RFLAGS 184
-// 16-byte aligned XMM0..XMM15 save area (16 * 16 = 256 bytes -> ends at 448).
+#define X86_SCRATCH0 16
+#define X86_SCRATCH1 24
+#define X86_SCRATCH2 32
+#define X86_SCRATCH3 40
+#define X86_SAVED_RAX 48
+#define X86_SAVED_RCX 56
+#define X86_SAVED_RDX 64
+#define X86_SAVED_RBX 72
+#define X86_SAVED_RSP 80
+#define X86_SAVED_RBP 88
+#define X86_SAVED_RSI 96
+#define X86_SAVED_RDI 104
+#define X86_SAVED_R8 112
+#define X86_SAVED_R9 120
+#define X86_SAVED_R10 128
+#define X86_SAVED_R11 136
+#define X86_SAVED_R12 144
+#define X86_SAVED_R13 152
+#define X86_SAVED_R14 160
+#define X86_SAVED_R15 168
+#define X86_SAVED_RFLAGS 176
+// 16-byte aligned XMM0..XMM15 save area (16 * 16 = 256 bytes -> ends at 448), after 8 bytes of padding.
 #define X86_SAVED_XMM 192
 
+#define X86_TABLE_EMPTY_KEY 1
+
 // Size and field offsets of X86BlockEntry (16 bytes).
-#define X86_ENTRY_GUEST 0
+#define X86_ENTRY_KEY 0
 #define X86_ENTRY_SHADOW 8
 
 #endif

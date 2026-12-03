@@ -8,6 +8,10 @@
 enum {
     X86_MAX_BLOCK_INSNS = 64,
     X86_MAX_BLOCK_BYTES = 16384,
+    // Room kept for the block's exit stubs: up to X86_MAX_BLOCK_EXITS, each with an inline table
+    // probe when the block is mutable.
+    X86_BLOCK_TAIL_BYTES = 1024,
+    X86_MAX_BLOCK_LITERALS = 4,
 };
 
 // Operand descriptor flags for 1-byte and 0F 2-byte opcode tables.
@@ -291,8 +295,13 @@ typedef struct {
     uintptr_t direct_tramp;
     uintptr_t syscall_tramp;
     uintptr_t trap_tramp;
+    uintptr_t table_slot;
     int immutable;
     int overflow;
+    // 8-byte constants the block reads RIP-relative, placed after its code: where each disp32 is
+    // and the value it addresses.
+    struct { size_t disp_pos; uint64_t value; } literals[X86_MAX_BLOCK_LITERALS];
+    size_t literal_count;
 } X86Emit;
 
 static inline void eb(X86Emit *e, uint8_t b) {
@@ -387,14 +396,84 @@ static void emit_jmp_abs_via_disp_tramp(X86Emit *e, uintptr_t target) {
     }
 }
 
-// Push exact 64-bit guest logical return address without touching RFLAGS or any GPR!
+// Pushes the guest return address of a call, without touching RFLAGS or any register: one 8-byte
+// store, so the callee's `ret`, which reads it back with one 8-byte load, gets it by store
+// forwarding (two 4-byte stores would make that load wait for them to reach the cache).
 static void emit_push_guest_ret(X86Emit *e, uint64_t ret_rip) {
-    // lea rsp, [rsp - 8]  (48 8d 64 24 f8)
-    eb(e, 0x48u); eb(e, 0x8du); eb(e, 0x64u); eb(e, 0x24u); eb(e, 0xf8u);
-    // mov dword ptr [rsp], lo32  (c7 04 24 lo32)
-    eb(e, 0xc7u); eb(e, 0x04u); eb(e, 0x24u); eu32(e, (uint32_t)ret_rip);
-    // mov dword ptr [rsp + 4], hi32  (c7 44 24 04 hi32)
-    eb(e, 0xc7u); eb(e, 0x44u); eb(e, 0x24u); eb(e, 0x04u); eu32(e, (uint32_t)(ret_rip >> 32));
+    if ((uint64_t)(int64_t)(int32_t)ret_rip == ret_rip) {
+        eb(e, 0x68u); eu32(e, (uint32_t)ret_rip); // push imm32 (sign-extended)
+        return;
+    }
+    if (e->literal_count == X86_MAX_BLOCK_LITERALS) {
+        e->overflow = 1;
+        return;
+    }
+    eb(e, 0xffu); eb(e, 0x35u); // push qword ptr [rip + disp32], placed by emit_literals
+    e->literals[e->literal_count].disp_pos = e->len;
+    e->literals[e->literal_count++].value = ret_rip;
+    eu32(e, 0);
+}
+
+static void emit_literals(X86Emit *e) {
+    while ((e->shadow_base + e->len) % 8) eb(e, 0xccu);
+    for (size_t i = 0; i < e->literal_count; ++i) {
+        size_t at = e->literals[i].disp_pos;
+        int32_t disp = (int32_t)(e->len - (at + 4));
+        eu64(e, e->literals[i].value);
+        if (!e->overflow) memcpy(e->buf + at, &disp, 4);
+    }
+}
+
+// Where an indirect branch keeps guest registers while it looks up its target: below the guest's
+// red zone, relative to the guest's RSP after the branch (as after a `call` or `ret`).
+enum { STAGE_RAX = -136, STAGE_RCX = -144, STAGE_RDX = -152, STAGE_TARGET = -160 };
+
+// Jumps to the translation of the guest RIP in rax. Entry contract, which the code before it sets
+// up: rax = guest target RIP, guest rax at [rsp + STAGE_RAX]; every other register, RSP and RFLAGS
+// are the guest's.
+//
+// The lookup table (shadow_abi.h) is probed inline, with instructions that leave RFLAGS alone and
+// with the table's address read from the bank: a hit costs about twenty instructions and touches
+// neither the thread state nor the host stack. A miss goes to the dispatcher
+// (x86_64_shadow_dispatch_indirect), which translates the target and publishes it in the table.
+static void emit_indirect_jump(X86Emit *e) {
+    emit_save_reg_redzone(e, 1, STAGE_RCX);
+    emit_save_reg_redzone(e, 2, STAGE_RDX);
+    int64_t slot = (int64_t)e->table_slot - (int64_t)(e->shadow_base + e->len + 7);
+    if (slot < INT32_MIN || slot > INT32_MAX) e->overflow = 1;
+    eb(e, 0x48u); eb(e, 0x8bu); eb(e, 0x15u); eu32(e, (uint32_t)(int32_t)slot); // mov rdx, [rip + slot]
+    eb(e, 0x89u); eb(e, 0xc1u);                        // mov ecx, eax
+    eb(e, 0x0fu); eb(e, 0xc9u);                        // bswap ecx
+    eb(e, 0x0fu); eb(e, 0xb7u); eb(e, 0xc9u);          // movzx ecx, cx
+    eb(e, 0x8du); eb(e, 0x0cu); eb(e, 0x01u);          // lea ecx, [rcx + rax]
+    eb(e, 0x0fu); eb(e, 0xb7u); eb(e, 0xc9u);          // movzx ecx, cx: x86_table_index
+    eb(e, 0x8du); eb(e, 0x0cu); eb(e, 0x09u);          // lea ecx, [rcx + rcx]
+    eb(e, 0x48u); eb(e, 0x8du); eb(e, 0x14u); eb(e, 0xcau); // lea rdx, [rdx + rcx * 8]: the entry
+    eb(e, 0x48u); eb(e, 0x8bu); eb(e, 0x0au);          // mov rcx, [rdx + X86_ENTRY_KEY]
+    eb(e, 0x48u); eb(e, 0x8du); eb(e, 0x0cu); eb(e, 0x01u); // lea rcx, [rcx + rax]: 0 on a match
+    eb(e, 0xe3u);                                      // jrcxz hit
+    size_t hit_rel = e->len;
+    eb(e, 0);
+
+    // Miss: the dispatcher's entry contract (rdx = state, scratch0/1 = guest rax/rdx).
+    emit_load_teb_state(e, 2);
+    emit_load_reg_redzone(e, 1, STAGE_RAX);
+    emit_store_mem_disp8(e, 2, X86_SCRATCH0, 1);
+    emit_load_reg_redzone(e, 1, STAGE_RDX);
+    emit_store_mem_disp8(e, 2, X86_SCRATCH1, 1);
+    emit_load_reg_redzone(e, 1, STAGE_RCX);
+    emit_jmp_abs_via_disp_tramp(e, e->indirect_tramp);
+
+    size_t distance = e->len - (hit_rel + 1);
+    if (distance > 127) e->overflow = 1;
+    else if (!e->overflow) e->buf[hit_rel] = (uint8_t)distance;
+    // Hit: restore the guest's rax, rcx and rdx and jump through the staged target.
+    emit_load_mem_disp8(e, 0, 2, X86_ENTRY_SHADOW);
+    emit_save_reg_redzone(e, 0, STAGE_TARGET);
+    emit_load_reg_redzone(e, 0, STAGE_RAX);
+    emit_load_reg_redzone(e, 1, STAGE_RCX);
+    emit_load_reg_redzone(e, 2, STAGE_RDX);
+    eb(e, 0xffu); eb(e, 0xa4u); eb(e, 0x24u); eu32(e, (uint32_t)STAGE_TARGET); // jmp [rsp + STAGE_TARGET]
 }
 
 // Emit direct branch to `target_guest_rip`:
@@ -407,14 +486,9 @@ typedef struct {
 } DirectExit;
 
 static void emit_indirect_exit_const(X86Emit *e, uint64_t target_rip) {
-    // Save guest rdx & rax, load rdx=state, rax=target_rip, jmp indirect_tramp.
-    emit_save_reg_redzone(e, 2, -136);          // [rsp-136] = guest rdx
-    emit_load_teb_state(e, 2);                  // rdx = state
-    emit_store_mem_disp8(e, 2, X86_SCRATCH0, 0); // state->scratch0 = guest rax
-    emit_load_reg_redzone(e, 0, -136);          // rax = guest rdx
-    emit_store_mem_disp8(e, 2, X86_SCRATCH1, 0); // state->scratch1 = guest rdx
-    emit_movabs(e, 0, target_rip);              // rax = target_rip
-    emit_jmp_abs_via_disp_tramp(e, e->indirect_tramp);
+    emit_save_reg_redzone(e, 0, STAGE_RAX);
+    emit_movabs(e, 0, target_rip);
+    emit_indirect_jump(e);
 }
 
 static void emit_direct_exit_stub(X86Emit *e, DirectExit ex) {
@@ -642,51 +716,14 @@ static void emit_far_rip_rel(X86Emit *e, const unsigned char *raw, const X86Deco
     emit_load_reg_redzone(e, tmp, -144 - rsp_delta);
 }
 
-// Emit indirect target computation for `call r/m64` (FF /2) or `jmp r/m64` (FF /4) into rax,
-// preserving guest rax in state->scratch0 and guest rdx in state->scratch1!
+// `call r/m64` (FF /2) or `jmp r/m64` (FF /4): loads the target into rax with the instruction's own
+// operand, while every guest register and RSP still hold the values it addresses with (a `call`
+// pushes the guest return address only afterwards), then jumps there. Touches no RFLAGS and
+// nothing in the red zone.
 static void emit_indirect_rm(X86Emit *e, const unsigned char *raw, const X86Decoded *d,
                              uint64_t guest_next_rip, int is_call) {
-    // Step 1: save guest rdx at [rsp-136] and load guest target into rax?
-    // Even simpler: compute target into [rsp-144] first WITHOUT modifying ANY guest register!
-    // Wait: we can save guest rdx to [rsp-136], guest rax to state->scratch0, guest rdx to state->scratch1,
-    // THEN load the original r/m64 into rax (substituting any reference to rax/rdx from scratch0/scratch1?):
-    // EVEN CLEANER:
-    //   1. Save guest rcx at [rsp-136]? No! Just save guest rax at [rsp-136] FIRST ONLY AFTER loading target?
-    //   NO! Look:
-    //   If operand is register `jmp/call reg`:
-    //     Save rdx -> [rsp-136], rdx = gs:[0x28], scratch0 = rax, scratch1 = [rsp-136].
-    //     If reg == rax (0): rax already has target!
-    //     If reg == rdx (2): rax = [rdx + X86_SCRATCH1]!
-    //     Else: mov rax, reg!
-    //   If operand is memory `jmp/call [mem]` (e.g., `jmp [rip + got]`, `call [rax + 8]`, `jmp [rsp]`):
-    //     Execute `mov rax, [mem]` FIRST (after saving guest rax to [rsp-136])?
-    //     Wait: if `[mem]` uses `rax`, `mov rax, [rax + 8]` reads OLD `rax` and writes NEW `rax` — works natively!!
-    //     What if `[mem]` uses `[rip + disp32]`? Handle exact `target = guest_next_rip + disp32` -> `movabs rax, target; mov rax, [rax]`!
-    //     What if `[mem]` uses `[rsp + off]`? Since we haven't touched `rsp` yet (we push ret AFTER loading target!), `[rsp + off]` is 100% EXACT!!
-    //   HOLD ON! TRACE THAT SEQUENCE — IT'S 100% AIRTIGHT FOR EVERY `call/jmp r/m64` IN EXISTENCE:
-    //     a) Save guest rax at [rsp - 136] (does NOT modify rsp, rax, or any other reg!)
-    //     b) Load 64-bit target into rax using the EXACT original r/m64 operand (with old rax/rdx/rsp still live!):
-    //        - if RIP-relative: `movabs rax, target_addr; mov rax, [rax]`
-    //        - if register: `mov rax, reg` (or nop if reg==rax)
-    //        - if memory: emit `mov rax, [mem]` (REX.W=1, REX.R=0, keep REX.X/B, opcode 0x8b, modrm with reg=0!)
-    //     c) Now rax = target_rip, [rsp - 136] = guest rax, ALL other regs + rsp + RFLAGS untouched!
-    //     d) Save guest rdx at [rsp - 144], load rdx = gs:[0x28], copy [rsp - 136] -> scratch0, [rsp - 144] -> scratch1 (using rcx? No! Save target rax at [rdx + X86_SCRATCH3] first!).
-    //        Look:
-    //          mov [rsp - 144], rdx          // save guest rdx
-    //          mov rdx, gs:[0x28]            // rdx = state
-    //          mov [rdx + X86_SCRATCH3], rax // save target_rip
-    //          mov rax, [rsp - 136]
-    //          mov [rdx + X86_SCRATCH0], rax // state->scratch0 = guest rax
-    //          mov rax, [rsp - 144]
-    //          mov [rdx + X86_SCRATCH1], rax // state->scratch1 = guest rdx
-    //          mov rax, [rdx + X86_SCRATCH3] // rax = target_rip
-    //     e) If `is_call`: `emit_push_guest_ret(e, guest_next_rip)` (modifies rsp by -8, writes guest retaddr!)
-    //     f) `jmp indirect_tramp`!
-    //   CHECK EVERY CASE:
-    //     - `call rax` / `call [rax+8]` / `call [rdx]` / `call [rsp]` / `call [rip+got]` / `jmp [rsp+8]`: ALL 100% EXACT!!
-    //     - Zero RFLAGS clobbered! Zero Red-Zone (`[rsp-128..rsp-1]`) touched!
-
-    emit_save_reg_redzone(e, 0, -136); // [rsp - 136] = guest rax
+    // Guest rax goes where emit_indirect_jump expects it, relative to RSP after a call's push.
+    emit_save_reg_redzone(e, 0, STAGE_RAX - (is_call ? 8 : 0));
     uint8_t mod = d->modrm >> 6;
     uint8_t rm = d->modrm & 7u;
     if (d->is_rip_rel) {
@@ -712,16 +749,8 @@ static void emit_indirect_rm(X86Emit *e, const unsigned char *raw, const X86Deco
         ebytes(e, raw + tail_start, d->len - tail_start);
     }
 
-    emit_save_reg_redzone(e, 2, -144);            // [rsp - 144] = guest rdx
-    emit_load_teb_state(e, 2);                    // rdx = state
-    emit_store_mem_disp8(e, 2, X86_SCRATCH3, 0);  // state->scratch3 = target_rip
-    emit_load_reg_redzone(e, 0, -136);
-    emit_store_mem_disp8(e, 2, X86_SCRATCH0, 0);  // state->scratch0 = guest rax
-    emit_load_reg_redzone(e, 0, -144);
-    emit_store_mem_disp8(e, 2, X86_SCRATCH1, 0);  // state->scratch1 = guest rdx
-    emit_load_mem_disp8(e, 0, 2, X86_SCRATCH3);   // rax = target_rip
     if (is_call) emit_push_guest_ret(e, guest_next_rip);
-    emit_jmp_abs_via_disp_tramp(e, e->indirect_tramp);
+    emit_indirect_jump(e);
 }
 
 int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *out) {
@@ -735,6 +764,7 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
         .direct_tramp = req->direct_tramp,
         .syscall_tramp = req->syscall_tramp,
         .trap_tramp = req->trap_tramp,
+        .table_slot = req->table_slot,
         .immutable = req->immutable,
         .overflow = 0,
     };
@@ -747,7 +777,7 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
     size_t insn_count = 0;
     int terminated = 0;
 
-    while (pos < req->max_bytes && insn_count < X86_MAX_BLOCK_INSNS && e.len < X86_MAX_BLOCK_BYTES - 256) {
+    while (pos < req->max_bytes && insn_count < X86_MAX_BLOCK_INSNS && e.len < X86_MAX_BLOCK_BYTES - X86_BLOCK_TAIL_BYTES) {
         X86Decoded d;
         if (decode_x86(req->bytes + pos, req->max_bytes - pos, &d)) {
             // Unrecognized or truncated at buffer edge: stop block here (if we emitted anything), else emit ud2.
@@ -849,16 +879,12 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
             uint16_t pop_extra = 0;
             if (d.opcode == 0xc2u) memcpy(&pop_extra, raw + d.imm_pos, 2);
             uint32_t total_pop = 8u + pop_extra;
-            emit_save_reg_redzone(&e, 2, -136);          // [rsp-136] = guest rdx
-            emit_load_teb_state(&e, 2);                  // rdx = state
-            emit_store_mem_disp8(&e, 2, X86_SCRATCH0, 0); // state->scratch0 = guest rax
-            emit_load_reg_redzone(&e, 0, -136);
-            emit_store_mem_disp8(&e, 2, X86_SCRATCH1, 0); // state->scratch1 = guest rdx
+            emit_save_reg_redzone(&e, 0, (int32_t)total_pop + STAGE_RAX); // relative to RSP after the ret
             // mov rax, [rsp]
             eb(&e, 0x48u); eb(&e, 0x8bu); eb(&e, 0x04u); eb(&e, 0x24u);
             // lea rsp, [rsp + total_pop]  (preserves RFLAGS!)
             eb(&e, 0x48u); eb(&e, 0x8du); eb(&e, 0xa4u); eb(&e, 0x24u); eu32(&e, total_pop);
-            emit_jmp_abs_via_disp_tramp(&e, e.indirect_tramp);
+            emit_indirect_jump(&e);
             terminated = 1;
             break;
         }
@@ -910,6 +936,7 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
 
     for (size_t i = 0; i < exit_count; ++i)
         emit_direct_exit_stub(&e, exits[i]);
+    emit_literals(&e);
 
     if (e.overflow) {
         free(buf);
