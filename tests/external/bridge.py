@@ -282,7 +282,14 @@ def errno_names(text):
 CALL = re.compile(r'\b([a-z_][a-z0-9_]*)\(')
 NOT_CALLS = {'PosixError', 'sizeof', 'errno', 'Value', 'IsPosixErrorOkAndHolds', 'SyscallSucceeds',
              'SyscallFails', 'SyscallFailsWithErrno', 'SyscallSucceedsWithValue', 'ASSERT_NO_ERRNO_AND_VALUE'}
-CONSTANT = re.compile(r'-?\d+|0x[0-9a-fA-F]+')
+CONSTANT = re.compile(r'-?(0x[0-9a-fA-F]+|0[0-7]*|[1-9]\d*)')   # C integer literals
+
+
+def c_integer(text):
+    """The value of a C integer literal: hexadecimal, octal (0700) or decimal."""
+    digits = text.lstrip('-')
+    value = int(digits, 16 if digits.startswith('0x') else 8 if digits.startswith('0') else 10)
+    return -value if text.startswith('-') else value
 
 
 def failing_call(message):
@@ -319,7 +326,7 @@ def failing_call(message):
     shown = []
     for argument in (argument.strip() for argument in arguments):
         if CONSTANT.fullmatch(argument):
-            value = int(argument, 0)
+            value = c_integer(argument)
             shown.append(argument if -4096 < value < 1 << 16 else 'N')
         else:
             shown.append('_')
