@@ -45,7 +45,9 @@ static int magic_link(const char *name) {
     return (int)value;
 }
 
-int kernel_devfs_defines(const char *name) {
+// Whether devfs defines `name` (a path below /dev) itself. The rest of /dev, terminals among
+// them, are the host's devices.
+static int defines(const char *name) {
     return !*name || device_index(name) >= 0 || magic_link(name) != -1;
 }
 
@@ -209,7 +211,7 @@ static int64_t devfs_readlink(void *instance, KernelFsNode dir, const char *rela
     int error = kernel_generated_path(dir, relative, name, sizeof(name));
     if (error) return error;
     int fd = magic_link(name);
-    if (fd < 0 || fd > 2) return kernel_devfs_defines(name) ? -LINUX_EINVAL : -LINUX_ENOENT;
+    if (fd < 0 || fd > 2) return defines(name) ? -LINUX_EINVAL : -LINUX_ENOENT;
     char target[] = "/proc/self/fd/0";
     target[sizeof(target) - 2] = (char)('0' + fd);
     size_t length = sizeof(target) - 1 < cap ? sizeof(target) - 1 : cap;

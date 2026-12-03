@@ -257,27 +257,6 @@ static KernelTmpNode *directory(KernelTmpFs *fs, KernelFsNode node) {
     return node.handle ? (KernelTmpNode *)node.handle : fs->root;
 }
 
-// The `index`-th component of the mount point, or 0 when it has fewer.
-static int mount_component(const KernelTmpFs *fs, size_t index, const char **name, size_t *length) {
-    const char *at = fs->mount_point;
-    for (;;) {
-        at += strspn(at, "/");
-        if (!*at) return 0;
-        *name = at;
-        *length = strcspn(at, "/");
-        if (!index--) return 1;
-        at += *length;
-    }
-}
-
-static size_t mount_depth(const KernelTmpFs *fs) {
-    size_t depth = 0;
-    const char *name;
-    size_t length;
-    while (mount_component(fs, depth, &name, &length)) ++depth;
-    return depth;
-}
-
 // ---- Lookup -----------------------------------------------------------------------------------
 
 // Where a path led. `node` is what it names, NULL when its last component is missing; `entry`
@@ -292,34 +271,16 @@ typedef struct {
 } TmpLookup;
 
 // Walks `path` below `start`, following symbolic links but the last component's unless `follow`.
-// Needs search permission on every directory it goes through. An absolute link target, and ".."
-// above the root, go through the mount point (KernelTmpFs.mount_point): back into this file
-// system, or out of it, which is ENOENT, as this file system cannot follow a link there.
+// Needs search permission on every directory it goes through. An absolute link target starts
+// from the root, and ".." stops there (tmpfs.h: core/ resolves links across mounts).
 static int walk(KernelTmpFs *fs, KernelTmpNode *start, const char *path, int follow, TmpLookup *out) {
     *out = (TmpLookup){.node = start};
     int error = kernel_walk_init(&out->walk, path);
     if (error) return error;
     KernelTmpNode *current = start;
-    size_t depth = mount_depth(fs);
-    long above = -1; // above the root: how many of the mount point's components the walk is in
     for (;;) {
         int step = kernel_walk_next(&out->walk);
         if (step < 0) return step;
-        if (above >= 0) {
-            const char *name;
-            size_t length;
-            if (step == KERNEL_WALK_END) return -LINUX_ENOENT;
-            if (step == KERNEL_WALK_DOTDOT && above) --above;
-            if (step != KERNEL_WALK_NAME) continue;
-            if (!mount_component(fs, (size_t)above, &name, &length) || length != out->walk.length ||
-                memcmp(name, out->walk.name, length))
-                return -LINUX_ENOENT;
-            if ((size_t)++above == depth) {
-                above = -1;
-                current = out->node = fs->root;
-            }
-            continue;
-        }
         if (step == KERNEL_WALK_END) {
             out->trailing_slash = out->walk.trailing_slash;
             if (out->node && out->trailing_slash && !is_directory(out->node)) return -LINUX_ENOTDIR;
@@ -334,10 +295,7 @@ static int walk(KernelTmpFs *fs, KernelTmpNode *start, const char *path, int fol
             continue;
         }
         if (step == KERNEL_WALK_DOTDOT) {
-            if (current == fs->root) {
-                if (depth) above = (long)depth - 1;
-                continue;
-            }
+            if (current == fs->root) continue;
             if (!attached(fs, current)) return -LINUX_ENOENT;
             current = out->node = current->entry->dir;
             continue;
@@ -353,10 +311,7 @@ static int walk(KernelTmpFs *fs, KernelTmpNode *start, const char *path, int fol
         if (is_type(node, MODE_LINK) && (follow || !out->walk.last)) {
             int absolute = kernel_walk_follow(&out->walk, (const char *)node->data, node->size);
             if (absolute < 0) return absolute;
-            if (absolute) {
-                if (depth) above = 0;
-                else current = fs->root;
-            }
+            if (absolute) current = fs->root;
             out->node = current;
             continue;
         }
@@ -1108,18 +1063,9 @@ int kernel_tmpfs_init(KernelTmpFs *fs) {
     kernel_mutex_init(&fs->lock);
     fs->next_ino = 0; // the root is inode 1
     fs->device = next_device++;
-    strcpy(fs->mount_point, "/");
     // The root belongs to root and anyone may add to it, as Linux's /tmp: mode 01777.
     fs->root = node_new(fs, MODE_DIRECTORY | 01777, NULL);
     if (!fs->root) return -LINUX_ENOMEM;
     fs->root->uid = fs->root->gid = 0;
-    return 0;
-}
-
-int kernel_tmpfs_set_mount_point(KernelTmpFs *fs, const char *prefix) {
-    if (prefix[0] != '/' || strlen(prefix) >= sizeof(fs->mount_point)) return -LINUX_EINVAL;
-    kernel_mutex_lock(&fs->lock);
-    strcpy(fs->mount_point, prefix);
-    kernel_mutex_unlock(&fs->lock);
     return 0;
 }
