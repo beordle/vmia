@@ -232,7 +232,6 @@ fail  futex_wake01  -- baseline 2026-12-03: TBROK: open(ltp_futex_wake01_1): ENO
 fail  futex_wake02  -- baseline 2026-12-03: TBROK: open(ltp_futex_wake02_1): ENOENT (N)
 fail  futex_wake03  -- baseline 2026-12-03: TBROK: open(ltp_futex_wake03_1): ENOENT (N)
 fail  futex_wake05  -- baseline 2026-12-03: TBROK: open(ltp_futex_wake05_1): ENOENT (N)
-fail  futimesat01  -- baseline 2026-12-03: : ltpfutimesat01.c:N: syscall(N) __NR_futimesat not supported on your arch
 fail  getcpu01  -- baseline 2026-12-03: TBROK: open(ltp_getcpu01_1): ENOENT (N)
 fail  getcpu02  -- baseline 2026-12-03: TBROK: open(ltp_getcpu02_1): ENOENT (N)
 fail  getcwd01  -- baseline 2026-12-03: TBROK: open(ltp_getcwd01_1): ENOENT (N)
@@ -340,7 +339,6 @@ fail  keyctl24  -- baseline 2026-12-03: TBROK: open(ltp_keyctl24_1): ENOENT (N)
 fail  kill03  -- baseline 2026-12-03: TBROK: open(ltp_kill03_1): ENOENT (N)
 fail  kill06  -- baseline 2026-12-03: TBROK: open(ltp_kill06_1): ENOENT (N)
 fail  kill08  -- baseline 2026-12-03: TBROK: open(ltp_kill08_1): ENOENT (N)
-fail  kill10  -- baseline 2026-12-03: timeout
 fail  kill11  -- baseline 2026-12-03: TBROK: open(ltp_kill11_1): ENOENT (N)
 fail  link02  -- baseline 2026-12-03: TBROK: open(ltp_link02_1): ENOENT (N)
 fail  link05  -- baseline 2026-12-03: TBROK: open(ltp_link05_1): ENOENT (N)

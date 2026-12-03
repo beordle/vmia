@@ -690,6 +690,13 @@ What the implementation settled:
   14,000 gVisor cases takes hours. LTP cases always run alone.
 - **Native cache.** `WORK/native/<suite>-<arch>.json`, keyed per case by the binary's digest, the
   invocation in a fixed layout, the kernel release and the uid.
+- **Vendored files.** In a git checkout, a tree's digest covers the files git does not ignore:
+  LTP's `configure` writes `include/lapi/syscalls.h` into its own source tree, which LTP's
+  `.gitignore` lists, and that build product must not make `import.py --check` fail.
+- **Check `M`.** It runs in check_build's second stage, beside `L`, `S` and `N`. The two suites run
+  side by side, each with a quarter of the CPUs, and each builds its smoke subset for aarch64 after
+  its x86-64 cells; the worker builds under `OUT/M/backends` are taken in turns (a file lock). The
+  full matrix stays opt-in: `nightly.sh`.
 - **Expectations.** In a run narrowed by `--subset` or `--case`, entries that match none of the
   selected cases are not reported stale; the full run checks them. `--update-expectations` writes
   `<binary>:*` when every case of a gVisor binary fails.

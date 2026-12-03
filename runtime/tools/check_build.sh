@@ -346,16 +346,28 @@ check_M() {
     else
         printf '  M: wine not found; the windows-wine cell is skipped\n'
     fi
-    # Half the CPUs: L, S and N run guests beside M.
-    m_jobs=$(( ($(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2) + 1) / 2 ))
+    # The two suites run side by side, each with a quarter of the CPUs: L, S and N run guests
+    # beside M. Each builds for aarch64 after its x86-64 run.
+    m_jobs=$(( ($(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4) + 3) / 4 ))
     suite=$runtime/../tests/elf-runtime/suite.py
     m_failed=
     python3 "$runtime/../tests/external/import.py" --check >"$out/M.log" 2>&1 || m_failed="$m_failed vendored-trees"
     for name in ltp gvisor; do
-        python3 "$suite" --suite "$name" --subset smoke "$@" --work "$out/M" --zig "$zig" --jobs "$m_jobs" \
-            >>"$out/M.log" 2>&1 || m_failed="$m_failed $name"
-        python3 "$suite" --suite "$name" --subset smoke --cell aarch64-linux-native --build-only \
-            --work "$out/M" --zig "$zig" --jobs "$m_jobs" >>"$out/M.log" 2>&1 || m_failed="$m_failed $name-aarch64"
+        (
+            python3 "$suite" --suite "$name" --subset smoke "$@" --work "$out/M" --zig "$zig" --jobs "$m_jobs" \
+                >"$out/M-$name.log" 2>&1 || echo "$name" >>"$out/M-$name.failed"
+            python3 "$suite" --suite "$name" --subset smoke --cell aarch64-linux-native --build-only \
+                --work "$out/M" --zig "$zig" --jobs "$m_jobs" >>"$out/M-$name.log" 2>&1 ||
+                echo "$name-aarch64" >>"$out/M-$name.failed"
+        ) &
+    done
+    wait
+    for name in ltp gvisor; do
+        cat "$out/M-$name.log" >>"$out/M.log"
+        if [ -f "$out/M-$name.failed" ]; then
+            m_failed="$m_failed $(tr '\n' ' ' <"$out/M-$name.failed")"
+            rm -f "$out/M-$name.failed"
+        fi
     done
     grep -E '^x86_64-[a-z0-9@-]+: [0-9]+/[0-9]+ valid' "$out/M.log" | sed 's/^/  /' || true
     if [ -z "$m_failed" ]; then

@@ -240,7 +240,6 @@ fail  futex_wake01  -- baseline 2026-12-03: TBROK: mmap(N,N,PROT_READ | PROT_WRI
 fail  futex_wake02  -- baseline 2026-12-03: TBROK: mmap(N,N,PROT_READ | PROT_WRITE(N),N,N,N) failed: ENODEV (N)
 fail  futex_wake03  -- baseline 2026-12-03: TBROK: mmap(N,N,PROT_READ | PROT_WRITE(N),N,N,N) failed: ENODEV (N)
 fail  futex_wake05  -- baseline 2026-12-03: TBROK: mmap(N,N,PROT_READ | PROT_WRITE(N),N,N,N) failed: ENODEV (N)
-fail  futimesat01  -- baseline 2026-12-03: : ltpfutimesat01.c:N: syscall(N) __NR_futimesat not supported on your arch
 fail  getcpu01  -- baseline 2026-12-03: TBROK: mmap(N,N,PROT_READ | PROT_WRITE(N),N,N,N) failed: ENODEV (N)
 fail  getcpu02  -- baseline 2026-12-03: TBROK: mmap(N,N,PROT_READ | PROT_WRITE(N),N,N,N) failed: ENODEV (N)
 fail  getcwd01  -- baseline 2026-12-03: TBROK: mmap(N,N,PROT_READ | PROT_WRITE(N),N,N,N) failed: ENODEV (N)
@@ -345,12 +344,10 @@ fail  keyctl20  -- baseline 2026-12-03: TBROK: mmap(N,N,PROT_READ | PROT_WRITE(N
 fail  keyctl21  -- baseline 2026-12-03: TBROK: mmap(N,N,PROT_READ | PROT_WRITE(N),N,N,N) failed: ENODEV (N)
 fail  keyctl22  -- baseline 2026-12-03: TBROK: mmap(N,N,PROT_READ | PROT_WRITE(N),N,N,N) failed: ENODEV (N)
 fail  keyctl24  -- baseline 2026-12-03: TBROK: mmap(N,N,PROT_READ | PROT_WRITE(N),N,N,N) failed: ENODEV (N)
-fail  kill02  -- baseline 2026-12-03: timeout
 fail  kill03  -- baseline 2026-12-03: TBROK: mmap(N,N,PROT_READ | PROT_WRITE(N),N,N,N) failed: ENODEV (N)
 fail  kill06  -- baseline 2026-12-03: TBROK: mmap(N,N,PROT_READ | PROT_WRITE(N),N,N,N) failed: ENODEV (N)
 fail  kill08  -- baseline 2026-12-03: TBROK: mmap(N,N,PROT_READ | PROT_WRITE(N),N,N,N) failed: ENODEV (N)
 fail  kill11  -- baseline 2026-12-03: TBROK: mmap(N,N,PROT_READ | PROT_WRITE(N),N,N,N) failed: ENODEV (N)
-fail  kill12  -- baseline 2026-12-03: fail
 fail  link02  -- baseline 2026-12-03: TBROK: mmap(N,N,PROT_READ | PROT_WRITE(N),N,N,N) failed: ENODEV (N)
 fail  link05  -- baseline 2026-12-03: TBROK: mmap(N,N,PROT_READ | PROT_WRITE(N),N,N,N) failed: ENODEV (N)
 fail  linkat01  -- baseline 2026-12-03: broken
@@ -378,7 +375,6 @@ fail  memfd_create01  -- baseline 2026-12-03: TBROK: mmap(N,N,PROT_READ | PROT_W
 fail  memfd_create02  -- baseline 2026-12-03: TBROK: mmap(N,N,PROT_READ | PROT_WRITE(N),N,N,N) failed: ENODEV (N)
 fail  memfd_create04  -- baseline 2026-12-03: TBROK: mmap(N,N,PROT_READ | PROT_WRITE(N),N,N,N) failed: ENODEV (N)
 fail  memset01  -- baseline 2026-12-03: TBROK: mmap(N,N,PROT_READ | PROT_WRITE(N),N,N,N) failed: ENODEV (N)
-fail  mincore01  -- baseline 2026-12-03: broken
 fail  mincore02  -- baseline 2026-12-03: TBROK: mmap(N,N,PROT_READ | PROT_WRITE(N),N,N,N) failed: ENODEV (N)
 fail  mincore03  -- baseline 2026-12-03: TBROK: mmap(N,N,PROT_READ | PROT_WRITE(N),N,N,N) failed: ENODEV (N)
 fail  mincore04  -- baseline 2026-12-03: TBROK: mmap(N,N,PROT_READ | PROT_WRITE(N),N,N,N) failed: ENODEV (N)
@@ -406,8 +402,6 @@ fail  mmap21_02  -- baseline 2026-12-03: TBROK: mmap(N,N,PROT_READ | PROT_WRITE(
 fail  mmap23  -- baseline 2026-12-03: TBROK: mmap(N,N,PROT_READ | PROT_WRITE(N),N,N,N) failed: ENODEV (N)
 fail  mmap24  -- baseline 2026-12-03: TBROK: mmap(N,N,PROT_READ | PROT_WRITE(N),N,N,N) failed: ENODEV (N)
 fail  mprotect01  -- baseline 2026-12-03: broken
-fail  mprotect02  -- baseline 2026-12-03: broken
-fail  mprotect03  -- baseline 2026-12-03: broken
 fail  mprotect05  -- baseline 2026-12-03: TBROK: mmap(N,N,PROT_READ | PROT_WRITE(N),N,N,N) failed: ENODEV (N)
 fail  mq_notify01  -- baseline 2026-12-03: TBROK: mmap(N,N,PROT_READ | PROT_WRITE(N),N,N,N) failed: ENODEV (N)
 fail  mq_notify02  -- baseline 2026-12-03: TBROK: mmap(N,N,PROT_READ | PROT_WRITE(N),N,N,N) failed: ENODEV (N)
@@ -435,8 +429,6 @@ fail  msgrcv06  -- baseline 2026-12-03: TBROK: mmap(N,N,PROT_READ | PROT_WRITE(N
 fail  msgrcv07  -- baseline 2026-12-03: TBROK: mmap(N,N,PROT_READ | PROT_WRITE(N),N,N,N) failed: ENODEV (N)
 fail  msgrcv08  -- baseline 2026-12-03: TBROK: mmap(N,N,PROT_READ | PROT_WRITE(N),N,N,N) failed: ENODEV (N)
 fail  msgsnd01  -- baseline 2026-12-03: TBROK: mmap(N,N,PROT_READ | PROT_WRITE(N),N,N,N) failed: ENODEV (N)
-fail  msync01  -- baseline 2026-12-03: broken
-fail  msync02  -- baseline 2026-12-03: broken
 fail  msync03  -- baseline 2026-12-03: broken
 fail  munlockall01  -- baseline 2026-12-03: TBROK: mmap(N,N,PROT_READ | PROT_WRITE(N),N,N,N) failed: ENODEV (N)
 fail  munmap01  -- baseline 2026-12-03: TBROK: mmap(N,N,PROT_READ | PROT_WRITE(N),N,N,N) failed: ENODEV (N)

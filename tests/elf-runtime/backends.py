@@ -13,6 +13,7 @@ A matrix cell is <arch>-<backend>[-<engine>][@<cpu>] (tests/external/README.md, 
 
 from contextlib import contextmanager
 from dataclasses import dataclass
+import fcntl
 import hashlib
 import os
 from pathlib import Path
@@ -183,20 +184,24 @@ class Backend:
 
     def _build_once(self, name, digest, command):
         """Runs a build command ('{out}' standing for its output directory) into
-        work/backends/<name>, unless it already ran there for digest."""
+        work/backends/<name>, unless it already ran there for digest. Runs sharing a work
+        directory (one per suite, say) take turns."""
         out = self.work / 'backends' / name
         stamp = out / 'BUILD-KEY'
-        if stamp.is_file() and stamp.read_text().strip() == digest:
-            return out
-        if out.exists():
-            shutil.rmtree(out)
-        out.mkdir(parents=True)
-        result = subprocess.run([str(out) if part == '{out}' else part for part in command], capture_output=True, text=True, errors='replace',
-                                env=clean_environment(ZIG=str(self.zig)))
-        (out / 'build.log').write_text(result.stdout + result.stderr)
-        if result.returncode:
-            raise BackendUnavailable(f'{self.cell.id}: the worker did not build; see {out}/build.log')
-        stamp.write_text(digest + '\n')
+        out.parent.mkdir(parents=True, exist_ok=True)
+        with open(out.parent / f'{name}.lock', 'w') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if stamp.is_file() and stamp.read_text().strip() == digest:
+                return out
+            if out.exists():
+                shutil.rmtree(out)
+            out.mkdir(parents=True)
+            result = subprocess.run([str(out) if part == '{out}' else part for part in command], capture_output=True,
+                                    text=True, errors='replace', env=clean_environment(ZIG=str(self.zig)))
+            (out / 'build.log').write_text(result.stdout + result.stderr)
+            if result.returncode:
+                raise BackendUnavailable(f'{self.cell.id}: the worker did not build; see {out}/build.log')
+            stamp.write_text(digest + '\n')
         return out
 
 

@@ -122,10 +122,24 @@ def selected(fields, path):
     return matches(fields['include']) and not matches(fields['exclude'])
 
 
+def vendored_files(directory):
+    """The files of a vendored tree: in a git checkout, those git does not ignore, so the build
+    products an upstream build system writes into its own tree and ignores itself (LTP's configure
+    generates include/lapi/syscalls.h there) are not part of it. Elsewhere, every file."""
+    listing = subprocess.run(['git', '-C', str(directory), 'ls-files', '-z', '--cached', '--others',
+                              '--exclude-standard', '--full-name', '.'], capture_output=True)
+    if listing.returncode:
+        return [p for p in directory.rglob('*') if p.is_file() or p.is_symlink()]
+    top = subprocess.run(['git', '-C', str(directory), 'rev-parse', '--show-toplevel'], check=True,
+                         capture_output=True, text=True).stdout.strip()
+    paths = (Path(top) / name for name in filter(None, listing.stdout.decode().split('\0')))
+    return [path for path in paths if path.is_file() or path.is_symlink()]
+
+
 def tree_digest(directory):
     """SHA-256 over "<sha256> <mode> <path>" lines, sorted by path; mode is 755 or 644."""
     lines = []
-    for path in sorted(p for p in directory.rglob('*') if p.is_file() or p.is_symlink()):
+    for path in sorted(vendored_files(directory)):
         if path.is_symlink():
             raise UpstreamError(f'{path}: symbolic links are not vendored')
         relative = path.relative_to(directory).as_posix()
