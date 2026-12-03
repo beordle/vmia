@@ -1,0 +1,186 @@
+#!/bin/sh
+# Build checks that run on any Linux machine. Every refactoring step must pass them.
+#
+#   sh runtime/tools/check_build.sh [--only A,B,...] [OUT_DIR]
+#
+# A  core/ compiles with the host C compiler (Linux)
+# B  core/, arch/aarch64/ and macos/ compile for aarch64-macos (zig)
+# C  Windows x64 shadow worker links (zig)
+# D  Windows ARM64 worker links (zig)
+# F  Windows x64 static-profile worker (windows/build.py) links (zig)
+# E  core/ unit tests build and pass (host C compiler)
+#
+# Environment:
+#   ZIG        zig executable (default: zig on PATH). Version 0.15.2 is known to work:
+#                pip download ziglang==0.15.2 -d "$tmp/whl" --no-deps
+#                pip install --target "$tmp/zigpkg" "$tmp"/whl/*.whl
+#   CC         host C compiler for checks A and E (default: cc)
+#   MACOS_SDK  path to a macOS SDK; when set, check B also covers files that need it
+set -eu
+
+runtime=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+only=ABCDEF
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --only) only=$(printf '%s' "$2" | tr -d ', '); shift 2 ;;
+        -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
+        -*) printf 'unknown option: %s\n' "$1" >&2; exit 2 ;;
+        *) break ;;
+    esac
+done
+if [ "$#" -gt 0 ]; then
+    out=$1
+    mkdir -p "$out"
+else
+    out=$(mktemp -d)
+    trap 'rm -rf "$out"' EXIT
+fi
+out=$(CDPATH= cd -- "$out" && pwd)
+zig=${ZIG:-zig}
+cc=${CC:-cc}
+failed=
+skipped=
+
+. "$runtime/tools/sources.sh"
+
+want() { case "$only" in *"$1"*) return 0 ;; esac; return 1; }
+pass() { printf 'check %s: ok\n' "$1"; }
+fail() { printf 'check %s: FAILED (%s)\n' "$1" "$2"; failed="$failed $1"; }
+need_zig() {
+    if ! command -v "$zig" >/dev/null 2>&1; then
+        fail "$1" "zig not found; set ZIG"
+        return 1
+    fi
+}
+
+# Files that cannot compile in a check yet, with the reason. Each entry is
+# "check:path:reason". Remove an entry in the commit that fixes it.
+known_failures='
+A:core/socket.c:getpeereid is BSD-only; host socket calls move out of core/ in stage 6.1
+'
+
+known() { # check path -> prints reason or nothing
+    printf '%s\n' "$known_failures" | awk -F: -v c="$1" -v p="$2" '$1 == c && $2 == p { sub(/^[^:]*:[^:]*:/, ""); print }'
+}
+
+# compile_each CHECK LOG_DIR COMMAND... -- FILES : compile each file separately so one
+# failure does not hide the others; known failures are reported but tolerated.
+compile_each() {
+    check=$1; dir=$2; shift 2
+    mkdir -p "$dir"
+    errors=0
+    for file in $files; do
+        rel=${file#"$runtime"/}
+        log="$dir/$(printf '%s' "$rel" | tr / _).log"
+        if "$@" -c "$file" -o "$log.o" >"$log" 2>&1; then
+            if [ -n "$(known "$check" "$rel")" ]; then
+                printf '  %s: listed as a known failure but compiles now; remove it from known_failures\n' "$rel"
+                errors=$((errors + 1))
+            fi
+        else
+            reason=$(known "$check" "$rel")
+            if [ -n "$reason" ]; then
+                printf '  %s: known failure (%s)\n' "$rel" "$reason"
+            else
+                printf '  %s: error\n' "$rel"
+                sed 's/^/    /' "$log" | head -n 20
+                errors=$((errors + 1))
+            fi
+        fi
+    done
+    return "$errors"
+}
+
+if want A; then
+    files="$(ls "$runtime"/core/*.c) $(runtime_sources "$runtime" host-linux)"
+    # shellcheck disable=SC2046 # "-I DIR" pairs; paths contain no spaces
+    if compile_each A "$out/A" "$cc" -std=c11 -D_GNU_SOURCE -O1 -Wall -Wextra -Werror -I "$runtime" \
+            $(runtime_cflags "$runtime" host-linux); then
+        pass A
+    else
+        fail A "core/ does not compile on Linux"
+    fi
+fi
+
+if want B && need_zig B; then
+    # Files that need headers zig does not ship. Checked only with MACOS_SDK.
+    sdk_only='macos/darwin_guest.c macos/fixed_native.c macos/jit_alias.c macos/rootfs.c'
+    # Files of execution paths that are being archived (stage 1); they need Unicorn.
+    unchecked='macos/fixed_elf.c macos/fixed_aot.c'
+    files=
+    for file in "$runtime"/core/*.c "$runtime"/host/darwin/*.c "$runtime"/arch/aarch64/*.c \
+                "$runtime"/arch/aarch64/*.S "$runtime"/macos/*.c "$runtime"/macos/*.S; do
+        rel=${file#"$runtime"/}
+        case " $unchecked " in *" $rel "*) skipped="$skipped B:$rel"; continue ;; esac
+        if [ -z "${MACOS_SDK:-}" ]; then
+            case " $sdk_only " in *" $rel "*) skipped="$skipped B:$rel"; continue ;; esac
+        fi
+        files="$files $file"
+    done
+    # shellcheck disable=SC2046
+    set -- "$zig" cc -target aarch64-macos -std=c11 -O2 -Wall -Wextra -Werror -I "$runtime" \
+        $(runtime_cflags "$runtime" host-darwin)
+    if [ -n "${MACOS_SDK:-}" ]; then set -- "$@" -isysroot "$MACOS_SDK"; fi
+    if compile_each B "$out/B" "$@"; then pass B; else fail B "macOS objects"; fi
+fi
+
+if want C && need_zig C; then
+    if sh "$runtime/windows/build_x86_64_shadow.sh" "$out/C" --zig "$zig" >"$out/C.log" 2>&1; then
+        pass C
+    else
+        sed 's/^/    /' "$out/C.log" | tail -n 30
+        fail C "Windows x64 shadow worker"
+    fi
+fi
+
+if want D && need_zig D; then
+    if sh "$runtime/windows/build_aarch64.sh" "$out/D" --zig "$zig" >"$out/D.log" 2>&1; then
+        pass D
+    else
+        sed 's/^/    /' "$out/D.log" | tail -n 30
+        fail D "Windows ARM64 worker"
+    fi
+fi
+
+if want F && need_zig F; then
+    # windows/build.py generates static_profile.h from real ELFs, which needs objdump and the
+    # test fixtures. For a link check one empty profile is enough.
+    mkdir -p "$out/F"
+    cat >"$out/F/static_profile.h" <<'EOF'
+/* Placeholder used by tools/check_build.sh: no rewrite profiles. */
+static const unsigned char placeholder_sha256[32];
+static const TrapSite placeholder_sites[1];
+static const RewriteProfile profiles[] = {{placeholder_sha256, placeholder_sites, 0, 0}};
+EOF
+    sections="core host-win32 windows-common windows-x64"
+    files=$(runtime_sources "$runtime" $sections)
+    cflags=$(runtime_cflags "$runtime" $sections)
+    # shellcheck disable=SC2086 # one path per word; paths contain no spaces
+    if "$zig" cc -target x86_64-windows-gnu -municode -std=c11 -O2 -Wall -Wextra -Werror \
+            -Wl,--stack,4194304 -I "$out/F" -I "$runtime" $cflags $files \
+            -lbcrypt -luserenv -lole32 -ladvapi32 -lws2_32 -o "$out/F/elfrun.exe" >"$out/F.log" 2>&1; then
+        pass F
+    else
+        sed 's/^/    /' "$out/F.log" | tail -n 30
+        fail F "Windows x64 static-profile worker"
+    fi
+fi
+
+if want E; then
+    if [ -x "$runtime/../tests/core/run.sh" ] || [ -f "$runtime/../tests/core/run.sh" ]; then
+        if CC="$cc" sh "$runtime/../tests/core/run.sh" "$out/E"; then pass E; else fail E "core unit tests"; fi
+    else
+        fail E "tests/core/run.sh is missing"
+    fi
+fi
+
+if [ -n "$skipped" ]; then
+    printf 'not checked:'
+    printf ' %s' $skipped
+    printf '\n'
+fi
+if [ -n "$failed" ]; then
+    printf 'failed checks:%s\n' "$failed"
+    exit 1
+fi
+printf 'all requested checks passed\n'

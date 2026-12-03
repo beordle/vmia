@@ -4,6 +4,20 @@
 
 本阶段比通常的"准备工作"多做一件事：让 `core/` 在 Linux 上编译并能跑单元测试（0.7、0.8）。原因是后面每个阶段收回到 `core/` 的都是纯逻辑，而执行者很可能没有 macOS 和 Windows 宿主。没有这一步，整个重构期间唯一的验证手段就只有"能编译"。
 
+## 进度
+
+| 步骤 | 状态 |
+| --- | --- |
+| 0.1 记录基线 | **未完成，需要真实宿主。** 回归套件、gVisor、libc-test 都要在 macOS 和 Windows 上运行，Linux 容器里做不了。失败名单不能编造，`BASELINE.md` 等到有人在两个平台上跑过再建 |
+| 0.2 交叉编译检查脚本 | 完成，`runtime/tools/check_build.sh` |
+| 0.3 Windows ARM64 链接错误 | 完成，`aarch64_shadow_handle_async_signal` 按 Windows 侧已有的 `enter_guest_pc_locked` 实现 |
+| 0.4 源文件清单 | 完成，`runtime/sources.txt` |
+| 0.5 编译产物移出仓库 | **未做，等仓库所有者确认** |
+| 0.6 文档小错 | 完成 |
+| 0.7 同步原语 | 完成，范围有调整，见下文 |
+| 0.8 单元测试 | 完成，`tests/core/` |
+| 0.9 持续集成 | `check` 任务完成；`macos`、`windows` 任务未启用 |
+
 ## 0.1 记录基线
 
 **做什么。** 在 macOS（Apple Silicon）和 Windows 上各跑一遍下列套件，把结果写进 `tests/elf-runtime/BASELINE.md`。
@@ -68,7 +82,16 @@ zig 自带的 macOS 头文件不含上面三个 SDK 头文件。脚本支持一�
 - 不要在 `runtime/` 目录下留下 `a.out` 之类的产物，所有输出写到调用者给的目录。
 - `core/wayland.c` 参与检查 A 和 B。
 
-**完成标准。** 脚本退出码为 0 表示：检查 A 除已知失败的文件外无错误，检查 B 除跳过的文件外无错误，检查 C 通过，检查 D 在 0.3 完成后通过。
+**实际增加的检查。** 除上面四项外，脚本还有：
+
+- 检查 F：`windows/build.py` 那个静态 profile 版 worker 的链接检查。0.4 补全了它的源文件清单，但它要等阶段 1.4 才归档，在那之前回归套件仍在用它，不能没有检查。生成 `static_profile.h` 需要 objdump 和测试 ELF，检查里用一个只含一条空记录的占位头文件。
+- 检查 E：`tests/core/run.sh`，见 0.8。
+
+已知失败登记在脚本开头的 `known_failures` 里，每条写明原因。某个已知失败的文件开始能编译时，检查会报错，提醒把它从名单里删掉，免得名单过时。
+
+用法：`ZIG=/path/to/zig sh runtime/tools/check_build.sh [--only A,B,...] [OUT_DIR]`。
+
+**完成标准。** 脚本退出码为 0 表示：检查 A 除已知失败的文件外无错误，检查 B 除跳过的文件外无错误，检查 C、D、E、F 通过。
 
 ## 0.3 修复 Windows ARM64 worker 的链接错误
 
@@ -95,8 +118,8 @@ zig 自带的 macOS 头文件不含上面三个 SDK 头文件。脚本支持一�
 
 **做什么。**
 
-1. 新增 `runtime/sources.txt`，分段列出：`core`（所有平台共用）、`core-macos-only`、`arch-aarch64`、`arch-x86_64`、`macos-worker`、`macos-launcher`、`windows-common`、`windows-x64`、`windows-arm64`。每行一个相对 `runtime/` 的路径。
-2. 三个 shell 脚本改为从这个文件读取对应的段。
+1. 新增 `runtime/sources.txt`，分段列出：`core`（所有平台共用）、`core-macos`（目前只有 macOS 构建的 `core/` 文件）、`host-darwin`、`host-linux`、`host-win32`、`arch-aarch64`、`arch-x86_64`、`macos-worker`、`macos-launcher`、`macos-cli`、`windows-common`、`windows-x64`、`windows-x64-shadow`、`windows-arm64`。每行一个相对 `runtime/` 的路径；`include DIR` 行给用到这一段的构建加 `-I`。
+2. 三个 shell 脚本经 `runtime/tools/sources.sh` 的 `runtime_sources` 和 `runtime_cflags` 读取对应的段；`windows/build.py` 用同样规则的 Python 实现 `runtime_manifest`。请求了不存在的段时两者都报错退出，拼错段名不会静默漏掉文件。
 3. `windows/build.py` 的 `elfrun.exe` 编译部分（263-275 行）在阶段 1.4 归档。本步骤只做一件事：把它的源文件列表补全到能链接，方法是同样从 `sources.txt` 读取。这样阶段 1.4 之前回归套件在 Windows 上仍能运行。
 
 **为什么 `build.py` 不能直接删。** 它还负责三件套件依赖的事：构建测试用的 ELF（186-221 行）、打包 rootfs 镜像 `*-rootfs.bin`（132-157、235、243、252 行）、生成 `static_profile.h`。`suite.py` 通过 `--windows-dir` 使用这些产物，并且只运行 `elfrun.exe` 或 `elfrun-engine-test.exe`（`suite.py:1206-1212`），从不运行影子引擎的可执行文件。
@@ -118,50 +141,43 @@ zig 自带的 macOS 头文件不含上面三个 SDK 头文件。脚本支持一�
 
 ## 0.7 同步原语从 `core/` 里分离，`core/` 在 Linux 上编译
 
-新增 `core/host_sync.h`，只声明，不含任何 `#ifdef`：
+**状态：已完成。** 下面记录的是实际采用的做法。
 
-```c
-typedef struct KernelMutex KernelMutex;   // 大小和对齐由平台头文件给出
-typedef struct KernelCond KernelCond;
+`core/host_sync.h` 定义契约，不含任何 `#ifdef`。锁和条件变量要作为成员内嵌在内核对象里（`KernelSignalState`、futex 桶、等待队列），所以需要完整类型；加锁解锁在热路径上，所以保持内联。分工如下：
 
-void kernel_mutex_init(KernelMutex *m);
-void kernel_mutex_destroy(KernelMutex *m);
-void kernel_mutex_lock(KernelMutex *m);
-void kernel_mutex_unlock(KernelMutex *m);
-void kernel_cond_init(KernelCond *c);
-void kernel_cond_destroy(KernelCond *c);
-void kernel_cond_signal(KernelCond *c);
-void kernel_cond_broadcast(KernelCond *c);
-void kernel_cond_wait(KernelCond *c, KernelMutex *m);
-// 相对超时，单调时钟。返回 0 或 -LINUX_ETIMEDOUT。
-int kernel_cond_wait_ns(KernelCond *c, KernelMutex *m, int64_t timeout_ns);
-// 单调时钟，纳秒。
-int64_t kernel_monotonic_ns(void);
-```
+| 内容 | 放在哪里 |
+| --- | --- |
+| 类型 `KernelMutex`、`KernelCond`；内联的 `kernel_mutex_init/destroy/lock/unlock`、`kernel_cond_signal/broadcast` | 每个宿主的 `host_sync_host.h`，由 `-I` 选择 |
+| `kernel_cond_init/destroy`、`kernel_cond_wait`、`kernel_cond_wait_ns`、`kernel_clock_monotonic_ns`、`kernel_clock_realtime_ns` | 每个宿主的 `host_sync.c` |
 
-这些类型要作为结构体成员内嵌（`KernelSignalState`、futex 桶、等待队列），所以需要完整类型。做法：`core/host_sync.h` 包含一个由构建时 `-I` 路径决定的 `host_sync_types.h`，每个宿主提供一份。新文件直接放在目标架构规定的位置（见 [ARCHITECTURE.md](ARCHITECTURE.md)）：
-
-| 宿主 | 类型头文件 | 实现 |
+| 宿主 | `-I` 目录 | 实现 |
 | --- | --- | --- |
-| Darwin | `host/darwin/host_sync_types.h` | `host/posix/host_sync.c` 加 `host/darwin/host_sync_clock.c` |
-| Linux | `host/linux/host_sync_types.h` | `host/posix/host_sync.c` 加 `host/linux/host_sync_clock.c` |
-| Windows | `host/win32/host_sync_types.h` | `host/win32/host_sync.c` |
+| Darwin | `host/posix` | `host/darwin/host_sync.c`：`CLOCK_UPTIME_RAW`，`pthread_cond_timedwait_relative_np` |
+| Linux | `host/posix` | `host/linux/host_sync.c`：`CLOCK_MONOTONIC`，条件变量用 `pthread_condattr_setclock` 绑定单调时钟后按绝对时间等待 |
+| Windows | `host/win32` | `host/win32/host_sync.c`：`QueryPerformanceCounter`，`SleepConditionVariableSRW` |
 
-Darwin 和 Linux 只有"带超时的等待"和"取单调时钟"两个函数不同，其余共用 `host/posix/`。
+`host/posix/host_sync_posix.h` 放 Darwin 和 Linux 共用的辅助函数。`-I` 目录和宿主源文件登记在 `sources.txt` 的 `host-darwin`、`host-linux`、`host-win32` 三段里（段内的 `include` 行），构建脚本经 `tools/sources.sh` 的 `runtime_cflags` 取得。
 
-然后：
+`kernel_cond_wait_ns` 的约定：返回 0 表示被唤醒（允许虚假唤醒），只有请求的时长确实过去才返回 `-LINUX_ETIMEDOUT`。Windows 的实现内部处理毫秒取整和时长上限，调用方不再各自重查时钟。
 
-- `waiter.h:15-70` 的类型定义和内联包装删除，改为包含 `host_sync.h`。
-- `signal.h:59-64` 的条件成员改为 `KernelMutex lock; KernelCond changed;`。Windows 现在没有 `changed`，统一后两边都有。
-- `signal.c`、`futex.c`、`waiter.c`、`epoll.c` 里的 `_WIN32` 分支改为调用上述函数。`futex.c:150-175` 的取时钟函数和 `futex.c:225-250` 的带超时等待各自合并成一个调用。
+`signal.h` 的 `changed` 条件变量原来只在 POSIX 上存在，统一后两边都有（全仓库目前只有广播，没有等待者）。
 
-这一步对 macOS 和 Windows 是不改行为的替换：每个函数的实现就是原来对应分支里的代码。
+**范围调整。** 原计划把 `epoll.c` 和 `signal.c` 的全部 `_WIN32` 分支也列进本步骤。实际看下来，那些分支不是同步原语：`epoll.c` 是 Windows 上用 WSAPoll 加自唤醒 socket 等待宿主 socket，`signal.c` 是 POSIX 上给 signalfd 配的通知管道，让 kqueue 能等待它。两者都属于"等待宿主对象就绪"，归阶段 6 的 `HostEvents`。
 
-**完成标准。** 检查 A 里 `futex.c` 和 `waiter.c` 通过；`grep -c _WIN32 core/signal.c core/futex.c core/waiter.c core/epoll.c core/waiter.h core/signal.h core/futex.h core/epoll.h` 全为 0。
+**顺带做的两件事。**
+
+- `guest_memory_prefix`、`guest_copy_string`、`guest_copy_string_vector` 从 `core/linux.c` 移到新文件 `core/guest_memory.c`，只移动不改动。原因：futex、vfs 等模块都要访问 guest 内存，留在 `linux.c` 里会让任何单元测试都把整个 syscall 分发器链接进来。
+- 在 Linux 上用 gcc 编译时暴露了两处被 `(void)` 掩盖的返回值忽略（glibc 的 `warn_unused_result` 不认 `(void)`），都按语义修正而不是压制：`core/sysvipc.c` 新建共享内存段时清零失败，现在回收槽位并返回 `ENOMEM`，不再把含有旧内容的段交出去；`core/wayland.c` 写非阻塞的唤醒管道时，`EAGAIN` 表示已有未读的唤醒，显式处理并加注释。
+
+**完成标准。** 检查 A 在 gcc 和 clang 下只剩 `socket.c` 一个已知失败；`core/waiter.*`、`core/futex.*` 没有 `_WIN32`；`core/signal.*` 剩下的 `_WIN32` 只和 signalfd 通知管道有关；`core/epoll.*` 剩下的只和 WSAPoll 有关。
 
 ## 0.8 `core/` 的单元测试
 
-**现状。** `tests/elf-runtime/fixtures/` 里已经有直接编译 `core/` 的测试（例如 `fd_table.c`、`fd_events.c`），但它们作为回归套件的一部分，只在 macOS 和 Windows 的构建里运行。
+**状态：已完成。** `tests/core/` 有六组测试：`test_fd_table`（从 `tests/elf-runtime/fixtures/fd_table.c` 迁来，回归套件的 `core.fd-table` 用例改为指向新位置）、`test_pipe`、`test_epoll`（eventfd、边沿和水平触发、超时、`poll`）、`test_futex`、`test_path`（`kernel_vfs_normalize`）、`test_waiter`（直接覆盖 0.7 的宿主同步层）。它们在 gcc、clang、AddressSanitizer 加 UndefinedBehaviorSanitizer、ThreadSanitizer 下都通过。`CFLAGS` 环境变量可以给 `run.sh` 加编译选项。
+
+`core/socket.c`（阶段 6.1 之前编译不过）和 `core/wayland.c`（不是内核代码）不进测试库。
+
+**原来的现状描述。** `tests/elf-runtime/fixtures/` 里只有 `fd_table.c` 是直接编译 `core/` 的宿主侧测试；`fd_events.c` 是在 guest 里运行的 ELF，不属于单元测试。
 
 **做什么。**
 
@@ -188,6 +204,8 @@ Darwin 和 Linux 只有"带超时的等待"和"取单调时钟"两个函数不�
 后两个任务需要测试用的 rootfs 和 ELF，它们的来源待确认（`tests/elf-runtime/` 里哪些可以在 CI 上现场构建）。如果一时无法在 CI 上准备好，先只启用 `check`，并在 `BASELINE.md` 里写明"macOS 和 Windows 任务未启用"。不要启用一个总是跳过全部用例的任务。
 
 `macos` 任务顺带解决 0.2 里"没有 SDK 时 `darwin_guest.c` 和 `fixed_native.c` 得不到编译检查"的问题。
+
+**状态。** `.github/workflows/runtime.yml` 已加入 `check` 任务：交叉编译检查、单元测试，以及单元测试在 clang、ASan 加 UBSan、TSan 下的三次运行。`macos` 和 `windows` 任务没有启用，原因同上。
 
 **完成标准。** `check` 任务在每次推送时运行并通过。
 

@@ -1,0 +1,75 @@
+#!/bin/sh
+# Builds runtime/core/ for the Linux host and runs every tests/core/test_*.c against it.
+#
+#   sh tests/core/run.sh [OUT_DIR]
+#
+# Each test is its own executable: exit status 0 means it passed. Tests include
+# "check.h" for assertions that keep going after a failure and report values.
+# CC selects the compiler (default: cc); CFLAGS adds flags, e.g. CFLAGS=-fsanitize=address,undefined.
+set -eu
+
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+runtime=$(CDPATH= cd -- "$here/../../runtime" && pwd)
+cc=${CC:-cc}
+if [ "$#" -gt 0 ]; then
+    out=$1
+    shift
+    mkdir -p "$out"
+else
+    out=$(mktemp -d)
+    trap 'rm -rf "$out"' EXIT
+fi
+out=$(CDPATH= cd -- "$out" && pwd)
+
+. "$runtime/tools/sources.sh"
+
+# core/ files left out of the library, with the reason. Everything else in core/ is in it.
+#   socket.c   calls BSD-only host APIs until stage 6.1
+#   wayland.c  is the host-side display server, not kernel code (moves out in stage 8.1)
+excluded='socket.c wayland.c'
+
+# shellcheck disable=SC2046 # "-I DIR" pairs; paths contain no spaces
+# shellcheck disable=SC2086 # CFLAGS is a list of words
+set -- -std=c11 -D_GNU_SOURCE -O1 -g -Wall -Wextra -Werror -UNDEBUG ${CFLAGS:-} \
+    -I "$runtime" -I "$runtime/core" -I "$here" $(runtime_cflags "$runtime" host-linux)
+
+mkdir -p "$out/obj"
+objects=
+for file in "$runtime"/core/*.c $(runtime_sources "$runtime" host-linux); do
+    case " $excluded " in *" ${file##*/} "*) continue ;; esac
+    object="$out/obj/$(printf '%s' "${file#"$runtime"/}" | tr / _).o"
+    "$cc" "$@" -c "$file" -o "$object"
+    objects="$objects $object"
+done
+rm -f "$out/libcore.a"
+# shellcheck disable=SC2086
+ar rcs "$out/libcore.a" $objects
+
+tests=
+for name in "$here"/test_*.c; do tests="$tests $name"; done
+
+passed=0
+failed=
+for test in $tests; do
+    name=$(basename "$test" .c)
+    if ! "$cc" "$@" "$test" "$out/libcore.a" -lpthread -o "$out/$name" 2>"$out/$name.build.log"; then
+        sed 's/^/    /' "$out/$name.build.log"
+        printf '%s: build FAILED\n' "$name"
+        failed="$failed $name"
+        continue
+    fi
+    if "$out/$name" >"$out/$name.log" 2>&1; then
+        passed=$((passed + 1))
+        printf '%s: ok\n' "$name"
+    else
+        sed 's/^/    /' "$out/$name.log"
+        printf '%s: FAILED\n' "$name"
+        failed="$failed $name"
+    fi
+done
+
+if [ -n "$failed" ]; then
+    printf 'core unit tests failed:%s\n' "$failed"
+    exit 1
+fi
+printf 'core unit tests: %d passed\n' "$passed"

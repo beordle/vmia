@@ -1278,7 +1278,8 @@ def execute(args, cases, fixture, host_arch, worker=None):
                 try:
                     if case == 'core.fd-table':
                         core = args.runtime_dir / 'core'
-                        binary = compile_fixture('fd_table.c', '-I', core, core / 'fd_table.c')
+                        unit = Path(__file__).resolve().parents[1] / 'core/test_fd_table.c'
+                        binary = compile_fixture(unit, '-I', core, core / 'fd_table.c')
                         expect(run([binary]), 0, b'')
                     elif case in MAC_JIT_CASES:
                         mode, stdout = MAC_JIT_CASES[case]

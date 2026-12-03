@@ -1,0 +1,32 @@
+name: runtime
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    # Cross-compile checks for macOS and Windows, plus runtime/core unit tests on Linux.
+    # macOS and Windows jobs that run the regression suite are not enabled yet: the suite
+    # needs prepared rootfs images (see runtime/refactor/00-baseline.md, 0.9).
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install zig
+        run: |
+          python -m pip install --target "$RUNNER_TEMP/zigpkg" ziglang==0.15.2
+          echo "ZIG=$RUNNER_TEMP/zigpkg/ziglang/zig" >> "$GITHUB_ENV"
+      - name: Build checks and unit tests
+        run: sh runtime/tools/check_build.sh "$RUNNER_TEMP/check"
+      - name: Unit tests with clang
+        run: CC=clang sh tests/core/run.sh "$RUNNER_TEMP/unit-clang"
+      - name: Unit tests with AddressSanitizer and UndefinedBehaviorSanitizer
+        run: CC=gcc CFLAGS='-fsanitize=address,undefined -fno-sanitize-recover=all' sh tests/core/run.sh "$RUNNER_TEMP/unit-asan"
+      - name: Unit tests with ThreadSanitizer
+        run: CC=gcc CFLAGS=-fsanitize=thread sh tests/core/run.sh "$RUNNER_TEMP/unit-tsan"
