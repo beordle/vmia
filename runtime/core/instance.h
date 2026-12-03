@@ -2,8 +2,9 @@
 #define ELF_RUNTIME_CORE_INSTANCE_H
 
 // The kernel state every process of one instance shares (refactor/07-instance.md, 7.2;
-// refactor/ARCHITECTURE.md, "Instance"): pids, process groups and sessions, and the names of
-// Unix domain sockets. A process reaches it only through KernelProcess.instance, whatever holds
+// refactor/ARCHITECTURE.md, "Instance"): pids, process groups and sessions, the names of Unix
+// domain sockets, and the names of TCP and UDP sockets on the guest's own addresses (its loopback
+// network, refactor/10-network.md). A process reaches it only through KernelProcess.instance, whatever holds
 // it: this process (core/instance_local.c, for a worker that is its instance's only process),
 // the host (a host whose processes are the guest's, as Linux's), or a supervisor over IPC.
 //
@@ -12,6 +13,7 @@
 
 #include "host_sync.h"
 #include "job_control.h"
+#include "net/loopback.h"
 
 #include <stdint.h>
 
@@ -43,6 +45,11 @@ struct Instance {
     // with EADDRINUSE for a name in use; CONNECT sets *socket, or fails with ECONNREFUSED; UNBIND
     // frees the name when *socket holds it. NULL where the host's own sockets carry the names.
     int64_t (*local_bind)(Instance *instance, KernelLocalOperation operation, const char *name, uintptr_t *socket);
+    // One operation on the instance's loopback network (core/net/loopback.h), which the
+    // implementation applies to its table (kernel_loopback_apply) under its lock. NULL where the
+    // instance has none: internet sockets are then the host's as they are, on its loopback.
+    int64_t (*loopback)(Instance *instance, KernelLoopbackOperation operation, KernelLoopbackName *name,
+                        KernelLoopbackName *other);
     // signal_send and shared_object (ARCHITECTURE.md) join when their callers move here: the
     // macOS worker's signals with its remote implementation, SysV IPC with 7.3.
 };
@@ -56,12 +63,14 @@ typedef struct KernelLocalName KernelLocalName;
 // parent's process group and session when it has a parent (`parent` above 1), as a program a
 // shell starts is; without one it leads a session of its own, as a container's first process.
 // A process it does not know (another worker's) is ESRCH. A fork child makes an instance of its
-// own the same way: its parent's group and session are those of the parent's pid.
+// own the same way: its parent's group and session are those of the parent's pid, and its
+// loopback network is a new one.
 typedef struct {
     Instance instance;
     KernelMutex lock;
     GuestJobs jobs;
     KernelLocalName *names;
+    KernelLoopbackTable *loopback;
     int64_t next_pid;
 } KernelLocalInstance;
 

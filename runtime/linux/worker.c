@@ -56,6 +56,7 @@
 #include "../host/posix/host_events.h"
 #include "../host/posix/host_file.h"
 #include "../host/posix/host_instance.h"
+#include "../core/socket.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -625,8 +626,34 @@ static int64_t exec_program(KernelTask *task, const uint64_t args[6]) {
     abort(); // enter does not return
 }
 
+// TCP and UDP sockets (core/socket.h), on the host's sockets: those on the guest's own addresses in
+// the instance's loopback network (core/net/loopback.h), the others out through the host. Blocking
+// calls drop the process lock.
+static const GuestSockets sockets = {
+    .memory = &worker.space.memory, .files = &worker.files, .unlock = block_begin, .lock = block_end,
+    .instance = &host_instance,
+};
+
+// Ports the host may reach the guest's sockets at (ELFRUN_PUBLISH), as docker -p takes them:
+// "[ADDRESS:]HOST_PORT:GUEST_PORT[/tcp|/udp]", separated by commas.
+static void publish_ports(const char *list) {
+    char spec[64];
+    while (list && *list) {
+        size_t length = strcspn(list, ",");
+        KernelLoopbackName name;
+        if (length >= sizeof(spec)) fail("ELFRUN_PUBLISH: an entry is too long");
+        memcpy(spec, list, length);
+        spec[length] = 0;
+        if (kernel_loopback_parse_publish(spec, &name) ||
+            host_instance.loopback(&host_instance, KERNEL_LOOPBACK_PUBLISH, &name, &name))
+            fail("ELFRUN_PUBLISH must be [ADDRESS:]HOST_PORT:GUEST_PORT[/tcp|/udp],... with each guest port once");
+        list += length + (list[length] == ',');
+    }
+}
+
 static int64_t operation(KernelTask *task, GuestOperation op, const uint64_t args[6]) {
     LinuxGuestThread *thread = &task_thread(task)->guest;
+    if (op >= GUEST_SOCKET && op <= GUEST_RECVMSG) return guest_socket_operation(&sockets, op, args);
     switch (op) {
     case GUEST_MMAP: return map(args);
     case GUEST_MUNMAP: return linux_memory_unmap(&worker.space, args[0], args[1]);
@@ -762,8 +789,10 @@ static void mount_file_systems(void) {
     if (dir_fs_init(&worker.root, root, &block_hooks) ||
         !kernel_files_mount(files, "/", &dir_fs_ops, &worker.root, dir_fs_root(&worker.root), 0))
         fail("cannot open the root directory (ELFRUN_ROOT)");
-    kernel_vfs_init(&worker.vfs, GUEST_X86_64, KERNEL_VFS_MOUNT_PROC | KERNEL_VFS_MOUNT_DEV | KERNEL_VFS_MOUNT_SYS,
+    kernel_vfs_init(&worker.vfs, GUEST_X86_64,
+                    KERNEL_VFS_MOUNT_PROC | KERNEL_VFS_MOUNT_DEV | KERNEL_VFS_MOUNT_SYS | KERNEL_VFS_MOUNT_IDENTITY,
                     memory(), &worker.files, random_bytes, process_id, parent_process_id);
+    worker.vfs.proc.instance = &host_instance;
     if (kernel_vfs_mount(&worker.vfs, files)) fail("cannot mount the kernel's file systems");
     if (dir_fs_init(&worker.devices, "/dev", &block_hooks)) fail("cannot open the host's /dev");
     worker.host_devices = (KernelMount){
@@ -824,6 +853,9 @@ int main(int argc, char **argv) {
         .machine = GUEST_X86_64, .pid = getpid(), .abi = &guest_abi_x86_64, .host = &host_system,
         .instance = &host_instance, .memory = &worker.space.memory};
     inherit_dispositions(&worker.process);
+    // The instance's loopback network, before any fork; its first process publishes its ports.
+    if (host_instance_init()) fail("cannot set up the instance's loopback network");
+    publish_ports(getenv("ELFRUN_PUBLISH"));
     if ((size_t)sysconf(_SC_PAGESIZE) != memory()->page_size) fail("the host page size is not 4 KiB");
 
     // Setting up the process takes the process lock, as system calls do: opening files can drop it.

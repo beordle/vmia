@@ -29,6 +29,9 @@ worker=$out/elfrun-linux
 "$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$here/smoke.c" -o "$out/smoke_pie"
 # And one the host's dynamic linker loads, with the host's C library.
 "${CC:-cc}" -O1 -pthread "$here/smoke.c" -o "$out/smoke_dynamic"
+# The loopback and identity program, for the guest, and for the host to play a host process outside the instance.
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/loopback.c" -o "$out/loopback"
+"${CC:-cc}" -O1 "$here/loopback.c" -o "$out/loopback_host"
 
 # Translated images go to a cache of this run's own, which starts empty.
 rm -rf "$out/cache"
@@ -153,8 +156,64 @@ if [ -n "${ELFRUN_TEST_ROOTFS:-}" ]; then
             'trap "echo trapped" USR1; kill -USR1 $$; sleep 5 & kill -TERM $!; wait $!; echo "status $?"'
         expect_line "$engine-rootfs-signals" stdout trapped
         expect_line "$engine-rootfs-signals" stdout 'status 143'
+        # The guest's network identity, as busybox's tools read it from netlink, ioctls and files.
+        expect "$engine-rootfs-network" 0 rootfs /bin/sh -c 'hostname; hostname -i; ip addr; ip route; ifconfig eth0'
+        expect_line "$engine-rootfs-network" stdout elfrun
+        expect_line "$engine-rootfs-network" stdout 10.0.2.15
+        expect_line "$engine-rootfs-network" stdout '    inet 127.0.0.1/8 scope host lo'
+        expect_line "$engine-rootfs-network" stdout '    inet 10.0.2.15/24 brd 10.0.2.255 scope global eth0'
+        expect_line "$engine-rootfs-network" stdout '    link/ether 02:00:00:00:00:01 brd ff:ff:ff:ff:ff:ff'
+        expect_line "$engine-rootfs-network" stdout 'default via 10.0.2.2 dev eth0 *'
+        expect_line "$engine-rootfs-network" stdout ' *inet addr:10.0.2.15  Bcast:10.0.2.255  Mask:255.255.255.0'
     done
 fi
+
+# The guest's network (refactor/10-network.md). Its loopback is the instance's own: two processes
+# talk over 127.0.0.1 as on Linux, which the host checks first.
+expect net-loopback-host 0 "$out/loopback_host" all
+expect net-loopback 0 "$worker" "$out/loopback" all
+expect_line net-loopback stdout 'tcp accepted 127.0.0.1:32768 from 127.0.0.1:32769'
+expect_line net-loopback stdout 'udp done'
+expect_line net-loopback stdout 'tcp6 done'
+# Two instances each have port 8080 of their own 127.0.0.1, at the same time.
+expect net-two-instances 0 sh -c '"$1" "$2" hold 8080 & first=$!; "$1" "$2" hold 8080 || exit 1; wait $first' \
+    sh "$worker" "$out/loopback"
+expect_line net-two-instances stdout 'held 8080'
+# A host process reaches a guest's listener only at a port it publishes, from the gateway's address.
+serve_and_connect() { # guest-port host-port [publish]
+    rm -f "$out/net-serve.log"
+    ELFRUN_PUBLISH=${3:-} "$worker" "$out/loopback" serve "$1" >"$out/net-serve.log" 2>&1 &
+    server=$!
+    tries=0
+    until grep -q listening "$out/net-serve.log" 2>/dev/null || [ "$tries" -ge 50 ]; do
+        sleep 0.1
+        tries=$((tries + 1))
+    done
+    "$out/loopback_host" connect "$2"
+    kill "$server" 2>/dev/null || true
+    wait "$server" 2>/dev/null || true
+    cat "$out/net-serve.log"
+}
+expect net-unpublished 0 serve_and_connect 18081 18081
+expect_line net-unpublished stdout 'connect: refused'
+expect net-published 0 serve_and_connect 8082 18082 18082:8082
+expect_line net-published stdout 'connect: served'
+expect_line net-published stdout 'served 10\.0\.2\.2:[0-9]*'
+expect net-bad-publish 125 env ELFRUN_PUBLISH=8082 "$worker" "$out/loopback" all
+# The guest's network identity, the same through each of the kernel's ways of telling it.
+expect net-identity 0 "$worker" "$out/loopback" identity
+expect_line net-identity stdout 'hostname elfrun nodename elfrun'
+expect_line net-identity stdout 'if lo index 1 up loopback addr 127.0.0.1 mask 255.0.0.0 mtu 65536 mac 00:00:00:00:00:00'
+expect_line net-identity stdout 'if eth0 index 2 up addr 10.0.2.15 mask 255.255.255.0 mtu 1500 mac 02:00:00:00:00:01'
+expect_line net-identity stdout 'nameindex 2 eth0'
+expect_line net-identity stdout 'bound 10.0.2.15:0'
+expect_line net-identity stdout 'outbound from 10.0.2.15'
+expect_line net-identity stdout 'tun ENODEV'
+expect_line net-identity stdout '/etc/hostname| elfrun'
+expect_line net-identity stdout '/etc/resolv.conf| nameserver 8.8.8.8'
+expect_line net-identity stdout '/proc/net/route| eth0	00000000	0202000A	0003.*'
+expect_line net-identity stdout '/sys/class/net/eth0/address| 02:00:00:00:00:01'
+expect_line net-identity stdout '/proc/net/tcp| *0: 0100007F:1092 00000000:0000 0A .*'
 
 # The instruction policy: emulated instructions see what the policy says, forbidden ones raise
 # SIGILL. RDRAND is only ever emulated here, so the host CPU need not have it.

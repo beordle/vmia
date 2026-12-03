@@ -1,6 +1,9 @@
 #include "socket.h"
 #include "errno_map.h"
 #include "file_io.h"
+#include "instance.h"
+#include "net/identity.h"
+#include "net/loopback.h"
 #include "netlink.h"
 
 #ifdef _WIN32
@@ -47,9 +50,22 @@ enum {
     LINUX_INET_BYTES = 16, LINUX_INET6_BYTES = 28,
 };
 
+// What the guest sees of an internet socket in the instance's loopback network (the section
+// "The instance's loopback network" below).
+typedef struct {
+    uint32_t id;          // its name in the instance's table, 0 for none
+    uint8_t options;      // KERNEL_LOOPBACK_REUSEADDR | _REUSEPORT | _V6ONLY, as the guest set them
+    uint8_t published;    // its host socket is at a published host address
+    uint8_t bound;        // `local` is its guest name
+    uint8_t connected;    // `peer` is the guest name of its peer, a socket of the instance
+    KernelNetEndpoint local, peer;
+    KernelNetEndpoint host; // where its host socket is reached, with `id`
+} InetNames;
+
 typedef struct {
     NativeSocket handle;
     const GuestSockets *sockets; // the process's, for the transfers of its KernelFileOps
+    InetNames net;
     unsigned flags, family, type;
     int listening;
     int connecting;
@@ -84,9 +100,16 @@ int guest_socket_passcred(GuestFdResource resource) {
     return guest_socket_resource(resource) ? ((SocketObject *)resource.metadata)->passcred : 0;
 }
 
+// The instance's loopback network: see its section below.
+enum { LOOPBACK_OUTSIDE = 1, LOOPBACK_DROP = 2 };
+static void loopback_release(SocketObject *socket);
+static int loopback_destination(SocketObject *socket, struct sockaddr_storage *peer, SocketLength *size);
+static int loopback_received(SocketObject *socket, struct sockaddr_storage *peer);
+
 static void close_guest_socket(GuestFdResource resource) {
     SocketObject *socket = resource.metadata;
     close_socket(socket->handle);
+    loopback_release(socket);
     free(socket);
 }
 
@@ -461,7 +484,12 @@ static int64_t transfer_packet(const GuestSockets *sockets, SocketObject *socket
             *peer_size = sizeof(*peer);
             result = recvfrom(socket->handle, (char *)data, (int)size, mode, (struct sockaddr *)peer, peer_size);
         }
-        if (result >= 0) break;
+        if (result >= 0) {
+            if (writing || loopback_received(socket, peer)) break;
+            // A datagram the socket may not see is dropped, peeked or not.
+            if (mode & MSG_PEEK) (void)recv(socket->handle, (char *)data, (int)size, 0);
+            continue;
+        }
         result = -linux_error(net_error());
         if (!blocking || result != -11) break;
         result = wait_socket(socket->handle, writing);
@@ -494,6 +522,10 @@ static int64_t datagram(const GuestSockets *sockets, SocketObject *socket, const
             if (!error && !writable(sockets, args[4], capacity)) error = -14;
         }
         if (error) return error;
+    }
+    if (writing) {
+        int route = loopback_destination(socket, &peer, &peer_size);
+        if (route) return route == LOOPBACK_DROP ? (int64_t)size : route;
     }
     size_t staging_size = writing ? size : GUEST_STREAM_CHUNK;
     unsigned char *staged = malloc(staging_size ? staging_size : 1);
@@ -557,6 +589,10 @@ static int64_t datagram_message(const GuestSockets *sockets, SocketObject *socke
         if (!writing && size == GUEST_STREAM_CHUNK) break;
     }
 
+    if (writing) {
+        int route = loopback_destination(socket, &peer, &peer_size);
+        if (route) return route == LOOPBACK_DROP ? (int64_t)size : route;
+    }
     size_t staging_size = writing ? size : GUEST_STREAM_CHUNK;
     unsigned char *staged = malloc(staging_size ? staging_size : 1);
     if (!staged) return -12;
@@ -683,6 +719,456 @@ static const KernelFileOps socket_file_ops = {
     .describe = socket_describe,
 };
 
+// ---- The instance's loopback network ------------------------------------------------------------
+// TCP and UDP sockets on the guest's own addresses (127.0.0.0/8, ::1, the wildcard and eth0's
+// address: kernel_net_classify) belong to the instance (core/net/loopback.h). Each is a host socket
+// on the host's loopback, at a port the host picks, and the instance's table holds the guest's name
+// for it. Guest names are turned into host addresses on the way in (bind, listen, connect, sendto)
+// and back on the way out (accept, recvfrom, getsockname, getpeername); data, readiness, shutdown
+// and SO_ERROR are the host socket's own. A destination outside goes to the host as it is.
+
+static Instance *loopback_of(const SocketObject *socket) {
+    Instance *instance = socket->sockets ? socket->sockets->instance : NULL;
+    if (!instance || !instance->loopback) return NULL;
+    return socket->family == LINUX_AF_INET || socket->family == LINUX_AF_INET6 ? instance : NULL;
+}
+
+static uint8_t loopback_protocol(const SocketObject *socket) {
+    return socket->type == LINUX_DGRAM ? KERNEL_LOOPBACK_UDP : KERNEL_LOOPBACK_TCP;
+}
+
+static int64_t loopback_call(Instance *instance, KernelLoopbackOperation operation, KernelLoopbackName *name,
+                             KernelLoopbackName *other) {
+    KernelLoopbackName unused;
+    return instance->loopback(instance, operation, name, other ? other : &unused);
+}
+
+// A host sockaddr as an endpoint; returns its Linux family, 0 for another.
+static unsigned endpoint_of(const struct sockaddr_storage *native, KernelNetEndpoint *out) {
+    const unsigned char *port;
+    if (native->ss_family == AF_INET) {
+        const struct sockaddr_in *in = (const void *)native;
+        out->address = kernel_net_ipv4((const uint8_t *)&in->sin_addr);
+        port = (const unsigned char *)&in->sin_port;
+    } else if (native->ss_family == AF_INET6) {
+        const struct sockaddr_in6 *in = (const void *)native;
+        memcpy(out->address.bytes, &in->sin6_addr, 16);
+        port = (const unsigned char *)&in->sin6_port;
+    } else {
+        return 0;
+    }
+    out->port = (uint16_t)(port[0] << 8 | port[1]);
+    return native->ss_family == AF_INET ? LINUX_AF_INET : LINUX_AF_INET6;
+}
+
+// An endpoint as a host sockaddr of a socket of Linux family `family` (IPv4 v4-mapped in an IPv6
+// one). Returns its size, 0 when an IPv4 socket cannot hold it.
+static SocketLength native_of(const KernelNetEndpoint *endpoint, unsigned family, struct sockaddr_storage *out) {
+    memset(out, 0, sizeof(*out));
+    unsigned char port[2] = {(unsigned char)(endpoint->port >> 8), (unsigned char)endpoint->port};
+    if (family == LINUX_AF_INET) {
+        if (!kernel_net_is_ipv4(&endpoint->address)) return 0;
+        struct sockaddr_in *in = (void *)out;
+        in->sin_family = AF_INET;
+#ifdef __APPLE__
+        in->sin_len = sizeof(*in);
+#endif
+        memcpy(&in->sin_addr, endpoint->address.bytes + 12, 4);
+        memcpy(&in->sin_port, port, 2);
+        return sizeof(*in);
+    }
+    struct sockaddr_in6 *in = (void *)out;
+    in->sin6_family = AF_INET6;
+#ifdef __APPLE__
+    in->sin6_len = sizeof(*in);
+#endif
+    memcpy(&in->sin6_addr, endpoint->address.bytes, 16);
+    memcpy(&in->sin6_port, port, 2);
+    return sizeof(*in);
+}
+
+static KernelNetAddress loopback_address(int ipv6) {
+    KernelNetAddress address = {{0}};
+    if (!ipv6) return kernel_net_ipv4((const uint8_t[4]){127, 0, 0, 1});
+    address.bytes[15] = 1;
+    return address;
+}
+
+static KernelNetAddress wildcard(unsigned family) {
+    KernelNetAddress any = {{0}};
+    return family == LINUX_AF_INET ? kernel_net_ipv4((const uint8_t[4]){0}) : any;
+}
+
+// The address a packet from a socket bound to the wildcard comes from: the loopback address of the
+// destination's kind.
+static KernelNetAddress source_for(const KernelNetAddress *bound, const KernelNetAddress *destination) {
+    if (kernel_net_classify(bound) != KERNEL_NET_ANY) return *bound;
+    if (kernel_net_classify(destination) == KERNEL_NET_GUEST) return *destination;
+    return loopback_address(!kernel_net_is_ipv4(destination));
+}
+
+// Whether nothing on the host holds `host` any more: the host socket that did is closed in every
+// process of the instance. It binds the address itself to find out; with SO_REUSEADDR on POSIX
+// hosts, which gets past connections in TIME_WAIT that a listener left, not past a live socket.
+static int host_name_free(uint8_t protocol, const KernelNetEndpoint *host) {
+    unsigned family = kernel_net_is_ipv4(&host->address) ? LINUX_AF_INET : LINUX_AF_INET6;
+    struct sockaddr_storage native;
+    SocketLength size = native_of(host, family, &native);
+    NativeSocket probe = socket(family == LINUX_AF_INET ? AF_INET : AF_INET6,
+                                protocol == KERNEL_LOOPBACK_UDP ? SOCK_DGRAM : SOCK_STREAM, 0);
+    if (probe == BAD_SOCKET) return 0;
+#ifndef _WIN32
+    int enabled = 1;
+    (void)setsockopt(probe, SOL_SOCKET, SO_REUSEADDR, &enabled, sizeof(enabled));
+#endif
+    int free_name = !bind(probe, (const struct sockaddr *)&native, size);
+    close_socket(probe);
+    return free_name;
+}
+
+// Frees the names in the table whose host sockets are gone: those of processes that ended or
+// closed them without telling the instance (close_guest_socket does when it can).
+static void loopback_sweep(Instance *instance) {
+    KernelLoopbackName cursor = {0}, name;
+    while (!loopback_call(instance, KERNEL_LOOPBACK_NEXT, &cursor, &name)) {
+        cursor.id = name.id;
+        if (name.host.port && host_name_free(name.protocol, &name.host))
+            loopback_call(instance, KERNEL_LOOPBACK_UNBIND, &name, NULL);
+    }
+}
+
+// Applies BIND or LISTEN; a name in the way whose host socket is gone is freed and the operation
+// tried again.
+static int64_t loopback_claim(Instance *instance, KernelLoopbackOperation operation, KernelLoopbackName *name) {
+    KernelLoopbackName request = *name, other;
+    int64_t result = -LINUX_EADDRINUSE;
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        *name = request;
+        result = loopback_call(instance, operation, name, &other);
+        if (result == -LINUX_ENOBUFS && !attempt) loopback_sweep(instance);
+        else if (result != -LINUX_EADDRINUSE || !other.id || !other.host.port ||
+                 !host_name_free(other.protocol, &other.host))
+            break;
+        else loopback_call(instance, KERNEL_LOOPBACK_UNBIND, &other, NULL);
+    }
+    return result == -LINUX_ENOBUFS ? -LINUX_EADDRINUSE : result;
+}
+
+// Binds the socket to guest name `wanted` (port 0: an ephemeral one): reserves the name, binds the
+// host socket on the host's loopback (or at the published host address), and records where.
+static int loopback_bind(SocketObject *socket, Instance *instance, KernelNetEndpoint wanted) {
+    if (socket->net.bound) return -LINUX_EINVAL;
+    KernelNetClass kind = kernel_net_classify(&wanted.address);
+    if (kind == KERNEL_NET_OUTSIDE) return -LINUX_EADDRNOTAVAIL;
+    if (socket->family == LINUX_AF_INET && !kernel_net_is_ipv4(&wanted.address)) return -LINUX_EAFNOSUPPORT;
+    uint8_t protocol = loopback_protocol(socket);
+    unsigned options = socket->net.options;
+    if (socket->family == LINUX_AF_INET || kernel_net_is_ipv4(&wanted.address)) options &= ~KERNEL_LOOPBACK_V6ONLY;
+    KernelLoopbackName name = {.protocol = protocol, .flags = (uint8_t)options, .guest = wanted};
+    int64_t result = loopback_claim(instance, KERNEL_LOOPBACK_BIND, &name);
+    if (result) return (int)result;
+
+    // Where the host socket goes: the published address; or the host's loopback, of the guest
+    // name's kind (an IPv6 wildcard that covers IPv4 as 127.0.0.1, which IPv6 sockets reach
+    // v4-mapped). A UDP socket on a wildcard takes the host's wildcard, so that it can also send
+    // outside: datagrams that come to it from the host's loopback pass the table like any other.
+    KernelNetEndpoint at = {.address = loopback_address(0)};
+    int ipv6_only = !kernel_net_is_ipv4(&wanted.address) &&
+                    (kind == KERNEL_NET_LOOPBACK || (options & KERNEL_LOOPBACK_V6ONLY));
+    if (name.flags & KERNEL_LOOPBACK_PUBLISHED) at = name.host;
+    else if (ipv6_only) at.address = loopback_address(1);
+    else if (protocol == KERNEL_LOOPBACK_UDP && kind != KERNEL_NET_LOOPBACK) at.address = wildcard(LINUX_AF_INET);
+    struct sockaddr_storage native;
+    SocketLength size = native_of(&at, socket->family, &native);
+#ifndef _WIN32
+    // A published TCP port is a well-known host port, which the previous holder's connections may
+    // still hold in TIME_WAIT.
+    if ((name.flags & KERNEL_LOOPBACK_PUBLISHED) && protocol == KERNEL_LOOPBACK_TCP) {
+        int enabled = 1;
+        (void)setsockopt(socket->handle, SOL_SOCKET, SO_REUSEADDR, &enabled, sizeof(enabled));
+    }
+#endif
+    SocketLength length = sizeof(native);
+    if (!size || bind(socket->handle, (const struct sockaddr *)&native, size) ||
+        getsockname(socket->handle, (struct sockaddr *)&native, &length)) {
+        result = size ? -linux_error(net_error()) : -LINUX_EAFNOSUPPORT;
+        loopback_call(instance, KERNEL_LOOPBACK_UNBIND, &name, NULL);
+        return (int)result;
+    }
+    // A host wildcard is reached at the host's loopback.
+    endpoint_of(&native, &name.host);
+    if (kernel_net_classify(&name.host.address) == KERNEL_NET_ANY) name.host.address = loopback_address(0);
+    loopback_call(instance, KERNEL_LOOPBACK_ATTACH, &name, NULL);
+    socket->net.id = name.id;
+    socket->net.published = (name.flags & KERNEL_LOOPBACK_PUBLISHED) != 0;
+    socket->net.bound = 1;
+    socket->net.local = name.guest;
+    socket->net.host = name.host;
+    return 0;
+}
+
+// Forgets the socket's name when it closes: at once for a TCP connection's, which only reserves its
+// port (its host side may wait in TIME_WAIT), and otherwise once no process holds the host socket.
+static void loopback_release(SocketObject *socket) {
+    Instance *instance = loopback_of(socket);
+    if (!instance || !socket->net.id) return;
+    KernelLoopbackName name = {.id = socket->net.id};
+    if ((loopback_protocol(socket) == KERNEL_LOOPBACK_TCP && socket->net.connected) ||
+        host_name_free(loopback_protocol(socket), &socket->net.host))
+        loopback_call(instance, KERNEL_LOOPBACK_UNBIND, &name, NULL);
+}
+
+// bind(2) on a socket of the instance.
+static int loopback_bind_guest(SocketObject *socket, Instance *instance, const struct sockaddr_storage *address) {
+    KernelNetEndpoint wanted;
+    unsigned family = endpoint_of(address, &wanted);
+    if (family != socket->family) return socket->family == LINUX_AF_INET ? -LINUX_EAFNOSUPPORT : -LINUX_EINVAL;
+    return loopback_bind(socket, instance, wanted);
+}
+
+static int loopback_listen(SocketObject *socket, Instance *instance) {
+    if (socket->type != LINUX_STREAM) return -LINUX_EOPNOTSUPP;
+    int error = socket->net.bound ? 0 : loopback_bind(socket, instance, (KernelNetEndpoint){.address = wildcard(socket->family)});
+    if (error) return error;
+    if (socket->net.id) {
+        KernelLoopbackName name = {.id = socket->net.id};
+        int64_t result = loopback_claim(instance, KERNEL_LOOPBACK_LISTEN, &name);
+        if (result) return (int)result;
+#ifndef _WIN32
+        // Connections this listener accepts inherit it, so that their TIME_WAIT does not keep the
+        // listener's host address taken once it closes (host_name_free).
+        int enabled = 1;
+        (void)setsockopt(socket->handle, SOL_SOCKET, SO_REUSEADDR, &enabled, sizeof(enabled));
+#endif
+    }
+    return 0;
+}
+
+// A host socket of its own for a TCP socket bound in the loopback network that connects outside:
+// the host socket on the host's loopback cannot. Its guest name goes; getsockname then reports the
+// guest's own address with the port the host picks.
+static int loopback_leave(SocketObject *object, Instance *instance) {
+    if (kernel_net_classify(&object->net.local.address) == KERNEL_NET_LOOPBACK) return -LINUX_ENETUNREACH;
+    if (object->type != LINUX_STREAM) return 0; // a UDP socket on a wildcard is on the host's wildcard
+    NativeSocket fresh = socket(object->family == LINUX_AF_INET ? AF_INET : AF_INET6, SOCK_STREAM, IPPROTO_TCP);
+    if (fresh == BAD_SOCKET) return -linux_error(net_error());
+    int error = configure_handle(fresh);
+    if (error) {
+        close_socket(fresh);
+        return error;
+    }
+    if (object->family == LINUX_AF_INET6) {
+        int v6only = 0;
+        (void)setsockopt(fresh, IPPROTO_IPV6, IPV6_V6ONLY, (const char *)&v6only, sizeof(v6only));
+    }
+#ifdef _WIN32
+    close_socket(object->handle);
+    object->handle = fresh;
+#else
+    // The guest's descriptor stays the same host descriptor.
+    int moved = dup2(fresh, object->handle) < 0 ? -linux_error(errno) : configure_handle(object->handle);
+    close_socket(fresh);
+    if (moved) return moved;
+#endif
+    KernelLoopbackName name = {.id = object->net.id};
+    loopback_call(instance, KERNEL_LOOPBACK_UNBIND, &name, NULL);
+    object->net = (InetNames){.options = object->net.options};
+    return 0;
+}
+
+// The host address that a connection or datagram to guest name *destination reaches, as a host
+// sockaddr of this socket: LOOPBACK_DROP when no socket of the instance has it. A wildcard
+// destination is the loopback address, as on Linux.
+static int loopback_route(SocketObject *socket, Instance *instance, KernelNetEndpoint *destination,
+                          KernelLoopbackName *target, struct sockaddr_storage *native, SocketLength *size) {
+    if (kernel_net_classify(&destination->address) == KERNEL_NET_ANY)
+        destination->address = loopback_address(!kernel_net_is_ipv4(&destination->address));
+    KernelLoopbackName name = {.protocol = loopback_protocol(socket), .guest = *destination};
+    if (loopback_call(instance, KERNEL_LOOPBACK_CONNECT, &name, target)) return LOOPBACK_DROP;
+    *size = native_of(&target->host, socket->family, native);
+    return *size ? 0 : LOOPBACK_DROP;
+}
+
+static int connect_guest(const GuestSockets *sockets, GuestFdResource resource, const struct sockaddr_storage *address,
+                         SocketLength size);
+
+// connect(2) on a socket of the instance: LOOPBACK_OUTSIDE when the destination is outside, which
+// the host connects to as it is (egress).
+static int loopback_connect(const GuestSockets *sockets, GuestFdResource resource, Instance *instance,
+                            const struct sockaddr_storage *address) {
+    SocketObject *socket = resource.metadata;
+    KernelNetEndpoint destination;
+    unsigned family = endpoint_of(address, &destination);
+    if (family != socket->family) return socket->family == LINUX_AF_INET ? -LINUX_EAFNOSUPPORT : -LINUX_EINVAL;
+    if (kernel_net_classify(&destination.address) == KERNEL_NET_OUTSIDE) {
+        int error = socket->net.id ? loopback_leave(socket, instance) : 0;
+        socket->net.connected = 0;
+        return error ? error : LOOPBACK_OUTSIDE;
+    }
+    if (kernel_net_classify(&destination.address) == KERNEL_NET_ANY)
+        destination.address = loopback_address(!kernel_net_is_ipv4(&destination.address));
+    // Unbound, it takes an ephemeral port on the address it sends from, as Linux's autobind.
+    if (!socket->net.bound) {
+        KernelNetEndpoint source = {.address = socket->type == LINUX_STREAM
+                                                   ? source_for(&(KernelNetAddress){{0}}, &destination.address)
+                                                   : wildcard(socket->family)};
+        int error = loopback_bind(socket, instance, source);
+        if (error) return error;
+    }
+    if (socket->type == LINUX_DGRAM) {
+        // A datagram socket only remembers its peer: each datagram finds the peer's host address
+        // when it is sent (loopback_destination), so the peer may bind after this.
+        socket->net.peer = destination;
+        socket->net.connected = 1;
+        return 0;
+    }
+    KernelLoopbackName target;
+    struct sockaddr_storage native;
+    SocketLength size;
+    if (loopback_route(socket, instance, &destination, &target, &native, &size)) return -LINUX_ECONNREFUSED;
+    socket->net.peer = destination;
+    socket->net.connected = 1;
+    int result = connect_guest(sockets, resource, &native, size);
+    if (result == -LINUX_ECONNREFUSED && host_name_free(target.protocol, &target.host))
+        loopback_call(instance, KERNEL_LOOPBACK_UNBIND, &target, NULL); // its listener is gone
+    if (result && result != -LINUX_EINPROGRESS && result != -LINUX_EINTR && result != -LINUX_EALREADY)
+        socket->net.connected = 0;
+    return result;
+}
+
+// connect(2) to AF_UNSPEC: a datagram socket forgets its peer.
+static int loopback_disconnect(SocketObject *socket) {
+    if (socket->type == LINUX_STREAM) return socket->net.connected ? -LINUX_EISCONN : 0;
+    socket->net.connected = 0;
+    struct sockaddr unspecified = {.sa_family = AF_UNSPEC};
+    (void)connect(socket->handle, &unspecified, sizeof(unspecified));
+    return 0;
+}
+
+// The host destination of a datagram the socket sends: *peer (none when *size is 0: the socket's
+// peer) turned into a host address when it is in the loopback network. 0 to send it, LOOPBACK_DROP
+// when no socket of the instance has the name (a datagram to a closed port is lost), or an error.
+static int loopback_destination(SocketObject *socket, struct sockaddr_storage *peer, SocketLength *size) {
+    Instance *instance = loopback_of(socket);
+    if (!instance) return 0;
+    KernelNetEndpoint destination;
+    if (*size) {
+        unsigned family = endpoint_of(peer, &destination);
+        if (family != socket->family) return socket->family == LINUX_AF_INET ? -LINUX_EAFNOSUPPORT : -LINUX_EINVAL;
+        if (kernel_net_classify(&destination.address) == KERNEL_NET_OUTSIDE)
+            return socket->net.id && kernel_net_classify(&socket->net.local.address) == KERNEL_NET_LOOPBACK
+                       ? -LINUX_ENETUNREACH
+                       : 0;
+    } else if (socket->net.connected) {
+        destination = socket->net.peer;
+    } else {
+        return 0; // the host's own peer, outside, or EDESTADDRREQ
+    }
+    if (!socket->net.bound) {
+        int error = loopback_bind(socket, instance, (KernelNetEndpoint){.address = wildcard(socket->family)});
+        if (error) return error;
+    }
+    KernelLoopbackName target;
+    return loopback_route(socket, instance, &destination, &target, peer, size);
+}
+
+// The guest name of the host peer *peer of a socket of the instance, put back into *peer as a host
+// sockaddr of the socket's family: 1, or 0 when it may not reach the socket. A peer on the host's
+// loopback must be a socket of the instance, or come to a published port (the gateway is then its
+// address); one outside is egress traffic and keeps its address.
+static int loopback_admit(Instance *instance, uint8_t protocol, const InetNames *names, unsigned family,
+                          struct sockaddr_storage *peer, KernelNetEndpoint *guest_peer, KernelNetEndpoint *local) {
+    KernelLoopbackName name = {.protocol = protocol}, found;
+    if (!endpoint_of(peer, &name.host)) return 0;
+    KernelNetClass kind = kernel_net_classify(&name.host.address);
+    if (kind == KERNEL_NET_OUTSIDE || kind == KERNEL_NET_GUEST) {
+        if (!names->published && (protocol == KERNEL_LOOPBACK_TCP || names->connected)) return 0;
+        *guest_peer = name.host;
+    } else if (!loopback_call(instance, KERNEL_LOOPBACK_PEER, &name, &found)) {
+        *guest_peer = found.guest;
+        guest_peer->address = source_for(&found.guest.address, &names->local.address);
+    } else if (names->published) {
+        *guest_peer = (KernelNetEndpoint){.address = kernel_net_gateway_address(), .port = name.host.port};
+    } else {
+        return 0;
+    }
+    if (names->connected && protocol == KERNEL_LOOPBACK_UDP && !kernel_net_endpoint_equal(guest_peer, &names->peer))
+        return 0;
+    if (local) {
+        *local = names->local;
+        if (kernel_net_classify(&local->address) == KERNEL_NET_ANY)
+            local->address = kernel_net_classify(&guest_peer->address) == KERNEL_NET_LOOPBACK
+                                 ? source_for(&local->address, &guest_peer->address)
+                                 : kernel_net_guest_address();
+    }
+    return native_of(guest_peer, family, peer) != 0;
+}
+
+// Whether a datagram the socket received from host peer *peer is one it may see, with *peer then
+// its guest name.
+static int loopback_received(SocketObject *socket, struct sockaddr_storage *peer) {
+    Instance *instance = loopback_of(socket);
+    KernelNetEndpoint guest_peer;
+    return !instance || loopback_admit(instance, KERNEL_LOOPBACK_UDP, &socket->net, socket->family, peer, &guest_peer,
+                                       NULL);
+}
+
+// getsockname and getpeername of a socket of the instance: 0 with *out, or an error.
+static int loopback_name(SocketObject *socket, int peer, KernelNetEndpoint *out) {
+    struct sockaddr_storage native;
+    SocketLength size = sizeof(native);
+    if (peer) {
+        // A TCP socket has its peer once the host connection is up (ENOTCONN before).
+        if (socket->type == LINUX_STREAM || !socket->net.connected) {
+            if (getpeername(socket->handle, (struct sockaddr *)&native, &size)) return -linux_error(net_error());
+            if (!socket->net.connected) return endpoint_of(&native, out) ? 0 : -LINUX_ENOTCONN;
+        }
+        *out = socket->net.peer;
+        return 0;
+    }
+    if (socket->net.bound) {
+        *out = socket->net.local;
+        return 0;
+    }
+    // Outside, or not bound: the host's port, on the guest's own address rather than the host's.
+    if (getsockname(socket->handle, (struct sockaddr *)&native, &size)) return -linux_error(net_error());
+    if (!endpoint_of(&native, out)) return -LINUX_EINVAL;
+    if (kernel_net_classify(&out->address) != KERNEL_NET_ANY)
+        out->address = kernel_net_is_ipv4(&out->address) ? kernel_net_guest_address() : wildcard(LINUX_AF_INET6);
+    else
+        out->address = wildcard(socket->family);
+    return 0;
+}
+
+// SO_REUSEADDR, SO_REUSEPORT and IPV6_V6ONLY of a socket of the instance are the guest's names'
+// (KernelLoopbackName.flags): the host socket keeps its own. 1 when `args` is one of them.
+static int loopback_option(const GuestSockets *sockets, SocketObject *socket, const uint64_t args[6], int reading,
+                           int *result) {
+    unsigned flag;
+    if (args[1] == LINUX_SOL_SOCKET && args[2] == 2) flag = KERNEL_LOOPBACK_REUSEADDR;
+    else if (args[1] == LINUX_SOL_SOCKET && args[2] == 15) flag = KERNEL_LOOPBACK_REUSEPORT;
+    else if (args[1] == LINUX_IPV6 && args[2] == 26 && socket->family == LINUX_AF_INET6) flag = KERNEL_LOOPBACK_V6ONLY;
+    else return 0;
+    int value = (socket->net.options & flag) != 0;
+    if (reading) {
+        uint32_t capacity;
+        *result = output_capacity(sockets, args[4], sizeof(value), &capacity);
+        if (!*result) *result = write_output(sockets, args[3], args[4], capacity, &value, capacity);
+        return 1;
+    }
+    if (args[4] < sizeof(value)) *result = -LINUX_EINVAL;
+    else if (!(*result = read_value(sockets, args[3], &value, sizeof(value))))
+        socket->net.options = (uint8_t)(value ? socket->net.options | flag : socket->net.options & ~flag);
+    return 1;
+}
+
+static int write_endpoint(const GuestSockets *sockets, const SocketObject *socket, uint64_t buffer, uint64_t length,
+                          uint32_t capacity, const KernelNetEndpoint *endpoint) {
+    struct sockaddr_storage native;
+    if (!native_of(endpoint, socket->family, &native)) return -LINUX_EINVAL;
+    return write_address(sockets, buffer, length, capacity, &native, NULL);
+}
+
 static int connect_guest(const GuestSockets *sockets, GuestFdResource resource,
                          const struct sockaddr_storage *address, SocketLength size) {
     SocketObject *object = resource.metadata;
@@ -722,11 +1208,21 @@ static int accept_guest(const GuestSockets *sockets, GuestFdResource resource, c
     int blocking = !(object->flags & GUEST_EVENT_NONBLOCK);
     NativeSocket listener = object->handle, handle;
     struct sockaddr_storage address = {0};
+    // In the instance's loopback network, a connection comes from one of its sockets or to a
+    // published port; any other host process's is closed as it comes.
+    Instance *instance = object->net.id ? loopback_of(object) : NULL;
+    InetNames listening = object->net, accepted = {0};
     sockets->unlock();
     for (;;) {
         SocketLength size = sizeof(address);
         handle = accept(listener, (struct sockaddr *)&address, &size);
-        if (handle != BAD_SOCKET) break;
+        if (handle != BAD_SOCKET) {
+            if (!instance || loopback_admit(instance, KERNEL_LOOPBACK_TCP, &listening, object->family, &address,
+                                             &accepted.peer, &accepted.local))
+                break;
+            close_socket(handle);
+            continue;
+        }
         error = -linux_error(net_error());
         if (!blocking || error != -11) break;
         error = wait_socket(listener, 0);
@@ -737,6 +1233,11 @@ static int accept_guest(const GuestSockets *sockets, GuestFdResource resource, c
     error = args[1] ? write_address(sockets, args[1], args[2], capacity, &address, NULL) : 0;
     if (error) { close_socket(handle); return error; }
     int fd = install_socket(sockets, handle, (unsigned)args[3], object->family, LINUX_STREAM);
+    if (fd >= 0 && instance) {
+        SocketObject *socket = guest_fd_get(sockets->files, fd)->metadata;
+        accepted.bound = accepted.connected = 1;
+        socket->net = accepted;
+    }
 #ifndef _WIN32
     if (fd >= 0 && object->family == LINUX_AF_UNIX) {
         SocketObject *accepted = guest_fd_get(sockets->files, fd)->metadata;
@@ -898,24 +1399,43 @@ static int64_t socket_operation(const GuestSockets *sockets, GuestFdResource res
     uint32_t capacity;
     int error;
     switch (op) {
-    case GUEST_BIND: case GUEST_CONNECT:
+    case GUEST_BIND: case GUEST_CONNECT: {
 #ifndef _WIN32
         if (object->family == LINUX_AF_UNIX)
             return local_bind_or_connect(sockets, object, op, args[1], args[2]);
 #endif
+        Instance *instance = loopback_of(object);
+        uint16_t family = 0;
+        if (instance && op == GUEST_CONNECT && args[2] >= sizeof(family) &&
+            !read_value(sockets, args[1], &family, sizeof(family)) && family == 0)
+            return loopback_disconnect(object);
         error = read_address(sockets, args[1], (uint32_t)args[2], &address, &size);
         if (error) return error;
+        if (instance && op == GUEST_BIND) return loopback_bind_guest(object, instance, &address);
+        if (instance) {
+            error = loopback_connect(sockets, resource, instance, &address);
+            if (error != LOOPBACK_OUTSIDE) return error;
+        }
         if (op == GUEST_CONNECT) return connect_guest(sockets, resource, &address, size);
         return bind(handle, (const struct sockaddr *)&address, size) ? -linux_error(net_error()) : 0;
-    case GUEST_LISTEN:
+    }
+    case GUEST_LISTEN: {
+        Instance *instance = loopback_of(object);
+        if (instance && (error = loopback_listen(object, instance))) return error;
         if (listen(handle, (int)(uint32_t)args[1])) return -linux_error(net_error());
         object->listening = 1;
         return 0;
+    }
     case GUEST_ACCEPT4: return accept_guest(sockets, resource, args);
     case GUEST_GETSOCKNAME: case GUEST_GETPEERNAME: {
         uint32_t limit = object->family == LINUX_AF_UNIX ? 2 + GUEST_UNIX_PATH + 1 : LINUX_INET6_BYTES;
         error = output_capacity(sockets, args[2], limit, &capacity);
         if (error) return error;
+        if (loopback_of(object)) {
+            KernelNetEndpoint name;
+            error = loopback_name(object, op == GUEST_GETPEERNAME, &name);
+            return error ? error : write_endpoint(sockets, object, args[1], args[2], capacity, &name);
+        }
         error = op == GUEST_GETSOCKNAME ? getsockname(handle, (struct sockaddr *)&address, &size)
                                         : getpeername(handle, (struct sockaddr *)&address, &size);
         const char *name = NULL;
@@ -928,6 +1448,7 @@ static int64_t socket_operation(const GuestSockets *sockets, GuestFdResource res
         if (args[1] > 2) return -22;
         return shutdown(handle, (int)args[1]) ? -linux_error(net_error()) : 0;
     case GUEST_SETSOCKOPT: case GUEST_GETSOCKOPT:
+        if (loopback_of(object) && loopback_option(sockets, object, args, op == GUEST_GETSOCKOPT, &error)) return error;
         return socket_option(sockets, object, args, op == GUEST_GETSOCKOPT);
     case GUEST_SENDMSG: case GUEST_RECVMSG:
         if (object->type != LINUX_DGRAM) return -95;

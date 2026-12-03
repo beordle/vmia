@@ -1,5 +1,6 @@
 // The instance in this process (core/instance.h): job control over a GuestJobs table
-// (core/job_control.h), a table of Unix domain socket names and a pid counter, behind one lock.
+// (core/job_control.h), a table of Unix domain socket names, the loopback network's table
+// (core/net/loopback.h) and a pid counter, behind one lock.
 
 #include "instance.h"
 #include "errno_map.h"
@@ -103,12 +104,28 @@ static int64_t local_bind(Instance *instance, KernelLocalOperation operation, co
     return result;
 }
 
+static int64_t local_loopback(Instance *instance, KernelLoopbackOperation operation, KernelLoopbackName *name,
+                              KernelLoopbackName *other) {
+    KernelLocalInstance *local = local_of(instance);
+    kernel_mutex_lock(&local->lock);
+    int64_t result = kernel_loopback_apply(local->loopback, operation, name, other);
+    kernel_mutex_unlock(&local->lock);
+    return result;
+}
+
 int kernel_local_instance_init(KernelLocalInstance *local, int32_t pid, int32_t parent) {
     *local = (KernelLocalInstance){
-        .instance = {.pid_alloc = local_pid_alloc, .job_control = local_job_control, .local_bind = local_bind},
+        .instance = {.pid_alloc = local_pid_alloc, .job_control = local_job_control, .local_bind = local_bind,
+                     .loopback = local_loopback},
+        .loopback = malloc(sizeof(KernelLoopbackTable)),
         .next_pid = (int64_t)pid + 1,
     };
     kernel_mutex_init(&local->lock);
+    if (!local->loopback) {
+        kernel_mutex_destroy(&local->lock);
+        return -LINUX_ENOMEM;
+    }
+    kernel_loopback_init(local->loopback);
     // The parent leads the group and session the first process joins; the instance knows it
     // only as that.
     int error = parent > 1 ? guest_jobs_start(&local->jobs, parent, 0) : 0;
@@ -119,6 +136,7 @@ int kernel_local_instance_init(KernelLocalInstance *local, int32_t pid, int32_t 
 
 void kernel_local_instance_destroy(KernelLocalInstance *local) {
     guest_jobs_destroy(&local->jobs);
+    free(local->loopback);
     while (local->names) {
         KernelLocalName *name = local->names;
         local->names = name->next;

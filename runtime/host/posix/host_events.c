@@ -3,6 +3,7 @@
 #include "host_events.h"
 #include "host_file.h"
 #include "../../core/errno_map.h"
+#include "../../core/socket.h"
 #include "../../core/sys_signal.h"
 #include "../../core/task.h"
 
@@ -26,8 +27,15 @@ static KernelEpollRegistry registry;
 
 // ---- What core/epoll.c asks of host files (KernelHostPollOps) -----------------------------------
 
+// The host descriptor an open file is ready through: a host file's or a socket's (core/socket.h);
+// -1 for the kernel's own objects.
+static int native_fd(const GuestFdResource *resource) {
+    if (guest_socket_resource(*resource)) return (int)guest_socket_handle(*resource);
+    return host_file_fd(resource);
+}
+
 static int poll_other(GuestFdResource resource, uint32_t requested, uint32_t *out) {
-    int fd = host_file_fd(&resource);
+    int fd = native_fd(&resource);
     if (fd < 0) return 0; // not a host file: core/ takes it as always ready
     struct pollfd entry = {.fd = fd, .events = (short)(requested & POLL_SHARED)};
     *out = poll(&entry, 1, 0) > 0 ? (uint32_t)entry.revents & POLL_SHARED : 0;
@@ -36,7 +44,7 @@ static int poll_other(GuestFdResource resource, uint32_t requested, uint32_t *ou
 
 // Linux's epoll refuses regular files and directories (EPERM): they are always ready.
 static int can_epoll(GuestFdResource resource) {
-    int fd = host_file_fd(&resource);
+    int fd = native_fd(&resource);
     struct stat status;
     return fd >= 0 && !fstat(fd, &status) && !S_ISREG(status.st_mode) && !S_ISDIR(status.st_mode);
 }
@@ -128,7 +136,7 @@ static void wait_native(const KernelHostWait *waits, size_t count, KernelThreadB
     }
     entries[0] = (struct pollfd){.fd = wake->read, .events = POLLIN};
     for (size_t i = 0; i < count; ++i)
-        entries[i + 1] = (struct pollfd){.fd = host_file_fd(&waits[i].resource),
+        entries[i + 1] = (struct pollfd){.fd = native_fd(&waits[i].resource),
                                          .events = (short)(waits[i].events & POLL_SHARED)};
     drain(wake->read);
     int signaled;

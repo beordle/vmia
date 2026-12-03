@@ -24,6 +24,10 @@ typedef struct {
     void (*lock)(void);
     // Resolve pathname operations in the current instance.
     int (*local_path)(enum GuestLocalOperation op, int socket, const char *path, char *name);
+    // The process's instance. With its loopback network (Instance.loopback), TCP and UDP sockets
+    // on the guest's own addresses are the instance's (core/net/loopback.h) and report the guest's
+    // names (core/net/identity.h); without it they are the host's. Optional.
+    struct Instance *instance;
 } GuestSockets;
 
 int guest_socket_resource(GuestFdResource resource);

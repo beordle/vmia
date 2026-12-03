@@ -1,6 +1,7 @@
 #include "netlink.h"
 #include "errno_map.h"
 #include "fd_events.h"
+#include "net/identity.h"
 #include "waiter.h"
 
 #include <stdlib.h>
@@ -18,15 +19,19 @@ enum {
     RTM_NEWROUTE  = 24,
     RTM_GETROUTE  = 26,
     IFLA_ADDRESS   = 1,
+    IFLA_BROADCAST = 2,
     IFLA_IFNAME    = 3,
     IFLA_MTU       = 4,
+    IFLA_TXQLEN    = 13,
     IFLA_OPERSTATE = 16,
     IFA_ADDRESS    = 1,
     IFA_LOCAL     = 2,
     IFA_LABEL     = 3,
+    IFA_BROADCAST = 4,
     RTA_DST       = 1,
     RTA_OIF       = 4,
     RTA_GATEWAY   = 5,
+    RTA_PREFSRC   = 7,
     RTA_TABLE     = 15,
     LINUX_AF_INET_NL  = 2,
     LINUX_AF_INET6_NL = 10,
@@ -144,113 +149,100 @@ static void nl_enqueue(NetlinkSocket *nl, const void *data, size_t len) {
     nl->tail = pkt;
 }
 
-static void emit_newlink(NetlinkSocket *nl, uint32_t seq, uint32_t pid,
-                         int32_t idx, uint16_t iftype, uint32_t flags,
-                         const char *name, uint32_t mtu, const uint8_t mac[6]) {
-    NlBuilder b = {.len = 0};
-    LinuxNlMsgHdr hdr = {
-        .nlmsg_type = RTM_NEWLINK,
-        .nlmsg_flags = NLM_F_MULTI,
-        .nlmsg_seq = seq,
-        .nlmsg_pid = pid,
-    };
-    LinuxIfInfoMsg ifi = {
-        .ifi_family = 0,
-        .ifi_type = iftype,
-        .ifi_index = idx,
-        .ifi_flags = flags,
-        .ifi_change = 0,
-    };
-    nlb_append(&b, &hdr, sizeof(hdr));
-    nlb_append(&b, &ifi, sizeof(ifi));
-    nlb_add_attr(&b, IFLA_IFNAME, name, strlen(name) + 1);
-    nlb_add_attr(&b, IFLA_MTU, &mtu, sizeof(mtu));
-    nlb_add_attr(&b, IFLA_ADDRESS, mac, 6);
+// The guest's interfaces, addresses and routes are its network identity's (core/net/identity.h).
+
+static void emit_begin(NlBuilder *b, uint16_t type, uint32_t seq, uint32_t pid, const void *body, size_t size) {
+    LinuxNlMsgHdr hdr = {.nlmsg_type = type, .nlmsg_flags = NLM_F_MULTI, .nlmsg_seq = seq, .nlmsg_pid = pid};
+    b->len = 0;
+    nlb_append(b, &hdr, sizeof(hdr));
+    nlb_append(b, body, size);
+}
+
+static void emit_end(NetlinkSocket *nl, NlBuilder *b) {
+    uint32_t total = (uint32_t)b->len;
+    memcpy(b->buf, &total, sizeof(total));
+    nl_enqueue(nl, b->buf, b->len);
+}
+
+static int is_loopback(const KernelNetInterface *device) { return device->type == 772; }
+
+static void emit_newlink(NetlinkSocket *nl, uint32_t seq, uint32_t pid, const KernelNetInterface *device) {
+    NlBuilder b;
+    LinuxIfInfoMsg ifi = {.ifi_type = device->type, .ifi_index = device->index, .ifi_flags = device->flags};
+    emit_begin(&b, RTM_NEWLINK, seq, pid, &ifi, sizeof(ifi));
+    static const uint8_t broadcast[6] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
+    uint32_t mtu = device->mtu, queue = 1000;
     uint8_t oper_up = 6; // IF_OPER_UP
+    nlb_add_attr(&b, IFLA_IFNAME, device->name, strlen(device->name) + 1);
+    nlb_add_attr(&b, IFLA_MTU, &mtu, sizeof(mtu));
+    nlb_add_attr(&b, IFLA_TXQLEN, &queue, sizeof(queue));
+    nlb_add_attr(&b, IFLA_ADDRESS, device->mac, 6);
+    nlb_add_attr(&b, IFLA_BROADCAST, is_loopback(device) ? device->mac : broadcast, 6);
     nlb_add_attr(&b, IFLA_OPERSTATE, &oper_up, sizeof(oper_up));
-    uint32_t total = (uint32_t)b.len;
-    memcpy(b.buf, &total, sizeof(total));
-    nl_enqueue(nl, b.buf, b.len);
+    emit_end(nl, &b);
 }
 
-static void emit_newaddr4(NetlinkSocket *nl, uint32_t seq, uint32_t pid,
-                          uint32_t idx, uint8_t prefixlen, uint8_t scope,
-                          const uint8_t ip4[4], const char *label) {
-    NlBuilder b = {.len = 0};
-    LinuxNlMsgHdr hdr = {
-        .nlmsg_type = RTM_NEWADDR,
-        .nlmsg_flags = NLM_F_MULTI,
-        .nlmsg_seq = seq,
-        .nlmsg_pid = pid,
-    };
-    LinuxIfAddrMsg ifa = {
-        .ifa_family = LINUX_AF_INET_NL,
-        .ifa_prefixlen = prefixlen,
-        .ifa_flags = 0x80, // IFA_F_PERMANENT
-        .ifa_scope = scope,
-        .ifa_index = idx,
-    };
-    nlb_append(&b, &hdr, sizeof(hdr));
-    nlb_append(&b, &ifa, sizeof(ifa));
-    nlb_add_attr(&b, IFA_ADDRESS, ip4, 4);
-    nlb_add_attr(&b, IFA_LOCAL, ip4, 4);
-    nlb_add_attr(&b, IFA_LABEL, label, strlen(label) + 1);
-    uint32_t total = (uint32_t)b.len;
-    memcpy(b.buf, &total, sizeof(total));
-    nl_enqueue(nl, b.buf, b.len);
+static void emit_newaddr4(NetlinkSocket *nl, uint32_t seq, uint32_t pid, const KernelNetInterface *device) {
+    NlBuilder b;
+    LinuxIfAddrMsg ifa = {.ifa_family = LINUX_AF_INET_NL, .ifa_prefixlen = device->ipv4_prefix,
+                          .ifa_flags = 0x80, // IFA_F_PERMANENT
+                          .ifa_scope = is_loopback(device) ? 254 : 0, .ifa_index = (uint32_t)device->index};
+    emit_begin(&b, RTM_NEWADDR, seq, pid, &ifa, sizeof(ifa));
+    nlb_add_attr(&b, IFA_ADDRESS, device->ipv4, 4);
+    nlb_add_attr(&b, IFA_LOCAL, device->ipv4, 4);
+    if (!is_loopback(device)) {
+        uint32_t address, mask = device->ipv4_prefix ? 0xffffffffu << (32 - device->ipv4_prefix) : 0;
+        uint8_t broadcast[4];
+        address = (uint32_t)device->ipv4[0] << 24 | (uint32_t)device->ipv4[1] << 16 |
+                  (uint32_t)device->ipv4[2] << 8 | device->ipv4[3];
+        address |= ~mask;
+        for (int i = 0; i < 4; ++i) broadcast[i] = (uint8_t)(address >> (24 - 8 * i));
+        nlb_add_attr(&b, IFA_BROADCAST, broadcast, 4);
+    }
+    nlb_add_attr(&b, IFA_LABEL, device->name, strlen(device->name) + 1);
+    emit_end(nl, &b);
 }
 
-static void emit_newaddr6(NetlinkSocket *nl, uint32_t seq, uint32_t pid,
-                          uint32_t idx, uint8_t prefixlen, uint8_t scope,
-                          const uint8_t ip6[16]) {
-    NlBuilder b = {.len = 0};
-    LinuxNlMsgHdr hdr = {
-        .nlmsg_type = RTM_NEWADDR,
-        .nlmsg_flags = NLM_F_MULTI,
-        .nlmsg_seq = seq,
-        .nlmsg_pid = pid,
-    };
-    LinuxIfAddrMsg ifa = {
-        .ifa_family = LINUX_AF_INET6_NL,
-        .ifa_prefixlen = prefixlen,
-        .ifa_flags = 0x80,
-        .ifa_scope = scope,
-        .ifa_index = idx,
-    };
-    nlb_append(&b, &hdr, sizeof(hdr));
-    nlb_append(&b, &ifa, sizeof(ifa));
-    nlb_add_attr(&b, IFA_ADDRESS, ip6, 16);
-    uint32_t total = (uint32_t)b.len;
-    memcpy(b.buf, &total, sizeof(total));
-    nl_enqueue(nl, b.buf, b.len);
+static void emit_newaddr6(NetlinkSocket *nl, uint32_t seq, uint32_t pid, const KernelNetInterface *device) {
+    NlBuilder b;
+    LinuxIfAddrMsg ifa = {.ifa_family = LINUX_AF_INET6_NL, .ifa_prefixlen = device->ipv6_prefix, .ifa_flags = 0x80,
+                          .ifa_scope = device->ipv6_scope, .ifa_index = (uint32_t)device->index};
+    emit_begin(&b, RTM_NEWADDR, seq, pid, &ifa, sizeof(ifa));
+    nlb_add_attr(&b, IFA_ADDRESS, device->ipv6, 16);
+    emit_end(nl, &b);
 }
 
-static void emit_default_route(NetlinkSocket *nl, uint32_t seq, uint32_t pid) {
-    NlBuilder b = {.len = 0};
-    LinuxNlMsgHdr hdr = {
-        .nlmsg_type = RTM_NEWROUTE,
-        .nlmsg_flags = NLM_F_MULTI,
-        .nlmsg_seq = seq,
-        .nlmsg_pid = pid,
-    };
-    LinuxRtMsg rtm = {
-        .rtm_family = LINUX_AF_INET_NL,
-        .rtm_table = 254,    // RT_TABLE_MAIN
-        .rtm_protocol = 3,   // RTPROT_BOOT
-        .rtm_scope = 0,      // RT_SCOPE_UNIVERSE
-        .rtm_type = 1,       // RTN_UNICAST
-    };
-    uint32_t oif = 2;
-    uint32_t table = 254;
-    const uint8_t gw[4] = {10, 0, 2, 2};
-    nlb_append(&b, &hdr, sizeof(hdr));
-    nlb_append(&b, &rtm, sizeof(rtm));
-    nlb_add_attr(&b, RTA_TABLE, &table, sizeof(table));
-    nlb_add_attr(&b, RTA_GATEWAY, gw, 4);
-    nlb_add_attr(&b, RTA_OIF, &oif, sizeof(oif));
-    uint32_t total = (uint32_t)b.len;
-    memcpy(b.buf, &total, sizeof(total));
-    nl_enqueue(nl, b.buf, b.len);
+// The uplink's routes: the default one through the gateway, and the one of its own subnet.
+static void emit_routes(NetlinkSocket *nl, uint32_t seq, uint32_t pid) {
+    const KernelNetIdentity *identity = &kernel_net_identity;
+    const KernelNetInterface *uplink = identity->uplink;
+    uint32_t oif = (uint32_t)uplink->index, table = 254; // RT_TABLE_MAIN
+    for (int subnet = 0; subnet < 2; ++subnet) {
+        NlBuilder b;
+        LinuxRtMsg rtm = {
+            .rtm_family = LINUX_AF_INET_NL,
+            .rtm_dst_len = subnet ? uplink->ipv4_prefix : 0,
+            .rtm_table = 254,
+            .rtm_protocol = subnet ? 2 : 3, // RTPROT_KERNEL, RTPROT_BOOT
+            .rtm_scope = subnet ? 253 : 0,  // RT_SCOPE_LINK, RT_SCOPE_UNIVERSE
+            .rtm_type = 1,                  // RTN_UNICAST
+        };
+        emit_begin(&b, RTM_NEWROUTE, seq, pid, &rtm, sizeof(rtm));
+        nlb_add_attr(&b, RTA_TABLE, &table, sizeof(table));
+        if (subnet) {
+            uint8_t network[4];
+            for (int i = 0; i < 4; ++i) {
+                int bits = uplink->ipv4_prefix > 8 * i ? uplink->ipv4_prefix - 8 * i : 0;
+                network[i] = uplink->ipv4[i] & (bits >= 8 ? 0xff : (uint8_t)(0xff00 >> bits));
+            }
+            nlb_add_attr(&b, RTA_DST, network, 4);
+            nlb_add_attr(&b, RTA_PREFSRC, uplink->ipv4, 4);
+        } else {
+            nlb_add_attr(&b, RTA_GATEWAY, identity->gateway, 4);
+        }
+        nlb_add_attr(&b, RTA_OIF, &oif, sizeof(oif));
+        emit_end(nl, &b);
+    }
 }
 
 static void emit_done(NetlinkSocket *nl, uint32_t seq, uint32_t pid) {
@@ -279,25 +271,22 @@ static int nl_handle_request(NetlinkSocket *nl, const void *buf, size_t len) {
 
     kernel_mutex_lock(&nl->lock);
     if (nl->protocol == LINUX_NETLINK_ROUTE) {
+        // The family a dump asks for (struct rtgen_family, or the first byte of the message
+        // that takes its place); AF_UNSPEC is every family.
+        uint8_t family = len > sizeof(req) ? ((const uint8_t *)buf)[sizeof(req)] : 0;
+        const KernelNetIdentity *identity = &kernel_net_identity;
         if (req.nlmsg_type == RTM_GETLINK) {
-            const uint8_t lo_mac[6] = {0, 0, 0, 0, 0, 0};
-            const uint8_t eth_mac[6] = {0x02, 0x00, 0x00, 0x00, 0x00, 0x01};
-            // IFF_UP=1, IFF_BROADCAST=2, IFF_LOOPBACK=8, IFF_RUNNING=0x40,
-            // IFF_MULTICAST=0x1000, IFF_LOWER_UP=0x10000 (required by Chromium AddressTrackerLinux)
-            emit_newlink(nl, seq, pid, 1, 772, 0x10049u, "lo", 65536, lo_mac);
-            emit_newlink(nl, seq, pid, 2, 1, 0x11043u, "eth0", 1500, eth_mac);
+            for (size_t i = 0; i < identity->interface_count; ++i) emit_newlink(nl, seq, pid, &identity->interfaces[i]);
             emit_done(nl, seq, pid);
         } else if (req.nlmsg_type == RTM_GETADDR) {
-            const uint8_t lo4[4] = {127, 0, 0, 1};
-            const uint8_t lo6[16] = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1};
-            const uint8_t eth4[4] = {10, 0, 2, 15};
-            // RT_SCOPE_HOST = 254, RT_SCOPE_UNIVERSE = 0
-            emit_newaddr4(nl, seq, pid, 1, 8, 254, lo4, "lo");
-            emit_newaddr6(nl, seq, pid, 1, 128, 254, lo6);
-            emit_newaddr4(nl, seq, pid, 2, 24, 0, eth4, "eth0");
+            for (size_t i = 0; i < identity->interface_count; ++i) {
+                const KernelNetInterface *device = &identity->interfaces[i];
+                if (family != LINUX_AF_INET6_NL) emit_newaddr4(nl, seq, pid, device);
+                if (family != LINUX_AF_INET_NL && device->ipv6_prefix) emit_newaddr6(nl, seq, pid, device);
+            }
             emit_done(nl, seq, pid);
         } else if (req.nlmsg_type == RTM_GETROUTE) {
-            emit_default_route(nl, seq, pid);
+            if (family != LINUX_AF_INET6_NL) emit_routes(nl, seq, pid);
             emit_done(nl, seq, pid);
         } else {
             emit_done(nl, seq, pid);
