@@ -148,6 +148,7 @@ void kernel_signal_on_fork(KernelTask *task) {
     kernel_signal_queue_clear(&task->process->shared_pending);
     atomic_store(&task->process->job_stop, 0u);
     atomic_store(&task->process->job_continued, 0u);
+    atomic_store(&task->process->stop_reported, 0u);
 }
 
 // ---- Pending signals ----------------------------------------------------------------------------
@@ -203,13 +204,22 @@ static void signals_changed(KernelProcess *process) {
 // locks too, and every other process of the instance would wait on them until it is continued,
 // which it may never be (the process that would send SIGCONT waits on the same lock). So a stop
 // signal with its default action stays pending as it arrives (arrives), even in a host signal
-// handler, and the thread that takes it at a safe point (deliver) stops the process: it reports
-// the stop to the process table, interrupts the other threads, which count as having a signal to
-// take (kernel_signal_deliverable) as in a snapshot's freeze, and every thread parks where it next
-// reaches the kernel (kernel_signal_park), its locks let go of while it waits. SIGCONT, which may
-// arrive in a host signal handler, only clears the stop (continue_process); a parked thread
-// reports the continue as it wakes. As Linux's prepare_signal, a SIGCONT discards a stop signal
-// sent before it that is still pending (stale_stop).
+// handler, and the thread that takes it at a safe point (deliver) stops the process: it
+// interrupts the other threads, which count as having a signal to take
+// (kernel_signal_deliverable) as in a snapshot's freeze, and every thread parks where it next
+// reaches the kernel (kernel_signal_park), its locks let go of while it waits. The stop is
+// reported to the process table (the parent's WUNTRACED wait and SIGCHLD, /proc's state T) and
+// the host once the last thread has parked (report_stopped), as Linux's group stop completes when
+// its last thread stops; until then the parked threads interrupt the others again every 10 ms,
+// since a thread may not see an interrupt that comes just before its host call begins to sleep.
+// SIGCONT, which may arrive in a host signal handler, only clears the stop (continue_process); a
+// parked thread reports the continue as it wakes, if the stop was reported. As Linux's
+// prepare_signal, a SIGCONT discards a stop signal sent before it that is still pending
+// (stale_stop).
+
+// A thread may not see an interrupt that comes before its host call starts to sleep: the ones
+// still running are interrupted again after this long, while others wait for them to stop.
+enum { KICK_AGAIN_NS = 10 * 1000 * 1000 };
 
 static int parks_stops(const KernelProcess *process) {
     return delivers(process) && process->host->proc->job_stopped;
@@ -236,27 +246,46 @@ static int stale_stop(const KernelProcess *process, int signal) {
            atomic_load_explicit(&process->continues, memory_order_acquire);
 }
 
-// `task` took the stop signal `signal`, with its default action: the process stops. Under the
-// SIGNAL class's locks, which keep the thread list.
-static void stop_process(KernelTask *task, int signal) {
-    KernelProcess *process = task->process;
-    if (atomic_exchange_explicit(&process->job_stop, (uint32_t)signal, memory_order_acq_rel)) return;
-    KernelProcessTable *table = kernel_process_table(process);
-    if (table) kernel_ptable_stopped(table, process->pid, signal);
-    process->host->proc->job_stopped(signal);
+// Interrupts the threads of the process but `task` that have not parked yet.
+static void interrupt_running(KernelProcess *process, const KernelTask *task) {
     for (KernelTask *other = process->tasks; other; other = other->next_task)
         if (other != task && !other->parked && !other->exiting) interrupt(process, other);
 }
 
-// A continue not yet reported is: to the table (the parent's WCONTINUED wait, its SIGCHLD) and
-// the host.
+// `task` took the stop signal `signal`, with its default action: the process stops, as each of
+// its threads parks. Under the SIGNAL class's locks, which keep the thread list.
+static void stop_process(KernelTask *task, int signal) {
+    KernelProcess *process = task->process;
+    if (atomic_exchange_explicit(&process->job_stop, (uint32_t)signal, memory_order_acq_rel)) return;
+    interrupt_running(process, task);
+}
+
+// A continue not yet reported is, when the stop it ends was: to the table (the parent's
+// WCONTINUED wait, its SIGCHLD) and the host.
 static void report_continued(KernelProcess *process) {
     if (!atomic_load_explicit(&process->job_continued, memory_order_acquire) ||
         !atomic_exchange_explicit(&process->job_continued, 0u, memory_order_acq_rel))
         return;
+    if (!atomic_exchange_explicit(&process->stop_reported, 0u, memory_order_acq_rel)) return;
     KernelProcessTable *table = kernel_process_table(process);
     if (table) kernel_ptable_stopped(table, process->pid, 0);
     process->host->proc->job_stopped(0);
+}
+
+// The process's stop, once every one of its threads has parked (or is ending): reported to the
+// table and the host. 1 when there is nothing left to wait for: no stop, or one reported. Under
+// the SIGNAL class's locks, which keep the thread list.
+static int report_stopped(KernelProcess *process) {
+    report_continued(process); // a continue that came before this stop
+    uint32_t signal = atomic_load_explicit(&process->job_stop, memory_order_acquire);
+    if (!signal || atomic_load_explicit(&process->stop_reported, memory_order_acquire)) return 1;
+    for (const KernelTask *other = process->tasks; other; other = other->next_task)
+        if (!other->parked && !other->exiting) return 0;
+    atomic_store_explicit(&process->stop_reported, signal, memory_order_release);
+    KernelProcessTable *table = kernel_process_table(process);
+    if (table) kernel_ptable_stopped(table, process->pid, (int)signal);
+    process->host->proc->job_stopped((int)signal);
+    return 1;
 }
 
 // What a signal does as it arrives, as Linux decides when it is sent (sig_ignored,
@@ -529,9 +558,6 @@ typedef struct KernelStopWait {
 } KernelStopWait;
 
 int kernel_signal_stop_others(KernelTask *task, KernelStopHow how) {
-    // A thread may not see an interrupt that comes before its host call starts to sleep: the ones
-    // still running are interrupted again after this long.
-    enum { KICK_AGAIN_NS = 10 * 1000 * 1000 };
     KernelProcess *process = task->process;
     if (task->exiting) return -LINUX_EINTR;
     KernelStopWait wait = {.outer = process->stop_waiter};
@@ -582,7 +608,14 @@ void kernel_signal_park(KernelTask *task, GuestContext *regs) {
     for (;;) {
         uint32_t seen = atomic_load_explicit(&process->signal_events, memory_order_acquire);
         if (!held(process) || task->exiting) break;
-        process->host->thread->wait_signal(process, seen, NULL);
+        if (!parks_stops(process) || report_stopped(process)) {
+            process->host->thread->wait_signal(process, seen, NULL);
+            continue;
+        }
+        // Threads that have not parked yet are interrupted again after a while ("Stops").
+        int64_t timeout = KICK_AGAIN_NS;
+        if (process->host->thread->wait_signal(process, seen, &timeout) == -LINUX_ETIMEDOUT)
+            interrupt_running(process, task);
     }
     task->parked = 0;
     task->regs = NULL;

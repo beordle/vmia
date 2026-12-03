@@ -27,6 +27,13 @@ typedef struct HostThread {
     // (kernel_signal_deliver). Returns at once. Async-signal-safe. Optional: without it, a thread
     // takes its signals when its current system call ends.
     void (*interrupt)(struct KernelTask *task);
+    // Optional. Makes the host system call `number` (the host's own numbering) with `args` for
+    // `task`, the calling thread, so that an interrupt (above) ends it with EINTR wherever it
+    // comes: while it sleeps, or before it has begun to. Returns what the call returns, a
+    // negative host errno for a failure. Without it, a host call that may sleep for long (a read
+    // of a pipe) is made as it is, and an interrupt that comes just before it starts to sleep is
+    // not seen until it returns by itself.
+    long (*host_call)(struct KernelTask *task, long number, const uint64_t args[6]);
 } HostThread;
 
 typedef enum {
