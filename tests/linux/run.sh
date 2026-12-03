@@ -52,6 +52,8 @@ sh "$runtime/linux/build.sh" "$out"
 "${CC:-cc}" -O1 "$here/loopback.c" -o "$out/loopback_host"
 # Credentials, ownership and permissions (runtime/refactor/15-credentials.md).
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/cred.c" -o "$out/cred"
+# A jobserver loop as GNU make's: waits with pselect6's, ppoll's and epoll_pwait's mask.
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/jobserver.c" -o "$out/jobserver"
 # The instance broker in real host processes, against core/ and the broker alone.
 . "$runtime/tools/sources.sh"
 # shellcheck disable=SC2046 # one path or flag per word; paths contain no spaces
@@ -234,6 +236,13 @@ for engine in shadow aot; do
     expect "$engine-host-sh" 0 env ELFRUN_ENGINE=$engine "$worker" /bin/sh -c "ls '$here' | grep -c 'smoke\\.c' && echo done"
     expect_line "$engine-host-sh" stdout 1
     expect_line "$engine-host-sh" stdout done
+done
+
+# The signal a wait's temporary mask lets in is delivered with that mask still in force (make -j's
+# jobserver loop spun when it was not: tests/linux/jobserver.c).
+for engine in shadow aot; do
+    expect "$engine-jobserver" 0 env ELFRUN_ENGINE=$engine "$worker" "$out/jobserver"
+    expect_line "$engine-jobserver" stdout PASSED
 done
 
 # Terminal job control (core/sys_process.h, "Terminals"): on pseudo-terminals the guest makes
