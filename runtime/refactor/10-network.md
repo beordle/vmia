@@ -1,12 +1,31 @@
-# Network egress: guest sockets, a handler per instance, SOCKS5
+# The guest's network: loopback, identity, egress
 
-Purpose: decide where the guest's network traffic goes, per destination, without giving the guest
-a network stack of its own. The launcher configures it per instance; the guest sees ordinary Linux
-sockets and never sees how its traffic leaves (a proxy, its credentials).
+Purpose: give the guest a network of its own without a network stack of its own. Its loopback is
+the instance's, not the host's (Loopback); it sees the same interfaces, addresses and names on every
+host (Guest network identity); and the launcher decides, per destination, where traffic to the
+outside goes (the handler, SOCKS5, DNS). The guest sees ordinary Linux sockets throughout and never
+sees how its traffic leaves (a proxy, its credentials) or which host ports carry its loopback.
 
-Code: `core/net/egress.h` (the interface, the configured handler and its setting),
-`core/net/socks5.h` (the SOCKS5 client, pure), `core/socket.c` (where the two meet the host
-socket). Tests: `tests/core/test_egress.c`, `tests/core/test_socket_egress.c`, `tests/net/`.
+Code: `core/net/identity.h` (the identity, and `kernel_net_classify`: where an address is),
+`core/net/loopback.h` (the instance's loopback table), `core/net/egress.h` (the egress interface,
+the configured handler and its setting), `core/net/socks5.h` (the SOCKS5 client, pure),
+`core/socket.c` (where they meet the host socket). Tests: `tests/core/test_loopback.c`,
+`tests/core/test_net_identity.c`, `tests/core/test_egress.c`, `tests/core/test_socket_egress.c`,
+`tests/linux/loopback.c`, `tests/net/`.
+
+## Where a destination is
+
+One function says it, `kernel_net_classify` (`core/net/identity.h`), and every path asks it:
+
+| Class | Addresses | Goes to |
+| --- | --- | --- |
+| `KERNEL_NET_ANY` | `0.0.0.0`, `::` | the instance's loopback (Linux connects the unspecified address to loopback) |
+| `KERNEL_NET_LOOPBACK` | `127.0.0.0/8`, `::1`, `::ffff:127.0.0.0/104` | the instance's loopback |
+| `KERNEL_NET_GUEST` | eth0's `10.0.2.15` | the instance's loopback |
+| `KERNEL_NET_HOST` | the gateway `10.0.2.2` | the host's own loopback, directly |
+| `KERNEL_NET_OUTSIDE` | anything else, and names | egress: the instance's handler, or the host's network directly |
+
+`kernel_net_is_local` (`egress.h`) is "not outside", so the handler never sees the first four.
 
 ## No network stack in the runtime
 
@@ -47,9 +66,9 @@ The handler is consulted:
 | `sendto`, `sendmsg` of a UDP socket | `KERNEL_EGRESS_DATAGRAM` | each datagram with an address |
 | `connect` of a UDP socket | `KERNEL_EGRESS_DATAGRAM` | sets the route its later `send`s use |
 
-It is not consulted for loopback destinations (`127.0.0.0/8`, `::1`, IPv4-mapped loopback, and the
-unspecified addresses, which Linux connects to loopback), for `AF_UNIX` sockets, nor for `bind`,
-`listen` and `accept`: incoming connections stay local.
+It is not consulted for destinations that are not outside (above: loopback, the unspecified
+addresses, the guest's own address and the gateway), for `AF_UNIX` sockets, nor for `bind`, `listen`
+and `accept`: incoming connections come only from the instance and from published ports (Loopback).
 
 For each destination `route` answers one of:
 
@@ -164,8 +183,8 @@ is the server's reply, or the server's own address when the reply has the unspec
 
 ### BIND
 
-Not supported: `listen` and `accept` stay local; a guest server is reachable only from the host
-(or through the host's own port forwarding).
+Not supported: `listen` and `accept` stay local; a guest server is reachable from the host only at
+a port the instance publishes (Loopback).
 
 ## DNS
 
@@ -202,6 +221,144 @@ Strategies that fit this shape, interchangeably, and none of which is built in:
 The memo and the pool are instance state, held by the handler, so every process of the instance
 agrees on them.
 
+## Loopback
+
+The guest's `127.0.0.0/8` and `::1` are the instance's own, as a network namespace's are: two
+processes of an instance talk over them, a host process cannot reach them, and two instances each
+have every port. The same holds for the wildcard and for eth0's address, `10.0.2.15`, which only the
+instance has (Guest network identity). There is still no stack: the data path is the host's.
+
+### Transport
+
+A guest TCP or UDP socket on one of these addresses is a host socket on the host's loopback
+(`127.0.0.1`, or `::1` for an IPv6 name the host can carry), bound to a port the host picks. The
+instance's table (`core/net/loopback.h`, `KernelLoopbackTable`) holds, for each such socket, its
+guest name (address and port, the protocol, `SO_REUSEADDR`, `SO_REUSEPORT`, `IPV6_V6ONLY`, whether
+it listens) and the host address that carries it. `core/socket.c` turns guest names into host
+addresses on the way in and back on the way out:
+
+| Call | What the table does |
+| --- | --- |
+| `bind` | reserves the guest name (`EADDRINUSE` by Linux's rules: wildcards overlap addresses, the IPv6 wildcard overlaps IPv4 unless `IPV6_V6ONLY`, sharing needs `SO_REUSEPORT` on both, or `SO_REUSEADDR` on both and no listener); port 0 takes the next free one of `32768-60999` |
+| `listen` | marks the name listening (`EADDRINUSE` when another listener holds it) |
+| `connect` (TCP) | finds the listener of the destination, an exact address before a wildcard; `ECONNREFUSED` for none; an unbound socket first takes an ephemeral port, as Linux autobinds |
+| `connect` (UDP) | records the guest peer; each `send` looks it up again, so the peer may bind later |
+| `sendto`, `sendmsg` | the destination's host address; a datagram to a guest port nobody holds is dropped, as Linux drops one to a closed port |
+| `accept`, `recvfrom`, `recvmsg` | the host peer must be a socket of the instance (`KERNEL_LOOPBACK_PEER`) or come to a published port; any other is closed or dropped. The guest sees its peer's guest name |
+| `getsockname`, `getpeername` | the guest names |
+| close | frees the name |
+
+Everything else is the host socket's own: `read`, `write`, `shutdown`, `SO_ERROR`, nonblocking
+`connect` with `EINPROGRESS`, and readiness in `poll`, `select` and `epoll`. `SO_REUSEADDR`,
+`SO_REUSEPORT` and `IPV6_V6ONLY` are kept as the guest's and not set on the host socket (an IPv6
+host socket stays dual-stack), since the table applies them. A host TCP listener does get
+`SO_REUSEADDR` on POSIX hosts, so connections it accepted, left in `TIME_WAIT`, do not hold its host
+port.
+
+A TCP socket bound to a guest address binds its host socket there and then, so `listen` and
+`connect` find it. If it then connects outside, it leaves the instance (`loopback_leave`): a new
+host socket takes its place (`dup2` on POSIX, a handle swap on Windows) and its name is freed.
+A UDP socket bound to the wildcard or to eth0's address binds the host's wildcard address, so the
+same socket can also send outside; a datagram from outside then reaches it as from any host.
+
+### Ownership and sharing
+
+The table is `KSCOPE_INSTANCE` state, reached through `Instance.loopback` (`core/instance.h`) like
+`local_bind`; `kernel_loopback_apply` does the work. Process identity stays the process table's
+(07-instance.md); the two only share where they live. The table holds no pointers, so it is kept
+beside the process table in the memory every process of the instance maps, `KernelInstanceShared`
+(`core/instance.h`, `core/instance_local.c`), with a lock word of its own. That word is taken as
+the process table takes its lock (`kernel_ptable_lock_word`): held under the guest pid, only while
+the table changes and never across a host call, and taken over from a holder whose host process
+is gone.
+
+- **Linux worker**: every guest process is a host process. The shared state is the
+  `MAP_SHARED | MAP_ANONYMOUS` mapping the first worker makes before the guest starts, which
+  `fork` passes on.
+- **Windows x64 worker**: the shared state is the section a fork child inherits
+  (`windows/children.c`), so parent and child are one loopback network, as on Linux. The child's
+  sockets do not come with it (`90-known-defects.md`), but the names its parent's sockets hold stay
+  the parent's, and the child reaches the parent's listeners by them.
+- **macOS** has no `KernelLocalInstance`; there the guest's loopback is still the host's.
+
+A name lasts until its host socket is gone. A socket may be shared after `fork`, so close frees the
+name only when no host socket holds its host address any more (`host_name_free`, which binds the
+address to find out; a TCP client's name is freed at once, its host port being its own). A process
+that ends without closing leaves names whose host addresses are free: `bind` checks the name in its
+way before it gives `EADDRINUSE`, and a full table is swept.
+
+### Published ports
+
+A launcher may publish ports, as `docker run -p` does: `[ADDRESS:]HOST_PORT:GUEST_PORT[/tcp|/udp]`
+(`kernel_loopback_parse_publish`; the address defaults to `0.0.0.0`). The Linux worker takes a
+comma-separated list in `ELFRUN_PUBLISH`; a setting it cannot use stops it before the guest runs
+(status 125). The Windows launcher has no option for it yet.
+
+A guest socket that binds a published guest port on an address the host reaches (the wildcard or
+eth0's address, not `127.0.0.1`, as with Docker) binds its host socket at the published host
+address itself, so a host client connects straight to the guest's socket: no relay and no copy. Its
+connections come from the gateway, `10.0.2.2`, with the host client's port. Only these ports admit
+peers that are not the instance's.
+
+### The gateway
+
+`10.0.2.2` is the host, as in QEMU's user network: a `connect` or `sendto` to it goes to the host's
+`127.0.0.1` at the same port, directly, never through the handler. `getpeername` reports
+`10.0.2.2`. A UDP socket that sent to the gateway admits datagrams from the host's loopback as from
+`10.0.2.2`. This is how a guest reaches a service on the host now that its own `127.0.0.1` is not
+the host's.
+
+### /proc/net and /dev/net/tun
+
+`/proc/net/tcp` and `tcp6` list the instance's listening sockets by their guest names (state `0A`),
+`udp` and `udp6` its bound UDP sockets (`07`); established connections are not listed. `/dev/net/tun`
+exists (character device 10:200) and opening it fails with `ENODEV`: there is no device that hands
+the guest packets, and the host's own `/dev/net/tun` is never reached.
+
+## Guest network identity
+
+The guest sees one network identity, the same on every host and in every instance
+(`kernel_net_identity`, `core/net/identity.h`), so a program, or a snapshot of one, finds the
+network it was set up with wherever it runs. Nothing of the host's interfaces, addresses or name
+shows through.
+
+| | Value |
+| --- | --- |
+| host name | `elfrun` (domain name `(none)`) |
+| `lo`, index 1 | `127.0.0.1/8`, `::1/128`, MTU 65536, `LOOPBACK,UP,RUNNING` |
+| `eth0`, index 2 | `10.0.2.15/24`, broadcast `10.0.2.255`, MAC `02:00:00:00:00:01`, MTU 1500, `BROADCAST,MULTICAST,UP,RUNNING`; no IPv6 address |
+| routes | default via `10.0.2.2` on `eth0`; `10.0.2.0/24` on `eth0`, source `10.0.2.15` |
+| name servers | `8.8.8.8`, `1.1.1.1` |
+
+Every way the kernel tells the guest about its network answers from that one table:
+
+- netlink `RTM_GETLINK`, `RTM_GETADDR`, `RTM_GETROUTE` (`core/netlink.c`): what `ip`, `getifaddrs`
+  and `if_nameindex` read;
+- the interface ioctls on any socket (`SIOCGIFNAME`, `SIOCGIFCONF`, `SIOCGIFFLAGS`, `SIOCGIFADDR`,
+  `SIOCGIFDSTADDR`, `SIOCGIFBRDADDR`, `SIOCGIFNETMASK`, `SIOCGIFMETRIC`, `SIOCGIFMTU`,
+  `SIOCGIFHWADDR`, `SIOCGIFINDEX`, `SIOCGIFTXQLEN`, `SIOCGIFMAP`; setting flags is `EPERM`): what
+  `ifconfig` reads;
+- `/proc/net/dev`, `route`, `if_inet6`, `/proc/sys/kernel/hostname` and `domainname`;
+- `/sys/class/net/<interface>/` (`address`, `addr_len`, `broadcast`, `carrier`, `flags`,
+  `ifindex`, `mtu`, `operstate`, `type`);
+- `uname` (node and domain name);
+- `/etc/hosts` (`localhost`, and `elfrun` at `10.0.2.15`), `/etc/hostname` and `/etc/resolv.conf`,
+  mounted read-only over the root file system's as a container runtime does
+  (`KERNEL_VFS_MOUNT_IDENTITY`: the Linux and Windows workers; macOS keeps its root's);
+- the names `core/socket.c` reports for sockets.
+
+Socket addresses follow it. A socket bound to `10.0.2.15` is in the instance's loopback network
+(above): its host socket is on the host's loopback, and only the instance and published ports
+reach it, as only the guest's own machine reaches its eth0 address. A socket that connects outside
+reports `10.0.2.15` as its own address, with the host's port, whatever host address carries it
+(an IPv6 one reports `::`, since eth0 has no IPv6 address). Its peer is the real destination.
+
+DNS is consistent with the hook: the name servers of `resolv.conf` are outside addresses, so a
+query to them is an ordinary UDP datagram to port 53, which reaches `KernelEgress.dns_query` first
+and is then routed like any other. A guest that names a loopback name server reaches it too, and
+the hook sees that query before the instance's loopback does; left alone, it goes to the instance's
+socket on that port, or is dropped when there is none.
+
 ## Snapshots and restore
 
 A proxied connection is host socket state plus a handshake on it; neither survives a snapshot
@@ -213,6 +370,25 @@ and a Linux fork child shares the parent's host sockets, so a proxied connection
 The handler itself is instance state and comes back with the instance.
 
 ## Limits
+
+Loopback and identity:
+
+- macOS has no loopback table, so its guest loopback is the host's and the identity's addresses
+  are not its sockets'. The Windows ARM64 worker has no instance either.
+- Windows has no `SO_EXCLUSIVEADDRUSE` probe: a TCP name whose host port is in `TIME_WAIT` stays
+  taken until the host frees it.
+- A socket that leaves the instance (a TCP socket bound to a guest address, then connected outside)
+  takes a new host socket: options set on the host socket before are lost, and its local port is
+  the host's.
+- A guest IPv6 loopback name needs a host with IPv6.
+- `/proc/net/tcp` lists listeners only; established and `TIME_WAIT` connections are not shown.
+- `sethostname` is not routed to the identity; the identity is fixed at build time, the same in
+  every instance.
+- Published ports: the Linux worker only, TCP and UDP, at most 32 per instance; the guest port
+  must be bound on the wildcard or `10.0.2.15`.
+- The gateway reaches the host's IPv4 loopback only.
+
+Egress:
 
 - No BIND (`listen`, `accept` stay local); no raw sockets, no ICMP.
 - Proxied connections do not survive a snapshot restore (`ECONNRESET`).

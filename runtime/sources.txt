@@ -36,6 +36,8 @@ core/fs/sysfs.c
 core/fs/tmpfs.c
 core/fs/imagefs.c
 core/netlink.c
+core/net/identity.c
+core/net/loopback.c
 core/fd_table.c
 core/file_lock.c
 core/fs.c

@@ -14,6 +14,8 @@
 //
 // Pure: no host calls. The host socket calls stay in core/socket.c.
 
+#include "identity.h"
+
 #include <stddef.h>
 #include <stdint.h>
 
@@ -32,9 +34,15 @@ typedef struct {
     char name[256];  // NUL-terminated
 } KernelNetEndpoint;
 
-// True for 127.0.0.0/8, ::1, ::ffff:127.0.0.0/104 and the unspecified addresses (which Linux
-// connects to loopback): destinations that stay on the machine and never go through a handler.
+// True for the destinations that stay in the guest and never go through a handler: those
+// kernel_net_classify (core/net/identity.h) does not call outside. 127.0.0.0/8, ::1,
+// ::ffff:127.0.0.0/104, the unspecified addresses (which Linux connects to loopback), the guest's
+// own eth0 address, and the gateway, which is the host.
 int kernel_net_is_local(const KernelNetEndpoint *endpoint);
+
+// The address of an IPv4 or IPv6 endpoint (all zero for a name), and an endpoint at an address.
+KernelNetAddress kernel_net_endpoint_address(const KernelNetEndpoint *endpoint);
+KernelNetEndpoint kernel_net_endpoint_at(const KernelNetAddress *address, uint16_t port);
 
 // Writes `endpoint` as text ("1.2.3.4:80", "[::1]:53", "example.com:443"). Returns its length.
 size_t kernel_net_format(const KernelNetEndpoint *endpoint, char *out, size_t capacity);

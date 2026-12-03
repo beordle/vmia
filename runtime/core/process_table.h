@@ -149,6 +149,12 @@ void kernel_ptable_format(KernelPidTable *records);
 int kernel_ptable_check(const KernelPidTable *records);
 void kernel_ptable_attach(KernelProcessTable *table, KernelPidTable *records, const KernelProcessTableHost *host,
                           void *context);
+// Takes and releases `word` as the table takes its own lock: held under this process's pid, taken
+// over from a holder whose host process is gone. For other instance state kept beside the table
+// in the memory its processes share (core/instance.h, KernelInstanceShared); held only while that
+// state changes, never across a host call.
+void kernel_ptable_lock_word(KernelProcessTable *table, _Atomic uint32_t *word);
+void kernel_ptable_unlock_word(_Atomic uint32_t *word);
 
 // ---- Processes and threads ----------------------------------------------------------------------
 

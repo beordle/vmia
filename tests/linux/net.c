@@ -11,7 +11,9 @@
 //                      nonblocking connect; a disallowed one: EACCES
 //   net udp            datagrams through UDP ASSOCIATE: sendto and recvfrom with the real source,
 //                      then connect, send, recv and getpeername
-//   net loopback PORT  a loopback destination goes directly, never through the handler
+//   net loopback PORT  the guest's loopback is the instance's own: 127.0.0.1:PORT, where a host
+//                      server listens, is refused; the gateway 10.0.2.2:PORT reaches it, directly,
+//                      never through the handler
 //   net denied         every destination refused: ENETUNREACH (ELFRUN_EGRESS=deny)
 //   net auth-denied    the server refuses the credentials: EACCES
 //   net environment    the egress setting is not in the guest's environment
@@ -200,10 +202,20 @@ static void udp(void) {
 static void loopback(int port) {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     struct sockaddr_in to = inet("127.0.0.1", port), peer;
-    check(connect(fd, (struct sockaddr *)&to, sizeof(to)) == 0, "loopback-connect");
+    errno = 0;
+    check(connect(fd, (struct sockaddr *)&to, sizeof(to)) == -1 && errno == ECONNREFUSED, "loopback-isolated");
+    close(fd);
+    fd = socket(AF_INET, SOCK_STREAM, 0);
+    to = inet("10.0.2.2", port);
+    check(connect(fd, (struct sockaddr *)&to, sizeof(to)) == 0, "gateway-connect");
     socklen_t size = sizeof(peer);
-    check(getpeername(fd, (struct sockaddr *)&peer, &size) == 0 && peer.sin_port == to.sin_port, "loopback-peer");
-    check(http_exchange(fd), "loopback-http");
+    check(getpeername(fd, (struct sockaddr *)&peer, &size) == 0 && peer.sin_port == to.sin_port &&
+              peer.sin_addr.s_addr == to.sin_addr.s_addr,
+          "gateway-peer");
+    size = sizeof(peer);
+    check(getsockname(fd, (struct sockaddr *)&peer, &size) == 0 && peer.sin_addr.s_addr == inet("10.0.2.15", 0).sin_addr.s_addr,
+          "gateway-local");
+    check(http_exchange(fd), "gateway-http");
     close(fd);
 }
 
