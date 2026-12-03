@@ -3,8 +3,8 @@
 //
 //   elfrun-linux PROGRAM [ARG...]
 //
-// ELFRUN_ENGINE=native|shadow|aot chooses the engine; see select_engine. ELFRUN_INSN_POLICY sets
-// what the translating engines do with host-revealing instructions (x86_insn_policy_parse), for
+// ELFRUN_ENGINE=shadow|aot chooses the engine; see select_engine. ELFRUN_INSN_POLICY sets
+// what the engines do with host-revealing instructions (x86_insn_policy_parse), for
 // example ELFRUN_INSN_POLICY=cpuid=emulate,rdtsc=emulate,rdrand=forbid.
 //
 // The Linux host is for development and verification, not a product: there is no launcher and
@@ -471,34 +471,21 @@ static uint64_t lowest_mapping(void) {
     return strtoull(buffer, NULL, 16);
 }
 
-// Which engine runs the process:
-//
-//   ELFRUN_ENGINE   host                                   engine
-//   native          any                                    native, or an error if unsupported
-//   shadow          any                                    shadow
-//   aot             any                                    aot
-//   unset           FSGSBASE and Syscall User Dispatch,    native
-//                   and no instruction policy
-//   unset           otherwise                              shadow
-//
-// The choice is made before the guest starts; init has already installed the engine's signal
-// handlers when it succeeds. Attach can still find Syscall User Dispatch missing, so it is part of
-// the probe for the default.
+// Which engine runs the process: the one ELFRUN_ENGINE names (shadow or aot), aot when it is
+// unset. The choice is made before the guest starts.
 static const LinuxEngine *select_engine(const LinuxEngineConfig *config, LinuxGuestThread *thread) {
     const char *wanted = getenv("ELFRUN_ENGINE");
-    const LinuxEngine *engines[] = {&linux_native_engine, &linux_shadow_engine, &linux_aot_engine};
+    if (!wanted || !*wanted) wanted = linux_aot_engine.name;
+    const LinuxEngine *engines[] = {&linux_shadow_engine, &linux_aot_engine};
     for (size_t i = 0; i < sizeof(engines) / sizeof(engines[0]); ++i) {
         const LinuxEngine *engine = engines[i];
-        if (wanted && *wanted && strcmp(wanted, engine->name)) continue;
+        if (strcmp(wanted, engine->name)) continue;
         const char *error = engine->init(config);
-        int attach = error ? 0 : engine->attach(thread);
-        if (attach == -LINUX_ENOSYS) error = "the kernel does not support syscall user dispatch (Linux 5.11 or later)";
-        else if (attach) error = "cannot start the guest thread";
-        if (!error) return engine;
-        if (wanted && *wanted) fail(error);
+        if (error) fail(error);
+        if (engine->attach(thread)) fail("cannot start the guest thread");
+        return engine;
     }
-    if (wanted && *wanted) fail("ELFRUN_ENGINE must be native, shadow or aot");
-    fail("no engine can run on this host");
+    fail("ELFRUN_ENGINE must be shadow or aot");
 }
 
 int main(int argc, char **argv) {

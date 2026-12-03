@@ -9,8 +9,7 @@ enum { SIGNAL_STACK_BYTES = 256 * 1024 };
 
 static __thread LinuxGuestThread *current;
 
-int linux_thread_prepare(LinuxGuestThread *thread, uint64_t host_fs) {
-    thread->host_fs = host_fs;
+int linux_thread_prepare(LinuxGuestThread *thread) {
     thread->self = thread;
     current = thread;
     if (thread->signal_stack.ss_sp) return 0; // prepared by an engine that then could not attach

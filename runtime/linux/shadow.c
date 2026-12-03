@@ -6,7 +6,7 @@
 // Translated code reaches the thread's X86ThreadState through the GS base, which points to the
 // thread's LinuxGuestThread (its `self` and `engine_state` fields). The FS base stays the host's:
 // translated code reads the guest's from the thread state. So C code here needs no segment
-// switching, and the engine needs neither FSGSBASE nor Syscall User Dispatch.
+// switching.
 //
 // Write watches on writable guest code fault with SIGSEGV; any other fault is the guest's, and
 // ends the process with that signal, as Linux does when the guest has no handler.
@@ -133,12 +133,6 @@ static const char *shadow_init(const LinuxEngineConfig *config) {
     return NULL;
 }
 
-static uint64_t fs_base(void) {
-    uint64_t value = 0;
-    syscall(SYS_arch_prctl, ARCH_GET_FS, &value);
-    return value;
-}
-
 static const char *aot_init(const LinuxEngineConfig *config) {
     const char *error = shadow_init(config);
     if (error) return error;
@@ -151,7 +145,7 @@ static int shadow_attach(LinuxGuestThread *thread) {
     ShadowThread *shadow = aligned_alloc(16, sizeof(*shadow));
     if (!shadow) return -LINUX_ENOMEM;
     shadow->dispatch_stack = malloc(DISPATCH_STACK_BYTES);
-    int error = shadow->dispatch_stack ? linux_thread_prepare(thread, fs_base()) : -LINUX_ENOMEM;
+    int error = shadow->dispatch_stack ? linux_thread_prepare(thread) : -LINUX_ENOMEM;
     if (!error && syscall(SYS_arch_prctl, ARCH_SET_GS, (unsigned long)(uintptr_t)thread)) error = -LINUX_EPERM;
     if (error) {
         free(shadow->dispatch_stack);

@@ -120,12 +120,10 @@ engine/shadow/x86_64_image.c
 [windows-arm64]
 windows/aarch64_worker.c
 
-# Linux x86-64 worker with its native, shadow and AOT engines (linux/build.sh), built together with
+# Linux x86-64 worker with its shadow and AOT engines (linux/build.sh), built together with
 # arch-x86_64 and shadow-x86_64.
 [linux-x86_64]
 linux/worker.c
 linux/memory.c
 linux/thread.c
-linux/native.c
-linux/native_x86_64.S
 linux/shadow.c

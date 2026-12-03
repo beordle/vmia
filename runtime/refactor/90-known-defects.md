@@ -126,6 +126,6 @@
 | Windows x64 影子构建接入翻译缓存和指令策略 | `windows/worker.c` 的 `X86ShadowHost` 没有设 `cache_load`/`cache_store`、`policy`、`insn`；也没有调用 `x86_shadow_translate_image` | 单独立项：Win32 版内容缓存（`%LOCALAPPDATA%\elfrun`，`MoveFileEx` 原子替换），worker 增加 `aot` 模式 |
 | Windows 模式 (i)（构建期 profile 改写）改由 AOT 模式取代 | 仍是独立实现，见 05-engine.md | 阶段 5 |
 | 快照 | 安全点已具备（系统调用、陷入、查找未命中时 guest 寄存器都在 `X86ThreadState`）；core 尚不能序列化内存映射和 fd 表，也没有"请求所有线程停在安全点"的机制 | 单独立项 |
-| 原地引擎执行指令策略 | 原地引擎拒绝非默认策略。Linux 的 `ARCH_SET_CPUID`、`PR_SET_TSC` 可以让 CPUID、RDTSC 产生故障后由引擎模拟；RDRAND/RDSEED 无法拦截 | 单独立项 |
+| 间接分支经调度器 | 每个 `ret`、间接 `jmp`/`call` 都经 `x86_64_shadow_dispatch_indirect`：切到调度栈、`pushfq`/`popfq`、查哈希表。qsort 比宿主慢约 8 倍，函数指针调用慢约 20 倍（数据见 05-engine.md） | 按收益排序：(1) 返回地址栈：`call` 翻译时把（guest 返回地址, 影子返回地址）压入线程状态里的小栈，`ret` 先比对栈顶，命中直接跳；(2) 生成代码内联查表，命中路径只用不改标志的指令比较（如 `lea` 求差再 `jrcxz`），去掉 `pushfq`/`popfq` 和切栈，未命中才进调度器；(3) 每个间接调用点一项内联缓存。做完后重新测量，再决定 macOS、Windows 的原地路径是否退役 |
 | 动态加载的库也做 AOT | `x86_shadow_translate_image` 以镜像为单位，但目前只对启动时的主程序调用；`ld.so` 之后 `mmap` 的库在首次跳入时按影子方式翻译 | 随根文件系统和动态链接（06-hosts.md 6.3）：可执行的文件映射建立时调用 |
 | vDSO 的 AOT | vDSO 在首次调用时翻译 | 低优先级 |

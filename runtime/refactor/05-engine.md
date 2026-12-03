@@ -37,10 +37,12 @@
 >
 > - **整镜像预翻译**（`engine/shadow/x86_64_image.c`，`x86_shadow_translate_image`）：输入是 `core/guest.h` 的 `GuestCodeImage`（镜像的代码范围加入口点：ELF 入口、`elf_function_addresses` 找到的函数符号）。从入口沿直接分支和调用返回地址递归下降，翻译进镜像自己的代码银行，结束后把镜像内的直接分支全部链接。只经指针可达的代码和运行期生成的代码在第一次跳到时翻译，任何 guest 指令都不会未经翻译就执行。
 > - **磁盘缓存**：键是 SHA-256（`core/sha256.c`），覆盖翻译器版本（`X86_TRANSLATOR_VERSION`）、指令策略、入口点、镜像代码区的地址、权限和内容。每个银行开头有一组跳板桩（`X86_STUB_*`），块经桩到达跳板，所以代码只依赖银行地址和 guest 地址；下次运行在同一地址映射银行即可原样使用，地址拿不到就当未命中。宿主只提供按键存取字节块（`X86ShadowHost.cache_load/cache_store`；POSIX 的实现是 `host/posix/content_cache.c`）。缓存条目整体校验（格式、键、载荷摘要、每个块和补丁的边界）后才使用。
-> - **指令策略**（`arch/x86_64/insn_policy.c`）：CPUID、RDTSC、RDTSCP、RDRAND、RDSEED 各自放行、模拟或禁止（SIGILL）。翻译器在这类指令处结束块，经 `x86_64_shadow_trap_trampoline` 交给引擎，此时全部 guest 寄存器都在 `X86ThreadState` 里。影子模式和 AOT 模式都执行同一张表；原地引擎拒绝非默认策略（以后可以用 Linux 的 `ARCH_SET_CPUID`、`PR_SET_TSC` 让原地引擎也拦截 CPUID 和 RDTSC，RDRAND 仍然拦不住）。
+> - **指令策略**（`arch/x86_64/insn_policy.c`）：CPUID、RDTSC、RDTSCP、RDRAND、RDSEED 各自放行、模拟或禁止（SIGILL）。翻译器在这类指令处结束块，经 `x86_64_shadow_trap_trampoline` 交给引擎，此时全部 guest 寄存器都在 `X86ThreadState` 里。影子模式和 AOT 模式都执行同一张表。
 > - **快照的安全点**：系统调用、陷入、间接分支未命中三处入口都已把全部 guest 寄存器存进 `X86ThreadState`，引擎持有线程状态；快照在这些点停住线程，由 core 序列化内存映射和 fd 表（尚未实现）。Linux worker 把 guest 地址空间上限固定在 2^46，guest 布局每次运行都相同，这既是缓存命中的前提，也是快照和重放的前提。
 >
-> Linux 上三个引擎（`ELFRUN_ENGINE=native|shadow|aot`）跑同一组测试（`tests/linux/run.sh`），另有缓存命中、策略模拟和禁止的测试。Windows 的 x64 影子构建用同一份引擎，但还没有接缓存和策略的宿主部分；Windows 的模式 (i)（构建期 profile 改写）以后可以由 AOT 模式取代。
+> Linux 上两个引擎（`ELFRUN_ENGINE=shadow|aot`，默认 aot）跑同一组测试（`tests/linux/run.sh`），另有缓存命中、策略模拟和禁止的测试。Windows 的 x64 影子构建用同一份引擎，但还没有接缓存和策略的宿主部分；Windows 的模式 (i)（构建期 profile 改写）以后可以由 AOT 模式取代。
+>
+> **Linux 原地引擎已退役。** 它（Syscall User Dispatch + FSGSBASE）让 guest 指令直接在宿主 CPU 上执行，因此无法执行指令策略，也没有快照需要的安全点；Linux 宿主又只用于开发和验证，没有产品路径依赖它。翻译引擎同样让 guest 留在自己的地址上。实测（静态 musl 程序，单位秒，宿主 / 原地 / 影子 / AOT）：递归 fib(32) 0.01 / 0.01 / 0.05 / 0.05，紧循环 0.05 / 0.06 / 0.05 / 0.05，qsort 200 万项 0.61 / 0.72 / 5.66 / 5.46，函数指针调用 1 亿次 0.11 / 0.11 / 2.23 / 2.21。直线代码没有可测的开销，间接跳转、经指针调用和返回慢 8 到 20 倍，原因见 90-known-defects.md 的"间接分支经调度器"。macOS 和 Windows 的原地路径是产品路径，在 aarch64 有 AOT、间接分支优化完成并重新测量之前保留。
 
 `windows/x86_shadow.c`（现 `engine/shadow/x86_64.c`）原来的形态最接近目标：它已经是一个独立模块，对外只有 `x86_shadow_init`、`x86_shadow_lookup_or_translate`、`x86_shadow_reset_all`、`x86_shadow_handle_veh`、`x86_shadow_stats` 五个函数，失效经 1.2 的 `ExecHooks`。但它直接调用 Win32 接口，并且它的进入汇编 `arch/x86_64/shadow_entry.S:120`、`210` 用 `gs:[0x30]` 取 Windows 的 TEB 来找线程状态。
 

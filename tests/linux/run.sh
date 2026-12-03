@@ -3,8 +3,7 @@
 #
 #   sh tests/linux/run.sh [OUT_DIR]
 #
-# Needs an x86-64 Linux host with FSGSBASE and Linux 5.11 or later, and zig to build the static
-# musl guest programs (ZIG, default: zig on PATH). CC selects the compiler for the worker.
+# Needs an x86-64 Linux host, and zig to build the static musl guest programs (ZIG, default: zig on PATH). CC selects the compiler for the worker.
 set -eu
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -64,7 +63,7 @@ for program in smoke smoke_pie; do
 done
 
 # Every engine runs the same programs (runtime/linux/engine.h).
-for engine in native shadow aot; do
+for engine in shadow aot; do
     run() { env ELFRUN_ENGINE=$engine "$@"; }
     for program in smoke smoke_pie; do
         test_name=$engine-$program
@@ -104,10 +103,11 @@ for engine in shadow aot; do
     expect "$engine-policy-forbid" 132 sh -c 'ELFRUN_ENGINE=$1 ELFRUN_INSN_POLICY=rdtsc=forbid "$2" "$3" insn; exit $?' \
         sh "$engine" "$worker" "$out/smoke"
 done
-# Without ELFRUN_ENGINE a policy selects a translating engine; the native engine refuses one.
-expect default-engine-policy 0 env ELFRUN_INSN_POLICY=$emulate "$worker" "$out/smoke" insn
-expect_line default-engine-policy stdout 'cpuid-1-ecx 0'
-expect native-policy 125 env ELFRUN_ENGINE=native ELFRUN_INSN_POLICY=rdtsc=emulate "$worker" "$out/smoke" insn
+# Without ELFRUN_ENGINE the AOT engine runs the program.
+expect default-engine 0 env ELFRUN_SHADOW_TRACE=1 ELFRUN_INSN_POLICY=$emulate "$worker" "$out/smoke" insn
+expect_line default-engine stderr 'elfrun-x86-shadow: image .*'
+expect_line default-engine stdout 'cpuid-1-ecx 0'
+expect unknown-engine 125 env ELFRUN_ENGINE=native "$worker" "$out/smoke"
 expect bad-policy 125 env ELFRUN_INSN_POLICY=rdtsc=sometimes "$worker" "$out/smoke" insn
 
 expect worker-usage 2 "$worker"
