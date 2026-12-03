@@ -281,7 +281,7 @@ def errno_names(text):
 def normalise(text):
     """A failure message without what changes from run to run: paths, numbers, addresses."""
     text = errno_numbers_named(text)
-    text = re.sub(r'(/[\w.+-]+)+/', '', text)
+    text = re.sub(r'[\w.+-]*(/[\w.+-]+)+/', '', text)
     text = re.sub(r'0x[0-9a-fA-F]+', 'ADDR', text)
     text = re.sub(r'\b\d+\b', 'N', text)
     return ' '.join(text.split())[:300]
