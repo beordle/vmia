@@ -10,13 +10,13 @@
 - `cache_policy(fs)`：这个文件系统的条目能缓存到什么程度（第 3 节）。
 - `revalidate(fs, dir, name, &cached)`：REVALIDATE 策略下，命中的条目是否还是同一个文件、没有变过。
 
-有 `lookup` 的文件系统，解析器按节点走：保留一个层级栈（`ResolveLevel`：节点、目录项、身份 `KernelNodeId {dev, ino}`、stat），每个分量从上一层的节点往下查；`..` 弹出一层，栈底之上才退回原来的 `describe`。搜索权限用 lookup 返回的属性检查，不再 stat 每个前缀。没有 `lookup` 的文件系统（procfs、overlay 等）照旧按路径问。
+有 `lookup` 的文件系统，解析器按节点走：保留一个层级栈（`ResolveLevel`：节点、目录项、身份 `KernelNodeId {dev, ino}`、stat），每个分量从上一层的节点往下查；`..` 弹出一层，栈底之上才退回原来的 `describe`。搜索权限用 lookup 返回的属性检查，不再 stat 每个前缀。没有 `lookup` 的文件系统（procfs 等）照旧按路径问。
 
 挂载根和工作目录的身份（`KernelMount.root_id`、`KernelCwd.id`）第一次用到时 stat 一次，记在挂载和 cwd 里。
 
 最后一个分量**永远问文件系统本身**（打开、stat、创建都由 fs 的按路径操作完成），缓存只回答中间目录和链接的目标。所以缓存出错的后果只限于“走到哪个目录”，不会让一个已经删掉的文件被打开。
 
-实现了 `lookup` 的：`host/posix/dir_fs.c`、`windows/dir_fs.c`、`core/fs/imagefs.c`、`core/fs/tmpfs.c`。
+实现了 `lookup` 的：`host/posix/dir_fs.c`、`windows/dir_fs.c`、`core/fs/imagefs.c`、`core/fs/tmpfs.c`、`core/fs/overlayfs.c`（第 4 节之后的“overlay”）。
 
 ## 2. 目录项缓存（`core/dcache.h`、`core/dcache.c`）
 
@@ -29,12 +29,12 @@
 
 | 策略 | 含义 | 谁用 |
 | --- | --- | --- |
-| `NONE` | 不缓存（默认） | procfs、sysfs、devfs、`/dev` 的 host 目录、overlay、tmpfs、Windows 的 host 目录 |
+| `NONE` | 不缓存（默认） | procfs、sysfs、devfs、`/dev` 的 host 目录、Windows 的 host 目录（默认） |
 | `IMMUTABLE` | 名字和权限永远不变，永久保留 | imagefs（打包的 rootfs，Windows 和其他用 imagefs 的 rootfs） |
-| `TRUST` | 只有本实例会改它；本实例的修改通过日志通知所有进程 | Linux worker 的受限根（`ELFRUN_ROOT`）及其 upper 层，默认 |
-| `REVALIDATE` | 外部可能改它；命中时先 `revalidate` 一次（dev、ino、ctime 到纳秒、类型都相同才用），不存负条目 | Linux worker 的 host 根 `/`（没有 `ELFRUN_ROOT` 时），默认；`dir_fs_init` 的默认 |
+| `TRUST` | 只有本实例会改它；本实例的修改通过日志通知所有进程 | Linux worker 的受限根（`ELFRUN_ROOT`）及其 upper 层，默认；tmpfs（它的名字只经 core 修改）；各层都允许时的 overlay（Windows 的 rootfs：tmpfs upper 加 imagefs lower） |
+| `REVALIDATE` | 外部可能改它；命中时先 `revalidate` 一次（dev、ino、ctime 到纳秒、类型都相同才用），不存负条目 | Linux worker 的 host 根 `/`（没有 `ELFRUN_ROOT` 时），默认；`dir_fs_init` 的默认；Windows 的 host 目录可选（`WindowsDirFs.cache`，按 FileId 和 ChangeTime 复核） |
 
-Linux worker 的策略可以用 `ELFRUN_ROOT_CACHE=trust|revalidate|none` 覆盖（`linux/worker.c:root_cache_policy`）。没有实例共享内存（没有日志）时 TRUST 按 REVALIDATE 处理。macOS 的 worker 用 `host/posix/dir_fs.c`，同一套代码和策略。
+overlay 的策略取各层里最弱的一个（IMMUTABLE 的 lower 永不复核，upper 按它自己的策略）。Linux worker 的策略可以用 `ELFRUN_ROOT_CACHE=trust|revalidate|none` 覆盖（`linux/worker.c:root_cache_policy`）。没有实例共享内存（没有日志）时 TRUST 按 REVALIDATE 处理。macOS 的 worker 用 `host/posix/dir_fs.c`，同一套代码和策略。
 
 **不用 inotify/fanotify。** 外部修改的处理只有两种：挂载声明信任（实例拥有的 rootfs），或者命中时廉价地按（dev, ino, ctime 纳秒）复核。TRUST 挂载上，外部对中间目录的修改（改名、删除、新建一个之前查过不存在的名字）在本实例下一次修改同一名字之前可能看不到；这是选择 TRUST 的代价，测试 `paths-external` 和 `test_dcache` 的外部修改部分记录了这一行为。
 
@@ -45,6 +45,8 @@ Linux worker 的策略可以用 `ELFRUN_ROOT_CACHE=trust|revalidate|none` 覆盖
 每次解析之前读日志（`kernel_dcache_sync`）。顺序保证：修改先完成再发布，读者先同步再解析，所以一个进程通过管道、wait 等得知另一个进程改了什么之后再解析路径，一定看得到。每个事件槽有序号（写时为 0，写完为序号加一，类似 seqlock）；读者落后超过 512 个事件，或读到正在被覆盖的槽，就清空整个缓存。
 
 改目录权限（chmod 一个目录）发 INODE 事件，权限检查读的属性立刻更新。guest 的 xattr 不影响缓存（属主 xattr guest 不能写）。
+
+第四种事件 NODE（`kernel_dcache_changed_node`）：目录本身在它的文件系统里变了，不只是名字（overlay 目录 copy-up 之后有了 upper 层，或者被改名）。它像 INODE 一样失效条目，另外让每个进程的 `kernel_dcache_generation` 加一；缓存之外持有的节点（cwd、打开的目录、进行中的解析）发现计数变了就重新检查自己。
 
 ## 4. host 目录：`dir_fs` 的快速路径
 
@@ -58,6 +60,24 @@ Linux worker 的策略可以用 `ELFRUN_ROOT_CACHE=trust|revalidate|none` 覆盖
 
 其他 host 侧的改动：`host_uid`/`host_gid` 缓存在原子变量里；属主 xattr 在 Linux 6.13 以上用 `getxattrat`（系统调用 464）直接按目录描述符读，不再拼 `/proc/self/fd/N` 路径，内核不支持时退回原来的方式。
 
+## 4a. overlay（`core/fs/overlayfs.c`）
+
+像 Linux 的 `ovl_entry`：overlay 的目录节点（`OverlayNode`）持有它在每一层的节点（有 upper 时先是 upper，然后按顺序是各 lower）、合并到了哪些层、是否 opaque。`lookup(父节点, 名字)` 从上到下问父节点持有的每一层一次，遇到文件、whiteout（`.wh.NAME` 或 0:0 字符设备）或 opaque 目录（`.wh..wh..opq`）就停。缓存未命中时每层至多一次 host 调用；缺这个名字的层只有在下面某层有它时才再问一次 whiteout，所以只在 lower 里有、而 upper 也有这个目录时，upper 要问两次（名字和 `.wh.名字`）。命中时零次。目录的身份是（overlay 的 dev，最底层编号加该层 ino），copy-up 不改变它。
+
+**过期的合并信息。** 目录 copy-up、改名之后，别处持有的旧节点（cwd、打开的目录、另一个进程缓存的条目）会过期。overlay 在这些修改之后报告：
+
+| 修改 | 报告 |
+| --- | --- |
+| 文件 copy-up | 这个名字（`kernel_files_entry_changed`） |
+| 目录 copy-up（连同上面每个还没有 upper 的目录） | 每个复制的目录：NODE |
+| 目录改名 | 被移动的目录：NODE（节点里记的路径要重新取） |
+| 新建时去掉一个 whiteout | 这个名字 |
+| unlink、rmdir、mkdir、rename 本身 | 和其他文件系统一样，由 core 按名字报告 |
+
+节点记着上次检查时的代数；之后再用到时代数变了，就重新检查：没有 upper 的去找 upper，有 upper 的问 upper 它现在在哪（`describe`）。同一进程里的 copy-up 直接把 upper 装进节点。没有日志（没有实例共享内存）时，其他进程的 copy-up 对本进程已持有的节点不可见，overlay 这时也不缓存（TRUST 退为 REVALIDATE，revalidate 重新走一步）。
+
+列目录也按节点读各层。
+
 ## 5. 快照
 
 缓存不进快照：`kernel_snapshot_restore` 一开始就清空缓存（`kernel_dcache_flush`），恢复的进程、Windows fork 的子进程、新 worker 都从空缓存开始。挂载根和 cwd 的身份在恢复后第一次用到时重新取得。
@@ -66,6 +86,8 @@ Linux worker 的策略可以用 `ELFRUN_ROOT_CACHE=trust|revalidate|none` 覆盖
 
 - `tests/core/test_dcache.c`：命中统计；rename、unlink、exchange 后的一致性；负条目；chmod、fchmod 后权限立即生效；`..` 不出根、符号链接循环；跨挂载；另一个进程（fork）的修改，包括日志溢出；TRUST 和 REVALIDATE 下的外部修改。
 - `tests/linux/smoke.c` 的 `paths` 和 `external`（`tests/linux/run.sh` 里的 `*-paths-*`）：三种策略下 guest 里父子进程互相看到对方的修改；REVALIDATE 下看到 host 在实例之外的改名。
+- `tests/core/test_overlay_cache.c`：tmpfs upper 加 imagefs lower（Windows rootfs 的组合）的 overlay，策略 TRUST；第二遍走零次未命中、负条目；unlink 和 rmdir 的 whiteout、rmdir 再 mkdir 的 opaque；fork 的子进程 copy-up 深层目录、跨层改名、删除 lower 文件、在负条目上新建、改名父进程 cwd 所在的目录之后，父进程经缓存、cwd、打开的目录和 `openat` 都看到新状态；同一进程里 cwd 和打开的目录在 copy-up、改名之后。`test_overlayfs.c` 不变。
+- `tests/linux/smoke.c` 的 `overlay`（`*-overlay`，`ELFRUN_ROOT_UPPER`）：父进程 cd 进只在 lower 里的目录并打开它，子进程在里面新建文件（copy-up）、把 lower 的文件移到另一个目录、删掉 lower 的文件，父进程立刻看到。
 
 ## 7. 测量
 
@@ -83,8 +105,19 @@ Linux worker 的策略可以用 `ELFRUN_ROOT_CACHE=trust|revalidate|none` 覆盖
 
 每次 guest 路径调用的 host 系统调用从约 42 次降到约 2.6 次，其中打开从约 11 次降到 0.24 次。
 
+overlay 根（`ELFRUN_ROOT` 为 lower，`ELFRUN_ROOT_UPPER` 为空的 upper），同样的 `io.walk`：
+
+| host 系统调用 | 之前（按路径） | 之后（按节点并缓存） |
+| --- | --- | --- |
+| newfstatat | 768698 | 22292 |
+| openat2 | 430828 | 3 |
+| close | 434886 | 5274 |
+| getxattr | 137298 | 1812 |
+| 合计 | 1789998 | 47736 |
+
+`io.walk` 的时间（shadow 引擎）：受限根约 2.2 µs/条目（不变），overlay 根从约 58 µs/条目降到约 2.8 µs/条目（原生 0.7）。`start.python`（benchmark rootfs 加 upper）的 host 系统调用从 5667 降到 1421（不加 upper 时 1364），启动时间在噪声之内（约 60 到 68 ms，两者都是）。`tests/perf` 新增 `io.walk-overlay`。
+
 ## 8. 尚未完成
 
-- **overlay 还没有 `lookup`**，仍按路径解析、每层各走一遍（每层的 dir_fs 已经用上 openat2 快速路径，所以比原来便宜）。按节点查找并缓存层、whiteout 和 opaque 目录需要先解决一个问题：目录 copy-up 之后，持有旧节点（cwd、打开的目录、缓存的条目）的合并信息会过期。做法应当是像 Linux 的 ovl 那样让 overlay 的节点持有每层的节点，copy-up 时发 INODE 事件；那时 overlay 的策略取各层策略里最弱的一个。Windows worker 的 rootfs（tmpfs upper 加 imagefs lower）和 Linux 的 `ELFRUN_ROOT_UPPER` 都受这一点影响。
-- tmpfs 有 `lookup`，但策略是 NONE：共享 tmpfs（`/dev/shm`）的工作正在进行，等它稳定后 tmpfs 可以用 TRUST（它的所有修改都经过 core）。
-- Windows 的 host 目录（`windows/dir_fs.c`）有 `lookup`，策略是 NONE；要用 REVALIDATE，需要一个按 FileId 和 ChangeTime 的 `revalidate`。
+- Windows 的 host 目录（`windows/dir_fs.c`）有 `revalidate`（FileId 和 ChangeTime），但默认仍是 NONE：缓存最多保持 256 个目录句柄打开，NTFS 上一个目录下面有打开的句柄时它可能不能改名，这还没有在真正的 Windows 上试过。
+- cwd 在一个被 rmdir、又在原处 mkdir 的 overlay 目录里时，行为和 Linux 不完全相同：没有 upper 的节点按路径重新检查，可能接上新目录（Linux 上 cwd 留在已删除的目录）。
