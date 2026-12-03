@@ -22,6 +22,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/auxv.h>
+#include <sys/wait.h>
 #include <ucontext.h>
 #include <unistd.h>
 
@@ -263,10 +264,56 @@ static void test_pkru(const char *name) {
     if (!strcmp(name, "wrpkru_bad")) expect_signal(name, case_wrpkru_bad, SIGSEGV, SI_KERNEL_CODE, at_wrpkru_bad, 0);
 }
 
+// Code translated after a fork is each process's own (the engine's code memory, which a fork does
+// not copy as it copies private memory, linux/shadow.c): the child translates a function, then the
+// parent another one, where the child's went in its own code memory; each then runs its own.
+__attribute__((noinline)) static long parent_code(long x) { return x * 3 + 1; }
+__attribute__((noinline)) static long child_code(long x) { return x * 5 + 2; }
+
+static void test_fork_code(const char *name) {
+    int to_parent[2], to_child[2];
+    char byte = 0;
+    long (*volatile parent_fn)(long) = parent_code, (*volatile child_fn)(long) = child_code;
+    if (pipe(to_parent) || pipe(to_child)) {
+        fail(name, "pipe");
+        return;
+    }
+    fflush(stdout);
+    pid_t child = fork();
+    if (child < 0) {
+        fail(name, "fork");
+        return;
+    }
+    if (!child) {
+        alarm(20); // code the parent changed may never return
+        long first = child_fn(7);
+        if (write(to_parent[1], &byte, 1) != 1 || read(to_child[0], &byte, 1) != 1) _exit(2);
+        long again = 0;
+        for (int i = 0; i < 1000; ++i) again += child_fn(7);
+        _exit(first == 37 && again == 37000 ? 0 : 1);
+    }
+    long result = 0;
+    alarm(20);
+    if (read(to_parent[0], &byte, 1) == 1) {
+        result = parent_fn(7);
+        for (int i = 0; i < 1000; ++i) result += parent_fn(7) - 22;
+    }
+    int ok = write(to_child[1], &byte, 1) == 1;
+    int status = 0;
+    waitpid(child, &status, 0);
+    alarm(0);
+    if (!ok || result != 22) fail(name, "the parent's function gave %ld, expected 22", result);
+    if (!WIFEXITED(status) || WEXITSTATUS(status)) fail(name, "the child's function failed (status %#x)", status);
+    close(to_parent[0]);
+    close(to_parent[1]);
+    close(to_child[0]);
+    close(to_child[1]);
+}
+
 static const char *const names[] = {
     "int3", "int_3", "int_4", "int_0x81", "int1", "int_0x80", "sysenter", "sysret", "far_jmp", "far_call",
     "far_jmp_data", "far_jmp_compat", "retf", "iretq", "iretq_bad", "mov_gs", "gs_store", "mov_fs", "rdfsbase",
-    "wrgsbase", "rdpkru", "wrpkru_bad", "xrstor",
+    "wrgsbase", "rdpkru", "wrpkru_bad", "xrstor", "fork_code",
 };
 
 static void test(const char *name) {
@@ -275,6 +322,7 @@ static void test(const char *name) {
     test_segments(name);
     test_pkru(name);
     if (!strcmp(name, "xrstor")) test_xrstor(name);
+    if (!strcmp(name, "fork_code")) test_fork_code(name);
 }
 
 int main(int argc, char **argv) {

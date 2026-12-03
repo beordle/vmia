@@ -296,7 +296,7 @@ static const X86ImageBlock *build_block(Build *build, uint64_t guest_rip, X86Tra
     x86_shadow_empty_cells(build->bank, X86_BANK_BYTES - build->cell_bytes - cell_bytes,
                            X86_BANK_BYTES - build->cell_bytes);
     build->cell_bytes += cell_bytes;
-    memcpy(dst, res->code, res->code_bytes);
+    memcpy(x86_shadow_writable(dst, res->code_bytes), res->code, res->code_bytes);
     free(res->code);
     res->code = NULL;
     build->code_bytes += code_bytes;
@@ -316,7 +316,7 @@ static void link_built(Build *build, uint64_t site_offset, uint64_t target_rip) 
         return;
     build->patches[build->patch_count++] = (X86ImagePatch){.site_offset = site_offset, .target_rip = target_rip,
                                                            .target_bytes = target->guest_bytes, .orig_rel32 = orig_rel};
-    memcpy(site + 1, &rel, 4);
+    memcpy(x86_shadow_writable(site + 1, 4), &rel, 4);
 }
 
 static int by_guest_rip(const void *a, const void *b) {
@@ -328,11 +328,9 @@ static int by_guest_rip(const void *a, const void *b) {
 // links the direct branches between them. Returns 0 with at least one block, ordered by guest RIP,
 // or -1.
 static int build_image(const GuestCodeImage *image, const CodeCopy *copy, Build *build) {
-    const X86ShadowHost *host = x86_shadow_host();
     *build = (Build){.copy = copy, .code_bytes = X86_BANK_HEADER_BYTES};
     build->bank = x86_shadow_allocate_bank((uintptr_t)image->start);
     if (!build->bank) return -1;
-    if (!host->commit_code) build->committed_low = X86_BANK_BYTES; // committed from the start
     AddressList work = {0}, sites = {0}, targets = {0};
     for (size_t i = 0; i < image->entry_count; ++i)
         if (code_at(copy, image->entries[i])) list_push(&work, image->entries[i]);
@@ -449,10 +447,10 @@ static unsigned char *place_entry(const ImageHeader *header, const unsigned char
     if (host->cache->map)
         return host->cache->map(handle, header->code_offset, bank, (size_t)header->code_bytes) ? NULL : bank;
     // The bank's header is this process's own (x86_shadow_adopt_bank writes it); the blocks follow.
-    size_t low = host->commit_code ? 0 : X86_BANK_BYTES, high = 0;
+    size_t low = 0, high = 0, size = (size_t)header->code_bytes - X86_BANK_HEADER_BYTES;
     if (x86_shadow_commit(bank, &low, &high, (size_t)header->code_bytes, 0)) return NULL;
-    memcpy(bank + X86_BANK_HEADER_BYTES, data + header->code_offset + X86_BANK_HEADER_BYTES,
-           (size_t)header->code_bytes - X86_BANK_HEADER_BYTES);
+    memcpy(x86_shadow_writable(bank + X86_BANK_HEADER_BYTES, size), data + header->code_offset + X86_BANK_HEADER_BYTES,
+           size);
     return bank;
 }
 

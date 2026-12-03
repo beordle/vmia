@@ -7,7 +7,7 @@
 #include "x86_64.h"
 
 enum {
-    X86_BANK_BYTES = 64u << 20, // one read-write-execute code bank
+    X86_BANK_BYTES = 64u << 20, // one code bank: its code, then its cells
     X86_PAGE_SIZE = 4096,
     // Each bank starts with a stub per trampoline (`jmp [rip]` and its target), and blocks reach
     // the trampolines through them; the lookup table's address follows them, then an empty block
@@ -16,8 +16,8 @@ enum {
     // valid.
     //
     // Blocks fill the bank upwards from its header; indirect branch cells (shadow_abi.h) fill it
-    // downwards from its end, at least a page away from any code, so that updating a cell never
-    // looks like a write to code the CPU is running.
+    // downwards from its end. Code is read-execute and cells read-write (X86ShadowHost), so the
+    // two are committed apart: at least a commit step of neither lies between them.
     X86_STUB_INDIRECT = 0,
     X86_STUB_DIRECT,
     X86_STUB_SYSCALL,
@@ -27,7 +27,7 @@ enum {
     X86_BANK_TABLE_SLOT = X86_STUB_COUNT * X86_STUB_BYTES,
     X86_BANK_EMPTY_HEADER = X86_BANK_TABLE_SLOT + 8,
     X86_BANK_HEADER_BYTES = X86_BANK_EMPTY_HEADER + 8,
-    X86_BANK_CELL_GAP = X86_PAGE_SIZE,
+    X86_BANK_CELL_GAP = 2 * X86_CODE_COMMIT_STEP,
     // Banks are only ever added (x86_shadow_steer reads them without the lock). Each image
     // translated ahead of time takes one; the last X86_RUNTIME_BANKS are left to code translated
     // at run time.
@@ -45,6 +45,9 @@ const X86ShadowHost *x86_shadow_host(void);
 void *x86_shadow_allocate_bank(uintptr_t hint);
 // Points the cells at [from, to) from the bank's start to its empty header, which no key matches.
 void x86_shadow_empty_cells(unsigned char *bank, size_t from, size_t to);
+// Where the engine writes [address, address + size) of a bank's committed code
+// (X86ShadowHost.writable_code).
+unsigned char *x86_shadow_writable(void *address, size_t size);
 // Commits what a bank needs to hold `code` bytes of code and `cells` bytes of cells, in steps of
 // X86_CODE_COMMIT_STEP, given that [0, *committed_low) and the last *committed_high bytes are
 // committed already, and updates those; the gap between the two parts stays reserved only.
