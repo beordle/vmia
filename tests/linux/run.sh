@@ -100,20 +100,62 @@ for program in smoke smoke_pie; do
     done
 done
 
-# A dynamically linked program is two images, the program and its interpreter, and both are cached.
+# A dynamically linked program is an image for each ELF file mapped executable: the program, its
+# interpreter, the vDSO and the libraries the dynamic linker maps. All of them are cached.
 rm -rf "$ELFRUN_CACHE_DIR"
+images=
 for round in translate load; do
     test_name=aot-cache-smoke_dynamic-$round
     expect "$test_name" 0 env ELFRUN_ENGINE=aot ELFRUN_SHADOW_TRACE=1 SMOKE_ENV=yes "$worker" "$out/smoke_dynamic"
     if [ "$round" = translate ]; then state='translated ahead of time'; else state='loaded from the cache'; fi
     # The smoke test's own child processes run it again, so each image may be reported more than once.
-    if [ "$(grep "^elfrun-x86-shadow: image .* blocks $state\$" "$out/$test_name.err" | sort -u | wc -l)" -eq 2 ]; then
+    count=$(grep "^elfrun-x86-shadow: image .* blocks $state\$" "$out/$test_name.err" | sort -u | wc -l)
+    if [ "$count" -ge 4 ] && [ "$count" = "${images:-$count}" ] &&
+        ! grep -q '^elfrun-x86-shadow: image .* not installed$' "$out/$test_name.err"; then
         passed=$((passed + 1))
     else
-        printf '%s: FAILED (not two images %s)\n' "$test_name" "$state"
+        printf '%s: FAILED (%s images %s, expected at least 4, as many as before)\n' "$test_name" "$count" "$state"
         failed="$failed $test_name-images"
     fi
+    images=$count
 done
+
+# A library the program loads with dlopen is translated when the dynamic linker maps it: none of its
+# blocks waits for its first run, not even one only a pointer reaches. The next run loads it from
+# the cache, and a library of the same name and address with other contents is another entry.
+"${CC:-cc}" -O1 "$here/dlopen.c" -o "$out/dlopen" -ldl
+# Checks that the last run of test NAME mapped the library at the image whose state is STATE, and
+# translated none of its blocks at run time.
+expect_library() { # name state
+    function=$(sed -n 's/^function \(0x[0-9a-f]*\)$/\1/p' "$out/$1.out")
+    range=
+    for line in $(sed -n "s/^elfrun-x86-shadow: image \(0x[0-9a-f]*-0x[0-9a-f]*\): [0-9]* blocks $2\$/\1/p" "$out/$1.err"); do
+        if [ -n "$function" ] && [ $((function >= ${line%-*})) = 1 ] && [ $((function < ${line#*-})) = 1 ]; then range=$line; fi
+    done
+    late=0
+    for block in $(sed -n 's/^elfrun-x86-shadow: block \(0x[0-9a-f]*\) translated at run time$/\1/p' "$out/$1.err"); do
+        if [ -n "$range" ] && [ $((block >= ${range%-*})) = 1 ] && [ $((block < ${range#*-})) = 1 ]; then late=$((late + 1)); fi
+    done
+    if [ -n "$range" ] && [ "$late" = 0 ]; then
+        passed=$((passed + 1))
+    else
+        printf '%s: FAILED (library %s at %s %s, %s of its blocks translated at run time)\n' "$1" "$function" "${range:-no image}" "$2" "$late"
+        sed 's/^/    /' "$out/$1.out" "$out/$1.err" | tail -n 30
+        failed="$failed $1-library"
+    fi
+}
+rm -rf "$ELFRUN_CACHE_DIR"
+for round in 1-translate 1-load 2-translate 2-load; do
+    value=${round%-*}
+    "${CC:-cc}" -O1 -shared -fPIC -DLIBRARY_VALUE="$value" "$here/dlopen.c" -o "$out/libdlopen.so"
+    [ "${round#*-}" = translate ] && state='translated ahead of time' || state='loaded from the cache'
+    test_name=aot-dlopen-$round
+    expect "$test_name" 0 env ELFRUN_ENGINE=aot ELFRUN_SHADOW_TRACE=1 "$worker" "$out/dlopen" "$out/libdlopen.so"
+    expect_line "$test_name" stdout "value $value"
+    expect_library "$test_name" "$state"
+done
+expect shadow-dlopen 0 env ELFRUN_ENGINE=shadow "$worker" "$out/dlopen" "$out/libdlopen.so"
+expect_line shadow-dlopen stdout 'value 2'
 
 # The host's own programs, through its dynamic linker.
 for engine in shadow aot; do
@@ -329,10 +371,11 @@ for run in first second; do
         expect_line "$test_name" stderr "elfrun-x86-shadow: image .*: [0-9]* blocks $how"
     done
 done
-if [ "$(ls "$out/cache-isa/x86-64-image" | wc -l)" -eq 2 ]; then
+# The program and the vDSO, for each baseline.
+if [ "$(ls "$out/cache-isa/x86-64-image" | wc -l)" -eq 4 ]; then
     passed=$((passed + 1))
 else
-    printf 'aot-cache-entries: FAILED (expected one entry per baseline)\n'
+    printf 'aot-cache-entries: FAILED (expected two entries per baseline)\n'
     failed="$failed aot-cache-entries"
 fi
 # Without ELFRUN_ENGINE the AOT engine runs the program.

@@ -112,11 +112,10 @@ int linux_memory_untouched(uint64_t start, uint64_t size, unsigned char *map) {
 // The interface: each change to the address space happens whole under the write lock, so that a
 // reader never sees a mapping the host has changed but GuestMemory has not, or the reverse.
 
-int64_t linux_memory_map(LinuxAddressSpace *space, const uint64_t args[6], int host_fd) {
-    MmSource source = {.host_file = host_fd};
+int64_t linux_memory_map(LinuxAddressSpace *space, const uint64_t args[6], const MmSource *source) {
     change_begin(space);
     MmSpace memory = view(space);
-    int64_t result = mm_map(&memory, args, host_fd < 0 ? NULL : &source);
+    int64_t result = mm_map(&memory, args, source);
     change_end(space);
     return result;
 }

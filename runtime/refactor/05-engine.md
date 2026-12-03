@@ -35,13 +35,23 @@
 
 > **进度（AOT）。** AOT 引擎不是第三份实现，而是影子引擎的预翻译模式，翻译器和代码银行完全共用：
 >
-> - **整镜像预翻译**（`engine/shadow/x86_64_image.c`，`x86_shadow_translate_image`）：输入是 `core/guest.h` 的 `GuestCodeImage`（镜像的代码范围加入口点：ELF 入口、`elf_function_addresses` 找到的函数符号）。从入口沿直接分支和调用返回地址递归下降，翻译进镜像自己的代码银行，结束后把镜像内的直接分支全部链接。只经指针可达的代码和运行期生成的代码在第一次跳到时翻译，任何 guest 指令都不会未经翻译就执行。
-> - **磁盘缓存**：键是 SHA-256（`core/sha256.c`），覆盖翻译器版本（`X86_TRANSLATOR_VERSION`）、指令策略（含执行的指令集，见"guest 的指令集"）、入口点、镜像代码区的地址、权限和内容。每个银行开头有一组跳板桩（`X86_STUB_*`），块经桩到达跳板，所以代码只依赖银行地址和 guest 地址；下次运行在同一地址映射银行即可原样使用，地址拿不到就当未命中。宿主只提供按键存取字节块（`X86ShadowHost.cache_load/cache_store`；POSIX 的实现是 `host/posix/content_cache.c`）。缓存条目整体校验（格式、键、载荷摘要、每个块和补丁的边界）后才使用。
+> - **整镜像预翻译**（`engine/shadow/x86_64_image.c`，`x86_shadow_translate_image`）：输入是 `core/guest.h` 的 `GuestCodeImage`（镜像的代码范围加入口点：ELF 入口、符号表和动态符号表里的函数、`.eh_frame_hdr`（`PT_GNU_EH_FRAME`）二分表里每个 FDE 的起点，后者覆盖 static 函数、ld.so 和 IFUNC 的各个变体）。从入口沿直接分支和调用返回地址递归下降，翻译进镜像自己的代码银行，结束后把镜像内的直接分支全部链接。只经指针可达而又没有 FDE 的代码和运行期生成的代码在第一次跳到时翻译，任何 guest 指令都不会未经翻译就执行。
+> - **每个映射的镜像都做**：不只是启动时的程序和解释器，ld.so 之后 `mmap` 的库、`dlopen` 的库和 vDSO 都是镜像。检测在 core，与宿主无关：`core/mm.c` 的 `mm_map` 对每个私有、可执行的文件映射调用 `elf_mapped_code`（`core/elf.c`，经 `ElfReader` 读文件，找出偏移对上的 `PF_X` 段，算出入口），再交给 `ExecHooks.image_mapped`（`core/exec_hooks.h`，`image_machine` 选架构）。`MmSource.file` 是映射的 guest fd 资源，worker 只需把它填上。这个钩子在 mm 写锁和内核锁下被调用，所以引擎只把镜像记进队列（只取引擎自己的锁）；映射它的线程从系统调用回到翻译代码时（`x86_shadow_continue`，`x86_shadow_translate_mapped`）才翻译或载入，此时不持有任何内核锁。翻译在镜像代码的私有副本上进行（副本在锁内取），写进引擎还不知道的私有银行；安装时才再取锁，确认 guest 内存仍与副本相同（同一权限的区域覆盖每段、内容相同），然后收养银行并登记镜像。所以大库翻译或载入时不阻塞其他线程。镜像银行占用银行表，最后 `X86_RUNTIME_BANKS` 个留给运行时翻译。Linux worker 用 `ELFRUN_ENGINE=aot` 时注册这个钩子（`linux/shadow.c` 的 `X86ShadowHost.ahead_of_time`）；Windows x64 worker 在 `mm_map` 里填上 `MmSource.file`、设 `ahead_of_time` 即可接入。
+> - **镜像块按需登记**：`X86Image`（`engine/shadow/x86_64_internal.h`）是银行加按 guest RIP 排序的块记录和链接记录，记录就是缓存条目里的那些（条目被映射时直接用视图里的，不复制）。引擎查块时先查哈希，再在活的镜像里二分查找，找到才建 `X86Block`；`find_instruction` 也按银行地址找。所以安装一个镜像的开销与其大小无关，私有元数据只与实际执行的块数成正比（python 3.12 从 4.8 MB 降到 0.6 MB）。guest 内存变化碰到镜像时，镜像整体作废：撤销指向变化区域的内部链接，清空该区域内块的块头键，以后不再从它取块。`execve` 时释放（`X86Image.release`：自建的记录数组，或缓存视图的句柄）。
+> - **磁盘缓存**：键是 SHA-256（`core/sha256.c`，x86-64 宿主有 SHA 扩展时用 SHA-NI，16 MB 约 11 ms，软件实现约 136 ms），覆盖翻译器版本（`X86_TRANSLATOR_VERSION`）、镜像格式、指令策略（含执行的指令集，见"guest 的指令集"）、入口点、镜像代码区的地址、权限和内容。每个银行开头有一组跳板桩（`X86_STUB_*`），块经桩到达跳板，所以代码只依赖银行地址和 guest 地址；下次运行在同一地址映射银行即可原样使用，地址拿不到就当未命中（可重定位的条目除外）。库的内容一变，键就变，旧条目不再命中。宿主只提供按键存取字节块（`X86ShadowHost.cache_load/cache_store`；POSIX 的实现是 `host/posix/content_cache.c`）。载入时完整校验头部和记录（格式、键、记录摘要、块按 RIP 严格递增、每个块在镜像代码内、每个补丁的边界），不哈希代码本身：条目只由本引擎整体写进用户自己的缓存、以新名字替换，而每次启动都哈希大库的全部代码比条目省下的还多（镜像格式第 4 版）。
 > - **指令策略**（`arch/x86_64/insn_policy.c`）：CPUID、RDTSC、RDTSCP、RDRAND、RDSEED 各自放行、模拟或禁止（SIGILL）。翻译器在这类指令处结束块，经 `x86_64_shadow_trap_trampoline` 交给引擎，此时全部 guest 寄存器都在 `X86ThreadState` 里。影子模式和 AOT 模式都执行同一张表。
 > - **快照的安全点**：系统调用、陷入、间接分支未命中三处入口都已把全部 guest 寄存器存进 `X86ThreadState`，引擎持有线程状态；快照在这些点停住线程，由 core 序列化内存映射和 fd 表（尚未实现）。
 > - **kick**（`engine/shadow/x86_64.h`）：别的线程调用 `x86_shadow_request_safe_point` 后打断目标线程，宿主把被打断的寄存器交给 `x86_shadow_steer`（与宿主无关）：在块入口立即停下，块中间用 TF 单步到下一个块入口，调度器回到翻译代码之前在 `L_x86_restore_and_go` 检查请求。停下时全部 guest 寄存器在 `X86ThreadState` 里，引擎调用 `X86ShadowHost.safe_point`。翻译代码里的故障走同一条路（`x86_shadow_catch_fault`），引擎重新翻译该块找出出错的 guest 指令。Linux 的宿主部分是一个实时信号（`linux/thread.c`），Windows 可以用挂起线程、改写上下文实现同一组调用。guest 布局由 core 的规则固定（`core/mm.h`，04-kernel.md 4e），每次运行、每个宿主都相同，这既是缓存命中的前提，也是快照和重放的前提。
 >
-> Linux 上两个引擎（`ELFRUN_ENGINE=shadow|aot`，默认 aot）跑同一组测试（`tests/linux/run.sh`），另有缓存命中、策略模拟和禁止的测试。Windows 的 x64 影子构建用同一份引擎，但还没有接缓存和策略的宿主部分；Windows 的模式 (i)（构建期 profile 改写）以后可以由 AOT 模式取代。
+> Linux 上两个引擎（`ELFRUN_ENGINE=shadow|aot`，默认 aot）跑同一组测试（`tests/linux/run.sh`），另有缓存命中、策略模拟和禁止的测试，以及 `dlopen` 的库（`tests/linux/dlopen.c`）：映射时提前翻译（它的代码范围里没有一个块在运行时翻译，包括只经函数指针到达的 static 函数）、第二次运行从缓存载入、库内容改变后重新翻译并得到新结果。启动时间（毫秒，中位数，4 核机器负载约 15，噪声大；冷：缓存清空）：
+>
+> | 程序 | shadow | 之前 aot 冷 / 热 | 之后 aot 冷 / 热 |
+> | --- | --- | --- | --- |
+> | 动态 glibc hello | 6 | 21 / 12 | 76 / 12 |
+> | 动态 musl hello（Alpine） | 5 | 57 / 25 | 41 / 6 |
+> | python3 `-c pass`（Alpine） | 64–104 | 167 / 178 | 242 / 49 |
+>
+> 之前的 aot 只提前翻译程序和解释器，库（libc、libpython）在运行时逐块翻译，每次启动都重新翻译。之后只有冷启动多付整库的翻译（glibc 的 libc 8.8 万块），热启动的运行时翻译块数从 1926 / 26741 降到 115 / 1821。稳态（calls.c、qsort 回调）在噪声之内没有差别。Windows 的 x64 影子构建用同一份引擎，但还没有接缓存和策略的宿主部分；Windows 的模式 (i)（构建期 profile 改写）以后可以由 AOT 模式取代。
 >
 > **Linux 原地引擎已退役。** 它（Syscall User Dispatch + FSGSBASE）让 guest 指令直接在宿主 CPU 上执行，因此无法执行指令策略，也没有快照需要的安全点；Linux 宿主又只用于开发和验证，没有产品路径依赖它。翻译引擎同样让 guest 留在自己的地址上。实测（静态 musl 程序，单位秒，宿主 / 原地 / 影子 / AOT）：递归 fib(32) 0.01 / 0.01 / 0.05 / 0.05，紧循环 0.05 / 0.06 / 0.05 / 0.05，qsort 200 万项 0.61 / 0.72 / 5.66 / 5.46，函数指针调用 1 亿次 0.11 / 0.11 / 2.23 / 2.21。直线代码没有可测的开销，间接跳转、经指针调用和返回当时慢 8 到 20 倍：每次都经调度器切栈、`pushfq`/`popfq`、查表。macOS 和 Windows 的原地路径是产品路径，在 aarch64 有 AOT 之前保留。
 >

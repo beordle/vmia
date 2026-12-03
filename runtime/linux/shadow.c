@@ -1,6 +1,8 @@
 // The shadow and AOT engines on a Linux x86-64 host (linux/engine.h): the host side of
-// engine/shadow/x86_64.h. They differ only in that the AOT engine translates the program before
-// it starts (x86_shadow_translate_image), with translated images kept in the content cache
+// engine/shadow/x86_64.h. They differ only in that the AOT engine translates each image whole
+// ahead of time (x86_shadow_translate_image): the program, its interpreter and the vDSO before it
+// starts, and each library the guest maps when the thread that maps it leaves the kernel
+// (X86ShadowHost.ahead_of_time), with translated images kept in the content cache
 // (host/posix/content_cache.h, kind "x86-64-image").
 //
 // Translated code reaches the thread's X86ThreadState through the GS base, which points to the
@@ -230,7 +232,7 @@ static void safe_point(X86ThreadState *state, const X86ShadowSignal *signal) {
     engine_context(state, thread, &regs);
 }
 
-static const char *shadow_init(const LinuxEngineConfig *config) {
+static const char *start_engine(const LinuxEngineConfig *config, int ahead_of_time) {
     engine.handler = config->handler;
     engine.space = config->space;
     engine.safe_point = config->safe_point;
@@ -251,6 +253,7 @@ static const char *shadow_init(const LinuxEngineConfig *config) {
         .cache_release = cache_release,
         .cache_store = cache_store,
         .cache_map = cache_map,
+        .ahead_of_time = ahead_of_time,
         .trace = getenv("ELFRUN_SHADOW_TRACE") != NULL,
     };
     if (x86_shadow_init(&host)) return "cannot start the shadow engine";
@@ -266,6 +269,9 @@ static const char *shadow_init(const LinuxEngineConfig *config) {
         if (sigaction(caught[i], &action, NULL)) return "cannot install the engine's signal handlers";
     return NULL;
 }
+
+static const char *shadow_init(const LinuxEngineConfig *config) { return start_engine(config, 0); }
+static const char *aot_init(const LinuxEngineConfig *config) { return start_engine(config, 1); }
 
 static ShadowThread *shadow_of(LinuxGuestThread *thread) { return (ShadowThread *)thread->engine_state; }
 
@@ -386,7 +392,7 @@ const LinuxEngine linux_shadow_engine = {
 
 const LinuxEngine linux_aot_engine = {
     .name = "aot",
-    .init = shadow_init,
+    .init = aot_init,
     .attach = shadow_attach,
     .enter = aot_enter,
     .clone = shadow_clone,

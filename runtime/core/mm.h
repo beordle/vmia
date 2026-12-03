@@ -116,10 +116,15 @@ typedef struct MmSpace MmSpace;
 
 // A file to map. Each host uses the fields it can: a host that maps files (Linux) the handle, a
 // host that cannot (Windows) copies the bytes. The whole file, not the mapped part.
+//
+// A private executable mapping of an ELF image's code is announced to the execution engine
+// (ExecHooks.image_mapped, core/exec_hooks.h), which may translate it ahead of time; mm_map reads
+// the image's headers and symbols from `contents`, or else through `file`.
 typedef struct {
     int64_t host_file;    // the host's handle, or -1
     const void *contents; // the file's bytes, or NULL
     uint64_t length;      // the number of bytes at `contents`
+    const GuestFdResource *file; // the guest's open file, or NULL
 } MmSource;
 
 enum {

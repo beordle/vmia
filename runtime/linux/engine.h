@@ -91,8 +91,9 @@ typedef struct {
 // A program loaded into guest memory, ready to start (worker.c, and execve).
 typedef struct {
     uint64_t entry, sp;
-    // The images loaded before it starts (the program and its interpreter), for engines that
-    // translate ahead of time.
+    // The images loaded before it starts (the program, its interpreter and the vDSO), for engines
+    // that translate ahead of time; the libraries the program maps later reach them through
+    // ExecHooks.image_mapped.
     const GuestCodeImage *images;
     size_t image_count;
 } LinuxProgram;

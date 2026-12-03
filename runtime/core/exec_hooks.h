@@ -15,6 +15,8 @@
 // This is the precursor of the Engine interface (refactor/ARCHITECTURE.md); stage 2.6 moves it
 // from a global into the process and adds task arguments.
 
+#include "guest.h"
+
 #include <stddef.h>
 #include <stdint.h>
 
@@ -30,6 +32,13 @@ typedef struct ExecHooks {
     // Nonzero when guest code only ever runs from translations: guest executable memory is data
     // to the backend, so it is mapped readable on the host and never host-executable.
     int translates_all;
+    // A private file mapping made an ELF image's code for `image_machine` executable
+    // (core/mm.c, elf_mapped_code): `image` is that code and its entry points, valid during the
+    // call. A backend that translates ahead of time takes note, and translates it once the calling
+    // thread has left the kernel: here the address space is locked for writing and the process's
+    // kernel locks are held. Optional (NULL).
+    void (*image_mapped)(const GuestCodeImage *image);
+    GuestMachine image_machine;
 } ExecHooks;
 
 // hooks must stay valid for the life of the process. NULL restores the no-op hooks.

@@ -9,8 +9,11 @@
 // pages with x86_shadow_write_fault, and answers system calls (x86_64_shadow_handle_syscall).
 //
 // The same engine is the AOT engine when the host calls x86_shadow_translate_image before the
-// guest starts: the whole image is translated up front (or read back from a cache), with its
-// direct branches linked, and only code the guest makes at run time is translated later. Either
+// guest starts and sets X86ShadowHost.ahead_of_time: each image, the program and its interpreter
+// before the guest starts and every ELF image's code the guest maps later (the libraries a dynamic
+// linker loads, ExecHooks.image_mapped), is translated whole up front (or read back from a cache),
+// with its direct branches linked, and only code the walk from its entry points does not reach,
+// and code the guest makes at run time, is translated when the guest first jumps there. Either
 // way no guest instruction runs untranslated, so the instruction policy (insn_policy.h) holds for
 // all of them, and every guest register is in the engine's X86ThreadState whenever the engine's
 // own code runs (system calls, traps, lookups): the safe points a snapshot stops threads at.
@@ -128,6 +131,11 @@ typedef struct {
     // unspecified. Returns 0, or -1 when it cannot; the engine then leaves that memory unused.
     // Optional: without it, the engine copies the entry.
     int (*cache_map)(void *handle, uint64_t offset, void *address, size_t size);
+    // Translates the code of each ELF image the guest maps (ExecHooks.image_mapped) ahead of time,
+    // as x86_shadow_translate_image does, when the thread that mapped it leaves the kernel: in
+    // x86_shadow_continue, x86_64_shadow_handle_syscall's way back into translated code. The
+    // translation holds no lock (x86_shadow_translate_image), so it blocks no other thread.
+    int ahead_of_time;
     int trace;
 } X86ShadowHost;
 
@@ -136,9 +144,13 @@ typedef struct {
 // state is kept with it).
 int x86_shadow_init(const X86ShadowHost *host);
 // Translates an image (core/guest.h) ahead of time into a code bank of its own: every block in its
-// read-only executable memory reachable from its entries through direct branches and call returns, with the direct branches between them
-// linked. Uses the host's cache when it holds this image, fills it otherwise. Call before the
-// guest runs the image. Returns the number of blocks translated or loaded.
+// read-only executable memory reachable from its entries through direct branches and call
+// returns, with the direct branches between them linked. Uses the host's cache when it holds this
+// image, fills it otherwise. The work is done on a copy of the image's code, without the engine's
+// lock or the host's memory lock; only the copy and installing the result take them, briefly. The
+// result is installed only when the image's code is still what was copied and nothing of it has
+// been translated meanwhile. Call before the guest runs the image. Returns the number of blocks
+// installed.
 size_t x86_shadow_translate_image(const GuestCodeImage *image);
 // The translation of the block at guest_rip, translating it first if needed.
 uintptr_t x86_shadow_lookup_or_translate(uint64_t guest_rip);
@@ -192,13 +204,14 @@ void x86_shadow_save_context(GuestContext *regs, X86ThreadState *state);
 void x86_shadow_load_context(X86ThreadState *state, const GuestContext *regs);
 
 typedef struct {
-    uint64_t blocks_translated;
+    uint64_t blocks_translated; // when the guest first jumped there (ELFRUN_SHADOW_TRACE lists them)
     uint64_t direct_patches;
     uint64_t invalidations;
     uint64_t write_watch_faults;
     uint64_t shadow_bytes_used; // code and cells in the banks
     uint64_t traps;
-    uint64_t image_blocks;     // translated ahead of time
+    uint64_t images;           // installed: translated ahead of time or loaded from the cache
+    uint64_t image_blocks;     // the blocks in them
     uint64_t image_cache_hits; // images loaded from the cache
     uint64_t image_cache_stores;
     // Bytes of code mapped from the cache (host.cache_map) rather than copied.
