@@ -22,7 +22,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { IMAGE_FORMAT = 1 };
+enum { IMAGE_FORMAT = 2 };
 
 static const char image_magic[8] = {'E', 'L', 'F', 'R', 'X', '8', '6', 'I'};
 
@@ -33,6 +33,7 @@ typedef struct {
     unsigned char key[SHA256_DIGEST_BYTES];
     uint64_t bank_address;
     uint64_t code_bytes; // the start of the bank, its stubs included
+    uint64_t cell_bytes; // indirect branch cells at the bank's end, which start empty
     uint64_t block_count;
     uint64_t patch_count;
     unsigned char payload_digest[SHA256_DIGEST_BYTES]; // of everything after the header
@@ -40,7 +41,7 @@ typedef struct {
 
 typedef struct {
     uint64_t guest_rip;
-    uint64_t code_offset;
+    uint64_t code_offset; // of the block's header
     uint32_t guest_bytes;
     uint32_t code_bytes;
 } ImageBlock;
@@ -154,9 +155,10 @@ static int in_bank(uintptr_t address, const unsigned char *bank, size_t used) {
 
 // The image's bank: its code, and the blocks and links in it.
 static void *serialize(const unsigned char key[SHA256_DIGEST_BYTES], size_t bank_index, size_t *size_out) {
-    size_t used;
-    unsigned char *bank = x86_shadow_bank(bank_index, &used);
-    if (!bank) return NULL;
+    X86BankUse use;
+    if (x86_shadow_bank(bank_index, &use)) return NULL;
+    unsigned char *bank = use.base;
+    size_t used = use.code_bytes;
     uint64_t block_count = 0, patch_count = 0;
     for (const X86Block *b = x86_shadow_blocks(); b; b = b->next_all) {
         if (!in_bank(b->shadow_pc, bank, used)) continue;
@@ -172,6 +174,7 @@ static void *serialize(const unsigned char key[SHA256_DIGEST_BYTES], size_t bank
         .translator = X86_TRANSLATOR_VERSION,
         .bank_address = (uintptr_t)bank,
         .code_bytes = used,
+        .cell_bytes = use.cell_bytes,
         .block_count = block_count,
         .patch_count = patch_count,
     };
@@ -182,7 +185,8 @@ static void *serialize(const unsigned char key[SHA256_DIGEST_BYTES], size_t bank
     cursor += used;
     for (const X86Block *b = x86_shadow_blocks(); b; b = b->next_all) {
         if (!in_bank(b->shadow_pc, bank, used)) continue;
-        ImageBlock record = {.guest_rip = b->guest_rip, .code_offset = b->shadow_pc - (uintptr_t)bank,
+        ImageBlock record = {.guest_rip = b->guest_rip,
+                             .code_offset = b->shadow_pc - X86_BLOCK_HEADER_BYTES - (uintptr_t)bank,
                              .guest_bytes = (uint32_t)b->guest_bytes, .code_bytes = (uint32_t)b->code_bytes};
         memcpy(cursor, &record, sizeof(record));
         cursor += sizeof(record);
@@ -209,7 +213,8 @@ static int validate(const GuestCodeImage *image, const unsigned char *data, size
     if (memcmp(header.magic, image_magic, sizeof(image_magic)) || header.format != IMAGE_FORMAT ||
         header.translator != X86_TRANSLATOR_VERSION || memcmp(header.key, key, SHA256_DIGEST_BYTES))
         return -1;
-    if (header.code_bytes < X86_BANK_HEADER_BYTES || header.code_bytes > X86_BANK_BYTES ||
+    if (header.code_bytes < X86_BANK_HEADER_BYTES || header.code_bytes > X86_BANK_BYTES - X86_BANK_CELL_GAP ||
+        header.cell_bytes % 8 || header.cell_bytes > X86_BANK_BYTES - X86_BANK_CELL_GAP - header.code_bytes ||
         header.block_count > X86_BANK_BYTES || header.patch_count > X86_BANK_BYTES)
         return -1;
     size_t expected = sizeof(header) + header.code_bytes + header.block_count * sizeof(ImageBlock) +
@@ -223,7 +228,8 @@ static int validate(const GuestCodeImage *image, const unsigned char *data, size
         ImageBlock b;
         memcpy(&b, blocks + i * sizeof(b), sizeof(b));
         if (b.code_offset < X86_BANK_HEADER_BYTES || b.code_offset > header.code_bytes ||
-            b.code_bytes > header.code_bytes - b.code_offset || !b.guest_bytes || !is_image_code(image, b.guest_rip))
+            b.code_bytes > header.code_bytes - b.code_offset || b.code_bytes <= X86_BLOCK_HEADER_BYTES ||
+            !b.guest_bytes || !is_image_code(image, b.guest_rip))
             return -1;
     }
     const unsigned char *patches = blocks + header.block_count * sizeof(ImageBlock);
@@ -248,12 +254,14 @@ static size_t install(const GuestCodeImage *image, const unsigned char *data, si
     unsigned char *bank = host->allocate_code((uintptr_t)header->bank_address, X86_BANK_BYTES);
     if (!bank) return 0;
     memcpy(bank, data + sizeof(*header), (size_t)header->code_bytes);
-    if (x86_shadow_adopt_bank(bank, (size_t)header->code_bytes)) return 0; // the bank stays unused
+    X86BankUse use = {bank, (size_t)header->code_bytes, (size_t)header->cell_bytes};
+    if (x86_shadow_adopt_bank(&use)) return 0; // the bank stays unused
     const unsigned char *blocks = data + sizeof(*header) + header->code_bytes;
     for (uint64_t i = 0; i < header->block_count; ++i) {
         ImageBlock b;
         memcpy(&b, blocks + i * sizeof(b), sizeof(b));
-        if (!x86_shadow_add_block(b.guest_rip, b.guest_bytes, (uintptr_t)bank + b.code_offset, b.code_bytes))
+        uintptr_t entry = (uintptr_t)bank + b.code_offset + X86_BLOCK_HEADER_BYTES;
+        if (!x86_shadow_add_block(b.guest_rip, b.guest_bytes, entry, b.code_bytes))
             host->fault(b.guest_rip, X86_SHADOW_FAULT_INTERNAL);
     }
     const unsigned char *patches = blocks + header->block_count * sizeof(ImageBlock);

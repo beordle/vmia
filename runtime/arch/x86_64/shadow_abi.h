@@ -65,6 +65,13 @@
 
 #define X86_TABLE_EMPTY_KEY 1
 
+// Every translated block starts with a header: 8 bytes holding its key (the table's, or
+// X86_TABLE_EMPTY_KEY once the block is evicted), then padding; its code, the block's entry,
+// follows. Each indirect branch site has a cell of its own, 8 bytes away from any code, that
+// points to the header of the block the site last went to; the site checks that header's key
+// before probing the table (shadow_emit.c, emit_indirect_jump).
+#define X86_BLOCK_HEADER_BYTES 16
+
 // Size and field offsets of X86BlockEntry (16 bytes).
 #define X86_ENTRY_KEY 0
 #define X86_ENTRY_SHADOW 8

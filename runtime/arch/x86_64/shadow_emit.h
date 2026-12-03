@@ -60,7 +60,7 @@ _Static_assert(offsetof(X86ThreadState, saved_xmm) == X86_SAVED_XMM, "X86_SAVED_
 
 // Bump whenever the code the translator emits for the same request changes: translations saved
 // to disk (engine/shadow/x86_64_image.c) are only reused by the same translator.
-#define X86_TRANSLATOR_VERSION 4
+#define X86_TRANSLATOR_VERSION 5
 
 typedef struct {
     const unsigned char *bytes; // Guest bytes starting at guest_rip
@@ -76,30 +76,38 @@ typedef struct {
     // The address of 8 bytes holding the lookup table's address (shadow_abi.h), for the inline
     // probe of indirect branches. Like the trampolines, it lies in the block's bank.
     uintptr_t table_slot;
+    // The block's indirect branch cells (shadow_abi.h): the i-th is the 8 bytes just below
+    // cell_top - 8 * i, at most X86_MAX_BLOCK_CELLS of them. The caller points each one it uses
+    // to an empty header before the block runs.
+    uintptr_t cell_top;
     // X86InsnAction for each X86InsnClass (arch/x86_64/insn_policy.h); NULL runs every instruction.
     const uint8_t *insn_actions;
     int immutable;              // Non-zero for read-only RX code (allows direct jump patching)
 } X86TranslateRequest;
 
-enum { X86_MAX_BLOCK_EXITS = 4 };
+// The most a block's translation takes: its code (header and literals included) and its cells.
+enum { X86_MAX_BLOCK_BYTES = 16384, X86_MAX_BLOCK_EXITS = 4, X86_MAX_BLOCK_CELLS = X86_MAX_BLOCK_EXITS + 1 };
 
 // A branch out of the block to a known guest address.
 typedef struct {
     uint64_t target_rip;
-    // For an immutable block: the offset in the block of the `jmp rel32` that
+    // For an immutable block: the offset from the block's entry of the `jmp rel32` that
     // x86_64_shadow_resolve_direct patches to reach the target's translation directly.
     size_t patch_offset;
     int patchable;
 } X86BlockExit;
 
 typedef struct {
-    unsigned char *code;        // Emitted x86-64 shadow block (caller frees)
+    // Emitted x86-64 shadow block (caller frees): its header (X86_BLOCK_HEADER_BYTES), then the
+    // code its entry starts.
+    unsigned char *code;
     size_t code_bytes;
     size_t guest_bytes;         // Guest byte span covered [guest_rip, guest_rip + guest_bytes)
     X86BlockExit exits[X86_MAX_BLOCK_EXITS];
     size_t exit_count;
     // When the block ends in a call: the address the callee returns to; otherwise 0.
     uint64_t return_rip;
+    size_t cell_count; // how many of the request's cells the block uses
 } X86TranslateResult;
 
 // Assembly entrypoints in shadow_entry.S

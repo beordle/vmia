@@ -31,6 +31,7 @@ static struct {
 
     unsigned char *banks[X86_MAX_BANKS];
     size_t bank_used[X86_MAX_BANKS];
+    size_t bank_cells[X86_MAX_BANKS]; // bytes of cells at the bank's end
     size_t bank_count;
 
     X86Block *buckets[X86_BLOCK_BUCKETS];
@@ -70,26 +71,44 @@ static void write_stubs(unsigned char *bank) {
     }
     const uintptr_t table = (uintptr_t)x86_shadow_table;
     memcpy(bank + X86_BANK_TABLE_SLOT, &table, sizeof(table));
+    const uint64_t empty = X86_TABLE_EMPTY_KEY;
+    memcpy(bank + X86_BANK_EMPTY_HEADER, &empty, sizeof(empty));
+}
+
+// Points cells to the bank's empty header, which no key matches.
+static void empty_cells(unsigned char *bank, size_t from, size_t to) {
+    const uintptr_t empty = (uintptr_t)bank + X86_BANK_EMPTY_HEADER;
+    for (size_t at = from; at < to; at += 8) memcpy(bank + at, &empty, sizeof(empty));
+}
+
+// Whether the bank has room for `code` more bytes of code and `cells` more bytes of cells.
+static int bank_fits(size_t index, size_t code, size_t cells) {
+    return engine.bank_used[index] + code + X86_BANK_CELL_GAP + engine.bank_cells[index] + cells <= X86_BANK_BYTES;
 }
 
 static uintptr_t stub(const unsigned char *bank, size_t which) { return (uintptr_t)bank + which * X86_STUB_BYTES; }
 
-int x86_shadow_adopt_bank(unsigned char *bank, size_t used) {
-    if (engine.bank_count >= X86_MAX_BANKS || used < X86_BANK_HEADER_BYTES || used > X86_BANK_BYTES) return -1;
-    write_stubs(bank);
-    engine.banks[engine.bank_count] = bank;
-    engine.bank_used[engine.bank_count] = used;
+int x86_shadow_adopt_bank(const X86BankUse *use) {
+    if (engine.bank_count >= X86_MAX_BANKS || use->code_bytes < X86_BANK_HEADER_BYTES || use->cell_bytes % 8 ||
+        use->code_bytes > X86_BANK_BYTES - X86_BANK_CELL_GAP ||
+        use->cell_bytes > X86_BANK_BYTES - X86_BANK_CELL_GAP - use->code_bytes)
+        return -1;
+    write_stubs(use->base);
+    empty_cells(use->base, X86_BANK_BYTES - use->cell_bytes, X86_BANK_BYTES);
+    engine.banks[engine.bank_count] = use->base;
+    engine.bank_used[engine.bank_count] = use->code_bytes;
+    engine.bank_cells[engine.bank_count] = use->cell_bytes;
     ++engine.bank_count;
-    engine.stats.shadow_bytes_used += used;
+    engine.stats.shadow_bytes_used += use->code_bytes + use->cell_bytes;
     return 0;
 }
 
 size_t x86_shadow_bank_count(void) { return engine.bank_count; }
 
-unsigned char *x86_shadow_bank(size_t index, size_t *used) {
-    if (index >= engine.bank_count) return NULL;
-    *used = engine.bank_used[index];
-    return engine.banks[index];
+int x86_shadow_bank(size_t index, X86BankUse *use) {
+    if (index >= engine.bank_count) return -1;
+    *use = (X86BankUse){engine.banks[index], engine.bank_used[index], engine.bank_cells[index]};
+    return 0;
 }
 
 unsigned char *x86_shadow_open_bank(uintptr_t hint_addr) {
@@ -105,12 +124,12 @@ unsigned char *x86_shadow_open_bank(uintptr_t hint_addr) {
     }
     if (!mem) mem = engine.host.allocate_code(0, X86_BANK_BYTES);
     if (!mem) return NULL;
-    return x86_shadow_adopt_bank(mem, X86_BANK_HEADER_BYTES) ? NULL : mem;
+    return x86_shadow_adopt_bank(&(X86BankUse){.base = mem, .code_bytes = X86_BANK_HEADER_BYTES}) ? NULL : mem;
 }
 
 static unsigned char *reserve_shadow_space(size_t bytes, uintptr_t hint_addr) {
     size_t aligned = (bytes + 15u) & ~(size_t)15u;
-    if (engine.bank_count == 0 || engine.bank_used[engine.bank_count - 1] + aligned > X86_BANK_BYTES) {
+    if (engine.bank_count == 0 || !bank_fits(engine.bank_count - 1, aligned, 0)) {
         if (!x86_shadow_open_bank(hint_addr)) return NULL;
     }
     size_t idx = engine.bank_count - 1;
@@ -277,7 +296,7 @@ X86Block *x86_shadow_translate(uint64_t guest_rip, X86TranslateResult *info) {
 
     // Reserve a preliminary shadow address by checking current bank head (we need exact shadow_base
     // BEFORE emitting RIP-relative disp32 and direct jmp patch sites!).
-    if (engine.bank_count == 0 || engine.bank_used[engine.bank_count - 1] + 16384 > X86_BANK_BYTES) {
+    if (engine.bank_count == 0 || !bank_fits(engine.bank_count - 1, X86_MAX_BLOCK_BYTES, 8 * X86_MAX_BLOCK_CELLS)) {
         if (!x86_shadow_open_bank((uintptr_t)guest_rip)) return NULL;
     }
     size_t bank_idx = engine.bank_count - 1;
@@ -292,6 +311,7 @@ X86Block *x86_shadow_translate(uint64_t guest_rip, X86TranslateResult *info) {
         .syscall_tramp = stub(bank, X86_STUB_SYSCALL),
         .trap_tramp = stub(bank, X86_STUB_TRAP),
         .table_slot = (uintptr_t)bank + X86_BANK_TABLE_SLOT,
+        .cell_top = (uintptr_t)bank + X86_BANK_BYTES - engine.bank_cells[bank_idx],
         .insn_actions = engine.host.policy.actions,
         .immutable = immutable,
     };
@@ -305,6 +325,11 @@ X86Block *x86_shadow_translate(uint64_t guest_rip, X86TranslateResult *info) {
         free(res.code);
         return NULL;
     }
+    size_t cell_bytes = 8 * res.cell_count;
+    empty_cells(bank, X86_BANK_BYTES - engine.bank_cells[bank_idx] - cell_bytes,
+                X86_BANK_BYTES - engine.bank_cells[bank_idx]);
+    engine.bank_cells[bank_idx] += cell_bytes;
+    engine.stats.shadow_bytes_used += cell_bytes;
     memcpy(actual, res.code, res.code_bytes);
     free(res.code);
     res.code = NULL;
@@ -317,7 +342,8 @@ X86Block *x86_shadow_translate(uint64_t guest_rip, X86TranslateResult *info) {
             watch_page_locked(p);
     }
 
-    X86Block *b = record_block(guest_rip, res.guest_bytes, (uintptr_t)actual, res.code_bytes, immutable);
+    X86Block *b = record_block(guest_rip, res.guest_bytes, (uintptr_t)actual + X86_BLOCK_HEADER_BYTES,
+                               res.code_bytes, immutable);
     if (b) ++engine.stats.blocks_translated;
     return b;
 }
@@ -439,6 +465,9 @@ static void invalidate_range_locked(uint64_t start, uint64_t size) {
             uint64_t b_end = b->guest_rip + b->guest_bytes;
             if (b->guest_rip < end && b_end > start) {
                 evict_table_slot(b->guest_rip);
+                // Cells that point to the block miss from now on.
+                __atomic_store_n((uint64_t *)(b->shadow_pc - X86_BLOCK_HEADER_BYTES), (uint64_t)X86_TABLE_EMPTY_KEY,
+                                 __ATOMIC_RELEASE);
                 size_t bkt = block_bucket(b->guest_rip);
                 X86Block **bslot = &engine.buckets[bkt];
                 while (*bslot && *bslot != b) bslot = &(*bslot)->next_bucket;
@@ -504,8 +533,10 @@ void x86_shadow_reset_all(void) {
     engine.watched_count = 0;
     engine.min_block_rip = 0;
     engine.max_block_end = 0;
-    for (size_t i = 0; i < engine.bank_count; ++i)
+    for (size_t i = 0; i < engine.bank_count; ++i) {
         engine.bank_used[i] = X86_BANK_HEADER_BYTES;
+        engine.bank_cells[i] = 0;
+    }
     engine.stats.shadow_bytes_used = engine.bank_count * X86_BANK_HEADER_BYTES;
     kernel_mutex_unlock(&engine.lock);
 }

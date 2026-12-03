@@ -103,6 +103,18 @@ static void emit_return(unsigned char *code, int value) { // mov eax, value; ret
     code[5] = 0xc3;
 }
 
+// Every call to generated code goes through this one call site, and each version of the code is
+// called a few times, so that a translator that remembers where a site last went has done so
+// before the code changes. Returns what the code returned, or -1 when the calls disagree.
+__attribute__((noinline)) static int call_once(Generated run) { return run(); }
+
+static int call_generated(Generated run) {
+    int first = call_once(run);
+    for (int i = 0; i < 3; ++i)
+        if (call_once(run) != first) return -1;
+    return first;
+}
+
 static void check_code(void) {
     size_t page = 4096;
     unsigned char *rwx = mmap(NULL, page, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -110,9 +122,9 @@ static void check_code(void) {
     if (rwx != MAP_FAILED) {
         Generated run = (Generated)(uintptr_t)rwx;
         emit_return(rwx, 11);
-        int first = run();
+        int first = call_generated(run);
         emit_return(rwx, 22);
-        int second = run();
+        int second = call_generated(run);
         report("code-rwx", first == 11 && second == 22, "a rewritten page ran its old code");
         munmap(rwx, page);
     }
@@ -121,10 +133,10 @@ static void check_code(void) {
     if (flip == MAP_FAILED) return;
     Generated run = (Generated)(uintptr_t)flip;
     emit_return(flip, 33);
-    int ok = mprotect(flip, page, PROT_READ | PROT_EXEC) == 0 && run() == 33;
+    int ok = mprotect(flip, page, PROT_READ | PROT_EXEC) == 0 && call_generated(run) == 33;
     ok = ok && mprotect(flip, page, PROT_READ | PROT_WRITE) == 0;
     if (ok) emit_return(flip, 44);
-    ok = ok && mprotect(flip, page, PROT_READ | PROT_EXEC) == 0 && run() == 44;
+    ok = ok && mprotect(flip, page, PROT_READ | PROT_EXEC) == 0 && call_generated(run) == 44;
     report("code-wx", ok, "a page made executable again ran its old code");
     munmap(flip, page);
 }

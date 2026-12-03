@@ -10,9 +10,14 @@ enum {
     X86_BANK_BYTES = 64u << 20, // one read-write-execute code bank
     X86_PAGE_SIZE = 4096,
     // Each bank starts with a stub per trampoline (`jmp [rip]` and its target), and blocks reach
-    // the trampolines through them; the lookup table's address follows them. So what a block
-    // contains depends on the bank's address and the guest's, not on where the host loaded the
-    // engine: a cached image stays valid.
+    // the trampolines through them; the lookup table's address follows them, then an empty block
+    // header for cells that point to no block yet. So what a block contains depends on the bank's
+    // address and the guest's, not on where the host loaded the engine: a cached image stays
+    // valid.
+    //
+    // Blocks fill the bank upwards from its header; indirect branch cells (shadow_abi.h) fill it
+    // downwards from its end, at least a page away from any code, so that updating a cell never
+    // looks like a write to code the CPU is running.
     X86_STUB_INDIRECT = 0,
     X86_STUB_DIRECT,
     X86_STUB_SYSCALL,
@@ -20,14 +25,16 @@ enum {
     X86_STUB_COUNT,
     X86_STUB_BYTES = 16,
     X86_BANK_TABLE_SLOT = X86_STUB_COUNT * X86_STUB_BYTES,
-    X86_BANK_HEADER_BYTES = X86_BANK_TABLE_SLOT + 16,
+    X86_BANK_EMPTY_HEADER = X86_BANK_TABLE_SLOT + 8,
+    X86_BANK_HEADER_BYTES = X86_BANK_EMPTY_HEADER + 8,
+    X86_BANK_CELL_GAP = X86_PAGE_SIZE,
 };
 
 typedef struct X86Block {
     uint64_t guest_rip;
     size_t guest_bytes;
-    uintptr_t shadow_pc;
-    size_t code_bytes;
+    uintptr_t shadow_pc; // the entry; the block's code starts X86_BLOCK_HEADER_BYTES before it
+    size_t code_bytes;   // its header included
     int immutable;
     struct X86Block *next_bucket;
     struct X86Block *next_all;
@@ -60,13 +67,20 @@ const X86DirectPatch *x86_shadow_patches(void);
 const X86Block *x86_shadow_blocks(void);
 
 // Banks. New blocks go into the last one, the current bank.
+typedef struct {
+    unsigned char *base;
+    size_t code_bytes; // [base, base + code_bytes): the header and blocks
+    size_t cell_bytes; // [base + X86_BANK_BYTES - cell_bytes, base + X86_BANK_BYTES): cells
+} X86BankUse;
+
 size_t x86_shadow_bank_count(void);
-unsigned char *x86_shadow_bank(size_t index, size_t *used);
+int x86_shadow_bank(size_t index, X86BankUse *use);
 // Makes a new, empty bank current, preferably near `hint`. Returns it, or NULL.
 unsigned char *x86_shadow_open_bank(uintptr_t hint);
-// Makes `bank` (X86_BANK_BYTES from host.allocate_code) the current bank, with `used` bytes
-// already holding code; rewrites its trampoline stubs.
-int x86_shadow_adopt_bank(unsigned char *bank, size_t used);
+// Makes use->base (X86_BANK_BYTES from host.allocate_code) the current bank, with
+// use->code_bytes already holding code and use->cell_bytes of cells; rewrites its header and
+// empties the cells.
+int x86_shadow_adopt_bank(const X86BankUse *use);
 
 X86ShadowStats *x86_shadow_stats_mut(void);
 

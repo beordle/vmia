@@ -7,7 +7,6 @@
 
 enum {
     X86_MAX_BLOCK_INSNS = 64,
-    X86_MAX_BLOCK_BYTES = 16384,
     // Room kept for the block's exit stubs: up to X86_MAX_BLOCK_EXITS, each with an inline table
     // probe when the block is mutable.
     X86_BLOCK_TAIL_BYTES = 1024,
@@ -296,6 +295,8 @@ typedef struct {
     uintptr_t syscall_tramp;
     uintptr_t trap_tramp;
     uintptr_t table_slot;
+    uintptr_t cell_top;
+    size_t cell_count;
     int immutable;
     int overflow;
     // 8-byte constants the block reads RIP-relative, placed after its code: where each disp32 is
@@ -428,20 +429,53 @@ static void emit_literals(X86Emit *e) {
 // red zone, relative to the guest's RSP after the branch (as after a `call` or `ret`).
 enum { STAGE_RAX = -136, STAGE_RCX = -144, STAGE_RDX = -152, STAGE_TARGET = -160 };
 
+// Emit: <op> reg, [rip + target] (opcode 0x8b loads, 0x89 stores; 64-bit).
+static void emit_rip_mem(X86Emit *e, uint8_t opcode, unsigned reg, uintptr_t target) {
+    int64_t disp = (int64_t)target - (int64_t)(e->shadow_base + e->len + 7);
+    if (disp < INT32_MIN || disp > INT32_MAX) e->overflow = 1;
+    eb(e, 0x48u | ((reg >> 3) << 2));
+    eb(e, opcode);
+    eb(e, 0x05u | ((reg & 7u) << 3));
+    eu32(e, (uint32_t)(int32_t)disp);
+}
+
+// Emit: jrcxz <label placed later>; returns where its rel8 goes, for patch_rel8.
+static size_t emit_jrcxz(X86Emit *e) {
+    eb(e, 0xe3u);
+    eb(e, 0);
+    return e->len - 1;
+}
+
+static void patch_rel8(X86Emit *e, size_t at) {
+    size_t distance = e->len - (at + 1);
+    if (distance > 127) e->overflow = 1;
+    else if (!e->overflow) e->buf[at] = (uint8_t)distance;
+}
+
 // Jumps to the translation of the guest RIP in rax. Entry contract, which the code before it sets
 // up: rax = guest target RIP, guest rax at [rsp + STAGE_RAX]; every other register, RSP and RFLAGS
 // are the guest's.
 //
-// The lookup table (shadow_abi.h) is probed inline, with instructions that leave RFLAGS alone and
-// with the table's address read from the bank: a hit costs about twenty instructions and touches
-// neither the thread state nor the host stack. A miss goes to the dispatcher
-// (x86_64_shadow_dispatch_indirect), which translates the target and publishes it in the table.
+// Two lookups, inline and with instructions that leave RFLAGS alone (keys compare with `lea` and
+// `jrcxz`, shadow_abi.h): first the site's cell, the header of the block the site last went to;
+// then the lookup table, whose address the bank holds, and a hit there becomes the cell's new
+// block. Neither touches the thread state or the host stack. A miss in both goes to the
+// dispatcher (x86_64_shadow_dispatch_indirect), which translates the target and publishes it in
+// the table.
 static void emit_indirect_jump(X86Emit *e) {
+    if (e->cell_count == X86_MAX_BLOCK_CELLS) {
+        e->overflow = 1;
+        return;
+    }
+    uintptr_t cell = e->cell_top - 8 * ++e->cell_count;
     emit_save_reg_redzone(e, 1, STAGE_RCX);
     emit_save_reg_redzone(e, 2, STAGE_RDX);
-    int64_t slot = (int64_t)e->table_slot - (int64_t)(e->shadow_base + e->len + 7);
-    if (slot < INT32_MIN || slot > INT32_MAX) e->overflow = 1;
-    eb(e, 0x48u); eb(e, 0x8bu); eb(e, 0x15u); eu32(e, (uint32_t)(int32_t)slot); // mov rdx, [rip + slot]
+    emit_rip_mem(e, 0x8bu, 2, cell);                   // rdx = the cell's block header
+    eb(e, 0x48u); eb(e, 0x8bu); eb(e, 0x0au);          // mov rcx, [rdx]: its key
+    eb(e, 0x48u); eb(e, 0x8du); eb(e, 0x0cu); eb(e, 0x01u); // lea rcx, [rcx + rax]: 0 on a match
+    size_t cell_hit = emit_jrcxz(e);
+
+    emit_rip_mem(e, 0x8bu, 2, e->table_slot);          // rdx = table
     eb(e, 0x89u); eb(e, 0xc1u);                        // mov ecx, eax
     eb(e, 0x0fu); eb(e, 0xc9u);                        // bswap ecx
     eb(e, 0x0fu); eb(e, 0xb7u); eb(e, 0xc9u);          // movzx ecx, cx
@@ -450,10 +484,8 @@ static void emit_indirect_jump(X86Emit *e) {
     eb(e, 0x8du); eb(e, 0x0cu); eb(e, 0x09u);          // lea ecx, [rcx + rcx]
     eb(e, 0x48u); eb(e, 0x8du); eb(e, 0x14u); eb(e, 0xcau); // lea rdx, [rdx + rcx * 8]: the entry
     eb(e, 0x48u); eb(e, 0x8bu); eb(e, 0x0au);          // mov rcx, [rdx + X86_ENTRY_KEY]
-    eb(e, 0x48u); eb(e, 0x8du); eb(e, 0x0cu); eb(e, 0x01u); // lea rcx, [rcx + rax]: 0 on a match
-    eb(e, 0xe3u);                                      // jrcxz hit
-    size_t hit_rel = e->len;
-    eb(e, 0);
+    eb(e, 0x48u); eb(e, 0x8du); eb(e, 0x0cu); eb(e, 0x01u); // lea rcx, [rcx + rax]
+    size_t table_hit = emit_jrcxz(e);
 
     // Miss: the dispatcher's entry contract (rdx = state, scratch0/1 = guest rax/rdx).
     emit_load_teb_state(e, 2);
@@ -464,12 +496,18 @@ static void emit_indirect_jump(X86Emit *e) {
     emit_load_reg_redzone(e, 1, STAGE_RCX);
     emit_jmp_abs_via_disp_tramp(e, e->indirect_tramp);
 
-    size_t distance = e->len - (hit_rel + 1);
-    if (distance > 127) e->overflow = 1;
-    else if (!e->overflow) e->buf[hit_rel] = (uint8_t)distance;
-    // Hit: restore the guest's rax, rcx and rdx and jump through the staged target.
-    emit_load_mem_disp8(e, 0, 2, X86_ENTRY_SHADOW);
-    emit_save_reg_redzone(e, 0, STAGE_TARGET);
+    // Table hit: the cell takes the entry's block (one 8-byte store, so other threads see the old
+    // header or the new one).
+    patch_rel8(e, table_hit);
+    emit_load_mem_disp8(e, 2, 2, X86_ENTRY_SHADOW);    // rdx = the block's entry
+    eb(e, 0x48u); eb(e, 0x8du); eb(e, 0x52u); eb(e, (uint8_t)-X86_BLOCK_HEADER_BYTES); // lea rdx, [rdx - 16]
+    emit_rip_mem(e, 0x89u, 2, cell);
+
+    // Hit: rdx = the block's header. Restore the guest's rax, rcx and rdx and jump to the entry
+    // through a slot on the stack.
+    patch_rel8(e, cell_hit);
+    eb(e, 0x48u); eb(e, 0x8du); eb(e, 0x52u); eb(e, X86_BLOCK_HEADER_BYTES); // lea rdx, [rdx + 16]
+    emit_save_reg_redzone(e, 2, STAGE_TARGET);
     emit_load_reg_redzone(e, 0, STAGE_RAX);
     emit_load_reg_redzone(e, 1, STAGE_RCX);
     emit_load_reg_redzone(e, 2, STAGE_RDX);
@@ -765,9 +803,14 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
         .syscall_tramp = req->syscall_tramp,
         .trap_tramp = req->trap_tramp,
         .table_slot = req->table_slot,
+        .cell_top = req->cell_top,
         .immutable = req->immutable,
         .overflow = 0,
     };
+
+    // The block's header (shadow_abi.h): its key, then padding up to the entry.
+    eu64(&e, x86_table_key(req->guest_rip));
+    while (e.len < X86_BLOCK_HEADER_BYTES) eb(&e, 0xccu);
 
     DirectExit exits[X86_MAX_BLOCK_EXITS];
     size_t exit_count = 0;
@@ -949,9 +992,11 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
         .guest_bytes = pos,
         .exit_count = exit_count,
         .return_rip = return_rip,
+        .cell_count = e.cell_count,
     };
     for (size_t i = 0; i < exit_count; ++i)
-        out->exits[i] = (X86BlockExit){.target_rip = exits[i].target_rip, .patch_offset = exits[i].jmp_pos,
+        out->exits[i] = (X86BlockExit){.target_rip = exits[i].target_rip,
+                                       .patch_offset = exits[i].jmp_pos - X86_BLOCK_HEADER_BYTES,
                                        .patchable = req->immutable};
     return 0;
 }
