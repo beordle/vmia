@@ -1421,6 +1421,10 @@ int main(int argc, char **argv) {
         return 2;
     }
     linux_trace_set_mask(linux_trace_parse_env(getenv("ELFRUN_TRACE")));
+    // Who the guest's first process is (--user), and whether execve honors set-ID bits; a restore
+    // takes both from its snapshot instead (kernel_cred_adopt).
+    if (kernel_identity_setup(getenv("ELFRUN_USER"), getenv("ELFRUN_ALLOW_SETUID")))
+        fail("ELFRUN_USER is not UID or UID:GID");
     // The window lies below every host mapping. It does not under Linux's legacy layout (an
     // unlimited stack rlimit), which maps libraries bottom-up from a third of the address space.
     if (lowest_mapping() < MM_ARENA_END) fail("the worker must be a position-independent executable loaded above the guest arena");

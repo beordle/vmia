@@ -270,7 +270,7 @@ static void drop_cache(HANDLE cache, PSID capability) {
 // process has them, and nothing else.
 enum { WORKER_ENVIRONMENT_CHARS = 1024 };
 static void worker_environment(wchar_t block[WORKER_ENVIRONMENT_CHARS]) {
-    static const wchar_t *const names[] = {L"ELFRUN_FAKEROOT", L"ELFRUN_TRACE"};
+    static const wchar_t *const names[] = {L"ELFRUN_TRACE"};
     size_t used = 0;
     for (size_t index = 0; index < sizeof(names) / sizeof(*names); ++index) {
         wchar_t value[256];
@@ -565,6 +565,7 @@ static void close_request(RunRequest *request) {
     free((char *)worker->cpu);
     free((char *)worker->engine);
     free((char *)worker->insn_policy);
+    free((char *)worker->user);
     free(request->interpreter_path);
     free(request->replacement_path);
     list_free(&request->arguments);
@@ -573,7 +574,7 @@ static void close_request(RunRequest *request) {
 
 static const char USAGE[] =
     "usage: elfrun run [--network] [--egress SETTING] [--cpu=BASELINE] [--engine aot|shadow]\n"
-    "                  [--insn-policy POLICY] [--rootfs PACK [--rootfs-writable]]\n"
+    "                  [--insn-policy POLICY] [--rootfs PACK [--rootfs-writable]] [--user UID[:GID]] [--allow-setuid]\n"
     "                  [--interp GUEST_PATH HOST_ELF] [--argv0 NAME] [--exec GUEST_PATH HOST_ELF] [--env-clear]\n"
     "                  [--env NAME[=VALUE]]... [--mount /GUEST=HOST_DIR[:ro]] [--trace[=CATEGORIES]] [--stats]\n"
     "                  ELF [ARG...]\n"
@@ -590,7 +591,25 @@ static const char USAGE[] =
     "guest reaches it. --insn-policy says what the guest's CPUID, RDTSC, RDTSCP, RDRAND, RDSEED and XGETBV\n"
     "do, for example cpuid=emulate,rdtsc=emulate,rdrand=forbid.\n"
     "--rootfs-writable lets the guest change the rootfs: the changes stay in memory, over the pack,\n"
-    "and are gone when the guest exits.\n";
+    "and are gone when the guest exits.\n"
+    "--user runs the guest as UID (and GID, by default the same) instead of root, and is the owner of the\n"
+    "host's files that record none (%ELFRUN_USER% by default); --allow-setuid lets execve honor set-user-ID\n"
+    "and set-group-ID bits (%ELFRUN_ALLOW_SETUID%=1 by default).\n";
+
+// The identity options' defaults, from this process's environment: ELFRUN_USER and
+// ELFRUN_ALLOW_SETUID, as the Linux and macOS workers read them. Returns 0, or the status to exit
+// with.
+static int identity_from_environment(WindowsWorkerOptions *worker) {
+    wchar_t value[64];
+    DWORD length;
+    if (!worker->user && (length = GetEnvironmentVariableW(L"ELFRUN_USER", value, 64)) && length < 64 &&
+        !(worker->user = windows_utf8_from_wide(value)))
+        return report("ELFRUN_USER has no UTF-8 form", ERROR_NO_UNICODE_TRANSLATION);
+    if (!worker->allow_setuid && (length = GetEnvironmentVariableW(L"ELFRUN_ALLOW_SETUID", value, 64)) &&
+        length < 64 && !wcscmp(value, L"1"))
+        worker->allow_setuid = 1;
+    return 0;
+}
 
 // Reads the arguments of `elfrun run` (argv[2] on) into `request`. Returns 0, or the status to
 // exit with.
@@ -617,6 +636,14 @@ static int parse_run(RunRequest *request, int argc, wchar_t **argv) {
             worker->stats = 1;
         } else if (!wcscmp(option, L"--rootfs-writable")) {
             worker->rootfs_writable = 1;
+        } else if (!wcscmp(option, L"--allow-setuid")) {
+            worker->allow_setuid = 1;
+        } else if (!wcscmp(option, L"--user")) {
+            // The worker checks the ids (kernel_identity_setup).
+            if (program == argc) error = report("option expects a value", ERROR_INVALID_PARAMETER);
+            else if (worker->user) error = report("expected one --user", ERROR_INVALID_PARAMETER);
+            else if (!(worker->user = windows_utf8_from_wide(argv[program++])))
+                error = report("user has no UTF-8 form", ERROR_NO_UNICODE_TRANSLATION);
         } else if (!wcscmp(option, L"--trace") || !wcsncmp(option, L"--trace=", 8)) {
             if (worker->trace) error = report("expected one --trace", ERROR_INVALID_PARAMETER);
             else if (!(worker->trace = option[7] ? windows_utf8_from_wide(option + 8) : _strdup("1")))
@@ -670,6 +697,7 @@ static int parse_run(RunRequest *request, int argc, wchar_t **argv) {
             error = report("unrecognized run option", ERROR_INVALID_PARAMETER);
         }
     }
+    if (!error) error = identity_from_environment(worker);
     if (!error && !clear_environment && !inherit_environment(&request->environment))
         error = report("read the caller's environment", GetLastError());
     for (size_t index = 0; !error && index < env_count; ++index)

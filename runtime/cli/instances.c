@@ -208,7 +208,7 @@ void clone_container_rootfs(const char *src_rootfs, const char *dst_rootfs) {
 }
 
 static pid_t start_instance_daemon(const char *elfrun, const char *rootfs, const char *home, const char *sock,
-                                   int detach, int writable_root, int fakeroot, const char *wayland_sock) {
+                                   int detach, int writable_root, const char *wayland_sock) {
     // Check directory readability upfront so macOS TCC errors (e.g. ~/Documents) give a clear message.
     int probe = open(rootfs, O_RDONLY | O_DIRECTORY);
     if (probe < 0) {
@@ -226,7 +226,6 @@ static pid_t start_instance_daemon(const char *elfrun, const char *rootfs, const
     if (pid == 0) {
         if (detach) setsid();
         if (writable_root) setenv("ELFRUN_WRITABLE_ROOT", "1", 1);
-        if (fakeroot) setenv("ELFRUN_FAKEROOT", "1", 1);
         if (wayland_sock && *wayland_sock) setenv("ELFRUN_WAYLAND_SOCK", wayland_sock, 1);
         int dn = open("/dev/null", O_RDWR);
         if (dn >= 0) {
@@ -285,9 +284,22 @@ void parse_volume(const char *vol, char host_out[PATH_MAX], char guest_out[PATH_
         die("volume host path is not an existing directory: %s", host);
 }
 
+// "UID" or "UID:GID", decimal ids below 2^32 - 1 (what the worker's ELFRUN_USER takes).
+static int user_is_valid(const char *text) {
+    for (int part = 0; part < 2; ++part) {
+        unsigned long long id = 0;
+        const char *start = text;
+        while (*text >= '0' && *text <= '9' && id < 0xffffffffull) id = id * 10 + (unsigned)(*text++ - '0');
+        if (text == start || id >= 0xffffffffull) return 0;
+        if (!*text) return 1;
+        if (*text++ != ':' || part) return 0;
+    }
+    return 0;
+}
+
 int cmd_run(int argc, char **argv) {
-    int interactive = 0, tty = 0, detach = 0, fakeroot = 0, display_mode = DISPLAY_NONE;
-    const char *name = NULL, *workdir = NULL, *platform = "linux/arm64", *vol = NULL;
+    int interactive = 0, tty = 0, detach = 0, display_mode = DISPLAY_NONE;
+    const char *user = "", *name = NULL, *workdir = NULL, *platform = "linux/arm64", *vol = NULL;
     char *envs[MAX_ENVS];
     int envc = 0;
 
@@ -296,7 +308,8 @@ int cmd_run(int argc, char **argv) {
         const char *arg = argv[i];
         if (strcmp(arg, "--") == 0) { ++i; break; }
         if (strcmp(arg, "--rm") == 0) { ++i; continue; }
-        if (strcmp(arg, "--fakeroot") == 0) { fakeroot = 1; ++i; continue; }
+        if (strcmp(arg, "--user") == 0 && i + 1 < argc) { user = argv[i + 1]; i += 2; continue; }
+        if (strcmp(arg, "--allow-setuid") == 0) { setenv("ELFRUN_ALLOW_SETUID", "1", 1); ++i; continue; }
         if (strcmp(arg, "--gui") == 0) { display_mode = DISPLAY_GUI; ++i; continue; }
         if (strcmp(arg, "--xvfb") == 0) { display_mode = DISPLAY_XVFB; ++i; continue; }
         if (strcmp(arg, "-d") == 0 || strcmp(arg, "--detach") == 0) { detach = 1; ++i; continue; }
@@ -315,6 +328,11 @@ int cmd_run(int argc, char **argv) {
         die("unknown run option: %s", arg);
     }
     if (i >= argc) die("usage: vmia run [OPTIONS] IMAGE [COMMAND [ARG...]]");
+    // The guest's identity (refactor/15-credentials.md): root unless --user gives one. Every
+    // worker this command starts inherits it from the environment.
+    if (*user && !user_is_valid(user)) die("--user takes UID or UID:GID, not '%s'", user);
+    if (*user) setenv("ELFRUN_USER", user, 1);
+    else unsetenv("ELFRUN_USER");
     const char *image = argv[i++];
     int cmdc = argc - i;
     char **cmdv = argv + i;
@@ -324,7 +342,7 @@ int cmd_run(int argc, char **argv) {
         die("unknown image or rootfs '%s'. Run './vmia images' or './vmia pull alpine'.", image);
 
     if (strcmp(plat, "linux/amd64") == 0)
-        return run_x64_crossover(rootfs, cmdc, cmdv, envc, envs, workdir, vol, fakeroot);
+        return run_x64_crossover(rootfs, cmdc, cmdv, envc, envs, workdir, vol);
 
     char elfrun[PATH_MAX];
     ensure_macos_elfrun(elfrun);
@@ -364,11 +382,11 @@ int cmd_run(int argc, char **argv) {
         char layer_dir[PATH_MAX];
         snprintf(layer_dir, sizeof(layer_dir), "%s/%s.rootfs", g_containers_dir, cname);
         if (!path_is_dir(layer_dir)) clone_container_rootfs(rootfs, layer_dir);
-        pid_t pid = start_instance_daemon(elfrun, layer_dir, home_dir, sock, 1, 1, fakeroot, NULL);
+        pid_t pid = start_instance_daemon(elfrun, layer_dir, home_dir, sock, 1, 1, NULL);
         FILE *f = fopen(mp, "w");
         if (!f) die("cannot write container metadata");
-        fprintf(f, "name=%s\nimage=%s\nrootfs=%s\nplatform=%s\nelfrun=%s\nhome=%s\nsock=%s\nsock_dir=%s\npid=%d\nfakeroot=%d\n",
-                cname, image, layer_dir, plat, elfrun, home_dir, sock, sock_dir, (int)pid, fakeroot);
+        fprintf(f, "name=%s\nimage=%s\nrootfs=%s\nplatform=%s\nelfrun=%s\nhome=%s\nsock=%s\nsock_dir=%s\npid=%d\nuser=%s\n",
+                cname, image, layer_dir, plat, elfrun, home_dir, sock, sock_dir, (int)pid, *user ? user : "0");
         fclose(f);
         printf("%s\n", cname);
         return 0;
@@ -407,7 +425,7 @@ int cmd_run(int argc, char **argv) {
         wl_started = 1;
     }
 
-    pid_t srv = start_instance_daemon(elfrun, layer_dir, home_dir, sock, 0, 1, fakeroot,
+    pid_t srv = start_instance_daemon(elfrun, layer_dir, home_dir, sock, 0, 1,
                                       display_mode == DISPLAY_GUI ? wl_sock : NULL);
     char *run_argv[MAX_ARGS + 4];
     run_argv[0] = elfrun;

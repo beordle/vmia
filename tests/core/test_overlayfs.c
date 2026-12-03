@@ -2,6 +2,7 @@
 // tmpfs over an image (imagefs), mounted at "/". The layers are also mounted on their own, at
 // /upper and /middle, to look at what the overlay leaves in them.
 
+#include "cred.h"
 #include "guest_calls.h"
 #include "fs/imagefs.h"
 #include "fs/kernfs.h"
@@ -399,14 +400,15 @@ static int test_not_root(void) {
 }
 
 int main(void) {
-    // The guest's user is chosen once per process (guest_effective_uid): a child runs as the
-    // default user, then this process as root.
+    // A child runs as an ordinary user (--user 1000), then this process as root, the default.
     pid_t child = fork();
-    if (!child) _exit(test_not_root());
+    if (!child) {
+        kernel_identity_configure(&(KernelIdentity){.uid = 1000, .gid = 1000});
+        _exit(test_not_root());
+    }
     int status = 0;
     CHECK(child > 0 && waitpid(child, &status, 0) == child);
     CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
-    setenv("ELFRUN_FAKEROOT", "1", 1);
     setup();
     test_merge();
     test_stat();

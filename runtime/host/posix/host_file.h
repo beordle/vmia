@@ -35,8 +35,22 @@ int host_file_open(int fd, const void *owner, const KernelBlockHooks *block, Gue
 const void *host_file_owner(const GuestFdResource *resource);
 int host_file_fd(const GuestFdResource *resource);
 
-// A host `struct stat` as Linux reports it. Files the host user owns belong to the guest user.
+// A host `struct stat` as Linux reports it. Files the host user owns belong to the standard user
+// (refactor/15-credentials.md, section 4), others to root; host_owner_apply_at adds the owner the
+// guest gave the file.
 void host_stat_to_kernel(const struct stat *host, KernelStat *out);
+
+// Owners the guest gave host files (core/owner.h), which a file records in an extended attribute:
+// for the file `name` in directory `dir` (not following a symbolic link with `nofollow`), or for
+// the open file `dir` itself with name ".".
+//   host_owner_apply_at: what *status, the host's stat of the file, says once its record applies.
+//   host_owner_chown_at: the file's owner, group and mode (07777) become these (KernelFsOps.chown).
+//   host_owner_chmod_at: the file's mode changed to `mode`; its record follows.
+// ELFRUN_TEST_HOOKS=owner-unsupported makes the host keep no records, as a file system without
+// extended attributes.
+void host_owner_apply_at(int dir, const char *name, int nofollow, KernelStat *status);
+int host_owner_chown_at(int dir, const char *name, int nofollow, uint32_t uid, uint32_t gid, uint32_t mode);
+void host_owner_chmod_at(int dir, const char *name, int nofollow, uint32_t mode);
 
 // A host `struct statvfs` as Linux's statfs reports it.
 void host_statfs_to_kernel(const struct statvfs *host, KernelStatfs *out);

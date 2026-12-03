@@ -16,6 +16,7 @@
 #include "unix_message.h"
 #include "../abi/guest_abi.h"
 #include "../core/errno_map.h"
+#include "../core/sys_cred.h"
 #include "../core/exec_hooks.h"
 #include "../core/futex.h"
 #include "../core/host_sync.h"
@@ -66,7 +67,6 @@ static struct {
     DarwinGuestExec exec;
     pthread_mutex_t *lock;
     uint64_t rlimits[16][2];
-    uint64_t cap_effective, cap_permitted, cap_inheritable;
     pid_t initial_pid;
 } task;
 static GuestSockets sockets;
@@ -588,10 +588,6 @@ int darwin_guest_init(GuestMemory *memory, int broker, int in_instance, DarwinGu
         task.rlimits[i][0] = task.rlimits[i][1] = UINT64_MAX;
     task.rlimits[3][0] = memory->stack.size;
     task.rlimits[7][0] = task.rlimits[7][1] = GUEST_FD_LIMIT;
-    uint64_t init_caps = guest_effective_uid() == 0u ? UINT64_C(0x1ffffffffff) : 0u;
-    task.cap_effective = init_caps;
-    task.cap_permitted = init_caps;
-    task.cap_inheritable = 0u;
     guest_fd_table_init(&task.files);
     inherit_ignored_signals();
     kernel_signal_route_all(&process);
@@ -1276,67 +1272,6 @@ static int64_t guest_getrusage(int32_t who, uint64_t addr) {
     return copy_guest_value(addr, lru, sizeof(lru), 1);
 }
 
-static int64_t guest_capget(uint64_t hdr_addr, uint64_t data_addr) {
-    enum { CAP_V1 = 0x19980330u, CAP_V2 = 0x20071026u, CAP_V3 = 0x20080522u };
-    struct { uint32_t version; int32_t pid; } hdr;
-    if (copy_guest_value(hdr_addr, &hdr, sizeof(hdr), 0)) return -LINUX_EFAULT;
-    if (!data_addr) {
-        if (hdr.version != CAP_V1 && hdr.version != CAP_V2 && hdr.version != CAP_V3) {
-            hdr.version = CAP_V3;
-            if (copy_guest_value(hdr_addr, &hdr, sizeof(hdr), 1)) return -LINUX_EFAULT;
-        }
-        return 0;
-    }
-    int words = 0;
-    if (hdr.version == CAP_V1) words = 1;
-    else if (hdr.version == CAP_V2 || hdr.version == CAP_V3) words = 2;
-    else {
-        hdr.version = CAP_V3;
-        (void)copy_guest_value(hdr_addr, &hdr, sizeof(hdr), 1);
-        return -LINUX_EINVAL;
-    }
-    if (hdr.pid < 0) return -LINUX_EINVAL;
-    if (hdr.pid != 0 && hdr.pid != getpid()) {
-        if (kill((pid_t)hdr.pid, 0) < 0) return -LINUX_ESRCH;
-    }
-    struct { uint32_t effective, permitted, inheritable; } data[2];
-    memset(data, 0, sizeof(data));
-    data[0].effective   = (uint32_t)(task.cap_effective & 0xffffffffu);
-    data[0].permitted   = (uint32_t)(task.cap_permitted & 0xffffffffu);
-    data[0].inheritable = (uint32_t)(task.cap_inheritable & 0xffffffffu);
-    data[1].effective   = (uint32_t)(task.cap_effective >> 32);
-    data[1].permitted   = (uint32_t)(task.cap_permitted >> 32);
-    data[1].inheritable = (uint32_t)(task.cap_inheritable >> 32);
-    return copy_guest_value(data_addr, data, (size_t)words * sizeof(data[0]), 1);
-}
-
-static int64_t guest_capset(uint64_t hdr_addr, uint64_t data_addr) {
-    enum { CAP_V1 = 0x19980330u, CAP_V2 = 0x20071026u, CAP_V3 = 0x20080522u };
-    struct { uint32_t version; int32_t pid; } hdr;
-    if (copy_guest_value(hdr_addr, &hdr, sizeof(hdr), 0)) return -LINUX_EFAULT;
-    int words = 0;
-    if (hdr.version == CAP_V1) words = 1;
-    else if (hdr.version == CAP_V2 || hdr.version == CAP_V3) words = 2;
-    else {
-        hdr.version = CAP_V3;
-        (void)copy_guest_value(hdr_addr, &hdr, sizeof(hdr), 1);
-        return -LINUX_EINVAL;
-    }
-    if (hdr.pid != 0 && hdr.pid != getpid()) return -LINUX_EPERM;
-    struct { uint32_t effective, permitted, inheritable; } data[2];
-    memset(data, 0, sizeof(data));
-    if (copy_guest_value(data_addr, data, (size_t)words * sizeof(data[0]), 0)) return -LINUX_EFAULT;
-    uint64_t eff = (uint64_t)data[0].effective | ((uint64_t)data[1].effective << 32);
-    uint64_t prm = (uint64_t)data[0].permitted | ((uint64_t)data[1].permitted << 32);
-    uint64_t inh = (uint64_t)data[0].inheritable | ((uint64_t)data[1].inheritable << 32);
-    // Cannot add bits to permitted beyond current permitted, nor effective beyond new permitted.
-    if ((prm & ~task.cap_permitted) || (eff & ~prm)) return -LINUX_EPERM;
-    task.cap_effective = eff;
-    task.cap_permitted = prm;
-    task.cap_inheritable = inh;
-    return 0;
-}
-
 // futex, its waiters known by tid, so that a signal for one interrupts its wait (darwin_guest_kick).
 static int64_t futex_guest(KernelTask *caller, const uint64_t args[6]) {
     DarwinGuestThread *thread = darwin_guest_thread_current();
@@ -1364,8 +1299,6 @@ static int64_t operation(KernelTask *kernel_task, GuestOperation op, const uint6
     case GUEST_CLOCK_NANOSLEEP: return guest_clock_nanosleep(args[0], args[1], args[2], args[3]);
     case GUEST_MSYNC: return guest_msync(args[0], args[1], args[2]);
     case GUEST_GETRUSAGE: return guest_getrusage((int32_t)args[0], args[1]);
-    case GUEST_CAPGET: return guest_capget(args[0], args[1]);
-    case GUEST_CAPSET: return guest_capset(args[0], args[1]);
     case GUEST_FUTEX: return futex_guest(kernel_task, args);
     case GUEST_YIELD:
         exec_host_block();
@@ -1450,7 +1383,8 @@ static int64_t operation(KernelTask *kernel_task, GuestOperation op, const uint6
             uint64_t lim[2];
             if (copy_guest_value(args[2], lim, sizeof(lim), 0)) return -LINUX_EFAULT;
             if (lim[0] > lim[1]) return -LINUX_EINVAL;
-            if (lim[1] > task.rlimits[res][1] && guest_effective_uid() != 0u) return -LINUX_EPERM;
+            if (lim[1] > task.rlimits[res][1] && !kernel_cred_capable(kernel_cred_current(), KERNEL_CAP_SYS_RESOURCE))
+                return -LINUX_EPERM;
             task.rlimits[res][0] = lim[0];
             task.rlimits[res][1] = lim[1];
             if (res == 7) { // RLIMIT_NOFILE

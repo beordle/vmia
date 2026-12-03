@@ -47,6 +47,10 @@ typedef struct {
     // (x86_shadow_configure, engine/shadow/x86_64.h); NULL: the defaults.
     const char *engine;
     const char *insn_policy;
+    // The guest's identity (refactor/15-credentials.md): "UID" or "UID:GID" as --user takes it;
+    // NULL: root. And whether execve honors set-ID bits (--allow-setuid).
+    const char *user;
+    int allow_setuid;
     // The directory of the content cache (windows/content_cache.h), opened by the launcher;
     // INVALID_HANDLE_VALUE: no cache.
     HANDLE cache;

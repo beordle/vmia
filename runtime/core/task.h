@@ -9,6 +9,7 @@
 // Workers embed a KernelTask in their own thread object, which finds its way back from it, and
 // keep one KernelProcess per guest process; a fork child has the copies the host's fork made.
 
+#include "cred.h"
 #include "guest.h"
 #include "host.h"
 #include "kernel_lock.h"
@@ -102,6 +103,13 @@ typedef struct KernelTask {
     unsigned locks_held;
     unsigned locks_slept;
     unsigned block_depth;
+    // The thread's credentials (core/sys_cred.h): its own copy of what its process table record
+    // holds, which only it changes (kernel_cred_commit). `has_cred` is 0 in a task no one gave
+    // any, which then has the instance's initial ones (kernel_task_cred).
+    KernelCredentials cred;
+    int has_cred;
+    // The program the last execve started runs in secure mode (AT_SECURE: a set-ID program).
+    int secure_exec;
 } KernelTask;
 
 // The task whose system call this host thread runs (Linux's `current`): set as each call enters

@@ -23,14 +23,15 @@ static void put64(unsigned char *at, uint64_t value) {
     for (int i = 0; i < 8; ++i) at[i] = (unsigned char)(value >> (8 * i));
 }
 
-// An ELFROOT1 or ELFROOT2 image of `items`, in the order given (malloc'ed).
+// An ELFROOT1, ELFROOT2 or ELFROOT3 image of `items`, in the order given (malloc'ed). ELFROOT3
+// records give item i the owner 1000 + i and the group 2000 + i.
 static unsigned char *build(int version, const Item *items, size_t count, size_t *size) {
-    size_t record = version == 1 ? 24 : 32, pool = 24 + count * record, data = pool;
+    size_t record = version == 1 ? 24 : version == 2 ? 32 : 40, pool = 24 + count * record, data = pool;
     for (size_t i = 0; i < count; ++i) data += strlen(items[i].path) + 1;
     size_t end = data;
     for (size_t i = 0; i < count; ++i) end += items[i].data ? strlen(items[i].data) : 0;
     unsigned char *image = calloc(1, end);
-    memcpy(image, version == 1 ? "ELFROOT1" : "ELFROOT2", 8);
+    memcpy(image, version == 1 ? "ELFROOT1" : version == 2 ? "ELFROOT2" : "ELFROOT3", 8);
     put64(image + 8, count);
     put64(image + 16, data);
     for (size_t i = 0; i < count; ++i) {
@@ -39,7 +40,8 @@ static unsigned char *build(int version, const Item *items, size_t count, size_t
         put64(at, pool);
         put64(at + 8, data);
         put64(at + 16, length);
-        if (version == 2) put64(at + 24, items[i].mode);
+        if (version >= 2) put64(at + 24, items[i].mode);
+        if (version == 3) put64(at + 32, (uint64_t)(2000 + i) << 32 | (1000 + i));
         strcpy((char *)image + pool, items[i].path);
         pool += strlen(items[i].path) + 1;
         memcpy(image + data, items[i].data ? items[i].data : "", length);
@@ -409,11 +411,43 @@ static void test_elfroot1(void) {
     free(image);
 }
 
+static void test_owners(void) {
+    static const Item items[] = {{"/a", T_DIR | 0750, NULL}, {"/a/b", T_REG | 04755, "bb"}, {"/c/d", T_LNK | 0777, "x"}};
+    size_t size;
+    unsigned char *image = build(3, items, 3, &size);
+    KernelImageFs owned;
+    CHECK_EQ(kernel_imagefs_init(&owned, image, size), 0);
+    KernelStat status;
+    CHECK_EQ(kernel_imagefs_ops.stat(&owned, root, "a", 0, &status), 0);
+    CHECK_EQ(status.uid, 1000);
+    CHECK_EQ(status.gid, 2000);
+    CHECK_EQ(status.mode, T_DIR | 0750);
+    CHECK_EQ(kernel_imagefs_ops.stat(&owned, root, "a/b", 0, &status), 0);
+    CHECK_EQ(status.uid, 1001);
+    CHECK_EQ(status.gid, 2001);
+    CHECK_EQ(status.mode, T_REG | 04755);
+    CHECK_EQ(status.size, 2);
+    CHECK_EQ(kernel_imagefs_ops.stat(&owned, root, "c/d", 1, &status), 0);
+    CHECK_EQ(status.uid, 1002);
+    // A directory only the paths imply is root's.
+    CHECK_EQ(kernel_imagefs_ops.stat(&owned, root, "c", 0, &status), 0);
+    CHECK_EQ(status.uid, 0);
+    CHECK_EQ(status.gid, 0);
+    // ELFROOT2's files are root's.
+    free(image);
+    image = build(2, items, 3, &size);
+    CHECK_EQ(kernel_imagefs_init(&owned, image, size), 0);
+    CHECK_EQ(kernel_imagefs_ops.stat(&owned, root, "a/b", 0, &status), 0);
+    CHECK_EQ(status.uid, 0);
+    CHECK_EQ(status.mode, T_REG | 04755);
+    free(image);
+}
+
 static void test_malformed(void) {
     unsigned char header[32] = "ELFROOT2";
     KernelImageFs bad;
     CHECK_EQ(kernel_imagefs_init(&bad, header, 23), -LINUX_ENOEXEC);
-    CHECK_EQ(kernel_imagefs_init(&bad, "ELFROOT3" "\0\0\0\0\0\0\0\0" "\0\0\0\0\0\0\0\0", 24), -LINUX_ENOEXEC);
+    CHECK_EQ(kernel_imagefs_init(&bad, "ELFROOT9" "\0\0\0\0\0\0\0\0" "\0\0\0\0\0\0\0\0", 24), -LINUX_ENOEXEC);
     put64(header + 16, 24);
     CHECK_EQ(kernel_imagefs_init(&bad, header, 24), 0); // empty
     KernelStat status;
@@ -522,6 +556,7 @@ int main(void) {
     test_nodes();
     test_mounted();
     test_elfroot1();
+    test_owners();
     test_malformed();
     test_flips();
     free(image);

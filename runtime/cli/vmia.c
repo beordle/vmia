@@ -100,7 +100,7 @@ static void usage(void) {
             "vmia: Docker-style CLI for VMIA Linux ELF containers (zero Python, Alpine rootfs + bash)\n\n"
             "Usage:\n"
             "  vmia images\n"
-            "  vmia run [-it] [--rm] [-d] [--fakeroot] [--gui|--xvfb] [--name NAME] [-v HOST:GUEST[:ro|rw]] [-w DIR] [-e K=V] [--platform linux/arm64|linux/amd64] IMAGE [CMD...]\n"
+            "  vmia run [-it] [--rm] [-d] [--user UID[:GID]] [--allow-setuid] [--gui|--xvfb] [--name NAME] [-v HOST:GUEST[:ro|rw]] [-w DIR] [-e K=V] [--platform linux/arm64|linux/amd64] IMAGE [CMD...]\n"
             "  vmia exec [-it] [-w DIR] [-e K=V] CONTAINER CMD [ARG...]\n"
             "  vmia screenshot CONTAINER|XWD_FILE [OUT.png]\n"
             "  vmia commit CONTAINER NEW_IMAGE\n"

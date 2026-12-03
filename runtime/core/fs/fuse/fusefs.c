@@ -22,6 +22,7 @@
 #include "../../fd_events.h"
 #include "../../host_sync.h"
 #include "../../instance.h"
+#include "../../sys_cred.h"
 #include "../../task.h"
 
 #include <stdio.h>
@@ -100,7 +101,7 @@ static int64_t deadline(uint64_t seconds, uint32_t nsec) {
 // Others than the user who mounted it may not use the mount, unless allow_other (as Linux,
 // root included).
 static int allowed(const FuseFs *fs) {
-    return fs->options.allow_other || guest_effective_uid() == fs->options.user_id ? 0 : -LINUX_EACCES;
+    return fs->options.allow_other || kernel_cred_current()->fsuid == fs->options.user_id ? 0 : -LINUX_EACCES;
 }
 
 // ---- Requests -----------------------------------------------------------------------------------
@@ -741,6 +742,13 @@ static int file_chmod(void *object, uint32_t mode) {
     return setattr(file->fs, file->nodeid, &body);
 }
 
+static int file_chown(void *object, uint32_t uid, uint32_t gid, uint32_t mode) {
+    (void)mode;
+    FuseFile *file = object;
+    FuseSetattrIn body = {.valid = FATTR_UID | FATTR_GID, .uid = uid, .gid = gid};
+    return setattr(file->fs, file->nodeid, &body);
+}
+
 static int file_utimens(void *object, const KernelTimespec times[2]) {
     FuseFile *file = object;
     FuseSetattrIn body = {0};
@@ -786,6 +794,7 @@ static const KernelFileOps file_ops = {
     .statfs = file_statfs,
     .fsync = file_fsync,
     .chmod = file_chmod,
+    .chown = file_chown,
     .utimens = file_utimens,
     .close = file_close,
 };
@@ -860,28 +869,14 @@ static int open_found(FuseFs *fs, const Found *found, const char *path, uint64_t
     return 0;
 }
 
-// Whether the caller may open a file with these attributes, when the kernel checks modes.
-static int may_open(const FuseFs *fs, const FuseAttr *attr, uint64_t kflags) {
-    if (!fs->options.default_permissions) return 0;
-    unsigned access = 0;
-    if ((kflags & KOPEN_ACCMODE) != KOPEN_WRONLY) access |= KERNEL_ACCESS_READ;
-    if ((kflags & KOPEN_ACCMODE) != KOPEN_RDONLY || (kflags & KOPEN_TRUNC)) access |= KERNEL_ACCESS_WRITE;
-    return kernel_fs_permitted(attr->mode, attr->uid, attr->gid, access);
-}
-
-static int may_change(FuseFs *fs, uint64_t parent) {
-    if (!fs->options.default_permissions) return 0;
-    Found directory = {.nodeid = parent};
-    int error = fresh_attributes(fs, &directory);
-    return error ? error : kernel_fs_permitted(directory.attr.mode, directory.attr.uid, directory.attr.gid,
-                                               KERNEL_ACCESS_WRITE | KERNEL_ACCESS_EXECUTE);
-}
+// With default_permissions core/ checks every mode from the attributes (core/sys_file.c,
+// "Permissions"); without, the daemon decides, and core/ checks nothing (fuse_decides).
+static int fuse_decides(void *instance) { return !((FuseFs *)instance)->options.default_permissions; }
 
 // CREATE, or MKNOD and OPEN for a daemon without it.
 static int create(FuseFs *fs, KernelFsNode dir, const char *path, uint64_t kflags, uint32_t mode, KernelOpened *out) {
     Found parent;
     int error = walk_parent(fs, dir, path, &parent, -LINUX_EISDIR);
-    if (!error) error = may_change(fs, parent.nodeid);
     if (error) return error;
     struct {
         FuseEntryOut entry;
@@ -951,7 +946,6 @@ static int fuse_open(void *instance, KernelFsNode dir, const char *path, uint64_
     if (type == S_LNK) return -LINUX_ELOOP; // O_NOFOLLOW
     if (type == S_DIR && (kflags & KOPEN_ACCMODE) != KOPEN_RDONLY) return -LINUX_EISDIR;
     if (type != S_DIR && (kflags & KOPEN_DIRECTORY)) return -LINUX_ENOTDIR;
-    if ((error = may_open(fs, &found.attr, kflags))) return error;
     if (take_lookup(fs, &found)) {
         // The cache let go of it meanwhile: look it up again for the open file.
         if (!found.parent) return -LINUX_ESTALE;
@@ -1009,7 +1003,6 @@ static int fuse_mkdir(void *instance, KernelFsNode dir, const char *path, uint32
     FuseFs *fs = instance;
     Found parent;
     int error = walk_parent(fs, dir, path, &parent, -LINUX_EEXIST);
-    if (!error) error = may_change(fs, parent.nodeid);
     if (error) return error;
     FuseMkdirIn body = {.mode = mode & 07777};
     FuseEntryOut entry;
@@ -1021,7 +1014,6 @@ static int fuse_mknod(void *instance, KernelFsNode dir, const char *path, uint32
     FuseFs *fs = instance;
     Found parent;
     int error = walk_parent(fs, dir, path, &parent, -LINUX_EEXIST);
-    if (!error) error = may_change(fs, parent.nodeid);
     if (error) return error;
     FuseMknodIn body = {.mode = mode, .rdev = (uint32_t)device};
     FuseEntryOut entry;
@@ -1033,7 +1025,6 @@ static int fuse_unlink(void *instance, KernelFsNode dir, const char *path, int r
     FuseFs *fs = instance;
     Found parent;
     int error = walk_parent(fs, dir, path, &parent, -LINUX_EBUSY);
-    if (!error) error = may_change(fs, parent.nodeid);
     if (error) return error;
     int64_t result = request_named(fs, remove_directory ? FUSE_RMDIR : FUSE_UNLINK, parent.nodeid, NULL, 0,
                                    parent.name, NULL, 0);
@@ -1048,8 +1039,6 @@ static int fuse_rename(void *instance, KernelFsNode from, const char *from_path,
     Found source, target;
     int error = walk_parent(fs, from, from_path, &source, -LINUX_EBUSY);
     if (!error) error = walk_parent(fs, to, to_path, &target, -LINUX_EBUSY);
-    if (!error) error = may_change(fs, source.nodeid);
-    if (!error) error = may_change(fs, target.nodeid);
     if (error) return error;
     size_t first = strlen(source.name) + 1, second = strlen(target.name) + 1;
     int64_t result;
@@ -1075,7 +1064,6 @@ static int fuse_link(void *instance, KernelFsNode from, const char *from_path, K
     int error = walk(fs, from, from_path, follow, 0, &source);
     if (!error && (source.attr.mode & S_TYPE) == S_DIR) error = -LINUX_EPERM;
     if (!error) error = walk_parent(fs, to, to_path, &parent, -LINUX_EEXIST);
-    if (!error) error = may_change(fs, parent.nodeid);
     if (error) return error;
     FuseLinkIn body = {.oldnodeid = source.nodeid};
     FuseEntryOut entry;
@@ -1087,7 +1075,6 @@ static int fuse_symlink(void *instance, const char *target, KernelFsNode dir, co
     FuseFs *fs = instance;
     Found parent;
     int error = walk_parent(fs, dir, path, &parent, -LINUX_EEXIST);
-    if (!error) error = may_change(fs, parent.nodeid);
     if (error) return error;
     KernelChannelPart parts[] = {{parent.name, strlen(parent.name) + 1}, {target, strlen(target) + 1}};
     FuseEntryOut entry;
@@ -1101,6 +1088,17 @@ static int fuse_chmod(void *instance, KernelFsNode dir, const char *path, uint32
     int error = walk(fs, dir, path, !nofollow, 0, &found);
     if (error) return error;
     FuseSetattrIn body = {.valid = FATTR_MODE, .mode = mode & 07777};
+    return setattr(fs, found.nodeid, &body);
+}
+
+static int fuse_chown(void *instance, KernelFsNode dir, const char *path, uint32_t uid, uint32_t gid, uint32_t mode,
+                      int nofollow) {
+    (void)mode; // the daemon clears set-ID bits itself, as Linux leaves to it
+    FuseFs *fs = instance;
+    Found found;
+    int error = walk(fs, dir, path, !nofollow, 0, &found);
+    if (error) return error;
+    FuseSetattrIn body = {.valid = FATTR_UID | FATTR_GID, .uid = uid, .gid = gid};
     return setattr(fs, found.nodeid, &body);
 }
 
@@ -1260,6 +1258,7 @@ static const KernelFsOps fuse_ops = {
     .link = fuse_link,
     .symlink = fuse_symlink,
     .chmod = fuse_chmod,
+    .chown = fuse_chown,
     .utimens = fuse_utimens,
     .describe = fuse_describe,
     .node_of = fuse_node_of,
@@ -1270,6 +1269,7 @@ static const KernelFsOps fuse_ops = {
     .listxattr = fuse_listxattr,
     .removexattr = fuse_removexattr,
     .access = fuse_access,
+    .decides_permissions = fuse_decides,
     .snapshot = fuse_snapshot,
 };
 
@@ -1348,8 +1348,8 @@ static int fuse_type_mount(struct Instance *instance, GuestFdTable *files, const
     if (error) return error;
     // fusermount3's rule, which the kernel applies itself (core/sys_mount.h): a user mounts only
     // as itself.
-    uint32_t uid = guest_effective_uid();
-    if (uid && options.user_id != uid) return -LINUX_EPERM;
+    const KernelCredentials *cred = kernel_cred_current();
+    if (!kernel_cred_capable(cred, KERNEL_CAP_SYS_ADMIN) && options.user_id != cred->euid) return -LINUX_EPERM;
     const GuestFdResource *device = guest_fd_get(files, fd);
     if (!device) return -LINUX_EBADF;
     int64_t channel = kernel_fuse_device_connection(device, 1);

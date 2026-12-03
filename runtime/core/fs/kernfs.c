@@ -107,9 +107,7 @@ static int blob_stat(void *object, KernelStat *out) {
     memset(out, 0, sizeof(*out));
     out->ino = blob->ino;
     out->mode = 0100444u;
-    out->nlink = 1;
-    out->uid = guest_effective_uid();
-    out->gid = guest_effective_gid();
+    out->nlink = 1; // root's, as the kernel's files are
     out->size = (int64_t)blob->size;
     out->blksize = 4096;
     out->blocks = (out->size + 511) / 512;
@@ -253,8 +251,6 @@ static int listing_stat(void *object, KernelStat *out) {
     out->ino = listing->ino;
     out->mode = 0040555u;
     out->nlink = 2;
-    out->uid = guest_effective_uid();
-    out->gid = guest_effective_gid();
     out->blksize = 4096;
     return 0;
 }

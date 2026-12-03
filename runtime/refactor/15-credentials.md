@@ -1,6 +1,7 @@
 # Credentials, ownership and permissions
 
-Status: design. Sections 9 and 10 say what was built and what is left (also in 90-known-defects.md).
+Status: built. Section 9 says what each host has, section 10 how it is tested, and section 11 what
+is left (also in 90-known-defects.md, "Credentials").
 
 The guest gets Linux's model of users: every thread has credentials, every file an owner, a group
 and a mode, and the kernel decides every access from them, as Linux's `fs/namei.c`,
@@ -164,10 +165,12 @@ so the attribute holds all of it.
 ```
 
 A value that is shorter, or of another version, is ignored (the file shows the standard user). The
-hosts only read, write and remove the attribute's bytes: `host_owner_get`/`host_owner_set` in
-`host/posix/host_file.c` (`getxattr`/`lgetxattr`, `fgetxattr` and the `/proc/self/fd/N/name` form
-for a descriptor opened `O_PATH`; Darwin's `getxattr` with `XATTR_NOFOLLOW`), and the EA calls in
-`windows/nt.c`. Everything else is core's: `kernel_owner_apply` turns a host's stat and the
+hosts only read, write and remove the attribute's bytes: `host_owner_apply_at`,
+`host_owner_chown_at` and `host_owner_chmod_at` in `host/posix/host_file.c` (by the
+`/proc/self/fd/N/name` path on Linux, `F_GETPATH` on macOS, `lgetxattr` or Darwin's
+`XATTR_NOFOLLOW` for a name not to follow), and `nt_owner_read`, `nt_set_owner` and `nt_chmod` in
+`windows/nt.c` (`NtQueryEaFile`, `NtSetEaFile`; Wine has neither, so under Wine every file is the
+standard user's and a chown to another owner is `EPERM`). Everything else is core's: `kernel_owner_apply` turns a host's stat and the
 attribute into the guest's `KernelStat`, `kernel_owner_record` builds the attribute for a new owner
 and mode (or says to remove it, when the file is back to the standard user without special bits).
 
@@ -263,13 +266,41 @@ table's header, whatever the restoring worker's `--user` says.
 
 ## 10. Tests
 
-- `tests/core/test_cred.c`: every transition rule (the set*id family, `setfsuid`, keepcaps,
-  `capset`, `execve`), the permission predicates, the owner codec, `kernel_owner_apply`, and the
-  record layout.
-- `tests/linux/cred.c` (`run.sh`, both engines; the wine smoke runs it too): default root and
-  `--user`; the transitions as a program sees them; `capget`/`capset`; `EACCES` as non-root; a
-  `chown` that persists across runs on a host directory; `EPERM` when the attribute cannot be set
-  (`ELFRUN_TEST_HOOKS=owner-unsupported` makes the primitive fail as on vfat); an image file's owner
-  from its tar header (wine); kill permission; the sticky bit; set-user-ID `execve` off and on.
-- The Alpine rootfs scenario (`run.sh`): `adduser`, then `su` (busybox) to the new user, who cannot
-  read a root-only file and can read its own.
+- `tests/core/test_cred.c`: the transition rules (the set*id family, `setfsuid`, keepcaps,
+  `capset`, the bounding set, `no_new_privs`, `execve` of set-ID files), the permission predicates
+  (DAC, sticky, chmod, chown, utimes, kill, new files' owner), `--user`'s parsing, the owner codec
+  and `kernel_owner_apply`. `test_imagefs.c` reads `ELFROOT3` owners; `test_tmpfs.c` and
+  `test_overlayfs.c` run as uid 1000 (`kernel_identity_configure`), the checks being core's.
+- `tests/linux/cred.c` (`run.sh`, both engines): default root and `--user`; the transitions as a
+  program sees them; `capget`/`capset`; `EACCES` as non-root; a `chown` that persists across runs on
+  a host directory, whatever the later run's identity; `EPERM` when the attribute cannot be set
+  (`ELFRUN_TEST_HOOKS=owner-unsupported` makes the primitive fail as on vfat); kill permission; the
+  sticky bit; set-user-ID `execve` off, on, and under `no_new_privs`. As root on Linux, `run.sh`
+  first runs the root checks on the host kernel.
+- The wine smoke (`tools/wine_smoke.sh`) runs the checks that need no fork: `whoami` as root and
+  with `--user`, the user checks on the guest's tmpfs, and a chown refused on a host directory
+  (Wine keeps no EAs). Its overlay checks run on an `ELFROOT3` pack.
+- The Alpine rootfs scenario (`run.sh`, with `ELFRUN_TEST_ROOTFS`): `adduser`, then `su` (busybox)
+  to the new user, who cannot read a root-only file nor write in `/etc` and owns what it makes;
+  `setpriv --nnp`; a later run sees the owners the upper layer keeps.
+
+## 11. What is left
+
+- The `nosuid` mount flag does not reach `execve` (`kernel_cred_on_exec` passes 0): a set-ID file
+  on a `nosuid` mount counts, with `--allow-setuid`.
+- A file the standard user owns without special bits has no record, so after the instance's
+  standard user changes (another `--user`), those files change owner with it. That is the design
+  (section 4), but a host directory shared by instances with different `--user` sees it.
+- A descriptor that an overlay opened read-only on a lower-layer file is the lower file system's
+  own: `fchown` (and `fchmod`, as before) through it changes the lower layer's file, or fails where
+  that layer is read-only (an image), where Linux copies the file up. `chown` and `chmod` of the
+  path copy up.
+- The starting working directory and the root are not search-checked: only directories a path
+  passes through are.
+- `vmia import` and `vmia pull` extract a tar archive with the host's tar, as the host user: the
+  archive's owners are lost (the files show the standard user). `windows/build.py pack_rootfs_tar`
+  keeps them in an `ELFROOT3` image; the macOS CLI has no such path yet.
+- The Windows EA primitives are compiled and linked but not run here: Wine has no EAs, so only
+  their fallback (standard user, `EPERM` for another owner) is tested.
+- System V IPC objects check permissions (ipcperms) and `IPC_SET`/`IPC_RMID` ownership, but the
+  arena of the macOS and Windows workers is the process's own.

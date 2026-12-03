@@ -1842,13 +1842,16 @@ static int socket_option(const GuestSockets *sockets, SocketObject *socket, cons
         gid_t gid;
         if (socket->pair_creator) {
             credentials.pid = socket->pair_creator;
-            credentials.uid = GUEST_DEFAULT_UID;
-            credentials.gid = GUEST_DEFAULT_GID;
+            // The pair's other end belongs to its creator's process, whose ids are the caller's
+            // until a set*id call (refactor/15-credentials.md, section 8).
+            credentials.uid = guest_effective_uid();
+            credentials.gid = guest_effective_gid();
         } else if (!peer_ids(handle, &uid, &gid)) {
             // Pathname connections use the broker on the host, so the native
             // peer PID is not a stable guest identity. PID 0 denotes unmapped.
-            credentials.uid = uid == geteuid() ? GUEST_DEFAULT_UID : 65534;
-            credentials.gid = gid == getegid() ? GUEST_DEFAULT_GID : 65534;
+            // A peer of this host user is one of the instance's processes: the standard user.
+            credentials.uid = uid == geteuid() ? kernel_identity()->uid : 65534;
+            credentials.gid = gid == getegid() ? kernel_identity()->gid : 65534;
         } else if (errno != ENOTCONN) {
             return -linux_error(errno);
         }

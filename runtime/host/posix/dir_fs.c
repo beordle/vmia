@@ -239,7 +239,10 @@ static int fs_stat(void *opaque, KernelFsNode dir, const char *path, int nofollo
     struct stat status;
     if (!error && fstatat(walk_top(&walk), walk.name, &status, walk.nofollow ? AT_SYMLINK_NOFOLLOW : 0))
         error = failure();
-    if (!error) host_stat_to_kernel(&status, out);
+    if (!error) {
+        host_stat_to_kernel(&status, out);
+        host_owner_apply_at(walk_top(&walk), walk.name, walk.nofollow, out);
+    }
     walk_close(&walk);
     return error;
 }
@@ -380,6 +383,17 @@ static int fs_chmod(void *opaque, KernelFsNode dir, const char *path, uint32_t m
         S_ISLNK(status.st_mode))
         error = -LINUX_EOPNOTSUPP;
     if (!error && fchmodat(walk_top(&walk), walk.name, (mode_t)(mode & 07777), 0)) error = failure();
+    if (!error) host_owner_chmod_at(walk_top(&walk), walk.name, walk.nofollow, mode);
+    walk_close(&walk);
+    return error;
+}
+
+static int fs_chown(void *opaque, KernelFsNode dir, const char *path, uint32_t uid, uint32_t gid, uint32_t mode,
+                    int nofollow) {
+    DirFs *fs = opaque;
+    Walk walk;
+    int error = walk_path(fs, dir, path, !nofollow, &walk);
+    if (!error) error = host_owner_chown_at(walk_top(&walk), walk.name, walk.nofollow, uid, gid, mode);
     walk_close(&walk);
     return error;
 }
@@ -480,6 +494,7 @@ const KernelFsOps dir_fs_ops = {
     .link = fs_link,
     .symlink = fs_symlink,
     .chmod = fs_chmod,
+    .chown = fs_chown,
     .utimens = fs_utimens,
     .describe = fs_describe,
     .describe_file = fs_describe_file,

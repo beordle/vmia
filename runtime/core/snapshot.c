@@ -8,6 +8,7 @@
 #include "fs/kernfs.h"
 #include "mount_space.h"
 #include "signalfd.h"
+#include "sys_cred.h"
 #include "sys_file.h"
 #include "sys_process.h"
 #include "sys_signal.h"
@@ -1022,6 +1023,7 @@ static int restore_thread(KernelSnapshotRestore *restore, SnapshotReader *in) {
         return error;
     }
     task->tid = (int32_t)record.tid; // the process table's (restore_process_table)
+    kernel_cred_adopt(task);          // its credentials, and the instance's identity, likewise
     task->signal_mask = mask & ~KERNEL_SIGNAL_UNBLOCKABLE;
     task->saved_mask = saved_mask;
     task->has_saved_mask = has_saved_mask;

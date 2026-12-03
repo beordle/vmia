@@ -4,6 +4,7 @@
 #include "errno_map.h"
 #include "instance.h"
 #include "mount_space.h"
+#include "sys_cred.h"
 #include "task.h"
 
 #include <stdlib.h>
@@ -63,10 +64,12 @@ int64_t kernel_sys_mount(KernelFiles *files, const GuestMemory *memory, const ui
     uint32_t type_index;
     const KernelFsType *type = kernel_fs_type_named(type_name, &type_index);
     if (!type) return -LINUX_ENODEV;
-    uint32_t uid = guest_effective_uid();
-    if (uid && !type->user_mountable) return -LINUX_EPERM;
+    // Without CAP_SYS_ADMIN only a type users may mount, nosuid and nodev, and theirs to unmount.
+    const KernelCredentials *cred = kernel_cred_current();
+    int user = !kernel_cred_capable(cred, KERNEL_CAP_SYS_ADMIN);
+    if (user && !type->user_mountable) return -LINUX_EPERM;
 
-    KernelMountRecord record = {.type = type_index, .owner_uid = (int32_t)uid};
+    KernelMountRecord record = {.type = type_index, .owner_uid = (int32_t)cred->euid};
     if ((error = target_of(files, memory, args[1], record.prefix, sizeof(record.prefix)))) return error;
     // The mount point must exist.
     KernelPath path;
@@ -87,8 +90,8 @@ int64_t kernel_sys_mount(KernelFiles *files, const GuestMemory *memory, const ui
         if (error == -LINUX_ENAMETOOLONG) error = -LINUX_EINVAL;
     }
     if (flags & MS_RDONLY) record.flags |= KERNEL_MOUNT_READ_ONLY;
-    if (flags & MS_NOSUID || uid) record.flags |= KERNEL_MOUNT_NOSUID;
-    if (flags & MS_NODEV || uid) record.flags |= KERNEL_MOUNT_NODEV;
+    if (flags & MS_NOSUID || user) record.flags |= KERNEL_MOUNT_NOSUID;
+    if (flags & MS_NODEV || user) record.flags |= KERNEL_MOUNT_NODEV;
     if (flags & MS_NOEXEC) record.flags |= KERNEL_MOUNT_NOEXEC;
     if (!error) error = type->mount(instance, files->table, source, data, &record);
     free(data);
@@ -118,8 +121,9 @@ int64_t kernel_sys_umount(KernelFiles *files, const GuestMemory *memory, const u
             if (!files->mounts[i].runtime_id && !strcmp(files->mounts[i].prefix, prefix)) return -LINUX_EBUSY;
         return -LINUX_EINVAL;
     }
-    uint32_t uid = guest_effective_uid();
-    if (uid && (uint32_t)record.owner_uid != uid) return -LINUX_EPERM;
+    const KernelCredentials *cred = kernel_cred_current();
+    if (!kernel_cred_capable(cred, KERNEL_CAP_SYS_ADMIN) && (uint32_t)record.owner_uid != cred->euid)
+        return -LINUX_EPERM;
     // MNT_EXPIRE marks a mount that is not in use; the instance's mounts are always in use by its
     // daemon, as Linux finds a FUSE mount whose daemon holds it.
     if (flags & MNT_EXPIRE) return -LINUX_EAGAIN;

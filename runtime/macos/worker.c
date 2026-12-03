@@ -10,6 +10,7 @@
 #include "../abi/guest_abi.h"
 #include "../abi/aarch64/context.h"
 #include "../abi/cpu_model.h"
+#include "../core/cred.h"
 #include "../core/elf_rebase.h"
 #include "../core/errno_map.h"
 #include "../core/vdso.h"
@@ -1453,6 +1454,9 @@ int main(int argc, char **argv) {
     if (page_error) return report(page_error);
     execution.memory.page_size = guest_abi_aarch64.page_size;
     execution.broker = fcntl(BROKER_FD, F_GETFD) < 0 ? -1 : BROKER_FD;
+    // The instance's identity (refactor/15-credentials.md), which its process table keeps.
+    if (kernel_identity_setup(getenv("ELFRUN_USER"), getenv("ELFRUN_ALLOW_SETUID")))
+        return report("ELFRUN_USER is not UID or UID:GID");
     const char *trace_env = getenv("ELFRUN_TRACE");
     execution.trace = trace_env != NULL && !strcmp(trace_env, "1");
     execution.syscall_stats = getenv("ELFRUN_SYSCALL_STATS") != NULL;
