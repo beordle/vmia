@@ -1,6 +1,6 @@
 #include "fd_events.h"
 #include "rootfs.h"
-#include "stream.h"
+#include "host_file.h"
 #include "win_hal.h"
 #include "../core/epoll.h"
 #include "../core/pipe.h"
@@ -38,13 +38,15 @@ static uint32_t win_poll_socket_now(GuestFdResource resource, uint32_t requested
 
 static int win_poll_other(GuestFdResource resource, uint32_t requested, uint32_t *out_mask) {
     (void)requested;
-    *out_mask = windows_stream_is(resource) ? windows_stream_poll(resource) : GUEST_EVENT_IN | GUEST_EVENT_OUT;
+    *out_mask = resource.ops && resource.ops->poll_mask ? resource.ops->poll_mask(resource.metadata)
+                                                         : GUEST_EVENT_IN | GUEST_EVENT_OUT;
     return 1;
 }
 
 static int win_can_epoll(GuestFdResource resource) {
     if (guest_socket_resource(resource)) return 1;
-    return windows_stream_is(resource) && GetFileType((HANDLE)resource.handle) == FILE_TYPE_PIPE;
+    HANDLE handle = windows_file_handle(&resource);
+    return handle && GetFileType(handle) == FILE_TYPE_PIPE;
 }
 
 static void on_file_destroy_cb(const GuestFileDescription *file) {

@@ -11,6 +11,7 @@
 # G  macOS worker and launcher link (zig; unsigned, catches missing symbols)
 # H  macOS worker compiles with every build-time profile option of the native engine (zig)
 # E  core/ unit tests build and pass (host C compiler)
+# W  Windows host layer tests (tests/windows) build (zig); tests/windows/run.sh also runs them under Wine
 # L  Linux x86-64 worker builds and runs guest programs with each engine (x86-64 Linux host; zig builds
 #    the guest programs). Skipped on other machines.
 #
@@ -24,11 +25,11 @@
 set -eu
 
 runtime=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-only=ABCDEFGHL
+only=ABCDEFGHWL
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --only) only=$(printf '%s' "$2" | tr -d ', '); shift 2 ;;
-        -h|--help) sed -n '2,22p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,23p' "$0"; exit 0 ;;
         -*) printf 'unknown option: %s\n' "$1" >&2; exit 2 ;;
         *) break ;;
     esac
@@ -232,6 +233,15 @@ if want E; then
         if CC="$cc" sh "$runtime/../tests/core/run.sh" "$out/E"; then pass E; else fail E "core unit tests"; fi
     else
         fail E "tests/core/run.sh is missing"
+    fi
+fi
+
+if want W && need_zig W; then
+    if ZIG="$zig" sh "$runtime/../tests/windows/run.sh" --build-only "$out/W" >"$out/W.log" 2>&1; then
+        pass W
+    else
+        sed 's/^/    /' "$out/W.log" | tail -n 30
+        fail W "Windows host layer tests"
     fi
 fi
 

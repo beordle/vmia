@@ -1,0 +1,79 @@
+#ifndef ELF_RUNTIME_WINDOWS_NT_H
+#define ELF_RUNTIME_WINDOWS_NT_H
+
+// What windows/host_file.c and windows/dir_fs.c share: the few NT native calls the Win32 API does
+// not offer (opening and renaming relative to a directory handle), resolved once from ntdll; the
+// translation of NTSTATUS to Linux errnos; guest names as host names (core/namecodec.h in UTF-16);
+// and the attributes of an open handle as Linux reports them.
+
+#include "../core/types.h"
+
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+
+typedef LONG NtStatus;
+
+enum {
+    // NtCreateFile dispositions and options.
+    NT_FILE_OPEN = 1,
+    NT_FILE_CREATE = 2,
+    NT_FILE_OPEN_IF = 3,
+    NT_FILE_DIRECTORY_FILE = 0x00000001,
+    NT_FILE_SYNCHRONOUS_IO_NONALERT = 0x00000020,
+    NT_FILE_NON_DIRECTORY_FILE = 0x00000040,
+    NT_FILE_OPEN_REPARSE_POINT = 0x00200000,
+    // NtSetInformationFile classes (FILE_INFORMATION_CLASS).
+    NT_FILE_RENAME_INFORMATION = 10,
+    NT_FILE_LINK_INFORMATION = 11,
+    NT_FILE_DISPOSITION_INFORMATION = 13,
+    NT_FILE_DISPOSITION_INFORMATION_EX = 64,
+    NT_FILE_RENAME_INFORMATION_EX = 65,
+    // The longest name a component can have, in UTF-16 units, with its terminator.
+    NT_NAME_MAX = 512,
+};
+
+// Opens `name` (`length` UTF-16 units, not terminated; 0 opens `root` itself again) relative to
+// directory handle `root`, case-sensitively, sharing read, write and delete, synchronously and
+// without following a reparse point in the last component; `options` adds NT_FILE_* options.
+// `attributes` are those of a file it creates. Returns the NTSTATUS.
+NtStatus nt_open(HANDLE root, const wchar_t *name, size_t length, ACCESS_MASK access, ULONG attributes,
+                 ULONG disposition, ULONG options, HANDLE *out);
+
+// NtSetInformationFile: for the classes that take a directory handle and a name relative to it,
+// which SetFileInformationByHandle does not pass through on every host.
+NtStatus nt_set_information(HANDLE handle, void *information, ULONG size, ULONG information_class);
+
+// Whether a failed NtSetInformationFile means the host lacks that information class (an older
+// Windows, or Wine), so that the caller falls back to an older one.
+int nt_unsupported(NtStatus status);
+
+// A failed NTSTATUS as a positive Linux errno.
+int nt_errno(NtStatus status);
+
+// Guest file name component `name` (`length` bytes) as the UTF-16 host name it is stored under.
+// Returns its length in units (`out` is terminated), or a negative Linux errno.
+int nt_encode_name(const char *name, size_t length, wchar_t out[NT_NAME_MAX]);
+
+// The guest name of host name `name` (`length` UTF-16 units), terminated, at most 255 bytes.
+// Returns its length, or a negative Linux errno for a name the guest cannot see.
+int nt_decode_name(const wchar_t *name, size_t length, char out[256]);
+
+// FILE_ATTRIBUTE_* of an open handle. 0 or a negative Linux errno.
+int nt_attributes(HANDLE handle, DWORD *attributes);
+
+// stat(2) of an open handle of `type` (GetFileType): a disk file or directory with its real times,
+// sizes, index and volume; a pipe or a character device with only its type. Files belong to the
+// guest's user.
+int nt_stat(HANDLE handle, DWORD type, KernelStat *out);
+
+// statfs(2) of the volume an open disk handle is on.
+int nt_statfs(HANDLE handle, KernelStatfs *out);
+
+// chmod: a file without any write bit in `mode` is read-only on the host. Directories keep their
+// attributes. Needs FILE_READ_ATTRIBUTES and FILE_WRITE_ATTRIBUTES.
+int nt_set_mode(HANDLE handle, uint32_t mode);
+
+// utimens: the access and modification times; one whose nsec is KERNEL_UTIME_OMIT stays.
+int nt_set_times(HANDLE handle, const KernelTimespec times[2]);
+
+#endif

@@ -1,5 +1,5 @@
 #include "host_pipe.h"
-#include "stream.h"
+#include "host_file.h"
 #include "../core/errno_map.h"
 #include "../core/fd_events.h"
 
@@ -40,20 +40,20 @@ static int host_pipe(HANDLE *read_end, HANDLE *write_end) {
     return -LINUX_ENFILE;
 }
 
-int windows_pipe_create(GuestFdTable *files, uint64_t flags, int fds[2]) {
-    if (flags & ~(uint64_t)(GUEST_EVENT_NONBLOCK | GUEST_EVENT_CLOEXEC)) return -LINUX_EINVAL;
+int windows_pipe_create(GuestFdTable *files, uint64_t flags, const KernelBlockHooks *block, int fds[2]) {
+    if (flags & ~(uint64_t)(KOPEN_NONBLOCK | KOPEN_CLOEXEC)) return -LINUX_EINVAL;
     HANDLE read_end, write_end;
     int err = host_pipe(&read_end, &write_end);
     if (err) return err;
-    unsigned nonblocking = flags & GUEST_EVENT_NONBLOCK;
-    unsigned fd_flags = flags & GUEST_EVENT_CLOEXEC ? GUEST_FD_CLOEXEC : 0;
+    uint64_t nonblocking = flags & KOPEN_NONBLOCK;
+    unsigned fd_flags = flags & KOPEN_CLOEXEC ? GUEST_FD_CLOEXEC : 0;
     GuestFdResource reader, writer;
-    err = windows_stream_resource(read_end, nonblocking, WINDOWS_STREAM_OVERLAPPED, &reader);
+    err = windows_file_open(read_end, KOPEN_RDONLY | nonblocking, WINDOWS_FILE_OVERLAPPED, NULL, block, &reader);
     if (err) {
         CloseHandle(write_end);
         return err;
     }
-    err = windows_stream_resource(write_end, WINDOWS_STREAM_WRITE | nonblocking, WINDOWS_STREAM_OVERLAPPED, &writer);
+    err = windows_file_open(write_end, KOPEN_WRONLY | nonblocking, WINDOWS_FILE_OVERLAPPED, NULL, block, &writer);
     if (err) {
         guest_resource_close(reader);
         return err;

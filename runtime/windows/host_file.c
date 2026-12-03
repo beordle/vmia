@@ -1,0 +1,485 @@
+// Windows handles as guest open files (host_file.h).
+
+#include "host_file.h"
+#include "nt.h"
+#include "threads.h"
+#include "../core/errno_map.h"
+#include "../core/fd_events.h"
+#include "../core/fs/kernfs.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+enum {
+    LISTING_BYTES = 16 * 1024,
+    TYPE_DIRECTORY = 4, // d_type: DT_DIR
+    TYPE_REGULAR = 8,   // DT_REG
+    PIPEFS_MAGIC = 0x50495045,
+    DEVPTS_MAGIC = 0x1cd1,
+    // Where a disk transfer goes (disk_io): the file pointer, or the end of the file.
+    AT_POINTER = -1,
+    AT_END = -2,
+};
+
+// A directory entry as getdents returns it.
+typedef struct {
+    uint64_t ino;
+    uint8_t type;
+    char name[256];
+} Entry;
+
+typedef struct {
+    HANDLE handle;
+    const void *owner;
+    const KernelBlockHooks *block;
+    volatile LONG flags; // the open flags, KOPEN_*
+    unsigned properties; // WINDOWS_FILE_*
+    DWORD type;          // FILE_TYPE_DISK, FILE_TYPE_PIPE or FILE_TYPE_CHAR
+    // A directory's listing, read from the host a batch at a time. `position` counts the entries
+    // given out, which is what d_off and lseek name: "." and ".." first, then the host's entries
+    // whose names are guest names. An entry read but not yet given out (it did not fit) waits in
+    // `pending`.
+    unsigned char *batch;
+    DWORD cursor;   // where the next entry of `batch` is
+    int batch_left; // `batch` has entries at `cursor`
+    int restart;    // the next batch starts the host's enumeration again
+    int exhausted;
+    int has_pending;
+    int64_t position;
+    Entry pending;
+} WindowsFile;
+
+static int flags_of(WindowsFile *file) { return InterlockedCompareExchange(&file->flags, 0, 0); }
+
+static int readable(int flags) { return !(flags & KOPEN_PATH) && (flags & KOPEN_ACCMODE) != KOPEN_WRONLY; }
+static int writable(int flags) { return !(flags & KOPEN_PATH) && (flags & KOPEN_ACCMODE) != KOPEN_RDONLY; }
+
+static int last_error(void) { return -linux_errno_from_win32(GetLastError()); }
+
+static void block_begin(const WindowsFile *file) {
+    if (file->block && file->block->unlock_before_sleep) file->block->unlock_before_sleep(file->block->ctx);
+}
+
+static void block_end(const WindowsFile *file) {
+    if (file->block && file->block->lock_after_sleep) file->block->lock_after_sleep(file->block->ctx);
+}
+
+// ---- Transfers --------------------------------------------------------------------------------
+
+static int64_t failure(DWORD error, int writing) {
+    if (error == ERROR_BROKEN_PIPE || error == ERROR_NO_DATA || error == ERROR_PIPE_NOT_CONNECTED)
+        return writing ? -LINUX_EPIPE : 0;
+    if (error == ERROR_HANDLE_EOF && !writing) return 0;
+    if (error == ERROR_INVALID_HANDLE || error == ERROR_ACCESS_DENIED) return -LINUX_EBADF;
+    if (error == ERROR_OPERATION_ABORTED) return -LINUX_EINTR;
+    int linux_error = linux_errno_from_win32(error);
+    return -(int64_t)(linux_error ? linux_error : LINUX_EIO);
+}
+
+// A synchronous transfer of a disk file at `offset`, AT_POINTER or AT_END.
+static int64_t disk_io(HANDLE handle, void *buffer, size_t size, int writing, int64_t offset) {
+    OVERLAPPED at = {.Offset = (DWORD)offset, .OffsetHigh = (DWORD)((uint64_t)offset >> 32)};
+    if (offset == AT_END) at.Offset = at.OffsetHigh = MAXDWORD; // FILE_WRITE_TO_END_OF_FILE
+    OVERLAPPED *place = offset == AT_POINTER ? NULL : &at;
+    DWORD count = 0, chunk = size > MAXDWORD ? MAXDWORD : (DWORD)size;
+    BOOL ok = writing ? WriteFile(handle, buffer, chunk, &count, place) : ReadFile(handle, buffer, chunk, &count, place);
+    return ok ? (int64_t)count : failure(GetLastError(), writing);
+}
+
+// The host's own wait mode decides whether it blocks (set_wait_mode).
+static int64_t waiting_io(HANDLE handle, void *buffer, DWORD size, int writing, int nonblocking) {
+    DWORD count;
+    BOOL ok = writing ? WriteFile(handle, buffer, size, &count, NULL) : ReadFile(handle, buffer, size, &count, NULL);
+    if (ok) return count;
+    DWORD error = GetLastError();
+    // A PIPE_NOWAIT write end reports a full pipe as no data.
+    if (error == ERROR_NO_DATA && nonblocking) return -LINUX_EAGAIN;
+    return failure(error, writing);
+}
+
+// Waits for the transfer unless the file is nonblocking, and until a signal the thread takes.
+// A transfer that stops early is cancelled and ends with what it moved.
+static int64_t overlapped_io(HANDLE handle, void *buffer, DWORD size, int writing, int nonblocking) {
+    HANDLE fresh = NULL, event = windows_thread_io_event();
+    if (!event && !(event = fresh = CreateEventW(NULL, TRUE, FALSE, NULL))) return -LINUX_ENOMEM;
+    OVERLAPPED overlapped = {.hEvent = event};
+    BOOL ok = writing ? WriteFile(handle, buffer, size, NULL, &overlapped)
+                      : ReadFile(handle, buffer, size, NULL, &overlapped);
+    int64_t result;
+    if (ok || GetLastError() == ERROR_IO_PENDING) {
+        int waited = 0;
+        if (!ok) {
+            waited = nonblocking ? -LINUX_EAGAIN : windows_wait_interruptible(&event, 1, INFINITE);
+            if (waited < 0) CancelIoEx(handle, &overlapped);
+        }
+        DWORD count = 0;
+        if (GetOverlappedResult(handle, &overlapped, &count, TRUE))
+            result = count || !nonblocking || !writing ? (int64_t)count : -LINUX_EAGAIN;
+        else if (GetLastError() == ERROR_OPERATION_ABORTED && waited < 0)
+            result = count ? (int64_t)count : waited;
+        else
+            result = failure(GetLastError(), writing);
+    } else {
+        result = failure(GetLastError(), writing);
+    }
+    if (fresh) CloseHandle(fresh);
+    return result;
+}
+
+// A transfer of a pipe or a console, which can wait: the worker's locks are dropped meanwhile.
+static int64_t stream_io(WindowsFile *file, void *buffer, size_t size, int writing, int flags) {
+    int nonblocking = (flags & KOPEN_NONBLOCK) != 0;
+    if (nonblocking && !writing && file->type == FILE_TYPE_PIPE) {
+        DWORD available;
+        if (PeekNamedPipe(file->handle, NULL, 0, NULL, &available, NULL)) {
+            if (!available) return -LINUX_EAGAIN;
+            if (size > available) size = available;
+        }
+    }
+    if (size > MAXDWORD) size = MAXDWORD;
+    block_begin(file);
+    int64_t result = file->properties & WINDOWS_FILE_OVERLAPPED
+                         ? overlapped_io(file->handle, buffer, (DWORD)size, writing, nonblocking)
+                         : waiting_io(file->handle, buffer, (DWORD)size, writing, nonblocking);
+    block_end(file);
+    return result;
+}
+
+static int64_t transfer(WindowsFile *file, void *buffer, size_t size, int writing) {
+    int flags = flags_of(file);
+    if (!(writing ? writable(flags) : readable(flags))) return -LINUX_EBADF;
+    if (flags & KOPEN_DIRECTORY) return -LINUX_EISDIR;
+    if (!size) return 0;
+    if (file->type != FILE_TYPE_DISK) return stream_io(file, buffer, size, writing, flags);
+    return disk_io(file->handle, buffer, size, writing, writing && (flags & KOPEN_APPEND) ? AT_END : AT_POINTER);
+}
+
+static int64_t file_read(void *object, void *buffer, size_t length, unsigned open_flags) {
+    (void)open_flags;
+    return transfer(object, buffer, length, 0);
+}
+
+static int64_t file_write(void *object, const void *buffer, size_t length, unsigned open_flags) {
+    (void)open_flags;
+    return transfer(object, (void *)buffer, length, 1);
+}
+
+// pread and pwrite. On a synchronous handle a transfer at an offset moves the file pointer as
+// well, so it is put back afterwards: a process sharing the handle (fork) that reads, writes or
+// seeks in between sees the pointer where this transfer left it.
+static int64_t positional(WindowsFile *file, void *buffer, size_t length, int64_t offset, int writing) {
+    int flags = flags_of(file);
+    if (!(writing ? writable(flags) : readable(flags))) return -LINUX_EBADF;
+    if (flags & KOPEN_DIRECTORY) return -LINUX_EISDIR;
+    if (file->type != FILE_TYPE_DISK) return -LINUX_ESPIPE;
+    if (offset < 0) return -LINUX_EINVAL;
+    if (!length) return 0;
+    LARGE_INTEGER saved;
+    if (!SetFilePointerEx(file->handle, (LARGE_INTEGER){.QuadPart = 0}, &saved, FILE_CURRENT)) return last_error();
+    // Linux appends whatever the offset when the file is open for appending.
+    int64_t result = disk_io(file->handle, buffer, length, writing, writing && (flags & KOPEN_APPEND) ? AT_END : offset);
+    SetFilePointerEx(file->handle, saved, NULL, FILE_BEGIN);
+    return result;
+}
+
+static int64_t file_pread(void *object, void *buffer, size_t length, int64_t offset) {
+    return positional(object, buffer, length, offset, 0);
+}
+
+static int64_t file_pwrite(void *object, const void *buffer, size_t length, int64_t offset) {
+    return positional(object, (void *)buffer, length, offset, 1);
+}
+
+// ---- Directories ------------------------------------------------------------------------------
+
+// The next host entry the guest sees: 1, 0 at the end of the directory, or a negative errno.
+static int listing_next(WindowsFile *file, Entry *out) {
+    for (;;) {
+        if (!file->batch_left) {
+            if (file->exhausted) return 0;
+            if (!file->batch && !(file->batch = malloc(LISTING_BYTES))) return -LINUX_ENOMEM;
+            FILE_INFO_BY_HANDLE_CLASS class = file->restart ? FileIdBothDirectoryRestartInfo : FileIdBothDirectoryInfo;
+            if (!GetFileInformationByHandleEx(file->handle, class, file->batch, LISTING_BYTES)) {
+                if (GetLastError() != ERROR_NO_MORE_FILES) return last_error();
+                file->exhausted = 1;
+                return 0;
+            }
+            file->restart = 0;
+            file->cursor = 0;
+            file->batch_left = 1;
+        }
+        const FILE_ID_BOTH_DIR_INFO *info = (const void *)(file->batch + file->cursor);
+        if (info->NextEntryOffset) file->cursor += info->NextEntryOffset;
+        else file->batch_left = 0;
+        // The host's "." and "..", and names that are no guest name, are not listed.
+        int size = nt_decode_name(info->FileName, info->FileNameLength / sizeof(WCHAR), out->name);
+        if (size <= 0 || strlen(out->name) != (size_t)size || strchr(out->name, '/') || !strcmp(out->name, ".") ||
+            !strcmp(out->name, ".."))
+            continue;
+        out->ino = (uint64_t)info->FileId.QuadPart;
+        out->type = info->FileAttributes & FILE_ATTRIBUTE_DIRECTORY ? TYPE_DIRECTORY : TYPE_REGULAR;
+        return 1;
+    }
+}
+
+// Makes the entry at `position` pending: 1, 0 at the end, or a negative errno. The listing's "."
+// and ".." are the directory itself, as a root's ".." is.
+static int listing_peek(WindowsFile *file) {
+    if (file->has_pending) return 1;
+    if (file->position < 2) {
+        BY_HANDLE_FILE_INFORMATION identity;
+        if (!GetFileInformationByHandle(file->handle, &identity)) return last_error();
+        file->pending = (Entry){.ino = (uint64_t)identity.nFileIndexHigh << 32 | identity.nFileIndexLow,
+                                .type = TYPE_DIRECTORY};
+        strcpy(file->pending.name, file->position ? ".." : ".");
+    } else {
+        int found = listing_next(file, &file->pending);
+        if (found <= 0) return found;
+    }
+    file->has_pending = 1;
+    return 1;
+}
+
+static void listing_consume(WindowsFile *file) {
+    file->has_pending = 0;
+    ++file->position;
+}
+
+static int64_t file_getdents(void *object, void *buffer, size_t capacity) {
+    WindowsFile *file = object;
+    int flags = flags_of(file);
+    if (!(flags & KOPEN_DIRECTORY)) return -LINUX_ENOTDIR;
+    if (flags & KOPEN_PATH) return -LINUX_EBADF;
+    size_t used = 0;
+    for (;;) {
+        int found = listing_peek(file);
+        if (found < 0) return used ? (int64_t)used : found;
+        if (!found) break;
+        size_t size = kernel_dirent64((unsigned char *)buffer + used, capacity - used, file->pending.ino,
+                                      file->position + 1, file->pending.type, file->pending.name);
+        if (!size) {
+            if (!used) return -LINUX_EINVAL; // the buffer cannot hold one record
+            break;
+        }
+        used += size;
+        listing_consume(file);
+    }
+    return (int64_t)used;
+}
+
+// A directory's positions are those getdents gave out: the listing starts again and skips as many.
+static int64_t listing_seek(WindowsFile *file, int64_t offset, int whence) {
+    if (whence != 0 || offset < 0) return -LINUX_EINVAL;
+    file->restart = 1;
+    file->exhausted = file->batch_left = file->has_pending = 0;
+    file->position = 0;
+    while (file->position < offset) {
+        int found = listing_peek(file);
+        if (found < 0) return found;
+        if (!found) break;
+        listing_consume(file);
+    }
+    return offset;
+}
+
+static int64_t file_lseek(void *object, int64_t offset, int whence) {
+    WindowsFile *file = object;
+    if (flags_of(file) & KOPEN_DIRECTORY) return listing_seek(file, offset, whence);
+    if (file->type != FILE_TYPE_DISK) return -LINUX_ESPIPE;
+    if (whence > 2) return -LINUX_EINVAL; // SEEK_DATA and SEEK_HOLE
+    LARGE_INTEGER position;
+    if (!SetFilePointerEx(file->handle, (LARGE_INTEGER){.QuadPart = offset}, &position, (DWORD)whence))
+        return last_error();
+    return position.QuadPart;
+}
+
+// ---- Attributes -------------------------------------------------------------------------------
+
+static int file_stat(void *object, KernelStat *out) {
+    WindowsFile *file = object;
+    return nt_stat(file->handle, file->type, out);
+}
+
+static int file_statfs(void *object, KernelStatfs *out) {
+    WindowsFile *file = object;
+    if (file->type == FILE_TYPE_DISK) return nt_statfs(file->handle, out);
+    out->f_type = file->type == FILE_TYPE_PIPE ? PIPEFS_MAGIC : DEVPTS_MAGIC;
+    return 0;
+}
+
+static int file_fsync(void *object, int data_only) {
+    (void)data_only;
+    WindowsFile *file = object;
+    int flags = flags_of(file);
+    if (file->type != FILE_TYPE_DISK) return -LINUX_EINVAL;
+    // The host flushes through a handle that may write; Linux flushes the file whatever the
+    // descriptor's access, and a file this one cannot write has nothing of its own to flush.
+    if (!writable(flags) || (flags & KOPEN_DIRECTORY)) return 0;
+    block_begin(file);
+    int error = FlushFileBuffers(file->handle) ? 0 : last_error();
+    block_end(file);
+    return error;
+}
+
+static int file_ftruncate(void *object, int64_t length) {
+    WindowsFile *file = object;
+    int flags = flags_of(file);
+    if (file->type != FILE_TYPE_DISK || !writable(flags) || (flags & KOPEN_DIRECTORY)) return -LINUX_EINVAL;
+    FILE_END_OF_FILE_INFO end = {.EndOfFile.QuadPart = length};
+    return SetFileInformationByHandle(file->handle, FileEndOfFileInfo, &end, sizeof(end)) ? 0 : last_error();
+}
+
+static int file_chmod(void *object, uint32_t mode) {
+    WindowsFile *file = object;
+    if (flags_of(file) & KOPEN_PATH) return -LINUX_EBADF;
+    return file->type == FILE_TYPE_DISK ? nt_set_mode(file->handle, mode) : 0;
+}
+
+static int file_utimens(void *object, const KernelTimespec times[2]) {
+    WindowsFile *file = object;
+    if (flags_of(file) & KOPEN_PATH) return -LINUX_EBADF;
+    return file->type == FILE_TYPE_DISK ? nt_set_times(file->handle, times) : 0;
+}
+
+static int64_t file_ioctl(void *object, uint32_t request, void *argument) {
+    WindowsFile *file = object;
+    DWORD available;
+    if (request != KERNEL_FIONREAD || file->type != FILE_TYPE_PIPE) return -LINUX_ENOTTY;
+    if (!PeekNamedPipe(file->handle, NULL, 0, NULL, &available, NULL)) available = 0;
+    int32_t count = available > INT32_MAX ? INT32_MAX : (int32_t)available;
+    memcpy(argument, &count, sizeof(count));
+    return 0;
+}
+
+static uint32_t file_poll_mask(void *object) {
+    WindowsFile *file = object;
+    if (file->type != FILE_TYPE_PIPE) return GUEST_EVENT_IN | GUEST_EVENT_OUT;
+    int writer = (flags_of(file) & KOPEN_ACCMODE) == KOPEN_WRONLY;
+    DWORD available = 0;
+    if (PeekNamedPipe(file->handle, NULL, 0, NULL, &available, NULL))
+        return writer ? GUEST_EVENT_OUT : available ? GUEST_EVENT_IN : 0;
+    DWORD error = GetLastError();
+    if (error == ERROR_BROKEN_PIPE || error == ERROR_PIPE_NOT_CONNECTED) return writer ? GUEST_EVENT_ERR : GUEST_EVENT_HUP;
+    // A write end usually lacks the read access peeking needs.
+    return writer || error == ERROR_ACCESS_DENIED ? GUEST_EVENT_OUT : GUEST_EVENT_ERR;
+}
+
+// An overlapped pipe is nonblocking by how its transfers wait; another pipe's write end by the
+// host's wait mode, which a read end does not need (stream_io peeks first). An imported handle may
+// lack the right to change its wait mode: it keeps the mode it has, and stays usable.
+static int set_wait_mode(const WindowsFile *file, int before, int after) {
+    if (!((before ^ after) & KOPEN_NONBLOCK) || !writable(after) || file->type != FILE_TYPE_PIPE ||
+        (file->properties & WINDOWS_FILE_OVERLAPPED))
+        return 0;
+    DWORD mode = after & KOPEN_NONBLOCK ? PIPE_NOWAIT : PIPE_WAIT;
+    if (!SetNamedPipeHandleState(file->handle, &mode, NULL, NULL) && !(file->properties & WINDOWS_FILE_IMPORTED))
+        return -LINUX_EINVAL;
+    return 0;
+}
+
+static int file_get_flags(void *object) { return flags_of(object); }
+
+static int file_set_flags(void *object, unsigned open_flags) {
+    WindowsFile *file = object;
+    enum { CHANGEABLE = KOPEN_APPEND | KOPEN_NONBLOCK };
+    int before = flags_of(file);
+    int after = (before & ~CHANGEABLE) | (int)(open_flags & CHANGEABLE);
+    int error = set_wait_mode(file, before, after);
+    if (!error) InterlockedExchange(&file->flags, after);
+    return error;
+}
+
+static void file_close(void *object) {
+    WindowsFile *file = object;
+    CloseHandle(file->handle);
+    free(file->batch);
+    free(file);
+}
+
+const KernelFileOps windows_file_ops = {
+    .read = file_read,
+    .write = file_write,
+    .pread = file_pread,
+    .pwrite = file_pwrite,
+    .lseek = file_lseek,
+    .getdents = file_getdents,
+    .ftruncate = file_ftruncate,
+    .ioctl = file_ioctl,
+    .poll_mask = file_poll_mask,
+    .set_flags = file_set_flags,
+    .get_flags = file_get_flags,
+    .stat = file_stat,
+    .statfs = file_statfs,
+    .fsync = file_fsync,
+    .chmod = file_chmod,
+    .utimens = file_utimens,
+    .close = file_close,
+};
+
+// ---- Making files -----------------------------------------------------------------------------
+
+int windows_file_open(void *handle, uint64_t kflags, unsigned properties, const void *owner,
+                      const KernelBlockHooks *block, GuestFdResource *out) {
+    WindowsFile *file = calloc(1, sizeof(*file));
+    if (!file) {
+        CloseHandle(handle);
+        return -LINUX_ENOMEM;
+    }
+    // What a file system opens is on a disk. Asking the host costs a call, and Wine updates the
+    // file's access time when asked.
+    DWORD type = owner ? FILE_TYPE_DISK : GetFileType(handle) & ~FILE_TYPE_REMOTE, attributes = 0;
+    int directory = type == FILE_TYPE_DISK && !nt_attributes(handle, &attributes) &&
+                    (attributes & FILE_ATTRIBUTE_DIRECTORY);
+    // What an open file keeps of its open flags: its access, status flags and O_DIRECTORY.
+    uint64_t kept = ~(uint64_t)(KOPEN_CREAT | KOPEN_EXCL | KOPEN_NOCTTY | KOPEN_TRUNC | KOPEN_CLOEXEC | KOPEN_DIRECTORY);
+    int flags = (int)(kflags & kept) | (directory ? KOPEN_DIRECTORY : 0);
+    *file = (WindowsFile){.handle = handle, .owner = owner, .block = block, .flags = flags,
+                          .properties = properties, .type = type, .restart = 1};
+    int error = set_wait_mode(file, flags & ~KOPEN_NONBLOCK, flags);
+    if (error) {
+        file_close(file);
+        return error;
+    }
+    *out = (GuestFdResource){.handle = (uintptr_t)handle, .metadata = file, .kind = GUEST_FILE_NATIVE,
+                             .ops = &windows_file_ops};
+    return 0;
+}
+
+const void *windows_file_owner(const GuestFdResource *resource) {
+    return resource->ops == &windows_file_ops ? ((const WindowsFile *)resource->metadata)->owner : NULL;
+}
+
+void *windows_file_handle(const GuestFdResource *resource) {
+    return resource->ops == &windows_file_ops ? ((const WindowsFile *)resource->metadata)->handle : NULL;
+}
+
+int windows_files_install_standard(GuestFdTable *files, const KernelBlockHooks *block) {
+    static const DWORD names[] = {STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE};
+    HANDLE process = GetCurrentProcess();
+    for (int fd = 0; fd < 3; ++fd) {
+        HANDLE handle = GetStdHandle(names[fd]), copy;
+        if (!handle || handle == INVALID_HANDLE_VALUE) continue;
+        if (!DuplicateHandle(process, handle, process, &copy, 0, FALSE, DUPLICATE_SAME_ACCESS)) return -LINUX_EMFILE;
+        GuestFdResource resource;
+        int error = windows_file_open(copy, fd ? KOPEN_WRONLY : KOPEN_RDONLY, WINDOWS_FILE_IMPORTED, NULL, block,
+                                      &resource);
+        if (error) return error;
+        error = guest_fd_install(files, fd, resource, 0);
+        if (error < 0) return error;
+    }
+    return 0;
+}
+
+int windows_file_inherit(const GuestFdResource *resource, WindowsFileRecord *record) {
+    if (resource->ops != &windows_file_ops) return 0;
+    WindowsFile *file = resource->metadata;
+    HANDLE process = GetCurrentProcess(), copy;
+    if (!DuplicateHandle(process, file->handle, process, &copy, 0, TRUE, DUPLICATE_SAME_ACCESS)) return -LINUX_EMFILE;
+    *record = (WindowsFileRecord){.handle = (uint64_t)(uintptr_t)copy, .flags = (uint64_t)flags_of(file),
+                                  .properties = file->properties};
+    return 1;
+}
+
+int windows_file_adopt(const WindowsFileRecord *record, const KernelBlockHooks *block, GuestFdResource *out) {
+    return windows_file_open((HANDLE)(uintptr_t)record->handle, record->flags, record->properties, NULL, block, out);
+}
