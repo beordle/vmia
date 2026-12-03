@@ -110,18 +110,31 @@ typedef enum {
 // The granularity in which the engine commits code memory (X86ShadowHost.commit_code).
 enum { X86_CODE_COMMIT_STEP = 64 * 1024 };
 
+// Code memory is never writable and executable at once (refactor/05-engine.md, "Isolation"). A
+// bank (allocate_code) has two parts: code from its start, which the CPU runs and which is only
+// ever read-execute where it runs, and indirect branch cells at its end, which translated code
+// writes and which are read-write and never executable. The engine writes code through another
+// view of the same memory (writable_code), at another address, which is never executable.
 typedef struct {
     const GuestMemory *memory;
-    // Address space for translated code at exactly `address`, or anywhere when `address` is 0;
-    // NULL when that is not possible. With commit_code, it only needs to be reserved: the engine
-    // commits what it uses. Without commit_code, all of it must be read-write-execute memory.
+    // Address space for a bank of translated code of `size` bytes at exactly `address`, or
+    // anywhere when `address` is 0; NULL when that is not possible. It only needs to be reserved:
+    // the engine commits what it uses (commit_code).
     void *(*allocate_code)(uintptr_t address, size_t size);
-    // Makes [address, address + size) of memory from allocate_code read-write-execute, which
-    // takes it from the commit limit. Both are multiples of X86_CODE_COMMIT_STEP. Returns 0, or
-    // -1 when the memory is not available. Optional.
-    int (*commit_code)(void *address, size_t size);
-    // Gives back [address, address + size), all of what one allocate_code returned. Optional:
-    // without it, a bank the engine cannot use stays reserved.
+    // Commits [address, address + size) of a bank: read-execute code, with a writable view of it
+    // (writable_code), or, with `cells`, read-write cells. Either takes it from the commit limit.
+    // Both are multiples of X86_CODE_COMMIT_STEP; code is committed from the bank's start and
+    // cells from its end, and the two never meet. Returns 0, or -1 when the memory is not
+    // available.
+    int (*commit_code)(void *address, size_t size, int cells);
+    // Where the engine writes [address, address + size), committed code of one bank: the same
+    // memory, writable and not executable. What it writes there is what the CPU runs at
+    // `address` from then on. The host keeps that so for this process alone, also when the
+    // process forks or the code was mapped from the cache (ContentCache.map). Never fails: a host
+    // that cannot make the memory its own ends the process.
+    unsigned char *(*writable_code)(void *address, size_t size);
+    // Gives back [address, address + size), all of what one allocate_code returned, with its
+    // writable view. Optional: without it, a bank the engine cannot use stays reserved.
     void (*release_code)(void *address, size_t size);
     // Makes one guest page read-only while code translated from it is live, and writable again.
     // Returns 0, or -1 when the host could not (Linux: the map count limit).
@@ -160,8 +173,8 @@ typedef struct {
     X86ShadowMode mode;
     // Where translated images are kept between runs and shared between processes, under kind
     // X86_SHADOW_CACHE_KIND (core/content_cache.h). Optional: without it every run translates its
-    // images again. ContentCache.map puts code in memory from allocate_code; without it, the engine
-    // copies the entry.
+    // images again. ContentCache.map puts code in memory from allocate_code, read-execute; without
+    // it, the engine copies the entry.
     const ContentCache *cache;
     // Runs run(argument) on a new host thread that is no guest thread: it takes no signals and
     // never runs guest code. Returns 0, or -1 when it cannot. Optional: without it, the guest waits

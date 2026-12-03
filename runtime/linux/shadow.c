@@ -38,6 +38,7 @@
 #include <time.h>
 #include <sys/mman.h>
 #include <sys/random.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -66,12 +67,96 @@ typedef struct {
     LinuxGuestThread *thread; // whose state it is (shadow_kick_state)
 } ShadowThread;
 
-// Code banks are reserved without access and without commit charge (MAP_NORESERVE); commit_code
-// makes the parts the engine uses read-write-execute, and only those count against the commit
-// limit.
+// ---- Code banks: never writable and executable at once ----------------------------------------
+//
+// A bank's code is a memfd mapped twice (engine/shadow/x86_64.h, X86ShadowHost): shared and
+// read-execute where the CPU runs it, in the bank's reservation, and shared and read-write in a
+// reservation of its own, where the engine writes. Its cells are private anonymous memory at the
+// end of the reservation, read-write. A host fork shares a memfd where it copied private memory:
+// after one, each page of a bank's code is the process's own again only once the process writes it
+// (writable_code), as a private page would be after a fork. The process then has a new memfd for
+// the bank, whose write view replaces the old one: the page is copied into it and mapped from it
+// where it runs, page by page; pages it does not write stay the old memfd's, which no process
+// writes any more. Code mapped from the cache (ContentCache.map: a private read-execute file
+// mapping) becomes the memfd's the same way when the engine first writes it.
+//
+// The banks are only ever added, under banks.lock; any thread finds one without it (a released
+// bank keeps its slot, empty). A bank's pages change only under the engine's lock, or, for a bank
+// an image is built in, by its builder alone (the engine's thread, or the copy of the process that
+// finishes the images, run_apart), which the engine's lock does not cover (x86_64_image.c).
+
+enum { BANK_PAGES = 64 * 1024 * 1024 / PAGE_BYTES, MAX_CODE_BANKS = 1024 };
+
+typedef struct {
+    unsigned char *exec, *write; // the bank, and the writable view of its code
+    size_t size;                 // 0 once released
+    int fd;                      // the memfd the write view maps
+    dev_t fd_device;             // which memfd that is: a copy of the process may have closed fd
+    ino_t fd_inode;
+    unsigned generation;         // of `forks` when the write view became this process's own
+    size_t mapped;               // bytes of code from the bank's start that are committed or mapped from the cache
+    uint64_t own[BANK_PAGES / 64]; // the pages that run from the memfd of the write view
+} CodeBank;
+
+static struct {
+    pthread_mutex_t lock;
+    CodeBank *list[MAX_CODE_BANKS];
+    size_t count;
+} banks = {.lock = PTHREAD_MUTEX_INITIALIZER};
+
+// Host forks so far, in this process and its parents: each makes every bank's memfd shared. It
+// counts a fork before it happens, with the engine's lock held, so that no write of the engine
+// reaches a memfd the other process runs. A bank an image is being built in, which the lock does
+// not cover, is written after the fork by at most one of the two processes, which then makes it its
+// own first like any other.
+static unsigned forks;
+
+static void forking(void) { __atomic_add_fetch(&forks, 1, __ATOMIC_RELEASE); }
+
+static unsigned fork_count(void) { return __atomic_load_n(&forks, __ATOMIC_ACQUIRE); }
+
+static CodeBank *bank_of(const void *address) {
+    size_t count = __atomic_load_n(&banks.count, __ATOMIC_ACQUIRE);
+    for (size_t i = 0; i < count; ++i) {
+        CodeBank *bank = banks.list[i];
+        if ((uintptr_t)address - (uintptr_t)bank->exec < __atomic_load_n(&bank->size, __ATOMIC_ACQUIRE)) return bank;
+    }
+    return NULL;
+}
+
+static _Noreturn void code_failure(const char *what) {
+    fprintf(stderr, "elfrun-linux: code memory: %s: %s\n", what, strerror(errno));
+    _exit(EXIT_WORKER_FAILURE);
+}
+
+// A new memfd for the bank, sparse (its pages take memory once written). 0, or -1.
+static int code_memfd(CodeBank *bank) {
+    int fd = memfd_create("elfrun-code", MFD_CLOEXEC);
+    struct stat status;
+    if (fd >= 0 && (ftruncate(fd, (off_t)bank->size) || fstat(fd, &status))) {
+        close(fd);
+        fd = -1;
+    }
+    if (fd < 0) return -1;
+    bank->fd = fd;
+    bank->fd_device = status.st_dev;
+    bank->fd_inode = status.st_ino;
+    return 0;
+}
+
+// Closes the bank's memfd, if the descriptor is still that (a copy of the process that closed its
+// descriptors may have reused the number).
+static void close_memfd(const CodeBank *bank) {
+    struct stat status;
+    if (!fstat(bank->fd, &status) && status.st_dev == bank->fd_device && status.st_ino == bank->fd_inode)
+        close(bank->fd);
+}
+
+// Code banks are reserved without access and without commit charge (MAP_NORESERVE).
 static void *allocate_code(uintptr_t address, size_t size) {
     // Code banks never go inside the guest's address range: the guest could map over them.
     if (address && address + size > engine.space->low && address < engine.space->high) return NULL;
+    if (size > (size_t)BANK_PAGES * PAGE_BYTES) return NULL;
     void *code = mmap((void *)address, size, PROT_NONE,
                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | (address ? MAP_FIXED_NOREPLACE : 0), -1, 0);
     if (code == MAP_FAILED) return NULL;
@@ -79,18 +164,109 @@ static void *allocate_code(uintptr_t address, size_t size) {
         munmap(code, size);
         return NULL;
     }
-    return code;
+    CodeBank *bank = calloc(1, sizeof(*bank));
+    void *write = MAP_FAILED;
+    if (bank) {
+        *bank = (CodeBank){.exec = code, .size = size, .fd = -1, .generation = fork_count()};
+        if (!code_memfd(bank)) write = mmap(NULL, size, PROT_NONE, MAP_SHARED, bank->fd, 0);
+        bank->write = write;
+    }
+    pthread_mutex_lock(&banks.lock);
+    int listed = write != MAP_FAILED && banks.count < MAX_CODE_BANKS;
+    if (listed) {
+        __atomic_store_n(&banks.list[banks.count], bank, __ATOMIC_RELAXED);
+        __atomic_store_n(&banks.count, banks.count + 1, __ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(&banks.lock);
+    if (listed) return code;
+    if (write != MAP_FAILED) munmap(write, size);
+    if (bank && bank->fd >= 0) close(bank->fd);
+    free(bank);
+    munmap(code, size);
+    return NULL;
 }
 
-static void release_code(void *address, size_t size) { munmap(address, size); }
-
-static int commit_code(void *address, size_t size) {
-    return mprotect(address, size, PROT_READ | PROT_WRITE | PROT_EXEC) ? -1 : 0;
+static void release_code(void *address, size_t size) {
+    CodeBank *bank = bank_of(address);
+    if (bank) {
+        __atomic_store_n(&bank->size, 0, __ATOMIC_RELEASE);
+        munmap(bank->write, size);
+        close_memfd(bank);
+    }
+    munmap(address, size);
 }
+
+static void set_own(CodeBank *bank, size_t page) { bank->own[page / 64] |= UINT64_C(1) << (page % 64); }
+static int is_own(const CodeBank *bank, size_t page) { return (int)(bank->own[page / 64] >> (page % 64) & 1); }
+
+// Maps [offset, offset + size) of the bank's memfd where its code runs.
+static int map_runs(CodeBank *bank, size_t offset, size_t size) {
+    void *at = bank->exec + offset;
+    return mmap(at, size, PROT_READ | PROT_EXEC, MAP_SHARED | MAP_FIXED, bank->fd, (off_t)offset) == at ? 0 : -1;
+}
+
+// After a fork, the bank's memfd is shared with another process: the write view takes a new one,
+// which holds none of the pages yet.
+static void make_own(CodeBank *bank) {
+    if (bank->generation == fork_count()) return;
+    CodeBank old = *bank;
+    if (code_memfd(bank) || mmap(bank->write, bank->size, PROT_NONE, MAP_SHARED | MAP_FIXED, bank->fd, 0) != bank->write ||
+        mprotect(bank->write, bank->mapped, PROT_READ | PROT_WRITE))
+        code_failure("cannot make a bank its own after a fork");
+    close_memfd(&old);
+    bank->generation = fork_count();
+    memset(bank->own, 0, sizeof(bank->own));
+}
+
+static int commit_code(void *address, size_t size, int cells) {
+    if (cells) return mprotect(address, size, PROT_READ | PROT_WRITE) ? -1 : 0;
+    CodeBank *bank = bank_of(address);
+    if (!bank) return -1;
+    make_own(bank);
+    size_t offset = (size_t)((unsigned char *)address - bank->exec), end = offset + size;
+    // What the cache mapped stays as it is until it is written.
+    if (offset < bank->mapped) offset = bank->mapped;
+    if (offset >= end) return 0;
+    if (mprotect(bank->write + offset, end - offset, PROT_READ | PROT_WRITE) || map_runs(bank, offset, end - offset))
+        return -1;
+    for (size_t page = offset / PAGE_BYTES; page < end / PAGE_BYTES; ++page) set_own(bank, page);
+    bank->mapped = end;
+    return 0;
+}
+
+static unsigned char *writable_code(void *address, size_t size) {
+    CodeBank *bank = bank_of(address);
+    if (!bank) code_failure("not a bank");
+    make_own(bank);
+    size_t offset = (size_t)((unsigned char *)address - bank->exec);
+    for (size_t page = offset / PAGE_BYTES; page <= (offset + size - 1) / PAGE_BYTES; ++page) {
+        if (is_own(bank, page)) continue;
+        size_t at = page * PAGE_BYTES;
+        memcpy(bank->write + at, bank->exec + at, PAGE_BYTES);
+        if (map_runs(bank, at, PAGE_BYTES)) code_failure("cannot map a page of code");
+        set_own(bank, page);
+    }
+    return bank->write + offset;
+}
+
+// The cache's entries are mapped read-execute, and are the bank's code until the engine writes
+// them (writable_code).
+static int map_cached_code(void *handle, uint64_t offset, void *address, size_t size) {
+    CodeBank *bank = bank_of(address);
+    if (!bank || address != bank->exec || bank->mapped || posix_content_cache.map(handle, offset, address, size))
+        return -1;
+    size_t end = (size + PAGE_BYTES - 1) & ~(size_t)(PAGE_BYTES - 1);
+    if (mprotect(bank->write, end, PROT_READ | PROT_WRITE)) return -1;
+    bank->mapped = end;
+    return 0;
+}
+
+static ContentCache code_cache;
 
 static int protect_page(uint64_t page, int writable) {
-    // The page keeps its guest permissions apart from write; watched pages are executable code.
-    return mprotect((void *)(uintptr_t)page, PAGE_BYTES, PROT_READ | PROT_EXEC | (writable ? PROT_WRITE : 0)) ? -1 : 0;
+    // The page keeps its guest permissions apart from write; guest pages are never host-executable
+    // (linux/memory.c).
+    return mprotect((void *)(uintptr_t)page, PAGE_BYTES, PROT_READ | (writable ? PROT_WRITE : 0)) ? -1 : 0;
 }
 
 static _Noreturn void fault(uint64_t guest_rip, X86ShadowFault kind) {
@@ -280,6 +456,8 @@ static const char *shadow_init(const LinuxEngineConfig *config) {
     engine.safe_point = config->safe_point;
     engine.sent_signal = config->sent_signal;
     engine.print_stats = getenv("ELFRUN_SHADOW_STATS") != NULL;
+    code_cache = posix_content_cache;
+    code_cache.map = map_cached_code;
     const X86ShadowHost host = {
         .memory = &config->space->memory,
         .lock_memory = lock_memory,
@@ -287,6 +465,7 @@ static const char *shadow_init(const LinuxEngineConfig *config) {
         .allocate_code = allocate_code,
         .release_code = release_code,
         .commit_code = commit_code,
+        .writable_code = writable_code,
         .protect_page = protect_page,
         .fault = fault,
         .safe_point = config->safe_point ? safe_point : NULL,
@@ -294,15 +473,17 @@ static const char *shadow_init(const LinuxEngineConfig *config) {
         .policy = config->insn_policy,
         .insn = {.random = random_bytes},
         .mode = config->mode,
-        .cache = &posix_content_cache,
+        .cache = &code_cache,
         .start_thread = start_thread,
         .run_apart = run_apart,
         .trace = getenv("ELFRUN_SHADOW_TRACE") != NULL,
     };
     if (x86_shadow_init(&host)) return "cannot start the shadow engine";
     // The worker forks (guest fork): the child must not inherit the engine's lock held, nor work
-    // for a thread it does not have.
-    if (pthread_atfork(x86_shadow_lock, x86_shadow_unlock, fork_child))
+    // for a thread it does not have. Both processes then share the banks' memfds (writable_code):
+    // the fork is counted with the lock held (prepare handlers run in the reverse order of their
+    // registration).
+    if (pthread_atfork(forking, NULL, NULL) || pthread_atfork(x86_shadow_lock, x86_shadow_unlock, fork_child))
         return "cannot register the engine's fork handlers";
     struct sigaction action = {.sa_sigaction = on_fault, .sa_flags = SA_SIGINFO | SA_ONSTACK};
     // A kick waits until the fault is dealt with: it must see where the thread goes on.

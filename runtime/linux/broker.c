@@ -2,6 +2,7 @@
 
 #include "broker.h"
 #include "host_process.h"
+#include "syscall_filter.h"
 #include "../core/broker.h"
 #include "../core/errno_map.h"
 #include "../host/posix/ipc.h"
@@ -316,10 +317,11 @@ static void reap_children(void) {
         pid_t pid = linux_reap_child(&broker.instance.instance, &status, &usage);
         if (pid <= 0) return;
         if (WIFSTOPPED(status) || WIFCONTINUED(status)) {
-            kernel_ptable_stopped(table, kernel_ptable_pid_of_host(table, pid), WIFSTOPPED(status) ? WSTOPSIG(status) : 0);
+            // The guest's stop signal, which its host stop (SIGSTOP) does not say.
+            int stop = kernel_ptable_stopped(table, kernel_ptable_pid_of_host(table, pid),
+                                             WIFSTOPPED(status) ? WSTOPSIG(status) : 0);
             // The terminal stopped the instance (^Z): the caller's shell sees its job stop, and
             // continues the whole group.
-            int stop = WIFSTOPPED(status) ? WSTOPSIG(status) : 0;
             if (pid == broker.first && (stop == SIGTSTP || stop == SIGTTIN || stop == SIGTTOU)) kill(getpid(), SIGSTOP);
             continue;
         }
@@ -389,5 +391,6 @@ void linux_broker_start(KernelInstanceShared *shared, const KernelProcessTableHo
     close(ends[1]);
     channel = ends[0];
     broker.first = first;
+    if (linux_syscall_filter_install()) fail("cannot install the system call filter");
     serve();
 }
