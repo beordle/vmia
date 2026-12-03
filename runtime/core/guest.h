@@ -55,44 +55,6 @@ const char *elf_plan(const unsigned char *bytes, size_t size, GuestMachine machi
 const char *elf_plan_executable(const unsigned char *bytes, size_t size, GuestMachine machine, ElfImage *image);
 const char *elf_plan_library(const unsigned char *bytes, size_t size, GuestMachine machine, ElfImage *image);
 void elf_plan_destroy(ElfImage *image);
-// The code of one loaded image (a program or library): its executable memory lies in
-// [start, end), and `entries` are known entry points into it, such as the ELF entry and the
-// addresses elf_function_addresses finds. Engines that translate ahead of time start there.
-typedef struct {
-    uint64_t start, end;
-    const uint64_t *entries;
-    size_t entry_count;
-} GuestCodeImage;
-
-// The addresses of the functions the image's symbol tables (.symtab, .dynsym) define, plus `bias`:
-// entry points of its code for engines that translate ahead of time. Returns a malloc'ed array
-// with *count entries, or NULL when there are none (stripped images have only .dynsym, or none).
-uint64_t *elf_function_addresses(const unsigned char *bytes, size_t size, uint64_t bias, size_t *count);
-// The code image of ELF file `bytes`, planned as `plan` and loaded with `bias`: its pages, from the
-// first region's to the end of the last (`page_size` aligned), with its functions
-// (elf_function_addresses) and its entry (plan->entry, which loaders leave biased) as entries.
-// 0, or -1 without memory. guest_code_image_release frees the entries.
-int guest_code_image(const unsigned char *bytes, size_t size, const ElfImage *plan, uint64_t bias, size_t page_size,
-                     GuestCodeImage *out);
-void guest_code_image_release(GuestCodeImage *image);
-
-// An ELF file read in pieces, for a file that is not in memory: `read` puts up to `size` bytes
-// from `offset` at `buffer` and returns how many (fewer only at the end of the file), or a
-// negative errno.
-typedef struct {
-    int64_t (*read)(void *context, void *buffer, size_t size, uint64_t offset);
-    void *context;
-} ElfReader;
-
-// Whether a private mapping of `file` at `offset`, [start, start + size), is the code of an ELF
-// image for `machine`, as a dynamic linker maps it: the file pages of an executable PT_LOAD
-// segment, from that segment's first page, at the address the segment's virtual address puts them
-// for some load bias. Returns 1 with `image` describing that code (start..end, the part of the
-// mapping the segment's file bytes cover) and its entry points (malloc'ed; the caller frees them),
-// or 0.
-int elf_mapped_code(const ElfReader *file, GuestMachine machine, uint64_t start, uint64_t size, uint64_t offset,
-                    uint64_t page_size, GuestCodeImage *image);
-
 // What the auxiliary vector says about the guest's CPU: AT_HWCAP, AT_HWCAP2, AT_PLATFORM, and
 // AT_MINSIGSTKSZ (0: none), the stack its signal frames take (abi/signal_layout.h). abi/cpu_model.h
 // derives it from the guest's CPU model (guest_cpu_auxv).

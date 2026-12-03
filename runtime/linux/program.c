@@ -4,15 +4,12 @@
 #include "../core/sys_file.h"
 #include "../core/vdso.h"
 
-#include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/random.h>
 
 void linux_program_release(LinuxPreparedProgram *prepared) {
     kernel_program_release(&prepared->program);
-    for (size_t i = 0; i < sizeof(prepared->images) / sizeof(prepared->images[0]); ++i)
-        guest_code_image_release(&prepared->images[i]);
     *prepared = (LinuxPreparedProgram){0};
 }
 
@@ -65,8 +62,8 @@ static uint64_t image_end(const LinuxAddressSpace *space, const ElfImage *image,
     return (last.start.value + last.size + bias + mask) & ~mask;
 }
 
-// The vDSO, a one-page image, which `image` describes for the engines.
-static int64_t install_vdso(LinuxAddressSpace *space, GuestCodeImage *image) {
+// The vDSO, a one-page image.
+static int64_t install_vdso(LinuxAddressSpace *space) {
     size_t page = space->memory.page_size;
     int64_t address = linux_memory_reserve(space, 0, page, 0);
     if (address < 0) return address;
@@ -74,7 +71,6 @@ static int64_t install_vdso(LinuxAddressSpace *space, GuestCodeImage *image) {
     if (guest_vdso_build(vdso, page, GUEST_X86_64, GUEST_VDSO_X86_SYSCALL)) return -LINUX_ENOMEM;
     int error = linux_memory_protect(space, (uint64_t)address, page, PROT_READ | PROT_EXEC);
     if (error) return error;
-    guest_vdso_code_image((GuestAddress){(uint64_t)address}, page, image);
     MmSpace view = linux_memory_view(space);
     guest_vdso_clock_attach(&view, space->lock, (GuestAddress){(uint64_t)address}, VDSO_VERSION);
     return address;
@@ -91,26 +87,21 @@ int linux_program_install(LinuxAddressSpace *space, LinuxPreparedProgram *prepar
     if (stack < 0) return (int)stack;
     int64_t bias = load_elf(space, exec->contents.data, &program->image, MM_ARENA_PROGRAMS);
     if (bias < 0) return (int)bias;
-    *out = (LinuxProgram){.entry = program->image.entry.value, .images = prepared->images};
+    *out = (LinuxProgram){.entry = program->image.entry.value};
     space->brk_start = space->brk = image_end(space, &program->image, (uint64_t)bias);
 
     // A dynamically linked program starts in its interpreter, which loads the rest.
     GuestAddress interpreter_base = {0};
-    int64_t interpreter_bias = 0;
     if (program->image.interpreter) {
-        interpreter_bias = load_elf(space, program->interpreter_contents.data, &program->interpreter, 0);
+        int64_t interpreter_bias = load_elf(space, program->interpreter_contents.data, &program->interpreter, 0);
         if (interpreter_bias < 0) return (int)interpreter_bias;
         out->entry = program->interpreter.entry.value;
+        uint64_t mask = space->memory.page_size - 1;
+        interpreter_base.value = (program->interpreter.regions[0].start.value & ~mask) + (uint64_t)interpreter_bias;
     }
-    int count = kernel_program_code_images(program, (uint64_t)bias, (uint64_t)interpreter_bias,
-                                           space->memory.page_size, prepared->images);
-    if (count < 0) return count;
-    out->image_count = (size_t)count;
-    if (count == 2) interpreter_base.value = prepared->images[1].start;
 
-    int64_t vdso = install_vdso(space, &prepared->images[out->image_count]);
+    int64_t vdso = install_vdso(space);
     if (vdso < 0) return (int)vdso;
-    if (prepared->images[out->image_count].entry_count) ++out->image_count;
     unsigned char random[16];
     if (getrandom(random, sizeof(random), 0) != sizeof(random)) return -LINUX_EIO;
     GuestAddress sp;

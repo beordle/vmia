@@ -4,7 +4,7 @@
 
 ## 决定：原地执行退役，guest 代码一律经翻译引擎执行
 
-**项目负责人已改变决定。** 早先写在这里的"原地执行是必备能力，保留；退役方案已由项目负责人否决"不再成立。现在的决定是：在所有宿主上，guest 代码一律经翻译引擎（影子引擎及其 AOT 模式）执行，原地执行退役。理由：
+**项目负责人已改变决定。** 早先写在这里的"原地执行是必备能力，保留；退役方案已由项目负责人否决"不再成立。现在的决定是：在所有宿主上，guest 代码一律经翻译引擎（影子引擎）执行，原地执行退役。影子引擎的 AOT 模式后来也退役了，不留持久缓存（[05-engine.md](05-engine.md)"AOT 退役"）。理由：
 
 - **原地执行没有安全点。** guest 指令直接在宿主 CPU 上跑，引擎无法让线程停在已知状态，所以快照和迁移（[11-snapshot.md](11-snapshot.md)）做不到。
 - **它执行不了指令策略和 guest CPU 模型。** guest 看到并使用宿主的全部特性，同一程序在不同宿主上的行为就不一致；跨宿主一致性需要每条指令都经过翻译器（[05-engine.md](05-engine.md) 的指令策略和 CPU 模型）。
@@ -16,7 +16,7 @@
 
 | 引擎 | 适用 | 做法 | 现在的实现 |
 | --- | --- | --- | --- |
-| shadow（影子翻译，含 AOT 模式） | 所有宿主、所有 guest | 代码页对宿主只是数据，按页或按块翻译到影子区执行 | macOS：`fixed_native.c`（`macos/worker.c`）。Windows x64：`engine/shadow/x86_64*.c`（`windows/worker.c`）。Windows ARM64：`aarch64_worker.c`。Linux：`linux/shadow.c` |
+| shadow（影子翻译） | 所有宿主、所有 guest | 代码页对宿主只是数据，按页或按块翻译到影子区执行 | macOS：`fixed_native.c`（`macos/worker.c`）。Windows x64：`engine/shadow/x86_64*.c`（`windows/worker.c`）。Windows ARM64：`aarch64_worker.c`。Linux：`linux/shadow.c` |
 
 原地执行（native）已在所有宿主上删除。下面的盘点描述删除前的原地路径。
 
@@ -29,7 +29,7 @@
 | 能力 | 原地路径的实现 | 影子引擎的对应 | 差距 |
 | --- | --- | --- | --- |
 | 运行静态 PIE | 路径 4：`install_program` → `map_image` → `enter_guest` | `fixed_native_install` 对非固定地址的程序同样装载（`load_interpreter_segments`）；从影子进程 `execve` 出来的静态 PIE 今天已经走这里 | 功能无。性能：真机上影子对原生的耗时**未测** |
-| 带解释器的动态 PIE 用构建期 profile 原地执行（busybox、musl、Node、Python、rg/tmux/vim、bash/curl/zstd） | 路径 1：`rewrite_x18.py` 生成 `*_profile.h`，`install_program` 的 `ELF_RUNTIME_ALPINE` 分支、`install_x18`、`map_library`、`library_mmap`；只在 `build.sh` 给了 Alpine rootfs 时编进去 | 默认构建（不给 rootfs）里这些程序本来就走影子引擎 | 功能无：只是性能优化，且只在专门的 profile 构建里存在。经验：补丁点可以在构建期按文件摘要预先算好，启动时不扫描；影子引擎的 AOT 模式是同一思路的通用版本（按内容缓存整份翻译） |
+| 带解释器的动态 PIE 用构建期 profile 原地执行（busybox、musl、Node、Python、rg/tmux/vim、bash/curl/zstd） | 路径 1：`rewrite_x18.py` 生成 `*_profile.h`，`install_program` 的 `ELF_RUNTIME_ALPINE` 分支、`install_x18`、`map_library`、`library_mmap`；只在 `build.sh` 给了 Alpine rootfs 时编进去 | 默认构建（不给 rootfs）里这些程序本来就走影子引擎 | 功能无：只是性能优化，且只在专门的 profile 构建里存在。经验：补丁点可以在构建期按文件摘要预先算好，启动时不扫描；影子引擎的 AOT 模式曾是同一思路的通用版本（按内容缓存整份翻译），已退役 |
 | 固定地址 `ET_EXEC` 原地 rebase（`ELFRUN_NATIVE_REBASE=1`，实验） | 路径 3：`core/elf_rebase.c` 规划，`map_image` 打补丁，`replay_rebase_access`、`replay_rebase_pair` 和 `dispatch_fault` 里的分支在故障时重放旧地址的访问 | 固定地址程序默认就走影子引擎：低 4 GiB 窗口加 `fixed_bias`，翻译时改写地址（`redirect_low_window`） | 功能无（环境变量打开的实验路径） |
 | guest 申请可执行映射（`mmap`/`mprotect` 带 `PROT_EXEC`） | 只有匿名内存可以，且要有代码缓存（`can_protect` 里的 `guest_code_available`），区域带 `GUEST_SHADOW_EXEC`，由 `guest_code.c` 在代码缓存里执行；文件映射和镜像内的改动多数返回 `EACCES` | 任意映射都可以：宿主上只读、不可执行（`core/mm.c` 的 `host_access`），翻译时读 | 影子更强 |
 | guest 生成或修改代码（匿名 RWX 内存，V8、JSC 的常规方式） | `guest_code.c`：每条 guest 指令 8 个字的槽，16 KiB 页的写监视，代码代次；宿主作用域 `guest_code_host_enter/leave/block/unblock` | `fixed_native.c`：16 KiB 页的写监视（`arm_watch`、`handle_write_watch_fault`），可写页翻译时留快照，重译时比对（`aarch64_page_same_source`）；宿主作用域 `fixed_native_host_*`。Bun/JSC 今天就在影子引擎上跑（`tests/elf-runtime/bun_jsc.py`） | 功能无。性能见下文"JIT 改写代码的代价" |
@@ -54,7 +54,7 @@
 | `%fs:` 访问（TLS） | profile 列出每条，改成 `ud2`，`emulate_fs` 模拟 10 种指令形式 | 翻译器改写 `fs:` 访问（`emit_fs_rewritten`） | 功能无 |
 | vDSO | `GUEST_VDSO_X86_UD2`，页可执行 | `GUEST_VDSO_X86_SYSCALL`，页只读 | 功能无 |
 | guest 代码生成 | 可执行映射在宿主上也可执行，guest 生成的代码直接跑，但其中的 `syscall`、`%fs:` 不在 profile 里，执行到就出错；双映射 JIT 在这里能工作 | 写监视加失效；双映射 JIT 有上面同样的差距 | 无可用能力损失：模式 (i) 只能运行 profile 里的文件，它们都不用双映射（Node 的 V8 在 Linux x86-64 上用匿名内存）；仓库里的 x86-64 双映射夹具（`guest-jit-update-x86_64.S`、`guest-jit-threaded-x86_64.c`）没有接进任何运行器 |
-| 线程、信号、kick、`fork`、快照、控制通道、CPU 基线、指令策略 | 线程有；没有 kick（计算中的线程挡住 `execve`）；`fork` 不可用（guest 栈在 Windows 线程栈里）；拒绝 `--restore`、`--control`、`--cpu`、`--engine`、`--insn-policy` | 全部有 | 影子更强 |
+| 线程、信号、kick、`fork`、快照、控制通道、CPU 基线、指令策略 | 线程有；没有 kick（计算中的线程挡住 `execve`）；`fork` 不可用（guest 栈在 Windows 线程栈里）；拒绝 `--restore`、`--control`、`--cpu`、`--insn-policy` | 全部有 | 影子更强 |
 | 速度 | 原生速度 | x86-64 翻译器接近原生（上文数字） | 性能差距小 |
 
 ### JIT 改写代码的代价（性能经验）
@@ -71,7 +71,7 @@
 
 | 部分 | 结果 |
 | --- | --- |
-| Windows x64 模式 (i) | **已删除。** 没有影子 worker 缺少的可用能力（上表）。`windows/worker.c` 只剩影子和 AOT 引擎，`ELF_RUNTIME_X86_SHADOW` 删除；只有一个 Windows x64 构建 `windows/build_x86_64.sh`，产出 `elfrun.exe` 和 `elfrun-engine-test.exe`；`windows/build.py` 只构建测试夹具、打包 rootfs，再调用它构建 worker；检查 F 删除 |
+| Windows x64 模式 (i) | **已删除。** 没有影子 worker 缺少的可用能力（上表）。`windows/worker.c` 只剩影子引擎（当时还有 AOT 模式，后来退役），`ELF_RUNTIME_X86_SHADOW` 删除；只有一个 Windows x64 构建 `windows/build_x86_64.sh`，产出 `elfrun.exe` 和 `elfrun-engine-test.exe`；`windows/build.py` 只构建测试夹具、打包 rootfs，再调用它构建 worker；检查 F 删除 |
 | Windows ARM64 | 本来只有影子引擎（`aarch64_worker.c`），不变 |
 | macOS 路径 1（构建期 profile）和路径 3（原地 rebase） | **已删除。** 两者在默认构建里都不存在或不生效，对应的程序默认就走影子引擎；删除只去掉专门的 profile 构建和一个实验环境变量。`rewrite_x18.py`、`core/elf_rebase.c`、`build.sh` 的 rootfs 参数、检查 H 随之删除 |
 | 双映射 JIT 的正确性 | **已移植到影子引擎。** 从共享可执行映射（`GUEST_SHARED`）翻译的代码不算不可变；翻译时把所有可写共享映射在宿主上设成只读，guest 写任一个时（写故障）放开保护并丢弃全部共享代码；任何 guest 内存变化（`ExecHooks.invalidate`）同样丢弃，新的共享映射调用 `exec_invalidate`。没有共享可执行代码的程序不受影响，热路径不变。x86-64：`engine/shadow/x86_64.c` 的 `arm_shared_locked`、`drop_shared_locked`，用例是 `tests/linux/smoke.c` 的 `code-dual-mapped`（经 RW 写入 41、42、43，经 RX 调用三次，影子和 AOT 都通过；改动前得到 41、41、41）。aarch64：`macos/fixed_native.c` 同一方案（"Mirror:" 注释互指），宿主写区间（`host_enter`、`host_unblock`）先放开保护；`darwin_guest.c` 给共享映射加 `GUEST_SHARED`。**只编译过**，`jit_alias_aarch64.S` 的两个用例要在 Apple Silicon 上跑。Windows ARM64 的 `aarch64_worker.c` 没有移植。剩下的差距见 [90-known-defects.md](90-known-defects.md)"原地执行退役之后" |
@@ -229,6 +229,6 @@ const ExecHooks *exec_hooks(void);
 ## 本阶段完成后的状态
 
 - macOS：只有影子引擎；内核层只经 `ExecHooks` 与引擎交互。
-- Windows x64：只有影子 worker（含 AOT 模式），失效经 `ExecHooks`。
+- Windows x64：只有影子 worker，失效经 `ExecHooks`。
 - 不再有依赖 Unicorn 的源文件；交叉编译检查覆盖 `macos/` 下全部文件。
 - native 到 shadow 的 `execve` 不再持锁跨栈进入影子引擎。

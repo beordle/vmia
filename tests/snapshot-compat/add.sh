@@ -120,7 +120,7 @@ mkdir -p "$work/entry"
 # Freeze the guest once it is READY, in the writer, and have the worker exit.
 snap=$work/entry/snapshot
 if [ "$writer" = linux ]; then
-    (cd / && exec env ELFRUN_ENGINE=shadow ELFRUN_CPU=$cpu ELFRUN_CONTROL="$work/ctl" ${egress:+ELFRUN_EGRESS="$egress"} \
+    (cd / && exec env ELFRUN_CPU=$cpu ELFRUN_CONTROL="$work/ctl" ${egress:+ELFRUN_EGRESS="$egress"} \
         ${dns:+ELFRUN_DNS="$dns"} "$linux_worker" "$program" "$mode" "$argument") >"$work/run.out" 2>"$work/run.err" </dev/null &
     guest=$!
     wait_line "$work/run.out" "$ready" && timeout 30 sh -c 'echo "snapshot-exit $1" >"$2"' sh "$snap" "$work/ctl" || :
