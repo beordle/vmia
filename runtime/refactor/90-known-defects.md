@@ -215,7 +215,7 @@ macOS 和 Windows 上的原地执行（macOS 的原地静态 PIE、双映射 JIT
 | ~~文件锁~~ | ~~`flock`、`fcntl` 的 `F_SETLK*` 返回成功但不加锁，`F_GETLK` 总是 `F_UNLCK`~~ | 已消除：宿主文件经 `KernelFileOps.flock`、`.lock` 用宿主的 `flock`、`fcntl` 记录锁和 OFD 锁（跨 fork 有效，等待可被信号打断）；其他文件由 `core/file_lock.c` 在进程内按打开文件描述记账（`flock` 和 OFD 锁的冲突、`F_GETLK` 报告冲突、`F_SETLKW` 可中断地等待）。未覆盖：非宿主文件上进程自己的 POSIX 锁不记账（只与其他描述的 OFD 锁比较）；没有 `F_OFD_*` 的宿主（macOS）上 OFD 锁只在进程内有效；不做死锁检测（`EDEADLK`） |
 | `fallocate` | `core/sys_file.c` 只检查参数，范围超出文件末尾时以 `ftruncate` 延长，不预留空间 | 宿主有 `fallocate`/`F_PREALLOCATE` 时转交 |
 | ~~带 fs 前缀的 EVEX~~ | ~~翻译器拒绝~~ | 已做：fs 改写只把内存操作数的基址换成暂存寄存器（fs 基址 + 原基址），索引、比例和按原编码保留的位移都不动，所以 EVEX 的压缩 disp8 和 VSIB 都不用特殊处理；测试在 `tests/arch/x86_64/test_fs_rewrite.c`（check_build 的 X） |
-| ~~VEX 指令的 fs 改写~~ | ~~用的是 `d->rex`，VEX/EVEX 的寄存器扩展位不在那里（此前就有）~~ | 已做：解码把 REX、VEX、XOP、EVEX 的 W/R/X/B 统一放进 `ext`，vvvv 放进 `vvvv`，fs 改写和远 RIP 相对改写都从这里取。同类问题一并修了：暂存寄存器避开 vvvv 指名的寄存器、优先 rsi/rdi/rbp 以避开隐式使用的 rax 到 rdx（`shl … cl`、`cmpxchg8b`）；XOP 按前缀解码（此前当作 `pop`）；EVEX `0F 7A/7B` 有 ModRM；REX 后接旧前缀时被忽略、REX 后接 VEX/XOP/EVEX 为 #UD；无内存操作数的 fs 前缀原样保留，作用于隐式内存操作数（moffs、串指令、`xlat`、`maskmov`、`monitor`、`clzero`）的 fs 前缀翻译为 ud2。仍未处理：`call/jmp fs:[…]`（`emit_indirect_rm` 丢掉段前缀）、gs 前缀（不改写）、APX 的 REX2 |
+| ~~VEX 指令的 fs 改写~~ | ~~用的是 `d->rex`，VEX/EVEX 的寄存器扩展位不在那里（此前就有）~~ | 已做：解码把 REX、VEX、XOP、EVEX 的 W/R/X/B 统一放进 `ext`，vvvv 放进 `vvvv`，fs 改写和远 RIP 相对改写都从这里取。同类问题一并修了：暂存寄存器避开 vvvv 指名的寄存器、优先 rsi/rdi/rbp 以避开隐式使用的 rax 到 rdx（`shl … cl`、`cmpxchg8b`）；XOP 按前缀解码（此前当作 `pop`）；EVEX `0F 7A/7B` 有 ModRM；REX 后接旧前缀时被忽略、REX 后接 VEX/XOP/EVEX 为 #UD；无内存操作数的 fs 前缀原样保留，作用于隐式内存操作数（moffs、串指令、`xlat`、`maskmov`、`monitor`、`clzero`）的 fs 前缀翻译为 ud2。仍未处理：`call/jmp fs:[…]`（`emit_indirect_rm` 丢掉段前缀）、APX 的 REX2。gs 前缀（和 fs 以外的其他段前缀）现在去掉：guest 的 GS 基址恒为 0（16-isolation.md） |
 
 ## Network (10-network.md)
 
@@ -288,6 +288,20 @@ A FUSE daemon is an ordinary guest process: `/dev/fuse` (10:229), `mount(2)`/`um
 | Cache coherence is coarse | Each process keeps its own entry and attribute caches; a change of names anywhere (unlink, rename, rmdir, an invalidation) drops every process's entry cache, a change of attributes expires every process's attributes | per-node generations, or an instance-scoped cache |
 | Capacities | `core/instance_limits.h`: 16 connections (`ENFILE`), 64 messages in flight (callers wait), 16 holders per connection and 8 processes per open file (`ENFILE`), 256 open files (`ENFILE`), 16 backing files (`ENOMEM`), 8 runtime mounts (`ENOSPC`) | raise them when a workload needs it |
 | libfuse, go-fuse in the tests | The end-to-end daemon speaks the raw protocol; no libfuse program runs in the tests | add Alpine's `fuse3` examples to a test rootfs |
+
+## Isolation (16-isolation.md)
+
+The x86-64 engines' first step of in-process isolation is built (only translated code runs, the
+system instructions as on Linux, W^X code banks, the Linux worker's seccomp filter). What is left:
+
+| Gap | State | Handling |
+| --- | --- | --- |
+| Guest memory confinement | Translated code reads and writes guest addresses in the worker's own address space: a guest that finds the engine's data (the cells and table hold host pointers) can write a dispatch stack or a cell and take the worker's control flow, and then make any x86-64 system call | protection keys on Linux (16-isolation.md, section 6: worker mappings on a key translated code may not use, `WRPKRU` in the trampolines, cells and the state's host pointers moved behind it); software bounds on guest operands elsewhere, at a hot-path cost |
+| Cells written by translated code | A guest that can write a cell redirects an indirect branch to any address with a matching key word | with the confinement above |
+| seccomp is not an allow-list | Every x86-64 system call is allowed | an allow-list only if it stays maintainable (every host library and core/ path) |
+| Deviations from Linux | `SYSENTER` is #GP everywhere (#UD on AMD); a far branch to `0x23` is #GP (no compatibility mode); the virtual PKRU is not enforced; guest `XSAVE`/`XSAVEOPT`/`XSAVEC` store the host's PKRU; the emulated `XRSTOR` does not load MPX or AMX state; an `XRSTOR` area that passes the checks but that the CPU still refuses ends the process | as needed |
+| Informational instructions | `SGDT`, `SIDT`, `SLDT`, `STR`, `SMSW`, `LAR`, `LSL`, `VERR`, `VERW`, `RDPID`, `RDSSPQ` run as they are | emulate if a host answer ever matters |
+| aarch64 | Mirror: RWX banks (`windows/aarch64_worker.c`, macOS `MAP_JIT`); system instructions to check against the same rule (`arch/aarch64/shadow_emit.c`); no seccomp | the aarch64 engine's owner (16-isolation.md, "Mirror") |
 
 ## Credentials (15-credentials.md)
 

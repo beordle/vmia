@@ -198,6 +198,7 @@ windows/worker.c
 [shadow-x86_64]
 engine/shadow/x86_64.c
 engine/shadow/x86_64_image.c
+engine/shadow/x86_64_system.c
 engine/shadow/x86_64_config.c
 # The translator's build identity, part of every AOT cache key (x86_64_image.c): the code an entry
 # holds, and the bank around it, depend on these sources and nothing else the build has.
@@ -217,3 +218,4 @@ linux/memory.c
 linux/program.c
 linux/thread.c
 linux/shadow.c
+linux/syscall_filter.c
