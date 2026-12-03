@@ -9,11 +9,14 @@
 // is masking. An engine that runs guest code in place cannot enforce a policy.
 //
 // What emulated CPUID and XGETBV report is the guest's CPU model (abi/cpu_model.h): a policy
-// with a named baseline emulates both (x86_insn_policy_set_cpu).
+// with a named baseline emulates both (x86_insn_policy_set_cpu), and holds the guest to the
+// model's instruction set (insn_isa.h): the translator forbids, or emulates, every other
+// instruction the model lacks, through the same trap.
 //
 // SYSCALL is not policed: it is always the kernel boundary.
 
 #include "shadow_emit.h"
+#include "insn_isa.h"
 #include "../../abi/cpu_model.h"
 
 #include <stddef.h>
@@ -45,12 +48,14 @@ typedef struct {
     uint32_t clear, set;
 } X86CpuidOverride;
 
-typedef struct {
+typedef struct X86InsnPolicy {
     uint8_t actions[X86_INSN_CLASS_COUNT]; // X86InsnAction; all-zero runs everything
     X86CpuidOverride cpuid[X86_CPUID_OVERRIDES];
     size_t cpuid_count;
     // The CPU the guest is shown, which the overrides then change. All-zero is the host's.
     GuestCpuModel cpu;
+    // The instruction set the translator holds the guest to (from `cpu`); all-zero enforces none.
+    X86IsaPolicy isa;
 } X86InsnPolicy;
 
 // What emulation needs from the host. Either may be NULL when the policy does not emulate the
@@ -65,9 +70,14 @@ typedef struct {
 // Classes: cpuid rdtsc rdtscp rdrand rdseed xgetbv; actions: run emulate forbid. cpuid-clear and
 // cpuid-set take LEAF:SUBLEAF:REG:MASK. Returns NULL, or a message about the first bad item.
 const char *x86_insn_policy_parse(const char *text, X86InsnPolicy *policy);
-// Shows the guest `cpu`. Unless it is the host's, CPUID and XGETBV are emulated (or stay
-// forbidden), since running them would show the host.
-void x86_insn_policy_set_cpu(X86InsnPolicy *policy, const GuestCpuModel *cpu);
+// Shows the guest `cpu`, on a host with `host` (guest_cpu_host; NULL: one with every feature of
+// `cpu`). Unless it is the host's, CPUID and XGETBV are emulated (or stay forbidden), since running
+// them would show the host, and the guest is held to its instruction set (insn_isa.h).
+void x86_insn_policy_set_cpu(X86InsnPolicy *policy, const GuestCpuModel *cpu, const GuestCpuModel *host);
+// What an x86-64 worker shows its guest of baseline `baseline` on this host: the model in *cpu,
+// emulating what of the baseline the host lacks where it can (x86_isa_emulated), and `policy`
+// set to show and enforce it (x86_insn_policy_set_cpu). Returns NULL, or a message.
+const char *x86_insn_policy_choose_cpu(X86InsnPolicy *policy, GuestCpuBaseline baseline, GuestCpuModel *cpu);
 // Nonzero when every class runs as the host does it.
 int x86_insn_policy_is_default(const X86InsnPolicy *policy);
 // Nonzero when the host provides what emulating this policy needs.
@@ -79,10 +89,18 @@ int x86_insn_classify(unsigned map, unsigned opcode, int has_modrm, unsigned mod
 
 // The operand of a trapped instruction, as the translator packs it for the engine:
 //   bits 0..7 class, 8..15 instruction length, 16..19 destination register, 20..21 width
-//   (0 32-bit, 1 16-bit, 2 64-bit).
+//   (0 32-bit, 1 16-bit, 2 64-bit), 24..31 X86IsaOp.
+// Besides the X86InsnClass values, the class is one of the instruction set's (insn_isa.h): an
+// instruction the guest's CPU lacks (SIGILL), or one the engine emulates for a host that lacks
+// it. The translator has already loaded such an instruction's source operand into its destination
+// register (a `mov` with the same operand), so the emulation works on that register alone.
 enum { X86_TRAP_WIDTH_32 = 0, X86_TRAP_WIDTH_16 = 1, X86_TRAP_WIDTH_64 = 2 };
+enum { X86_TRAP_ISA_MISSING = 0x80, X86_TRAP_ISA_EMULATE = 0x81 };
 static inline uint64_t x86_trap_info(unsigned cls, unsigned length, unsigned reg, unsigned width) {
     return cls | length << 8 | (reg & 15u) << 16 | (width & 3u) << 20;
+}
+static inline uint64_t x86_trap_info_op(unsigned length, unsigned reg, unsigned width, X86IsaOp op) {
+    return x86_trap_info(X86_TRAP_ISA_EMULATE, length, reg, width) | (uint64_t)(op & 0xffu) << 24;
 }
 static inline unsigned x86_trap_class(uint64_t info) { return info & 0xffu; }
 static inline unsigned x86_trap_length(uint64_t info) { return (info >> 8) & 0xffu; }

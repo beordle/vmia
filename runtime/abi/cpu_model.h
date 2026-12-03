@@ -18,8 +18,10 @@
 //   both     AT_HWCAP, AT_HWCAP2 and AT_PLATFORM (guest_cpu_auxv) and the feature list of
 //            /proc/cpuinfo (guest_cpu_features_text).
 //
-// A model hides features from the guest; it does not take them away. Code that executes an
-// instruction without asking first still runs it, on the host's CPU (refactor/05-engine.md).
+// A named baseline is also the guest's instruction set: the translators look up what each
+// instruction needs (GuestCpuFeature) when they translate it, and one the model lacks raises
+// SIGILL, as on a CPU without it, whatever the host has (arch/x86_64/insn_isa.h,
+// refactor/05-engine.md). The `host` baseline enforces nothing.
 
 #include "../core/guest.h"
 
@@ -53,6 +55,150 @@ enum {
 
 enum { GUEST_CPU_MODEL_FORMAT = 1 };
 
+// One feature of a model: bit `bit` of words[word], numbered word * 64 + bit. The translators'
+// instruction tables (arch/x86_64/insn_isa.c, arch/aarch64/insn_isa.c) name what each instruction
+// needs in these numbers, so the model's words are the one record of the instruction set too.
+typedef uint16_t GuestCpuFeature;
+#define GUEST_CPU_FEATURE(word, bit) ((GuestCpuFeature)((word) * 64 + (bit)))
+enum {
+    GUEST_CPU_FEATURE_COUNT = GUEST_CPU_WORDS * 64,
+    // An instruction that needs nothing beyond the architecture's base.
+    GUEST_CPU_FEATURE_NONE = 0xffff,
+    // A feature the words do not record (CLZERO, AVX-VNNI-INT8, ...): no model has it.
+    GUEST_CPU_FEATURE_UNRECORDED = 0xfffe,
+};
+
+#define GUEST_X86(word, bit) GUEST_CPU_FEATURE(GUEST_CPU_X86_##word, bit)
+// The x86-64 features the instruction tables name, at their CPUID bits.
+enum {
+    GUEST_X86_CMOV = GUEST_X86(LEAF1, 15),
+    GUEST_X86_MMX = GUEST_X86(LEAF1, 23),
+    GUEST_X86_SSE2 = GUEST_X86(LEAF1, 26),
+    GUEST_X86_SSE3 = GUEST_X86(LEAF1, 32),
+    GUEST_X86_PCLMULQDQ = GUEST_X86(LEAF1, 33),
+    GUEST_X86_SSSE3 = GUEST_X86(LEAF1, 41),
+    GUEST_X86_FMA = GUEST_X86(LEAF1, 44),
+    GUEST_X86_CX16 = GUEST_X86(LEAF1, 45),
+    GUEST_X86_SSE4_1 = GUEST_X86(LEAF1, 51),
+    GUEST_X86_SSE4_2 = GUEST_X86(LEAF1, 52),
+    GUEST_X86_MOVBE = GUEST_X86(LEAF1, 54),
+    GUEST_X86_POPCNT = GUEST_X86(LEAF1, 55),
+    GUEST_X86_AES = GUEST_X86(LEAF1, 57),
+    GUEST_X86_XSAVE = GUEST_X86(LEAF1, 58),
+    GUEST_X86_AVX = GUEST_X86(LEAF1, 60),
+    GUEST_X86_F16C = GUEST_X86(LEAF1, 61),
+    GUEST_X86_RDRAND = GUEST_X86(LEAF1, 62),
+    GUEST_X86_FSGSBASE = GUEST_X86(LEAF7, 0),
+    GUEST_X86_BMI1 = GUEST_X86(LEAF7, 3),
+    GUEST_X86_AVX2 = GUEST_X86(LEAF7, 5),
+    GUEST_X86_BMI2 = GUEST_X86(LEAF7, 8),
+    GUEST_X86_RTM = GUEST_X86(LEAF7, 11),
+    GUEST_X86_AVX512F = GUEST_X86(LEAF7, 16),
+    GUEST_X86_AVX512DQ = GUEST_X86(LEAF7, 17),
+    GUEST_X86_RDSEED = GUEST_X86(LEAF7, 18),
+    GUEST_X86_ADX = GUEST_X86(LEAF7, 19),
+    GUEST_X86_AVX512IFMA = GUEST_X86(LEAF7, 21),
+    GUEST_X86_CLFLUSHOPT = GUEST_X86(LEAF7, 23),
+    GUEST_X86_CLWB = GUEST_X86(LEAF7, 24),
+    GUEST_X86_AVX512PF = GUEST_X86(LEAF7, 26),
+    GUEST_X86_AVX512ER = GUEST_X86(LEAF7, 27),
+    GUEST_X86_AVX512CD = GUEST_X86(LEAF7, 28),
+    GUEST_X86_SHA = GUEST_X86(LEAF7, 29),
+    GUEST_X86_AVX512BW = GUEST_X86(LEAF7, 30),
+    GUEST_X86_AVX512VL = GUEST_X86(LEAF7, 31),
+    GUEST_X86_AVX512VBMI = GUEST_X86(LEAF7, 33),
+    GUEST_X86_PKU = GUEST_X86(LEAF7, 35),
+    GUEST_X86_WAITPKG = GUEST_X86(LEAF7, 37),
+    GUEST_X86_AVX512VBMI2 = GUEST_X86(LEAF7, 38),
+    GUEST_X86_GFNI = GUEST_X86(LEAF7, 40),
+    GUEST_X86_VAES = GUEST_X86(LEAF7, 41),
+    GUEST_X86_VPCLMULQDQ = GUEST_X86(LEAF7, 42),
+    GUEST_X86_AVX512VNNI = GUEST_X86(LEAF7, 43),
+    GUEST_X86_AVX512BITALG = GUEST_X86(LEAF7, 44),
+    GUEST_X86_AVX512VPOPCNTDQ = GUEST_X86(LEAF7, 46),
+    GUEST_X86_RDPID = GUEST_X86(LEAF7, 54),
+    GUEST_X86_KEYLOCKER = GUEST_X86(LEAF7, 55),
+    GUEST_X86_MOVDIRI = GUEST_X86(LEAF7, 59),
+    GUEST_X86_MOVDIR64B = GUEST_X86(LEAF7, 60),
+    GUEST_X86_ENQCMD = GUEST_X86(LEAF7, 61),
+    GUEST_X86_AVX512_4VNNIW = GUEST_X86(LEAF7_EDX, 2),
+    GUEST_X86_AVX512_4FMAPS = GUEST_X86(LEAF7_EDX, 3),
+    GUEST_X86_UINTR = GUEST_X86(LEAF7_EDX, 5),
+    GUEST_X86_AVX512VP2INTERSECT = GUEST_X86(LEAF7_EDX, 8),
+    GUEST_X86_SERIALIZE = GUEST_X86(LEAF7_EDX, 14),
+    GUEST_X86_TSXLDTRK = GUEST_X86(LEAF7_EDX, 16),
+    GUEST_X86_AMX_BF16 = GUEST_X86(LEAF7_EDX, 22),
+    GUEST_X86_AVX512FP16 = GUEST_X86(LEAF7_EDX, 23),
+    GUEST_X86_AMX_TILE = GUEST_X86(LEAF7_EDX, 24),
+    GUEST_X86_AMX_INT8 = GUEST_X86(LEAF7_EDX, 25),
+    GUEST_X86_SHA512 = GUEST_X86(LEAF7_EDX, 32),
+    GUEST_X86_SM3 = GUEST_X86(LEAF7_EDX, 33),
+    GUEST_X86_SM4 = GUEST_X86(LEAF7_EDX, 34),
+    GUEST_X86_RAO_INT = GUEST_X86(LEAF7_EDX, 35),
+    GUEST_X86_AVX_VNNI = GUEST_X86(LEAF7_EDX, 36),
+    GUEST_X86_AVX512BF16 = GUEST_X86(LEAF7_EDX, 37),
+    GUEST_X86_CMPCCXADD = GUEST_X86(LEAF7_EDX, 39),
+    GUEST_X86_AMX_FP16 = GUEST_X86(LEAF7_EDX, 53),
+    GUEST_X86_AVX_IFMA = GUEST_X86(LEAF7_EDX, 55),
+    GUEST_X86_RDTSCP = GUEST_X86(EXT1, 27),
+    GUEST_X86_3DNOW = GUEST_X86(EXT1, 31),
+    GUEST_X86_LAHF_LM = GUEST_X86(EXT1, 32),
+    GUEST_X86_LZCNT = GUEST_X86(EXT1, 37), // "abm"
+    GUEST_X86_SSE4A = GUEST_X86(EXT1, 38),
+    GUEST_X86_XOP = GUEST_X86(EXT1, 43),
+    GUEST_X86_LWP = GUEST_X86(EXT1, 47),
+    GUEST_X86_FMA4 = GUEST_X86(EXT1, 48),
+    GUEST_X86_TBM = GUEST_X86(EXT1, 53),
+    GUEST_X86_MONITORX = GUEST_X86(EXT1, 61),
+    GUEST_X86_XSAVEOPT = GUEST_X86(XSAVE, 0),
+    GUEST_X86_XSAVEC = GUEST_X86(XSAVE, 1),
+    GUEST_X86_XSAVES = GUEST_X86(XSAVE, 3),
+};
+#undef GUEST_X86
+
+// The aarch64 features the instruction tables name, at their AT_HWCAP and AT_HWCAP2 bits.
+#define GUEST_A64(bit) GUEST_CPU_FEATURE(GUEST_CPU_AARCH64_HWCAP, bit)
+#define GUEST_A64_2(bit) GUEST_CPU_FEATURE(GUEST_CPU_AARCH64_HWCAP2, bit)
+enum {
+    GUEST_A64_FP = GUEST_A64(0),
+    GUEST_A64_ASIMD = GUEST_A64(1),
+    GUEST_A64_AES = GUEST_A64(3),
+    GUEST_A64_PMULL = GUEST_A64(4),
+    GUEST_A64_SHA1 = GUEST_A64(5),
+    GUEST_A64_SHA2 = GUEST_A64(6),
+    GUEST_A64_CRC32 = GUEST_A64(7),
+    GUEST_A64_ATOMICS = GUEST_A64(8),
+    GUEST_A64_FPHP = GUEST_A64(9),
+    GUEST_A64_ASIMDHP = GUEST_A64(10),
+    GUEST_A64_ASIMDRDM = GUEST_A64(12),
+    GUEST_A64_JSCVT = GUEST_A64(13),
+    GUEST_A64_FCMA = GUEST_A64(14),
+    GUEST_A64_LRCPC = GUEST_A64(15),
+    GUEST_A64_SHA3 = GUEST_A64(17),
+    GUEST_A64_SM3 = GUEST_A64(18),
+    GUEST_A64_SM4 = GUEST_A64(19),
+    GUEST_A64_ASIMDDP = GUEST_A64(20),
+    GUEST_A64_SHA512 = GUEST_A64(21),
+    GUEST_A64_SVE = GUEST_A64(22),
+    GUEST_A64_ASIMDFHM = GUEST_A64(23),
+    GUEST_A64_FLAGM = GUEST_A64(27),
+    GUEST_A64_FRINT = GUEST_A64_2(8),
+    GUEST_A64_I8MM = GUEST_A64_2(13),
+    GUEST_A64_BF16 = GUEST_A64_2(14),
+    GUEST_A64_RNG = GUEST_A64_2(16),
+};
+#undef GUEST_A64
+#undef GUEST_A64_2
+
+// Whether `words` (a model's) have `feature`. GUEST_CPU_FEATURE_NONE is always had,
+// GUEST_CPU_FEATURE_UNRECORDED never.
+static inline int guest_cpu_words_have(const uint64_t words[GUEST_CPU_WORDS], GuestCpuFeature feature) {
+    if (feature == GUEST_CPU_FEATURE_NONE) return 1;
+    return feature < GUEST_CPU_FEATURE_COUNT && (words[feature / 64] >> (feature % 64) & 1);
+}
+// The Linux /proc/cpuinfo name of a feature ("avx2", "aes", ...), or NULL.
+const char *guest_cpu_feature_name(GuestMachine machine, GuestCpuFeature feature);
+
 // What a guest is shown, as it is recorded: fixed-size fields without padding, in the host's byte
 // order (little-endian on every host the runtime supports), so a snapshot stores the struct as it
 // is. A zeroed model is "not set": the host's CPU, nothing hidden.
@@ -81,15 +227,26 @@ int guest_cpu_host(GuestMachine machine, GuestCpuModel *out);
 const char *guest_cpu_model_default(GuestMachine machine, GuestCpuModel *model);
 
 // The model a guest of `machine` sees with `baseline` on `host` (from guest_cpu_host; NULL when
-// it cannot be asked, and a named baseline is then taken on trust). Returns NULL, or a message
-// when the baseline is not for `machine` or the host lacks some of its features.
+// it cannot be asked, and a named baseline is then taken on trust). `emulated` (optional) are the
+// features the engine makes up for when the host lacks them (x86_isa_emulated): a baseline may
+// have those although the host does not. Returns NULL, or a message when the baseline is not for
+// `machine` or the host lacks some of its features that are not emulated.
 const char *guest_cpu_model_init(GuestCpuModel *model, GuestMachine machine, GuestCpuBaseline baseline,
-                                 const GuestCpuModel *host);
+                                 const GuestCpuModel *host, const uint64_t emulated[GUEST_CPU_WORDS]);
+
+// How a host falls short of a recorded model: the first feature it lacks that nothing makes up
+// for, and the first it lacks that the engine emulates (`emulated`, as for guest_cpu_model_init):
+// the guest runs, more slowly where it uses it. Either is NULL when there is none.
+typedef struct {
+    const char *fatal;
+    const char *emulated;
+} GuestCpuShortfall;
 
 // Whether a guest that was shown `recorded` can go on running on `host` (guest_cpu_host): the
-// same architecture, and every feature the guest may be using is there. Returns NULL, or a
-// message; *missing (optional) is then the name of the first missing feature, or NULL.
-const char *guest_cpu_model_check(const GuestCpuModel *recorded, const GuestCpuModel *host, const char **missing);
+// same architecture, and every feature the guest may be using is there or emulated. Returns NULL,
+// or a message; *shortfall (optional) names the missing features either way.
+const char *guest_cpu_model_check(const GuestCpuModel *recorded, const GuestCpuModel *host,
+                                  const uint64_t emulated[GUEST_CPU_WORDS], GuestCpuShortfall *shortfall);
 
 // AT_HWCAP, AT_HWCAP2 and AT_PLATFORM as Linux gives them on that CPU.
 void guest_cpu_auxv(const GuestCpuModel *model, GuestCpuAux *out);
