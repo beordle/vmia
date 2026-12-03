@@ -75,6 +75,8 @@ static int64_t install_vdso(LinuxAddressSpace *space, GuestCodeImage *image) {
     int error = linux_memory_protect(space, (uint64_t)address, page, PROT_READ | PROT_EXEC);
     if (error) return error;
     guest_vdso_code_image((GuestAddress){(uint64_t)address}, page, image);
+    MmSpace view = linux_memory_view(space);
+    guest_vdso_clock_attach(&view, space->lock, (GuestAddress){(uint64_t)address}, VDSO_VERSION);
     return address;
 }
 
