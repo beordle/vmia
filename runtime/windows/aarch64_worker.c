@@ -534,8 +534,7 @@ static int64_t win_operation(KernelTask *task, GuestOperation op, const uint64_t
     case GUEST_NANOSLEEP:
         return windows_nanosleep_guest(memory, args[0], args[1], &win_arm64_hooks);
     case GUEST_CLOCK_NANOSLEEP:
-        return (args[0] > 1 || args[1]) ? -LINUX_ENOSYS
-                                        : windows_nanosleep_guest(memory, args[2], args[3], &win_arm64_hooks);
+        return windows_clock_nanosleep_guest(memory, args, &win_arm64_hooks);
     case GUEST_PIPE: {
         int fds[2];
         if (guest_memory_prefix(memory, (GuestAddress){args[0]}, sizeof(fds), GUEST_WRITE) != sizeof(fds))

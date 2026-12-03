@@ -15,6 +15,10 @@ int windows_get_random(void *buf, size_t len);
 // nanosleep(req, rem): a signal the thread can take ends it with EINTR, the time left in *rem.
 int64_t windows_nanosleep_guest(const GuestMemory *memory, uint64_t req_addr, uint64_t rem_addr,
                                 const KernelBlockHooks *hooks);
+// clock_nanosleep(clock, flags, req, rem) on CLOCK_REALTIME or one of the guest's monotonic clocks,
+// relative or until an absolute time (TIMER_ABSTIME).
+int64_t windows_clock_nanosleep_guest(const GuestMemory *memory, const uint64_t args[4],
+                                      const KernelBlockHooks *hooks);
 
 // Shared timerfd syscall helpers (used by both x86-64 and ARM64 Windows workers).
 

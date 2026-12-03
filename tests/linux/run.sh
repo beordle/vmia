@@ -562,7 +562,7 @@ snapshot_run() { # name ready command...
     selected "$1" || return 0
     name=$1 ready=$2
     shift 2
-    rm -f "$out/$name.snap" "$out/$name.ctl"
+    rm -f "$out/$name.snap" "$out/$name.ctl" "$out/$name-run.out" "$out/$name-run.err"
     env ELFRUN_CONTROL="$out/$name.ctl" "$@" >"$out/$name-run.out" 2>"$out/$name-run.err" </dev/null &
     guest=$!
     wait_line "$out/$name-run.out" "$ready" &&
@@ -594,7 +594,8 @@ for engine in shadow aot; do
     snapshot_run "$test_name" ready env ELFRUN_ENGINE=$engine ELFRUN_CPU=x86-64-v2 "$worker" "$out/snapshot" state "$out/$test_name.go"
     touch "$out/$test_name.go"
     expect "$test_name" 0 env ELFRUN_ENGINE=$engine "$worker" --restore "$out/$test_name.snap"
-    for line in 'thread read 9: unblocked' 'pipe held 10: held bytes' 'epoll 1 0x5eed' 'eventfd 7' 'timerfd fired' 'hostname continued' 'socket reset, port free' PASSED; do
+    for line in 'thread read 9: unblocked' 'pipe held 10: held bytes' 'epoll 1 0x5eed' 'eventfd 7' 'timerfd fired' 'hostname continued' 'socket reset, port free' \
+            'shared kept' 'shared after fork' 'robust list kept' PASSED; do
         expect_line "$test_name" stdout "$line"
     done
     # A signal frame on the stack at the snapshot: the restored process returns through it with the
@@ -607,14 +608,17 @@ for engine in shadow aot; do
     expect "$test_name" 0 env ELFRUN_ENGINE=$engine "$worker" --restore "$out/$test_name.snap"
     expect_line "$test_name" stdout PASSED
 done
-# What a snapshot cannot hold is refused, and the guest goes on: another process, and the host's
-# own CPU unless the snapshot may restore only on this CPU.
+# What a snapshot cannot hold is refused, and the guest goes on: another process, a shared file
+# mapping, and the host's own CPU unless the snapshot may restore only on this CPU.
 test_name=snapshot-other-process
 snapshot_run "$test_name" started env ELFRUN_CPU=x86-64-v2 "$worker" /bin/sh -c 'sleep 2 & echo started; wait'
 expect_line "$test_name-run" stderr 'elfrun-linux: no snapshot: the instance has another process (pid [0-9]*): .*'
 test_name=snapshot-host-cpu
 snapshot_run "$test_name" 'count 5' env ELFRUN_CPU=host "$worker" "$out/snapshot" counter 60
 expect_line "$test_name-run" stderr 'elfrun-linux: no snapshot: the guest sees the host.s own CPU: .*'
+test_name=snapshot-shared-file
+snapshot_run "$test_name" 'count 5' env ELFRUN_CPU=x86-64-v2 "$worker" "$out/snapshot" mapped "$out/$test_name.map"
+expect_line "$test_name-run" stderr 'elfrun-linux: no snapshot: a shared file mapping at 0x[0-9a-f]*: shared file mappings are not saved'
 test_name=snapshot-same-cpu
 snapshot_run "$test_name" 'count 5' env ELFRUN_CPU=host ELFRUN_SNAPSHOT_SAME_CPU=1 "$worker" "$out/snapshot" counter 60
 expect "$test_name" 0 "$worker" --restore "$out/$test_name.snap"

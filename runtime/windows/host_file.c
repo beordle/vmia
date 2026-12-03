@@ -2,11 +2,13 @@
 
 #include "host_file.h"
 #include "file_locks.h"
+#include "host_pipe.h"
 #include "nt.h"
 #include "threads.h"
 #include "../core/errno_map.h"
 #include "../core/fd_events.h"
 #include "../core/fs/kernfs.h"
+#include "../core/snapshot.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -49,6 +51,7 @@ typedef struct {
     int64_t position;
     Entry pending;
     WindowsFileLocks locks; // a disk file's advisory locks (file_locks.h)
+    uint64_t pipe;          // the host pipe it is an end of (windows_file_set_pipe), or 0
 } WindowsFile;
 
 static int flags_of(WindowsFile *file) { return InterlockedCompareExchange(&file->flags, 0, 0); }
@@ -444,8 +447,61 @@ static int file_describe(void *obj, char *out, size_t cap) {
     return kernel_file_inode_name(file_stat, obj, out, cap);
 }
 
+// ---- Snapshots (core/snapshot.h) ----------------------------------------------------------------
+
+static int file_snapshot(void *obj, SnapshotWriter *out) {
+    WindowsFile *file = obj;
+    uint32_t flags = (uint32_t)flags_of(file);
+    for (uint32_t stream = 0; stream < 3; ++stream) {
+        if (!(file->properties & (WINDOWS_FILE_STDIN << stream))) continue;
+        kernel_snapshot_put_host_stream(out, &(KernelSnapshotHostStream){stream, flags});
+        return 0;
+    }
+    if (!file->pipe) return -LINUX_ENOTSUP;
+    int write_end = (flags & KOPEN_ACCMODE) == KOPEN_WRONLY;
+    // What the pipe holds, from its read end, without taking it.
+    DWORD available = 0, peeked = 0;
+    if (!write_end && !PeekNamedPipe(file->handle, NULL, 0, NULL, &available, NULL)) return last_error();
+    unsigned char *held = available ? malloc(available) : NULL;
+    if (available && !held) return -LINUX_ENOMEM;
+    if (available && (!PeekNamedPipe(file->handle, held, available, &peeked, NULL, NULL) || peeked != available)) {
+        free(held);
+        return -LINUX_EIO;
+    }
+    kernel_snapshot_put_host_pipe(out, &(KernelSnapshotHostPipe){file->pipe, write_end, flags, held, available});
+    free(held);
+    return 0;
+}
+
+static const DWORD standard_names[] = {STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE};
+
+// The worker's standard stream `stream` as a guest file with open flags `kflags`. 0, a negative
+// Linux errno, or 1 when the worker has none.
+static int open_standard(uint32_t stream, uint64_t kflags, const KernelBlockHooks *block, GuestFdResource *out) {
+    HANDLE process = GetCurrentProcess(), handle = GetStdHandle(standard_names[stream]), copy;
+    if (!handle || handle == INVALID_HANDLE_VALUE) return 1;
+    if (!DuplicateHandle(process, handle, process, &copy, 0, FALSE, DUPLICATE_SAME_ACCESS)) return -LINUX_EMFILE;
+    return windows_file_open(copy, kflags, WINDOWS_FILE_IMPORTED | (WINDOWS_FILE_STDIN << stream), NULL, block, out);
+}
+
+static int stream_restore(KernelSnapshotRestore *restore, SnapshotReader *in, GuestFdResource *out) {
+    KernelSnapshotHostStream stream;
+    if (kernel_snapshot_get_host_stream(in, &stream)) return -LINUX_EINVAL;
+    int error = open_standard(stream.stream, stream.flags, restore->block, out);
+    if (error > 0)
+        return kernel_snapshot_fail(restore->message, sizeof(restore->message), -LINUX_EBADF,
+                                    "the guest had standard stream %u open, and this worker has it closed", stream.stream);
+    return error;
+}
+
+const KernelSnapshotFileKind windows_file_snapshot_kinds[2] = {
+    {KERNEL_SNAPSHOT_FILE_HOST_STREAM, stream_restore, NULL},
+    {KERNEL_SNAPSHOT_FILE_HOST_PIPE, windows_pipe_snapshot_restore, NULL},
+};
+
 const KernelFileOps windows_file_ops = {
     .scope = KSCOPE_DESCRIPTION,
+    .snapshot = file_snapshot,
     .read = file_read,
     .write = file_write,
     .pread = file_pread,
@@ -506,20 +562,19 @@ void *windows_file_handle(const GuestFdResource *resource) {
 }
 
 int windows_files_install_standard(GuestFdTable *files, const KernelBlockHooks *block) {
-    static const DWORD names[] = {STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE};
-    HANDLE process = GetCurrentProcess();
     for (int fd = 0; fd < 3; ++fd) {
-        HANDLE handle = GetStdHandle(names[fd]), copy;
-        if (!handle || handle == INVALID_HANDLE_VALUE) continue;
-        if (!DuplicateHandle(process, handle, process, &copy, 0, FALSE, DUPLICATE_SAME_ACCESS)) return -LINUX_EMFILE;
         GuestFdResource resource;
-        int error = windows_file_open(copy, fd ? KOPEN_WRONLY : KOPEN_RDONLY, WINDOWS_FILE_IMPORTED, NULL, block,
-                                      &resource);
+        int error = open_standard((uint32_t)fd, fd ? KOPEN_WRONLY : KOPEN_RDONLY, block, &resource);
+        if (error > 0) continue;
         if (error) return error;
         error = guest_fd_install(files, fd, resource, 0);
         if (error < 0) return error;
     }
     return 0;
+}
+
+void windows_file_set_pipe(const GuestFdResource *resource, uint64_t pipe) {
+    if (resource->ops == &windows_file_ops) ((WindowsFile *)resource->metadata)->pipe = pipe;
 }
 
 int windows_file_inherit(const GuestFdResource *resource, WindowsFileRecord *record) {
@@ -529,7 +584,8 @@ int windows_file_inherit(const GuestFdResource *resource, WindowsFileRecord *rec
     if (!DuplicateHandle(process, file->handle, process, &copy, 0, TRUE, DUPLICATE_SAME_ACCESS)) return -LINUX_EMFILE;
     *record = (WindowsFileRecord){.handle = (uint64_t)(uintptr_t)copy, .flags = (uint64_t)flags_of(file),
                                   .properties = file->properties,
-                                  .description = file->type == FILE_TYPE_DISK ? windows_file_locks_share(&file->locks) : 0};
+                                  .description = file->type == FILE_TYPE_DISK ? windows_file_locks_share(&file->locks) : 0,
+                                  .pipe = file->pipe};
     return 1;
 }
 
@@ -537,5 +593,6 @@ int windows_file_adopt(const WindowsFileRecord *record, const KernelBlockHooks *
     int error = windows_file_open((HANDLE)(uintptr_t)record->handle, record->flags, record->properties, NULL, block, out);
     if (!error && record->description)
         windows_file_locks_adopt(&((WindowsFile *)out->metadata)->locks, record->description);
+    if (!error) windows_file_set_pipe(out, record->pipe);
     return error;
 }
