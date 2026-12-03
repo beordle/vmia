@@ -1105,7 +1105,7 @@ static void show_cpu(void) {
 // taken with.
 
 // The instruction set the engines hold the guest to (X86InsnPolicy.isa), which a snapshot records.
-static X86IsaPolicy guest_isa;
+static GuestIsaPolicy guest_isa;
 
 static int write_all(void *context, const void *data, size_t size) {
     int fd = *(const int *)context;
@@ -1154,7 +1154,7 @@ static int save_snapshot(const char *path, char *message, size_t capacity) {
     KernelSnapshotSave save = {
         .process = &worker.process, .files = &worker.kernel_files, .memory = &space,
         .brk_start = worker.space.brk_start, .brk = worker.space.brk, .cpu = &worker.cpu,
-        .isa_enforced = guest_isa.enforced, .same_cpu_only = same_cpu && !strcmp(same_cpu, "1"),
+        .isa = &guest_isa, .same_cpu_only = same_cpu && !strcmp(same_cpu, "1"),
         .proc = &worker.vfs.proc, .threads = threads, .thread_count = count, .untouched = untouched_pages};
     SnapshotWriter writer;
     snapshot_writer_init(&writer, write_all, &fd);
@@ -1277,12 +1277,11 @@ static void restore_snapshot(const char *path, X86InsnPolicy *policy) {
     // What the guest's CPU may have: the host's features, and the ones the engine emulates.
     GuestCpuModel host;
     if (guest_cpu_host(GUEST_X86_64, &host)) fail("cannot read the host CPU's features");
-    uint64_t emulated[GUEST_CPU_WORDS];
-    x86_isa_emulated(emulated);
     MmSpace space = linux_memory_view(&worker.space);
     KernelSnapshotRestore restore = {
         .process = &worker.process, .files = &worker.kernel_files, .memory = &space, .proc = &worker.vfs.proc,
-        .epolls = host_events_registry(), .block = &kernel_block_hooks, .host_cpu = &host, .host_emulated = emulated,
+        .epolls = host_events_registry(), .block = &kernel_block_hooks, .host_cpu = &host,
+        .translator = &x86_isa_translator,
         .host_kinds = host_file_snapshot_kinds,
         .host_kind_count = sizeof(host_file_snapshot_kinds) / sizeof(host_file_snapshot_kinds[0]),
         .thread = restore_thread};
@@ -1291,11 +1290,7 @@ static void restore_snapshot(const char *path, X86InsnPolicy *policy) {
                                                                  "the snapshot has no thread");
     if (!error) {
         worker.cpu = restore.cpu;
-        x86_insn_policy_set_cpu(policy, &worker.cpu, &host);
-        if (policy->isa.enforced != restore.isa_enforced)
-            error = kernel_snapshot_fail(restore.message, sizeof(restore.message), -LINUX_ENOTSUP,
-                                         "the snapshot's instruction set is %senforced, and would %sbe here",
-                                         restore.isa_enforced ? "" : "not ", policy->isa.enforced ? "" : "not ");
+        x86_insn_policy_set_cpu(policy, &worker.cpu, &restore.isa);
     }
     if (error) {
         fprintf(stderr, "elfrun-linux: cannot restore %s: %s\n", path, restore.message);

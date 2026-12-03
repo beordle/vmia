@@ -12,22 +12,20 @@
 
 #include "insn_isa.h"
 
-#include <string.h>
-
 enum {
     NONE = GUEST_CPU_FEATURE_NONE,
     UNRECORDED = GUEST_CPU_FEATURE_UNRECORDED,
 };
 
-static X86IsaRequirement need(GuestCpuFeature feature) {
-    return (X86IsaRequirement){.feature = feature, .encoding = NONE};
+static GuestIsaRequirement need(GuestCpuFeature feature) {
+    return (GuestIsaRequirement){.feature = feature, .encoding = NONE};
 }
 
 static unsigned modrm_group(const X86Decoded *d) { return (d->modrm >> 3) & 7u; }
 static int has_memory_operand(const X86Decoded *d) { return d->has_modrm && d->modrm >> 6 != 3; }
 
 // One-byte opcodes.
-static X86IsaRequirement legacy_map0(const X86Decoded *d) {
+static GuestIsaRequirement legacy_map0(const X86Decoded *d) {
     switch (d->opcode) {
     case 0x9e: case 0x9f: return need(GUEST_X86_LAHF_LM); // SAHF, LAHF
     case 0xc6: case 0xc7: // XABORT, XBEGIN
@@ -39,7 +37,7 @@ static X86IsaRequirement legacy_map0(const X86Decoded *d) {
 }
 
 // 0F xx.
-static X86IsaRequirement legacy_0f(const X86Decoded *d) {
+static GuestIsaRequirement legacy_0f(const X86Decoded *d) {
     unsigned pp = d->pp, group = modrm_group(d);
     int memory = has_memory_operand(d);
     switch (d->opcode) {
@@ -76,13 +74,13 @@ static X86IsaRequirement legacy_0f(const X86Decoded *d) {
         return need(NONE);
     case 0xb8: // POPCNT (without F3: JMPE, which 64-bit mode does not have)
         if (pp != X86_PP_F3) return need(NONE);
-        return (X86IsaRequirement){.feature = GUEST_X86_POPCNT, .encoding = NONE, .op = X86_ISA_OP_POPCNT};
+        return (GuestIsaRequirement){.feature = GUEST_X86_POPCNT, .encoding = NONE, .op = X86_ISA_OP_POPCNT};
     case 0xbc: // TZCNT: BSF where the CPU has no BMI1
         if (pp != X86_PP_F3) return need(NONE);
-        return (X86IsaRequirement){.feature = GUEST_X86_BMI1, .encoding = NONE, .legacy = 1};
+        return (GuestIsaRequirement){.feature = GUEST_X86_BMI1, .encoding = NONE, .legacy = 1};
     case 0xbd: // LZCNT: BSR where the CPU has no LZCNT
         if (pp != X86_PP_F3) return need(NONE);
-        return (X86IsaRequirement){.feature = GUEST_X86_LZCNT, .encoding = NONE, .op = X86_ISA_OP_LZCNT, .legacy = 1};
+        return (GuestIsaRequirement){.feature = GUEST_X86_LZCNT, .encoding = NONE, .op = X86_ISA_OP_LZCNT, .legacy = 1};
     case 0xc7:
         if (memory) {
             if (group == 1) return need(d->ext & 8u ? GUEST_X86_CX16 : NONE); // CMPXCHG16B, CMPXCHG8B
@@ -98,7 +96,7 @@ static X86IsaRequirement legacy_0f(const X86Decoded *d) {
 }
 
 // 0F 38 xx.
-static X86IsaRequirement legacy_0f38(const X86Decoded *d) {
+static GuestIsaRequirement legacy_0f38(const X86Decoded *d) {
     unsigned op = d->opcode, pp = d->pp;
     if (op <= 0x0b || (op >= 0x1c && op <= 0x1e)) return need(GUEST_X86_SSSE3); // with or without 66 (MMX)
     if (op == 0xf0 || op == 0xf1) return need(pp == X86_PP_F2 ? GUEST_X86_SSE4_2 : GUEST_X86_MOVBE); // CRC32
@@ -129,7 +127,7 @@ static X86IsaRequirement legacy_0f38(const X86Decoded *d) {
 }
 
 // 0F 3A xx.
-static X86IsaRequirement legacy_0f3a(const X86Decoded *d) {
+static GuestIsaRequirement legacy_0f3a(const X86Decoded *d) {
     unsigned op = d->opcode, pp = d->pp;
     if (op == 0x0f) return need(GUEST_X86_SSSE3); // PALIGNR
     if (pp == X86_PP_NONE) return need(op == 0xcc ? GUEST_X86_SHA : NONE);
@@ -154,10 +152,10 @@ static int vex_0f_integer(const X86Decoded *d) {
            (op >= 0xf1 && op <= 0xfe);
 }
 
-static X86IsaRequirement vex_requirement(const X86Decoded *d) {
+static GuestIsaRequirement vex_requirement(const X86Decoded *d) {
     unsigned op = d->opcode, pp = d->pp, wide = d->vl;
-    X86IsaRequirement avx = {.feature = NONE, .encoding = GUEST_X86_AVX};
-    X86IsaRequirement r = avx;
+    GuestIsaRequirement avx = {.feature = NONE, .encoding = GUEST_X86_AVX};
+    GuestIsaRequirement r = avx;
     if (d->map == 1) {
         // The opmask instructions AVX-512 adds in VEX encoding (KAND, KMOV, KORTEST, ...).
         if ((op >= 0x41 && op <= 0x4b) || (op >= 0x90 && op <= 0x93) || op == 0x98 || op == 0x99)
@@ -225,7 +223,7 @@ static X86IsaRequirement vex_requirement(const X86Decoded *d) {
 }
 
 // AMD's XOP maps 8 to 10.
-static X86IsaRequirement xop_requirement(const X86Decoded *d) {
+static GuestIsaRequirement xop_requirement(const X86Decoded *d) {
     unsigned op = d->opcode;
     if ((d->map == 9 && (op == 0x01 || op == 0x02)) || (d->map == 10 && op == 0x10)) return need(GUEST_X86_TBM);
     if ((d->map == 9 || d->map == 10) && op == 0x12) return need(GUEST_X86_LWP);
@@ -274,9 +272,9 @@ static GuestCpuFeature evex_feature(const X86Decoded *d) {
     }
 }
 
-X86IsaRequirement x86_isa_requirement(const X86Decoded *d) {
+GuestIsaRequirement x86_isa_requirement(const X86Decoded *d) {
     if (d->has_vex == 4)
-        return (X86IsaRequirement){.feature = evex_feature(d), .encoding = GUEST_X86_AVX512F};
+        return (GuestIsaRequirement){.feature = evex_feature(d), .encoding = GUEST_X86_AVX512F};
     if (d->has_vex) return d->map >= 8 ? xop_requirement(d) : vex_requirement(d);
     switch (d->map) {
     case 0: return legacy_map0(d);
@@ -287,31 +285,12 @@ X86IsaRequirement x86_isa_requirement(const X86Decoded *d) {
     }
 }
 
-void x86_isa_emulated(uint64_t words[GUEST_CPU_WORDS]) {
-    memset(words, 0, GUEST_CPU_WORDS * sizeof(words[0]));
-    static const GuestCpuFeature emulated[] = {GUEST_X86_POPCNT, GUEST_X86_LZCNT};
-    for (size_t i = 0; i < sizeof(emulated) / sizeof(emulated[0]); ++i)
-        words[emulated[i] / 64] |= UINT64_C(1) << (emulated[i] % 64);
-}
-
-void x86_isa_policy_init(X86IsaPolicy *policy, const GuestCpuModel *guest, const GuestCpuModel *host) {
-    memset(policy, 0, sizeof(*policy));
-    if (guest->machine != GUEST_X86_64 || guest->baseline == GUEST_CPU_HOST) return;
-    policy->enforced = 1;
-    uint64_t emulable[GUEST_CPU_WORDS];
-    x86_isa_emulated(emulable);
-    for (size_t i = 0; i < GUEST_CPU_WORDS; ++i) {
-        uint64_t have = host ? host->words[i] : ~UINT64_C(0);
-        policy->native[i] = guest->words[i] & have;
-        policy->emulated[i] = guest->words[i] & ~have & emulable[i];
-    }
-}
-
-X86IsaAction x86_isa_action(const X86IsaPolicy *policy, const X86IsaRequirement *r) {
-    if (!policy || !policy->enforced) return X86_ISA_RUN;
-    // No encoding needs an emulated feature: the emulated ones are scalar extensions.
-    if (!guest_cpu_words_have(policy->native, r->encoding)) return X86_ISA_FORBID;
-    if (guest_cpu_words_have(policy->native, r->feature)) return X86_ISA_RUN;
-    if (guest_cpu_words_have(policy->emulated, r->feature)) return r->op ? X86_ISA_EMULATE : X86_ISA_FORBID;
-    return r->legacy ? X86_ISA_LEGACY : X86_ISA_FORBID; // the guest's CPU lacks it
-}
+#define WORD_BIT(feature) [(feature) / 64] = UINT64_C(1) << ((feature) % 64)
+const GuestIsaTranslator x86_isa_translator = {
+    .machine = GUEST_X86_64,
+    // Every instruction of each has an op (x86_insn_emulate). Both live in their own CPUID words.
+    .emulated = {WORD_BIT(GUEST_X86_POPCNT), WORD_BIT(GUEST_X86_LZCNT)},
+    .carried = {~UINT64_C(0), ~UINT64_C(0), ~UINT64_C(0), ~UINT64_C(0), ~UINT64_C(0), ~UINT64_C(0)},
+};
+_Static_assert(GUEST_CPU_WORDS == 6, "x86_isa_translator carries every word");
+#undef WORD_BIT

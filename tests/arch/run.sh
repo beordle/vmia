@@ -29,7 +29,7 @@ out=$(CDPATH= cd -- "$out" && pwd)
 # shellcheck disable=SC2086 # CFLAGS is a list of words
 set -- -std=c11 -D_GNU_SOURCE -O1 -g -Wall -Wextra -Werror -UNDEBUG ${CFLAGS:-} \
     -I "$runtime" -I "$here/../../core"
-translator="$(runtime_sources "$runtime" "arch-$arch" | grep -v '\.S$') $runtime/abi/cpu_model.c"
+translator="$(runtime_sources "$runtime" "arch-$arch" | grep -v '\.S$') $runtime/abi/cpu_model.c $runtime/abi/isa_policy.c $runtime/core/sha256.c"
 
 passed=0
 failed=

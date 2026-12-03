@@ -13,6 +13,7 @@ core/linux.c
 core/clock.c
 core/snapshot.c
 abi/cpu_model.c
+abi/isa_policy.c
 core/kernel_lock.c
 core/syscall_table.c
 core/vdso.c
