@@ -442,19 +442,110 @@ static void ensure_macos_elfrun(char out[PATH_MAX]) {
 #endif
 }
 
-// Pure C ELFROOT1 rootfs packer (replaces Python pack_rootfs for --platform linux/amd64!).
+// The guest's libraries and configuration as an ELFROOT2 image (core/fs/imagefs.h), as
+// windows/build.py pack_rootfs makes it: directories, regular files and symbolic links keep their
+// modes, links stay links wherever they point, and hard links share one copy of their data.
 typedef struct {
     char *guest_name;
-    char *host_real;
-    uint64_t size;
+    char *host_path; // a regular file's, else NULL
+    char *target;    // a symbolic link's, else NULL
+    uint32_t mode;
+    uint64_t size;   // of the data: the file's contents or the link's target
+    dev_t dev;
+    ino_t ino;
+    int linked;      // a regular file with more than one name
+    int duplicate;   // shares the data of an earlier entry
     uint64_t path_off;
     uint64_t data_off;
-    int duplicate_of;
 } PackEntry;
 
 static int cmp_pack_entry(const void *a, const void *b) {
     const PackEntry *pa = a, *pb = b;
     return strcmp(pa->guest_name, pb->guest_name);
+}
+
+// Adds what `ent` names, if it is a directory, a regular file or a symbolic link. Returns -1 when
+// out of memory.
+static int pack_add(PackEntry **entries, size_t *count, size_t *cap, const FTSENT *ent, size_t root_len) {
+    const struct stat *st = ent->fts_statp;
+    PackEntry entry = {.mode = (uint32_t)st->st_mode, .dev = st->st_dev, .ino = st->st_ino};
+    if (ent->fts_info == FTS_F) {
+        if (!(entry.host_path = strdup(ent->fts_path))) return -1;
+        entry.size = (uint64_t)st->st_size;
+        entry.linked = st->st_nlink > 1;
+    } else if (ent->fts_info == FTS_SL || ent->fts_info == FTS_SLNONE) {
+        char target[PATH_MAX];
+        ssize_t n = readlink(ent->fts_path, target, sizeof(target) - 1);
+        if (n <= 0) return 0;
+        target[n] = '\0';
+        if (!(entry.target = strdup(target))) return -1;
+        entry.size = (uint64_t)n;
+    } else if (ent->fts_info != FTS_D) {
+        return 0;
+    }
+    entry.guest_name = strdup(ent->fts_path + root_len);
+    if (entry.guest_name && *count == *cap) {
+        size_t grown_cap = *cap ? *cap * 2 : 128;
+        PackEntry *grown = realloc(*entries, grown_cap * sizeof(**entries));
+        if (grown) {
+            *entries = grown;
+            *cap = grown_cap;
+        }
+    }
+    if (!entry.guest_name || *count == *cap) {
+        free(entry.guest_name);
+        free(entry.host_path);
+        free(entry.target);
+        return -1;
+    }
+    (*entries)[(*count)++] = entry;
+    return 0;
+}
+
+static int pack_write(FILE *out, PackEntry *entries, size_t count) {
+    qsort(entries, count, sizeof(*entries), cmp_pack_entry);
+    uint64_t path_cursor = 24 + 32 * (uint64_t)count;
+    uint64_t pool_end = path_cursor;
+    for (size_t i = 0; i < count; ++i) pool_end += strlen(entries[i].guest_name) + 1;
+    uint64_t data_cursor = pool_end;
+    for (size_t i = 0; i < count; ++i) {
+        entries[i].path_off = path_cursor;
+        path_cursor += strlen(entries[i].guest_name) + 1;
+        entries[i].data_off = data_cursor;
+        for (size_t j = 0; entries[i].linked && !entries[i].duplicate && j < i; ++j) {
+            if (entries[j].linked && !entries[j].duplicate && entries[j].dev == entries[i].dev &&
+                entries[j].ino == entries[i].ino) {
+                entries[i].data_off = entries[j].data_off;
+                entries[i].duplicate = 1;
+            }
+        }
+        if (!entries[i].duplicate) data_cursor += entries[i].size;
+    }
+
+    fwrite("ELFROOT2", 1, 8, out);
+    uint64_t hdr[2] = {(uint64_t)count, pool_end};
+    fwrite(hdr, sizeof(uint64_t), 2, out);
+    for (size_t i = 0; i < count; ++i) {
+        uint64_t rec[3] = {entries[i].path_off, entries[i].data_off, entries[i].size};
+        uint32_t mode[2] = {entries[i].mode, 0};
+        fwrite(rec, sizeof(uint64_t), 3, out);
+        fwrite(mode, sizeof(uint32_t), 2, out);
+    }
+    for (size_t i = 0; i < count; ++i)
+        fwrite(entries[i].guest_name, 1, strlen(entries[i].guest_name) + 1, out);
+
+    unsigned char buf[65536];
+    for (size_t i = 0; i < count; ++i) {
+        if (entries[i].duplicate) continue;
+        if (entries[i].target) fwrite(entries[i].target, 1, entries[i].size, out);
+        if (!entries[i].host_path) continue;
+        FILE *in = fopen(entries[i].host_path, "rb");
+        if (!in) return -1;
+        size_t n;
+        while ((n = fread(buf, 1, sizeof(buf), in)) > 0) fwrite(buf, 1, n, out);
+        fclose(in);
+    }
+    return ferror(out) ? -1 : 0;
 }
 
 static int pack_rootfs_c(const char *root_dir, const char *archive_path) {
@@ -465,8 +556,9 @@ static int pack_rootfs_c(const char *root_dir, const char *archive_path) {
     const char *folders[] = {"lib", "usr/lib", "etc", "usr/share/icu"};
     PackEntry *entries = NULL;
     size_t count = 0, cap = 0;
+    int err = 0;
 
-    for (size_t f = 0; f < sizeof(folders) / sizeof(folders[0]); ++f) {
+    for (size_t f = 0; f < sizeof(folders) / sizeof(folders[0]) && !err; ++f) {
         char sub[PATH_MAX];
         snprintf(sub, sizeof(sub), "%s/%s", root_real, folders[f]);
         if (!path_is_dir(sub)) continue;
@@ -474,108 +566,25 @@ static int pack_rootfs_c(const char *root_dir, const char *archive_path) {
         FTS *fts = fts_open(paths, FTS_PHYSICAL | FTS_NOCHDIR, NULL);
         if (!fts) continue;
         FTSENT *ent;
-        while ((ent = fts_read(fts)) != NULL) {
-            if (ent->fts_info != FTS_F && ent->fts_info != FTS_SL) continue;
-            // Resolve symlinks inside root_real cleanly (handles absolute Linux symlinks like -> /lib/...)
-            char cur[PATH_MAX];
-            snprintf(cur, sizeof(cur), "%s", ent->fts_path);
-            for (int depth = 0; depth < 8; ++depth) {
-                struct stat lst;
-                if (lstat(cur, &lst) != 0) { cur[0] = '\0'; break; }
-                if (!S_ISLNK(lst.st_mode)) break;
-                char linkbuf[PATH_MAX];
-                ssize_t n = readlink(cur, linkbuf, sizeof(linkbuf) - 1);
-                if (n <= 0) { cur[0] = '\0'; break; }
-                linkbuf[n] = '\0';
-                char next[PATH_MAX];
-                if (linkbuf[0] == '/') {
-                    snprintf(next, sizeof(next), "%s%s", root_real, linkbuf);
-                } else {
-                    char *sl = strrchr(cur, '/');
-                    if (sl) *sl = '\0';
-                    snprintf(next, sizeof(next), "%s/%s", cur, linkbuf);
-                }
-                snprintf(cur, sizeof(cur), "%s", next);
-            }
-            if (!cur[0]) continue;
-            char resolved[PATH_MAX];
-            if (!realpath(cur, resolved)) continue;
-            struct stat st;
-            if (stat(resolved, &st) != 0 || !S_ISREG(st.st_mode)) continue;
-            if (strncmp(resolved, root_real, root_len) != 0 || resolved[root_len] != '/') continue;
-            if (strncmp(ent->fts_path, root_real, root_len) != 0) continue;
-
-            if (count == cap) {
-                cap = cap ? cap * 2 : 128;
-                entries = realloc(entries, cap * sizeof(*entries));
-                if (!entries) { fts_close(fts); return -1; }
-            }
-            entries[count++] = (PackEntry){
-                .guest_name = strdup(ent->fts_path + root_len),
-                .host_real = strdup(resolved),
-                .size = (uint64_t)st.st_size,
-                .duplicate_of = -1,
-            };
-        }
+        while (!err && (ent = fts_read(fts)) != NULL)
+            err = pack_add(&entries, &count, &cap, ent, root_len);
         fts_close(fts);
     }
 
-    qsort(entries, count, sizeof(*entries), cmp_pack_entry);
-
-    uint64_t strings_len = 0;
-    for (size_t i = 0; i < count; ++i) strings_len += strlen(entries[i].guest_name) + 1;
-    uint64_t path_cursor = 24 + 24 * (uint64_t)count;
-    uint64_t pool_end = path_cursor + strings_len;
-    uint64_t data_cursor = pool_end;
-
-    for (size_t i = 0; i < count; ++i) {
-        entries[i].path_off = path_cursor;
-        path_cursor += strlen(entries[i].guest_name) + 1;
-        int dup = -1;
-        for (size_t j = 0; j < i; ++j) {
-            if (entries[j].duplicate_of < 0 && strcmp(entries[j].host_real, entries[i].host_real) == 0) {
-                dup = (int)j;
-                break;
-            }
-        }
-        if (dup >= 0) {
-            entries[i].duplicate_of = dup;
-            entries[i].data_off = entries[dup].data_off;
-        } else {
-            entries[i].data_off = data_cursor;
-            data_cursor += entries[i].size;
-        }
+    FILE *out = err ? NULL : fopen(archive_path, "wb");
+    if (out) {
+        err = pack_write(out, entries, count);
+        if (fclose(out) != 0) err = -1;
+    } else {
+        err = -1;
     }
-
-    FILE *out = fopen(archive_path, "wb");
-    if (!out) return -1;
-    fwrite("ELFROOT1", 1, 8, out);
-    uint64_t hdr[2] = {(uint64_t)count, pool_end};
-    fwrite(hdr, sizeof(uint64_t), 2, out);
-    for (size_t i = 0; i < count; ++i) {
-        uint64_t rec[3] = {entries[i].path_off, entries[i].data_off, entries[i].size};
-        fwrite(rec, sizeof(uint64_t), 3, out);
-    }
-    for (size_t i = 0; i < count; ++i)
-        fwrite(entries[i].guest_name, 1, strlen(entries[i].guest_name) + 1, out);
-
-    unsigned char buf[65536];
-    for (size_t i = 0; i < count; ++i) {
-        if (entries[i].duplicate_of >= 0) continue;
-        FILE *in = fopen(entries[i].host_real, "rb");
-        if (!in) { fclose(out); return -1; }
-        size_t n;
-        while ((n = fread(buf, 1, sizeof(buf), in)) > 0) fwrite(buf, 1, n, out);
-        fclose(in);
-    }
-    int err = ferror(out) != 0;
-    fclose(out);
     for (size_t i = 0; i < count; ++i) {
         free(entries[i].guest_name);
-        free(entries[i].host_real);
+        free(entries[i].host_path);
+        free(entries[i].target);
     }
     free(entries);
-    return err ? -1 : 0;
+    return err;
 }
 
 static void append_sh_quoted(char *dst, size_t cap, const char *s) {

@@ -29,6 +29,7 @@ core/fs/procfs.c
 core/fs/devfs.c
 core/fs/sysfs.c
 core/fs/tmpfs.c
+core/fs/imagefs.c
 core/netlink.c
 core/fd_table.c
 core/fs.c

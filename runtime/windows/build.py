@@ -3,10 +3,11 @@
 
 import argparse
 import hashlib
-from itertools import chain
+import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import struct
 import subprocess
 import sys
@@ -152,31 +153,58 @@ def profile(elf, objdump, name, canaries_only=False):
 
 
 def pack_rootfs(root, archive_path, folders):
-    files = {}
-    for path in chain.from_iterable((root / folder).rglob('*') for folder in folders):
-        resolved = path.resolve()
-        if resolved != archive_path and resolved.is_relative_to(root) and resolved.is_file():
-            name = '/' + path.relative_to(root).as_posix()
-            files[name.encode()] = resolved
-    files = sorted(files.items())
-    strings = b''.join(name + b'\0' for name, _ in files)
-    path_offset = 24 + 24 * len(files)
-    pool_end = path_offset + len(strings)
+    """Packs `folders` below `root` into an ELFROOT2 image (runtime/core/fs/imagefs.h).
+
+    Directories, regular files and symbolic links keep their modes, and links stay links wherever
+    they point. Hard links share one copy of their data.
+    """
+    entries = {}  # guest path -> (lstat, link target bytes, or the regular file's path)
+
+    def add(path):
+        status = path.lstat()
+        if stat.S_ISLNK(status.st_mode):
+            contents = os.readlink(os.fsencode(path))
+        elif stat.S_ISREG(status.st_mode) and path.resolve() != archive_path:
+            contents = path
+        elif stat.S_ISDIR(status.st_mode):
+            contents = b''
+        else:
+            return
+        entries[os.fsencode('/' + path.relative_to(root).as_posix())] = status, contents
+
+    for folder in folders:
+        top = root / folder
+        if top != root:
+            add(top)
+        for directory, subdirectories, names in os.walk(top):
+            for name in subdirectories + names:
+                add(Path(directory, name))
+    names = sorted(entries)
+    path_offset = 24 + 32 * len(names)
+    pool_end = path_offset + sum(len(name) + 1 for name in names)
     data_offset = pool_end
-    locations = {}
+    records, data, shared = [], [], {}
+    for name in names:
+        status, contents = entries[name]
+        regular = isinstance(contents, Path)
+        length = status.st_size if regular else len(contents)
+        key = (status.st_dev, status.st_ino) if regular else name
+        if key not in shared:
+            shared[key] = data_offset
+            data.append(contents)
+            data_offset += length
+        records.append(struct.pack('<QQQII', path_offset, shared[key], length, status.st_mode, 0))
+        path_offset += len(name) + 1
     with archive_path.open('wb') as archive:
-        archive.write(struct.pack('<8sQQ', b'ELFROOT1', len(files), pool_end))
-        for name, path in files:
-            if path not in locations:
-                size = path.stat().st_size
-                locations[path] = data_offset, size
-                data_offset += size
-            archive.write(struct.pack('<QQQ', path_offset, *locations[path]))
-            path_offset += len(name) + 1
-        archive.write(strings)
-        for path in locations:
-            with path.open('rb') as source:
-                shutil.copyfileobj(source, archive)
+        archive.write(struct.pack('<8sQQ', b'ELFROOT2', len(names), pool_end))
+        archive.writelines(records)
+        archive.writelines(name + b'\0' for name in names)
+        for contents in data:
+            if isinstance(contents, Path):
+                with contents.open('rb') as source:
+                    shutil.copyfileobj(source, archive)
+            else:
+                archive.write(contents)
 
 
 def main():
