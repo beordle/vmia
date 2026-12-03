@@ -3,6 +3,7 @@
 #include "vfs.h"
 #include "errno_map.h"
 
+#include <stdio.h>
 #include <string.h>
 
 void kernel_vfs_init(KernelVfs *vfs, GuestMachine machine, unsigned mount_flags,
@@ -43,8 +44,20 @@ int kernel_vfs_mount(KernelVfs *vfs, KernelFiles *files) {
         if ((vfs->mount_flags & mounts[i].flag) &&
             !kernel_files_mount(files, mounts[i].prefix, mounts[i].ops, mounts[i].fs, (KernelFsNode){0}, 0))
             return -LINUX_ENOMEM;
+    if (vfs->mount_flags & KERNEL_VFS_MOUNT_IDENTITY) {
+        for (size_t i = 0; kernel_etc_identity_files[i]; ++i) {
+            char prefix[64];
+            snprintf(prefix, sizeof(prefix), "/etc/%s", kernel_etc_identity_files[i]);
+            vfs->identity[i] = (KernelFileMount){.open = kernel_etc_identity_open,
+                                                 .snapshot = kernel_etc_identity_snapshot,
+                                                 .source = (void *)kernel_etc_identity_files[i]};
+            if (!kernel_files_mount(files, prefix, &kernel_filemount_ops, &vfs->identity[i], (KernelFsNode){0},
+                                    KERNEL_MOUNT_READ_ONLY))
+                return -LINUX_ENOMEM;
+        }
+    }
     if (vfs->mount_flags & KERNEL_VFS_MOUNT_TMP) vfs->tmp.block = vfs->shm.block = files->block;
-    // /proc/self/fd describes files by the table they were opened from.
+    // /proc/self/fd describes files by the table they were opened from: the last one mounted.
     vfs->proc.mounts = files;
     return 0;
 }

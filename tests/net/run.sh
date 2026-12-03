@@ -23,6 +23,7 @@ out=$(CDPATH= cd -- "$out" && pwd)
 command -v python3 >/dev/null 2>&1 || { printf 'net: python3 not found\n' >&2; exit 2; }
 
 "$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$here/../linux/net.c" -o "$out/net"
+"$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$here/../linux/loopback.c" -o "$out/loopback"
 
 rm -f "$out/socks.ready" "$out/socks.log"
 timeout 900 python3 -I "$here/socks5_server.py" --fixtures --user 'guest user' --password 'p@ss:word' \
@@ -81,13 +82,18 @@ for test in tcp nonblock refused udp environment; do net "$test" "$proxy" "$test
 if python3 -c 'import socket; socket.socket(socket.AF_INET6).bind(("::1", 0))' 2>/dev/null; then
     net tcp6 "$proxy" tcp6
 fi
-# Loopback goes directly: the server sees no request for it.
+# The guest's loopback is the instance's own; the host is at the gateway, reached directly: the
+# server sees no request for either.
 net loopback "$proxy" loopback "$http_port"
-if grep -q '127\.0\.0\.1' "$out/socks.log"; then
-    printf 'net-loopback: FAILED (a loopback connection went through the server)\n'
+if grep -q '127\.0\.0\.1\|10\.0\.2\.2' "$out/socks.log"; then
+    printf 'net-loopback: FAILED (a loopback or gateway connection went through the server)\n'
     failed="$failed loopback-direct"
 fi
 net auth-denied "socks5://guest%20user:wrong@127.0.0.1:$socks_port" auth-denied
+# The instance's loopback network across fork (refactor/10-network.md, "Loopback"): a child reaches
+# its parent's listener and datagram socket by their guest names. On Windows the child shares the
+# table through the section it inherits with the process table.
+check loopback-fork 'tcp6 done' 0 "$proxy" "$out/loopback" all
 net denied deny denied
 if [ "$kind" = linux ]; then
     # A setting the worker cannot use stops it before the guest starts.

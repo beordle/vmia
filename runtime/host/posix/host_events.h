@@ -21,4 +21,7 @@ extern const GuestFdEventOps host_events;
 // waits drop (`block`).
 void host_events_init(GuestFdTable *files, const KernelBlockHooks *block);
 
+// The process's epoll instances, for a restore to make them again (KernelSnapshotRestore.epolls).
+KernelEpollRegistry *host_events_registry(void);
+
 #endif

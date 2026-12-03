@@ -1,5 +1,6 @@
 #include "sys_signal.h"
 #include "errno_map.h"
+#include "sys_process.h"
 #include "../abi/guest_abi.h"
 
 enum { SIG_BLOCK_, SIG_UNBLOCK_, SIG_SETMASK_ };
@@ -39,6 +40,7 @@ int64_t kernel_sigaction(KernelTask *task, uint64_t signal, uint64_t act, uint64
         update.mask &= ~KERNEL_SIGNAL_UNBLOCKABLE;
         *action = update;
         route(task->process, (int)signal);
+        if (signal == SIGCHLD_) kernel_process_sigchld_changed(task->process);
     }
     return 0;
 }
@@ -73,6 +75,7 @@ void kernel_signal_on_exec(KernelTask *task) {
         *action = (LinuxSigAction){0};
         if (handled) route(process, signal);
     }
+    kernel_process_sigchld_changed(process);
     task->altstack = (LinuxStackT){0};
     task->has_saved_mask = 0;
 }
@@ -143,6 +146,8 @@ int kernel_signal_post(KernelProcess *process, KernelTask *task, HostSignalTarge
 uint64_t kernel_signal_deliverable(const KernelTask *task) {
     uint64_t pending = kernel_signal_queue_pending(&task->pending) |
                        kernel_signal_queue_pending(&task->process->shared_pending);
+    // A freeze stops the thread as SIGSTOP would, which no mask blocks (kernel_signal_freeze).
+    if (atomic_load_explicit(&task->process->freezing, memory_order_acquire)) pending |= signal_bit(KERNEL_SIGSTOP);
     return pending & ~task->signal_mask;
 }
 
@@ -298,6 +303,51 @@ void kernel_signal_end_others(KernelTask *task) {
     signals_changed(process);
 }
 
+void kernel_signal_freeze(KernelProcess *process, int on) {
+    atomic_store_explicit(&process->freezing, on ? 1u : 0u, memory_order_release);
+    if (on)
+        for (KernelTask *task = process->tasks; task; task = task->next_task) interrupt(process, task);
+    signals_changed(process);
+}
+
+void kernel_signal_park(KernelTask *task, GuestContext *regs) {
+    KernelProcess *process = task->process;
+    if (!atomic_load_explicit(&process->freezing, memory_order_acquire) || task->exiting || !delivers(process)) return;
+    // The freezer reads the thread under the process's locks; the wait lets go of them
+    // (HostThread.wait_signal releases what kernel_current holds).
+    kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
+    KernelTask *current = kernel_current;
+    kernel_current = task;
+    task->regs = regs;
+    task->parked = 1;
+    signals_changed(process); // the freezer looks again
+    for (;;) {
+        uint32_t seen = atomic_load_explicit(&process->signal_events, memory_order_acquire);
+        if (!atomic_load_explicit(&process->freezing, memory_order_acquire) || task->exiting) break;
+        process->host->thread->wait_signal(process, seen, NULL);
+    }
+    task->parked = 0;
+    task->regs = NULL;
+    kernel_current = current;
+}
+
+void kernel_signal_wait_parked(KernelProcess *process) {
+    enum { KICK_AGAIN_NS = 10 * 1000 * 1000 };
+    for (;;) {
+        uint32_t seen = atomic_load_explicit(&process->signal_events, memory_order_acquire);
+        int running = 0;
+        for (KernelTask *task = process->tasks; task; task = task->next_task) running |= !task->parked && !task->exiting;
+        if (!running) return;
+        int64_t timeout = KICK_AGAIN_NS;
+        process->host->thread->wait_signal(process, seen, &timeout);
+        // A kick can come before the host call it is to end begins to sleep: the ones still
+        // running are kicked again now and then, as kernel_signal_end_others's are.
+        if (timeout <= 0)
+            for (KernelTask *task = process->tasks; task; task = task->next_task)
+                if (!task->parked && !task->exiting) interrupt(process, task);
+    }
+}
+
 // ---- System calls -------------------------------------------------------------------------------
 
 // Sets the alternate stack from `stack` as sigaltstack and sigreturn do, with the thread at `sp`.
@@ -408,7 +458,9 @@ int64_t kernel_sigtimedwait(KernelTask *task, uint64_t set, uint64_t info, uint6
     }
 }
 
-// Sends signal `signal` with `info` through the host (HostProc.send_signal).
+// Sends signal `signal` with `info` through the host (HostProc.send_signal): to the host identities
+// the process table gives the guest's ids (kernel_process_signal), or, without a table, to the
+// ids as they are.
 static int64_t send_from(KernelTask *task, HostSignalTarget kind, int64_t target, int64_t group, uint64_t signal,
                          LinuxSignalfdSiginfo *info) {
     const Host *host = task->process->host;
@@ -416,6 +468,8 @@ static int64_t send_from(KernelTask *task, HostSignalTarget kind, int64_t target
     if (kind == HOST_SIGNAL_PROCESS && target == INT32_MIN) return -LINUX_ESRCH; // no process group
     if (!host || !host->proc || !host->proc->send_signal) return -LINUX_ENOSYS;
     info->ssi_signo = (uint32_t)signal;
+    if (kernel_process_table(task->process))
+        return kernel_process_signal(task, kind, (int32_t)target, (int32_t)group, info);
     return host->proc->send_signal(task, kind, (int32_t)target, (int32_t)group, info);
 }
 

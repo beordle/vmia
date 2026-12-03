@@ -84,7 +84,8 @@ const char *windows_mounts_mount(WindowsMounts *mounts, KernelFiles *files, Gues
     KernelMount *root = mount_root(mounts, files);
     if (!root) return mounts->rootfs ? "invalid read-only Linux rootfs pack" : "cannot mount the root file system";
     kernel_vfs_init(&mounts->vfs, machine,
-                    KERNEL_VFS_MOUNT_PROC | KERNEL_VFS_MOUNT_DEV | KERNEL_VFS_MOUNT_SYS | KERNEL_VFS_MOUNT_TMP,
+                    KERNEL_VFS_MOUNT_PROC | KERNEL_VFS_MOUNT_DEV | KERNEL_VFS_MOUNT_SYS | KERNEL_VFS_MOUNT_TMP |
+                        KERNEL_VFS_MOUNT_IDENTITY,
                     memory, table, windows_get_random, get_pid, get_ppid);
     if (kernel_vfs_mount(&mounts->vfs, files)) return "cannot mount the kernel's file systems";
     // kernel_files_mount keeps the table sorted: find the root again.

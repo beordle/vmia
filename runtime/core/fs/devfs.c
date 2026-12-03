@@ -45,10 +45,17 @@ static int magic_link(const char *name) {
     return (int)value;
 }
 
+// /dev/net/tun is there, as the misc device 10:200, and opening it fails with ENODEV: the guest's
+// network is its sockets (refactor/10-network.md), with no device that hands it packets. The host's
+// own /dev/net/tun, below this file system on some hosts, is never reached.
+enum { TUN_DIRECTORY_INO = 106, TUN_INO = 107 };
+
+static int tun_path(const char *name) { return !strcmp(name, "net") ? 1 : !strcmp(name, "net/tun") ? 2 : 0; }
+
 // Whether devfs defines `name` (a path below /dev) itself. The rest of /dev, terminals among
 // them, are the host's devices.
 static int defines(const char *name) {
-    return !*name || device_index(name) >= 0 || magic_link(name) != -1;
+    return !*name || device_index(name) >= 0 || magic_link(name) != -1 || tun_path(name);
 }
 
 // ---- Device files -----------------------------------------------------------------------------
@@ -149,7 +156,7 @@ static int devfs_open(void *instance, KernelFsNode dir, const char *relative, ui
         static const KernelDirEntry fixed[] = {
             {".", 10, KERNEL_DT_DIR},       {"..", 1, KERNEL_DT_DIR},        {"null", 100, KERNEL_DT_CHR},
             {"zero", 101, KERNEL_DT_CHR},   {"full", 102, KERNEL_DT_CHR},    {"urandom", 103, KERNEL_DT_CHR},
-            {"random", 104, KERNEL_DT_CHR}, {"shm", 105, KERNEL_DT_DIR},
+            {"random", 104, KERNEL_DT_CHR}, {"shm", 105, KERNEL_DT_DIR},     {"net", TUN_DIRECTORY_INO, KERNEL_DT_DIR},
         };
         KernelDirEntry *entries = malloc(sizeof(fixed));
         if (!entries) return -LINUX_ENOMEM;
@@ -164,6 +171,15 @@ static int devfs_open(void *instance, KernelFsNode dir, const char *relative, ui
         *out = (KernelOpened){.existing = file};
         return 0;
     }
+    if (tun_path(name) == 1) {
+        KernelDirEntry *entries = malloc(3 * sizeof(*entries));
+        if (!entries) return -LINUX_ENOMEM;
+        entries[0] = (KernelDirEntry){".", TUN_DIRECTORY_INO, KERNEL_DT_DIR};
+        entries[1] = (KernelDirEntry){"..", 10, KERNEL_DT_DIR};
+        entries[2] = (KernelDirEntry){"tun", TUN_INO, KERNEL_DT_CHR};
+        return kernel_listing_open(fs, name, entries, 3, TUN_DIRECTORY_INO, LINUX_TMPFS_MAGIC, kflags, out);
+    }
+    if (tun_path(name) == 2) return -LINUX_ENODEV;
     int index = device_index(name);
     if (index < 0) return -LINUX_ENOENT;
     if (kflags & KOPEN_DIRECTORY) return -LINUX_ENOTDIR;
@@ -197,6 +213,20 @@ static int devfs_stat(void *instance, KernelFsNode dir, const char *relative, in
         device_stat_of(index, out);
         return 0;
     }
+    if (tun_path(name) == 1) {
+        out->ino = TUN_DIRECTORY_INO;
+        out->mode = 0040755u;
+        out->nlink = 2;
+        return 0;
+    }
+    if (tun_path(name) == 2) {
+        out->ino = TUN_INO;
+        out->mode = 0020666u;
+        out->rdev_major = 10;
+        out->rdev_minor = 200;
+        out->rdev = ((uint64_t)out->rdev_major << 8) | out->rdev_minor;
+        return 0;
+    }
     int fd = magic_link(name);
     if (fd < 0 || !guest_fd_get(fs->files, fd)) return -LINUX_ENOENT;
     if (!nofollow) return KERNEL_FS_STAT_OPENED;
@@ -219,6 +249,23 @@ static int64_t devfs_readlink(void *instance, KernelFsNode dir, const char *rela
     return (int64_t)length;
 }
 
+// A device file's path inside the file system, for /proc/self/fd and snapshots.
+static int devfs_describe_file(void *instance, const GuestFdResource *file, char *out, size_t cap) {
+    (void)instance;
+    if (file->ops != &device_ops) return -LINUX_ENOENT;
+    const char *name = devices[((const Device *)file->metadata)->index].name;
+    if (strlen(name) + 2 > cap) return -LINUX_ENAMETOOLONG;
+    out[0] = '/';
+    strcpy(out + 1, name);
+    return 0;
+}
+
+static int devfs_snapshot(void *instance, KernelFsSnapshot *out) {
+    (void)instance;
+    strcpy(out->kind, "devfs");
+    return 0;
+}
+
 static int devfs_statfs(void *instance, KernelFsNode dir, const char *path, KernelStatfs *out) {
     (void)instance; (void)dir; (void)path;
     memset(out, 0, sizeof(*out));
@@ -235,6 +282,8 @@ const KernelFsOps kernel_devfs_ops = {
     .statfs = devfs_statfs,
     .readlink = devfs_readlink,
     .describe = kernel_generated_describe,
+    .describe_file = devfs_describe_file,
     .node_of = kernel_generated_node_of,
     .node_release = kernel_generated_node_release,
+    .snapshot = devfs_snapshot,
 };

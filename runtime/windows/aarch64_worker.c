@@ -2,7 +2,6 @@
 #include <windows.h>
 
 #include "worker.h"
-#include "children.h"
 #include "fd_events.h"
 #include "host_file.h"
 #include "host_pipe.h"
@@ -481,7 +480,7 @@ static int64_t win_operation(KernelTask *task, GuestOperation op, const uint64_t
         thread->guest.clear_tid = args[0];
         return thread->guest.tid;
     case GUEST_CLONE_THREAD: return clone_thread(thread, args);
-    case GUEST_GETPPID: return windows_parent_pid();
+    case GUEST_GETPPID: return 0; // the instance's only process: its parent is outside it
     case GUEST_EXECVE: return exec_guest(thread, args);
     case GUEST_BRK: return (int64_t)win_engine.image.brk;
     case GUEST_FUTEX:
@@ -519,9 +518,9 @@ static int64_t win_operation(KernelTask *task, GuestOperation op, const uint64_t
     case GUEST_TIMERFD_CREATE:
         return kernel_timerfd_create(&win_engine.files, (int)(uint32_t)args[0], (unsigned)args[1]);
     case GUEST_TIMERFD_SET:
-        return windows_timerfd_settime_guest(&win_engine.files, memory, args);
+        return kernel_timerfd_settime_guest(&win_engine.files, memory, args);
     case GUEST_TIMERFD_GET:
-        return windows_timerfd_gettime_guest(&win_engine.files, memory, args);
+        return kernel_timerfd_gettime_guest(&win_engine.files, memory, args);
     case GUEST_GETRANDOM: {
         size_t n = guest_memory_prefix(memory, (GuestAddress){args[0]}, (size_t)args[1], GUEST_WRITE);
         if (!n) return -LINUX_EFAULT;
@@ -600,7 +599,7 @@ static int64_t clone_thread(WinThread *parent, const uint64_t args[6]) {
     if (args[1]) child->arch.saved_sp = args[1];
     child->arch.tls = (args[0] & KERNEL_CLONE_SETTLS) ? args[4] : parent->arch.tls;
     if (args[0] & KERNEL_CLONE_CHILD_CLEARTID) child->guest.clear_tid = args[3];
-    uint32_t tid = windows_thread_add(&child->guest, &parent->guest);
+    uint32_t tid = windows_thread_add(&child->guest, &parent->guest, 0);
     HANDLE native = CreateThread(NULL, 0, win_thread_entry, child, 0, NULL);
     if (!native) {
         windows_thread_remove(&child->guest);
@@ -700,7 +699,7 @@ static int reject(const char *message) {
 }
 
 static int64_t win_vfs_pid(void) { return (int64_t)GetCurrentProcessId(); }
-static int64_t win_vfs_ppid(void) { return windows_parent_pid(); }
+static int64_t win_vfs_ppid(void) { return 0; }
 
 // Runs win_engine.program, prepared, as the process's first program, with win_engine.lock held.
 // Returns only if it cannot.
@@ -740,6 +739,11 @@ int windows_run_worker(const WindowsWorkerOptions *options) {
     if (!options->argc) return reject("worker requires a guest program");
     linux_trace_set_mask(linux_trace_parse_env(options->trace));
     win_engine.stats = options->stats;
+    // The aarch64 translator shows the default baseline and does not hold the guest to it
+    // (refactor/05-engine.md): another baseline would be a promise it cannot keep.
+    if (options->cpu && guest_cpu_baseline_parse(GUEST_AARCH64, options->cpu) !=
+                            (int)guest_cpu_default_baseline(GUEST_AARCH64))
+        return reject("this worker shows only its default CPU baseline, armv8-crypto");
     InitializeSRWLock(&win_engine.lock);
     // Held until the guest runs: opening the program can block, which drops it (win_arm64_hooks).
     AcquireSRWLockExclusive(&win_engine.lock);

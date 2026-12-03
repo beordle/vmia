@@ -1038,6 +1038,14 @@ static void tmpfs_node_release(void *instance, KernelFsNode node) {
     kernel_mutex_unlock(&fs->lock);
 }
 
+// A tmpfs's files are in this process's memory, which a snapshot does not record.
+static int tmpfs_snapshot(void *instance, KernelFsSnapshot *out) {
+    (void)instance;
+    strcpy(out->kind, "tmpfs");
+    snprintf(out->identity, sizeof(out->identity), "a tmpfs, whose files only this process's memory holds");
+    return -LINUX_ENOTSUP;
+}
+
 const KernelFsOps kernel_tmpfs_ops = {
     .open = tmpfs_open,
     .stat = tmpfs_stat,
@@ -1056,6 +1064,7 @@ const KernelFsOps kernel_tmpfs_ops = {
     .node_release = tmpfs_node_release,
     .describe_file = tmpfs_describe_file,
     .tmpfile = tmpfs_tmpfile,
+    .snapshot = tmpfs_snapshot,
 };
 
 int kernel_tmpfs_init(KernelTmpFs *fs) {

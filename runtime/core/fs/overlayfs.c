@@ -1010,6 +1010,33 @@ static void overlay_node_release(void *instance, KernelFsNode node) {
     free((void *)node.handle);
 }
 
+// An overlay is its layers: "overlay", and each layer's kind and identity, the upper one first.
+// It may be bound anew where every layer may be (host directories, which the restoring worker is
+// given). A layer that cannot be recorded, such as a tmpfs, whose files are in memory, makes the
+// overlay one that cannot be either; the identity then says which layer, and why.
+static int overlay_snapshot(void *instance, KernelFsSnapshot *out) {
+    const KernelOverlayFs *fs = instance;
+    strcpy(out->kind, "overlay");
+    out->rebind = 1;
+    size_t used = 0;
+    for (unsigned layer = 0; layer < fs->count; ++layer) {
+        const KernelFsLayer *at = layer_of(fs, layer);
+        KernelFsSnapshot what = {0};
+        int error = at->ops->snapshot ? at->ops->snapshot(at->fs, &what) : -LINUX_ENOTSUP;
+        if (error) {
+            snprintf(out->identity, sizeof(out->identity), "the overlay's %s layer is %.3500s", layer ? "lower" : "upper",
+                     what.identity[0] ? what.identity : "a file system whose state cannot be recorded");
+            return error;
+        }
+        out->rebind &= what.rebind != 0;
+        int length = snprintf(out->identity + used, sizeof(out->identity) - used, "%s%s:%s", layer ? "," : "",
+                              what.kind, what.identity);
+        if (length < 0 || (size_t)length >= sizeof(out->identity) - used) return -LINUX_ENAMETOOLONG;
+        used += (size_t)length;
+    }
+    return 0;
+}
+
 const KernelFsOps kernel_overlayfs_ops = {
     .open = overlay_open,
     .stat = overlay_stat,
@@ -1028,6 +1055,7 @@ const KernelFsOps kernel_overlayfs_ops = {
     .node_release = overlay_node_release,
     .describe_file = overlay_describe_file,
     .tmpfile = overlay_tmpfile,
+    .snapshot = overlay_snapshot,
 };
 
 int kernel_overlayfs_init(KernelOverlayFs *fs, KernelFsLayer upper_layer, const KernelFsLayer *lowers,

@@ -284,17 +284,46 @@ typedef struct Engine {
 
 ```c
 typedef struct Instance Instance;
-struct Instance {                     // 每个函数的第一个参数是实例自身，实现据此找到自己的状态
-    int64_t (*pid_alloc)(Instance *instance);
-    int64_t (*job_control)(Instance *instance, int32_t caller, KernelJobOperation op,
-                           int64_t pid, int64_t pgid);              // setpgid / getpgid / getsid / setsid
+struct Instance {
+    KernelProcessTable *processes;    // the process table (core/process_table.h)
     int64_t (*local_bind)(Instance *instance, KernelLocalOperation op, const char *name,
                           uintptr_t *socket);                        // Unix 域 socket 名字空间
     // 待加入：signal_send（随 macOS 的远程实现），shared_object（随 7.3 的 SysV IPC）
 };
 ```
 
-已实现的部分在 `core/instance.h`。没有 supervisor 时（单进程运行），用一份进程内的默认实现 `core/instance_local.c`（Windows）；宿主进程就是 guest 进程、宿主内核就是 Linux 时，用宿主自己的作业控制（`host/posix/host_instance.c`，Linux worker）。
+已实现的部分在 `core/instance.h`。
+
+**The process table.** Every guest-visible process and thread id comes from one table per
+instance (`core/process_table.h`, scope `KSCOPE_INSTANCE`): pids and tids, parents, process
+groups, sessions, controlling terminals, states (running, stopped, zombie), wait statuses and
+CPU times, `comm`, and each one's host identity (a host pid, a Windows process id, a host tid).
+`core/sys_process.c` answers getpid, getppid, gettid, set_tid_address, clone's tid words,
+wait4, waitid, setpgid and its kin, `PR_SET_CHILD_SUBREAPER` and the kill family from it; host
+ids never reach the guest. The records are fixed-size and hold no pointers, so the table lives
+in memory every process of the instance maps (`MAP_SHARED` on Linux, an inherited section on
+Windows) and is its own snapshot format. A lock word names the guest pid that holds it and is
+taken over when that process's host process is gone. The host supplies the rest
+(`KernelProcessTableHost`): yielding, whether a host process lives, how a wait sleeps and is
+woken (a shared futex, a named event), and how SIGCHLD reaches a parent. `core/instance_local.c`
+sets an `Instance` up over the table, whether the host maps it in several processes or the
+process is the instance's only one. macOS keeps host pids as guest pids; its supervisor holds
+groups and sessions in a table of its own (`macos/instance_jobs.c`). Refactor/07-instance.md,
+7.5, has the details.
+
+### 快照
+
+快照由 kernel 负责（`core/snapshot.h`，细节见 [11-snapshot.md](11-snapshot.md)）：一个与宿主无关的流，按节组织，向前兼容。保存和恢复的逻辑都在 core，各层只提供自己的那一份：
+
+| 层 | 提供什么 |
+| --- | --- |
+| kernel | 流格式；进程状态、信号、进程表、挂载表和 fd 表的保存与恢复；文件对象的 `KernelFileOps.snapshot` 和文件系统的 `KernelFsOps.snapshot`；冻结（`kernel_signal_freeze`）；guest 时钟的实例级偏移（`core/clock.h`） |
+| abi | 寄存器记录的编码（`GuestAbi.context_encode`、`context_decode`），按 guest 架构的布局，与宿主的上下文结构无关 |
+| engine | 把记录装回线程（`LinuxEngine.restore`）；翻译不保存 |
+| host | 哪些页从未碰过、按地址映射内存（`MmSpace`）、宿主文件种类（标准流、宿主管道）的保存和恢复 |
+| worker | 控制 FIFO 和 `--restore`；停下线程，启动恢复的线程 |
+
+guest 能看到的单调时间都来自 `kernel_clock_monotonic_ns`（宿主时钟加偏移），所以恢复后时钟接着走。pid 和 tid 是进程表的编号，表的字节原样进入快照。
 
 ## 并发模型
 

@@ -21,6 +21,26 @@ struct InstancePty {
     char path[PATH_MAX];
 };
 
+enum { LINUX_SIGCHLD = 17, LINUX_EAGAIN = 11 };
+
+// The table's errors are Linux's; the reply carries Darwin's, which are the same numbers for all
+// it returns but EAGAIN (a full table).
+static int darwin_error(int linux_error) {
+    int error = -linux_error;
+    return error == LINUX_EAGAIN ? EAGAIN : error;
+}
+
+static int jobs_apply(InstanceJobs *instance, int32_t caller, enum GuestJobOperation operation, int32_t target,
+                      uint32_t terminal, int32_t argument, int32_t *value) {
+    return darwin_error(kernel_ptable_job(&instance->table, caller, operation, target, terminal, argument, value));
+}
+
+// A process ended: nothing waits for it through the table, so it leaves no zombie there.
+static void jobs_exit(InstanceJobs *instance, int32_t pid) {
+    kernel_ptable_exit(&instance->table, pid, 0);
+    kernel_ptable_discard(&instance->table, pid);
+}
+
 int instance_job_call(int broker, JobRequest request, int argument, JobReply *reply, int *file) {
     request.magic = INSTANCE_JOB_MAGIC;
     if (ipc_call(broker, &request, sizeof(request), argument, reply, sizeof(*reply), file)) return errno;
@@ -29,7 +49,14 @@ int instance_job_call(int broker, JobRequest request, int argument, JobReply *re
 }
 
 int instance_jobs_init(InstanceJobs *instance) {
-    *instance = (InstanceJobs){.events = kqueue(), .next_terminal = 1};
+    *instance = (InstanceJobs){.events = kqueue(), .next_terminal = 1, .records = malloc(sizeof(KernelPidTable))};
+    if (!instance->records) {
+        if (instance->events >= 0) close(instance->events);
+        instance->events = -1;
+        return ENOMEM;
+    }
+    kernel_ptable_format(instance->records);
+    kernel_ptable_attach(&instance->table, instance->records, NULL, NULL);
     if (instance->events < 0) return errno;
     if (!fcntl(instance->events, F_SETFD, FD_CLOEXEC)) return 0;
     int error = errno;
@@ -41,14 +68,15 @@ int instance_jobs_init(InstanceJobs *instance) {
 static void close_pty(InstanceJobs *instance, InstancePty **entry) {
     InstancePty *terminal = *entry;
     *entry = terminal->next;
-    guest_jobs_hangup(&instance->jobs, terminal->id);
+    kernel_ptable_hangup(&instance->table, terminal->id);
     close(terminal->lifetime);
     free(terminal);
 }
 
 void instance_jobs_destroy(InstanceJobs *instance) {
     while (instance->terminals) close_pty(instance, &instance->terminals);
-    guest_jobs_destroy(&instance->jobs);
+    free(instance->records);
+    instance->records = NULL;
     if (instance->events >= 0) close(instance->events);
 }
 
@@ -59,7 +87,7 @@ void instance_jobs_reap(InstanceJobs *instance) {
     while ((count = kevent(instance->events, NULL, 0, ready, 32, &now)) > 0) {
         for (int i = 0; i < count; ++i) {
             if (ready[i].filter == EVFILT_PROC) {
-                guest_jobs_exit(&instance->jobs, (int32_t)ready[i].ident);
+                jobs_exit(instance, (int32_t)ready[i].ident);
             } else if (ready[i].flags & EV_EOF) {
                 InstancePty **entry = &instance->terminals;
                 while (*entry && (*entry)->lifetime != (int)ready[i].ident) entry = &(*entry)->next;
@@ -70,13 +98,14 @@ void instance_jobs_reap(InstanceJobs *instance) {
 }
 
 static int register_process(InstanceJobs *instance, pid_t pid, pid_t parent) {
-    int error = guest_jobs_start(&instance->jobs, pid, parent);
-    if (error) return error;
+    if (pid <= 1) return EEXIST;
+    int32_t added = kernel_ptable_add_process(&instance->table, pid, parent, LINUX_SIGCHLD, pid, 0, NULL);
+    if (added < 0) return darwin_error(added);
     struct kevent change;
     EV_SET(&change, (uintptr_t)pid, EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, NULL);
     if (!kevent(instance->events, &change, 1, NULL, 0, NULL)) return 0;
-    error = errno;
-    guest_jobs_exit(&instance->jobs, pid);
+    int error = errno;
+    kernel_ptable_discard(&instance->table, pid);
     return error;
 }
 
@@ -149,11 +178,11 @@ static int operate(InstanceJobs *instance, pid_t sender, const JobRequest *reque
         return register_process(instance, request->target, sender);
     }
     int32_t ignored;
-    int error = guest_jobs_apply(&instance->jobs, sender, JOB_GET_PARENT, 0, 0, 0, &ignored);
+    int error = jobs_apply(instance, sender, JOB_GET_PARENT, 0, 0, 0, &ignored);
     if (error) return error;
     if (operation == JOB_TTY_OPEN) return open_master(instance, argument, &reply->value, file);
     if (operation < JOB_TTY_OPEN || operation == JOB_TTY_CURRENT)
-        return guest_jobs_apply(&instance->jobs, sender, operation, request->target, 0, request->argument, &reply->value);
+        return jobs_apply(instance, sender, operation, request->target, 0, request->argument, &reply->value);
     if (operation == JOB_TTY_IDENTIFY) {
         for (InstancePty *term = instance->terminals; term; term = term->next) {
             if (!matches_terminal(term, argument, 0)) continue;
@@ -185,8 +214,7 @@ static int operate(InstanceJobs *instance, pid_t sender, const JobRequest *reque
         _Static_assert(sizeof(struct winsize) == sizeof(request->window), "PTY window layout");
         return ioctl(argument, TIOCSWINSZ, request->window) ? errno : 0;
     }
-    return guest_jobs_apply(&instance->jobs, sender, operation, request->target, terminal->id,
-                            request->argument, &reply->value);
+    return jobs_apply(instance, sender, operation, request->target, terminal->id, request->argument, &reply->value);
 }
 
 void instance_jobs_serve(InstanceJobs *instance, const JobRequest *request, int reply, int argument) {

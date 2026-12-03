@@ -30,17 +30,18 @@ static void link_thread(WindowsGuestThread *thread) {
 }
 
 void windows_threads_start(WindowsGuestThread *main, KernelProcess *process) {
-    *main = (WindowsGuestThread){.task = {.process = process}, .tid = (uint32_t)process->pid};
+    *main = (WindowsGuestThread){.task = {.process = process, .tid = process->pid}, .tid = (uint32_t)process->pid};
     AcquireSRWLockExclusive(&registry.lock);
     registry.last_tid = main->tid;
     link_thread(main);
     ReleaseSRWLockExclusive(&registry.lock);
 }
 
-uint32_t windows_thread_add(WindowsGuestThread *child, const WindowsGuestThread *parent) {
+uint32_t windows_thread_add(WindowsGuestThread *child, const WindowsGuestThread *parent, uint32_t tid) {
     kernel_task_clone(&child->task, &parent->task);
     AcquireSRWLockExclusive(&registry.lock);
-    child->tid = ++registry.last_tid;
+    child->tid = tid ? tid : ++registry.last_tid;
+    child->task.tid = (int32_t)child->tid;
     link_thread(child);
     ReleaseSRWLockExclusive(&registry.lock);
     return child->tid;

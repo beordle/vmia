@@ -1,0 +1,59 @@
+#ifndef ELF_RUNTIME_ARCH_X86_64_DECODE_H
+#define ELF_RUNTIME_ARCH_X86_64_DECODE_H
+
+// The x86-64 instruction decoder of the translator (shadow_emit.c): an instruction's length and
+// the fields the translator rewrites or looks up by (its prefixes, opcode map and opcode, ModRM,
+// SIB, displacement and immediate). It does not tell valid instructions from invalid ones beyond
+// what their length needs; the CPU still decides that when the translation runs. What an
+// instruction needs of the CPU is looked up from these fields (insn_isa.h).
+
+#include <stddef.h>
+#include <stdint.h>
+
+// Mandatory prefixes, in VEX's pp numbering.
+enum { X86_PP_NONE = 0, X86_PP_66 = 1, X86_PP_F3 = 2, X86_PP_F2 = 3 };
+
+typedef struct {
+    size_t len;
+    size_t prefix_end;   // index right after legacy prefixes
+    size_t opcode_pos;   // index of first opcode byte (after REX/VEX)
+    size_t modrm_pos;    // index of ModRM byte (if has_modrm)
+    size_t disp_pos;     // index of disp (if disp_size > 0)
+    size_t imm_pos;      // index of imm (if imm_size > 0)
+    uint8_t rex;         // the REX byte itself, when has_rex
+    uint8_t has_rex;
+    // 2 or 3: a VEX prefix of that many bytes (C5, C4), or with 3 also AMD's XOP (8F), which has
+    // the layout of the three-byte VEX; 4: EVEX (62 P0 P1 P2).
+    uint8_t has_vex;
+    // The W, R, X and B bits as REX has them (8, 4, 2, 1), whichever prefix carries them: REX, or
+    // the (inverted) fields of a VEX, XOP or EVEX prefix. Everything that needs a register number
+    // takes the extension bits from here.
+    uint8_t ext;
+    uint8_t vvvv;        // VEX, XOP or EVEX: the register vvvv names (without EVEX's V')
+    uint8_t has_66;
+    uint8_t has_67;
+    uint8_t has_fs;
+    // The mandatory prefix (X86_PP_*): VEX's, XOP's or EVEX's pp field, or for a legacy
+    // instruction the last F2 or F3 among its prefixes, else 66.
+    uint8_t pp;
+    // The vector length field: VEX's and XOP's L (0 or 1), EVEX's L'L (0 to 3).
+    uint8_t vl;
+    uint8_t evex_b;      // EVEX: the b bit (broadcast, or rounding control with register operands)
+    uint8_t map;         // 0=1-byte, 1=0F, 2=0F38, 3=0F3A, 5 and 6 EVEX's FP16 maps, 8 to 10 XOP's
+    uint8_t opcode;
+    uint8_t has_modrm;
+    uint8_t modrm;
+    uint8_t has_sib;
+    uint8_t sib;
+    uint8_t disp_size;
+    uint8_t imm_size;
+    uint8_t is_rip_rel;
+} X86Decoded;
+
+int x86_is_legacy_prefix(uint8_t b);
+
+// Decodes the instruction at `buf`, of which `max_len` bytes are readable. Returns 0, or -1 when
+// it is truncated or not one the translator knows the length of.
+int x86_decode(const unsigned char *buf, size_t max_len, X86Decoded *d);
+
+#endif

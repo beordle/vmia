@@ -17,10 +17,6 @@ int64_t windows_nanosleep_guest(const GuestMemory *memory, uint64_t req_addr, ui
                                 const KernelBlockHooks *hooks);
 
 // Shared timerfd syscall helpers (used by both x86-64 and ARM64 Windows workers).
-int64_t windows_timerfd_settime_guest(GuestFdTable *files, const GuestMemory *memory,
-                                      const uint64_t args[6]);
-int64_t windows_timerfd_gettime_guest(GuestFdTable *files, const GuestMemory *memory,
-                                      const uint64_t args[6]);
 
 // Shared GUEST_FILE_KERNEL I/O helpers (KernelPipe, KernelSocketPair, KernelEventfd, KernelTimerfd).
 int64_t windows_kernel_fd_rw(const GuestMemory *memory, GuestFdResource resource,

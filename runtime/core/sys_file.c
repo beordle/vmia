@@ -1,10 +1,12 @@
 // File system calls of a process on the mount table (sys_file.h).
 
 #include "sys_file.h"
+#include "sys_process.h"
 #include "abi_wire.h"
 #include "errno_map.h"
 #include "file_io.h"
 #include "file_lock.h"
+#include "net/identity.h"
 #include "pipe.h"
 
 #include <stdlib.h>
@@ -737,6 +739,8 @@ static int64_t sys_fcntl_lock(KernelFiles *files, const GuestMemory *memory, int
         if (result == -LINUX_ENOSYS) result = lock_in_core(resource, file, command, &request, files->block);
     }
     guest_file_release(file);
+    // A host lock names its owner by host pid: the guest sees its own pid for it.
+    if (!result && testing && request.pid > 0) request.pid = kernel_pid_of_host(request.pid);
     if (!result && testing) result = put(memory, address, &request, sizeof(request));
     return result;
 }
@@ -802,6 +806,14 @@ static int64_t sys_ioctl(KernelFiles *files, const GuestMemory *memory, const ui
         unsigned flags = enable ? (unsigned)current | KOPEN_NONBLOCK : (unsigned)current & ~KOPEN_NONBLOCK;
         return set_open_flags(resource, flags);
     }
+    }
+    // The interface ioctls, which any socket answers, from the guest's network identity.
+    if (kernel_net_ioctl_request(request)) {
+        KernelStat status;
+        if (!resource->ops || !resource->ops->stat || resource->ops->stat(resource->metadata, &status) ||
+            (status.mode & 0170000u) != 0140000u)
+            return -LINUX_ENOTTY;
+        return kernel_net_ioctl(memory, request, args[2]);
     }
     for (size_t i = 0; i < sizeof(requests) / sizeof(requests[0]); ++i) {
         if (requests[i].request != request) continue;

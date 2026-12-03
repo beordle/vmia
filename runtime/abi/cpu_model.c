@@ -240,21 +240,34 @@ int guest_cpu_host(GuestMachine machine, GuestCpuModel *out) {
 #endif
 }
 
-// The first bit of `want` that `have` lacks, as a message naming it.
-static const char *first_missing(GuestMachine machine, const uint64_t want[GUEST_CPU_WORDS],
-                                 const uint64_t have[GUEST_CPU_WORDS], const char **missing) {
+const char *guest_cpu_feature_name(GuestMachine machine, GuestCpuFeature feature) {
+    if (feature >= GUEST_CPU_FEATURE_COUNT) return NULL;
+    return feature_name(machine, feature / 64, feature % 64);
+}
+
+// Which bits of `want` `have` lacks, split by whether `emulated` (optional) makes up for them:
+// the first of each by name. Returns whether any is not made up for.
+static int shortfall(GuestMachine machine, const uint64_t want[GUEST_CPU_WORDS], const uint64_t have[GUEST_CPU_WORDS],
+                     const uint64_t emulated[GUEST_CPU_WORDS], GuestCpuShortfall *out) {
+    GuestCpuShortfall found = {0};
+    int fatal = 0;
     for (unsigned word = 0; word < GUEST_CPU_WORDS; ++word) {
         uint64_t lacking = want[word] & ~have[word];
-        if (!lacking) continue;
-        unsigned bit = (unsigned)__builtin_ctzll(lacking);
-        if (missing) *missing = feature_name(machine, word, bit);
-        return "the host CPU lacks a feature the guest's CPU has";
+        uint64_t made_up = emulated ? lacking & emulated[word] : 0;
+        lacking &= ~made_up;
+        if (lacking && !fatal) {
+            fatal = 1;
+            found.fatal = feature_name(machine, word, (unsigned)__builtin_ctzll(lacking));
+            if (!found.fatal) found.fatal = "an unnamed feature";
+        }
+        if (made_up && !found.emulated) found.emulated = feature_name(machine, word, (unsigned)__builtin_ctzll(made_up));
     }
-    return NULL;
+    if (out) *out = found;
+    return fatal;
 }
 
 const char *guest_cpu_model_init(GuestCpuModel *model, GuestMachine machine, GuestCpuBaseline baseline,
-                                 const GuestCpuModel *host) {
+                                 const GuestCpuModel *host, const uint64_t emulated[GUEST_CPU_WORDS]) {
     const Baseline *b = find_baseline(baseline);
     if (!b || b->machine != machine) return "the CPU baseline is not one for the guest's architecture";
     if (host && host->machine != machine) return "the host CPU model is for another architecture";
@@ -265,7 +278,7 @@ const char *guest_cpu_model_init(GuestCpuModel *model, GuestMachine machine, Gue
         memcpy(model->words, host->words, sizeof(model->words));
         return NULL;
     }
-    if (host && first_missing(machine, b->words, host->words, NULL))
+    if (host && shortfall(machine, b->words, host->words, emulated, NULL))
         return "the host CPU lacks a feature of the CPU baseline";
     memcpy(model->words, b->words, sizeof(model->words));
     return NULL;
@@ -274,14 +287,20 @@ const char *guest_cpu_model_init(GuestCpuModel *model, GuestMachine machine, Gue
 const char *guest_cpu_model_default(GuestMachine machine, GuestCpuModel *model) {
     GuestCpuModel host;
     int known = !guest_cpu_host(machine, &host);
-    return guest_cpu_model_init(model, machine, guest_cpu_default_baseline(machine), known ? &host : NULL);
+    return guest_cpu_model_init(model, machine, guest_cpu_default_baseline(machine), known ? &host : NULL, NULL);
 }
 
-const char *guest_cpu_model_check(const GuestCpuModel *recorded, const GuestCpuModel *host, const char **missing) {
-    if (missing) *missing = NULL;
+const char *guest_cpu_model_check(const GuestCpuModel *recorded, const GuestCpuModel *host,
+                                  const uint64_t emulated[GUEST_CPU_WORDS], GuestCpuShortfall *out) {
+    if (out) *out = (GuestCpuShortfall){0};
     if (recorded->format != GUEST_CPU_MODEL_FORMAT) return "the CPU model was recorded in an unknown format";
     if (host->machine != recorded->machine) return "the host CPU is of another architecture";
-    return first_missing((GuestMachine)recorded->machine, recorded->words, host->words, missing);
+    // The host baseline's translations run every instruction as the host has it: nothing is
+    // emulated for it.
+    if (recorded->baseline == GUEST_CPU_HOST) emulated = NULL;
+    if (shortfall((GuestMachine)recorded->machine, recorded->words, host->words, emulated, out))
+        return "the host CPU lacks a feature the guest's CPU has";
+    return NULL;
 }
 
 void guest_cpu_auxv(const GuestCpuModel *model, GuestCpuAux *out) {

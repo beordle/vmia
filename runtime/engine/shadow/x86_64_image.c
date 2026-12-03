@@ -10,7 +10,8 @@
 //
 // Each image gets a code bank of its own, saved through the host's cache under a key that covers
 // everything the translation depends on: the translator and format versions, the instruction
-// policy, the entry points, and the address, permissions and contents of the image's read-only
+// policy (with the instruction set the guest is held to: a baseline's translations differ from
+// the host's), the entry points, and the address, permissions and contents of the image's read-only
 // executable regions. The code depends only on those and on its bank's address (trampolines are
 // reached through the bank's stubs), so a later run that gets the same bank address uses it as it
 // is. Branches out of the image go through the engine and are linked at run time, never saved.
@@ -91,6 +92,12 @@ static void image_key(const GuestCodeImage *image, unsigned char key[SHA256_DIGE
         hash_u64(&hash, o->reg);
         hash_u64(&hash, o->clear);
         hash_u64(&hash, o->set);
+    }
+    const X86IsaPolicy *isa = &host->policy.isa;
+    hash_u64(&hash, isa->enforced);
+    for (size_t i = 0; i < GUEST_CPU_WORDS; ++i) {
+        hash_u64(&hash, isa->native[i]);
+        hash_u64(&hash, isa->emulated[i]);
     }
     hash_u64(&hash, image->start);
     hash_u64(&hash, image->end);

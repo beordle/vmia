@@ -11,7 +11,9 @@
 #include "../abi_wire.h"
 #include "../errno_map.h"
 #include "../fd_events.h"
+#include "../sha256.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -460,6 +462,16 @@ static void imagefs_node_release(void *instance, KernelFsNode node) {
     (void)node;
 }
 
+// An image is read-only: its digest says which one it is, and a restore needs the same one there.
+static int imagefs_snapshot(void *instance, KernelFsSnapshot *out) {
+    const KernelImageFs *fs = instance;
+    unsigned char digest[SHA256_DIGEST_BYTES];
+    sha256(fs->bytes, fs->size, digest);
+    strcpy(out->kind, "imagefs");
+    for (size_t i = 0; i < sizeof(digest); ++i) snprintf(out->identity + 2 * i, 3, "%02x", digest[i]);
+    return 0;
+}
+
 const KernelFsOps kernel_imagefs_ops = {
     .open = imagefs_open,
     .stat = imagefs_stat,
@@ -469,6 +481,7 @@ const KernelFsOps kernel_imagefs_ops = {
     .node_of = imagefs_node_of,
     .node_release = imagefs_node_release,
     .describe_file = imagefs_describe_file,
+    .snapshot = imagefs_snapshot,
 };
 
 KernelFsNode kernel_imagefs_root(const KernelImageFs *fs) {

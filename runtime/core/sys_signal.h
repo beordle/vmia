@@ -86,6 +86,25 @@ void kernel_signal_fault(KernelTask *task, int signal, int32_t code, uint64_t ad
 // end, and is interrupted. The host ends each one when it reaches the kernel, and waits for them.
 void kernel_signal_end_others(KernelTask *task);
 
+// Snapshots (core/snapshot.h): every thread of the process is to stop at a safe point (`on`), or
+// may go on again. While the process is freezing, every thread counts as having a signal to take
+// (kernel_signal_deliverable), so the kernel's waits end with EINTR; each thread is interrupted.
+// A system call that ends so is restarted as a signal without a handler restarts it, or fails
+// with EINTR where it never restarts (GuestAbi.restart_kind); the host stops each thread where it
+// reaches the kernel, with its registers as they then are.
+void kernel_signal_freeze(KernelProcess *process, int on);
+// Where the host stops a thread of a freezing process: at the end of a system call, after
+// kernel_syscall_exit, and at a safe point, after signal delivery, with the registers the guest
+// continues with (`regs`), before the host lets go of the call's locks (kernel_lock_release).
+// Returns at once when the process is not freezing; otherwise it takes the SIGNAL class's locks
+// and returns once the process no longer freezes, with the locks dropped meanwhile
+// (HostThread.wait_signal) and `regs` in task->regs for the snapshot.
+void kernel_signal_park(KernelTask *task, GuestContext *regs);
+// After kernel_signal_freeze(process, 1), on a thread whose kernel_current holds the SIGNAL class's
+// locks (the freezer has a task of its own, not linked into the process): returns once every
+// thread is parked. The locks are dropped meanwhile (HostThread.wait_signal).
+void kernel_signal_wait_parked(KernelProcess *process);
+
 // rt_sigreturn: the registers as the signal frame at the stack pointer saved them, with the mask
 // and alternate stack it saved. Returns what the interrupted code's result register held.
 int64_t kernel_sigreturn(KernelTask *task);

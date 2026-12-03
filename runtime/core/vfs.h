@@ -7,16 +7,20 @@
 #include "fd_table.h"
 #include "fs.h"
 #include "guest.h"
+#include "fs/filemount.h"
 #include "fs/kernfs.h"
 
 #include <stddef.h>
 #include <stdint.h>
 
 enum {
-    KERNEL_VFS_MOUNT_PROC = 1u << 0,
-    KERNEL_VFS_MOUNT_DEV  = 1u << 1,
-    KERNEL_VFS_MOUNT_SYS  = 1u << 2,
-    KERNEL_VFS_MOUNT_TMP  = 1u << 3, // tmpfs on /tmp and /dev/shm
+    KERNEL_VFS_MOUNT_PROC     = 1u << 0,
+    KERNEL_VFS_MOUNT_DEV      = 1u << 1,
+    KERNEL_VFS_MOUNT_SYS      = 1u << 2,
+    KERNEL_VFS_MOUNT_TMP      = 1u << 3, // tmpfs on /tmp and /dev/shm
+    // /etc/hosts, /etc/hostname and /etc/resolv.conf are the guest's network identity
+    // (core/net/identity.h), mounted over the root file system's, as a container runtime does.
+    KERNEL_VFS_MOUNT_IDENTITY = 1u << 5,
 };
 
 typedef struct {
@@ -27,6 +31,8 @@ typedef struct {
     KernelTmpFs shm;
     // The default /etc files, as the fallback of a root file system (KernelMount.fallback).
     KernelMount etc;
+    // The identity files, each a file mount (KERNEL_VFS_MOUNT_IDENTITY).
+    KernelFileMount identity[3];
 } KernelVfs;
 
 void kernel_vfs_init(KernelVfs *vfs, GuestMachine machine, unsigned mount_flags,

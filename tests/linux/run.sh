@@ -30,6 +30,9 @@ worker=$out/elfrun-linux
 "$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$here/smoke.c" -o "$out/smoke_pie"
 # And one the host's dynamic linker loads, with the host's C library.
 "${CC:-cc}" -O1 -pthread "$here/smoke.c" -o "$out/smoke_dynamic"
+# The loopback and identity program, for the guest, and for the host to play a host process outside the instance.
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/loopback.c" -o "$out/loopback"
+"${CC:-cc}" -O1 "$here/loopback.c" -o "$out/loopback_host"
 
 # Translated images go to a cache of this run's own, which starts empty.
 rm -rf "$out/cache"
@@ -146,8 +149,8 @@ for engine in shadow aot; do
     expect "$engine-overlay" 0 env ELFRUN_ENGINE=$engine ELFRUN_ROOT=$layers/lower ELFRUN_ROOT_UPPER=$layers/upper \
         "$worker" /bin/smoke overlay
     expect_line "$engine-overlay" stdout PASSED
-    expect "$engine-overlay-layers" 0 sh -c 'cd "$1" && test "$(cat lower/etc/hosts)" = lower && test -f lower/etc/dir/x &&
-        test "$(cat upper/bin/ls)" = new && test -f upper/etc/dir/.wh..wh..opq && test -f upper/etc/hosts && ! test -e upper/usr2' \
+    expect "$engine-overlay-layers" 0 sh -c 'cd "$1" && test "$(cat lower/etc/issue)" = lower && test -f lower/etc/dir/x &&
+        test "$(cat upper/bin/ls)" = new && test -f upper/etc/dir/.wh..wh..opq && test -f upper/etc/issue && ! test -e upper/usr2' \
         sh "$layers"
 done
 
@@ -180,7 +183,7 @@ if [ -n "${ELFRUN_TEST_ROOTFS:-}" ]; then
                 "$worker" "$@"
         }
         expect "$engine-overlay-sh" 0 overlay /bin/sh -c \
-            'echo x > /etc/hosts; rm /bin/ls; ls /bin; echo "ls $?"; busybox ls /bin; cat /etc/hosts'
+            'echo x > /etc/issue; rm /bin/ls; ls /bin; echo "ls $?"; busybox ls /bin; cat /etc/issue'
         expect_line "$engine-overlay-sh" stdout 'ls 127'
         expect_line "$engine-overlay-sh" stdout cat
         expect_line "$engine-overlay-sh" stdout x
@@ -191,13 +194,73 @@ if [ -n "${ELFRUN_TEST_ROOTFS:-}" ]; then
         expect_line "$engine-overlay-apk" stdout 'del 0'
         expect_line "$engine-overlay-apk" stdout 0
         expect_line "$engine-overlay-apk" stdout alpine-baselayout
-        expect "$engine-overlay-again" 0 overlay /bin/sh -c 'cat /etc/hosts; test -e /etc/apk || echo moved'
+        expect "$engine-overlay-again" 0 overlay /bin/sh -c 'cat /etc/issue; test -e /etc/apk || echo moved'
         expect_line "$engine-overlay-again" stdout x
         expect_line "$engine-overlay-again" stdout moved
-        expect "$engine-overlay-lower" 0 sh -c 'test -f "$1/etc/apk/world" && test -L "$1/bin/ls" && ! grep -qx x "$1/etc/hosts"' \
+        expect "$engine-overlay-lower" 0 sh -c 'test -f "$1/etc/apk/world" && test -L "$1/bin/ls" && ! grep -qx x "$1/etc/issue"' \
             sh "$ELFRUN_TEST_ROOTFS"
+        # The network identity's files stay mounted over the overlay, read-only.
+        expect "$engine-overlay-identity" 0 overlay /bin/sh -c 'cat /etc/hostname; echo x > /etc/hostname || echo refused'
+        expect_line "$engine-overlay-identity" stdout elfrun
+        expect_line "$engine-overlay-identity" stdout refused
+        # The guest's network identity, as busybox's tools read it from netlink, ioctls and files.
+        expect "$engine-rootfs-network" 0 rootfs /bin/sh -c 'hostname; hostname -i; ip addr; ip route; ifconfig eth0'
+        expect_line "$engine-rootfs-network" stdout elfrun
+        expect_line "$engine-rootfs-network" stdout 10.0.2.15
+        expect_line "$engine-rootfs-network" stdout '    inet 127.0.0.1/8 scope host lo'
+        expect_line "$engine-rootfs-network" stdout '    inet 10.0.2.15/24 brd 10.0.2.255 scope global eth0'
+        expect_line "$engine-rootfs-network" stdout '    link/ether 02:00:00:00:00:01 brd ff:ff:ff:ff:ff:ff'
+        expect_line "$engine-rootfs-network" stdout 'default via 10.0.2.2 dev eth0 *'
+        expect_line "$engine-rootfs-network" stdout ' *inet addr:10.0.2.15  Bcast:10.0.2.255  Mask:255.255.255.0'
     done
 fi
+
+# The guest's network (refactor/10-network.md). Its loopback is the instance's own: two processes
+# talk over 127.0.0.1 as on Linux, which the host checks first.
+expect net-loopback-host 0 "$out/loopback_host" all
+expect net-loopback 0 "$worker" "$out/loopback" all
+expect_line net-loopback stdout 'tcp accepted 127.0.0.1:32768 from 127.0.0.1:32769'
+expect_line net-loopback stdout 'udp done'
+expect_line net-loopback stdout 'tcp6 done'
+# Two instances each have port 8080 of their own 127.0.0.1, at the same time.
+expect net-two-instances 0 sh -c '"$1" "$2" hold 8080 & first=$!; "$1" "$2" hold 8080 || exit 1; wait $first' \
+    sh "$worker" "$out/loopback"
+expect_line net-two-instances stdout 'held 8080'
+# A host process reaches a guest's listener only at a port it publishes, from the gateway's address.
+serve_and_connect() { # guest-port host-port [publish]
+    rm -f "$out/net-serve.log"
+    ELFRUN_PUBLISH=${3:-} "$worker" "$out/loopback" serve "$1" >"$out/net-serve.log" 2>&1 &
+    server=$!
+    tries=0
+    until grep -q listening "$out/net-serve.log" 2>/dev/null || [ "$tries" -ge 50 ]; do
+        sleep 0.1
+        tries=$((tries + 1))
+    done
+    "$out/loopback_host" connect "$2"
+    kill "$server" 2>/dev/null || true
+    wait "$server" 2>/dev/null || true
+    cat "$out/net-serve.log"
+}
+expect net-unpublished 0 serve_and_connect 18081 18081
+expect_line net-unpublished stdout 'connect: refused'
+expect net-published 0 serve_and_connect 8082 18082 18082:8082
+expect_line net-published stdout 'connect: served'
+expect_line net-published stdout 'served 10\.0\.2\.2:[0-9]*'
+expect net-bad-publish 125 env ELFRUN_PUBLISH=8082 "$worker" "$out/loopback" all
+# The guest's network identity, the same through each of the kernel's ways of telling it.
+expect net-identity 0 "$worker" "$out/loopback" identity
+expect_line net-identity stdout 'hostname elfrun nodename elfrun'
+expect_line net-identity stdout 'if lo index 1 up loopback addr 127.0.0.1 mask 255.0.0.0 mtu 65536 mac 00:00:00:00:00:00'
+expect_line net-identity stdout 'if eth0 index 2 up addr 10.0.2.15 mask 255.255.255.0 mtu 1500 mac 02:00:00:00:00:01'
+expect_line net-identity stdout 'nameindex 2 eth0'
+expect_line net-identity stdout 'bound 10.0.2.15:0'
+expect_line net-identity stdout 'outbound from 10.0.2.15'
+expect_line net-identity stdout 'tun ENODEV'
+expect_line net-identity stdout '/etc/hostname| elfrun'
+expect_line net-identity stdout '/etc/resolv.conf| nameserver 8.8.8.8'
+expect_line net-identity stdout '/proc/net/route| eth0	00000000	0202000A	0003.*'
+expect_line net-identity stdout '/sys/class/net/eth0/address| 02:00:00:00:00:01'
+expect_line net-identity stdout '/proc/net/tcp| *0: 0100007F:1092 00000000:0000 0A .*'
 
 # The instruction policy: emulated instructions see what the policy says, forbidden ones raise
 # SIGILL. RDRAND is only ever emulated here, so the host CPU need not have it.
@@ -212,10 +275,64 @@ for engine in shadow aot; do
         sh "$engine" "$worker" "$out/smoke"
     # A CPU baseline (abi/cpu_model.h): CPUID 1 ECX has exactly x86-64-v2's bits, whatever the host.
     test_name=$engine-cpu-baseline
-    expect "$test_name" 0 env ELFRUN_ENGINE=$engine ELFRUN_CPU=x86-64-v2 ELFRUN_INSN_POLICY=rdrand=emulate \
+    # RDTSCP and RDRAND are not x86-64-v2's: they run only emulated.
+    expect "$test_name" 0 env ELFRUN_ENGINE=$engine ELFRUN_CPU=x86-64-v2 ELFRUN_INSN_POLICY=rdrand=emulate,rdtscp=emulate \
         "$worker" "$out/smoke" insn
     expect_line "$test_name" stdout 'cpuid-1-ecx 0x982201'
+    expect "$engine-cpu-baseline-rdtscp" 132 sh -c 'ELFRUN_ENGINE=$1 ELFRUN_CPU=x86-64-v2 "$2" "$3" insn; exit $?' \
+        sh "$engine" "$worker" "$out/smoke"
 done
+
+# The instruction set (arch/x86_64/insn_isa.h): a named baseline is the guest's, whatever the host
+# has. What it lacks raises SIGILL at the instruction, with the registers before it; LZCNT is BSR
+# on a CPU without it. The x86-64-v3 cases need a host that has x86-64-v3.
+"${CC:-cc}" -O3 -march=x86-64-v3 "$here/march.c" -o "$out/march_v3"
+host_v3=0
+env ELFRUN_CPU=x86-64-v3 "$worker" "$out/smoke" exit 0 >/dev/null 2>&1 && host_v3=1
+for engine in shadow aot; do
+    for program in smoke smoke_dynamic; do
+        test_name=$engine-isa-v2-$program
+        expect "$test_name" 0 env ELFRUN_ENGINE=$engine ELFRUN_CPU=x86-64-v2 "$worker" "$out/$program" isa
+        for name in avx2 bmi2 movbe avx512 avx512-fp16; do expect_line "$test_name" stdout "isa $name sigill"; done
+        expect_line "$test_name" stdout 'isa lzcnt 7'
+        [ "$host_v3" = 1 ] || continue
+        test_name=$engine-isa-v3-$program
+        expect "$test_name" 0 env ELFRUN_ENGINE=$engine ELFRUN_CPU=x86-64-v3 "$worker" "$out/$program" isa
+        for name in avx2 bmi2 movbe; do expect_line "$test_name" stdout "isa $name ran"; done
+        for name in avx512 avx512-fp16; do expect_line "$test_name" stdout "isa $name sigill"; done
+        expect_line "$test_name" stdout 'isa lzcnt 56'
+    done
+    # A program built for x86-64-v3 dies of SIGILL on a v2 guest; the host's C library picks its
+    # functions by CPUID (ifunc), so an ordinary program runs every check there.
+    expect "$engine-march-v3-on-v2" 132 sh -c 'ELFRUN_ENGINE=$1 ELFRUN_CPU=x86-64-v2 "$2" "$3"; exit $?' \
+        sh "$engine" "$worker" "$out/march_v3"
+    expect "$engine-dynamic-on-v2" 0 env ELFRUN_ENGINE=$engine ELFRUN_CPU=x86-64-v2 SMOKE_ENV=yes \
+        "$worker" "$out/smoke_dynamic"
+    if [ "$host_v3" = 1 ]; then
+        for cpu in x86-64-v3 host; do
+            expect "$engine-march-v3-on-$cpu" 0 env ELFRUN_ENGINE=$engine ELFRUN_CPU=$cpu "$worker" "$out/march_v3"
+            expect_line "$engine-march-v3-on-$cpu" stdout 'sum 45796237312'
+        done
+    fi
+done
+
+# AOT translations differ between baselines, and so do their cache entries.
+rm -rf "$out/cache-isa"
+for run in first second; do
+    for cpu in host x86-64-v2; do
+        test_name=aot-cache-$cpu-$run
+        expect "$test_name" 0 env ELFRUN_CACHE_DIR="$out/cache-isa" ELFRUN_SHADOW_TRACE=1 ELFRUN_CPU=$cpu \
+            "$worker" "$out/smoke" exit 0
+        if [ $run = first ]; then how='translated ahead of time'; else how='loaded from the cache'; fi
+        expect_line "$test_name" stderr "elfrun-x86-shadow: image .*: [0-9]* blocks $how"
+    done
+done
+if [ "$(ls "$out/cache-isa/x86-64-image" | wc -l)" -eq 2 ]; then
+    passed=$((passed + 1))
+else
+    printf 'aot-cache-entries: FAILED (expected one entry per baseline)\n'
+    failed="$failed aot-cache-entries"
+fi
 # Without ELFRUN_ENGINE the AOT engine runs the program.
 expect default-engine 0 env ELFRUN_SHADOW_TRACE=1 ELFRUN_INSN_POLICY=$emulate "$worker" "$out/smoke" insn
 expect_line default-engine stderr 'elfrun-x86-shadow: image .*'
@@ -231,6 +348,89 @@ if command -v python3 >/dev/null 2>&1; then
 else
     printf 'net: skipped (no python3 for the SOCKS5 server)\n'
 fi
+
+# Snapshots (runtime/refactor/11-snapshot.md): a guest is snapshotted through its control FIFO,
+# killed, and restored in a new worker, where it goes on. Each runs on a named CPU baseline, which
+# a snapshot needs.
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/snapshot.c" -o "$out/snapshot"
+"${CC:-cc}" -O1 -pthread "$here/snapshot.c" -o "$out/snapshot_dynamic"
+# Waits up to 10 seconds for a line matching PATTERN in FILE.
+wait_line() { # file pattern
+    tries=0
+    until grep -q -- "$2" "$1" 2>/dev/null; do
+        tries=$((tries + 1))
+        [ "$tries" -le 200 ] || return 1
+        sleep 0.05
+    done
+}
+# Runs a guest until it prints READY, asks for a snapshot in $out/NAME.snap, and kills it once the
+# snapshot is whole, or once it said why it took none (NAME-run.err).
+snapshot_run() { # name ready command...
+    name=$1 ready=$2
+    shift 2
+    rm -f "$out/$name.snap" "$out/$name.ctl"
+    env ELFRUN_CONTROL="$out/$name.ctl" "$@" >"$out/$name-run.out" 2>"$out/$name-run.err" </dev/null &
+    guest=$!
+    wait_line "$out/$name-run.out" "$ready" &&
+        timeout 10 sh -c 'echo "snapshot $1" >"$2"' sh "$out/$name.snap" "$out/$name.ctl"
+    tries=0
+    until [ -f "$out/$name.snap" ] || grep -q 'no snapshot' "$out/$name-run.err" || [ "$tries" -gt 200 ]; do
+        tries=$((tries + 1))
+        sleep 0.05
+    done
+    kill -9 "$guest" 2>/dev/null || :
+    wait "$guest" 2>/dev/null || :
+}
+for engine in shadow aot; do
+    for program in snapshot snapshot_dynamic; do
+        # A counting loop goes on from where it was, and its monotonic clock never goes back.
+        test_name=$engine-$program-counter
+        snapshot_run "$test_name" 'count 10' env ELFRUN_ENGINE=$engine ELFRUN_CPU=x86-64-v2 "$worker" "$out/$program" counter 60
+        expect "$test_name" 0 env ELFRUN_ENGINE=$engine "$worker" --restore "$out/$test_name.snap"
+        expect_line "$test_name" stdout 'count 59'
+        expect_line "$test_name" stdout done
+        if grep -qx 'count 0' "$out/$test_name.out"; then
+            printf '%s: FAILED (the restored process started over)\n' "$test_name"
+            failed="$failed $test_name-continued"
+        fi
+    done
+    # A pipe with bytes in it, an eventfd, a timerfd, an epoll instance and a thread blocked in read().
+    test_name=$engine-snapshot-state
+    rm -f "$out/$test_name.go"
+    snapshot_run "$test_name" ready env ELFRUN_ENGINE=$engine ELFRUN_CPU=x86-64-v2 "$worker" "$out/snapshot" state "$out/$test_name.go"
+    touch "$out/$test_name.go"
+    expect "$test_name" 0 env ELFRUN_ENGINE=$engine "$worker" --restore "$out/$test_name.snap"
+    for line in 'thread read 9: unblocked' 'pipe held 10: held bytes' 'epoll 1 0x5eed' 'eventfd 7' 'timerfd fired' 'hostname continued' 'socket reset, port free' PASSED; do
+        expect_line "$test_name" stdout "$line"
+    done
+done
+# What a snapshot cannot hold is refused, and the guest goes on: another process, and the host's
+# own CPU unless the snapshot may restore only on this CPU.
+test_name=snapshot-other-process
+snapshot_run "$test_name" started env ELFRUN_CPU=x86-64-v2 "$worker" /bin/sh -c 'sleep 2 & echo started; wait'
+expect_line "$test_name-run" stderr 'elfrun-linux: no snapshot: the instance has another process (pid [0-9]*): .*'
+test_name=snapshot-host-cpu
+snapshot_run "$test_name" 'count 5' env ELFRUN_CPU=host "$worker" "$out/snapshot" counter 60
+expect_line "$test_name-run" stderr 'elfrun-linux: no snapshot: the guest sees the host.s own CPU: .*'
+test_name=snapshot-same-cpu
+snapshot_run "$test_name" 'count 5' env ELFRUN_CPU=host ELFRUN_SNAPSHOT_SAME_CPU=1 "$worker" "$out/snapshot" counter 60
+expect "$test_name" 0 "$worker" --restore "$out/$test_name.snap"
+expect_line "$test_name" stdout done
+expect snapshot-missing 125 "$worker" --restore "$out/does-not-exist.snap"
+# An overlay root of host directories is saved as its layers; the restoring worker is given them
+# again, and refuses without an overlay there.
+test_name=snapshot-overlay
+layers=$out/$test_name
+rm -rf "$layers"
+mkdir -p "$layers/lower/bin" "$layers/upper"
+cp "$out/snapshot" "$layers/lower/bin/snapshot"
+overlay_root() { env ELFRUN_ROOT="$layers/lower" ELFRUN_ROOT_UPPER="$layers/upper" "$@"; }
+snapshot_run "$test_name" 'count 10' env ELFRUN_ROOT="$layers/lower" ELFRUN_ROOT_UPPER="$layers/upper" \
+    ELFRUN_CPU=x86-64-v2 "$worker" /bin/snapshot counter 60
+expect "$test_name" 0 overlay_root "$worker" --restore "$out/$test_name.snap"
+expect_line "$test_name" stdout done
+expect "$test_name-no-overlay" 125 env ELFRUN_ROOT="$layers/lower" "$worker" --restore "$out/$test_name.snap"
+expect_line "$test_name-no-overlay" stderr '.*/ is not a file system of kind overlay here.*'
 
 expect worker-usage 2 "$worker"
 expect worker-missing-program 125 "$worker" "$out/does-not-exist"

@@ -373,6 +373,20 @@ static void test_open_directories(void) {
     close_fd(fd);
 }
 
+// A snapshot records an overlay by its layers; a tmpfs upper layer, whose files are in memory,
+// cannot be recorded, and the reason names it.
+static void test_snapshot(void) {
+    KernelFsSnapshot what = {0};
+    CHECK_EQ(kernel_overlayfs_ops.snapshot(&overlay, &what), -LINUX_ENOTSUP);
+    CHECK(!strcmp(what.kind, "overlay"));
+    CHECK(!strcmp(what.identity, "the overlay's upper layer is a tmpfs, whose files only this process's memory holds"));
+    KernelOverlayFs images;
+    KernelFsLayer image = {&kernel_imagefs_ops, &image_fs, kernel_imagefs_root(&image_fs)};
+    CHECK_EQ(kernel_overlayfs_init(&images, image, &image, 1), 0);
+    CHECK_EQ(kernel_overlayfs_ops.snapshot(&images, &what), 0);
+    CHECK(!strncmp(what.identity, "imagefs:", 8) && strstr(what.identity, ",imagefs:") && !what.rebind);
+}
+
 // A guest that is not root may not change root's files: copy-up asks the lower file's permission.
 static int test_not_root(void) {
     setup();
@@ -402,6 +416,7 @@ int main(void) {
     test_rename();
     test_links();
     test_open_directories();
+    test_snapshot();
     guest_fd_table_close_all(&table);
     return check_result();
 }
