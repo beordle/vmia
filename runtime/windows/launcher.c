@@ -4,7 +4,6 @@
 #include "dir_fs.h"
 #include "../core/net/dns.h"
 
-#include <aclapi.h>
 #include <objbase.h>
 #include <sddl.h>
 #include <userenv.h>
@@ -147,127 +146,6 @@ static int quote_handle(CommandLine *line, HANDLE handle) {
     return quote(line, value);
 }
 
-// ---- The content cache ---------------------------------------------------------------------------
-//
-// Where the worker keeps translated images between runs (windows/content_cache.h): the directory
-// %ELFRUN_CACHE_DIR% names (set and empty: no cache), else %LOCALAPPDATA%\vmia\cache. The default is
-// the user's own and the machine's own, where Windows keeps caches: not next to the launcher, whose
-// directory may be read-only (Program Files) and shared by every user, who must not run each
-// other's translations. The launcher creates and opens it; the worker gets only the handle, through
-// which it opens, creates and renames its entries.
-
-enum {
-    CACHE_WORKER_ACCESS = FILE_LIST_DIRECTORY | FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY | FILE_TRAVERSE |
-                          FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-    CACHE_ENTRY_ACCESS = FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE | FILE_LIST_DIRECTORY |
-                         FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY | FILE_TRAVERSE | FILE_DELETE_CHILD,
-};
-
-// Creates the directories of `path` that are missing.
-static void make_directories(wchar_t *path) {
-    for (wchar_t *at = path; *at; ++at) {
-        if ((*at != L'\\' && *at != L'/') || at == path || at[-1] == L':') continue;
-        wchar_t separator = *at;
-        *at = 0;
-        CreateDirectoryW(path, NULL);
-        *at = separator;
-    }
-    CreateDirectoryW(path, NULL);
-}
-
-// The cache's directory, open with `access`; INVALID_HANDLE_VALUE when there is none.
-static HANDLE open_cache_directory(DWORD access) {
-    wchar_t path[MAX_PATH * 2];
-    DWORD length = GetEnvironmentVariableW(L"ELFRUN_CACHE_DIR", path, MAX_PATH);
-    if (length >= MAX_PATH) return INVALID_HANDLE_VALUE;
-    if (!length) {
-        if (GetLastError() != ERROR_ENVVAR_NOT_FOUND) return INVALID_HANDLE_VALUE; // set and empty: no cache
-        length = GetEnvironmentVariableW(L"LOCALAPPDATA", path, MAX_PATH);
-        if (!length || length >= MAX_PATH) return INVALID_HANDLE_VALUE;
-        wcscat(path, L"\\vmia\\cache");
-    }
-    make_directories(path);
-    return CreateFileW(path, access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
-                       FILE_FLAG_BACKUP_SEMANTICS, NULL);
-}
-
-// Whether `list` has an inheritable entry that allows `sid` the cache's access.
-static int grants(PACL list, PSID sid) {
-    for (DWORD index = 0; list && index < list->AceCount; ++index) {
-        ACCESS_ALLOWED_ACE *entry;
-        if (!GetAce(list, index, (void **)&entry) || entry->Header.AceType != ACCESS_ALLOWED_ACE_TYPE) continue;
-        if ((entry->Header.AceFlags & (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE)) ==
-                (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE) &&
-            (entry->Mask & CACHE_ENTRY_ACCESS) == CACHE_ENTRY_ACCESS && EqualSid((PSID)&entry->SidStart, sid))
-            return 1;
-    }
-    return 0;
-}
-
-typedef BOOL(WINAPI *DeriveCapabilitySidsCall)(LPCWSTR, PSID **, DWORD *, PSID **, DWORD *);
-
-// A sandboxed worker opens its entries through the directory's handle, but Windows still checks
-// each one against the AppContainer's token: the directory grants its access, inherited by what is
-// in it, to a capability of the launcher's own ("vmiaContentCache"), which only the workers this
-// launcher starts are given. Returns the capability's SID (LocalFree it), or NULL when the cache
-// cannot be shared with the worker; the worker then runs without one.
-static PSID grant_cache(HANDLE directory) {
-    HMODULE kernelbase = GetModuleHandleW(L"kernelbase.dll");
-    DeriveCapabilitySidsCall derive =
-        kernelbase ? (DeriveCapabilitySidsCall)(void *)GetProcAddress(kernelbase, "DeriveCapabilitySidsFromName") : NULL;
-    PSID *groups = NULL, *capabilities = NULL, capability = NULL;
-    DWORD group_count = 0, capability_count = 0;
-    if (!derive || !derive(L"vmiaContentCache", &groups, &group_count, &capabilities, &capability_count) ||
-        !capability_count)
-        return NULL;
-    for (DWORD i = 0; i < group_count; ++i) LocalFree(groups[i]);
-    for (DWORD i = 1; i < capability_count; ++i) LocalFree(capabilities[i]);
-    capability = capabilities[0];
-    LocalFree(groups);
-    LocalFree(capabilities);
-    PACL current = NULL, updated = NULL;
-    PSECURITY_DESCRIPTOR descriptor = NULL;
-    EXPLICIT_ACCESS_W entry = {
-        .grfAccessPermissions = CACHE_ENTRY_ACCESS, .grfAccessMode = GRANT_ACCESS,
-        .grfInheritance = SUB_CONTAINERS_AND_OBJECTS_INHERIT,
-        .Trustee = {.TrusteeForm = TRUSTEE_IS_SID, .TrusteeType = TRUSTEE_IS_WELL_KNOWN_GROUP, .ptstrName = capability},
-    };
-    // Granted once: setting the list again would walk every entry to pass the grant on.
-    int granted = GetSecurityInfo(directory, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, &current, NULL,
-                                  &descriptor) == ERROR_SUCCESS &&
-                  (grants(current, capability) ||
-                   (SetEntriesInAclW(1, &entry, current, &updated) == ERROR_SUCCESS &&
-                    SetSecurityInfo(directory, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, updated, NULL) ==
-                        ERROR_SUCCESS));
-    if (updated) LocalFree(updated);
-    if (descriptor) LocalFree(descriptor);
-    if (!granted) {
-        LocalFree(capability);
-        return NULL;
-    }
-    return capability;
-}
-
-// The worker's handle of the cache's directory, inheritable, with the access it needs and no more
-// (INVALID_HANDLE_VALUE: no cache); for a worker in AppContainer `sid` also the capability it needs
-// to use it, in *capability (grant_cache). Release both with drop_cache once the worker has them.
-static HANDLE share_cache(PSID sid, PSID *capability) {
-    *capability = NULL;
-    HANDLE directory = open_cache_directory(CACHE_WORKER_ACCESS | (sid ? READ_CONTROL | WRITE_DAC : 0));
-    HANDLE copy = INVALID_HANDLE_VALUE, self = GetCurrentProcess();
-    if (directory == INVALID_HANDLE_VALUE) return copy;
-    if ((!sid || (*capability = grant_cache(directory))) &&
-        !DuplicateHandle(self, directory, self, &copy, CACHE_WORKER_ACCESS, TRUE, 0))
-        copy = INVALID_HANDLE_VALUE;
-    CloseHandle(directory);
-    return copy;
-}
-
-static void drop_cache(HANDLE cache, PSID capability) {
-    if (cache != INVALID_HANDLE_VALUE) CloseHandle(cache);
-    if (capability) LocalFree(capability);
-}
-
 // The worker's own Windows environment: the settings core/ reads from it (core/linux.c), as this
 // process has them, and nothing else.
 enum { WORKER_ENVIRONMENT_CHARS = 1024 };
@@ -292,20 +170,15 @@ static void worker_environment(wchar_t block[WORKER_ENVIRONMENT_CHARS]) {
 // host file `probe`.
 static int launch_worker(PSID sid, wchar_t *folder, wchar_t *program, const Launch *launch, const wchar_t *probe) {
     HANDLE options = NULL;
-    WindowsWorkerOptions worker = {.cache = INVALID_HANDLE_VALUE};
-    PSID cache_capability = NULL;
+    WindowsWorkerOptions worker = {0};
     if (launch) {
         DWORD error = windows_broker_open(sid);
         if (error) return report("make the instance's broker", error);
         worker = launch->worker;
         worker.instance = windows_broker_section();
         worker.broker = windows_broker_name();
-        worker.cache = share_cache(sid, &cache_capability);
         options = windows_worker_options_write(&worker, &error);
-        if (!options) {
-            drop_cache(worker.cache, cache_capability);
-            return report("write worker options", error);
-        }
+        if (!options) return report("write worker options", error);
     }
     CommandLine *command = calloc(1, sizeof(*command));
     int ok = command && quote(command, program) && quote(command, launch ? L"--worker" : L"--probe") &&
@@ -313,7 +186,6 @@ static int launch_worker(PSID sid, wchar_t *folder, wchar_t *program, const Laun
     if (!ok) {
         free(command);
         if (options) CloseHandle(options);
-        drop_cache(worker.cache, cache_capability);
         return report("build Windows command line", command ? ERROR_BUFFER_OVERFLOW : ERROR_NOT_ENOUGH_MEMORY);
     }
 
@@ -321,13 +193,13 @@ static int launch_worker(PSID sid, wchar_t *folder, wchar_t *program, const Laun
     startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
     HANDLE streams[3] = {0};
     const DWORD stream_names[3] = {STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE};
-    // The worker inherits these handles and no others: its options, the files, the instance and the
-    // cache directory they name, and the standard streams.
-    HANDLE allowed[14];
+    // The worker inherits these handles and no others: its options, the files and the instance they
+    // name, and the standard streams.
+    HANDLE allowed[13];
     size_t count = 0;
     if (launch) {
         const HANDLE named[] = {worker.program, worker.replacement, worker.interpreter, worker.rootfs,
-                                worker.mount.root, worker.instance, worker.cache, worker.snapshot, worker.control,
+                                worker.mount.root, worker.instance, worker.snapshot, worker.control,
                                 worker.rootfs_upper};
         allowed[count++] = options;
         for (size_t index = 0; index < sizeof(named) / sizeof(named[0]); ++index)
@@ -346,7 +218,7 @@ static int launch_worker(PSID sid, wchar_t *folder, wchar_t *program, const Laun
         WinCapabilityInternetClientServerSid, WinCapabilityPrivateNetworkClientServerSid,
     };
     DWORD sid_storage[2][(SECURITY_MAX_SID_SIZE + sizeof(DWORD) - 1) / sizeof(DWORD)];
-    SID_AND_ATTRIBUTES capabilities[3];
+    SID_AND_ATTRIBUTES capabilities[2];
     if (launch && launch->network) {
         for (size_t i = 0; i < 2 && !error; ++i) {
             DWORD size = sizeof(sid_storage[i]);
@@ -354,8 +226,6 @@ static int launch_worker(PSID sid, wchar_t *folder, wchar_t *program, const Laun
             capabilities[security.CapabilityCount++] = (SID_AND_ATTRIBUTES){sid_storage[i], SE_GROUP_ENABLED};
         }
     }
-    if (launch && cache_capability)
-        capabilities[security.CapabilityCount++] = (SID_AND_ATTRIBUTES){cache_capability, SE_GROUP_ENABLED};
     if (security.CapabilityCount) security.Capabilities = capabilities;
     SIZE_T bytes = 0;
     DWORD attributes = (sid ? 1 : 0) + (count ? 1 : 0);
@@ -389,7 +259,6 @@ static int launch_worker(PSID sid, wchar_t *folder, wchar_t *program, const Laun
     free(startup.lpAttributeList);
     free(command);
     if (options) CloseHandle(options);
-    drop_cache(worker.cache, cache_capability);
     for (size_t index = 0; index < 3; ++index)
         if (streams[index]) CloseHandle(streams[index]);
     if (error) return report("launch worker", error);
@@ -588,7 +457,6 @@ static void close_request(RunRequest *request) {
     close_handle(worker->rootfs);
     close_handle(worker->rootfs_upper);
     close_handle(worker->mount.root);
-    close_handle(worker->cache);
     close_handle(worker->snapshot);
     close_handle(worker->control);
     free((char *)worker->remap);
@@ -597,7 +465,6 @@ static void close_request(RunRequest *request) {
     free((char *)worker->egress);
     free((char *)worker->dns);
     free((char *)worker->cpu);
-    free((char *)worker->engine);
     free((char *)worker->insn_policy);
     free((char *)worker->user);
     free(request->interpreter_path);
@@ -642,7 +509,7 @@ static int parse_dns(const wchar_t *value, WindowsWorkerOptions *worker) {
 }
 
 static const char USAGE[] =
-    "usage: elfrun run [--network] [--egress SETTING] [--dns RULES] [--cpu=BASELINE] [--engine aot|shadow]\n"
+    "usage: elfrun run [--network] [--egress SETTING] [--dns RULES] [--cpu=BASELINE]\n"
     "                  [--insn-policy POLICY] [--rootfs PACK [--rootfs-writable | --rootfs-upper HOST_DIR]]\n"
     "                  [--user UID[:GID]] [--allow-setuid]\n"
     "                  [--interp GUEST_PATH HOST_ELF] [--argv0 NAME] [--exec GUEST_PATH HOST_ELF] [--env-clear]\n"
@@ -659,11 +526,8 @@ static const char USAGE[] =
     "or rules:FILE; without it, queries go out as any other traffic.\n"
     "--cpu shows the guest a CPU baseline (host, x86-64-v1 to x86-64-v4) and holds it to its\n"
     "instruction set; the default is the host's CPU.\n"
-    "--engine chooses how the x86-64 engine translates: aot (the default) translates the program, its\n"
-    "interpreter and each library as they load, and keeps the translation in %LOCALAPPDATA%\\vmia\\cache\n"
-    "(or in %ELFRUN_CACHE_DIR%; set and empty, no cache) for the next run; shadow translates each block\n"
-    "when the guest reaches it. --insn-policy says what the guest's CPUID, RDTSC, RDTSCP, RDRAND, RDSEED\n"
-    "and XGETBV do, for example cpuid=emulate,rdtsc=emulate,rdrand=forbid.\n"
+    "--insn-policy says what the guest's CPUID, RDTSC, RDTSCP, RDRAND, RDSEED and XGETBV do, for\n"
+    "example cpuid=emulate,rdtsc=emulate,rdrand=forbid.\n"
     "--rootfs-writable lets the guest change the rootfs: the changes stay in memory, over the pack,\n"
     "and are gone when the guest exits; --rootfs-upper keeps them in HOST_DIR instead, for later runs.\n"
     "--control NAME takes commands on the named pipe NAME, which `elfrun control` sends: snapshot\n"
@@ -698,7 +562,7 @@ static int parse_run(RunRequest *request, int argc, wchar_t **argv) {
         .program = INVALID_HANDLE_VALUE, .interpreter = INVALID_HANDLE_VALUE, .interpreter_path = "",
         .replacement = INVALID_HANDLE_VALUE, .replacement_path = "", .rootfs = INVALID_HANDLE_VALUE,
         .rootfs_upper = INVALID_HANDLE_VALUE, .mount.root = INVALID_HANDLE_VALUE,
-        .instance = INVALID_HANDLE_VALUE, .cache = INVALID_HANDLE_VALUE, .snapshot = INVALID_HANDLE_VALUE,
+        .instance = INVALID_HANDLE_VALUE, .snapshot = INVALID_HANDLE_VALUE,
         .control = INVALID_HANDLE_VALUE,
     };
     int program = 2, clear_environment = 0;
@@ -764,12 +628,18 @@ static int parse_run(RunRequest *request, int argc, wchar_t **argv) {
                     worker->control = INVALID_HANDLE_VALUE;
                     error = report("create the control pipe", failure);
                 }
-            } else if (!wcscmp(option, L"--engine") || !wcscmp(option, L"--insn-policy")) {
-                // The worker checks them (x86_shadow_configure).
-                const char **setting = option[2] == L'e' ? &worker->engine : &worker->insn_policy;
-                if (*setting) error = report("expected one --engine and one --insn-policy", ERROR_INVALID_PARAMETER);
-                else if (!(*setting = windows_utf8_from_wide(argv[program++])))
-                    error = report("engine setting has no UTF-8 form", ERROR_NO_UNICODE_TRANSLATION);
+            } else if (!wcscmp(option, L"--engine")) {
+                // The one engine is shadow; scripts written for the retired AOT engine still run.
+                const wchar_t *engine = argv[program++];
+                if (!wcscmp(engine, L"aot") || !wcscmp(engine, L"aot-wait"))
+                    fprintf(stderr, "elfrun: --engine %ls: the AOT engine is retired; the shadow engine runs\n", engine);
+                else if (wcscmp(engine, L"shadow"))
+                    error = report("--engine must be shadow", ERROR_INVALID_PARAMETER);
+            } else if (!wcscmp(option, L"--insn-policy")) {
+                // The worker checks it (x86_shadow_configure).
+                if (worker->insn_policy) error = report("expected one --insn-policy", ERROR_INVALID_PARAMETER);
+                else if (!(worker->insn_policy = windows_utf8_from_wide(argv[program++])))
+                    error = report("instruction policy has no UTF-8 form", ERROR_NO_UNICODE_TRANSLATION);
             } else if (!wcscmp(option, L"--egress")) {
                 if (worker->egress) error = report("expected one --egress", ERROR_INVALID_PARAMETER);
                 else if (!(worker->egress = windows_utf8_from_wide(argv[program++])))

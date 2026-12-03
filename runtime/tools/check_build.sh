@@ -26,8 +26,8 @@
 # X  x86-64 and aarch64 translator (arch/*/) unit tests build and pass (host C compiler; x86-64
 #    Linux host, skipped on other machines); with qemu-aarch64, aarch64 guest code translated by
 #    arch/aarch64/ also runs on several emulated CPUs (zig builds it)
-# L  Linux x86-64 worker builds and runs guest programs with each engine (x86-64 Linux host; zig builds
-#    the guest programs). Skipped on other machines.
+# L  Linux x86-64 worker builds and runs guest programs (x86-64 Linux host; zig builds the guest
+#    programs). Skipped on other machines.
 # S  Windows x64 worker runs the guest smoke test under wine (tools/wine_smoke.sh), with
 #    the failures tests/windows/smoke_expected_failures.txt lists, and the Windows host layer
 #    tests (tests/windows) run under wine. Skipped where wine is missing.
@@ -42,7 +42,7 @@
 #    and goes on as it did (runtime/refactor/11-snapshot.md, "黄金快照"). Runs after M, with M's
 #    workers. Needs an x86-64 Linux host; without wine, the Linux worker alone.
 # P  performance gate (tests/perf/bench.py gate): a fixed subset of the benchmark suite, native
-#    and the Linux worker's engines, each case's ratio to native compared with
+#    and the Linux worker, each case's ratio to native compared with
 #    tests/perf/baseline/linux-x86_64.json; fails above 1.75x the baseline ratio after a retry,
 #    warns above 1.25x. Skipped where L is, and when not root (native cases run in a chroot).
 #    Not in the default set: run it with --only P (tests/perf/README.md says why).
@@ -331,7 +331,7 @@ check_L() {
             pass L
         else
             sed 's/^/    /' "$out/L.log" | tail -n 40
-            fail L "Linux worker engines"
+            fail L "Linux worker guests"
         fi
     fi
 }

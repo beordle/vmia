@@ -68,10 +68,6 @@ class Runner:
         """Environment that makes the engine print its statistics, or None."""
         return None
 
-    def begin_repetition(self, case):
-        """Called before each measured run of `case` (the AOT cold configuration empties its
-        cache here)."""
-
     def launch(self, argv, root, cwd, env=None):
         raise NotImplementedError
 
@@ -108,30 +104,17 @@ class Vmia(Runner):
     """The Linux x86-64 worker (runtime/linux)."""
     family = 'vmia'
 
-    def __init__(self, worker, roots, engine, cpu, cache, cache_root):
-        config = {'comparator': 'vmia', 'backend': 'linux', 'engine': engine, 'cpu': cpu}
-        label = f'vmia-{engine}'
-        if engine == 'aot':
-            config['cache'] = cache
-            label += f'-{cache}'
-        if cpu != 'host':
-            label += f'-{cpu}'
-        super().__init__(label, config)
+    def __init__(self, worker, roots, cpu):
+        super().__init__('vmia-shadow' + ('' if cpu == 'host' else f'-{cpu}'),
+                         {'comparator': 'vmia', 'backend': 'linux', 'engine': 'shadow', 'cpu': cpu})
         self.worker = worker
         self.root_dirs = roots
-        self.cache_root = Path(cache_root)
-        self.cache_dir = self.cache_root / ('warm' if cache != 'cold' else 'cold') / cpu
 
     def stats_env(self):
         return {'ELFRUN_SHADOW_STATS': '1'}
 
-    def begin_repetition(self, case):
-        if self.config.get('cache') == 'cold':
-            shutil.rmtree(self.cache_dir, ignore_errors=True)
-
     def launch(self, argv, root, cwd, env=None):
-        environment = {**ENVIRONMENT, **(env or {}), 'ELFRUN_ENGINE': self.config['engine'],
-                       'ELFRUN_CPU': self.config['cpu'], 'ELFRUN_CACHE_DIR': str(self.cache_dir)}
+        environment = {**ENVIRONMENT, **(env or {}), 'ELFRUN_CPU': self.config['cpu']}
         if root != 'host':
             environment['ELFRUN_ROOT'] = self.root_dirs[root]
             # The worker opens the program in the root; the guest's cwd is set by the host cwd only
