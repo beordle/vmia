@@ -296,6 +296,33 @@ sh tests/snapshot-compat/add.sh --linux /tmp/old-linux/elfrun-linux --commit 27c
 
 `add.sh` 用 `x86-64-v2` 跑 guest，等到 `count 10`（counter、names）或 `ready`（state）时 `snapshot-exit`，再用同一构建的 worker 恢复一次得到 `expected.out`。选项：`--expect-user "UID GID"` 改写 `user` 一行（凭据之前的构建要给 `"4242 4242"`）；`--guest SOURCE` 用旧提交自己的 `tests/linux/snapshot.c`（旧构建做不到的模式，如 signalfd）；`--restore` 只让某些 worker 恢复；`--expected-by linux` 用同一构建的 Linux worker 得到 `expected.out`（修复 `windows/dir_fs.c` 的卷根问题之前的 Windows worker 恢复不了 cwd 为 `/` 的快照）。guest 按路径找的文件放在 `/tmp/vmia-snapshot-compat`，两边的 guest 路径相同（只用小写名字，见"Windows：宿主目录里的名字"）。条目只加不改：一个条目失败说明当前构建破坏了兼容，要修读者，不能重写条目。
 
+## aarch64
+
+aarch64 guest 用同一种流（`GuestAbi.context_encode` 的 aarch64 记录：x0..x30、sp、pc、NZCV、FPCR、FPSR、v0..v31），拍摄、恢复和冻结走与 x86-64 相同的 core 路径。各层：
+
+**引擎。** guest pc 不在线程状态里，只有一个主人：跳板把它作为参数交给 C（异步信号、系统调用、陷入），C 返回要继续的 pc。`engine/shadow/aarch64.h` 提供：
+
+- `aarch64_shadow_thread_restore`：把一个线程记录解码进 `AArch64ThreadState`（虚拟化的 x18、x26..x28 在 `virt_x`，其余在 `saved_*`），给出继续的 pc，设 TLS。对应 x86 的 `x86_shadow_thread_restore`。
+- `aarch64_shadow_safe_point`：安全点。在 `KSYS_LOCK_SIGNAL` 下投递信号（`kernel_signal_deliver`），再 `kernel_signal_park`，寄存器在 `task->regs` 里；两个 aarch64 worker 的 `aarch64_shadow_handle_async_signal` 都调用它，所以冻结时线程停在这里。
+
+**安全点和 kick。** 复用异步信号的机制：把线程的宿主 pc 改到 `aarch64_shadow_async_signal_trampoline`，`FN_TRAP_ARG` 设为 guest pc。只在宿主 pc 恰好是某条 guest 指令翻译的起点时改道（`arch/aarch64/shadow_emit.c` 的 `aarch64_shadow_guest_pc_exact`，在页的 `offset_map` 上二分），否则让线程再跑一会儿再试，所以 guest 状态总是完整的。macOS 在信号处理函数里改道（`interrupt_guest`）；Windows ARM64 的 `kick_thread` 用 `SuspendThread`、`GetThreadContext`、`SetThreadContext`、`ResumeThread`，与 x64 的 `kick_thread` 相同的骨架，pc 不在翻译中时最多重试 200 次，不在代码区里则不改道（线程在宿主调用里，会在系统调用退出处停下）。
+
+**锁。** 两个 aarch64 worker 自己加锁（`KERNEL_LOCKS_HOST`），core 的锁类是空的。冻结者必须持有 worker 的锁，并在等待线程停下时放开它，否则停在系统调用退出处的线程永远拿不到锁。为此 `KernelLocks.host` 是 worker 的锁（`KernelBlockHooks`），`kernel_lock_host(task)` 取它并记为 `KERNEL_HELD_HOST`（与 `big` 同一级），`kernel_block_begin` 照常放开、等完重新取得。`kernel_snapshot_take` 在取 `KSYS_LOCK_SIGNAL` 之后调用它；其他锁模式下它什么也不做。
+
+**Windows ARM64 worker。** 现在有线程表（`KernelProcess.tasks`，clone 时 `kernel_task_link`，线程结束时 `kernel_task_unlink`）、`HostThread.interrupt`（`windows_threads_set_kick(kick_thread)`）、系统调用退出处的停驻、控制通道（`--control`）和 `--restore`。进程级的拍摄和恢复与 x64 worker 共用 `windows/snapshot.c`：`windows_snapshot_control`（控制线程、`take_snapshot`、`snapshot-exit`）和 `windows_snapshot_restore`（映射文件、宿主 CPU、`kernel_snapshot_restore`、brk、栈、程序路径）。两个 worker 只各自提供线程的建立（`restore_thread` 调用各自引擎的 `*_thread_restore`）和翻译器描述（`x86_isa_translator`、`aarch64_isa_translator`）。这个 worker 没有实例和进程表，pid、tid 照快照保留。从低地址窗口运行的固定地址程序（`fixed_bias`）不能恢复，拒绝。
+
+**macOS worker。** 安全点和系统调用退出处的停驻已经接上（同一个 `aarch64_shadow_safe_point`），但还没有控制通道和 `--restore`：guest 内存不在 `core/mm.h` 的 `MmSpace` 上（由宿主选地址），跨宿主恢复回不到原地址；入口要改 `macos/worker.c`。见“尚缺”。
+
+**测试。**
+
+| 测试 | 内容 |
+| --- | --- |
+| `tests/core/snapshot_freeze.h`，`test_snapshot_freeze_x86_64.c`、`test_snapshot_freeze_aarch64.c` | 同一个场景，按架构编译两次：HOST 锁模式（worker 锁作 `KernelLocks.host`），三个线程在“guest 代码”里跑，控制线程经 `kernel_lock_host`、`kernel_signal_freeze` 冻结，检查每个线程停住、寄存器经线程记录往返不变、冻结期间不动、放行后继续，再冻结一次。aarch64 版本让线程停在 `aarch64_shadow_safe_point`，并让记录经 `aarch64_shadow_thread_restore` 进出引擎状态，逐字节相同；还检查损坏的记录被拒绝 |
+| `tests/arch/aarch64/guest_safe_point.c`（qemu） | 真正翻译的 guest 循环被 `SIGALRM` 打断，经 `aarch64_shadow_guest_pc_exact` 改道到异步信号跳板；检查安全点处寄存器完整、在那里改的寄存器生效、循环之后照常走到 `svc` |
+| `tests/arch/aarch64/test_insn_isa.c` | CPU 模型和翻译器检查（已有） |
+
+**未在真机上验证。** Windows ARM64 和 macOS 上的运行时行为都只经过编译（check_build 的 B、D、G、H）：ARM64 上的 `SuspendThread`/`SetThreadContext` 改道、控制通道和 `--restore`、macOS 的信号改道和停驻、aarch64 guest 在 Windows ARM64 和 macOS 之间的迁移（macOS 一侧尚未接入）。x86-64 一侧（`tests/linux` 的 snapshot、`tests/migrate`）照旧通过。
+
 ## 尚缺
 
 | 缺口 | 现状 |
@@ -313,7 +340,8 @@ sh tests/snapshot-compat/add.sh --linux /tmp/old-linux/elfrun-linux --commit 27c
 | `core/pipe.c` 的管道 | 种类已预留，尚未实现 |
 | 其他线程状态 | 间隔定时器（`setitimer`、POSIX 定时器）不保存（robust list 的头在进程表里，随表保存和恢复）；rlimit（fd 上限除外）取新 worker 的；凭据在进程表里，随表恢复 |
 | AOT | 恢复后镜像按影子方式在首次跳入时翻译，不重新做 AOT |
-| 其他 worker | Linux x86-64 和 Windows x64 影子 worker 互相迁移；macOS worker 尚未接入；Windows ARM64 worker 没有线程表，`--control`、`--restore` 被拒绝；静态配置的 x64 worker（非影子引擎）不能拍也不能恢复：它的线程在 guest 代码里时停不下来，也不能从任意指令开始 |
+| aarch64 的共享翻译层 | 两个 aarch64 worker 的引擎核心各有一份，与 x86 的对照和共享计划见 16-shared-translation-layer.md |
+| 其他 worker | Linux x86-64 和 Windows x64 影子 worker 互相迁移；Windows ARM64 worker 能拍和恢复（见“aarch64”，未在真机验证），固定地址程序除外；macOS worker 只有安全点和停驻，没有控制通道和 `--restore`，guest 内存要先改到 `core/mm.h` 的 `MmSpace` 上（`macos/fixed_native.c`、`macos/worker.c`）才能与 Windows ARM64 互相迁移；静态配置的 x64 worker（非影子引擎）不能拍也不能恢复：它的线程在 guest 代码里时停不下来，也不能从任意指令开始 |
 | Windows：固定地址程序 | `ET_EXEC` 的映射在 arena 之外，恢复被拒绝；用 PIE |
 | Windows：共享映射 | 共享匿名映射恢复成页文件 section 的视图；Linux 上 `MAP_FIXED` 放进共享映射粒度里的私有映射在 Windows 上放不下，恢复失败（见"内存"） |
 | Windows：恢复后的库列表 | 恢复的镜像没有"整体映射的库"列表（`WindowsImage.mapped`）：库的页都是匿名内存。拍摄时正在 `dlopen` 中途（已整体映射、还没逐段 `MAP_FIXED`）的库，恢复后的逐段映射找不到它，`dlopen` 失败 |

@@ -41,7 +41,6 @@ enum {
     FN_PAGE_BUCKETS = 4096,
 };
 
-extern void aarch64_shadow_async_signal_trampoline(void);
 
 typedef struct DarwinThread {
     AArch64ThreadState arch; // Must be first so AArch64ThreadState* == DarwinThread*.
@@ -855,21 +854,10 @@ static _Noreturn void terminate_by_signal(int signal) {
     _exit(128 + signal);
 }
 
-// Delivers the signals the thread can take where its guest code stopped at `pc` (a system call
-// ended there, or a host signal interrupted it), its registers in arch: handlers entered, the
-// interrupted call restarted or failed. Returns where the guest goes on.
-static uint64_t deliver_signals(DarwinThread *state, uint64_t pc) {
-    GuestContext regs;
-    aarch64_shadow_save_context(&regs, &state->arch, pc);
-    state->thread.task.regs = &regs;
-    kernel_signal_deliver(&state->thread.task);
-    return aarch64_shadow_load_context(&state->arch, &regs);
-}
-
 uintptr_t aarch64_shadow_handle_async_signal(AArch64ThreadState *arch_state, uint64_t guest_pc) {
     DarwinThread *state = (DarwinThread *)arch_state;
     pthread_mutex_lock(engine.lock);
-    guest_pc = deliver_signals(state, guest_pc);
+    guest_pc = aarch64_shadow_safe_point(&state->thread.task, arch_state, guest_pc);
     uintptr_t shadow = enter_guest_pc_locked(arch_state, guest_pc);
     pthread_mutex_unlock(engine.lock);
     if (!shadow) fatal_guest_stop(guest_pc, guest_pc, SIGSEGV, "invalid async signal target PC");
@@ -1067,6 +1055,8 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
     // The engine answers some calls itself: the registers go to core/ whoever answered.
     task->regs = &regs;
     kernel_syscall_exit(task, call.number, result.value);
+    kernel_signal_park(task, &regs); // the process is frozen (kernel_signal_freeze)
+    task->regs = NULL;
     next_pc = aarch64_shadow_load_context(arch_state, &regs);
     uintptr_t shadow = enter_guest_pc_locked(arch_state, next_pc);
     pthread_mutex_unlock(engine.lock);
@@ -1092,23 +1082,9 @@ static int find_shadow_guest_pc_exact(uintptr_t host_pc, uint64_t *guest_pc_out)
     for (DarwinCodeBank *b = atomic_load_explicit(&engine.banks, memory_order_acquire); b; b = b->next) {
         if (host_pc < (uintptr_t)b->base + FN_BANK_HEADER_SIZE || host_pc >= (uintptr_t)b->base + b->capacity)
             continue;
-        for (AArch64ShadowPage *p = b->pages; p; p = p->next_in_bank) {
-            if (host_pc >= p->shadow_base && host_pc < p->shadow_base + p->main_code_bytes) {
-                uint32_t off = (uint32_t)(host_pc - p->shadow_base);
-                size_t lo = 0, hi = FN_PAGE_WORDS;
-                while (lo < hi) {
-                    size_t mid = lo + (hi - lo) / 2;
-                    uint32_t moff = p->offset_map[mid];
-                    if (moff == off) {
-                        *guest_pc_out = p->guest_page + mid * 4u;
-                        return 1;
-                    }
-                    if (moff < off) lo = mid + 1;
-                    else hi = mid;
-                }
-                return 0;
-            }
-        }
+        for (AArch64ShadowPage *p = b->pages; p; p = p->next_in_bank)
+            if (host_pc >= p->shadow_base && host_pc < p->shadow_base + p->main_code_bytes)
+                return aarch64_shadow_guest_pc_exact(p, host_pc, guest_pc_out);
     }
     return 0;
 }
