@@ -115,8 +115,8 @@ macos/ipc.c
 
 [macos-cli]
 cli/vmia.c
-core/wayland.c
-macos/display_cocoa.m
+display/wayland.c
+display/display_cocoa.m
 
 [windows-common]
 windows/win_hal.c

@@ -8,6 +8,8 @@
 - 新建 `runtime/display/`，移入 `core/wayland.c`、`core/wayland.h`、`core/display_hal.h` 和 `macos/display_cocoa.m`、`macos/display_cocoa.h`。
 - 更新 `build.sh` 里 `vmia` 的编译命令和 `sources.txt`。
 
+**状态：已完成，未在 macOS 上运行。** 五个文件用 `git mv` 移到 `runtime/display/`，内容只改了 `display_cocoa.h` 包含 `display_hal.h` 的相对路径。`build.sh` 的 `vmia` 从 `sources.txt` 的 `[macos-cli]` 取文件，改 `sources.txt` 即可；`build_standalone_macos.sh` 列了路径，同步更新。`wayland.c` 原先因为在 `core/` 里由检查 A、B 顺带编译，移出后检查 B 加上 `display/*.c`，继续覆盖 aarch64-macos；检查 A 不再编译它（它不属于 `core/`）。`display_cocoa.m` 需要 Cocoa 头文件，没有 macOS SDK 时不编译。
+
 ## 8.2 拆分命令行工具
 
 `cli/vmia.c`（1499 行）混合了四类职责。按职责拆成四个文件，`main` 和 `usage` 留在 `vmia.c`：

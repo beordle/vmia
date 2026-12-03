@@ -24,8 +24,8 @@
 #include <unistd.h>
 #include <util.h>
 
-#include "../core/wayland.h"
-#include "../macos/display_cocoa.h"
+#include "../display/wayland.h"
+#include "../display/display_cocoa.h"
 
 #ifdef VMIA_EMBED_RUNTIME
 #include "embedded_runtime.h"
