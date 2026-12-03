@@ -574,6 +574,7 @@ static int64_t operation(KernelTask *task, GuestOperation op, const uint64_t arg
     case GUEST_MPROTECT: return linux_memory_protect(&worker.space, args[0], args[1], args[2]);
     case GUEST_MREMAP: return linux_memory_remap(&worker.space, args);
     case GUEST_MADVISE: return linux_memory_advise(&worker.space, args[0], args[1], args[2]);
+    case GUEST_MINCORE: return linux_memory_mincore(&worker.space, args[0], args[1], args[2]);
     case GUEST_BRK: return (int64_t)linux_memory_brk(&worker.space, args[0]);
     case GUEST_ARCH_PRCTL: return arch_control(thread, args[0], args[1]);
     case GUEST_SET_TID_ADDRESS:

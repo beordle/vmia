@@ -1,8 +1,17 @@
 #include "mm.h"
 #include "errno_map.h"
+#include "exec_hooks.h"
 
 #include <stdlib.h>
 #include <string.h>
+
+// Linux's values, the same on x86-64 and aarch64 except MAP_32BIT, which only x86-64 has.
+enum {
+    PROT_MASK = 7,
+    MAP_SHARED = 0x01, MAP_PRIVATE = 0x02, MAP_SHARED_VALIDATE = 0x03, MAP_TYPE = 0x0f,
+    MAP_FIXED = 0x10, MAP_ANONYMOUS = 0x20, MAP_32BIT = 0x40, MAP_FIXED_NOREPLACE = 0x100000,
+    MADV_DONTNEED = 4, MADV_FREE = 8, MADV_REMOVE = 9, MADV_COLLAPSE = 25, MADV_DONTNEED_LOCKED = 24,
+};
 
 int mm_find_region(const GuestMemory *memory, uint64_t addr, size_t *out_index) {
     for (size_t i = 0; i < memory->region_count; ++i) {
@@ -37,26 +46,41 @@ unsigned mm_linux_prot_from_perms(unsigned perms) {
            ((perms & GUEST_EXEC) ? 4u : 0u);
 }
 
+// The checks of mremap(2) that need no region list, in Linux's order. `allowed` are the flags the
+// caller implements. On success the page-rounded sizes are in *old_size and *new_size.
+static int remap_arguments(uint64_t page_size, uint64_t old, uint64_t old_length, uint64_t new_length,
+                           uint64_t flags, uint64_t target, uint64_t allowed, uint64_t *old_size,
+                           uint64_t *new_size) {
+    uint64_t mask = page_size - 1;
+    if (flags & ~allowed) return -LINUX_EINVAL;
+    if ((flags & (LINUX_MREMAP_FIXED | LINUX_MREMAP_DONTUNMAP)) && !(flags & LINUX_MREMAP_MAYMOVE))
+        return -LINUX_EINVAL;
+    if ((flags & LINUX_MREMAP_DONTUNMAP) && old_length != new_length) return -LINUX_EINVAL;
+    if (old & mask) return -LINUX_EINVAL;
+    // A zero old length duplicates a shared mapping on Linux; no host here can, and Linux
+    // refuses it for private ones.
+    if (!old_length || !new_length) return -LINUX_EINVAL;
+    if (old_length > UINT64_MAX - mask || new_length > UINT64_MAX - mask) return -LINUX_EINVAL;
+    *old_size = (old_length + mask) & ~mask;
+    *new_size = (new_length + mask) & ~mask;
+    if (*old_size > UINT64_MAX - old) return -LINUX_EFAULT;
+    if (flags & LINUX_MREMAP_FIXED) {
+        if ((target & mask) || !target || *new_size > UINT64_MAX - target) return -LINUX_EINVAL;
+        // Linux rejects overlapping source and MREMAP_FIXED destination ranges.
+        if (target < old + *old_size && target + *new_size > old) return -LINUX_EINVAL;
+    }
+    return 0;
+}
+
 int mm_validate_mremap(const GuestMemory *memory,
                        uint64_t old_addr, uint64_t old_size, uint64_t new_size,
                        uint64_t flags, uint64_t new_addr,
                        uint64_t *aligned_old, uint64_t *aligned_new,
                        unsigned *out_perms) {
-    uint64_t mask = (uint64_t)(memory->page_size - 1);
-    if ((old_addr & mask) || !old_size || !new_size) return -LINUX_EINVAL;
-    if (flags & ~(uint64_t)(LINUX_MREMAP_MAYMOVE | LINUX_MREMAP_FIXED)) return -LINUX_EINVAL;
-    if ((flags & LINUX_MREMAP_FIXED) && !(flags & LINUX_MREMAP_MAYMOVE)) return -LINUX_EINVAL;
-    if (old_size > SIZE_MAX - mask || new_size > SIZE_MAX - mask) return -LINUX_ENOMEM;
-
-    uint64_t a_old = (old_size + mask) & ~mask;
-    uint64_t a_new = (new_size + mask) & ~mask;
-    if (a_old > UINT64_MAX - old_addr) return -LINUX_EFAULT;
-
-    if (flags & LINUX_MREMAP_FIXED) {
-        if ((new_addr & mask) || !new_addr || a_new > UINT64_MAX - new_addr) return -LINUX_EINVAL;
-        // Linux rejects overlapping source and MREMAP_FIXED destination ranges.
-        if (new_addr < old_addr + a_old && new_addr + a_new > old_addr) return -LINUX_EINVAL;
-    }
+    uint64_t a_old, a_new;
+    int error = remap_arguments(memory->page_size, old_addr, old_size, new_size, flags, new_addr,
+                                LINUX_MREMAP_MAYMOVE | LINUX_MREMAP_FIXED, &a_old, &a_new);
+    if (error) return error;
 
     GuestMemory without_stack = *memory;
     without_stack.stack.size = 0;
@@ -87,6 +111,27 @@ void mm_copy_readable(const GuestMemory *memory, void *dst_host, uint64_t src_gu
 
 enum { RECORD_MAP, RECORD_UNMAP, RECORD_PROTECT };
 
+static int by_start(const void *left, const void *right) {
+    uint64_t a = ((const GuestRegion *)left)->start.value, b = ((const GuestRegion *)right)->start.value;
+    return a < b ? -1 : a > b;
+}
+
+// Sorts `regions` by address and joins each region to the one before it when they touch and have
+// the same permissions. Returns how many remain.
+static size_t coalesce(GuestRegion *regions, size_t count) {
+    qsort(regions, count, sizeof(*regions), by_start);
+    size_t used = 0;
+    for (size_t i = 0; i < count; ++i) {
+        GuestRegion *last = used ? &regions[used - 1] : NULL;
+        if (last && last->start.value + last->size == regions[i].start.value &&
+            last->permissions == regions[i].permissions)
+            last->size += regions[i].size;
+        else
+            regions[used++] = regions[i];
+    }
+    return used;
+}
+
 // Rebuilds the region list with [start, end) changed by `mode`. A region that straddles a bound
 // splits in two, so the new list has at most two more entries than the old one.
 static int record(GuestMemory *memory, uint64_t start, uint64_t size, int mode, unsigned bits) {
@@ -114,7 +159,7 @@ static int record(GuestMemory *memory, uint64_t start, uint64_t size, int mode, 
     if (mode == RECORD_MAP) updated[used++] = (GuestRegion){{start}, size, bits};
     free(memory->regions);
     memory->regions = updated;
-    memory->region_count = used;
+    memory->region_count = coalesce(updated, used);
     return 0;
 }
 
@@ -151,4 +196,299 @@ uint64_t mm_find_free(const GuestMemory *memory, uint64_t low, uint64_t high, ui
         if (lowest < low || lowest - low < size) return 0;
         candidate = lowest - size;
     }
+}
+
+// ---- The memory system calls ---------------------------------------------------------------------
+
+static uint64_t page_mask(const MmSpace *space) { return space->memory->page_size - 1; }
+
+// The permissions a protection gives. Neither x86-64 nor aarch64 has write-only pages, and their
+// execute-only pages are readable too.
+static unsigned guest_permissions(uint64_t protection) {
+    return (protection & PROT_MASK ? GUEST_READ : 0) | (protection & 2 ? GUEST_WRITE : 0) |
+           (protection & 4 ? GUEST_EXEC : 0);
+}
+
+// What the host mapping must allow for `permissions`. When the engine only ever runs guest code
+// from its translations, guest code is data to the host and need not be host-executable
+// (exec_hooks.h).
+static unsigned host_access(unsigned permissions) {
+    unsigned access = permissions & (GUEST_READ | GUEST_WRITE | GUEST_EXEC);
+    if (exec_hooks()->translates_all) access &= ~(unsigned)GUEST_EXEC;
+    return access;
+}
+
+static int in_window(const MmSpace *space, uint64_t start, uint64_t size) {
+    return start >= space->low && start <= space->high && size <= space->high - start;
+}
+
+// How [start, start + size) meets the main thread's stack, which GuestMemory keeps outside the
+// region list: 0 not at all, 1 it covers the whole stack, -1 it covers part of it.
+static int stack_overlap(const GuestMemory *memory, uint64_t start, uint64_t size) {
+    GuestRegion stack = memory->stack;
+    uint64_t end = start + size, stack_end = stack.start.value + stack.size;
+    if (!stack.size || stack.start.value >= end || stack_end <= start) return 0;
+    return start <= stack.start.value && end >= stack_end ? 1 : -1;
+}
+
+static int mapped(const MmSpace *space, uint64_t start, uint64_t size) {
+    return in_window(space, start, size) &&
+           guest_memory_prefix(space->memory, (GuestAddress){start}, (size_t)size, 0) == size;
+}
+
+// Maps without replacing anything, at `hint` when that range is free and inside [low, high), else
+// as high as possible there; a range the host reports taken is skipped. Records nothing. Returns
+// the address or a negative Linux errno.
+static int64_t place(const MmSpace *space, uint64_t hint, uint64_t low, uint64_t high, uint64_t size,
+                     unsigned access, unsigned flags, const MmSource *source, uint64_t offset) {
+    hint &= ~page_mask(space);
+    if (hint >= low && hint <= high && size <= high - hint && mm_range_free(space->memory, hint, size)) {
+        int error = space->host->map(space, hint, size, access, flags, source, offset);
+        if (error != -LINUX_EEXIST) return error ? error : (int64_t)hint;
+    }
+    for (;;) {
+        uint64_t address = mm_find_free(space->memory, low, high, size);
+        if (!address) return -LINUX_ENOMEM;
+        int error = space->host->map(space, address, size, access, flags, source, offset);
+        if (error != -LINUX_EEXIST) return error ? error : (int64_t)address;
+        high = address;
+    }
+}
+
+// Records the new mapping [start, start + size) the host made. When the list cannot take it, the
+// mapping goes again, so that the host and the list still agree.
+static int64_t record_new(const MmSpace *space, uint64_t start, uint64_t size, unsigned permissions) {
+    int error = mm_record_map(space->memory, start, size, permissions);
+    if (!error) return (int64_t)start;
+    space->host->unmap(space, start, size);
+    mm_record_unmap(space->memory, start, size);
+    return error;
+}
+
+int64_t mm_place(const MmSpace *space, uint64_t hint, uint64_t low, uint64_t high, uint64_t size,
+                 unsigned permissions) {
+    if (low < space->low) low = space->low;
+    if (high > space->high) high = space->high;
+    int64_t address = place(space, hint, low, high, size, host_access(permissions), 0, NULL, 0);
+    return address < 0 ? address : record_new(space, (uint64_t)address, size, permissions);
+}
+
+int64_t mm_map(const MmSpace *space, const uint64_t args[6], const MmSource *source) {
+    uint64_t start = args[0], length = args[1], protection = args[2], flags = args[3], offset = args[5];
+    GuestMemory *memory = space->memory;
+    uint64_t mask = page_mask(space);
+    if (offset & mask) return -LINUX_EINVAL;
+    uint64_t type = flags & MAP_TYPE;
+    if (type != MAP_SHARED && type != MAP_PRIVATE && type != MAP_SHARED_VALIDATE) return -LINUX_EINVAL;
+    if (!length || (protection & ~(uint64_t)PROT_MASK)) return -LINUX_EINVAL;
+    if (length > UINT64_MAX - mask) return -LINUX_ENOMEM;
+    uint64_t size = (length + mask) & ~mask;
+    int anonymous = (flags & MAP_ANONYMOUS) != 0;
+    if (anonymous) {
+        source = NULL;
+        offset = 0;
+    } else if (!source) {
+        return -LINUX_EBADF;
+    } else if (offset > UINT64_MAX - size) {
+        return -LINUX_EOVERFLOW;
+    }
+    unsigned permissions = guest_permissions(protection) | (anonymous ? GUEST_ANONYMOUS : 0);
+    unsigned access = host_access(permissions);
+    unsigned host_flags = type == MAP_PRIVATE ? 0 : MM_SHARED;
+    if (flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) {
+        if (start & mask) return -LINUX_EINVAL;
+        if (!in_window(space, start, size) || stack_overlap(memory, start, size)) return -LINUX_ENOMEM;
+        // MAP_FIXED_NOREPLACE wins over MAP_FIXED, as on Linux.
+        if (flags & MAP_FIXED_NOREPLACE) {
+            if (!mm_range_free(memory, start, size)) return -LINUX_EEXIST;
+        } else {
+            host_flags |= MM_REPLACE;
+            exec_invalidate(start, (size_t)size);
+        }
+        int error = space->host->map(space, start, size, access, host_flags, source, offset);
+        return error ? error : record_new(space, start, size, permissions);
+    }
+    uint64_t high = space->high;
+    if ((flags & MAP_32BIT) && space->map_32bit_limit && high > space->map_32bit_limit)
+        high = space->map_32bit_limit;
+    int64_t address = place(space, start, space->low, high, size, access, host_flags, source, offset);
+    return address < 0 ? address : record_new(space, (uint64_t)address, size, permissions);
+}
+
+// Unmaps the checked range [start, start + size), which covers the stack wholly or not at all.
+static int unmap_range(const MmSpace *space, uint64_t start, uint64_t size) {
+    int stack = stack_overlap(space->memory, start, size);
+    exec_invalidate(start, (size_t)size);
+    int error = space->host->unmap(space, start, size);
+    if (error) return error;
+    if (stack) space->memory->stack.size = 0;
+    return mm_record_unmap(space->memory, start, size);
+}
+
+int mm_unmap(const MmSpace *space, uint64_t start, uint64_t length) {
+    uint64_t mask = page_mask(space);
+    if ((start & mask) || !length || length > UINT64_MAX - mask) return -LINUX_EINVAL;
+    uint64_t size = (length + mask) & ~mask;
+    if (!in_window(space, start, size)) return -LINUX_EINVAL;
+    // Part of the stack: GuestMemory cannot record it.
+    if (stack_overlap(space->memory, start, size) < 0) return -LINUX_EINVAL;
+    return unmap_range(space, start, size);
+}
+
+int mm_protect(const MmSpace *space, uint64_t start, uint64_t length, uint64_t protection) {
+    GuestMemory *memory = space->memory;
+    uint64_t mask = page_mask(space);
+    if ((start & mask) || (protection & ~(uint64_t)PROT_MASK)) return -LINUX_EINVAL;
+    if (!length) return 0;
+    if (length > UINT64_MAX - mask) return -LINUX_ENOMEM;
+    uint64_t size = (length + mask) & ~mask;
+    if (!mapped(space, start, size)) return -LINUX_ENOMEM;
+    int stack = stack_overlap(memory, start, size);
+    if (stack < 0) return -LINUX_EINVAL;
+    unsigned permissions = guest_permissions(protection);
+    exec_invalidate(start, (size_t)size);
+    int error = space->host->protect(space, start, size, host_access(permissions));
+    if (error) return error;
+    const unsigned access = GUEST_READ | GUEST_WRITE | GUEST_EXEC;
+    if (stack) memory->stack.permissions = (memory->stack.permissions & ~access) | permissions;
+    return mm_record_protect(memory, start, size, permissions);
+}
+
+// Moves the mapping [old, old + old_size), one region with `permissions`, to `target` (MREMAP_FIXED:
+// replacing what is there) or else to a free range, and records the move. Returns the new address
+// or a negative Linux errno.
+static int64_t relocate(const MmSpace *space, uint64_t old, uint64_t old_size, uint64_t new_size,
+                        unsigned permissions, uint64_t flags, uint64_t target) {
+    GuestMemory *memory = space->memory;
+    const MmHost *host = space->host;
+    int fixed = (flags & LINUX_MREMAP_FIXED) != 0, keep = (flags & LINUX_MREMAP_DONTUNMAP) != 0;
+    unsigned access = host_access(permissions);
+    uint64_t destination = target;
+    int error;
+    if (fixed) exec_invalidate(target, (size_t)new_size);
+    if (host->move) {
+        if (!fixed && !(destination = mm_find_free(memory, space->low, space->high, new_size)))
+            return -LINUX_ENOMEM;
+        error = host->move(space, old, old_size, destination, new_size, keep ? MM_KEEP_OLD : 0);
+    } else {
+        // The destination is mapped writable for the copy, then given the mapping's access.
+        const unsigned writable = GUEST_READ | GUEST_WRITE;
+        if (fixed) {
+            error = host->map(space, target, new_size, writable, MM_REPLACE, NULL, 0);
+        } else {
+            int64_t placed = place(space, 0, space->low, space->high, new_size, writable, 0, NULL, 0);
+            error = placed < 0 ? (int)placed : 0;
+            destination = (uint64_t)placed;
+        }
+        if (!error) {
+            mm_copy_readable(memory, guest_memory_data(memory, destination), old,
+                             old_size < new_size ? old_size : new_size);
+            if (access != writable && (error = host->protect(space, destination, new_size, access)))
+                host->unmap(space, destination, new_size);
+        }
+        if (error && fixed) mm_record_unmap(memory, destination, new_size);
+    }
+    if (error) return error;
+    // The destination is recorded before the old range goes, so that the host sees it in use.
+    int64_t result = record_new(space, destination, new_size, permissions);
+    if (result < 0) return result;
+    if (!host->move)
+        error = keep ? host->map(space, old, old_size, access, MM_REPLACE, NULL, 0) : host->unmap(space, old, old_size);
+    if (!error && !keep) error = mm_record_unmap(memory, old, old_size);
+    return error ? error : result;
+}
+
+int64_t mm_remap(const MmSpace *space, const uint64_t args[6]) {
+    uint64_t old = args[0], flags = args[3], target = args[4];
+    GuestMemory *memory = space->memory;
+    uint64_t old_size, new_size;
+    int error = remap_arguments(memory->page_size, old, args[1], args[2], flags, target,
+                                LINUX_MREMAP_MAYMOVE | LINUX_MREMAP_FIXED | LINUX_MREMAP_DONTUNMAP,
+                                &old_size, &new_size);
+    if (error) return error;
+    size_t index;
+    if (!in_window(space, old, old_size) || stack_overlap(memory, old, old_size) ||
+        !mm_find_region(memory, old, &index))
+        return -LINUX_EFAULT;
+    int moves = (flags & (LINUX_MREMAP_FIXED | LINUX_MREMAP_DONTUNMAP)) != 0;
+    // Shrinking in place only unmaps the end, whatever mappings it spans, as on Linux.
+    if (!moves && new_size <= old_size) {
+        if (new_size < old_size) error = unmap_range(space, old + new_size, old_size - new_size);
+        return error ? error : (int64_t)old;
+    }
+    // Everything else needs one mapping.
+    GuestRegion region = memory->regions[index];
+    if (old_size > region.start.value + region.size - old) return -LINUX_EFAULT;
+    unsigned permissions = region.permissions;
+    if (moves && (flags & LINUX_MREMAP_FIXED) &&
+        (!in_window(space, target, new_size) || stack_overlap(memory, target, new_size)))
+        return -LINUX_EINVAL;
+    exec_invalidate(old, (size_t)old_size);
+    if (!moves) {
+        uint64_t tail = old + old_size, grow = new_size - old_size;
+        if (in_window(space, tail, grow) && mm_range_free(memory, tail, grow)) {
+            error = space->host->move ? space->host->move(space, old, old_size, old, new_size, 0)
+                                      : space->host->map(space, tail, grow, host_access(permissions), 0, NULL, 0);
+            if (!error) {
+                error = mm_record_map(memory, tail, grow, permissions);
+                if (!error) return (int64_t)old;
+                space->host->unmap(space, tail, grow);
+                return error;
+            }
+        }
+        if (!(flags & LINUX_MREMAP_MAYMOVE)) return -LINUX_ENOMEM;
+    }
+    return relocate(space, old, old_size, new_size, permissions, flags, target);
+}
+
+// Advice that changes what memory holds: the engine drops what it derived from it.
+static int discards(uint64_t advice) {
+    return advice == MADV_DONTNEED || advice == MADV_FREE || advice == MADV_REMOVE ||
+           advice == MADV_DONTNEED_LOCKED;
+}
+
+int mm_advise(const MmSpace *space, uint64_t start, uint64_t length, uint64_t advice) {
+    uint64_t mask = page_mask(space);
+    if ((start & mask) || length > UINT64_MAX - mask) return -LINUX_EINVAL;
+    uint64_t size = (length + mask) & ~mask;
+    if (size > UINT64_MAX - start) return -LINUX_EINVAL;
+    // 0 to 4 and 8 to 25 are the advice an unprivileged process may give.
+    if (advice > MADV_COLLAPSE || (advice > MADV_DONTNEED && advice < MADV_FREE)) return -LINUX_EINVAL;
+    if (!size) return 0;
+    if (!mapped(space, start, size)) return -LINUX_ENOMEM;
+    if (discards(advice)) exec_invalidate(start, (size_t)size);
+    return space->host->advise(space, start, size, advice);
+}
+
+int mm_mincore(const MmSpace *space, uint64_t start, uint64_t length, uint64_t vector) {
+    const GuestMemory *memory = space->memory;
+    uint64_t mask = page_mask(space);
+    if (start & mask) return -LINUX_EINVAL;
+    if (length > UINT64_MAX - mask) return -LINUX_ENOMEM;
+    uint64_t size = (length + mask) & ~mask, pages = size / memory->page_size;
+    if (!pages) return 0;
+    if (!mapped(space, start, size)) return -LINUX_ENOMEM;
+    if (guest_memory_prefix(memory, (GuestAddress){vector}, (size_t)pages, GUEST_WRITE) != pages)
+        return -LINUX_EFAULT;
+    memset(guest_memory_data(memory, vector), 1, (size_t)pages);
+    return 0;
+}
+
+uint64_t mm_brk(const MmSpace *space, uint64_t start, uint64_t *brk, uint64_t request) {
+    uint64_t mask = page_mask(space);
+    if (!start || request < start || request > UINT64_MAX - mask) return *brk;
+    uint64_t current_end = (*brk + mask) & ~mask, wanted_end = (request + mask) & ~mask;
+    if (wanted_end > current_end) {
+        uint64_t size = wanted_end - current_end;
+        if (!in_window(space, current_end, size) || !mm_range_free(space->memory, current_end, size))
+            return *brk;
+        const unsigned permissions = GUEST_READ | GUEST_WRITE | GUEST_ANONYMOUS;
+        if (space->host->map(space, current_end, size, host_access(permissions), 0, NULL, 0) ||
+            record_new(space, current_end, size, permissions) < 0)
+            return *brk;
+    } else if (wanted_end < current_end && unmap_range(space, wanted_end, current_end - wanted_end)) {
+        return *brk;
+    }
+    *brk = request;
+    return request;
 }
