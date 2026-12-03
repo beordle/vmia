@@ -369,6 +369,7 @@ static int local_bind_or_connect(const GuestSockets *sockets, SocketObject *obje
 
 static int poll_handle(NativeSocket handle, short events, int timeout, short *returned) {
     NativePoll query = {.fd = handle, .events = events};
+    *returned = 0;
     if (poll_socket(&query, 1, timeout) < 0) return -linux_error(net_error());
     *returned = query.revents;
     return 0;
@@ -687,6 +688,23 @@ static int accept_guest(const GuestSockets *sockets, GuestFdResource resource, c
     return fd;
 }
 
+#ifndef _WIN32
+// The effective ids of the peer of a connected Unix socket. getpeereid is the BSD interface;
+// Linux reports the same through SO_PEERCRED.
+static int peer_ids(NativeSocket handle, uid_t *uid, gid_t *gid) {
+#ifdef SO_PEERCRED
+    struct ucred peer;
+    socklen_t size = sizeof(peer);
+    if (getsockopt(handle, SOL_SOCKET, SO_PEERCRED, &peer, &size)) return -1;
+    *uid = peer.uid;
+    *gid = peer.gid;
+    return 0;
+#else
+    return getpeereid(handle, uid, gid);
+#endif
+}
+#endif
+
 static int socket_option(const GuestSockets *sockets, SocketObject *socket, const uint64_t args[6], int reading) {
     NativeSocket handle = socket->handle;
 #ifndef _WIN32
@@ -701,7 +719,7 @@ static int socket_option(const GuestSockets *sockets, SocketObject *socket, cons
             credentials.pid = socket->pair_creator;
             credentials.uid = GUEST_DEFAULT_UID;
             credentials.gid = GUEST_DEFAULT_GID;
-        } else if (!getpeereid(handle, &uid, &gid)) {
+        } else if (!peer_ids(handle, &uid, &gid)) {
             // Pathname connections use the broker on the host, so the native
             // peer PID is not a stable guest identity. PID 0 denotes unmapped.
             credentials.uid = uid == geteuid() ? GUEST_DEFAULT_UID : 65534;

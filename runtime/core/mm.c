@@ -1,6 +1,7 @@
 #include "mm.h"
 #include "errno_map.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 int mm_find_region(const GuestMemory *memory, uint64_t addr, size_t *out_index) {
@@ -81,5 +82,73 @@ void mm_copy_readable(const GuestMemory *memory, void *dst_host, uint64_t src_gu
         uint64_t from = rl > src_guest ? rl : src_guest;
         uint64_t to = rh < end ? rh : end;
         memcpy(dst + (from - src_guest), guest_memory_data(memory, from), (size_t)(to - from));
+    }
+}
+
+enum { RECORD_MAP, RECORD_UNMAP, RECORD_PROTECT };
+
+// Rebuilds the region list with [start, end) changed by `mode`. A region that straddles a bound
+// splits in two, so the new list has at most two more entries than the old one.
+static int record(GuestMemory *memory, uint64_t start, uint64_t size, int mode, unsigned bits) {
+    if (!size || size > UINT64_MAX - start) return -LINUX_EINVAL;
+    uint64_t end = start + size;
+    size_t count = memory->region_count;
+    if (count > SIZE_MAX / sizeof(GuestRegion) - 3) return -LINUX_ENOMEM;
+    GuestRegion *updated = malloc((count + 3) * sizeof(*updated));
+    if (!updated) return -LINUX_ENOMEM;
+    const unsigned access = GUEST_READ | GUEST_WRITE | GUEST_EXEC;
+    size_t used = 0;
+    for (size_t i = 0; i < count; ++i) {
+        GuestRegion r = memory->regions[i];
+        uint64_t low = r.start.value, high = low + r.size;
+        if (low >= end || high <= start) {
+            updated[used++] = r;
+            continue;
+        }
+        uint64_t from = low > start ? low : start, to = high < end ? high : end;
+        if (low < from) updated[used++] = (GuestRegion){{low}, from - low, r.permissions};
+        if (mode == RECORD_PROTECT)
+            updated[used++] = (GuestRegion){{from}, to - from, (r.permissions & ~access) | (bits & access)};
+        if (high > to) updated[used++] = (GuestRegion){{to}, high - to, r.permissions};
+    }
+    if (mode == RECORD_MAP) updated[used++] = (GuestRegion){{start}, size, bits};
+    free(memory->regions);
+    memory->regions = updated;
+    memory->region_count = used;
+    return 0;
+}
+
+int mm_record_map(GuestMemory *memory, uint64_t start, uint64_t size, unsigned permissions) {
+    return record(memory, start, size, RECORD_MAP, permissions);
+}
+
+int mm_record_unmap(GuestMemory *memory, uint64_t start, uint64_t size) {
+    return record(memory, start, size, RECORD_UNMAP, 0);
+}
+
+int mm_record_protect(GuestMemory *memory, uint64_t start, uint64_t size, unsigned access) {
+    return record(memory, start, size, RECORD_PROTECT, access);
+}
+
+static int overlaps(GuestRegion region, uint64_t start, uint64_t end) {
+    return region.size && region.start.value < end && region.start.value + region.size > start;
+}
+
+uint64_t mm_find_free(const GuestMemory *memory, uint64_t low, uint64_t high, uint64_t size) {
+    if (!size || high < low || size > high - low) return 0;
+    uint64_t candidate = high - size;
+    for (;;) {
+        // Move below the lowest mapping that overlaps the candidate; every step lowers it.
+        uint64_t limit = candidate + size;
+        uint64_t lowest = limit;
+        if (overlaps(memory->stack, candidate, limit)) lowest = memory->stack.start.value;
+        for (size_t i = 0; i < memory->region_count; ++i)
+            if (overlaps(memory->regions[i], candidate, limit) && memory->regions[i].start.value < lowest)
+                lowest = memory->regions[i].start.value;
+        if (lowest == limit) return candidate;
+        uint64_t mask = memory->page_size - 1;
+        lowest &= ~mask;
+        if (lowest < low || lowest - low < size) return 0;
+        candidate = lowest - size;
     }
 }

@@ -30,4 +30,24 @@ int mm_validate_mremap(const GuestMemory *memory,
 // Unreadable (PROT_NONE) sub-ranges are left zeroed.
 void mm_copy_readable(const GuestMemory *memory, void *dst_host, uint64_t src_guest, uint64_t bytes);
 
+// Region bookkeeping for hosts that map guest memory at guest addresses. The host changes its
+// own mappings first and then records the result. Ranges are page aligned. Each call returns 0,
+// or a negative Linux errno with the region list unchanged: -LINUX_EINVAL for an empty or
+// wrapping range, -LINUX_ENOMEM when the list cannot grow. The guest stack
+// (GuestMemory.stack) is not part of the list and is never changed.
+//
+// mm_record_map: [start, start + size) now holds one mapping with `permissions`; whatever the
+// list had there is replaced.
+int mm_record_map(GuestMemory *memory, uint64_t start, uint64_t size, unsigned permissions);
+// mm_record_unmap: nothing is mapped in [start, start + size) any more.
+int mm_record_unmap(GuestMemory *memory, uint64_t start, uint64_t size);
+// mm_record_protect: the tracked bytes of [start, start + size) now have the access bits
+// `access` (GUEST_READ | GUEST_WRITE | GUEST_EXEC); each region keeps its other flags.
+int mm_record_protect(GuestMemory *memory, uint64_t start, uint64_t size, unsigned access);
+
+// The highest address A in [low, high - size] such that [A, A + size) is free (mm_range_free)
+// and A is a multiple of the page size, or 0 when there is none. low (nonzero), high and size
+// are page aligned.
+uint64_t mm_find_free(const GuestMemory *memory, uint64_t low, uint64_t high, uint64_t size);
+
 #endif

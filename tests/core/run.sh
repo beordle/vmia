@@ -24,9 +24,8 @@ out=$(CDPATH= cd -- "$out" && pwd)
 . "$runtime/tools/sources.sh"
 
 # core/ files left out of the library, with the reason. Everything else in core/ is in it.
-#   socket.c   calls BSD-only host APIs until stage 6.1
 #   wayland.c  is the host-side display server, not kernel code (moves out in stage 8.1)
-excluded='socket.c wayland.c'
+excluded='wayland.c'
 
 # shellcheck disable=SC2046 # "-I DIR" pairs; paths contain no spaces
 # shellcheck disable=SC2086 # CFLAGS is a list of words
