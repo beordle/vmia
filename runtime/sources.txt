@@ -118,7 +118,6 @@ macos/rootfs_ipc.c
 macos/local_namespace.c
 macos/instance_jobs.c
 macos/tty_mode.c
-core/job_control.c
 macos/ipc.c
 host/posix/host_file.c
 host/posix/dir_fs.c
