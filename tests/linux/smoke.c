@@ -1606,10 +1606,16 @@ static void check_signals(void) {
     sigprocmask(SIG_SETMASK, &mask, NULL);
     signal(SIGCHLD, SIG_DFL);
     signal(SIGUSR1, SIG_DFL);
+    char what[160];
+    snprintf(what, sizeof(what),
+             "an ignored signal sent while blocked was lost: child %d sent %d, took %d (code %d, pid %d) and %d "
+             "(code %d, pid %d), reaped %d",
+             (int)pid, sends, first_signal, first_info.si_code, (int)first_info.si_pid, second_signal,
+             second_info.si_code, (int)second_info.si_pid, reaped);
     report("signal-ignored-blocked",
            pid > 0 && sends && first_signal == SIGUSR1 && first_info.si_code == SI_USER && first_info.si_pid == pid &&
                second_signal == SIGCHLD && second_info.si_code == SI_USER && second_info.si_pid == pid && reaped,
-           "an ignored signal sent while blocked was lost");
+           what);
     signal(SIGUSR1, SIG_DFL);
     signal(SIGUSR2, SIG_DFL);
 }

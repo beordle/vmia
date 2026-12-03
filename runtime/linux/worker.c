@@ -134,14 +134,16 @@ enum {
     ARCH_SET_FS = 0x1002,
     ARCH_GET_FS = 0x1003,
     EXIT_WORKER_FAILURE = 125,
-    // A signal with the kernel's own siginfo (a code above 0: signal-driven I/O's, core/fasync.h,
-    // and the process table's SI_KERNEL, send_kernel_signal) goes to another host process, or
-    // another thread, as SI_QUEUE, which the host lets a process queue, with KERNEL_CODE_NOTICE,
-    // the code and whether it is for one thread in si_errno. One encoding, read by guest_record.
-    KERNEL_CODE_NOTICE = 0x4b430000,
-    KERNEL_CODE_MASK = 0x1ff,
-    KERNEL_CODE_VALUE = 0xff,
-    KERNEL_CODE_THREAD = 0x100,
+    // Every signal a worker sends a worker (queue_guest_signal) carries the guest's own siginfo:
+    // Linux's layout with the guest's pid and uid, fixed by its sender when it sends, as Linux's
+    // is. The host queues a signal for another process only with a negative si_code, so it goes
+    // as SI_QUEUE, and si_errno holds GUEST_SIGINFO_TAG in its upper half, the guest's code
+    // (biased, for the negative ones) and whether it is for one thread. guest_record undoes it.
+    GUEST_SIGINFO_TAG = 0x4b43,
+    GUEST_SIGINFO_TAG_SHIFT = 16,
+    GUEST_SIGINFO_CODE = 0xfff,
+    GUEST_SIGINFO_BIAS = 0x800,
+    GUEST_SIGINFO_THREAD = 0x1000,
 };
 // The guest's window is [GUEST_BASE, MM_ARENA_END): core/mm.h's arena, where the guest's memory
 // goes unless it names an address, and below it room for fixed-address programs and MAP_FIXED.
@@ -383,37 +385,24 @@ static int terminal_signal(int signal) {
 
 // The guest's siginfo of host signal `signal` with `info`, and whether it is for one thread.
 static LinuxSignalfdSiginfo guest_record(int signal, const siginfo_t *info, int *to_thread) {
-    // A SIGCHLD the process table sent (notify_parent) carries the table's own siginfo, with the
-    // guest's pid; its code travels in si_errno, since only a negative si_code can be queued.
-    int notice = signal == SIGCHLD && info->si_code == SI_QUEUE && info->si_errno >= CLD_EXITED &&
-                 info->si_errno <= CLD_CONTINUED;
-    // So does the kernel's own code of a signal another worker sent for signal-driven I/O
-    // (send_signal), past KERNEL_CODE_NOTICE.
-    int kernel_code = info->si_code == SI_QUEUE && (info->si_errno & ~KERNEL_CODE_MASK) == KERNEL_CODE_NOTICE;
-    // The host's siginfo is Linux's: its fields go over as they are, but for the sender's pid,
-    // which is the guest's (0 for a process outside the instance).
-    int sent = !notice && !kernel_code && names_sender(signal, info->si_code);
-    LinuxSignalfdSiginfo record = {
-        .ssi_signo = (uint32_t)signal,
-        .ssi_errno = notice || kernel_code ? 0 : info->si_errno,
-        .ssi_code = notice ? info->si_errno : kernel_code ? info->si_errno & KERNEL_CODE_VALUE : info->si_code,
-        .ssi_pid = sent ? (uint32_t)kernel_ptable_pid_of_host(processes(), info->si_pid) : (uint32_t)info->si_pid,
-        .ssi_uid = info->si_uid,
-        .ssi_status = info->si_status,
-        .ssi_utime = (uint64_t)info->si_utime,
-        .ssi_stime = (uint64_t)info->si_stime,
-        .ssi_ptr = (uint64_t)(uintptr_t)info->si_value.sival_ptr,
-        .ssi_int = info->si_value.sival_int,
-        .ssi_tid = (uint32_t)info->si_timerid,
-        .ssi_overrun = (uint32_t)info->si_overrun,
-    };
-    if (kernel_code) { // signal-driven I/O's siginfo (core/fasync.h)
-        record.ssi_fd = info->si_fd;
-        record.ssi_band = (uint32_t)info->si_band;
-        record.ssi_pid = 0;
-        record.ssi_uid = 0;
+    LinuxSigInfo raw; // the host's siginfo_t is Linux's
+    memcpy(&raw, info, sizeof(raw));
+    LinuxSignalfdSiginfo record;
+    uint32_t word = (uint32_t)raw.error;
+    if (raw.code == SI_QUEUE && word >> GUEST_SIGINFO_TAG_SHIFT == GUEST_SIGINFO_TAG) {
+        // A worker's (queue_guest_signal): the guest's siginfo as its sender gave it.
+        raw.code = (int32_t)(word & GUEST_SIGINFO_CODE) - GUEST_SIGINFO_BIAS;
+        raw.error = 0;
+        kernel_siginfo_decode(&raw, &record);
+        *to_thread = (word & GUEST_SIGINFO_THREAD) != 0;
+        return record;
     }
-    *to_thread = info->si_code == SI_TKILL || (kernel_code && (info->si_errno & KERNEL_CODE_THREAD));
+    // The host kernel's, or a process's outside the instance: Linux's siginfo, but for the
+    // sender's pid, a host pid, which is the guest's (0 for a process outside the instance).
+    kernel_siginfo_decode(&raw, &record);
+    if (names_sender(signal, info->si_code))
+        record.ssi_pid = (uint32_t)kernel_ptable_pid_of_host(processes(), info->si_pid);
+    *to_thread = info->si_code == SI_TKILL;
     return record;
 }
 
@@ -536,31 +525,26 @@ static void interrupt_task(KernelTask *task) { worker.engine->kick(&task_thread(
 
 static const HostThread host_thread = {
     .wait_signal = wait_signal, .signal_posted = signal_posted, .interrupt = interrupt_task};
-// The host's kill, tkill, tgkill, rt_sigqueueinfo and rt_tgsigqueueinfo: the receiver's
-// dispositions route the signal (route_signal), this process's included.
+// Queues the guest's signal `info` for host process `target`, or for its thread `target` of
+// process `group` (GUEST_SIGINFO_TAG). Every guest signal one worker sends a worker goes this way.
+static long queue_guest_signal(HostSignalTarget kind, pid_t target, pid_t group, const LinuxSignalfdSiginfo *info) {
+    LinuxSigInfo queued;
+    kernel_siginfo_encode(info, &queued);
+    queued.code = SI_QUEUE;
+    queued.error = (int32_t)((uint32_t)GUEST_SIGINFO_TAG << GUEST_SIGINFO_TAG_SHIFT | ((uint32_t)(info->ssi_code + GUEST_SIGINFO_BIAS) & GUEST_SIGINFO_CODE) |
+                             (kind == HOST_SIGNAL_THREAD ? GUEST_SIGINFO_THREAD : 0));
+    int signal = (int)info->ssi_signo;
+    if (kind == HOST_SIGNAL_PROCESS) return syscall(SYS_rt_sigqueueinfo, target, signal, &queued);
+    return syscall(SYS_rt_tgsigqueueinfo, group ? group : getpid(), target, signal, &queued);
+}
+
+// The host's side of kill, tkill, tgkill, rt_sigqueueinfo and rt_tgsigqueueinfo: the guest's
+// siginfo, with the sender's guest pid and uid, to the receiver's host identity; its dispositions
+// route the signal (route_signal), this process's included.
 static int64_t send_signal(KernelTask *sender, HostSignalTarget kind, int32_t target, int32_t group,
                            const LinuxSignalfdSiginfo *info) {
     (void)sender;
-    int signal = (int)info->ssi_signo;
-    LinuxSigInfo queued;
-    kernel_siginfo_encode(info, &queued); // the host's siginfo_t is Linux's
-    // rt_sigqueueinfo passes the sender's pid on as it is, and the receiver reads it as a host pid
-    // (catch_signal): the guest pid goes as its host process, 0 for none.
-    KernelPidRecord sender_record;
-    if (names_sender(signal, info->ssi_code))
-        queued.queue.pid = info->ssi_pid && !kernel_ptable_get(processes(), (int32_t)info->ssi_pid, &sender_record)
-                               ? (int32_t)sender_record.host : 0;
-    if (info->ssi_code > 0 && info->ssi_code <= KERNEL_CODE_VALUE) {
-        queued.code = SI_QUEUE;
-        queued.error = KERNEL_CODE_NOTICE | info->ssi_code | (kind == HOST_SIGNAL_THREAD ? KERNEL_CODE_THREAD : 0);
-    }
-    long result;
-    if (info->ssi_code == LINUX_SI_USER) result = kill(target, signal);
-    else if (info->ssi_code == LINUX_SI_TKILL) result = group ? syscall(SYS_tgkill, group, target, signal) :
-                                                               syscall(SYS_tkill, target, signal);
-    else if (kind == HOST_SIGNAL_PROCESS) result = syscall(SYS_rt_sigqueueinfo, target, signal, &queued);
-    else result = syscall(SYS_rt_tgsigqueueinfo, group, target, signal, &queued);
-    return host_result(result);
+    return host_result(queue_guest_signal(kind, target, group, info));
 }
 
 static const HostProc host_proc = {
@@ -733,17 +717,9 @@ static void notify_parent(void *context, const KernelPidNotice *notice) {
     (void)context;
     syscall(SYS_futex, (uint32_t *)notice->events, FUTEX_WAKE, INT_MAX, NULL, NULL, 0);
     if (!notice->signal || notice->host == getpid() || notice->host <= 0) return;
-    siginfo_t info;
-    memset(&info, 0, sizeof(info));
-    info.si_signo = notice->signal;
-    info.si_code = SI_QUEUE;
-    info.si_errno = notice->info.ssi_code;
-    info.si_pid = (pid_t)notice->info.ssi_pid;
-    info.si_uid = notice->info.ssi_uid;
-    info.si_status = notice->info.ssi_status;
-    info.si_utime = (clock_t)notice->info.ssi_utime;
-    info.si_stime = (clock_t)notice->info.ssi_stime;
-    syscall(SYS_rt_sigqueueinfo, (pid_t)notice->host, notice->signal, &info);
+    LinuxSignalfdSiginfo info = notice->info;
+    info.ssi_signo = (uint32_t)notice->signal;
+    queue_guest_signal(HOST_SIGNAL_PROCESS, (pid_t)notice->host, 0, &info);
 }
 
 // This worker's host children, reaped as they end, stop or continue: what the table learns from
@@ -848,12 +824,8 @@ static pid_t fork_child(KernelTask *task, int32_t pid) {
 // nobody. Called by the workers and the broker alike.
 static void send_kernel_signal(void *context, int64_t host, int signal) {
     (void)context;
-    siginfo_t info;
-    memset(&info, 0, sizeof(info));
-    info.si_signo = signal;
-    info.si_code = SI_QUEUE;
-    info.si_errno = KERNEL_CODE_NOTICE | SI_KERNEL; // read back as SI_KERNEL (guest_record)
-    syscall(SYS_rt_sigqueueinfo, (pid_t)host, signal, &info);
+    LinuxSignalfdSiginfo info = {.ssi_signo = (uint32_t)signal, .ssi_code = SI_KERNEL};
+    queue_guest_signal(HOST_SIGNAL_PROCESS, (pid_t)host, 0, &info);
 }
 
 static const KernelProcessTableHost table_host = {
