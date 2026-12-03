@@ -76,12 +76,11 @@ static void test_links_across_mounts(void) {
     CHECK_EQ(access_path("/etc/link", 4), 0);
 
     // execve's loading follows links too.
-    unsigned char *data;
-    size_t size;
+    KernelFileBytes bytes;
     CHECK_EQ(symlink_at("/data/file", "/prog"), 0);
-    CHECK_EQ(kernel_files_load(&files, "/prog", &data, &size, NULL), 0);
-    CHECK(size == 4 && !memcmp(data, "data", 4));
-    free(data);
+    CHECK_EQ(kernel_files_load(&files, "/prog", &bytes, NULL), 0);
+    CHECK(bytes.size == 4 && !memcmp(bytes.data, "data", 4));
+    kernel_file_bytes_release(&bytes);
 }
 
 static void test_last_component(void) {
