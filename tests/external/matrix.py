@@ -14,6 +14,10 @@ work directory, keyed by the case's binary, its arguments, the kernel release an
 
 writes summary.json and summary.md from the result files of every suite and cell.
 
+    python3 tests/external/matrix.py oracle RESULTS_DIR/<suite>/<arch>-linux-native.json
+
+writes the committed oracle, <suite>/oracle/<arch>.txt, from a native result file.
+
 Exit status: 0 everything as expected, 1 a regression, an unexpected pass or a stale expectation,
 2 a setup error.
 """
@@ -238,6 +242,43 @@ def batches(bridge, cases):
     return groups
 
 
+# The committed oracle ------------------------------------------------------------------------------
+# tests/external/<suite>/oracle/<arch>.txt: the native results of the last baseline, for hosts that
+# cannot run the oracle (macOS, Windows) and for --oracle committed. A line per case that does not
+# pass natively, or that takes ORACLE_SLOW seconds or more: '<status> <seconds> <case id>'. Every
+# other case passed in under ORACLE_SLOW seconds. A local native run, when the host can do one, is
+# still the oracle by default: the host kernel decides some cases.
+
+ORACLE_SLOW = 2.0
+
+
+def oracle_path(suite, arch):
+    return EXTERNAL / suite / 'oracle' / f'{arch}.txt'
+
+
+def write_oracle(path, records):
+    lines = [f'# Native results of {path.parent.parent.name} on {path.stem} (tests/external/matrix.py, "The committed',
+             f'# oracle"), {platform.system()} {platform.release()}, uid {backends.drop_privileges() or os.geteuid()}.',
+             f'# Cases not listed passed in under {ORACLE_SLOW:g} s. Rewritten by suite.py --update-expectations.']
+    for record in sorted(records, key=lambda record: record['id']):
+        if record['status'] != 'pass' or record.get('duration', 0.0) >= ORACLE_SLOW:
+            lines.append(f'{record["status"]} {record.get("duration", 0.0):.1f} {record["id"]}')
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text('\n'.join(lines) + '\n')
+
+
+def read_oracle(path, cases):
+    if not path.is_file():
+        raise SetupError(f'no committed native results ({path.relative_to(REPOSITORY)})')
+    listed = {}
+    for line in path.read_text().splitlines():
+        if line.strip() and not line.startswith('#'):
+            status, seconds, case_id = line.split(' ', 2)
+            listed[case_id] = {'status': status, 'duration': float(seconds)}
+    return {case.id: {'id': case.id, 'family': case.family, **listed.get(case.id, {'status': 'pass', 'duration': ORACLE_SLOW})}
+            for case in cases}
+
+
 def judge(status, native, entry):
     """The verdict for a cell's result, given the native one and the expectation entry."""
     if native != 'pass':
@@ -325,6 +366,9 @@ class Run:
 
     def oracle(self, arch, cases, out, stage, cells):
         """Native results {case id: record}, from --oracle, the cache, or a run."""
+        committed = oracle_path(self.bridge.name, arch)
+        if self.args.oracle == 'committed':
+            return read_oracle(committed, cases)
         if self.args.oracle:
             report = json.loads(Path(self.args.oracle).read_text())
             return {record['id']: record for record in report['cases']}
@@ -333,7 +377,10 @@ class Run:
         try:
             backend.available()
         except backends.BackendUnavailable as error:
-            raise SetupError(f'{error}; give the native results with --oracle') from None
+            if not committed.is_file():
+                raise SetupError(f'{error}; give the native results with --oracle') from None
+            self.log(f'{error}; the native results are the committed ones ({committed.relative_to(REPOSITORY)})')
+            return read_oracle(committed, cases)
         backend.prepare(stage.root)
         cache = NativeCache(self.work / 'native' / f'{self.bridge.name}-{arch}.json')
         records, pending = {}, []
@@ -355,6 +402,9 @@ class Run:
             record['native'] = record['status']
             record['verdict'] = 'pass' if record['status'] == 'pass' else 'invalid'
         self.write(cell, backend, [records[case.id] for case in cases], 0)
+        if self.args.update_expectations and not self.filtered:
+            write_oracle(committed, records.values())
+            self.log(f'{cell.id}: {committed.relative_to(REPOSITORY)} rewritten')
         return records
 
     def run_cases(self, backend, stage, out, cases, natives=None):
@@ -592,7 +642,8 @@ def parser():
     result.add_argument('--repeat', type=int, default=1)
     result.add_argument('--update-expectations', action='store_true',
                         help="rewrite each cell's expectation file from this run")
-    result.add_argument('--oracle', help='native results from this result JSON instead of running them')
+    result.add_argument('--oracle', help="native results from this result JSON instead of running them, or "
+                                         "'committed': those of <suite>/oracle/<arch>.txt")
     result.add_argument('--zig', default=os.environ.get('ZIG', 'zig'))
     result.add_argument('--build-only', action='store_true', help='build, and run nothing')
     return result
@@ -611,6 +662,13 @@ def stop(number, frame):
 
 
 def main(argv):
+    if argv[:1] == ['oracle']:
+        if len(argv) != 2:
+            print('usage: matrix.py oracle RESULTS_DIR/<suite>/<arch>-linux-native.json', file=sys.stderr)
+            return 2
+        report = json.loads(Path(argv[1]).read_text())
+        write_oracle(oracle_path(report['suite'], report['cell']['arch']), report['cases'])
+        return 0
     if argv[:1] == ['summary']:
         if len(argv) != 3:
             print('usage: matrix.py summary RESULTS_DIR OUT_DIR', file=sys.stderr)

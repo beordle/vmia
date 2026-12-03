@@ -690,6 +690,14 @@ What the implementation settled:
   14,000 gVisor cases takes hours. LTP cases always run alone.
 - **Native cache.** `WORK/native/<suite>-<arch>.json`, keyed per case by the binary's digest, the
   invocation in a fixed layout, the kernel release and the uid.
+- **Committed oracle.** `<suite>/oracle/<arch>.txt` holds the native results of the last full
+  baseline: a line `<status> <seconds> <case id>` per case that does not pass natively or takes 2 s
+  or more; every other case passed quickly. `--update-expectations` on a full run rewrites it
+  (`matrix.py oracle NATIVE_JSON` writes it from a stored result). A host that cannot run the
+  native cell (macOS, Windows, a container without the right architecture) uses it instead of
+  failing, and `--oracle committed` uses it anywhere, so no native run is needed. On a Linux host
+  of the architecture the local native run stays the default oracle, since the host kernel decides
+  some cases.
 - **Vendored files.** In a git checkout, a tree's digest covers the files git does not ignore:
   LTP's `configure` writes `include/lapi/syscalls.h` into its own source tree, which LTP's
   `.gitignore` lists, and that build product must not make `import.py --check` fail.
