@@ -15,11 +15,11 @@
 #include "../core/vdso.h"
 #include "../engine/shadow/aarch64.h"
 #include "fd_events.h"
+#include "host_file.h"
 #include "host_pipe.h"
 #include "memory.h"
 #include "rootfs.h"
 #include "signals.h"
-#include "stream.h"
 #include "threads.h"
 #include "win_hal.h"
 
@@ -354,17 +354,34 @@ static const KernelBlockHooks win_arm64_hooks = {
     .ctx                 = NULL,
 };
 
+// A transfer of an open file with KernelFileOps, such as a Windows file (host_file.h), which drops
+// the locks itself while it waits.
+static int64_t file_transfer(const void *context, GuestFdResource resource, void *buffer, size_t size,
+                             int writing) {
+    return writing ? kernel_file_write(resource, buffer, size, context) : kernel_file_read(resource, buffer, size, context);
+}
+
+// F_GETFL and F_SETFL of a Windows file, of which only O_NONBLOCK changes; other commands are EINVAL.
+static int64_t file_fcntl(const GuestFdResource *resource, unsigned command, uint64_t value) {
+    enum { F_GETFL = 3, F_SETFL = 4 };
+    int flags = resource->ops->get_flags(resource->metadata);
+    if (command == F_GETFL) return flags;
+    if (command != F_SETFL) return -LINUX_EINVAL;
+    return resource->ops->set_flags(resource->metadata,
+                                    ((unsigned)flags & ~KOPEN_NONBLOCK) | ((unsigned)value & KOPEN_NONBLOCK));
+}
+
 static int64_t win_rw(GuestFdResource resource, GuestAddress start, size_t size, int writing) {
     if (windows_events_is_virtual(resource))
         return windows_events_io(resource, start, size, writing, &win_engine.memory);
     if (windows_rootfs_is_file(resource))
         return writing ? -9 : windows_rootfs_read(resource, guest_memory_data(&win_engine.memory, start.value), size);
-    return windows_stream_rw(&win_engine.memory, resource, start, size, writing, &win_arm64_hooks);
+    return guest_stream_rw(&win_engine.memory, resource, start, size, writing, file_transfer, &win_arm64_hooks);
 }
 
 static int64_t win_writev(GuestFdResource resource, const GuestIOVec *vectors, size_t count) {
-    if (windows_stream_is(resource))
-        return windows_stream_writev(&win_engine.memory, resource, vectors, count, &win_arm64_hooks);
+    if (windows_file_handle(&resource))
+        return guest_stream_writev(&win_engine.memory, resource, vectors, count, file_transfer, &win_arm64_hooks);
     int64_t total = 0;
     for (size_t i = 0; i < count; ++i) {
         if (!vectors[i].length) continue;
@@ -377,8 +394,8 @@ static int64_t win_writev(GuestFdResource resource, const GuestIOVec *vectors, s
 }
 
 static int64_t win_readv(GuestFdResource resource, const GuestIOVec *vectors, size_t count) {
-    if (windows_stream_is(resource))
-        return windows_stream_readv(&win_engine.memory, resource, vectors, count, &win_arm64_hooks);
+    if (windows_file_handle(&resource))
+        return guest_stream_readv(&win_engine.memory, resource, vectors, count, file_transfer, &win_arm64_hooks);
     int64_t total = 0;
     for (size_t i = 0; i < count; ++i) {
         if (!vectors[i].length) continue;
@@ -420,7 +437,7 @@ static int64_t win_operation(KernelTask *task, GuestOperation op, const uint64_t
         int fds[2];
         if (guest_memory_prefix(&win_engine.memory, (GuestAddress){args[0]}, sizeof(fds), GUEST_WRITE) != sizeof(fds))
             return -LINUX_EFAULT;
-        int err = windows_pipe_create(&win_engine.files, args[1], fds);
+        int err = windows_pipe_create(&win_engine.files, args[1], &win_arm64_hooks, fds);
         if (err) return err;
         memcpy(guest_memory_data(&win_engine.memory, args[0]), fds, sizeof(fds));
         return 0;
@@ -448,7 +465,7 @@ static int64_t win_operation(KernelTask *task, GuestOperation op, const uint64_t
     case GUEST_FCNTL: {
         const GuestFdResource *fd = guest_fd_get(&win_engine.files, (int)(uint32_t)args[0]);
         if (fd && windows_events_is_virtual(*fd)) return windows_kernel_fd_fcntl(*fd, (unsigned)args[1], args[2]);
-        return fd && windows_stream_is(*fd) ? windows_stream_fcntl(*fd, (unsigned)args[1], args[2]) : -LINUX_EINVAL;
+        return fd && windows_file_handle(fd) ? file_fcntl(fd, (unsigned)args[1], args[2]) : -LINUX_EINVAL;
     }
     case GUEST_IOCTL: {
         const GuestFdResource *fd = guest_fd_get(&win_engine.files, (int)(uint32_t)args[0]);
@@ -646,7 +663,7 @@ int main(int argc, char **argv) {
     kernel_futex_init(&win_engine.futex);
     guest_fd_table_init(&win_engine.files);
     windows_events_init_hooks(&win_engine.files, win_arm64_hooks);
-    if (windows_streams_install_standard(&win_engine.files)) {
+    if (windows_files_install_standard(&win_engine.files, &win_arm64_hooks)) {
         fprintf(stderr, "cannot duplicate worker standard streams\n");
         return 125;
     }

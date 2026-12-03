@@ -1,0 +1,255 @@
+// The NT native calls and conversions windows/host_file.c and windows/dir_fs.c share (nt.h).
+
+#include "nt.h"
+#include "../core/abi_wire.h"
+#include "../core/errno_map.h"
+#include "../core/fs.h"
+#include "../core/guest.h"
+#include "../core/namecodec.h"
+
+#include <string.h>
+
+typedef struct {
+    USHORT Length;
+    USHORT MaximumLength;
+    PWSTR Buffer;
+} NtUnicodeString;
+
+typedef struct {
+    ULONG Length;
+    HANDLE RootDirectory;
+    NtUnicodeString *ObjectName;
+    ULONG Attributes;
+    PVOID SecurityDescriptor;
+    PVOID SecurityQualityOfService;
+} NtObjectAttributes;
+
+typedef struct {
+    union {
+        NtStatus Status;
+        PVOID Pointer;
+    };
+    ULONG_PTR Information;
+} NtIoStatusBlock;
+
+typedef NtStatus(NTAPI *NtCreateFileCall)(HANDLE *, ACCESS_MASK, NtObjectAttributes *, NtIoStatusBlock *,
+                                          LARGE_INTEGER *, ULONG, ULONG, ULONG, ULONG, PVOID, ULONG);
+typedef NtStatus(NTAPI *NtSetInformationFileCall)(HANDLE, NtIoStatusBlock *, PVOID, ULONG, ULONG);
+typedef NtStatus(NTAPI *NtQueryVolumeInformationFileCall)(HANDLE, NtIoStatusBlock *, PVOID, ULONG, ULONG);
+typedef ULONG(NTAPI *RtlNtStatusToDosErrorCall)(NtStatus);
+
+static struct {
+    NtCreateFileCall create;
+    NtSetInformationFileCall set_information;
+    NtQueryVolumeInformationFileCall query_volume;
+    RtlNtStatusToDosErrorCall to_win32;
+} ntdll;
+
+static BOOL CALLBACK resolve(INIT_ONCE *once, void *parameter, void **context) {
+    (void)once, (void)parameter, (void)context;
+    HMODULE module = GetModuleHandleW(L"ntdll.dll");
+    if (!module) return FALSE;
+    ntdll.create = (NtCreateFileCall)(void *)GetProcAddress(module, "NtCreateFile");
+    ntdll.set_information = (NtSetInformationFileCall)(void *)GetProcAddress(module, "NtSetInformationFile");
+    ntdll.query_volume =
+        (NtQueryVolumeInformationFileCall)(void *)GetProcAddress(module, "NtQueryVolumeInformationFile");
+    ntdll.to_win32 = (RtlNtStatusToDosErrorCall)(void *)GetProcAddress(module, "RtlNtStatusToDosError");
+    return ntdll.create && ntdll.set_information && ntdll.query_volume && ntdll.to_win32;
+}
+
+enum {
+    STATUS_NOT_IMPLEMENTED_ = (NtStatus)0xC0000002,
+    STATUS_INVALID_INFO_CLASS_ = (NtStatus)0xC0000003,
+    STATUS_INVALID_PARAMETER_ = (NtStatus)0xC000000D,
+    STATUS_OBJECT_NAME_INVALID_ = (NtStatus)0xC0000033,
+    STATUS_OBJECT_NAME_NOT_FOUND_ = (NtStatus)0xC0000034,
+    STATUS_OBJECT_NAME_COLLISION_ = (NtStatus)0xC0000035,
+    STATUS_OBJECT_PATH_NOT_FOUND_ = (NtStatus)0xC000003A,
+    STATUS_DELETE_PENDING_ = (NtStatus)0xC0000056,
+    STATUS_FILE_IS_A_DIRECTORY_ = (NtStatus)0xC00000BA,
+    STATUS_NOT_SUPPORTED_ = (NtStatus)0xC00000BB,
+    STATUS_NOT_SAME_DEVICE_ = (NtStatus)0xC00000D4,
+    STATUS_DIRECTORY_NOT_EMPTY_ = (NtStatus)0xC0000101,
+    STATUS_NOT_A_DIRECTORY_ = (NtStatus)0xC0000103,
+    STATUS_NAME_TOO_LONG_ = (NtStatus)0xC0000106,
+    STATUS_UNAVAILABLE_ = (NtStatus)0xC0000001, // STATUS_UNSUCCESSFUL: ntdll could not be resolved
+};
+
+static int resolved(void) {
+    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+    return InitOnceExecuteOnce(&once, resolve, NULL, NULL);
+}
+
+NtStatus nt_open(HANDLE root, const wchar_t *name, size_t length, ACCESS_MASK access, ULONG attributes,
+                 ULONG disposition, ULONG options, HANDLE *out) {
+    if (!resolved()) return STATUS_UNAVAILABLE_;
+    NtUnicodeString string = {(USHORT)(length * sizeof(wchar_t)), (USHORT)(length * sizeof(wchar_t)), (PWSTR)name};
+    // No OBJ_CASE_INSENSITIVE: encoded names (core/namecodec.h) match exactly.
+    NtObjectAttributes object = {.Length = sizeof(object), .RootDirectory = root, .ObjectName = &string};
+    NtIoStatusBlock status;
+    return ntdll.create(out, access | SYNCHRONIZE, &object, &status, NULL, attributes,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, disposition,
+                        options | NT_FILE_SYNCHRONOUS_IO_NONALERT | NT_FILE_OPEN_REPARSE_POINT, NULL, 0);
+}
+
+NtStatus nt_set_information(HANDLE handle, void *information, ULONG size, ULONG information_class) {
+    if (!resolved()) return STATUS_UNAVAILABLE_;
+    NtIoStatusBlock status;
+    return ntdll.set_information(handle, &status, information, size, information_class);
+}
+
+int nt_unsupported(NtStatus status) {
+    return status == STATUS_INVALID_INFO_CLASS_ || status == STATUS_NOT_IMPLEMENTED_ ||
+           status == STATUS_INVALID_PARAMETER_ || status == STATUS_NOT_SUPPORTED_;
+}
+
+int nt_errno(NtStatus status) {
+    switch (status) {
+    case STATUS_OBJECT_NAME_NOT_FOUND_:
+    case STATUS_OBJECT_PATH_NOT_FOUND_:
+    case STATUS_DELETE_PENDING_: return LINUX_ENOENT;
+    case STATUS_OBJECT_NAME_INVALID_: return LINUX_EINVAL;
+    case STATUS_OBJECT_NAME_COLLISION_: return LINUX_EEXIST;
+    case STATUS_FILE_IS_A_DIRECTORY_: return LINUX_EISDIR;
+    case STATUS_NOT_A_DIRECTORY_: return LINUX_ENOTDIR;
+    case STATUS_DIRECTORY_NOT_EMPTY_: return LINUX_ENOTEMPTY;
+    case STATUS_NOT_SAME_DEVICE_: return LINUX_EXDEV;
+    case STATUS_NAME_TOO_LONG_: return LINUX_ENAMETOOLONG;
+    }
+    int error = resolved() ? linux_errno_from_win32(ntdll.to_win32(status)) : 0;
+    return error ? error : LINUX_EIO;
+}
+
+// ---- Names ------------------------------------------------------------------------------------
+
+int nt_encode_name(const char *name, size_t length, wchar_t out[NT_NAME_MAX]) {
+    char encoded[NT_NAME_MAX];
+    int size = namecodec_encode(name, length, encoded, sizeof(encoded));
+    if (size < 0) return size;
+    if (!size) return -LINUX_ENOENT;
+    int units = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, encoded, size, out, NT_NAME_MAX - 1);
+    if (units <= 0) return -LINUX_ENAMETOOLONG;
+    out[units] = 0;
+    return units;
+}
+
+int nt_decode_name(const wchar_t *name, size_t length, char out[256]) {
+    char host[NT_NAME_MAX * 3];
+    int size = length ? WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, name, (int)length, host, sizeof(host),
+                                            NULL, NULL)
+                      : 0;
+    if (size <= 0) return -LINUX_EINVAL;
+    return namecodec_decode(host, (size_t)size, out, 256);
+}
+
+// ---- Attributes -------------------------------------------------------------------------------
+
+static int last_error(void) { return -linux_errno_from_win32(GetLastError()); }
+
+int nt_attributes(HANDLE handle, DWORD *attributes) {
+    FILE_BASIC_INFO basic;
+    if (!GetFileInformationByHandleEx(handle, FileBasicInfo, &basic, sizeof(basic))) return last_error();
+    *attributes = basic.FileAttributes;
+    return 0;
+}
+
+enum { UNIX_EPOCH_TICKS = 116444736000000000LL, TICKS_PER_SECOND = 10000000 };
+
+static KernelTimespec unix_time(LARGE_INTEGER ticks) {
+    int64_t since = ticks.QuadPart - UNIX_EPOCH_TICKS;
+    int64_t seconds = since / TICKS_PER_SECOND, rest = since % TICKS_PER_SECOND;
+    if (rest < 0) rest += TICKS_PER_SECOND, --seconds;
+    return (KernelTimespec){seconds, rest * 100};
+}
+
+static LARGE_INTEGER host_time(KernelTimespec time) {
+    return (LARGE_INTEGER){.QuadPart = time.sec * TICKS_PER_SECOND + time.nsec / 100 + UNIX_EPOCH_TICKS};
+}
+
+int nt_stat(HANDLE handle, DWORD type, KernelStat *out) {
+    *out = (KernelStat){.nlink = 1, .uid = guest_effective_uid(), .gid = guest_effective_gid(), .blksize = 4096};
+    if (type != FILE_TYPE_DISK) {
+        out->mode = type == FILE_TYPE_PIPE ? 0010600 : type == FILE_TYPE_CHAR ? 0020620 : 0600;
+        return 0;
+    }
+    FILE_BASIC_INFO basic;
+    FILE_STANDARD_INFO standard;
+    BY_HANDLE_FILE_INFORMATION identity;
+    if (!GetFileInformationByHandleEx(handle, FileBasicInfo, &basic, sizeof(basic)) ||
+        !GetFileInformationByHandleEx(handle, FileStandardInfo, &standard, sizeof(standard)) ||
+        !GetFileInformationByHandle(handle, &identity))
+        return last_error();
+    int directory = (basic.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    out->mode = directory ? 0040755 : basic.FileAttributes & FILE_ATTRIBUTE_READONLY ? 0100555 : 0100755;
+    out->dev = identity.dwVolumeSerialNumber;
+    // The serial number as a Linux device number: makedev's split into major and minor.
+    out->dev_major = identity.dwVolumeSerialNumber >> 8 & 0xfff;
+    out->dev_minor = (identity.dwVolumeSerialNumber & 0xff) | (identity.dwVolumeSerialNumber >> 12 & ~0xffu);
+    out->ino = (uint64_t)identity.nFileIndexHigh << 32 | identity.nFileIndexLow;
+    out->nlink = standard.NumberOfLinks ? standard.NumberOfLinks : 1;
+    out->size = directory ? 4096 : standard.EndOfFile.QuadPart;
+    out->blocks = (directory ? 4096 : standard.AllocationSize.QuadPart) / 512;
+    out->atime = unix_time(basic.LastAccessTime);
+    out->mtime = unix_time(basic.LastWriteTime);
+    out->ctime = unix_time(basic.ChangeTime.QuadPart ? basic.ChangeTime : basic.LastWriteTime);
+    out->btime = unix_time(basic.CreationTime);
+    out->has_btime = 1;
+    return 0;
+}
+
+int nt_statfs(HANDLE handle, KernelStatfs *out) {
+    enum { FILE_FS_SIZE_INFORMATION = 3, FILE_FS_FULL_SIZE_INFORMATION = 7 };
+    struct {
+        LARGE_INTEGER total, caller_available, available;
+        ULONG sectors_per_unit, bytes_per_sector;
+    } full;
+    struct {
+        LARGE_INTEGER total, available;
+        ULONG sectors_per_unit, bytes_per_sector;
+    } size;
+    if (!resolved()) return -LINUX_ENOSYS;
+    NtIoStatusBlock io;
+    NtStatus status = ntdll.query_volume(handle, &io, &full, sizeof(full), FILE_FS_FULL_SIZE_INFORMATION);
+    if (status < 0) {
+        // Hosts without the full form answer the older one, whose free space is the caller's.
+        status = ntdll.query_volume(handle, &io, &size, sizeof(size), FILE_FS_SIZE_INFORMATION);
+        if (status < 0) return -nt_errno(status);
+        full.total = size.total;
+        full.caller_available = full.available = size.available;
+        full.sectors_per_unit = size.sectors_per_unit;
+        full.bytes_per_sector = size.bytes_per_sector;
+    }
+    BY_HANDLE_FILE_INFORMATION identity;
+    DWORD serial = GetFileInformationByHandle(handle, &identity) ? identity.dwVolumeSerialNumber : 0;
+    int64_t unit = (int64_t)full.sectors_per_unit * full.bytes_per_sector;
+    *out = (KernelStatfs){
+        .f_type = LINUX_EXT4_SUPER_MAGIC, // what programs expect of an ordinary disk file system
+        .f_bsize = unit,
+        .f_frsize = unit,
+        .f_blocks = (uint64_t)full.total.QuadPart,
+        .f_bfree = (uint64_t)full.available.QuadPart,
+        .f_bavail = (uint64_t)full.caller_available.QuadPart,
+        .f_fsid = {(int32_t)serial, 0},
+        .f_namelen = 255,
+    };
+    return 0;
+}
+
+int nt_set_mode(HANDLE handle, uint32_t mode) {
+    FILE_BASIC_INFO basic;
+    if (!GetFileInformationByHandleEx(handle, FileBasicInfo, &basic, sizeof(basic))) return last_error();
+    if (basic.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) return 0;
+    DWORD attributes = mode & 0222 ? basic.FileAttributes & ~(DWORD)FILE_ATTRIBUTE_READONLY
+                                   : basic.FileAttributes | FILE_ATTRIBUTE_READONLY;
+    if (attributes == basic.FileAttributes) return 0;
+    // Zero times and attributes are left as they are.
+    FILE_BASIC_INFO change = {.FileAttributes = attributes ? attributes : FILE_ATTRIBUTE_NORMAL};
+    return SetFileInformationByHandle(handle, FileBasicInfo, &change, sizeof(change)) ? 0 : last_error();
+}
+
+int nt_set_times(HANDLE handle, const KernelTimespec times[2]) {
+    FILE_BASIC_INFO change = {0}; // zero members are left as they are
+    if (times[0].nsec != KERNEL_UTIME_OMIT) change.LastAccessTime = host_time(times[0]);
+    if (times[1].nsec != KERNEL_UTIME_OMIT) change.LastWriteTime = host_time(times[1]);
+    return SetFileInformationByHandle(handle, FileBasicInfo, &change, sizeof(change)) ? 0 : last_error();
+}

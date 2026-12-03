@@ -119,11 +119,12 @@ windows/signals.c
 windows/threads.c
 windows/children.c
 windows/fork.c
-windows/host_dir.c
+windows/nt.c
+windows/host_file.c
+windows/dir_fs.c
 windows/memory.c
 windows/rootfs.c
 windows/fd_events.c
-windows/stream.c
 windows/host_pipe.c
 
 # x86-64 worker. The static-profile build (windows/build.py) uses this
