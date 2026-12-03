@@ -470,6 +470,7 @@ void x86_shadow_thread_init(X86ThreadState *state, void *dispatch_sp, uint64_t r
     state->saved_rsp = rsp;
 }
 
+// Mirror: engine/shadow/aarch64.h:aarch64_shadow_thread_restore
 int x86_shadow_thread_restore(X86ThreadState *state, void *dispatch_sp, const unsigned char *record, size_t size,
                               uint64_t fs_base) {
     x86_shadow_thread_init(state, dispatch_sp, 0, 0);
@@ -822,6 +823,7 @@ static void stop_at(X86ThreadState *state, GuestContext *regs, uint64_t guest_ri
     regs->rbx = (uintptr_t)state;
 }
 
+// Mirror: arch/aarch64/shadow_emit.c:aarch64_shadow_guest_pc_exact
 int x86_shadow_steer(X86ThreadState *state, GuestContext *regs) {
     uintptr_t pc = regs->rip;
     uint64_t guest_rip;

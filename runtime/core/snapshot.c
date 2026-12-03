@@ -751,6 +751,7 @@ int kernel_snapshot_save(KernelSnapshotSave *save, SnapshotWriter *out) {
 int kernel_snapshot_take(KernelTask *control, KernelSnapshotSave *save, SnapshotWriter *out) {
     KernelProcess *process = save->process;
     kernel_lock_acquire(control, KSYS_LOCK_SIGNAL);
+    kernel_lock_host(control); // a worker that locks for itself (KERNEL_LOCKS_HOST)
     kernel_signal_freeze(control);
     size_t count = 0;
     for (KernelTask *task = process->tasks; task; task = task->next_task) ++count;
@@ -803,6 +804,24 @@ int kernel_snapshot_keep(KernelSnapshotRestore *restore, uint64_t key, void *obj
     *entry = (struct KernelSnapshotObject){restore->objects, key, object, release};
     restore->objects = entry;
     return 0;
+}
+
+int kernel_snapshot_threads_add(KernelSnapshotRestoredThreads *list, void *thread,
+                                const KernelSnapshotThreadRecord *record) {
+    KernelSnapshotRestoredThread *threads = realloc(list->threads, (list->count + 1) * sizeof(*threads));
+    if (!threads) return -LINUX_ENOMEM;
+    list->threads = threads;
+    unsigned char *regs = malloc(record->regs_size ? record->regs_size : 1);
+    if (!regs) return -LINUX_ENOMEM;
+    memcpy(regs, record->regs, record->regs_size);
+    threads[list->count++] = (KernelSnapshotRestoredThread){thread, regs, record->regs_size};
+    return 0;
+}
+
+void kernel_snapshot_threads_release(KernelSnapshotRestoredThreads *list) {
+    for (size_t i = 0; i < list->count; ++i) free(list->threads[i].regs);
+    free(list->threads);
+    *list = (KernelSnapshotRestoredThreads){0};
 }
 
 void kernel_snapshot_restore_release(KernelSnapshotRestore *restore) {

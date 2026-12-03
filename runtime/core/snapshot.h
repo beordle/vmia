@@ -283,6 +283,27 @@ struct KernelSnapshotRestore {
 // restore->message saying why; what the restore made by then is the worker's to throw away (it
 // exits).
 int kernel_snapshot_restore(KernelSnapshotRestore *restore, const void *data, size_t size);
+// The threads a restore made (KernelSnapshotRestore.thread), in the snapshot's order (the
+// process's first thread first), each with a copy of its register record: what a worker keeps
+// until its engine takes the registers (x86_shadow_thread_restore, aarch64_shadow_thread_restore)
+// and it starts the threads, once the restore is done. `thread` is the worker's own object.
+typedef struct {
+    void *thread;
+    unsigned char *regs;
+    size_t regs_size;
+} KernelSnapshotRestoredThread;
+
+typedef struct {
+    KernelSnapshotRestoredThread *threads;
+    size_t count;
+} KernelSnapshotRestoredThreads;
+
+// Adds `thread` with a copy of record->regs. 0 or -LINUX_ENOMEM.
+int kernel_snapshot_threads_add(KernelSnapshotRestoredThreads *list, void *thread,
+                                const KernelSnapshotThreadRecord *record);
+// Frees the copies and the list (not the threads).
+void kernel_snapshot_threads_release(KernelSnapshotRestoredThreads *list);
+
 // Releases what the restore kept (keyed objects). Call once the threads run.
 void kernel_snapshot_restore_release(KernelSnapshotRestore *restore);
 
