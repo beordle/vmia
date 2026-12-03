@@ -1207,10 +1207,12 @@ static int64_t operation(KernelTask *task, GuestOperation op, const uint64_t arg
     if (op == GUEST_SOCKETPAIR) return guest_socketpair(args);
     if (op == GUEST_SHUTDOWN || op == GUEST_SENDTO || op == GUEST_RECVFROM) {
         const GuestFdResource *fd = guest_fd_get(&worker.files, (int)(uint32_t)args[0]);
-        if (fd && windows_events_is_virtual(*fd)) {
+        // A socket that core keeps as a kernel file (a socketpair end) sends and receives as it
+        // writes and reads; any other file is not a socket (ENOTSOCK, from core).
+        if (fd && guest_socket_kernel(*fd)) {
             if (op == GUEST_SHUTDOWN)
-                return (fd->ops && fd->ops->shutdown) ? fd->ops->shutdown(fd->metadata, (int)args[1]) : -LINUX_ENOTSOCK;
-            if (fd->ops && (op == GUEST_SENDTO ? fd->ops->sendto != NULL : fd->ops->recvfrom != NULL))
+                return fd->ops->shutdown ? fd->ops->shutdown(fd->metadata, (int)args[1]) : -LINUX_EOPNOTSUPP;
+            if (op == GUEST_SENDTO ? fd->ops->sendto != NULL : fd->ops->recvfrom != NULL)
                 return guest_socket_operation(&sockets, op, args);
             int writing = (op == GUEST_SENDTO);
             if (!mapped(args[1], (size_t)args[2], writing ? GUEST_READ : GUEST_WRITE)) return -LINUX_EFAULT;
