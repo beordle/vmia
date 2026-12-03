@@ -2,6 +2,9 @@
 
 #include "../posix/host_sync_posix.h"
 
+// glibc's mutexes have no fair policy.
+void kernel_mutex_init_fair(KernelMutex *m) { pthread_mutex_init(m, NULL); }
+
 void kernel_cond_init(KernelCond *c) {
     // Timed waits are absolute on CLOCK_MONOTONIC so wall-clock changes do not move deadlines.
     pthread_condattr_t attr;

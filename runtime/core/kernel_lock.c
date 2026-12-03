@@ -3,11 +3,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+#include "exec_hooks.h"
 #include "task.h"
 
 void kernel_locks_init(KernelLocks *locks, KernelLocksMode mode) {
     locks->mode = mode;
-    kernel_mutex_init(&locks->big);
+    kernel_mutex_init_fair(&locks->big);
     kernel_rwlock_init(&locks->mm);
     kernel_mutex_init(&locks->files);
 }
@@ -83,6 +84,13 @@ void kernel_lock_acquire(KernelTask *task, KernelLockClass cls) {
     task->locks_held = held | missing;
 }
 
+void kernel_locks_after_fork(KernelTask *task) {
+    KernelLocks *locks = &task->process->locks;
+    if (task->block_depth) lock_bug("fork while blocked", task->locks_held, 0);
+    kernel_locks_init(locks, locks->mode);
+    take(locks, task->locks_held);
+}
+
 void kernel_lock_release(KernelTask *task) {
     if (task->block_depth) lock_bug("release while blocked", task->locks_held, 0);
     unsigned held = task->locks_held;
@@ -90,11 +98,15 @@ void kernel_lock_release(KernelTask *task) {
     drop(&task->process->locks, held);
 }
 
+// The engine hears of the sleep while the task still holds its locks (ExecHooks.host_block), and
+// of its end once it holds them again.
 void kernel_block_begin(KernelTask *task) {
     if (!task || task->block_depth++) return;
     unsigned held = task->locks_held;
-    task->locks_held = 0;
     task->locks_slept = held;
+    if (!held) return;
+    exec_host_block();
+    task->locks_held = 0;
     drop(&task->process->locks, held);
 }
 
@@ -102,8 +114,10 @@ void kernel_block_end(KernelTask *task) {
     if (!task || !task->block_depth || --task->block_depth) return;
     unsigned slept = task->locks_slept;
     task->locks_slept = 0;
+    if (!slept) return;
     take(&task->process->locks, slept);
     task->locks_held = slept;
+    exec_host_unblock();
 }
 
 void kernel_block_begin_current(void) { kernel_block_begin(kernel_current); }

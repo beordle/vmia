@@ -67,6 +67,11 @@ enum {
 // Initializes the locks of a process in `mode`, before any of its threads runs.
 void kernel_locks_init(KernelLocks *locks, KernelLocksMode mode);
 
+// In the child of a host fork, on the thread that forked: makes the process's locks new, since
+// one that another thread of the parent held (an engine reading guest code under mm) would stay
+// held in the child for good, and takes again the ones `task` held.
+void kernel_locks_after_fork(struct KernelTask *task);
+
 // Takes the locks of `cls` that `task` does not hold yet and records them. A task may add to
 // what it holds (a system call that delivers a signal adds SIGNAL) as long as the new locks come
 // after the held ones in the hierarchy; anything else, such as making a held read lock a write
@@ -78,9 +83,10 @@ void kernel_lock_acquire(struct KernelTask *task, KernelLockClass cls);
 void kernel_lock_release(struct KernelTask *task);
 
 // Around a sleep: kernel_block_begin lets go of the locks `task` holds and remembers them;
-// kernel_block_end takes the same locks back in order. The pairs may nest, and only the
-// outermost pair releases and retakes. With a NULL task, or one that holds nothing, they do
-// nothing, so they are safe outside system calls (a worker setting up its process).
+// kernel_block_end takes the same locks back in order. The engine hears of both while the locks
+// are held (ExecHooks.host_block and host_unblock, core/exec_hooks.h). The pairs may nest, and
+// only the outermost pair releases and retakes. With a NULL task, or one that holds nothing,
+// they do nothing, so they are safe outside system calls (a worker setting up its process).
 void kernel_block_begin(struct KernelTask *task);
 void kernel_block_end(struct KernelTask *task);
 

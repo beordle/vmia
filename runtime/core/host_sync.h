@@ -31,6 +31,11 @@
 
 #include "host_sync_host.h"
 
+// A mutex that passes itself to its waiters in turn where the host can, so that a thread that
+// lets go of it and takes it again at once does not starve the others (Darwin's
+// PTHREAD_MUTEX_POLICY_FAIRSHARE_NP); elsewhere an ordinary mutex. KernelLocks.big is one.
+void kernel_mutex_init_fair(KernelMutex *m);
+
 void kernel_cond_init(KernelCond *c);
 void kernel_cond_destroy(KernelCond *c);
 

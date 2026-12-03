@@ -512,8 +512,10 @@ static int64_t finish_vfork(KernelTask *task, int64_t pid) {
     return pid;
 }
 
-// The calling thread is now the only one of a new host process.
+// The calling thread is now the only one of a new host process, in the middle of a system call
+// whose locks it holds.
 static void become_child_process(KernelTask *task) {
+    kernel_locks_after_fork(task);
     task_thread(task)->guest.tid = (uint32_t)gettid();
     worker.process.pid = getpid();
     worker.live_threads = 1;
