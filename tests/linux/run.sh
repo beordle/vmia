@@ -6,7 +6,8 @@
 # Needs an x86-64 Linux host, and zig to build the static musl guest programs (ZIG, default: zig on PATH).
 # CC selects the compiler for the worker and for the dynamically linked guest programs, which use the
 # host's own C library and dynamic linker. ELFRUN_TEST_ROOTFS names an x86-64 Linux root file system
-# (an unpacked Alpine minirootfs, for one) to also run its programs under ELFRUN_ROOT.
+# (an unpacked Alpine minirootfs, for one) to also run its programs under ELFRUN_ROOT, and with it
+# as the lower layer of an overlay (ELFRUN_ROOT_UPPER).
 set -eu
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -137,6 +138,22 @@ for engine in shadow aot; do
 done
 expect confined-root-missing 125 env ELFRUN_ROOT=$root "$worker" "$out/smoke"
 
+# The root as an overlay (core/fs/overlayfs.h): ELFRUN_ROOT is only read, the changes go to
+# ELFRUN_ROOT_UPPER, with whiteouts for what the guest removed.
+for engine in shadow aot; do
+    layers=$out/overlay-$engine
+    rm -rf "$layers"
+    mkdir -p "$layers/upper"
+    "$out/smoke" overlay-lower "$layers/lower"
+    cp "$out/smoke" "$layers/lower/bin/smoke"
+    expect "$engine-overlay" 0 env ELFRUN_ENGINE=$engine ELFRUN_ROOT=$layers/lower ELFRUN_ROOT_UPPER=$layers/upper \
+        "$worker" /bin/smoke overlay
+    expect_line "$engine-overlay" stdout PASSED
+    expect "$engine-overlay-layers" 0 sh -c 'cd "$1" && test "$(cat lower/etc/issue)" = lower && test -f lower/etc/dir/x &&
+        test "$(cat upper/bin/ls)" = new && test -f upper/etc/dir/.wh..wh..opq && test -f upper/etc/issue && ! test -e upper/usr2' \
+        sh "$layers"
+done
+
 if [ -n "${ELFRUN_TEST_ROOTFS:-}" ]; then
     for engine in shadow aot; do
         rootfs() { env ELFRUN_ENGINE=$engine ELFRUN_ROOT=$ELFRUN_TEST_ROOTFS "$worker" "$@"; }
@@ -156,6 +173,36 @@ if [ -n "${ELFRUN_TEST_ROOTFS:-}" ]; then
             'trap "echo trapped" USR1; kill -USR1 $$; sleep 5 & kill -TERM $!; wait $!; echo "status $?"'
         expect_line "$engine-rootfs-signals" stdout trapped
         expect_line "$engine-rootfs-signals" stdout 'status 143'
+        # The rootfs under an overlay: the shell and apk change it, a later run sees the changes,
+        # and the rootfs itself stays as it was. apk wants root (ELFRUN_FAKEROOT).
+        upper=$out/rootfs-upper-$engine
+        rm -rf "$upper"
+        mkdir -p "$upper"
+        overlay() {
+            env ELFRUN_ENGINE=$engine ELFRUN_FAKEROOT=1 ELFRUN_ROOT=$ELFRUN_TEST_ROOTFS ELFRUN_ROOT_UPPER=$upper \
+                "$worker" "$@"
+        }
+        expect "$engine-overlay-sh" 0 overlay /bin/sh -c \
+            'echo x > /etc/issue; rm /bin/ls; ls /bin; echo "ls $?"; busybox ls /bin; cat /etc/issue'
+        expect_line "$engine-overlay-sh" stdout 'ls 127'
+        expect_line "$engine-overlay-sh" stdout cat
+        expect_line "$engine-overlay-sh" stdout x
+        expect "$engine-overlay-sh-no-ls" 1 grep -qx ls "$out/$engine-overlay-sh.out"
+        expect "$engine-overlay-apk" 0 overlay /bin/sh -c \
+            'apk --no-network del libc-utils >/dev/null 2>&1; echo "del $?"; apk info 2>/dev/null | grep -c libc-utils
+             mv /etc/apk /etc/apk2 && cat /etc/apk2/world'
+        expect_line "$engine-overlay-apk" stdout 'del 0'
+        expect_line "$engine-overlay-apk" stdout 0
+        expect_line "$engine-overlay-apk" stdout alpine-baselayout
+        expect "$engine-overlay-again" 0 overlay /bin/sh -c 'cat /etc/issue; test -e /etc/apk || echo moved'
+        expect_line "$engine-overlay-again" stdout x
+        expect_line "$engine-overlay-again" stdout moved
+        expect "$engine-overlay-lower" 0 sh -c 'test -f "$1/etc/apk/world" && test -L "$1/bin/ls" && ! grep -qx x "$1/etc/issue"' \
+            sh "$ELFRUN_TEST_ROOTFS"
+        # The network identity's files stay mounted over the overlay, read-only.
+        expect "$engine-overlay-identity" 0 overlay /bin/sh -c 'cat /etc/hostname; echo x > /etc/hostname || echo refused'
+        expect_line "$engine-overlay-identity" stdout elfrun
+        expect_line "$engine-overlay-identity" stdout refused
         # The guest's network identity, as busybox's tools read it from netlink, ioctls and files.
         expect "$engine-rootfs-network" 0 rootfs /bin/sh -c 'hostname; hostname -i; ip addr; ip route; ifconfig eth0'
         expect_line "$engine-rootfs-network" stdout elfrun
@@ -248,12 +295,14 @@ for engine in shadow aot; do
         expect "$test_name" 0 env ELFRUN_ENGINE=$engine ELFRUN_CPU=x86-64-v2 "$worker" "$out/$program" isa
         for name in avx2 bmi2 movbe avx512 avx512-fp16; do expect_line "$test_name" stdout "isa $name sigill"; done
         expect_line "$test_name" stdout 'isa lzcnt 7'
+        expect_line "$test_name" stdout 'isa skip red zone 16'
         [ "$host_v3" = 1 ] || continue
         test_name=$engine-isa-v3-$program
         expect "$test_name" 0 env ELFRUN_ENGINE=$engine ELFRUN_CPU=x86-64-v3 "$worker" "$out/$program" isa
         for name in avx2 bmi2 movbe; do expect_line "$test_name" stdout "isa $name ran"; done
         for name in avx512 avx512-fp16; do expect_line "$test_name" stdout "isa $name sigill"; done
         expect_line "$test_name" stdout 'isa lzcnt 56'
+        expect_line "$test_name" stdout 'isa skip ran'
     done
     # A program built for x86-64-v3 dies of SIGILL on a v2 guest; the host's C library picks its
     # functions by CPUID (ifunc), so an ordinary program runs every check there.
@@ -370,6 +419,20 @@ snapshot_run "$test_name" 'count 5' env ELFRUN_CPU=host ELFRUN_SNAPSHOT_SAME_CPU
 expect "$test_name" 0 "$worker" --restore "$out/$test_name.snap"
 expect_line "$test_name" stdout done
 expect snapshot-missing 125 "$worker" --restore "$out/does-not-exist.snap"
+# An overlay root of host directories is saved as its layers; the restoring worker is given them
+# again, and refuses without an overlay there.
+test_name=snapshot-overlay
+layers=$out/$test_name
+rm -rf "$layers"
+mkdir -p "$layers/lower/bin" "$layers/upper"
+cp "$out/snapshot" "$layers/lower/bin/snapshot"
+overlay_root() { env ELFRUN_ROOT="$layers/lower" ELFRUN_ROOT_UPPER="$layers/upper" "$@"; }
+snapshot_run "$test_name" 'count 10' env ELFRUN_ROOT="$layers/lower" ELFRUN_ROOT_UPPER="$layers/upper" \
+    ELFRUN_CPU=x86-64-v2 "$worker" /bin/snapshot counter 60
+expect "$test_name" 0 overlay_root "$worker" --restore "$out/$test_name.snap"
+expect_line "$test_name" stdout done
+expect "$test_name-no-overlay" 125 env ELFRUN_ROOT="$layers/lower" "$worker" --restore "$out/$test_name.snap"
+expect_line "$test_name-no-overlay" stderr '.*/ is not a file system of kind overlay here.*'
 
 expect worker-usage 2 "$worker"
 expect worker-missing-program 125 "$worker" "$out/does-not-exist"

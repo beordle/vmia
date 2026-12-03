@@ -13,8 +13,8 @@
 // Files opened here are host files (host_file.h) owned by the DirFs. The host process's umask
 // must be 0: core/ applies the guest's.
 //
-// An absolute link target is resolved inside this file system, not through the guest's mount
-// table (refactor/90-known-defects.md).
+// core/ follows the links of the paths it resolves, through the guest's mount table (core/fs.h);
+// this walk is what keeps a path inside the directory whatever the host changes under it.
 
 #include "../../core/fs.h"
 #include "../../core/waiter.h"

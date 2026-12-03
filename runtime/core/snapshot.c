@@ -527,6 +527,8 @@ static int put_mounts(KernelSnapshotSave *save, SnapshotWriter *out) {
             return FAIL(save, -LINUX_ENOTSUP, "the file system mounted at %s cannot be saved: its kind has no snapshot",
                         mount->prefix);
         int error = mount->ops->snapshot(mount->fs, &what);
+        if (error && what.identity[0])
+            return FAIL(save, error, "the file system mounted at %s cannot be saved: %s", mount->prefix, what.identity);
         if (error)
             return FAIL(save, error, "the file system mounted at %s cannot be saved: %s%s%s", mount->prefix,
                         what.kind[0] ? "a " : "its state cannot be recorded", what.kind,
@@ -894,13 +896,13 @@ static int restore_mount(KernelSnapshotRestore *restore, SnapshotReader *in) {
         if (strcmp(mount->prefix, prefix)) continue;
         KernelFsSnapshot here = {0};
         if (!mount->ops->snapshot || mount->ops->snapshot(mount->fs, &here) || strcmp(here.kind, recorded.kind))
-            return FAIL(restore, -LINUX_ENODEV, "%s is not a %s file system here", prefix, recorded.kind);
+            return FAIL(restore, -LINUX_ENODEV, "%s is not a file system of kind %s here", prefix, recorded.kind);
         if (!recorded.rebind && strcmp(here.identity, recorded.identity))
             return FAIL(restore, -LINUX_ENODEV, "%s is another %s file system here (%s, the snapshot's is %s)", prefix,
                         recorded.kind, here.identity, recorded.identity);
         return 0;
     }
-    return FAIL(restore, -LINUX_ENODEV, "the snapshot needs a %s file system at %s%s%s", recorded.kind, prefix,
+    return FAIL(restore, -LINUX_ENODEV, "the snapshot needs a file system of kind %s at %s%s%s", recorded.kind, prefix,
                 recorded.rebind ? ", bound from " : "", recorded.rebind ? recorded.identity : "");
 }
 

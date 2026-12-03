@@ -7,9 +7,17 @@
 // Every file system, virtual or host-backed, implements KernelFsOps and is entered in a
 // process's mount table. core/ owns everything Linux defines about paths: copying them from
 // guest memory, AT_FDCWD and dirfd, AT_EMPTY_PATH, trailing slashes, "." and "..", choosing a
-// mount, umask, flag checks and stat encoding. A file system only resolves a relative path below
-// one of its own directories, and never sees "..": core/ resolves it first. Symbolic links are
-// the file system's to follow, and a host-backed file system must keep them inside its root.
+// mount, umask, flag checks and stat encoding.
+//
+// core/ also follows symbolic links (kernel_path_resolve): it walks a path one component at a
+// time, asking the file system of the mount it is in what each component is (KernelFsOps.stat
+// without following) and what a link holds (readlink). A link's target goes on from the directory
+// that holds it, or from the guest's root when it is absolute, through whatever mounts it
+// crosses; ".." at a mount's root goes to the directory the mount covers. A file system therefore
+// sees paths without "." or "..", whose components before the last are directories, never links.
+// It follows a link itself only in the last component, and only where core/ leaves that to it: a
+// magic link (KERNEL_FS_STAT_OPENED). A host-backed file system must still keep every path it is
+// given inside its root.
 
 #include "fd_table.h"
 #include "guest.h"
@@ -45,9 +53,11 @@ typedef struct {
 } KernelFsSnapshot;
 
 // `fs` is the file system instance given at mount time. `path` is relative to `dir`, has no
-// "." or ".." components, no repeated or trailing slash, and is "" for `dir` itself. Returns 0
-// or a negative Linux errno; readlink returns the length of the target. A NULL member means the
-// file system does not support the operation, which then fails with EPERM (readlink: EINVAL).
+// "." or ".." components, no repeated or trailing slash, and is "" for `dir` itself; the
+// components before its last are directories (see above). Returns 0 or a negative Linux errno;
+// readlink returns the length of the target. A NULL member means the file system does not support
+// the operation, which then fails with EPERM (readlink: EINVAL). A file system without stat is
+// resolved lexically: core/ cannot see its links, and takes every component as a directory.
 typedef struct KernelFsOps {
     int (*open)(void *fs, KernelFsNode dir, const char *path, uint64_t kflags, uint32_t mode,
                 KernelOpened *out);
@@ -83,8 +93,8 @@ typedef struct KernelFsOps {
     int (*tmpfile)(void *fs, KernelFsNode dir, const char *path, uint64_t kflags, uint32_t mode,
                    KernelOpened *out);
     // Snapshots: what this file system is (KernelFsSnapshot). Returns 0, or a negative Linux errno
-    // when its state cannot be recorded (-LINUX_ENOTSUP). NULL: no snapshot of a process that
-    // mounts it.
+    // when its state cannot be recorded (-LINUX_ENOTSUP), with the reason in out->identity when it
+    // has one to give. NULL: no snapshot of a process that mounts it.
     int (*snapshot)(void *fs, KernelFsSnapshot *out);
 } KernelFsOps;
 
@@ -147,7 +157,16 @@ typedef struct {
     char buffer[KERNEL_PATH_MAX];
 } KernelPath;
 
-enum { KERNEL_PATH_EMPTY_OK = 1 }; // AT_EMPTY_PATH: "" names dirfd itself
+// How kernel_path_resolve treats the path's last component.
+enum {
+    KERNEL_PATH_EMPTY_OK = 1, // AT_EMPTY_PATH: "" names dirfd itself
+    // A symbolic link in the last component is followed (open without O_NOFOLLOW, stat, chdir,
+    // execve). Without it the link itself is meant, unless the path ends in a slash.
+    KERNEL_PATH_FOLLOW = 2,
+    // The call works on the last component's name in its directory (mkdir, unlink, rename, link's
+    // new name, symlink, mknod): a link there is never followed, even before a trailing slash.
+    KERNEL_PATH_ENTRY = 4,
+};
 
 // The absolute guest path of `file`, an open file of any mount's file system, or of a mount's
 // lower layer (KernelMount.fallback), that describes its files (KernelFsOps.describe_file).
@@ -176,7 +195,14 @@ void kernel_files_after_fork(KernelFiles *files, int in_child);
 const GuestFdResource *kernel_opened_resource(const KernelOpened *opened);
 void kernel_opened_release(KernelOpened *opened);
 
-// Resolves `path` (a host string) relative to dirfd (KERNEL_AT_FDCWD or a descriptor).
+// Resolves `path` (a host string) relative to dirfd (KERNEL_AT_FDCWD or a descriptor), following
+// symbolic links before the last component, and in it as `flags` (KERNEL_PATH_*) say, across
+// mounts; more than KERNEL_LINKS_MAX links is ELOOP. The result names the last component, which
+// need not exist, by a directory of its mount and the path below it; a path that ends at a
+// directory ("/", "a/..") has no last component, and its rest names the directory. A component
+// before the last that is missing or not a directory fails with the file system's error, except
+// where a mount's fallback or a deeper mount may still hold the path: the rest is then taken as
+// it is written.
 int kernel_path_resolve(KernelFiles *files, int dirfd, const char *path, unsigned flags, KernelPath *out);
 void kernel_path_release(KernelPath *path);
 // Joins `path` to `cwd` when it is relative and normalizes the result lexically: an absolute

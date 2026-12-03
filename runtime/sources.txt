@@ -36,6 +36,7 @@ core/fs/devfs.c
 core/fs/sysfs.c
 core/fs/tmpfs.c
 core/fs/imagefs.c
+core/fs/overlayfs.c
 core/netlink.c
 core/net/identity.c
 core/net/loopback.c

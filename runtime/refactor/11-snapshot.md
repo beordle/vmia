@@ -65,7 +65,8 @@ elfrun-linux --restore /var/app.snap                  # 在新的 worker 里继�
 | procfs、sysfs、devfs | 各自的名字 | 无 | 总是相同 |
 | `/etc/hosts`、`/etc/hostname`、`/etc/resolv.conf`（网络身份的文件挂载，`core/fs/filemount.h`） | `etc-identity` | 文件名 | 内容由 `core/net/identity.h` 生成，各处相同，只需同名 |
 | imagefs | `imagefs` | 镜像的 sha256 | 必须是同一个镜像 |
-| tmpfs | — | — | 没有快照钩子，**拍摄被拒绝** |
+| tmpfs | `tmpfs` | — | 内容只在进程内存里，**拍摄被拒绝**："a tmpfs, whose files only this process's memory holds" |
+| overlayfs（`core/fs/overlayfs.h`） | `overlay` | 各层的种类和身份，上层在前，逗号分隔（如 `dir:/up,dir:/rootfs`） | 每层都可重新绑定时整个 overlay 可重新绑定：Linux worker 的 `ELFRUN_ROOT_UPPER` 覆盖层恢复时照样给 `ELFRUN_ROOT` 和 `ELFRUN_ROOT_UPPER`（可以是别的目录，但内容应当是拍摄时的上层，打开的文件按路径重新打开）；否则身份要相同。有一层不能保存时拍摄被拒绝并说明是哪一层：Windows `--rootfs-writable` 的 tmpfs 上层是 "the overlay's upper layer is a tmpfs, ..." |
 
 **打开的文件。** 每个打开文件描述只写一次（多个 fd 共享同一描述时，恢复后仍共享），按种类恢复：
 
@@ -118,7 +119,7 @@ guest 的 `CLOCK_MONOTONIC`、`_RAW`、`_COARSE` 和 `CLOCK_BOOTTIME` 等于宿�
 
 - guest 架构和页大小相同。
 - 记录的 CPU 模型能在这台机器上运行（`guest_cpu_model_check`，引擎能模拟的特性算作有）；指令集强制与否与记录相同。新 worker 照记录的 CPU 模型向 guest 展示 CPUID、auxv 和 `/proc/cpuinfo`。
-- 挂载点种类和身份相同（`dir` 可以换到别的宿主路径），cwd 存在，路径文件能重新打开。
+- 挂载点种类和身份相同（`dir` 和只由 `dir` 组成的 `overlay` 可以换到别的宿主路径），cwd 存在，路径文件能重新打开。恢复的 worker 在 `/` 上没有 overlay 时报 "/ is not a file system of kind overlay here"。
 - 每个映射都能回到原地址：`core/mm.h` 的布局规则在所有宿主上相同，所以这一点在 Linux worker 上总是成立。
 
 ## Windows
@@ -140,7 +141,8 @@ Windows 不需要恢复。`windows/fork.c` 的 fork 本质上也是快照（父�
 | 相对睡眠和超时 | `nanosleep`、`poll`/`epoll_wait` 的超时被冻结打断后按原时长重新开始 |
 | CPU 时间时钟 | `CLOCK_PROCESS_CPUTIME_ID`、`CLOCK_THREAD_CPUTIME_ID` 恢复后从零开始 |
 | 原生 RDTSC | 只有模拟的 RDTSC 跟随 guest 时钟；在宿主上原生执行的 RDTSC 不受偏移影响 |
-| tmpfs | 内容不保存，挂载 tmpfs 的实例不能拍 |
+| tmpfs | 内容不保存，挂载 tmpfs 的实例不能拍；以 tmpfs 为上层的 overlay（Windows `--rootfs-writable`）也不能拍 |
+| overlay 的上层 | 不随快照保存，恢复的 worker 要拿到同一个上层目录（或它的副本）；拍摄后上层再被改动，恢复的进程看到的是改动后的内容 |
 | 宿主管道的内容 | 用 Linux 的 `tee()` 读取，其他宿主上没有 |
 | 文件映射 | 共享文件映射拒绝；私有文件映射恢复成匿名内存（之后 `/proc/self/maps` 不再显示文件名） |
 | 没有钩子的文件 | procfs 的目录列表、没有钩子的设备：拍摄失败，错误信息给出 fd 号和名字 |

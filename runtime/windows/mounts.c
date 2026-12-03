@@ -34,6 +34,7 @@ const char *windows_mounts_host_directory(WindowsMounts *mounts, void *root, con
 
 const char *windows_mounts_from_options(WindowsMounts *mounts, const WindowsWorkerOptions *options) {
     mounts->rootfs = options->rootfs != INVALID_HANDLE_VALUE ? options->rootfs : NULL;
+    mounts->rootfs_writable = mounts->rootfs && options->rootfs_writable;
     const char *failure = NULL;
     if (options->interpreter != INVALID_HANDLE_VALUE)
         failure = windows_mounts_bind_file(mounts, options->interpreter, options->interpreter_path);
@@ -56,10 +57,9 @@ static int open_bound_file(void *source, uint64_t kflags, GuestFdResource *out) 
 }
 
 static KernelMount *mount_root(WindowsMounts *mounts, KernelFiles *files) {
-    if (!mounts->rootfs) {
-        if (kernel_tmpfs_init(&mounts->empty_root)) return NULL;
+    if ((!mounts->rootfs || mounts->rootfs_writable) && kernel_tmpfs_init(&mounts->empty_root)) return NULL;
+    if (!mounts->rootfs)
         return kernel_files_mount(files, "/", &kernel_tmpfs_ops, &mounts->empty_root, (KernelFsNode){0}, 0);
-    }
     LARGE_INTEGER size;
     HANDLE section = GetFileSizeEx(mounts->rootfs, &size)
                          ? CreateFileMappingW(mounts->rootfs, NULL, PAGE_READONLY, 0, 0, NULL) : NULL;
@@ -67,8 +67,13 @@ static KernelMount *mount_root(WindowsMounts *mounts, KernelFiles *files) {
     if (section) CloseHandle(section);
     if (!mounts->rootfs_view || kernel_imagefs_init(&mounts->image, mounts->rootfs_view, (size_t)size.QuadPart))
         return NULL;
-    return kernel_files_mount(files, "/", &kernel_imagefs_ops, &mounts->image, kernel_imagefs_root(&mounts->image),
-                              KERNEL_MOUNT_READ_ONLY);
+    KernelFsLayer image = {&kernel_imagefs_ops, &mounts->image, kernel_imagefs_root(&mounts->image)};
+    if (!mounts->rootfs_writable)
+        return kernel_files_mount(files, "/", image.ops, image.fs, image.root, KERNEL_MOUNT_READ_ONLY);
+    KernelFsLayer upper = {&kernel_tmpfs_ops, &mounts->empty_root, {0, 0}};
+    if (kernel_overlayfs_init(&mounts->overlay, upper, &image, 1)) return NULL;
+    return kernel_files_mount(files, "/", &kernel_overlayfs_ops, &mounts->overlay,
+                              kernel_overlayfs_root(&mounts->overlay), 0);
 }
 
 const char *windows_mounts_mount(WindowsMounts *mounts, KernelFiles *files, GuestFdTable *table, GuestMachine machine,
@@ -105,7 +110,9 @@ const char *windows_mounts_mount(WindowsMounts *mounts, KernelFiles *files, Gues
 
 int windows_mounts_inherit(const WindowsMounts *mounts, WindowsSnapshot *snapshot, WindowsMountsRecord *record) {
     *record = (WindowsMountsRecord){.rootfs = (uintptr_t)mounts->rootfs, .host_root = (uintptr_t)mounts->host_root,
-                                    .bound_count = mounts->bound_count, .host_read_only = (uint32_t)mounts->host_read_only};
+                                    .bound_count = mounts->bound_count,
+                                    .host_read_only = (uint32_t)mounts->host_read_only,
+                                    .rootfs_writable = (uint32_t)mounts->rootfs_writable};
     memcpy(record->host_path, mounts->host_path, sizeof(record->host_path));
     int error = 0;
     for (size_t index = 0; !error && index < mounts->bound_count; ++index) {
@@ -121,7 +128,8 @@ int windows_mounts_inherit(const WindowsMounts *mounts, WindowsSnapshot *snapsho
 void windows_mounts_adopt(WindowsMounts *mounts, const WindowsMountsRecord *record) {
     *mounts = (WindowsMounts){.rootfs = (void *)(uintptr_t)record->rootfs,
                               .host_root = (void *)(uintptr_t)record->host_root,
-                              .host_read_only = (int)record->host_read_only};
+                              .host_read_only = (int)record->host_read_only,
+                              .rootfs_writable = record->rootfs && record->rootfs_writable};
     memcpy(mounts->host_path, record->host_path, sizeof(mounts->host_path));
     mounts->bound_count = record->bound_count < WINDOWS_MOUNTS_BOUND ? (size_t)record->bound_count
                                                                      : WINDOWS_MOUNTS_BOUND;

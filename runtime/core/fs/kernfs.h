@@ -97,10 +97,6 @@ typedef struct {
 
 extern const KernelFsOps kernel_devfs_ops;
 
-// Whether devfs defines `name` (a path below /dev) itself. The rest of /dev, terminals among
-// them, are the host's devices.
-int kernel_devfs_defines(const char *name);
-
 // ---- sysfs and the default /etc files ---------------------------------------------------------
 
 // Neither has state: mount them with a NULL instance.
@@ -126,18 +122,15 @@ typedef struct {
     uint64_t inodes; // nodes that exist, for statfs
     uint64_t bytes;  // memory file contents take, for statfs
     uint32_t device; // st_dev (an anonymous device: major 0, this minor)
-    // Where the instance is mounted, "/" unless kernel_tmpfs_set_mount_point says otherwise: an
-    // absolute symbolic link target, or ".." above the root, goes through it, and leads back in
-    // or out of the file system (which, as tmpfs cannot follow a link elsewhere, is ENOENT).
-    char mount_point[64];
     // How a blocking open of a FIFO drops and retakes the process's locks; optional.
     const KernelBlockHooks *block;
 } KernelTmpFs;
 
+// core/ follows the symbolic links of paths it resolves (core/fs.h). A link tmpfs follows itself
+// (the last component of a path given straight to it) stays inside it: an absolute target starts
+// from its root, and ".." stops there.
 extern const KernelFsOps kernel_tmpfs_ops;
 
 int kernel_tmpfs_init(KernelTmpFs *fs);
-// Tells the instance where it is mounted (a normalized absolute path). Returns 0 or -LINUX_EINVAL.
-int kernel_tmpfs_set_mount_point(KernelTmpFs *fs, const char *prefix);
 
 #endif

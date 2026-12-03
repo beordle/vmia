@@ -24,6 +24,10 @@
 // working directory, otherwise at "/". A dynamically linked program starts in its interpreter
 // (PT_INTERP), loaded from the guest's root.
 //
+// ELFRUN_ROOT_UPPER, a host directory, makes the root an overlay (core/fs/overlayfs.h): ELFRUN_ROOT
+// is only read, and what the guest changes goes to ELFRUN_ROOT_UPPER, which keeps it for later
+// runs. A forked child shares it, as it shares every host directory.
+//
 // The Linux host is for development and verification, not a product: there is no launcher and
 // no sandbox beyond the root directory (refactor/06-hosts.md). Open files are host files
 // (host/posix/host_file.h); core/ answers every file system call (core/sys_file.h).
@@ -51,7 +55,8 @@
 // and SIGTRAP hands the ones a process sent to catch_signal.
 //
 // execve in a process with several threads ends the others first, as Linux does: the kernel marks
-// them exiting and kicks them, and each ends when it reaches the kernel (end_other_threads).
+// them exiting and kicks them, and each ends when it reaches the kernel (kernel_exec_end_threads):
+// at a system call (exit_thread) or a safe point (end_thread).
 
 #include "engine.h"
 #include "memory.h"
@@ -62,6 +67,7 @@
 #include "../core/clock.h"
 #include "../core/epoll.h"
 #include "../core/errno_map.h"
+#include "../core/fs/overlayfs.h"
 #include "../core/guest.h"
 #include "../core/host.h"
 #include "../core/instance.h"
@@ -151,13 +157,14 @@ static struct {
     KernelVfs vfs;
     KernelLocalInstance instance; // its process table is in memory every worker of the instance maps
     KernelEgressConfig egress; // where guest network traffic goes (instance.instance.egress)
-    DirFs root;    // the guest's root file system
+    DirFs root;    // the guest's root file system; with ELFRUN_ROOT_UPPER, its lower layer
+    DirFs upper;   // ELFRUN_ROOT_UPPER, the overlay's upper layer
+    KernelOverlayFs overlay;
     DirFs devices; // the host's /dev, below the kernel's devices
     KernelMount host_devices;
     GuestCpuModel cpu; // what the guest is shown of its CPU (choose_cpu)
     GuestCpuAux cpu_aux;
     char cpu_features[1024];
-    KernelCond thread_ended; // live_threads went down
     WorkerThread main_thread;
     unsigned live_threads; // the process ends when the last one does
 } worker;
@@ -682,7 +689,6 @@ static _Noreturn void exit_thread(LinuxGuestThread *thread, int status) {
     --worker.live_threads;
     kernel_task_exit(task);
     kernel_task_unlink(task);
-    kernel_cond_broadcast(&worker.thread_ended);
     // CLONE_CHILD_CLEARTID: what pthread_join waits on, woken as Linux does (a shared futex).
     uint32_t *tid = thread->clear_child_tid;
     if (tid && writable((uintptr_t)tid, sizeof(*tid))) {
@@ -775,32 +781,18 @@ static void set_process_info(void) {
     kernel_program_show(&worker.vfs, &current_program.program);
 }
 
-// A guest thread that another thread's execve ends (KernelTask.exiting), at the point where it
-// reaches the kernel, with the process lock held. It goes without returning to the guest.
+// A guest thread that another thread's execve ends (KernelTask.exiting) at a safe point, with the
+// process lock held. It goes without returning to the guest.
 static _Noreturn void end_thread(LinuxGuestThread *thread) {
     kernel_lock_release(&worker_thread(thread)->task);
     exit_thread(thread, 0);
 }
 
-// execve in a process with other threads: they end first, as Linux's de_thread ends them. Each is
-// kicked out of what it does (kernel_signal_end_others) and ends where it reaches the kernel
-// (end_thread). A kick can come too early for a host call that has not started to sleep yet
-// (one outside linux_thread_host_call), so the ones still there are kicked again now and then.
-// Returns 0, or -EINTR when another thread's execve ended this one meanwhile.
-static int end_other_threads(KernelTask *task) {
-    enum { KICK_AGAIN_NS = 10 * 1000 * 1000 };
-    kernel_signal_end_others(task);
-    while (worker.live_threads > 1 && !task->exiting) {
-        if (kernel_lock_wait_ns(task, &worker.thread_ended, KICK_AGAIN_NS) != -LINUX_ETIMEDOUT) continue;
-        for (KernelTask *other = worker.process.tasks; other; other = other->next_task)
-            if (other != task) interrupt_task(other);
-    }
-    return task->exiting ? -LINUX_EINTR : 0;
-}
-
 // execve (GUEST_EXECVE: path, argv, envp). Everything that can fail is checked before the other
-// threads end and the old program is unmapped; after that, the new program starts on this thread
-// and the call does not return. A vfork child is alone in the process it becomes.
+// threads end (kernel_exec_end_threads) and the old program is unmapped; after that, the new
+// program starts on this thread and the call does not return. A vfork child is alone in the
+// process it becomes. When another thread's execve ends this one meanwhile, the dispatcher ends
+// it as the call returns.
 static int64_t exec_program(KernelTask *task, const uint64_t args[6]) {
     LinuxGuestThread *thread = &task_thread(task)->guest;
     LinuxPreparedProgram prepared = {0};
@@ -817,11 +809,9 @@ static int64_t exec_program(KernelTask *task, const uint64_t args[6]) {
             become_child_process(task, worker.process.pid);
         }
     }
-    // Preparing it may have let another thread's execve in, which ends this one.
-    if (!error && !kernel_vfork_active(&worker.process) && worker.live_threads > 1) error = end_other_threads(task);
+    if (!error && !kernel_vfork_active(&worker.process)) error = kernel_exec_end_threads(task);
     if (error) {
         linux_program_release(&prepared);
-        if (task->exiting) end_thread(thread);
         return error;
     }
 
@@ -1003,9 +993,20 @@ static void mount_file_systems(void) {
     kernel_files_init(files, &worker.files, GUEST_X86_64, &kernel_block_hooks);
     const char *root = getenv("ELFRUN_ROOT");
     if (!root || !*root) root = "/";
-    if (dir_fs_init(&worker.root, root, &kernel_block_hooks) ||
-        !kernel_files_mount(files, "/", &dir_fs_ops, &worker.root, dir_fs_root(&worker.root), 0))
-        fail("cannot open the root directory (ELFRUN_ROOT)");
+    if (dir_fs_init(&worker.root, root, &kernel_block_hooks)) fail("cannot open the root directory (ELFRUN_ROOT)");
+    const char *upper = getenv("ELFRUN_ROOT_UPPER");
+    if (upper && *upper) {
+        if (dir_fs_init(&worker.upper, upper, &kernel_block_hooks))
+            fail("cannot open the upper directory (ELFRUN_ROOT_UPPER)");
+        KernelFsLayer lower = {&dir_fs_ops, &worker.root, dir_fs_root(&worker.root)};
+        KernelFsLayer changes = {&dir_fs_ops, &worker.upper, dir_fs_root(&worker.upper)};
+        if (kernel_overlayfs_init(&worker.overlay, changes, &lower, 1) ||
+            !kernel_files_mount(files, "/", &kernel_overlayfs_ops, &worker.overlay,
+                                kernel_overlayfs_root(&worker.overlay), 0))
+            fail("cannot mount the root overlay (ELFRUN_ROOT_UPPER)");
+    } else if (!kernel_files_mount(files, "/", &dir_fs_ops, &worker.root, dir_fs_root(&worker.root), 0)) {
+        fail("cannot mount the root directory (ELFRUN_ROOT)");
+    }
     kernel_vfs_init(&worker.vfs, GUEST_X86_64,
                     KERNEL_VFS_MOUNT_PROC | KERNEL_VFS_MOUNT_DEV | KERNEL_VFS_MOUNT_SYS | KERNEL_VFS_MOUNT_IDENTITY,
                     memory(), &worker.files, random_bytes, process_id, parent_process_id);
@@ -1101,8 +1102,9 @@ static void show_cpu(void) {
 // threads go on; "snapshot-exit FILE" ends the process instead, with status 0. A snapshot that
 // cannot be taken says why on stderr, and the process goes on. Restoring one: elfrun-linux
 // --restore FILE continues the process in this worker, with its pid and tids, and with the
-// worker's standard streams, root directory (ELFRUN_ROOT) and host CPU in place of the ones it was
-// taken with.
+// worker's standard streams, root directory (ELFRUN_ROOT, and ELFRUN_ROOT_UPPER for an overlay
+// root, which the snapshot records as its layers) and host CPU in place of the ones it was taken
+// with.
 
 // The instruction set the engines hold the guest to (X86InsnPolicy.isa), which a snapshot records.
 static GuestIsaPolicy guest_isa;
@@ -1336,7 +1338,6 @@ int main(int argc, char **argv) {
     worker.process = (KernelProcess){
         .machine = GUEST_X86_64, .abi = &guest_abi_x86_64, .host = &host_system, .memory = &worker.space.memory};
     kernel_locks_init(&worker.process.locks, KERNEL_LOCKS_COARSE);
-    kernel_cond_init(&worker.thread_ended);
     linux_memory_init(&worker.space, guest_abi_x86_64.page_size, GUEST_BASE, MM_ARENA_END,
                       &worker.process.locks.mm);
     open_process_table();
