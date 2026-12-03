@@ -129,6 +129,7 @@
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/random.h>
+#include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <termios.h>
@@ -661,11 +662,20 @@ static int same_host_fd(const GuestFdResource *resource, void *context) {
     return async_host_fd(resource) == *(const int *)context;
 }
 
-// A socket with out-of-band data waiting (POLLPRI): what SIGURG was for.
+// A socket the host's SIGURG was for: one whose urgent pointer arrived. The host sends SIGURG as
+// it reads the pointer (tcp_check_urg), before it marks the byte as there; poll reports POLLPRI
+// only once it is, and without the socket's lock, so a watch thread that looks at once could miss
+// it. A peek at the out-of-band byte takes the socket's lock, so it sees the segment whole: the
+// byte (1), or EAGAIN for a pointer whose byte is still to come. With SO_OOBINLINE the byte is in
+// the stream, and only POLLPRI tells.
 static int has_urgent_data(const GuestFdResource *resource, void *context) {
     (void)context;
-    struct pollfd urgent = {.fd = async_host_fd(resource), .events = POLLPRI};
-    return guest_socket_resource(*resource) && urgent.fd >= 0 && poll(&urgent, 1, 0) == 1 && (urgent.revents & POLLPRI);
+    int fd = async_host_fd(resource);
+    if (!guest_socket_resource(*resource) || fd < 0) return 0;
+    char byte;
+    if (recv(fd, &byte, 1, MSG_OOB | MSG_PEEK | MSG_DONTWAIT) == 1 || errno == EAGAIN) return 1;
+    struct pollfd urgent = {.fd = fd, .events = POLLPRI};
+    return poll(&urgent, 1, 0) == 1 && (urgent.revents & POLLPRI);
 }
 
 static void *async_main(void *argument) {
