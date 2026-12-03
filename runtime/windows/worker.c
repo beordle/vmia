@@ -153,8 +153,24 @@ static void set_entry_state(X86ThreadState *state, GuestAddress entry, GuestAddr
 }
 
 // The Win32 side of the shadow engine (engine/shadow/x86_64.h). The TEB is the thread block.
-// Code banks are reserved only; the engine commits the parts it uses (shadow_commit_code), and
-// only those count against the commit limit.
+//
+// A code bank is a section of the paging file mapped twice, never writable and executable at
+// once: where the CPU runs it, its code read-execute and its cells read-write, and elsewhere,
+// read-write and never executable, where the engine writes code (shadow_writable_code). The
+// section is reserved only (SEC_RESERVE); the engine commits the parts it uses
+// (shadow_commit_code), and only those count against the commit limit. A fork starts a new
+// process with an engine of its own (windows/fork.c), so a bank is only ever this process's.
+enum { MAX_CODE_BANKS = 1024 };
+
+static struct {
+    SRWLOCK lock;
+    struct {
+        unsigned char *exec, *write;
+        size_t size;
+    } list[MAX_CODE_BANKS];
+    size_t count;
+} code_banks = {.lock = SRWLOCK_INIT};
+
 static void *shadow_allocate_code(uintptr_t address, size_t size) {
     // Code banks never go in the arena, which holds guest memory only (core/mm.h): a bank there
     // would move what the layout puts after it, as on Linux, where they stay out of the guest's
@@ -162,12 +178,62 @@ static void *shadow_allocate_code(uintptr_t address, size_t size) {
     // memory through registers, not RIP-relative operands (engine/shadow/x86_64_image.c), and its
     // bank can go anywhere.
     if (address && address + size > MM_ARENA && address < MM_ARENA_END) return NULL;
-    return VirtualAlloc((void *)address, size, MEM_RESERVE, PAGE_NOACCESS);
+    HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_EXECUTE_READWRITE | SEC_RESERVE,
+                                        (DWORD)((uint64_t)size >> 32), (DWORD)size, NULL);
+    if (!section) return NULL;
+    unsigned char *exec = MapViewOfFileEx(section, FILE_MAP_WRITE | FILE_MAP_EXECUTE, 0, 0, size, (void *)address);
+    unsigned char *write = exec ? MapViewOfFileEx(section, FILE_MAP_WRITE, 0, 0, size, NULL) : NULL;
+    CloseHandle(section); // the views keep it
+    AcquireSRWLockExclusive(&code_banks.lock);
+    int listed = write && code_banks.count < MAX_CODE_BANKS;
+    if (listed) {
+        size_t index = code_banks.count;
+        code_banks.list[index].exec = exec;
+        code_banks.list[index].write = write;
+        code_banks.list[index].size = size;
+        __atomic_store_n(&code_banks.count, index + 1, __ATOMIC_RELEASE);
+    }
+    ReleaseSRWLockExclusive(&code_banks.lock);
+    if (listed) return exec;
+    if (write) UnmapViewOfFile(write);
+    if (exec) UnmapViewOfFile(exec);
+    return NULL;
 }
 
+// The bank holding `address`, by its index, or -1. Banks are only ever added.
+static long code_bank_of(const void *address) {
+    size_t count = __atomic_load_n(&code_banks.count, __ATOMIC_ACQUIRE);
+    for (size_t i = 0; i < count; ++i)
+        if ((uintptr_t)address - (uintptr_t)code_banks.list[i].exec < code_banks.list[i].size) return (long)i;
+    return -1;
+}
+
+static int shadow_commit_code(void *address, size_t size, int cells) {
+    if (cells) return VirtualAlloc(address, size, MEM_COMMIT, PAGE_READWRITE) == address ? 0 : -1;
+    long index = code_bank_of(address);
+    if (index < 0) return -1;
+    unsigned char *write = code_banks.list[index].write + ((unsigned char *)address - code_banks.list[index].exec);
+    return VirtualAlloc(address, size, MEM_COMMIT, PAGE_EXECUTE_READ) == address &&
+                   VirtualAlloc(write, size, MEM_COMMIT, PAGE_READWRITE) == write
+               ? 0
+               : -1;
+}
+
+static unsigned char *shadow_writable_code(void *address, size_t size) {
+    (void)size;
+    long index = code_bank_of(address);
+    if (index < 0) ExitProcess(125);
+    return code_banks.list[index].write + ((unsigned char *)address - code_banks.list[index].exec);
+}
+
+// A bank's slot stays, empty: the banks are found without the lock.
 static void shadow_release_code(void *address, size_t size) {
     (void)size;
-    VirtualFree(address, 0, MEM_RELEASE);
+    long index = code_bank_of(address);
+    if (index < 0) return;
+    __atomic_store_n(&code_banks.list[index].size, 0, __ATOMIC_RELEASE);
+    UnmapViewOfFile(code_banks.list[index].write);
+    UnmapViewOfFile(address);
 }
 
 // The engine's thread (X86ShadowHost.start_thread). It is in no thread list of the worker's, so no
@@ -195,10 +261,6 @@ static int shadow_start_thread(void (*run)(void *argument), void *argument) {
     }
     CloseHandle((HANDLE)thread);
     return 0;
-}
-
-static int shadow_commit_code(void *address, size_t size) {
-    return VirtualAlloc(address, size, MEM_COMMIT, PAGE_EXECUTE_READWRITE) == address ? 0 : -1;
 }
 
 static int shadow_protect_page(uint64_t page, int writable) {
@@ -362,6 +424,7 @@ static void shadow_safe_point(X86ThreadState *state, const X86ShadowSignal *sign
     KernelTask *task = &active->guest.task;
     // A fault the guest cannot handle: the engine has no guest registers to give its handler.
     if (signal && !signal->precise) worker.process.host->proc->default_action(signal->signal);
+    active->fs_base = state->fs_base;
     GuestContext regs;
     x86_shadow_save_context(&regs, state);
     kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
@@ -1305,6 +1368,7 @@ static int handle_syscall(GuestContext *regs) {
 uintptr_t x86_64_shadow_handle_syscall(X86ThreadState *state, uint64_t next_rip) {
     InterlockedExchange(&active->in_host, 1);
     state->saved_rip = next_rip;
+    active->fs_base = state->fs_base; // the engine's (a guest load of FS changes it)
     GuestContext regs;
     x86_shadow_save_context(&regs, state);
     if (!handle_syscall(&regs)) x86_shadow_load_context(state, &regs);
@@ -1337,6 +1401,7 @@ static int start_engine(void) {
         .allocate_code = shadow_allocate_code,
         .release_code = shadow_release_code,
         .commit_code = shadow_commit_code,
+        .writable_code = shadow_writable_code,
         .protect_page = shadow_protect_page,
         .lock_memory = shadow_lock_memory,
         .unlock_memory = shadow_unlock_memory,

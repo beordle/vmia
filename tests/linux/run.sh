@@ -50,6 +50,8 @@ sh "$runtime/linux/build.sh" "$out"
 # The loopback and identity program, for the guest, and for the host to play a host process outside the instance.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/loopback.c" -o "$out/loopback"
 "${CC:-cc}" -O1 "$here/loopback.c" -o "$out/loopback_host"
+# Escapes from translation (runtime/refactor/05-engine.md, "Isolation"): fixed-address, for its far branches.
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/escape.c" -o "$out/escape"
 # Credentials, ownership and permissions (runtime/refactor/15-credentials.md).
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/cred.c" -o "$out/cred"
 # A program that loads a library with dlopen, and two builds of the library that differ in a value.
@@ -70,7 +72,7 @@ done
 . "$runtime/tools/sources.sh"
 . "$runtime/tools/objects.sh"
 objects_init "$runtime"
-broker_sources="$(runtime_sources "$runtime" core host-linux abi-x86_64) $runtime/linux/broker.c $runtime/linux/host_process.c $here/broker.c"
+broker_sources="$(runtime_sources "$runtime" core host-linux abi-x86_64) $runtime/linux/broker.c $runtime/linux/host_process.c $runtime/linux/syscall_filter.c $here/broker.c"
 # shellcheck disable=SC2046,SC2086 # one path or flag per word; paths contain no spaces
 if ! objects=$(objects_compile "$out/broker-obj" "${CC:-cc}" -std=c11 -D_GNU_SOURCE -O1 -Wall -Wextra -Werror -I "$runtime" \
         $(runtime_cflags "$runtime" core host-linux abi-x86_64) -- $broker_sources); then
@@ -80,6 +82,9 @@ if ! objects=$(objects_compile "$out/broker-obj" "${CC:-cc}" -std=c11 -D_GNU_SOU
 fi
 # shellcheck disable=SC2086
 "${CC:-cc}" $objects -lpthread -o "$out/broker"
+# The worker's system call filter (linux/syscall_filter.h) in a host process.
+"${CC:-cc}" -std=c11 -D_GNU_SOURCE -O1 -Wall -Wextra -Werror -I "$runtime" "$runtime/linux/syscall_filter.c" \
+    "$here/syscall_filter.c" -lpthread -o "$out/syscall_filter"
 fi
 worker=$built/elfrun-linux
 
@@ -342,14 +347,25 @@ done
 # controlling terminal of a login shell's job: ^C and ^Z typed at it reach the guest's foreground
 # job, not its parent. Linux's answers first.
 terminal() { python3 "$here/pty_expect.py" 30 expect:ready "send:\x03" expect:ready "send:\x1a" expect:done -- "$@" foreground; }
+# The guest's sessions are the instance's own, whatever host session the worker runs in: also as a
+# host session leader (setsid), where the host sees the workers' group as orphaned and would drop a
+# stop signal the guest's ^Z sends.
 expect tty-host 0 "$out/tty_host"
 expect_line tty-host stdout PASSED
+if command -v setsid >/dev/null 2>&1; then
+    expect tty-host-setsid 0 setsid -w "$out/tty_host"
+    expect_line tty-host-setsid stdout PASSED
+fi
 if command -v python3 >/dev/null 2>&1; then
     expect tty-host-terminal 0 terminal "$out/tty_host"
 fi
 for engine in shadow aot; do
     expect "$engine-tty" 0 env ELFRUN_ENGINE=$engine "$worker" "$out/tty"
     expect_line "$engine-tty" stdout PASSED
+    if command -v setsid >/dev/null 2>&1; then
+        expect "$engine-tty-setsid" 0 setsid -w env ELFRUN_ENGINE=$engine "$worker" "$out/tty"
+        expect_line "$engine-tty-setsid" stdout PASSED
+    fi
     if command -v python3 >/dev/null 2>&1; then
         expect "$engine-tty-terminal" 0 terminal env ELFRUN_ENGINE=$engine "$worker" "$out/tty"
         for check in terminal-sigint terminal-sigtstp terminal-foreground-only; do
@@ -357,6 +373,47 @@ for engine in shadow aot; do
         done
     fi
 done
+
+# The worker's system call filter (linux/syscall_filter.h): 32-bit and x32 system calls end the
+# process. Every process of the instance has it, the broker too, unless ELFRUN_UNSAFE_NO_SECCOMP=1.
+expect syscall-filter 0 "$out/syscall_filter"
+expect_line syscall-filter stdout PASSED
+expect syscall-filter-unsafe 0 "$out/syscall_filter" unsafe
+expect_line syscall-filter-unsafe stdout PASSED
+# The filters of the worker's processes, broker and guest, while the guest waits: "2" for each
+# (SECCOMP_MODE_FILTER).
+filters() { # expected-mode env...
+    mode=$1
+    shift
+    env "$@" "$worker" "$out/smoke" pause &
+    broker=$!
+    found=
+    tries=0
+    while [ "$tries" -lt 100 ]; do
+        guest=$(pgrep -P "$broker") && found="$(sed -n 's/^Seccomp:[[:space:]]*//p' "/proc/$broker/status" \
+            "/proc/$guest/status" | tr '\n' ' ')" && [ "$found" = "$mode $mode " ] && break
+        tries=$((tries + 1))
+        sleep 0.1
+    done
+    kill "$broker"
+    wait "$broker" || :
+    printf 'filters: %s\n' "$found"
+    test "$found" = "$mode $mode "
+}
+expect syscall-filter-worker 0 filters 2
+expect syscall-filter-worker-unsafe 0 filters 0 ELFRUN_UNSAFE_NO_SECCOMP=1
+
+# Instructions that would leave translated code, enter a kernel or change the host's thread state
+# (tests/linux/escape.c): each does what it does on 64-bit Linux, never on the host. Linux's
+# answers first.
+expect escape-host 0 env ESCAPE_HOST=1 "$out/escape"
+expect_line escape-host stdout PASSED
+for engine in shadow aot; do
+    expect "$engine-escape" 0 env ELFRUN_ENGINE=$engine "$worker" "$out/escape"
+    expect_line "$engine-escape" stdout PASSED
+done
+expect shadow-escape-baseline 0 env ELFRUN_ENGINE=shadow ELFRUN_CPU=x86-64-v2 "$worker" "$out/escape"
+expect_line shadow-escape-baseline stdout PASSED
 
 # A root file system of the guest's own, which its paths, ".." and symbolic links cannot leave.
 root=$out/root
