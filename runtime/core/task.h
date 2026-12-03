@@ -14,6 +14,7 @@
 #include "signal.h"
 
 struct GuestAbi;
+struct KernelThreadBlocker;
 
 typedef struct KernelProcess {
     GuestMachine machine;
@@ -52,6 +53,10 @@ typedef struct KernelTask {
     LinuxStackT altstack;
     uint64_t saved_mask;
     int has_saved_mask;
+    // The blocker an interruptible wait of this thread sleeps on (core/waiter.h), which
+    // kernel_task_interrupt wakes; a spin lock keeps it alive meanwhile.
+    struct KernelThreadBlocker *sleeping;
+    _Atomic uint32_t sleeping_lock;
 } KernelTask;
 
 // The task whose system call this host thread runs (Linux's `current`): set as each call enters

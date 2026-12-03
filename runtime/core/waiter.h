@@ -47,6 +47,22 @@ void kernel_blocker_signal(KernelThreadBlocker *b, uint32_t events);
 // Returns 0 if signaled, -LINUX_ETIMEDOUT on timeout.
 int kernel_blocker_wait_until(KernelThreadBlocker *b, int64_t deadline_ns);
 
+// Interruptible sleep, as Linux's TASK_INTERRUPTIBLE: like kernel_blocker_wait_until, but a
+// signal the calling thread (kernel_current) can take ends the wait with -LINUX_EINTR, whether
+// it was there before or arrives meanwhile. Without a current thread, the same as
+// kernel_blocker_wait_until.
+int kernel_blocker_wait_interruptible(KernelThreadBlocker *b, int64_t deadline_ns);
+// For a wait that sleeps elsewhere (a host poll) and that b's wake callback ends: between these,
+// a signal for the current thread calls the callback. The caller looks for signals itself.
+void kernel_blocker_enter_interruptible(KernelThreadBlocker *b);
+void kernel_blocker_leave_interruptible(void);
+
+// A signal was posted that `task` may take: an interruptible wait it sleeps in looks again.
+// Hosts that post signals from ordinary threads call it after kernel_signal_post; it takes
+// locks, so not from a signal handler (where the host's own signal interrupts the sleep).
+struct KernelTask;
+void kernel_task_interrupt(struct KernelTask *task);
+
 typedef struct KernelWaiter {
     struct KernelWaiter *prev;
     struct KernelWaiter *next;

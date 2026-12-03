@@ -461,7 +461,7 @@ int64_t kernel_file_read(GuestFdResource resource, void *buf, size_t len, const 
                                ? resource.ops->next_deadline_ns(resource.metadata)
                                : -1;
         if (hooks && hooks->unlock_before_sleep) hooks->unlock_before_sleep(hooks->ctx);
-        int wait_rc = kernel_blocker_wait_until(&blocker, deadline);
+        int wait_rc = kernel_blocker_wait_interruptible(&blocker, deadline);
         if (hooks && hooks->lock_after_sleep) hooks->lock_after_sleep(hooks->ctx);
         kernel_wq_remove(wq, &w);
         if (wait_rc < 0 && wait_rc != -LINUX_ETIMEDOUT) {
@@ -498,7 +498,7 @@ int64_t kernel_file_write(GuestFdResource resource, const void *buf, size_t len,
             break;
         }
         if (hooks && hooks->unlock_before_sleep) hooks->unlock_before_sleep(hooks->ctx);
-        int wait_rc = kernel_blocker_wait_until(&blocker, -1);
+        int wait_rc = kernel_blocker_wait_interruptible(&blocker, -1);
         if (hooks && hooks->lock_after_sleep) hooks->lock_after_sleep(hooks->ctx);
         kernel_wq_remove(wq, &w);
         if (wait_rc < 0) {

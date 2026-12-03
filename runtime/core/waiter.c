@@ -1,5 +1,7 @@
 #include "waiter.h"
 #include "errno_map.h"
+#include "sys_signal.h"
+#include "task.h"
 
 #include <string.h>
 
@@ -40,10 +42,15 @@ void kernel_blocker_signal(KernelThreadBlocker *b, uint32_t events) {
     if (cb) cb(ctx, events);
 }
 
-int kernel_blocker_wait_until(KernelThreadBlocker *b, int64_t deadline_ns) {
+// Sleeps until signaled, the deadline passes, or `task` (when not NULL) can take a signal.
+static int wait(KernelThreadBlocker *b, int64_t deadline_ns, KernelTask *task) {
     kernel_mutex_lock(&b->lock);
     int result = 0;
     while (!b->signaled) {
+        if (task && kernel_signal_deliverable(task)) {
+            result = -LINUX_EINTR;
+            break;
+        }
         if (deadline_ns < 0) {
             result = kernel_cond_wait(&b->cond, &b->lock);
         } else {
@@ -57,6 +64,55 @@ int kernel_blocker_wait_until(KernelThreadBlocker *b, int64_t deadline_ns) {
     int was_signaled = b->signaled;
     kernel_mutex_unlock(&b->lock);
     return was_signaled ? 0 : result;
+}
+
+int kernel_blocker_wait_until(KernelThreadBlocker *b, int64_t deadline_ns) { return wait(b, deadline_ns, NULL); }
+
+static void lock_sleeping(KernelTask *task) {
+    uint32_t idle = 0;
+    while (!atomic_compare_exchange_weak(&task->sleeping_lock, &idle, 1)) idle = 0;
+}
+
+static void unlock_sleeping(KernelTask *task) { atomic_store(&task->sleeping_lock, 0); }
+
+static void set_sleeping(KernelTask *task, KernelThreadBlocker *b) {
+    lock_sleeping(task);
+    task->sleeping = b;
+    unlock_sleeping(task);
+}
+
+// The sleeper publishes its blocker before it looks for signals under the blocker's lock, and the
+// interrupter wakes it under that lock after posting: one of them sees the other. The spin lock
+// is taken before the blocker's, and keeps the blocker (on the sleeper's stack) alive.
+int kernel_blocker_wait_interruptible(KernelThreadBlocker *b, int64_t deadline_ns) {
+    KernelTask *task = kernel_current;
+    if (!task) return wait(b, deadline_ns, NULL);
+    set_sleeping(task, b);
+    int result = wait(b, deadline_ns, task);
+    set_sleeping(task, NULL);
+    return result;
+}
+
+void kernel_blocker_enter_interruptible(KernelThreadBlocker *b) {
+    if (kernel_current) set_sleeping(kernel_current, b);
+}
+
+void kernel_blocker_leave_interruptible(void) {
+    if (kernel_current) set_sleeping(kernel_current, NULL);
+}
+
+void kernel_task_interrupt(KernelTask *task) {
+    lock_sleeping(task);
+    KernelThreadBlocker *b = task->sleeping;
+    if (b) {
+        kernel_mutex_lock(&b->lock);
+        kernel_cond_signal(&b->cond);
+        KernelWakeCallback cb = b->wake_cb;
+        void *ctx = b->wake_ctx;
+        kernel_mutex_unlock(&b->lock);
+        if (cb) cb(ctx, 0);
+    }
+    unlock_sleeping(task);
 }
 
 void kernel_wq_init(KernelWaiterQueue *q) {

@@ -2,6 +2,7 @@
 #include "../core/errno_map.h"
 #include "../core/host_sync.h"
 #include "../core/sys_signal.h"
+#include "../core/waiter.h"
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -94,7 +95,9 @@ static int64_t send_signal(KernelTask *sender, HostSignalTarget kind, int32_t ta
         if (group && group != process->pid) return post_to_mailbox(group, info);
         KernelTask *thread = signals.worker.find_thread(target);
         if (!thread) return -LINUX_ESRCH;
-        return kernel_signal_post(process, thread, HOST_SIGNAL_THREAD, info);
+        int64_t result = kernel_signal_post(process, thread, HOST_SIGNAL_THREAD, info);
+        kernel_task_interrupt(thread);
+        return result;
     }
     // There are no process groups: this process is its own.
     if (target == 0 || target == -1 || target == process->pid || target == -process->pid)

@@ -1,5 +1,6 @@
 #include "epoll.h"
 #include "errno_map.h"
+#include "sys_signal.h"
 
 #include <limits.h>
 #include <stdlib.h>
@@ -27,6 +28,9 @@ typedef struct {
     GuestEventCounter state;
     unsigned open_flags;
 } KernelEventfd;
+
+// A signal the calling thread can take ends a wait that found nothing, with EINTR.
+static int signal_pending(void) { return kernel_current && kernel_signal_deliverable(kernel_current) != 0; }
 
 static int64_t eventfd_read(void *obj, void *buf, size_t len, unsigned open_flags) {
     (void)open_flags;
@@ -637,6 +641,10 @@ int64_t kernel_epoll_wait(KernelEpollRegistry *reg, int epfd, GuestFdEvent *even
             result = 0;
             break;
         }
+        if (signal_pending()) {
+            result = -LINUX_EINTR;
+            break;
+        }
 
         // Subscribe to epoll's ctrl_wq + all watched kernel objects' WaiterQueues.
         size_t max_subs = 1 + ep->watch_count * 2;
@@ -723,7 +731,9 @@ int64_t kernel_epoll_wait(KernelEpollRegistry *reg, int epfd, GuestFdEvent *even
                 if (has_other_native && (wait_ms < 0 || wait_ms > 5)) wait_ms = 5;
 
                 if (reg->hooks.unlock_before_sleep) reg->hooks.unlock_before_sleep(reg->hooks.ctx);
-                WSAPoll(pfds, (ULONG)k, wait_ms);
+                kernel_blocker_enter_interruptible(&blocker);
+                if (!signal_pending()) WSAPoll(pfds, (ULONG)k, wait_ms);
+                kernel_blocker_leave_interruptible();
                 if (pfds[0].revents & (POLLRDNORM | POLLIN)) win_drain_self_wake(reg);
                 if (reg->hooks.lock_after_sleep) reg->hooks.lock_after_sleep(reg->hooks.ctx);
                 if (pfds != stack_pfds) free(pfds);
@@ -735,7 +745,7 @@ int64_t kernel_epoll_wait(KernelEpollRegistry *reg, int epfd, GuestFdEvent *even
                 if (sleep_dl < 0 || cap < sleep_dl) sleep_dl = cap;
             }
             if (reg->hooks.unlock_before_sleep) reg->hooks.unlock_before_sleep(reg->hooks.ctx);
-            kernel_blocker_wait_until(&blocker, sleep_dl);
+            kernel_blocker_wait_interruptible(&blocker, sleep_dl);
             if (reg->hooks.lock_after_sleep) reg->hooks.lock_after_sleep(reg->hooks.ctx);
         }
 #else
@@ -745,7 +755,7 @@ int64_t kernel_epoll_wait(KernelEpollRegistry *reg, int epfd, GuestFdEvent *even
             if (sleep_dl < 0 || cap < sleep_dl) sleep_dl = cap;
         }
         if (reg->hooks.unlock_before_sleep) reg->hooks.unlock_before_sleep(reg->hooks.ctx);
-        kernel_blocker_wait_until(&blocker, sleep_dl);
+        kernel_blocker_wait_interruptible(&blocker, sleep_dl);
         if (reg->hooks.lock_after_sleep) reg->hooks.lock_after_sleep(reg->hooks.ctx);
 #endif
 
@@ -806,6 +816,10 @@ int64_t kernel_poll_fds(KernelEpollRegistry *reg, GuestPollFd *fds, size_t count
 
         if (ready_count > 0 || (remaining_ns && *remaining_ns == 0)) break;
         if (user_deadline_ns >= 0 && kernel_clock_monotonic_ns() >= user_deadline_ns) break;
+        if (signal_pending()) {
+            ready_count = -LINUX_EINTR;
+            break;
+        }
 
         size_t max_subs = count * 2 + 1;
         SubscribedWaiter stack_subs[64];
@@ -882,7 +896,9 @@ int64_t kernel_poll_fds(KernelEpollRegistry *reg, GuestPollFd *fds, size_t count
                 }
                 if (has_other_native && (wait_ms < 0 || wait_ms > 5)) wait_ms = 5;
                 if (reg->hooks.unlock_before_sleep) reg->hooks.unlock_before_sleep(reg->hooks.ctx);
-                WSAPoll(pfds, (ULONG)k, wait_ms);
+                kernel_blocker_enter_interruptible(&blocker);
+                if (!signal_pending()) WSAPoll(pfds, (ULONG)k, wait_ms);
+                kernel_blocker_leave_interruptible();
                 if (pfds[0].revents & (POLLRDNORM | POLLIN)) win_drain_self_wake(reg);
                 if (reg->hooks.lock_after_sleep) reg->hooks.lock_after_sleep(reg->hooks.ctx);
                 if (pfds != stack_pfds) free(pfds);
@@ -894,7 +910,7 @@ int64_t kernel_poll_fds(KernelEpollRegistry *reg, GuestPollFd *fds, size_t count
                 if (sleep_dl < 0 || cap < sleep_dl) sleep_dl = cap;
             }
             if (reg->hooks.unlock_before_sleep) reg->hooks.unlock_before_sleep(reg->hooks.ctx);
-            kernel_blocker_wait_until(&blocker, sleep_dl);
+            kernel_blocker_wait_interruptible(&blocker, sleep_dl);
             if (reg->hooks.lock_after_sleep) reg->hooks.lock_after_sleep(reg->hooks.ctx);
         }
 #else
@@ -904,7 +920,7 @@ int64_t kernel_poll_fds(KernelEpollRegistry *reg, GuestPollFd *fds, size_t count
             if (sleep_dl < 0 || cap < sleep_dl) sleep_dl = cap;
         }
         if (reg->hooks.unlock_before_sleep) reg->hooks.unlock_before_sleep(reg->hooks.ctx);
-        kernel_blocker_wait_until(&blocker, sleep_dl);
+        kernel_blocker_wait_interruptible(&blocker, sleep_dl);
         if (reg->hooks.lock_after_sleep) reg->hooks.lock_after_sleep(reg->hooks.ctx);
 #endif
 
