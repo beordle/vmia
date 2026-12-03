@@ -65,6 +65,9 @@ typedef struct {
     // Only the macOS worker, whose files are not on the mount table yet, sets it; it goes away
     // when that worker's files are. Optional.
     int (*describe_host_fd)(GuestFdResource resource, char *out, size_t cap);
+    // The guest CPU's features as /proc/cpuinfo lists them (abi/cpu_model.h,
+    // guest_cpu_features_text); NULL for a fixed list. Lives as long as the process.
+    const char *cpu_features;
     char exe_path[KERNEL_PATH_MAX];
     // The executable, open: what opening the magic link exe yields; optional.
     GuestFileDescription *exe_file;

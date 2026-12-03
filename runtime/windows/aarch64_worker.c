@@ -42,10 +42,6 @@ enum {
     WIN_RESERVE_PAGE_BYTES = FN_PAGE_WORDS * 24 * sizeof(uint32_t),
 };
 
-static const uint64_t win_arm64_hwcap = (UINT64_C(1) << 0) | (UINT64_C(1) << 1) |
-    (UINT64_C(1) << 3) | (UINT64_C(1) << 4) | (UINT64_C(1) << 5) |
-    (UINT64_C(1) << 6) | (UINT64_C(1) << 7);
-
 typedef struct WinThread {
     AArch64ThreadState arch; // Must be first so AArch64ThreadState* == WinThread*.
     void *dispatch_stack;
@@ -423,7 +419,6 @@ static const WindowsLoader win_loader = {
     .protection = windows_image_data_protection,
     .vdso_trap = 0xd4000001u, // svc #0
     .vdso_protection = PAGE_READONLY,
-    .hwcap = win_arm64_hwcap,
     .place_fixed = place_fixed,
     .prepare_vdso = calibrate_vdso,
 };

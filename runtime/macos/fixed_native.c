@@ -39,10 +39,6 @@ enum {
     FN_PAGE_BUCKETS = 4096,
 };
 
-static const uint64_t fn_hwcap = (UINT64_C(1) << 0) | (UINT64_C(1) << 1) |
-    (UINT64_C(1) << 3) | (UINT64_C(1) << 4) | (UINT64_C(1) << 5) |
-    (UINT64_C(1) << 6) | (UINT64_C(1) << 7);
-
 extern void aarch64_shadow_async_signal_trampoline(void);
 
 typedef struct DarwinThread {
@@ -310,8 +306,14 @@ const char *fixed_native_install(GuestMemory *memory, const ElfImage *program, c
     memory->stack = (GuestRegion){{(uintptr_t)stack}, FN_TRANSLATED_STACK_SIZE, GUEST_READ | GUEST_WRITE};
     unsigned char random[16];
     arc4random_buf(random, sizeof(random));
+    // The guest is shown the default CPU baseline, which the translator's ID registers also
+    // show (AArch64TranslateRequest.cpu is NULL).
+    GuestCpuModel cpu;
+    GuestCpuAux cpu_aux;
+    guest_cpu_model_default(GUEST_AARCH64, &cpu);
+    guest_cpu_auxv(&cpu, &cpu_aux);
     if (guest_initial_stack(&prog_view, memory->stack, stack, page, (GuestAddress){loader_bias}, vdso_addr,
-                            fn_hwcap, random, path, argc, argv, envc, envp, sp))
+                            &cpu_aux, random, path, argc, argv, envc, envp, sp))
         return "guest arguments exceed stack capacity";
     *entry = interpreter_bytes ? (GuestAddress){interpreter->entry.value + loader_bias} : prog_view.entry;
     darwin_guest_image(img_start, img_end - img_start, img_end);

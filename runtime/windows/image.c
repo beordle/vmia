@@ -1,6 +1,7 @@
 #include "image.h"
 #include "host_file.h"
 #include "memory.h"
+#include "../abi/cpu_model.h"
 #include "../core/errno_map.h"
 #include "../core/exec_hooks.h"
 #include "../core/fs/imagefs.h"
@@ -157,8 +158,15 @@ int windows_image_build(const WindowsLoader *loader, KernelProgram *program, Win
     unsigned char random[16];
     if (!error && BCryptGenRandom(NULL, random, sizeof(random), BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0)
         error = -LINUX_EIO;
+    // The guest is shown its architecture's default CPU baseline (abi/cpu_model.h): the host's
+    // CPU on x86-64, whose code runs CPUID as it is; on aarch64 the one the translator's ID
+    // registers also show.
+    GuestCpuModel cpu;
+    GuestCpuAux cpu_aux;
+    const GuestCpuAux *aux = guest_cpu_model_default(loader->machine, &cpu) ? NULL : &cpu_aux;
+    if (aux) guest_cpu_auxv(&cpu, &cpu_aux);
     if (!error && guest_initial_stack(&program->image, image->memory.stack, stack, image->memory.page_size,
-                                      interpreter_base, image->vdso, loader->hwcap, random, exec->path, exec->argc,
+                                      interpreter_base, image->vdso, aux, random, exec->path, exec->argc,
                                       exec->argv, exec->envc, exec->envp, sp))
         error = -LINUX_E2BIG;
     return error;

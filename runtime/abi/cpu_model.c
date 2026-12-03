@@ -1,0 +1,399 @@
+// The CPU a guest is shown (cpu_model.h): the named baselines, and every view of a model the
+// guest gets.
+
+#include "cpu_model.h"
+
+#include <stdio.h>
+#include <string.h>
+
+#if defined(__x86_64__) || defined(_M_X64)
+#include <cpuid.h>
+#define HOST_X86_64 1
+#endif
+
+#define BIT(n) (UINT64_C(1) << (n))
+#define HIGH(n) BIT(32 + (n)) // a bit of the register a word keeps in its upper half
+
+// x86-64 bits the baselines and the code below name.
+enum {
+    X86_XSAVE_BIT = 26,   // CPUID 1 ECX
+    X86_OSXSAVE_BIT = 27, // CPUID 1 ECX
+    X86_XGETBV1_BIT = 2,  // CPUID 0xd.1 EAX
+    // The end of the standard-format XSAVE area through PKRU (component 9), which covers every
+    // component the guest can have, AVX-512 included. Hardware XSAVE writes what the host's XCR0
+    // enables, whatever CPUID told the guest: glibc's lazy-binding trampoline saves with a fixed
+    // mask (AVX-512 included) into a buffer sized by CPUID 0xd. So a guest is never told of an area
+    // smaller than this, and its buffers stay big enough on any host it moves to.
+    X86_XSAVE_PORTABLE_BYTES = 2696,
+};
+
+// The x86-64 psABI levels, each with the ones below it. Only features user code can use and every
+// CPU of the level has; informational bits (hypervisor, HTT, APIC, ...) are left out so that a
+// record restores on any CPU of the level.
+static const uint64_t X86_V1_LEAF1 = BIT(0) | BIT(4) | BIT(8) | BIT(15) | BIT(19) | BIT(23) | BIT(24) | BIT(25) |
+                                     BIT(26); // fpu tsc cx8 cmov clflush mmx fxsr sse sse2
+static const uint64_t X86_V1_EXT1 = BIT(11) | BIT(20) | BIT(29); // syscall nx lm
+static const uint64_t X86_V2_LEAF1 = HIGH(0) | HIGH(9) | HIGH(13) | HIGH(19) | HIGH(20) |
+                                     HIGH(23); // pni ssse3 cx16 sse4_1 sse4_2 popcnt
+static const uint64_t X86_V2_EXT1 = HIGH(0);   // lahf_lm
+static const uint64_t X86_V3_LEAF1 = HIGH(12) | HIGH(22) | HIGH(X86_XSAVE_BIT) | HIGH(X86_OSXSAVE_BIT) | HIGH(28) |
+                                     HIGH(29); // fma movbe xsave osxsave avx f16c
+static const uint64_t X86_V3_LEAF7 = BIT(3) | BIT(5) | BIT(8); // bmi1 avx2 bmi2
+static const uint64_t X86_V3_EXT1 = HIGH(5);                   // abm (lzcnt)
+static const uint64_t X86_V3_XCR0 = 0x7;                       // x87, SSE, AVX
+// XSAVEOPT only: the engine needs it anyway, and XSAVEC (which glibc prefers once it sees it)
+// is missing from CPUs of every level.
+static const uint64_t X86_V3_XSAVE = BIT(0);
+static const uint64_t X86_V4_LEAF7 = BIT(16) | BIT(17) | BIT(28) | BIT(30) | BIT(31); // avx512 f dq cd bw vl
+static const uint64_t X86_V4_XCR0 = 0xe0; // opmask, ZMM_Hi256, Hi16_ZMM
+
+// aarch64 AT_HWCAP bits.
+enum {
+    A64_FP = 0, A64_ASIMD = 1, A64_AES = 3, A64_PMULL = 4, A64_SHA1 = 5, A64_SHA2 = 6, A64_CRC32 = 7,
+    A64_ATOMICS = 8, A64_ASIMDRDM = 12, A64_SHA3 = 17, A64_SM3 = 18, A64_SM4 = 19, A64_ASIMDDP = 20,
+    A64_SHA512 = 21, A64_ASIMDFHM = 23,
+};
+
+typedef struct {
+    GuestCpuBaseline baseline;
+    GuestMachine machine;
+    const char *name;
+    uint64_t words[GUEST_CPU_WORDS]; // what the guest sees, all of which the host must have
+} Baseline;
+
+static const Baseline baselines[] = {
+    {GUEST_CPU_HOST, GUEST_X86_64, "host", {0}},
+    {GUEST_CPU_X86_64_V1, GUEST_X86_64, "x86-64-v1", {X86_V1_LEAF1, 0, 0, X86_V1_EXT1, 0, 0}},
+    {GUEST_CPU_X86_64_V2, GUEST_X86_64, "x86-64-v2",
+     {X86_V1_LEAF1 | X86_V2_LEAF1, 0, 0, X86_V1_EXT1 | X86_V2_EXT1, 0, 0}},
+    {GUEST_CPU_X86_64_V3, GUEST_X86_64, "x86-64-v3",
+     {X86_V1_LEAF1 | X86_V2_LEAF1 | X86_V3_LEAF1, X86_V3_LEAF7, 0, X86_V1_EXT1 | X86_V2_EXT1 | X86_V3_EXT1,
+      X86_V3_XCR0, X86_V3_XSAVE}},
+    {GUEST_CPU_X86_64_V4, GUEST_X86_64, "x86-64-v4",
+     {X86_V1_LEAF1 | X86_V2_LEAF1 | X86_V3_LEAF1, X86_V3_LEAF7 | X86_V4_LEAF7, 0,
+      X86_V1_EXT1 | X86_V2_EXT1 | X86_V3_EXT1, X86_V3_XCR0 | X86_V4_XCR0, X86_V3_XSAVE}},
+    {GUEST_CPU_ARMV8, GUEST_AARCH64, "armv8", {BIT(A64_FP) | BIT(A64_ASIMD)}},
+    {GUEST_CPU_ARMV8_CRYPTO, GUEST_AARCH64, "armv8-crypto",
+     {BIT(A64_FP) | BIT(A64_ASIMD) | BIT(A64_AES) | BIT(A64_PMULL) | BIT(A64_SHA1) | BIT(A64_SHA2) | BIT(A64_CRC32)}},
+};
+
+static const Baseline *find_baseline(GuestCpuBaseline baseline) {
+    for (size_t i = 0; i < sizeof(baselines) / sizeof(baselines[0]); ++i)
+        if (baselines[i].baseline == baseline) return &baselines[i];
+    return NULL;
+}
+
+// A feature by its Linux /proc/cpuinfo name. `hidden` ones are not listed there (Linux does not
+// show them) but still name what a restore misses.
+typedef struct {
+    uint8_t word, bit, hidden;
+    const char *name;
+} Feature;
+
+#define X(word, bit, name) {GUEST_CPU_X86_##word, bit, 0, name}
+#define XH(word, bit, name) {GUEST_CPU_X86_##word, bit, 1, name}
+static const Feature x86_features[] = {
+    X(LEAF1, 0, "fpu"), X(LEAF1, 1, "vme"), X(LEAF1, 2, "de"), X(LEAF1, 3, "pse"), X(LEAF1, 4, "tsc"),
+    X(LEAF1, 5, "msr"), X(LEAF1, 6, "pae"), X(LEAF1, 7, "mce"), X(LEAF1, 8, "cx8"), X(LEAF1, 9, "apic"),
+    X(LEAF1, 11, "sep"), X(LEAF1, 12, "mtrr"), X(LEAF1, 13, "pge"), X(LEAF1, 14, "mca"), X(LEAF1, 15, "cmov"),
+    X(LEAF1, 16, "pat"), X(LEAF1, 17, "pse36"), X(LEAF1, 18, "pn"), X(LEAF1, 19, "clflush"), X(LEAF1, 21, "dts"),
+    X(LEAF1, 22, "acpi"), X(LEAF1, 23, "mmx"), X(LEAF1, 24, "fxsr"), X(LEAF1, 25, "sse"), X(LEAF1, 26, "sse2"),
+    X(LEAF1, 27, "ss"), X(LEAF1, 28, "ht"), X(LEAF1, 29, "tm"), X(LEAF1, 30, "ia64"), X(LEAF1, 31, "pbe"),
+    X(EXT1, 11, "syscall"), X(EXT1, 20, "nx"), X(EXT1, 22, "mmxext"), X(EXT1, 25, "fxsr_opt"),
+    X(EXT1, 26, "pdpe1gb"), X(EXT1, 27, "rdtscp"), X(EXT1, 29, "lm"), X(EXT1, 30, "3dnowext"),
+    X(EXT1, 31, "3dnow"),
+    X(LEAF1, 32, "pni"), X(LEAF1, 33, "pclmulqdq"), X(LEAF1, 34, "dtes64"), X(LEAF1, 35, "monitor"),
+    X(LEAF1, 36, "ds_cpl"), X(LEAF1, 37, "vmx"), X(LEAF1, 38, "smx"), X(LEAF1, 39, "est"), X(LEAF1, 40, "tm2"),
+    X(LEAF1, 41, "ssse3"), X(LEAF1, 42, "cid"), X(LEAF1, 43, "sdbg"), X(LEAF1, 44, "fma"), X(LEAF1, 45, "cx16"),
+    X(LEAF1, 46, "xtpr"), X(LEAF1, 47, "pdcm"), X(LEAF1, 49, "pcid"), X(LEAF1, 50, "dca"), X(LEAF1, 51, "sse4_1"),
+    X(LEAF1, 52, "sse4_2"), X(LEAF1, 53, "x2apic"), X(LEAF1, 54, "movbe"), X(LEAF1, 55, "popcnt"),
+    X(LEAF1, 56, "tsc_deadline_timer"), X(LEAF1, 57, "aes"), X(LEAF1, 58, "xsave"), XH(LEAF1, 59, "osxsave"),
+    X(LEAF1, 60, "avx"), X(LEAF1, 61, "f16c"), X(LEAF1, 62, "rdrand"), X(LEAF1, 63, "hypervisor"),
+    X(EXT1, 32, "lahf_lm"), X(EXT1, 33, "cmp_legacy"), X(EXT1, 34, "svm"), X(EXT1, 35, "extapic"),
+    X(EXT1, 36, "cr8_legacy"), X(EXT1, 37, "abm"), X(EXT1, 38, "sse4a"), X(EXT1, 39, "misalignsse"),
+    X(EXT1, 40, "3dnowprefetch"), X(EXT1, 41, "osvw"), X(EXT1, 42, "ibs"), X(EXT1, 43, "xop"),
+    X(EXT1, 44, "skinit"), X(EXT1, 45, "wdt"), X(EXT1, 47, "lwp"), X(EXT1, 48, "fma4"), X(EXT1, 49, "tce"),
+    X(EXT1, 51, "nodeid_msr"), X(EXT1, 53, "tbm"), X(EXT1, 54, "topoext"), X(EXT1, 55, "perfctr_core"),
+    X(EXT1, 56, "perfctr_nb"), X(EXT1, 58, "bpext"), X(EXT1, 59, "ptsc"), X(EXT1, 60, "perfctr_llc"),
+    X(EXT1, 61, "mwaitx"),
+    X(LEAF7, 0, "fsgsbase"), X(LEAF7, 1, "tsc_adjust"), X(LEAF7, 2, "sgx"), X(LEAF7, 3, "bmi1"), X(LEAF7, 4, "hle"),
+    X(LEAF7, 5, "avx2"), X(LEAF7, 7, "smep"), X(LEAF7, 8, "bmi2"), X(LEAF7, 9, "erms"), X(LEAF7, 10, "invpcid"),
+    X(LEAF7, 11, "rtm"), X(LEAF7, 14, "mpx"), X(LEAF7, 16, "avx512f"), X(LEAF7, 17, "avx512dq"),
+    X(LEAF7, 18, "rdseed"), X(LEAF7, 19, "adx"), X(LEAF7, 20, "smap"), X(LEAF7, 21, "avx512ifma"),
+    X(LEAF7, 23, "clflushopt"), X(LEAF7, 24, "clwb"), X(LEAF7, 25, "intel_pt"), X(LEAF7, 26, "avx512pf"),
+    X(LEAF7, 27, "avx512er"), X(LEAF7, 28, "avx512cd"), X(LEAF7, 29, "sha_ni"), X(LEAF7, 30, "avx512bw"),
+    X(LEAF7, 31, "avx512vl"),
+    X(XSAVE, 0, "xsaveopt"), X(XSAVE, 1, "xsavec"), X(XSAVE, 2, "xgetbv1"), X(XSAVE, 3, "xsaves"),
+    X(LEAF7_EDX, 36, "avx_vnni"), X(LEAF7_EDX, 37, "avx512_bf16"), X(LEAF7_EDX, 39, "cmpccxadd"),
+    X(LEAF7_EDX, 42, "fzrm"), X(LEAF7_EDX, 43, "fsrs"), X(LEAF7_EDX, 44, "fsrc"), X(LEAF7_EDX, 53, "amx_fp16"),
+    X(LEAF7_EDX, 55, "avx_ifma"),
+    X(LEAF7, 33, "avx512vbmi"), X(LEAF7, 34, "umip"), X(LEAF7, 35, "pku"), X(LEAF7, 36, "ospke"),
+    X(LEAF7, 37, "waitpkg"), X(LEAF7, 38, "avx512_vbmi2"), X(LEAF7, 39, "shstk"), X(LEAF7, 40, "gfni"),
+    X(LEAF7, 41, "vaes"), X(LEAF7, 42, "vpclmulqdq"), X(LEAF7, 43, "avx512_vnni"), X(LEAF7, 44, "avx512_bitalg"),
+    X(LEAF7, 45, "tme"), X(LEAF7, 46, "avx512_vpopcntdq"), X(LEAF7, 48, "la57"), X(LEAF7, 54, "rdpid"),
+    X(LEAF7, 56, "bus_lock_detect"), X(LEAF7, 57, "cldemote"), X(LEAF7, 59, "movdiri"),
+    X(LEAF7, 60, "movdir64b"), X(LEAF7, 61, "enqcmd"), X(LEAF7, 62, "sgx_lc"),
+    X(LEAF7_EDX, 2, "avx512_4vnniw"), X(LEAF7_EDX, 3, "avx512_4fmaps"), X(LEAF7_EDX, 4, "fsrm"),
+    X(LEAF7_EDX, 8, "avx512_vp2intersect"), X(LEAF7_EDX, 10, "md_clear"), X(LEAF7_EDX, 14, "serialize"),
+    X(LEAF7_EDX, 16, "tsxldtrk"), X(LEAF7_EDX, 18, "pconfig"), X(LEAF7_EDX, 19, "arch_lbr"),
+    X(LEAF7_EDX, 20, "ibt"), X(LEAF7_EDX, 22, "amx_bf16"), X(LEAF7_EDX, 23, "avx512_fp16"),
+    X(LEAF7_EDX, 24, "amx_tile"), X(LEAF7_EDX, 25, "amx_int8"), X(LEAF7_EDX, 28, "flush_l1d"),
+    X(LEAF7_EDX, 29, "arch_capabilities"),
+    XH(XCR0, 0, "xstate-x87"), XH(XCR0, 1, "xstate-sse"), XH(XCR0, 2, "xstate-avx"), XH(XCR0, 3, "xstate-bndregs"),
+    XH(XCR0, 4, "xstate-bndcsr"), XH(XCR0, 5, "xstate-opmask"), XH(XCR0, 6, "xstate-zmm_hi256"),
+    XH(XCR0, 7, "xstate-hi16_zmm"), XH(XCR0, 9, "xstate-pkru"), XH(XCR0, 17, "xstate-xtilecfg"),
+    XH(XCR0, 18, "xstate-xtiledata"),
+};
+#undef X
+#undef XH
+
+#define A(bit, name) {GUEST_CPU_AARCH64_HWCAP, bit, 0, name}
+#define A2(bit, name) {GUEST_CPU_AARCH64_HWCAP2, bit, 0, name}
+static const Feature aarch64_features[] = {
+    A(0, "fp"), A(1, "asimd"), A(2, "evtstrm"), A(3, "aes"), A(4, "pmull"), A(5, "sha1"), A(6, "sha2"),
+    A(7, "crc32"), A(8, "atomics"), A(9, "fphp"), A(10, "asimdhp"), A(11, "cpuid"), A(12, "asimdrdm"),
+    A(13, "jscvt"), A(14, "fcma"), A(15, "lrcpc"), A(16, "dcpop"), A(17, "sha3"), A(18, "sm3"), A(19, "sm4"),
+    A(20, "asimddp"), A(21, "sha512"), A(22, "sve"), A(23, "asimdfhm"), A(24, "dit"), A(25, "uscat"),
+    A(26, "ilrcpc"), A(27, "flagm"), A(28, "ssbs"), A(29, "sb"), A(30, "paca"), A(31, "pacg"),
+    A2(0, "dcpodp"), A2(1, "sve2"), A2(2, "sveaes"), A2(3, "svepmull"), A2(4, "svebitperm"), A2(5, "svesha3"),
+    A2(6, "svesm4"), A2(7, "flagm2"), A2(8, "frint"), A2(9, "svei8mm"), A2(10, "svef32mm"), A2(11, "svef64mm"),
+    A2(12, "svebf16"), A2(13, "i8mm"), A2(14, "bf16"), A2(15, "dgh"), A2(16, "rng"), A2(17, "bti"), A2(18, "mte"),
+};
+#undef A
+#undef A2
+
+static const Feature *features_of(GuestMachine machine, size_t *count) {
+    if (machine == GUEST_AARCH64) {
+        *count = sizeof(aarch64_features) / sizeof(aarch64_features[0]);
+        return aarch64_features;
+    }
+    *count = sizeof(x86_features) / sizeof(x86_features[0]);
+    return x86_features;
+}
+
+// The name of a feature bit, or NULL when the tables do not name it.
+static const char *feature_name(GuestMachine machine, unsigned word, unsigned bit) {
+    size_t count;
+    const Feature *features = features_of(machine, &count);
+    for (size_t i = 0; i < count; ++i)
+        if (features[i].word == word && features[i].bit == bit) return features[i].name;
+    return NULL;
+}
+
+GuestCpuBaseline guest_cpu_default_baseline(GuestMachine machine) {
+    // x86-64 guests see the host until a snapshot needs them to be portable: hiding AVX2 and the
+    // like costs every guest its fastest string functions, and CPUID then has to trap.
+    return machine == GUEST_AARCH64 ? GUEST_CPU_ARMV8_CRYPTO : GUEST_CPU_HOST;
+}
+
+int guest_cpu_baseline_parse(GuestMachine machine, const char *name) {
+    if (!name) return -1;
+    if (machine == GUEST_X86_64 && !strcmp(name, "x86-64")) return GUEST_CPU_X86_64_V1;
+    for (size_t i = 0; i < sizeof(baselines) / sizeof(baselines[0]); ++i)
+        if (baselines[i].machine == machine && !strcmp(baselines[i].name, name)) return (int)baselines[i].baseline;
+    return -1;
+}
+
+const char *guest_cpu_baseline_name(GuestCpuBaseline baseline) {
+    const Baseline *b = find_baseline(baseline);
+    return b ? b->name : "unknown";
+}
+
+#if HOST_X86_64
+static uint64_t host_xgetbv0(void) {
+    uint32_t low, high;
+    __asm__ volatile("xgetbv" : "=a"(low), "=d"(high) : "c"(0));
+    return (uint64_t)high << 32 | low;
+}
+#endif
+
+int guest_cpu_host(GuestMachine machine, GuestCpuModel *out) {
+#if HOST_X86_64
+    if (machine != GUEST_X86_64) return -1;
+    *out = (GuestCpuModel){.format = GUEST_CPU_MODEL_FORMAT, .machine = GUEST_X86_64, .baseline = GUEST_CPU_HOST};
+    unsigned a, b, c, d, max = __get_cpuid_max(0, NULL);
+    if (max >= 1) {
+        __cpuid(1, a, b, c, d);
+        out->words[GUEST_CPU_X86_LEAF1] = d | (uint64_t)c << 32;
+        if (c & 1u << X86_OSXSAVE_BIT) out->words[GUEST_CPU_X86_XCR0] = host_xgetbv0();
+    }
+    if (max >= 7) {
+        __cpuid_count(7, 0, a, b, c, d);
+        out->words[GUEST_CPU_X86_LEAF7] = b | (uint64_t)c << 32;
+        uint64_t edx = d;
+        if (a >= 1) __cpuid_count(7, 1, a, b, c, d);
+        else a = 0;
+        out->words[GUEST_CPU_X86_LEAF7_EDX] = edx | (uint64_t)a << 32;
+    }
+    if (max >= 0xd) {
+        __cpuid_count(0xd, 1, a, b, c, d);
+        out->words[GUEST_CPU_X86_XSAVE] = a;
+    }
+    if (__get_cpuid_max(0x80000000u, NULL) >= 0x80000001u) {
+        __cpuid(0x80000001u, a, b, c, d);
+        out->words[GUEST_CPU_X86_EXT1] = d | (uint64_t)c << 32;
+    }
+    return 0;
+#else
+    (void)machine, (void)out;
+    return -1;
+#endif
+}
+
+// The first bit of `want` that `have` lacks, as a message naming it.
+static const char *first_missing(GuestMachine machine, const uint64_t want[GUEST_CPU_WORDS],
+                                 const uint64_t have[GUEST_CPU_WORDS], const char **missing) {
+    for (unsigned word = 0; word < GUEST_CPU_WORDS; ++word) {
+        uint64_t lacking = want[word] & ~have[word];
+        if (!lacking) continue;
+        unsigned bit = (unsigned)__builtin_ctzll(lacking);
+        if (missing) *missing = feature_name(machine, word, bit);
+        return "the host CPU lacks a feature the guest's CPU has";
+    }
+    return NULL;
+}
+
+const char *guest_cpu_model_init(GuestCpuModel *model, GuestMachine machine, GuestCpuBaseline baseline,
+                                 const GuestCpuModel *host) {
+    const Baseline *b = find_baseline(baseline);
+    if (!b || b->machine != machine) return "the CPU baseline is not one for the guest's architecture";
+    if (host && host->machine != machine) return "the host CPU model is for another architecture";
+    *model = (GuestCpuModel){.format = GUEST_CPU_MODEL_FORMAT, .machine = (uint16_t)machine,
+                             .baseline = (uint16_t)baseline};
+    if (baseline == GUEST_CPU_HOST) {
+        if (!host) return "the host CPU cannot be asked for its features";
+        memcpy(model->words, host->words, sizeof(model->words));
+        return NULL;
+    }
+    if (host && first_missing(machine, b->words, host->words, NULL))
+        return "the host CPU lacks a feature of the CPU baseline";
+    memcpy(model->words, b->words, sizeof(model->words));
+    return NULL;
+}
+
+const char *guest_cpu_model_default(GuestMachine machine, GuestCpuModel *model) {
+    GuestCpuModel host;
+    int known = !guest_cpu_host(machine, &host);
+    return guest_cpu_model_init(model, machine, guest_cpu_default_baseline(machine), known ? &host : NULL);
+}
+
+const char *guest_cpu_model_check(const GuestCpuModel *recorded, const GuestCpuModel *host, const char **missing) {
+    if (missing) *missing = NULL;
+    if (recorded->format != GUEST_CPU_MODEL_FORMAT) return "the CPU model was recorded in an unknown format";
+    if (host->machine != recorded->machine) return "the host CPU is of another architecture";
+    return first_missing((GuestMachine)recorded->machine, recorded->words, host->words, missing);
+}
+
+void guest_cpu_auxv(const GuestCpuModel *model, GuestCpuAux *out) {
+    if (model->machine == GUEST_AARCH64) {
+        *out = (GuestCpuAux){.hwcap = model->words[GUEST_CPU_AARCH64_HWCAP],
+                             .hwcap2 = model->words[GUEST_CPU_AARCH64_HWCAP2], .platform = "aarch64"};
+    } else {
+        // Linux's x86 AT_HWCAP is CPUID 1 EDX. Its AT_HWCAP2 (ring-3 MWAIT, FSGSBASE) stays 0: the
+        // engines keep the guest's FS base themselves.
+        *out = (GuestCpuAux){.hwcap = (uint32_t)model->words[GUEST_CPU_X86_LEAF1], .hwcap2 = 0, .platform = "x86_64"};
+    }
+}
+
+size_t guest_cpu_features_text(const GuestCpuModel *model, char *out, size_t size) {
+    size_t count, length = 0;
+    const Feature *features = features_of((GuestMachine)model->machine, &count);
+    if (size) out[0] = 0;
+    for (size_t i = 0; i < count; ++i) {
+        const Feature *f = &features[i];
+        if (f->hidden || !(model->words[f->word] >> f->bit & 1)) continue;
+        size_t need = strlen(f->name) + (length ? 1 : 0);
+        if (length + need >= size) break;
+        length += (size_t)snprintf(out + length, size - length, "%s%s", length ? " " : "", f->name);
+    }
+    return length;
+}
+
+static int is_x86_named(const GuestCpuModel *model) {
+    return model->machine == GUEST_X86_64 && model->baseline != GUEST_CPU_HOST;
+}
+
+// CPUID 0xd, the XSAVE leaf: only the components the guest's XCR0 has.
+static void x86_xsave_leaf(const GuestCpuModel *model, uint32_t subleaf, uint32_t regs[4]) {
+    uint64_t xcr0 = model->words[GUEST_CPU_X86_XCR0];
+    if (!(model->words[GUEST_CPU_X86_LEAF1] & HIGH(X86_XSAVE_BIT))) {
+        memset(regs, 0, 4 * sizeof(regs[0]));
+    } else if (subleaf == 0) {
+        regs[0] = (uint32_t)xcr0;
+        regs[3] = (uint32_t)(xcr0 >> 32);
+        if (regs[1] < X86_XSAVE_PORTABLE_BYTES) regs[1] = X86_XSAVE_PORTABLE_BYTES;
+        if (regs[2] < X86_XSAVE_PORTABLE_BYTES) regs[2] = X86_XSAVE_PORTABLE_BYTES;
+    } else if (subleaf == 1) {
+        regs[0] &= (uint32_t)model->words[GUEST_CPU_X86_XSAVE];
+        regs[1] = regs[2] = regs[3] = 0; // no XSAVES, so no supervisor components
+    } else if (subleaf >= 64 || !(xcr0 >> subleaf & 1)) {
+        memset(regs, 0, 4 * sizeof(regs[0]));
+    }
+}
+
+void guest_cpu_x86_cpuid(const GuestCpuModel *model, uint32_t leaf, uint32_t subleaf, uint32_t regs[4]) {
+    if (!is_x86_named(model)) return;
+    const uint64_t *w = model->words;
+    switch (leaf) {
+    case 1:
+        regs[2] &= (uint32_t)(w[GUEST_CPU_X86_LEAF1] >> 32);
+        regs[3] &= (uint32_t)w[GUEST_CPU_X86_LEAF1];
+        break;
+    case 7:
+        if (subleaf == 0) {
+            regs[0] = w[GUEST_CPU_X86_LEAF7_EDX] >> 32 ? 1 : 0; // the last subleaf
+            regs[1] &= (uint32_t)w[GUEST_CPU_X86_LEAF7];
+            regs[2] &= (uint32_t)(w[GUEST_CPU_X86_LEAF7] >> 32);
+            regs[3] &= (uint32_t)w[GUEST_CPU_X86_LEAF7_EDX];
+        } else {
+            regs[0] = subleaf == 1 ? regs[0] & (uint32_t)(w[GUEST_CPU_X86_LEAF7_EDX] >> 32) : 0;
+            regs[1] = regs[2] = regs[3] = 0;
+        }
+        break;
+    case 0xd: x86_xsave_leaf(model, subleaf, regs); break;
+    case 0x80000001u:
+        regs[2] &= (uint32_t)(w[GUEST_CPU_X86_EXT1] >> 32);
+        regs[3] &= (uint32_t)w[GUEST_CPU_X86_EXT1];
+        break;
+    default:
+        // A hypervisor's leaves describe the host's machine.
+        if (leaf >= 0x40000000u && leaf < 0x40000100u) memset(regs, 0, 4 * sizeof(regs[0]));
+        break;
+    }
+}
+
+int guest_cpu_x86_xgetbv(const GuestCpuModel *model, uint32_t index, uint64_t host_value, uint64_t *value) {
+    if (!is_x86_named(model)) {
+        *value = host_value;
+        return 0;
+    }
+    const uint64_t *w = model->words;
+    if (!(w[GUEST_CPU_X86_LEAF1] & HIGH(X86_OSXSAVE_BIT))) return -1;
+    if (index == 1 && !(w[GUEST_CPU_X86_XSAVE] & BIT(X86_XGETBV1_BIT))) return -1;
+    if (index > 1) return -1;
+    *value = host_value & w[GUEST_CPU_X86_XCR0];
+    return 0;
+}
+
+int guest_cpu_aarch64_id_register(const GuestCpuModel *model, uint32_t mrs, uint64_t *value) {
+    if ((mrs & 0xfffff81fu) != 0xd5380000u) return -1; // MRS Xt, S3_0_C0_C0..7_*
+    uint64_t hwcap = model ? model->words[GUEST_CPU_AARCH64_HWCAP]
+                           : find_baseline(guest_cpu_default_baseline(GUEST_AARCH64))->words[GUEST_CPU_AARCH64_HWCAP];
+#define HAS(bit) ((hwcap >> (bit)) & 1)
+    switch (mrs) {
+    case 0xd5380000u: *value = UINT64_C(0x410fd034); break; // MIDR_EL1: a Cortex-A53
+    case 0xd5380400u: // ID_AA64PFR0_EL1: FP and AdvSIMD are 0 when present, 0xf when not
+        *value = (HAS(A64_FP) ? 0 : UINT64_C(0xf) << 16) | (HAS(A64_ASIMD) ? 0 : UINT64_C(0xf) << 20);
+        break;
+    case 0xd5380600u: // ID_AA64ISAR0_EL1
+        *value = (uint64_t)(HAS(A64_PMULL) ? 2 : HAS(A64_AES)) << 4 | (uint64_t)HAS(A64_SHA1) << 8 |
+                 (uint64_t)(HAS(A64_SHA512) ? 2 : HAS(A64_SHA2)) << 12 | (uint64_t)HAS(A64_CRC32) << 16 |
+                 (uint64_t)(HAS(A64_ATOMICS) ? 2 : 0) << 20 | (uint64_t)HAS(A64_ASIMDRDM) << 28 |
+                 (uint64_t)HAS(A64_SHA3) << 32 | (uint64_t)HAS(A64_SM3) << 36 | (uint64_t)HAS(A64_SM4) << 40 |
+                 (uint64_t)HAS(A64_ASIMDDP) << 44 | (uint64_t)HAS(A64_ASIMDFHM) << 48;
+        break;
+    default: *value = 0; break; // the other ID registers: nothing beyond the base architecture
+    }
+#undef HAS
+    return 0;
+}

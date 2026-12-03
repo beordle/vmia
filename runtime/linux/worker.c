@@ -5,7 +5,8 @@
 //
 // ELFRUN_ENGINE=shadow|aot chooses the engine; see select_engine. ELFRUN_INSN_POLICY sets
 // what the engines do with host-revealing instructions (x86_insn_policy_parse), for
-// example ELFRUN_INSN_POLICY=cpuid=emulate,rdtsc=emulate,rdrand=forbid.
+// example ELFRUN_INSN_POLICY=cpuid=emulate,rdtsc=emulate,rdrand=forbid. ELFRUN_CPU names the
+// CPU baseline the guest is shown (choose_cpu), for example ELFRUN_CPU=x86-64-v2.
 //
 // ELFRUN_ROOT is the host directory that is the guest's root file system, the host's own root
 // when unset. The guest cannot leave it (host/posix/dir_fs.h). /proc, /sys and /dev are the
@@ -123,6 +124,9 @@ static struct {
     DirFs root;    // the guest's root file system
     DirFs devices; // the host's /dev, below the kernel's devices
     KernelMount host_devices;
+    GuestCpuModel cpu; // what the guest is shown of its CPU (choose_cpu)
+    GuestCpuAux cpu_aux;
+    char cpu_features[1024];
     pthread_mutex_t lock;
     pthread_cond_t thread_ended; // live_threads went down
     WorkerThread main_thread;
@@ -622,7 +626,7 @@ static int64_t exec_program(KernelTask *task, const uint64_t args[6]) {
     linux_program_release(&current_program);
     current_program = prepared;
     LinuxProgram program;
-    if (linux_program_install(&worker.space, &current_program, &program)) die_by_signal(SIGSEGV);
+    if (linux_program_install(&worker.space, &current_program, &worker.cpu_aux, &program)) die_by_signal(SIGSEGV);
     set_process_info();
     pthread_mutex_unlock(&worker.lock);
     worker.engine->enter(thread, &program);
@@ -814,6 +818,23 @@ static const LinuxEngine *select_engine(const LinuxEngineConfig *config) {
     fail("ELFRUN_ENGINE must be shadow or aot");
 }
 
+// The CPU the guest is shown (abi/cpu_model.h): the baseline ELFRUN_CPU names, the host's CPU
+// when it is unset. CPUID, XGETBV, the auxiliary vector and /proc/cpuinfo all show it.
+static void choose_cpu(X86InsnPolicy *policy) {
+    const char *name = getenv("ELFRUN_CPU");
+    int baseline = name && *name ? guest_cpu_baseline_parse(GUEST_X86_64, name)
+                                 : (int)guest_cpu_default_baseline(GUEST_X86_64);
+    if (baseline < 0) fail("ELFRUN_CPU must be host, x86-64-v1, x86-64-v2, x86-64-v3 or x86-64-v4");
+    GuestCpuModel host;
+    if (guest_cpu_host(GUEST_X86_64, &host)) fail("cannot read the host CPU's features");
+    const char *message = guest_cpu_model_init(&worker.cpu, GUEST_X86_64, (GuestCpuBaseline)baseline, &host);
+    if (message) fail(message);
+    x86_insn_policy_set_cpu(policy, &worker.cpu);
+    guest_cpu_auxv(&worker.cpu, &worker.cpu_aux);
+    guest_cpu_features_text(&worker.cpu, worker.cpu_features, sizeof(worker.cpu_features));
+    worker.vfs.proc.cpu_features = worker.cpu_features;
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) {
         fprintf(stderr, "usage: elfrun-linux PROGRAM [ARG...]\n");
@@ -845,6 +866,7 @@ int main(int argc, char **argv) {
     };
     const char *message = x86_insn_policy_parse(getenv("ELFRUN_INSN_POLICY"), &config.insn_policy);
     if (message) fail(message);
+    choose_cpu(&config.insn_policy);
     size_t envc = 0;
     while (environ[envc]) ++envc;
     int error = kernel_exec_open(&worker.kernel_files, argv[1], (size_t)argc - 1, argv + 1, envc, environ,
@@ -855,7 +877,7 @@ int main(int argc, char **argv) {
         _exit(EXIT_WORKER_FAILURE);
     }
     LinuxProgram program;
-    if ((error = linux_program_install(&worker.space, &current_program, &program))) {
+    if ((error = linux_program_install(&worker.space, &current_program, &worker.cpu_aux, &program))) {
         fprintf(stderr, "elfrun-linux: cannot load %s: %s\n", argv[1], strerror(-error));
         _exit(EXIT_WORKER_FAILURE);
     }

@@ -32,8 +32,6 @@ typedef struct {
     // The instruction the vDSO enters the kernel with (core/vdso.h), and its page's protection.
     uint32_t vdso_trap;
     DWORD vdso_protection;
-    // AT_HWCAP on the initial stack.
-    uint64_t hwcap;
     // Whether the worker runs an ELF file: what it keeps about it (WindowsMappedElf.accepted), or
     // NULL to refuse it, which makes the program ENOEXEC and a library a plain file mapping.
     // `interpreter` is set for a program's PT_INTERP. Without the hook every file is accepted,

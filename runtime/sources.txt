@@ -76,9 +76,11 @@ arch/aarch64/shadow_entry.S
 # sets KernelProcess.abi.
 [abi-x86_64]
 abi/x86_64/signal_frame.c
+abi/cpu_model.c
 
 [abi-aarch64]
 abi/aarch64/signal_frame.c
+abi/cpu_model.c
 
 [arch-x86_64]
 arch/x86_64/shadow_emit.c

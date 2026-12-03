@@ -1,5 +1,6 @@
 #!/bin/sh
-# Builds the x86-64 translator (runtime/arch/x86_64/) into each tests/arch/x86_64/test_*.c and
+# Builds the x86-64 translator (runtime/arch/x86_64/), with the CPU model its instruction policy
+# shows (runtime/abi/cpu_model.c), into each tests/arch/x86_64/test_*.c and
 # runs it.
 #
 #   sh tests/arch/x86_64/run.sh [OUT_DIR]
@@ -26,7 +27,7 @@ out=$(CDPATH= cd -- "$out" && pwd)
 # shellcheck disable=SC2086 # CFLAGS is a list of words
 set -- -std=c11 -D_GNU_SOURCE -O1 -g -Wall -Wextra -Werror -UNDEBUG ${CFLAGS:-} \
     -I "$runtime" -I "$here/../../core"
-translator=$(runtime_sources "$runtime" arch-x86_64 | grep -v '\.S$')
+translator="$(runtime_sources "$runtime" arch-x86_64 | grep -v '\.S$') $runtime/abi/cpu_model.c"
 
 passed=0
 failed=

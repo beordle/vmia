@@ -2,6 +2,7 @@
 #define ELF_RUNTIME_ARCH_AARCH64_SHADOW_EMIT_H
 
 #include "shadow_abi.h"
+#include "../../abi/cpu_model.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -72,6 +73,7 @@ typedef struct {
     uintptr_t fixed_bias;        // host_bias for guest addresses < 4 GiB (when redirect_low_window != 0)
     int redirect_low_window;     // non-zero to redirect < 4 GiB memory accesses via x27 (fixed_bias)
     int immutable;               // non-zero for read-only RX code pages (enables direct cross-page patching)
+    const GuestCpuModel *cpu;    // what MRS of the CPU ID registers reads; NULL for the default baseline
 } AArch64TranslateRequest;
 
 typedef struct {
