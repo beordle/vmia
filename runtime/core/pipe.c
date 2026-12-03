@@ -12,7 +12,6 @@ typedef struct {
     uint32_t used;
     int readers;
     int writers;
-    int dgram;
     struct KernelFifo *fifo; // the named pipe this is the pipe of, or NULL
     uint8_t buf[KERNEL_PIPE_CAP];
 } PipeRing;
@@ -36,23 +35,13 @@ struct KernelFifo {
     uint64_t reader_opens, writer_opens; // ends ever opened for reading, for writing
 };
 
-typedef struct {
-    PipeRing *rx;
-    PipeRing *tx;
-    int dgram;
-    int rd_closed;
-    int wr_closed;
-    unsigned open_flags;
-} UnixPairEnd;
-
-static PipeRing *ring_new(int dgram) {
+static PipeRing *ring_new(void) {
     PipeRing *r = calloc(1, sizeof(*r));
     if (!r) return NULL;
     kernel_mutex_init(&r->lock);
     kernel_wq_init(&r->waiters);
     r->readers = 1;
     r->writers = 1;
-    r->dgram = dgram;
     return r;
 }
 
@@ -117,19 +106,9 @@ static int64_t ring_try_read(PipeRing *r, void *buf, size_t len) {
         kernel_mutex_unlock(&r->lock);
         return eof ? 0 : -LINUX_EAGAIN;
     }
-    int64_t got = 0;
-    if (r->dgram) {
-        uint32_t dlen = 0;
-        ring_read_bytes(r, &dlen, sizeof(dlen));
-        size_t copy = dlen < len ? dlen : len;
-        ring_read_bytes(r, buf, copy);
-        if (dlen > copy) ring_read_bytes(r, NULL, dlen - copy);
-        got = (int64_t)copy;
-    } else {
-        size_t take = r->used < len ? r->used : len;
-        ring_read_bytes(r, buf, take);
-        got = (int64_t)take;
-    }
+    size_t take = r->used < len ? r->used : len;
+    ring_read_bytes(r, buf, take);
+    int64_t got = (int64_t)take;
     kernel_mutex_unlock(&r->lock);
     kernel_wq_notify(&r->waiters, GUEST_EVENT_OUT);
     return got;
@@ -142,23 +121,6 @@ static int64_t ring_try_write(PipeRing *r, const void *buf, size_t len) {
         return -LINUX_EPIPE;
     }
     size_t free_space = KERNEL_PIPE_CAP - r->used;
-    if (r->dgram) {
-        if (len > KERNEL_PIPE_CAP - sizeof(uint32_t)) {
-            kernel_mutex_unlock(&r->lock);
-            return -LINUX_EMSGSIZE;
-        }
-        size_t need = sizeof(uint32_t) + len;
-        if (free_space < need) {
-            kernel_mutex_unlock(&r->lock);
-            return -LINUX_EAGAIN;
-        }
-        uint32_t dlen = (uint32_t)len;
-        ring_write_bytes(r, &dlen, sizeof(dlen));
-        if (len) ring_write_bytes(r, buf, len);
-        kernel_mutex_unlock(&r->lock);
-        kernel_wq_notify(&r->waiters, GUEST_EVENT_IN);
-        return (int64_t)len;
-    }
     if (len == 0) {
         kernel_mutex_unlock(&r->lock);
         return 0;
@@ -299,7 +261,7 @@ static const KernelFileOps pipe_ops = {
 int kernel_pipe_create(GuestFdTable *table, uint64_t flags, int out_fds[2]) {
     if (flags & ~(uint64_t)(KOPEN_NONBLOCK | KOPEN_CLOEXEC))
         return -LINUX_EINVAL;
-    PipeRing *ring = ring_new(0);
+    PipeRing *ring = ring_new();
     if (!ring) return -LINUX_ENOMEM;
     PipeEnd *rd = calloc(1, sizeof(*rd));
     PipeEnd *wr = calloc(1, sizeof(*wr));
@@ -376,7 +338,7 @@ int kernel_fifo_open(KernelFifo *fifo, unsigned open_flags, const KernelBlockHoo
             free(end);
             return -LINUX_ENXIO;
         }
-        if (!(ring = ring_new(0))) {
+        if (!(ring = ring_new())) {
             kernel_mutex_unlock(&fifo->lock);
             free(end);
             return -LINUX_ENOMEM;
@@ -434,158 +396,13 @@ int kernel_fifo_open(KernelFifo *fifo, unsigned open_flags, const KernelBlockHoo
     return error;
 }
 
-// ---- UnixPairEnd (in-process socketpair) KernelFileOps ----
-
-static int64_t pair_read(void *obj, void *buf, size_t len, unsigned open_flags) {
-    (void)open_flags;
-    UnixPairEnd *end = obj;
-    if (end->rd_closed) return 0;
-    if (len == 0 && !end->dgram) return 0;
-    return ring_try_read(end->rx, buf, len);
-}
-
-static int64_t pair_write(void *obj, const void *buf, size_t len, unsigned open_flags) {
-    (void)open_flags;
-    UnixPairEnd *end = obj;
-    if (end->wr_closed) return -LINUX_EPIPE;
-    return ring_try_write(end->tx, buf, len);
-}
-
-static int64_t pair_ioctl(void *obj, uint32_t req, void *arg) {
-    UnixPairEnd *end = obj;
-    if (req == KERNEL_FIONREAD && arg) {
-        kernel_mutex_lock(&end->rx->lock);
-        int32_t avail = (int32_t)end->rx->used;
-        kernel_mutex_unlock(&end->rx->lock);
-        memcpy(arg, &avail, sizeof(avail));
-        return 0;
-    }
-    return -LINUX_ENOTTY;
-}
-
-static uint32_t pair_poll_mask(void *obj) {
-    UnixPairEnd *end = obj;
-    uint32_t rm = end->rd_closed ? (GUEST_EVENT_IN | GUEST_EVENT_HUP | GUEST_EVENT_RDHUP)
-                                 : ring_poll_read(end->rx);
-    uint32_t wm = end->wr_closed ? GUEST_EVENT_OUT : ring_poll_write(end->tx);
-    return rm | wm;
-}
-
-static KernelWaiterQueue *pair_wait_queue(void *obj, int for_write) {
-    UnixPairEnd *end = obj;
-    if (for_write) return end->tx ? &end->tx->waiters : NULL;
-    return end->rx ? &end->rx->waiters : NULL;
-}
-
-static int pair_get_flags(void *obj) {
-    UnixPairEnd *end = obj;
-    return (int)end->open_flags;
-}
-
-static int pair_set_flags(void *obj, unsigned open_flags) {
-    UnixPairEnd *end = obj;
-    end->open_flags = KOPEN_RDWR | (open_flags & KOPEN_NONBLOCK);
-    return 0;
-}
-
-static int pair_stat(void *obj, KernelStat *out) {
-    UnixPairEnd *end = obj;
-    memset(out, 0, sizeof(*out));
-    out->ino = (uint64_t)(uintptr_t)end;
-    out->mode = 0140777u; // S_IFSOCK | 0777
-    out->nlink = 1;
-    out->uid = 1000;
-    out->gid = 1000;
-    out->blksize = 4096;
-    return 0;
-}
-
-static int pair_shutdown(void *obj, int how) {
-    UnixPairEnd *end = obj;
-    if (how < 0 || how > 2) return -LINUX_EINVAL;
-    if ((how == 0 || how == 2) && !end->rd_closed) {
-        end->rd_closed = 1;
-        ring_release(end->rx, 0);
-        end->rx = NULL;
-    }
-    if ((how == 1 || how == 2) && !end->wr_closed) {
-        end->wr_closed = 1;
-        ring_release(end->tx, 1);
-        end->tx = NULL;
-    }
-    return 0;
-}
-
-static void pair_close(void *obj) {
-    UnixPairEnd *end = obj;
-    if (end->rx) ring_release(end->rx, 0);
-    if (end->tx) ring_release(end->tx, 1);
-    free(end);
-}
-
-static int pair_describe(void *obj, char *out, size_t cap) {
-    return kernel_file_inode_name(pair_stat, obj, out, cap);
-}
-
-static const KernelFileOps pair_ops = {
-    .scope = KSCOPE_PROCESS,
-    .read = pair_read,
-    .write = pair_write,
-    .ioctl = pair_ioctl,
-    .poll_mask = pair_poll_mask,
-    .wait_queue = pair_wait_queue,
-    .set_flags = pair_set_flags,
-    .get_flags = pair_get_flags,
-    .stat = pair_stat,
-    .shutdown = pair_shutdown,
-    .describe = pair_describe,
-    .close = pair_close,
-};
-
-int kernel_socketpair_create(GuestFdTable *table, int sock_type, uint64_t flags, int out_fds[2]) {
-    int base_type = sock_type & 0xff;
-    if (base_type != 1 && base_type != 2) return -LINUX_ESOCKTNOSUPPORT;
-    int dgram = (base_type == 2);
-    PipeRing *a_to_b = ring_new(dgram);
-    PipeRing *b_to_a = ring_new(dgram);
-    UnixPairEnd *end0 = calloc(1, sizeof(*end0));
-    UnixPairEnd *end1 = calloc(1, sizeof(*end1));
-    if (!a_to_b || !b_to_a || !end0 || !end1) {
-        free(end0);
-        free(end1);
-        if (a_to_b) { kernel_wq_destroy(&a_to_b->waiters); kernel_mutex_destroy(&a_to_b->lock); free(a_to_b); }
-        if (b_to_a) { kernel_wq_destroy(&b_to_a->waiters); kernel_mutex_destroy(&b_to_a->lock); free(b_to_a); }
-        return -LINUX_ENOMEM;
-    }
-    unsigned nb = (flags & KOPEN_NONBLOCK) ? KOPEN_NONBLOCK : 0;
-    unsigned cloexec = (flags & KOPEN_CLOEXEC) ? GUEST_FD_CLOEXEC : 0;
-    *end0 = (UnixPairEnd){.rx = b_to_a, .tx = a_to_b, .dgram = dgram, .open_flags = KOPEN_RDWR | nb};
-    *end1 = (UnixPairEnd){.rx = a_to_b, .tx = b_to_a, .dgram = dgram, .open_flags = KOPEN_RDWR | nb};
-
-    GuestFdResource r0 = {.metadata = end0, .kind = GUEST_FILE_KERNEL, .ops = &pair_ops};
-    GuestFdResource r1 = {.metadata = end1, .kind = GUEST_FILE_KERNEL, .ops = &pair_ops};
-    int fd0 = guest_fd_add(table, r0, cloexec);
-    if (fd0 < 0) {
-        pair_close(end1);
-        return fd0;
-    }
-    int fd1 = guest_fd_add(table, r1, cloexec);
-    if (fd1 < 0) {
-        guest_fd_close(table, fd0);
-        return fd1;
-    }
-    out_fds[0] = fd0;
-    out_fds[1] = fd1;
-    return 0;
-}
-
 // ---- Unified blocking/nonblocking read & write over KernelFileOps + WaiterQueue ----
 
 int64_t kernel_file_read(GuestFdResource resource, void *buf, size_t len, const KernelBlockHooks *hooks) {
     if (!resource.ops || !resource.ops->read) return -LINUX_EBADF;
     unsigned flags = resource.ops->get_flags ? (unsigned)resource.ops->get_flags(resource.metadata) : 0;
     int64_t res = resource.ops->read(resource.metadata, buf, len, flags);
-    if (res != -LINUX_EAGAIN || (flags & KOPEN_NONBLOCK)) return res;
+    if (res != -LINUX_EAGAIN || (flags & KOPEN_NONBLOCK) || resource.ops->waits) return res;
 
     KernelWaiterQueue *wq = resource.ops->wait_queue ? resource.ops->wait_queue(resource.metadata, 0) : NULL;
     if (!wq) return -LINUX_EAGAIN;
@@ -625,7 +442,7 @@ int64_t kernel_file_write(GuestFdResource resource, const void *buf, size_t len,
     if (!resource.ops || !resource.ops->write) return -LINUX_EBADF;
     unsigned flags = resource.ops->get_flags ? (unsigned)resource.ops->get_flags(resource.metadata) : 0;
     int64_t res = resource.ops->write(resource.metadata, buf, len, flags);
-    if (res != -LINUX_EAGAIN || (flags & KOPEN_NONBLOCK)) return res;
+    if (res != -LINUX_EAGAIN || (flags & KOPEN_NONBLOCK) || resource.ops->waits) return res;
 
     KernelWaiterQueue *wq = resource.ops->wait_queue ? resource.ops->wait_queue(resource.metadata, 1) : NULL;
     if (!wq) return -LINUX_EAGAIN;

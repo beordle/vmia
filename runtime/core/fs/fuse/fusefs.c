@@ -835,7 +835,7 @@ static int open_found(FuseFs *fs, const Found *found, const char *path, uint64_t
     int no_open = result == -LINUX_ENOSYS && (connection.flags & (directory ? FUSE_NO_OPENDIR_SUPPORT
                                                                               : FUSE_NO_OPEN_SUPPORT));
     if (result < 0 && !no_open) return (int)result;
-    // FOPEN_PASSTHROUGH: offered only with a broker (Instance.import_handle); until the imported
+    // FOPEN_PASSTHROUGH: offered only with a broker (Instance.hold_handle); until the held
     // handle becomes this process's open file (refactor/12-fuse.md, section 9) the daemon still
     // answers READ and WRITE for it.
     KernelFuseFile shared = {.fh = opened.fh, .nodeid = found->nodeid, .open_flags = opened.open_flags,

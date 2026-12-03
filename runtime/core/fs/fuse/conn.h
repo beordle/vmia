@@ -30,9 +30,9 @@ enum {
 };
 
 typedef struct {
-    int32_t id;     // 0: free
-    int32_t owner;  // the daemon process that registered it
-    int64_t handle; // the backing file's host handle in the owner's process
+    int32_t id;    // 0: free
+    int32_t owner; // the daemon process that registered it
+    int64_t hold;  // the broker's hold of the backing file (Instance.hold_handle)
 } KernelFuseBacking;
 
 // The connection's record (KernelChannel.user).
@@ -110,10 +110,13 @@ int64_t kernel_fuse_conn_read(KernelFuseConn *conn, void *buffer, size_t capacit
 // message, -ENOENT for a reply to no request.
 int64_t kernel_fuse_conn_write(KernelFuseConn *conn, const void *buffer, size_t length);
 int kernel_fuse_conn_ready(KernelFuseConn *conn);
-// FUSE_DEV_IOC_BACKING_OPEN of a host file whose handle in the calling process is `handle`: the
-// backing id, or -EOPNOTSUPP when the instance cannot import handles (Instance.import_handle:
-// passthrough is not offered at all), -EPERM when the daemon did not agree to it, -ENOMEM when
-// the table is full. BACKING_CLOSE: 0, -EPERM likewise, -ENOENT for an id not registered.
+// FUSE_DEV_IOC_BACKING_OPEN of a host file whose handle in the calling process is `handle`, which
+// the instance's broker holds from then on (Instance.hold_handle, the same hold a host file in
+// flight in an AF_UNIX socket is): the backing id, or -EOPNOTSUPP when the instance cannot hold
+// handles (passthrough is not offered at all), -EPERM when the daemon did not agree to it,
+// -ENOMEM when the table is full, or the hold's error. BACKING_CLOSE releases the hold: 0, -EPERM
+// likewise, -ENOENT for an id not registered. Clients fetch a backing file with
+// Instance.fetch_handle.
 int kernel_fuse_backing_open(KernelFuseConn *conn, int64_t handle);
 int kernel_fuse_backing_close(KernelFuseConn *conn, int32_t id);
 

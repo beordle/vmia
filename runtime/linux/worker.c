@@ -190,10 +190,13 @@ static _Noreturn void fail(const char *message) {
 // space's lock (KernelLocks.mm) is linux/memory.h's.
 
 // Guest sockets are host sockets (core/socket.h); those on the guest's own addresses are the
-// instance's loopback network (core/net/loopback.h). Unix domain sockets are not supported yet:
-// their names would be the host's, outside the guest's root.
-static const GuestSockets sockets = {
-    .memory = &worker.space.memory, .files = &worker.files, .unlock = kernel_block_begin_current, .lock = kernel_block_end_current};
+// instance's loopback network (core/net/loopback.h). AF_UNIX sockets are the instance's own, in
+// its shared memory (core/net/unix_socket.h), named in the guest's mounts.
+static const GuestSockets sockets = {.memory = &worker.space.memory,
+                                     .files = &worker.files,
+                                     .kernel_files = &worker.kernel_files,
+                                     .unlock = kernel_block_begin_current,
+                                     .lock = kernel_block_end_current};
 
 static int64_t host_result(int64_t result) { return result < 0 ? -(int64_t)errno : result; }
 
@@ -641,12 +644,19 @@ static pid_t fork_host(void) {
 // its pid: the host's signals stay blocked until the child's queues are cleared
 // (kernel_signal_on_fork), so such a signal reaches the child's after that.
 static pid_t fork_child(KernelTask *task, int32_t pid) {
+    // The instance's holders of the files the child inherits (AF_UNIX sockets) count it first.
+    int prepared = kernel_files_fork_prepare(&worker.kernel_files, pid, 0);
+    if (prepared < 0) {
+        errno = -prepared == LINUX_ENFILE ? ENFILE : ENOMEM;
+        return -1;
+    }
     sigset_t all, previous;
     sigfillset(&all);
     pthread_sigmask(SIG_SETMASK, &all, &previous);
     pthread_mutex_lock(&reaper.lock);
     pid_t host = fork_host();
     int error = errno;
+    if (host < 0) kernel_files_fork_prepare(&worker.kernel_files, pid, 1);
     if (!host) {
         pthread_mutex_init(&reaper.lock, NULL);
         pthread_cond_init(&reaper.forked, NULL);
@@ -671,6 +681,13 @@ static pid_t fork_child(KernelTask *task, int32_t pid) {
     return host;
 }
 
+// A host file another process sent (SCM_RIGHTS), which the broker held: an open file of this
+// worker like any other host file (its status flags are the open file's own, which it shares).
+static int open_handle(Instance *instance, int64_t handle, unsigned open_flags, GuestFdResource *out) {
+    (void)instance, (void)open_flags;
+    return host_file_open((int)handle, NULL, &kernel_block_hooks, out);
+}
+
 static const KernelProcessTableHost table_host = {
     .yield = yield_host, .alive = host_alive, .wait = wait_children, .collect = reap_host_children,
     .notify = notify_parent};
@@ -682,8 +699,12 @@ static void open_instance(void) {
         mmap(NULL, sizeof(*shared), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     if (shared == MAP_FAILED) fail("cannot make the process table");
     linux_broker_start(shared, &table_host);
-    if (kernel_local_instance_init(&worker.instance, shared, 0, &table_host, NULL)) fail("cannot open the process table");
+    if (kernel_local_instance_init(&worker.instance, shared, 0, &table_host, kernel_wake_host(), NULL)) fail("cannot open the process table");
     worker.instance.instance.import_handle = linux_broker_import;
+    worker.instance.instance.hold_handle = linux_broker_hold;
+    worker.instance.instance.fetch_handle = linux_broker_fetch;
+    worker.instance.instance.release_handle = linux_broker_release;
+    worker.instance.instance.open_handle = open_handle;
     worker.process.instance = &worker.instance.instance;
     worker.process.futex_words = &host_words;
 }
@@ -828,6 +849,7 @@ static void become_child_process(KernelTask *task, int32_t pid) {
     kernel_task_alone(task);
     linux_broker_watch(); // threads do not survive fork
     kernel_vfork_forget(&worker.process, free);
+    kernel_local_instance_forked(&worker.instance);
     kernel_process_forked(task, pid, getpid(), gettid());
     kernel_files_after_fork(&worker.kernel_files, 1);
 }

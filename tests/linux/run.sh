@@ -496,6 +496,38 @@ for engine in shadow aot; do
     expect_line "$engine-fuse" stdout 'daemon read ends: ENODEV'
     expect_line "$engine-fuse" stdout 'daemon getxattr requests 1'
 done
+# AF_UNIX sockets (refactor/14-unix-sockets.md): the instance's own, in its shared memory. The
+# program's expectations are Linux's: checked on the host kernel first. The ping-pong prints the
+# latency and throughput of a socketpair stream between two processes.
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/unix.c" -o "$out/unix"
+expect unix-host 0 "$out/unix" all
+for engine in shadow aot; do
+    expect "$engine-unix" 0 env ELFRUN_ENGINE=$engine "$worker" "$out/unix" all
+    for line in stream seqpacket dgram names fork rights cycle credentials blocking; do
+        expect_line "$engine-unix" stdout "check $line"
+    done
+    expect_line "$engine-unix" stdout PASSED
+    expect "$engine-unix-pingpong" 0 env ELFRUN_ENGINE=$engine "$worker" "$out/unix" pingpong 5000
+    expect_line "$engine-unix-pingpong" stdout 'latency [0-9]* ns'
+done
+# Python's socket module over them, from an Alpine root file system with python3 installed
+# (ELFRUN_TEST_PYROOTFS; skipped without one).
+if [ -n "${ELFRUN_TEST_PYROOTFS:-}" ]; then
+    mkdir -p "$ELFRUN_TEST_PYROOTFS/tmp"
+    cp "$here/unix_demo.py" "$ELFRUN_TEST_PYROOTFS/tmp/unix_demo.py"
+    for engine in shadow aot; do
+        expect "$engine-unix-python" 0 env ELFRUN_ENGINE=$engine ELFRUN_ROOT=$ELFRUN_TEST_PYROOTFS "$worker" \
+            /usr/bin/python3 /tmp/unix_demo.py
+        for line in 'demo peer child' 'demo fds fd through a pipe' 'demo echo ECHO ME' 'demo done'; do
+            expect_line "$engine-unix-python" stdout "$line"
+        done
+    done
+fi
+# A snapshot refuses an AF_UNIX socket rather than lose what is queued in it.
+test_name=snapshot-unix
+snapshot_run "$test_name" holding env ELFRUN_CPU=x86-64-v2 "$worker" "$out/unix" hold
+expect_line "$test_name-run" stderr 'elfrun-linux: no snapshot: descriptor [0-9]* (socket:\[[0-9]*\]) is an AF_UNIX socket: .*'
+
 # A snapshot refuses while a FUSE mount exists (here one whose daemon is gone, in the instance's
 # only process), and the guest goes on.
 test_name=snapshot-fuse

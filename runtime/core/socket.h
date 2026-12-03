@@ -15,9 +15,12 @@ typedef struct {
 
 _Static_assert(sizeof(GuestSocketMessage) == 56, "Linux socket message ABI");
 
-typedef struct {
+typedef struct GuestSockets {
     GuestMemory *memory;
     GuestFdTable *files;
+    // The process's mount table, where AF_UNIX path names are (core/net/unix_socket.c); NULL
+    // leaves them unsupported (ENOENT).
+    struct KernelFiles *kernel_files;
     // Called with the guest memory and FD tables held. Blocking operations lease
     // the open socket and stage data before dropping these locks.
     void (*unlock)(void);

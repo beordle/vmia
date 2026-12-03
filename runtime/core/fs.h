@@ -216,9 +216,14 @@ int kernel_files_fchdir(KernelFiles *files, int fd);
 int kernel_files_install(GuestFdTable *table, KernelOpened *opened, uint64_t kflags);
 // What fork leaves to the open files (KernelFileOps.after_fork): called by a host that forks, in
 // the parent (in_child 0) once the child exists and in the child (in_child 1) once the process
-// table knows it as its own guest process (kernel_process_forked) and before it runs guest code, with the process's files as the child has them. Each open file description is told once,
+// table knows it as its own guest process (kernel_process_forked) and before it runs guest code,
+// with the process's files as the child has them. Each open file description is told once,
 // however many descriptors refer to it; in the child, the descriptors of one that fails close.
 void kernel_files_after_fork(KernelFiles *files, int in_child);
+// Before the host's fork, in the parent, with the child's guest pid (KernelFileOps.fork_prepare):
+// each open file description once. With `undo`, after a fork that failed. 0, or the first
+// failure (-ENFILE: the instance's table of holders is full) with nothing left prepared.
+int kernel_files_fork_prepare(KernelFiles *files, int32_t child, int undo);
 // The open file that open produced, and giving it back without installing it.
 const GuestFdResource *kernel_opened_resource(const KernelOpened *opened);
 void kernel_opened_release(KernelOpened *opened);

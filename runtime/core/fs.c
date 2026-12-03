@@ -442,21 +442,56 @@ static void close_file(GuestFdTable *table, const GuestFileDescription *file) {
         if (guest_fd_file(table, fd) == file) guest_fd_close(table, fd);
 }
 
-void kernel_files_after_fork(KernelFiles *files, int in_child) {
-    GuestFdTable *table = files->table;
-    // The descriptions that ask, each once: sorted by address, a repeat is next to its first.
+// The open file descriptions of `table` whose ops have fork_prepare (`prepare`) or after_fork, each
+// once: sorted by address, a repeat is skipped. NULL without memory.
+static GuestFileDescription **descriptions_with(GuestFdTable *table, int prepare, size_t *count) {
     GuestFileDescription **found = malloc(GUEST_FD_LIMIT * sizeof(*found));
-    if (!found) return;
-    size_t count = 0;
+    if (!found) return NULL;
+    size_t total = 0;
     for (int fd = 0; fd < GUEST_FD_LIMIT; ++fd) {
         GuestFileDescription *file = guest_fd_file(table, fd);
         const GuestFdResource *resource = guest_file_resource(file);
-        if (resource && resource->ops && resource->ops->after_fork) found[count++] = file;
+        const KernelFileOps *ops = resource ? resource->ops : NULL;
+        if (ops && (prepare ? ops->fork_prepare != NULL : ops->after_fork != NULL)) found[total++] = file;
     }
-    qsort(found, count, sizeof(*found), by_address);
+    qsort(found, total, sizeof(*found), by_address);
+    size_t unique = 0;
+    for (size_t index = 0; index < total; ++index)
+        if (!unique || found[unique - 1] != found[index]) found[unique++] = found[index];
+    *count = unique;
+    return found;
+}
+
+int kernel_files_fork_prepare(KernelFiles *files, int32_t child, int undo) {
+    size_t count;
+    GuestFileDescription **found = descriptions_with(files->table, 1, &count);
+    if (!found) return -LINUX_ENOMEM;
+    int error = 0;
+    size_t index = 0;
+    for (; index < count; ++index) {
+        const GuestFdResource *resource = guest_file_resource(found[index]);
+        int result = resource->ops->fork_prepare(resource->metadata, child, undo);
+        if (result < 0 && !undo) {
+            error = result;
+            break;
+        }
+    }
+    // A failure lets go of what the ones before it took.
+    while (error && index--) {
+        const GuestFdResource *resource = guest_file_resource(found[index]);
+        resource->ops->fork_prepare(resource->metadata, child, 1);
+    }
+    free(found);
+    return error;
+}
+
+void kernel_files_after_fork(KernelFiles *files, int in_child) {
+    GuestFdTable *table = files->table;
+    size_t count;
+    GuestFileDescription **found = descriptions_with(table, 0, &count);
+    if (!found) return;
     for (size_t index = 0; index < count; ++index) {
         GuestFileDescription *file = found[index];
-        if (index && found[index - 1] == file) continue;
         const GuestFdResource *resource = guest_file_resource(file);
         if (resource->ops->after_fork(resource->metadata, in_child) < 0 && in_child) close_file(table, file);
     }

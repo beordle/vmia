@@ -3,8 +3,8 @@
 
 // The kernel state every process of one instance shares (refactor/07-instance.md, 7.2;
 // refactor/ARCHITECTURE.md, "Instance"): the process table, which holds pids and tids, parents,
-// process groups, sessions and controlling terminals (core/process_table.h), the names of Unix
-// domain sockets, the names of TCP and UDP sockets on the guest's own addresses (its loopback
+// process groups, sessions and controlling terminals (core/process_table.h), its AF_UNIX sockets
+// (core/net/unix.h, refactor/14-unix-sockets.md), the names of TCP and UDP sockets on the guest's own addresses (its loopback
 // network, core/net/loopback.h), and where other network traffic goes (refactor/10-network.md). A process reaches it only through
 // KernelProcess.instance, whatever holds it: memory every process of the instance maps
 // (core/instance_local.c, with the table in memory the host shares between its processes), or a
@@ -13,22 +13,17 @@
 // Operations return what the system call returns: a value, or a negative Linux errno.
 
 #include "channel.h"
+#include "fd_table.h"
 #include "fs/fuse/conn.h"
 #include "host_sync.h"
 #include "mount_space.h"
 #include "net/loopback.h"
+#include "net/unix.h"
 #include "process_table.h"
+#include "wake.h"
 
 #include <stddef.h>
 #include <stdint.h>
-
-// The Unix domain socket name space: bind a name to a socket, find the socket bound to a name
-// (connect), and free a name (the socket closed).
-typedef enum {
-    KERNEL_LOCAL_BIND,
-    KERNEL_LOCAL_CONNECT,
-    KERNEL_LOCAL_UNBIND,
-} KernelLocalOperation;
 
 struct KernelEgress;
 
@@ -38,10 +33,6 @@ struct Instance {
     // ids itself: the macOS worker, whose guest pids are host pids and whose supervisor holds the
     // table (macos/instance_jobs.c).
     KernelProcessTable *processes;
-    // `name` is a pathname or, starting with "@", an abstract name. BIND takes *socket and fails
-    // with EADDRINUSE for a name in use; CONNECT sets *socket, or fails with ECONNREFUSED; UNBIND
-    // frees the name when *socket holds it. NULL where the host's own sockets carry the names.
-    int64_t (*local_bind)(Instance *instance, KernelLocalOperation operation, const char *name, uintptr_t *socket);
     // One operation on the instance's loopback network (core/net/loopback.h), which the
     // implementation applies to its table (kernel_loopback_apply) under its lock. NULL where the
     // instance has none: internet sockets are then the host's as they are, on its loopback.
@@ -66,13 +57,28 @@ struct Instance {
     // refactor/12-fuse.md, section 9) is then not offered, and FUSE_DEV_IOC_BACKING_OPEN fails
     // with EOPNOTSUPP.
     int (*import_handle)(Instance *instance, int32_t from_guest_pid, int64_t handle, int64_t *out);
+    // Served by the broker too (13-broker.md, "Holding a handle"): the broker keeps a copy of this
+    // process's host handle `handle` (the same open file) under the id *id, until a fetch that
+    // releases it or a release; any process of the instance fetches a copy of it for itself (*out,
+    // as import_handle's). What a host file in flight in an AF_UNIX socket and a FUSE passthrough
+    // backing file are. 0, or -ENOBUFS (the broker holds too many), -EBADF (no such hold), -EIO.
+    // NULL where there is no broker: host files do not travel in SCM_RIGHTS (EOPNOTSUPP).
+    int (*hold_handle)(Instance *instance, int64_t handle, int64_t *id);
+    int (*fetch_handle)(Instance *instance, int64_t id, int release, int64_t *out);
+    int (*release_handle)(Instance *instance, int64_t id);
+    // The worker's open file over host handle `handle`, which it takes over (also on failure),
+    // with the status flags `open_flags` (KOPEN_*): how a fetched handle becomes a descriptor.
+    int (*open_handle)(Instance *instance, int64_t handle, unsigned open_flags, GuestFdResource *out);
+    // This process's view of the instance's AF_UNIX sockets (core/net/unix.h) and of its wake-ups
+    // (core/wake.h). NULL where the instance has no shared memory: AF_UNIX is then the host's
+    // (macOS) or none.
+    KernelUnix *unix_sockets;
+    KernelWake *wake;
     // signal_send and shared_object (ARCHITECTURE.md) join when their callers move here: the
     // macOS worker's signals with its remote implementation, SysV IPC with 7.3.
 };
 
 // ---- The instance in memory its processes map (core/instance_local.c) ---------------------------
-
-typedef struct KernelLocalName KernelLocalName;
 
 // What every process of the instance maps: its process table, and its loopback network's table
 // with the lock word that guards it (kernel_ptable_lock_word). Fixed-size and without pointers,
@@ -93,36 +99,43 @@ typedef struct {
     KernelChannelArea channels;
     KernelMountSpace mounts;
     KernelFuseShared fuse;
+    KernelWakeArea wake;
+    KernelUnixArea unix_sockets;
+    KernelUnixData unix_data;
     // Transient, and last: see above.
     KernelChannelPayloads payloads;
 } KernelInstanceShared;
 
-// An instance whose state this process reaches directly: the process table and the loopback
-// network in `shared`, which the host maps in every process of the instance (or which is this
-// process's own, when it is the instance's only one), and a table of Unix domain socket names
-// private to this process.
+// An instance whose state this process reaches directly: what is in `shared`, which the host maps
+// in every process of the instance (or which is this process's own, when it is the instance's
+// only one), and this process's views of it.
 typedef struct {
     Instance instance;
     KernelInstanceShared *shared;
     KernelProcessTable processes;
     KernelChannels channels;
-    KernelMutex lock; // the names
-    KernelLocalName *names;
+    KernelWake wake;
+    KernelUnix unix_sockets;
 } KernelLocalInstance;
 
 // Sets up `local` over the shared state at `shared`: formatted first when `format` (a new
 // instance), else the one another process of the instance formatted (a fork child's). `host` and
-// `context` are the host's part of the process table. 0 or a negative Linux errno.
+// `context` are the host's part of the process table, `wake` its wake-ups (core/wake.h; NULL:
+// none but within a process). 0 or a negative Linux errno.
 int kernel_local_instance_init(KernelLocalInstance *local, KernelInstanceShared *shared, int format,
-                               const KernelProcessTableHost *host, void *context);
+                               const KernelProcessTableHost *host, const KernelWakeHost *wake, void *context);
 void kernel_local_instance_destroy(KernelLocalInstance *local);
+// In a fork child whose memory the host's fork copied (Linux): what of this process's views a
+// thread of the parent may have held at the fork (kernel_wake_forked).
+void kernel_local_instance_forked(KernelLocalInstance *local);
 
 // The host process `host` of the instance ended with wait status `status`, as whoever the host told
 // saw it: the worker that reaped it, or the instance's broker (refactor/13-broker.md, section 7).
 // The one place a dead process is reported. The process table learns it first
 // (kernel_ptable_host_exited), then the instance's channels let go of what the process held (its
 // holds and messages, core/channel.h), then the channels' users (the FUSE open files it held,
-// core/fs/fuse/conn.h). Workers call this, never the table alone. A host process that was not one
+// core/fs/fuse/conn.h), then its AF_UNIX sockets (core/net/unix.h) and its doorbell
+// (core/wake.h). Workers call this, never the table alone. A host process that was not one
 // of the instance's is ignored.
 void kernel_instance_process_gone(Instance *instance, int64_t host, int status, uint64_t user_ns,
                                   uint64_t system_ns);

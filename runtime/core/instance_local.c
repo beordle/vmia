@@ -1,64 +1,13 @@
-// The instance in memory its processes map (core/instance.h): the process table and the loopback
-// network's table over the host's memory, and a table of Unix domain socket names behind a lock
-// of this process.
+// The instance in memory its processes map (core/instance.h): the process table, the loopback
+// network's table, the channels, the wake-ups and the AF_UNIX sockets over the host's memory.
 
 #include "instance.h"
 #include "errno_map.h"
+#include "net/unix_socket.h"
 
-#include <stdlib.h>
 #include <string.h>
 
-struct KernelLocalName {
-    KernelLocalName *next;
-    uintptr_t socket;
-    char name[];
-};
-
 static KernelLocalInstance *local_of(Instance *instance) { return (KernelLocalInstance *)instance; }
-
-static KernelLocalName **find_name(KernelLocalInstance *local, const char *name) {
-    KernelLocalName **entry = &local->names;
-    while (*entry && strcmp((*entry)->name, name)) entry = &(*entry)->next;
-    return entry;
-}
-
-static int64_t local_bind(Instance *instance, KernelLocalOperation operation, const char *name, uintptr_t *socket) {
-    if (!name || !*name) return -LINUX_EINVAL;
-    KernelLocalInstance *local = local_of(instance);
-    int64_t result = 0;
-    kernel_mutex_lock(&local->lock);
-    KernelLocalName **entry = find_name(local, name);
-    switch (operation) {
-    case KERNEL_LOCAL_BIND: {
-        size_t length = strlen(name) + 1;
-        KernelLocalName *bound = *entry ? NULL : malloc(sizeof(*bound) + length);
-        if (*entry) result = -LINUX_EADDRINUSE;
-        else if (!bound) result = -LINUX_ENOMEM;
-        else {
-            bound->next = NULL;
-            bound->socket = *socket;
-            memcpy(bound->name, name, length);
-            *entry = bound;
-        }
-        break;
-    }
-    case KERNEL_LOCAL_CONNECT:
-        if (*entry) *socket = (*entry)->socket;
-        else result = -LINUX_ECONNREFUSED;
-        break;
-    case KERNEL_LOCAL_UNBIND:
-        if (*entry && (*entry)->socket == *socket) {
-            KernelLocalName *gone = *entry;
-            *entry = gone->next;
-            free(gone);
-        }
-        break;
-    default:
-        result = -LINUX_EINVAL;
-    }
-    kernel_mutex_unlock(&local->lock);
-    return result;
-}
 
 // The loopback table is guarded by its lock word, taken as the process table takes its own.
 static int64_t local_loopback(Instance *instance, KernelLoopbackOperation operation, KernelLoopbackName *name,
@@ -70,8 +19,15 @@ static int64_t local_loopback(Instance *instance, KernelLoopbackOperation operat
     return result;
 }
 
+// A broker hold whose file in flight was dropped: the instance's release_handle, as it is when the
+// worker set it.
+static int release_hold(void *context, int64_t hold) {
+    Instance *instance = context;
+    return instance->release_handle ? instance->release_handle(instance, hold) : -LINUX_EOPNOTSUPP;
+}
+
 int kernel_local_instance_init(KernelLocalInstance *local, KernelInstanceShared *shared, int format,
-                               const KernelProcessTableHost *host, void *context) {
+                               const KernelProcessTableHost *host, const KernelWakeHost *wake, void *context) {
     if (format) {
         kernel_ptable_format(&shared->processes);
         atomic_store(&shared->loopback_lock, 0);
@@ -79,26 +35,31 @@ int kernel_local_instance_init(KernelLocalInstance *local, KernelInstanceShared 
         kernel_channel_format(&shared->channels);
         kernel_mount_space_format(&shared->mounts);
         memset(&shared->fuse, 0, sizeof(shared->fuse));
-    } else if (kernel_ptable_check(&shared->processes) || kernel_channel_check(&shared->channels)) {
+        memset(&shared->wake, 0, sizeof(shared->wake));
+        kernel_unix_format(&shared->unix_sockets);
+    } else if (kernel_ptable_check(&shared->processes) || kernel_channel_check(&shared->channels) ||
+               kernel_unix_check(&shared->unix_sockets)) {
         return -LINUX_EINVAL;
     }
     *local = (KernelLocalInstance){
-        .instance = {.processes = &local->processes, .local_bind = local_bind, .loopback = local_loopback,
-                     .channels = &local->channels, .mounts = &shared->mounts, .fuse = &shared->fuse},
+        .instance = {.processes = &local->processes, .loopback = local_loopback, .channels = &local->channels,
+                     .mounts = &shared->mounts, .fuse = &shared->fuse, .unix_sockets = &local->unix_sockets,
+                     .wake = &local->wake},
         .shared = shared};
     kernel_ptable_attach(&local->processes, &shared->processes, host, context);
     kernel_channels_attach(&local->channels, &shared->channels, &shared->payloads, &local->processes);
-    kernel_mutex_init(&local->lock);
+    kernel_wake_init(&local->wake, &shared->wake, &local->processes, wake, context);
+    kernel_unix_attach(&local->unix_sockets, &shared->unix_sockets, &shared->unix_data, &local->processes, &local->wake);
+    local->unix_sockets.release_hold = release_hold;
+    local->unix_sockets.context = &local->instance;
     return 0;
 }
 
-void kernel_local_instance_destroy(KernelLocalInstance *local) {
-    while (local->names) {
-        KernelLocalName *name = local->names;
-        local->names = name->next;
-        free(name);
-    }
-    kernel_mutex_destroy(&local->lock);
+void kernel_local_instance_destroy(KernelLocalInstance *local) { kernel_wake_destroy(&local->wake); }
+
+void kernel_local_instance_forked(KernelLocalInstance *local) {
+    kernel_wake_forked(&local->wake);
+    kernel_unix_forked(&local->unix_sockets);
 }
 
 void kernel_instance_process_gone(Instance *instance, int64_t host, int status, uint64_t user_ns,
@@ -108,6 +69,8 @@ void kernel_instance_process_gone(Instance *instance, int64_t host, int status, 
     if (pid <= 0) return;
     if (instance->channels) kernel_channel_process_gone(instance->channels, pid, host);
     kernel_fuse_process_gone(instance, pid);
+    if (instance->unix_sockets) kernel_unix_process_gone(instance->unix_sockets, pid);
+    if (instance->wake) kernel_wake_process_gone(instance->wake->area, pid);
 }
 
 int kernel_instance_process_host(Instance *instance, int32_t pid, int64_t *host) {

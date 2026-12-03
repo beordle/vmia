@@ -67,7 +67,7 @@ static KernelInstanceShared *new_shared(void) {
 // This process, a member, joins the instance in `shared` as a guest process: child of `parent`
 // (0 for the first one).
 static int32_t join(KernelLocalInstance *local, KernelInstanceShared *shared, int32_t parent) {
-    if (kernel_local_instance_init(local, shared, 0, &table_host, NULL)) {
+    if (kernel_local_instance_init(local, shared, 0, &table_host, kernel_wake_host(), NULL)) {
         fprintf(stderr, "cannot attach the table\n");
         exit(2);
     }
