@@ -668,6 +668,7 @@ X86TranslateRequest x86_shadow_request(const unsigned char *bank, size_t cell_by
         .insn_actions = engine.host.policy.actions,
         .isa = &engine.host.policy.isa,
         .immutable = immutable,
+        .frames_on_stack = engine.host.frames_on_stack,
     };
 }
 
@@ -1085,6 +1086,12 @@ static void stop_at(X86ThreadState *state, GuestContext *regs, uint64_t guest_ri
 int x86_shadow_steer(X86ThreadState *state, GuestContext *regs) {
     uintptr_t pc = regs->rip;
     uint64_t guest_rip;
+    // The last two instructions of an indirect branch (or of the dispatcher's return into
+    // translated code) jump through a slot below RSP, which the exception frame of a single step
+    // between them would overwrite on Windows: the thread goes past them here instead.
+    int restoring = pc >= (uintptr_t)x86_64_shadow_restore_guest_flags && pc < (uintptr_t)x86_64_shadow_restore_end;
+    if ((restoring || in_bank(pc)) && x86_64_staging_jump((const unsigned char *)pc, &regs->rip, &regs->rsp))
+        pc = regs->rip;
     if (in_bank(pc)) {
         if (block_entry(pc, &guest_rip)) {
             stop_at(state, regs, guest_rip);

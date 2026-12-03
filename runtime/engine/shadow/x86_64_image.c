@@ -163,6 +163,7 @@ static void image_key(const GuestCodeImage *image, const CodeCopy *copy, unsigne
     sha256_update(&hash, image_magic, sizeof(image_magic));
     hash_u64(&hash, IMAGE_FORMAT);
     hash_u64(&hash, X86_TRANSLATOR_VERSION);
+    hash_u64(&hash, (uint64_t)host->frames_on_stack);
     sha256_update(&hash, host->policy.actions, sizeof(host->policy.actions));
     hash_u64(&hash, host->policy.cpuid_count);
     for (size_t i = 0; i < host->policy.cpuid_count; ++i) {

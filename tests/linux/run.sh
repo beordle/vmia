@@ -235,6 +235,10 @@ for engine in shadow aot; do
         "$worker" "$out/jit" churn
     expect_line "$engine-jit-churn" stdout 'ok churn 20000'
     expect_line "$engine-jit-churn" stderr 'recycles=[1-9]'
+    # Signals interrupt translations anywhere, also where they keep guest registers below RSP or on
+    # the guest's stack.
+    expect "$engine-jit-kicks" 0 env ELFRUN_ENGINE=$engine "$worker" "$out/jit" kicks
+    expect_line "$engine-jit-kicks" stdout 'ok kicks 20000'
 done
 
 # The host's own programs, through its dynamic linker.

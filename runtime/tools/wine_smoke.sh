@@ -310,6 +310,20 @@ for engine in shadow aot; do
         tail -n 20 "$out/jit-$engine.out" | sed 's/^/    /'
         problems=1
     fi
+    # A storm of guest signals, each a kick of the thread (SuspendThread, SetThreadContext) anywhere
+    # in its translations. Fewer kicks than tests/linux/run.sh: each takes wine milliseconds.
+    for mode in 'kicks 1000'; do
+        jit_command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='$prefix' WINEDEBUG=-all ELFRUN_CACHE_DIR='$cache'"
+        jit_command="$jit_command '$wine' '$worker' run --engine $engine '$(windows_path "$out/jit")' $mode"
+        status=0
+        (cd "$out" && timeout "${TIMEOUT:-300}" sh -c "$jit_command") >"$out/jit-$engine.raw" 2>&1 </dev/null || status=$?
+        tr -d '\r' <"$out/jit-$engine.raw" >"$out/jit-$engine.out"
+        if [ "$status" -ne 0 ] || ! grep -qx "ok $mode" "$out/jit-$engine.out"; then
+            printf 'wine smoke (%s): jit %s failed (status %s):\n' "$engine" "$mode" "$status"
+            tail -n 20 "$out/jit-$engine.out" | sed 's/^/    /'
+            problems=1
+        fi
+    done
 done
 
 # The root as an overlay of a tmpfs on a pack of the lower layer "smoke overlay" expects, which

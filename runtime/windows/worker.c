@@ -1601,6 +1601,8 @@ static int start_engine(void) {
         .fault = shadow_fault,
         .safe_point = shadow_safe_point,
         .kick = shadow_kick,
+        // Windows dispatches exceptions on the thread's stack (Wine below the red zone).
+        .frames_on_stack = 1,
         .policy = worker.policy,
         .insn = {.random = windows_get_random},
         .mode = worker.mode,

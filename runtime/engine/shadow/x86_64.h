@@ -133,6 +133,9 @@ typedef struct {
     // under its lock, so it must not wait for that thread. Optional: without it, such a thread is
     // waited for until it leaves translated code by itself.
     void (*kick)(X86ThreadState *state);
+    // Non-zero when the host builds exception frames on the thread's own stack, below the guest's
+    // RSP (Windows): X86TranslateRequest.frames_on_stack.
+    int frames_on_stack;
     // The instruction policy, and what emulating it needs; all-zero runs every instruction.
     // Without insn.read_tsc, emulated RDTSC and RDTSCP read the guest's monotonic clock in
     // nanoseconds (core/clock.h).
