@@ -99,7 +99,10 @@ void kernel_lock_release(struct KernelTask *task);
 // kernel_block_end takes the same locks back in order. The engine hears of both while the locks
 // are held (ExecHooks.host_block and host_unblock, core/exec_hooks.h). The pairs may nest, and
 // only the outermost pair releases and retakes. With a NULL task, or one that holds nothing,
-// they do nothing, so they are safe outside system calls (a worker setting up its process).
+// they release nothing, so they are safe outside system calls (a worker setting up its process).
+// The outermost pair also tells the process table that the thread sleeps, then that it runs
+// (kernel_task_sleeping: S and R in /proc): a call begins only once its checks that could end it
+// at once are done, so that a signal sent to a thread seen sleeping interrupts its wait.
 void kernel_block_begin(struct KernelTask *task);
 void kernel_block_end(struct KernelTask *task);
 
