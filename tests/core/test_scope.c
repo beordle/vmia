@@ -1,6 +1,6 @@
 // Kernel object scopes (core/scope.h; refactor/07-instance.md, 7.1).
 //
-// Every KernelFileOps table in runtime/ declares its scope. The tables are found in the sources,
+// Every KernelFileOps table in the shared runtime declares its scope. The tables are found in the sources,
 // not linked, so that the Windows worker's tables are held to it on a Linux machine too, and a
 // new table cannot be forgotten. A table of scope KSCOPE_PROCESS without an after_fork is a copy
 // after fork where Linux may share it: each one is listed below with the reason that is right
@@ -19,6 +19,7 @@
 // Directories of runtime/ whose tables are not held to it yet, with the reason.
 static const char *const skipped_directories[][2] = {
     {"host/darwin", "the macOS worker's own objects join when that worker's files move onto the mount table"},
+    {"legacy", "the desktop and checkpoint runtime uses separate file operation tables"},
 };
 
 // Tables of scope KSCOPE_PROCESS without after_fork, as "path:table", with the reason.
