@@ -50,7 +50,7 @@ typedef struct {
     };
 } RootfsReply;
 
-int rootfs_init(Rootfs *fs, const char *root, const char *home, int instance);
+int rootfs_init(Rootfs *fs, const char *root, const char *home, int instance, const char *scratch_directory);
 void rootfs_destroy(Rootfs *fs);
 int rootfs_open(const Rootfs *fs, const char *path, int *mount);
 // Resolve against a guest mount table and return a Darwin errno or zero.

@@ -58,6 +58,16 @@ if [ ! -x "$alpine/usr/bin/thunar" ] || [ ! -d "$alpine/run" ] || [ ! -d "$alpin
     printf '%s\n' 'Use a complete Alpine ARM64 rootfs containing /usr/bin/thunar' >&2
     exit 2
 fi
+if [ -x "$alpine/usr/bin/pulseaudio" ] && [ -x "$alpine/usr/bin/pactl" ]; then
+    mkdir -p "$alpine/etc/vmia" "$alpine/usr/libexec" "$alpine/etc/pulse/client.conf.d"
+    install -m 644 "$source_dir/macos/audio/default.pa" "$alpine/etc/vmia/audio.pa"
+    install -m 755 "$source_dir/macos/audio/service.sh" "$alpine/usr/libexec/vmia-audio-service"
+    cat > "$alpine/etc/pulse/client.conf.d/50-vmia.conf" <<'EOF'
+default-server = unix:/tmp/.vmia-audio/native
+autospawn = no
+enable-shm = no
+EOF
+fi
 if [ -n "${VMIA_TRAY_HELPER:-}" ]; then
     mkdir -p "$alpine/usr/libexec"
     install -m 755 "$VMIA_TRAY_HELPER" "$alpine/usr/libexec/vmia-tray"
