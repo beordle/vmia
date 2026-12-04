@@ -1126,9 +1126,31 @@ static int discard_epoll_right(int target) {
     return ok;
 }
 
+static void check_nested_epoll(void) {
+    int target = eventfd(0, EFD_NONBLOCK);
+    int inner = epoll_create1(0), outer = epoll_create1(0);
+    struct epoll_event interest = {.events = EPOLLIN | EPOLLONESHOT, .data.u64 = 1}, ready;
+    int ok = inner >= 0 && outer >= 0 && target >= 0 &&
+             epoll_ctl(inner, EPOLL_CTL_ADD, target, &interest) == 0;
+    interest.data.u64 = 2;
+    struct pollfd poll_outer = {outer, POLLIN, 0};
+    ok = ok && epoll_ctl(outer, EPOLL_CTL_ADD, inner, &interest) == 0 &&
+         epoll_ctl(inner, EPOLL_CTL_ADD, outer, &interest) == -1 && errno == ELOOP &&
+         poll(&poll_outer, 1, 0) == 0 && eventfd_write(target, 1) == 0 &&
+         poll(&poll_outer, 1, 1000) == 1 && (poll_outer.revents & POLLIN) &&
+         epoll_wait(outer, &ready, 1, 500) == 1 && ready.events == EPOLLIN && ready.data.u64 == 2 &&
+         epoll_wait(inner, &ready, 1, 0) == 1 && ready.events == EPOLLIN && ready.data.u64 == 1 &&
+         epoll_wait(inner, &ready, 1, 0) == 0 && epoll_wait(outer, &ready, 1, 0) == 0;
+    report("epoll-nested-readiness", ok, "nested epoll lost readiness, consumed the inner event or accepted a cycle");
+    if (outer >= 0) close(outer);
+    if (inner >= 0) close(inner);
+    if (target >= 0) close(target);
+}
+
 static void check_epoll_rights(void) {
     check_epoll_remote_right(1);
     check_epoll_remote_right(0);
+    check_nested_epoll();
 
     // Drop more queued instances than the worker can hold at once. Each drop
     // must release its description while the watched counter itself remains open.
