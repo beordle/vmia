@@ -4,8 +4,8 @@ suite.py's own cases use the launch helpers (clean_environment, run, CrossOver, 
 the external suites (tests/external/matrix.py) use the Backend classes, one per matrix backend:
 
   linux-native   the ELF itself, on the host kernel: the oracle
-  linux-worker   runtime/linux/ (ELFRUN_ENGINE, ELFRUN_CPU), as tests/linux/run.sh runs it
-  windows-wine   the engine-test build of windows/build_x86_64.sh under wine (--engine, --cpu), as
+  linux-worker   runtime/worker/linux_x86_64.c (ELFRUN_ENGINE, ELFRUN_CPU), as tests/linux/run.sh runs it
+  windows-wine   the engine-test build of tools/build_windows.sh under wine (--engine, --cpu), as
                  runtime/tools/wine_smoke.sh runs it
 
 shadow is the one engine either worker has; the cell names it so that another can join.
@@ -216,7 +216,7 @@ class LinuxWorker(Backend):
     arches = ('x86_64',)
 
     def prepare(self, root):
-        out = self._build_once('linux-worker', runtime_digest(), ['sh', str(RUNTIME / 'linux/build.sh'), '{out}'])
+        out = self._build_once('linux-worker', runtime_digest(), ['sh', str(RUNTIME / 'tools/build_linux.sh'), '{out}'])
         (root / 'runner').mkdir(exist_ok=True)
         shutil.copy2(out / 'elfrun-linux', root / 'runner/elfrun-linux')
 
@@ -255,8 +255,8 @@ class WindowsWine(Backend):
 
     def prepare(self, root):
         out = self._build_once('windows-x64-engine-test', runtime_digest(),
-                               ['sh', str(RUNTIME / 'windows/build_x86_64.sh'), '{out}', '--zig', str(self.zig),
-                                '--engine-test'])
+                               ['sh', str(RUNTIME / 'tools/build_windows.sh'), '{out}', '--arch', 'x86_64',
+                                '--zig', str(self.zig), '--engine-test'])
         self.executable = out / 'elfrun-engine-test.exe'
         self.prefix = os.environ.get('WINEPREFIX') or str(self.work / 'wineprefix')
         self.start_services()

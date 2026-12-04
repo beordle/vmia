@@ -410,9 +410,9 @@ beside it:
 
 - **`tests/elf-runtime/backends.py`** (new, extracted from `suite.py`): how to launch a guest ELF on
   each backend: the native process, the macOS launcher, `elfrun.exe` on Windows, CrossOver, and two
-  backends `suite.py` lacks today: `linux-worker` (`runtime/linux/` with `ELFRUN_ENGINE` and
+  backends `suite.py` lacks today: `linux-worker` (`runtime/worker/linux_x86_64.c` with `ELFRUN_ENGINE` and
   `ELFRUN_CPU`, as `tests/linux/run.sh` uses it) and `windows-wine` (the engine-test build of
-  `windows/build_x86_64.sh` under wine, with `--engine`, as `runtime/tools/wine_smoke.sh` uses it). Both the
+  `tools/build_windows.sh` under wine, with `--engine`, as `runtime/tools/wine_smoke.sh` uses it). Both the
   existing hand-written cases and the external suites launch through it, so there is one place
   that knows how to run a guest on each host.
 - **`tests/external/matrix.py`**: cells, scheduling, differential verdicts, expectation checks and
