@@ -1,8 +1,12 @@
 name: runtime
 
+# Not on every push: development branches are checked locally (runtime/tools/check_build.sh), and
+# hosted minutes are billed. CI runs for the main branch, pull requests and on demand.
 on:
   push:
+    branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
