@@ -4,6 +4,7 @@
 #include "errno_map.h"
 #include "futex.h"
 #include "instance.h"
+#include "fs/kernfs.h"
 #include "net/identity.h"
 #include "sys_cred.h"
 #include "sys_file.h"
@@ -280,6 +281,7 @@ const char *linux_syscall_name(GuestMachine machine, uint64_t number, unsigned *
         case 96:  name = "gettimeofday"; cat = TRACE_CAT_SYS; break;
         case 97:  name = "getrlimit"; cat = TRACE_CAT_PROC; break;
         case 98:  name = "getrusage"; cat = TRACE_CAT_PROC; break;
+        case 99:  name = "sysinfo"; cat = TRACE_CAT_SYS; break;
         case 102: name = "getuid"; cat = TRACE_CAT_PROC; break;
         case 104: name = "getgid"; cat = TRACE_CAT_PROC; break;
         case 105: name = "setuid"; cat = TRACE_CAT_PROC; break;
@@ -948,16 +950,39 @@ static int64_t prctl_task(KernelTask *task, const uint64_t args[6]) {
     return result;
 }
 
+// sched_getaffinity (pid, len, mask): every CPU the guest is shown (kernel_online_cpus), in a mask
+// of one 64-bit word, as a kernel with 64 CPU ids would write it.
 static int64_t sched_getaffinity_guest(const GuestMemory *memory, const uint64_t args[6]) {
     size_t len = (size_t)args[1];
-    if (len < 8) return -LINUX_EINVAL;
-    size_t write_len = len > 128 ? 128 : (len & ~(size_t)7);
-    if (guest_memory_prefix(memory, (GuestAddress){args[2]}, write_len, GUEST_WRITE) != write_len)
+    if (len < sizeof(uint64_t) || len % sizeof(uint64_t)) return -LINUX_EINVAL;
+    if (guest_memory_prefix(memory, (GuestAddress){args[2]}, sizeof(uint64_t), GUEST_WRITE) != sizeof(uint64_t))
         return -LINUX_EFAULT;
-    unsigned char buf[128] = {0};
-    buf[0] = 0xff; // 8 online CPUs
-    memcpy(guest_memory_data(memory, args[2]), buf, write_len);
+    int cpus = kernel_online_cpus();
+    uint64_t mask = cpus >= 64 ? UINT64_MAX : (UINT64_C(1) << cpus) - 1;
+    memcpy(guest_memory_data(memory, args[2]), &mask, sizeof(mask));
     return (int64_t)sizeof(uint64_t);
+}
+
+// sched_getparam (pid, param): priority 0, SCHED_OTHER's.
+static int64_t sched_getparam_guest(const GuestMemory *memory, uint64_t address) {
+    int32_t zero = 0;
+    if (guest_memory_prefix(memory, (GuestAddress){address}, sizeof(zero), GUEST_WRITE) != sizeof(zero))
+        return -LINUX_EFAULT;
+    memcpy(guest_memory_data(memory, address), &zero, sizeof(zero));
+    return 0;
+}
+
+// getcpu (cpu, node, cache): CPU 0 of node 0. The guest's threads are not tied to a CPU it could
+// name, and callers (the JVM, allocators with per-CPU caches) want any valid id.
+static int64_t getcpu_guest(const GuestMemory *memory, const uint64_t args[6]) {
+    uint32_t zero = 0;
+    for (int i = 0; i < 2; ++i) {
+        if (!args[i]) continue;
+        if (guest_memory_prefix(memory, (GuestAddress){args[i]}, sizeof(zero), GUEST_WRITE) != sizeof(zero))
+            return -LINUX_EFAULT;
+        memcpy(guest_memory_data(memory, args[i]), &zero, sizeof(zero));
+    }
+    return 0;
 }
 
 static int64_t epoll_control(KernelTask *task, const GuestHost *host,
@@ -1347,13 +1372,7 @@ static GuestSyscallResult dispatch_aarch64(KernelTask *task, const GuestHost *ho
     case 115: return (GuestSyscallResult){.value = operate(task, host, GUEST_CLOCK_NANOSLEEP, args)};
     case 118: case 119: return (GuestSyscallResult){.value = 0}; // sched_setparam / sched_setscheduler
     case 120: return (GuestSyscallResult){.value = 0}; // sched_getscheduler (SCHED_OTHER)
-    case 121: { // sched_getparam
-        int32_t zero = 0;
-        if (guest_memory_prefix(memory, (GuestAddress){args[1]}, sizeof(zero), GUEST_WRITE) != sizeof(zero))
-            return (GuestSyscallResult){.value = -LINUX_EFAULT};
-        memcpy(guest_memory_data(memory, args[1]), &zero, sizeof(zero));
-        return (GuestSyscallResult){.value = 0};
-    }
+    case 121: return (GuestSyscallResult){.value = sched_getparam_guest(memory, args[1])};
     case 122: return (GuestSyscallResult){.value = 0}; // sched_setaffinity
     case 123: return (GuestSyscallResult){.value = sched_getaffinity_guest(memory, args)};
     case 124: return (GuestSyscallResult){.value = operate(task, host, GUEST_YIELD, args)};
@@ -1404,6 +1423,7 @@ static GuestSyscallResult dispatch_aarch64(KernelTask *task, const GuestHost *ho
     case 165: return (GuestSyscallResult){.value = operate(task, host, GUEST_GETRUSAGE, args)};
     case 166: return (GuestSyscallResult){.value = operate(task, host, GUEST_UMASK, args)};
     case 167: return (GuestSyscallResult){.value = prctl_task(task, args)};
+    case 168: return (GuestSyscallResult){.value = getcpu_guest(memory, args)};
     case 169: return (GuestSyscallResult){.value = operate(task, host, GUEST_GETTIMEOFDAY, args)};
     case 172: return (GuestSyscallResult){.value = identity(task, host, GUEST_GETPID, args)};
     case 173: return (GuestSyscallResult){.value = identity(task, host, GUEST_GETPPID, args)};
@@ -1627,6 +1647,19 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task, const GuestHost *hos
     case 137: return (GuestSyscallResult){.value = operate(task, host, GUEST_STATFS, args)};
     case 138: return (GuestSyscallResult){.value = operate(task, host, GUEST_FSTATFS, args)};
     case 157: return (GuestSyscallResult){.value = prctl_task(task, args)};
+    // Scheduling, as on aarch64: one policy (SCHED_OTHER, nice 0), which the guest cannot change,
+    // and every CPU it is shown.
+    case 140: return (GuestSyscallResult){.value = 20}; // getpriority (nice 0)
+    case 141: return (GuestSyscallResult){.value = 0}; // setpriority
+    case 142: case 144: return (GuestSyscallResult){.value = 0}; // sched_setparam / sched_setscheduler
+    case 143: return (GuestSyscallResult){.value = sched_getparam_guest(memory, args[1])};
+    case 145: return (GuestSyscallResult){.value = 0}; // sched_getscheduler (SCHED_OTHER)
+    case 146: return (GuestSyscallResult){.value = (args[0] == 1 || args[0] == 2) ? 99 : 0}; // sched_get_priority_max
+    case 147: return (GuestSyscallResult){.value = (args[0] == 1 || args[0] == 2) ? 1 : 0};  // sched_get_priority_min
+    case 203: return (GuestSyscallResult){.value = 0}; // sched_setaffinity
+    case 204: return (GuestSyscallResult){.value = sched_getaffinity_guest(memory, args)};
+    case 309: return (GuestSyscallResult){.value = getcpu_guest(memory, args)};
+    case 99: return (GuestSyscallResult){.value = sysinfo_guest(memory, args[0])};
     case 158: return (GuestSyscallResult){.value = operate(task, host, GUEST_ARCH_PRCTL, args)};
     case 165: return (GuestSyscallResult){.value = operate(task, host, GUEST_MOUNT, args)};
     case 166: return (GuestSyscallResult){.value = operate(task, host, GUEST_UMOUNT, args)};
