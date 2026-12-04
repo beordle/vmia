@@ -44,6 +44,10 @@ static void put_record(SnapshotWriter *out, const KernelPidRecord *record, const
     uint32_t cmdline = program->cmdline_length < KERNEL_PID_CMDLINE ? program->cmdline_length : KERNEL_PID_CMDLINE;
     snapshot_put_u32(out, cmdline);
     snapshot_put_bytes(out, program->cmdline, cmdline);
+    // Added at the end: RLIMIT_CORE and whether the process is dumpable.
+    snapshot_put_u64(out, record->core_limit[0]);
+    snapshot_put_u64(out, record->core_limit[1]);
+    snapshot_put_u8(out, (uint8_t)record->dumpable);
     snapshot_close_record(out, opened);
 }
 
@@ -118,6 +122,11 @@ static void get_record(SnapshotReader *in, KernelPidRecord *record, KernelPidPro
         return;
     }
     snapshot_get_bytes(in, program->cmdline, program->cmdline_length);
+    if (snapshot_more(in)) {
+        record->core_limit[0] = snapshot_get_u64(in);
+        record->core_limit[1] = snapshot_get_u64(in);
+        record->dumpable = snapshot_get_u8(in);
+    }
 }
 
 // ---- Version 0: the table's memory, in the layouts of table versions 2 and 3 ---------------------
@@ -265,7 +274,7 @@ static int get_raw(SnapshotReader *in, KernelPidTable *table, const char **why) 
     for (size_t slot = 0; slot < RAW_SLOTS; ++slot) {
         SnapshotReader in_record = raw_at(data, records + slot * layout->record_size, layout->record_size);
         SnapshotReader in_program = raw_at(data, programs + slot * RAW_PROGRAM, RAW_PROGRAM);
-        KernelPidRecord record = {0};
+        KernelPidRecord record = {.core_limit = KERNEL_PID_CORE_LIMIT_DEFAULT, .dumpable = KERNEL_PID_DUMPABLE_DEFAULT};
         KernelPidProgram program = {0};
         get_raw_record(&in_record, layout, &record);
         if (record.state == KERNEL_PID_FREE) continue;
@@ -302,7 +311,7 @@ static int get_records(SnapshotReader *in, KernelPidTable *table, const char **w
     for (uint32_t i = 0; i < count && !in->error; ++i) {
         SnapshotReader in_record;
         if (snapshot_get_record(in, &in_record)) break;
-        KernelPidRecord record = {0};
+        KernelPidRecord record = {.core_limit = KERNEL_PID_CORE_LIMIT_DEFAULT, .dumpable = KERNEL_PID_DUMPABLE_DEFAULT};
         KernelPidProgram program = {0};
         get_record(&in_record, &record, &program);
         if (in_record.error) {

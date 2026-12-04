@@ -162,6 +162,7 @@
     BOTH(waitid, 247, 95, MMR, BLOCK)                                              \
     BOTH(uname, 63, 160, MMR, 0)                                                   \
     X86(getrlimit, 97, MMR, 0)                                                     \
+    X86(setrlimit, 160, MMR, 0)                                                    \
     A64(getrlimit, 163, MMR, 0)                                                    \
     A64(setrlimit, 164, MMR, 0)                                                    \
     BOTH(prlimit64, 302, 261, MMR, 0)                                              \
