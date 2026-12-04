@@ -23,11 +23,6 @@ out=$(CDPATH= cd -- "$out" && pwd)
 
 . "$runtime/tools/sources.sh"
 
-# core/ files left out of the library, with the reason. Everything else in core/, core/fs/ and
-# abi/ is in it.
-#   wayland.c  is the host-side display server, not kernel code (moves out in stage 8.1)
-excluded='wayland.c'
-
 # shellcheck disable=SC2046 # "-I DIR" pairs; paths contain no spaces
 # shellcheck disable=SC2086 # CFLAGS is a list of words
 set -- -std=c11 -D_GNU_SOURCE -O1 -g -Wall -Wextra -Werror -UNDEBUG ${CFLAGS:-} \
@@ -37,11 +32,8 @@ set -- -std=c11 -D_GNU_SOURCE -O1 -g -Wall -Wextra -Werror -UNDEBUG ${CFLAGS:-} 
 # (tools/objects.sh); the tests then run one by one.
 . "$runtime/tools/objects.sh"
 objects_init "$runtime"
-sources=
-for file in "$runtime"/core/*.c "$runtime"/core/fs/*.c "$runtime"/core/fs/fuse/*.c "$runtime"/core/net/*.c "$runtime"/abi/*.c "$runtime"/abi/*/*.c $(runtime_sources "$runtime" host-linux); do
-    case " $excluded " in *" ${file##*/} "*) continue ;; esac
-    sources="$sources $file"
-done
+# Every file of core/ and abi/, on purpose not a target's: all of them must build.
+sources="$(ls "$runtime"/core/*.c "$runtime"/core/fs/*.c "$runtime"/core/fs/fuse/*.c "$runtime"/core/net/*.c "$runtime"/abi/*.c "$runtime"/abi/*/*.c) $(runtime_sources "$runtime" host-linux)"
 # shellcheck disable=SC2086 # one path per word; paths contain no spaces
 if ! objects=$(objects_compile "$out/obj" "$cc" "$@" -- $sources); then
     # shellcheck disable=SC2086

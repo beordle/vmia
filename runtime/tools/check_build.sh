@@ -270,11 +270,9 @@ check_G() {
     mkdir -p "$out/G"
     if [ -n "${MACOS_SDK:-}" ]; then sdk="-isysroot $MACOS_SDK"; else sdk="-isystem $runtime/tools/macos-sdk-stubs"; fi
     g_failed=
-    for target in worker:"core core-macos host-darwin abi-aarch64 arch-aarch64 macos-worker" launcher:"core host-darwin macos-launcher"; do
-        name=${target%%:*}
-        sections=${target#*:}
-        files=$(runtime_sources "$runtime" $sections)
-        cflags=$(runtime_cflags "$runtime" $sections)
+    for name in worker launcher; do
+        files=$(runtime_target_sources "$runtime" "darwin-$name")
+        cflags=$(runtime_target_cflags "$runtime" "darwin-$name")
         # shellcheck disable=SC2086 # word lists; paths contain no spaces
         if ! "$zig" cc -target aarch64-macos -O2 -Wall -Wextra -Werror -I "$runtime" $cflags $sdk \
                 $files -o "$out/G/$name" >"$out/G/$name.log" 2>&1; then

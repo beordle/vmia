@@ -10,7 +10,8 @@
 #      included path, or <header>). What it does not list fails, and so does a line that no longer
 #      breaks a rule: the list only shrinks;
 #   4. every *.c, *.S and *.m under runtime/ (but tools/) is in a section of sources.txt, and every
-#      path sources.txt lists exists, and so does every section a target names;
+#      path sources.txt lists exists, and so does every section a target names; no script under
+#      runtime/ or tests/ writes a compilation unit's path out by hand;
 #   5. runtime/ has only the directories layout_rules.txt names ("top"), and the repository holds
 #      no ELF, Mach-O or PE executable (nor would `git add -A` add one).
 #
@@ -149,6 +150,15 @@ while read -r path; do
         status=1
     fi
 done <"$tmp/listed"
+
+# 4, the other side: the build and test scripts name compilation units only through sources.txt.
+# A line that reads a source file as data says so with a comment "# data".
+grep -rnE --include='*.sh' --include='*.py' '(\$runtime|runtime)/[A-Za-z0-9_./-]*\.(c|S|m)\b' \
+        . ../tests 2>/dev/null | grep -vE '^[^:]*:[0-9]+:[[:space:]]*#|# data' >"$tmp/listed-by-hand" || :
+while read -r line; do
+    printf 'check_layout: %s: a compilation unit written out by hand; use a target of sources.txt\n' "$line" >&2
+    status=1
+done <"$tmp/listed-by-hand"
 
 # 5: the directories of runtime/, and no executables.
 top=$(sed -n 's/^top[[:space:]]//p' tools/layout_rules.txt | tr '\n' ' ')

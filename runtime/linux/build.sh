@@ -18,9 +18,8 @@ runtime=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cc=${CC:-cc}
 
 . "$runtime/tools/sources.sh"
-sections="core host-linux abi-x86_64 arch-x86_64 shadow-x86_64 linux-x86_64"
-sources=$(runtime_sources "$runtime" $sections)
-cflags=$(runtime_cflags "$runtime" $sections)
+sources=$(runtime_target_sources "$runtime" linux-x86_64-worker)
+cflags=$(runtime_target_cflags "$runtime" linux-x86_64-worker)
 
 # Each source compiles on its own, many at once, through the shared cache of objects
 # (tools/objects.sh), into BUILD_DIR/obj.

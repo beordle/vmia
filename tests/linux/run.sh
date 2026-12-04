@@ -75,23 +75,24 @@ sh "$runtime/linux/build.sh" "$out"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/unix.c" -o "$out/unix"
 # Code that changes as it runs, as a JIT compiler's.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/jit.c" -o "$out/jit"
-# The instance broker in real host processes, against core/ and the broker alone.
+# The instance broker and the worker's system call filter (linux/syscall_filter.h) in real host
+# processes, against core/ and the Linux host layer (sources.txt, linux-host-tests).
 . "$runtime/tools/sources.sh"
 . "$runtime/tools/objects.sh"
 objects_init "$runtime"
-broker_sources="$(runtime_sources "$runtime" core host-linux abi-x86_64) $runtime/linux/broker.c $runtime/linux/host_process.c $runtime/linux/syscall_filter.c $here/broker.c"
+host_sources=$(runtime_target_sources "$runtime" linux-host-tests)
 # shellcheck disable=SC2046,SC2086 # one path or flag per word; paths contain no spaces
-if ! objects=$(objects_compile "$out/broker-obj" "${CC:-cc}" -std=c11 -D_GNU_SOURCE -O1 -Wall -Wextra -Werror -I "$runtime" \
-        $(runtime_cflags "$runtime" core host-linux abi-x86_64) -- $broker_sources); then
+if ! objects_compile "$out/broker-obj" "${CC:-cc}" -std=c11 -D_GNU_SOURCE -O1 -Wall -Wextra -Werror -I "$runtime" \
+        $(runtime_target_cflags "$runtime" linux-host-tests) -- $host_sources "$here/broker.c" "$here/syscall_filter.c" >/dev/null; then
     # shellcheck disable=SC2086
-    objects_failed "$out/broker-obj" $broker_sources
+    objects_failed "$out/broker-obj" $host_sources "$here/broker.c" "$here/syscall_filter.c"
     exit 1
 fi
-# shellcheck disable=SC2086
-"${CC:-cc}" $objects -lpthread -o "$out/broker"
-# The worker's system call filter (linux/syscall_filter.h) in a host process.
-"${CC:-cc}" -std=c11 -D_GNU_SOURCE -O1 -Wall -Wextra -Werror -I "$runtime" "$runtime/linux/syscall_filter.c" \
-    "$here/syscall_filter.c" -lpthread -o "$out/syscall_filter"
+objects=$(for source in $host_sources; do objects_name "$out/broker-obj" "$source"; done)
+for test in broker syscall_filter; do
+    # shellcheck disable=SC2086
+    "${CC:-cc}" "$(objects_name "$out/broker-obj" "$here/$test.c")" $objects -lpthread -o "$out/$test"
+done
 fi
 worker=$built/elfrun-linux
 
