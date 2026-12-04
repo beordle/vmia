@@ -758,6 +758,38 @@ static void *count_up(void *argument) {
     return (void *)(intptr_t)(thread_local_value * 2 + own_tid);
 }
 
+// Detached threads end through musl's __unmapself: munmap of their own stack, then exit, with
+// nothing on the stack in between. Signals to the process meanwhile stop threads at safe points,
+// also between the two (HotSpot's threads ending at JVM exit).
+static int detached_done;
+static void count_signal(int signal) { (void)signal; }
+static void *end_detached(void *argument) {
+    (void)argument;
+    __atomic_fetch_add(&detached_done, 1, __ATOMIC_RELAXED);
+    return NULL;
+}
+
+static void check_detached_threads(void) {
+    enum { DETACHED = 500 };
+    struct sigaction action = {.sa_handler = count_signal}, previous;
+    sigaction(SIGUSR1, &action, &previous);
+    pthread_attr_t detached;
+    pthread_attr_init(&detached);
+    pthread_attr_setdetachstate(&detached, PTHREAD_CREATE_DETACHED);
+    int created = 0;
+    for (; created < DETACHED; ++created) {
+        pthread_t thread;
+        if (pthread_create(&thread, &detached, end_detached, NULL)) break;
+        for (int k = 0; k < 3; ++k) kill(getpid(), SIGUSR1);
+    }
+    pthread_attr_destroy(&detached);
+    for (int wait = 0; wait < 5000 && __atomic_load_n(&detached_done, __ATOMIC_RELAXED) < created; ++wait)
+        usleep(1000);
+    sigaction(SIGUSR1, &previous, NULL);
+    report("thread-detached-exit", created == DETACHED && __atomic_load_n(&detached_done, __ATOMIC_RELAXED) == DETACHED,
+           "detached threads did not all end");
+}
+
 static void check_threads(void) {
     pthread_t threads[THREADS];
     int created = 0;
@@ -3254,6 +3286,7 @@ int main(int argc, char **argv) {
     check_time();
     check_process();
     check_threads();
+    check_detached_threads();
     check_processes();
     check_proc_processes();
     check_proc_wait_states();
