@@ -61,27 +61,6 @@ static WinThread *thread_of(KernelTask *task) {
     return (WinThread *)((char *)task - offsetof(WinThread, guest.task));
 }
 
-typedef struct WinCodeBank {
-    unsigned char *base;
-    size_t capacity;
-    size_t used;
-    AArch64ShadowPage *pages;
-    struct WinCodeBank *next;
-} WinCodeBank;
-
-typedef struct {
-    uintptr_t page;
-    int protected;
-} WinWatch;
-
-typedef struct {
-    uintptr_t patch_site;
-    uint32_t orig_insn;
-    uint64_t target_page;
-} WinDirectPatch;
-
-static _Atomic(AArch64ShadowPage *) shadow_table[FN_TABLE_SIZE];
-
 // The worker's one lock, `lock`, is held by every thread that runs anything but guest code: system
 // calls, translation and the write-watch fault handler. A call that blocks in the host drops it
 // (win_arm64_hooks). The process's locks are in KERNEL_LOCKS_HOST mode with this lock as theirs
@@ -103,13 +82,7 @@ static struct {
     uintptr_t fixed_bias;
     int redirect_low_window;
     int started; // guest code runs: fixed_bias and redirect_low_window no longer change
-    _Atomic(WinCodeBank *) banks;
-    _Atomic(uint64_t) next_gen;
-    WinWatch *watches;
-    size_t watch_count, watch_capacity;
-    WinDirectPatch *patches;
-    size_t patch_count, patch_capacity;
-    uint64_t translated_pages, indirect_misses, direct_patches, syscalls;
+    uint64_t syscalls;
     int stats;
     // The CPU the guest is shown (abi/cpu_model.h) and the instruction set it is held to
     // (abi/isa_policy.h, arch/aarch64/insn_isa.h), chosen at start (--cpu).
@@ -118,181 +91,6 @@ static struct {
     char cpu_features[1024]; // /proc/cpuinfo's Features
 } win_engine;
 
-static size_t table_index(uint64_t guest_page) {
-    return (size_t)((guest_page >> FN_PAGE_SHIFT) & (FN_TABLE_SIZE - 1));
-}
-
-static WinCodeBank *allocate_bank(void) {
-    unsigned char *mem = VirtualAlloc(NULL, WIN_BANK_BYTES, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
-    if (!mem) return NULL;
-    WinCodeBank *bank = calloc(1, sizeof(*bank));
-    if (!bank) { VirtualFree(mem, 0, MEM_RELEASE); return NULL; }
-    if (aarch64_build_bank_header(mem, FN_BANK_HEADER_SIZE)) {
-        free(bank);
-        VirtualFree(mem, 0, MEM_RELEASE);
-        return NULL;
-    }
-    FlushInstructionCache(GetCurrentProcess(), mem, FN_BANK_HEADER_SIZE);
-    bank->base = mem;
-    bank->capacity = WIN_BANK_BYTES;
-    bank->used = FN_BANK_HEADER_SIZE;
-    bank->next = atomic_load_explicit(&win_engine.banks, memory_order_relaxed);
-    atomic_store_explicit(&win_engine.banks, bank, memory_order_release);
-    return bank;
-}
-
-static void evict_page_from_table(uint64_t guest_page) {
-    size_t idx = table_index(guest_page);
-    AArch64ShadowPage *cur = atomic_load_explicit(&shadow_table[idx], memory_order_relaxed);
-    if (cur && cur->guest_page == guest_page)
-        atomic_store_explicit(&shadow_table[idx], NULL, memory_order_release);
-}
-
-static void invalidate_range_locked(uint64_t start, size_t size) {
-    if (!size) return;
-    uint64_t mask = FN_PAGE_SIZE - 1;
-    uint64_t first = start & ~mask;
-    uint64_t last = (size - 1 > UINT64_MAX - start ? UINT64_MAX : start + size - 1) & ~mask;
-    for (size_t i = 0; i < win_engine.watch_count; ++i)
-        if (win_engine.watches[i].page >= first && win_engine.watches[i].page <= last &&
-            win_engine.watches[i].protected) {
-            DWORD old_prot;
-            VirtualProtect(guest_memory_data(&win_engine.image.memory, win_engine.watches[i].page),
-                           FN_PAGE_SIZE, PAGE_READWRITE, &old_prot);
-            win_engine.watches[i].protected = 0;
-        }
-    for (size_t i = 0; i < win_engine.patch_count; ++i) {
-        if (win_engine.patches[i].target_page >= first && win_engine.patches[i].target_page <= last) {
-            uint32_t *site = (uint32_t *)win_engine.patches[i].patch_site;
-            __atomic_store_n(site, win_engine.patches[i].orig_insn, __ATOMIC_RELEASE);
-            FlushInstructionCache(GetCurrentProcess(), site, sizeof(uint32_t));
-            win_engine.patches[i] = win_engine.patches[--win_engine.patch_count];
-            --i;
-        }
-    }
-    for (uint64_t page = first;; page += FN_PAGE_SIZE) {
-        evict_page_from_table(page);
-        if (page == last) break;
-    }
-}
-
-static int arm_watch_locked(uint64_t guest_page) {
-    size_t i;
-    for (i = 0; i < win_engine.watch_count; ++i)
-        if (win_engine.watches[i].page == guest_page) break;
-    if (i == win_engine.watch_count) {
-        if (win_engine.watch_count == win_engine.watch_capacity) {
-            size_t cap = win_engine.watch_capacity ? win_engine.watch_capacity * 2 : 32;
-            WinWatch *next = realloc(win_engine.watches, cap * sizeof(*next));
-            if (!next) return 0;
-            win_engine.watches = next;
-            win_engine.watch_capacity = cap;
-        }
-        win_engine.watches[win_engine.watch_count++] = (WinWatch){.page = guest_page, .protected = 0};
-    }
-    if (!win_engine.watches[i].protected) {
-        DWORD old_prot;
-        void *host = guest_memory_data(&win_engine.image.memory, guest_page);
-        if (!VirtualProtect(host, FN_PAGE_SIZE, PAGE_READONLY, &old_prot)) return 0;
-        win_engine.watches[i].protected = 1;
-    }
-    return 1;
-}
-
-static int page_is_immutable(const GuestMemory *memory, uint64_t guest_page) {
-    for (size_t i = 0; i < memory->region_count; ++i) {
-        GuestRegion r = memory->regions[i];
-        uint64_t off = guest_page - r.start.value;
-        if (off < r.size && FN_PAGE_SIZE <= r.size - off)
-            return (r.permissions & (GUEST_EXEC | GUEST_WRITE)) == GUEST_EXEC;
-    }
-    return 0;
-}
-
-static AArch64ShadowPage *translate_page_locked(uint64_t guest_page) {
-    const uint32_t *source = guest_memory_data(&win_engine.image.memory, guest_page);
-    int immutable = page_is_immutable(&win_engine.image.memory, guest_page);
-    int writable = guest_memory_prefix(&win_engine.image.memory, (GuestAddress){guest_page}, FN_PAGE_SIZE, GUEST_WRITE) == FN_PAGE_SIZE;
-    if (writable) arm_watch_locked(guest_page);
-
-    unsigned char digest[SHA256_DIGEST_BYTES] = {0};
-    if (immutable) sha256(source, FN_PAGE_SIZE, digest);
-    for (WinCodeBank *b = atomic_load_explicit(&win_engine.banks, memory_order_relaxed); b; b = b->next) {
-        for (AArch64ShadowPage *p = b->pages; p; p = p->next_in_bank) {
-            if (p->guest_page == guest_page && aarch64_page_same_source(p, source, immutable, digest)) {
-                atomic_store_explicit(&shadow_table[table_index(guest_page)], p, memory_order_release);
-                return p;
-            }
-        }
-    }
-
-    // A page the guest cannot write is translated in place (see AArch64ShadowPage.snapshot).
-    uint32_t *snapshot = NULL;
-    if (!immutable) {
-        snapshot = malloc(FN_PAGE_SIZE);
-        if (!snapshot) return NULL;
-        memcpy(snapshot, source, FN_PAGE_SIZE);
-    }
-
-    WinCodeBank *bank = atomic_load_explicit(&win_engine.banks, memory_order_relaxed);
-    if (!bank || bank->capacity - bank->used < WIN_RESERVE_PAGE_BYTES) {
-        bank = allocate_bank();
-        if (!bank) { free(snapshot); return NULL; }
-    }
-
-    uintptr_t shadow_base = (uintptr_t)(bank->base + bank->used);
-    AArch64TranslateRequest req = {
-        .source = immutable ? source : snapshot, .guest_page = guest_page,
-        .bank_base = (uintptr_t)bank->base, .shadow_base = shadow_base,
-        .fixed_bias = win_engine.fixed_bias,
-        .redirect_low_window = win_engine.redirect_low_window,
-        .immutable = immutable, .cpu = &win_engine.cpu, .isa = &win_engine.isa,
-    };
-    AArch64TranslateResult res;
-    if (aarch64_translate_page(&req, &res)) { free(snapshot); return NULL; }
-
-    size_t shadow_bytes = (res.code_bytes + 15u) & ~(size_t)15u;
-    AArch64ShadowPage *page = calloc(1, sizeof(*page));
-    if (!page) {
-        free(res.code); free(res.offset_map); free(res.stub_pcs); free(snapshot);
-        return NULL;
-    }
-    memcpy((void *)shadow_base, res.code, res.code_bytes);
-    FlushInstructionCache(GetCurrentProcess(), (void *)shadow_base, res.code_bytes);
-    free(res.code);
-    bank->used += shadow_bytes;
-
-    uint64_t gen = atomic_fetch_add_explicit(&win_engine.next_gen, 1, memory_order_acq_rel) + 1;
-    *page = (AArch64ShadowPage){
-        .guest_page = guest_page, .shadow_base = shadow_base,
-        .offset_map = res.offset_map, .generation = gen,
-        .shadow_bytes = shadow_bytes, .main_code_bytes = res.main_code_bytes,
-        .stub_pcs = res.stub_pcs, .stub_pc_count = res.stub_pc_count,
-        .snapshot = snapshot, .immutable = immutable, .next_in_bank = bank->pages,
-    };
-    memcpy(page->digest, digest, sizeof(page->digest));
-    bank->pages = page;
-    ++win_engine.translated_pages;
-    atomic_store_explicit(&shadow_table[table_index(guest_page)], page, memory_order_release);
-    return page;
-}
-
-static uintptr_t enter_guest_pc_locked(AArch64ThreadState *state, uint64_t guest_pc) {
-    if (guest_pc & 3) return 0;
-    uint64_t guest_page = guest_pc & ~(uint64_t)(FN_PAGE_SIZE - 1);
-    if (guest_memory_prefix(&win_engine.image.memory, (GuestAddress){guest_page}, FN_PAGE_SIZE, GUEST_EXEC) != FN_PAGE_SIZE)
-        return 0;
-    size_t idx = table_index(guest_page);
-    AArch64ShadowPage *page = atomic_load_explicit(&shadow_table[idx], memory_order_acquire);
-    if (!page || page->guest_page != guest_page) {
-        page = translate_page_locked(guest_page);
-        if (!page) return 0;
-    }
-    if (state) state->seen_gen = atomic_load_explicit(&win_engine.next_gen, memory_order_acquire);
-    size_t word = (size_t)((guest_pc - guest_page) >> 2);
-    return page->shadow_base + page->offset_map[word];
-}
-
 static void fatal_stop(uint64_t guest_pc, uint64_t fault_addr, int code, const char *reason) __attribute__((noreturn));
 static void fatal_stop(uint64_t guest_pc, uint64_t fault_addr, int code, const char *reason) {
     fprintf(stderr, "elfrun-win-arm64: stopped at %#llx (address %#llx): %s\n",
@@ -300,71 +98,63 @@ static void fatal_stop(uint64_t guest_pc, uint64_t fault_addr, int code, const c
     ExitProcess((UINT)code);
 }
 
-uintptr_t aarch64_shadow_resolve_indirect(AArch64ThreadState *state, uint64_t guest_pc) {
-    AcquireSRWLockExclusive(&win_engine.lock);
-    ++win_engine.indirect_misses;
-    uintptr_t shadow = enter_guest_pc_locked(state, guest_pc);
-    ReleaseSRWLockExclusive(&win_engine.lock);
-    if (!shadow) fatal_stop(guest_pc, guest_pc, 139, "invalid instruction fetch");
-    return shadow;
+// ---- The engine's host (engine/shadow/aarch64.h) ----------------------------------------------
+
+static void *allocate_code(size_t size) {
+    return VirtualAlloc(NULL, size, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
 }
 
-uintptr_t aarch64_shadow_resolve_direct(AArch64ThreadState *state, uintptr_t patch_site, uint64_t guest_pc) {
-    AcquireSRWLockExclusive(&win_engine.lock);
-    uintptr_t shadow = enter_guest_pc_locked(state, guest_pc);
-    uint64_t target_page = guest_pc & ~(uint64_t)(FN_PAGE_SIZE - 1);
-    if (shadow && page_is_immutable(&win_engine.image.memory, target_page)) {
-        int64_t delta = (int64_t)shadow - (int64_t)patch_site;
-        if (!(delta & 3) && delta >= -(1LL << 27) && delta < (1LL << 27)) {
-            uint32_t orig = __atomic_load_n((uint32_t *)patch_site, __ATOMIC_RELAXED);
-            uint32_t patched = aarch64_encode_b(delta / 4);
-            if (orig != patched) {
-                if (win_engine.patch_count == win_engine.patch_capacity) {
-                    size_t cap = win_engine.patch_capacity ? win_engine.patch_capacity * 2 : 1024;
-                    WinDirectPatch *next = realloc(win_engine.patches, cap * sizeof(*next));
-                    if (next) { win_engine.patches = next; win_engine.patch_capacity = cap; }
-                }
-                if (win_engine.patch_count < win_engine.patch_capacity) {
-                    win_engine.patches[win_engine.patch_count++] = (WinDirectPatch){
-                        .patch_site = patch_site, .orig_insn = orig, .target_page = target_page,
-                    };
-                    __atomic_store_n((uint32_t *)patch_site, patched, __ATOMIC_RELEASE);
-                    FlushInstructionCache(GetCurrentProcess(), (void *)patch_site, sizeof(uint32_t));
-                    ++win_engine.direct_patches;
-                }
-            }
-        }
-    }
-    ReleaseSRWLockExclusive(&win_engine.lock);
-    if (!shadow) fatal_stop(guest_pc, guest_pc, 139, "invalid instruction fetch");
-    return shadow;
+static void release_code(void *address, size_t size) {
+    (void)size;
+    VirtualFree(address, 0, MEM_RELEASE);
 }
 
-// Entry point of the shared async-signal trampoline (arch/aarch64/shadow_entry.S), where a kick
-// steered the thread (kick_thread): its safe point (engine/shadow/aarch64.h).
-uintptr_t aarch64_shadow_handle_async_signal(AArch64ThreadState *state, uint64_t guest_pc) {
-    AcquireSRWLockExclusive(&win_engine.lock);
-    guest_pc = aarch64_shadow_safe_point(&((WinThread *)state)->guest.task, state, guest_pc);
-    uintptr_t shadow = enter_guest_pc_locked(state, guest_pc);
-    ReleaseSRWLockExclusive(&win_engine.lock);
-    if (!shadow) fatal_stop(guest_pc, guest_pc, 139, "invalid async signal target PC");
-    return shadow;
+static void write_code(void *destination, const void *source, size_t size) {
+    memcpy(destination, source, size);
+    FlushInstructionCache(GetCurrentProcess(), destination, size);
 }
 
-uintptr_t aarch64_shadow_handle_trap(AArch64ThreadState *state, uint64_t guest_pc, uint64_t kind) {
-    WinThread *thread = (WinThread *)state;
-    uint64_t pc;
-    AcquireSRWLockExclusive(&win_engine.lock);
-    uintptr_t shadow = 0;
-    if (!aarch64_shadow_trap_signal(&thread->guest.task, state, guest_pc, kind, &pc))
-        shadow = enter_guest_pc_locked(state, pc);
-    ReleaseSRWLockExclusive(&win_engine.lock);
-    if (shadow) return shadow;
-    if (kind == FN_TRAP_RAW_SVC) fatal_stop(guest_pc, 0, 132, "expected Linux SVC");
-    if (kind == FN_TRAP_BRK) fatal_stop(guest_pc, guest_pc, 133, "guest BRK");
-    if (kind == FN_TRAP_ILLEGAL) fatal_stop(guest_pc, guest_pc, 132, "an instruction the guest's CPU lacks");
-    fatal_stop(guest_pc, guest_pc, 132, "unsupported instruction");
+static void patch_code(uint32_t *site, uint32_t instruction) {
+    __atomic_store_n(site, instruction, __ATOMIC_RELEASE);
+    FlushInstructionCache(GetCurrentProcess(), site, sizeof(uint32_t));
 }
+
+static int protect(uint64_t guest_address, size_t size, int writable) {
+    DWORD old_prot;
+    return VirtualProtect(guest_memory_data(&win_engine.image.memory, guest_address), size,
+                          writable ? PAGE_READWRITE : PAGE_READONLY, &old_prot) ? 0 : -1;
+}
+
+static void lock_engine(void) { AcquireSRWLockExclusive(&win_engine.lock); }
+static void unlock_engine(void) { ReleaseSRWLockExclusive(&win_engine.lock); }
+
+static KernelTask *task_of_state(AArch64ThreadState *state) { return &((WinThread *)state)->guest.task; }
+
+static void fatal_signal(uint64_t guest_pc, uint64_t address, int signal, const char *reason) __attribute__((noreturn));
+static void fatal_signal(uint64_t guest_pc, uint64_t address, int signal, const char *reason) {
+    fatal_stop(guest_pc, address, 128 + signal, reason);
+}
+
+// Code translated from shared mappings is not watched yet (no protect_shared): pending a run of
+// the aarch64 cases on Windows ARM64 hardware (runtime/refactor/19-layout.md 2.1).
+static const AArch64ShadowHost shadow_host = {
+    .memory = &win_engine.image.memory,
+    .fixed_bias = &win_engine.fixed_bias,
+    .redirect_low_window = &win_engine.redirect_low_window,
+    .cpu = &win_engine.cpu,
+    .isa = &win_engine.isa,
+    .watch = 1,
+    .restore_on_invalidate = 1,
+    .allocate_code = allocate_code,
+    .release_code = release_code,
+    .write_code = write_code,
+    .patch_code = patch_code,
+    .protect = protect,
+    .lock = lock_engine,
+    .unlock = unlock_engine,
+    .task = task_of_state,
+    .fatal = fatal_signal,
+};
 
 // ---- Kicks: a thread in translated code to its safe point --------------------------------------
 //
@@ -375,20 +165,6 @@ uintptr_t aarch64_shadow_handle_trap(AArch64ThreadState *state, uint64_t guest_p
 // translated code reaches the kernel by itself, or goes back into translated code, where the next
 // kick (kernel_signal_stop_others kicks every 10 ms) finds it; one in translated code between two
 // instruction starts is tried again until it reaches one.
-
-// The guest pc of the instruction whose translation starts at `host_pc`, if one does. The pages
-// are only added to, each before it is published (translate_page_locked).
-static int exact_guest_pc(uintptr_t host_pc, uint64_t *guest_pc, int *in_bank) {
-    for (WinCodeBank *b = atomic_load_explicit(&win_engine.banks, memory_order_acquire); b; b = b->next) {
-        if (host_pc < (uintptr_t)b->base || host_pc >= (uintptr_t)b->base + b->capacity) continue;
-        *in_bank = 1;
-        for (AArch64ShadowPage *p = b->pages; p; p = p->next_in_bank)
-            if (host_pc >= p->shadow_base && host_pc < p->shadow_base + p->shadow_bytes)
-                return aarch64_shadow_guest_pc_exact(p, host_pc, guest_pc);
-        return 0;
-    }
-    return 0;
-}
 
 // Mirror: windows/worker.c:kick_thread
 static void kick_thread(WindowsGuestThread *guest) {
@@ -402,7 +178,7 @@ static void kick_thread(WindowsGuestThread *guest) {
         CONTEXT context = {.ContextFlags = CONTEXT_CONTROL};
         int in_bank = 0, steered = 0;
         uint64_t guest_pc;
-        if (GetThreadContext(host, &context) && exact_guest_pc((uintptr_t)context.Pc, &guest_pc, &in_bank)) {
+        if (GetThreadContext(host, &context) && aarch64_shadow_find_exact((uintptr_t)context.Pc, &guest_pc, &in_bank)) {
             thread->arch.trap_arg = guest_pc;
             context.Pc = (DWORD64)(uintptr_t)aarch64_shadow_async_signal_trampoline;
             steered = SetThreadContext(host, &context) != 0;
@@ -435,7 +211,7 @@ static const KernelBlockHooks win_arm64_hooks = {
 static void exec_no_op(void) {}
 
 static const ExecHooks win_exec_hooks = {
-    .invalidate = invalidate_range_locked,
+    .invalidate = aarch64_shadow_invalidate,
     .host_block = exec_no_op,
     .host_unblock = exec_no_op,
 };
@@ -519,8 +295,8 @@ static int64_t exec_guest(WinThread *thread, const uint64_t args[6]) {
         return error;
     }
     for (size_t index = 0; index < image->memory.region_count; ++index)
-        invalidate_range_locked(image->memory.regions[index].start.value, (size_t)image->memory.regions[index].size);
-    invalidate_range_locked(image->memory.stack.start.value, (size_t)image->memory.stack.size);
+        aarch64_shadow_invalidate(image->memory.regions[index].start.value, (size_t)image->memory.regions[index].size);
+    aarch64_shadow_invalidate(image->memory.stack.start.value, (size_t)image->memory.stack.size);
     windows_image_exec_commit(image, &candidate, &win_engine.program, &program, &win_engine.mounts.vfs,
                               &win_engine.files, &thread->guest.task);
     win_engine.process.vdso_sigreturn = guest_vdso_arm64_sigreturn(image->vdso).value;
@@ -624,20 +400,20 @@ static int64_t win_operation(KernelTask *task, GuestOperation op, const uint64_t
     case GUEST_MMAP:
         return windows_image_mmap(&win_loader, &win_engine.image, &win_engine.files, args);
     case GUEST_MPROTECT: {
-        invalidate_range_locked(args[0], (size_t)args[1]);
+        aarch64_shadow_invalidate(args[0], (size_t)args[1]);
         return windows_mprotect(memory, &win_engine.image.allocations, args[0], args[1], args[2]);
     }
     case GUEST_MSYNC: return windows_msync(memory, &win_engine.image.allocations, args[0], args[1], args[2]);
     case GUEST_MUNMAP: {
-        invalidate_range_locked(args[0], (size_t)args[1]);
+        aarch64_shadow_invalidate(args[0], (size_t)args[1]);
         return windows_munmap(memory, &win_engine.image.allocations, args[0], args[1]);
     }
     case GUEST_MREMAP: {
-        if (args[1]) invalidate_range_locked(args[0], (size_t)args[1]);
+        if (args[1]) aarch64_shadow_invalidate(args[0], (size_t)args[1]);
         return windows_mremap(memory, &win_engine.image.allocations, args);
     }
     case GUEST_MADVISE: {
-        invalidate_range_locked(args[0], (size_t)args[1]);
+        aarch64_shadow_invalidate(args[0], (size_t)args[1]);
         return windows_madvise(memory, &win_engine.image.allocations, args[0], args[1], args[2]);
     }
     case GUEST_YIELD:
@@ -665,7 +441,7 @@ static WinThread *alloc_thread_state(void) {
     if (!st->dispatch_stack) { _aligned_free(st); return NULL; }
     st->arch.dispatch_sp = (unsigned char *)st->dispatch_stack + WIN_DISPATCH_STACK_SIZE;
     st->arch.fixed_bias = win_engine.fixed_bias;
-    st->arch.table_base = (uintptr_t)shadow_table;
+    st->arch.table_base = aarch64_shadow_table();
     return st;
 }
 
@@ -677,7 +453,7 @@ static void free_thread_state(WinThread *st) {
 static DWORD WINAPI win_thread_entry(LPVOID param) {
     WinThread *st = param;
     AcquireSRWLockExclusive(&win_engine.lock);
-    uintptr_t shadow = enter_guest_pc_locked(&st->arch, st->start_pc);
+    uintptr_t shadow = aarch64_shadow_enter_locked(&st->arch, st->start_pc);
     ReleaseSRWLockExclusive(&win_engine.lock);
     if (!shadow) ExitProcess(139);
     aarch64_shadow_enter_asm(&st->arch, shadow);
@@ -709,8 +485,9 @@ static int64_t clone_thread(WinThread *parent, const uint64_t args[6]) {
 static void dump_stats_if_enabled(void) {
     if (!win_engine.stats) return;
     fprintf(stderr, "elfrun-win-arm64 stats: syscalls=%llu pages=%llu indirect_misses=%llu direct_patches=%llu\n",
-            (unsigned long long)win_engine.syscalls, (unsigned long long)win_engine.translated_pages,
-            (unsigned long long)win_engine.indirect_misses, (unsigned long long)win_engine.direct_patches);
+            (unsigned long long)win_engine.syscalls, (unsigned long long)aarch64_shadow_stats.translated_pages,
+            (unsigned long long)aarch64_shadow_stats.indirect_misses,
+            (unsigned long long)aarch64_shadow_stats.direct_patches);
 }
 
 // exit and exit_group, with win_engine.lock held. The thread's state stays allocated: its
@@ -761,7 +538,7 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
         task->regs = NULL;
         pc = aarch64_shadow_load_context(arch_state, &regs);
     }
-    uintptr_t shadow = enter_guest_pc_locked(arch_state, pc);
+    uintptr_t shadow = aarch64_shadow_enter_locked(arch_state, pc);
     ReleaseSRWLockExclusive(&win_engine.lock);
     if (!shadow) fatal_stop(pc, pc, 139, "invalid continuation PC");
     return shadow;
@@ -777,18 +554,9 @@ static LONG CALLBACK win_veh_handler(PEXCEPTION_POINTERS info) {
                          ? (uint64_t)(raw - win_engine.fixed_bias) : (uint64_t)raw;
         uint64_t gpage = gaddr & ~(uint64_t)(FN_PAGE_SIZE - 1);
         AcquireSRWLockExclusive(&win_engine.lock);
-        for (size_t i = 0; i < win_engine.watch_count; ++i) {
-            if (win_engine.watches[i].page == gpage && win_engine.watches[i].protected) {
-                evict_page_from_table(gpage);
-                DWORD old_prot;
-                VirtualProtect(guest_memory_data(&win_engine.image.memory, gpage), FN_PAGE_SIZE, PAGE_READWRITE,
-                               &old_prot);
-                win_engine.watches[i].protected = 0;
-                ReleaseSRWLockExclusive(&win_engine.lock);
-                return EXCEPTION_CONTINUE_EXECUTION;
-            }
-        }
+        int unwatched = aarch64_shadow_unwatch(gpage);
         ReleaseSRWLockExclusive(&win_engine.lock);
+        if (unwatched) return EXCEPTION_CONTINUE_EXECUTION;
     }
     return EXCEPTION_CONTINUE_SEARCH;
 }
@@ -811,6 +579,7 @@ static const char *open_process(void) {
     win_engine.process.locks.host = &win_arm64_hooks; // KERNEL_LOCKS_HOST: win_engine.lock
     if (windows_signals_init(&win_engine.process, &win_arm64_hooks)) return "cannot set up signals";
     windows_threads_set_kick(kick_thread);
+    aarch64_shadow_init(&shadow_host);
     return NULL;
 }
 
@@ -840,7 +609,7 @@ static int run_main_thread(WinThread *main_thread, const WindowsWorkerOptions *o
     if (windows_snapshot_control(options->control, &snapshot_process)) return reject("cannot start the control channel");
     win_engine.started = 1;
     uint64_t pc = main_thread->start_pc;
-    uintptr_t shadow_entry = enter_guest_pc_locked(&main_thread->arch, pc);
+    uintptr_t shadow_entry = aarch64_shadow_enter_locked(&main_thread->arch, pc);
     ReleaseSRWLockExclusive(&win_engine.lock);
     if (!shadow_entry) fatal_stop(pc, pc, 139, "cannot translate entry");
     aarch64_shadow_enter_asm(&main_thread->arch, shadow_entry);
