@@ -32,6 +32,13 @@ def child_pids(pid):
     return [int(child) for child in Path(f'/proc/{pid}/task/{pid}/children').read_text().split()]
 
 
+def worker_status(pid):
+    return {tid.name: (tid / 'wchan').read_text().strip()
+            for tid in Path(f'/proc/{pid}/task').glob('*')} | {
+        child: worker_status(child) for child in child_pids(pid)
+    }
+
+
 @contextmanager
 def live_session(command, env):
     with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -107,7 +114,7 @@ def checkpoint(vmia, snap, env, mode, failure=None):
             process.wait(timeout=15)
         except subprocess.TimeoutExpired as error:
             os.set_blocking(process.stderr.fileno(), False)
-            raise AssertionError((mode, process.stderr.read(), snap.exists(), child_pids(process.pid))) from error
+            raise AssertionError((mode, process.stderr.read(), snap.exists(), worker_status(process.pid))) from error
         stdout, stderr = process.communicate()
         assert process.returncode == 0 and not stdout and not stderr, (process.returncode, stdout, stderr)
         assert len(old) == 4 and not any(Path(f'/proc/{pid}').exists() for pid in old), old
