@@ -3,13 +3,29 @@
 .intel_syntax noprefix
 .text
 
-// Macro: save guest GPRs + XMMs into X86ThreadState pointed to by rdx.
+// The guest's RFLAGS are already saved in both paths that use this macro.
+.macro x86_save_vector state
+    lea r8, [\state + X86_XSAVE_BUFFER + 63]
+    and r8, -64
+    mov eax, [\state + X86_XSAVE_MASK]
+    mov edx, [\state + X86_XSAVE_MASK + 4]
+    cmp dword ptr [\state + X86_USE_XSAVEOPT], 0
+    jne .Lxsaveopt\@
+    xsave64 [r8]
+    jmp .Lxsave_done\@
+.Lxsaveopt\@:
+    xsaveopt64 [r8]
+.Lxsave_done\@:
+.endm
+
+// Macro: save guest GPRs and vector state into X86ThreadState pointed to by rdx.
 // Assumes:
 //   [rdx + X86_SCRATCH0] holds guest rax
 //   [rdx + X86_SCRATCH1] holds guest rdx
 //   [rdx + X86_SCRATCH2] holds guest rsp
 //   rsp is currently on host dispatch_sp with guest RFLAGS already saved in [rdx + X86_SAVED_RFLAGS]
 .macro x86_save_body
+    mov dword ptr [rdx + X86_RUNNING], 0 // out of translated code
     mov rax, [rdx + X86_SCRATCH0]
     mov [rdx + X86_SAVED_RAX], rax
     mov rax, [rdx + X86_SCRATCH1]
@@ -29,48 +45,35 @@
     mov [rdx + X86_SAVED_R13], r13
     mov [rdx + X86_SAVED_R14], r14
     mov [rdx + X86_SAVED_R15], r15
-    movdqa [rdx + X86_SAVED_XMM +  0 * 16], xmm0
-    movdqa [rdx + X86_SAVED_XMM +  1 * 16], xmm1
-    movdqa [rdx + X86_SAVED_XMM +  2 * 16], xmm2
-    movdqa [rdx + X86_SAVED_XMM +  3 * 16], xmm3
-    movdqa [rdx + X86_SAVED_XMM +  4 * 16], xmm4
-    movdqa [rdx + X86_SAVED_XMM +  5 * 16], xmm5
-    movdqa [rdx + X86_SAVED_XMM +  6 * 16], xmm6
-    movdqa [rdx + X86_SAVED_XMM +  7 * 16], xmm7
-    movdqa [rdx + X86_SAVED_XMM +  8 * 16], xmm8
-    movdqa [rdx + X86_SAVED_XMM +  9 * 16], xmm9
-    movdqa [rdx + X86_SAVED_XMM + 10 * 16], xmm10
-    movdqa [rdx + X86_SAVED_XMM + 11 * 16], xmm11
-    movdqa [rdx + X86_SAVED_XMM + 12 * 16], xmm12
-    movdqa [rdx + X86_SAVED_XMM + 13 * 16], xmm13
-    movdqa [rdx + X86_SAVED_XMM + 14 * 16], xmm14
-    movdqa [rdx + X86_SAVED_XMM + 15 * 16], xmm15
+    mov rcx, rdx
+    x86_save_vector rcx
+    mov rdx, rcx
 .endm
 
-// Restore all guest state from rbx (X86ThreadState*) and jump to shadow PC in rax.
-// Never touches guest Red Zone!
+// Restore all guest state from rbx (X86ThreadState*) and jump to shadow PC in rax, the entry of
+// the block at the state's saved_rip. Never touches guest Red Zone!
+//
+// A thread asked to stop at a safe point (X86_SAFE_POINT) stops here first: everything after the
+// check reads the state again from the start, so a request that arrives later can send the thread
+// back to the check (x86_shadow_steer) until the guest's RFLAGS are loaded; after that, guest
+// registers are live and the engine single-steps the thread into the block's entry.
 .p2align 4
 L_x86_restore_and_go:
     mov [rbx + X86_SCRATCH3], rax        // target shadow_pc
+.globl X86_SYM(x86_64_shadow_restore_check)
+X86_SYM(x86_64_shadow_restore_check):
     mov rsp, [rbx + X86_DISPATCH_SP]
-    movdqa xmm0,  [rbx + X86_SAVED_XMM +  0 * 16]
-    movdqa xmm1,  [rbx + X86_SAVED_XMM +  1 * 16]
-    movdqa xmm2,  [rbx + X86_SAVED_XMM +  2 * 16]
-    movdqa xmm3,  [rbx + X86_SAVED_XMM +  3 * 16]
-    movdqa xmm4,  [rbx + X86_SAVED_XMM +  4 * 16]
-    movdqa xmm5,  [rbx + X86_SAVED_XMM +  5 * 16]
-    movdqa xmm6,  [rbx + X86_SAVED_XMM +  6 * 16]
-    movdqa xmm7,  [rbx + X86_SAVED_XMM +  7 * 16]
-    movdqa xmm8,  [rbx + X86_SAVED_XMM +  8 * 16]
-    movdqa xmm9,  [rbx + X86_SAVED_XMM +  9 * 16]
-    movdqa xmm10, [rbx + X86_SAVED_XMM + 10 * 16]
-    movdqa xmm11, [rbx + X86_SAVED_XMM + 11 * 16]
-    movdqa xmm12, [rbx + X86_SAVED_XMM + 12 * 16]
-    movdqa xmm13, [rbx + X86_SAVED_XMM + 13 * 16]
-    movdqa xmm14, [rbx + X86_SAVED_XMM + 14 * 16]
-    movdqa xmm15, [rbx + X86_SAVED_XMM + 15 * 16]
+    cmp dword ptr [rbx + X86_SAFE_POINT], 0
+    jne L_x86_safe_point
+    lea rcx, [rbx + X86_XSAVE_BUFFER + 63]
+    and rcx, -64
+    mov eax, [rbx + X86_XSAVE_MASK]
+    mov edx, [rbx + X86_XSAVE_MASK + 4]
+    xrstor64 [rcx]
     push qword ptr [rbx + X86_SAVED_RFLAGS]
     popfq                                // restore guest RFLAGS while still on host dispatch_sp!
+.globl X86_SYM(x86_64_shadow_restore_guest_flags)
+X86_SYM(x86_64_shadow_restore_guest_flags):
     mov rax, [rbx + X86_SAVED_RAX]
     mov rcx, [rbx + X86_SAVED_RCX]
     mov rdx, [rbx + X86_SAVED_RDX]
@@ -86,91 +89,76 @@ L_x86_restore_and_go:
     mov r14, [rbx + X86_SAVED_R14]
     mov r15, [rbx + X86_SAVED_R15]
     mov rsp, [rbx + X86_SAVED_RSP]       // switch to guest RSP (Red Zone untouched!)
-    // Move rbx to scratch? We need jmp target without clobbering rbx!
-    // Use [rsp - 136] for 2 instructions? NO! What if __unmapself unmapped stack?
-    // Even better: restore rbx right BEFORE jumping via `jmp qword ptr [rbx + X86_SCRATCH3]`?
-    // We can't restore rbx before deref rbx, UNLESS we deref gs:[0x28]!
-    // Wait: we don't even need [rsp - 136] if we save rbx? Wait: x86-64 cannot do `jmp gs:[mem]` with double indirection,
-    // EXCEPT on syscall return, r11 is ALREADY clobbered or we can just copy target into gs:[0x28]? No, gs:[0x28] is state!
-    // Look: rbx is saved in X86_SAVED_RBX. On guest RSP, [rsp - 136] is valid for every non-unmapself return,
-    // OR even cleaner: keep a 1-instruction `mov rbx, [rbx + X86_SAVED_RBX]`? No, jmp first!
-    // Wait: in Win64, what about `mov [rsp - 136], rbx`? Wait: on entry/syscall return, stack is ALWAYS valid
-    // (only after munmap(stack) does guest execute `xor edi,edi; mov eax,60; syscall` - which STILL needs to jump to shadow_next!).
-    // Wait: on `syscall` return, Linux ABI clobbers `rcx` and `r11` (and `r11 = rflags`, `rcx = next_rip`), NOT free!
-    // How do we jump to `shadow_pc` with ZERO register clobber and ZERO stack access?
-    // Put a tiny 16-byte per-thread trampoline inside X86ThreadState? No, data isn't executable.
-    // On `L_x86_restore_and_go`, for non-syscall returns (indirect/direct/initial), guest RSP is ALWAYS valid!
-    // Wait: what about `unmapself`? `unmapself` runs `munmap` syscall -> next instruction is `xor edi, edi`!
-    // So using `[rsp - 136]` would fault ONLY if `rsp` was just unmapped by `munmap`!
-    // We handle `__unmapself` cleanly in C (or check if guest_rsp is mapped; if not, handle exit(0) directly!).
-    // Actually: we can avoid touching `[rsp - 136]` completely by pushing `shadow_pc`? No, push touches `[rsp - 8]`.
-    // Wait: `xchg`? No. Putting a tiny 6-byte `jmp [rip+0]`? No, self-modifying per thread!
-    // Using `[rsp - 136]` is 100% Red-Zone safe (outside [rsp-128..rsp-1]) and 2 instructions!
-    mov [rsp - 136], rax
+    // Jump to the shadow PC with every guest register restored and no register to spare: stage
+    // the target below the red zone, with RSP below it so that no exception frame lands on it
+    // (shadow_emit.c, emit_staging_jump: the same two last instructions, which
+    // x86_64_staging_jump steps over). The guest stack is valid here, except after a munmap of
+    // it, which only __unmapself does, and that is answered as a thread exit in C before coming
+    // back.
+    lea rsp, [rsp - 160]
+    mov [rsp + 24], rax
     mov rax, [rbx + X86_SCRATCH3]
-    mov [rsp - 144], rax
-    mov rax, [rsp - 136]
+    mov [rsp], rax
+    mov rax, [rsp + 24]
     mov rbx, [rbx + X86_SAVED_RBX]
-    jmp qword ptr [rsp - 144]
+    .byte 0x48, 0x8d, 0xa4, 0x24, 0xa0, 0x00, 0x00, 0x00 // lea rsp, [rsp + 160]
+    .byte 0xff, 0xa4, 0x24, 0x60, 0xff, 0xff, 0xff       // jmp qword ptr [rsp - 160]
+.globl X86_SYM(x86_64_shadow_restore_end)
+X86_SYM(x86_64_shadow_restore_end):
 
-// Win64 ABI: rcx = X86ThreadState *state, rdx = uintptr_t shadow_pc
+// A thread the engine stopped in translated code (x86_shadow_steer): rbx = X86ThreadState *,
+// rsp = its dispatch stack; general registers, RFLAGS and guest RIP are in the state, the vector
+// registers still live. Saves them, then takes the safe point.
+.p2align 4
+.globl X86_SYM(x86_64_shadow_interrupt_trampoline)
+X86_SYM(x86_64_shadow_interrupt_trampoline):
+    x86_save_vector rbx
+// A safe point with every guest register in the state (rbx), on the dispatch stack.
+L_x86_safe_point:
+    mov dword ptr [rbx + X86_RUNNING], 0 // out of translated code
+    mov X86_ARG1, rbx                    // X86ThreadState *state
+    sub rsp, X86_CALL_SPACE
+    cld
+    call X86_SYM(x86_64_shadow_safe_point)
+    add rsp, X86_CALL_SPACE
+    jmp L_x86_restore_and_go
+
+// x86_64_shadow_enter_asm(X86ThreadState *state, uintptr_t shadow_pc)
 .p2align 4
 .globl X86_SYM(x86_64_shadow_enter_asm)
 X86_SYM(x86_64_shadow_enter_asm):
-    mov rax, gs:[0x30]
-    mov [rax + X86_TEB_STATE_OFF], rcx
-    mov rbx, rcx
-    mov rax, rdx
+#ifndef __APPLE__
+    mov rax, gs:[X86_THREAD_BLOCK_SELF]
+    mov [rax + X86_THREAD_BLOCK_STATE], X86_ARG1
+#endif
+    mov rbx, X86_ARG1
+    mov rax, X86_ARG2
     jmp L_x86_restore_and_go
 
-// Fast lock-free indirect branch / RET dispatcher!
-// Entry contract (set up by emitter):
+// Indirect branch / RET whose target translated code did not find in the lookup table (the
+// emitter's emit_indirect_jump probes it inline): translate the target and continue there.
+// Entry contract (set up by the emitter):
 //   rax = guest target RIP
 //   rdx = X86ThreadState *state
 //   [rdx + X86_SCRATCH0] = guest rax
 //   [rdx + X86_SCRATCH1] = guest rdx
-//   All other GPRs + RFLAGS + XMMs are LIVE guest state!
+//   All other GPRs, RFLAGS and vector registers are LIVE guest state!
 .p2align 4
 .globl X86_SYM(x86_64_shadow_dispatch_indirect)
 X86_SYM(x86_64_shadow_dispatch_indirect):
     mov [rdx + X86_SCRATCH2], rsp        // save guest RSP
     mov rsp, [rdx + X86_DISPATCH_SP]     // switch to host stack (Red Zone 100% untouched!)
-    pushfq                               // save guest RFLAGS on host stack
-    mov [rdx + X86_SCRATCH3], rcx        // borrow rcx briefly
-    // Hash guest RIP in rax: ((rax ^ (rax >> 12)) & (X86_TABLE_SIZE - 1)) * 16
-    mov rcx, rax
-    shr rcx, 12
-    xor rcx, rax
-    and rcx, (X86_TABLE_SIZE - 1)
-    shl rcx, 4
-    add rcx, [rdx + X86_TABLE_BASE]
-    cmp [rcx + X86_ENTRY_GUEST], rax
-    jne L_ind_miss
-    mov rcx, [rcx + X86_ENTRY_SHADOW]
-    test rcx, rcx
-    jz L_ind_miss
-    mov rax, rcx
-    // Fast HIT!
-    mov rcx, [rdx + X86_SCRATCH3]        // restore guest rcx
-    popfq                                // restore guest RFLAGS
-    mov rsp, [rdx + X86_SCRATCH2]        // restore guest RSP
-    mov [rsp - 144], rax                 // target shadow_pc outside Red Zone
-    mov rax, [rdx + X86_SCRATCH0]        // restore guest rax
-    mov rdx, [rdx + X86_SCRATCH1]        // restore guest rdx
-    jmp qword ptr [rsp - 144]
-
-L_ind_miss:
-    mov rcx, [rdx + X86_SCRATCH3]        // restore guest rcx
+    pushfq
     pop qword ptr [rdx + X86_SAVED_RFLAGS]
     mov [rdx + X86_SCRATCH3], rax        // save target guest_rip across macro
     x86_save_body
     mov rbx, rdx                         // callee-saved state ptr
-    mov rcx, rdx                         // Win64 arg1: X86ThreadState *state
-    mov rdx, [rbx + X86_SCRATCH3]        // Win64 arg2: uint64_t guest_rip
-    sub rsp, 32                          // Win64 32-byte shadow space (rsp stays 16-byte aligned!)
+    mov X86_ARG1, rbx                    // X86ThreadState *state
+    mov X86_ARG2, [rbx + X86_SCRATCH3]   // uint64_t guest_rip
+    sub rsp, X86_CALL_SPACE              // rsp stays 16-byte aligned
     cld
     call X86_SYM(x86_64_shadow_resolve_indirect)
-    add rsp, 32
+    add rsp, X86_CALL_SPACE
     jmp L_x86_restore_and_go
 
 // Direct cross-page/cross-block branch resolver & patcher!
@@ -189,26 +177,58 @@ X86_SYM(x86_64_shadow_direct_trampoline):
     pop qword ptr [rdx + X86_SAVED_RFLAGS]
     push rax                             // save target guest RIP on host stack
     x86_save_body
-    pop r8                               // Win64 arg3: uint64_t target_rip
     mov rbx, rdx                         // callee-saved state ptr
-    mov rcx, rdx                         // Win64 arg1: X86ThreadState *state
-    mov rdx, [rbx + X86_SCRATCH3]        // Win64 arg2: uintptr_t patch_site
-    sub rsp, 32
+    pop X86_ARG3                         // uint64_t target_rip (may be rdx: after the copy above)
+    mov X86_ARG1, rbx                    // X86ThreadState *state
+    mov X86_ARG2, [rbx + X86_SCRATCH3]   // uintptr_t patch_site
+    sub rsp, X86_CALL_SPACE
     cld
     call X86_SYM(x86_64_shadow_resolve_direct)
-    add rsp, 32
+    add rsp, X86_CALL_SPACE
     jmp L_x86_restore_and_go
 
-// Direct user-mode Linux x86-64 SYSCALL trampoline (ZERO VEH, ZERO Red-Zone touch!).
+// A policed instruction the engine emulates or forbids (insn_policy.h).
+// Entry contract (set up by the emitter's trap exit):
+//   rax = guest RIP of the instruction
+//   rdx = X86ThreadState *state
+//   [rdx + X86_SCRATCH0] = guest rax
+//   [rdx + X86_SCRATCH1] = guest rdx
+//   [rdx + X86_SCRATCH3] = trap info (x86_trap_info)
+.p2align 4
+.globl X86_SYM(x86_64_shadow_trap_trampoline)
+X86_SYM(x86_64_shadow_trap_trampoline):
+    mov [rdx + X86_SCRATCH2], rsp
+    mov rsp, [rdx + X86_DISPATCH_SP]
+    pushfq
+    pop qword ptr [rdx + X86_SAVED_RFLAGS]
+    push rax                             // guest RIP
+    push qword ptr [rdx + X86_SCRATCH3]  // trap info; two pushes keep rsp 16-byte aligned
+    x86_save_body
+    mov rbx, rdx                         // callee-saved state ptr
+    pop X86_ARG3                         // uint64_t info (may be rdx: after the copy above)
+    pop X86_ARG2                         // uint64_t guest_rip
+    mov X86_ARG1, rbx                    // X86ThreadState *state
+    sub rsp, X86_CALL_SPACE
+    cld
+    call X86_SYM(x86_64_shadow_handle_trap)
+    add rsp, X86_CALL_SPACE
+    jmp L_x86_restore_and_go
+
+// Linux x86-64 SYSCALL trampoline: no host trap, no red-zone access.
 // Entry contract (set up by emitter for `syscall` at guest_rip):
 //   rcx = next_guest_rip (Linux syscall ABI sets RCX = RIP + 2)
 //   r11 = clobbered (Linux syscall ABI sets R11 = RFLAGS)
-//   All other GPRs + RSP + RFLAGS + XMMs are LIVE guest state!
+//   All other GPRs, RSP, RFLAGS and vector registers are LIVE guest state!
 .p2align 4
 .globl X86_SYM(x86_64_shadow_syscall_trampoline)
 X86_SYM(x86_64_shadow_syscall_trampoline):
-    mov r11, gs:[0x30]
-    mov r11, [r11 + X86_TEB_STATE_OFF]   // X86ThreadState *state
+#ifdef __APPLE__
+    mov r11d, dword ptr [rip + X86_SYM(x86_darwin_state_offset)]
+    mov r11, gs:[r11]                   // Darwin pthread TSD
+#else
+    mov r11, gs:[X86_THREAD_BLOCK_SELF]
+    mov r11, [r11 + X86_THREAD_BLOCK_STATE] // X86ThreadState *state
+#endif
     mov [r11 + X86_SCRATCH0], rax
     mov [r11 + X86_SCRATCH1], rdx
     mov [r11 + X86_SCRATCH2], rsp
@@ -220,10 +240,14 @@ X86_SYM(x86_64_shadow_syscall_trampoline):
     mov r11, rax                         // Linux syscall ABI: R11 = RFLAGS!
     x86_save_body
     mov rbx, rdx                         // callee-saved state ptr
-    mov rcx, rdx                         // Win64 arg1: X86ThreadState *state
-    mov rdx, [rbx + X86_SAVED_RCX]       // Win64 arg2: uint64_t next_rip
-    sub rsp, 32
+    mov X86_ARG1, rbx                    // X86ThreadState *state
+    mov X86_ARG2, [rbx + X86_SAVED_RCX]  // uint64_t next_rip
+    sub rsp, X86_CALL_SPACE
     cld
     call X86_SYM(x86_64_shadow_handle_syscall)
-    add rsp, 32
+    add rsp, X86_CALL_SPACE
     jmp L_x86_restore_and_go
+
+#if defined(__linux__) && defined(__ELF__)
+    .section .note.GNU-stack,"",@progbits
+#endif

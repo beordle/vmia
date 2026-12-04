@@ -59,10 +59,6 @@ python3 tests/elf-runtime/suite.py --backend macos-runtime \
   --repeat 20 --json /tmp/elf-musl-threads.json
 ```
 
-归档的 Mac PoC 可用同样的四个 ELF 重建。脚本使用 Xcode clang 和本机 Rust 工具链中的 `rust-lld`。
-
-```sh
-sh experiments/macos-native-poc/build.sh "$rootfs" "$fixture_dir"
-```
+归档的 Mac PoC 可用同样的四个 ELF 重建，见 [archive/macos-native-poc](../../archive/macos-native-poc/README.md)。
 
 随后运行 [完整测试](README.md#运行)。macOS 的 15 项用例各跑 10 轮，通过 150/150，其中 futex 竞争用例包含 1,280 轮等待和唤醒。另对三项定向信号用例各跑 50 轮，通过 150/150。ARM64 Linux 使用相同的 ELF 和 musl，六项线程用例全部通过，三项信号用例各跑 5 轮，通过 15/15。

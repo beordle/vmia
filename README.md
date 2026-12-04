@@ -2,12 +2,16 @@
 
 VMIA runs Linux ELF programs through user-mode runtime workers. The Apple Silicon macOS worker supports fixed-address AArch64 ELF translation, guest JIT code, and Alpine rootfs workloads. The Windows worker has an x86-64 execution path. The regression suite can also run fixtures directly on Linux for comparison.
 
+Build and test the shared runtime using the [runtime build guide](runtime/README.md) and the [ELF regression suite](tests/elf-runtime/README.md). The [platform baseline](tests/elf-runtime/BASELINE.md) records the latest shared results.
+
+The desktop and Linux checkpoint workflows below use the compatibility runtime under `runtime/legacy/`.
+
 ## Finder app on Apple Silicon macOS
 
 Build a locally signed application bundle from an Alpine ARM64 rootfs that contains Thunar, a font, and keyboard data.
 
 ```sh
-sh runtime/build_macos_app.sh work/VMIA.app alpine-desktop.tar
+sh runtime/legacy/build_macos_app.sh work/VMIA.app alpine-desktop.tar
 open work/VMIA.app
 ```
 
@@ -17,41 +21,41 @@ Run `python3 tests/gui/e2e/macos_app.py work/VMIA.app` from a logged-in Mac desk
 
 ## Desktop shell on Apple Silicon macOS
 
-Build the standalone `vmia` executable with `sh runtime/build_standalone_macos.sh`. Run `./dist/vmia` to open the default Alpine login shell. VMIA uses an existing ARM64 `alpine` image when available and downloads the Alpine minirootfs on first use otherwise.
+Build the standalone `vmia` executable with `sh runtime/legacy/build_standalone_macos.sh dist/vmia-desktop`. Run `./dist/vmia-desktop` to open the default Alpine login shell. VMIA uses an existing ARM64 `alpine` image when available and downloads the Alpine minirootfs on first use otherwise.
 
 ```sh
-./dist/vmia
+./dist/vmia-desktop
 # In the Alpine shell:
 apk add tree
 tree --version
 ```
 
-The guest starts in `/root`. Home files and packages live in separate persistent directories under `~/.vmia/desktop`, or under `$VMIA_HOME/desktop` when set. `apk` runs with guest root identity using the current macOS user's privileges. Run `./dist/vmia shell tree --version` to invoke the installed tool from macOS. For a compatible graphical application installed in the same environment, use `./dist/vmia shell --gui APPLICATION`.
+The guest starts in `/root`. Home files and packages live in separate persistent directories under `~/.vmia/desktop`, or under `$VMIA_HOME/desktop` when set. `apk` runs with guest root identity using the current macOS user's privileges. Run `./dist/vmia-desktop shell tree --version` to invoke the installed tool from macOS. For a compatible graphical application installed in the same environment, use `./dist/vmia-desktop shell --gui APPLICATION`.
 
 The desktop shell has a controlling terminal and supports `fg` and `Ctrl+C`. Keyboard suspension with `Ctrl+Z` is pending.
 
 On macOS, BusyBox `top` lists the live guest processes in its VMIA instance. CPU time comes from the host's worker counters and the CPU summary uses the host's logical CPU count as capacity. `VSZ` counts guest mappings. `/proc/<pid>/status` reports the worker's measured `VmRSS`, and the memory summary adds those resident sets. The displayed free memory is host RAM capacity minus that sum.
 
-Use `sh tests/elf-runtime/desktop.sh ./dist/vmia` to verify first launch, package installation, persistence, `top`, and interactive terminal behavior with temporary VMIA state. The test uses Python 3 and downloads Alpine and the `tree` package.
+Use `sh tests/legacy/elf-runtime/desktop.sh ./dist/vmia-desktop` to verify first launch, package installation, persistence, `top`, and interactive terminal behavior with temporary VMIA state. The test uses Python 3 and downloads Alpine and the `tree` package.
 
 ### Record runtime performance
 
 On Apple Silicon, prefix a foreground `shell`, `run`, or `exec` invocation with `vmia perf -o TRACE.jsonl`. The trace file is created separately from guest output. A GUI recording includes Wayland resize and Cocoa presentation events.
 
 ```sh
-./dist/vmia perf -o vmia-perf.jsonl shell --gui APPLICATION
-python3 runtime/perf/report.py vmia-perf.jsonl
-python3 runtime/perf/report.py vmia-perf.jsonl --pid PID --tid TID --serial SERIAL
+./dist/vmia-desktop perf -o vmia-perf.jsonl shell --gui APPLICATION
+python3 runtime/legacy/perf/report.py vmia-perf.jsonl
+python3 runtime/legacy/perf/report.py vmia-perf.jsonl --pid PID --tid TID --serial SERIAL
 ```
 
-See [VMIA perf measurements](runtime/README.md#vmia-perf) for the event clock and measurement boundaries.
+See [VMIA perf measurements](runtime/legacy/README.md#vmia-perf) for the event clock and measurement boundaries.
 
 ## Standalone Alpine on Windows x86-64
 
 Build with Zig, Python 3, and an unpacked Alpine x86-64 minirootfs on a host with a POSIX shell.
 
 ```sh
-sh runtime/windows/build_x86_64_shadow.sh work/windows-desktop --alpine-rootfs /path/to/alpine-x86_64
+sh runtime/legacy/windows/build_x86_64_shadow.sh work/windows-desktop --alpine-rootfs /path/to/alpine-x86_64
 ```
 
 Copy `vmia.exe` to Windows. Run it without arguments to start Alpine's shell, or invoke a bundled program directly.
@@ -105,7 +109,7 @@ The Linux launcher is one static ELF per architecture, with an uncompressed Alpi
 
 The shell starts in `/root`. VMIA stores home files and package changes in `home` and `packages` under `$XDG_DATA_HOME/vmia` or `~/.local/share/vmia`. Set `VMIA_HOME` to choose a separate state directory. VMIA creates these directories on demand and reads unmodified files from the embedded archive. `apk` sees guest root identity, and host file writes use the launching user's permissions. Persistent path resolution uses Linux `openat2`, available since Linux 5.6. VMIA records removals of archived entries under `whiteouts` so a deleted file stays hidden across launches and in directory listings.
 
-Build a native template with `sh runtime/linux/build.sh work/vmia-template`. To cross-build it, set `ZIG` to a Zig executable and pass `aarch64` or `x86_64` as the second argument.
+Build a native template with `sh runtime/legacy/linux/build.sh work/vmia-template`. To cross-build it, set `ZIG` to a Zig executable and pass `aarch64` or `x86_64` as the second argument.
 
 ### Local session checkpoint
 
@@ -124,7 +128,7 @@ The session format supports private anonymous memory, shared memfd mappings, int
 
 ### Local single-thread checkpoint
 
-A Linux ELF can cooperate by issuing `VMIA_LINUX_CHECKPOINT_SYSCALL` from [`checkpoint_abi.h`](runtime/linux/checkpoint_abi.h). The armed worker saves to a new local file and exits. The same bundle and `VMIA_HOME` can restore it in a new worker, where the syscall returns zero and execution resumes at the instruction after the trap.
+A Linux ELF can cooperate by issuing `VMIA_LINUX_CHECKPOINT_SYSCALL` from [`checkpoint_abi.h`](runtime/legacy/linux/checkpoint_abi.h). The armed worker saves to a new local file and exits. The same bundle and `VMIA_HOME` can restore it in a new worker, where the syscall returns zero and execution resumes at the instruction after the trap.
 
 ```sh
 ./vmia checkpoint guest.snapshot -- /bin/my-program
@@ -134,9 +138,9 @@ A Linux ELF can cooperate by issuing `VMIA_LINUX_CHECKPOINT_SYSCALL` from [`chec
 
 The format supports private anonymous mappings, including the loaded ELF, stack and heap, and rebinds the three standard descriptor slots to the new worker's streams. Saving requires a single process with no other open descriptors, custom signal dispositions or guest-created temporary filesystem state. Restore reserves the original addresses, then lets Linux fault in pages from private mappings of the local snapshot. The file is created with mode `0600`. Keep its contents unchanged while a worker is using it. `--eager`, version 1 snapshots and snapshots on `noexec` mounts use the full-copy restore path.
 
-On Linux with a musl toolchain, `python3 tests/elf-runtime/linux_checkpoint.py work/vmia-template` verifies both restore modes. `python3 tests/elf-runtime/linux_checkpoint_bench.py work/vmia-template` compares them on a 1 GiB heap with a 64-page working set. It measures from launching a fresh worker to reading the first output, then samples snapshot file-cache residency and guest heap page-table residency while the worker waits for input.
+On Linux with a musl toolchain, `python3 tests/legacy/elf-runtime/linux_checkpoint.py work/vmia-template` verifies both restore modes. `python3 tests/legacy/elf-runtime/linux_checkpoint_bench.py work/vmia-template` compares them on a 1 GiB heap with a 64-page working set. It measures from launching a fresh worker to reading the first output, then samples snapshot file-cache residency and guest heap page-table residency while the worker waits for input.
 
-`python3 tests/elf-runtime/linux_checkpoint_sqlite.py work/vmia-template /path/to/sqlite-amalgamation-3540100` runs the same restore comparison with the SQLite 3.54.1 CLI. It builds from the official amalgamation, saves a 250,000-row in-memory database via a test SQL function, and times the first verified response to a primary-key lookup or a table scan sent over stdin. The cold run evicts and checks the snapshot's Linux file page cache before starting each worker. [SQLite source archive](https://sqlite.org/2026/sqlite-amalgamation-3540100.zip)
+`python3 tests/legacy/elf-runtime/linux_checkpoint_sqlite.py work/vmia-template /path/to/sqlite-amalgamation-3540100` runs the same restore comparison with the SQLite 3.54.1 CLI. It builds from the official amalgamation, saves a 250,000-row in-memory database via a test SQL function, and times the first verified response to a primary-key lookup or a table scan sent over stdin. The cold run evicts and checks the snapshot's Linux file page cache before starting each worker. [SQLite source archive](https://sqlite.org/2026/sqlite-amalgamation-3540100.zip)
 
 ## Compile or replace a rootfs payload
 
@@ -151,7 +155,7 @@ tar --format=ustar -C alpine-rootfs -cf alpine.tar .
 
 The output must be a new file. Each rebuild replaces the previous appended payload. The source executable and its persistent state stay available independently of the output. Compiling uses the rootfs you supply. Installed packages in a running environment live in its state directory.
 
-Use the same architecture-matched tar to target Windows x86-64. The compiler converts it to the Windows rootfs pack at compile time. Build a blank Windows template with `sh runtime/windows/build_x86_64_shadow.sh work/windows --desktop-template`. For example, from macOS or Linux run:
+Use the same architecture-matched tar to target Windows x86-64. The compiler converts it to the Windows rootfs pack at compile time. Build a blank Windows template with `sh runtime/legacy/windows/build_x86_64_shadow.sh work/windows --desktop-template`. For example, from macOS or Linux run:
 
 ```sh
 ./vmia compile --template work/windows/vmia-template.exe --rootfs alpine-x86_64.tar -o ./vmia.exe
@@ -159,7 +163,7 @@ Use the same architecture-matched tar to target Windows x86-64. The compiler con
 
 - [Runtime build and execution](runtime/README.md)
 - [ELF regression suite and application workloads](tests/elf-runtime/README.md)
-- [AArch64 trace compilation and recovery](runtime/TRACE_COMPILATION.md)
+- [AArch64 trace compilation and recovery](runtime/legacy/TRACE_COMPILATION.md)
 - [Performance investigation and parallel tasks](runtime/PERFORMANCE_HANDOFF.md)
 - [Cross-platform Linux and Android runtime design](outputs/cross-platform-linux-android-runtime.md)
 - [Archived macOS native probe](experiments/macos-native-poc/)

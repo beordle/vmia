@@ -1,4 +1,5 @@
 #include "shadow_emit.h"
+#include "insn_isa.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -53,6 +54,8 @@ typedef struct {
     int redirect_low_window;
     int immutable;
     int overflow;
+    const GuestCpuModel *cpu;
+    const GuestIsaPolicy *isa;
 } EmitCtx;
 
 uint32_t aarch64_encode_b(int64_t delta_words) {
@@ -112,12 +115,6 @@ static void emit_mov_imm64(EmitCtx *c, unsigned reg, uint64_t val) {
         uint32_t part = (uint32_t)((val >> (shift * 16)) & 0xffffu);
         if (part) emit(c, 0xf2800000u | (shift << 21) | (part << 5) | reg);
     }
-}
-
-static void emit_adr_word(EmitCtx *c, unsigned reg, size_t target_word) {
-    int64_t delta = ((int64_t)target_word - (int64_t)c->len) * 4;
-    uint32_t imm = (uint32_t)delta & 0x1fffffu;
-    emit(c, 0x10000000u | ((imm & 3u) << 29) | ((imm >> 2) << 5) | reg);
 }
 
 static inline uint32_t ldr_x28(unsigned reg, unsigned byte_off) {
@@ -237,17 +234,6 @@ static void emit_wrapped_plain(EmitCtx *c, uint32_t insn, const RegPlan *plan) {
         emit(c, insn);
         return;
     }
-    if (n == 1) {
-        // Host x26 is reserved as scratch and holds no guest state.
-        VregMap *map = &wrap.maps[0];
-        map->temp = 26;
-        if (map->access & RU_READ)
-            emit(c, ldr_x28(map->temp, map->slot * 8));
-        emit(c, rewrite_vregs(insn, plan, &wrap));
-        if (map->access & RU_WRITE)
-            emit(c, str_x28(map->temp, map->slot * 8));
-        return;
-    }
     emit_vreg_prologue(c, &wrap);
     emit(c, rewrite_vregs(insn, plan, &wrap));
     emit_vreg_epilogue(c, &wrap);
@@ -272,10 +258,6 @@ static void emit_mem_redirect(EmitCtx *c, uint32_t insn, unsigned rn, int writeb
 }
 
 static void emit_wrapped_mem(EmitCtx *c, uint32_t insn, const RegPlan *plan, unsigned orig_rn, int writeback) {
-    if (!c->redirect_low_window || orig_rn == 31) {
-        emit_wrapped_plain(c, insn, plan);
-        return;
-    }
     VregWrap wrap;
     int n = prepare_vreg_wrap(plan, &wrap);
     if (n <= 0) {
@@ -343,7 +325,169 @@ static void emit_cross_branch_stub_ref(EmitCtx *c, uint64_t target_guest_pc) {
     emit(c, FN_NOP);
 }
 
+// ---- LSE atomics as LL/SC loops (insn_isa.h, AARCH64_ISA_OP_LSE) ----------------------------------
+//
+// The loop holds its values in registers the instruction does not name, each kept meanwhile in its
+// own saved_x slot of the thread state, which is dead while translated code runs (the trampolines
+// fill it on their way out). The address is in x26, the engine's scratch register. Between the
+// load-exclusive and the store-exclusive there are only register operations, so the exclusive
+// monitor holds; NZCV, which only the min/max operations need, is saved around the loop.
+
+typedef struct {
+    uint32_t busy;    // registers the instruction names, and temps taken
+    uint32_t spilled; // temps taken, to put back
+} LseTemps;
+
+static unsigned lse_temp(EmitCtx *c, LseTemps *t) {
+    for (unsigned reg = 0; reg < 31; ++reg) {
+        if (vreg_slot(reg) >= 0 || (t->busy >> reg & 1)) continue;
+        t->busy |= 1u << reg;
+        t->spilled |= 1u << reg;
+        emit(c, str_x28(reg, FN_SAVED_X + reg * 8));
+        return reg;
+    }
+    return 31; // not reached: an instruction names at most five registers
+}
+
+static void lse_temps_restore(EmitCtx *c, const LseTemps *t) {
+    for (unsigned reg = 0; reg < 31; ++reg)
+        if (t->spilled >> reg & 1) emit(c, ldr_x28(reg, FN_SAVED_X + reg * 8));
+}
+
+// The register that holds guest register `reg` (31: the zero register).
+static unsigned lse_operand(EmitCtx *c, LseTemps *t, unsigned reg) {
+    int slot = vreg_slot(reg);
+    if (slot < 0) return reg;
+    unsigned temp = lse_temp(c, t);
+    emit(c, ldr_x28(temp, (unsigned)slot * 8));
+    return temp;
+}
+
+// Guest register `reg` = `value`, zero-extended from 32 bits unless `wide` (the loads and the
+// 32-bit operations already cleared the upper half of `value`).
+static void lse_result(EmitCtx *c, unsigned reg, unsigned value, int wide) {
+    if (reg == 31) return;
+    int slot = vreg_slot(reg);
+    if (slot >= 0) emit(c, str_x28(value, (unsigned)slot * 8));
+    else emit(c, (wide ? 0xaa0003e0u : 0x2a0003e0u) | (value << 16) | reg);
+}
+
+// CBNZ at word `at` to word `target`.
+static uint32_t cbnz(size_t at, size_t target, unsigned reg, int wide) {
+    return (wide ? 0xb5000000u : 0x35000000u) | (((uint32_t)((int64_t)target - (int64_t)at) & 0x7ffffu) << 5) | reg;
+}
+
+static void patch(EmitCtx *c, size_t at, uint32_t insn) {
+    if (at < c->len) c->out[at] = insn;
+}
+
+static void emit_lse(EmitCtx *c, uint32_t insn) {
+    unsigned rt = insn & 31u, rn = (insn >> 5) & 31u, rs = (insn >> 16) & 31u;
+    int cas = (insn & 0x3f000000u) == 0x08000000u, pair = cas && !(insn & 0x00800000u);
+    unsigned size = pair ? 2u + ((insn >> 30) & 1u) : insn >> 30; // of each element
+    int wide = size == 3;
+    // CAS: L (bit 22) acquires, o0 (bit 15) releases; the others: A (bit 23) and R (bit 22).
+    uint32_t acquire = cas ? (insn >> 22) & 1u : (insn >> 23) & 1u;
+    uint32_t release = cas ? (insn >> 15) & 1u : (insn >> 22) & 1u;
+    unsigned o3 = (insn >> 15) & 1u, opc = (insn >> 12) & 7u;
+
+    LseTemps t = {.busy = 1u << rt | 1u << rn | 1u << rs};
+    if (pair) t.busy |= 1u << ((rt + 1) & 31) | 1u << ((rs + 1) & 31);
+    unsigned old = lse_temp(c, &t), status = lse_temp(c, &t);
+    unsigned old2 = pair ? lse_temp(c, &t) : 31, value = 31, flags = 31;
+    unsigned s1 = lse_operand(c, &t, rs), s2 = pair ? lse_operand(c, &t, (rs + 1) & 31) : 31;
+    unsigned t1 = cas ? lse_operand(c, &t, rt) : 31, t2 = pair ? lse_operand(c, &t, (rt + 1) & 31) : 31;
+    int minmax = !cas && !o3 && opc >= 4;
+    if (!cas && !(o3 && opc == 0)) value = lse_temp(c, &t);
+    if (minmax) {
+        flags = lse_temp(c, &t);
+        emit(c, 0xd53b4200u | flags); // mrs flags, nzcv
+    }
+
+    // x26 = the address, redirected as every other access below 4 GiB.
+    int slot = vreg_slot(rn);
+    if (rn == 31) emit(c, 0x910003fau); // mov x26, sp
+    else if (slot >= 0) emit(c, ldr_x28(26, (unsigned)slot * 8));
+    else emit(c, mov_reg64(26, rn));
+    if (c->redirect_low_window && rn != 31) {
+        emit(c, 0xd360ff40u | status); // lsr status, x26, #32
+        emit(c, 0xb5000040u | status); // cbnz status, 1f
+        emit(c, 0x8b1b035au);          // add x26, x26, x27
+    }
+
+    uint32_t sf = wide ? 0x80000000u : 0;
+    size_t loop = c->len;
+    if (pair) emit(c, 0x887f0000u | (size & 1u) << 30 | acquire << 15 | old2 << 10 | 26u << 5 | old); // ld(a)xp
+    else emit(c, 0x085f7c00u | size << 30 | acquire << 15 | 26u << 5 | old);                       // ld(a)xr
+    if (cas) {
+        size_t fail[2], fails = 0, done;
+        unsigned compare[2] = {s1, s2}, loaded[2] = {old, old2};
+        for (int i = 0; i <= pair; ++i) {
+            emit(c, 0x4a000000u | sf | compare[i] << 16 | loaded[i] << 5 | status); // eor status, old, rs
+            if (size < 2) emit(c, (size ? 0x12003c00u : 0x12001c00u) | status << 5 | status); // and #0xff(ff)
+            fail[fails++] = c->len;
+            emit(c, 0);
+        }
+        if (pair) emit(c, 0x88200000u | (size & 1u) << 30 | status << 16 | release << 15 | t2 << 10 | 26u << 5 | t1);
+        else emit(c, 0x08007c00u | size << 30 | status << 16 | release << 15 | 26u << 5 | t1); // st(l)xr
+        emit(c, cbnz(c->len, loop, status, 0));
+        size_t skip = c->len;
+        emit(c, 0);
+        size_t mismatch = c->len;
+        if (pair) { // the pair must have been read at once: store it back unchanged
+            emit(c, 0x88200000u | (size & 1u) << 30 | status << 16 | old2 << 10 | 26u << 5 | old);
+            emit(c, cbnz(c->len, loop, status, 0));
+        } else {
+            emit(c, 0xd5033f5fu); // clrex
+        }
+        done = c->len;
+        for (size_t i = 0; i < fails; ++i) patch(c, fail[i], cbnz(fail[i], mismatch, status, wide));
+        patch(c, skip, aarch64_encode_b((int64_t)done - (int64_t)skip));
+        lse_result(c, rs, old, wide);
+        if (pair) lse_result(c, (rs + 1) & 31, old2, wide);
+    } else {
+        unsigned stored = value;
+        if (o3) {
+            stored = s1; // SWP
+        } else if (!minmax) {
+            static const uint32_t ops[4] = {0x0b000000u, 0x0a200000u, 0x4a000000u, 0x2a000000u}; // add bic eor orr
+            emit(c, ops[opc] | sf | s1 << 16 | old << 5 | value);
+        } else {
+            // cmp old, rs, with bytes and halfwords extended as the operation reads them.
+            int is_signed = opc < 6;
+            if (size < 2) {
+                unsigned extend = (is_signed ? 4u : 0u) | size; // sxtb sxth uxtb uxth
+                unsigned left = old;
+                if (is_signed) {
+                    emit(c, (size ? 0x13003c00u : 0x13001c00u) | old << 5 | value); // sxtb/sxth value, old
+                    left = value;
+                }
+                emit(c, 0x6b20001fu | s1 << 16 | extend << 13 | left << 5);
+            } else {
+                emit(c, 0x6b00001fu | sf | s1 << 16 | old << 5);
+            }
+            static const unsigned keep_old[4] = {0xc, 0xb, 0x8, 0x3}; // gt lt hi lo
+            emit(c, 0x1a800000u | sf | s1 << 16 | keep_old[opc - 4] << 12 | old << 5 | value); // csel
+        }
+        emit(c, 0x08007c00u | size << 30 | status << 16 | release << 15 | 26u << 5 | stored); // st(l)xr
+        emit(c, cbnz(c->len, loop, status, 0));
+        if (minmax) emit(c, 0xd51b4200u | flags); // msr nzcv, flags
+        lse_result(c, rt, old, wide);
+    }
+    lse_temps_restore(c, &t);
+}
+
 static void translate_insn(EmitCtx *c, uint32_t insn, uint64_t pc) {
+    // The guest's instruction set (insn_isa.h): only for a named baseline.
+    if (c->isa && c->isa->enforced) {
+        GuestIsaRequirement requirement = aarch64_isa_requirement(insn);
+        switch (guest_isa_action(c->isa, &requirement)) {
+        case GUEST_ISA_FORBID: emit_trap_insn(c, pc, FN_TRAP_ILLEGAL); return;
+        case GUEST_ISA_LEGACY: emit(c, FN_NOP); return; // a hint the guest's CPU does not have
+        case GUEST_ISA_EMULATE: emit_lse(c, insn); return;
+        case GUEST_ISA_RUN: break;
+        }
+    }
     unsigned op0 = (insn >> 25) & 0xfu;
     unsigned rd = insn & 31u;
     unsigned rn = (insn >> 5) & 31u;
@@ -416,7 +560,7 @@ static void translate_insn(EmitCtx *c, uint32_t insn, uint64_t pc) {
             }
             return;
         }
-        if ((insn & 0xff000010u) == 0x54000000u) {
+        if ((insn & 0xff000000u) == 0x54000000u) { // B.cond, BC.cond
             uint64_t target = pc + (uint64_t)(sign_ext((insn >> 5) & 0x7ffffu, 19) * 4);
             if (target - c->guest_page < FN_PAGE_SIZE) {
                 c->intra[c->intra_count++] = (IntraFixup){
@@ -537,26 +681,12 @@ static void translate_insn(EmitCtx *c, uint32_t insn, uint64_t pc) {
                 }
                 return;
             }
-            // Emulate Linux-exposed EL1 CPU feature ID registers (S3_0_C0_C{0..7}_{0..7})
-            // that would otherwise trap with SIGILL in user mode on Darwin / Windows ARM64.
-            // Baseline matches AT_HWCAP: FP | ASIMD | PMULL | AES | SHA1 | SHA2 | CRC32.
-            if ((sysop & 0xfffff800u) == 0xd5380000u) {
+            // The CPU ID registers Linux lets user code read (S3_0_C0_C{0..7}_{0..7}), which
+            // would trap with SIGILL in user mode on Darwin / Windows ARM64: they read what the
+            // guest's CPU model says (abi/cpu_model.h), as AT_HWCAP does.
+            uint64_t id_val;
+            if (!guest_cpu_aarch64_id_register(c->cpu, sysop, &id_val)) {
                 if (rd == 31) return;
-                uint64_t id_val = 0;
-                switch (sysop) {
-                case 0xd5380000u: // MIDR_EL1
-                    id_val = UINT64_C(0x00000000410fd034);
-                    break;
-                case 0xd5380600u: // ID_AA64ISAR0_EL1: AES+PMULL=2, SHA1=1, SHA2=1, CRC32=1
-                    id_val = (UINT64_C(2) << 4) | (UINT64_C(1) << 8) |
-                             (UINT64_C(1) << 12) | (UINT64_C(1) << 16);
-                    break;
-                default:
-                    // ID_AA64PFR0/1_EL1, ID_AA64ZFR0_EL1, ID_AA64ISAR1/2_EL1,
-                    // ID_AA64MMFR0/1/2_EL1, REVIDR_EL1, etc. -> conservative 0 baseline.
-                    id_val = 0;
-                    break;
-                }
                 int slot = vreg_slot(rd);
                 if (slot >= 0) {
                     emit_mov_imm64(c, 26, id_val);
@@ -567,7 +697,7 @@ static void translate_insn(EmitCtx *c, uint32_t insn, uint64_t pc) {
                 return;
             }
             if (sysop == 0xd50b7520u || sysop == 0xd50b7b20u || sysop == 0xd50b7e20u ||
-                sysop == 0xd50b7a20u || sysop == 0xd50b7c20u) {
+                sysop == 0xd50b7a20u || sysop == 0xd50b7c20u || sysop == 0xd50b7d20u) {
                 emit(c, FN_NOP);
                 return;
             }
@@ -738,9 +868,11 @@ static void translate_insn(EmitCtx *c, uint32_t insn, uint64_t pc) {
                 return;
             }
             if ((insn & 0xbfa07c00u) == 0x08207c00u) {
+                // A CASP of the engine's registers cannot be rewritten in place: its LL/SC loop
+                // can (the emulation, which works on any host).
                 if (vreg_slot(rm) >= 0 || vreg_slot(rm + 1) >= 0 ||
                     vreg_slot(rd) >= 0 || vreg_slot(rd + 1) >= 0) {
-                    emit_trap_insn(c, pc, FN_TRAP_UNSUPPORTED);
+                    emit_lse(c, insn);
                     return;
                 }
                 plan_add(&plan, 5, rn, RU_READ);
@@ -807,18 +939,15 @@ static void emit_cross_stubs(EmitCtx *c) {
         CrossStub stub = c->cross[i];
         size_t stub_idx = c->len;
         c->out[stub.hot_branch_idx] = aarch64_encode_b((int64_t)stub_idx - (int64_t)stub.hot_branch_idx);
-        emit_mov_imm64(c, 26, stub.target_guest_pc);
         if (c->immutable) {
-            // The resolver can replace this NOP with a branch to the bank's
-            // indirect dispatcher, before any guest registers are spilled.
-            size_t dispatch_idx = c->len;
-            emit(c, FN_NOP);
             emit(c, str_x28(16, FN_SCRATCH0));
-            emit_adr_word(c, 16, dispatch_idx);
-            emit(c, str_x28(16, FN_SCRATCH3));
-            emit_adr_word(c, 16, stub.hot_branch_idx);
+            int64_t adr_delta = ((int64_t)stub.hot_branch_idx - (int64_t)c->len) * 4;
+            uint32_t imm = (uint32_t)adr_delta & 0x1fffffu;
+            emit(c, 0x10000000u | ((imm & 3u) << 29) | ((imm >> 2) << 5) | 16u);
+            emit_mov_imm64(c, 26, stub.target_guest_pc);
             emit_branch_to_bank(c, FN_BANK_DIRECT);
         } else {
+            emit_mov_imm64(c, 26, stub.target_guest_pc);
             emit_branch_to_bank(c, FN_BANK_INDIRECT);
         }
     }
@@ -858,7 +987,7 @@ int aarch64_translate_page(const AArch64TranslateRequest *req, AArch64TranslateR
         .guest_page = req->guest_page, .bank_base = req->bank_base,
         .shadow_base = req->shadow_base, .fixed_bias = req->fixed_bias,
         .redirect_low_window = req->redirect_low_window, .immutable = req->immutable,
-        .overflow = 0,
+        .overflow = 0, .cpu = req->cpu, .isa = req->isa,
     };
 
     for (size_t w = 0; w < FN_PAGE_WORDS; ++w) {
@@ -894,6 +1023,31 @@ int aarch64_translate_page(const AArch64TranslateRequest *req, AArch64TranslateR
         .code = buf, .code_bytes = ctx.len * 4, .main_code_bytes = main_code_bytes,
         .offset_map = offset_map, .stub_pcs = stub_pcs, .stub_pc_count = ctx.stub_pc_count,
     };
+    return 0;
+}
+
+int aarch64_page_same_source(const AArch64ShadowPage *page, const uint32_t *source, int immutable,
+                             const unsigned char digest[32]) {
+    if (page->immutable != immutable) return 0;
+    return immutable ? !memcmp(page->digest, digest, sizeof(page->digest))
+                     : !memcmp(page->snapshot, source, FN_PAGE_SIZE);
+}
+
+// Mirror: engine/shadow/x86_64.c:x86_shadow_steer
+int aarch64_shadow_guest_pc_exact(const AArch64ShadowPage *page, uintptr_t host_pc, uint64_t *guest_pc) {
+    if (host_pc < page->shadow_base || host_pc >= page->shadow_base + page->main_code_bytes) return 0;
+    uint32_t off = (uint32_t)(host_pc - page->shadow_base);
+    size_t lo = 0, hi = FN_PAGE_WORDS;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        uint32_t at = page->offset_map[mid];
+        if (at == off) {
+            *guest_pc = page->guest_page + mid * 4u;
+            return 1;
+        }
+        if (at < off) lo = mid + 1;
+        else hi = mid;
+    }
     return 0;
 }
 

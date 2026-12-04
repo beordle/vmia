@@ -389,7 +389,7 @@ def resize_timings(log, offset):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--vmia", type=Path, default=REPO / "dist/vmia")
+    parser.add_argument("--vmia", type=Path, default=REPO / "dist/vmia-desktop")
     parser.add_argument("--image", default="alpine-chromium", help="Alpine ARM64 image with GTK 3 and Chromium")
     parser.add_argument("--chromium", default="/usr/local/bin/vmia-chromium", help="Chromium executable inside the guest")
     parser.add_argument("--chromium-arg", action="append", default=[], help="Extra flag for the Chromium test")

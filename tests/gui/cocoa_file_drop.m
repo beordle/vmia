@@ -1,6 +1,6 @@
-/* Build with: clang -fobjc-arc -framework Cocoa tests/gui/cocoa_file_drop.m runtime/gui/cocoa/file_{drop.m,copy.c} -o /tmp/cocoa-file-drop */
-#import "../../runtime/gui/cocoa/file_drop.h"
-#import "../../runtime/gui/cocoa/file_copy.h"
+/* Build with: clang -fobjc-arc -framework Cocoa tests/gui/cocoa_file_drop.m runtime/legacy/gui/cocoa/file_{drop.m,copy.c} -o /tmp/cocoa-file-drop */
+#import "../../runtime/legacy/gui/cocoa/file_drop.h"
+#import "../../runtime/legacy/gui/cocoa/file_copy.h"
 
 #include <assert.h>
 #include <errno.h>

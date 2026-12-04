@@ -1,5 +1,5 @@
 /* Build with: cc -std=c11 -Wall -Wextra -Werror tests/gui/wayland_clipboard.c -o /tmp/wayland-clipboard */
-#include "../../runtime/gui/wayland/wayland.c"
+#include "../../runtime/legacy/gui/wayland/wayland.c"
 
 #include <assert.h>
 

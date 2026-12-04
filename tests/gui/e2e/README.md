@@ -6,7 +6,7 @@ Python 3.11 or later, the Xcode command line tools, a signed VMIA build, and an 
 
 ```sh
 python3 tests/gui/e2e/run.py
-python3 tests/gui/e2e/run.py --vmia ./dist/vmia roundtrip resize
+python3 tests/gui/e2e/run.py --vmia ./dist/vmia-desktop roundtrip resize
 python3 tests/gui/e2e/run.py --resize-trials 5 --resize-wire-debug resize
 python3 tests/gui/e2e/run.py --resize-corner --resize-live --resize-trials 3 resize
 python3 tests/gui/e2e/run.py --perf --resize-corner --resize-live --resize-trials 3 resize
@@ -29,7 +29,7 @@ The companion Cocoa test checks duplicate basenames, no-overwrite publication, i
 
 ```sh
 xcrun clang -Wall -Wextra -Werror -fobjc-arc -framework Cocoa \
-  tests/gui/cocoa_file_drop.m runtime/gui/cocoa/file_drop.m runtime/gui/cocoa/file_copy.c \
+  tests/gui/cocoa_file_drop.m runtime/legacy/gui/cocoa/file_drop.m runtime/legacy/gui/cocoa/file_copy.c \
   -o /tmp/vmia-cocoa-file-drop
 /tmp/vmia-cocoa-file-drop
 ```
@@ -39,8 +39,8 @@ xcrun clang -Wall -Wextra -Werror -fobjc-arc -framework Cocoa \
 Build the optional renderer on Apple Silicon with Xcode, `uv`, Ninja, `pkg-config`, and the ANGLE and libepoxy frameworks from UTM. The test rootfs needs the Alpine `qt6-qtwayland` package, Mesa with `virpipe`, and `/usr/lib/qt6/bin/qmlscene`.
 
 ```sh
-sh runtime/build_macos_gpu.sh work/qt-gpu-support /Applications/UTM.app
-sh runtime/build_macos_app.sh work/qt-gpu/VMIA.app "$alpine_rootfs" work/qt-gpu-support
+sh runtime/legacy/build_macos_gpu.sh work/qt-gpu-support /Applications/UTM.app
+sh runtime/legacy/build_macos_app.sh work/qt-gpu/VMIA.app "$alpine_rootfs" work/qt-gpu-support
 python3 tests/gui/e2e/qt_quick_gpu.py work/qt-gpu/VMIA.app work/qt-gpu/results --trials 3
 python3 tests/gui/e2e/qt_quick_gpu.py work/qt-gpu/VMIA.app work/qt-gpu/metal --mode gpu --metal-trace
 ```
@@ -54,9 +54,9 @@ The benchmark runs one animated Qt Quick scene in both modes. It checks the bund
 Build the ARM64 Mesa variant in Docker and include it alongside the optional GPU renderer. The bundle keeps the two GPU modes independently selectable.
 
 ```sh
-sh runtime/build_macos_gpu.sh work/qt-gpu-support /Applications/UTM.app
-sh runtime/build_macos_iosurface_mesa.sh work/qt-iosurface-mesa
-sh runtime/build_macos_app.sh work/qt-iosurface/VMIA.app "$alpine_rootfs" \
+sh runtime/legacy/build_macos_gpu.sh work/qt-gpu-support /Applications/UTM.app
+sh runtime/legacy/build_macos_iosurface_mesa.sh work/qt-iosurface-mesa
+sh runtime/legacy/build_macos_app.sh work/qt-iosurface/VMIA.app "$alpine_rootfs" \
   work/qt-gpu-support work/qt-iosurface-mesa
 python3 tests/gui/e2e/qt_quick_gpu.py work/qt-iosurface/VMIA.app work/qt-iosurface/results \
   --mode compare-direct --trials 3
@@ -80,7 +80,7 @@ The test checks for Metal-backed Qt Quick frames, removes the renderer, and wait
 Build the Qt plugin on Alpine ARM64 with the same Qt minor version as the rootfs. The builder needs `build-base`, `cmake`, `pkgconf`, `qt6-qtbase-dev`, `qt6-qtdeclarative-dev`, `mesa-dev` and `wayland-dev`.
 
 ```sh
-cmake -S runtime/gui/qt_gpu -B work/qt-gpu-build -DCMAKE_BUILD_TYPE=Release
+cmake -S runtime/legacy/gui/qt_gpu -B work/qt-gpu-build -DCMAKE_BUILD_TYPE=Release
 cmake --build work/qt-gpu-build
 cmake --install work/qt-gpu-build --prefix "$PWD/work/qt-gpu-install"
 ```

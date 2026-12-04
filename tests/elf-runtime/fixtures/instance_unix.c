@@ -8,12 +8,14 @@ enum {
     GETPID = 172, GETPPID = 173, SETPGID = 154, GETPGID = 155, GETSID = 156, SETSID = 157,
     PIPE = 59, WAIT = 260, READV = 65, GETOPT = 209, GETUID = 174, GETGID = 176, SIGACTION = 134,
     KILL = 129, SIGMASK = 135, CHMOD = 53,
+    EPOLL_CREATE = 20, EPOLL_CTL = 21, EPOLL_WAIT = 22,
 #else
     OPEN = 257, READ = 0, WRITE = 1, CLOSE = 3, EXIT = 231, CLONE = 56, UNLINK = 263,
     SOCKET = 41, PAIR = 53, BIND = 49, LISTEN = 50, CONNECT = 42, NAME = 51, ACCEPT = 288,
     SENDMSG = 46, RECVMSG = 47, FCNTL = 72, IOCTL = 16, PPOLL = 271, EVENTFD = 290,
     GETPID = 39, GETPPID = 110, SETPGID = 109, GETPGID = 121, GETSID = 124, SETSID = 112,
     PIPE = 293, WAIT = 61, READV = 19, GETOPT = 55, GETUID = 102, GETGID = 104, SIGACTION = 13, CHMOD = 268,
+    KILL = 62, EPOLL_CREATE = 291, EPOLL_CTL = 233, EPOLL_WAIT = 232,
 #endif
 };
 
@@ -366,6 +368,37 @@ static void check_peer(int fd, int pair) {
     if (pair) CHECK(peer.pid == CALL(GETPID, 0, 0, 0), 113);
 }
 
+#if defined(__x86_64__)
+typedef struct __attribute__((packed)) { uint32_t events; uint64_t data; } PairEvent;
+#else
+typedef struct { uint32_t events; uint64_t data; } PairEvent;
+#endif
+
+static void test_pair(void) {
+    int pair[2];
+    CHECK(invoke(PAIR, 1, 1, 0, P(pair)) == 0, 25);
+    check_peer(pair[0], 1);
+    long epoll = CALL(EPOLL_CREATE, 0, 0, 0);
+    PairEvent event = {.events = 1, .data = 42};
+    CHECK(epoll >= 0 && invoke(EPOLL_CTL, epoll, 1, pair[0], P(&event)) == 0, 140);
+    long child = invoke(CLONE, 17, 0, 0, 0);
+    CHECK(child >= 0, 141);
+    if (!child) {
+        CALL(CLOSE, pair[0], 0, 0);
+        send_byte(pair[1], 'q');
+        read_byte(pair[1]); // the parent kills this process while it holds the endpoint
+        stop(142);
+    }
+    CALL(CLOSE, pair[1], 0, 0);
+    CHECK(invoke5(EPOLL_WAIT, epoll, P(&event), 1, 3000, 0) == 1 && event.data == 42 &&
+          (event.events & 1) != 0 && read_byte(pair[0]) == 'q', 26);
+    CHECK(CALL(KILL, child, 9, 0) == 0, 143);
+    // Observe closure before wait4 can perform any process cleanup on behalf of the caller.
+    CHECK(invoke5(EPOLL_WAIT, epoll, P(&event), 1, 3000, 0) == 1 && (event.events & 16) != 0, 144);
+    int status;
+    CHECK(invoke(WAIT, child, P(&status), 0, 0) == child && (status & 127) == 9, 145);
+}
+
 __attribute__((used)) static _Noreturn void run(const uintptr_t *stack) {
     CHECK(stack[0] == 3, 21);
     const char *mode = (const void *)stack[2];
@@ -386,16 +419,23 @@ __attribute__((used)) static _Noreturn void run(const uintptr_t *stack) {
         CHECK(CALL(UNLINK, -100, P(path), 0) == 0, 24);
         stop(0);
     }
+    if (*mode == 'm' && (mode[1] == 'w' || mode[1] == 'r' || mode[1] == 'a')) {
+        int writing = mode[1] == 'w';
+        long file = invoke(OPEN, -100, P(path), writing ? 2 | 0100 | 0200 : 0, 0600);
+        if (mode[1] == 'a') CHECK(file == -2, 146);
+        else {
+            CHECK(file >= 0, 147);
+            if (writing) send_byte((int)file, 'm');
+            else CHECK(read_byte((int)file) == 'm', 148);
+        }
+        stop(0);
+    }
     if (*mode == 'p') {
         if (mode[1] == 'o') {
             test_poll();
             stop(0);
         }
-        int descriptors[2];
-        CHECK(invoke(PAIR, 1, 1, 0, P(descriptors)) == 0, 25);
-        check_peer(descriptors[0], 1);
-        send_byte(descriptors[0], 'q');
-        CHECK(read_byte(descriptors[1]) == 'q', 26);
+        test_pair();
         stop(0);
     }
     if (*mode == 't') {

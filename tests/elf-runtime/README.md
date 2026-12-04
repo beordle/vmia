@@ -2,98 +2,50 @@
 
 测试覆盖普通用户权限下的 Linux ELF 加载、Linux ABI、同架构指令改写和宿主进程隔离。用例放在这里，临时编译产物和测试报告放在工作目录里。
 
-## macOS x64 Alpine Wine
+## 平台基线统计
 
-使用当前源码构建 macOS 启动器，准备 `elfrun-x64` CrossOver bottle 和带 Wine 的 `alpine-x64` rootfs。测试通过 `vmia run --platform linux/amd64` 启动客体，首次调用用 `ZIG` 指定的编译器构建 x64 worker。
+[平台基线表](BASELINE.md)由实际运行结果生成。首两列是最近一次全部通过的采集批次时间和提交号，批次大小单独列出。统计列使用各用例最近一次结果。有失败时仍保留上次通过记录，工作区不干净时提交号为 `-`。能力表中的 `-` 表示尚无结果，`跳过` 表示运行时记录了缺少的前提。
 
-```sh
-sh runtime/macos/build_cli.sh work/vmia
-ZIG="$zig" python3 tests/elf-runtime/macos_x64_wine.py work/vmia ~/.vmia/images/alpine-x64 --check proc
-ZIG="$zig" python3 tests/elf-runtime/macos_x64_wine.py work/vmia ~/.vmia/images/alpine-x64 --check exec
-ZIG="$zig" python3 tests/elf-runtime/macos_x64_wine.py work/vmia ~/.vmia/images/alpine-x64 --check cmd
-```
-
-`proc` 检查链接读取、路径规范化、跟随链接的文件类型和 Wine 版本。`exec` 从同一个 rootfs 连续换入动态 ELF，并检查 PID、含空格的参数和环境变量。`cmd` 检查输入程序是 x86-64 PE32+，再要求原版 `cmd.exe /c ver` 成功输出 Windows 版本。当前 Wine preloader 可以换入并加载 ELF 段。内层 Wine 分配 `0x7ffe0000` 时收到 `EEXIST`，因为外层 CrossOver 已映射该地址。
-
-## 两进程四线程会话基线
-
-`process.session-tree` 先 `fork`，再在父子进程各启动一个 pthread。父进程在收到两边的线程就绪确认后输出两个 guest PID 和线程数。用例检查四个线程的 TLS、父子继承的文件偏移、`pread` 对共享偏移的影响、`dup` 的独立 `CLOEXEC` 位、管道消息只读一次、同一内存对象在不同地址的共享写入，以及使用原 child PID 回收退出状态。就绪输出用于测试协调，进程和线程的快照停点由将来的会话恢复入口提供。
+`platform baseline report` 工作流在 `main` 更新和手动触发时刷新统计，把表格写进运行摘要并发布 Markdown。Linux、macOS 和原生 Windows 各走自己的入口，配置了 `VMIA_CROSSOVER_BOTTLE` 的自托管 Mac 可以在手动运行里补 CrossOver 结果。测试失败仍会进入报告。
 
 ```sh
-python3 tests/elf-runtime/suite.py --backend linux-native --case process.session-tree --repeat 5
+python3 tests/elf-runtime/baseline_probe.py build work/platform-fixtures --arch aarch64 --arch x86_64
+ELFRUN_BUILD_NETWORK=1 sh runtime/build.sh work/macos-worker
+python3 tests/elf-runtime/baseline_probe.py run --platform macos-arm64 \
+  --worker work/macos-worker/elfrun --fixtures work/platform-fixtures --out work/platform-results \
+  --markdown tests/elf-runtime/BASELINE.md
 ```
 
-Apple Silicon macOS 可从仓库根目录为 ARM64 shadow worker 构建固定地址 ELF，并通过已有 standalone 启动链运行同一夹具。`$zig` 和 `$mac_elfrun` 指向对应工具。
+用 `baseline_probe.py run --help` 查看其它路径和可选的 `--go-fixtures`。已有 `suite.py --json` 的结果可用 `python3 tests/elf-runtime/baseline.py work/platform-results --record 平台 结果.json --markdown tests/elf-runtime/BASELINE.md` 合并；同一个命令可传多个 `--record`。动态链接使用已有的 Alpine `loader.musl` 用例报告。`baseline_probe.py linux-snapshots` 把现有的黄金快照套件结果收进 Linux worker 的同一张表。
+
+`objects.scm-tmpfs` 在 Linux ARM64 和 macOS ARM64 上执行同一份 `scope.elf --tmpfs-rights`。macOS 的临时实例提供可写的 `/tmp`，AF_UNIX socketpair 通过 core 传递 `/dev/shm` 普通文件的打开描述。用例检查共享偏移和状态标志、发送方退出后的文件寿命，以及控制消息截断或关闭未读队列后的回收。
+
+## Apple Silicon 双架构回归
+
+`sh tests/elf-runtime/macos_arch_smoke.sh` 在同一台 Mac 上运行 Linux arm64 和 amd64 ELF 用例。arm64 使用原生 Darwin worker，amd64 通过 Rosetta 执行 Darwin x86-64 worker。两组测试分别报告结果。需要 Xcode、Rosetta 和 ELF LLD。脚本会尝试使用 Rust 工具链里的 LLD，也可通过 `ELFRUN_ELF_LD` 指定。
+
+## 共享 Go 回归
+
+`app.go-preempt` 检查默认异步抢占和 GC 回溯。`app.go-stress` 直接构建应用矩阵里的 `tests/apps/guest/stress.go`，保留对线程、定时器、GC 和 1,600 次 HTTP 回环请求的验证。两个用例共用静态 PIE 构建、`GOMAXPROCS=2` 和预期输出。结果记录 ELF 的 SHA-256，方便用同一份产物做 Linux 对照。
 
 ```sh
-fixture_root=$(mktemp -d /private/tmp/vmia-session-baseline.XXXXXX)
-printf ABCDE >"$fixture_root/sequence"
-"$zig" cc -target aarch64-linux-musl -O2 -Wall -Wextra -Werror -static -no-pie -pthread \
-  -Wl,-z,max-page-size=16384 tests/elf-runtime/fixtures/session_process_tree.c \
-  -o "$fixture_root/session-process-tree"
-ELFRUN_FIXED_NATIVE=1 "$mac_elfrun" run --rootfs "$fixture_root" \
-  /session-process-tree /sequence
+# Linux 跑同架构的原生 ELF，Apple Silicon 跑 macOS ARM64 worker。
+sh runtime/tools/check_build.sh --only U work/go-regression
+
+# 配置 CrossOver 后，Mac 再用 Windows x64 engine-test 跑共享用例。
+VMIA_CROSSOVER_BOTTLE="$bottle" sh runtime/tools/check_build.sh --only U work/go-regression
 ```
 
-VMIA Linux standalone 在 ARM64 和 x86-64 的普通执行都通过。将夹具打包为 `/session-process-tree`，在隔离的 VMIA_HOME 下创建 `home/sequence` 并写入 `ABCDE`，然后运行 `vmia shell /session-process-tree /root/sequence`。Windows x86-64 将同一 ELF 和五字节数据分别打包为 `/session-process-tree` 和 `/sequence`，运行 `vmia.exe shell /session-process-tree /sequence`。这样实际测试的是归档文件继承，Windows 验证使用 CrossOver。
+需要 Go、Zig 和 Python 3。`ZIG` 和 `VMIA_CROSSOVER_WINE` 可指定工具路径。每个后端在输出目录的 `U/` 下生成 JSON。需要在另一台机器重放完全相同的 ELF 时，复制 `U/fixtures`，然后传入 `suite.py --go-fixtures DIR --case app.go-preempt --case app.go-stress` 和相应的 `--backend` 参数。
 
-原生 ARM64 Linux 和 macOS ARM64 shadow 固定地址 ELF 路径也通过。macOS 独立静态 PIE 路径仍在 `fork` 返回 `EBUSY`。跨 worker 的会话恢复验收见[架构整改文档](../../runtime/ARCHITECTURE_REMEDIATION.md#9-验收与发布门槛)。
-
-### Linux 本地会话快照
-
-同一夹具也可以在 Linux 运行时跑磁盘快照。测试先从 `/proc` 确认子进程主线程阻塞在管道读、两个后台线程阻塞在 futex，再向 `vmia checkpoint --session` 的宿主监督进程发送 `SIGUSR2`。保存命令成功返回后，测试确认旧 worker 和线程均已退出，并检查新 worker 仍在等待。随后释放父进程，通过另一处共享内存映射唤醒 futex，并验证错误的位掩码无法唤醒、正确的位掩码只唤醒一次。恢复后原 guest PID、TID、父进程身份和 TLS 继续有效，测试还核对共享文件偏移、FD 标志、共享内存以及快照前排队的管道消息只被读一次。
-
-```sh
-# glibc on the Linux test host
-python3 tests/elf-runtime/linux_session_checkpoint.py "$LINUX_TEMPLATE"
-
-# musl fixture for the same Linux architecture
-"$zig" cc -target "$arch-linux-musl" -O2 -Wall -Wextra -Werror -fPIE -pie -pthread \
-  tests/elf-runtime/fixtures/session_process_tree.c -o "$fixture"
-python3 tests/elf-runtime/linux_session_checkpoint.py "$LINUX_TEMPLATE" --fixture "$fixture"
-```
-
-`arch` 要与运行模板的 Linux 宿主一致。两种 libc 使用同一份夹具和断言，包括进程式 `clone` 的子进程 TID 写入、父进程私有地址保持原值，以及空指针时仍能创建子进程。也可以设置 `CC`，用宿主上的 musl 编译器构建夹具。
-
-测试还让 futex 的原始截止时间在旧 worker 退出后到期，并验证新 worker 继续处理超时结果。测试用占用目标路径和不支持的 FD 验证保存失败后原会话能回到原等待并继续，再破坏第二个 worker 的记录来验证恢复失败发生在统一放行之前。当前支持内部管道的单缓冲区 `read` 和 futex 的 `WAIT`、`WAIT_BITSET`、`WAKE`、`WAKE_BITSET`。其他阻塞调用需要在冻结期限内返回。会话装页当前是全量读取，旧单进程入口仍支持按需和全量模式。
-
-## 文件删除和重命名回归
-
-用同一份 C 断言检查尾斜杠、`..` 路径分段、`RENAME_NOREPLACE` 和 `O_PATH | O_NOFOLLOW` 符号链接描述符。测试覆盖包内、持久层、`/tmp` 和 `/dev/shm`，并验证链接删除及复用路径后，描述符仍引用原来的链接。内存文件系统的用例还检查普通打开、写入和截断，以及元数据查询、创建目录、删除和重命名如何处理目录链接和最终路径段。重命名用例覆盖跨挂载点以及类型冲突，并验证操作失败时两侧条目及链接目标都保留。将 `arch` 设为 `aarch64` 或 `x86_64`，并使用对应架构的 Alpine tar 和 VMIA 模板。
-
-```sh
-"$zig" cc -target "$arch-linux-musl" -O2 -fPIE -pie tests/elf-runtime/fixtures/vfs_mutations.c -o "$elf"
-python3 tests/elf-runtime/vfs_mutations.py check "$elf" --native
-python3 tests/elf-runtime/vfs_mutations.py fixture "$alpine_tar" "$elf" "$fixture_tar"
-vmia compile --template "$template" --rootfs "$fixture_tar" -o "$executable"
-python3 tests/elf-runtime/vfs_mutations.py check "$executable"
-```
-
-在同架构 Linux 上运行 `--native` 对照。通过 CrossOver 运行 Windows 可执行文件时，用 `--crossover-wine "$wine" --crossover-bottle "$bottle"`。
-
-`check --links` 单独运行同一组链接创建断言，覆盖两个挂载点、符号链接原始目标、`AT_SYMLINK_FOLLOW`、目录描述符、inode 和链接计数。在 macOS 上，把夹具放进测试 Alpine 目录后运行 `vfs_mutations.py check "$macos_vmia" --macos-rootfs "$rootfs" --links`。
-
-完整套件在 `/tmp`、`/dev/shm` 和持久目录检查 `RENAME_EXCHANGE`，覆盖符号链接、非空目录、打开的描述符、目录枚举和失败时的条目保留。Windows VMIA 管理的持久层将两项绑定写入同一份命名表，再原子发布命名表。VMIA 的路径查找和枚举使用这份表，宿主工具看到的是底层文件名。
-
-Windows 并发回归让两个独立进程共用同一个 `VMIA_HOME`，先交换有共同名字的两对条目，再并发交换父目录及其子项。父子用例用两轮受控顺序覆盖两种结果，并在后续并发轮次中交替按路径和相对已打开的 dirfd 交换子项。两个 worker 都核对交换前打开的 dirfd 和交换后的目录 inode，重启后再次检查目录项和内容。
-
-两种重叠场景都有中断回归。测试模板在命名表发布前后终止第一个写者，已运行的第二个进程继续交换。父子用例要求存活进程用预先打开的 dirfd 直接交换子项。发布前退出时，父目录保留原名。发布后退出时，父目录保留交换后的名字。两种情况下，子项交换都必须落在原来打开的目录，重启后再次核对父子目录项和文件内容。
-
-```sh
-sh runtime/windows/build_x86_64_shadow.sh "$build" --zig "$zig" --desktop-template --engine-test
-vmia compile --template "$build/vmia-template.exe" --rootfs "$fixture_tar" -o "$build/vfs.exe"
-vmia compile --template "$build/vmia-template-engine-test.exe" --rootfs "$fixture_tar" -o "$build/vfs-engine-test.exe"
-python3 tests/elf-runtime/vfs_mutations.py windows-exchange "$build/vfs.exe" --engine-test "$build/vfs-engine-test.exe"
-```
-
-这里的 `$fixture_tar` 使用上面同一个 x86-64 夹具。在 CrossOver 下运行时，附加同样的 `--crossover-wine` 和 `--crossover-bottle` 参数。
+`runtime` 工作流自动跑 Linux 和 Apple Silicon macOS。配置了仓库变量 `VMIA_CROSSOVER_BOTTLE` 和带 `vmia-crossover` 标签的自托管 Apple Silicon runner 后，手动触发同一工作流会增加 CrossOver 的 Windows 验证。
 
 ## 从 gVisor 和 LiteBox 借什么
 
 - **gVisor 的 Linux ABI 对照。** 同一个用例先在同架构的原生 Linux 上运行，再在各宿主的运行时上执行。比较退出码、输出字节、返回值和 `errno`，也检查失败调用有没有改变状态。页大小和内核版本跟测试结果一起记录。优先借鉴 `mmap`、`execve`、信号和 `futex` 的用例语义，再选取项目当前能跑的小用例。 [gVisor syscall suite](https://github.com/google/gvisor/blob/5b3efba64e90f2845228f40020347220c527f9e8/test/syscalls/README.md) · [gVisor mmap 用例](https://github.com/google/gvisor/blob/5b3efba64e90f2845228f40020347220c527f9e8/test/syscalls/linux/mmap.cc)
 - **LiteBox 的小 ELF 和真实 rootfs。** 用小程序精确覆盖 loader、动态链接、线程和 `execve`。另外跑 rootfs 里的现成二进制，抓住实际 libc 和工具链才有的行为。改写器可以用反汇编或结构断言检查跳转和重定位，但最终仍要执行，用测试值和输出判正确。 [LiteBox Linux runner 用例](https://github.com/microsoft/litebox/tree/c6be2d66b53ea89e12b596cff4f09a1cdd5633bd/litebox_runner_linux_userland/tests) · [LiteBox 改写器测试](https://github.com/microsoft/litebox/blob/c6be2d66b53ea89e12b596cff4f09a1cdd5633bd/litebox_syscall_rewriter/tests/snapshot_tests.rs)
 
-宿主隔离用单独的正反对照。正常进程必须能打开测试刚建的文件，受限进程执行同一个未改写的宿主调用必须得到明确的拒绝。崩溃、找不到文件或 Linux 兼容层自己返回错误都不能让这个用例通过。
+macOS ARM64 的宿主隔离有两组对照。原生探针能打开测试刚建的宿主文件，以 worker 的同一组 entitlement 签名后，打开同一文件必须得到 App Sandbox 的权限错误。来宾 ELF 执行同一条 Darwin 指令时，必须收到 ARM64 翻译器拒绝指令的明确诊断和 `SIGILL`。FD 对照先确认宿主可读，再由运行时的 `worker_spawn` 启动同一个原生探针，确认未列入继承清单的 FD 在子进程中返回 `EBADF`。正常运行的来宾也必须通过 Linux `read` 得到 `EBADF`。两组结果归入基线的「宿主隔离」。
 
 ## 运行 gVisor 上游测试
 
@@ -106,75 +58,51 @@ python3 tests/elf-runtime/gvisor/build.py work/gvisor-common \
 python3 tests/elf-runtime/suite.py --backend macos-runtime --case gvisor.common \
   --gvisor-elf work/gvisor-common/gvisor-common-aarch64.elf
 
-python3 runtime/windows/build.py work/gvisor-common/windows --zig "$zig" --engine-test \
-  --test-elf work/gvisor-common/gvisor-common-x86_64.elf
+python3 tests/windows/fixtures.py work/gvisor-common/windows --zig "$zig" --engine-test
 python3 tests/elf-runtime/suite.py --backend windows-runtime --case gvisor.common \
   --windows-dir work/gvisor-common/windows --gvisor-elf work/gvisor-common/gvisor-common-x86_64.elf \
   --crossover-wine "$wine" --crossover-bottle "$bottle"
 ```
 
-Windows 构建命令需要 Zig、`llvm-objdump` 和 `ld.lld`。在同架构 Linux 上用 `--backend linux-native --case gvisor.common --gvisor-elf …` 执行同一个 ELF。`loader.vdso`、`fd.epoll-eventfd-*`、线程和生成代码的用例同时覆盖现有后端里的路径。
+Windows 构建命令需要 Zig 和 `ld.lld`。在同架构 Linux 上用 `--backend linux-native --case gvisor.common --gvisor-elf …` 执行同一个 ELF。`loader.vdso`、`fd.epoll-eventfd-*`、线程和生成代码的用例同时覆盖现有后端里的路径。
 
 ## 官方安装脚本端到端回归
 
 `net.udp-arm64` 在 IPv4 和 IPv6 回环上检查连接和无连接 UDP、来源地址、截断、窥视、零长度报文和非阻塞返回。 `app.claude-install-arm64` 另走真实公网。它让客机解析下载域名，用带 CA 校验的原版 Alpine curl 获取官方脚本，再让原版 Bash 执行安装。在宿主侧核对已安装 ELF 的大小和 SHA-256，最后重启实例并通过客机启动器运行 `--version`。测试使用临时的可写 `$HOME`。
 
-准备 Alpine 3.21.3 ARM64 rootfs，加入 Bash、curl、CA 证书，以及与 `libssl3` 和 `libcrypto3` 同版本的 `openssl-dbg`。可安装 zstd 以覆盖官方脚本的压缩下载分支。这些工具仍在客机中执行。
+准备 Alpine 3.21.3 ARM64 rootfs，加入 Bash、curl 和 CA 证书。可安装 zstd 以覆盖官方脚本的压缩下载分支。这些工具仍在客机中执行。
 
 ```sh
 python3 tests/elf-runtime/suite.py --backend macos-runtime --rootfs "$rootfs" \
-  --unicorn "$unicorn" --case net.udp-arm64 --case app.claude-install-arm64 \
+  --case net.udp-arm64 --case app.claude-install-arm64 \
   --json install-results.json
 ```
 
 安装用例默认从 macOS 的 `/etc/resolv.conf` 配置客机解析器，也接受 `--dns-config`。版本随着官方发布通道变化，报告记录实际版本、脚本哈希和已安装 ELF 的哈希。
 
-## 固定地址 ARM64 ELF 的加载时 AOT
-
-`rewrite.fixed-aot-arm64` 在签名 macOS worker 中对照纯 Unicorn 和加载时 AOT。两个 `ET_EXEC` 用不同的指针寄存器、计数寄存器和分支写法验证批量清零，同时检查越权访存和只反复清零同一块时的回退。报告分别记录 AOT 编译时间和两条执行路径的热循环时间。`app.claude-version-arm64` 用原版 Linux ELF 记录实际命中次数。
-
-回归还验证跨 70 多条指令的多基本块区域、用高位客机寄存器做标量读写和指针递增、离线包在新进程与实例中的命中，以及客机字节或生成代码不一致时重新编译。调度用例在 `clone` 前后走同一个忙等块，兄弟线程执行超过一个调度时间片的 AOT 循环后，须从正确地址恢复并唤醒主线程。`pack=hit` 应同时报告 `scanned_words=0`。
-
-整数 SIMD 用例在标量计数每次减二的循环中跨越九个向量寄存器，验证双 lane 结果及 NZCV，覆盖首次编译与离线包命中。指针循环用例使用运行时步长和非对齐的结束位置，验证末次写入及只读页上的回退。
-
-嵌套循环用例使用寄存器索引的向量读写。页内版本须一次完成整个区域，跨页版本从原访存 PC 继续，写只读页须收到客机故障。兄弟线程的用例还验证嵌套区域耗尽时间片后能准确恢复。
-
-位集合遍历用例验证逐位清除、`RBIT` 与 `CLZ`、带扩展的索引运算以及写回，整个循环由离线包一次执行。
-
-```sh
-python3 tests/elf-runtime/suite.py --backend macos-runtime --unicorn "$unicorn" \
-  --case rewrite.fixed-aot-arm64 --case loader.fixed-arm64 --repeat 3 --json fixed-aot.json
-```
-
-ARM64 Linux 可用 `--backend linux-native --case rewrite.fixed-aot-arm64` 验证原生结果。
-
 ## Claude Code 交互启动基准
 
-`claude_startup.py` 为每次启动创建同等大小的空项目、独立配置和同尺寸 PTY。计时从启动进程开始，分别记首个输出、提示符和界面回显未提交的测试文字。测试凭据只指向回环端点。对照两份同版本的原版二进制，并用启用了 Alpine rootfs profile 的 macOS worker。
+`claude_startup.py` 为每次启动创建同等大小的空项目、独立配置和同尺寸 PTY。计时从启动进程开始，分别记首个输出、提示符和界面回显未提交的测试文字。测试凭据只指向回环端点。对照两份同版本的原版二进制，客机一侧用 macOS worker。
 
 ```sh
-python3 tests/elf-runtime/claude_startup.py --mode native --mode dbt --mode pack \
+python3 tests/elf-runtime/claude_startup.py --mode native --mode dbt \
   --native "$claude_darwin" --guest "$claude_linux" --rootfs "$rootfs" \
-  --launcher "$build/elfrun" --pack "$claude_pack" --json startup.json
+  --launcher "$build/elfrun" --json startup.json
 ```
 
-生成离线包的命令见[运行时文档](../../runtime/README.md#offline-packages-and-rocksdb)。可以用 `--mode aot` 比较启动时扫描并编译的路径。
+`dbt` 模式在 macOS worker 里运行客机程序（固定地址的 Claude Code 走影子引擎）。
 
 加上 `--cpu-time` 可以在首次输入回显后记录 Claude 主进程或客机主 worker 的累计 CPU 时间。子进程单独消耗的 CPU 时间不计入该字段。
 
 ## 固定地址 ELF 与原版 Claude Code
 
-`loader.native-rebase-arm64` 对照同一份静态 `ET_EXEC` 的两种链接产物。保留静态重定位时直接修补代码和数据指针所在的槽位。裁掉重定位时，验证构造表修补、旧地址间接跳转、索引加载和单寄存器及成对访存的写回。测试还覆盖成对写入跨进只读页时的 Linux 退出状态、独立入口和实例入口。
-
 `loader.fixed-arm64` 检查 `ET_EXEC` 的绝对指针、`AT_ENTRY`、低地址 syscall 缓冲区以及 `mprotect` 后的写入故障。macOS 用例同时验证宿主 SVC 指令被拦截，并检查 worker 的 App Sandbox 签名。 `app.claude-version-arm64` 校验官方 Linux ARM64 musl ELF 的 SHA-256，运行 `--version`，要求 stdout 精确匹配版本、stderr 为空且退出状态为 0。 [固定 ELF 源码](fixtures/fixed_exec_aarch64.S)
 
-在 Apple Silicon 上解包 ARM64 Unicorn 2.1.4 wheel，使用其中的头文件和静态库。 `$claude` 指向官方 Claude Code 2.1.334 的 Linux ARM64 musl 可执行文件。
+固定地址 ELF 在 macOS worker 里走影子引擎。 `$claude` 指向官方 Claude Code 2.1.334 的 Linux ARM64 musl 可执行文件。
 
 ```sh
-python3 -m pip download --no-deps --only-binary=:all: 'unicorn==2.1.4' -d "$deps"
-python3 -m zipfile -e "$deps"/unicorn-2.1.4-*-macosx_11_0_arm64.whl "$deps"
 python3 tests/elf-runtime/suite.py --backend macos-runtime --rootfs "$rootfs" \
-  --unicorn "$deps/unicorn" --claude-elf "$claude" \
+  --claude-elf "$claude" \
   --case loader.fixed-arm64 --case app.claude-version-arm64
 ```
 
@@ -203,7 +131,7 @@ python3 tests/elf-runtime/suite.py --backend macos-runtime --rootfs "$rootfs" \
 | ID | 通过条件 | 运行环境 |
 | --- | --- | --- |
 | `loader.static-entry`、`loader.static-pie` | 无解释器的静态 ELF 直接进入 `_start`。检查初始栈、`AT_ENTRY`、`AT_PAGESZ`、BSS、`EFAULT` 和 `ENOSYS`。参数 `ok` 时检查输出和退出码 23，错误参数返回 71 | ARM64 Linux 原生对照。PIE 同时接入新版 macOS worker |
-| `loader.vdso` | 从 `AT_SYSINFO_EHDR` 定位 ELF，按 Linux 符号版本解析 vDSO，校验时钟、分辨率、非法 clock ID，以及与原始 syscall 的时间范围一致性。x86-64 额外检查 `__vdso_time` | macOS ARM64 worker、Windows x86-64 worker（含 CrossOver）和 Linux 原生对照 |
+| `loader.vdso` | 从 `AT_SYSINFO_EHDR` 定位 ELF，按 Linux 符号版本解析 vDSO，校验时钟、分辨率、非法 clock ID，以及与原始 syscall 的时间范围一致性。x86-64 额外检查 `__vdso_time` | macOS ARM64 worker、macOS Rosetta smoke、Windows x86-64 worker（含 CrossOver）和 Linux 原生对照 |
 | `net.tcp-http` | 在 IPv4 和 IPv6 回环上交换 HTTP，检查阻塞与非阻塞连接、拒绝连接、`SO_ERROR` 读取后清除、FD 标志、`epoll` 和双向半关闭 | macOS、CrossOver Windows 执行引擎和 Linux 原生对照 |
 | `node.http-aarch64`、`node.http-x86-64` | 原版 Alpine Node 监听回环地址的临时端口，使用自身 HTTP 客户端校验状态码、头和正文 `42`，再关闭服务器并以状态 0 退出 | ARM64 macOS 与 Linux，x86-64 CrossOver Windows 执行引擎 |
 | `python.eval`、`python.script`、`python.stdlib` | 原版 Alpine CPython 求值、按文件路径执行、从 stdin 执行并检查标准库、原生扩展和线程 | macOS、CrossOver Windows 执行引擎和 Linux 对照 |
@@ -219,11 +147,8 @@ python3 tests/elf-runtime/suite.py --backend macos-runtime --rootfs "$rootfs" \
 | `rewrite.generated-code-x86-64` | 匿名页从 RW 切为 RX，执行得到 41。改写并重新发布得到 42。相邻页撤销权限后丢弃，恢复读写时读到零，并保留原有的执行页 | x86-64 Linux 和 Windows worker |
 | `fd.epoll-eventfd-x86-64` | 跨线程唤醒、超时、管道可读和关闭、FD 复用，以及 eventfd 的计数和阻塞语义 | x86-64 Linux 和 Windows worker |
 | `node.version-x86-64`、`node.eval-x86-64`、`node.v8-jit-x86-64` | 原版 Alpine Node 版本号、默认模式求值退出、TurboFan 优化日志、Wasm 返回 42，以及 JIT 和 jitless 热循环计时 | 带 `--nodejs` 配置和 x86-64 rootfs 的 Windows worker |
-| `rewrite.jit-alias-macos` | 从 RW 地址改写，从逻辑 RX 地址执行，结果从 41 变成 42。同一个宿主页里的相邻 4 KiB 槽继续命中缓存 | macOS ARM64 签名 worker，16 KiB 宿主页 |
-| `rewrite.jit-cross-thread-macos` | 两个 pthread 交替发布，执行线程验证 200 个版本。每次写入触发一次保护故障，相邻槽保持一次发布 | macOS ARM64 签名 worker，16 KiB 宿主页 |
-| `rewrite.elf-jit-alias-aarch64` | AArch64 Linux ELF 用 `memfd_create`、`dup` 和 `mmap` 建立 RW/RX 别名。检查 1、2 和跨 4 KiB 边界的 8 字节存储、代码更新及 RX 写保护 | macOS worker，ARM64 Linux 对照 |
-| `rewrite.elf-jit-inflight-aarch64` | ELF 的 `clone` 子线程卡在版本 41，父线程先发布并执行 42，子线程随后仍返回 41。继续交替发布 600 个版本并检查槽回收 | macOS worker |
-| `rewrite.elf-jit-hot-aarch64` | 同一个 ELF 分别走分派桩和强制取指故障，各计时 65,536 次调用。检查改写前后值、精确的取指陷出数和热循环耗时 | macOS worker |
+| `rewrite.elf-jit-alias-aarch64` | AArch64 Linux ELF 用 `memfd_create`、`dup` 和 `mmap` 建立 RW/RX 别名。检查 1、2 和跨 4 KiB 边界的 8 字节存储、经 RX 别名看到的代码更新及 RX 写保护 | macOS worker（影子引擎），ARM64 Linux 对照 |
+| `rewrite.elf-jit-inflight-aarch64` | ELF 的 `clone` 子线程卡在版本 41，父线程先改写并执行 42，子线程随后仍返回 41。继续交替改写 600 个版本 | macOS worker（影子引擎） |
 | `thread.tls-x86-64` | 通过 `ARCH_SET_FS` 切换 TLS 块，检查 `ARCH_GET_FS`、正负偏移和 `fs:` 读写 | Windows worker 和 Linux x86-64 对照 |
 | `thread.clone-tls-x86-64` | 两个线程分别保存 TLS，检查 `CLONE_SETTLS` 和父子 TID 写入。私有 futex 只接受对应模式的唤醒，线程退出清 TID 后唤醒非私有等待 | Windows worker 和 Linux x86-64 对照 |
 | `core.fd-table` | 验证同一打开文件描述的多个 FD、独立的 `CLOEXEC`、保留引用时复用 FD 编号，以及最后一份引用释放后关闭资源 | macOS 和 Linux |
@@ -232,23 +157,23 @@ python3 tests/elf-runtime/suite.py --backend macos-runtime --rootfs "$rootfs" \
 | `io.wc` | 从标准输入读取两行，输出字节精确为 `2\n` | 同上 |
 | `io.sha256` | 对 `abc` 的摘要与独立实现一致 | 同上 |
 | `io.sha256-large` | 对固定的 16 MiB 输入，退出码为零且摘要逐字节匹配。覆盖进程静默算错的回归 | 同上 |
-| `rewrite.x18-interrupt` | 测试确认宿主信号发生在 ELF 循环里。当前 Mac 的物理 `x18` 读回 `0`，改写后读回 `12345` | macOS ARM64 原型，独立寄存器实验 |
-| `isolation.raw-open` | 对同一个新建文件，正常进程能用原始 Darwin 调用打开，worker 内的同一调用返回 `EPERM` 或 `EACCES` | macOS PoC 和新版 App Sandbox worker |
-| `isolation.inherited-fd` | 正常进程能用原始 Darwin 调用读测试传入的 FD 9，worker 内同一 FD 返回 `EBADF` | 新版 macOS worker |
+| `isolation.raw-open` | 原生探针能打开宿主文件，App Sandbox 对照返回 `EPERM` 或 `EACCES`，ARM64 翻译器拦截来宾中的宿主调用 | macOS ARM64 worker |
+| `isolation.inherited-fd` | 原生进程能读取传入的 FD 9，经 `worker_spawn` 启动的原生对照和执行 Linux `read` 的来宾均返回 `EBADF` | macOS ARM64 worker |
 | `isolation.windows-appcontainer` | 同一个 Win32 文件打开调用在普通进程成功，在 AppContainer worker 返回拒绝。直接启动 worker 时检查 AppContainer 令牌 | Windows worker |
 | `rootfs.release`、`rootfs.shell`、`rootfs.pipe` | 使用原版 Alpine BusyBox 读取发行号、从 shell 的 stdin 运行脚本和外部命令，验证管道的输出 | 新版 macOS worker 和 Linux chroot 对照 |
 | `rootfs.fd-exec` | shell 打开 FD 3，两次启动原版 `cat` 并从同一个 FD 重定向。第一个子进程读到发行号，第二个读到 EOF | 同上 |
 | `rootfs.directory`、`rootfs.exit-status` | 在子目录读取相对路径，两次列根目录结果一致，子进程和嵌套 shell 的退出码正确 | 同上 |
-| `rootfs.broker-boundary`、`rootfs.missing-interpreter` | 根内绝对软链能解析，越界软链和 `..` 读不到宿主标记，写入失败且原文件未变，缺失 `PT_INTERP` 时启动失败 | 新版 macOS worker |
+| `rootfs.broker-boundary`、`rootfs.missing-interpreter` | 根内绝对软链能解析，越界软链和 `..` 读不到宿主标记，写入失败且原文件未变。BusyBox 能启动，移除 `PT_INTERP` 指定的解释器文件后启动失败 | macOS ARM64 worker |
 | `loader.dlopen`、`memory.shared-alias` | 晚加载的 `.so` 返回 `41`、`42`，共享映射互相可见、私有写入彼此隔离 | Linux 原生对照 |
 | `memory.subpage-protection` | 同一条写指令能写普通页和 16 KiB 范围内可写的 4 KiB 子页，写相邻只读子页时得到 `SIGSEGV`、`SEGV_ACCERR` 和准确的 `si_addr` | Linux 原生对照，要求 4 KiB 客机页 |
 | `memory.revoke-across-threads`、`memory.remap-across-threads` | 写线程继续执行客机代码，另一线程撤销写权限或在原地址换一份映射。写线程随后观测到新权限或新内存内容 | Linux 原生对照 |
 | `thread.pthread-tls-join` | 四个 pthread 各自保持 TLS 和虚拟 `x18`，共享计数正确，四个线程均可 `join` | Linux 对照和 macOS App Sandbox |
-| `thread.clone-set-clear-tid` | 观测父子双方的 TID 写入，以非私有 `FUTEX_WAIT` 等待子线程退出并清零 | 同上 |
+| `thread.clone-set-clear-tid` | 校验父子双方的 TID 写入，确认非私有 futex 等待者已进入 TID 字的队列，再验证子线程退出会清零并唤醒等待者 | 同上。ARM64 两条基线路径还会运行同一份静态 ELF |
 | `thread.futex-value-mismatch`、`thread.futex-timeout` | 值不匹配时得到 `EAGAIN`，无唤醒的等待得到 `ETIMEDOUT` | 同上 |
 | `thread.futex-wake-blocked`、`thread.futex-wait-wake-race` | 观测到一次 `WAKE` 返回 1，再以 128 轮竞争检查等待和唤醒是否丢事件 | 同上 |
 | `signal.targeted-pending` | 只在目标 TID 排队。同一普通信号合并，`sigtimedwait` 返回正确的发送者信息。不存在的 TID 或错误线程组返回 `ESRCH` | 同上 |
-| `signal.targeted-handler` | 目标线程停留在纯计算循环时进入处理器，返回后恢复被打断的 `x18` | 同上 |
+| `signal.targeted-handler` | 定向信号打断纯计算循环。ARM64 校验 `x18` 恢复，x86-64 用备用信号栈校验原栈下方的哨兵 | Linux 对照、Windows x86-64 |
+| `app.go-preempt`、`app.go-stress` | Go 异步抢占、协程栈回溯和完整的并发 HTTP 回环负载 | Linux 对照、macOS ARM64、Windows x86-64（CrossOver） |
 | `signal.futex-eintr` | 普通定向处理器中断私有 futex 等待，并向客机返回 `EINTR` | 同上 |
 
 ### 运行
@@ -256,15 +181,15 @@ python3 tests/elf-runtime/suite.py --backend macos-runtime --rootfs "$rootfs" \
 Windows 入口需要预先构建。原生 Linux 可通过 `--static-x86-elf` 传入同一个 ELF，测试结果记录 SHA-256。
 
 ```powershell
-python runtime/windows/build.py work/windows-runtime
+python tests/windows/fixtures.py work/windows-runtime
 python tests/elf-runtime/suite.py --backend windows-runtime --windows-dir work/windows-runtime
 ```
 
 在 macOS 上给测试入口传入 `--crossover-wine` 和 `--crossover-bottle`，即可运行同一批 Windows 执行引擎用例。构建时加 `--engine-test`，bottle 保留映射到宿主根目录的 `Z:` 盘。AppContainer 隔离用例由普通 launcher 在 Windows 上执行。
 
-`--case loader.vdso` 可以单独跑 vDSO。`--vdso-elf` 可将同一个预编译的 ELF 用于 macOS worker 和 Linux 对照，报告会记录其 SHA-256。
+现有的 Windows `--go-preempt` 构建选项和 `app.go-preempt-x86-64` 用例名仍可用于运行同一个抢占用例。
 
-`--case fd.proc-reopen` 检查 `/proc/self/fd/N` 重开的权限、独立偏移、共享映射和跨进程 `SCM_RIGHTS`。Windows 默认套件用 `vmia-fd-test.exe` 走独立 VMIA 的桌面启动路径，这个构建的 rootfs 内置同一份测试 ELF。原生 Linux 可以直接编译同一份源码，也可以在 x86-64 上用 `--proc-fd-reopen-elf work/windows-runtime/proc_fd_reopen_x86_64.elf` 运行 Windows 构建生成的同一个 ELF，再比对报告里的 SHA-256。
+`--case loader.vdso` 可以单独跑 vDSO。`--vdso-elf` 可将同一个预编译的 ELF 用于 macOS worker 和 Linux 对照，报告会记录其 SHA-256。
 
 用 `--case net.tcp-http` 跑原始 socket ABI。Mac 和 Linux 可以用 `--tcp-elf` 复用同一个预编译 ELF。加上各架构的 `node.http-*` 用例可跑原版 Node，需要装有 Node 的对应 Alpine rootfs，Windows 构建需要 `--nodejs`。测试会为 macOS worker 签入网络权限，并给 Windows launcher 传入 `--network`。
 
@@ -274,7 +199,7 @@ python tests/elf-runtime/suite.py --backend windows-runtime --windows-dir work/w
 python3 tests/elf-runtime/suite.py --backend macos-runtime --control-dir work
 ```
 
-加入 `--rootfs` 会构建 Alpine 3.21.3 AArch64 的改写配置，再用原版 BusyBox 和 musl 跑 shell、管道和根目录用例。原生 Linux 可以在有 `chroot` 权限的测试环境里加 `--linux-chroot`，使用同一份解包目录对照。
+加入 `--rootfs` 会用 Alpine 3.21.3 AArch64 的原版 BusyBox 和 musl 跑 shell、管道和根目录用例。原生 Linux 可以在有 `chroot` 权限的测试环境里加 `--linux-chroot`，使用同一份解包目录对照。
 
 ```sh
 python3 tests/elf-runtime/suite.py --backend macos-runtime --control-dir work \
@@ -283,21 +208,7 @@ python3 tests/elf-runtime/suite.py --backend linux-native --linux-chroot \
   --rootfs /path/to/alpine-rootfs --thread-fixtures /path/to/matching-musl-fixtures
 ```
 
-Python 3.9 或更新。旧版 `macos-poc` 适配器使用归档原型构建的可执行文件、配套的 `interrupt.elf` 和签名配置。测试适配器读取 BusyBox 的 `PT_INTERP` 来准备输入，PoC 通过继承的 FD 接收两个 ELF。改写表绑定到 Alpine 3.21.3 ARM64 样本，入口校验两个 ELF 的 SHA-256。 [原型源码](../../experiments/macos-native-poc/)
-
-从本工作区根目录运行：
-
-```sh
-python3 tests/elf-runtime/suite.py \
-  --backend macos-poc \
-  --rootfs work/mac-linux-smoke/arm64-rootfs \
-  --poc-dir experiments/macos-native-poc \
-  --control-dir work \
-  --thread-fixtures work/elf-runtime-fixture-build \
-  --repeat 5 --json work/elf-runtime-test-results.json
-```
-
-线程 ELF 需要与原型的改写表来自同一次构建。见 [多线程实现与验收](THREADING.md) 的构建命令。
+Python 3.9 或更新。早先的 `macos-poc` 适配器和它使用的原型已归档到 [archive/macos-native-poc](../../archive/macos-native-poc/README.md)。
 
 在 Linux 上用原生 C 编译器构建并跑独立夹具。加入同架构 Alpine rootfs 后，还会跑 BusyBox 对照。
 
@@ -350,16 +261,9 @@ python3 tests/elf-runtime/suite.py --backend linux-native \
 
 省略 `--fd-events-elf` 时，测试会从共享源码构建 ELF。当前用例在签名的 macOS worker 和原生 ARM64 Linux 各通过 30 轮。 [夹具源码](fixtures/fd_events.c)
 
-### macOS syscall 入口桩和原版 Node/V8
+### 原版 Node/V8
 
-`syscall.veneer-aarch64` 用同一个真实 Linux ELF 跑两种 `getpid` 调用点，各执行 50,000 次。入口桩热循环只有 4 次用于校验和退出的信号分派，信号路径共 50,004 次。Apple Silicon macOS 26.0.1 上 10 轮中位耗时约为 2.7 ns 和 8.2 µs 每次。计时包含循环和校验指令，测量范围是这个 ELF 的 syscall 调用点。回归断言分派次数、寄存器与条件标志、不同 syscall 号的回退、fork 后的 PID，以及独立的随机数和时钟检查。
-
-```sh
-python3 tests/elf-runtime/suite.py --backend macos-runtime \
-  --case syscall.veneer-aarch64 --repeat 10 --json /tmp/elf-syscall.json
-```
-
-Node 用例需要原版 Alpine 3.21.3 AArch64 rootfs，再装入 `nodejs-22.23.5-r0` 及依赖。macOS 构建还需要与 rootfs 内 `libcrypto.so.3` 匹配的 `openssl-dbg`，本轮在 rootfs 副本中使用 Alpine 签名的 OpenSSL 3.3.7-r2 软件包。两端使用相同的 `/usr/bin/node`，报告记录其 SHA-256。
+Node 用例需要原版 Alpine 3.21.3 AArch64 rootfs，再装入 `nodejs-22.23.5-r0` 及依赖。两端使用相同的 `/usr/bin/node`，报告记录其 SHA-256。
 
 ```sh
 python3 tests/elf-runtime/suite.py --backend macos-runtime --rootfs "$rootfs" \
@@ -374,12 +278,12 @@ sudo python3 tests/elf-runtime/suite.py --backend linux-native --linux-chroot --
 
 ### Alpine Python3
 
-在对应架构的 Alpine 3.21.3 rootfs 安装原版 `python3`。macOS 还需要与 `libcrypto3`、`libssl3` 同构建版本的 `openssl-dbg`。回归使用 Alpine CPython 3.12，报告记录实际运行的 ELF SHA-256。
+在对应架构的 Alpine 3.21.3 rootfs 安装原版 `python3`。回归使用 Alpine CPython 3.12，报告记录实际运行的 ELF SHA-256。
 
 ```sh
 python3 tests/elf-runtime/suite.py --backend macos-runtime --rootfs "$arm64_rootfs" \
   --case python.eval --case python.script --case python.stdlib
-python3 runtime/windows/build.py "$windows_dir" --alpine-rootfs "$x86_rootfs" --python3 --engine-test
+python3 tests/windows/fixtures.py "$windows_dir" --alpine-rootfs "$x86_rootfs" --python3 --engine-test
 python3 tests/elf-runtime/suite.py --backend windows-runtime --windows-dir "$windows_dir" \
   --rootfs "$x86_rootfs" --crossover-wine "$wine" --crossover-bottle "$bottle" \
   --case python.eval --case python.script --case python.stdlib
@@ -396,7 +300,7 @@ sudo python3 tests/elf-runtime/suite.py --backend linux-native --linux-chroot --
 ```sh
 python3 tests/elf-runtime/suite.py --backend macos-runtime --rootfs "$arm64_rootfs" \
   --case cli.rg --case cli.vim --case cli.tmux-version
-python3 runtime/windows/build.py "$windows_dir" --alpine-rootfs "$x86_rootfs" --cli-tools --engine-test
+python3 tests/windows/fixtures.py "$windows_dir" --alpine-rootfs "$x86_rootfs" --cli-tools --engine-test
 python3 tests/elf-runtime/suite.py --backend windows-runtime --windows-dir "$windows_dir" \
   --rootfs "$x86_rootfs" --crossover-wine "$wine" --crossover-bottle "$bottle" \
   --case cli.rg --case cli.vim --case cli.tmux-version
@@ -419,17 +323,6 @@ Linux 对照使用 `--backend linux-native --linux-chroot --rootfs "$rootfs"`。
 
 当前 red zone 探针在 Linux 对照和 CrossOver 通过。原生 Windows 与异步恢复是下一阶段的判定条件。JIT 探针在 Linux 对照通过，CrossOver 在第一次 `mprotect(RX)` 返回错误。
 
-### macOS JIT 双映射和跨线程失效
-
-```sh
-python3 tests/elf-runtime/suite.py --backend macos-runtime \
-  --case rewrite.jit-alias-macos --case rewrite.jit-cross-thread-macos --repeat 20
-```
-
-这两个用例通过 `ELFRUN_BUILD_JIT_PROBE=1` 启用 `--jit-probe` 入口，保留最初的宿主机制对照。这个入口直接运行 [原型夹具](fixtures/jit_alias_macos.c)，在两个宿主 pthread 上测试已知的 AArch64 指令和显式提交的 32 位写入。
-
-两个逻辑地址映射同一个匿名后备对象。RX 地址在宿主上是只读数据，翻译出的指令从独立的 `MAP_JIT` 区执行。首次发布后，worker 对整个 16 KiB 写别名加保护。受控写入触发宿主保护故障，worker 按后备对象中的 4 KiB 偏移推进对应版本，再暂时恢复写权限完成写入。执行入口只重发版本落后的槽，并同步指令缓存。原型用一把锁串行化改写、发布和短函数执行，便于验证版本和在途代码的生命周期。
-
 ### 真实 Linux ELF 的 JIT 失效和执行租约
 
 `rewrite.elf-jit-shadow-aarch64` 覆盖原版 Node 用到的匿名页 `mprotect(RWX)` 路径。ELF 验证了逻辑 PC、`BL` 的返回地址、字面量加载、跨页跳转，以及撤销权限后拒绝执行。它还让一个线程在旧代码里等待，另一个线程改写旧线程尚未执行的指令。macOS 断言后续调用使用新影子，在途调用仍返回旧值。另两个分支验证 `MAP_FIXED` 把已执行过的匿名页替换为保护页，以及该页重新填入代码后的跨页执行。原生 ARM64 Linux 运行同一 ELF 对照这些行为。
@@ -438,23 +331,19 @@ python3 tests/elf-runtime/suite.py --backend macos-runtime \
 
 `fixtures/bun_jsc_jit.js` 为 Bun 的独立对照。它验证带不同对象形状的优化编译、32 位结果和 Wasm 加法。可用 Linux ARM64 的 Bun 对同一份脚本运行默认模式及 `BUN_JSC_useJIT=false`，对照各自输出的 checksum。
 
-原版 Bun 1.3.10 ARM64 musl ELF 通过固定地址后端在 macOS worker 中执行。musl 在客机内完成共享库映射和动态链接，Bun 从 broker 读取 `/dev/urandom`，并通过 `timerfd` 集成到 epoll。回归校验发行版 ELF 的 SHA-256，检查 `--version`、三组 JS 校验值、DFG 编译和 Wasm 返回值。每轮记录进程启动到退出的墙钟时间。带运行时扩展的 Unicorn 同时报告 RWX 写入检查数，以及这些写入实际撤销的翻译块数，每次运行都要求两项为正。
+原版 Bun 1.3.10 ARM64 musl ELF 在 macOS worker 中经影子引擎执行。musl 在客机内完成共享库映射和动态链接，Bun 从 broker 读取 `/dev/urandom`，并通过 `timerfd` 集成到 epoll。回归校验发行版 ELF 的 SHA-256，检查 `--version`、三组 JS 校验值、DFG 编译和 Wasm 返回值。每轮记录进程启动到退出的墙钟时间。
 
-在 Alpine ARM64 rootfs 中准备原版 `/usr/bin/bun`、musl、`libstdc++.so.6` 和 `libgcc_s.so.1`。按运行时 README 中的 Unicorn 2.1.4 构建步骤应用扩展，使用下列命令执行 macOS worker 回归和原生 ARM64 Linux 对照。
+在 Alpine ARM64 rootfs 中准备原版 `/usr/bin/bun`、musl、`libstdc++.so.6` 和 `libgcc_s.so.1`。用 `runtime/build.sh` 构建 worker，使用下列命令执行 macOS worker 回归和原生 ARM64 Linux 对照。
 
 ```sh
 python3 tests/elf-runtime/bun_jsc.py --rootfs "$bun_rootfs" \
-  --unicorn "$unicorn" --repeat 2 --json "$mac_report"
+  --worker "$build/elfrun" --repeat 2 --json "$mac_report"
 python3 tests/elf-runtime/bun_jsc.py --bun "$bun" --repeat 2 --json "$linux_report"
 ```
 
-在本机的 Apple Silicon macOS worker 和 ARM64 Linux 对照中，三组种子各运行两轮，结果全部通过。macOS 每次记录 10,795 至 11,601 次 RWX 写入检查和 40 至 42 个实际失效的翻译块。整条命令的中位耗时分别为 8.25 秒和 42.1 毫秒，包含进程启动、DFG 编译、JS 执行和 Wasm。样本有调度波动。
-
 两条命令都支持 `--phases`。这个模式从宿主启动命令计时到收到首条 JS 输出，再从客机内部计时 DFG 预热、混合对象形状的校验和 Wasm。稳态部分使用相同的整数运算和固定对象形状，先训练两轮，然后测三轮，每轮 262,144 次调用。基准保留函数调用，验证每轮的结果，并要求被测循环在计时前已完成 DFG 编译、计时结束后 DFG 计数一致。
 
-同一 Bun ELF 在两端各完成六次分段测试。macOS worker 从启动到首条 JS 输出的中位数为 925 毫秒，ARM64 Linux 为 22.9 毫秒。DFG 预热中位数分别为 1.02 秒和 12.2 毫秒，稳态中位数为每次迭代 957 纳秒和 14.3 纳秒。计时样本和原始写入、失效计数保存在报告中。
-
-`loader.fixed-arm64` 用同一个固定地址 ELF 覆盖写入快路径的权限和缓存边界。它复用同一条写指令，检查跨页写入、页改为只读后的同页和跨页故障、RW 页提升为 RWX 后首次执行和改写，以及通过 `MAP_FIXED` 替换代码后继续写入普通数据。带运行时扩展的 worker 还要报告这次改写实际撤销了翻译块。
+`loader.fixed-arm64` 用同一个固定地址 ELF 覆盖写入快路径的权限和缓存边界。它复用同一条写指令，检查跨页写入、页改为只读后的同页和跨页故障、RW 页提升为 RWX 后首次执行和改写，以及通过 `MAP_FIXED` 替换代码后继续写入普通数据。
 
 同一个 ELF 的 `thread-budget` 用例让两个线程靠原子读写握手。父线程在跨过数个调度片后校验含前向分支的循环计数，两个线程也分别校验自己的 `x18`。支持折叠统计的 worker 必须实际折叠前向分支。`protection` 先执行含前向分支的写入，再撤销数据页的写权限，检查客机故障恢复到目标块中那条写指令的真实地址。
 
@@ -463,12 +352,6 @@ python3 tests/elf-runtime/bun_jsc.py --bun "$bun" --repeat 2 --json "$linux_repo
 寄存器对用例覆盖同页的 8 字节对齐访问、前后索引写回、非对齐访问、目的寄存器与地址重叠及零寄存器写入。跨页用例先以原权限访问成功，再让第二个地址触发读或写故障。macOS worker 必须报告该地址和对应的 `LDP/STP` 指令 PC。RWX 用例在同一条 `STP` 上改写两段已经执行过的代码，并验证两个入口都返回新值。
 
 跳转回归复用同一条 `BR` 在两个可执行页之间来回跳转，再改写其中一个页内的前向分支目标。它检查 RWX 改写后执行新代码，`MAP_FIXED` 替换成 RW 后触发取指故障，以及同一地址重新发布后执行新映射里的代码。
-
-`hot-trace` 先让一个 `B.cond` 学习常走的一边，再反转后校验退化和重训。它还在 RWX 页改写热路径指令与分支自身，检查失效后按新指令执行。`alternating` 交替执行两条边，要求训练在有限样本内结束且没有发布特化区域。 [轨迹模型](../../runtime/TRACE_COMPILATION.md)
-
-在同一台 Mac 上，用链接同一份 Unicorn 的两个 worker 对照普通私有数据页是否启用直接写入。单页 `STR` 循环的线程 CPU 时间中位数从每轮 40.3 ns 降到 5.63 ns。原版 Bun 的三个种子中有两个热循环更快，线程 CPU 时间中位数从每轮 1,226 ns 降到 633 ns。并发宿主负载下的启动到退出墙钟结果波动较大。
-
-固定地址后端的计数来自 Unicorn 翻译缓存。原生 `MAP_JIT` 路径仍在验证固定地址重定位，Bun 的 JSC 初始化会比较保存在数据段的绝对地址和运行时计算出的地址。
 
 macOS worker 默认对私有匿名 RWX 源页启用写监控。客机保留逻辑写权限，准入代码缓存时宿主页设为只读。写入权限故障先撤销快入口，再开放源页，最后重试原来的机器指令。下一次调用在源页重新只读后取快照并发布新版本。检测覆盖原生标量、SIMD 和原子写指令，覆盖生成代码自身的写入，也覆盖省略 cache flush 的改写。
 
@@ -534,21 +417,12 @@ python3 tests/elf-runtime/suite.py --backend linux-native \
 
 ```sh
 python3 tests/elf-runtime/suite.py --backend macos-runtime \
-  --case rewrite.elf-jit-alias-aarch64 --case rewrite.elf-jit-inflight-aarch64 \
-  --case rewrite.elf-jit-hot-aarch64 --repeat 10 --json work/macos-elf-jit-fast-results.json
+  --case rewrite.elf-jit-alias-aarch64 --case rewrite.elf-jit-inflight-aarch64 --repeat 10
 ```
 
-[ELF 夹具](fixtures/jit_alias_aarch64.S) 走常规的 `elfrun run`。Linux `memfd_create` 在沙箱内获得一个立即解除目录链接的临时文件。两个 guest `MAP_SHARED` 地址用设备号和 inode 匹配后备对象。两个宿主映射都是只读且不可执行，worker 另持有一个 RW 数据映射和同一 `MAP_JIT` arena 里的独立执行槽。
+[ELF 夹具](fixtures/jit_alias_aarch64.S) 走常规的 `elfrun run`。Linux `memfd_create` 在沙箱内获得一个立即解除目录链接的临时文件，`dup` 后两次 `MAP_SHARED` 得到 RW 和 RX 两个 guest 地址。影子引擎从共享的可执行映射翻译代码时，把所有可写的共享映射在宿主上设成只读；对 RW 别名的第一次写入故障，引擎放开保护并丢弃全部共享代码，下一次经 RX 别名执行时重新翻译（[01-engines.md](../../runtime/refactor/01-engines.md)"退役的进度"）。用例只断言 guest 看到的结果：经 RX 调用得到最新写入的代码，跨边界的 8 字节写入两边都生效，写 RX 别名得到 `SIGSEGV`；线程用例里在途的旧版本照常返回，之后的调用看到新版本。x86-64 上同样的情形由 `tests/linux/smoke.c` 的 `code-dual-mapped` 检查。
 
-Darwin 报告写故障后，worker 从保存的 PC 取 `STR` 或 `STUR` 指令，用操作数宽度、基址和立即数还原写入的完整区间。对于跨边界的 8 字节写入，一个故障会让两个 4 KiB 槽同时失效。重放经内部 RW 映射完成，客机可写别名所在的 16 KiB 宿主页继续受保护。测试检查页失效和重新发布日志，也检查 RX 写入、未知存储形式和不受支持的生成代码都会以客机 `SIGSEGV` 退出。
-
-第一次 `memfd_create` 成功后，worker 趁唯一的客机线程还在 syscall 分派中，把可达的静态 `BLR x0` 到 `BLR x29` 改写成分派桩调用。命中时，分派桩在短临界区内取得版本引用，执行 `isb` 后直接调用 `MAP_JIT` 槽，返回时原子释放引用。首次执行和失效后的空入口走原 RX 地址的取指故障。常规间接调用退回原目标，保留输入寄存器和标志。原生 `BR` 和超出直接分支距离的调用通过取指故障路径执行。 [Arm 跨线程指令同步](https://developer.arm.com/community/arm-community-blogs/b/architectures-and-processors-blog/posts/caches-self-modifying-code-working-with-threads)
-
-写入使旧版本脱离入口表，新调用可立刻发布到另一槽。最后一个执行者返回后才回收旧槽。线程用例先预热旧入口，再让子线程从快路径进入。断言包含实际返回值、在途时不同的槽、退役槽复用，以及 602 次发布只有 602 次取指陷出。ARM64 Linux 对照运行双映射和权限用例。
-
-热循环在各代首次执行之后开始计时。快路径整个进程只有 2 次取指陷出，显式使用 `BR` 的对照包含 65,538 次。两组循环从客机硬件计时器读取经过时间，按每调用纳秒写进 JSON。陷出次数是回归判定条件，耗时作为微基准记录。
-
-此入口覆盖一个 16 KiB 共享后备对象、4 KiB 缓存粒度、标量立即数存储和两个受验证的 AArch64 叶函数形式。线程入口覆盖共享地址空间的 `clone` 子集。全局客机页大小和 `AT_PAGESZ` 沿用 16 KiB 宿主设置。
+这些用例在删除原地执行之后还没有在 Apple Silicon 上运行过（[90-known-defects.md](../../runtime/refactor/90-known-defects.md)"原地执行退役之后"）。
 
 ### 同一个 ELF 验收不同访存后端
 
