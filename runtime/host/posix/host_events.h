@@ -19,6 +19,9 @@ extern const GuestFdEventOps host_events;
 // Sets up the events of the process whose descriptors are `files`, with the process locks that
 // waits drop (`block`).
 void host_events_init(GuestFdTable *files, const KernelBlockHooks *block);
+// As above, for a worker that wraps POSIX descriptors in host-specific file objects.
+void host_events_init_with_fd(GuestFdTable *files, const KernelBlockHooks *block,
+                              int (*file_fd)(const GuestFdResource *));
 
 // The process's epoll instances, for a restore to make them again (KernelSnapshotRestore.epolls).
 KernelEpollRegistry *host_events_registry(void);

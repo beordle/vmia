@@ -1,6 +1,7 @@
 #include "instance_shared.h"
 #include "darwin_guest.h"
 #include "instance_jobs.h"
+#include "../posix/host_events.h"
 #include "../posix/ipc.h"
 #include "core/errno_map.h"
 #include "core/host_memory.h"
@@ -76,9 +77,9 @@ static int alive(void *context, int64_t host) {
     return !kill((pid_t)host, 0) || errno != ESRCH;
 }
 
-// Deaths are attested by the supervisor's private kqueue. The sandboxed relay
-// applies them to shared state; the supervisor never follows data from that mapping.
-static int collect_dead_members(void *context) {
+// The relay publishes native readiness and applies deaths attested by the supervisor's private
+// kqueue. The supervisor never follows data from the instance mapping.
+static int service_instance(void *context) {
     KernelLocalInstance *local = context;
     JobReply reply;
     if (!member_job(JOB_INSTANCE_DEATH_EPOCH, 0, &reply) && (uint32_t)reply.value != death_epoch) {
@@ -97,7 +98,8 @@ static int collect_dead_members(void *context) {
         }
         if (!retry) death_epoch = (uint32_t)reply.value;
     }
-    return 250;
+    int poll_ms = kernel_host_ready_sample(&local->host_ready);
+    return poll_ms >= 0 && poll_ms < 250 ? poll_ms : 250;
 }
 
 static void wait_word(void *context, _Atomic uint32_t *word, uint32_t seen, int timeout_ms) {
@@ -170,7 +172,8 @@ int darwin_instance_shared_attach(KernelLocalInstance *local, int broker) {
     local->instance.hold_handle = hold_handle;
     local->instance.fetch_handle = fetch_handle;
     local->instance.release_handle = release_handle;
-    kernel_wake_set_service(&local->wake, &shared->events.changed, collect_dead_members, local);
+    kernel_host_ready_set_poll(&local->host_ready, host_events_poll_ready);
+    kernel_wake_set_service(&local->wake, &shared->events.host_requests, service_instance, local);
     return 0;
 }
 

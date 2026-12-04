@@ -1061,11 +1061,15 @@ static int wait_on_epoll_right(int channel, int gate) {
     if (!read_socket_byte(gate, 'g') || receive_fds(channel, &preview, 1, MSG_PEEK | MSG_CMSG_CLOEXEC)) return 0;
     int ep = receive_fd(channel);
     int independent = fcntl(preview, F_GETFD) == FD_CLOEXEC && ep >= 0 && fcntl(ep, F_GETFD) == 0;
-    close(preview);
     struct epoll_event got;
-    return independent && send(channel, "r", 1, MSG_NOSIGNAL) == 1 &&
-           epoll_wait(ep, &got, 1, 4000) == 1 && (got.events & EPOLLIN) && got.data.u64 == 79 &&
-           epoll_wait(ep, &got, 1, 0) == 0;
+    int ready = independent && epoll_wait(preview, &got, 1, 0) == 0 &&
+                send(channel, "r", 1, MSG_NOSIGNAL) == 1 &&
+                epoll_wait(preview, &got, 1, 4000) == 1 && (got.events & EPOLLIN) && got.data.u64 == 79;
+    close(preview);
+    // A peek and a receive share the one-shot interest as well as the epoll description.
+    int ok = ready && epoll_wait(ep, &got, 1, 0) == 0;
+    if (ep >= 0) close(ep);
+    return ok;
 }
 
 static void check_epoll_remote_right(int counter) {
@@ -1097,8 +1101,11 @@ static void check_epoll_remote_right(int counter) {
     EpollRightSender sender = {.channel = channel[0], .target = ends[0]};
     pid_t owner = setup ? start(send_epoll_right, &sender) : -1;
     int sent = owner > 0 && reap(owner) == 0;
-    int ok = sent && send(gate[0], "g", 1, MSG_NOSIGNAL) == 1 && read_socket_byte(channel[0], 'r') &&
-             (counter ? eventfd_write(ends[1], 1) == 0 : write(ends[1], "x", 1) == 1);
+    int ok = sent && send(gate[0], "g", 1, MSG_NOSIGNAL) == 1 && read_socket_byte(channel[0], 'r');
+    if (ok) {
+        sleep_ms(30); // let the receiver enter its blocking wait before publishing readiness
+        ok = counter ? eventfd_write(ends[1], 1) == 0 : write(ends[1], "x", 1) == 1;
+    }
     if (gate[0] >= 0) close(gate[0]);
     if (channel[0] >= 0) close(channel[0]);
     if (receiver > 0) ok = reap(receiver) == 0 && ok;
@@ -1119,9 +1126,31 @@ static int discard_epoll_right(int target) {
     return ok;
 }
 
+static void check_nested_epoll(void) {
+    int target = eventfd(0, EFD_NONBLOCK);
+    int inner = epoll_create1(0), outer = epoll_create1(0);
+    struct epoll_event interest = {.events = EPOLLIN | EPOLLONESHOT, .data.u64 = 1}, ready;
+    int ok = inner >= 0 && outer >= 0 && target >= 0 &&
+             epoll_ctl(inner, EPOLL_CTL_ADD, target, &interest) == 0;
+    interest.data.u64 = 2;
+    struct pollfd poll_outer = {outer, POLLIN, 0};
+    ok = ok && epoll_ctl(outer, EPOLL_CTL_ADD, inner, &interest) == 0 &&
+         epoll_ctl(inner, EPOLL_CTL_ADD, outer, &interest) == -1 && errno == ELOOP &&
+         poll(&poll_outer, 1, 0) == 0 && eventfd_write(target, 1) == 0 &&
+         poll(&poll_outer, 1, 1000) == 1 && (poll_outer.revents & POLLIN) &&
+         epoll_wait(outer, &ready, 1, 500) == 1 && ready.events == EPOLLIN && ready.data.u64 == 2 &&
+         epoll_wait(inner, &ready, 1, 0) == 1 && ready.events == EPOLLIN && ready.data.u64 == 1 &&
+         epoll_wait(inner, &ready, 1, 0) == 0 && epoll_wait(outer, &ready, 1, 0) == 0;
+    report("epoll-nested-readiness", ok, "nested epoll lost readiness, consumed the inner event or accepted a cycle");
+    if (outer >= 0) close(outer);
+    if (inner >= 0) close(inner);
+    if (target >= 0) close(target);
+}
+
 static void check_epoll_rights(void) {
     check_epoll_remote_right(1);
     check_epoll_remote_right(0);
+    check_nested_epoll();
 
     // Drop more queued instances than the worker can hold at once. Each drop
     // must release its description while the watched counter itself remains open.

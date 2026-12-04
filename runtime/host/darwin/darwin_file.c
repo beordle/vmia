@@ -490,7 +490,16 @@ static void file_close(void *object) {
     free(file);
 }
 
+static int file_poll_description(void *object, int create, KernelObjectId *id) {
+    return host_file_ops.poll_description(inner(object), create, id);
+}
+
+static int file_fork_prepare(void *object, int32_t child, int undo) {
+    return host_file_ops.fork_prepare(inner(object), child, undo);
+}
+
 const KernelFileOps darwin_file_ops = {
+    .scope = KSCOPE_DESCRIPTION,
     .read = file_read,
     .write = file_write,
     .pread = file_pread,
@@ -507,6 +516,8 @@ const KernelFileOps darwin_file_ops = {
     .chmod = file_chmod,
     .utimens = file_utimens,
     .fcntl = file_fcntl,
+    .poll_description = file_poll_description,
+    .fork_prepare = file_fork_prepare,
     .close = file_close,
 };
 
@@ -576,6 +587,10 @@ int darwin_memfd_file(int fd, const char *name, uint32_t seals, GuestFdResource 
 
 const void *darwin_file_owner(const GuestFdResource *file) {
     return file->ops == &darwin_file_ops ? proxy_of(file->metadata) : NULL;
+}
+
+int darwin_file_poll_fd(const GuestFdResource *file) {
+    return file->ops == &darwin_file_ops && !path_only(file->metadata) ? (int)file->handle : host_file_fd(file);
 }
 
 int darwin_file_mappable(const GuestFdResource *file) {
