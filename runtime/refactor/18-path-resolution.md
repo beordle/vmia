@@ -16,7 +16,7 @@
 
 最后一个分量**永远问文件系统本身**（打开、stat、创建都由 fs 的按路径操作完成），缓存只回答中间目录和链接的目标。所以缓存出错的后果只限于“走到哪个目录”，不会让一个已经删掉的文件被打开。
 
-实现了 `lookup` 的：`host/posix/dir_fs.c`、`windows/dir_fs.c`、`core/fs/imagefs.c`、`core/fs/tmpfs.c`、`core/fs/overlayfs.c`（第 4 节之后的“overlay”）。
+实现了 `lookup` 的：`host/posix/dir_fs.c`、`windows/dir_fs.c`、`core/fs/indexfs.c`（rootfs 镜像和声明为不可变的 host 目录，第 9 节）、`core/fs/tmpfs.c`、`core/fs/overlayfs.c`（第 4 节之后的“overlay”）。
 
 ## 2. 目录项缓存（`core/dcache.h`、`core/dcache.c`）
 
@@ -30,11 +30,11 @@
 | 策略 | 含义 | 谁用 |
 | --- | --- | --- |
 | `NONE` | 不缓存（默认） | procfs、sysfs、devfs、`/dev` 的 host 目录、Windows 的 host 目录（默认） |
-| `IMMUTABLE` | 名字和权限永远不变，永久保留 | imagefs（打包的 rootfs，Windows 和其他用 imagefs 的 rootfs） |
+| `IMMUTABLE` | 名字和权限永远不变，永久保留 | indexfs（第 9 节）：打包的 rootfs（imagefs），以及声明为不可变的 host 目录（Linux 的 `ELFRUN_ROOT_CACHE=immutable`、Windows 的 `--mount /GUEST=DIR:immutable`、macOS launcher 的 `ELFRUN_ROOT_CACHE=immutable`） |
 | `TRUST` | 只有本实例会改它；本实例的修改通过日志通知所有进程 | Linux worker 的受限根（`ELFRUN_ROOT`）及其 upper 层，默认；tmpfs（它的名字只经 core 修改）；各层都允许时的 overlay（Windows 的 rootfs：tmpfs upper 加 imagefs lower） |
 | `REVALIDATE` | 外部可能改它；命中时先 `revalidate` 一次（dev、ino、ctime 到纳秒、类型都相同才用），不存负条目 | Linux worker 的 host 根 `/`（没有 `ELFRUN_ROOT` 时），默认；`dir_fs_init` 的默认；Windows 的 host 目录可选（`WindowsDirFs.cache`，按 FileId 和 ChangeTime 复核） |
 
-overlay 的策略取各层里最弱的一个（IMMUTABLE 的 lower 永不复核，upper 按它自己的策略）。Linux worker 的策略可以用 `ELFRUN_ROOT_CACHE=trust|revalidate|none` 覆盖（`linux/worker.c:root_cache_policy`）。没有实例共享内存（没有日志）时 TRUST 按 REVALIDATE 处理。macOS 的 worker 用 `host/posix/dir_fs.c`，同一套代码和策略。
+overlay 的策略取各层里最弱的一个（IMMUTABLE 的 lower 永不复核，upper 按它自己的策略）。Linux worker 的策略可以用 `ELFRUN_ROOT_CACHE=trust|revalidate|none|immutable` 覆盖（`worker/linux_x86_64.c:root_cache_policy`；`immutable` 见第 9 节）。没有实例共享内存（没有日志）时 TRUST 按 REVALIDATE 处理。macOS 的 worker 用 `host/posix/dir_fs.c`，同一套代码和策略。
 
 **不用 inotify/fanotify。** 外部修改的处理只有两种：挂载声明信任（实例拥有的 rootfs），或者命中时廉价地按（dev, ino, ctime 纳秒）复核。TRUST 挂载上，外部对中间目录的修改（改名、删除、新建一个之前查过不存在的名字）在本实例下一次修改同一名字之前可能看不到；这是选择 TRUST 的代价，测试 `paths-external` 和 `test_dcache` 的外部修改部分记录了这一行为。
 
@@ -166,3 +166,101 @@ overlay 根（`ELFRUN_ROOT` 为 lower，`ELFRUN_ROOT_UPPER` 为空的 upper）�
 
 - Windows 的 host 目录（`windows/dir_fs.c`）有 `revalidate`（FileId 和 ChangeTime），但默认仍是 NONE：缓存最多保持 256 个目录句柄打开，NTFS 上一个目录下面有打开的句柄时它可能不能改名，这还没有在真正的 Windows 上试过。
 - cwd 在一个被 rmdir、又在原处 mkdir 的 overlay 目录里时，行为和 Linux 不完全相同：没有 upper 的节点按路径重新检查，可能接上新目录（Linux 上 cwd 留在已删除的目录）。
+
+## 9. 不可变层的索引（`core/fs/indexfs.h`、`core/fs/indexfs.c`）
+
+目标：不可变层上的元数据调用（stat、fstatat、statx、getdents、readlink、access、打开一个不存在的名字）由 core 里的索引回答，**零次 host 调用**，三个 host 都一样。
+
+### 契约
+
+不可变层是“挂载它的实例运行期间，没有任何东西改它，实例自己也不改”的层。只有两种：
+
+| 层 | 怎么声明 |
+| --- | --- |
+| rootfs 镜像（`ELFROOT` pack，`core/fs/imagefs.h`） | 总是：镜像就地映射、只读，内容由 sha256 确定 |
+| host 目录 | 调用者承诺：Linux worker 的 `ELFRUN_ROOT_CACHE=immutable`（`ELFRUN_ROOT`）；Windows 的 `--mount /GUEST=DIR:immutable`；macOS launcher 的根加 `ELFRUN_ROOT_CACHE=immutable`（和 `ELFRUN_WRITABLE_ROOT=1` 互斥） |
+
+不可变层的挂载是只读的，或者是 overlay 的 lower 层（Linux：`ELFRUN_ROOT_UPPER`；Windows：`--rootfs-writable`、`--rootfs-upper`），实例的修改只进 upper 层。upper 层、tmpfs、`/dev`、没有声明的 host 目录都不是不可变层。
+
+索引回答的：`lookup`、`stat`（`stat`/`lstat`/`fstatat`/`statx`/`access` 都经它，`access` 按 stat 的 mode）、`readlink`、打开和列目录（目录的打开文件是索引自己的，`getdents`、`fstat`、`fchdir`、`/proc/self/fd` 的描述都不碰 host）、不存在的名字（`ENOENT`、`ENOTDIR`、`ELOOP` 由索引判断）、写（`EROFS`：写打开、`O_TRUNC`、创建；改名字的操作没有槽，挂载本来就是只读的）。仍然问 host 的：打开不是目录的文件（它的数据，见下面“惰性的 host fd”）、`statfs`（空闲空间会变，不是名字的元数据；结果加上 `ST_RDONLY`）。
+
+### 怎么建：第一次碰到时按目录填，只在进程内存里
+
+一个目录在第一次有人往里看（查一个名字、列它、打开它）时填：源（`KernelIndexSource`）列出它的全部名字，给出每个条目的 stat 和每个链接的目标，索引全部留下。之后这个目录的一切都从内存回答，填过的目录永不改变。
+
+- **不在挂载时建全量。** bench 的 Alpine rootfs 有 8116 个条目；挂载时全走一遍要约一万次 host 调用，每次启动都付，而 `start.python` 这样的程序只碰几十个目录。按目录填，进程只为它碰到的目录各付一次，挂载本身零成本（只 stat 根一次）。
+- **不持久化。** host 目录的持久索引要有正确性的说法：下次启动时怎么知道目录没变？没有 inotify/fanotify（不用，见第 3 节），能做的只有逐个目录比 ctime，那就是按目录付 host 调用，省不下什么；比内容哈希更贵。不比较，就是把契约从“这个实例运行期间”扩大到“从建索引到永远”，host 上两次运行之间改了 rootfs（升级包）就会被静默地答成旧的。所以 host 目录的索引只活在进程里，契约的窗口等于实例的生命期。真正持久的索引已经有了：rootfs 镜像本身就是持久化的索引（就地读，身份是 sha256，内容不可能和自己不一致），imagefs 只是 indexfs 的另一个源。
+- **并发。** 填目录不拿锁：源的调用会阻塞（Linux 的 `dir_fs` 打开时 `block_begin` 放掉进程的大锁），所以不能在锁里调源。填好的目录用一次 compare-and-swap 发布，读者无锁；两个线程同时填同一个目录时都建，先发布的赢，另一个释放自己的。
+- **进程。** 索引属于 host 进程：host fork 连同它复制给子进程（写时复制）；Windows fork 的子进程（新 worker）、恢复的进程从空的开始。实例里的每个进程各自填。
+
+### 每个条目的内存
+
+一个目录填好后是一整块 `calloc`：条目数组（按源列出的顺序，`getdents` 照这个顺序给）、子目录的 `IndexDir`、开放寻址的哈希槽（`uint32`，至少 2n+1 个，取 2 的幂）、名字和链接目标的字符串。
+
+| 部分 | 字节 |
+| --- | --- |
+| `IndexEntry`（`KernelStat` 160，cookie，名字和目标的指针，子目录指针，长度和 FNV-1a 哈希） | 208 |
+| 名字（加 NUL） | 平均约 12 |
+| 哈希槽 | 8 到 16 |
+| 链接的目标（加 NUL） | 只有链接 |
+| 每个目录：`IndexDir` 24 加块头 40 | 64 / 目录 |
+
+约 230 到 250 字节一个条目；整个 Alpine rootfs 全碰一遍约 2 MB，只碰到的目录才占。stat 占了大头，以后可以只存 guest 看得到的字段压到一半左右。
+
+### 惰性的 host fd
+
+目录不开 host 描述符：索引自己的打开文件就是目录。其他文件（普通文件、设备、FIFO、`O_PATH` 的链接）在 guest 打开它时才由源打开，用的是从层根开始的路径加 `KOPEN_NOFOLLOW`（路径上的链接已经由 core 用索引跟随过）。Linux 的 `dir_fs` 为此一次 `openat2`（`open_whole`：和第 4 节同样的 `RESOLVE_IN_ROOT`/`RESOLVE_BENEATH` 规则，不创建，失败就交回逐个分量的走法）。打开的是 host 文件，`read`、`mmap`（Linux worker 映射 host 文件）、`fstat` 都照旧经 host。imagefs 的源返回镜像里的文件（Windows 映射成 section 的拷贝）。
+
+### 和 overlay、属主、快照的关系
+
+- **overlay。** 索引就是一个有 `lookup` 的 `KernelFsOps`，直接当 overlay 的 lower 层（`KernelFsLayer`，现在在 `core/fs.h`）；overlay 没有为它写任何特殊代码。lower 未命中的查找和列目录（`kernel_fs_list`，overlay 和索引共用）都是内存；copy-up 经索引的打开读 lower 文件（照样校验），写进 upper；whiteout 和 opaque 标记只在 upper 里，索引看不到也不需要看到。upper 用它自己的策略：Linux 上 `ELFRUN_ROOT_CACHE=immutable` 只给 lower，upper 是 `TRUST`（实例会改它）。overlay 的策略取最弱的，所以是 `TRUST`，lower 的条目不复核。
+- **属主（`core/owner.c`）。** 源给的 stat 已经应用了属主记录（`dir_fs` 的 lookup/stat 调 `host_owner_apply_at`，imagefs 读 `ELFROOT3` 的记录），索引存的就是 guest 看到的 uid、gid、mode，之后不再查属主缓存。层是只读的，guest 改不了属主；host 改 xattr 属于违反契约（见下）。
+- **快照。** 索引不进快照，`snapshot` 报告源的身份：imagefs 是 `imagefs` 加 sha256，host 目录是那个目录本来的身份（`dir` 种类，和不加索引时相同）。所以加不加索引拍的快照可以互相恢复，`--remap` 的规则不变。恢复的进程从空索引开始；打开的目录按描述（`/` 加路径）重新打开。
+
+### 违反契约时会怎样（如实）
+
+文件系统看不到修改（没有监视），只在打开时能看到一部分：
+
+- **能发现的：** 经源打开的文件（普通文件等），打开后 `fstat` 和索引比较 dev、ino、大小、类型、mtime、ctime（纳秒）；任何一个不同就关掉它，返回 `ESTALE`，并在 host 的 stderr 上报告一次（`vmia: /PATH changed in a layer declared immutable; refusing it (ESTALE)`）。改内容一定改 ctime（用户设不了 ctime），所以在 ctime 可靠的文件系统上，被改过的文件打不开，而不是读出新旧混合的东西。多一次 `fstat`。
+- **发现不了的：** 填过的目录里新加的名字（继续 `ENOENT`）、删掉的名字（stat 仍然成功；打开时 host 报 `ENOENT`，照实传给 guest）、改名、改 mode/属主/时间（stat 报旧值）、链接改了目标（跟随旧目标）、目录的列表。已经打开的描述符和已有的映射直接看到 host 上的新内容。实例的各个进程在不同时间填自己的索引，违反契约之后它们可能看到不同的状态。
+- **填目录时：** 列出之后、stat 之前消失的名字跳过；列不出的目录（权限等）把错误交给 guest 的那次调用。
+- 访问时间（atime）是填目录时的值，读文件不更新它。
+
+一句话：契约成立时答案精确；契约被破坏时，打开会拒绝改过的文件，其余的答案停在填目录的那一刻。
+
+### 实现和各 host
+
+- `core/fs/indexfs.c`：索引本身和 `KernelFsOps`；一个通用的源 `kernel_indexfs_init_layer`（任何有 `open`、目录的 `getdents`、`lookup` 或 `stat`、`readlink` 的文件系统）。
+- `core/fs/imagefs.c`：原来自己的 walk、lookup、getdents 是一个索引，现在删掉，只剩镜像的源（列目录、填 stat、按 cookie 打开、sha256）和文件读取；`kernel_imagefs_ops` 不再存在，挂载用 `kernel_indexfs_ops` 和 `KernelImageFs.index`。
+- `core/fs/listing.c`：`kernel_fs_list`、`kernel_fs_list_open`，overlay 读各层和索引填目录共用。
+- Linux（`worker/linux_x86_64.c`）：`ELFRUN_ROOT_CACHE=immutable` 用 `kernel_indexfs_init_layer` 包住 `ELFRUN_ROOT` 的 `dir_fs`；`host/posix/dir_fs.c` 加 `open_whole`。
+- Windows（`host/win32/mounts.c`）：`--mount ...:immutable` 经 `OPTION_MOUNT_IMMUTABLE` 和挂载记录传给 worker 和 fork 的子进程，用索引包住 `windows_dir_fs`。
+- macOS（`host/darwin/rootfs.c`、`proxy_fs.c`）：launcher 在 `ROOTFS_MOUNTS` 的回答里加 `immutable` 位，worker 用索引包住根的 `proxy_fs`，名字和 stat 不再每次经 broker 往返。这样的根里不能 bind 或 connect guest 的 Unix socket（本来也是只读的）。只编译检查过（检查 G）。
+
+### 测试
+
+- `tests/core`：`test_imagefs.c`、`test_overlayfs.c`、`test_overlay_cache.c` 经索引挂载镜像（原来的测试全部照旧通过）。
+- `tests/linux/run.sh` 的 `shadow-immutable*`：`smoke immutable`（`EROFS`、`ENOENT`、`ENOTDIR`、链接、悬空链接、`readlink`、`access`、`statfs` 的只读位、列目录、`openat`、`/proc/self/fd`、`fchdir`/`getcwd`、`..`、fork 的子进程）；`smoke statwalk /` 打印每个条目的 lstat（除 atime）、链接目标和跟随后的 stat、普通文件能否打开且是同一个 inode、目录的列表，加索引和不加（`trust`）的输出必须逐字节相同，在带链接和 FIFO 的树上，有 `ELFRUN_TEST_ROOTFS` 时也在它的一份拷贝上（Alpine：8116 个条目、24884 行，相同）；`smoke overlay` 在索引做 lower 时全部通过；`immutable-changed`：host 在实例运行中改 `/etc/issue`，打开得到 `ESTALE`。
+- `tools/wine_smoke.sh`：dlopen 的检查（本进程和 fork 的子进程）在 `--mount /=DIR:immutable` 下再跑一遍；`statwalk` 比较加不加 `:immutable`，只有 `..` 不同：Windows 的 host 列表把 `..` 的 inode 给成目录自己的（`host_file.c`），索引给父目录的，和 Linux 一样。
+
+### 测量
+
+`tests/perf` 新增 `io.walk-image`：和 `io.walk` 同样的 2201 个条目，但树在 bench 根建好时就做好（`micro -m`），根声明为不可变（`image` 根）；`io.walk` 在运行中建树，它的根不能是不可变的，所以不受影响。
+
+`strace -c -f`，`micro io.walk-image` 在同一棵树上，整个 worker 进程：
+
+| | 2 遍（`-b 0`） | 约 10 遍（`-b 200`） | 每遍 |
+| --- | --- | --- | --- |
+| `trust` | 8164 | 22594 | 约 3600（和 io.walk 的 3617 相同） |
+| `immutable` | 3973 | 3969 | **0**（第一遍填索引：newfstatat 2214、getdents64 408、openat2 203，加上目录打开的 fstat、fcntl、close；其余是启动） |
+
+`bench.py run --matrix main`（shadow 引擎，ns/条目，原生为 1.00）：
+
+| 用例 | 之前 vmia（原生） | 之后 vmia（原生） |
+| --- | --- | --- |
+| io.walk | 1438（678），x2.12 | 1487（694），x2.14 |
+| io.walk-overlay | 1706（625），x2.73 | 1854（762），x2.43 |
+| io.small-files（ns/文件） | 25830（19420），x1.33 | 86860（83380），x1.04，这次整台机器都慢 |
+| io.walk-image | 没有这个用例；同一个 worker 在同一棵树上用 `trust`：1554 到 1629 | **678（776），x0.87**；同上用 `immutable`：680 到 715 |
+
+不可变根上的遍历比原生还快：原生每个条目要进 host 内核做路径查找和 ext4 的 stat，vmia 只剩进出和 core 的解析。默认策略没有变，cpu.* 和 start.* 抽查在噪声之内（start.static 4.36 → 4.21 ms，start.python 50.7 → 47.7 ms，cpu.fib 36.6 → 36.8 ms，cpu.dispatch 211 → 209 ms，cpu.interp 149 → 147 ms）。
