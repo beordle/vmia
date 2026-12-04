@@ -76,7 +76,7 @@ struct LinuxThread {
     unsigned session_slot;
     LinuxThread *active_next;
     LinuxSessionThread saved;
-    const LinuxSessionThread *restore_record;
+    LinuxSessionThread *restore_record;
     pthread_t worker;
     LinuxThread *retired_next;
     _Atomic int ready, release;
@@ -933,6 +933,12 @@ static int64_t guest_operation(GuestOperation op, const uint64_t args[6]) {
             memcpy((void *)(uintptr_t)args[1], &thread->guest_tls, sizeof(uint64_t));
             return 0;
         }
+        if (args[0] == LINUX_ARCH_REQ_XCOMP_PERM)
+            return native_result(syscall(SYS_arch_prctl, args[0], args[1]));
+        if (args[0] == LINUX_ARCH_GET_XCOMP_SUPP || args[0] == LINUX_ARCH_GET_XCOMP_PERM) {
+            if (!valid_memory(args[1], sizeof(uint64_t), GUEST_WRITE)) return -EFAULT;
+            return native_result(syscall(SYS_arch_prctl, args[0], (void *)(uintptr_t)args[1]));
+        }
         return -EINVAL;
 #endif
     case GUEST_OPENAT: case GUEST_FSTAT: case GUEST_STATAT: case GUEST_STATX:
@@ -981,7 +987,7 @@ static int checkpoint_guest(const char **unsupported) {
     *unsupported = checkpoint_unsupported_resources(fs);
     if (*unsupported) return -ENOTSUP;
     LinuxCheckpointState state = {0};
-    int error = linux_registers_capture(&state.registers, &state.mpx, thread->interrupted, thread->guest_tls);
+    int error = linux_registers_capture(&state.registers, &state.xsave, thread->interrupted, thread->guest_tls);
     if (error) {
         if (error == -ENOTSUP) *unsupported = "guest register state";
         return error;
@@ -997,6 +1003,7 @@ static int checkpoint_guest(const char **unsupported) {
     memcpy(state.cmdline, fs->vfs.cmdline, state.cmdline_len);
     error = linux_checkpoint_save(launch_mode->checkpoint_output, machine, &launch_mode->bundle,
                                   arena, &memory, &state);
+    linux_xsave_clear(&state.xsave);
     if (error == -ENOTSUP) *unsupported = "guest register addresses or mapping types";
     return error;
 }
@@ -1028,7 +1035,7 @@ static void stop_session(ucontext_t *frame) {
         return;
     }
     const char *capture_detail = "register state";
-    int error = linux_registers_capture(&thread->saved.registers, &thread->saved.mpx, frame, thread->guest_tls);
+    int error = linux_registers_capture(&thread->saved.registers, &thread->saved.xsave, frame, thread->guest_tls);
     if (!error) {
         capture_detail = "pending signals";
         sigset_t pending;
@@ -1081,6 +1088,7 @@ static void stop_session(ucontext_t *frame) {
     while (core->phase == SESSION_CAPTURING || core->phase == SESSION_COMMITTED)
         pthread_cond_wait(&linux_session->changed, &linux_session->gate);
     pthread_mutex_unlock(&linux_session->gate);
+    linux_xsave_clear(&thread->saved.xsave);
     pthread_mutex_lock(&process_lock);
 }
 
@@ -1094,8 +1102,9 @@ static void set_frame_result(ucontext_t *frame, int64_t result) {
 
 static void resume_guest_frame(ucontext_t *frame) {
     if (thread->restore_record) {
-        const LinuxSessionThread *saved = thread->restore_record;
-        thread->resume_error = linux_registers_resume(&saved->registers, &saved->mpx, frame);
+        LinuxSessionThread *saved = thread->restore_record;
+        thread->resume_error = linux_registers_resume(&saved->registers, &saved->xsave, frame);
+        linux_xsave_clear(&saved->xsave);
         if (thread->resume_error) return;
         thread->guest_tls = saved->registers.tls;
         thread->guest_tid = saved->tid;
@@ -1144,7 +1153,8 @@ static void resume_guest_frame(ucontext_t *frame) {
         post_thread_gate(&thread->ready, gettid());
         (void)wait_thread_gate(&thread->release);
     } else {
-        thread->resume_error = linux_registers_resume(&restored.registers, &restored.mpx, frame);
+        thread->resume_error = linux_registers_resume(&restored.registers, &restored.xsave, frame);
+        linux_xsave_clear(&restored.xsave);
         if (thread->resume_error) return;
         thread->guest_tls = restored.registers.tls;
     }
@@ -1152,6 +1162,9 @@ static void resume_guest_frame(ucontext_t *frame) {
 }
 
 static int request_resume(void) {
+    const LinuxGuestRegisters *saved = thread->restore_record ? &thread->restore_record->registers :
+        launch_mode->restore_input && !linux_session ? &restored.registers : NULL;
+    linux_xsave_prepare_thread(saved, thread->clone_frame);
     sigset_t mask;
     sigfillset(&mask);
     sigdelset(&mask, SIGSYS);

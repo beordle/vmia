@@ -197,15 +197,19 @@ def check(template, fixture, directory, mpx=False):
     if mpx:
         mpx_snapshot = directory / 'mpx'
         mpx_workers = checkpoint(vmia, mpx_snapshot, env, 'mpx')
-        data = mpx_snapshot.read_bytes()
-        assert [WORKER.unpack_from(data, DIRECTORY.size + i * WORKER.size)[-1] for i in range(2)] == [0, 1]
         for mode in ('lazy', 'eager'):
             check_restore(vmia, mpx_snapshot, env, mpx_workers.threads, mode)
         print('Linux session checkpoint: all non-default BNDREGS and BNDCSR values restored exactly')
 
     damaged = directory / 'bad-worker'
     data = bytearray(snapshot.read_bytes())
-    assert DIRECTORY.unpack_from(data)[:2] == (b'VMIASES1', 3)
+    assert DIRECTORY.unpack_from(data)[:2] == (b'VMIASES1', 4)
+    old_format = directory / 'old-format'
+    struct.pack_into('<I', data, 8, 2)
+    old_format.write_bytes(data)
+    output, errors = run([vmia, 'restore', '--session', old_format], env, code=125)
+    assert not output and b'unsupported Linux session checkpoint format version 2' in errors, (output, errors)
+    struct.pack_into('<I', data, 8, 4)
     offset, end, *_ = WORKER.unpack_from(data, DIRECTORY.size + WORKER.size)
     regions, descriptors = struct.unpack_from('<II', data, offset + 24)
     regions_start = end - descriptors * 24 - regions * REGION.size
@@ -361,14 +365,16 @@ def main():
         if not args.state_dir:
             parser.error('--mpx-unavailable requires --state-dir from an earlier --mpx run')
         directory = args.state_dir.resolve()
-        reason = (b'target CPU lacks MPX support' if args.mpx_unavailable == 'cpu' else
-                  b'target kernel has not enabled MPX XSAVE state')
+        reason = (b'target CPU lacks required components' if args.mpx_unavailable == 'cpu' else
+                  b'target kernel has not enabled required components')
         env = dict(os.environ, VMIA_HOME=str(directory / 'state'), ELFRUN_TRACE='all')
         output, errors = run([args.template.resolve(), 'restore', '--session', directory / 'mpx'], env, code=125)
         assert not output and b'[trace:' not in errors and reason in errors, (output, errors)
         print(errors.decode().strip())
         return
     if args.state_dir:
+        if args.benchmark:
+            parser.error('--state-dir is for regression runs')
         if not args.fixture:
             parser.error('--state-dir requires --fixture')
         args.state_dir.mkdir(parents=True, exist_ok=True)

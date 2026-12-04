@@ -96,17 +96,33 @@ def check_checkpoint(template, fixture, directory):
     print('Linux local checkpoint: lazy and eager workers resumed from the saved PC at the original heap address')
 
 
+def check_xsave(template, fixture, directory, feature):
+    snapshot = directory / 'xsave.snapshot'
+    env = dict(os.environ, VMIA_HOME=str(directory / 'state'))
+    vmia = bundle_fixture(template, fixture, directory, env)
+    _, out, err = run([vmia, 'checkpoint', snapshot, '--', '/bin/probe', feature], env=env)
+    assert not out and not err, (out, err)
+    for options in ([], ['--eager']):
+        _, out, err = run([vmia, 'restore', *options, snapshot], env=env)
+        assert out == f'{feature} XSAVE state restored exactly\n' and not err, (out, err)
+    print(f'Linux local checkpoint: non-default {feature} state restored exactly in both modes')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('template', type=Path)
     parser.add_argument('--fixture', type=Path, help='use a prebuilt fixture instead of invoking cc')
+    parser.add_argument('--xsave', choices=('avx512', 'amx'), help='test this x86-64 XSAVE feature on real hardware')
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix='vmia-checkpoint-') as root:
         directory = Path(root)
         fixture = args.fixture or directory / 'checkpoint-local'
         if not args.fixture:
-            build_fixture('checkpoint_local.c', fixture)
-        check_checkpoint(args.template.resolve(), fixture, directory)
+            build_fixture('checkpoint_xsave.c' if args.xsave else 'checkpoint_local.c', fixture)
+        if args.xsave:
+            check_xsave(args.template.resolve(), fixture, directory, args.xsave)
+        else:
+            check_checkpoint(args.template.resolve(), fixture, directory)
 
 
 if __name__ == '__main__':

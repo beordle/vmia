@@ -12,15 +12,22 @@ typedef AArch64GuestRegisters LinuxGuestRegisters;
 typedef X86GuestRegisters LinuxGuestRegisters;
 #endif
 
-typedef struct {
-    uint64_t bounds[4][2], csr[2]; // BNDCFGU, BNDSTATUS
-} LinuxMpxState;
+enum { LINUX_XSAVE_LIMIT = 65536 };
+enum { LINUX_ARCH_GET_XCOMP_SUPP = 0x1021, LINUX_ARCH_GET_XCOMP_PERM = 0x1022,
+       LINUX_ARCH_REQ_XCOMP_PERM = 0x1023 };
 
-bool linux_registers_has_mpx(const LinuxGuestRegisters *guest);
-int linux_registers_require_mpx(void);
-int linux_registers_capture(LinuxGuestRegisters *guest, LinuxMpxState *mpx,
+typedef struct {
+    uint64_t permissions;
+    uint32_t size, reserved;
+    unsigned char *data;
+} LinuxXsaveState;
+
+void linux_xsave_clear(LinuxXsaveState *state);
+int linux_xsave_prepare(const LinuxGuestRegisters *guest, const LinuxXsaveState *state);
+void linux_xsave_prepare_thread(const LinuxGuestRegisters *guest, const ucontext_t *parent);
+int linux_registers_capture(LinuxGuestRegisters *guest, LinuxXsaveState *state,
                             const ucontext_t *frame, uint64_t tls);
-int linux_registers_resume(const LinuxGuestRegisters *guest, const LinuxMpxState *mpx, ucontext_t *frame);
+int linux_registers_resume(const LinuxGuestRegisters *guest, const LinuxXsaveState *state, ucontext_t *frame);
 uint64_t linux_registers_sp(const LinuxGuestRegisters *guest);
 int linux_registers_clone(ucontext_t *child, const ucontext_t *parent, uint64_t stack);
 

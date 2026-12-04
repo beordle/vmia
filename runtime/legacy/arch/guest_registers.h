@@ -24,8 +24,6 @@ typedef struct {
     uint64_t fp_features;
     /* Architectural x87 and SSE fields of the FXSAVE image. */
     unsigned char fp[416];
-    unsigned char ymm_high[16][16];
-    uint32_t pkru;
 } X86GuestRegisters;
 
 #endif
