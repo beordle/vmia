@@ -1,0 +1,8 @@
+# The gVisor cases check_build's letter U runs (tests/external/README.md, section 6): the files the
+# former gvisor.common case compiled by hand, now through the real test/util, and a few more.
+bad_test:*
+brk_test:*
+clock_getres_test:*
+getrandom_test:*
+sched_yield_test:*
+sigaction_test:*

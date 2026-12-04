@@ -1,0 +1,30 @@
+# Written by tests/external/import.py. Change the pins or the rules here and re-run it;
+# never edit upstream/ by hand. The release tarball carries the generated configure script.
+component  ltp
+license    GPL-2.0-or-later COPYING
+repository https://github.com/linux-test-project/ltp
+tag        {version}
+url        https://github.com/linux-test-project/ltp/releases/download/{version}/ltp-full-{version}.tar.xz
+sha256     b9837481134fa6eabce91c2fba57d96695f81360468f83e11e6982584ad4d29d
+version    20260930
+commit     2279d708c817db657611a30c427c7d06c4360049
+imported   2026-12-03
+include    COPYING
+include    VERSION
+include    Makefile
+include    configure
+include    compile
+include    missing
+include    config.guess
+include    config.sub
+include    install-sh
+include    m4/Makefile.in
+include    include/**
+include    lib/**
+include    libs/**
+include    runtest/syscalls
+include    testcases/kernel/include/**
+include    testcases/kernel/syscalls/**
+exclude    lib/newlib_tests/**
+exclude    lib/tests/**
+tree       1b8604e3d90bd9eda1c00b6d116005a48b8f44f993e29a63c9ce56f03c8092c3
