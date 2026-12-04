@@ -170,6 +170,8 @@
     X86(prctl, 157, MMR, 0)                                                        \
     A64(prctl, 167, MMR, 0)                                                        \
     BOTH(sysinfo, 99, 179, MMR, 0)                                                 \
+    BOTH(splice, 275, 76, FD, 0)                                                   \
+    BOTH(tee, 276, 77, FD, 0)                                                      \
     X86(arch_prctl, 158, MMR, 0)                                                   \
     BOTH(set_tid_address, 218, 96, MMR, 0)                                         \
     BOTH(set_robust_list, 273, 99, MMR, 0)                                         \
