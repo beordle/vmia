@@ -1027,8 +1027,10 @@ static void stop_session(ucontext_t *frame) {
         pthread_mutex_unlock(&linux_session->gate);
         return;
     }
+    const char *capture_detail = "register state";
     int error = linux_registers_capture(&thread->saved.registers, frame, thread->guest_tls);
     if (!error) {
+        capture_detail = "pending signals";
         sigset_t pending;
         uint64_t bits;
         if (sigpending(&pending)) error = -errno;
@@ -1043,8 +1045,12 @@ static void stop_session(ucontext_t *frame) {
         memcpy(&thread->saved.mask, &frame->uc_sigmask, sizeof(thread->saved.mask));
     }
     int leader = thread->guest_tid == (uint32_t)getpid();
-    if (error) session_checkpoint_abort(core, error);
-    else (void)session_checkpoint_park(core);
+    if (error) {
+        fprintf(stderr, "vmia: checkpoint guest %ld %s: %s\n", (long)getpid(), capture_detail, strerror(-error));
+        session_checkpoint_abort(core, error);
+    } else {
+        (void)session_checkpoint_park(core);
+    }
     pthread_cond_broadcast(&linux_session->changed);
     pthread_mutex_unlock(&process_lock);
     while (core->phase == SESSION_FREEZING) {
