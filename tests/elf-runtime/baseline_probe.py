@@ -11,7 +11,7 @@ import shutil
 import subprocess
 import tempfile
 
-from baseline import PLATFORMS, atomic_write, record_report, render
+from baseline import atomic_write, record_report, render
 from go_fixtures import GO_ENV, GO_STRESS, GO_WORKLOADS, fixture_path as go_fixture_path
 from provenance import REPOSITORY, clean_revision, finished_run
 from suite import CrossOver, check_windows_isolation, check_x86_generated_code, check_x86_red_zone
@@ -272,7 +272,7 @@ def main():
     build.add_argument('--arch', action='append', required=True, choices=('x86_64', 'aarch64'))
     build.add_argument('--zig', default=os.environ.get('ZIG', 'zig'))
     probe = actions.add_parser('run', help='run probes and refresh Markdown, including failed results')
-    probe.add_argument('--platform', required=True, choices=PLATFORMS)
+    probe.add_argument('--platform', required=True, choices=TARGETS)
     probe.add_argument('--fixtures', type=lambda p: Path(p).resolve(), required=True)
     probe.add_argument('--go-fixtures', type=lambda p: Path(p).resolve(), help='also run the shared Go workloads')
     probe.add_argument('--out', type=Path, required=True)

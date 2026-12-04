@@ -80,6 +80,29 @@ python3 tests/elf-runtime/suite.py --backend macos-runtime --rootfs "$rootfs" \
 
 安装用例默认从 macOS 的 `/etc/resolv.conf` 配置客机解析器，也接受 `--dns-config`。版本随着官方发布通道变化，报告记录实际版本、脚本哈希和已安装 ELF 的哈希。
 
+## 桌面 DNS 缓存回归
+
+`net.dns-cache` 通过桌面 VMIA 的 Alpine shell 发出 UDP 和 TCP DNS 查询，使用本机的 SOCKS5 和带临时 CA 的 DoH 服务记录请求次数。用例验证实例隔离、TTL 递减与过期、`SERVFAIL` 后重试，以及断开代理后未过期的缓存仍可用、未命中时返回 `SERVFAIL`。DoH 夹具只监听回环地址，运行需要 Python 3 和 `openssl`。
+
+使用带 DoH 支持的桌面构建。macOS 需要 ARM64 Alpine tar，Linux 与 Windows 使用内嵌了对应架构 Alpine rootfs 的单文件构建。构建参数见 [桌面 SOCKS5 出口](../../README.md#instance-socks5-egress)。
+
+```sh
+# macOS ARM64
+python3 tests/elf-runtime/suite.py --backend desktop-runtime --case net.dns-cache \
+  --desktop-vmia "$vmia_mac" --desktop-rootfs "$alpine_arm64_tar" --json dns-macos.json
+
+# Linux ARM64 VMIA worker
+python3 tests/elf-runtime/suite.py --backend desktop-runtime --case net.dns-cache \
+  --desktop-vmia "$vmia_linux" --json dns-linux.json
+
+# Windows x64 via CrossOver, on Apple Silicon macOS
+python3 tests/elf-runtime/suite.py --backend desktop-runtime --case net.dns-cache \
+  --desktop-vmia "$vmia_exe" --crossover-wine "$wine" --crossover-bottle "$bottle" \
+  --json dns-windows-crossover.json
+```
+
+用 `baseline.py --record` 导入报告。上述三份报告分别归入 `macos-arm64`、`linux-worker-aarch64` 和 `windows-crossover`。Windows 报告的 `windows_runner` 为 `CrossOver desktop`。
+
 ## Claude Code 交互启动基准
 
 `claude_startup.py` 为每次启动创建同等大小的空项目、独立配置和同尺寸 PTY。计时从启动进程开始，分别记首个输出、提示符和界面回显未提交的测试文字。测试凭据只指向回环端点。对照两份同版本的原版二进制，客机一侧用 macOS worker。
@@ -133,6 +156,7 @@ python3 tests/elf-runtime/suite.py --backend macos-runtime --rootfs "$rootfs" \
 | `loader.static-entry`、`loader.static-pie` | 无解释器的静态 ELF 直接进入 `_start`。检查初始栈、`AT_ENTRY`、`AT_PAGESZ`、BSS、`EFAULT` 和 `ENOSYS`。参数 `ok` 时检查输出和退出码 23，错误参数返回 71 | ARM64 Linux 原生对照。PIE 同时接入新版 macOS worker |
 | `loader.vdso` | 从 `AT_SYSINFO_EHDR` 定位 ELF，按 Linux 符号版本解析 vDSO，校验时钟、分辨率、非法 clock ID，以及与原始 syscall 的时间范围一致性。x86-64 额外检查 `__vdso_time` | macOS ARM64 worker、macOS Rosetta smoke、Windows x86-64 worker（含 CrossOver）和 Linux 原生对照 |
 | `net.tcp-http` | 在 IPv4 和 IPv6 回环上交换 HTTP，检查阻塞与非阻塞连接、拒绝连接、`SO_ERROR` 读取后清除、FD 标志、`epoll` 和双向半关闭 | macOS、CrossOver Windows 执行引擎和 Linux 原生对照 |
+| `net.dns-cache` | 同一实例的 UDP 和 TCP 查询只触发一次 DoH。不同实例独立查询，TTL 到期重查，`SERVFAIL` 不入缓存。断代理后未命中返回 `SERVFAIL` | macOS ARM64、Linux ARM64 worker（容器）、Windows x64 · CrossOver，均通过 |
 | `node.http-aarch64`、`node.http-x86-64` | 原版 Alpine Node 监听回环地址的临时端口，使用自身 HTTP 客户端校验状态码、头和正文 `42`，再关闭服务器并以状态 0 退出 | ARM64 macOS 与 Linux，x86-64 CrossOver Windows 执行引擎 |
 | `python.eval`、`python.script`、`python.stdlib` | 原版 Alpine CPython 求值、按文件路径执行、从 stdin 执行并检查标准库、原生扩展和线程 | macOS、CrossOver Windows 执行引擎和 Linux 对照 |
 | `cli.rg` | 两线程递归搜索、glob、行号、PCRE2 与文件映射、无匹配退出码 | macOS、CrossOver Windows 执行引擎和 Linux 对照 |

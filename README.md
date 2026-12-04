@@ -82,7 +82,7 @@ VMIA_PROXY=socks5h://127.0.0.1:1080 ./vmia shell apk update
 
 On Windows PowerShell, set `$env:VMIA_PROXY = 'socks5h://127.0.0.1:1080'` before running `./vmia.exe shell apk update`.
 
-The guest resolver uses UDP or TCP at `127.0.0.53:53`. VMIA sends queries as certificate-verified HTTPS requests to `https://1.1.1.1/dns-query`. The instance denies direct DNS on ports 53 and 853 and denies non-loopback UDP. Loopback connections stay local. If the proxy is unavailable, DNS returns `SERVFAIL` and outbound TCP fails. There is no fallback to direct connections or the host resolver.
+The guest resolver uses UDP or TCP at `127.0.0.53:53`. Both transports share an in-memory cache for that VMIA instance. Cached replies expire by TTL and `SERVFAIL` is never cached. VMIA sends cache misses as certificate-verified HTTPS requests to `https://1.1.1.1/dns-query`. The instance denies direct DNS on ports 53 and 853 and denies non-loopback UDP. Loopback connections stay local. If the proxy is unavailable, unexpired cached answers can still be used, DNS cache misses return `SERVFAIL`, and outbound TCP fails. There is no fallback to direct connections or the host resolver.
 
 For a private DoH resolver or interoperability testing, set `VMIA_DOH_URL` to a numeric HTTPS URL and optionally set `VMIA_DOH_CA_FILE` to a trusted PEM CA file on the host. The proxy itself must already be reachable using the configured IP address.
 

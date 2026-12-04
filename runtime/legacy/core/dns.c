@@ -1,4 +1,7 @@
 #define _DARWIN_C_SOURCE
+#ifdef __linux__
+#define _GNU_SOURCE
+#endif
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
@@ -22,6 +25,7 @@ typedef int DnsLength;
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 typedef int DnsSocket;
 typedef socklen_t DnsLength;
@@ -105,7 +109,24 @@ void vmia_dns_stop(VmiaDns *service) { (void)service; }
 #else
 #include <curl/curl.h>
 
-enum { DNS_MAX = 65535, DNS_TIMEOUT_MS = 2200 };
+enum {
+    DNS_MAX = 65535, DNS_TIMEOUT_MS = 2200, DNS_HEADER = 12,
+    DNS_CACHE_SLOTS = 256, DNS_CACHE_REPLY_MAX = 4096,
+    DNS_QUESTION_MAX = DNS_HEADER + 255 + 4, DNS_OPT_SIZE = 11,
+    DNS_CACHE_QUERY_MAX = DNS_QUESTION_MAX + DNS_OPT_SIZE,
+    DNS_SOA = 6, DNS_SIG = 24, DNS_OPT = 41, DNS_TKEY = 249, DNS_TSIG = 250,
+};
+
+typedef struct {
+    uint64_t stored_ms;
+    uint32_t ttl;
+    uint16_t query_size, reply_size;
+    unsigned char packets[];
+} DnsCacheEntry;
+
+typedef struct {
+    DnsCacheEntry *entries[DNS_CACHE_SLOTS];
+} DnsCache;
 
 struct VmiaDns {
     DnsSocket udp, tcp;
@@ -159,6 +180,7 @@ static int numeric_endpoint(const char *endpoint) {
 typedef struct {
     unsigned char *bytes;
     size_t size;
+    uint32_t age, max_age;
 } DnsBody;
 
 static size_t dns_body(char *bytes, size_t unit, size_t count, void *context) {
@@ -167,6 +189,59 @@ static size_t dns_body(char *bytes, size_t unit, size_t count, void *context) {
     size_t length = unit * count;
     memcpy(body->bytes + body->size, bytes, length);
     body->size += length;
+    return length;
+}
+
+static unsigned char ascii_lower(unsigned char byte) {
+    return byte >= 'A' && byte <= 'Z' ? byte + ('a' - 'A') : byte;
+}
+
+static int header_prefix(const char *line, size_t length, const char *prefix) {
+    for (; *prefix; ++prefix, ++line, --length)
+        if (!length || ascii_lower((unsigned char)*line) != (unsigned char)*prefix) return 0;
+    return 1;
+}
+
+static uint32_t header_seconds(const char *at, const char *end, uint32_t fallback) {
+    while (at < end && (*at == ' ' || *at == '\t')) ++at;
+    int quoted = at < end && *at == '"';
+    at += quoted;
+    if (at == end || *at < '0' || *at > '9') return fallback;
+    uint64_t seconds = 0;
+    while (at < end && *at >= '0' && *at <= '9') {
+        seconds = seconds * 10 + (unsigned)(*at++ - '0');
+        if (seconds > UINT32_MAX) return UINT32_MAX;
+    }
+    if (quoted && (at == end || *at++ != '"')) return fallback;
+    while (at < end && (*at == ' ' || *at == '\t' || *at == '\r' || *at == '\n')) ++at;
+    return at == end ? (uint32_t)seconds : fallback;
+}
+
+static size_t dns_headers(char *line, size_t unit, size_t count, void *context) {
+    DnsBody *body = context;
+    size_t length = unit * count;
+    const char *end = line + length;
+    if (header_prefix(line, length, "http/")) {
+        body->age = 0;
+        body->max_age = UINT32_MAX;
+    } else if (header_prefix(line, length, "age:")) {
+        uint32_t age = header_seconds(line + 4, end, UINT32_MAX);
+        if (age > body->age) body->age = age;
+    } else if (header_prefix(line, length, "cache-control:")) {
+        const char *at = line + 14;
+        while (at < end) {
+            while (at < end && (*at == ' ' || *at == '\t')) ++at;
+            const char *next = memchr(at, ',', (size_t)(end - at));
+            if (!next) next = end;
+            size_t size = (size_t)(next - at);
+            if (header_prefix(at, size, "no-store") || header_prefix(at, size, "no-cache")) body->max_age = 0;
+            if (header_prefix(at, size, "max-age=")) {
+                uint32_t age = header_seconds(at + 8, next, 0);
+                if (age < body->max_age) body->max_age = age;
+            }
+            at = next < end ? next + 1 : end;
+        }
+    }
     return length;
 }
 
@@ -180,6 +255,147 @@ static size_t question_end(const unsigned char *query, size_t size) {
     return n <= size - 5 && !query[n] ? n + 5 : 0;
 }
 
+static uint16_t dns_u16(const unsigned char *at) {
+    return (uint16_t)(at[0] << 8 | at[1]);
+}
+
+static uint32_t dns_u32(const unsigned char *at) {
+    return (uint32_t)dns_u16(at) << 16 | dns_u16(at + 2);
+}
+
+static void dns_put_u32(unsigned char *at, uint32_t value) {
+    for (unsigned i = 0; i < 4; ++i) at[i] = (unsigned char)(value >> (24 - 8 * i));
+}
+
+static uint64_t dns_now_ms(void) {
+#ifdef _WIN32
+    return GetTickCount64();
+#else
+    struct timespec now;
+#ifdef CLOCK_BOOTTIME
+    clock_gettime(CLOCK_BOOTTIME, &now);
+#else
+    clock_gettime(CLOCK_MONOTONIC, &now);
+#endif
+    return (uint64_t)now.tv_sec * 1000 + (unsigned long)now.tv_nsec / 1000000;
+#endif
+}
+
+static DnsCacheEntry **cache_slot(DnsCache *cache, const unsigned char *query, size_t length, size_t question,
+                                  unsigned char key[DNS_CACHE_QUERY_MAX]) {
+    if (question > DNS_QUESTION_MAX || length > DNS_CACHE_QUERY_MAX || dns_u16(query + 6) || dns_u16(query + 8))
+        return NULL;
+    // Transaction-specific EDNS options and signed queries go straight upstream.
+    unsigned additional = dns_u16(query + 10);
+    if (additional ? additional != 1 || length != question + DNS_OPT_SIZE || query[question] ||
+                     dns_u16(query + question + 1) != DNS_OPT || dns_u16(query + question + 9) : length != question)
+        return NULL;
+    memcpy(key, query, length);
+    for (size_t at = DNS_HEADER; key[at];) {
+        size_t label = key[at++];
+        for (size_t end = at + label; at < end; ++at) key[at] = ascii_lower(key[at]);
+    }
+    uint32_t hash = 2166136261u;
+    for (size_t i = 2; i < length; ++i) hash = (hash ^ key[i]) * 16777619u;
+    return &cache->entries[hash % DNS_CACHE_SLOTS];
+}
+
+static int skip_name(const unsigned char *packet, size_t limit, size_t *offset) {
+    while (*offset < limit) {
+        size_t label = packet[(*offset)++];
+        if (!label) return 1;
+        if ((label & 0xc0) == 0xc0) {
+            if (*offset == limit) break;
+            size_t target = ((label & 0x3f) << 8) | packet[*offset];
+            size_t pointer = *offset - 1;
+            ++*offset;
+            return target >= DNS_HEADER && target < pointer;
+        }
+        if (label > 63 || label > limit - *offset) break;
+        *offset += label;
+    }
+    return 0;
+}
+
+static int reply_ttls(unsigned char *packet, size_t size, size_t question, uint64_t age,
+                      int rewrite, uint32_t *lifetime) {
+    unsigned code = packet[3] & 0xf;
+    if ((packet[2] & 0x7a) || (code != 0 && code != 3)) return 0;
+    unsigned wanted = dns_u16(packet + question - 4);
+    unsigned answers = dns_u16(packet + 6);
+    unsigned authority_end = answers + dns_u16(packet + 8);
+    unsigned records = authority_end + dns_u16(packet + 10);
+    int has_answer = 0, has_soa = 0, has_opt = 0, cacheable = 1;
+    uint32_t shortest = UINT32_MAX;
+    size_t at = question;
+    for (unsigned i = 0; i < records; ++i) {
+        size_t owner = at;
+        if (!skip_name(packet, size, &at) || size - at < 10) return 0;
+        unsigned type = dns_u16(packet + at);
+        unsigned char *ttl_field = packet + at + 4;
+        uint32_t ttl = dns_u32(ttl_field);
+        size_t data = at + 10;
+        at = data + dns_u16(packet + at + 8);
+        if (at > size) return 0;
+        if (type == DNS_OPT) {
+            if (i < authority_end || packet[owner] || has_opt || ttl >> 16) return 0;
+            has_opt = 1;
+            if (at != data) cacheable = 0;
+            continue;
+        }
+        if (type == DNS_TSIG || type == DNS_TKEY || (type == DNS_SIG && i >= authority_end)) return 0;
+        if (i < answers && (wanted == type || wanted == 255) && code == 0) has_answer = 1;
+        if (!has_answer && type == DNS_SOA && i >= answers && i < authority_end) {
+            if (!skip_name(packet, at, &data) || !skip_name(packet, at, &data) || at - data != 20) return 0;
+            uint32_t minimum = dns_u32(packet + at - 4);
+            if (ttl > minimum) ttl = minimum;
+            has_soa = 1;
+        }
+        ttl = ttl <= INT32_MAX && ttl > age ? ttl - (uint32_t)age : 0;
+        if (rewrite) dns_put_u32(ttl_field, ttl);
+        if (ttl < shortest) shortest = ttl;
+    }
+    if (at != size) return 0;
+    *lifetime = cacheable && (has_answer || has_soa) && shortest != UINT32_MAX ? shortest : 0;
+    return 1;
+}
+
+static uint32_t age_reply(unsigned char *packet, size_t size, size_t question, uint64_t age) {
+    uint32_t ttl = 0;
+    // Check the entire reply before altering any records, including SOA and authentication records.
+    if (reply_ttls(packet, size, question, age, 0, &ttl)) reply_ttls(packet, size, question, age, 1, &ttl);
+    return ttl;
+}
+
+static void cache_store(DnsCacheEntry **slot, const unsigned char *key, size_t length, const DnsBody *body,
+                        uint32_t ttl) {
+    if (!slot || !ttl || body->size > DNS_CACHE_REPLY_MAX || body->max_age <= body->age) return;
+    DnsCacheEntry *entry = malloc(sizeof(*entry) + length + body->size);
+    if (!entry) return;
+    uint32_t http_ttl = body->max_age - body->age;
+    *entry = (DnsCacheEntry){.stored_ms = dns_now_ms(), .ttl = ttl < http_ttl ? ttl : http_ttl,
+                            .query_size = (uint16_t)length, .reply_size = (uint16_t)body->size};
+    memcpy(entry->packets, key, length);
+    memcpy(entry->packets + length, body->bytes, body->size);
+    free(*slot);
+    *slot = entry;
+}
+
+static size_t cache_read(DnsCacheEntry **slot, const unsigned char *key, size_t length, size_t question,
+                         unsigned char *reply) {
+    DnsCacheEntry *entry = slot ? *slot : NULL;
+    if (!entry) return 0;
+    uint64_t age = (dns_now_ms() - entry->stored_ms) / 1000;
+    if (age >= entry->ttl) {
+        free(entry);
+        *slot = NULL;
+        return 0;
+    }
+    if (length != entry->query_size || memcmp(entry->packets + 2, key + 2, length - 2)) return 0;
+    memcpy(reply, entry->packets + length, entry->reply_size);
+    return age_reply(reply, entry->reply_size, question, age) ? entry->reply_size : 0;
+}
+
 static size_t local_reply(const unsigned char *query, unsigned char *reply, size_t question,
                           unsigned char flags, unsigned char code) {
     memcpy(reply, query, question);
@@ -189,20 +405,33 @@ static size_t local_reply(const unsigned char *query, unsigned char *reply, size
     return question;
 }
 
-static size_t resolve(CURL *curl, const unsigned char *query, size_t length,
+static size_t client_reply(const unsigned char *query, unsigned char *reply, size_t question, size_t size, int udp) {
+    if (udp && size > 512) return local_reply(query, reply, question, 2, 0);
+    reply[0] = query[0];
+    reply[1] = query[1];
+    memcpy(reply + DNS_HEADER, query + DNS_HEADER, question - DNS_HEADER);
+    return size;
+}
+
+static size_t resolve(CURL *curl, DnsCache *cache, const unsigned char *query, size_t length,
                       unsigned char *reply, int udp) {
     size_t question = question_end(query, length);
     if (!question) return 0;
+    unsigned char key[DNS_CACHE_QUERY_MAX];
+    DnsCacheEntry **slot = cache_slot(cache, query, length, question, key);
+    size_t cached = cache_read(slot, key, length, question, reply);
+    if (cached) return client_reply(query, reply, question, cached, udp);
     if (!curl) return local_reply(query, reply, question, 0, 2);
     unsigned char wire[DNS_MAX];
     memcpy(wire, query, length);
     wire[0] = wire[1] = 0;
-    DnsBody body = {reply, 0};
+    DnsBody body = {.bytes = reply, .max_age = UINT32_MAX};
     long status = 0;
     char *content = NULL;
     if (curl_easy_setopt(curl, CURLOPT_POSTFIELDS, wire) ||
         curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, (long)length) ||
         curl_easy_setopt(curl, CURLOPT_WRITEDATA, &body) ||
+        curl_easy_setopt(curl, CURLOPT_HEADERDATA, &body) ||
         curl_easy_perform(curl) ||
         curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status) ||
         curl_easy_getinfo(curl, CURLINFO_CONTENT_TYPE, &content) ||
@@ -210,10 +439,11 @@ static size_t resolve(CURL *curl, const unsigned char *query, size_t length,
         body.size < question || reply[0] || reply[1] || !(reply[2] & 0x80) ||
         reply[4] || reply[5] != 1 || memcmp(reply + 12, query + 12, question - 12))
         return local_reply(query, reply, question, 0, 2);
-    if (udp && body.size > 512) return local_reply(query, reply, question, 2, 0);
-    reply[0] = query[0];
-    reply[1] = query[1];
-    return body.size;
+    if (slot || body.age) {
+        uint32_t ttl = age_reply(reply, body.size, question, body.age);
+        cache_store(slot, key, length, &body, ttl);
+    }
+    return client_reply(query, reply, question, body.size, udp);
 }
 
 static int transfer(DnsSocket socket, unsigned char *bytes, size_t length, int writing) {
@@ -227,7 +457,7 @@ static int transfer(DnsSocket socket, unsigned char *bytes, size_t length, int w
     return 0;
 }
 
-static void serve_tcp(DnsSocket client, CURL *curl, unsigned char *query, unsigned char *reply) {
+static void serve_tcp(DnsSocket client, CURL *curl, DnsCache *cache, unsigned char *query, unsigned char *reply) {
 #ifdef _WIN32
     DWORD timeout = DNS_TIMEOUT_MS;
 #else
@@ -243,7 +473,7 @@ static void serve_tcp(DnsSocket client, CURL *curl, unsigned char *query, unsign
     if (!transfer(client, size, sizeof(size), 0)) {
         unsigned length = ((unsigned)size[0] << 8) | size[1];
         if (!transfer(client, query, length, 0)) {
-            size_t written = resolve(curl, query, length, reply, 0);
+            size_t written = resolve(curl, cache, query, length, reply, 0);
             size[0] = (unsigned char)(written >> 8);
             size[1] = (unsigned char)written;
             if (written && !transfer(client, size, sizeof(size), 1)) transfer(client, reply, written, 1);
@@ -291,7 +521,8 @@ static CURL *dns_transport(const VmiaDns *service, struct curl_slist **headers) 
         curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L) ||
         curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, (long)DNS_TIMEOUT_MS) ||
         curl_easy_setopt(curl, CURLOPT_HTTPHEADER, *headers) ||
-        curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, dns_body)) {
+        curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, dns_body) ||
+        curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, dns_headers)) {
         curl_easy_cleanup(curl);
         return NULL;
     }
@@ -302,6 +533,7 @@ static void serve(VmiaDns *service) {
     int initialized = curl_global_init(CURL_GLOBAL_DEFAULT) == CURLE_OK;
     struct curl_slist *headers = NULL;
     CURL *curl = initialized ? dns_transport(service, &headers) : NULL;
+    DnsCache cache = {0};
     unsigned char query[DNS_MAX], reply[DNS_MAX];
     while (1) {
         fd_set reads;
@@ -326,15 +558,16 @@ static void serve(VmiaDns *service) {
             DnsLength size = sizeof(peer);
             int length = recvfrom(service->udp, (char *)query, sizeof(query), 0, (struct sockaddr *)&peer, &size);
             if (length > 0) {
-                size_t written = resolve(curl, query, (size_t)length, reply, 1);
+                size_t written = resolve(curl, &cache, query, (size_t)length, reply, 1);
                 if (written) sendto(service->udp, (const char *)reply, (int)written, 0, (struct sockaddr *)&peer, size);
             }
         }
         if (FD_ISSET(service->tcp, &reads)) {
             DnsSocket client = accept(service->tcp, NULL, NULL);
-            if (client != DNS_INVALID) serve_tcp(client, curl, query, reply);
+            if (client != DNS_INVALID) serve_tcp(client, curl, &cache, query, reply);
         }
     }
+    for (size_t i = 0; i < DNS_CACHE_SLOTS; ++i) free(cache.entries[i]);
     if (curl) curl_easy_cleanup(curl);
     if (headers) curl_slist_free_all(headers);
     if (initialized) curl_global_cleanup();
