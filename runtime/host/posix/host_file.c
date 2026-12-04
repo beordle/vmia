@@ -39,16 +39,14 @@ typedef struct {
     KernelObjects *objects;
     KernelObjectId poll_id;
     KernelHostReadySource readiness;
-    // A directory's listing (core/fs/listing.h), from the first getdents on. Its positions are
-    // the host's: getdents64's d_off on Linux, telldir cookies elsewhere.
+    // A directory's listing (core/fs/listing.h), from the first getdents on.
     KernelListing listing;
     int listing_started;
 #ifndef __linux__
-    // The host's stream of entries, and one read but not yet given out (it did not fit).
     DIR *entries;
-    struct dirent pending;
-    long pending_next;
-    int has_pending;
+    int64_t entry_position, entries_seen;
+    long *entry_checkpoints;
+    size_t checkpoint_count, checkpoint_capacity;
 #endif
     // Linux: which terminal it is (file_terminal), once looked at.
     int terminal_known, master;
@@ -151,7 +149,30 @@ static int listing_seek(void *object, int64_t cookie) {
     return lseek(((HostFile *)object)->fd, (off_t)cookie, SEEK_SET) < 0 ? (int)result_of(-1) : 0;
 }
 #else
-// readdir's entries, with the telldir cookie after each as d_off.
+// Darwin's telldir allocates a bookmark in libc. Keep one every 128 entries and
+// use entry positions as guest cookies. A seek replays at most one interval.
+enum {
+    DIR_CHECKPOINT_INTERVAL = 128,
+    DIR_MAX_RECORD = (19 + sizeof(((struct dirent *)0)->d_name) + 7) & ~7,
+};
+_Static_assert(DIR_MAX_RECORD <= KERNEL_LISTING_BATCH, "a directory record must fit in a batch");
+
+static int listing_checkpoint(HostFile *file) {
+    size_t index = (size_t)(file->entry_position / DIR_CHECKPOINT_INTERVAL);
+    if (index < file->checkpoint_count) return 0;
+    if (file->checkpoint_count == file->checkpoint_capacity) {
+        size_t capacity = file->checkpoint_capacity ? file->checkpoint_capacity * 2 : 4;
+        long *checkpoints = realloc(file->entry_checkpoints, capacity * sizeof(*checkpoints));
+        if (!checkpoints) return -LINUX_ENOMEM;
+        file->entry_checkpoints = checkpoints;
+        file->checkpoint_capacity = capacity;
+    }
+    long bookmark = telldir(file->entries);
+    if (bookmark < 0) return -LINUX_ENOMEM;
+    file->entry_checkpoints[file->checkpoint_count++] = bookmark;
+    return 0;
+}
+
 static int64_t listing_read_entries(void *object, void *buffer, size_t cap) {
     HostFile *file = object;
     if (!file->entries) {
@@ -165,36 +186,53 @@ static int64_t listing_read_entries(void *object, void *buffer, size_t cap) {
         rewinddir(file->entries);
     }
     size_t used = 0;
-    for (;;) {
-        if (!file->has_pending) {
-            errno = 0;
-            struct dirent *entry = readdir(file->entries);
-            if (!entry) {
-                if (errno) return used ? (int64_t)used : result_of(-1);
+    // Leave enough space before advancing the host stream so no record needs
+    // to be copied into a separate read-ahead slot.
+    while (cap - used >= DIR_MAX_RECORD) {
+        if (file->entry_position % DIR_CHECKPOINT_INTERVAL == 0) {
+            int error = listing_checkpoint(file);
+            if (error) {
+                if (!used) return error;
                 break;
             }
-            file->pending = *entry;
-            file->pending_next = telldir(file->entries);
-            file->has_pending = 1;
         }
-        size_t size = kernel_dirent64((unsigned char *)buffer + used, cap - used, (uint64_t)file->pending.d_ino,
-                                      file->pending_next, file->pending.d_type, file->pending.d_name);
-        if (!size) {
-            if (!used) return -LINUX_EINVAL;
+        errno = 0;
+        struct dirent *entry = readdir(file->entries);
+        if (!entry) {
+            if (errno && !used) return result_of(-1);
             break;
         }
-        used += size;
-        file->has_pending = 0;
+        ++file->entry_position;
+        used += kernel_dirent64((unsigned char *)buffer + used, cap - used, (uint64_t)entry->d_ino,
+                                file->entry_position, entry->d_type, entry->d_name);
     }
+    if (file->entries_seen < file->entry_position) file->entries_seen = file->entry_position;
     return (int64_t)used;
 }
 
 static int listing_seek(void *object, int64_t cookie) {
     HostFile *file = object;
-    file->has_pending = 0;
-    if (!file->entries) return 0; // the first read starts at the beginning
-    if (cookie == 0) rewinddir(file->entries);
-    else seekdir(file->entries, (long)cookie);
+    if (!cookie) {
+        if (file->entries) rewinddir(file->entries);
+        file->checkpoint_count = 0;
+        file->entries_seen = file->entry_position = 0;
+        return 0;
+    }
+    if (cookie > file->entries_seen) return -LINUX_EINVAL;
+    if (cookie == file->entry_position) return 0;
+    size_t index = (size_t)(cookie / DIR_CHECKPOINT_INTERVAL);
+    // The last entry can end at a checkpoint that has yet to be recorded.
+    if (index == file->checkpoint_count) --index;
+    long previous = telldir(file->entries);
+    if (previous < 0) return -LINUX_ENOMEM;
+    seekdir(file->entries, file->entry_checkpoints[index]);
+    for (int64_t position = (int64_t)index * DIR_CHECKPOINT_INTERVAL; position < cookie; ++position) {
+        if (!readdir(file->entries)) {
+            seekdir(file->entries, previous);
+            return -LINUX_EINVAL;
+        }
+    }
+    file->entry_position = cookie;
     return 0;
 }
 #endif
@@ -211,7 +249,17 @@ static const KernelListingSource listing_source = {
 static int64_t file_lseek(void *object, int64_t offset, int whence) {
     HostFile *file = object;
     // A directory: positions are those getdents gave out.
-    if (file->listing_started) return kernel_listing_seek(&file->listing, &listing_source, file, offset, whence);
+    if (file->listing_started) {
+#ifdef __linux__
+        return kernel_listing_seek(&file->listing, &listing_source, file, offset, whence);
+#else
+        // An invalid guest cookie must leave the buffered entries available.
+        KernelListing listing = file->listing;
+        int64_t result = kernel_listing_seek(&listing, &listing_source, file, offset, whence);
+        if (result >= 0) file->listing = listing;
+        return result;
+#endif
+    }
     if (whence > SEEK_END) return -LINUX_EINVAL; // SEEK_DATA and SEEK_HOLE
     int64_t result = result_of(lseek(file->fd, (off_t)offset, whence));
 #ifdef __linux__
@@ -706,6 +754,7 @@ static void file_close(void *object) {
     kernel_listing_release(&file->listing);
 #ifndef __linux__
     if (file->entries) closedir(file->entries);
+    free(file->entry_checkpoints);
 #endif
     close(file->fd);
     kernel_object_put(file->objects, file->poll_id);

@@ -21,7 +21,8 @@ from suite import check_x86_static, clean_environment, clean_instances, expect, 
 
 
 FIXTURES = Path(__file__).resolve().parent / 'fixtures'
-WINE_EVENTLOG = 'wine.eventlog'
+WINE_CHECKS = {'wine.cmd': 'cmd', 'wine.eventlog': 'eventlog'}
+DIRECTORY_COOKIES = 'fs.directory-cookies'
 TARGETS = {
     'linux-native-x86_64': ('Linux', 'x86_64', 'x86_64'),
     'linux-native-aarch64': ('Linux', 'aarch64', 'aarch64'),
@@ -67,6 +68,8 @@ COMMON = {
     'objects.scm-event': Case(SCOPE, ('--event-rights',), suffix=b'DONE\n', freestanding=False),
     'objects.scm-epoll': Case(SCOPE, ('--epoll-rights',), suffix=b'DONE\n', freestanding=False),
 }
+DIRECTORY = Case(FIXTURES / 'directory_cookies.c', freestanding=False,
+                 stdout=b'getdents64 cookies, shared position and rewind OK\n')
 SERIAL = {
     'devices.serial-pty': Case(FIXTURES / 'serial_port.c', freestanding=False,
                                stdout=b'host serial PTY round trip and hangup OK\n'),
@@ -102,6 +105,7 @@ def elf_path(directory, architecture, case):
 
 def build_fixtures(directory, architecture, zig):
     cases = {case.source: case for case in (*cases_for(architecture).values(), *SERIAL.values())}
+    cases[DIRECTORY.source] = DIRECTORY
     for source, case in cases.items():
         output = elf_path(directory, architecture, case)
         output.parent.mkdir(parents=True, exist_ok=True)
@@ -152,6 +156,22 @@ def run_macos_instance_probe(launcher, binary, case, environment):
             clean_instances(supervisors)
 
 
+def check_directory_cookies(args, binary, case):
+    with tempfile.TemporaryDirectory(prefix='baseline-directory-') as temporary:
+        base = Path(temporary)
+        entries = base / 'entries'
+        entries.mkdir()
+        for index in range(400):
+            (entries / (f'{index:03}-' + 'x' * 60)).touch()
+        if args.platform.startswith('macos-'):
+            shutil.copy2(binary, base / binary.name)
+            command = [args.worker, 'run', '--rootfs', base, '/' + binary.name, '/entries']
+        else:
+            command = [*command_for(args, binary, case), entries]
+        expect(run(command, environment=clean_environment(), timeout=case.timeout,
+                   start_new_session=True), 0, case.stdout)
+
+
 def check_case(args, name, case, binary):
     command = command_for(args, binary, case)
     if name == 'loader.static-pie' and TARGETS[args.platform][2] == 'x86_64':
@@ -200,6 +220,8 @@ def run_probes(args):
 
     starting_revision = clean_revision()
     cases = cases_for(architecture)
+    if args.platform in (*NATIVE, 'linux-worker-x86_64', 'macos-arm64', 'macos-rosetta'):
+        cases[DIRECTORY_COOKIES] = DIRECTORY
     if args.platform in (*NATIVE, 'macos-arm64'):
         cases['devices.serial-pty'] = SERIAL['devices.serial-pty']
         if args.serial_loopback:
@@ -229,20 +251,20 @@ def run_probes(args):
     isolated = args.platform in ('windows-x64', 'windows-arm64')
     # The Rosetta worker has its own, smaller syscall surface. Report the unprobed cases as unknown.
     selected = ('loader.static-pie', 'loader.vdso', 'memory.red-zone-x86-64', 'rewrite.generated-code',
-                'signal.cross-process-thread') \
+                'signal.cross-process-thread', DIRECTORY_COOKIES) \
         if args.platform == 'macos-rosetta' else tuple(cases)
     if isolated:
         selected += ('isolation.host-boundary',)
     if args.wine_rootfs:
         if args.platform != 'macos-rosetta' or not args.vmia:
             raise ValueError('--wine-rootfs requires --platform macos-rosetta and --vmia')
-        selected += (WINE_EVENTLOG,)
+        selected += tuple(WINE_CHECKS)
     selected = tuple(dict.fromkeys(args.case or selected))
     available = set(cases)
     if isolated:
         available.add('isolation.host-boundary')
     if args.wine_rootfs:
-        available.add(WINE_EVENTLOG)
+        available.update(WINE_CHECKS)
     unsupported = set(selected) - available
     if unsupported:
         raise ValueError(f'{args.platform}: no probe for {", ".join(sorted(unsupported))}')
@@ -257,16 +279,18 @@ def run_probes(args):
             if name == 'isolation.host-boundary':
                 with tempfile.TemporaryDirectory() as temporary:
                     check_windows_isolation(args.worker, temporary)
-            elif name == WINE_EVENTLOG:
+            elif name in WINE_CHECKS:
                 result = run([sys.executable, FIXTURES.parent / 'macos_x64_wine.py', args.worker,
-                              args.wine_rootfs, '--vmia', args.vmia, '--check', 'eventlog'], timeout=185)
+                              args.wine_rootfs, '--vmia', args.vmia, '--check', WINE_CHECKS[name]], timeout=185)
                 expect(result, 0)
                 row['detail'] = result.stdout.decode(errors='replace').strip()
             else:
                 case = cases[name]
                 binary = binary_for(name)
                 row['fixture_sha256'] = file_sha256(binary)
-                if name == 'devices.serial-pty':
+                if name == DIRECTORY_COOKIES:
+                    check_directory_cookies(args, binary, case)
+                elif name == 'devices.serial-pty':
                     check_serial_pty(args.worker if args.platform == 'macos-arm64' else None,
                                      binary, clean_environment(), case.stdout)
                 elif name == 'devices.serial-pair':
