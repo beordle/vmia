@@ -11,6 +11,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
@@ -128,6 +129,7 @@ static int can_epoll(GuestFdResource resource) {
 typedef struct {
     int read, write;
     pid_t owner;
+    _Atomic int dirty;
 } WakePipe;
 
 static pthread_key_t wake_key;
@@ -170,14 +172,23 @@ static WakePipe *wake_pipe(void) {
 
 static void wake_up(void *context, uint32_t events) {
     (void)events;
+    WakePipe *wake = context;
     char byte = 1;
-    ssize_t written = write(((WakePipe *)context)->write, &byte, 1);
-    (void)written; // a full pipe already wakes the waiter
+    ssize_t written;
+    do written = write(wake->write, &byte, 1);
+    while (written < 0 && errno == EINTR);
+    // Publish after the write so a drain racing with a late callback cannot
+    // leave an unread byte behind with a clean flag.
+    if (written > 0 || (written < 0 && errno == EAGAIN))
+        atomic_store_explicit(&wake->dirty, 1, memory_order_release);
 }
 
-static void drain(int fd) {
+static void drain(WakePipe *wake) {
+    if (!atomic_exchange_explicit(&wake->dirty, 0, memory_order_acquire)) return;
     char bytes[64];
-    while (read(fd, bytes, sizeof(bytes)) > 0) {}
+    ssize_t count;
+    do count = read(wake->read, bytes, sizeof(bytes));
+    while (count > 0 || (count < 0 && errno == EINTR));
 }
 
 static void set_wake_callback(KernelThreadBlocker *blocker, KernelWakeCallback callback, void *context,
@@ -198,7 +209,7 @@ static void sleep_briefly(KernelThreadBlocker *blocker, int64_t deadline_ns) {
 
 // KernelHostPollOps.wait_native. The callback goes on the blocker before it is looked at, so a
 // wake-up after that writes to the pipe; one before it left the blocker signaled.
-static void wait_native(const KernelHostWait *waits, size_t count, KernelThreadBlocker *blocker, int64_t deadline_ns) {
+static void wait_native(KernelHostWait *waits, size_t count, KernelThreadBlocker *blocker, int64_t deadline_ns) {
     WakePipe *wake = wake_pipe();
     struct pollfd local[33];
     struct pollfd *entries = count < 33 ? local : malloc((count + 1) * sizeof(*entries));
@@ -211,7 +222,7 @@ static void wait_native(const KernelHostWait *waits, size_t count, KernelThreadB
     for (size_t i = 0; i < count; ++i)
         entries[i + 1] = (struct pollfd){.fd = host_fd(&waits[i].resource),
                                          .events = (short)(waits[i].events & POLL_SHARED)};
-    drain(wake->read);
+    drain(wake);
     int signaled;
     set_wake_callback(blocker, wake_up, wake, &signaled);
     kernel_blocker_enter_interruptible(blocker);
@@ -223,7 +234,23 @@ static void wait_native(const KernelHostWait *waits, size_t count, KernelThreadB
             timeout = ms > 0x7fffffff ? 0x7fffffff : (int)ms;
         }
         // EINTR: a host signal, which the caller looks for.
-        poll(entries, (nfds_t)count + 1, timeout);
+        int ready = poll(entries, (nfds_t)count + 1, timeout);
+        if (ready > 0 && !entries[0].revents) {
+            for (size_t i = 0; i < count; ++i) {
+                const struct pollfd *entry = &entries[i + 1];
+                GuestFdResource resource = waits[i].resource;
+                if (entry->fd < 0) continue;
+                short direct = POLLIN | POLLOUT;
+                if (guest_socket_resource(resource)) {
+                    if (!guest_socket_is_local(resource)) continue;
+                    // A writable socket may need to finish a pending connect.
+                    direct = POLLIN;
+                }
+                // EOF and errors use the normal host-to-guest readiness conversion.
+                if (!(entry->revents & ~direct))
+                    waits[i].ready = (uint32_t)entry->revents;
+            }
+        }
     }
     kernel_blocker_leave_interruptible();
     set_wake_callback(blocker, NULL, NULL, NULL);

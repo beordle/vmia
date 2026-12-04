@@ -23,6 +23,7 @@ from suite import check_x86_static, clean_environment, clean_instances, expect, 
 FIXTURES = Path(__file__).resolve().parent / 'fixtures'
 WINE_CHECKS = {'wine.cmd': 'cmd', 'wine.eventlog': 'eventlog'}
 DIRECTORY_COOKIES = 'fs.directory-cookies'
+PIPE_WAKE = 'fd.pipe-wake'
 TARGETS = {
     'linux-native-x86_64': ('Linux', 'x86_64', 'x86_64'),
     'linux-native-aarch64': ('Linux', 'aarch64', 'aarch64'),
@@ -52,6 +53,7 @@ class Case:
 COMMON = {
     'loader.vdso': Case(FIXTURES / 'vdso.c', stdout=b'vDSO versioned clocks and syscall parity OK\n'),
     'fd.epoll-eventfd': Case(FIXTURES / 'fd_events.c', stdout=b'epoll/eventfd: wake, timeout, pipes and FD reuse OK\n'),
+    PIPE_WAKE: Case(FIXTURES / 'pipe_wake.c', freestanding=False, stdout=b'pipe replies and epoll wakeups OK\n'),
     'net.tcp-http': Case(FIXTURES / 'tcp_http.c', network=True,
                          stdout=b'TCP HTTP over IPv4 and IPv6, epoll and half-close OK\n'),
     'thread.pthread-tls-join': Case(FIXTURES / 'pthread_tls.c', freestanding=False,
@@ -190,7 +192,7 @@ def check_case(args, name, case, binary):
             if args.platform == 'windows-crossover':
                 directory = 'Z:' + directory.replace('/', '\\')
             command[-1:-1] = ['--mount', f'/baseline={directory}', '--argv0', f'/baseline/{binary.name}']
-        if args.platform == 'macos-arm64' and name in ('fd.epoll-eventfd', 'objects.scm-tmpfs',
+        if args.platform == 'macos-arm64' and name in ('fd.epoll-eventfd', PIPE_WAKE, 'objects.scm-tmpfs',
                                                       'objects.scm-event', 'objects.scm-epoll'):
             result = run_macos_instance_probe(args.worker, binary, case, environment)
         elif args.platform == 'macos-arm64' and name == 'process.fork-exec':
@@ -251,7 +253,7 @@ def run_probes(args):
     isolated = args.platform in ('windows-x64', 'windows-arm64')
     # The Rosetta worker has its own, smaller syscall surface. Report the unprobed cases as unknown.
     selected = ('loader.static-pie', 'loader.vdso', 'memory.red-zone-x86-64', 'rewrite.generated-code',
-                'signal.cross-process-thread', DIRECTORY_COOKIES) \
+                'signal.cross-process-thread', DIRECTORY_COOKIES, PIPE_WAKE) \
         if args.platform == 'macos-rosetta' else tuple(cases)
     if isolated:
         selected += ('isolation.host-boundary',)

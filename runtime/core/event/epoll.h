@@ -18,7 +18,9 @@ struct Instance;
 // A host resource that a wait sleeps on, and the events (GUEST_EVENT_*) it waits for.
 typedef struct {
     GuestFdResource resource;
+    const GuestFileDescription *file;
     uint32_t events;
+    uint32_t ready; // UINT32_MAX until the host supplies a reusable readiness result
 } KernelHostWait;
 
 typedef struct {
@@ -45,7 +47,7 @@ typedef struct {
     // signal (as kernel_blocker_wait_interruptible), or monotonic `deadline_ns` (-1: none) passes.
     // The process locks are dropped and each resource is held open meanwhile. Without it, epoll
     // and poll look at such resources again every 5 ms while they sleep.
-    void (*wait_native)(const KernelHostWait *waits, size_t count, KernelThreadBlocker *blocker,
+    void (*wait_native)(KernelHostWait *waits, size_t count, KernelThreadBlocker *blocker,
                         int64_t deadline_ns);
 } KernelHostPollOps;
 
