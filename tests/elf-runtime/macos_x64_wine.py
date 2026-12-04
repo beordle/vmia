@@ -4,6 +4,7 @@
 import argparse
 import os
 from pathlib import Path
+import shutil
 import signal
 import struct
 import subprocess
@@ -15,7 +16,7 @@ EXEC = """exec /usr/bin/env VMIA_EXEC_TEST=passed /bin/sh -c '
     test "$$" = "$1" &&
     test "$VMIA_EXEC_TEST" = passed &&
     test "$2" = "argument with spaces" &&
-    exec /usr/bin/readlink /proc/self/exe
+    exec /vmia-exec-test/readlink /proc/self/exe
 ' sh "$$" "argument with spaces" """
 
 
@@ -96,10 +97,16 @@ def main():
         run_guest(command, environment, '/bin/busybox', 'test', '-f', '/proc/self/exe')
         print('Rosetta 2 resolved /proc/self/exe', flush=True)
     if args.check in ('exec', 'all'):
-        output = run_guest(command, environment, '/bin/sh', '-c', EXEC)
-        if output.splitlines()[-1:] != ['/bin/busybox']:
+        with tempfile.TemporaryDirectory(prefix='vmia-r2-exec-') as directory:
+            # Alpine's readlink, env and sh normally resolve to the same BusyBox file.
+            # Give the final exec a distinct file so a stale /proc/self/exe fails this check.
+            shutil.copy2(rootfs / 'bin/busybox', Path(directory) / 'readlink')
+            bound_command = [runner, 'run', '--bind-ro', directory, '/vmia-exec-test',
+                             '--rootfs', str(rootfs)]
+            output = run_guest(bound_command, environment, '/bin/sh', '-c', EXEC)
+        if output.splitlines()[-1:] != ['/vmia-exec-test/readlink']:
             raise AssertionError(f'execve chain returned {output!r}')
-        print('Rosetta 2 execve preserved PID, arguments and environment', flush=True)
+        print('Rosetta 2 execve updated /proc/self/exe and preserved PID, arguments and environment', flush=True)
     if args.check in ('wine', 'all'):
         version = run_guest(command, environment, '/usr/bin/wine64', '--version')
         if not version.startswith('wine-'):
