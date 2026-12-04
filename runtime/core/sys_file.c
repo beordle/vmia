@@ -232,7 +232,13 @@ static int check_create(const KernelPath *path, KernelStat *dir, int *have_dir) 
     if (error == NO_PARENT || error == -LINUX_ENOENT) return 0; // the call itself fails as it should
     if (error) return error;
     *have_dir = 1;
-    return kernel_cred_overrides(cred) ? 0 : kernel_cred_may_create(cred, dir);
+    if (kernel_cred_overrides(cred)) return 0;
+    error = kernel_cred_may_create(cred, dir);
+    // An entry that is there already is the call's to report (EEXIST for mkdir, as Linux finds it
+    // before it checks the directory: `mkdir -p /tmp/x` by a user who cannot write /).
+    KernelStat existing;
+    if (error && !stat_resolved(path, 1, &existing)) return 0;
+    return error;
 }
 
 // The new file `path` names gets the caller's file-system ids, or its directory's group
