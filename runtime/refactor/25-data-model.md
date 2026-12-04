@@ -48,8 +48,8 @@
 | 改动 | 结构 | 线 |
 | --- | --- | --- |
 | `KernelFiles` 挂到 `KernelProcess` 上，worker 不再单独持有 | `KernelProcess.files` | 1.3 |
-| fd 表的槽：进程内的 `GuestFileDescription *` 或实例的描述号，二选一（带一个位区分） | `core/fd/fd_table.h` | 1.1-2 |
-| 锁按对象分：fd 表一把读写锁，信号处置一把锁，`mm` 保留；挂载视图和 cwd 改成发布新版本的不可变对象 | `KernelLocks` 变小；`KernelLocksMode` 的 `COARSE`、`FINE` 两档只留一种 | 1.2 |
+| fd 表的槽：进程内的 `GuestFileDescription *` 或实例的描述号，二选一（带一个位区分）。**建成的样子不同**：槽仍是进程内的 `GuestFileDescription *`，被第二个进程持有的描述另指向实例的描述记录（`GuestFileDescription` 里的描述号，`core/fd/description.h`） | `core/fd/fd_table.h` | 1.1-2 |
+| 锁按对象分：fd 表一把读写锁，信号处置一把锁，`mm` 保留；挂载视图和 cwd 改成发布新版本的不可变对象。**已做一部分**：`COARSE` 和 `big` 删掉，只留 `FINE`（另有 worker 自己加锁的 `HOST`）；信号处置有 `KernelLocks.signals`；fd 表有自己的自旋锁；挂载视图和 cwd 是 `files` 读写锁的读侧（偏离，没有做成不可变版本） | `KernelLocks` 变小；`KernelLocksMode` 的 `COARSE`、`FINE` 两档只留一种 | 1.2 |
 | 地址空间单独成对象：`KernelProcess.space` 指向它，`memory`、`MmSpace`、engine 的 `ShadowSpace` 都挂在上面 | 见第 5 节 | 1.4 |
 | `host` 从"宿主进程的能力"改成"这个地址空间提供者的能力" | `HostProc` 的 `default_action`、`route_signal` 收地址空间参数 | 1.4 |
 | `GuestHost`、`GuestOperation` 删除：worker 的 `operation` 里的 timerfd、时钟、socket、socketpair 由 core 回答，剩下的（内存、clone、fork、execve、`arch_prctl`、futex）进 `Host` 的子表 | `core/guest.h` | 1.3 |

@@ -84,7 +84,7 @@
 
 - **内联失败。** 共享头文件里的函数若因体积不被内联，热路径会多一次调用。对策：热路径函数用 `__attribute__((always_inline))`，perf 对比把关。
 - **页大小混淆。** aarch64 guest 页 16K、宿主页可能 4K（Windows ARM64）；写监视必须以 guest 页为单位，宿主保护按宿主页逐个设置。宏参数化时容易写错，要有单元测试覆盖跨宿主页的写。
-- **锁模式不同。** x86 worker 用 COARSE/FINE，aarch64 worker 用 HOST；共享的冷路径不能假设某一种锁已持有，接口要写明“调用者持有引擎锁”。
+- **锁模式不同。** x86 worker 用 FINE（原先 Linux 是 COARSE，已删），aarch64 worker 用 HOST；共享的冷路径不能假设某一种锁已持有，接口要写明“调用者持有引擎锁”。
 - **macOS 的并行改动。** `macos/worker.c` 正在大幅删减；第 2 步只动 `fixed_native.c` 和新文件。
 - **硬件验证不足。** aarch64 的 worker 只能在 qemu 和交叉编译下检查，`SuspendThread`/`SetThreadContext` 和 macOS 的信号改道要在真机上跑。每一步都要列出未在真机验证的部分。
 
