@@ -55,6 +55,9 @@ int kernel_clock_is_monotonic(uint32_t clock);
 typedef struct {
     // The counter the guest's RDTSC reads in translated code; NULL keeps the vDSO page off.
     uint64_t (*read)(void);
+    // The same counter read without waiting for the instructions before it (RDTSC without
+    // LFENCE), for the check at every system call whether a refresh is due; NULL: `read`.
+    uint64_t (*peek)(void);
     // Its rate in counts per second when exactly known, or 0 for the keeper to measure it against
     // the host's monotonic clock.
     uint64_t hz;
