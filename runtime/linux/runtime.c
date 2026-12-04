@@ -1008,16 +1008,6 @@ static void abort_session(int error) {
     pthread_mutex_unlock(&linux_session->gate);
 }
 
-static _Noreturn void retire_saved_worker(int leader) {
-    if (!leader) for (;;) pause();
-    const LinuxSessionHeader *h = &linux_session->header;
-    for (unsigned i = linux_session_worker + 1; i < h->workers; ++i) {
-        if (h->worker[i].parent != h->worker[linux_session_worker].pid) continue;
-        while (waitpid(linux_session->host_pid[i], NULL, 0) < 0 && errno == EINTR) {}
-    }
-    _exit(0);
-}
-
 static int save_thread_wait(LinuxSessionThread *saved, const LinuxThread *member) {
     const LinuxSessionWaitSlot *slot = &linux_session->slots[linux_session_worker][member->session_slot];
     *saved = member->saved;
@@ -1081,22 +1071,10 @@ static void stop_session(ucontext_t *frame) {
         pthread_mutex_lock(&linux_session->gate);
         session_checkpoint_report(core, error);
         pthread_cond_broadcast(&linux_session->changed);
-        if (!linux_session_worker) {
-            while (core->phase == SESSION_CAPTURING && core->reports < core->workers)
-                pthread_cond_wait(&linux_session->changed, &linux_session->gate);
-            if (core->phase == SESSION_CAPTURING) {
-                error = core->error ? core->error : linux_session_publish();
-                session_checkpoint_finish(core, error);
-                if (error) fprintf(stderr, "vmia: save session checkpoint: %s\n", strerror(-error));
-                pthread_cond_broadcast(&linux_session->changed);
-            }
-        }
     }
-    while (core->phase == SESSION_CAPTURING)
+    while (core->phase == SESSION_CAPTURING || core->phase == SESSION_COMMITTED)
         pthread_cond_wait(&linux_session->changed, &linux_session->gate);
-    int committed = core->phase == SESSION_COMMITTED;
     pthread_mutex_unlock(&linux_session->gate);
-    if (committed) retire_saved_worker(leader);
     pthread_mutex_lock(&process_lock);
 }
 
@@ -1430,6 +1408,7 @@ static int restore_session(void) {
 }
 
 static int source_supervisor(uint64_t entry, uint64_t sp) {
+    if (prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)) return -errno;
     sigset_t signals, previous;
     sigemptyset(&signals);
     sigaddset(&signals, SESSION_FREEZE_SIGNAL);
@@ -1453,11 +1432,11 @@ static int source_supervisor(uint64_t entry, uint64_t sp) {
         return error;
     }
     int status = 0;
-    int freezing = 0;
+    int saving = 0;
     struct timespec deadline = {0};
     for (;;) {
         const struct timespec delay = {.tv_nsec = SESSION_WAIT_POLL_MS * 1000000};
-        int event = sigtimedwait(&signals, NULL, freezing ? &delay : NULL);
+        int event = sigtimedwait(&signals, NULL, saving ? &delay : NULL);
         pid_t exited = waitpid(root, &status, WNOHANG);
         if (exited == root) break;
         if (exited < 0 && errno != EINTR) { status = 125 << 8; break; }
@@ -1485,7 +1464,25 @@ static int source_supervisor(uint64_t entry, uint64_t sp) {
                     }
             }
         }
-        freezing = core->phase == SESSION_FREEZING;
+        if (core->phase == SESSION_CAPTURING && core->reports == core->workers) {
+            error = core->error ? core->error : linux_session_publish();
+            session_checkpoint_finish(core, error);
+            if (error) {
+                linux_session_discard();
+                fprintf(stderr, "vmia: save session checkpoint: %s\n", strerror(-error));
+                pthread_cond_broadcast(&linux_session->changed);
+            } else {
+                // Keep the gate across teardown. Exiting a parked worker must
+                // not kill another thread while it owns the shared gate.
+                for (unsigned i = 0; i < core->workers; ++i)
+                    (void)kill(linux_session->host_pid[i], SIGKILL);
+                for (unsigned i = 0; i < core->workers; ++i)
+                    while (waitpid(linux_session->host_pid[i], NULL, 0) < 0 && errno == EINTR) {}
+                pthread_mutex_unlock(&linux_session->gate);
+                return 0;
+            }
+        }
+        saving = core->phase == SESSION_FREEZING || core->phase == SESSION_CAPTURING;
         pthread_mutex_unlock(&linux_session->gate);
     }
     linux_session_discard();
