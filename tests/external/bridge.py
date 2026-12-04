@@ -280,9 +280,18 @@ def errno_names(text):
     return tuple(names)
 
 
-CALL = re.compile(r'\b([a-z_][a-z0-9_]*)\(')
+CALL = re.compile(r'\b([A-Za-z_][A-Za-z0-9_]*)\(')
 NOT_CALLS = {'PosixError', 'sizeof', 'errno', 'Value', 'IsPosixErrorOkAndHolds', 'SyscallSucceeds',
-             'SyscallFails', 'SyscallFailsWithErrno', 'SyscallSucceedsWithValue', 'ASSERT_NO_ERRNO_AND_VALUE'}
+             'SyscallFails', 'SyscallFailsWithErrno', 'SyscallSucceedsWithValue', 'RetryEINTR',
+             'InForkedProcess', 'CheckFailure'}
+RETRIED = re.compile(r'\bRetryEINTR\((\w+)\)\(')   # gVisor's RetryEINTR(read)(fd, ...) is read(fd, ...)
+
+
+def call_name(name):
+    """A call's name as the syscall's: gVisor's wrappers are CamelCase (CopyFileRange, Socket)."""
+    if name[0].isupper() and not name.isupper():
+        return re.sub(r'(?<=[a-z0-9])(?=[A-Z])', '_', name).lower()
+    return name
 CONSTANT = re.compile(r'-?(0x[0-9a-fA-F]+|0[0-7]*|[1-9]\d*)')   # C integer literals
 
 
@@ -298,7 +307,9 @@ def failing_call(message):
     other argument (a variable, an expression, a pointer, a path) as _: socket(1, 5, 0),
     getsockopt(_, 6, 9, _, _). The call right after gVisor's 'PosixError(...)' when there is one,
     else the first call; '' when there is none. Summaries group failures by it, which tells apart
-    what a message normalised to N hides: which socket type, which option, which syscall."""
+    what a message normalised to N hides: which socket type, which option, which syscall. A
+    wrapper's name is the syscall's (call_name), and macros (all capitals) are not calls."""
+    message = RETRIED.sub(r'\1(', message)
     calls = []
     for match in CALL.finditer(message):
         depth, end = 0, match.end() - 1
@@ -311,7 +322,8 @@ def failing_call(message):
         calls.append((match.start(), match.group(1), message[match.end():end]))
     after_error = [call for call in calls if message[:call[0]].rstrip().endswith(')')
                    and 'PosixError(' in message[:call[0]]]
-    chosen = next((call for call in after_error + calls if call[1] not in NOT_CALLS), None)
+    chosen = next((call for call in after_error + calls
+                   if call[1] not in NOT_CALLS and not call[1].isupper()), None)
     if not chosen:
         return ''
     arguments, depth, current = [], 0, ''
@@ -331,7 +343,7 @@ def failing_call(message):
             shown.append(argument if -4096 < value < 1 << 16 else 'N')
         else:
             shown.append('_')
-    return f'{chosen[1]}({", ".join(shown)})'
+    return f'{call_name(chosen[1])}({", ".join(shown)})'
 
 
 def normalise(text):
