@@ -278,7 +278,7 @@ int64_t windows_signal_post_to(int64_t host, const LinuxSignalfdSiginfo *info) {
 // passes on to them and for execve, which ends them (core/sys_process.h).
 static const HostThread host_thread = {
     .wait_signal = wait_signal, .signal_posted = signal_posted, .interrupt = windows_thread_interrupt};
-static const HostProc host_proc = {.default_action = default_action, .send_signal = send_signal};
+static HostProc host_proc = {.default_action = default_action, .send_signal = send_signal}; // and start_exec
 static const Host host = {.thread = &host_thread, .proc = &host_proc};
 
 // ---- The mailbox --------------------------------------------------------------------------------
@@ -364,7 +364,9 @@ void windows_signals_receive(void) {
     if (signals.mailbox) drain();
 }
 
-int windows_signals_init(KernelProcess *process, const KernelBlockHooks *block) {
+int windows_signals_init(KernelProcess *process, const KernelBlockHooks *block,
+                         int64_t (*start_exec)(KernelTask *task, int32_t pid, const struct KernelHandoff *record)) {
+    host_proc.start_exec = start_exec;
     signals.process = process;
     signals.block = *block;
     kernel_mutex_init(&signals.lock);

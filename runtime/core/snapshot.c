@@ -534,8 +534,8 @@ static KernelTmpFs *tmpfs_of(const KernelFiles *files, unsigned index) {
     return NULL;
 }
 
-// The process's tmpfs attached by `name`, or NULL.
-static KernelTmpFs *tmpfs_named(const KernelFiles *files, const char *name) {
+// (core/snapshot.h)
+struct KernelTmpFs *kernel_snapshot_tmpfs_named(const KernelFiles *files, const char *name) {
     for (unsigned index = 0; index < files->mount_count; ++index) {
         KernelTmpFs *fs = tmpfs_of(files, index);
         if (fs && !strcmp(kernel_tmpfs_name(fs), name)) return fs;
@@ -1119,7 +1119,7 @@ static int restore_object_region(KernelSnapshotRestore *restore, RestoreState *s
     uint64_t ino = snapshot_get_u64(in), offset = snapshot_get_u64(in);
     if (in->error || kind != REGION_TMPFS_FILE || !(region.permissions & GUEST_SHARED) || offset > UINT64_MAX - region.size)
         return FAIL(restore, -LINUX_EINVAL, "a mapping of the snapshot is damaged");
-    KernelTmpFs *fs = tmpfs_named(restore->files, name);
+    KernelTmpFs *fs = kernel_snapshot_tmpfs_named(restore->files, name);
     if (!fs) return FAIL(restore, -LINUX_ENODEV, "the snapshot maps a file of the tmpfs %s, which is not mounted here", name);
     MmSource source = {.writable = 1};
     int error = kernel_tmpfs_node_object(fs, ino, offset + region.size, &source.host_file, &source.length, &source.object);
@@ -1380,7 +1380,7 @@ static int restore_tmpfs(KernelSnapshotRestore *restore, RestoreState *state, ui
     char name[KERNEL_TMPFS_MOUNT_NAME];
     kernel_tmpfs_snapshot_name(in, name, sizeof(name));
     if (in->error) return FAIL(restore, in->error, "the snapshot's tmpfs is damaged");
-    KernelTmpFs *fs = tmpfs_named(restore->files, name);
+    KernelTmpFs *fs = kernel_snapshot_tmpfs_named(restore->files, name);
     if (!fs) return FAIL(restore, -LINUX_ENODEV, "the snapshot has files of the tmpfs %s, which is not mounted here", name);
     int error = grow((void **)&state->tmpfs, &state->tmpfs_capacity, state->tmpfs_count, sizeof(*state->tmpfs));
     if (error) return FAIL(restore, error, "out of memory");
@@ -1398,7 +1398,7 @@ static int tmpfs_file_restore(KernelSnapshotRestore *restore, uint32_t version, 
     uint64_t ino = snapshot_get_u64(in), offset = snapshot_get_u64(in);
     unsigned open_flags = snapshot_get_u32(in);
     if (in->error || offset > INT64_MAX) return FAIL(restore, -LINUX_EINVAL, "the snapshot's files are damaged");
-    KernelTmpFs *fs = tmpfs_named(restore->files, name);
+    KernelTmpFs *fs = kernel_snapshot_tmpfs_named(restore->files, name);
     if (!fs) return FAIL(restore, -LINUX_ENODEV, "the snapshot has a file of the tmpfs %s, which is not mounted here", name);
     int error = kernel_tmpfs_open_node(fs, ino, open_flags, (int64_t)offset, out);
     return error ? FAIL(restore, error, "the snapshot has a file of the tmpfs %s that it does not hold", name) : 0;

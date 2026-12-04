@@ -80,8 +80,8 @@ CASES = [
     micro('sys.futex', pin='pair', wine=True),
     # Processes
     micro('proc.fork-exit-wait', wine=True),
-    micro('proc.fork-exec', na={'qemu': QEMU_NO_EXEC}),
-    micro('proc.posix-spawn', na={'qemu': QEMU_NO_EXEC}),
+    micro('proc.fork-exec', na={'qemu': QEMU_NO_EXEC}, wine=True),
+    micro('proc.posix-spawn', na={'qemu': QEMU_NO_EXEC}, wine=True),
     micro('proc.thread', pin='pair'),
     # Memory
     micro('mem.mmap-munmap'),

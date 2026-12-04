@@ -4,13 +4,16 @@
 // the parent's wait returns). A vfork child is a process of its own while it runs on its parent's
 // thread: the parent's other threads keep the parent's pid, children, descriptors and
 // dispositions meanwhile (vfork-sibling); a signal that kills it kills it alone (vfork-killed); and
-// it starts with nothing pending (vfork-pending). Prints PASSED, or each check that failed.
+// it starts with nothing pending (vfork-pending). A fork child zeroes MADV_WIPEONFORK memory and
+// lacks MADV_DONTFORK memory (fork-advice). Children have every descriptor, past what one
+// SCM_RIGHTS message carries too (many-descriptors). Prints PASSED, or each check that failed.
 //
 //   spawn [ROUNDS]           the checks, ROUNDS rounds of each kind (default 200)
 //   spawn child CODE         exits with CODE
 //   spawn nested CODE        forks, the child runs `spawn child CODE`, and exits with its status
 //   spawn echo TEXT          writes TEXT to stdout
 //   spawn lock FD            maps the mutex in file FD, takes it, says so on stdout and waits
+//   spawn descriptors LAST   exits with 0 when descriptors 100 to LAST are open
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -454,6 +457,76 @@ static const char *owner_killed_after_exec(void) {
     return failed;
 }
 
+// More descriptors than one SCM_RIGHTS message carries (a Linux worker hands a vfork child's
+// execve its descriptors in one), each a host pipe: a fork child and a posix_spawn'ed program
+// have every one. NULL, or what failed.
+static const char *many_descriptors(void) {
+    enum { FIRST = 100, COUNT = 40 };
+    int ends[2];
+    if (pipe(ends)) return "pipe failed";
+    for (int fd = FIRST; fd < FIRST + COUNT; ++fd)
+        if (dup2(ends[fd & 1], fd) != fd) return "dup2 failed";
+    const char *failed = NULL;
+    pid_t child = fork();
+    if (child == 0) {
+        for (int fd = FIRST; fd < FIRST + COUNT; ++fd)
+            if (fcntl(fd, F_GETFD) < 0) _exit(1);
+        _exit(0);
+    }
+    if (exit_status(child)) failed = "a fork child lacked a descriptor";
+    char range[16];
+    snprintf(range, sizeof(range), "%d", FIRST + COUNT - 1);
+    char *argv[] = {(char *)self, "descriptors", range, NULL};
+    pid_t spawned;
+    if (!failed && (posix_spawn(&spawned, self, NULL, NULL, argv, environ) || exit_status(spawned)))
+        failed = "a posix_spawn'ed program lacked a descriptor";
+    for (int fd = FIRST; fd < FIRST + COUNT; ++fd) close(fd);
+    close(ends[0]);
+    close(ends[1]);
+    return failed;
+}
+
+// What a fork child has of memory the parent gave fork advice, in the pattern OpenSSL's random
+// generator uses to notice a fork: a page with MADV_WIPEONFORK holds a nonzero word, which reads as
+// zero in a child (and only that page: the next one is the parent's); a page with MADV_DONTFORK
+// is not in the child at all (mprotect of it fails with ENOMEM); after MADV_KEEPONFORK and
+// MADV_DOFORK a child has both again. Shared memory takes no MADV_WIPEONFORK. NULL, or what failed.
+static const char *fork_advice(void) {
+    size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    unsigned char *wipe = mmap(NULL, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    unsigned char *kept = mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    unsigned char *shared = mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (wipe == MAP_FAILED || kept == MAP_FAILED || shared == MAP_FAILED) return "mmap failed";
+    if (madvise(shared, page, MADV_WIPEONFORK) != -1 || errno != EINVAL)
+        return "MADV_WIPEONFORK on shared memory did not fail with EINVAL";
+    if (madvise(wipe, page, MADV_WIPEONFORK)) return "madvise(MADV_WIPEONFORK) failed";
+    if (madvise(kept, page, MADV_DONTFORK)) return "madvise(MADV_DONTFORK) failed";
+    memset(wipe, 0xa5, 2 * page);
+    memset(kept, 0x5a, page);
+    for (int advised = 1; advised >= 0; --advised) {
+        pid_t child = fork();
+        if (child == 0) {
+            int code = 0;
+            if (advised ? wipe[0] || wipe[page - 1] : wipe[0] != 0xa5) code |= 1;
+            if (wipe[page] != 0xa5) code |= 2;
+            if (advised ? mprotect(kept, page, PROT_READ) != -1 || errno != ENOMEM : kept[0] != 0x5a) code |= 4;
+            _exit(code);
+        }
+        int status = exit_status(child);
+        if (status < 0 || status > 7) return "the child failed";
+        if (status & 1) return advised ? "the MADV_WIPEONFORK page was not zero in the child" : "MADV_KEEPONFORK did not keep the page";
+        if (status & 2) return "the page after the MADV_WIPEONFORK one was zero in the child";
+        if (status & 4) return advised ? "the child had the MADV_DONTFORK page" : "MADV_DOFORK did not give the child the page";
+        if (wipe[0] != 0xa5 || kept[0] != 0x5a) return "the parent's pages changed";
+        if (madvise(wipe, page, MADV_KEEPONFORK) || madvise(kept, page, MADV_DOFORK))
+            return "madvise(MADV_KEEPONFORK, MADV_DOFORK) failed";
+    }
+    munmap(wipe, 2 * page);
+    munmap(kept, page);
+    munmap(shared, page);
+    return NULL;
+}
+
 static int lock(int fd) {
     pthread_mutex_t *mutex = mmap(NULL, sizeof(*mutex), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (mutex == MAP_FAILED || pthread_mutex_lock(mutex)) return 1;
@@ -466,6 +539,11 @@ int main(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[1], "child")) return atoi(argv[2]);
     if (argc == 3 && !strcmp(argv[1], "echo")) return write(1, argv[2], strlen(argv[2])) < 0;
     if (argc == 3 && !strcmp(argv[1], "lock")) return lock(atoi(argv[2]));
+    if (argc == 3 && !strcmp(argv[1], "descriptors")) {
+        for (int fd = 100; fd <= atoi(argv[2]); ++fd)
+            if (fcntl(fd, F_GETFD) < 0) return 1;
+        return 0;
+    }
     if (argc == 3 && !strcmp(argv[1], "nested")) {
         pid_t pid = fork();
         if (pid == 0) run_self("child", argv[2]);
@@ -499,6 +577,12 @@ int main(int argc, char **argv) {
 
     const char *failed = owner_killed_after_exec();
     report("robust-mutex-after-exec", !failed, failed ? failed : "");
+
+    const char *many = many_descriptors();
+    report("many-descriptors", !many, many ? many : "");
+
+    const char *advice = fork_advice();
+    report("fork-advice", !advice, advice ? advice : "");
 
     if (!failures) printf("PASSED\n");
     return failures != 0;

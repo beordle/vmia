@@ -85,4 +85,9 @@ int windows_file_inherit(const GuestFdResource *resource, WindowsFileRecord *rec
 // In the child: the open file for a record (its handle is valid there). 0 or a negative Linux errno.
 int windows_file_adopt(const WindowsFileRecord *record, const KernelBlockHooks *block, GuestFdResource *out);
 
+// The two together, as what a fork snapshot's or exec record's descriptors (core/exec_record.h)
+// need of Windows files: the handle the child inherits, and the rest of the record.
+struct KernelHandoffFiles;
+extern const struct KernelHandoffFiles windows_file_handoff;
+
 #endif
