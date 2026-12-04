@@ -1476,8 +1476,7 @@ static void invalidate_range(uint64_t start, size_t size) {
     kernel_mutex_unlock(&engine.lock);
 }
 
-void x86_shadow_reset_all(void) {
-    kernel_mutex_lock(&engine.lock);
+static void reset_all_locked(void) {
     engine.host.clear_tables(engine.table_entries, TABLE_ENTRY_BYTES + TABLE_BUCKET_BYTES);
     while (engine.all_blocks) {
         X86Block *next = engine.all_blocks->next_all;
@@ -1502,6 +1501,21 @@ void x86_shadow_reset_all(void) {
     engine.stats.shadow_bytes_used = engine.stats.bank_bytes_reserved = engine.stats.bank_bytes_committed = 0;
     engine.retired_epoch = engine.epoch;
     __atomic_store_n(&engine.epoch, engine.epoch + 1, __ATOMIC_RELEASE);
+}
+
+void x86_shadow_reset_all(void) {
+    kernel_mutex_lock(&engine.lock);
+    reset_all_locked();
+    kernel_mutex_unlock(&engine.lock);
+}
+
+void x86_shadow_reset_with_polling(int enabled) {
+    kernel_mutex_lock(&engine.lock);
+    // The first clone changes how code is generated while retaining the current guest address space.
+    drop_shared_locked(0);
+    page_remove_range(engine.watch, &engine.watched_count, 0, UINT64_MAX, make_writable);
+    reset_all_locked();
+    engine.host.poll_safe_points = enabled;
     kernel_mutex_unlock(&engine.lock);
 }
 

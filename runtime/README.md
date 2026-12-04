@@ -41,9 +41,9 @@ vmia run --platform linux/amd64 alpine-x64 wine64 cmd.exe /c ver
 
 The CLI gives each run a writable copy of the rootfs. With `elfrun run`, use `--rootfs ROOT /path/in/guest` for a read-only root or `--rootfs-rw ROOT /path/in/guest` for a writable one. The x86-64 worker runs trusted guests with the invoking user's permissions. Its Wine coverage is for x86-64 console programs. A process that switches to 32-bit x86 compatibility mode exits with a diagnostic.
 
-Run the native smoke test with `sh tests/elf-runtime/rosetta_smoke.sh`. Set `ELFRUN_ELF_LD` to the path of an ELF-capable LLD if `ld.lld` is outside `PATH`. Pass an x86-64 static PIE build of `tests/elf-runtime/fixtures/rosetta_libc.c` as an argument to also test libc startup, file-backed mmap and the read-only root.
+Run the native smoke test with `sh tests/elf-runtime/rosetta_smoke.sh`. It checks that thread-directed real-time signals reach running code and interrupt a futex wait. Set `ELFRUN_ELF_LD` to the path of an ELF-capable LLD if `ld.lld` is outside `PATH`. Pass an x86-64 static PIE build of `tests/elf-runtime/fixtures/rosetta_libc.c` as an argument to also test libc startup, file-backed mmap and the read-only root.
 
-Run `python3 tests/elf-runtime/macos_x64_wine.py /path/to/elfrun ~/.vmia/images/alpine-x64` to check dynamic ELF startup, `/proc/self/exe`, `execve` and 64-bit Wine on a writable rootfs copy.
+Run `python3 tests/elf-runtime/macos_x64_wine.py /path/to/elfrun ~/.vmia/images/alpine-x64` to check dynamic ELF startup, `/proc/self/exe`, `execve` and 64-bit Wine on a writable rootfs copy. The cold-start case fails if Wine reports a boot or service response timeout.
 
 Run `sh tests/elf-runtime/macos_arch_smoke.sh` to test both Linux guest architectures on Apple Silicon in one run.
 

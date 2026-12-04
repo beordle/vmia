@@ -21,6 +21,7 @@ build_guest static_entry_x86_64.S
 build_guest red_zone_x86_64.S
 build_guest generated_code_x86_64.S
 build_guest vdso.c -ffreestanding -fPIE -fno-stack-protector -O2
+build_guest thread_signals_x86_64.c -ffreestanding -fPIE -fno-stack-protector -O2
 sh "$root/runtime/build_rosetta_macos.sh" "$out/package/elfrun" --embed "$out/static_entry_x86_64.elf"
 xcrun lipo "$out/package/elfrun" -verify_arch arm64 x86_64
 
@@ -41,6 +42,8 @@ check_guest 23 'external arguments' "$out/package/elfrun" run "$out/static_entry
 "$out/package/elfrun" run "$out/red_zone_x86_64.elf"
 "$out/package/elfrun" run "$out/generated_code_x86_64.elf"
 check_guest 0 'vDSO versioned clocks and syscall parity OK' "$out/package/elfrun" run "$out/vdso.elf"
+check_guest 0 'real-time signals reached running and waiting guest threads' \
+    "$out/package/elfrun" run "$out/thread_signals_x86_64.elf"
 if ! ELFRUN_SHADOW_BANKS=2:16480 ELFRUN_SHADOW_TRACE=1 \
     "$out/package/elfrun" run "$out/red_zone_x86_64.elf" 2>"$out/recycle.log"; then
     cat "$out/recycle.log" >&2
