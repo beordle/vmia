@@ -31,6 +31,7 @@ typedef struct {
         const wchar_t *host_path;  // the directory on the host, for messages
         HANDLE root;               // the directory, opened by the launcher (FILE_LIST_DIRECTORY)
         int read_only;
+        int immutable;             // nothing changes it while the instance runs (core/fs/indexfs.h); read-only
     } mount;
     const char *trace;             // ELFRUN_TRACE syntax: "1", or categories such as "sys,fs"; NULL: off
     // Where the guest's network traffic goes (kernel_egress_parse, core/net/egress.h): "deny", or

@@ -397,19 +397,27 @@ static HANDLE open_directory(const wchar_t *path) {
                        &security, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
 }
 
-// `--mount /GUEST=HOST_DIR[:ro]`: the host directory at guest path /GUEST. The launcher opens it,
-// with the caller's access, and the worker inherits the handle. Windows still checks each file
-// the worker opens below it against the AppContainer's token, so a sandboxed worker also needs
-// the directory to grant its AppContainer access, which the launcher does not do yet.
+// `--mount /GUEST=HOST_DIR[:ro|:immutable]`: the host directory at guest path /GUEST. The launcher
+// opens it, with the caller's access, and the worker inherits the handle. Windows still checks each
+// file the worker opens below it against the AppContainer's token, so a sandboxed worker also needs
+// the directory to grant its AppContainer access, which the launcher does not do yet. `:immutable`
+// says nothing changes the directory while the instance runs: it is read-only, and its names and
+// stats are kept in the worker (core/fs/indexfs.h).
+static int has_suffix(wchar_t *text, const wchar_t *suffix) {
+    size_t length = wcslen(text), suffix_length = wcslen(suffix);
+    if (length <= suffix_length || wcscmp(text + length - suffix_length, suffix)) return 0;
+    text[length - suffix_length] = 0;
+    return 1;
+}
+
 static int parse_mount(wchar_t *spec, WindowsWorkerOptions *worker) {
     wchar_t *separator = wcschr(spec, L'=');
     if (worker->mount.guest_path || spec[0] != L'/' || !separator || !separator[1])
-        return report("expected one --mount /GUEST=HOST_DIR[:ro]", ERROR_INVALID_PARAMETER);
+        return report("expected one --mount /GUEST=HOST_DIR[:ro|:immutable]", ERROR_INVALID_PARAMETER);
     *separator = 0;
     wchar_t *host = separator + 1;
-    size_t length = wcslen(host);
-    worker->mount.read_only = length > 3 && !wcscmp(host + length - 3, L":ro");
-    if (worker->mount.read_only) host[length - 3] = 0;
+    worker->mount.immutable = has_suffix(host, L":immutable");
+    worker->mount.read_only = worker->mount.immutable || has_suffix(host, L":ro");
     worker->mount.root = open_directory(host);
     if (worker->mount.root == INVALID_HANDLE_VALUE) return report("open mount directory", GetLastError());
     worker->mount.host_path = host;
@@ -513,7 +521,8 @@ static const char USAGE[] =
     "                  [--insn-policy POLICY] [--rootfs PACK [--rootfs-writable | --rootfs-upper HOST_DIR]]\n"
     "                  [--user UID[:GID]] [--allow-setuid]\n"
     "                  [--interp GUEST_PATH HOST_ELF] [--argv0 NAME] [--exec GUEST_PATH HOST_ELF] [--env-clear]\n"
-    "                  [--env NAME[=VALUE]]... [--mount /GUEST=HOST_DIR[:ro]] [--trace[=CATEGORIES]] [--stats]\n"
+    "                  [--env NAME[=VALUE]]... [--mount /GUEST=HOST_DIR[:ro|:immutable]] [--trace[=CATEGORIES]]\n"
+    "                  [--stats]\n"
     "                  [--control NAME] (ELF [ARG...] | --restore SNAPSHOT [--remap /GUEST]...)\n"
     "       elfrun control NAME (snapshot | snapshot-exit) FILE\n"
     "\n"
@@ -528,6 +537,9 @@ static const char USAGE[] =
     "instruction set; the default is the host's CPU.\n"
     "--insn-policy says what the guest's CPUID, RDTSC, RDTSCP, RDRAND, RDSEED and XGETBV do, for\n"
     "example cpuid=emulate,rdtsc=emulate,rdrand=forbid.\n"
+    "--mount HOST_DIR:immutable promises nothing changes HOST_DIR while the guest runs: it is\n"
+    "read-only, and its names and stats are read once and kept; a file that changed all the same\n"
+    "fails to open (ESTALE).\n"
     "--rootfs-writable lets the guest change the rootfs: the changes stay in memory, over the pack,\n"
     "and are gone when the guest exits; --rootfs-upper keeps them in HOST_DIR instead, for later runs.\n"
     "--control NAME takes commands on the named pipe NAME, which `elfrun control` sends: snapshot\n"
