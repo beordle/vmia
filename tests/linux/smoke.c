@@ -662,6 +662,21 @@ static void check_time(void) {
     int64_t elapsed = (end.tv_sec - start.tv_sec) * 1000000000LL + (end.tv_nsec - start.tv_nsec);
     report("clock-advances", elapsed >= 10 * 1000 * 1000, "monotonic clock did not advance across the sleep");
     report("time", time(NULL) > 1600000000, "wall clock");
+    // getrusage (x86-64's 98): the process's CPU time grows with its work, in normalized timevals.
+    struct rusage before, after;
+    int got = getrusage(RUSAGE_SELF, &before) == 0;
+    volatile uint64_t spin = 0;
+    for (uint64_t i = 0; i < 50 * 1000 * 1000; ++i) spin += i;
+    got = got && getrusage(RUSAGE_SELF, &after) == 0;
+    int64_t used_us = (after.ru_utime.tv_sec + after.ru_stime.tv_sec) * 1000000LL + after.ru_utime.tv_usec +
+                      after.ru_stime.tv_usec;
+    int64_t before_us = (before.ru_utime.tv_sec + before.ru_stime.tv_sec) * 1000000LL + before.ru_utime.tv_usec +
+                        before.ru_stime.tv_usec;
+    struct rusage thread, children;
+    report("getrusage", got && after.ru_utime.tv_usec < 1000000 && before_us >= 0 && used_us > before_us &&
+                        used_us < 3600LL * 1000000 && getrusage(RUSAGE_THREAD, &thread) == 0 &&
+                        getrusage(RUSAGE_CHILDREN, &children) == 0 && getrusage(7, &thread) == -1 && errno == EINVAL,
+           "getrusage");
 }
 
 static void check_process(void) {
