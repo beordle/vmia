@@ -17,6 +17,7 @@
 // share by name in the AppContainer's namespace (windows_objects_set_namespace).
 
 #include "core/instance/instance.h"
+#include "serial.h"
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -26,6 +27,7 @@
 // Makes the instance: its job, its process table and its pipe, for members that run in the
 // AppContainer `sandbox` (NULL: unsandboxed, the engine-test build). 0, or a Windows error.
 DWORD windows_broker_open(PSID sandbox);
+DWORD windows_broker_open_with_serial(PSID sandbox, const WindowsSerialConfig *config);
 
 // What the first worker's options carry: the table's section, inheritable, and the pipe's name.
 HANDLE windows_broker_section(void);
@@ -54,5 +56,7 @@ int windows_broker_pin_socket(Instance *instance, KernelObjectId description, ui
 int windows_broker_export_socket(Instance *instance, KernelObjectId description, uintptr_t socket);
 int windows_broker_fetch_socket(Instance *instance, KernelObjectId description, uintptr_t *socket);
 void windows_broker_reap_sockets(Instance *instance);
+int windows_broker_serial_list(uint64_t *out);
+int windows_broker_serial_open(unsigned port, HANDLE *out);
 
 #endif

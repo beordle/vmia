@@ -44,6 +44,9 @@ extern const KernelFileOps windows_file_ops;
 // `handle` in every case. Returns 0 or a negative Linux errno.
 int windows_file_open(void *handle, uint64_t kflags, unsigned properties, const void *owner,
                       const KernelBlockHooks *block, GuestFdResource *out);
+int windows_serial_file(void *handle, unsigned port, uint64_t flags, const KernelBlockHooks *block,
+                        GuestFdResource *out);
+int windows_file_is_serial(const GuestFdResource *resource);
 
 // The owner and host handle of a Windows file; NULL when `resource` is not one.
 const void *windows_file_owner(const GuestFdResource *resource);
@@ -70,7 +73,7 @@ typedef struct {
     uint64_t handle;
     uint64_t flags;      // the open flags
     uint32_t properties; // WINDOWS_FILE_*
-    uint32_t reserved;
+    uint32_t serial_port; // guest /dev slot for an inherited communications handle, or 0
     uint64_t description; // the open file description, to locks (host/win32/file_locks.h); 0: one of its own
     uint64_t pipe;        // windows_file_set_pipe's key, or 0
     KernelObjectId status; // the instance's shared status flags, in a descriptor handoff

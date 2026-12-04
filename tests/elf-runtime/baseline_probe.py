@@ -14,7 +14,7 @@ import tempfile
 from baseline import atomic_write, record_report, render
 from go_fixtures import GO_ENV, GO_STRESS, GO_WORKLOADS, fixture_path as go_fixture_path
 from provenance import REPOSITORY, clean_revision, finished_run
-from serial_probe import check_serial_hardware, check_serial_pty
+from serial_probe import check_serial_hardware, check_serial_pair, check_serial_pty
 from suite import CrossOver, check_windows_isolation, check_x86_generated_code, check_x86_red_zone
 from suite import check_x86_static, clean_environment, clean_instances, expect, file_sha256, run, start_instance
 
@@ -68,6 +68,8 @@ COMMON = {
 SERIAL = {
     'devices.serial-pty': Case(FIXTURES / 'serial_port.c', freestanding=False,
                                stdout=b'host serial PTY round trip and hangup OK\n'),
+    'devices.serial-pair': Case(FIXTURES / 'serial_port.c', freestanding=False,
+                                stdout=b'host serial virtual pair round trip OK\n'),
     'devices.serial-usb': Case(FIXTURES / 'serial_port.c', freestanding=False,
                                stdout=b'host serial hardware loopback OK\n'),
 }
@@ -198,6 +200,15 @@ def run_probes(args):
         cases['devices.serial-pty'] = SERIAL['devices.serial-pty']
         if args.serial_loopback:
             cases['devices.serial-usb'] = SERIAL['devices.serial-usb']
+    crossover_prefix = args.crossover_serial_prefix
+    if crossover_prefix and (args.platform != 'windows-crossover' or crossover_prefix.name != args.crossover_bottle or
+                             not (crossover_prefix / 'dosdevices').is_dir()):
+        raise ValueError('--crossover-serial-prefix must name the selected CrossOver test bottle')
+    if args.serial_pair and args.platform not in ('windows-x64', 'windows-arm64'):
+        raise ValueError('--serial-pair expects a native Windows virtual COM pair')
+    crossover = CrossOver(args.crossover_wine, args.crossover_bottle, args.worker) if crossover_prefix else None
+    if args.platform in NATIVE or args.serial_pair or crossover:
+        cases['devices.serial-pair'] = SERIAL['devices.serial-pair']
     if args.serial_loopback and 'devices.serial-usb' not in cases:
         raise ValueError(f'{args.platform}: serial loopback probe is not connected to this backend')
     if args.go_fixtures:
@@ -237,6 +248,10 @@ def run_probes(args):
                 if name == 'devices.serial-pty':
                     check_serial_pty(args.worker if args.platform == 'macos-arm64' else None,
                                      binary, clean_environment(), case.stdout)
+                elif name == 'devices.serial-pair':
+                    check_serial_pair(binary, clean_environment(), case.stdout,
+                                      worker=args.worker if args.serial_pair else None, ports=args.serial_pair,
+                                      crossover=crossover, prefix=crossover_prefix)
                 elif name == 'devices.serial-usb':
                     check_serial_hardware(args.worker if args.platform == 'macos-arm64' else None,
                                           binary, args.serial_loopback, clean_environment(), case.stdout)
@@ -299,6 +314,10 @@ def main():
     probe.add_argument('--worker', type=lambda p: Path(p).resolve())
     probe.add_argument('--crossover-wine', type=lambda p: Path(p).resolve())
     probe.add_argument('--crossover-bottle')
+    probe.add_argument('--crossover-serial-prefix', type=lambda p: Path(p).resolve(),
+                       help='dedicated CrossOver bottle directory for temporary virtual COM mappings')
+    probe.add_argument('--serial-pair', nargs=2, metavar=('COM_A', 'COM_B'),
+                       help='two connected virtual COM ports already installed on native Windows')
     probe.add_argument('--serial-loopback', type=Path, help='USB serial device with a physical TX/RX loopback')
     probe.add_argument('--case', action='append')
     snapshots = actions.add_parser('linux-snapshots', help='collect Linux results from the golden snapshot suite')

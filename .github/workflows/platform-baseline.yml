@@ -130,6 +130,7 @@ jobs:
     runs-on: [self-hosted, macOS, ARM64, vmia-crossover]
     env:
       VMIA_CROSSOVER_BOTTLE: ${{ vars.VMIA_CROSSOVER_BOTTLE }}
+      VMIA_CROSSOVER_SERIAL_PREFIX: ${{ vars.VMIA_CROSSOVER_SERIAL_PREFIX }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -142,11 +143,15 @@ jobs:
       - name: Collect CrossOver results
         run: |
           binaries="$RUNNER_TEMP/platform-binaries"
+          serial=()
+          if [ -n "$VMIA_CROSSOVER_SERIAL_PREFIX" ]; then
+            serial+=(--crossover-serial-prefix "$VMIA_CROSSOVER_SERIAL_PREFIX")
+          fi
           python tests/elf-runtime/baseline_probe.py run --platform windows-crossover \
             --worker "$binaries/windows-x64/elfrun-engine-test.exe" \
             --crossover-wine '/Applications/CrossOver.app/Contents/SharedSupport/CrossOver/bin/wine' \
             --crossover-bottle "$VMIA_CROSSOVER_BOTTLE" --fixtures "$binaries/fixtures" \
-            --go-fixtures "$binaries/go-fixtures" --out "$RUNNER_TEMP/platform-results"
+            --go-fixtures "$binaries/go-fixtures" --out "$RUNNER_TEMP/platform-results" "${serial[@]}"
       - uses: actions/upload-artifact@v4
         if: always()
         with:

@@ -30,7 +30,9 @@ python3 tests/elf-runtime/baseline.py work/platform-results \
 
 `objects.scm-event` 和 `objects.scm-epoll` 使用同一份 `scope.elf` 的 `--event-rights` 和 `--epoll-rights` 模式。事件对象用例检查 eventfd、tmpfs FIFO 和 timerfd 在发送方退出后的状态和操作，以及关闭未读队列后的回收。epoll 用例让接收方在目标 eventfd 或管道创建前启动，发送方登记关注项后退出。接收方通过 `MSG_PEEK` 和普通接收获得同一 epoll 的两个别名，验证阻塞等待可被其他进程唤醒、两个别名共享一次性通知状态，以及关闭未读队列后可回收 epoll 描述。
 
-`devices.serial-pty` 在 Linux 直接打开宿主 PTY，在 macOS ARM64 通过实例 broker 映射成 `/dev/ttyUSB0`。同一份 `serial_port.elf` 检查设备节点、115200 波特率和 raw mode、`dup` 共享状态标志、非阻塞读、收发和 `epoll` 就绪，以及重新打开和对端断开后的 `poll` 通知。`devices.serial-usb` 使用同一份 ELF 的实物回环模式。连接 TX/RX 回环后，在对应平台的 `baseline_probe.py run` 命令加 `--case devices.serial-usb --serial-loopback <宿主串口路径>`。该用例按显式传入的端口采集。Windows COM 接入后复用该 ELF 和预期输出。
+`devices.serial-pty` 在 Linux 直接打开宿主 PTY，在 macOS ARM64 通过实例 broker 映射成 `/dev/ttyUSB0`。同一份 `serial_port.elf` 检查设备节点、115200 波特率和 raw mode、`dup` 共享状态标志、非阻塞读、收发和 `epoll` 就绪，以及重新打开和对端断开后的 `poll` 通知。`devices.serial-usb` 使用同一份 ELF 的实物回环模式。连接 TX/RX 回环后，在 Linux 或 macOS 的 `baseline_probe.py run` 命令加 `--case devices.serial-usb --serial-loopback <宿主串口路径>`。
+
+`devices.serial-pair` 复用同一份 ELF，使用两个互通的虚拟端口验证双向数据和就绪通知。Linux 自动创建两端 PTY。原生 Windows 已配好虚拟 COM 对时，给 `baseline_probe.py run` 增加 `--serial-pair COM7 COM8`。CrossOver 使用 `--crossover-serial-prefix <测试 bottle 目录>` 创建临时 COM 映射，退出时清理。自托管 CI 可用 `VMIA_CROSSOVER_SERIAL_PREFIX` 指定这一路径，与 `VMIA_CROSSOVER_BOTTLE` 指向同一个专用测试 bottle。
 
 ## Apple Silicon 双架构回归
 
@@ -77,19 +79,6 @@ python3 tests/elf-runtime/suite.py --backend windows-runtime --case gvisor.commo
 ```
 
 Windows 构建命令需要 Zig 和 `ld.lld`。在同架构 Linux 上用 `--backend linux-native --case gvisor.common --gvisor-elf …` 执行同一个 ELF。`loader.vdso`、`fd.epoll-eventfd-*`、线程和生成代码的用例同时覆盖现有后端里的路径。
-
-## 外部一致性测试：LTP 和 gVisor
-
-上游的 LTP `testcases/kernel/syscalls` 和 gVisor `test/syscalls` 原样放在 `tests/external/` 下，由各自的 bridge 用 zig 编译成静态 PIE，再经由 `suite.py --suite` 在兼容矩阵上运行。原生 Linux 是基准：原生不通过的用例在本次运行中无效。每个套件、每个单元格有一份预期文件，列出允许失败的用例。各后端怎样启动客机在 `backends.py` 里，手写用例和外部套件共用。设计见 [tests/external/README.md](../external/README.md)。
-
-```sh
-python3 tests/elf-runtime/suite.py --suite gvisor --subset smoke \
-  --cell x86_64-linux-native --cell x86_64-linux-worker-shadow --cell x86_64-windows-wine-shadow \
-  --work work/external --zig "$zig"
-sh tests/external/nightly.sh work/nightly
-```
-
-`check_build.sh` 的 U 项运行两个套件的冒烟子集。
 
 ## 官方安装脚本端到端回归
 

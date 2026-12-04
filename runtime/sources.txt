@@ -169,6 +169,7 @@ host/win32/signals.c
 host/win32/children.c
 host/win32/wake.c
 host/win32/broker.c
+host/win32/serial.c
 host/win32/worker_options.c
 host/win32/fork.c
 host/win32/memory.c

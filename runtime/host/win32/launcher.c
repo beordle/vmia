@@ -24,6 +24,7 @@ typedef struct {
 typedef struct {
     WindowsWorkerOptions worker;
     int network;
+    WindowsSerialConfig serial;
 } Launch;
 
 // A table of strings that grows, such as the guest's environment.
@@ -172,7 +173,7 @@ static int launch_worker(PSID sid, wchar_t *folder, wchar_t *program, const Laun
     HANDLE options = NULL;
     WindowsWorkerOptions worker = {0};
     if (launch) {
-        DWORD error = windows_broker_open(sid);
+        DWORD error = windows_broker_open_with_serial(sid, &launch->serial);
         if (error) return report("make the instance's broker", error);
         worker = launch->worker;
         worker.instance = windows_broker_section();
@@ -522,7 +523,7 @@ static const char USAGE[] =
     "                  [--user UID[:GID]] [--allow-setuid]\n"
     "                  [--interp GUEST_PATH HOST_ELF] [--argv0 NAME] [--exec GUEST_PATH HOST_ELF] [--env-clear]\n"
     "                  [--env NAME[=VALUE]]... [--mount /GUEST=HOST_DIR[:ro|:immutable]] [--trace[=CATEGORIES]]\n"
-    "                  [--stats]\n"
+    "                  [--stats] [--serial COMn /dev/ttyUSBn]...\n"
     "                  [--control NAME] (ELF [ARG...] | --restore SNAPSHOT [--remap /GUEST]...)\n"
     "       elfrun control NAME (snapshot | snapshot-exit) FILE\n"
     "\n"
@@ -589,6 +590,13 @@ static int parse_run(RunRequest *request, int argc, wchar_t **argv) {
         if (!wcscmp(option, L"--")) break;
         if (!wcscmp(option, L"--network")) {
             request->launch.network = 1;
+        } else if (!wcscmp(option, L"--serial")) {
+            if (argc - program < 2) error = report("--serial expects COMn and a guest device", ERROR_INVALID_PARAMETER);
+            else {
+                DWORD failure = windows_serial_authorize(&request->launch.serial, argv[program], argv[program + 1]);
+                if (failure) error = report("authorize instance serial port", failure);
+                program += 2;
+            }
         } else if (!wcscmp(option, L"--stats")) {
             worker->stats = 1;
         } else if (!wcscmp(option, L"--rootfs-writable")) {

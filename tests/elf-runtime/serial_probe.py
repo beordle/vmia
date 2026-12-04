@@ -1,14 +1,19 @@
-"""Exercise the same serial ELF with a host PTY or an explicit hardware loopback."""
+"""Exercise the same serial ELF on PTYs, a virtual COM pair or hardware."""
 
 import os
 from pathlib import Path
 import select
 import shutil
+import signal
 import subprocess
 import tempfile
 import time
+from contextlib import ExitStack
 
 from suite import clean_instances, expect, run, start_instance
+
+
+GUEST_PORTS = ('/dev/ttyUSB0', '/dev/ttyACM0')
 
 
 def macos_command(worker, binary, host_port, temporary, supervisors):
@@ -16,7 +21,7 @@ def macos_command(worker, binary, host_port, temporary, supervisors):
     root.mkdir()
     shutil.copy2(binary, root / binary.name)
     control = Path(temporary) / 'control.sock'
-    guest_port = '/dev/ttyUSB0'
+    guest_port = GUEST_PORTS[0]
     start_instance(worker, root, control, supervisors, serial=[(host_port, guest_port)])
     return [worker, 'run', '--instance', control, '/' + binary.name, guest_port]
 
@@ -89,3 +94,64 @@ def check_serial_hardware(worker, binary, device, environment, expected):
                    0, expected)
     finally:
         clean_instances(supervisors)
+
+
+def windows_pair_arguments(binary, ports):
+    guest, peer = GUEST_PORTS
+    return ['run', '--serial', ports[0], guest, '--serial', ports[1], peer, binary, guest, 'pair', peer]
+
+
+def map_bottle_ports(prefix, paths, cleanup):
+    dosdevices = prefix / 'dosdevices'
+    ports = []
+    for path in paths:
+        for number in range(1, 33):
+            alias = dosdevices / f'com{number}'
+            try:
+                alias.symlink_to(path)
+            except FileExistsError:
+                continue
+            cleanup.callback(alias.unlink)
+            ports.append(f'COM{number}')
+            break
+        else:
+            raise AssertionError('no unused COM1–COM32 slots in the test bottle')
+    return ports
+
+
+def check_serial_pair(binary, environment, expected, worker=None, ports=None, crossover=None, prefix=None):
+    if worker:
+        expect(run([worker, *windows_pair_arguments(binary, ports)], environment=environment, timeout=20), 0, expected)
+        return
+
+    with ExitStack() as cleanup:
+        masters, paths = [], []
+        for _ in range(2):
+            master, slave = os.openpty()
+            cleanup.callback(os.close, master)
+            cleanup.callback(os.close, slave)
+            masters.append(master)
+            paths.append(os.ttyname(slave))
+        if crossover:
+            ports = map_bottle_ports(prefix, paths, cleanup)
+            command = crossover.command(windows_pair_arguments(binary, ports))
+            environment |= {'CX_BOTTLE_PATH': str(prefix.parent), 'WINEDEBUG': '-all'}
+        else:
+            command = [binary, paths[0], 'pair', paths[1]]
+        with subprocess.Popen(command, env=environment, start_new_session=True,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as guest:
+            moved = [0, 0]
+            deadline = time.monotonic() + 25
+            try:
+                while guest.poll() is None and time.monotonic() < deadline:
+                    for source in select.select(masters, [], [], 0.1)[0]:
+                        index = masters.index(source)
+                        chunk = os.read(source, 1024)
+                        moved[index] += os.write(masters[1 - index], chunk)
+            finally:
+                if guest.poll() is None:
+                    os.killpg(guest.pid, signal.SIGKILL)
+                stdout, stderr = guest.communicate(timeout=5)
+            if guest.returncode or stdout != expected or moved != [10, 9]:
+                raise AssertionError(f'serial pair exit={guest.returncode}, bytes={moved}, '
+                                     f'stdout={stdout!r}, stderr={stderr!r}')

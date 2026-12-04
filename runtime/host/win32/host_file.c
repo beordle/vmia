@@ -4,6 +4,7 @@
 #include "file_locks.h"
 #include "host_pipe.h"
 #include "nt.h"
+#include "serial.h"
 #include "threads.h"
 #include "../../core/errno_map.h"
 #include "core/instance/instance.h"
@@ -13,6 +14,7 @@
 #include "../../core/fs/listing.h"
 #include "core/snapshot/snapshot.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -60,6 +62,7 @@ typedef struct {
     Entry pending;
     WindowsFileLocks locks; // a disk file's advisory locks (file_locks.h)
     uint64_t pipe;          // the host pipe it is an end of (windows_file_set_pipe), or 0
+    unsigned serial_port;
 } WindowsFile;
 
 static int flags_of(WindowsFile *file) {
@@ -74,8 +77,9 @@ static void bind_status(WindowsFile *file, Instance *instance, KernelObjectId id
     file->status_instance = instance;
     file->status_id = id;
     atomic_store(&file->shared_status, status);
-    if (file->type == FILE_TYPE_PIPE) {
-        unsigned kind = (flags_of(file) & KOPEN_ACCMODE) == KOPEN_WRONLY ?
+    if (file->serial_port || file->type == FILE_TYPE_PIPE) {
+        unsigned kind = file->serial_port ? KERNEL_HOST_READY_SERIAL :
+                        (flags_of(file) & KOPEN_ACCMODE) == KOPEN_WRONLY ?
                         KERNEL_HOST_READY_PIPE_WRITER : KERNEL_HOST_READY_FILE;
         kernel_host_ready_register(instance, &file->readiness, id, (uintptr_t)file->handle, kind);
     }
@@ -180,7 +184,13 @@ static int64_t overlapped_io(HANDLE handle, void *buffer, DWORD size, int writin
 // A transfer of a pipe or a console, which can wait: the worker's locks are dropped meanwhile.
 static int64_t stream_io(WindowsFile *file, void *buffer, size_t size, int writing, int flags) {
     int nonblocking = (flags & KOPEN_NONBLOCK) != 0;
-    if (nonblocking && !writing && file->type == FILE_TYPE_PIPE) {
+    if (nonblocking && !writing && file->serial_port) {
+        COMSTAT status;
+        int error = windows_serial_status(file->handle, &status);
+        if (error) return error;
+        if (!status.cbInQue) return -LINUX_EAGAIN;
+        if (size > status.cbInQue) size = status.cbInQue;
+    } else if (nonblocking && !writing && file->type == FILE_TYPE_PIPE) {
         DWORD available;
         if (PeekNamedPipe(file->handle, NULL, 0, NULL, &available, NULL)) {
             if (!available) return -LINUX_EAGAIN;
@@ -193,6 +203,7 @@ static int64_t stream_io(WindowsFile *file, void *buffer, size_t size, int writi
                          ? overlapped_io(file->handle, buffer, (DWORD)size, writing, nonblocking)
                          : waiting_io(file->handle, buffer, (DWORD)size, writing, nonblocking);
     block_end(file);
+    if (file->serial_port && nonblocking && !writing && !result) return -LINUX_EAGAIN;
     return result;
 }
 
@@ -362,6 +373,10 @@ static int64_t file_lseek(void *object, int64_t offset, int whence) {
 
 static int file_stat(void *object, KernelStat *out) {
     WindowsFile *file = object;
+    if (file->serial_port) {
+        kernel_serial_stat(file->serial_port, out);
+        return 0;
+    }
     return nt_stat(file->handle, file->type, out);
 }
 
@@ -416,6 +431,25 @@ static int file_utimens(void *object, const KernelTimespec times[2]) {
 
 static int64_t file_ioctl(void *object, uint32_t request, void *argument) {
     WindowsFile *file = object;
+    if (file->serial_port) {
+        if (request == KERNEL_TCSETSW || request == KERNEL_TCSETSF) {
+            // Wait for the transmit queue with the syscall locks released and signals enabled.
+            for (;;) {
+                COMSTAT status;
+                int error = windows_serial_status(file->handle, &status);
+                if (error) return error;
+                if (!status.cbOutQue) break;
+                HANDLE unused = NULL;
+                block_begin(file);
+                error = windows_wait_interruptible(&unused, 0, 5);
+                block_end(file);
+                if (error != -LINUX_ETIMEDOUT) return error;
+            }
+        }
+        int result = windows_serial_ioctl(file->handle, request, argument);
+        if (!result && request == KERNEL_TCFLSH) kernel_host_ready_refresh(&file->readiness);
+        return result;
+    }
     DWORD available;
     if (request != KERNEL_FIONREAD || file->type != FILE_TYPE_PIPE) return -LINUX_ENOTTY;
     if (!PeekNamedPipe(file->handle, NULL, 0, NULL, &available, NULL)) available = 0;
@@ -436,6 +470,7 @@ uint32_t windows_pipe_ready(void *handle, int writer) {
 
 static uint32_t file_poll_mask(void *object) {
     WindowsFile *file = object;
+    if (file->serial_port) return windows_serial_ready(file->handle);
     if (file->type != FILE_TYPE_PIPE) return GUEST_EVENT_IN | GUEST_EVENT_OUT;
     return windows_pipe_ready(file->handle, (flags_of(file) & KOPEN_ACCMODE) == KOPEN_WRONLY);
 }
@@ -490,7 +525,7 @@ static int file_lock_description(void *object, KernelObjectId *id) {
 
 static int file_poll_description(void *object, int create, KernelObjectId *id) {
     WindowsFile *file = object;
-    if (file->type != FILE_TYPE_PIPE) return 0;
+    if (!file->serial_port && file->type != FILE_TYPE_PIPE) return 0;
     if (create) {
         int error = promote_status(file);
         if (error) return error;
@@ -551,6 +586,13 @@ static void file_close(void *object) {
 }
 
 static int file_describe(void *obj, char *out, size_t cap) {
+    WindowsFile *file = obj;
+    if (file->serial_port) {
+        char name[KERNEL_SERIAL_NAME];
+        kernel_serial_name(file->serial_port, name);
+        int length = snprintf(out, cap, "/dev/%s", name);
+        return length < 0 || (size_t)length >= cap ? -LINUX_ENAMETOOLONG : 0;
+    }
     return kernel_file_inode_name(file_stat, obj, out, cap);
 }
 
@@ -669,6 +711,17 @@ const void *windows_file_owner(const GuestFdResource *resource) {
     return resource->ops == &windows_file_ops ? ((const WindowsFile *)resource->metadata)->owner : NULL;
 }
 
+int windows_serial_file(void *handle, unsigned port, uint64_t flags, const KernelBlockHooks *block,
+                        GuestFdResource *out) {
+    int error = windows_file_open(handle, flags, WINDOWS_FILE_OVERLAPPED, NULL, block, out);
+    if (!error) ((WindowsFile *)out->metadata)->serial_port = port;
+    return error;
+}
+
+int windows_file_is_serial(const GuestFdResource *resource) {
+    return resource->ops == &windows_file_ops && ((const WindowsFile *)resource->metadata)->serial_port;
+}
+
 void *windows_file_handle(const GuestFdResource *resource) {
     return resource->ops == &windows_file_ops ? ((const WindowsFile *)resource->metadata)->handle : NULL;
 }
@@ -695,13 +748,15 @@ int windows_file_inherit(const GuestFdResource *resource, WindowsFileRecord *rec
     HANDLE process = GetCurrentProcess(), copy;
     if (!DuplicateHandle(process, file->handle, process, &copy, 0, TRUE, DUPLICATE_SAME_ACCESS)) return -LINUX_EMFILE;
     *record = (WindowsFileRecord){.handle = (uint64_t)(uintptr_t)copy, .flags = (uint64_t)flags_of(file),
-                                  .properties = file->properties,
+                                  .properties = file->properties, .serial_port = file->serial_port,
                                   .description = file->type == FILE_TYPE_DISK ? windows_file_locks_share(&file->locks) : 0,
                                   .pipe = file->pipe};
     return 1;
 }
 
 int windows_file_adopt(const WindowsFileRecord *record, const KernelBlockHooks *block, GuestFdResource *out) {
+    if (record->serial_port)
+        return windows_serial_file((HANDLE)(uintptr_t)record->handle, record->serial_port, record->flags, block, out);
     int error = windows_file_open((HANDLE)(uintptr_t)record->handle, record->flags, record->properties, NULL, block, out);
     if (!error && record->description)
         windows_file_locks_adopt(&((WindowsFile *)out->metadata)->locks, record->description);

@@ -141,7 +141,11 @@ The event layer supplies `poll` and `ppoll` readiness for native FDs and eventfd
 
 The common devfs publishes the selected `/dev/ttyUSB0`–`ttyUSB31` and `/dev/ttyACM0`–`ttyACM31` nodes. Each open asks the instance broker for a host handle and enters the standard open-file-description lifecycle. The worker uses that handle for stream I/O and readiness. The broker opens the port without waiting for carrier and applies the requested blocking mode to subsequent I/O. It applies Linux termios and serial controls supported by the host driver. Authorization binds to the current IOKit device instance. Restart the runtime instance with an explicit mapping after unplugging and reconnecting a USB serial adapter.
 
-Linux uses the same guest ABI and test ELF against the native tty driver as a reference. The Windows COM adapter can publish the same devfs nodes through `KernelSerialDevices`. Its broker will resolve authorized COM ports, own the Win32 handles and implement serial I/O and readiness for the shared FD layer.
+Linux uses the same guest ABI and test ELF against the native tty driver as a reference.
+
+### Host serial ports on Windows
+
+`elfrun run --serial COM7 /dev/ttyUSB0 app.elf /dev/ttyUSB0` authorizes one host COM port for the guest instance. Repeat `--serial` to attach more ports. The broker opens the authorized Win32 communications handle and duplicates it into the worker. The shared devfs publishes the guest node and the Windows FD layer handles overlapped I/O, `poll`, `epoll` and raw termios. The Win32 port stays exclusive until the last duplicate handle closes. Guest termios supports standard baud rates, framing and flow control through the host driver, with `VTIME=0` and `VMIN=0` or `1`.
 
 ### Linux vDSO
 

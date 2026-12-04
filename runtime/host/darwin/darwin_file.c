@@ -613,7 +613,8 @@ static int serial_file(int fd, unsigned port, GuestFdResource *out) {
     return error;
 }
 
-static int open_serial_file(unsigned port, uint64_t flags, GuestFdResource *out) {
+static int open_serial_file(const void *context, unsigned port, uint64_t flags, GuestFdResource *out) {
+    (void)context;
     int fd = -1;
     int64_t error = job_call((JobRequest){.operation = JOB_SERIAL_OPEN, .serial_port = port,
                                           .argument = (int32_t)(flags & (KOPEN_ACCMODE | KOPEN_NONBLOCK))},

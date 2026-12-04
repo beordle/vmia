@@ -1000,7 +1000,9 @@ static int open_instance(void *section, const char *broker) {
     worker.instance.instance.reap_sockets = windows_broker_reap_sockets;
     worker.instance.instance.open_handle = open_handle;
     // The tmpfs mounts become the instance's, which all its processes share.
-    return windows_mounts_join(&worker.mounts, &worker.instance.instance);
+    error = windows_mounts_join(&worker.mounts, &worker.instance.instance);
+    if (!error) error = windows_serial_devices(&worker.mounts.vfs.dev.serial, &kernel_block_hooks);
+    return error;
 }
 
 // Makes worker.process, once set, a process of that instance: its first process, or fork child

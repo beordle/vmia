@@ -2,6 +2,7 @@
 #include <windows.h>
 
 #include "../host/win32/worker.h"
+#include "../host/win32/broker.h"
 #include "../host/win32/fd_events.h"
 #include "../host/win32/host_file.h"
 #include "../host/win32/host_pipe.h"
@@ -744,6 +745,9 @@ int windows_run_worker(const WindowsWorkerOptions *options) {
         failure = windows_mounts_mount(&win_engine.mounts, &win_engine.kernel_files, &win_engine.files, GUEST_AARCH64,
                                        &win_engine.image.memory, win_vfs_pid, win_vfs_ppid, &win_arm64_hooks);
     if (failure) return reject(failure);
+    if (options->broker && (windows_broker_join(options->broker) ||
+        windows_serial_devices(&win_engine.mounts.vfs.dev.serial, &win_arm64_hooks)))
+        return reject("cannot set up the instance's serial devices");
     win_engine.mounts.vfs.proc.cpu_features = win_engine.cpu_features;
     // The snapshot has the descriptors, the standard streams among them, and the CPU.
     if (restoring_snapshot) return restore_guest(options);
