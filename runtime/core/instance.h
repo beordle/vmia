@@ -13,6 +13,7 @@
 // Operations return what the system call returns: a value, or a negative Linux errno.
 
 #include "channel.h"
+#include "dcache.h"
 #include "fd_table.h"
 #include "fs/fuse/conn.h"
 #include "fs/tmpfs.h"
@@ -36,7 +37,8 @@ struct KernelEgress;
 // ends (the Linux worker's, which shares its address space: linux/host_process.h), so that what the
 // process left in its memory can still be done: its robust futex lists walked when SIGKILL or a
 // crash ended it (core/sys_process.h, "Who walks a robust list"). The process registers its keeper
-// here as it starts (kernel_instance_keep); the keeper says when its walk is done
+// here once it has memory another process can see, before it runs guest code that could put a
+// robust futex there (kernel_instance_keep); the keeper says when its walk is done
 // (kernel_instance_kept); whoever reaps the process waits for that before it reaps
 // (kernel_instance_process_ending), so the walk ends before the parent's wait returns, and before
 // the process's tids and its host process's id can be handed out again. Keepers are host state:
@@ -117,6 +119,10 @@ struct Instance {
     // workers mount is one of its mounts, by name. NULL where the instance has no shared memory:
     // each process then keeps its tmpfs to itself.
     KernelTmpStore *tmpfs;
+    // The journal of changes to names the directory entry cache keeps (core/dcache.h), through
+    // which a process hears of what the others changed. NULL where the instance has no shared
+    // memory: core/ then trusts no file system's names but an immutable one's.
+    KernelDcacheJournal *dcache;
     // signal_send and shared_object (ARCHITECTURE.md) join when their callers move here: the
     // macOS worker's signals with its remote implementation, SysV IPC with 7.3.
 };
@@ -151,6 +157,7 @@ typedef struct {
     KernelKeepers keepers; // host state, which no snapshot saves
     KernelLeaseTable leases;
     KernelTmpStore tmpfs;
+    KernelDcacheJournal dcache; // host state too: what the directory entry caches forget
     // Transient, and last: see above.
     KernelChannelPayloads payloads;
 } KernelInstanceShared;
@@ -190,8 +197,9 @@ void kernel_local_instance_forked(KernelLocalInstance *local);
 void kernel_instance_process_gone(Instance *instance, int64_t host, int status, uint64_t user_ns,
                                   uint64_t system_ns);
 
-// Host process `keeper` keeps the memory of host process `host`, which calls this as it starts,
-// before it runs guest code. 0, or -ENOSPC (no entry left: the process goes without a keeper).
+// Host process `keeper` keeps the memory of host process `host`, which calls this once it has
+// memory another process can see, before it runs guest code on it. 0, or -ENOSPC (no entry
+// left: the process goes without a keeper).
 int kernel_instance_keep(Instance *instance, int64_t host, int64_t keeper);
 
 // The keeper `keeper` of host process `host`, which is gone, starts on what its memory still holds

@@ -383,15 +383,11 @@ def measure_memory(case, runner, ctx, argv, env, profile):
 
 
 def make_runners(args, built, roots, state):
-    """(main configurations, extra configurations): the extra ones (AOT cold, CPU baselines, wine)
-    only run the cases README.md's matrix crosses them with."""
-    worker, cache = built['worker'], state / 'aot-cache'
-    main = [runners.Native(roots),
-            runners.Vmia(worker, roots, 'aot', 'host', 'warm', cache),
-            runners.Vmia(worker, roots, 'shadow', 'host', 'warm', cache)]
-    # The AOT engine's cold cache (startup cases only, configs_for) is in every matrix, the gate's
-    # included: translating every image a program maps is a cost of its own.
-    extra = [runners.Vmia(worker, roots, 'aot', 'host', 'cold', cache)]
+    """(main configurations, extra configurations): the extra ones (CPU baselines, wine) only run
+    the cases README.md's matrix crosses them with."""
+    worker = built['worker']
+    main = [runners.Native(roots), runners.Vmia(worker, roots, 'host')]
+    extra = []
     if args.matrix == 'gate':
         return main, extra
     main += [runners.Runsc(args.runsc, 'systrap', roots, state / 'runsc'),
@@ -401,8 +397,7 @@ def make_runners(args, built, roots, state):
         main.append(runners.Firecracker(args.firecracker, args.kernel, roots, state / 'firecracker'))
     if args.matrix == 'full':
         for cpu in ('x86-64-v2', 'x86-64-v3'):
-            for engine in ('aot', 'shadow'):
-                extra.append(runners.Vmia(worker, roots, engine, cpu, 'warm', cache))
+            extra.append(runners.Vmia(worker, roots, cpu))
         if 'wine_worker' in built:
             extra.append(runners.VmiaWine(built['wine_worker'], args.wine, args.wineprefix, roots, 'host'))
     return main, extra
@@ -413,9 +408,6 @@ def configs_for(case, main, extra):
     for runner in extra:
         if runner.family == 'vmia-wine':
             if case.wine:
-                chosen.append(runner)
-        elif runner.config.get('cache') == 'cold':
-            if case.group == 'start':
                 chosen.append(runner)
         elif case.group in workloads.SWEEP_GROUPS:
             chosen.append(runner)
@@ -510,7 +502,6 @@ def run_case(case, configs, ctx, args, log):
             record = records[runner.label]
             if record['result'] != 'PASS':
                 continue
-            runner.begin_repetition(case)
             try:
                 with ctx.quiet():
                     got = measure(case, runner, ctx)
@@ -525,7 +516,6 @@ def run_case(case, configs, ctx, args, log):
     for runner in active:
         record = records[runner.label]
         if record['result'] == 'PASS' and runner.stats_env():
-            runner.begin_repetition(case)
             try:
                 with ctx.quiet():
                     got = measure(case, runner, ctx, env=runner.stats_env())
@@ -566,7 +556,6 @@ def profile(case, runner, ctx, directory):
     or //anon."""
     directory.mkdir(parents=True, exist_ok=True)
     data = directory / f'{case.name}.{runner.label}.data'
-    runner.begin_repetition(case)
     try:
         with ctx.quiet():
             measure(case, runner, ctx, profile=data)
@@ -606,7 +595,7 @@ class Session:
         self.built = build(out, self.zig, self.cc, self.rootfs, want_wine)
         # The tree as it was built, whatever changes while the cases run.
         self.build_info = describe_build(self.built['worker'], self.zig, self.cc)
-        self.roots = {'bench': str(self.built['root']), 'host': '/'}
+        self.roots = {'bench': str(self.built['root']), 'host': '/', 'overlay': str(self.built['root'])}
         if self.rootfs:
             self.roots['alpine'] = str(self.rootfs)
         state = out / 'state'
@@ -738,7 +727,7 @@ def report(document):
         if record['label'] not in labels:
             labels.append(record['label'])
     main = [label for label in labels if label != 'native' and not label.startswith('vmia-wine')
-            and '-x86-64-' not in label and not label.endswith('-cold')]
+            and '-x86-64-' not in label]
     sweep = [label for label in labels if '-x86-64-' in label]
     wine = [label for label in labels if label.startswith('vmia-wine')]
     host, build_info, options = document['host'], document['build'], document['options']
@@ -779,9 +768,7 @@ def report(document):
         cases = [case for case in workloads.CASES if case.group == group and case.name in by_case]
         if not cases:
             continue
-        # Startup shows the AOT engine's cold cache beside its warm one (README, "Startup").
-        columns = main + [label for label in labels if label.endswith('-cold') and '-x86-64-' not in label] if (
-            group == 'start') else main
+        columns = main
         lines += [f'## {group}', '', '| case | native | ' + ' | '.join(columns) + ' |',
                   '| --- | --- | ' + ' | '.join('---' for _ in columns) + ' |']
         for case in cases:
@@ -803,10 +790,6 @@ def report(document):
                 note = document['configurations'].get(label, {}).get('startup_note')
                 if note:
                     lines.append(f'- `{label}`: {note}.')
-            if columns != main:
-                lines.append('- `vmia-aot-cold` starts every repetition on an empty `ELFRUN_CACHE_DIR` (the '
-                             'translation a first run pays, of every image it maps); `vmia-aot-warm` on a cache '
-                             'primed by the warmup run.')
             lines.append('- Startup is the time from spawn to the first byte of output; the time to exit is in '
                          '`results.json` (`extra.exit_ms`).')
             lines.append('')
@@ -816,9 +799,9 @@ def report(document):
             lines.append(f'- `{label}` on {", ".join(f"`{n}`" for n in names)}: {detail}')
         lines.append('')
     stats_rows = [r for r in results if r.get('engine_stats') and 'error' not in r['engine_stats']
-                  and r['label'] in ('vmia-aot-warm', 'vmia-shadow')]
+                  and r['label'] == 'vmia-shadow']
     if stats_rows:
-        keys = ('blocks', 'image_blocks', 'image_hits', 'lookups', 'indirect_misses', 'watch_faults',
+        keys = ('blocks', 'lookups', 'indirect_misses', 'watch_faults',
                 'invalidations', 'shadow_bytes', 'metadata_bytes')
         lines += ['## Engine statistics', '',
                   'From one unmeasured run per vmia configuration with `ELFRUN_SHADOW_STATS=1` (the line of the '
@@ -956,7 +939,7 @@ def main():
     run = commands.add_parser('run')
     comparator_options(run)
     run.add_argument('--matrix', choices=('full', 'main'), default='full',
-                     help='full: README.md\'s matrix; main: native, vmia aot and shadow, runsc, qemu only')
+                     help='full: README.md\'s matrix; main: native, vmia, runsc, qemu only')
     run.add_argument('--cases', nargs='*', default=['all'])
     run.add_argument('--rootfs', default=str(DEFAULT_CACHE / 'rootfs'))
     run.add_argument('--runsc', default=str(DEFAULT_CACHE / 'tools/runsc'))

@@ -2,7 +2,7 @@
 
 tests/elf-runtime/suite.py --suite SUITE runs this (README.md, section 4):
 
-    python3 tests/elf-runtime/suite.py --suite ltp --cell x86_64-linux-worker-aot \\
+    python3 tests/elf-runtime/suite.py --suite ltp --cell x86_64-linux-worker-shadow \\
         [--cell ...] [--work DIR] [--subset smoke] [--case 'mmap*'] [--jobs N] [--repeat N] \\
         [--update-expectations] [--oracle results/ltp/x86_64-linux-native.json]
 
@@ -59,8 +59,7 @@ BATCH_ALLOWANCE = 5        # seconds a batch may take per case whose native time
 NATIVE_FACTOR = 10         # a case may take this many times its native duration ...
 NATIVE_FLOOR = 30          # ... plus this many seconds, when that is less than its own timeout
 LOG_LIMIT = 64 * 1024
-DEFAULT_CELLS = ('x86_64-linux-native', 'x86_64-linux-worker-aot', 'x86_64-linux-worker-shadow',
-                 'x86_64-windows-wine-shadow')
+DEFAULT_CELLS = ('x86_64-linux-native', 'x86_64-linux-worker-shadow', 'x86_64-windows-wine-shadow')
 
 
 class SetupError(Exception):

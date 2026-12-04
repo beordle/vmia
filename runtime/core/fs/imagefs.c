@@ -9,6 +9,7 @@
 #include "imagefs.h"
 #include "kernfs.h"
 #include "../abi_wire.h"
+#include "../dcache.h"
 #include "../errno_map.h"
 #include "../fd_events.h"
 #include "../sha256.h"
@@ -419,6 +420,33 @@ static int imagefs_stat(void *instance, KernelFsNode dir, const char *path, int 
     return error;
 }
 
+// One step of a walk (KernelFsOps.lookup): the image's entries are found by their whole path,
+// so the step is one search, and a directory's node is its entry.
+static int imagefs_lookup(void *instance, KernelFsNode dir, const char *name, KernelStat *out, KernelFsNode *child) {
+    const KernelImageFs *fs = instance;
+    Entry parent = node_entry(fs, dir);
+    char key[KERNEL_PATH_MAX];
+    size_t length = parent.length, name_length = strlen(name);
+    if (length + 1 + name_length >= sizeof(key)) return -LINUX_ENAMETOOLONG;
+    memcpy(key, entry_path(fs, parent), length);
+    key[length++] = '/';
+    memcpy(key + length, name, name_length);
+    length += name_length;
+    Entry entry;
+    int error = find(fs, key, length, &entry);
+    if (error) return error;
+    fill_stat(fs, entry, out);
+    if (child && is_type(entry.mode, MODE_DIRECTORY))
+        *child = (KernelFsNode){.handle = entry.index, .aux = (uint32_t)entry.length};
+    return 0;
+}
+
+// Nothing in an image ever changes: what a walk learns of it holds for good.
+static int imagefs_cache_policy(void *instance) {
+    (void)instance;
+    return KERNEL_FS_CACHE_IMMUTABLE;
+}
+
 static int imagefs_statfs(void *instance, KernelFsNode dir, const char *path, KernelStatfs *out) {
     const KernelImageFs *fs = instance;
     Entry entry;
@@ -486,6 +514,8 @@ static int imagefs_snapshot(void *instance, KernelFsSnapshot *out) {
 const KernelFsOps kernel_imagefs_ops = {
     .open = imagefs_open,
     .stat = imagefs_stat,
+    .lookup = imagefs_lookup,
+    .cache_policy = imagefs_cache_policy,
     .statfs = imagefs_statfs,
     .readlink = imagefs_readlink,
     .describe = imagefs_describe,

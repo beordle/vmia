@@ -1,6 +1,7 @@
 // Snapshots of a guest process, and restoring one (core/snapshot.h, refactor/11-snapshot.md).
 
 #include "snapshot.h"
+#include "dcache.h"
 #include "net/unix_socket.h"
 #include "../abi/guest_abi.h"
 #include "clock.h"
@@ -17,6 +18,7 @@
 #include "sys_file.h"
 #include "sys_process.h"
 #include "sys_signal.h"
+#include "vdso.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -689,6 +691,12 @@ static void put_process(KernelSnapshotSave *save, SnapshotWriter *out) {
     snapshot_put_u32(out, (uint32_t)cmdline);
     if (cmdline) snapshot_put_bytes(out, save->proc->cmdline, cmdline);
     snapshot_put_u32(out, (uint32_t)files->table->soft_limit);
+    // Grown: the vDSO page the worker keeps (core/vdso.h) and its version, for a restore to keep
+    // it again; none (0) where the worker keeps no page. The page itself is in the memory, off.
+    uint32_t vdso_version;
+    GuestAddress vdso = guest_vdso_clock_page(&vdso_version);
+    snapshot_put_u64(out, vdso.value);
+    snapshot_put_u32(out, vdso_version);
     snapshot_end(out);
 }
 
@@ -940,6 +948,9 @@ int kernel_snapshot_take(KernelTask *control, KernelSnapshotSave *save, Snapshot
     }
     save->threads = threads;
     save->thread_count = parked;
+    // The clock page goes into the snapshot off: whatever restores it, on whatever host, reads
+    // time by system calls until it keeps the page again (core/vdso.h).
+    guest_vdso_clock_suspend();
     int error = parked ? kernel_snapshot_save(save, out) : FAIL(save, -LINUX_ESRCH, "the process has no thread left");
     save->threads = NULL;
     save->thread_count = 0;
@@ -948,6 +959,7 @@ int kernel_snapshot_take(KernelTask *control, KernelSnapshotSave *save, Snapshot
 }
 
 void kernel_snapshot_resume(KernelTask *control) {
+    guest_vdso_clock_resume();
     kernel_signal_thaw(control->process);
     kernel_lock_release(control);
 }
@@ -1236,7 +1248,16 @@ static int restore_process(KernelSnapshotRestore *restore, RestoreState *state, 
     uint32_t cmdline = snapshot_get_u32(in);
     const void *arguments = snapshot_get_view(in, cmdline);
     uint32_t limit = snapshot_get_u32(in);
+    uint64_t vdso = 0;
+    uint32_t vdso_version = 0;
+    if (snapshot_more(in)) { // a vDSO page the writer kept
+        vdso = snapshot_get_u64(in);
+        vdso_version = snapshot_get_u32(in);
+    }
     if (error || in->error) return FAIL(restore, error ? error : in->error, "the snapshot's process record is damaged");
+    // The memory is back: a page of a version this build keeps is kept again (it is off until then).
+    if (vdso && restore->memory)
+        guest_vdso_clock_attach(restore->memory, &process->locks.mm, (GuestAddress){vdso}, vdso_version);
     // The host routes each signal as the guest's dispositions say.
     kernel_signal_route_all(process);
     if ((error = kernel_files_chdir(files, path)))
@@ -1554,6 +1575,9 @@ static uint32_t section_version(uint32_t type) {
 
 int kernel_snapshot_restore(KernelSnapshotRestore *restore, const void *data, size_t size) {
     restore->message[0] = 0;
+    // The directory entry cache is host state no snapshot holds: the restored process starts
+    // without one, whatever this worker looked up before (core/dcache.h).
+    kernel_dcache_flush(NULL);
     if (!restore->process->abi || !restore->process->abi->context_decode || !restore->thread)
         return FAIL(restore, -LINUX_ENOTSUP, "this worker cannot restore a guest's registers");
     SnapshotReader stream;

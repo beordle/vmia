@@ -73,6 +73,10 @@ enum {
     // returns it until the notice is out, as Linux's parent has the signal pending by the time its
     // wait sees the zombie.
     KERNEL_PID_NOTICE_PENDING = 64,
+    // A vfork child that runs on host thread `host_thread` of its parent's host process
+    // (core/vfork.h, kernel_vfork_start): a signal for the process goes to that thread. Cleared
+    // when it gets a host process of its own (kernel_ptable_set_host).
+    KERNEL_PID_VFORK = 128,
 };
 
 // One process or thread. A process record stands for the thread group and for its first
@@ -89,9 +93,7 @@ typedef struct {
     uint8_t flags;      // KERNEL_PID_*
     int32_t status;     // process: its wait status, once it stopped, continued or ended
     _Atomic uint32_t events; // process: changes when one of its children does; waits sleep on it
-    // process: the signal its own default action is stopping it by (kernel_ptable_stopping), until
-    // its stop is reported (kernel_ptable_stopped); 0 for none.
-    uint32_t stop_signal;
+    uint32_t reserved;
     // What the host needs to reach it: for a process, its host process; for a thread, its host
     // process and its host thread. Opaque to core/ (a host pid, a Windows process id...).
     int64_t host, host_thread;
@@ -181,8 +183,10 @@ typedef struct KernelProcessTableHost {
     void (*receive)(void *context);
     // Sends `signal` from the kernel (si_code SI_KERNEL, no sender) to host process `host`: what a
     // terminal sends a group (a typed ^C, ^\ or ^Z; a hangup's SIGHUP and SIGCONT) and what an
-    // orphaned group with stopped members gets. Called with the lock released.
-    void (*signal)(void *context, int64_t host, int signal);
+    // orphaned group with stopped members gets. For a vfork child that runs on a thread of its
+    // parent's host process (KERNEL_PID_VFORK), `vfork_thread` is that host thread, which takes
+    // the signal for the child (HOST_SIGNAL_VFORK); 0 otherwise. Called with the lock released.
+    void (*signal)(void *context, int64_t host, int64_t vfork_thread, int signal);
 } KernelProcessTableHost;
 
 // A process's view of the table: the shared records, and this host's part.
@@ -258,15 +262,10 @@ void kernel_ptable_exit(KernelProcessTable *table, int32_t pid, int32_t status);
 // are taken. Returns its pid, or 0 when the table does not know the host process.
 int32_t kernel_ptable_host_exited(KernelProcessTable *table, int64_t host, int32_t status, uint64_t user_ns,
                                   uint64_t system_ns);
-// Process `pid` stops by the default action of `signal`, a stop signal, which the host carries out
-// with a stop of its own (SIGSTOP: on Linux, a host process group the host sees as orphaned would
-// drop SIGTSTP, SIGTTIN and SIGTTOU, and which group that is depends on the host session the
-// instance runs in, not on the guest's). Takes no lock: callable from a signal handler.
-void kernel_ptable_stopping(KernelProcessTable *table, int32_t pid, int signal);
-// Process `pid` stopped by signal `signal` (as its host process's wait status says), or
-// (`signal` 0) continued: its parent is told. A stop the process's own default action made
-// (kernel_ptable_stopping) is reported by the guest's signal. Returns the signal reported.
-int kernel_ptable_stopped(KernelProcessTable *table, int32_t pid, int signal);
+// Process `pid` stopped by signal `signal`, or (`signal` 0) continued: its parent is told.
+void kernel_ptable_stopped(KernelProcessTable *table, int32_t pid, int signal);
+// The signal process `pid` is stopped by, 0 when it runs (or is not there).
+int kernel_ptable_stop_signal(KernelProcessTable *table, int32_t pid);
 // Sets or clears one of KERNEL_PID_SUBREAPER and KERNEL_PID_NOCLDWAIT; returns whether it was set.
 int kernel_ptable_flag(KernelProcessTable *table, int32_t pid, unsigned flag, int set);
 
@@ -332,6 +331,7 @@ typedef struct {
     uint32_t uid, suid;
     int32_t sid;
     int32_t tgid; // its process
+    int vfork;    // a process that is a vfork child on host thread `host_thread` (KERNEL_PID_VFORK)
 } KernelSignalTarget;
 
 // The processes kill(pid) from process `caller` reaches: `pid` itself, 0 for the caller's group, -1
@@ -407,5 +407,10 @@ int kernel_ptable_terminal_background(KernelProcessTable *table, int32_t pid, ui
 // Whether process `pid` is in the foreground group of terminal `terminal`, which its session
 // controls. Takes no lock: callable from a signal handler.
 int kernel_ptable_in_foreground(const KernelProcessTable *table, int32_t pid, uint32_t terminal);
+// The vfork children that run on threads of host process `host` (KERNEL_PID_VFORK) and are in the
+// foreground group of terminal `terminal`: the host thread of each, at most `max` of them in
+// `threads`. Returns how many. Takes no lock: callable from a signal handler.
+int kernel_ptable_foreground_vfork(const KernelProcessTable *table, int64_t host, uint32_t terminal, int64_t *threads,
+                                   int max);
 
 #endif

@@ -153,60 +153,6 @@
    "config": {
     "comparator": "vmia",
     "backend": "linux",
-    "engine": "aot",
-    "cpu": "host",
-    "cache": "warm"
-   },
-   "label": "vmia-aot-warm",
-   "unit": "ms",
-   "better": "lower",
-   "result": "PASS",
-   "samples": [
-    5.1481,
-    4.6099,
-    4.6198,
-    4.7316,
-    9.0853
-   ],
-   "engine_stats": {
-    "blocks": 8,
-    "images": 2,
-    "image_blocks": 259,
-    "image_hits": 2,
-    "image_stores": 0,
-    "image_mapped": 44048,
-    "direct_patches": 5,
-    "invalidations": 0,
-    "watch_faults": 0,
-    "traps": 0,
-    "lookups": 1,
-    "indirect_misses": 31,
-    "shadow_bytes": 45904,
-    "bank_reserved": 134217728,
-    "bank_committed": 196608,
-    "metadata_bytes": 2672,
-    "table_bytes": 1048576,
-    "processes_reporting": 1
-   },
-   "median": 4.7316,
-   "p95": 9.0853,
-   "min": 4.6099,
-   "max": 9.0853,
-   "cv": 0.3076,
-   "noisy": true,
-   "native_median": 1.5667,
-   "ratio_to_native": 3.020105955192443,
-   "ratio_p95": 5.799004276504755,
-   "extra": {
-    "exit_ms": 6.128
-   },
-   "probe_drift": 0.0376
-  },
-  {
-   "case": "start.static",
-   "config": {
-    "comparator": "vmia",
-    "backend": "linux",
     "engine": "shadow",
     "cpu": "host"
    },
@@ -256,60 +202,6 @@
    "probe_drift": 0.0376
   },
   {
-   "case": "start.static",
-   "config": {
-    "comparator": "vmia",
-    "backend": "linux",
-    "engine": "aot",
-    "cpu": "host",
-    "cache": "cold"
-   },
-   "label": "vmia-aot-cold",
-   "unit": "ms",
-   "better": "lower",
-   "result": "PASS",
-   "samples": [
-    4.7973,
-    5.2381,
-    4.9514,
-    11.317,
-    6.4249
-   ],
-   "engine_stats": {
-    "blocks": 8,
-    "images": 2,
-    "image_blocks": 259,
-    "image_hits": 0,
-    "image_stores": 2,
-    "image_mapped": 0,
-    "direct_patches": 5,
-    "invalidations": 0,
-    "watch_faults": 0,
-    "traps": 0,
-    "lookups": 1,
-    "indirect_misses": 31,
-    "shadow_bytes": 45904,
-    "bank_reserved": 134217728,
-    "bank_committed": 196608,
-    "metadata_bytes": 2672,
-    "table_bytes": 1048576,
-    "processes_reporting": 1
-   },
-   "median": 5.2381,
-   "p95": 11.317,
-   "min": 4.7973,
-   "max": 11.317,
-   "cv": 0.3748,
-   "noisy": true,
-   "native_median": 1.5667,
-   "ratio_to_native": 3.343396949001085,
-   "ratio_p95": 7.2234633305674345,
-   "extra": {
-    "exit_ms": 6.676
-   },
-   "probe_drift": 0.0376
-  },
-  {
    "case": "sys.getpid",
    "config": {
     "comparator": "native"
@@ -334,57 +226,6 @@
    "native_median": 71.437,
    "ratio_to_native": 1.0,
    "ratio_p95": 1.001805786917144,
-   "probe_drift": 0.0376
-  },
-  {
-   "case": "sys.getpid",
-   "config": {
-    "comparator": "vmia",
-    "backend": "linux",
-    "engine": "aot",
-    "cpu": "host",
-    "cache": "warm"
-   },
-   "label": "vmia-aot-warm",
-   "unit": "ns/op",
-   "better": "lower",
-   "result": "PASS",
-   "samples": [
-    153.792,
-    150.246,
-    154.48,
-    155.541,
-    153.298
-   ],
-   "engine_stats": {
-    "blocks": 30,
-    "images": 2,
-    "image_blocks": 2789,
-    "image_hits": 2,
-    "image_stores": 0,
-    "image_mapped": 449392,
-    "direct_patches": 24,
-    "invalidations": 0,
-    "watch_faults": 0,
-    "traps": 0,
-    "lookups": 1,
-    "indirect_misses": 78,
-    "shadow_bytes": 456568,
-    "bank_reserved": 134217728,
-    "bank_committed": 655360,
-    "metadata_bytes": 7128,
-    "table_bytes": 1048576,
-    "processes_reporting": 1
-   },
-   "median": 153.792,
-   "p95": 155.541,
-   "min": 150.246,
-   "max": 155.541,
-   "cv": 0.0116,
-   "noisy": false,
-   "native_median": 71.437,
-   "ratio_to_native": 2.1528339655920603,
-   "ratio_p95": 2.177317076584963,
    "probe_drift": 0.0376
   },
   {
@@ -469,57 +310,6 @@
    "config": {
     "comparator": "vmia",
     "backend": "linux",
-    "engine": "aot",
-    "cpu": "host",
-    "cache": "warm"
-   },
-   "label": "vmia-aot-warm",
-   "unit": "ns/op",
-   "better": "lower",
-   "result": "PASS",
-   "samples": [
-    882.839,
-    912.648,
-    893.999,
-    901.513,
-    900.447
-   ],
-   "engine_stats": {
-    "blocks": 30,
-    "images": 2,
-    "image_blocks": 2789,
-    "image_hits": 2,
-    "image_stores": 0,
-    "image_mapped": 449392,
-    "direct_patches": 24,
-    "invalidations": 0,
-    "watch_faults": 0,
-    "traps": 0,
-    "lookups": 1,
-    "indirect_misses": 88,
-    "shadow_bytes": 456568,
-    "bank_reserved": 134217728,
-    "bank_committed": 655360,
-    "metadata_bytes": 7744,
-    "table_bytes": 1048576,
-    "processes_reporting": 1
-   },
-   "median": 900.447,
-   "p95": 912.648,
-   "min": 882.839,
-   "max": 912.648,
-   "cv": 0.0109,
-   "noisy": false,
-   "native_median": 257.749,
-   "ratio_to_native": 3.4935033695572044,
-   "ratio_p95": 3.5408401196512886,
-   "probe_drift": 0.0376
-  },
-  {
-   "case": "sys.pipe-rw",
-   "config": {
-    "comparator": "vmia",
-    "backend": "linux",
     "engine": "shadow",
     "cpu": "host"
    },
@@ -590,57 +380,6 @@
    "native_median": 27470.787,
    "ratio_to_native": 1.0,
    "ratio_p95": 1.0351903642221827,
-   "probe_drift": 0.0376
-  },
-  {
-   "case": "proc.fork-exit-wait",
-   "config": {
-    "comparator": "vmia",
-    "backend": "linux",
-    "engine": "aot",
-    "cpu": "host",
-    "cache": "warm"
-   },
-   "label": "vmia-aot-warm",
-   "unit": "ns/op",
-   "better": "lower",
-   "result": "PASS",
-   "samples": [
-    292591.357,
-    295427.349,
-    297945.271,
-    345221.785,
-    288266.408
-   ],
-   "engine_stats": {
-    "blocks": 36,
-    "images": 2,
-    "image_blocks": 2789,
-    "image_hits": 2,
-    "image_stores": 0,
-    "image_mapped": 449392,
-    "direct_patches": 26,
-    "invalidations": 0,
-    "watch_faults": 0,
-    "traps": 0,
-    "lookups": 1,
-    "indirect_misses": 90,
-    "shadow_bytes": 457704,
-    "bank_reserved": 134217728,
-    "bank_committed": 655360,
-    "metadata_bytes": 8216,
-    "table_bytes": 1048576,
-    "processes_reporting": 381
-   },
-   "median": 295427.349,
-   "p95": 345221.785,
-   "min": 288266.408,
-   "max": 345221.785,
-   "cv": 0.0688,
-   "noisy": true,
-   "native_median": 27470.787,
-   "ratio_to_native": 10.754236818916036,
-   "ratio_p95": 12.566869125373072,
    "probe_drift": 0.0376
   },
   {
@@ -725,57 +464,6 @@
    "config": {
     "comparator": "vmia",
     "backend": "linux",
-    "engine": "aot",
-    "cpu": "host",
-    "cache": "warm"
-   },
-   "label": "vmia-aot-warm",
-   "unit": "ns/op",
-   "better": "lower",
-   "result": "PASS",
-   "samples": [
-    1416.978,
-    1450.469,
-    1398.164,
-    1385.725,
-    1377.242
-   ],
-   "engine_stats": {
-    "blocks": 32,
-    "images": 2,
-    "image_blocks": 2789,
-    "image_hits": 2,
-    "image_stores": 0,
-    "image_mapped": 449392,
-    "direct_patches": 26,
-    "invalidations": 0,
-    "watch_faults": 0,
-    "traps": 0,
-    "lookups": 1,
-    "indirect_misses": 80,
-    "shadow_bytes": 456824,
-    "bank_reserved": 134217728,
-    "bank_committed": 655360,
-    "metadata_bytes": 7432,
-    "table_bytes": 1048576,
-    "processes_reporting": 1
-   },
-   "median": 1398.164,
-   "p95": 1450.469,
-   "min": 1377.242,
-   "max": 1450.469,
-   "cv": 0.0185,
-   "noisy": true,
-   "native_median": 1405.487,
-   "ratio_to_native": 0.9947897063437797,
-   "ratio_p95": 1.032004564965738,
-   "probe_drift": 0.0515
-  },
-  {
-   "case": "mem.page-fault",
-   "config": {
-    "comparator": "vmia",
-    "backend": "linux",
     "engine": "shadow",
     "cpu": "host"
    },
@@ -853,57 +541,6 @@
    "config": {
     "comparator": "vmia",
     "backend": "linux",
-    "engine": "aot",
-    "cpu": "host",
-    "cache": "warm"
-   },
-   "label": "vmia-aot-warm",
-   "unit": "ms",
-   "better": "lower",
-   "result": "PASS",
-   "samples": [
-    38.5,
-    38.1,
-    38.3,
-    38.2,
-    37.8
-   ],
-   "engine_stats": {
-    "blocks": 28,
-    "images": 2,
-    "image_blocks": 1005,
-    "image_hits": 2,
-    "image_stores": 0,
-    "image_mapped": 168704,
-    "direct_patches": 23,
-    "invalidations": 0,
-    "watch_faults": 0,
-    "traps": 0,
-    "lookups": 1,
-    "indirect_misses": 73,
-    "shadow_bytes": 174480,
-    "bank_reserved": 134217728,
-    "bank_committed": 393216,
-    "metadata_bytes": 6752,
-    "table_bytes": 1048576,
-    "processes_reporting": 1
-   },
-   "median": 38.2,
-   "p95": 38.5,
-   "min": 37.8,
-   "max": 38.5,
-   "cv": 0.0061,
-   "noisy": true,
-   "native_median": 21.8,
-   "ratio_to_native": 1.7522935779816515,
-   "ratio_p95": 1.7660550458715596,
-   "probe_drift": 0.0515
-  },
-  {
-   "case": "cpu.fib",
-   "config": {
-    "comparator": "vmia",
-    "backend": "linux",
     "engine": "shadow",
     "cpu": "host"
    },
@@ -974,57 +611,6 @@
    "native_median": 136.3,
    "ratio_to_native": 1.0,
    "ratio_p95": 1.0029347028613351,
-   "probe_drift": 0.0515
-  },
-  {
-   "case": "cpu.dispatch",
-   "config": {
-    "comparator": "vmia",
-    "backend": "linux",
-    "engine": "aot",
-    "cpu": "host",
-    "cache": "warm"
-   },
-   "label": "vmia-aot-warm",
-   "unit": "ms",
-   "better": "lower",
-   "result": "PASS",
-   "samples": [
-    224.9,
-    225.1,
-    223.2,
-    219.8,
-    221.9
-   ],
-   "engine_stats": {
-    "blocks": 28,
-    "images": 2,
-    "image_blocks": 1005,
-    "image_hits": 2,
-    "image_stores": 0,
-    "image_mapped": 168704,
-    "direct_patches": 23,
-    "invalidations": 0,
-    "watch_faults": 0,
-    "traps": 0,
-    "lookups": 1,
-    "indirect_misses": 78,
-    "shadow_bytes": 174480,
-    "bank_reserved": 134217728,
-    "bank_committed": 393216,
-    "metadata_bytes": 7032,
-    "table_bytes": 1048576,
-    "processes_reporting": 1
-   },
-   "median": 223.2,
-   "p95": 225.1,
-   "min": 219.8,
-   "max": 225.1,
-   "cv": 0.0089,
-   "noisy": true,
-   "native_median": 136.3,
-   "ratio_to_native": 1.6375641966250916,
-   "ratio_p95": 1.651504035216434,
    "probe_drift": 0.0515
   },
   {
@@ -1116,45 +702,6 @@
    "config": {
     "comparator": "vmia",
     "backend": "linux",
-    "engine": "aot",
-    "cpu": "host",
-    "cache": "warm"
-   },
-   "label": "vmia-aot-warm",
-   "unit": "KiB PSS/process",
-   "better": "lower",
-   "result": "PASS",
-   "samples": [
-    650.5294,
-    647.2941,
-    647.4118,
-    654.1765,
-    655.8235
-   ],
-   "engine_stats": {},
-   "median": 650.5294,
-   "p95": 655.8235,
-   "min": 647.2941,
-   "max": 655.8235,
-   "cv": 0.0053,
-   "noisy": true,
-   "native_median": 17.4706,
-   "ratio_to_native": 37.23566448776802,
-   "ratio_p95": 37.53869357663732,
-   "extra": {
-    "rss_kib": 112148,
-    "pss_kib": 11059,
-    "private_kib": 5776,
-    "commit_kib": 352528,
-    "host_processes": 18
-   },
-   "probe_drift": 0.0515
-  },
-  {
-   "case": "mem.forks-static",
-   "config": {
-    "comparator": "vmia",
-    "backend": "linux",
     "engine": "shadow",
     "cpu": "host"
    },
@@ -1199,38 +746,12 @@
    "startup_note": "",
    "indicative": false
   },
-  "vmia-aot-warm": {
-   "config": {
-    "comparator": "vmia",
-    "backend": "linux",
-    "engine": "aot",
-    "cpu": "host",
-    "cache": "warm"
-   },
-   "available": true,
-   "pin": null,
-   "startup_note": "",
-   "indicative": false
-  },
   "vmia-shadow": {
    "config": {
     "comparator": "vmia",
     "backend": "linux",
     "engine": "shadow",
     "cpu": "host"
-   },
-   "available": true,
-   "pin": null,
-   "startup_note": "",
-   "indicative": false
-  },
-  "vmia-aot-cold": {
-   "config": {
-    "comparator": "vmia",
-    "backend": "linux",
-    "engine": "aot",
-    "cpu": "host",
-    "cache": "cold"
    },
    "available": true,
    "pin": null,

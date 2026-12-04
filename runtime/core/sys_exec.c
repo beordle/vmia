@@ -54,7 +54,7 @@ static void free_vector(char **vector) {
 }
 
 void kernel_exec_release(KernelExec *exec) {
-    free(exec->data);
+    kernel_file_bytes_release(&exec->contents);
     if (exec->file) guest_file_release(exec->file);
     free_vector(exec->argv);
     free_vector(exec->envp);
@@ -101,14 +101,15 @@ static int load(KernelFiles *files, KernelExec *exec) {
     strcpy(current, exec->path);
     for (int depth = 0;; ++depth) {
         int opened = !exec->file;
-        int error = exec->file ? kernel_file_load(exec->file, &exec->data, &exec->size)
-                               : kernel_files_load(files, current, &exec->data, &exec->size, &exec->file);
+        int error = exec->file ? kernel_file_load(exec->file, &exec->contents)
+                               : kernel_files_load(files, current, &exec->contents, &exec->file);
         if (error) return error;
         if (kernel_path_normalize(files->cwd.path, current, exec->program, sizeof(exec->program), NULL))
             return -LINUX_ENAMETOOLONG;
         char interpreter[256], argument[256];
         int has_argument;
-        if (!kernel_exec_shebang((const char *)exec->data, exec->size, interpreter, argument, &has_argument)) {
+        if (!kernel_exec_shebang((const char *)exec->contents.data, exec->contents.size, interpreter, argument,
+                                 &has_argument)) {
             // A file opened here is named as Linux names it, by the path its links lead to: that of
             // /bin/busybox for /bin/sh, of the program itself for /proc/self/exe.
             char named[KERNEL_PATH_MAX];
@@ -123,8 +124,7 @@ static int load(KernelFiles *files, KernelExec *exec) {
         if (has_argument) front[count++] = argument;
         front[count++] = current;
         if ((error = prepend(exec, count, front, 1))) return error;
-        free(exec->data);
-        exec->data = NULL;
+        kernel_file_bytes_release(&exec->contents);
         guest_file_release(exec->file);
         exec->file = NULL;
         strcpy(current, interpreter);

@@ -48,6 +48,12 @@ int32_t windows_thread_tid(const KernelTask *task);
 // removes threads, and takes no lock a thread holds while it adds or removes one.
 void windows_threads_for_each(void (*visit)(KernelTask *task, void *context), void *context);
 
+// Holds the registry exclusively, which keeps every poster of signals out (windows/signals.c posts
+// with it held shared): the calling thread's vfork moves its task between processes meanwhile
+// (core/vfork.h, the host's part).
+void windows_threads_lock(void);
+void windows_threads_unlock(void);
+
 // A signal was posted that `task` may take, or it is to end (HostThread.interrupt): its
 // interruptible wait, kernel (core/waiter.h) or host (windows_wait_interruptible), ends, and guest
 // code it runs stops at a safe point where the engine can deliver signals

@@ -495,6 +495,7 @@ static int path_node(const GuestSockets *sockets, Address *address, int make) {
         else if (!*path.rest && path.node.handle == mount->root.handle) error = -LINUX_EADDRINUSE;
         else if (!mount->ops->mknod) error = -LINUX_EPERM;
         else error = mount->ops->mknod(mount->fs, path.node, path.rest, MODE_SOCKET | (0777 & ~files->umask), 0);
+        if (!error) kernel_path_changed(&path);
         if (error == -LINUX_EEXIST) error = -LINUX_EADDRINUSE;
     }
     if (!error) error = mount->ops->stat ? mount->ops->stat(mount->fs, path.node, path.rest, make, &status) : -LINUX_ENOENT;
@@ -517,7 +518,8 @@ static void path_unmake(const GuestSockets *sockets, const Address *address) {
     if (!sockets->kernel_files ||
         kernel_path_resolve(sockets->kernel_files, KERNEL_AT_FDCWD, address->path, KERNEL_PATH_ENTRY, &path))
         return;
-    if (path.mount->ops->unlink) path.mount->ops->unlink(path.mount->fs, path.node, path.rest, 0);
+    if (path.mount->ops->unlink && !path.mount->ops->unlink(path.mount->fs, path.node, path.rest, 0))
+        kernel_path_changed(&path);
     kernel_path_release(&path);
 }
 

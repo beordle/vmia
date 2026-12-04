@@ -309,9 +309,10 @@ static int write_file(const char *path, int flags, const char *text) {
 
 // The lower layer check_overlay expects.
 static int make_overlay_lower(const char *top) {
-    static const char *const directories[] = {"", "/bin", "/etc", "/etc/dir", "/tmp", "/usr", "/usr/lib"};
-    static const char *const files[][2] = {
-        {"/etc/issue", "lower\n"}, {"/etc/dir/x", "x"}, {"/bin/ls", "ls"}, {"/usr/lib/a", "a"}};
+    static const char *const directories[] = {"", "/bin", "/etc", "/etc/dir", "/tmp", "/usr", "/usr/lib",
+                                             "/opt", "/opt/deep"};
+    static const char *const files[][2] = {{"/etc/issue", "lower\n"}, {"/etc/dir/x", "x"}, {"/bin/ls", "ls"},
+                                           {"/usr/lib/a", "a"},         {"/opt/deep/f", "f"}, {"/opt/g", "g"}};
     char path[4096];
     for (size_t i = 0; i < sizeof(directories) / sizeof(directories[0]); ++i) {
         snprintf(path, sizeof(path), "%s%s", top, directories[i]);
@@ -322,6 +323,81 @@ static int make_overlay_lower(const char *top) {
         if (!write_file(path, O_CREAT | O_EXCL, files[i][1])) return 1;
     }
     return 0;
+}
+
+// Path resolution through the directory entry cache (runtime/refactor/18-path-resolution.md): what
+// this process and its children change is seen at once, by both, whatever was resolved before.
+static int exists(const char *path) {
+    struct stat status;
+    return stat(path, &status) == 0;
+}
+
+static int in_child_does(int (*change)(void)) {
+    pid_t child = fork();
+    if (child == 0) _exit(change());
+    int status = 0;
+    return child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+static int child_renames(void) { return rename("/p/a", "/p/b"); }
+static int child_removes(void) { return unlink("/p/b/sub/f") || rmdir("/p/b/sub") || rmdir("/p/b"); }
+static int child_creates(void) { return mkdir("/p/later", 0755) || !write_file("/p/later/f", O_CREAT, "f"); }
+
+static void check_paths(void) {
+    mkdir("/p", 0755);
+    int made = !mkdir("/p/a", 0755) && !mkdir("/p/a/sub", 0755) && write_file("/p/a/sub/f", O_CREAT, "f");
+    report("paths-make", made, "mkdir -p /p/a/sub");
+    for (int i = 0; i < 3; ++i) exists("/p/a/sub/f"); // every directory on the way is cached now
+    report("paths-negative", !exists("/p/later/f") && errno == ENOENT, "stat of a missing directory");
+    report("paths-rename-child", in_child_does(child_renames) && !exists("/p/a/sub/f") && exists("/p/b/sub/f"),
+           "a child renames a directory the parent resolved");
+    int dir = open("/p/b/sub", O_RDONLY | O_DIRECTORY);
+    report("paths-remove-child", in_child_does(child_removes) && !exists("/p/b/sub/f") && !exists("/p/b"),
+           "a child removes what the parent resolved");
+    report("paths-removed-cwd", dir >= 0 && faccessat(dir, "f", F_OK, 0) && errno == ENOENT, "the removed directory");
+    if (dir >= 0) close(dir);
+    report("paths-create-child", in_child_does(child_creates) && !strcmp(contents("/p/later/f"), "f"),
+           "a child creates what the parent found missing");
+    report("paths-dotdot", chdir("/p/later") == 0 && exists("../../../../p/later/f") && chdir("/") == 0,
+           ".. above the root stays at the root");
+    report("paths-loop", !symlink("loop2", "/p/loop1") && !symlink("loop1", "/p/loop2") && !exists("/p/loop1/x") &&
+                             errno == ELOOP,
+           "a symbolic link loop");
+    report("paths-link-retarget",
+           !symlink("later", "/p/to") && exists("/p/to/f") && !unlink("/p/to") && !mkdir("/p/other", 0755) &&
+               !symlink("other", "/p/to") && !exists("/p/to/f") && errno == ENOENT,
+           "a symbolic link replaced by another");
+    report("paths-mount-crossing", exists("/dev/null") && exists("/dev/../p/later/f"), "into /dev and out");
+}
+
+// Changes made outside the instance, under ELFRUN_ROOT_CACHE=revalidate: the host renames /ext/a to
+// /ext/b once /ext/ready exists. The renamed directory is seen gone, and its new name appears.
+static void check_external(void) {
+    report("external-before", exists("/ext/a/f") && exists("/ext/a/f"), "stat /ext/a/f");
+    report("external-ready", write_file("/ext/ready", O_CREAT, "1"), "echo 1 > /ext/ready");
+    int seen = 0;
+    for (int i = 0; i < 2000 && !(seen = exists("/ext/b/f")); ++i) usleep(5000);
+    report("external-appears", seen, "/ext/b/f after the host renamed /ext/a");
+    report("external-gone", !exists("/ext/a/f") && errno == ENOENT, "/ext/a/f after the host renamed it");
+}
+
+// What a child changes in the overlay, the parent sees at once, though it resolved the same paths
+// before, stands in a directory only the lower layer had, and holds that directory open.
+static int child_copies_up(void) { return !write_file("/opt/deep/new", O_CREAT | O_EXCL, "new"); }
+static int child_moves(void) { return rename("/opt/deep/f", "/usr/lib/f") || unlink("/opt/g"); }
+
+static void check_overlay_children(void) {
+    for (int i = 0; i < 2; ++i) exists("/opt/deep/f"), exists("/opt/deep/new"), exists("/usr/lib/f");
+    int dir = open("/opt/deep", O_RDONLY | O_DIRECTORY);
+    report("overlay-cwd-lower", chdir("/opt/deep") == 0 && exists("f") && !exists("new"), "cd into a lower directory");
+    report("overlay-child-copy-up", in_child_does(child_copies_up) && exists("/opt/deep/new") && exists("new") &&
+                                        dir >= 0 && faccessat(dir, "new", F_OK, 0) == 0 && lists("/opt/deep", "new"),
+           "a child creates a file in a directory the parent resolved in the lower layer");
+    report("overlay-child-rename", in_child_does(child_moves) && !exists("f") && errno == ENOENT &&
+                                       !exists("/opt/deep/f") && exists("/usr/lib/f") && !exists("/opt/g"),
+           "a child moves and removes files of the lower layer");
+    report("overlay-cwd-after", exists("new") && !exists("f") && chdir("/") == 0, "the working directory");
+    if (dir >= 0) close(dir);
 }
 
 // A root that is an overlay: writes copy files of the lower layer up, removals leave whiteouts.
@@ -371,6 +447,7 @@ static void check_overlay(void) {
     report("overlay-mmap-new", map != MAP_FAILED && !memcmp(map, "mapped", 6), "mmap of a new file");
     if (map != MAP_FAILED) munmap(map, 4096);
     if (fd >= 0) close(fd);
+    check_overlay_children();
     // The network identity's /etc/hostname is mounted over the overlay, read-only.
     errno = 0;
     report("overlay-identity", !strcmp(contents("/etc/hostname"), "elfrun\n") &&
@@ -1784,19 +1861,27 @@ static void drain_signals(const sigset_t *set) {
 }
 
 // A connected pair of TCP sockets on the loopback, or -1s.
-static void tcp_pair(int pair[2]) {
+// A connected pair of loopback TCP sockets: pair[0] accepted, pair[1] connected. A nonzero
+// `buffer` sets the receive buffer of pair[0] and the send buffer of pair[1].
+static void tcp_pair_sized(int pair[2], int buffer) {
     struct sockaddr_in address = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
     socklen_t size = sizeof(address);
     int listener = socket(AF_INET, SOCK_STREAM, 0);
     pair[0] = pair[1] = -1;
+    if (buffer && listener >= 0) setsockopt(listener, SOL_SOCKET, SO_RCVBUF, &buffer, sizeof(buffer));
     if (listener < 0 || bind(listener, (struct sockaddr *)&address, sizeof(address)) || listen(listener, 1) ||
         getsockname(listener, (struct sockaddr *)&address, &size)) {
         close(listener);
         return;
     }
     pair[1] = socket(AF_INET, SOCK_STREAM, 0);
+    if (buffer && pair[1] >= 0) setsockopt(pair[1], SOL_SOCKET, SO_SNDBUF, &buffer, sizeof(buffer));
     if (pair[1] >= 0 && !connect(pair[1], (struct sockaddr *)&address, sizeof(address))) pair[0] = accept(listener, NULL, NULL);
     close(listener);
+}
+
+static void tcp_pair(int pair[2]) {
+    tcp_pair_sized(pair, 0);
 }
 
 // An open file with O_ASYNC sends its owner a signal as it becomes ready: the F_SETSIG one, with
@@ -1894,6 +1979,29 @@ static void check_async_io(void) {
     on = fcntl(pair[0], F_SETFL, fcntl(pair[0], F_GETFL) & ~O_ASYNC) == 0 && !(fcntl(pair[0], F_GETFL) & O_ASYNC);
     signal = send(pair[1], "u", 1, MSG_OOB) == 1 ? sigtimedwait(&io, &info, &patience) : -1;
     report("async-urgent", on && signal == SIGURG, "no SIGURG for out-of-band data");
+    close(pair[0]);
+    close(pair[1]);
+    drain_signals(&io);
+
+    // The urgent pointer ahead of its byte: with the receiver's window shut, the sender's window
+    // probe carries the pointer alone. Linux sends SIGURG as the pointer arrives; the byte is not
+    // there yet (a peek at it fails with EAGAIN) and poll shows no POLLPRI.
+    tcp_pair_sized(pair, 4096);
+    on = fcntl(pair[0], F_SETOWN, getpid()) == 0 && fcntl(pair[1], F_SETFL, fcntl(pair[1], F_GETFL) | O_NONBLOCK) == 0;
+    static char chunk[512], held[1 << 16];
+    int receiver_holds = -1;
+    // Send until what the receiver holds stays the same while the sender still takes data.
+    for (int rounds = 0, still = 0; on && rounds < 1000 && still < 5; ++rounds) {
+        int before = receiver_holds;
+        ssize_t sent = send(pair[1], chunk, sizeof(chunk), 0);
+        struct timespec nap = {0, 200 * 1000};
+        nanosleep(&nap, NULL);
+        receiver_holds = (int)recv(pair[0], held, sizeof(held), MSG_PEEK | MSG_DONTWAIT);
+        still = receiver_holds == before && sent > 0 ? still + 1 : 0;
+    }
+    signal = on && send(pair[1], "u", 1, MSG_OOB) == 1 ? sigtimedwait(&io, &info, &patience) : -1;
+    int ahead = recv(pair[0], &byte, 1, MSG_OOB | MSG_PEEK | MSG_DONTWAIT) == -1 && errno == EAGAIN;
+    report("async-urgent-ahead", signal == SIGURG && ahead, "no SIGURG for an urgent pointer ahead of its byte");
     close(pair[0]);
     close(pair[1]);
     drain_signals(&io);
@@ -2357,9 +2465,11 @@ static void check_broker(void) {
     // where the sibling's offset is: the same open file.
     const char *hooks = getenv("ELFRUN_TEST_HOOKS"), *shared = getenv("SMOKE_SHARED_DIR");
     int required = hooks && !strcmp(hooks, "1");
+    // A name of its own, as for the other files: the pid is the instance's, 1 in every instance,
+    // and the directory is the host's, which every test running at the same time shares.
     char path[PATH_MAX];
-    snprintf(path, sizeof(path), "%s/smoke-broker.%d", shared && *shared ? shared : "/tmp", (int)getpid());
-    int file = open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    snprintf(path, sizeof(path), "%s/smoke-broker.XXXXXX", shared && *shared ? shared : "/tmp");
+    int file = mkstemp(path);
     int written = file >= 0 && write(file, "sibling's file", 14) == 14;
     if (file >= 0) close(file);
     int told[2], finish[2];
@@ -2747,6 +2857,16 @@ int main(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[1], "overlay-lower")) return make_overlay_lower(argv[2]);
     if (argc == 2 && !strcmp(argv[1], "overlay")) {
         check_overlay();
+        return failures != 0;
+    }
+    if (argc == 2 && !strcmp(argv[1], "paths")) {
+        check_paths();
+        printf("%s\n", failures ? "FAILED" : "PASSED");
+        return failures != 0;
+    }
+    if (argc == 2 && !strcmp(argv[1], "external")) {
+        check_external();
+        printf("%s\n", failures ? "FAILED" : "PASSED");
         return failures != 0;
     }
     if (argc == 2 && !strcmp(argv[1], "fault")) {

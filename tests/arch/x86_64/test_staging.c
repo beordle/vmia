@@ -17,6 +17,7 @@
 
 #include "block_harness.h"
 
+#include <stddef.h>
 #include <stdio.h>
 #include <ucontext.h>
 
@@ -27,7 +28,13 @@ enum {
     TESTED = 0x1000, // the block under test
 };
 static const uint64_t TAG_A = 0xa0a0a0a0;
-static uintptr_t table[X86_TABLE_SIZE];
+// The lookup table as the engine lays it out (shadow_abi.h): the empty header at its address, the
+// entries after it, each a header's distance from the table, 0 when empty.
+static struct {
+    uint64_t empty[2];
+    uintptr_t entries[X86_TABLE_SIZE];
+} table = {.empty = {X86_TABLE_EMPTY_KEY, 0}};
+_Static_assert(offsetof(__typeof__(table), entries) == X86_TABLE_ENTRIES, "the table's entries");
 static uint64_t seen[3]; // rax, rcx and rdx as block A found them
 static uint64_t far_value = 0x1234567;
 static unsigned long steps, scribbled;
@@ -265,13 +272,12 @@ int main(void) {
     static unsigned char alternate[1 << 16];
     stack_t stack = {.ss_sp = alternate, .ss_size = sizeof alternate};
     if (sigaltstack(&stack, NULL)) return 1;
-    for (size_t i = 0; i < X86_TABLE_SIZE; ++i) table[i] = (uintptr_t)code + EMPTY_HEADER;
-    uintptr_t table_address = (uintptr_t)table;
+    uintptr_t table_address = (uintptr_t)&table;
     memcpy(code + TABLE_SLOT, &table_address, 8);
     uint64_t empty_key = X86_TABLE_EMPTY_KEY;
     memcpy(code + EMPTY_HEADER, &empty_key, 8);
     uintptr_t entry_a = make_block(BLOCK_A, rip_a);
-    table[x86_table_index(rip_a)] = entry_a - X86_BLOCK_HEADER_BYTES;
+    table.entries[x86_table_index(rip_a)] = entry_a - X86_BLOCK_HEADER_BYTES - (uintptr_t)&table;
     for (frames_on_stack = 1; frames_on_stack >= 0; --frames_on_stack) {
         // With frames on the stack: on the guest's stack, after what on_step scribbles there.
         struct sigaction action = {.sa_sigaction = on_step, .sa_flags = SA_SIGINFO | (frames_on_stack ? 0 : SA_ONSTACK)};

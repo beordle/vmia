@@ -42,7 +42,7 @@ tests/external/
     upstream/               verbatim LTP subset, COPYING included
     bridge.py               the LTP bridge
     support/init.c          the init every case runs under (see "LTP bridge", Run)
-    expectations/           one file per cell, e.g. x86_64-linux-worker-aot.txt
+    expectations/           one file per cell, e.g. x86_64-linux-worker-shadow.txt
     subsets/smoke.txt       the cases check U runs
   gvisor/
     UPSTREAM
@@ -420,8 +420,7 @@ beside it:
 
 ```
 python3 tests/elf-runtime/suite.py --suite ltp \
-    --cell x86_64-linux-native --cell x86_64-linux-worker-aot --cell x86_64-linux-worker-shadow \
-    --cell x86_64-windows-wine-shadow \
+    --cell x86_64-linux-native --cell x86_64-linux-worker-shadow --cell x86_64-windows-wine-shadow \
     --work work/external [--subset smoke] [--case 'mmap*'] [--jobs 4] \
     [--update-expectations] [--oracle results/ltp/x86_64-linux-native.json]
 ```
@@ -435,15 +434,17 @@ A cell is `<arch>-<backend>[-<engine>][@<cpu>]`; `@host` is the default and is o
 | Backend | Arch | Engines | CPU baselines | Status |
 | --- | --- | --- | --- | --- |
 | `linux-native` | x86_64, aarch64 | (none) | the host's | the oracle |
-| `linux-worker` | x86_64 | `aot`, `shadow` | `host`, `x86-64-v1`…`v4` (`ELFRUN_CPU`) | phase 2 |
-| `windows-wine` | x86_64 | `aot`, `shadow` (`--engine`) | `host`, `x86-64-v1`…`v4` (`--cpu=`) | phase 2 |
+| `linux-worker` | x86_64 | `shadow` | `host`, `x86-64-v1`…`v4` (`ELFRUN_CPU`) | phase 2 |
+| `windows-wine` | x86_64 | `shadow` (`--engine`) | `host`, `x86-64-v1`…`v4` (`--cpu=`) | phase 2 |
 | `windows-runtime` | x86_64 | as wine | as wine | on a Windows host, later |
 | `macos-runtime` | aarch64 | the macOS worker's | the host's | later; needs an aarch64 Linux oracle |
 
 The runner asks each backend which engines and baselines it has, and refuses cells it cannot run.
-Phase 2's baseline: `x86_64-linux-native`, `x86_64-linux-worker-aot`, `x86_64-linux-worker-shadow`,
-`x86_64-windows-wine-shadow`. Nightly adds `x86_64-linux-worker-aot@x86-64-v2`: syscall suites
-barely depend on the CPU baseline, so one cell is enough to catch translator differences there.
+shadow is the one engine since the AOT engine was retired (its cells, `-aot`, went with it); the
+cell id keeps the engine so that another can join. Phase 2's baseline: `x86_64-linux-native`,
+`x86_64-linux-worker-shadow`, `x86_64-windows-wine-shadow`. Nightly adds
+`x86_64-linux-worker-shadow@x86-64-v2`: syscall suites barely depend on the CPU baseline, so one
+cell is enough to catch translator differences there.
 
 ### Guest layout contract
 
@@ -499,8 +500,8 @@ One file per suite and cell, `work/external/results/<suite>/<cell>.json`:
   "suite": "ltp",
   "components": {"ltp": {"version": "20260930", "commit": "2279d708c817db657611a30c427c7d06c4360049",
                          "tree": "…"}},
-  "cell": {"id": "x86_64-linux-worker-aot", "arch": "x86_64", "backend": "linux-worker",
-           "engine": "aot", "cpu": "host", "timeout_multiplier": 1},
+  "cell": {"id": "x86_64-linux-worker-shadow", "arch": "x86_64", "backend": "linux-worker",
+           "engine": "shadow", "cpu": "host", "timeout_multiplier": 1},
   "runtime": {"commit": "…", "dirty": false, "worker_sha256": "…"},
   "host": {"system": "Linux 6.18.44 x86_64", "page_size": 4096, "cpus": 4},
   "started": "2026-12-03T10:00:00Z",
@@ -513,7 +514,7 @@ One file per suite and cell, `work/external/results/<suite>/<cell>.json`:
      "exit_status": 1, "signal": null,
      "signature": "fcntl(F_SETLK) with negative l_len: expected EINVAL, got 0",
      "errnos": ["EINVAL"], "detail": {"passed": 12, "failed": 1, "broken": 0, "warnings": 0},
-     "log": "logs/x86_64-linux-worker-aot/fcntl14.txt"},
+     "log": "logs/x86_64-linux-worker-shadow/fcntl14.txt"},
     {"id": "swapon01", "family": "swapon", "status": "unsupported", "native": "unsupported",
      "verdict": "invalid", "duration": 0.08}
   ],
@@ -537,8 +538,8 @@ real test.
 Format, one entry per line (the entries are illustrative):
 
 ```
-# x86_64-linux-worker-shadow.txt
-include  x86_64-linux-worker-aot.txt
+# x86_64-linux-worker-shadow@x86-64-v2.txt
+include  x86_64-linux-worker-shadow.txt
 
 # status  case pattern              bug         -- reason
 fail      fcntl14                   #41         -- F_SETLK with a negative l_len is accepted, not EINVAL
@@ -546,7 +547,7 @@ fail      fcntl14_64                #41         -- same
 fail      pipe_test:Pipe*/PipeTest.OffsetCalls/*  -- pread on a pipe returns EINVAL, not ESPIPE
 skip      futex_cmp_requeue0[12]                -- hangs the worker; fix before enabling (#57)
 flaky     clock_nanosleep0[12]      #63         -- 10 ms tolerance missed when the host is loaded
-pass      mmap04                                -- fails only with aot, which the included file lists
+pass      mmap04                                -- fails only with the host's CPU features, which the included file lists
 ```
 
 - Fields are separated by whitespace. `status` is `pass`, `fail`, `skip` or `flaky`. `case pattern`
@@ -582,7 +583,7 @@ generated reasons with real ones as failures get understood.
 ```
 # U  External conformance suites (tests/external): the vendored trees match their UPSTREAM
 #    digests, and the smoke subsets of LTP and gVisor, built with zig, run on x86-64
-#    linux-native, the Linux worker (aot and shadow) and, where wine is present, the Windows x64
+#    linux-native, the Linux worker and, where wine is present, the Windows x64
 #    worker under wine, against the expectation files. Needs an x86-64 Linux host; skipped on
 #    other machines. Builds the smoke subsets for aarch64 as well.
 ```
@@ -617,16 +618,16 @@ builds every suite for x86_64 and aarch64, runs every case in every phase-2 cell
       "cases": 1552,
       "invalid": {"unsupported": 0, "fail": 0, "build-error": 3},
       "cells": {
-        "x86_64-linux-worker-aot": {"valid": 0, "pass": 0, "expected-fail": 0, "flaky": 0,
-                                    "skipped": 0, "regression": 0, "unexpected-pass": 0,
-                                    "pass_rate": 0.0}
+        "x86_64-linux-worker-shadow": {"valid": 0, "pass": 0, "expected-fail": 0, "flaky": 0,
+                                       "skipped": 0, "regression": 0, "unexpected-pass": 0,
+                                       "pass_rate": 0.0}
       }
     }
   },
   "clusters": [
     {"suite": "ltp", "family": "fcntl", "errnos": ["EINVAL"],
      "signature": "fcntl(F_SETLK) with negative l_len: expected EINVAL, got 0",
-     "cells": ["x86_64-linux-worker-aot", "x86_64-linux-worker-shadow"], "cases": ["fcntl14", "fcntl14_64"]}
+     "cells": ["x86_64-linux-worker-shadow", "x86_64-windows-wine-shadow"], "cases": ["fcntl14", "fcntl14_64"]}
   ]
 }
 ```
@@ -650,7 +651,7 @@ artifact so a dashboard can plot `summary.json` over time.
    `tests/elf-runtime/gvisor/` and `gvisor.common` (and their sections of
    `tests/elf-runtime/README.md`).
 4. Check letter `U` and `nightly.sh`.
-5. First full baseline on `x86_64-linux-native` against the Linux worker (aot, shadow) and the
+5. First full baseline on `x86_64-linux-native` against the Linux worker and the
    Windows worker under wine; commit the expectation files; report pass counts per cell and the
    largest failure clusters.
 
@@ -684,7 +685,7 @@ What the implementation settled:
   case `<binary>:*`.
 - **Run root.** `R` is a fresh directory under `/tmp` (`VMIA_EXTERNAL_TMP`), with the bridge's
   `staged` part of the build hard-linked in, because the work directory need not be reachable by
-  uid 65534. The Linux worker and its translation cache are copied there too. A case is killed with
+  uid 65534. The Linux worker is copied there too. A case is killed with
   its whole session.
 - **Time limits.** A case's hard limit in a cell is its own timeout, or, when its native duration
   is known, at most ten times that plus 30 s if that is less (`matrix.time_limit`), times the

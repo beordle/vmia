@@ -141,11 +141,11 @@ int windows_image_build(const WindowsLoader *loader, KernelProgram *program, Win
                         unsigned char *stack, GuestAddress *entry, GuestAddress *sp) {
     const KernelExec *exec = &program->exec;
     // The program goes where the layout puts programs (core/mm.h), its interpreter anywhere.
-    int error = map_elf(loader, exec->data, &program->image, image, MM_ARENA_PROGRAMS, NULL);
+    int error = map_elf(loader, exec->contents.data, &program->image, image, MM_ARENA_PROGRAMS, NULL);
     GuestAddress interpreter_base = {0};
     *entry = program->image.entry;
     if (!error && program->image.interpreter) {
-        error = map_elf(loader, program->interpreter_data, &program->interpreter, image, 0, &interpreter_base);
+        error = map_elf(loader, program->interpreter_contents.data, &program->interpreter, image, 0, &interpreter_base);
         *entry = program->interpreter.entry;
     }
     if (!error) error = install_vdso(loader, image);
@@ -217,7 +217,6 @@ enum { MAP_FILE_PRIVATE = 0x02, MAP_FILE_FIXED = 0x12, MAP_BSS_FIXED = 0x32 };
 // copy read with pread, in `owned`.
 typedef struct {
     const GuestFileDescription *identity;
-    const GuestFdResource *resource; // the guest's open file (MmSource.file)
     const unsigned char *bytes;
     size_t size;
     void *owned;
@@ -228,7 +227,6 @@ static int file_contents(GuestFdTable *files, int fd, FileContents *out) {
     const GuestFdResource *file = guest_fd_get(files, fd);
     if (!file) return -LINUX_EBADF;
     out->identity = guest_fd_file(files, fd);
-    out->resource = file;
     const void *bytes;
     if (!kernel_imagefs_contents(file, &bytes, &out->size)) {
         out->bytes = bytes;
@@ -250,7 +248,7 @@ static int file_contents(GuestFdTable *files, int fd, FileContents *out) {
         if (!count) break;
         done += (size_t)count;
     }
-    *out = (FileContents){.identity = out->identity, .resource = file, .bytes = copy, .size = done, .owned = copy};
+    *out = (FileContents){.identity = out->identity, .bytes = copy, .size = done, .owned = copy};
     return 0;
 }
 
@@ -278,15 +276,6 @@ static int64_t map_library(const WindowsLoader *loader, WindowsImage *image, con
     WindowsMappedElf *library = &image->mapped[image->mapped_count - 1];
     library->file = file->identity;
     library->segments = plan;
-    // Its code is executable now, as after a dynamic linker's mappings of its segments on Linux,
-    // which core/mm.c announces: the engine hears of it the same way.
-    GuestCodeImage code;
-    if (exec_wants_images(loader->machine) &&
-        !guest_code_image(file->bytes, file->size, &plan, (uintptr_t)library->base - library->low,
-                          image->memory.page_size, &code)) {
-        exec_image_mapped(&code);
-        guest_code_image_release(&code);
-    }
     return (uintptr_t)library->base;
 }
 
@@ -300,7 +289,7 @@ static int64_t map_file(const WindowsLoader *loader, WindowsImage *image, const 
         if ((args[2] & ~UINT64_C(3)) || args[5] >= file->size) return -LINUX_EACCES;
         int64_t library = map_library(loader, image, args, file, size);
         if (library) return library;
-        MmSource copy = {.host_file = -1, .contents = file->bytes, .length = file->size, .file = file->resource};
+        MmSource copy = {.host_file = -1, .contents = file->bytes, .length = file->size};
         return windows_mmap_file(&image->memory, &image->allocations, args, &copy);
     }
     for (size_t index = 0; index < image->mapped_count; ++index) {
@@ -349,7 +338,7 @@ static int64_t map_shared_file(WindowsImage *image, GuestFdTable *files, int fd,
     const void *bytes;
     size_t size;
     if (!kernel_imagefs_contents(file, &bytes, &size)) {
-        MmSource copy = {.host_file = -1, .contents = bytes, .length = size, .file = file};
+        MmSource copy = {.host_file = -1, .contents = bytes, .length = size};
         return windows_mmap_file(&image->memory, &image->allocations, args, &copy);
     }
     int open_flags = file->ops && file->ops->get_flags ? file->ops->get_flags(file->metadata) : 0;
@@ -357,7 +346,7 @@ static int64_t map_shared_file(WindowsImage *image, GuestFdTable *files, int fd,
     if (file->ops && file->ops->memory_object && !(open_flags & KOPEN_PATH)) {
         if ((open_flags & KOPEN_ACCMODE) == KOPEN_WRONLY) return -LINUX_EACCES;
         uint64_t end = args[5] > UINT64_MAX - args[1] ? UINT64_MAX : args[5] + args[1];
-        MmSource object = {.file = file, .writable = (open_flags & KOPEN_ACCMODE) == KOPEN_RDWR};
+        MmSource object = {.writable = (open_flags & KOPEN_ACCMODE) == KOPEN_RDWR};
         int error = file->ops->memory_object(file->metadata, end, &object.host_file, &object.length, &object.object);
         if (error) return error;
         return windows_mmap_file(&image->memory, &image->allocations, args, &object);
@@ -372,7 +361,7 @@ static int64_t map_shared_file(WindowsImage *image, GuestFdTable *files, int fd,
         return -LINUX_ENODEV;
     // As Linux: the file must be open for reading, and for writing too to be written through.
     if ((flags & KOPEN_ACCMODE) == KOPEN_WRONLY) return -LINUX_EACCES;
-    MmSource source = {.host_file = (int64_t)(uintptr_t)handle, .file = file,
+    MmSource source = {.host_file = (int64_t)(uintptr_t)handle,
                        .writable = (flags & KOPEN_ACCMODE) == KOPEN_RDWR};
     return windows_mmap_file(&image->memory, &image->allocations, args, &source);
 }

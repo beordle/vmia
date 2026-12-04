@@ -1,15 +1,30 @@
 #ifndef ELF_RUNTIME_VDSO_H
 #define ELF_RUNTIME_VDSO_H
 
+#include "clock.h"
 #include "guest.h"
+#include "host_sync.h"
+
+typedef struct MmSpace MmSpace;
 
 enum {
     VDSO_VVAR_OFFSET = 0x800,
     VDSO_CLOCK_SHIFT = 24,
+    // The version of the page guest_vdso_build builds: its code (where the stubs and functions are)
+    // and what its data page means. A snapshot records it (refactor/11-snapshot.md, "兼容"):
+    //   0  before versions: x86-64 functions are system-call stubs only; aarch64 has the fast
+    //      clock_gettime, whose data page has shift VDSO_CLOCK_SHIFT.
+    //   1  x86-64 clock_gettime, gettimeofday, time and clock_getres read the data page (RDTSC,
+    //      scaled by mult >> shift with shift VDSO_X86_CLOCK_SHIFT) and fall back to their stubs;
+    //      the data page carries the version.
+    VDSO_VERSION = 1,
+    VDSO_X86_CLOCK_SHIFT = 32,
 };
 
-// The data page the guest's fast clock_gettime reads, at VDSO_VVAR_OFFSET. Guest-visible, and in
-// every snapshot as the guest's memory: frozen. It has no version yet (refactor/90-known-defects.md).
+// The data page the guest's fast clocks read, at VDSO_VVAR_OFFSET: a seqlock (`seq` odd while the
+// worker writes it). Guest-visible, and in every snapshot as the guest's memory: frozen. With
+// `enabled`, the guest's monotonic time is mono_base_ns + ((counter - mono_base_cnt) * mult >> shift)
+// and its realtime that plus rt_offset_ns; otherwise every call is a system call.
 typedef struct {
     uint32_t seq;
     uint32_t enabled;
@@ -19,7 +34,8 @@ typedef struct {
     uint64_t mono_base_ns;
     int64_t  rt_offset_ns;
     uint64_t freq_hz;
-    uint64_t reserved;
+    uint32_t version; // VDSO_VERSION from version 1 on; 0 before (the word was reserved)
+    uint32_t reserved;
 } VdsoClockData;
 
 _Static_assert(sizeof(VdsoClockData) == 64, "VdsoClockData layout");
@@ -29,10 +45,6 @@ _Static_assert(sizeof(VdsoClockData) == 64, "VdsoClockData layout");
 // opcode bytes, first byte in the low bits).
 enum { GUEST_VDSO_X86_SYSCALL = 0x050f };
 int guest_vdso_build(void *page, size_t page_size, GuestMachine machine, uint32_t trap);
-// The vDSO page guest_vdso_build built at guest address `base` as a code image (core/guest.h),
-// with its functions as entries, for engines that translate ahead of time. Its entries may be
-// NULL (none); free them with guest_code_image_release.
-void guest_vdso_code_image(GuestAddress base, size_t page_size, GuestCodeImage *out);
 // The data page of the fast clock_gettime (aarch64): the counter `base_cnt` at `freq_hz` was read
 // at the host's monotonic time `mono_ns` and realtime `rt_ns`. The page shows the guest's clocks
 // (core/clock.h).
@@ -40,5 +52,50 @@ void guest_vdso_set_clock(void *page, uint64_t freq_hz, uint64_t base_cnt,
                           uint64_t mono_ns, uint64_t rt_ns);
 int guest_vdso_trap(GuestAddress base, GuestMachine machine, uintptr_t pc);
 GuestAddress guest_vdso_arm64_sigreturn(GuestAddress base);
+
+// ---- The clock keeper of an x86-64 page (version 1) -----------------------------------------
+//
+// The worker keeps the data page current, as Linux's timekeeping keeps its vvar page, so that the
+// guest's clock_gettime (CLOCK_REALTIME, _MONOTONIC, _BOOTTIME and the two _COARSE clocks),
+// gettimeofday, time and clock_getres never leave guest code. The page shows the counter the
+// guest's RDTSC reads in translated code (GuestVdsoCounter) as the guest's clocks (core/clock.h):
+// at each refresh the keeper samples the counter against the host's monotonic and realtime clocks,
+// measures the counter's rate over the longest span it has (or takes the exact rate it was given)
+// and writes base, rate and realtime offset under the seqlock. A refresh never takes the guest's
+// monotonic time back: it continues from where the old parameters put it, steps forward to the
+// host's time when it lags, and runs slower until the host catches up when it is ahead.
+//
+// Refreshes happen at the guest's system calls (guest_vdso_clock_tick), once the last one is
+// older than its interval: 1 ms at first, up to 64 ms as the measured span grows. A guest that
+// makes no system call for long keeps the last rate, which is the host's average rate over the
+// span measured: its clocks stay monotonic, and drift from the host's at most by that rate's error
+// (the measurement's jitter of tens of nanoseconds over the span: about 10 parts per million when
+// the guest went quiet after a few milliseconds, under one over a span of seconds) plus the host's
+// own NTP slewing since; the next system call corrects it.
+//
+// Until the rate is known (2 ms after the first sample, or at once for an exact rate) and while a
+// snapshot is written, the page is off and every call is a system call. A snapshot thus carries
+// the page off: any build that restores it (and an older one, which keeps no page) gives correct
+// time, and this one turns it on again after measuring the new host's counter.
+
+// The worker's counter (once, before the first attach).
+void guest_vdso_clock_setup(const GuestVdsoCounter *counter);
+// The process's x86-64 vDSO page is at `base` in `space`, which `lock` (the process's
+// KernelLocks.mm) guards and whose host changes its access to write it (MmHost.protect);
+// `version` is the page's (a restored page: what the snapshot recorded). Only a VDSO_VERSION page
+// is kept; another, or none, leaves the keeper without a page. A page that is on (a fork child's
+// copy of its parent's) gives the keeper the parameters to continue from.
+void guest_vdso_clock_attach(const MmSpace *space, KernelRwLock *lock, GuestAddress base, uint32_t version);
+// At a guest system call, before it takes any lock: refreshes the page when due.
+void guest_vdso_clock_tick(void);
+// In the child of a host fork, on the thread that forked: a refresh another thread of the parent
+// was in the middle of is no longer.
+void guest_vdso_clock_forked(void);
+// Snapshots (core/snapshot.c): the page off while the frozen process is written, and on again at
+// the next refresh once it goes on. The page kept and its version, for the snapshot to record
+// (0 and 0 without one).
+void guest_vdso_clock_suspend(void);
+void guest_vdso_clock_resume(void);
+GuestAddress guest_vdso_clock_page(uint32_t *version);
 
 #endif

@@ -953,8 +953,7 @@ int windows_run_worker(const WindowsWorkerOptions *options) {
                                                &win_engine.isa, NULL);
     if (cpu_failure) return reject(cpu_failure);
     guest_cpu_features_text(&win_engine.cpu, win_engine.cpu_features, sizeof(win_engine.cpu_features));
-    if (options->engine || options->insn_policy)
-        return reject("--engine and --insn-policy choose the x86-64 engine's mode and policy");
+    if (options->insn_policy) return reject("--insn-policy sets the x86-64 engine's policy");
     InitializeSRWLock(&win_engine.lock);
     // Held until the guest runs: opening the program can block, which drops it (win_arm64_hooks).
     AcquireSRWLockExclusive(&win_engine.lock);

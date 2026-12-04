@@ -1,6 +1,6 @@
 """Expectation files: one per suite and cell, tests/external/<suite>/expectations/<cell>.txt.
 
-    include  x86_64-linux-worker-aot.txt
+    include  x86_64-linux-worker-shadow.txt
     # status  case pattern     bug   -- reason
     fail      fcntl14          #41   -- F_SETLK with a negative l_len is accepted, not EINVAL
     skip      futex_cmp_requeue0[12] -- hangs the worker
