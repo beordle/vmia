@@ -107,7 +107,8 @@ runtime/tools/build_linux.sh        LR
 runtime/tools/pack_rootfs.py        SM
 runtime/tools/build_windows.sh      CDNSRM
 runtime/worker/win32_*              CDWS
-runtime/macos/*                     BG
+runtime/worker/darwin_*             BG
+runtime/build.sh                    BG
 runtime/display/*                   B
 tests/core/*                        EX
 tests/arch/*                        X
@@ -256,7 +257,7 @@ check_A() {
 check_B() {
     need_zig B || return 0
     files=$(ls "$runtime"/core/*.c "$runtime"/core/fs/*.c "$runtime"/core/fs/fuse/*.c "$runtime"/core/net/*.c "$runtime"/display/*.c "$runtime"/host/darwin/*.c "$runtime"/arch/aarch64/*.c "$runtime"/engine/shadow/aarch64.c "$runtime"/abi/aarch64/*.c "$runtime"/abi/*.c \
-               "$runtime"/arch/aarch64/*.S "$runtime"/macos/*.c)
+               "$runtime"/arch/aarch64/*.S "$runtime"/worker/darwin_*.c)
     # shellcheck disable=SC2046
     set -- "$zig" cc -target aarch64-macos -std=c11 -O2 -Wall -Wextra -Werror -I "$runtime" \
         $(runtime_cflags "$runtime" host-darwin)

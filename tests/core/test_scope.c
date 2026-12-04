@@ -18,7 +18,7 @@
 
 // Directories of runtime/ whose tables are not held to it yet, with the reason.
 static const char *const skipped_directories[][2] = {
-    {"macos", "the macOS worker's own objects join when that worker's files move onto the mount table"},
+    {"host/darwin", "the macOS worker's own objects join when that worker's files move onto the mount table"},
 };
 
 // Tables of scope KSCOPE_PROCESS without after_fork, as "path:table", with the reason.

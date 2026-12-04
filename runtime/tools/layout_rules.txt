@@ -26,9 +26,6 @@ from worker: worker host core abi arch engine
 from cli: cli display
 from display: display
 
-# The worker directories of the old layout, as worker/ until each moves (19-layout.md 2.3).
-from macos: macos host core abi arch engine
-
 standard-only core abi arch engine
 standard assert.h ctype.h errno.h float.h inttypes.h iso646.h limits.h locale.h math.h setjmp.h
 standard signal.h stdalign.h stdarg.h stdatomic.h stdbool.h stddef.h stdint.h stdio.h stdlib.h
@@ -36,4 +33,3 @@ standard stdnoreturn.h string.h threads.h time.h uchar.h wchar.h wctype.h
 standard cpuid.h immintrin.h
 
 top abi arch cli core display engine host refactor tools worker
-top macos

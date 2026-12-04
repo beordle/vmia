@@ -58,7 +58,7 @@ typedef struct Instance Instance;
 struct Instance {
     // The process table (core/process_table.h, core/sys_process.h). NULL where the worker keeps
     // ids itself: the macOS worker, whose guest pids are host pids and whose supervisor holds the
-    // table (macos/instance_jobs.c).
+    // table (host/darwin/instance_jobs.c).
     KernelProcessTable *processes;
     // One operation on the instance's loopback network (core/net/loopback.h), which the
     // implementation applies to its table (kernel_loopback_apply) under its lock. NULL where the

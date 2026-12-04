@@ -15,7 +15,7 @@ mkdir -p "$1"
 build_dir=$(CDPATH= cd -- "$1" && pwd)
 bundle="$build_dir/ELFRuntimeWorker.app"
 mkdir -p "$bundle/Contents/MacOS"
-cp "$source_dir/macos/Info.plist" "$bundle/Contents/Info.plist"
+cp "$source_dir/host/darwin/Info.plist" "$bundle/Contents/Info.plist"
 . "$source_dir/tools/sources.sh"
 # Variables first, so that a missing target stops the build (tools/sources.sh).
 launcher_sources=$(runtime_target_sources "$source_dir" darwin-launcher)
@@ -30,10 +30,10 @@ xcrun clang -std=c11 -O2 -Wall -Wextra -Werror $cli_sources \
     -fobjc-arc -framework Cocoa -framework QuartzCore -framework IOSurface -o "$build_dir/vmia"
 # shellcheck disable=SC2086
 xcrun clang -O2 -Wall -Wextra -Werror $worker_cflags $worker_sources -o "$bundle/Contents/MacOS/ELFRuntimeWorker"
-entitlements="$source_dir/macos/sandbox.plist"
+entitlements="$source_dir/host/darwin/sandbox.plist"
 if [ "${ELFRUN_BUILD_NETWORK:-0}" = 1 ]; then
     entitlements="$build_dir/network-sandbox.plist"
-    cp "$source_dir/macos/sandbox.plist" "$entitlements"
+    cp "$source_dir/host/darwin/sandbox.plist" "$entitlements"
     /usr/libexec/PlistBuddy -c 'Add :com.apple.security.network.client bool true' \
         -c 'Add :com.apple.security.network.server bool true' "$entitlements"
 fi

@@ -1,5 +1,5 @@
 #include "instance_jobs.h"
-#include "../host/posix/ipc.h"
+#include "../posix/ipc.h"
 
 #include <errno.h>
 #include <fcntl.h>

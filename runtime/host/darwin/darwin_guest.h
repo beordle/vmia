@@ -3,9 +3,9 @@
 
 #include <pthread.h>
 #include <stdatomic.h>
-#include "../core/guest.h"
-#include "../core/program.h"
-#include "../core/task.h"
+#include "../../core/guest.h"
+#include "../../core/program.h"
+#include "../../core/task.h"
 
 extern const GuestHost darwin_guest_host;
 // Replaces the running program with `program`, prepared (core/program.h); returns 0, or a negative

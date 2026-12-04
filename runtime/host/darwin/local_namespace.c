@@ -1,5 +1,5 @@
 #include "local_namespace.h"
-#include "../host/posix/host_file.h"
+#include "../posix/host_file.h"
 
 #include <errno.h>
 #include <fcntl.h>

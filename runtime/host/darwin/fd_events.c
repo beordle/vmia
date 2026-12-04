@@ -1,9 +1,9 @@
 #include "fd_events.h"
 #include "darwin_guest.h"
-#include "../core/errno_map.h"
-#include "../core/exec_hooks.h"
-#include "../core/signalfd.h"
-#include "../core/socket.h"
+#include "../../core/errno_map.h"
+#include "../../core/exec_hooks.h"
+#include "../../core/signalfd.h"
+#include "../../core/socket.h"
 
 #include <errno.h>
 #include <fcntl.h>
