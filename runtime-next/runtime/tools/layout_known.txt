@@ -1,0 +1,29 @@
+# What breaks tools/layout_rules.txt today, "FILE TARGET" a line (paths relative to runtime/;
+# TARGET is the included path, or <header>). tools/check_layout.sh fails on what breaks a rule
+# without a line here, and on a line that no longer breaks one: remove lines, never add them.
+
+# Host system headers in core/ and abi/ (runtime/refactor/06-hosts.md 6.1, 6.2).
+abi/cpu_model.c <sys/auxv.h>
+abi/cpu_model.c <sys/sysctl.h>
+abi/cpu_model.c <windows.h>
+core/event/epoll.c <ws2tcpip.h>
+core/event/epoll.h <winsock2.h>
+core/errno_map.h <winerror.h>
+core/errno_map.h <winsock2.h>
+core/fs/procfs.c <unistd.h>
+core/fs/sysfs.c <unistd.h>
+core/task/signalfd.c <fcntl.h>
+core/task/signalfd.c <unistd.h>
+core/net/socket.c <fcntl.h>
+core/net/socket.c <netinet/in.h>
+core/net/socket.c <netinet/tcp.h>
+core/net/socket.c <poll.h>
+core/net/socket.c <sys/socket.h>
+core/net/socket.c <sys/un.h>
+core/net/socket.c <unistd.h>
+core/net/socket.c <winsock2.h>
+core/net/socket.c <ws2tcpip.h>
+core/ipc/sysvipc.c <sched.h>
+core/ipc/sysvipc.c <sys/file.h>
+core/ipc/sysvipc.c <sys/mman.h>
+core/ipc/sysvipc.c <unistd.h>

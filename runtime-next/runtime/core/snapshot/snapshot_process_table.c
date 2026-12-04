@@ -1,0 +1,331 @@
+// The PROCESS_TABLE section of a snapshot (core/snapshot/snapshot_process_table.h).
+
+#include "core/snapshot/snapshot_process_table.h"
+#include "core/errno_map.h"
+
+#include <string.h>
+
+// ---- Version 1: the table's records, field by field ------------------------------------------
+
+static void put_credentials(SnapshotWriter *out, const KernelCredentials *cred) {
+    const uint32_t ids[] = {cred->uid, cred->euid, cred->suid, cred->fsuid, cred->gid, cred->egid, cred->sgid, cred->fsgid};
+    for (size_t i = 0; i < sizeof(ids) / sizeof(ids[0]); ++i) snapshot_put_u32(out, ids[i]);
+    const uint64_t caps[] = {cred->cap_inheritable, cred->cap_permitted, cred->cap_effective, cred->cap_bounding,
+                             cred->cap_ambient};
+    for (size_t i = 0; i < sizeof(caps) / sizeof(caps[0]); ++i) snapshot_put_u64(out, caps[i]);
+    snapshot_put_u32(out, cred->securebits);
+    snapshot_put_u8(out, cred->no_new_privs);
+    uint32_t groups = cred->ngroups < KERNEL_CRED_GROUPS ? cred->ngroups : KERNEL_CRED_GROUPS;
+    snapshot_put_u32(out, groups);
+    for (uint32_t i = 0; i < groups; ++i) snapshot_put_u32(out, cred->groups[i]);
+}
+
+static void put_record(SnapshotWriter *out, const KernelPidRecord *record, const KernelPidProgram *program) {
+    size_t opened = snapshot_open_record(out);
+    const int32_t ids[] = {record->id, record->tgid, record->parent, record->pgid, record->sid};
+    for (size_t i = 0; i < sizeof(ids) / sizeof(ids[0]); ++i) snapshot_put_u32(out, (uint32_t)ids[i]);
+    snapshot_put_u32(out, record->terminal);
+    snapshot_put_u8(out, record->state);
+    snapshot_put_u8(out, record->kind);
+    snapshot_put_u8(out, record->exit_signal);
+    snapshot_put_u8(out, record->flags & (uint8_t)~KERNEL_PID_HOST_GONE);
+    snapshot_put_u32(out, (uint32_t)record->status);
+    snapshot_put_u64(out, record->user_ns);
+    snapshot_put_u64(out, record->system_ns);
+    snapshot_put_u64(out, record->start_ns);
+    snapshot_put_u64(out, record->robust_list);
+    char comm[KERNEL_PID_COMM + 1] = {0};
+    memcpy(comm, record->comm, KERNEL_PID_COMM);
+    snapshot_put_string(out, comm);
+    put_credentials(out, &record->cred);
+    char exe[KERNEL_PID_EXE + 1] = {0};
+    memcpy(exe, program->exe, KERNEL_PID_EXE);
+    snapshot_put_string(out, exe);
+    uint32_t cmdline = program->cmdline_length < KERNEL_PID_CMDLINE ? program->cmdline_length : KERNEL_PID_CMDLINE;
+    snapshot_put_u32(out, cmdline);
+    snapshot_put_bytes(out, program->cmdline, cmdline);
+    // Added at the end: RLIMIT_CORE and whether the process is dumpable.
+    snapshot_put_u64(out, record->core_limit[0]);
+    snapshot_put_u64(out, record->core_limit[1]);
+    snapshot_put_u8(out, (uint8_t)record->dumpable);
+    snapshot_close_record(out, opened);
+}
+
+void kernel_snapshot_put_process_table(SnapshotWriter *out, const KernelPidTable *table) {
+    snapshot_put_u32(out, table->standard_uid);
+    snapshot_put_u32(out, table->standard_gid);
+    snapshot_put_u32(out, table->flags);
+    snapshot_put_u32(out, (uint32_t)table->last);
+    uint32_t count = 0;
+    for (size_t i = 0; i < KERNEL_PID_TERMINALS; ++i) count += table->terminals[i].id != 0;
+    snapshot_put_u32(out, count);
+    for (size_t i = 0; i < KERNEL_PID_TERMINALS; ++i) {
+        const KernelPidTerminal *terminal = &table->terminals[i];
+        if (!terminal->id) continue;
+        size_t opened = snapshot_open_record(out);
+        snapshot_put_u32(out, terminal->id);
+        snapshot_put_u32(out, (uint32_t)terminal->sid);
+        snapshot_put_u32(out, (uint32_t)terminal->foreground);
+        snapshot_close_record(out, opened);
+    }
+    count = 0;
+    for (size_t i = 0; i < KERNEL_PID_SLOTS; ++i) count += table->records[i].state != KERNEL_PID_FREE;
+    snapshot_put_u32(out, count);
+    for (size_t i = 0; i < KERNEL_PID_SLOTS; ++i)
+        if (table->records[i].state != KERNEL_PID_FREE) put_record(out, &table->records[i], &table->programs[i]);
+}
+
+// A string of at most `capacity - 1` bytes into a fixed field of `capacity`, NUL-padded.
+static void get_field(SnapshotReader *in, char *out, size_t capacity) {
+    _Static_assert(KERNEL_PID_EXE >= KERNEL_PID_COMM, "the buffer holds every field");
+    char text[KERNEL_PID_EXE];
+    snapshot_get_string(in, text, capacity <= sizeof(text) ? capacity : sizeof(text));
+    memset(out, 0, capacity);
+    memcpy(out, text, strlen(text));
+}
+
+static void get_credentials(SnapshotReader *in, KernelCredentials *cred) {
+    uint32_t *ids[] = {&cred->uid, &cred->euid, &cred->suid, &cred->fsuid, &cred->gid, &cred->egid, &cred->sgid, &cred->fsgid};
+    for (size_t i = 0; i < sizeof(ids) / sizeof(ids[0]); ++i) *ids[i] = snapshot_get_u32(in);
+    uint64_t *caps[] = {&cred->cap_inheritable, &cred->cap_permitted, &cred->cap_effective, &cred->cap_bounding,
+                        &cred->cap_ambient};
+    for (size_t i = 0; i < sizeof(caps) / sizeof(caps[0]); ++i) *caps[i] = snapshot_get_u64(in);
+    cred->securebits = snapshot_get_u32(in);
+    cred->no_new_privs = snapshot_get_u8(in);
+    cred->ngroups = snapshot_get_u32(in);
+    if (cred->ngroups > KERNEL_CRED_GROUPS) {
+        in->error = -LINUX_EINVAL;
+        return;
+    }
+    for (uint32_t i = 0; i < cred->ngroups; ++i) cred->groups[i] = snapshot_get_u32(in);
+}
+
+static void get_record(SnapshotReader *in, KernelPidRecord *record, KernelPidProgram *program) {
+    int32_t *ids[] = {&record->id, &record->tgid, &record->parent, &record->pgid, &record->sid};
+    for (size_t i = 0; i < sizeof(ids) / sizeof(ids[0]); ++i) *ids[i] = (int32_t)snapshot_get_u32(in);
+    record->terminal = snapshot_get_u32(in);
+    record->state = snapshot_get_u8(in);
+    record->kind = snapshot_get_u8(in);
+    record->exit_signal = snapshot_get_u8(in);
+    record->flags = snapshot_get_u8(in);
+    record->status = (int32_t)snapshot_get_u32(in);
+    record->user_ns = snapshot_get_u64(in);
+    record->system_ns = snapshot_get_u64(in);
+    record->start_ns = snapshot_get_u64(in);
+    record->robust_list = snapshot_get_u64(in);
+    get_field(in, record->comm, KERNEL_PID_COMM);
+    get_credentials(in, &record->cred);
+    get_field(in, program->exe, KERNEL_PID_EXE);
+    program->cmdline_length = snapshot_get_u32(in);
+    if (program->cmdline_length > KERNEL_PID_CMDLINE) {
+        in->error = -LINUX_EINVAL;
+        return;
+    }
+    snapshot_get_bytes(in, program->cmdline, program->cmdline_length);
+    if (snapshot_more(in)) {
+        record->core_limit[0] = snapshot_get_u64(in);
+        record->core_limit[1] = snapshot_get_u64(in);
+        record->dumpable = snapshot_get_u8(in);
+    }
+}
+
+// ---- Version 0: the table's memory, in the layouts of table versions 2 and 3 ---------------------
+//
+// Both: a 32-byte header (u32 magic "EKTP", version, size; then version 2: u32 reserved, lock, i32
+// last, u64 reserved; version 3: u32 flags, lock, i32 last, u32 standard uid, standard gid), 64
+// terminals of 16 bytes (u32 id, i32 sid, i32 foreground, u32 reserved), 1024 records, and 1024
+// programs of 520 bytes (u32 cmdline length, u32 reserved, exe[256], cmdline[256]) in the records'
+// slots. A record: i32 id, tgid, parent, pgid, sid; u32 terminal; u8 state, kind, exit signal,
+// flags; i32 status; u32 events; u32 (version 2: the parent's uid, unused here; version 3:
+// reserved); i64 host, host thread; u64 user ns, system ns, start ns; comm[16]; u64 robust list:
+// 104 bytes. Version 3 goes on with the credentials: u32 uid, euid, suid, fsuid, gid, egid, sgid,
+// fsgid; u64 the five capability sets; u32 securebits; u8 no_new_privs, 3 reserved; u32 ngroups,
+// u32 reserved; u32 groups[32]: 320 bytes.
+
+enum {
+    RAW_MAGIC = 0x50544b45,
+    RAW_HEADER = 32, RAW_TERMINALS = 64, RAW_TERMINAL = 16, RAW_SLOTS = 1024,
+    RAW_PROGRAM = 520, RAW_EXE = 256, RAW_CMDLINE = 256, RAW_COMM = 16, RAW_GROUPS = 32,
+};
+
+typedef struct {
+    uint32_t version;
+    uint32_t record_size;
+    int credentials; // the records have credentials, and the header the instance's identity
+} RawLayout;
+
+static const RawLayout raw_layouts[] = {{2, 104, 0}, {3, 320, 1}};
+
+static size_t raw_size(const RawLayout *layout) {
+    return RAW_HEADER + RAW_TERMINALS * RAW_TERMINAL + (size_t)RAW_SLOTS * (layout->record_size + RAW_PROGRAM);
+}
+
+static SnapshotReader raw_at(const unsigned char *data, size_t offset, size_t size) {
+    return (SnapshotReader){.data = data + offset, .size = size};
+}
+
+static void get_raw_record(SnapshotReader *in, const RawLayout *layout, KernelPidRecord *record) {
+    int32_t *ids[] = {&record->id, &record->tgid, &record->parent, &record->pgid, &record->sid};
+    for (size_t i = 0; i < sizeof(ids) / sizeof(ids[0]); ++i) *ids[i] = (int32_t)snapshot_get_u32(in);
+    record->terminal = snapshot_get_u32(in);
+    record->state = snapshot_get_u8(in);
+    record->kind = snapshot_get_u8(in);
+    record->exit_signal = snapshot_get_u8(in);
+    record->flags = snapshot_get_u8(in);
+    record->status = (int32_t)snapshot_get_u32(in);
+    (void)snapshot_get_view(in, 4 + 4 + 8 + 8); // events, uid or reserved, the host identities
+    record->user_ns = snapshot_get_u64(in);
+    record->system_ns = snapshot_get_u64(in);
+    record->start_ns = snapshot_get_u64(in);
+    char comm[RAW_COMM];
+    snapshot_get_bytes(in, comm, sizeof(comm));
+    comm[sizeof(comm) - 1] = 0;
+    size_t length = strlen(comm) < KERNEL_PID_COMM - 1 ? strlen(comm) : KERNEL_PID_COMM - 1;
+    memcpy(record->comm, comm, length);
+    record->robust_list = snapshot_get_u64(in);
+    if (!layout->credentials) {
+        // Table version 2 had none: the identity a fresh process gets on this worker.
+        record->cred = *kernel_cred_initial();
+        return;
+    }
+    KernelCredentials *cred = &record->cred;
+    uint32_t *ids32[] = {&cred->uid, &cred->euid, &cred->suid, &cred->fsuid, &cred->gid, &cred->egid, &cred->sgid, &cred->fsgid};
+    for (size_t i = 0; i < sizeof(ids32) / sizeof(ids32[0]); ++i) *ids32[i] = snapshot_get_u32(in);
+    uint64_t *caps[] = {&cred->cap_inheritable, &cred->cap_permitted, &cred->cap_effective, &cred->cap_bounding,
+                        &cred->cap_ambient};
+    for (size_t i = 0; i < sizeof(caps) / sizeof(caps[0]); ++i) *caps[i] = snapshot_get_u64(in);
+    cred->securebits = snapshot_get_u32(in);
+    cred->no_new_privs = snapshot_get_u8(in);
+    (void)snapshot_get_view(in, 3);
+    cred->ngroups = snapshot_get_u32(in);
+    (void)snapshot_get_u32(in);
+    for (uint32_t i = 0; i < RAW_GROUPS; ++i) {
+        uint32_t group = snapshot_get_u32(in);
+        if (i < KERNEL_CRED_GROUPS) cred->groups[i] = group;
+    }
+    if (cred->ngroups > RAW_GROUPS || cred->ngroups > KERNEL_CRED_GROUPS) in->error = -LINUX_EINVAL;
+}
+
+static void get_raw_program(SnapshotReader *in, KernelPidProgram *program) {
+    program->cmdline_length = snapshot_get_u32(in);
+    (void)snapshot_get_u32(in);
+    char exe[RAW_EXE];
+    snapshot_get_bytes(in, exe, sizeof(exe));
+    exe[sizeof(exe) - 1] = 0;
+    if (strlen(exe) < KERNEL_PID_EXE) memcpy(program->exe, exe, strlen(exe) + 1);
+    if (program->cmdline_length > RAW_CMDLINE || program->cmdline_length > KERNEL_PID_CMDLINE) {
+        in->error = -LINUX_EINVAL;
+        return;
+    }
+    snapshot_get_bytes(in, program->cmdline, program->cmdline_length);
+}
+
+// ---- Reading -------------------------------------------------------------------------------------
+
+// What every form's record must be, whatever wrote it; and what of it was the old host's.
+static int take_record(KernelPidTable *table, KernelPidRecord *record, const KernelPidProgram *program,
+                       const char **why) {
+    if (record->id <= 0 || (record->kind != KERNEL_PID_PROCESS && record->kind != KERNEL_PID_THREAD) ||
+        record->state == KERNEL_PID_FREE || record->state > KERNEL_PID_ZOMBIE) {
+        *why = "a process or thread has no valid id, kind or state";
+        return -LINUX_EINVAL;
+    }
+    record->flags &= (uint8_t)~KERNEL_PID_HOST_GONE;
+    record->host = record->host_thread = 0;
+    atomic_store(&record->events, 0);
+    int error = kernel_ptable_insert(table, record, program);
+    if (error) *why = error == -LINUX_EEXIST ? "two records have the same id" : "it has more records than this table holds";
+    return error;
+}
+
+static int get_raw(SnapshotReader *in, KernelPidTable *table, const char **why) {
+    size_t size = in->size - in->position;
+    const unsigned char *data = snapshot_get_view(in, size);
+    SnapshotReader header = raw_at(data, 0, size < RAW_HEADER ? size : RAW_HEADER);
+    uint32_t magic = snapshot_get_u32(&header), version = snapshot_get_u32(&header), recorded = snapshot_get_u32(&header);
+    const RawLayout *layout = NULL;
+    for (size_t i = 0; i < sizeof(raw_layouts) / sizeof(raw_layouts[0]); ++i)
+        if (raw_layouts[i].version == version) layout = &raw_layouts[i];
+    if (header.error || magic != RAW_MAGIC || !layout || recorded != raw_size(layout) || size != recorded) {
+        *why = "it is not a process table of version 2 or 3";
+        return -LINUX_EINVAL;
+    }
+    uint32_t flags = snapshot_get_u32(&header);
+    (void)snapshot_get_u32(&header); // the lock
+    table->last = (int32_t)snapshot_get_u32(&header);
+    if (layout->credentials) {
+        table->flags = flags;
+        table->standard_uid = snapshot_get_u32(&header);
+        table->standard_gid = snapshot_get_u32(&header);
+    } else {
+        const KernelIdentity *identity = kernel_identity();
+        table->flags = identity->allow_setuid ? KERNEL_PID_TABLE_SETUID : 0;
+        table->standard_uid = identity->uid;
+        table->standard_gid = identity->gid;
+    }
+    for (size_t i = 0; i < RAW_TERMINALS && i < KERNEL_PID_TERMINALS; ++i) {
+        SnapshotReader terminal = raw_at(data, RAW_HEADER + i * RAW_TERMINAL, RAW_TERMINAL);
+        table->terminals[i].id = snapshot_get_u32(&terminal);
+        table->terminals[i].sid = (int32_t)snapshot_get_u32(&terminal);
+        table->terminals[i].foreground = (int32_t)snapshot_get_u32(&terminal);
+    }
+    size_t records = RAW_HEADER + RAW_TERMINALS * RAW_TERMINAL;
+    size_t programs = records + (size_t)RAW_SLOTS * layout->record_size;
+    for (size_t slot = 0; slot < RAW_SLOTS; ++slot) {
+        SnapshotReader in_record = raw_at(data, records + slot * layout->record_size, layout->record_size);
+        SnapshotReader in_program = raw_at(data, programs + slot * RAW_PROGRAM, RAW_PROGRAM);
+        KernelPidRecord record = {.core_limit = KERNEL_PID_CORE_LIMIT_DEFAULT, .dumpable = KERNEL_PID_DUMPABLE_DEFAULT};
+        KernelPidProgram program = {0};
+        get_raw_record(&in_record, layout, &record);
+        if (record.state == KERNEL_PID_FREE) continue;
+        get_raw_program(&in_program, &program);
+        if (in_record.error || in_program.error) {
+            *why = "a record is damaged";
+            return -LINUX_EINVAL;
+        }
+        int error = take_record(table, &record, &program, why);
+        if (error) return error;
+    }
+    return 0;
+}
+
+static int get_records(SnapshotReader *in, KernelPidTable *table, const char **why) {
+    table->standard_uid = snapshot_get_u32(in);
+    table->standard_gid = snapshot_get_u32(in);
+    table->flags = snapshot_get_u32(in);
+    table->last = (int32_t)snapshot_get_u32(in);
+    uint32_t count = snapshot_get_u32(in);
+    if (count > KERNEL_PID_TERMINALS) {
+        *why = "it has more terminals than this table holds";
+        return -LINUX_EINVAL;
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        SnapshotReader record;
+        if (snapshot_get_record(in, &record)) break;
+        table->terminals[i].id = snapshot_get_u32(&record);
+        table->terminals[i].sid = (int32_t)snapshot_get_u32(&record);
+        table->terminals[i].foreground = (int32_t)snapshot_get_u32(&record);
+        if (record.error) in->error = record.error;
+    }
+    count = snapshot_get_u32(in);
+    for (uint32_t i = 0; i < count && !in->error; ++i) {
+        SnapshotReader in_record;
+        if (snapshot_get_record(in, &in_record)) break;
+        KernelPidRecord record = {.core_limit = KERNEL_PID_CORE_LIMIT_DEFAULT, .dumpable = KERNEL_PID_DUMPABLE_DEFAULT};
+        KernelPidProgram program = {0};
+        get_record(&in_record, &record, &program);
+        if (in_record.error) {
+            *why = "a record is damaged";
+            return -LINUX_EINVAL;
+        }
+        int error = take_record(table, &record, &program, why);
+        if (error) return error;
+    }
+    if (in->error) *why = "it is cut short";
+    return in->error ? -LINUX_EINVAL : 0;
+}
+
+int kernel_snapshot_get_process_table(SnapshotReader *in, uint32_t version, KernelPidTable *table, const char **why) {
+    *why = "";
+    return version == 0 ? get_raw(in, table, why) : get_records(in, table, why);
+}

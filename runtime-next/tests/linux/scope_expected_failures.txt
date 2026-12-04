@@ -1,0 +1,24 @@
+# Checks of tests/linux/scope.c that fail with the Linux x86-64 worker (tests/linux/run.sh,
+# shadow-scope). One check name per line; "#" starts a comment. Each is a gap of
+# runtime/refactor/21-object-scope.md (section 3 names them G1, G2, ...); take a check off the list
+# in the commit that closes it: run.sh names the listed checks that pass.
+#
+# G6: process objects and internet sockets do not travel in SCM_RIGHTS (EOPNOTSUPP).
+tcp-listener-scm
+# G7: no SysV IPC and no POSIX message queues (ENOSYS).
+sysv-shm-fork
+sysv-sem-fork
+sysv-sem-undo
+sysv-msg-fork
+mqueue
+# G9: another process's attributes and per-process limits and timers: prlimit of another pid is EPERM,
+# setpriority and setitimer are ENOSYS, setrlimit keeps only RLIMIT_CORE, no pidfd, /proc/PID/fd of
+# another process is EACCES.
+prlimit-other
+priority-other
+rlimit-fork
+itimer-fork
+pidfd
+proc-other-fd
+# G10: inotify is an eventfd that never fires.
+inotify-other-process

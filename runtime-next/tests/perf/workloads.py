@@ -1,0 +1,166 @@
+"""The cases of tests/perf/bench.py: one declarative entry per case (README.md, "Cases").
+
+A case says which program it runs (with guest paths, in one of the roots runners.py describes),
+how its number is taken, in what unit, and which comparator families cannot run it and why.
+Paths under /bench/run are the run's own programs (bench.py builds them); /bench/work is the
+writable work directory of the bench and alpine roots; HOST_RUN stands for the run's directory of
+programs linked against the host's C library, which run in the host root.
+"""
+
+from dataclasses import dataclass, field
+
+RUN = '/bench/run'
+WORK = '/bench/work'
+HOST_RUN = '{host_run}'  # replaced by bench.py with OUT/host
+
+# How a case's number is taken:
+#   self    the guest program times itself; `key` is the first word of its output line and `column`
+#           the index of the number on it
+#   start   time from spawn to the first byte of output (primary) and to exit
+#   wall    wall time to exit, with the children's user+system time
+#   memory  the program prints "ready" once its processes are up; their memory is then summed
+#           over the host process tree (memory.py) and divided by `processes`
+TIMING = ('self', 'start', 'wall', 'memory')
+
+QEMU_NO_EXEC = 'n/a: QEMU user mode does not follow execve (the new program would run natively)'
+
+
+@dataclass
+class Case:
+    name: str
+    root: str               # 'bench', 'alpine', 'host', 'overlay' or 'image'
+    argv: list
+    timing: str
+    unit: str
+    better: str = 'lower'
+    key: str = None         # self: first word of the output line
+    column: int = 1         # self: index of the number on it
+    throughput: bool = False  # self: the number is ns per MiB, reported as MB/s
+    pin: str = 'single'     # 'single', 'pair' or 'all' (bench.py maps these to CPUs)
+    processes: int = 1      # memory: guest processes the total is divided by
+    instances: int = 1      # memory: separate copies of the command started together
+    timeout: int = 120
+    repeat: int = None      # at most this many repetitions (the long real workloads)
+    na: dict = field(default_factory=dict)  # comparator family -> reason it is n/a
+    # The comparator configurations beyond the main ones (bench.py: SWEEP_GROUPS); a case is in
+    # the wine and CPU-baseline sweeps when its group is.
+    wine: bool = False
+
+    @property
+    def group(self):
+        return self.name.split('.', 1)[0]
+
+    @property
+    def noise_limit(self):
+        """Coefficient of variation above which a result is marked noisy (README, "Noise")."""
+        return 0.05 if self.group in ('cpu', 'sys', 'proc', 'mem') else 0.10
+
+
+def micro(name, pin='single', unit='ns/op', na=None, wine=False, throughput=False):
+    """A case of micro.c; its budget is the run's (bench.py fills in {budget})."""
+    if throughput:
+        unit = 'MB/s'
+    return Case(name, 'bench', [f'{RUN}/micro', '-b', '{budget}', '-d', WORK, '-x', f'{RUN}/hello', name], 'self',
+                unit, 'higher' if throughput else 'lower', key=name, column=1, throughput=throughput, pin=pin,
+                na=na or {}, wine=wine)
+
+
+CASES = [
+    # Startup
+    Case('start.static', 'bench', [f'{RUN}/hello'], 'start', 'ms', wine=True),
+    Case('start.static-pie', 'bench', [f'{RUN}/hello-pie'], 'start', 'ms'),
+    Case('start.dynamic-musl', 'alpine', ['/bench/bin/hello-dynamic'], 'start', 'ms'),
+    Case('start.dynamic-glibc', 'host', [f'{HOST_RUN}/hello-glibc'], 'start', 'ms'),
+    Case('start.python', 'alpine', ['/usr/bin/python3', '-c', 'print("hello")'], 'start', 'ms'),
+    # System calls
+    micro('sys.getpid', wine=True),
+    micro('sys.pipe-rw', wine=True),
+    micro('sys.pipe-pingpong', pin='pair', wine=True),
+    micro('sys.clock-gettime', wine=True),
+    micro('sys.futex', pin='pair', wine=True),
+    # Processes
+    micro('proc.fork-exit-wait', wine=True),
+    micro('proc.fork-exec', na={'qemu': QEMU_NO_EXEC}, wine=True),
+    micro('proc.posix-spawn', na={'qemu': QEMU_NO_EXEC}, wine=True),
+    micro('proc.thread', pin='pair'),
+    # Memory
+    micro('mem.mmap-munmap'),
+    micro('mem.page-fault'),
+    Case('mem.forks-static', 'bench', [f'{RUN}/forks', '16'], 'memory', 'KiB PSS/process', processes=17),
+    Case('mem.forks-dynamic', 'host', [f'{HOST_RUN}/forks-dynamic', '16'], 'memory', 'KiB PSS/process',
+         processes=17),
+    Case('mem.python-instances', 'host',
+         ['/usr/bin/python3', '-S', '-c', 'import sys; print("ready", flush=True); sys.stdin.read()'],
+         'memory', 'KiB PSS/process', processes=4, instances=4),
+    # Translator-bound CPU
+    *[Case(f'cpu.{name}', 'bench', [f'{RUN}/calls', name, '1'], 'self', 'ms', key=name, column=-2, wine=True)
+      for name in ('fib', 'dispatch', 'interp', 'unwind')],
+    *[Case(f'cpu.{name}', 'host', ['/usr/bin/python3', '-S', f'{HOST_RUN}/pyloop.py'], 'self', 'ms', key=name,
+           column=-2) for name in ('py-calls', 'py-dicts')],
+    # I/O
+    micro('io.write', throughput=True),
+    micro('io.read', throughput=True),
+    micro('io.small-files', unit='ns/file'),
+    micro('io.walk', unit='ns/entry'),
+    # Four threads walk the same tree at once: whether the lookups of one process serialize.
+    micro('io.walk-mt', unit='ns/entry', pin='all'),
+    # The same walk with an overlay as the root: path resolution through its layers.
+    Case('io.walk-overlay', 'overlay', [f'{RUN}/micro', '-b', '{budget}', '-d', WORK, '-x', f'{RUN}/hello', 'io.walk'],
+         'self', 'ns/entry', key='io.walk'),
+    # The same walk of a tree that is part of an immutable root: its names and stats from memory.
+    Case('io.walk-image', 'image', [f'{RUN}/micro', '-b', '{budget}', '-d', WORK, '-x', f'{RUN}/hello', 'io.walk-image'],
+         'self', 'ns/entry', key='io.walk-image'),
+    # Network
+    micro('net.tcp-connect', pin='pair'),
+    micro('net.tcp-latency', pin='pair'),
+    micro('net.tcp-throughput', pin='pair', throughput=True),
+    # Real workloads in the benchmark rootfs
+    # A configuration that exceeds a case's timeout FAILs it with that reason and is not repeated.
+    # The compile cases take 7 s natively; under the worker a single cc1 run of one Lua file takes
+    # about a minute (results/ explains why), so they get fewer repetitions and a timeout that
+    # keeps a full run within hours.
+    Case('app.compile', 'alpine', ['/bin/sh', '/bench/app.sh', 'compile', '{work}'], 'wall', 'ms', timeout=300,
+         repeat=3, na={'qemu': QEMU_NO_EXEC}),
+    Case('app.compile-j4', 'alpine', ['/bin/sh', '/bench/app.sh', 'compile-j4', '{work}'], 'wall', 'ms',
+         pin='all', timeout=300, repeat=3, na={'qemu': QEMU_NO_EXEC}),
+    Case('app.git', 'alpine', ['/bin/sh', '/bench/app.sh', 'git', '{work}'], 'wall', 'ms', timeout=300,
+         repeat=5, na={'qemu': QEMU_NO_EXEC}),
+    Case('app.sqlite', 'alpine', ['/bench/bin/speedtest1', '--size', '25', '{work}/db.sqlite'], 'wall', 'ms',
+         timeout=300, repeat=5),
+    Case('app.python', 'alpine', ['/usr/bin/python3', '/bench/pyloop.py'], 'wall', 'ms', timeout=300),
+    Case('app.node', 'alpine', ['/usr/bin/node', '/bench/node_loop.js'], 'wall', 'ms', timeout=300, repeat=5),
+]
+
+BY_NAME = {case.name: case for case in CASES}
+GROUPS = ('start', 'sys', 'proc', 'mem', 'cpu', 'io', 'net', 'app')
+
+# The CPU-baseline sweep covers the groups the baseline can change (README, "Matrix").
+SWEEP_GROUPS = ('start', 'cpu')
+
+# The regression gate (README, "Regression gate"): native and vmia only, a fixed subset. Each
+# entry is the case and the smallest absolute difference (in the case's unit) that can fail it,
+# so that a cheap case cannot fail on a wobble of a few nanoseconds.
+GATE = {
+    'start.static': 2.5,
+    'sys.getpid': 50.0,
+    'sys.pipe-rw': 100.0,
+    'proc.fork-exit-wait': 20000.0,
+    'mem.page-fault': 200.0,
+    'cpu.fib': 5.0,
+    'cpu.dispatch': 10.0,
+    'mem.forks-static': 64.0,
+}
+
+
+def select(patterns):
+    """The cases whose names match one of PATTERNS: a full name, a group ('sys'), or 'all'."""
+    if not patterns or 'all' in patterns:
+        return list(CASES)
+    chosen = []
+    for case in CASES:
+        if case.name in patterns or case.group in patterns:
+            chosen.append(case)
+    unknown = [p for p in patterns if p not in BY_NAME and p not in GROUPS]
+    if unknown:
+        raise SystemExit(f'bench: unknown case or group: {", ".join(unknown)}')
+    return chosen

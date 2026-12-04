@@ -1,0 +1,385 @@
+"""The comparators of tests/perf/bench.py: each turns "run this guest command in this root" into a
+host command.
+
+A guest command is written with guest paths. There are five roots (workloads.py):
+
+  bench    a minimal root of the run's own (OUT/root) holding the static programs, under /bench/run
+  alpine   the benchmark rootfs (rootfs.py), with the same /bench/run copied in
+  host     the host's own file system, for programs linked against the host's C library
+  overlay  the bench root as the read-only lower layer of an overlay, over an upper layer made
+           empty for each run (vmia's ELFRUN_ROOT_UPPER); native runs it as the bench root
+  image    the bench root, read-only and declared immutable for the run (vmia's
+           ELFRUN_ROOT_CACHE=immutable: its names and stats kept in core); native runs it as the
+           bench root
+
+Every runner gets the same small environment (ENVIRONMENT), so that what the host's shell happens
+to export does not reach one comparator and not another.
+"""
+
+from dataclasses import dataclass, field
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import uuid
+
+ENVIRONMENT = {'PATH': '/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin', 'HOME': '/root', 'LANG': 'C', 'TERM': 'dumb'}
+
+
+@dataclass
+class Launch:
+    """A host command ready to start: argv, environment, working directory, and what to do in the
+    child before exec (every runner passes one, so that every comparator is started the same way)."""
+    argv: list
+    env: dict
+    cwd: str
+    chroot: str = None
+    cleanup: list = field(default_factory=list)
+
+    def preexec(self):
+        if self.chroot:
+            os.chroot(self.chroot)
+            os.chdir('/')
+
+    def finish(self):
+        for step in self.cleanup:
+            step()
+
+
+class Runner:
+    """One comparator configuration. `family` groups configurations for n/a reasons; `config` is
+    recorded with each result; `indicative` marks timings that only catch large regressions."""
+    family = ''
+    indicative = False
+    # Starting through something that boots (a sandbox, a VM) is part of the startup number;
+    # the report says so next to it.
+    startup_note = ''
+    # The CPUs this comparator runs on, when not the case's ('single', 'pair', 'all'; bench.py).
+    pin = None
+
+    def __init__(self, label, config):
+        self.label = label
+        self.config = config
+
+    def unavailable(self):
+        """Why this comparator cannot run here, or None."""
+        return None
+
+    def roots(self):
+        """The roots this comparator can run commands in."""
+        return ('bench', 'alpine', 'host')
+
+    def stats_env(self):
+        """Environment that makes the engine print its statistics, or None."""
+        return None
+
+    def launch(self, argv, root, cwd, env=None):
+        raise NotImplementedError
+
+    def versions(self):
+        return {}
+
+    def close(self):
+        """Ends what the runner keeps between runs (bench.py calls it once at the end)."""
+
+
+def guest_to_host(path, root_dir):
+    return str(Path(root_dir) / str(path).lstrip('/'))
+
+
+class Native(Runner):
+    family = 'native'
+
+    def __init__(self, roots):
+        super().__init__('native', {'comparator': 'native'})
+        self.root_dirs = roots
+
+    def roots(self):
+        return ('bench', 'alpine', 'host', 'overlay', 'image')
+
+    def launch(self, argv, root, cwd, env=None):
+        environment = {**ENVIRONMENT, **(env or {})}
+        if root == 'host':
+            return Launch(list(argv), environment, cwd)
+        # chroot in the child, as the worker confines the guest to the root.
+        directory = self.root_dirs[root]
+        launch = Launch(list(argv), environment, '/', chroot=directory)
+        launch.cwd = cwd
+        return launch
+
+
+class Vmia(Runner):
+    """The Linux x86-64 worker (runtime/tools/build_linux.sh)."""
+    family = 'vmia'
+
+    def __init__(self, worker, roots, cpu):
+        super().__init__('vmia-shadow' + ('' if cpu == 'host' else f'-{cpu}'),
+                         {'comparator': 'vmia', 'backend': 'linux', 'engine': 'shadow', 'cpu': cpu})
+        self.worker = worker
+        self.root_dirs = roots
+
+    def roots(self):
+        return ('bench', 'alpine', 'host', 'overlay', 'image')
+
+    def stats_env(self):
+        return {'ELFRUN_SHADOW_STATS': '1'}
+
+    def launch(self, argv, root, cwd, env=None):
+        environment = {**ENVIRONMENT, **(env or {}), 'ELFRUN_CPU': self.config['cpu']}
+        cleanup = []
+        if root == 'overlay':
+            upper = tempfile.mkdtemp(prefix='vmia-perf-upper-')
+            environment['ELFRUN_ROOT_UPPER'] = upper
+            cleanup.append(lambda: shutil.rmtree(upper, ignore_errors=True))
+        if root == 'image':
+            environment['ELFRUN_ROOT_CACHE'] = 'immutable'
+        if root != 'host':
+            environment['ELFRUN_ROOT'] = self.root_dirs[root]
+            # The worker opens the program in the root; the guest's cwd is set by the host cwd only
+            # for the host root, so a guest cwd is reached with a shell-free chdir by the program
+            # itself (cases pass absolute paths).
+            cwd_host = guest_to_host(cwd, self.root_dirs[root])
+        else:
+            cwd_host = cwd
+        return Launch([str(self.worker), *argv], environment, cwd_host, cleanup=cleanup)
+
+
+class VmiaWine(Runner):
+    """The Windows x64 worker's engine-test build under wine. Its numbers are indicative only:
+    wine is Win32 on Linux, so neither its system calls nor its process creation are Windows'."""
+    family = 'vmia-wine'
+    indicative = True
+
+    def __init__(self, worker, wine, prefix, roots, cpu):
+        super().__init__('vmia-wine-shadow' + ('' if cpu == 'host' else f'-{cpu}'),
+                         {'comparator': 'vmia', 'backend': 'windows-wine', 'engine': 'shadow', 'cpu': cpu})
+        self.worker = worker
+        self.wine = wine
+        self.prefix = prefix
+        self.root_dirs = roots
+
+    def unavailable(self):
+        if not shutil.which(self.wine):
+            return 'wine not found'
+        return None
+
+    def roots(self):
+        # The worker takes a rootfs pack, not a directory: the run's root is mounted at /bench.
+        return ('bench',)
+
+    @staticmethod
+    def windows_path(path):
+        return 'Z:' + str(path).replace('/', '\\')
+
+    def launch(self, argv, root, cwd, env=None):
+        base = self.root_dirs['bench']
+        program = self.windows_path(guest_to_host(argv[0], base))
+        command = [self.wine, self.windows_path(self.worker), 'run', f'--cpu={self.config["cpu"]}', '--env-clear',
+                   '--mount', f'/bench={self.windows_path(Path(base) / "bench")}']
+        for name, value in {**ENVIRONMENT, **(env or {})}.items():
+            command += ['--env', f'{name}={value}']
+        environment = {'PATH': ENVIRONMENT['PATH'], 'HOME': ENVIRONMENT['HOME'], 'WINEPREFIX': self.prefix,
+                       'WINEDEBUG': '-all'}
+        return Launch([*command, program, *argv[1:]], environment, guest_to_host(cwd, base))
+
+    def versions(self):
+        try:
+            return {'wine': subprocess.run([self.wine, '--version'], capture_output=True, text=True).stdout.strip()}
+        except OSError:
+            return {}
+
+
+class Runsc(Runner):
+    """gVisor: `runsc run` on an OCI bundle made for each run. The sandbox boot is in the startup
+    numbers; in-guest timings exclude it."""
+    family = 'runsc'
+    startup_note = 'includes booting the gVisor sandbox'
+    # gVisor runs on every CPU of the case set: its systrap platform hands each system call from
+    # the stub thread to the sentry and back while the other side spins on another CPU. Confined
+    # to one or two CPUs every call becomes scheduler round trips (getpid 23-30 us here, against
+    # 3-5 us unpinned), which would measure the pinning, not gVisor.
+    pin = 'all'
+
+    def __init__(self, runsc, platform, roots, state_dir):
+        super().__init__(f'runsc-{platform}', {'comparator': 'runsc', 'platform': platform})
+        self.runsc = runsc
+        self.platform = platform
+        self.root_dirs = roots
+        self.state_dir = Path(state_dir)
+
+    def unavailable(self):
+        if not self.runsc or not os.access(self.runsc, os.X_OK):
+            return 'runsc not found (pass --runsc)'
+        return None
+
+    def launch(self, argv, root, cwd, env=None):
+        import json
+        bundle = self.state_dir / 'bundles' / uuid.uuid4().hex[:12]
+        bundle.mkdir(parents=True)
+        environment = {**ENVIRONMENT, **(env or {})}
+        mounts = [{'destination': '/proc', 'type': 'proc', 'source': 'proc'},
+                  {'destination': '/dev', 'type': 'tmpfs', 'source': 'tmpfs'}]
+        if root == 'host':
+            # The host's file system, read-only; the case's work directory writable through the gofer.
+            root_path, readonly = '/', True
+            mounts.append({'destination': cwd, 'type': 'bind', 'source': cwd, 'options': ['rbind', 'rw']})
+        else:
+            root_path, readonly = self.root_dirs[root], False
+        spec = {
+            'ociVersion': '1.0.0',
+            'process': {'terminal': False, 'user': {'uid': 0, 'gid': 0}, 'args': list(argv),
+                        'env': [f'{k}={v}' for k, v in environment.items()], 'cwd': cwd,
+                        'capabilities': {}},
+            'root': {'path': root_path, 'readonly': readonly},
+            'hostname': 'bench',
+            'mounts': mounts,
+            'linux': {'namespaces': [{'type': 'pid'}, {'type': 'ipc'}, {'type': 'uts'}, {'type': 'mount'},
+                                     {'type': 'network'}]},
+        }
+        (bundle / 'config.json').write_text(json.dumps(spec))
+        container = 'bench-' + bundle.name
+        state = self.state_dir / 'state'
+        command = [self.runsc, '--root', str(state), f'--platform={self.platform}', '--network=none',
+                   '--ignore-cgroups', '--overlay2=none', 'run', '--bundle', str(bundle), container]
+
+        def remove():
+            subprocess.run([self.runsc, '--root', str(state), 'delete', '-force', container],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            shutil.rmtree(bundle, ignore_errors=True)
+        return Launch(command, {'PATH': ENVIRONMENT['PATH']}, '/', cleanup=[remove])
+
+    def versions(self):
+        try:
+            out = subprocess.run([self.runsc, '--version'], capture_output=True, text=True).stdout
+            return {'runsc': out.splitlines()[0].split()[-1]}
+        except (OSError, IndexError):
+            return {}
+
+
+class Qemu(Runner):
+    """QEMU user mode, TCG on the host's own architecture: the emulation reference. It does not
+    follow execve (on a same-architecture host the new program runs natively), so cases that
+    exec are n/a for it."""
+    family = 'qemu'
+
+    def __init__(self, qemu, roots):
+        super().__init__('qemu', {'comparator': 'qemu'})
+        self.qemu = qemu
+        self.root_dirs = roots
+
+    def unavailable(self):
+        if not shutil.which(self.qemu):
+            return 'qemu-x86_64 not found'
+        return None
+
+    def launch(self, argv, root, cwd, env=None):
+        environment = {**ENVIRONMENT, **(env or {})}
+        if root == 'host':
+            return Launch([self.qemu, '-cpu', 'max', *argv], environment, cwd)
+        # -L makes QEMU look up the interpreter and libraries in the root. It does not confine the
+        # program, which sees the host's file system: arguments that are the run's guest paths
+        # (/bench/...) are given as host paths.
+        directory = self.root_dirs[root]
+        args = [guest_to_host(a, directory) if a.startswith('/bench/') else a for a in argv[1:]]
+        return Launch([self.qemu, '-cpu', 'max', '-L', directory, guest_to_host(argv[0], directory), *args],
+                      environment, guest_to_host(cwd, directory))
+
+    def versions(self):
+        try:
+            out = subprocess.run([self.qemu, '--version'], capture_output=True, text=True).stdout
+            return {'qemu': out.split()[2]}
+        except (OSError, IndexError):
+            return {}
+
+
+class Firecracker(Runner):
+    """A Firecracker microVM booting the benchmark rootfs (with the run's /bench/run in it) as an
+    ext4 image. Its init (written into the image) mounts /proc, /sys and /tmp, brings up lo, runs
+    the command, prints the exit status and powers off; the command's output arrives on the serial
+    console, which is the firecracker process's stdout, with the kernel quiet. Each launch is a
+    VM boot, so the startup cases include it (as runsc's include its sandbox). Needs /dev/kvm, a
+    firecracker binary and an uncompressed x86-64 kernel (vmlinux) with virtio-blk and ext4."""
+    family = 'firecracker'
+    startup_note = 'includes booting the microVM'
+    INIT = """#!/bin/sh
+mount -t proc proc /proc; mount -t sysfs sys /sys; mount -t tmpfs tmp /tmp
+ip link set lo up 2>/dev/null || ifconfig lo 127.0.0.1 up
+echo "$1" | base64 -d >/tmp/command
+sh /tmp/command
+echo "firecracker-exit $?" >&2
+sync
+reboot -f
+"""
+
+    def __init__(self, firecracker, kernel, roots, state_dir):
+        super().__init__('firecracker', {'comparator': 'firecracker'})
+        self.firecracker = firecracker
+        self.kernel = kernel
+        self.root_dirs = roots
+        self.state_dir = Path(state_dir)
+        self.image = None
+
+    def unavailable(self):
+        if not os.access('/dev/kvm', os.R_OK | os.W_OK):
+            return 'no /dev/kvm on this host'
+        if not self.firecracker or not shutil.which(self.firecracker):
+            return 'firecracker not found (pass --firecracker)'
+        if not self.kernel or not os.path.exists(self.kernel):
+            return 'no guest kernel (pass --kernel VMLINUX)'
+        if 'alpine' not in self.root_dirs:
+            return 'needs the benchmark rootfs'
+        return None
+
+    def roots(self):
+        # Both run in the rootfs image, which has /bench/run at the same guest paths.
+        return ('bench', 'alpine')
+
+    def make_image(self):
+        """The rootfs as an ext4 image, made once per run (the VM writes to it)."""
+        if self.image is None:
+            source = Path(self.root_dirs['alpine'])
+            (source / 'bench/firecracker-init').write_text(self.INIT)
+            (source / 'bench/firecracker-init').chmod(0o755)
+            used = int(subprocess.run(['du', '-sk', str(source)], capture_output=True, text=True,
+                                      check=True).stdout.split()[0])
+            self.state_dir.mkdir(parents=True, exist_ok=True)
+            self.image = self.state_dir / 'rootfs.ext4'
+            subprocess.run(['mkfs.ext4', '-q', '-F', '-d', str(source), str(self.image), f'{used + 1024 * 1024}k'],
+                           check=True)
+        return self.image
+
+    def launch(self, argv, root, cwd, env=None):
+        import base64
+        import json
+        import shlex
+        environment = {**ENVIRONMENT, **(env or {})}
+        assignments = ' '.join(f'{k}={shlex.quote(v)}' for k, v in environment.items())
+        command = (f'mkdir -p {shlex.quote(cwd)} /bench/work && cd {shlex.quote(cwd)} && '
+                   f'env -i {assignments} {shlex.join(argv)}')
+        encoded = base64.b64encode(command.encode()).decode()
+        config = {
+            'boot-source': {'kernel_image_path': self.kernel,
+                            'boot_args': f'console=ttyS0 reboot=k panic=1 pci=off quiet loglevel=0 '
+                                         f'init=/bench/firecracker-init -- {encoded}'},
+            'drives': [{'drive_id': 'rootfs', 'path_on_host': str(self.make_image()), 'is_root_device': True,
+                        'is_read_only': False}],
+            # Two vCPUs, for the two-party cases; the VM's threads inherit the run's pinning.
+            'machine-config': {'vcpu_count': 2, 'mem_size_mib': 2048},
+        }
+        path = self.state_dir / f'vm-{uuid.uuid4().hex[:12]}.json'
+        path.write_text(json.dumps(config))
+        return Launch([self.firecracker, '--no-api', '--config-file', str(path)], {'PATH': ENVIRONMENT['PATH']}, '/',
+                      cleanup=[path.unlink])
+
+    def close(self):
+        if self.image:
+            self.image.unlink(missing_ok=True)
+            (Path(self.root_dirs['alpine']) / 'bench/firecracker-init').unlink(missing_ok=True)
+
+    def versions(self):
+        try:
+            out = subprocess.run([self.firecracker, '--version'], capture_output=True, text=True).stdout
+            return {'firecracker': out.split()[1]}
+        except (OSError, IndexError):
+            return {}

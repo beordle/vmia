@@ -1,0 +1,22 @@
+# Checks of tests/linux/scope.c that fail with the Windows x64 worker under wine
+# (runtime/tools/wine_smoke.sh). One check name per line; "#" starts a comment. Each is a gap of
+# runtime/refactor/21-object-scope.md (section 3 names them G1, G2, ...); take a check off the list
+# in the commit that closes it: wine_smoke.sh names the listed checks that pass.
+#
+# Windows host directories do not support mknod for FIFOs.
+fifo-fork-host
+# G7: no SysV IPC and no POSIX message queues (ENOSYS).
+sysv-shm-fork
+sysv-sem-fork
+sysv-sem-undo
+sysv-msg-fork
+mqueue
+# G9: as on the Linux worker.
+prlimit-other
+priority-other
+rlimit-fork
+itimer-fork
+pidfd
+proc-other-fd
+# G10: inotify is an eventfd that never fires.
+inotify-other-process

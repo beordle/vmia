@@ -1,0 +1,40 @@
+#ifndef ELF_RUNTIME_LINUX_BROKER_H
+#define ELF_RUNTIME_LINUX_BROKER_H
+
+// The Linux worker's instance broker (refactor/13-broker.md, core/instance/broker.h): a host process that
+// elfrun-linux forks before the instance's first guest process, and that stays what the caller
+// started and waits for. It is the host's child subreaper, so every process of the instance stays
+// its descendant, and that is what makes a host process a member. Members reach it on a
+// SOCK_SEQPACKET socket that they all inherit; the host attaches each request's sender
+// (SCM_CREDENTIALS). It takes a member's descriptor with pidfd_getfd, which Yama's ptrace scope 1
+// allows to an ancestor.
+//
+// When guest pid 1 ends, the instance ends: the broker closes the write end of its watch pipe,
+// which ends every member (linux_broker_watch), kills the members it knows of, reaps, and exits as
+// pid 1 did. When the broker ends, the members end the same way.
+
+#include "core/instance/instance.h"
+
+// Makes the broker for the instance whose shared memory is `shared`, which this function formats,
+// and the table's host part `table_host`. Returns in the child, which goes on as the instance's
+// first guest process (a member, with its channel set up and watched); the broker itself never
+// returns. Ends the process with a message when the host refuses.
+void linux_broker_start(KernelInstanceShared *shared, const KernelProcessTableHost *table_host);
+
+// Arms this member's watch of the broker: the process ends (SIGKILL) when the broker does. The
+// host kernel sends the signal as the watch pipe's last write end closes, through the member's own
+// open file description of the read end (O_ASYNC, F_SETSIG); without /proc to open one, a thread
+// waits for the hangup instead. A fork child calls it again, since the description it inherits
+// names its parent.
+void linux_broker_watch(void);
+
+// Instance.import_handle, .hold_handle, .fetch_handle and .release_handle (core/instance/instance.h) for
+// a member.
+int linux_broker_import(Instance *instance, int32_t from, int64_t handle, int64_t *out);
+int linux_broker_hold(Instance *instance, int64_t handle, int64_t *id);
+int linux_broker_fetch(Instance *instance, int64_t id, int release, int64_t *out);
+int linux_broker_release(Instance *instance, int64_t id);
+int linux_broker_pin_socket(Instance *instance, KernelObjectId description, uintptr_t socket);
+void linux_broker_reap_sockets(Instance *instance);
+
+#endif

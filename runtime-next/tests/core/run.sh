@@ -1,0 +1,89 @@
+#!/bin/sh
+# Builds runtime/core/ for the Linux host and runs every tests/core/test_*.c against it.
+#
+#   sh tests/core/run.sh [OUT_DIR]
+#
+# Each test is its own executable: exit status 0 means it passed. Tests include
+# "check.h" for assertions that keep going after a failure and report values.
+# CC selects the compiler (default: cc); CFLAGS adds flags, e.g. CFLAGS=-fsanitize=address,undefined.
+set -eu
+
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+runtime=$(CDPATH= cd -- "$here/../../runtime" && pwd)
+cc=${CC:-cc}
+if [ "$#" -gt 0 ]; then
+    out=$1
+    shift
+    mkdir -p "$out"
+else
+    out=$(mktemp -d)
+    trap 'rm -rf "$out"' EXIT
+fi
+out=$(CDPATH= cd -- "$out" && pwd)
+
+. "$runtime/tools/sources.sh"
+
+# shellcheck disable=SC2046 # "-I DIR" pairs; paths contain no spaces
+# shellcheck disable=SC2086 # CFLAGS is a list of words
+set -- -std=c11 -D_GNU_SOURCE -O1 -g -Wall -Wextra -Werror -UNDEBUG ${CFLAGS:-} \
+    -I "$runtime" -I "$runtime/core" -I "$here" $(runtime_cflags "$runtime" host-linux)
+
+# The library and the tests compile many at once, through the shared cache of objects
+# (tools/objects.sh); the tests then run one by one.
+. "$runtime/tools/objects.sh"
+objects_init "$runtime"
+# Every file of core/ and abi/, on purpose not a target's: all of them must build.
+sources="$(find "$runtime/core" "$runtime/abi" -type f -name '*.c' | LC_ALL=C sort) $(runtime_sources "$runtime" host-linux)"
+# shellcheck disable=SC2086 # one path per word; paths contain no spaces
+if ! objects=$(objects_compile "$out/obj" "$cc" "$@" -- $sources); then
+    # shellcheck disable=SC2086
+    objects_failed "$out/obj" $sources
+    printf 'core unit tests: the library does not build\n'
+    exit 1
+fi
+rm -f "$out/libcore.a"
+# shellcheck disable=SC2086
+ar rcs "$out/libcore.a" $objects
+
+tests=
+for name in "$here"/test_*.c; do tests="$tests $name"; done
+# shellcheck disable=SC2086
+objects_compile "$out/tests" "$cc" "$@" -- $tests >/dev/null || :
+for test in $tests; do
+    name=$(basename "$test" .c)
+    object=$(objects_name "$out/tests" "$test")
+    rm -f "$out/$name" "$out/$name.build.failed"
+    if [ -f "$object" ]; then
+        { "$cc" "$object" "$out/libcore.a" -lpthread -o "$out/$name" || : >"$out/$name.build.failed"; } >"$out/$name.build.log" 2>&1 &
+    else
+        cp "${object%.o}.log" "$out/$name.build.log"
+        : >"$out/$name.build.failed"
+    fi
+done
+wait
+
+passed=0
+failed=
+for test in $tests; do
+    name=$(basename "$test" .c)
+    if [ -f "$out/$name.build.failed" ]; then
+        sed 's/^/    /' "$out/$name.build.log"
+        printf '%s: build FAILED\n' "$name"
+        failed="$failed $name"
+        continue
+    fi
+    if "$out/$name" >"$out/$name.log" 2>&1; then
+        passed=$((passed + 1))
+        printf '%s: ok\n' "$name"
+    else
+        sed 's/^/    /' "$out/$name.log"
+        printf '%s: FAILED\n' "$name"
+        failed="$failed $name"
+    fi
+done
+
+if [ -n "$failed" ]; then
+    printf 'core unit tests failed:%s\n' "$failed"
+    exit 1
+fi
+printf 'core unit tests: %d passed\n' "$passed"

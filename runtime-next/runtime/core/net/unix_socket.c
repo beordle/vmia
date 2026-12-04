@@ -1,0 +1,1227 @@
+// AF_UNIX sockets as the guest sees them (unix_socket.h; refactor/14-unix-sockets.md).
+//
+// An open file is a UnixFile: the endpoint's reference and the description's status flags. The
+// process keeps one KernelUnixLocal per endpoint it has open files of, with the wake watch its
+// waiters sleep on (core/event/wake.h). Every call that may wait tries, and on -EAGAIN subscribes, arms
+// and tries again before it sleeps with the process's locks released; guest memory is checked
+// again on every try, since another thread may have unmapped it meanwhile.
+
+#include "unix_socket.h"
+#include "../errno_map.h"
+#include "core/fd/fd_events.h"
+#include "core/fd/files.h"
+#include "core/fs/tmpfs.h"
+#include "core/instance/instance.h"
+#include "core/event/epoll.h"
+#include "core/event/kernel_lock.h"
+#include "core/event/shared_pipe.h"
+#include "core/net/socket.h"
+#include "core/task/sys_signal.h"
+#include "core/task/task.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+enum {
+    LINUX_AF_UNIX = 1,
+    LINUX_SOL_SOCKET = 1,
+    LINUX_SCM_RIGHTS = 1,
+    LINUX_SCM_CREDENTIALS = 2,
+    LINUX_SOCK_RAW = 3,
+    LINUX_SOCK_TYPE_FLAGS = GUEST_EVENT_NONBLOCK | GUEST_EVENT_CLOEXEC,
+    LINUX_MSG_OOB = 0x1, LINUX_MSG_PEEK = 0x2, LINUX_MSG_CTRUNC = 0x8, LINUX_MSG_TRUNC = 0x20, LINUX_MSG_DONTWAIT = 0x40, LINUX_MSG_WAITALL = 0x100,
+    LINUX_MSG_ERRQUEUE = 0x2000, LINUX_MSG_NOSIGNAL = 0x4000, LINUX_MSG_CMSG_CLOEXEC = 0x40000000,
+    // Socket options of SOL_SOCKET (asm-generic, which x86-64 and AArch64 share).
+    LINUX_SO_REUSEADDR = 2, LINUX_SO_TYPE = 3, LINUX_SO_ERROR = 4, LINUX_SO_DONTROUTE = 5, LINUX_SO_BROADCAST = 6, LINUX_SO_SNDBUF = 7, LINUX_SO_RCVBUF = 8,
+    LINUX_SO_KEEPALIVE = 9, LINUX_SO_OOBINLINE = 10, LINUX_SO_PRIORITY = 12, LINUX_SO_LINGER = 13, LINUX_SO_REUSEPORT = 15, LINUX_SO_PASSCRED = 16,
+    LINUX_SO_PEERCRED = 17, LINUX_SO_RCVLOWAT = 18, LINUX_SO_SNDLOWAT = 19, LINUX_SO_RCVTIMEO_OLD = 20, LINUX_SO_SNDTIMEO_OLD = 21,
+    LINUX_SO_ACCEPTCONN = 30, LINUX_SO_SNDBUFFORCE = 32, LINUX_SO_RCVBUFFORCE = 33, LINUX_SO_PROTOCOL = 38, LINUX_SO_DOMAIN = 39,
+    LINUX_SO_RCVTIMEO_NEW = 66, LINUX_SO_SNDTIMEO_NEW = 67,
+    LINUX_SIGPIPE = 13,
+    CMSG_HEADER = 16, // struct cmsghdr on a 64-bit guest
+    UNIX_IOV_MAX = 1024,
+    SOCKADDR_UN = 2 + KERNEL_UNIX_PATH,
+    KERNEL_FIONREAD_REQUEST = 0x541b,
+    MODE_TYPE = 0170000,
+    MODE_SOCKET = 0140000,
+};
+
+struct KernelUnixLocal {
+    struct KernelUnixLocal *next;
+    uint32_t ref;
+    unsigned count; // open files of it in this process
+    KernelWakeWatch watch;
+};
+typedef struct KernelUnixLocal UnixLocal;
+
+typedef struct {
+    KernelUnix *view;
+    UnixLocal *local;
+    uint32_t ref;
+    unsigned type;
+    _Atomic unsigned flags; // KOPEN_ status flags: KOPEN_RDWR, KOPEN_NONBLOCK
+} UnixFile;
+
+static const KernelFileOps unix_file_ops;
+
+static size_t cmsg_align(size_t length) { return (length + 7) & ~(size_t)7; }
+
+// ---- The process's entries ----------------------------------------------------------------------
+
+static UnixLocal *local_get(KernelUnix *view, uint32_t ref) {
+    kernel_mutex_lock(&view->locals_lock);
+    UnixLocal *local = view->locals;
+    while (local && local->ref != ref) local = local->next;
+    if (local) {
+        ++local->count;
+    } else if ((local = calloc(1, sizeof(*local)))) {
+        local->ref = ref;
+        local->count = 1;
+        kernel_wake_watch(view->wake, &local->watch, kernel_unix_point(view, ref));
+        local->next = view->locals;
+        view->locals = local;
+    }
+    kernel_mutex_unlock(&view->locals_lock);
+    return local;
+}
+
+static void local_put(KernelUnix *view, UnixLocal *local) {
+    kernel_mutex_lock(&view->locals_lock);
+    int last = !--local->count;
+    if (last) {
+        UnixLocal **link = &view->locals;
+        while (*link != local) link = &(*link)->next;
+        *link = local->next;
+    }
+    kernel_mutex_unlock(&view->locals_lock);
+    if (!last) return;
+    kernel_wake_unwatch(view->wake, &local->watch);
+    free(local);
+}
+
+void kernel_unix_forked(KernelUnix *view) { kernel_mutex_init(&view->locals_lock); }
+
+// An open file of `ref`, which this process holds once more for it.
+static int make_file(KernelUnix *view, uint32_t ref, unsigned open_flags, GuestFdResource *out) {
+    UnixFile *file = calloc(1, sizeof(*file));
+    UnixLocal *local = file ? local_get(view, ref) : NULL;
+    if (!local) {
+        free(file);
+        return -LINUX_ENOMEM;
+    }
+    *file = (UnixFile){.view = view, .local = local, .ref = ref, .type = kernel_unix_type(view, ref)};
+    atomic_store(&file->flags, KOPEN_RDWR | (open_flags & KOPEN_NONBLOCK));
+    *out = (GuestFdResource){.metadata = file, .kind = GUEST_FILE_KERNEL, .ops = &unix_file_ops};
+    return 0;
+}
+
+// make_file and a descriptor; the hold goes again on failure.
+static int install(KernelUnix *view, GuestFdTable *files, uint32_t ref, unsigned open_flags, int cloexec) {
+    GuestFdResource resource;
+    int error = make_file(view, ref, open_flags, &resource);
+    if (error) {
+        kernel_unix_drop(view, ref, view->table->self);
+        return error;
+    }
+    return guest_fd_add(files, resource, cloexec ? GUEST_FD_CLOEXEC : 0);
+}
+
+int kernel_unix_file(const GuestFdResource *resource, uint32_t *ref, unsigned *open_flags) {
+    if (!resource || resource->ops != &unix_file_ops) return 0;
+    UnixFile *file = resource->metadata;
+    if (ref) *ref = file->ref;
+    if (open_flags) *open_flags = atomic_load(&file->flags);
+    return 1;
+}
+
+int kernel_unix_file_adopt(KernelUnix *view, uint32_t ref, unsigned open_flags, GuestFdResource *out) {
+    return make_file(view, ref, open_flags, out);
+}
+
+// ---- Waiting ------------------------------------------------------------------------------------
+
+// One try of an operation: its result, or -EAGAIN with *wait the endpoint whose wake point tells
+// when to try again.
+typedef int64_t (*Attempt)(UnixFile *file, void *context, uint32_t *wait);
+
+// Tries until the operation is done, an error, a signal (-EINTR), or `timeout_ns` (> 0; -EAGAIN
+// then, as SO_RCVTIMEO and SO_SNDTIMEO end a wait). `interest` is GUEST_EVENT_IN or _OUT.
+static int64_t wait_for(UnixFile *file, int nonblock, int64_t timeout_ns, uint32_t interest, Attempt attempt,
+                        void *context) {
+    uint32_t wait = file->ref;
+    int64_t result = attempt(file, context, &wait);
+    if (result != -LINUX_EAGAIN || nonblock) return result;
+    KernelUnix *view = file->view;
+    int64_t deadline = timeout_ns > 0 ? kernel_clock_monotonic_ns() + timeout_ns : -1;
+    KernelThreadBlocker blocker;
+    kernel_blocker_init(&blocker);
+    for (;;) {
+        KernelWakePoint *point = kernel_unix_point(view, wait);
+        if (!point) { // gone meanwhile: try again
+            result = attempt(file, context, &wait);
+            if (result != -LINUX_EAGAIN) break;
+            continue;
+        }
+        KernelWakeWatch other;
+        KernelWaiterQueue *queue = &file->local->watch.queue;
+        int borrowed = wait != file->ref; // a full receiver's, or a listener's
+        if (borrowed) {
+            kernel_wake_watch(view->wake, &other, point);
+            queue = &other.queue;
+        }
+        KernelWaiter waiter = {.blocker = &blocker,
+                               .interest_mask = interest | GUEST_EVENT_ERR | GUEST_EVENT_HUP | GUEST_EVENT_RDHUP};
+        kernel_blocker_reset(&blocker);
+        kernel_wq_add(queue, &waiter);
+        kernel_wake_arm(view->wake, point);
+        uint32_t again = wait;
+        result = attempt(file, context, &again);
+        int sleep = result == -LINUX_EAGAIN && again == wait;
+        int woken = 0;
+        if (sleep) {
+            const KernelBlockHooks *block = view->block ? view->block : &kernel_block_hooks;
+            block->unlock_before_sleep(block->ctx);
+            woken = kernel_blocker_wait_interruptible(&blocker, deadline);
+            block->lock_after_sleep(block->ctx);
+        }
+        kernel_wq_remove(queue, &waiter);
+        if (borrowed) kernel_wake_unwatch(view->wake, &other);
+        wait = again;
+        if (result != -LINUX_EAGAIN) break;
+        if (woken == -LINUX_ETIMEDOUT) break; // -EAGAIN
+        if (woken < 0) {
+            result = woken;
+            break;
+        }
+    }
+    kernel_blocker_destroy(&blocker);
+    return result;
+}
+
+static int64_t timeout_of(UnixFile *file, int writing) {
+    int64_t value = 0;
+    kernel_unix_get_option(file->view, file->ref, writing ? KERNEL_UNIX_OPTION_SNDTIMEO : KERNEL_UNIX_OPTION_RCVTIMEO,
+                           &value);
+    return value;
+}
+
+static void raise_sigpipe(void) {
+    KernelTask *task = kernel_current;
+    if (!task || !task->process || !task->process->host) return;
+    LinuxSignalfdSiginfo info = {.ssi_signo = LINUX_SIGPIPE, .ssi_code = LINUX_SI_USER,
+                                 .ssi_pid = (uint32_t)task->process->pid, .ssi_uid = guest_effective_uid()};
+    kernel_signal_post(task->process, task, HOST_SIGNAL_THREAD, &info);
+}
+
+// ---- Moving bytes -------------------------------------------------------------------------------
+
+// What a send or receive works on: guest vectors (checked on each try) or one host buffer.
+typedef struct {
+    const GuestMemory *memory; // NULL: `buffer`
+    const GuestIOVec *vectors;
+    size_t count;
+    void *buffer;
+    size_t total;
+    size_t done;      // what earlier tries moved (a stream's send or MSG_WAITALL)
+    unsigned flags;   // MSG_*
+    const KernelUnixName *to;
+    const KernelUnixRight *rights;
+    unsigned right_count;
+    int rights_sent;
+    const KernelUnixCredentials *given; // a send's own SCM_CREDENTIALS, else NULL
+    KernelUnixRight *received; // a receive's files
+    unsigned capacity;
+    KernelUnixReceived info;
+    KernelUnixIovec host[64];
+} Transfer;
+
+// The host memory of what is left of the transfer, `done` bytes in, as at most 64 pieces.
+static int host_vectors(Transfer *transfer, int writing, size_t *count, size_t *total) {
+    size_t skip = transfer->done, pieces = 0, bytes = 0;
+    if (!transfer->memory) {
+        transfer->host[0] = (KernelUnixIovec){(char *)transfer->buffer + skip, transfer->total - skip};
+        *count = 1;
+        *total = transfer->total - skip;
+        return 0;
+    }
+    unsigned access = writing ? GUEST_READ : GUEST_WRITE;
+    for (size_t index = 0; index < transfer->count && pieces < 64; ++index) {
+        uint64_t length = transfer->vectors[index].length;
+        if (skip >= length) {
+            skip -= (size_t)length;
+            continue;
+        }
+        uint64_t base = transfer->vectors[index].base.value + skip;
+        length -= skip;
+        skip = 0;
+        if (bytes + length > transfer->total - transfer->done) length = transfer->total - transfer->done - bytes;
+        if (!length) continue;
+        if (guest_memory_prefix(transfer->memory, (GuestAddress){base}, (size_t)length, access) != length)
+            return -LINUX_EFAULT;
+        transfer->host[pieces++] = (KernelUnixIovec){guest_memory_data(transfer->memory, base), (size_t)length};
+        bytes += (size_t)length;
+    }
+    *count = pieces;
+    *total = bytes;
+    return 0;
+}
+
+static int64_t try_send(UnixFile *file, void *context, uint32_t *wait) {
+    Transfer *transfer = context;
+    size_t count, total;
+    int error = host_vectors(transfer, 1, &count, &total);
+    if (error) return error;
+    KernelUnixCredentials credentials;
+    if (transfer->given) credentials = *transfer->given;
+    else kernel_unix_credentials(&credentials, 1);
+    unsigned limit = GUEST_FD_LIMIT;
+    int with_rights = !transfer->rights_sent && transfer->right_count;
+    int64_t result = kernel_unix_send(file->view, file->ref, transfer->to, transfer->host, count, total,
+                                      with_rights ? transfer->rights : NULL, with_rights ? transfer->right_count : 0,
+                                      &credentials, limit, wait);
+    if (result >= 0 && with_rights && (result > 0 || file->type != KERNEL_UNIX_STREAM)) transfer->rights_sent = 1;
+    if (result > 0 && file->type == KERNEL_UNIX_STREAM) {
+        transfer->done += (size_t)result;
+        // A blocking stream send sends it all: the rest waits for room.
+        if (transfer->done < transfer->total && !(transfer->flags & LINUX_MSG_DONTWAIT)) return -LINUX_EAGAIN;
+        return (int64_t)transfer->done;
+    }
+    if (result == -LINUX_EAGAIN && transfer->done) return -LINUX_EAGAIN;
+    return result;
+}
+
+// A send of `transfer`: what it returns, with SIGPIPE for EPIPE unless MSG_NOSIGNAL.
+static int64_t send_transfer(UnixFile *file, Transfer *transfer, int nonblock) {
+    int64_t result = wait_for(file, nonblock, timeout_of(file, 1), GUEST_EVENT_OUT, try_send, transfer);
+    if (result < 0 && transfer->done) result = (int64_t)transfer->done; // what went before the error
+    if (result == -LINUX_EPIPE && !(transfer->flags & LINUX_MSG_NOSIGNAL)) raise_sigpipe();
+    return result;
+}
+
+static int64_t try_receive(UnixFile *file, void *context, uint32_t *wait) {
+    Transfer *transfer = context;
+    (void)wait;
+    size_t count, total;
+    int error = host_vectors(transfer, 0, &count, &total);
+    if (error) return error;
+    KernelUnixReceived info;
+    unsigned kernel_flags = transfer->flags & LINUX_MSG_PEEK ? KERNEL_UNIX_MSG_PEEK : 0;
+    int first = !transfer->done;
+    int64_t result = kernel_unix_receive(file->view, file->ref, transfer->host, count, total, kernel_flags,
+                                         first ? transfer->received : NULL, first ? transfer->capacity : 0, &info);
+    if (result < 0) return result == -LINUX_EAGAIN || !transfer->done ? result : (int64_t)transfer->done;
+    if (first) transfer->info = info;
+    else transfer->info.flags |= info.flags & KERNEL_UNIX_MSG_CTRUNC;
+    transfer->done += (size_t)result;
+    // MSG_WAITALL waits for the whole length on a stream, but not past the end or past files.
+    if (file->type == KERNEL_UNIX_STREAM && (transfer->flags & LINUX_MSG_WAITALL) && !(transfer->flags & LINUX_MSG_PEEK) &&
+        result > 0 && transfer->done < transfer->total && !info.right_count)
+        return -LINUX_EAGAIN;
+    return (int64_t)transfer->done;
+}
+
+static int64_t receive_transfer(UnixFile *file, Transfer *transfer, int nonblock) {
+    if (transfer->flags & LINUX_MSG_ERRQUEUE) return -LINUX_EAGAIN; // AF_UNIX has no error queue
+    int64_t result = wait_for(file, nonblock, timeout_of(file, 0), GUEST_EVENT_IN, try_receive, transfer);
+    if (result < 0 && transfer->done) result = (int64_t)transfer->done;
+    return result;
+}
+
+// ---- The open file (KernelFileOps) --------------------------------------------------------------
+
+static int nonblocking(const UnixFile *file, unsigned flags) {
+    return ((atomic_load(&((UnixFile *)file)->flags) | flags) & KOPEN_NONBLOCK) != 0;
+}
+
+static int64_t unix_read(void *obj, void *buf, size_t len, unsigned open_flags) {
+    UnixFile *file = obj;
+    Transfer transfer = {.buffer = buf, .total = len};
+    return receive_transfer(file, &transfer, nonblocking(file, open_flags));
+}
+
+static int64_t unix_write(void *obj, const void *buf, size_t len, unsigned open_flags) {
+    UnixFile *file = obj;
+    Transfer transfer = {.buffer = (void *)buf, .total = len};
+    return send_transfer(file, &transfer, nonblocking(file, open_flags));
+}
+
+static uint32_t unix_poll_mask(void *obj) {
+    UnixFile *file = obj;
+    // A poll or epoll that sleeps next has subscribed to the watch's queue already.
+    kernel_wake_arm(file->view->wake, file->local->watch.point);
+    return kernel_unix_poll(file->view, file->ref);
+}
+
+static KernelWaiterQueue *unix_wait_queue(void *obj, int for_write) {
+    (void)for_write;
+    return &((UnixFile *)obj)->local->watch.queue;
+}
+
+static int unix_get_flags(void *obj) { return (int)atomic_load(&((UnixFile *)obj)->flags); }
+
+static int unix_set_flags(void *obj, unsigned open_flags) {
+    UnixFile *file = obj;
+    atomic_store(&file->flags, KOPEN_RDWR | (open_flags & KOPEN_NONBLOCK));
+    return 0;
+}
+
+static int unix_stat(void *obj, KernelStat *out) {
+    UnixFile *file = obj;
+    memset(out, 0, sizeof(*out));
+    out->mode = 0140777;
+    out->ino = file->ref;
+    out->nlink = 1;
+    out->uid = guest_effective_uid();
+    out->gid = guest_effective_gid();
+    out->blksize = 4096;
+    return 0;
+}
+
+static int unix_describe(void *obj, char *out, size_t cap) { return kernel_file_inode_name(unix_stat, obj, out, cap); }
+
+static int64_t unix_ioctl(void *obj, uint32_t request, void *arg) {
+    UnixFile *file = obj;
+    if (request != KERNEL_FIONREAD_REQUEST) return -LINUX_ENOTTY;
+    int64_t value = 0;
+    int error = kernel_unix_get_option(file->view, file->ref, KERNEL_UNIX_OPTION_INQ, &value);
+    if (error) return error;
+    int32_t bytes = (int32_t)value;
+    memcpy(arg, &bytes, sizeof(bytes));
+    return 0;
+}
+
+static int unix_fork_prepare(void *obj, int32_t child, int undo) {
+    UnixFile *file = obj;
+    if (undo) {
+        kernel_unix_drop(file->view, file->ref, child);
+        return 0;
+    }
+    return kernel_unix_hold(file->view, file->ref, child);
+}
+
+// In the child: the hold its parent took for it must be there (a full table refused it: ENFILE
+// closes the child's descriptors).
+static int unix_after_fork(void *obj, int in_child) {
+    UnixFile *file = obj;
+    if (!in_child) return 0;
+    return kernel_unix_held(file->view, file->ref, file->view->table->self) ? 0 : -LINUX_ENFILE;
+}
+
+// Not saved yet (refactor/14-unix-sockets.md, section 10): the snapshot refuses, naming it.
+static int unix_snapshot(void *obj, struct SnapshotWriter *out) {
+    (void)obj, (void)out;
+    return -LINUX_ENOTSUP;
+}
+
+static void unix_close(void *obj) {
+    UnixFile *file = obj;
+    kernel_unix_drop(file->view, file->ref, file->view->table->self);
+    local_put(file->view, file->local);
+    free(file);
+}
+
+static int64_t unix_socket_call(void *obj, const struct GuestSockets *sockets, unsigned operation,
+                                const uint64_t args[6]);
+
+static const KernelFileOps unix_file_ops = {
+    .scope = KSCOPE_INSTANCE,
+    .after_fork = unix_after_fork,
+    .fork_prepare = unix_fork_prepare,
+    .transfer_limit = 512 * 1024, // a datagram written whole: larger than any SO_SNDBUF allows
+    .waits = 1,
+    .snapshot = unix_snapshot,
+    .read = unix_read,
+    .write = unix_write,
+    .ioctl = unix_ioctl,
+    .poll_mask = unix_poll_mask,
+    .wait_queue = unix_wait_queue,
+    .get_flags = unix_get_flags,
+    .set_flags = unix_set_flags,
+    .stat = unix_stat,
+    .socket_call = unix_socket_call,
+    .describe = unix_describe,
+    .close = unix_close,
+};
+
+// ---- Names --------------------------------------------------------------------------------------
+
+typedef struct {
+    int unspecified; // AF_UNSPEC (a datagram socket's disconnect)
+    int autobind;    // only the family
+    int abstract;
+    char path[KERNEL_UNIX_PATH + 1];
+    KernelUnixName name; // the abstract name, or the bytes of a path (its node not yet found)
+} Address;
+
+static int read_address(const GuestSockets *sockets, uint64_t address, uint64_t length, Address *out) {
+    memset(out, 0, sizeof(*out));
+    if (length < 2 || length > SOCKADDR_UN) return -LINUX_EINVAL;
+    unsigned char bytes[SOCKADDR_UN + 1] = {0};
+    if (guest_copy_in(sockets->memory, address, bytes, (size_t)length)) return -LINUX_EFAULT;
+    uint16_t family;
+    memcpy(&family, bytes, 2);
+    if (family == 0) {
+        out->unspecified = 1;
+        return 0;
+    }
+    if (family != LINUX_AF_UNIX) return -LINUX_EINVAL;
+    if (length == 2) {
+        out->autobind = 1;
+        return 0;
+    }
+    size_t size = (size_t)length - 2;
+    if (!bytes[2]) {
+        out->abstract = 1;
+        out->name.kind = KERNEL_UNIX_NAME_ABSTRACT;
+        out->name.length = (uint8_t)size;
+        memcpy(out->name.bytes, bytes + 2, size);
+        return 0;
+    }
+    memcpy(out->path, bytes + 2, size); // ends at its first NUL, or at the length (bytes is zeroed)
+    out->name.kind = KERNEL_UNIX_NAME_PATH;
+    out->name.length = (uint8_t)(strlen(out->path) + 1);
+    memcpy(out->name.bytes, out->path, out->name.length);
+    return 0;
+}
+
+// A path name's node: found (connect, sendto: a socket the caller may write to), or made (bind).
+static int path_node(const GuestSockets *sockets, Address *address, int make) {
+    KernelFiles *files = sockets->kernel_files;
+    if (!files) return make ? -LINUX_EOPNOTSUPP : -LINUX_ENOENT;
+    KernelPath path;
+    int error = kernel_path_resolve(files, KERNEL_AT_FDCWD, address->path, make ? KERNEL_PATH_ENTRY : KERNEL_PATH_FOLLOW,
+                                    &path);
+    if (error) return error;
+    const KernelMount *mount = path.mount;
+    KernelStat status;
+    if (make) {
+        if (mount->flags & KERNEL_MOUNT_READ_ONLY) error = -LINUX_EROFS;
+        else if (!*path.rest && path.node.handle == mount->root.handle) error = -LINUX_EADDRINUSE;
+        else if (!mount->ops->mknod) error = -LINUX_EPERM;
+        else error = mount->ops->mknod(mount->fs, path.node, path.rest, MODE_SOCKET | (0777 & ~files->umask), 0);
+        if (!error) kernel_path_changed(&path);
+        if (error == -LINUX_EEXIST) error = -LINUX_EADDRINUSE;
+    }
+    if (!error) error = mount->ops->stat ? mount->ops->stat(mount->fs, path.node, path.rest, make, &status) : -LINUX_ENOENT;
+    if (!error && !make) {
+        if ((status.mode & MODE_TYPE) != MODE_SOCKET) error = -LINUX_ECONNREFUSED;
+        // A socket on a read-only mount is still reached: only its mode counts.
+        else error = kernel_fs_permitted(status.mode, status.uid, status.gid, KERNEL_ACCESS_WRITE);
+    }
+    if (!error) {
+        address->name.device = status.dev;
+        address->name.inode = status.ino;
+    }
+    kernel_path_release(&path);
+    return error;
+}
+
+// A made node goes again when the bind fails after it.
+static void path_unmake(const GuestSockets *sockets, const Address *address) {
+    KernelPath path;
+    if (!sockets->kernel_files ||
+        kernel_path_resolve(sockets->kernel_files, KERNEL_AT_FDCWD, address->path, KERNEL_PATH_ENTRY, &path))
+        return;
+    if (path.mount->ops->unlink && !path.mount->ops->unlink(path.mount->fs, path.node, path.rest, 0))
+        kernel_path_changed(&path);
+    kernel_path_release(&path);
+}
+
+// The destination of connect or sendto, found.
+static int target_name(const GuestSockets *sockets, Address *address) {
+    if (address->autobind) return -LINUX_EINVAL;
+    return address->abstract ? 0 : path_node(sockets, address, 0);
+}
+
+// Writes `name` as a sockaddr_un to (buffer, *length), as accept, getsockname and recvfrom do:
+// the length it has, and as much of it as fits.
+static int write_name(const GuestSockets *sockets, uint64_t buffer, uint64_t length_address, const KernelUnixName *name,
+                      int none) {
+    uint32_t capacity;
+    if (guest_copy_in(sockets->memory, length_address, &capacity, sizeof(capacity))) return -LINUX_EFAULT;
+    if ((int32_t)capacity < 0) return -LINUX_EINVAL;
+    unsigned char bytes[SOCKADDR_UN + 1] = {LINUX_AF_UNIX, 0};
+    uint32_t size = none ? 0 : 2;
+    if (!none && name && name->kind != KERNEL_UNIX_NAME_NONE) {
+        memcpy(bytes + 2, name->bytes, name->length);
+        size += name->length;
+    }
+    uint32_t count = capacity < size ? capacity : size;
+    if (count && guest_copy_out(sockets->memory, buffer, bytes, count)) return -LINUX_EFAULT;
+    return guest_copy_out(sockets->memory, length_address, &size, sizeof(size)) ? -LINUX_EFAULT : 0;
+}
+
+// ---- Files in flight ----------------------------------------------------------------------------
+
+static Instance *instance_of(void) {
+    KernelTask *task = kernel_current;
+    return task && task->process ? task->process->instance : NULL;
+}
+
+static int collect_description(const GuestFdResource *resource, KernelUnixRight *right) {
+    KernelObjectId id;
+    unsigned kind;
+    if (kernel_event_file_id(resource, &id)) kind = KERNEL_UNIX_RIGHT_EVENT;
+    else if (kernel_shared_fifo_file_id(resource, &id)) kind = KERNEL_UNIX_RIGHT_FIFO;
+    else {
+        int shared = kernel_tmpfs_share_file(resource, NULL, 0, &id);
+        if (shared <= 0) return shared ? shared : -LINUX_EOPNOTSUPP;
+        kind = KERNEL_UNIX_RIGHT_TMPFS;
+    }
+    *right = (KernelUnixRight){.kind = (uint8_t)kind, .description = id};
+    return 0;
+}
+
+// Instance descriptions travel by ID, UNIX endpoints by reference and host files by broker hold.
+// On failure nothing is left held.
+static int collect_rights(UnixFile *self, const GuestSockets *sockets, const int32_t *fds, unsigned count,
+                          KernelUnixRight *rights, GuestFileDescription **source_files) {
+    Instance *instance = instance_of();
+    int error = 0;
+    unsigned index = 0;
+    for (; index < count && !error; ++index) {
+        GuestFileDescription *description = guest_fd_acquire(sockets->files, fds[index]);
+        if (!description) {
+            error = -LINUX_EBADF;
+            break;
+        }
+        const GuestFdResource *resource = guest_file_resource(description);
+        int64_t native = instance && instance->unix_host_handle ? instance->unix_host_handle(resource)
+                       : resource->kind == GUEST_FILE_NATIVE ? (int64_t)resource->handle : -1;
+        uint32_t ref;
+        unsigned flags;
+        if (kernel_unix_file(resource, &ref, &flags)) {
+            UnixFile *other = resource->metadata;
+            if (other->view != self->view) error = -LINUX_EOPNOTSUPP;
+            else rights[index] = (KernelUnixRight){.kind = KERNEL_UNIX_RIGHT_ENDPOINT, .open_flags = flags, .endpoint = ref};
+        } else if (native >= 0 && instance && instance->hold_handle && instance->open_handle) {
+            int64_t hold;
+            int open_flags = resource->ops && resource->ops->get_flags ? resource->ops->get_flags(resource->metadata)
+                                                                       : KOPEN_RDWR;
+            error = instance->hold_handle(instance, native, &hold);
+            if (!error)
+                rights[index] = (KernelUnixRight){.kind = KERNEL_UNIX_RIGHT_HANDLE,
+                                                  .open_flags = open_flags < 0 ? KOPEN_RDWR : (unsigned)open_flags,
+                                                  .hold = hold};
+        } else if (resource->kind == GUEST_FILE_SOCKET) {
+            KernelObjectId id;
+            error = guest_socket_right_export(resource, &id);
+            if (!error) {
+                rights[index] = (KernelUnixRight){.kind = KERNEL_UNIX_RIGHT_SOCKET, .description = id};
+                source_files[index] = description;
+            }
+        } else {
+            error = instance && instance->description_files && self->view == instance->unix_sockets
+                        ? collect_description(resource, &rights[index]) : -LINUX_EOPNOTSUPP;
+            if (!error) source_files[index] = description;
+        }
+        if (!source_files[index]) guest_file_release(description);
+        if (error) break;
+    }
+    if (error) {
+        for (unsigned taken = 0; taken < index; ++taken) {
+            if (source_files[taken]) guest_file_release(source_files[taken]);
+            else if (rights[taken].kind == KERNEL_UNIX_RIGHT_HANDLE && instance && instance->release_handle)
+                instance->release_handle(instance, rights[taken].hold);
+        }
+    }
+    return error;
+}
+
+static void release_rights(const KernelUnixRight *rights, unsigned count) {
+    Instance *instance = instance_of();
+    for (unsigned index = 0; index < count; ++index)
+        if (rights[index].kind == KERNEL_UNIX_RIGHT_HANDLE && instance && instance->release_handle)
+            instance->release_handle(instance, rights[index].hold);
+}
+
+// The receipt keeps the record live while a fresh process hold is installed. A local
+// alias shares the existing wrapper, which already owns the process's single hold.
+static int install_event_or_fifo(Instance *instance, GuestFdTable *files, const KernelUnixRight *right,
+                                 unsigned flags) {
+    KernelObjectId id = right->description;
+    GuestFileDescription *wrapper = instance->description_files[id.index];
+    if (wrapper) {
+        int fd = guest_fd_add_file(files, guest_file_retain(wrapper), flags);
+        if (fd >= 0) kernel_object_right_installed(instance->objects, id);
+        return fd;
+    }
+    KernelObjects *objects = instance->objects;
+    int error = kernel_object_hold(objects, id, objects->processes->self, 0);
+    if (error) return error;
+    GuestFdResource resource;
+    error = right->kind == KERNEL_UNIX_RIGHT_EVENT ? kernel_event_file_adopt(instance, files->epolls, id, &resource)
+                                                    : kernel_shared_fifo_adopt(instance, id, &resource);
+    if (error) {
+        kernel_object_put(objects, id);
+        return error;
+    }
+    int fd = guest_fd_add(files, resource, flags);
+    if (fd >= 0) kernel_object_right_installed(objects, id);
+    return fd;
+}
+
+// A received file as a descriptor of this process: 0 or the descriptor, or an error with the
+// right let go of.
+static int install_right(UnixFile *self, const GuestSockets *sockets, const KernelUnixRight *right, int peek,
+                         int cloexec) {
+    KernelUnix *view = self->view;
+    if (right->kind == KERNEL_UNIX_RIGHT_ENDPOINT)
+        return install(view, sockets->files, right->endpoint, right->open_flags, cloexec);
+    Instance *instance = instance_of();
+    if (right->kind != KERNEL_UNIX_RIGHT_HANDLE) {
+        unsigned flags = cloexec ? GUEST_FD_CLOEXEC : 0;
+        int fd;
+        switch (right->kind) {
+        case KERNEL_UNIX_RIGHT_SOCKET:
+            fd = guest_socket_right_install(sockets, instance, right->description, flags);
+            break;
+        case KERNEL_UNIX_RIGHT_TMPFS:
+            fd = kernel_tmpfs_install_right(instance, sockets->files, right->description, flags);
+            break;
+        default:
+            fd = instance && instance->description_files
+                     ? install_event_or_fifo(instance, sockets->files, right, flags) : -LINUX_EOPNOTSUPP;
+            break;
+        }
+        kernel_unix_right_drop(view, right, peek);
+        return fd;
+    }
+    if (!instance || !instance->fetch_handle || !instance->open_handle) {
+        kernel_unix_right_drop(view, right, peek);
+        return -LINUX_EOPNOTSUPP;
+    }
+    int64_t handle;
+    int error = instance->fetch_handle(instance, right->hold, !peek, &handle);
+    if (error) {
+        kernel_unix_right_drop(view, right, peek); // the broker's copy goes too, if it is still there
+        return error;
+    }
+    GuestFdResource resource;
+    if ((error = instance->open_handle(instance, handle, right->open_flags, &resource))) return error;
+    return guest_fd_add(sockets->files, resource, cloexec ? GUEST_FD_CLOEXEC : 0);
+}
+
+// ---- Messages -----------------------------------------------------------------------------------
+
+static int read_vectors(const GuestSockets *sockets, uint64_t address, uint64_t count, GuestIOVec **out,
+                        size_t *total) {
+    *out = NULL;
+    *total = 0;
+    if (count > UNIX_IOV_MAX) return -LINUX_EMSGSIZE;
+    if (!count) return 0;
+    GuestIOVec *vectors = malloc((size_t)count * sizeof(*vectors));
+    if (!vectors) return -LINUX_ENOMEM;
+    if (guest_copy_in(sockets->memory, address, vectors, (size_t)count * sizeof(*vectors))) {
+        free(vectors);
+        return -LINUX_EFAULT;
+    }
+    uint64_t sum = 0;
+    for (uint64_t index = 0; index < count; ++index) {
+        if ((int64_t)vectors[index].length < 0) {
+            free(vectors);
+            return -LINUX_EINVAL;
+        }
+        sum += vectors[index].length;
+        if (sum > INT32_MAX) sum = INT32_MAX; // as Linux, a transfer moves at most MAX_RW_COUNT
+    }
+    *out = vectors;
+    *total = (size_t)sum;
+    return 0;
+}
+
+// The control messages of a send: the files of SCM_RIGHTS (at most 253), and SCM_CREDENTIALS
+// (*given_set), which name the sender's own ids unless it has the capabilities to claim others.
+static int read_control(const GuestSockets *sockets, uint64_t control, uint64_t length, int32_t *fds, unsigned *count,
+                        KernelUnixCredentials *given, int *given_set) {
+    *count = 0;
+    *given_set = 0;
+    if (!length) return 0;
+    if (length > 64 * 1024) return -LINUX_ENOBUFS;
+    unsigned char *bytes = malloc((size_t)length);
+    if (!bytes) return -LINUX_ENOMEM;
+    int error = guest_copy_in(sockets->memory, control, bytes, (size_t)length) ? -LINUX_EFAULT : 0;
+    for (size_t offset = 0; !error && offset + CMSG_HEADER <= length;) {
+        uint64_t size;
+        int32_t level, type;
+        memcpy(&size, bytes + offset, 8);
+        memcpy(&level, bytes + offset + 8, 4);
+        memcpy(&type, bytes + offset + 12, 4);
+        if (size < CMSG_HEADER || size > length - offset) {
+            error = -LINUX_EINVAL;
+            break;
+        }
+        const unsigned char *data = bytes + offset + CMSG_HEADER;
+        size_t data_size = (size_t)size - CMSG_HEADER;
+        if (level == LINUX_SOL_SOCKET && type == LINUX_SCM_RIGHTS) {
+            size_t more = data_size / 4;
+            if (!more || *count + more > KERNEL_UNIX_SCM_MAX) error = -LINUX_EINVAL;
+            else {
+                memcpy(fds + *count, data, more * 4);
+                *count += (unsigned)more;
+            }
+        } else if (level == LINUX_SOL_SOCKET && type == LINUX_SCM_CREDENTIALS) {
+            if (data_size != sizeof(*given)) error = -LINUX_EINVAL;
+            else {
+                memcpy(given, data, sizeof(*given));
+                error = kernel_unix_credentials_allowed(given);
+                *given_set = !error;
+            }
+        } else if (level == LINUX_SOL_SOCKET) {
+            error = -LINUX_EINVAL;
+        }
+        offset += cmsg_align((size_t)size);
+    }
+    free(bytes);
+    return error;
+}
+
+static int64_t send_message(UnixFile *file, const GuestSockets *sockets, const GuestIOVec *vectors, size_t count,
+                            size_t total, uint64_t name, uint32_t name_length, uint64_t control,
+                            uint64_t control_length, unsigned flags) {
+    if (flags & LINUX_MSG_OOB) return -LINUX_EOPNOTSUPP;
+    Address address;
+    int error = 0;
+    int has_name = name && name_length && file->type != KERNEL_UNIX_SEQPACKET;
+    if (has_name && (error = read_address(sockets, name, name_length, &address))) return error;
+    if (has_name && file->type == KERNEL_UNIX_DGRAM && (error = target_name(sockets, &address))) return error;
+    int32_t fds[KERNEL_UNIX_SCM_MAX];
+    unsigned right_count = 0;
+    KernelUnixCredentials given;
+    int given_set;
+    if ((error = read_control(sockets, control, control_length, fds, &right_count, &given, &given_set))) return error;
+    KernelUnixRight rights[KERNEL_UNIX_SCM_MAX];
+    // Keep local source descriptions live while a blocking send releases the FD lock.
+    GuestFileDescription *source_files[KERNEL_UNIX_SCM_MAX] = {0};
+    if (right_count && (error = collect_rights(file, sockets, fds, right_count, rights, source_files))) return error;
+    Transfer transfer = {.memory = sockets->memory, .vectors = vectors, .count = count, .total = total,
+                         .flags = flags, .to = has_name ? &address.name : NULL, .rights = rights,
+                         .right_count = right_count, .given = given_set ? &given : NULL};
+    int64_t result = send_transfer(file, &transfer, nonblocking(file, flags & LINUX_MSG_DONTWAIT ? KOPEN_NONBLOCK : 0));
+    if (!transfer.rights_sent) release_rights(rights, right_count);
+    for (unsigned index = 0; index < right_count; ++index)
+        if (source_files[index]) guest_file_release(source_files[index]);
+    return result;
+}
+
+// The control messages of a receive: SCM_CREDENTIALS for SO_PASSCRED, then SCM_RIGHTS with the
+// files that fit. Returns the bytes written and sets MSG_CTRUNC as Linux's put_cmsg and
+// scm_detach_fds do.
+static int64_t write_control(UnixFile *file, const GuestSockets *sockets, uint64_t control, uint64_t length,
+                             Transfer *transfer, int passcred, unsigned *flags) {
+    size_t used = 0;
+    int error = 0;
+    unsigned char buffer[CMSG_HEADER + 4 * KERNEL_UNIX_SCM_MAX + 8];
+    if (passcred) {
+        if (length < CMSG_HEADER) *flags |= LINUX_MSG_CTRUNC;
+        else {
+            KernelUnixCredentials *credentials = &transfer->info.credentials;
+            uint64_t size = CMSG_HEADER + sizeof(*credentials);
+            int32_t level = LINUX_SOL_SOCKET, type = LINUX_SCM_CREDENTIALS;
+            memcpy(buffer, &size, 8);
+            memcpy(buffer + 8, &level, 4);
+            memcpy(buffer + 12, &type, 4);
+            memcpy(buffer + CMSG_HEADER, credentials, sizeof(*credentials));
+            size_t written = (size_t)size;
+            if (written > length) {
+                *flags |= LINUX_MSG_CTRUNC;
+                written = (size_t)length;
+            }
+            if (guest_copy_out(sockets->memory, control, buffer, written)) error = -LINUX_EFAULT;
+            used = cmsg_align((size_t)size) < length ? cmsg_align((size_t)size) : (size_t)length;
+        }
+    }
+    unsigned given = transfer->info.right_count, installed = 0;
+    int peek = (transfer->flags & LINUX_MSG_PEEK) != 0, cloexec = (transfer->flags & LINUX_MSG_CMSG_CLOEXEC) != 0;
+    int32_t fds[KERNEL_UNIX_SCM_MAX];
+    for (unsigned index = 0; index < given; ++index) {
+        if (error) kernel_unix_right_drop(file->view, &transfer->received[index], peek);
+        int fd = error ? error : install_right(file, sockets, &transfer->received[index], peek, cloexec);
+        if (fd < 0) {
+            if (!error) error = fd;
+            *flags |= LINUX_MSG_CTRUNC;
+            // The rest go (install_right let go of the one that failed).
+            for (unsigned rest = index + 1; rest < given; ++rest)
+                kernel_unix_right_drop(file->view, &transfer->received[rest], peek);
+            break;
+        }
+        fds[installed++] = fd;
+    }
+    if (installed) {
+        uint64_t size = CMSG_HEADER + 4 * (uint64_t)installed;
+        int32_t level = LINUX_SOL_SOCKET, type = LINUX_SCM_RIGHTS;
+        memcpy(buffer, &size, 8);
+        memcpy(buffer + 8, &level, 4);
+        memcpy(buffer + 12, &type, 4);
+        memcpy(buffer + CMSG_HEADER, fds, 4 * (size_t)installed);
+        if (guest_copy_out(sockets->memory, control + used, buffer, (size_t)size)) {
+            for (unsigned index = 0; index < installed; ++index) guest_fd_close(sockets->files, fds[index]);
+            *flags |= LINUX_MSG_CTRUNC;
+        } else {
+            used += cmsg_align((size_t)size) < length - used ? cmsg_align((size_t)size) : (size_t)(length - used);
+        }
+    }
+    if (transfer->info.flags & KERNEL_UNIX_MSG_CTRUNC) *flags |= LINUX_MSG_CTRUNC;
+    (void)error; // the bytes were received: as Linux, a failed install shows only as MSG_CTRUNC
+    return (int64_t)used;
+}
+
+// How many descriptors fit in a control buffer of `length` bytes after SCM_CREDENTIALS.
+static unsigned rights_capacity(uint64_t length, int passcred) {
+    if (passcred) length -= length < CMSG_HEADER + 16 ? length : CMSG_HEADER + 16;
+    if (length < CMSG_HEADER + 4) return 0;
+    uint64_t count = (length - CMSG_HEADER) / 4;
+    return count > KERNEL_UNIX_SCM_MAX ? KERNEL_UNIX_SCM_MAX : (unsigned)count;
+}
+
+static int64_t receive_message(UnixFile *file, const GuestSockets *sockets, uint64_t message_address,
+                               unsigned flags) {
+    GuestSocketMessage message;
+    if (guest_copy_in(sockets->memory, message_address, &message, sizeof(message))) return -LINUX_EFAULT;
+    if (flags & LINUX_MSG_OOB) return -LINUX_EINVAL;
+    GuestIOVec *vectors;
+    size_t total;
+    int error = read_vectors(sockets, message.vectors, message.vector_count, &vectors, &total);
+    if (error) return error;
+    int64_t passcred = 0;
+    kernel_unix_get_option(file->view, file->ref, KERNEL_UNIX_OPTION_PASSCRED, &passcred);
+    unsigned capacity = message.control ? rights_capacity(message.control_length, passcred != 0) : 0;
+    KernelUnixRight *rights = capacity ? malloc(capacity * sizeof(*rights)) : NULL;
+    if (capacity && !rights) {
+        free(vectors);
+        return -LINUX_ENOMEM;
+    }
+    Transfer transfer = {.memory = sockets->memory, .vectors = vectors, .count = (size_t)message.vector_count,
+                         .total = total, .flags = flags, .received = rights, .capacity = capacity};
+    int64_t result = receive_transfer(file, &transfer, nonblocking(file, flags & LINUX_MSG_DONTWAIT ? KOPEN_NONBLOCK : 0));
+    free(vectors);
+    if (result < 0) {
+        free(rights);
+        return result;
+    }
+    unsigned out_flags = 0;
+    if (transfer.info.flags & KERNEL_UNIX_MSG_TRUNC) out_flags |= LINUX_MSG_TRUNC;
+    int64_t control_used = 0;
+    if (message.control && message.control_length)
+        control_used = write_control(file, sockets, message.control, message.control_length, &transfer, passcred != 0,
+                                     &out_flags);
+    else if (transfer.info.right_count || (transfer.info.flags & KERNEL_UNIX_MSG_CTRUNC) || passcred) {
+        for (unsigned index = 0; index < transfer.info.right_count; ++index)
+            kernel_unix_right_drop(file->view, &transfer.received[index], (flags & LINUX_MSG_PEEK) != 0);
+        if (transfer.info.right_count || (transfer.info.flags & KERNEL_UNIX_MSG_CTRUNC)) out_flags |= LINUX_MSG_CTRUNC;
+    }
+    free(rights);
+    uint64_t base = message_address;
+    if (message.name) {
+        int none = transfer.info.from.kind == KERNEL_UNIX_NAME_NONE;
+        uint32_t capacity_name = message.name_length;
+        unsigned char bytes[SOCKADDR_UN + 1] = {LINUX_AF_UNIX, 0};
+        uint32_t size = 0;
+        if (!none) {
+            memcpy(bytes + 2, transfer.info.from.bytes, transfer.info.from.length);
+            size = 2 + transfer.info.from.length;
+        }
+        uint32_t count = capacity_name < size ? capacity_name : size;
+        if (count && guest_copy_out(sockets->memory, message.name, bytes, count)) return -LINUX_EFAULT;
+        if (guest_copy_out(sockets->memory, base + offsetof(GuestSocketMessage, name_length), &size, sizeof(size)))
+            return -LINUX_EFAULT;
+    }
+    uint64_t control_length = (uint64_t)control_used;
+    if (guest_copy_out(sockets->memory, base + offsetof(GuestSocketMessage, control_length), &control_length, 8) ||
+        guest_copy_out(sockets->memory, base + offsetof(GuestSocketMessage, flags), &out_flags, 4))
+        return -LINUX_EFAULT;
+    if ((flags & LINUX_MSG_TRUNC) && file->type != KERNEL_UNIX_STREAM) return transfer.info.length;
+    return result;
+}
+
+// ---- Options ------------------------------------------------------------------------------------
+
+static int get_int_output(const GuestSockets *sockets, uint64_t value, uint64_t length_address, const void *data,
+                          uint32_t size) {
+    uint32_t capacity;
+    if (guest_copy_in(sockets->memory, length_address, &capacity, sizeof(capacity))) return -LINUX_EFAULT;
+    if ((int32_t)capacity < 0) return -LINUX_EINVAL;
+    uint32_t count = capacity < size ? capacity : size;
+    if (count && guest_copy_out(sockets->memory, value, data, count)) return -LINUX_EFAULT;
+    return guest_copy_out(sockets->memory, length_address, &count, sizeof(count)) ? -LINUX_EFAULT : 0;
+}
+
+static int64_t get_option(UnixFile *file, const GuestSockets *sockets, const uint64_t args[6]) {
+    if (args[1] != LINUX_SOL_SOCKET) return -LINUX_EOPNOTSUPP;
+    int option = (int)args[2];
+    int32_t value = 0;
+    int64_t stored = 0;
+    int error = 0;
+    switch (option) {
+    case LINUX_SO_TYPE: value = (int32_t)file->type; break;
+    case LINUX_SO_DOMAIN: value = LINUX_AF_UNIX; break;
+    case LINUX_SO_PROTOCOL: value = 0; break;
+    case LINUX_SO_ERROR: error = kernel_unix_get_option(file->view, file->ref, KERNEL_UNIX_OPTION_ERROR, &stored); break;
+    case LINUX_SO_SNDBUF: error = kernel_unix_get_option(file->view, file->ref, KERNEL_UNIX_OPTION_SNDBUF, &stored); break;
+    case LINUX_SO_RCVBUF: error = kernel_unix_get_option(file->view, file->ref, KERNEL_UNIX_OPTION_RCVBUF, &stored); break;
+    case LINUX_SO_PASSCRED: error = kernel_unix_get_option(file->view, file->ref, KERNEL_UNIX_OPTION_PASSCRED, &stored); break;
+    case LINUX_SO_ACCEPTCONN:
+        error = kernel_unix_get_option(file->view, file->ref, KERNEL_UNIX_OPTION_ACCEPTCONN, &stored);
+        break;
+    case LINUX_SO_RCVLOWAT: case LINUX_SO_SNDLOWAT: value = 1; break;
+    case LINUX_SO_REUSEADDR: case LINUX_SO_REUSEPORT: case LINUX_SO_KEEPALIVE: case LINUX_SO_BROADCAST: case LINUX_SO_DONTROUTE:
+    case LINUX_SO_OOBINLINE: case LINUX_SO_PRIORITY:
+        value = 0;
+        break;
+    case LINUX_SO_PEERCRED: {
+        KernelUnixCredentials credentials;
+        if ((error = kernel_unix_peer_credentials(file->view, file->ref, &credentials))) return error;
+        return get_int_output(sockets, args[3], args[4], &credentials, sizeof(credentials));
+    }
+    case LINUX_SO_LINGER: {
+        int32_t linger[2] = {0, 0};
+        return get_int_output(sockets, args[3], args[4], linger, sizeof(linger));
+    }
+    case LINUX_SO_RCVTIMEO_OLD: case LINUX_SO_SNDTIMEO_OLD: case LINUX_SO_RCVTIMEO_NEW: case LINUX_SO_SNDTIMEO_NEW: {
+        int receive = option == LINUX_SO_RCVTIMEO_OLD || option == LINUX_SO_RCVTIMEO_NEW;
+        if ((error = kernel_unix_get_option(file->view, file->ref,
+                                            receive ? KERNEL_UNIX_OPTION_RCVTIMEO : KERNEL_UNIX_OPTION_SNDTIMEO, &stored)))
+            return error;
+        int64_t time[2] = {stored / 1000000000, (stored % 1000000000) / 1000};
+        return get_int_output(sockets, args[3], args[4], time, sizeof(time));
+    }
+    default: return -LINUX_ENOPROTOOPT;
+    }
+    if (error) return error;
+    if (option == LINUX_SO_ERROR || option == LINUX_SO_SNDBUF || option == LINUX_SO_RCVBUF || option == LINUX_SO_PASSCRED ||
+        option == LINUX_SO_ACCEPTCONN)
+        value = (int32_t)stored;
+    return get_int_output(sockets, args[3], args[4], &value, sizeof(value));
+}
+
+static int64_t set_option(UnixFile *file, const GuestSockets *sockets, const uint64_t args[6]) {
+    if (args[1] != LINUX_SOL_SOCKET) return -LINUX_EOPNOTSUPP;
+    int option = (int)args[2];
+    uint32_t length = (uint32_t)args[4];
+    if (option == LINUX_SO_RCVTIMEO_OLD || option == LINUX_SO_SNDTIMEO_OLD || option == LINUX_SO_RCVTIMEO_NEW ||
+        option == LINUX_SO_SNDTIMEO_NEW) {
+        int64_t time[2];
+        if (length < sizeof(time)) return -LINUX_EINVAL;
+        if (guest_copy_in(sockets->memory, args[3], time, sizeof(time))) return -LINUX_EFAULT;
+        if (time[1] < 0 || time[1] >= 1000000) return -LINUX_EDOM;
+        int64_t ns = time[0] < 0 ? 0 : time[0] * 1000000000 + time[1] * 1000;
+        int receive = option == LINUX_SO_RCVTIMEO_OLD || option == LINUX_SO_RCVTIMEO_NEW;
+        return kernel_unix_set_option(file->view, file->ref,
+                                      receive ? KERNEL_UNIX_OPTION_RCVTIMEO : KERNEL_UNIX_OPTION_SNDTIMEO, ns);
+    }
+    if (option == LINUX_SO_LINGER) return length < 8 ? -LINUX_EINVAL : 0;
+    int32_t value;
+    if (length < sizeof(value)) return -LINUX_EINVAL;
+    if (guest_copy_in(sockets->memory, args[3], &value, sizeof(value))) return -LINUX_EFAULT;
+    switch (option) {
+    case LINUX_SO_SNDBUF: case LINUX_SO_SNDBUFFORCE:
+        return kernel_unix_set_option(file->view, file->ref, KERNEL_UNIX_OPTION_SNDBUF, value);
+    case LINUX_SO_RCVBUF: case LINUX_SO_RCVBUFFORCE:
+        return kernel_unix_set_option(file->view, file->ref, KERNEL_UNIX_OPTION_RCVBUF, value);
+    case LINUX_SO_PASSCRED: return kernel_unix_set_option(file->view, file->ref, KERNEL_UNIX_OPTION_PASSCRED, value != 0);
+    case LINUX_SO_REUSEADDR: case LINUX_SO_REUSEPORT: case LINUX_SO_KEEPALIVE: case LINUX_SO_BROADCAST: case LINUX_SO_DONTROUTE:
+    case LINUX_SO_OOBINLINE: case LINUX_SO_PRIORITY: case LINUX_SO_RCVLOWAT: case LINUX_SO_SNDLOWAT:
+        return 0;
+    default: return -LINUX_ENOPROTOOPT;
+    }
+}
+
+// ---- Socket calls -------------------------------------------------------------------------------
+
+typedef struct {
+    uint32_t accepted;
+} AcceptTry;
+
+static int64_t try_accept(UnixFile *file, void *context, uint32_t *wait) {
+    (void)wait;
+    return kernel_unix_accept(file->view, file->ref, &((AcceptTry *)context)->accepted);
+}
+
+typedef struct {
+    const KernelUnixName *name;
+    KernelUnixCredentials credentials;
+} ConnectTry;
+
+static int64_t try_connect(UnixFile *file, void *context, uint32_t *wait) {
+    ConnectTry *connect = context;
+    return kernel_unix_connect(file->view, file->ref, connect->name, &connect->credentials, wait);
+}
+
+static int64_t do_bind(UnixFile *file, const GuestSockets *sockets, uint64_t address_value, uint64_t length) {
+    Address address;
+    int error = read_address(sockets, address_value, length, &address);
+    if (error) return error;
+    if (address.unspecified) return -LINUX_EINVAL;
+    // As Linux: a path's node is made first (EADDRINUSE before EINVAL for a bound socket), and
+    // goes again when the bind fails.
+    if (address.autobind) {
+        KernelUnixName none = {.kind = KERNEL_UNIX_NAME_NONE}, current;
+        // A socket that has a name keeps it (Linux's unix_autobind).
+        if (!kernel_unix_name(file->view, file->ref, 0, &current) && current.kind != KERNEL_UNIX_NAME_NONE) return 0;
+        return kernel_unix_bind(file->view, file->ref, &none);
+    }
+    if (!address.abstract && (error = path_node(sockets, &address, 1))) return error;
+    error = kernel_unix_bind(file->view, file->ref, &address.name);
+    if (error && !address.abstract) path_unmake(sockets, &address);
+    return error;
+}
+
+static int64_t do_connect(UnixFile *file, const GuestSockets *sockets, uint64_t address_value, uint64_t length) {
+    Address address;
+    int error = read_address(sockets, address_value, length, &address);
+    if (error) return error;
+    ConnectTry connect = {.name = NULL};
+    kernel_unix_credentials(&connect.credentials, 0);
+    if (address.unspecified) {
+        if (file->type != KERNEL_UNIX_DGRAM) return -LINUX_EINVAL;
+    } else {
+        if ((error = target_name(sockets, &address))) return error;
+        connect.name = &address.name;
+    }
+    return wait_for(file, nonblocking(file, 0), timeout_of(file, 1), GUEST_EVENT_OUT, try_connect, &connect);
+}
+
+static int64_t do_accept(UnixFile *file, const GuestSockets *sockets, const uint64_t args[6]) {
+    unsigned flags = (unsigned)args[3];
+    if (flags & ~(unsigned)LINUX_SOCK_TYPE_FLAGS) return -LINUX_EINVAL;
+    AcceptTry accept = {0};
+    int64_t result = wait_for(file, nonblocking(file, 0), timeout_of(file, 0), GUEST_EVENT_IN, try_accept, &accept);
+    if (result < 0) return result;
+    int fd = install(file->view, sockets->files, accept.accepted, flags & GUEST_EVENT_NONBLOCK ? KOPEN_NONBLOCK : 0,
+                     (flags & GUEST_EVENT_CLOEXEC) != 0);
+    if (fd < 0 || !args[1]) return fd;
+    // The connecting socket's name, as getpeername of the new one.
+    KernelUnixName name;
+    int none = kernel_unix_name(file->view, accept.accepted, 1, &name) != 0;
+    int error = write_name(sockets, args[1], args[2], none ? NULL : &name, 0);
+    if (error) {
+        guest_fd_close(sockets->files, fd);
+        return error;
+    }
+    return fd;
+}
+
+static int64_t unix_socket_call(void *obj, const struct GuestSockets *sockets, unsigned operation,
+                                const uint64_t args[6]) {
+    UnixFile *file = obj;
+    switch ((GuestOperation)operation) {
+    case GUEST_BIND: return do_bind(file, sockets, args[1], args[2]);
+    case GUEST_CONNECT: return do_connect(file, sockets, args[1], args[2]);
+    case GUEST_LISTEN: {
+        KernelUnixCredentials credentials;
+        kernel_unix_credentials(&credentials, 0);
+        int backlog = (int)(int32_t)args[1];
+        if (backlog < 0) backlog = 0;
+        if (file->type != KERNEL_UNIX_DGRAM) {
+            // Linux binds nothing for listen; an unbound listener is EINVAL.
+        }
+        return kernel_unix_listen(file->view, file->ref, backlog, &credentials);
+    }
+    case GUEST_ACCEPT4: return do_accept(file, sockets, args);
+    case GUEST_GETSOCKNAME: case GUEST_GETPEERNAME: {
+        KernelUnixName name;
+        int error = kernel_unix_name(file->view, file->ref, operation == GUEST_GETPEERNAME, &name);
+        return error ? error : write_name(sockets, args[1], args[2], &name, 0);
+    }
+    case GUEST_SHUTDOWN: return kernel_unix_shutdown(file->view, file->ref, (int)(int32_t)args[1]);
+    case GUEST_SETSOCKOPT: return set_option(file, sockets, args);
+    case GUEST_GETSOCKOPT: return get_option(file, sockets, args);
+    case GUEST_SENDTO: {
+        GuestIOVec vector = {.base = {args[1]}, .length = args[2] > INT32_MAX ? INT32_MAX : args[2]};
+        return send_message(file, sockets, &vector, 1, (size_t)vector.length, args[4], (uint32_t)args[5], 0, 0,
+                            (unsigned)args[3]);
+    }
+    case GUEST_SENDMSG: {
+        GuestSocketMessage message;
+        if (guest_copy_in(sockets->memory, args[1], &message, sizeof(message))) return -LINUX_EFAULT;
+        GuestIOVec *vectors;
+        size_t total;
+        int error = read_vectors(sockets, message.vectors, message.vector_count, &vectors, &total);
+        if (error) return error;
+        int64_t result = send_message(file, sockets, vectors, (size_t)message.vector_count, total, message.name,
+                                      message.name_length, message.control, message.control_length, (unsigned)args[2]);
+        free(vectors);
+        return result;
+    }
+    case GUEST_RECVFROM: {
+        unsigned flags = (unsigned)args[3];
+        if (flags & LINUX_MSG_OOB) return -LINUX_EINVAL;
+        GuestIOVec vector = {.base = {args[1]}, .length = args[2] > INT32_MAX ? INT32_MAX : args[2]};
+        Transfer transfer = {.memory = sockets->memory, .vectors = &vector, .count = 1, .total = (size_t)vector.length,
+                             .flags = flags};
+        int64_t result = receive_transfer(file, &transfer, nonblocking(file, flags & LINUX_MSG_DONTWAIT ? KOPEN_NONBLOCK : 0));
+        if (result < 0) return result;
+        if (args[4]) {
+            int none = transfer.info.from.kind == KERNEL_UNIX_NAME_NONE;
+            int error = write_name(sockets, args[4], args[5], &transfer.info.from, none);
+            if (error) return error;
+        }
+        if ((flags & LINUX_MSG_TRUNC) && file->type != KERNEL_UNIX_STREAM) return transfer.info.length;
+        return result;
+    }
+    case GUEST_RECVMSG: return receive_message(file, sockets, args[1], (unsigned)args[2]);
+    default: return -LINUX_EOPNOTSUPP;
+    }
+}
+
+// ---- Making sockets -----------------------------------------------------------------------------
+
+static int socket_type(uint32_t type, unsigned *kind) {
+    *kind = type & ~(uint32_t)LINUX_SOCK_TYPE_FLAGS;
+    if (*kind == LINUX_SOCK_RAW) *kind = KERNEL_UNIX_DGRAM; // as Linux's unix_create
+    if (*kind != KERNEL_UNIX_STREAM && *kind != KERNEL_UNIX_DGRAM && *kind != KERNEL_UNIX_SEQPACKET)
+        return -LINUX_ESOCKTNOSUPPORT;
+    return 0;
+}
+
+int64_t kernel_unix_socket(const struct GuestSockets *sockets, KernelUnix *view, uint32_t type, uint32_t protocol) {
+    unsigned kind;
+    int error = socket_type(type, &kind);
+    if (error) return error;
+    if (protocol && protocol != LINUX_AF_UNIX) return -LINUX_EPROTONOSUPPORT;
+    uint32_t ref;
+    if ((error = kernel_unix_open(view, kind, &ref))) return error;
+    return install(view, sockets->files, ref, type & GUEST_EVENT_NONBLOCK ? KOPEN_NONBLOCK : 0,
+                   (type & GUEST_EVENT_CLOEXEC) != 0);
+}
+
+int kernel_unix_socketpair_files(KernelUnix *view, GuestFdTable *files, uint32_t type, int fds[2]) {
+    unsigned kind;
+    int error = socket_type(type, &kind);
+    if (error) return error;
+    KernelUnixCredentials credentials;
+    kernel_unix_credentials(&credentials, 0);
+    uint32_t refs[2];
+    if ((error = kernel_unix_pair(view, kind, &credentials, refs))) return error;
+    unsigned open_flags = type & GUEST_EVENT_NONBLOCK ? KOPEN_NONBLOCK : 0;
+    int cloexec = (type & GUEST_EVENT_CLOEXEC) != 0;
+    fds[0] = install(view, files, refs[0], open_flags, cloexec);
+    if (fds[0] < 0) {
+        kernel_unix_drop(view, refs[1], view->table->self);
+        return fds[0];
+    }
+    fds[1] = install(view, files, refs[1], open_flags, cloexec);
+    if (fds[1] < 0) {
+        guest_fd_close(files, fds[0]);
+        return fds[1];
+    }
+    return 0;
+}
+
+int64_t kernel_unix_socketpair(const struct GuestSockets *sockets, KernelUnix *view, const uint64_t args[6]) {
+    if (args[0] != LINUX_AF_UNIX) return -LINUX_EAFNOSUPPORT;
+    if (args[2] && args[2] != LINUX_AF_UNIX) return -LINUX_EPROTONOSUPPORT;
+    int32_t probe[2];
+    if (guest_memory_prefix(sockets->memory, (GuestAddress){args[3]}, sizeof(probe), GUEST_WRITE) != sizeof(probe))
+        return -LINUX_EFAULT;
+    int fds[2];
+    int error = kernel_unix_socketpair_files(view, sockets->files, (uint32_t)args[1], fds);
+    if (error) return error;
+    int32_t out[2] = {fds[0], fds[1]};
+    if (guest_copy_out(sockets->memory, args[3], out, sizeof(out))) {
+        guest_fd_close(sockets->files, fds[0]);
+        guest_fd_close(sockets->files, fds[1]);
+        return -LINUX_EFAULT;
+    }
+    return 0;
+}

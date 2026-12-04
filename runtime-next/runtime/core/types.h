@@ -1,0 +1,174 @@
+#ifndef ELF_RUNTIME_CORE_TYPES_H
+#define ELF_RUNTIME_CORE_TYPES_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+typedef struct { uint64_t value; } GuestAddress;
+typedef struct { int32_t value; } GuestFd;
+typedef struct { intptr_t value; } HostFd;
+typedef struct { int32_t value; } GuestPid;
+typedef struct { uint32_t value; } GuestUid;
+typedef struct { uint32_t value; } GuestGid;
+
+typedef enum { GUEST_X86_64 = 62, GUEST_AARCH64 = 183 } GuestMachine;
+
+// A kernel object's number in its instance's object table (core/instance/object.h), the same in every
+// process: `index` names a record, `generation` the use of it. {0, 0}: no object.
+typedef struct { uint32_t index, generation; } KernelObjectId;
+
+// Linux ioctl requests that core/ answers itself or passes to an open file's KernelFileOps.ioctl,
+// which takes them by these numbers. They are the same on x86-64 and AArch64.
+enum {
+    KERNEL_TCGETS = 0x5401u,
+    KERNEL_TCSETS = 0x5402u,
+    KERNEL_TCSETSW = 0x5403u,
+    KERNEL_TCSETSF = 0x5404u,
+    KERNEL_TIOCSCTTY = 0x540Eu,
+    KERNEL_TIOCGPGRP = 0x540Fu,
+    KERNEL_TIOCSPGRP = 0x5410u,
+    KERNEL_TIOCGWINSZ = 0x5413u,
+    KERNEL_TIOCSWINSZ = 0x5414u,
+    KERNEL_FIONREAD = 0x541Bu,
+    KERNEL_FIONBIO = 0x5421u,
+    KERNEL_TIOCNOTTY = 0x5422u,
+    KERNEL_TIOCGSID = 0x5429u,
+    KERNEL_TIOCGPTPEER = 0x5441u,
+    KERNEL_FIONCLEX = 0x5450u,
+    KERNEL_FIOCLEX = 0x5451u,
+    KERNEL_FIOASYNC = 0x5452u,
+    KERNEL_TIOCGPTN = 0x80045430u,
+    KERNEL_TIOCSPTLCK = 0x40045431u,
+    // /dev/fuse (core/fs/fuse/dev.c). CLONE's argument, a descriptor, is read although _IOR says
+    // otherwise, as Linux does.
+    KERNEL_FUSE_DEV_IOC_CLONE = 0x8004e500u,         // _IOR(229, 0, uint32_t)
+    KERNEL_FUSE_DEV_IOC_BACKING_OPEN = 0x4010e501u,  // _IOW(229, 1, struct fuse_backing_map)
+    KERNEL_FUSE_DEV_IOC_BACKING_CLOSE = 0x4004e502u, // _IOW(229, 2, uint32_t)
+};
+
+// Canonical OS- and architecture-independent open/status flags.
+// All syscall entries normalize arch-specific O_* bits into KernelOpenFlags,
+// and F_GETFL re-encodes them back to the target architecture ABI.
+enum {
+    KOPEN_RDONLY    = 00000000u,
+    KOPEN_WRONLY    = 00000001u,
+    KOPEN_RDWR      = 00000002u,
+    KOPEN_ACCMODE   = 00000003u,
+    KOPEN_CREAT     = 00000100u,
+    KOPEN_EXCL      = 00000200u,
+    KOPEN_NOCTTY    = 00000400u,
+    KOPEN_TRUNC     = 00001000u,
+    KOPEN_APPEND    = 00002000u,
+    KOPEN_NONBLOCK  = 00004000u,
+    KOPEN_DSYNC     = 00010000u,
+    KOPEN_FASYNC    = 00020000u,
+    // Canonical positions match Linux generic/AArch64; x86-64 swaps these 4 bits at the ABI edge.
+    KOPEN_DIRECTORY = 00040000u,
+    KOPEN_NOFOLLOW  = 00100000u,
+    KOPEN_DIRECT    = 00200000u,
+    KOPEN_LARGEFILE = 00400000u,
+    KOPEN_NOATIME   = 01000000u,
+    KOPEN_CLOEXEC   = 02000000u,
+    KOPEN_SYNC_BIT  = 04000000u,
+    KOPEN_SYNC      = 04010000u,
+    KOPEN_PATH      = 010000000u,
+    KOPEN_TMPFILE_BIT = 020000000u,
+    KOPEN_TMPFILE   = 020040000u,
+};
+
+// Linux x86-64 raw O_* bits that differ from Linux AArch64 / canonical KOPEN_*.
+enum {
+    X86_O_DIRECT    = 00040000u,
+    X86_O_LARGEFILE = 00100000u,
+    X86_O_DIRECTORY = 00200000u,
+    X86_O_NOFOLLOW  = 00400000u,
+};
+
+// Linux AT_* flags (identical on x86-64 and AArch64).
+enum {
+    KERNEL_AT_FDCWD            = -100,
+    KERNEL_AT_SYMLINK_NOFOLLOW = 0x100,
+    KERNEL_AT_REMOVEDIR        = 0x200,
+    KERNEL_AT_EACCESS          = 0x200,
+    KERNEL_AT_SYMLINK_FOLLOW   = 0x400,
+    KERNEL_AT_NO_AUTOMOUNT     = 0x800,
+    KERNEL_AT_EMPTY_PATH       = 0x1000,
+    KERNEL_AT_STATX_SYNC_TYPE  = 0x6000,
+};
+
+static inline uint64_t kernel_open_flags_from_aarch64(uint64_t raw) {
+    return raw;
+}
+
+static inline uint64_t kernel_open_flags_to_aarch64(uint64_t kflags) {
+    return kflags;
+}
+
+static inline uint64_t kernel_open_flags_from_x86_64(uint64_t raw) {
+    uint64_t out = raw & ~(uint64_t)(X86_O_DIRECT | X86_O_LARGEFILE | X86_O_DIRECTORY | X86_O_NOFOLLOW);
+    if (raw & X86_O_DIRECT)    out |= KOPEN_DIRECT;
+    if (raw & X86_O_LARGEFILE) out |= KOPEN_LARGEFILE;
+    if (raw & X86_O_DIRECTORY) out |= KOPEN_DIRECTORY;
+    if (raw & X86_O_NOFOLLOW)  out |= KOPEN_NOFOLLOW;
+    return out;
+}
+
+static inline uint64_t kernel_open_flags_to_x86_64(uint64_t kflags) {
+    uint64_t out = kflags & ~(uint64_t)(KOPEN_DIRECTORY | KOPEN_NOFOLLOW | KOPEN_DIRECT | KOPEN_LARGEFILE);
+    if (kflags & KOPEN_DIRECT)    out |= X86_O_DIRECT;
+    if (kflags & KOPEN_LARGEFILE) out |= X86_O_LARGEFILE;
+    if (kflags & KOPEN_DIRECTORY) out |= X86_O_DIRECTORY;
+    if (kflags & KOPEN_NOFOLLOW)  out |= X86_O_NOFOLLOW;
+    return out;
+}
+
+static inline uint64_t kernel_open_flags_from_arch(GuestMachine machine, uint64_t raw) {
+    return machine == GUEST_X86_64 ? kernel_open_flags_from_x86_64(raw)
+                                   : kernel_open_flags_from_aarch64(raw);
+}
+
+static inline uint64_t kernel_open_flags_to_arch(GuestMachine machine, uint64_t kflags) {
+    return machine == GUEST_X86_64 ? kernel_open_flags_to_x86_64(kflags)
+                                   : kernel_open_flags_to_aarch64(kflags);
+}
+
+typedef struct {
+    int64_t sec;
+    int64_t nsec;
+} KernelTimespec;
+
+typedef struct {
+    uint64_t dev;
+    uint64_t ino;
+    uint64_t nlink;
+    uint32_t mode;
+    uint32_t uid;
+    uint32_t gid;
+    uint64_t rdev;
+    int64_t  size;
+    int64_t  blksize;
+    int64_t  blocks;
+    KernelTimespec atime;
+    KernelTimespec mtime;
+    KernelTimespec ctime;
+    KernelTimespec btime;
+    int has_btime;
+    uint32_t dev_major, dev_minor;
+    uint32_t rdev_major, rdev_minor;
+} KernelStat;
+
+typedef struct {
+    int64_t f_type;
+    int64_t f_bsize;
+    uint64_t f_blocks;
+    uint64_t f_bfree;
+    uint64_t f_bavail;
+    uint64_t f_files;
+    uint64_t f_ffree;
+    int32_t f_fsid[2];
+    int64_t f_namelen;
+    int64_t f_frsize;
+    int64_t f_flags;
+} KernelStatfs;
+
+#endif

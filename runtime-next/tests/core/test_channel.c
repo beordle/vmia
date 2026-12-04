@@ -1,0 +1,381 @@
+// Instance message channels (core/instance/channel.h): one-way messages and their priorities, calls and
+// replies between threads, posted messages, the size limit, withdrawal on a signal and INTERRUPT
+// on a received call, abort, the last holder going, slot exhaustion, the payload pool kept apart
+// from the records, and a dead process's holds and calls, with real processes over shared memory.
+
+#include "check.h"
+#include "core/instance/channel.h"
+#include "errno_map.h"
+#include "core/instance/process_table.h"
+
+#include <linux/futex.h>
+#include <pthread.h>
+#include <sched.h>
+#include <stdatomic.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+enum { SIGCHLD_ = 17, SIGKILL_ = 9 };
+
+// <signal.h> is core/task/signal.h here.
+static int host_kill(int64_t pid, int signal) { return (int)syscall(SYS_kill, (pid_t)pid, signal); }
+
+// The host: futex waits that look at `interrupt` every few milliseconds when a task waits (a
+// signal for that task), and futex wakes.
+static atomic_int interrupt;
+
+static int futex_wait(void *context, struct KernelTask *task, _Atomic uint32_t *events, uint32_t seen) {
+    (void)context;
+    if (task && atomic_load(&interrupt)) return -LINUX_EINTR;
+    struct timespec pause = {0, 5 * 1000 * 1000};
+    syscall(SYS_futex, (uint32_t *)events, FUTEX_WAIT, seen, &pause, NULL, 0);
+    return task && atomic_load(&interrupt) ? -LINUX_EINTR : 0;
+}
+
+static void futex_wake(void *context, const KernelPidNotice *notice) {
+    (void)context;
+    syscall(SYS_futex, (uint32_t *)notice->events, FUTEX_WAKE, 1 << 30, NULL, NULL, 0);
+}
+
+static void yield_host(void) { sched_yield(); }
+
+static int host_alive(void *context, int64_t host) { return (void)context, host_kill(host, 0) == 0; }
+
+static const KernelProcessTableHost host = {.yield = yield_host, .alive = host_alive, .wait = futex_wait,
+                                            .notify = futex_wake};
+
+// What every test uses: a process table with this process in it, and the channel area, both in
+// shared memory, with the payloads in a region of their own.
+typedef struct {
+    KernelPidTable records;
+    KernelChannelArea area;
+} Shared;
+
+static Shared *shared;
+static KernelChannelPayloads *payloads;
+static KernelProcessTable table;
+static KernelChannels channels;
+
+static void setup(void) {
+    shared = mmap(NULL, sizeof(*shared), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    payloads = mmap(NULL, sizeof(*payloads), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (shared == MAP_FAILED || payloads == MAP_FAILED) abort();
+    kernel_ptable_format(&shared->records);
+    kernel_ptable_attach(&table, &shared->records, &host, NULL);
+    table.self = kernel_ptable_add_process(&table, 0, 0, SIGCHLD_, getpid(), getpid(), "test");
+    kernel_channel_format(&shared->area);
+    kernel_channels_attach(&channels, &shared->area, payloads, &table);
+}
+
+static void fresh_area(void) {
+    memset(&shared->area, 0, sizeof(shared->area));
+    kernel_channel_format(&shared->area);
+    atomic_store(&interrupt, 0);
+}
+
+static int64_t send_text(uint32_t channel, uint64_t id, uint32_t priority, const char *text) {
+    KernelChannelPart part = {text, strlen(text) + 1};
+    return kernel_channel_send(&channels, channel, id, priority, &part, 1);
+}
+
+static void check_records(void) {
+    // The records hold no payload: the message bytes are a region of their own, which a snapshot
+    // never saves.
+    CHECK(sizeof(KernelChannelArea) < 64 * 1024);
+    CHECK_EQ(sizeof(KernelChannelPayloads), (size_t)KERNEL_CHANNEL_SLOTS * KERNEL_CHANNEL_PAYLOAD);
+    CHECK_EQ(kernel_channel_check(&shared->area), 0);
+    KernelChannelArea *other = calloc(1, sizeof(*other));
+    CHECK_EQ(kernel_channel_check(other), -LINUX_EINVAL);
+    free(other);
+}
+
+static void check_one_way(void) {
+    fresh_area();
+    int64_t channel = kernel_channel_open(&channels, table.self, getpid());
+    CHECK(channel > 0);
+    char buffer[64];
+    CHECK_EQ(kernel_channel_receive(&channels, (uint32_t)channel, buffer, sizeof(buffer), 1, NULL), -LINUX_EAGAIN);
+    CHECK(!kernel_channel_ready(&channels, (uint32_t)channel));
+    // Highest priority first, in order within one.
+    CHECK_EQ(send_text((uint32_t)channel, 1, 0, "low1"), 0);
+    CHECK_EQ(send_text((uint32_t)channel, 2, 2, "high"), 0);
+    CHECK_EQ(send_text((uint32_t)channel, 3, 1, "middle"), 0);
+    CHECK_EQ(send_text((uint32_t)channel, 4, 0, "low2"), 0);
+    CHECK(kernel_channel_ready(&channels, (uint32_t)channel));
+    const char *order[] = {"high", "middle", "low1", "low2"};
+    for (int i = 0; i < 4; ++i) {
+        int64_t length = kernel_channel_receive(&channels, (uint32_t)channel, buffer, sizeof(buffer), 1, NULL);
+        CHECK_EQ(length, (int64_t)strlen(order[i]) + 1);
+        CHECK(length > 0 && !strcmp(buffer, order[i]));
+    }
+    // One-way messages free their slot once received: a reply finds nothing.
+    KernelChannelPart none = {NULL, 0};
+    CHECK_EQ(kernel_channel_reply(&channels, (uint32_t)channel, 1, &none, 1), -LINUX_ENOENT);
+    // A message larger than a payload is refused.
+    static char huge[KERNEL_CHANNEL_PAYLOAD + 1];
+    KernelChannelPart big = {huge, sizeof(huge)};
+    CHECK_EQ(kernel_channel_send(&channels, (uint32_t)channel, 9, 0, &big, 1), -LINUX_EMSGSIZE);
+    // A receive buffer too small for the message: EINVAL, and the message is gone.
+    CHECK_EQ(send_text((uint32_t)channel, 5, 0, "does not fit"), 0);
+    CHECK_EQ(kernel_channel_receive(&channels, (uint32_t)channel, buffer, 4, 1, NULL), -LINUX_EINVAL);
+    CHECK(!kernel_channel_ready(&channels, (uint32_t)channel));
+    kernel_channel_release(&channels, (uint32_t)channel, table.self);
+    CHECK_EQ(kernel_channel_hold(&channels, (uint32_t)channel, table.self, getpid()), -LINUX_EBADF);
+}
+
+// A receiver thread: answers `count` calls with "re:" and the request, unless told to hold the
+// next one until `release` is set.
+typedef struct {
+    uint32_t channel;
+    int count;
+    atomic_int taken;
+    atomic_int release;
+    int hold;
+    int64_t last_error;
+} Receiver;
+
+static void *receiver_main(void *argument) {
+    Receiver *receiver = argument;
+    for (int i = 0; i < receiver->count; ++i) {
+        char buffer[256];
+        int64_t length = kernel_channel_receive(&channels, receiver->channel, buffer, sizeof(buffer), 0, NULL);
+        if (length < 0) {
+            receiver->last_error = length;
+            return NULL;
+        }
+        uint64_t id;
+        memcpy(&id, buffer, sizeof(id));
+        atomic_fetch_add(&receiver->taken, 1);
+        if (receiver->hold)
+            while (!atomic_load(&receiver->release)) sched_yield();
+        char answer[300];
+        int written = snprintf(answer, sizeof(answer), "re:%s", buffer + sizeof(id));
+        KernelChannelPart part = {answer, (size_t)written + 1};
+        receiver->last_error = kernel_channel_reply(&channels, receiver->channel, id, &part, 1);
+    }
+    return NULL;
+}
+
+static int64_t call_text(uint32_t channel, uint64_t id, const char *text, char *reply, size_t capacity,
+                         struct KernelTask *task, const KernelChannelCall *how) {
+    KernelChannelPart parts[] = {{&id, sizeof(id)}, {text, strlen(text) + 1}};
+    return kernel_channel_call(&channels, channel, id, 0, parts, 2, reply, capacity, task, how);
+}
+
+static void check_calls(void) {
+    fresh_area();
+    uint32_t channel = (uint32_t)kernel_channel_open(&channels, table.self, getpid());
+    Receiver receiver = {.channel = channel, .count = 3};
+    pthread_t thread;
+    pthread_create(&thread, NULL, receiver_main, &receiver);
+    char reply[64];
+    CHECK_EQ(call_text(channel, 10, "one", reply, sizeof(reply), NULL, NULL), 7);
+    CHECK(!strcmp(reply, "re:one"));
+    CHECK_EQ(call_text(channel, 12, "two", reply, sizeof(reply), NULL, NULL), 7);
+    CHECK(!strcmp(reply, "re:two"));
+    // A reply longer than the caller's buffer: its whole length, the start copied.
+    memset(reply, 0, sizeof(reply));
+    CHECK_EQ(call_text(channel, 14, "three", reply, 4, NULL, NULL), 9);
+    CHECK(!memcmp(reply, "re:t", 4) && !reply[4]);
+    pthread_join(thread, NULL);
+    CHECK_EQ(receiver.last_error, 0);
+
+    // A posted message is answered with nobody waiting: the reply frees its slot.
+    uint64_t id = 20;
+    KernelChannelPart parts[] = {{&id, sizeof(id)}, {"posted", 7}};
+    CHECK_EQ(kernel_channel_post(&channels, channel, id, 0, parts, 2), 0);
+    receiver = (Receiver){.channel = channel, .count = 1};
+    receiver_main(&receiver);
+    CHECK_EQ(receiver.last_error, 0);
+    for (unsigned i = 0; i < KERNEL_CHANNEL_SLOTS; ++i) CHECK_EQ(shared->area.slots[i].state, KERNEL_SLOT_FREE);
+    kernel_channel_release(&channels, channel, table.self);
+}
+
+static atomic_int interrupted_calls;
+
+static void count_interrupt(void *context, uint64_t id) {
+    (void)context;
+    CHECK_EQ(id, 32);
+    atomic_fetch_add(&interrupted_calls, 1);
+}
+
+// A caller on a thread of its own, whose wait a "signal" (`interrupt`) ends.
+typedef struct {
+    uint32_t channel;
+    uint64_t id;
+    int64_t result;
+    char reply[64];
+} Caller;
+
+static void *caller_main(void *argument) {
+    Caller *caller = argument;
+    KernelChannelCall how = {.interrupted = count_interrupt};
+    struct KernelTask *task = (struct KernelTask *)caller; // any non-NULL task: the host decides
+    caller->result = call_text(caller->channel, caller->id, "slow", caller->reply, sizeof(caller->reply), task, &how);
+    return NULL;
+}
+
+static void check_signals(void) {
+    fresh_area();
+    uint32_t channel = (uint32_t)kernel_channel_open(&channels, table.self, getpid());
+    char buffer[64];
+    // A signal before the message was received: withdrawn, EINTR, nothing left to receive.
+    atomic_store(&interrupt, 1);
+    Caller caller = {.channel = channel, .id = 30};
+    caller_main(&caller);
+    CHECK_EQ(caller.result, -LINUX_EINTR);
+    CHECK_EQ(kernel_channel_receive(&channels, channel, buffer, sizeof(buffer), 1, NULL), -LINUX_EAGAIN);
+    CHECK_EQ(atomic_load(&interrupted_calls), 0);
+    atomic_store(&interrupt, 0);
+
+    // A signal once the message was received: the caller tells the receiver once (FUSE's
+    // INTERRUPT) and waits on for the answer, which signals no longer end.
+    Receiver receiver = {.channel = channel, .count = 1, .hold = 1};
+    pthread_t receiving, calling;
+    pthread_create(&receiving, NULL, receiver_main, &receiver);
+    caller = (Caller){.channel = channel, .id = 32};
+    pthread_create(&calling, NULL, caller_main, &caller);
+    while (!atomic_load(&receiver.taken)) sched_yield();
+    atomic_store(&interrupt, 1);
+    while (!atomic_load(&interrupted_calls)) sched_yield();
+    struct timespec pause = {0, 20 * 1000 * 1000};
+    nanosleep(&pause, NULL); // the caller waits on, signal or not
+    atomic_store(&receiver.release, 1);
+    pthread_join(calling, NULL);
+    pthread_join(receiving, NULL);
+    CHECK_EQ(caller.result, 8);
+    CHECK(!strcmp(caller.reply, "re:slow"));
+    CHECK_EQ(atomic_load(&interrupted_calls), 1);
+    atomic_store(&interrupt, 0);
+    kernel_channel_release(&channels, channel, table.self);
+}
+
+static void check_abort(void) {
+    fresh_area();
+    uint32_t channel = (uint32_t)kernel_channel_open(&channels, table.self, getpid());
+    CHECK_EQ(kernel_channel_reference(&channels, channel), 0); // a mount's
+    // A call the receiver took, and one still queued, both end with ENOTCONN.
+    Receiver receiver = {.channel = channel, .count = 1, .hold = 1};
+    pthread_t receiving, first, second;
+    pthread_create(&receiving, NULL, receiver_main, &receiver);
+    Caller taken = {.channel = channel, .id = 40}, queued = {.channel = channel, .id = 42};
+    pthread_create(&first, NULL, caller_main, &taken);
+    while (!atomic_load(&receiver.taken)) sched_yield();
+    pthread_create(&second, NULL, caller_main, &queued);
+    while (!kernel_channel_ready(&channels, channel)) sched_yield();
+    kernel_channel_abort(&channels, channel, -LINUX_ENODEV);
+    pthread_join(first, NULL);
+    pthread_join(second, NULL);
+    CHECK_EQ(taken.result, -LINUX_ENOTCONN);
+    CHECK_EQ(queued.result, -LINUX_ENOTCONN);
+    CHECK(kernel_channel_aborted(&channels, channel));
+    // The receiver's late reply finds nothing; receive answers the shut error; new calls ENOTCONN.
+    atomic_store(&receiver.release, 1);
+    pthread_join(receiving, NULL);
+    CHECK_EQ(receiver.last_error, -LINUX_ENOENT);
+    char buffer[64];
+    CHECK_EQ(kernel_channel_receive(&channels, channel, buffer, sizeof(buffer), 0, NULL), -LINUX_ENODEV);
+    CHECK_EQ(send_text(channel, 44, 0, "late"), -LINUX_ENOTCONN);
+    for (unsigned i = 0; i < KERNEL_CHANNEL_SLOTS; ++i) CHECK_EQ(shared->area.slots[i].state, KERNEL_SLOT_FREE);
+    // The mount's reference keeps the channel until it goes too.
+    kernel_channel_release(&channels, channel, table.self);
+    CHECK(kernel_channel_user(&channels, channel) != NULL);
+    kernel_channel_unreference(&channels, channel);
+    CHECK(kernel_channel_user(&channels, channel) == NULL);
+
+    // The last holder going aborts an open channel: its calls end with ENOTCONN.
+    channel = (uint32_t)kernel_channel_open(&channels, table.self, getpid());
+    CHECK_EQ(kernel_channel_reference(&channels, channel), 0);
+    CHECK_EQ(kernel_channel_hold(&channels, channel, table.self, getpid()), 0);
+    kernel_channel_release(&channels, channel, table.self);
+    CHECK(!kernel_channel_aborted(&channels, channel));
+    kernel_channel_release(&channels, channel, table.self);
+    CHECK(kernel_channel_aborted(&channels, channel));
+    CHECK_EQ(kernel_channel_receive(&channels, channel, buffer, sizeof(buffer), 0, NULL), -LINUX_ENODEV);
+    kernel_channel_unreference(&channels, channel);
+}
+
+static void check_capacities(void) {
+    fresh_area();
+    // Every channel in use: ENFILE.
+    int64_t opened[KERNEL_CHANNELS];
+    for (int i = 0; i < KERNEL_CHANNELS; ++i) opened[i] = kernel_channel_open(&channels, table.self, getpid());
+    CHECK(opened[KERNEL_CHANNELS - 1] > 0);
+    CHECK_EQ(kernel_channel_open(&channels, table.self, getpid()), -LINUX_ENFILE);
+    for (int i = 1; i < KERNEL_CHANNELS; ++i) kernel_channel_release(&channels, (uint32_t)opened[i], table.self);
+    uint32_t channel = (uint32_t)opened[0];
+    // Every holder record in use: ENFILE.
+    for (int pid = 100; pid < 100 + KERNEL_CHANNEL_HOLDERS - 1; ++pid)
+        CHECK_EQ(kernel_channel_hold(&channels, channel, pid, getpid()), 0);
+    CHECK_EQ(kernel_channel_hold(&channels, channel, 999, getpid()), -LINUX_ENFILE);
+    CHECK_EQ(kernel_channel_hold(&channels, channel, 100, getpid()), 0); // a holder holds again
+    // Every slot in use: a sender sleeps until a receive frees one.
+    for (int i = 0; i < KERNEL_CHANNEL_SLOTS; ++i) CHECK_EQ(send_text(channel, (uint64_t)i, 0, "fill"), 0);
+    Caller blocked = {.channel = channel, .id = 1000};
+    pthread_t calling;
+    pthread_create(&calling, NULL, caller_main, &blocked);
+    struct timespec pause = {0, 20 * 1000 * 1000};
+    nanosleep(&pause, NULL);
+    CHECK_EQ(blocked.result, 0); // still waiting for a slot
+    Receiver receiver = {.channel = channel, .count = 1};
+    char buffer[64];
+    CHECK_EQ(kernel_channel_receive(&channels, channel, buffer, sizeof(buffer), 1, NULL), 5); // frees one
+    // Then its call is queued after the others; drain them, and answer it.
+    for (int i = 1; i < KERNEL_CHANNEL_SLOTS; ++i)
+        CHECK_EQ(kernel_channel_receive(&channels, channel, buffer, sizeof(buffer), 0, NULL), 5);
+    receiver_main(&receiver);
+    pthread_join(calling, NULL);
+    CHECK_EQ(blocked.result, 8);
+    kernel_channel_abort(&channels, channel, -LINUX_ENODEV);
+}
+
+// A process that dies: its holds go, its queued call is withdrawn, and the reply to its received
+// call frees the slot. The processes are real ones, sharing the area.
+static void check_process_gone(void) {
+    fresh_area();
+    uint32_t channel = (uint32_t)kernel_channel_open(&channels, table.self, getpid());
+    CHECK_EQ(kernel_channel_reference(&channels, channel), 0); // a mount's: the channel stays, aborted
+    int32_t guest = kernel_ptable_add_process(&table, 0, table.self, SIGCHLD_, 0, 0, NULL);
+    pid_t child = fork();
+    if (!child) {
+        table.self = guest;
+        kernel_ptable_set_host(&table, guest, getpid(), getpid());
+        kernel_channel_hold(&channels, channel, guest, getpid());
+        char reply[16];
+        call_text(channel, 50, "received", reply, sizeof(reply), NULL, NULL); // never answered
+        _exit(1);
+    }
+    char buffer[64];
+    CHECK_EQ(kernel_channel_receive(&channels, channel, buffer, sizeof(buffer), 0, NULL), 17);
+    host_kill(child, SIGKILL_);
+    waitpid(child, NULL, 0);
+    CHECK_EQ(shared->area.channels[(channel & 0xff) - 1].holders[1].count, 1);
+    kernel_channel_process_gone(&channels, guest, child);
+    CHECK_EQ(shared->area.channels[(channel & 0xff) - 1].holders[1].count, 0);
+    CHECK(!kernel_channel_aborted(&channels, channel)); // this process still holds it
+    uint64_t id = 50;
+    KernelChannelPart part = {&id, sizeof(id)};
+    CHECK_EQ(kernel_channel_reply(&channels, channel, 50, &part, 1), 0);
+    for (unsigned i = 0; i < KERNEL_CHANNEL_SLOTS; ++i) CHECK_EQ(shared->area.slots[i].state, KERNEL_SLOT_FREE);
+    // The receiving process dies: the channel is aborted, and a caller elsewhere sees ENOTCONN.
+    kernel_channel_process_gone(&channels, table.self, getpid());
+    CHECK(kernel_channel_aborted(&channels, channel));
+    CHECK_EQ(send_text(channel, 52, 0, "after"), -LINUX_ENOTCONN);
+}
+
+int main(void) {
+    setup();
+    check_records();
+    check_one_way();
+    check_calls();
+    check_signals();
+    check_abort();
+    check_capacities();
+    check_process_gone();
+    return check_result();
+}

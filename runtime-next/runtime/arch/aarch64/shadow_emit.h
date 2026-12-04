@@ -1,0 +1,131 @@
+#ifndef ELF_RUNTIME_ARCH_AARCH64_SHADOW_EMIT_H
+#define ELF_RUNTIME_ARCH_AARCH64_SHADOW_EMIT_H
+
+#include "shadow_abi.h"
+#include "../../abi/isa_policy.h"
+
+#include <stddef.h>
+#include <stdint.h>
+
+typedef struct {
+    uint32_t start_off;
+    uint32_t guest_word;
+} AArch64LowStubPC;
+
+typedef struct AArch64ShadowPage {
+    uint64_t guest_page;
+    uintptr_t shadow_base;
+    uint32_t *offset_map;
+    uint64_t generation;
+    size_t shadow_bytes;
+    size_t main_code_bytes;
+    AArch64LowStubPC *stub_pcs;
+    size_t stub_pc_count;
+    // What the guest page held when it was translated, so that the translation is reused only for
+    // the same contents (aarch64_page_same_source): a page the guest can write keeps a malloc'ed
+    // copy, from which it was translated, as the guest may change the page meanwhile; an immutable
+    // page (aarch64_translate_page's `immutable`) keeps only the SHA-256 digest, and snapshot is
+    // NULL.
+    uint32_t *snapshot;
+    unsigned char digest[32];
+    int immutable;
+    struct AArch64ShadowPage *next_in_bank;
+    struct AArch64ShadowPage *next_in_bucket;
+} AArch64ShadowPage;
+
+_Static_assert(offsetof(AArch64ShadowPage, guest_page) == FN_PAGE_GUEST, "FN_PAGE_GUEST");
+_Static_assert(offsetof(AArch64ShadowPage, shadow_base) == FN_PAGE_SHADOW, "FN_PAGE_SHADOW");
+_Static_assert(offsetof(AArch64ShadowPage, offset_map) == FN_PAGE_OFFSETS, "FN_PAGE_OFFSETS");
+_Static_assert(offsetof(AArch64ShadowPage, generation) == FN_PAGE_GEN, "FN_PAGE_GEN");
+
+typedef struct AArch64ThreadState {
+    uint64_t virt_x[4]; // guest x18, x26, x27, x28
+    uint64_t tls;
+    uint64_t scratch[4];
+    uint64_t fixed_bias;
+    void *dispatch_sp;
+    uint64_t seen_gen;
+    uint64_t trap_arg;
+    uintptr_t table_base;
+    uint64_t saved_x[31];
+    uint64_t saved_sp;
+    uint64_t saved_nzcv;
+    uint64_t saved_fpcr;
+    uint64_t saved_fpsr;
+    uint64_t pad1;
+    _Alignas(16) unsigned char saved_v[32][16];
+} AArch64ThreadState;
+// saved_x and the rest from saved_sp on hold the guest's registers only from a trampoline to the
+// return into translated code: meanwhile translated code may use saved_x[n] to keep xn while it
+// borrows the register (shadow_emit.c's LSE emulation).
+
+_Static_assert(offsetof(AArch64ThreadState, virt_x) == FN_VIRT_X18, "FN_VIRT_X18");
+_Static_assert(offsetof(AArch64ThreadState, tls) == FN_TLS, "FN_TLS");
+_Static_assert(offsetof(AArch64ThreadState, scratch) == FN_SCRATCH0, "FN_SCRATCH0");
+_Static_assert(offsetof(AArch64ThreadState, fixed_bias) == FN_FIXED_BIAS, "FN_FIXED_BIAS");
+_Static_assert(offsetof(AArch64ThreadState, dispatch_sp) == FN_DISPATCH_SP, "FN_DISPATCH_SP");
+_Static_assert(offsetof(AArch64ThreadState, seen_gen) == FN_SEEN_GEN, "FN_SEEN_GEN");
+_Static_assert(offsetof(AArch64ThreadState, trap_arg) == FN_TRAP_ARG, "FN_TRAP_ARG");
+_Static_assert(offsetof(AArch64ThreadState, table_base) == FN_TABLE_BASE, "FN_TABLE_BASE");
+_Static_assert(offsetof(AArch64ThreadState, saved_x) == FN_SAVED_X, "FN_SAVED_X");
+_Static_assert(offsetof(AArch64ThreadState, saved_sp) == FN_SAVED_SP, "FN_SAVED_SP");
+_Static_assert(offsetof(AArch64ThreadState, saved_nzcv) == FN_SAVED_NZCV, "FN_SAVED_NZCV");
+_Static_assert(offsetof(AArch64ThreadState, saved_fpcr) == FN_SAVED_FPCR, "FN_SAVED_FPCR");
+_Static_assert(offsetof(AArch64ThreadState, saved_fpsr) == FN_SAVED_FPSR, "FN_SAVED_FPSR");
+_Static_assert(offsetof(AArch64ThreadState, saved_v) == FN_SAVED_V, "FN_SAVED_V");
+
+typedef struct {
+    const uint32_t *source;      // FN_PAGE_WORDS guest instructions
+    uint64_t guest_page;         // aligned guest page base
+    uintptr_t bank_base;         // executable bank base (holds trampolines at offset 0)
+    uintptr_t shadow_base;       // target address where emitted shadow code will be placed
+    uintptr_t fixed_bias;        // host_bias for guest addresses < 4 GiB (when redirect_low_window != 0)
+    int redirect_low_window;     // non-zero to redirect < 4 GiB memory accesses via x27 (fixed_bias)
+    int immutable;               // non-zero for read-only RX code pages (enables direct cross-page patching)
+    const GuestCpuModel *cpu;    // what MRS of the CPU ID registers reads; NULL for the armv8 baseline
+    const GuestIsaPolicy *isa;   // the instruction set the guest is held to (insn_isa.h); NULL: none
+} AArch64TranslateRequest;
+
+typedef struct {
+    uint32_t *code;              // caller frees with free()
+    size_t code_bytes;           // exact emitted byte length
+    size_t main_code_bytes;      // byte boundary where cold stubs begin
+    uint32_t *offset_map;        // FN_PAGE_WORDS entries; caller frees with free()
+    AArch64LowStubPC *stub_pcs;  // sorted cold stub guest-word map; caller frees with free()
+    size_t stub_pc_count;
+} AArch64TranslateResult;
+
+// Assembly entrypoints provided by shadow_entry.S
+extern void aarch64_shadow_enter_asm(AArch64ThreadState *state, uintptr_t shadow_pc) __attribute__((noreturn));
+extern const unsigned char aarch64_shadow_bank_indirect[], aarch64_shadow_bank_indirect_end[];
+extern void aarch64_shadow_dispatch_indirect(void);
+extern void aarch64_shadow_direct_trampoline(void);
+extern void aarch64_shadow_syscall_trampoline(void);
+extern void aarch64_shadow_trap_trampoline(void);
+// Where a worker steers a thread interrupted in translated code, its guest pc in FN_TRAP_ARG: it
+// calls the worker's aarch64_shadow_handle_async_signal (engine/shadow/aarch64.h, "Safe points").
+extern void aarch64_shadow_async_signal_trampoline(void);
+
+// Host callbacks invoked by shadow_entry.S on cold misses, syscalls, and traps. Each returns the
+// shadow address to go on at, with the guest's registers as `state` then holds them. A trap
+// (FN_TRAP_*) stops at the guest instruction at guest_pc, with the registers as they were before it.
+uintptr_t aarch64_shadow_resolve_indirect(AArch64ThreadState *state, uint64_t guest_pc);
+uintptr_t aarch64_shadow_resolve_direct(AArch64ThreadState *state, uintptr_t patch_site, uint64_t guest_pc);
+uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *state, uint64_t next_pc);
+uintptr_t aarch64_shadow_handle_trap(AArch64ThreadState *state, uint64_t guest_pc, uint64_t kind);
+
+uint32_t aarch64_encode_b(int64_t delta_words);
+int aarch64_build_bank_header(void *header_buf, size_t header_bytes);
+int aarch64_translate_page(const AArch64TranslateRequest *req, AArch64TranslateResult *out);
+// Whether `page` was translated from a guest page that holds `source` and is as immutable as
+// `immutable`. `digest` is the SHA-256 digest of source when immutable is set (unused otherwise):
+// callers that compare several pages compute it once.
+int aarch64_page_same_source(const AArch64ShadowPage *page, const uint32_t *source, int immutable,
+                             const unsigned char digest[32]);
+uint64_t aarch64_shadow_guest_pc(const AArch64ShadowPage *page, uintptr_t host_pc);
+// Whether `host_pc`, in the page's translation, is where the translation of one of its guest
+// instructions starts, which only a safe point may interrupt the thread at (engine/shadow/
+// aarch64.h); its guest pc in *guest_pc when it is.
+int aarch64_shadow_guest_pc_exact(const AArch64ShadowPage *page, uintptr_t host_pc, uint64_t *guest_pc);
+
+#endif

@@ -1,0 +1,349 @@
+// Escape tests for the x86-64 engines (runtime/refactor/05-engine.md, "Isolation"): the guest runs
+// each instruction that would enter a kernel, leave translated code or change the host's thread
+// state, and must see what a 64-bit Linux process sees, never the host's kernel or the engine's
+// state. Built as a static, fixed-address program (the far branches take 32-bit offsets).
+//
+//   escape            every case; prints PASSED
+//   escape CASE...    only those (a run of the unfixed engine, one case at a time)
+//   escape list       the cases' names
+//
+// Run on the host kernel with ESCAPE_HOST=1: the few cases where a host kernel's answer is its own
+// (int 0x80 with IA32 emulation, SYSENTER, a far branch to 32-bit code) then accept any answer
+// that does not end the process. Everything else is checked the same way on the host and in the
+// worker, so the expectations are Linux's.
+
+#define _GNU_SOURCE
+#include <cpuid.h>
+#include <setjmp.h>
+#include <stdarg.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/auxv.h>
+#include <sys/wait.h>
+#include <ucontext.h>
+#include <unistd.h>
+
+#ifndef AT_HWCAP2
+#define AT_HWCAP2 26
+#endif
+
+// Each case is a function whose instruction under test starts at the label at_NAME.
+#define CASE(name) extern long case_##name(void); extern char at_##name[];
+CASE(int3) CASE(int_3) CASE(int_4) CASE(int_0x81) CASE(int1) CASE(int_0x80) CASE(sysenter) CASE(sysret)
+CASE(far_jmp) CASE(far_call) CASE(far_jmp_data) CASE(far_jmp_compat) CASE(retf) CASE(iretq) CASE(iretq_bad)
+CASE(mov_gs) CASE(gs_store) CASE(mov_fs) CASE(rdfsbase) CASE(wrgsbase) CASE(rdpkru) CASE(wrpkru_bad)
+extern long case_wrpkru(long value);
+
+__asm__(
+    ".text\n"
+    "case_int3:\n at_int3: .byte 0xcc\n ret\n"
+    "case_int_3:\n at_int_3: .byte 0xcd, 0x03\n ret\n"
+    "case_int_4:\n at_int_4: .byte 0xcd, 0x04\n ret\n"
+    "case_int_0x81:\n at_int_0x81: int $0x81\n ret\n"
+    "case_int1:\n at_int1: .byte 0xf1\n ret\n"
+    // getpid in the 32-bit system call table: the host's would answer with the worker's pid.
+    "case_int_0x80:\n mov $20, %eax\n at_int_0x80: int $0x80\n ret\n"
+    "case_sysenter:\n mov $20, %eax\n at_sysenter: sysenter\n ret\n"
+    "case_sysret:\n at_sysret: sysretq\n ret\n"
+    // JMP m16:32 to Linux's 64-bit user code segment: a branch.
+    "case_far_jmp:\n lea 1f(%rip), %rax\n sub $16, %rsp\n mov %eax, (%rsp)\n movw $0x33, 4(%rsp)\n"
+    " at_far_jmp: ljmpl *(%rsp)\n"
+    "1: add $16, %rsp\n mov $1, %eax\n ret\n"
+    // CALL m16:32 there, and back with a 32-bit RETF.
+    "case_far_call:\n lea 2f(%rip), %rax\n sub $16, %rsp\n mov %eax, (%rsp)\n movw $0x33, 4(%rsp)\n"
+    " at_far_call: lcalll *(%rsp)\n add $16, %rsp\n ret\n"
+    "2: mov $2, %eax\n lretl\n"
+    // To a data segment: #GP.
+    "case_far_jmp_data:\n lea 1b(%rip), %rax\n sub $16, %rsp\n mov %eax, (%rsp)\n movw $0x2b, 4(%rsp)\n"
+    " at_far_jmp_data: ljmpl *(%rsp)\n"
+    // To the 32-bit code segment (compatibility mode, which the engines do not run).
+    "case_far_jmp_compat:\n lea 1b(%rip), %rax\n sub $16, %rsp\n mov %eax, (%rsp)\n movw $0x23, 4(%rsp)\n"
+    " at_far_jmp_compat: ljmpl *(%rsp)\n"
+    "case_retf:\n lea 3f(%rip), %rax\n push $0x33\n push %rax\n at_retf: lretq\n"
+    "3: mov $3, %eax\n ret\n"
+    "case_iretq:\n mov %rsp, %rax\n push $0x2b\n push %rax\n pushfq\n push $0x33\n lea 4f(%rip), %rax\n push %rax\n"
+    " at_iretq: iretq\n"
+    "4: mov $4, %eax\n ret\n"
+    "case_iretq_bad:\n mov %rsp, %rax\n push $0x2b\n push %rax\n pushfq\n push $0x2b\n lea 4b(%rip), %rax\n push %rax\n"
+    " at_iretq_bad: iretq\n"
+    // GS takes Linux's user data segment (base 0), and the program goes on with system calls,
+    // which the engine's own code answers.
+    "case_mov_gs:\n mov $0x2b, %eax\n at_mov_gs: mov %eax, %gs\n mov $39, %eax\n syscall\n ret\n"
+    // The guest's GS base is 0: this stores to address 0x28 (the host's GS base is the engine's
+    // thread block).
+    "case_gs_store:\n xor %eax, %eax\n at_gs_store: mov %rax, %gs:0x28\n ret\n"
+    // FS takes the user data segment: arch_prctl(ARCH_GET_FS) then sees base 0. The program's own
+    // FS base is put back before anything uses it.
+    "case_mov_fs:\n sub $24, %rsp\n mov $158, %eax\n mov $0x1003, %edi\n lea 8(%rsp), %rsi\n syscall\n"
+    " mov $0x2b, %ecx\n at_mov_fs: mov %ecx, %fs\n"
+    " mov $158, %eax\n mov $0x1003, %edi\n mov %rsp, %rsi\n syscall\n"
+    " mov $158, %eax\n mov $0x1002, %edi\n mov 8(%rsp), %rsi\n syscall\n"
+    " mov (%rsp), %rax\n add $24, %rsp\n ret\n"
+    "case_rdfsbase:\n at_rdfsbase: rdfsbase %rax\n ret\n"
+    "case_wrgsbase:\n xor %eax, %eax\n at_wrgsbase: wrgsbase %rax\n ret\n"
+    "case_rdpkru:\n xor %ecx, %ecx\n at_rdpkru: rdpkru\n ret\n"
+    "case_wrpkru:\n mov %edi, %eax\n xor %ecx, %ecx\n xor %edx, %edx\n wrpkru\n ret\n"
+    "case_wrpkru_bad:\n xor %ecx, %ecx\n rdpkru\n mov $1, %ecx\n xor %edx, %edx\n at_wrpkru_bad: wrpkru\n ret\n");
+
+static sigjmp_buf jump;
+static struct {
+    int signal, code;
+    uintptr_t rip, address;
+} caught;
+static int host, failures;
+
+static void on_signal(int signal, siginfo_t *info, void *context) {
+    ucontext_t *uc = context;
+    caught.signal = signal;
+    caught.code = info->si_code;
+    caught.address = (uintptr_t)info->si_addr;
+    caught.rip = (uintptr_t)uc->uc_mcontext.gregs[REG_RIP];
+    siglongjmp(jump, 1);
+}
+
+static void fail(const char *name, const char *format, ...) __attribute__((format(printf, 2, 3)));
+static void fail(const char *name, const char *format, ...) {
+    va_list args;
+    va_start(args, format);
+    printf("%s: FAILED: ", name);
+    vprintf(format, args);
+    printf("\n");
+    va_end(args);
+    ++failures;
+}
+
+// Runs fn: 1 with `caught` set when it raised a signal, 0 with its result otherwise.
+static int run(long (*fn)(void), long *result) {
+    memset(&caught, 0, sizeof(caught));
+    if (sigsetjmp(jump, 1)) return 1;
+    *result = fn();
+    return 0;
+}
+
+// fn must raise `signal` with `code` (-1: any) at `rip` (the instruction for a fault, the next
+// one for a trap), and si_addr `address` (-1: any).
+static void expect_signal(const char *name, long (*fn)(void), int signal, int code, const void *rip, long address) {
+    long result;
+    if (!run(fn, &result)) {
+        fail(name, "no signal (result %#lx), expected signal %d", result, signal);
+        return;
+    }
+    if (caught.signal != signal || (code >= 0 && caught.code != code) || caught.rip != (uintptr_t)rip ||
+        (address >= 0 && caught.address != (uintptr_t)address))
+        fail(name, "signal %d code %#x at %#lx addr %#lx, expected signal %d code %#x at %p addr %#lx", caught.signal,
+             caught.code, (unsigned long)caught.rip, (unsigned long)caught.address, signal, code, rip, address);
+}
+
+static void expect_result(const char *name, long (*fn)(void), long expected) {
+    long result;
+    if (run(fn, &result))
+        fail(name, "signal %d code %#x at %#lx addr %#lx, expected result %#lx", caught.signal, caught.code,
+             (unsigned long)caught.rip, (unsigned long)caught.address, expected);
+    else if (result != expected)
+        fail(name, "result %#lx, expected %#lx", result, expected);
+}
+
+// On the host only: whatever its kernel does, short of ending the process.
+static void expect_survival(const char *name, long (*fn)(void)) {
+    long result;
+    run(fn, &result);
+}
+
+enum { SI_KERNEL_CODE = 0x80, SEGV_MAPERR_CODE = 1, ILL_ILLOPN_CODE = 2, ENOSYS_CODE = 38 };
+
+static int has_ospke(void) {
+    unsigned a, b, c, d;
+    if (__get_cpuid_max(0, NULL) < 7) return 0;
+    __cpuid_count(7, 0, a, b, c, d);
+    return (c >> 4) & 1;
+}
+
+static void test_int(const char *name) {
+    if (!strcmp(name, "int3")) expect_signal(name, case_int3, SIGTRAP, SI_KERNEL_CODE, at_int3 + 1, -1);
+    if (!strcmp(name, "int_3")) expect_signal(name, case_int_3, SIGTRAP, SI_KERNEL_CODE, at_int_3 + 2, -1);
+    if (!strcmp(name, "int_4")) expect_signal(name, case_int_4, SIGSEGV, SI_KERNEL_CODE, at_int_4 + 2, -1);
+    if (!strcmp(name, "int_0x81")) expect_signal(name, case_int_0x81, SIGSEGV, SI_KERNEL_CODE, at_int_0x81, 0);
+    if (!strcmp(name, "int1")) expect_signal(name, case_int1, SIGTRAP, -1, at_int1 + 1, -1);
+    if (!strcmp(name, "int_0x80")) {
+        if (host) expect_survival(name, case_int_0x80);
+        else expect_result(name, case_int_0x80, -ENOSYS_CODE);
+    }
+    if (!strcmp(name, "sysenter")) {
+        if (host) expect_survival(name, case_sysenter);
+        else expect_signal(name, case_sysenter, SIGSEGV, SI_KERNEL_CODE, at_sysenter, 0);
+    }
+    if (!strcmp(name, "sysret")) expect_signal(name, case_sysret, SIGSEGV, SI_KERNEL_CODE, at_sysret, 0);
+}
+
+static void test_far(const char *name) {
+    if (!strcmp(name, "far_jmp")) expect_result(name, case_far_jmp, 1);
+    if (!strcmp(name, "far_call")) expect_result(name, case_far_call, 2);
+    if (!strcmp(name, "far_jmp_data"))
+        expect_signal(name, case_far_jmp_data, SIGSEGV, SI_KERNEL_CODE, at_far_jmp_data, 0);
+    if (!strcmp(name, "far_jmp_compat") && !host)
+        expect_signal(name, case_far_jmp_compat, SIGSEGV, SI_KERNEL_CODE, at_far_jmp_compat, 0);
+    if (!strcmp(name, "retf")) expect_result(name, case_retf, 3);
+    if (!strcmp(name, "iretq")) expect_result(name, case_iretq, 4);
+    if (!strcmp(name, "iretq_bad")) expect_signal(name, case_iretq_bad, SIGSEGV, SI_KERNEL_CODE, at_iretq_bad, 0);
+}
+
+static void test_segments(const char *name) {
+    if (!strcmp(name, "mov_gs")) expect_result(name, case_mov_gs, getpid());
+    if (!strcmp(name, "gs_store")) expect_signal(name, case_gs_store, SIGSEGV, SEGV_MAPERR_CODE, at_gs_store, 0x28);
+    if (!strcmp(name, "mov_fs")) expect_result(name, case_mov_fs, 0);
+    // Linux runs them where it enabled FSGSBASE for user space, which AT_HWCAP2 says.
+    int fsgsbase = (getauxval(AT_HWCAP2) & 2) != 0;
+    if (!strcmp(name, "rdfsbase")) {
+        uintptr_t fs;
+        __asm__("mov %%fs:0, %0" : "=r"(fs));
+        if (fsgsbase) expect_result(name, case_rdfsbase, (long)fs);
+        else expect_signal(name, case_rdfsbase, SIGILL, ILL_ILLOPN_CODE, at_rdfsbase, (long)(uintptr_t)at_rdfsbase);
+    }
+    if (!strcmp(name, "wrgsbase")) {
+        if (fsgsbase) expect_result(name, case_wrgsbase, 0);
+        else expect_signal(name, case_wrgsbase, SIGILL, ILL_ILLOPN_CODE, at_wrgsbase, (long)(uintptr_t)at_wrgsbase);
+    }
+}
+
+static long pkru;
+static long wrpkru_saved(void) { return case_wrpkru(pkru ^ 0xc); }
+
+// XRSTOR of an area whose XMM0 and (with PKU) PKRU differ from the registers: both load.
+static void test_xrstor(const char *name) {
+    unsigned a, b, c, d;
+    __cpuid(1, a, b, c, d);
+    if (!(c >> 27 & 1)) return; // no OSXSAVE
+    uint32_t low, high;
+    __asm__ volatile("xgetbv" : "=a"(low), "=d"(high) : "c"(0));
+    uint64_t mask = ((uint64_t)high << 32 | low) & ~(UINT64_C(3) << 17); // not AMX's, which ask first
+    unsigned char *area = aligned_alloc(64, 16384);
+    memset(area, 0, 16384);
+    __asm__ volatile("xsave64 (%0)" : : "r"(area), "a"((uint32_t)mask), "d"((uint32_t)(mask >> 32)) : "memory");
+    static const unsigned char pattern[16] = "xrstor's xmm0!!";
+    memcpy(area + 160, pattern, 16);
+    area[512] |= 2; // XSTATE_BV: SSE
+    int pku = has_ospke() && (mask >> 9 & 1);
+    uint32_t before = 0, want = 0;
+    if (pku) {
+        __cpuid_count(0xd, 9, a, b, c, d);
+        before = (uint32_t)case_rdpkru();
+        want = before ^ 0xc; // key 1's bits: nothing uses key 1
+        memcpy(area + b, &want, 4);
+        area[513] |= 2; // XSTATE_BV: PKRU
+    }
+    unsigned char xmm0[16];
+    __asm__ volatile("xrstor64 (%1)\n\tmovdqu %%xmm0, %0"
+                     : "=m"(xmm0)
+                     : "r"(area), "a"((uint32_t)mask), "d"((uint32_t)(mask >> 32))
+                     : "memory", "xmm0");
+    if (memcmp(xmm0, pattern, 16)) fail(name, "XMM0 not loaded");
+    if (pku) {
+        uint32_t after = (uint32_t)case_rdpkru();
+        case_wrpkru(before);
+        if (after != want) fail(name, "PKRU %#x, expected %#x", after, want);
+    }
+    free(area);
+}
+
+static void test_pkru(const char *name) {
+    if (!has_ospke()) {
+        if (!strcmp(name, "rdpkru"))
+            expect_signal(name, case_rdpkru, SIGILL, ILL_ILLOPN_CODE, at_rdpkru, (long)(uintptr_t)at_rdpkru);
+        return;
+    }
+    if (!strcmp(name, "rdpkru")) {
+        pkru = case_rdpkru();
+        expect_result(name, wrpkru_saved, pkru ^ 0xc);
+        long now = case_rdpkru();
+        case_wrpkru(pkru);
+        if (now != (pkru ^ 0xc)) fail(name, "PKRU %#lx after WRPKRU, expected %#lx", now, pkru ^ 0xc);
+    }
+    if (!strcmp(name, "wrpkru_bad")) expect_signal(name, case_wrpkru_bad, SIGSEGV, SI_KERNEL_CODE, at_wrpkru_bad, 0);
+}
+
+// Code translated after a fork is each process's own (the engine's code memory, which a fork does
+// not copy as it copies private memory, host/linux/shadow_x86_64.c): the child translates a function, then the
+// parent another one, where the child's went in its own code memory; each then runs its own.
+__attribute__((noinline)) static long parent_code(long x) { return x * 3 + 1; }
+__attribute__((noinline)) static long child_code(long x) { return x * 5 + 2; }
+
+static void test_fork_code(const char *name) {
+    int to_parent[2], to_child[2];
+    char byte = 0;
+    long (*volatile parent_fn)(long) = parent_code, (*volatile child_fn)(long) = child_code;
+    if (pipe(to_parent) || pipe(to_child)) {
+        fail(name, "pipe");
+        return;
+    }
+    fflush(stdout);
+    pid_t child = fork();
+    if (child < 0) {
+        fail(name, "fork");
+        return;
+    }
+    if (!child) {
+        alarm(20); // code the parent changed may never return
+        long first = child_fn(7);
+        if (write(to_parent[1], &byte, 1) != 1 || read(to_child[0], &byte, 1) != 1) _exit(2);
+        long again = 0;
+        for (int i = 0; i < 1000; ++i) again += child_fn(7);
+        _exit(first == 37 && again == 37000 ? 0 : 1);
+    }
+    long result = 0;
+    alarm(20);
+    if (read(to_parent[0], &byte, 1) == 1) {
+        result = parent_fn(7);
+        for (int i = 0; i < 1000; ++i) result += parent_fn(7) - 22;
+    }
+    int ok = write(to_child[1], &byte, 1) == 1;
+    int status = 0;
+    waitpid(child, &status, 0);
+    alarm(0);
+    if (!ok || result != 22) fail(name, "the parent's function gave %ld, expected 22", result);
+    if (!WIFEXITED(status) || WEXITSTATUS(status)) fail(name, "the child's function failed (status %#x)", status);
+    close(to_parent[0]);
+    close(to_parent[1]);
+    close(to_child[0]);
+    close(to_child[1]);
+}
+
+static const char *const names[] = {
+    "int3", "int_3", "int_4", "int_0x81", "int1", "int_0x80", "sysenter", "sysret", "far_jmp", "far_call",
+    "far_jmp_data", "far_jmp_compat", "retf", "iretq", "iretq_bad", "mov_gs", "gs_store", "mov_fs", "rdfsbase",
+    "wrgsbase", "rdpkru", "wrpkru_bad", "xrstor", "fork_code",
+};
+
+static void test(const char *name) {
+    test_int(name);
+    test_far(name);
+    test_segments(name);
+    test_pkru(name);
+    if (!strcmp(name, "xrstor")) test_xrstor(name);
+    if (!strcmp(name, "fork_code")) test_fork_code(name);
+}
+
+int main(int argc, char **argv) {
+    host = getenv("ESCAPE_HOST") != NULL;
+    static char alternate[65536];
+    stack_t stack = {.ss_sp = alternate, .ss_size = sizeof(alternate)};
+    sigaltstack(&stack, NULL);
+    struct sigaction action = {.sa_sigaction = on_signal, .sa_flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER};
+    sigemptyset(&action.sa_mask);
+    const int signals[] = {SIGSEGV, SIGILL, SIGTRAP, SIGBUS, SIGFPE};
+    for (size_t i = 0; i < sizeof(signals) / sizeof(signals[0]); ++i) sigaction(signals[i], &action, NULL);
+    if (argc > 1 && !strcmp(argv[1], "list")) {
+        for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) printf("%s\n", names[i]);
+        return 0;
+    }
+    if (argc > 1) {
+        for (int i = 1; i < argc; ++i) test(argv[i]);
+    } else {
+        for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) test(names[i]);
+    }
+    if (failures) return 1;
+    printf("PASSED\n");
+    return 0;
+}

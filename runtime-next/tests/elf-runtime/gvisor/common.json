@@ -1,0 +1,20 @@
+{
+  "revision": "5b3efba64e90f2845228f40020347220c527f9e8",
+  "googletest": "1.18.0",
+  "files": {
+    "bad.cc": ["BadSyscallTest.NotImplemented", "BadSyscallTest.NegativeOne"],
+    "brk.cc": ["BrkTest.BrkSyscallReturnsOldBrkOnFailure"],
+    "clock_getres.cc": ["ClockGetres.Timespec"],
+    "getrandom.cc": ["GetrandomTest.IsRandom"],
+    "sched_yield.cc": ["SchedYieldTest.Success"],
+    "sigaction.cc": [
+      "SigactionTest.GetLessThanOrEqualToZeroFails",
+      "SigactionTest.SetLessThanOrEqualToZeroFails",
+      "SigactionTest.GetGreaterThanMaxFails",
+      "SigactionTest.SetGreaterThanMaxFails",
+      "SigactionTest.SetSigkillFails",
+      "SigactionTest.SetSigstopFails",
+      "SigactionTest.BadSigsetFails"
+    ]
+  }
+}
