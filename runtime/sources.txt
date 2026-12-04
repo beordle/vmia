@@ -49,6 +49,7 @@ core/namecodec.c
 core/sha256.c
 core/fs/builtin.c
 core/fs/kernfs.c
+core/fs/listing.c
 core/fs/procfs.c
 core/fs/devfs.c
 core/fs/sysfs.c

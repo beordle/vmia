@@ -138,6 +138,11 @@ typedef struct KernelTask {
     unsigned locks_held;
     unsigned locks_slept;
     unsigned block_depth;
+    // Where its process table record is, as kernel_task_sleeping last found it for tid
+    // `sleep_tid` (the tid changes with execve, fork and vfork): its slot, or KERNEL_PID_SLOTS
+    // when it has none. Only the thread itself reads or writes them.
+    int32_t sleep_tid;
+    uint32_t sleep_slot;
     // The thread's credentials (core/sys_cred.h): its own copy of what its process table record
     // holds, which only it changes (kernel_cred_commit). `has_cred` is 0 in a task no one gave
     // any, which then has the instance's initial ones (kernel_task_cred).

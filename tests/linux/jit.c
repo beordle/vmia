@@ -5,8 +5,9 @@
 //   jit churn [N]   writes a function into a read-write-execute page and runs it, N times (default
 //                   20000), each time with other code: every version is a translation of its own,
 //                   which an engine that never reuses its code space runs out of. Meanwhile one
-//                   thread spins in a loop that makes no system call and another runs generated
-//                   code of its own, so that space is only reused once neither runs in it.
+//                   thread spins in a loop that makes no system call, another runs generated
+//                   code of its own, and a third makes system calls between calls of its own
+//                   generated code, so that space is only reused once none runs in it.
 //   jit kicks [N]   sends a thread N signals (default 20000), each soon after the one before, while
 //                   it runs indirect jumps, calls and returns with known values in the registers
 //                   they leave alone, and stores through fs: into a page of code it runs, which
@@ -74,11 +75,24 @@ static void *steady(void *code) {
     return NULL;
 }
 
+// System calls one after another, each going back into generated code: the engine finds where to
+// go on without its locks (engine/shadow/x86_64.c, continue_unlocked), while code space is reused.
+static atomic_long calls;
+static void *calling(void *code) {
+    emit_return(code, 4321);
+    while (!atomic_load_explicit(&stop, memory_order_relaxed)) {
+        if (getpid() <= 0 || call_site((Generated)code) != 4321) atomic_fetch_add(&steady_wrong, 1);
+        atomic_fetch_add_explicit(&calls, 1, memory_order_relaxed);
+    }
+    return NULL;
+}
+
 static int run_churn(long rounds) {
-    unsigned char *code = map_code(PAGE), *other = map_code(PAGE);
-    if (!code || !other) return failed("churn", "mmap", 0);
-    pthread_t spinner, runner;
-    if (pthread_create(&spinner, NULL, spin, NULL) || pthread_create(&runner, NULL, steady, other))
+    unsigned char *code = map_code(PAGE), *other = map_code(PAGE), *third = map_code(PAGE);
+    if (!code || !other || !third) return failed("churn", "mmap", 0);
+    pthread_t spinner, runner, caller;
+    if (pthread_create(&spinner, NULL, spin, NULL) || pthread_create(&runner, NULL, steady, other) ||
+        pthread_create(&caller, NULL, calling, third))
         return failed("churn", "pthread_create", 0);
     long wrong = 0;
     for (long i = 0; i < rounds; ++i) {
@@ -91,7 +105,9 @@ static int run_churn(long rounds) {
     atomic_store(&stop, 1);
     pthread_join(spinner, NULL);
     pthread_join(runner, NULL);
+    pthread_join(caller, NULL);
     if (wrong) return failed("churn", "stale code ran", wrong);
+    if (!atomic_load(&calls)) return failed("churn", "the calling thread made no system call", 0);
     if (atomic_load(&steady_wrong)) return failed("churn", "the steady thread ran wrong code", atomic_load(&steady_wrong));
     printf("ok churn %ld\n", rounds);
     return 0;

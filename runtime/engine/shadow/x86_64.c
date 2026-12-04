@@ -596,7 +596,7 @@ static void leave_locked(X86ThreadState *state) {
         engine.threads = state;
         state->listed = 1;
     }
-    state->epoch = engine.epoch;
+    __atomic_store_n(&state->epoch, engine.epoch, __ATOMIC_RELAXED);
     __atomic_store_n(&state->running, 1, __ATOMIC_RELAXED); // read under the lock (wait_for_threads_locked)
 }
 
@@ -883,8 +883,10 @@ static void pause_unlocked(void) {
 static void wait_for_threads_locked(uint64_t epoch) {
     for (;;) {
         int waiting = 0;
+        // After the table was emptied and `recycling` set: pairs with continue_unlocked's fence.
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
         for (X86ThreadState *t = engine.threads; t; t = t->next_thread)
-            if (__atomic_load_n(&t->running, __ATOMIC_RELAXED) && t->epoch <= epoch) {
+            if (__atomic_load_n(&t->running, __ATOMIC_RELAXED) && __atomic_load_n(&t->epoch, __ATOMIC_RELAXED) <= epoch) {
                 waiting = 1;
                 if (engine.host.kick) engine.host.kick(t);
             }
@@ -907,7 +909,7 @@ static size_t reuse_retired_locked(void) {
     }
     engine.stats.shadow_bytes_used -= freed;
     ++engine.stats.recycles;
-    engine.recycling = 0;
+    __atomic_store_n(&engine.recycling, 0, __ATOMIC_RELEASE);
     return freed;
 }
 
@@ -926,13 +928,16 @@ static int recycle_locked(void) {
     size_t retired = engine.bank_count, freed = 0;
     if (!retired) return 0;
     memset(engine.bank_retired, 1, retired);
-    engine.recycling = 1;
-    uint64_t epoch = engine.epoch++;
+    // Atomic stores: threads read these without the lock (continue_unlocked).
+    __atomic_store_n(&engine.recycling, 1, __ATOMIC_RELAXED);
+    uint64_t epoch = engine.epoch;
+    __atomic_store_n(&engine.epoch, epoch + 1, __ATOMIC_RELEASE);
     engine.retired_epoch = epoch;
     drop_retired_locked();
     wait_for_threads_locked(epoch);
     empty_retired_cells_locked();
-    wait_for_threads_locked(engine.epoch++);
+    __atomic_store_n(&engine.epoch, epoch + 2, __ATOMIC_RELEASE);
+    wait_for_threads_locked(epoch + 1);
     freed = reuse_retired_locked();
     if (engine.host.trace)
         fprintf(stderr, "elfrun-x86-shadow: %zu banks emptied for reuse (%zu bytes)\n", retired, freed);
@@ -1047,7 +1052,36 @@ static void link_block(uintptr_t patch_site, const X86Block *b) {
 // patch_site (or 0) to it. Code the guest cannot execute raises SIGSEGV there when the host takes
 // signals (Linux reports the jump's target as the faulting RIP and address); otherwise it ends
 // the process.
+// A thread that goes back to code translated already (after a system call, nearly always) finds
+// it in the lookup table as translated code's own indirect branches do, without the engine's
+// locks. It says first that it runs code of the current epoch (running, epoch), then fences, then
+// reads `recycling` and the table; recycle_locked sets `recycling` and empties the table before its
+// own fence and its look at the threads (wait_for_threads_locked). So either this thread finds
+// the recycling (and takes the locked way) or the cleared table, or the recycler sees it running
+// with an epoch it waits for (an epoch read before the first or the second advance, both of which
+// it waits out). Returns 0 for the locked way, with the thread not running again: the locked way
+// may wait for a recycling, which must not wait for it.
+static uintptr_t continue_unlocked(X86ThreadState *state) {
+    if (!state->listed) return 0;
+    uint64_t rip = state->saved_rip;
+    __atomic_store_n(&state->epoch, __atomic_load_n(&engine.epoch, __ATOMIC_ACQUIRE), __ATOMIC_RELAXED);
+    __atomic_store_n(&state->running, 1, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (!__atomic_load_n(&engine.recycling, __ATOMIC_RELAXED)) {
+        uintptr_t entry = __atomic_load_n(&engine.table_entries[x86_table_index(rip)], __ATOMIC_ACQUIRE);
+        const uint64_t *header = (const uint64_t *)(engine.table + entry);
+        if (entry && __atomic_load_n(header, __ATOMIC_ACQUIRE) == x86_table_key(rip))
+            return (uintptr_t)header + X86_BLOCK_HEADER_BYTES;
+    }
+    __atomic_store_n(&state->running, 0, __ATOMIC_RELAXED);
+    return 0;
+}
+
 static uintptr_t continue_at(X86ThreadState *state, uintptr_t patch_site) {
+    if (!patch_site) {
+        uintptr_t pc = continue_unlocked(state);
+        if (pc) return pc;
+    }
     for (;;) {
         uint64_t rip = state->saved_rip;
         size_t avail;
@@ -1416,7 +1450,8 @@ void x86_shadow_reset_all(void) {
     for (size_t i = 0; i < engine.bank_count; ++i) engine.host.release_code(engine.banks[i], X86_BANK_BYTES);
     __atomic_store_n(&engine.bank_count, 0, __ATOMIC_RELEASE);
     engine.stats.shadow_bytes_used = engine.stats.bank_bytes_reserved = engine.stats.bank_bytes_committed = 0;
-    engine.retired_epoch = engine.epoch++;
+    engine.retired_epoch = engine.epoch;
+    __atomic_store_n(&engine.epoch, engine.epoch + 1, __ATOMIC_RELEASE);
     kernel_mutex_unlock(&engine.lock);
 }
 

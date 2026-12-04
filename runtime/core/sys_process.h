@@ -65,6 +65,11 @@ void kernel_task_exit(KernelTask *task);
 // (kernel_ptable_host_exited).
 void kernel_process_exit(KernelProcess *process, int32_t status);
 
+// The thread sleeps in an interruptible wait (`sleeping`), or runs again: what /proc/ID/stat and
+// status show of it to every process, S or R (kernel_ptable_set_sleeping). kernel_block_begin
+// and kernel_block_end publish it around each sleep; a store to shared memory, no host call.
+void kernel_task_sleeping(KernelTask *task, int sleeping);
+
 // SIGCHLD's disposition changed (sigaction, execve): whether the process's children leave zombies.
 void kernel_process_sigchld_changed(KernelProcess *process);
 

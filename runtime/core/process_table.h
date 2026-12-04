@@ -45,7 +45,7 @@ enum {
     KERNEL_PID_EXE = 256,         // the longest executable path a process shows others
     KERNEL_PID_CMDLINE = 256,     // what of its arguments it shows others
     KERNEL_PID_TABLE_MAGIC = 0x50544b45, // "EKTP"
-    KERNEL_PID_TABLE_VERSION = 3,
+    KERNEL_PID_TABLE_VERSION = 4,
 };
 
 // The values of KernelPidState, KernelPidKind, KERNEL_PID_* and KERNEL_PID_TABLE_* are recorded in
@@ -93,7 +93,9 @@ typedef struct {
     uint8_t flags;      // KERNEL_PID_*
     int32_t status;     // process: its wait status, once it stopped, continued or ended
     _Atomic uint32_t events; // process: changes when one of its children does; waits sleep on it
-    uint32_t reserved;
+    // 1 while the thread sleeps in an interruptible wait (kernel_task_sleeping): what /proc shows
+    // as S, where a running thread shows R. Only the thread itself writes it, without the lock.
+    _Atomic uint32_t sleeping;
     // What the host needs to reach it: for a process, its host process; for a thread, its host
     // process and its host thread. Opaque to core/ (a host pid, a Windows process id...).
     int64_t host, host_thread;
@@ -105,6 +107,12 @@ typedef struct {
     // keeper of its host process when the process could not (killed by SIGKILL, a crash), and
     // get_robust_list reads it for any thread of the instance.
     uint64_t robust_list;
+    // Process: RLIMIT_CORE (soft, hard), and whether it is dumpable (PR_SET_DUMPABLE: 1, or 0
+    // after a change of identity), which decide whether a signal that dumps core reports a core
+    // dump in its wait status (kernel_ptable_exit; refactor/90-known-defects.md, "Core dumps").
+    uint64_t core_limit[2];
+    uint32_t dumpable;
+    uint32_t reserved;
     // The thread's credentials (core/cred.h; refactor/15-credentials.md): a process record holds
     // its first thread's. Only the thread itself changes them (kernel_cred_commit), under the lock.
     KernelCredentials cred;
@@ -254,7 +262,9 @@ int32_t kernel_ptable_exec(KernelProcessTable *table, int32_t pid, int32_t tid, 
 // terminal hangs up: its foreground group gets SIGHUP, and the session loses it; and
 // a group that the exit orphans (no member keeps a parent in another group of its session) and
 // that has a stopped member gets SIGHUP and SIGCONT (KernelProcessTableHost.signal). The same goes
-// for kernel_ptable_host_exited.
+// for kernel_ptable_host_exited. The table owns the core dump bit (0x80) of a status that a
+// signal ends: it is set when the signal's default action dumps core and the process may dump
+// one (KernelPidRecord.core_limit, dumpable), and cleared otherwise, whatever the host reported.
 void kernel_ptable_exit(KernelProcessTable *table, int32_t pid, int32_t status);
 // The host process `host` ended with `status` (its host wait status, which is Linux's): what the
 // worker that owns the host child sees when it reaps it. A process that did not end through
@@ -268,6 +278,23 @@ void kernel_ptable_stopped(KernelProcessTable *table, int32_t pid, int signal);
 int kernel_ptable_stop_signal(KernelProcessTable *table, int32_t pid);
 // Sets or clears one of KERNEL_PID_SUBREAPER and KERNEL_PID_NOCLDWAIT; returns whether it was set.
 int kernel_ptable_flag(KernelProcessTable *table, int32_t pid, unsigned flag, int set);
+// RLIMIT_CORE of process `pid`: its old value into `old` (unless NULL), then `limit` (unless
+// NULL) set, as setrlimit checks it: -EINVAL for a soft limit above the hard one, -EPERM for a
+// raised hard limit unless `may_raise` (CAP_SYS_RESOURCE). 0, or -ESRCH.
+int kernel_ptable_core_limit(KernelProcessTable *table, int32_t pid, const uint64_t limit[2], uint64_t old[2],
+                             int may_raise);
+// Whether process `pid` is dumpable (PR_GET_DUMPABLE), after it is set to `set` unless that is
+// negative (PR_SET_DUMPABLE). -ESRCH.
+int kernel_ptable_dumpable(KernelProcessTable *table, int32_t pid, int set);
+// What a process gets that starts without a parent (or from a snapshot that does not say): no
+// core dumps, but a hard limit any process may raise its soft one to, as Linux's init_task.
+enum { KERNEL_PID_DUMPABLE_DEFAULT = 1 };
+#define KERNEL_PID_CORE_LIMIT_DEFAULT {0, UINT64_MAX}
+// Thread `tid` (or a process's first thread) sleeps in an interruptible wait (`sleeping`), or
+// runs again. Takes no lock: the thread publishes it at once, in the record in slot `*slot`,
+// which it looks for again (and keeps in `*slot`) when that is not its own; KERNEL_PID_SLOTS
+// there says it has none, and it does nothing.
+void kernel_ptable_set_sleeping(KernelProcessTable *table, int32_t tid, uint32_t *slot, int sleeping);
 
 // ---- Questions ----------------------------------------------------------------------------------
 

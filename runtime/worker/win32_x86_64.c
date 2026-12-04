@@ -512,7 +512,10 @@ static int64_t exec_guest(KernelTask *task, const uint64_t args[6]) {
     if (!error) error = kernel_exec_end_threads(task);
     WindowsImage candidate;
     GuestAddress entry, sp;
-    if (!error) error = windows_image_exec_build(&loader, &program, &worker.image, &candidate, &entry, &sp);
+    // A program that needs the old one's addresses (a static program linked where this one is) is
+    // built once the old one is gone, past the point of no return.
+    int replace = !error && windows_image_exec_overlaps(&program, &worker.image);
+    if (!error && !replace) error = windows_image_exec_build(&loader, &program, &worker.image, &candidate, &entry, &sp);
     if (error) {
         kernel_program_release(&program);
         return error;
@@ -520,6 +523,11 @@ static int64_t exec_guest(KernelTask *task, const uint64_t args[6]) {
     x86_shadow_reset_all();
     // The point of no return: the robust list goes while the old program's memory is still there.
     kernel_process_exec(task, &program.exec);
+    if (replace) {
+        windows_image_exec_clear(&worker.image);
+        // As Linux, a failure from here on ends the process with SIGSEGV.
+        if (windows_image_exec_build(&loader, &program, &worker.image, &candidate, &entry, &sp)) crash(139);
+    }
     windows_image_exec_commit(&worker.image, &candidate, &worker.program, &program, &worker.mounts.vfs,
                               &worker.files, task);
     keep_vdso_clock();

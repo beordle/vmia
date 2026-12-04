@@ -107,15 +107,23 @@ int64_t prctl_guest(const GuestMemory *memory, const uint64_t args[6]) {
 // prctl: the credential options are core/sys_cred.h's, the subreaper the process table's, the rest
 // prctl_guest's.
 int64_t prctl_task(KernelTask *task, const uint64_t args[6]) {
-    enum { PR_SET_NAME = 15, PR_SET_CHILD_SUBREAPER = 36, PR_GET_CHILD_SUBREAPER = 37 };
+    enum { PR_GET_DUMPABLE = 3, PR_SET_DUMPABLE = 4, PR_SET_NAME = 15, PR_SET_CHILD_SUBREAPER = 36,
+           PR_GET_CHILD_SUBREAPER = 37 };
     int option = (int)(uint32_t)args[0];
     int64_t credentials = kernel_sys_prctl_cred(task, args);
     if (credentials != -LINUX_ENOSYS) return credentials;
+    KernelProcessTable *table = kernel_process_table(task->process);
+    // Whether the process dumps core (KernelPidRecord.dumpable): the guest sets 0 or 1 only.
+    if (option == PR_GET_DUMPABLE && table) return kernel_ptable_dumpable(table, task->process->pid, -1);
+    if (option == PR_SET_DUMPABLE && table) {
+        if (args[1] > 1) return -LINUX_EINVAL;
+        int dumpable = kernel_ptable_dumpable(table, task->process->pid, (int)args[1]);
+        return dumpable < 0 ? dumpable : 0;
+    }
     if ((option == PR_SET_CHILD_SUBREAPER || option == PR_GET_CHILD_SUBREAPER) && kernel_process_table(task->process))
         return kernel_child_subreaper(task, option == PR_SET_CHILD_SUBREAPER, args[1]);
     int64_t result = prctl_guest(task->process->memory, args);
     // The thread's new name is what other processes see in /proc/PID/comm.
-    KernelProcessTable *table = kernel_process_table(task->process);
     if (option == PR_SET_NAME && !result && table) kernel_ptable_set_comm(table, task->tid, guest_comm_name);
     return result;
 }

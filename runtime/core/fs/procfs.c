@@ -322,8 +322,9 @@ static char state_of(const Target *target, const char **name) {
                                                                      : target->view.process.state;
     if (state == KERNEL_PID_ZOMBIE) return *name = "zombie", 'Z';
     if (state == KERNEL_PID_STOPPED) return *name = "stopped", 'T';
-    // The table does not know whether another process computes or waits: it reads as waiting.
-    if (!target->own) return *name = "sleeping", 'S';
+    // As the thread published it (kernel_task_sleeping): /proc/PID shows the process's first
+    // thread, as Linux shows its group leader's.
+    if (atomic_load_explicit(&target->view.task.sleeping, memory_order_acquire)) return *name = "sleeping", 'S';
     return *name = "running", 'R';
 }
 
