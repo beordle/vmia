@@ -19,7 +19,7 @@
 #include "../core/guest.h"
 #include "../core/program.h"
 #include "../core/task.h"
-#include "../core/vfs.h"
+#include "../core/fs/builtin.h"
 
 #include <stddef.h>
 #include <stdint.h>

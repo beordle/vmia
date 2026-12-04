@@ -4,7 +4,7 @@
 // tmpfs instances; /proc is procfs.
 
 #include "guest_calls.h"
-#include "vfs.h"
+#include "fs/builtin.h"
 
 #include <stdio.h>
 

@@ -23,7 +23,7 @@
 #include "../core/sys_signal.h"
 #include "../core/socket.h"
 #include "../core/sysvipc.h"
-#include "../core/vfs.h"
+#include "../core/fs/builtin.h"
 
 #include <errno.h>
 #include <fcntl.h>

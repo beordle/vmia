@@ -1,7 +1,7 @@
-// The kernel's own file systems of one process (core/vfs.h).
+// The kernel's own file systems of one process (core/fs/builtin.h).
 
-#include "vfs.h"
-#include "errno_map.h"
+#include "builtin.h"
+#include "../errno_map.h"
 
 #include <stdio.h>
 #include <string.h>

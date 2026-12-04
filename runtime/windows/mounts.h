@@ -6,7 +6,7 @@
 // overlay of a tmpfs on the pack (core/fs/overlayfs.h), or with rootfs_upper an overlay of that
 // host directory on the pack, which keeps the changes and can be snapshotted as the Linux worker's
 // ELFRUN_ROOT_UPPER overlay can, or an empty tmpfs without a pack, with
-// the default /etc files below it; the kernel's file systems (core/vfs.h), with a tmpfs at /tmp;
+// the default /etc files below it; the kernel's file systems (core/fs/builtin.h), with a tmpfs at /tmp;
 // the host directory the launcher opened (windows/dir_fs.h), which is the root itself when its
 // guest path is "/" (then /tmp is the directory's, as on Linux, and the process can be
 // snapshotted: refactor/11-snapshot.md); and each file the worker was handed, at its guest path
@@ -23,7 +23,7 @@
 #include "../core/fs/filemount.h"
 #include "../core/fs/imagefs.h"
 #include "../core/fs/overlayfs.h"
-#include "../core/vfs.h"
+#include "../core/fs/builtin.h"
 
 #include <stdint.h>
 

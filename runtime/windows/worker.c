@@ -39,7 +39,7 @@
 #include "../core/task.h"
 #include "../core/vdso.h"
 #include "../core/vfork.h"
-#include "../core/vfs.h"
+#include "../core/fs/builtin.h"
 #include "../core/socket.h"
 #include "../core/net/unix_socket.h"
 

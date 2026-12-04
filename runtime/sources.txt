@@ -47,7 +47,7 @@ core/program.c
 core/fs/filemount.c
 core/namecodec.c
 core/sha256.c
-core/vfs.c
+core/fs/builtin.c
 core/fs/kernfs.c
 core/fs/procfs.c
 core/fs/devfs.c

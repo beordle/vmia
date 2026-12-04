@@ -6,7 +6,7 @@
 #include "guest_calls.h"
 #include "pipe.h"
 #include "sys_file.h"
-#include "vfs.h"
+#include "fs/builtin.h"
 
 #include <pthread.h>
 #include <stdio.h>
