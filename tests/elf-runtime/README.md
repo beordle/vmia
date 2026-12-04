@@ -15,7 +15,7 @@
 
 ```sh
 python3 tests/elf-runtime/suite.py --suite gvisor --subset smoke \
-  --cell x86_64-linux-native --cell x86_64-linux-worker-aot --cell x86_64-windows-wine-shadow \
+  --cell x86_64-linux-native --cell x86_64-linux-worker-shadow --cell x86_64-windows-wine-shadow \
   --work work/external --zig "$zig"
 sh tests/external/nightly.sh work/nightly
 ```

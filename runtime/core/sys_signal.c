@@ -2,6 +2,7 @@
 #include "errno_map.h"
 #include "sys_process.h"
 #include "sys_cred.h"
+#include "vfork.h"
 #include "waiter.h"
 #include "../abi/guest_abi.h"
 
@@ -66,7 +67,13 @@ static void route(KernelProcess *process, int signal) {
     if (!ignored || (process->tasks && !(blocked_by_any(process) & bit))) caught &= ~bit;
     else if (process->tasks) caught |= bit;
     atomic_store(&process->ignored_caught, caught);
-    tell_host(process, signal, ignored && !(caught & bit) ? HOST_SIGNAL_IGNORE : HOST_SIGNAL_CATCH);
+    // A host that leaves stops to the kernel catches SIGCONT, which continues a stopped process
+    // whatever its disposition ("Stops").
+    int always = signal == SIGCONT_ && process->host && process->host->proc && process->host->proc->job_stopped;
+    // Two processes in one host process (a vfork child on a thread of its parent: core/vfork.h):
+    // the host catches what either may take, and each process's own dispositions decide.
+    int shared = process->vfork_children || process->shared_locks;
+    tell_host(process, signal, ignored && !(caught & bit) && !always && !shared ? HOST_SIGNAL_IGNORE : HOST_SIGNAL_CATCH);
     unlock_routes(process);
 }
 
@@ -143,6 +150,9 @@ void kernel_signal_on_exec(KernelTask *task) {
 void kernel_signal_on_fork(KernelTask *task) {
     kernel_signal_queue_clear(&task->pending);
     kernel_signal_queue_clear(&task->process->shared_pending);
+    atomic_store(&task->process->job_stop, 0u);
+    atomic_store(&task->process->job_continued, 0u);
+    atomic_store(&task->process->stop_reported, 0u);
 }
 
 // ---- Pending signals ----------------------------------------------------------------------------
@@ -153,6 +163,19 @@ static int delivers(const KernelProcess *process) {
     return process->abi && process->host && process->host->thread && process->host->proc;
 }
 
+void kernel_signal_wait_mask_begin(KernelTask *task, uint64_t mask) {
+    task->saved_mask = kernel_signal_swap_mask(task, mask);
+    task->has_saved_mask = 1;
+}
+
+void kernel_signal_wait_mask_end(KernelTask *task, int64_t result) {
+    if (!task->has_saved_mask) return;
+    // Without delivery (no host signals, or no registers) nothing would give it back later.
+    if (result == -LINUX_EINTR && task->regs && delivers(task->process)) return;
+    kernel_signal_swap_mask(task, task->saved_mask);
+    task->has_saved_mask = 0;
+}
+
 // The signals whose default action stops the process.
 static int stops_by_default(int signal) {
     return signal == KERNEL_SIGSTOP || signal == SIGTSTP_ || signal == SIGTTIN_ || signal == SIGTTOU_;
@@ -160,27 +183,14 @@ static int stops_by_default(int signal) {
 
 // The host carries out the default action of `signal`, which ends the process unless it stops it.
 // One that ends it releases the robust futexes of all its threads first, which only this process
-// can read (kernel_process_robust_exit): this may run in the host's signal handler.
+// can read (kernel_process_robust_exit): this may run in the host's signal handler. A vfork child
+// that it ends ends alone, as its thread delivers the signal (arrives leaves it pending there): the
+// host ends it as it would an exit, and the thread goes on as the parent (core/vfork.h).
 static void default_action(KernelProcess *process, int signal) {
     if (ignored_by_default(signal)) return;
     if (!stops_by_default(signal)) kernel_process_robust_exit(process);
-    // The stop's signal is the table's to report, however the host stops the process.
-    else kernel_ptable_stopping(kernel_process_table(process), process->pid, signal);
-    process->host->proc->default_action(signal);
-}
-
-// What a signal does as it arrives, as Linux decides when it is sent (sig_ignored,
-// complete_signal): one the receiving thread blocks waits, whatever its disposition, for the
-// thread may take it with sigtimedwait or unblock it once its handler is back; an ignored one is
-// dropped; one whose default action ends or stops the process does so at once. Whatever is left
-// waits to be delivered. 1 when the signal is to be pending.
-static int arrives(KernelProcess *process, const KernelTask *receiver, int signal) {
-    if (!delivers(process) || (receiver && (receiver->signal_mask & signal_bit(signal)))) return 1;
-    uint64_t handler = kernel_signal_action(process, signal)->handler;
-    if (handler == KERNEL_SIG_IGN) return 0;
-    if (handler != KERNEL_SIG_DFL) return 1;
-    default_action(process, signal);
-    return 0;
+    if (!stops_by_default(signal) && kernel_vfork_active(process)) kernel_vfork_kill(process, signal);
+    else process->host->proc->default_action(signal);
 }
 
 static void interrupt(KernelProcess *process, KernelTask *task) {
@@ -194,9 +204,136 @@ static void signals_changed(KernelProcess *process) {
     if (process->host && process->host->thread) process->host->thread->signal_posted(process);
 }
 
+// ---- Stops --------------------------------------------------------------------------------------
+//
+// On a host with HostProc.job_stopped, a stop is the kernel's, never the host's: a host stop lands
+// on whatever instruction the worker is at, inside the process table's lock or a system call's
+// locks too, and every other process of the instance would wait on them until it is continued,
+// which it may never be (the process that would send SIGCONT waits on the same lock). So a stop
+// signal with its default action stays pending as it arrives (arrives), even in a host signal
+// handler, and the thread that takes it at a safe point (deliver) stops the process: it
+// interrupts the other threads, which count as having a signal to take
+// (kernel_signal_deliverable) as in a snapshot's freeze, and every thread parks where it next
+// reaches the kernel (kernel_signal_park), its locks let go of while it waits. The stop is
+// reported to the process table (the parent's WUNTRACED wait and SIGCHLD, /proc's state T) and
+// the host once the last thread has parked (report_stopped), as Linux's group stop completes when
+// its last thread stops; until then the parked threads interrupt the others again every 10 ms,
+// since a thread may not see an interrupt that comes just before its host call begins to sleep.
+// SIGCONT, which may arrive in a host signal handler, only clears the stop (continue_process); a
+// parked thread reports the continue as it wakes, if the stop was reported. As Linux's
+// prepare_signal, a SIGCONT discards a stop signal sent before it that is still pending
+// (stale_stop).
+
+// A thread may not see an interrupt that comes before its host call starts to sleep: the ones
+// still running are interrupted again after this long, while others wait for them to stop.
+enum { KICK_AGAIN_NS = 10 * 1000 * 1000 };
+
+static int parks_stops(const KernelProcess *process) {
+    return delivers(process) && process->host->proc->job_stopped;
+}
+
+static int stop_index(int signal) { return signal == KERNEL_SIGSTOP ? 0 : signal - SIGTSTP_ + 1; }
+
+// Whether the process is to park: stopped, or freezing for a snapshot.
+static int held(const KernelProcess *process) {
+    return atomic_load_explicit(&process->freezing, memory_order_acquire) ||
+           atomic_load_explicit(&process->job_stop, memory_order_acquire);
+}
+
+// A SIGCONT arrived: the stop, if any, is over. Async-signal-safe.
+static void continue_process(KernelProcess *process) {
+    atomic_fetch_add_explicit(&process->continues, 1u, memory_order_acq_rel);
+    if (atomic_exchange_explicit(&process->job_stop, 0u, memory_order_acq_rel))
+        atomic_store_explicit(&process->job_continued, 1u, memory_order_release);
+}
+
+// Whether a SIGCONT came after the stop signal `signal` was sent.
+static int stale_stop(const KernelProcess *process, int signal) {
+    return atomic_load_explicit(&process->stop_sent[stop_index(signal)], memory_order_acquire) !=
+           atomic_load_explicit(&process->continues, memory_order_acquire);
+}
+
+// Interrupts the threads of the process but `task` that have not parked yet.
+static void interrupt_running(KernelProcess *process, const KernelTask *task) {
+    for (KernelTask *other = process->tasks; other; other = other->next_task)
+        if (other != task && !other->parked && !other->exiting) interrupt(process, other);
+}
+
+// `task` took the stop signal `signal`, with its default action: the process stops, as each of
+// its threads parks. Under the SIGNAL class's locks, which keep the thread list.
+static void stop_process(KernelTask *task, int signal) {
+    KernelProcess *process = task->process;
+    if (atomic_exchange_explicit(&process->job_stop, (uint32_t)signal, memory_order_acq_rel)) return;
+    interrupt_running(process, task);
+}
+
+// A continue not yet reported is, when the stop it ends was: to the table (the parent's
+// WCONTINUED wait, its SIGCHLD) and the host.
+static void report_continued(KernelProcess *process) {
+    if (!atomic_load_explicit(&process->job_continued, memory_order_acquire) ||
+        !atomic_exchange_explicit(&process->job_continued, 0u, memory_order_acq_rel))
+        return;
+    if (!atomic_exchange_explicit(&process->stop_reported, 0u, memory_order_acq_rel)) return;
+    KernelProcessTable *table = kernel_process_table(process);
+    if (table) kernel_ptable_stopped(table, process->pid, 0);
+    process->host->proc->job_stopped(0);
+}
+
+// The process's stop, once every one of its threads has parked (or is ending): reported to the
+// table and the host. 1 when there is nothing left to wait for: no stop, or one reported. Under
+// the SIGNAL class's locks, which keep the thread list.
+static int report_stopped(KernelProcess *process) {
+    report_continued(process); // a continue that came before this stop
+    uint32_t signal = atomic_load_explicit(&process->job_stop, memory_order_acquire);
+    if (!signal || atomic_load_explicit(&process->stop_reported, memory_order_acquire)) return 1;
+    for (const KernelTask *other = process->tasks; other; other = other->next_task)
+        if (!other->parked && !other->exiting) return 0;
+    atomic_store_explicit(&process->stop_reported, signal, memory_order_release);
+    KernelProcessTable *table = kernel_process_table(process);
+    if (table) kernel_ptable_stopped(table, process->pid, (int)signal);
+    process->host->proc->job_stopped((int)signal);
+    return 1;
+}
+
+// What a signal does as it arrives, as Linux decides when it is sent (sig_ignored,
+// complete_signal): one the receiving thread blocks waits, whatever its disposition, for the
+// thread may take it with sigtimedwait or unblock it once its handler is back; an ignored one is
+// dropped; one whose default action ends or stops the process does so at once. Whatever is left
+// waits to be delivered. 1 when the signal is to be pending.
+static int arrives(KernelProcess *process, const KernelTask *receiver, int signal) {
+    if (!delivers(process) || (receiver && (receiver->signal_mask & signal_bit(signal)))) return 1;
+    uint64_t handler = kernel_signal_action(process, signal)->handler;
+    if (handler == KERNEL_SIG_IGN) return 0;
+    if (handler != KERNEL_SIG_DFL) return 1;
+    // A stop waits for a safe point ("Stops"), and so does the end of a vfork child, which only
+    // its thread carries out (default_action).
+    if (stops_by_default(signal) ? parks_stops(process) : kernel_vfork_active(process)) return 1;
+    default_action(process, signal);
+    return 0;
+}
+
 int kernel_signal_post(KernelProcess *process, KernelTask *task, HostSignalTarget to, const LinuxSignalfdSiginfo *info) {
     int signal = (int)info->ssi_signo;
-    if (signal < 1 || signal > 64 || !arrives(process, task, signal)) return 0;
+    if (signal < 1 || signal > 64) return 0;
+    if (task && to == HOST_SIGNAL_THREAD && task->process != process) {
+        // For the thread as `process`'s while it runs a vfork child of it: the signal waits until
+        // the thread is back (core/vfork.h), whatever its disposition, as Linux's parent thread
+        // waits in vfork.
+        KernelSignalQueue *queue = kernel_vfork_thread_pending(task, process);
+        int posted = queue ? kernel_signal_queue_post(queue, info) : 0;
+        return posted < 0 && info->ssi_code != LINUX_SI_USER ? -LINUX_EAGAIN : 0;
+    }
+    if (parks_stops(process)) {
+        if (signal == SIGCONT_) {
+            continue_process(process);
+            signals_changed(process); // the parked threads wake
+        } else if (stops_by_default(signal)) {
+            atomic_store_explicit(&process->stop_sent[stop_index(signal)],
+                                  atomic_load_explicit(&process->continues, memory_order_acquire),
+                                  memory_order_release);
+        }
+    }
+    if (!arrives(process, task, signal)) return 0;
     int to_thread = task && to == HOST_SIGNAL_THREAD;
     KernelSignalQueue *queue = to_thread ? &task->pending : &process->shared_pending;
     int posted = kernel_signal_queue_post(queue, info);
@@ -217,8 +354,9 @@ int kernel_signal_post(KernelProcess *process, KernelTask *task, HostSignalTarge
 uint64_t kernel_signal_deliverable(const KernelTask *task) {
     uint64_t pending = kernel_signal_queue_pending(&task->pending) |
                        kernel_signal_queue_pending(&task->process->shared_pending);
-    // A freeze stops the thread as SIGSTOP would, which no mask blocks (kernel_signal_freeze).
-    if (atomic_load_explicit(&task->process->freezing, memory_order_acquire)) pending |= signal_bit(KERNEL_SIGSTOP);
+    // A freeze or a stop stops the thread as SIGSTOP would, which no mask blocks
+    // (kernel_signal_freeze, "Stops").
+    if (held(task->process)) pending |= signal_bit(KERNEL_SIGSTOP);
     return pending & ~task->signal_mask;
 }
 
@@ -293,14 +431,16 @@ static int enter_handler(KernelTask *task, GuestContext *regs, int signal, const
     return 0;
 }
 
-// Process-directed signals that arrived at threads blocking them: each goes to one thread that
-// does not block it, which is interrupted to take it. The caller delivers its own signals first;
-// the thread list is under the SIGNAL class's locks, which it adds to what it holds.
-static void forward(KernelTask *task) {
-    KernelProcess *process = task->process;
+// Process-directed signals of `process` that arrived at threads blocking them: each goes to one
+// thread that does not block it, which is interrupted to take it. The caller delivers its own
+// signals first; the thread list is under the SIGNAL class's locks, which it adds to what it
+// holds. `task` is a thread of `process`, or the thread a vfork child of it runs on, which the host
+// gave a signal of its parent (core/vfork.h): that thread takes none of them.
+static void forward(KernelTask *task, KernelProcess *process) {
     if (!atomic_exchange_explicit(&process->forward_signals, 0, memory_order_acq_rel)) return;
     kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
-    uint64_t waiting = kernel_signal_queue_pending(&process->shared_pending) & task->signal_mask;
+    uint64_t waiting = kernel_signal_queue_pending(&process->shared_pending) &
+                       (task->process == process ? task->signal_mask : ~UINT64_C(0));
     for (KernelTask *other = process->tasks; other && waiting; other = other->next_task) {
         if (other == task || other->exiting || !(waiting & ~other->signal_mask)) continue;
         waiting &= other->signal_mask;
@@ -317,12 +457,16 @@ static void deliver(KernelTask *task, GuestContext *regs, uint64_t number, int i
     const GuestAbi *abi = process->abi;
     LinuxSignalfdSiginfo info;
     int signal;
-    if (task->exiting) return;
+    if (task->exiting || kernel_vfork_killed(process)) return;
     while ((signal = take_signal(task, ~task->signal_mask, &info))) {
         const LinuxSigAction *action = kernel_signal_action(process, signal);
+        int stop = stops_by_default(signal) && parks_stops(process);
+        if (stop && stale_stop(process, signal)) continue; // a SIGCONT came after it
         if (action->handler == KERNEL_SIG_IGN) continue;
         if (action->handler == KERNEL_SIG_DFL) {
-            default_action(process, signal);
+            if (stop) stop_process(task, signal); // it parks after delivery (kernel_signal_park)
+            else default_action(process, signal);
+            if (kernel_vfork_killed(process)) return; // a vfork child: the host ends it
             continue;
         }
         if (interrupted) {
@@ -336,6 +480,7 @@ static void deliver(KernelTask *task, GuestContext *regs, uint64_t number, int i
             // Linux's force_sigsegv: a thread that cannot take a signal ends with SIGSEGV.
             *kernel_signal_action(process, SIGSEGV_) = (LinuxSigAction){0};
             default_action(process, SIGSEGV_);
+            if (kernel_vfork_killed(process)) return;
         }
     }
     // No handler ran: the interrupted call starts again, as if nothing had happened.
@@ -344,7 +489,9 @@ static void deliver(KernelTask *task, GuestContext *regs, uint64_t number, int i
         kernel_signal_swap_mask(task, task->saved_mask);
         task->has_saved_mask = 0;
     }
-    forward(task);
+    forward(task, process);
+    for (KernelProcess *parent = kernel_vfork_parent(process); parent; parent = kernel_vfork_parent(parent))
+        forward(task, parent);
 }
 
 void kernel_syscall_exit(KernelTask *task, uint64_t number, int64_t result) {
@@ -402,8 +549,10 @@ static int stopped(const KernelTask *other, KernelStopHow how) {
     return how == KERNEL_STOP_PARK && (other->parked || other->exiting);
 }
 
-// Whether every thread of the process but `task` is stopped.
+// Whether every thread of the process but `task` is stopped. A thread that runs a vfork child is
+// back first: the child runs in the process's memory (core/vfork.h).
 static int all_stopped(const KernelTask *task, KernelStopHow how) {
+    if (task->process->vfork_children) return 0;
     for (const KernelTask *other = task->process->tasks; other; other = other->next_task)
         if (other != task && !stopped(other, how)) return 0;
     return 1;
@@ -433,9 +582,6 @@ typedef struct KernelStopWait {
 } KernelStopWait;
 
 int kernel_signal_stop_others(KernelTask *task, KernelStopHow how) {
-    // A thread may not see an interrupt that comes before its host call starts to sleep: the ones
-    // still running are interrupted again after this long.
-    enum { KICK_AGAIN_NS = 10 * 1000 * 1000 };
     KernelProcess *process = task->process;
     if (task->exiting) return -LINUX_EINTR;
     KernelStopWait wait = {.outer = process->stop_waiter};
@@ -472,7 +618,9 @@ void kernel_signal_thaw(KernelProcess *process) {
 
 void kernel_signal_park(KernelTask *task, GuestContext *regs) {
     KernelProcess *process = task->process;
-    if (!atomic_load_explicit(&process->freezing, memory_order_acquire) || task->exiting || !delivers(process)) return;
+    if (!delivers(process)) return;
+    if (parks_stops(process)) report_continued(process);
+    if (!held(process) || task->exiting) return;
     // The freezer reads the thread under the process's locks; the wait lets go of them
     // (HostThread.wait_signal releases what kernel_current holds).
     kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
@@ -483,12 +631,20 @@ void kernel_signal_park(KernelTask *task, GuestContext *regs) {
     kernel_signal_stop_woken(process); // the freezer looks again
     for (;;) {
         uint32_t seen = atomic_load_explicit(&process->signal_events, memory_order_acquire);
-        if (!atomic_load_explicit(&process->freezing, memory_order_acquire) || task->exiting) break;
-        process->host->thread->wait_signal(process, seen, NULL);
+        if (!held(process) || task->exiting) break;
+        if (!parks_stops(process) || report_stopped(process)) {
+            process->host->thread->wait_signal(process, seen, NULL);
+            continue;
+        }
+        // Threads that have not parked yet are interrupted again after a while ("Stops").
+        int64_t timeout = KICK_AGAIN_NS;
+        if (process->host->thread->wait_signal(process, seen, &timeout) == -LINUX_ETIMEDOUT)
+            interrupt_running(process, task);
     }
     task->parked = 0;
     task->regs = NULL;
     kernel_current = current;
+    if (parks_stops(process)) report_continued(process);
 }
 
 // ---- System calls -------------------------------------------------------------------------------

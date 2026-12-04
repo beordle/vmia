@@ -61,11 +61,3 @@ const char *guest_isa_restore(const GuestCpuModel *recorded, int recorded_enforc
                                  : "the snapshot's instruction set was not enforced, and would be here";
     return NULL;
 }
-
-void guest_isa_policy_hash(const GuestIsaPolicy *policy, Sha256 *hash) {
-    sha256_update(hash, &policy->enforced, sizeof(policy->enforced));
-    for (size_t i = 0; i < GUEST_CPU_WORDS; ++i) {
-        sha256_update(hash, &policy->native[i], sizeof(policy->native[i]));
-        sha256_update(hash, &policy->emulated[i], sizeof(policy->emulated[i]));
-    }
-}

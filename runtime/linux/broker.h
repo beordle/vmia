@@ -9,9 +9,9 @@
 // (SCM_CREDENTIALS). It takes a member's descriptor with pidfd_getfd, which Yama's ptrace scope 1
 // allows to an ancestor.
 //
-// When guest pid 1 ends, the instance ends: the broker closes its end of the channel, which ends
-// every member (linux_broker_watch), kills the members it knows of, reaps, and exits as pid 1
-// did. When the broker ends, the members end the same way.
+// When guest pid 1 ends, the instance ends: the broker closes the write end of its watch pipe,
+// which ends every member (linux_broker_watch), kills the members it knows of, reaps, and exits as
+// pid 1 did. When the broker ends, the members end the same way.
 
 #include "../core/instance.h"
 
@@ -21,8 +21,11 @@
 // returns. Ends the process with a message when the host refuses.
 void linux_broker_start(KernelInstanceShared *shared, const KernelProcessTableHost *table_host);
 
-// Starts this member's watch of the broker, on a thread of its own: the process ends when the
-// broker does. A fork child calls it again, since threads do not survive fork.
+// Arms this member's watch of the broker: the process ends (SIGKILL) when the broker does. The
+// host kernel sends the signal as the watch pipe's last write end closes, through the member's own
+// open file description of the read end (O_ASYNC, F_SETSIG); without /proc to open one, a thread
+// waits for the hangup instead. A fork child calls it again, since the description it inherits
+// names its parent.
 void linux_broker_watch(void);
 
 // Instance.import_handle, .hold_handle, .fetch_handle and .release_handle (core/instance.h) for

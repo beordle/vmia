@@ -49,6 +49,9 @@ uint64_t linux_memory_brk(LinuxAddressSpace *space, uint64_t request);
 // Unmaps all guest memory, for execve.
 void linux_memory_reset(LinuxAddressSpace *space);
 
+// Whether the guest has a shared mapping (MAP_SHARED), the only memory other processes can see.
+int linux_memory_shared(const LinuxAddressSpace *space);
+
 // Maps the main thread's stack, `size` bytes read-write, where the layout puts what the loader
 // maps first (core/mm.h: at the top of the arena), and records it as GuestMemory.stack. Returns
 // the lowest address or a negative Linux errno.

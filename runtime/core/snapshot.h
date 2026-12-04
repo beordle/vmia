@@ -7,7 +7,7 @@
 // number is little-endian, and the guest's registers are in the guest architecture's own layout
 // (GuestAbi.context_encode). It holds the guest's CPU model, its memory, its threads stopped at
 // safe points, its process state, its open files and its mounts; never the engine's translations,
-// which the next host makes again (the AOT cache has them). A process restores where every one
+// which the next host makes again as the guest runs. A process restores where every one
 // of its mappings can go back to its address, which core/mm.h's layout makes true on every host.
 //
 // core/ drives both directions; a worker gives it the process with its threads stopped

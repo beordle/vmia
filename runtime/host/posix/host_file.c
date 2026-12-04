@@ -19,10 +19,12 @@
 #include <string.h>
 #include <sys/file.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/time.h>
 #include <sys/xattr.h>
 #include <unistd.h>
 #ifdef __linux__
+#include <sys/syscall.h>
 #include <sys/sysmacros.h>
 #endif
 
@@ -51,11 +53,43 @@ static void block_end(const HostFile *file) {
     if (file->block && file->block->lock_after_sleep) file->block->lock_after_sleep(file->block->ctx);
 }
 
+// A host call that may sleep for long (a read of an empty pipe, a lock that waits): one that an
+// interrupt of the calling thread ends with EINTR wherever it comes, before the call begins to
+// sleep too, where the host has such calls (HostThread.host_call). Returns as the C library's
+// would: -1 with errno for a failure.
+static long waiting_call(long number, uint64_t a0, uint64_t a1, uint64_t a2) {
+#ifdef __linux__
+    KernelTask *task = kernel_current;
+    const Host *host = task && task->process ? task->process->host : NULL;
+    if (host && host->thread && host->thread->host_call) {
+        const uint64_t args[6] = {a0, a1, a2};
+        long result = host->thread->host_call(task, number, args);
+        if (result >= 0) return result;
+        errno = (int)-result;
+        return -1;
+    }
+    return syscall(number, a0, a1, a2);
+#else
+    switch (number) {
+    case 0: return read((int)a0, (void *)(uintptr_t)a1, (size_t)a2);
+    case 1: return write((int)a0, (const void *)(uintptr_t)a1, (size_t)a2);
+    case 2: return flock((int)a0, (int)a1);
+    default: return fcntl((int)a0, (int)a1, (void *)(uintptr_t)a2);
+    }
+#endif
+}
+
+#ifdef __linux__
+enum { WAIT_READ = SYS_read, WAIT_WRITE = SYS_write, WAIT_FLOCK = SYS_flock, WAIT_FCNTL = SYS_fcntl };
+#else
+enum { WAIT_READ, WAIT_WRITE, WAIT_FLOCK, WAIT_FCNTL };
+#endif
+
 static int64_t file_read(void *object, void *buffer, size_t length, unsigned open_flags) {
     (void)open_flags;
     HostFile *file = object;
     block_begin(file);
-    ssize_t count = read(file->fd, buffer, length);
+    ssize_t count = waiting_call(WAIT_READ, (uint64_t)file->fd, (uint64_t)(uintptr_t)buffer, length);
     int64_t result = result_of(count);
     block_end(file);
     return result;
@@ -65,7 +99,7 @@ static int64_t file_write(void *object, const void *buffer, size_t length, unsig
     (void)open_flags;
     HostFile *file = object;
     block_begin(file);
-    ssize_t count = write(file->fd, buffer, length);
+    ssize_t count = waiting_call(WAIT_WRITE, (uint64_t)file->fd, (uint64_t)(uintptr_t)buffer, length);
     int64_t result = result_of(count);
     block_end(file);
     return result;
@@ -73,6 +107,17 @@ static int64_t file_write(void *object, const void *buffer, size_t length, unsig
 
 static int64_t file_pread(void *object, void *buffer, size_t length, int64_t offset) {
     return result_of(pread(((HostFile *)object)->fd, buffer, length, (off_t)offset));
+}
+
+// The page cache's pages, copy-on-write, of which the loader touches only those it reads: an
+// ELF file's headers, segments and symbols, not its debugging sections.
+static const unsigned char *file_view(void *object, size_t size) {
+    void *view = mmap(NULL, size, PROT_READ, MAP_PRIVATE, ((HostFile *)object)->fd, 0);
+    return view == MAP_FAILED ? NULL : view;
+}
+
+static void file_unview(const unsigned char *view, size_t size) {
+    munmap((void *)view, size);
 }
 
 static int64_t file_pwrite(void *object, const void *buffer, size_t length, int64_t offset) {
@@ -203,14 +248,30 @@ static int file_set_flags(void *object, unsigned open_flags) {
 
 static KernelTimespec timespec_of(time_t sec, long nsec) { return (KernelTimespec){(int64_t)sec, nsec}; }
 
+// The worker's host user and group, which never change while it runs: asked once, not with every
+// stat. A race between two first callers writes the same values.
+static uid_t host_uid(void) {
+    static _Atomic long known = -1;
+    long uid = known;
+    if (uid < 0) known = uid = (long)getuid();
+    return (uid_t)uid;
+}
+
+static gid_t host_gid(void) {
+    static _Atomic long known = -1;
+    long gid = known;
+    if (gid < 0) known = gid = (long)getgid();
+    return (gid_t)gid;
+}
+
 void host_stat_to_kernel(const struct stat *host, KernelStat *out) {
     *out = (KernelStat){
         .dev = (uint64_t)host->st_dev,
         .ino = (uint64_t)host->st_ino,
         .nlink = (uint64_t)host->st_nlink,
         .mode = (uint32_t)host->st_mode,
-        .uid = host->st_uid == getuid() ? kernel_identity()->uid : 0,
-        .gid = host->st_gid == getgid() ? kernel_identity()->gid : 0,
+        .uid = host->st_uid == host_uid() ? kernel_identity()->uid : 0,
+        .gid = host->st_gid == host_gid() ? kernel_identity()->gid : 0,
         .rdev = (uint64_t)host->st_rdev,
         .size = (int64_t)host->st_size,
         .blksize = (int64_t)host->st_blksize,
@@ -351,11 +412,50 @@ static int write_owner(const OwnerName *file, const KernelOwner *owner) {
 
 static int keeps_owner(mode_t mode) { return S_ISREG(mode) || S_ISDIR(mode); }
 
+#if defined(__linux__) && defined(__x86_64__)
+// getxattrat(2) (Linux 6.13): the attribute of `name` in `dir` in one call, where the path through
+// /proc/self/fd costs a walk of procfs as well. Returns the attribute's size, or -1 with errno;
+// ENOSYS once, on an older host, and the caller takes the other way from then on.
+enum { SYS_GETXATTRAT = 464 };
+static ssize_t getxattr_at(int dir, const char *name, int nofollow, void *value, size_t size) {
+    static _Atomic int missing;
+    if (missing) {
+        errno = ENOSYS;
+        return -1;
+    }
+    struct {
+        uint64_t value;
+        uint32_t size, flags;
+    } arguments = {(uint64_t)(uintptr_t)value, (uint32_t)size, 0};
+    int itself = !strcmp(name, ".");
+    unsigned flags = (itself ? AT_EMPTY_PATH : 0) | (nofollow && !itself ? AT_SYMLINK_NOFOLLOW : 0);
+    long result = syscall(SYS_GETXATTRAT, dir, itself ? "" : name, flags, KERNEL_OWNER_XATTR, &arguments,
+                          sizeof(arguments));
+    if (result < 0 && (errno == ENOSYS || errno == EINVAL || errno == EBADF)) {
+        if (errno == ENOSYS) missing = 1;
+        errno = ENOSYS; // EBADF: an O_PATH descriptor this host does not take; the path way does
+    }
+    return result;
+}
+#endif
+
 void host_owner_apply_at(int dir, const char *name, int nofollow, KernelStat *status) {
     OwnerName file;
     KernelOwner owner;
-    if (keeps_owner((mode_t)status->mode) && !owner_name(dir, name, nofollow, &file) && read_owner(&file, &owner) > 0)
-        kernel_owner_apply(status, &owner);
+    if (!keeps_owner((mode_t)status->mode)) return;
+#if defined(__linux__) && defined(__x86_64__)
+    if (!owner_unsupported()) {
+        unsigned char bytes[KERNEL_OWNER_SIZE];
+        ssize_t size = getxattr_at(dir, name, nofollow, bytes, sizeof(bytes));
+        if (size >= 0) {
+            if (!kernel_owner_decode(bytes, (size_t)size, &owner)) kernel_owner_apply(status, &owner);
+            return;
+        }
+        if (errno != ENOSYS && errno != EACCES) return; // none, or none to be had
+        // Otherwise (EACCES, which lends a permission, or no such call) the path way below.
+    }
+#endif
+    if (!owner_name(dir, name, nofollow, &file) && read_owner(&file, &owner) > 0) kernel_owner_apply(status, &owner);
 }
 
 int host_owner_chown_at(int dir, const char *name, int nofollow, uint32_t uid, uint32_t gid, uint32_t mode) {
@@ -467,7 +567,8 @@ static int file_flock(void *object, int operation) {
     int waits = kind != LINUX_LOCK_UN && !(operation & LINUX_LOCK_NB);
     if (waits && !may_wait()) return -LINUX_EINTR;
     if (waits) block_begin(file);
-    int result = (int)result_of(flock(file->fd, host));
+    int result = (int)result_of(waits ? waiting_call(WAIT_FLOCK, (uint64_t)file->fd, (uint64_t)host, 0)
+                                      : flock(file->fd, host));
     if (waits) block_end(file);
     return result;
 }
@@ -500,7 +601,9 @@ static int file_lock(void *object, int command, void *argument) {
     int waits = command == LINUX_F_SETLKW || command == LINUX_F_OFD_SETLKW;
     if (waits && !may_wait()) return -LINUX_EINTR;
     if (waits) block_begin(file);
-    int result = (int)result_of(fcntl(file->fd, host_command, &host));
+    int result = (int)result_of(waits ? waiting_call(WAIT_FCNTL, (uint64_t)file->fd, (uint64_t)host_command,
+                                                     (uint64_t)(uintptr_t)&host)
+                                      : fcntl(file->fd, host_command, &host));
     if (waits) block_end(file);
     if (!result && (command == LINUX_F_GETLK || command == LINUX_F_OFD_GETLK)) {
         *request = (LinuxFlock){
@@ -683,6 +786,8 @@ const KernelFileOps host_file_ops = {
     .flock = file_flock,
     .lock = file_lock,
     .describe = file_describe,
+    .view = file_view,
+    .unview = file_unview,
     .close = file_close,
 };
 

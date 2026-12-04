@@ -340,8 +340,13 @@ int kernel_ptable_set_host(KernelProcessTable *table, int32_t id, int64_t host, 
         // A process's parent and its first thread both tell its host (kernel_clone_task,
         // kernel_process_forked), in either order: the parent's word, which has no host thread,
         // keeps the thread's.
-        if (host && host != record->host) record->host_thread = host_thread;
-        else if (host_thread) record->host_thread = host_thread;
+        // A vfork child that gets a host process of its own no longer runs on its parent's.
+        if (host && host != record->host) {
+            record->host_thread = host_thread;
+            record->flags &= (uint8_t)~KERNEL_PID_VFORK;
+        } else if (host_thread) {
+            record->host_thread = host_thread;
+        }
         if (host) record->host = host;
         else host = record->host;
         record->flags &= (uint8_t)~KERNEL_PID_HOST_GONE;
@@ -523,7 +528,8 @@ void kernel_ptable_hangup(KernelProcessTable *table, uint32_t terminal) {
 static void signal_group(KernelProcessTable *table, int32_t pgid, int signal) {
     if (!table->host || !table->host->signal || pgid <= 0) return;
     for (unsigned next = 0; next < KERNEL_PID_SLOTS;) {
-        int64_t hosts[SIGNAL_BATCH];
+        // Each member's host process, and for a vfork child the host thread it runs on there.
+        int64_t hosts[SIGNAL_BATCH], threads[SIGNAL_BATCH];
         unsigned count = 0;
         lock(table);
         for (; next < KERNEL_PID_SLOTS && count < SIGNAL_BATCH; ++next) {
@@ -532,10 +538,12 @@ static void signal_group(KernelProcessTable *table, int32_t pgid, int signal) {
                 record->kind != KERNEL_PID_PROCESS || record->pgid != pgid || !record->host ||
                 (record->flags & KERNEL_PID_HOST_GONE))
                 continue;
+            threads[count] = record->flags & KERNEL_PID_VFORK ? record->host_thread : 0;
             hosts[count++] = record->host;
         }
         unlock(table);
-        for (unsigned index = 0; index < count; ++index) table->host->signal(table->context, hosts[index], signal);
+        for (unsigned index = 0; index < count; ++index)
+            table->host->signal(table->context, hosts[index], threads[index], signal);
     }
 }
 
@@ -585,6 +593,23 @@ int kernel_ptable_in_foreground(const KernelProcessTable *table, int32_t pid, ui
                    __atomic_load_n(&bound->foreground, __ATOMIC_RELAXED) == pgid;
     }
     return 0;
+}
+
+int kernel_ptable_foreground_vfork(const KernelProcessTable *table, int64_t host, uint32_t terminal, int64_t *threads,
+                                   int max) {
+    int count = 0;
+    for (unsigned index = 0; table && terminal && host && index < KERNEL_PID_SLOTS && count < max; ++index) {
+        const KernelPidRecord *record = &table->records->records[index];
+        if (__atomic_load_n(&record->state, __ATOMIC_RELAXED) != KERNEL_PID_RUNNING ||
+            __atomic_load_n(&record->kind, __ATOMIC_RELAXED) != KERNEL_PID_PROCESS ||
+            !(__atomic_load_n(&record->flags, __ATOMIC_RELAXED) & KERNEL_PID_VFORK) ||
+            __atomic_load_n(&record->host, __ATOMIC_RELAXED) != host)
+            continue;
+        int64_t thread = __atomic_load_n(&record->host_thread, __ATOMIC_RELAXED);
+        if (thread && kernel_ptable_in_foreground(table, __atomic_load_n(&record->id, __ATOMIC_RELAXED), terminal))
+            threads[count++] = thread;
+    }
+    return count;
 }
 
 // ---- Exit and reparenting -----------------------------------------------------------------------
@@ -679,17 +704,18 @@ int32_t kernel_ptable_host_exited(KernelProcessTable *table, int64_t host, int32
     return found;
 }
 
-void kernel_ptable_stopping(KernelProcessTable *table, int32_t pid, int signal) {
-    KernelPidRecord *process = table ? peek_process(table->records, pid) : NULL;
-    if (process) __atomic_store_n(&process->stop_signal, (uint32_t)signal, __ATOMIC_RELEASE);
+int kernel_ptable_stop_signal(KernelProcessTable *table, int32_t pid) {
+    lock(table);
+    const KernelPidRecord *process = live_process(table->records, pid);
+    int signal = process && process->state == KERNEL_PID_STOPPED ? (process->status >> 8) & 0xff : 0;
+    unlock(table);
+    return signal;
 }
 
-int kernel_ptable_stopped(KernelProcessTable *table, int32_t pid, int signal) {
+void kernel_ptable_stopped(KernelProcessTable *table, int32_t pid, int signal) {
     Notices notices = {.count = 0};
     lock(table);
     KernelPidRecord *process = live_process(table->records, pid);
-    uint32_t own = process ? __atomic_exchange_n(&process->stop_signal, 0, __ATOMIC_ACQ_REL) : 0;
-    if (process && signal && own) signal = (int)own;
     if (process && signal) {
         process->state = KERNEL_PID_STOPPED;
         process->status = (signal << 8) | 0x7f;
@@ -703,7 +729,6 @@ int kernel_ptable_stopped(KernelProcessTable *table, int32_t pid, int signal) {
     }
     unlock(table);
     deliver(table, &notices);
-    return signal;
 }
 
 int kernel_ptable_flag(KernelProcessTable *table, int32_t pid, unsigned flag, int set) {
@@ -880,7 +905,8 @@ static KernelSignalTarget target_of(KernelPidTable *records, const KernelPidReco
                                 .zombie = record->state == KERNEL_PID_ZOMBIE ||
                                           (record->flags & KERNEL_PID_HOST_GONE),
                                 .uid = record->cred.uid, .suid = record->cred.suid,
-                                .sid = process ? process->sid : 0, .tgid = process ? process->id : record->id};
+                                .sid = process ? process->sid : 0, .tgid = process ? process->id : record->id,
+                                .vfork = record->kind == KERNEL_PID_PROCESS && (record->flags & KERNEL_PID_VFORK)};
 }
 
 int kernel_ptable_kill_targets(KernelProcessTable *table, int32_t caller_id, int32_t pid, KernelSignalTarget *out,

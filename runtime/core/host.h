@@ -27,6 +27,13 @@ typedef struct HostThread {
     // (kernel_signal_deliver). Returns at once. Async-signal-safe. Optional: without it, a thread
     // takes its signals when its current system call ends.
     void (*interrupt)(struct KernelTask *task);
+    // Optional. Makes the host system call `number` (the host's own numbering) with `args` for
+    // `task`, the calling thread, so that an interrupt (above) ends it with EINTR wherever it
+    // comes: while it sleeps, or before it has begun to. Returns what the call returns, a
+    // negative host errno for a failure. Without it, a host call that may sleep for long (a read
+    // of a pipe) is made as it is, and an interrupt that comes just before it starts to sleep is
+    // not seen until it returns by itself.
+    long (*host_call)(struct KernelTask *task, long number, const uint64_t args[6]);
 } HostThread;
 
 typedef enum {
@@ -37,8 +44,14 @@ typedef enum {
 // Who a signal the guest sends goes to: a process (kill, rt_sigqueueinfo: the target is a pid,
 // 0 for the sender's process group, -1 for every process it may signal, or a negated process
 // group) or a thread (tkill, tgkill, rt_tgsigqueueinfo: the target is a tid, in thread group
-// `group` unless that is 0).
-typedef enum { HOST_SIGNAL_PROCESS, HOST_SIGNAL_THREAD } HostSignalTarget;
+// `group` unless that is 0). A thread is the host process's own thread, whatever process it runs:
+// one that runs a vfork child keeps a signal for itself as its host process's thread until it is
+// back (core/vfork.h, kernel_vfork_thread_pending). A process that is a vfork child running on a
+// thread of its parent's host process is reached at that thread, as the process it runs
+// (HOST_SIGNAL_VFORK, and HOST_SIGNAL_VFORK_THREAD for the child's one thread: host thread
+// `target` of host process `group`); a signal for it that finds the thread back as its parent's
+// is dropped, the child being gone from there.
+typedef enum { HOST_SIGNAL_PROCESS, HOST_SIGNAL_THREAD, HOST_SIGNAL_VFORK, HOST_SIGNAL_VFORK_THREAD } HostSignalTarget;
 
 typedef struct HostProc {
     // What becomes of signal `signal` when the host delivers it to this process, from another
@@ -55,8 +68,16 @@ typedef struct HostProc {
                            const LinuxSignalfdSiginfo *info);
     // Carries out the default action of `signal` on this process: ends it as killed by the
     // signal (with a core dump where that is the action), or stops it until it is continued, and
-    // then returns.
+    // then returns. Never a stop signal on a host with `job_stopped`.
     void (*default_action)(int signal);
+    // Optional. A host that has it leaves stops to the kernel (core/sys_signal.c, "Stops"): the
+    // process's threads park at their safe points, holding no lock, until SIGCONT, and no host
+    // stop ever lands on a worker inside a critical section. The kernel calls it as the process
+    // stops by `signal`, and with 0 as it is continued, for the host's own job control; it returns
+    // at once. Such a host must never stop a worker for the guest: a guest's SIGSTOP crosses
+    // workers as a signal the receiver catches (HostProc.send_signal), and SIGCONT is caught
+    // whatever the guest's disposition (HostProc.route_signal is told to catch it).
+    void (*job_stopped)(int signal);
 } HostProc;
 
 // Signal-driven I/O (core/fasync.h).

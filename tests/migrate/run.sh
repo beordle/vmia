@@ -89,7 +89,7 @@ freeze_linux() { # name ready [VAR=VALUE...] worker arguments...
     shift 2
     # A run.out left by an earlier run must not answer wait_line before this guest starts.
     rm -f "$out/$name.snap" "$out/$name.ctl" "$out/$name-run.out" "$out/$name-run.err"
-    env ELFRUN_ENGINE=shadow ELFRUN_CPU="$cpu" ELFRUN_CONTROL="$out/$name.ctl" "$@" \
+    env ELFRUN_CPU="$cpu" ELFRUN_CONTROL="$out/$name.ctl" "$@" \
         >"$out/$name-run.out" 2>"$out/$name-run.err" </dev/null &
     guest=$!
     wait_line "$out/$name-run.out" "$ready" &&

@@ -38,6 +38,15 @@ int64_t kernel_sigprocmask(KernelTask *task, uint64_t how, uint64_t set, uint64_
 
 // Sets the thread's mask, leaving out what cannot be blocked; returns the one it replaces.
 uint64_t kernel_signal_swap_mask(KernelTask *task, uint64_t mask);
+// The temporary mask of a wait that takes one (ppoll, pselect6, epoll_pwait), as Linux's
+// set_user_sigmask: in force from kernel_signal_wait_mask_begin to the end of the call. With
+// kernel_signal_wait_mask_end the thread's own comes back at once unless the call failed with
+// EINTR; then it stays in force until the signals it let in are delivered (kernel_syscall_exit),
+// whose handlers' frames hold the thread's own (restore_saved_sigmask_unless). Given back at once,
+// a signal the wait let in would stay pending and blocked, and the next wait would end at once
+// for it again: GNU make's jobserver loop (pselect6 with SIGCHLD let in) spun so.
+void kernel_signal_wait_mask_begin(KernelTask *task, uint64_t mask);
+void kernel_signal_wait_mask_end(KernelTask *task, int64_t result);
 
 // The disposition of `signal` (1..64).
 static inline LinuxSigAction *kernel_signal_action(KernelProcess *process, int signal) {
@@ -59,8 +68,11 @@ void kernel_signal_route_all(KernelProcess *process);
 // its default action; otherwise it is pending, the threads waiting for signals wake, and the
 // thread that is to take it is interrupted (HostThread.interrupt). A process-directed signal that
 // `task` blocks is passed on: `task` is interrupted, and when it delivers its own signals it
-// interrupts a thread that does not block it, as Linux's complete_signal picks one. 0, or
-// -EAGAIN when a queued signal finds no room. Async-signal-safe: the host's signal handlers call it.
+// interrupts a thread that does not block it, as Linux's complete_signal picks one. A signal for
+// thread `task` as a thread of `process` while it runs a vfork child of that process waits until
+// the thread is back (core/vfork.h). One that would end a vfork child waits for its thread to
+// deliver it, which ends the child alone. 0, or -EAGAIN when a queued signal finds no room.
+// Async-signal-safe: the host's signal handlers call it.
 int kernel_signal_post(KernelProcess *process, KernelTask *task, HostSignalTarget to, const LinuxSignalfdSiginfo *info);
 // The process is shown `model` (abi/cpu_model.h): its signal frames are laid out as on that CPU
 // (abi/signal_layout.h). Workers call it when they choose the model, and a snapshot's restore with
@@ -75,7 +87,10 @@ uint64_t kernel_signal_deliverable(const KernelTask *task);
 // restarted or made to fail with EINTR where a signal interrupted it, and the deliverable
 // signals delivered: default actions carried out by the host, handlers entered. The host calls
 // it last, once its own part of the call is done, and then lets go of the call's locks
-// (kernel_lock_release); when it delivers, it adds the SIGNAL class's locks to them first.
+// (kernel_lock_release); when it delivers, it adds the SIGNAL class's locks to them first. The
+// same goes for kernel_signal_deliver and kernel_signal_fault: a default action that ends a vfork
+// child the thread runs ends the delivery, and the host then ends the child and joins it
+// (core/vfork.h, kernel_vfork_killed).
 void kernel_syscall_exit(KernelTask *task, uint64_t number, int64_t result);
 // The same delivery where guest code was interrupted between two instructions, with no system
 // call ending (an engine that stops guest code for a host signal): the registers in task->regs.

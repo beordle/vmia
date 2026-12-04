@@ -4,9 +4,11 @@ suite.py's own cases use the launch helpers (clean_environment, run, CrossOver, 
 the external suites (tests/external/matrix.py) use the Backend classes, one per matrix backend:
 
   linux-native   the ELF itself, on the host kernel: the oracle
-  linux-worker   runtime/linux/ (ELFRUN_ENGINE aot or shadow, ELFRUN_CPU), as tests/linux/run.sh runs it
-  windows-wine   the engine-test build of windows/build_x86_64.sh under wine (--engine aot or
-                 shadow, --cpu), as runtime/tools/wine_smoke.sh runs it
+  linux-worker   runtime/linux/ (ELFRUN_ENGINE, ELFRUN_CPU), as tests/linux/run.sh runs it
+  windows-wine   the engine-test build of windows/build_x86_64.sh under wine (--engine, --cpu), as
+                 runtime/tools/wine_smoke.sh runs it
+
+shadow is the one engine either worker has; the cell names it so that another can join.
 
 A matrix cell is <arch>-<backend>[-<engine>][@<cpu>] (tests/external/README.md, section 4).
 """
@@ -209,7 +211,7 @@ class LinuxNative(Backend):
 
 class LinuxWorker(Backend):
     name = 'linux-worker'
-    engines = ('aot', 'shadow')
+    engines = ('shadow',)
     cpus = CPU_BASELINES
     arches = ('x86_64',)
 
@@ -217,15 +219,9 @@ class LinuxWorker(Backend):
         out = self._build_once('linux-worker', runtime_digest(), ['sh', str(RUNTIME / 'linux/build.sh'), '{out}'])
         (root / 'runner').mkdir(exist_ok=True)
         shutil.copy2(out / 'elfrun-linux', root / 'runner/elfrun-linux')
-        # Translations are cached per cell, in a directory the guest's user owns.
-        cache = root / 'cache' / self.cell.id
-        cache.mkdir(parents=True, exist_ok=True)
-        if self.user() is not None:
-            os.chown(cache, self.user(), self.user())
 
     def launch(self, root, invocation):
-        env = dict(invocation.env) | {'ELFRUN_ENGINE': self.cell.engine,
-                                      'ELFRUN_CACHE_DIR': str(root / 'cache' / self.cell.id)}
+        env = dict(invocation.env) | {'ELFRUN_ENGINE': self.cell.engine}
         if self.cell.cpu != 'host':
             env['ELFRUN_CPU'] = self.cell.cpu
         return Launch([str(root / 'runner/elfrun-linux'), *invocation.argv], env, self.user())
@@ -238,7 +234,7 @@ def windows_path(path):
 
 class WindowsWine(Backend):
     name = 'windows-wine'
-    engines = ('aot', 'shadow')
+    engines = ('shadow',)
     cpus = CPU_BASELINES
     arches = ('x86_64',)
     timeout_multiplier = 4
@@ -256,8 +252,6 @@ class WindowsWine(Backend):
                                 '--engine-test'])
         self.executable = out / 'elfrun-engine-test.exe'
         self.prefix = os.environ.get('WINEPREFIX') or str(self.work / 'wineprefix')
-        # aot keeps its translations per cell, as on the Linux worker.
-        (root / 'cache' / self.cell.id).mkdir(parents=True, exist_ok=True)
 
     def guest_root(self, root):
         return self.GUEST_ROOT
@@ -278,7 +272,7 @@ class WindowsWine(Backend):
         argv += ['--mount', f'{self.GUEST_ROOT}={windows_path(root)}', '--argv0', program,
                  windows_path(host_program), *invocation.argv[1:]]
         env = {'HOME': os.environ.get('HOME', '/root'), 'PATH': '/usr/bin:/bin', 'WINEPREFIX': self.prefix,
-               'WINEDEBUG': '-all', 'ELFRUN_CACHE_DIR': windows_path(root / 'cache' / self.cell.id)}
+               'WINEDEBUG': '-all'}
         return Launch(argv, env, None)
 
 

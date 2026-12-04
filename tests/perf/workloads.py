@@ -28,7 +28,7 @@ QEMU_NO_EXEC = 'n/a: QEMU user mode does not follow execve (the new program woul
 @dataclass
 class Case:
     name: str
-    root: str               # 'bench', 'alpine' or 'host'
+    root: str               # 'bench', 'alpine', 'host' or 'overlay'
     argv: list
     timing: str
     unit: str
@@ -102,6 +102,9 @@ CASES = [
     micro('io.read', throughput=True),
     micro('io.small-files', unit='ns/file'),
     micro('io.walk', unit='ns/entry'),
+    # The same walk with an overlay as the root: path resolution through its layers.
+    Case('io.walk-overlay', 'overlay', [f'{RUN}/micro', '-b', '{budget}', '-d', WORK, '-x', f'{RUN}/hello', 'io.walk'],
+         'self', 'ns/entry', key='io.walk'),
     # Network
     micro('net.tcp-connect', pin='pair'),
     micro('net.tcp-latency', pin='pair'),

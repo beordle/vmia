@@ -12,13 +12,13 @@
 #include "../core/program.h"
 
 typedef struct {
-    KernelProgram program;    // prepared by kernel_program_prepare (core/program.h)
-    GuestCodeImage images[3]; // after install: what LinuxProgram.images points to
+    KernelProgram program; // prepared by kernel_program_prepare (core/program.h)
 } LinuxPreparedProgram;
 
 // Maps the prepared program into `space`, which holds no guest mappings, and builds the initial
 // stack, whose auxiliary vector describes the guest's CPU with `cpu`. Returns 0 with `out` ready
-// for LinuxEngine.enter, or a negative Linux errno, after which the space is in no state to run.
+// for LinuxEngine.enter, and the files' contents released (kernel_program_loaded), or a negative
+// Linux errno, after which the space is in no state to run.
 int linux_program_install(LinuxAddressSpace *space, LinuxPreparedProgram *prepared, const GuestCpuAux *cpu,
                           LinuxProgram *out);
 

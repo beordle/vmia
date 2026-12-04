@@ -6,6 +6,7 @@
 // strings it starts with. The host loads the ELF file and replaces the process image.
 
 #include "fs.h"
+#include "sys_file.h"
 #include "guest.h"
 
 typedef struct {
@@ -13,8 +14,8 @@ typedef struct {
     // runs (a script's interpreter), for /proc/self/exe.
     char path[KERNEL_PATH_MAX];
     char program[KERNEL_PATH_MAX];
-    unsigned char *data; // the ELF file
-    size_t size;
+    // The ELF file's contents, until the host has loaded it (kernel_program_loaded).
+    KernelFileBytes contents;
     GuestFileDescription *file; // the ELF file open, with a reference
     size_t argc, envc;
     char **argv, **envp; // NULL-terminated, each string malloc'ed

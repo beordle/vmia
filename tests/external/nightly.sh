@@ -1,7 +1,7 @@
 #!/bin/sh
 # The full compatibility matrix (tests/external/README.md, section 6): every external suite, every
-# case, on x86-64 linux-native (the oracle), the Linux worker (aot, shadow, and aot with the
-# x86-64-v2 baseline) and, where wine is present, the Windows x64 worker under wine; and the aarch64
+# case, on x86-64 linux-native (the oracle), the Linux worker (with the host's CPU features and
+# with the x86-64-v2 baseline) and, where wine is present, the Windows x64 worker under wine; and the aarch64
 # builds. Needs an x86-64 Linux host.
 #
 #   sh tests/external/nightly.sh OUT
@@ -26,8 +26,7 @@ out=$(CDPATH= cd -- "$1" && pwd)
 zig=${ZIG:-zig}
 jobs=${JOBS:-$(getconf _NPROCESSORS_ONLN)}
 
-set -- --cell x86_64-linux-native --cell x86_64-linux-worker-aot --cell x86_64-linux-worker-shadow \
-    --cell x86_64-linux-worker-aot@x86-64-v2
+set -- --cell x86_64-linux-native --cell x86_64-linux-worker-shadow --cell x86_64-linux-worker-shadow@x86-64-v2
 if command -v "${WINE:-wine}" >/dev/null 2>&1; then
     set -- "$@" --cell x86_64-windows-wine-shadow
 else

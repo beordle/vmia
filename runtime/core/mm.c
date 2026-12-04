@@ -7,7 +7,7 @@
 
 // Linux's values, the same on x86-64 and aarch64 except MAP_32BIT, which only x86-64 has.
 enum {
-    PROT_MASK = 7, PROT_EXEC = 4,
+    PROT_MASK = 7,
     MAP_SHARED = 0x01, MAP_PRIVATE = 0x02, MAP_SHARED_VALIDATE = 0x03, MAP_TYPE = 0x0f,
     MAP_FIXED = 0x10, MAP_ANONYMOUS = 0x20, MAP_32BIT = 0x40, MAP_LOCKED = 0x2000, MAP_FIXED_NOREPLACE = 0x100000,
     MADV_DONTNEED = 4, MADV_FREE = 8, MADV_REMOVE = 9, MADV_COLLAPSE = 25, MADV_DONTNEED_LOCKED = 24,
@@ -275,9 +275,7 @@ static unsigned guest_permissions(uint64_t protection) {
            (protection & 4 ? GUEST_EXEC : 0);
 }
 
-// What the host mapping must allow for `permissions`. The engine runs guest code only from its
-// translations, so guest code is data to the host and is never host-executable (exec_hooks.h).
-static unsigned host_access(unsigned permissions) {
+unsigned mm_host_access(unsigned permissions) {
     return permissions & (GUEST_READ | GUEST_WRITE);
 }
 
@@ -366,12 +364,11 @@ int64_t mm_place(const MmSpace *space, uint64_t start, uint64_t size, unsigned p
     } else {
         arena_of(space, &low, &high);
     }
-    int64_t address = place(space, start, low, high, size, alignment, 0, host_access(permissions), 0, NULL, 0);
+    int64_t address = place(space, start, low, high, size, alignment, 0, mm_host_access(permissions), 0, NULL, 0);
     return address < 0 ? address : record_new(space, (uint64_t)address, size, permissions);
 }
 
-// mmap(2) itself; mm_map adds announcing an image's code.
-static int64_t map_memory(const MmSpace *space, const uint64_t args[6], const MmSource *source) {
+int64_t mm_map(const MmSpace *space, const uint64_t args[6], const MmSource *source) {
     uint64_t start = args[0], length = args[1], protection = args[2], flags = args[3], offset = args[5];
     GuestMemory *memory = space->memory;
     uint64_t mask = page_mask(space);
@@ -392,7 +389,7 @@ static int64_t map_memory(const MmSpace *space, const uint64_t args[6], const Mm
     }
     unsigned permissions = guest_permissions(protection) | (anonymous ? GUEST_ANONYMOUS : 0) |
                            (type == MAP_PRIVATE ? 0 : GUEST_SHARED) | (flags & MAP_LOCKED ? GUEST_LOCKED : 0);
-    unsigned access = host_access(permissions);
+    unsigned access = mm_host_access(permissions);
     unsigned host_flags = type == MAP_PRIVATE ? 0 : MM_SHARED;
     // A shared mapping of a memory object is recorded with it, for a snapshot to map it again.
     uint64_t object = type != MAP_PRIVATE && source ? source->object : 0;
@@ -422,41 +419,6 @@ static int64_t map_memory(const MmSpace *space, const uint64_t args[6], const Mm
     // A new view of a shared object can write code the engine translated from another view.
     if (permissions & GUEST_SHARED) exec_invalidate((uint64_t)address, (size_t)size);
     return record_object(space, (uint64_t)address, size, permissions, object, offset);
-}
-
-static int64_t read_source(void *context, void *buffer, size_t size, uint64_t offset) {
-    const MmSource *source = context;
-    if (source->contents) {
-        if (offset >= source->length) return 0;
-        if (size > source->length - offset) size = (size_t)(source->length - offset);
-        memcpy(buffer, (const unsigned char *)source->contents + offset, size);
-        return (int64_t)size;
-    }
-    const GuestFdResource *file = source->file;
-    if (!file || !file->ops || !file->ops->pread || offset > INT64_MAX) return -LINUX_EINVAL;
-    return file->ops->pread(file->metadata, buffer, size, (int64_t)offset);
-}
-
-// The new private executable file mapping [start, start + size) from `offset`: when it is an ELF
-// image's code, the engine hears of it (ExecHooks.image_mapped).
-static void announce_code(const MmSpace *space, uint64_t start, uint64_t size, const MmSource *source,
-                          uint64_t offset) {
-    const ExecHooks *hooks = exec_hooks();
-    if (!hooks->image_mapped || (!source->contents && !source->file)) return;
-    const ElfReader file = {read_source, (void *)source};
-    GuestCodeImage image;
-    if (!elf_mapped_code(&file, hooks->image_machine, start, size, offset, space->memory->page_size, &image)) return;
-    exec_image_mapped(&image);
-    guest_code_image_release(&image);
-}
-
-int64_t mm_map(const MmSpace *space, const uint64_t args[6], const MmSource *source) {
-    int64_t address = map_memory(space, args, source);
-    uint64_t protection = args[2], flags = args[3];
-    if (address >= 0 && source && !(flags & MAP_ANONYMOUS) && (protection & PROT_EXEC) &&
-        (flags & MAP_TYPE) == MAP_PRIVATE)
-        announce_code(space, (uint64_t)address, (args[1] + page_mask(space)) & ~page_mask(space), source, args[5]);
-    return address;
 }
 
 // Unmaps the checked range [start, start + size), which covers the stack wholly or not at all.
@@ -491,7 +453,7 @@ int mm_protect(const MmSpace *space, uint64_t start, uint64_t length, uint64_t p
     if (stack < 0) return -LINUX_EINVAL;
     unsigned permissions = guest_permissions(protection);
     exec_invalidate(start, (size_t)size);
-    int error = space->host->protect(space, start, size, host_access(permissions));
+    int error = space->host->protect(space, start, size, mm_host_access(permissions));
     if (error) return error;
     const unsigned access = GUEST_READ | GUEST_WRITE | GUEST_EXEC;
     if (stack) memory->stack.permissions = (memory->stack.permissions & ~access) | permissions;
@@ -506,7 +468,7 @@ static int64_t relocate(const MmSpace *space, uint64_t old, uint64_t old_size, u
     GuestMemory *memory = space->memory;
     const MmHost *host = space->host;
     int fixed = (flags & LINUX_MREMAP_FIXED) != 0, keep = (flags & LINUX_MREMAP_DONTUNMAP) != 0;
-    unsigned access = host_access(permissions);
+    unsigned access = mm_host_access(permissions);
     uint64_t destination = target, low, high, alignment = alignment_of(space, permissions);
     arena_of(space, &low, &high);
     int error;
@@ -579,7 +541,7 @@ int64_t mm_remap(const MmSpace *space, const uint64_t args[6]) {
         uint64_t tail = old + old_size, grow = new_size - old_size;
         if (in_window(space, tail, grow) && mm_range_free(memory, tail, grow)) {
             error = space->host->move ? space->host->move(space, old, old_size, old, new_size, 0)
-                                      : space->host->map(space, tail, grow, host_access(permissions), 0, NULL, 0);
+                                      : space->host->map(space, tail, grow, mm_host_access(permissions), 0, NULL, 0);
             if (!error) {
                 error = mm_record_map_object(memory, tail, grow, permissions, region.object,
                                              region.object ? region.offset + (tail - region.start.value) : 0);
@@ -677,7 +639,7 @@ uint64_t mm_brk(const MmSpace *space, uint64_t start, uint64_t *brk, uint64_t re
         if (!in_window(space, current_end, size) || !mm_range_free(space->memory, current_end, size))
             return *brk;
         const unsigned permissions = GUEST_READ | GUEST_WRITE | GUEST_ANONYMOUS;
-        if (space->host->map(space, current_end, size, host_access(permissions), 0, NULL, 0) ||
+        if (space->host->map(space, current_end, size, mm_host_access(permissions), 0, NULL, 0) ||
             record_new(space, current_end, size, permissions) < 0)
             return *brk;
     } else if (wanted_end < current_end && unmap_range(space, wanted_end, current_end - wanted_end)) {

@@ -153,9 +153,9 @@ void kernel_process_robust_gone(KernelProcess *process, int64_t host, int64_t ke
 // own groups never change: every guest process stays in its worker's host group and session, which
 // stays the terminal's foreground, so the host stops none of them and the guest's ids never reach
 // it. The host boundary needs no translation of a group or session id, and no host session's
-// rules decide for the guest: a stop the kernel decides is the host's SIGSTOP, which no host drops
-// as it drops SIGTSTP in a host group it sees as orphaned, as every worker's is when the instance
-// runs in a session of its own on the host (kernel_ptable_stopping). A host never makes a
+// rules decide for the guest: a stop is the kernel's own (core/sys_signal.c, "Stops"), which no
+// host drops as it drops SIGTSTP in a host group it sees as orphaned, as every worker's is when
+// the instance runs in a session of its own on the host. A host never makes a
 // terminal the guest opens its own controlling terminal (the Linux worker opens every file
 // O_NOCTTY): which session a terminal controls is the table's alone.
 //

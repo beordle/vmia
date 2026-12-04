@@ -27,8 +27,8 @@
 # X  x86-64 and aarch64 translator (arch/*/) unit tests build and pass (host C compiler; x86-64
 #    Linux host, skipped on other machines); with qemu-aarch64, aarch64 guest code translated by
 #    arch/aarch64/ also runs on several emulated CPUs (zig builds it)
-# L  Linux x86-64 worker builds and runs guest programs with each engine (x86-64 Linux host; zig builds
-#    the guest programs). Skipped on other machines.
+# L  Linux x86-64 worker builds and runs guest programs (x86-64 Linux host; zig builds the guest
+#    programs). Skipped on other machines.
 # S  Windows x64 worker runs the guest smoke test under wine (tools/wine_smoke.sh), with
 #    the failures tests/windows/smoke_expected_failures.txt lists, and the Windows host layer
 #    tests (tests/windows) run under wine. Skipped where wine is missing.
@@ -44,14 +44,14 @@
 #    workers. Needs an x86-64 Linux host; without wine, the Linux worker alone.
 # U  External conformance suites (tests/external): the vendored trees match their UPSTREAM digests,
 #    and the smoke subsets of LTP and gVisor, built with zig, run on x86-64 linux-native (the
-#    oracle), the Linux worker (aot and shadow) and, where wine is present, the Windows x64 worker
+#    oracle), the Linux worker and, where wine is present, the Windows x64 worker
 #    under wine, against the expectation files; the smoke subsets also build for aarch64. Needs an
 #    x86-64 Linux host and python3; skipped on other machines. Builds and the native results are
 #    kept in OUT_DIR/U, so a rerun with the same OUT_DIR is faster. In --full, not the development
 #    level: a cold run builds both suites (minutes). The full matrix (every case of both suites) is
 #    sh tests/external/nightly.sh OUT.
 # P  performance gate (tests/perf/bench.py gate): a fixed subset of the benchmark suite, native
-#    and the Linux worker's engines, each case's ratio to native compared with
+#    and the Linux worker, each case's ratio to native compared with
 #    tests/perf/baseline/linux-x86_64.json; fails above 1.75x the baseline ratio after a retry,
 #    warns above 1.25x. Skipped where L is, and when not root (native cases run in a chroot).
 #    Not in the default set: run it with --only P (tests/perf/README.md says why).
@@ -343,7 +343,7 @@ check_L() {
             pass L
         else
             sed 's/^/    /' "$out/L.log" | tail -n 40
-            fail L "Linux worker engines"
+            fail L "Linux worker guests"
         fi
     fi
 }
@@ -409,7 +409,7 @@ check_U() {
         return 0
     fi
     need_zig U || return 0
-    set -- --cell x86_64-linux-native --cell x86_64-linux-worker-aot --cell x86_64-linux-worker-shadow
+    set -- --cell x86_64-linux-native --cell x86_64-linux-worker-shadow
     if command -v "${WINE:-wine}" >/dev/null 2>&1; then
         set -- "$@" --cell x86_64-windows-wine-shadow
     else

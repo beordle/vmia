@@ -112,6 +112,12 @@ typedef struct KernelFileOps {
     // passthrough open, core/fs/fuse/fusefs.c): what a mapping of the file maps
     // (guest_resource_host_file). Optional: NULL, or NULL returned, when there is none.
     const struct GuestFdResource *(*host_file)(void *obj);
+    // The file's first `size` bytes, read-only, for the loader of execve (kernel_file_load): a
+    // host file maps them, so the loader reads the page cache instead of a copy, and only the
+    // pages it looks at. NULL, or NULL returned: core/ reads the file instead. `unview` ends a
+    // view. Optional.
+    const unsigned char *(*view)(void *obj, size_t size);
+    void (*unview)(const unsigned char *view, size_t size);
     // The host memory object that holds the file's bytes (core/host_memory.h), for a mapping of
     // its first `end` bytes: a handle of it in this process, which stays valid while the open file
     // does (*handle), the object's size (*capacity: what a view of it may cover), and the inode the
@@ -189,8 +195,10 @@ int guest_fd_add_file(GuestFdTable *table, GuestFileDescription *file, unsigned 
 int guest_fd_install_file(GuestFdTable *table, int fd, GuestFileDescription *file, unsigned flags);
 int guest_fd_close(GuestFdTable *table, int fd);
 void guest_fd_close_on_exec(GuestFdTable *table);
-// `copy` gets the descriptors of `table`, each with a reference of its own: what a new process
-// started with vfork has, until it calls execve or exits.
+// The lowest descriptor in use that is `fd` or above; -1 when there is none.
+int guest_fd_next(const GuestFdTable *table, int fd);
+// `copy`, an empty (zeroed) table, gets the descriptors of `table`, each with a reference of its
+// own: what a new process started with vfork has, until it calls execve or exits.
 void guest_fd_table_copy(const GuestFdTable *table, GuestFdTable *copy);
 // Closes every descriptor of `table`.
 void guest_fd_table_close_all(GuestFdTable *table);

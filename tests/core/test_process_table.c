@@ -292,14 +292,15 @@ static void check_terminals(void) {
 
 // What the table's own signals (KernelProcessTableHost.signal) went to, in order.
 static struct {
-    int64_t hosts[16];
+    int64_t hosts[16], threads[16];
     int signals[16];
     unsigned count;
 } sent;
 
-static void record_signal(void *context, int64_t host, int signal) {
+static void record_signal(void *context, int64_t host, int64_t vfork_thread, int signal) {
     (void)context;
-    if (sent.count < 16) sent.hosts[sent.count] = host, sent.signals[sent.count++] = signal;
+    if (sent.count < 16)
+        sent.hosts[sent.count] = host, sent.threads[sent.count] = vfork_thread, sent.signals[sent.count++] = signal;
 }
 
 static const KernelProcessTableHost signalling = {.alive = host_alive, .notify = record_notice, .signal = record_signal};
@@ -333,7 +334,21 @@ static void check_terminal_signals(void) {
     kernel_ptable_signal_foreground(&table, 8, 2); // no session's
     CHECK_EQ(sent.count, 1u);
     CHECK_EQ(sent.hosts[0], 702);
+    CHECK_EQ(sent.threads[0], 0);
     CHECK_EQ(sent.signals[0], 2);
+    // A vfork child of the job runs on thread 7021 of the job's host process (KERNEL_PID_VFORK):
+    // that thread takes the signal for the child, and the host process its own.
+    int32_t vforked = fork_of(&table, foreground);
+    kernel_ptable_set_host(&table, vforked, 702, 7021);
+    kernel_ptable_flag(&table, vforked, KERNEL_PID_VFORK, 1);
+    sent.count = 0;
+    kernel_ptable_signal_foreground(&table, 7, 3);
+    CHECK_EQ(sent.count, 2u);
+    CHECK_EQ(sent.hosts[0], 702);
+    CHECK_EQ(sent.hosts[1], 702);
+    CHECK_EQ(sent.threads[0] + sent.threads[1], 7021);
+    CHECK_EQ(sent.signals[0] + sent.signals[1], 6);
+    kernel_ptable_discard(&table, vforked);
     // The background: the leader's group is orphaned (its parent is in another session); a job
     // whose parent is the leader is not.
     int32_t background = fork_of(&table, leader);

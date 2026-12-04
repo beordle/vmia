@@ -37,6 +37,9 @@ enum { EXIT_BROKER_FAILURE = 125, ANCESTRY_LIMIT = 4096 };
 
 // The channel: the broker's end in the broker, the members' end in every member.
 static int channel = -1;
+// The watch: a pipe that nobody writes, its write end in the broker only, its read end in every
+// member (linux_broker_watch).
+static int watch = -1;
 
 static _Noreturn void fail(const char *message) {
     fprintf(stderr, "elfrun-linux: broker: %s: %s\n", message, strerror(errno));
@@ -47,16 +50,17 @@ static int linux_error(int error) { return error > 0 ? -error : -LINUX_EIO; }
 
 // ---- A member's side ----------------------------------------------------------------------------
 
+// Where the host cannot reopen the watch (no /proc): a thread that waits for the hangup.
 static void *watch_broker(void *argument) {
     (void)argument;
-    struct pollfd broker = {.fd = channel};
+    struct pollfd broker = {.fd = watch};
     while (poll(&broker, 1, -1) < 0 && errno == EINTR) {}
     // The broker is gone, and with it the instance.
     kill(getpid(), SIGKILL);
     return NULL;
 }
 
-void linux_broker_watch(void) {
+static void watch_on_thread(void) {
     sigset_t all, previous;
     sigfillset(&all);
     pthread_sigmask(SIG_SETMASK, &all, &previous);
@@ -74,6 +78,26 @@ void linux_broker_watch(void) {
         errno = error;
         fail("cannot watch the broker");
     }
+}
+
+// The host kernel itself ends the member: the watch's read end signals its owner when the last
+// write end closes (O_ASYNC), and the signal it sends is SIGKILL (F_SETSIG). The owner belongs to
+// the open file description, which a fork child shares with its parent, so each member opens one
+// of its own, through /proc. No thread waits, so a fork child has nothing to start again.
+void linux_broker_watch(void) {
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/self/fd/%d", watch);
+    int own = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (own < 0 || dup3(own, watch, O_CLOEXEC) < 0 || fcntl(watch, F_SETSIG, SIGKILL) ||
+        fcntl(watch, F_SETOWN, getpid()) || fcntl(watch, F_SETFL, O_NONBLOCK | O_ASYNC)) {
+        if (own >= 0) close(own);
+        watch_on_thread();
+        return;
+    }
+    close(own);
+    // The broker may have gone before the watch was armed.
+    struct pollfd broker = {.fd = watch};
+    if (poll(&broker, 1, 0) > 0) kill(getpid(), SIGKILL);
 }
 
 // One request with at most one descriptor each way: 0, or a negative Linux errno.
@@ -269,9 +293,10 @@ static uint64_t time_ns(struct timeval time) {
     return (uint64_t)time.tv_sec * 1000000000 + (uint64_t)time.tv_usec * 1000;
 }
 
-// The instance ends with its first process: every member goes, the members' watch first (the
-// channel closes), then a kill for each one the table knows, in case one cannot run its watch.
+// The instance ends with its first process: every member goes, by its watch first (the watch's
+// write end closes), then a kill for each one the table knows, in case one cannot run its watch.
 static _Noreturn void end_instance(int status) {
+    close(watch);
     close(channel);
     KernelProcessTable *table = &broker.instance.processes;
     int32_t ids[256];
@@ -289,8 +314,7 @@ static _Noreturn void end_instance(int status) {
         after = ids[count - 1] + 1;
     }
     // The instance's processes are all in the broker's host process group (the guest's groups are
-    // the process table's); a process of the engine's that outlives its worker to finish its
-    // translations for the cache leaves it (linux/shadow.c, run_apart), and is not waited for.
+    // the process table's).
     while (waitpid(0, NULL, __WALL) > 0 || errno == EINTR) {}
     if (WIFSIGNALED(status)) {
         int signal = WTERMSIG(status);
@@ -317,18 +341,34 @@ static void reap_children(void) {
         pid_t pid = linux_reap_child(&broker.instance.instance, &status, &usage);
         if (pid <= 0) return;
         if (WIFSTOPPED(status) || WIFCONTINUED(status)) {
-            // The guest's stop signal, which its host stop (SIGSTOP) does not say.
-            int stop = kernel_ptable_stopped(table, kernel_ptable_pid_of_host(table, pid),
-                                             WIFSTOPPED(status) ? WSTOPSIG(status) : 0);
-            // The terminal stopped the instance (^Z): the caller's shell sees its job stop, and
-            // continues the whole group.
-            if (pid == broker.first && (stop == SIGTSTP || stop == SIGTTIN || stop == SIGTTOU)) kill(getpid(), SIGSTOP);
+            // A host stop, from outside the instance (the instance's own stops are the kernel's).
+            kernel_ptable_stopped(table, kernel_ptable_pid_of_host(table, pid), WIFSTOPPED(status) ? WSTOPSIG(status) : 0);
             continue;
         }
         kernel_instance_process_gone(&broker.instance.instance, pid, status, time_ns(usage.ru_utime),
                                      time_ns(usage.ru_stime));
         if (pid == broker.first) end_instance(status);
     }
+}
+
+// Pid 1 stopped by the terminal (^Z, or a background read or write), which its worker tells the
+// broker (SIGCHLD): the broker stops too, as the host stops a job, so that the caller's shell sees
+// its job stop and continues the whole group, pid 1 included. The host drops the SIGTSTP when the
+// broker's group is orphaned, as it would the job's own. Once for each stop of pid 1.
+static void follow_first(void) {
+    static int followed;
+    KernelProcessTable *table = &broker.instance.processes;
+    int32_t first = kernel_ptable_pid_of_host(table, broker.first);
+    int stop = first > 0 ? kernel_ptable_stop_signal(table, first) : 0;
+    if (stop != SIGTSTP && stop != SIGTTIN && stop != SIGTTOU) {
+        followed = 0;
+        return;
+    }
+    if (followed) return;
+    followed = 1;
+    signal(SIGTSTP, SIG_DFL);
+    raise(SIGTSTP);
+    signal(SIGTSTP, SIG_IGN);
 }
 
 static _Noreturn void serve(void) {
@@ -357,6 +397,7 @@ static _Noreturn void serve(void) {
             while (read(signals, &info, sizeof(info)) == (ssize_t)sizeof(info))
                 if (info.ssi_signo != SIGCHLD) kill(broker.first, (int)info.ssi_signo);
             reap_children();
+            follow_first();
         }
     }
 }
@@ -364,6 +405,8 @@ static _Noreturn void serve(void) {
 void linux_broker_start(KernelInstanceShared *shared, const KernelProcessTableHost *table_host) {
     int ends[2];
     if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, ends)) fail("cannot make the channel");
+    int watched[2];
+    if (pipe2(watched, O_CLOEXEC)) fail("cannot make the watch");
     int on = 1;
     if (setsockopt(ends[0], SOL_SOCKET, SO_PASSCRED, &on, sizeof(on))) fail("cannot make the channel");
     if (kernel_local_instance_init(&broker.instance, shared, 1, table_host, kernel_wake_host(), NULL)) {
@@ -384,12 +427,16 @@ void linux_broker_start(KernelInstanceShared *shared, const KernelProcessTableHo
     if (first < 0) fail("cannot start the first process");
     if (!first) {
         close(ends[0]);
+        close(watched[1]);
         channel = ends[1];
+        watch = watched[0];
         linux_broker_watch();
         return;
     }
     close(ends[1]);
+    close(watched[0]);
     channel = ends[0];
+    watch = watched[1];
     broker.first = first;
     if (linux_syscall_filter_install()) fail("cannot install the system call filter");
     serve();

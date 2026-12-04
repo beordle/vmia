@@ -7,7 +7,7 @@
 //                     all held. Without pseudo-terminals (wine) it says so and passes.
 //   tty foreground    on the controlling terminal it was started with (tests/linux/pty_expect.py
 //                     makes one): a foreground job gets the ^C and ^Z typed at it, not this
-//                     process. Prints "ready" before each character it waits for, then "done".
+//                     process, and so does a vfork child in it (a second ^C). Prints "ready" before each character it waits for, then "done".
 //   tty shell SHELL   runs SHELL -i on a pseudo-terminal, as a terminal emulator does: a foreground
 //                     "sleep 100" ends with ^C, and the shell goes on to its next command.
 #define _GNU_SOURCE
@@ -117,6 +117,7 @@ static void reap_all(void) {
 
 enum {
     BAD_ACQUIRE = 1, BAD_INT = 2, BAD_QUIT = 4, BAD_STOP = 8, BAD_CONT = 16, BAD_SHELL = 32, BAD_TTY = 64,
+    BAD_VFORK = 128,
 };
 
 // A job in a group of its own, the terminal's foreground group: it tells `ready` (a pipe) it has
@@ -135,6 +136,60 @@ static pid_t start_job(int terminal, const int ready[2]) {
         if (read_byte(ready[0], 5000) != 'j') job = -1;
     }
     return job;
+}
+
+// A job like start_job's whose process catches SIGINT and vforks: its child, which is in the job's
+// group with the default action, tells `ready` it waits, and waits at most 10 s (exit 99). A ^C
+// typed then ends the child, and the job's handler runs once vfork returns. The job exits with 0
+// when both held: 1 when the child did not die of SIGINT, 2 when the handler did not run.
+static pid_t start_vfork_job(int terminal, const int ready[2]) {
+    pid_t job = fork();
+    if (job == 0) {
+        setpgid(0, 0);
+        catch(SIGINT);
+        pid_t child = vfork();
+        if (child == 0) {
+            signal(SIGINT, SIG_DFL);
+            if (write(ready[1], "j", 1) != 1) _exit(3);
+            for (int waited = 0; waited < 10000; waited += 10) sleep_ms(10);
+            _exit(99);
+        }
+        int status = 0;
+        pid_t got;
+        while ((got = waitpid(child, &status, 0)) < 0 && errno == EINTR) {}
+        int bad = got != child || !WIFSIGNALED(status) || WTERMSIG(status) != SIGINT ? 1 : 0;
+        for (int waited = 0; !caught[SIGINT] && waited < 1000; waited += 10) sleep_ms(10);
+        _exit(bad | (caught[SIGINT] ? 0 : 2));
+    }
+    if (job > 0) {
+        setpgid(job, job);
+        tcsetpgrp(terminal, job);
+        if (read_byte(ready[0], 5000) != 'j') job = -1;
+    }
+    return job;
+}
+
+// Types ^C (through `type`) at a job of start_vfork_job: whether it held.
+static int vfork_job_interrupted(int terminal, const int ready[2], int (*type)(void *), void *context) {
+    pid_t job = start_vfork_job(terminal, ready);
+    int status = 0, ended = job > 0 && type(context) && wait_within(job, &status, 0, 15000);
+    if (job > 0 && !ended) {
+        kill(job, SIGKILL);
+        waitpid(job, NULL, 0);
+    }
+    tcsetpgrp(terminal, getpgrp());
+    return ended && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+static int ask_for_interrupt(void *context) {
+    return write(*(int *)context, "\003", 1) == 1;
+}
+
+static int announce_ready(void *context) {
+    (void)context;
+    printf("ready\n");
+    fflush(stdout);
+    return 1;
 }
 
 // The shell: a session leader that takes the replica `name` by opening it, runs a job for each of
@@ -172,6 +227,8 @@ static _Noreturn void shell(const char *name, int ask, int answer) {
         }
         tcsetpgrp(terminal, getpid());
     }
+    // ^C reaches a vfork child in the foreground group too, not only the process that vforked it.
+    if (!vfork_job_interrupted(terminal, ready, ask_for_interrupt, &ask)) bad |= BAD_VFORK;
     sleep_ms(200); // a signal that went astray has arrived by now
     if (caught[SIGINT] || caught[SIGQUIT] || caught[SIGTSTP]) bad |= BAD_SHELL;
     // /dev/tty is the controlling terminal: what goes to it comes out of the master.
@@ -213,6 +270,7 @@ static void check_foreground_job(void) {
     report("foreground-sigint", !(bad & BAD_INT), "^C did not end the foreground job");
     report("foreground-sigquit", !(bad & BAD_QUIT), "^\\ did not end the foreground job");
     report("foreground-sigtstp", !(bad & (BAD_STOP | BAD_CONT)), "^Z did not stop the job, or SIGCONT did not continue it");
+    report("foreground-vfork", !(bad & BAD_VFORK), "^C did not end a vfork child in the foreground job");
     report("foreground-only", !(bad & BAD_SHELL), "the shell, in the background, got a typed signal");
     report("dev-tty", !(bad & BAD_TTY) && tty_seen, "/dev/tty is not the controlling terminal");
     close(ask[0]), close(answer[0]), close(answer[1]);
@@ -448,6 +506,9 @@ static int foreground(void) {
     }
     report("terminal-sigtstp", stopped, "^Z did not stop the foreground job");
     tcsetpgrp(0, getpgrp());
+    // And ^C reaches a vfork child in the foreground job, not only the process that vforked it.
+    report("terminal-vfork", vfork_job_interrupted(0, ready, announce_ready, NULL),
+           "^C did not end a vfork child in the foreground job");
     sleep_ms(200);
     report("terminal-foreground-only", !caught[SIGINT] && !caught[SIGTSTP], "this process got a typed signal");
     printf("done\n");

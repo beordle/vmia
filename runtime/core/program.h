@@ -14,9 +14,8 @@
 
 typedef struct {
     KernelExec exec;  // the program file, argv and envp (sys_exec.h)
-    ElfImage image;   // planned from exec.data
-    unsigned char *interpreter_data;
-    size_t interpreter_size;
+    ElfImage image;   // planned from exec.contents
+    KernelFileBytes interpreter_contents;
     ElfImage interpreter; // planned when image.interpreter is set
 } KernelProgram;
 
@@ -27,11 +26,10 @@ typedef struct {
 int kernel_program_prepare(KernelFiles *files, GuestMachine machine, KernelProgram *program);
 void kernel_program_release(KernelProgram *program);
 
-// The code images (core/guest.h) of `program` once a host has loaded it: the program with load bias
-// `bias`, then its interpreter, when it has one, with `interpreter_bias`. Returns how many (1 or 2),
-// or a negative Linux errno. Free them with guest_code_image_release.
-int kernel_program_code_images(const KernelProgram *program, uint64_t bias, uint64_t interpreter_bias,
-                               size_t page_size, GuestCodeImage images[2]);
+// The host has loaded `program`: the files' contents go, while what
+// /proc shows of it stays (kernel_program_show). A running process holds no copy of its program
+// file, and its fork children none either.
+void kernel_program_loaded(KernelProgram *program);
 
 // Makes `program` what /proc/self shows: its path, arguments and executable.
 void kernel_program_show(KernelVfs *vfs, const KernelProgram *program);

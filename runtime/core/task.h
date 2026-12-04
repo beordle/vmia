@@ -55,8 +55,16 @@ typedef struct KernelProcess {
     // Its signalfds (core/signalfd.h), which take its signals; a spin lock guards the list.
     struct KernelSignalfd *signalfds;
     _Atomic uint32_t signalfds_lock;
-    // The parents of the vfork child that runs in this process now, innermost first (core/vfork.h).
+    // A vfork child (core/vfork.h): what its thread was as the parent, with the parent's process
+    // (kernel_vfork_start). NULL otherwise.
     struct KernelVfork *vfork;
+    // How many of its threads run a vfork child of their own now (kernel_vfork_start): an execve
+    // of another thread, or a snapshot's freeze, waits for them to be back (they share memory).
+    // Under the locks of the SIGNAL class.
+    unsigned vfork_children;
+    // A vfork child's process runs in its parent's memory, under its parent's locks: these, which
+    // kernel_lock_acquire takes in place of `locks`. NULL otherwise.
+    struct KernelLocks *shared_locks;
     // Its threads, linked through KernelTask.next_task, as far as the host lists them
     // (kernel_task_link): the threads a process-directed signal is passed on to and the ones
     // execve ends. Under the locks of the SIGNAL class (core/kernel_lock.h: `big`, or `files` in
@@ -77,6 +85,17 @@ typedef struct KernelProcess {
     _Atomic uint32_t routes_lock;
     // Set while the host stops every thread for a snapshot (KERNEL_STOP_PARK, kernel_signal_thaw).
     _Atomic uint32_t freezing;
+    // Job control, on a host that leaves stops to the kernel (HostProc.job_stopped;
+    // core/sys_signal.c, "Stops"): the signal the process is stopped by (0 while it runs), set
+    // when a stop is continued until the continue is reported, the SIGCONTs it got so far, and
+    // that count when each stop signal (SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU) was last sent.
+    _Atomic uint32_t job_stop;
+    _Atomic uint32_t job_continued;
+    // The stop signal reported to the process table and the host, once every thread parked (0
+    // while none is): what a continue reports the end of.
+    _Atomic uint32_t stop_reported;
+    _Atomic uint32_t continues;
+    _Atomic uint32_t stop_sent[4];
     // The locks its system calls take (core/kernel_lock.h). Zeroed, they are in
     // KERNEL_LOCKS_HOST mode: the worker locks for itself.
     KernelLocks locks;

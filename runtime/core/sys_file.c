@@ -195,6 +195,11 @@ enum { NO_PARENT = 1 };
 // know here.
 static int stat_parent(const KernelPath *path, KernelStat *out) {
     if (!*path->rest) return NO_PARENT;
+    if (path->has_status && !strchr(path->rest, '/')) {
+        // The walk saw it, as the directory entry cache knows it.
+        *out = path->status;
+        return 0;
+    }
     KernelPath *parent = malloc(sizeof(*parent));
     if (!parent) return -LINUX_ENOMEM;
     *parent = *path;
@@ -356,6 +361,7 @@ static int64_t sys_openat(KernelFiles *files, const GuestMemory *memory, const u
     }
     if (!error) error = open_resolved(&path, kflags, mode, &opened);
     if (!error && creating) stamp_owner(&path, 1, &dir, have_dir);
+    if (!error && (kflags & KOPEN_CREAT)) kernel_path_changed(&path);
     kernel_path_release(&path);
     if (error) return error;
     // An open that conflicts with a lease breaks it, and waits as Linux's do_dentry_open does.
@@ -505,6 +511,7 @@ static int64_t sys_mkdirat(KernelFiles *files, const GuestMemory *memory, const 
                                                       (uint32_t)args[2] & 07777 & ~files->umask)
                                   : -LINUX_EPERM;
     if (!error) stamp_owner(&path, 1, &dir, have_dir);
+    if (!error) kernel_path_changed(&path);
     kernel_path_release(&path);
     return error;
 }
@@ -539,6 +546,7 @@ static int64_t sys_mknodat(KernelFiles *files, const GuestMemory *memory, const 
         error = mount->ops->mknod ? mount->ops->mknod(mount->fs, path.node, path.rest, type | mode, args[3])
                                   : -LINUX_EPERM;
     if (!error) stamp_owner(&path, 1, &dir, have_dir);
+    if (!error) kernel_path_changed(&path);
     kernel_path_release(&path);
     return error;
 }
@@ -557,6 +565,7 @@ static int64_t sys_unlinkat(KernelFiles *files, const GuestMemory *memory, const
     } else if (!(error = check_delete(&path))) {
         error = mount->ops->unlink ? mount->ops->unlink(mount->fs, path.node, path.rest, remove_directory)
                                    : -LINUX_EPERM;
+        if (!error) kernel_path_changed(&path);
     }
     kernel_path_release(&path);
     return error;
@@ -615,6 +624,10 @@ static int64_t sys_renameat(KernelFiles *files, const GuestMemory *memory, const
     if (!error)
         error = mount->ops->rename ? mount->ops->rename(mount->fs, from.node, from.rest, to.node, to.rest, flags)
                                    : -LINUX_EPERM;
+    if (!error) {
+        kernel_path_changed(&from);
+        kernel_path_changed(&to);
+    }
     kernel_path_release(&to);
     kernel_path_release(&from);
     return error;
@@ -634,6 +647,7 @@ static int64_t sys_linkat(KernelFiles *files, const GuestMemory *memory, const u
     if (!error)
         error = mount->ops->link ? mount->ops->link(mount->fs, from.node, from.rest, to.node, to.rest, follow)
                                  : -LINUX_EPERM;
+    if (!error) kernel_path_changed(&to);
     kernel_path_release(&to);
     kernel_path_release(&from);
     return error;
@@ -654,6 +668,7 @@ static int64_t sys_symlinkat(KernelFiles *files, const GuestMemory *memory, cons
     if (!error)
         error = mount->ops->symlink ? mount->ops->symlink(mount->fs, target, path.node, path.rest) : -LINUX_EPERM;
     if (!error) stamp_owner(&path, 1, &dir, have_dir);
+    if (!error) kernel_path_changed(&path);
     kernel_path_release(&path);
     return error;
 }
@@ -668,7 +683,10 @@ static int64_t sys_fchmod(KernelFiles *files, const uint64_t args[6]) {
         int error = kernel_cred_may_chmod(caller(), &status, &mode);
         if (error) return error;
     }
-    return resource->ops->chmod(resource->metadata, mode);
+    int error = resource->ops->chmod(resource->metadata, mode);
+    if (!error && resource->ops->stat && !resource->ops->stat(resource->metadata, &status))
+        kernel_files_file_changed(&status);
+    return error;
 }
 
 // fchmodat2(dirfd, path, mode, flags); fchmodat and chmod come with flags 0.
@@ -698,6 +716,7 @@ static int64_t sys_fchmodat(KernelFiles *files, const GuestMemory *memory, const
              (error = kernel_cred_may_chmod(caller(), &status, &mode)))
         ;
     else error = mount->ops->chmod ? mount->ops->chmod(mount->fs, path.node, path.rest, mode, nofollow) : -LINUX_EPERM;
+    if (!error) kernel_path_changed(&path);
     kernel_path_release(&path);
     return error;
 }
@@ -712,7 +731,9 @@ static int64_t sys_fchown(KernelFiles *files, const uint64_t args[6]) {
     if (error) return error;
     uint32_t uid = (uint32_t)args[1], gid = (uint32_t)args[2], mode;
     if ((error = kernel_cred_may_chown(caller(), &status, &uid, &gid, &mode))) return error;
-    return resource->ops->chown(resource->metadata, uid, gid, mode);
+    error = resource->ops->chown(resource->metadata, uid, gid, mode);
+    if (!error) kernel_files_file_changed(&status);
+    return error;
 }
 
 // fchownat(dirfd, path, owner, group, flags); chown and lchown come with AT_FDCWD.
@@ -748,6 +769,7 @@ static int64_t sys_fchownat(KernelFiles *files, const GuestMemory *memory, const
     if (!error)
         error = mount->ops->chown ? mount->ops->chown(mount->fs, path.node, path.rest, uid, gid, mode, nofollow)
                                   : -LINUX_EPERM;
+    if (!error) kernel_path_changed(&path);
     kernel_path_release(&path);
     return error;
 }
@@ -847,9 +869,7 @@ int kernel_files_chdir(KernelFiles *files, const char *name) {
     }
     if (!*path.rest) {
         // The start directory itself, or a mount's root.
-        error = kernel_files_set_cwd(files, mount, path.node, path.node_owned);
-        path.node_owned = 0;
-        return error;
+        return kernel_files_set_cwd_path(files, &path);
     }
     KernelOpened opened;
     error = open_resolved(&path, KOPEN_PATH | KOPEN_DIRECTORY, 0, &opened);
@@ -1428,7 +1448,8 @@ int kernel_file_stat(GuestFileDescription *file, KernelStat *out) {
     return resource ? stat_resource(resource, out) : -LINUX_EBADF;
 }
 
-int kernel_file_load(GuestFileDescription *file, unsigned char **data, size_t *size) {
+int kernel_file_load(GuestFileDescription *file, KernelFileBytes *bytes) {
+    *bytes = (KernelFileBytes){0};
     const GuestFdResource *resource = guest_file_resource(file);
     KernelStat status;
     int error = stat_resource(resource, &status);
@@ -1437,20 +1458,31 @@ int kernel_file_load(GuestFileDescription *file, unsigned char **data, size_t *s
     if (!error && (!resource->ops || !resource->ops->pread)) error = -LINUX_EACCES;
     if (error) return error;
     size_t length = (size_t)status.size;
-    unsigned char *bytes = malloc(length ? length : 1);
-    if (!bytes) return -LINUX_ENOMEM;
+    const unsigned char *view = length && resource->ops->view && resource->ops->unview ?
+        resource->ops->view(resource->metadata, length) : NULL;
+    if (view) {
+        *bytes = (KernelFileBytes){.data = view, .size = length, .unview = resource->ops->unview};
+        return 0;
+    }
+    unsigned char *copy = malloc(length ? length : 1);
+    if (!copy) return -LINUX_ENOMEM;
     for (size_t done = 0; done < length;) {
-        int64_t result = resource->ops->pread(resource->metadata, bytes + done, length - done, (int64_t)done);
+        int64_t result = resource->ops->pread(resource->metadata, copy + done, length - done, (int64_t)done);
         if (result < 0) {
-            free(bytes);
+            free(copy);
             return (int)result;
         }
         if (!result) length = done; // shorter than it was
         else done += (size_t)result;
     }
-    *data = bytes;
-    *size = length;
+    *bytes = (KernelFileBytes){.data = copy, .size = length};
     return 0;
+}
+
+void kernel_file_bytes_release(KernelFileBytes *bytes) {
+    if (bytes->unview) bytes->unview(bytes->data, bytes->size);
+    else free((void *)bytes->data);
+    *bytes = (KernelFileBytes){0};
 }
 
 int kernel_files_open(KernelFiles *files, const char *path, uint64_t kflags, GuestFileDescription **file) {
@@ -1466,12 +1498,11 @@ int kernel_files_open(KernelFiles *files, const char *path, uint64_t kflags, Gue
     return *file ? 0 : -LINUX_ENOMEM;
 }
 
-int kernel_files_load(KernelFiles *files, const char *path, unsigned char **data, size_t *size,
-                      GuestFileDescription **file) {
+int kernel_files_load(KernelFiles *files, const char *path, KernelFileBytes *bytes, GuestFileDescription **file) {
     GuestFileDescription *program;
     int error = kernel_files_open(files, path, KOPEN_RDONLY, &program);
     if (error) return error;
-    error = kernel_file_load(program, data, size);
+    error = kernel_file_load(program, bytes);
     if (error || !file) guest_file_release(program);
     else *file = program;
     return error;

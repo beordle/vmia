@@ -48,9 +48,9 @@ static void compress_portable(uint32_t state[8], const unsigned char *blocks, si
 }
 
 #if defined(__x86_64__)
-// The same with the processor's SHA extensions, which content keys of large images and the
-// checks of the entries cached for them (engine/shadow/x86_64_image.c) spend their time in. The
-// state is kept as the instructions want it: ABEF and CDGH.
+// The same with the processor's SHA extensions, which the digest of a large image (a rootfs pack's,
+// core/fs/imagefs.c) spends its time in. The state is kept as the instructions want it: ABEF and
+// CDGH.
 __attribute__((target("sha,sse4.1"))) static void compress_sha(uint32_t state[8], const unsigned char *blocks,
                                                               size_t count) {
     const __m128i big_endian = _mm_set_epi64x(0x0c0d0e0f08090a0bll, 0x0405060700010203ll);
