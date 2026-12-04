@@ -1097,6 +1097,57 @@ static void check_terminal(void) {
     close(controller);
 }
 
+// Go's forkExec (os/exec, its TestConcurrentExec): threads vfork and execve at once, each waiting
+// for the end of an O_CLOEXEC pipe that the exec closes. A child that execs and stays ("smoke
+// pause") must not keep another thread's pipe open. Returns how many pipes stayed open.
+enum { VFORK_EXEC_ROUNDS = 20, VFORK_EXEC_THREADS = 8 };
+
+static void *vfork_exec_rounds(void *argument) {
+    int stays = (int)(intptr_t)argument;
+    pid_t children[VFORK_EXEC_ROUNDS];
+    intptr_t open_pipes = 0;
+    for (int round = 0; round < VFORK_EXEC_ROUNDS; ++round) {
+        children[round] = -1;
+        int status[2];
+        if (pipe2(status, O_CLOEXEC)) return (void *)(intptr_t)VFORK_EXEC_ROUNDS;
+        char *pause_argv[] = {"smoke", "pause", NULL};
+        char *exit_argv[] = {"smoke", "exit", "0", NULL};
+        pid_t pid = vfork();
+        if (pid == 0) {
+            execve("/proc/self/exe", stays ? pause_argv : exit_argv, environ);
+            _exit(127);
+        }
+        close(status[1]);
+        struct pollfd end = {.fd = status[0], .events = POLLIN};
+        char byte;
+        if (poll(&end, 1, 2000) != 1 || read(status[0], &byte, 1) != 0) ++open_pipes;
+        close(status[0]);
+        children[round] = pid;
+        if (!stays && pid > 0) waitpid(pid, NULL, 0);
+    }
+    for (int round = 0; stays && round < VFORK_EXEC_ROUNDS; ++round) {
+        if (children[round] <= 0) continue;
+        kill(children[round], SIGKILL);
+        waitpid(children[round], NULL, 0);
+    }
+    return (void *)open_pipes;
+}
+
+static void check_concurrent_vfork_exec(void) {
+    pthread_t threads[VFORK_EXEC_THREADS];
+    int started = 0;
+    for (; started < VFORK_EXEC_THREADS; ++started)
+        if (pthread_create(&threads[started], NULL, vfork_exec_rounds, (void *)(intptr_t)(started & 1))) break;
+    intptr_t open_pipes = 0;
+    for (int i = 0; i < started; ++i) {
+        void *result;
+        pthread_join(threads[i], &result);
+        open_pipes += (intptr_t)result;
+    }
+    report("vfork-exec-cloexec", started == VFORK_EXEC_THREADS && open_pipes == 0,
+           "a child kept another thread's close-on-exec pipe open");
+}
+
 static void check_processes(void) {
     int ends[2];
     char text[8] = {0};
@@ -1157,6 +1208,7 @@ static void check_processes(void) {
     spawned = posix_spawn(&pid, "/does/not/exist", NULL, NULL, missing, environ);
     if (!spawned) exit_status(pid);
     report("posix-spawn-missing", spawned == ENOENT, "posix_spawn did not report ENOENT");
+    check_concurrent_vfork_exec();
 
     // sigqueue names its sender by the pid the receiver knows it by. (SIGUSR2 is ignored here.)
     // The child says when it waits, so that the signal does not race its start.
