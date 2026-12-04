@@ -2,7 +2,7 @@
  * and the Cocoa, QuartzCore, IOSurface and ImageIO frameworks. */
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wnullability-completeness"
-#include "../../runtime/gui/cocoa/display_cocoa.m"
+#include "../../runtime/legacy/gui/cocoa/display_cocoa.m"
 #pragma clang diagnostic pop
 
 #include <assert.h>

@@ -108,8 +108,7 @@ FN_SYM(aarch64_shadow_bank_indirect):
     tbnz x26, #1, L_bank_miss
     ldr x16, [x28, #FN_TABLE_BASE]
     ubfx x17, x26, #FN_PAGE_SHIFT, #FN_TABLE_BITS
-    add x16, x16, x17, lsl #3
-    ldar x16, [x16]
+    ldr x16, [x16, x17, lsl #3]
     cbz x16, L_bank_miss
     ldr x17, [x16, #FN_PAGE_GUEST]
     eor x17, x17, x26
@@ -157,8 +156,7 @@ FN_SYM(aarch64_shadow_dispatch_indirect):
     b L_fn_restore_and_go
 
 // Entry: x26 = target guest PC, x16 = patch_site address,
-// [x28, #FN_SCRATCH0] = guest x16, [x28, #FN_SCRATCH1] = guest x17,
-// [x28, #FN_SCRATCH3] = dispatcher patch address.
+// [x28, #FN_SCRATCH0] = guest x16, [x28, #FN_SCRATCH1] = guest x17.
 .p2align 2
 .globl FN_SYM(aarch64_shadow_direct_trampoline)
 FN_SYM(aarch64_shadow_direct_trampoline):
@@ -169,7 +167,6 @@ FN_SYM(aarch64_shadow_direct_trampoline):
     mov x0, x28
     ldr x1, [x28, #FN_SCRATCH2]
     mov x2, x26
-    ldr x3, [x28, #FN_SCRATCH3]
     bl FN_SYM(aarch64_shadow_resolve_direct)
     mov x26, x0
     b L_fn_restore_and_go
@@ -200,12 +197,12 @@ FN_SYM(aarch64_shadow_trap_trampoline):
     mov x1, x26
     ldr x2, [x28, #FN_TRAP_ARG]
     bl FN_SYM(aarch64_shadow_handle_trap)
-    brk #1
+    mov x26, x0
+    b L_fn_restore_and_go
 
-// The Darwin host signal handler redirects PC here when
+// Async signal delivery trampoline: host signal handler redirects PC here when
 // interrupting a thread at an exact guest instruction boundary in shadow code.
 // Entry: [x28, #FN_TRAP_ARG] = interrupted guest PC; all live guest regs intact.
-#ifdef __APPLE__
 .p2align 2
 .globl FN_SYM(aarch64_shadow_async_signal_trampoline)
 FN_SYM(aarch64_shadow_async_signal_trampoline):
@@ -219,4 +216,3 @@ FN_SYM(aarch64_shadow_async_signal_trampoline):
     bl FN_SYM(aarch64_shadow_handle_async_signal)
     mov x26, x0
     b L_fn_restore_and_go
-#endif

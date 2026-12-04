@@ -4,6 +4,7 @@
 import argparse
 from contextlib import contextmanager
 from dataclasses import dataclass
+import errno
 import hashlib
 import json
 import mmap
@@ -13,8 +14,8 @@ import platform
 import plistlib
 import re
 import select
-import shlex
 import shutil
+import signal
 import statistics
 import struct
 import subprocess
@@ -23,28 +24,19 @@ import tempfile
 import time
 import uuid
 
+from go_fixtures import GO_ENV, GO_PREEMPT, GO_STRESS, GO_WORKLOADS, fixture_path as go_fixture_path
+from provenance import clean_revision, finished_run
 
-ALPINE_ARM64 = {
-    '/bin/busybox': '47a73e1bab69d71367333bf164b23089ba40b6af6df3be344c19c1594faaeed5',
-    '/lib/ld-musl-aarch64.so.1': 'c51792635038f3fcfb27f44f977181c5bb043150a0d3074e0db7e3b3477a0ce0',
-}
+
 ARCHITECTURES = {62: 'x86_64', 183: 'aarch64'}
 MACHINE_ALIASES = {'arm64': 'aarch64', 'amd64': 'x86_64'}
 ABI_CASES = ('loader.musl', 'io.wc', 'io.sha256', 'io.sha256-large')
-MAC_CASES = ('rewrite.x18-interrupt', 'isolation.raw-open')
-MAC_JIT_CASES = {
-    'rewrite.jit-alias-macos': ('alias', b'JIT aliases: 41 -> 42, one subpage invalidated\n'),
-    'rewrite.jit-cross-thread-macos': ('threaded', b'JIT threads: 200 updates, zero stale executions\n'),
-}
 ELF_JIT_ALIAS = 'rewrite.elf-jit-alias-aarch64'
 ELF_JIT_THREADS = 'rewrite.elf-jit-inflight-aarch64'
-ELF_JIT_HOT = 'rewrite.elf-jit-hot-aarch64'
 ELF_JIT_SHADOW = 'rewrite.elf-jit-shadow-aarch64'
 ELF_JIT_BATCH = 'rewrite.elf-jit-batch-aarch64'
-ELF_JIT_CASES = (ELF_JIT_ALIAS, ELF_JIT_THREADS, ELF_JIT_HOT)
-MAC_SYSCALL_CASE = 'syscall.veneer-aarch64'
+ELF_JIT_CASES = (ELF_JIT_ALIAS, ELF_JIT_THREADS)
 FD_EVENTS_CASE = 'fd.epoll-eventfd-aarch64'
-PROC_FD_REOPEN_CASE = 'fd.proc-reopen'
 X86_FD_EVENTS_CASE = 'fd.epoll-eventfd-x86-64'
 VDSO_CASE = 'loader.vdso'
 GVISOR_COMMON_CASE = 'gvisor.common'
@@ -52,15 +44,8 @@ TCP_HTTP_CASE = 'net.tcp-http'
 UDP_CASE = 'net.udp-arm64'
 CLAUDE_INSTALL_CASE = 'app.claude-install-arm64'
 INSTANCE_CASE = 'instance.unix'
-CORE_FIXTURES = {
-    'core.fd-table': ('fd_table.c', 'fd_table.c'),
-    'core.guest-job-identity': ('guest_job_identity.c', 'job_control.c'),
-}
-SESSION_TREE_CASE = 'process.session-tree'
 VFS_INSTALL_CASE = 'vfs.install'
 FIXED_ELF_CASE = 'loader.fixed-arm64'
-NATIVE_REBASE_CASE = 'loader.native-rebase-arm64'
-FIXED_AOT_CASE = 'rewrite.fixed-aot-arm64'
 CLAUDE_VERSION_CASE = 'app.claude-version-arm64'
 CLAUDE_VERSION = '2.1.334'
 CLAUDE_SHA256 = '2d3320f20fbfa7ef690862cab0fa4d64ba87ccef7aab12920bb0028eccdb53ab'
@@ -75,9 +60,8 @@ WINDOWS_NODE_CASES = ('node.version-x86-64', 'node.eval-x86-64', 'node.v8-jit-x8
 NODE_HTTP_OUTPUT = b'Linux Node HTTP loopback returned 42\n'
 PYTHON_CASES = ('python.eval', 'python.script', 'python.stdlib')
 CLI_CASES = ('cli.rg', 'cli.vim', 'cli.tmux-version', 'cli.tmux-session')
-RUNTIME_MAC_CASES = (tuple(CORE_FIXTURES) + ('loader.static-pie', 'isolation.raw-open', 'isolation.inherited-fd')
-                     + tuple(MAC_JIT_CASES) + ELF_JIT_CASES
-                     + (ELF_JIT_SHADOW, ELF_JIT_BATCH, MAC_SYSCALL_CASE, FD_EVENTS_CASE, PROC_FD_REOPEN_CASE, VDSO_CASE))
+RUNTIME_MAC_CASES = (('core.fd-table', 'loader.static-pie', 'isolation.raw-open', 'isolation.inherited-fd')
+                     + ELF_JIT_CASES + (ELF_JIT_SHADOW, ELF_JIT_BATCH, FD_EVENTS_CASE, VDSO_CASE))
 X86_TLS_CASES = {
     'thread.tls-x86-64': ('single', b'x86-64 TLS preserved\n'),
     'thread.clone-tls-x86-64': ('multi', b'x86-64 thread TLS and join OK\n'),
@@ -85,11 +69,12 @@ X86_TLS_CASES = {
 X86_SHARED_CASES = ('loader.static-pie-x86-64', 'process.exec-x86-64', 'memory.red-zone-x86-64',
                     'rewrite.generated-code-x86-64', X86_FD_EVENTS_CASE) + tuple(X86_TLS_CASES)
 X86_LINUX_CASES = X86_SHARED_CASES + ('process.fork-x86-64',)
-WINDOWS_ENGINE_CASES = X86_SHARED_CASES + (VDSO_CASE, PROC_FD_REOPEN_CASE)
 WINDOWS_ISOLATION_CASE = 'isolation.windows-appcontainer'
+WINDOWS_SIGNAL_CASE = 'signal.targeted-handler'
+WINDOWS_GO_PREEMPT_CASE = 'app.go-preempt-x86-64'
+WINDOWS_ENGINE_CASES = X86_SHARED_CASES + (VDSO_CASE, WINDOWS_SIGNAL_CASE)
 WINDOWS_CASES = WINDOWS_ENGINE_CASES + (WINDOWS_ISOLATION_CASE,)
-WINDOWS_PROC_CASE = 'proc.windows-top'
-WINDOWS_ALPINE_CASES = ABI_CASES + ('loader.interpreter-handle-x86-64', 'thread.pthread-tls-join', WINDOWS_PROC_CASE)
+WINDOWS_ALPINE_CASES = ABI_CASES + ('loader.interpreter-handle-x86-64', 'thread.pthread-tls-join')
 X86_MUSL_PATH = '/lib/ld-musl-x86_64.so.1'
 ALPINE_CASES = ('rootfs.release', 'rootfs.shell', 'rootfs.pipe', 'rootfs.fd-exec',
                 'rootfs.directory', 'rootfs.exit-status')
@@ -112,8 +97,8 @@ PAGE_CASES = {
     'memory.revoke-across-threads': ('revoke', b'protection fault at requested address\n'),
     'memory.remap-across-threads': ('remap', b'thread observed replacement mapping\n'),
 }
-NATIVE_CASES = tuple(CORE_FIXTURES) + ('loader.static-entry', 'loader.static-pie', 'loader.dlopen',
-                'memory.shared-alias', VDSO_CASE, SESSION_TREE_CASE) + tuple(PAGE_CASES)
+NATIVE_CASES = ('core.fd-table', 'loader.static-entry', 'loader.static-pie', 'loader.dlopen',
+                'memory.shared-alias', VDSO_CASE) + tuple(PAGE_CASES)
 
 
 @dataclass(frozen=True)
@@ -121,6 +106,7 @@ class Fixture:
     binary: Path
     interpreter: Path
     architecture: str
+    guest_interpreter: PurePosixPath
 
 
 @dataclass(frozen=True)
@@ -169,25 +155,24 @@ def find_fixture(rootfs):
             f'unsupported interpreter path {guest_path!r}')
     interpreter = (rootfs / guest_path.lstrip('/')).resolve(strict=True)
     require(interpreter.is_relative_to(rootfs), 'interpreter resolves outside rootfs')
-    return Fixture(binary, interpreter, ARCHITECTURES[machine])
+    return Fixture(binary, interpreter, ARCHITECTURES[machine], PurePosixPath(guest_path))
 
 
 def clean_environment(**overrides):
     environment = os.environ.copy()
     for name in ('KEEP_PHYSICAL_X18', 'TRACE_GUEST', 'ELFRUN_TRACE', 'ELFRUN_SYSCALL_STATS', 'ELFRUN_CODE_WRITE_WATCH',
-                 'ELFRUN_FIXED_AOT', 'ELFRUN_AOT_PACK', 'ELFRUN_NATIVE_REBASE',
-                 'ELFRUN_HOT_TRACES',
                  'LD_PRELOAD', 'LD_LIBRARY_PATH', 'NODE_OPTIONS', 'PYTHONHOME', 'PYTHONPATH', 'PYTHONOPTIMIZE'):
         environment.pop(name, None)
     return environment | overrides
 
 
-def run(command, payload=b'', environment=None, cwd=None, timeout=30):
+def run(command, payload=b'', environment=None, cwd=None, timeout=30, start_new_session=False):
     if isinstance(command[0], CrossOver):
         command = command[0].command(command[1:])
         environment = (environment if environment is not None else clean_environment()) | {'WINEDEBUG': '-all'}
         timeout = max(timeout, 90)
     return subprocess.run(command, capture_output=True, input=payload, timeout=timeout,
+                          start_new_session=start_new_session,
                           cwd=cwd, env=environment if environment is not None else clean_environment())
 
 
@@ -196,80 +181,13 @@ def expect(result, code, stdout=None):
             f'exit={result.returncode}, stdout={result.stdout[:400]!r}, stderr={result.stderr[:700]!r}')
 
 
-def windows_desktop_fixture(args, program):
-    executable = args.windows_dir / 'vmia-fd-test.exe'
-    with tempfile.TemporaryDirectory(prefix='vmia-windows-desktop-') as directory:
-        base = Path(directory).resolve()
-        home = base / 'state'
-        (home / 'home').mkdir(parents=True)
-        if args.crossover_wine:
-            runner = CrossOver(args.crossover_wine, args.crossover_bottle, executable)
-            command = runner.command(['shell', program])
-            windows_home = 'Z:' + str(home).replace('/', '\\')
-            command[3:3] = ['--env', shlex.quote('VMIA_HOME=' + windows_home)]
-            environment = clean_environment(WINEDEBUG='-all')
-        else:
-            command = [executable, 'shell', program]
-            environment = clean_environment(VMIA_HOME=str(home))
-        # Descendants can inherit Windows stdio. File-backed capture waits for
-        # the launcher to exit without waiting for Wine's pipe writers.
-        with (base / 'stdout').open('w+b') as stdout, (base / 'stderr').open('w+b') as stderr:
-            result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr,
-                                    cwd=base, env=environment, timeout=90)
-            stdout.seek(0)
-            stderr.seek(0)
-            return subprocess.CompletedProcess(command, result.returncode, stdout.read(), stderr.read())
-
-
-def with_fds(command, *files):
-    if len(files) == 1:
-        shell = 'file=$1; shift; exec "$@" 3<"$file"'
-    else:
-        shell = 'elf=$1; interp=$2; shift 2; exec "$@" 3<"$elf" 4<"$interp"'
-    return ['/bin/bash', '-c', shell, 'elf-test', *files, *command]
-
-
 @contextmanager
-def sandboxed_worker(poc):
-    # In this local setup secinitd cannot initialize an executable under Documents.
-    with tempfile.TemporaryDirectory(prefix='elf-runtime-tests-', dir='/private/tmp') as temporary:
-        bundle = Path(temporary) / 'NativeELFProbe.app'
-        worker = bundle / 'Contents/MacOS/NativeELFProbe'
-        worker.parent.mkdir(parents=True)
-        shutil.copy2(poc / 'Info.plist', bundle / 'Contents/Info.plist')
-        shutil.copy2(poc / 'run', worker)
-        expect(run(['/usr/bin/codesign', '--force', '--sign', '-', '--options', 'runtime',
-                    '--entitlements', poc / 'sandbox.plist', bundle]), 0)
-        expect(run(['/usr/bin/codesign', '--verify', '--strict', bundle]), 0)
-        yield worker
-
-
-@contextmanager
-def runtime_launcher(runtime, rootfs, jit_probe=False, node_profile=False, thread_fixtures=None,
-                     network=False, python_profile=False, cli_profile=False, test_elf=None, unicorn=None, install_tools=False):
+def runtime_launcher(runtime, network=False):
     with tempfile.TemporaryDirectory(prefix='elf-runtime-build-', dir='/private/tmp') as temporary:
         command = ['/bin/sh', runtime / 'build.sh', temporary]
-        if rootfs:
-            command.append(rootfs)
-        environment = clean_environment(ELFRUN_BUILD_JIT_PROBE='1' if jit_probe else '0',
-                                        ELFRUN_BUILD_NETWORK='1' if network else '0',
-                                        ELFRUN_ALPINE_NODE_PROFILE='1' if node_profile else '0',
-                                        ELFRUN_ALPINE_PYTHON_PROFILE='1' if python_profile else '0',
-                                        ELFRUN_ALPINE_CLI_PROFILE='1' if cli_profile else '0',
-                                        ELFRUN_MUSL_FIXTURES=str(thread_fixtures) if thread_fixtures else '',
-                                        ELFRUN_MUSL_TEST_ELF=str(test_elf) if test_elf else '',
-                                        ELFRUN_UNICORN=str(unicorn) if unicorn else '',
-                                        ELFRUN_ALPINE_INSTALL_TOOLS='1' if install_tools else '0')
+        environment = clean_environment(ELFRUN_BUILD_NETWORK='1' if network else '0')
         expect(run(command, environment=environment, timeout=120), 0)
         yield Path(temporary) / 'elfrun'
-
-
-def macos_fixture(rootfs, fixture):
-    require(fixture.architecture == 'aarch64', 'macos-poc requires AArch64 ELF')
-    for guest_path, expected in ALPINE_ARM64.items():
-        path = rootfs / guest_path.lstrip('/')
-        actual = hashlib.sha256(path.read_bytes()).hexdigest()
-        require(actual == expected, f'{guest_path} does not match the PoC rewrite fixture: {actual}')
 
 
 def check_abi(case, guest, arch):
@@ -283,49 +201,27 @@ def check_abi(case, guest, arch):
         expect(guest(['sha256sum'], payload), 0, expected)
 
 
-def check_interrupt(poc):
-    command = with_fds([poc / 'run', '--check-interrupt'], poc / 'interrupt.elf')
-    counts = []
-    for name, value, environment in (
-        ('physical', 0, clean_environment(KEEP_PHYSICAL_X18='1')),
-        ('virtual', 12345, clean_environment()),
-    ):
-        result = run(command, environment=environment)
-        expect(result, 0)
-        matched = re.fullmatch(rb'(physical|virtual) x18: ([0-9]+) after ([0-9]+) signals delivered inside the loop\n',
-                               result.stdout)
-        require(matched and matched[1].decode() == name and int(matched[2]) == value and int(matched[3]) > 0,
-                f'invalid {name} interrupt result: {result.stdout!r}')
-        counts.append(int(matched[3]))
-    return {'signals_in_physical_loop': counts[0], 'signals_in_virtual_loop': counts[1]}
-
-
-def check_isolation(poc, worker, control_dir):
-    # The test only accesses a new marker it creates itself.
-    with tempfile.TemporaryDirectory(prefix='elf-runtime-marker-', dir=control_dir) as temporary:
-        marker = Path(temporary) / 'host-only.txt'
-        marker.write_bytes(b'ELF runtime sandbox regression fixture\n')
-        expect(run([poc / 'run', '--check-sandbox', marker]), 0, b'raw Darwin open: allowed\n')
-        blocked = run([worker, '--check-sandbox', marker], cwd=worker.parent)
-        expect(blocked, 77)
-        matched = re.fullmatch(rb'raw Darwin open: .* \(errno (1|13)\)\n', blocked.stdout)
-        require(matched, f'expected EPERM/EACCES from the host kernel, got {blocked.stdout!r}')
-        return {'sandbox_errno': int(matched[1])}
-
-
-def check_runtime_isolation(case, launcher, control, probe, control_dir):
+def check_runtime_isolation(case, launcher, control, probe, control_dir, spawn_control):
     with tempfile.TemporaryDirectory(prefix='elf-runtime-marker-', dir=control_dir) as temporary:
         marker = Path(temporary) / 'host-only.txt'
         marker.write_bytes(b'ELF runtime sandbox regression fixture\n')
         if case == 'isolation.raw-open':
             expect(run([control, marker]), 0, b'')
-            expect(run([launcher, 'run', probe, marker]), 77, b'')
+            confined = sandbox_isolation_control(launcher, control, marker.parent)
+            expect(run([confined, marker]), 77, b'')
+
+            result = run([launcher, 'run', probe, marker])
+            expect(result, 128 + signal.SIGILL, b'')
+            require(re.fullmatch(rb'elfrun: translated ARM64 stopped at 0x[0-9a-f]+ '
+                                 rb'\(address 0\): expected Linux SVC\n', result.stderr),
+                    f'expected the ARM64 translator to reject the host SVC: {result.stderr!r}')
         else:
             def with_extra_fd(command):
                 return ['/bin/sh', '-c', 'exec 9<"$1"; shift; exec "$@"', 'elf-test', marker,
                         *command, 'check', 'fd']
 
             expect(run(with_extra_fd([control])), 0, b'')
+            expect(run(with_extra_fd([spawn_control, control])), 77, b'')
             expect(run(with_extra_fd([launcher, 'run', probe])), 77, b'')
 
 
@@ -369,57 +265,16 @@ def check_windows_isolation(launcher, control_dir):
         expect(run([launcher, 'check-isolation', marker]), 77, b'')
 
 
-def check_windows_proc(command):
-    top = run([*command, 'top', '-b', '-d', '1', '-n', '2'], timeout=60)
-    expect(top, 0)
-    rows = re.findall(rb'^ *([0-9]+) +[^\r\n]+\r?$', top.stdout, re.M)
-    require(len(rows) == 2 and rows[0] == rows[1], f'expected one guest PID per refresh: {top.stdout!r}')
-    require(top.stdout.count(b'/bin/busybox top -b -d 1 -n 2') == 2, top.stdout)
-    require(re.search(rb'Mem: [1-9][0-9]*K used', top.stdout) and b'CPU:' in top.stdout, top.stdout)
-
-    probe = r'''
-        function sample(   line, fields) {
-            if ((getline line < "/proc/self/stat") != 1) exit 1
-            close("/proc/self/stat")
-            split(line, fields, " ")
-            ticks = fields[14] + fields[15]
-            rss = fields[24]
-            if ((getline line < "/proc/stat") != 1) exit 1
-            close("/proc/stat")
-            split(line, fields, " ")
-            total = fields[2] + fields[4]
-        }
-        BEGIN {
-            sample()
-            before_ticks = ticks
-            before_rss = rss
-            before_total = total
-            block = "x"
-            for (i = 0; i < 18; ++i) block = block block
-            for (round = 0; round < 8; ++round) {
-                for (i = 0; i < 96; ++i) payload[i] = block round i
-                sample()
-                if (ticks > before_ticks && total > before_total && rss - before_rss >= 4096) break
-            }
-            print ticks - before_ticks, rss - before_rss, total - before_total
-        }'''
-    result = run([*command, 'awk', probe], timeout=60)
-    expect(result, 0)
-    cpu_ticks, resident_pages, total_ticks = map(int, result.stdout.split())
-    require(cpu_ticks > 0 and total_ticks > 0, f'CPU counters did not advance: {result.stdout!r}')
-    require(resident_pages >= 4096, f'RSS grew by less than 16 MiB: {result.stdout!r}')
-    return {'guest_cpu_ticks': cpu_ticks, 'instance_cpu_ticks': total_ticks,
-            'resident_growth_kib': resident_pages * 4}
-
-
 def check_windows_alpine(case, launcher, directory, fixture):
     binary = directory / 'pthread_tls_musl_x86_64.elf' if case == 'thread.pthread-tls-join' else fixture.binary
     prefix = [*launcher, 'run']
     if case == 'loader.interpreter-handle-x86-64':
         for arguments, expected in (
-            ([], b'PT_INTERP has no matching read-only handle'),
-            (['--interp', '/lib/wrong.so', fixture.interpreter], b'PT_INTERP has no matching read-only handle'),
-            (['--interp', X86_MUSL_PATH, directory / 'thread_tls_x86_64.elf'], b'cannot load the supplied ELF interpreter'),
+            # PT_INTERP is resolved through the guest's mount table: missing is ENOENT, and an
+            # interpreter that is not a shared object is ELIBBAD (or ENOEXEC once mapped).
+            ([], b'cannot run the guest program (Linux errno 2)'),
+            (['--interp', '/lib/wrong.so', fixture.interpreter], b'cannot run the guest program (Linux errno 2)'),
+            (['--interp', X86_MUSL_PATH, directory / 'thread_tls_x86_64.elf'], b'elfrun: c'),
         ):
             result = run([*prefix, *arguments, binary])
             expect(result, 125, b'')
@@ -429,8 +284,6 @@ def check_windows_alpine(case, launcher, directory, fixture):
         command = [*prefix, '--interp', X86_MUSL_PATH, fixture.interpreter, '--argv0', guest_name, binary]
         if case == 'thread.pthread-tls-join':
             expect(run(command), 0, THREAD_CASES[case][2])
-        elif case == WINDOWS_PROC_CASE:
-            return check_windows_proc(command)
         else:
             timeout = 30
             if case == 'io.sha256-large':
@@ -486,53 +339,10 @@ def check_alpine(case, command, release):
     require(result.stderr == b'', f'unexpected Alpine stderr: {result.stderr[:700]!r}')
 
 
-def jit_execute_faults(result):
-    stats = re.findall(rb'^elfrun jit stats execute_faults=(\d+)$', result.stderr, re.M)
-    require(len(stats) == 1, 'worker did not report JIT execute faults')
-    return int(stats[0])
-
-
-def loop_time(result, calls, mode):
-    expect(result, 0)
-    require(len(result.stdout) == 16, f'{mode} loop did not return two timer values')
-    frequency, ticks = struct.unpack('<QQ', result.stdout)
-    require(frequency and ticks, f'{mode} loop did not advance the architected timer')
-    return round(ticks * 1_000_000_000 / (frequency * calls), 2)
-
-
-def check_syscall_veneer(command):
-    calls = 50000
-    measurements = {'timed_calls_per_mode': calls}
-    environment = clean_environment(ELFRUN_SYSCALL_STATS='1')
-    for mode, signals in (('hot', 4), ('slow', calls + 4)):
-        result = run([*command, mode], environment=environment)
-        measurements[f'{mode}_ns_per_call'] = loop_time(result, calls, mode)
-        observed = re.findall(rb'^elfrun syscall stats signal=(\d+)$', result.stderr, re.M)
-        require(observed == [str(signals).encode()], f'{mode} loop expected {signals} signals, got {observed!r}')
-        measurements[f'{mode}_signal_syscalls'] = signals
-    expect(run([*command, 'fork']), 0, b'syscall veneers: registers, fallback and fork OK\n')
-    expect(run([*command, 'abi']), 0, b'syscall ABI: entropy and clocks OK\n')
-    return measurements
-
-
-def check_elf_jit_hot(command):
-    calls = 65536
-    measurements = {'timed_calls_per_mode': calls}
-    environment = clean_environment(ELFRUN_TRACE='1')
-    for mode, cold_faults in (('hot', 2), ('slow', calls + 2)):
-        result = run([*command, mode], environment=environment)
-        measurements[f'{mode}_ns_per_call'] = loop_time(result, calls, mode)
-        faults = jit_execute_faults(result)
-        require(faults == cold_faults, f'{mode} loop expected {cold_faults} execute faults, got {faults}')
-        measurements[f'{mode}_execute_faults'] = faults
-    return measurements
-
-
-def check_node_jit(command, source, record, jitless_only=False, arch='arm64', timeout=120, macos=False):
+def check_node_jit(command, source, record, jitless_only=False, arch='arm64', timeout=120):
     variants = (('jit', ['--trace-opt']), ('jitless', ['--jitless', '--trace-opt']))
     for mode, flags in variants[-1:] if jitless_only else variants:
-        environment = clean_environment(ELFRUN_SYSCALL_STATS='1') if macos else None
-        result = run([*command, *flags, '-e', source], timeout=timeout, environment=environment)
+        result = run([*command, *flags, '-e', source], timeout=timeout)
         expect(result, 0)
         lines = result.stdout.splitlines()
         prefix = b'ELF NODE V8 '
@@ -553,150 +363,52 @@ def check_node_jit(command, source, record, jitless_only=False, arch='arm64', ti
             'wasm': report['wasm'], 'turbofan_completions': len(completed),
             'ns_per_iteration': samples, 'median_ns_per_iteration': statistics.median(samples),
         }
-        if macos and mode == 'jit':
-            watch = re.search(rb'^elfrun code watch pages=(\d+) write_faults=(\d+)$', result.stderr, re.M)
-            stats = re.search(rb'^elfrun code stats admissions=(\d+) linked_calls=(\d+) generations=(\d+)$',
-                              result.stderr, re.M)
-            require(watch is not None and stats is not None, 'missing Node runtime code counters')
-            record[mode]['runtime_code'] = dict(zip(('admissions', 'linked_calls', 'generations'), map(int, stats.groups())))
-            record[mode]['runtime_code'].update(watched_pages=int(watch[1]), write_faults=int(watch[2]))
-            require(int(watch[1]) > 0 and int(watch[2]) > 0, 'stock Node did not exercise RWX write tracking')
     if not jitless_only:
         record['jitless_over_jit'] = record['jitless']['median_ns_per_iteration'] / record['jit']['median_ns_per_iteration']
 
 
 def check_elf_jit_shadow(command, macos):
-    environment = clean_environment(ELFRUN_TRACE='1') if macos else clean_environment()
-    result = run([*command, 'shadow' if macos else 'native'], environment=environment)
+    result = run([*command, 'shadow' if macos else 'native'])
     expect(result, 0, b'jit shadow: logical PC, cross-page branch and generations OK\n')
     expect(run([*command, 'revoked']), 139 if macos else -11, b'')
-    replaced = run([*command, 'map-fixed'], environment=environment)
-    expect(replaced, 0, result.stdout)
+    expect(run([*command, 'map-fixed']), 0, result.stdout)
     expect(run([*command, 'quarantined']), 139 if macos else -11, b'')
     expect(run([*command, 'discarded']), 132 if macos else -4, b'')
     expect(run([*command, 'unmapped']), 139 if macos else -11, b'')
     expect(run([*command, 'parallel-rx' if macos else 'linux-parallel-rx']), 0, result.stdout)
-    counter_env = clean_environment(ELFRUN_SYSCALL_STATS='1')
     timings = {}
     for label in ('fast', 'writable', 'collision'):
+        environment = clean_environment(ELFRUN_CODE_WRITE_WATCH='0') if label == 'writable' else None
         started = time.monotonic()
-        trial_env = clean_environment(ELFRUN_SYSCALL_STATS='1', ELFRUN_CODE_WRITE_WATCH='0') if label == 'writable' else counter_env
-        trial = run([*command, label], environment=trial_env)
-        elapsed = time.monotonic() - started
-        expect(trial, 0, result.stdout)
-        if macos:
-            timing = re.search(rb'^elfrun code stats admissions=(\d+) linked_calls=(\d+) generations=(\d+)$',
-                               trial.stderr, re.M)
-            require(timing is not None, f'expected shadow dispatch counters, got {trial.stderr!r}')
-            admissions, linked, generations = (int(field) for field in timing.groups())
-            timings[label] = {'admissions': admissions, 'linked': linked, 'generations': generations,
-                              'elapsed_seconds': round(elapsed, 6)}
-    if not macos:
-        return {}
-    for outcome, label, changed in ((result, 'write', 0), (replaced, 'map-fixed', 1)):
-        published = re.findall(rb'^elfrun code publish guest=(0x[0-9a-f]+) shadow=(0x[0-9a-f]+)',
-                               outcome.stderr, re.M)
-        require(len(published) == 3, f'{label}: expected three executable generations: {published!r}')
-        require(published[0][0] != published[1][0] and published[changed][0] == published[2][0] and
-                published[changed][1] != published[2][1],
-                f'{label}: rewritten guest page must be admitted to a distinct executable shadow')
-    require(timings['fast']['linked'] == 1 and timings['fast']['generations'] == 9 and
-            timings['fast']['admissions'] == 11, f'hot RX dispatch did not reuse its entry: {timings!r}')
-    require(timings['writable']['linked'] == 0 and timings['writable']['admissions'] > 131073,
-            'mutable executable source bypassed version validation')
-    require(timings['collision']['linked'] == 1 and timings['collision']['generations'] == 9 and
-            timings['collision']['admissions'] > 9, 'colliding mapped addresses did not validate their identity')
-    return {'published_generations': 3, 'map_fixed_published_generations': 3, 'sealed_calls': 131072,
-            'dispatch_benchmarks': timings}
+        expect(run([*command, label], environment=environment), 0, result.stdout)
+        timings[label] = {'elapsed_seconds': round(time.monotonic() - started, 6)}
+    return {'dispatch_benchmarks': timings}
 
 
 def check_elf_jit_batch(command, macos, epochs=16, calls=8192):
     metrics = {}
-    environment = clean_environment(ELFRUN_SYSCALL_STATS='1') if macos else clean_environment()
     for mode in ('rx', 'writable', 'watched') if macos else ('rx', 'writable'):
+        environment = clean_environment(ELFRUN_CODE_WRITE_WATCH='0') if mode == 'writable' else None
         started = time.monotonic()
-        trial_env = clean_environment(ELFRUN_SYSCALL_STATS='1', ELFRUN_CODE_WRITE_WATCH='0') if mode == 'writable' else environment
-        result = run([*command, 'writable' if mode == 'watched' else mode], environment=trial_env, timeout=30)
-        elapsed = time.monotonic() - started
+        result = run([*command, 'writable' if mode == 'watched' else mode], environment=environment, timeout=30)
         expect(result, 0, b'batch JIT: overlapping writers, permission transitions and hot calls OK\n')
-        metrics[mode] = {'elapsed_seconds': round(elapsed, 6)}
-        if macos:
-            stats = re.search(rb'^elfrun code stats admissions=(\d+) linked_calls=(\d+) generations=(\d+)$',
-                              result.stderr, re.M)
-            require(stats is not None, f'missing generated-code counters: {result.stderr!r}')
-            admissions, linked, generations = map(int, stats.groups())
-            metrics[mode].update(admissions=admissions, linked_calls=linked, generations=generations)
-            storage = re.search(rb'^elfrun code storage banks=(\d+) used=(\d+) reserved=(\d+)$',
-                                result.stderr, re.M)
-            require(storage is not None, f'missing generated-code storage counters: {result.stderr!r}')
-            banks, used, reserved = map(int, storage.groups())
-            require(banks == (2 * epochs + 2 + 63) // 64 and used <= reserved,
-                    f'unexpected code storage growth: {storage.groups()!r}')
-            metrics[mode].update(banks=banks, storage_bytes=used, reserved_bytes=reserved)
-            watch = re.search(rb'^elfrun code watch pages=(\d+) write_faults=(\d+)$', result.stderr, re.M)
-            require(watch is not None, 'missing write-watch counters')
-            metrics[mode].update(watched_pages=int(watch[1]), write_faults=int(watch[2]))
+        metrics[mode] = {'elapsed_seconds': round(time.monotonic() - started, 6)}
     expect(run([*command, 'x']), 139 if macos else -11, b'')
-    adversarial = run([*command, 'adversarial'], environment=environment)
-    expect(adversarial, 0, b'RWX watch: scalar, atomic, cross-page pair/SIMD, host read and generated store OK\n')
+    expect(run([*command, 'adversarial']), 0,
+           b'RWX watch: scalar, atomic, cross-page pair/SIMD, host read and generated store OK\n')
     if macos:
-        observed = re.search(rb'^elfrun code watch pages=(\d+) write_faults=(\d+)$', adversarial.stderr, re.M)
-        require(observed is not None and int(observed[1]) == 2 and int(observed[2]) >= 6,
-                f'expected writes to both watched pages: {adversarial.stderr[-1000:]!r}')
-        unannounced = run([*command, 'unannounced'], environment=environment)
-        expect(unannounced, 0, b'RWX watch: unannounced rewrite OK\n')
-        observed = re.search(rb'^elfrun code watch pages=(\d+) write_faults=(\d+)$', unannounced.stderr, re.M)
-        require(observed is not None and int(observed[1]) == 1 and int(observed[2]) == 1,
-                f'unannounced write was not intercepted: {unannounced.stderr[-1000:]!r}')
+        expect(run([*command, 'unannounced']), 0, b'RWX watch: unannounced rewrite OK\n')
         expect(run([*command, 'v']), 139, b'')
-    if macos:
-        require(metrics['rx']['linked_calls'] == 1 and metrics['rx']['admissions'] <= 3 * epochs + 2 and
-                metrics['rx']['generations'] == 2 * epochs + 2 and
-                metrics['writable']['linked_calls'] == 0 and metrics['writable']['admissions'] >= epochs * calls,
-                f'unexpected generated-code counters: {metrics!r}')
-        require(metrics['watched']['linked_calls'] == 1 and metrics['watched']['admissions'] <= 3 * epochs + 2 and
-                metrics['watched']['generations'] == 2 * epochs + 2 and metrics['watched']['write_faults'] >= epochs,
-                f'RWX write tracking did not preserve the fast path: {metrics!r}')
     return {'hot_calls': epochs * calls, 'overlapping_write_epochs': epochs, 'publisher_modes': metrics}
 
 
 def check_elf_jit(case, command, macos):
-    if case == ELF_JIT_HOT:
-        return check_elf_jit_hot(command)
-    alias = case == ELF_JIT_ALIAS
-    mode = 'alias' if alias else 'threaded'
-    expected = (b'ELF JIT aliases: 41 -> 42, split store OK\n' if alias else
-                b'ELF JIT threads: in-flight 41, new 42, 600 updates OK\n')
-    environment = clean_environment(ELFRUN_TRACE='1') if macos else clean_environment()
-    result = run([*command, mode], environment=environment)
-    expect(result, 0, expected)
-    if alias:
+    if case == ELF_JIT_ALIAS:
+        expect(run([*command, 'alias']), 0, b'ELF JIT aliases: 41 -> 42, split store OK\n')
         # Darwin's launcher reports the guest status, Linux terminates by signal.
         expect(run([*command, 'readonly']), 139 if macos else -11, b'')
-    if not macos:
-        return {}
-
-    published = re.findall(rb'^elfrun jit publish page=(\d+) slot=(\d+)$', result.stderr, re.M)
-    faults = jit_execute_faults(result)
-    if alias:
-        stores = (b'offset=4161 size=1 pages=1-1', b'offset=4162 size=2 pages=1-1',
-                  b'offset=4092 size=8 pages=0-1')
-        require(all(b'elfrun jit store ' + item in result.stderr for item in stores),
-                'incorrect decoded store range')
-        require([page for page, _ in published] == [b'0', b'1', b'1', b'1', b'0'],
-                f'unexpected 4 KiB publication sequence: {published!r}')
-        require(faults == 5, f'cached aliases took {faults} execute faults for 5 publications')
-        expect(run([*command, 'unsupported']), 139, b'')
-        expect(run([*command, 'invalid-rewrite']), 139, b'')
     else:
-        require(len(published) == 602 and all(page == b'0' for page, _ in published),
-                f'expected 602 publications of page 0, got {len(published)}')
-        require(faults == 602, f'cached cross-thread calls took {faults} execute faults for 602 publications')
-        old_slot, new_slot, recycled = (slot for _, slot in published[:3])
-        require(old_slot != new_slot and old_slot == recycled and
-                b'elfrun jit retire page=0 slot=' + old_slot + b' users=1' in result.stderr,
-                'old slot must stay pinned until its call returns and then be reusable')
-    return {'execute_faults': faults}
+        expect(run([*command, 'threaded']), 0, b'ELF JIT threads: in-flight 41, new 42, 600 updates OK\n')
 
 
 def check_rootfs_boundary(case, launcher, fixture, control_dir):
@@ -708,13 +420,18 @@ def check_rootfs_boundary(case, launcher, fixture, control_dir):
         (root / 'bin/cat').symlink_to('/bin/busybox')
         (root / 'bin/sh').symlink_to('/bin/busybox')
         command = [launcher, 'run', '--rootfs', root]
+        interpreter = root / fixture.guest_interpreter.relative_to('/')
+        interpreter.parent.mkdir(parents=True)
+        shutil.copy2(fixture.interpreter, interpreter)
         if case == 'rootfs.missing-interpreter':
-            result = run([*command, '/bin/busybox', 'true'])
+            busybox = [*command, '/bin/busybox', 'true']
+            expect(run(busybox), 0, b'')
+            interpreter.unlink()
+            result = run(busybox)
             expect(result, 125, b'')
-            require(b'cannot open PT_INTERP in rootfs' in result.stderr, result.stderr)
+            diagnostic = f'elfrun: cannot run /bin/busybox: {os.strerror(errno.ENOENT)}\n'
+            require(result.stderr == diagnostic.encode(), result.stderr)
             return
-        (root / 'lib').mkdir()
-        shutil.copy2(fixture.interpreter, root / 'lib' / fixture.interpreter.name)
         contents = b'rootfs contents\n'
         (root / 'inside').write_bytes(contents)
         (root / 'inside-link').symlink_to('/inside')
@@ -846,6 +563,10 @@ def check_instance(binary, launcher):
             if macos:
                 require(all(not (path / socket_path.lstrip('/')).exists() for path in (first_root, second_root)),
                         'instance modified the rootfs with a host socket')
+                shared_file = '/dev/shm/instance-file'
+                expect(run([*first, 'mw', shared_file]), 0, b'')
+                expect(run([*first, 'mr', shared_file]), 0, b'')
+                expect(run([*second, 'ma', shared_file]), 0, b'')
             expect(run([*first, 'client', socket_path]), 0, b'first root\n')
             expect(run([*second, 'client', socket_path]), 0, b'second root\n')
             require(server.wait(timeout=10) == 0 and other.wait(timeout=10) == 0, 'guest server failed')
@@ -983,14 +704,27 @@ def check_worker_sandbox(launcher):
     require(not entitlements.get('com.apple.security.cs.disable-executable-page-protection') and
             not entitlements.get('com.apple.security.cs.disable-library-validation'),
             'worker changed hardened runtime protections')
+    return signature.stdout
 
 
-def aot_pack_report(stderr, status):
-    metrics = re.search(rb'elfrun AOT pack=(\w+) scanned_words=(\d+) region_runs=(\d+)\n', stderr)
-    require(metrics and metrics[1] == status.encode(), f'unexpected AOT pack status {stderr[-800:]!r}')
-    scanned, regions = int(metrics[2]), int(metrics[3])
-    require((scanned == 0) == (status == 'hit'), 'unexpected amount of AOT discovery work')
-    return regions
+def sandbox_isolation_control(launcher, control, directory):
+    entitlements = directory / 'entitlements.plist'
+    entitlements.write_bytes(check_worker_sandbox(launcher))
+
+    # Launch a native control with the same App Sandbox entitlements as the worker.
+    name = 'IsolationControl'
+    bundle = directory / f'{name}.app'
+    executable = bundle / 'Contents' / 'MacOS' / name
+    executable.parent.mkdir(parents=True)
+    worker_info = launcher.parent / 'ELFRuntimeWorker.app' / 'Contents' / 'Info.plist'
+    info = plistlib.loads(worker_info.read_bytes())
+    info.update(CFBundleIdentifier=info['CFBundleIdentifier'] + '.isolation-control',
+                CFBundleExecutable=name, CFBundleName=name)
+    (bundle / 'Contents' / 'Info.plist').write_bytes(plistlib.dumps(info))
+    shutil.copy2(control, executable)
+    expect(run(['/usr/bin/codesign', '--force', '--sign', '-', '--options', 'runtime',
+                '--entitlements', entitlements, bundle]), 0)
+    return executable
 
 
 def check_claude_version(binary, interpreter, launcher):
@@ -1004,226 +738,7 @@ def check_claude_version(binary, interpreter, launcher):
         result = run([*command, '/claude', '--version'], timeout=120)
         expect(result, 0, f'{CLAUDE_VERSION} (Claude Code)\n'.encode())
         require(not result.stderr, f'Claude --version wrote to stderr: {result.stderr[:500]!r}')
-        metrics = {'elapsed_seconds': round(time.monotonic() - start, 3)}
-        if launcher:
-            environment = clean_environment(ELFRUN_FIXED_AOT='1', ELFRUN_TRACE='1')
-            result = run([*command, '/claude', '--version'], environment=environment, timeout=120)
-            expect(result, 0, f'{CLAUDE_VERSION} (Claude Code)\n'.encode())
-            zero = re.search(rb'elfrun AOT zero_runs=(\d+) zero_bytes=(\d+)\n', result.stderr)
-            require(zero, 'missing Claude AOT counters')
-            metrics.update(aot_zero_runs=int(zero[1]), aot_zero_bytes=int(zero[2]))
-            head = re.search(rb'elfrun AOT head_runs=(\d+)\n', result.stderr)
-            require(head, 'missing AOT side-exit counters')
-            metrics.update(aot_head_runs=int(head[1]))
-            pinned_interpreter = file_sha256(interpreter) == ALPINE_ARM64[ARM64_MUSL_PATH]
-            if pinned_interpreter:
-                require(metrics['aot_zero_runs'] > 0, 'Claude --version did not hit the native zero loop')
-                require(metrics['aot_head_runs'] > 0, 'Claude --version did not hit a region with side exits')
-            pack = run([launcher, 'aot-pack', '--rootfs', root, '/claude'], timeout=120)
-            expect(pack, 0)
-            path = Path(temporary) / 'claude.aot'
-            path.write_bytes(pack.stdout)
-            result = run([*command, '/claude', '--version'], timeout=120,
-                         environment=environment | {'ELFRUN_AOT_PACK': str(path)})
-            expect(result, 0, f'{CLAUDE_VERSION} (Claude Code)\n'.encode())
-            aot_pack_report(result.stderr, 'hit')
-            cached_zero = re.search(rb'elfrun AOT zero_runs=(\d+) zero_bytes=(\d+)\n', result.stderr)
-            require(cached_zero, 'missing cached Claude AOT counters')
-            cached_head = re.search(rb'elfrun AOT head_runs=(\d+)\n', result.stderr)
-            require(cached_head, 'missing cached Claude side-exit counters')
-            # These are independent launches of a multithreaded application.
-            # The fixed ELF fixture separately checks exact deterministic counts.
-            if pinned_interpreter:
-                require(int(cached_zero[1]) > 0 and int(cached_head[1]) > 0, 'cached Claude missed the native regions')
-            metrics.update(aot_pack_bytes=path.stat().st_size, aot_pack_status='hit',
-                           aot_cached_zero_runs=int(cached_zero[1]), aot_cached_zero_bytes=int(cached_zero[2]),
-                           aot_cached_head_runs=int(cached_head[1]))
-        return metrics
-
-
-def check_fixed_aot(binary, variant, launcher):
-    prefix = b'fixed ELF AOT preserved registers and flags\n'
-    command = [launcher, 'run', binary] if launcher else [binary]
-
-    def timed(environment):
-        result = run(command, environment=environment, timeout=60)
-        expect(result, 0)
-        require(result.stdout.startswith(prefix) and len(result.stdout) == len(prefix) + 8,
-                f'bad AOT fixture output {result.stdout!r}')
-        elapsed, = struct.unpack('<Q', result.stdout[len(prefix):])
-        require(elapsed > 0, 'missing hot loop elapsed time')
-        return result.stderr, elapsed
-
-    def counters(stderr, entered, invalidated):
-        stats = re.search(rb'elfrun AOT compiled=(\d+) entered=(\d+) invalidated=(\d+) compile_ns=(\d+)\n',
-                          stderr)
-        require(stats and int(stats[1]) >= 6 and int(stats[3]) == invalidated and
-                (int(stats[2]) > 0 if entered is None else int(stats[2]) == entered),
-                f'unexpected AOT counters {stderr[-800:]!r}')
-        return int(stats[4])
-
-    def nested_counters(stderr):
-        stats = re.search(rb'elfrun AOT nested_runs=(\d+) nested_blocks=(\d+) nested_fuel_exits=(\d+) '
-                          rb'nested_memory_exits=(\d+)\n', stderr)
-        require(stats, f'missing nested-region counters {stderr[-800:]!r}')
-        return tuple(map(int, stats.groups()))
-
-    def inherited_terminal(command):
-        master, slave = os.openpty()
-        try:
-            result = subprocess.run([*command, 'termios'], stdin=slave, stdout=slave,
-                                    stderr=subprocess.PIPE, timeout=10, env=clean_environment())
-            require(result.returncode == 0, f'inherited termios exit={result.returncode}, stderr={result.stderr[:700]!r}')
-        finally:
-            os.close(slave)
-            os.close(master)
-
-    baseline_stderr, baseline_ns = timed(clean_environment())
-    require(not baseline_stderr, f'unexpected baseline stderr {baseline_stderr[-500:]!r}')
-    expect(run([*command, 'multi-block']), 0, b'')
-    expect(run([*command, 'data-loop']), 0, b'')
-    expect(run([*command, 'fair-scheduling'], timeout=10), 0, b'')
-    expect(run([*command, 'anonymous-code-discard']), 0, b'')
-    expect(run([*command, 'vector-loop']), 0, b'')
-    expect(run([*command, 'pointer-loop']), 0, b'')
-    for mode in ('loop-in-page', 'cross-page'):
-        expect(run([*command, mode]), 0, b'')
-    expect(run([*command, 'scan-bitset']), 0, b'')
-    for mode in ('equal', 'exit-early'):
-        expect(run([*command, mode]), 0, b'')
-    zero_commands = command, ([launcher, 'run', variant] if launcher else [variant])
-    if not launcher:
-        inherited_terminal(command)
-        expect(run([*command, 'revoke']), -11, b'')
-        expect(run([*command, 'guard-data']), -11, b'')
-        expect(run([*command, 'keep-pointer-read-only']), -11, b'')
-        expect(run([*command, 'blocked-nested-write']), -11, b'')
-        expect(run([*command, 'x-page-fault']), -11, b'')
-        zero_statuses = []
-        for target in zero_commands:
-            zero = run([*target, 'zero'])
-            require(zero.returncode in (0, 77) and not zero.stdout, 'Linux cache-line zero failed')
-            zero_statuses.append(zero.returncode)
-            if zero.returncode == 0:
-                expect(run([*target, 'write-protected']), -11, b'')
-        if zero_statuses[-1] == 0:
-            expect(run([*zero_commands[-1], 'near-miss']), 0, b'')
-        return {'native_loop_ns': baseline_ns, 'zero_line_tested': zero_statuses == [0, 0]}
-
-    environment = clean_environment(ELFRUN_FIXED_AOT='1', ELFRUN_TRACE='1')
-    stderr, aot_ns = timed(environment)
-    compilation_ns = counters(stderr, entered=None, invalidated=0)
-    require(nested_counters(stderr)[1] > 0, 'hot loop did not fuse across the outer backedge')
-    require(b'elfrun translated fast_clocks=2\n' in stderr, 'translated clock calls missed the fast path')
-    scheduled = run([*command, 'fair-scheduling'], environment=environment, timeout=10)
-    expect(scheduled, 0, b'')
-    entered, _, fuel_exits, _ = nested_counters(scheduled.stderr)
-    require(entered > 0 and fuel_exits > 0, 'sibling missed the nested-region scheduling boundary')
-    revoked = run([*command, 'revoke'], environment=environment)
-    expect(revoked, 139, b'')
-    counters(revoked.stderr, entered=1, invalidated=1)
-    for target in zero_commands:
-        expect(run([*target, 'zero']), 0, b'')
-        zero = run([*target, 'zero'], environment=environment)
-        expect(zero, 0, b'')
-        counters(zero.stderr, entered=1, invalidated=0)
-        require(b'elfrun AOT zero_runs=1 zero_bytes=320\n' in zero.stderr, 'zero fill did not run natively')
-        protected = run([*target, 'write-protected'], environment=environment)
-        expect(protected, 139, b'')
-        counters(protected.stderr, entered=0, invalidated=0)
-    different_base = run([*zero_commands[-1], 'near-miss'], environment=environment)
-    expect(different_base, 0, b'')
-    counters(different_base.stderr, entered=0, invalidated=0)
-    region = run([*command, 'multi-block'], environment=environment)
-    expect(region, 0, b'')
-    require(aot_pack_report(region.stderr, 'none') == 1, 'did not run the linked region')
-    vector = run([*command, 'vector-loop'], environment=environment)
-    expect(vector, 0, b'')
-    require(b'elfrun AOT vector_runs=1\n' in vector.stderr, 'integer SIMD region missed the AOT path')
-    with tempfile.TemporaryDirectory(prefix='elfrun-aot-pack-', dir='/private/tmp') as temporary:
-        root = Path(temporary)
-        compiled = run([launcher, 'aot-pack', binary])
-        expect(compiled, 0)
-        expect(run([launcher, 'aot-pack', binary]), 0, compiled.stdout)
-        pack = root / 'fixture.aot'
-        pack.write_bytes(compiled.stdout)
-        cached = environment | {'ELFRUN_AOT_PACK': str(pack)}
-        region = run([*command, 'multi-block'], environment=cached)
-        expect(region, 0, b'')
-        require(aot_pack_report(region.stderr, 'hit') == 1, 'did not run the cached linked region')
-        vector = run([*command, 'vector-loop'], environment=cached)
-        expect(vector, 0, b'')
-        require(aot_pack_report(vector.stderr, 'hit') == 0 and b'elfrun AOT vector_runs=1\n' in vector.stderr,
-                'cached integer SIMD region missed the AOT path')
-        pointer = run([*command, 'pointer-loop'], environment=cached)
-        expect(pointer, 0, b'')
-        require(aot_pack_report(pointer.stderr, 'hit') == 0 and b'elfrun AOT pointer_runs=1\n' in pointer.stderr,
-                'cached pointer loop missed the AOT path')
-        readonly = run([*command, 'keep-pointer-read-only'], environment=cached)
-        expect(readonly, 139, b'')
-        require(aot_pack_report(readonly.stderr, 'hit') == 0 and b'elfrun AOT pointer_runs=0\n' in readonly.stderr,
-                'pointer loop accepted a store into read-only guest data')
-        nested = run([*command, 'loop-in-page'], environment=cached)
-        expect(nested, 0, b'')
-        aot_pack_report(nested.stderr, 'hit')
-        entries, blocks, fuel, memory = nested_counters(nested.stderr)
-        require(entries == 1 and blocks >= 12 and fuel == memory == 0,
-                'nested loop left the validated page or split into multiple entries')
-        crossed = run([*command, 'cross-page'], environment=cached)
-        expect(crossed, 0, b'')
-        require(nested_counters(crossed.stderr)[3] > 0, 'cross-page access missed the precise fallback')
-        fault = run([*command, 'x-page-fault'], environment=cached)
-        expect(fault, 139, b'')
-        require(nested_counters(fault.stderr)[3] == 1 and b'elfrun: translated ARM64 stopped' in fault.stderr,
-                'cross-page fault did not return through the guest fault path')
-        readonly = run([*command, 'blocked-nested-write'], environment=cached)
-        expect(readonly, 139, b'')
-        require(nested_counters(readonly.stderr)[0] == 0, 'nested region entered with a read-only window')
-        bitset = run([*command, 'scan-bitset'], environment=cached)
-        expect(bitset, 0, b'')
-        aot_pack_report(bitset.stderr, 'hit')
-        stats = re.search(rb'elfrun AOT bitset_runs=1 bitset_blocks=(\d+)\n', bitset.stderr)
-        require(stats and int(stats[1]) >= 3, 'bitset walk missed the guarded native region')
-        for mode in ('equal', 'exit-early'):
-            compare = run([*command, mode], environment=cached)
-            expect(compare, 0, b'')
-            require(b'elfrun AOT head_runs=1\n' in compare.stderr, 'side-exit region missed the AOT path')
-        data_region = run([*command, 'data-loop'], environment=cached)
-        expect(data_region, 0, b'')
-        require(aot_pack_report(data_region.stderr, 'hit') == 1, 'did not run the cached scalar memory region')
-        guarded = run([*command, 'guard-data'], environment=cached)
-        expect(guarded, 139, b'')
-        require(aot_pack_report(guarded.stderr, 'hit') == 0, 'accepted a store into read-only guest data')
-        revoked = run([*command, 'revoke'], environment=cached)
-        expect(revoked, 139, b'')
-        counters(revoked.stderr, entered=1, invalidated=1)
-        aot_pack_report(revoked.stderr, 'hit')
-        other = run([*zero_commands[-1], 'multi-block'], environment=cached)
-        expect(other, 0, b'')
-        require(aot_pack_report(other.stderr, 'rejected') == 1, 'mismatched ELF did not rebuild')
-        supervisors = []
-        control = root / 'control.sock'
-        rootfs = root / 'rootfs'
-        rootfs.mkdir()
-        shutil.copy2(binary, rootfs / 'fixture')
-        inherited_terminal([launcher, 'run', '--rootfs', rootfs, '/fixture'])
-        try:
-            start_instance(launcher, rootfs, control, supervisors)
-            region = run([launcher, 'run', '--instance', control, '/fixture', 'multi-block'], environment=cached)
-            expect(region, 0, b'')
-            require(aot_pack_report(region.stderr, 'hit') == 1, 'instance did not use the cache')
-        finally:
-            clean_instances(supervisors)
-        # The final word is the emitted return in the last region. A mismatch
-        # must discard the entire cache, even when earlier records were accepted.
-        corrupted = bytearray(compiled.stdout)
-        corrupted[-1] ^= 1
-        pack.write_bytes(corrupted)
-        result = run([*command, 'multi-block'], environment=cached)
-        expect(result, 0, b'')
-        require(aot_pack_report(result.stderr, 'rejected') == 1, 'modified native text was accepted')
-    return {'dbt_loop_ns': baseline_ns, 'aot_loop_ns': aot_ns, 'aot_compilation_ns': compilation_ns,
-            'aot_pack_bytes': len(compiled.stdout), 'aot_pack_status': 'hit', 'sandbox': 'App Sandbox'}
+        return {'elapsed_seconds': round(time.monotonic() - start, 3)}
 
 
 def check_claude_install(launcher, rootfs, resolver):
@@ -1301,12 +816,9 @@ def execute(args, cases, fixture, host_arch, worker=None):
             return [worker, 'run', '--rootfs', args.rootfs, executable]
         return ['chroot', args.rootfs, executable]
 
-    def guest(arguments, payload, executable=None):
+    def guest(arguments, payload):
         if args.backend == 'macos-runtime':
             return run([worker, 'run', '--rootfs', args.rootfs, '/bin/busybox', *arguments], payload)
-        if executable:
-            command = with_fds([executable, *arguments], fixture.binary, fixture.interpreter)
-            return run(command, payload, cwd=worker.parent)
         return run([fixture.interpreter, fixture.binary, *arguments], payload)
 
     with tempfile.TemporaryDirectory(prefix='elf-thread-fixtures-') as temporary:
@@ -1355,21 +867,11 @@ def execute(args, cases, fixture, host_arch, worker=None):
             for case in cases:
                 record = {'case': case, 'trial': trial, 'result': 'PASS'}
                 try:
-                    if case in CORE_FIXTURES:
+                    if case == 'core.fd-table':
                         core = args.runtime_dir / 'core'
-                        fixture, implementation = CORE_FIXTURES[case]
-                        binary = compile_fixture(fixture, '-I', core, core / implementation, '-lm')
+                        unit = Path(__file__).resolve().parents[1] / 'core/test_fd_table.c'
+                        binary = compile_fixture(unit, '-I', core, core / 'fd_table.c')
                         expect(run([binary]), 0, b'')
-                    elif case in MAC_JIT_CASES:
-                        mode, stdout = MAC_JIT_CASES[case]
-                        bundle = worker.parent / 'ELFRuntimeWorker.app'
-                        probe = bundle / 'Contents/MacOS/ELFRuntimeWorker'
-                        expect(run([probe, '--jit-probe', mode]), 0, stdout)
-                        record['guest_page_size'] = 4096
-                    elif case == MAC_SYSCALL_CASE:
-                        binary = cross_compile_pie('syscall_entry_aarch64.S')
-                        record['fixture_sha256'] = hashlib.sha256(binary.read_bytes()).hexdigest()
-                        record.update(check_syscall_veneer([worker, 'run', binary]))
                     elif case == FD_EVENTS_CASE:
                         source = 'fd_events.c'
                         if args.fd_events_elf:
@@ -1383,38 +885,6 @@ def execute(args, cases, fixture, host_arch, worker=None):
                         record['fixture_sha256'] = hashlib.sha256(binary.read_bytes()).hexdigest()
                         command = [worker, 'run', binary] if args.backend == 'macos-runtime' else [binary]
                         expect(run(command), 0, b'epoll/eventfd: wake, timeout, pipes and FD reuse OK\n')
-                    elif case == PROC_FD_REOPEN_CASE:
-                        source = 'proc_fd_reopen.c'
-                        if windows:
-                            binary = args.windows_dir / 'proc_fd_reopen_x86_64.elf'
-                        elif args.backend == 'macos-runtime':
-                            binary = cross_compile_pie(source)
-                        else:
-                            binary = args.proc_fd_reopen_elf or compile_fixture(
-                                source, '-nostdlib', '-ffreestanding', '-fno-stack-protector', '-fPIE', '-pie',
-                                '-Wl,--no-dynamic-linker,-z,max-page-size=16384')
-                            command = [binary]
-                        record['fixture_sha256'] = file_sha256(binary)
-                        local = b'proc fd reopen: rights, offsets and shared data OK\n'
-                        transferred = local + b'proc fd reopen: SCM_RIGHTS child OK\n'
-                        if args.backend == 'macos-runtime':
-                            expect(run([worker, 'run', binary]), 0, local)
-                            with tempfile.TemporaryDirectory(prefix='elfrun-proc-fd-', dir='/private/tmp') as folder:
-                                root = Path(folder) / 'root'
-                                root.mkdir()
-                                shutil.copy2(binary, root / 'probe')
-                                control = Path(folder) / 'control.sock'
-                                supervisors = []
-                                try:
-                                    start_instance(worker, root, control, supervisors)
-                                    expect(run([worker, 'run', '--instance', control, '/probe']), 0, transferred)
-                                    expect(run([worker, 'instance-stop', control]), 0)
-                                finally:
-                                    clean_instances(supervisors)
-                        elif windows:
-                            expect(windows_desktop_fixture(args, '/proc_fd_reopen'), 0, transferred)
-                        else:
-                            expect(run(command), 0, transferred)
                     elif case == X86_FD_EVENTS_CASE:
                         if windows:
                             binary = args.windows_dir / 'fd_events_x86_64.elf'
@@ -1503,9 +973,6 @@ def execute(args, cases, fixture, host_arch, worker=None):
                                     guest_pc, = struct.unpack('<Q', protected.stdout)
                                     require(f'elfrun: translated ARM64 stopped at {guest_pc:#x} '.encode()
                                             in protected.stderr, 'the store fault must restore its exact guest PC')
-                                if mode == 'xpage-noexec':
-                                    require(b'UC_ERR_FETCH_PROT' in protected.stderr,
-                                            'the warm cross-page branch must fault when it fetches RW code')
                             if mode == 'protection' and folded:
                                 protection_folds = re.search(rb'translated folded_branches=(\d+)', protected.stderr)
                                 require(protection_folds and int(protection_folds[1]) > 0,
@@ -1530,7 +997,7 @@ def execute(args, cases, fixture, host_arch, worker=None):
                                     'warm same-page pairs must hit, while unaligned and crossing pairs must miss')
                             record.update(pair_loads=loads, pair_stores=paired_stores,
                                           slow_pair_loads=slow_loads, slow_pair_stores=slow_stores)
-                        for mode, access in (('jump-load-fault', 'READ'), ('kill-store-fault', 'WRITE')):
+                        for mode in ('jump-load-fault', 'kill-store-fault'):
                             fault = run([*command, mode], environment=stats_env)
                             expect(fault, 139 if macos else -11)
                             require(len(fault.stdout) == 16, f'{mode} did not report the pair PC and fault address')
@@ -1539,8 +1006,6 @@ def execute(args, cases, fixture, host_arch, worker=None):
                                 location = f'elfrun: translated ARM64 stopped at {pc:#x} (address {address:#x})'
                                 require(location.encode() in fault.stderr,
                                         f'{mode} must restore the pair instruction PC and fault on the second access')
-                                require(f'UC_ERR_{access}_'.encode() in fault.stderr,
-                                        f'{mode} must report a guest {access.lower()} fault')
                         pair_rwx = run([*command, 'vm-pair-rwx'], environment=stats_env)
                         expect(pair_rwx, 0, b'')
                         if invalidation:
@@ -1551,101 +1016,9 @@ def execute(args, cases, fixture, host_arch, worker=None):
                             require(pair_writes >= 2 and pair_blocks > 0,
                                     'the pair must check both writes and invalidate cached code')
                             record.update(pair_rwx_write_checks=pair_writes, pair_invalidated_blocks=pair_blocks)
-                        trace_pattern = (rb'translated traces samples=(\d+) promotions=(\d+) compiled=(\d+) '
-                                         rb'side_exits=(\d+) demotions=(\d+)')
-                        trace_env = stats_env | {'ELFRUN_HOT_TRACES': '1'}
-                        for mode in ('hot-trace', 'alternating'):
-                            result = run([*command, mode], environment=trace_env)
-                            expect(result, 0, b'')
-                            trace = re.search(trace_pattern, result.stderr)
-                            if not trace:
-                                continue
-                            samples, promotions, compiled, side_exits, demotions = map(int, trace.groups())
-                            if mode == 'hot-trace':
-                                require(promotions >= 4 and compiled > promotions and side_exits >= 16 and demotions > 0,
-                                        f'trace did not retrain or recompile after an RWX write: {trace.groups()!r}')
-                                record.update(trace_samples=samples, trace_promotions=promotions,
-                                              trace_compilations=compiled, trace_side_exits=side_exits,
-                                              trace_demotions=demotions)
-                            else:
-                                require(0 < samples <= 16 and promotions == compiled == side_exits == demotions == 0,
-                                        f'balanced branch should finish training without a trace: {trace.groups()!r}')
-                                record['balanced_trace_samples'] = samples
                         if macos:
                             expect(run([*command, 'raw-svc']), 132, b'')
                             record['sandbox'] = 'App Sandbox'
-                            if 'trace_promotions' in record:
-                                with tempfile.TemporaryDirectory(prefix='elfrun-trace-', dir='/private/tmp') as temporary_root:
-                                    root = Path(temporary_root)
-                                    shutil.copy2(binary, root / 'guest')
-                                    control = root / 'control.sock'
-                                    supervisors = []
-                                    try:
-                                        start_instance(worker, root, control, supervisors)
-                                        cmd = [worker, 'run', '--instance', control, '/guest', 'hot-trace']
-                                        result = run(cmd, environment=trace_env)
-                                        expect(result, 0, b'')
-                                        require(re.search(trace_pattern, result.stderr),
-                                                'instance did not forward the trace option')
-                                    finally:
-                                        clean_instances(supervisors)
-                    elif case == NATIVE_REBASE_CASE:
-                        source = 'native_rebase_aarch64.S'
-                        lazy = cross_compile_pie(source, fixed=True)
-                        eager = cross_compile_pie(source, fixed=True, link_flags=('--emit-relocs',))
-                        environment = clean_environment(ELFRUN_NATIVE_REBASE='1', ELFRUN_TRACE='1')
-                        for binary, fixups, misses in ((eager, 4, False), (lazy, 1, True)):
-                            check_fixed_binary(binary)
-                            translated = run([worker, 'run', binary])
-                            expect(translated, 0, b'')
-                            require(not translated.stderr, 'ordinary fixed ELF unexpectedly used native rebase')
-                            result = run([worker, 'run', binary], environment=environment)
-                            expect(result, 0, b'')
-                            require(f' fixups={fixups}\n'.encode() in result.stderr, 'native rebase did not run')
-                            for marker in (b'native rebase data:', b'native rebase pair:', b'native rebase branch:'):
-                                require((marker in result.stderr) == misses, f'unexpected {marker!r} replay')
-                            for mode in ('protection', 'boundary'):
-                                protected = run([worker, 'run', binary, mode], environment=environment)
-                                expect(protected, 139, b'')
-                                require(b'elfrun fault signal=' in protected.stderr, f'{mode} did not fault')
-                            expect(run([worker, 'run', binary, 'raw'], environment=environment), 133, b'')
-                        invalid = eager.with_name('native-rebase-invalid.elf')
-                        malformed = bytearray(eager.read_bytes())
-                        struct.pack_into('<H', malformed, 58, 0)  # e_shentsize
-                        invalid.write_bytes(malformed)
-                        invalid.chmod(0o755)
-                        deferred = run([worker, 'run', invalid], environment=environment)
-                        expect(deferred, 0, b'')
-                        require(b'native rebase deferred: invalid ELF section table' in deferred.stderr,
-                                'malformed relocation metadata did not select translated execution')
-                        with tempfile.TemporaryDirectory(prefix='elfrun-rebase-', dir='/private/tmp') as temporary_root:
-                            root = Path(temporary_root)
-                            shutil.copy2(eager, root / 'guest')
-                            control = root / 'control.sock'
-                            supervisors = []
-                            try:
-                                start_instance(worker, root, control, supervisors)
-                                result = run([worker, 'run', '--instance', control, '/guest'], environment=environment)
-                                expect(result, 0, b'')
-                                require(b' fixups=4\n' in result.stderr, 'instance did not route native rebase')
-                            finally:
-                                clean_instances(supervisors)
-                        record.update(fixture_sha256=file_sha256(lazy), static_reloc_sha256=file_sha256(eager),
-                                      sandbox='App Sandbox')
-                    elif case == FIXED_AOT_CASE:
-                        source = 'fixed_aot_aarch64.S'
-                        if worker:
-                            binary = cross_compile_pie(source, fixed=True)
-                            variant = cross_compile_pie(source, fixed=True, defines=('AOT_ZERO_VARIANT',))
-                        else:
-                            flags = ('-nostdlib', '-no-pie', '-Wl,-Ttext-segment=0x200000,-z,max-page-size=16384')
-                            binary = compile_fixture(source, *flags, output='fixed-aot')
-                            variant = compile_fixture(source, *flags, '-DAOT_ZERO_VARIANT', output='fixed-aot-variant')
-                        check_fixed_binary(binary)
-                        check_fixed_binary(variant)
-                        record['fixture_sha256'] = file_sha256(binary)
-                        record['variant_sha256'] = file_sha256(variant)
-                        record.update(check_fixed_aot(binary, variant, worker))
                     elif case == CLAUDE_VERSION_CASE:
                         binary = args.claude_elf
                         check_fixed_binary(binary)
@@ -1736,8 +1109,7 @@ def execute(args, cases, fixture, host_arch, worker=None):
                             jitless_only = case == NODE_JITLESS_CASE
                             if jitless_only:
                                 expect(run([*command, '--jitless', '-p', '40+2']), 0, b'42\n')
-                            check_node_jit(command, (sources / 'node_v8_jit.cjs').read_text(), record, jitless_only,
-                                           macos=bool(worker))
+                            check_node_jit(command, (sources / 'node_v8_jit.cjs').read_text(), record, jitless_only)
                     elif case in WINDOWS_NODE_CASES:
                         binary = args.rootfs / 'usr/bin/node'
                         digest = hashlib.sha256(binary.read_bytes()).hexdigest()
@@ -1797,19 +1169,11 @@ def execute(args, cases, fixture, host_arch, worker=None):
                                                          '-Wl,--no-dynamic-linker,-z,max-page-size=16384')
                                 command = [binary]
                             record['fixture_sha256'] = hashlib.sha256(binary.read_bytes()).hexdigest()
-                            record['guest_page_size'] = 4096
-                            record.update(check_elf_jit(case, command, args.backend == 'macos-runtime'))
+                            check_elf_jit(case, command, args.backend == 'macos-runtime')
                     elif args.backend == 'windows-runtime' and case in WINDOWS_ALPINE_CASES:
                         record.update(check_windows_alpine(case, windows, args.windows_dir, fixture))
                     elif case in ABI_CASES:
-                        if args.backend == 'macos-poc':
-                            for executable in (args.poc_dir / 'run', worker):
-                                try:
-                                    check_abi(case, lambda a, p: guest(a, p, executable), fixture.architecture)
-                                except AssertionError as error:
-                                    raise AssertionError(f'{executable.name}: {error}') from error
-                        else:
-                            check_abi(case, guest, fixture.architecture)
+                        check_abi(case, guest, fixture.architecture)
                     elif case in ALPINE_CASES:
                         command = ([worker, 'run', '--rootfs', args.rootfs] if args.backend == 'macos-runtime'
                                    else ['chroot', args.rootfs])
@@ -1847,16 +1211,6 @@ def execute(args, cases, fixture, host_arch, worker=None):
                         input_file = Path(temporary) / 'fork-offset.txt'
                         input_file.write_bytes(b'AB')
                         expect(run([binary, input_file], cwd=temporary), 45, b'fork state preserved\n')
-                    elif case == SESSION_TREE_CASE:
-                        binary = compile_fixture('session_process_tree.c', '-static-pie', '-pthread', '-O2')
-                        sequence = Path(temporary) / 'session-sequence'
-                        sequence.write_bytes(b'ABCDE')
-                        record['fixture_sha256'] = hashlib.sha256(binary.read_bytes()).hexdigest()
-                        result = run([binary, sequence], cwd=temporary)
-                        ready = re.match(rb'session baseline ready parent=(\d+) child=(\d+) threads=4\n', result.stdout)
-                        require(ready is not None and ready[1] != ready[2],
-                                f'missing distinct parent and child PIDs: {result.stdout!r}, {result.stderr!r}')
-                        expect(result, 0, ready[0] + b'session baseline: TLS, shared offset, pipe, memory and wait passed\n')
                     elif case in ('memory.red-zone-x86-64', 'rewrite.generated-code-x86-64'):
                         name = ('red_zone_x86_64' if case == 'memory.red-zone-x86-64' else 'generated_code_x86_64')
                         if args.backend == 'windows-runtime':
@@ -1882,20 +1236,39 @@ def execute(args, cases, fixture, host_arch, worker=None):
                         expect(run(command), 46, stdout)
                     elif case == 'isolation.windows-appcontainer':
                         check_windows_isolation(args.windows_dir / 'elfrun.exe', args.control_dir or Path.home())
+                    elif case in GO_WORKLOADS or case == WINDOWS_GO_PREEMPT_CASE:
+                        go_case = GO_PREEMPT if case == WINDOWS_GO_PREEMPT_CASE else case
+                        architecture = 'x86_64' if windows else host_arch
+                        binary = go_fixture_path(args.go_fixtures or args.windows_dir, go_case, architecture)
+                        workload = GO_WORKLOADS[go_case]
+                        record['fixture_sha256'] = file_sha256(binary)
+                        if windows:
+                            command = [*windows, 'run']
+                            if go_case == GO_STRESS:
+                                command.append('--network')
+                            for name, value in GO_ENV.items():
+                                command += ['--env', f'{name}={value}']
+                            command.append(binary)
+                        else:
+                            command = [worker, 'run', binary] if worker else [binary]
+                        started = time.monotonic()
+                        result = run(command, environment=clean_environment(**GO_ENV), timeout=workload.timeout)
+                        record['elapsed_seconds'] = round(time.monotonic() - started, 3)
+                        expect(result, 0, workload.stdout)
                     elif case in THREAD_CASES:
                         source, mode, stdout = THREAD_CASES[case]
                         arguments = [] if mode is None else [mode]
-                        if args.thread_fixtures:
+                        if windows and case == WINDOWS_SIGNAL_CASE:
+                            binary = args.windows_dir / 'signal_thread_x86_64.elf'
+                            record['fixture_sha256'] = file_sha256(binary)
+                            expect(run([*windows, 'run', binary, *arguments]), 0, stdout)
+                        elif args.thread_fixtures:
                             name = Path(source).stem
                             binary = args.thread_fixtures / f'{name}.elf'
                             record['fixture_sha256'] = hashlib.sha256(binary.read_bytes()).hexdigest()
                             if thread_root:
                                 command = [worker, 'run', '--rootfs', thread_root, f'/{binary.name}', *arguments]
                                 expect(run(command), 0, stdout)
-                            elif worker:
-                                command = with_fds([worker, '--thread-fixture', name, *arguments],
-                                                   binary, fixture.interpreter)
-                                expect(run(command, cwd=worker.parent), 0, stdout)
                             else:
                                 expect(run([fixture.interpreter, binary, *arguments]), 0, stdout)
                         else:
@@ -1935,15 +1308,18 @@ def execute(args, cases, fixture, host_arch, worker=None):
                             mode, stdout = PAGE_CASES[case]
                             binary = compile_fixture('memory_permissions.c', '-pthread')
                             expect(run([binary, mode]), 0, stdout)
-                    elif case == 'rewrite.x18-interrupt':
-                        record.update(check_interrupt(args.poc_dir))
                     elif args.backend == 'macos-runtime':
                         source = 'raw_darwin_aarch64.S'
                         probe = cross_compile_pie(source)
                         control = compile_fixture(source, output='raw-darwin-control')
-                        check_runtime_isolation(case, worker, control, probe, args.control_dir)
+                        spawn_control = None
+                        if case == 'isolation.inherited-fd':
+                            darwin_host = args.runtime_dir / 'host/darwin'
+                            spawn_control = compile_fixture('darwin_spawn_control.c', '-I', darwin_host,
+                                                            darwin_host / 'process.c')
+                        check_runtime_isolation(case, worker, control, probe, args.control_dir, spawn_control)
                     else:
-                        record.update(check_isolation(args.poc_dir, worker, args.control_dir))
+                        raise AssertionError(f'{case} has no runner on {args.backend}')
                 except (AssertionError, OSError, json.JSONDecodeError, subprocess.TimeoutExpired) as error:
                     record.update(result='FAIL', detail=str(error))
                 detail = ' ' + record['detail'] if 'detail' in record else ''
@@ -1954,9 +1330,8 @@ def execute(args, cases, fixture, host_arch, worker=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--backend', choices=('macos-poc', 'macos-runtime', 'windows-runtime', 'linux-native'))
+    parser.add_argument('--backend', choices=('macos-runtime', 'windows-runtime', 'linux-native'))
     parser.add_argument('--rootfs', type=lambda path: Path(path).resolve())
-    parser.add_argument('--poc-dir', type=lambda path: Path(path).resolve())
     parser.add_argument('--control-dir', type=lambda path: Path(path).resolve())
     parser.add_argument('--thread-fixtures', type=lambda path: Path(path).resolve(),
                         help='use matching prebuilt musl thread ELF files on both backends')
@@ -1978,8 +1353,6 @@ def main():
                         help='reuse the same prebuilt TCP test ELF on macOS and Linux')
     parser.add_argument('--instance-elf', type=lambda path: Path(path).resolve(),
                         help='reuse the same prebuilt Unix socket ELF on macOS and Linux')
-    parser.add_argument('--unicorn', type=lambda path: Path(path).resolve(),
-                        help='ARM64 Unicorn installation containing headers and a static library')
     parser.add_argument('--fixed-elf', type=lambda path: Path(path).resolve(),
                         help='reuse the exact fixed-address ARM64 fixture')
     parser.add_argument('--claude-elf', type=lambda path: Path(path).resolve(),
@@ -1988,24 +1361,24 @@ def main():
                         help='prebuilt Alpine AArch64 vfs_install.c executable')
     parser.add_argument('--gvisor-elf', type=lambda path: Path(path).resolve(),
                         help='prebuilt gVisor common-suite ELF for the selected backend')
-    parser.add_argument('--proc-fd-reopen-elf', type=lambda path: Path(path).resolve(),
-                        help='reuse a prebuilt fd.proc-reopen ELF on linux-native')
     parser.add_argument('--windows-dir', type=lambda path: Path(path).resolve(),
                         help='directory with elfrun.exe and its matching x86-64 smoke ELF')
+    parser.add_argument('--go-fixtures', type=lambda path: Path(path).resolve(),
+                        help='static PIE Go ELFs from go_fixtures.py, shared by all backends')
     parser.add_argument('--crossover-wine', type=lambda path: Path(path).resolve(),
                         help='run the Windows engine test executable with this CrossOver Wine binary')
     parser.add_argument('--crossover-bottle', help='CrossOver bottle name or absolute path')
     parser.add_argument('--linux-chroot', action='store_true',
                         help='run Alpine rootfs cases using native Linux chroot with --rootfs')
     parser.add_argument('--case', action='append',
-                        choices=(ABI_CASES + MAC_CASES + NATIVE_CASES + tuple(THREAD_CASES)
-                                 + ('isolation.inherited-fd',) + ALPINE_CASES + ALPINE_MAC_ONLY
-                                 + X86_LINUX_CASES + tuple(MAC_JIT_CASES) + ELF_JIT_CASES
-                                 + (ELF_JIT_SHADOW, ELF_JIT_BATCH, MAC_SYSCALL_CASE, FIXED_ELF_CASE, FIXED_AOT_CASE,
-                                    CLAUDE_VERSION_CASE, NATIVE_REBASE_CASE)
+                        choices=(ABI_CASES + NATIVE_CASES + tuple(THREAD_CASES)
+                                 + ('isolation.raw-open', 'isolation.inherited-fd') + ALPINE_CASES + ALPINE_MAC_ONLY
+                                 + X86_LINUX_CASES + ELF_JIT_CASES
+                                 + (ELF_JIT_SHADOW, ELF_JIT_BATCH, FIXED_ELF_CASE, CLAUDE_VERSION_CASE)
                                  + NODE_CASES + WINDOWS_NODE_CASES + PYTHON_CASES + CLI_CASES
-                                 + (FD_EVENTS_CASE, PROC_FD_REOPEN_CASE, TCP_HTTP_CASE, UDP_CASE, INSTANCE_CASE, VFS_INSTALL_CASE, GVISOR_COMMON_CASE, WINDOWS_ISOLATION_CASE,
-                                    CLAUDE_INSTALL_CASE, WINDOWS_PROC_CASE,
+                                 + (FD_EVENTS_CASE, TCP_HTTP_CASE, UDP_CASE, INSTANCE_CASE, VFS_INSTALL_CASE, GVISOR_COMMON_CASE, WINDOWS_ISOLATION_CASE,
+                                    *GO_WORKLOADS, WINDOWS_GO_PREEMPT_CASE,
+                                    CLAUDE_INSTALL_CASE,
                                     'loader.interpreter-handle-x86-64')))
     parser.add_argument('--cc', default='cc', help='native compiler executable')
     parser.add_argument('--list', action='store_true', help='show backend coverage')
@@ -2015,39 +1388,30 @@ def main():
     if args.list:
         print(f'{TCP_HTTP_CASE}\tlinux-native, macos-runtime, windows-runtime')
         print(f'{UDP_CASE}\tlinux-native, macos-runtime (AArch64)')
-        print(f'{CLAUDE_INSTALL_CASE}\tmacos-runtime (live HTTPS, Alpine install-tools rootfs, --unicorn)')
+        print(f'{CLAUDE_INSTALL_CASE}\tmacos-runtime (live HTTPS, Alpine install-tools rootfs)')
         print(f'{INSTANCE_CASE}\tmacos-runtime, linux-native (with chroot permission)')
         print(f'{VFS_INSTALL_CASE}\tmacos-runtime (with --rootfs and --vfs-elf)')
-        print(f'{FIXED_ELF_CASE}\tmacos-runtime (with --unicorn), linux-native (AArch64)')
-        print(f'{FIXED_AOT_CASE}\tmacos-runtime (with --unicorn), linux-native (AArch64)')
-        print(f'{NATIVE_REBASE_CASE}\tmacos-runtime (with --unicorn)')
-        print(f'{CLAUDE_VERSION_CASE}\tmacos-runtime (with --unicorn), linux-native (with --linux-chroot)')
+        print(f'{FIXED_ELF_CASE}\tmacos-runtime, linux-native (AArch64)')
+        print(f'{CLAUDE_VERSION_CASE}\tmacos-runtime, linux-native (with --linux-chroot)')
         print(f'{GVISOR_COMMON_CASE}\tlinux-native, macos-runtime, windows-runtime (with --gvisor-elf)')
         for case in ABI_CASES:
-            print(f'{case}\tmacos-poc, macos-runtime, windows-runtime, linux-native (with rootfs)')
-        for case in MAC_CASES:
-            backend = 'macos-poc, macos-runtime' if case == 'isolation.raw-open' else 'macos-poc'
-            print(f'{case}\t{backend}')
+            print(f'{case}\tmacos-runtime, windows-runtime, linux-native (with rootfs)')
+        print('isolation.raw-open\tmacos-runtime')
         for case in NATIVE_CASES:
             backend = 'linux-native'
             if case == VDSO_CASE:
                 backend += ', macos-runtime, windows-runtime'
             if case in ('loader.static-entry', 'loader.static-pie'):
                 backend += ' (AArch64)'
-            if case == 'loader.static-pie' or case in CORE_FIXTURES:
+            if case in ('loader.static-pie', 'core.fd-table'):
                 backend += ', macos-runtime'
             print(f'{case}\t{backend}')
         print('isolation.inherited-fd\tmacos-runtime')
-        for case in MAC_JIT_CASES:
-            print(f'{case}\tmacos-runtime (16 KiB host pages)')
         print(f'{ELF_JIT_ALIAS}\tmacos-runtime, linux-native (AArch64)')
         print(f'{ELF_JIT_THREADS}\tmacos-runtime (AArch64)')
-        print(f'{ELF_JIT_HOT}\tmacos-runtime (AArch64)')
         print(f'{ELF_JIT_SHADOW}\tmacos-runtime, linux-native (AArch64)')
         print(f'{ELF_JIT_BATCH}\tmacos-runtime, linux-native (AArch64)')
-        print(f'{MAC_SYSCALL_CASE}\tmacos-runtime (AArch64)')
         print(f'{FD_EVENTS_CASE}\tmacos-runtime, linux-native (AArch64)')
-        print(f'{PROC_FD_REOPEN_CASE}\tmacos-runtime, linux-native (AArch64 and x86-64), windows-runtime')
         for case in NODE_CASES:
             print(f'{case}\tmacos-runtime, linux-native (opt-in, AArch64 Node rootfs)')
         for case in PYTHON_CASES:
@@ -2055,9 +1419,13 @@ def main():
         for case in CLI_CASES:
             print(f'{case}\tmacos-runtime, windows-runtime, linux-native (opt-in, Alpine CLI rootfs)')
         for case in THREAD_CASES:
-            windows = ', windows-runtime (with rootfs)' if case == 'thread.pthread-tls-join' else ''
+            windows = ''
+            if case == 'thread.pthread-tls-join':
+                windows = ', windows-runtime (with rootfs)'
+            elif case == WINDOWS_SIGNAL_CASE:
+                windows = ', windows-runtime (x86-64)'
             macos = ', macos-runtime (prebuilt musl fixtures)' if case in MUSL_THREAD_CASES else ''
-            print(f'{case}\tlinux-native, macos-poc (prebuilt fixtures){macos}{windows}')
+            print(f'{case}\tlinux-native{macos}{windows}')
         for case in ALPINE_CASES:
             print(f'{case}\tmacos-runtime (with rootfs), linux-native (with chroot)')
         for case in ALPINE_MAC_ONLY:
@@ -2066,8 +1434,10 @@ def main():
             print(f'{case}\twindows-runtime, linux-native (x86-64)')
         print('process.fork-x86-64\tlinux-native (x86-64)')
         print('isolation.windows-appcontainer\twindows-runtime')
+        for case in GO_WORKLOADS:
+            print(f'{case}\tlinux-native, macos-runtime, windows-runtime (with --go-fixtures)')
+        print(f'{WINDOWS_GO_PREEMPT_CASE}\twindows-runtime (alias for {GO_PREEMPT})')
         print('loader.interpreter-handle-x86-64\twindows-runtime (with rootfs)')
-        print(f'{WINDOWS_PROC_CASE}\twindows-runtime (with rootfs)')
         for case in WINDOWS_NODE_CASES:
             print(f'{case}\twindows-runtime (with --nodejs build and x86-64 rootfs)')
         return 0
@@ -2083,18 +1453,19 @@ def main():
     if args.linux_chroot and (args.backend != 'linux-native' or not args.rootfs):
         parser.error('--linux-chroot requires linux-native and --rootfs')
     host_arch = MACHINE_ALIASES.get(platform.machine(), platform.machine())
+    go_selected = set(args.case or ()) & GO_WORKLOADS.keys()
+    if go_selected and not args.go_fixtures and args.backend != 'windows-runtime':
+        parser.error('the selected Go cases require --go-fixtures')
+    if go_selected and args.backend == 'linux-native' and host_arch not in ('aarch64', 'x86_64'):
+        parser.error('the selected Go cases require AArch64 or x86-64 Linux')
     install_selected = CLAUDE_INSTALL_CASE in (args.case or ())
-    if install_selected and (args.backend != 'macos-runtime' or not args.rootfs or not args.unicorn):
-        parser.error('app.claude-install-arm64 requires macos-runtime with --rootfs and --unicorn')
+    if install_selected and (args.backend != 'macos-runtime' or not args.rootfs):
+        parser.error('app.claude-install-arm64 requires macos-runtime with --rootfs')
     if UDP_CASE in (args.case or ()) and args.backend not in ('macos-runtime', 'linux-native'):
         parser.error('net.udp-arm64 requires macos-runtime or linux-native')
-    fixed_selected = bool(set(args.case or ()) & {FIXED_ELF_CASE, FIXED_AOT_CASE, CLAUDE_VERSION_CASE, CLAUDE_INSTALL_CASE})
-    if fixed_selected and (host_arch != 'aarch64' or args.backend not in ('macos-runtime', 'linux-native')
-                           or (args.backend == 'macos-runtime' and not args.unicorn)):
-        parser.error('fixed ARM64 cases require linux-native or macos-runtime with --unicorn')
-    if NATIVE_REBASE_CASE in (args.case or ()) and (
-            args.backend != 'macos-runtime' or host_arch != 'aarch64' or not args.unicorn):
-        parser.error('native rebase requires macos-runtime with ARM64 --unicorn')
+    fixed_selected = bool(set(args.case or ()) & {FIXED_ELF_CASE, CLAUDE_VERSION_CASE, CLAUDE_INSTALL_CASE})
+    if fixed_selected and (host_arch != 'aarch64' or args.backend not in ('macos-runtime', 'linux-native')):
+        parser.error('fixed ARM64 cases require linux-native or macos-runtime on AArch64')
     if CLAUDE_VERSION_CASE in (args.case or ()) and (
             not args.claude_elf or not args.rootfs or (args.backend == 'linux-native' and not args.linux_chroot)):
         parser.error('app.claude-version-arm64 requires --claude-elf and --rootfs (with --linux-chroot on Linux)')
@@ -2109,31 +1480,22 @@ def main():
         parser.error('supply both CrossOver options with windows-runtime on macOS')
     if set(args.case or ()) & set(WINDOWS_NODE_CASES) and (args.backend != 'windows-runtime' or not args.rootfs):
         parser.error('Windows Node cases require windows-runtime and an x86-64 --rootfs with Node')
-    if GVISOR_COMMON_CASE in (args.case or ()) and (not args.gvisor_elf or args.backend == 'macos-poc'):
+    if GVISOR_COMMON_CASE in (args.case or ()) and not args.gvisor_elf:
         parser.error('gvisor.common requires --gvisor-elf on Linux or a runtime worker')
     if node_selected and (host_arch != 'aarch64' or not args.rootfs
                           or (args.backend == 'linux-native' and not args.linux_chroot)):
         parser.error('Node cases require an AArch64 --rootfs with Node and --linux-chroot on Linux')
     if python_selected and (not args.rootfs or (args.backend == 'linux-native' and not args.linux_chroot)):
         parser.error('Python cases require an Alpine --rootfs with python3 and --linux-chroot on Linux')
-    if cli_selected and (not args.rootfs or args.backend == 'macos-poc'
-                         or (args.backend == 'linux-native' and not args.linux_chroot)):
+    if cli_selected and (not args.rootfs or (args.backend == 'linux-native' and not args.linux_chroot)):
         parser.error('CLI cases require an Alpine --rootfs with ripgrep, Vim and tmux and --linux-chroot on Linux')
-    if args.backend == 'macos-poc':
-        if not (args.poc_dir and args.control_dir and args.rootfs):
-            parser.error('macos-poc requires --poc-dir, --control-dir and --rootfs')
-        if set(args.case or ()) - set(ABI_CASES + MAC_CASES + tuple(THREAD_CASES)):
-            parser.error('the selected fixtures are unavailable on macos-poc')
-        if not args.thread_fixtures and set(args.case or ()) & set(THREAD_CASES):
-            parser.error('macos-poc thread cases require --thread-fixtures')
-        cases = args.case or (ABI_CASES + MAC_CASES + (tuple(THREAD_CASES) if args.thread_fixtures else ()))
-    elif args.backend == 'macos-runtime':
+    if args.backend == 'macos-runtime':
         alpine = ABI_CASES + ALPINE_CASES + ALPINE_MAC_ONLY if args.rootfs else ()
         available = RUNTIME_MAC_CASES + alpine + (MUSL_THREAD_CASES if args.thread_fixtures else ())
         cases = args.case or available
-        choices = (available + NODE_CASES + PYTHON_CASES + CLI_CASES
+        choices = (available + NODE_CASES + PYTHON_CASES + CLI_CASES + tuple(GO_WORKLOADS)
                    + (GVISOR_COMMON_CASE, TCP_HTTP_CASE, INSTANCE_CASE, VFS_INSTALL_CASE,
-                      FIXED_ELF_CASE, FIXED_AOT_CASE, CLAUDE_VERSION_CASE, CLAUDE_INSTALL_CASE, UDP_CASE, NATIVE_REBASE_CASE))
+                      FIXED_ELF_CASE, CLAUDE_VERSION_CASE, CLAUDE_INSTALL_CASE, UDP_CASE))
         if set(cases) - set(choices):
             parser.error('the selected fixtures are unavailable on macos-runtime')
         if set(cases) & set(('isolation.raw-open', 'isolation.inherited-fd') + ALPINE_MAC_ONLY) and not args.control_dir:
@@ -2142,20 +1504,21 @@ def main():
         available = (WINDOWS_ENGINE_CASES if crossover else WINDOWS_CASES) + (
             WINDOWS_ALPINE_CASES if args.rootfs else ())
         cases = args.case or available
-        if (set(cases) - set(available + WINDOWS_NODE_CASES + PYTHON_CASES + CLI_CASES + (GVISOR_COMMON_CASE, TCP_HTTP_CASE))
+        if (set(cases) - set(available + WINDOWS_NODE_CASES + PYTHON_CASES + CLI_CASES
+                            + (GVISOR_COMMON_CASE, TCP_HTTP_CASE, WINDOWS_GO_PREEMPT_CASE, *GO_WORKLOADS))
                 or not args.windows_dir):
             parser.error('select Windows cases and supply --windows-dir')
     else:
-        runtime_only = (MAC_CASES + tuple(MAC_JIT_CASES) + ALPINE_MAC_ONLY
-                        + ('isolation.inherited-fd', WINDOWS_ISOLATION_CASE, 'loader.interpreter-handle-x86-64',
-                           ELF_JIT_THREADS, ELF_JIT_HOT, MAC_SYSCALL_CASE))
+        runtime_only = (ALPINE_MAC_ONLY
+                        + ('isolation.raw-open', 'isolation.inherited-fd', WINDOWS_ISOLATION_CASE, 'loader.interpreter-handle-x86-64',
+                           ELF_JIT_THREADS, WINDOWS_GO_PREEMPT_CASE))
         if set(args.case or ()) & set(runtime_only):
             parser.error('the selected tests require a macOS or Windows runtime backend')
         if set(X86_LINUX_CASES) & set(args.case or ()) and host_arch != 'x86_64':
             parser.error('the selected fixtures require native x86-64 Linux')
         if not args.linux_chroot and set(args.case or ()) & set(ALPINE_CASES):
             parser.error('Alpine Linux rootfs cases require --linux-chroot')
-        cases = args.case or ((ABI_CASES if args.rootfs else ()) + NATIVE_CASES + (PROC_FD_REOPEN_CASE,) + tuple(THREAD_CASES)
+        cases = args.case or ((ABI_CASES if args.rootfs else ()) + NATIVE_CASES + tuple(THREAD_CASES)
                               + (ALPINE_CASES if args.linux_chroot else ())
                               + ((ELF_JIT_ALIAS, ELF_JIT_SHADOW, ELF_JIT_BATCH, FD_EVENTS_CASE)
                                  if host_arch == 'aarch64' else ())
@@ -2172,17 +1535,12 @@ def main():
             require(sys.platform.startswith('linux'), 'linux-native requires a Linux host')
             if args.linux_chroot or INSTANCE_CASE in cases:
                 require(os.geteuid() == 0, '--linux-chroot requires root in the Linux test environment')
+        starting_revision = clean_revision() if args.json else '-'
         fixture = find_fixture(args.rootfs) if args.rootfs else None
-        if args.backend == 'macos-poc':
-            macos_fixture(args.rootfs, fixture)
-            with sandboxed_worker(args.poc_dir) as worker:
-                results = execute(args, cases, fixture, host_arch, worker)
-        elif args.backend == 'macos-runtime':
-            jit_probe = any(case in MAC_JIT_CASES for case in cases)
-            with runtime_launcher(args.runtime_dir, args.rootfs, jit_probe, node_selected,
-                                  args.thread_fixtures, network=bool(set(cases) & {TCP_HTTP_CASE, NODE_HTTP_CASE, UDP_CASE, CLAUDE_INSTALL_CASE}),
-                                  python_profile=python_selected, cli_profile=cli_selected,
-                                  test_elf=args.vfs_elf, unicorn=args.unicorn, install_tools=install_selected) as launcher:
+        if args.backend == 'macos-runtime':
+            with runtime_launcher(args.runtime_dir,
+                                  network=bool(set(cases) & {TCP_HTTP_CASE, NODE_HTTP_CASE, UDP_CASE,
+                                                             CLAUDE_INSTALL_CASE, GO_STRESS})) as launcher:
                 if fixed_selected:
                     check_worker_sandbox(launcher)
                 results = execute(args, cases, fixture, host_arch, launcher)
@@ -2200,6 +1558,7 @@ def main():
         if crossover:
             report['windows_runner'] = 'CrossOver engine test'
         if args.json:
+            report.update(finished_run(starting_revision))
             args.json.write_text(json.dumps(report, indent=2) + '\n')
     except (AssertionError, OSError, ValueError, subprocess.TimeoutExpired) as error:
         print(f'SETUP FAILED: {error}', file=sys.stderr)

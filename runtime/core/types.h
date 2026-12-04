@@ -13,6 +13,39 @@ typedef struct { uint32_t value; } GuestGid;
 
 typedef enum { GUEST_X86_64 = 62, GUEST_AARCH64 = 183 } GuestMachine;
 
+// A kernel object's number in its instance's object table (core/instance/object.h), the same in every
+// process: `index` names a record, `generation` the use of it. {0, 0}: no object.
+typedef struct { uint32_t index, generation; } KernelObjectId;
+
+// Linux ioctl requests that core/ answers itself or passes to an open file's KernelFileOps.ioctl,
+// which takes them by these numbers. They are the same on x86-64 and AArch64.
+enum {
+    KERNEL_TCGETS = 0x5401u,
+    KERNEL_TCSETS = 0x5402u,
+    KERNEL_TCSETSW = 0x5403u,
+    KERNEL_TCSETSF = 0x5404u,
+    KERNEL_TIOCSCTTY = 0x540Eu,
+    KERNEL_TIOCGPGRP = 0x540Fu,
+    KERNEL_TIOCSPGRP = 0x5410u,
+    KERNEL_TIOCGWINSZ = 0x5413u,
+    KERNEL_TIOCSWINSZ = 0x5414u,
+    KERNEL_FIONREAD = 0x541Bu,
+    KERNEL_FIONBIO = 0x5421u,
+    KERNEL_TIOCNOTTY = 0x5422u,
+    KERNEL_TIOCGSID = 0x5429u,
+    KERNEL_TIOCGPTPEER = 0x5441u,
+    KERNEL_FIONCLEX = 0x5450u,
+    KERNEL_FIOCLEX = 0x5451u,
+    KERNEL_FIOASYNC = 0x5452u,
+    KERNEL_TIOCGPTN = 0x80045430u,
+    KERNEL_TIOCSPTLCK = 0x40045431u,
+    // /dev/fuse (core/fs/fuse/dev.c). CLONE's argument, a descriptor, is read although _IOR says
+    // otherwise, as Linux does.
+    KERNEL_FUSE_DEV_IOC_CLONE = 0x8004e500u,         // _IOR(229, 0, uint32_t)
+    KERNEL_FUSE_DEV_IOC_BACKING_OPEN = 0x4010e501u,  // _IOW(229, 1, struct fuse_backing_map)
+    KERNEL_FUSE_DEV_IOC_BACKING_CLOSE = 0x4004e502u, // _IOW(229, 2, uint32_t)
+};
+
 // Canonical OS- and architecture-independent open/status flags.
 // All syscall entries normalize arch-specific O_* bits into KernelOpenFlags,
 // and F_GETFL re-encodes them back to the target architecture ABI.
@@ -39,14 +72,9 @@ enum {
     KOPEN_SYNC_BIT  = 04000000u,
     KOPEN_SYNC      = 04010000u,
     KOPEN_PATH      = 010000000u,
-    KOPEN_PATH_STATUS = KOPEN_PATH | KOPEN_DIRECTORY | KOPEN_NOFOLLOW,
     KOPEN_TMPFILE_BIT = 020000000u,
     KOPEN_TMPFILE   = 020040000u,
 };
-
-static inline uint64_t kernel_open_request_flags(uint64_t flags) {
-    return flags & KOPEN_PATH ? flags & (KOPEN_PATH_STATUS | KOPEN_CLOEXEC) : flags;
-}
 
 // Linux x86-64 raw O_* bits that differ from Linux AArch64 / canonical KOPEN_*.
 enum {

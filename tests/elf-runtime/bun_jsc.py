@@ -122,7 +122,6 @@ def main():
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument('--rootfs', type=Path, help='Alpine aarch64 rootfs with /usr/bin/bun')
     source.add_argument('--bun', type=Path, help='Bun ELF to run directly on native ARM64 Linux')
-    parser.add_argument('--unicorn', type=Path, help='AArch64 Unicorn built with the runtime patch')
     parser.add_argument('--worker', type=Path, help='reuse an existing macOS elfrun launcher')
     parser.add_argument('--repeat', type=int, default=2)
     parser.add_argument('--phases', action='store_true', help='measure launch, DFG warmup and steady JIT throughput')
@@ -130,8 +129,6 @@ def main():
     args = parser.parse_args()
     if args.repeat < 1:
         parser.error('--repeat must be positive')
-    if args.rootfs and not (args.worker or args.unicorn):
-        parser.error('--rootfs requires --unicorn or a compatible --worker')
 
     bun = args.bun.resolve() if args.bun else args.rootfs.resolve() / 'usr/bin/bun'
     with bun.open('rb') as binary:
@@ -142,7 +139,7 @@ def main():
         require(platform.system() == 'Darwin' and platform.machine() == 'arm64', 'expected macOS arm64')
         runtime = Path(__file__).resolve().parents[2] / 'runtime'
         launcher = (nullcontext(args.worker.resolve()) if args.worker else
-                    runtime_launcher(runtime, None, unicorn=args.unicorn.resolve()))
+                    runtime_launcher(runtime, None))
         with launcher as worker:
             with macos_command(args.rootfs.resolve(), worker, fixture) as (command, guest_fixture):
                 samples = check(command, guest_fixture, True, args.repeat, args.phases)

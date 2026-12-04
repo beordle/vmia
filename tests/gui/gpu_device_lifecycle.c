@@ -1,5 +1,5 @@
-/* Build with: cc -std=c11 -Wall -Wextra -Werror tests/gui/gpu_device_lifecycle.c runtime/core/gpu_device.c -o gpu-device-test */
-#include "../../runtime/core/gpu_device.h"
+/* Build with: cc -std=c11 -Wall -Wextra -Werror tests/gui/gpu_device_lifecycle.c runtime/legacy/core/gpu_device.c -o gpu-device-test */
+#include "../../runtime/legacy/core/gpu_device.h"
 
 // The assertions also drive the transitions when built with optimization.
 #undef NDEBUG

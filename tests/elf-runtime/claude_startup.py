@@ -161,10 +161,6 @@ def trial(args, mode):
             if error.errno != errno.EXDEV:
                 raise
             shutil.copy2(args.guest, executable)
-        if mode == 'aot':
-            environment['ELFRUN_FIXED_AOT'] = '1'
-        elif mode == 'pack':
-            environment['ELFRUN_AOT_PACK'] = str(args.pack)
         supervisors = []
         control = directory / 'control.sock'
         try:
@@ -180,8 +176,8 @@ def trial(args, mode):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--mode', action='append', choices=('native', 'dbt', 'aot', 'pack'), required=True)
-    for flag in ('native', 'launcher', 'rootfs', 'guest', 'pack', 'json'):
+    parser.add_argument('--mode', action='append', choices=('native', 'dbt'), required=True)
+    for flag in ('native', 'launcher', 'rootfs', 'guest', 'json'):
         parser.add_argument(f'--{flag}', type=lambda path: Path(path).resolve())
     parser.add_argument('--repeat', type=int, default=1)
     parser.add_argument('--timeout', type=float, default=120)
@@ -193,8 +189,6 @@ def main():
         parser.error('native mode requires --native with the matching release')
     if any(mode != 'native' for mode in args.mode) and not (args.launcher and args.rootfs and args.guest):
         parser.error('guest modes require --launcher, --rootfs and --guest')
-    if 'pack' in args.mode and not (args.pack and args.pack.is_file()):
-        parser.error('pack mode requires --pack')
 
     results = {mode: [] for mode in dict.fromkeys(args.mode)}
     modes = list(results)

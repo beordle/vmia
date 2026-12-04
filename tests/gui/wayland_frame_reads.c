@@ -1,4 +1,4 @@
-#include "../../runtime/gui/wayland/wayland.c"
+#include "../../runtime/legacy/gui/wayland/wayland.c"
 
 #include <assert.h>
 

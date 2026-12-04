@@ -1,5 +1,5 @@
 /* Build with gtk+-3.0 and wayland-client. Generate the client header and
- * protocol source with wayland-scanner from runtime/gui/wayland/protocols. */
+ * protocol source with wayland-scanner from runtime/legacy/gui/wayland/protocols. */
 #include <gdk/gdkwayland.h>
 #include <gtk/gtk.h>
 #include <stdint.h>
