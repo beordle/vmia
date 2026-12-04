@@ -11,7 +11,8 @@
 # then loads a library with dlopen, in its own process and in a fork child, and --engine aot, the
 # retired engine's name, must still run the guest, with a warning. It then runs the smoke test's
 # instruction set checks (smoke isa) on an x86-64-v2 guest CPU, as tests/linux/run.sh does with the Linux worker, and its overlay checks
-# with the root an overlay over a rootfs pack (--rootfs-writable), when python3 is there to pack
+# with the root an overlay over a rootfs pack (--rootfs-writable, then --rootfs-upper, a host
+# directory), when python3 is there to pack
 # it, the FUSE test (tests/linux/fuse.c): a daemon and its clients in separate guest processes,
 # the AF_UNIX test (tests/linux/unix.c), the POSIX shared memory test (tests/linux/shm.c), the
 # process creation test (tests/linux/spawn.c, vfork among it), and the credential checks
@@ -388,6 +389,24 @@ pack_rootfs(Path(sys.argv[2]), Path(sys.argv[3]).resolve(), (".",))' "$runtime/t
         problems=1
     else
         printf 'wine smoke: %d overlay checks passed\n' "$(grep -c '^ok ' "$out/overlay.out")"
+    fi
+    # Again with the upper layer a host directory (--rootfs-upper), as tests/apps runs. Wine keeps
+    # no extended attributes, so a Windows directory keeps no guest mode: overlay-chmod fails
+    # there, and only there.
+    rm -rf "$out/overlay-upper"
+    mkdir -p "$out/overlay-upper"
+    status=0
+    (cd "$out" && timeout "${TIMEOUT:-300}" env -i HOME="$HOME" PATH=/usr/bin:/bin WINEPREFIX="$prefix" WINEDEBUG=-all \
+        "$wine" "$worker" run --rootfs "$rootfs" --rootfs-upper "$(windows_path "$out/overlay-upper")" "$guest" \
+        overlay) >"$out/overlay-upper.raw" 2>&1 </dev/null || status=$?
+    tr -d '\r' <"$out/overlay-upper.raw" >"$out/overlay-upper.out"
+    unexpected=$(grep -E '^FAIL ' "$out/overlay-upper.out" | grep -v '^FAIL overlay-chmod:' || true)
+    if ! grep -qE '^(PASSED|FAILED)$' "$out/overlay-upper.out" || [ -n "$unexpected" ]; then
+        printf 'wine smoke: the overlay checks on a host directory failed (status %s):\n' "$status"
+        grep -v '^ok ' "$out/overlay-upper.out" | tail -n 20 | sed 's/^/    /'
+        problems=1
+    else
+        printf 'wine smoke: %d overlay checks on a host directory passed\n' "$(grep -c '^ok ' "$out/overlay-upper.out")"
     fi
 else
     printf 'wine smoke: overlay checks skipped (no python3 to pack a rootfs)\n'

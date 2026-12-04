@@ -328,7 +328,7 @@ static int write_file(const char *path, int flags, const char *text) {
 // The lower layer check_overlay expects.
 static int make_overlay_lower(const char *top) {
     static const char *const directories[] = {"", "/bin", "/etc", "/etc/dir", "/tmp", "/usr", "/usr/lib",
-                                             "/opt", "/opt/deep"};
+                                             "/opt", "/opt/deep", "/var", "/var/tmp"};
     static const char *const files[][2] = {{"/etc/issue", "lower\n"}, {"/etc/dir/x", "x"}, {"/bin/ls", "ls"},
                                            {"/usr/lib/a", "a"},         {"/opt/deep/f", "f"}, {"/opt/g", "g"}};
     char path[4096];
@@ -336,6 +336,9 @@ static int make_overlay_lower(const char *top) {
         snprintf(path, sizeof(path), "%s%s", top, directories[i]);
         if (mkdir(path, 0755)) return 1;
     }
+    // Sticky and writable by all, as Alpine's.
+    snprintf(path, sizeof(path), "%s/var/tmp", top);
+    if (chmod(path, 01777)) return 1;
     for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); ++i) {
         snprintf(path, sizeof(path), "%s%s", top, files[i][0]);
         if (!write_file(path, O_CREAT | O_EXCL, files[i][1])) return 1;
@@ -465,6 +468,12 @@ static void check_overlay(void) {
     report("overlay-mmap-new", map != MAP_FAILED && !memcmp(map, "mapped", 6), "mmap of a new file");
     if (map != MAP_FAILED) munmap(map, 4096);
     if (fd >= 0) close(fd);
+    // The first file made in a sticky directory of the lower layer copies the directory up, without
+    // the sticky bit where the upper layer cannot keep it (a Windows directory under wine): sqlite
+    // makes its temporary files in /var/tmp.
+    report("overlay-sticky-copy-up",
+           write_file("/var/tmp/f", O_CREAT | O_EXCL, "f") && !strcmp(contents("/var/tmp/f"), "f"),
+           "the first file in /var/tmp (01777)");
     check_overlay_children();
     // The network identity's /etc/hostname is mounted over the overlay, read-only.
     errno = 0;
