@@ -1572,6 +1572,7 @@ static int64_t stream_message(const GuestSockets *sockets, GuestFdResource resou
                               int writing) {
     enum { UIO_MAXIOV = 1024, LINUX_MSG_CMSG_CLOEXEC = 0x40000000 };
     uint64_t flags = args[2];
+    if ((uint32_t)flags & 0x80000000u) return -LINUX_EINVAL; // MSG_CMSG_COMPAT, a 32-bit call's
     if (!writing && (flags & LINUX_MSG_ERRQUEUE)) return -LINUX_EAGAIN;
     unsigned allowed = LINUX_MSG_DONTWAIT | LINUX_MSG_OOB |
                        (writing ? LINUX_MSG_NOSIGNAL : LINUX_MSG_PEEK | LINUX_MSG_CMSG_CLOEXEC);
@@ -1581,6 +1582,7 @@ static int64_t stream_message(const GuestSockets *sockets, GuestFdResource resou
     int error = read_value(sockets, address, &message, sizeof(message));
     if (error) return error;
     if (!writing && !writable(sockets, address, sizeof(message))) return -14;
+    if (message.name && (int32_t)message.name_length < 0) return -LINUX_EINVAL; // __copy_msghdr
     if (message.vector_count > UIO_MAXIOV) return -90;
     GuestIOVec vectors[UIO_MAXIOV];
     error = read_value(sockets, message.vectors, vectors, (size_t)message.vector_count * sizeof(*vectors));

@@ -88,7 +88,7 @@ static int64_t multiple_messages(KernelTask *task, const GuestHost *host, int wr
         int64_t now = kernel_clock_monotonic_ns();
         deadline = time[0] >= (INT64_MAX - now) / 1000000000 - 1 ? INT64_MAX : now + time[0] * 1000000000 + time[1];
     }
-    if (!writing && (flags & LINUX_MSG_CMSG_COMPAT)) return -LINUX_EINVAL;
+    if (flags & LINUX_MSG_CMSG_COMPAT) return -LINUX_EINVAL;
     if (!count) {
         // Nothing to send or take, from a descriptor that must still be a socket's.
         int64_t error = operate(task, host, GUEST_GETSOCKNAME, (const uint64_t[6]){args[0], 0, 0});
