@@ -1,7 +1,6 @@
 #include "fixed_native.h"
 #include "../arch/aarch64/insn_isa.h"
 #include "../engine/shadow/aarch64.h"
-#include "../core/sha256.h"
 #include "../core/exec_hooks.h"
 #include "../core/errno_map.h"
 #include "../core/sys_signal.h"
@@ -30,17 +29,12 @@
 #include <time.h>
 #include <unistd.h>
 
-enum { SHARED_NONE, SHARED_ARMED, SHARED_DROPPED };
-
 enum {
     FN_GUARD_BYTES = 64 * 1024,
     FN_LOW_WINDOW = UINT64_C(1) << 32,
     FN_TRANSLATED_STACK_SIZE = 8 << 20,
     FN_DISPATCH_STACK_SIZE = 1 << 18,
     FN_SIGNAL_STACK_SIZE = 1 << 16,
-    FN_BANK_BYTES = 64 << 20,
-    FN_RESERVE_PAGE_BYTES = FN_PAGE_WORDS * 24 * sizeof(uint32_t),
-    FN_PAGE_BUCKETS = 4096,
 };
 
 
@@ -55,57 +49,13 @@ typedef struct DarwinThread {
     uint64_t start_pc;
 } DarwinThread;
 
-typedef struct DarwinCodeBank {
-    unsigned char *base;
-    size_t capacity;
-    size_t used;
-    AArch64ShadowPage *pages;
-    struct DarwinCodeBank *next;
-} DarwinCodeBank;
-
-typedef struct {
-    uintptr_t page;
-    int protected;
-} FixedWatch;
-
-typedef struct {
-    uintptr_t patch_site;
-    uint32_t orig_insn;
-    uint64_t target_page;
-} DirectPatch;
-
-static _Atomic(AArch64ShadowPage *) shadow_table[FN_TABLE_SIZE];
-static AArch64ShadowPage *page_buckets[FN_PAGE_BUCKETS];
-
-static inline size_t page_bucket_index(uint64_t guest_page) {
-    uint64_t k = guest_page >> FN_PAGE_SHIFT;
-    return (size_t)((k ^ (k >> 12)) & (FN_PAGE_BUCKETS - 1));
-}
-
 static struct {
     GuestMemory *memory;
     pthread_mutex_t *lock;
     uintptr_t reservation;
     size_t reservation_size;
     uintptr_t fixed_bias;
-    _Atomic(DarwinCodeBank *) banks;
-    _Atomic(uint64_t) next_gen;
-    FixedWatch *watches;
-    size_t watch_count, watch_capacity;
-    DirectPatch *patches;
-    size_t patch_count, patch_capacity;
-    size_t host_writers;
-    uint64_t translated_pages, indirect_misses, direct_patches, syscalls;
-    uint64_t rwx_write_faults, invalidated_pages, shared_code_drops;
-    // Shared code: pages translated from a shared executable mapping, which another mapping of the
-    // same object may write at another address (a dual-mapped JIT). While the engine holds such
-    // pages (SHARED_ARMED) every writable shared mapping is read-only on the host, and a write to
-    // one, a host write scope or any change of guest memory drops all of shared code. `shared`
-    // holds the shared mappings as they were when it was armed; after a write dropped it
-    // (SHARED_DROPPED) it tells a write another thread made at the same time to retry.
-    GuestRegion *shared;
-    size_t shared_count;
-    int shared_state;
+    uint64_t syscalls;
     unsigned next_tid, threads;
     int diagnostic_fd, trace, active, watch_enabled;
     int exec_pending;
@@ -117,7 +67,6 @@ static struct {
     int cpu_chosen;
 } engine;
 
-static _Thread_local size_t host_scopes, blocked_scopes;
 
 // This engine's thread that runs `thread`, or NULL.
 static DarwinThread *engine_thread(DarwinGuestThread *thread) {
@@ -342,25 +291,7 @@ void fixed_native_set_pending_exec(GuestAddress sp, GuestAddress entry) {
 }
 
 void fixed_native_reset(GuestMemory *memory) {
-    for (size_t i = 0; i < FN_TABLE_SIZE; ++i)
-        atomic_store_explicit(&shadow_table[i], NULL, memory_order_release);
-    memset(page_buckets, 0, sizeof(page_buckets));
-    engine.watch_count = 0;
-    engine.patch_count = 0;
-    engine.shared_count = 0;
-    engine.shared_state = SHARED_NONE;
-    DarwinCodeBank *b = atomic_load_explicit(&engine.banks, memory_order_acquire);
-    while (b) {
-        AArch64ShadowPage *p = b->pages;
-        while (p) {
-            AArch64ShadowPage *next = p->next_in_bank;
-            free(p);
-            p = next;
-        }
-        b->pages = NULL;
-        b->used = FN_BANK_HEADER_SIZE;
-        b = b->next;
-    }
+    aarch64_shadow_reset();
     for (size_t i = 0; i < memory->region_count; ++i) {
         GuestRegion r = memory->regions[i];
         if (engine.reservation && r.start.value >= memory->fixed_start && r.start.value < memory->fixed_end)
@@ -386,352 +317,40 @@ void fixed_native_reset(GuestMemory *memory) {
     memory->fixed_backing = NULL;
 }
 
-static size_t table_index(uint64_t guest_page) {
-    return (size_t)((guest_page >> FN_PAGE_SHIFT) & (FN_TABLE_SIZE - 1));
-}
-
-static DarwinCodeBank *allocate_bank(void) {
-    unsigned char *mem = mmap(NULL, FN_BANK_BYTES, PROT_READ | PROT_WRITE | PROT_EXEC,
-                              MAP_ANON | MAP_PRIVATE | MAP_JIT, -1, 0);
-    if (mem == MAP_FAILED) return NULL;
-    DarwinCodeBank *bank = calloc(1, sizeof(*bank));
-    if (!bank) { munmap(mem, FN_BANK_BYTES); return NULL; }
-    uint32_t header[FN_BANK_HEADER_SIZE / 4];
-    if (aarch64_build_bank_header(header, sizeof(header))) {
-        free(bank);
-        munmap(mem, FN_BANK_BYTES);
-        return NULL;
-    }
-    jit_publish(mem, header, sizeof(header));
-    bank->base = mem;
-    bank->capacity = FN_BANK_BYTES;
-    bank->used = FN_BANK_HEADER_SIZE;
-    bank->next = atomic_load_explicit(&engine.banks, memory_order_relaxed);
-    atomic_store_explicit(&engine.banks, bank, memory_order_release);
-    return bank;
-}
-
-static void evict_page_from_table(uint64_t guest_page) {
-    size_t idx = table_index(guest_page);
-    AArch64ShadowPage *cur = atomic_load_explicit(&shadow_table[idx], memory_order_relaxed);
-    if (cur && cur->guest_page == guest_page) {
-        atomic_store_explicit(&shadow_table[idx], NULL, memory_order_release);
-        ++engine.invalidated_pages;
-    }
-}
-
-static int release_watch(FixedWatch *watch) {
-    if (!watch->protected) return 0;
-    evict_page_from_table(watch->page);
-    void *host = guest_memory_data(engine.memory, watch->page);
-    if (mprotect(host, FN_PAGE_SIZE, PROT_READ | PROT_WRITE)) return -1;
-    watch->protected = 0;
-    return 0;
-}
-
-static void drop_watch_range(uint64_t start, size_t size) {
-    uint64_t mask = FN_PAGE_SIZE - 1;
-    uint64_t first = start & ~mask;
-    uint64_t last = (size - 1 > UINT64_MAX - start ? UINT64_MAX : start + size - 1) & ~mask;
-    for (size_t i = 0; i < engine.watch_count; ++i)
-        if (engine.watches[i].page >= first && engine.watches[i].page <= last)
-            engine.watches[i].protected = 0;
-}
-
-static void invalidate_locked(uint64_t start, size_t size);
-
-static void protect_shared(GuestRegion region, int writable) {
-    mprotect(guest_memory_data(engine.memory, region.start.value), (size_t)region.size,
-             PROT_READ | (writable ? PROT_WRITE : 0));
-}
-
-// Shared code is about to be translated: makes every writable shared mapping read-only, unless
-// that is done already or a thread is in a host write scope (as arm_watch). 0, or -1 without
-// memory for the list.
-//
-// Mirror: engine/shadow/x86_64.c arm_shared_locked; the same scheme on the x86-64 engine.
-static int arm_shared_locked(void) {
-    if (engine.shared_state == SHARED_ARMED || !engine.watch_enabled || engine.host_writers) return 0;
-    const GuestMemory *memory = engine.memory;
-    size_t count = 0;
-    for (size_t i = 0; i < memory->region_count; ++i) count += !!(memory->regions[i].permissions & GUEST_SHARED);
-    GuestRegion *list = realloc(engine.shared, count * sizeof(*list));
-    if (!list) return -1;
-    engine.shared = list;
-    engine.shared_count = 0;
-    for (size_t i = 0; i < memory->region_count; ++i) {
-        GuestRegion region = memory->regions[i];
-        if (!(region.permissions & GUEST_SHARED)) continue;
-        list[engine.shared_count++] = region;
-        if (region.permissions & GUEST_WRITE) protect_shared(region, 0);
-    }
-    engine.shared_state = SHARED_ARMED;
-    return 0;
-}
-
-// Makes the writable shared mappings writable again and drops every page of shared code. `keep`:
-// the list stays, to retry writes that faulted at the same time; otherwise guest memory is about to
-// change and the list goes.
-static void unprotect_shared_locked(void) {
-    if (engine.shared_state != SHARED_ARMED) return;
-    for (size_t i = 0; i < engine.shared_count; ++i)
-        if (engine.shared[i].permissions & GUEST_WRITE) protect_shared(engine.shared[i], 1);
-}
-
-static void drop_shared_locked(int keep) {
-    if (engine.shared_state == SHARED_ARMED) {
-        unprotect_shared_locked();
-        for (size_t i = 0; i < engine.shared_count; ++i)
-            if (engine.shared[i].permissions & GUEST_EXEC)
-                invalidate_locked(engine.shared[i].start.value, (size_t)engine.shared[i].size);
-        ++engine.shared_code_drops;
-    }
-    if (!keep) engine.shared_count = 0;
-    engine.shared_state = keep && engine.shared_count ? SHARED_DROPPED : SHARED_NONE;
-}
-
-static int in_shared_locked(uint64_t address) {
-    for (size_t i = 0; i < engine.shared_count; ++i) {
-        GuestRegion region = engine.shared[i];
-        if ((region.permissions & GUEST_WRITE) && address - region.start.value < region.size) return 1;
-    }
-    return 0;
-}
-
 static void fixed_native_invalidate(uint64_t start, size_t size) {
     if (!engine.active) return;
-    // Any change may add or remove a mapping of the objects shared code comes from.
-    if (engine.shared_state != SHARED_NONE) drop_shared_locked(0);
-    invalidate_locked(start, size);
-}
-
-static void invalidate_locked(uint64_t start, size_t size) {
-    if (!size) return;
-    uint64_t mask = FN_PAGE_SIZE - 1;
-    uint64_t first = start & ~mask;
-    uint64_t last = (size - 1 > UINT64_MAX - start ? UINT64_MAX : start + size - 1) & ~mask;
-    drop_watch_range(start, size);
-    if (engine.patch_count) {
-        int toggled = 0;
-        for (size_t i = 0; i < engine.patch_count; ++i) {
-            if (engine.patches[i].target_page >= first && engine.patches[i].target_page <= last) {
-                if (!toggled) { pthread_jit_write_protect_np(0); toggled = 1; }
-                uint32_t *site = (uint32_t *)engine.patches[i].patch_site;
-                __atomic_store_n(site, engine.patches[i].orig_insn, __ATOMIC_RELEASE);
-                sys_icache_invalidate(site, sizeof(uint32_t));
-                engine.patches[i] = engine.patches[--engine.patch_count];
-                --i;
-            }
-        }
-        if (toggled) pthread_jit_write_protect_np(1);
-    }
-    if ((last - first) / FN_PAGE_SIZE < FN_TABLE_SIZE) {
-        for (uint64_t page = first;; page += FN_PAGE_SIZE) {
-            evict_page_from_table(page);
-            if (page == last) break;
-        }
-    } else {
-        for (size_t i = 0; i < FN_TABLE_SIZE; ++i) {
-            AArch64ShadowPage *cur = atomic_load_explicit(&shadow_table[i], memory_order_relaxed);
-            if (cur && cur->guest_page >= first && cur->guest_page <= last) {
-                atomic_store_explicit(&shadow_table[i], NULL, memory_order_release);
-                ++engine.invalidated_pages;
-            }
-        }
-    }
+    aarch64_shadow_invalidate(start, size);
 }
 
 static void fixed_native_host_enter(void) {
-    if (!engine.active) return;
-    ++host_scopes;
-    ++engine.host_writers;
-    if (engine.shared_state == SHARED_ARMED) drop_shared_locked(1);
-    for (size_t i = 0; i < engine.watch_count; ++i)
-        if (release_watch(&engine.watches[i])) abort();
+    if (engine.active) aarch64_shadow_host_enter();
 }
 
 static void fixed_native_host_leave(void) {
-    if (!engine.active) return;
-    if (!engine.host_writers || !host_scopes) abort();
-    --host_scopes;
-    --engine.host_writers;
+    if (engine.active) aarch64_shadow_host_leave();
 }
 
 static void fixed_native_host_block(void) {
-    if (!engine.active) return;
-    if (blocked_scopes) abort();
-    blocked_scopes = host_scopes;
-    engine.host_writers -= host_scopes;
-    host_scopes = 0;
+    if (engine.active) aarch64_shadow_host_block();
 }
 
 static void fixed_native_host_unblock(void) {
-    if (!engine.active) return;
-    host_scopes = blocked_scopes;
-    engine.host_writers += blocked_scopes;
-    blocked_scopes = 0;
-    if (!host_scopes) return;
-    if (engine.shared_state == SHARED_ARMED) drop_shared_locked(1);
-    for (size_t i = 0; i < engine.watch_count; ++i)
-        if (release_watch(&engine.watches[i])) abort();
-}
-
-static int arm_watch(uint64_t guest_page) {
-    if (!engine.watch_enabled || engine.host_writers) return 0;
-    size_t i;
-    for (i = 0; i < engine.watch_count; ++i)
-        if (engine.watches[i].page == guest_page) break;
-    if (i == engine.watch_count) {
-        if (engine.watch_count == engine.watch_capacity) {
-            size_t cap = engine.watch_capacity ? engine.watch_capacity * 2 : 32;
-            FixedWatch *next = realloc(engine.watches, cap * sizeof(*next));
-            if (!next) return 0;
-            engine.watches = next;
-            engine.watch_capacity = cap;
-        }
-        engine.watches[engine.watch_count++] = (FixedWatch){.page = guest_page, .protected = 0};
-    }
-    FixedWatch *watch = &engine.watches[i];
-    if (!watch->protected) {
-        void *host = guest_memory_data(engine.memory, guest_page);
-        if (mprotect(host, FN_PAGE_SIZE, PROT_READ)) return 0;
-        watch->protected = 1;
-    }
-    return 1;
-}
-
-static int handle_write_watch_fault(uint64_t guest_addr) {
-    if (engine.shared_state != SHARED_NONE && in_shared_locked(guest_addr)) {
-        // A write to a writable shared mapping (or a retry of one that faulted with it).
-        drop_shared_locked(1);
-        return 1;
-    }
-    uint64_t guest_page = guest_addr & ~(uint64_t)(FN_PAGE_SIZE - 1);
-    for (size_t i = 0; i < engine.watch_count; ++i) {
-        if (engine.watches[i].page != guest_page) continue;
-        if (guest_memory_prefix(engine.memory, (GuestAddress){guest_addr}, 1, GUEST_WRITE) != 1)
-            return 0;
-        if (!engine.watches[i].protected) return 1;
-        if (release_watch(&engine.watches[i])) return 0;
-        ++engine.rwx_write_faults;
-        return 1;
-    }
-    return 0;
-}
-
-static int page_is_immutable(const GuestMemory *memory, uint64_t guest_page) {
-    for (size_t i = 0; i < memory->region_count; ++i) {
-        GuestRegion r = memory->regions[i];
-        uint64_t off = guest_page - r.start.value;
-        if (off < r.size && FN_PAGE_SIZE <= r.size - off)
-            // Shared code can change through another mapping.
-            return (r.permissions & (GUEST_EXEC | GUEST_WRITE | GUEST_SHARED)) == GUEST_EXEC;
-    }
-    return 0;
-}
-
-static AArch64ShadowPage *translate_page_locked(uint64_t guest_page) {
-    const uint32_t *source = guest_memory_data(engine.memory, guest_page);
-    int immutable = page_is_immutable(engine.memory, guest_page);
-    int writable = guest_memory_prefix(engine.memory, (GuestAddress){guest_page}, FN_PAGE_SIZE, GUEST_WRITE) == FN_PAGE_SIZE;
-    if (writable) arm_watch(guest_page);
-    if (guest_memory_prefix(engine.memory, (GuestAddress){guest_page}, 1, GUEST_SHARED) == 1 && arm_shared_locked())
-        return NULL;
-
-    size_t bucket = page_bucket_index(guest_page);
-    unsigned char digest[SHA256_DIGEST_BYTES] = {0};
-    if (immutable) sha256(source, FN_PAGE_SIZE, digest);
-    for (AArch64ShadowPage *p = page_buckets[bucket]; p; p = p->next_in_bucket) {
-        if (p->guest_page == guest_page && aarch64_page_same_source(p, source, immutable, digest)) {
-            atomic_store_explicit(&shadow_table[table_index(guest_page)], p, memory_order_release);
-            return p;
-        }
-    }
-
-    // A page the guest cannot write is translated in place (see AArch64ShadowPage.snapshot).
-    uint32_t *snapshot = NULL;
-    if (!immutable) {
-        snapshot = malloc(FN_PAGE_SIZE);
-        if (!snapshot) return NULL;
-        memcpy(snapshot, source, FN_PAGE_SIZE);
-    }
-
-    DarwinCodeBank *bank = atomic_load_explicit(&engine.banks, memory_order_relaxed);
-    if (!bank || bank->capacity - bank->used < FN_RESERVE_PAGE_BYTES) {
-        bank = allocate_bank();
-        if (!bank) { free(snapshot); return NULL; }
-    }
-
-    uintptr_t shadow_base = (uintptr_t)(bank->base + bank->used);
-    AArch64TranslateRequest req = {
-        .source = immutable ? source : snapshot, .guest_page = guest_page,
-        .bank_base = (uintptr_t)bank->base, .shadow_base = shadow_base,
-        .fixed_bias = engine.fixed_bias, .redirect_low_window = (engine.fixed_bias != 0),
-        .immutable = immutable, .cpu = &engine.cpu, .isa = &engine.isa,
-    };
-    AArch64TranslateResult res;
-    if (aarch64_translate_page(&req, &res)) {
-        free(snapshot);
-        return NULL;
-    }
-
-    size_t shadow_bytes = (res.code_bytes + 15u) & ~(size_t)15u;
-    AArch64ShadowPage *page = calloc(1, sizeof(*page));
-    if (!page) {
-        free(res.code); free(res.offset_map); free(res.stub_pcs); free(snapshot);
-        return NULL;
-    }
-
-    jit_publish((void *)shadow_base, res.code, res.code_bytes);
-    free(res.code);
-    bank->used += shadow_bytes;
-
-    uint64_t gen = atomic_fetch_add_explicit(&engine.next_gen, 1, memory_order_acq_rel) + 1;
-    *page = (AArch64ShadowPage){
-        .guest_page = guest_page, .shadow_base = shadow_base,
-        .offset_map = res.offset_map, .generation = gen,
-        .shadow_bytes = shadow_bytes, .main_code_bytes = res.main_code_bytes,
-        .stub_pcs = res.stub_pcs, .stub_pc_count = res.stub_pc_count,
-        .snapshot = snapshot, .immutable = immutable, .next_in_bank = bank->pages,
-        .next_in_bucket = page_buckets[bucket],
-    };
-    memcpy(page->digest, digest, sizeof(page->digest));
-    bank->pages = page;
-    page_buckets[bucket] = page;
-    ++engine.translated_pages;
-
-    atomic_store_explicit(&shadow_table[table_index(guest_page)], page, memory_order_release);
-    return page;
-}
-
-static uintptr_t enter_guest_pc_locked(AArch64ThreadState *state, uint64_t guest_pc) {
-    if (guest_pc & 3) return 0;
-    uint64_t guest_page = guest_pc & ~(uint64_t)(FN_PAGE_SIZE - 1);
-    if (guest_memory_prefix(engine.memory, (GuestAddress){guest_page}, FN_PAGE_SIZE, GUEST_EXEC) != FN_PAGE_SIZE)
-        return 0;
-    size_t idx = table_index(guest_page);
-    AArch64ShadowPage *page = atomic_load_explicit(&shadow_table[idx], memory_order_acquire);
-    if (!page || page->guest_page != guest_page) {
-        page = translate_page_locked(guest_page);
-        if (!page) return 0;
-    }
-    if (state) state->seen_gen = atomic_load_explicit(&engine.next_gen, memory_order_acquire);
-    size_t word = (size_t)((guest_pc - guest_page) >> 2);
-    return page->shadow_base + page->offset_map[word];
+    if (engine.active) aarch64_shadow_host_unblock();
 }
 
 static void report_stats(void) {
     if (!engine.trace && !getenv("ELFRUN_SYSCALL_STATS")) return;
     dprintf(engine.diagnostic_fd,
             "elfrun fixed_native pages=%llu indirect_misses=%llu direct_patches=%llu syscalls=%llu\n",
-            (unsigned long long)engine.translated_pages,
-            (unsigned long long)engine.indirect_misses,
-            (unsigned long long)engine.direct_patches,
+            (unsigned long long)aarch64_shadow_stats.translated_pages,
+            (unsigned long long)aarch64_shadow_stats.indirect_misses,
+            (unsigned long long)aarch64_shadow_stats.direct_patches,
             (unsigned long long)engine.syscalls);
     dprintf(engine.diagnostic_fd,
             "elfrun translated RWX writes=%llu invalidated_blocks=%llu shared_drops=%llu\n",
-            (unsigned long long)engine.rwx_write_faults,
-            (unsigned long long)engine.invalidated_pages, (unsigned long long)engine.shared_code_drops);
+            (unsigned long long)aarch64_shadow_stats.rwx_write_faults,
+            (unsigned long long)aarch64_shadow_stats.invalidated_pages,
+            (unsigned long long)aarch64_shadow_stats.shared_code_drops);
 }
 
 static void fatal_guest_stop(uint64_t guest_pc, uint64_t fault_addr, int linux_sig, const char *reason) __attribute__((noreturn));
@@ -740,62 +359,6 @@ static void fatal_guest_stop(uint64_t guest_pc, uint64_t fault_addr, int linux_s
             (unsigned long long)guest_pc, (unsigned long long)fault_addr, reason);
     report_stats();
     _exit(128 + linux_sig);
-}
-
-uintptr_t aarch64_shadow_resolve_indirect(AArch64ThreadState *state, uint64_t guest_pc) {
-    pthread_mutex_lock(engine.lock);
-    ++engine.indirect_misses;
-    uintptr_t shadow = enter_guest_pc_locked(state, guest_pc);
-    pthread_mutex_unlock(engine.lock);
-    if (!shadow) fatal_guest_stop(guest_pc, guest_pc, SIGSEGV, "invalid instruction fetch");
-    return shadow;
-}
-
-uintptr_t aarch64_shadow_resolve_direct(AArch64ThreadState *state, uintptr_t patch_site, uint64_t guest_pc) {
-    pthread_mutex_lock(engine.lock);
-    uintptr_t shadow = enter_guest_pc_locked(state, guest_pc);
-    uint64_t target_page = guest_pc & ~(uint64_t)(FN_PAGE_SIZE - 1);
-    if (shadow && page_is_immutable(engine.memory, target_page)) {
-        int64_t delta = (int64_t)shadow - (int64_t)patch_site;
-        if (!(delta & 3) && delta >= -(1LL << 27) && delta < (1LL << 27)) {
-            uint32_t orig = __atomic_load_n((uint32_t *)patch_site, __ATOMIC_RELAXED);
-            uint32_t patched = aarch64_encode_b(delta / 4);
-            if (orig != patched) {
-                if (engine.patch_count == engine.patch_capacity) {
-                    size_t cap = engine.patch_capacity ? engine.patch_capacity * 2 : 1024;
-                    DirectPatch *next = realloc(engine.patches, cap * sizeof(*next));
-                    if (next) { engine.patches = next; engine.patch_capacity = cap; }
-                }
-                if (engine.patch_count < engine.patch_capacity) {
-                    engine.patches[engine.patch_count++] = (DirectPatch){
-                        .patch_site = patch_site, .orig_insn = orig, .target_page = target_page,
-                    };
-                    pthread_jit_write_protect_np(0);
-                    __atomic_store_n((uint32_t *)patch_site, patched, __ATOMIC_RELEASE);
-                    sys_icache_invalidate((void *)patch_site, sizeof(uint32_t));
-                    pthread_jit_write_protect_np(1);
-                    ++engine.direct_patches;
-                }
-            }
-        }
-    }
-    pthread_mutex_unlock(engine.lock);
-    if (!shadow) fatal_guest_stop(guest_pc, guest_pc, SIGSEGV, "invalid instruction fetch");
-    return shadow;
-}
-
-uintptr_t aarch64_shadow_handle_trap(AArch64ThreadState *state, uint64_t guest_pc, uint64_t kind) {
-    uint64_t pc;
-    pthread_mutex_lock(engine.lock);
-    uintptr_t shadow = 0;
-    if (!aarch64_shadow_trap_signal(&((DarwinThread *)state)->thread.task, state, guest_pc, kind, &pc))
-        shadow = enter_guest_pc_locked(state, pc);
-    pthread_mutex_unlock(engine.lock);
-    if (shadow) return shadow;
-    if (kind == FN_TRAP_RAW_SVC) fatal_guest_stop(guest_pc, 0, SIGILL, "expected Linux SVC");
-    if (kind == FN_TRAP_BRK) fatal_guest_stop(guest_pc, guest_pc, SIGTRAP, "guest BRK");
-    if (kind == FN_TRAP_ILLEGAL) fatal_guest_stop(guest_pc, guest_pc, SIGILL, "an instruction the guest's CPU lacks");
-    fatal_guest_stop(guest_pc, guest_pc, SIGILL, "unsupported instruction");
 }
 
 static int64_t fn_affinity(const GuestMemory *memory, const uint64_t args[6]) {
@@ -856,7 +419,7 @@ static int allocate_thread_state(DarwinThread **out) {
     st->arch.dispatch_sp = (unsigned char *)dstack + FN_DISPATCH_STACK_SIZE;
     st->signal_stack = sstack;
     st->arch.fixed_bias = engine.fixed_bias;
-    st->arch.table_base = (uintptr_t)shadow_table;
+    st->arch.table_base = aarch64_shadow_table();
     *out = st;
     return 0;
 }
@@ -878,7 +441,7 @@ static void *fn_thread_start(void *opaque) {
     pthread_mutex_lock(engine.lock);
     if (st->set_tid && writable_tid(engine.memory, st->set_tid))
         publish_tid(engine.memory, st->set_tid, (uint32_t)st->thread.tid);
-    uintptr_t shadow = enter_guest_pc_locked(&st->arch, st->start_pc);
+    uintptr_t shadow = aarch64_shadow_enter_locked(&st->arch, st->start_pc);
     pthread_mutex_unlock(engine.lock);
     if (!shadow) _exit(139);
     pthread_jit_write_protect_np(1);
@@ -940,16 +503,6 @@ static _Noreturn void terminate_by_signal(int signal) {
     _exit(128 + signal);
 }
 
-uintptr_t aarch64_shadow_handle_async_signal(AArch64ThreadState *arch_state, uint64_t guest_pc) {
-    DarwinThread *state = (DarwinThread *)arch_state;
-    pthread_mutex_lock(engine.lock);
-    guest_pc = aarch64_shadow_safe_point(&state->thread.task, arch_state, guest_pc);
-    uintptr_t shadow = enter_guest_pc_locked(arch_state, guest_pc);
-    pthread_mutex_unlock(engine.lock);
-    if (!shadow) fatal_guest_stop(guest_pc, guest_pc, SIGSEGV, "invalid async signal target PC");
-    return shadow;
-}
-
 uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t next_pc) {
     DarwinThread *state = (DarwinThread *)arch_state;
     KernelTask *task = &state->thread.task;
@@ -961,7 +514,7 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
         ++engine.syscalls;
         GuestSyscallResult res = linux_aarch64_syscall(task, &darwin_guest_host, &call);
         arch_state->saved_x[0] = (uint64_t)res.value;
-        uintptr_t shadow = enter_guest_pc_locked(arch_state, next_pc);
+        uintptr_t shadow = aarch64_shadow_enter_locked(arch_state, next_pc);
         pthread_mutex_unlock(engine.lock);
         return shadow;
     }
@@ -1060,18 +613,7 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
                 // Re-initialize engine.lock, shadow tables/banks, and thread accounting cleanly.
                 pthread_mutex_init(engine.lock, NULL);
                 pthread_mutex_lock(engine.lock);
-                engine.host_writers = host_writes ? 1 : 0;
-                host_scopes = host_writes ? 1 : 0;
-                blocked_scopes = 0;
-                unprotect_shared_locked();
-                engine.shared_count = 0;
-                engine.shared_state = SHARED_NONE;
-                for (size_t i = 0; i < FN_TABLE_SIZE; ++i)
-                    atomic_store_explicit(&shadow_table[i], NULL, memory_order_release);
-                memset(page_buckets, 0, sizeof(page_buckets));
-                atomic_store_explicit(&engine.banks, NULL, memory_order_release);
-                engine.watch_count = 0;
-                engine.patch_count = 0;
+                aarch64_shadow_forked(host_writes);
                 engine.threads = 1;
                 engine.next_tid = (unsigned)getpid();
                 state->thread.tid = (int32_t)engine.next_tid;
@@ -1113,7 +655,7 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
         arch_state->saved_sp = engine.pending_sp.value;
         state->clear_tid = 0;
         state->robust_list_head = 0;
-        uintptr_t shadow = enter_guest_pc_locked(arch_state, engine.pending_entry.value);
+        uintptr_t shadow = aarch64_shadow_enter_locked(arch_state, engine.pending_entry.value);
         pthread_mutex_unlock(engine.lock);
         if (!shadow) fatal_guest_stop(engine.pending_entry.value, engine.pending_entry.value, SIGSEGV, "invalid exec entry PC");
         pthread_jit_write_protect_np(1);
@@ -1147,35 +689,10 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
     kernel_signal_park(task, &regs); // the process is frozen (kernel_signal_freeze)
     task->regs = NULL;
     next_pc = aarch64_shadow_load_context(arch_state, &regs);
-    uintptr_t shadow = enter_guest_pc_locked(arch_state, next_pc);
+    uintptr_t shadow = aarch64_shadow_enter_locked(arch_state, next_pc);
     pthread_mutex_unlock(engine.lock);
     if (!shadow) fatal_guest_stop(next_pc, next_pc, SIGSEGV, "invalid continuation PC");
     return shadow;
-}
-
-static int find_shadow_guest_pc(uintptr_t host_pc, uint64_t *guest_pc_out) {
-    for (DarwinCodeBank *b = atomic_load_explicit(&engine.banks, memory_order_acquire); b; b = b->next) {
-        if (host_pc < (uintptr_t)b->base + FN_BANK_HEADER_SIZE || host_pc >= (uintptr_t)b->base + b->capacity)
-            continue;
-        for (AArch64ShadowPage *p = b->pages; p; p = p->next_in_bank) {
-            if (host_pc >= p->shadow_base && host_pc < p->shadow_base + p->shadow_bytes) {
-                *guest_pc_out = aarch64_shadow_guest_pc(p, host_pc);
-                return 1;
-            }
-        }
-    }
-    return 0;
-}
-
-static int find_shadow_guest_pc_exact(uintptr_t host_pc, uint64_t *guest_pc_out) {
-    for (DarwinCodeBank *b = atomic_load_explicit(&engine.banks, memory_order_acquire); b; b = b->next) {
-        if (host_pc < (uintptr_t)b->base + FN_BANK_HEADER_SIZE || host_pc >= (uintptr_t)b->base + b->capacity)
-            continue;
-        for (AArch64ShadowPage *p = b->pages; p; p = p->next_in_bank)
-            if (host_pc >= p->shadow_base && host_pc < p->shadow_base + p->main_code_bytes)
-                return aarch64_shadow_guest_pc_exact(p, host_pc, guest_pc_out);
-    }
-    return 0;
 }
 
 // Points the interrupted thread (in its ucontext) at the async signal trampoline, which delivers
@@ -1193,7 +710,7 @@ static void interrupt_guest(void *context) {
     DarwinThread *state = running_thread();
     uint64_t guest_pc;
     if (state && kernel_signal_deliverable(&state->thread.task) &&
-        find_shadow_guest_pc_exact(__darwin_arm_thread_state64_get_pc(uc->uc_mcontext->__ss), &guest_pc))
+        aarch64_shadow_find_exact(__darwin_arm_thread_state64_get_pc(uc->uc_mcontext->__ss), &guest_pc, NULL))
         divert_to_signals(state, uc, guest_pc);
 }
 
@@ -1215,13 +732,13 @@ static void fn_signal_handler(int sig, siginfo_t *info, void *context) {
 
     if ((sig == SIGSEGV || sig == SIGBUS) && ec == 0x24 && (esr & 0x40) && (esr & 0x3c) == 0x0c) {
         pthread_mutex_lock(engine.lock);
-        int handled = handle_write_watch_fault(guest_addr);
+        int handled = aarch64_shadow_write_fault(guest_addr);
         pthread_mutex_unlock(engine.lock);
         if (handled) return;
     }
 
     uint64_t guest_pc = pc;
-    int in_shadow = find_shadow_guest_pc(pc, &guest_pc);
+    int in_shadow = aarch64_shadow_find(pc, &guest_pc);
     int linux_sig = darwin_darwin_to_linux_sig(sig);
     int code = sig == SIGSEGV ? SEGV_MAPERR_ : sig == SIGBUS ? BUS_ADRERR_ : sig == SIGILL ? ILL_ILLOPC_ : TRAP_BRKPT_;
     if (sig == SIGBUS && (ec == 0x24 || ec == 0x20) && (esr & 0x3fu) != 0x21u &&
@@ -1268,6 +785,54 @@ static void fn_signal_handler(int sig, siginfo_t *info, void *context) {
     terminate_by_signal(linux_sig);
 }
 
+// ---- The engine's host (engine/shadow/aarch64.h) ----------------------------------------------
+
+static void *allocate_code(size_t size) {
+    void *code = mmap(NULL, size, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_ANON | MAP_PRIVATE | MAP_JIT, -1, 0);
+    return code == MAP_FAILED ? NULL : code;
+}
+
+static void release_code(void *address, size_t size) { munmap(address, size); }
+
+static void patch_code(uint32_t *site, uint32_t instruction) {
+    pthread_jit_write_protect_np(0);
+    __atomic_store_n(site, instruction, __ATOMIC_RELEASE);
+    sys_icache_invalidate(site, sizeof(uint32_t));
+    pthread_jit_write_protect_np(1);
+}
+
+static int protect(uint64_t guest_address, size_t size, int writable) {
+    return mprotect(guest_memory_data(engine.memory, guest_address), size,
+                    PROT_READ | (writable ? PROT_WRITE : 0)) ? -1 : 0;
+}
+
+static void protect_shared(uint64_t guest_address, size_t size, int writable) {
+    mprotect(guest_memory_data(engine.memory, guest_address), size, PROT_READ | (writable ? PROT_WRITE : 0));
+}
+
+static void lock_engine(void) { pthread_mutex_lock(engine.lock); }
+static void unlock_engine(void) { pthread_mutex_unlock(engine.lock); }
+
+static KernelTask *task_of_state(AArch64ThreadState *state) { return &((DarwinThread *)state)->thread.task; }
+
+// .memory and .watch are set as the engine starts (fixed_native_run).
+static AArch64ShadowHost shadow_host = {
+    .fixed_bias = &engine.fixed_bias,
+    .cpu = &engine.cpu,
+    .isa = &engine.isa,
+    .restore_on_invalidate = 0,
+    .allocate_code = allocate_code,
+    .release_code = release_code,
+    .write_code = jit_publish,
+    .patch_code = patch_code,
+    .protect = protect,
+    .protect_shared = protect_shared,
+    .lock = lock_engine,
+    .unlock = unlock_engine,
+    .task = task_of_state,
+    .fatal = fatal_guest_stop,
+};
+
 int fixed_native_run(GuestMemory *memory, GuestAddress sp, GuestAddress entry,
                      pthread_mutex_t *lock, int diagnostic_fd, int trace) {
     engine.memory = memory;
@@ -1285,6 +850,9 @@ int fixed_native_run(GuestMemory *memory, GuestAddress sp, GuestAddress entry,
     exec_hooks_set(&hooks);
     const char *watch_env = getenv("ELFRUN_CODE_WRITE_WATCH");
     engine.watch_enabled = !watch_env || strcmp(watch_env, "0") != 0;
+    shadow_host.memory = memory;
+    shadow_host.watch = engine.watch_enabled;
+    aarch64_shadow_init(&shadow_host);
 
     DarwinThread *main_thread = NULL;
     if (allocate_thread_state(&main_thread)) {
@@ -1315,7 +883,7 @@ int fixed_native_run(GuestMemory *memory, GuestAddress sp, GuestAddress entry,
         if (sigaction(fault_sigs[i], &sa, NULL)) return 125;
 
     pthread_mutex_lock(lock);
-    uintptr_t shadow_entry = enter_guest_pc_locked(&main_thread->arch, entry.value);
+    uintptr_t shadow_entry = aarch64_shadow_enter_locked(&main_thread->arch, entry.value);
     pthread_mutex_unlock(lock);
     if (!shadow_entry) {
         dprintf(diagnostic_fd, "elfrun: cannot translate entry point %#llx\n", (unsigned long long)entry.value);
