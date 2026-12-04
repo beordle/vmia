@@ -34,7 +34,7 @@ struct KernelEgress;
 // ---- Keepers ------------------------------------------------------------------------------------
 //
 // A keeper is a host process that keeps the memory of a member host process after that process
-// ends (the Linux worker's, which shares its address space: linux/host_process.h), so that what the
+// ends (the Linux worker's, which shares its address space: host/linux/host_process.h), so that what the
 // process left in its memory can still be done: its robust futex lists walked when SIGKILL or a
 // crash ended it (core/sys_process.h, "Who walks a robust list"). The process registers its keeper
 // here once it has memory another process can see, before it runs guest code that could put a

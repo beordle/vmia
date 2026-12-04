@@ -1,4 +1,4 @@
-// The x86-64 shadow engine on a Linux x86-64 host (linux/engine.h): the host side of
+// The x86-64 shadow engine on a Linux x86-64 host (host/linux/engine.h): the host side of
 // engine/shadow/x86_64.h.
 //
 // Translated code reaches the thread's X86ThreadState through the GS base, which points to the
@@ -14,11 +14,11 @@
 // registers to x86_shadow_steer, and the single-step traps on the way come here.
 
 #include "engine.h"
-#include "../abi/guest_abi.h"
-#include "../abi/x86_64/context.h"
-#include "../arch/x86_64/shadow_abi.h"
-#include "../core/errno_map.h"
-#include "../engine/shadow/x86_64.h"
+#include "../../abi/guest_abi.h"
+#include "../../abi/x86_64/context.h"
+#include "../../arch/x86_64/shadow_abi.h"
+#include "../../core/errno_map.h"
+#include "../../engine/shadow/x86_64.h"
 
 #include <asm/prctl.h>
 #include <errno.h>
@@ -259,7 +259,7 @@ static unsigned char *writable_code(void *address, size_t size) {
 
 static int protect_page(uint64_t page, int writable) {
     // The page keeps its guest permissions apart from write; guest pages are never host-executable
-    // (linux/memory.c).
+    // (host/linux/memory.c).
     return mprotect((void *)(uintptr_t)page, PAGE_BYTES, PROT_READ | (writable ? PROT_WRITE : 0)) ? -1 : 0;
 }
 

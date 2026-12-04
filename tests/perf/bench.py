@@ -139,7 +139,7 @@ def build(out, zig, cc, rootfs, wine):
     """Builds into OUT and returns the paths the runners need. OUT/root is the bench root (static
     programs at /bench/run); OUT/host the programs linked against the host's C library."""
     out.mkdir(parents=True, exist_ok=True)
-    subprocess.run(['sh', str(REPOSITORY / 'runtime/linux/build.sh'), str(out / 'build')], check=True,
+    subprocess.run(['sh', str(REPOSITORY / 'runtime/tools/build_linux.sh'), str(out / 'build')], check=True,
                    env={**os.environ, 'CC': cc})
     root = out / 'root'
     run_dir = root / 'bench/run'

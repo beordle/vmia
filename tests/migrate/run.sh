@@ -36,7 +36,7 @@ out=$(CDPATH= cd -- "$1" && pwd)
 wine=$(command -v "${WINE:-wine}") || { printf 'migrate: wine not found; set WINE\n' >&2; exit 2; }
 prefix=${WINEPREFIX:-$out/wineprefix}
 
-sh "$runtime/linux/build.sh" "$out/linux" >"$out/build-linux.log" 2>&1 || { tail -n 30 "$out/build-linux.log" >&2; exit 1; }
+sh "$runtime/tools/build_linux.sh" "$out/linux" >"$out/build-linux.log" 2>&1 || { tail -n 30 "$out/build-linux.log" >&2; exit 1; }
 sh "$runtime/windows/build_x86_64.sh" "$out/windows" --zig "$zig" --engine-test >"$out/build-windows.log" 2>&1 ||
     { tail -n 30 "$out/build-windows.log" >&2; exit 1; }
 # Position-independent: the Windows worker's guest addresses are all in its arena, which a

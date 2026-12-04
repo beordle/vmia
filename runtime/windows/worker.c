@@ -178,7 +178,7 @@ static struct {
 static void *shadow_allocate_code(uintptr_t address, size_t size) {
     // Code banks never go in the arena, which holds guest memory only (core/mm.h): a bank there
     // would move what the layout puts after it, as on Linux, where they stay out of the guest's
-    // window (linux/shadow.c). Away from the guest's code, a translation reaches guest memory
+    // window (host/linux/shadow_x86_64.c). Away from the guest's code, a translation reaches guest memory
     // through registers, not RIP-relative operands (arch/x86_64/shadow_emit.c), and its bank can go
     // anywhere.
     if (address && address + size > MM_ARENA && address < MM_ARENA_END) return NULL;
@@ -273,7 +273,7 @@ static _Noreturn void shadow_fault(uint64_t guest_rip, X86ShadowFault fault) {
 
 // ---- Faults, traps and kicks of guest threads --------------------------------------------------
 //
-// What Linux's host signals do on the Linux worker (linux/shadow.c), a vectored exception handler
+// What Linux's host signals do on the Linux worker (host/linux/shadow_x86_64.c), a vectored exception handler
 // does here: a write to a watched code page makes it writable again (x86_shadow_write_fault); a
 // single-step trap is a step toward a safe point (x86_shadow_steer); any other exception of
 // translated code is the guest's, which the worker only translates into the processor's exception

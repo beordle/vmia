@@ -70,7 +70,7 @@ if [ -z "$commit" ]; then
     commit=$(git -C "$runtime" rev-parse HEAD)
 fi
 if [ -z "$linux_worker" ]; then
-    sh "$runtime/linux/build.sh" "$work/linux" >"$work/build-linux.log" 2>&1 || { tail -n 20 "$work/build-linux.log" >&2; exit 1; }
+    sh "$runtime/tools/build_linux.sh" "$work/linux" >"$work/build-linux.log" 2>&1 || { tail -n 20 "$work/build-linux.log" >&2; exit 1; }
     linux_worker=$work/linux/elfrun-linux
 fi
 if [ -z "$windows_worker" ] && { [ "$writer" = windows ] || case " $restorers " in *" windows "*) true ;; *) false ;; esac; }; then

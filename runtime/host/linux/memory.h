@@ -3,7 +3,7 @@
 
 // Guest memory on a Linux host. Guest addresses are host addresses: every guest mapping is a
 // host mapping at the same address, inside the guest window [low, high) below every host
-// mapping (linux/engine.h). The window covers core/mm.h's arena, where everything the guest does
+// mapping (host/linux/engine.h). The window covers core/mm.h's arena, where everything the guest does
 // not place itself goes, and reaches below it for fixed-address programs and MAP_FIXED. The memory system calls are core/mm.h's on this window; this file
 // gives them the host's mmap, munmap, mprotect, madvise and mremap.
 //
@@ -13,9 +13,9 @@
 // guest memory without the process lock, the engine translating guest code on another thread,
 // holds it for reading and sees both agree.
 
-#include "../core/guest.h"
-#include "../core/host_sync.h"
-#include "../core/mm.h"
+#include "../../core/guest.h"
+#include "../../core/host_sync.h"
+#include "../../core/mm.h"
 
 typedef struct {
     GuestMemory memory;

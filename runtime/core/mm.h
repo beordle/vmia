@@ -70,7 +70,7 @@ uint64_t mm_find_free(const GuestMemory *memory, uint64_t low, uint64_t high, ui
 //   worker. Windows leaves this part of the address space to programs that ask for it; the Linux
 //   worker is a PIE, which Linux loads at two thirds of the 47-bit space (0x555555554000, plus up
 //   to 1 TiB of randomization) with its brk heap right after it, and its libraries, thread stacks
-//   and other mappings lie higher still (linux/worker.c); macOS keeps its own memory low and its
+//   and other mappings lie higher still (worker/linux_x86_64.c); macOS keeps its own memory low and its
 //   nano malloc zone at 96 TiB.
 // - What the guest leaves to the kernel goes in the arena, top-down from its end, in the order it
 //   is asked for: the stack, then whatever the loader places without an address of its own (the

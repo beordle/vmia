@@ -1,6 +1,6 @@
 #include "memory.h"
-#include "../core/errno_map.h"
-#include "../core/mm.h"
+#include "../../core/errno_map.h"
+#include "../../core/mm.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -30,7 +30,7 @@ static void change_end(LinuxAddressSpace *space) { kernel_rwlock_write_unlock(sp
 // ---- The host's side of core/mm.h: guest mappings are host mappings at the same addresses -------
 
 // Guest memory is never executable on the host: both engines run guest code only from their
-// translations (linux/engine.h), so a guest branch that left them (a far jump, say) would fault
+// translations (host/linux/engine.h), so a guest branch that left them (a far jump, say) would fault
 // rather than run the guest's code as it is. core/mm.h drops GUEST_EXEC once the engine's hooks are
 // set, but the program, its interpreter and the vDSO are mapped before that.
 static int host_protection(unsigned access) {

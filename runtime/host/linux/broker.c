@@ -3,9 +3,9 @@
 #include "broker.h"
 #include "host_process.h"
 #include "syscall_filter.h"
-#include "../core/broker.h"
-#include "../core/errno_map.h"
-#include "../host/posix/ipc.h"
+#include "../../core/broker.h"
+#include "../../core/errno_map.h"
+#include "../posix/ipc.h"
 
 #include <errno.h>
 #include <fcntl.h>

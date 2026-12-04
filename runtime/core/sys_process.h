@@ -118,7 +118,7 @@ int32_t kernel_current_pid(void);
 //     fatal fault of its engine or an exception nothing handles (windows/worker.c);
 //   - the process's keeper, for whatever the process left (SIGKILL on the Linux worker, a crash of
 //     the worker): a host process that shares the worker's address space, so the memory outlives
-//     the worker (linux/host_process.h). It walks once the worker is gone (kernel_process_robust_gone),
+//     the worker (host/linux/host_process.h). It walks once the worker is gone (kernel_process_robust_gone),
 //     and whoever reaps the worker waits for it first (kernel_instance_process_ending,
 //     core/instance.h).
 // Where the host keeps no memory past a process's end (Windows), a process that the host ends

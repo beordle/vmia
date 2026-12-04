@@ -2,7 +2,7 @@
 #define ELF_RUNTIME_LINUX_ENGINE_H
 
 // The execution engine of the Linux x86-64 worker, and the per-thread block it uses: the x86-64
-// shadow engine (engine/shadow/x86_64.h, linux/shadow.c). Guest code is translated block by block
+// shadow engine (engine/shadow/x86_64.h, host/linux/shadow_x86_64.c). Guest code is translated block by block
 // when the guest first reaches it and runs from a code bank; system calls and the FS base are the
 // translator's. Guest code and data stay at the guest's own addresses, and the engine enforces an
 // instruction policy (arch/x86_64/insn_policy.h).
@@ -20,11 +20,11 @@
 #include <signal.h>
 #include <stdint.h>
 
-#include "../arch/x86_64/insn_policy.h"
-#include "../abi/x86_64/context.h"
-#include "../arch/x86_64/shadow_abi.h"
-#include "../core/guest.h"
-#include "../engine/shadow/x86_64.h"
+#include "../../arch/x86_64/insn_policy.h"
+#include "../../abi/x86_64/context.h"
+#include "../../arch/x86_64/shadow_abi.h"
+#include "../../core/guest.h"
+#include "../../engine/shadow/x86_64.h"
 #include "memory.h"
 
 // One guest thread. While it runs, the GS base points here, and translated code finds the engine's

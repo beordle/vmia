@@ -101,7 +101,8 @@ runtime/host/posix/*                ABEGLR
 runtime/host/linux/*                AELR
 runtime/host/darwin/*               BG
 runtime/host/win32/*                CDWS
-runtime/linux/*                     LR
+runtime/worker/linux_*              LR
+runtime/tools/build_linux.sh        LR
 runtime/windows/build.py            CS
 runtime/windows/snapshot*           CDWSRM
 runtime/windows/*                   CDWS
@@ -407,7 +408,7 @@ check_R() {
     linux=$out/M/linux/elfrun-linux windows=$out/M/windows/elfrun-engine-test.exe
     if [ ! -x "$linux" ]; then
         linux=$out/R/linux/elfrun-linux
-        if ! sh "$runtime/linux/build.sh" "$out/R/linux" >"$out/R.log" 2>&1; then
+        if ! sh "$runtime/tools/build_linux.sh" "$out/R/linux" >"$out/R.log" 2>&1; then
             sed 's/^/    /' "$out/R.log" | tail -n 40
             fail R "Linux worker build"
             return

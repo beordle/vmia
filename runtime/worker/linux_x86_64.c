@@ -1,5 +1,5 @@
 // A Linux x86-64 guest process on a Linux x86-64 host, run by one of the engines of
-// linux/engine.h.
+// host/linux/engine.h.
 //
 //   elfrun-linux PROGRAM [ARG...]
 //   elfrun-linux --restore SNAPSHOT
@@ -45,7 +45,7 @@
 //
 // Each guest thread is a host thread, and fork is the host's fork: a child process is a copy of
 // this worker. A vfork child runs in its parent's worker until it calls execve or exits
-// (start_vfork). execve replaces the guest program in this worker (linux/program.h).
+// (start_vfork). execve replaces the guest program in this worker (host/linux/program.h).
 //
 // Guest pids and tids are the instance's own, from its process table (core/process_table.h),
 // which lives in memory the first worker maps shared before any fork: the first process is pid 1,
@@ -53,10 +53,10 @@
 // tgkill through it, and the senders' host pids in signals the host delivers are translated back
 // (catch_signal). Each worker reaps its own host children (the reaper thread, reap_host_children),
 // so one that a host signal ends leaves a zombie in the table, not a ghost. Before the first guest
-// process starts, elfrun-linux forks the instance's broker (linux/broker.h), which stays what the
+// process starts, elfrun-linux forks the instance's broker (host/linux/broker.h), which stays what the
 // caller started: it is the host's child subreaper, so host orphans come to it and it reports
 // them, and it opens one member's descriptors in another (Instance.import_handle). A worker whose
-// guest has a shared mapping has a keeper (linux/host_process.h): a host process in its address
+// guest has a shared mapping has a keeper (host/linux/host_process.h): a host process in its address
 // space that walks the robust futex lists SIGKILL or a crash of the worker left, which its reaper
 // waits for before it reaps (keep_shared_memory).
 //
@@ -74,12 +74,12 @@
 // them exiting and kicks them, and each ends when it reaches the kernel (kernel_exec_end_threads):
 // at a system call (exit_thread) or a safe point (end_thread).
 
-#include "broker.h"
-#include "engine.h"
-#include "host_process.h"
-#include "memory.h"
-#include "program.h"
-#include "syscall_filter.h"
+#include "../host/linux/broker.h"
+#include "../host/linux/engine.h"
+#include "../host/linux/host_process.h"
+#include "../host/linux/memory.h"
+#include "../host/linux/program.h"
+#include "../host/linux/syscall_filter.h"
 #include "../abi/guest_abi.h"
 #include "../abi/x86_64/context.h"
 #include "../core/abi_wire.h"
@@ -231,7 +231,7 @@ static _Noreturn void fail(const char *message) {
 // The process's locks are core's, in coarse mode (core/kernel_lock.h): the process lock
 // (KernelLocks.big) is held while a system call runs, at a safe point and while a thread ends,
 // and dropped while it blocks in the host (kernel_block_hooks, kernel_block_begin). The address
-// space's lock (KernelLocks.mm) is linux/memory.h's.
+// space's lock (KernelLocks.mm) is host/linux/memory.h's.
 
 // Guest sockets are host sockets (core/socket.h); those on the guest's own addresses are the
 // instance's loopback network (core/net/loopback.h). AF_UNIX sockets are the instance's own, in
@@ -299,7 +299,7 @@ static int64_t make_pipe(GuestFdTable *table, uint64_t output, uint64_t flags) {
     return 0;
 }
 
-// The keeper (linux/host_process.h) of a process that has a shared mapping, before the guest can
+// The keeper (host/linux/host_process.h) of a process that has a shared mapping, before the guest can
 // put a robust futex there.
 static void keep_shared_memory(void) {
     if (linux_memory_shared(&worker.space)) linux_keeper_start(&worker.process);
@@ -443,7 +443,7 @@ static int64_t sleep_until(KernelTask *task, const uint64_t args[6]) {
 
 // ---- Signals (core/host.h) ----------------------------------------------------------------------
 
-// The engine's own: faults in guest code, which it handles (linux/shadow.c).
+// The engine's own: faults in guest code, which it handles (host/linux/shadow_x86_64.c).
 static int engine_signal(int signal) {
     return signal == SIGSEGV || signal == SIGBUS || signal == SIGILL || signal == SIGFPE || signal == SIGTRAP;
 }
@@ -690,7 +690,7 @@ static int64_t send_signal(KernelTask *sender, HostSignalTarget kind, int32_t ta
 
 // The process stopped by `signal`, or continued (0), in the kernel (core/sys_signal.c, "Stops"):
 // guest pid 1's tells the broker, its host parent, which follows a stop of the terminal's (^Z) so
-// that the caller's shell sees its job stop (linux/broker.c, follow_first).
+// that the caller's shell sees its job stop (host/linux/broker.c, follow_first).
 static void job_stopped(int signal) {
     (void)signal;
     if (worker.process.pid == 1) kill(getppid(), SIGCHLD);
@@ -1886,7 +1886,7 @@ static void start_restored_threads(void) {
     restoring.threads = NULL;
 }
 
-// The worker's system call filter (linux/syscall_filter.h), once its setup is done and before the
+// The worker's system call filter (host/linux/syscall_filter.h), once its setup is done and before the
 // runs.
 static void install_filter(void) {
     if (linux_syscall_filter_install()) fail("cannot install the system call filter (ELFRUN_UNSAFE_NO_SECCOMP=1 runs without it)");

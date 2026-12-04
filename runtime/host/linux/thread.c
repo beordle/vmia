@@ -1,8 +1,8 @@
 // The per-thread block shared by the Linux engines, and the host's part of kicks
-// (linux/engine.h).
+// (host/linux/engine.h).
 
 #include "engine.h"
-#include "../core/errno_map.h"
+#include "../../core/errno_map.h"
 
 #include <stdatomic.h>
 #include <stdlib.h>

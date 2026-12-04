@@ -2,7 +2,7 @@
 
 #include "host_process.h"
 #include "syscall_filter.h"
-#include "../core/sys_process.h"
+#include "../../core/sys_process.h"
 
 #include <errno.h>
 #include <linux/futex.h>
@@ -113,7 +113,7 @@ static int keeper_main(void *argument) {
     (void)argument;
     close_all_but(keeper.pidfd);
     // The first worker starts its keeper before it installs its system call filter, which a clone
-    // without CLONE_THREAD does not share: the keeper installs its own (linux/syscall_filter.h).
+    // without CLONE_THREAD does not share: the keeper installs its own (host/linux/syscall_filter.h).
     if (linux_syscall_filter_install()) _exit(125);
     atomic_store(&keeper.closed, 1);
     syscall(SYS_futex, &keeper.closed, FUTEX_WAKE, 1, NULL, NULL, 0);

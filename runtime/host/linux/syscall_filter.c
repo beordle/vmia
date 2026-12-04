@@ -1,4 +1,4 @@
-// The Linux worker's system call filter (linux/syscall_filter.h).
+// The Linux worker's system call filter (host/linux/syscall_filter.h).
 //
 // Only the architecture is checked, and the x32 bit: a filter that allows each system call by
 // number would have to follow every host library the worker links and every path of core/, and a
