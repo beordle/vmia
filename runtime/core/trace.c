@@ -1,0 +1,353 @@
+// Tracing of system calls (ELFRUN_TRACE) and the names of the system calls it shows.
+#include "guest.h"
+
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static _Atomic int trace_initialized;
+static _Atomic unsigned trace_active_mask;
+
+unsigned linux_trace_parse_env(const char *env_value) {
+    // Bare "1" is preserved for legacy worker.trace format; categorized names enable [trace:<cat>].
+    if (!env_value || !*env_value || !strcmp(env_value, "0") || !strcmp(env_value, "1")) return 0;
+    if (!strcmp(env_value, "all") || !strcmp(env_value, "*"))
+        return TRACE_CAT_ALL;
+    unsigned mask = 0;
+    const char *p = env_value;
+    while (*p) {
+        while (*p == ',' || *p == ' ' || *p == ':') ++p;
+        if (!*p) break;
+        const char *start = p;
+        while (*p && *p != ',' && *p != ' ' && *p != ':') ++p;
+        size_t len = (size_t)(p - start);
+        if (len == 3 && !memcmp(start, "all", 3)) mask |= TRACE_CAT_ALL;
+        else if (len == 3 && !memcmp(start, "sys", 3)) mask |= TRACE_CAT_SYS;
+        else if (len == 2 && !memcmp(start, "fs", 2)) mask |= TRACE_CAT_FS;
+        else if (len == 3 && !memcmp(start, "net", 3)) mask |= TRACE_CAT_NET;
+        else if (len == 3 && !memcmp(start, "mem", 3)) mask |= TRACE_CAT_MEM;
+        else if (len == 4 && !memcmp(start, "proc", 4)) mask |= TRACE_CAT_PROC;
+        else if (len == 3 && !memcmp(start, "sig", 3)) mask |= TRACE_CAT_SIG;
+        else if (len == 4 && !memcmp(start, "sync", 4)) mask |= TRACE_CAT_SYNC;
+    }
+    return mask;
+}
+
+void linux_trace_set_mask(unsigned mask) {
+    atomic_store_explicit(&trace_active_mask, mask, memory_order_relaxed);
+    atomic_store_explicit(&trace_initialized, 1, memory_order_release);
+}
+
+unsigned linux_trace_mask(void) {
+    if (!atomic_load_explicit(&trace_initialized, memory_order_acquire)) {
+        unsigned m = linux_trace_parse_env(getenv("ELFRUN_TRACE"));
+        atomic_store_explicit(&trace_active_mask, m, memory_order_relaxed);
+        atomic_store_explicit(&trace_initialized, 1, memory_order_release);
+    }
+    return atomic_load_explicit(&trace_active_mask, memory_order_relaxed);
+}
+
+static const char *trace_cat_tag(unsigned cat) {
+    if (cat & TRACE_CAT_FS)   return "fs";
+    if (cat & TRACE_CAT_NET)  return "net";
+    if (cat & TRACE_CAT_MEM)  return "mem";
+    if (cat & TRACE_CAT_PROC) return "proc";
+    if (cat & TRACE_CAT_SIG)  return "sig";
+    if (cat & TRACE_CAT_SYNC) return "sync";
+    return "sys";
+}
+
+const char *linux_syscall_name(GuestMachine machine, uint64_t number, unsigned *category) {
+    unsigned cat = TRACE_CAT_SYS;
+    const char *name = "unknown";
+    if (machine == GUEST_AARCH64) {
+        switch (number) {
+        case 17:  name = "getcwd"; cat = TRACE_CAT_FS; break;
+        case 19:  name = "eventfd2"; cat = TRACE_CAT_SYNC; break;
+        case 20:  name = "epoll_create1"; cat = TRACE_CAT_SYNC; break;
+        case 21:  name = "epoll_ctl"; cat = TRACE_CAT_SYNC; break;
+        case 22:  name = "epoll_pwait"; cat = TRACE_CAT_SYNC; break;
+        case 23:  name = "dup"; cat = TRACE_CAT_FS; break;
+        case 24:  name = "dup3"; cat = TRACE_CAT_FS; break;
+        case 25:  name = "fcntl"; cat = TRACE_CAT_FS; break;
+        case 29:  name = "ioctl"; cat = TRACE_CAT_FS; break;
+        case 32:  name = "flock"; cat = TRACE_CAT_FS; break;
+        case 34:  name = "mkdirat"; cat = TRACE_CAT_FS; break;
+        case 35:  name = "unlinkat"; cat = TRACE_CAT_FS; break;
+        case 36:  name = "symlinkat"; cat = TRACE_CAT_FS; break;
+        case 37:  name = "linkat"; cat = TRACE_CAT_FS; break;
+        case 38:  name = "renameat"; cat = TRACE_CAT_FS; break;
+        case 43:  name = "statfs"; cat = TRACE_CAT_FS; break;
+        case 44:  name = "fstatfs"; cat = TRACE_CAT_FS; break;
+        case 45:  name = "truncate"; cat = TRACE_CAT_FS; break;
+        case 46:  name = "ftruncate"; cat = TRACE_CAT_FS; break;
+        case 48:  name = "faccessat"; cat = TRACE_CAT_FS; break;
+        case 49:  name = "chdir"; cat = TRACE_CAT_FS; break;
+        case 50:  name = "fchdir"; cat = TRACE_CAT_FS; break;
+        case 52:  name = "fchmod"; cat = TRACE_CAT_FS; break;
+        case 53:  name = "fchmodat"; cat = TRACE_CAT_FS; break;
+        case 54:  name = "fchownat"; cat = TRACE_CAT_FS; break;
+        case 55:  name = "fchown"; cat = TRACE_CAT_FS; break;
+        case 56:  name = "openat"; cat = TRACE_CAT_FS; break;
+        case 57:  name = "close"; cat = TRACE_CAT_FS; break;
+        case 59:  name = "pipe2"; cat = TRACE_CAT_FS; break;
+        case 61:  name = "getdents64"; cat = TRACE_CAT_FS; break;
+        case 62:  name = "lseek"; cat = TRACE_CAT_FS; break;
+        case 63:  name = "read"; cat = TRACE_CAT_FS; break;
+        case 64:  name = "write"; cat = TRACE_CAT_FS; break;
+        case 65:  name = "readv"; cat = TRACE_CAT_FS; break;
+        case 66:  name = "writev"; cat = TRACE_CAT_FS; break;
+        case 67:  name = "pread64"; cat = TRACE_CAT_FS; break;
+        case 68:  name = "pwrite64"; cat = TRACE_CAT_FS; break;
+        case 69:  name = "preadv"; cat = TRACE_CAT_FS; break;
+        case 70:  name = "pwritev"; cat = TRACE_CAT_FS; break;
+        case 72:  name = "pselect6"; cat = TRACE_CAT_SYNC; break;
+        case 73:  name = "ppoll"; cat = TRACE_CAT_SYNC; break;
+        case 78:  name = "readlinkat"; cat = TRACE_CAT_FS; break;
+        case 79:  name = "newfstatat"; cat = TRACE_CAT_FS; break;
+        case 80:  name = "fstat"; cat = TRACE_CAT_FS; break;
+        case 82:  name = "fsync"; cat = TRACE_CAT_FS; break;
+        case 83:  name = "fdatasync"; cat = TRACE_CAT_FS; break;
+        case 85:  name = "timerfd_create"; cat = TRACE_CAT_SYNC; break;
+        case 86:  name = "timerfd_settime"; cat = TRACE_CAT_SYNC; break;
+        case 87:  name = "timerfd_gettime"; cat = TRACE_CAT_SYNC; break;
+        case 88:  name = "utimensat"; cat = TRACE_CAT_FS; break;
+        case 93:  name = "exit"; cat = TRACE_CAT_PROC; break;
+        case 94:  name = "exit_group"; cat = TRACE_CAT_PROC; break;
+        case 96:  name = "set_tid_address"; cat = TRACE_CAT_PROC; break;
+        case 98:  name = "futex"; cat = TRACE_CAT_SYNC; break;
+        case 101: name = "nanosleep"; cat = TRACE_CAT_SYNC; break;
+        case 113: name = "clock_gettime"; cat = TRACE_CAT_SYS; break;
+        case 114: name = "clock_getres"; cat = TRACE_CAT_SYS; break;
+        case 115: name = "clock_nanosleep"; cat = TRACE_CAT_SYNC; break;
+        case 124: name = "sched_yield"; cat = TRACE_CAT_PROC; break;
+        case 134: name = "rt_sigaction"; cat = TRACE_CAT_SIG; break;
+        case 135: name = "rt_sigprocmask"; cat = TRACE_CAT_SIG; break;
+        case 154: name = "setpgid"; cat = TRACE_CAT_PROC; break;
+        case 155: name = "getpgid"; cat = TRACE_CAT_PROC; break;
+        case 156: name = "getsid"; cat = TRACE_CAT_PROC; break;
+        case 157: name = "setsid"; cat = TRACE_CAT_PROC; break;
+        case 160: name = "uname"; cat = TRACE_CAT_SYS; break;
+        case 163: name = "getrlimit"; cat = TRACE_CAT_PROC; break;
+        case 166: name = "umask"; cat = TRACE_CAT_FS; break;
+        case 169: name = "gettimeofday"; cat = TRACE_CAT_SYS; break;
+        case 172: name = "getpid"; cat = TRACE_CAT_PROC; break;
+        case 173: name = "getppid"; cat = TRACE_CAT_PROC; break;
+        case 174: name = "getuid"; cat = TRACE_CAT_PROC; break;
+        case 175: name = "geteuid"; cat = TRACE_CAT_PROC; break;
+        case 176: name = "getgid"; cat = TRACE_CAT_PROC; break;
+        case 177: name = "getegid"; cat = TRACE_CAT_PROC; break;
+        case 178: name = "gettid"; cat = TRACE_CAT_PROC; break;
+        case 198: name = "socket"; cat = TRACE_CAT_NET; break;
+        case 199: name = "socketpair"; cat = TRACE_CAT_NET; break;
+        case 200: name = "bind"; cat = TRACE_CAT_NET; break;
+        case 201: name = "listen"; cat = TRACE_CAT_NET; break;
+        case 202: name = "accept"; cat = TRACE_CAT_NET; break;
+        case 203: name = "connect"; cat = TRACE_CAT_NET; break;
+        case 204: name = "getsockname"; cat = TRACE_CAT_NET; break;
+        case 205: name = "getpeername"; cat = TRACE_CAT_NET; break;
+        case 206: name = "sendto"; cat = TRACE_CAT_NET; break;
+        case 207: name = "recvfrom"; cat = TRACE_CAT_NET; break;
+        case 208: name = "setsockopt"; cat = TRACE_CAT_NET; break;
+        case 209: name = "getsockopt"; cat = TRACE_CAT_NET; break;
+        case 210: name = "shutdown"; cat = TRACE_CAT_NET; break;
+        case 211: name = "sendmsg"; cat = TRACE_CAT_NET; break;
+        case 212: name = "recvmsg"; cat = TRACE_CAT_NET; break;
+        case 214: name = "brk"; cat = TRACE_CAT_MEM; break;
+        case 215: name = "munmap"; cat = TRACE_CAT_MEM; break;
+        case 216: name = "mremap"; cat = TRACE_CAT_MEM; break;
+        case 220: name = "clone"; cat = TRACE_CAT_PROC; break;
+        case 221: name = "execve"; cat = TRACE_CAT_PROC; break;
+        case 222: name = "mmap"; cat = TRACE_CAT_MEM; break;
+        case 226: name = "mprotect"; cat = TRACE_CAT_MEM; break;
+        case 233: name = "madvise"; cat = TRACE_CAT_MEM; break;
+        case 242: name = "accept4"; cat = TRACE_CAT_NET; break;
+        case 260: name = "wait4"; cat = TRACE_CAT_PROC; break;
+        case 261: name = "prlimit64"; cat = TRACE_CAT_PROC; break;
+        case 276: name = "renameat2"; cat = TRACE_CAT_FS; break;
+        case 278: name = "getrandom"; cat = TRACE_CAT_SYS; break;
+        case 279: name = "memfd_create"; cat = TRACE_CAT_MEM; break;
+        case 286: name = "preadv2"; cat = TRACE_CAT_FS; break;
+        case 287: name = "pwritev2"; cat = TRACE_CAT_FS; break;
+        case 283: name = "membarrier"; cat = TRACE_CAT_SYNC; break;
+        case 291: name = "statx"; cat = TRACE_CAT_FS; break;
+        case 293: name = "rseq"; cat = TRACE_CAT_PROC; break;
+        case 425: name = "io_uring_setup"; cat = TRACE_CAT_SYNC; break;
+        case 435: name = "clone3"; cat = TRACE_CAT_PROC; break;
+        case 437: name = "openat2"; cat = TRACE_CAT_FS; break;
+        case 439: name = "faccessat2"; cat = TRACE_CAT_FS; break;
+        case 452: name = "fchmodat2"; cat = TRACE_CAT_FS; break;
+        default: break;
+        }
+    } else {
+        switch (number) {
+        case 0:   name = "read"; cat = TRACE_CAT_FS; break;
+        case 1:   name = "write"; cat = TRACE_CAT_FS; break;
+        case 2:   name = "open"; cat = TRACE_CAT_FS; break;
+        case 3:   name = "close"; cat = TRACE_CAT_FS; break;
+        case 4:   name = "stat"; cat = TRACE_CAT_FS; break;
+        case 5:   name = "fstat"; cat = TRACE_CAT_FS; break;
+        case 6:   name = "lstat"; cat = TRACE_CAT_FS; break;
+        case 7:   name = "poll"; cat = TRACE_CAT_SYNC; break;
+        case 8:   name = "lseek"; cat = TRACE_CAT_FS; break;
+        case 9:   name = "mmap"; cat = TRACE_CAT_MEM; break;
+        case 10:  name = "mprotect"; cat = TRACE_CAT_MEM; break;
+        case 11:  name = "munmap"; cat = TRACE_CAT_MEM; break;
+        case 12:  name = "brk"; cat = TRACE_CAT_MEM; break;
+        case 13:  name = "rt_sigaction"; cat = TRACE_CAT_SIG; break;
+        case 14:  name = "rt_sigprocmask"; cat = TRACE_CAT_SIG; break;
+        case 16:  name = "ioctl"; cat = TRACE_CAT_FS; break;
+        case 17:  name = "pread64"; cat = TRACE_CAT_FS; break;
+        case 18:  name = "pwrite64"; cat = TRACE_CAT_FS; break;
+        case 19:  name = "readv"; cat = TRACE_CAT_FS; break;
+        case 20:  name = "writev"; cat = TRACE_CAT_FS; break;
+        case 21:  name = "access"; cat = TRACE_CAT_FS; break;
+        case 22:  name = "pipe"; cat = TRACE_CAT_FS; break;
+        case 23:  name = "select"; cat = TRACE_CAT_SYNC; break;
+        case 24:  name = "sched_yield"; cat = TRACE_CAT_PROC; break;
+        case 25:  name = "mremap"; cat = TRACE_CAT_MEM; break;
+        case 28:  name = "madvise"; cat = TRACE_CAT_MEM; break;
+        case 32:  name = "dup"; cat = TRACE_CAT_FS; break;
+        case 33:  name = "dup2"; cat = TRACE_CAT_FS; break;
+        case 35:  name = "nanosleep"; cat = TRACE_CAT_SYNC; break;
+        case 39:  name = "getpid"; cat = TRACE_CAT_PROC; break;
+        case 41:  name = "socket"; cat = TRACE_CAT_NET; break;
+        case 42:  name = "connect"; cat = TRACE_CAT_NET; break;
+        case 43:  name = "accept"; cat = TRACE_CAT_NET; break;
+        case 44:  name = "sendto"; cat = TRACE_CAT_NET; break;
+        case 45:  name = "recvfrom"; cat = TRACE_CAT_NET; break;
+        case 46:  name = "sendmsg"; cat = TRACE_CAT_NET; break;
+        case 47:  name = "recvmsg"; cat = TRACE_CAT_NET; break;
+        case 48:  name = "shutdown"; cat = TRACE_CAT_NET; break;
+        case 49:  name = "bind"; cat = TRACE_CAT_NET; break;
+        case 50:  name = "listen"; cat = TRACE_CAT_NET; break;
+        case 51:  name = "getsockname"; cat = TRACE_CAT_NET; break;
+        case 52:  name = "getpeername"; cat = TRACE_CAT_NET; break;
+        case 53:  name = "socketpair"; cat = TRACE_CAT_NET; break;
+        case 54:  name = "setsockopt"; cat = TRACE_CAT_NET; break;
+        case 55:  name = "getsockopt"; cat = TRACE_CAT_NET; break;
+        case 56:  name = "clone"; cat = TRACE_CAT_PROC; break;
+        case 59:  name = "execve"; cat = TRACE_CAT_PROC; break;
+        case 60:  name = "exit"; cat = TRACE_CAT_PROC; break;
+        case 61:  name = "wait4"; cat = TRACE_CAT_PROC; break;
+        case 63:  name = "uname"; cat = TRACE_CAT_SYS; break;
+        case 72:  name = "fcntl"; cat = TRACE_CAT_FS; break;
+        case 73:  name = "flock"; cat = TRACE_CAT_FS; break;
+        case 74:  name = "fsync"; cat = TRACE_CAT_FS; break;
+        case 75:  name = "fdatasync"; cat = TRACE_CAT_FS; break;
+        case 76:  name = "truncate"; cat = TRACE_CAT_FS; break;
+        case 77:  name = "ftruncate"; cat = TRACE_CAT_FS; break;
+        case 78:  name = "getdents"; cat = TRACE_CAT_FS; break;
+        case 79:  name = "getcwd"; cat = TRACE_CAT_FS; break;
+        case 80:  name = "chdir"; cat = TRACE_CAT_FS; break;
+        case 81:  name = "fchdir"; cat = TRACE_CAT_FS; break;
+        case 82:  name = "rename"; cat = TRACE_CAT_FS; break;
+        case 83:  name = "mkdir"; cat = TRACE_CAT_FS; break;
+        case 84:  name = "rmdir"; cat = TRACE_CAT_FS; break;
+        case 86:  name = "link"; cat = TRACE_CAT_FS; break;
+        case 87:  name = "unlink"; cat = TRACE_CAT_FS; break;
+        case 88:  name = "symlink"; cat = TRACE_CAT_FS; break;
+        case 89:  name = "readlink"; cat = TRACE_CAT_FS; break;
+        case 91:  name = "fchmod"; cat = TRACE_CAT_FS; break;
+        case 92:  name = "chown"; cat = TRACE_CAT_FS; break;
+        case 93:  name = "fchown"; cat = TRACE_CAT_FS; break;
+        case 94:  name = "lchown"; cat = TRACE_CAT_FS; break;
+        case 95:  name = "umask"; cat = TRACE_CAT_FS; break;
+        case 96:  name = "gettimeofday"; cat = TRACE_CAT_SYS; break;
+        case 97:  name = "getrlimit"; cat = TRACE_CAT_PROC; break;
+        case 102: name = "getuid"; cat = TRACE_CAT_PROC; break;
+        case 104: name = "getgid"; cat = TRACE_CAT_PROC; break;
+        case 105: name = "setuid"; cat = TRACE_CAT_PROC; break;
+        case 106: name = "setgid"; cat = TRACE_CAT_PROC; break;
+        case 107: name = "geteuid"; cat = TRACE_CAT_PROC; break;
+        case 108: name = "getegid"; cat = TRACE_CAT_PROC; break;
+        case 109: name = "setpgid"; cat = TRACE_CAT_PROC; break;
+        case 110: name = "getppid"; cat = TRACE_CAT_PROC; break;
+        case 111: name = "getpgrp"; cat = TRACE_CAT_PROC; break;
+        case 112: name = "setsid"; cat = TRACE_CAT_PROC; break;
+        case 121: name = "getpgid"; cat = TRACE_CAT_PROC; break;
+        case 124: name = "getsid"; cat = TRACE_CAT_PROC; break;
+        case 137: name = "statfs"; cat = TRACE_CAT_FS; break;
+        case 138: name = "fstatfs"; cat = TRACE_CAT_FS; break;
+        case 158: name = "arch_prctl"; cat = TRACE_CAT_PROC; break;
+        case 186: name = "gettid"; cat = TRACE_CAT_PROC; break;
+        case 132: name = "utime"; cat = TRACE_CAT_FS; break;
+        case 201: name = "time"; cat = TRACE_CAT_SYS; break;
+        case 202: name = "futex"; cat = TRACE_CAT_SYNC; break;
+        case 213: name = "epoll_create"; cat = TRACE_CAT_SYNC; break;
+        case 217: name = "getdents64"; cat = TRACE_CAT_FS; break;
+        case 218: name = "set_tid_address"; cat = TRACE_CAT_PROC; break;
+        case 228: name = "clock_gettime"; cat = TRACE_CAT_SYS; break;
+        case 229: name = "clock_getres"; cat = TRACE_CAT_SYS; break;
+        case 230: name = "clock_nanosleep"; cat = TRACE_CAT_SYNC; break;
+        case 231: name = "exit_group"; cat = TRACE_CAT_PROC; break;
+        case 232: name = "epoll_wait"; cat = TRACE_CAT_SYNC; break;
+        case 233: name = "epoll_ctl"; cat = TRACE_CAT_SYNC; break;
+        case 235: name = "utimes"; cat = TRACE_CAT_FS; break;
+        case 257: name = "openat"; cat = TRACE_CAT_FS; break;
+        case 258: name = "mkdirat"; cat = TRACE_CAT_FS; break;
+        case 260: name = "fchownat"; cat = TRACE_CAT_FS; break;
+        case 261: name = "futimesat"; cat = TRACE_CAT_FS; break;
+        case 262: name = "newfstatat"; cat = TRACE_CAT_FS; break;
+        case 263: name = "unlinkat"; cat = TRACE_CAT_FS; break;
+        case 264: name = "renameat"; cat = TRACE_CAT_FS; break;
+        case 265: name = "linkat"; cat = TRACE_CAT_FS; break;
+        case 266: name = "symlinkat"; cat = TRACE_CAT_FS; break;
+        case 267: name = "readlinkat"; cat = TRACE_CAT_FS; break;
+        case 268: name = "fchmodat"; cat = TRACE_CAT_FS; break;
+        case 269: name = "faccessat"; cat = TRACE_CAT_FS; break;
+        case 270: name = "pselect6"; cat = TRACE_CAT_SYNC; break;
+        case 271: name = "ppoll"; cat = TRACE_CAT_SYNC; break;
+        case 273: name = "set_robust_list"; cat = TRACE_CAT_SYNC; break;
+        case 274: name = "get_robust_list"; cat = TRACE_CAT_SYNC; break;
+        case 280: name = "utimensat"; cat = TRACE_CAT_FS; break;
+        case 281: name = "epoll_pwait"; cat = TRACE_CAT_SYNC; break;
+        case 283: name = "timerfd_create"; cat = TRACE_CAT_SYNC; break;
+        case 284: name = "eventfd"; cat = TRACE_CAT_SYNC; break;
+        case 286: name = "timerfd_settime"; cat = TRACE_CAT_SYNC; break;
+        case 287: name = "timerfd_gettime"; cat = TRACE_CAT_SYNC; break;
+        case 288: name = "accept4"; cat = TRACE_CAT_NET; break;
+        case 290: name = "eventfd2"; cat = TRACE_CAT_SYNC; break;
+        case 291: name = "epoll_create1"; cat = TRACE_CAT_SYNC; break;
+        case 292: name = "dup3"; cat = TRACE_CAT_FS; break;
+        case 293: name = "pipe2"; cat = TRACE_CAT_FS; break;
+        case 302: name = "prlimit64"; cat = TRACE_CAT_PROC; break;
+        case 316: name = "renameat2"; cat = TRACE_CAT_FS; break;
+        case 318: name = "getrandom"; cat = TRACE_CAT_SYS; break;
+        case 319: name = "memfd_create"; cat = TRACE_CAT_MEM; break;
+        case 295: name = "preadv"; cat = TRACE_CAT_FS; break;
+        case 296: name = "pwritev"; cat = TRACE_CAT_FS; break;
+        case 327: name = "preadv2"; cat = TRACE_CAT_FS; break;
+        case 328: name = "pwritev2"; cat = TRACE_CAT_FS; break;
+        case 324: name = "membarrier"; cat = TRACE_CAT_SYNC; break;
+        case 332: name = "statx"; cat = TRACE_CAT_FS; break;
+        case 334: name = "rseq"; cat = TRACE_CAT_PROC; break;
+        case 425: name = "io_uring_setup"; cat = TRACE_CAT_SYNC; break;
+        case 435: name = "clone3"; cat = TRACE_CAT_PROC; break;
+        case 437: name = "openat2"; cat = TRACE_CAT_FS; break;
+        case 439: name = "faccessat2"; cat = TRACE_CAT_FS; break;
+        case 452: name = "fchmodat2"; cat = TRACE_CAT_FS; break;
+        default: break;
+        }
+    }
+    if (category) *category = cat;
+    return name;
+}
+
+GuestSyscallResult linux_trace_syscall(GuestMachine machine, const GuestSyscall *call, GuestSyscallResult res) {
+    unsigned mask = linux_trace_mask();
+    if (mask) {
+        unsigned cat = TRACE_CAT_SYS;
+        const char *name = linux_syscall_name(machine, call->number, &cat);
+        if (mask & cat) {
+            fprintf(stderr, "[trace:%s] %s(#%llu)(%#llx,%#llx,%#llx,%#llx,%#llx,%#llx) = %lld\n",
+                    trace_cat_tag(cat), name, (unsigned long long)call->number,
+                    (unsigned long long)call->args[0], (unsigned long long)call->args[1],
+                    (unsigned long long)call->args[2], (unsigned long long)call->args[3],
+                    (unsigned long long)call->args[4], (unsigned long long)call->args[5],
+                    (long long)res.value);
+        }
+    }
+    return res;
+}

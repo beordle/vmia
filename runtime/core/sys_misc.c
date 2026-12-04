@@ -1,0 +1,171 @@
+// System calls small enough to need no subsystem of their own: uname, sysinfo, prctl and the
+// process's name, sched_getaffinity, chroot, signalfd's arguments, and inotify's stand-in
+// (sys_misc.h).
+#include "sys_misc.h"
+#include "errno_map.h"
+#include "net/identity.h"
+#include "process_table.h"
+#include "signalfd.h"
+#include "sys_cred.h"
+#include "sys_file.h"
+#include "sys_process.h"
+
+#include <stdatomic.h>
+#include <stdio.h>
+#include <string.h>
+
+int64_t uname_guest(const GuestMemory *memory, GuestAddress address, const char *machine) {
+    LinuxUtsname fields = {
+        .sysname = "Linux",
+        .release = "6.6.0",
+        .version = "#1",
+    };
+    // The node and domain names are the guest's network identity's (core/net/identity.h).
+    snprintf(fields.nodename, sizeof(fields.nodename), "%s", kernel_net_identity.hostname);
+    snprintf(fields.domainname, sizeof(fields.domainname), "%s", kernel_net_identity.domainname);
+    memcpy(fields.machine, machine, strlen(machine) + 1);
+    if (guest_memory_prefix(memory, address, sizeof(fields), GUEST_WRITE) != sizeof(fields))
+        return -LINUX_EFAULT;
+    memcpy(guest_memory_data(memory, address.value), &fields, sizeof(fields));
+    return 0;
+}
+
+typedef struct {
+    int64_t uptime;
+    uint64_t loads[3];
+    uint64_t totalram;
+    uint64_t freeram;
+    uint64_t sharedram;
+    uint64_t bufferram;
+    uint64_t totalswap;
+    uint64_t freeswap;
+    uint16_t procs;
+    uint16_t pad;
+    uint32_t pad2;
+    uint64_t totalhigh;
+    uint64_t freehigh;
+    uint32_t mem_unit;
+    uint32_t pad3;
+} LinuxSysinfo64;
+
+int64_t sysinfo_guest(const GuestMemory *memory, uint64_t address) {
+    LinuxSysinfo64 info = {0};
+    info.uptime = 3600;
+    info.totalram = UINT64_C(16) * 1024 * 1024 * 1024;
+    info.freeram  = UINT64_C(8)  * 1024 * 1024 * 1024;
+    info.bufferram = UINT64_C(512) * 1024 * 1024;
+    info.procs = 64;
+    info.mem_unit = 1;
+    if (guest_memory_prefix(memory, (GuestAddress){address}, sizeof(info), GUEST_WRITE) != sizeof(info))
+        return -LINUX_EFAULT;
+    memcpy(guest_memory_data(memory, address), &info, sizeof(info));
+    return 0;
+}
+
+static char guest_comm_name[16] = "vmia";
+
+void kernel_comm_get(char out[16]) { memcpy(out, guest_comm_name, sizeof(guest_comm_name)); }
+
+void kernel_comm_set(const char *name) {
+    size_t i = 0;
+    for (; i < 15 && name[i]; ++i) guest_comm_name[i] = name[i];
+    guest_comm_name[i] = '\0';
+}
+
+int64_t prctl_guest(const GuestMemory *memory, const uint64_t args[6]) {
+    int opt = (int)(uint32_t)args[0];
+    switch (opt) {
+    case 1: // PR_SET_PDEATHSIG
+    case 4: // PR_SET_DUMPABLE
+    case 29: // PR_SET_TIMERSLACK
+    case 0x53564d41: // PR_SET_VMA (PartitionAlloc)
+        return 0;
+    case 3: // PR_GET_DUMPABLE
+        return 1;
+    case 21: // PR_GET_SECCOMP
+        return 0;
+    case 30: // PR_GET_TIMERSLACK
+        return 50000;
+    case 15: { // PR_SET_NAME
+        if (guest_memory_prefix(memory, (GuestAddress){args[1]}, 1, GUEST_READ) < 1) return -LINUX_EFAULT;
+        const char *src = guest_memory_data(memory, args[1]);
+        size_t i = 0;
+        for (; i < 15 && src[i]; ++i) guest_comm_name[i] = src[i];
+        guest_comm_name[i] = '\0';
+        return 0;
+    }
+    case 16: { // PR_GET_NAME
+        if (guest_memory_prefix(memory, (GuestAddress){args[1]}, 16, GUEST_WRITE) != 16) return -LINUX_EFAULT;
+        memcpy(guest_memory_data(memory, args[1]), guest_comm_name, 16);
+        return 0;
+    }
+    default:
+        return -LINUX_EINVAL;
+    }
+}
+
+// prctl: the credential options are core/sys_cred.h's, the subreaper the process table's, the rest
+// prctl_guest's.
+int64_t prctl_task(KernelTask *task, const uint64_t args[6]) {
+    enum { PR_SET_NAME = 15, PR_SET_CHILD_SUBREAPER = 36, PR_GET_CHILD_SUBREAPER = 37 };
+    int option = (int)(uint32_t)args[0];
+    int64_t credentials = kernel_sys_prctl_cred(task, args);
+    if (credentials != -LINUX_ENOSYS) return credentials;
+    if ((option == PR_SET_CHILD_SUBREAPER || option == PR_GET_CHILD_SUBREAPER) && kernel_process_table(task->process))
+        return kernel_child_subreaper(task, option == PR_SET_CHILD_SUBREAPER, args[1]);
+    int64_t result = prctl_guest(task->process->memory, args);
+    // The thread's new name is what other processes see in /proc/PID/comm.
+    KernelProcessTable *table = kernel_process_table(task->process);
+    if (option == PR_SET_NAME && !result && table) kernel_ptable_set_comm(table, task->tid, guest_comm_name);
+    return result;
+}
+
+int64_t sched_getaffinity_guest(const GuestMemory *memory, const uint64_t args[6]) {
+    size_t len = (size_t)args[1];
+    if (len < 8) return -LINUX_EINVAL;
+    size_t write_len = len > 128 ? 128 : (len & ~(size_t)7);
+    if (guest_memory_prefix(memory, (GuestAddress){args[2]}, write_len, GUEST_WRITE) != write_len)
+        return -LINUX_EFAULT;
+    unsigned char buf[128] = {0};
+    buf[0] = 0xff; // 8 online CPUs
+    memcpy(guest_memory_data(memory, args[2]), buf, write_len);
+    return (int64_t)sizeof(uint64_t);
+}
+
+int64_t chroot_guest(const GuestMemory *memory, uint64_t path_addr) {
+    char p[256];
+    int err = guest_copy_string(memory, path_addr, p, sizeof(p));
+    if (err) return err;
+    if (!strcmp(p, "/") || !strcmp(p, ".")) return 0;
+    return -LINUX_EPERM;
+}
+
+int64_t signalfd_guest(KernelTask *task, const GuestHost *host,
+                       const uint64_t args[6], int has_flags) {
+    const GuestMemory *memory = task->process->memory;
+    if (args[2] != sizeof(uint64_t)) return -LINUX_EINVAL;
+    uint64_t mask;
+    if (guest_copy_in(memory, args[1], &mask, sizeof(mask))) return -LINUX_EFAULT;
+    return kernel_signalfd(host->files, task->process, (int)(int32_t)args[0], mask, has_flags ? (unsigned)args[3] : 0);
+}
+
+int64_t inotify_init_guest(const GuestHost *host, uint32_t flags) {
+    if (flags & ~(uint32_t)(GUEST_EVENT_NONBLOCK | GUEST_EVENT_CLOEXEC)) return -LINUX_EINVAL;
+    if (!host->events || !host->events->counter) return -LINUX_ENOSYS;
+    // Reuse a zero-count eventfd: pollable/epollable, read returns EAGAIN when nonblocking,
+    // and cleanly satisfies Chromium's FilePathWatcher / DnsConfigServicePosix watch setup.
+    return host->events->counter(0, flags);
+}
+
+int64_t inotify_add_watch_guest(const GuestHost *host, int fd) {
+    static _Atomic int next_wd = 1;
+    if (!guest_fd_get(host->files, fd)) return -LINUX_EBADF;
+    int wd = atomic_fetch_add_explicit(&next_wd, 1, memory_order_relaxed);
+    if (wd <= 0) wd = 1;
+    return wd;
+}
+
+int64_t inotify_rm_watch_guest(const GuestHost *host, int fd) {
+    if (!guest_fd_get(host->files, fd)) return -LINUX_EBADF;
+    return 0;
+}
