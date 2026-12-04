@@ -4,7 +4,7 @@
 // by itself; a host signal (SIGALRM here, as SIGURG on macOS; SuspendThread on Windows) interrupts
 // it, and where its host pc is the start of a guest instruction's translation
 // (aarch64_shadow_guest_pc_exact) the handler points it at aarch64_shadow_async_signal_trampoline,
-// as macos/fixed_native.c's interrupt_guest and windows/aarch64_worker.c's kick_thread do. Checked:
+// as macos/fixed_native.c's interrupt_guest and worker/win32_aarch64.c's kick_thread do. Checked:
 // the worker's aarch64_shadow_handle_async_signal gets the guest pc of a loop instruction and every
 // guest register in the thread state (x0..x30 with the engine's x18 and x26..x28, sp, the vector
 // registers, FPCR); what it changes there (as a snapshot's restore, or a signal handler, would)

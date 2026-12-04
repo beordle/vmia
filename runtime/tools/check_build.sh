@@ -100,12 +100,13 @@ runtime/engine/*                    CLR
 runtime/host/posix/*                ABEGLR
 runtime/host/linux/*                AELR
 runtime/host/darwin/*               BG
+runtime/host/win32/snapshot*        CDWSRM
 runtime/host/win32/*                CDWS
 runtime/worker/linux_*              LR
 runtime/tools/build_linux.sh        LR
-runtime/windows/build.py            CS
-runtime/windows/snapshot*           CDWSRM
-runtime/windows/*                   CDWS
+runtime/tools/pack_rootfs.py        SM
+runtime/tools/build_windows.sh      CDNSRM
+runtime/worker/win32_*              CDWS
 runtime/macos/*                     BG
 runtime/display/*                   B
 tests/core/*                        EX
@@ -287,7 +288,7 @@ check_G() {
 
 check_C() {
     need_zig C || return 0
-    if sh "$runtime/windows/build_x86_64.sh" "$out/C" --zig "$zig" >"$out/C.log" 2>&1; then
+    if sh "$runtime/tools/build_windows.sh" "$out/C" --zig "$zig" >"$out/C.log" 2>&1; then
         pass C
     else
         sed 's/^/    /' "$out/C.log" | tail -n 30
@@ -297,7 +298,7 @@ check_C() {
 
 check_D() {
     need_zig D || return 0
-    if sh "$runtime/windows/build_aarch64.sh" "$out/D" --zig "$zig" >"$out/D.log" 2>&1; then
+    if sh "$runtime/tools/build_windows.sh" "$out/D" --arch aarch64 --zig "$zig" >"$out/D.log" 2>&1; then
         pass D
     else
         sed 's/^/    /' "$out/D.log" | tail -n 30
@@ -372,7 +373,7 @@ check_N() {
     elif ! command -v python3 >/dev/null 2>&1; then
         skip N "python3 not found"
     elif need_zig N; then
-        if sh "$runtime/windows/build_x86_64.sh" "$out/N/build" --zig "$zig" --engine-test >"$out/N.log" 2>&1 &&
+        if sh "$runtime/tools/build_windows.sh" "$out/N/build" --zig "$zig" --engine-test >"$out/N.log" 2>&1 &&
                 ZIG="$zig" sh "$runtime/../tests/net/run.sh" wine "$out/N/build/elfrun-engine-test.exe" \
                     "$out/N" >>"$out/N.log" 2>&1; then
             pass N
@@ -419,7 +420,7 @@ check_R() {
     elif [ ! -f "$windows" ]; then
         windows=$out/R/windows/elfrun-engine-test.exe
         need_zig R || return 0
-        if ! sh "$runtime/windows/build_x86_64.sh" "$out/R/windows" --zig "$zig" --engine-test >>"$out/R.log" 2>&1; then
+        if ! sh "$runtime/tools/build_windows.sh" "$out/R/windows" --zig "$zig" --engine-test >>"$out/R.log" 2>&1; then
             sed 's/^/    /' "$out/R.log" | tail -n 40
             fail R "Windows worker build"
             return

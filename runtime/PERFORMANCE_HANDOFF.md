@@ -57,7 +57,7 @@ TLB 探测仍是这次采样中最大的已归类项。主线程还有 178 个�
 
 - `runtime/arch/aarch64/`：`shadow_abi.h`、`shadow_emit.h`、`shadow_emit.c`、`shadow_entry.S`（与宿主 OS 无关，支持 macOS 16 KiB 与 Windows/Linux 4 KiB 页粒度，支持可选低 4 GiB 访存重定向、虚拟化 `x18/x26/x27/x28`、1 指令 `TPIDR_EL0` TLS、直接函数调用 syscall 跳板、Bank 内联无锁间接分发、跨页直接分支就地回填与冷路径低地址访存桩）。
 - `runtime/macos/fixed_native.c`：Darwin 宿主适配（4 GiB+128 KiB `PROT_NONE` 保留窗、`MAP_JIT` 出版、RWX 写监控、真正并发的 `pthread` 线程与零拷贝 `mmap` ELF 装载）。固定地址 `ET_EXEC`、无 profile 的动态 PIE，以及从影子引擎里 `execve` 的程序都走它。
-- `runtime/windows/aarch64_worker.c` + `runtime/windows/build_aarch64.sh`：复用同一套 `runtime/arch/aarch64/` 与 `runtime/core/` 的 Windows ARM64 worker（Zig 0.15.2 交叉编译生成 `PE32+ Aarch64` `elfrun-arm64.exe`，由 `runtime/tools/check_build.sh` 的检查 D 持续验证；早先记录的"已交叉编译通过"在补上 `aarch64_shadow_handle_async_signal` 之前并不成立；注：本机 CrossOver 仅包含 `i386-windows`/`x86_64-windows` 加载器，不支持运行 `Aarch64` PE，需在原生 Windows ARM64 或 Windows 11 ARM64 虚拟机中实机运行）。
+- `runtime/worker/win32_aarch64.c` + `runtime/tools/build_windows.sh --arch aarch64`：复用同一套 `runtime/arch/aarch64/` 与 `runtime/core/` 的 Windows ARM64 worker（Zig 0.15.2 交叉编译生成 `PE32+ Aarch64` `elfrun-arm64.exe`，由 `runtime/tools/check_build.sh` 的检查 D 持续验证；早先记录的"已交叉编译通过"在补上 `aarch64_shadow_handle_async_signal` 之前并不成立；注：本机 CrossOver 仅包含 `i386-windows`/`x86_64-windows` 加载器，不支持运行 `Aarch64` PE，需在原生 Windows ARM64 或 Windows 11 ARM64 虚拟机中实机运行）。
 
 ### 严格交错 A/B 实测（Unicorn 基线 vs 路线 B，同机交错）
 

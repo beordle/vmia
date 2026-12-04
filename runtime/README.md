@@ -125,12 +125,12 @@ A guest fault ends the process with that signal, as Linux does without a handler
 
 The Windows path uses the same ELF loader, Linux initial stack, and guest memory checks. The worker maps each image with Win32 memory APIs as host data, never host-executable, and runs every guest instruction through the x86-64 shadow engine (`engine/shadow/x86_64.c`, the same engine as the Linux worker). The translator ends a block at `syscall` and rewrites `fs:` accesses to the guest thread's saved FS base. Any x86-64 ELF runs; there is no per-binary build step.
 
-The regular launcher checks the worker's AppContainer token before execution. It passes standard streams and read-only handles for the main ELF, its interpreter, a configured guest exec path, an optional rootfs pack and an optional mounted directory. Everything else the worker starts with is in its options (`windows/worker.h`), which the launcher writes into a section the worker can only read: the guest's argv and environment, `--mount /GUEST=HOST_DIR[:ro]`, `--trace[=CATEGORIES]`, `--stats`, and the guest's identity, `--user UID[:GID]` and `--allow-setuid` (by default `ELFRUN_USER` and `ELFRUN_ALLOW_SETUID` from the launcher's environment; root otherwise, see `refactor/15-credentials.md`). The worker's own Windows environment holds only `ELFRUN_TRACE`, when the launcher's has it. The launcher is the instance's broker (`windows/broker.h`, `refactor/13-broker.md`): it puts the worker in a job object that ends every process of the instance when the launcher ends, reports every process's death to the instance's process table, and imports host handles between them. The guest gets the caller's environment, with `PATH=/usr/bin:/bin` and `HOME=/root` in place of the Windows values; `--env-clear` starts it empty, and `--env NAME=VALUE` or `--env NAME` sets or passes one variable. `runtime/tools/wine_smoke.sh` runs the guest smoke test with the engine-test build under wine and compares the failures with `tests/windows/smoke_expected_failures.txt`. `--network` grants the AppContainer internet client/server and private network client/server capabilities. [AppContainer network isolation](https://learn.microsoft.com/en-us/windows/win32/secauthz/appcontainer-isolation#network-isolation)
+The regular launcher checks the worker's AppContainer token before execution. It passes standard streams and read-only handles for the main ELF, its interpreter, a configured guest exec path, an optional rootfs pack and an optional mounted directory. Everything else the worker starts with is in its options (`host/win32/worker.h`), which the launcher writes into a section the worker can only read: the guest's argv and environment, `--mount /GUEST=HOST_DIR[:ro]`, `--trace[=CATEGORIES]`, `--stats`, and the guest's identity, `--user UID[:GID]` and `--allow-setuid` (by default `ELFRUN_USER` and `ELFRUN_ALLOW_SETUID` from the launcher's environment; root otherwise, see `refactor/15-credentials.md`). The worker's own Windows environment holds only `ELFRUN_TRACE`, when the launcher's has it. The launcher is the instance's broker (`host/win32/broker.h`, `refactor/13-broker.md`): it puts the worker in a job object that ends every process of the instance when the launcher ends, reports every process's death to the instance's process table, and imports host handles between them. The guest gets the caller's environment, with `PATH=/usr/bin:/bin` and `HOME=/root` in place of the Windows values; `--env-clear` starts it empty, and `--env NAME=VALUE` or `--env NAME` sets or passes one variable. `runtime/tools/wine_smoke.sh` runs the guest smoke test with the engine-test build under wine and compares the failures with `tests/windows/smoke_expected_failures.txt`. `--network` grants the AppContainer internet client/server and private network client/server capabilities. [AppContainer network isolation](https://learn.microsoft.com/en-us/windows/win32/secauthz/appcontainer-isolation#network-isolation)
 
-With Python, Zig and `ld.lld` on PATH, build and run from the workspace root (`windows/build.py` builds the test fixtures and packs rootfs images, then runs `windows/build_x86_64.sh` for the worker):
+With Python, Zig and `ld.lld` on PATH, build and run from the workspace root (`tests/windows/fixtures.py` builds the test fixtures and packs rootfs images with `tools/pack_rootfs.py`, then runs `tools/build_windows.sh` for the worker):
 
 ```powershell
-python runtime/windows/build.py work/windows-runtime
+python tests/windows/fixtures.py work/windows-runtime
 .\work\windows-runtime\elfrun.exe run .\work\windows-runtime\static_entry_x86_64.elf ok
 python tests/elf-runtime/suite.py --backend windows-runtime --windows-dir work/windows-runtime
 ```
@@ -158,7 +158,7 @@ Build with the extracted Alpine 3.21.3 x86-64 minirootfs. The worker verifies th
 
 ```powershell
 $rootfs = 'C:\alpine\rootfs'
-python runtime/windows/build.py work/windows-runtime --alpine-rootfs $rootfs
+python tests/windows/fixtures.py work/windows-runtime --alpine-rootfs $rootfs
 .\work\windows-runtime\elfrun.exe run --interp /lib/ld-musl-x86_64.so.1 "$rootfs\lib\ld-musl-x86_64.so.1" --argv0 /bin/busybox "$rootfs\bin\busybox" uname -m
 python tests/elf-runtime/suite.py --backend windows-runtime --windows-dir work/windows-runtime --rootfs $rootfs
 ```
@@ -170,7 +170,7 @@ The ELF and interpreter are selected explicitly from the rootfs. On Windows, `--
 Install Alpine's `nodejs` 22.23.5 package and its dependencies into the pinned x86-64 rootfs before building with `--nodejs`. The build generates `node-rootfs.bin`. `--engine-test` also builds the executable for CrossOver. CrossOver covers the engine only. The AppContainer denial probe runs through the ordinary launcher on Windows.
 
 ```sh
-python3 runtime/windows/build.py work/windows-runtime --engine-test --nodejs --alpine-rootfs "$rootfs"
+python3 tests/windows/fixtures.py work/windows-runtime --engine-test --nodejs --alpine-rootfs "$rootfs"
 python3 tests/elf-runtime/suite.py --backend windows-runtime --windows-dir work/windows-runtime \
   --rootfs "$rootfs" --crossover-wine "$wine" --crossover-bottle "$bottle" \
   --case node.version-x86-64 --case node.eval-x86-64 --case node.v8-jit-x86-64
@@ -246,7 +246,7 @@ sh runtime/build.sh "$build_dir"
 On Windows, build with `--alpine-rootfs` and `--python3`. The build packages the selected rootfs's regular files into `python-rootfs.bin`. Add scripts before packing and pass their guest paths to Python. Windows reports directories inferred from the packaged files.
 
 ```powershell
-python runtime/windows/build.py work/windows-runtime --alpine-rootfs "$rootfs" --python3
+python tests/windows/fixtures.py work/windows-runtime --alpine-rootfs "$rootfs" --python3
 .\work\windows-runtime\elfrun.exe run --rootfs .\work\windows-runtime\python-rootfs.bin --interp /lib/ld-musl-x86_64.so.1 "$rootfs\lib\ld-musl-x86_64.so.1" --argv0 /usr/bin/python3 "$rootfs\usr\bin\python3.12" -c 'print(40+2)'
 ```
 

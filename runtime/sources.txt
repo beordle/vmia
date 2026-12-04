@@ -137,17 +137,17 @@ host/linux/host_process.c
 host/linux/syscall_filter.c
 
 [host-win32-services]
-windows/nt.c
-windows/host_file.c
-windows/file_locks.c
-windows/dir_fs.c
-windows/host_pipe.c
-windows/threads.c
-windows/signals.c
-windows/children.c
-windows/wake.c
-windows/broker.c
-windows/worker_options.c
+host/win32/nt.c
+host/win32/host_file.c
+host/win32/file_locks.c
+host/win32/dir_fs.c
+host/win32/host_pipe.c
+host/win32/threads.c
+host/win32/signals.c
+host/win32/children.c
+host/win32/wake.c
+host/win32/broker.c
+host/win32/worker_options.c
 
 [arch-aarch64]
 arch/aarch64/shadow_emit.c
@@ -211,22 +211,22 @@ cli/gui.c
 display/wayland.c
 display/display_cocoa.m
 
-# Both Windows workers: the launcher (windows/worker.h, which a worker build's own windows_run_worker
+# Both Windows workers: the launcher (host/win32/worker.h, which a worker build's own windows_run_worker
 # and windows_run_fork serve), the mounts and program images, memory, fork and snapshots.
 [windows-common]
-windows/launcher.c
-windows/mounts.c
-windows/image.c
-windows/win_hal.c
-windows/fork.c
-windows/memory.c
-windows/fd_events.c
-windows/control.c
-windows/snapshot.c
+host/win32/launcher.c
+host/win32/mounts.c
+host/win32/image.c
+host/win32/win_hal.c
+host/win32/fork.c
+host/win32/memory.c
+host/win32/fd_events.c
+host/win32/control.c
+host/win32/snapshot.c
 
-# x86-64 worker on the x86-64 shadow engine (windows/build_x86_64.sh).
+# x86-64 worker on the x86-64 shadow engine (tools/build_windows.sh).
 [windows-x64]
-windows/worker.c
+worker/win32_x86_64.c
 
 # The x86-64 shadow engine's host-independent part (Windows x64 worker, Linux worker).
 [shadow-x86_64]
@@ -238,9 +238,9 @@ engine/shadow/x86_64_config.c
 [shadow-aarch64]
 engine/shadow/aarch64.c
 
-# AArch64 worker on the AArch64 shadow engine (windows/build_aarch64.sh).
+# AArch64 worker on the AArch64 shadow engine (tools/build_windows.sh --arch aarch64).
 [windows-arm64]
-windows/aarch64_worker.c
+worker/win32_aarch64.c
 
 # Linux x86-64 worker on the x86-64 shadow engine (tools/build_linux.sh), built together with
 # arch-x86_64 and shadow-x86_64: the worker and the host parts only it uses.

@@ -9,7 +9,7 @@
 // .lock). Those locks are the process's: they conflict between its open file descriptions, not
 // with other processes. A host whose own locks do not have Linux's semantics keeps the locks of
 // its files in lock sets of its own, shared between processes, with the same rules
-// (kernel_lock_set_try; windows/file_locks.h).
+// (kernel_lock_set_try; host/win32/file_locks.h).
 //
 // Not covered: core does not record the process's POSIX record locks (F_SETLK), since they never
 // conflict with each other within one process; they are checked against the OFD locks of other
