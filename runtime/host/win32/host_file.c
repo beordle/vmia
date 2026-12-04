@@ -534,6 +534,7 @@ static int file_share(void *object, KernelFileState *state, int adopt, struct Ke
 }
 
 const KernelFileOps windows_file_ops = {
+    .concurrent = 1,
     .scope = KSCOPE_DESCRIPTION,
     .share = file_share,
     .snapshot = file_snapshot,

@@ -71,7 +71,7 @@ static void check_against_switch(const char *source, const char *function, Guest
                     listed ? "in the table but not in the switch" : "in the switch without a lock class");
             ++check_failures;
         }
-        if (listed) CHECK(info.lock <= KSYS_LOCK_ALL);
+        if (listed) CHECK(info.lock <= KSYS_LOCK_PATH);
     }
     CHECK(!(kernel_syscall_info(machine, NUMBERS).flags & KSYS_LISTED));
     CHECK(!(kernel_syscall_info(machine, UINT64_MAX).flags & KSYS_LISTED));
@@ -120,11 +120,19 @@ static void check_classes(void) {
     CHECK_EQ(kernel_syscall_info(GUEST_X86_64, 202).lock, KSYS_LOCK_MM_READ); // futex
     CHECK_EQ(kernel_syscall_info(GUEST_AARCH64, 222).lock, KSYS_LOCK_ALL);    // mmap
     CHECK_EQ(kernel_syscall_info(GUEST_AARCH64, 134).lock, KSYS_LOCK_SIGNAL); // rt_sigaction
-    // utime, utimes, futimesat, getdents and fchmodat2 resolve paths or look up descriptors.
-    const int fd_calls[] = {132, 235, 261, 78, 452};
+    // utime, utimes, futimesat and fchmodat2 resolve paths or look up descriptors and change files.
+    const int fd_calls[] = {132, 235, 261, 452};
     for (size_t i = 0; i < sizeof(fd_calls) / sizeof(fd_calls[0]); ++i)
         CHECK_EQ(kernel_syscall_info(GUEST_X86_64, (uint64_t)fd_calls[i]).lock, KSYS_LOCK_FD);
     CHECK_EQ(kernel_syscall_info(GUEST_AARCH64, 452).lock, KSYS_LOCK_FD);
+    // open, close, stat, fcntl, getdents, getdents64, openat, newfstatat and statx run beside
+    // each other; dup2 replaces a descriptor, ftruncate changes a file.
+    const int path_calls[] = {2, 3, 4, 72, 78, 217, 257, 262, 332};
+    for (size_t i = 0; i < sizeof(path_calls) / sizeof(path_calls[0]); ++i)
+        CHECK_EQ(kernel_syscall_info(GUEST_X86_64, (uint64_t)path_calls[i]).lock, KSYS_LOCK_PATH);
+    CHECK_EQ(kernel_syscall_info(GUEST_AARCH64, 56).lock, KSYS_LOCK_PATH); // openat
+    CHECK_EQ(kernel_syscall_info(GUEST_X86_64, 33).lock, KSYS_LOCK_FD);    // dup2
+    CHECK_EQ(kernel_syscall_info(GUEST_X86_64, 77).lock, KSYS_LOCK_FD);    // ftruncate
     // exit, exit_group and munmap end a vfork child.
     CHECK(kernel_syscall_info(GUEST_X86_64, 60).flags & KSYS_ENDS_VFORK);
     CHECK(kernel_syscall_info(GUEST_X86_64, 231).flags & KSYS_ENDS_VFORK);
@@ -169,15 +177,14 @@ static void check_dispatch(void) {
     CHECK_EQ(dispatched(61, &task), KERNEL_HELD_MM_READ);                       // wait4
     CHECK_EQ(dispatched(10, &task), KERNEL_HELD_MM_WRITE);                      // mprotect
     CHECK_EQ(dispatched(22, &task), KERNEL_HELD_MM_READ | KERNEL_HELD_FILES);   // pipe
-    CHECK_EQ(dispatched(9, &task), KERNEL_HELD_MM_WRITE | KERNEL_HELD_FILES);   // mmap
+    CHECK_EQ(dispatched(9, &task), KERNEL_HELD_MM_WRITE | KERNEL_HELD_FILES | KERNEL_HELD_SIGNALS); // mmap
     // A number the table does not list fails before anything is locked.
     GuestSyscall unknown = {.number = 500};
     CHECK_EQ(linux_x86_64_syscall(&task, &host, &unknown).value, -LINUX_ENOSYS);
     CHECK_EQ(task.locks_held, 0);
 
-    kernel_locks_init(&process.locks, KERNEL_LOCKS_COARSE);
-    CHECK_EQ(dispatched(39, &task), KERNEL_HELD_BIG);
-    CHECK_EQ(dispatched(9, &task), KERNEL_HELD_BIG);
+    // A PATH call of a host that keeps no mount table of core/'s runs holding the tables alone.
+    CHECK_EQ(dispatched(4, &task), KERNEL_HELD_MM_READ | KERNEL_HELD_FILES); // stat
 
     // A zeroed process leaves the locking to its host.
     process.locks.mode = KERNEL_LOCKS_HOST;
@@ -203,13 +210,22 @@ static void *take_everything(void *argument) {
     return NULL;
 }
 
+// Takes PATH from another thread while the caller holds it too.
+static void *take_path(void *argument) {
+    KernelTask other = {.process = argument};
+    kernel_lock_acquire(&other, KSYS_LOCK_PATH);
+    CHECK(kernel_lock_files_shared(&other));
+    kernel_lock_release(&other);
+    return NULL;
+}
+
 static void check_sleep(void) {
     kernel_locks_init(&process.locks, KERNEL_LOCKS_FINE);
     KernelTask task = {.process = &process};
     kernel_lock_acquire(&task, KSYS_LOCK_FD);
-    // Delivering a signal adds the SIGNAL class's locks: here none, FD has them.
+    // Delivering a signal adds the SIGNAL class's locks: the dispositions' lock.
     kernel_lock_acquire(&task, KSYS_LOCK_SIGNAL);
-    CHECK_EQ(task.locks_held, KERNEL_HELD_MM_READ | KERNEL_HELD_FILES);
+    CHECK_EQ(task.locks_held, KERNEL_HELD_MM_READ | KERNEL_HELD_FILES | KERNEL_HELD_SIGNALS);
     kernel_block_begin(&task);
     kernel_block_begin(&task); // nested: only the outer pair counts
     CHECK_EQ(task.locks_held, 0);
@@ -219,19 +235,33 @@ static void check_sleep(void) {
     kernel_block_end(&task);
     CHECK_EQ(task.locks_held, 0);
     kernel_block_end(&task);
-    CHECK_EQ(task.locks_held, KERNEL_HELD_MM_READ | KERNEL_HELD_FILES);
+    CHECK_EQ(task.locks_held, KERNEL_HELD_MM_READ | KERNEL_HELD_FILES | KERNEL_HELD_SIGNALS);
+    CHECK(!kernel_lock_files_shared(&task));
     kernel_lock_release(&task);
 
-    // From a read lock of mm, SIGNAL adds the descriptor lock only.
+    // From a read lock of mm, SIGNAL adds the dispositions' lock only.
     kernel_lock_acquire(&task, KSYS_LOCK_MM_READ);
     kernel_lock_acquire(&task, KSYS_LOCK_SIGNAL);
-    CHECK_EQ(task.locks_held, KERNEL_HELD_MM_READ | KERNEL_HELD_FILES);
+    CHECK_EQ(task.locks_held, KERNEL_HELD_MM_READ | KERNEL_HELD_SIGNALS);
     kernel_lock_release(&task);
     // A write lock of mm covers the read side.
     kernel_lock_acquire(&task, KSYS_LOCK_MM_WRITE);
     kernel_lock_acquire(&task, KSYS_LOCK_SIGNAL);
-    CHECK_EQ(task.locks_held, KERNEL_HELD_MM_WRITE | KERNEL_HELD_FILES);
+    CHECK_EQ(task.locks_held, KERNEL_HELD_MM_WRITE | KERNEL_HELD_SIGNALS);
     kernel_lock_release(&task);
+
+    // PATH holds the tables for reading: two threads hold it at once, and a signal delivered
+    // meanwhile adds the dispositions' lock.
+    kernel_lock_acquire(&task, KSYS_LOCK_PATH);
+    CHECK_EQ(task.locks_held, KERNEL_HELD_MM_READ | KERNEL_HELD_FILES_READ);
+    CHECK(kernel_lock_files_shared(&task));
+    pthread_t reader;
+    CHECK_EQ(pthread_create(&reader, NULL, take_path, &process), 0);
+    pthread_join(reader, NULL);
+    kernel_lock_acquire(&task, KSYS_LOCK_SIGNAL);
+    CHECK_EQ(task.locks_held, KERNEL_HELD_MM_READ | KERNEL_HELD_FILES_READ | KERNEL_HELD_SIGNALS);
+    kernel_lock_release(&task);
+    CHECK(!kernel_lock_files_shared(&task));
 
     // Outside a system call the hooks do nothing.
     kernel_block_begin(NULL);

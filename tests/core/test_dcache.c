@@ -2,17 +2,20 @@
 // directory (host/posix/dir_fs.c): a walk the cache knows asks the host nothing; what the guest
 // changes (rename, unlink, create, chmod) shows at once, in this process and, through the
 // instance's journal, in a forked one; negative entries; ".." stays in the root; symbolic link
-// loops; mount crossings; and the policies for a directory someone outside changes (TRUST keeps
-// its entries, REVALIDATE sees the change).
+// loops; mount crossings; the policies for a directory someone outside changes (TRUST keeps its
+// entries, REVALIDATE sees the change); and threads that resolve, list and close beside each other
+// under KSYS_LOCK_PATH while another changes names.
 
 #include "dcache.h"
 #include "dir_fs.h"
+#include "event/kernel_lock.h"
 #include "fs/kernfs.h"
 #include "guest_calls.h"
 #include "instance/instance.h"
 #include "sys_cred.h"
 #include "task.h"
 
+#include <pthread.h>
 #include <stdio.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -263,6 +266,137 @@ static void test_external(int policy) {
     CHECK_EQ(stat_path("/x/later/f", &status), policy == KERNEL_FS_CACHE_REVALIDATE ? 0 : -LINUX_ENOENT);
 }
 
+// ---- Threads ------------------------------------------------------------------------------------
+//
+// Walkers hold the file state for reading (KSYS_LOCK_PATH), as the dispatcher has open, stat,
+// getdents and close run, and do so beside each other: each opens, lists and closes directories
+// and stats their files, all of which stay; all of them list one shared open directory, whose
+// entries each come out once in all. A changer, holding it for writing (KSYS_LOCK_FD), makes and
+// removes a directory the walkers stat meanwhile, so that entries go while lookups find them.
+enum { THREAD_DIRS = 8, THREAD_FILES = 6, WALKERS = 4, THREAD_ROUNDS = 40, CHURN = 200 };
+
+typedef struct {
+    uint64_t path, status, records; // guest memory of the walker's own
+    int shared_listed, failures;
+} Walker;
+
+static int64_t shared_dir;
+static int walkers_done; // atomic
+
+static int64_t operation_as(KernelTask *self, KernelLockClass cls, GuestOperation op, uint64_t a0, uint64_t a1,
+                            uint64_t a2, uint64_t a3) {
+    kernel_lock_acquire(self, cls);
+    const uint64_t args[6] = {a0, a1, a2, a3, 0, 0};
+    int64_t result = kernel_files_operation(&files, &memory, op, args);
+    kernel_lock_release(self);
+    return result;
+}
+
+// How many records getdents wrote in `length` bytes at `records`.
+static int count_records(uint64_t records, int64_t length) {
+    int count = 0;
+    for (int64_t offset = 0; offset < length; ++count) {
+        uint16_t size;
+        memcpy(&size, (const unsigned char *)host(records) + offset + 16, 2);
+        offset += size;
+    }
+    return count;
+}
+
+static void *walk_thread(void *argument) {
+    Walker *walker = argument;
+    KernelTask self = {.process = &process};
+    kernel_current = &self;
+    char *path = host(walker->path);
+    for (int round = 0; round < THREAD_ROUNDS; ++round) {
+        // The shared directory, a little at a time: its position is the open file's.
+        int64_t length = operation_as(&self, KSYS_LOCK_PATH, GUEST_GETDENTS, (uint64_t)shared_dir, walker->records,
+                                      64, 0);
+        if (length > 0) walker->shared_listed += count_records(walker->records, length);
+        else if (length < 0) ++walker->failures;
+        for (int d = 0; d < THREAD_DIRS; ++d) {
+            snprintf(path, 64, "/t/d%d", d);
+            int64_t fd = operation_as(&self, KSYS_LOCK_PATH, GUEST_OPENAT, CWD, walker->path,
+                                      KOPEN_RDONLY | KOPEN_DIRECTORY, 0);
+            if (fd < 0) {
+                ++walker->failures;
+                continue;
+            }
+            int listed = 0;
+            while ((length = operation_as(&self, KSYS_LOCK_PATH, GUEST_GETDENTS, (uint64_t)fd, walker->records, 4096,
+                                          0)) > 0)
+                listed += count_records(walker->records, length);
+            if (listed != THREAD_FILES + 2) ++walker->failures;
+            if (operation_as(&self, KSYS_LOCK_PATH, GUEST_FSTAT, (uint64_t)fd, walker->status, 0, 0)) ++walker->failures;
+            for (int f = 0; f < THREAD_FILES; ++f) {
+                snprintf(path, 64, "/t/d%d/f%d", d, f);
+                if (operation_as(&self, KSYS_LOCK_PATH, GUEST_STATAT, CWD, walker->path, walker->status, 0))
+                    ++walker->failures;
+            }
+            snprintf(path, 64, "/t/churn/x");
+            int64_t churn = operation_as(&self, KSYS_LOCK_PATH, GUEST_STATAT, CWD, walker->path, walker->status, 0);
+            if (churn && churn != -LINUX_ENOENT) ++walker->failures;
+            kernel_lock_acquire(&self, KSYS_LOCK_PATH);
+            if (guest_fd_close_concurrent(&table, (int)fd)) ++walker->failures;
+            kernel_lock_release(&self);
+        }
+    }
+    kernel_current = NULL;
+    return NULL;
+}
+
+static void *churn_thread(void *argument) {
+    uint64_t path = (uint64_t)(uintptr_t)argument;
+    KernelTask self = {.process = &process};
+    kernel_current = &self;
+    strcpy(host(path), "/t/churn/x");
+    for (int i = 0; i < CHURN && !__atomic_load_n(&walkers_done, __ATOMIC_RELAXED); ++i) {
+        int64_t made = operation_as(&self, KSYS_LOCK_FD, GUEST_MKDIRAT, CWD, path, 0755, 0);
+        int64_t removed = operation_as(&self, KSYS_LOCK_FD, GUEST_UNLINKAT, CWD, path, KERNEL_AT_REMOVEDIR, 0);
+        CHECK(!made && !removed);
+    }
+    kernel_current = NULL;
+    return NULL;
+}
+
+static void test_threads(void) {
+    CHECK_EQ(make_dir("/t", 0755), 0);
+    CHECK_EQ(make_dir("/t/churn", 0755), 0);
+    for (int d = 0; d < THREAD_DIRS; ++d) {
+        char name[64];
+        snprintf(name, sizeof(name), "/t/d%d", d);
+        CHECK_EQ(make_dir(name, 0755), 0);
+        for (int f = 0; f < THREAD_FILES; ++f) {
+            snprintf(name, sizeof(name), "/t/d%d/f%d", d, f);
+            CHECK_EQ(make_file(name), 0);
+        }
+    }
+    shared_dir = open_path("/t", KOPEN_RDONLY | KOPEN_DIRECTORY, 0);
+    CHECK(shared_dir >= 0);
+    kernel_locks_init(&process.locks, KERNEL_LOCKS_FINE);
+    Walker walkers[WALKERS];
+    pthread_t threads[WALKERS + 1];
+    for (int i = 0; i < WALKERS; ++i) {
+        walkers[i] = (Walker){.path = guest_alloc(64), .status = guest_alloc(sizeof(LinuxStatX86_64)),
+                              .records = guest_alloc(4096)};
+        CHECK_EQ(pthread_create(&threads[i], NULL, walk_thread, &walkers[i]), 0);
+    }
+    CHECK_EQ(pthread_create(&threads[WALKERS], NULL, churn_thread, (void *)(uintptr_t)guest_alloc(64)), 0);
+    int shared = 0;
+    for (int i = 0; i < WALKERS; ++i) {
+        pthread_join(threads[i], NULL);
+        CHECK_EQ(walkers[i].failures, 0);
+        shared += walkers[i].shared_listed;
+    }
+    __atomic_store_n(&walkers_done, 1, __ATOMIC_RELAXED);
+    pthread_join(threads[WALKERS], NULL);
+    // ".", "..", churn and the directories, each once.
+    CHECK_EQ(shared, 2 + 1 + THREAD_DIRS);
+    close_fd(shared_dir);
+    process.locks.mode = KERNEL_LOCKS_HOST;
+    kernel_current = &task;
+}
+
 int main(int argc, char **argv) {
     if (argc > 1) {
         // The external-change test under REVALIDATE, in a process of its own (a fresh cache).
@@ -281,6 +415,7 @@ int main(int argc, char **argv) {
     test_mounts();
     test_other_process();
     test_external(KERNEL_FS_CACHE_TRUST);
+    test_threads();
     int status;
     CHECK_EQ(waitpid(child, &status, 0), child);
     CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);

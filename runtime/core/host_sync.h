@@ -12,6 +12,7 @@
 //                       void kernel_mutex_destroy(KernelMutex *m);
 //                       void kernel_mutex_lock(KernelMutex *m);
 //                       void kernel_mutex_unlock(KernelMutex *m);
+//                       int kernel_mutex_trylock(KernelMutex *m); (nonzero: taken)
 //                       void kernel_rwlock_init(KernelRwLock *l);
 //                       void kernel_rwlock_destroy(KernelRwLock *l);
 //                       void kernel_rwlock_read_lock(KernelRwLock *l);

@@ -18,6 +18,8 @@
 #include "../../abi/x86_64/context.h"
 #include "../../arch/x86_64/shadow_abi.h"
 #include "../../core/errno_map.h"
+#include "../../core/event/kernel_lock.h"
+#include "../../core/task.h"
 #include "../../engine/shadow/x86_64.h"
 
 #include <asm/prctl.h>
@@ -277,8 +279,23 @@ static int random_bytes(void *buffer, size_t size) {
     return getrandom(buffer, size, 0) == (ssize_t)size ? 0 : -1;
 }
 
-static void lock_memory(void) { linux_memory_read_lock(engine.space); }
-static void unlock_memory(void) { linux_memory_read_unlock(engine.space); }
+// The engine reads guest memory under the address space's lock, which a thread inside a system call
+// holds already when its class took it (core/event/kernel_lock.h): the engine's own lock on a
+// fork (pthread_atfork, below) and code invalidated by a change to the address space. Taking it
+// again there would be a read lock of a lock the thread holds for writing. Whether the thread
+// holds it does not change between a lock and its unlock.
+static int holds_memory(void) {
+    const KernelTask *task = kernel_current;
+    return task && (task->locks_held & (KERNEL_HELD_MM_READ | KERNEL_HELD_MM_WRITE));
+}
+
+static void lock_memory(void) {
+    if (!holds_memory()) linux_memory_read_lock(engine.space);
+}
+
+static void unlock_memory(void) {
+    if (!holds_memory()) linux_memory_read_unlock(engine.space);
+}
 
 // A host signal handler's interrupted registers, which struct sigcontext lists in GuestContext's
 // order, and back.

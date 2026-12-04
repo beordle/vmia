@@ -70,6 +70,11 @@ typedef struct KernelFileOps {
     // socket's, with SO_RCVTIMEO and SO_SNDTIMEO): their -EAGAIN is final, and
     // kernel_file_read and kernel_file_write do not wait again.
     uint8_t waits;
+    // Nonzero: what KSYS_LOCK_PATH calls do with the open file (fstat, fstatfs, getdents under the
+    // position lock, a path resolved from it as a directory) may run beside each other, as
+    // KernelFsOps.concurrent says of a file system. Without it, such a call runs again holding
+    // the tables alone (KERNEL_RESTART_EXCLUSIVE).
+    uint8_t concurrent;
     // Snapshots (core/snapshot.h): records the object so that a restore can make it again, first
     // its kind's id (KERNEL_SNAPSHOT_FILE_*) and then what that kind's restore reads. Returns 0 or
     // a negative Linux errno; -LINUX_ENOTSUP when this object cannot be recorded. Optional: a file
@@ -183,9 +188,22 @@ typedef struct {
     unsigned flags;
 } GuestFdEntry;
 
+// Locking. The table's contents (which open file a descriptor names) are under the process's
+// KernelLocks.files. A call that holds it for writing (KSYS_LOCK_FD: dup2, read, execve) has the
+// table to itself. Those that hold it for reading (KSYS_LOCK_PATH: open, stat, getdents, close
+// and the descriptor commands of fcntl) run beside each other, and `lock`, a spin lock held for a
+// few loads and stores, orders what they change: a descriptor is filled in whole, then published
+// (its entry's file, by an atomic store), so that a reader sees either nothing or all of it; one
+// is taken away with its flags. Such a call may close a descriptor another of them is using, so
+// one that uses an open file, not only looks whether it is there, holds a reference
+// (guest_fd_acquire, which takes the lock) and gives it back with guest_file_release; the last
+// reference may then go in that call. Only an open file whose KernelFileOps.concurrent says so
+// is closed under the read side (guest_fd_close_concurrent); any other is closed holding the
+// table alone.
 struct GuestFdTable {
     GuestFdEntry entries[GUEST_FD_LIMIT];
     uint64_t used_bitmap[GUEST_FD_BITMAP_WORDS];
+    uint32_t lock;
     int soft_limit; // RLIMIT_NOFILE soft cap (0 or > GUEST_FD_LIMIT means GUEST_FD_LIMIT)
     // Set by the event subsystem before installing the first descriptor.
     void (*on_file_destroy)(const GuestFileDescription *file);
@@ -194,8 +212,11 @@ struct GuestFdTable {
     struct KernelDescriptions *descriptions;
 };
 
-// Serialize table access and file reference changes with the process's FD lock (Level 4).
+// See "Locking" above; references to an open file are atomic.
 void guest_fd_table_init(GuestFdTable *table);
+// In a fork child whose memory the host's fork copied: the position locks its open files' copies
+// may have been held with (guest_file_position_lock).
+void guest_fd_table_forked(GuestFdTable *table);
 void guest_fd_set_limit(GuestFdTable *table, int limit);
 GuestFileDescription *guest_fd_file(const GuestFdTable *table, int fd);
 const GuestFdResource *guest_fd_get(const GuestFdTable *table, int fd);
@@ -204,6 +225,12 @@ GuestFileDescription *guest_fd_acquire(const GuestFdTable *table, int fd);
 const GuestFdResource *guest_file_resource(const GuestFileDescription *file);
 // Its signal-driven I/O state, zero at first. Under the process's FD lock.
 GuestFileAsync *guest_file_async(GuestFileDescription *file);
+// The lock of a directory's position, which getdents holds while it reads on from it, as Linux's
+// f_pos_lock: two calls under KSYS_LOCK_PATH may run on one open directory at once. One that
+// finds it held waits with the process's locks let go (kernel_block_begin), so that nobody waits
+// for it while holding them.
+void guest_file_position_lock(GuestFileDescription *file);
+void guest_file_position_unlock(GuestFileDescription *file);
 // A read (`writing` 0) or write of the file that found it not ready (EAGAIN): the end of a
 // readiness that epoll's edge-triggered watches of a host file cannot see in the host's level
 // readiness (core/event/epoll.c). guest_file_drained counts them. Atomic: under no lock.
@@ -237,6 +264,9 @@ int guest_fd_add_file(GuestFdTable *table, GuestFileDescription *file, unsigned 
 // The same at descriptor `fd`, closing what it held.
 int guest_fd_install_file(GuestFdTable *table, int fd, GuestFileDescription *file, unsigned flags);
 int guest_fd_close(GuestFdTable *table, int fd);
+// The same for a call that holds the table only for reading (see "Locking"): 1, having done
+// nothing, when the open file is not KernelFileOps.concurrent.
+int guest_fd_close_concurrent(GuestFdTable *table, int fd);
 void guest_fd_close_on_exec(GuestFdTable *table);
 // The lowest descriptor in use that is `fd` or above; -1 when there is none.
 int guest_fd_next(const GuestFdTable *table, int fd);

@@ -24,8 +24,11 @@ void linux_memory_init(LinuxAddressSpace *space, size_t page_size, uint64_t low,
 
 void linux_memory_read_lock(LinuxAddressSpace *space) { kernel_rwlock_read_lock(space->lock); }
 void linux_memory_read_unlock(LinuxAddressSpace *space) { kernel_rwlock_read_unlock(space->lock); }
-static void change_begin(LinuxAddressSpace *space) { kernel_rwlock_write_lock(space->lock); }
-static void change_end(LinuxAddressSpace *space) { kernel_rwlock_write_unlock(space->lock); }
+// The caller holds `lock` already: the dispatcher takes KernelLocks.mm for writing for the calls
+// that change the address space (KSYS_LOCK_MM_WRITE and KSYS_LOCK_ALL), and for reading for those
+// that only read it (core/event/kernel_lock.h, fine mode).
+static void change_begin(LinuxAddressSpace *space) { (void)space; }
+static void change_end(LinuxAddressSpace *space) { (void)space; }
 
 // ---- The host's side of core/mm.h: guest mappings are host mappings at the same addresses -------
 
@@ -118,8 +121,9 @@ int linux_memory_untouched(uint64_t start, uint64_t size, unsigned char *map) {
     return error;
 }
 
-// The interface: each change to the address space happens whole under the write lock, so that a
-// reader never sees a mapping the host has changed but GuestMemory has not, or the reverse.
+// The interface: each change to the address space happens whole under the write lock, which the
+// caller holds, so that a reader never sees a mapping the host has changed but GuestMemory has
+// not, or the reverse.
 
 int64_t linux_memory_map(LinuxAddressSpace *space, const uint64_t args[6], const MmSource *source) {
     change_begin(space);
@@ -176,19 +180,13 @@ int linux_memory_advise(LinuxAddressSpace *space, uint64_t start, uint64_t size,
 }
 
 int linux_memory_mincore(LinuxAddressSpace *space, uint64_t start, uint64_t size, uint64_t vector) {
-    linux_memory_read_lock(space);
     MmSpace memory = view(space);
-    int result = mm_mincore(&memory, start, size, vector);
-    linux_memory_read_unlock(space);
-    return result;
+    return mm_mincore(&memory, start, size, vector);
 }
 
 int linux_memory_sync(LinuxAddressSpace *space, uint64_t start, uint64_t size, uint64_t flags) {
-    linux_memory_read_lock(space);
     MmSpace memory = view(space);
-    int result = mm_sync(&memory, start, size, flags);
-    linux_memory_read_unlock(space);
-    return result;
+    return mm_sync(&memory, start, size, flags);
 }
 
 uint64_t linux_memory_brk(LinuxAddressSpace *space, uint64_t request) {

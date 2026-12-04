@@ -152,6 +152,12 @@ typedef struct KernelFsOps {
     // when its state cannot be recorded (-LINUX_ENOTSUP), with the reason in out->identity when it
     // has one to give. NULL: no snapshot of a process that mounts it.
     int (*snapshot)(void *fs, KernelFsSnapshot *out);
+    // Nonzero: its operations may run beside each other in one process, under KernelLocks.files
+    // held for reading (KSYS_LOCK_PATH), the way they already run beside other processes'; its
+    // state is the host's or under locks of its own. A process that has a file system mounted
+    // without it runs every such call holding the tables alone (core/mount_space.h,
+    // kernel_files_concurrent).
+    uint8_t concurrent;
 } KernelFsOps;
 
 // A file system with the node of the directory that stands for its root: a layer of an overlay

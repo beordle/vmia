@@ -4,6 +4,7 @@
 #include "errno_map.h"
 #include "event/futex.h"
 #include "instance/instance.h"
+#include "mount_space.h"
 #include "net/identity.h"
 #include "sys_cred.h"
 #include "fd/sys_file.h"
@@ -302,8 +303,23 @@ static int dup3_guest(GuestFdTable *files, const uint64_t args[6]) {
     return guest_fd_dup_exact(files, fd, (int)args[1], flags);
 }
 
+// close: beside the other KSYS_LOCK_PATH calls where the open file allows it (fd_table.h, "Locking").
+static int64_t close_guest(KernelTask *task, const GuestHost *host, int fd) {
+    if (!kernel_lock_files_shared(task)) return guest_fd_close(host->files, fd);
+    int result = guest_fd_close_concurrent(host->files, fd);
+    return result == 1 ? KERNEL_RESTART_EXCLUSIVE : result;
+}
+
+// fcntl runs under KSYS_LOCK_PATH: the descriptor commands and F_GETFL there, every other one
+// again holding the descriptor table alone.
 static int64_t fcntl_guest(KernelTask *task, const GuestHost *host, GuestMachine machine, const uint64_t args[6]) {
     int fd = (int)(uint32_t)args[0];
+    switch (args[1]) {
+    case LINUX_F_DUPFD: case LINUX_F_DUPFD_CLOEXEC: case LINUX_F_GETFD: case LINUX_F_SETFD: case LINUX_F_GETFL:
+        break;
+    default:
+        if (kernel_lock_files_shared(task)) return KERNEL_RESTART_EXCLUSIVE;
+    }
     switch (args[1]) {
     case LINUX_F_DUPFD:
     case LINUX_F_DUPFD_CLOEXEC:
@@ -705,7 +721,7 @@ static GuestSyscallResult dispatch_aarch64(KernelTask *task, const GuestHost *ho
     case 55: return (GuestSyscallResult){.value = operate(task, host, GUEST_FCHOWN, args)};
     case 56: return (GuestSyscallResult){.value = operate(task, host, GUEST_OPENAT,
         (const uint64_t[6]){args[0], args[1], kernel_open_flags_from_aarch64(args[2]), args[3]})};
-    case 57: return (GuestSyscallResult){.value = guest_fd_close(host->files, (int)(uint32_t)args[0])};
+    case 57: return (GuestSyscallResult){.value = close_guest(task, host, (int)(uint32_t)args[0])};
     case 59: return (GuestSyscallResult){.value = operate(task, host, GUEST_PIPE, args)};
     case 61: return (GuestSyscallResult){.value = operate(task, host, GUEST_GETDENTS,
         (const uint64_t[6]){args[0], args[1], args[2]})};
@@ -884,7 +900,7 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task, const GuestHost *hos
     case 2:  return (GuestSyscallResult){.value = operate(task, host, GUEST_OPENAT,
         (const uint64_t[6]){(uint64_t)(int64_t)KERNEL_AT_FDCWD, args[0],
                             kernel_open_flags_from_x86_64(args[1]), args[2]})};
-    case 3:  return (GuestSyscallResult){.value = guest_fd_close(host->files, (int)(uint32_t)args[0])};
+    case 3:  return (GuestSyscallResult){.value = close_guest(task, host, (int)(uint32_t)args[0])};
     case 4: case 6: return (GuestSyscallResult){.value = operate(task, host, GUEST_STATAT,
         (const uint64_t[6]){(uint64_t)(int64_t)KERNEL_AT_FDCWD, args[0], args[1],
                             call->number == 6 ? KERNEL_AT_SYMLINK_NOFOLLOW : 0})};
@@ -1171,7 +1187,20 @@ static GuestSyscallResult run_syscall(KernelTask *task, const GuestHost *host, c
     KernelLockClass cls = (info.flags & KSYS_ENDS_VFORK) && kernel_vfork_active(process)
                               ? KSYS_LOCK_ALL : (KernelLockClass)info.lock;
     kernel_lock_acquire(task, cls);
+    // KSYS_LOCK_PATH runs beside the others of its class only where every file system it may
+    // reach allows it, and the mount table is the namespace's as it is now; otherwise, and when
+    // the call finds an open file that does not allow it, it runs again holding the tables alone.
+    if (cls == KSYS_LOCK_PATH && kernel_lock_files_shared(task) &&
+        (!host->kernel_files || !kernel_files_concurrent(host->kernel_files, process ? process->instance : NULL))) {
+        kernel_lock_release(task);
+        kernel_lock_acquire(task, cls = KSYS_LOCK_FD);
+    }
     GuestSyscallResult result = task->exiting ? (GuestSyscallResult){0} : dispatch(task, host, call);
+    if (cls == KSYS_LOCK_PATH && result.value == KERNEL_RESTART_EXCLUSIVE && !result.exited) {
+        kernel_lock_release(task);
+        kernel_lock_acquire(task, KSYS_LOCK_FD);
+        result = task->exiting ? (GuestSyscallResult){0} : dispatch(task, host, call);
+    }
     if (task->exiting && result.exited != GUEST_EXIT_PROCESS)
         result = (GuestSyscallResult){.value = 0, .exited = GUEST_EXIT_THREAD};
     if (result.value == -LINUX_EAGAIN || result.value == -LINUX_EINPROGRESS) note_drained(host, machine, call);
