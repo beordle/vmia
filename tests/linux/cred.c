@@ -272,6 +272,10 @@ static int child_eacces(const char *unused) {
     if (chmod(dir, 0755) != -1 || errno != EPERM) return 9; // not its directory
     if (chown(open_file, 1000, 1000) != -1 || errno != EPERM) return 10;
     if (unlink(open_file) != -1 || errno != EACCES) return 11;
+    // An entry that is there already: EEXIST before the directory's write permission (mkdir -p
+    // of a path through directories it cannot write, as initdb does).
+    if (mkdir(subdir, 0755) != -1 || errno != EEXIST) return 12;
+    if (mkdir(made, 0755) != -1 || errno != EACCES) return 13;
     return 0;
 }
 

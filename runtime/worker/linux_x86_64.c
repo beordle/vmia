@@ -231,12 +231,21 @@ static const GuestSockets sockets = {.memory = &worker.space.memory,
 // (KernelVforkChild: its KernelProcess, descriptor table and file state), until it calls execve or
 // exits; the host process's own (worker.process, worker.files, worker.kernel_files) stay the
 // parent's, whose other threads go on meanwhile.
-typedef struct {
+typedef struct WorkerVfork {
     KernelVforkChild child; // first: what core/vfork.h hands back is this
     // The parent thread's own, which it gets back (finish_vfork).
     uint64_t guest_fs;
     uint32_t *clear_child_tid;
+    pid_t thread; // the host thread it runs on
+    struct WorkerVfork *next_running;
 } WorkerVfork;
+
+// The vfork children running on this worker's threads, changed and read under the locks of
+// KSYS_LOCK_ALL (which clone, execve and the exit of a vfork child take): a host fork copies
+// their descriptor tables with the rest of the worker, and the new process lets go of those
+// that are not its own (become_child_process). Otherwise their references would keep the host
+// files open there: another thread's O_CLOEXEC pipe, which its parent waits to see closed.
+static struct WorkerVfork *running_vforks;
 
 static WorkerVfork *vfork_child(KernelProcess *process) { return (WorkerVfork *)kernel_vfork_child(process); }
 
@@ -251,6 +260,18 @@ static int64_t host_result(int64_t result) { return result < 0 ? -(int64_t)errno
 
 static int writable(uint64_t address, size_t size) {
     return guest_memory_prefix(memory(), (GuestAddress){address}, size, GUEST_WRITE) == size;
+}
+
+// getrusage: the host's numbers for this worker, which is the guest process (its translation
+// included), its reaped children, which are its guest children's workers, or the calling thread.
+// The host is x86-64 Linux, so its struct rusage is the guest's.
+static int64_t resource_usage(int32_t who, uint64_t output) {
+    if (who != RUSAGE_SELF && who != RUSAGE_CHILDREN && who != RUSAGE_THREAD) return -LINUX_EINVAL;
+    struct rusage usage;
+    if (getrusage(who, &usage)) return -errno;
+    if (!writable(output, sizeof(usage))) return -LINUX_EFAULT;
+    memcpy(guest_memory_data(memory(), output), &usage, sizeof(usage));
+    return 0;
 }
 
 static int64_t make_pipe(GuestFdTable *table, uint64_t output, uint64_t flags) {
@@ -726,6 +747,11 @@ static _Noreturn void exit_thread(LinuxGuestThread *thread, int status) {
 
 // Gives back what a vfork child's process holds.
 static void release_vfork_child(WorkerVfork *child) {
+    for (WorkerVfork **link = &running_vforks; *link; link = &(*link)->next_running)
+        if (*link == child) {
+            *link = child->next_running;
+            break;
+        }
     if (kernel_vfork_release(&child->child)) free(child); // else a signalfd still names it
 }
 
@@ -744,6 +770,9 @@ static int64_t start_vfork(KernelTask *task, const KernelCloneArgs *request) {
         free(child);
         return error;
     }
+    child->thread = gettid();
+    child->next_running = running_vforks;
+    running_vforks = child;
     if (request->flags & KERNEL_CLONE_SETTLS) thread->guest_fs = request->tls;
     thread->clear_child_tid = request->flags & KERNEL_CLONE_CHILD_CLEARTID ?
         (uint32_t *)(uintptr_t)request->child_tid : NULL;
@@ -799,6 +828,20 @@ static void release_vfork_chain(void *saved, KernelVforkChild *child) {
 static void become_child_process(KernelTask *task, int32_t pid) {
     kernel_locks_after_fork(task);
     guest_vdso_clock_forked();
+    // What the other threads' sleeping waits held would keep their descriptions open here.
+    kernel_epoll_forked();
+    // The vfork children of the other threads are not in this process: their descriptors go.
+    // This thread's own (the chain it runs) become this process (kernel_vfork_become).
+    pid_t parent_thread = (pid_t)task_thread(task)->guest.tid;
+    for (WorkerVfork **link = &running_vforks; *link;) {
+        WorkerVfork *other = *link;
+        if (other->thread == parent_thread) {
+            link = &other->next_running;
+            continue;
+        }
+        *link = other->next_running;
+        guest_fd_table_close_all(&other->child.files);
+    }
     task_thread(task)->guest.tid = (uint32_t)gettid();
     worker.live_threads = 1;
     KernelVforkChild *child = kernel_vfork_child(task->process);
@@ -967,6 +1010,7 @@ static int64_t operation(KernelTask *task, GuestOperation op, const uint64_t arg
     case GUEST_FUTEX: return futex(task, args);
     case GUEST_GETRANDOM: return blocking_syscall(task, SYS_getrandom, args);
     case GUEST_YIELD: return host_result(sched_yield());
+    case GUEST_GETRUSAGE: return resource_usage((int32_t)args[0], args[1]);
     case GUEST_TEST_HANDLE: return test_handle(files_of(task), args);
     default:
         if (op >= GUEST_SOCKET && op <= GUEST_RECVMSG) return guest_socket_operation(sockets_of(task), op, args);
@@ -981,12 +1025,28 @@ static const GuestHost host = {
     .operation = operation,
 };
 
+// Whether munmap ends the thread: musl's __unmapself unmaps the thread's own stack, then calls
+// exit(0) without touching it. The thread ends here instead of going back to the guest: an
+// engine that runs anything on the guest's stack on the way (a safe point that a kick or a signal
+// stops it at) would fault on the unmapped stack. As worker/win32_x86_64.c does.
+static int unmap_exits_thread(const GuestSyscall *call) {
+    static const unsigned char tail[] = {0x48, 0x31, 0xff, 0xb8, 0x3c, 0, 0, 0, 0x0f, 0x05};
+    size_t mask = memory()->page_size - 1;
+    size_t size = (call->args[1] + mask) & ~mask;
+    uint64_t rip = call->regs->rip;
+    return call->regs->rsp - call->args[0] < size &&
+           guest_memory_prefix(memory(), (GuestAddress){rip}, sizeof(tail), GUEST_READ | GUEST_EXEC) == sizeof(tail) &&
+           !memcmp(guest_memory_data(memory(), rip), tail, sizeof(tail));
+}
+
 // core takes the locks of the call's class and returns with them held; it also ends a thread
 // that another thread's execve ends (GUEST_EXIT_THREAD).
 static void handle_syscall(LinuxGuestThread *thread, GuestSyscall *call) {
     KernelTask *task = &worker_thread(thread)->task;
     guest_vdso_clock_tick(); // the vDSO's clocks kept current, before the call takes any lock
     GuestSyscallResult result = linux_x86_64_syscall(task, host_of(task), call);
+    if (call->number == 11 && result.value == 0 && !result.exited && unmap_exits_thread(call))
+        result.exited = GUEST_EXIT_THREAD;
     if (result.exited && kernel_vfork_active(task->process)) {
         // A vfork child that exits becomes a process only to end with its status.
         pid_t pid = fork_child(task, task->process->pid);

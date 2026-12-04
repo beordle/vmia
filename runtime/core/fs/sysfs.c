@@ -104,16 +104,10 @@ static int node_of(const Entry *entries, const GuestFdResource *file, KernelFsNo
 // ---- sysfs ------------------------------------------------------------------------------------
 
 static char *cpu_range(size_t *length) {
-#if defined(_WIN32)
-    long cpus = 4;
-#else
-    long cpus = sysconf(_SC_NPROCESSORS_ONLN);
-    if (cpus < 1) cpus = 4;
-    if (cpus > 64) cpus = 64;
-#endif
+    int cpus = kernel_online_cpus();
     char range[32];
     if (cpus == 1) snprintf(range, sizeof(range), "0\n");
-    else snprintf(range, sizeof(range), "0-%ld\n", cpus - 1);
+    else snprintf(range, sizeof(range), "0-%d\n", cpus - 1);
     return copy_text(range, length);
 }
 

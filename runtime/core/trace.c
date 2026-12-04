@@ -256,6 +256,10 @@ const char *linux_syscall_name(GuestMachine machine, uint64_t number, unsigned *
         case 95:  name = "umask"; cat = TRACE_CAT_FS; break;
         case 96:  name = "gettimeofday"; cat = TRACE_CAT_SYS; break;
         case 97:  name = "getrlimit"; cat = TRACE_CAT_PROC; break;
+        case 98:  name = "getrusage"; cat = TRACE_CAT_PROC; break;
+        case 99:  name = "sysinfo"; cat = TRACE_CAT_SYS; break;
+        case 275: name = "splice"; cat = TRACE_CAT_FS; break;
+        case 276: name = "tee"; cat = TRACE_CAT_FS; break;
         case 102: name = "getuid"; cat = TRACE_CAT_PROC; break;
         case 104: name = "getgid"; cat = TRACE_CAT_PROC; break;
         case 105: name = "setuid"; cat = TRACE_CAT_PROC; break;

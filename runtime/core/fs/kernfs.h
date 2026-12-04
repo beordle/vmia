@@ -27,6 +27,10 @@ size_t kernel_dirent64(void *buffer, size_t cap, uint64_t ino, int64_t next_offs
 // The d_type (KERNEL_DT_*) of a file whose st_mode is `mode`.
 uint8_t kernel_dirent_type(uint32_t mode);
 
+// How many CPUs the guest is shown (1 to 64): /proc/cpuinfo, /sys/devices/system/cpu/online and
+// sched_getaffinity's mask agree on it.
+int kernel_online_cpus(void);
+
 // A read-only file whose contents were generated at open. Takes `data` (malloc'd) in every case.
 int kernel_blob_open(char *data, size_t size, uint64_t ino, int64_t fs_magic, uint64_t kflags,
                      KernelOpened *out);

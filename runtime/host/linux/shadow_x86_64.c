@@ -299,9 +299,18 @@ static X86ThreadState *thread_state(LinuxGuestThread *thread) {
 }
 
 static void on_fault(int signal, siginfo_t *info, void *context) {
-    enum { RFLAGS_TF = 0x100 };
+    enum { RFLAGS_TF = 0x100, RFLAGS_AC = 0x40000 };
     if (signal == SIGSEGV && info->si_code == SEGV_ACCERR && x86_shadow_write_fault((uintptr_t)info->si_addr))
         return; // a write watch: the write is retried on a writable page
+    // Guest code that sets RFLAGS.AC with POPF (HotSpot's 486 test toggles it and reads it back)
+    // turns on alignment checks for the engine's code too, which then faults with #AC on its
+    // first unaligned access. The engine does not check alignment for the guest: AC is cleared
+    // and the access retried.
+    greg_t *flags = &((ucontext_t *)context)->uc_mcontext.gregs[REG_EFL];
+    if (signal == SIGBUS && info->si_code == BUS_ADRALN && (*flags & RFLAGS_AC)) {
+        *flags &= ~(greg_t)RFLAGS_AC;
+        return;
+    }
     if (info->si_code <= 0 && engine.sent_signal) { // kill, tkill, sigqueue: not a fault
         engine.sent_signal(signal, info, context);
         return;
