@@ -2,6 +2,7 @@
 """Check VMIA's native Darwin x86-64 worker with Alpine and Wine."""
 
 import argparse
+from contextlib import ExitStack
 import os
 from pathlib import Path
 import shutil
@@ -47,7 +48,7 @@ def check_cmd_architecture(rootfs):
     raise AssertionError(f'{CMD} must be an x86-64 PE32+ executable')
 
 
-def run_guest(base_command, environment, *arguments, timeout=30, forbidden_stderr=()):
+def run_guest(base_command, environment, *arguments, timeout=30, forbidden_stderr=(), cli=False):
     # Wine's background processes can keep output descriptors open after cmd exits.
     with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
         process = subprocess.Popen([*base_command, *arguments], stdin=subprocess.DEVNULL,
@@ -58,6 +59,13 @@ def run_guest(base_command, environment, *arguments, timeout=30, forbidden_stder
         except subprocess.TimeoutExpired:
             status = f'timeout after {timeout}s'
         finally:
+            # The CLI relays SIGTERM to its separate worker session and removes its layer.
+            if cli and process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    pass
             try:
                 os.killpg(process.pid, signal.SIGKILL)
             except ProcessLookupError:
@@ -80,6 +88,7 @@ def main():
     parser.add_argument('elfrun', type=Path, help='VMIA universal Mach-O from build_rosetta_macos.sh')
     parser.add_argument('rootfs', type=Path, help='Alpine x86-64 rootfs with Wine installed')
     parser.add_argument('--check', choices=('elf', 'proc', 'exec', 'wine', 'cmd', 'all'), default='all')
+    parser.add_argument('--vmia', type=Path, help='Run the Wine cold-start check through this VMIA CLI')
     args = parser.parse_args()
     rootfs = args.rootfs.resolve(strict=True)
     if args.check in ('cmd', 'all'):
@@ -117,21 +126,37 @@ def main():
             raise AssertionError(f'unexpected Wine version {version!r}')
         print(f'Rosetta 2 loaded Alpine Wine ({version})', flush=True)
     if args.check in ('cmd', 'all'):
-        with tempfile.TemporaryDirectory(dir='/private/tmp', prefix='vmia-r2-') as state:
-            layer = Path(state) / 'root'
-            subprocess.run(['/bin/cp', '-cR', str(rootfs), str(layer)], check=True)
-            prefix_parent = Path(tempfile.mkdtemp(dir=layer / 'tmp', prefix='vmia-wine-'))
-            prefix = '/' + (prefix_parent / 'prefix').relative_to(layer).as_posix()
-            writable_command = [runner, 'run', '--rootfs-rw', str(layer)]
-            wine_environment = {**environment, 'WINEPREFIX': prefix}
+        with ExitStack() as cleanup:
+            if args.vmia:
+                home = rootfs / 'root'
+                prefix = home / '.wine'
+                if home.is_symlink() or prefix.exists() or prefix.is_symlink():
+                    raise AssertionError('use a clean Alpine image with an uninitialized /root/.wine')
+                cli = str(args.vmia.resolve(strict=True))
+                writable_command = [cli, 'run', '--platform', 'linux/amd64', str(rootfs)]
+                wine_environment = {**os.environ, 'VMIA_ROSETTA_WORKER': runner,
+                                    'VMIA_REPO': str(Path(__file__).resolve().parents[2])}
+                wine = 'wine64'
+            else:
+                state = cleanup.enter_context(
+                    tempfile.TemporaryDirectory(dir='/private/tmp', prefix='vmia-r2-'))
+                image = Path(state) / 'root'
+                subprocess.run(['/bin/cp', '-cR', str(rootfs), str(image)], check=True)
+                prefix_parent = Path(tempfile.mkdtemp(dir=image / 'tmp', prefix='vmia-wine-'))
+                prefix = '/' + (prefix_parent / 'prefix').relative_to(image).as_posix()
+                writable_command = [runner, 'run', '--rootfs-rw', str(image)]
+                wine_environment = {**environment, 'WINEPREFIX': prefix}
+                wine = '/usr/bin/wine64'
             start = time.monotonic()
-            version = run_guest(writable_command, wine_environment, '/usr/bin/wine64', 'cmd.exe',
-                                '/c', 'ver', timeout=150,
+            version = run_guest(writable_command, wine_environment, wine, 'cmd.exe',
+                                '/c', 'ver', timeout=150, cli=bool(args.vmia),
                                 forbidden_stderr=('boot event wait timed out',
                                                   'receiving command result timed out'))
+            elapsed = time.monotonic() - start
             if 'Microsoft Windows' not in version:
                 raise AssertionError(f'cmd.exe /c ver returned {version!r}')
-            print(f'Rosetta 2 Wine ran cmd.exe ({version}) from an empty prefix in {time.monotonic() - start:.1f}s')
+            entry = 'vmia run' if args.vmia else 'elfrun'
+            print(f'{entry}: {version} from an empty prefix in {elapsed:.1f}s')
 
 
 if __name__ == '__main__':
