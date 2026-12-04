@@ -1,0 +1,506 @@
+// A Windows directory as a guest file system (dir_fs.h).
+
+#include "dir_fs.h"
+#include "host_file.h"
+#include "nt.h"
+#include "../../core/errno_map.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+enum {
+    // FILE_DISPOSITION_INFORMATION_EX flags.
+    DISPOSITION_DELETE = 0x1,
+    DISPOSITION_POSIX_SEMANTICS = 0x2,
+    DISPOSITION_IGNORE_READONLY_ATTRIBUTE = 0x10,
+    // The longest host path describe reads, in UTF-16 units.
+    HOST_PATH_MAX = 32768,
+};
+
+static int last_error(void) { return -linux_errno_from_win32(GetLastError()); }
+
+// ---- Walking a path ---------------------------------------------------------------------------
+
+// Where a walk ended: host name `leaf` in directory `parent`; an empty leaf is `parent` itself.
+typedef struct {
+    HANDLE parent;
+    int owned; // parent was opened by the walk
+    wchar_t leaf[NT_NAME_MAX];
+    size_t length;
+} Walk;
+
+static void walk_close(Walk *walk) {
+    if (walk->owned) CloseHandle(walk->parent);
+    walk->owned = 0;
+}
+
+// Opens the directories of `path` below `dir` up to its last component, which it encodes. core/
+// gives no "." or ".." components and no empty ones. Release the walk with walk_close whatever
+// this returns.
+static int walk_path(KernelFsNode dir, const char *path, Walk *walk) {
+    *walk = (Walk){.parent = (HANDLE)dir.handle};
+    while (*path) {
+        size_t count = strcspn(path, "/");
+        int length = nt_encode_name(path, count, walk->leaf);
+        if (length < 0) return length;
+        walk->length = (size_t)length;
+        if (!path[count]) break;
+        HANDLE next;
+        NtStatus status = nt_open(walk->parent, walk->leaf, walk->length, FILE_TRAVERSE, 0, NT_FILE_OPEN,
+                                  NT_FILE_DIRECTORY_FILE, &next);
+        if (status < 0) return -nt_errno(status);
+        walk_close(walk);
+        *walk = (Walk){.parent = next, .owned = 1};
+        path += count + 1;
+    }
+    return 0;
+}
+
+static int open_leaf(const Walk *walk, ACCESS_MASK access, ULONG attributes, ULONG disposition, ULONG options,
+                     HANDLE *out) {
+    NtStatus status = nt_open(walk->parent, walk->leaf, walk->length, access, attributes, disposition, options, out);
+    return status < 0 ? -nt_errno(status) : 0;
+}
+
+// Opens what `path` below `dir` names, as it exists.
+static int open_path(KernelFsNode dir, const char *path, ACCESS_MASK access, ULONG options, HANDLE *out) {
+    Walk walk;
+    int error = walk_path(dir, path, &walk);
+    if (!error) error = open_leaf(&walk, access, 0, NT_FILE_OPEN, options, out);
+    walk_close(&walk);
+    return error;
+}
+
+static int is_directory(HANDLE handle, int *directory) {
+    DWORD attributes;
+    int error = nt_attributes(handle, &attributes);
+    *directory = !error && (attributes & FILE_ATTRIBUTE_DIRECTORY);
+    return error;
+}
+
+// ---- Names of open files ----------------------------------------------------------------------
+
+// Removes the name of the file open as `handle` (with DELETE access). With POSIX semantics the
+// name goes at once, while the file stays open elsewhere, and a read-only file goes as Linux lets
+// it; a host without them removes the name when the last handle closes, and a read-only file
+// loses its attribute first (which needs FILE_WRITE_ATTRIBUTES).
+static int remove_name(HANDLE handle) {
+    ULONG flags = DISPOSITION_DELETE | DISPOSITION_POSIX_SEMANTICS | DISPOSITION_IGNORE_READONLY_ATTRIBUTE;
+    NtStatus status = nt_set_information(handle, &flags, sizeof(flags), NT_FILE_DISPOSITION_INFORMATION_EX);
+    if (status < 0 && nt_unsupported(status)) {
+        nt_set_mode(handle, 0200);
+        BOOLEAN remove = TRUE;
+        status = nt_set_information(handle, &remove, sizeof(remove), NT_FILE_DISPOSITION_INFORMATION);
+    }
+    return status < 0 ? -nt_errno(status) : 0;
+}
+
+// FILE_LINK_INFORMATION: a name relative to a directory handle.
+typedef struct {
+    union {
+        BOOLEAN replace;
+        ULONG flags;
+    };
+    HANDLE root;
+    ULONG size;
+    wchar_t name[NT_NAME_MAX];
+} NameInformation;
+
+// Gives the file open as `handle` the name the walk `target` ended at, through `information_class`.
+// The whole structure goes to the host, which may insist on its declared size even for short names.
+static NtStatus give_name(HANDLE handle, const Walk *target, ULONG flags, ULONG information_class) {
+    NameInformation information = {.flags = flags, .root = target->parent, .size = (ULONG)(target->length * sizeof(wchar_t))};
+    memcpy(information.name, target->leaf, information.size);
+    return nt_set_information(handle, &information, sizeof(information), information_class);
+}
+
+// Before a rename replaces `target`, as Linux renames: a directory replaces only an empty
+// directory, which goes first, and anything else only what is not a directory. Sets *same when
+// both names are of one file, which Linux leaves as they are.
+static int prepare_replace(const Walk *target, HANDLE source, int *same) {
+    *same = 0;
+    HANDLE existing;
+    int error = open_leaf(target, DELETE | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES, 0, NT_FILE_OPEN, 0, &existing);
+    if (error) return error == -LINUX_ENOENT ? 0 : error;
+    BY_HANDLE_FILE_INFORMATION from, to;
+    if (!GetFileInformationByHandle(source, &from) || !GetFileInformationByHandle(existing, &to)) {
+        error = last_error();
+    } else {
+        int directory = (from.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        int replaced_directory = (to.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        *same = from.dwVolumeSerialNumber == to.dwVolumeSerialNumber && from.nFileIndexHigh == to.nFileIndexHigh &&
+                from.nFileIndexLow == to.nFileIndexLow;
+        if (*same) error = 0;
+        else if (directory != replaced_directory) error = directory ? -LINUX_ENOTDIR : -LINUX_EISDIR;
+        else if (directory) error = remove_name(existing);
+    }
+    CloseHandle(existing);
+    return error;
+}
+
+// ---- File system operations -------------------------------------------------------------------
+
+static int fs_open(void *opaque, KernelFsNode dir, const char *path, uint64_t kflags, uint32_t mode,
+                   KernelOpened *out) {
+    WindowsDirFs *fs = opaque;
+    *out = (KernelOpened){0};
+    int create = (kflags & KOPEN_CREAT) != 0, wanted_directory = (kflags & KOPEN_DIRECTORY) != 0;
+    if (create && wanted_directory) return -LINUX_EINVAL;
+    uint64_t access_mode = kflags & KOPEN_ACCMODE;
+    int path_only = (kflags & KOPEN_PATH) != 0;
+    int reads = !path_only && access_mode != KOPEN_WRONLY, writes = !path_only && access_mode != KOPEN_RDONLY;
+    int truncate = (kflags & KOPEN_TRUNC) && writes && !wanted_directory;
+    ACCESS_MASK access = FILE_READ_ATTRIBUTES | (reads ? FILE_GENERIC_READ : 0) | (writes ? FILE_GENERIC_WRITE : 0);
+    // O_TRUNC truncates after opening: the host's overwriting dispositions would replace the
+    // attributes of an existing file with those of a new one.
+    ULONG disposition = !create ? NT_FILE_OPEN : kflags & KOPEN_EXCL ? NT_FILE_CREATE : NT_FILE_OPEN_IF;
+    // A directory is opened for writing by no one (EISDIR), and only directories with O_DIRECTORY.
+    ULONG options = wanted_directory ? NT_FILE_DIRECTORY_FILE : create || writes ? NT_FILE_NON_DIRECTORY_FILE : 0;
+    ULONG attributes = mode & 0222 ? FILE_ATTRIBUTE_NORMAL : FILE_ATTRIBUTE_READONLY;
+
+    // An open also asks for the right to change times, mode and owner through the file (futimens,
+    // fchmod, fchown) and to read the owner (fstat), where the host grants them.
+    ACCESS_MASK optional = (writes ? 0 : FILE_WRITE_ATTRIBUTES | FILE_WRITE_EA) | (reads ? 0 : FILE_READ_EA);
+    Walk walk;
+    HANDLE handle = NULL;
+    int error = walk_path(dir, path, &walk);
+    if (!error) {
+        error = open_leaf(&walk, access | optional, attributes, disposition, options, &handle);
+        if (error == -LINUX_EACCES) error = open_leaf(&walk, access, attributes, disposition, options, &handle);
+    }
+    walk_close(&walk);
+    if (error) return error;
+    int directory;
+    error = is_directory(handle, &directory);
+    if (!error && directory && writes) error = -LINUX_EISDIR;
+    FILE_END_OF_FILE_INFO empty = {0};
+    if (!error && truncate && !SetFileInformationByHandle(handle, FileEndOfFileInfo, &empty, sizeof(empty)))
+        error = last_error();
+    if (error) {
+        CloseHandle(handle);
+        return error;
+    }
+    return windows_file_open(handle, kflags, 0, fs, fs->block, &out->resource);
+}
+
+static int fs_stat(void *opaque, KernelFsNode dir, const char *path, int nofollow, KernelStat *out) {
+    (void)opaque, (void)nofollow;
+    HANDLE handle;
+    int error = open_path(dir, path, FILE_READ_ATTRIBUTES | FILE_READ_EA, 0, &handle);
+    if (error == -LINUX_EACCES) error = open_path(dir, path, FILE_READ_ATTRIBUTES, 0, &handle);
+    if (error) return error;
+    error = nt_stat(handle, FILE_TYPE_DISK, out);
+    CloseHandle(handle);
+    return error;
+}
+
+// One step of a walk (KernelFsOps.lookup): `name` opened relative to the directory's handle, as
+// NtCreateFile takes it, and kept open when it is a directory the walk goes on in.
+static int fs_lookup(void *opaque, KernelFsNode dir, const char *name, KernelStat *out, KernelFsNode *child) {
+    (void)opaque;
+    wchar_t leaf[NT_NAME_MAX];
+    int length = nt_encode_name(name, strlen(name), leaf);
+    if (length < 0) return length;
+    HANDLE parent = (HANDLE)dir.handle, handle;
+    NtStatus status = nt_open(parent, leaf, (size_t)length, FILE_READ_ATTRIBUTES | FILE_READ_EA, 0, NT_FILE_OPEN, 0,
+                              &handle);
+    if (status < 0 && nt_errno(status) == LINUX_EACCES)
+        status = nt_open(parent, leaf, (size_t)length, FILE_READ_ATTRIBUTES, 0, NT_FILE_OPEN, 0, &handle);
+    if (status < 0) return -nt_errno(status);
+    int error = nt_stat(handle, FILE_TYPE_DISK, out);
+    CloseHandle(handle);
+    if (error || !child || (out->mode & 0170000) != 0040000) return error;
+    // The node a walk goes on from, opened as walk_path opens the directories it passes through.
+    status = nt_open(parent, leaf, (size_t)length, FILE_TRAVERSE, 0, NT_FILE_OPEN, NT_FILE_DIRECTORY_FILE, &handle);
+    if (status < 0) return -nt_errno(status);
+    *child = (KernelFsNode){.handle = (uintptr_t)handle};
+    return 0;
+}
+
+// What core/ may keep of the directory's names (core/dcache.h): what the worker set.
+static int fs_cache_policy(void *opaque) { return ((const WindowsDirFs *)opaque)->cache; }
+
+// For KERNEL_FS_CACHE_REVALIDATE: entry `name` of `dir` is still the file `cached` describes,
+// unchanged, when it has the same volume, file id (FileId) and change time (ChangeTime, which the
+// host moves for a rename and for a change of attributes or of the extended attributes that hold
+// the mode and owner), and is still a directory or not. One open and two queries.
+static int fs_revalidate(void *opaque, KernelFsNode dir, const char *name, const KernelStat *cached) {
+    (void)opaque;
+    wchar_t leaf[NT_NAME_MAX];
+    int length = nt_encode_name(name, strlen(name), leaf);
+    HANDLE handle;
+    if (length < 0 ||
+        nt_open((HANDLE)dir.handle, leaf, (size_t)length, FILE_READ_ATTRIBUTES, 0, NT_FILE_OPEN, 0, &handle) < 0)
+        return 0;
+    KernelStat now;
+    int error = nt_stat_identity(handle, &now);
+    CloseHandle(handle);
+    return !error && now.dev == cached->dev && now.ino == cached->ino && now.ctime.sec == cached->ctime.sec &&
+           now.ctime.nsec == cached->ctime.nsec &&
+           ((now.mode & 0170000) == 0040000) == ((cached->mode & 0170000) == 0040000);
+}
+
+static int fs_statfs(void *opaque, KernelFsNode dir, const char *path, KernelStatfs *out) {
+    (void)opaque;
+    HANDLE handle;
+    int error = open_path(dir, path, FILE_READ_ATTRIBUTES, 0, &handle);
+    if (error) return error;
+    error = nt_statfs(handle, out);
+    CloseHandle(handle);
+    return error;
+}
+
+// No symbolic links yet: what exists is not one.
+static int64_t fs_readlink(void *opaque, KernelFsNode dir, const char *path, char *out, size_t cap) {
+    (void)opaque, (void)out, (void)cap;
+    HANDLE handle;
+    int error = open_path(dir, path, FILE_READ_ATTRIBUTES, 0, &handle);
+    if (error) return error;
+    CloseHandle(handle);
+    return -LINUX_EINVAL;
+}
+
+// The host has no mode bits for a directory; `mode` is not kept.
+static int fs_mkdir(void *opaque, KernelFsNode dir, const char *path, uint32_t mode) {
+    (void)opaque, (void)mode;
+    Walk walk;
+    HANDLE handle;
+    int error = walk_path(dir, path, &walk);
+    if (!error && !walk.length) error = -LINUX_EEXIST;
+    if (!error) error = open_leaf(&walk, FILE_LIST_DIRECTORY, FILE_ATTRIBUTE_NORMAL, NT_FILE_CREATE, NT_FILE_DIRECTORY_FILE,
+                                  &handle);
+    if (!error) CloseHandle(handle);
+    walk_close(&walk);
+    return error;
+}
+
+static int fs_unlink(void *opaque, KernelFsNode dir, const char *path, int remove_directory) {
+    (void)opaque;
+    Walk walk;
+    HANDLE handle;
+    int error = walk_path(dir, path, &walk);
+    if (!error && !walk.length) error = -LINUX_EBUSY;
+    // The host answers ENOTDIR for rmdir of a file and EISDIR for unlink of a directory.
+    if (!error)
+        error = open_leaf(&walk, DELETE | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES, 0, NT_FILE_OPEN,
+                          remove_directory ? NT_FILE_DIRECTORY_FILE : NT_FILE_NON_DIRECTORY_FILE, &handle);
+    walk_close(&walk);
+    if (error) return error;
+    error = remove_name(handle);
+    CloseHandle(handle);
+    return error;
+}
+
+// A directory replacing an empty one removes it first, so that rename is not atomic then.
+static int fs_rename(void *opaque, KernelFsNode from, const char *from_path, KernelFsNode to, const char *to_path,
+                     unsigned flags) {
+    (void)opaque;
+    if (flags & KERNEL_RENAME_EXCHANGE) return -LINUX_EINVAL;
+    int replace = !(flags & KERNEL_RENAME_NOREPLACE), same = 0;
+    Walk source, target;
+    HANDLE handle = NULL;
+    int error = walk_path(from, from_path, &source);
+    int target_error = walk_path(to, to_path, &target);
+    if (!error) error = target_error;
+    if (!error && (!source.length || !target.length)) error = -LINUX_EBUSY;
+    if (!error) error = open_leaf(&source, DELETE | FILE_READ_ATTRIBUTES, 0, NT_FILE_OPEN, 0, &handle);
+    if (!error && replace) error = prepare_replace(&target, handle, &same);
+    if (!error && !same) {
+        NtStatus status = nt_rename(handle, target.parent, target.leaf, target.length, replace);
+        if (status < 0) error = -nt_errno(status);
+    }
+    if (handle) CloseHandle(handle);
+    walk_close(&target);
+    walk_close(&source);
+    return error;
+}
+
+// Without symbolic links, `follow` changes nothing.
+static int fs_link(void *opaque, KernelFsNode from, const char *from_path, KernelFsNode to, const char *to_path,
+                   int follow) {
+    (void)opaque, (void)follow;
+    Walk source, target;
+    HANDLE handle = NULL;
+    int error = walk_path(from, from_path, &source);
+    int target_error = walk_path(to, to_path, &target);
+    if (!error) error = target_error;
+    if (!error && !source.length) error = -LINUX_EPERM;
+    if (!error && !target.length) error = -LINUX_EEXIST;
+    if (!error) error = open_leaf(&source, FILE_WRITE_ATTRIBUTES, 0, NT_FILE_OPEN, NT_FILE_NON_DIRECTORY_FILE, &handle);
+    if (error == -LINUX_EISDIR) error = -LINUX_EPERM; // Linux links no directory
+    if (!error) {
+        NtStatus status = give_name(handle, &target, 0, NT_FILE_LINK_INFORMATION);
+        if (status < 0) error = -nt_errno(status);
+    }
+    if (handle) CloseHandle(handle);
+    walk_close(&target);
+    walk_close(&source);
+    return error;
+}
+
+static int fs_chmod(void *opaque, KernelFsNode dir, const char *path, uint32_t mode, int nofollow) {
+    (void)opaque, (void)nofollow;
+    HANDLE handle;
+    int error = open_path(dir, path, FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | FILE_READ_EA | FILE_WRITE_EA, 0,
+                          &handle);
+    if (error) return error;
+    error = nt_chmod(handle, mode);
+    CloseHandle(handle);
+    return error;
+}
+
+static int fs_chown(void *opaque, KernelFsNode dir, const char *path, uint32_t uid, uint32_t gid, uint32_t mode,
+                    int nofollow) {
+    (void)opaque, (void)nofollow;
+    HANDLE handle;
+    int error = open_path(dir, path, FILE_READ_ATTRIBUTES | FILE_WRITE_EA, 0, &handle);
+    if (error) return error;
+    error = nt_set_owner(handle, uid, gid, mode);
+    CloseHandle(handle);
+    return error;
+}
+
+static int fs_utimens(void *opaque, KernelFsNode dir, const char *path, const KernelTimespec times[2], int nofollow) {
+    (void)opaque, (void)nofollow;
+    HANDLE handle;
+    int error = open_path(dir, path, FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES, 0, &handle);
+    if (error) return error;
+    error = nt_set_times(handle, times);
+    CloseHandle(handle);
+    return error;
+}
+
+// The host's normalized NT path of an open handle; its length, or a negative errno.
+static int final_path(HANDLE handle, wchar_t *out) {
+    DWORD length = GetFinalPathNameByHandleW(handle, out, HOST_PATH_MAX, FILE_NAME_NORMALIZED | VOLUME_NAME_NT);
+    if (!length) return last_error();
+    return length < HOST_PATH_MAX ? (int)length : -LINUX_ENAMETOOLONG;
+}
+
+// The guest path of an open handle: the part of its host path below the root, decoded.
+static int describe_handle(const WindowsDirFs *fs, HANDLE handle, char *out, size_t cap) {
+    wchar_t *root = malloc(2 * HOST_PATH_MAX * sizeof(wchar_t)), *path = root + HOST_PATH_MAX;
+    if (!root) return -LINUX_ENOMEM;
+    int root_length = final_path(fs->root, root), length = final_path(handle, path);
+    int error = root_length < 0 ? root_length : length < 0 ? length : 0;
+    if (!error && root_length && root[root_length - 1] == L'\\') --root_length; // a volume's root
+    if (!error && (length < root_length || wcsncmp(path, root, (size_t)root_length) ||
+                   (path[root_length] && path[root_length] != L'\\')))
+        error = -LINUX_ENOENT; // moved out of the root
+    size_t used = 0;
+    for (const wchar_t *cursor = path + root_length; !error && *cursor;) {
+        if (!*++cursor) break; // the separator; a volume's root ends with one ("Z:\")
+        size_t count = wcscspn(cursor, L"\\");
+        char name[256];
+        int size = nt_decode_name(cursor, count, name);
+        if (size < 0) error = -LINUX_ENOENT; // no guest name
+        else if (used + 1 + (size_t)size + 1 > cap) error = -LINUX_ENAMETOOLONG;
+        else {
+            out[used++] = '/';
+            memcpy(out + used, name, (size_t)size);
+            used += (size_t)size;
+        }
+        cursor += count;
+    }
+    free(root);
+    if (error) return error;
+    if (!used) {
+        if (cap < 2) return -LINUX_ENAMETOOLONG;
+        out[used++] = '/';
+    }
+    out[used] = 0;
+    return 0;
+}
+
+static int fs_describe(void *opaque, KernelFsNode node, char *out, size_t cap) {
+    return describe_handle(opaque, (HANDLE)node.handle, out, cap);
+}
+
+// The host knows where the file is now, so a rename shows; a file moved out of the root has no
+// path inside the file system.
+static int fs_describe_file(void *opaque, const GuestFdResource *file, char *out, size_t cap) {
+    if (windows_file_owner(file) != opaque) return -LINUX_ENOENT;
+    return describe_handle(opaque, windows_file_handle(file), out, cap);
+}
+
+static int fs_node_of(void *opaque, const GuestFdResource *file, KernelFsNode *out) {
+    if (windows_file_owner(file) != opaque || !(file->ops->get_flags(file->metadata) & KOPEN_DIRECTORY))
+        return -LINUX_ENOTDIR;
+    HANDLE process = GetCurrentProcess(), copy;
+    if (!DuplicateHandle(process, windows_file_handle(file), process, &copy, 0, FALSE, DUPLICATE_SAME_ACCESS))
+        return last_error();
+    *out = (KernelFsNode){.handle = (uintptr_t)copy};
+    return 0;
+}
+
+static void fs_node_release(void *opaque, KernelFsNode node) {
+    if ((HANDLE)node.handle != ((WindowsDirFs *)opaque)->root) CloseHandle((HANDLE)node.handle);
+}
+
+// A host directory, as on a POSIX host (host/posix/dir_fs.c): the restoring worker binds whichever
+// directory it is given there, of either host, so the snapshot names this one only to say where
+// it came from.
+static int fs_snapshot(void *opaque, KernelFsSnapshot *out) {
+    const WindowsDirFs *fs = opaque;
+    strcpy(out->kind, "dir");
+    out->rebind = 1;
+    wchar_t *path = malloc(HOST_PATH_MAX * sizeof(wchar_t));
+    DWORD length = path ? GetFinalPathNameByHandleW(fs->root, path, HOST_PATH_MAX, FILE_NAME_NORMALIZED) : 0;
+    if (length && length < HOST_PATH_MAX &&
+        !WideCharToMultiByte(CP_UTF8, 0, path, -1, out->identity, (int)sizeof(out->identity), NULL, NULL))
+        out->identity[0] = 0;
+    free(path);
+    return 0;
+}
+
+const KernelFsOps windows_dir_fs_ops = {
+    .open = fs_open,
+    .stat = fs_stat,
+    .lookup = fs_lookup,
+    .cache_policy = fs_cache_policy,
+    .revalidate = fs_revalidate,
+    .statfs = fs_statfs,
+    .readlink = fs_readlink,
+    .mkdir = fs_mkdir,
+    .unlink = fs_unlink,
+    .rename = fs_rename,
+    .link = fs_link,
+    .chmod = fs_chmod,
+    .chown = fs_chown,
+    .utimens = fs_utimens,
+    .describe = fs_describe,
+    .describe_file = fs_describe_file,
+    .node_of = fs_node_of,
+    .node_release = fs_node_release,
+    .snapshot = fs_snapshot,
+};
+
+int windows_dir_fs_init(WindowsDirFs *fs, const wchar_t *host_path, const KernelBlockHooks *block) {
+    HANDLE root = CreateFileW(host_path, WINDOWS_DIR_FS_ROOT_ACCESS, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                              NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (root == INVALID_HANDLE_VALUE) {
+        *fs = (WindowsDirFs){.block = block};
+        return last_error();
+    }
+    return windows_dir_fs_adopt(fs, root, block);
+}
+
+int windows_dir_fs_adopt(WindowsDirFs *fs, void *root, const KernelBlockHooks *block) {
+    *fs = (WindowsDirFs){.block = block};
+    int directory;
+    int error = is_directory(root, &directory);
+    if (!error && !directory) error = -LINUX_ENOTDIR;
+    if (error) {
+        CloseHandle(root);
+        return error;
+    }
+    fs->root = root;
+    return 0;
+}
+
+void windows_dir_fs_destroy(WindowsDirFs *fs) {
+    if (fs->root) CloseHandle(fs->root);
+    fs->root = NULL;
+}
+
+KernelFsNode windows_dir_fs_root(const WindowsDirFs *fs) { return (KernelFsNode){.handle = (uintptr_t)fs->root}; }

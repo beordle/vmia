@@ -437,7 +437,9 @@ static int enter_handler(KernelTask *task, GuestContext *regs, int signal, const
 // holds. `task` is a thread of `process`, or the thread a vfork child of it runs on, which the host
 // gave a signal of its parent (core/vfork.h): that thread takes none of them.
 static void forward(KernelTask *task, KernelProcess *process) {
-    if (!atomic_exchange_explicit(&process->forward_signals, 0, memory_order_acq_rel)) return;
+    if (!atomic_load_explicit(&process->forward_signals, memory_order_relaxed) ||
+        !atomic_exchange_explicit(&process->forward_signals, 0, memory_order_acq_rel))
+        return;
     kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
     uint64_t waiting = kernel_signal_queue_pending(&process->shared_pending) &
                        (task->process == process ? task->signal_mask : ~UINT64_C(0));

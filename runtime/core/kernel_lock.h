@@ -4,7 +4,7 @@
 // The process's locks, and which of them a system call holds (refactor/02-context.md 2.8).
 //
 // Which lock a system call needs is Linux semantics, so core/ decides it: every system call the
-// dispatcher (core/linux.c) runs has a lock class in core/syscall_table.c, and the dispatcher
+// dispatcher (core/syscall.c) runs has a lock class in core/syscall_table.c, and the dispatcher
 // takes the locks of that class before it runs the call. The task records what it took; the
 // worker ends the call with kernel_lock_release, which lets go of exactly that. A call that
 // sleeps lets go of the same record through kernel_block_begin and takes it back through

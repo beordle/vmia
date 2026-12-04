@@ -35,7 +35,7 @@ typedef struct KernelProcess {
     // guest sees. NULL leaves them to the worker's operations (the macOS worker).
     struct Instance *instance;
     // The address space as the kernel sees it. The host owns the mappings behind it and changes
-    // both together (HostMem; linux/memory.h, windows/memory.c, macOS's execution memory).
+    // both together (HostMem; host/linux/memory.h, host/win32/memory.c, macOS's execution memory).
     GuestMemory *memory;
     // Where the waiters of its futex words sleep for the futexes whose words hold tids, PI
     // futexes and robust lists, which core/ keeps in the process table's tids (core/sys_process.h,

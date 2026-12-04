@@ -116,14 +116,14 @@ int32_t kernel_current_pid(void);
 //     marks it, and the host ends it through kernel_task_exit like any other): kernel_task_exit,
 //     before CLONE_CHILD_CLEARTID's word is cleared;
 //   - the thread that calls execve: kernel_process_exec, while the old program's memory is there;
-//   - every thread at once, as exit_group ends the process (the dispatcher, core/linux.c);
+//   - every thread at once, as exit_group ends the process (the dispatcher, core/syscall.c);
 //   - every thread at once, as a signal's default action ends it (core/sys_signal.c), in the host's
 //     signal handler of the dying process, before the host's own default action; the Windows
 //     worker's SIGKILL is such a signal (it arrives through the process's mailbox), and so is a
-//     fatal fault of its engine or an exception nothing handles (windows/worker.c);
+//     fatal fault of its engine or an exception nothing handles (worker/win32_x86_64.c);
 //   - the process's keeper, for whatever the process left (SIGKILL on the Linux worker, a crash of
 //     the worker): a host process that shares the worker's address space, so the memory outlives
-//     the worker (linux/host_process.h). It walks once the worker is gone (kernel_process_robust_gone),
+//     the worker (host/linux/host_process.h). It walks once the worker is gone (kernel_process_robust_gone),
 //     and whoever reaps the worker waits for it first (kernel_instance_process_ending,
 //     core/instance.h).
 // Where the host keeps no memory past a process's end (Windows), a process that the host ends

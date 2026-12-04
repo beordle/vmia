@@ -327,6 +327,8 @@ worker 和 engine 不再按 syscall 号决定加什么锁。现在 Windows 的 `
 
 ## 对现状的映射
 
+目录和文件的去向见 [19-layout.md](19-layout.md)（第 2.3 节的设计，第 5 节的执行记录）：它取代了下表最后一行和本节末尾关于目录的设想，`launcher/` 不单设目录，宿主相关的都在 `host/<os>/`，worker 的装配在 `worker/`。下表只列接口和语义的去向，路径是 19-layout 搬家之前的。
+
 | 现在 | 目标 |
 | --- | --- |
 | `core/linux.c` 的两个大 `switch` | `abi/*/syscall_table.c` 的号表，加 `core/sys_*.c` 的处理函数 |
@@ -341,6 +343,6 @@ worker 和 engine 不再按 syscall 号决定加什么锁。现在 Windows 的 `
 | `windows/x86_shadow.c` | `engine/shadow/` 加 `arch/x86_64/`（已完成：`engine/shadow/x86_64.c`，Windows 与 Linux 共用） |
 | `macos/worker.c` 的原地执行部分、`guest_code.c`、`guest_jit.c`、`syscall_entry.c`、`entry.S` | 已删除，见 [01-engines.md](01-engines.md)"退役的进度" |
 | `arch/x86_64/shadow_entry.S` 直接读 Windows 的 TEB（`gs:[0x30]`） | GS 指向线程块的跨宿主约定（已完成：`X86_THREAD_BLOCK_*`） |
-| `macos/`、`windows/` | `host/darwin/`、`host/win32/`；launcher 和沙箱设置留在各自的 `launcher/` |
+| `macos/`、`windows/`、`linux/` | `host/darwin/`、`host/win32/`、`host/linux/` 和 `worker/`（已完成，[19-layout.md](19-layout.md)） |
 
-目录改名放在最后做（阶段 8.5）。前面各阶段新建的文件直接放在目标位置，已有的文件留在原地按目标接口重组，避免"搬家"和"改逻辑"混在同一次提交里。
+目录搬家按 [19-layout.md](19-layout.md) 做：只搬不改的提交和改逻辑的提交分开，搬家提交列在仓库根的 `.git-blame-ignore-revs`。

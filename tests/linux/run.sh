@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds the Linux x86-64 worker (runtime/linux/) and runs guest programs with it.
+# Builds the Linux x86-64 worker (runtime/tools/build_linux.sh) and runs guest programs with it.
 #
 #   sh tests/linux/run.sh [OUT_DIR]
 #
@@ -38,7 +38,7 @@ if [ -n "$part" ]; then
         if [ -f "$file" ]; then ln -sf "$file" "$out/${file##*/}"; fi
     done
 else
-sh "$runtime/linux/build.sh" "$out"
+sh "$runtime/tools/build_linux.sh" "$out"
 # Two link forms of the same program: a fixed-address executable and a static PIE.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/smoke.c" -o "$out/smoke"
 "$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$here/smoke.c" -o "$out/smoke_pie"
@@ -75,23 +75,24 @@ sh "$runtime/linux/build.sh" "$out"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/unix.c" -o "$out/unix"
 # Code that changes as it runs, as a JIT compiler's.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/jit.c" -o "$out/jit"
-# The instance broker in real host processes, against core/ and the broker alone.
+# The instance broker and the worker's system call filter (host/linux/syscall_filter.h) in real host
+# processes, against core/ and the Linux host layer (sources.txt, linux-host-tests).
 . "$runtime/tools/sources.sh"
 . "$runtime/tools/objects.sh"
 objects_init "$runtime"
-broker_sources="$(runtime_sources "$runtime" core host-linux abi-x86_64) $runtime/linux/broker.c $runtime/linux/host_process.c $runtime/linux/syscall_filter.c $here/broker.c"
+host_sources=$(runtime_target_sources "$runtime" linux-host-tests)
 # shellcheck disable=SC2046,SC2086 # one path or flag per word; paths contain no spaces
-if ! objects=$(objects_compile "$out/broker-obj" "${CC:-cc}" -std=c11 -D_GNU_SOURCE -O1 -Wall -Wextra -Werror -I "$runtime" \
-        $(runtime_cflags "$runtime" core host-linux abi-x86_64) -- $broker_sources); then
+if ! objects_compile "$out/broker-obj" "${CC:-cc}" -std=c11 -D_GNU_SOURCE -O1 -Wall -Wextra -Werror -I "$runtime" \
+        $(runtime_target_cflags "$runtime" linux-host-tests) -- $host_sources "$here/broker.c" "$here/syscall_filter.c" >/dev/null; then
     # shellcheck disable=SC2086
-    objects_failed "$out/broker-obj" $broker_sources
+    objects_failed "$out/broker-obj" $host_sources "$here/broker.c" "$here/syscall_filter.c"
     exit 1
 fi
-# shellcheck disable=SC2086
-"${CC:-cc}" $objects -lpthread -o "$out/broker"
-# The worker's system call filter (linux/syscall_filter.h) in a host process.
-"${CC:-cc}" -std=c11 -D_GNU_SOURCE -O1 -Wall -Wextra -Werror -I "$runtime" "$runtime/linux/syscall_filter.c" \
-    "$here/syscall_filter.c" -lpthread -o "$out/syscall_filter"
+objects=$(for source in $host_sources; do objects_name "$out/broker-obj" "$source"; done)
+for test in broker syscall_filter; do
+    # shellcheck disable=SC2086
+    "${CC:-cc}" "$(objects_name "$out/broker-obj" "$here/$test.c")" $objects -lpthread -o "$out/$test"
+done
 fi
 worker=$built/elfrun-linux
 
@@ -165,7 +166,7 @@ for program in smoke smoke_pie smoke_dynamic; do
 done
 expect spawn-host 0 "$out/spawn"
 
-# The engine (runtime/linux/engine.h) runs the programs.
+# The engine (runtime/host/linux/engine.h) runs the programs.
 for program in smoke smoke_pie smoke_dynamic; do
     test_name=shadow-$program
     # The broker checks import a sibling's descriptor through the worker's test-only ioctls.
@@ -274,7 +275,7 @@ expect_line stop-stress-host stdout PASSED
 expect "shadow-stop-stress" 0 timeout 120 "$worker" "$out/stop_stress"
 expect_line "shadow-stop-stress" stdout PASSED
 
-# The worker's system call filter (linux/syscall_filter.h): 32-bit and x32 system calls end the
+# The worker's system call filter (host/linux/syscall_filter.h): 32-bit and x32 system calls end the
 # process. Every process of the instance has it, the broker too, unless ELFRUN_UNSAFE_NO_SECCOMP=1.
 expect syscall-filter 0 "$out/syscall_filter"
 expect_line syscall-filter stdout PASSED
@@ -413,6 +414,13 @@ if selected shadow-cred-root; then
     chmod 600 "$dir/secret"
     expect "shadow-cred-unreadable" 0 cred unreadable "$dir/secret"
     expect "shadow-cred-unreadable-user" 0 cred ELFRUN_USER=1000 unreadable "$dir/secret"
+    # The owner cache (runtime/core/owner.h): another process's chown and an outside writer's
+    # attribute are seen at once.
+    "$out/cred" set-owner-attribute "$dir/cached" 4321 8765 >"$dir/attribute.log" 2>&1 &
+    writer=$!
+    expect "shadow-cred-owner-cache" 0 cred owner-cache "$dir/cached" 4321 8765
+    expect_line "shadow-cred-owner-cache" stdout PASSED
+    wait "$writer" || expect "shadow-cred-owner-attribute" 0 cat "$dir/attribute.log" /nonexistent
     # A host file system that cannot record owners refuses a chown that would change one.
     expect "shadow-cred-chown-refused" 0 cred ELFRUN_TEST_HOOKS=owner-unsupported chown-refused "$dir/refused"
     # Set-ID bits count only with ELFRUN_ALLOW_SETUID, and then not under no_new_privs.

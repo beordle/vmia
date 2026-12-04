@@ -375,8 +375,9 @@ static int64_t sys_openat(KernelFiles *files, const GuestMemory *memory, const u
         kernel_opened_release(&opened);
         return error;
     }
-    // A session leader without a controlling terminal takes the terminal it opens.
-    if (!opened.existing && !(kflags & (KOPEN_NOCTTY | KOPEN_PATH)))
+    // A session leader without a controlling terminal takes the terminal it opens. What opened
+    // with O_DIRECTORY is a directory: no need to ask (a host fstat per opendir).
+    if (!opened.existing && !(kflags & (KOPEN_NOCTTY | KOPEN_PATH | KOPEN_DIRECTORY)))
         kernel_terminal_opened(kernel_current, &opened.resource);
     return kernel_files_install(files->table, &opened, kflags);
 }
@@ -933,12 +934,14 @@ static int64_t sys_getdents(KernelFiles *files, const GuestMemory *memory, const
     WITH_SLOT(files, args[0], getdents, -LINUX_ENOTDIR)
     size_t capacity = args[2] < GUEST_STREAM_CHUNK ? (size_t)args[2] : GUEST_STREAM_CHUNK;
     if (guest_memory_prefix(memory, (GuestAddress){args[1]}, capacity, GUEST_WRITE) != capacity) return -LINUX_EFAULT;
-    void *buffer = malloc(capacity ? capacity : 1);
+    // A C library's usual buffer (musl's 2 KiB, glibc's 32 KiB) on the stack when it is small.
+    unsigned char small[4096];
+    void *buffer = capacity <= sizeof(small) ? small : malloc(capacity);
     if (!buffer) return -LINUX_ENOMEM;
     int64_t result = resource->ops->getdents(object, buffer, capacity);
     if (result > 0 && args[3]) old_dirents(buffer, (size_t)result);
     if (result > 0) memcpy(guest_memory_data(memory, args[1]), buffer, (size_t)result);
-    free(buffer);
+    if (buffer != small) free(buffer);
     return result;
 }
 
@@ -1151,7 +1154,7 @@ static int64_t sys_fcntl_lock(KernelFiles *files, const GuestMemory *memory, int
     return result;
 }
 
-// F_GETFL, F_SETFL (KOPEN_* flags, core/linux.c converts them) and the commands core/linux.c
+// F_GETFL, F_SETFL (KOPEN_* flags, core/syscall.c converts them) and the commands core/syscall.c
 // leaves to the host.
 static int64_t sys_fcntl(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
     enum { GETFL = 3, SETFL = 4, SETPIPE_SZ = 1031, GETPIPE_SZ = 1032 };

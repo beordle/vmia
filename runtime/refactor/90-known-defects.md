@@ -340,11 +340,11 @@ Per-thread credentials live in the process table (record v3); core/ makes every 
 
 | 应用 | 现象 | 根因 | 修在 |
 | --- | --- | --- | --- |
-| Java | `java -version` 让 worker 死于宿主 SIGBUS | HotSpot 用 POPF 置 RFLAGS.AC 来检测 486，引擎自己的非对齐访问随即触发 #AC（`code-alignment-flag`） | `linux/shadow.c` 的 `on_fault`：AC 置位时的 `BUS_ADRALN` 清掉 AC 后返回 |
+| Java | `java -version` 让 worker 死于宿主 SIGBUS | HotSpot 用 POPF 置 RFLAGS.AC 来检测 486，引擎自己的非对齐访问随即触发 #AC（`code-alignment-flag`） | `host/linux/shadow_x86_64.c` 的 `on_fault`：AC 置位时的 `BUS_ADRALN` 清掉 AC 后返回 |
 | Java | "Too small maximum heap" | musl 的 `sysconf(_SC_PHYS_PAGES)` 调 `sysinfo`，x86-64 没有路由（`sysinfo`） | 路由 `sysinfo`，以及 `sched_*`、`getcpu`、`getpriority`/`setpriority`（`sched`） |
-| Java | JVM 退出时 SIGSEGV | musl 的 `__unmapself` 先 munmap 自己的栈再 `exit`；两者之间落下的安全点（信号或 kick）让引擎的恢复路径写已解除映射的栈（`thread-detached-exit`） | `linux/worker.c` 的 `unmap_exits_thread`：munmap 当前栈且后面紧跟 `exit` 时，按线程退出处理（Windows worker 已如此） |
+| Java | JVM 退出时 SIGSEGV | musl 的 `__unmapself` 先 munmap 自己的栈再 `exit`；两者之间落下的安全点（信号或 kick）让引擎的恢复路径写已解除映射的栈（`thread-detached-exit`） | `worker/linux_x86_64.c` 的 `unmap_exits_thread`：munmap 当前栈且后面紧跟 `exit` 时，按线程退出处理（`worker/win32_x86_64.c` 已如此） |
 | Go | `net/http` 测试挂住（`TestInterruptWithPanic/h2`） | 边沿触发的宿主 TCP socket 在两次等待之间被读到 `EAGAIN` 后又变可读，边沿丢失（`epoll-edge-tcp`） | `core/epoll.c`：描述上记"读到 EAGAIN"的计数（`guest_file_note_drained`），订阅后再查一次 |
-| Go | `os/exec` 的 `TestConcurrentExec` 挂住 | 其他线程正在进行的 vfork 子进程的 fd 表被宿主 fork 复制进新进程，其中 `O_CLOEXEC` 的管道端不会关闭（`vfork-exec-cloexec`） | `linux/worker.c` 的 `running_vforks`：新进程关闭别的线程的 vfork 子进程的表 |
+| Go | `os/exec` 的 `TestConcurrentExec` 挂住 | 其他线程正在进行的 vfork 子进程的 fd 表被宿主 fork 复制进新进程，其中 `O_CLOEXEC` 的管道端不会关闭（`vfork-exec-cloexec`） | `worker/linux_x86_64.c` 的 `running_vforks`：新进程关闭别的线程的 vfork 子进程的表 |
 | Go | `os/exec` 的并行测试（`TestContextCancel`、`TestCatStdin`）挂住 | 睡在 `epoll_wait`/`poll` 里的线程持有被监视描述的引用；此时宿主 fork（execve、fork）把引用复制进子进程，子进程里没有线程归还它们，管道写端永不关闭，读端读不到 EOF（`epoll-sleep-fork`） | `core/epoll.c` 的 `kernel_epoll_forked`：睡眠期间的引用登记在表上，新进程归还它们 |
 | Go | `net/http` 的 `TestTransportProxy` 挂住（经 CONNECT 隧道的 HTTPS） | Go 的 `io.Copy` 在两个 TCP 连接之间先试 `splice`，只把 `EINVAL` 当作"不支持"，`ENOSYS` 当作复制失败，隧道断开（`splice-answer`） | `splice`、`tee` 回答 `EINVAL` |
 | nginx | worker 起不来，`ioctl(FIOASYNC)` 得 `ENOTTY` | `FIOASYNC` 没有实现（`async-fioasync`） | `core/sys_file.c`：与 `F_SETFL O_ASYNC` 相同 |

@@ -11,7 +11,7 @@
 set -eu
 
 runtime=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-table=$runtime/core/syscall_table.c
+table=$runtime/core/syscall_table.c # data: the table is read, not compiled
 zig=${ZIG:-zig}
 [ "$#" -gt 0 ] || set -- x86_64 aarch64
 work=$(mktemp -d)

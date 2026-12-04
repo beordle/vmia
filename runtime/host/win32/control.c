@@ -1,0 +1,219 @@
+// A Windows worker's control channel (control.h).
+
+#include "control.h"
+#include "../../core/errno_map.h"
+
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <wchar.h>
+
+enum {
+    CONTROL_DATA = 'd',
+    CONTROL_DONE = 'k',
+    CONTROL_FAILED = 'e',
+    PIPE_BYTES = 64 * 1024,
+    LINE_BYTES = 256,
+    FRAME_HEADER = 5,
+};
+
+static int pipe_path(const wchar_t *name, wchar_t *out, size_t capacity) {
+    int length = _snwprintf(out, capacity, L"\\\\.\\pipe\\%ls", name);
+    return length > 0 && (size_t)length < capacity && !wcschr(name, L'\\');
+}
+
+HANDLE windows_control_create(const wchar_t *name, DWORD *error) {
+    wchar_t path[256];
+    if (!pipe_path(name, path, sizeof(path) / sizeof(*path))) {
+        *error = ERROR_INVALID_NAME;
+        return NULL;
+    }
+    SECURITY_ATTRIBUTES inherit = {.nLength = sizeof(inherit), .bInheritHandle = TRUE};
+    HANDLE pipe = CreateNamedPipeW(path, PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                                   PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1,
+                                   PIPE_BYTES, PIPE_BYTES, 0, &inherit);
+    if (pipe == INVALID_HANDLE_VALUE) {
+        *error = GetLastError();
+        return NULL;
+    }
+    return pipe;
+}
+
+static int write_all(HANDLE handle, const void *data, size_t size) {
+    for (size_t done = 0; done < size;) {
+        DWORD count = 0, part = size - done > 1u << 20 ? 1u << 20 : (DWORD)(size - done);
+        if (!WriteFile(handle, (const char *)data + done, part, &count, NULL) || !count) return -1;
+        done += count;
+    }
+    return 0;
+}
+
+static int read_all(HANDLE handle, void *data, size_t size) {
+    for (size_t done = 0; done < size;) {
+        DWORD count = 0, part = size - done > 1u << 20 ? 1u << 20 : (DWORD)(size - done);
+        if (!ReadFile(handle, (char *)data + done, part, &count, NULL) || !count) return -1;
+        done += count;
+    }
+    return 0;
+}
+
+static int send_frame(HANDLE pipe, unsigned char kind, const void *data, size_t size) {
+    if (size > UINT32_MAX) return -1;
+    unsigned char header[FRAME_HEADER] = {kind, (unsigned char)size, (unsigned char)(size >> 8),
+                                          (unsigned char)(size >> 16), (unsigned char)(size >> 24)};
+    return write_all(pipe, header, sizeof(header)) || write_all(pipe, data, size) ? -1 : 0;
+}
+
+// ---- The worker's side ----------------------------------------------------------------------------
+
+typedef struct {
+    HANDLE pipe;
+    const WindowsControlHost *host;
+} Channel;
+
+// SnapshotWriter.emit: a piece of the snapshot. A client that went away fails the snapshot.
+static int emit_data(void *context, const void *data, size_t size) {
+    return send_frame(*(HANDLE *)context, CONTROL_DATA, data, size) ? -LINUX_EIO : 0;
+}
+
+// The client's command line, without its newline: 0, or -1 when the client went away first.
+static int read_line(HANDLE pipe, char *line, size_t capacity) {
+    size_t used = 0;
+    for (;;) {
+        char c;
+        DWORD count = 0;
+        if (!ReadFile(pipe, &c, 1, &count, NULL) || !count) return -1;
+        if (c == '\n') break;
+        if (used + 1 < capacity) line[used++] = c;
+    }
+    if (used && line[used - 1] == '\r') --used;
+    line[used] = 0;
+    return 0;
+}
+
+static void serve(Channel *channel, const char *line) {
+    HANDLE pipe = channel->pipe;
+    int then_exit = !strcmp(line, "snapshot-exit");
+    if (!then_exit && strcmp(line, "snapshot")) {
+        char message[LINE_BYTES + 64];
+        snprintf(message, sizeof(message), "unknown control command: %s", line);
+        send_frame(pipe, CONTROL_FAILED, message, strlen(message));
+        return;
+    }
+    char message[256] = "";
+    int error = channel->host->take(emit_data, &pipe, message, sizeof(message));
+    int sent = error ? send_frame(pipe, CONTROL_FAILED, message, strlen(message))
+                     : send_frame(pipe, CONTROL_DONE, NULL, 0);
+    // The process ends only once the client has the whole snapshot.
+    if (!sent) FlushFileBuffers(pipe);
+    channel->host->resume(then_exit && !error && !sent);
+}
+
+static DWORD WINAPI control_main(void *argument) {
+    Channel *channel = argument;
+    for (;;) {
+        if (!ConnectNamedPipe(channel->pipe, NULL) && GetLastError() != ERROR_PIPE_CONNECTED) {
+            Sleep(10); // a client that left before it was taken: wait for the next
+            continue;
+        }
+        char line[LINE_BYTES];
+        if (!read_line(channel->pipe, line, sizeof(line))) serve(channel, line);
+        DisconnectNamedPipe(channel->pipe);
+    }
+}
+
+int windows_control_start(HANDLE pipe, const WindowsControlHost *host) {
+    Channel *channel = malloc(sizeof(*channel));
+    if (!channel) return -1;
+    *channel = (Channel){pipe, host};
+    HANDLE thread = CreateThread(NULL, 256 * 1024, control_main, channel, 0, NULL);
+    if (!thread) {
+        free(channel);
+        return -1;
+    }
+    CloseHandle(thread);
+    return 0;
+}
+
+// ---- The client's side ----------------------------------------------------------------------------
+
+static int client_failed(const char *what, DWORD error) {
+    fprintf(stderr, "elfrun control: %s (0x%lx)\n", what, error);
+    return 125;
+}
+
+static HANDLE connect_pipe(const wchar_t *path) {
+    for (int attempt = 0; attempt < 100; ++attempt) {
+        HANDLE pipe = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+        if (pipe != INVALID_HANDLE_VALUE || GetLastError() != ERROR_PIPE_BUSY) return pipe;
+        WaitNamedPipeW(path, 100); // another client is being answered
+    }
+    return INVALID_HANDLE_VALUE;
+}
+
+int windows_control_command(const wchar_t *name, const wchar_t *command, const wchar_t *file) {
+    wchar_t path[256], partial[MAX_PATH + 16];
+    if (!pipe_path(name, path, sizeof(path) / sizeof(*path))) return client_failed("invalid pipe name", ERROR_INVALID_NAME);
+    if (wcscmp(command, L"snapshot") && wcscmp(command, L"snapshot-exit"))
+        return client_failed("the commands are snapshot and snapshot-exit", ERROR_INVALID_PARAMETER);
+    int length = _snwprintf(partial, sizeof(partial) / sizeof(*partial), L"%ls.partial", file);
+    if (length < 0 || (size_t)length >= sizeof(partial) / sizeof(*partial))
+        return client_failed("the snapshot's path is too long", ERROR_BUFFER_OVERFLOW);
+    HANDLE pipe = connect_pipe(path);
+    if (pipe == INVALID_HANDLE_VALUE) return client_failed("cannot reach the worker", GetLastError());
+    const char *line = wcscmp(command, L"snapshot") ? "snapshot-exit\n" : "snapshot\n";
+    if (write_all(pipe, line, strlen(line))) {
+        DWORD error = GetLastError();
+        CloseHandle(pipe);
+        return client_failed("cannot send the command", error);
+    }
+    HANDLE out = CreateFileW(partial, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (out == INVALID_HANDLE_VALUE) {
+        DWORD error = GetLastError();
+        CloseHandle(pipe);
+        return client_failed("cannot create the snapshot", error);
+    }
+    unsigned char *buffer = NULL;
+    int status = 125;
+    for (;;) {
+        unsigned char header[FRAME_HEADER];
+        if (read_all(pipe, header, sizeof(header))) {
+            client_failed("the worker went away", GetLastError());
+            break;
+        }
+        uint32_t size = (uint32_t)header[1] | (uint32_t)header[2] << 8 | (uint32_t)header[3] << 16 |
+                        (uint32_t)header[4] << 24;
+        unsigned char *grown = realloc(buffer, size ? size + 1 : 1);
+        if (!grown || read_all(pipe, grown, size)) {
+            buffer = grown ? grown : buffer;
+            client_failed("the worker's reply is cut short", grown ? GetLastError() : ERROR_NOT_ENOUGH_MEMORY);
+            break;
+        }
+        buffer = grown;
+        if (header[0] == CONTROL_DATA) {
+            if (write_all(out, buffer, size)) {
+                client_failed("cannot write the snapshot", GetLastError());
+                break;
+            }
+            continue;
+        }
+        if (header[0] == CONTROL_FAILED) {
+            buffer[size] = 0;
+            fprintf(stderr, "elfrun: no snapshot: %s\n", buffer);
+            status = 1;
+        } else if (header[0] == CONTROL_DONE) {
+            status = FlushFileBuffers(out) ? 0 : client_failed("cannot write the snapshot", GetLastError());
+        } else {
+            client_failed("the worker's reply is damaged", ERROR_INVALID_DATA);
+        }
+        break;
+    }
+    free(buffer);
+    CloseHandle(pipe);
+    CloseHandle(out);
+    if (!status && !MoveFileExW(partial, file, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+        status = client_failed("cannot rename the snapshot", GetLastError());
+    if (status) DeleteFileW(partial);
+    return status;
+}

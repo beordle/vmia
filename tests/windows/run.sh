@@ -30,20 +30,17 @@ out=$(CDPATH= cd -- "$out" && pwd)
 
 . "$runtime/tools/sources.sh"
 
-# core/ with the Win32 host and the x86-64 ABI, and the Windows host layer the tests are about.
-sections="core host-win32 abi-x86_64"
-sources="$(runtime_sources "$runtime" $sections)
-    $runtime/windows/nt.c $runtime/windows/host_file.c $runtime/windows/file_locks.c $runtime/windows/dir_fs.c $runtime/windows/host_pipe.c
-    $runtime/windows/threads.c $runtime/windows/signals.c $runtime/windows/children.c $runtime/windows/wake.c $runtime/windows/broker.c
-    $runtime/windows/worker_options.c"
+# core/ with the x86-64 ABI and the Windows host layer the tests are about (sources.txt).
+sources=$(runtime_target_sources "$runtime" win32-host-tests)
+cflags=$(runtime_target_cflags "$runtime" win32-host-tests)
 
 passed=0
 failed=
 for test in "$here"/test_*.c; do
     name=$(basename "$test" .c)
-    # shellcheck disable=SC2046,SC2086 # word lists; paths contain no spaces
+    # shellcheck disable=SC2086 # word lists; paths contain no spaces
     if ! "$zig" cc -target x86_64-windows-gnu -std=c11 -O2 -Wall -Wextra -Werror \
-            -I "$runtime" -I "$runtime/core" $(runtime_cflags "$runtime" $sections) \
+            -I "$runtime" -I "$runtime/core" $cflags \
             "$test" $sources -lbcrypt -lws2_32 -o "$out/$name.exe" >"$out/$name.build.log" 2>&1; then
         sed 's/^/    /' "$out/$name.build.log"
         printf '%s: build FAILED\n' "$name"

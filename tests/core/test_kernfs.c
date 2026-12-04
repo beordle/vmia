@@ -1,4 +1,4 @@
-// The kernel's own file systems (core/kernfs.h), mounted on a mount table (core/vfs.h) over a
+// The kernel's own file systems (core/kernfs.h), mounted on a mount table (core/fs/builtin.h) over a
 // tmpfs root, through core's path resolution.
 
 #include "abi_wire.h"
@@ -7,7 +7,7 @@
 #include "epoll.h"
 #include "pipe.h"
 #include "instance.h"
-#include "vfs.h"
+#include "fs/builtin.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -154,7 +154,7 @@ static int64_t try_statfs(const char *path, KernelStatfs *out) {
     return error;
 }
 
-static void check_tmpfs(KernelVfs *vfs, GuestFdTable *table) {
+static void check_tmpfs(KernelBuiltinMounts *vfs, GuestFdTable *table) {
     char buffer[256];
     CHECK_EQ(try_mkdir("/tmp/a", 0755), 0);
     CHECK_EQ(try_mkdir("/tmp/a", 0755), -LINUX_EEXIST);
@@ -308,7 +308,7 @@ static void read_path(GuestFdTable *table, const char *path, char *buffer, size_
 
 // Every process of the instance's table has its /proc/PID; what only its own memory holds is
 // the process's alone.
-static void check_procfs_processes(KernelVfs *vfs, GuestFdTable *table) {
+static void check_procfs_processes(KernelBuiltinMounts *vfs, GuestFdTable *table) {
     KernelPidTable *records = calloc(1, sizeof(*records));
     kernel_ptable_format(records);
     KernelProcessTable processes;
@@ -440,7 +440,7 @@ static void check_devfs(GuestFdTable *table) {
     guest_fd_close(table, full);
 }
 
-static void check_sysfs_and_etc(KernelVfs *vfs, GuestFdTable *table) {
+static void check_sysfs_and_etc(KernelBuiltinMounts *vfs, GuestFdTable *table) {
     char buffer[32];
     int online = (int)try_open("/sys/devices/system/cpu/online", 0, KOPEN_RDONLY, 0);
     CHECK(online >= 0);
@@ -472,17 +472,17 @@ int main(void) {
     guest_fd_table_init(&table);
     // Standard streams that are host files, which no kernel file system knows how to stat.
     for (int fd = 0; fd < 3; ++fd) guest_fd_install(&table, fd, (GuestFdResource){.kind = GUEST_FILE_NATIVE}, 0);
-    static KernelVfs vfs;
+    static KernelBuiltinMounts vfs;
     static KernelTmpFs root;
     kernel_files_init(&files, &table, GUEST_X86_64, NULL);
     CHECK_EQ(kernel_tmpfs_init(&root), 0);
     CHECK(kernel_files_mount(&files, "/", &kernel_tmpfs_ops, &root, (KernelFsNode){0}, 0) != NULL);
-    kernel_vfs_init(&vfs, GUEST_X86_64,
-                    KERNEL_VFS_MOUNT_PROC | KERNEL_VFS_MOUNT_DEV | KERNEL_VFS_MOUNT_SYS | KERNEL_VFS_MOUNT_TMP, NULL,
-                    &table, fill_random, pid, ppid);
-    CHECK_EQ(kernel_vfs_mount(&vfs, &files), 0);
+    kernel_builtin_init(&vfs, GUEST_X86_64,
+                        KERNEL_BUILTIN_PROC | KERNEL_BUILTIN_DEV | KERNEL_BUILTIN_SYS | KERNEL_BUILTIN_TMP, NULL,
+                        &table, fill_random, pid, ppid);
+    CHECK_EQ(kernel_builtin_mount(&vfs, &files), 0);
     char *argv[] = {"/bin/app", NULL};
-    kernel_vfs_set_process_info(&vfs, "/bin/app", 1, argv);
+    kernel_builtin_set_process_info(&vfs, "/bin/app", 1, argv);
 
     CHECK_EQ(try_open("/home/user", 0, KOPEN_RDONLY, 0), -LINUX_ENOENT);
     check_tmpfs(&vfs, &table);

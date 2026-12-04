@@ -456,6 +456,45 @@ static pid_t start_daemon(void) {
     return pid;
 }
 
+// The ways a path comes to the mount (core/fs.c finds a mount by its path's length first): through
+// "..", through a symlink to the mount point, and from a working directory above it; a sibling
+// whose path is as long as the mount point's is not in the mount.
+static void check_mount_paths(void) {
+    struct stat status;
+    const char *slash = strrchr(point, '/');
+    char parent[64], path[192];
+    snprintf(parent, sizeof(parent), "%.*s", (int)(slash - point), point);
+    snprintf(path, sizeof(path), "%s/../%s/hello", point, slash + 1);
+    CHECK(stat(path, &status) == 0 && status.st_size == 10);
+
+    char link[96];
+    snprintf(link, sizeof(link), "%s.link", point);
+    struct statfs fs;
+    if (symlink(point, link) == 0) {
+        snprintf(path, sizeof(path), "%s/hello", link);
+        CHECK(stat(path, &status) == 0 && status.st_size == 10);
+        CHECK(statfs(link, &fs) == 0 && fs.f_type == 0x65735546);
+        CHECK(unlink(link) == 0);
+    } else {
+        CHECK(errno == EPERM); // a host directory that holds no symlinks (Windows, unprivileged)
+    }
+
+    char sibling[64];
+    snprintf(sibling, sizeof(sibling), "%s/fuse-test-XXXXXX", parent);
+    CHECK(mkdtemp(sibling) != NULL && strlen(sibling) == strlen(point));
+    snprintf(path, sizeof(path), "%s/hello", sibling);
+    CHECK(stat(path, &status) == -1 && errno == ENOENT);
+    CHECK(statfs(sibling, &fs) == 0 && fs.f_type != 0x65735546);
+    CHECK(rmdir(sibling) == 0);
+
+    char cwd[256];
+    CHECK(getcwd(cwd, sizeof(cwd)) != NULL && chdir(parent) == 0);
+    CHECK(stat(slash + 1, &status) == 0 && S_ISDIR(status.st_mode));
+    snprintf(path, sizeof(path), "./%s//hello", slash + 1);
+    CHECK(stat(path, &status) == 0 && status.st_size == 10);
+    CHECK(chdir(cwd) == 0);
+}
+
 static void check_files(void) {
     struct stat status;
     CHECK(stat(point, &status) == 0 && S_ISDIR(status.st_mode));
@@ -478,6 +517,7 @@ static void check_files(void) {
     close(fd);
     CHECK(stat(at("hello"), &status) == 0 && status.st_size == 10);
     CHECK(stat(at("missing"), &status) == -1 && errno == ENOENT);
+    check_mount_paths();
 
     // Appending, truncating.
     fd = open(at("hello"), O_WRONLY | O_APPEND);
