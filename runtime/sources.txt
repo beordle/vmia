@@ -25,7 +25,7 @@ target arch-aarch64-tests: arch-aarch64 abi test-support
 core/elf.c
 core/guest_memory.c
 core/exec_hooks.c
-core/linux.c
+core/syscall.c
 core/trace.c
 core/sys_misc.c
 core/clock.c

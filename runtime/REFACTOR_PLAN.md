@@ -52,7 +52,7 @@
 
 1. **执行路径太多。** macOS 的 `worker.c` 里并存五条执行路径，Windows x64 里并存两条。
 2. **进程和线程状态是全局变量。** 没有可以传递的上下文对象，信号掩码在 macOS 上存了两份。
-3. **约 200 个 syscall 分支的语义在平台层。** `core/linux.c` 把它们以 `GuestOperation` 加原始参数的形式转给平台，三个 worker 各实现一遍，行为各不相同。
+3. **约 200 个 syscall 分支的语义在平台层。** `core/syscall.c` 把它们以 `GuestOperation` 加原始参数的形式转给平台，三个 worker 各实现一遍，行为各不相同。
 4. **"哪个 syscall 加哪把锁"写在平台代码的 syscall 号列表里**（`windows/worker.c:1454-1492`）。
 5. **两个 guest 架构各有一个大 `switch`。** 同一个 syscall 要接两次，x86-64 一侧漏接了不少。
 6. **文件系统没有统一接口。** 虚拟文件系统和宿主文件系统靠"先问这个，返回 `PASSTHROUGH` 再问那个"的调用顺序拼在一起，漏问就是缺陷。
@@ -159,7 +159,7 @@ flowchart LR
 
 ## 最终验收
 
-- `GuestOperation`、`GuestHost`、`core/linux.c` 的两个 `switch` 不存在。
+- `GuestOperation`、`GuestHost`、`core/syscall.c` 的两个 `switch` 不存在。
 - `core/` 和 `abi/` 里没有 `_WIN32`、`__APPLE__`、`__linux__`，没有宿主头文件。
 - `host/` 里没有 Linux 的结构体布局，没有 `-22` 这类字面量 errno。
 - `engine/` 和 `arch/` 里没有宿主头文件。

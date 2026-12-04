@@ -15,15 +15,15 @@
 
 enum { NUMBERS = 512 };
 
-// ---- The table against core/linux.c's switches ---------------------------------------------------
+// ---- The table against core/syscall.c's switches ---------------------------------------------------
 
 static char *read_source(void) {
-    // This file is tests/core/test_syscall_table.c; the dispatcher is runtime/core/linux.c.
+    // This file is tests/core/test_syscall_table.c; the dispatcher is runtime/core/syscall.c.
     const char *self = __FILE__, *suffix = "tests/core/test_syscall_table.c";
     size_t root = strlen(self) - strlen(suffix);
     if (strlen(self) < strlen(suffix) || strcmp(self + root, suffix)) return NULL;
     char path[4096];
-    snprintf(path, sizeof(path), "%.*sruntime/core/linux.c", (int)root, self);
+    snprintf(path, sizeof(path), "%.*sruntime/core/syscall.c", (int)root, self);
     FILE *file = fopen(path, "rb");
     if (!file) return NULL;
     char *text = NULL;

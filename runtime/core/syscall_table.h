@@ -6,7 +6,7 @@
 // syscall_table.c lists every call once, by name, with its number on each architecture that
 // dispatches it; refactor/02-context.md 2.9 grows it into the descriptor table.
 //
-// A number the list does not name is not dispatched: core/linux.c answers it with ENOSYS before
+// A number the list does not name is not dispatched: core/syscall.c answers it with ENOSYS before
 // its switch, so a call cannot run without an explicit lock class. tests/core/test_syscall_table.c
 // checks that the list and the switches name the same numbers.
 

@@ -2,7 +2,7 @@
 #define VMIA_CORE_SYS_MISC_H
 
 // System calls small enough to need no subsystem of their own (sys_misc.c), which the dispatchers
-// (linux.c) call.
+// (syscall.c) call.
 
 #include "guest.h"
 #include "task.h"
