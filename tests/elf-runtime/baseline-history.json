@@ -227,47 +227,47 @@
     "checks": {
       "loader.static-pie": {
         "result": "PASS",
-        "time": 1796418465.814852
+        "time": 1796420166.804623
       },
       "net.udp": {
         "result": "PASS",
-        "time": 1796418465.814852
+        "time": 1796420166.804623
       },
       "loader.vdso": {
         "result": "PASS",
-        "time": 1796418465.814852
+        "time": 1796420166.804623
       },
       "fd.epoll-eventfd": {
         "result": "PASS",
-        "time": 1796418465.814852
+        "time": 1796420166.804623
       },
       "net.tcp-http": {
         "result": "PASS",
-        "time": 1796418465.814852
+        "time": 1796420166.804623
       },
       "thread.pthread-tls-join": {
         "result": "PASS",
-        "time": 1796418465.814852
+        "time": 1796420166.804623
       },
       "signal.targeted-handler": {
         "result": "PASS",
-        "time": 1796418465.814852
+        "time": 1796420166.804623
       },
       "process.fork-exec": {
         "result": "PASS",
-        "time": 1796418465.814852
+        "time": 1796420166.804623
       },
       "objects.scm-tmpfs": {
         "result": "PASS",
-        "time": 1796418465.814852
+        "time": 1796420166.804623
       },
       "objects.scm-event": {
         "result": "PASS",
-        "time": 1796418465.814852
+        "time": 1796420166.804623
       },
       "objects.scm-epoll": {
         "result": "PASS",
-        "time": 1796418465.814852
+        "time": 1796420166.804623
       },
       "isolation.host-boundary": {
         "result": "PASS",
@@ -295,7 +295,7 @@
       },
       "devices.serial-pty": {
         "result": "PASS",
-        "time": 1796418465.814852
+        "time": 1796420166.804623
       },
       "devices.audio-duplex": {
         "result": "PASS",
@@ -307,56 +307,64 @@
       },
       "fs.directory-cookies": {
         "result": "PASS",
-        "time": 1796418465.814852
+        "time": 1796420166.804623
+      },
+      "fd.pipe-wake": {
+        "result": "PASS",
+        "time": 1796420166.804623
       }
     },
     "last_pass": {
-      "time": 1796418465.814852,
-      "finished_at": "2026-12-04T21:07:45+00:00",
-      "commit": "bb3c2bc094243e4aff7a7a82547ce03ef3ac0815",
-      "checks": 13
+      "time": 1796420166.804623,
+      "finished_at": "2026-12-04T21:36:06+00:00",
+      "commit": "0afb231eb8d1a3e2c4b1247ab2aed2d45b49cd87",
+      "checks": 14
     }
   },
   "macos-rosetta": {
     "checks": {
       "loader.static-pie": {
         "result": "PASS",
-        "time": 1796418604.835473
+        "time": 1796420476.471977
       },
       "loader.vdso": {
         "result": "PASS",
-        "time": 1796418604.835473
+        "time": 1796420476.471977
       },
       "memory.red-zone-x86-64": {
         "result": "PASS",
-        "time": 1796418604.835473
+        "time": 1796420476.471977
       },
       "rewrite.generated-code": {
         "result": "PASS",
-        "time": 1796418604.835473
+        "time": 1796420476.471977
       },
       "signal.cross-process-thread": {
         "result": "PASS",
-        "time": 1796418604.835473
+        "time": 1796420476.471977
       },
       "wine.eventlog": {
         "result": "PASS",
-        "time": 1796418604.835473
+        "time": 1796420476.471977
       },
       "fs.directory-cookies": {
         "result": "PASS",
-        "time": 1796418604.835473
+        "time": 1796420476.471977
       },
       "wine.cmd": {
         "result": "PASS",
-        "time": 1796418604.835473
+        "time": 1796420476.471977
+      },
+      "fd.pipe-wake": {
+        "result": "PASS",
+        "time": 1796420476.471977
       }
     },
     "last_pass": {
-      "time": 1796418604.835473,
-      "finished_at": "2026-12-04T21:10:04+00:00",
-      "commit": "bb3c2bc094243e4aff7a7a82547ce03ef3ac0815",
-      "checks": 8
+      "time": 1796420476.471977,
+      "finished_at": "2026-12-04T21:41:16+00:00",
+      "commit": "0afb231eb8d1a3e2c4b1247ab2aed2d45b49cd87",
+      "checks": 9
     }
   },
   "windows-crossover": {
