@@ -87,7 +87,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('elfrun', type=Path, help='VMIA universal Mach-O from build_rosetta_macos.sh')
     parser.add_argument('rootfs', type=Path, help='Alpine x86-64 rootfs with Wine installed')
-    parser.add_argument('--check', choices=('elf', 'proc', 'exec', 'wine', 'cmd', 'all'), default='all')
+    parser.add_argument('--check', choices=('elf', 'proc', 'exec', 'hosts', 'wine', 'cmd', 'all'), default='all')
     parser.add_argument('--vmia', type=Path, help='Run the Wine cold-start check through this VMIA CLI')
     args = parser.parse_args()
     rootfs = args.rootfs.resolve(strict=True)
@@ -120,6 +120,23 @@ def main():
         if output.splitlines()[-1:] != ['/vmia-exec-test/readlink']:
             raise AssertionError(f'execve chain returned {output!r}')
         print('Rosetta 2 execve updated /proc/self/exe and preserved PID, arguments and environment', flush=True)
+    if args.check in ('hosts', 'all'):
+        with tempfile.TemporaryDirectory(dir='/private/tmp', prefix='vmia-r2-hosts-') as state:
+            image = Path(state) / 'root'
+            subprocess.run(['/bin/cp', '-cR', str(rootfs), str(image)], check=True)
+            hosts = image / 'etc/hosts'
+            if hosts.parent.is_symlink():
+                raise AssertionError('the Alpine test image must have a directory at /etc')
+            hosts.unlink(missing_ok=True)
+            lookup = [runner, 'run', '--rootfs', str(image)]
+            for contents, expected in ((None, '10.0.2.15'), ('', '10.0.2.15'),
+                                       ('192.0.2.23 elfrun\n', '192.0.2.23')):
+                if contents is not None:
+                    hosts.write_text(contents)
+                output = run_guest(lookup, environment, '/bin/sh', '-c', 'getent hosts "$(hostname)"')
+                if output.split()[:1] != [expected]:
+                    raise AssertionError(f'getent with /etc/hosts {contents!r} returned {output!r}')
+        print('Rosetta 2 resolved its hostname with missing, empty and custom /etc/hosts', flush=True)
     if args.check in ('wine', 'all'):
         version = run_guest(command, environment, '/usr/bin/wine64', '--version')
         if not version.startswith('wine-'):

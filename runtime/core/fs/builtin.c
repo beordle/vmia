@@ -29,6 +29,18 @@ void kernel_builtin_set_process_info(KernelBuiltinMounts *vfs, const char *exe_p
     kernel_procfs_set_process(&vfs->proc, exe_path, argc, argv);
 }
 
+static int missing_or_empty_hosts(KernelFiles *files, const char *name) {
+    KernelPath path;
+    int error = kernel_path_resolve(files, KERNEL_AT_FDCWD, name, 0, &path);
+    if (error) return error == -LINUX_ENOENT;
+    KernelStat status;
+    const KernelMount *mount = path.mount;
+    error = mount->ops->stat ? mount->ops->stat(mount->fs, path.node, path.rest, 1, &status) : -LINUX_ENOSYS;
+    kernel_path_release(&path);
+    return error == -LINUX_ENOENT ||
+           (!error && kernel_dirent_type(status.mode) == KERNEL_DT_REG && status.size == 0);
+}
+
 int kernel_builtin_mount(KernelBuiltinMounts *vfs, KernelFiles *files) {
     const struct {
         unsigned flag;
@@ -46,13 +58,17 @@ int kernel_builtin_mount(KernelBuiltinMounts *vfs, KernelFiles *files) {
         if ((vfs->mount_flags & mounts[i].flag) && (mounts[i].fs != &vfs->shm || vfs->shm_mounted) &&
             !kernel_files_mount(files, mounts[i].prefix, mounts[i].ops, mounts[i].fs, (KernelFsNode){0}, 0))
             return -LINUX_ENOMEM;
-    if (vfs->mount_flags & KERNEL_BUILTIN_IDENTITY) {
+    if (vfs->mount_flags & (KERNEL_BUILTIN_IDENTITY | KERNEL_BUILTIN_DEFAULT_HOSTS)) {
         for (size_t i = 0; kernel_etc_identity_files[i]; ++i) {
+            const char *name = kernel_etc_identity_files[i];
             char prefix[64];
-            snprintf(prefix, sizeof(prefix), "/etc/%s", kernel_etc_identity_files[i]);
+            snprintf(prefix, sizeof(prefix), "/etc/%s", name);
+            if (!(vfs->mount_flags & KERNEL_BUILTIN_IDENTITY) &&
+                (strcmp(name, "hosts") || !missing_or_empty_hosts(files, prefix)))
+                continue;
             vfs->identity[i] = (KernelFileMount){.open = kernel_etc_identity_open,
                                                  .snapshot = kernel_etc_identity_snapshot,
-                                                 .source = (void *)kernel_etc_identity_files[i]};
+                                                 .source = (void *)name};
             if (!kernel_files_mount(files, prefix, &kernel_filemount_ops, &vfs->identity[i], (KernelFsNode){0},
                                     KERNEL_MOUNT_READ_ONLY))
                 return -LINUX_ENOMEM;
