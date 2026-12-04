@@ -907,6 +907,7 @@ const KernelSnapshotFileKind host_file_snapshot_kinds[2] = {
 
 const KernelFileOps host_file_ops = {
     .scope = KSCOPE_DESCRIPTION,
+    .waits = 1,
     .snapshot = file_snapshot,
     .read = file_read,
     .write = file_write,

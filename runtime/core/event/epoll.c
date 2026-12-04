@@ -540,7 +540,7 @@ int64_t kernel_timerfd_gettime_guest(GuestFdTable *files, const GuestMemory *mem
 
 typedef struct EpollWatch {
     struct EpollWatch *next;
-    const GuestFileDescription *file;
+    GuestFileDescription *file;
     int fd;
     GuestFdEvent event;
     int armed;
@@ -1001,7 +1001,7 @@ int64_t kernel_epoll_ctl(KernelEpollRegistry *reg, int epfd, int op, int fd, Gue
     if (ep_res->kind != GUEST_FILE_KERNEL || ep_res->ops != &epoll_ops) return -LINUX_EINVAL;
     if (epfd == fd) return -LINUX_EINVAL;
 
-    const GuestFileDescription *target_file = guest_fd_file(reg->files, fd);
+    GuestFileDescription *target_file = guest_fd_file(reg->files, fd);
     if (!target_file) return -LINUX_EBADF;
     GuestFdResource target_res = *guest_file_resource(target_file);
 
@@ -1214,22 +1214,41 @@ static void unsubscribe_all(SubscribedWaiter *subs, size_t count) {
     }
 }
 
-// Holds the open file at `fd` for a wait on its host resource and adds that to `natives`, when
+// Holds the open file description for a wait on its host resource and adds that to `natives`, when
 // the host can sleep on it (KernelHostPollOps.wait_native). A socket waits for what its host
 // handle needs (guest_socket_wait_events).
-static void hold_native(KernelEpollRegistry *reg, int fd, GuestFdResource res, uint32_t events,
+static void hold_native(KernelEpollRegistry *reg, GuestFileDescription *file, GuestFdResource res, uint32_t events,
                         SubscribedWaiter *subs, size_t *nsubs, KernelHostWait *natives, size_t *nnatives) {
-    if (!reg->host_poll.wait_native || res.kind == GUEST_FILE_KERNEL) return;
+    if (!file || !reg->host_poll.wait_native || res.kind == GUEST_FILE_KERNEL) return;
     uintptr_t sock = 0;
     if (reg->host_poll.is_host_socket && reg->host_poll.is_host_socket(res, &sock)) return;
-    subs[*nsubs] = (SubscribedWaiter){.ref = guest_fd_acquire(reg->files, fd)};
-    if (!subs[*nsubs].ref) return;
-    ++*nsubs;
+    subs[(*nsubs)++] = (SubscribedWaiter){.ref = guest_file_retain(file)};
     if (guest_socket_resource(res)) events = guest_socket_wait_events(res, events);
-    natives[(*nnatives)++] = (KernelHostWait){.resource = res, .events = events};
+    natives[(*nnatives)++] = (KernelHostWait){.resource = res, .file = file,
+                                            .events = events, .ready = UINT32_MAX};
 }
 
 #ifndef _WIN32
+// The host's completed poll is a readiness snapshot for the same set of
+// level-triggered watches. Match it against the live watches again after sleep,
+// when epoll_ctl and descriptor changes can no longer race with the walk.
+static size_t collect_waited_events(const KernelEpoll *ep, const KernelHostWait *waits, size_t count,
+                                    GuestFdEvent *events, size_t capacity) {
+    if (ep->shared || count != ep->watch_count) return 0;
+    const uint32_t level_flags = GUEST_EVENT_IN | GUEST_EVENT_OUT | GUEST_EVENT_ERR | GUEST_EVENT_HUP;
+    size_t index = 0, used = 0;
+    for (const EpollWatch *w = ep->watches; w; w = w->next, ++index) {
+        const KernelHostWait *wait = &waits[index];
+        if (!w->armed || w->file != wait->file || w->event.flags != wait->events ||
+            (w->event.flags & ~level_flags) || wait->ready == UINT32_MAX)
+            return 0;
+        uint32_t ready = wait->ready & w->event.flags;
+        if (ready && used < capacity)
+            events[used++] = (GuestFdEvent){.flags = ready, .data = w->event.data};
+    }
+    return used;
+}
+
 // The references a sleeping epoll_wait or poll holds (its descriptions in `subs`, and the epoll's
 // own), listed while its thread sleeps without the process's locks: a host fork in that time
 // copies them into the child, where the thread that would give them back does not run
@@ -1256,7 +1275,7 @@ void kernel_epoll_forked(void) {
 // `deadline_ns`, and on the host resources in `natives` through KernelHostPollOps.wait_native.
 // Without it, `has_native` (host resources are watched) caps the sleep at 5 ms. `subs` and `ep`
 // are the references the sleep holds (SleepHolds).
-static void sleep_on(KernelEpollRegistry *reg, KernelThreadBlocker *blocker, const KernelHostWait *natives,
+static void sleep_on(KernelEpollRegistry *reg, KernelThreadBlocker *blocker, KernelHostWait *natives,
                      size_t nnatives, int has_native, int64_t deadline_ns, SubscribedWaiter *subs, size_t nsubs,
                      GuestFileDescription *ep) {
     SleepHolds holds = {sleeping_holds, subs, nsubs, ep};
@@ -1595,7 +1614,7 @@ int64_t kernel_epoll_wait(KernelEpollRegistry *reg, int epfd, GuestFdEvent *even
             if (!w->armed) continue;
             GuestFdResource res = *guest_file_resource(w->file);
             uint32_t wait_events = edge_wait_events(w, res, &suppressed_host);
-            if (wait_events) hold_native(reg, w->fd, res, wait_events, subs, &nsubs, natives, &nnatives);
+            if (wait_events) hold_native(reg, w->file, res, wait_events, subs, &nsubs, natives, &nnatives);
             if (res.kind == GUEST_FILE_KERNEL && res.ops && res.ops->wait_queue) {
                 KernelWaiterQueue *q_rd = res.ops->wait_queue(res.metadata, 0);
                 KernelWaiterQueue *q_wr = res.ops->wait_queue(res.metadata, 1);
@@ -1701,11 +1720,16 @@ int64_t kernel_epoll_wait(KernelEpollRegistry *reg, int epfd, GuestFdEvent *even
 #else
         sleep_on(reg, &blocker, natives, nnatives, has_other_native || host_sock_count > 0, effective_deadline_ns,
                  subs, nsubs, ep_ref);
+        count = collect_waited_events(ep, natives, nnatives, events, capacity);
 #endif
 
         unsubscribe_all(subs, nsubs);
         if (subs != stack_subs) free(subs);
         if (natives != stack_natives) free(natives);
+        if (count) {
+            result = (int64_t)count;
+            break;
+        }
     }
 
     kernel_blocker_destroy(&blocker);
@@ -1789,7 +1813,8 @@ int64_t kernel_poll_fds(KernelEpollRegistry *reg, GuestPollFd *fds, size_t count
         for (size_t i = 0; i < count; ++i) {
             if (fds[i].fd < 0) continue;
             const GuestFdResource *res = guest_fd_get(reg->files, fds[i].fd);
-            if (res) hold_native(reg, fds[i].fd, *res, fds[i].events, subs, &nsubs, natives, &nnatives);
+            if (res) hold_native(reg, guest_fd_file(reg->files, fds[i].fd), *res, fds[i].events,
+                                 subs, &nsubs, natives, &nnatives);
             if (!res || !res->ops || !res->ops->wait_queue) continue;
             KernelWaiterQueue *q_rd = res->ops->wait_queue(res->metadata, 0);
             KernelWaiterQueue *q_wr = res->ops->wait_queue(res->metadata, 1);

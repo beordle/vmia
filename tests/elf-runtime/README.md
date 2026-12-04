@@ -42,6 +42,8 @@ python3 tests/elf-runtime/baseline.py work/platform-results \
 
 `signal.cross-process-thread` 检查同进程和跨进程的线程定向信号、无效目标以及回收后的线程 ID。`fs.directory-cookies` 在多批目录项之间前后定位，检查小缓冲区读取、`dup` 共享偏移、目录末尾和回绕。
 
+`fd.pipe-wake` 用父子进程复现 wineserver 的请求和回复模式。服务端用 epoll 等请求，客户端阻塞读取回复。用例也检查关闭原登记 FD 后仍能通过其副本读取、写端关闭后的 EOF，以及其他线程添加已可读的管道时能唤醒 epoll。
+
 Rosetta 的基线可用 `--wine-rootfs ~/.vmia/images/alpine-x64 --vmia ./vmia` 加跑 `wine.cmd` 和 `wine.eventlog`。两项各自从空 Wine 前缀启动。`wine.cmd` 校验 `wine64 cmd.exe /c ver` 的版本输出并记录耗时。`wine.eventlog` 校验服务启动应答和 `RUNNING` 状态。
 
 Wine 9.17 的冷启动采样可给 `./vmia run` 加 `-e WINEDEBUG=+timestamp,+wineboot,+setupapi,+service,+process`。用 `DefaultInstall` 入口到下一次 `Wow64Install` 启动的间隔计量安装阶段，用首尾 `install_fake_dll` 日志计量 DLL 子阶段。一次优化前采样中，两段分别为 16.84 秒和 7.17 秒。安装进程在对应窗口内累计花了 9.14 秒和 3.26 秒读取 wineserver 管道，普通文件的慢读取分别约 0.41 秒和 0.32 秒。

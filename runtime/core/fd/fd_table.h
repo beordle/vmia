@@ -49,9 +49,8 @@ typedef struct KernelFileOps {
     // Run the file's operation for scalar I/O with a byte count of zero.
     uint8_t check_empty_read : 1;
     uint8_t check_empty_write : 1;
-    // Nonzero: read and write wait themselves where the open file is blocking (an AF_UNIX
-    // socket's, with SO_RCVTIMEO and SO_SNDTIMEO): their -EAGAIN is final, and
-    // kernel_file_read and kernel_file_write do not wait again.
+    // Nonzero: read and write use their own open-file flags and handle blocking.
+    // kernel_file_read and kernel_file_write pass no extra flags and return -EAGAIN as given.
     uint8_t waits;
     // Snapshots (core/snapshot/snapshot.h): records the object so that a restore can make it again, first
     // its kind's id (KERNEL_SNAPSHOT_FILE_*) and then what that kind's restore reads. Returns 0 or
