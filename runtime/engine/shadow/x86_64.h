@@ -248,8 +248,9 @@ typedef struct {
     // Heap memory of the engine's records: blocks, links and watched pages. The lookup table and
     // the block buckets (X86ShadowHost.allocate_tables) are a fixed X86_TABLE_SIZE * 16 bytes on top.
     uint64_t metadata_bytes;
-    // Calls of the engine's lookup from its own code (system calls, traps, misses), and of those
-    // the misses of translated code's inline probes (x86_64_shadow_dispatch_indirect).
+    // Calls of the engine's locked lookup from its own code (traps, misses, and system calls whose
+    // way back the lookup table did not have: continue_unlocked counts nothing), and of those the
+    // misses of translated code's inline probes (x86_64_shadow_dispatch_indirect).
     uint64_t lookups;
     uint64_t indirect_misses;
     // How often the banks were full, and emptied for reuse.

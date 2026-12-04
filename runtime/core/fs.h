@@ -182,6 +182,8 @@ typedef struct KernelMount {
     // Who `root` is (KernelNodeId), once path resolution asked (has_root_id).
     KernelNodeId root_id;
     int has_root_id;
+    // strlen(prefix): a walk compares only a path of this length with the prefix.
+    uint32_t prefix_length;
 } KernelMount;
 
 struct KernelDentry;
@@ -207,6 +209,9 @@ typedef struct KernelFiles {
     uint32_t umask;
     // The generation of the instance's mount namespace this table last took in (kernel_files_sync).
     uint32_t space_seen;
+    // Bit (n % 64) is set when a mount's prefix is (or was) n bytes long: a walk looks for a
+    // mount at a path only when its bit is set (one test per component, core/fs.c).
+    uint64_t prefix_lengths;
     // Drop and retake the process locks around a call that blocks in the host.
     const KernelBlockHooks *block;
 } KernelFiles;

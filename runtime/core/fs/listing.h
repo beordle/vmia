@@ -1,0 +1,53 @@
+#ifndef ELF_RUNTIME_CORE_FS_LISTING_H
+#define ELF_RUNTIME_CORE_FS_LISTING_H
+
+// A host directory's listing as getdents64 and lseek show it to the guest, the part every host
+// shares (refactor/18-path-resolution.md, "列目录"). core/ owns the listing: a batch buffer of
+// linux_dirent64 records the host filled, the position the guest is at (d_off, what telldir and
+// lseek(fd, 0, SEEK_CUR) say), seeking and rewinding, and handing whole records to the guest's
+// buffer however small it is. A host provides one primitive that reads the next batch of entries
+// and one that moves its own listing to a position:
+//
+//   Linux    getdents64 into the batch, as it is (the records are already Linux's, d_off the
+//            host file system's cookies), and lseek on the directory's descriptor
+//   macOS    readdir records, with telldir's cookie as d_off, and seekdir
+//   Windows  NtQueryDirectoryFile batches (FileIdBothDirectoryInformation), "." and ".." and
+//            then the host's entries numbered from 1 as d_off; a seek restarts the query and
+//            skips as many
+//
+// d_off of a record is the cookie of the position after it: seeking there continues with the
+// next record, as on Linux. Cookie 0 is the start.
+
+#include <stddef.h>
+#include <stdint.h>
+
+typedef struct {
+    // Reads the next entries of the directory into `buffer` (`cap` bytes) as linux_dirent64
+    // records (kernel_dirent64, core/fs/kernfs.h), whole records only; an entry that does not fit
+    // waits for the next read. Returns the bytes written, 0 at the end, or a negative Linux errno
+    // (-LINUX_EINVAL when not even one record fits).
+    int64_t (*read)(void *object, void *buffer, size_t cap);
+    // Moves the listing to `cookie`, a d_off this listing gave out, or 0 for its start.
+    int (*seek)(void *object, int64_t cookie);
+} KernelListingSource;
+
+enum { KERNEL_LISTING_BATCH = 8192 };
+
+typedef struct {
+    unsigned char *batch; // KERNEL_LISTING_BATCH bytes, at the first read
+    size_t length;        // bytes of records in batch
+    size_t cursor;        // the first record not given out yet
+    int64_t position;     // d_off of the last record given out; 0 at the start
+} KernelListing;
+
+// getdents64: whole records, as many as fit in `buffer`, from the batch and else from the host.
+// Returns bytes, 0 at the end, or a negative errno (-LINUX_EINVAL when the first does not fit).
+int64_t kernel_listing_read(KernelListing *listing, const KernelListingSource *source, void *object, void *buffer,
+                            size_t cap);
+// lseek on the directory: SEEK_SET to a cookie, SEEK_CUR relative to the position (0: telldir).
+// Returns the new position or a negative errno.
+int64_t kernel_listing_seek(KernelListing *listing, const KernelListingSource *source, void *object, int64_t offset,
+                            int whence);
+void kernel_listing_release(KernelListing *listing);
+
+#endif

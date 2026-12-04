@@ -520,6 +520,121 @@ static void check_filesystem(void) {
     report("dotdot-root", chdir("/../..") == 0 && getcwd(cwd, sizeof(cwd)) && !strcmp(cwd, "/"), ".. above /");
 }
 
+// A directory's listing (runtime/core/fs/listing.h): getdents64 into a buffer that holds two
+// records, d_off and lseek(SEEK_CUR) agreeing, telldir and seekdir, rewinddir, and a directory
+// that changes while it is read (POSIX: every name neither made nor removed meanwhile comes
+// exactly once).
+enum { LISTED = 300 };
+
+// Names "eNNN" seen in getdents64 records: counts per number in seen[], the others in *other.
+static int count_records(const char *buffer, long length, int seen[LISTED + 100], int *other, int64_t *last_off) {
+    for (long at = 0; at < length;) {
+        struct linux_dirent64 {
+            uint64_t ino;
+            int64_t off;
+            unsigned short reclen;
+            unsigned char type;
+            char name[];
+        } const *record = (const void *)(buffer + at);
+        if (record->reclen < 20 || at + record->reclen > length) return 0;
+        int number;
+        if (sscanf(record->name, "e%d", &number) == 1 && number >= 0 && number < LISTED + 100) ++seen[number];
+        else ++*other;
+        *last_off = record->off;
+        at += record->reclen;
+    }
+    return 1;
+}
+
+static void check_listing(void) {
+    char base[] = "/tmp/smoke-list.XXXXXX", path[64];
+    report("list-mkdtemp", mkdtemp(base) != NULL, "mkdtemp below /tmp");
+    int made = 1;
+    for (int number = 0; number < LISTED && made; ++number) {
+        snprintf(path, sizeof(path), "%s/e%03d", base, number);
+        int fd = open(path, O_WRONLY | O_CREAT, 0600);
+        made = fd >= 0 && close(fd) == 0;
+    }
+    report("list-make", made, "making the files");
+
+    // getdents64 two records at a time; d_off of the last record is where lseek says it is.
+    int directory = open(base, O_RDONLY | O_DIRECTORY);
+    int seen[LISTED + 100] = {0}, other = 0, calls = 0, positions = 1;
+    char small[64];
+    long length;
+    int64_t last = 0;
+    while ((length = syscall(SYS_getdents64, directory, small, sizeof(small))) > 0 && calls < 10000) {
+        ++calls;
+        if (!count_records(small, length, seen, &other, &last)) break;
+        positions &= lseek(directory, 0, SEEK_CUR) == last;
+    }
+    int once = 1;
+    for (int number = 0; number < LISTED; ++number) once &= seen[number] == 1;
+    report("list-small-buffer", length == 0 && once && other == 2, "every name once, with . and ..");
+    report("list-position", positions && calls > LISTED / 3, "lseek(SEEK_CUR) is the last record's d_off");
+    errno = 0;
+    report("list-too-small", lseek(directory, 0, SEEK_SET) == 0 &&
+                                 syscall(SYS_getdents64, directory, small, 8) == -1 && errno == EINVAL,
+           "expected EINVAL for a buffer without room for a record");
+    close(directory);
+
+    // telldir and seekdir: the entry after a position comes again after seeking back to it.
+    DIR *stream = opendir(base);
+    struct dirent *entry = NULL;
+    for (int index = 0; stream && index < 150 && (entry = readdir(stream)); ++index) {
+    }
+    long middle = stream ? telldir(stream) : -1;
+    char after[256] = "";
+    if (stream && (entry = readdir(stream))) snprintf(after, sizeof(after), "%s", entry->d_name);
+    int rest = 0;
+    while (stream && readdir(stream)) ++rest;
+    if (stream) seekdir(stream, middle);
+    entry = stream ? readdir(stream) : NULL;
+    report("list-seekdir", *after && entry && !strcmp(entry->d_name, after) && rest == LISTED + 2 - 151,
+           "the entry after telldir's position");
+    int again = 0;
+    if (stream) rewinddir(stream);
+    while (stream && readdir(stream)) ++again;
+    report("list-rewinddir", again == LISTED + 2, "everything again after rewinddir");
+
+    // Changes while the listing is read: 20 names made, the 10 last-numbered removed (which may
+    // or may not come), and every other name exactly once.
+    if (stream) rewinddir(stream);
+    memset(seen, 0, sizeof(seen));
+    for (int index = 0; stream && index < 50 && (entry = readdir(stream)); ++index) {
+        int number;
+        if (sscanf(entry->d_name, "e%d", &number) == 1 && number >= 0 && number < LISTED + 100) ++seen[number];
+    }
+    for (int number = LISTED; number < LISTED + 20; ++number) {
+        snprintf(path, sizeof(path), "%s/e%03d", base, number);
+        int fd = open(path, O_WRONLY | O_CREAT, 0600);
+        if (fd >= 0) close(fd);
+    }
+    for (int number = LISTED - 10; number < LISTED; ++number) {
+        snprintf(path, sizeof(path), "%s/e%03d", base, number);
+        unlink(path);
+    }
+    while (stream && (entry = readdir(stream))) {
+        int number;
+        if (sscanf(entry->d_name, "e%d", &number) == 1 && number >= 0 && number < LISTED + 100) ++seen[number];
+    }
+    once = 1;
+    for (int number = 0; number < LISTED + 20; ++number)
+        once &= number < LISTED - 10 ? seen[number] == 1 : seen[number] <= 1;
+    report("list-changing", once, "a name neither made nor removed came twice or not at all");
+    again = 0;
+    if (stream) rewinddir(stream);
+    while (stream && readdir(stream)) ++again;
+    report("list-rewind-new", again == LISTED + 2 + 20 - 10, "rewinddir shows the names made since");
+    if (stream) closedir(stream);
+
+    for (int number = 0; number < LISTED + 20; ++number) {
+        snprintf(path, sizeof(path), "%s/e%03d", base, number);
+        unlink(path);
+    }
+    report("list-cleanup", rmdir(base) == 0, "removing the directory");
+}
+
 // The older and vectored file calls, made directly: utime, utimes, futimesat, the old getdents, preadv,
 // pwritev, preadv2, pwritev2 and fchmodat2.
 #ifndef SYS_fchmodat2
@@ -3143,6 +3258,7 @@ int main(int argc, char **argv) {
     check_files();
     check_filesystem();
     check_old_file_calls();
+    check_listing();
     check_time();
     check_process();
     check_threads();

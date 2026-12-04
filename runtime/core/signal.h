@@ -84,9 +84,12 @@ typedef struct {
 // post; takers take turns among themselves (never in a signal handler).
 typedef struct {
     // The signals pending, by bit: in `slot` (set), or queued in `extra` (queued). A bit may stay
-    // set a moment after its signal is taken, never clear while it is pending.
+    // set a moment after its signal is taken, never clear while it is pending, except for a
+    // moment inside a taker's turn.
     _Atomic uint64_t set, queued;
     _Atomic uint64_t order;
+    // Odd while a taker has its turn; each turn adds two. A taker that finds nothing it wants
+    // pending, with no turn begun or ended meanwhile, returns without a turn.
     _Atomic uint32_t taking;
     KernelSignalEntry slot[64];                         // by signal number minus one
     KernelSignalEntry extra[KERNEL_SIGNAL_QUEUE_EXTRA]; // real-time signals behind their slot's

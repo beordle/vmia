@@ -165,8 +165,14 @@ static void refresh(KernelSignalQueue *queue, unsigned signo) {
 }
 
 int kernel_signal_queue_take(KernelSignalQueue *queue, uint64_t wanted, LinuxSignalfdSiginfo *out) {
-    uint32_t idle = 0;
-    while (!atomic_compare_exchange_weak(&queue->taking, &idle, 1)) idle = 0;
+    // Nearly always nothing is pending: a look without a turn (the bits read between two equal,
+    // even turn counts are not in the middle of a taker's refresh; every access sequentially
+    // consistent, which on x86-64 and arm64 loads cost nothing more).
+    uint32_t turn = atomic_load(&queue->taking);
+    if (!(turn & 1) && !(kernel_signal_queue_pending(queue) & wanted) && atomic_load(&queue->taking) == turn)
+        return 0;
+    uint32_t idle = turn & ~1u;
+    while (!atomic_compare_exchange_weak(&queue->taking, &idle, idle | 1)) idle &= ~1u;
     int signal = 0;
     uint64_t ready;
     while (!signal && (ready = kernel_signal_queue_pending(queue) & wanted)) {
@@ -179,7 +185,7 @@ int kernel_signal_queue_take(KernelSignalQueue *queue, uint64_t wanted, LinuxSig
         }
         refresh(queue, signo);
     }
-    atomic_store(&queue->taking, 0);
+    atomic_store(&queue->taking, idle + 2);
     return signal;
 }
 
