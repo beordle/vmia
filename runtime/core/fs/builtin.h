@@ -21,6 +21,8 @@ enum {
     // /etc/hosts, /etc/hostname and /etc/resolv.conf are the guest's network identity
     // (core/net/identity.h), mounted over the root file system's, as a container runtime does.
     KERNEL_BUILTIN_IDENTITY = 1u << 5,
+    // Use the guest's generated /etc/hosts when the image omits it or leaves an empty placeholder.
+    KERNEL_BUILTIN_DEFAULT_HOSTS = 1u << 6,
 };
 
 typedef struct {

@@ -525,7 +525,9 @@ static const char *init_files(const char *root_path, int writable) {
         (dir_fs_init(&root, root_path, &kernel_block_hooks) ||
          !kernel_files_mount(&files, "/", &dir_fs_ops, &root, dir_fs_root(&root), mount_flags)))
         return "cannot mount the Linux root directory";
-    kernel_builtin_init(&builtin, GUEST_X86_64, KERNEL_BUILTIN_PROC | KERNEL_BUILTIN_DEV | KERNEL_BUILTIN_SYS,
+    unsigned builtins = KERNEL_BUILTIN_PROC | KERNEL_BUILTIN_DEV | KERNEL_BUILTIN_SYS;
+    if (root_path && *root_path) builtins |= KERNEL_BUILTIN_DEFAULT_HOSTS;
+    kernel_builtin_init(&builtin, GUEST_X86_64, builtins,
                         &memory, &descriptors, random_bytes, process_id, parent_id);
     if (kernel_builtin_mount(&builtin, &files)) return "cannot mount the kernel file systems";
     for (int fd = STDIN_FILENO; fd <= STDERR_FILENO; ++fd) {
