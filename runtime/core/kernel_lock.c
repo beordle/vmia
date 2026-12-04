@@ -4,6 +4,7 @@
 #include <stdlib.h>
 
 #include "exec_hooks.h"
+#include "sys_process.h"
 #include "task.h"
 
 void kernel_locks_init(KernelLocks *locks, KernelLocksMode mode) {
@@ -119,6 +120,7 @@ void kernel_lock_release(KernelTask *task) {
 // of its end once it holds them again.
 void kernel_block_begin(KernelTask *task) {
     if (!task || task->block_depth++) return;
+    kernel_task_sleeping(task, 1);
     unsigned held = task->locks_held;
     task->locks_slept = held;
     if (!held) return;
@@ -129,6 +131,7 @@ void kernel_block_begin(KernelTask *task) {
 
 void kernel_block_end(KernelTask *task) {
     if (!task || !task->block_depth || --task->block_depth) return;
+    kernel_task_sleeping(task, 0);
     unsigned slept = task->locks_slept;
     task->locks_slept = 0;
     if (!slept) return;
