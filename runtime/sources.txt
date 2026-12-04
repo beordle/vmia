@@ -3,6 +3,16 @@
 #
 # A line "include DIR" adds DIR to the include path of every build that uses
 # the section. Host sections use it to select host_sync_host.h (core/host_sync.h).
+#
+# A line "target NAME: SECTION..." names what one program (or one set of tests) builds: build
+# scripts ask for targets (runtime_target_sources), and say how to compile, the manifest what.
+
+target linux-x86_64-worker: core host-linux abi-x86_64 arch-x86_64 shadow-x86_64 linux-x86_64
+target win32-x86_64-worker: core host-win32 abi-x86_64 arch-x86_64 shadow-x86_64 windows-common windows-x64
+target win32-aarch64-worker: core host-win32 abi-aarch64 arch-aarch64 windows-common windows-arm64
+target darwin-worker: core core-macos host-darwin abi-aarch64 arch-aarch64 macos-worker
+target darwin-launcher: core host-darwin macos-launcher
+target darwin-cli: host-darwin macos-cli
 
 [core]
 core/elf.c

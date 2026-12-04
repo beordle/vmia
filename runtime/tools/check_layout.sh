@@ -10,7 +10,7 @@
 #      included path, or <header>). What it does not list fails, and so does a line that no longer
 #      breaks a rule: the list only shrinks;
 #   4. every *.c, *.S and *.m under runtime/ (but tools/) is in a section of sources.txt, and every
-#      path sources.txt lists exists;
+#      path sources.txt lists exists, and so does every section a target names;
 #   5. runtime/ has only the directories layout_rules.txt names ("top"), and the repository holds
 #      no ELF, Mach-O or PE executable (nor would `git add -A` add one).
 #
@@ -132,6 +132,17 @@ while read -r path; do
     printf 'check_layout: %s is in no section of sources.txt\n' "$path" >&2
     status=1
 done <"$tmp/unlisted"
+awk '
+    /^\[/ { sections[substr($1, 2, length($1) - 2)] = 1 }
+    $1 == "target" { name = $2; sub(/:$/, "", name); for (i = 3; i <= NF; i++) used[$i] = name }
+    END {
+        for (s in used) if (!(s in sections)) {
+            printf "check_layout: sources.txt: target %s names no section [%s]\n", used[s], s > "/dev/stderr"
+            bad = 1
+        }
+        exit bad
+    }
+' sources.txt || status=1
 while read -r path; do
     if [ ! -f "$path" ]; then
         printf 'check_layout: sources.txt lists %s, which does not exist\n' "$path" >&2
