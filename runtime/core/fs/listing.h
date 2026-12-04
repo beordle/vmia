@@ -18,6 +18,8 @@
 // d_off of a record is the cookie of the position after it: seeking there continues with the
 // next record, as on Linux. Cookie 0 is the start.
 
+#include "../fs.h"
+
 #include <stddef.h>
 #include <stdint.h>
 
@@ -49,5 +51,15 @@ int64_t kernel_listing_read(KernelListing *listing, const KernelListingSource *s
 int64_t kernel_listing_seek(KernelListing *listing, const KernelListingSource *source, void *object, int64_t offset,
                             int whence);
 void kernel_listing_release(KernelListing *listing);
+
+// Every name in directory `dir` of a file system, as a reader of it sees them: the directory opened
+// (KernelFsOps.open of "" with O_DIRECTORY) and read to its end with getdents, "." and ".." left
+// out. `each` is given each name with its d_ino and d_type; a nonzero return stops the listing and
+// is what this returns. Returns 0, or a negative errno from the file system.
+int kernel_fs_list(const KernelFsOps *ops, void *fs, KernelFsNode dir,
+                   int (*each)(void *context, const char *name, uint64_t ino, uint8_t type), void *context);
+// The same for `directory`, an open directory, read from where it is.
+int kernel_fs_list_open(const GuestFdResource *directory,
+                        int (*each)(void *context, const char *name, uint64_t ino, uint8_t type), void *context);
 
 #endif
