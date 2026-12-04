@@ -1,0 +1,102 @@
+# macOS GUI end-to-end checks
+
+Run from the repository root on an Apple Silicon Mac with a logged-in desktop session. The test driver uses macOS Accessibility to locate test windows and posts native mouse and keyboard events. Leave the input devices idle while the tests run. Use two connected displays for the cross-display test. Enable Accessibility and event posting for the process running the driver, and allow access to window names through macOS screen recording permissions if the windows cannot be located.
+
+Python 3.11 or later, the Xcode command line tools, a signed VMIA build, and an Alpine ARM64 image with GTK 3 and Chromium are required. The default image is the locally registered `alpine-chromium`. The suite runs the image directly through VMIA. First use may download the GTK build tools and Thunar inside disposable Alpine layers. `--image` accepts another compatible image or rootfs, and `--gtk-fixture` accepts an existing Alpine build of `gtk_fixture.c`.
+
+```sh
+python3 tests/gui/e2e/run.py
+python3 tests/gui/e2e/run.py --vmia ./dist/vmia roundtrip resize
+python3 tests/gui/e2e/run.py --resize-trials 5 --resize-wire-debug resize
+python3 tests/gui/e2e/run.py --resize-corner --resize-live --resize-trials 3 resize
+python3 tests/gui/e2e/run.py --perf --resize-corner --resize-live --resize-trials 3 resize
+```
+
+| Case | Pass condition |
+| --- | --- |
+| `roundtrip` | GTK → Finder → GTK completes. All directory names and file hashes match the original 32 MiB fixture, including empty directories. |
+| `resize` | A rapid back-and-forth Chromium resize changes both the Cocoa window and Chromium viewport. The final configure is submitted to Core Animation with the window fully covered. |
+| `displays` | A GTK window moves to a second display and receives Wayland output enter and leave events. |
+| `menu` | A right-click opens a GTK popup and selecting its item executes the action. |
+| `close` | The Cocoa close shortcut opens the GTK save confirmation. Cancel keeps the parent open. Save persists the fixture and closes the app. |
+| `clipboard` | Finder ⌘C and a paste in Thunar copy the complete directory and preserve the original. |
+
+The suite prints the directory containing its logs and fixtures. `--work` sets that directory. Each case uses only its own test windows. Desktop tests temporarily change the focused window and the clipboard. A test fails when an expected result is absent or the desktop interrupts the gesture.
+
+The resize case loads a loopback HTTP page that reports its viewport size. It measures the time from mouse release to the first fully covering submission and splits it into the host queue, Wayland configure and acknowledgment, buffer commit, pixel copy, and Core Animation submission. It also reports the peak uncovered area, live configures, completed resize frames during the drag, and whether an earlier resize was outstanding at release. `--resize-live` verifies the size change in the Cocoa window before mouse-up. The optional wire log measures the interval from Chromium dispatching the configure to sending its acknowledgment, and subtracts it from the host configure-to-ack interval to show the time spent outside that interval. `--perf` preserves the VMIA timeline in `chromium.perf.jsonl`.
+
+The companion Cocoa test checks duplicate basenames, no-overwrite publication, interrupted file copies, and a paste reader that closes before staging.
+
+```sh
+xcrun clang -Wall -Wextra -Werror -fobjc-arc -framework Cocoa \
+  tests/gui/cocoa_file_drop.m runtime/gui/cocoa/file_drop.m runtime/gui/cocoa/file_copy.c \
+  -o /tmp/vmia-cocoa-file-drop
+/tmp/vmia-cocoa-file-drop
+```
+
+## Qt Quick GPU benchmark
+
+Build the optional renderer on Apple Silicon with Xcode, `uv`, Ninja, `pkg-config`, and the ANGLE and libepoxy frameworks from UTM. The test rootfs needs the Alpine `qt6-qtwayland` package, Mesa with `virpipe`, and `/usr/lib/qt6/bin/qmlscene`.
+
+```sh
+sh runtime/build_macos_gpu.sh work/qt-gpu-support /Applications/UTM.app
+sh runtime/build_macos_app.sh work/qt-gpu/VMIA.app "$alpine_rootfs" work/qt-gpu-support
+python3 tests/gui/e2e/qt_quick_gpu.py work/qt-gpu/VMIA.app work/qt-gpu/results --trials 3
+python3 tests/gui/e2e/qt_quick_gpu.py work/qt-gpu/VMIA.app work/qt-gpu/metal --mode gpu --metal-trace
+```
+
+Use `VMIA.app/Contents/MacOS/vmia shell --gpu COMMAND` to launch a guest with VirGL and ANGLE Metal. The builder installs and signs the renderer and its frameworks in the app. The app opens the bundled rootfs in place and runs the bundled worker and renderer directly.
+
+The benchmark runs one animated Qt Quick scene in both modes. It checks the bundled process paths, the selected renderer, and the absence of a materialized runtime and rootfs in the temporary state directory. It records intervals between Core Animation layer submissions and CPU time summed across the VMIA process tree. CPU percentages use one fully occupied core as 100%. The separate Metal recording does not enter the performance comparison.
+
+### Direct IOSurface presentation
+
+Build the ARM64 Mesa variant in Docker and include it alongside the optional GPU renderer. The bundle keeps the two GPU modes independently selectable.
+
+```sh
+sh runtime/build_macos_gpu.sh work/qt-gpu-support /Applications/UTM.app
+sh runtime/build_macos_iosurface_mesa.sh work/qt-iosurface-mesa
+sh runtime/build_macos_app.sh work/qt-iosurface/VMIA.app "$alpine_rootfs" \
+  work/qt-gpu-support work/qt-iosurface-mesa
+python3 tests/gui/e2e/qt_quick_gpu.py work/qt-iosurface/VMIA.app work/qt-iosurface/results \
+  --mode compare-direct --trials 3
+```
+
+`shell --gpu-direct` selects the packaged driver. On eligible full-frame Qt Quick swaps, VirGL renders directly into an IOSurface-backed Metal texture. The renderer passes its Mach right to Cocoa. Mesa retires the render target after handing it off so the next frame cannot overwrite a surface that Core Animation still owns. The benchmark rejects any measured frame that used the pixel-copy path in direct mode.
+
+### VirGL hotplug
+
+```sh
+python3 tests/gui/e2e/qt_quick_hotplug.py work/qt-iosurface/VMIA.app work/qt-iosurface/hotplug
+python3 tests/gui/e2e/qt_quick_hotplug.py work/qt-iosurface/VMIA.app work/qt-iosurface/hotplug --direct
+```
+
+The test passes one end of a connected Unix datagram socket to `shell --gpu [--gpu-control-fd FD]`. The control endpoint accepts `status`, `detach` and `attach` as individual datagrams. A successful request replies with `ok attached GENERATION` or `ok absent GENERATION`. Invalid transitions reply with `error MESSAGE`.
+
+The test checks for Metal-backed Qt Quick frames, removes the renderer, and waits for the old Qt process to report a vtest transport error and exit. Current Mesa virpipe can abort or crash on that error. The test keeps an old socket across reattachment to verify it stays disconnected, then runs the same animation in a new Qt process in the same VMIA session. The second scene exits after 90 swaps. The test captures the two renderer PIDs, the old guest exit status, and Cocoa frame counts in each presentation mode.
+
+### Qt Quick recovery in the same process
+
+Build the Qt plugin on Alpine ARM64 with the same Qt minor version as the rootfs. The builder needs `build-base`, `cmake`, `pkgconf`, `qt6-qtbase-dev`, `qt6-qtdeclarative-dev`, `mesa-dev` and `wayland-dev`.
+
+```sh
+cmake -S runtime/gui/qt_gpu -B work/qt-gpu-build -DCMAKE_BUILD_TYPE=Release
+cmake --build work/qt-gpu-build
+cmake --install work/qt-gpu-build --prefix "$PWD/work/qt-gpu-install"
+```
+
+Pass that install directory as the fifth argument to `build_macos_app.sh`. With the plugin bundled, a GPU session using `--gpu-control-fd` loads the plugin through Qt's generic plugin loader. The same `detach` and `attach` commands coordinate a device transition through Wayland. For the transport-loss test above, use a bundle without the recovery plugin.
+
+```sh
+python3 tests/gui/e2e/qt_quick_recovery.py VMIA.app work/qt-recovery-results
+python3 tests/gui/e2e/qt_quick_recovery.py VMIA.app work/qt-recovery-results --direct
+```
+
+The recovery test checks the original Qt worker PID, Cocoa window ID and QML state across the transition. It checks that the old transport stays disconnected and that both generations render with Metal. The display holds the last rendered frame until the replacement scene graph begins presenting.
+
+Use the rebuilt Mesa driver and the Qt recovery plugin for unexpected renderer failure. With `--crash`, the test sends `SIGKILL` to the live VirGL helper and supplies no control descriptor. It waits for VMIA to publish a replacement automatically and for the original Qt window to present again. Both presentation modes use the bundled loss-aware Mesa driver when the recovery plugin is present.
+
+```sh
+python3 tests/gui/e2e/qt_quick_recovery.py VMIA.app work/qt-recovery-results --crash
+python3 tests/gui/e2e/qt_quick_recovery.py VMIA.app work/qt-recovery-results --crash --direct
+```

@@ -119,7 +119,7 @@ void kernel_wq_notify(KernelWaiterQueue *q, uint32_t events);
 uint64_t kernel_wq_gen(const KernelWaiterQueue *q, int for_write);
 
 // Optional hooks for releasing outer locks (Level 1..4) while sleeping on a ThreadBlocker.
-typedef struct {
+typedef struct KernelBlockHooks {
     void (*unlock_before_sleep)(void *ctx);
     void (*lock_after_sleep)(void *ctx);
     void *ctx;

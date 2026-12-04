@@ -1,4 +1,8 @@
 #include "fixed_native.h"
+#include "checkpoint.h"
+#include "../core/checkpoint_abi.h"
+#include "../core/mm.h"
+#include "../perf/darwin/perf.h"
 #include "../arch/aarch64/shadow_emit.h"
 #include "../core/errno_map.h"
 #include "../core/futex.h"
@@ -98,6 +102,7 @@ static inline size_t page_bucket_index(uint64_t guest_page) {
 
 static struct {
     GuestMemory *memory;
+    GuestMemoryView image_view;
     pthread_mutex_t *lock;
     uintptr_t reservation;
     size_t reservation_size;
@@ -110,6 +115,7 @@ static struct {
     size_t patch_count, patch_capacity;
     size_t host_writers;
     uint64_t translated_pages, indirect_misses, direct_patches, syscalls;
+    uint64_t dispatcher_patches;
     uint64_t rwx_write_faults, invalidated_pages;
     unsigned next_tid, threads;
     DarwinThread *thread_list;
@@ -120,6 +126,42 @@ static struct {
 
 static _Thread_local DarwinThread *current_thread;
 static _Thread_local size_t host_scopes, blocked_scopes;
+static int checkpoint_fd = -1;
+static DarwinCheckpointIdentity checkpoint_identity;
+
+int fixed_native_checkpoint_prepare(int fd, int elf, int saving) {
+    int error = darwin_checkpoint_identity(elf, &checkpoint_identity);
+    if (!error && saving) error = darwin_checkpoint_reserve();
+    if (!error) checkpoint_fd = fd;
+    return error;
+}
+
+static const unsigned virtual_registers[] = {18, 26, 27, 28};
+
+static void export_registers(AArch64GuestRegisters *out, const AArch64ThreadState *in, uint64_t pc) {
+    memcpy(out->x, in->saved_x, sizeof(out->x));
+    for (size_t i = 0; i < sizeof(virtual_registers) / sizeof(*virtual_registers); ++i)
+        out->x[virtual_registers[i]] = in->virt_x[i];
+    out->sp = in->saved_sp;
+    out->pc = pc;
+    out->pstate = in->saved_nzcv;
+    out->tls = in->tls;
+    out->fpcr = (uint32_t)in->saved_fpcr;
+    out->fpsr = (uint32_t)in->saved_fpsr;
+    memcpy(out->v, in->saved_v, sizeof(out->v));
+}
+
+static void import_registers(AArch64ThreadState *out, const AArch64GuestRegisters *in) {
+    memcpy(out->saved_x, in->x, sizeof(in->x));
+    for (size_t i = 0; i < sizeof(virtual_registers) / sizeof(*virtual_registers); ++i)
+        out->virt_x[i] = in->x[virtual_registers[i]];
+    out->saved_sp = in->sp;
+    out->saved_nzcv = in->pstate;
+    out->tls = in->tls;
+    out->saved_fpcr = in->fpcr;
+    out->saved_fpsr = in->fpsr;
+    memcpy(out->saved_v, in->v, sizeof(out->saved_v));
+}
 
 int fixed_native_active(void) {
     return engine.active;
@@ -134,6 +176,11 @@ int fixed_native_has_thread_pending(void) {
 static int host_permissions(unsigned guest) {
     return (guest & (GUEST_READ | GUEST_EXEC) ? PROT_READ : 0) |
            (guest & GUEST_WRITE ? PROT_WRITE : 0);
+}
+
+static void *source_mapping(size_t size, int protection) {
+    if (darwin_checkpoint_arena_active()) return darwin_checkpoint_allocate(size, protection);
+    return mmap(NULL, size, protection, MAP_PRIVATE | MAP_ANON, -1, 0);
 }
 
 static void copy_segment(void *destination, const void *source, size_t size, size_t page) {
@@ -160,10 +207,10 @@ static const char *load_interpreter_segments(const ElfImage *image, const unsign
         if (i && top > start) return "interpreter segments overlap at page granularity";
         if (start < bottom) bottom = start;
         top = end;
-        regions[i] = (GuestRegion){{start}, end - start, seg.permissions};
+        regions[i] = (GuestRegion){.start = {start}, .size = end - start, .permissions = seg.permissions};
     }
     if (top <= bottom) return "invalid interpreter segment range";
-    unsigned char *storage = mmap(NULL, top - bottom, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    unsigned char *storage = source_mapping(top - bottom, PROT_NONE);
     if (storage == MAP_FAILED) return "cannot reserve interpreter backing";
     if ((uintptr_t)storage < bottom) {
         munmap(storage, top - bottom);
@@ -219,7 +266,7 @@ const char *fixed_native_install(GuestMemory *memory, const ElfImage *program, c
             if (i && top > start) { free(regions); return "ELF segments overlap at worker page granularity"; }
             if (start < bottom) bottom = start;
             top = end;
-            regions[i] = (GuestRegion){{start}, end - start, seg.permissions};
+            regions[i] = (GuestRegion){.start = {start}, .size = end - start, .permissions = seg.permissions};
         }
         if (top <= bottom || top > FN_LOW_WINDOW) {
             free(regions);
@@ -259,12 +306,11 @@ const char *fixed_native_install(GuestMemory *memory, const ElfImage *program, c
         engine.reservation = (uintptr_t)reservation;
         engine.reservation_size = reserve_size;
         engine.fixed_bias = fixed_bias;
-        memory->fixed_start = regions[0].start.value;
         GuestRegion last = regions[program->region_count - 1];
-        memory->fixed_end = last.start.value + last.size;
-        memory->fixed_backing = (unsigned char *)(fixed_bias + memory->fixed_start);
-        img_start = memory->fixed_start;
-        img_end = memory->fixed_end;
+        img_start = regions[0].start.value;
+        img_end = last.start.value + last.size;
+        engine.image_view = (GuestMemoryView){img_start, img_end, (unsigned char *)(fixed_bias + img_start)};
+        memory->host_view = &engine.image_view;
     } else {
         uint64_t prog_bias = 0;
         const char *err = load_interpreter_segments(program, program_bytes, page, regions, &prog_bias);
@@ -274,15 +320,14 @@ const char *fixed_native_install(GuestMemory *memory, const ElfImage *program, c
         engine.reservation = 0;
         engine.reservation_size = 0;
         engine.fixed_bias = 0;
-        memory->fixed_start = 0;
-        memory->fixed_end = 0;
-        memory->fixed_backing = NULL;
+        memory->host_view = NULL;
         img_start = regions[0].start.value;
         GuestRegion last = regions[program->region_count - 1];
         img_end = last.start.value + last.size;
     }
     memory->regions = regions;
     memory->region_count = count;
+    memory->region_capacity = count + 1;
 
     uint64_t loader_bias = 0;
     if (interpreter_bytes) {
@@ -292,7 +337,7 @@ const char *fixed_native_install(GuestMemory *memory, const ElfImage *program, c
     }
 
     GuestAddress vdso_addr = {0};
-    unsigned char *vdso_page = mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    unsigned char *vdso_page = source_mapping(page, PROT_READ | PROT_WRITE);
     if (vdso_page != MAP_FAILED) {
         if (guest_vdso_build(vdso_page, page, GUEST_AARCH64, 0xd4000001u) == 0) {
             uint64_t freq = 0, cnt = 0;
@@ -307,18 +352,19 @@ const char *fixed_native_install(GuestMemory *memory, const ElfImage *program, c
             mprotect(vdso_page, page, PROT_READ);
             vdso_addr.value = (uintptr_t)vdso_page;
             engine.vdso = vdso_addr;
-            regions[count] = (GuestRegion){vdso_addr, page, GUEST_READ | GUEST_EXEC};
+            regions[count] = (GuestRegion){.start = vdso_addr, .size = page, .permissions = GUEST_READ | GUEST_EXEC};
             memory->region_count = count + 1;
         } else {
             munmap(vdso_page, page);
         }
     }
 
-    unsigned char *stack = mmap(NULL, page + FN_TRANSLATED_STACK_SIZE, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    unsigned char *stack = source_mapping(page + FN_TRANSLATED_STACK_SIZE, PROT_NONE);
     if (stack == MAP_FAILED || mprotect(stack + page, FN_TRANSLATED_STACK_SIZE, PROT_READ | PROT_WRITE))
         return "cannot allocate guest stack";
     stack += page;
-    memory->stack = (GuestRegion){{(uintptr_t)stack}, FN_TRANSLATED_STACK_SIZE, GUEST_READ | GUEST_WRITE};
+    memory->stack = (GuestRegion){.start = {(uintptr_t)stack}, .size = FN_TRANSLATED_STACK_SIZE,
+                                 .permissions = GUEST_READ | GUEST_WRITE};
     unsigned char random[16];
     arc4random_buf(random, sizeof(random));
     if (guest_initial_stack(&prog_view, memory->stack, stack, page, (GuestAddress){loader_bias}, vdso_addr,
@@ -355,7 +401,7 @@ void fixed_native_reset(GuestMemory *memory) {
     }
     for (size_t i = 0; i < memory->region_count; ++i) {
         GuestRegion r = memory->regions[i];
-        if (engine.reservation && r.start.value >= memory->fixed_start && r.start.value < memory->fixed_end)
+        if (memory->host_view && r.start.value >= engine.image_view.start && r.start.value < engine.image_view.end)
             continue;
         munmap((void *)(uintptr_t)r.start.value, (size_t)r.size);
     }
@@ -369,13 +415,9 @@ void fixed_native_reset(GuestMemory *memory) {
         munmap((void *)(uintptr_t)(memory->stack.start.value - memory->page_size),
                (size_t)memory->stack.size + memory->page_size);
     }
-    free(memory->regions);
-    memory->regions = NULL;
-    memory->region_count = 0;
+    mm_clear_regions(memory);
     memory->stack = (GuestRegion){0};
-    memory->fixed_start = 0;
-    memory->fixed_end = 0;
-    memory->fixed_backing = NULL;
+    memory->host_view = NULL;
 }
 
 static size_t table_index(uint64_t guest_page) {
@@ -621,7 +663,11 @@ static uintptr_t enter_guest_pc_locked(AArch64ThreadState *state, uint64_t guest
     size_t idx = table_index(guest_page);
     AArch64ShadowPage *page = atomic_load_explicit(&shadow_table[idx], memory_order_acquire);
     if (!page || page->guest_page != guest_page) {
+        PerfSpan span = perf_begin(PERF_TRANSLATE_PAGE);
+        uint64_t translated = engine.translated_pages;
         page = translate_page_locked(guest_page);
+        perf_end(translated == engine.translated_pages && page ? PERF_REUSE_PAGE : PERF_TRANSLATE_PAGE,
+                 span, 0, 0);
         if (!page) return 0;
     }
     if (state) state->seen_gen = atomic_load_explicit(&engine.next_gen, memory_order_acquire);
@@ -632,11 +678,12 @@ static uintptr_t enter_guest_pc_locked(AArch64ThreadState *state, uint64_t guest
 static void report_stats(void) {
     if (!engine.trace && !getenv("ELFRUN_SYSCALL_STATS")) return;
     dprintf(engine.diagnostic_fd,
-            "elfrun fixed_native pages=%llu indirect_misses=%llu direct_patches=%llu syscalls=%llu\n",
+            "elfrun fixed_native pages=%llu indirect_misses=%llu direct_patches=%llu syscalls=%llu dispatcher_patches=%llu\n",
             (unsigned long long)engine.translated_pages,
             (unsigned long long)engine.indirect_misses,
             (unsigned long long)engine.direct_patches,
-            (unsigned long long)engine.syscalls);
+            (unsigned long long)engine.syscalls,
+            (unsigned long long)engine.dispatcher_patches);
     dprintf(engine.diagnostic_fd,
             "elfrun translated RWX writes=%llu invalidated_blocks=%llu\n",
             (unsigned long long)engine.rwx_write_faults,
@@ -652,16 +699,43 @@ static void fatal_guest_stop(uint64_t guest_pc, uint64_t fault_addr, int linux_s
 }
 
 uintptr_t aarch64_shadow_resolve_indirect(AArch64ThreadState *state, uint64_t guest_pc) {
-    pthread_mutex_lock(engine.lock);
+    perf_process_lock(engine.lock);
+    PerfSpan span = perf_begin(PERF_INDIRECT_BRANCH);
     ++engine.indirect_misses;
     uintptr_t shadow = enter_guest_pc_locked(state, guest_pc);
-    pthread_mutex_unlock(engine.lock);
+    perf_end(PERF_INDIRECT_BRANCH, span, 0, 0);
+    perf_process_unlock(engine.lock);
     if (!shadow) fatal_guest_stop(guest_pc, guest_pc, SIGSEGV, "invalid instruction fetch");
     return shadow;
 }
 
-uintptr_t aarch64_shadow_resolve_direct(AArch64ThreadState *state, uintptr_t patch_site, uint64_t guest_pc) {
-    pthread_mutex_lock(engine.lock);
+static void patch_shadow_branch(uintptr_t site, uint32_t instruction) {
+    pthread_jit_write_protect_np(0);
+    __atomic_store_n((uint32_t *)site, instruction, __ATOMIC_RELEASE);
+    sys_icache_invalidate((void *)site, sizeof(instruction));
+    pthread_jit_write_protect_np(1);
+}
+
+static void link_shadow_dispatch(uintptr_t dispatch_site) {
+    for (DarwinCodeBank *bank = atomic_load_explicit(&engine.banks, memory_order_relaxed); bank; bank = bank->next) {
+        uintptr_t base = (uintptr_t)bank->base;
+        if (dispatch_site - base >= bank->used) continue;
+        // The bank's dispatcher uses the guest PC, so target invalidation
+        // only needs to clear the shared table entry.
+        int64_t delta = (int64_t)(base + FN_BANK_INDIRECT) - (int64_t)dispatch_site;
+        uint32_t branch = aarch64_encode_b(delta / 4);
+        if (__atomic_load_n((uint32_t *)dispatch_site, __ATOMIC_RELAXED) != branch) {
+            patch_shadow_branch(dispatch_site, branch);
+            ++engine.dispatcher_patches;
+        }
+        return;
+    }
+}
+
+uintptr_t aarch64_shadow_resolve_direct(AArch64ThreadState *state, uintptr_t patch_site,
+                                        uint64_t guest_pc, uintptr_t dispatch_site) {
+    perf_process_lock(engine.lock);
+    PerfSpan span = perf_begin(PERF_DIRECT_BRANCH);
     uintptr_t shadow = enter_guest_pc_locked(state, guest_pc);
     uint64_t target_page = guest_pc & ~(uint64_t)(FN_PAGE_SIZE - 1);
     if (shadow && page_is_immutable(engine.memory, target_page)) {
@@ -679,16 +753,18 @@ uintptr_t aarch64_shadow_resolve_direct(AArch64ThreadState *state, uintptr_t pat
                     engine.patches[engine.patch_count++] = (DirectPatch){
                         .patch_site = patch_site, .orig_insn = orig, .target_page = target_page,
                     };
-                    pthread_jit_write_protect_np(0);
-                    __atomic_store_n((uint32_t *)patch_site, patched, __ATOMIC_RELEASE);
-                    sys_icache_invalidate((void *)patch_site, sizeof(uint32_t));
-                    pthread_jit_write_protect_np(1);
+                    patch_shadow_branch(patch_site, patched);
                     ++engine.direct_patches;
                 }
             }
+        } else {
+            link_shadow_dispatch(dispatch_site);
         }
+    } else if (shadow) {
+        link_shadow_dispatch(dispatch_site);
     }
-    pthread_mutex_unlock(engine.lock);
+    perf_end(PERF_DIRECT_BRANCH, span, 0, 0);
+    perf_process_unlock(engine.lock);
     if (!shadow) fatal_guest_stop(guest_pc, guest_pc, SIGSEGV, "invalid instruction fetch");
     return shadow;
 }
@@ -787,15 +863,16 @@ static DarwinThread *find_thread_by_tid_locked(unsigned tid) {
 static void *fn_thread_start(void *opaque) {
     DarwinThread *st = opaque;
     current_thread = st;
+    perf_worker_thread(st->tid);
     st->host_thread = pthread_self();
     darwin_guest_inherit_signal_mask(st->signal_mask);
     stack_t alt = {.ss_sp = st->signal_stack, .ss_size = FN_SIGNAL_STACK_SIZE};
     if (sigaltstack(&alt, NULL)) _exit(125);
-    pthread_mutex_lock(engine.lock);
+    perf_process_lock(engine.lock);
     if (st->set_tid && writable_tid(engine.memory, st->set_tid))
         publish_tid(engine.memory, st->set_tid, st->tid);
     uintptr_t shadow = enter_guest_pc_locked(&st->arch, st->start_pc);
-    pthread_mutex_unlock(engine.lock);
+    perf_process_unlock(engine.lock);
     if (!shadow) _exit(139);
     pthread_jit_write_protect_np(1);
     aarch64_shadow_enter_asm(&st->arch, shadow);
@@ -1027,10 +1104,10 @@ static void fn_deliver_signal(DarwinThread *state, uint64_t *next_pc,
 
 uintptr_t aarch64_shadow_handle_async_signal(AArch64ThreadState *arch_state, uint64_t guest_pc) {
     DarwinThread *state = (DarwinThread *)arch_state;
-    pthread_mutex_lock(engine.lock);
+    perf_process_lock(engine.lock);
     fn_deliver_signal(state, &guest_pc, 0, 0);
     uintptr_t shadow = enter_guest_pc_locked(arch_state, guest_pc);
-    pthread_mutex_unlock(engine.lock);
+    perf_process_unlock(engine.lock);
     if (!shadow) fatal_guest_stop(guest_pc, guest_pc, SIGSEGV, "invalid async signal target PC");
     return shadow;
 }
@@ -1230,7 +1307,7 @@ static int64_t fn_sigtimedwait_locked(DarwinThread *state, const uint64_t args[6
                 return -LINUX_EAGAIN;
         }
         pthread_mutex_lock(&ss->lock);
-        pthread_mutex_unlock(engine.lock);
+        perf_process_unlock(engine.lock);
         struct timespec step;
         clock_gettime(CLOCK_REALTIME, &step);
         step.tv_nsec += 5000000L; // 5ms poll ceiling so host cross-process signals are drained promptly
@@ -1240,7 +1317,7 @@ static int64_t fn_sigtimedwait_locked(DarwinThread *state, const uint64_t args[6
             step = abs_dl;
         pthread_cond_timedwait(&ss->changed, &ss->lock, &step);
         pthread_mutex_unlock(&ss->lock);
-        pthread_mutex_lock(engine.lock);
+        perf_process_lock(engine.lock);
     }
 }
 
@@ -1258,34 +1335,53 @@ static int64_t fn_sigsuspend_locked(DarwinThread *state, const uint64_t args[6])
     for (;;) {
         if (fn_has_deliverable_signal_locked(state)) return -LINUX_EINTR;
         pthread_mutex_lock(&ss->lock);
-        pthread_mutex_unlock(engine.lock);
+        perf_process_unlock(engine.lock);
         struct timespec step;
         clock_gettime(CLOCK_REALTIME, &step);
         step.tv_nsec += 5000000L;
         if (step.tv_nsec >= 1000000000L) { step.tv_sec += 1; step.tv_nsec -= 1000000000L; }
         pthread_cond_timedwait(&ss->changed, &ss->lock, &step);
         pthread_mutex_unlock(&ss->lock);
-        pthread_mutex_lock(engine.lock);
+        perf_process_lock(engine.lock);
     }
+}
+
+static void save_checkpoint(DarwinThread *thread, uint64_t next_pc) {
+    if (engine.threads != 1 || thread->clear_tid || thread->robust_list_head || thread->has_saved_sigmask ||
+        !(thread->altstack.ss_flags & LINUX_SS_DISABLE) || thread->rt_count ||
+        atomic_load_explicit(&thread->thread_pending, memory_order_acquire)) {
+        dprintf(engine.diagnostic_fd, "elfrun: checkpoint requires a single quiescent guest thread\n");
+        _exit(125);
+    }
+    DarwinCheckpointState state = {.vdso = engine.vdso.value, .signal_mask = thread->signal_mask};
+    export_registers(&state.registers, &thread->arch, next_pc);
+    state.registers.x[0] = 0;
+    int error = darwin_guest_checkpoint_state(&state);
+    if (!error) error = darwin_checkpoint_save(checkpoint_fd, &checkpoint_identity, engine.memory, &state);
+    if (error) dprintf(engine.diagnostic_fd, "elfrun: save checkpoint: %s\n", strerror(error));
+    _exit(error ? 125 : 0);
 }
 
 uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t next_pc) {
     DarwinThread *state = (DarwinThread *)arch_state;
     GuestSyscall call = {.number = arch_state->saved_x[8]};
     for (int i = 0; i < 6; ++i) call.args[i] = arch_state->saved_x[i];
+    PerfSpan syscall_span = perf_begin(PERF_GUEST_SYSCALL);
 
     if (call.number == 113 && (call.args[0] <= 7) && call.args[1]) {
-        pthread_mutex_lock(engine.lock);
+        perf_process_lock(engine.lock);
         ++engine.syscalls;
         GuestSyscallResult res = linux_aarch64_syscall(engine.memory, &darwin_guest_host, &call);
         arch_state->saved_x[0] = (uint64_t)res.value;
         uintptr_t shadow = enter_guest_pc_locked(arch_state, next_pc);
-        pthread_mutex_unlock(engine.lock);
+        perf_process_unlock(engine.lock);
+        perf_end(PERF_GUEST_SYSCALL, syscall_span, call.number, 0);
         return shadow;
     }
 
-    pthread_mutex_lock(engine.lock);
+    perf_process_lock(engine.lock);
     ++engine.syscalls;
+    if (call.number == VMIA_CHECKPOINT_SYSCALL && checkpoint_fd >= 0) save_checkpoint(state, next_pc);
     int host_writes = 1;
     switch (call.number) {
     case 21:  // epoll_ctl
@@ -1426,6 +1522,7 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
         result.value = fn_sysinfo(engine.memory, call.args[0]);
         break;
     case 220: {
+        if (checkpoint_fd >= 0) { result.value = -LINUX_ENOSYS; break; }
         int is_fork_like = (call.args[0] == 17 && !call.args[1]) ||
                            (call.args[0] == 0x4111 || call.args[0] == 0x4011); // musl posix_spawn vfork-clone
         if (is_fork_like) {
@@ -1434,8 +1531,11 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
                 // Child process after fork(): macOS does not preserve MAP_JIT across fork(),
                 // and any contended pthread_mutex_t carries stale parent waiter/owner state.
                 // Re-initialize engine.lock, shadow tables/banks, and thread accounting cleanly.
-                pthread_mutex_init(engine.lock, NULL);
-                pthread_mutex_lock(engine.lock);
+                if (darwin_guest_process_lock_init(engine.lock))
+                    fatal_guest_stop(next_pc, next_pc, SIGABRT, "cannot reset process lock after fork");
+                perf_worker_fork((unsigned)getpid());
+                syscall_span = (PerfSpan){0};
+                perf_process_lock(engine.lock);
                 engine.host_writers = host_writes ? 1 : 0;
                 host_scopes = host_writes ? 1 : 0;
                 blocked_scopes = 0;
@@ -1494,7 +1594,8 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
         atomic_store_explicit(&state->thread_pending, 0, memory_order_release);
         state->rt_count = 0;
         uintptr_t shadow = enter_guest_pc_locked(arch_state, engine.pending_entry.value);
-        pthread_mutex_unlock(engine.lock);
+        perf_process_unlock(engine.lock);
+        perf_end(PERF_GUEST_SYSCALL, syscall_span, call.number, 0);
         if (!shadow) fatal_guest_stop(engine.pending_entry.value, engine.pending_entry.value, SIGSEGV, "invalid exec entry PC");
         pthread_jit_write_protect_np(1);
         return shadow;
@@ -1503,6 +1604,7 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
     if (result.exited) {
         int status = (int)result.value;
         if (call.number == 94) {
+            perf_worker_flush();
             report_stats();
             _exit(status);
         }
@@ -1514,10 +1616,12 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
         }
         unregister_thread_locked(state);
         if (--engine.threads == 0) {
+            perf_worker_flush();
             report_stats();
             _exit(status);
         }
-        pthread_mutex_unlock(engine.lock);
+        perf_process_unlock(engine.lock);
+        perf_worker_flush();
         pthread_exit(NULL);
     }
 
@@ -1535,7 +1639,8 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
     arch_state->saved_x[0] = (uint64_t)result.value;
     fn_deliver_signal(state, &next_pc, can_restart, call.args[0]);
     uintptr_t shadow = enter_guest_pc_locked(arch_state, next_pc);
-    pthread_mutex_unlock(engine.lock);
+    perf_process_unlock(engine.lock);
+    perf_end(PERF_GUEST_SYSCALL, syscall_span, call.number, call.number == 98 ? call.args[1] : 0);
     if (!shadow) fatal_guest_stop(next_pc, next_pc, SIGSEGV, "invalid continuation PC");
     return shadow;
 }
@@ -1655,8 +1760,8 @@ static void fn_signal_handler(int sig, siginfo_t *info, void *context) {
     fn_terminate_by_signal(linux_sig);
 }
 
-int fixed_native_run(GuestMemory *memory, GuestAddress sp, GuestAddress entry,
-                     pthread_mutex_t *lock, int diagnostic_fd, int trace) {
+static int run(GuestMemory *memory, GuestAddress sp, GuestAddress entry, pthread_mutex_t *lock,
+               int diagnostic_fd, int trace, const DarwinCheckpointState *restored) {
     engine.memory = memory;
     engine.lock = lock;
     engine.diagnostic_fd = diagnostic_fd;
@@ -1677,6 +1782,10 @@ int fixed_native_run(GuestMemory *memory, GuestAddress sp, GuestAddress entry,
     main_thread->tid = engine.next_tid;
     main_thread->arch.saved_sp = sp.value;
     main_thread->signal_mask = darwin_guest_signal_mask();
+    if (restored) {
+        import_registers(&main_thread->arch, &restored->registers);
+        main_thread->signal_mask = restored->signal_mask;
+    }
     engine.thread_list = main_thread;
 
     stack_t alt = {.ss_sp = main_thread->signal_stack, .ss_size = FN_SIGNAL_STACK_SIZE};
@@ -1702,13 +1811,33 @@ int fixed_native_run(GuestMemory *memory, GuestAddress sp, GuestAddress entry,
     (void)sigaction(SIGCHLD, &hsa_restart, NULL);
     (void)sigaction(SIGWINCH, &hsa_restart, NULL);
 
-    pthread_mutex_lock(lock);
+    perf_process_lock(lock);
     uintptr_t shadow_entry = enter_guest_pc_locked(&main_thread->arch, entry.value);
-    pthread_mutex_unlock(lock);
+    perf_process_unlock(lock);
     if (!shadow_entry) {
         dprintf(diagnostic_fd, "elfrun: cannot translate entry point %#llx\n", (unsigned long long)entry.value);
         return 125;
     }
     pthread_jit_write_protect_np(1);
     aarch64_shadow_enter_asm(&main_thread->arch, shadow_entry);
+}
+
+int fixed_native_run(GuestMemory *memory, GuestAddress sp, GuestAddress entry,
+                     pthread_mutex_t *lock, int diagnostic_fd, int trace) {
+    return run(memory, sp, entry, lock, diagnostic_fd, trace, NULL);
+}
+
+int fixed_native_restore(GuestMemory *memory, pthread_mutex_t *lock, int diagnostic_fd, int trace) {
+    DarwinCheckpointState state;
+    int error = darwin_checkpoint_restore(checkpoint_fd, &checkpoint_identity, memory, &state);
+    close(checkpoint_fd);
+    checkpoint_fd = -1;
+    if (!error) error = darwin_guest_restore_checkpoint_state(&state);
+    if (error) {
+        dprintf(diagnostic_fd, "elfrun: restore checkpoint: %s\n", strerror(error));
+        return 125;
+    }
+    engine.vdso.value = state.vdso;
+    return run(memory, (GuestAddress){state.registers.sp}, (GuestAddress){state.registers.pc},
+               lock, diagnostic_fd, trace, &state);
 }

@@ -208,6 +208,7 @@ const char *linux_syscall_name(GuestMachine machine, uint64_t number, unsigned *
         case 20:  name = "writev"; cat = TRACE_CAT_FS; break;
         case 21:  name = "access"; cat = TRACE_CAT_FS; break;
         case 22:  name = "pipe"; cat = TRACE_CAT_FS; break;
+        case 23:  name = "select"; cat = TRACE_CAT_SYNC; break;
         case 24:  name = "sched_yield"; cat = TRACE_CAT_PROC; break;
         case 25:  name = "mremap"; cat = TRACE_CAT_MEM; break;
         case 28:  name = "madvise"; cat = TRACE_CAT_MEM; break;
@@ -395,7 +396,8 @@ int guest_initial_stack(const ElfImage *image, GuestRegion stack, unsigned char 
     const uint64_t auxv[] = {
         3, image->phdr.value, 4, image->phentsize, 5, image->phnum, 6, page_size,
         7, interpreter_base.value, 9, image->entry.value,
-        11, GUEST_DEFAULT_UID, 12, GUEST_DEFAULT_UID, 13, GUEST_DEFAULT_GID, 14, GUEST_DEFAULT_GID, 23, 0,
+        11, guest_effective_uid(), 12, guest_effective_uid(),
+        13, guest_effective_gid(), 14, guest_effective_gid(), 23, 0,
         25, stack.start.value + random_start, 31, stack.start.value + execfn_start,
     };
     _Static_assert(sizeof(auxv) / sizeof(auxv[0]) == AUX_WORDS, "initial auxv size");
@@ -424,8 +426,9 @@ static uint64_t available(GuestRegion region, uint64_t address, unsigned require
 size_t guest_memory_prefix(const GuestMemory *memory, GuestAddress start, size_t requested,
                            unsigned required) {
     uint64_t address = start.value;
-    if (memory->fixed_backing && address < memory->fixed_end) {
-        uint64_t limit = address < memory->fixed_start ? memory->fixed_start : memory->fixed_end;
+    const GuestMemoryView *view = memory->host_view;
+    if (view && address < view->end) {
+        uint64_t limit = address < view->start ? view->start : view->end;
         if (requested > limit - address) requested = (size_t)(limit - address);
     }
     size_t count = 0;
@@ -746,7 +749,7 @@ static int64_t sched_getaffinity_guest(const GuestMemory *memory, const uint64_t
 
 static int64_t epoll_control(const GuestMemory *memory, const GuestHost *host,
                              const uint64_t args[6], size_t data_offset) {
-    if (!host->events) return -LINUX_ENOSYS;
+    if (!host->events || !host->events->control) return -LINUX_ENOSYS;
     int operation = (int)(uint32_t)args[1];
     GuestFdEvent event = {0};
     if (operation != GUEST_EVENT_DEL) {
@@ -762,7 +765,7 @@ static int64_t epoll_control(const GuestMemory *memory, const GuestHost *host,
 
 static int64_t epoll_wait_guest(const GuestMemory *memory, const GuestHost *host,
                                 const uint64_t args[6], size_t data_offset, int masked) {
-    if (!host->events) return -LINUX_ENOSYS;
+    if (!host->events || !host->events->wait) return -LINUX_ENOSYS;
     int set_mask = masked && args[4];
     uint64_t mask = 0;
     if (set_mask) {
@@ -872,26 +875,28 @@ static int64_t poll_guest(const GuestMemory *memory, const GuestHost *host,
     return result;
 }
 
-static int64_t pselect_guest(const GuestMemory *memory, const GuestHost *host, const uint64_t args[6]) {
+static int64_t select_guest(const GuestMemory *memory, const GuestHost *host, const uint64_t args[6], int precise) {
     if (!host->events || !host->events->poll) return -LINUX_ENOSYS;
     int32_t nfds = (int32_t)args[0];
     if (nfds < 0 || nfds > GUEST_FD_LIMIT) return -LINUX_EINVAL;
 
     int64_t remaining = -1;
     int64_t timeout[2] = {0, 0};
+    int64_t units = precise ? 1000000000 : 1000000;
     GuestAddress time_address = {args[4]};
     if (time_address.value) {
         if (guest_memory_prefix(memory, time_address, sizeof(timeout), GUEST_READ) != sizeof(timeout))
             return -LINUX_EFAULT;
         memcpy(timeout, guest_memory_data(memory, time_address.value), sizeof(timeout));
-        if (timeout[0] < 0 || timeout[1] < 0 || timeout[1] >= 1000000000) return -LINUX_EINVAL;
-        remaining = timeout[0] > (INT64_MAX - timeout[1]) / 1000000000 ?
-            INT64_MAX : timeout[0] * 1000000000 + timeout[1];
+        if (timeout[0] < 0 || timeout[1] < 0 || timeout[1] >= units) return -LINUX_EINVAL;
+        int64_t nanoseconds = timeout[1] * (1000000000 / units);
+        remaining = timeout[0] > (INT64_MAX - nanoseconds) / 1000000000 ?
+            INT64_MAX : timeout[0] * 1000000000 + nanoseconds;
     }
 
     int set_mask = 0;
     uint64_t mask = 0;
-    if (args[5]) {
+    if (precise && args[5]) {
         uint64_t sigarg[2];
         if (guest_memory_prefix(memory, (GuestAddress){args[5]}, sizeof(sigarg), GUEST_READ) != sizeof(sigarg))
             return -LINUX_EFAULT;
@@ -971,7 +976,7 @@ static int64_t pselect_guest(const GuestMemory *memory, const GuestHost *host, c
     if (time_address.value && (timeout[0] || timeout[1]) &&
         guest_memory_prefix(memory, time_address, sizeof(timeout), GUEST_WRITE) == sizeof(timeout)) {
         timeout[0] = remaining / 1000000000;
-        timeout[1] = remaining % 1000000000;
+        timeout[1] = (remaining % 1000000000) / (1000000000 / units);
         memcpy(guest_memory_data(memory, time_address.value), timeout, sizeof(timeout));
     }
     return ready_bits;
@@ -1057,9 +1062,9 @@ static GuestSyscallResult dispatch_aarch64(const GuestMemory *memory, const Gues
     const uint64_t *args = call->args;
     switch (call->number) {
     case 17: return (GuestSyscallResult){.value = host->operation(GUEST_GETCWD, args)};
-    case 19: return (GuestSyscallResult){.value = host->events
+    case 19: return (GuestSyscallResult){.value = host->events && host->events->counter
         ? host->events->counter((uint32_t)args[0], (uint32_t)args[1]) : -LINUX_ENOSYS};
-    case 20: return (GuestSyscallResult){.value = host->events
+    case 20: return (GuestSyscallResult){.value = host->events && host->events->create
         ? host->events->create((uint32_t)args[0]) : -LINUX_ENOSYS};
     case 21: return (GuestSyscallResult){.value = epoll_control(memory, host, args, 8)};
     case 22: return (GuestSyscallResult){.value = epoll_wait_guest(memory, host, args, 8, 1)};
@@ -1102,7 +1107,7 @@ static GuestSyscallResult dispatch_aarch64(const GuestMemory *memory, const Gues
     case 66: return (GuestSyscallResult){.value = io_vectors(memory, host, args, 1)};
     case 67: return (GuestSyscallResult){.value = pread_pwrite(memory, host, args, 0)};
     case 68: return (GuestSyscallResult){.value = pread_pwrite(memory, host, args, 1)};
-    case 72: return (GuestSyscallResult){.value = pselect_guest(memory, host, args)};
+    case 72: return (GuestSyscallResult){.value = select_guest(memory, host, args, 1)};
     case 73: return (GuestSyscallResult){.value = poll_guest(memory, host, args, 1)};
     case 74: return (GuestSyscallResult){.value = signalfd_guest(memory, host, args, 1)};
     case 78: return (GuestSyscallResult){.value = host->operation(GUEST_READLINKAT, args)};
@@ -1285,6 +1290,7 @@ static GuestSyscallResult dispatch_x86_64(const GuestMemory *memory, const Guest
         (const uint64_t[6]){(uint64_t)(int64_t)KERNEL_AT_FDCWD, args[0], args[1]})};
     case 22: return (GuestSyscallResult){.value = host->operation(GUEST_PIPE, (const uint64_t[6]){args[0]})};
     case 24: return (GuestSyscallResult){.value = host->operation(GUEST_YIELD, args)};
+    case 23: return (GuestSyscallResult){.value = select_guest(memory, host, args, 0)};
     case 25: return (GuestSyscallResult){.value = host->operation(GUEST_MREMAP, args)};
     case 26: return (GuestSyscallResult){.value = 0}; // msync
     case 27: return (GuestSyscallResult){.value = host->operation(GUEST_MINCORE, args)};
@@ -1310,6 +1316,7 @@ static GuestSyscallResult dispatch_x86_64(const GuestMemory *memory, const Guest
     case 54: return (GuestSyscallResult){.value = host->operation(GUEST_SETSOCKOPT, args)};
     case 55: return (GuestSyscallResult){.value = host->operation(GUEST_GETSOCKOPT, args)};
     case 56: return (GuestSyscallResult){.value = host->operation(GUEST_CLONE_THREAD, args)};
+    case 57: return (GuestSyscallResult){.value = host->operation(GUEST_FORK, (const uint64_t[6]){17})};
     case 59: return (GuestSyscallResult){.value = host->operation(GUEST_EXECVE, args)};
     case 60: return (GuestSyscallResult){.value = args[0] & 255, .exited = GUEST_EXIT_THREAD};
     case 61: return (GuestSyscallResult){.value = host->operation(GUEST_WAIT, args)};
@@ -1380,7 +1387,7 @@ static GuestSyscallResult dispatch_x86_64(const GuestMemory *memory, const Guest
     case 201: return (GuestSyscallResult){.value = host->operation(GUEST_TIME, args)};
     case 202: return (GuestSyscallResult){.value = host->operation(GUEST_FUTEX, args)};
     case 213:
-        if (!host->events) return (GuestSyscallResult){.value = -LINUX_ENOSYS};
+        if (!host->events || !host->events->create) return (GuestSyscallResult){.value = -LINUX_ENOSYS};
         if ((int)(uint32_t)args[0] <= 0) return (GuestSyscallResult){.value = -LINUX_EINVAL};
         return (GuestSyscallResult){.value = host->events->create(0)};
     case 217: return (GuestSyscallResult){.value = host->operation(GUEST_GETDENTS, args)};
@@ -1411,22 +1418,22 @@ static GuestSyscallResult dispatch_x86_64(const GuestMemory *memory, const Guest
     case 268: return (GuestSyscallResult){.value = host->operation(GUEST_FCHMODAT, args)};
     case 269: return (GuestSyscallResult){.value = host->operation(GUEST_ACCESSAT,
         (const uint64_t[6]){args[0], args[1], args[2]})};
-    case 270: return (GuestSyscallResult){.value = pselect_guest(memory, host, args)};
+    case 270: return (GuestSyscallResult){.value = select_guest(memory, host, args, 1)};
     case 271: return (GuestSyscallResult){.value = poll_guest(memory, host, args, 1)};
     case 280: return (GuestSyscallResult){.value = host->operation(GUEST_UTIMENSAT, args)};
     case 281: return (GuestSyscallResult){.value = epoll_wait_guest(memory, host, args, 4, 1)};
     case 282: return (GuestSyscallResult){.value = signalfd_guest(memory, host, args, 0)};
     case 283: return (GuestSyscallResult){.value = host->operation(GUEST_TIMERFD_CREATE, args)};
-    case 284: return (GuestSyscallResult){.value = host->events
+    case 284: return (GuestSyscallResult){.value = host->events && host->events->counter
         ? host->events->counter((uint32_t)args[0], 0) : -LINUX_ENOSYS};
     case 285: return (GuestSyscallResult){.value = host->operation(GUEST_FALLOCATE, args)};
     case 286: return (GuestSyscallResult){.value = host->operation(GUEST_TIMERFD_SET, args)};
     case 287: return (GuestSyscallResult){.value = host->operation(GUEST_TIMERFD_GET, args)};
     case 288: return (GuestSyscallResult){.value = host->operation(GUEST_ACCEPT4, args)};
     case 289: return (GuestSyscallResult){.value = signalfd_guest(memory, host, args, 1)};
-    case 290: return (GuestSyscallResult){.value = host->events
+    case 290: return (GuestSyscallResult){.value = host->events && host->events->counter
         ? host->events->counter((uint32_t)args[0], (uint32_t)args[1]) : -LINUX_ENOSYS};
-    case 291: return (GuestSyscallResult){.value = host->events
+    case 291: return (GuestSyscallResult){.value = host->events && host->events->create
         ? host->events->create((uint32_t)args[0]) : -LINUX_ENOSYS};
     case 292: return (GuestSyscallResult){.value = dup3_guest(host->files, args)};
     case 293: return (GuestSyscallResult){.value = host->operation(GUEST_PIPE, args)};

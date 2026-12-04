@@ -6,6 +6,9 @@
 
 int windows_run_elf(HANDLE input, HANDLE interpreter, const wchar_t *interpreter_path,
                     HANDLE replacement, const wchar_t *replacement_path,
-                    HANDLE rootfs, size_t argc, wchar_t **arguments);
+                    HANDLE rootfs, const wchar_t *desktop_home, size_t argc, wchar_t **arguments);
+#ifdef VMIA_EMBED_ALPINE
+int windows_run_fork_child(HANDLE mapping, HANDLE ready);
+#endif
 
 #endif

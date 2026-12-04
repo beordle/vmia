@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="vmia_gpu_lifecycle_v1">
+  <interface name="vmia_gpu_lifecycle_v1" version="1">
+    <description summary="prepare a Wayland client for virtual render device removal">
+      The client retains its Wayland objects. On prepare it stops rendering,
+      drops resources on the old device, and acknowledges the request.
+      Resume makes the indicated device generation available for new contexts.
+    </description>
+    <request name="destroy" type="destructor"/>
+    <request name="prepared">
+      <arg name="ticket" type="uint"/>
+      <arg name="success" type="uint"/>
+    </request>
+    <event name="prepare">
+      <arg name="ticket" type="uint"/>
+    </event>
+    <event name="resume">
+      <arg name="generation_high" type="uint"/>
+      <arg name="generation_low" type="uint"/>
+    </event>
+  </interface>
+</protocol>

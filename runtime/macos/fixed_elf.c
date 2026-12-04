@@ -1,4 +1,5 @@
 #include "fixed_elf.h"
+#include "../perf/darwin/perf.h"
 #include "darwin_guest.h"
 #include "fixed_aot.h"
 #include "guest_futex.h"
@@ -61,7 +62,7 @@ static const char *load_segments(const ElfImage *image, const unsigned char *byt
         if (index && top > start) return "ELF segments overlap at worker page granularity";
         if (start < bottom) bottom = start;
         top = end;
-        regions[index] = (GuestRegion){{start}, end - start, segment.permissions};
+        regions[index] = (GuestRegion){.start = {start}, .size = end - start, .permissions = segment.permissions};
     }
     if (top <= bottom || (image->fixed && top > fixed_limit))
         return "unsupported fixed ELF address range";
@@ -96,6 +97,8 @@ fail:
     return "cannot install ELF segment backing";
 }
 
+static GuestMemoryView image_view;
+
 const char *fixed_elf_install(GuestMemory *memory, const ElfImage *program, const unsigned char *program_bytes,
                               const ElfImage *interpreter, const unsigned char *interpreter_bytes,
                               const char *path, size_t argc, char **argv, size_t envc, char **envp,
@@ -108,12 +111,12 @@ const char *fixed_elf_install(GuestMemory *memory, const ElfImage *program, cons
     size_t page = memory->page_size;
     const char *error = load_segments(program, program_bytes, page, regions, NULL, &program_storage);
     if (error) { free(regions); return error; }
-    memory->fixed_start = regions[0].start.value;
     GuestRegion last = regions[program->region_count - 1];
-    memory->fixed_end = last.start.value + last.size;
-    memory->fixed_backing = program_storage;
+    image_view = (GuestMemoryView){regions[0].start.value, last.start.value + last.size, program_storage};
+    memory->host_view = &image_view;
     memory->regions = regions;
     memory->region_count = count;
+    memory->region_capacity = count;
     if (interpreter_bytes) {
         error = load_segments(interpreter, interpreter_bytes, page, regions + program->region_count,
                               &loader_bias, NULL);
@@ -123,14 +126,15 @@ const char *fixed_elf_install(GuestMemory *memory, const ElfImage *program, cons
     if (stack == MAP_FAILED || mprotect(stack + page, TRANSLATED_STACK_SIZE, PROT_READ | PROT_WRITE))
         return "cannot allocate translated guest stack";
     stack += page;
-    memory->stack = (GuestRegion){{(uintptr_t)stack}, TRANSLATED_STACK_SIZE, GUEST_READ | GUEST_WRITE};
+    memory->stack = (GuestRegion){.start = {(uintptr_t)stack}, .size = TRANSLATED_STACK_SIZE,
+                                 .permissions = GUEST_READ | GUEST_WRITE};
     unsigned char random[16];
     arc4random_buf(random, sizeof(random));
     if (guest_initial_stack(program, memory->stack, stack, page, (GuestAddress){loader_bias}, (GuestAddress){0},
                             translated_hwcap, random, path, argc, argv, envc, envp, sp))
         return "guest arguments exceed stack capacity";
     *entry = interpreter_bytes ? (GuestAddress){interpreter->entry.value + loader_bias} : program->entry;
-    darwin_guest_image(memory->fixed_start, memory->fixed_end - memory->fixed_start, memory->fixed_end);
+    darwin_guest_image(image_view.start, image_view.end - image_view.start, image_view.end);
     return NULL;
 }
 
@@ -186,10 +190,10 @@ static bool map_backing(uc_engine *cpu, uc_mem_type type, uint64_t address, int 
     unsigned char *backing = guest_memory_data(state->memory, region.start.value);
 #ifdef UC_ELFRUN_DATA_STORES
     const GuestMemory *memory = state->memory;
-    bool image_data = region.start.value >= memory->fixed_start &&
-                      region.start.value < memory->fixed_end &&
-                      region.size <= memory->fixed_end - region.start.value;
-    bool private_data = image_data || (region.permissions & GUEST_ANONYMOUS) ||
+    const GuestMemoryView *view = memory->host_view;
+    bool image_data = view && region.start.value >= view->start &&
+                      region.start.value < view->end && region.size <= view->end - region.start.value;
+    bool private_data = image_data || (region.flags & GUEST_MAP_ANONYMOUS) ||
                         region.start.value == memory->stack.start.value;
     if (private_data && permissions == (UC_PROT_READ | UC_PROT_WRITE))
         return uc_elfrun_mem_map_data(cpu, region.start.value, region.size, backing) == UC_ERR_OK;
@@ -438,8 +442,8 @@ static GuestSyscallResult fixed_syscall(FixedThread *thread, const GuestSyscall 
 static void yield_task(FixedTask *task) {
     // An existing waiter gets the fair-share process lock. With no waiter the
     // running guest can continue without going through Darwin's sched_yield.
-    pthread_mutex_unlock(task->lock);
-    pthread_mutex_lock(task->lock);
+    perf_process_unlock(task->lock);
+    perf_process_lock(task->lock);
 }
 
 static void fixed_report(const FixedTask *task) {
@@ -502,7 +506,7 @@ static void *run_thread(void *opaque) {
     uc_engine *cpu = task->cpu;
     uc_context *registers = thread->registers;
     darwin_guest_inherit_signal_mask(thread->signal_mask);
-    pthread_mutex_lock(task->lock);
+    perf_process_lock(task->lock);
     if (thread->set_tid && writable_tid(memory, thread->set_tid))
         publish_tid(memory, thread->set_tid, thread->tid);
     int status = 125, exited = 0;
@@ -584,7 +588,7 @@ static void *run_thread(void *opaque) {
         fixed_report(task);
         _exit(status);
     }
-    pthread_mutex_unlock(task->lock);
+    perf_process_unlock(task->lock);
     return NULL;
 }
 

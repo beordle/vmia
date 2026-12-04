@@ -138,11 +138,28 @@ int rootfs_request_open(int channel, const char *path) {
     return file;
 }
 
+int rootfs_request_memfd(int channel) {
+    RootfsReply reply;
+    int file;
+    if (rootfs_request(channel, ROOTFS_MEMFD_CREATE, "", &reply, &file)) return -1;
+    if (file < 0) errno = EIO;
+    return file;
+}
+
+int rootfs_reopen_memfd(int channel, int source, int flags) {
+    RootfsReply reply;
+    int file;
+    if (request(channel, ROOTFS_MEMFD_REOPEN, ROOTFS_ROOT, "", ROOTFS_ROOT, "",
+                flags, 0, source, NULL, &reply, &file)) return -1;
+    if (file < 0) errno = EIO;
+    return file;
+}
+
 static int received_query(const Rootfs *fs, const RootfsMessage *message, size_t bytes, const int *fds,
                           size_t count, LocalNamespace *local, RootfsReply *response, int *file) {
     const RootfsPacket *packet = &message->header;
     unsigned query = packet->query;
-    if (query > ROOTFS_DEV_URANDOM) return EINVAL;
+    if (query > ROOTFS_MEMFD_REOPEN) return EINVAL;
     size_t first = packet->lengths[0], second = packet->lengths[1];
     if (!first || first > ROOTFS_PATH_MAX || !second || second > ROOTFS_PATH_MAX) return EINVAL;
     size_t total = first + second;
@@ -158,6 +175,15 @@ static int received_query(const Rootfs *fs, const RootfsMessage *message, size_t
     }
     if (payload[first - 1] || payload[first + second - 1] || memchr(payload, 0, first - 1) ||
         memchr(payload + first, 0, second - 1)) return EINVAL;
+    if (query == ROOTFS_MEMFD_CREATE || query == ROOTFS_MEMFD_REOPEN) {
+        int reopen = query == ROOTFS_MEMFD_REOPEN;
+        if (count != (size_t)(1 + reopen) || first != 1 || second != 1 ||
+            packet->mount[0] != -1 || packet->mount[1] != -1 ||
+            (packet->flags & O_ACCMODE) == O_ACCMODE ||
+            (packet->flags & ~(O_ACCMODE | O_APPEND | O_NONBLOCK))) return EINVAL;
+        return rootfs_memfd(fs, reopen ? fds[1] : -1, packet->flags, file);
+    }
+    if (fs->mounts[ROOT_MOUNT].fd < 0) return ENOENT;
     RootfsHandle starts[] = {ROOTFS_ROOT, ROOTFS_ROOT};
     size_t used = 1;
     for (size_t i = 0; i < 2; ++i) {
@@ -172,7 +198,9 @@ static int received_query(const Rootfs *fs, const RootfsMessage *message, size_t
             return rootfs_apply_times(fs, starts[0], payload, packet->flags, packet->times);
         if (query == ROOTFS_OPEN && ((packet->flags & O_ACCMODE) == O_ACCMODE ||
             (packet->flags & ~(O_ACCMODE | O_CREAT | O_EXCL | O_TRUNC | O_APPEND | O_DIRECTORY |
-                               O_NOFOLLOW | O_NONBLOCK)))) return EINVAL;
+                               O_NOFOLLOW | O_NONBLOCK | O_SYMLINK)) ||
+            ((packet->flags & O_SYMLINK) && (packet->flags & ~O_DIRECTORY) != (O_SYMLINK | O_NOFOLLOW))))
+            return EINVAL;
         // In the single-threaded broker, creation modes already include the
         // calling guest's umask. Do not apply the supervisor's umask again.
         int creating = query == ROOTFS_MKDIR || (query == ROOTFS_OPEN && (packet->flags & O_CREAT));

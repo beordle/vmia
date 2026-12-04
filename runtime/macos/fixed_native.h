@@ -13,6 +13,8 @@ const char *fixed_native_install(GuestMemory *memory, const ElfImage *program, c
 
 int fixed_native_run(GuestMemory *memory, GuestAddress sp, GuestAddress entry,
                      pthread_mutex_t *lock, int diagnostic_fd, int trace);
+int fixed_native_checkpoint_prepare(int fd, int elf, int saving);
+int fixed_native_restore(GuestMemory *memory, pthread_mutex_t *lock, int diagnostic_fd, int trace);
 
 int fixed_native_active(void);
 int fixed_native_has_thread_pending(void);

@@ -70,6 +70,7 @@ int64_t kernel_futex_op_tid(KernelFutexTable *table, const GuestMemory *memory,
 int64_t kernel_futex_op(KernelFutexTable *table, const GuestMemory *memory,
                         const uint64_t args[6], const KernelFutexHooks *hooks);
 
+// private_key is 1 for FUTEX_PRIVATE_FLAG and 0 for shared wakes such as clear_child_tid.
 int kernel_futex_wake(KernelFutexTable *table, uint64_t address, int count,
                       unsigned private_key, uint32_t mask);
 

@@ -41,6 +41,8 @@ runtime=$(CDPATH= cd -- "$platform/.." && pwd)
     "$runtime/core/file_io.c" \
     "$runtime/core/fd_events.c" \
     "$runtime/core/socket.c" \
+    "$runtime/core/dns.c" \
+    "$runtime/core/egress.c" \
     "$runtime/arch/aarch64/shadow_emit.c" \
     "$runtime/arch/aarch64/shadow_entry.S" \
     "$platform/win_hal.c" \

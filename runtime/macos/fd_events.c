@@ -1,4 +1,5 @@
 #include "fd_events.h"
+#include "../perf/darwin/perf.h"
 #include "guest_code.h"
 #include "darwin_guest.h"
 #include "../core/errno_map.h"
@@ -48,6 +49,7 @@ typedef struct {
 typedef struct {
     int descriptors[2];
     int socket, disabled;
+    int proxy_write_paused;
     int64_t last_read_avail;
     EventCounter *counter;
 } NativeWatch;
@@ -294,6 +296,15 @@ static const struct { uint16_t guest; short native; } poll_bits[] = {
     {LINUX_POLLWRNORM, POLLWRNORM}, {0x200, POLLWRBAND},
 };
 
+static uint16_t proxy_poll_events(GuestFdResource resource, uint16_t interest) {
+    unsigned requested = interest | ((interest & LINUX_POLLRDNORM) ? GUEST_EVENT_IN : 0) |
+                                   ((interest & LINUX_POLLWRNORM) ? GUEST_EVENT_OUT : 0);
+    unsigned ready = guest_socket_poll(resource, requested);
+    if (ready & GUEST_EVENT_IN) ready |= LINUX_POLLRDNORM;
+    if (ready & GUEST_EVENT_OUT) ready |= LINUX_POLLWRNORM;
+    return (uint16_t)(ready & (interest | GUEST_EVENT_ERR | GUEST_EVENT_HUP));
+}
+
 static int64_t poll_files(GuestPollFd *fds, size_t count, int64_t *remaining) {
     struct pollfd stack_native[128];
     GuestFileDescription *stack_files[64];
@@ -357,43 +368,65 @@ static int64_t poll_files(GuestPollFd *fds, size_t count, int64_t *remaining) {
             if (fd->events & poll_bits[bit].guest) pair[0].events |= poll_bits[bit].native;
     }
 
-    int result, error;
-    do {
+    int result, error, ready;
+    for (;;) {
         int64_t rounded_ms = *remaining / 1000000 + (*remaining % 1000000 > 0);
         int milliseconds = invalid ? 0 : *remaining < 0 ? -1 : rounded_ms > INT_MAX ? INT_MAX : (int)rounded_ms;
+        int pending = 0;
+        for (size_t index = 0; index < count; ++index) {
+            if (!files[index]) continue;
+            GuestFdResource resource = *guest_file_resource(files[index]);
+            if (!guest_socket_uses_proxy(resource)) continue;
+            if (proxy_poll_events(resource, fds[index].events)) milliseconds = 0;
+            short handshake = guest_socket_connect_events(resource);
+            struct pollfd *source = &native[2 * index];
+            source->events = handshake;
+            if (handshake) {
+                int deadline = guest_socket_connect_timeout(resource);
+                if (milliseconds < 0 || deadline < milliseconds) milliseconds = deadline;
+                pending = 1;
+            } else {
+                for (size_t bit = 0; bit < sizeof(poll_bits) / sizeof(poll_bits[0]); ++bit)
+                    if (fds[index].events & poll_bits[bit].guest) source->events |= poll_bits[bit].native;
+            }
+        }
         uint64_t start = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
         if (milliseconds) {
             guest_code_host_block();
-            pthread_mutex_unlock(events.lock);
+            perf_process_unlock(events.lock);
         }
         result = poll(native, (nfds_t)(2 * count), milliseconds);
         error = errno;
         if (milliseconds) {
-            pthread_mutex_lock(events.lock);
+            perf_process_lock(events.lock);
             guest_code_host_unblock();
         }
         if (*remaining > 0) {
             uint64_t elapsed = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - start;
             *remaining = elapsed >= (uint64_t)*remaining ? 0 : *remaining - (int64_t)elapsed;
         }
-        if (result || invalid) break;
-    } while (*remaining > 0);
-
-    int ready = 0;
-    for (size_t index = 0; index < count; ++index) {
-        GuestPollFd *fd = &fds[index];
-        const struct pollfd *pair = native + 2 * index;
-        if (counters[index]) {
-            if (pair[0].revents & POLLIN) fd->revents |= fd->events & (GUEST_EVENT_IN | LINUX_POLLRDNORM);
-            if (pair[1].revents & POLLIN) fd->revents |= fd->events & (GUEST_EVENT_OUT | LINUX_POLLWRNORM);
-        } else {
-            for (size_t bit = 0; bit < sizeof(poll_bits) / sizeof(poll_bits[0]); ++bit)
-                if (pair[0].revents & poll_bits[bit].native) fd->revents |= poll_bits[bit].guest &
-                    (fd->events | GUEST_EVENT_ERR | GUEST_EVENT_HUP | LINUX_POLLNVAL);
+        ready = 0;
+        if (result < 0) break;
+        for (size_t index = 0; index < count; ++index) {
+            GuestPollFd *fd = &fds[index];
+            const struct pollfd *pair = native + 2 * index;
+            const GuestFdResource *file = files[index] ? guest_file_resource(files[index]) : NULL;
+            if (file && guest_socket_uses_proxy(*file)) {
+                fd->revents = proxy_poll_events(*file, fd->events);
+            } else if (counters[index]) {
+                if (pair[0].revents & POLLIN) fd->revents |= fd->events & (GUEST_EVENT_IN | LINUX_POLLRDNORM);
+                if (pair[1].revents & POLLIN) fd->revents |= fd->events & (GUEST_EVENT_OUT | LINUX_POLLWRNORM);
+            } else {
+                for (size_t bit = 0; bit < sizeof(poll_bits) / sizeof(poll_bits[0]); ++bit)
+                    if (pair[0].revents & poll_bits[bit].native) fd->revents |= poll_bits[bit].guest &
+                        (fd->events | GUEST_EVENT_ERR | GUEST_EVENT_HUP | LINUX_POLLNVAL);
+            }
+            ready += fd->revents != 0;
         }
-        ready += fd->revents != 0;
-        if (files[index]) guest_file_release(files[index]);
+        if (ready || !*remaining || (!pending && !(*remaining > 0 && !result))) break;
     }
+    for (size_t index = 0; index < count; ++index)
+        if (files[index]) guest_file_release(files[index]);
     if (native != stack_native) free(native);
     if (files != stack_files) free(files);
     if (counters != stack_counters) free(counters);
@@ -438,20 +471,45 @@ static int64_t epoll_wait(int fd, GuestFdEvent *output, size_t capacity, int mil
         return -12;
     }
     while (1) {
-        struct timespec timeout;
+        uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        uint64_t wait_ns = 0;
+        int timed = milliseconds >= 0, proxy_deadline = 0;
         if (milliseconds >= 0) {
-            uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-            uint64_t remaining = deadline > now ? deadline - now : 0;
-            timeout = (struct timespec){remaining / 1000000000, remaining % 1000000000};
+            wait_ns = deadline > now ? deadline - now : 0;
         }
+        for (const GuestFdWatch *registration = queue->watches.head; registration; registration = registration->next) {
+            if (!registration->file) continue;
+            NativeWatch *watch = registration->native;
+            GuestFdResource resource = *guest_file_resource(registration->file);
+            if (!watch->socket || watch->disabled || !guest_socket_uses_proxy(resource)) continue;
+            if (guest_socket_connect_events(resource)) (void)guest_socket_poll(resource, registration->event.flags);
+            short handshake = guest_socket_connect_events(resource);
+            int pause_write = handshake == POLLIN;
+            if (pause_write != watch->proxy_write_paused && watch->descriptors[1] >= 0) {
+                struct kevent filter;
+                EV_SET(&filter, watch->descriptors[1], EVFILT_WRITE, pause_write ? EV_DISABLE : EV_ENABLE,
+                       0, 0, (void *)((registration->token << 1) | 1));
+                if (kevent(queue->queue, &filter, 1, NULL, 0, NULL) == 0) watch->proxy_write_paused = pause_write;
+            }
+            if (handshake) {
+                uint64_t limit = (uint64_t)guest_socket_connect_timeout(resource) * 1000000;
+                if (!timed || limit < wait_ns) {
+                    timed = proxy_deadline = 1;
+                    wait_ns = limit;
+                }
+            }
+        }
+        struct timespec timeout = {wait_ns / 1000000000, wait_ns % 1000000000};
         guest_code_host_block();
-        pthread_mutex_unlock(events.lock);
-        int count = kevent(queue->queue, NULL, 0, native, (int)capacity, milliseconds < 0 ? NULL : &timeout);
+        perf_process_unlock(events.lock);
+        int count = kevent(queue->queue, NULL, 0, native, (int)capacity, timed ? &timeout : NULL);
         int error = errno;
-        pthread_mutex_lock(events.lock);
+        perf_process_lock(events.lock);
         guest_code_host_unblock();
         if (count <= 0) {
             if (count < 0) ready = -darwin_linux_errno(error);
+            if (!count && proxy_deadline && (!deadline || clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < deadline))
+                continue;
             break;
         }
         for (int index = 0; index < count; ++index) {
@@ -474,6 +532,14 @@ static int64_t epoll_wait(int fd, GuestFdEvent *output, size_t capacity, int mil
             }
             uint32_t flags = watch->counter ? guest_event_counter_ready(watch->counter->state)
                                            : translate_poll_event(&native[index], cookie, watch->socket);
+            if (watch->socket && registration->file) {
+                GuestFdResource resource = *guest_file_resource(registration->file);
+                if (guest_socket_uses_proxy(resource)) {
+                    int handshaking = guest_socket_connect_events(resource) || watch->proxy_write_paused;
+                    uint32_t actual = guest_socket_poll(resource, registration->event.flags);
+                    flags = handshaking || (actual & GUEST_EVENT_ERR) ? actual : flags & actual;
+                }
+            }
             GuestFdEvent event = guest_fd_watch_event(registration, flags);
             if (!event.flags) continue;
             if (entry < ready) output[entry].flags |= event.flags;
@@ -684,10 +750,10 @@ static int64_t timer_read(EventTimer *timer, GuestAddress address) {
         if (timer->nonblocking) return -11;
         struct pollfd wait = {timer->queue, POLLIN, 0};
         guest_code_host_block();
-        pthread_mutex_unlock(events.lock);
+        perf_process_unlock(events.lock);
         int result = poll(&wait, 1, -1);
         int error = errno;
-        pthread_mutex_lock(events.lock);
+        perf_process_lock(events.lock);
         guest_code_host_unblock();
         if (result < 0) return -darwin_linux_errno(error);
     }
@@ -709,7 +775,7 @@ int64_t darwin_event_io(GuestFdResource resource, GuestAddress address, size_t s
         result = writing ? guest_event_counter_write(&next, value) : guest_event_counter_read(&next, &value);
         if (result == -11 && !counter->nonblocking) {
             guest_code_host_block();
-            int error = pthread_cond_wait(&counter->changed, events.lock);
+            int error = perf_process_cond_wait(&counter->changed, events.lock);
             guest_code_host_unblock();
             if (error) { result = -darwin_linux_errno(error); break; }
             continue;

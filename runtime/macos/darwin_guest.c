@@ -1,10 +1,13 @@
 #include "darwin_guest.h"
+#include "../core/dns.h"
+#include "../perf/darwin/perf.h"
 #include "fd_events.h"
 #include "fixed_native.h"
 #include "guest_code.h"
 #include "guest_futex.h"
 #include "guest_jit.h"
 #include "instance_jobs.h"
+#include "process.h"
 #include "rootfs.h"
 #include "signal_frame.h"
 #include "unix_message.h"
@@ -20,6 +23,8 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <sys/file.h>
@@ -58,16 +63,24 @@ typedef struct {
     int mount;
     int listing;
     unsigned path_flags;
+    unsigned link_length;
+    char link_target[];
 } GuestVfsFile;
 
 static struct {
     GuestMemory *memory;
     GuestFdTable files;
     int rootfs;
+    int broker;
     int in_instance;
+    int trace_file_io;
     mode_t file_mask;
     uint64_t brk;
+    uint64_t proc_virtual_bytes;
+    uint64_t proc_version;
+    int proc_publish_active;
     RootfsHandle cwd, executable;
+    char virtual_cwd[ROOTFS_PATH_MAX];
     uint64_t image_base;
     size_t image_size;
     DarwinGuestExec exec;
@@ -83,6 +96,20 @@ static _Atomic uint64_t host_pending_mask;
 static _Atomic int32_t host_pending_pid[64];
 static GuestSockets sockets;
 static KernelVfs vfs;
+
+static uint64_t file_io_start(void) {
+    return task.trace_file_io ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
+}
+
+static void trace_file_io(const char *operation, uint64_t start) {
+    if (!start) return;
+    uint64_t end = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (end - start < 5000000) return;
+    uint64_t thread = 0;
+    pthread_threadid_np(NULL, &thread);
+    dprintf(STDERR_FILENO, "elfrun file_io op=%s pid=%d thread=%llu start_us=%llu elapsed_us=%llu\n",
+            operation, getpid(), thread, start / 1000, (end - start) / 1000);
+}
 
 int darwin_linux_to_darwin_sig(int lsig) {
     if (lsig <= 0 || lsig > 31) return 0;
@@ -155,21 +182,23 @@ static int64_t darwin_vfs_ppid(void) {
 }
 
 static int darwin_vfs_describe_fd(GuestFdResource res, char *out, size_t cap);
-static void unlock_sockets(void) {
+static int darwin_proc_summary(KernelProcSummary *summary, int32_t **pids);
+static int darwin_proc_task(int32_t pid, KernelProcTask *process);
+static void unlock_for_io(void) {
     guest_code_host_block();
-    pthread_mutex_unlock(task.lock);
+    perf_process_unlock(task.lock);
 }
-static void lock_sockets(void) {
-    pthread_mutex_lock(task.lock);
+static void relock_after_io(void) {
+    perf_process_lock(task.lock);
     guest_code_host_unblock();
 }
 static void darwin_block_unlock(void *ctx) {
     (void)ctx;
-    unlock_sockets();
+    unlock_for_io();
 }
 static void darwin_block_lock(void *ctx) {
     (void)ctx;
-    lock_sockets();
+    relock_after_io();
 }
 static const KernelBlockHooks darwin_io_hooks = {
     .unlock_before_sleep = darwin_block_unlock,
@@ -201,11 +230,28 @@ GuestFdResource darwin_stream_file(int fd) {
     return resource;
 }
 
-int darwin_guest_init(GuestMemory *memory, int rootfs, int in_instance, DarwinGuestExec exec,
+int darwin_guest_process_lock_init(pthread_mutex_t *lock) {
+    pthread_mutexattr_t attributes;
+    int error = pthread_mutexattr_init(&attributes);
+    if (error) return error;
+    // Short translation and syscall sections share this lock. Allow a running
+    // thread to acquire a free lock while a woken waiter is being scheduled.
+    error = pthread_mutexattr_setpolicy_np(&attributes, PTHREAD_MUTEX_POLICY_FIRSTFIT_NP);
+    if (!error) error = pthread_mutex_init(lock, &attributes);
+    pthread_mutexattr_destroy(&attributes);
+    return error;
+}
+
+static int64_t darwin_vfs_reopen_fd(GuestFdResource resource, int dir_required, uint64_t flags);
+
+int darwin_guest_init(GuestMemory *memory, int rootfs, int broker, int in_instance, DarwinGuestExec exec,
                       pthread_mutex_t *process_lock) {
     task.memory = memory;
     task.rootfs = rootfs;
+    task.broker = broker;
     task.in_instance = in_instance;
+    const char *trace_io = getenv(WORKER_TRACE_FILE_IO_ENV);
+    task.trace_file_io = trace_io && !strcmp(trace_io, "1");
     task.file_mask = 022;
     task.exec = exec;
     task.lock = process_lock;
@@ -222,16 +268,28 @@ int darwin_guest_init(GuestMemory *memory, int rootfs, int in_instance, DarwinGu
     task.cap_inheritable = 0u;
     guest_fd_table_init(&task.files);
     kernel_signal_state_init(&sigstate);
-    sockets = (GuestSockets){.memory = memory, .files = &task.files, .unlock = unlock_sockets, .lock = lock_sockets,
+    sockets = (GuestSockets){.memory = memory, .files = &task.files, .unlock = unlock_for_io, .lock = relock_after_io,
                              .local_path = in_instance ? local_socket_path : NULL};
     kernel_vfs_init(&vfs, GUEST_AARCH64,
                     KERNEL_VFS_MOUNT_PROC | KERNEL_VFS_MOUNT_DEV | KERNEL_VFS_MOUNT_SYS,
                     memory, &task.files, darwin_vfs_random, darwin_vfs_pid, darwin_vfs_ppid);
     vfs.describe_host_fd = darwin_vfs_describe_fd;
+    if (vmia_dns_port()) {
+        vfs.strict_dns = 1;
+        vfs.resolv_conf = VMIA_DNS_RESOLV_CONF;
+    }
+    vfs.reopen_host_fd = darwin_vfs_reopen_fd;
+    if (in_instance) {
+        vfs.proc_summary = darwin_proc_summary;
+        vfs.proc_task = darwin_proc_task;
+    }
     darwin_fd_events_init(&task.files, memory, process_lock);
-    for (int fd = 0; fd < 3; ++fd)
-        if (fcntl(fd, F_GETFD) >= 0 && guest_fd_install(&task.files, fd, darwin_stream_file(fd), 0) < 0)
-            return -1;
+    for (int fd = 0; fd < 3; ++fd) {
+        if (fcntl(fd, F_GETFD) < 0) continue;
+        GuestFdResource resource = darwin_stream_file(fd);
+        if (in_instance && isatty(fd) && darwin_import_character_file(fd, &resource)) return -1;
+        if (guest_fd_install(&task.files, fd, resource, 0) < 0) return -1;
+    }
     return 0;
 }
 
@@ -260,6 +318,43 @@ void darwin_guest_image(uint64_t base, size_t size, uint64_t brk) {
     task.image_size = size;
 }
 
+int darwin_guest_checkpoint_state(DarwinCheckpointState *state) {
+    if (task.rootfs >= 0 || task.in_instance || task.virtual_cwd[0] || darwin_guest_pending_signals()) return ENOTSUP;
+    for (int number = 1; number <= 64; ++number) {
+        LinuxSigAction action = task.signals[number];
+        if (action.handler || action.flags || action.restorer || action.mask) return ENOTSUP;
+    }
+    if (task.files.used_bitmap[0] & ~UINT64_C(7)) return ENOTSUP;
+    for (size_t word = 1; word < GUEST_FD_BITMAP_WORDS; ++word)
+        if (task.files.used_bitmap[word]) return ENOTSUP;
+    for (int fd = 0; fd < 3; ++fd) {
+        const GuestFdResource *file = guest_fd_get(&task.files, fd);
+        if (file && (file->kind != GUEST_FILE_STREAM || file->handle != (uintptr_t)fd ||
+                     guest_fd_get_flags(&task.files, fd))) return ENOTSUP;
+    }
+    state->stdio_mask = (uint32_t)(task.files.used_bitmap[0] & 7);
+    state->image_base = task.image_base;
+    state->image_size = task.image_size;
+    state->brk = task.brk;
+    state->umask = task.file_mask;
+    state->cmdline_len = (uint32_t)vfs.cmdline_len;
+    memcpy(state->cmdline, vfs.cmdline, vfs.cmdline_len);
+    strcpy(state->exe_path, vfs.exe_path);
+    memcpy(state->rlimits, task.rlimits, sizeof(state->rlimits));
+    return 0;
+}
+
+int darwin_guest_restore_checkpoint_state(const DarwinCheckpointState *state) {
+    if (state->stdio_mask != (task.files.used_bitmap[0] & 7)) return EINVAL;
+    task.file_mask = (mode_t)state->umask;
+    vfs.cmdline_len = state->cmdline_len;
+    memcpy(vfs.cmdline, state->cmdline, vfs.cmdline_len);
+    strcpy(vfs.exe_path, state->exe_path);
+    memcpy(task.rlimits, state->rlimits, sizeof(task.rlimits));
+    darwin_guest_image(state->image_base, state->image_size, state->brk);
+    return 0;
+}
+
 static int64_t job_call(JobRequest request, int argument, int *output) {
     JobReply reply;
     int file;
@@ -267,6 +362,80 @@ static int64_t job_call(JobRequest request, int argument, int *output) {
     if (output) *output = file;
     else if (file >= 0) close(file);
     return error ? -darwin_linux_errno(error) : reply.value;
+}
+
+static int darwin_proc_summary(KernelProcSummary *summary, int32_t **pids) {
+    JobRequest request = {.operation = JOB_PROC_SUMMARY, .argument = pids != NULL};
+    JobReply reply;
+    int file = -1;
+    int error = instance_job_call(task.rootfs, request, -1, &reply, &file);
+    if (error) return -darwin_linux_errno(error);
+    *summary = reply.summary;
+    if (pids) *pids = NULL;
+    if (!pids || !summary->processes) {
+        if (file >= 0) close(file);
+        return 0;
+    }
+    if (file < 0) return -LINUX_EIO;
+    size_t size = (size_t)summary->processes * sizeof(**pids);
+    int32_t *list = malloc(size);
+    if (!list) { close(file); return -LINUX_ENOMEM; }
+    size_t done = 0;
+    while (done < size) {
+        ssize_t bytes = pread(file, (char *)list + done, size - done, (off_t)done);
+        if (bytes < 0 && errno == EINTR) continue;
+        if (bytes <= 0) { error = bytes ? errno : EIO; break; }
+        done += (size_t)bytes;
+    }
+    close(file);
+    if (error) { free(list); return -darwin_linux_errno(error); }
+    *pids = list;
+    return 0;
+}
+
+static int darwin_proc_task(int32_t pid, KernelProcTask *process) {
+    JobRequest request = {.operation = JOB_PROC_TASK, .target = pid};
+    JobReply reply;
+    int file = -1;
+    int error = instance_job_call(task.rootfs, request, -1, &reply, &file);
+    if (file >= 0) close(file);
+    if (error) return -darwin_linux_errno(error);
+    *process = reply.task;
+    return 0;
+}
+
+static JobRequest proc_identity_request(uint64_t virtual_bytes) {
+    JobRequest request = {.operation = JOB_PROC_IDENTITY, .proc_version = ++task.proc_version};
+    kernel_vfs_proc_identity(&vfs, virtual_bytes, &request.identity);
+    return request;
+}
+
+void darwin_guest_set_proc_identity(size_t argc, char *const argv[]) {
+    kernel_vfs_set_process_info(&vfs, NULL, argc, argv);
+    if (!task.in_instance) return;
+    uint64_t bytes = mm_mapped_bytes(task.memory);
+    if (job_call(proc_identity_request(bytes), -1, NULL) == 0) task.proc_virtual_bytes = bytes;
+}
+
+void darwin_guest_proc_memory_changed(void) {
+    if (!task.in_instance || task.proc_publish_active) return;
+    uint64_t bytes = mm_mapped_bytes(task.memory);
+    if (bytes == task.proc_virtual_bytes) return;
+
+    // One publisher per process. Concurrent mapping changes are picked up from
+    // the latest map after the round trip, without a separate IPC for each one.
+    task.proc_publish_active = 1;
+    do {
+        JobRequest request = proc_identity_request(bytes);
+        unlock_for_io();
+        int64_t result = job_call(request, -1, NULL);
+        relock_after_io();
+        if (result < 0) break;
+        // An exec may have published a newer identity while we were unlocked.
+        if (request.proc_version == task.proc_version) task.proc_virtual_bytes = bytes;
+        bytes = mm_mapped_bytes(task.memory);
+    } while (bytes != task.proc_virtual_bytes);
+    task.proc_publish_active = 0;
 }
 
 void darwin_guest_on_exec(void) {
@@ -284,10 +453,10 @@ static int64_t stream_transfer(const void *context, GuestFdResource resource, vo
     (void)context;
     int fd = (int)resource.handle;
     guest_code_host_block();
-    pthread_mutex_unlock(task.lock);
+    perf_process_unlock(task.lock);
     ssize_t result = writing ? write(fd, buffer, count) : read(fd, buffer, count);
     int error = errno;
-    pthread_mutex_lock(task.lock);
+    perf_process_lock(task.lock);
     guest_code_host_unblock();
     if (result < 0 && writing && error == EPIPE && task.signals[13].handler == 0) {
         // Default SIGPIPE disposition in Linux terminates the process.
@@ -306,6 +475,17 @@ int darwin_path_only(GuestFdResource resource) {
     return path_flags(resource) != 0;
 }
 
+enum {
+    MEMFD_SEAL_SLOTS   = 64,
+    LINUX_F_ADD_SEALS  = 1033,
+    LINUX_F_GET_SEALS  = 1034,
+    LINUX_F_SEAL_SEAL   = 1,
+    LINUX_F_SEAL_SHRINK = 2,
+    LINUX_F_SEAL_GROW   = 4,
+    LINUX_F_SEAL_WRITE  = 8,
+    LINUX_F_SEAL_FUTURE_WRITE = 16,
+    LINUX_F_SEAL_EXEC   = 32,
+};
 static int memfd_get_seals(int nfd, uint32_t *seals_out, char *name_out, size_t name_cap);
 
 static int64_t rw(GuestFdResource resource, GuestAddress address, size_t count, int writing) {
@@ -391,25 +571,35 @@ static RootfsHandle path_handle(const GuestFdResource *resource) {
     return (RootfsHandle){(int)resource->handle, ((const GuestVfsFile *)resource->metadata)->mount};
 }
 
+static int path_from_virtual_dir(GuestPath *path, const char *base) {
+    char absolute[ROOTFS_PATH_MAX];
+    int requires_directory;
+    int error = kernel_vfs_normalize(base, path->name, absolute, sizeof(absolute), &requires_directory);
+    if (error) return error;
+    size_t length = strlen(absolute);
+    if (requires_directory && length > 1) {
+        if (length + 1 >= sizeof(absolute)) return -LINUX_ENAMETOOLONG;
+        absolute[length++] = '/';
+    }
+    absolute[length] = '\0';
+    memcpy(path->name, absolute, length + 1);
+    path->start = ROOTFS_ROOT;
+    return 0;
+}
+
 static int guest_path(int dir, uint64_t address, GuestPath *path) {
     path->start = ROOTFS_ROOT;
     int error = guest_copy_string(task.memory, address, path->name, sizeof(path->name));
     if (error || path->name[0] == '/' || !path->name[0]) return error;
     if (dir == LINUX_AT_FDCWD) {
+        if (task.virtual_cwd[0]) return path_from_virtual_dir(path, task.virtual_cwd);
         path->start = task.cwd;
     } else {
         const GuestFdResource *resource = guest_fd_get(&task.files, dir);
         if (!resource) return -9;
         char vbase[128];
-        if (resource->kind == GUEST_FILE_KERNEL && kernel_vfs_dir_path(*resource, vbase, sizeof(vbase)) == 0) {
-            char combined[ROOTFS_PATH_MAX];
-            int n = snprintf(combined, sizeof(combined), "%s%s%s",
-                             vbase, strcmp(vbase, "/") ? "/" : "", path->name);
-            if (n < 0 || (size_t)n >= sizeof(combined)) return -LINUX_ENAMETOOLONG;
-            memcpy(path->name, combined, (size_t)n + 1);
-            path->start = ROOTFS_ROOT;
-            return 0;
-        }
+        if (kernel_vfs_dir_path(*resource, vbase, sizeof(vbase)) == 0)
+            return path_from_virtual_dir(path, vbase);
         if (resource->kind != GUEST_FILE_DIRECTORY) return -20;
         path->start = path_handle(resource);
     }
@@ -426,6 +616,12 @@ static int describe_path(RootfsHandle object, RootfsReply *reply) {
         ? -darwin_linux_errno(errno) : 0;
 }
 
+static int describe_cwd(RootfsReply *reply) {
+    if (!task.virtual_cwd[0]) return describe_path(task.cwd, reply);
+    strcpy(reply->path, task.virtual_cwd);
+    return 0;
+}
+
 static int local_socket_path(enum GuestLocalOperation op, int socket, const char *path, char *name) {
     RootfsReply reply;
     if (op == GUEST_LOCAL_NAME) {
@@ -436,7 +632,7 @@ static int local_socket_path(enum GuestLocalOperation op, int socket, const char
     }
     char resolved[ROOTFS_PATH_MAX];
     if (path[0] != '/' && path[0] != '@') {
-        if (describe_path(task.cwd, &reply)) return ENOENT;
+        if (describe_cwd(&reply)) return ENOENT;
         int size = snprintf(resolved, sizeof(resolved), "%s/%s", reply.path, path);
         if (size < 0 || size >= (int)sizeof(resolved)) return ENAMETOOLONG;
         path = resolved;
@@ -557,6 +753,8 @@ static int64_t open_device(const char *path, uint64_t flags) {
         return fd < 0 ? -5 : register_opened(darwin_native_file(fd), flags);
     }
     if (!strcmp(path, "dev/tty")) {
+        if ((flags & (LINUX_O_CREAT | LINUX_O_EXCL)) == (LINUX_O_CREAT | LINUX_O_EXCL)) return -LINUX_EEXIST;
+        flags &= ~(LINUX_O_CREAT | LINUX_O_EXCL | LINUX_O_TRUNC | LINUX_O_NOFOLLOW);
         int64_t number = job_call((JobRequest){.operation = JOB_TTY_CURRENT}, -1, NULL);
         return number < 0 ? number : open_pty_peer((uint32_t)number, flags | LINUX_O_NOCTTY);
     }
@@ -599,7 +797,7 @@ static int64_t open_path_device(const GuestPath *path, uint64_t flags) {
 }
 
 static int darwin_vfs_describe_fd(GuestFdResource res, char *out, size_t cap) {
-    if (res.kind == GUEST_FILE_NATIVE && !res.metadata) {
+    if (res.kind == GUEST_FILE_NATIVE && (!res.metadata || path_handle(&res).mount < 0)) {
         char mname[256];
         if (memfd_get_seals((int)res.handle, NULL, mname, sizeof(mname)) == 0) {
             snprintf(out, cap, "/memfd:%s (deleted)", mname);
@@ -616,6 +814,72 @@ static int darwin_vfs_describe_fd(GuestFdResource res, char *out, size_t cap) {
     memcpy(out, reply.path, len);
     out[len] = '\0';
     return 0;
+}
+
+static int64_t darwin_vfs_reopen_fd(GuestFdResource resource, int dir_required, uint64_t flags) {
+    if (resource.kind != GUEST_FILE_NATIVE && resource.kind != GUEST_FILE_DIRECTORY)
+        return KERNEL_VFS_PASSTHROUGH;
+    int source = (int)resource.handle;
+    struct stat identity, reopened;
+    if (fstat(source, &identity)) return -darwin_linux_errno(errno);
+    if (!S_ISREG(identity.st_mode) && !S_ISDIR(identity.st_mode)) return KERNEL_VFS_PASSTHROUGH;
+    if (flags & LINUX_O_NOFOLLOW) return -LINUX_ELOOP;
+    if ((flags & (LINUX_O_CREAT | LINUX_O_EXCL)) == (LINUX_O_CREAT | LINUX_O_EXCL)) return -LINUX_EEXIST;
+    if ((dir_required || (flags & LINUX_O_DIRECTORY)) && !S_ISDIR(identity.st_mode)) return -LINUX_ENOTDIR;
+    if ((flags & KOPEN_ACCMODE) == KOPEN_ACCMODE) return -LINUX_EINVAL;
+    if (flags & ~(uint64_t)(KOPEN_ACCMODE | LINUX_O_CREAT | LINUX_O_EXCL | LINUX_O_TRUNC |
+                           LINUX_O_APPEND | LINUX_O_NONBLOCK | LINUX_O_DIRECTORY | LINUX_O_NOCTTY |
+                           LINUX_O_CLOEXEC | LINUX_O_PATH | LINUX_O_LARGEFILE)) return -LINUX_EINVAL;
+
+    int native = (int)(flags & KOPEN_ACCMODE);
+    if (flags & LINUX_O_APPEND) native |= O_APPEND;
+    if (flags & LINUX_O_NONBLOCK) native |= O_NONBLOCK;
+    int file = -1, mount = -1;
+    RootfsHandle original = resource.metadata ? path_handle(&resource) : ROOTFS_ROOT;
+    if (original.mount < 0 && S_ISREG(identity.st_mode)) {
+        file = rootfs_reopen_memfd(task.broker, source, native);
+        if (file < 0) {
+            int error = errno;
+            if (error != ENOENT || memfd_get_seals(source, NULL, NULL, 0) == 0 || guest_jit_backing_fd(source))
+                return -darwin_linux_errno(error);
+        }
+    }
+    if (file < 0) {
+        RootfsReply path, reply;
+        if (original.mount < 0) return KERNEL_VFS_PASSTHROUGH;
+        int error = describe_path(original, &path);
+        if (error) return error;
+        if (S_ISDIR(identity.st_mode)) native |= O_DIRECTORY;
+        if (rootfs_at(task.rootfs, ROOTFS_OPEN, ROOTFS_ROOT, path.path, ROOTFS_ROOT, "",
+                      native, 0, &reply, &file)) return -darwin_linux_errno(errno);
+        if (file < 0) return -LINUX_EIO;
+        mount = reply.mount;
+    }
+
+    int error = fstat(file, &reopened) ? errno : 0;
+    if (!error && (reopened.st_dev != identity.st_dev || reopened.st_ino != identity.st_ino)) error = ENOENT;
+    if (!error && (flags & LINUX_O_TRUNC)) {
+        uint32_t seals;
+        if (memfd_get_seals(file, &seals, NULL, 0) == 0 &&
+            ((seals & LINUX_F_SEAL_WRITE) || ((seals & LINUX_F_SEAL_SHRINK) && reopened.st_size))) error = EPERM;
+        else if (ftruncate(file, 0)) error = errno;
+    }
+    GuestFdResource result = darwin_native_file(file);
+    if (!error && (mount >= 0 || (flags & LINUX_O_PATH))) {
+        GuestVfsFile *metadata = malloc(sizeof(*metadata));
+        if (!metadata) error = ENOMEM;
+        else {
+            *metadata = (GuestVfsFile){.mount = mount, .listing = -1,
+                .path_flags = flags & LINUX_O_PATH ? (unsigned)(flags & ~LINUX_O_CLOEXEC) : 0};
+            result.metadata = metadata;
+            if (S_ISDIR(identity.st_mode)) result.kind = GUEST_FILE_DIRECTORY;
+        }
+    }
+    if (error) {
+        close(file);
+        return -darwin_linux_errno(error);
+    }
+    return register_opened(result, flags);
 }
 
 static int resolve_abs_guest_path(const GuestPath *gp, char out[KERNEL_VFS_PATH_MAX], int *dir_req) {
@@ -656,18 +920,23 @@ static int64_t open_guest(int dir, uint64_t address, uint64_t flags, mode_t mode
     if (flags & LINUX_O_NONBLOCK) native |= O_NONBLOCK;
     if (flags & LINUX_O_DIRECTORY) native |= O_DIRECTORY;
     if (flags & LINUX_O_NOFOLLOW) native |= O_NOFOLLOW;
+    if ((flags & (LINUX_O_PATH | LINUX_O_NOFOLLOW)) == (LINUX_O_PATH | LINUX_O_NOFOLLOW))
+        native |= O_SYMLINK;
     RootfsReply reply;
     int file;
     if (rootfs_at(task.rootfs, ROOTFS_OPEN, path.start, path.name, ROOTFS_ROOT, "", native, mode & ~task.file_mask, &reply, &file))
         return -darwin_linux_errno(errno);
     if (file < 0) return -5;
-    GuestVfsFile *metadata = malloc(sizeof(*metadata));
+    size_t link_length = native & O_SYMLINK ? strlen(reply.path) : 0;
+    GuestVfsFile *metadata = malloc(sizeof(*metadata) + link_length);
     if (!metadata) {
         close(file);
         return -12;
     }
     *metadata = (GuestVfsFile){.mount = reply.mount, .listing = -1,
-                              .path_flags = flags & LINUX_O_PATH ? (unsigned)(flags & ~LINUX_O_CLOEXEC) : 0};
+                              .path_flags = flags & LINUX_O_PATH ? (unsigned)(flags & ~LINUX_O_CLOEXEC) : 0,
+                              .link_length = (unsigned)link_length};
+    if (link_length) memcpy(metadata->link_target, reply.path, link_length);
     GuestFdResource resource = darwin_native_file(file);
     struct stat opened_st;
     if (reply.directory) resource.kind = GUEST_FILE_DIRECTORY;
@@ -723,7 +992,11 @@ static int fd_status(int fd, struct stat *info) {
         return 0;
     }
     int native = guest_socket_resource(*resource) ? (int)guest_socket_handle(*resource) : (int)resource->handle;
-    return fstat(native, info) ? -darwin_linux_errno(errno) : 0;
+    if (fstat(native, info)) return -darwin_linux_errno(errno);
+    if (resource->kind == GUEST_FILE_NATIVE && info->st_nlink && S_ISREG(info->st_mode) &&
+        (!resource->metadata || path_handle(resource).mount < 0) &&
+        (memfd_get_seals(native, NULL, NULL, 0) == 0 || guest_jit_backing_fd(native))) info->st_nlink = 0;
+    return 0;
 }
 
 static int emit_kernel_stat(const KernelStat *ks, uint64_t address) {
@@ -771,8 +1044,10 @@ static int stat_guest_path(int dir, uint64_t address, uint64_t out, uint64_t fla
     GuestPath gp;
     int gerr = guest_path(dir, address, &gp);
     if (!gerr) {
-        if (!gp.name[0] && (flags & LINUX_AT_EMPTY_PATH) && dir != LINUX_AT_FDCWD)
-            return stat_guest_fd(dir, out);
+        if (!gp.name[0] && (flags & LINUX_AT_EMPTY_PATH)) {
+            if (dir != LINUX_AT_FDCWD) return stat_guest_fd(dir, out);
+            if (task.virtual_cwd[0]) strcpy(gp.name, task.virtual_cwd);
+        }
         char abs_path[KERNEL_VFS_PATH_MAX];
         if (gp.name[0] && resolve_abs_guest_path(&gp, abs_path, NULL) == 0) {
             KernelStat ks;
@@ -791,6 +1066,8 @@ static int statx_guest(int dir, uint64_t address, uint64_t flags, uint64_t mask,
         (flags & STATX_SYNC_FLAGS) == STATX_SYNC_FLAGS || (mask & UINT64_C(0x80000000))) return -LINUX_EINVAL;
     GuestPath gp;
     if (guest_path(dir, address, &gp) == 0) {
+        if (!gp.name[0] && (flags & LINUX_AT_EMPTY_PATH) && dir == LINUX_AT_FDCWD && task.virtual_cwd[0])
+            strcpy(gp.name, task.virtual_cwd);
         if (!gp.name[0] && (flags & LINUX_AT_EMPTY_PATH) && dir != LINUX_AT_FDCWD) {
             const GuestFdResource *res = guest_fd_get(&task.files, dir);
             if (res && res->kind == GUEST_FILE_KERNEL && res->ops && res->ops->stat) {
@@ -927,9 +1204,33 @@ static int64_t pread_pwrite_guest(int fd, uint64_t buf_addr, size_t count, int64
     if (writing && guest_jit_backing_fd(native)) return -LINUX_EBADF;
     if (!count) return 0;
     void *data = guest_memory_data(task.memory, buf_addr);
-    ssize_t res = writing ? pwrite(native, data, count, (off_t)offset)
-                          : pread(native, data, count, (off_t)offset);
-    return res < 0 ? -darwin_linux_errno(errno) : res;
+    if (!writing) {
+        uint64_t start = file_io_start();
+        ssize_t result = pread(native, data, count, (off_t)offset);
+        int error = errno;
+        trace_file_io("pread", start);
+        return result < 0 ? -darwin_linux_errno(error) : result;
+    }
+
+    // Snapshot the source before another guest thread can replace its mapping.
+    // Mach can copy the range without taking a user-space fault on the source.
+    vm_offset_t snapshot;
+    mach_msg_type_number_t snapshot_size;
+    kern_return_t copied = mach_vm_read(mach_task_self(), (mach_vm_address_t)(uintptr_t)data,
+                                        count, &snapshot, &snapshot_size);
+    if (copied == KERN_NO_SPACE || copied == KERN_RESOURCE_SHORTAGE) return -LINUX_ENOMEM;
+    if (copied != KERN_SUCCESS) return -LINUX_EFAULT;
+
+    GuestFileDescription *file = guest_fd_acquire(&task.files, fd);
+    unlock_for_io();
+    uint64_t start = file_io_start();
+    ssize_t result = pwrite(native, (const void *)(uintptr_t)snapshot, snapshot_size, (off_t)offset);
+    int error = errno;
+    trace_file_io("pwrite", start);
+    mach_vm_deallocate(mach_task_self(), snapshot, snapshot_size);
+    relock_after_io();
+    guest_file_release(file);
+    return result < 0 ? -darwin_linux_errno(error) : result;
 }
 
 static int chmod_guest_fd(int fd, mode_t mode) {
@@ -1014,7 +1315,7 @@ static int access_guest_path(int dir, uint64_t address, uint64_t mode, uint64_t 
     if (error) return error;
     char abs_path[KERNEL_VFS_PATH_MAX];
     if (resolve_abs_guest_path(&path, abs_path, NULL) == 0) {
-        int64_t vr = kernel_vfs_try_access(&vfs, abs_path, (uint32_t)mode);
+        int64_t vr = kernel_vfs_try_access(&vfs, abs_path, (uint32_t)mode, 0, 0);
         if (vr != KERNEL_VFS_PASSTHROUGH) return (int)vr;
     }
     RootfsReply reply;
@@ -1028,14 +1329,46 @@ static int access_guest_path(int dir, uint64_t address, uint64_t mode, uint64_t 
     return 0;
 }
 
+static int set_virtual_cwd(const char *path) {
+    if (task.cwd.fd >= 0) close(task.cwd.fd);
+    task.cwd = ROOTFS_ROOT;
+    strcpy(task.virtual_cwd, path);
+    return 0;
+}
+
 static int chdir_guest(int dir, uint64_t address) {
     GuestPath path;
     if (address) {
         int error = guest_path(LINUX_AT_FDCWD, address, &path);
         if (error) return error;
+        char absolute[KERNEL_VFS_PATH_MAX];
+        if (resolve_abs_guest_path(&path, absolute, NULL) == 0) {
+            KernelStat info;
+            int64_t result = kernel_vfs_try_stat(&vfs, absolute, 0, &info);
+            if (result != KERNEL_VFS_PASSTHROUGH) {
+                if (result < 0) return (int)result;
+                if (!S_ISDIR(info.mode)) return -LINUX_ENOTDIR;
+                // /proc/self names the process at lookup time, including after fork.
+                if (!strncmp(absolute, "/proc/", 6)) {
+                    const char *entry = absolute + 6;
+                    size_t length = strcspn(entry, "/");
+                    if ((length == 4 && !memcmp(entry, "self", 4)) ||
+                        (length == 11 && !memcmp(entry, "thread-self", 11))) {
+                        char resolved[ROOTFS_PATH_MAX];
+                        int n = snprintf(resolved, sizeof(resolved), "/proc/%d%s", (int)getpid(), entry + length);
+                        if (n < 0 || (size_t)n >= sizeof(resolved)) return -LINUX_ENAMETOOLONG;
+                        return set_virtual_cwd(resolved);
+                    }
+                }
+                return set_virtual_cwd(absolute);
+            }
+        }
     } else {
         const GuestFdResource *resource = guest_fd_get(&task.files, dir);
         if (!resource) return -9;
+        char virtual_path[128];
+        if (kernel_vfs_dir_path(*resource, virtual_path, sizeof(virtual_path)) == 0)
+            return set_virtual_cwd(virtual_path);
         if (resource->kind != GUEST_FILE_DIRECTORY) return -20;
         path.start = path_handle(resource);
         strcpy(path.name, ".");
@@ -1047,12 +1380,13 @@ static int chdir_guest(int dir, uint64_t address) {
     if (file < 0) return -5;
     if (task.cwd.fd >= 0) close(task.cwd.fd);
     task.cwd = (RootfsHandle){file, reply.mount};
+    task.virtual_cwd[0] = '\0';
     return 0;
 }
 
 static int64_t getcwd_guest(uint64_t address, uint64_t capacity) {
     RootfsReply reply;
-    int error = describe_path(task.cwd, &reply);
+    int error = describe_cwd(&reply);
     if (error) return error;
     size_t length = strlen(reply.path) + 1;
     if (length > capacity) return -34;
@@ -1063,26 +1397,29 @@ static int64_t getcwd_guest(uint64_t address, uint64_t capacity) {
 }
 
 static int readlink_guest(int dir, uint64_t address, uint64_t buffer, uint64_t capacity) {
-    if (!capacity) return -22;
+    if ((int32_t)capacity <= 0) return -LINUX_EINVAL;
+    capacity = (uint32_t)capacity;
     GuestPath path;
     int error = guest_path(dir, address, &path);
     if (error) return error;
+    if (!path.name[0]) {
+        if (dir == LINUX_AT_FDCWD) return -LINUX_ENOENT;
+        const GuestFdResource *resource = guest_fd_get(&task.files, dir);
+        if (!resource) return -LINUX_EBADF;
+        if (!darwin_path_only(*resource)) return -LINUX_ENOENT;
+        const GuestVfsFile *metadata = resource->metadata;
+        if (!metadata->link_length) return -LINUX_ENOENT;
+        size_t bytes = metadata->link_length < capacity ? metadata->link_length : (size_t)capacity;
+        if (guest_memory_prefix(task.memory, (GuestAddress){buffer}, bytes, GUEST_WRITE) != bytes)
+            return -LINUX_EFAULT;
+        memcpy(guest_memory_data(task.memory, buffer), metadata->link_target, bytes);
+        return (int)bytes;
+    }
     RootfsReply reply;
     int file;
-    const char prefix[] = "/proc/self/fd/";
     if (!strcmp(path.name, "/proc/self/exe")) {
         if (task.executable.fd < 0) return -2;
         error = describe_path(task.executable, &reply);
-        if (error) return error;
-    } else if (!strncmp(path.name, prefix, sizeof(prefix) - 1)) {
-        const char *number = path.name + sizeof(prefix) - 1;
-        if (!*number || strspn(number, "0123456789") != strlen(number)) return -2;
-        unsigned long fd = strtoul(number, NULL, 10);
-        if (fd >= GUEST_FD_LIMIT) return -2;
-        const GuestFdResource *resource = guest_fd_get(&task.files, (int)fd);
-        if (!resource || (resource->kind != GUEST_FILE_DIRECTORY && resource->kind != GUEST_FILE_NATIVE) ||
-            !resource->metadata) return -2;
-        error = describe_path(path_handle(resource), &reply);
         if (error) return error;
     } else {
         char abs_path[KERNEL_VFS_PATH_MAX];
@@ -1195,10 +1532,10 @@ static int fcntl_lock_guest(int native, uint64_t command, uint64_t argument) {
     int res, err = 0;
     if (dcmd == F_SETLKW) {
         guest_code_host_block();
-        pthread_mutex_unlock(task.lock);
+        perf_process_unlock(task.lock);
         res = fcntl(native, dcmd, &df);
         err = errno;
-        pthread_mutex_lock(task.lock);
+        perf_process_lock(task.lock);
         guest_code_host_unblock();
     } else {
         res = fcntl(native, dcmd, &df);
@@ -1226,17 +1563,6 @@ typedef struct {
     char name[256];
 } MemfdSealEntry;
 
-enum {
-    MEMFD_SEAL_SLOTS   = 64,
-    LINUX_F_ADD_SEALS  = 1033,
-    LINUX_F_GET_SEALS  = 1034,
-    LINUX_F_SEAL_SEAL   = 1,
-    LINUX_F_SEAL_SHRINK = 2,
-    LINUX_F_SEAL_GROW   = 4,
-    LINUX_F_SEAL_WRITE  = 8,
-    LINUX_F_SEAL_FUTURE_WRITE = 16,
-    LINUX_F_SEAL_EXEC   = 32,
-};
 static MemfdSealEntry memfd_seals[MEMFD_SEAL_SLOTS];
 static size_t memfd_seal_cursor = 0;
 
@@ -1287,18 +1613,10 @@ static int memfd_create_guest(uint64_t name_addr, uint64_t flags) {
     char label[250];
     int err = guest_copy_string(task.memory, name_addr, label, sizeof(label));
     if (err) return err;
-    char path[PATH_MAX];
-    const char suffix[] = "vmia-memfd.XXXXXX";
-    size_t prefix = confstr(_CS_DARWIN_USER_TEMP_DIR, path, sizeof(path));
-    if (!prefix || prefix > sizeof(path) - sizeof(suffix)) {
-        snprintf(path, sizeof(path), "/tmp/%s", suffix);
-    } else {
-        memcpy(path + prefix - 1, suffix, sizeof(suffix));
-    }
-    int fd = mkstemp(path);
+    int fd = rootfs_request_memfd(task.broker);
     if (fd < 0) return -darwin_linux_errno(errno);
     struct stat info;
-    if (unlink(path) || fstat(fd, &info) || fcntl(fd, F_SETFD, FD_CLOEXEC)) {
+    if (fstat(fd, &info)) {
         int e = errno;
         close(fd);
         return -darwin_linux_errno(e);
@@ -1485,8 +1803,13 @@ static int exec_guest(const uint64_t args[6]) {
         if (has_arg) final_argv[1] = arg_buf[depth];
         argc += extra;
         snprintf(exec_path, sizeof(exec_path), "%s", interp_buf[depth]);
-        RootfsHandle hstart = interp_buf[depth][0] == '/' ? ROOTFS_ROOT : task.cwd;
-        if (rootfs_at(task.rootfs, ROOTFS_OPEN, hstart, interp_buf[depth], ROOTFS_ROOT, "", O_RDONLY, 0, &reply, &file)) {
+        GuestPath interpreter = {.start = ROOTFS_ROOT};
+        strcpy(interpreter.name, interp_buf[depth]);
+        if (interpreter.name[0] != '/') {
+            interpreter.start = task.cwd;
+            if (task.virtual_cwd[0] && (error = path_from_virtual_dir(&interpreter, task.virtual_cwd))) break;
+        }
+        if (rootfs_at(task.rootfs, ROOTFS_OPEN, interpreter.start, interpreter.name, ROOTFS_ROOT, "", O_RDONLY, 0, &reply, &file)) {
             error = -darwin_linux_errno(errno);
             break;
         }
@@ -1504,7 +1827,7 @@ static int exec_guest(const uint64_t args[6]) {
         error = task.exec(file, exec_path, argc, final_argv, envc, envp);
         if (!error) {
             install_executable((RootfsHandle){reference, reply.mount});
-            kernel_vfs_set_process_info(&vfs, NULL, argc, final_argv);
+            darwin_guest_set_proc_identity(argc, final_argv);
         }
         else close(reference);
     } else if (file >= 0) {
@@ -1533,10 +1856,10 @@ static int wait_guest(int pid, uint64_t address, uint64_t options, uint64_t usag
     if (!(flags & WNOHANG)) {
         for (;;) {
             guest_code_host_block();
-            pthread_mutex_unlock(task.lock);
+            perf_process_unlock(task.lock);
             result = wait4(pid, &status, flags, usage ? &ru : NULL);
             error = errno;
-            pthread_mutex_lock(task.lock);
+            perf_process_lock(task.lock);
             guest_code_host_unblock();
             if (result >= 0 || error != EINTR) break;
             darwin_guest_drain_host_signals();
@@ -1790,7 +2113,7 @@ int darwin_guest_next_signal(LinuxSigAction *action, uint64_t *previous_mask) {
 }
 
 static int is_translated_memory(void) {
-    return task.memory->fixed_backing != NULL || fixed_native_active();
+    return task.memory->host_view != NULL || fixed_native_active();
 }
 
 static int darwin_protection(uint64_t protection) {
@@ -1800,19 +2123,13 @@ static int darwin_protection(uint64_t protection) {
     return result;
 }
 
-static unsigned guest_permissions(uint64_t protection) {
-    return ((protection & 1) ? GUEST_READ : 0) | ((protection & 2) ? GUEST_WRITE : 0) |
-           ((protection & 4) ? GUEST_EXEC | (is_translated_memory() ? 0 : GUEST_SHADOW_EXEC) : 0);
-}
-
 static int can_protect(uint64_t protection) {
-    return !(protection & ~UINT64_C(7)) &&
-           (!(protection & 4) || is_translated_memory() || ((protection & 1) && guest_code_available()));
+    return !(protection & 4) || is_translated_memory() || ((protection & 1) && guest_code_available());
 }
 
 enum MemoryChange { MEMORY_PROTECT, MEMORY_UNMAP, MEMORY_REPLACE, MEMORY_REPLACE_SHARED };
 static int64_t change_guest_memory(uint64_t start, uint64_t size, uint64_t protection, enum MemoryChange change,
-                                   int file, uint64_t offset);
+                                   int file, GuestBacking backing, uint64_t offset);
 
 int darwin_guest_file(int fd) {
     const GuestFdResource *file = guest_fd_get(&task.files, fd);
@@ -1821,8 +2138,11 @@ int darwin_guest_file(int fd) {
 
 static int64_t map_guest(const uint64_t args[6]) {
     int fd = -1;
+    GuestBacking backing = {0};
     size_t mask = task.memory->page_size - 1;
-    if (!args[1] || args[1] > SIZE_MAX - mask) return -LINUX_EINVAL;
+    uint64_t size = args[1];
+    int error = mm_prepare_map(task.memory, args[2], args[5], &size);
+    if (error) return error;
     uint64_t raw_flags = args[3];
     uint64_t sharing = raw_flags & 3u;
     if (sharing != 1u && sharing != 2u) return -LINUX_EINVAL; // Must be MAP_SHARED(1) or MAP_PRIVATE(2)
@@ -1834,12 +2154,13 @@ static int64_t map_guest(const uint64_t args[6]) {
                      LINUX_MAP_STACK | 0x100000u;
     if (raw_flags & ~known) return -LINUX_EINVAL;
     if ((is_fixed || is_fixed_noreplace) && ((args[0] & mask) || !args[0])) return -LINUX_EINVAL;
-    size_t size = (args[1] + mask) & ~mask;
     if (size > UINT64_MAX - args[0] && (is_fixed || is_fixed_noreplace)) return -LINUX_ENOMEM;
     if (!can_protect(args[2])) return -LINUX_EINVAL;
-    if ((args[5] & mask) || args[5] > INT64_MAX) return -LINUX_EINVAL;
 
     int translated = is_translated_memory();
+    int checkpoint = darwin_checkpoint_arena_active();
+    if (checkpoint && (!is_anon || is_shared ||
+        ((is_fixed || is_fixed_noreplace) && !darwin_checkpoint_contains(args[0], size)))) return -LINUX_ENOTSUP;
     if (!is_anon) {
         const GuestFdResource *res = guest_fd_get(&task.files, (int)(uint32_t)args[4]);
         if (!res || darwin_path_only(*res)) return -LINUX_EBADF;
@@ -1848,10 +2169,10 @@ static int64_t map_guest(const uint64_t args[6]) {
             res->kind == GUEST_FILE_PTY_MASTER || res->kind == GUEST_FILE_PTY_SLAVE)
             return -LINUX_ENODEV;
         fd = (int)res->handle;
-        if (is_shared && guest_jit_backing_fd(fd)) return guest_jit_map(task.memory, fd, args);
         struct stat info;
         if (fstat(fd, &info)) return -darwin_linux_errno(errno);
         if (!S_ISREG(info.st_mode)) return -LINUX_ENODEV;
+        backing = (GuestBacking){(uint32_t)info.st_dev, info.st_ino};
         int acc = fcntl(fd, F_GETFL);
         if (acc < 0) return -darwin_linux_errno(errno);
         acc &= O_ACCMODE;
@@ -1862,10 +2183,12 @@ static int64_t map_guest(const uint64_t args[6]) {
             if (memfd_get_seals(fd, &mseals, NULL, 0) == 0 && (mseals & (LINUX_F_SEAL_WRITE | LINUX_F_SEAL_FUTURE_WRITE)))
                 return -LINUX_EPERM;
         }
+        if (is_shared && (args[2] == 3u || args[2] == 5u) && guest_jit_backing_fd(fd))
+            return guest_jit_map(task.memory, fd, args);
         if (is_fixed || is_fixed_noreplace) {
             if (is_fixed_noreplace && !mm_range_free(task.memory, args[0], size)) return -LINUX_EEXIST;
             enum MemoryChange mc = is_shared ? MEMORY_REPLACE_SHARED : MEMORY_REPLACE;
-            int64_t result = change_guest_memory(args[0], size, args[2], mc, fd, args[5]);
+            int64_t result = change_guest_memory(args[0], size, args[2], mc, fd, backing, args[5]);
             return result ? result : (int64_t)args[0];
         }
     } else {
@@ -1873,83 +2196,54 @@ static int64_t map_guest(const uint64_t args[6]) {
             if (is_fixed_noreplace && !mm_range_free(task.memory, args[0], size)) return -LINUX_EEXIST;
             if (((args[2] & 4u) && !translated) || guest_jit_overlaps(args[0], size)) return -LINUX_EACCES;
             enum MemoryChange mc = is_shared ? MEMORY_REPLACE_SHARED : MEMORY_REPLACE;
-            int64_t result = change_guest_memory(args[0], size, args[2], mc, -1, 0);
+            int64_t result = change_guest_memory(args[0], size, args[2], mc, -1, backing, 0);
             return result ? result : (int64_t)args[0];
         }
     }
 
     int flags = (is_shared ? MAP_SHARED : MAP_PRIVATE) | (is_anon ? MAP_ANON : 0);
-    if (task.memory->region_count >= SIZE_MAX / sizeof(GuestRegion) - 1) return -LINUX_ENOMEM;
-    GuestRegion *regions = realloc(task.memory->regions, (task.memory->region_count + 1) * sizeof(*regions));
-    if (!regions) return -LINUX_ENOMEM;
-    task.memory->regions = regions;
+    error = mm_reserve_regions(task.memory, 1);
+    if (error) return error;
     void *hint = translated && is_anon ? (void *)(uintptr_t)args[0] : NULL;
-    void *address = mmap(hint, size, darwin_protection(args[2]), flags, fd, is_anon ? 0 : (off_t)args[5]);
+    void *address = checkpoint ? darwin_checkpoint_allocate(size, darwin_protection(args[2])) :
+                    mmap(hint, size, darwin_protection(args[2]), flags, fd, is_anon ? 0 : (off_t)args[5]);
     if (address == MAP_FAILED) return -darwin_linux_errno(errno);
-    unsigned permissions = guest_permissions(args[2]) | (is_anon ? GUEST_ANONYMOUS : 0);
-    regions[task.memory->region_count++] = (GuestRegion){{(uintptr_t)address}, size, permissions};
+    mm_add_region(task.memory, (GuestRegion){.start = {(uintptr_t)address}, .size = size,
+        .permissions = mm_perms_from_linux_prot(args[2]),
+        .flags = (is_anon ? GUEST_MAP_ANONYMOUS : GUEST_MAP_FILE) | (is_shared ? GUEST_MAP_SHARED : 0),
+        .backing = backing, .offset = is_anon ? 0 : args[5]});
     return (intptr_t)address;
 }
 
 static int64_t change_guest_memory(uint64_t start, uint64_t size, uint64_t protection, enum MemoryChange change,
-                                   int file, uint64_t offset) {
-    size_t mask = task.memory->page_size - 1;
-    if ((start & mask) || size > SIZE_MAX - mask) return -22;
-    if (!size) return change == MEMORY_PROTECT ? 0 : -22;
+                                   int file, GuestBacking backing, uint64_t offset) {
     if (!can_protect(protection)) return -13;
-    size = (size + mask) & ~mask;
-    if (size > UINT64_MAX - start) return -22;
     uint64_t end = start + size;
     if (start < task.image_base + task.image_size && task.image_base < end) {
         if (change != MEMORY_PROTECT) return -22;
         if (guest_jit_active()) return -13;
     }
     int is_replace = (change == MEMORY_REPLACE || change == MEMORY_REPLACE_SHARED);
-    GuestMemory without_stack = *task.memory;
-    without_stack.stack.size = 0;
     if (is_replace) {
         if (!start) return -LINUX_EINVAL;
         if (task.memory->stack.size &&
             start < task.memory->stack.start.value + task.memory->stack.size &&
             end > task.memory->stack.start.value)
             return -LINUX_ENOMEM;
-    } else {
-        if (guest_memory_prefix(&without_stack, (GuestAddress){start}, size, 0) != size)
-            return -12;
+    } else if (mm_mapping_prefix(task.memory, (GuestAddress){start}, size, 0, 0) != size) {
+        return -LINUX_ENOMEM;
     }
-    size_t count = task.memory->region_count;
-    if (count >= SIZE_MAX / sizeof(GuestRegion) - 3) return -12;
-    GuestRegion *updated = malloc((count + 3) * sizeof(*updated));
-    if (!updated) return -12;
-    size_t used = 0;
     int translated = is_translated_memory();
-    for (size_t index = 0; index < count; ++index) {
+    for (size_t index = 0; index < task.memory->region_count; ++index) {
         GuestRegion region = task.memory->regions[index];
-        uint64_t low = region.start.value, high = low + region.size;
-        if (low >= end || high <= start) {
-            updated[used++] = region;
-            continue;
-        }
-        if ((is_replace && file < 0 && !translated && !(region.permissions & GUEST_ANONYMOUS)) ||
-            (!translated && (region.permissions & GUEST_EXEC) &&
-             !(region.permissions & GUEST_SHADOW_EXEC)) ||
-            (!translated && (protection & 4) && !(region.permissions & GUEST_ANONYMOUS))) {
-            free(updated);
-            return -13;
-        }
-        uint64_t from = low > start ? low : start;
-        uint64_t to = high < end ? high : end;
-        if (low < from) updated[used++] = (GuestRegion){{low}, from - low, region.permissions};
-        if (change == MEMORY_PROTECT) {
-            unsigned anonymous = region.permissions & GUEST_ANONYMOUS;
-            updated[used++] = (GuestRegion){{from}, to - from, guest_permissions(protection) | anonymous};
-        }
-        if (high > to) updated[used++] = (GuestRegion){{to}, high - to, region.permissions};
+        if (region.start.value >= end || region.start.value + region.size <= start) continue;
+        bool anonymous = (region.flags & GUEST_MAP_ANONYMOUS) != 0;
+        if ((is_replace && file < 0 && !translated && !anonymous) ||
+            (!translated && (region.permissions & GUEST_EXEC) && !guest_code_mapping(region)) ||
+            (!translated && (protection & 4) && !anonymous)) return -LINUX_EACCES;
     }
-    if (is_replace) {
-        updated[used++] = (GuestRegion){{start}, size,
-            guest_permissions(protection) | (file < 0 ? GUEST_ANONYMOUS : 0)};
-    }
+    int error = mm_reserve_regions(task.memory, 2);
+    if (error) return error;
     void *address = guest_memory_data(task.memory, start);
     guest_code_invalidate(start, size);
     fixed_native_invalidate(start, size);
@@ -1958,22 +2252,31 @@ static int64_t change_guest_memory(uint64_t start, uint64_t size, uint64_t prote
         int mflags = MAP_FIXED | (change == MEMORY_REPLACE_SHARED ? MAP_SHARED : MAP_PRIVATE) |
                      (file < 0 ? MAP_ANON : 0);
         result = mmap(address, (size_t)size, darwin_protection(protection), mflags, file, (off_t)offset) == MAP_FAILED ? -1 : 0;
-    } else if (change == MEMORY_UNMAP)
-        result = munmap(address, (size_t)size);
+    } else if (change == MEMORY_UNMAP) {
+        if (darwin_checkpoint_arena_active())
+            result = mmap(address, (size_t)size, PROT_NONE, MAP_FIXED | MAP_PRIVATE | MAP_ANON, -1, 0) == MAP_FAILED ? -1 : 0;
+        else result = munmap(address, (size_t)size);
+    }
     else
         result = mprotect(address, (size_t)size, darwin_protection(protection));
-    if (result) {
-        int error = errno;
-        free(updated);
-        return -darwin_linux_errno(error);
+    if (result) return -darwin_linux_errno(errno);
+    if (is_replace) {
+        if (darwin_checkpoint_arena_active()) darwin_checkpoint_extend(end);
+        mm_replace_region(task.memory, (GuestRegion){.start = {start}, .size = size,
+            .permissions = mm_perms_from_linux_prot(protection),
+            .flags = (file < 0 ? GUEST_MAP_ANONYMOUS : GUEST_MAP_FILE) |
+                     (change == MEMORY_REPLACE_SHARED ? GUEST_MAP_SHARED : 0),
+            .backing = backing, .offset = offset});
+    } else if (change == MEMORY_UNMAP) {
+        mm_remove_range(task.memory, start, size);
+    } else {
+        mm_protect_range(task.memory, start, size, mm_perms_from_linux_prot(protection));
     }
-    free(task.memory->regions);
-    task.memory->regions = updated;
-    task.memory->region_count = used;
     return 0;
 }
 
 static int64_t mremap_guest(const uint64_t args[6]) {
+    if (darwin_checkpoint_arena_active()) return -LINUX_ENOTSUP;
     uint64_t old_addr = args[0], old_size = args[1], new_size = args[2], flags = args[3], new_addr = args[4];
     uint64_t a_old = 0, a_new = 0;
     unsigned perms = 0;
@@ -1991,27 +2294,21 @@ static int64_t mremap_guest(const uint64_t args[6]) {
     if (!fixed && a_new == a_old) return (int64_t)old_addr;
 
     if (!fixed && a_new < a_old) {
-        int64_t uerr = change_guest_memory(old_addr + a_new, a_old - a_new, 0, MEMORY_UNMAP, -1, 0);
+        int64_t uerr = change_guest_memory(old_addr + a_new, a_old - a_new, 0, MEMORY_UNMAP, -1, (GuestBacking){0}, 0);
         return uerr ? uerr : (int64_t)old_addr;
     }
 
     if (!fixed && a_new > a_old) {
         uint64_t tail = old_addr + a_old;
         uint64_t grow = a_new - a_old;
-        if (mm_range_free(task.memory, tail, grow) &&
-            task.memory->region_count < SIZE_MAX / sizeof(GuestRegion) - 1) {
+        if (mm_range_free(task.memory, tail, grow)) {
+            int error = mm_reserve_regions(task.memory, 1);
+            if (error) return error;
             void *ext = mmap((void *)(uintptr_t)tail, (size_t)grow, darwin_protection(prot),
                              MAP_ANON | MAP_PRIVATE, -1, 0);
             if (ext == (void *)(uintptr_t)tail) {
-                GuestRegion *regions = realloc(task.memory->regions,
-                                               (task.memory->region_count + 1) * sizeof(*regions));
-                if (!regions) {
-                    munmap(ext, (size_t)grow);
-                    return -LINUX_ENOMEM;
-                }
-                task.memory->regions = regions;
-                regions[task.memory->region_count++] =
-                    (GuestRegion){{tail}, grow, guest_permissions(prot) | GUEST_ANONYMOUS};
+                mm_add_region(task.memory, (GuestRegion){.start = {tail}, .size = grow,
+                    .permissions = mm_perms_from_linux_prot(prot), .flags = GUEST_MAP_ANONYMOUS});
                 return (int64_t)old_addr;
             }
             if (ext != MAP_FAILED) munmap(ext, (size_t)grow);
@@ -2029,51 +2326,30 @@ static int64_t mremap_guest(const uint64_t args[6]) {
             new_addr < task.memory->stack.start.value + task.memory->stack.size &&
             new_addr + a_new > task.memory->stack.start.value)
             return -LINUX_EINVAL;
-        // Split/remove any overlapping regions at [new_addr, new_addr + a_new) and insert new region.
-        size_t count = task.memory->region_count;
-        if (count >= SIZE_MAX / sizeof(GuestRegion) - 3) return -LINUX_ENOMEM;
-        GuestRegion *updated = malloc((count + 3) * sizeof(*updated));
-        if (!updated) return -LINUX_ENOMEM;
-        size_t used = 0;
-        uint64_t d_end = new_addr + a_new;
-        for (size_t i = 0; i < count; ++i) {
-            GuestRegion r = task.memory->regions[i];
-            uint64_t rl = r.start.value, rh = rl + r.size;
-            if (rl >= d_end || rh <= new_addr) {
-                updated[used++] = r;
-                continue;
-            }
-            if (!(r.permissions & GUEST_ANONYMOUS)) {
-                free(updated);
-                return -LINUX_EACCES;
-            }
-            if (rl < new_addr) updated[used++] = (GuestRegion){{rl}, new_addr - rl, r.permissions};
-            if (rh > d_end) updated[used++] = (GuestRegion){{d_end}, rh - d_end, r.permissions};
+        uint64_t end = new_addr + a_new;
+        for (size_t i = 0; i < task.memory->region_count; ++i) {
+            GuestRegion region = task.memory->regions[i];
+            if (region.start.value < end && region.start.value + region.size > new_addr &&
+                !(region.flags & GUEST_MAP_ANONYMOUS)) return -LINUX_EACCES;
         }
+        int error = mm_reserve_regions(task.memory, 4);
+        if (error) return error;
         guest_code_invalidate(new_addr, a_new);
         fixed_native_invalidate(new_addr, a_new);
         dest_ptr = mmap((void *)(uintptr_t)new_addr, (size_t)a_new, PROT_READ | PROT_WRITE,
                         MAP_ANON | MAP_PRIVATE | MAP_FIXED, -1, 0);
-        if (dest_ptr == MAP_FAILED) {
-            int e = errno;
-            free(updated);
-            return -darwin_linux_errno(e);
-        }
+        if (dest_ptr == MAP_FAILED) return -darwin_linux_errno(errno);
         mm_copy_readable(task.memory, dest_ptr, old_addr, copy_len);
         if (darwin_protection(prot) != (PROT_READ | PROT_WRITE))
             mprotect(dest_ptr, (size_t)a_new, darwin_protection(prot));
-        updated[used++] = (GuestRegion){{new_addr}, a_new, guest_permissions(prot) | GUEST_ANONYMOUS};
-        free(task.memory->regions);
-        task.memory->regions = updated;
-        task.memory->region_count = used;
-        change_guest_memory(old_addr, a_old, 0, MEMORY_UNMAP, -1, 0);
+        mm_replace_region(task.memory, (GuestRegion){.start = {new_addr}, .size = a_new,
+            .permissions = mm_perms_from_linux_prot(prot), .flags = GUEST_MAP_ANONYMOUS});
+        change_guest_memory(old_addr, a_old, 0, MEMORY_UNMAP, -1, (GuestBacking){0}, 0);
         return (int64_t)new_addr;
     }
 
-    if (task.memory->region_count >= SIZE_MAX / sizeof(GuestRegion) - 1) return -LINUX_ENOMEM;
-    GuestRegion *regions = realloc(task.memory->regions, (task.memory->region_count + 1) * sizeof(*regions));
-    if (!regions) return -LINUX_ENOMEM;
-    task.memory->regions = regions;
+    int error = mm_reserve_regions(task.memory, 3);
+    if (error) return error;
     dest_ptr = mmap(NULL, (size_t)a_new, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
     if (dest_ptr == MAP_FAILED) return -darwin_linux_errno(errno);
     mm_copy_readable(task.memory, dest_ptr, old_addr, copy_len);
@@ -2083,9 +2359,9 @@ static int64_t mremap_guest(const uint64_t args[6]) {
         munmap(dest_ptr, (size_t)a_new);
         return -darwin_linux_errno(e);
     }
-    task.memory->regions[task.memory->region_count++] =
-        (GuestRegion){{(uintptr_t)dest_ptr}, a_new, guest_permissions(prot) | GUEST_ANONYMOUS};
-    change_guest_memory(old_addr, a_old, 0, MEMORY_UNMAP, -1, 0);
+    mm_add_region(task.memory, (GuestRegion){.start = {(uintptr_t)dest_ptr}, .size = a_new,
+        .permissions = mm_perms_from_linux_prot(prot), .flags = GUEST_MAP_ANONYMOUS});
+    change_guest_memory(old_addr, a_old, 0, MEMORY_UNMAP, -1, (GuestBacking){0}, 0);
     return (int64_t)(uintptr_t)dest_ptr;
 }
 
@@ -2116,7 +2392,7 @@ static int64_t guest_madvise(uint64_t start, uint64_t size, uint64_t advice) {
     }
     size = (size + mask) & ~mask;
     if (size > UINT64_MAX - start) return -22;
-    if (guest_memory_prefix(task.memory, (GuestAddress){start}, size, GUEST_ANONYMOUS) != size)
+    if (mm_mapping_prefix(task.memory, (GuestAddress){start}, size, 0, GUEST_MAP_ANONYMOUS) != size)
         return -12;
     uint64_t end = start + size;
     for (size_t index = 0; index < task.memory->region_count; ++index) {
@@ -2199,10 +2475,10 @@ static int64_t guest_nanosleep(uint64_t request, uint64_t remainder) {
     int status, error;
     for (;;) {
         guest_code_host_block();
-        pthread_mutex_unlock(task.lock);
+        perf_process_unlock(task.lock);
         status = nanosleep(&delay, &left);
         error = errno;
-        pthread_mutex_lock(task.lock);
+        perf_process_lock(task.lock);
         guest_code_host_unblock();
         if (!status || error != EINTR) break;
         darwin_guest_drain_host_signals();
@@ -2240,6 +2516,9 @@ static int64_t fork_guest(void) {
         }
         return child < 0 ? -darwin_linux_errno(errno) : child;
     }
+    uint64_t bytes = mm_mapped_bytes(task.memory);
+    JobRequest request = {.operation = JOB_FORK};
+    kernel_vfs_proc_identity(&vfs, bytes, &request.identity);
     int ready[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, ready)) return -darwin_linux_errno(errno);
     pid_t child = fork();
@@ -2250,6 +2529,9 @@ static int64_t fork_guest(void) {
         do { result = read(ready[0], &byte, sizeof(byte)); } while (result < 0 && errno == EINTR);
         close(ready[0]);
         if (result != sizeof(byte)) _exit(125);
+        task.proc_virtual_bytes = bytes;
+        task.proc_version = 0;
+        task.proc_publish_active = 0;
         atomic_store_explicit(&host_pending_mask, 0, memory_order_release);
         kernel_signal_state_reset_after_fork(&sigstate);
         darwin_futex_reset_after_fork();
@@ -2259,8 +2541,8 @@ static int64_t fork_guest(void) {
     }
     int error = errno;
     close(ready[0]);
-    int64_t result = child < 0 ? -darwin_linux_errno(error) :
-        job_call((JobRequest){.operation = JOB_FORK, .target = child}, -1, NULL);
+    request.target = child;
+    int64_t result = child < 0 ? -darwin_linux_errno(error) : job_call(request, -1, NULL);
     if (!result) {
         char byte = 0;
         ssize_t written;
@@ -2301,35 +2583,28 @@ static int sysv_open_backing(size_t total_size) {
 
 static void sysv_unlock(void) {
     guest_code_host_block();
-    pthread_mutex_unlock(task.lock);
+    perf_process_unlock(task.lock);
 }
 
 static void sysv_lock(void) {
-    pthread_mutex_lock(task.lock);
+    perf_process_lock(task.lock);
     guest_code_host_unblock();
 }
 
 static int sysv_map_add(uint64_t addr, uint64_t size, unsigned perms) {
-    if (task.memory->region_count >= SIZE_MAX / sizeof(GuestRegion) - 1) return -LINUX_ENOMEM;
-    GuestRegion *regions = realloc(task.memory->regions, (task.memory->region_count + 1) * sizeof(*regions));
-    if (!regions) return -LINUX_ENOMEM;
-    task.memory->regions = regions;
-    regions[task.memory->region_count++] = (GuestRegion){{addr}, size, perms};
+    int error = mm_reserve_regions(task.memory, 1);
+    if (error) return error;
+    mm_add_region(task.memory, (GuestRegion){.start = {addr}, .size = size,
+        .permissions = perms, .flags = GUEST_MAP_SHARED});
     return 0;
 }
 
 static int sysv_map_remove(uint64_t addr, uint64_t size) {
+    int error = mm_reserve_regions(task.memory, 2);
+    if (error) return error;
     guest_code_invalidate(addr, size);
     fixed_native_invalidate(addr, size);
-    size_t count = task.memory->region_count;
-    size_t out = 0;
-    uint64_t end = addr + size;
-    for (size_t i = 0; i < count; ++i) {
-        GuestRegion r = task.memory->regions[i];
-        if (r.start.value == addr && r.start.value + r.size == end) continue;
-        task.memory->regions[out++] = r;
-    }
-    task.memory->region_count = out;
+    mm_remove_range(task.memory, addr, size);
     return 0;
 }
 
@@ -2369,10 +2644,10 @@ static int64_t guest_clock_nanosleep(uint64_t clk, uint64_t flags, uint64_t requ
     int status, syserr;
     for (;;) {
         guest_code_host_block();
-        pthread_mutex_unlock(task.lock);
+        perf_process_unlock(task.lock);
         status = nanosleep(&delay, &left);
         syserr = errno;
-        pthread_mutex_lock(task.lock);
+        perf_process_lock(task.lock);
         guest_code_host_unblock();
         if (!status || syserr != EINTR) break;
         darwin_guest_drain_host_signals();
@@ -2497,9 +2772,9 @@ static int64_t operation(GuestOperation op, const uint64_t args[6]) {
     case GUEST_FUTEX: return darwin_futex(task.memory, task.lock, args);
     case GUEST_YIELD:
         guest_code_host_block();
-        pthread_mutex_unlock(task.lock);
+        perf_process_unlock(task.lock);
         sched_yield();
-        pthread_mutex_lock(task.lock);
+        perf_process_lock(task.lock);
         guest_code_host_unblock();
         return 0;
     case GUEST_PIPE: return pipe_guest(args[0], args[1]);
@@ -2521,11 +2796,11 @@ static int64_t operation(GuestOperation op, const uint64_t args[6]) {
         if (args[2] && args[2] != LINUX_AT_REMOVEDIR) return -22;
         return mutate_guest(args[2] ? ROOTFS_RMDIR : ROOTFS_UNLINK, fd, args[1], 0, 0, 0);
     case GUEST_RENAMEAT:
-        if (args[4]) return -22;
-        return mutate_guest(ROOTFS_RENAME, fd, args[1], 0, (int)args[2], args[3]);
+        if (!kernel_vfs_valid_rename_flags(args[4])) return -LINUX_EINVAL;
+        return mutate_guest(ROOTFS_RENAME, fd, args[1], (mode_t)args[4], (int)args[2], args[3]);
     case GUEST_LINKAT:
-        if (args[4] & ~UINT64_C(0x400)) return -22;
-        return mutate_guest(ROOTFS_LINK, fd, args[1], (mode_t)(args[4] & 0x400), (int)args[2], args[3]);
+        if (args[4] & ~((uint64_t)KERNEL_AT_SYMLINK_FOLLOW)) return -LINUX_EINVAL;
+        return mutate_guest(ROOTFS_LINK, fd, args[1], (mode_t)args[4], (int)args[2], args[3]);
     case GUEST_SYMLINKAT:
         return mutate_guest(ROOTFS_SYMLINK, (int)args[1], args[2], 0, 0, args[0]);
     case GUEST_READLINKAT: return readlink_guest(fd, args[1], args[2], args[3]);
@@ -2537,7 +2812,17 @@ static int64_t operation(GuestOperation op, const uint64_t args[6]) {
         const GuestFdResource *resource = guest_fd_get(&task.files, fd);
         if (!resource || darwin_path_only(*resource)) return -9;
         if (resource->kind != GUEST_FILE_NATIVE && resource->kind != GUEST_FILE_DIRECTORY) return -22;
-        return fsync((int)resource->handle) ? -darwin_linux_errno(errno) : 0;
+        // Keep the host descriptor alive if another guest thread closes or reuses fd.
+        GuestFileDescription *file = guest_fd_acquire(&task.files, fd);
+        int native = (int)resource->handle;
+        unlock_for_io();
+        uint64_t start = file_io_start();
+        int result = fsync(native);
+        int error = errno;
+        trace_file_io("fsync", start);
+        relock_after_io();
+        guest_file_release(file);
+        return result ? -darwin_linux_errno(error) : 0;
     }
     case GUEST_FSTAT: return stat_guest_fd(fd, args[1]);
     case GUEST_STATAT: return stat_guest_path(fd, args[1], args[2], args[3]);
@@ -2566,18 +2851,31 @@ static int64_t operation(GuestOperation op, const uint64_t args[6]) {
     }
     case GUEST_FCNTL: return fcntl_guest(fd, args[1], args[2]);
     case GUEST_IOCTL: return guest_ioctl(fd, args[1], args[2]);
-    case GUEST_MMAP: return map_guest(args);
+    case GUEST_MMAP: case GUEST_MUNMAP: case GUEST_MREMAP: {
+        int64_t result;
+        if (op == GUEST_MMAP) result = map_guest(args);
+        else if (op == GUEST_MREMAP) result = mremap_guest(args);
+        else {
+            uint64_t size = args[1];
+            result = mm_prepare_unmap(task.memory, args[0], &size);
+            if (!result)
+                result = guest_jit_overlaps(args[0], size) ? guest_jit_unmap(task.memory, args[0], args[1]) :
+                         change_guest_memory(args[0], size, 0, MEMORY_UNMAP, -1, (GuestBacking){0}, 0);
+        }
+        if (result >= 0) darwin_guest_proc_memory_changed();
+        return result;
+    }
     case GUEST_MADVISE: return guest_madvise(args[0], args[1], args[2]);
     case GUEST_MINCORE: return guest_mincore(args[0], args[1], args[2]);
-    case GUEST_MPROTECT:
-        if (guest_jit_overlaps(args[0], args[1])) return -13;
-        return change_guest_memory(args[0], args[1], args[2], MEMORY_PROTECT, -1, 0);
-    case GUEST_MUNMAP:
-        if (guest_jit_overlaps(args[0], args[1])) return guest_jit_unmap(task.memory, args[0], args[1]);
-        return change_guest_memory(args[0], args[1], 0, MEMORY_UNMAP, -1, 0);
-    case GUEST_MREMAP: return mremap_guest(args);
+    case GUEST_MPROTECT: {
+        uint64_t size = args[1];
+        int error = mm_prepare_protect(task.memory, args[0], args[2], &size);
+        if (error || !size) return error;
+        if (guest_jit_overlaps(args[0], size)) return -LINUX_EACCES;
+        return change_guest_memory(args[0], size, args[2], MEMORY_PROTECT, -1, (GuestBacking){0}, 0);
+    }
     case GUEST_MEMFD_CREATE: {
-        int r = guest_jit_memfd(&task.files, task.memory, args[0], args[1]);
+        int r = guest_jit_memfd(&task.files, task.memory, task.broker, args[0], args[1]);
         return r != -LINUX_ENOSYS ? r : memfd_create_guest(args[0], args[1]);
     }
     case GUEST_FALLOCATE: {
@@ -2754,7 +3052,9 @@ static int64_t operation(GuestOperation op, const uint64_t args[6]) {
             .map_add = sysv_map_add,
             .map_remove = sysv_map_remove,
         };
-        return kernel_sysvipc_op(&shost, args[0], args + 1);
+        int64_t result = kernel_sysvipc_op(&shost, args[0], args + 1);
+        if (result >= 0) darwin_guest_proc_memory_changed();
+        return result;
     }
     default: return -38;
     }

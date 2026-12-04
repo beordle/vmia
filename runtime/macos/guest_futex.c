@@ -1,4 +1,5 @@
 #include "guest_futex.h"
+#include "../perf/darwin/perf.h"
 #include "guest_code.h"
 #include "../core/futex.h"
 
@@ -20,12 +21,12 @@ void darwin_futex_reset_after_fork(void) {
 static void unlock_process_lock(void *ctx) {
     pthread_mutex_t *lock = ctx;
     guest_code_host_block();
-    pthread_mutex_unlock(lock);
+    perf_process_unlock(lock);
 }
 
 static void lock_process_lock(void *ctx) {
     pthread_mutex_t *lock = ctx;
-    pthread_mutex_lock(lock);
+    perf_process_lock(lock);
     guest_code_host_unblock();
 }
 

@@ -30,9 +30,7 @@ header="$stage/embedded_runtime.h"
     printf '#endif\n'
 } >"$header"
 
-xcrun clang -std=c11 -O2 -Wall -Wextra -Werror -DVMIA_EMBED_RUNTIME -I "$stage" \
-    "$source_dir/cli/vmia.c" "$source_dir/core/wayland.c" "$source_dir/macos/display_cocoa.m" \
-    -fobjc-arc -framework Cocoa -framework QuartzCore -framework IOSurface -o "$out_path"
+sh "$source_dir/macos/build_cli.sh" "$out_path" -DVMIA_EMBED_RUNTIME -I "$stage"
 strip -x "$out_path"
 codesign --force --sign - "$out_path"
 

@@ -114,6 +114,12 @@ static void emit_mov_imm64(EmitCtx *c, unsigned reg, uint64_t val) {
     }
 }
 
+static void emit_adr_word(EmitCtx *c, unsigned reg, size_t target_word) {
+    int64_t delta = ((int64_t)target_word - (int64_t)c->len) * 4;
+    uint32_t imm = (uint32_t)delta & 0x1fffffu;
+    emit(c, 0x10000000u | ((imm & 3u) << 29) | ((imm >> 2) << 5) | reg);
+}
+
 static inline uint32_t ldr_x28(unsigned reg, unsigned byte_off) {
     return 0xf9400000u | ((byte_off / 8) << 10) | (28u << 5) | reg;
 }
@@ -231,6 +237,17 @@ static void emit_wrapped_plain(EmitCtx *c, uint32_t insn, const RegPlan *plan) {
         emit(c, insn);
         return;
     }
+    if (n == 1) {
+        // Host x26 is reserved as scratch and holds no guest state.
+        VregMap *map = &wrap.maps[0];
+        map->temp = 26;
+        if (map->access & RU_READ)
+            emit(c, ldr_x28(map->temp, map->slot * 8));
+        emit(c, rewrite_vregs(insn, plan, &wrap));
+        if (map->access & RU_WRITE)
+            emit(c, str_x28(map->temp, map->slot * 8));
+        return;
+    }
     emit_vreg_prologue(c, &wrap);
     emit(c, rewrite_vregs(insn, plan, &wrap));
     emit_vreg_epilogue(c, &wrap);
@@ -255,6 +272,10 @@ static void emit_mem_redirect(EmitCtx *c, uint32_t insn, unsigned rn, int writeb
 }
 
 static void emit_wrapped_mem(EmitCtx *c, uint32_t insn, const RegPlan *plan, unsigned orig_rn, int writeback) {
+    if (!c->redirect_low_window || orig_rn == 31) {
+        emit_wrapped_plain(c, insn, plan);
+        return;
+    }
     VregWrap wrap;
     int n = prepare_vreg_wrap(plan, &wrap);
     if (n <= 0) {
@@ -786,15 +807,18 @@ static void emit_cross_stubs(EmitCtx *c) {
         CrossStub stub = c->cross[i];
         size_t stub_idx = c->len;
         c->out[stub.hot_branch_idx] = aarch64_encode_b((int64_t)stub_idx - (int64_t)stub.hot_branch_idx);
+        emit_mov_imm64(c, 26, stub.target_guest_pc);
         if (c->immutable) {
+            // The resolver can replace this NOP with a branch to the bank's
+            // indirect dispatcher, before any guest registers are spilled.
+            size_t dispatch_idx = c->len;
+            emit(c, FN_NOP);
             emit(c, str_x28(16, FN_SCRATCH0));
-            int64_t adr_delta = ((int64_t)stub.hot_branch_idx - (int64_t)c->len) * 4;
-            uint32_t imm = (uint32_t)adr_delta & 0x1fffffu;
-            emit(c, 0x10000000u | ((imm & 3u) << 29) | ((imm >> 2) << 5) | 16u);
-            emit_mov_imm64(c, 26, stub.target_guest_pc);
+            emit_adr_word(c, 16, dispatch_idx);
+            emit(c, str_x28(16, FN_SCRATCH3));
+            emit_adr_word(c, 16, stub.hot_branch_idx);
             emit_branch_to_bank(c, FN_BANK_DIRECT);
         } else {
-            emit_mov_imm64(c, 26, stub.target_guest_pc);
             emit_branch_to_bank(c, FN_BANK_INDIRECT);
         }
     }

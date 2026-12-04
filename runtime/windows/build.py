@@ -3,13 +3,14 @@
 
 import argparse
 import hashlib
-from itertools import chain
 from pathlib import Path
 import re
 import shutil
-import struct
 import subprocess
 import sys
+import tempfile
+
+from pack_rootfs import pack_rootfs
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from elf_dependencies import CLI_TOOLS, cli_images, python_images
@@ -129,34 +130,6 @@ def profile(elf, objdump, name, canaries_only=False):
     )
 
 
-def pack_rootfs(root, archive_path, folders):
-    files = {}
-    for path in chain.from_iterable((root / folder).rglob('*') for folder in folders):
-        resolved = path.resolve()
-        if resolved != archive_path and resolved.is_relative_to(root) and resolved.is_file():
-            name = '/' + path.relative_to(root).as_posix()
-            files[name.encode()] = resolved
-    files = sorted(files.items())
-    strings = b''.join(name + b'\0' for name, _ in files)
-    path_offset = 24 + 24 * len(files)
-    pool_end = path_offset + len(strings)
-    data_offset = pool_end
-    locations = {}
-    with archive_path.open('wb') as archive:
-        archive.write(struct.pack('<8sQQ', b'ELFROOT1', len(files), pool_end))
-        for name, path in files:
-            if path not in locations:
-                size = path.stat().st_size
-                locations[path] = data_offset, size
-                data_offset += size
-            archive.write(struct.pack('<QQQ', path_offset, *locations[path]))
-            path_offset += len(name) + 1
-        archive.write(strings)
-        for path in locations:
-            with path.open('rb') as source:
-                shutil.copyfileobj(source, archive)
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('build_dir', type=Path)
@@ -183,7 +156,12 @@ def main():
     if Path(args.lld).stem == 'rust-lld':
         elf_linker += ['-flavor', 'gnu']
     descriptions = []
-    c_fixtures = {'fd_events_x86_64': 'fd_events.c', 'vdso_x86_64': 'vdso.c', 'tcp_http_x86_64': 'tcp_http.c'}
+    c_fixtures = {
+        'fd_events_x86_64': 'fd_events.c',
+        'vdso_x86_64': 'vdso.c',
+        'tcp_http_x86_64': 'tcp_http.c',
+        'proc_fd_reopen_x86_64': 'proc_fd_reopen.c',
+    }
     for name in ('static_entry_x86_64', 'exec_target_x86_64', 'thread_tls_x86_64', 'red_zone_x86_64',
                  'generated_code_x86_64', *c_fixtures):
         obj, elf = directory / f'{name}.o', directory / f'{name}.elf'
@@ -263,9 +241,11 @@ def main():
     command = [args.zig, 'cc', '-target', 'x86_64-windows-gnu', '-municode',
                '-std=c11', '-O2', '-Wall', '-Wextra', '-Werror', '-Wl,--stack,4194304',
                '-I', str(directory),
-               str(runtime / 'core/elf.c'), str(runtime / 'core/linux.c'), str(runtime / 'core/vdso.c'),
-               str(runtime / 'core/fd_table.c'), str(runtime / 'core/file_io.c'),
-               str(runtime / 'core/fd_events.c'), str(runtime / 'core/socket.c'),
+               *[str(runtime / 'core' / f'{name}.c') for name in (
+                   'elf', 'linux', 'futex', 'waiter', 'pipe', 'epoll', 'mm', 'signal', 'namecodec',
+                   'vfs', 'netlink', 'vdso', 'fd_table', 'file_io', 'fd_events', 'socket', 'dns', 'egress', 'job_control',
+               )],
+               str(platform / 'win_hal.c'), str(platform / 'host_dir.c'),
                str(platform / 'worker.c'), str(platform / 'memory.c'), str(platform / 'rootfs.c'),
                str(platform / 'fd_events.c'),
                str(platform / 'launcher.c'), '-lbcrypt', '-luserenv', '-lole32', '-ladvapi32', '-lws2_32']
@@ -273,6 +253,23 @@ def main():
     if args.engine_test:
         subprocess.run([*command, '-DELF_RUNTIME_ENGINE_TEST', '-o', str(directory / 'elfrun-engine-test.exe')],
                        check=True)
+    # The process-inheritance fixture uses the same worker and launch path as
+    # standalone VMIA, with just the architecture-matched ELF in its rootfs.
+    with tempfile.TemporaryDirectory(prefix='vmia-fd-', dir=directory) as staging:
+        stage = Path(staging)
+        root = stage / 'root'
+        root.mkdir()
+        shutil.copyfile(directory / 'proc_fd_reopen_x86_64.elf', root / 'proc_fd_reopen')
+        pack_rootfs(root, stage / 'alpine-rootfs.bin', ('.',))
+        blob = stage / 'rootfs.o'
+        subprocess.run([args.zig, 'cc', '-target', 'x86_64-windows-gnu', '-c', '-Wa,-I,' + str(stage),
+                        str(platform / 'rootfs_blob.S'), '-o', str(blob)], check=True)
+        subprocess.run([*command, '-I', str(runtime), '-DELF_RUNTIME_X86_SHADOW', '-DVMIA_EMBED_ALPINE',
+                        '-DVMIA_LINKED_ROOTFS', str(blob), str(platform / 'x86_shadow.c'),
+                        str(platform / 'desktop_process.c'), str(platform / 'unix_pair.c'),
+                        str(runtime / 'arch/x86_64/shadow_emit.c'), str(runtime / 'arch/x86_64/shadow_entry.S'),
+                        str(runtime / 'bundle/payload.c'), str(runtime / 'bundle/tar.c'), '-liphlpapi',
+                        '-o', str(directory / 'vmia-fd-test.exe')], check=True)
 
 
 if __name__ == '__main__':

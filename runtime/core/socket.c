@@ -1,4 +1,9 @@
+#ifdef __linux__
+#define _GNU_SOURCE
+#endif
 #include "socket.h"
+#include "dns.h"
+#include "egress.h"
 #include "errno_map.h"
 #include "file_io.h"
 #include "netlink.h"
@@ -57,6 +62,10 @@ typedef struct {
     int cached_rcvbuf;
     int cached_v6only;
     int passcred;
+    SocketLength proxy_peer_size;
+    struct sockaddr_storage proxy_peer;
+    VmiaEgressDial proxy_dial;
+    int proxy_error_read;
 #ifndef _WIN32
     char local_name[GUEST_UNIX_PATH + 1];
     int32_t pair_creator;
@@ -88,6 +97,56 @@ static void close_guest_socket(GuestFdResource resource) {
     close_socket(socket->handle);
     free(socket);
 }
+
+#ifdef _WIN32
+typedef struct {
+    SocketObject socket;
+    WSAPROTOCOL_INFOW protocol;
+} ForkSocket;
+
+static int initialize_winsock(void) {
+    static int ready;
+    if (ready) return 0;
+    WSADATA data;
+    int error = WSAStartup(MAKEWORD(2, 2), &data);
+    if (error) return -linux_error(error);
+    ready = 1;
+    return 0;
+}
+
+size_t guest_socket_fork_bytes(void) {
+    return sizeof(ForkSocket);
+}
+
+int guest_socket_fork_save(GuestFdResource resource, uint32_t child, void *data) {
+    ForkSocket saved = {.socket = *(const SocketObject *)resource.metadata};
+    if (vmia_egress_events(&saved.socket.proxy_dial)) return -LINUX_EBUSY;
+    if (WSADuplicateSocketW(saved.socket.handle, child, &saved.protocol)) return -linux_error(net_error());
+    memcpy(data, &saved, sizeof(saved));
+    return 0;
+}
+
+int guest_socket_fork_restore(const void *data, GuestFdResource *resource) {
+    int error = initialize_winsock();
+    if (error) return error;
+    ForkSocket saved;
+    memcpy(&saved, data, sizeof(saved));
+    SocketObject *socket = malloc(sizeof(*socket));
+    if (!socket) return -LINUX_ENOMEM;
+    SOCKET handle = WSASocketW(FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO,
+                               &saved.protocol, 0, WSA_FLAG_OVERLAPPED);
+    if (handle == BAD_SOCKET) { free(socket); return -linux_error(net_error()); }
+    if (!SetHandleInformation((HANDLE)handle, HANDLE_FLAG_INHERIT, 0)) {
+        closesocket(handle);
+        free(socket);
+        return -LINUX_EIO;
+    }
+    *socket = saved.socket;
+    socket->handle = handle;
+    *resource = (GuestFdResource){.metadata = socket, .kind = GUEST_FILE_SOCKET, .close = close_guest_socket};
+    return 0;
+}
+#endif
 
 int guest_socket_fcntl(GuestFdResource resource, unsigned command, uint64_t value) {
     SocketObject *socket = resource.metadata;
@@ -163,6 +222,9 @@ static int write_output(const GuestSockets *sockets, uint64_t buffer, uint64_t l
 
 static int write_address(const GuestSockets *sockets, uint64_t buffer, uint64_t length, uint32_t capacity,
                          const struct sockaddr_storage *native, const char *local_name) {
+    struct sockaddr_storage translated_peer = *native;
+    vmia_dns_peer((struct sockaddr *)&translated_peer, sizeof(translated_peer));
+    native = &translated_peer;
 #ifndef _WIN32
     if (native->ss_family == AF_UNIX) {
         const struct sockaddr_un *in = (const void *)native;
@@ -215,7 +277,9 @@ static int configure_handle(NativeSocket handle) {
     if (!SetHandleInformation((HANDLE)handle, HANDLE_FLAG_INHERIT, 0)) return -5;
 #else
     if (fcntl(handle, F_SETFD, FD_CLOEXEC) || fcntl(handle, F_SETFL, O_NONBLOCK)) return -linux_error(net_error());
-#ifdef SO_NOSIGPIPE
+    // A received socket can already be disconnected. Use MSG_NOSIGNAL on send
+    // where available, since Darwin rejects SO_NOSIGPIPE on such sockets.
+#if defined(SO_NOSIGPIPE) && !defined(MSG_NOSIGNAL)
     int enabled = 1;
     if (setsockopt(handle, SOL_SOCKET, SO_NOSIGPIPE, &enabled, sizeof(enabled))) return -linux_error(net_error());
 #endif
@@ -291,13 +355,8 @@ static int make_socket(const GuestSockets *sockets, uint32_t family, uint32_t ty
     }
     if (protocol && protocol != (kind == LINUX_DGRAM ? LINUX_UDP : LINUX_TCP)) return -93;
 #ifdef _WIN32
-    static int winsock_ready;
-    if (!winsock_ready) {
-        WSADATA data;
-        int error = WSAStartup(MAKEWORD(2, 2), &data);
-        if (error) return -linux_error(error);
-        winsock_ready = 1;
-    }
+    int error = initialize_winsock();
+    if (error) return error;
 #endif
     NativeSocket handle = socket(family == LINUX_AF_INET ? AF_INET : AF_INET6, native_type, native_protocol);
     if (handle == BAD_SOCKET) return -linux_error(net_error());
@@ -374,9 +433,28 @@ static int poll_handle(NativeSocket handle, short events, int timeout, short *re
     return 0;
 }
 
+short guest_socket_connect_events(GuestFdResource resource) {
+    const SocketObject *socket = resource.metadata;
+    return vmia_egress_events(&socket->proxy_dial);
+}
+
+int guest_socket_connect_timeout(GuestFdResource resource) {
+    const SocketObject *socket = resource.metadata;
+    return vmia_egress_remaining(&socket->proxy_dial);
+}
+
+int guest_socket_uses_proxy(GuestFdResource resource) {
+    return guest_socket_resource(resource) && ((const SocketObject *)resource.metadata)->proxy_peer_size != 0;
+}
+
 uint32_t guest_socket_poll(GuestFdResource resource, uint32_t events) {
     SocketObject *object = resource.metadata;
-    short returned;
+    if (object->proxy_peer_size) {
+        int connected = vmia_egress_step((uintptr_t)object->handle, &object->proxy_dial);
+        if (connected == -LINUX_EINPROGRESS) return 0;
+        if (connected) return GUEST_EVENT_ERR | GUEST_EVENT_OUT | GUEST_EVENT_HUP;
+    }
+    short returned = 0;
     short requested = ((events & (GUEST_EVENT_IN | GUEST_EVENT_RDHUP)) ? POLLIN : 0) |
                       ((events & GUEST_EVENT_OUT) ? POLLOUT : 0);
     if (poll_handle(object->handle, requested, 0, &returned)) return GUEST_EVENT_ERR;
@@ -405,9 +483,25 @@ uint32_t guest_socket_poll(GuestFdResource resource, uint32_t events) {
 }
 
 static int wait_socket(NativeSocket handle, int writing) {
-    short events;
+    short events = 0;
     int error = poll_handle(handle, writing ? POLLOUT : POLLIN, -1, &events);
     return error ? error : events & POLLNVAL ? -9 : 0;
+}
+
+static int finish_proxy_connect(const GuestSockets *sockets, SocketObject *object, int blocking) {
+    if (!object->proxy_peer_size) return 0;
+    uintptr_t handle = (uintptr_t)object->handle;
+    int result = vmia_egress_step(handle, &object->proxy_dial);
+    while (blocking && result == -LINUX_EINPROGRESS) {
+        short events = vmia_egress_events(&object->proxy_dial);
+        int milliseconds = vmia_egress_remaining(&object->proxy_dial);
+        sockets->unlock();
+        result = vmia_egress_wait(handle, events, milliseconds);
+        sockets->lock();
+        if (result < 0) return result;
+        result = vmia_egress_step(handle, &object->proxy_dial);
+    }
+    return result;
 }
 
 typedef struct {
@@ -422,6 +516,8 @@ static int64_t transfer(const void *context, GuestFdResource resource, void *buf
     SocketObject *object = resource.metadata;
     NativeSocket handle = object->handle;
     int blocking = !(object->flags & GUEST_EVENT_NONBLOCK) && !(flags & LINUX_MSG_DONTWAIT);
+    int connected = finish_proxy_connect(sockets, object, blocking);
+    if (connected) return connected == -LINUX_EINPROGRESS ? -LINUX_EAGAIN : connected;
     int mode = flags & LINUX_MSG_PEEK ? MSG_PEEK : 0;
 #ifdef MSG_NOSIGNAL
     if (writing) mode |= MSG_NOSIGNAL;
@@ -446,6 +542,9 @@ static int64_t transfer_packet(const GuestSockets *sockets, SocketObject *socket
                                unsigned flags, int writing) {
     int blocking = !(socket->flags & GUEST_EVENT_NONBLOCK) && !(flags & LINUX_MSG_DONTWAIT);
     int mode = flags & LINUX_MSG_PEEK ? MSG_PEEK : 0;
+#ifdef MSG_NOSIGNAL
+    if (writing) mode |= MSG_NOSIGNAL;
+#endif
     int64_t result;
     sockets->unlock();
     for (;;) {
@@ -484,6 +583,7 @@ static int64_t datagram(const GuestSockets *sockets, SocketObject *socket, const
         if (writing) {
             if (args[5] > sizeof(peer)) return -22;
             error = read_address(sockets, args[4], (uint32_t)args[5], &peer, &peer_size);
+            if (!error) error = vmia_egress_datagram((struct sockaddr *)&peer, peer_size);
         } else {
             error = output_capacity(sockets, args[5], LINUX_INET6_BYTES, &capacity);
             if (!error && !writable(sockets, args[4], capacity)) error = -14;
@@ -534,6 +634,7 @@ static int64_t datagram_message(const GuestSockets *sockets, SocketObject *socke
     if (message.name) {
         if (writing) {
             error = read_address(sockets, message.name, message.name_length, &peer, &peer_size);
+            if (!error) error = vmia_egress_datagram((struct sockaddr *)&peer, peer_size);
             if (error) return error;
         } else if (!writable(sockets, message.name, capacity)) return -14;
     }
@@ -629,6 +730,24 @@ static int connect_guest(const GuestSockets *sockets, GuestFdResource resource,
     SocketObject *object = resource.metadata;
     NativeSocket handle = object->handle;
     int blocking = !(object->flags & GUEST_EVENT_NONBLOCK);
+    if (object->proxy_peer_size) {
+        int status = finish_proxy_connect(sockets, object, 0);
+        if (status == -LINUX_EINPROGRESS) return -LINUX_EALREADY;
+        return status ? status : -LINUX_EISCONN;
+    }
+    if (object->type == LINUX_STREAM && vmia_egress_proxy() &&
+        !vmia_egress_local((const struct sockaddr *)address, size)) {
+        object->proxy_peer = *address;
+        object->proxy_peer_size = size;
+        int family = object->family == LINUX_AF_INET ? AF_INET : AF_INET6;
+        int status = vmia_egress_begin((uintptr_t)handle, family, (const struct sockaddr *)address,
+                                       size, &object->proxy_dial, 10000);
+        if (status && status != -LINUX_EINPROGRESS && !object->proxy_dial.error) {
+            object->proxy_peer_size = 0;
+            return status;
+        }
+        return status == -LINUX_EINPROGRESS && blocking ? finish_proxy_connect(sockets, object, 1) : status;
+    }
     if (!connect(handle, (const struct sockaddr *)address, size)) return 0;
     int error = linux_error(net_error());
     if (error != 11 && error != 115) return -error;
@@ -695,12 +814,21 @@ static int socket_option(const GuestSockets *sockets, SocketObject *socket, cons
         uint32_t capacity;
         int error = output_capacity(sockets, args[4], sizeof(credentials), &capacity);
         if (error) return error;
+#ifndef __linux__
         uid_t uid;
         gid_t gid;
+#endif
         if (socket->pair_creator) {
             credentials.pid = socket->pair_creator;
             credentials.uid = GUEST_DEFAULT_UID;
             credentials.gid = GUEST_DEFAULT_GID;
+#ifdef __linux__
+        } else {
+            struct ucred peer;
+            socklen_t size = sizeof(peer);
+            if (getsockopt(handle, SOL_SOCKET, SO_PEERCRED, &peer, &size)) return -linux_error(errno);
+            credentials.uid = peer.uid == geteuid() ? GUEST_DEFAULT_UID : 65534;
+#else
         } else if (!getpeereid(handle, &uid, &gid)) {
             // Pathname connections use the broker on the host, so the native
             // peer PID is not a stable guest identity. PID 0 denotes unmapped.
@@ -708,6 +836,7 @@ static int socket_option(const GuestSockets *sockets, SocketObject *socket, cons
             credentials.gid = gid == getegid() ? GUEST_DEFAULT_GID : 65534;
         } else if (errno != ENOTCONN) {
             return -linux_error(errno);
+#endif
         }
         return write_output(sockets, args[3], args[4], capacity, &credentials, capacity);
     }
@@ -795,6 +924,12 @@ static int socket_option(const GuestSockets *sockets, SocketObject *socket, cons
     uint32_t capacity;
     int error = output_capacity(sockets, args[4], sizeof(value), &capacity);
     if (error) return error;
+    if (level == SOL_SOCKET && option == SO_ERROR && socket->proxy_peer_size) {
+        int connected = finish_proxy_connect(sockets, socket, 0);
+        value = connected == -LINUX_EINPROGRESS || socket->proxy_error_read ? 0 : -connected;
+        if (value) socket->proxy_error_read = 1;
+        return write_output(sockets, args[3], args[4], capacity, &value, sizeof(value));
+    }
     if (args[1] == LINUX_SOL_SOCKET && args[2] == 7 && socket->cached_sndbuf > 0)
         return write_output(sockets, args[3], args[4], capacity, &socket->cached_sndbuf, capacity);
     if (args[1] == LINUX_SOL_SOCKET && args[2] == 8 && socket->cached_rcvbuf > 0)
@@ -829,7 +964,11 @@ static int64_t socket_operation(const GuestSockets *sockets, GuestFdResource res
 #endif
         error = read_address(sockets, args[1], (uint32_t)args[2], &address, &size);
         if (error) return error;
-        if (op == GUEST_CONNECT) return connect_guest(sockets, resource, &address, size);
+        if (op == GUEST_CONNECT) {
+            error = object->type == LINUX_DGRAM ? vmia_egress_datagram((struct sockaddr *)&address, size) :
+                                                 vmia_dns_route((struct sockaddr *)&address, size);
+            return error ? error : connect_guest(sockets, resource, &address, size);
+        }
         return bind(handle, (const struct sockaddr *)&address, size) ? -linux_error(net_error()) : 0;
     case GUEST_LISTEN:
         if (listen(handle, (int)(uint32_t)args[1])) return -linux_error(net_error());
@@ -840,6 +979,10 @@ static int64_t socket_operation(const GuestSockets *sockets, GuestFdResource res
         uint32_t limit = object->family == LINUX_AF_UNIX ? 2 + GUEST_UNIX_PATH + 1 : LINUX_INET6_BYTES;
         error = output_capacity(sockets, args[2], limit, &capacity);
         if (error) return error;
+        if (op == GUEST_GETPEERNAME && object->proxy_peer_size) {
+            if (finish_proxy_connect(sockets, object, 0)) return -LINUX_ENOTCONN;
+            return write_address(sockets, args[1], args[2], capacity, &object->proxy_peer, NULL);
+        }
         error = op == GUEST_GETSOCKNAME ? getsockname(handle, (struct sockaddr *)&address, &size)
                                         : getpeername(handle, (struct sockaddr *)&address, &size);
         const char *name = NULL;

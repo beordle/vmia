@@ -35,6 +35,15 @@ static uint32_t win_poll_socket_now(GuestFdResource resource, uint32_t requested
     return guest_socket_poll(resource, requested);
 }
 
+static short win_socket_connect_wait(GuestFdResource resource, int *timeout_ms) {
+    short events = guest_socket_connect_events(resource);
+    if (events) {
+        int timeout = guest_socket_connect_timeout(resource);
+        if (*timeout_ms < 0 || timeout < *timeout_ms) *timeout_ms = timeout;
+    }
+    return events;
+}
+
 static int win_poll_other(GuestFdResource resource, uint32_t requested, uint32_t *out_mask) {
     if (windows_rootfs_is_file(resource)) {
         *out_mask = GUEST_EVENT_IN | GUEST_EVENT_OUT;
@@ -73,6 +82,7 @@ void windows_events_init_hooks(GuestFdTable *files, KernelBlockHooks hooks) {
         .is_host_socket = win_is_host_socket,
         .poll_other = win_poll_other,
         .poll_socket_now = win_poll_socket_now,
+        .socket_connect_wait = win_socket_connect_wait,
         .can_epoll = win_can_epoll,
     };
     kernel_epoll_registry_init(&win_epoll, files, hooks, host_poll);
@@ -91,10 +101,6 @@ void windows_events_init(GuestFdTable *files, SRWLOCK *fd_lock, SRWLOCK *memory_
 
 int windows_events_is_virtual(GuestFdResource resource) {
     return resource.kind == GUEST_FILE_KERNEL;
-}
-
-void windows_events_notify(void) {
-    // WaiterQueue notifications happen directly at the source object (Level 7).
 }
 
 int64_t windows_events_io(GuestFdResource resource, GuestAddress address, size_t size,

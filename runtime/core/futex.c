@@ -249,14 +249,17 @@ static int wait_on_bucket(KernelFutexWaiter *waiter, KernelFutexBucket *bucket,
 #endif
 }
 
+static inline int waiter_matches_key(const KernelFutexWaiter *waiter, uint64_t address, unsigned private_key) {
+    return !waiter->woken && waiter->address == address && waiter->private_key == private_key;
+}
+
 static int wake_bucket_locked(KernelFutexBucket *bucket, uint64_t address, int count,
                               unsigned private_key, uint32_t mask) {
     int woken = 0;
     KernelFutexWaiter *cur = bucket->head;
     while (cur && woken < count) {
         KernelFutexWaiter *next = cur->next;
-        if (!cur->woken && cur->address == address && cur->private_key == private_key &&
-            (cur->mask & mask)) {
+        if (waiter_matches_key(cur, address, private_key) && (cur->mask & mask)) {
             cur->woken = 1;
             bucket_unlink(bucket, cur);
             cond_signal(&cur->cond);
@@ -450,7 +453,8 @@ int64_t kernel_futex_op_tid(KernelFutexTable *table, const GuestMemory *memory,
     if (!table->initialized) return -LINUX_ENOSYS;
     uint64_t address = args[0];
     uint32_t op = (uint32_t)args[1];
-    unsigned private_key = 0; // All futexes in this process share one address space.
+    // A private waiter and a shared waiter can use the same virtual address.
+    unsigned private_key = (op & KERNEL_FUTEX_PRIVATE_FLAG) != 0;
     int realtime = (op & KERNEL_FUTEX_CLOCK_REALTIME) != 0;
     uint32_t cmd = op & ~(uint32_t)(KERNEL_FUTEX_PRIVATE_FLAG | KERNEL_FUTEX_CLOCK_REALTIME);
 
@@ -490,7 +494,7 @@ int64_t kernel_futex_op_tid(KernelFutexTable *table, const GuestMemory *memory,
         KernelFutexWaiter *first = NULL;
         int more = 0;
         for (KernelFutexWaiter *w = bucket->head; w; w = w->next) {
-            if (!w->woken && w->address == address && w->pi) {
+            if (w->pi && waiter_matches_key(w, address, private_key)) {
                 if (!first) first = w;
                 else { more = 1; break; }
             }
@@ -532,7 +536,7 @@ int64_t kernel_futex_op_tid(KernelFutexTable *table, const GuestMemory *memory,
             if (owner == 0) {
                 int has_other = 0;
                 for (KernelFutexWaiter *w = bucket->head; w; w = w->next)
-                    if (!w->woken && w->address == address && w->pi) { has_other = 1; break; }
+                    if (w->pi && waiter_matches_key(w, address, private_key)) { has_other = 1; break; }
                 uint32_t nval = my_tid | (uval & KERNEL_FUTEX_OWNER_DIED) |
                                 (has_other ? KERNEL_FUTEX_WAITERS : 0u);
                 if (__atomic_compare_exchange_n(mword, &uval, nval, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
@@ -572,7 +576,7 @@ int64_t kernel_futex_op_tid(KernelFutexTable *table, const GuestMemory *memory,
             // If no more PI waiters remain, clear FUTEX_WAITERS if still held by someone else.
             int any = 0;
             for (KernelFutexWaiter *w = bucket->head; w; w = w->next)
-                if (!w->woken && w->address == address && w->pi) { any = 1; break; }
+                if (w->pi && waiter_matches_key(w, address, private_key)) { any = 1; break; }
             if (!any) {
                 uint32_t uval = __atomic_load_n(mword, __ATOMIC_SEQ_CST);
                 if ((uval & KERNEL_FUTEX_WAITERS) && (uval & KERNEL_FUTEX_TID_MASK) != my_tid)
@@ -616,7 +620,7 @@ int64_t kernel_futex_op_tid(KernelFutexTable *table, const GuestMemory *memory,
             KernelFutexWaiter *cur = src->head;
             while (cur && moved < move_limit) {
                 KernelFutexWaiter *next = cur->next;
-                if (!cur->woken && cur->address == address && cur->private_key == private_key) {
+                if (waiter_matches_key(cur, address, private_key)) {
                     cur->address = target;
                     if (b1 != b2) {
                         bucket_unlink(src, cur);

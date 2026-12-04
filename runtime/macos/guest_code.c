@@ -1,4 +1,6 @@
 #include "guest_code.h"
+#include "guest_jit.h"
+#include "../core/mm.h"
 #include "code_dispatch.h"
 #include "fixed_native.h"
 #include "jit_dispatch.h"
@@ -242,8 +244,8 @@ int guest_code_write_fault(const GuestMemory *memory, uintptr_t address) {
 
 static int watch_source(const GuestMemory *memory, uintptr_t page) {
     if (!code.watch_enabled || host_writers) return 0;
-    unsigned required = GUEST_ANONYMOUS | GUEST_READ | GUEST_WRITE | GUEST_EXEC | GUEST_SHADOW_EXEC;
-    if (guest_memory_prefix(memory, (GuestAddress){page}, code.page_size, required) != code.page_size) return 0;
+    unsigned required = GUEST_READ | GUEST_WRITE | GUEST_EXEC;
+    if (mm_mapping_prefix(memory, (GuestAddress){page}, code.page_size, required, GUEST_MAP_ANONYMOUS) != code.page_size) return 0;
     size_t i;
     for (i = 0; i < code.watch_count; ++i)
         if (code.watches[i].page == page) break;
@@ -477,12 +479,13 @@ static void translate(uint32_t *output, uint32_t insn, uintptr_t page, uintptr_t
 }
 
 static int sealed_source(const GuestMemory *memory, uintptr_t page) {
-    const unsigned required = GUEST_ANONYMOUS | GUEST_READ | GUEST_EXEC | GUEST_SHADOW_EXEC;
+    const unsigned required = GUEST_READ | GUEST_EXEC;
     for (size_t i = 0; i < memory->region_count; ++i) {
         GuestRegion region = memory->regions[i];
         uint64_t offset = page - region.start.value;
         if (offset < region.size && code.page_size <= region.size - offset)
-            return (region.permissions & (required | GUEST_WRITE)) == required;
+            return (region.flags & GUEST_MAP_ANONYMOUS) &&
+                   (region.permissions & (required | GUEST_WRITE)) == required;
     }
     return 0;
 }
@@ -512,7 +515,10 @@ static void cache_entry(CodePage *version, int sealed) {
 uintptr_t guest_code_enter(const GuestMemory *memory, uintptr_t pc, int trace) {
     if (!code.arena || (pc & 3)) return 0;
     uintptr_t page = pc & ~(uintptr_t)(code.page_size - 1);
-    if (guest_memory_prefix(memory, (GuestAddress){page}, code.page_size, GUEST_READ | GUEST_SHADOW_EXEC) != code.page_size)
+    size_t index;
+    if (guest_jit_overlaps(page, code.page_size) || !mm_find_region(memory, page, &index) ||
+        !guest_code_mapping(memory->regions[index]) ||
+        guest_memory_prefix(memory, (GuestAddress){page}, code.page_size, GUEST_READ | GUEST_EXEC) != code.page_size)
         return 0;
     ++code.admissions;
     const uint32_t *source = (const void *)page;

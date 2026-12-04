@@ -1,4 +1,5 @@
 #include "rootfs.h"
+#include "../core/vfs.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -22,10 +23,12 @@ int rootfs_init(Rootfs *fs, const char *root, const char *home, int instance) {
         [ROOT_MOUNT] = {.name = "", .fd = -1, .writable = rw_root && strcmp(rw_root, "1") == 0},
         [HOME_MOUNT] = {.name = "root", .fd = -1, .writable = 1},
         [TMP_MOUNT] = {.name = "tmp", .fd = -1, .writable = 1},
-    }};
+    }, .memfd_dir = -1};
     // The user selects the backing roots, which may themselves be host symlinks.
-    fs->mounts[ROOT_MOUNT].fd = open(root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (fs->mounts[ROOT_MOUNT].fd < 0) return -1;
+    if (root) {
+        fs->mounts[ROOT_MOUNT].fd = open(root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (fs->mounts[ROOT_MOUNT].fd < 0) return -1;
+    }
     if (home) {
         fs->mounts[HOME_MOUNT].fd = open(home, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
         if (fs->mounts[HOME_MOUNT].fd < 0) goto fail;
@@ -37,6 +40,11 @@ int rootfs_init(Rootfs *fs, const char *root, const char *home, int instance) {
         fs->mounts[TMP_MOUNT].fd = open_directory(AT_FDCWD, scratch);
         if (fs->mounts[TMP_MOUNT].fd < 0) goto fail;
     }
+    char memfd_path[] = "/private/tmp/elfrun-memfd.XXXXXX";
+    if (!mkdtemp(memfd_path)) goto fail;
+    strcpy(fs->memfd_path, memfd_path);
+    fs->memfd_dir = open_directory(AT_FDCWD, memfd_path);
+    if (fs->memfd_dir < 0) goto fail;
     return 0;
 fail: {
         int error = errno;
@@ -50,6 +58,44 @@ void rootfs_destroy(Rootfs *fs) {
     for (int mount = 0; mount < ROOTFS_MOUNT_COUNT; ++mount)
         if (fs->mounts[mount].fd >= 0) close(fs->mounts[mount].fd);
     if (fs->scratch[0]) removefile(fs->scratch, NULL, REMOVEFILE_RECURSIVE);
+    if (fs->memfd_dir >= 0) close(fs->memfd_dir);
+    if (fs->memfd_path[0]) removefile(fs->memfd_path, NULL, REMOVEFILE_RECURSIVE);
+}
+
+// The broker owns the name for the lifetime of the instance. A live descriptor
+// can be reopened even after the guest that originally created it exits.
+int rootfs_memfd(const Rootfs *fs, int source, int flags, int *file) {
+    struct stat identity, opened;
+    char name[32];
+    if (source < 0) {
+        char path[sizeof(fs->memfd_path) + sizeof("/new.XXXXXX")];
+        snprintf(path, sizeof(path), "%s/new.XXXXXX", fs->memfd_path);
+        int fd = mkstemp(path);
+        if (fd < 0) return errno;
+        int error = 0;
+        if (fstat(fd, &identity) || fcntl(fd, F_SETFD, FD_CLOEXEC)) error = errno;
+        if (!error) {
+            snprintf(name, sizeof(name), "%llu", (unsigned long long)identity.st_ino);
+            if (renameat(AT_FDCWD, path, fs->memfd_dir, name)) error = errno;
+        }
+        if (error) {
+            close(fd);
+            unlink(path);
+            return error;
+        }
+        *file = fd;
+        return 0;
+    }
+    if (fstat(source, &identity)) return errno;
+    if (!S_ISREG(identity.st_mode)) return EINVAL;
+    snprintf(name, sizeof(name), "%llu", (unsigned long long)identity.st_ino);
+    int fd = openat(fs->memfd_dir, name, flags | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return errno;
+    int error = fstat(fd, &opened) ? errno :
+        opened.st_dev == identity.st_dev && opened.st_ino == identity.st_ino ? 0 : ENOENT;
+    if (error) close(fd);
+    else *file = fd;
+    return error;
 }
 
 static int mount_root(const Rootfs *fs, int mount) {
@@ -266,6 +312,26 @@ static int resolve(const Rootfs *fs, RootfsHandle start, const char *path, enum 
     }
 }
 
+static int open_link(int parent, const char *name, const struct stat *expected, RootfsReply *reply, int *file) {
+    int fd = openat(parent, name, O_RDONLY | O_SYMLINK | O_CLOEXEC);
+    if (fd < 0) return errno;
+    struct stat opened, current;
+    int error = 0;
+    if (fstat(fd, &opened)) error = errno;
+    else if (!S_ISLNK(opened.st_mode) || !same_inode(expected, &opened)) error = EAGAIN;
+    if (!error) {
+        // Darwin has no readlinkat(fd, ""). Keep the immutable target with the opened inode.
+        ssize_t size = readlinkat(parent, name, reply->path, sizeof(reply->path) - 1);
+        if (size < 0) error = errno;
+        else if (fstatat(parent, name, &current, AT_SYMLINK_NOFOLLOW)) error = errno;
+        else if (!same_inode(&opened, &current)) error = EAGAIN;
+        else reply->path[size] = 0;
+    }
+    if (error) close(fd);
+    else *file = fd;
+    return error;
+}
+
 static int open_entry(const Rootfs *fs, const Walk *walk, int flags, mode_t mode, RootfsReply *reply, int *file) {
     int changes = (flags & (O_ACCMODE | O_CREAT | O_TRUNC)) != 0;
     if (!fs->mounts[walk->mount].writable && changes) return EROFS;
@@ -276,11 +342,15 @@ static int open_entry(const Rootfs *fs, const Walk *walk, int flags, mode_t mode
         if (!(flags & O_CREAT) || errno != ENOENT) return errno;
     } else {
         if ((flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL)) return EEXIST;
-        if (S_ISLNK(info.st_mode)) return ELOOP;
+        if (S_ISLNK(info.st_mode)) {
+            if (!(flags & O_SYMLINK)) return ELOOP;
+            if (flags & O_DIRECTORY) return ENOTDIR;
+            return open_link(parent, name, &info, reply, file);
+        }
         if (!S_ISREG(info.st_mode) && !S_ISDIR(info.st_mode) && !S_ISFIFO(info.st_mode)) return EACCES;
         if (S_ISDIR(info.st_mode) && (flags & (O_ACCMODE | O_CREAT | O_TRUNC))) return EISDIR;
     }
-    int fd = openat(parent, name, flags | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, mode & 0777);
+    int fd = openat(parent, name, (flags & ~O_SYMLINK) | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, mode & 0777);
     if (fd < 0) return errno;
     int error = 0;
     if (fstat(fd, &info)) error = errno;
@@ -311,13 +381,43 @@ static int directory_if_trailing(const Walk *walk, int missing_ok) {
     return S_ISDIR(info.st_mode) ? 0 : ENOTDIR;
 }
 
+static int link_entry(const Rootfs *fs, const Walk *from, RootfsHandle start, const char *path) {
+    int parent = walk_handle(from).fd;
+    const char *name = from->name[0] ? from->name : ".";
+    struct stat source, target;
+    if (fstatat(parent, name, &source, AT_SYMLINK_NOFOLLOW)) return errno;
+    Walk to = {0};
+    int error = resolve(fs, start, path, PARENT, &to);
+    int target_parent = walk_handle(&to).fd;
+    if (!error && (!to.name[0] || (!to.depth && child_mount(fs, to.name)))) error = EEXIST;
+    if (!error) {
+        if (!fstatat(target_parent, to.name, &target, AT_SYMLINK_NOFOLLOW)) error = EEXIST;
+        else if (errno != ENOENT) error = errno;
+    }
+    if (!error && to.trailing_slash) error = ENOENT;
+    if (!error && from->mount != to.mount) error = EXDEV;
+    if (!error && S_ISDIR(source.st_mode)) error = EPERM;
+    if (!error && !fs->mounts[to.mount].writable) error = EROFS;
+    // The guest resolver has already decided whether to follow the source leaf.
+    if (!error && linkat(parent, name, target_parent, to.name, 0)) error = errno;
+    walk_close(&to);
+    return error;
+}
+
 static int mutate(const Rootfs *fs, const Walk *walk, enum RootfsQuery query, RootfsHandle second,
                   const char *other, mode_t mode) {
+    if (query == ROOTFS_LINK) return link_entry(fs, walk, second, other);
     int error = writable_parent(fs, walk);
     if (error == EBUSY && query == ROOTFS_MKDIR) return EEXIST;
-    if (error && ((query != ROOTFS_RENAME && query != ROOTFS_LINK) || error != EROFS)) return error;
+    if (error && (query != ROOTFS_RENAME || error != EROFS)) return error;
     int parent = walk_handle(walk).fd;
     const char *name = walk->name;
+    int dot = !strcmp(name, "."), dotdot = !strcmp(name, "..");
+    if (dot || dotdot) {
+        if (query == ROOTFS_RENAME) return EBUSY;
+        if (query == ROOTFS_UNLINK) return EISDIR;
+        if (query == ROOTFS_RMDIR) return dot ? EINVAL : ENOTEMPTY;
+    }
     if (query == ROOTFS_MKDIR) return mkdirat(parent, name, mode & 0777) ? errno : 0;
     if (query == ROOTFS_MKFIFO) {
         if (walk->trailing_slash) return ENOENT;
@@ -327,10 +427,18 @@ static int mutate(const Rootfs *fs, const Walk *walk, enum RootfsQuery query, Ro
         if (n < 0 || (size_t)n >= sizeof(full)) return ENAMETOOLONG;
         return mkfifo(full, mode & 0777) ? errno : 0;
     }
-    if (query == ROOTFS_SYMLINK)
-        return walk->trailing_slash ? ENOENT : symlinkat(other, parent, name) ? errno : 0;
-    if ((error = directory_if_trailing(walk, 0))) return error;
-    if (query != ROOTFS_RENAME && query != ROOTFS_LINK) {
+    if (query == ROOTFS_SYMLINK) {
+        if (!other[0]) return ENOENT;
+        if (walk->trailing_slash) {
+            struct stat existing;
+            return fstatat(parent, name, &existing, AT_SYMLINK_NOFOLLOW) ? errno : EEXIST;
+        }
+        return symlinkat(other, parent, name) ? errno : 0;
+    }
+    int noreplace = query == ROOTFS_RENAME && (mode & KERNEL_RENAME_NOREPLACE);
+    int exchange = query == ROOTFS_RENAME && (mode & KERNEL_RENAME_EXCHANGE);
+    if (!noreplace && (error = directory_if_trailing(walk, 0))) return error;
+    if (query != ROOTFS_RENAME) {
         if (!unlinkat(parent, name, query == ROOTFS_RMDIR ? AT_REMOVEDIR : 0)) return 0;
         error = errno;
         // Darwin can return EPERM when unlinkat is used on a directory.
@@ -346,21 +454,30 @@ static int mutate(const Rootfs *fs, const Walk *walk, enum RootfsQuery query, Ro
     Walk to = {0};
     error = resolve(fs, second, other, PARENT, &to);
     if (!error && (!to.name[0] || (!to.depth && child_mount(fs, to.name)))) error = EBUSY;
+    if (!error && (!strcmp(to.name, ".") || !strcmp(to.name, ".."))) error = EBUSY;
     if (!error && walk->mount != to.mount) error = EXDEV;
     if (!error && !fs->mounts[walk->mount].writable) error = EROFS;
-    if (!error) error = directory_if_trailing(&to, 1);
-    if (!error && to.trailing_slash) {
+    if (!error && noreplace) {
+        // Darwin can report success when both paths name the same entry.
+        struct stat info;
+        if (fstatat(parent, name, &info, AT_SYMLINK_NOFOLLOW)) error = errno;
+        else if (!fstatat(walk_handle(&to).fd, to.name, &info, AT_SYMLINK_NOFOLLOW)) error = EEXIST;
+        else if (errno != ENOENT) error = errno;
+        if (!error) error = directory_if_trailing(walk, 0);
+    }
+    if (!error) error = directory_if_trailing(&to, !exchange);
+    if (!error && to.trailing_slash && !exchange) {
         Walk source = *walk;
         source.trailing_slash = 1;
         error = directory_if_trailing(&source, 0);
     }
     if (!error) {
-        if (query == ROOTFS_LINK) {
-            if (linkat(parent, name, walk_handle(&to).fd, to.name, (mode & 0x400) ? AT_SYMLINK_FOLLOW : 0))
-                error = errno;
-        } else if (renameat(parent, name, walk_handle(&to).fd, to.name)) {
-            error = errno;
-        }
+        int target_parent = walk_handle(&to).fd;
+        // Keep the final check and move atomic if a target appears after lookup.
+        unsigned flags = exchange ? RENAME_SWAP : noreplace ? RENAME_EXCL : 0;
+        int result = flags ? renameatx_np(parent, name, target_parent, to.name, flags)
+                           : renameat(parent, name, target_parent, to.name);
+        if (result) error = errno;
     }
     walk_close(&to);
     return error;
@@ -384,6 +501,8 @@ int rootfs_query(const Rootfs *fs, enum RootfsQuery query, RootfsHandle start, c
     enum WalkEnd end = FOLLOW;
     if (query == ROOTFS_LSTAT || query == ROOTFS_READLINK) end = NOFOLLOW;
     if (query >= ROOTFS_MKDIR && query <= ROOTFS_SYMLINK) end = PARENT;
+    if (query == ROOTFS_LINK && ((mode & KERNEL_AT_SYMLINK_FOLLOW) ||
+        (path[0] && path[strlen(path) - 1] == '/'))) end = FOLLOW;
     if (query == ROOTFS_OPEN) {
         if ((flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL)) end = EXCLUSIVE;
         else if (flags & O_NOFOLLOW) end = NOFOLLOW;

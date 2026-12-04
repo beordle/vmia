@@ -1,4 +1,8 @@
 #include "darwin_guest.h"
+#include "../core/dns.h"
+#include "../core/egress.h"
+#include "../core/mm.h"
+#include "../perf/darwin/perf.h"
 #ifdef ELF_RUNTIME_FIXED_ARM64
 #include "fixed_elf.h"
 #endif
@@ -12,6 +16,7 @@
 #include "signal_frame.h"
 #include "syscall_entry.h"
 #include "../core/elf_rebase.h"
+#include "../core/timezone.h"
 #include "../core/vdso.h"
 
 #include <CommonCrypto/CommonDigest.h>
@@ -189,7 +194,7 @@ static const char *map_image(const unsigned char *bytes, ElfImage *image, GuestR
         end = (end + page_mask) & ~page_mask;
         if (index && start < highest)
             return "PT_LOAD segments are out of order or share a Darwin page";
-        mapped[index] = (GuestRegion){{start}, end - start, region.permissions};
+        mapped[index] = (GuestRegion){.start = {start}, .size = end - start, .permissions = region.permissions};
         if (start < lowest) lowest = start;
         if (end > highest) highest = end;
     }
@@ -279,7 +284,7 @@ static const char *map_image(const unsigned char *bytes, ElfImage *image, GuestR
             if (execution.syscalls.used != old_stubs)
                 sys_icache_invalidate(execution.syscalls.base + old_stubs, execution.syscalls.used - old_stubs);
             pthread_jit_write_protect_np(1);
-            *code = (GuestRegion){{(uintptr_t)data}, file->size, region.permissions};
+            *code = (GuestRegion){.start = {(uintptr_t)data}, .size = file->size, .permissions = region.permissions};
         } else if (mprotect(storage, (size_t)pages.size, host_protection(region.permissions))) {
             return "cannot protect PT_LOAD";
         }
@@ -289,7 +294,7 @@ static const char *map_image(const unsigned char *bytes, ElfImage *image, GuestR
     image->phdr.value = (uintptr_t)(arena + (image->phdr.value - lowest));
     if (rebase) {
         if (next_patch != rebase->count) return "native rebase did not consume all pointer fixups";
-        execution.linked_image = (GuestRegion){{lowest}, span, 0};
+        execution.linked_image = (GuestRegion){.start = {lowest}, .size = span};
         execution.rebased_image = (uintptr_t)arena;
         if (execution.trace)
             dprintf(execution.diagnostic_fd, "elfrun native rebase: linked=%#llx mapped=%p fixups=%zu\n",
@@ -380,14 +385,12 @@ static int64_t map_library(int fd, const struct stat *file, const uint64_t args[
             break;
         }
         size_t count = execution.memory.region_count;
-        GuestRegion *regions = realloc(execution.memory.regions,
-                                       (count + plan.region_count) * sizeof(*regions));
-        if (!regions) {
+        if (mm_reserve_regions(&execution.memory, plan.region_count)) {
             elf_plan_destroy(&plan);
-            result = -12;
+            result = -LINUX_ENOMEM;
             break;
         }
-        execution.memory.regions = regions;
+        GuestRegion *regions = execution.memory.regions;
         unsigned char *base = execution.arena + profile->offset;
         GuestRegion code = {0};
         error = map_image(bytes, &plan, regions + count, &code, base, profile->image_size, 0, NULL);
@@ -533,7 +536,8 @@ static void dispatch_syscall(void) {
     GuestSyscall call = {.number = guest.saved.__ss.__x[8]};
     for (size_t index = 0; index < 6; ++index)
         call.args[index] = guest.saved.__ss.__x[index];
-    pthread_mutex_lock(&process_lock);
+    PerfSpan syscall_span = perf_begin(PERF_GUEST_SYSCALL);
+    perf_process_lock(&process_lock);
     // Supported futex commands only read guest words. Sleeping waiters must
     // not keep every JIT source writable for the duration of the wait.
     int host_writes = call.number != 98;
@@ -563,16 +567,19 @@ static void dispatch_syscall(void) {
         result.value = (int64_t)guest.saved.__ss.__x[0];
     } else if (mapped_library != INT64_MIN) {
         result.value = mapped_library;
+        if (mapped_library >= 0) darwin_guest_proc_memory_changed();
     } else {
         // The fork path has no sibling guest threads. No host lock is carried
         // to either branch of fork, including the child that resumes this frame.
-        if (fork_only) pthread_mutex_unlock(&process_lock);
+        if (fork_only) perf_process_unlock(&process_lock);
         result = linux_aarch64_syscall(&execution.memory, &darwin_guest_host, &call);
         if (fork_only) {
-            pthread_mutex_lock(&process_lock);
+            if (result.value == 0) perf_worker_fork((unsigned)getpid());
+            perf_process_lock(&process_lock);
             if (result.value == 0) {
                 guest.clear_tid = 0;
                 guest.tid = next_tid = (unsigned)getpid();
+                syscall_span = (PerfSpan){0};
                 syscall_entry_set_pid(guest.tid);
             }
         }
@@ -597,15 +604,17 @@ static void dispatch_syscall(void) {
         deliver_guest_signal();
     }
     guest_code_host_leave();
-    pthread_mutex_unlock(&process_lock);
+    perf_process_unlock(&process_lock);
+    perf_end(PERF_GUEST_SYSCALL, syscall_span, call.number, call.number == 98 ? call.args[1] : 0);
     if (result.exited) {
+        perf_worker_flush();
         if (call.number == 94) _exit((int)result.value);
         guest.status = (int)result.value;
         siglongjmp(guest.completed, 1);
     }
     if (execution.exec_pending) {
         execution.exec_pending = 0;
-        if (execution.memory.fixed_backing) siglongjmp(guest.completed, 2);
+        if (execution.memory.host_view) siglongjmp(guest.completed, 2);
         guest.phase = GUEST;
         enter_guest((uintptr_t)execution.pending_sp.value, (uintptr_t)execution.pending_entry.value);
     }
@@ -682,7 +691,7 @@ static int gate_word(uintptr_t address) {
 static void resume_code(uintptr_t pc) __attribute__((noreturn));
 static void resume_code(uintptr_t pc) {
     __darwin_arm_thread_state64_set_pc_fptr(guest.saved.__ss, (void (*)(void))pc);
-    pthread_mutex_unlock(&process_lock);
+    perf_process_unlock(&process_lock);
     __asm__ volatile("isb" ::: "memory");
     resume_guest();
 }
@@ -829,7 +838,7 @@ static void dispatch_fault(void) {
     uintptr_t address = guest.fault_address;
     unsigned esr = guest.saved.__es.__esr;
     unsigned exception = esr >> 26;
-    pthread_mutex_lock(&process_lock);
+    perf_process_lock(&process_lock);
     GuestCodeLocation location;
     int generated = guest_code_location(pc, &location);
     if (guest.fault_signal == SIGTRAP && generated) {
@@ -862,14 +871,14 @@ static void dispatch_fault(void) {
     if (exception == 0x24 && replay_rebase_access(pc, address, esr)) resume_code(pc + 4);
     if (exception == 0x24 && (esr & 0x40) && replay_jit_store(pc, address)) {
         __darwin_arm_thread_state64_set_pc_fptr(guest.saved.__ss, (void (*)(void))(pc + 4));
-        pthread_mutex_unlock(&process_lock);
+        perf_process_unlock(&process_lock);
         resume_guest();
     }
     GuestJitCall call;
     if (exception == 0x20 && pc == address && guest_jit_retain(pc, &call, execution.trace)) {
         uintptr_t entered = guest.saved.__ss.__x[0], gate = guest.saved.__ss.__x[1];
         if (!call.gated || (gate_word(entered) && gate_word(gate))) {
-            pthread_mutex_unlock(&process_lock);
+            perf_process_unlock(&process_lock);
             __asm__ volatile("isb" ::: "memory");
             int result = call.entry(entered, gate);
             guest_jit_release(&call);
@@ -892,7 +901,7 @@ static void dispatch_fault(void) {
           guest_memory_prefix(&execution.memory, data_address, 1, access) == 0));
     int fault = guest_jit_overlaps(address, 1) || execute_permission_fault || data_permission_fault ?
                 11 : linux_fault(guest.fault_signal);
-    pthread_mutex_unlock(&process_lock);
+    perf_process_unlock(&process_lock);
     if (execution.trace)
         dprintf(execution.diagnostic_fd, "elfrun fault signal=%d pc=%p address=%p esr=%#x guest_pc=%p insn=%08x; program %llx, interpreter %llx\n",
                 guest.fault_signal, (void *)pc, (void *)address, esr,
@@ -1060,9 +1069,9 @@ static int run_guest(GuestAddress sp, GuestAddress entry) {
                              &process_lock, execution.diagnostic_fd, execution.trace);
 #endif
     }
-    pthread_mutex_lock(&process_lock);
-    while (live_threads > 1) pthread_cond_wait(&thread_exited, &process_lock);
-    pthread_mutex_unlock(&process_lock);
+    perf_process_lock(&process_lock);
+    while (live_threads > 1) perf_process_cond_wait(&thread_exited, &process_lock);
+    perf_process_unlock(&process_lock);
     return guest.status;
 }
 
@@ -1079,6 +1088,7 @@ static void *enter_thread(void *argument) {
     guest.tls = start->tls;
     guest.x18 = start->x18;
     guest.tid = start->tid;
+    perf_worker_thread(guest.tid);
     guest.clear_tid = start->clear_tid;
     uint64_t set_tid = start->set_tid;
     darwin_guest_inherit_signal_mask(start->signal_mask);
@@ -1088,20 +1098,21 @@ static void *enter_thread(void *argument) {
     if (bind_x18()) _exit(report("Darwin thread storage layout does not match the x18 stubs"));
 #endif
     // The creator holds this lock until it publishes CLONE_PARENT_SETTID.
-    pthread_mutex_lock(&process_lock);
+    perf_process_lock(&process_lock);
     if (set_tid && writable_tid(set_tid))
         __atomic_store_n((uint32_t *)(uintptr_t)set_tid, guest.tid, __ATOMIC_RELEASE);
-    pthread_mutex_unlock(&process_lock);
+    perf_process_unlock(&process_lock);
     pthread_jit_write_protect_np(1);
     if (!sigsetjmp(guest.completed, 1)) resume_guest();
     stack_t disabled = {.ss_flags = SS_DISABLE};
     sigaltstack(&disabled, NULL);
     munmap(guest.signal_stack, HOST_STACK_SIZE);
     munmap(guest.dispatch_stack, HOST_STACK_SIZE);
-    pthread_mutex_lock(&process_lock);
+    perf_process_lock(&process_lock);
     --live_threads;
     pthread_cond_signal(&thread_exited);
-    pthread_mutex_unlock(&process_lock);
+    perf_process_unlock(&process_lock);
+    perf_worker_flush();
     return NULL;
 }
 
@@ -1358,9 +1369,10 @@ static const char *install_program(InputProgram *input, const char *execfn, size
     pthread_jit_write_protect_np(1);
     if (invalid_vdso) return "cannot build the Linux vDSO";
     execution.vdso = (GuestAddress){(uintptr_t)vdso};
-    mapped[count] = (GuestRegion){execution.vdso, page, GUEST_READ | GUEST_EXEC};
+    mapped[count] = (GuestRegion){.start = execution.vdso, .size = page, .permissions = GUEST_READ | GUEST_EXEC};
     execution.memory.regions = mapped;
     execution.memory.region_count = count + 1;
+    execution.memory.region_capacity = count + 1;
     GuestRegion last = mapped[input->program.plan.region_count - 1];
     darwin_guest_image((uintptr_t)execution.arena, execution.arena_size, last.start.value + last.size);
 
@@ -1370,7 +1382,8 @@ static const char *install_program(InputProgram *input, const char *execfn, size
     if (stack == MAP_FAILED || mprotect(stack + guard, GUEST_STACK_SIZE, PROT_READ | PROT_WRITE))
         return "cannot allocate guest stack";
     stack += guard;
-    execution.memory.stack = (GuestRegion){{(uintptr_t)stack}, GUEST_STACK_SIZE, GUEST_READ | GUEST_WRITE};
+    execution.memory.stack = (GuestRegion){.start = {(uintptr_t)stack}, .size = GUEST_STACK_SIZE,
+                                           .permissions = GUEST_READ | GUEST_WRITE};
     unsigned char random[16];
     arc4random_buf(random, sizeof(random));
     if (guest_initial_stack(&input->program.plan, execution.memory.stack, stack,
@@ -1392,9 +1405,7 @@ static void remove_program(void) {
     size_t guard = execution.memory.page_size;
     munmap((void *)(uintptr_t)(execution.memory.stack.start.value - guard),
            (size_t)execution.memory.stack.size + guard);
-    free(execution.memory.regions);
-    execution.memory.regions = NULL;
-    execution.memory.region_count = 0;
+    mm_clear_regions(&execution.memory);
     execution.memory.stack = (GuestRegion){0};
     execution.vdso = (GuestAddress){0};
     execution.linked_image = (GuestRegion){0};
@@ -1445,6 +1456,7 @@ static int replace_program(int fd, const char *path, size_t argc, char **argv, s
                                          &execution.pending_sp, &execution.pending_entry);
             destroy_input(&input);
             if (error) _exit(report(error));
+            darwin_guest_set_proc_identity(argc, argv);
             _exit(fixed_native_run(&execution.memory, execution.pending_sp, execution.pending_entry,
                                    &process_lock, execution.diagnostic_fd, execution.trace));
         }
@@ -1473,14 +1485,11 @@ int main(int argc, char **argv) {
         return jit_alias_probe(argv[2]);
 #endif
     if (argc < 2) return report("worker requires a guest program");
-    pthread_mutexattr_t lock_attributes;
-    if (pthread_mutexattr_init(&lock_attributes)) return report("cannot initialize guest process lock attributes");
-    int lock_error = pthread_mutexattr_setpolicy_np(&lock_attributes, PTHREAD_MUTEX_POLICY_FAIRSHARE_NP);
-    if (!lock_error) lock_error = pthread_mutex_init(&process_lock, &lock_attributes);
-    pthread_mutexattr_destroy(&lock_attributes);
-    if (lock_error) return report("cannot initialize fair guest process lock");
+    if (darwin_guest_process_lock_init(&process_lock)) return report("cannot initialize guest process lock");
     execution.memory.page_size = (size_t)getpagesize();
-    execution.rootfs = fcntl(ROOTFS_FD, F_GETFD) < 0 ? -1 : ROOTFS_FD;
+    int broker = fcntl(ROOTFS_FD, F_GETFD) < 0 ? -1 : ROOTFS_FD;
+    const char *mount_text = getenv(WORKER_ELF_MOUNT_ENV);
+    execution.rootfs = mount_text ? broker : -1;
     const char *trace_env = getenv("ELFRUN_TRACE");
     execution.trace = trace_env != NULL && !strcmp(trace_env, "1");
     execution.syscall_stats = getenv("ELFRUN_SYSCALL_STATS") != NULL;
@@ -1491,15 +1500,17 @@ int main(int argc, char **argv) {
         if (fd >= 0) execution.diagnostic_fd = fd;
     }
     guest.tid = next_tid = (unsigned)getpid();
+    perf_worker_start(getenv(VMIA_PERF_CHANNEL_ENV) ? WORKER_PERF_FD : -1, guest.tid);
     syscall_entry_set_pid(next_tid);
 #ifdef ELF_RUNTIME_ALPINE
     if (pthread_key_create(&x18_key, NULL) || x18_key >= 4095 || bind_x18())
         return report("Darwin thread storage layout does not match the x18 stubs");
 #endif
     int in_instance = execution.rootfs >= 0 && fcntl(WORKER_LIFETIME_FD, F_GETFD) >= 0;
-    if (darwin_guest_init(&execution.memory, execution.rootfs, in_instance, replace_program, &process_lock))
+    if (vmia_dns_use_port(getenv(VMIA_DNS_PORT_ENV))) return report("invalid strict DNS endpoint");
+    if (vmia_egress_configure(getenv(VMIA_PROXY_WORKER_ENV))) return report("invalid instance proxy");
+    if (darwin_guest_init(&execution.memory, execution.rootfs, broker, in_instance, replace_program, &process_lock))
         return report("cannot initialize guest descriptors");
-    const char *mount_text = getenv(WORKER_ELF_MOUNT_ENV);
     if (execution.rootfs >= 0 && mount_text) {
         char *end;
         long mount = strtol(mount_text, &end, 10);
@@ -1507,9 +1518,28 @@ int main(int argc, char **argv) {
             darwin_guest_set_executable(ELF_FD, (int)mount))
             return report("cannot retain the guest executable descriptor");
     }
+    const char *checkpoint = getenv(WORKER_CHECKPOINT_MODE_ENV);
+    if (checkpoint) {
+        if (execution.rootfs >= 0) return report("checkpoint requires a standalone worker");
+        int checkpoint_error = fixed_native_checkpoint_prepare(WORKER_CHECKPOINT_FD, ELF_FD, !strcmp(checkpoint, "save"));
+        if (checkpoint_error) {
+            dprintf(execution.diagnostic_fd, "elfrun: initialize checkpoint: %s\n", strerror(checkpoint_error));
+            return 125;
+        }
+        if (!strcmp(checkpoint, "restore")) {
+            close(ELF_FD);
+            return fixed_native_restore(&execution.memory, &process_lock, execution.diagnostic_fd, execution.trace);
+        }
+        if (strcmp(checkpoint, "save")) return report("invalid checkpoint mode");
+    }
     InputProgram input = {0};
     int failure;
     const char *error = prepare_program(ELF_FD, &input, &failure);
+    if (!error && checkpoint) {
+        if (input.program.plan.fixed || input.program.plan.interpreter)
+            error = "checkpoint requires a standalone static PIE";
+        else input.use_shadow = 1;
+    }
     GuestAddress sp, entry;
     const char *host_term = getenv("TERM");
     char term_env[128] = "TERM=xterm-256color";
@@ -1520,8 +1550,18 @@ int main(int argc, char **argv) {
         "HOME=/root",
         "PWD=/",
         term_env,
+        NULL,
     };
-    size_t envc = execution.rootfs < 0 ? 0 : sizeof(environment) / sizeof(environment[0]);
+    size_t envc = execution.rootfs < 0 ? 0 : sizeof(environment) / sizeof(environment[0]) - 1;
+    char timezone[VMIA_TIMEZONE_SIZE + sizeof("TZ=")];
+    if (envc) {
+        int configured_timezone = guest_timezone_environment(timezone);
+        if (configured_timezone < 0) {
+            destroy_input(&input);
+            return report("VMIA_TZ is too long");
+        }
+        if (configured_timezone) environment[envc++] = timezone;
+    }
     if (!error && (input.use_shadow || (input.program.plan.fixed && !input.rebased))) {
         if (input.use_shadow || use_fixed_native()) {
             error = fixed_native_install(&execution.memory, &input.program.plan, input.program.data,
@@ -1529,6 +1569,7 @@ int main(int argc, char **argv) {
                                          argv + 1, envc, environment, &sp, &entry);
             destroy_input(&input);
             if (error) return report(error);
+            darwin_guest_set_proc_identity((size_t)argc - 1, argv + 1);
             return fixed_native_run(&execution.memory, sp, entry, &process_lock, execution.diagnostic_fd, execution.trace);
         }
 #ifdef ELF_RUNTIME_FIXED_ARM64
@@ -1537,6 +1578,7 @@ int main(int argc, char **argv) {
                                  argv + 1, envc, environment, &sp, &entry);
         destroy_input(&input);
         if (error) return report(error);
+        darwin_guest_set_proc_identity((size_t)argc - 1, argv + 1);
         return fixed_elf_run(&execution.memory, sp, entry, &process_lock, execution.diagnostic_fd, execution.trace);
 #endif
     }
@@ -1545,6 +1587,7 @@ int main(int argc, char **argv) {
         error = install_program(&input, argv[1], (size_t)argc - 1, argv + 1, envc, environment, &sp, &entry);
     destroy_input(&input);
     if (error) return report(error);
+    darwin_guest_set_proc_identity((size_t)argc - 1, argv + 1);
     if (install_thread_stack() || install_signals()) return report("cannot install guest signal stack");
     return run_guest(sp, entry);
 }

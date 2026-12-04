@@ -19,7 +19,11 @@ int64_t kernel_clock_monotonic_ns(void) {
     return sec * WAITER_NSEC_PER_SEC + (int64_t)(((__int128)rem * WAITER_NSEC_PER_SEC) / freq.QuadPart);
 #else
     struct timespec ts;
+#ifdef __APPLE__
     if (clock_gettime(CLOCK_UPTIME_RAW, &ts) != 0) return 0;
+#else
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+#endif
     return (int64_t)ts.tv_sec * WAITER_NSEC_PER_SEC + (int64_t)ts.tv_nsec;
 #endif
 }
@@ -43,6 +47,12 @@ void kernel_blocker_init(KernelThreadBlocker *b) {
     kernel_mutex_init(&b->lock);
 #ifdef _WIN32
     InitializeConditionVariable(&b->cond);
+#elif defined(__linux__)
+    pthread_condattr_t attr;
+    pthread_condattr_init(&attr);
+    pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+    pthread_cond_init(&b->cond, &attr);
+    pthread_condattr_destroy(&attr);
 #else
     pthread_cond_init(&b->cond, NULL);
 #endif
@@ -126,11 +136,19 @@ int kernel_blocker_wait_until(KernelThreadBlocker *b, int64_t deadline_ns) {
                 }
             }
 #else
+#ifdef __linux__
+            struct timespec absolute = {
+                .tv_sec = (time_t)(deadline_ns / WAITER_NSEC_PER_SEC),
+                .tv_nsec = (long)(deadline_ns % WAITER_NSEC_PER_SEC),
+            };
+            int rc = pthread_cond_timedwait(&b->cond, &b->lock, &absolute);
+#else
             struct timespec rel = {
                 .tv_sec = (time_t)(rem / WAITER_NSEC_PER_SEC),
                 .tv_nsec = (long)(rem % WAITER_NSEC_PER_SEC),
             };
             int rc = pthread_cond_timedwait_relative_np(&b->cond, &b->lock, &rel);
+#endif
             if (rc == ETIMEDOUT) {
                 if (kernel_clock_monotonic_ns() >= deadline_ns) {
                     result = -LINUX_ETIMEDOUT;

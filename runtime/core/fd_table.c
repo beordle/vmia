@@ -8,6 +8,7 @@ struct GuestFileDescription {
     GuestFdResource resource;
     void (*on_destroy)(const GuestFileDescription *file);
     unsigned references;
+    uint64_t id;
 };
 
 static inline int in_range(int fd) {
@@ -70,6 +71,9 @@ const GuestFdResource *guest_file_resource(const GuestFileDescription *file) {
     return file ? &file->resource : NULL;
 }
 
+uint64_t guest_file_id(const GuestFileDescription *file) { return file->id; }
+void guest_file_set_id(GuestFileDescription *file, uint64_t id) { file->id = id; }
+
 const GuestFdResource *guest_fd_get(const GuestFdTable *table, int fd) {
     return guest_file_resource(guest_fd_file(table, fd));
 }
@@ -105,6 +109,13 @@ static int install(GuestFdTable *table, int fd, GuestFileDescription *file, unsi
     return fd;
 }
 
+int guest_fd_install_description(GuestFdTable *table, int fd, GuestFileDescription *file, unsigned flags) {
+    if (!in_range(fd) || !file) return -LINUX_EBADF;
+    // The replaced slot may hold the last reference to this file.
+    ++file->references;
+    return install(table, fd, file, flags);
+}
+
 int guest_fd_install(GuestFdTable *table, int fd, GuestFdResource resource, unsigned flags) {
     if (!in_range(fd)) {
         if (resource.close) resource.close(resource);
@@ -117,7 +128,8 @@ int guest_fd_install(GuestFdTable *table, int fd, GuestFdResource resource, unsi
         else if (resource.ops && resource.ops->close) resource.ops->close(resource.metadata);
         return -LINUX_ENOMEM;
     }
-    *file = (GuestFileDescription){.resource = resource, .on_destroy = table->on_file_destroy, .references = 1};
+    *file = (GuestFileDescription){.resource = resource, .on_destroy = table->on_file_destroy, .references = 1,
+        .id = table->new_description_id ? table->new_description_id() : 0};
     return install(table, fd, file, flags);
 }
 
@@ -154,14 +166,16 @@ int guest_fd_set_flags(GuestFdTable *table, int fd, unsigned flags) {
 }
 
 int guest_fd_dup(GuestFdTable *table, int fd, int first, unsigned flags) {
-    if (!guest_fd_file(table, fd)) return -LINUX_EBADF;
+    GuestFileDescription *file = guest_fd_file(table, fd);
+    if (!file) return -LINUX_EBADF;
     if (first < 0 || first >= effective_limit(table)) return -LINUX_EINVAL;
     int target = find_free(table, first);
-    return target < 0 ? target : install(table, target, guest_fd_acquire(table, fd), flags);
+    return target < 0 ? target : guest_fd_install_description(table, target, file, flags);
 }
 
 int guest_fd_dup_exact(GuestFdTable *table, int fd, int target, unsigned flags) {
-    if (!guest_fd_file(table, fd) || target < 0 || target >= effective_limit(table)) return -LINUX_EBADF;
+    GuestFileDescription *file = guest_fd_file(table, fd);
+    if (!file || target < 0 || target >= effective_limit(table)) return -LINUX_EBADF;
     if (fd == target || (flags & ~GUEST_FD_CLOEXEC)) return -LINUX_EINVAL;
-    return install(table, target, guest_fd_acquire(table, fd), flags);
+    return guest_fd_install_description(table, target, file, flags);
 }

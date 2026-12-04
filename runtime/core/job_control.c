@@ -2,14 +2,20 @@
 
 #include <assert.h>
 #include <errno.h>
+#include <math.h>
 #include <stdlib.h>
+#include <string.h>
 
 struct GuestProcess {
     GuestProcess *next;
     GuestProcessGroup *group;
     int32_t pid, parent;
+    int32_t host_pid;
     uint32_t terminal;
     int execed;
+    KernelProcIdentity identity;
+    uint64_t proc_version;
+    KernelProcSample sample;
 };
 
 struct GuestProcessGroup {
@@ -31,6 +37,12 @@ static GuestProcess *process_at(GuestJobs *jobs, int32_t pid) {
     for (GuestProcess *process = jobs->processes; process; process = process->next)
         if (process->pid == pid) return process;
     return NULL;
+}
+
+int32_t guest_jobs_guest_pid(const GuestJobs *jobs, int32_t host_pid) {
+    for (const GuestProcess *process = jobs->processes; process; process = process->next)
+        if (process->host_pid == host_pid) return process->pid;
+    return 0;
 }
 
 static GuestProcessGroup *group_at(GuestJobs *jobs, int32_t id) {
@@ -94,14 +106,22 @@ static void leave_group(GuestJobs *jobs, GuestProcessGroup *group) {
 }
 
 int guest_jobs_start(GuestJobs *jobs, int32_t pid, int32_t parent) {
+    return guest_jobs_start_bound(jobs, pid, parent, pid);
+}
+
+int guest_jobs_start_bound(GuestJobs *jobs, int32_t pid, int32_t parent, int32_t host_pid) {
     if (pid <= 1 || process_at(jobs, pid)) return EEXIST;
+    if (host_pid <= 1) return EINVAL;
+    if (guest_jobs_guest_pid(jobs, host_pid)) return EEXIST;
     GuestProcess *source = parent ? process_at(jobs, parent) : NULL;
     if (parent && !source) return ESRCH;
     GuestProcess *process = calloc(1, sizeof(*process));
     if (!process) return ENOMEM;
     process->pid = pid;
     process->parent = parent ? parent : 1;
+    process->host_pid = host_pid;
     if (source) {
+        process->identity = source->identity;
         process->group = source->group;
         process->terminal = source->terminal;
         ++process->group->members;
@@ -123,18 +143,104 @@ void guest_jobs_hangup(GuestJobs *jobs, uint32_t terminal) {
         if (process->terminal == terminal) process->terminal = 0;
 }
 
+void guest_jobs_signal_foreground(GuestJobs *jobs, int32_t leader, int signal,
+                                  int (*send_signal)(int32_t, int)) {
+    GuestProcess *process = process_at(jobs, leader);
+    if (!process || !process->terminal) return;
+    GuestSession *session = process->group->session;
+    if (!session->foreground) return;
+    for (GuestProcess *member = jobs->processes; member; member = member->next)
+        if (member->group == session->foreground) send_signal(member->host_pid, signal);
+}
+
 void guest_jobs_exit(GuestJobs *jobs, int32_t pid) {
     GuestProcess **at = &jobs->processes;
     while (*at && (*at)->pid != pid) at = &(*at)->next;
     if (!*at) return;
     GuestProcess *process = *at;
     *at = process->next;
+    jobs->retired_user_ns += process->sample.user_ns;
+    jobs->retired_system_ns += process->sample.system_ns;
     GuestSession *session = process->group->session;
     if (session->id == pid) guest_jobs_hangup(jobs, session->terminal);
     for (GuestProcess *child = jobs->processes; child; child = child->next)
         if (child->parent == pid) child->parent = 1;
     leave_group(jobs, process->group);
     free(process);
+}
+
+int guest_jobs_proc_identity(GuestJobs *jobs, int32_t pid, const KernelProcIdentity *identity, uint64_t version) {
+    GuestProcess *process = process_at(jobs, pid);
+    if (!process) return ESRCH;
+    if (identity->cmdline_len > sizeof(identity->cmdline)) return EINVAL;
+    if (version < process->proc_version) return 0;
+    process->identity = *identity;
+    process->proc_version = version;
+    process->identity.comm[sizeof(process->identity.comm) - 1] = '\0';
+    return 0;
+}
+
+static int sample_process(GuestProcess *process, int (*sample)(int32_t, KernelProcSample *)) {
+    KernelProcSample current;
+    int error = sample(process->host_pid, &current);
+    if (error) return error;
+    if (process->sample.start_epoch_ns && current.start_epoch_ns != process->sample.start_epoch_ns) return ESRCH;
+    if (current.user_ns < process->sample.user_ns) current.user_ns = process->sample.user_ns;
+    if (current.system_ns < process->sample.system_ns) current.system_ns = process->sample.system_ns;
+    process->sample = current;
+    return 0;
+}
+
+int guest_jobs_proc_task(GuestJobs *jobs, int32_t pid, int (*sample)(int32_t, KernelProcSample *),
+                         KernelProcTask *task) {
+    GuestProcess *process = process_at(jobs, pid);
+    if (!process) return ESRCH;
+    int error = sample_process(process, sample);
+    if (error) return error;
+    GuestSession *session = process->group->session;
+    uint64_t start = process->sample.start_epoch_ns;
+    *task = (KernelProcTask){
+        .pid = pid, .parent = process->parent, .group = process->group->id, .session = session->id,
+        .foreground = session->foreground ? session->foreground->id : -1,
+        .start_ns = start > jobs->proc_boot_epoch_ns ? start - jobs->proc_boot_epoch_ns : 0,
+        .identity = process->identity, .sample = process->sample,
+    };
+    return 0;
+}
+
+int guest_jobs_proc_summary(GuestJobs *jobs, int (*sample)(int32_t, KernelProcSample *),
+                            KernelProcSummary *summary, int32_t **pids) {
+    if (pids) {
+        size_t capacity = 0;
+        for (GuestProcess *process = jobs->processes; process; process = process->next) ++capacity;
+        *pids = capacity ? calloc(capacity, sizeof(**pids)) : NULL;
+        if (capacity && !*pids) return ENOMEM;
+    }
+    summary->user_ns = jobs->retired_user_ns;
+    summary->system_ns = jobs->retired_system_ns;
+    for (GuestProcess *process = jobs->processes; process; process = process->next) {
+        int error = sample_process(process, sample);
+        summary->user_ns += process->sample.user_ns;
+        summary->system_ns += process->sample.system_ns;
+        if (error) continue;
+        if (pids) (*pids)[summary->processes] = process->pid;
+        ++summary->processes;
+        summary->running += process->sample.state == 'R';
+        summary->resident_bytes += process->sample.resident_bytes;
+    }
+    guest_proc_update_load(jobs->load, &jobs->load_sample_ns, summary);
+    return 0;
+}
+
+void guest_proc_update_load(double load[3], uint64_t *last_sample, KernelProcSummary *summary) {
+    if (summary->elapsed_ns > *last_sample && summary->elapsed_ns - *last_sample >= UINT64_C(1000000000)) {
+        double elapsed = (double)(summary->elapsed_ns - *last_sample) / 1e9;
+        const double periods[] = {60.0, 300.0, 900.0};
+        for (size_t i = 0; i < sizeof(periods) / sizeof(periods[0]); ++i)
+            load[i] += (summary->running - load[i]) * -expm1(-elapsed / periods[i]);
+        *last_sample = summary->elapsed_ns;
+    }
+    memcpy(summary->load, load, sizeof(summary->load));
 }
 
 void guest_jobs_destroy(GuestJobs *jobs) {

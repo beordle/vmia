@@ -13,6 +13,7 @@ import platform
 import plistlib
 import re
 import select
+import shlex
 import shutil
 import statistics
 import struct
@@ -43,6 +44,7 @@ ELF_JIT_BATCH = 'rewrite.elf-jit-batch-aarch64'
 ELF_JIT_CASES = (ELF_JIT_ALIAS, ELF_JIT_THREADS, ELF_JIT_HOT)
 MAC_SYSCALL_CASE = 'syscall.veneer-aarch64'
 FD_EVENTS_CASE = 'fd.epoll-eventfd-aarch64'
+PROC_FD_REOPEN_CASE = 'fd.proc-reopen'
 X86_FD_EVENTS_CASE = 'fd.epoll-eventfd-x86-64'
 VDSO_CASE = 'loader.vdso'
 GVISOR_COMMON_CASE = 'gvisor.common'
@@ -50,6 +52,11 @@ TCP_HTTP_CASE = 'net.tcp-http'
 UDP_CASE = 'net.udp-arm64'
 CLAUDE_INSTALL_CASE = 'app.claude-install-arm64'
 INSTANCE_CASE = 'instance.unix'
+CORE_FIXTURES = {
+    'core.fd-table': ('fd_table.c', 'fd_table.c'),
+    'core.guest-job-identity': ('guest_job_identity.c', 'job_control.c'),
+}
+SESSION_TREE_CASE = 'process.session-tree'
 VFS_INSTALL_CASE = 'vfs.install'
 FIXED_ELF_CASE = 'loader.fixed-arm64'
 NATIVE_REBASE_CASE = 'loader.native-rebase-arm64'
@@ -68,9 +75,9 @@ WINDOWS_NODE_CASES = ('node.version-x86-64', 'node.eval-x86-64', 'node.v8-jit-x8
 NODE_HTTP_OUTPUT = b'Linux Node HTTP loopback returned 42\n'
 PYTHON_CASES = ('python.eval', 'python.script', 'python.stdlib')
 CLI_CASES = ('cli.rg', 'cli.vim', 'cli.tmux-version', 'cli.tmux-session')
-RUNTIME_MAC_CASES = (('core.fd-table', 'loader.static-pie', 'isolation.raw-open', 'isolation.inherited-fd')
+RUNTIME_MAC_CASES = (tuple(CORE_FIXTURES) + ('loader.static-pie', 'isolation.raw-open', 'isolation.inherited-fd')
                      + tuple(MAC_JIT_CASES) + ELF_JIT_CASES
-                     + (ELF_JIT_SHADOW, ELF_JIT_BATCH, MAC_SYSCALL_CASE, FD_EVENTS_CASE, VDSO_CASE))
+                     + (ELF_JIT_SHADOW, ELF_JIT_BATCH, MAC_SYSCALL_CASE, FD_EVENTS_CASE, PROC_FD_REOPEN_CASE, VDSO_CASE))
 X86_TLS_CASES = {
     'thread.tls-x86-64': ('single', b'x86-64 TLS preserved\n'),
     'thread.clone-tls-x86-64': ('multi', b'x86-64 thread TLS and join OK\n'),
@@ -78,9 +85,11 @@ X86_TLS_CASES = {
 X86_SHARED_CASES = ('loader.static-pie-x86-64', 'process.exec-x86-64', 'memory.red-zone-x86-64',
                     'rewrite.generated-code-x86-64', X86_FD_EVENTS_CASE) + tuple(X86_TLS_CASES)
 X86_LINUX_CASES = X86_SHARED_CASES + ('process.fork-x86-64',)
+WINDOWS_ENGINE_CASES = X86_SHARED_CASES + (VDSO_CASE, PROC_FD_REOPEN_CASE)
 WINDOWS_ISOLATION_CASE = 'isolation.windows-appcontainer'
-WINDOWS_CASES = X86_SHARED_CASES + (VDSO_CASE, WINDOWS_ISOLATION_CASE)
-WINDOWS_ALPINE_CASES = ABI_CASES + ('loader.interpreter-handle-x86-64', 'thread.pthread-tls-join')
+WINDOWS_CASES = WINDOWS_ENGINE_CASES + (WINDOWS_ISOLATION_CASE,)
+WINDOWS_PROC_CASE = 'proc.windows-top'
+WINDOWS_ALPINE_CASES = ABI_CASES + ('loader.interpreter-handle-x86-64', 'thread.pthread-tls-join', WINDOWS_PROC_CASE)
 X86_MUSL_PATH = '/lib/ld-musl-x86_64.so.1'
 ALPINE_CASES = ('rootfs.release', 'rootfs.shell', 'rootfs.pipe', 'rootfs.fd-exec',
                 'rootfs.directory', 'rootfs.exit-status')
@@ -103,8 +112,8 @@ PAGE_CASES = {
     'memory.revoke-across-threads': ('revoke', b'protection fault at requested address\n'),
     'memory.remap-across-threads': ('remap', b'thread observed replacement mapping\n'),
 }
-NATIVE_CASES = ('core.fd-table', 'loader.static-entry', 'loader.static-pie', 'loader.dlopen',
-                'memory.shared-alias', VDSO_CASE) + tuple(PAGE_CASES)
+NATIVE_CASES = tuple(CORE_FIXTURES) + ('loader.static-entry', 'loader.static-pie', 'loader.dlopen',
+                'memory.shared-alias', VDSO_CASE, SESSION_TREE_CASE) + tuple(PAGE_CASES)
 
 
 @dataclass(frozen=True)
@@ -185,6 +194,31 @@ def run(command, payload=b'', environment=None, cwd=None, timeout=30):
 def expect(result, code, stdout=None):
     require(result.returncode == code and (stdout is None or result.stdout == stdout),
             f'exit={result.returncode}, stdout={result.stdout[:400]!r}, stderr={result.stderr[:700]!r}')
+
+
+def windows_desktop_fixture(args, program):
+    executable = args.windows_dir / 'vmia-fd-test.exe'
+    with tempfile.TemporaryDirectory(prefix='vmia-windows-desktop-') as directory:
+        base = Path(directory).resolve()
+        home = base / 'state'
+        (home / 'home').mkdir(parents=True)
+        if args.crossover_wine:
+            runner = CrossOver(args.crossover_wine, args.crossover_bottle, executable)
+            command = runner.command(['shell', program])
+            windows_home = 'Z:' + str(home).replace('/', '\\')
+            command[3:3] = ['--env', shlex.quote('VMIA_HOME=' + windows_home)]
+            environment = clean_environment(WINEDEBUG='-all')
+        else:
+            command = [executable, 'shell', program]
+            environment = clean_environment(VMIA_HOME=str(home))
+        # Descendants can inherit Windows stdio. File-backed capture waits for
+        # the launcher to exit without waiting for Wine's pipe writers.
+        with (base / 'stdout').open('w+b') as stdout, (base / 'stderr').open('w+b') as stderr:
+            result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr,
+                                    cwd=base, env=environment, timeout=90)
+            stdout.seek(0)
+            stderr.seek(0)
+            return subprocess.CompletedProcess(command, result.returncode, stdout.read(), stderr.read())
 
 
 def with_fds(command, *files):
@@ -335,6 +369,49 @@ def check_windows_isolation(launcher, control_dir):
         expect(run([launcher, 'check-isolation', marker]), 77, b'')
 
 
+def check_windows_proc(command):
+    top = run([*command, 'top', '-b', '-d', '1', '-n', '2'], timeout=60)
+    expect(top, 0)
+    rows = re.findall(rb'^ *([0-9]+) +[^\r\n]+\r?$', top.stdout, re.M)
+    require(len(rows) == 2 and rows[0] == rows[1], f'expected one guest PID per refresh: {top.stdout!r}')
+    require(top.stdout.count(b'/bin/busybox top -b -d 1 -n 2') == 2, top.stdout)
+    require(re.search(rb'Mem: [1-9][0-9]*K used', top.stdout) and b'CPU:' in top.stdout, top.stdout)
+
+    probe = r'''
+        function sample(   line, fields) {
+            if ((getline line < "/proc/self/stat") != 1) exit 1
+            close("/proc/self/stat")
+            split(line, fields, " ")
+            ticks = fields[14] + fields[15]
+            rss = fields[24]
+            if ((getline line < "/proc/stat") != 1) exit 1
+            close("/proc/stat")
+            split(line, fields, " ")
+            total = fields[2] + fields[4]
+        }
+        BEGIN {
+            sample()
+            before_ticks = ticks
+            before_rss = rss
+            before_total = total
+            block = "x"
+            for (i = 0; i < 18; ++i) block = block block
+            for (round = 0; round < 8; ++round) {
+                for (i = 0; i < 96; ++i) payload[i] = block round i
+                sample()
+                if (ticks > before_ticks && total > before_total && rss - before_rss >= 4096) break
+            }
+            print ticks - before_ticks, rss - before_rss, total - before_total
+        }'''
+    result = run([*command, 'awk', probe], timeout=60)
+    expect(result, 0)
+    cpu_ticks, resident_pages, total_ticks = map(int, result.stdout.split())
+    require(cpu_ticks > 0 and total_ticks > 0, f'CPU counters did not advance: {result.stdout!r}')
+    require(resident_pages >= 4096, f'RSS grew by less than 16 MiB: {result.stdout!r}')
+    return {'guest_cpu_ticks': cpu_ticks, 'instance_cpu_ticks': total_ticks,
+            'resident_growth_kib': resident_pages * 4}
+
+
 def check_windows_alpine(case, launcher, directory, fixture):
     binary = directory / 'pthread_tls_musl_x86_64.elf' if case == 'thread.pthread-tls-join' else fixture.binary
     prefix = [*launcher, 'run']
@@ -352,6 +429,8 @@ def check_windows_alpine(case, launcher, directory, fixture):
         command = [*prefix, '--interp', X86_MUSL_PATH, fixture.interpreter, '--argv0', guest_name, binary]
         if case == 'thread.pthread-tls-join':
             expect(run(command), 0, THREAD_CASES[case][2])
+        elif case == WINDOWS_PROC_CASE:
+            return check_windows_proc(command)
         else:
             timeout = 30
             if case == 'io.sha256-large':
@@ -1276,9 +1355,10 @@ def execute(args, cases, fixture, host_arch, worker=None):
             for case in cases:
                 record = {'case': case, 'trial': trial, 'result': 'PASS'}
                 try:
-                    if case == 'core.fd-table':
+                    if case in CORE_FIXTURES:
                         core = args.runtime_dir / 'core'
-                        binary = compile_fixture('fd_table.c', '-I', core, core / 'fd_table.c')
+                        fixture, implementation = CORE_FIXTURES[case]
+                        binary = compile_fixture(fixture, '-I', core, core / implementation, '-lm')
                         expect(run([binary]), 0, b'')
                     elif case in MAC_JIT_CASES:
                         mode, stdout = MAC_JIT_CASES[case]
@@ -1303,6 +1383,38 @@ def execute(args, cases, fixture, host_arch, worker=None):
                         record['fixture_sha256'] = hashlib.sha256(binary.read_bytes()).hexdigest()
                         command = [worker, 'run', binary] if args.backend == 'macos-runtime' else [binary]
                         expect(run(command), 0, b'epoll/eventfd: wake, timeout, pipes and FD reuse OK\n')
+                    elif case == PROC_FD_REOPEN_CASE:
+                        source = 'proc_fd_reopen.c'
+                        if windows:
+                            binary = args.windows_dir / 'proc_fd_reopen_x86_64.elf'
+                        elif args.backend == 'macos-runtime':
+                            binary = cross_compile_pie(source)
+                        else:
+                            binary = args.proc_fd_reopen_elf or compile_fixture(
+                                source, '-nostdlib', '-ffreestanding', '-fno-stack-protector', '-fPIE', '-pie',
+                                '-Wl,--no-dynamic-linker,-z,max-page-size=16384')
+                            command = [binary]
+                        record['fixture_sha256'] = file_sha256(binary)
+                        local = b'proc fd reopen: rights, offsets and shared data OK\n'
+                        transferred = local + b'proc fd reopen: SCM_RIGHTS child OK\n'
+                        if args.backend == 'macos-runtime':
+                            expect(run([worker, 'run', binary]), 0, local)
+                            with tempfile.TemporaryDirectory(prefix='elfrun-proc-fd-', dir='/private/tmp') as folder:
+                                root = Path(folder) / 'root'
+                                root.mkdir()
+                                shutil.copy2(binary, root / 'probe')
+                                control = Path(folder) / 'control.sock'
+                                supervisors = []
+                                try:
+                                    start_instance(worker, root, control, supervisors)
+                                    expect(run([worker, 'run', '--instance', control, '/probe']), 0, transferred)
+                                    expect(run([worker, 'instance-stop', control]), 0)
+                                finally:
+                                    clean_instances(supervisors)
+                        elif windows:
+                            expect(windows_desktop_fixture(args, '/proc_fd_reopen'), 0, transferred)
+                        else:
+                            expect(run(command), 0, transferred)
                     elif case == X86_FD_EVENTS_CASE:
                         if windows:
                             binary = args.windows_dir / 'fd_events_x86_64.elf'
@@ -1735,6 +1847,16 @@ def execute(args, cases, fixture, host_arch, worker=None):
                         input_file = Path(temporary) / 'fork-offset.txt'
                         input_file.write_bytes(b'AB')
                         expect(run([binary, input_file], cwd=temporary), 45, b'fork state preserved\n')
+                    elif case == SESSION_TREE_CASE:
+                        binary = compile_fixture('session_process_tree.c', '-static-pie', '-pthread', '-O2')
+                        sequence = Path(temporary) / 'session-sequence'
+                        sequence.write_bytes(b'ABCDE')
+                        record['fixture_sha256'] = hashlib.sha256(binary.read_bytes()).hexdigest()
+                        result = run([binary, sequence], cwd=temporary)
+                        ready = re.match(rb'session baseline ready parent=(\d+) child=(\d+) threads=4\n', result.stdout)
+                        require(ready is not None and ready[1] != ready[2],
+                                f'missing distinct parent and child PIDs: {result.stdout!r}, {result.stderr!r}')
+                        expect(result, 0, ready[0] + b'session baseline: TLS, shared offset, pipe, memory and wait passed\n')
                     elif case in ('memory.red-zone-x86-64', 'rewrite.generated-code-x86-64'):
                         name = ('red_zone_x86_64' if case == 'memory.red-zone-x86-64' else 'generated_code_x86_64')
                         if args.backend == 'windows-runtime':
@@ -1866,6 +1988,8 @@ def main():
                         help='prebuilt Alpine AArch64 vfs_install.c executable')
     parser.add_argument('--gvisor-elf', type=lambda path: Path(path).resolve(),
                         help='prebuilt gVisor common-suite ELF for the selected backend')
+    parser.add_argument('--proc-fd-reopen-elf', type=lambda path: Path(path).resolve(),
+                        help='reuse a prebuilt fd.proc-reopen ELF on linux-native')
     parser.add_argument('--windows-dir', type=lambda path: Path(path).resolve(),
                         help='directory with elfrun.exe and its matching x86-64 smoke ELF')
     parser.add_argument('--crossover-wine', type=lambda path: Path(path).resolve(),
@@ -1880,8 +2004,8 @@ def main():
                                  + (ELF_JIT_SHADOW, ELF_JIT_BATCH, MAC_SYSCALL_CASE, FIXED_ELF_CASE, FIXED_AOT_CASE,
                                     CLAUDE_VERSION_CASE, NATIVE_REBASE_CASE)
                                  + NODE_CASES + WINDOWS_NODE_CASES + PYTHON_CASES + CLI_CASES
-                                 + (FD_EVENTS_CASE, TCP_HTTP_CASE, UDP_CASE, INSTANCE_CASE, VFS_INSTALL_CASE, GVISOR_COMMON_CASE, WINDOWS_ISOLATION_CASE,
-                                    CLAUDE_INSTALL_CASE,
+                                 + (FD_EVENTS_CASE, PROC_FD_REOPEN_CASE, TCP_HTTP_CASE, UDP_CASE, INSTANCE_CASE, VFS_INSTALL_CASE, GVISOR_COMMON_CASE, WINDOWS_ISOLATION_CASE,
+                                    CLAUDE_INSTALL_CASE, WINDOWS_PROC_CASE,
                                     'loader.interpreter-handle-x86-64')))
     parser.add_argument('--cc', default='cc', help='native compiler executable')
     parser.add_argument('--list', action='store_true', help='show backend coverage')
@@ -1910,7 +2034,7 @@ def main():
                 backend += ', macos-runtime, windows-runtime'
             if case in ('loader.static-entry', 'loader.static-pie'):
                 backend += ' (AArch64)'
-            if case in ('loader.static-pie', 'core.fd-table'):
+            if case == 'loader.static-pie' or case in CORE_FIXTURES:
                 backend += ', macos-runtime'
             print(f'{case}\t{backend}')
         print('isolation.inherited-fd\tmacos-runtime')
@@ -1923,6 +2047,7 @@ def main():
         print(f'{ELF_JIT_BATCH}\tmacos-runtime, linux-native (AArch64)')
         print(f'{MAC_SYSCALL_CASE}\tmacos-runtime (AArch64)')
         print(f'{FD_EVENTS_CASE}\tmacos-runtime, linux-native (AArch64)')
+        print(f'{PROC_FD_REOPEN_CASE}\tmacos-runtime, linux-native (AArch64 and x86-64), windows-runtime')
         for case in NODE_CASES:
             print(f'{case}\tmacos-runtime, linux-native (opt-in, AArch64 Node rootfs)')
         for case in PYTHON_CASES:
@@ -1942,6 +2067,7 @@ def main():
         print('process.fork-x86-64\tlinux-native (x86-64)')
         print('isolation.windows-appcontainer\twindows-runtime')
         print('loader.interpreter-handle-x86-64\twindows-runtime (with rootfs)')
+        print(f'{WINDOWS_PROC_CASE}\twindows-runtime (with rootfs)')
         for case in WINDOWS_NODE_CASES:
             print(f'{case}\twindows-runtime (with --nodejs build and x86-64 rootfs)')
         return 0
@@ -2013,7 +2139,7 @@ def main():
         if set(cases) & set(('isolation.raw-open', 'isolation.inherited-fd') + ALPINE_MAC_ONLY) and not args.control_dir:
             parser.error('macos-runtime isolation tests require --control-dir')
     elif args.backend == 'windows-runtime':
-        available = (X86_SHARED_CASES + (VDSO_CASE,) if crossover else WINDOWS_CASES) + (
+        available = (WINDOWS_ENGINE_CASES if crossover else WINDOWS_CASES) + (
             WINDOWS_ALPINE_CASES if args.rootfs else ())
         cases = args.case or available
         if (set(cases) - set(available + WINDOWS_NODE_CASES + PYTHON_CASES + CLI_CASES + (GVISOR_COMMON_CASE, TCP_HTTP_CASE))
@@ -2029,7 +2155,7 @@ def main():
             parser.error('the selected fixtures require native x86-64 Linux')
         if not args.linux_chroot and set(args.case or ()) & set(ALPINE_CASES):
             parser.error('Alpine Linux rootfs cases require --linux-chroot')
-        cases = args.case or ((ABI_CASES if args.rootfs else ()) + NATIVE_CASES + tuple(THREAD_CASES)
+        cases = args.case or ((ABI_CASES if args.rootfs else ()) + NATIVE_CASES + (PROC_FD_REOPEN_CASE,) + tuple(THREAD_CASES)
                               + (ALPINE_CASES if args.linux_chroot else ())
                               + ((ELF_JIT_ALIAS, ELF_JIT_SHADOW, ELF_JIT_BATCH, FD_EVENTS_CASE)
                                  if host_arch == 'aarch64' else ())

@@ -1,0 +1,271 @@
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/futex.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+static _Thread_local volatile unsigned tls_cookie;
+
+struct Shared {
+    atomic_uint parent_progress;
+    atomic_uint child_progress;
+    atomic_uint child_wake;
+};
+
+struct Worker {
+    pthread_mutex_t mutex;
+    pthread_cond_t condition;
+    volatile unsigned *cookie_address;
+    volatile struct Shared *shared;
+    unsigned progress;
+    unsigned cookie;
+    int go;
+    int sequence;
+    int payload;
+    int checkpoint;
+    pid_t tid;
+    char expected;
+};
+
+static void check(int ok, const char *operation) {
+    if (ok) return;
+    int error = errno;
+    fprintf(stderr, "session baseline pid=%ld: %s (errno=%d)\n", (long)getpid(), operation, error);
+    _exit(1);
+}
+
+static void check_pthread(int error, const char *operation) {
+    if (!error) return;
+    errno = error;
+    check(0, operation);
+}
+
+static void send_byte(int fd, char byte) {
+    check(write(fd, &byte, 1) == 1, "write control byte");
+}
+
+static void expect_byte(int fd, char expected, const char *operation) {
+    char byte;
+    check(read(fd, &byte, 1) == 1, operation);
+    if (byte == expected) return;
+    fprintf(stderr, "session baseline pid=%ld: %s (expected 0x%02x, read 0x%02x)\n",
+            (long)getpid(), operation, (unsigned char)expected, (unsigned char)byte);
+    _exit(1);
+}
+
+static void expect_eof(int fd, const char *operation) {
+    char unused;
+    check(read(fd, &unused, 1) == 0, operation);
+}
+
+static void check_identity(pid_t pid, pid_t tid, pid_t parent, unsigned cookie) {
+    check(getpid() == pid && gettid() == tid && getppid() == parent && tls_cookie == cookie,
+          "session preserves guest PID, TID, parent and TLS");
+}
+
+static void *advance_worker(void *argument) {
+    struct Worker *worker = argument;
+    tls_cookie = worker->cookie;
+    check_pthread(pthread_mutex_lock(&worker->mutex), "lock worker");
+    worker->cookie_address = &tls_cookie;
+    worker->tid = gettid();
+    pid_t pid = getpid(), parent = getppid();
+    worker->progress = 1;
+    check_pthread(pthread_cond_signal(&worker->condition), "announce worker");
+    if (worker->checkpoint && worker->payload >= 0) {
+        check_pthread(pthread_mutex_unlock(&worker->mutex), "unlock before shared futex wait");
+        struct timespec deadline;
+        check(clock_gettime(CLOCK_MONOTONIC, &deadline) == 0, "read futex deadline");
+        deadline.tv_sec += 60;
+        check(syscall(SYS_futex, &worker->shared->child_wake, FUTEX_WAIT_BITSET, 0, &deadline, NULL, 0x2) == 0,
+              "shared futex waiter resumes on its matching bit");
+    } else {
+        while (!worker->go)
+            check_pthread(pthread_cond_wait(&worker->condition, &worker->mutex), "wait to advance worker");
+        check_pthread(pthread_mutex_unlock(&worker->mutex), "unlock worker");
+    }
+
+    check_identity(pid, worker->tid, parent, worker->cookie);
+    check(worker->cookie_address == &tls_cookie && tls_cookie == worker->cookie, "worker TLS survives wait");
+    expect_byte(worker->sequence, worker->expected, "worker reads next shared file byte");
+    if (worker->payload >= 0) {
+        check(worker->shared->parent_progress == 1, "child worker sees parent's shared page");
+        expect_byte(worker->payload, 'M', "child worker consumes seeded pipe message");
+        expect_eof(worker->payload, "child worker sees pipe EOF");
+        worker->shared->child_progress = 2;
+    } else {
+        check(worker->shared->child_progress == 2, "parent worker sees child's shared page");
+        worker->shared->parent_progress = 2;
+    }
+    tls_cookie++;
+    worker->progress = tls_cookie - worker->cookie + 1;
+    return NULL;
+}
+
+static pthread_t start_worker(struct Worker *worker) {
+    pthread_t thread;
+    check_pthread(pthread_create(&thread, NULL, advance_worker, worker), "create worker thread");
+    check_pthread(pthread_mutex_lock(&worker->mutex), "lock start barrier");
+    while (!worker->progress)
+        check_pthread(pthread_cond_wait(&worker->condition, &worker->mutex), "wait for worker ready");
+    check(worker->progress == 1 && worker->cookie_address != &tls_cookie, "worker has distinct TLS");
+    check_pthread(pthread_mutex_unlock(&worker->mutex), "unlock start barrier");
+    return thread;
+}
+
+static void finish_worker(struct Worker *worker, pthread_t thread, unsigned main_cookie) {
+    check_pthread(pthread_mutex_lock(&worker->mutex), "lock worker release");
+    worker->go = 1;
+    check_pthread(pthread_cond_signal(&worker->condition), "release worker");
+    check_pthread(pthread_mutex_unlock(&worker->mutex), "unlock worker release");
+    check_pthread(pthread_join(thread, NULL), "join worker thread");
+    check(worker->progress == 2 && tls_cookie == main_cookie, "worker progress and main TLS");
+    check_pthread(pthread_cond_destroy(&worker->condition), "destroy worker condition");
+    check_pthread(pthread_mutex_destroy(&worker->mutex), "destroy worker mutex");
+}
+
+static void expect_host_release(void) {
+    int flags = fcntl(STDIN_FILENO, F_GETFL);
+    check(flags >= 0 && fcntl(STDIN_FILENO, F_SETFL, flags | O_NONBLOCK) == 0, "set control input nonblocking");
+    for (;;) {
+        char byte;
+        ssize_t count = read(STDIN_FILENO, &byte, 1);
+        if (count == 1) {
+            check(byte == 'X', "receive host release");
+            return;
+        }
+        check(count < 0 && (errno == EAGAIN || errno == EINTR), "wait for host release");
+        // Spend time in guest code as well as in the nonblocking read.
+        for (volatile unsigned i = 0; i < 100000; ++i) {}
+    }
+}
+
+int main(int argc, char **argv) {
+    check(argc == 2 || argc == 3, "expected path to five-byte ABCDE input");
+    int checkpoint = 0;
+    if (argc == 3) {
+        if (!strcmp(argv[2], "checkpoint")) checkpoint = 1;
+        else if (!strcmp(argv[2], "save-fails")) checkpoint = 2;
+        else if (!strcmp(argv[2], "unsupported")) checkpoint = 3;
+        else check(0, "unknown session fixture mode");
+    }
+    if (checkpoint == 3) check(socket(AF_INET, SOCK_STREAM, 0) >= 0, "create an unsupported open descriptor");
+    int sequence = open(argv[1], O_RDONLY);
+    check(sequence >= 0, "open sequence file");
+    int alias = dup(sequence);
+    check(alias >= 0 && fcntl(alias, F_SETFD, FD_CLOEXEC) == 0, "create CLOEXEC alias");
+    expect_byte(sequence, 'A', "read shared file before fork");
+    int to_child[2], to_parent[2], payload[2];
+    check(pipe(to_child) == 0 && pipe(to_parent) == 0 && pipe(payload) == 0, "create session pipes");
+    send_byte(payload[1], 'M');
+    check(close(payload[1]) == 0, "close seeded pipe writer");
+
+    size_t page = (size_t)getpagesize();
+    int backing = memfd_create("vmia-session-baseline", MFD_CLOEXEC);
+    check(backing >= 0 && ftruncate(backing, (off_t)page) == 0, "create shared page backing");
+    volatile struct Shared *shared = mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_SHARED, backing, 0);
+    check(shared != MAP_FAILED, "map shared page");
+    pid_t parent = getpid();
+    pid_t child = fork();
+    check(child >= 0, "fork before creating threads");
+    if (child == 0) {
+        check(getppid() == parent, "child parent PID");
+        check(lseek(alias, 0, SEEK_CUR) == 1, "child inherits the open file position");
+        volatile struct Shared *remapped = mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_SHARED, backing, 0);
+        check(remapped != MAP_FAILED && remapped != shared, "map backing at child-specific address");
+        check(munmap((void *)shared, page) == 0, "unmap child's inherited alias");
+        shared = remapped;
+        shared->child_progress = 1;
+    }
+    check(close(backing) == 0, "close shared backing FD");
+    check(fcntl(sequence, F_GETFD) == 0 && fcntl(alias, F_GETFD) == FD_CLOEXEC, "preserve per-slot CLOEXEC");
+
+    const unsigned main_cookie = child == 0 ? 0x100 : 0x200;
+    tls_cookie = main_cookie;
+    pid_t main_pid = getpid(), main_tid = gettid(), main_parent = getppid();
+    struct Worker worker = {
+        .mutex = PTHREAD_MUTEX_INITIALIZER,
+        .condition = PTHREAD_COND_INITIALIZER,
+        .shared = shared,
+        .cookie = main_cookie | 1,
+        .sequence = alias,
+        .payload = child == 0 ? payload[0] : -1,
+        .expected = child == 0 ? 'B' : 'C',
+        .checkpoint = checkpoint,
+    };
+    if (child == 0) {
+        check(close(to_child[1]) == 0 && close(to_parent[0]) == 0, "close unused child control ends");
+        pthread_t thread = start_worker(&worker);
+        send_byte(to_parent[1], 'R');
+        if (checkpoint)
+            check(write(to_parent[1], &worker.tid, sizeof(worker.tid)) == sizeof(worker.tid), "send child worker tid");
+        expect_byte(to_child[0], 'G', "child waits for start");
+        check_identity(main_pid, main_tid, main_parent, main_cookie);
+        check(fcntl(alias, F_GETFD) == FD_CLOEXEC, "child keeps FD slot flags");
+        finish_worker(&worker, thread, main_cookie);
+        send_byte(to_parent[1], 'B');
+        expect_byte(to_child[0], 'C', "child waits for parent worker");
+        check(shared->parent_progress == 2, "child sees parent worker's shared write");
+        expect_byte(sequence, 'D', "child main continues shared file");
+        send_byte(to_parent[1], 'D');
+        _exit(37);
+    }
+
+    check(close(to_child[0]) == 0 && close(to_parent[1]) == 0, "close unused parent control ends");
+    pthread_t thread = start_worker(&worker);
+    expect_byte(to_parent[0], 'R', "parent waits for all four threads");
+    pid_t child_tid = 0;
+    if (checkpoint)
+        check(read(to_parent[0], &child_tid, sizeof(child_tid)) == sizeof(child_tid), "read child worker tid");
+    check(shared->child_progress == 1, "parent sees child's shared write");
+    printf("session baseline ready parent=%ld child=%ld threads=4\n", (long)parent, (long)child);
+    check(fflush(stdout) == 0, "publish baseline ready");
+    if (checkpoint) {
+        printf("session checkpoint before parent=%ld child=%ld ptid=%ld ctid=%ld\n",
+               (long)parent, (long)child, (long)worker.tid, (long)child_tid);
+        check(fflush(stdout) == 0, "publish checkpoint identities");
+        expect_host_release();
+        check_identity(main_pid, main_tid, main_parent, main_cookie);
+        check(fcntl(alias, F_GETFD) == FD_CLOEXEC, "parent keeps FD slot flags");
+    }
+    shared->parent_progress = 1;
+    if (checkpoint) {
+        check(syscall(SYS_futex, &shared->child_wake, FUTEX_WAKE_BITSET, 1, NULL, NULL, 0x1) == 0,
+              "wrong futex wake bit cannot release the child");
+        atomic_store(&shared->child_wake, 1);
+        check(syscall(SYS_futex, &shared->child_wake, FUTEX_WAKE_BITSET, 1, NULL, NULL, 0x2) == 1,
+              "wake the saved waiter through a different shared address");
+        check(syscall(SYS_futex, &shared->child_wake, FUTEX_WAKE_BITSET, 1, NULL, NULL, 0x2) == 0,
+              "one futex wake is delivered once");
+    }
+    send_byte(to_child[1], 'G');
+    expect_byte(to_parent[0], 'B', "parent waits for child worker");
+    check(lseek(sequence, 0, SEEK_CUR) == 2, "parent observes child advance the open file position");
+    char reread;
+    check(pread(alias, &reread, 1, 0) == 1 && reread == 'A' && lseek(alias, 0, SEEK_CUR) == 2,
+          "positioned read leaves the shared file position intact");
+    expect_eof(payload[0], "parent cannot consume pipe message again");
+    finish_worker(&worker, thread, main_cookie);
+    send_byte(to_child[1], 'C');
+    expect_byte(to_parent[0], 'D', "parent waits for child main");
+    expect_byte(alias, 'E', "parent main completes shared file");
+    expect_eof(sequence, "shared file sequence consumed once");
+    int independent = open(argv[1], O_RDONLY);
+    check(independent >= 0, "open independent file description");
+    expect_byte(independent, 'A', "independent open has independent offset");
+    int status;
+    check(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 37,
+          "recover child guest PID and wait status");
+    check(waitpid(child, &status, WNOHANG) == -1 && errno == ECHILD, "child can only be reaped once");
+    puts("session baseline: TLS, shared offset, pipe, memory and wait passed");
+    return 0;
+}

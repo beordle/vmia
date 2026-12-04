@@ -4,10 +4,32 @@
 #include "../core/pipe.h"
 
 #include <bcrypt.h>
+#include <errno.h>
+#include <psapi.h>
 #include <string.h>
 
 static uint64_t filetime_ticks(FILETIME time) {
     return ((uint64_t)time.dwHighDateTime << 32) | time.dwLowDateTime;
+}
+
+int windows_sample_process(HANDLE process, KernelProcSample *sample) {
+    FILETIME start, end, kernel, user;
+    PROCESS_MEMORY_COUNTERS memory = {.cb = sizeof(memory)};
+    if (!GetProcessTimes(process, &start, &end, &kernel, &user)) return EIO;
+    int exited = WaitForSingleObject(process, 0) == WAIT_OBJECT_0;
+    if (!exited && !K32GetProcessMemoryInfo(process, &memory, sizeof(memory))) return EIO;
+    *sample = (KernelProcSample){
+        .start_epoch_ns = (filetime_ticks(start) - UINT64_C(116444736000000000)) * 100,
+        .user_ns = filetime_ticks(user) * 100,
+        .system_ns = filetime_ticks(kernel) * 100,
+        .resident_bytes = memory.WorkingSetSize,
+        .state = exited ? 'Z' : 'R',
+    };
+    return 0;
+}
+
+int windows_sample_current_process(KernelProcSample *sample) {
+    return windows_sample_process(GetCurrentProcess(), sample);
 }
 
 int windows_sample_clock(uint32_t clock, int resolution, int64_t value[2]) {

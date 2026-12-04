@@ -67,6 +67,7 @@ static _Atomic(AArch64ShadowPage *) shadow_table[FN_TABLE_SIZE];
 
 static struct {
     GuestMemory memory;
+    GuestMemoryView image_view;
     GuestFdTable files;
     WindowsAllocation *allocations;
     SRWLOCK lock;
@@ -281,7 +282,9 @@ uintptr_t aarch64_shadow_resolve_indirect(AArch64ThreadState *state, uint64_t gu
     return shadow;
 }
 
-uintptr_t aarch64_shadow_resolve_direct(AArch64ThreadState *state, uintptr_t patch_site, uint64_t guest_pc) {
+uintptr_t aarch64_shadow_resolve_direct(AArch64ThreadState *state, uintptr_t patch_site,
+                                        uint64_t guest_pc, uintptr_t dispatch_site) {
+    (void)dispatch_site;
     AcquireSRWLockExclusive(&win_engine.lock);
     uintptr_t shadow = enter_guest_pc_locked(state, guest_pc);
     uint64_t target_page = guest_pc & ~(uint64_t)(FN_PAGE_SIZE - 1);
@@ -643,7 +646,7 @@ int main(int argc, char **argv) {
         uint64_t e = (plan.regions[i].start.value + plan.regions[i].size + mask) & ~mask;
         if (s < bottom) bottom = s;
         if (e > top) top = e;
-        regions[i] = (GuestRegion){{s}, e - s, plan.regions[i].permissions};
+        regions[i] = (GuestRegion){.start = {s}, .size = e - s, .permissions = plan.regions[i].permissions};
     }
 
     // On Windows ARM64: try direct low-address mapping first (zero load/store overhead!),
@@ -664,9 +667,8 @@ int main(int argc, char **argv) {
             win_engine.fixed_bias = (uintptr_t)rsv + WIN_GUARD_BYTES;
             win_engine.redirect_low_window = 1;
             base = VirtualAlloc((void *)(win_engine.fixed_bias + bottom), (size_t)(top - bottom), MEM_COMMIT, PAGE_READWRITE);
-            win_engine.memory.fixed_start = bottom;
-            win_engine.memory.fixed_end = top;
-            win_engine.memory.fixed_backing = base;
+            win_engine.image_view = (GuestMemoryView){bottom, top, base};
+            win_engine.memory.host_view = &win_engine.image_view;
         }
     } else {
         base = VirtualAlloc(NULL, (size_t)(top - bottom), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
@@ -687,6 +689,7 @@ int main(int argc, char **argv) {
     win_engine.memory.page_size = page;
     win_engine.memory.regions = regions;
     win_engine.memory.region_count = plan.region_count;
+    win_engine.memory.region_capacity = plan.region_count + 1;
     win_engine.brk = top;
 
     GuestAddress vdso_addr = {0};
@@ -704,7 +707,7 @@ int main(int argc, char **argv) {
         DWORD vdso_old;
         VirtualProtect(vdso_page, page, PAGE_READONLY, &vdso_old);
         vdso_addr.value = (uintptr_t)vdso_page;
-        regions[plan.region_count] = (GuestRegion){vdso_addr, page, GUEST_READ | GUEST_EXEC};
+        regions[plan.region_count] = (GuestRegion){.start = vdso_addr, .size = page, .permissions = GUEST_READ | GUEST_EXEC};
         win_engine.memory.region_count = plan.region_count + 1;
     }
 
@@ -712,7 +715,8 @@ int main(int argc, char **argv) {
     DWORD old_prot;
     VirtualProtect(stack, page, PAGE_NOACCESS, &old_prot);
     stack += page;
-    win_engine.memory.stack = (GuestRegion){{(uintptr_t)stack}, WIN_GUEST_STACK_SIZE, GUEST_READ | GUEST_WRITE};
+    win_engine.memory.stack = (GuestRegion){.start = {(uintptr_t)stack}, .size = WIN_GUEST_STACK_SIZE,
+                                            .permissions = GUEST_READ | GUEST_WRITE};
 
     unsigned char random[16] = {0};
     BCryptGenRandom(NULL, random, sizeof(random), BCRYPT_USE_SYSTEM_PREFERRED_RNG);

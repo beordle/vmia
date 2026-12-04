@@ -12,6 +12,4 @@ int windows_events_is_virtual(GuestFdResource resource);
 int64_t windows_events_io(GuestFdResource resource, GuestAddress address, size_t size,
                           int writing, const GuestMemory *memory);
 int64_t windows_events_fcntl(GuestFdResource resource, unsigned command, uint64_t value);
-void windows_events_notify(void);
-
 #endif

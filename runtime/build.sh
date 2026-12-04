@@ -64,26 +64,28 @@ if [ -n "${ELFRUN_UNICORN:-}" ]; then
     set -- "$@" -DELF_RUNTIME_FIXED_ARM64 -isystem "$ELFRUN_UNICORN/include" \
         "$source_dir/macos/fixed_elf.c" "$source_dir/macos/fixed_aot.c"
 fi
-xcrun clang -O2 -Wall -Wextra -Werror "$source_dir/macos/launcher.c" "$source_dir/macos/instance.c" \
+xcrun clang -O2 -Wall -Wextra -Werror -DVMIA_DOH "$source_dir/core/dns.c" "$source_dir/core/egress.c" \
+    "$source_dir/macos/launcher.c" "$source_dir/macos/instance.c" "$source_dir/macos/instance_control.c" \
     "$source_dir/macos/process.c" "$source_dir/macos/rootfs.c" "$source_dir/macos/rootfs_ipc.c" "$source_dir/macos/local_namespace.c" \
     "$source_dir/macos/instance_jobs.c" "$source_dir/macos/tty_mode.c" "$source_dir/core/job_control.c" \
-    "$source_dir/macos/ipc.c" -o "$build_dir/elfrun"
-xcrun clang -std=c11 -O2 -Wall -Wextra -Werror "$source_dir/cli/vmia.c" "$source_dir/core/wayland.c" \
-    "$source_dir/macos/display_cocoa.m" -fobjc-arc -framework Cocoa -framework QuartzCore -framework IOSurface -o "$build_dir/vmia"
+    "$source_dir/macos/ipc.c" -lcurl -o "$build_dir/elfrun"
+sh "$source_dir/macos/build_cli.sh" "$build_dir/vmia"
 xcrun clang -O2 -Wall -Wextra -Werror \
     "$@" \
     "$source_dir/core/elf.c" "$source_dir/core/elf_rebase.c" "$source_dir/core/linux.c" "$source_dir/core/vdso.c" \
     "$source_dir/core/futex.c" "$source_dir/core/waiter.c" "$source_dir/core/pipe.c" "$source_dir/core/epoll.c" \
     "$source_dir/core/mm.c" "$source_dir/core/signal.c" "$source_dir/core/sysvipc.c" \
     "$source_dir/core/namecodec.c" "$source_dir/core/vfs.c" "$source_dir/core/netlink.c" \
-    "$source_dir/core/fd_table.c" "$source_dir/core/file_io.c" "$source_dir/core/fd_events.c" "$source_dir/core/socket.c" \
+    "$source_dir/core/fd_table.c" "$source_dir/core/file_io.c" "$source_dir/core/fd_events.c" "$source_dir/core/socket.c" "$source_dir/core/dns.c" "$source_dir/core/egress.c" \
     "$source_dir/macos/worker.c" \
+    "$source_dir/perf/darwin/worker.c" \
     "$source_dir/macos/darwin_guest.c" \
     "$source_dir/macos/fd_events.c" \
     "$source_dir/macos/unix_message.c" \
     "$source_dir/macos/guest_futex.c" \
     "$source_dir/macos/guest_jit.c" \
     "$source_dir/macos/guest_code.c" \
+    "$source_dir/macos/checkpoint.c" \
     "$source_dir/arch/aarch64/shadow_emit.c" \
     "$source_dir/macos/fixed_native.c" \
     "$source_dir/macos/syscall_entry.c" \

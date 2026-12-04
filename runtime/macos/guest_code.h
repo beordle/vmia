@@ -34,6 +34,12 @@ void guest_code_host_leave(void);
 void guest_code_host_block(void);
 void guest_code_host_unblock(void);
 int guest_code_write_fault(const GuestMemory *memory, uintptr_t address);
+// ELF loader mappings are already executable. Only mmap sources take this
+// backend's separate generated-code path.
+static inline int guest_code_mapping(GuestRegion region) {
+    return (region.flags & (GUEST_MAP_ANONYMOUS | GUEST_MAP_FILE)) != 0;
+}
+
 // Publication is serialized by the worker process lock. Signal handlers may
 // look up a published PC. Published generations are immutable until exec.
 uintptr_t guest_code_enter(const GuestMemory *memory, uintptr_t guest_pc, int trace);

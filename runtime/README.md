@@ -7,7 +7,56 @@ The Apple Silicon macOS worker runs AArch64 Linux code natively inside an App Sa
 - `core/fd_table.c` owns guest descriptor numbers, close-on-exec flags and reference-counted open file descriptions. Each resource provider supplies the operation that releases its backing resource.
 - `macos/` provides the launcher and rootfs broker, worker sandbox, native mapping and code publication, ARM64 trap and resume paths, and the Darwin implementation of guest file and process operations.
 - `windows/` provides the Windows launcher, AppContainer worker, and x86-64 execution backend.
+- `linux/` provides the native Linux launcher, seccomp syscall bridge, guest address-space mappings and local checkpoint I/O. `arch/guest_registers.h` describes guest registers. The Linux backend extracts them from the trap and installs them into a fresh worker's Linux signal frame.
+- `bundle/` provides the portable payload format and compiler shared by Linux, macOS, and Windows.
+- `cli/` contains the VMIA command and container lifecycle.
+- `gui/` contains the host display contract in `display_hal.h`, the Wayland server and protocol XML in `wayland/`, and the macOS presentation and input backend in `cocoa/`.
+- `perf/` contains the runtime performance recording and report. The Darwin collector and worker probes are in `perf/darwin/`.
 - The independent [ELF runtime suite](../tests/elf-runtime/README.md) contains the fixtures and adapters for all backends.
+
+## Virtual GPU lifecycle
+
+`core/gpu_device.c` models one virtual rendering device per session. The session owner serializes device transitions and command admission. The renderer and guest graphics adapter report progress through the same interface on every host.
+
+| Transition | Condition |
+| --- | --- |
+| Attached → Draining | Stop admitting commands for this generation. |
+| Draining → Removing | The renderer completed or failed in-flight work and retired its callbacks for this device. The guest adapter can now mark handles lost and report device removal. |
+| Removing → Absent | The guest adapter confirms that removal is committed and its device state can be captured. |
+| Absent → Checkpoint held | Hold the slot empty while capturing or restoring the rest of the session. |
+| Checkpoint held → Absent | Release the hold when capture ends or the restored session is ready. A renderer can then attach with a new generation. A CPU-only destination can leave the slot empty. |
+
+The GPU checkpoint record stores the last generation as a versioned little-endian value. That preserves stale handle rejection after restore. Window, input and CPU state belong to the session checkpoint. Applications that need GPU contents after removal recover them from their own saved state.
+
+On macOS, the VirGL adapter unpublishes the vtest socket on removal and stops the renderer. Vtest clients observe connection loss. Reattachment installs a fresh renderer and publishes its socket for the new generation. Direct presentation also receives a fresh IOSurface port, and late native frames with retired tokens are discarded. The session and its Wayland compositor stay running. This Apple backend uses the same state transitions and generation rules as future backends. Whole-session capture and restore still need a separate session coordinator.
+
+For a planned removal, the Wayland GPU lifecycle extension lets participating clients release resources before VirGL stops. VMIA waits for their replies while the old connections can still finish. A refusal or timeout leaves that generation published again. The optional Qt 6 plugin releases the Qt Quick scene graph and EGL display, retaining the native Wayland windows and QML objects. When the replacement renderer is published, the plugin initializes EGL and exposes the original windows to resume rendering.
+
+Unexpected backend loss moves the core slot to `GPU_DEVICE_RECOVERING`. The old generation stops accepting work immediately. After the guest releases its resources, the slot moves to `GPU_DEVICE_REATTACHING`. A failed replacement launch leaves the slot ready to retry, and a successful launch advances the generation before the guest resumes. On macOS, the bundled Mesa driver fails vtest operations and discards incomplete swaps after a disconnect. Bundles containing that driver and the Qt plugin monitor the renderer even when no control descriptor is supplied. This path restores the supported Qt Quick scene, while application-owned GPU data still follows the application's device-loss contract.
+
+```sh
+cc -std=c11 -Wall -Wextra -Werror tests/gui/gpu_device_lifecycle.c runtime/core/gpu_device.c -o /tmp/vmia-gpu-device-test
+/tmp/vmia-gpu-device-test
+```
+
+### macOS local worker checkpoint
+
+The Apple Silicon `elfrun checkpoint SNAPSHOT -- ELF [ARG...]` and `elfrun restore SNAPSHOT -- ELF` commands exercise the local checkpoint backend on a standalone, single-threaded ARM64 static PIE. The guest issues `VMIA_CHECKPOINT_SYSCALL` after reaching its save point. Restore reserves the original guest addresses inside a dedicated arena, loads the saved bytes, and rebuilds translation state in a fresh sandboxed worker. The original ELF identity is required. Standard streams bind to the new worker's streams.
+
+`tests/elf-runtime/macos_checkpoint.py` verifies this path with `fixtures/checkpoint_macos.S` built as a static PIE with 16 KiB ELF segment alignment. The Wayland session and GPU lifecycle have their own state and currently run independently of this standalone checkpoint entry.
+
+## VMIA perf
+
+`vmia perf -o TRACE.jsonl {shell|run|exec} ...` creates a new JSON Lines file for a foreground ARM64 workload on macOS. For `perf exec`, use an instance started by a VMIA build with perf support. Each worker identifies its Linux TID and macOS thread ID. The collector samples host thread state and cumulative user and system CPU time at 10 ms intervals, along with process-wide fault, page-in and context-switch counts. In GUI sessions the resize serial links configure, ACK, buffer commit, IOSurface copy and Cocoa layer submission.
+
+- `time_ns` is macOS uptime in nanoseconds. The initial `clock` record relates it to the continuous clock used for legacy GUI timing. Span events use the start of the span as their timestamp.
+- The process-lock counters accumulate the elapsed time of every profiled acquisition, including short acquisitions. Detailed lock wait and hold spans start at 0.5 ms. The owner field is the thread observed when acquisition began. Acquisition elapsed time can include host scheduling delays.
+- Page translation and reuse record CPU time on every measured page lookup. The direct and indirect C branch-resolution paths sample CPU time at about one call in 64 and exclude nested page-lookup CPU. The collector subtracts the per-thread CPU clock cost and uses elapsed time as an upper bound when sampled CPU cannot be estimated within it. The generated guest code and the assembly fast branch path have no separate CPU counter.
+- Thread-state snapshots group on-CPU and runnable threads together. Process VM counters give context for investigation. A kernel scheduling and VM trace supplies per-thread ready time and the cause and duration of individual blocking events.
+
+Use `runtime/perf/report.py` with `--pid`, `--tid` and either `--serial` or `--interval START_NS END_NS` to examine a specific thread and window of time. Interval totals interpolate between cumulative samples. Translate-page CPU and resolver estimates describe the profiled execution, including the cost of taking the measurements.
+
+With `--serial`, use `--phase ack-to-buffer` to scope guest thread, lock and syscall metrics from ACK to the buffer commit of the displayed frame. The report also shows the first recorded commit for the serial, which can still contain a preview buffer.
 
 ## Host-backed Linux ABI
 
@@ -43,6 +92,10 @@ flowchart LR
 Changes to trap entry, context switching and code publication belong in the execution backend. Linux register arguments, structures and return values belong in the ABI adapter. The common resource layer owns guest identity and lifetime. A provider receives a validated request and releases its backing object when its open file description dies. gVisor's `FDTable`, `FileDescription`, and address-family providers are concrete examples of these contracts. [gVisor FD table](https://github.com/google/gvisor/blob/5b3efba64e90f2845228f40020347220c527f9e8/pkg/sentry/kernel/fd_table.go) · [gVisor file descriptions](https://github.com/google/gvisor/blob/5b3efba64e90f2845228f40020347220c527f9e8/pkg/sentry/vfs/file_description.go) · [gVisor socket providers](https://github.com/google/gvisor/blob/5b3efba64e90f2845228f40020347220c527f9e8/pkg/sentry/socket/socket.go)
 
 The FD layer uses one `GuestFileDescription` per open. An FD slot contains a reference to it and its own `FD_CLOEXEC` bit. `dup` shares the description and with it the backing offset and status flags. A blocking operation takes a reference before releasing the worker locks. The FD slot can be reused while that operation still owns the original description. `core/file_io.c` stages buffers for native streams and TCP and validates the guest destination again after the locks are restored. The final reference removes epoll interests before closing the backing resource. [Linux close semantics](https://www.man7.org/linux/man-pages/man2/close.2.html) · [Linux epoll identity](https://www.man7.org/linux/man-pages/man7/epoll.7.html)
+
+On macOS, opening `/proc/self/fd/N` for a memfd or a linked file opened through the rootfs broker creates a new open file description with the requested access mode, its own offset and its own status flags. The memfd broker verifies the backing inode and retains its private name until the launch or instance ends, so a descriptor received via `SCM_RIGHTS` can still be reopened after the sender closes it.
+
+The `fd.proc-reopen` runtime test exercises these semantics with Linux syscalls. Its stream cases cover an empty send carrying rights and an ordered descriptor bundle containing a disconnected socket. Darwin sends suppress host `SIGPIPE` per call, so importing a disconnected socket can preserve the entire descriptor bundle.
 
 ### Fixed-address AArch64 ELF on macOS
 
@@ -125,6 +178,14 @@ ELFRUN_BUILD_NETWORK=1 ELFRUN_ALPINE_INSTALL_TOOLS=1 ELFRUN_UNICORN="$unicorn" \
 ```
 
 The installation regression starts with an empty home and reaches the official installer and release endpoints through guest curl. It checks that the published ELF matches the release manifest and executes the installed launcher after an instance restart. [Installer regression](../tests/elf-runtime/README.md#官方安装脚本端到端回归)
+
+### macOS GUI resize tracing
+
+Set `VMIA_RESIZE_TRACE=1` on a `vmia run --gui` command to log drag, configure, acknowledgment, buffer commit, pixel copy, and Core Animation submission events to stderr. Timestamps use the host monotonic clock in microseconds. Match configure events to frames by window ID and serial, then join copies and submissions by `commit_us`. `uncovered_pt2` measures the visible window area outside the displayed guest buffer. Layer submission marks the handoff to Core Animation.
+
+Set `ELFRUN_TRACE_FILE_IO=1` to log Darwin file syncs and positioned reads and writes that take at least 5 ms. These entries use the host uptime clock and identify the worker process and thread. File syncs keep a reference to the open file while releasing the guest process lock during the host flush.
+
+During a Cocoa resize gesture, the compositor probes whether the client can dispatch shell events before sending the latest pointer target. It keeps one live configure in flight and briefly spaces out requests to clients that draw slowly. The window adopts each completed frame at its logical size. Mouse-up sends the final size immediately, even with a probe or frame outstanding. The compositor releases obsolete buffers.
 
 ### macOS runtime instances
 

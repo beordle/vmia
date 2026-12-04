@@ -22,6 +22,40 @@ static GuestFdResource resource(uintptr_t handle, void *metadata) {
     return (GuestFdResource){.handle = handle, .metadata = metadata, .close = close_resource};
 }
 
+static void check_description_install(void) {
+    GuestFdTable source, target;
+    guest_fd_table_init(&source);
+    guest_fd_table_init(&target);
+    source.on_file_destroy = on_file_destroy;
+
+    int marker = 42;
+    int initial_closes = closes;
+    int initial_finalizers = finalizers;
+    assert(guest_fd_install(&source, 0, resource(10, &marker), 0) == 0);
+    GuestFileDescription *description = guest_fd_file(&source, 0);
+
+    // The replaced slot can own the only reference to the incoming description.
+    assert(guest_fd_install_description(&source, 0, description, GUEST_FD_CLOEXEC) == 0);
+    assert(guest_fd_file(&source, 0) == description && closes == initial_closes);
+    assert(guest_fd_install_description(&source, -1, description, 0) == -9);
+    assert(guest_fd_install_description(&source, GUEST_FD_LIMIT, description, 0) == -9);
+    assert(guest_fd_install_description(&source, 0, NULL, 0) == -9);
+    assert(guest_fd_get_flags(&source, 0) == GUEST_FD_CLOEXEC);
+
+    assert(guest_fd_install(&target, 7, resource(11, NULL), 0) == 7);
+    guest_fd_set_limit(&target, 2);
+    assert(guest_fd_install_description(&target, 7, description, 0) == 7);
+    assert(closes == initial_closes + 1 && last_closed == 11);
+    assert(guest_fd_file(&target, 7) == description);
+    assert(guest_fd_get_flags(&target, 7) == 0);
+
+    guest_fd_close_on_exec(&source);
+    assert(!guest_fd_file(&source, 0) && guest_fd_get(&target, 7)->metadata == &marker);
+    assert(closes == initial_closes + 1 && finalizers == initial_finalizers);
+    assert(guest_fd_close(&target, 7) == 0);
+    assert(closes == initial_closes + 2 && last_closed == 10 && finalizers == initial_finalizers + 1);
+}
+
 int main(void) {
     GuestFdTable files;
     guest_fd_table_init(&files);
@@ -66,5 +100,6 @@ int main(void) {
     assert(finalizers == closes - 1);
     for (int fd = 0; fd < GUEST_FD_LIMIT; ++fd) assert(guest_fd_close(&files, fd) == 0);
     assert(finalizers == closes - 1);
+    check_description_install();
     return 0;
 }

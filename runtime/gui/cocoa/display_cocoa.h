@@ -1,7 +1,7 @@
 #ifndef ELF_RUNTIME_DISPLAY_COCOA_H
 #define ELF_RUNTIME_DISPLAY_COCOA_H
 
-#include "../core/display_hal.h"
+#include "../display_hal.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -10,7 +10,13 @@ extern "C" {
 typedef struct CocoaDisplay CocoaDisplay;
 
 CocoaDisplay *cocoa_display_create(void);
+int cocoa_display_configure_file_drop(CocoaDisplay *d, const char *guest_root, const char *guest_home);
+void cocoa_display_configure_file_export(CocoaDisplay *d, const char *instance_control);
+// Wait for accepted file copies before stopping the Wayland compositor or removing the guest root.
+void cocoa_display_drain_file_drops(CocoaDisplay *d);
 void cocoa_display_set_callbacks(CocoaDisplay *d, const HostDisplayCallbacks *cb);
+void cocoa_display_set_resize_trace(CocoaDisplay *d, HostResizeTrace trace);
+void cocoa_display_set_surface_port(CocoaDisplay *d, uint32_t port);
 HostDisplayHal cocoa_display_hal(CocoaDisplay *d);
 // Must be called on the macOS main thread (thread 0).
 void cocoa_display_run(CocoaDisplay *d);

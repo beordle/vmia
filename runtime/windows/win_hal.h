@@ -6,12 +6,15 @@
 
 #include "../core/guest.h"
 #include "../core/host_hal.h"
+#include "../core/proc.h"
 #include "../core/waiter.h"
 
 extern const HostHal windows_host_hal;
 
 int windows_sample_clock(uint32_t clock_id, int resolution, int64_t value[2]);
 int windows_get_random(void *buf, size_t len);
+int windows_sample_current_process(KernelProcSample *sample);
+int windows_sample_process(HANDLE process, KernelProcSample *sample);
 int64_t windows_nanosleep_guest(const GuestMemory *memory, uint64_t req_addr,
                                 const KernelBlockHooks *hooks);
 

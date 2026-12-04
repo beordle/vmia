@@ -1,5 +1,6 @@
 #include "guest.h"
 #include "elf_format.h"
+#include "errno_map.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -60,7 +61,7 @@ static const char *plan_segments(const unsigned char *bytes, size_t size,
         if ((permissions & GUEST_EXEC) && permissions != (GUEST_READ | GUEST_EXEC))
             return "executable PT_LOAD must be readable and non-writable";
         size_t slot = image->region_count++;
-        image->regions[slot] = (GuestRegion){{segment.vaddr}, segment.memsz, permissions};
+        image->regions[slot] = (GuestRegion){.start = {segment.vaddr}, .size = segment.memsz, .permissions = permissions};
         image->file_segments[slot] = (struct ElfFileSegment){segment.offset, segment.filesz};
 
         if ((permissions & GUEST_READ) && header->phoff >= segment.offset) {
@@ -129,4 +130,25 @@ const char *elf_plan_executable(const unsigned char *bytes, size_t size, GuestMa
 
 const char *elf_plan_library(const unsigned char *bytes, size_t size, GuestMachine machine, ElfImage *image) {
     return plan_image(bytes, size, machine, image, 1, 0);
+}
+
+
+int guest_exec_script(char line[GUEST_SCRIPT_HEADER], size_t size, char **interpreter, char **option) {
+    if (size < 3 || size >= GUEST_SCRIPT_HEADER || memcmp(line, "#!", 2)) return -LINUX_ENOEXEC;
+    char *end = memchr(line, '\n', size);
+    if (!end && size == GUEST_SCRIPT_HEADER - 1) return -LINUX_ENOEXEC;
+    if (!end) end = line + size;
+    while (end > line + 2 && (end[-1] == ' ' || end[-1] == '\t')) --end;
+    *end = 0;
+    char *start = line + 2;
+    while (*start == ' ' || *start == '\t') ++start;
+    if (*start != '/') return -LINUX_ENOEXEC;
+    *interpreter = start;
+    start += strcspn(start, " \t");
+    if (*start) {
+        *start++ = 0;
+        while (*start == ' ' || *start == '\t') ++start;
+    }
+    *option = *start ? start : NULL;
+    return 0;
 }

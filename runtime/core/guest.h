@@ -8,23 +8,36 @@
 #include "fd_events.h"
 
 enum { GUEST_EXEC = 1, GUEST_WRITE = 2, GUEST_READ = 4 };
-enum { GUEST_ANONYMOUS = 8, GUEST_SHADOW_EXEC = 16, GUEST_WIPEONFORK = 32 };
+enum { GUEST_MAP_ANONYMOUS = 1, GUEST_MAP_SHARED = 2, GUEST_MAP_FILE = 4 };
+
+// Identity of a file backing within the running guest's filesystem providers.
+typedef struct {
+    uint64_t device, inode;
+} GuestBacking;
+
+#define GUEST_BACKING_ARCHIVE_DEVICE UINT64_MAX
 
 typedef struct {
     GuestAddress start;
     uint64_t size;
     unsigned permissions;
+    unsigned flags;
+    GuestBacking backing;
+    uint64_t offset; // Byte offset in the backing, preserved across splits.
 } GuestRegion;
+
+// Optional host view installed and owned by an execution backend.
+typedef struct {
+    uint64_t start, end;
+    unsigned char *base;
+} GuestMemoryView;
 
 typedef struct {
     GuestRegion *regions;
-    size_t region_count;
+    size_t region_count, region_capacity;
     GuestRegion stack;
     size_t page_size;
-    // Fixed-address ELF pages share one reserved host span at a different address.
-    // Other mappings use the same address on both sides.
-    uint64_t fixed_start, fixed_end;
-    unsigned char *fixed_backing;
+    const GuestMemoryView *host_view;
 } GuestMemory;
 
 typedef struct {
@@ -46,6 +59,8 @@ const char *elf_plan(const unsigned char *bytes, size_t size, GuestMachine machi
 const char *elf_plan_executable(const unsigned char *bytes, size_t size, GuestMachine machine, ElfImage *image);
 const char *elf_plan_library(const unsigned char *bytes, size_t size, GuestMachine machine, ElfImage *image);
 void elf_plan_destroy(ElfImage *image);
+enum { GUEST_SCRIPT_HEADER = 256 };
+int guest_exec_script(char line[GUEST_SCRIPT_HEADER], size_t size, char **interpreter, char **option);
 int guest_initial_stack(const ElfImage *image, GuestRegion stack, unsigned char *storage,
                         size_t page_size, GuestAddress interpreter_base, GuestAddress vdso, uint64_t hwcap,
                         const unsigned char random[16],
@@ -115,8 +130,9 @@ typedef struct {
 
 // Callers validate the guest span and permissions before accessing the backing.
 static inline void *guest_memory_data(const GuestMemory *memory, uint64_t address) {
-    if (memory->fixed_backing && address >= memory->fixed_start && address < memory->fixed_end)
-        return memory->fixed_backing + (address - memory->fixed_start);
+    const GuestMemoryView *view = memory->host_view;
+    if (view && address >= view->start && address < view->end)
+        return view->base + (address - view->start);
     return (void *)(uintptr_t)address;
 }
 

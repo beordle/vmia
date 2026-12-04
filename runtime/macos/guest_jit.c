@@ -1,8 +1,10 @@
 #include "darwin_guest.h"
 #include "guest_jit.h"
+#include "../core/mm.h"
 #include "jit_alias.h"
 #include "jit_dispatch.h"
 #include "jit_publish.h"
+#include "rootfs.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -128,21 +130,15 @@ int guest_jit_backing_fd(int fd) {
     return jit.backing_fd >= 0 && !fstat(fd, &info) && info.st_dev == jit.device && info.st_ino == jit.inode;
 }
 
-int guest_jit_memfd(GuestFdTable *files, const GuestMemory *memory, uint64_t name, uint64_t flags) {
-    if (!jit.code || jit.backing_fd >= 0) return -38;
-    if (flags & ~UINT64_C(1)) return -22; // MFD_CLOEXEC
+int guest_jit_memfd(GuestFdTable *files, const GuestMemory *memory, int broker, uint64_t name, uint64_t flags) {
+    if (!jit.code || jit.backing_fd >= 0 || (flags & ~UINT64_C(1))) return -38;
     char label[250];
     int error = guest_copy_string(memory, name, label, sizeof(label));
     if (error) return error;
-    char path[PATH_MAX];
-    const char suffix[] = "elfrun-code.XXXXXX";
-    size_t prefix = confstr(_CS_DARWIN_USER_TEMP_DIR, path, sizeof(path));
-    if (!prefix || prefix > sizeof(path) - sizeof(suffix)) return -5;
-    memcpy(path + prefix - 1, suffix, sizeof(suffix));
-    int backing = mkstemp(path);
+    int backing = rootfs_request_memfd(broker);
     if (backing < 0) return -darwin_linux_errno(errno);
     struct stat info;
-    if (unlink(path) || fstat(backing, &info) || fcntl(backing, F_SETFD, FD_CLOEXEC)) {
+    if (fstat(backing, &info)) {
         error = errno;
         close(backing);
         return -darwin_linux_errno(error);
@@ -188,7 +184,8 @@ int64_t guest_jit_map(GuestMemory *memory, int fd, const uint64_t args[6]) {
         return -22; // One host page, MAP_SHARED, offset zero, RW or RX.
     unsigned char **alias = args[2] == 3 ? &jit.writable : &jit.executable;
     if (*alias) return -16;
-    if (memory->region_count >= SIZE_MAX / sizeof(GuestRegion) - 1) return -12;
+    int error = mm_reserve_regions(memory, 1);
+    if (error) return error;
     struct stat info;
     if (fstat(fd, &info) || info.st_size != JIT_HOST_PAGE_SIZE) return -22;
     if (!jit.backing) {
@@ -196,9 +193,6 @@ int64_t guest_jit_map(GuestMemory *memory, int fd, const uint64_t args[6]) {
         if (data == MAP_FAILED) return -darwin_linux_errno(errno);
         jit.backing = data;
     }
-    GuestRegion *regions = realloc(memory->regions, (memory->region_count + 1) * sizeof(*regions));
-    if (!regions) return -12;
-    memory->regions = regions;
     // Both guest VAs are nonexecutable on the host. Guest stores fault here and
     // are replayed through the separate writable view, without unprotecting 16 KiB.
     void *view = mmap(NULL, JIT_HOST_PAGE_SIZE, PROT_READ, MAP_SHARED, fd, 0);
@@ -206,7 +200,9 @@ int64_t guest_jit_map(GuestMemory *memory, int fd, const uint64_t args[6]) {
     *alias = view;
     // Ordinary syscall copy-out must not write through the protected alias.
     unsigned permissions = GUEST_READ | (args[2] == 5 ? GUEST_EXEC : 0);
-    regions[memory->region_count++] = (GuestRegion){{(uintptr_t)view}, JIT_HOST_PAGE_SIZE, permissions};
+    mm_add_region(memory, (GuestRegion){.start = {(uintptr_t)view}, .size = JIT_HOST_PAGE_SIZE,
+        .permissions = permissions, .flags = GUEST_MAP_SHARED | GUEST_MAP_FILE,
+        .backing = {(uint32_t)info.st_dev, info.st_ino}});
     if (alias == &jit.executable) atomic_store_explicit(&guest_jit_fast.rx, (uintptr_t)view, memory_order_release);
     return (intptr_t)view;
 }
@@ -231,6 +227,8 @@ static void retire_page(size_t page) {
 int guest_jit_unmap(GuestMemory *memory, uint64_t start, uint64_t size) {
     unsigned char **alias = start == (uintptr_t)jit.writable ? &jit.writable : &jit.executable;
     if (!*alias || start != (uintptr_t)*alias || size != JIT_HOST_PAGE_SIZE) return -22;
+    int error = mm_reserve_regions(memory, 2);
+    if (error) return error;
     lock_dispatch();
     if (munmap(*alias, size)) {
         int error = errno;
@@ -243,11 +241,7 @@ int guest_jit_unmap(GuestMemory *memory, uint64_t start, uint64_t size) {
     }
     unlock_dispatch();
     *alias = NULL;
-    for (size_t i = 0; i < memory->region_count; ++i) {
-        if (memory->regions[i].start.value != start) continue;
-        memory->regions[i] = memory->regions[--memory->region_count];
-        break;
-    }
+    mm_remove_range(memory, start, size);
     return 0;
 }
 

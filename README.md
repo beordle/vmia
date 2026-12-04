@@ -2,6 +2,157 @@
 
 VMIA runs Linux ELF programs through user-mode runtime workers. The Apple Silicon macOS worker supports fixed-address AArch64 ELF translation, guest JIT code, and Alpine rootfs workloads. The Windows worker has an x86-64 execution path. The regression suite can also run fixtures directly on Linux for comparison.
 
+## Finder app on Apple Silicon macOS
+
+Build a locally signed application bundle from an Alpine ARM64 rootfs that contains Thunar, a font, and keyboard data.
+
+```sh
+sh runtime/build_macos_app.sh work/VMIA.app alpine-desktop.tar
+open work/VMIA.app
+```
+
+The second argument can also be a prepared rootfs directory. Double-clicking the app opens the Linux file manager at `/root` in a macOS window. The launcher and sandboxed worker run from `Contents/Helpers`. The signed Alpine rootfs is served read-only from `Contents/Resources/Alpine`. The app neither downloads nor expands the runtime or rootfs at startup. Guest files in `/root` are writable and persist in `~/.vmia/desktop/home` or in the corresponding directory under `VMIA_HOME`.
+
+Run `python3 tests/gui/e2e/macos_app.py work/VMIA.app` from a logged-in Mac desktop to verify signing, the Launch Services entry point, and persistence across two launches.
+
+## Desktop shell on Apple Silicon macOS
+
+Build the standalone `vmia` executable with `sh runtime/build_standalone_macos.sh`. Run `./dist/vmia` to open the default Alpine login shell. VMIA uses an existing ARM64 `alpine` image when available and downloads the Alpine minirootfs on first use otherwise.
+
+```sh
+./dist/vmia
+# In the Alpine shell:
+apk add tree
+tree --version
+```
+
+The guest starts in `/root`. Home files and packages live in separate persistent directories under `~/.vmia/desktop`, or under `$VMIA_HOME/desktop` when set. `apk` runs with guest root identity using the current macOS user's privileges. Run `./dist/vmia shell tree --version` to invoke the installed tool from macOS. For a compatible graphical application installed in the same environment, use `./dist/vmia shell --gui APPLICATION`.
+
+The desktop shell has a controlling terminal and supports `fg` and `Ctrl+C`. Keyboard suspension with `Ctrl+Z` is pending.
+
+On macOS, BusyBox `top` lists the live guest processes in its VMIA instance. CPU time comes from the host's worker counters and the CPU summary uses the host's logical CPU count as capacity. `VSZ` counts guest mappings. `/proc/<pid>/status` reports the worker's measured `VmRSS`, and the memory summary adds those resident sets. The displayed free memory is host RAM capacity minus that sum.
+
+Use `sh tests/elf-runtime/desktop.sh ./dist/vmia` to verify first launch, package installation, persistence, `top`, and interactive terminal behavior with temporary VMIA state. The test uses Python 3 and downloads Alpine and the `tree` package.
+
+### Record runtime performance
+
+On Apple Silicon, prefix a foreground `shell`, `run`, or `exec` invocation with `vmia perf -o TRACE.jsonl`. The trace file is created separately from guest output. A GUI recording includes Wayland resize and Cocoa presentation events.
+
+```sh
+./dist/vmia perf -o vmia-perf.jsonl shell --gui APPLICATION
+python3 runtime/perf/report.py vmia-perf.jsonl
+python3 runtime/perf/report.py vmia-perf.jsonl --pid PID --tid TID --serial SERIAL
+```
+
+See [VMIA perf measurements](runtime/README.md#vmia-perf) for the event clock and measurement boundaries.
+
+## Standalone Alpine on Windows x86-64
+
+Build with Zig, Python 3, and an unpacked Alpine x86-64 minirootfs on a host with a POSIX shell.
+
+```sh
+sh runtime/windows/build_x86_64_shadow.sh work/windows-desktop --alpine-rootfs /path/to/alpine-x86_64
+```
+
+Copy `vmia.exe` to Windows. Run it without arguments to start Alpine's shell, or invoke a bundled program directly.
+
+```powershell
+.\vmia.exe
+.\vmia.exe shell top -b -n 1
+.\vmia.exe shell cat /etc/alpine-release
+```
+
+The executable contains an uncompressed, read-only Alpine rootfs. The launcher starts a worker from the same executable path. The worker uses the current Windows user's permissions and reads Alpine directly from the PE section. First launch requires no download, executable copy, or unpacking.
+
+The shell starts in `/root`. Files there persist under `%LOCALAPPDATA%\VMIA\home`. Run `apk add tree` inside the shell to install the Alpine package. Its files and the package database persist under `%LOCALAPPDATA%\VMIA\packages`. Set `VMIA_HOME` to place both state directories elsewhere. After closing and reopening VMIA, run `tree --version` or `apk info -e tree` to check the installation.
+
+The shell supports pipelines such as `ls | wc -l`. Child workers start from the same executable path and pass guest memory through an anonymous Windows mapping. BusyBox `top` lists processes in the current desktop session.
+
+## Strict guest DNS
+
+Set `VMIA_DNS_PROXY` when starting an instance to send its DNS queries through an existing HTTP CONNECT or SOCKS5 proxy. Use a numeric proxy address and an explicit port.
+
+```sh
+VMIA_DNS_PROXY=http://127.0.0.1:7890 ./vmia shell apk update
+```
+
+On Windows PowerShell, set `$env:VMIA_DNS_PROXY = 'http://127.0.0.1:7890'` before running `./vmia.exe shell apk update`. For a SOCKS5 port, use `socks5h://127.0.0.1:1080`.
+
+The guest resolver uses UDP or TCP at `127.0.0.53:53`. VMIA sends the queries as certificate-verified HTTPS requests to `https://1.1.1.1/dns-query` through the selected proxy. Guest connections to other DNS destinations on port 53 or 853 are denied. If DNS over HTTPS fails, the guest receives `SERVFAIL`. The setting governs DNS and standard DNS ports. Applications making their own HTTPS requests still follow the instance's normal socket behavior.
+
+For a private DoH resolver or interoperability testing, set `VMIA_DOH_URL` to a numeric HTTPS URL and optionally set `VMIA_DOH_CA_FILE` to a trusted PEM CA file on the host. The proxy itself must already be reachable using the configured IP address.
+
+The macOS build uses the system libcurl. On Linux, build with `VMIA_DOH=1` and a target static libcurl and dependencies available through `pkg-config --static`. For the Windows desktop template, use `--curl-prefix` and `--openssl-prefix` with target static libcurl built against OpenSSL and target static OpenSSL. DNS runs inside the VMIA distribution on all three platforms.
+
+## Set the guest timezone
+
+Set `VMIA_TZ` before launching a guest session. VMIA passes the value to guest programs as `TZ`. Named zones such as `Asia/Shanghai` require `tzdata` in the guest rootfs. You can install it once with `apk add tzdata`.
+
+```sh
+VMIA_TZ=Asia/Shanghai ./vmia shell date '+%Z %z'
+```
+
+On Windows PowerShell, set `$env:VMIA_TZ = 'Asia/Shanghai'` before running `./vmia.exe shell date '+%Z %z'`. The setting applies to the session and the programs it starts.
+
+## Standalone Alpine on Linux
+
+The Linux launcher is one static ELF per architecture, with an uncompressed Alpine archive appended to it. VMIA's shared ELF loader loads the program and its interpreter from the mapped archive. Guest file access goes through the shared VFS and descriptor table. Startup runs as an ordinary user with Linux seccomp syscall dispatch and requires neither rootfs extraction nor filesystem mounts or namespaces. This runtime is for trusted packages.
+
+```sh
+./vmia shell sh -ec 'echo hello > memo.txt; apk add tree'
+./vmia shell sh -ec 'cat memo.txt; apk info -e tree; tree /root'
+```
+
+The shell starts in `/root`. VMIA stores home files and package changes in `home` and `packages` under `$XDG_DATA_HOME/vmia` or `~/.local/share/vmia`. Set `VMIA_HOME` to choose a separate state directory. VMIA creates these directories on demand and reads unmodified files from the embedded archive. `apk` sees guest root identity, and host file writes use the launching user's permissions. Persistent path resolution uses Linux `openat2`, available since Linux 5.6. VMIA records removals of archived entries under `whiteouts` so a deleted file stays hidden across launches and in directory listings.
+
+Build a native template with `sh runtime/linux/build.sh work/vmia-template`. To cross-build it, set `ZIG` to a Zig executable and pass `aarch64` or `x86_64` as the second argument.
+
+### Local session checkpoint
+
+On the same Linux host, a cooperative guest session can save its process tree and resume it in fresh workers. Each participating thread reaches the checkpoint syscall. A successful save exits the source workers. A failed save lets the source session continue with an error from the checkpoint syscall.
+
+```sh
+./vmia checkpoint --session session.snapshot -- /bin/app
+./vmia restore --session session.snapshot
+```
+
+The first session format supports private anonymous memory, shared memfd mappings, internal pipes, verified read-only files in the persistent layer and explicitly rebound standard streams. The target worker group starts guest code only after its threads and shared resources are ready. Session restore loads memory eagerly. [Linux session checkpoint regression](tests/elf-runtime/README.md#linux-本地会话快照)
+
+### Local single-thread checkpoint
+
+A Linux ELF can cooperate by issuing `VMIA_LINUX_CHECKPOINT_SYSCALL` from [`checkpoint_abi.h`](runtime/linux/checkpoint_abi.h). The armed worker saves to a new local file and exits. The same bundle and `VMIA_HOME` can restore it in a new worker, where the syscall returns zero and execution resumes at the instruction after the trap.
+
+```sh
+./vmia checkpoint guest.snapshot -- /bin/my-program
+./vmia restore guest.snapshot
+./vmia restore --eager guest.snapshot
+```
+
+The format supports private anonymous mappings, including the loaded ELF, stack and heap, and rebinds the three standard descriptor slots to the new worker's streams. Saving requires a single process with no other open descriptors, custom signal dispositions or guest-created temporary filesystem state. Restore reserves the original addresses, then lets Linux fault in pages from private mappings of the local snapshot. The file is created with mode `0600`. Keep its contents unchanged while a worker is using it. `--eager`, version 1 snapshots and snapshots on `noexec` mounts use the full-copy restore path.
+
+On Linux with a musl toolchain, `python3 tests/elf-runtime/linux_checkpoint.py work/vmia-template` verifies both restore modes. `python3 tests/elf-runtime/linux_checkpoint_bench.py work/vmia-template` compares them on a 1 GiB heap with a 64-page working set. It measures from launching a fresh worker to reading the first output, then samples snapshot file-cache residency and guest heap page-table residency while the worker waits for input.
+
+`python3 tests/elf-runtime/linux_checkpoint_sqlite.py work/vmia-template /path/to/sqlite-amalgamation-3540100` runs the same restore comparison with the SQLite 3.54.1 CLI. It builds from the official amalgamation, saves a 250,000-row in-memory database via a test SQL function, and times the first verified response to a primary-key lookup or a table scan sent over stdin. The cold run evicts and checks the snapshot's Linux file page cache before starting each worker. [SQLite source archive](https://sqlite.org/2026/sqlite-amalgamation-3540100.zip)
+
+## Compile or replace a rootfs payload
+
+`vmia compile` combines a VMIA template and an uncompressed rootfs. The command is available on Linux, macOS, and Windows. A Linux or Windows template chooses the output format and architecture. On macOS, specify the Linux or Windows template explicitly.
+
+```sh
+tar --format=ustar -C alpine-rootfs -cf alpine.tar .
+./vmia-template compile --rootfs alpine.tar -o ./vmia
+./vmia compile --rootfs alpine-new.tar -o ./vmia-next
+./vmia compile --rootfs ./vmia-next -o ./vmia-rebuilt
+```
+
+The output must be a new file. Each rebuild replaces the previous appended payload. The source executable and its persistent state stay available independently of the output. Compiling uses the rootfs you supply. Installed packages in a running environment live in its state directory.
+
+Use the same architecture-matched tar to target Windows x86-64. The compiler converts it to the Windows rootfs pack at compile time. Build a blank Windows template with `sh runtime/windows/build_x86_64_shadow.sh work/windows --desktop-template`. For example, from macOS or Linux run:
+
+```sh
+./vmia compile --template work/windows/vmia-template.exe --rootfs alpine-x86_64.tar -o ./vmia.exe
+```
+
 - [Runtime build and execution](runtime/README.md)
 - [ELF regression suite and application workloads](tests/elf-runtime/README.md)
 - [AArch64 trace compilation and recovery](runtime/TRACE_COMPILATION.md)

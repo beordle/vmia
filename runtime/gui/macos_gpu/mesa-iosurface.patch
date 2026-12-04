@@ -1,0 +1,312 @@
+--- a/src/egl/drivers/dri2/egl_dri2.h
++++ b/src/egl/drivers/dri2/egl_dri2.h
+@@ -302,6 +302,7 @@
+    struct wl_drm *wl_drm;
+    uint32_t wl_drm_version, wl_drm_name;
+    struct wl_shm *wl_shm;
++   struct wl_proxy *vmia_iosurface;
+    struct wl_event_queue *wl_queue;
+    struct zwp_linux_dmabuf_v1 *wl_dmabuf;
+    struct dri2_wl_formats formats;
+@@ -415,6 +416,8 @@
+ 
+    /* swrast device */
+    char *swrast_device_buffer;
++   bool vmia_native_swap;
++   struct wl_buffer *vmia_native_buffer;
+ };
+ 
+ struct dri2_egl_config {
+--- a/src/egl/drivers/dri2/platform_wayland.c
++++ b/src/egl/drivers/dri2/platform_wayland.c
+@@ -2530,7 +2530,7 @@
+ }
+ 
+ static void
+-dri2_wl_swrast_attach_backbuffer(struct dri2_egl_surface *dri2_surf)
++dri2_wl_swrast_attach_backbuffer(struct dri2_egl_surface *dri2_surf, struct wl_buffer *buffer)
+ {
+    struct dri2_egl_display *dri2_dpy =
+       dri2_egl_display(dri2_surf->base.Resource.Display);
+@@ -2548,8 +2548,7 @@
+    }
+ 
+    wl_surface_attach(dri2_surf->wl_surface_wrapper,
+-                     /* 'back' here will be promoted to 'current' */
+-                     dri2_surf->back->wl_buffer, dri2_surf->dx,
++                     buffer, dri2_surf->dx,
+                      dri2_surf->dy);
+ }
+ 
+@@ -2739,8 +2738,32 @@
+ 
+    (void)swrast_update_buffers(dri2_surf);
+ 
+-   dri2_wl_swrast_attach_backbuffer(dri2_surf);
++   if (dri2_dpy->vmia_iosurface && !n_rects) {
++      dri2_surf->vmia_native_swap = true;
++      dri2_dpy->core->swapBuffers(dri2_surf->dri_drawable);
++      dri2_surf->vmia_native_swap = false;
++      if (dri2_surf->vmia_native_buffer) {
++         struct wl_buffer *buffer = dri2_surf->vmia_native_buffer;
++         dri2_surf->vmia_native_buffer = NULL;
++         dri2_wl_swrast_attach_backbuffer(dri2_surf, buffer);
++         wl_surface_damage(dri2_surf->wl_surface_wrapper, 0, 0, INT32_MAX, INT32_MAX);
++         dri2_wl_swrast_commit_backbuffer(dri2_surf);
++         wl_buffer_destroy(buffer);
++         dri2_surf->back->locked = false;
++         dri2_surf->back = NULL;
++         return EGL_TRUE;
++      }
++      /* If export was unavailable, the swap already filled the shm back buffer. */
++      dri2_wl_swrast_attach_backbuffer(dri2_surf, dri2_surf->back->wl_buffer);
++      wl_surface_damage(dri2_surf->wl_surface_wrapper, 0, 0, INT32_MAX, INT32_MAX);
++      dri2_surf->current = dri2_surf->back;
++      dri2_surf->back = NULL;
++      dri2_wl_swrast_commit_backbuffer(dri2_surf);
++      return EGL_TRUE;
++   }
+ 
++   dri2_wl_swrast_attach_backbuffer(dri2_surf, dri2_surf->back->wl_buffer);
++
+    /* If the compositor doesn't support damage_buffer, we deliberately
+     * ignore the damage region and post maximum damage, due to
+     * https://bugs.freedesktop.org/78190 */
+@@ -2817,8 +2840,35 @@
+ 
+ static const struct wl_shm_listener shm_listener = {
+    .format = shm_handle_format,
++};
++
++static const struct wl_interface *vmia_buffer_types[] = {
++   &wl_buffer_interface, NULL, NULL
+ };
+ 
++static const struct wl_message vmia_iosurface_requests[] = {
++   { "create_buffer", "nuu", vmia_buffer_types },
++};
++
++static const struct wl_interface vmia_iosurface_interface = {
++   "vmia_iosurface_v1", 1, 1, vmia_iosurface_requests, 0, NULL
++};
++
++static int
++dri2_wl_swrast_present_native(__DRIdrawable *draw, void *priv, uint64_t token)
++{
++   struct dri2_egl_surface *surf = priv;
++   struct dri2_egl_display *dpy = dri2_egl_display(surf->base.Resource.Display);
++   if (!surf->vmia_native_swap || !dpy->vmia_iosurface)
++      return 0;
++   if (!token)
++      return 1;
++   surf->vmia_native_buffer = (struct wl_buffer *)wl_proxy_marshal_flags(
++      dpy->vmia_iosurface, 0, &wl_buffer_interface, 1, 0, NULL,
++      (uint32_t)(token >> 32), (uint32_t)token);
++   return surf->vmia_native_buffer != NULL;
++}
++
+ static void
+ registry_handle_global_swrast(void *data, struct wl_registry *registry,
+                               uint32_t name, const char *interface,
+@@ -2830,6 +2880,9 @@
+       dri2_dpy->wl_shm = wl_registry_bind(registry, name, &wl_shm_interface, 1);
+       wl_shm_add_listener(dri2_dpy->wl_shm, &shm_listener, dri2_dpy);
+    }
++   if (strcmp(interface, vmia_iosurface_interface.name) == 0 && getenv("VMIA_GPU_DIRECT")) {
++      dri2_dpy->vmia_iosurface = wl_registry_bind(registry, name, &vmia_iosurface_interface, 1);
++   }
+    if (dri2_dpy->fd_render_gpu != -1 || dri2_dpy->fd_display_gpu != -1) {
+       if (strcmp(interface, wl_drm_interface.name) == 0) {
+          dri2_dpy->wl_drm_version = MIN2(version, 2);
+@@ -2876,7 +2929,8 @@
+ };
+ 
+ static const __DRIswrastLoaderExtension swrast_loader_extension = {
+-   .base = {__DRI_SWRAST_LOADER, 2},
++   .base = {__DRI_SWRAST_LOADER, 7},
++   .presentNative = dri2_wl_swrast_present_native,
+ 
+    .getDrawableInfo = dri2_wl_swrast_get_drawable_info,
+    .putImage = dri2_wl_swrast_put_image,
+@@ -3043,6 +3097,8 @@
+       zwp_linux_dmabuf_v1_destroy(dri2_dpy->wl_dmabuf);
+    if (dri2_dpy->wl_shm)
+       wl_shm_destroy(dri2_dpy->wl_shm);
++   if (dri2_dpy->vmia_iosurface)
++      wl_proxy_destroy(dri2_dpy->vmia_iosurface);
+    if (dri2_dpy->wl_registry)
+       wl_registry_destroy(dri2_dpy->wl_registry);
+    if (dri2_dpy->wl_dpy_wrapper)
+--- a/src/gallium/frontends/dri/dri_drawable.h
++++ b/src/gallium/frontends/dri/dri_drawable.h
+@@ -94,6 +94,8 @@
+    bool window_valid;
+    bool has_modifiers;
+ 
++   bool native_presented;
++
+    /* hooks filled in by dri2 & drisw */
+    void (*allocate_textures)(struct dri_context *ctx,
+                              struct dri_drawable *drawable,
+--- a/src/gallium/frontends/dri/drisw.c
++++ b/src/gallium/frontends/dri/drisw.c
+@@ -280,8 +280,15 @@
+       screen->base.screen->fence_finish(screen->base.screen, ctx->st->pipe,
+                                         fence, OS_TIMEOUT_INFINITE);
+       screen->base.screen->fence_reference(screen->base.screen, &fence, NULL);
++      drawable->native_presented = false;
+       drisw_copy_to_front(ctx->st->pipe, drawable, ptex, nrects, nrects ? stack_boxes : NULL);
+-      drawable->buffer_age = 1;
++      if (drawable->native_presented) {
++         /* Cocoa retains the old IOSurface. Never render into that backing again. */
++         pipe_resource_reference(&drawable->textures[ST_ATTACHMENT_BACK_LEFT], NULL);
++         drawable->buffer_age = 0;
++      } else {
++         drawable->buffer_age = 1;
++      }
+ 
+       /* TODO: remove this if the framebuffer state doesn't change. */
+       st_context_invalidate_state(ctx->st, ST_INVALIDATE_FB_STATE);
+@@ -541,14 +548,29 @@
+    &dri2FlushControlExtension.base,
+    NULL
+ };
++
++static bool
++drisw_present_native(struct dri_drawable *drawable, uint64_t token)
++{
++   const __DRIswrastLoaderExtension *loader = drawable->screen->swrast_loader;
++   if (!loader || loader->base.version < 7 || !loader->presentNative)
++      return false;
++   bool accepted = loader->presentNative(opaque_dri_drawable(drawable),
++                                          drawable->loaderPrivate, token);
++   if (accepted && token)
++      drawable->native_presented = true;
++   return accepted;
++}
+ 
+ static const struct drisw_loader_funcs drisw_lf = {
++   .present_native = drisw_present_native,
+    .get_image = drisw_get_image,
+    .put_image = drisw_put_image,
+    .put_image2 = drisw_put_image2
+ };
+ 
+ static const struct drisw_loader_funcs drisw_shm_lf = {
++   .present_native = drisw_present_native,
+    .get_image = drisw_get_image,
+    .put_image = drisw_put_image,
+    .put_image2 = drisw_put_image2,
+--- a/src/gallium/include/frontend/drisw_api.h
++++ b/src/gallium/include/frontend/drisw_api.h
+@@ -12,6 +12,7 @@
+  */
+ struct drisw_loader_funcs
+ {
++   bool (*present_native)(struct dri_drawable *, uint64_t token);
+    void (*get_image) (struct dri_drawable *dri_drawable,
+                       int x, int y, unsigned width, unsigned height, unsigned stride,
+                       void *data);
+--- a/src/gallium/include/frontend/sw_winsys.h
++++ b/src/gallium/include/frontend/sw_winsys.h
+@@ -63,6 +63,7 @@
+  */
+ struct sw_winsys
+ {
++   bool (*present_native)(struct sw_winsys *, void *drawable, uint64_t token);
+    void 
+    (*destroy)( struct sw_winsys *ws );
+ 
+--- a/src/gallium/include/mesa_interface.h
++++ b/src/gallium/include/mesa_interface.h
+@@ -644,6 +644,10 @@
+     unsigned char (*getImageShm2)(__DRIdrawable *readable,
+                                   int x, int y, int width, int height,
+                                   int shmid, void *loaderPrivate);
++
++    /* Version 7. A zero token queries whether a native swap is pending. */
++    int (*presentNative)(__DRIdrawable *, void *loaderPrivate, uint64_t token);
++
+ };
+ 
+ /**
+--- a/src/gallium/winsys/sw/dri/dri_sw_winsys.c
++++ b/src/gallium/winsys/sw/dri/dri_sw_winsys.c
+@@ -372,6 +372,13 @@
+    else
+       dri_sw_ws->lf->put_image(dri_drawable, dri_sw_dt->data, width, height);
+    return;
++}
++
++static bool
++dri_sw_present_native(struct sw_winsys *ws, void *drawable, uint64_t token)
++{
++   struct dri_sw_winsys *dri = dri_sw_winsys(ws);
++   return dri->lf->present_native && dri->lf->present_native(drawable, token);
+ }
+ 
+ static void
+@@ -391,6 +398,7 @@
+ 
+    ws->lf = lf;
+    ws->base.destroy = dri_destroy_sw_winsys;
++   ws->base.present_native = dri_sw_present_native;
+ 
+    ws->base.is_displaytarget_format_supported = dri_sw_is_displaytarget_format_supported;
+ 
+--- a/src/gallium/winsys/virgl/vtest/virgl_vtest_socket.c
++++ b/src/gallium/winsys/virgl/vtest/virgl_vtest_socket.c
+@@ -544,3 +544,16 @@
+    assert(ret);
+    return result[0];
+ }
++
++/* VMIA extension, used only after the Wayland compositor advertises support. */
++uint64_t
++virgl_vtest_present_native(struct virgl_vtest_winsys *vws, uint32_t handle)
++{
++   uint32_t request[] = { 1, 63, handle };
++   uint32_t reply[2];
++   mtx_lock(&vws->mutex);
++   bool ok = virgl_block_write(vws->sock_fd, request, sizeof(request)) == sizeof(request) &&
++             virgl_block_read(vws->sock_fd, reply, sizeof(reply)) == sizeof(reply);
++   mtx_unlock(&vws->mutex);
++   return ok ? ((uint64_t)reply[0] << 32) | reply[1] : 0;
++}
+--- a/src/gallium/winsys/virgl/vtest/virgl_vtest_winsys.c
++++ b/src/gallium/winsys/virgl/vtest/virgl_vtest_winsys.c
+@@ -269,6 +269,9 @@
+       }
+    }
+ 
++   if ((bind & VIRGL_BIND_DISPLAY_TARGET) && getenv("VMIA_GPU_DIRECT"))
++      bind |= VIRGL_BIND_SCANOUT;
++
+    res->bind = bind;
+    res->format = format;
+    res->height = height;
+@@ -643,6 +646,14 @@
+    if (!res->dt)
+       return;
+ 
++   if (!sub_box && !level && !layer && (res->bind & VIRGL_BIND_SCANOUT) &&
++       vtws->sws->present_native &&
++       vtws->sws->present_native(vtws->sws, winsys_drawable_handle, 0)) {
++      uint64_t token = virgl_vtest_present_native(vtws, res->res_handle);
++      if (token && vtws->sws->present_native(vtws->sws, winsys_drawable_handle, token))
++         return;
++   }
++
+    memset(&box, 0, sizeof(box));
+ 
+    if (sub_box) {
+--- a/src/gallium/winsys/virgl/vtest/virgl_vtest_winsys.h
++++ b/src/gallium/winsys/virgl/vtest/virgl_vtest_winsys.h
+@@ -103,6 +103,7 @@
+ }
+ 
+ 
++uint64_t virgl_vtest_present_native(struct virgl_vtest_winsys *vws, uint32_t handle);
+ int virgl_vtest_connect(struct virgl_vtest_winsys *vws);
+ int virgl_vtest_send_get_caps(struct virgl_vtest_winsys *vws,
+                               struct virgl_drm_caps *caps);

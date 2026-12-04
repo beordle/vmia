@@ -1,0 +1,373 @@
+diff --git a/src/virglrenderer.c b/src/virglrenderer.c
+index 6fd67d1..a7f514b 100644
+--- a/src/virglrenderer.c
++++ b/src/virglrenderer.c
+@@ -945,7 +945,7 @@ int virgl_renderer_init(void *cookie, int flags, struct virgl_renderer_callbacks
+       state.vrend_initialized = true;
+    }
+ 
+-   if (!state.proxy_initialized) {
++   if (!state.proxy_initialized && (flags & (VIRGL_RENDERER_VENUS | VIRGL_RENDERER_RENDER_SERVER))) {
+       ret = proxy_renderer_init(&proxy_cbs, flags | VIRGL_RENDERER_NO_VIRGL);
+       if (ret) {
+          virgl_error("failed to initialize venus renderer");
+diff --git a/src/vrend/vrend_metal.h b/src/vrend/vrend_metal.h
+index 154eae5..7956b45 100644
+--- a/src/vrend/vrend_metal.h
++++ b/src/vrend/vrend_metal.h
+@@ -30,5 +30,6 @@ bool virgl_metal_create_texture_from_heap(MTLHeap_id heap,
+                                           MTLTexture_id *tex);
+ 
+ void virgl_metal_release_texture(MTLTexture_id tex);
++uint64_t virgl_metal_publish_texture(MTLTexture_id tex, bool opaque);
+ 
+ #endif
+diff --git a/src/vrend/vrend_metal.m b/src/vrend/vrend_metal.m
+index 547d088..1f355cb 100644
+--- a/src/vrend/vrend_metal.m
++++ b/src/vrend/vrend_metal.m
+@@ -10,6 +10,8 @@
+ #include "pipe/p_state.h"
+ #include "util/u_math.h"
+ #include <Metal/Metal.h>
++#include <IOSurface/IOSurface.h>
++#include "vmia_surface_wire.h"
+ 
+ struct metal_format_conversion {
+    uint32_t virgl_format;
+@@ -99,9 +101,35 @@ bool virgl_metal_create_texture(MTLDevice_id device,
+    id<MTLDevice> mtl_device = (id<MTLDevice>)device;
+    MTLTextureDescriptor *descriptor = new_descriptor(desc);
+    if (descriptor) {
+-      *tex = [mtl_device newTextureWithDescriptor:descriptor];
++      if (getenv("VMIA_IOSURFACE")) {
++         @autoreleasepool {
++            *tex = nil;
++            if (descriptor.pixelFormat == MTLPixelFormatBGRA8Unorm) {
++               if (!mtl_device)
++                  mtl_device = MTLCreateSystemDefaultDevice();
++               size_t stride = IOSurfaceAlignProperty(kIOSurfaceBytesPerRow, desc->width * 4u);
++               IOSurfaceRef surface = IOSurfaceCreate((CFDictionaryRef)@{
++                  (NSString *)kIOSurfaceWidth: @(desc->width),
++                  (NSString *)kIOSurfaceHeight: @(desc->height),
++                  (NSString *)kIOSurfaceBytesPerElement: @4,
++                  (NSString *)kIOSurfaceBytesPerRow: @(stride),
++                  (NSString *)kIOSurfaceAllocSize: @(IOSurfaceAlignProperty(kIOSurfaceAllocSize, stride * desc->height)),
++                  (NSString *)kIOSurfacePixelFormat: @((uint32_t)'BGRA')
++               });
++               if (surface) {
++                  descriptor.storageMode = MTLStorageModeShared;
++                  descriptor.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget |
++                                     MTLTextureUsagePixelFormatView;
++                  *tex = [mtl_device newTextureWithDescriptor:descriptor iosurface:surface plane:0];
++                  CFRelease(surface);
++               }
++            }
++         }
++      } else {
++         *tex = [mtl_device newTextureWithDescriptor:descriptor];
++      }
+       [descriptor release];
+-      return true;
++      return !!*tex;
+    }
+ 
+    return false;
+@@ -147,3 +175,55 @@ void virgl_metal_release_texture(MTLTexture_id tex)
+ 
+    [mtl_texture release];
+ }
++
++uint64_t virgl_metal_publish_texture(MTLTexture_id tex, bool opaque)
++{
++   IOSurfaceRef surface = [(id<MTLTexture>)tex iosurface];
++   if (!surface)
++      return 0;
++   static mach_port_t destination;
++   if (!destination) {
++      mach_port_array_t ports;
++      mach_msg_type_number_t count;
++      if (mach_ports_lookup(mach_task_self(), &ports, &count) != KERN_SUCCESS)
++         return 0;
++      if (count > VMIA_SURFACE_PORT_SLOT)
++         destination = ports[VMIA_SURFACE_PORT_SLOT];
++      for (mach_msg_type_number_t i = 0; i < count; ++i)
++         if (i != VMIA_SURFACE_PORT_SLOT && MACH_PORT_VALID(ports[i]))
++            mach_port_deallocate(mach_task_self(), ports[i]);
++      vm_deallocate(mach_task_self(), (vm_address_t)ports, count * sizeof(*ports));
++      if (!MACH_PORT_VALID(destination))
++         return 0;
++   }
++
++   mach_port_t port = IOSurfaceCreateMachPort(surface);
++   if (!MACH_PORT_VALID(port))
++      return 0;
++
++   uint64_t token;
++   do { arc4random_buf(&token, sizeof(token)); } while (!token);
++   VmiaSurfaceMessage message = {
++      .header = {
++         .msgh_bits = MACH_MSGH_BITS_COMPLEX | MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, 0),
++         .msgh_size = sizeof(message),
++         .msgh_remote_port = destination,
++         .msgh_id = VMIA_SURFACE_MESSAGE
++      },
++      .body.msgh_descriptor_count = 1,
++      .surface = {
++         .name = port,
++         .disposition = MACH_MSG_TYPE_MOVE_SEND,
++         .type = MACH_MSG_PORT_DESCRIPTOR
++      },
++      .token_high = token >> 32,
++      .token_low = token,
++      .opaque = opaque
++   };
++   if (mach_msg(&message.header, MACH_SEND_MSG | MACH_SEND_TIMEOUT, sizeof(message), 0,
++                MACH_PORT_NULL, 0, MACH_PORT_NULL) != KERN_SUCCESS) {
++      mach_port_deallocate(mach_task_self(), port);
++      return 0;
++   }
++   return token;
++}
+diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
+index b367f0a..797e04f 100644
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -8727,7 +8727,7 @@ static void vrend_resource_metal_init(UNUSED struct vrend_resource *gr, UNUSED u
+ 
+ fail:
+    if (tex)
+-      virgl_metal_release_texture(gr->metal_texture);
++      virgl_metal_release_texture(tex);
+    gr->metal_texture = NULL;
+ #endif
+ }
+diff --git a/src/vrend/vrend_winsys.c b/src/vrend/vrend_winsys.c
+index d4c9b9e..dfdfcc3 100644
+--- a/src/vrend/vrend_winsys.c
++++ b/src/vrend/vrend_winsys.c
+@@ -76,6 +76,12 @@ int vrend_winsys_init(uint32_t flags, int preferred_fd)
+       }
+ 
+       use_context = CONTEXT_EGL;
++#elif defined(__APPLE__) && defined(HAVE_EPOXY_EGL_H)
++      (void)preferred_fd;
++      egl = virgl_egl_init(EGL_DEFAULT_DISPLAY, true, true);
++      if (!egl)
++         return -1;
++      use_context = CONTEXT_EGL;
+ #else
+       (void)preferred_fd;
+       virgl_error("EGL is not supported on this platform\n");
+diff --git a/src/vrend/vrend_winsys_egl.c b/src/vrend/vrend_winsys_egl.c
+index 5a158db..8ca18f4 100644
+--- a/src/vrend/vrend_winsys_egl.c
++++ b/src/vrend/vrend_winsys_egl.c
+@@ -49,6 +49,18 @@
+ 
+ #include "virglrenderer.h"
+ #include "vrend_winsys.h"
++
++#ifdef __APPLE__
++#define EGL_PLATFORM_ANGLE_ANGLE 0x3202
++#define EGL_PLATFORM_ANGLE_TYPE_ANGLE 0x3203
++#define EGL_PLATFORM_ANGLE_TYPE_METAL_ANGLE 0x3489
++#ifndef EGL_METAL_DEVICE_ANGLE
++#define EGL_METAL_DEVICE_ANGLE 0x34A6
++#endif
++#ifndef EGL_METAL_TEXTURE_ANGLE
++#define EGL_METAL_TEXTURE_ANGLE 0x34A7
++#endif
++#endif
+ #include "vrend_winsys_egl.h"
+ #include "virgl_hw.h"
+ #ifdef ENABLE_GBM
+@@ -301,6 +313,8 @@ static bool virgl_egl_get_display(struct virgl_egl *egl)
+ }
+ #endif /* ENABLE_GBM_ALLOCATION */
+ 
++static void virgl_egl_metal_init(struct virgl_egl *egl);
++
+ #ifdef ENABLE_GBM
+ struct virgl_egl *virgl_egl_init(struct virgl_gbm *gbm, bool surfaceless, bool gles)
+ #else
+@@ -357,6 +371,12 @@ struct virgl_egl *virgl_egl_init(EGLNativeDisplayType display_id, bool surfacele
+    if (has_egl_base) {
+       if (!has_bit(egl->extension_bits, EGL_EXT_PLATFORM_BASE))
+          goto fail;
++#ifdef __APPLE__
++      const EGLint metal_attribs[] = { EGL_PLATFORM_ANGLE_TYPE_ANGLE,
++                                      EGL_PLATFORM_ANGLE_TYPE_METAL_ANGLE, EGL_NONE };
++      egl->egl_display = egl->funcs.eglGetPlatformDisplay(EGL_PLATFORM_ANGLE_ANGLE,
++                                                          NULL, metal_attribs);
++#else
+       if (surfaceless) {
+          egl->egl_display = egl->funcs.eglGetPlatformDisplay(EGL_PLATFORM_SURFACELESS_MESA,
+                                                              (void *)EGL_DEFAULT_DISPLAY, NULL);
+@@ -365,6 +385,7 @@ struct virgl_egl *virgl_egl_init(EGLNativeDisplayType display_id, bool surfacele
+       else
+          egl->egl_display = egl->funcs.eglGetPlatformDisplay(EGL_PLATFORM_GBM_KHR,
+                                                              egl->gbm->device, NULL);
++#endif
+ #endif
+    } else {
+ #ifdef ENABLE_GBM
+@@ -429,6 +450,11 @@ struct virgl_egl *virgl_egl_init(EGLNativeDisplayType display_id, bool surfacele
+ 
+    eglMakeCurrent(egl->egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE,
+                   egl->egl_ctx);
++#ifdef __APPLE__
++   fprintf(stderr, "vmia GPU host renderer: %s\n", glGetString(GL_RENDERER));
++   if (getenv("VMIA_IOSURFACE"))
++      virgl_egl_metal_init(egl);
++#endif
+ 
+    if (virgl_egl_supports_fences(egl)) {
+       egl->signaled_fence = eglCreateSyncKHR(egl->egl_display,
+diff --git a/vtest/meson.build b/vtest/meson.build
+index c2bd278..8e8d3cf 100644
+--- a/vtest/meson.build
++++ b/vtest/meson.build
+@@ -66,11 +66,16 @@ virgl_test_server_sources = [
+    'vtest_main.c',
+ ]
+ 
++virgl_test_server_deps = [libvirglrenderer_dep, gallium_dep]
++if host_machine.system() == 'darwin'
++   virgl_test_server_deps += dependency('appleframeworks', modules: ['Foundation', 'CoreFoundation', 'IOSurface'])
++endif
++
+ virgl_test_server = executable(
+    'virgl_test_server',
+    virgl_test_server_sources,
+    link_with: [libvtest],
+-   dependencies : [libvirglrenderer_dep, gallium_dep],
++   dependencies : virgl_test_server_deps,
+    install : true
+ )
+ 
+diff --git a/vtest/vtest.h b/vtest/vtest.h
+index b2708a2..ebc3d66 100644
+--- a/vtest/vtest.h
++++ b/vtest/vtest.h
+@@ -64,6 +64,7 @@ int vtest_create_resource2(uint32_t length_dw);
+ int vtest_resource_unref(uint32_t length_dw);
+ int vtest_submit_cmd(uint32_t length_dw);
+ 
++int vtest_present_native(uint32_t length_dw);
+ int vtest_transfer_get(uint32_t length_dw);
+ int vtest_transfer_get_nop(uint32_t length_dw);
+ int vtest_transfer_get2(uint32_t length_dw);
+diff --git a/vtest/vtest_renderer.c b/vtest/vtest_renderer.c
+index ba4feb1..320b690 100644
+--- a/vtest/vtest_renderer.c
++++ b/vtest/vtest_renderer.c
+@@ -40,6 +40,9 @@
+ 
+ #include "virgl_context.h"
+ #include "virgl_fence.h"
++#ifdef __APPLE__
++#include "vrend/vrend_metal.h"
++#endif
+ 
+ #include <sys/uio.h>
+ #include <sys/socket.h>
+@@ -613,6 +616,8 @@ int vtest_init_renderer(bool multi_clients,
+ 
+    ctx_flags |= VIRGL_RENDERER_THREAD_SYNC |
+                 VIRGL_RENDERER_USE_EXTERNAL_BLOB;
++   if (getenv("VMIA_IOSURFACE"))
++      ctx_flags |= VIRGL_RENDERER_NATIVE_SHARE_TEXTURE;
+    ret = virgl_renderer_init(&renderer, ctx_flags, &renderer_cbs);
+    if (ret) {
+       fprintf(stderr, "failed to initialise renderer.\n");
+@@ -895,6 +900,10 @@ int vtest_protocol_version(UNUSED uint32_t length_dw)
+ 
+    version = MIN2(version_buf[VCMD_PROTOCOL_VERSION_VERSION],
+                   VTEST_PROTOCOL_VERSION);
++#ifdef __APPLE__
++   /* Use shared resources without relying on Linux sync_file descriptors. */
++   version = MIN2(version, 2);
++#endif
+ 
+    /*
+     * We've deprecated protocol version 1. All of it's called sites are being
+@@ -1565,6 +1574,30 @@ static int vtest_transfer_decode_args2(struct vtest_context *ctx,
+    return 0;
+ }
+ 
++int vtest_present_native(uint32_t length_dw)
++{
++   struct vtest_context *ctx = vtest_get_current_context();
++   uint32_t handle, reply[2] = {0};
++   if (length_dw != 1 || ctx->input->read(ctx->input, &handle, sizeof(handle)) != sizeof(handle))
++      return -EINVAL;
++#ifdef __APPLE__
++   struct vtest_resource *res = util_hash_table_get(ctx->resource_table, intptr_to_pointer(handle));
++   if (res && (renderer.ctx_flags & VIRGL_RENDERER_NATIVE_SHARE_TEXTURE)) {
++      struct virgl_renderer_resource_info_ext info = {0};
++      virgl_renderer_resource_get_info_ext(res->res_id, &info);
++      if (info.native_handle && info.native_type == VIRGL_NATIVE_HANDLE_METAL_TEXTURE) {
++         /* The DRI swap waits for the VirGL fence before requesting this buffer. */
++         uint64_t token = virgl_metal_publish_texture(info.native_handle,
++                                  info.base.virgl_format == VIRGL_FORMAT_B8G8R8X8_UNORM);
++         reply[0] = token >> 32;
++         reply[1] = token;
++      }
++   }
++#endif
++   int ret = vtest_block_write(ctx->out_fd, reply, sizeof(reply));
++   return ret < 0 ? ret : 0;
++}
++
+ static int vtest_transfer_get_internal(struct vtest_context *ctx,
+                                        struct vtest_transfer_args *args,
+                                        uint32_t data_size,
+diff --git a/vtest/vtest_server.c b/vtest/vtest_server.c
+index 64a29e1..2f4c612 100644
+--- a/vtest/vtest_server.c
++++ b/vtest/vtest_server.c
+@@ -48,6 +48,9 @@
+ #include "virglrenderer.h"
+ #include "vtest_server.h"
+ #include "virgl_util.h"
++#ifdef __APPLE__
++#include "vmia_surface_wire.h"
++#endif
+ #ifdef HAVE_SYS_SELECT_H
+ #include <sys/select.h>
+ #endif
+@@ -730,6 +733,9 @@ static const struct vtest_command {
+    HANDLER(DRM_SYNC_TRANSFER,           drm_sync_transfer,         true   ),
+ #endif /* ENABLE_DRM */
+    HANDLER(RESOURCE_EXPORT_FD,          resource_export_fd,        true   ),
++#ifdef __APPLE__
++   [VMIA_VTEST_PRESENT] = { "VMIA_PRESENT", vtest_present_native, true },
++#endif
+ };
+ 
+ static int vtest_client_dispatch_commands(struct vtest_client *client)
+diff --git a/vtest/vtest_shm.c b/vtest/vtest_shm.c
+index efaad8a..0d7ce8e 100644
+--- a/vtest/vtest_shm.c
++++ b/vtest/vtest_shm.c
+@@ -37,6 +37,19 @@ static int memfd_create(const char *name, unsigned int flags)
+ {
+ #ifdef __NR_memfd_create
+     return syscall(__NR_memfd_create, name, flags);
++#elif defined(__APPLE__)
++    (void)name;
++    (void)flags;
++    /* The Linux guest imports regular file descriptors passed over the socket. */
++    char path[] = "/tmp/vmia-vtest.XXXXXX";
++    int fd = mkstemp(path);
++    if (fd >= 0 && (unlink(path) < 0 || fcntl(fd, F_SETFD, FD_CLOEXEC) < 0)) {
++        int error = errno;
++        close(fd);
++        errno = error;
++        return -1;
++    }
++    return fd;
+ #else
+     (void)name;
+     (void)flags;

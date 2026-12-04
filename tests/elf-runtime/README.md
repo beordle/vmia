@@ -2,6 +2,84 @@
 
 测试覆盖普通用户权限下的 Linux ELF 加载、Linux ABI、同架构指令改写和宿主进程隔离。用例放在这里，临时编译产物和测试报告放在工作目录里。
 
+## macOS x64 Alpine Wine
+
+使用当前源码构建 macOS 启动器，准备 `elfrun-x64` CrossOver bottle 和带 Wine 的 `alpine-x64` rootfs。测试通过 `vmia run --platform linux/amd64` 启动客体，首次调用用 `ZIG` 指定的编译器构建 x64 worker。
+
+```sh
+sh runtime/macos/build_cli.sh work/vmia
+ZIG="$zig" python3 tests/elf-runtime/macos_x64_wine.py work/vmia ~/.vmia/images/alpine-x64 --check proc
+ZIG="$zig" python3 tests/elf-runtime/macos_x64_wine.py work/vmia ~/.vmia/images/alpine-x64 --check exec
+ZIG="$zig" python3 tests/elf-runtime/macos_x64_wine.py work/vmia ~/.vmia/images/alpine-x64 --check cmd
+```
+
+`proc` 检查链接读取、路径规范化、跟随链接的文件类型和 Wine 版本。`exec` 从同一个 rootfs 连续换入动态 ELF，并检查 PID、含空格的参数和环境变量。`cmd` 检查输入程序是 x86-64 PE32+，再要求原版 `cmd.exe /c ver` 成功输出 Windows 版本。当前 Wine preloader 可以换入并加载 ELF 段。内层 Wine 分配 `0x7ffe0000` 时收到 `EEXIST`，因为外层 CrossOver 已映射该地址。
+
+## 两进程四线程会话基线
+
+`process.session-tree` 先 `fork`，再在父子进程各启动一个 pthread。父进程在收到两边的线程就绪确认后输出两个 guest PID 和线程数。用例检查四个线程的 TLS、父子继承的文件偏移、`pread` 对共享偏移的影响、`dup` 的独立 `CLOEXEC` 位、管道消息只读一次、同一内存对象在不同地址的共享写入，以及使用原 child PID 回收退出状态。就绪输出用于测试协调，进程和线程的快照停点由将来的会话恢复入口提供。
+
+```sh
+python3 tests/elf-runtime/suite.py --backend linux-native --case process.session-tree --repeat 5
+```
+
+Apple Silicon macOS 可从仓库根目录为 ARM64 shadow worker 构建固定地址 ELF，并通过已有 standalone 启动链运行同一夹具。`$zig` 和 `$mac_elfrun` 指向对应工具。
+
+```sh
+fixture_root=$(mktemp -d /private/tmp/vmia-session-baseline.XXXXXX)
+printf ABCDE >"$fixture_root/sequence"
+"$zig" cc -target aarch64-linux-musl -O2 -Wall -Wextra -Werror -static -no-pie -pthread \
+  -Wl,-z,max-page-size=16384 tests/elf-runtime/fixtures/session_process_tree.c \
+  -o "$fixture_root/session-process-tree"
+ELFRUN_FIXED_NATIVE=1 "$mac_elfrun" run --rootfs "$fixture_root" \
+  /session-process-tree /sequence
+```
+
+VMIA Linux standalone 在 ARM64 和 x86-64 的普通执行都通过。将夹具打包为 `/session-process-tree`，在隔离的 VMIA_HOME 下创建 `home/sequence` 并写入 `ABCDE`，然后运行 `vmia shell /session-process-tree /root/sequence`。Windows x86-64 将同一 ELF 和五字节数据分别打包为 `/session-process-tree` 和 `/sequence`，运行 `vmia.exe shell /session-process-tree /sequence`。这样实际测试的是归档文件继承，Windows 验证使用 CrossOver。
+
+原生 ARM64 Linux 和 macOS ARM64 shadow 固定地址 ELF 路径也通过。macOS 独立静态 PIE 路径仍在 `fork` 返回 `EBUSY`。跨 worker 的会话恢复验收见[架构整改文档](../../runtime/ARCHITECTURE_REMEDIATION.md#9-验收与发布门槛)。
+
+### Linux 本地会话快照
+
+同一夹具也可以在 Linux 运行时跑磁盘快照。保存时四个线程协作到达 `VMIA_CHECKPOINT_SYSCALL`。保存命令成功返回后，测试确认旧 worker 和线程均已退出。恢复到新 worker 后，原 guest PID、TID、父进程身份和 TLS 继续有效。测试还核对共享文件偏移、FD 标志、共享内存以及快照前排队的管道消息只被读一次。
+
+```sh
+python3 tests/elf-runtime/linux_session_checkpoint.py "$LINUX_TEMPLATE"
+```
+
+测试用占用目标路径和不支持的 FD 验证保存失败后原会话能继续，再破坏第二个 worker 的记录来验证恢复失败发生在统一放行之前。首版支持协作停点、私有匿名映射、会话 memfd 共享映射、内部管道、已验证的只读持久层文件和重新绑定的标准流。会话装页当前是全量读取。旧单进程入口仍支持按需和全量模式。
+
+## 文件删除和重命名回归
+
+用同一份 C 断言检查尾斜杠、`..` 路径分段、`RENAME_NOREPLACE` 和 `O_PATH | O_NOFOLLOW` 符号链接描述符。测试覆盖包内、持久层、`/tmp` 和 `/dev/shm`，并验证链接删除及复用路径后，描述符仍引用原来的链接。内存文件系统的用例还检查普通打开、写入和截断，以及元数据查询、创建目录、删除和重命名如何处理目录链接和最终路径段。重命名用例覆盖跨挂载点以及类型冲突，并验证操作失败时两侧条目及链接目标都保留。将 `arch` 设为 `aarch64` 或 `x86_64`，并使用对应架构的 Alpine tar 和 VMIA 模板。
+
+```sh
+"$zig" cc -target "$arch-linux-musl" -O2 -fPIE -pie tests/elf-runtime/fixtures/vfs_mutations.c -o "$elf"
+python3 tests/elf-runtime/vfs_mutations.py check "$elf" --native
+python3 tests/elf-runtime/vfs_mutations.py fixture "$alpine_tar" "$elf" "$fixture_tar"
+vmia compile --template "$template" --rootfs "$fixture_tar" -o "$executable"
+python3 tests/elf-runtime/vfs_mutations.py check "$executable"
+```
+
+在同架构 Linux 上运行 `--native` 对照。通过 CrossOver 运行 Windows 可执行文件时，用 `--crossover-wine "$wine" --crossover-bottle "$bottle"`。
+
+`check --links` 单独运行同一组链接创建断言，覆盖两个挂载点、符号链接原始目标、`AT_SYMLINK_FOLLOW`、目录描述符、inode 和链接计数。在 macOS 上，把夹具放进测试 Alpine 目录后运行 `vfs_mutations.py check "$macos_vmia" --macos-rootfs "$rootfs" --links`。
+
+完整套件在 `/tmp`、`/dev/shm` 和持久目录检查 `RENAME_EXCHANGE`，覆盖符号链接、非空目录、打开的描述符、目录枚举和失败时的条目保留。Windows VMIA 管理的持久层将两项绑定写入同一份命名表，再原子发布命名表。VMIA 的路径查找和枚举使用这份表，宿主工具看到的是底层文件名。
+
+Windows 并发回归让两个独立进程共用同一个 `VMIA_HOME`，先交换有共同名字的两对条目，再并发交换父目录及其子项。父子用例用两轮受控顺序覆盖两种结果，并在后续并发轮次中交替按路径和相对已打开的 dirfd 交换子项。两个 worker 都核对交换前打开的 dirfd 和交换后的目录 inode，重启后再次检查目录项和内容。
+
+两种重叠场景都有中断回归。测试模板在命名表发布前后终止第一个写者，已运行的第二个进程继续交换。父子用例要求存活进程用预先打开的 dirfd 直接交换子项。发布前退出时，父目录保留原名。发布后退出时，父目录保留交换后的名字。两种情况下，子项交换都必须落在原来打开的目录，重启后再次核对父子目录项和文件内容。
+
+```sh
+sh runtime/windows/build_x86_64_shadow.sh "$build" --zig "$zig" --desktop-template --engine-test
+vmia compile --template "$build/vmia-template.exe" --rootfs "$fixture_tar" -o "$build/vfs.exe"
+vmia compile --template "$build/vmia-template-engine-test.exe" --rootfs "$fixture_tar" -o "$build/vfs-engine-test.exe"
+python3 tests/elf-runtime/vfs_mutations.py windows-exchange "$build/vfs.exe" --engine-test "$build/vfs-engine-test.exe"
+```
+
+这里的 `$fixture_tar` 使用上面同一个 x86-64 夹具。在 CrossOver 下运行时，附加同样的 `--crossover-wine` 和 `--crossover-bottle` 参数。
+
 ## 从 gVisor 和 LiteBox 借什么
 
 - **gVisor 的 Linux ABI 对照。** 同一个用例先在同架构的原生 Linux 上运行，再在各宿主的运行时上执行。比较退出码、输出字节、返回值和 `errno`，也检查失败调用有没有改变状态。页大小和内核版本跟测试结果一起记录。优先借鉴 `mmap`、`execve`、信号和 `futex` 的用例语义，再选取项目当前能跑的小用例。 [gVisor syscall suite](https://github.com/google/gvisor/blob/5b3efba64e90f2845228f40020347220c527f9e8/test/syscalls/README.md) · [gVisor mmap 用例](https://github.com/google/gvisor/blob/5b3efba64e90f2845228f40020347220c527f9e8/test/syscalls/linux/mmap.cc)
@@ -177,6 +255,8 @@ python tests/elf-runtime/suite.py --backend windows-runtime --windows-dir work/w
 在 macOS 上给测试入口传入 `--crossover-wine` 和 `--crossover-bottle`，即可运行同一批 Windows 执行引擎用例。构建时加 `--engine-test`，bottle 保留映射到宿主根目录的 `Z:` 盘。AppContainer 隔离用例由普通 launcher 在 Windows 上执行。
 
 `--case loader.vdso` 可以单独跑 vDSO。`--vdso-elf` 可将同一个预编译的 ELF 用于 macOS worker 和 Linux 对照，报告会记录其 SHA-256。
+
+`--case fd.proc-reopen` 检查 `/proc/self/fd/N` 重开的权限、独立偏移、共享映射和跨进程 `SCM_RIGHTS`。Windows 默认套件用 `vmia-fd-test.exe` 走独立 VMIA 的桌面启动路径，这个构建的 rootfs 内置同一份测试 ELF。原生 Linux 可以直接编译同一份源码，也可以在 x86-64 上用 `--proc-fd-reopen-elf work/windows-runtime/proc_fd_reopen_x86_64.elf` 运行 Windows 构建生成的同一个 ELF，再比对报告里的 SHA-256。
 
 用 `--case net.tcp-http` 跑原始 socket ABI。Mac 和 Linux 可以用 `--tcp-elf` 复用同一个预编译 ELF。加上各架构的 `node.http-*` 用例可跑原版 Node，需要装有 Node 的对应 Alpine rootfs，Windows 构建需要 `--nodejs`。测试会为 macOS worker 签入网络权限，并给 Windows launcher 传入 `--network`。
 

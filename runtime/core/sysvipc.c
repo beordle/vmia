@@ -670,8 +670,9 @@ static int64_t do_shmdt(const KernelSysvIpcHost *host, uint64_t addr) {
     if (idx < 0) return -LINUX_EINVAL;
     int slot = g_attaches[idx].slot;
     uint64_t size = g_attaches[idx].size;
+    int error = host->map_remove(addr, size);
+    if (error) return error;
     g_attaches[idx].active = 0;
-    host->map_remove(addr, size);
     munmap((void *)(uintptr_t)addr, (size_t)size);
     arena_lock();
     if (slot >= 0 && slot < SYSV_MAX_SHM && g_arena->shm[slot].in_use) {

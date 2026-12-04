@@ -412,6 +412,10 @@ static int can_watch_resource(KernelEpollRegistry *reg, GuestFdResource res) {
 static void snapshot_edge_gens(GuestFdResource res, uint64_t *gen_rd, uint64_t *gen_wr) {
     *gen_rd = 0;
     *gen_wr = 0;
+    if (res.kind == GUEST_FILE_KERNEL && res.ops && res.ops->poll_generations) {
+        res.ops->poll_generations(res.metadata, gen_rd, gen_wr);
+        return;
+    }
     if (res.kind == GUEST_FILE_KERNEL && res.ops && res.ops->wait_queue) {
         KernelWaiterQueue *rd = res.ops->wait_queue(res.metadata, 0);
         KernelWaiterQueue *wr = res.ops->wait_queue(res.metadata, 1);
@@ -698,15 +702,19 @@ int64_t kernel_epoll_wait(KernelEpollRegistry *reg, int epfd, GuestFdEvent *even
             size_t total_pfds = 1 + host_sock_count;
             WSAPOLLFD *pfds = total_pfds <= 65 ? stack_pfds : calloc(total_pfds, sizeof(*pfds));
             if (pfds) {
+                int handshake_ms = -1;
                 pfds[0] = (WSAPOLLFD){.fd = reg->self_wake_sock, .events = POLLRDNORM, .revents = 0};
                 size_t k = 1;
                 for (EpollWatch *w = ep->watches; w && k < total_pfds; w = w->next) {
                     if (!w->armed) continue;
                     uintptr_t sock = 0;
-                    if (reg->host_poll.is_host_socket(*guest_file_resource(w->file), &sock)) {
+                    GuestFdResource resource = *guest_file_resource(w->file);
+                    if (reg->host_poll.is_host_socket(resource, &sock)) {
+                        short handshake = reg->host_poll.socket_connect_wait ?
+                            reg->host_poll.socket_connect_wait(resource, &handshake_ms) : 0;
                         pfds[k++] = (WSAPOLLFD){
                             .fd = (SOCKET)sock,
-                            .events = linux_to_wsapoll_events(w->event.flags),
+                            .events = handshake ? handshake : linux_to_wsapoll_events(w->event.flags),
                             .revents = 0,
                         };
                     }
@@ -721,6 +729,7 @@ int64_t kernel_epoll_wait(KernelEpollRegistry *reg, int epfd, GuestFdEvent *even
                     }
                 }
                 if (has_other_native && (wait_ms < 0 || wait_ms > 5)) wait_ms = 5;
+                if (handshake_ms >= 0 && (wait_ms < 0 || handshake_ms < wait_ms)) wait_ms = handshake_ms;
 
                 if (reg->hooks.unlock_before_sleep) reg->hooks.unlock_before_sleep(reg->hooks.ctx);
                 WSAPoll(pfds, (ULONG)k, wait_ms);
@@ -857,6 +866,7 @@ int64_t kernel_poll_fds(KernelEpollRegistry *reg, GuestPollFd *fds, size_t count
             size_t total_pfds = 1 + host_sock_count;
             WSAPOLLFD *pfds = total_pfds <= 65 ? stack_pfds : calloc(total_pfds, sizeof(*pfds));
             if (pfds) {
+                int handshake_ms = -1;
                 pfds[0] = (WSAPOLLFD){.fd = reg->self_wake_sock, .events = POLLRDNORM, .revents = 0};
                 size_t k = 1;
                 for (size_t i = 0; i < count && k < total_pfds; ++i) {
@@ -864,9 +874,11 @@ int64_t kernel_poll_fds(KernelEpollRegistry *reg, GuestPollFd *fds, size_t count
                     const GuestFdResource *res = guest_fd_get(reg->files, fds[i].fd);
                     uintptr_t sock = 0;
                     if (res && reg->host_poll.is_host_socket(*res, &sock)) {
+                        short handshake = reg->host_poll.socket_connect_wait ?
+                            reg->host_poll.socket_connect_wait(*res, &handshake_ms) : 0;
                         pfds[k++] = (WSAPOLLFD){
                             .fd = (SOCKET)sock,
-                            .events = linux_to_wsapoll_events(fds[i].events),
+                            .events = handshake ? handshake : linux_to_wsapoll_events(fds[i].events),
                             .revents = 0,
                         };
                     }
@@ -881,6 +893,7 @@ int64_t kernel_poll_fds(KernelEpollRegistry *reg, GuestPollFd *fds, size_t count
                     }
                 }
                 if (has_other_native && (wait_ms < 0 || wait_ms > 5)) wait_ms = 5;
+                if (handshake_ms >= 0 && (wait_ms < 0 || handshake_ms < wait_ms)) wait_ms = handshake_ms;
                 if (reg->hooks.unlock_before_sleep) reg->hooks.unlock_before_sleep(reg->hooks.ctx);
                 WSAPoll(pfds, (ULONG)k, wait_ms);
                 if (pfds[0].revents & (POLLRDNORM | POLLIN)) win_drain_self_wake(reg);

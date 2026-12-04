@@ -1,10 +1,14 @@
 #include "unix_message.h"
 #include "darwin_guest.h"
 #include "ipc.h"
+#include "../core/errno_map.h"
 #include "../core/file_io.h"
+#include "../core/vfs.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -17,8 +21,7 @@ enum {
     MAX_IOV = 1024,
 };
 
-typedef struct { uint64_t length; int32_t level, type; } LinuxControl;
-_Static_assert(sizeof(GuestSocketMessage) == 56 && sizeof(LinuxControl) == 16, "Linux socket ABI");
+typedef GuestSocketControl LinuxControl;
 
 typedef struct {
     int native[IPC_FD_LIMIT];
@@ -28,6 +31,74 @@ typedef struct {
 
 static int accessible(const GuestSockets *sockets, uint64_t address, size_t size, unsigned access) {
     return guest_memory_prefix(sockets->memory, (GuestAddress){address}, size, access) == size;
+}
+
+static int64_t snapshot_read(void *handle, void *buf, size_t size, unsigned flags) {
+    (void)flags;
+    ssize_t result = read((int)(intptr_t)handle, buf, size);
+    return result < 0 ? -darwin_linux_errno(errno) : result;
+}
+
+static int64_t snapshot_pread(void *handle, void *buf, size_t size, int64_t offset) {
+    ssize_t result = pread((int)(intptr_t)handle, buf, size, offset);
+    return result < 0 ? -darwin_linux_errno(errno) : result;
+}
+
+static int64_t snapshot_lseek(void *handle, int64_t offset, int whence) {
+    off_t result = lseek((int)(intptr_t)handle, offset, whence);
+    return result < 0 ? -darwin_linux_errno(errno) : result;
+}
+
+static int snapshot_get_flags(void *handle) {
+    int flags = fcntl((int)(intptr_t)handle, F_GETFL);
+    return flags < 0 ? -darwin_linux_errno(errno) : (flags & O_NONBLOCK) ? KOPEN_NONBLOCK : KOPEN_RDONLY;
+}
+
+static int snapshot_set_flags(void *handle, unsigned flags) {
+    int result = fcntl((int)(intptr_t)handle, F_SETFL, (flags & KOPEN_NONBLOCK) ? O_NONBLOCK : 0);
+    return result < 0 ? -darwin_linux_errno(errno) : 0;
+}
+
+static void snapshot_close(GuestFdResource resource) {
+    close((int)resource.handle);
+}
+
+static const KernelFileOps snapshot_ops = {
+    .read = snapshot_read, .pread = snapshot_pread, .lseek = snapshot_lseek,
+    .get_flags = snapshot_get_flags, .set_flags = snapshot_set_flags,
+};
+
+static int export_snapshot(const void *data, size_t size, int64_t offset, unsigned flags,
+                           GuestFdResource *backing) {
+    char path[PATH_MAX];
+    const char suffix[] = "vmia-snapshot.XXXXXX";
+    size_t prefix = confstr(_CS_DARWIN_USER_TEMP_DIR, path, sizeof(path));
+    if (!prefix || prefix > sizeof(path) - sizeof(suffix)) snprintf(path, sizeof(path), "/tmp/%s", suffix);
+    else memcpy(path + prefix - 1, suffix, sizeof(suffix));
+    int writer = mkstemp(path);
+    if (writer < 0) return -darwin_linux_errno(errno);
+    int reader_flags = O_RDONLY | O_CLOEXEC | O_NOFOLLOW;
+    if (flags & KOPEN_NONBLOCK) reader_flags |= O_NONBLOCK;
+    int reader = open(path, reader_flags);
+    int error = reader < 0 ? errno : 0;
+    if (unlink(path) && !error) error = errno;
+    const char *bytes = data;
+    while (!error && size) {
+        ssize_t written = write(writer, bytes, size);
+        if (written < 0 && errno == EINTR) continue;
+        if (written <= 0) { error = written < 0 ? errno : EIO; break; }
+        bytes += written;
+        size -= (size_t)written;
+    }
+    if (close(writer) && !error) error = errno;
+    if (!error && lseek(reader, offset, SEEK_SET) < 0) error = errno;
+    if (error) {
+        if (reader >= 0) close(reader);
+        return -darwin_linux_errno(error);
+    }
+    *backing = (GuestFdResource){.handle = (uintptr_t)reader, .metadata = (void *)(intptr_t)reader,
+                                .kind = GUEST_FILE_NATIVE, .close = snapshot_close, .ops = &snapshot_ops};
+    return 0;
 }
 
 static int read_rights(const GuestSockets *sockets, const GuestSocketMessage *msg, Rights *rights) {
@@ -52,11 +123,17 @@ static int read_rights(const GuestSockets *sockets, const GuestSocketMessage *ms
             GuestFileDescription *file = guest_fd_acquire(sockets->files, fd);
             if (!file) return -9;
             const GuestFdResource *resource = guest_file_resource(file);
-            rights->files[rights->count] = file;
+            size_t index = rights->count++;
+            rights->files[index] = file;
             if (resource->kind == GUEST_FILE_SOCKET) {
-                rights->native[rights->count++] = (int)guest_socket_handle(*resource);
+                rights->native[index] = (int)guest_socket_handle(*resource);
+            } else if (resource->kind == GUEST_FILE_KERNEL) {
+                uintptr_t native;
+                int error = kernel_vfs_export_blob(*resource, export_snapshot, &native);
+                if (error) return error;
+                rights->native[index] = (int)native;
             } else {
-                rights->native[rights->count++] = (int)resource->handle;
+                rights->native[index] = (int)resource->handle;
                 if (darwin_path_only(*resource) || (resource->kind != GUEST_FILE_NATIVE &&
                     resource->kind != GUEST_FILE_STREAM && resource->kind != GUEST_FILE_PTY_SLAVE)) return -95;
             }
@@ -131,13 +208,22 @@ static void publish_rights(const GuestSockets *sockets, GuestFdResource socket,
 static ssize_t transfer(const GuestSockets *sockets, GuestFdResource resource, int writing, unsigned flags,
                         void *data, size_t size, Rights *rights, int *message_flags) {
     int fd = (int)guest_socket_handle(resource);
+    size_t send_count = rights->count;
+    if (writing && !size && send_count) {
+        int type;
+        socklen_t length = sizeof(type);
+        if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &length)) return -darwin_linux_errno(errno);
+        // Linux streams attach rights to the first data byte. Darwin would
+        // otherwise queue these rights and deliver them with the next send.
+        if (type == SOCK_STREAM) send_count = 0;
+    }
     int blocking = !(flags & LINUX_MSG_DONTWAIT) && !(guest_socket_fcntl(resource, 3, 0) & GUEST_EVENT_NONBLOCK);
     sockets->unlock();
     ssize_t result;
     int error = 0;
     int native_flags = (!writing && (flags & 2u)) ? MSG_PEEK : 0;
     for (;;) {
-        result = writing ? ipc_send_some(fd, data, size, rights->native, rights->count, 0) :
+        result = writing ? ipc_send_some(fd, data, size, rights->native, send_count, 0) :
                            ipc_receive_some(fd, data, size, rights->native, IPC_FD_LIMIT, &rights->count, native_flags, message_flags);
         if (result >= 0) break;
         error = errno;

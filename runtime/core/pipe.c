@@ -440,6 +440,16 @@ int64_t kernel_file_read(GuestFdResource resource, void *buf, size_t len, const 
     int64_t res = resource.ops->read(resource.metadata, buf, len, flags);
     if (res != -LINUX_EAGAIN || (flags & KOPEN_NONBLOCK)) return res;
 
+    if (resource.ops->wait_io && hooks) {
+        while (res == -LINUX_EAGAIN && !(flags & KOPEN_NONBLOCK)) {
+            int error = resource.ops->wait_io(resource.metadata, 0, len, hooks);
+            if (error) return error;
+            flags = (unsigned)resource.ops->get_flags(resource.metadata);
+            res = resource.ops->read(resource.metadata, buf, len, flags);
+        }
+        return res;
+    }
+
     KernelWaiterQueue *wq = resource.ops->wait_queue ? resource.ops->wait_queue(resource.metadata, 0) : NULL;
     if (!wq) return -LINUX_EAGAIN;
 
@@ -480,6 +490,16 @@ int64_t kernel_file_write(GuestFdResource resource, const void *buf, size_t len,
     unsigned flags = resource.ops->get_flags ? (unsigned)resource.ops->get_flags(resource.metadata) : 0;
     int64_t res = resource.ops->write(resource.metadata, buf, len, flags);
     if (res != -LINUX_EAGAIN || (flags & KOPEN_NONBLOCK)) return res;
+
+    if (resource.ops->wait_io && hooks) {
+        while (res == -LINUX_EAGAIN && !(flags & KOPEN_NONBLOCK)) {
+            int error = resource.ops->wait_io(resource.metadata, 1, len, hooks);
+            if (error) return error;
+            flags = (unsigned)resource.ops->get_flags(resource.metadata);
+            res = resource.ops->write(resource.metadata, buf, len, flags);
+        }
+        return res;
+    }
 
     KernelWaiterQueue *wq = resource.ops->wait_queue ? resource.ops->wait_queue(resource.metadata, 1) : NULL;
     if (!wq) return -LINUX_EAGAIN;

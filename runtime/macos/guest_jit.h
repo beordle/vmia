@@ -16,7 +16,7 @@ void guest_jit_enable_calls(GuestRegion text);
 void guest_jit_reset(void);
 int guest_jit_active(void);
 int guest_jit_backing_fd(int fd);
-int guest_jit_memfd(GuestFdTable *files, const GuestMemory *memory, uint64_t name, uint64_t flags);
+int guest_jit_memfd(GuestFdTable *files, const GuestMemory *memory, int broker, uint64_t name, uint64_t flags);
 int guest_jit_truncate(int fd, uint64_t length);
 int64_t guest_jit_map(GuestMemory *memory, int fd, const uint64_t args[6]);
 int guest_jit_overlaps(uint64_t start, uint64_t size);

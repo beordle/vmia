@@ -39,9 +39,14 @@ enum {
     KOPEN_SYNC_BIT  = 04000000u,
     KOPEN_SYNC      = 04010000u,
     KOPEN_PATH      = 010000000u,
+    KOPEN_PATH_STATUS = KOPEN_PATH | KOPEN_DIRECTORY | KOPEN_NOFOLLOW,
     KOPEN_TMPFILE_BIT = 020000000u,
     KOPEN_TMPFILE   = 020040000u,
 };
+
+static inline uint64_t kernel_open_request_flags(uint64_t flags) {
+    return flags & KOPEN_PATH ? flags & (KOPEN_PATH_STATUS | KOPEN_CLOEXEC) : flags;
+}
 
 // Linux x86-64 raw O_* bits that differ from Linux AArch64 / canonical KOPEN_*.
 enum {

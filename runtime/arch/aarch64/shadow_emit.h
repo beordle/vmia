@@ -93,7 +93,8 @@ extern void aarch64_shadow_trap_trampoline(void);
 
 // Host callbacks invoked by shadow_entry.S on cold misses, syscalls, and traps.
 uintptr_t aarch64_shadow_resolve_indirect(AArch64ThreadState *state, uint64_t guest_pc);
-uintptr_t aarch64_shadow_resolve_direct(AArch64ThreadState *state, uintptr_t patch_site, uint64_t guest_pc);
+uintptr_t aarch64_shadow_resolve_direct(AArch64ThreadState *state, uintptr_t patch_site,
+                                        uint64_t guest_pc, uintptr_t dispatch_site);
 uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *state, uint64_t next_pc);
 void aarch64_shadow_handle_trap(AArch64ThreadState *state, uint64_t guest_pc, uint64_t kind);
 

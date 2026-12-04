@@ -10,6 +10,7 @@ enum RootfsQuery {
     ROOTFS_MKDIR, ROOTFS_MKFIFO, ROOTFS_UNLINK, ROOTFS_RMDIR, ROOTFS_RENAME, ROOTFS_LINK, ROOTFS_SYMLINK, ROOTFS_READLINK, ROOTFS_CHMOD, ROOTFS_CHMOD_FD, ROOTFS_TIMES,
     ROOTFS_SOCKET_BIND, ROOTFS_SOCKET_CONNECT, ROOTFS_SOCKET_UNLINK, ROOTFS_SOCKET_NAME,
     ROOTFS_DEV_NULL, ROOTFS_DEV_URANDOM,
+    ROOTFS_MEMFD_CREATE, ROOTFS_MEMFD_REOPEN,
 };
 typedef struct LocalNamespace LocalNamespace;
 typedef struct InstanceJobs InstanceJobs;
@@ -25,6 +26,8 @@ typedef struct {
 typedef struct {
     RootfsMount mounts[ROOTFS_MOUNT_COUNT];
     char scratch[64];
+    char memfd_path[64];
+    int memfd_dir;
 } Rootfs;
 
 // A directory start is an owned FD tagged with the mount that supplied it.
@@ -54,6 +57,9 @@ int rootfs_open(const Rootfs *fs, const char *path, int *mount);
 int rootfs_query(const Rootfs *fs, enum RootfsQuery query, RootfsHandle start, const char *path,
                  RootfsHandle second, const char *other, int flags, mode_t mode, RootfsReply *reply, int *file);
 int rootfs_request_open(int channel, const char *path);
+int rootfs_request_memfd(int channel);
+int rootfs_reopen_memfd(int channel, int source, int flags);
+int rootfs_memfd(const Rootfs *fs, int source, int flags, int *file);
 int rootfs_request(int channel, enum RootfsQuery query, const char *path, RootfsReply *reply, int *file);
 int rootfs_at(int channel, enum RootfsQuery query, RootfsHandle start, const char *path,
               RootfsHandle second, const char *other, int flags, mode_t mode, RootfsReply *reply, int *file);

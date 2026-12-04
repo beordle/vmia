@@ -22,6 +22,8 @@ typedef struct {
     int (*poll_other)(GuestFdResource resource, uint32_t requested, uint32_t *out_mask);
     // Non-blocking poll for a host socket (fallback / immediate check).
     uint32_t (*poll_socket_now)(GuestFdResource resource, uint32_t requested);
+    // Host poll events and a deadline for a pending transport handshake.
+    short (*socket_connect_wait)(GuestFdResource resource, int *timeout_ms);
     // Returns 1 if resource can be added to epoll (0 = EPERM).
     int (*can_epoll)(GuestFdResource resource);
 } KernelHostPollOps;

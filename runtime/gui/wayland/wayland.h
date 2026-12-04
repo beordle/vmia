@@ -1,7 +1,7 @@
 #ifndef ELF_RUNTIME_WAYLAND_H
 #define ELF_RUNTIME_WAYLAND_H
 
-#include "display_hal.h"
+#include "../display_hal.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -13,6 +13,13 @@ typedef struct WaylandCompositor WaylandCompositor;
 // Calls into `hal` to create/update/destroy native windows; exposes `HostDisplayCallbacks`
 // that the HAL invokes from the UI thread to feed mouse/keyboard/resize/close events back.
 WaylandCompositor *wayland_compositor_create(const char *socket_path, const HostDisplayHal *hal);
+void wayland_compositor_set_resize_trace(WaylandCompositor *comp, HostResizeTrace trace);
+
+// Enable before entering the event loop. The session controller calls the
+// prepare and resume functions from a different thread.
+void wayland_compositor_enable_gpu_lifecycle(WaylandCompositor *comp);
+int wayland_compositor_prepare_gpu(WaylandCompositor *comp);
+int wayland_compositor_resume_gpu(WaylandCompositor *comp, uint64_t generation);
 
 // Fill `out` with thread-safe callbacks that push input/window events into `comp`.
 void wayland_compositor_callbacks(WaylandCompositor *comp, HostDisplayCallbacks *out);

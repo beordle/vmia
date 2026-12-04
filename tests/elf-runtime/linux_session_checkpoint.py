@@ -1,0 +1,165 @@
+#!/usr/bin/env python3
+"""Freeze and restore a Linux session with live pipe reads and futex waits."""
+
+import argparse
+from contextlib import contextmanager
+import os
+from pathlib import Path
+import re
+import selectors
+import signal
+import stat
+import struct
+import subprocess
+import tempfile
+import time
+
+from linux_checkpoint import bundle_fixture
+
+IDENTITIES = re.compile(rb'session checkpoint before parent=(\d+) child=(\d+) ptid=(\d+) ctid=(\d+)\n')
+RESULT = b'session baseline: TLS, shared offset, pipe, memory and wait passed\n'
+DIRECTORY = struct.Struct('<8s6I10Q')
+WORKER = struct.Struct('<QQIIII')
+
+
+def run(command, env, code=0):
+    result = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, env=env, timeout=25)
+    assert result.returncode == code, (command, result.returncode, result.stdout, result.stderr)
+    return result.stdout, result.stderr
+
+
+def child_pids(pid):
+    return [int(child) for child in Path(f'/proc/{pid}/task/{pid}/children').read_text().split()]
+
+
+@contextmanager
+def live_session(command, env):
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          env=env, start_new_session=True, bufsize=0) as process:
+        try:
+            yield process
+        finally:
+            if process.poll() is None:
+                for child in child_pids(process.pid):
+                    try:
+                        os.killpg(child, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                os.killpg(process.pid, signal.SIGKILL)
+                process.communicate()
+
+
+def wait_until(condition, what):
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        try:
+            if value := condition():
+                return value
+        except (FileNotFoundError, ValueError):
+            pass
+        time.sleep(0.01)
+    raise AssertionError(what)
+
+
+def blocked_workers(supervisor):
+    root, = child_pids(supervisor)
+    child, = child_pids(root)
+    parent_threads = set(map(int, os.listdir(f'/proc/{root}/task'))) - {root}
+    child_threads = set(map(int, os.listdir(f'/proc/{child}/task'))) - {child}
+    parent_thread, = parent_threads
+    child_thread, = child_threads
+    def channel(tid):
+        return Path(f'/proc/{tid}/wchan').read_text().strip()
+    if ('poll' in channel(child) and 'futex' in channel(child_thread) and 'futex' in channel(parent_thread)):
+        return {root, child, parent_thread, child_thread}
+    return None
+
+
+def check_restore(vmia, snap, env, old):
+    with live_session([vmia, 'restore', '--session', snap], env) as process:
+        tasks = wait_until(lambda: blocked_workers(process.pid), 'new workers did not resume their pipe and futex waits')
+        assert len(tasks) == 4 and not tasks & old, (old, tasks)
+        stdout, stderr = process.communicate(b'X', timeout=15)
+        assert process.returncode == 0 and stdout == RESULT and not stderr, (process.returncode, stdout, stderr)
+
+
+def checkpoint(vmia, snap, env, mode, failure=None):
+    with live_session([vmia, 'checkpoint', '--session', snap, '--', '/bin/probe', '/root/sequence', mode], env) as process:
+        with selectors.DefaultSelector() as ready:
+            ready.register(process.stdout, selectors.EVENT_READ)
+            assert ready.select(10), 'source did not publish the fixture identities'
+        intro = process.stdout.readline() + process.stdout.readline()
+        match = IDENTITIES.search(intro)
+        assert match, intro
+        old = set(map(int, match.groups()))
+        assert wait_until(lambda: blocked_workers(process.pid), 'source did not block in pipe and futex') == old
+        os.kill(process.pid, signal.SIGUSR2)
+        if failure:
+            with selectors.DefaultSelector() as ready:
+                ready.register(process.stderr, selectors.EVENT_READ)
+                assert ready.select(10), 'host freeze did not report the expected save error'
+            line = process.stderr.readline()
+            assert wait_until(lambda: blocked_workers(process.pid), 'original waits did not thaw') == old
+            stdout, stderr = process.communicate(b'X', timeout=15)
+            assert process.returncode == 0 and stdout == RESULT and failure in line + stderr, (stdout, line, stderr)
+            return line + stderr
+        process.wait(timeout=15)
+        stdout, stderr = process.communicate()
+        assert process.returncode == 0 and not stdout and not stderr, (process.returncode, stdout, stderr)
+        assert len(old) == 4 and not any(Path(f'/proc/{pid}').exists() for pid in old), old
+        return old
+
+
+def check(template, fixture, directory):
+    home = directory / 'state' / 'home'
+    home.mkdir(parents=True)
+    (home / 'sequence').write_bytes(b'ABCDE')
+    env = dict(os.environ, VMIA_HOME=str(home.parent))
+    vmia = bundle_fixture(template, fixture, directory, env)
+    output, errors = run([vmia, 'shell', '/bin/probe', '/root/sequence'], env)
+    assert output.endswith(RESULT) and not errors, (output, errors)
+    snapshot = directory / 'session'
+    old = checkpoint(vmia, snapshot, env, 'checkpoint')
+    assert stat.S_IMODE(snapshot.stat().st_mode) == 0o600
+    check_restore(vmia, snapshot, env, old)
+    check_restore(vmia, snapshot, env, old)
+
+    existing = directory / 'occupied'
+    existing.write_bytes(b'preserve me')
+    checkpoint(vmia, existing, env, 'save-fails', b'File exists')
+    assert existing.read_bytes() == b'preserve me' and not list(directory.glob('*.tmp.*'))
+
+    unsupported = directory / 'unsupported'
+    errors = checkpoint(vmia, unsupported, env, 'unsupported', b'file descriptor')
+    assert b' fd ' in errors and not unsupported.exists(), errors
+    assert not list(directory.glob('*.tmp.*'))
+
+    damaged = directory / 'bad-worker'
+    data = bytearray(snapshot.read_bytes())
+    assert DIRECTORY.unpack_from(data)[:2] == (b'VMIASES1', 2)
+    offset, *_ = WORKER.unpack_from(data, DIRECTORY.size + WORKER.size)
+    struct.pack_into('<Q', data, offset, 0)  # second worker fails preparation after the group is spawned
+    damaged.write_bytes(data)
+    output, errors = run([vmia, 'restore', '--session', damaged], dict(env, ELFRUN_TRACE='all'), code=125)
+    assert not output and b'[trace:' not in errors and b'restore guest' in errors and b'before guest entry' in errors, (
+        output, errors)
+    print('Linux session checkpoint: live pipe and futex waits resumed, shared data consumed once, save rollback, and zero guest entry on restore failure')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('template', type=Path)
+    parser.add_argument('--fixture', type=Path)
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory(prefix='vmia-session-') as root:
+        directory = Path(root)
+        fixture = args.fixture or directory / 'session-guest'
+        if not args.fixture:
+            source = Path(__file__).parent / 'fixtures' / 'session_process_tree.c'
+            subprocess.run([os.environ.get('CC', 'cc'), '-O2', '-static-pie', '-pthread',
+                            '-Wall', '-Wextra', '-Werror', source, '-o', fixture], check=True)
+        check(args.template.resolve(), fixture.resolve(), directory)
+
+
+if __name__ == '__main__':
+    main()
