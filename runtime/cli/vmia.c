@@ -3,6 +3,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <fts.h>
 #include <limits.h>
 #include <mach-o/dyld.h>
 #include <poll.h>
@@ -30,6 +31,7 @@
 #include "../perf/darwin/perf.h"
 #include "../perf/darwin/record.h"
 #include "../bundle/payload.h"
+#include "../bundle/windows_pack.h"
 #include "../gui/macos_gpu/renderer.h"
 
 #ifdef VMIA_EMBED_RUNTIME
@@ -482,6 +484,142 @@ static void ensure_macos_elfrun(char out[PATH_MAX]) {
 #endif
 }
 
+// Pack the files needed by the cross-architecture worker on this host.
+typedef struct {
+    char *guest_name;
+    char *host_real;
+    char *target;
+    uint64_t size;
+    uint64_t path_off;
+    uint64_t data_off;
+    int duplicate_of;
+} PackEntry;
+
+static int cmp_pack_entry(const void *a, const void *b) {
+    const PackEntry *pa = a, *pb = b;
+    return strcmp(pa->guest_name, pb->guest_name);
+}
+
+static int pack_rootfs_c(const char *root_dir, const char *archive_path) {
+    char root_real[PATH_MAX];
+    if (!realpath(root_dir, root_real)) return -1;
+    size_t root_len = strlen(root_real);
+
+    const char *folders[] = {"bin", "sbin", "lib", "usr/bin", "usr/sbin", "usr/lib", "usr/share", "etc"};
+    PackEntry *entries = NULL;
+    size_t count = 0, cap = 0;
+
+    for (size_t f = 0; f < sizeof(folders) / sizeof(folders[0]); ++f) {
+        char sub[PATH_MAX];
+        snprintf(sub, sizeof(sub), "%s/%s", root_real, folders[f]);
+        if (!path_is_dir(sub)) continue;
+        char *paths[] = {sub, NULL};
+        FTS *fts = fts_open(paths, FTS_PHYSICAL | FTS_NOCHDIR, NULL);
+        if (!fts) continue;
+        FTSENT *ent;
+        while ((ent = fts_read(fts)) != NULL) {
+            if (ent->fts_info != FTS_F && ent->fts_info != FTS_SL) continue;
+            char target[PATH_MAX], resolved[PATH_MAX];
+            size_t length;
+            int link = ent->fts_info == FTS_SL;
+            if (link) {
+                ssize_t size = readlink(ent->fts_path, target, sizeof(target) - 1);
+                if (size <= 0 || (size_t)size >= sizeof(target) - 1) continue;
+                target[size] = 0;
+                length = (size_t)size + 1;
+            } else {
+                if (!realpath(ent->fts_path, resolved) || strncmp(resolved, root_real, root_len) ||
+                    resolved[root_len] != '/') continue;
+                struct stat st;
+                if (stat(resolved, &st) || !S_ISREG(st.st_mode)) continue;
+                length = (size_t)st.st_size;
+            }
+            if (strncmp(ent->fts_path, root_real, root_len)) continue;
+
+            if (count == cap) {
+                cap = cap ? cap * 2 : 128;
+                entries = realloc(entries, cap * sizeof(*entries));
+                if (!entries) { fts_close(fts); return -1; }
+            }
+            entries[count++] = (PackEntry){
+                .guest_name = strdup(ent->fts_path + root_len),
+                .host_real = link ? NULL : strdup(resolved),
+                .target = link ? strdup(target) : NULL,
+                .size = length,
+                .duplicate_of = -1,
+            };
+        }
+        fts_close(fts);
+    }
+
+    qsort(entries, count, sizeof(*entries), cmp_pack_entry);
+
+    uint64_t strings_len = 0;
+    for (size_t i = 0; i < count; ++i) strings_len += strlen(entries[i].guest_name) + 1;
+    uint64_t path_cursor = 24 + 24 * (uint64_t)count;
+    uint64_t pool_end = path_cursor + strings_len;
+    uint64_t data_cursor = pool_end;
+
+    for (size_t i = 0; i < count; ++i) {
+        entries[i].path_off = path_cursor;
+        path_cursor += strlen(entries[i].guest_name) + 1;
+        int dup = -1;
+        for (size_t j = 0; j < i; ++j) {
+            if (entries[i].host_real && entries[j].host_real && entries[j].duplicate_of < 0 &&
+                strcmp(entries[j].host_real, entries[i].host_real) == 0) {
+                dup = (int)j;
+                break;
+            }
+        }
+        if (dup >= 0) {
+            entries[i].duplicate_of = dup;
+            entries[i].data_off = entries[dup].data_off;
+        } else {
+            entries[i].data_off = data_cursor;
+            data_cursor += entries[i].size;
+        }
+    }
+
+    FILE *out = fopen(archive_path, "wb");
+    if (!out) return -1;
+    fwrite(VM_WINDOWS_PACK_V2, 1, 8, out);
+    uint64_t hdr[2] = {(uint64_t)count, pool_end};
+    fwrite(hdr, sizeof(uint64_t), 2, out);
+    for (size_t i = 0; i < count; ++i) {
+        uint64_t rec[3] = {entries[i].path_off, entries[i].data_off,
+                           entries[i].size | (entries[i].target ? VM_WINDOWS_PACK_LINK : 0)};
+        fwrite(rec, sizeof(uint64_t), 3, out);
+    }
+    for (size_t i = 0; i < count; ++i)
+        fwrite(entries[i].guest_name, 1, strlen(entries[i].guest_name) + 1, out);
+
+    unsigned char buf[65536];
+    int err = 0;
+    for (size_t i = 0; i < count; ++i) {
+        if (entries[i].duplicate_of >= 0) continue;
+        if (entries[i].target) {
+            fwrite(entries[i].target, 1, (size_t)entries[i].size, out);
+            continue;
+        }
+        FILE *in = fopen(entries[i].host_real, "rb");
+        if (!in) { err = 1; break; }
+        size_t n;
+        while ((n = fread(buf, 1, sizeof(buf), in)) > 0) fwrite(buf, 1, n, out);
+        err = ferror(in);
+        fclose(in);
+        if (err) break;
+    }
+    if (ferror(out)) err = 1;
+    if (fclose(out) != 0) err = 1;
+    for (size_t i = 0; i < count; ++i) {
+        free(entries[i].guest_name);
+        free(entries[i].host_real);
+        free(entries[i].target);
+    }
+    free(entries);
+    return err ? -1 : 0;
+}
+
 static void append_sh_quoted(char *dst, size_t cap, const char *s) {
     size_t len = strlen(dst);
     if (len + 2 >= cap) return;
@@ -821,75 +959,148 @@ static void parse_volume(const char *vol, char host_out[PATH_MAX], char guest_ou
         die("volume host path is not an existing directory: %s", host);
 }
 
-static int run_macos_x64(const char *rootfs, int cmdc, char **cmdv,
-                         int envc, char **envv, const char *workdir) {
-    const char *override = getenv("VMIA_X64_RUNNER");
-    char runner[PATH_MAX], executable[PATH_MAX];
-    if (override && *override) {
-        if (!realpath(override, executable) || access(executable, X_OK) != 0)
-            die("VMIA_X64_RUNNER is not executable: %s", override);
-    } else {
-        snprintf(runner, sizeof(runner), "%s/macos-x64/blink", g_runtimes_dir);
-        if (access(runner, X_OK) != 0) {
-            char build[PATH_MAX];
-            snprintf(build, sizeof(build), "%s/runtime/macos/build_x64.sh", g_repo_root);
-            char *build_argv[] = {"/bin/sh", build, runner, NULL};
-            if (!path_is_file(build) || run_wait(build_argv, 0) != 0)
-                die("failed to install the macOS x64 runner at %s", runner);
+static void to_win_path(const char *posix, char out[PATH_MAX]) {
+    size_t j = 0;
+    out[j++] = 'Z';
+    out[j++] = ':';
+    for (size_t i = 0; posix[i] && j + 1 < PATH_MAX; ++i)
+        out[j++] = (posix[i] == '/') ? '\\' : posix[i];
+    out[j] = '\0';
+}
+
+static void append_win_quoted(char *dst, size_t cap, const char *s) {
+    int needs_q = (*s == '\0');
+    for (const char *p = s; *p; ++p)
+        if (*p == ' ' || *p == '\t' || *p == '"') { needs_q = 1; break; }
+    if (!needs_q) {
+        append_str(dst, cap, s);
+        return;
+    }
+    size_t len = strlen(dst);
+    if (len + 2 < cap) dst[len++] = '"';
+    for (const char *p = s; *p && len + 3 < cap; ++p) {
+        if (*p == '"') { dst[len++] = '\\'; dst[len++] = '"'; }
+        else dst[len++] = *p;
+    }
+    if (len + 2 < cap) dst[len++] = '"';
+    dst[len] = '\0';
+}
+
+static int run_x64_crossover(const char *rootfs, int cmdc, char **cmdv, int envc, char **envv,
+                             const char *workdir, const char *vol, int fakeroot) {
+    const char *wine = "/Applications/CrossOver.app/Contents/SharedSupport/CrossOver/bin/wine";
+    char bottle_dir[PATH_MAX], bottle_check[PATH_MAX];
+    snprintf(bottle_dir, sizeof(bottle_dir), "%s/work/windows-runtime-bottles", g_repo_root);
+    snprintf(bottle_check, sizeof(bottle_check), "%s/elfrun-x64", bottle_dir);
+    if (!path_is_file(wine) || !path_is_dir(bottle_check))
+        die("CrossOver bottle 'elfrun-x64' not found for --platform linux/amd64");
+
+    char out_dir[PATH_MAX], exe[PATH_MAX];
+    snprintf(out_dir, sizeof(out_dir), "%s/win-x64-shadow-v3", g_runtimes_dir);
+    snprintf(exe, sizeof(exe), "%s/elfrun-shadow-engine-test.exe", out_dir);
+    if (!path_is_file(exe)) {
+        char bundled_zig[PATH_MAX], build_sh[PATH_MAX];
+        const char *zig = getenv("ZIG");
+        if (!zig || !*zig) {
+            snprintf(bundled_zig, sizeof(bundled_zig), "%s/work/windows-runtime-tools/zig-aarch64-macos-0.15.2/zig", g_repo_root);
+            zig = path_is_file(bundled_zig) ? bundled_zig : "zig";
         }
-        if (!realpath(runner, executable)) die("cannot locate the macOS x64 runner");
+        snprintf(build_sh, sizeof(build_sh), "%s/runtime/windows/build_x86_64_shadow.sh", g_repo_root);
+        fprintf(stderr, "[vmia] Building x86-64 Windows Route B shadow worker (zero Python)...\n");
+        char *bargv[] = {"sh", build_sh, out_dir, "--zig", (char *)zig, "--engine-test", NULL};
+        if (run_wait(bargv, 0) != 0) die("failed to build x86-64 shadow worker");
     }
 
-    if (cmdc + envc + 10 >= MAX_ARGS) die("too many arguments for the macOS x64 runner");
+    // Simple FNV-1a hash of rootfs path for cached pack name
+    uint64_t h = 1469598103934665603ULL;
+    for (const char *p = rootfs; *p; ++p) h = (h ^ (unsigned char)*p) * 1099511628211ULL;
+    char pack[PATH_MAX];
+    snprintf(pack, sizeof(pack), "%s/rootfs-%016llx.bin", out_dir, (unsigned long long)h);
+    if (!path_is_file(pack)) {
+        fprintf(stderr, "[vmia] Packing x86-64 rootfs (pure C)...\n");
+        char staged_pack[PATH_MAX];
+        snprintf(staged_pack, sizeof(staged_pack), "%s.XXXXXX", pack);
+        int fd = mkstemp(staged_pack);
+        if (fd < 0) die("cannot stage x86-64 rootfs pack: %s", strerror(errno));
+        close(fd);
+        if (pack_rootfs_c(rootfs, staged_pack) != 0 || rename(staged_pack, pack) != 0) {
+            unlink(staged_pack);
+            die("failed to pack x86-64 rootfs");
+        }
+    }
+
+    char *def_sh = "/bin/sh";
+    if (cmdc == 0) { cmdc = 1; cmdv = &def_sh; }
+
+    char prog[PATH_MAX];
+    resolve_guest_prog(rootfs, cmdv[0], prog);
+    char cur[PATH_MAX];
+    snprintf(cur, sizeof(cur), "%s%s", rootfs, prog);
+    if (!path_exists_or_symlink(cur)) die("binary '%s' not found inside x86-64 rootfs %s", prog, rootfs);
+    for (int depth = 0; depth < 8; ++depth) {
+        struct stat lst;
+        if (lstat(cur, &lst) != 0 || !S_ISLNK(lst.st_mode)) break;
+        char lb[PATH_MAX];
+        ssize_t n = readlink(cur, lb, sizeof(lb) - 1);
+        if (n <= 0) break;
+        lb[n] = '\0';
+        char next[PATH_MAX];
+        if (lb[0] == '/') snprintf(next, sizeof(next), "%s%s", rootfs, lb);
+        else {
+            char *sl = strrchr(cur, '/');
+            if (sl) *sl = '\0';
+            snprintf(next, sizeof(next), "%s/%s", cur, lb);
+        }
+        snprintf(cur, sizeof(cur), "%s", next);
+    }
+    char real_bin[PATH_MAX], interp[PATH_MAX], w_pack[PATH_MAX], w_interp[PATH_MAX], w_bin[PATH_MAX];
+    if (!realpath(cur, real_bin) || !path_is_file(real_bin))
+        die("binary '%s' target '%s' not found", prog, cur);
+    snprintf(interp, sizeof(interp), "%s/lib/ld-musl-x86_64.so.1", rootfs);
+    to_win_path(pack, w_pack);
+    to_win_path(interp, w_interp);
+    to_win_path(real_bin, w_bin);
+
+    char cmdline[16384] = "run --rootfs ";
+    append_win_quoted(cmdline, sizeof(cmdline), w_pack);
+    append_str(cmdline, sizeof(cmdline), " --interp /lib/ld-musl-x86_64.so.1 ");
+    append_win_quoted(cmdline, sizeof(cmdline), w_interp);
+    append_str(cmdline, sizeof(cmdline), " --argv0 ");
+    append_win_quoted(cmdline, sizeof(cmdline), prog);
+    append_str(cmdline, sizeof(cmdline), " ");
+    append_win_quoted(cmdline, sizeof(cmdline), w_bin);
+    for (int i = 1; i < cmdc; ++i) {
+        append_str(cmdline, sizeof(cmdline), " ");
+        append_win_quoted(cmdline, sizeof(cmdline), cmdv[i]);
+    }
+
+    setenv("CX_BOTTLE_PATH", bottle_dir, 1);
+    setenv("WINEDEBUG", "-all", 1);
+    if (fakeroot) setenv("ELFRUN_FAKEROOT", "1", 1);
+    if (vol) {
+        char host_dir[PATH_MAX], guest_dir[PATH_MAX], w_host[PATH_MAX], mspec[PATH_MAX * 2 + 16];
+        int ro = 0;
+        parse_volume(vol, host_dir, guest_dir, &ro);
+        to_win_path(host_dir, w_host);
+        snprintf(mspec, sizeof(mspec), "%s=%s%s", guest_dir, w_host, ro ? ":ro" : "");
+        setenv("ELFRUN_MOUNT", mspec, 1);
+    }
     for (int i = 0; i < envc; ++i) {
         const char *eq = strchr(envv[i], '=');
-        if (!eq || eq == envv[i]) die("--env requires NAME=VALUE: %s", envv[i]);
+        if (eq) {
+            char k[256];
+            size_t n = (size_t)(eq - envv[i]);
+            if (n >= sizeof(k)) n = sizeof(k) - 1;
+            memcpy(k, envv[i], n);
+            k[n] = '\0';
+            setenv(k, eq + 1, 1);
+        }
     }
+    if (workdir)
+        fprintf(stderr, "[vmia] note: --workdir '%s' is advisory in x86-64 single-process mode\n", workdir);
 
-    char stage[] = "/private/tmp/vmia-x64.XXXXXX";
-    if (!mkdtemp(stage)) die("cannot create the macOS x64 session: %s", strerror(errno));
-    char layer[PATH_MAX];
-    snprintf(layer, sizeof(layer), "%s/rootfs", stage);
-    clone_container_rootfs(rootfs, layer);
-
-    char *argv[MAX_ARGS];
-    int n = 0;
-    argv[n++] = executable;
-    argv[n++] = "-m";
-    argv[n++] = "-C";
-    argv[n++] = layer;
-    if (workdir || envc) {
-        argv[n++] = "/bin/sh";
-        argv[n++] = "-c";
-        argv[n++] = "cd -- \"$1\" || exit; shift; exec /usr/bin/env -- \"$@\"";
-        argv[n++] = "vmia";
-        argv[n++] = workdir ? (char *)workdir : "/";
-        for (int i = 0; i < envc; ++i) argv[n++] = envv[i];
-    }
-    if (cmdc == 0) argv[n++] = "/bin/sh";
-    for (int i = 0; i < cmdc; ++i) argv[n++] = cmdv[i];
-    argv[n] = NULL;
-
-    pid_t child = fork();
-    if (child == 0) {
-        char *env[] = {"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-                       "HOME=/root", "TMPDIR=/tmp", "TERM=xterm", NULL};
-        if (chdir(layer) == 0) execve(executable, argv, env);
-        perror("vmia: starting macOS x64 runner");
-        _exit(127);
-    }
-    int status;
-    pid_t waited = child;
-    if (child > 0) {
-        do {
-            waited = waitpid(child, &status, 0);
-        } while (waited < 0 && errno == EINTR);
-    }
-    removefile(stage, NULL, REMOVEFILE_RECURSIVE);
-    if (waited < 0) return 125;
-    if (WIFEXITED(status)) return WEXITSTATUS(status);
-    if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
-    return 125;
+    char *wargv[] = {(char *)wine, "--bottle", "elfrun-x64", "--no-quotes", exe, cmdline, NULL};
+    return run_wait(wargv, 0);
 }
 
 typedef struct {
@@ -1039,11 +1250,8 @@ static int cmd_run(int argc, char **argv, bool desktop) {
             die("unknown image or rootfs '%s'. Run './vmia images' or './vmia pull alpine'.", image);
         if (strcmp(plat, "linux/amd64") == 0 && g_perf_channel >= 0)
             die("perf requires a linux/arm64 image");
-        if (strcmp(plat, "linux/amd64") == 0) {
-            if (vol || detach || fakeroot || display_mode != DISPLAY_NONE)
-                die("the macOS x64 runner supports foreground console sessions with --workdir and --env");
-            return run_macos_x64(rootfs, cmdc, cmdv, envc, envs, workdir);
-        }
+        if (strcmp(plat, "linux/amd64") == 0)
+            return run_x64_crossover(rootfs, cmdc, cmdv, envc, envs, workdir, vol, fakeroot);
     }
 
     char elfrun[PATH_MAX];
