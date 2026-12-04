@@ -11,8 +11,8 @@
 // without leaving the mount. The launcher trusts nothing in a request: it checks that a directory
 // the worker sends is inside the mount it names, and refuses to change a read-only mount.
 
-#include "../core/types.h"
-#include "../host/posix/dir_fs.h"
+#include "../../core/types.h"
+#include "../posix/dir_fs.h"
 
 #include <sys/stat.h>
 

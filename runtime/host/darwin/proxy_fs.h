@@ -10,7 +10,7 @@
 // are darwin_proxy_file (darwin_file.h) open files owned by the ProxyFs.
 
 #include "rootfs.h"
-#include "../core/fs.h"
+#include "../../core/fs.h"
 
 typedef struct {
     int channel; // the broker channel; -1 for a worker without a root directory: everything is ENOENT

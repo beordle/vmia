@@ -380,7 +380,7 @@ int32_t kernel_ptable_wait(KernelProcessTable *table, struct KernelTask *task, i
 
 // The job control operations, with the arguments of guest_jobs_apply: setpgid (target, argument
 // = pgid), getpgid and getsid (target, 0 for the caller), setsid; and, for terminal `terminal`,
-// what its ioctls and opens ask (macOS's supervisor: macos/instance_jobs.c).
+// what its ioctls and opens ask (macOS's supervisor: host/darwin/instance_jobs.c).
 enum GuestJobOperation {
     JOB_FORK, JOB_EXEC, JOB_GET_PARENT, JOB_GET_GROUP, JOB_GET_SESSION, JOB_SET_GROUP, JOB_SET_SESSION,
     JOB_TTY_OPEN, JOB_TTY_PEER, JOB_TTY_LOCK, JOB_TTY_ATTACH, JOB_TTY_DETACH,

@@ -1,8 +1,8 @@
 #include "unix_message.h"
 #include "darwin_file.h"
 #include "darwin_guest.h"
-#include "../host/posix/ipc.h"
-#include "../core/file_io.h"
+#include "../posix/ipc.h"
+#include "../../core/file_io.h"
 
 #include <errno.h>
 #include <poll.h>

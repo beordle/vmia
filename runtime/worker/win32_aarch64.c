@@ -161,7 +161,7 @@ static const AArch64ShadowHost shadow_host = {
 // windows_threads_set_kick: SuspendThread, GetThreadContext, and where the thread is at the start
 // of a guest instruction's translation (aarch64_shadow_guest_pc_exact), SetThreadContext to the
 // async signal trampoline with that guest pc (engine/shadow/aarch64.h). The same steering as
-// macOS's interrupt_guest in a host signal handler (macos/fixed_native.c). A thread that is not in
+// macOS's interrupt_guest in a host signal handler (host/darwin/fixed_native.c). A thread that is not in
 // translated code reaches the kernel by itself, or goes back into translated code, where the next
 // kick (kernel_signal_stop_others kicks every 10 ms) finds it; one in translated code between two
 // instruction starts is tried again until it reaches one.

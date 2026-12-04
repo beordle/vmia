@@ -170,34 +170,34 @@ arch/x86_64/insn_isa.c
 arch/x86_64/decode.c
 
 [macos-worker]
-macos/worker.c
-macos/darwin_guest.c
-macos/darwin_file.c
-macos/proxy_fs.c
-macos/fd_events.c
-macos/unix_message.c
-macos/guest_futex.c
-macos/fixed_native.c
-macos/rootfs.c
-macos/rootfs_ipc.c
-macos/local_namespace.c
+worker/darwin_aarch64.c
+host/darwin/darwin_guest.c
+host/darwin/darwin_file.c
+host/darwin/proxy_fs.c
+host/darwin/fd_events.c
+host/darwin/unix_message.c
+host/darwin/guest_futex.c
+host/darwin/fixed_native.c
+host/darwin/rootfs.c
+host/darwin/rootfs_ipc.c
+host/darwin/local_namespace.c
 host/posix/ipc.c
-macos/instance_jobs.c
-macos/tty_mode.c
+host/darwin/instance_jobs.c
+host/darwin/tty_mode.c
 host/posix/host_file.c
 host/posix/dir_fs.c
 
-# The launcher holds the guest's host directories as DirFs (macos/rootfs.h), and is built with the
+# The launcher holds the guest's host directories as DirFs (host/darwin/rootfs.h), and is built with the
 # core section for them.
 [macos-launcher]
-macos/launcher.c
-macos/instance.c
-macos/process.c
-macos/rootfs.c
-macos/rootfs_ipc.c
-macos/local_namespace.c
-macos/instance_jobs.c
-macos/tty_mode.c
+host/darwin/launcher.c
+host/darwin/instance.c
+host/darwin/process.c
+host/darwin/rootfs.c
+host/darwin/rootfs_ipc.c
+host/darwin/local_namespace.c
+host/darwin/instance_jobs.c
+host/darwin/tty_mode.c
 host/posix/ipc.c
 host/posix/host_file.c
 host/posix/dir_fs.c

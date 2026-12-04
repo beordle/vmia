@@ -2,7 +2,7 @@
 #define ELF_RUNTIME_DARWIN_GUEST_FUTEX_H
 
 #include <pthread.h>
-#include "../core/guest.h"
+#include "../../core/guest.h"
 
 // Called with the worker's process lock held. Sleep releases it.
 int64_t darwin_futex_tid(const GuestMemory *memory, pthread_mutex_t *lock, const uint64_t args[6], uint32_t tid);

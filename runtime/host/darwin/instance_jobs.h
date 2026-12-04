@@ -1,7 +1,7 @@
 #ifndef ELF_RUNTIME_INSTANCE_JOBS_H
 #define ELF_RUNTIME_INSTANCE_JOBS_H
 
-#include "../core/process_table.h"
+#include "../../core/process_table.h"
 #include "tty_mode.h"
 #include <sys/types.h>
 

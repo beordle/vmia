@@ -1,7 +1,7 @@
 #ifndef ELF_RUNTIME_MACOS_FIXED_NATIVE_H
 #define ELF_RUNTIME_MACOS_FIXED_NATIVE_H
 
-#include "../core/guest.h"
+#include "../../core/guest.h"
 #include <pthread.h>
 #include <stddef.h>
 #include <stdint.h>
