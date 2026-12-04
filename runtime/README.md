@@ -43,7 +43,7 @@ The CLI gives each run a writable copy of the rootfs. With `elfrun run`, use `--
 
 Run the native smoke test with `sh tests/elf-runtime/rosetta_smoke.sh`. Set `ELFRUN_ELF_LD` to the path of an ELF-capable LLD if `ld.lld` is outside `PATH`. Pass an x86-64 static PIE build of `tests/elf-runtime/fixtures/rosetta_libc.c` as an argument to also test libc startup, file-backed mmap and the read-only root.
 
-Run `python3 tests/elf-runtime/macos_x64_wine.py /path/to/elfrun ~/.vmia/images/alpine-x64` to check dynamic ELF startup, `/proc/self/exe`, `execve` and 64-bit Wine on a writable rootfs copy. The console regression uses a fresh Wine prefix with the optional browser, .NET and desktop integration components disabled.
+Run `python3 tests/elf-runtime/macos_x64_wine.py /path/to/elfrun ~/.vmia/images/alpine-x64` to check dynamic ELF startup, `/proc/self/exe`, `execve` and 64-bit Wine on a writable rootfs copy.
 
 Run `sh tests/elf-runtime/macos_arch_smoke.sh` to test both Linux guest architectures on Apple Silicon in one run.
 
