@@ -244,7 +244,7 @@ int linux_session_open(const LinuxLaunch *launch, GuestMachine machine, size_t p
     if (launch->restore_input) {
         if (!strncmp(launch->restore_input, "s3://", 5)) {
             uint64_t length;
-            if (launch->eager_restore) return -EINVAL;
+            if (launch->eager_restore || launch->pager != LINUX_PAGER_USERFAULTFD) return -EINVAL;
             error = linux_s3_open(launch->restore_input + 5, &length);
             if (error) return error;
             if (length < sizeof(*h)) return -EINVAL;

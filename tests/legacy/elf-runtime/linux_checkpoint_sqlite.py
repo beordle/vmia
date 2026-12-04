@@ -119,6 +119,9 @@ def session_response(vmia, env, target, snapshot, mode, original_pid, request, e
                 sample['snapshot_cache_pages'] = cached_file_pages(snapshot)
             pid, = child_pids(worker.pid)
             assert pid != original_pid
+            status = dict(line.split(':', 1) for line in Path(f'/proc/{pid}/status').read_text().splitlines())
+            sample.update(worker_peak_rss_kib=int(status['VmHWM'].split()[0]),
+                          worker_rss_at_reply_kib=int(status['VmRSS'].split()[0]))
             maps = Path(f'/proc/{pid}/maps').read_text()
             assert (f' {snapshot.name}\n' in maps) == (mode == 'lazy')
             sql = (f'UPDATE events SET tenant=999 WHERE id={key};\n'
@@ -149,6 +152,7 @@ def benchmark_session(template, source, directory, args):
         'clock': 'before restore launch to receipt of the first verified SQL result row',
         'cache': 'local Linux file cache emptied each round; fresh S3 client, MinIO server cache left as-is',
         'range_accounting': 'completed HTTP 206 ranges and their bytes; live fields include outstanding ranges and body bytes received',
+        'memory_accounting': 'Linux worker VmHWM and VmRSS sampled after the first reply',
         'samples': [],
     }
     print(f'SQLite {version} on {host.machine} {host.release}, {args.rows} rows, '
@@ -171,7 +175,8 @@ def benchmark_session(template, source, directory, args):
                                f'({sample["page_requests"]} private-page ranges, {sample["pages_transferred"]} pages)'
                                if mode == 's3' else
                                f'{sample["snapshot_cache_pages"]} local cache pages')
-                    print(f'{profile:6} {mode:4} {trial + 1:2} {sample["first_reply_ms"]:9.2f} ms  {traffic}', flush=True)
+                    print(f'{profile:6} {mode:4} {trial + 1:2} {sample["first_reply_ms"]:9.2f} ms  {traffic}  '
+                          f'worker peak={sample["worker_peak_rss_kib"]} KiB', flush=True)
             for mode, samples in results.items():
                 times = [sample['first_reply_ms'] for sample in samples]
                 print(f'{profile:6} {mode:4} median={median(times):.2f} ms [{min(times):.2f}, {max(times):.2f}], '

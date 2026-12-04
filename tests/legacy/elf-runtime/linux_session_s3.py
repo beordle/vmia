@@ -62,6 +62,8 @@ def check_waits(vmia, directory, env, bucket):
             check_restore(vmia, uri, env, source.threads, 's3')
     output, error = run([vmia, 'restore', '--session', '--eager', uri], env, code=2)
     assert not output and b'on-demand' in error, (output, error)
+    output, error = run([vmia, 'restore', '--session', uri], env, code=2)
+    assert not output and b'--pager=userfaultfd' in error, (output, error)
     damaged = directory / 'damaged'
     data = bytearray((directory / 'checkpoint').read_bytes())
     offset, *_ = WORKER.unpack_from(data, DIRECTORY.size + WORKER.size)

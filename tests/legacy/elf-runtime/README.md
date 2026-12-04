@@ -79,7 +79,7 @@ python3 tests/legacy/elf-runtime/linux_checkpoint.py "$LINUX_TEMPLATE" --xsave a
 
 ### 本地 S3 会话快照
 
-给同一 Linux 宿主上的 MinIO 等 S3 兼容服务准备测试 bucket，并设置 `VMIA_S3_ENDPOINT` 和 AWS 凭据。编译模板时启用 `VMIA_S3=1`，向 Linux 恢复进程提供能处理内核缺页的 userfaultfd。测试通过 `curl` 将本次生成的对象写到独立 key，运行后清理该对象。
+给同一 Linux 宿主上的 MinIO 等 S3 兼容服务准备测试 bucket，并设置 `VMIA_S3_ENDPOINT` 和 AWS 凭据。编译模板时启用 `VMIA_S3=1`。测试显式传入 `--pager=userfaultfd`，需要一个能处理内核缺页的 userfaultfd。测试通过 `curl` 将本次生成的对象写到独立 key，运行后清理该对象。
 
 ```sh
 python3 tests/legacy/elf-runtime/linux_session_s3.py "$LINUX_TEMPLATE" vmia-checkpoints \
@@ -88,7 +88,7 @@ python3 tests/legacy/elf-runtime/linux_session_s3.py "$LINUX_TEMPLATE" vmia-chec
 
 脚本先回归管道消息和 futex 的唤醒、绝对超时，再交替比较本地按需恢复和 S3 Range 恢复。两种模式都从恢复命令启动计时，到已核对的输入回包为止。本地每轮验证快照文件缓存起始为零，S3 每轮使用全新客户端，服务端缓存按正常运行保留。S3 记录成功 Range 的响应体字节，区分缺页和元数据、共享对象。最后替换快照对象，确认下一次缺页无法继续读取已变更的对象。
 
-S3 恢复按 worker 的连续记录读取元数据，单次最多 2 MiB。相邻页连续缺页时，按快照偏移读取最多 128 KiB 的连续块。每个 worker 最多四个 Range 在途，预读给新的缺页保留一个槽。已提交或收到的页都从后续 Range 中剔除，收到的页保留在稀疏缓存中，缺页时逐页填入 guest。SQLite 的 JSON 还记录首回包时已提交的 Range、已收到的响应体字节和每个 worker 的并发峰值。
+S3 恢复按 worker 的连续记录读取元数据，单次最多 2 MiB。相邻页连续缺页时，按快照偏移读取最多 128 KiB 的连续块。每个 worker 最多四个 Range 在途，预读给新的缺页保留一个槽。页装入 guest 后释放缓存内容，保留该偏移的去重状态。未装入的缓存和在途预读按 2 MiB 控制，预算满后仍可用单页处理新缺页。SQLite 的 JSON 记录首回包时已提交的 Range、已收到的响应体字节、并发峰值和 worker 的峰值 RSS。
 
 同一测试环境可以用真实 SQLite CLI 对比本地按需和 S3 恢复。`--session-s3-bucket` 走会话级保存恢复，同一份快照包含一个单进程、单线程的 SQLite CLI 和已建好的内存库。用例沿用 25 万行、每行 768 字节的 BLOB，分别测主键查询和聚合全表扫描。每轮从启动新 worker 计时到核对首条 SQL 结果行，再另做一次写入和读回。读回后通过测试函数结束 worker，避免销毁内存库时的缺页给下一轮预热。Range 次数和字节只统计首条结果前成功收到的 HTTP 206 响应体，包含元数据。HEAD 和 HTTP 报文头单独排除在数据量之外。
 

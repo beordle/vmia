@@ -13,10 +13,12 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
+#include <time.h>
 #include <unistd.h>
 
-enum { S3_PAGE_WINDOW = 128 * 1024 };
-enum { PAGE_EMPTY, PAGE_FETCHING, PAGE_READY };
+enum { S3_PAGE_WINDOW = 128 * 1024, S3_CACHE_LIMIT = 2 * 1024 * 1024 };
+enum { S3_RELEASE_BATCH = 64 * 1024, S3_RELEASE_DELAY_MS = 2 };
+enum { PAGE_EMPTY, PAGE_FETCHING, PAGE_READY, PAGE_INSTALLED };
 
 typedef struct {
     uint64_t start, length, offset, last_fault;
@@ -40,12 +42,14 @@ static struct {
     size_t page;
     unsigned count, capacity;
     RemoteRegion *regions;
-    size_t pages;
+    size_t pages, cached_pages;
     unsigned char *cache, *state;
     LinuxS3Ranges *ranges;
     PageFault pending[LINUX_SESSION_THREADS];
     unsigned pending_count;
     PageRange active[LINUX_S3_PAGE_RANGES];
+    PageRange installed;
+    int64_t release_at;
     void (*fail)(int);
 } pager = {.fd = -1};
 
@@ -124,13 +128,24 @@ static RemoteRegion *find_region(uint64_t address) {
     return NULL;
 }
 
+static int wake_page(uint64_t address) {
+    struct uffdio_range range = {.start = address, .len = pager.page};
+    int result;
+    do result = ioctl(pager.fd, UFFDIO_WAKE, &range); while (result < 0 && errno == EINTR);
+    return result < 0 ? -errno : 0;
+}
+
 static int enqueue_fault(uint64_t address) {
     address &= ~((uint64_t)pager.page - 1);
     for (unsigned i = 0; i < pager.pending_count; ++i)
         if (pager.pending[i].address == address) return 0;
-    if (pager.pending_count == LINUX_SESSION_THREADS) return -ENOSPC;
     RemoteRegion *region = find_region(address);
     if (!region) return -EFAULT;
+    size_t index = region->first_page + (address - region->start) / pager.page;
+    // A queued notification can survive COPY waking the other waiters on
+    // this page. The installed page stays in the guest's anonymous mapping.
+    if (pager.state[index] == PAGE_INSTALLED) return wake_page(address);
+    if (pager.pending_count == LINUX_SESSION_THREADS) return -ENOSPC;
     int direction = 0;
     if (region->last_fault) {
         if (address == region->last_fault + pager.page) direction = 1;
@@ -141,24 +156,65 @@ static int enqueue_fault(uint64_t address) {
     region->direction = direction;
     region->last_fault = address;
     pager.pending[pager.pending_count++] = (PageFault){
-        region, address, region->first_page + (address - region->start) / pager.page,
-        direction, region->run >= 4,
+        region, address, index, direction, region->run >= 4,
     };
     return 0;
 }
 
+static int64_t monotonic_ms(void) {
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now)) return -errno;
+    return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+static int release_installed(void) {
+    PageRange range = pager.installed;
+    int result;
+    do result = madvise(pager.cache + range.first * pager.page, range.count * pager.page, MADV_DONTNEED);
+    while (result < 0 && errno == EINTR);
+    if (result < 0) return -errno;
+    pager.cached_pages -= range.count;
+    pager.installed = (PageRange){0};
+    return 0;
+}
+
+static int queue_release(size_t index) {
+    PageRange *range = &pager.installed;
+    if (range->count && (index + 1 < range->first || index > range->first + range->count)) {
+        int error = release_installed();
+        if (error) return error;
+    }
+    if (!range->count) {
+        int64_t now = monotonic_ms();
+        if (now < 0) return (int)now;
+        range->first = index;
+        pager.release_at = now + S3_RELEASE_DELAY_MS;
+    } else if (index < range->first) {
+        range->first = index;
+    }
+    ++range->count;
+    // Release short runs at the deadline, even if the guest becomes idle.
+    return range->count * pager.page >= S3_RELEASE_BATCH ? release_installed() : 0;
+}
+
 static int resolve_page(const PageFault *fault) {
+    unsigned char *source = pager.cache + fault->index * pager.page;
     struct uffdio_copy copy = {
-        .src = (uintptr_t)(pager.cache + fault->index * pager.page),
-        .dst = fault->address, .len = pager.page,
+        .src = (uintptr_t)source, .dst = fault->address, .len = pager.page,
     };
     for (;;) {
-        if (!ioctl(pager.fd, UFFDIO_COPY, &copy)) return 0;
+        if (!ioctl(pager.fd, UFFDIO_COPY, &copy)) break;
         if (errno == EINTR || errno == EAGAIN) continue;
-        // A concurrent mapping change or another resolved fault may have won.
-        if (errno == ENOENT || errno == EEXIST) return 0;
-        return -errno;
+        if (errno == ENOENT) break;
+        if (errno != EEXIST) return -errno;
+        int error = wake_page(fault->address);
+        if (error) return error;
+        break;
     }
+    // COPY creates an independent anonymous guest page. Keep the offset's
+    // installed state and release only the pager's source page.
+    pager.state[fault->index] = PAGE_INSTALLED;
+    return queue_release(fault->index);
 }
 
 static int receive_faults(void) {
@@ -173,11 +229,16 @@ static int receive_faults(void) {
     }
 }
 
-static PageRange plan_range(const RemoteRegion *region, size_t page, int direction) {
+static PageRange plan_range(const RemoteRegion *region, size_t page, int direction, bool demand) {
     size_t start = region->first_page, end = start + region->length / pager.page;
     if (page < start || page >= end || pager.state[page] != PAGE_EMPTY) return (PageRange){0};
+    size_t budget = S3_CACHE_LIMIT / pager.page;
+    size_t room = pager.cached_pages < budget ? budget - pager.cached_pages : 0;
+    size_t window = S3_PAGE_WINDOW / pager.page;
+    size_t limit = room < window ? room : window;
+    // Even a full speculative cache leaves room for one page per demand slot.
+    if (!limit && !demand) return (PageRange){0};
     PageRange range = {page, 1};
-    size_t limit = S3_PAGE_WINDOW / pager.page;
     while (direction > 0 && range.count < limit && page + range.count < end &&
            pager.state[page + range.count] == PAGE_EMPTY) ++range.count;
     while (direction < 0 && range.count < limit && range.first > start &&
@@ -194,8 +255,9 @@ static int start_range(unsigned slot, const RemoteRegion *region, PageRange rang
     int error = linux_s3_ranges_start(pager.ranges, slot, pager.cache + range.first * pager.page, length, offset);
     if (error) return error;
     // The cache is indexed by each private payload's unique snapshot offset.
-    // Both in-flight and completed pages stay out of later overlapping ranges.
+    // In-flight, cached and installed pages stay out of overlapping ranges.
     memset(pager.state + range.first, PAGE_FETCHING, range.count);
+    pager.cached_pages += range.count;
     pager.active[slot] = range;
     return 0;
 }
@@ -221,7 +283,7 @@ static int schedule_faults(bool *started) {
         }
         if (pager.state[fault->index] == PAGE_EMPTY && slots) {
             unsigned slot = (unsigned)__builtin_ctz(slots);
-            PageRange range = plan_range(fault->region, fault->index, fault->direction);
+            PageRange range = plan_range(fault->region, fault->index, fault->direction, true);
             int error = start_range(slot, fault->region, range);
             if (error) return error;
             slots &= ~(1u << slot);
@@ -236,7 +298,7 @@ static int schedule_faults(bool *started) {
     // Leave one slot for a new demand fault while the read-ahead runs.
     while (ahead.lookahead && (slots & (slots - 1))) {
         size_t next = ahead.direction > 0 ? last.first + last.count : last.first - 1;
-        last = plan_range(ahead.region, next, ahead.direction);
+        last = plan_range(ahead.region, next, ahead.direction, false);
         if (!last.count) break;
         unsigned slot = (unsigned)__builtin_ctz(slots);
         int error = start_range(slot, ahead.region, last);
@@ -263,7 +325,14 @@ static void *serve_pages(void *unused) {
         }
         bool started = false;
         if (!error) error = schedule_faults(&started);
-        if (!error && !started) error = linux_s3_ranges_wait(pager.ranges, pager.fd);
+        int timeout = 1000;
+        if (!error && pager.installed.count) {
+            int64_t now = monotonic_ms();
+            if (now < 0) error = (int)now;
+            else if (now >= pager.release_at) error = release_installed();
+            else timeout = (int)(pager.release_at - now);
+        }
+        if (!error && !started) error = linux_s3_ranges_wait(pager.ranges, pager.fd, timeout);
         if (error) {
             pager.fail(error);
             return NULL;

@@ -99,7 +99,8 @@ def blocked_workers(supervisor):
 
 
 def restore_command(vmia, snap, mode):
-    return [vmia, 'restore', '--session', *(['--eager'] if mode == 'eager' else []), snap]
+    flags = {'eager': ['--eager'], 's3': ['--pager=userfaultfd']}
+    return [vmia, 'restore', '--session', *flags.get(mode, []), snap]
 
 
 def check_restore(vmia, snap, env, old, mode, timeout=15):

@@ -135,10 +135,10 @@ Build the Linux template with `VMIA_S3=1` and static libcurl with SigV4 support.
 
 ```sh
 VMIA_S3=1 sh runtime/legacy/linux/build.sh work/vmia-template
-VMIA_S3_ENDPOINT=http://127.0.0.1:9000 ./vmia restore --session s3://bucket/session.snapshot
+VMIA_S3_ENDPOINT=http://127.0.0.1:9000 ./vmia restore --session --pager=userfaultfd s3://bucket/session.snapshot
 ```
 
-Use the original bundled executable and `VMIA_HOME` on the same Linux host. The host pager needs a userfaultfd that handles kernel-originated faults, such as access to `/dev/userfaultfd`. Restore reads the object metadata and recreates shared resources before releasing workers. Private pages come from Range requests as they fault. Each Range is conditional on the object's original ETag. A failed page fetch stops the restored worker group.
+Use the original bundled executable and `VMIA_HOME` on the same Linux host. S3 restore requires explicitly selecting a pager. The `userfaultfd` option needs a descriptor that handles kernel-originated faults, such as access to `/dev/userfaultfd`. Local restore defaults to mapping the snapshot file. S3 restore reads object metadata and rebuilds shared resources before releasing workers. Private pages come from conditional Range requests using the original ETag. A failed page fetch stops the restored worker group.
 
 ### Local single-thread checkpoint
 
