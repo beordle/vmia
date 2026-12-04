@@ -126,7 +126,7 @@ wait "$supervisor"
 ./vmia restore --session session.snapshot
 ```
 
-The session format supports private anonymous memory, shared memfd mappings, internal pipes, verified read-only files in the persistent layer and explicitly rebound standard streams. Pending internal pipe reads and futex waits are rebuilt before guest execution, including futex bitsets and absolute deadlines within the same host boot. Other blocking syscalls need to finish before the freeze deadline. Session restore loads memory eagerly and also reads version 1 snapshots. [Linux session checkpoint regression](tests/elf-runtime/README.md#linux-本地会话快照)
+The session format supports private anonymous memory, shared memfd mappings, internal pipes, verified read-only files in the persistent layer and explicitly rebound standard streams. Pending internal pipe reads and futex waits are rebuilt before guest execution, including futex bitsets and absolute deadlines within the same host boot. Other blocking syscalls need to finish before the freeze deadline. Session restore loads memory eagerly and also reads version 1 snapshots. [Linux session checkpoint regression](tests/legacy/elf-runtime/README.md#linux-本地会话快照)
 
 ### Local single-thread checkpoint
 
