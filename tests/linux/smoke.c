@@ -1451,6 +1451,29 @@ static void check_edge_triggered_tcp(void) {
     close(listener);
 }
 
+// The epoll_ctl flags Linux takes besides IN, OUT, RDHUP, ET and ONESHOT: EPOLLPRI, EPOLLWAKEUP
+// and EPOLLEXCLUSIVE (nginx's workers on their listening sockets), which only ADD takes.
+static void check_epoll_flags(void) {
+    int ends[2];
+    if (pipe(ends)) ends[0] = ends[1] = -1;
+    int epoll = epoll_create1(EPOLL_CLOEXEC);
+    struct epoll_event event = {.events = EPOLLIN | EPOLLEXCLUSIVE, .data.u64 = 3}, got;
+    int exclusive = epoll_ctl(epoll, EPOLL_CTL_ADD, ends[0], &event) == 0;
+    int no_mod = epoll_ctl(epoll, EPOLL_CTL_MOD, ends[0], &event) == -1 && errno == EINVAL;
+    int woken = write(ends[1], "x", 1) == 1 && epoll_wait(epoll, &got, 1, 1000) == 1 && got.data.u64 == 3 &&
+                (got.events & EPOLLIN);
+    int no_change = epoll_ctl(epoll, EPOLL_CTL_MOD, ends[0], &(struct epoll_event){.events = EPOLLIN}) == -1 &&
+                    errno == EINVAL;
+    event.events = EPOLLIN | EPOLLPRI | EPOLLWAKEUP;
+    int other = epoll_ctl(epoll, EPOLL_CTL_ADD, ends[1], &event) == 0 &&
+                epoll_ctl(epoll, EPOLL_CTL_MOD, ends[1], &(struct epoll_event){.events = EPOLLOUT}) == 0;
+    report("epoll-flags", exclusive && no_mod && woken && no_change && other,
+           "EPOLLEXCLUSIVE, EPOLLPRI or EPOLLWAKEUP");
+    close(epoll);
+    close(ends[0]);
+    close(ends[1]);
+}
+
 static void check_events(void) {
     int ends[2];
     if (pipe(ends)) ends[0] = ends[1] = -1;
@@ -1509,6 +1532,7 @@ static void check_events(void) {
                           epoll_wait(epoll, got, 2, 0) == 0;
     report("eventfd-wait", polled && watched_counter, "poll and epoll on an eventfd");
     check_edge_triggered_tcp();
+    check_epoll_flags();
     close(counter);
     close(nonblocking);
     close(epoll);
