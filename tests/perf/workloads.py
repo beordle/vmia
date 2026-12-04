@@ -102,6 +102,8 @@ CASES = [
     micro('io.read', throughput=True),
     micro('io.small-files', unit='ns/file'),
     micro('io.walk', unit='ns/entry'),
+    # Four threads walk the same tree at once: whether the lookups of one process serialize.
+    micro('io.walk-mt', unit='ns/entry', pin='all'),
     # The same walk with an overlay as the root: path resolution through its layers.
     Case('io.walk-overlay', 'overlay', [f'{RUN}/micro', '-b', '{budget}', '-d', WORK, '-x', f'{RUN}/hello', 'io.walk'],
          'self', 'ns/entry', key='io.walk'),
