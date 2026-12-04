@@ -271,21 +271,31 @@ fi
 # process with threads too, and a vfork child that is a process of its own on its parent's thread
 # (core/vfork.h): beside a sibling thread, killed by a signal alone, and with nothing pending.
 # Fewer rounds than tests/linux/run.sh: each child is a new worker. The program execs itself by its
-# guest path, /t/spawn.
-rm -rf "$out/spawn-root"
-mkdir -p "$out/spawn-root"
-"$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$repository/tests/linux/spawn.c" -o "$out/spawn-root/spawn"
-spawn_command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='$prefix' WINEDEBUG=-all"
-spawn_command="$spawn_command '$wine' '$worker' run --mount '/t=$(windows_path "$out/spawn-root")' --argv0 /t/spawn"
-spawn_command="$spawn_command '$(windows_path "$out/spawn-root/spawn")' 8"
-status=0
-(cd "$out" && timeout "${TIMEOUT:-300}" sh -c "$spawn_command") >"$out/spawn.raw" 2>&1 </dev/null || status=$?
-tr -d '\r' <"$out/spawn.raw" >"$out/spawn.out"
-if [ "$status" -ne 0 ] || ! grep -qx PASSED "$out/spawn.out"; then
-    printf 'wine smoke: spawn failed (status %s):\n' "$status"
-    tail -n 20 "$out/spawn.out" | sed 's/^/    /'
-    problems=1
-fi
+# guest path, /t/spawn. It runs twice: position-independent (8 rounds), and with a fixed address
+# (2 rounds), as tests/linux/run.sh builds it, where each execve needs the very addresses the
+# program that calls it holds (windows_image_exec_overlaps).
+for spawn_build in pie:8 fixed:2; do
+    spawn_kind=${spawn_build%%:*}
+    spawn_rounds=${spawn_build#*:}
+    spawn_name=spawn-$spawn_kind
+    rm -rf "$out/$spawn_name-root"
+    mkdir -p "$out/$spawn_name-root"
+    if [ "$spawn_kind" = pie ]; then spawn_flags="-fPIE -pie"; else spawn_flags="-fno-PIE -no-pie"; fi
+    "$zig" cc -target x86_64-linux-musl -O1 -static $spawn_flags "$repository/tests/linux/spawn.c" \
+        -o "$out/$spawn_name-root/spawn"
+    spawn_command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='$prefix' WINEDEBUG=-all"
+    spawn_command="$spawn_command '$wine' '$worker' run --mount '/t=$(windows_path "$out/$spawn_name-root")'"
+    spawn_command="$spawn_command --argv0 /t/spawn '$(windows_path "$out/$spawn_name-root/spawn")' $spawn_rounds"
+    status=0
+    (cd "$out" && timeout "${TIMEOUT:-300}" sh -c "$spawn_command") >"$out/$spawn_name.raw" 2>&1 </dev/null ||
+        status=$?
+    tr -d '\r' <"$out/$spawn_name.raw" >"$out/$spawn_name.out"
+    if [ "$status" -ne 0 ] || ! grep -qx PASSED "$out/$spawn_name.out"; then
+        printf 'wine smoke: %s failed (status %s):\n' "$spawn_name" "$status"
+        tail -n 20 "$out/$spawn_name.out" | sed 's/^/    /'
+        problems=1
+    fi
+done
 
 # Credentials (tests/linux/cred.c, refactor/15-credentials.md): root by default, --user's ids and
 # a plain user's limits, and a chown to another owner refused on a host directory, where Wine keeps
