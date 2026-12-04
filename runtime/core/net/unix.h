@@ -182,7 +182,8 @@ typedef struct {
     size_t length;
 } KernelUnixIovec;
 
-// Formats zeroed memory (zeroed is already empty but for its magic), and checks another's.
+// Formats zeroed memory (zeroed is already empty but for its magic; core/instance.h, "Zeroed is
+// empty"), and checks another's.
 void kernel_unix_format(KernelUnixArea *area);
 int kernel_unix_check(const KernelUnixArea *area);
 void kernel_unix_attach(KernelUnix *unix_view, KernelUnixArea *area, KernelUnixData *data, KernelProcessTable *table,

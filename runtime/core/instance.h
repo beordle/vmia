@@ -142,6 +142,15 @@ struct Instance {
 // exists (core/snapshot.c); one that saves more records stops
 // before `payloads`, because freezing drains or requeues every message first
 // (refactor/12-fuse.md, section 10), and a restored instance starts with them zeroed.
+//
+// Zeroed is empty. The host gives a new instance's memory zeroed, as fresh shared memory is (an
+// anonymous MAP_SHARED mapping on Linux, a new section on Windows), and every table here reads
+// all zeroes as empty but for a few header words: formatting writes those only
+// (kernel_local_instance_init), and a page of a table is first touched when something is put in
+// it. The tables are sized for the most an instance may hold (instance_limits.h), tens of
+// megabytes, of which a process that starts and ends touches a few pages; memset would fault in
+// every one of them. A format function that is given memory that held something (a snapshot's
+// table, a test's) is given it zeroed again by its caller.
 typedef struct {
     KernelPidTable processes;
     _Atomic uint32_t loopback_lock;
@@ -176,7 +185,7 @@ typedef struct {
 } KernelLocalInstance;
 
 // Sets up `local` over the shared state at `shared`: formatted first when `format` (a new
-// instance), else the one another process of the instance formatted (a fork child's). `host` and
+// instance, whose memory the host gives zeroed: see "Zeroed is empty" above), else the one another process of the instance formatted (a fork child's). `host` and
 // `context` are the host's part of the process table, `wake` its wake-ups (core/wake.h; NULL:
 // none but within a process). 0 or a negative Linux errno.
 int kernel_local_instance_init(KernelLocalInstance *local, KernelInstanceShared *shared, int format,

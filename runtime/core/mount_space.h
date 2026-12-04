@@ -63,6 +63,8 @@ typedef struct KernelFsType {
     void (*detach)(void *fs);
 } KernelFsType;
 
+// Formats zeroed memory as an empty table: writes its generation only (core/instance.h, "Zeroed is
+// empty").
 void kernel_mount_space_format(KernelMountSpace *space);
 
 // The registry: the type `name` names ("fuse" and "fuse.SUBTYPE" are one), or NULL.

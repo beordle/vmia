@@ -33,7 +33,10 @@ static KernelLoopbackName bind_name(int protocol, KernelNetSockaddr guest, uint8
     return name;
 }
 
-static void reset(void) { kernel_loopback_init(table); }
+static void reset(void) {
+    memset(table, 0, sizeof(*table));
+    kernel_loopback_init(table);
+}
 
 // Bind takes the port asked for, or an ephemeral one, and a port is the protocol's own.
 static void check_bind(void) {

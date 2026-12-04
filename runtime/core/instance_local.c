@@ -8,7 +8,6 @@
 #include "net/unix_socket.h"
 
 #include <stddef.h>
-#include <string.h>
 
 static KernelLocalInstance *local_of(Instance *instance) { return (KernelLocalInstance *)instance; }
 
@@ -42,17 +41,12 @@ static int64_t local_dns_map(const KernelDnsMapAccess *access, KernelDnsMapOpera
 int kernel_local_instance_init(KernelLocalInstance *local, KernelInstanceShared *shared, int format,
                                const KernelProcessTableHost *host, const KernelWakeHost *wake, void *context) {
     if (format) {
+        // Zeroed is empty (instance.h): only the headers and counters that are not zero.
         kernel_ptable_format(&shared->processes);
-        atomic_store(&shared->loopback_lock, 0);
         kernel_loopback_init(&shared->loopback);
-        atomic_store(&shared->dns_lock, 0);
         kernel_dns_map_init(&shared->dns);
         kernel_channel_format(&shared->channels);
         kernel_mount_space_format(&shared->mounts);
-        memset(&shared->fuse, 0, sizeof(shared->fuse));
-        memset(&shared->wake, 0, sizeof(shared->wake));
-        memset(&shared->keepers, 0, sizeof(shared->keepers));
-        memset(&shared->dcache, 0, sizeof(shared->dcache));
         kernel_unix_format(&shared->unix_sockets);
         kernel_lease_format(&shared->leases);
         kernel_tmpfs_store_format(&shared->tmpfs);
