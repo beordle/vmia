@@ -122,9 +122,9 @@ def command_for(args, binary, case):
     return [worker, 'run', *flags, binary]
 
 
-def run_macos_tmpfs_rights(launcher, binary, case, environment):
-    # The scope probe creates scratch directories in both /tmp and the guest's /dev/shm.
-    with tempfile.TemporaryDirectory(prefix='baseline-rights-', dir='/private/tmp') as temporary:
+def run_macos_instance_probe(launcher, binary, case, environment):
+    # The instance provides writable /tmp and /dev/shm for the scope probes.
+    with tempfile.TemporaryDirectory(prefix='baseline-instance-', dir='/private/tmp') as temporary:
         base = Path(temporary)
         root = base / 'root'
         root.mkdir()
@@ -157,8 +157,9 @@ def check_case(args, name, case, binary):
             if args.platform == 'windows-crossover':
                 directory = 'Z:' + directory.replace('/', '\\')
             command[-1:-1] = ['--mount', f'/baseline={directory}', '--argv0', f'/baseline/{binary.name}']
-        if args.platform == 'macos-arm64' and name == 'objects.scm-tmpfs':
-            result = run_macos_tmpfs_rights(args.worker, binary, case, environment)
+        if args.platform == 'macos-arm64' and name in ('fd.epoll-eventfd', 'objects.scm-tmpfs',
+                                                      'objects.scm-event', 'objects.scm-epoll'):
+            result = run_macos_instance_probe(args.worker, binary, case, environment)
         elif args.platform == 'macos-arm64' and name == 'process.fork-exec':
             with tempfile.TemporaryDirectory(prefix='baseline-exec-') as temporary:
                 shutil.copy2(binary, Path(temporary) / binary.name)
@@ -216,8 +217,6 @@ def run_probes(args):
             if name == 'isolation.host-boundary':
                 with tempfile.TemporaryDirectory() as temporary:
                     check_windows_isolation(args.worker, temporary)
-            elif args.platform == 'macos-arm64' and name in ('objects.scm-event', 'objects.scm-epoll'):
-                row.update(result='SKIP', detail='macOS instance coverage is pending for this descriptor kind')
             else:
                 case = cases[name]
                 binary = binary_for(name)

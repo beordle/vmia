@@ -14,6 +14,7 @@
 #include "instance_shared.h"
 #include "proxy_fs.h"
 #include "unix_message.h"
+#include "../posix/host_events.h"
 #include "../../abi/guest_abi.h"
 #include "../../core/errno_map.h"
 #include "core/task/sys_cred.h"
@@ -633,8 +634,6 @@ int darwin_guest_init(GuestMemory *memory, int broker, int in_instance, DarwinGu
         process.instance->loopback = NULL;
         process.instance->dns_map = NULL;
         process.instance->inet_sockets = NULL;
-        process.instance->events = NULL;
-        process.instance->fifos = NULL;
         kernel_wake_service_arm(&shared_instance.wake, 1);
     }
     inherit_ignored_signals();
@@ -642,7 +641,13 @@ int darwin_guest_init(GuestMemory *memory, int broker, int in_instance, DarwinGu
     if (start_relay()) return -1;
     sockets = (GuestSockets){.memory = memory, .files = &task.files, .unlock = unlock_sockets, .lock = lock_sockets,
                              .local_path = in_instance ? local_socket_path : NULL};
-    darwin_fd_events_init(&task.files, memory, process_lock);
+    if (in_instance) {
+        host_events_init_with_fd(&task.files, &darwin_io_hooks, darwin_file_poll_fd);
+        darwin_guest_host.events = &host_events;
+    } else {
+        darwin_fd_events_init(&task.files, memory, process_lock);
+        darwin_guest_host.events = &darwin_fd_events;
+    }
     darwin_files_init(&(DarwinFileHost){.table = &task.files, .block = &darwin_io_hooks, .broker = broker,
                                         .in_instance = in_instance, .broken_pipe = broken_pipe});
     return mount_file_systems() || install_standard_streams() ? -1 : 0;
@@ -1104,6 +1109,19 @@ static int64_t guest_nanosleep(uint64_t request, uint64_t remainder) {
     return -darwin_linux_errno(error);
 }
 
+static int prepare_fork_poll_descriptions(void) {
+    // A host fork copies the wrappers. Give both copies the same pipe identity
+    // before kernel_files_fork_prepare can add the child's hold.
+    for (int fd = 0; fd < GUEST_FD_LIMIT; ++fd) {
+        const GuestFdResource *file = guest_fd_get(&task.files, fd);
+        if (!file || file->ops != &darwin_file_ops) continue;
+        KernelObjectId id;
+        int error = file->ops->poll_description(file->metadata, 1, &id);
+        if (error < 0) return error;
+    }
+    return 0;
+}
+
 static int64_t fork_guest(void) {
     if (!task.in_instance) {
         pid_t child = fork();
@@ -1115,6 +1133,8 @@ static int64_t fork_guest(void) {
         }
         return child < 0 ? -darwin_linux_errno(errno) : child;
     }
+    int prepared = prepare_fork_poll_descriptions();
+    if (prepared) return prepared;
     int ready[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, ready)) return -darwin_linux_errno(errno);
     pid_t child = fork();
@@ -1127,7 +1147,7 @@ static int64_t fork_guest(void) {
         if (result != sizeof(byte)) _exit(125);
         shared_instance.processes.self = getpid();
         kernel_local_instance_forked(&shared_instance);
-        darwin_fd_events_after_fork();
+        kernel_epoll_forked();
         kernel_files_after_fork(&task.kernel_files, 1);
         kernel_wake_service_arm(&shared_instance.wake, 1);
         darwin_futex_reset_after_fork();
@@ -1326,9 +1346,15 @@ static int64_t operation(KernelTask *kernel_task, GuestOperation op, const uint6
     if (op >= GUEST_SOCKET && op <= GUEST_RECVMSG) return guest_socket_operation(&sockets, op, args);
     int fd = (int)(uint32_t)args[0];
     switch (op) {
-    case GUEST_TIMERFD_CREATE: return darwin_timerfd_create(args[0], args[1]);
-    case GUEST_TIMERFD_SET: return darwin_timerfd_set(fd, args[1], args[2], args[3]);
-    case GUEST_TIMERFD_GET: return darwin_timerfd_get(fd, args[1]);
+    case GUEST_TIMERFD_CREATE:
+        return task.in_instance ? kernel_timerfd_create(&task.files, (int)(uint32_t)args[0], (unsigned)args[1])
+                                : darwin_timerfd_create(args[0], args[1]);
+    case GUEST_TIMERFD_SET:
+        return task.in_instance ? kernel_timerfd_settime_guest(&task.files, task.memory, args)
+                                : darwin_timerfd_set(fd, args[1], args[2], args[3]);
+    case GUEST_TIMERFD_GET:
+        return task.in_instance ? kernel_timerfd_gettime_guest(&task.files, task.memory, args)
+                                : darwin_timerfd_get(fd, args[1]);
     case GUEST_GETRANDOM: return darwin_guest_random(task.memory, args);
     case GUEST_CLOCK_GETTIME: case GUEST_CLOCK_GETRES: case GUEST_GETTIMEOFDAY:
         return linux_clock_operation(task.memory, op, args, darwin_sample_clock);
@@ -1439,7 +1465,7 @@ static int64_t operation(KernelTask *kernel_task, GuestOperation op, const uint6
     }
 }
 
-const GuestHost darwin_guest_host = {
+GuestHost darwin_guest_host = {
     .files = &task.files, .kernel_files = &task.kernel_files, .operation = operation, .events = &darwin_fd_events,
     .native_memfd = 1,
 };

@@ -44,6 +44,8 @@ int darwin_memfd_file(int fd, const char *name, uint32_t seals, GuestFdResource 
 
 // The proxy file system that opened `file`, NULL when it is not one of its files.
 const void *darwin_file_owner(const GuestFdResource *file);
+// The native descriptor of a pollable Darwin file, or -1.
+int darwin_file_poll_fd(const GuestFdResource *file);
 // The host descriptor of a file the guest may map, or read as the host's file (a regular file, a
 // memfd, a standard stream), -1 for anything else.
 int darwin_file_mappable(const GuestFdResource *file);
