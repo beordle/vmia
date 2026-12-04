@@ -240,11 +240,18 @@ class WindowsWine(Backend):
     timeout_multiplier = 4
     GUEST_ROOT = '/vmia-test'
 
+    # How long wine's server, and with it the prefix's services, outlive the last case: longer than
+    # any pause between cases, so that the services start once per run (start_services).
+    SERVICES_LINGER = 60
+
     def available(self):
         super().available()
         self.wine = shutil.which(os.environ.get('WINE', 'wine'))
         if not self.wine:
             raise BackendUnavailable(f'{self.cell.id}: wine not found; set WINE')
+        self.wineserver = shutil.which(os.environ.get('WINESERVER', 'wineserver'))
+        if not self.wineserver:
+            raise BackendUnavailable(f'{self.cell.id}: wineserver not found; set WINESERVER')
 
     def prepare(self, root):
         out = self._build_once('windows-x64-engine-test', runtime_digest(),
@@ -252,6 +259,26 @@ class WindowsWine(Backend):
                                 '--engine-test'])
         self.executable = out / 'elfrun-engine-test.exe'
         self.prefix = os.environ.get('WINEPREFIX') or str(self.work / 'wineprefix')
+        self.start_services()
+
+    def environment(self):
+        return {'HOME': os.environ.get('HOME', '/root'), 'PATH': '/usr/bin:/bin', 'WINEPREFIX': self.prefix,
+                'WINEDEBUG': '-all'}
+
+    def start_services(self):
+        """Starts wine's server and the prefix's services (services.exe, rpcss.exe, ...). Wine
+        would start them on the first launch that finds none, as daemons in sessions of their own
+        that keep that launch's standard streams: the case would hold the services' streams and
+        their start-up time, and they would start again in every pause between cases. Started here,
+        with no streams, they last until SERVICES_LINGER seconds after the last case, and end by
+        themselves, so that runs sharing the prefix (check_build.sh's U runs two suites at once) need
+        not agree on who stops them. A server already running keeps its own linger time."""
+        quiet = {'stdin': subprocess.DEVNULL, 'stdout': subprocess.DEVNULL, 'stderr': subprocess.DEVNULL,
+                 'env': self.environment()}
+        subprocess.run([self.wineserver, f'--persistent={self.SERVICES_LINGER}'], timeout=60, **quiet)
+        result = subprocess.run([self.wine, 'wineboot'], timeout=300, **quiet)
+        if result.returncode:
+            raise BackendUnavailable(f'{self.cell.id}: wineboot failed in {self.prefix} (exit {result.returncode})')
 
     def guest_root(self, root):
         return self.GUEST_ROOT
@@ -271,9 +298,7 @@ class WindowsWine(Backend):
             argv.append(f'--cpu={self.cell.cpu}')
         argv += ['--mount', f'{self.GUEST_ROOT}={windows_path(root)}', '--argv0', program,
                  windows_path(host_program), *invocation.argv[1:]]
-        env = {'HOME': os.environ.get('HOME', '/root'), 'PATH': '/usr/bin:/bin', 'WINEPREFIX': self.prefix,
-               'WINEDEBUG': '-all'}
-        return Launch(argv, env, None)
+        return Launch(argv, self.environment(), None)
 
 
 BACKENDS = {backend.name: backend for backend in (LinuxNative, LinuxWorker, WindowsWine)}
@@ -351,12 +376,26 @@ def kill_running():
         kill_session(session)
 
 
+def _streams(process, wait):
+    """The launch's standard streams, read until they end or for wait more seconds. A process
+    outside the launch's session that holds them (one that made a session of its own, as a daemon
+    does) would otherwise keep them open after the launch and its session ended."""
+    try:
+        return process.communicate(timeout=wait)
+    except subprocess.TimeoutExpired as pending:
+        process.wait()        # the launch has ended or been killed: only the holder is left
+        return pending.output or b'', pending.stderr or b''
+
+
+STREAMS_GRACE = 2.0        # seconds the streams may stay open after the launch has ended
+
+
 def execute(launch, cwd, timeout, limit=1 << 20):
     """Runs a launch in a session of its own, with no standard input, and kills the session at the
     timeout, or when its processes use more than 1/MEMORY_SHARE of the host's memory
-    (Completed.stopped says so). Standard
-    streams are kept up to limit bytes each. Returns the fields of tests/external/bridge.py's
-    Completed."""
+    (Completed.stopped says so). Standard streams are kept up to limit bytes each, and for at most
+    STREAMS_GRACE seconds after the launch ended (_streams). Returns the fields of
+    tests/external/bridge.py's Completed."""
     started = time.monotonic()
     memory_limit = _memory_total() // MEMORY_SHARE
     extra = {}
@@ -372,16 +411,19 @@ def execute(launch, cwd, timeout, limit=1 << 20):
                 stdout, stderr = process.communicate(timeout=min(1.0, max(0.0, started + timeout - time.monotonic())))
                 break
             except subprocess.TimeoutExpired:
+                if process.poll() is not None:
+                    kill_session(process.pid)
+                    stdout, stderr = _streams(process, STREAMS_GRACE)
+                    break
                 if time.monotonic() >= started + timeout:
-                    # A process left behind can hold the streams open after the case itself ended.
-                    timed_out = process.poll() is None
+                    timed_out = True
                 elif (used := _session_memory(members := _session_members(process.pid))) > memory_limit:
                     stopped = (f'more than 1/{MEMORY_SHARE} of the memory ({used >> 20} MiB in '
                                f'{len(members)} processes)')
                 else:
                     continue
                 kill_session(process.pid)
-                stdout, stderr = process.communicate()
+                stdout, stderr = _streams(process, STREAMS_GRACE)
                 break
     finally:
         kill_session(process.pid)

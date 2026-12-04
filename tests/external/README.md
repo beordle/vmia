@@ -699,6 +699,14 @@ What the implementation settled:
   this limit it took the machine's memory and the kernel killed every run on it. A limit on the
   number of processes stopped that case on every backend; memory stops it only where it is a
   danger.
+- **Streams.** A case ends when its first process exits: the runner then kills the rest of its
+  session and reads its standard streams for at most 2 more seconds (`backends.STREAMS_GRACE`),
+  since a daemon in a session of its own may hold them. Wine starts its server and the prefix's
+  services (`services.exe`, `rpcss.exe`, …) on the first launch that finds none, as such daemons:
+  they kept the streams of the gVisor case that started them, and its batch waited for them
+  forever. The wine backend therefore starts them itself, with no streams, before the first case
+  (`WindowsWine.start_services`); they end by themselves a minute after the last case, so two runs
+  sharing the prefix need not agree on who stops them.
 - **Batches.** gVisor's cases of one binary run as one gtest process (up to 64 cases and 6000 bytes
   of names, for the Windows command line), as a Bazel shard runs them; the output is cut at the
   `[ RUN ]` and end markers into each case's own `Completed`, and every case a batch leaves
