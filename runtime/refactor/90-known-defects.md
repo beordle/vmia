@@ -327,3 +327,18 @@ Per-thread credentials live in the process table (record v3); core/ makes every 
 | Tar owners through the macOS CLI | `vmia import`/`vmia pull` extract with the host's tar as the host user: owners are lost (the standard user's). `windows/build.py pack_rootfs_tar` keeps them in `ELFROOT3` | write `user.vmia.owner` after extraction, or pack from the tar |
 | Windows EAs untested | `nt_owner_read`/`nt_set_owner` are linked, not run: Wine has neither `NtQueryEaFile` nor `NtSetEaFile`, so the wine smoke covers only the fallback (standard user, `EPERM` for another owner) | run tests/linux/cred.c's host-directory cases on Windows |
 | Credentials without a table | Windows ARM64 and macOS keep credentials in the task: `kill` permission against other processes uses host pids there | with an instance on those workers |
+
+## Object scope (21-object-scope.md)
+
+Objects whose state Linux shares between processes but a worker keeps per process. Each is confirmed by a check of `tests/linux/scope.c`, listed as a known failure (`tests/linux/scope_expected_failures.txt`, `tests/windows/scope_expected_failures.txt`); 21-object-scope.md, section 3, ranks them and section 5 gives the fix.
+
+| Problem | Where | Fix |
+| --- | --- | --- |
+| Shared futexes do not cross processes on Windows and macOS (G1) | Each worker's own table (`worker/win32_x86_64.c` `worker.futex`, `host/darwin/guest_futex.c`): process-shared mutexes, condition variables and `sem_t` waiters sleep to their timeout | A shared futex table in the instance, keyed by shared object identity and offset (21-object-scope.md, section 4) |
+| Process objects after fork (G2) | Windows: the child has no internet sockets, eventfd, timerfd, epoll or signalfd; Linux: eventfd, timerfd and epoll become two copies | Hand sockets over through the broker; eventfd, timerfd and epoll in the instance |
+| tmpfs open file descriptions and FIFOs (G3) | Offset and status flags are each process's on every worker (the `/tmp` of a Windows worker whose root is a pack is a tmpfs); a tmpfs FIFO's pipe is each process's | Open file descriptions as instance records once shared; FIFOs in the instance |
+| Locks core keeps (G4) | `core/file_lock.c` is per process: tmpfs files on every worker, OFD locks on macOS | The lock table in the instance, by object identity |
+| Windows status flags (G5) | `WindowsFile.flags` is copied by fork: `F_SETFL` in one process is not the other's | The open file description's record |
+| No memfd, SysV IPC or POSIX message queues on the Linux and Windows workers (G7, G8) | `ENOSYS` | memfd as an unnamed tmpfs node; `core/sysvipc.c` in the instance |
+| Other processes' attributes and per-process limits (G9) | `prlimit` of another pid `EPERM`, `setpriority` and `setitimer` `ENOSYS`, `setrlimit` keeps only `RLIMIT_CORE`, no pidfd, `/proc/PID/fd` of another process `EACCES` | rlimits and priorities in the process table |
+| inotify never fires (G10) | `core/sys_misc.c` `inotify_init_guest` | A watch table by object identity beside the dcache journal |
