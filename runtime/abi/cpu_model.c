@@ -320,41 +320,10 @@ static void host_aarch64_words(uint64_t words[GUEST_CPU_WORDS]) {
 #endif
 
 int guest_cpu_host(GuestMachine machine, GuestCpuModel *out) {
-#if HOST_X86_64
-    if (machine != GUEST_X86_64) return -1;
-    *out = (GuestCpuModel){.format = GUEST_CPU_MODEL_FORMAT, .machine = GUEST_X86_64, .baseline = GUEST_CPU_HOST};
-    unsigned a, b, c, d, max = __get_cpuid_max(0, NULL);
-    if (max >= 1) {
-        __cpuid(1, a, b, c, d);
-        out->words[GUEST_CPU_X86_LEAF1] = d | (uint64_t)c << 32;
-        if (c & 1u << X86_OSXSAVE_BIT) out->words[GUEST_CPU_X86_XCR0] = host_xgetbv0();
-    }
-    if (max >= 7) {
-        __cpuid_count(7, 0, a, b, c, d);
-        out->words[GUEST_CPU_X86_LEAF7] = b | (uint64_t)c << 32;
-        uint64_t edx = d;
-        if (a >= 1) __cpuid_count(7, 1, a, b, c, d);
-        else a = 0;
-        out->words[GUEST_CPU_X86_LEAF7_EDX] = edx | (uint64_t)a << 32;
-    }
-    if (max >= 0xd) {
-        __cpuid_count(0xd, 1, a, b, c, d);
-        out->words[GUEST_CPU_X86_XSAVE] = a;
-    }
-    if (__get_cpuid_max(0x80000000u, NULL) >= 0x80000001u) {
-        __cpuid(0x80000001u, a, b, c, d);
-        out->words[GUEST_CPU_X86_EXT1] = d | (uint64_t)c << 32;
-    }
+    const GuestHostCpu *host = guest_host_cpu();
+    if (!host->model_known || host->model.machine != machine) return -1;
+    *out = host->model;
     return 0;
-#elif HOST_AARCH64
-    if (machine != GUEST_AARCH64) return -1;
-    *out = (GuestCpuModel){.format = GUEST_CPU_MODEL_FORMAT, .machine = GUEST_AARCH64, .baseline = GUEST_CPU_HOST};
-    host_aarch64_words(out->words);
-    return 0;
-#else
-    (void)machine, (void)out;
-    return -1;
-#endif
 }
 
 const char *guest_cpu_feature_name(GuestMachine machine, GuestCpuFeature feature) {
@@ -461,9 +430,9 @@ static const struct {
     [7] = {1664, 1024}, [9] = {2688, 8},     [17] = {2752, 64}, [18] = {2816, 8192},
 };
 
-// The area of `features` with each component where the table puts it, or where the host's CPUID
-// says (`host`, on an x86-64 host only). Components neither knows are left out.
-static void xstate_layout(GuestX86Xstate *out, uint64_t features, int host) {
+// The area of `features` with each component where the table puts it, or where `where` has it
+// (the host's, read from CPUID 0xd). Components neither knows are left out.
+static void xstate_layout(GuestX86Xstate *out, uint64_t features, const GuestX86Xstate *where) {
     memset(out, 0, sizeof(*out));
     out->size = GUEST_X86_XSTATE_LEGACY;
     if (!features) return;
@@ -471,17 +440,8 @@ static void xstate_layout(GuestX86Xstate *out, uint64_t features, int host) {
     out->size = GUEST_X86_XSTATE_LEGACY + GUEST_X86_XSTATE_HEADER;
     for (unsigned c = 2; c < GUEST_X86_XSTATE_COMPONENTS; ++c) {
         if (!(features >> c & 1)) continue;
-        uint32_t offset = x86_standard_xstate[c].offset, bytes = x86_standard_xstate[c].bytes;
-#if HOST_X86_64
-        if (host) {
-            unsigned a, b, ecx, d;
-            __cpuid_count(0xd, c, a, b, ecx, d);
-            if (ecx & 1) continue; // a supervisor component, which no user area has
-            offset = b, bytes = a;
-        }
-#else
-        (void)host;
-#endif
+        uint32_t offset = where ? where->offset[c] : x86_standard_xstate[c].offset;
+        uint32_t bytes = where ? where->bytes[c] : x86_standard_xstate[c].bytes;
         if (!bytes || offset < GUEST_X86_XSTATE_LEGACY + GUEST_X86_XSTATE_HEADER) continue;
         out->features |= UINT64_C(1) << c;
         out->offset[c] = offset;
@@ -492,32 +452,100 @@ static void xstate_layout(GuestX86Xstate *out, uint64_t features, int host) {
 
 void guest_cpu_x86_xstate(const GuestCpuModel *model, GuestX86Xstate *out) {
     int xsave = model->machine == GUEST_X86_64 && (model->words[GUEST_CPU_X86_LEAF1] & HIGH(X86_OSXSAVE_BIT));
-    xstate_layout(out, xsave ? model->words[GUEST_CPU_X86_XCR0] : 0, model->baseline == GUEST_CPU_HOST);
+#if HOST_X86_64
+    const GuestX86Xstate *where = model->baseline == GUEST_CPU_HOST ? &guest_host_cpu()->xstate : NULL;
+#else
+    const GuestX86Xstate *where = NULL;
+#endif
+    xstate_layout(out, xsave ? model->words[GUEST_CPU_X86_XCR0] : 0, where);
 }
 
 int guest_cpu_x86_host_xstate(GuestX86Xstate *out) {
 #if HOST_X86_64
-    // CPUID is slow in a virtual machine, and signal frames ask for every signal: the first caller
-    // keeps what it found (0: not yet, 1: being found, 2: kept).
-    static GuestX86Xstate kept;
-    static _Atomic int state;
-    if (atomic_load_explicit(&state, memory_order_acquire) == 2) {
-        *out = kept;
-        return 0;
-    }
-    unsigned a, b, c, d;
-    __cpuid(1, a, b, c, d);
-    xstate_layout(out, c & 1u << X86_OSXSAVE_BIT ? host_xgetbv0() : 0, 1);
-    int expected = 0;
-    if (atomic_compare_exchange_strong_explicit(&state, &expected, 1, memory_order_acq_rel, memory_order_acquire)) {
-        kept = *out;
-        atomic_store_explicit(&state, 2, memory_order_release);
-    }
+    *out = guest_host_cpu()->xstate;
     return 0;
 #else
-    xstate_layout(out, 0xe7, 0); // x87, SSE, AVX and AVX-512, where the table puts them
+    xstate_layout(out, 0xe7, NULL); // x87, SSE, AVX and AVX-512, where the table puts them
     return -1;
 #endif
+}
+
+// ---- The host's CPU, read once (cpu_model.h) ----------------------------------------------------
+
+void guest_host_cpu_probe(GuestHostCpu *out) {
+    *out = (GuestHostCpu){.format = GUEST_HOST_CPU_FORMAT};
+    GuestCpuModel *model = &out->model;
+#if HOST_X86_64
+    *model = (GuestCpuModel){.format = GUEST_CPU_MODEL_FORMAT, .machine = GUEST_X86_64, .baseline = GUEST_CPU_HOST};
+    out->model_known = 1;
+    unsigned a, b, c, d, max = __get_cpuid_max(0, NULL);
+    if (max >= 1) {
+        __cpuid(1, a, b, c, d);
+        model->words[GUEST_CPU_X86_LEAF1] = d | (uint64_t)c << 32;
+        if (c & 1u << X86_OSXSAVE_BIT) model->words[GUEST_CPU_X86_XCR0] = host_xgetbv0();
+    }
+    if (max >= 7) {
+        __cpuid_count(7, 0, a, b, c, d);
+        model->words[GUEST_CPU_X86_LEAF7] = b | (uint64_t)c << 32;
+        uint64_t edx = d;
+        if (a >= 1) __cpuid_count(7, 1, a, b, c, d);
+        else a = 0;
+        model->words[GUEST_CPU_X86_LEAF7_EDX] = edx | (uint64_t)a << 32;
+    }
+    // Where each user component of XCR0 is: CPUID 0xd, one subleaf each.
+    GuestX86Xstate where = {0};
+    uint64_t xcr0 = model->words[GUEST_CPU_X86_XCR0];
+    if (max >= 0xd) {
+        __cpuid_count(0xd, 1, a, b, c, d);
+        model->words[GUEST_CPU_X86_XSAVE] = a;
+        for (unsigned component = 2; component < GUEST_X86_XSTATE_COMPONENTS; ++component) {
+            if (!(xcr0 >> component & 1)) continue;
+            __cpuid_count(0xd, component, a, b, c, d);
+            if (c & 1) continue; // a supervisor component, which no user area has
+            where.offset[component] = b, where.bytes[component] = a;
+            if (c & 2) out->xstate_aligned |= 1u << component;
+        }
+    }
+    xstate_layout(&out->xstate, xcr0, &where);
+    unsigned extended = __get_cpuid_max(0x80000000u, NULL);
+    if (extended >= 0x80000001u) {
+        __cpuid(0x80000001u, a, b, c, d);
+        model->words[GUEST_CPU_X86_EXT1] = d | (uint64_t)c << 32;
+    }
+    if (extended >= 0x80000007u) {
+        __cpuid(0x80000007u, a, b, c, d);
+        out->tsc_invariant = d >> 8 & 1;
+    }
+#elif HOST_AARCH64
+    *model = (GuestCpuModel){.format = GUEST_CPU_MODEL_FORMAT, .machine = GUEST_AARCH64, .baseline = GUEST_CPU_HOST};
+    out->model_known = 1;
+    host_aarch64_words(model->words);
+#else
+    (void)model;
+#endif
+}
+
+// The host's CPU of this process: the one adopted, or `probed` once a first caller read it.
+static const GuestHostCpu *_Atomic host_cpu;
+static GuestHostCpu probed;
+
+void guest_host_cpu_adopt(const GuestHostCpu *cpu) {
+    if (cpu->format == GUEST_HOST_CPU_FORMAT) atomic_store_explicit(&host_cpu, cpu, memory_order_release);
+}
+
+const GuestHostCpu *guest_host_cpu(void) {
+    const GuestHostCpu *cpu = atomic_load_explicit(&host_cpu, memory_order_acquire);
+    if (cpu) return cpu;
+    // The first caller reads it; one that comes meanwhile waits for it (0: not yet, 1: being read).
+    static _Atomic int reading;
+    int expected = 0;
+    if (atomic_compare_exchange_strong_explicit(&reading, &expected, 1, memory_order_acq_rel, memory_order_acquire)) {
+        guest_host_cpu_probe(&probed);
+        const GuestHostCpu *none = NULL;
+        atomic_compare_exchange_strong_explicit(&host_cpu, &none, &probed, memory_order_acq_rel, memory_order_acquire);
+    }
+    while (!(cpu = atomic_load_explicit(&host_cpu, memory_order_acquire))) {}
+    return cpu;
 }
 
 // CPUID 0xd, the XSAVE leaf: only the components the guest's XCR0 has, where its area has them

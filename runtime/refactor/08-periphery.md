@@ -42,3 +42,78 @@
 ## 8.5 目录归位
 
 由 [19-layout.md](19-layout.md) 取代并完成：`runtime/` 顶层是 `abi/`、`arch/`、`cli/`、`core/`、`display/`、`engine/`、`host/`、`tools/`、`worker/`（另有文档目录 `refactor/`），`linux/`、`macos/`、`windows/` 不再存在。与本节原来的设想不同，没有 `launcher/<os>/`：launcher、broker、supervisor 这些宿主进程和宿主原语一起在 `host/<os>/`，免得出现第二条按宿主分的目录轴（19-layout.md 第 1 节）。`core/linux.c` 拆成 `core/trace.c`、`core/sys_misc.c`、`core/syscall.c`，`guest_initial_stack` 进了 `core/program.c`。
+
+## 8.6 启动预算
+
+Linux worker 跑一个静态 hello 的测法是 `perf stat -r 200`，在 4 核虚拟机上，CPUID 每次陷出约 7 µs。改动前是 3.4 ms CPU、3.9 ms 墙钟、1351 次缺页；原生约 0.03 ms CPU、0.2 ms 墙钟、4 次缺页。按 perf 采样，时间花在：实例共享内存的格式化（把约 36 MB 的表清零）、CPUID（每次启动 99 次，其中 ld.so 79 次、我们 20 次）、栈探测、ld.so 的重定位、broker 和 seccomp。改动按归属分成下面四条约定。宿主无关的部分在 core 和 abi，各宿主自己的部分只在适配层。
+
+- **新实例的共享内存是零，零就是空**（`core/instance.h`）。
+  - `KernelInstanceShared` 来自新的匿名共享映射（Windows 上是新 section），本来就是零。各表的 `*_format` 只写不为零的头部和计数，不再清整张表，所以只碰到用到的页。
+  - 复用内存的路径自己清零：快照恢复（`core/snapshot.c`）用 `calloc`，macOS 的 `instance_jobs.c` 也一样。
+  - 进程表记下用过的槽数（`KernelPidTable.used`），查找和遍历只走用过的槽。所以 4096 个槽的表在启动时只碰头一页。
+- **宿主的 CPU 每个实例只读一次**（`abi/cpu_model.h` 的 `GuestHostCpu`）。
+  - 记录的内容是模型、XSAVE 布局、`xstate_aligned` 和不变 TSC。
+  - 实例格式化时探测一次，结果放进共享内存。同一实例的每个 worker 经 `guest_host_cpu_adopt` 收养这份记录，不再各自执行 CPUID。
+  - 引擎的向量状态、信号帧的 XSAVE 位置、`XGETBV` 模拟和 vDSO 计数器都读这份记录。
+  - 没有实例的进程（工具、测试）在第一次用到时自己探测。
+- **系统调用过滤器每个实例只装一次**。Linux broker 在 fork 第一个 worker 之前装上（`host/linux/broker.c`）。过滤器随 fork、clone 继承，所以 worker 和 keeper 不再各装一次。
+- **Linux worker 是静态 PIE**（`tools/build_linux.sh`）。这样就没有 ld.so 的装载和重定位，也没有 ld.so 自己的 CPUID 探测。
+  - 也比较过 musl：线程创建快约 40%，但 fork、exec 的微基准和 glibc 静态 PIE 相当，启动也不更快，还要另一套 libc 的构建链。所以用 glibc。
+
+另外两处小改动：
+- `run_on_dispatch_stack` 的大栈帧去掉了 GCC 的栈冲突探测。那块栈由 worker 自己分配、整块映射，探测只是逐页碰一遍。
+- 影子引擎的静态状态本来就是零，不再清零。
+
+结果（同一台机器，持锁交错测量）：
+
+| | CPU | 墙钟 | 缺页 | CPUID | 执行指令 |
+| --- | --- | --- | --- | --- | --- |
+| 之前 | 3.37–3.40 ms | 3.93–3.95 ms | 1351 | 99 | 4.85 M |
+| 之后 | 1.67 ms | 2.08 ms | 286 | 84 | 1.27 M |
+| 原生 hello | 0.03 ms | 0.2–0.3 ms | 4 | 0（静态）/ 69（glibc 动态） | |
+
+`tests/perf/bench.py`（`--matrix main`，中位数，毫秒）在共用的机器上测，噪声大，原生一列在两次之间也差到 ±30%：
+
+| 用例 | 之前 原生 / vmia | 之后 原生 / vmia |
+| --- | --- | --- |
+| `start.static` | 2.30 / 6.49（2.82×） | 2.09 / 3.70（1.77×） |
+| `start.static-pie` | 1.88 / 5.22（2.78×） | 2.06 / 3.91（1.90×） |
+| `start.dynamic-glibc` | 1.85 / 8.29（4.49×） | 3.07 / 8.30（2.70×） |
+| `start.python` | 9.25 / 53.8（5.81×） | 10.3 / 62.4（6.04×） |
+
+`start.dynamic-glibc`、`start.python` 的 vmia 一列受机器负载影响，比例看不出改进。这两个用例的额外时间主要在 guest 自己：ld.so 的 69 次 CPUID 和翻译。
+
+逐步的效果：
+
+| 步骤 | 效果 |
+| --- | --- |
+| 零即空 | CPU 3.4 → 2.3 ms，缺页 1351 → 673 |
+| CPU 记录 | CPU 约 −6% |
+| 去掉栈探测 | CPU −0.35 ms，缺页 584 → 337 |
+| 静态 PIE | CPU 约 −0.1–0.3 ms，缺页 322 → 285 |
+
+**剩下的 1.67 ms 花在哪里，为什么还在：**
+
+- **glibc 自己的 CPUID：约 26%。** glibc 的 `init_cpu_features` 和缓存信息（`intel_check_word`、`handle_intel`）在每个 glibc 进程里执行约 69 次 CPUID，静态、动态都一样，在虚拟机里约 0.45 ms。只要 worker 用 glibc 就去不掉。物理机上 CPUID 不陷出，这一项会小得多。
+- **我们的 15 次 CPUID：约 6%。** 这是实例里第一个 worker 的探测，之后的 worker 直接收养记录。
+- **其他各项：**
+
+  | 项目 | 占比 |
+  | --- | --- |
+  | 翻译 | 约 9% |
+  | fork 和 exec 本身 | 约 7% |
+  | 路径解析 | 约 3% |
+  | owner xattr | 约 3% |
+  | broker 经 `/proc` 监视子进程 | 约 3% |
+  | seccomp | 约 2% |
+  | 信号处置的继承（57 次查询、约 69 次设置） | 未单独计 |
+
+- **guest 的 CPUID 不走缓存。**
+  - `host` 基线下，guest 直接执行 CPUID，不陷入。
+  - 具名基线下，guest 陷入 `emulate_cpuid`，它仍执行真实的 CPUID，再按基线屏蔽。
+  - 所以 glibc 的 guest 每次 exec 付 69 次 CPUID：hello-glibc 在 worker 下共 153 次，即 worker 84 次加 guest 69 次。
+  - 后续：模拟的 CPUID 从 `GuestHostCpu` 和缓存的叶子回答；`host` 基线也可以选择陷入，再从缓存回答。
+- **其余缺页：**
+  - `guest_fd_table_init` 清零整张表，17 次。测试把表放在栈上，所以没有改成零即空。
+  - owner 缓存的 `calloc`，21 次。
+  - 通道、FUSE、唤醒各自的 `process_gone` 扫描，约 20 次。

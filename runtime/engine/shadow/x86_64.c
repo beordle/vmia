@@ -8,7 +8,6 @@
 #include "../../core/exec_hooks.h"
 #include "../../core/host_sync.h"
 
-#include <cpuid.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -428,20 +427,15 @@ static void no_op(void) {}
 // and AVX-512, as far as the host's OS has enabled them (XCR0). 0 without XSAVEOPT (which skips
 // what the guest left alone since it was restored), or when they do not fit in X86ThreadState.
 static uint64_t guest_vector_state(void) {
-    enum { X87_SSE_AVX = 0x7, AVX512 = 0xe0, OSXSAVE = 1u << 27, XSAVEOPT = 1 };
-    unsigned eax, ebx, ecx, edx;
-    if (!__get_cpuid(1, &eax, &ebx, &ecx, &edx) || !(ecx & OSXSAVE)) return 0;
-    __cpuid_count(0xd, 1, eax, ebx, ecx, edx);
-    if (!(eax & XSAVEOPT)) return 0;
-    uint32_t low, high;
-    __asm__ volatile("xgetbv" : "=a"(low), "=d"(high) : "c"(0));
-    uint64_t mask = (((uint64_t)high << 32) | low) & (X87_SSE_AVX | AVX512);
+    enum { X87_SSE_AVX = 0x7, AVX512 = 0xe0, XSAVEOPT = 1 };
+    const GuestHostCpu *cpu = guest_host_cpu();
+    const GuestX86Xstate *area = &cpu->xstate; // no components without OSXSAVE
+    if (!(cpu->model.words[GUEST_CPU_X86_XSAVE] & XSAVEOPT)) return 0;
+    uint64_t mask = area->features & (X87_SSE_AVX | AVX512);
     size_t end = 512 + 64; // the legacy area and the XSAVE header
-    for (unsigned component = 2; component < 8; ++component) {
-        if (!(mask & (UINT64_C(1) << component))) continue;
-        __cpuid_count(0xd, component, eax, ebx, ecx, edx);
-        if ((size_t)ebx + eax > end) end = (size_t)ebx + eax; // offset + size
-    }
+    for (unsigned component = 2; component < 8; ++component)
+        if (mask >> component & 1 && (size_t)area->offset[component] + area->bytes[component] > end)
+            end = (size_t)area->offset[component] + area->bytes[component];
     return end <= X86_XSAVE_BYTES ? mask : 0;
 }
 
@@ -459,11 +453,8 @@ GuestVdsoCounter x86_shadow_vdso_counter(const X86InsnPolicy *policy, uint64_t (
                                          int host_tsc_trusted) {
     GuestVdsoCounter none = {0};
     switch (policy->actions[X86_INSN_RDTSC]) {
-    case X86_INSN_RUN: {
-        unsigned eax, ebx, ecx, edx;
-        int invariant = __get_cpuid(0x80000007, &eax, &ebx, &ecx, &edx) && (edx & (1u << 8));
-        return invariant && host_tsc_trusted ? (GuestVdsoCounter){.read = host_tsc} : none;
-    }
+    case X86_INSN_RUN:
+        return guest_host_cpu()->tsc_invariant && host_tsc_trusted ? (GuestVdsoCounter){.read = host_tsc} : none;
     case X86_INSN_EMULATE:
         if (read_tsc) return (GuestVdsoCounter){.read = read_tsc};
         return (GuestVdsoCounter){.read = guest_clock_counter, .hz = UINT64_C(1000000000)};
@@ -478,6 +469,8 @@ int x86_shadow_init(const X86ShadowHost *host) {
     if (!x86_insn_policy_supported(&with.policy, &with.insn)) return -1;
     uint64_t xsave_mask = guest_vector_state();
     if (!xsave_mask) return -1;
+    // The engine's state is static, zero as the process starts: what is not set here stays so,
+    // untouched until used.
     engine.xsave_mask = xsave_mask;
     engine.bank_limit = X86_MAX_BANKS;
     engine.bank_code_limit = X86_BANK_BYTES;

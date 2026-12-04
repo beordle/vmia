@@ -81,6 +81,7 @@ typedef struct {
 // Linux's default ip_local_port_range.
 enum { KERNEL_LOOPBACK_EPHEMERAL_LOW = 32768, KERNEL_LOOPBACK_EPHEMERAL_HIGH = 60999 };
 
+// Makes zeroed memory an empty table: writes its counters only (core/instance.h, "Zeroed is empty").
 void kernel_loopback_init(KernelLoopbackTable *table);
 // One operation on the table; the caller holds the instance's lock. 0 or a negative Linux errno.
 int64_t kernel_loopback_apply(KernelLoopbackTable *table, KernelLoopbackOperation operation, KernelLoopbackName *name,

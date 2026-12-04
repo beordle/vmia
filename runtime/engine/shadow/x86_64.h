@@ -150,7 +150,8 @@ typedef struct {
     int trace;
 } X86ShadowHost;
 
-// Also registers this engine's ExecHooks (core/exec_hooks.h); invalidation goes through them.
+// Once per process, before any other call. Also registers this engine's ExecHooks
+// (core/exec_hooks.h); invalidation goes through them.
 // Fails when the host lacks what the instruction policy needs, or XSAVE (the guest's vector
 // state is kept with it). Once per process, which the engine's state starts in as static storage
 // does: zero, and untouched until used (a new worker's pages are faulted in as it runs).
