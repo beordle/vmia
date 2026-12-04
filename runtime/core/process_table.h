@@ -146,6 +146,7 @@ typedef struct {
     uint32_t flags;        // KERNEL_PID_TABLE_SETUID
     _Atomic uint32_t lock; // 0, or the guest pid of the process that holds it
     int32_t last;          // the last id handed out
+    uint32_t used;         // records[used..] have never held a record (process_table.c, used_slots)
     // The instance's standard user (core/cred.h, KernelIdentity): the owner of host files that
     // record none, and the identity its first process started with.
     uint32_t standard_uid, standard_gid;
@@ -209,7 +210,8 @@ typedef struct KernelProcessTable {
 
 // ---- Setting up ---------------------------------------------------------------------------------
 
-// Formats fresh memory as an empty table.
+// Formats zeroed memory as an empty table: writes the header only (core/instance.h, "Zeroed is
+// empty"). Memory that held a table is zeroed first.
 void kernel_ptable_format(KernelPidTable *records);
 // Whether `records` (another process's of the instance) is a table this code reads. 0 or -EINVAL.
 int kernel_ptable_check(const KernelPidTable *records);

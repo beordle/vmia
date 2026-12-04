@@ -34,7 +34,6 @@
 #include "x86_64_internal.h"
 #include "../../core/guest.h"
 
-#include <cpuid.h>
 #include <string.h>
 
 enum {
@@ -255,22 +254,23 @@ enum { XSAVE_LEGACY_AND_HEADER = 512 + 64 };
 // Where component c (2 to 62) of an XSAVE area is, on this host's layout (CPUID 0xd): in the
 // standard form, or with bit 63 of the header's XCOMP_BV in the compacted form of the components
 // XCOMP_BV names (*size 0 when it does not).
+// The host's (guest_host_cpu) components are those of its XCR0, of which XCOMP_BV names some only.
 static void xstate_place(unsigned c, uint64_t xcomp_bv, uint64_t *offset, uint64_t *size) {
-    unsigned eax, ebx, ecx, edx;
+    const GuestHostCpu *cpu = guest_host_cpu();
+    const GuestX86Xstate *area = &cpu->xstate;
+    *offset = *size = 0;
+    if (c >= GUEST_X86_XSTATE_COMPONENTS) return;
     if (!(xcomp_bv >> 63)) {
-        __cpuid_count(0xd, c, eax, ebx, ecx, edx);
-        *offset = ebx;
-        *size = eax;
+        *offset = area->offset[c];
+        *size = area->bytes[c];
         return;
     }
     uint64_t at = XSAVE_LEGACY_AND_HEADER;
-    *size = 0;
     for (unsigned i = 2; i <= c; ++i) {
         if (!(xcomp_bv >> i & 1)) continue;
-        __cpuid_count(0xd, i, eax, ebx, ecx, edx);
-        if (ecx & 2) at = (at + 63) & ~(uint64_t)63; // aligned in the compacted form
-        if (i == c) *size = eax;
-        else at += eax;
+        if (cpu->xstate_aligned >> i & 1) at = (at + 63) & ~(uint64_t)63; // aligned in the compacted form
+        if (i == c) *size = area->bytes[i];
+        else at += area->bytes[i];
     }
     *offset = at;
 }

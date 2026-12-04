@@ -12,6 +12,7 @@
 //
 // Operations return what the system call returns: a value, or a negative Linux errno.
 
+#include "../abi/cpu_model.h"
 #include "channel.h"
 #include "dcache.h"
 #include "fd_table.h"
@@ -142,6 +143,15 @@ struct Instance {
 // exists (core/snapshot.c); one that saves more records stops
 // before `payloads`, because freezing drains or requeues every message first
 // (refactor/12-fuse.md, section 10), and a restored instance starts with them zeroed.
+//
+// Zeroed is empty. The host gives a new instance's memory zeroed, as fresh shared memory is (an
+// anonymous MAP_SHARED mapping on Linux, a new section on Windows), and every table here reads
+// all zeroes as empty but for a few header words: formatting writes those only
+// (kernel_local_instance_init), and a page of a table is first touched when something is put in
+// it. The tables are sized for the most an instance may hold (instance_limits.h), tens of
+// megabytes, of which a process that starts and ends touches a few pages; memset would fault in
+// every one of them. A format function that is given memory that held something (a snapshot's
+// table, a test's) is given it zeroed again by its caller.
 typedef struct {
     KernelPidTable processes;
     _Atomic uint32_t loopback_lock;
@@ -158,6 +168,7 @@ typedef struct {
     KernelLeaseTable leases;
     KernelTmpStore tmpfs;
     KernelDcacheJournal dcache; // host state too: what the directory entry caches forget
+    GuestHostCpu host_cpu;      // host state too: the host's CPU, read once (abi/cpu_model.h)
     // Transient, and last: see above.
     KernelChannelPayloads payloads;
 } KernelInstanceShared;
@@ -176,9 +187,11 @@ typedef struct {
 } KernelLocalInstance;
 
 // Sets up `local` over the shared state at `shared`: formatted first when `format` (a new
-// instance), else the one another process of the instance formatted (a fork child's). `host` and
-// `context` are the host's part of the process table, `wake` its wake-ups (core/wake.h; NULL:
-// none but within a process). 0 or a negative Linux errno.
+// instance, whose memory the host gives zeroed: see "Zeroed is empty" above, and whose host CPU it
+// reads), else the one another process of the instance formatted (a fork child's). Either way the
+// process takes the instance's host CPU as its own (guest_host_cpu_adopt). `host` and `context`
+// are the host's part of the process table, `wake` its wake-ups (core/wake.h; NULL: none but
+// within a process). 0 or a negative Linux errno.
 int kernel_local_instance_init(KernelLocalInstance *local, KernelInstanceShared *shared, int format,
                                const KernelProcessTableHost *host, const KernelWakeHost *wake, void *context);
 void kernel_local_instance_destroy(KernelLocalInstance *local);

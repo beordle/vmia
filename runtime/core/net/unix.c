@@ -601,7 +601,6 @@ static void collect(Op *op) {
 // ---- Setting up ---------------------------------------------------------------------------------
 
 void kernel_unix_format(KernelUnixArea *area) {
-    memset(area, 0, sizeof(*area));
     area->magic = KERNEL_UNIX_AREA_MAGIC;
     area->version = KERNEL_UNIX_AREA_VERSION;
 }

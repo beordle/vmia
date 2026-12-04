@@ -11,7 +11,9 @@
 // using the host kernel's 32-bit system calls.
 #pragma once
 
-// Installs the filter on every thread of the process, after its setup and before any guest code
-// runs. Returns 0, or -1 when the host refuses it (errno set); a worker that cannot filter does
-// not start the guest.
+// Installs the filter on every thread of the process. The instance's broker installs it once,
+// before it forks the instance's first process (host/linux/broker.h): every process of the
+// instance, the broker, the workers and their keepers, is forked from there and has it from its
+// start, before any guest code runs. Returns 0, or -1 when the host refuses it (errno set); an
+// instance that cannot filter does not start.
 int linux_syscall_filter_install(void);

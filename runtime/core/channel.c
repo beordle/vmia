@@ -11,7 +11,6 @@ enum { HANDLE_INDEX_BITS = 8, HANDLE_INDEX_MASK = (1u << HANDLE_INDEX_BITS) - 1 
 // ---- Records ------------------------------------------------------------------------------------
 
 void kernel_channel_format(KernelChannelArea *area) {
-    memset(area, 0, sizeof(*area));
     area->magic = KERNEL_CHANNEL_AREA_MAGIC;
     area->version = KERNEL_CHANNEL_AREA_VERSION;
     area->size = (uint32_t)sizeof(*area);

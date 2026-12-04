@@ -422,6 +422,9 @@ void linux_broker_start(KernelInstanceShared *shared, const KernelProcessTableHo
     }
     // Host orphans of the instance come to the broker, which keeps them its descendants.
     if (prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)) fail("cannot be the subreaper");
+    // Once for the instance: every process of it is forked from here and inherits the filter.
+    if (linux_syscall_filter_install())
+        fail("cannot install the system call filter (ELFRUN_UNSAFE_NO_SECCOMP=1 runs without it)");
     fflush(NULL);
     pid_t first = fork();
     if (first < 0) fail("cannot start the first process");
@@ -438,6 +441,5 @@ void linux_broker_start(KernelInstanceShared *shared, const KernelProcessTableHo
     channel = ends[0];
     watch = watched[1];
     broker.first = first;
-    if (linux_syscall_filter_install()) fail("cannot install the system call filter");
     serve();
 }

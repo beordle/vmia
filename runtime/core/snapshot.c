@@ -1286,7 +1286,7 @@ static int restore_process_table(KernelSnapshotRestore *restore, RestoreState *s
     KernelProcess *process = restore->process;
     KernelProcessTable *table = kernel_process_table(process);
     if (!table) return 0; // a host without one goes on with the pid it gave the process
-    KernelPidTable *saved = malloc(sizeof(*saved));
+    KernelPidTable *saved = calloc(1, sizeof(*saved));
     if (!saved) return FAIL(restore, -LINUX_ENOMEM, "out of memory");
     kernel_ptable_format(saved);
     const char *why = "";

@@ -83,7 +83,6 @@
 #include "../host/linux/memory.h"
 #include "../host/linux/program.h"
 #include "../host/linux/signals.h"
-#include "../host/linux/syscall_filter.h"
 #include "../host/linux/zygote.h"
 #include "../abi/guest_abi.h"
 #include "../abi/x86_64/context.h"
@@ -1087,9 +1086,13 @@ static void safe_point(LinuxGuestThread *thread, GuestContext *regs, const Linux
 // The host thread's part in running a guest thread, on a dispatch stack inside its own stack, so
 // that exit_thread's longjmp goes back up the same stack. `program` starts a process; without one
 // the thread continues where clone left it, once its creator's clone call is done.
-// The dispatch stack is not probed page by page (GCC's -fstack-clash-protection, which some
-// distributions turn on): that writes all of it, a megabyte of faults in every worker a zygote
-// starts (host/linux/zygote.h), and the pages below the frame are this thread's own stack anyway.
+//
+// The dispatch stack's pages are touched as the engine's calls reach them, not here: GCC's stack
+// clash protection (a distribution default) would touch all 256 of them as the frame is made, a
+// seventh of a process's start. It has nothing to protect: a thread's stack is made big enough
+// for the frame (HOST_THREAD_STACK_BYTES), and below the main thread's stack Linux leaves at
+// least its guard gap and then 128 MB unmapped, so a frame of this size cannot skip into another
+// mapping.
 #if defined(__GNUC__) && !defined(__clang__)
 __attribute__((optimize("no-stack-clash-protection")))
 #endif
@@ -1585,12 +1588,6 @@ static void start_record(const LinuxZygoteStart *start, LinuxProgram *program) {
     free((void *)start->record);
 }
 
-// The worker's system call filter (host/linux/syscall_filter.h), before the zygote starts: every
-// worker it forks has it, and no guest code runs before it.
-static void install_filter(void) {
-    if (linux_syscall_filter_install()) fail("cannot install the system call filter (ELFRUN_UNSAFE_NO_SECCOMP=1 runs without it)");
-}
-
 // The worker's side of its signals (host/linux/signals.h).
 static KernelTask *thread_task(LinuxGuestThread *thread) { return &worker_thread(thread)->task; }
 static LinuxGuestThread *task_guest(KernelTask *task) { return &task_thread(task)->guest; }
@@ -1655,7 +1652,6 @@ int main(int argc, char **argv) {
     // give it), which the zygote's workers close: the zygote is forked, and a worker it starts goes
     // on from here.
     if (!restore) install_standard_streams();
-    install_filter();
     const LinuxZygoteStart *started = linux_zygote_start(zygote_fork);
     if (started) restore = 0;
     if (restore) {
