@@ -24,11 +24,13 @@ const char *windows_mounts_bind_file(WindowsMounts *mounts, void *handle, const 
     return NULL;
 }
 
-const char *windows_mounts_host_directory(WindowsMounts *mounts, void *root, const char *path, int read_only) {
+const char *windows_mounts_host_directory(WindowsMounts *mounts, void *root, const char *path, int read_only,
+                                          int immutable) {
     const char *failure = guest_path(path, mounts->host_path);
     if (failure) return failure;
     mounts->host_root = root;
-    mounts->host_read_only = read_only;
+    mounts->host_read_only = read_only || immutable;
+    mounts->host_immutable = immutable;
     return NULL;
 }
 
@@ -43,7 +45,7 @@ const char *windows_mounts_from_options(WindowsMounts *mounts, const WindowsWork
         failure = windows_mounts_bind_file(mounts, options->replacement, options->replacement_path);
     if (!failure && options->mount.guest_path)
         failure = windows_mounts_host_directory(mounts, options->mount.root, options->mount.guest_path,
-                                                options->mount.read_only);
+                                                options->mount.read_only, options->mount.immutable);
     return failure;
 }
 
@@ -60,10 +62,16 @@ static int open_bound_file(void *source, uint64_t kflags, GuestFdResource *out) 
 // The host directory mounted at "/" is the root file system itself, in place of the pack.
 static int host_root(const WindowsMounts *mounts) { return mounts->host_root && !strcmp(mounts->host_path, "/"); }
 
+// The host directory; an immutable one through an index of it (core/fs/indexfs.h).
 static KernelMount *mount_host(WindowsMounts *mounts, KernelFiles *files) {
     if (windows_dir_fs_adopt(&mounts->host, mounts->host_root, mounts->block)) return NULL;
-    return kernel_files_mount(files, mounts->host_path, &windows_dir_fs_ops, &mounts->host,
-                              windows_dir_fs_root(&mounts->host), mounts->host_read_only ? KERNEL_MOUNT_READ_ONLY : 0);
+    KernelFsLayer host = {&windows_dir_fs_ops, &mounts->host, windows_dir_fs_root(&mounts->host)};
+    if (mounts->host_immutable) {
+        if (kernel_indexfs_init_layer(&mounts->host_index, host)) return NULL;
+        host = (KernelFsLayer){&kernel_indexfs_ops, &mounts->host_index, kernel_indexfs_root(&mounts->host_index)};
+    }
+    return kernel_files_mount(files, mounts->host_path, host.ops, host.fs, host.root,
+                              mounts->host_read_only ? KERNEL_MOUNT_READ_ONLY : 0);
 }
 
 static KernelMount *mount_root(WindowsMounts *mounts, KernelFiles *files) {
@@ -144,6 +152,7 @@ int windows_mounts_inherit(const WindowsMounts *mounts, WindowsSnapshot *snapsho
                                     .rootfs_upper = (uintptr_t)mounts->rootfs_upper,
                                     .bound_count = mounts->bound_count,
                                     .host_read_only = (uint32_t)mounts->host_read_only,
+                                    .host_immutable = (uint32_t)mounts->host_immutable,
                                     .rootfs_writable = (uint32_t)mounts->rootfs_writable};
     memcpy(record->host_path, mounts->host_path, sizeof(record->host_path));
     int error = 0;
@@ -163,6 +172,7 @@ void windows_mounts_adopt(WindowsMounts *mounts, const WindowsMountsRecord *reco
                               .host_root = (void *)(uintptr_t)record->host_root,
                               .rootfs_upper = record->rootfs ? (void *)(uintptr_t)record->rootfs_upper : NULL,
                               .host_read_only = (int)record->host_read_only,
+                              .host_immutable = (int)record->host_immutable,
                               .rootfs_writable = record->rootfs && record->rootfs_writable};
     memcpy(mounts->host_path, record->host_path, sizeof(mounts->host_path));
     mounts->bound_count = record->bound_count < WINDOWS_MOUNTS_BOUND ? (size_t)record->bound_count

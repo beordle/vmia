@@ -24,6 +24,7 @@ enum {
     OPTION_DNS = 1024,
     OPTION_USER = 2048,
     OPTION_ALLOW_SETUID = 4096,
+    OPTION_MOUNT_IMMUTABLE = 8192,
 };
 enum {
     HANDLE_PROGRAM, HANDLE_INTERPRETER, HANDLE_REPLACEMENT, HANDLE_ROOTFS, HANDLE_MOUNT, HANDLE_INSTANCE,
@@ -148,6 +149,7 @@ HANDLE windows_worker_options_write(const WindowsWorkerOptions *options, DWORD *
                      (options->rootfs_writable ? OPTION_ROOTFS_WRITABLE : 0) |
                      (options->mount.guest_path ? OPTION_MOUNT : 0) |
                      (options->mount.guest_path && options->mount.read_only ? OPTION_MOUNT_READ_ONLY : 0) |
+                     (options->mount.guest_path && options->mount.immutable ? OPTION_MOUNT_IMMUTABLE : 0) |
                      (options->cpu ? OPTION_CPU : 0) | (options->broker ? OPTION_BROKER : 0) |
                      (options->insn_policy ? OPTION_INSN_POLICY : 0) |
                      (options->remap ? OPTION_REMAP : 0) | (options->dns ? OPTION_DNS : 0) |
@@ -239,6 +241,7 @@ static DWORD read_view(const unsigned char *view, SIZE_T mapped, WindowsWorkerOp
             .host_path = host_path,
             .root = mount ? handle_from(header.handles[HANDLE_MOUNT]) : INVALID_HANDLE_VALUE,
             .read_only = mount && (header.flags & OPTION_MOUNT_READ_ONLY),
+            .immutable = mount && (header.flags & OPTION_MOUNT_IMMUTABLE),
         },
         .trace = header.flags & OPTION_TRACE ? fixed[2] : NULL,
         .egress = header.flags & OPTION_EGRESS ? fixed[5] : NULL,
