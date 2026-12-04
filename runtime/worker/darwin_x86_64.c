@@ -1,24 +1,38 @@
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <mach-o/getsect.h>
 #include <mach-o/ldsyms.h>
+#include <pthread.h>
+#include <setjmp.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include "abi/guest_abi.h"
 #include "core/errno_map.h"
+#include "core/event/futex.h"
 #include "core/fd/files.h"
+#include "core/host.h"
+#include "core/task/sys_task.h"
+#include "core/task/sys_cred.h"
 #include "core/task/sys_process.h"
 #include "core/task/sys_signal.h"
 #include "core/task/task.h"
 #include "host/darwin/guest_services.h"
 #include "host/darwin/program_x86_64.h"
 #include "host/darwin/shadow_x86_64.h"
+#include "host/darwin/unix_message.h"
 #include "host/posix/dir_fs.h"
+#include "host/posix/host_events.h"
 #include "host/posix/host_file.h"
 
 extern char **environ;
@@ -28,16 +42,368 @@ static DarwinX86Memory address_space;
 static GuestFdTable descriptors;
 static KernelFiles files;
 static DirFs root;
+static DirFs volume;
+static KernelBuiltinMounts builtin;
+static GuestCpuModel model;
+static int vfork_done = -1;
+static _Thread_local GuestAddress exec_entry, exec_stack;
+static _Thread_local uint64_t clear_child_tid;
+static _Thread_local X86ThreadState *active_state;
+static KernelFutexTable futexes;
+static int32_t next_tid = 1 << 20;
+static pid_t guest_session, guest_group;
 static KernelProcess process = {.machine = GUEST_X86_64, .abi = &guest_abi_x86_64, .memory = &memory};
 static KernelTask task = {.process = &process};
 
+typedef struct {
+    KernelTask task;
+    X86ThreadState state;
+    DarwinX86ThreadStacks stacks;
+    sigjmp_buf exit;
+    uint64_t clear_tid;
+} DarwinGuestThread;
+
+static _Thread_local sigjmp_buf *guest_exit;
+
+void darwin_x86_lock_memory(void) {
+    if (!kernel_current || !(kernel_current->locks_held & (KERNEL_HELD_MM_READ | KERNEL_HELD_MM_WRITE)))
+        kernel_rwlock_read_lock(&process.locks.mm);
+}
+
+void darwin_x86_unlock_memory(void) {
+    if (!kernel_current || !(kernel_current->locks_held & (KERNEL_HELD_MM_READ | KERNEL_HELD_MM_WRITE)))
+        kernel_rwlock_read_unlock(&process.locks.mm);
+}
+
+void darwin_x86_deliver_signal(X86ThreadState *state, const X86ShadowSignal *event) {
+    KernelTask *current = kernel_current;
+    if (!current) return;
+    if (event && !event->precise) {
+        fprintf(stderr, "elfrun: x86-64 fault inside translated code at address %#llx\n",
+                (unsigned long long)event->address);
+        darwin_x86_default_signal(event->signal);
+    }
+    GuestContext regs;
+    x86_shadow_save_context(&regs, state);
+    kernel_lock_acquire(current, KSYS_LOCK_SIGNAL);
+    current->regs = &regs;
+    if (event) {
+        X86ShadowSignal fault = *event;
+        darwin_x86_fault_context(&regs, &fault);
+        if (fault.signal == 7 && fault.code == 2) {
+            size_t index;
+            if (mm_find_region(&memory, fault.address, &index) &&
+                !(memory.regions[index].permissions & (GUEST_READ | GUEST_WRITE | GUEST_EXEC))) {
+                // Darwin can report BUS_ADRERR on a protected mapping. Linux reports
+                // SEGV_ACCERR for the same memory access.
+                fault.signal = 11;
+                fault.code = 2;
+                regs.error |= 1;
+            }
+        }
+        kernel_signal_fault(current, fault.signal, fault.code, fault.address);
+    }
+    else kernel_signal_deliver(current);
+    current->regs = NULL;
+    kernel_lock_release(current);
+    x86_shadow_load_context(state, &regs);
+}
+
+static void futex_block(void *context) { kernel_block_begin(context); }
+static void futex_resume(void *context) { kernel_block_end(context); }
+
+static void end_guest_thread(KernelTask *current) {
+    uint32_t zero = 0;
+    if (clear_child_tid && !guest_copy_out(&memory, clear_child_tid, &zero, sizeof(zero)))
+        kernel_futex_wake_word(&futexes, &memory, clear_child_tid, 1);
+    kernel_task_unlink(current);
+}
+
+static void *start_thread(void *argument) {
+    DarwinGuestThread *thread = argument;
+    guest_exit = &thread->exit;
+    kernel_current = &thread->task;
+    clear_child_tid = thread->clear_tid;
+    if (darwin_x86_shadow_thread_stacks(&thread->state, &thread->stacks)) _exit(126);
+    // The parent's clone syscall writes the tid words while holding these same locks.
+    kernel_lock_acquire(&thread->task, KSYS_LOCK_ALL);
+    kernel_lock_release(&thread->task);
+    if (!sigsetjmp(thread->exit, 0))
+        darwin_x86_shadow_run_thread(&thread->state);
+    darwin_x86_shadow_release_stacks(&thread->stacks);
+    free(thread);
+    return NULL;
+}
+
+static int64_t clone_thread(KernelTask *current, const uint64_t args[6]) {
+    if (!active_state || !args[1] || (args[0] & KERNEL_CLONE_SETTLS && args[4] >= (UINT64_C(1) << 47)))
+        return -LINUX_EINVAL;
+    DarwinGuestThread *thread = calloc(1, sizeof(*thread));
+    if (!thread) return -LINUX_ENOMEM;
+    kernel_task_clone(&thread->task, current);
+    int32_t tid = next_tid++;
+    thread->task.tid = tid;
+    thread->clear_tid = args[0] & KERNEL_CLONE_CHILD_CLEARTID ? args[3] : 0;
+    x86_shadow_thread_clone(&thread->state, active_state, NULL, args[1]);
+    if (args[0] & KERNEL_CLONE_SETTLS) thread->state.fs_base = args[4];
+    pthread_t native;
+    kernel_task_link(&thread->task);
+    int error = pthread_create(&native, NULL, start_thread, thread);
+    if (error) {
+        kernel_task_unlink(&thread->task);
+        free(thread);
+        return -linux_errno_from_posix(error);
+    }
+    pthread_detach(native);
+    return tid;
+}
+
+static int64_t process_id(void) { return process.pid; }
+static int64_t parent_id(void) { return getppid(); }
+
+static int random_bytes(void *buffer, size_t size) {
+    arc4random_buf(buffer, size);
+    return 0;
+}
+
+static int local_socket_path(enum GuestLocalOperation op, int fd, const char *path, char *name) {
+    if (op == GUEST_LOCAL_NAME) {
+        const char *relative = kernel_path_below(path, root.host_path);
+        if (!relative) return ENOENT;
+        int length = snprintf(name, GUEST_UNIX_PATH, "/%s", relative);
+        return length < 0 || length >= GUEST_UNIX_PATH ? ENAMETOOLONG : 0;
+    }
+    if (!files.cwd.mount || path[0] == '@') return EOPNOTSUPP;
+    KernelPath target;
+    int error = kernel_path_resolve(&files, KERNEL_AT_FDCWD, path,
+                                    op == GUEST_LOCAL_CONNECT ? KERNEL_PATH_FOLLOW : 0, &target);
+    if (error) {
+        if (error == -LINUX_ELOOP) return ELOOP;
+        if (error == -LINUX_ENAMETOOLONG) return ENAMETOOLONG;
+        if (error == -LINUX_ENOTDIR) return ENOTDIR;
+        if (error == -LINUX_EACCES) return EACCES;
+        return ENOENT;
+    }
+    if (target.mount->ops != &dir_fs_ops || target.trailing_slash || !*target.rest)
+        error = ENOENT;
+    else if (op == GUEST_LOCAL_BIND && (target.mount->flags & KERNEL_MOUNT_READ_ONLY))
+        error = EROFS;
+    else {
+        char directory[PATH_MAX];
+        if (fcntl((int)target.node.handle, F_GETPATH, directory) < 0) error = errno;
+        else if (!kernel_path_below(directory, ((const DirFs *)target.mount->fs)->host_path)) error = ENOENT;
+        else {
+            struct sockaddr_un address = {.sun_family = AF_UNIX};
+            int length = snprintf(address.sun_path, sizeof(address.sun_path), "%s/%s", directory, target.rest);
+            if (length < 0 || (size_t)length >= sizeof(address.sun_path)) error = ENAMETOOLONG;
+            else {
+                address.sun_len = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + length + 1);
+                int result = op == GUEST_LOCAL_BIND ? bind(fd, (struct sockaddr *)&address, address.sun_len)
+                                                    : connect(fd, (struct sockaddr *)&address, address.sun_len);
+                if (result < 0) error = errno;
+                else if (op == GUEST_LOCAL_BIND) kernel_path_changed(&target);
+            }
+        }
+    }
+    kernel_path_release(&target);
+    return error;
+}
+
+static int import_unix_file(int fd, mode_t mode, GuestFdResource *resource) {
+    const DirFs *owner = NULL;
+    if (S_ISDIR(mode) || S_ISREG(mode)) {
+        char path[PATH_MAX];
+        if (fcntl(fd, F_GETPATH, path) >= 0) {
+            if (volume.host_path[0] && kernel_path_below(path, volume.host_path)) owner = &volume;
+            else if (root.host_path[0] && kernel_path_below(path, root.host_path)) owner = &root;
+        }
+        if (S_ISDIR(mode) && !owner) {
+            close(fd);
+            return -LINUX_EXDEV;
+        }
+    }
+    return host_file_open(fd, owner, &kernel_block_hooks, resource);
+}
+
+static const GuestSockets sockets = {
+    .memory = &memory, .files = &descriptors, .kernel_files = &files,
+    .unlock = kernel_block_begin_current, .lock = kernel_block_end_current, .local_path = local_socket_path,
+};
+
+static int64_t exec_program(KernelTask *current, const uint64_t args[6]) {
+    if (process.tasks != current || current->next_task) return -LINUX_EBUSY;
+    KernelProgram next = {0};
+    GuestMemory next_memory = {.page_size = memory.page_size};
+    DarwinX86Memory next_space = {0};
+    GuestAddress entry, stack;
+    int error = kernel_exec_copy(&files, &memory, args[0], args[1], args[2], &next.exec);
+    if (!error) error = kernel_program_prepare(&files, GUEST_X86_64, &next);
+    if (!error) error = darwin_x86_memory_init(&next_space, &next_memory);
+    if (!error && darwin_x86_program_load(&next_space, &next, &model, &entry, &stack))
+        error = -LINUX_ENOMEM;
+    if (error) {
+        darwin_x86_memory_destroy(&next_space);
+        kernel_program_release(&next);
+        return error;
+    }
+
+    // The replacement is fully mapped. Keep the process and its descriptors, then release the
+    // old program after the engine has dropped the translations that refer to it.
+    kernel_process_exec(current, &next.exec);
+    guest_fd_close_on_exec(&descriptors);
+    kernel_signal_on_exec(current);
+    kernel_program_show(&builtin, &next);
+    kernel_program_release(&next);
+    x86_shadow_reset_all();
+    darwin_x86_memory_destroy(&address_space);
+    memory = next_memory;
+    address_space = next_space;
+    address_space.space.memory = &memory;
+    address_space.space.context = &address_space;
+    clear_child_tid = 0;
+    if (vfork_done >= 0) {
+        close(vfork_done);
+        vfork_done = -1;
+    }
+    exec_entry = entry;
+    exec_stack = stack;
+    return 0;
+}
+
+static int64_t fork_guest(KernelTask *current, const uint64_t args[6]) {
+    if (!current->regs || (args[0] & KERNEL_CSIGNAL) != 17) return -LINUX_ENOSYS;
+    int wait_exec = (args[0] & KERNEL_CLONE_VFORK) != 0;
+    int ready[2] = {-1, -1};
+    if (wait_exec && pipe(ready)) return -linux_errno_from_posix(errno);
+    x86_shadow_lock();
+    pid_t child = fork();
+    int fork_error = errno;
+    if (!child) x86_shadow_thread_alone(active_state);
+    x86_shadow_unlock();
+    if (child < 0) {
+        if (wait_exec) {
+            close(ready[0]);
+            close(ready[1]);
+        }
+        return -linux_errno_from_posix(fork_error);
+    }
+    if (!child) {
+        if (vfork_done >= 0) close(vfork_done);
+        if (wait_exec) close(ready[0]);
+        vfork_done = ready[1];
+        process.pid = current->tid = getpid();
+        process.tasks = current;
+        current->next_task = NULL;
+        process.locks = (KernelLocks){.mode = KERNEL_LOCKS_FINE};
+        kernel_locks_after_fork(current);
+        kernel_futex_reset_after_fork(&futexes);
+        kernel_signal_on_fork(current);
+        kernel_files_after_fork(&files, 1);
+        x86_shadow_reset_all();
+        clear_child_tid = args[0] & KERNEL_CLONE_CHILD_CLEARTID ? args[3] : 0;
+        if (args[1]) process.abi->set_stack_pointer(current->regs, args[1]);
+        if (args[0] & KERNEL_CLONE_SETTLS) darwin_x86_arch_prctl(&memory, 0x1002, args[4]);
+        return 0;
+    }
+    kernel_files_after_fork(&files, 0);
+    if (wait_exec) {
+        close(ready[1]);
+        char byte;
+        kernel_block_begin(current);
+        while (read(ready[0], &byte, 1) < 0 && errno == EINTR) {}
+        kernel_block_end(current);
+        close(ready[0]);
+    }
+    return child;
+}
+
+static int64_t wait_guest(const uint64_t args[6]) {
+    if (args[2] & ~UINT64_C(0x4000000b)) return -LINUX_EINVAL;
+    int flags = 0, status;
+    int64_t usage[18];
+    if ((args[1] && guest_memory_prefix(&memory, (GuestAddress){args[1]}, sizeof(status), GUEST_WRITE) != sizeof(status)) ||
+        (args[3] && guest_memory_prefix(&memory, (GuestAddress){args[3]}, sizeof(usage), GUEST_WRITE) != sizeof(usage)))
+        return -LINUX_EFAULT;
+    if (args[2] & 1) flags |= WNOHANG;
+    if (args[2] & 2) flags |= WUNTRACED;
+    if (args[2] & 8) flags |= WCONTINUED;
+    struct rusage ru = {0};
+    kernel_block_begin_current();
+    pid_t child = wait4((pid_t)args[0], &status, flags, args[3] ? &ru : NULL);
+    int error = errno;
+    kernel_block_end_current();
+    if (child < 0) return -linux_errno_from_posix(error);
+    if (!child) return 0;
+    if (WIFCONTINUED(status)) status = 0xffff;
+    else if (WIFSIGNALED(status)) status = darwin_darwin_to_linux_sig(WTERMSIG(status)) | (WCOREDUMP(status) ? 128 : 0);
+    else if (WIFSTOPPED(status)) status = (darwin_darwin_to_linux_sig(WSTOPSIG(status)) << 8) | 0x7f;
+    if (args[1]) guest_copy_out(&memory, args[1], &status, sizeof(status));
+    if (args[3]) {
+        const int64_t values[18] = {ru.ru_utime.tv_sec, ru.ru_utime.tv_usec, ru.ru_stime.tv_sec, ru.ru_stime.tv_usec,
+            ru.ru_maxrss / 1024, ru.ru_ixrss, ru.ru_idrss, ru.ru_isrss, ru.ru_minflt, ru.ru_majflt, ru.ru_nswap,
+            ru.ru_inblock, ru.ru_oublock, ru.ru_msgsnd, ru.ru_msgrcv, ru.ru_nsignals, ru.ru_nvcsw, ru.ru_nivcsw};
+        guest_copy_out(&memory, args[3], values, sizeof(values));
+    }
+    return child;
+}
+
+static int64_t pipe_guest(uint64_t address, uint64_t flags) {
+    enum { NONBLOCK = 0x800, CLOEXEC = 0x80000 };
+    if (flags & ~(uint64_t)(NONBLOCK | CLOEXEC)) return -LINUX_EINVAL;
+    int native[2], guest[2];
+    if (guest_memory_prefix(&memory, (GuestAddress){address}, sizeof(guest), GUEST_WRITE) != sizeof(guest))
+        return -LINUX_EFAULT;
+    if (pipe(native)) return -linux_errno_from_posix(errno);
+    for (size_t i = 0; i < 2; ++i) {
+        GuestFdResource resource;
+        int error = 0;
+        if (fcntl(native[i], F_SETFD, FD_CLOEXEC) || ((flags & NONBLOCK) && fcntl(native[i], F_SETFL, O_NONBLOCK))) {
+            error = -linux_errno_from_posix(errno);
+            close(native[i]);
+        } else if (!(error = host_file_open(native[i], NULL, &kernel_block_hooks, &resource))) {
+            guest[i] = guest_fd_add(&descriptors, resource, flags & CLOEXEC ? GUEST_FD_CLOEXEC : 0);
+            if (guest[i] < 0) error = guest[i];
+        }
+        if (error) {
+            if (i) guest_fd_close(&descriptors, guest[0]);
+            else close(native[1]);
+            return error;
+        }
+    }
+    return guest_copy_out(&memory, address, guest, sizeof(guest));
+}
+
 static int64_t operation(KernelTask *current, GuestOperation op, const uint64_t args[6]) {
+    if (op == GUEST_SENDMSG || op == GUEST_RECVMSG) {
+        const GuestFdResource *resource = guest_fd_get(&descriptors, (int)(uint32_t)args[0]);
+        if (resource && guest_socket_is_local(*resource))
+            return darwin_unix_message(&sockets, op, args, import_unix_file);
+    }
+    if (op >= GUEST_SOCKET && op <= GUEST_RECVMSG) return guest_socket_operation(&sockets, op, args);
     switch (op) {
     case GUEST_ARCH_PRCTL: return darwin_x86_arch_prctl(current->process->memory, args[0], args[1]);
+    case GUEST_EXECVE: return exec_program(current, args);
+    case GUEST_CLONE_THREAD: return clone_thread(current, args);
+    case GUEST_FORK: return fork_guest(current, args);
+    case GUEST_WAIT: return wait_guest(args);
+    case GUEST_PIPE: return pipe_guest(args[0], args[1]);
+    case GUEST_FUTEX: {
+        const KernelFutexHooks hooks = {.unlock_before_sleep = futex_block, .lock_after_sleep = futex_resume,
+                                        .ctx = current};
+        return kernel_futex_op_tid(&futexes, &memory, args, &hooks, current->tid);
+    }
+    case GUEST_SETSID:
+        if (guest_group == process.pid) return -LINUX_EPERM;
+        return guest_session = guest_group = process.pid;
+    case GUEST_GETSID: case GUEST_GETPGID:
+        if (args[0] && (int32_t)args[0] != process.pid) return -LINUX_ESRCH;
+        return op == GUEST_GETSID ? guest_session : guest_group;
     case GUEST_GETPID: return kernel_getpid(current);
     case GUEST_GETPPID: return getppid();
     case GUEST_GETTID: return kernel_gettid(current);
-    case GUEST_SET_TID_ADDRESS: return kernel_gettid(current); // one thread owns the address space
+    case GUEST_SET_TID_ADDRESS:
+        clear_child_tid = args[0];
+        return kernel_gettid(current);
     case GUEST_GETRANDOM: return darwin_guest_random(&memory, args);
     case GUEST_CLOCK_GETTIME: case GUEST_CLOCK_GETRES: case GUEST_GETTIMEOFDAY: case GUEST_TIME:
         return linux_clock_operation(&memory, op, args, darwin_sample_clock);
@@ -45,9 +411,13 @@ static int64_t operation(KernelTask *current, GuestOperation op, const uint64_t 
     }
 }
 
-static const GuestHost host = {.files = &descriptors, .kernel_files = &files, .operation = operation};
+static const GuestHost host = {
+    .files = &descriptors, .kernel_files = &files, .operation = operation, .events = &host_events,
+};
 
 uintptr_t x86_64_shadow_handle_syscall(X86ThreadState *state, uint64_t next_rip) {
+    KernelTask *current = kernel_current;
+    active_state = state;
     state->saved_rip = next_rip;
     GuestContext regs;
     x86_shadow_save_context(&regs, state);
@@ -57,56 +427,134 @@ uintptr_t x86_64_shadow_handle_syscall(X86ThreadState *state, uint64_t next_rip)
                  state->saved_r10, state->saved_r8, state->saved_r9},
         .regs = &regs,
     };
-    GuestSyscallResult result = linux_x86_64_syscall(&task, &host, &call);
-    if (!result.exited) kernel_syscall_exit(&task, call.number, result.value);
-    kernel_lock_release(&task);
-    if (result.exited) _exit((int)result.value);
-    task.regs = NULL;
-    guest_abi_x86_64.syscall_return(&regs, result.value);
+    GuestSyscallResult result = linux_x86_64_syscall(current, &host, &call);
+    if (!result.exited) kernel_syscall_exit(current, call.number, result.value);
+    if (result.exited) {
+        if (result.exited == GUEST_EXIT_THREAD) {
+            kernel_lock_acquire(current, KSYS_LOCK_ALL);
+            end_guest_thread(current);
+            int remaining_threads = process.tasks != NULL;
+            kernel_lock_release(current);
+            if (remaining_threads) {
+                x86_shadow_thread_exit(state);
+                siglongjmp(*guest_exit, 1);
+            }
+        }
+        _exit((int)result.value);
+    }
+    kernel_lock_release(current);
+    current->regs = NULL;
+    if (exec_entry.value) {
+        x86_shadow_thread_exit(state);
+        x86_shadow_thread_init(state, state->dispatch_sp, exec_entry.value, exec_stack.value);
+        exec_entry.value = 0;
+        return x86_shadow_continue(state);
+    }
     x86_shadow_load_context(state, &regs);
     return x86_shadow_continue(state);
 }
 
-static const char *run_image(const unsigned char *bytes, size_t size, int mapped_file, int argc, char **argv) {
-    X86InsnPolicy policy;
-    GuestCpuModel model;
-    const char *error = x86_shadow_configure(getenv("ELFRUN_INSN_POLICY"), getenv("ELFRUN_CPU"), &policy, &model);
-    if (error) return error;
-    memory.page_size = guest_abi_x86_64.page_size;
-    if ((size_t)getpagesize() != memory.page_size) return "Darwin x86_64 must provide 4 KiB pages";
-    if (darwin_x86_memory_init(&address_space, &memory)) return "cannot reserve the Darwin guest address space";
-    GuestAddress entry, stack;
-    error = darwin_x86_program_load(&address_space, bytes, size, &model, argc, argv, environ, &entry, &stack);
-    if (mapped_file) munmap((void *)bytes, size);
-    if (error) return error;
-
+static const char *init_files(const char *root_path, int writable) {
     process.pid = task.tid = getpid();
+    guest_group = getpgrp();
+    guest_session = getsid(0);
+    process.host = &darwin_x86_signal_host;
+    kernel_locks_init(&process.locks, KERNEL_LOCKS_FINE);
+    kernel_futex_init(&futexes);
+    kernel_task_link(&task);
+    signal(SIGPIPE, SIG_IGN);
+    kernel_current = &task;
+    if (kernel_identity_setup(getenv("ELFRUN_USER"), getenv("ELFRUN_ALLOW_SETUID")))
+        return "invalid Linux identity";
+    kernel_cred_start(&task);
     guest_fd_table_init(&descriptors);
-    kernel_files_init(&files, &descriptors, GUEST_X86_64, NULL);
-    const char *root_path = getenv("ELFRUN_ROOT");
+    host_events_init(&descriptors, &kernel_block_hooks);
+    kernel_files_init(&files, &descriptors, GUEST_X86_64, &kernel_block_hooks);
+    unsigned mount_flags = KERNEL_MOUNT_NODEV | KERNEL_MOUNT_NOSUID;
+    if (!writable) mount_flags |= KERNEL_MOUNT_READ_ONLY;
     if (root_path && *root_path &&
-        (dir_fs_init(&root, root_path, NULL) ||
-         !kernel_files_mount(&files, "/", &dir_fs_ops, &root, dir_fs_root(&root),
-                             KERNEL_MOUNT_READ_ONLY | KERNEL_MOUNT_NODEV | KERNEL_MOUNT_NOSUID)))
-        return "cannot mount the read-only directory specified by ELFRUN_ROOT";
+        (dir_fs_init(&root, root_path, &kernel_block_hooks) ||
+         !kernel_files_mount(&files, "/", &dir_fs_ops, &root, dir_fs_root(&root), mount_flags)))
+        return "cannot mount the Linux root directory";
+    kernel_builtin_init(&builtin, GUEST_X86_64, KERNEL_BUILTIN_PROC | KERNEL_BUILTIN_DEV | KERNEL_BUILTIN_SYS,
+                        &memory, &descriptors, random_bytes, process_id, parent_id);
+    if (kernel_builtin_mount(&builtin, &files)) return "cannot mount the kernel file systems";
     for (int fd = STDIN_FILENO; fd <= STDERR_FILENO; ++fd) {
         int copy = fcntl(fd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
         if (copy < 0 && errno == EBADF) continue;
         GuestFdResource resource;
-        if (copy < 0 || host_file_open(copy, NULL, NULL, &resource) ||
+        if (copy < 0 || host_file_open(copy, NULL, &kernel_block_hooks, &resource) ||
             guest_fd_install(&descriptors, fd, resource, 0) < 0)
             return "cannot initialize Linux standard streams";
     }
+    return NULL;
+}
+
+static const char *run_image(KernelProgram *program, int embedded) {
+    X86InsnPolicy policy;
+    const char *error = x86_shadow_configure(getenv("ELFRUN_INSN_POLICY"), getenv("ELFRUN_CPU"), &policy, &model);
+    if (error) return error;
+    if (kernel_signal_set_cpu(&process, &model)) return "cannot configure Linux x86-64 signal frames";
+    memory.page_size = guest_abi_x86_64.page_size;
+    if ((size_t)getpagesize() != memory.page_size) return "Darwin x86_64 must provide 4 KiB pages";
+    if (darwin_x86_memory_init(&address_space, &memory)) return "cannot reserve the Darwin guest address space";
+    GuestAddress entry, stack;
+    error = darwin_x86_program_load(&address_space, program, &model, &entry, &stack);
+    if (error) return error;
+    kernel_program_show(&builtin, program);
+    if (embedded) program->exec = (KernelExec){0};
+    kernel_program_release(program);
     linux_trace_set_mask(linux_trace_parse_env(getenv("ELFRUN_TRACE")));
     if ((error = darwin_x86_shadow_init(&memory, &policy))) return error;
+    sigjmp_buf exit;
+    guest_exit = &exit;
+    if (sigsetjmp(exit, 0)) pthread_exit(NULL);
     return darwin_x86_shadow_enter(entry.value, stack.value);
 }
 
 int main(int argc, char **argv) {
-    const unsigned char *bytes;
-    size_t size;
-    int mapped_file = 0;
-    if (argc == 1 || !strcmp(argv[1], "embedded")) {
+    int embedded = argc == 1 || !strcmp(argv[1], "embedded");
+    const char *root_path = getenv("ELFRUN_ROOT");
+    const char *volume_path = NULL, *volume_guest = NULL;
+    int volume_read_only = 0;
+    int guest_path = 0, writable = 0;
+    if (!embedded) {
+        if (argc < 3 || strcmp(argv[1], "run")) goto usage;
+        int index = 2;
+        if (!strcmp(argv[index], "--bind-ro") || !strcmp(argv[index], "--bind-rw")) {
+            if (argc < 8 || !argv[index + 1][0] || argv[index + 2][0] != '/' || !strcmp(argv[index + 2], "/"))
+                goto usage;
+            volume_path = argv[index + 1];
+            volume_guest = argv[index + 2];
+            volume_read_only = !strcmp(argv[index], "--bind-ro");
+            index += 3;
+        }
+        if (!strcmp(argv[index], "--rootfs") || !strcmp(argv[index], "--rootfs-rw")) {
+            if (argc < index + 3 || !argv[index + 1][0] || argv[index + 2][0] != '/') goto usage;
+            root_path = argv[index + 1];
+            guest_path = 1;
+            writable = !strcmp(argv[index], "--rootfs-rw");
+            index += 2;
+        }
+        argc -= index;
+        argv += index;
+    }
+    const char *failure = init_files(root_path, writable);
+    if (failure) goto failed;
+    if (volume_path) {
+        unsigned flags = KERNEL_MOUNT_NODEV | KERNEL_MOUNT_NOSUID;
+        if (volume_read_only) flags |= KERNEL_MOUNT_READ_ONLY;
+        if (dir_fs_init(&volume, volume_path, &kernel_block_hooks) ||
+            !kernel_files_mount(&files, volume_guest, &dir_fs_ops, &volume, dir_fs_root(&volume), flags)) {
+            failure = "cannot bind the Linux volume";
+            goto failed;
+        }
+    }
+    KernelProgram program = {0};
+    size_t envc = 0;
+    while (environ[envc]) ++envc;
+    int error = 0;
+    if (embedded) {
         char *name = argv[0];
         if (argc > 1) {
             --argc;
@@ -114,37 +562,43 @@ int main(int argc, char **argv) {
             argv[0] = name;
         }
         unsigned long section_size;
-        bytes = getsectiondata(&_mh_execute_header, "__DATA_CONST", "__guest_elf", &section_size);
+        const unsigned char *bytes = getsectiondata(&_mh_execute_header, "__DATA_CONST", "__guest_elf", &section_size);
         if (!bytes || !section_size) {
             fputs("elfrun: no embedded ELF. Use elfrun run ELF [ARGS ...]\n", stderr);
             return 2;
         }
-        size = section_size;
-    } else if (argc >= 3 && !strcmp(argv[1], "run")) {
-        argc -= 2;
-        argv += 2;
+        program.exec = (KernelExec){.contents = {.data = bytes, .size = section_size},
+                                    .argc = argc, .argv = argv, .envc = envc, .envp = environ};
+        snprintf(program.exec.path, sizeof(program.exec.path), "%s", argv[0]);
+        snprintf(program.exec.program, sizeof(program.exec.program), "%s", argv[0]);
+    } else if (guest_path) {
+        error = kernel_exec_open(&files, argv[0], argc, argv, envc, environ, &program.exec);
+    } else {
         int fd = open(argv[0], O_RDONLY | O_CLOEXEC | O_NONBLOCK);
-        struct stat status;
-        int error = fd < 0 || fstat(fd, &status) ? errno : 0;
-        if (!error && (!S_ISREG(status.st_mode) || status.st_size <= 0)) error = ENOEXEC;
-        if (!error) {
-            size = (size_t)status.st_size;
-            void *mapping = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0);
-            if (mapping == MAP_FAILED) error = errno;
-            else {
-                bytes = mapping;
-                mapped_file = 1;
-            }
-        }
-        if (fd >= 0) close(fd);
-        if (error) {
+        if (fd < 0) {
+            error = errno;
             fprintf(stderr, "elfrun: %s: %s\n", argv[0], strerror(error));
             return 126;
         }
-    } else {
-        fputs("usage: elfrun run ELF [ARGS ...] | elfrun embedded [ARGS ...]\n", stderr);
-        return 2;
+        GuestFdResource resource;
+        error = host_file_open(fd, NULL, NULL, &resource);
+        if (!error) {
+            GuestFileDescription *file = guest_file_create(&descriptors, resource);
+            error = file ? kernel_exec_file(&files, file, argv[0], argc, argv, envc, environ, &program.exec)
+                         : -LINUX_ENOMEM;
+        }
     }
-    fprintf(stderr, "elfrun: %s: %s\n", argv[0], run_image(bytes, size, mapped_file, argc, argv));
+    if (!error) error = kernel_program_prepare(&files, GUEST_X86_64, &program);
+    if (error) {
+        fprintf(stderr, "elfrun: %s: cannot prepare Linux executable (errno %d)\n", argv[0], -error);
+        return 126;
+    }
+    failure = run_image(&program, embedded);
+failed:
+    fprintf(stderr, "elfrun: %s: %s\n", argv[0], failure);
     return 126;
+usage:
+    fputs("usage: elfrun run [--bind-ro HOST GUEST | --bind-rw HOST GUEST] "
+          "[--rootfs ROOT | --rootfs-rw ROOT] ELF [ARGS ...] | elfrun embedded [ARGS ...]\n", stderr);
+    return 2;
 }

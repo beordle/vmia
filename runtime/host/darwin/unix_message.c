@@ -1,7 +1,6 @@
 #include "unix_message.h"
-#include "darwin_file.h"
-#include "darwin_guest.h"
 #include "../posix/ipc.h"
+#include "core/errno_map.h"
 #include "core/fd/file_io.h"
 
 #include <errno.h>
@@ -68,7 +67,7 @@ static int read_rights(const GuestSockets *sockets, const GuestSocketMessage *ms
 }
 
 static void publish_rights(const GuestSockets *sockets, GuestFdResource socket,
-                           GuestSocketMessage *msg, Rights *rights, unsigned flags) {
+                           GuestSocketMessage *msg, Rights *rights, unsigned flags, DarwinUnixImport import) {
     int descriptors[IPC_FD_LIMIT];
     size_t installed = 0;
     int want_cred = guest_socket_passcred(socket);
@@ -86,19 +85,15 @@ static void publish_rights(const GuestSockets *sockets, GuestFdResource socket,
             guest = guest_socket_import(sockets, (uintptr_t)fd,
                                         (flags & LINUX_MSG_CMSG_CLOEXEC) ? GUEST_EVENT_CLOEXEC : 0);
             if (guest < 0) break;
-        } else if (S_ISREG(info.st_mode) || S_ISFIFO(info.st_mode) || S_ISCHR(info.st_mode)) {
+        } else {
             // The open file takes the descriptor, and the table takes the open file even when it
             // is full.
             rights->native[i] = -1;
             GuestFdResource resource;
-            int error = S_ISCHR(info.st_mode) ? darwin_character_file(fd, &resource)
-                      : S_ISREG(info.st_mode) ? darwin_native_file(fd, &resource)
-                                              : darwin_stream_file(fd, &resource);
+            int error = import(fd, info.st_mode, &resource);
             if (error) continue;
             guest = guest_fd_add(sockets->files, resource, flags & LINUX_MSG_CMSG_CLOEXEC ? GUEST_FD_CLOEXEC : 0);
             if (guest < 0) break;
-        } else {
-            continue;
         }
         descriptors[installed++] = guest;
     }
@@ -148,7 +143,7 @@ static ssize_t transfer(const GuestSockets *sockets, GuestFdResource resource, i
         if (poll(&wait, 1, -1) < 0) { error = errno; break; }
     }
     sockets->lock();
-    return result < 0 ? -darwin_linux_errno(error) : result;
+    return result < 0 ? -linux_errno_from_posix(error) : result;
 }
 
 static int copy_vectors(const GuestSockets *sockets, const GuestIOVec *vectors, size_t count,
@@ -167,7 +162,7 @@ static int copy_vectors(const GuestSockets *sockets, const GuestIOVec *vectors, 
 }
 
 static int64_t message_io(const GuestSockets *sockets, GuestFdResource socket, int writing,
-                          uint64_t address, unsigned flags) {
+                          uint64_t address, unsigned flags, DarwinUnixImport import) {
     unsigned allowed = LINUX_MSG_DONTWAIT | (writing ? LINUX_MSG_NOSIGNAL : (LINUX_MSG_CMSG_CLOEXEC | 2u /* MSG_PEEK */ | 0x20u /* MSG_TRUNC */));
     if (flags & ~allowed) return -95;
     GuestSocketMessage msg;
@@ -201,7 +196,7 @@ static int64_t message_io(const GuestSockets *sockets, GuestFdResource socket, i
         if (result >= 0 && copy_vectors(sockets, vectors, count, data, (size_t)result, 0)) result = -14;
         if (result >= 0) {
             msg.flags = message_flags & MSG_CTRUNC ? LINUX_MSG_CTRUNC : 0;
-            publish_rights(sockets, socket, &msg, &rights, flags);
+            publish_rights(sockets, socket, &msg, &rights, flags, import);
             memcpy(guest_memory_data(sockets->memory, address + offsetof(GuestSocketMessage, control_length)), &msg.control_length, 8);
             memcpy(guest_memory_data(sockets->memory, address + offsetof(GuestSocketMessage, flags)), &msg.flags, 4);
         }
@@ -214,12 +209,13 @@ static int64_t message_io(const GuestSockets *sockets, GuestFdResource socket, i
     return result;
 }
 
-int64_t darwin_unix_message(const GuestSockets *sockets, GuestOperation op, const uint64_t args[6]) {
+int64_t darwin_unix_message(const GuestSockets *sockets, GuestOperation op, const uint64_t args[6],
+                            DarwinUnixImport import) {
     GuestFileDescription *file = guest_fd_acquire(sockets->files, (int)(uint32_t)args[0]);
     if (!file) return -9;
     GuestFdResource resource = *guest_file_resource(file);
     int64_t result = guest_socket_is_local(resource) ?
-        message_io(sockets, resource, op == GUEST_SENDMSG, args[1], (unsigned)args[2]) :
+        message_io(sockets, resource, op == GUEST_SENDMSG, args[1], (unsigned)args[2], import) :
         guest_socket_resource(resource) ? -95 : -88;
     guest_file_release(file);
     return result;

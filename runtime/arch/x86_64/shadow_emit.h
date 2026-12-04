@@ -66,6 +66,8 @@ typedef struct X86ThreadState {
     // (engine/shadow/x86_64_system.c): the host's is never the guest's.
     uint32_t pkru;
     uint32_t use_xsaveopt; // the host's save instruction, selected at engine initialization
+    uint64_t gs_base;
+    uint16_t segment_selectors[6]; // ES, CS, SS, DS, FS, GS
 } X86ThreadState;
 
 _Static_assert(offsetof(X86ThreadState, fs_base) == X86_FS_BASE, "X86_FS_BASE");
@@ -81,6 +83,7 @@ _Static_assert(offsetof(X86ThreadState, safe_point) == X86_SAFE_POINT, "X86_SAFE
 _Static_assert(offsetof(X86ThreadState, running) == X86_RUNNING, "X86_RUNNING");
 _Static_assert(offsetof(X86ThreadState, stage) == X86_STAGE, "X86_STAGE");
 _Static_assert(offsetof(X86ThreadState, use_xsaveopt) == X86_USE_XSAVEOPT, "X86_USE_XSAVEOPT");
+_Static_assert(offsetof(X86ThreadState, gs_base) == X86_GS_BASE, "X86_GS_BASE");
 
 // Where in its buffer a thread's XSAVE area is: XSAVE needs 64-byte alignment, which the thread
 // state itself need not have.

@@ -14,12 +14,11 @@
 //   far CALL, far JMP, RETF, IRET
 //                to Linux's 64-bit user code segment (__USER_CS): a branch, through the lookup; to
 //                any other selector, the 32-bit one included (compatibility mode is not
-//                emulated), SIGSEGV at the instruction, as #GP.
-//   MOV, POP, LFS and LGS loading FS or GS
-//                one of Linux's user segments, which have base 0: the guest's FS base becomes 0
-//                (its GS base is 0 already, and stays); a null selector leaves the base alone; any
-//                other: SIGSEGV. The host's FS and GS are the worker's TLS and the engine's thread
-//                block.
+//                emulated), SIGSEGV at the instruction, as #GP. Hosts may end a guest that
+//                attempts the known 32-bit transition with an explicit diagnostic.
+//   MOV segment, POP FS/GS, LFS, LGS
+//                read or update Linux user selectors. A non-null FS/GS selector selects a flat
+//                segment. The host's FS and GS stay assigned to the worker and engine.
 //   RDFSBASE, WRFSBASE, RDGSBASE, WRGSBASE
 //                SIGILL, as on a Linux that has not enabled FSGSBASE for user space: the guest's
 //                AT_HWCAP2 says so (guest_cpu_auxv).
@@ -72,6 +71,13 @@ static void raise_at(Insn *insn, int signal, int32_t code, uint64_t address, int
 // #GP, and #UD: what Linux sends for them.
 static void general_protection(Insn *insn) { raise_at(insn, LINUX_SIGSEGV, LINUX_SI_KERNEL, 0, 0); }
 static void invalid_opcode(Insn *insn) { raise_at(insn, LINUX_SIGILL, LINUX_ILL_ILLOPN, insn->rip, 0); }
+
+static void invalid_code_selector(Insn *insn, uint16_t selector) {
+    const X86ShadowHost *host = x86_shadow_host();
+    if (selector == USER32_CS && host->unsupported_compat_mode)
+        host->unsupported_compat_mode(insn->rip);
+    general_protection(insn);
+}
 
 static void lock_memory(void) {
     if (x86_shadow_host()->lock_memory) x86_shadow_host()->lock_memory();
@@ -136,7 +142,7 @@ static void far_call_or_jump(Insn *insn, int call) {
     uint64_t offset, selector;
     if (read_value(insn, address, width, &offset) || read_value(insn, address + width, 2, &selector)) return;
     if ((selector & 0xfffcu) != (USER_CS & 0xfffcu)) {
-        general_protection(insn);
+        invalid_code_selector(insn, selector);
         return;
     }
     if (call) {
@@ -158,7 +164,7 @@ static void far_return(Insn *insn) {
     if (read_value(insn, rsp, width, &rip) || read_value(insn, rsp + width, width, &cs)) return;
     // A return goes to the same or an outer privilege level: RPL 3.
     if ((cs & 0xffffu) != USER_CS) {
-        general_protection(insn);
+        invalid_code_selector(insn, cs);
         return;
     }
     uint16_t release = 0;
@@ -173,7 +179,11 @@ static void interrupt_return(Insn *insn) {
     uint64_t frame[5]; // RIP, CS, RFLAGS, RSP, SS
     for (unsigned i = 0; i < 5; ++i)
         if (read_value(insn, state->saved_rsp + i * width, width, &frame[i])) return;
-    if ((frame[1] & 0xffffu) != USER_CS || (frame[4] & 0xffffu) != USER_DS) {
+    if ((frame[1] & 0xffffu) != USER_CS) {
+        invalid_code_selector(insn, frame[1]);
+        return;
+    }
+    if ((frame[4] & 0xffffu) != USER_DS) {
         general_protection(insn);
         return;
     }
@@ -182,16 +192,38 @@ static void interrupt_return(Insn *insn) {
     state->saved_rsp = frame[3];
 }
 
-// Loads `selector` into FS (`gs` 0) or GS: Linux's user segments have base 0, a null selector
-// changes no base. 0, or -1 after a #GP.
-static int load_segment(Insn *insn, uint64_t selector, int gs) {
-    selector &= 0xffffu;
-    if ((selector & 0xfffcu) == 0) return 0;
-    switch (selector | 3u) { // any RPL: the segments' DPL is 3
-    case USER32_CS: case USER_DS: case USER_CS: case CPUNODE: break;
-    default: general_protection(insn); return -1;
+static void segment_branch(Insn *insn) {
+    X86ThreadState *state = insn->state;
+    uint64_t address = x86_insn_operand_address(&insn->d, insn->raw, state, insn->next);
+    uint64_t target;
+    if (read_value(insn, address, 8, &target)) return;
+    if (((insn->d.modrm >> 3) & 7u) == 2) {
+        uint64_t rsp = state->saved_rsp - 8;
+        if (access_guest(insn, rsp, &insn->next, 8, 1)) return;
+        state->saved_rsp = rsp;
     }
-    if (!gs) insn->state->fs_base = 0;
+    state->saved_rip = target;
+}
+
+static int load_segment(Insn *insn, uint64_t selector, unsigned index) {
+    selector &= 0xffffu;
+    if (index == 1 || index >= 6) {
+        invalid_opcode(insn);
+        return -1;
+    }
+    if (index == 2 && selector != USER_DS) {
+        general_protection(insn);
+        return -1;
+    }
+    if (selector & 0xfffcu) {
+        switch (selector | 3u) { // any RPL: the segments' DPL is 3
+        case USER32_CS: case USER_DS: case USER_CS: case CPUNODE: break;
+        default: general_protection(insn); return -1;
+        }
+        if (index == 4) insn->state->fs_base = 0;
+        if (index == 5) insn->state->gs_base = 0;
+    }
+    insn->state->segment_selectors[index] = (uint16_t)selector;
     return 0;
 }
 
@@ -199,16 +231,32 @@ static void segment(Insn *insn) {
     X86ThreadState *state = insn->state;
     const X86Decoded *d = &insn->d;
     uint64_t selector;
-    if (d->map == 0) { // MOV FS or GS, r/m16
-        int gs = ((d->modrm >> 3) & 7u) == 5;
-        if (d->modrm >> 6 == 3) selector = *gpr(state, (d->modrm & 7u) | ((d->ext & 1u) << 3));
-        else if (read_value(insn, x86_insn_operand_address(d, insn->raw, state, insn->next), 2, &selector)) return;
-        if (!load_segment(insn, selector, gs)) state->saved_rip = insn->next;
+    if (d->map == 0) {
+        unsigned index = (d->modrm >> 3) & 7u;
+        if (index >= 6) {
+            invalid_opcode(insn);
+            return;
+        }
+        int direct = d->modrm >> 6 == 3;
+        unsigned reg = (d->modrm & 7u) | ((d->ext & 1u) << 3);
+        uint64_t address = direct ? 0 : x86_insn_operand_address(d, insn->raw, state, insn->next);
+        if (d->opcode == 0x8c) {
+            uint16_t value = state->segment_selectors[index];
+            if (direct) {
+                uint64_t *target = gpr(state, reg);
+                *target = operand_width(d) == 2 ? (*target & ~UINT64_C(0xffff)) | value : value;
+            } else if (access_guest(insn, address, &value, sizeof(value), 1)) return;
+        } else {
+            if (direct) selector = *gpr(state, reg);
+            else if (read_value(insn, address, 2, &selector)) return;
+            if (load_segment(insn, selector, index)) return;
+        }
+        state->saved_rip = insn->next;
         return;
     }
     if (d->opcode == 0xa1 || d->opcode == 0xa9) { // POP FS, POP GS: 64 bits, or 16 with 66
         unsigned width = d->has_66 ? 2 : 8;
-        if (read_value(insn, state->saved_rsp, 2, &selector) || load_segment(insn, selector, d->opcode == 0xa9)) return;
+        if (read_value(insn, state->saved_rsp, 2, &selector) || load_segment(insn, selector, d->opcode == 0xa9 ? 5 : 4)) return;
         state->saved_rsp += width;
         state->saved_rip = insn->next;
         return;
@@ -217,7 +265,7 @@ static void segment(Insn *insn) {
     unsigned width = operand_width(d);
     uint64_t address = x86_insn_operand_address(d, insn->raw, state, insn->next), offset;
     if (read_value(insn, address, width, &offset) || read_value(insn, address + width, 2, &selector) ||
-        load_segment(insn, selector, d->opcode == 0xb5))
+        load_segment(insn, selector, d->opcode == 0xb5 ? 5 : 4))
         return;
     uint64_t *reg = gpr(state, ((d->modrm >> 3) & 7u) | ((d->ext & 4u) << 1));
     *reg = width == 2 ? (*reg & ~UINT64_C(0xffff)) | offset : offset; // a 32-bit one zero-extends
@@ -401,6 +449,7 @@ void x86_shadow_system(X86ThreadState *state, uint64_t guest_rip, uint64_t info)
     case X86_SYSTEM_FAR_JMP: far_call_or_jump(&insn, 0); return;
     case X86_SYSTEM_RETF: far_return(&insn); return;
     case X86_SYSTEM_IRET: interrupt_return(&insn); return;
+    case X86_SYSTEM_SEGMENT_BRANCH: segment_branch(&insn); return;
     case X86_SYSTEM_SEGMENT: segment(&insn); return;
     case X86_SYSTEM_FSGSBASE: invalid_opcode(&insn); return;
     case X86_SYSTEM_RDPKRU: protection_keys(&insn, 0); return;
