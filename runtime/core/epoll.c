@@ -441,6 +441,7 @@ typedef struct EpollWatch {
     // Edge-triggered: the events that were ready but not reported (no edge) when the wait last
     // looked. A host wait for them would return at once, since the host's readiness is level.
     uint32_t suppressed_mask;
+    int exclusive; // added with EPOLLEXCLUSIVE, which no EPOLL_CTL_MOD may change
 } EpollWatch;
 
 struct KernelEpoll {
@@ -611,9 +612,28 @@ int64_t kernel_epoll_ctl(KernelEpollRegistry *reg, int epfd, int op, int fd, Gue
     if (op == GUEST_EVENT_ADD && *link) return -LINUX_EEXIST;
     if (op == GUEST_EVENT_MOD && !*link) return -LINUX_ENOENT;
 
+    // EPOLLPRI, the RDNORM/RDBAND/WRNORM/WRBAND/MSG bits, EPOLLWAKEUP and EPOLLEXCLUSIVE are
+    // accepted as Linux accepts them. EPOLLEXCLUSIVE (nginx's listening sockets) only keeps a
+    // wakeup from reaching every waiter, so every waiter is woken here; EPOLLWAKEUP needs no
+    // suspend to hold off.
+    enum {
+        PRI = 0x002, NORM_BAND_MSG = 0x040 | 0x080 | 0x100 | 0x200 | 0x400,
+        WAKEUP = 1u << 29, EXCLUSIVE = 1u << 28,
+    };
     uint32_t allowed = GUEST_EVENT_IN | GUEST_EVENT_OUT | GUEST_EVENT_ERR | GUEST_EVENT_HUP |
-                       GUEST_EVENT_RDHUP | GUEST_EVENT_EDGE | GUEST_EVENT_ONESHOT;
+                       GUEST_EVENT_RDHUP | GUEST_EVENT_EDGE | GUEST_EVENT_ONESHOT | PRI | NORM_BAND_MSG |
+                       WAKEUP | EXCLUSIVE;
     if (event.flags & ~allowed) return -LINUX_EINVAL;
+    if (event.flags & EXCLUSIVE) {
+        uint32_t exclusive_ok = GUEST_EVENT_IN | GUEST_EVENT_OUT | 0x040 | 0x080 | 0x100 | 0x200 |
+                                GUEST_EVENT_ERR | GUEST_EVENT_HUP | WAKEUP | GUEST_EVENT_EDGE | EXCLUSIVE;
+        if (op == GUEST_EVENT_MOD || (event.flags & ~exclusive_ok) ||
+            (target_res.kind == GUEST_FILE_KERNEL && target_res.ops == &epoll_ops))
+            return -LINUX_EINVAL;
+    }
+    if (op == GUEST_EVENT_MOD && (*link)->exclusive) return -LINUX_EINVAL;
+    int exclusive = (event.flags & EXCLUSIVE) != 0;
+    event.flags &= ~(uint32_t)(WAKEUP | EXCLUSIVE);
 
     int ok = can_watch_resource(reg, target_res);
     if (ok < 0) return ok;
@@ -624,6 +644,7 @@ int64_t kernel_epoll_ctl(KernelEpollRegistry *reg, int epfd, int op, int fd, Gue
         if (!w) return -LINUX_ENOMEM;
         w->file = target_file;
         w->fd = fd;
+        w->exclusive = exclusive;
         w->next = ep->watches;
         ep->watches = w;
         ++ep->watch_count;
