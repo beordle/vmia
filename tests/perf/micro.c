@@ -415,6 +415,36 @@ static void run_walk(uint64_t count) {
     }
 }
 
+// io.walk-mt: WALK_THREADS threads walk the same tree at once; one operation is one entry of one
+// walk, so a runtime whose lookups do not serialize reports a quarter of io.walk's time.
+enum { WALK_THREADS = 4 };
+static _Thread_local uint64_t visited_here;
+
+static int visit_here(const char *path, const struct stat *st, int type, struct FTW *ftw) {
+    (void)path, (void)st, (void)type, (void)ftw;
+    ++visited_here;
+    return 0;
+}
+
+static void *walker(void *count) {
+    for (uint64_t i = 0; i < (uint64_t)(uintptr_t)count; ++i) {
+        visited_here = 0;
+        CHECK(nftw(dir_path, visit_here, 32, FTW_PHYS));
+        if (visited_here != WALK_ENTRIES) {
+            fprintf(stderr, "micro: walk visited %llu entries\n", (unsigned long long)visited_here);
+            exit(1);
+        }
+    }
+    return NULL;
+}
+
+static void run_walk_mt(uint64_t count) {
+    pthread_t threads[WALK_THREADS];
+    for (int i = 0; i < WALK_THREADS; ++i)
+        if (pthread_create(&threads[i], NULL, walker, (void *)(uintptr_t)count)) die("pthread_create");
+    for (int i = 0; i < WALK_THREADS; ++i) pthread_join(threads[i], NULL);
+}
+
 static int remove_entry(const char *path, const struct stat *st, int type, struct FTW *ftw) {
     (void)st, (void)type, (void)ftw;
     return remove(path);
@@ -548,6 +578,7 @@ static const Case cases[] = {
     {"io.small-files", setup_small, run_small, teardown_small, 1},
     {"io.walk", setup_walk, run_walk, teardown_walk, WALK_ENTRIES},
     {"io.walk-image", setup_walk_image, run_walk, NULL, WALK_ENTRIES},
+    {"io.walk-mt", setup_walk, run_walk_mt, teardown_walk, WALK_ENTRIES * WALK_THREADS},
     {"net.tcp-connect", setup_connect, run_connect, teardown_connect, 1},
     {"net.tcp-latency", setup_latency, run_latency, teardown_stream_or_latency, 1},
     {"net.tcp-throughput", setup_stream, run_stream, teardown_stream_or_latency, 1},
