@@ -357,6 +357,7 @@ Per-thread credentials live in the process table (record v3); core/ makes every 
 
 | 缺口 | 需要的应用 | 现象 | 处理 |
 | --- | --- | --- | --- |
+| 多线程 JIT/GC 程序时有时无的 SIGSEGV（Linux worker，多 CPU） | go.build（`compile` 进程 `signal: segmentation fault`，约三次两次）、java.stress（HotSpot 的 `SIGSEGV`，`si_code` 为 `SEGV_ACCERR`，C1 编译线程或 Java 线程，约三次一到两次） | 原生从不失败；合并 integ 之前构建的 worker 同样失败，不是本分支的改动带来的，早先两轮矩阵都过是碰巧。`taskset -c 0` 把 worker 绑到一个 CPU 后 go.build 三次全过（java.stress 仍有一次 `SEGV_ACCERR`）；`GODEBUG=asyncpreemptoff=1` 不改善 go.build | 引擎在多 CPU 下的竞争（翻译块的失效、页保护的元数据与并发的线程，或把 `SEGV_ACCERR` 报给了可访问的页）；先在 go 的 `compile` 上取 core 定位。单独立项，优先：它让 Go 工具链和 JVM 不可靠 |
 | `sendfile` | nginx（默认配置 `sendfile on`）；任何用 sendfile 发文件的服务器 | nginx 的响应体为空，日志 `sendfile() failed (38: Function not implemented)`；`sendfile off` 时 nginx 全部通过（含 reload） | 在 core 里以 pread + write 实现（in_fd 限普通文件，按写出的字节推进偏移）；单独立项 |
 | SysV IPC（`shm*`、`sem*`、`msg*`）和 itimer | postgres（`initdb` 的 `shmget`） | `could not create shared memory segment: Function not implemented` | 目前只有 macOS worker 有（`GUEST_SYSV_IPC`、`GUEST_ITIMER`）；挪进 core 后 Linux、Windows 共用；单独立项 |
 | `io_setup` 一族（Linux AIO） | nginx（只记日志） | `io_setup() failed (38)`，nginx 照常工作 | 不需要 |
@@ -366,3 +367,22 @@ Per-thread credentials live in the process table (record v3); core/ makes every 
 | AF_UNIX socketpair 的边沿触发 `EPOLLOUT` | 无 | 偶有多余的 `EPOLLOUT` | 小问题 |
 
 `membarrier` 故意返回 `ENOSYS`（没有应用因此失败）。其余 x86-64 路由缺口见上文"syscall 表的缺口"。
+
+### Windows x64 worker（wine 下，`apps.py --wine-worker`）
+
+go、sqlite、redis 在 wine 下另跑一遍（rootfs 打成 pack，改动写进 `--rootfs-upper` 的宿主目录）。已修：
+
+| 应用 | 现象 | 根因 | 修在 |
+| --- | --- | --- | --- |
+| sqlite.wal | 读者的 shell 循环（busybox sh）在第一、二个命令后永远睡着 | 子进程结束时先给父进程发 SIGCHLD，再变得可等（`KERNEL_PID_NOTICE_PENDING`）；两者之间的 `WNOHANG` 等待回答 0，ash 在 SIGCHLD 处理里这样收割后进 `sigsuspend`，等一个已经来过的信号。Windows 的信箱线程立刻转交信号，窗口几乎每次都碰上（`sigchld-wnohang`） | `core/process_table.c` 的 `kernel_ptable_wait`：`WNOHANG` 遇到通知在途的僵尸时让出再看，直到它可等 |
+| sqlite.tx | `CREATE INDEX` 得 "unable to open database file" | sqlite 的临时文件在 `/var/tmp`（01777）；overlay 上拷目录时 chmod 01777，没有扩展属性的 Windows 目录（wine）保存不了粘滞位，`EPERM`，目录已建好但这次创建失败（`overlay-sticky-copy-up`；wine_smoke 的 overlay 检查用 `--rootfs-upper` 再跑一遍） | `core/fs/overlayfs.c` 的 `copy_attributes`：特殊位被拒时只设权限位 |
+| python（输出重定向到文件时） | "init_sys_streams: can't initialize sys standard streams"，`EBADF` | wine 把重定向到宿主文件的标准流给成句柄，查卷信息失败（`ERROR_INVALID_HANDLE`），`nt_stat` 因而失败，guest 对标准输出的 `fstat` 得 `EBADF`（`smoke stdio`） | `host/win32/nt.c` 的 `query_stat`：查不到卷时序列号为 0 |
+
+未修：
+
+| 缺口 | 需要的应用 | 现象 | 处理 |
+| --- | --- | --- | --- |
+| Go 的异步抢占（SIGURG）后运行时状态损坏 | go.stress、go.build、go.test-sync、go.test-nethttp（go.test-time 时过时不过） | `SIGSEGV ... runtime.(*unwinder).next`（`addr=0x118`，在 GC 的 `scanstack` 里）、`fatal error: G waiting list is corrupted`、`fatal error: fault`，时有时无；`GODEBUG=asyncpreemptoff=1` 时 go.stress 三次全过，默认三次失败两次；绑到一个 CPU（`taskset -c 0 wine ...`）不改善，四次全失败，与下面 Linux worker 的多 CPU 竞争不是一回事 | Go 把信号上下文里的 PC 压到 goroutine 栈上、改 PC 为 `asyncPreempt`；kick（`worker/win32_x86_64.c` 的 `kick_thread`：SuspendThread、`x86_shadow_steer` 到安全点）之后交给处理函数的上下文，Go 由它恢复或回溯时走进了不该走的帧。需要在 Windows worker 上对照 Linux worker 的安全点取上下文的方式查：处理函数看到的 RIP/RSP 是否就是被打断的那条 guest 指令的。单独立项 |
+| Windows `fork` 的描述符不共享 tmpfs 偏移 | sqlite.wal（`reads.N` 在 `/tmp`） | 子进程的写从偏移 0 开始，互相覆盖：读者的输出只剩 80 行（Linux 2000 行）；RESULT 不受影响，矩阵判为通过 | 见上文"tmpfs：Windows `fork` 的描述符不共享偏移" |
+| Windows `fork` 不继承 socket | go.test-osexec 的 `TestExtraFilesRace`（`ExtraFiles` 传监听 socket） | 子进程的 fd 3 是 `EBADF` | 见上文"Windows `fork` 的限制" |
+| `SO_DOMAIN`、`SO_ACCEPTCONN` | 尚未遇到（两个 worker 都是 `ENOPROTOOPT`） | — | 小问题 |
