@@ -93,9 +93,10 @@ static struct {
     DirectPatch *patches;
     WatchPage *watch[X86_WATCH_BUCKETS];
     size_t watched_count;
-    // Pages made writable again after a watch: a write another thread made at the same time
-    // faulted too, and is retried (x86_shadow_write_fault), however long ago that was. A new
-    // watch or a change of the page (invalidate_range_locked) takes a page out.
+    // Pages the engine watched and made writable again (release_page_locked): a write another
+    // thread made while the page was read-only faulted, and is retried (x86_shadow_write_fault),
+    // however long ago that was. A new watch or a change of the page (invalidate_range_locked)
+    // takes a page out.
     WatchPage *released[X86_WATCH_BUCKETS];
     size_t released_count;
     // What translate hands out for a block it does not keep (X86Block.transient).
@@ -114,6 +115,7 @@ static struct {
     uint64_t max_block_end;
 
     X86ShadowStats stats;
+    int trace_faults; // ELFRUN_SHADOW_FAULTS (trace_fault)
 } engine;
 
 // The engine's records come from the heap; metadata_bytes counts what they hold.
@@ -139,6 +141,13 @@ static inline size_t watch_bucket(uint64_t page) {
 // Where the engine writes [address, address + size) of a bank's committed code
 // (X86ShadowHost.writable_code).
 static unsigned char *writable(void *address, size_t size) { return engine.host.writable_code(address, size); }
+
+// Points the `jmp rel32` at `site` elsewhere while other threads may be running it: one aligned
+// 4-byte store, which every CPU's instruction fetch sees whole (the old jump or the new one). Two
+// stores, or one across a 4-byte boundary, could let a CPU fetch half of each and jump anywhere.
+static void set_rel32(uintptr_t site, int32_t rel32) {
+    __atomic_store_n((int32_t *)(void *)writable((unsigned char *)site + 1, 4), rel32, __ATOMIC_RELAXED);
+}
 
 // The stubs at the start of a bank: `jmp [rip + 0]` followed by the trampoline's address.
 static void write_header(unsigned char *bank) {
@@ -398,6 +407,21 @@ static int watch_page_locked(uint64_t page) {
 
 static int unwatch_page_locked(uint64_t page) { return page_remove(engine.watch, &engine.watched_count, page); }
 
+// The engine stops watching `page` and makes it writable again. Any thread may have written it
+// while it was read-only, and faulted: its fault handler may run only now, or much later, and
+// the write is then retried, not the guest's fault, so the page is remembered as released. Every
+// way out of a watch but a change of the guest's mapping goes through here: one that forgot the
+// page (a block's next page watched for nothing, in translate) sent HotSpot's compiler threads,
+// which write code next to code that runs, SIGSEGV with SEGV_ACCERR. 0, or -1 when the host
+// cannot make the page writable again: such a write then faults for the guest, which is what the
+// page is like now, rather than forever.
+static int release_page_locked(uint64_t page) {
+    unwatch_page_locked(page);
+    if (engine.host.protect_page(page, 1)) return -1;
+    page_add(engine.released, &engine.released_count, page);
+    return 0;
+}
+
 // Whether guest_rip is in executable guest memory, and how much of it follows.
 static int exec_region(uint64_t guest_rip, size_t *avail_bytes, unsigned *perms_out) {
     const GuestMemory *mem = engine.host.memory;
@@ -487,6 +511,7 @@ int x86_shadow_init(const X86ShadowHost *host) {
             engine.bank_code_limit = bytes;
     }
     engine.host = with;
+    engine.trace_faults = getenv("ELFRUN_SHADOW_FAULTS") != NULL;
     if (allocate_tables()) return -1;
     kernel_mutex_init(&engine.lock);
     kernel_mutex_init(&engine.pause_lock);
@@ -734,7 +759,8 @@ static X86Block *translate(uint64_t guest_rip, int *full) {
     // Code that may change is watched before its bytes are read: a write after that faults and
     // drops the block (x86_shadow_write_fault, which waits for the lock), and one before it is in
     // the bytes read. The block may span the next page too (avail is at most 1024 bytes); that one
-    // is watched only for as long as the block turns out to need it. A page that cannot be
+    // is watched only for as long as the block turns out to need it, and then released as a page
+    // a write unwatched is (another thread may have written it meanwhile). A page that cannot be
     // watched leaves the block transient: run once, never kept or linked.
     uint64_t first_page = guest_rip & ~(uint64_t)(X86_PAGE_SIZE - 1);
     uint64_t last_page = (guest_rip + avail - 1) & ~(uint64_t)(X86_PAGE_SIZE - 1);
@@ -748,9 +774,8 @@ static X86Block *translate(uint64_t guest_rip, int *full) {
     X86TranslateResult res = {0};
     int failed = x86_64_translate_block(&req, &res);
     // A page it watched for nothing.
-    if (watched[1] > 0 && (failed || ((guest_rip + res.guest_bytes - 1) & ~(uint64_t)(X86_PAGE_SIZE - 1)) == first_page) &&
-        unwatch_page_locked(last_page))
-        engine.host.protect_page(last_page, 1);
+    if (watched[1] > 0 && (failed || ((guest_rip + res.guest_bytes - 1) & ~(uint64_t)(X86_PAGE_SIZE - 1)) == first_page))
+        release_page_locked(last_page);
     if (failed) return NULL;
 
     // The block goes where it was translated for, which bank_fits made sure has room.
@@ -853,7 +878,7 @@ static void drop_retired_locked(void) {
         int32_t rel;
         memcpy(&rel, site + 1, 4);
         int into = in_retired(p->patch_site + 5 + (uintptr_t)(intptr_t)rel);
-        if (into) memcpy(writable(site + 1, 4), &p->orig_rel32, 4);
+        if (into) set_rel32(p->patch_site, p->orig_rel32);
         if (into || in_retired(p->patch_site)) {
             *pslot = p->next;
             free_record(p, sizeof(*p));
@@ -1019,10 +1044,11 @@ static int add_patch(uintptr_t patch_site, int32_t orig_rel32, uint64_t target_r
 }
 
 // The rel32 that points the `jmp rel32` at `site` to `target`, and the one it has now: 1 when
-// they differ and the jump reaches, 0 when it is not to be patched.
+// they differ and the jump reaches, 0 when it is not to be patched. Only a rel32 at a 4-byte
+// boundary is (set_rel32): the translator aligns those of the exits it lets the engine link.
 static int rel32_to(const unsigned char *site, uintptr_t target, int32_t *orig_rel32, int32_t *rel32) {
     int64_t delta = (int64_t)target - (int64_t)((uintptr_t)site + 5);
-    if (delta < INT32_MIN || delta > INT32_MAX || site[0] != 0xe9u) return 0;
+    if (delta < INT32_MIN || delta > INT32_MAX || site[0] != 0xe9u || ((uintptr_t)site + 1) % 4) return 0;
     memcpy(orig_rel32, site + 1, 4);
     *rel32 = (int32_t)delta;
     return *orig_rel32 != *rel32;
@@ -1036,7 +1062,7 @@ static void link_block(uintptr_t patch_site, const X86Block *b) {
     if (!rel32_to(site, b->shadow_pc, &orig_rel, &new_rel) ||
         add_patch(patch_site, orig_rel, b->guest_rip, b->guest_bytes))
         return;
-    memcpy(writable(site + 1, 4), &new_rel, 4);
+    set_rel32(patch_site, new_rel);
     ++engine.stats.direct_patches;
 }
 
@@ -1323,6 +1349,30 @@ static int find_instruction(const X86ThreadState *state, uintptr_t pc, int after
     return precise;
 }
 
+// ELFRUN_SHADOW_FAULTS: each fault of translated code the engine hands to the guest goes to stderr,
+// with what the engine knows of the page it names: whether it watches the page for writes or
+// released it (release_page_locked), and the guest's permissions there.
+static void trace_fault(const X86ThreadState *state, uintptr_t pc, const X86ShadowSignal *signal) {
+    uint64_t page = signal->address & ~(uint64_t)(X86_PAGE_SIZE - 1);
+    x86_shadow_lock();
+    int watched = page_slot(engine.watch, page)[0] != NULL, released = page_slot(engine.released, page)[0] != NULL;
+    const GuestMemory *memory = engine.host.memory;
+    unsigned permissions = 0;
+    int mapped = 0;
+    for (size_t i = 0; i < memory->region_count && !mapped; ++i)
+        if (signal->address - memory->regions[i].start.value < memory->regions[i].size) {
+            mapped = 1;
+            permissions = memory->regions[i].permissions;
+        }
+    x86_shadow_unlock();
+    fprintf(stderr,
+            "elfrun-x86-shadow: fault: signal %d code %d address %#llx at host PC %#llx, guest RIP %#llx%s; "
+            "the page is %s, %s, guest permissions %#x\n",
+            signal->signal, signal->code, (unsigned long long)signal->address, (unsigned long long)pc,
+            (unsigned long long)state->saved_rip, signal->precise ? "" : " (not at a guest instruction)",
+            watched ? "watched" : released ? "released" : "not watched", mapped ? "mapped" : "unmapped", permissions);
+}
+
 uintptr_t x86_64_shadow_safe_point(X86ThreadState *state) {
     if (state->fault_pc) {
         X86ShadowSignal signal = {.signal = state->fault_signal, .code = state->fault_code,
@@ -1333,6 +1383,7 @@ uintptr_t x86_64_shadow_safe_point(X86ThreadState *state) {
         // A fault whose si_addr is its instruction's address (SIGILL, SIGFPE) was reported with
         // the host's: the guest's is the one it sees.
         if (signal.precise && !signal.after && signal.address == pc) signal.address = state->saved_rip;
+        if (engine.trace_faults) trace_fault(state, pc, &signal);
         engine.host.safe_point(state, &signal);
     } else {
         __atomic_store_n(&state->safe_point, 0, __ATOMIC_SEQ_CST);
@@ -1353,7 +1404,7 @@ static void invalidate_range_locked(uint64_t start, uint64_t size) {
             DirectPatch *p = *pslot;
             uint64_t p_end = p->target_rip + p->target_bytes;
             if (p->target_rip < end && p_end > start) {
-                memcpy(writable((unsigned char *)p->patch_site + 1, 4), &p->orig_rel32, 4);
+                set_rel32(p->patch_site, p->orig_rel32);
                 *pslot = p->next;
                 free_record(p, sizeof(*p));
             } else {
@@ -1456,19 +1507,16 @@ int x86_shadow_write_fault(uint64_t address) {
         kernel_mutex_unlock(&engine.lock);
         return 1;
     }
-    int watched = unwatch_page_locked(page);
-    if (watched) {
+    int retry;
+    if (unwatch_page_locked(page)) {
         invalidate_range_locked(page, X86_PAGE_SIZE);
         ++engine.stats.write_watch_faults;
-        // A page the host cannot make writable again: the write faults for the guest, which is
-        // what the page is like now, rather than forever.
-        if (engine.host.protect_page(page, 1)) watched = 0;
-        else page_add(engine.released, &engine.released_count, page);
+        retry = !release_page_locked(page);
     } else {
-        watched = page_slot(engine.released, page)[0] != NULL;
+        retry = page_slot(engine.released, page)[0] != NULL;
     }
     kernel_mutex_unlock(&engine.lock);
-    return watched;
+    return retry;
 }
 
 X86ShadowStats x86_shadow_stats(void) {
