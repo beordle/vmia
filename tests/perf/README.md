@@ -115,6 +115,7 @@ indirect branches, code layout, block linking. Self-timed in the guest.
 | `io.write`, `io.read` | 1 MiB sequential writes, then reads, of a 64 MiB file (MB/s): bulk data through the fd layer |
 | `io.small-files` | create, `stat`, `open`, `close`, `unlink` of 1,000 files (ns per file): path resolution and fd table |
 | `io.walk` | `nftw` over a tree of 2,000 files in 200 directories (ns per entry): `getdents64` and `stat` |
+| `io.walk-mt` | four threads of one process each run `io.walk`'s `nftw` over the same tree at once (ns per entry of all walks together, pinned to all CPUs): whether the path calls of one process run in parallel; a runtime that does not serialize them reports about a quarter of `io.walk` |
 | `io.walk-image` | `io.walk` of a tree made when the bench root is built (`micro -m`), with the root declared immutable for the run (`ELFRUN_ROOT_CACHE=immutable`: read-only, names and stats from memory, `runtime/core/fs/indexfs.h`; native runs it in the bench root, other comparators are n/a): what a walk costs when no host call is needed |
 | `io.walk-overlay` | `io.walk` with the root an overlay: the bench root as its lower layer over an empty upper layer for each run (`ELFRUN_ROOT_UPPER`; native runs it in the bench root, other comparators are n/a): the overlay's lookups and their caching (`runtime/core/fs/overlayfs.h`) |
 
