@@ -1129,7 +1129,10 @@ static __attribute__((noinline)) _Noreturn void run_on_dispatch_stack(WorkerThre
         longjmp(thread->exit, 1);
     }
     if (program) worker.engine->enter(&thread->guest, program);
-    kernel_lock_acquire(&thread->task, KSYS_LOCK_ALL); // the creator's clone call is done
+    // The creator's clone call is done once its KSYS_LOCK_ALL is let go, which KSYS_LOCK_SIGNAL (`mm` and `signals`) waits for.
+    // Not ALL itself: a writer waiting for `mm` would hold back the creator's next call (a
+    // reader) and cost the pair a context switch for each thread made.
+    kernel_lock_acquire(&thread->task, KSYS_LOCK_SIGNAL);
     kernel_lock_release(&thread->task);
     worker.engine->resume(&thread->guest);
     abort(); // enter and resume do not return
