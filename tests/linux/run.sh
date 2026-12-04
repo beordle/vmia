@@ -413,6 +413,13 @@ if selected shadow-cred-root; then
     chmod 600 "$dir/secret"
     expect "shadow-cred-unreadable" 0 cred unreadable "$dir/secret"
     expect "shadow-cred-unreadable-user" 0 cred ELFRUN_USER=1000 unreadable "$dir/secret"
+    # The owner cache (runtime/core/owner.h): another process's chown and an outside writer's
+    # attribute are seen at once.
+    "$out/cred" set-owner-attribute "$dir/cached" 4321 8765 >"$dir/attribute.log" 2>&1 &
+    writer=$!
+    expect "shadow-cred-owner-cache" 0 cred owner-cache "$dir/cached" 4321 8765
+    expect_line "shadow-cred-owner-cache" stdout PASSED
+    wait "$writer" || expect "shadow-cred-owner-attribute" 0 cat "$dir/attribute.log" /nonexistent
     # A host file system that cannot record owners refuses a chown that would change one.
     expect "shadow-cred-chown-refused" 0 cred ELFRUN_TEST_HOOKS=owner-unsupported chown-refused "$dir/refused"
     # Set-ID bits count only with ELFRUN_ALLOW_SETUID, and then not under no_new_privs.

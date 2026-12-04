@@ -439,23 +439,34 @@ static ssize_t getxattr_at(int dir, const char *name, int nofollow, void *value,
 }
 #endif
 
-void host_owner_apply_at(int dir, const char *name, int nofollow, KernelStat *status) {
-    OwnerName file;
-    KernelOwner owner;
-    if (!keeps_owner((mode_t)status->mode)) return;
+// The owner record of the file named by `dir` and `name` (KernelOwnerReader): what the cache
+// in core/owner.h reads when it cannot answer from the change time.
+typedef struct {
+    int dir;
+    const char *name;
+    int nofollow;
+} OwnerAt;
+
+static int read_owner_at(void *context, KernelOwner *out) {
+    const OwnerAt *at = context;
 #if defined(__linux__) && defined(__x86_64__)
     if (!owner_unsupported()) {
         unsigned char bytes[KERNEL_OWNER_SIZE];
-        ssize_t size = getxattr_at(dir, name, nofollow, bytes, sizeof(bytes));
-        if (size >= 0) {
-            if (!kernel_owner_decode(bytes, (size_t)size, &owner)) kernel_owner_apply(status, &owner);
-            return;
-        }
-        if (errno != ENOSYS && errno != EACCES) return; // none, or none to be had
+        ssize_t size = getxattr_at(at->dir, at->name, at->nofollow, bytes, sizeof(bytes));
+        if (size >= 0) return kernel_owner_decode(bytes, (size_t)size, out) ? 0 : 1;
+        if (errno != ENOSYS && errno != EACCES) return no_attribute(errno) ? 0 : -linux_errno_from_posix(errno);
         // Otherwise (EACCES, which lends a permission, or no such call) the path way below.
     }
 #endif
-    if (!owner_name(dir, name, nofollow, &file) && read_owner(&file, &owner) > 0) kernel_owner_apply(status, &owner);
+    OwnerName file;
+    int error = owner_name(at->dir, at->name, at->nofollow, &file);
+    return error ? error : read_owner(&file, out);
+}
+
+void host_owner_apply_at(int dir, const char *name, int nofollow, KernelStat *status) {
+    if (!keeps_owner((mode_t)status->mode)) return;
+    OwnerAt at = {dir, name, nofollow};
+    kernel_owner_resolve(status, 1, read_owner_at, &at);
 }
 
 int host_owner_chown_at(int dir, const char *name, int nofollow, uint32_t uid, uint32_t gid, uint32_t mode) {
@@ -472,6 +483,7 @@ int host_owner_chown_at(int dir, const char *name, int nofollow, uint32_t uid, u
     OwnerName file;
     int error = owner_name(dir, name, nofollow, &file);
     if (!error) error = write_owner(&file, needed ? &owner : NULL);
+    kernel_owner_forget((uint64_t)status.st_dev, (uint64_t)status.st_ino);
     if (!error && (status.st_mode & 07777) != (mode & 07777) &&
         (itself ? fchmod(dir, (mode_t)(mode & 07777)) : fchmodat(dir, name, (mode_t)(mode & 07777), 0)))
         error = -linux_errno_from_posix(errno);
