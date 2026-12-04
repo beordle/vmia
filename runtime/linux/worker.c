@@ -601,8 +601,11 @@ static void route_signal(int signal, HostSignalRoute route) {
 }
 
 // The host's default action, which is Linux's: the signal is raised on this thread with it. Never
-// a stop: the kernel parks a stopped process itself (job_stopped).
+// a stop: the kernel parks a stopped process itself (job_stopped). The guest's core dump is the
+// kernel's to report (core/process_table.h, kernel_ptable_exit): the host dumps none of the worker.
 static void default_action(int signal) {
+    static const struct rlimit no_core = {0, 0};
+    syscall(SYS_prlimit64, 0, RLIMIT_CORE, &no_core, NULL);
     HostSigaction action = {.handler = SIG_DFL}, previous;
     host_sigaction(signal, &action, &previous);
     uint64_t unblock = UINT64_C(1) << (signal - 1), mask;
