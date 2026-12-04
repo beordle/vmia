@@ -227,47 +227,47 @@
     "checks": {
       "loader.static-pie": {
         "result": "PASS",
-        "time": 1796415745.626077
+        "time": 1796416979.247462
       },
       "net.udp": {
         "result": "PASS",
-        "time": 1796415745.626077
+        "time": 1796416979.247462
       },
       "loader.vdso": {
         "result": "PASS",
-        "time": 1796415745.626077
+        "time": 1796416979.247462
       },
       "fd.epoll-eventfd": {
         "result": "PASS",
-        "time": 1796415745.626077
+        "time": 1796416979.247462
       },
       "net.tcp-http": {
         "result": "PASS",
-        "time": 1796415745.626077
+        "time": 1796416979.247462
       },
       "thread.pthread-tls-join": {
         "result": "PASS",
-        "time": 1796415745.626077
+        "time": 1796416979.247462
       },
       "signal.targeted-handler": {
         "result": "PASS",
-        "time": 1796415745.626077
+        "time": 1796416979.247462
       },
       "process.fork-exec": {
         "result": "PASS",
-        "time": 1796415745.626077
+        "time": 1796416979.247462
       },
       "objects.scm-tmpfs": {
         "result": "PASS",
-        "time": 1796415745.626077
+        "time": 1796416979.247462
       },
       "objects.scm-event": {
         "result": "PASS",
-        "time": 1796415745.626077
+        "time": 1796416979.247462
       },
       "objects.scm-epoll": {
         "result": "PASS",
-        "time": 1796415745.626077
+        "time": 1796416979.247462
       },
       "isolation.host-boundary": {
         "result": "PASS",
@@ -295,40 +295,48 @@
       },
       "devices.serial-pty": {
         "result": "PASS",
-        "time": 1796415745.626077
+        "time": 1796416979.247462
       }
     },
     "last_pass": {
-      "time": 1796415745.626077,
-      "finished_at": "2026-12-04T20:22:25+00:00",
-      "commit": "-",
-      "checks": 14
+      "time": 1796416979.247462,
+      "finished_at": "2026-12-04T20:42:59+00:00",
+      "commit": "1dda7806fd4fe8ef09548384bdbcfa341c86c592",
+      "checks": 12
     }
   },
   "macos-rosetta": {
     "checks": {
       "loader.static-pie": {
         "result": "PASS",
-        "time": 1796409415.0
+        "time": 1796417085.962245
       },
       "loader.vdso": {
         "result": "PASS",
-        "time": 1796409415.0
+        "time": 1796417085.962245
       },
       "memory.red-zone-x86-64": {
         "result": "PASS",
-        "time": 1796409415.0
+        "time": 1796417085.962245
       },
       "rewrite.generated-code": {
         "result": "PASS",
-        "time": 1796409415.0
+        "time": 1796417085.962245
+      },
+      "signal.cross-process-thread": {
+        "result": "PASS",
+        "time": 1796417085.962245
+      },
+      "wine.eventlog": {
+        "result": "PASS",
+        "time": 1796417085.962245
       }
     },
     "last_pass": {
-      "time": 1796409415.0,
-      "finished_at": "2026-12-04T18:36:55+00:00",
-      "commit": "6dd41907ad49c4d60035689d37d09b2d143084ba",
-      "checks": 4
+      "time": 1796417085.962245,
+      "finished_at": "2026-12-04T20:44:45+00:00",
+      "commit": "1dda7806fd4fe8ef09548384bdbcfa341c86c592",
+      "checks": 6
     }
   },
   "windows-crossover": {
