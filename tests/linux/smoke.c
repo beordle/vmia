@@ -488,6 +488,22 @@ static void check_filesystem(void) {
     struct stat status;
     report("ftruncate", ftruncate(fd, 5) == 0 && fstat(fd, &status) == 0 && status.st_size == 5, "ftruncate");
     report("create-mode", (status.st_mode & 0777) == 0640 && S_ISREG(status.st_mode), "mode of a new file");
+    // A regular file takes and gives a whole large transfer in one call, which callers count on
+    // (Python's importlib writes a resource it extracts with one os.write).
+    enum { LARGE = 300000 };
+    unsigned char *large = malloc(LARGE), *back = calloc(1, LARGE);
+    for (size_t i = 0; large && i < LARGE; ++i) large[i] = (unsigned char)(i * 7);
+    int large_fd = open("large", O_RDWR | O_CREAT | O_TRUNC, 0600);
+    struct iovec halves[2] = {{back, LARGE / 3}, {back + LARGE / 3, LARGE - LARGE / 3}};
+    report("file-large-transfer",
+           large && back && large_fd >= 0 && write(large_fd, large, LARGE) == LARGE && lseek(large_fd, 0, SEEK_SET) == 0 &&
+               read(large_fd, back, LARGE) == LARGE && !memcmp(large, back, LARGE) && lseek(large_fd, 0, SEEK_SET) == 0 &&
+               memset(back, 0, LARGE) && readv(large_fd, halves, 2) == LARGE && !memcmp(large, back, LARGE),
+           "a write or read of 300000 bytes came short");
+    if (large_fd >= 0) close(large_fd);
+    unlink("large");
+    free(large);
+    free(back);
     report("fchmod", fchmod(fd, 0600) == 0 && stat("file", &status) == 0 && (status.st_mode & 0777) == 0600,
            "fchmod");
     snprintf(fd_path, sizeof(fd_path), "/proc/self/fd/%d", fd);

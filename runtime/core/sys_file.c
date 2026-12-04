@@ -1457,8 +1457,37 @@ int64_t kernel_files_transfer(KernelFiles *files, const GuestMemory *memory, Gue
     // A background group's read or write on its terminal (core/sys_process.h, "Terminals").
     int error = kernel_terminal_access(kernel_current, &resource, writing ? KERNEL_TERMINAL_WRITE : KERNEL_TERMINAL_READ);
     if (error) return error;
-    return writing ? guest_stream_writev(memory, resource, vectors, count, stream_transfer, files)
-                   : guest_stream_readv(memory, resource, vectors, count, stream_transfer, files);
+    int64_t done = writing ? guest_stream_writev(memory, resource, vectors, count, stream_transfer, files)
+                           : guest_stream_readv(memory, resource, vectors, count, stream_transfer, files);
+    // One pass moves at most guest_stream_limit bytes. A regular file takes or gives the whole
+    // count, as on Linux, where nothing retries a short write: Python's importlib writes a
+    // resource it extracts with one os.write (pip's CA bundle).
+    size_t limit = guest_stream_limit(resource), wanted = 0;
+    for (size_t index = 0; index < count; ++index) wanted += (size_t)vectors[index].length;
+    KernelStat status;
+    if (done != (int64_t)limit || wanted <= limit || stat_resource(&resource, &status) ||
+        (status.mode & MODE_TYPE) != MODE_REGULAR)
+        return done;
+    GuestIOVec *rest = malloc(count * sizeof(*rest));
+    if (!rest) return done;
+    memcpy(rest, vectors, count * sizeof(*rest));
+    size_t first = 0, moved = (size_t)done;
+    for (int64_t pass = done; pass == (int64_t)limit && moved < wanted;) {
+        // Skip what the last pass moved.
+        for (size_t skip = (size_t)pass; skip && first < count; ++first) {
+            if (rest[first].length > skip) {
+                rest[first].base.value += skip;
+                rest[first].length -= skip;
+                break;
+            }
+            skip -= (size_t)rest[first].length;
+        }
+        pass = writing ? guest_stream_writev(memory, resource, rest + first, count - first, stream_transfer, files)
+                       : guest_stream_readv(memory, resource, rest + first, count - first, stream_transfer, files);
+        if (pass > 0) moved += (size_t)pass;
+    }
+    free(rest);
+    return (int64_t)moved;
 }
 
 int kernel_file_stat(GuestFileDescription *file, KernelStat *out) {
