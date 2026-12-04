@@ -680,9 +680,10 @@ static int read_control(const GuestSockets *sockets, uint64_t control, uint64_t 
         const unsigned char *data = bytes + offset + CMSG_HEADER;
         size_t data_size = (size_t)size - CMSG_HEADER;
         if (level == LINUX_SOL_SOCKET && type == LINUX_SCM_RIGHTS) {
+            // One with no file is no message at all (scm_fp_copy).
             size_t more = data_size / 4;
-            if (!more || *count + more > KERNEL_UNIX_SCM_MAX) error = -LINUX_EINVAL;
-            else {
+            if (*count + more > KERNEL_UNIX_SCM_MAX) error = -LINUX_EINVAL;
+            else if (more) {
                 memcpy(fds + *count, data, more * 4);
                 *count += (unsigned)more;
             }
