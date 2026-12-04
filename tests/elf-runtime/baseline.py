@@ -44,6 +44,8 @@ CAPABILITIES = {
     'devices.serial-pty': '宿主串口 · PTY 对照',
     'devices.serial-pair': '宿主串口 · 虚拟端口对',
     'devices.serial-usb': '宿主串口 · USB 实物',
+    'devices.audio-duplex': '桌面音频 · 播放与录音',
+    'devices.audio-hotplug': '桌面音频 · 虚拟拔插',
     'snapshot.restore': '快照恢复',
     'isolation.host-boundary': '宿主隔离',
     'app.go-preempt': 'Go 抢占与 GC',
