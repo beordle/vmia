@@ -273,7 +273,6 @@ fail  posix_fadvise03  -- baseline 2026-12-03: TBROK: mmap(N,N,PROT_READ | PROT_
 fail  posix_fadvise03_64  -- baseline 2026-12-03: TBROK: mmap(N,N,PROT_READ | PROT_WRITE(N),N,N,N) failed: ENODEV (N)
 fail  posix_fadvise04  -- baseline 2026-12-03: TBROK: mmap(N,N,PROT_READ | PROT_WRITE(N),N,N,N) failed: ENODEV (N)
 fail  posix_fadvise04_64  -- baseline 2026-12-03: TBROK: mmap(N,N,PROT_READ | PROT_WRITE(N),N,N,N) failed: ENODEV (N)
-fail  ppoll01  -- baseline 2026-12-03: TBROK: mmap(N,N,PROT_READ | PROT_WRITE(N),N,N,N) failed: ENODEV (N)
 fail  prctl01  -- baseline 2026-12-03: TBROK: mmap(N,N,PROT_READ | PROT_WRITE(N),N,N,N) failed: ENODEV (N)
 fail  prctl02  -- baseline 2026-12-03: TBROK: mmap(N,N,PROT_READ | PROT_WRITE(N),N,N,N) failed: ENODEV (N)
 fail  prctl03  -- baseline 2026-12-03: TBROK: mmap(N,N,PROT_READ | PROT_WRITE(N),N,N,N) failed: ENODEV (N)
@@ -433,7 +432,6 @@ fail  unlink05  -- baseline 2026-12-03: TBROK: mmap(N,N,PROT_READ | PROT_WRITE(N
 fail  ustat01  -- baseline 2026-12-03: TBROK: mmap(N,N,PROT_READ | PROT_WRITE(N),N,N,N) failed: ENODEV (N)
 fail  ustat02  -- baseline 2026-12-03: TBROK: mmap(N,N,PROT_READ | PROT_WRITE(N),N,N,N) failed: ENODEV (N)
 fail  utime07  -- baseline 2026-12-03: TBROK: mmap(N,N,PROT_READ | PROT_WRITE(N),N,N,N) failed: ENODEV (N)
-fail  vfork02  -- baseline 2026-12-03: TBROK: mmap(N,N,PROT_READ | PROT_WRITE(N),N,N,N) failed: ENODEV (N)
 fail  vmsplice01  -- baseline 2026-12-03: TBROK: mmap(N,N,PROT_READ | PROT_WRITE(N),N,N,N) failed: ENODEV (N)
 fail  vmsplice02  -- baseline 2026-12-03: TBROK: mmap(N,N,PROT_READ | PROT_WRITE(N),N,N,N) failed: ENODEV (N)
 fail  vmsplice03  -- baseline 2026-12-03: TBROK: mmap(N,N,PROT_READ | PROT_WRITE(N),N,N,N) failed: ENODEV (N)
@@ -457,3 +455,5 @@ fail  write04  -- baseline 2026-12-03: TBROK: mmap(N,N,PROT_READ | PROT_WRITE(N)
 fail  write05  -- baseline 2026-12-03: TBROK: mmap(N,N,PROT_READ | PROT_WRITE(N),N,N,N) failed: ENODEV (N)
 fail  writev01  -- baseline 2026-12-03: TBROK: mmap(N,N,PROT_READ | PROT_WRITE(N),N,N,N) failed: ENODEV (N)
 fail  kill11  -- baseline 2026-12-03: TFAIL: core dump bit not set for SIGQUIT
+fail  clock_gettime04  -- baseline 2026-12-04: TFAIL: CLOCK_REALTIME: Time travelled backwards (N): -N ns
+fail  mprotect02  -- baseline 2026-12-04: TBROK: unlink(TEST.tmp.N) failed: errno=EACCES(N): Permission denied
