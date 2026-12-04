@@ -77,7 +77,6 @@ fail  getpid01  -- baseline 2026-12-04: TBROK: Failed to open FILE 'pid_max' for
 fail  getppid01  -- baseline 2026-12-04: TBROK: Failed to open FILE 'pid_max' for reading: ENOENT (N)
 fail  getpriority01  -- baseline 2026-12-04: TFAIL: getpriority(N, N) failed: ENOSYS (N)
 fail  getpriority02  -- baseline 2026-12-04: TFAIL: getpriority(-N, N) should fail with EINVAL: ENOSYS (N)
-fail  getrusage01  -- baseline 2026-12-04: TFAIL: getrusage(RUSAGE_SELF, ADDR) failed: ENOSYS (N)
 fail  getrusage02  -- baseline 2026-12-04: TFAIL: getrusage(-N, ADDR) expected EINVAL: ENOSYS (N)
 fail  getsid02  -- baseline 2026-12-04: TBROK: Failed to open FILE 'pid_max' for reading: ENOENT (N)
 fail  getsockopt01  -- baseline 2026-12-04: TFAIL: invalid option buffer expected EFAULT: ENOPROTOOPT (N)
