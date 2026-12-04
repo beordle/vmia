@@ -1565,6 +1565,54 @@ int64_t guest_socket_readv(const GuestSockets *sockets, GuestFdResource resource
     return guest_stream_readv(sockets->memory, resource, vectors, count, transfer, &context);
 }
 
+// sendmsg (writing) or recvmsg of a TCP socket: writev or readv with the flags sendto and recvfrom
+// take. TCP has no address to give or take, and no control message of its own (tcp_sendmsg,
+// tcp_recvmsg): msg_name and msg_control of a send are ignored, and a receive gives neither.
+static int64_t stream_message(const GuestSockets *sockets, GuestFdResource resource, const uint64_t args[6],
+                              int writing) {
+    enum { UIO_MAXIOV = 1024, LINUX_MSG_CMSG_CLOEXEC = 0x40000000 };
+    uint64_t flags = args[2];
+    if (!writing && (flags & LINUX_MSG_ERRQUEUE)) return -LINUX_EAGAIN;
+    unsigned allowed = LINUX_MSG_DONTWAIT | LINUX_MSG_OOB |
+                       (writing ? LINUX_MSG_NOSIGNAL : LINUX_MSG_PEEK | LINUX_MSG_CMSG_CLOEXEC);
+    if (flags & ~(uint64_t)allowed) return -95;
+    GuestSocketMessage message;
+    uint64_t address = args[1];
+    int error = read_value(sockets, address, &message, sizeof(message));
+    if (error) return error;
+    if (!writing && !writable(sockets, address, sizeof(message))) return -14;
+    if (message.vector_count > UIO_MAXIOV) return -90;
+    GuestIOVec vectors[UIO_MAXIOV];
+    error = read_value(sockets, message.vectors, vectors, (size_t)message.vector_count * sizeof(*vectors));
+    if (error) return error;
+    // A receive fills up to the first byte the guest may not reach, EFAULT when that is the
+    // first. A send takes the data whole or not at all: Linux copies it into the connection in
+    // chunks of up to a page fragment (tcp_sendmsg_locked), and one that faults is not sent.
+    size_t count = 0;
+    while (count < message.vector_count) {
+        size_t requested = (size_t)vectors[count].length;
+        size_t valid = guest_memory_prefix(sockets->memory, vectors[count].base, requested,
+                                           writing ? GUEST_READ : GUEST_WRITE);
+        if (writing && valid < requested) return -14;
+        if (requested && !valid) {
+            if (!count) return -14;
+            break;
+        }
+        vectors[count++].length = valid;
+        if (valid < requested) break;
+    }
+    SocketTransfer context = {sockets, (unsigned)(flags & ~(uint64_t)LINUX_MSG_CMSG_CLOEXEC)};
+    int64_t result = writing ? guest_stream_writev(sockets->memory, resource, vectors, count, transfer, &context)
+                             : guest_stream_readv(sockets->memory, resource, vectors, count, transfer, &context);
+    if (writing || result < 0) return result;
+    if (message.name) message.name_length = 0;
+    message.control_length = 0;
+    message.flags = (uint32_t)(flags & LINUX_MSG_OOB);
+    if (!writable(sockets, address, sizeof(message))) return -14;
+    memcpy(guest_memory_data(sockets->memory, address), &message, sizeof(message));
+    return result;
+}
+
 // ---- As an open file ----------------------------------------------------------------------------
 // What core/sys_file.c asks of any open file: read and write as recv and send without flags,
 // which wait as the socket's blocking mode says, with the process locks dropped (GuestSockets).
@@ -2581,7 +2629,8 @@ static int64_t socket_operation(const GuestSockets *sockets, GuestFdResource res
         if (loopback_of(object) && loopback_option(sockets, object, args, op == GUEST_GETSOCKOPT, &error)) return error;
         return socket_option(sockets, object, args, op == GUEST_GETSOCKOPT);
     case GUEST_SENDMSG: case GUEST_RECVMSG:
-        if (object->type != LINUX_DGRAM) return -95;
+        if (object->type != LINUX_DGRAM)
+            return object->family == LINUX_AF_UNIX ? -95 : stream_message(sockets, resource, args, op == GUEST_SENDMSG);
         return datagram_message(sockets, object, args, op == GUEST_SENDMSG);
     case GUEST_SENDTO: case GUEST_RECVFROM: {
         int writing = op == GUEST_SENDTO;
