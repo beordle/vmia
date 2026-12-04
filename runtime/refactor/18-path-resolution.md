@@ -264,3 +264,20 @@ overlay 根（`ELFRUN_ROOT` 为 lower，`ELFRUN_ROOT_UPPER` 为空的 upper）�
 | io.walk-image | 没有这个用例；同一个 worker 在同一棵树上用 `trust`：1554 到 1629 | **678（776），x0.87**；同上用 `immutable`：680 到 715 |
 
 不可变根上的遍历比原生还快：原生每个条目要进 host 内核做路径查找和 ext4 的 stat，vmia 只剩进出和 core 的解析。默认策略没有变，cpu.* 和 start.* 抽查在噪声之内（start.static 4.36 → 4.21 ms，start.python 50.7 → 47.7 ms，cpu.fib 36.6 → 36.8 ms，cpu.dispatch 211 → 209 ms，cpu.interp 149 → 147 ms）。
+
+## 10. 无锁的缓存命中（RCU-walk）：量过，没有做
+
+设想：像 Linux 的 RCU-walk，缓存命中时不拿 `dcache.c` 的自旋锁、不加引用、不移动 LRU（条目上加 seqcount，读者校验，变了就退回现在的加锁走法；释放条目和节点等所有线程经过一个静止点，比如系统调用出口；LRU 换成 CLOCK 的引用位）。先量它能省多少，再决定做不做。
+
+**多线程：瓶颈不是这把锁。** 新用例 `io.walk-mt`（`tests/perf`：同一进程的 4 个线程同时 `nftw` 同一棵树，按所有遍历的条目合计计时）。`bench.py run --matrix main --repeat 7`：
+
+| 用例 | 原生 | vmia |
+| --- | --- | --- |
+| io.walk（单线程） | 795 | 1562 |
+| io.walk-mt（4 线程，合计每条目） | 1034 | 7042，比单线程慢 4.5 倍 |
+
+`perf record`（cpu-clock）下 io.walk-mt 的样本约 51% 在 host 内核的任务切换和 futex 唤醒（`finish_task_switch`、`_raw_spin_unlock_irqrestore`），`strace -c` 里 futex 占系统调用时间的 66%（每次 guest 系统调用约 2 次 futex）；`kernel_dcache_find`、`kernel_dentry_node`、`kernel_dcache_put`、`find_locked` 合计约 2.8%。原因是进程锁：Linux worker 是 `KERNEL_LOCKS_COARSE`，每个系统调用整个持有公平的 `big`（`core/kernel_lock.c`），`newfstatat`、`openat` 都是 FD 类；Windows x64 是 `KERNEL_LOCKS_FINE`，FD 类整个持有 `files`。同一进程的路径解析本来就一个接一个，dcache 的锁从不争用；不同进程各有自己的缓存。无锁读取在这里省不下任何东西。要让 io.walk-mt 扩展，得先让路径调用不持有进程锁（描述符表、挂载表、cwd 各自的保护），那是另一件事。
+
+**单线程：上限约 2% 到 4%。** io.walk 的 `perf annotate`：三处加锁（`kernel_dcache_find`、`kernel_dentry_node`、`kernel_dcache_put` 的 `xchg`）合计约 4% 的样本；名字的 FNV-1a 哈希约 2.4%。把锁换成空操作并且命中时不移动 LRU（只为量上限，不正确）的 worker 和原来的交错跑 9 次（`micro -b 300 io.walk`，固定在一个 CPU 上）：中位数 1466 → 1435 ns/条目（−31），最小值 1406 → 1347（−59）。RCU-walk 本身还要付 seqcount 的读和校验、静止点的记录，实际收益会更小，而代价是条目和节点的延迟回收、每个线程的静止状态（阻塞在 host 调用里的线程要算作离线，回到 core 时要重新上线并加一次全屏障）、未命中时从无锁走法转成引用走法。在噪声（这台共享的机器上单次 ±10%）之内的收益不值得这些复杂度，所以没有做。
+
+如果以后路径调用不再持有进程锁，同一组数字要重新量：那时 dcache 的锁会真的被争用，这一节的设计（seqcount、系统调用出口的静止点、CLOCK）就是要做的事。单线程更便宜的改进是减少每个分量的加锁次数（查找时一起取到节点，一次加锁）和哈希的开销。
