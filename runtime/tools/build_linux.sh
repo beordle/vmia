@@ -1,15 +1,15 @@
 #!/bin/sh
 # Builds the Linux x86-64 worker, which runs x86-64 Linux programs with its shadow engine
-# (linux/engine.h).
+# (host/linux/engine.h).
 #
-#   sh runtime/linux/build.sh BUILD_DIR
+#   sh runtime/tools/build_linux.sh BUILD_DIR
 #
 # CC selects the compiler (default: cc). The worker must be a position-independent executable:
 # every host mapping stays above the guest's address range.
 set -eu
 
 if [ "$#" -ne 1 ]; then
-    printf '%s\n' 'usage: sh runtime/linux/build.sh BUILD_DIR' >&2
+    printf '%s\n' 'usage: sh runtime/tools/build_linux.sh BUILD_DIR' >&2
     exit 2
 fi
 mkdir -p "$1"

@@ -107,7 +107,7 @@ class Native(Runner):
 
 
 class Vmia(Runner):
-    """The Linux x86-64 worker (runtime/linux)."""
+    """The Linux x86-64 worker (runtime/tools/build_linux.sh)."""
     family = 'vmia'
 
     def __init__(self, worker, roots, cpu):

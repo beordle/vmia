@@ -132,9 +132,9 @@ host/win32/host_memory.c
 # A host's services that need no engine, which its tests (tests/linux, tests/windows) build with
 # core/ alone: the instance broker, host processes, files, pipes, threads and signals.
 [host-linux-services]
-linux/broker.c
-linux/host_process.c
-linux/syscall_filter.c
+host/linux/broker.c
+host/linux/host_process.c
+host/linux/syscall_filter.c
 
 [host-win32-services]
 windows/nt.c
@@ -242,11 +242,11 @@ engine/shadow/aarch64.c
 [windows-arm64]
 windows/aarch64_worker.c
 
-# Linux x86-64 worker on the x86-64 shadow engine (linux/build.sh), built together with
-# arch-x86_64 and shadow-x86_64.
+# Linux x86-64 worker on the x86-64 shadow engine (tools/build_linux.sh), built together with
+# arch-x86_64 and shadow-x86_64: the worker and the host parts only it uses.
 [linux-x86_64]
-linux/worker.c
-linux/memory.c
-linux/program.c
-linux/thread.c
-linux/shadow.c
+worker/linux_x86_64.c
+host/linux/memory.c
+host/linux/program.c
+host/linux/thread.c
+host/linux/shadow_x86_64.c

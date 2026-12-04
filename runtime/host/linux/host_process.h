@@ -1,7 +1,7 @@
 #ifndef ELF_RUNTIME_LINUX_HOST_PROCESS_H
 #define ELF_RUNTIME_LINUX_HOST_PROCESS_H
 
-// The host processes of a Linux instance, as its workers and its broker (linux/broker.h) see them:
+// The host processes of a Linux instance, as its workers and its broker (host/linux/broker.h) see them:
 // whether one is still there, its parent, reaping one, and the keeper of a worker with shared
 // memory.
 //
@@ -24,8 +24,8 @@
 // child: when the worker is gone, the instance's broker, the host subreaper, adopts and reaps it.
 // It shows itself as "elfrun-keeper" (comm), and counts as a host process (RLIMIT_NPROC).
 
-#include "../core/instance.h"
-#include "../core/task.h"
+#include "../../core/instance.h"
+#include "../../core/task.h"
 
 #include <sys/resource.h>
 #include <sys/types.h>

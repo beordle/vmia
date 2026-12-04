@@ -13,7 +13,7 @@
 // which ends every member (linux_broker_watch), kills the members it knows of, reaps, and exits as
 // pid 1 did. When the broker ends, the members end the same way.
 
-#include "../core/instance.h"
+#include "../../core/instance.h"
 
 // Makes the broker for the instance whose shared memory is `shared`, which this function formats,
 // and the table's host part `table_host`. Returns in the child, which goes on as the instance's

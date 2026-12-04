@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds the Linux x86-64 worker (runtime/linux/) and runs guest programs with it.
+# Builds the Linux x86-64 worker (runtime/tools/build_linux.sh) and runs guest programs with it.
 #
 #   sh tests/linux/run.sh [OUT_DIR]
 #
@@ -38,7 +38,7 @@ if [ -n "$part" ]; then
         if [ -f "$file" ]; then ln -sf "$file" "$out/${file##*/}"; fi
     done
 else
-sh "$runtime/linux/build.sh" "$out"
+sh "$runtime/tools/build_linux.sh" "$out"
 # Two link forms of the same program: a fixed-address executable and a static PIE.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/smoke.c" -o "$out/smoke"
 "$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$here/smoke.c" -o "$out/smoke_pie"
@@ -75,7 +75,7 @@ sh "$runtime/linux/build.sh" "$out"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/unix.c" -o "$out/unix"
 # Code that changes as it runs, as a JIT compiler's.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/jit.c" -o "$out/jit"
-# The instance broker and the worker's system call filter (linux/syscall_filter.h) in real host
+# The instance broker and the worker's system call filter (host/linux/syscall_filter.h) in real host
 # processes, against core/ and the Linux host layer (sources.txt, linux-host-tests).
 . "$runtime/tools/sources.sh"
 . "$runtime/tools/objects.sh"
@@ -166,7 +166,7 @@ for program in smoke smoke_pie smoke_dynamic; do
 done
 expect spawn-host 0 "$out/spawn"
 
-# The engine (runtime/linux/engine.h) runs the programs.
+# The engine (runtime/host/linux/engine.h) runs the programs.
 for program in smoke smoke_pie smoke_dynamic; do
     test_name=shadow-$program
     # The broker checks import a sibling's descriptor through the worker's test-only ioctls.
@@ -275,7 +275,7 @@ expect_line stop-stress-host stdout PASSED
 expect "shadow-stop-stress" 0 timeout 120 "$worker" "$out/stop_stress"
 expect_line "shadow-stop-stress" stdout PASSED
 
-# The worker's system call filter (linux/syscall_filter.h): 32-bit and x32 system calls end the
+# The worker's system call filter (host/linux/syscall_filter.h): 32-bit and x32 system calls end the
 # process. Every process of the instance has it, the broker too, unless ELFRUN_UNSAFE_NO_SECCOMP=1.
 expect syscall-filter 0 "$out/syscall_filter"
 expect_line syscall-filter stdout PASSED

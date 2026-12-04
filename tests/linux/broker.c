@@ -1,4 +1,4 @@
-// The Linux instance broker (runtime/linux/broker.h, refactor/13-broker.md) in real processes: an
+// The Linux instance broker (runtime/host/linux/broker.h, refactor/13-broker.md) in real processes: an
 // instance's broker, its first process, and processes it forks, as elfrun-linux makes them, with
 // the process table in memory they share.
 //
@@ -15,7 +15,7 @@
 
 #include "../../runtime/core/errno_map.h"
 #include "../../runtime/core/instance.h"
-#include "../../runtime/linux/broker.h"
+#include "../../runtime/host/linux/broker.h"
 
 #include <errno.h>
 #include <fcntl.h>

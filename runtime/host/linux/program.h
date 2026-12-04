@@ -9,7 +9,7 @@
 
 #include "engine.h"
 #include "memory.h"
-#include "../core/program.h"
+#include "../../core/program.h"
 
 typedef struct {
     KernelProgram program; // prepared by kernel_program_prepare (core/program.h)
