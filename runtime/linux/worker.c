@@ -1395,12 +1395,28 @@ static const GuestHost host = {
     .operation = operation,
 };
 
+// Whether munmap ends the thread: musl's __unmapself unmaps the thread's own stack, then calls
+// exit(0) without touching it. The thread ends here instead of going back to the guest: an
+// engine that runs anything on the guest's stack on the way (a safe point that a kick or a signal
+// stops it at) would fault on the unmapped stack. As windows/worker.c does.
+static int unmap_exits_thread(const GuestSyscall *call) {
+    static const unsigned char tail[] = {0x48, 0x31, 0xff, 0xb8, 0x3c, 0, 0, 0, 0x0f, 0x05};
+    size_t mask = memory()->page_size - 1;
+    size_t size = (call->args[1] + mask) & ~mask;
+    uint64_t rip = call->regs->rip;
+    return call->regs->rsp - call->args[0] < size &&
+           guest_memory_prefix(memory(), (GuestAddress){rip}, sizeof(tail), GUEST_READ | GUEST_EXEC) == sizeof(tail) &&
+           !memcmp(guest_memory_data(memory(), rip), tail, sizeof(tail));
+}
+
 // core takes the locks of the call's class and returns with them held; it also ends a thread
 // that another thread's execve ends (GUEST_EXIT_THREAD).
 static void handle_syscall(LinuxGuestThread *thread, GuestSyscall *call) {
     KernelTask *task = &worker_thread(thread)->task;
     guest_vdso_clock_tick(); // the vDSO's clocks kept current, before the call takes any lock
     GuestSyscallResult result = linux_x86_64_syscall(task, host_of(task), call);
+    if (call->number == 11 && result.value == 0 && !result.exited && unmap_exits_thread(call))
+        result.exited = GUEST_EXIT_THREAD;
     if (result.exited && kernel_vfork_active(task->process)) {
         // A vfork child that exits becomes a process only to end with its status.
         pid_t pid = fork_child(task, task->process->pid);
