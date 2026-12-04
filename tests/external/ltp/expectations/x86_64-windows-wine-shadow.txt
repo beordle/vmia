@@ -59,7 +59,7 @@ fail  execve05  -- baseline 2026-12-04: TBROK: Failed to copy 'execve_child' to 
 fail  execve06  -- baseline 2026-12-04: TFAIL: Failed to execute TEST_child: E2BIG (N)
 fail  execveat01  -- baseline 2026-12-04: TBROK: Failed to copy 'execveat_child' to '.'
 fail  execveat02  -- baseline 2026-12-04: TBROK: Failed to copy 'execveat_errno' to '.'
-fail  exit_group01  -- baseline 2026-12-04: TFAIL: Counter value has changed for thread[N]
+flaky  exit_group01  -- passes in some runs: after exit_group the other threads sometimes still run for a moment ("Counter value has changed for thread[N]"); the Windows worker stops its threads asynchronously
 fail  faccessat201  -- baseline 2026-12-04: TBROK: symlink(faccessat2file,faccessat2symlink) failed: EPERM (N)
 fail  fallocate02  -- baseline 2026-12-04: TFAIL: fallocate(N, N, N) expected EFBIG: EINVAL (N)
 fail  fchmod01  -- baseline 2026-12-04: TFAIL: testfile: Incorrect modes N, Expected N
@@ -119,7 +119,6 @@ fail  getpid01  -- baseline 2026-12-04: TBROK: Failed to open FILE 'pid_max' for
 fail  getppid01  -- baseline 2026-12-04: TBROK: Failed to open FILE 'pid_max' for reading: ENOENT (N)
 fail  getpriority01  -- baseline 2026-12-04: TFAIL: getpriority(N, N) failed: ENOSYS (N)
 fail  getpriority02  -- baseline 2026-12-04: TFAIL: getpriority(-N, N) should fail with EINVAL: ENOSYS (N)
-fail  getrusage01  -- baseline 2026-12-04: TFAIL: getrusage(RUSAGE_SELF, ADDR) failed: ENOSYS (N)
 fail  getrusage02  -- baseline 2026-12-04: TFAIL: getrusage(-N, ADDR) expected EINVAL: ENOSYS (N)
 fail  getsid02  -- baseline 2026-12-04: TBROK: Failed to open FILE 'pid_max' for reading: ENOENT (N)
 fail  getsockopt01  -- baseline 2026-12-04: TFAIL: invalid option buffer expected EFAULT: ENOPROTOOPT (N)
