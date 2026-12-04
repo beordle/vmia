@@ -696,6 +696,13 @@ static void check_process(void) {
                         previous.sa_handler == SIG_IGN, "disposition did not round-trip");
     char cwd[4096];
     report("getcwd", getcwd(cwd, sizeof(cwd)) && cwd[0] == '/', "getcwd");
+    // chdir(".") keeps the working directory (Go's exec.Cmd with Dir "." does it in the child).
+    struct stat here;
+    char again[4096];
+    report("chdir-dot", chdir(".") == 0 && stat(".", &here) == 0 && S_ISDIR(here.st_mode) && chdir("/tmp") == 0 &&
+                        chdir(".") == 0 && stat(".", &here) == 0 && S_ISDIR(here.st_mode) &&
+                        getcwd(again, sizeof(again)) && !strcmp(again, "/tmp") && chdir(cwd) == 0,
+           "the working directory after chdir(\".\")");
 }
 
 // ---- Threads and processes ------------------------------------------------------------------------
