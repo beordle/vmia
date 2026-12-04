@@ -1,14 +1,14 @@
-#ifndef ELF_RUNTIME_CORE_VFS_H
-#define ELF_RUNTIME_CORE_VFS_H
+#ifndef ELF_RUNTIME_CORE_FS_BUILTIN_H
+#define ELF_RUNTIME_CORE_FS_BUILTIN_H
 
 // The kernel's own file systems of one process (core/fs/kernfs.h), which a host mounts on its
 // mount table (core/fs.h) with kernel_vfs_mount.
 
-#include "fd_table.h"
-#include "fs.h"
-#include "guest.h"
-#include "fs/filemount.h"
-#include "fs/kernfs.h"
+#include "../fd_table.h"
+#include "../fs.h"
+#include "../guest.h"
+#include "filemount.h"
+#include "kernfs.h"
 
 #include <stddef.h>
 #include <stdint.h>

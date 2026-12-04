@@ -1,4 +1,4 @@
-// The kernel's own file systems (core/kernfs.h), mounted on a mount table (core/vfs.h) over a
+// The kernel's own file systems (core/kernfs.h), mounted on a mount table (core/fs/builtin.h) over a
 // tmpfs root, through core's path resolution.
 
 #include "abi_wire.h"
@@ -7,7 +7,7 @@
 #include "epoll.h"
 #include "pipe.h"
 #include "instance.h"
-#include "vfs.h"
+#include "fs/builtin.h"
 
 #include <stdio.h>
 #include <stdlib.h>

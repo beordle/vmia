@@ -10,7 +10,7 @@
 // old program only once the new one is prepared.
 
 #include "sys_exec.h"
-#include "vfs.h"
+#include "fs/builtin.h"
 
 typedef struct {
     KernelExec exec;  // the program file, argv and envp (sys_exec.h)

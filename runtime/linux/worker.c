@@ -104,7 +104,7 @@
 #include "../core/vfork.h"
 #include "../core/task.h"
 #include "../core/vdso.h"
-#include "../core/vfs.h"
+#include "../core/fs/builtin.h"
 #include "../host/posix/dir_fs.h"
 #include "../host/posix/host_events.h"
 #include "../host/posix/host_file.h"
