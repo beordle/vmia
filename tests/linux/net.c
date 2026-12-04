@@ -457,6 +457,14 @@ static void options(void) {
     setsockopt(udp, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
     start = now_ms();
     check(recv(udp, &byte, 1, 0) == -1 && errno == EAGAIN && now_ms() - start < 250, "options-rcvtimeo-negative");
+    int pair[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair)) fail("options-unix-pair");
+    setsockopt(pair[0], SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+    start = now_ms();
+    errno = 0;
+    check(recv(pair[0], &byte, 1, 0) == -1 && errno == EAGAIN && now_ms() - start < 250, "options-unix-rcvtimeo-negative");
+    close(pair[0]);
+    close(pair[1]);
     timeout = (struct timeval){.tv_usec = 1000000};
     check(setsockopt(udp, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == -1 && errno == EDOM,
           "options-rcvtimeo-edom");

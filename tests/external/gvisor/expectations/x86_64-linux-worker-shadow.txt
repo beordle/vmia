@@ -590,24 +590,6 @@ fail  socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.GetSetSocketRcv
 fail  socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.GetSetSocketRcvlowatOption/7  -- baseline 2026-12-04: Expected equality of these values: opt Which is: N rcvlowatSz Which is: N
 fail  socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.GetSetSocketRcvlowatOption/8  -- baseline 2026-12-04: Expected equality of these values: opt Which is: N rcvlowatSz Which is: N
 fail  socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.GetSetSocketRcvlowatOption/9  -- baseline 2026-12-04: Expected equality of these values: opt Which is: N rcvlowatSz Which is: N
-fail  socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.RecvTimeoutNegSecRead/0  -- baseline 2026-12-04: timeout
-fail  socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.RecvTimeoutNegSecRead/10  -- baseline 2026-12-04: timeout
-fail  socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.RecvTimeoutNegSecRead/2  -- baseline 2026-12-04: timeout
-fail  socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.RecvTimeoutNegSecRead/4  -- baseline 2026-12-04: timeout
-fail  socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.RecvTimeoutNegSecRead/6  -- baseline 2026-12-04: timeout
-fail  socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.RecvTimeoutNegSecRead/8  -- baseline 2026-12-04: timeout
-fail  socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.RecvTimeoutNegSecRecv/0  -- baseline 2026-12-04: timeout
-fail  socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.RecvTimeoutNegSecRecv/10  -- baseline 2026-12-04: timeout
-fail  socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.RecvTimeoutNegSecRecv/2  -- baseline 2026-12-04: timeout
-fail  socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.RecvTimeoutNegSecRecv/4  -- baseline 2026-12-04: timeout
-fail  socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.RecvTimeoutNegSecRecv/6  -- baseline 2026-12-04: timeout
-fail  socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.RecvTimeoutNegSecRecv/8  -- baseline 2026-12-04: timeout
-fail  socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.RecvTimeoutNegSecRecvmsg/0  -- baseline 2026-12-04: timeout
-fail  socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.RecvTimeoutNegSecRecvmsg/10  -- baseline 2026-12-04: timeout
-fail  socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.RecvTimeoutNegSecRecvmsg/2  -- baseline 2026-12-04: timeout
-fail  socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.RecvTimeoutNegSecRecvmsg/4  -- baseline 2026-12-04: timeout
-fail  socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.RecvTimeoutNegSecRecvmsg/6  -- baseline 2026-12-04: timeout
-fail  socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.RecvTimeoutNegSecRecvmsg/8  -- baseline 2026-12-04: timeout
 fail  socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/0  -- baseline 2026-12-04: Expected equality of these values: enable Which is: N N getsockopt(fd, SOL_SOCKET, N, &enable, &enableLen) => enable=N
 fail  socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/1  -- baseline 2026-12-04: Expected equality of these values: enable Which is: N N getsockopt(fd, SOL_SOCKET, N, &enable, &enableLen) => enable=N
 fail  socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/10  -- baseline 2026-12-04: Expected equality of these values: enable Which is: N N getsockopt(fd, SOL_SOCKET, N, &enable, &enableLen) => enable=N
@@ -780,24 +762,6 @@ fail  socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.GetSetSocketRcvl
 fail  socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.GetSetSocketRcvlowatOption/7  -- baseline 2026-12-04: Expected equality of these values: opt Which is: N rcvlowatSz Which is: N
 fail  socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.GetSetSocketRcvlowatOption/8  -- baseline 2026-12-04: Expected equality of these values: opt Which is: N rcvlowatSz Which is: N
 fail  socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.GetSetSocketRcvlowatOption/9  -- baseline 2026-12-04: Expected equality of these values: opt Which is: N rcvlowatSz Which is: N
-fail  socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.RecvTimeoutNegSecRead/0  -- baseline 2026-12-04: timeout
-fail  socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.RecvTimeoutNegSecRead/10  -- baseline 2026-12-04: timeout
-fail  socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.RecvTimeoutNegSecRead/2  -- baseline 2026-12-04: timeout
-fail  socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.RecvTimeoutNegSecRead/4  -- baseline 2026-12-04: timeout
-fail  socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.RecvTimeoutNegSecRead/6  -- baseline 2026-12-04: timeout
-fail  socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.RecvTimeoutNegSecRead/8  -- baseline 2026-12-04: timeout
-fail  socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.RecvTimeoutNegSecRecv/0  -- baseline 2026-12-04: timeout
-fail  socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.RecvTimeoutNegSecRecv/10  -- baseline 2026-12-04: timeout
-fail  socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.RecvTimeoutNegSecRecv/2  -- baseline 2026-12-04: timeout
-fail  socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.RecvTimeoutNegSecRecv/4  -- baseline 2026-12-04: timeout
-fail  socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.RecvTimeoutNegSecRecv/6  -- baseline 2026-12-04: timeout
-fail  socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.RecvTimeoutNegSecRecv/8  -- baseline 2026-12-04: timeout
-fail  socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.RecvTimeoutNegSecRecvmsg/0  -- baseline 2026-12-04: timeout
-fail  socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.RecvTimeoutNegSecRecvmsg/10  -- baseline 2026-12-04: timeout
-fail  socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.RecvTimeoutNegSecRecvmsg/2  -- baseline 2026-12-04: timeout
-fail  socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.RecvTimeoutNegSecRecvmsg/4  -- baseline 2026-12-04: timeout
-fail  socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.RecvTimeoutNegSecRecvmsg/6  -- baseline 2026-12-04: timeout
-fail  socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.RecvTimeoutNegSecRecvmsg/8  -- baseline 2026-12-04: timeout
 fail  socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/0  -- baseline 2026-12-04: Expected equality of these values: enable Which is: N N getsockopt(fd, SOL_SOCKET, N, &enable, &enableLen) => enable=N
 fail  socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/1  -- baseline 2026-12-04: Expected equality of these values: enable Which is: N N getsockopt(fd, SOL_SOCKET, N, &enable, &enableLen) => enable=N
 fail  socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/10  -- baseline 2026-12-04: Expected equality of these values: enable Which is: N N getsockopt(fd, SOL_SOCKET, N, &enable, &enableLen) => enable=N
@@ -846,24 +810,6 @@ fail  socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.GetSetSocke
 fail  socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.GetSetSocketRcvlowatOption/7  -- baseline 2026-12-04: Expected equality of these values: opt Which is: N rcvlowatSz Which is: N
 fail  socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.GetSetSocketRcvlowatOption/8  -- baseline 2026-12-04: Expected equality of these values: opt Which is: N rcvlowatSz Which is: N
 fail  socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.GetSetSocketRcvlowatOption/9  -- baseline 2026-12-04: Expected equality of these values: opt Which is: N rcvlowatSz Which is: N
-fail  socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.RecvTimeoutNegSecRead/0  -- baseline 2026-12-04: timeout
-fail  socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.RecvTimeoutNegSecRead/10  -- baseline 2026-12-04: timeout
-fail  socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.RecvTimeoutNegSecRead/2  -- baseline 2026-12-04: timeout
-fail  socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.RecvTimeoutNegSecRead/4  -- baseline 2026-12-04: timeout
-fail  socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.RecvTimeoutNegSecRead/6  -- baseline 2026-12-04: timeout
-fail  socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.RecvTimeoutNegSecRead/8  -- baseline 2026-12-04: timeout
-fail  socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.RecvTimeoutNegSecRecv/0  -- baseline 2026-12-04: timeout
-fail  socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.RecvTimeoutNegSecRecv/10  -- baseline 2026-12-04: timeout
-fail  socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.RecvTimeoutNegSecRecv/2  -- baseline 2026-12-04: timeout
-fail  socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.RecvTimeoutNegSecRecv/4  -- baseline 2026-12-04: timeout
-fail  socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.RecvTimeoutNegSecRecv/6  -- baseline 2026-12-04: timeout
-fail  socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.RecvTimeoutNegSecRecv/8  -- baseline 2026-12-04: timeout
-fail  socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.RecvTimeoutNegSecRecvmsg/0  -- baseline 2026-12-04: timeout
-fail  socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.RecvTimeoutNegSecRecvmsg/10  -- baseline 2026-12-04: timeout
-fail  socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.RecvTimeoutNegSecRecvmsg/2  -- baseline 2026-12-04: timeout
-fail  socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.RecvTimeoutNegSecRecvmsg/4  -- baseline 2026-12-04: timeout
-fail  socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.RecvTimeoutNegSecRecvmsg/6  -- baseline 2026-12-04: timeout
-fail  socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.RecvTimeoutNegSecRecvmsg/8  -- baseline 2026-12-04: timeout
 fail  socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/0  -- baseline 2026-12-04: Expected equality of these values: enable Which is: N N getsockopt(fd, SOL_SOCKET, N, &enable, &enableLen) => enable=N
 fail  socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/1  -- baseline 2026-12-04: Expected equality of these values: enable Which is: N N getsockopt(fd, SOL_SOCKET, N, &enable, &enableLen) => enable=N
 fail  socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/10  -- baseline 2026-12-04: Expected equality of these values: enable Which is: N N getsockopt(fd, SOL_SOCKET, N, &enable, &enableLen) => enable=N
