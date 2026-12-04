@@ -133,6 +133,16 @@ void kernel_process_exit(KernelProcess *process, int32_t status) {
     if (table) kernel_ptable_exit(table, process->pid, status);
 }
 
+void kernel_task_sleeping(KernelTask *task, int sleeping) {
+    KernelProcessTable *table = kernel_process_table(task->process);
+    if (!table || task->tid <= 0) return;
+    if (task->sleep_tid != task->tid) { // a new tid, or none looked for yet
+        task->sleep_tid = task->tid;
+        task->sleep_slot = 0;
+    }
+    kernel_ptable_set_sleeping(table, task->tid, &task->sleep_slot, sleeping);
+}
+
 void kernel_process_sigchld_changed(KernelProcess *process) {
     KernelProcessTable *table = kernel_process_table(process);
     if (!table) return;

@@ -718,6 +718,64 @@ static void check_robust_lists(void) {
     free(records);
 }
 
+// The core dump bit of a status a signal ends: the table's, from the process's RLIMIT_CORE and
+// dumpability, whatever the host reported; a fork child inherits both, execve makes it dumpable.
+static void check_core_dumps(void) {
+    enum { SIGQUIT_ = 3, SIGTERM_ = 15, CORE = 0x80, PAGE = 4096 };
+    KernelProcessTable table;
+    KernelPidTable *records = new_table(&table, &recording);
+    kernel_ptable_add_process(&table, 0, 0, SIGCHLD_, 500, 500, NULL);
+    uint64_t limit[2], old[2];
+    CHECK_EQ(kernel_ptable_core_limit(&table, 1, NULL, old, 0), 0);
+    CHECK_EQ(old[0], 0); // Linux's init: no core dumps, any soft limit allowed
+    CHECK_EQ(old[1], UINT64_MAX);
+    CHECK_EQ(kernel_ptable_dumpable(&table, 1, -1), 1);
+    KernelWaitResult got;
+    // No limit: no core, even where the host says it dumped one.
+    int32_t child = fork_of(&table, 1);
+    kernel_ptable_exit(&table, child, SIGQUIT_ | CORE);
+    CHECK_EQ(kernel_ptable_wait_once(&table, 1, child, KERNEL_WEXITED, &got, NULL), child);
+    CHECK_EQ(got.status, SIGQUIT_);
+    CHECK_EQ(got.code, 2); // CLD_KILLED
+    // A page or more: a core for SIGQUIT, from a host death too, and none for SIGTERM.
+    limit[0] = limit[1] = PAGE;
+    CHECK_EQ(kernel_ptable_core_limit(&table, 1, (uint64_t[2]){PAGE + 1, PAGE}, NULL, 0), -LINUX_EINVAL);
+    CHECK_EQ(kernel_ptable_core_limit(&table, 1, limit, old, 0), 0);
+    CHECK_EQ(kernel_ptable_core_limit(&table, 1, (uint64_t[2]){PAGE, PAGE + 1}, NULL, 0), -LINUX_EPERM);
+    CHECK_EQ(kernel_ptable_core_limit(&table, 1, (uint64_t[2]){PAGE - 1, PAGE}, NULL, 0), 0);
+    child = fork_of(&table, 1);
+    kernel_ptable_exit(&table, child, SIGQUIT_);
+    CHECK_EQ(kernel_ptable_wait_once(&table, 1, child, KERNEL_WEXITED, &got, NULL), child);
+    CHECK_EQ(got.status, SIGQUIT_); // below a page
+    CHECK_EQ(kernel_ptable_core_limit(&table, 1, limit, NULL, 0), 0);
+    child = fork_of(&table, 1);
+    kernel_ptable_set_host(&table, child, 4242, 4242);
+    CHECK_EQ(kernel_ptable_host_exited(&table, 4242, SIGQUIT_, 0, 0), child);
+    CHECK_EQ(kernel_ptable_wait_once(&table, 1, child, KERNEL_WEXITED, &got, NULL), child);
+    CHECK_EQ(got.status, SIGQUIT_ | CORE);
+    CHECK_EQ(got.code, 3); // CLD_DUMPED
+    child = fork_of(&table, 1);
+    kernel_ptable_exit(&table, child, SIGTERM_ | CORE);
+    CHECK_EQ(kernel_ptable_wait_once(&table, 1, child, KERNEL_WEXITED, &got, NULL), child);
+    CHECK_EQ(got.status, SIGTERM_);
+    // Not dumpable: no core, in a fork child too; a new program is dumpable again.
+    CHECK_EQ(kernel_ptable_dumpable(&table, 1, 0), 0);
+    child = fork_of(&table, 1);
+    CHECK_EQ(kernel_ptable_dumpable(&table, child, -1), 0);
+    CHECK_EQ(kernel_ptable_core_limit(&table, child, NULL, old, 0), 0);
+    CHECK_EQ(old[0], PAGE);
+    int32_t runs_program = fork_of(&table, 1);
+    kernel_ptable_exec(&table, runs_program, runs_program, "app");
+    CHECK_EQ(kernel_ptable_dumpable(&table, runs_program, -1), 1);
+    kernel_ptable_exit(&table, child, SIGQUIT_);
+    kernel_ptable_exit(&table, runs_program, SIGQUIT_);
+    CHECK_EQ(kernel_ptable_wait_once(&table, 1, child, KERNEL_WEXITED, &got, NULL), child);
+    CHECK_EQ(got.status, SIGQUIT_);
+    CHECK_EQ(kernel_ptable_wait_once(&table, 1, runs_program, KERNEL_WEXITED, &got, NULL), runs_program);
+    CHECK_EQ(got.status, SIGQUIT_ | CORE);
+    free(records);
+}
+
 int main(void) {
     check_allocation();
     check_exit_and_wait();
@@ -734,5 +792,6 @@ int main(void) {
     check_shared_processes();
     check_notice_pending();
     check_robust_lists();
+    check_core_dumps();
     return check_result();
 }

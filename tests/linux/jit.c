@@ -48,8 +48,8 @@ static unsigned char *map_code(size_t size) {
     return code == MAP_FAILED ? NULL : code;
 }
 
-// Every call to generated code goes through one call site, as call_once in smoke.c.
-__attribute__((noinline)) static int call_once(Generated run) { return run(); }
+// Every call to generated code goes through one call site, as call_site in smoke.c.
+__attribute__((noinline)) static int call_site(Generated run) { return run(); }
 
 static atomic_int stop;
 static atomic_long spins;
@@ -70,7 +70,7 @@ static atomic_long steady_wrong;
 static void *steady(void *code) {
     emit_return(code, 1234);
     while (!atomic_load_explicit(&stop, memory_order_relaxed))
-        if (call_once((Generated)code) != 1234) atomic_fetch_add(&steady_wrong, 1);
+        if (call_site((Generated)code) != 1234) atomic_fetch_add(&steady_wrong, 1);
     return NULL;
 }
 
@@ -85,7 +85,7 @@ static int run_churn(long rounds) {
         // Each version at another place in the page: a block of its own, at its own RIP.
         unsigned char *at = code + (i % 64) * 64;
         emit_return(at, (int)i);
-        int got = call_once((Generated)at);
+        int got = call_site((Generated)at);
         if (got != (int)i && !wrong++) printf("churn: round %ld ran %d\n", i, got);
     }
     atomic_store(&stop, 1);
@@ -182,7 +182,7 @@ static void *kicked(void *argument) {
             target->branch_wrong += branch_round(seed);
         }
         // The function makes its page code the engine watches; the store then faults into it.
-        call_once((Generated)target->code);
+        call_site((Generated)target->code);
         target->store_wrong += fs_store_round(offset, seed);
         ++target->rounds;
     }
@@ -229,7 +229,7 @@ static void *smc_caller(void *argument) {
     long index = (long)(intptr_t)argument;
     while (!atomic_load_explicit(&stop, memory_order_relaxed)) {
         long version = atomic_load_explicit(&smc_version, memory_order_acquire);
-        int got = call_once((Generated)smc_code);
+        int got = call_site((Generated)smc_code);
         // A later version is fine (the writer went on meanwhile); an older one is code the engine
         // translated from bytes it read before the write and kept after it.
         if (got < version && !atomic_fetch_add(&smc_stale, 1))

@@ -333,7 +333,13 @@ static void check_procfs_processes(KernelVfs *vfs, GuestFdTable *table) {
     CHECK(strstr(buffer, " self ") && strstr(buffer, " 42 43 45"));
     CHECK(!strstr(buffer, " 44")); // a thread has no entry of its own here, as on Linux
 
+    // A thread shows R until it says it sleeps (kernel_task_sleeping); the process shows its
+    // first thread's state.
     int error;
+    read_path(table, "/proc/43/stat", buffer, sizeof(buffer), &error);
+    CHECK(!error && !strncmp(buffer, "43 (sleep) R 42 42 42 0 -1 ", 27));
+    uint32_t slot = 0;
+    kernel_ptable_set_sleeping(&processes, 43, &slot, 1);
     read_path(table, "/proc/43/stat", buffer, sizeof(buffer), &error);
     CHECK(!error && !strncmp(buffer, "43 (sleep) S 42 42 42 0 -1 ", 27));
     read_path(table, "/proc/43/status", buffer, sizeof(buffer), &error);
@@ -369,8 +375,16 @@ static void check_procfs_processes(KernelVfs *vfs, GuestFdTable *table) {
     char path[64];
     snprintf(path, sizeof(path), "/proc/43/task/%d/stat", thread);
     read_path(table, path, buffer, sizeof(buffer), &error);
+    snprintf(expected, sizeof(expected), "%d (sleep) R 42 ", thread);
+    CHECK(!error && !strncmp(buffer, expected, strlen(expected)));
+    uint32_t thread_slot = KERNEL_PID_SLOTS + 1; // not looked for yet: it searches
+    kernel_ptable_set_sleeping(&processes, thread, &thread_slot, 1);
+    read_path(table, path, buffer, sizeof(buffer), &error);
     snprintf(expected, sizeof(expected), "%d (sleep) S 42 ", thread);
     CHECK(!error && !strncmp(buffer, expected, strlen(expected)));
+    kernel_ptable_set_sleeping(&processes, 43, &slot, 0);
+    read_path(table, "/proc/43/stat", buffer, sizeof(buffer), &error);
+    CHECK(!error && !strncmp(buffer, "43 (sleep) R 42 42 42 0 -1 ", 27));
     snprintf(path, sizeof(path), "/proc/43/task/%d/task", thread);
     CHECK_EQ(try_stat(path, 0, &status), -LINUX_ENOENT);
     CHECK_EQ(try_stat("/proc/43/task/42/stat", 0, &status), -LINUX_ENOENT); // not one of its threads

@@ -803,10 +803,38 @@ static int64_t get_limit(const GuestMemory *memory, uint32_t resource, uint64_t 
     return 0;
 }
 
+enum { LINUX_RLIMIT_CORE = 4 };
+
+// RLIMIT_CORE, which the process table keeps (KernelPidRecord.core_limit): the old limits into
+// `old_address` and the new ones from `new_address`, each unless 0. -ENOSYS without a table.
+static int64_t core_limit(KernelTask *task, uint64_t new_address, uint64_t old_address) {
+    KernelProcessTable *table = kernel_process_table(task->process);
+    if (!table) return -LINUX_ENOSYS;
+    const GuestMemory *memory = task->process->memory;
+    uint64_t limit[2], old[2];
+    if (new_address) {
+        if (guest_memory_prefix(memory, (GuestAddress){new_address}, sizeof(limit), GUEST_READ) != sizeof(limit))
+            return -LINUX_EFAULT;
+        memcpy(limit, guest_memory_data(memory, new_address), sizeof(limit));
+    }
+    if (old_address &&
+        guest_memory_prefix(memory, (GuestAddress){old_address}, sizeof(old), GUEST_WRITE) != sizeof(old))
+        return -LINUX_EFAULT;
+    int may_raise = kernel_cred_capable(kernel_task_cred(task), KERNEL_CAP_SYS_RESOURCE);
+    int error = kernel_ptable_core_limit(table, task->process->pid, new_address ? limit : NULL, old, may_raise);
+    if (error) return error;
+    if (old_address) memcpy(guest_memory_data(memory, old_address), old, sizeof(old));
+    return 0;
+}
+
 static int64_t prlimit_guest(KernelTask *task, const GuestHost *host, const uint64_t args[6]) {
     const GuestMemory *memory = task->process->memory;
     int32_t pid = (int32_t)args[0];
     if (pid && pid != identity(task, host, GUEST_GETPID, args)) return -LINUX_EPERM;
+    if ((uint32_t)args[1] == LINUX_RLIMIT_CORE) {
+        int64_t result = core_limit(task, args[2], args[3]);
+        if (result != -LINUX_ENOSYS) return result;
+    }
     if (args[3]) {
         int64_t err = get_limit(memory, (uint32_t)args[1], args[3]);
         if (err < 0) return err;
@@ -898,15 +926,23 @@ static int64_t prctl_guest(const GuestMemory *memory, const uint64_t args[6]) {
 // prctl: the credential options are core/sys_cred.h's, the subreaper the process table's, the rest
 // prctl_guest's.
 static int64_t prctl_task(KernelTask *task, const uint64_t args[6]) {
-    enum { PR_SET_NAME = 15, PR_SET_CHILD_SUBREAPER = 36, PR_GET_CHILD_SUBREAPER = 37 };
+    enum { PR_GET_DUMPABLE = 3, PR_SET_DUMPABLE = 4, PR_SET_NAME = 15, PR_SET_CHILD_SUBREAPER = 36,
+           PR_GET_CHILD_SUBREAPER = 37 };
     int option = (int)(uint32_t)args[0];
     int64_t credentials = kernel_sys_prctl_cred(task, args);
     if (credentials != -LINUX_ENOSYS) return credentials;
+    KernelProcessTable *table = kernel_process_table(task->process);
+    // Whether the process dumps core (KernelPidRecord.dumpable): the guest sets 0 or 1 only.
+    if (option == PR_GET_DUMPABLE && table) return kernel_ptable_dumpable(table, task->process->pid, -1);
+    if (option == PR_SET_DUMPABLE && table) {
+        if (args[1] > 1) return -LINUX_EINVAL;
+        int dumpable = kernel_ptable_dumpable(table, task->process->pid, (int)args[1]);
+        return dumpable < 0 ? dumpable : 0;
+    }
     if ((option == PR_SET_CHILD_SUBREAPER || option == PR_GET_CHILD_SUBREAPER) && kernel_process_table(task->process))
         return kernel_child_subreaper(task, option == PR_SET_CHILD_SUBREAPER, args[1]);
     int64_t result = prctl_guest(task->process->memory, args);
     // The thread's new name is what other processes see in /proc/PID/comm.
-    KernelProcessTable *table = kernel_process_table(task->process);
     if (option == PR_SET_NAME && !result && table) kernel_ptable_set_comm(table, task->tid, guest_comm_name);
     return result;
 }
@@ -1353,10 +1389,14 @@ static GuestSyscallResult dispatch_aarch64(KernelTask *task, const GuestHost *ho
     case 159: return (GuestSyscallResult){.value = kernel_sys_setgroups(task, args[0], args[1])};
     case 160: return (GuestSyscallResult){.value = uname_guest(memory, (GuestAddress){args[0]}, "aarch64")};
     case 163: { // getrlimit
+        if ((uint32_t)args[0] == LINUX_RLIMIT_CORE && kernel_process_table(task->process))
+            return (GuestSyscallResult){.value = core_limit(task, 0, args[1])};
         int64_t r = operate(task, host, GUEST_RLIMIT, (const uint64_t[6]){0, args[0], 0, args[1]});
         return (GuestSyscallResult){.value = r == -LINUX_ENOSYS ? get_limit(memory, (uint32_t)args[0], args[1]) : r};
     }
     case 164: { // setrlimit
+        if ((uint32_t)args[0] == LINUX_RLIMIT_CORE && kernel_process_table(task->process))
+            return (GuestSyscallResult){.value = core_limit(task, args[1], 0)};
         int64_t r = operate(task, host, GUEST_RLIMIT, (const uint64_t[6]){0, args[0], args[1], 0});
         return (GuestSyscallResult){.value = r == -LINUX_ENOSYS ? 0 : r};
     }
@@ -1410,6 +1450,8 @@ static GuestSyscallResult dispatch_aarch64(KernelTask *task, const GuestHost *ho
     case 242: return (GuestSyscallResult){.value = operate(task, host, GUEST_ACCEPT4, args)};
     case 260: return (GuestSyscallResult){.value = identity(task, host, GUEST_WAIT, args)};
     case 261: {
+        if ((uint32_t)args[1] == LINUX_RLIMIT_CORE && kernel_process_table(task->process))
+            return (GuestSyscallResult){.value = prlimit_guest(task, host, args)};
         int64_t r = operate(task, host, GUEST_RLIMIT, args);
         return (GuestSyscallResult){.value = r == -LINUX_ENOSYS ? prlimit_guest(task, host, args) : r};
     }
@@ -1539,7 +1581,14 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task, const GuestHost *hos
         (const uint64_t[6]){(uint64_t)(int64_t)KERNEL_AT_FDCWD, args[0], args[1], args[2], KERNEL_AT_SYMLINK_NOFOLLOW})}; // lchown
     case 95: return (GuestSyscallResult){.value = operate(task, host, GUEST_UMASK, args)};
     case 96: return (GuestSyscallResult){.value = operate(task, host, GUEST_GETTIMEOFDAY, args)};
-    case 97: return (GuestSyscallResult){.value = get_limit(memory, (uint32_t)args[0], args[1])};
+    case 97: { // getrlimit
+        int64_t r = (uint32_t)args[0] == LINUX_RLIMIT_CORE ? core_limit(task, 0, args[1]) : -LINUX_ENOSYS;
+        return (GuestSyscallResult){.value = r == -LINUX_ENOSYS ? get_limit(memory, (uint32_t)args[0], args[1]) : r};
+    }
+    case 160: { // setrlimit: RLIMIT_CORE is kept, the others ignored (prlimit_guest)
+        const uint64_t limits[6] = {0, args[0], args[1], 0};
+        return (GuestSyscallResult){.value = prlimit_guest(task, host, limits)};
+    }
     case 102: return (GuestSyscallResult){.value = kernel_sys_getid(task, KERNEL_GETUID)};
     case 104: return (GuestSyscallResult){.value = kernel_sys_getid(task, KERNEL_GETGID)};
     case 105: return (GuestSyscallResult){.value = kernel_sys_setuid(task, args[0])};
