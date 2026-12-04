@@ -313,6 +313,9 @@ int instance_serve(const char *worker, const char *rootfs, const char *home, con
             const char *gpu_sock = getenv("ELFRUN_VIRGL_SOCK");
             if (gpu_sock && *gpu_sock)
                 error = local_namespace_expose(&local, "/tmp/vmia-virgl", gpu_sock);
+            const char *tray_sock = getenv("ELFRUN_TRAY_SOCK");
+            if (!error && tray_sock && *tray_sock)
+                error = local_namespace_expose(&local, "/tmp/vmia-tray", tray_sock);
         }
     }
     if (!error) error = instance_jobs_init(&jobs);

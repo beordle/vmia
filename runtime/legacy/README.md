@@ -14,6 +14,19 @@ The Apple Silicon macOS worker runs AArch64 Linux code natively inside an App Sa
 - `perf/` contains the runtime performance recording and report. The Darwin collector and worker probes are in `perf/darwin/`.
 - The independent [ELF runtime suite](../../tests/legacy/elf-runtime/README.md) contains the fixtures and adapters for all backends.
 
+## macOS tray
+
+The tray companion uses the Alpine session bus and provides the StatusNotifier watcher. Each GUI instance starts its own bus. The Cocoa frontend displays the common tray model in the menu bar and returns activation and menu actions to the guest. A left click activates the application and a right click opens its menu. Apps that request menu-only behavior open their menu on either click.
+
+Install Alpine's `dbus` and `glib` packages into the build rootfs. Build the companion against the rootfs's Alpine release, then pass it to the app builder:
+
+```sh
+sh runtime/legacy/gui/tray/build_guest.sh work/vmia-tray alpine:3.21.3
+VMIA_TRAY_HELPER="$PWD/work/vmia-tray" sh runtime/build_macos_app.sh work/VMIA.app /path/to/alpine-rootfs
+```
+
+The app builder installs the guest companion before signing. GUI startup runs it and D-Bus directly from the bundled rootfs.
+
 ## Virtual GPU lifecycle
 
 `core/gpu_device.c` models one virtual rendering device per session. The session owner serializes device transitions and command admission. The renderer and guest graphics adapter report progress through the same interface on every host.

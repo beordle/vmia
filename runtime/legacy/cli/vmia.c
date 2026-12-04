@@ -28,6 +28,7 @@
 
 #include "../gui/wayland/wayland.h"
 #include "../gui/cocoa/display_cocoa.h"
+#include "../gui/cocoa/tray_cocoa.h"
 #include "../perf/darwin/perf.h"
 #include "../perf/darwin/record.h"
 #include "../bundle/payload.h"
@@ -879,7 +880,7 @@ static void prepare_desktop_environment(char rootfs[PATH_MAX], char home[PATH_MA
 
 static pid_t start_instance_daemon(const char *elfrun, const char *rootfs, const char *home, const char *sock,
                                    int detach, int writable_root, int fakeroot, const char *wayland_sock,
-                                   const char *gpu_sock) {
+                                   const char *gpu_sock, const char *tray_sock) {
     // Check directory readability upfront so macOS TCC errors (e.g. ~/Documents) give a clear message.
     int probe = open(rootfs, O_RDONLY | O_DIRECTORY);
     if (probe < 0) {
@@ -902,6 +903,8 @@ static pid_t start_instance_daemon(const char *elfrun, const char *rootfs, const
         if (wayland_sock && *wayland_sock) setenv("ELFRUN_WAYLAND_SOCK", wayland_sock, 1);
         if (gpu_sock && *gpu_sock) setenv("ELFRUN_VIRGL_SOCK", gpu_sock, 1);
         else unsetenv("ELFRUN_VIRGL_SOCK");
+        if (tray_sock && *tray_sock) setenv("ELFRUN_TRAY_SOCK", tray_sock, 1);
+        else unsetenv("ELFRUN_TRAY_SOCK");
         int dn = open("/dev/null", O_RDWR);
         if (dn >= 0) {
             dup2(dn, STDIN_FILENO);
@@ -1291,7 +1294,7 @@ static int cmd_run(int argc, char **argv, bool desktop) {
         char layer_dir[PATH_MAX];
         snprintf(layer_dir, sizeof(layer_dir), "%s/%s.rootfs", g_containers_dir, cname);
         if (!path_is_dir(layer_dir)) clone_container_rootfs(rootfs, layer_dir);
-        pid_t pid = start_instance_daemon(elfrun, layer_dir, home_dir, sock, 1, 1, fakeroot, NULL, NULL);
+        pid_t pid = start_instance_daemon(elfrun, layer_dir, home_dir, sock, 1, 1, fakeroot, NULL, NULL, NULL);
         FILE *f = fopen(mp, "w");
         if (!f) die("cannot write container metadata");
         fprintf(f, "name=%s\nimage=%s\nrootfs=%s\nplatform=%s\nelfrun=%s\nhome=%s\nsock=%s\nsock_dir=%s\npid=%d\nfakeroot=%d\n",
@@ -1333,6 +1336,8 @@ static int cmd_run(int argc, char **argv, bool desktop) {
         if (error) die("cannot start bundled GPU renderer: %s", strerror(error));
     }
     CocoaDisplay *cocoa = NULL;
+    void *tray = NULL;
+    char tray_sock[128] = "";
     WaylandCompositor *wl_comp = NULL;
     pthread_t wl_tid;
     int wl_started = 0;
@@ -1340,6 +1345,15 @@ static int cmd_run(int argc, char **argv, bool desktop) {
         snprintf(wl_sock, sizeof(wl_sock), "%s/wl-0.sock", sock_dir);
         cocoa = cocoa_display_create();
         if (!cocoa) die("failed to initialize macOS Cocoa display");
+        char helper[PATH_MAX], dbus[PATH_MAX];
+        int nhelper = snprintf(helper, sizeof(helper), "%s/usr/libexec/vmia-tray", session_rootfs);
+        int ndbus = snprintf(dbus, sizeof(dbus), "%s/usr/bin/dbus-run-session", session_rootfs);
+        if (nhelper > 0 && nhelper < (int)sizeof(helper) && !access(helper, X_OK) &&
+            ndbus > 0 && ndbus < (int)sizeof(dbus) && !access(dbus, X_OK)) {
+            int size = snprintf(tray_sock, sizeof(tray_sock), "%s/tray.sock", sock_dir);
+            if (size <= 0 || size >= (int)sizeof(tray_sock) || !(tray = cocoa_tray_start(tray_sock)))
+                die("failed to start macOS tray bridge");
+        }
         if (direct_gpu) mac_virgl_set_display(active_gpu, cocoa);
         if (cocoa_display_configure_file_drop(cocoa, session_rootfs, bundled_desktop ? home_dir : NULL) != 0)
             fprintf(stderr, "[vmia] cannot prepare guest file drop directory: %s\n", strerror(errno));
@@ -1365,18 +1379,24 @@ static int cmd_run(int argc, char **argv, bool desktop) {
     }
 
     pid_t srv = start_instance_daemon(elfrun, session_rootfs, home_dir, sock, 0, !bundled_desktop, fakeroot,
-                                      display_mode == DISPLAY_GUI ? wl_sock : NULL, use_gpu ? gpu_sock : NULL);
+                                      display_mode == DISPLAY_GUI ? wl_sock : NULL, use_gpu ? gpu_sock : NULL,
+                                      tray ? tray_sock : NULL);
     if (control_fd >= 0 || recover_gpu_crashes) {
         int error = mac_virgl_start_control(active_gpu, control_fd);
         if (error) die("cannot start GPU controller: %s", strerror(error));
     }
-    char *run_argv[MAX_ARGS + 4];
+    char *run_argv[MAX_ARGS + 7];
     run_argv[0] = elfrun;
     run_argv[1] = "run";
     run_argv[2] = "--instance";
     run_argv[3] = sock;
     int k = 4;
-    for (int j = 0; guest_argv[j] && k < MAX_ARGS + 3; ++j) run_argv[k++] = guest_argv[j];
+    if (tray) {
+        run_argv[k++] = "/usr/bin/dbus-run-session";
+        run_argv[k++] = "--";
+        run_argv[k++] = "/usr/libexec/vmia-tray";
+    }
+    for (int j = 0; j < MAX_ARGS && guest_argv[j]; ++j) run_argv[k++] = guest_argv[j];
     run_argv[k] = NULL;
 
     int rc;
@@ -1409,6 +1429,7 @@ static int cmd_run(int argc, char **argv, bool desktop) {
         pthread_join(wl_tid, NULL);
     }
     if (wl_comp) wayland_compositor_destroy(wl_comp);
+    if (tray) cocoa_tray_stop(tray);
     if (cocoa) cocoa_display_destroy(cocoa);
     removefile(sock_dir, NULL, REMOVEFILE_RECURSIVE);
     if (layer_parent[0]) removefile(layer_parent, NULL, REMOVEFILE_RECURSIVE);
@@ -1756,7 +1777,8 @@ int main(int argc, char **argv) {
     init_paths();
     if (*g_app_contents && (argc < 2 || (argc == 2 && !strncmp(argv[1], "-psn_", 5)))) {
         char *launcher[] = {"--gui", "/bin/sh", "-c",
-            "export GIO_USE_VFS=local DBUS_SESSION_BUS_ADDRESS=disabled:; exec /usr/bin/thunar /root"};
+            (": ${DBUS_SESSION_BUS_ADDRESS:=disabled:}; "
+             "export DBUS_SESSION_BUS_ADDRESS GIO_USE_VFS=local; exec /usr/bin/thunar /root")};
         return cmd_run((int)(sizeof(launcher) / sizeof(*launcher)), launcher, true);
     }
     if (argc < 2) return cmd_run(0, argv + argc, true);
