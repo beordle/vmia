@@ -49,6 +49,7 @@ static const char magic[8] = {'V','M','I','A','S','E','S','1'};
 static int image = -1;
 static bool image_lazy;
 static bool image_remote;
+static unsigned char *worker_metadata[LINUX_SESSION_WORKERS];
 static const char *destination;
 static char temporary[KERNEL_VFS_PATH_MAX];
 static TrackedBacking backing[LINUX_SESSION_OBJECTS];
@@ -83,11 +84,41 @@ static int read_data(void *bytes, size_t size, uint64_t offset) {
 }
 
 enum { SESSION_VERSION = 4 };
+enum { S3_METADATA_RANGE_MAX = 2 * 1024 * 1024 };
 #define DISK_THREAD_SIZE offsetof(LinuxSessionThread, xsave.data)
 
-static int read_thread(LinuxSessionThread *thread, uint64_t *cursor, uint64_t end) {
+static int fetch_worker_metadata(unsigned index, const LinuxSessionWorker *worker, uint64_t page) {
+    uint64_t length = worker->end - worker->first;
+    uint64_t limit = sizeof(DiskProcess) + (uint64_t)worker->threads * (DISK_THREAD_SIZE + LINUX_XSAVE_LIMIT) +
+        (LINUX_GUEST_IMAGE_SIZE / page) * sizeof(DiskRegion) + GUEST_FD_LIMIT * sizeof(DiskFd);
+    if (length > limit) return -EINVAL;
+    unsigned char *buffer = malloc((size_t)length);
+    if (!buffer) return -ENOMEM;
+    for (uint64_t done = 0; done < length;) {
+        uint64_t remaining = length - done;
+        size_t size = remaining > S3_METADATA_RANGE_MAX ? S3_METADATA_RANGE_MAX : (size_t)remaining;
+        int error = read_data(buffer + done, size, worker->first + done);
+        if (error) { free(buffer); return error; }
+        done += size;
+    }
+    // Worker records are contiguous in the snapshot and are inherited by the restored
+    // processes. Private pages and shared object bytes live outside these records.
+    worker_metadata[index] = buffer;
+    return 0;
+}
+
+static int read_worker_metadata(unsigned index, void *bytes, size_t size, uint64_t offset) {
+    const LinuxSessionWorker *worker = &linux_session->header.worker[index];
+    if (offset < worker->first || offset > worker->end || size > worker->end - offset) return -EINVAL;
+    if (!size) return 0;
+    if (!image_remote) return read_data(bytes, size, offset);
+    memcpy(bytes, worker_metadata[index] + (offset - worker->first), size);
+    return 0;
+}
+
+static int read_thread(unsigned index, LinuxSessionThread *thread, uint64_t *cursor, uint64_t end) {
     if (*cursor > end || DISK_THREAD_SIZE > end - *cursor) return -EINVAL;
-    int error = read_data(thread, DISK_THREAD_SIZE, *cursor);
+    int error = read_worker_metadata(index, thread, DISK_THREAD_SIZE, *cursor);
     if (error) return error;
     *cursor += DISK_THREAD_SIZE;
     return thread->xsave.size <= LINUX_XSAVE_LIMIT && thread->xsave.size <= end - *cursor ? 0 : -EINVAL;
@@ -166,6 +197,7 @@ static int check_header(const LinuxLaunch *launch, GuestMachine machine, size_t 
         h->machine != machine || h->page != page || h->reserved ||
         !h->workers || h->workers > LINUX_SESSION_WORKERS || h->objects > LINUX_SESSION_OBJECTS ||
         memcmp(&h->bundle, &launch->bundle, sizeof(h->bundle))) return -EINVAL;
+    if ((h->hwcap & ~getauxval(AT_HWCAP)) || (h->hwcap2 & ~getauxval(AT_HWCAP2))) return -ENOTSUP;
     if (h->worker[0].parent != 1) return -EINVAL;
     unsigned threads = 0;
     uint32_t tids[LINUX_SESSION_WORKERS * LINUX_SESSION_THREADS];
@@ -178,10 +210,14 @@ static int check_header(const LinuxLaunch *launch, GuestMachine machine, size_t 
         for (unsigned j = 0; j < i; ++j) {
             if (h->worker[j].first < w.end && w.first < h->worker[j].end) return -EINVAL;
         }
+        if (image_remote) {
+            int error = fetch_worker_metadata(i, &w, page);
+            if (error) return error;
+        }
         uint64_t cursor = w.first + sizeof(DiskProcess);
         for (unsigned j = 0; j < w.threads; ++j) {
             LinuxSessionThread thread = {0};
-            int error = read_thread(&thread, &cursor, w.end);
+            int error = read_thread(i, &thread, &cursor, w.end);
             if (error) return error;
             uint32_t tid = thread.tid;
             if (tid <= 1 || tid > INT32_MAX || (!j && tid != w.pid)) return -EINVAL;
@@ -191,7 +227,6 @@ static int check_header(const LinuxLaunch *launch, GuestMachine machine, size_t 
             cursor += thread.xsave.size;
         }
     }
-    if ((h->hwcap & ~getauxval(AT_HWCAP)) || (h->hwcap2 & ~getauxval(AT_HWCAP2))) return -ENOTSUP;
     GuestJobs jobs = {0};
     int error = 0;
     for (unsigned i = 0; i < h->workers && !error; ++i)
@@ -501,6 +536,12 @@ int linux_session_publish(void) {
 }
 
 void linux_session_discard(void) {
+    if (image_remote) {
+        for (unsigned i = 0; i < LINUX_SESSION_WORKERS; ++i) {
+            free(worker_metadata[i]);
+            worker_metadata[i] = NULL;
+        }
+    }
     if (image >= 0) {
         close(image);
         image = -1;
@@ -665,7 +706,7 @@ int linux_session_load_worker(unsigned index, uintptr_t *arena, LinuxMemory *mem
     const LinuxSessionWorker *worker = &h->worker[index];
     DiskProcess process;
     *detail = "worker state";
-    int error = read_data(&process, sizeof(process), worker->first);
+    int error = read_worker_metadata(index, &process, sizeof(process), worker->first);
     if (error) return error;
     if (process.reserved || process.mask > 0777 || process.command_size > sizeof(process.command) ||
         process.fd_limit > GUEST_FD_LIMIT || process.regions > LINUX_GUEST_IMAGE_SIZE / h->page ||
@@ -684,12 +725,12 @@ int linux_session_load_worker(unsigned index, uintptr_t *arena, LinuxMemory *mem
     *detail = "guest register state";
     for (unsigned i = 0; i < worker->threads; ++i) {
         LinuxSessionThread *t = &threads[i];
-        error = read_thread(t, &cursor, worker->end);
+        error = read_thread(index, t, &cursor, worker->end);
         if (error) return error;
         if (t->xsave.size) {
             t->xsave.data = malloc(t->xsave.size);
             if (!t->xsave.data) return -ENOMEM;
-            if ((error = read_data(t->xsave.data, t->xsave.size, cursor))) return error;
+            if ((error = read_worker_metadata(index, t->xsave.data, t->xsave.size, cursor))) return error;
         }
         if ((error = linux_xsave_prepare(&t->registers, &t->xsave))) return error;
         cursor += t->xsave.size;
@@ -709,7 +750,7 @@ int linux_session_load_worker(unsigned index, uintptr_t *arena, LinuxMemory *mem
     uint64_t previous_end = 0;
     for (uint32_t i = 0; i < process.regions; ++i) {
         DiskRegion region;
-        error = read_data(&region, sizeof(region), cursor);
+        error = read_worker_metadata(index, &region, sizeof(region), cursor);
         if (!error) error = load_region(memory, &region, worker->first, &previous_end);
         if (error) return error;
         cursor += sizeof(region);
@@ -733,7 +774,7 @@ int linux_session_load_worker(unsigned index, uintptr_t *arena, LinuxMemory *mem
     *detail = "guest descriptors";
     DiskFd *fds = malloc((size_t)fd_bytes);
     if (fd_bytes && !fds) return -ENOMEM;
-    error = read_data(fds, (size_t)fd_bytes, cursor);
+    error = read_worker_metadata(index, fds, (size_t)fd_bytes, cursor);
     if (!error) error = load_fds(fds, process.fds);
     free(fds);
     if (error) return error;
