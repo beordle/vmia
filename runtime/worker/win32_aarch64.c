@@ -585,7 +585,7 @@ static const char *open_process(void) {
         .machine = GUEST_AARCH64, .pid = (int32_t)GetCurrentProcessId(), .abi = &guest_abi_aarch64,
         .memory = &win_engine.image.memory};
     win_engine.process.locks.host = &win_arm64_hooks; // KERNEL_LOCKS_HOST: win_engine.lock
-    if (windows_signals_init(&win_engine.process, &win_arm64_hooks)) return "cannot set up signals";
+    if (windows_signals_init(&win_engine.process, &win_arm64_hooks, NULL)) return "cannot set up signals";
     windows_threads_set_kick(kick_thread);
     aarch64_shadow_init(&shadow_host);
     return NULL;

@@ -152,7 +152,8 @@ typedef struct {
 
 // Also registers this engine's ExecHooks (core/exec_hooks.h); invalidation goes through them.
 // Fails when the host lacks what the instruction policy needs, or XSAVE (the guest's vector
-// state is kept with it).
+// state is kept with it). Once per process, which the engine's state starts in as static storage
+// does: zero, and untouched until used (a new worker's pages are faulted in as it runs).
 int x86_shadow_init(const X86ShadowHost *host);
 // What the guest's RDTSC reads in translated code under `policy`, as the counter of the vDSO's
 // fast clocks (core/vdso.h), which read it with RDTSC: the host's TSC (`lfence; rdtsc`, its rate

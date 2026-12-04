@@ -43,6 +43,7 @@ core/mm.c
 core/signal.c
 core/signalfd.c
 core/vfork.c
+core/exec_record.c
 core/program.c
 core/fs/filemount.c
 core/namecodec.c
@@ -136,6 +137,7 @@ host/win32/host_memory.c
 host/linux/broker.c
 host/linux/host_process.c
 host/linux/syscall_filter.c
+host/linux/zygote.c
 
 [host-win32-services]
 host/win32/nt.c

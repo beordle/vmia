@@ -4,13 +4,15 @@
 // the parent's wait returns). A vfork child is a process of its own while it runs on its parent's
 // thread: the parent's other threads keep the parent's pid, children, descriptors and
 // dispositions meanwhile (vfork-sibling); a signal that kills it kills it alone (vfork-killed); and
-// it starts with nothing pending (vfork-pending). Prints PASSED, or each check that failed.
+// it starts with nothing pending (vfork-pending). Children have every descriptor, past what one
+// SCM_RIGHTS message carries too (many-descriptors). Prints PASSED, or each check that failed.
 //
 //   spawn [ROUNDS]           the checks, ROUNDS rounds of each kind (default 200)
 //   spawn child CODE         exits with CODE
 //   spawn nested CODE        forks, the child runs `spawn child CODE`, and exits with its status
 //   spawn echo TEXT          writes TEXT to stdout
 //   spawn lock FD            maps the mutex in file FD, takes it, says so on stdout and waits
+//   spawn descriptors LAST   exits with 0 when descriptors 100 to LAST are open
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -454,6 +456,35 @@ static const char *owner_killed_after_exec(void) {
     return failed;
 }
 
+// More descriptors than one SCM_RIGHTS message carries (a Linux worker hands a vfork child's
+// execve its descriptors in one), each a host pipe: a fork child and a posix_spawn'ed program
+// have every one. NULL, or what failed.
+static const char *many_descriptors(void) {
+    enum { FIRST = 100, COUNT = 40 };
+    int ends[2];
+    if (pipe(ends)) return "pipe failed";
+    for (int fd = FIRST; fd < FIRST + COUNT; ++fd)
+        if (dup2(ends[fd & 1], fd) != fd) return "dup2 failed";
+    const char *failed = NULL;
+    pid_t child = fork();
+    if (child == 0) {
+        for (int fd = FIRST; fd < FIRST + COUNT; ++fd)
+            if (fcntl(fd, F_GETFD) < 0) _exit(1);
+        _exit(0);
+    }
+    if (exit_status(child)) failed = "a fork child lacked a descriptor";
+    char range[16];
+    snprintf(range, sizeof(range), "%d", FIRST + COUNT - 1);
+    char *argv[] = {(char *)self, "descriptors", range, NULL};
+    pid_t spawned;
+    if (!failed && (posix_spawn(&spawned, self, NULL, NULL, argv, environ) || exit_status(spawned)))
+        failed = "a posix_spawn'ed program lacked a descriptor";
+    for (int fd = FIRST; fd < FIRST + COUNT; ++fd) close(fd);
+    close(ends[0]);
+    close(ends[1]);
+    return failed;
+}
+
 static int lock(int fd) {
     pthread_mutex_t *mutex = mmap(NULL, sizeof(*mutex), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (mutex == MAP_FAILED || pthread_mutex_lock(mutex)) return 1;
@@ -466,6 +497,11 @@ int main(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[1], "child")) return atoi(argv[2]);
     if (argc == 3 && !strcmp(argv[1], "echo")) return write(1, argv[2], strlen(argv[2])) < 0;
     if (argc == 3 && !strcmp(argv[1], "lock")) return lock(atoi(argv[2]));
+    if (argc == 3 && !strcmp(argv[1], "descriptors")) {
+        for (int fd = 100; fd <= atoi(argv[2]); ++fd)
+            if (fcntl(fd, F_GETFD) < 0) return 1;
+        return 0;
+    }
     if (argc == 3 && !strcmp(argv[1], "nested")) {
         pid_t pid = fork();
         if (pid == 0) run_self("child", argv[2]);
@@ -499,6 +535,9 @@ int main(int argc, char **argv) {
 
     const char *failed = owner_killed_after_exec();
     report("robust-mutex-after-exec", !failed, failed ? failed : "");
+
+    const char *many = many_descriptors();
+    report("many-descriptors", !many, many ? many : "");
 
     if (!failures) printf("PASSED\n");
     return failures != 0;

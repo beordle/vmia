@@ -2,6 +2,7 @@
 
 #include "host_file.h"
 #include "../../core/errno_map.h"
+#include "../../core/exec_record.h"
 #include "../../core/file_lock.h"
 #include "../../core/fs/kernfs.h"
 #include "../../core/fs/listing.h"
@@ -10,6 +11,7 @@
 #include "../../core/snapshot.h"
 #include "../../core/sys_signal.h"
 #include "../../core/task.h"
+#include "ipc.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -874,6 +876,33 @@ const void *host_file_owner(const GuestFdResource *resource) {
 int host_file_fd(const GuestFdResource *resource) {
     return resource->ops == &host_file_ops ? ((const HostFile *)resource->metadata)->fd : -1;
 }
+
+static int handoff_put(const KernelFiles *files, const GuestFdResource *resource, int64_t *handle, SnapshotWriter *out) {
+    if (resource->ops != &host_file_ops) return 0;
+    const HostFile *file = resource->metadata;
+    const char *mount = "";
+    for (unsigned index = 0; file->owner && !*mount && index < files->mount_count; ++index)
+        if (files->mounts[index].fs == file->owner) mount = files->mounts[index].prefix;
+    if (file->owner && !*mount) return 0;
+    *handle = file->fd;
+    snapshot_put_string(out, mount);
+    return 1;
+}
+
+static int handoff_get(KernelFiles *files, int64_t handle, SnapshotReader *in, GuestFdResource *out) {
+    char prefix[sizeof(files->mounts[0].prefix)];
+    snapshot_get_string(in, prefix, sizeof(prefix));
+    const void *owner = NULL;
+    for (unsigned index = 0; *prefix && !owner && index < files->mount_count; ++index)
+        if (!strcmp(files->mounts[index].prefix, prefix)) owner = files->mounts[index].fs;
+    if (in->error || (*prefix && !owner)) {
+        close((int)handle);
+        return in->error ? in->error : -LINUX_ENOENT;
+    }
+    return host_file_open((int)handle, owner, files->block, out);
+}
+
+const KernelHandoffFiles host_file_handoff = {.put = handoff_put, .get = handoff_get, .handle_limit = IPC_FD_LIMIT - 1};
 
 int host_open_flags(uint64_t kflags) {
     if ((kflags & KOPEN_TMPFILE) == KOPEN_TMPFILE) return -1;
