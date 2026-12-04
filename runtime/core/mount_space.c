@@ -109,6 +109,7 @@ int kernel_mount_space_any(struct Instance *instance, KernelMountRecord *out) {
 static void remove_entry(KernelFiles *files, unsigned index) {
     KernelMount *gone = &files->mounts[index];
     if (gone->type && gone->type->detach) gone->type->detach(gone->fs);
+    files->exclusive_mounts -= !gone->ops->concurrent;
     memmove(gone, gone + 1, (files->mount_count - index - 1) * sizeof(KernelMount));
     --files->mount_count;
     for (unsigned i = 0; i < files->mount_count; ++i) {
@@ -140,9 +141,7 @@ int kernel_files_concurrent(const KernelFiles *files, struct Instance *instance)
     if (instance && instance->mounts && instance->processes &&
         atomic_load_explicit(&instance->mounts->generation, memory_order_acquire) != files->space_seen)
         return 0;
-    for (unsigned i = 0; i < files->mount_count; ++i)
-        if (!files->mounts[i].ops->concurrent) return 0;
-    return 1;
+    return !files->exclusive_mounts;
 }
 
 void kernel_files_sync(KernelFiles *files, struct Instance *instance) {

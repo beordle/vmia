@@ -93,6 +93,7 @@ KernelMount *kernel_files_mount(KernelFiles *files, const char *prefix, const Ke
         files->cwd.mount = old_cwd + 1;
     KernelMount *mount = &files->mounts[index];
     *mount = (KernelMount){.ops = ops, .fs = fs, .root = root, .flags = flags, .prefix_length = (uint32_t)strlen(prefix)};
+    if (!ops->concurrent) ++files->exclusive_mounts;
     strcpy(mount->prefix, prefix);
     files->prefix_lengths |= (uint64_t)1 << (mount->prefix_length % 64);
     if (!strcmp(prefix, "/") && !files->cwd.mount) {
@@ -1024,8 +1025,12 @@ void kernel_files_copy(const KernelFiles *files, KernelFiles *copy, GuestFdTable
     // The mounts the instance's namespace made are each attached by the table that has them: the
     // copy attaches its own as it next resolves a path (kernel_files_sync).
     copy->mount_count = 0;
+    copy->exclusive_mounts = 0;
     for (unsigned i = 0; i < files->mount_count; ++i)
-        if (!files->mounts[i].runtime_id) copy->mounts[copy->mount_count++] = files->mounts[i];
+        if (!files->mounts[i].runtime_id) {
+            copy->exclusive_mounts += !files->mounts[i].ops->concurrent;
+            copy->mounts[copy->mount_count++] = files->mounts[i];
+        }
     copy->space_seen = 0;
     for (unsigned i = 0; i < copy->mount_count; ++i)
         copy->mounts[i].fallback = same_entry(files, copy, copy->mounts[i].fallback);
@@ -1050,6 +1055,7 @@ void kernel_files_release(KernelFiles *files) {
         if (mount->runtime_id && mount->type && mount->type->detach) mount->type->detach(mount->fs);
     }
     files->mount_count = 0;
+    files->exclusive_mounts = 0;
     files->cwd.mount = NULL;
 }
 
@@ -1065,5 +1071,6 @@ void kernel_files_move(KernelFiles *to, KernelFiles *from) {
     }
     if (from->cwd.mount) to->cwd.mount = &to->mounts[from->cwd.mount - from->mounts];
     from->mount_count = 0;
+    from->exclusive_mounts = 0;
     from->cwd = (KernelCwd){0};
 }

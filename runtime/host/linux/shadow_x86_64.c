@@ -282,11 +282,12 @@ static int random_bytes(void *buffer, size_t size) {
 // The engine reads guest memory under the address space's lock, which a thread inside a system call
 // holds already when its class took it (core/event/kernel_lock.h): the engine's own lock on a
 // fork (pthread_atfork, below) and code invalidated by a change to the address space. Taking it
-// again there would be a read lock of a lock the thread holds for writing. Whether the thread
+// again there would be a read lock of a lock the thread holds for writing, or one taken after
+// `files`, which stands in for it (KERNEL_HELD_MEMORY), out of order. Whether the thread
 // holds it does not change between a lock and its unlock.
 static int holds_memory(void) {
     const KernelTask *task = kernel_current;
-    return task && (task->locks_held & (KERNEL_HELD_MM_READ | KERNEL_HELD_MM_WRITE));
+    return task && (task->locks_held & KERNEL_HELD_MEMORY);
 }
 
 static void lock_memory(void) {

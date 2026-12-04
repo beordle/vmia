@@ -51,6 +51,8 @@ typedef struct KernelFiles {
     GuestMachine machine;
     KernelMount mounts[KERNEL_MOUNT_MAX]; // longest prefix first
     unsigned mount_count;
+    // How many of them are not KernelFsOps.concurrent (kernel_files_concurrent asks every call).
+    unsigned exclusive_mounts;
     KernelCwd cwd;
     uint32_t umask;
     // The generation of the instance's mount namespace this table last took in (kernel_files_sync).

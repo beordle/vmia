@@ -54,9 +54,14 @@ typedef enum {
     // the workers that have not adopted KernelLocks yet run (Windows ARM64, macOS).
     KERNEL_LOCKS_HOST,
     // Classes take, each for the whole call (the Linux x86-64 and Windows x64 workers):
-    //   mm       read for MM_READ, PATH, FD and SIGNAL; write for MM_WRITE and ALL
-    //   files    read for PATH; write for FD and ALL
+    //   mm       read for MM_READ and SIGNAL; write for MM_WRITE and ALL
+    //   files    read for PATH; write for FD, MM_WRITE and ALL
     //   signals  SIGNAL and ALL
+    // `files` stands in for the read side of `mm`: everything that changes the address space
+    // holds it for writing too, so a call that holds `files` either way finds the address space
+    // as it is without taking `mm` (KERNEL_HELD_MEMORY). A path call then costs one lock, as the
+    // single process lock did, not two: two atomic operations fewer for each stat. Which calls
+    // exclude which is the same as with `mm` taken too.
     // The host's mapping code takes no lock of its own: the dispatcher holds `mm` for writing.
     KERNEL_LOCKS_FINE,
 } KernelLocksMode;
@@ -82,6 +87,9 @@ enum {
     KERNEL_HELD_HOST = 1u << 4,  // KernelLocks.host, at level 1
     KERNEL_HELD_FILES_READ = 1u << 5,
     KERNEL_HELD_SIGNALS = 1u << 6,
+    // Any of these keeps the address space as it is (KERNEL_LOCKS_FINE: whatever changes it holds
+    // `files` for writing too): a thread that holds one reads guest memory without taking `mm`.
+    KERNEL_HELD_MEMORY = KERNEL_HELD_MM_READ | KERNEL_HELD_MM_WRITE | KERNEL_HELD_FILES | KERNEL_HELD_FILES_READ,
 };
 
 // Whether the task's system call holds the descriptor table and mount table only for reading
