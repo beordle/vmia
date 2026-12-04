@@ -1,8 +1,12 @@
 name: runtime
 
+# Not on every push: development branches are checked locally (runtime/tools/check_build.sh), and
+# hosted minutes are billed. CI runs for the main branch, pull requests and on demand.
 on:
   push:
+    branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -64,8 +68,10 @@ jobs:
         run: |
           echo "WINEPREFIX=$RUNNER_TEMP/wineprefix" >> "$GITHUB_ENV"
           WINEPREFIX="$RUNNER_TEMP/wineprefix" WINEDEBUG=-all wineboot --init
-          # Debian and Ubuntu install wineserver outside PATH (/usr/lib/wine).
-          wineserver=$(command -v wineserver || ls /usr/lib/wine/wineserver64 /usr/lib/wine/wineserver 2>/dev/null | head -n 1)
+          # Debian and Ubuntu name it per release channel (wineserver-stable) or keep it outside PATH
+          # (/usr/lib/wine, /usr/lib/x86_64-linux-gnu/wine): take the first one installed.
+          wineserver=$(command -v wineserver wineserver-stable wineserver-development 2>/dev/null | head -n 1)
+          test -n "$wineserver" || wineserver=$(find /usr/lib /usr/libexec -name 'wineserver*' -type f -perm -u+x 2>/dev/null | head -n 1)
           test -n "$wineserver" || { echo "wineserver not found" >&2; exit 1; }
           WINEPREFIX="$RUNNER_TEMP/wineprefix" "$wineserver" --wait
       - name: Guests under wine (smoke, sockets, cross-host snapshots)
