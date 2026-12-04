@@ -139,6 +139,10 @@ static inline int snapshot_more(const SnapshotReader *reader) {
 // upper layer, or NULL: where a restore, or a new worker of the instance (core/exec_record.h), opens
 // a tmpfs file again.
 struct KernelTmpFs *kernel_snapshot_tmpfs_named(const KernelFiles *files, const char *name);
+// The same by the identity of one of its files (kernel_tmpfs_identity_ino), with the file's inode:
+// what a shared mapping's object, or an open file description's record (core/fd/description.h),
+// names.
+struct KernelTmpFs *kernel_snapshot_tmpfs_identity(const KernelFiles *files, uint64_t identity, uint64_t *ino);
 
 // ---- Open files ----------------------------------------------------------------------------------
 //

@@ -60,8 +60,9 @@ typedef struct {
     char bytes[KERNEL_UNIX_PATH + 1];
 } KernelUnixName;
 
-// A file in flight.
-enum { KERNEL_UNIX_RIGHT_ENDPOINT = 1, KERNEL_UNIX_RIGHT_HANDLE = 2 };
+// A file in flight: an AF_UNIX socket of the instance, a host file the broker holds, or an open
+// file description of the instance (core/fd/description.h), whose record the right pins.
+enum { KERNEL_UNIX_RIGHT_ENDPOINT = 1, KERNEL_UNIX_RIGHT_HANDLE = 2, KERNEL_UNIX_RIGHT_DESCRIPTION = 3 };
 typedef struct {
     uint8_t kind;
     uint8_t reserved[3];
@@ -69,6 +70,7 @@ typedef struct {
     uint32_t endpoint;   // ENDPOINT: the socket
     uint32_t reserved2;
     int64_t hold;        // HANDLE: the broker's hold (core/instance/broker.h)
+    KernelObjectId description; // DESCRIPTION: its record (kernel_object_pin)
 } KernelUnixRight;
 
 // ---- The shared records -----------------------------------------------------------------------
@@ -166,9 +168,10 @@ typedef struct KernelUnix {
     KernelUnixData *data;
     KernelProcessTable *table; // who holds the lock (its `self`), and who is alive
     KernelWake *wake;
-    // Lets go of a broker hold whose right is dropped (a queue emptied unread, a dead process's
-    // sockets); NULL where no host file travels.
-    int (*release_hold)(void *context, int64_t hold);
+    // Lets go of what a right that is not a socket keeps, as it is dropped (a queue emptied
+    // unread, a dead process's sockets): a HANDLE's broker hold, a DESCRIPTION's pin. NULL where
+    // no such file travels.
+    int (*release_hold)(void *context, const KernelUnixRight *right);
     void *context;
     // The guest's side's process-local state (core/net/unix_socket.c): one entry for each
     // endpoint this process has open files of, under its own lock.

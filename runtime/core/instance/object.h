@@ -17,7 +17,8 @@
 // Lifetime. A process holds an object while its memory maps it (GuestRegion.object, core/guest.h):
 // at most one hold each, under the guest pid of the host process whose address space it is
 // (KernelProcessTable.self), so that a vfork child's mappings, which are its parent's, are held
-// by the parent. core/mm.c takes a hold as a mapping is made and lets go once no region of the
+// by the parent. An object may also be pinned (kernel_object_pin): a reference no process holds,
+// what keeps an open file description in flight in SCM_RIGHTS. core/mm.c takes a hold as a mapping is made and lets go once no region of the
 // memory names the object; a fork's parent takes its child's holds before the child exists
 // (kernel_objects_fork); a dead process's go with it (kernel_objects_process_gone). An object no
 // process holds is gone, and its number with it: the record's generation changes when it is used
@@ -43,9 +44,11 @@ enum {
                                   // its identity (core/fs/tmpfs.h, kernel_tmpfs_identity_ino)
     KERNEL_OBJECT_ANONYMOUS = 2,  // shared anonymous memory (MAP_SHARED | MAP_ANONYMOUS): no key
     KERNEL_OBJECT_HOST_FILE = 3,  // a host file: key[0] and key[1] are its dev and ino (KernelStat)
+    KERNEL_OBJECT_DESCRIPTION = 4, // an open file description (core/fd/description.h): no key, the
+                                   // record is the object, as an anonymous mapping's
 };
 
-typedef struct {
+typedef struct KernelObjectKey {
     uint32_t kind; // KERNEL_OBJECT_*
     uint32_t reserved;
     uint64_t key[2];
@@ -56,6 +59,8 @@ typedef struct {
     uint32_t generation; // bumped each time the record is used again
     uint32_t holds;      // the first of its holds (index + 1), 0 for none
     uint32_t next_free;  // in a free record, the next free one (index + 1)
+    uint32_t pins;       // references that are no process's: a description in flight in SCM_RIGHTS
+    uint32_t reserved;
     uint64_t key[2];
 } KernelObjectRecord;
 
@@ -98,6 +103,10 @@ void kernel_object_put(KernelObjects *view, KernelObjectId id);
 // Process `pid` (a fork child, before it exists) holds `id` too, or no more (`release`). 0,
 // -ESTALE (the object is gone) or -ENOMEM.
 int kernel_object_hold(KernelObjects *view, KernelObjectId id, int32_t pid, int release);
+// One more (`delta` 1) or one fewer (-1) reference to `id` that no process holds: an object in
+// flight between two processes, which lives while it is pinned even when no process holds it. 0,
+// or -ESTALE (the object is gone; a pin is never taken then).
+int kernel_object_pin(KernelObjects *view, KernelObjectId id, int delta);
 // The key of `id`: 0, or -ESTALE.
 int kernel_object_key(KernelObjects *view, KernelObjectId id, KernelObjectKey *out);
 // Process `pid` is gone: its holds go, and the objects only it held.

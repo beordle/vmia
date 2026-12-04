@@ -1,5 +1,6 @@
 #include "fd_table.h"
 #include "../errno_map.h"
+#include "description.h"
 #include "file_lock.h"
 #include "../instance/lease.h"
 
@@ -10,7 +11,8 @@
 struct GuestFileDescription {
     GuestFdResource resource;
     void (*on_destroy)(const GuestFileDescription *file);
-    unsigned references;
+    unsigned references; // atomic
+    GuestFileShare share;
     GuestFileAsync async;
     uint32_t drained[2]; // guest_file_note_drained, for reading and for writing
 };
@@ -91,9 +93,11 @@ const GuestFdResource *guest_fd_get(const GuestFdTable *table, int fd) {
 
 GuestFileDescription *guest_fd_acquire(const GuestFdTable *table, int fd) {
     GuestFileDescription *file = guest_fd_file(table, fd);
-    if (file) ++file->references;
+    if (file) __atomic_fetch_add(&file->references, 1, __ATOMIC_RELAXED);
     return file;
 }
+
+GuestFileShare *guest_file_share(GuestFileDescription *file) { return &file->share; }
 
 GuestFileDescription *guest_file_create(GuestFdTable *table, GuestFdResource resource) {
     GuestFileDescription *file = malloc(sizeof(*file));
@@ -106,7 +110,16 @@ GuestFileDescription *guest_file_create(GuestFdTable *table, GuestFdResource res
 }
 
 GuestFileDescription *guest_file_retain(GuestFileDescription *file) {
-    ++file->references;
+    __atomic_fetch_add(&file->references, 1, __ATOMIC_RELAXED);
+    return file;
+}
+
+GuestFileDescription *guest_file_retain_live(GuestFileDescription *file) {
+    unsigned references = __atomic_load_n(&file->references, __ATOMIC_RELAXED);
+    do {
+        if (!references) return NULL;
+    } while (!__atomic_compare_exchange_n(&file->references, &references, references + 1, 1, __ATOMIC_ACQUIRE,
+                                          __ATOMIC_RELAXED));
     return file;
 }
 
@@ -143,7 +156,9 @@ const GuestFdResource *guest_resource_host_file(const GuestFdResource *resource)
 }
 
 void guest_file_release(GuestFileDescription *file) {
-    if (--file->references) return;
+    if (__atomic_sub_fetch(&file->references, 1, __ATOMIC_ACQ_REL)) return;
+    // Its record goes first (this process's hold on it), then the file.
+    if (file->share.view) kernel_description_forget(file);
     kernel_file_locks_release(file);
     kernel_lease_release(file);
     if (file->on_destroy) file->on_destroy(file);
@@ -218,6 +233,7 @@ void guest_fd_table_copy(const GuestFdTable *table, GuestFdTable *copy) {
     memcpy(copy->used_bitmap, table->used_bitmap, sizeof(copy->used_bitmap));
     copy->soft_limit = table->soft_limit;
     copy->on_file_destroy = table->on_file_destroy;
+    copy->descriptions = table->descriptions;
     for (int fd = guest_fd_next(table, 0); fd >= 0; fd = guest_fd_next(table, fd + 1)) {
         copy->entries[fd] = table->entries[fd];
         guest_file_retain(copy->entries[fd].file);
@@ -238,6 +254,7 @@ void guest_fd_table_restore(GuestFdTable *table, GuestFdTable *saved) {
     memset(saved->used_bitmap, 0, sizeof(saved->used_bitmap));
     table->soft_limit = saved->soft_limit;
     table->on_file_destroy = saved->on_file_destroy;
+    table->descriptions = saved->descriptions;
 }
 
 void guest_fd_close_on_exec(GuestFdTable *table) {

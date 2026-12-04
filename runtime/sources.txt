@@ -68,6 +68,7 @@ core/net/loopback.c
 core/net/unix.c
 core/net/unix_socket.c
 core/fd/fd_table.c
+core/fd/description.c
 core/fd/file_lock.c
 core/fd/files.c
 core/dcache.c

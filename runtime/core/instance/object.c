@@ -52,7 +52,7 @@ static void unlink_hold(KernelObjectTable *table, uint32_t *link) {
     *link = hold->next;
     *hold = (KernelObjectHold){.next = table->free_hold};
     table->free_hold = index + 1;
-    if (!record->holds) free_record(table, record);
+    if (!record->holds && !record->pins) free_record(table, record);
 }
 
 // Process `pid` holds record `index` (once). 0 or -ENOMEM.
@@ -103,7 +103,8 @@ int kernel_object_get(KernelObjects *view, const KernelObjectKey *key, KernelObj
     if (key->kind == KERNEL_OBJECT_NONE) return -LINUX_EINVAL;
     KernelObjectTable *table = view->table;
     lock(view);
-    KernelObjectRecord *record = key->kind == KERNEL_OBJECT_ANONYMOUS ? NULL : find(table, key);
+    int keyless = key->kind == KERNEL_OBJECT_ANONYMOUS || key->kind == KERNEL_OBJECT_DESCRIPTION;
+    KernelObjectRecord *record = keyless ? NULL : find(table, key);
     int made = !record;
     if (made) record = new_record(table, key);
     int error = record ? add_hold(table, (uint32_t)(record - table->records), view->processes->self) : -LINUX_ENFILE;
@@ -123,6 +124,19 @@ int kernel_object_hold(KernelObjects *view, KernelObjectId id, int32_t pid, int 
     else if (record && hold_of(table, id.index, pid, &link)) unlink_hold(table, link);
     unlock(view);
     return error;
+}
+
+int kernel_object_pin(KernelObjects *view, KernelObjectId id, int delta) {
+    KernelObjectTable *table = view->table;
+    lock(view);
+    KernelObjectRecord *record = record_of(table, id);
+    if (record && delta > 0) {
+        ++record->pins;
+    } else if (record && record->pins) {
+        if (!--record->pins && !record->holds) free_record(table, record);
+    }
+    unlock(view);
+    return record ? 0 : -LINUX_ESTALE;
 }
 
 void kernel_object_put(KernelObjects *view, KernelObjectId id) {

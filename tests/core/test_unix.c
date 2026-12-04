@@ -24,8 +24,8 @@ static KernelWake wake;
 static KernelUnix view;
 static int released_holds;
 
-static int release_hold(void *context, int64_t hold) {
-    (void)context, (void)hold;
+static int release_hold(void *context, const KernelUnixRight *right) {
+    (void)context, (void)right;
     ++released_holds;
     return 0;
 }

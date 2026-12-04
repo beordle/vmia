@@ -15,6 +15,7 @@
 #include "../../abi/cpu_model.h"
 #include "channel.h"
 #include "../dcache.h"
+#include "../fd/description.h"
 #include "../fd/fd_table.h"
 #include "../fs/fuse/conn.h"
 #include "../fs/tmpfs.h"
@@ -131,6 +132,9 @@ struct Instance {
     // no shared memory: no mapping then names an object, and every futex is its process's.
     KernelObjects *objects;
     KernelFutexShared *futexes;
+    // The open file descriptions more than one of its processes holds (core/fd/description.h),
+    // through which fork and SCM_RIGHTS share one; NULL where the instance has no shared memory.
+    struct KernelDescriptions *descriptions;
     // signal_send and shared_object (ARCHITECTURE.md) join when their callers move here: the
     // macOS worker's signals with its remote implementation, SysV IPC with 7.3.
 };
@@ -177,6 +181,7 @@ typedef struct {
     KernelDcacheJournal dcache; // host state too: what the directory entry caches forget
     GuestHostCpu host_cpu;      // host state too: the host's CPU, read once (abi/cpu_model.h)
     KernelObjectTable objects;      // host state too: a snapshot records what a mapping maps
+    KernelDescriptionTable descriptions; // host state too: by the objects' numbers
     KernelSharedFutexTable futexes; // transient: waiters (core/event/futex.h)
     // Transient, and last: see above.
     KernelChannelPayloads payloads;
@@ -195,6 +200,7 @@ typedef struct {
     KernelUnix unix_sockets;
     KernelObjects objects;
     KernelFutexShared futexes;
+    KernelDescriptions descriptions;
 } KernelLocalInstance;
 
 // Sets up `local` over the shared state at `shared`: formatted first when `format` (a new
