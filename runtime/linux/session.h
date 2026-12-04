@@ -12,7 +12,9 @@ enum { SESSION_WAIT_NONE, SESSION_WAIT_PIPE_READ, SESSION_WAIT_FUTEX };
 enum { SESSION_WAIT_TIMED = 1, SESSION_WAIT_REALTIME = 2, SESSION_WAIT_PRIVATE = 4 };
 
 typedef struct {
-    uint64_t address, object, count;
+    uint64_t address;
+    union { uint64_t description; uint64_t order; };
+    union { uint64_t length; uint64_t expected; };
     int64_t deadline_sec, deadline_nsec;
     uint32_t kind, flags, mask, completed;
 } LinuxSessionWait;

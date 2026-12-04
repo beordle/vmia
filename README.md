@@ -109,14 +109,18 @@ Build a native template with `sh runtime/linux/build.sh work/vmia-template`. To 
 
 ### Local session checkpoint
 
-On the same Linux host, a cooperative guest session can save its process tree and resume it in fresh workers. Each participating thread reaches the checkpoint syscall. A successful save exits the source workers. A failed save lets the source session continue with an error from the checkpoint syscall.
+On the same Linux host, the session supervisor saves the guest process tree on receipt of `SIGUSR2`. Send it to the PID of the `checkpoint --session` command once the application is running. The guest needs no checkpoint syscall. A successful save exits the source workers. A failed save reports an error on stderr and lets the source session continue.
 
 ```sh
-./vmia checkpoint --session session.snapshot -- /bin/app
+./vmia checkpoint --session session.snapshot -- /bin/app &
+supervisor=$!
+# Once the application is ready, request its checkpoint and wait for the save.
+kill -USR2 "$supervisor"
+wait "$supervisor"
 ./vmia restore --session session.snapshot
 ```
 
-The first session format supports private anonymous memory, shared memfd mappings, internal pipes, verified read-only files in the persistent layer and explicitly rebound standard streams. The target worker group starts guest code only after its threads and shared resources are ready. Session restore loads memory eagerly. [Linux session checkpoint regression](tests/elf-runtime/README.md#linux-本地会话快照)
+The session format supports private anonymous memory, shared memfd mappings, internal pipes, verified read-only files in the persistent layer and explicitly rebound standard streams. Pending internal pipe reads and futex waits are rebuilt before guest execution, including futex bitsets and absolute deadlines within the same host boot. Other blocking syscalls need to finish before the freeze deadline. Session restore loads memory eagerly and also reads version 1 snapshots. [Linux session checkpoint regression](tests/elf-runtime/README.md#linux-本地会话快照)
 
 ### Local single-thread checkpoint
 

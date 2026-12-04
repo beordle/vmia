@@ -80,6 +80,7 @@ int main(int argc, char **argv) {
              "       vmia compile [--template VMIA_ELF_OR_EXE] --rootfs PAYLOAD -o NEW_FILE\n"
              "       vmia checkpoint OUTPUT -- COMMAND [ARG...]\n"
              "       vmia checkpoint --session OUTPUT -- COMMAND [ARG...]\n"
+             "         Send SIGUSR2 to the checkpoint supervisor to save the running session.\n"
              "       vmia restore [--eager|--session] CHECKPOINT");
         return 0;
     }

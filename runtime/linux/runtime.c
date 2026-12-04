@@ -191,6 +191,7 @@ static int64_t session_pipe_read(int fd, void *buf, size_t count, int serializab
         int flags = ready ? 0 : fcntl(fd, F_GETFL);
         if (!ready && flags < 0) result = -errno;
         if (!ready && !serializable && linux_session->core.phase == SESSION_FREEZING) {
+            fprintf(stderr, "vmia: freeze guest %ld: blocked pipe readv on host fd %d\n", (long)getpid(), fd);
             session_checkpoint_abort(&linux_session->core, -ENOTSUP);
             pthread_cond_broadcast(&linux_session->changed);
         }
@@ -222,8 +223,8 @@ static int64_t file_rw(GuestFdResource file, GuestAddress address, size_t count,
     if (!id) return stream_transfer(NULL, file, (void *)(uintptr_t)address.value, count, writing);
     LinuxSessionWait *wait = &session_slot()->record;
     pthread_mutex_lock(&linux_session->gate);
-    *wait = (LinuxSessionWait){.kind = SESSION_WAIT_PIPE_READ, .object = id,
-                               .address = address.value, .count = count};
+    *wait = (LinuxSessionWait){.kind = SESSION_WAIT_PIPE_READ, .description = id,
+                               .address = address.value, .length = count};
     pthread_mutex_unlock(&linux_session->gate);
     int64_t result = session_pipe_read(linux_native_fd(&file), (void *)(uintptr_t)address.value,
                                        count, 1, &vmia_linux_block_hooks);
@@ -478,6 +479,15 @@ static void reap_threads(void) {
     }
 }
 
+static void release_session_thread(unsigned slot) {
+    pthread_mutex_lock(&linux_session->gate);
+    linux_session->slots[linux_session_worker][slot].host_tid = 0;
+    if (!slot) session_checkpoint_abort(&linux_session->core, -ECANCELED);
+    session_checkpoint_exit(&linux_session->core, 1);
+    pthread_cond_broadcast(&linux_session->changed);
+    pthread_mutex_unlock(&linux_session->gate);
+}
+
 static void *start_thread(void *argument) {
     LinuxThread *child = argument;
     int error = attach_thread(child);
@@ -535,25 +545,13 @@ static int64_t clone_thread(const uint64_t args[6]) {
     child->clear_tid = (flags & CLONE_CHILD_CLEARTID) ? child_tid : 0;
     int error = -pthread_create(&child->worker, NULL, start_thread, child);
     if (error) {
-        if (linux_session) {
-            pthread_mutex_lock(&linux_session->gate);
-            linux_session->slots[linux_session_worker][child->session_slot].host_tid = 0;
-            session_checkpoint_exit(&linux_session->core, 1);
-            pthread_cond_broadcast(&linux_session->changed);
-            pthread_mutex_unlock(&linux_session->gate);
-        }
+        if (linux_session) release_session_thread(child->session_slot);
         munmap(child, VMIA_LINUX_SIGNAL_STACK_SIZE);
         return error;
     }
     int tid = wait_thread_gate(&child->ready);
     if (tid < 0) {
-        if (linux_session) {
-            pthread_mutex_lock(&linux_session->gate);
-            linux_session->slots[linux_session_worker][child->session_slot].host_tid = 0;
-            session_checkpoint_exit(&linux_session->core, 1);
-            pthread_cond_broadcast(&linux_session->changed);
-            pthread_mutex_unlock(&linux_session->gate);
-        }
+        if (linux_session) release_session_thread(child->session_slot);
         pthread_join(child->worker, NULL);
         munmap(child, VMIA_LINUX_SIGNAL_STACK_SIZE);
         return tid;
@@ -648,7 +646,7 @@ static int64_t wait_guest(const uint64_t args[6]) {
 }
 
 static void futex_key(uint64_t address, int private, GuestBacking *backing, uint64_t *position) {
-    *backing = (GuestBacking){0, linux_session_worker + 1};
+    *backing = (GuestBacking){UINT64_MAX, linux_session_worker + 1};
     *position = address;
     size_t index;
     if (private || !mm_find_region(&memory.guest, address, &index)) return;
@@ -657,6 +655,8 @@ static void futex_key(uint64_t address, int private, GuestBacking *backing, uint
     *backing = region->backing;
     *position = region->offset + (address - region->start.value);
 }
+
+static int futex_deadline(const LinuxSessionWait *wait, struct timespec *until);
 
 static int64_t session_futex_wake(uint64_t address, int private, uint32_t mask, int count) {
     if (count <= 0) return 0;
@@ -674,7 +674,9 @@ static int64_t session_futex_wake(uint64_t address, int private, uint32_t mask, 
                     !!(slot->record.flags & SESSION_WAIT_PRIVATE) != private || !(slot->record.mask & mask) ||
                     slot->backing.device != backing.device || slot->backing.inode != backing.inode ||
                     slot->position != position) continue;
-                if (!first || slot->record.object < first->record.object) first = slot;
+                struct timespec unused;
+                if ((slot->record.flags & SESSION_WAIT_TIMED) && futex_deadline(&slot->record, &unused)) continue;
+                if (!first || slot->record.order < first->record.order) first = slot;
             }
         }
         if (!first) break;
@@ -698,8 +700,13 @@ static int futex_deadline(const LinuxSessionWait *wait, struct timespec *until) 
     }
     // The session condition uses CLOCK_MONOTONIC. Recheck wall clock waits
     // periodically so clock adjustments still affect a realtime deadline.
+    long delay = SESSION_WAIT_POLL_MS * 1000000;
+    if (wait->deadline_sec - now.tv_sec <= 1) {
+        int64_t left = (wait->deadline_sec - now.tv_sec) * INT64_C(1000000000) + wait->deadline_nsec - now.tv_nsec;
+        if (left < delay) delay = (long)left;
+    }
     if (clock_gettime(CLOCK_MONOTONIC, until)) return -errno;
-    until->tv_nsec += SESSION_WAIT_POLL_MS * 1000000;
+    until->tv_nsec += delay;
     if (until->tv_nsec >= 1000000000) {
         until->tv_nsec -= 1000000000;
         ++until->tv_sec;
@@ -747,7 +754,7 @@ static int64_t session_futex(const uint64_t args[6], unsigned command, const str
     if (realtime && command != FUTEX_WAIT_BITSET) return -ENOSYS;
     if (command == FUTEX_WAKE || command == FUTEX_WAKE_BITSET)
         return session_futex_wake(args[0], private, mask, (int32_t)args[2]);
-    LinuxSessionWait record = {.kind = SESSION_WAIT_FUTEX, .address = args[0], .count = (uint32_t)args[2],
+    LinuxSessionWait record = {.kind = SESSION_WAIT_FUTEX, .address = args[0], .expected = (uint32_t)args[2],
         .mask = mask, .flags = (private ? SESSION_WAIT_PRIVATE : 0) | (realtime ? SESSION_WAIT_REALTIME : 0)};
     if (timeout) {
         if (timeout->tv_sec < 0 || timeout->tv_nsec < 0 || timeout->tv_nsec >= 1000000000) return -EINVAL;
@@ -766,11 +773,11 @@ static int64_t session_futex(const uint64_t args[6], unsigned command, const str
     }
     LinuxSessionWaitSlot *slot = session_slot();
     pthread_mutex_lock(&linux_session->gate);
-    if (__atomic_load_n((const uint32_t *)(uintptr_t)args[0], __ATOMIC_SEQ_CST) != record.count) {
+    if (__atomic_load_n((const uint32_t *)(uintptr_t)args[0], __ATOMIC_SEQ_CST) != record.expected) {
         pthread_mutex_unlock(&linux_session->gate);
         return -EAGAIN;
     }
-    record.object = ++linux_session->wait_sequence;
+    record.order = ++linux_session->wait_sequence;
     futex_key(record.address, private, &slot->backing, &slot->position);
     slot->record = record;
     pthread_mutex_unlock(&linux_session->gate);
@@ -790,12 +797,13 @@ static int64_t futex_guest(const uint64_t args[6]) {
     }
     struct timespec timeout;
     uintptr_t fourth = args[3];
-    if (fourth && (command == FUTEX_WAIT || command == FUTEX_WAIT_BITSET)) {
+    int timed_wait = fourth && (command == FUTEX_WAIT || command == FUTEX_WAIT_BITSET);
+    if (timed_wait) {
         if (!valid_memory(fourth, sizeof(timeout), GUEST_READ)) return -EFAULT;
         memcpy(&timeout, (const void *)fourth, sizeof(timeout));
         fourth = (uintptr_t)&timeout;
     }
-    if (linux_session) return session_futex(args, command, fourth ? &timeout : NULL);
+    if (linux_session) return session_futex(args, command, timed_wait ? &timeout : NULL);
     pthread_mutex_unlock(&process_lock);
     int64_t result = native_result(syscall(SYS_futex, args[0], operation, (unsigned)args[2], fourth,
                                            args[4], (unsigned)args[5]));
@@ -996,6 +1004,18 @@ static _Noreturn void retire_saved_worker(int leader) {
     _exit(0);
 }
 
+static int save_thread_wait(LinuxSessionThread *saved, const LinuxThread *member) {
+    const LinuxSessionWaitSlot *slot = &linux_session->slots[linux_session_worker][member->session_slot];
+    *saved = member->saved;
+    saved->wait = slot->record;
+    if (saved->wait.kind != SESSION_WAIT_FUTEX || saved->wait.completed) return 0;
+    GuestBacking backing;
+    uint64_t position;
+    futex_key(saved->wait.address, saved->wait.flags & SESSION_WAIT_PRIVATE, &backing, &position);
+    return backing.device == slot->backing.device && backing.inode == slot->backing.inode &&
+        position == slot->position ? 0 : -ENOTSUP;
+}
+
 static void stop_session(ucontext_t *frame) {
     SessionCheckpoint *core = &linux_session->core;
     pthread_mutex_lock(&linux_session->gate);
@@ -1034,15 +1054,13 @@ static void stop_session(ucontext_t *frame) {
         pthread_mutex_unlock(&linux_session->gate);
         LinuxSessionThread records[LINUX_SESSION_THREADS];
         unsigned count = 1;
-        records[0] = thread->saved;
-        records[0].wait = session_slot()->record;
-        const char *detail = "thread state";
+        const char *detail = "thread wait or process state";
         error = nondefault_signals || vmia_linux_files.vfs.next_ino != initial_vfs_ino ? -ENOTSUP : 0;
+        if (!error) error = save_thread_wait(&records[0], thread);
         for (LinuxThread *member = active_threads; member && !error; member = member->active_next) {
             if (member == thread) continue;
             if (count == LINUX_SESSION_THREADS) { error = -E2BIG; break; }
-            records[count] = member->saved;
-            records[count++].wait = linux_session->slots[linux_session_worker][member->session_slot].record;
+            error = save_thread_wait(&records[count++], member);
         }
         if (!error) error = linux_session_save_worker(linux_session_worker, arena, &memory, records, count, &detail);
         if (error) fprintf(stderr, "vmia: checkpoint guest %ld %s: %s\n", (long)getpid(), detail, strerror(-error));
@@ -1088,7 +1106,7 @@ static void resume_guest_frame(ucontext_t *frame) {
         const LinuxSessionWait *wait = &saved->wait;
         int pipe = -1;
         if (wait->kind == SESSION_WAIT_PIPE_READ) {
-            int fd = linux_session_pipe_reader(linux_session_find_description(wait->object));
+            int fd = linux_session_pipe_reader(linux_session_find_description(wait->description));
             pipe = fd < 0 ? -1 : fcntl(fd, F_DUPFD_CLOEXEC, 3);
             if (pipe < 0) { thread->resume_error = fd < 0 ? -EINVAL : -errno; return; }
         }
@@ -1110,7 +1128,7 @@ static void resume_guest_frame(ucontext_t *frame) {
             pthread_mutex_lock(&process_lock);
             int64_t result;
             if (pipe >= 0) {
-                result = session_pipe_read(pipe, (void *)(uintptr_t)wait->address, (size_t)wait->count,
+                result = session_pipe_read(pipe, (void *)(uintptr_t)wait->address, (size_t)wait->length,
                                            1, &vmia_linux_block_hooks);
                 close(pipe);
             } else {
@@ -1158,14 +1176,7 @@ static _Noreturn void exit_guest_thread(int status) {
     LinuxThread **slot = &active_threads;
     while (*slot != thread) slot = &(*slot)->active_next;
     *slot = thread->active_next;
-    if (linux_session && !launch_mode->restore_input) {
-        pthread_mutex_lock(&linux_session->gate);
-        session_slot()->host_tid = 0;
-        if (!thread->session_slot) session_checkpoint_abort(&linux_session->core, -ECANCELED);
-        session_checkpoint_exit(&linux_session->core, 1);
-        pthread_cond_broadcast(&linux_session->changed);
-        pthread_mutex_unlock(&linux_session->gate);
-    }
+    if (source_session()) release_session_thread(thread->session_slot);
     thread->retired_next = retired_threads;
     retired_threads = thread;
     pthread_mutex_unlock(&process_lock);
@@ -1428,10 +1439,11 @@ static int source_supervisor(uint64_t entry, uint64_t sp) {
         return error;
     }
     int status = 0;
+    int freezing = 0;
     struct timespec deadline = {0};
     for (;;) {
         const struct timespec delay = {.tv_nsec = SESSION_WAIT_POLL_MS * 1000000};
-        int event = sigtimedwait(&signals, NULL, &delay);
+        int event = sigtimedwait(&signals, NULL, freezing ? &delay : NULL);
         pid_t exited = waitpid(root, &status, WNOHANG);
         if (exited == root) break;
         if (exited < 0 && errno != EINTR) { status = 125 << 8; break; }
@@ -1459,6 +1471,7 @@ static int source_supervisor(uint64_t entry, uint64_t sp) {
                     }
             }
         }
+        freezing = core->phase == SESSION_FREEZING;
         pthread_mutex_unlock(&linux_session->gate);
     }
     linux_session_discard();

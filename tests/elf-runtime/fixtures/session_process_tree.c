@@ -19,6 +19,7 @@ struct Shared {
     atomic_uint parent_progress;
     atomic_uint child_progress;
     atomic_uint child_wake;
+    atomic_uint timed_out;
 };
 
 struct Worker {
@@ -85,10 +86,17 @@ static void *advance_worker(void *argument) {
         check_pthread(pthread_mutex_unlock(&worker->mutex), "unlock before shared futex wait");
         struct timespec deadline;
         check(clock_gettime(CLOCK_MONOTONIC, &deadline) == 0, "read futex deadline");
-        deadline.tv_sec += 60;
-        check(syscall(SYS_futex, &worker->shared->child_wake, FUTEX_WAIT_BITSET, 0, &deadline, NULL, 0x2) == 0,
-              "shared futex waiter resumes on its matching bit");
-    } else {
+        deadline.tv_sec += worker->checkpoint == 4 ? 3 : 60;
+        long result = syscall(SYS_futex, &worker->shared->child_wake, FUTEX_WAIT_BITSET, 0, &deadline, NULL, 0x2);
+        if (worker->checkpoint == 4) {
+            check(result == -1 && errno == ETIMEDOUT, "saved futex deadline expires while session is stopped");
+            worker->shared->timed_out = 1;
+            check_pthread(pthread_mutex_lock(&worker->mutex), "lock after futex timeout");
+        } else {
+            check(result == 0, "shared futex waiter resumes on its matching bit");
+        }
+    }
+    if (!worker->checkpoint || worker->checkpoint == 4 || worker->payload < 0) {
         while (!worker->go)
             check_pthread(pthread_cond_wait(&worker->condition, &worker->mutex), "wait to advance worker");
         check_pthread(pthread_mutex_unlock(&worker->mutex), "unlock worker");
@@ -156,6 +164,7 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[2], "checkpoint")) checkpoint = 1;
         else if (!strcmp(argv[2], "save-fails")) checkpoint = 2;
         else if (!strcmp(argv[2], "unsupported")) checkpoint = 3;
+        else if (!strcmp(argv[2], "timeout")) checkpoint = 4;
         else check(0, "unknown session fixture mode");
     }
     if (checkpoint == 3) check(socket(AF_INET, SOCK_STREAM, 0) >= 0, "create an unsupported open descriptor");
@@ -238,7 +247,7 @@ int main(int argc, char **argv) {
         check(fcntl(alias, F_GETFD) == FD_CLOEXEC, "parent keeps FD slot flags");
     }
     shared->parent_progress = 1;
-    if (checkpoint) {
+    if (checkpoint && checkpoint != 4) {
         check(syscall(SYS_futex, &shared->child_wake, FUTEX_WAKE_BITSET, 1, NULL, NULL, 0x1) == 0,
               "wrong futex wake bit cannot release the child");
         atomic_store(&shared->child_wake, 1);
@@ -249,6 +258,7 @@ int main(int argc, char **argv) {
     }
     send_byte(to_child[1], 'G');
     expect_byte(to_parent[0], 'B', "parent waits for child worker");
+    if (checkpoint == 4) check(shared->timed_out == 1, "parent observes restored futex timeout");
     check(lseek(sequence, 0, SEEK_CUR) == 2, "parent observes child advance the open file position");
     char reread;
     check(pread(alias, &reread, 1, 0) == 1 && reread == 'A' && lseek(alias, 0, SEEK_CUR) == 2,

@@ -75,11 +75,11 @@ def blocked_workers(supervisor):
     return None
 
 
-def check_restore(vmia, snap, env, old):
+def check_restore(vmia, snap, env, old, timeout=15):
     with live_session([vmia, 'restore', '--session', snap], env) as process:
         tasks = wait_until(lambda: blocked_workers(process.pid), 'new workers did not resume their pipe and futex waits')
         assert len(tasks) == 4 and not tasks & old, (old, tasks)
-        stdout, stderr = process.communicate(b'X', timeout=15)
+        stdout, stderr = process.communicate(b'X', timeout=timeout)
         assert process.returncode == 0 and stdout == RESULT and not stderr, (process.returncode, stdout, stderr)
 
 
@@ -103,7 +103,11 @@ def checkpoint(vmia, snap, env, mode, failure=None):
             stdout, stderr = process.communicate(b'X', timeout=15)
             assert process.returncode == 0 and stdout == RESULT and failure in line + stderr, (stdout, line, stderr)
             return line + stderr
-        process.wait(timeout=15)
+        try:
+            process.wait(timeout=15)
+        except subprocess.TimeoutExpired as error:
+            os.set_blocking(process.stderr.fileno(), False)
+            raise AssertionError((mode, process.stderr.read(), snap.exists(), child_pids(process.pid))) from error
         stdout, stderr = process.communicate()
         assert process.returncode == 0 and not stdout and not stderr, (process.returncode, stdout, stderr)
         assert len(old) == 4 and not any(Path(f'/proc/{pid}').exists() for pid in old), old
@@ -124,6 +128,11 @@ def check(template, fixture, directory):
     check_restore(vmia, snapshot, env, old)
     check_restore(vmia, snapshot, env, old)
 
+    timed = directory / 'timed'
+    timed_workers = checkpoint(vmia, timed, env, 'timeout')
+    time.sleep(3.1)  # let the original absolute futex deadline pass with no live worker
+    check_restore(vmia, timed, env, timed_workers, timeout=2)
+
     existing = directory / 'occupied'
     existing.write_bytes(b'preserve me')
     checkpoint(vmia, existing, env, 'save-fails', b'File exists')
@@ -143,7 +152,7 @@ def check(template, fixture, directory):
     output, errors = run([vmia, 'restore', '--session', damaged], dict(env, ELFRUN_TRACE='all'), code=125)
     assert not output and b'[trace:' not in errors and b'restore guest' in errors and b'before guest entry' in errors, (
         output, errors)
-    print('Linux session checkpoint: live pipe and futex waits resumed, shared data consumed once, save rollback, and zero guest entry on restore failure')
+    print('Linux session checkpoint: live pipe and futex waits resumed, deadline preserved, shared data consumed once, save rollback, and zero guest entry on restore failure')
 
 
 def main():

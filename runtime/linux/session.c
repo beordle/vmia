@@ -351,13 +351,13 @@ static int validate_wait(const LinuxSessionWait *wait, const GuestMemory *memory
         return memcmp(wait, &(LinuxSessionWait){0}, sizeof(*wait)) ? -EINVAL : 0;
     case SESSION_WAIT_PIPE_READ:
         if (wait->flags || wait->mask || wait->completed || wait->deadline_sec || wait->deadline_nsec ||
-            !wait->count || wait->count > INT32_MAX || linux_session_pipe_reader(
-                linux_session_find_description(wait->object)) < 0 ||
-            !guest_memory_prefix(memory, (GuestAddress){wait->address}, (size_t)wait->count, GUEST_WRITE))
+            !wait->length || wait->length > INT32_MAX || linux_session_pipe_reader(
+                linux_session_find_description(wait->description)) < 0 ||
+            !guest_memory_prefix(memory, (GuestAddress){wait->address}, (size_t)wait->length, GUEST_WRITE))
             return -EINVAL;
         return 0;
     case SESSION_WAIT_FUTEX:
-        if (wait->address & 3 || !wait->mask || wait->completed > 1 || !wait->object || wait->count > UINT32_MAX ||
+        if (wait->address & 3 || !wait->mask || wait->completed > 1 || !wait->order || wait->expected > UINT32_MAX ||
             wait->flags & ~(SESSION_WAIT_TIMED | SESSION_WAIT_REALTIME | SESSION_WAIT_PRIVATE) ||
             (!(wait->flags & SESSION_WAIT_TIMED) && (wait->deadline_sec || wait->deadline_nsec)) ||
             wait->deadline_sec < 0 || wait->deadline_nsec < 0 || wait->deadline_nsec >= 1000000000 ||
