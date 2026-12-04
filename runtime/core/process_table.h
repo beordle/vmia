@@ -398,8 +398,9 @@ typedef struct {
 int32_t kernel_ptable_wait_once(KernelProcessTable *table, int32_t caller, int32_t pid, int options,
                                 KernelWaitResult *out, uint32_t *events);
 // The same, sleeping until a child is ready unless KERNEL_WNOHANG: -EINTR when a signal `task`
-// can take arrives first. Before it returns a child, the host hands over the signals it holds for
-// this process (KernelProcessTableHost.receive).
+// can take arrives first. With KERNEL_WNOHANG it still waits for a zombie whose notice is going
+// out, since its SIGCHLD may already have arrived. Before it returns a child, the host hands over
+// the signals it holds for this process (KernelProcessTableHost.receive).
 int32_t kernel_ptable_wait(KernelProcessTable *table, struct KernelTask *task, int32_t caller, int32_t pid,
                            int options, KernelWaitResult *out);
 
