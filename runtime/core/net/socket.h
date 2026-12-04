@@ -54,6 +54,8 @@ int guest_socket_fcntl(GuestFdResource resource, unsigned command, uint64_t valu
 // sends through a proxy (core/net/egress.h) moves its handshake along here, and is not ready
 // until the proxy has answered.
 uint32_t guest_socket_poll(GuestFdResource resource, uint32_t events);
+// Interpret the native poll result of an AF_UNIX socket sampled with other host descriptors.
+uint32_t guest_socket_poll_local_result(GuestFdResource resource, uint32_t events, short returned);
 // The host events (GUEST_EVENT_*) a wait for `requested` sleeps on with the socket's host handle:
 // `requested`, or while a proxy handshake goes on, what the handshake waits for.
 uint32_t guest_socket_wait_events(GuestFdResource resource, uint32_t requested);

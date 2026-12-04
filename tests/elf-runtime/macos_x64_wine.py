@@ -9,6 +9,7 @@ import signal
 import struct
 import subprocess
 import tempfile
+import time
 
 
 CMD = '/usr/lib/wine/x86_64-windows/cmd.exe'
@@ -46,7 +47,7 @@ def check_cmd_architecture(rootfs):
     raise AssertionError(f'{CMD} must be an x86-64 PE32+ executable')
 
 
-def run_guest(base_command, environment, *arguments, timeout=30):
+def run_guest(base_command, environment, *arguments, timeout=30, forbidden_stderr=None):
     # Wine's background processes can keep output descriptors open after cmd exits.
     with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
         process = subprocess.Popen([*base_command, *arguments], stdin=subprocess.DEVNULL,
@@ -68,6 +69,8 @@ def run_guest(base_command, environment, *arguments, timeout=30):
         errors = stderr.read().decode(errors='replace').strip()
     if status:
         raise AssertionError(f'{arguments!r} failed ({status})\n{output}\n{errors}')
+    if forbidden_stderr and forbidden_stderr in errors:
+        raise AssertionError(f'{arguments!r} reported {forbidden_stderr!r}\n{errors}')
     return output
 
 
@@ -120,12 +123,12 @@ def main():
             prefix = '/' + (prefix_parent / 'prefix').relative_to(layer).as_posix()
             writable_command = [runner, 'run', '--rootfs-rw', str(layer)]
             wine_environment = {**environment, 'WINEPREFIX': prefix}
-            # The first launch installs Wine's built-in services and may wait on their startup.
+            start = time.monotonic()
             version = run_guest(writable_command, wine_environment, '/usr/bin/wine64', 'cmd.exe',
-                                '/c', 'ver', timeout=360)
+                                '/c', 'ver', timeout=150, forbidden_stderr='boot event wait timed out')
             if 'Microsoft Windows' not in version:
                 raise AssertionError(f'cmd.exe /c ver returned {version!r}')
-            print(f'Rosetta 2 Wine ran cmd.exe ({version})')
+            print(f'Rosetta 2 Wine ran cmd.exe ({version}) from an empty prefix in {time.monotonic() - start:.1f}s')
 
 
 if __name__ == '__main__':

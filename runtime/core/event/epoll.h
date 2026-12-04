@@ -21,6 +21,12 @@ typedef struct {
     uint32_t events;
 } KernelHostWait;
 
+typedef struct {
+    GuestFdResource resource;
+    uint32_t events;
+    uint32_t ready; // UINT32_MAX when the resource still needs an individual probe
+} KernelHostPollSample;
+
 // Host-specific poller adapter for non-kernel FDs (e.g. Winsock SOCKET or inherited Win32 pipes).
 typedef struct {
     // Returns 1 if `resource` is a native host socket and writes its native handle to `*out_sock`.
@@ -28,6 +34,8 @@ typedef struct {
     // Returns 1 if `resource` is a pollable non-socket host resource (e.g. inherited pipe/console)
     // and returns its immediate readiness mask in `*out_mask`.
     int (*poll_other)(GuestFdResource resource, uint32_t requested, uint32_t *out_mask);
+    // Optional. Samples immediate readiness for the native resources the host can poll together.
+    void (*poll_batch)(KernelHostPollSample *samples, size_t count);
     // Non-blocking poll for a host socket (fallback / immediate check).
     uint32_t (*poll_socket_now)(GuestFdResource resource, uint32_t requested);
     // Returns 1 if resource can be added to epoll (0 = EPERM).
