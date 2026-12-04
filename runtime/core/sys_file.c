@@ -369,8 +369,9 @@ static int64_t sys_openat(KernelFiles *files, const GuestMemory *memory, const u
         kernel_opened_release(&opened);
         return error;
     }
-    // A session leader without a controlling terminal takes the terminal it opens.
-    if (!opened.existing && !(kflags & (KOPEN_NOCTTY | KOPEN_PATH)))
+    // A session leader without a controlling terminal takes the terminal it opens. What opened
+    // with O_DIRECTORY is a directory: no need to ask (a host fstat per opendir).
+    if (!opened.existing && !(kflags & (KOPEN_NOCTTY | KOPEN_PATH | KOPEN_DIRECTORY)))
         kernel_terminal_opened(kernel_current, &opened.resource);
     return kernel_files_install(files->table, &opened, kflags);
 }
