@@ -9,11 +9,13 @@
 
 #include "syscall_filter.h"
 
+#include <cpuid.h>
 #include <errno.h>
 #include <linux/audit.h>
 #include <linux/filter.h>
 #include <linux/seccomp.h>
 #include <stddef.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/prctl.h>
@@ -23,6 +25,19 @@
 #ifndef __X32_SYSCALL_BIT
 #define __X32_SYSCALL_BIT 0x40000000
 #endif
+
+static int rosetta_has_no_seccomp(int error) {
+    if (error != EINVAL && error != ENOSYS) return 0;
+    // Rosetta reports GenuineIntel in leaf 0 and starts its processor brand with VirtualApple.
+    unsigned brand[4];
+    if (!__get_cpuid(0x80000002u, &brand[0], &brand[1], &brand[2], &brand[3]) ||
+        memcmp(brand, "VirtualApple", sizeof("VirtualApple") - 1))
+        return 0;
+    // EINVAL can also reject a filter's contents. Check an operation with no filter program.
+    unsigned action = SECCOMP_RET_ALLOW;
+    return syscall(SYS_seccomp, SECCOMP_GET_ACTION_AVAIL, 0, &action) < 0 &&
+           (errno == EINVAL || errno == ENOSYS);
+}
 
 int linux_syscall_filter_install(void) {
     const char *unsafe = getenv("ELFRUN_UNSAFE_NO_SECCOMP");
@@ -47,5 +62,13 @@ int linux_syscall_filter_install(void) {
         errno = EAGAIN;
         return -1;
     }
-    return result ? -1 : 0;
+    if (!result) return 0;
+    int error = errno;
+    if (rosetta_has_no_seccomp(error)) {
+        fputs("elfrun-linux: Rosetta does not support seccomp, running without the worker's system call filter\n",
+              stderr);
+        return 0;
+    }
+    errno = error;
+    return -1;
 }

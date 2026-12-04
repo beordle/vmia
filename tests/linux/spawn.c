@@ -22,6 +22,7 @@
 #include <signal.h>
 #include <spawn.h>
 #include <stdatomic.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -549,7 +550,8 @@ int main(int argc, char **argv) {
         if (pid == 0) run_self("child", argv[2]);
         return pid < 0 ? 1 : exit_status(pid);
     }
-    int rounds = argc > 1 ? atoi(argv[1]) : 200;
+    int baseline = argc == 2 && !strcmp(argv[1], "--baseline");
+    int rounds = baseline ? 8 : argc > 1 ? atoi(argv[1]) : 200;
     if (rounds < 1) rounds = 1;
 
     report("fork", forks(rounds), "a child's status was lost");
@@ -557,6 +559,10 @@ int main(int argc, char **argv) {
     report("vfork-exec", vfork_execs(rounds), "a child's status was lost");
     report("posix-spawn", spawns(rounds), "a child's output or status was lost");
     report("fork-exec-nested", fork_execs(rounds / 4, "nested"), "a grandchild's status was lost");
+    if (baseline) {
+        if (!failures) printf("PASSED\n");
+        return failures != 0;
+    }
 
     // The same from a process with threads: one thread forks while the other forks, vforks and
     // spawns.

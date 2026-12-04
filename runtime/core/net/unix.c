@@ -2,10 +2,11 @@
 
 #include "unix.h"
 #include "../errno_map.h"
-#include "../fd_events.h"
+#include "core/fd/fd_events.h"
+#include "core/instance/object.h"
 #include "../guest.h"
-#include "../sys_cred.h"
-#include "../task.h"
+#include "core/task/sys_cred.h"
+#include "core/task/task.h"
 
 #include <string.h>
 
@@ -43,6 +44,7 @@ typedef struct {
     uint16_t closing[KERNEL_UNIX_ENDPOINTS]; // endpoints whose last reference went
     unsigned closing_count;
     int collect; // an endpoint closed while endpoints are in flight
+    unsigned retired_rights;
 } Op;
 
 static void begin(Op *op, KernelUnix *view) {
@@ -52,6 +54,7 @@ static void begin(Op *op, KernelUnix *view) {
     memset(op->out, 0, sizeof(op->out));
     op->closing_count = 0;
     op->collect = 0;
+    op->retired_rights = 0;
     kernel_ptable_lock_word(view->table, &view->area->lock);
 }
 
@@ -80,7 +83,10 @@ static void end(Op *op) {
         if (!index) break;
         if (op->view->release_hold) op->view->release_hold(op->view->context, hold);
     }
+    if (op->retired_rights && op->view->reap_descriptions)
+        op->view->reap_descriptions(op->view->context, op->retired_rights);
     if (!op->view->wake) return;
+    uint32_t epoll_events = 0;
     for (unsigned word = 0; word < KERNEL_UNIX_ENDPOINTS / 64; ++word) {
         uint64_t bits = op->in[word] | op->out[word];
         while (bits) {
@@ -89,8 +95,11 @@ static void end(Op *op) {
             uint64_t mask = (uint64_t)1 << bit;
             uint32_t events = ((op->in[word] & mask) ? GUEST_EVENT_IN : 0) | ((op->out[word] & mask) ? GUEST_EVENT_OUT : 0);
             kernel_wake_notify(op->view->wake, &area->endpoints[word * 64 + bit].wake, events);
+            epoll_events |= events;
         }
     }
+    if (epoll_events && op->view->epoll_wake)
+        kernel_wake_notify(op->view->wake, op->view->epoll_wake, epoll_events);
 }
 
 static unsigned index_of(const Op *op, const KernelUnixEndpoint *endpoint) {
@@ -329,7 +338,16 @@ static void free_chunk(Op *op, uint32_t chunk) {
     op->area->free_chunk = chunk;
 }
 
-// Lets go of one right that is in no queue any more.
+static int description_right(const KernelUnixRight *right) {
+    return right->kind == KERNEL_UNIX_RIGHT_SOCKET || right->kind == KERNEL_UNIX_RIGHT_TMPFS ||
+           right->kind == KERNEL_UNIX_RIGHT_EVENT || right->kind == KERNEL_UNIX_RIGHT_FIFO;
+}
+
+static void drop_description_right(Op *op, const KernelUnixRight *right) {
+    if (kernel_object_inflight_drop(op->view->objects, right->description))
+        op->retired_rights |= 1u << right->kind;
+}
+
 static void drop_right(Op *op, uint32_t index) {
     KernelUnixArea *area = op->area;
     KernelUnixRightRecord *record = &area->rights[index - 1];
@@ -342,6 +360,10 @@ static void drop_right(Op *op, uint32_t index) {
             --area->endpoint_rights;
             release_later(op, target);
         }
+        record->next = area->free_right;
+        area->free_right = index;
+    } else if (description_right(&record->right)) {
+        drop_description_right(op, &record->right);
         record->next = area->free_right;
         area->free_right = index;
     } else { // the broker's copy goes once the lock is released (end)
@@ -910,12 +932,13 @@ static int writable(const KernelUnixEndpoint *endpoint) {
     return endpoint->state != UNIX_LISTENING && (uint64_t)endpoint->sent * 4 <= endpoint->sndbuf;
 }
 
-uint32_t kernel_unix_poll(KernelUnix *view, uint32_t ref) {
-    Op op;
-    begin(&op, view);
-    KernelUnixEndpoint *self = live(&op, ref);
+int kernel_unix_poll_state(KernelUnix *view, uint32_t ref, uint32_t *ready,
+                           uint32_t *read_generation, uint32_t *write_generation) {
+    kernel_ptable_lock_word(view->table, &view->area->lock);
+    KernelUnixEndpoint *self = lookup(view->area, ref);
+    int present = self && self->state != UNIX_CLOSED;
     uint32_t mask = 0;
-    if (!self) mask = GUEST_EVENT_ERR | GUEST_EVENT_HUP;
+    if (!present) mask = GUEST_EVENT_ERR | GUEST_EVENT_HUP;
     else {
         if (self->error) mask |= GUEST_EVENT_ERR;
         if (self->shutdown == KERNEL_UNIX_SHUT_BOTH) mask |= GUEST_EVENT_HUP;
@@ -926,13 +949,23 @@ uint32_t kernel_unix_poll(KernelUnix *view, uint32_t ref) {
             if (self->state == UNIX_UNCONNECTED) mask |= GUEST_EVENT_HUP;
         } else {
             if (self->type == KERNEL_UNIX_SEQPACKET && self->state == UNIX_UNCONNECTED) mask |= GUEST_EVENT_HUP;
-            KernelUnixEndpoint *peer = ready_out ? live(&op, self->peer) : NULL;
-            if (peer && peer->peer != ref && peer->queue_count > UNIX_DGRAM_QLEN) ready_out = 0;
+            KernelUnixEndpoint *peer = ready_out ? lookup(view->area, self->peer) : NULL;
+            if (peer && peer->state != UNIX_CLOSED && peer->peer != ref && peer->queue_count > UNIX_DGRAM_QLEN)
+                ready_out = 0;
         }
         if (ready_out) mask |= GUEST_EVENT_OUT;
+        if (read_generation) *read_generation = atomic_load(&self->wake.in);
+        if (write_generation) *write_generation = atomic_load(&self->wake.out);
     }
-    end(&op);
-    return mask;
+    kernel_ptable_unlock_word(&view->area->lock);
+    *ready = mask;
+    return present;
+}
+
+uint32_t kernel_unix_poll(KernelUnix *view, uint32_t ref) {
+    uint32_t ready;
+    kernel_unix_poll_state(view, ref, &ready, NULL, NULL);
+    return ready;
 }
 
 int kernel_unix_get_option(KernelUnix *view, uint32_t ref, unsigned option, int64_t *value) {
@@ -1008,15 +1041,23 @@ static int attach_rights(Op *op, KernelUnixMessage *message, const KernelUnixRig
     uint32_t first = 0, *link = &first;
     for (unsigned index = 0; index < count; ++index) {
         uint32_t record = take(&area->free_right, &area->rights_used, KERNEL_UNIX_RIGHTS, right_next, area);
-        if (!record) {
-            // Give back what was taken: nothing of it was counted yet.
+        int error = record ? 0 : -LINUX_ENOBUFS;
+        if (!error && description_right(&rights[index]))
+            error = kernel_object_inflight_take(op->view->objects, rights[index].description);
+        if (error) {
+            if (record) {
+                area->rights[record - 1].next = area->free_right;
+                area->free_right = record;
+            }
             for (uint32_t taken = first; taken;) {
-                uint32_t next = area->rights[taken - 1].next;
-                area->rights[taken - 1].next = area->free_right;
+                KernelUnixRightRecord *held = &area->rights[taken - 1];
+                uint32_t next = held->next;
+                if (description_right(&held->right)) drop_description_right(op, &held->right);
+                held->next = area->free_right;
                 area->free_right = taken;
                 taken = next;
             }
-            return -LINUX_ENOBUFS;
+            return error;
         }
         area->rights[record - 1] = (KernelUnixRightRecord){.uid = credentials->uid, .right = rights[index]};
         *link = record;
@@ -1107,6 +1148,8 @@ static void detach_rights(Op *op, KernelUnixMessage *message) {
             KernelUnixEndpoint *target = lookup(area, record->right.endpoint);
             if (target && target->inflight) --target->inflight;
             --area->endpoint_rights;
+        } else if (description_right(&record->right)) {
+            drop_description_right(op, &record->right);
         }
         record->next = area->free_right;
         area->free_right = right;
@@ -1217,6 +1260,8 @@ static void take_rights(Op *op, KernelUnixMessage *message, int peek, KernelUnix
                                          ? lookup(area, record->right.endpoint) : NULL;
         if (fits && record->right.kind == KERNEL_UNIX_RIGHT_ENDPOINT && (!target || add_hold(op, target, self)))
             fits = 0;
+        if (fits && description_right(&record->right) &&
+            kernel_object_receipt_take(op->view->objects, record->right.description)) fits = 0;
         if (fits) rights[given++] = record->right;
         else out->flags |= KERNEL_UNIX_MSG_CTRUNC;
         if (!peek) {
@@ -1228,7 +1273,8 @@ static void take_rights(Op *op, KernelUnixMessage *message, int peek, KernelUnix
                 --area->endpoint_rights;
                 record->next = area->free_right;
                 area->free_right = right;
-            } else if (fits) { // a broker hold: the caller fetches and lets go of it
+            } else if (fits && record->right.kind == KERNEL_UNIX_RIGHT_HANDLE) {
+                // A broker hold: the caller fetches and lets go of it.
                 KernelUnixUser *user = user_of(area, record->uid, 0);
                 if (user && user->inflight) --user->inflight;
                 record->next = area->free_right;
@@ -1334,6 +1380,9 @@ int64_t kernel_unix_receive(KernelUnix *view, uint32_t ref, const KernelUnixIove
 void kernel_unix_right_drop(KernelUnix *view, const KernelUnixRight *right, int peeked) {
     if (right->kind == KERNEL_UNIX_RIGHT_ENDPOINT) {
         kernel_unix_drop(view, right->endpoint, view->table->self);
+    } else if (description_right(right)) {
+        if (kernel_object_receipt_drop(view->objects, right->description) && view->reap_descriptions)
+            view->reap_descriptions(view->context, 1u << right->kind);
     } else if (!peeked && view->release_hold) {
         view->release_hold(view->context, right->hold);
     }

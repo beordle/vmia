@@ -18,10 +18,10 @@
 // them a second time. Both architectures run it through the same core path.
 
 #include "check.h"
-#include "kernel_lock.h"
-#include "sys_signal.h"
-#include "sys_task.h"
-#include "task.h"
+#include "core/event/kernel_lock.h"
+#include "core/task/sys_signal.h"
+#include "core/task/sys_task.h"
+#include "core/task/task.h"
 #include "abi/guest_abi.h"
 
 #include <pthread.h>

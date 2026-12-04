@@ -2,7 +2,7 @@
 #define ELF_RUNTIME_CORE_SYSCALL_TABLE_H
 
 // What core/ knows about each system call it dispatches, for both guest ABIs (x86-64 and
-// aarch64 numbers): the lock class it runs under (core/kernel_lock.h) and whether it may sleep.
+// aarch64 numbers): the lock class it runs under (core/event/kernel_lock.h) and whether it may sleep.
 // syscall_table.c lists every call once, by name, with its number on each architecture that
 // dispatches it; refactor/02-context.md 2.9 grows it into the descriptor table.
 //
@@ -13,7 +13,7 @@
 #include <stdint.h>
 
 #include "guest.h"
-#include "kernel_lock.h"
+#include "core/event/kernel_lock.h"
 
 enum {
     KSYS_LISTED = 1u << 0,      // the list names the number (a zeroed entry does not)

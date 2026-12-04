@@ -1,6 +1,6 @@
 // Stops and continues under load: a process group whose members fork and reap children in a loop
 // is stopped (SIGSTOP, SIGTSTP) and continued (SIGCONT) as a whole, again and again. A stop must
-// land where the stopped process holds nothing the others need (core/sys_signal.c, "Stops"): one
+// land where the stopped process holds nothing the others need (core/task/sys_signal.c, "Stops"): one
 // stopped inside the process table's lock, or a fork child stopped before it is registered, would
 // leave every other process of the instance waiting, and this program would never end (run.sh
 // gives it a time limit). Then a direct child's stop and continue must still be reported to wait.

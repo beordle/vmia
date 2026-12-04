@@ -2,7 +2,7 @@
 
 #include "kernfs.h"
 #include "../abi_wire.h"
-#include "../cred.h"
+#include "core/task/cred.h"
 #include "../errno_map.h"
 #include "../net/identity.h"
 

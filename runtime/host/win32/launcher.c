@@ -219,7 +219,7 @@ static int launch_worker(PSID sid, wchar_t *folder, wchar_t *program, const Laun
     };
     DWORD sid_storage[2][(SECURITY_MAX_SID_SIZE + sizeof(DWORD) - 1) / sizeof(DWORD)];
     SID_AND_ATTRIBUTES capabilities[2];
-    if (launch && launch->network) {
+    if (sid && launch && launch->network) {
         for (size_t i = 0; i < 2 && !error; ++i) {
             DWORD size = sizeof(sid_storage[i]);
             if (!CreateWellKnownSid(network_types[i], NULL, sid_storage[i], &size)) error = GetLastError();

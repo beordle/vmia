@@ -10,8 +10,8 @@
 // thread blocked in a call is woken and one running guest code is kicked (windows_thread_interrupt). A default action that ends the process
 // ends it with an exit status that says which signal it was (windows_signal_exit_code).
 
-#include "../../core/task.h"
-#include "../../core/waiter.h"
+#include "core/task/task.h"
+#include "core/event/waiter.h"
 
 struct KernelHandoff;
 
@@ -21,11 +21,11 @@ struct KernelHandoff;
 // Signals sent to a thread find it in the registry (host/win32/threads.h); `block` releases and
 // retakes what the worker holds during a system call, around a wait for signals. 0, or -1 when
 // the mailbox cannot be made. `start_exec` is HostProc.start_exec, the worker's clean workers
-// (core/exec_record.h), or NULL for a worker without fork.
+// (core/task/exec_record.h), or NULL for a worker without fork.
 int windows_signals_init(KernelProcess *process, const KernelBlockHooks *block,
                          int64_t (*start_exec)(KernelTask *task, int32_t pid, const struct KernelHandoff *record));
 
-// A vfork child (core/vfork.h) runs on the calling thread, registered as `thread`
+// A vfork child (core/task/vfork.h) runs on the calling thread, registered as `thread`
 // (host/win32/threads.h), from windows_signals_vfork_begin to windows_signals_vfork_end: what this
 // process gets for it locally (HOST_SIGNAL_VFORK, HOST_SIGNAL_VFORK_THREAD) the child the thread
 // runs takes, and what other processes send it comes to a mailbox of the thread's own, named after

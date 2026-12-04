@@ -86,7 +86,7 @@ The vDSO costs little here: it is built once per worker and copied.
 ### vfork and posix_spawn
 
 A vfork child runs on its parent's thread, in its parent's worker, until execve or `_exit`
-(core/vfork.h). At execve, `exec_program` forks the host for real, and the child resets its
+(core/task/vfork.h). At execve, `exec_program` forks the host for real, and the child resets its
 memory in place. The worker binary is never started again. So vfork+exec costs what fork+exec
 does, plus giving the child a process of its own: registers, mask and dispositions saved, and a
 copy of the 64 KiB descriptor table. posix_spawn is vfork+exec plus the child's file actions and its resetting of
@@ -205,7 +205,7 @@ These are the levers, in order of size:
 5. **Guest memory out of the vfork+exec host fork.** The child of a vfork+exec drops all guest
    memory at once. Marking the guest's regions `MADV_DONTFORK` around that fork would spare
    copying their page tables. Two things stand in the way. The guest's own `MADV_DONTFORK` is
-   passed to the host and not tracked by core/mm.c, so it could not be put back. And
+   passed to the host and not tracked by core/mm/mm.c, so it could not be put back. And
    `kernel_process_exec` walks the vfork child's robust list after the fork, reading guest
    memory, so that walk would have to move before the fork. A small static program has little
    guest memory, so this pays only for large parents (a JVM, a big Python).
@@ -227,7 +227,7 @@ descriptor table, the dispositions, the working directory and the umask. A sibli
 `waitpid` for its own child then fails with `ECHILD`. tests/linux/spawn.c saw this about one run
 in ten when one thread forked while another called `posix_spawn`, with the base tree as well. It
 was recorded in 90-known-defects.md and is fixed now: the vfork child is a process of its own
-(core/vfork.c, `kernel_vfork_start`), and spawn.c's `threads` check runs vfork and posix_spawn
+(core/task/vfork.c, `kernel_vfork_start`), and spawn.c's `threads` check runs vfork and posix_spawn
 too.
 
 ## Windows

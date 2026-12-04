@@ -83,9 +83,9 @@ cli/ ─► display/          （与上面互不引用）
 | `worker/` | 以上全部 | `cli/`、`display/` |
 | `cli/` | `cli/`、`display/` | 其他 |
 
-`core/` 和 `abi/` 现在互相引用（`core/task.h:12` 引用 `abi/signal_layout.h`，`abi/guest_abi.h:12` 引用 `core/guest.h`），构建上它们也在同一个 `[core]` 段里。本文把它们当作同一层，只限定互相能引用哪些头，不去拆这个环。
+`core/` 和 `abi/` 现在互相引用（`core/task/task.h:12` 引用 `abi/signal_layout.h`，`abi/guest_abi.h:12` 引用 `core/guest.h`），构建上它们也在同一个 `[core]` 段里。本文把它们当作同一层，只限定互相能引用哪些头，不去拆这个环。
 
-宿主系统头文件（`<windows.h>`、`<winsock2.h>`、`<pthread.h>`、`<unistd.h>`、`<sys/*.h>`、`<mach/*.h>`）只能出现在 `host/` 和 `worker/`。现有的例外列进检查的已知清单，只减不增：`core/socket.c`、`core/epoll.c`、`core/epoll.h`、`core/errno_map.h`、`core/signalfd.c`、`core/sysvipc.c`、`core/fs/procfs.c`、`core/fs/sysfs.c`、`abi/cpu_model.c`（[06-hosts.md](06-hosts.md) 6.1、6.2 在处理其中大部分）。
+宿主系统头文件（`<windows.h>`、`<winsock2.h>`、`<pthread.h>`、`<unistd.h>`、`<sys/*.h>`、`<mach/*.h>`）只能出现在 `host/` 和 `worker/`。现有的例外列进检查的已知清单，只减不增：`core/net/socket.c`、`core/epoll.c`、`core/epoll.h`、`core/errno_map.h`、`core/task/signalfd.c`、`core/ipc/sysvipc.c`、`core/fs/procfs.c`、`core/fs/sysfs.c`、`abi/cpu_model.c`（[06-hosts.md](06-hosts.md) 6.1、6.2 在处理其中大部分）。
 
 **检查。** 新增 `runtime/tools/check_layout.sh`，由检查 A 在编译之前调用（不需要编译器，一秒以内）：
 
@@ -150,7 +150,7 @@ cli/ ─► display/          （与上面互不引用）
 | egress 和 DNS 规则：`kernel_egress_parse`、`kernel_egress_set_dns`、`kernel_egress_attach`、行号报错 | Linux、Windows x64 | 约 70 |
 | `kick_thread`、`reject`、`win_vfs_pid` | 两个 Windows worker | 约 50 |
 
-另外，macOS 的 `operation` 里还有 Linux 语义：`GUEST_RLIMIT` 的上下限校验和 `CAP_SYS_RESOURCE`、`GUEST_ITIMER` 的编码和校验、`GUEST_GETRUSAGE`、`wait_guest`（601-660）。原因是 macOS 的进程没有 core 的进程表，`core/linux.c:532-557` 的 `job_control`、`identity` 对这样的进程退回宿主操作。Windows 的 `operation` 自己处理 core 内核 socketpair 的 `sendto`/`recvfrom`（`windows/worker.c:1189-1203`，经 `windows_kernel_fd_rw`），这也是 `core/socket.c` 的事。
+另外，macOS 的 `operation` 里还有 Linux 语义：`GUEST_RLIMIT` 的上下限校验和 `CAP_SYS_RESOURCE`、`GUEST_ITIMER` 的编码和校验、`GUEST_GETRUSAGE`、`wait_guest`（601-660）。原因是 macOS 的进程没有 core 的进程表，`core/linux.c:532-557` 的 `job_control`、`identity` 对这样的进程退回宿主操作。Windows 的 `operation` 自己处理 core 内核 socketpair 的 `sendto`/`recvfrom`（`windows/worker.c:1189-1203`，经 `windows_kernel_fd_rw`），这也是 `core/net/socket.c` 的事。
 
 **判断。** 粗估的"约 3k 行"大体对，但去向不一样：离开 worker 文件的约 3.2k 行里，约 1.0k 是真正与宿主无关的编排和分发（上表），约 0.75k 是 aarch64 引擎（第 2.1 节），约 1.5k 是宿主相关但写在 worker 里的代码（Linux 的信号、信号驱动 I/O、进程表宿主部分约 560 行，macOS 的信号和内存操作约 620 行，Windows x64 的引擎胶水约 320 行），它们去 `host/<os>/`，不去 core。
 
@@ -197,7 +197,7 @@ cli/ ─► display/          （与上面互不引用）
 
 `host/win32/worker.h` 声明 `windows_run_worker`、`windows_run_fork`，由 `worker/win32_*.c` 实现：宿主声明、worker 实现，没有 `host/` 到 `worker/` 的引用。macOS 的 launcher 和 worker 是两个程序，`host/darwin/launcher.c` 有自己的 `main`，`worker/darwin_aarch64.c` 有 worker 的 `main`。
 
-目标目录里没有重名冲突（已逐个核对：`host/linux/` 现有的 `host_sync.c`、`host_wake.c`，`host/win32/` 现有的 `host_sync.c`、`host_memory.c`、`host_sync_host.h`，与搬进来的文件名都不同）。同名文件在不同目录（`core/snapshot.c` 和 `host/win32/snapshot.c`、`core/fd_events.c` 和 `host/darwin/fd_events.c`）不冲突，头文件都按相对路径引用。
+目标目录里没有重名冲突（已逐个核对：`host/linux/` 现有的 `host_sync.c`、`host_wake.c`，`host/win32/` 现有的 `host_sync.c`、`host_memory.c`、`host_sync_host.h`，与搬进来的文件名都不同）。同名文件在不同目录（`core/snapshot/snapshot.c` 和 `host/win32/snapshot.c`、`core/fd_events.c` 和 `host/darwin/fd_events.c`）不冲突，头文件都按相对路径引用。
 
 **规则。** 第 1 节的表；`runtime/` 顶层只允许 `abi arch cli core display engine host tools worker`。
 
@@ -215,7 +215,7 @@ cli/ ─► display/          （与上面互不引用）
 
 **`core/linux.c`（1,705 行）。** 名字说不出它是什么。实际内容：跟踪输出和 syscall 名字表（35-377）、初始栈 `guest_initial_stack`（378-465）、`linux_clock_operation`（466-495）、`operate` 等分发辅助和二三十个小 syscall（496-1220：uname、sysinfo、prctl、prlimit、select、poll……）、两个按架构的大 `switch`（`dispatch_aarch64` 1221-1434、`dispatch_x86_64` 1435-1680）、入口（1681-1705）。`core/syscall_table.c` 已经有按名字的锁类别表，两个 `switch` 还在（[02-context.md](02-context.md) 2.9 打算把它们并进描述表，那是逻辑改动，本文不做）。
 
-目标：只搬不改，拆成 `core/trace.c`（跟踪和名字表）、`core/program.c`（收 `guest_initial_stack`，它就是装程序的一部分）、`core/sys_misc.c`（小 syscall）、`core/syscall.c`（剩下的分发器和两个 `switch`，即 8.5 计划的名字）。`linux_clock_operation` 随第 2.2 节的步骤 3 进 `core/clock.c`。两个提交（先拆出三个文件，再把剩下的改名），各约 1,700 行移动、几十行新增。
+目标：只搬不改，拆成 `core/trace.c`（跟踪和名字表）、`core/task/program.c`（收 `guest_initial_stack`，它就是装程序的一部分）、`core/sys_misc.c`（小 syscall）、`core/syscall.c`（剩下的分发器和两个 `switch`，即 8.5 计划的名字）。`linux_clock_operation` 随第 2.2 节的步骤 3 进 `core/task/clock.c`。两个提交（先拆出三个文件，再把剩下的改名），各约 1,700 行移动、几十行新增。
 
 **`core/fs.c` 和 `core/vfs.c`。** `core/fs.c`（952 行）是挂载表、按节点的路径解析、cwd、`KernelFiles` 的 fork 和释放，头文件 `core/fs.h` 定义 `KernelFsOps`，有 27 个文件引用。`core/vfs.c`（77 行）只是"一个进程的内核自带挂载"（procfs、devfs、sysfs、`/tmp` 和 `/dev/shm` 的 tmpfs、`/etc` 默认文件、identity 文件）的初始化和挂载，类型是 `KernelVfs`。两个名字都像"文件系统层"，读者分不出哪个是哪个。
 
@@ -251,7 +251,7 @@ cli/ ─► display/          （与上面互不引用）
 | `cli/runtime_locate.c:142-149` | 判断运行时是否过期的 6 个源文件，手写 |
 | `tests/windows/run.sh:35-38` | 段之外手写 11 个 `windows/*.c` |
 | `tests/linux/run.sh:82,93` | 段之外手写 `linux/broker.c`、`host_process.c`、`syscall_filter.c` |
-| `tests/arch/run.sh:37,95` | 手写 `abi/cpu_model.c`、`signal_layout.c`、`isa_policy.c`、`core/sha256.c`（最后一个只有测试用） |
+| `tests/arch/run.sh:37,95` | 手写 `abi/cpu_model.c`、`signal_layout.c`、`isa_policy.c`、`core/util/sha256.c`（最后一个只有测试用） |
 | 段的组合 | 同一个目标的段列表写了两遍：`build.sh:20-22` 和 `check_build.sh` 检查 G（`check_build.sh:262`）；Windows 两个脚本各写一遍 |
 | 检查 A、B 和 `tests/core/run.sh` | 按目录通配（`core/*.c` 等），这是有意的："整个目录都要能编译"，不算漏 |
 
@@ -271,7 +271,7 @@ target win32-host-tests:     core host-win32 abi-x86_64
 
 构建脚本跟着目录走：`linux/build.sh` → `tools/build_linux.sh`，两个 Windows 脚本合成 `tools/build_windows.sh --arch`，`runtime/build.sh` 留在原处（`cli/runtime_locate.c` 和 README 用它）。
 
-**规则。** 检查第 4 条：每个编译单元都在某一段里，每个列出的路径都存在；加上 `grep` 规则：`tools/`、`tests/` 的脚本里不出现 `runtime/.../*.c` 形式的手写路径（`tests/arch/run.sh` 的 `core/sha256.c` 改为一个 `[test-support]` 段）。
+**规则。** 检查第 4 条：每个编译单元都在某一段里，每个列出的路径都存在；加上 `grep` 规则：`tools/`、`tests/` 的脚本里不出现 `runtime/.../*.c` 形式的手写路径（`tests/arch/run.sh` 的 `core/util/sha256.c` 改为一个 `[test-support]` 段）。
 
 **步骤。** 三个提交：加目标语法和函数（约 60 行）；所有调用者改用目标，删手写清单（约 100 行）；`runtime_locate.c` 读清单（约 50 行）。都在第 2.3 节之前做，这样搬目录时只改 `sources.txt` 一处。
 
@@ -369,7 +369,7 @@ target win32-host-tests:     core host-win32 abi-x86_64
 | 14 | layout: windows/ moves to host/win32/ and worker/win32_*.c | 已做 |
 | 15 | layout: macos/ moves to host/darwin/ and worker/darwin_aarch64.c | 已做 |
 | 16 | Add .git-blame-ignore-revs | 已做；列 6-9、13-15 |
-| 17 | host/linux: the worker's signals and signal-driven I/O move to signals.c | 部分：见 5.4 |
+| 17 | host/linux: the worker's signals and signal-driven I/O move to signals.c | 已迁出信号和宿主进程表服务，见 5.4 |
 | 18、19 | Windows、macOS 的宿主服务 | **没做**：见 5.4 |
 | — | check_layout: no table of the host's interfaces in worker/ | 第 2.2 节的文本规则 |
 | 20-22 | `worker/common.c`、core 回答 timerfd 等 | **没做**：见 5.4 |
@@ -383,9 +383,9 @@ target win32-host-tests:     core host-win32 abi-x86_64
 - **宿主系统头文件的规则写成白名单。** `layout_rules.txt` 的 `standard-only core abi arch engine` 加 `standard` 列出的 C 标准头和编译器头（`cpuid.h`、`immintrin.h`）：这四个目录只许用它们。`cli/`、`display/` 是宿主程序，不在限制之内。`refactor/` 是文档目录，也在 `top` 里。
 - **检查第 4 条的"手写路径"规则**查 `runtime/` 和 `tests/` 下的 `*.sh`、`*.py`；读源文件当数据的行（`tools/syscall_gaps.sh` 读 `core/syscall_table.c`）用 `# data` 注释豁免。
 - **新增第 6 条**：`worker/` 里不许出现 `Host`、`HostThread`、`HostProc`、`HostAsync`、`KernelFsOps`、`KernelFileOps`、`KernelBrokerHost` 的表（第 2.2 节的规则），现在没有违例。
-- **段的划分。** 新增 `[abi]`（`abi/*.c`，原在 `[core]`）和 `[test-support]`（`core/sha256.c`，`tests/arch` 用）。宿主服务没有并进 `[host-linux]`、`[host-win32]`，而是单独的 `[host-linux-services]`、`[host-win32-services]`：`tests/core` 用 `-I core` 编译 `[host-*]`，`core/signal.h` 会遮住 `<signal.h>`，服务文件在那里编不过。目标里多了 `linux-host-tests`、`arch-x86_64-tests`、`arch-aarch64-tests`；`darwin-cli` 只有 `macos-cli`。
+- **段的划分。** 新增 `[abi]`（`abi/*.c`，原在 `[core]`）和 `[test-support]`（`core/util/sha256.c`，`tests/arch` 用）。宿主服务没有并进 `[host-linux]`、`[host-win32]`，而是单独的 `[host-linux-services]`、`[host-win32-services]`：`tests/core` 用 `-I core` 编译 `[host-*]`，`core/task/signal.h` 会遮住 `<signal.h>`，服务文件在那里编不过。目标里多了 `linux-host-tests`、`arch-x86_64-tests`、`arch-aarch64-tests`；`darwin-cli` 只有 `macos-cli`。
 - **`core/sys_misc.c` 不含 poll、select、epoll**：它们用 `syscall.c` 里静态的 `operate()`，留在分发器旁边。
-- **aarch64 引擎的回调表。** 共享代码的机制以 `AArch64ShadowHost.protect_shared` 是否提供来开关（设计里叫 `protect_page`）。两个宿主的行为差别用两个字段表达：`restore_on_invalidate`（Windows 失效时把受监视的页改回可写，macOS 由改内存的那次调用自己设保护）和两个写故障入口（macOS 的 `aarch64_shadow_write_fault`，Windows VEH 的 `aarch64_shadow_unwatch`）。引擎在第 10 步就是两份的并集，第 11 步只是 macOS 改用。Windows 改用了按页的桶查找已翻译的页，结果与原来逐个扫描相同。`engine/` 可以引用 `core/sha256.h`（引擎按内容识别不可变的页）。
+- **aarch64 引擎的回调表。** 共享代码的机制以 `AArch64ShadowHost.protect_shared` 是否提供来开关（设计里叫 `protect_page`）。两个宿主的行为差别用两个字段表达：`restore_on_invalidate`（Windows 失效时把受监视的页改回可写，macOS 由改内存的那次调用自己设保护）和两个写故障入口（macOS 的 `aarch64_shadow_write_fault`，Windows VEH 的 `aarch64_shadow_unwatch`）。引擎在第 10 步就是两份的并集，第 11 步只是 macOS 改用。Windows 改用了按页的桶查找已翻译的页，结果与原来逐个扫描相同。`engine/` 可以引用 `core/util/sha256.h`（引擎按内容识别不可变的页）。
 - **构建脚本。** `windows/build.py` 拆成 `tools/pack_rootfs.py`（打包器）和 `tests/windows/fixtures.py`（构建测试 ELF、打包 rootfs、再调用 `tools/build_windows.sh`），命令行参数不变。`tools/build_windows.sh` 的 `--arch` 默认 `x86_64`，输出文件名不变（`elfrun.exe`、`elfrun-engine-test.exe`、`elfrun-arm64.exe`）。
 - **macOS 的搬家先整体进 `host/darwin/`。** `darwin_guest.c`、`fixed_native.c` 被 `host/darwin/` 里的文件引用（`fd_events.c`、`unix_message.c` 引用 `darwin_guest.h`），放进 `worker/` 会出现 host 到 worker 的引用，所以第 15 步把它们和其余文件一起放进 `host/darwin/`，`worker/darwin_aarch64.c` 只有原来的 `macos/worker.c`。按第 2.3 节拆开它们属于第 19 步。
 - **`.git-blame-ignore-revs` 也列了第 9 步**（机械改名）。
@@ -405,13 +405,13 @@ target win32-host-tests:     core host-win32 abi-x86_64
 | `macos/worker.c` | `worker/darwin_aarch64.c` |
 | `macos/` 其余（含 `darwin_guest.c`、`fixed_native.c`、两个 plist） | `host/darwin/`，文件名不变 |
 | `macos/fixed_native.c`、`windows/aarch64_worker.c` 的引擎部分 | `engine/shadow/aarch64.c` |
-| `core/linux.c` | `core/trace.c`、`core/sys_misc.c`、`core/program.c`（`guest_initial_stack`）、`core/syscall.c` |
+| `core/linux.c` | `core/trace.c`、`core/sys_misc.c`、`core/task/program.c`（`guest_initial_stack`）、`core/syscall.c` |
 | `core/vfs.{c,h}`（`KernelVfs`、`kernel_vfs_*`） | `core/fs/builtin.{c,h}`（`KernelBuiltinMounts`、`kernel_builtin_*`） |
 
 ### 5.4 没做的和原因
 
 - **第 12 步（Windows ARM64 的共享代码失效）。** 按要求不做：它改变 Windows ARM64 的行为，而仓库里没有能跑 Windows ARM64 的机器。做法不变：Windows 的宿主表提供 `protect_shared`（`VirtualProtect`），引擎就会启用；做之前先在真机上写复现用例。
-- **第 17-19 步只做了 Linux 的信号。** 设计说"函数体不变，只去掉 `static`"，这不成立：这些服务读写 worker 的全局状态（Linux 的 `worker.process`、`worker.engine`、`worker.files`、进程表、宿主终端；Windows 的引擎胶水读 worker 的线程和 fork 状态；macOS 的信号和内存操作在 `darwin_guest.c` 里和编排交织）。搬出去要给每个宿主设计一个"worker 交给宿主服务的东西"的接口。Linux 的信号和信号驱动 I/O 按这个做法搬进了 `host/linux/signals.c`（`LinuxSignalsHost`：进程、描述符表、进程表、宿主终端、引擎、线程和任务的互换），L、S、N、M、R 都通过，可以作为另外两个宿主的样板。没做的：Linux 进程表的宿主部分（`table_host`、reaper、`fork_host`）；Windows x64 的引擎胶水（约 320 行）进 `host/win32/shadow_x86_64.c`；Windows ARM64 和 macOS 的引擎胶水进 `host/<os>/shadow_aarch64.c`；macOS 的信号和内存操作进 `host/darwin/signals.c`、`memory.c`，`fixed_native.c` 的其余部分并进 `worker/darwin_aarch64.c`；`kick_thread` 进 `host/win32/threads.c`。后两个宿主只能编译，不能运行，接口改动在这里验证不了。
+- **第 17–19 步已迁出 Linux 的信号和进程表宿主服务。** 设计说"函数体不变，只去掉 `static`"，这不成立：这些服务读写 worker 的全局状态（Linux 的 `worker.process`、`worker.engine`、`worker.files`、进程表、宿主终端；Windows 的引擎胶水读 worker 的线程和 fork 状态；macOS 的信号和内存操作在 `darwin_guest.c` 里和编排交织）。搬出去要给每个宿主设计一个"worker 交给宿主服务的东西"的接口。Linux 的信号和信号驱动 I/O 按这个做法搬进了 `host/linux/signals.c`（`LinuxSignalsHost`：进程、描述符表、进程表、宿主终端、引擎、线程和任务的互换），L、S、N、M、R 都通过，可以作为另外两个宿主的样板。Linux 的进程表宿主服务在 `host/linux/process_table.c`，通过 `LinuxProcessHost` 使用实例和可被 guest 信号中断的宿主调用。待迁出的还有 Windows x64 的引擎胶水（约 320 行）进 `host/win32/shadow_x86_64.c`；Windows ARM64 和 macOS 的引擎胶水进 `host/<os>/shadow_aarch64.c`；macOS 的信号和内存操作进 `host/darwin/signals.c`、`memory.c`，`fixed_native.c` 的其余部分并进 `worker/darwin_aarch64.c`；`kick_thread` 进 `host/win32/threads.c`。后两个宿主只能编译，不能运行，接口改动在这里验证不了。
 - **第 20-22 步。** 第 3 节的表要求 20、22 在真机上验证（它们改 macOS 和 Windows ARM64 的快照恢复和 `operation`），这里没有真机，按本文的规则不能合并，所以没做。21（实例接入和 egress）只涉及 Linux 和 Windows x64，可以在这里验证，但两边的流程不同（Windows 要把 egress 设置存进 fork 快照，attach 的时机和报错方式也不同），真正相同的只有十几行，单独抽一个 `worker/common.c` 得不偿失；等 18、19 把 worker 里的宿主部分搬走以后再看。
 
 ### 5.5 发现的问题

@@ -61,7 +61,7 @@ sh "$runtime/tools/build_linux.sh" "$out"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/spawn.c" -o "$out/spawn"
 # A jobserver loop as GNU make's: waits with pselect6's, ppoll's and epoll_pwait's mask.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/jobserver.c" -o "$out/jobserver"
-# The vDSO's clocks against the system calls (core/vdso.h).
+# The vDSO's clocks against the system calls (core/task/vdso.h).
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/vdso_clock.c" -o "$out/vdso_clock"
 # A program that loads a library with dlopen, and the library.
 "${CC:-cc}" -O1 "$here/dlopen.c" -o "$out/dlopen" -ldl
@@ -249,7 +249,7 @@ expect_line "shadow-host-sh" stdout done
 expect "shadow-jobserver" 0 "$worker" "$out/jobserver"
 expect_line "shadow-jobserver" stdout PASSED
 
-# The vDSO's clocks read the time data page the worker keeps (core/vdso.h): they agree with the
+# The vDSO's clocks read the time data page the worker keeps (core/task/vdso.h): they agree with the
 # system calls and never step back, under every RDTSC policy. Where the host keeps its own time
 # on the TSC the page reads it directly, and a call must cost well under a system call.
 fast=
@@ -262,7 +262,7 @@ for policy in emulate forbid; do
     expect_line "shadow-vdso-clock-$policy" stdout PASSED
 done
 
-# Terminal job control (core/sys_process.h, "Terminals"): on pseudo-terminals the guest makes
+# Terminal job control (core/task/sys_process.h, "Terminals"): on pseudo-terminals the guest makes
 # (tests/linux/tty.c), and on the terminal the worker runs on, which pty_expect.py makes the
 # controlling terminal of a login shell's job: ^C and ^Z typed at it reach the guest's foreground
 # job, not its parent. Linux's answers first.
@@ -293,7 +293,7 @@ if command -v python3 >/dev/null 2>&1; then
 fi
 
 # A guest stop takes effect only where the stopped worker holds no lock of the kernel's
-# (core/sys_signal.c, "Stops"): a process group that forks is stopped and continued again and
+# (core/task/sys_signal.c, "Stops"): a process group that forks is stopped and continued again and
 # again, and nothing waits forever on a lock a stopped process holds. A hang ends at the time limit.
 expect stop-stress-host 0 timeout 60 "$out/stop_stress_host"
 expect_line stop-stress-host stdout PASSED
@@ -496,7 +496,7 @@ if selected shadow-cred-root; then
     chmod 600 "$dir/secret"
     expect "shadow-cred-unreadable" 0 cred unreadable "$dir/secret"
     expect "shadow-cred-unreadable-user" 0 cred ELFRUN_USER=1000 unreadable "$dir/secret"
-    # The owner cache (runtime/core/owner.h): another process's chown and an outside writer's
+    # The owner cache (runtime/core/fd/owner.h): another process's chown and an outside writer's
     # attribute are seen at once.
     "$out/cred" set-owner-attribute "$dir/cached" 4321 8765 >"$dir/attribute.log" 2>&1 &
     writer=$!

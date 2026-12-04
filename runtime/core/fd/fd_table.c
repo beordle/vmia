@@ -1,0 +1,284 @@
+#include "core/fd/fd_table.h"
+#include "core/errno_map.h"
+#include "core/fd/file_lock.h"
+#include "core/instance/lease.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+struct GuestFileDescription {
+    GuestFdResource resource;
+    void (*on_destroy)(const GuestFileDescription *file);
+    unsigned references;
+    GuestFileAsync async;
+    uint32_t drained[2]; // guest_file_note_drained, for reading and for writing
+};
+
+static inline int in_range(int fd) {
+    return fd >= 0 && fd < GUEST_FD_LIMIT;
+}
+
+static inline void bitmap_set(GuestFdTable *table, int fd) {
+    table->used_bitmap[(unsigned)fd >> 6] |= UINT64_C(1) << ((unsigned)fd & 63u);
+}
+
+static inline void bitmap_clear(GuestFdTable *table, int fd) {
+    table->used_bitmap[(unsigned)fd >> 6] &= ~(UINT64_C(1) << ((unsigned)fd & 63u));
+}
+
+static inline int effective_limit(const GuestFdTable *table) {
+    return (table->soft_limit > 0 && table->soft_limit < GUEST_FD_LIMIT)
+               ? table->soft_limit
+               : GUEST_FD_LIMIT;
+}
+
+// O(1) lowest-free FD scan via 64-bit bitmap + CTZ, respecting RLIMIT_NOFILE.
+static int find_free(const GuestFdTable *table, int first) {
+    int limit = effective_limit(table);
+    if (first < 0) first = 0;
+    if (first >= limit) return -LINUX_EMFILE;
+    unsigned word = (unsigned)first >> 6;
+    unsigned bit  = (unsigned)first & 63u;
+    uint64_t avail = ~table->used_bitmap[word] & (~UINT64_C(0) << bit);
+    if (avail) {
+        int fd = (int)(word * 64u + (unsigned)__builtin_ctzll(avail));
+        return fd < limit ? fd : -LINUX_EMFILE;
+    }
+    unsigned max_word = (unsigned)(limit + 63) >> 6;
+    for (++word; word < max_word; ++word) {
+        avail = ~table->used_bitmap[word];
+        if (avail) {
+            int fd = (int)(word * 64u + (unsigned)__builtin_ctzll(avail));
+            return fd < limit ? fd : -LINUX_EMFILE;
+        }
+    }
+    return -LINUX_EMFILE;
+}
+
+void guest_fd_table_init(GuestFdTable *table) {
+    memset(table, 0, sizeof(*table));
+    table->soft_limit = GUEST_FD_LIMIT;
+}
+
+void guest_fd_set_limit(GuestFdTable *table, int limit) {
+    if (limit < 0) limit = 0;
+    if (limit > GUEST_FD_LIMIT) limit = GUEST_FD_LIMIT;
+    table->soft_limit = limit;
+}
+
+GuestFileDescription *guest_fd_file(const GuestFdTable *table, int fd) {
+    return in_range(fd) ? table->entries[fd].file : NULL;
+}
+
+const GuestFdResource *guest_file_resource(const GuestFileDescription *file) {
+    return file ? &file->resource : NULL;
+}
+
+GuestFileAsync *guest_file_async(GuestFileDescription *file) { return &file->async; }
+
+void guest_file_note_drained(GuestFileDescription *file, int writing) {
+    __atomic_fetch_add(&file->drained[writing != 0], 1, __ATOMIC_RELEASE);
+}
+
+uint32_t guest_file_drained(const GuestFileDescription *file, int writing) {
+    return __atomic_load_n(&file->drained[writing != 0], __ATOMIC_ACQUIRE);
+}
+
+const GuestFdResource *guest_fd_get(const GuestFdTable *table, int fd) {
+    return guest_file_resource(guest_fd_file(table, fd));
+}
+
+GuestFileDescription *guest_fd_acquire(const GuestFdTable *table, int fd) {
+    GuestFileDescription *file = guest_fd_file(table, fd);
+    if (file) ++file->references;
+    return file;
+}
+
+GuestFileDescription *guest_file_create(GuestFdTable *table, GuestFdResource resource) {
+    GuestFileDescription *file = malloc(sizeof(*file));
+    if (!file) {
+        guest_resource_close(resource);
+        return NULL;
+    }
+    *file = (GuestFileDescription){.resource = resource, .on_destroy = table->on_file_destroy, .references = 1};
+    if (resource.ops && resource.ops->description_created) resource.ops->description_created(resource.metadata, file);
+    return file;
+}
+
+GuestFileDescription *guest_file_retain(GuestFileDescription *file) {
+    ++file->references;
+    return file;
+}
+
+static int written(int length, size_t cap) {
+    return length < 0 || (size_t)length >= cap ? -LINUX_ENAMETOOLONG : 0;
+}
+
+int kernel_file_inode_name(int (*stat)(void *obj, KernelStat *out), void *obj, char *out, size_t cap) {
+    KernelStat status;
+    int error = stat(obj, &status);
+    if (error) return error;
+    const char *kind;
+    switch (status.mode & 0170000u) {
+    case 0010000u: kind = "pipe"; break;
+    case 0140000u: kind = "socket"; break;
+    default: return -LINUX_ENOENT;
+    }
+    return written(snprintf(out, cap, "%s:[%llu]", kind, (unsigned long long)status.ino), cap);
+}
+
+int kernel_file_anon_name(const char *name, char *out, size_t cap) {
+    return written(snprintf(out, cap, "anon_inode:[%s]", name), cap);
+}
+
+void guest_resource_close(GuestFdResource resource) {
+    if (resource.close) resource.close(resource);
+    else if (resource.ops && resource.ops->close) resource.ops->close(resource.metadata);
+}
+
+const GuestFdResource *guest_resource_host_file(const GuestFdResource *resource) {
+    const KernelFileOps *ops = resource->ops;
+    const GuestFdResource *host = ops && ops->host_file ? ops->host_file(resource->metadata) : NULL;
+    return host ? host : resource;
+}
+
+void guest_file_release(GuestFileDescription *file) {
+    if (--file->references) return;
+    kernel_file_locks_release(file);
+    kernel_lease_release(file);
+    if (file->on_destroy) file->on_destroy(file);
+    guest_resource_close(file->resource);
+    free(file);
+}
+
+int guest_fd_close(GuestFdTable *table, int fd) {
+    GuestFileDescription *file = guest_fd_file(table, fd);
+    if (!file) return -LINUX_EBADF;
+    if (table->posix_lock_pid) kernel_file_locks_close_fd(table, &file->resource);
+    table->entries[fd] = (GuestFdEntry){0};
+    bitmap_clear(table, fd);
+    guest_file_release(file);
+    return 0;
+}
+
+static int install(GuestFdTable *table, int fd, GuestFileDescription *file, unsigned flags) {
+    if (table->entries[fd].file) guest_fd_close(table, fd);
+    table->entries[fd] = (GuestFdEntry){file, flags & GUEST_FD_CLOEXEC};
+    bitmap_set(table, fd);
+    return fd;
+}
+
+int guest_fd_install(GuestFdTable *table, int fd, GuestFdResource resource, unsigned flags) {
+    if (!in_range(fd)) {
+        guest_resource_close(resource);
+        return -LINUX_EBADF;
+    }
+    GuestFileDescription *file = guest_file_create(table, resource);
+    return file ? install(table, fd, file, flags) : -LINUX_ENOMEM;
+}
+
+int guest_fd_add(GuestFdTable *table, GuestFdResource resource, unsigned flags) {
+    int fd = find_free(table, 0);
+    if (fd >= 0) return guest_fd_install(table, fd, resource, flags);
+    guest_resource_close(resource);
+    return fd;
+}
+
+int guest_fd_add_file(GuestFdTable *table, GuestFileDescription *file, unsigned flags) {
+    int fd = find_free(table, 0);
+    if (fd < 0) {
+        guest_file_release(file);
+        return fd;
+    }
+    return install(table, fd, file, flags);
+}
+
+int guest_fd_install_file(GuestFdTable *table, int fd, GuestFileDescription *file, unsigned flags) {
+    if (!in_range(fd)) {
+        guest_file_release(file);
+        return -LINUX_EBADF;
+    }
+    return install(table, fd, file, flags);
+}
+
+int guest_fd_next(const GuestFdTable *table, int fd) {
+    if (fd < 0) fd = 0;
+    for (unsigned word = (unsigned)fd >> 6; word < GUEST_FD_BITMAP_WORDS; ++word) {
+        uint64_t bits = table->used_bitmap[word];
+        if (word == (unsigned)fd >> 6) bits &= ~UINT64_C(0) << ((unsigned)fd & 63u);
+        if (bits) return (int)(word * 64u + (unsigned)__builtin_ctzll(bits));
+    }
+    return -1;
+}
+
+// These touch the entries in use only, through the bitmap: a table is 64 KiB, of which a process
+// uses the first few slots, and a vfork parent's table is written while the pages of the process
+// that the host just forked from it are shared and each write copies one (core/task/vfork.h).
+
+void guest_fd_table_copy(const GuestFdTable *table, GuestFdTable *copy) {
+    memcpy(copy->used_bitmap, table->used_bitmap, sizeof(copy->used_bitmap));
+    copy->soft_limit = table->soft_limit;
+    copy->posix_lock_pid = 0;
+    copy->epolls = table->epolls;
+    copy->on_file_destroy = table->on_file_destroy;
+    for (int fd = guest_fd_next(table, 0); fd >= 0; fd = guest_fd_next(table, fd + 1)) {
+        copy->entries[fd] = table->entries[fd];
+        guest_file_retain(copy->entries[fd].file);
+    }
+}
+
+void guest_fd_table_close_all(GuestFdTable *table) {
+    for (int fd = guest_fd_next(table, 0); fd >= 0; fd = guest_fd_next(table, fd + 1)) guest_fd_close(table, fd);
+}
+
+void guest_fd_table_restore(GuestFdTable *table, GuestFdTable *saved) {
+    guest_fd_table_close_all(table);
+    for (int fd = guest_fd_next(saved, 0); fd >= 0; fd = guest_fd_next(saved, fd + 1)) {
+        table->entries[fd] = saved->entries[fd];
+        saved->entries[fd] = (GuestFdEntry){0};
+    }
+    memcpy(table->used_bitmap, saved->used_bitmap, sizeof(table->used_bitmap));
+    memset(saved->used_bitmap, 0, sizeof(saved->used_bitmap));
+    table->soft_limit = saved->soft_limit;
+    table->posix_lock_pid = saved->posix_lock_pid;
+    table->epolls = saved->epolls;
+    table->on_file_destroy = saved->on_file_destroy;
+}
+
+void guest_fd_close_on_exec(GuestFdTable *table) {
+    for (unsigned word = 0; word < GUEST_FD_BITMAP_WORDS; ++word) {
+        uint64_t bits = table->used_bitmap[word];
+        while (bits) {
+            unsigned bit = (unsigned)__builtin_ctzll(bits);
+            bits &= bits - 1;
+            int fd = (int)(word * 64u + bit);
+            if (table->entries[fd].flags & GUEST_FD_CLOEXEC)
+                guest_fd_close(table, fd);
+        }
+    }
+}
+
+int guest_fd_get_flags(const GuestFdTable *table, int fd) {
+    if (!guest_fd_file(table, fd)) return -LINUX_EBADF;
+    return (int)table->entries[fd].flags;
+}
+
+int guest_fd_set_flags(GuestFdTable *table, int fd, unsigned flags) {
+    if (!guest_fd_file(table, fd)) return -LINUX_EBADF;
+    table->entries[fd].flags = flags & GUEST_FD_CLOEXEC;
+    return 0;
+}
+
+int guest_fd_dup(GuestFdTable *table, int fd, int first, unsigned flags) {
+    if (!guest_fd_file(table, fd)) return -LINUX_EBADF;
+    if (first < 0 || first >= effective_limit(table)) return -LINUX_EINVAL;
+    int target = find_free(table, first);
+    return target < 0 ? target : install(table, target, guest_fd_acquire(table, fd), flags);
+}
+
+int guest_fd_dup_exact(GuestFdTable *table, int fd, int target, unsigned flags) {
+    if (!guest_fd_file(table, fd) || target < 0 || target >= effective_limit(table)) return -LINUX_EBADF;
+    if (fd == target || (flags & ~GUEST_FD_CLOEXEC)) return -LINUX_EINVAL;
+    return install(table, target, guest_fd_acquire(table, fd), flags);
+}

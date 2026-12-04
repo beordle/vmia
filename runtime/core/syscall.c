@@ -1,20 +1,20 @@
 #include "guest.h"
 #include "abi_wire.h"
-#include "clock.h"
+#include "core/task/clock.h"
 #include "errno_map.h"
-#include "futex.h"
-#include "instance.h"
+#include "core/event/futex.h"
+#include "core/instance/instance.h"
 #include "net/identity.h"
-#include "sys_cred.h"
-#include "sys_file.h"
+#include "core/task/sys_cred.h"
+#include "core/fd/sys_file.h"
 #include "sys_misc.h"
-#include "sys_process.h"
-#include "sys_task.h"
-#include "sys_signal.h"
-#include "signalfd.h"
+#include "core/task/sys_process.h"
+#include "core/task/sys_task.h"
+#include "core/task/sys_signal.h"
+#include "core/task/signalfd.h"
 #include "syscall_table.h"
-#include "vfork.h"
-#include "task.h"
+#include "core/task/vfork.h"
+#include "core/task/task.h"
 
 #include <stdatomic.h>
 #include <stdio.h>
@@ -38,7 +38,7 @@ int64_t linux_clock_operation(const GuestMemory *memory, GuestOperation op, cons
     int error = sample(clock, op == GUEST_CLOCK_GETRES, value);
     if (error) return error;
     if (op == GUEST_CLOCK_GETTIME && kernel_clock_is_monotonic(clock) && kernel_clock_offset_ns()) {
-        // The host sampled its own clock; the guest's runs ahead of it by the offset (core/clock.h).
+        // The host sampled its own clock; the guest's runs ahead of it by the offset (core/task/clock.h).
         int64_t ns = value[0] * 1000000000 + value[1] + kernel_clock_offset_ns();
         value[0] = ns / 1000000000;
         value[1] = ns % 1000000000;
@@ -65,6 +65,13 @@ static int64_t operate(KernelTask *task, const GuestHost *host, GuestOperation o
     if (host->kernel_files && kernel_files_handles(op))
         return kernel_files_operation(host->kernel_files, memory, op, args);
     return host->operation ? host->operation(task, op, args) : -LINUX_ENOSYS;
+}
+
+static int64_t memfd_create(KernelTask *task, const GuestHost *host, const uint64_t args[6]) {
+    Instance *instance = task->process->instance;
+    if (instance && instance->tmpfs_rights_views && host->files && !host->native_memfd)
+        return kernel_tmpfs_memfd_create(instance, host->files, task->process->memory, args[0], (uint32_t)args[1]);
+    return operate(task, host, GUEST_MEMFD_CREATE, args);
 }
 
 // ioctl: the file's, but for the requests of the test-only operation (GUEST_TEST_IOCTL_*) where
@@ -95,7 +102,7 @@ static int64_t xattr(KernelTask *task, const GuestHost *host, uint64_t index, co
 }
 
 // setpgid, getpgid, getsid and setsid (`op`, with Linux's arguments): the process table's
-// (core/sys_process.h); the host's operation for a process without one.
+// (core/task/sys_process.h); the host's operation for a process without one.
 static int64_t job_control(KernelTask *task, const GuestHost *host, GuestOperation op, const uint64_t args[6]) {
     if (!kernel_process_table(task->process)) return operate(task, host, op, args);
     enum GuestJobOperation operation = op == GUEST_SETPGID ? JOB_SET_GROUP
@@ -121,7 +128,7 @@ static int64_t identity(KernelTask *task, const GuestHost *host, GuestOperation 
     }
 }
 
-// futex: core/'s, for the PI commands of a process whose PI futexes it keeps (core/sys_process.h);
+// futex: core/'s, for the PI commands of a process whose PI futexes it keeps (core/task/sys_process.h);
 // the host's operation otherwise.
 static int64_t futex_guest(KernelTask *task, const GuestHost *host, const uint64_t args[6]) {
     if (kernel_futex_words(task->process) && kernel_futex_is_pi(args[1])) return kernel_futex_pi_call(task, args);
@@ -205,7 +212,7 @@ static int64_t read_write(KernelTask *task, const GuestHost *host,
     GuestFileDescription *file = guest_fd_acquire(host->files, fd);
     GuestFdResource resource = *guest_file_resource(file);
     int64_t result = host->kernel_files
-        ? kernel_files_transfer(host->kernel_files, memory, resource, &(GuestIOVec){address, count}, 1, writing)
+        ? kernel_files_transfer(host->kernel_files, memory, resource, &(GuestIOVec){address, count}, 1, writing, 1)
         : host->rw(resource, address, count, writing);
     guest_file_release(file);
     return result;
@@ -260,7 +267,7 @@ static int64_t io_vectors(KernelTask *task, const GuestHost *host, const uint64_
     GuestFileDescription *file = guest_fd_acquire(host->files, fd);
     GuestFdResource resource = *guest_file_resource(file);
     int64_t result = offset >= 0 ? kernel_files_transfer_at(memory, resource, vectors, count, writing, offset)
-                     : host->kernel_files ? kernel_files_transfer(host->kernel_files, memory, resource, vectors, count, writing)
+                     : host->kernel_files ? kernel_files_transfer(host->kernel_files, memory, resource, vectors, count, writing, 0)
                                           : transfer(resource, vectors, count);
     guest_file_release(file);
     return result;
@@ -859,7 +866,7 @@ static GuestSyscallResult dispatch_aarch64(KernelTask *task, const GuestHost *ho
     case 286: return (GuestSyscallResult){.value = io_vectors_at(task, host, args, 0, 1)};
     case 287: return (GuestSyscallResult){.value = io_vectors_at(task, host, args, 1, 1)};
     case 278: return (GuestSyscallResult){.value = operate(task, host, GUEST_GETRANDOM, args)};
-    case 279: return (GuestSyscallResult){.value = operate(task, host, GUEST_MEMFD_CREATE, args)};
+    case 279: return (GuestSyscallResult){.value = memfd_create(task, host, args)};
     case 291: return (GuestSyscallResult){.value = operate(task, host, GUEST_STATX, args)};
     case 439: return (GuestSyscallResult){.value = operate(task, host, GUEST_ACCESSAT, args)};
     case 452: return (GuestSyscallResult){.value = operate(task, host, GUEST_FCHMODAT, args)};
@@ -1119,7 +1126,7 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task, const GuestHost *hos
     case 302: return (GuestSyscallResult){.value = prlimit_guest(task, host, args)};
     case 316: return (GuestSyscallResult){.value = operate(task, host, GUEST_RENAMEAT, args)};
     case 318: return (GuestSyscallResult){.value = operate(task, host, GUEST_GETRANDOM, args)};
-    case 319: return (GuestSyscallResult){.value = operate(task, host, GUEST_MEMFD_CREATE, args)};
+    case 319: return (GuestSyscallResult){.value = memfd_create(task, host, args)};
     case 327: return (GuestSyscallResult){.value = io_vectors_at(task, host, args, 0, 1)};
     case 328: return (GuestSyscallResult){.value = io_vectors_at(task, host, args, 1, 1)};
     case 332: return (GuestSyscallResult){.value = operate(task, host, GUEST_STATX, args)};
@@ -1141,7 +1148,7 @@ typedef GuestSyscallResult (*Dispatch)(KernelTask *task, const GuestHost *host, 
 // A transfer on a descriptor that found it not ready (EAGAIN, or a connect under way): the file's
 // readiness ended, which epoll's edge-triggered watches of host files count on
 // (guest_file_note_drained).
-static void note_drained(const GuestHost *host, GuestMachine machine, const GuestSyscall *call) {
+static void note_drained(KernelTask *task, const GuestHost *host, GuestMachine machine, const GuestSyscall *call) {
     static const char *const reading[] = {"read", "readv", "recvfrom", "recvmsg", "recvmmsg", "accept", "accept4"};
     static const char *const writing[] = {"write", "writev", "sendto", "sendmsg", "sendmmsg", "connect"};
     if (!host->files) return;
@@ -1153,7 +1160,13 @@ static void note_drained(const GuestHost *host, GuestMachine machine, const Gues
         if (!strcmp(name, writing[i])) direction = 1;
     if (direction < 0) return;
     GuestFileDescription *file = guest_fd_file(host->files, (int)(uint32_t)call->args[0]);
-    if (file) guest_file_note_drained(file, direction);
+    if (!file) return;
+    guest_file_note_drained(file, direction);
+    const GuestFdResource *resource = guest_file_resource(file);
+    KernelObjectId id;
+    if (task && task->process && task->process->instance && resource->ops && resource->ops->poll_description &&
+        resource->ops->poll_description(resource->metadata, 0, &id) > 0)
+        kernel_host_ready_drained(task->process->instance, id, direction);
 }
 
 // Runs a system call under the locks its entry in core/syscall_table.c names, and returns with
@@ -1174,7 +1187,7 @@ static GuestSyscallResult run_syscall(KernelTask *task, const GuestHost *host, c
     GuestSyscallResult result = task->exiting ? (GuestSyscallResult){0} : dispatch(task, host, call);
     if (task->exiting && result.exited != GUEST_EXIT_PROCESS)
         result = (GuestSyscallResult){.value = 0, .exited = GUEST_EXIT_THREAD};
-    if (result.value == -LINUX_EAGAIN || result.value == -LINUX_EINPROGRESS) note_drained(host, machine, call);
+    if (result.value == -LINUX_EAGAIN || result.value == -LINUX_EINPROGRESS) note_drained(task, host, machine, call);
     // exit_group: the robust futexes of all its threads go before the host ends them together.
     if (result.exited == GUEST_EXIT_PROCESS) kernel_process_robust_exit(process);
     return result;

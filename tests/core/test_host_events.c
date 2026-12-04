@@ -6,7 +6,7 @@
 #include "errno_map.h"
 #include "host_events.h"
 #include "host_file.h"
-#include "sys_signal.h"
+#include "core/task/sys_signal.h"
 
 #include <fcntl.h>
 #include <pthread.h>

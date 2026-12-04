@@ -1,11 +1,11 @@
-// Signals (core/sys_signal.h): rt_sigaction, rt_sigprocmask, the temporary masks of ppoll and the
+// Signals (core/task/sys_signal.h): rt_sigaction, rt_sigprocmask, the temporary masks of ppoll and the
 // like, what execve and clone do with them, the pending queues, and delivery at the end of a
 // system call through the x86-64 signal frame (abi/x86_64/signal_frame.c) and back.
 
 #include "check.h"
 #include "errno_map.h"
-#include "sys_signal.h"
-#include "sys_task.h"
+#include "core/task/sys_signal.h"
+#include "core/task/sys_task.h"
 #include "abi/guest_abi.h"
 #include "abi/x86_64/context.h"
 

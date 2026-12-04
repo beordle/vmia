@@ -3,7 +3,7 @@
 // keep them current, and the entries translated code calls (arch/aarch64/shadow_emit.h). What the
 // host provides is in AArch64ShadowHost; the engine holds no host system call of its own.
 #include "aarch64.h"
-#include "../../core/sha256.h"
+#include "core/util/sha256.h"
 
 #include <stdatomic.h>
 #include <stdlib.h>

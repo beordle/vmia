@@ -1,4 +1,4 @@
-#include "fd_table.h"
+#include "core/fd/fd_table.h"
 
 #include <assert.h>
 #include <stddef.h>

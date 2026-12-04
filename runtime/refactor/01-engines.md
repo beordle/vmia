@@ -31,7 +31,7 @@
 | 运行静态 PIE | 路径 4：`install_program` → `map_image` → `enter_guest` | `fixed_native_install` 对非固定地址的程序同样装载（`load_interpreter_segments`）；从影子进程 `execve` 出来的静态 PIE 今天已经走这里 | 功能无。性能：真机上影子对原生的耗时**未测** |
 | 带解释器的动态 PIE 用构建期 profile 原地执行（busybox、musl、Node、Python、rg/tmux/vim、bash/curl/zstd） | 路径 1：`rewrite_x18.py` 生成 `*_profile.h`，`install_program` 的 `ELF_RUNTIME_ALPINE` 分支、`install_x18`、`map_library`、`library_mmap`；只在 `build.sh` 给了 Alpine rootfs 时编进去 | 默认构建（不给 rootfs）里这些程序本来就走影子引擎 | 功能无：只是性能优化，且只在专门的 profile 构建里存在。经验：补丁点可以在构建期按文件摘要预先算好，启动时不扫描；影子引擎的 AOT 模式曾是同一思路的通用版本（按内容缓存整份翻译），已退役 |
 | 固定地址 `ET_EXEC` 原地 rebase（`ELFRUN_NATIVE_REBASE=1`，实验） | 路径 3：`core/elf_rebase.c` 规划，`map_image` 打补丁，`replay_rebase_access`、`replay_rebase_pair` 和 `dispatch_fault` 里的分支在故障时重放旧地址的访问 | 固定地址程序默认就走影子引擎：低 4 GiB 窗口加 `fixed_bias`，翻译时改写地址（`redirect_low_window`） | 功能无（环境变量打开的实验路径） |
-| guest 申请可执行映射（`mmap`/`mprotect` 带 `PROT_EXEC`） | 只有匿名内存可以，且要有代码缓存（`can_protect` 里的 `guest_code_available`），区域带 `GUEST_SHADOW_EXEC`，由 `guest_code.c` 在代码缓存里执行；文件映射和镜像内的改动多数返回 `EACCES` | 任意映射都可以：宿主上只读、不可执行（`core/mm.c` 的 `host_access`），翻译时读 | 影子更强 |
+| guest 申请可执行映射（`mmap`/`mprotect` 带 `PROT_EXEC`） | 只有匿名内存可以，且要有代码缓存（`can_protect` 里的 `guest_code_available`），区域带 `GUEST_SHADOW_EXEC`，由 `guest_code.c` 在代码缓存里执行；文件映射和镜像内的改动多数返回 `EACCES` | 任意映射都可以：宿主上只读、不可执行（`core/mm/mm.c` 的 `host_access`），翻译时读 | 影子更强 |
 | guest 生成或修改代码（匿名 RWX 内存，V8、JSC 的常规方式） | `guest_code.c`：每条 guest 指令 8 个字的槽，16 KiB 页的写监视，代码代次；宿主作用域 `guest_code_host_enter/leave/block/unblock` | `fixed_native.c`：16 KiB 页的写监视（`arm_watch`、`handle_write_watch_fault`），可写页翻译时留快照，重译时比对（`aarch64_page_same_source`）；宿主作用域 `fixed_native_host_*`。Bun/JSC 今天就在影子引擎上跑（`tests/elf-runtime/bun_jsc.py`） | 功能无。性能见下文"JIT 改写代码的代价" |
 | **双映射 JIT**：同一个 memfd 映射两次，经 RW 别名写代码、经 RX 别名执行 | `guest_jit.c`：`guest_jit_memfd`、`guest_jit_map` 建两个只读宿主视图加一个 RW 后备映射；guest 对 RW 别名的写在故障里经后备映射重放（`guest_jit_store`、`replay_jit_store`），不解除 16 KiB 保护；执行时按 4 KiB 子页发布带版本的代码槽，正在执行的旧版本被持有直到调用返回（`guest_jit_retain/release`）；`entry.S` 的 veneer 把 `BLR` 改走 `guest_jit_dispatch`。`darwin_guest.c` 里 12 处 `guest_jit_*`/`guest_code_available` 是这条路径的入口（`map_guest`、`change_guest_memory`、`mremap_guest`、`mprotect`、`munmap`、`memfd_create`），`darwin_file.c` 两处（写和 `ftruncate`） | 盘点时**没有**：RX 别名对 guest 不可写，被当成不可变页（按摘要缓存、可以直接回填跳转），写只发生在另一个地址的 RW 别名上，那里没有翻译，也没有写监视，于是继续执行旧翻译。在 Linux x86-64 worker 上实测（影子和 AOT 引擎都是）：同一文件经 RW 写入 `mov eax, 41; ret` 再改成 42，经 RX 调用两次得到 41、41，原生得到 41、42 | **已移植**（见"退役的进度"）：x86-64 引擎和 `fixed_native.c`；Windows ARM64 的 `aarch64_worker.c` 没有。原地路径本身也有限制：只支持一个后备对象、一个 16 KiB 页，只在静态 PIE 上可用 |
 | syscall 入口 | `syscall_entry.c`、`entry.S`：把 `svc #0` 改成跳到每个调用点的跳板，热路径在线程内完成，冷路径和 vDSO 经 `SYSCALL_TRAP`（`brk`）进信号处理函数 | 翻译器把 `svc` 译成调用 `aarch64_shadow_handle_syscall`，不经信号 | 功能无。性能未在真机对比 |
@@ -76,7 +76,7 @@
 | macOS 路径 1（构建期 profile）和路径 3（原地 rebase） | **已删除。** 两者在默认构建里都不存在或不生效，对应的程序默认就走影子引擎；删除只去掉专门的 profile 构建和一个实验环境变量。`rewrite_x18.py`、`core/elf_rebase.c`、`build.sh` 的 rootfs 参数、检查 H 随之删除 |
 | 双映射 JIT 的正确性 | **已移植到影子引擎。** 从共享可执行映射（`GUEST_SHARED`）翻译的代码不算不可变；翻译时把所有可写共享映射在宿主上设成只读，guest 写任一个时（写故障）放开保护并丢弃全部共享代码；任何 guest 内存变化（`ExecHooks.invalidate`）同样丢弃，新的共享映射调用 `exec_invalidate`。没有共享可执行代码的程序不受影响，热路径不变。x86-64：`engine/shadow/x86_64.c` 的 `arm_shared_locked`、`drop_shared_locked`，用例是 `tests/linux/smoke.c` 的 `code-dual-mapped`（经 RW 写入 41、42、43，经 RX 调用三次，影子和 AOT 都通过；改动前得到 41、41、41）。aarch64：`macos/fixed_native.c` 同一方案（"Mirror:" 注释互指），宿主写区间（`host_enter`、`host_unblock`）先放开保护；`darwin_guest.c` 给共享映射加 `GUEST_SHARED`。**只编译过**，`jit_alias_aarch64.S` 的两个用例要在 Apple Silicon 上跑。Windows ARM64 的 `aarch64_worker.c` 没有移植。剩下的差距见 [90-known-defects.md](90-known-defects.md)"原地执行退役之后" |
 | macOS 路径 4（静态 PIE 原地执行）及 `guest_code.c`、`guest_jit.c`、`syscall_entry.c`、`entry.S`、`jit_alias.c`、`code_dispatch.h`、`jit_dispatch.h` | **已删除**（项目负责人的决定）。静态 PIE 和其他程序一样走影子引擎；`macos/worker.c` 只剩启动和 `execve` 时装入影子引擎，`select_engine` 删除。`darwin_guest.c`、`darwin_file.c` 不再有 `guest_code_*`、`guest_jit_*`：可执行映射不再限于匿名内存，`mprotect`、`munmap`、`mremap`、`memfd_create` 不再特殊处理 JIT 后备对象。只测原地路径的用例和断言（`rewrite.jit-alias-macos`、`rewrite.jit-cross-thread-macos` 和 `--jit-probe`、`syscall.veneer-aarch64`、`rewrite.elf-jit-hot-aarch64`，以及读 `elfrun jit`、`elfrun code` 计数的断言）一并删除；`build.sh` 不再有 JIT 探针构建 |
-| 同一处的死代码 | **已删除。** `core/host_hal.h` 的 `HostHal` 和 `windows/win_hal.c` 里没有调用方的函数（`windows_host_hal` 表和它的三个函数、`windows_kernel_fd_iov`、`fcntl`、`ioctl`）；`ExecHooks.translates_all`（每个后端都只从翻译执行，`core/mm.c` 不再看它）；`GUEST_SHADOW_EXEC`；`fixed_native_active`；声明桩里的 `mach_vm_remap` |
+| 同一处的死代码 | **已删除。** `core/host_hal.h` 的 `HostHal` 和 `windows/win_hal.c` 里没有调用方的函数（`windows_host_hal` 表和它的三个函数、`windows_kernel_fd_iov`、`fcntl`、`ioctl`）；`ExecHooks.translates_all`（每个后端都只从翻译执行，`core/mm/mm.c` 不再看它）；`GUEST_SHADOW_EXEC`；`fixed_native_active`；声明桩里的 `mach_vm_remap` |
 
 ## 退役前：macOS 的五条路径和 Windows x64 的两种模式
 
@@ -127,7 +127,7 @@ static EngineKind select_engine(const InputProgram *input, EngineKind current);
 
 **状态：已完成。** 只把直接调用换成间接调用，不改行为。
 
-**接口。** `core/exec_hooks.h`、`core/exec_hooks.c`（清单 `core` 节）：
+**接口。** `core/task/exec_hooks.h`、`core/task/exec_hooks.c`（清单 `core` 节）：
 
 ```c
 typedef struct ExecHooks {

@@ -43,6 +43,7 @@ typedef struct {
     const void *data;
     size_t size;
     void *owned; // freed with the snapshot
+    int (*prepare)(void *out, const void *context, size_t size, uint32_t pid);
 } Part;
 
 struct WindowsSnapshot {
@@ -77,13 +78,20 @@ static int add_part(WindowsSnapshot *snapshot, uint32_t tag, const void *data, s
         snapshot->parts = parts;
         snapshot->capacity = capacity;
     }
-    snapshot->parts[snapshot->count++] = (Part){tag, data, size, owned};
+    snapshot->parts[snapshot->count++] = (Part){.tag = tag, .data = data, .size = size, .owned = owned};
     return 0;
 }
 
 int windows_snapshot_add(WindowsSnapshot *snapshot, uint32_t tag, const void *data, size_t size) {
     if (tag >= 0x10000) return -LINUX_EINVAL;
     return add_part(snapshot, tag, data, size, NULL);
+}
+
+int windows_snapshot_add_prepared(WindowsSnapshot *snapshot, uint32_t tag, const void *context, size_t size,
+                                  int (*prepare)(void *out, const void *context, size_t size, uint32_t pid)) {
+    int error = windows_snapshot_add(snapshot, tag, context, size);
+    if (!error) snapshot->parts[snapshot->count - 1].prepare = prepare;
+    return error;
 }
 
 int windows_snapshot_inherit(WindowsSnapshot *snapshot, void *handle) {
@@ -160,7 +168,7 @@ static int64_t linux_error(DWORD error) {
 }
 
 // Writes the parts into a new inheritable section. NULL on failure, with the error in *error.
-static HANDLE write_section(const WindowsSnapshot *snapshot, int *error) {
+static HANDLE write_section(const WindowsSnapshot *snapshot, unsigned char **mapped, int *error) {
     uint64_t total = sizeof(Header);
     for (size_t index = 0; index < snapshot->count; ++index)
         total += sizeof(PartHeader) + padded(snapshot->parts[index].size);
@@ -185,16 +193,31 @@ static HANDLE write_section(const WindowsSnapshot *snapshot, int *error) {
         const Part *part = &snapshot->parts[index];
         PartHeader written = {.tag = part->tag, .size = part->size};
         memcpy(cursor, &written, sizeof(written));
-        if (part->size) memcpy(cursor + sizeof(written), part->data, part->size);
+        if (part->size && !part->prepare) memcpy(cursor + sizeof(written), part->data, part->size);
         cursor += sizeof(written) + padded(part->size);
     }
-    UnmapViewOfFile(view);
+    *mapped = view;
     return section;
+}
+
+static int prepare_parts(const WindowsSnapshot *snapshot, unsigned char *view, uint32_t pid) {
+    unsigned char *cursor = view + sizeof(Header);
+    for (size_t index = 0; index < snapshot->count; ++index) {
+        const Part *part = &snapshot->parts[index];
+        cursor += sizeof(PartHeader);
+        if (part->prepare) {
+            int error = part->prepare(cursor, part->data, part->size, pid);
+            if (error) return error;
+        }
+        cursor += padded(part->size);
+    }
+    return 0;
 }
 
 int windows_snapshot_spawn(WindowsSnapshot *snapshot, void **process, void **thread, int32_t *pid) {
     int error = 0;
-    HANDLE section = write_section(snapshot, &error);
+    unsigned char *mapped;
+    HANDLE section = write_section(snapshot, &mapped, &error);
     if (!section) return error;
     error = windows_snapshot_inherit(snapshot, section);
     static wchar_t program[MAX_PATH * 4];
@@ -221,8 +244,17 @@ int windows_snapshot_spawn(WindowsSnapshot *snapshot, void **process, void **thr
         DeleteProcThreadAttributeList(attributes);
     }
     free(attributes);
+    if (!error) error = prepare_parts(snapshot, mapped, started.dwProcessId);
+    UnmapViewOfFile(mapped);
     CloseHandle(section);
-    if (error) return error;
+    if (error) {
+        if (started.hProcess) {
+            TerminateProcess(started.hProcess, 125);
+            CloseHandle(started.hThread);
+            CloseHandle(started.hProcess);
+        }
+        return error;
+    }
     *thread = started.hThread;
     *process = started.hProcess;
     *pid = (int32_t)started.dwProcessId;

@@ -5,8 +5,8 @@
 #include "memory.h"
 #include "../../core/errno_map.h"
 #include "../../core/fs/kernfs.h"
-#include "../../core/sys_process.h"
-#include "../../core/task.h"
+#include "core/task/sys_process.h"
+#include "core/task/task.h"
 
 #include <stdio.h>
 #include <stdlib.h>

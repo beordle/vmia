@@ -2,9 +2,9 @@
 
 The Apple Silicon macOS worker runs AArch64 Linux code through its shadow translation engine inside an App Sandbox. It can start freestanding static PIEs and the original BusyBox and musl from the Alpine 3.21.3 AArch64 minirootfs. The launcher holds the selected root directory and serves read-only file operations over an inherited channel. The worker receives read-only file descriptors and serialized directory listings. The signed worker uses ordinary macOS process and memory APIs.
 
-- `core/elf.c` validates the ELF and builds a load plan in guest addresses.
-- `core/syscall.c` dispatches Linux AArch64 and x86-64 syscalls; `core/program.c` builds the guest stack and auxiliary vector.
-- `core/fd_table.c` owns guest descriptor numbers, close-on-exec flags and reference-counted open file descriptions. Each resource provider supplies the operation that releases its backing resource.
+- `core/task/elf.c` validates the ELF and builds a load plan in guest addresses.
+- `core/syscall.c` dispatches Linux AArch64 and x86-64 syscalls; `core/task/program.c` builds the guest stack and auxiliary vector.
+- `core/fd/fd_table.c` owns guest descriptor numbers, close-on-exec flags and reference-counted open file descriptions. Each resource provider supplies the operation that releases its backing resource.
 - The layout (refactor/19-layout.md): `core/` is Linux's semantics, `abi/` the guest ABIs, `arch/` the translators, `engine/shadow/` the shadow engines (`x86_64.c`, `aarch64.c`) with their host primitives behind a table of callbacks, `host/<os>/` everything that depends on a host (`posix/`, `linux/`, `darwin/`, `win32/`), and `worker/` one file per worker build that assembles a guest process. `tools/check_layout.sh` (check A) checks which directory may include which. `sources.txt` lists every compilation unit by section and every program by target.
 - `worker/linux_x86_64.c` with `host/linux/` is the Linux x86-64 worker (below), built by `tools/build_linux.sh`.
 - `host/darwin/` provides the launcher and rootfs broker, worker sandbox, native mapping and code publication, ARM64 trap and resume paths, and the Darwin implementation of guest file and process operations; `worker/darwin_aarch64.c` is the macOS worker.
@@ -12,6 +12,30 @@ The Apple Silicon macOS worker runs AArch64 Linux code through its shadow transl
 - `cli/` is the `vmia` command for macOS: `images.c` (image lookup, import, pull, commit, rootfs packing), `instances.c` (run, exec, ps, stop, rm), `runtime_locate.c` (state directories, locating or building the runtime, the x86-64 CrossOver path), `gui.c` (PTY proxy, display threads, screenshots); `vmia.c` keeps `main`, the usage text and common helpers.
 - `display/` holds the host-side display stack of the `vmia` command: the Wayland compositor (`wayland.c`), the display interface it draws through (`display_hal.h`), and its Cocoa implementation (`display_cocoa.m`). It is not part of any worker.
 - The independent [ELF runtime suite](../tests/elf-runtime/README.md) contains the fixtures and adapters for all backends.
+
+## Native macOS x86-64 worker
+
+`darwin-x86_64` is the macOS x86-64 host platform for Linux x86-64 guests. It shares the Linux ELF planner, initial stack, guest ABI, syscall dispatcher and x86-64 shadow engine with the other x86-64 workers. The Darwin adapter supplies guest mappings, executable code banks, pthread thread state and the host vector-state probe. On Apple Silicon, Rosetta runs the x86-64 worker directly as a macOS process.
+
+```sh
+sh runtime/build_rosetta_macos.sh dist/elfrun-rosetta
+dist/elfrun-rosetta run ./program.elf arg
+ELFRUN_ROOT="$root" dist/elfrun-rosetta run ./busybox cat /input.txt
+
+sh runtime/build_rosetta_macos.sh dist/my-program --embed ./program.elf
+dist/my-program
+dist/my-program embedded arg
+```
+
+The build produces one ad-hoc-signed universal Mach-O. Its arm64 launcher replaces itself with the x86-64 slice of the same file. With `--embed`, the linker stores the uncompressed ELF bytes in `__DATA_CONST,__guest_elf`. The worker reads that mapped section and populates the guest's `PT_LOAD` mappings in memory. Execution requires Rosetta and uses no VM, Docker, or runtime extraction.
+
+The worker starts x86-64 static PIEs with musl or glibc. It shares the Linux heap and memory syscall implementation through a 512 MiB Darwin guest reservation, and supports standard streams, x86 FS/TLS, clocks and entropy. `ELFRUN_ROOT` mounts an existing host directory at guest `/` as read-only through the shared directory filesystem. The code cache uses the shared engine's indirect dispatch and refreshes executable mappings when banks are recycled.
+
+Static PIE avoids Darwin's fixed-address restrictions. ELF interpreters, guest process creation, guest thread creation and signal delivery are outside this worker's current coverage. Run trusted guests with the invoking user's permissions.
+
+Run the native smoke test with `sh tests/elf-runtime/rosetta_smoke.sh`. Set `ELFRUN_ELF_LD` to the path of an ELF-capable LLD if `ld.lld` is outside `PATH`. Pass an x86-64 static PIE build of `tests/elf-runtime/fixtures/rosetta_libc.c` as an argument to also test libc startup, file-backed mmap and the read-only root.
+
+Run `sh tests/elf-runtime/macos_arch_smoke.sh` to test both Linux guest architectures on Apple Silicon in one run.
 
 ## Host-backed Linux ABI
 
@@ -46,7 +70,7 @@ flowchart LR
 
 Changes to trap entry, context switching and code publication belong in the execution backend. Linux register arguments, structures and return values belong in the ABI adapter. The common resource layer owns guest identity and lifetime. A provider receives a validated request and releases its backing object when its open file description dies. gVisor's `FDTable`, `FileDescription`, and address-family providers are concrete examples of these contracts. [gVisor FD table](https://github.com/google/gvisor/blob/5b3efba64e90f2845228f40020347220c527f9e8/pkg/sentry/kernel/fd_table.go) · [gVisor file descriptions](https://github.com/google/gvisor/blob/5b3efba64e90f2845228f40020347220c527f9e8/pkg/sentry/vfs/file_description.go) · [gVisor socket providers](https://github.com/google/gvisor/blob/5b3efba64e90f2845228f40020347220c527f9e8/pkg/sentry/socket/socket.go)
 
-The FD layer uses one `GuestFileDescription` per open. An FD slot contains a reference to it and its own `FD_CLOEXEC` bit. `dup` shares the description and with it the backing offset and status flags. A blocking operation takes a reference before releasing the worker locks. The FD slot can be reused while that operation still owns the original description. `core/file_io.c` stages buffers for native streams and TCP and validates the guest destination again after the locks are restored. The final reference removes epoll interests before closing the backing resource. [Linux close semantics](https://www.man7.org/linux/man-pages/man2/close.2.html) · [Linux epoll identity](https://www.man7.org/linux/man-pages/man7/epoll.7.html)
+The FD layer uses one `GuestFileDescription` per open. An FD slot contains a reference to it and its own `FD_CLOEXEC` bit. `dup` shares the description and with it the backing offset and status flags. A blocking operation takes a reference before releasing the worker locks. The FD slot can be reused while that operation still owns the original description. `core/fd/file_io.c` stages buffers for native streams and TCP and validates the guest destination again after the locks are restored. The final reference removes epoll interests before closing the backing resource. [Linux close semantics](https://www.man7.org/linux/man-pages/man2/close.2.html) · [Linux epoll identity](https://www.man7.org/linux/man-pages/man7/epoll.7.html)
 
 ### Execution engines on macOS
 
@@ -99,9 +123,9 @@ The common ELF builder publishes a versioned RX image through `AT_SYSINFO_EHDR` 
 
 `worker/linux_x86_64.c`, with `host/linux/`, runs x86-64 Linux programs on an x86-64 Linux host, with the shadow engine (`host/linux/engine.h`), which translates guest code block by block into a code bank as the guest first reaches it, and keeps the guest's code and data at the guest's own addresses. Nothing is translated ahead of time and nothing is kept between runs ([refactor/05-engine.md](refactor/05-engine.md), "AOT 退役"). It exists for development and verification, so the regression suite and syscall tests can run in any container and in CI. It is not a product: there is no launcher and no sandbox, and the guest's standard streams and pipes are host descriptors.
 
-The guest's root is the host directory `ELFRUN_ROOT` (default `/`), which its paths, `..` and symbolic links cannot leave (`host/posix/dir_fs.c`). `/proc`, `/dev` and `/sys` are the runtime's own file systems, and every file system call goes through `core/sys_file.c`. Dynamically linked programs run through the interpreter their `PT_INTERP` names, read from that root: the host's own glibc programs with the default root, or an unpacked Alpine minirootfs.
+The guest's root is the host directory `ELFRUN_ROOT` (default `/`), which its paths, `..` and symbolic links cannot leave (`host/posix/dir_fs.c`). `/proc`, `/dev` and `/sys` are the runtime's own file systems, and every file system call goes through `core/fd/sys_file.c`. Dynamically linked programs run through the interpreter their `PT_INTERP` names, read from that root: the host's own glibc programs with the default root, or an unpacked Alpine minirootfs.
 
-Each guest thread is a host thread (`clone` with the flags `pthread_create` passes); its guest tid is the host's. `fork` forks the worker. `vfork` (and `clone(CLONE_VM|CLONE_VFORK)`, as `posix_spawn` uses) runs the child on the parent's thread in the parent's memory until it calls `execve` or exits; only then does the worker fork, and the parent's `vfork` returns. `execve` reads the program through the mount table (`core/sys_exec.c`: execute permission, `#!` scripts as Linux runs them, argv and envp copied out), then the worker unmaps the guest, loads the new image (`host/linux/program.c`) and enters it on the same engine. `wait4` and signals to other processes go to the host. So shells run pipelines and external commands, and Python's `subprocess` and `threading` work. Not yet: guest signal handlers, `execve` from a process with more than one thread, epoll ([known defects](refactor/90-known-defects.md#文件系统和动态链接待办根文件系统之后)).
+Each guest thread is a host thread (`clone` with the flags `pthread_create` passes); its guest tid is the host's. `fork` forks the worker. `vfork` (and `clone(CLONE_VM|CLONE_VFORK)`, as `posix_spawn` uses) runs the child on the parent's thread in the parent's memory until it calls `execve` or exits; only then does the worker fork, and the parent's `vfork` returns. `execve` reads the program through the mount table (`core/task/sys_exec.c`: execute permission, `#!` scripts as Linux runs them, argv and envp copied out), then the worker unmaps the guest, loads the new image (`host/linux/program.c`) and enters it on the same engine. `wait4` and signals to other processes go to the host. So shells run pipelines and external commands, and Python's `subprocess` and `threading` work. Not yet: guest signal handlers, `execve` from a process with more than one thread, epoll ([known defects](refactor/90-known-defects.md#文件系统和动态链接待办根文件系统之后)).
 
 Guest memory lives below the lowest host mapping, so the worker must be a position-independent executable. There is no engine that runs guest instructions directly on the host CPU: it would see them unfiltered, so it could enforce no instruction policy and stop at no safe point. Translation costs nothing measurable on straight-line code. Indirect jumps, calls through pointers and returns check the block their site last went to, then the engine's table, inline and without switching stacks or saving RFLAGS; they remain 1.5 to 2 times slower than on the host ([measurements](refactor/05-engine.md), [what is left](refactor/90-known-defects.md#引擎待办)).
 
@@ -201,7 +225,7 @@ python3 tests/elf-runtime/suite.py --backend macos-runtime --control-dir work \
 
 ### Linux FD events
 
-`core/fd_events.h` defines the host operations for epoll and eventfd. The common syscall adapter marshals Linux event records for AArch64 and x86-64. Registrations use the guest FD number and borrow the open file description. Its final release removes the associated registrations. A new registration receives a different token so queued events for an old registration cannot be delivered to a reused FD.
+`core/fd/fd_events.h` defines the host operations for epoll and eventfd. The common syscall adapter marshals Linux event records for AArch64 and x86-64. Registrations use the guest FD number and borrow the open file description. Its final release removes the associated registrations. A new registration receives a different token so queued events for an old registration cannot be delivered to a reused FD.
 
 On macOS, kqueue watches pipe endpoints and the readiness notifications for eventfd counters. On Windows, condition variables wake eventfd waiters and `PeekNamedPipe` supplies pipe read readiness. Both hosts support level-triggered waits with a null signal mask. A blocking wait leases the queue, releases worker locks and revalidates the guest output buffer after reacquiring them. Linux runs the same regression source against its own syscalls.
 
@@ -209,7 +233,7 @@ An inherited Windows output pipe can retain its blocking host transport when the
 
 ### Host TCP
 
-The worker maps Linux IPv4 and IPv6 TCP sockets onto native sockets. `core/socket.c` translates Linux addresses, the supported socket options and errors. Sockets share the guest FD table's open descriptions and close-on-exec handling. Blocking calls retain the socket and stage guest buffers while the worker releases its locks. The socket joins the same `epoll` queue as pipes and eventfd. macOS uses kqueue filters, and Windows polls socket readiness with `WSAPoll` in its existing timed wait. [Microsoft WSAPoll documentation](https://learn.microsoft.com/en-us/windows/win32/api/winsock2/nf-winsock2-wsapoll)
+The worker maps Linux IPv4 and IPv6 TCP sockets onto native sockets. `core/net/socket.c` translates Linux addresses, the supported socket options and errors. Sockets share the guest FD table's open descriptions and close-on-exec handling. Blocking calls retain the socket and stage guest buffers while the worker releases its locks. The socket joins the same `epoll` queue as pipes and eventfd. macOS uses kqueue filters, and Windows polls socket readiness with `WSAPoll` in its existing timed wait. [Microsoft WSAPoll documentation](https://learn.microsoft.com/en-us/windows/win32/api/winsock2/nf-winsock2-wsapoll)
 
 Build the macOS worker with `ELFRUN_BUILD_NETWORK=1` to sign it with both client and server network entitlements. On Windows, pass `--network` to `elfrun run`. The native Windows AppContainer applies its own loopback policy. The compatibility test uses the engine binary under CrossOver. [Apple's App Sandbox network entitlements](https://developer.apple.com/documentation/xcode/configuring-the-macos-app-sandbox) · [Windows loopback policy](https://learn.microsoft.com/en-us/windows/apps/develop/networking/sockets)
 

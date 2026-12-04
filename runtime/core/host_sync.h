@@ -29,7 +29,7 @@
 
 #include <stdint.h>
 
-#include "clock.h"
+#include "core/task/clock.h"
 #include "host_sync_host.h"
 
 // A mutex that passes itself to its waiters in turn where the host can, so that a thread that
@@ -49,6 +49,6 @@ int kernel_cond_wait(KernelCond *c, KernelMutex *m);
 int kernel_cond_wait_ns(KernelCond *c, KernelMutex *m, int64_t timeout_ns);
 
 // host_sync.c also provides the host's clocks, host_clock_monotonic_ns and host_clock_realtime_ns
-// (core/clock.h), from which core/clock.c makes the guest's.
+// (core/task/clock.h), from which core/task/clock.c makes the guest's.
 
 #endif

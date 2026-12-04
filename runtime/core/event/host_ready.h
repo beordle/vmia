@@ -1,0 +1,56 @@
+#ifndef ELF_RUNTIME_CORE_HOST_READY_H
+#define ELF_RUNTIME_CORE_HOST_READY_H
+
+#include "core/event/wake.h"
+
+struct Instance;
+
+enum {
+    KERNEL_HOST_READY_FILE, KERNEL_HOST_READY_PIPE_WRITER, KERNEL_HOST_READY_LISTENER,
+    KERNEL_HOST_READY_STREAM, KERNEL_HOST_READY_DATAGRAM,
+};
+typedef uint32_t (*KernelHostReadyPoll)(uintptr_t native, unsigned kind);
+
+// Shared readiness is keyed by the open description's generation. A watch does not hold the
+// description open. All records below are protected by the shared event table's lock.
+typedef struct {
+    uint64_t sampled;
+    uint32_t generation;
+    uint32_t watchers;
+    uint32_t mask;
+    uint32_t synthetic;
+    uint32_t read_generation, write_generation;
+} KernelHostReady;
+
+typedef struct KernelHostReadyLocal {
+    struct Instance *instance;
+    KernelMutex lock;
+    KernelHostReadyPoll poll;
+    struct KernelHostReadySource *sources;
+} KernelHostReadyLocal;
+
+// A weak, local observation of a native handle. The wrapper removes it before closing the
+// handle, and the relay does not open handles or retain guest FD references.
+typedef struct KernelHostReadySource {
+    KernelHostReadyLocal *local;
+    struct KernelHostReadySource *next, *previous;
+    KernelObjectId id;
+    uintptr_t native;
+    unsigned kind;
+} KernelHostReadySource;
+
+void kernel_host_ready_init(KernelHostReadyLocal *local, struct Instance *instance);
+void kernel_host_ready_set_poll(KernelHostReadyLocal *local, KernelHostReadyPoll poll);
+void kernel_host_ready_forked(KernelHostReadyLocal *local);
+void kernel_host_ready_resume(KernelHostReadyLocal *local);
+void kernel_host_ready_register(struct Instance *instance, KernelHostReadySource *source, KernelObjectId id,
+                                uintptr_t native, unsigned kind);
+struct Instance *kernel_host_ready_unregister(KernelHostReadySource *source);
+void kernel_host_ready_replace(KernelHostReadySource *source, uintptr_t native);
+void kernel_host_ready_refresh(const KernelHostReadySource *source);
+int kernel_host_ready_sample(void *context);
+void kernel_host_ready_drained(struct Instance *instance, KernelObjectId id, int writing);
+// Readability produced by core alongside a native queue, such as a synthetic UDP datagram.
+void kernel_host_ready_input(struct Instance *instance, KernelObjectId id, int readable);
+
+#endif

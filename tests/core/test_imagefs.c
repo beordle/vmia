@@ -3,10 +3,10 @@
 
 #include "check.h"
 #include "errno_map.h"
-#include "fs.h"
+#include "core/fd/files.h"
 #include "fs/imagefs.h"
 #include "fs/kernfs.h"
-#include "sys_file.h"
+#include "core/fd/sys_file.h"
 
 #include <stdlib.h>
 #include <string.h>

@@ -1,4 +1,4 @@
-// The vDSO's clocks (core/vdso.h): clock_gettime, gettimeofday, time and clock_getres answered
+// The vDSO's clocks (core/task/vdso.h): clock_gettime, gettimeofday, time and clock_getres answered
 // from the time data page agree with the system calls, never step back, and fall back for what
 // the page does not serve. With the argument "fast", also that they did not make a system call:
 // a call through the vDSO costs well under one through the kernel.

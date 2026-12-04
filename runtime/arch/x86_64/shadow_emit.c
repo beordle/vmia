@@ -90,18 +90,23 @@ static void emit_load_mem_disp8(X86Emit *e, unsigned dst, unsigned base, int8_t 
     eb(e, (uint8_t)disp8);
 }
 
-// Emit: mov reg, gs:[X86_THREAD_BLOCK_SELF]; mov reg, [reg + X86_THREAD_BLOCK_STATE]
-// Going through the self pointer also works under CrossOver/Wine on macOS, where gs:[0x30] holds
-// the TEB in dynamically allocated JIT pages while a direct gs:[0x28] is only patched in PE .text.
-static void emit_load_teb_state(X86Emit *e, unsigned reg) {
-    // mov reg, gs:[X86_THREAD_BLOCK_SELF]
+#ifdef __APPLE__
+uint32_t x86_darwin_state_offset;
+#endif
+
+// Load the thread state from Darwin pthread TSD or the self-referencing host thread block.
+static void emit_load_thread_state(X86Emit *e, unsigned reg) {
     eb(e, 0x65u);                     // GS prefix
     eb(e, 0x48u | ((reg >> 3) << 2)); // REX.W | REX.R
     eb(e, 0x8bu);
     eb(e, 0x04u | ((reg & 7u) << 3)); // mod=00, rm=4 (SIB)
     eb(e, 0x25u);                     // SIB disp32
+#ifdef __APPLE__
+    eu32(e, x86_darwin_state_offset);
+#else
     eu32(e, X86_THREAD_BLOCK_SELF);
     emit_load_mem_disp8(e, reg, reg, X86_THREAD_BLOCK_STATE);
+#endif
 }
 
 static void emit_store_mem_disp8(X86Emit *e, unsigned base, int8_t disp8, unsigned src) {
@@ -296,7 +301,7 @@ static void emit_indirect_jump(X86Emit *e, int rcx_staged) {
 
     // Miss: the dispatcher's entry contract (rdx = state, scratch0/1 = guest rax/rdx, the guest's
     // RSP).
-    emit_load_teb_state(e, 2);
+    emit_load_thread_state(e, 2);
     emit_load_rsp(e, 1, stage_slot(e, STAGE_RAX));
     emit_store_mem_disp8(e, 2, X86_SCRATCH0, 1);
     emit_load_rsp(e, 1, stage_slot(e, STAGE_RDX));
@@ -363,11 +368,31 @@ static void emit_exit_handover(X86Emit *e) {
     int32_t lowering = e->frames_on_stack ? 136 : 0;
     emit_move_rsp(e, -lowering);
     emit_store_rsp(e, 2, lowering - 136);
-    emit_load_teb_state(e, 2);
+    emit_load_thread_state(e, 2);
     emit_store_mem_disp8(e, 2, X86_SCRATCH0, 0);
     emit_load_rsp(e, 0, lowering - 136);
     emit_store_mem_disp8(e, 2, X86_SCRATCH1, 0);
     emit_move_rsp(e, lowering);
+}
+
+// At a block entry the guest's registers are complete. Poll without changing RFLAGS or writing
+// within the red zone. On a request the dispatcher resumes at this RIP and takes the safe point
+// on its own stack before reentering the block.
+static void emit_safe_point_poll(X86Emit *e, uint64_t guest_rip) {
+    enum { RCX_SPILL = 136 };
+    emit_move_rsp(e, -RCX_SPILL);
+    emit_store_rsp(e, 1, 0);
+    emit_load_thread_state(e, 1);
+    eb(e, 0x8bu); eb(e, 0x89u); eu32(e, X86_SAFE_POINT); // mov ecx, [rcx + X86_SAFE_POINT]
+    size_t clear = emit_jrcxz(e);
+    emit_load_rsp(e, 1, 0);
+    emit_move_rsp(e, RCX_SPILL);
+    emit_exit_handover(e);
+    emit_movabs(e, 0, guest_rip);
+    emit_jmp_abs_via_disp_tramp(e, e->indirect_tramp);
+    patch_rel8(e, clear);
+    emit_load_rsp(e, 1, 0);
+    emit_move_rsp(e, RCX_SPILL);
 }
 
 static void emit_direct_exit_stub(X86Emit *e, DirectExit ex) {
@@ -539,7 +564,7 @@ static Scratch emit_scratch_save(X86Emit *e, const X86Decoded *d, unsigned tmp, 
     emit_move_rsp(e, -(bytes - s.below));
     emit_store_rsp(e, tmp, -s.below);
     if (tmp2 >= 0) emit_store_rsp(e, (unsigned)tmp2, 8 - s.below);
-    if (s.in_state || want_state) emit_load_teb_state(e, tmp);
+    if (s.in_state || want_state) emit_load_thread_state(e, tmp);
     if (s.in_state) {
         // pop qword ptr [tmp + X86_STAGE + 8 * i]: each value from RSP into the thread state.
         for (int i = 0; i < (tmp2 >= 0 ? 2 : 1); ++i) {
@@ -556,7 +581,7 @@ static Scratch emit_scratch_save(X86Emit *e, const X86Decoded *d, unsigned tmp, 
 static void emit_scratch_restore2(X86Emit *e, const Scratch *s) {
     unsigned tmp2 = (unsigned)s->tmp2;
     if (s->in_state) {
-        emit_load_teb_state(e, tmp2);
+        emit_load_thread_state(e, tmp2);
         emit_mem_disp32(e, 0x8bu, tmp2, tmp2, X86_STAGE + 8);
     } else {
         emit_load_rsp(e, tmp2, 8 - s->below);
@@ -566,7 +591,7 @@ static void emit_scratch_restore2(X86Emit *e, const Scratch *s) {
 // After the instruction, which moved RSP by `rsp_moved` (a push or pop).
 static void emit_scratch_restore(X86Emit *e, const Scratch *s, int32_t rsp_moved) {
     if (s->in_state) {
-        emit_load_teb_state(e, s->tmp);
+        emit_load_thread_state(e, s->tmp);
         emit_mem_disp32(e, 0x8bu, s->tmp, s->tmp, X86_STAGE);
     } else {
         emit_load_rsp(e, s->tmp, -s->below - rsp_moved);
@@ -575,7 +600,7 @@ static void emit_scratch_restore(X86Emit *e, const Scratch *s, int32_t rsp_moved
 }
 
 // Rewrites an instruction whose memory operand has an fs prefix to address the guest's fs base,
-// which the thread state holds (gs:[X86_THREAD_BLOCK_SELF]), without touching RFLAGS or the
+// from the thread state, without touching RFLAGS or the
 // guest's red zone: a scratch register (emit_scratch_save) takes fs base + base (or + the
 // RIP-relative address), and the instruction runs with it as its base. This works the same for
 // every encoding, EVEX's compressed displacement and VSIB's vector index included, since only the
@@ -588,7 +613,7 @@ static void emit_fs_rewritten(X86Emit *e, const unsigned char *raw, const X86Dec
         unsigned dst = modrm_reg(d);
         int32_t disp32;
         memcpy(&disp32, raw + d->disp_pos, 4);
-        emit_load_teb_state(e, dst);
+        emit_load_thread_state(e, dst);
         emit_load_mem_disp8(e, dst, dst, X86_FS_BASE);
         // mov dst, [dst + disp32]
         eb(e, 0x48u | ((dst >> 3) << 2) | (dst >> 3));
@@ -810,6 +835,7 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
     _Static_assert(X86_BLOCK_HEADER_BYTES == 16, "block header");
     eu64(&e, x86_table_key(req->guest_rip));
     eu64(&e, req->shadow_base + X86_BLOCK_HEADER_BYTES);
+    if (req->poll_safe_points) emit_safe_point_poll(&e, req->guest_rip);
     size_t boundary_count = 0;
 
     DirectExit exits[X86_MAX_BLOCK_EXITS];

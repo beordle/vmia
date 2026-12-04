@@ -5,8 +5,8 @@
 // pipe, so a child process can inherit either end and its I/O can be interrupted.
 
 #include "../../core/guest.h"
-#include "../../core/snapshot.h"
-#include "../../core/waiter.h"
+#include "core/snapshot/snapshot.h"
+#include "core/event/waiter.h"
 
 // The read end in fds[0], the write end in fds[1]. `flags` takes O_NONBLOCK and O_CLOEXEC; their
 // transfers drop the locks through `block`. 0 or a negative Linux errno.

@@ -11,7 +11,7 @@ const char *fixed_native_install(GuestMemory *memory, const ElfImage *program, c
                                  const char *path, size_t argc, char **argv, size_t envc, char **envp,
                                  GuestAddress *sp, GuestAddress *entry);
 
-// Runs the guest; registers this backend's ExecHooks (core/exec_hooks.h).
+// Runs the guest; registers this backend's ExecHooks (core/task/exec_hooks.h).
 int fixed_native_run(GuestMemory *memory, GuestAddress sp, GuestAddress entry,
                      pthread_mutex_t *lock, int diagnostic_fd, int trace);
 

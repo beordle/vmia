@@ -1,8 +1,8 @@
 #include "program.h"
 #include "../../core/errno_map.h"
-#include "../../core/mm.h"
-#include "../../core/sys_file.h"
-#include "../../core/vdso.h"
+#include "core/mm/mm.h"
+#include "core/fd/sys_file.h"
+#include "core/task/vdso.h"
 
 #include <string.h>
 #include <sys/mman.h>
@@ -80,7 +80,7 @@ int linux_program_install(LinuxAddressSpace *space, LinuxPreparedProgram *prepar
                           LinuxProgram *out) {
     KernelProgram *program = &prepared->program;
     KernelExec *exec = &program->exec;
-    // The layout every worker uses (core/mm.h), in its order: the stack at the top of the arena, a
+    // The layout every worker uses (core/mm/mm.h), in its order: the stack at the top of the arena, a
     // position-independent program at MM_ARENA_PROGRAMS with the heap (brk) growing above it, the
     // interpreter and the vDSO top-down below the stack.
     int64_t stack = linux_memory_map_stack(space, MM_STACK_BYTES);

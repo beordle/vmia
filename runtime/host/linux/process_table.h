@@ -1,0 +1,23 @@
+#ifndef ELF_RUNTIME_HOST_LINUX_PROCESS_TABLE_H
+#define ELF_RUNTIME_HOST_LINUX_PROCESS_TABLE_H
+
+#include "core/instance/process_table.h"
+
+#include <stdint.h>
+#include <sys/types.h>
+
+struct Instance;
+struct KernelFiles;
+
+typedef struct {
+    struct Instance *instance;
+    int64_t (*blocking_syscall)(struct KernelTask *task, long number, const uint64_t args[6]);
+} LinuxProcessHost;
+
+extern const KernelProcessTableHost linux_process_table_host;
+
+// Starts the host child and publishes its host PID before the reaper can report it.
+pid_t linux_process_fork(LinuxProcessHost *process_host, struct KernelFiles *files, struct KernelTask *task,
+                         int32_t pid);
+
+#endif

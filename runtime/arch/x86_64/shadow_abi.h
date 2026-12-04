@@ -13,6 +13,12 @@
 #define X86_THREAD_BLOCK_STATE 0x28
 #define X86_THREAD_BLOCK_SELF 0x30
 
+#if defined(__APPLE__) && !defined(__ASSEMBLER__)
+#include <stdint.h>
+// Byte offset of the pthread TSD slot that holds X86ThreadState on Darwin.
+extern uint32_t x86_darwin_state_offset;
+#endif
+
 // The host's C calling convention, for the assembly that calls into the engine: argument
 // registers and the stack space a callee may use above the return address.
 #if defined(_WIN32)
@@ -69,9 +75,9 @@
 #define X86_SAVED_R14 160
 #define X86_SAVED_R15 168
 #define X86_SAVED_RFLAGS 176
-// The guest's x87, SSE, AVX and AVX-512 state, saved with XSAVEOPT while the engine's C code runs
-// (which may use any of it): the components in the requested-feature mask (edx:eax for XSAVE),
-// stored in the buffer from its first 64-byte aligned byte.
+// The guest's x87, SSE, AVX and AVX-512 state, saved while the engine's C code runs:
+// the components in the requested-feature mask (edx:eax for XSAVE), stored in the buffer
+// from its first 64-byte aligned byte.
 #define X86_XSAVE_MASK 184
 #define X86_XSAVE_BUFFER 200
 #define X86_XSAVE_BYTES 3072
@@ -82,6 +88,8 @@
 #define X86_RUNNING 3340
 // Two slots for guest registers translated code keeps aside (X86ThreadState.stage).
 #define X86_STAGE 3344
+// Whether to save vector state with XSAVEOPT instead of XSAVE.
+#define X86_USE_XSAVEOPT 3428
 
 #define X86_TABLE_EMPTY_KEY 1
 

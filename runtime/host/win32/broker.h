@@ -1,7 +1,7 @@
 #ifndef ELF_RUNTIME_WINDOWS_BROKER_H
 #define ELF_RUNTIME_WINDOWS_BROKER_H
 
-// The Windows instance broker (refactor/13-broker.md, core/broker.h): the launcher, which makes
+// The Windows instance broker (refactor/13-broker.md, core/instance/broker.h): the launcher, which makes
 // the instance and stays for as long as its first worker runs. Its members are the processes of
 // a job object with kill-on-close, which the first worker is put in before it runs and every
 // process a member starts is in too: the host attests membership, and the broker's end ends them
@@ -16,7 +16,7 @@
 // The broker runs outside the members' AppContainer, and makes the names of what the members
 // share by name in the AppContainer's namespace (windows_objects_set_namespace).
 
-#include "../../core/instance.h"
+#include "core/instance/instance.h"
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -44,11 +44,15 @@ int windows_broker_join(const char *name);
 // The pipe's name, for a fork child (host/win32/fork.h).
 const char *windows_broker_joined(void);
 
-// Instance.import_handle, .hold_handle, .fetch_handle and .release_handle (core/instance.h) for a
+// Instance.import_handle, .hold_handle, .fetch_handle and .release_handle (core/instance/instance.h) for a
 // worker.
 int windows_broker_import(Instance *instance, int32_t from, int64_t handle, int64_t *out);
 int windows_broker_hold(Instance *instance, int64_t handle, int64_t *id);
 int windows_broker_fetch(Instance *instance, int64_t id, int release, int64_t *out);
 int windows_broker_release(Instance *instance, int64_t id);
+int windows_broker_pin_socket(Instance *instance, KernelObjectId description, uintptr_t socket);
+int windows_broker_export_socket(Instance *instance, KernelObjectId description, uintptr_t socket);
+int windows_broker_fetch_socket(Instance *instance, KernelObjectId description, uintptr_t *socket);
+void windows_broker_reap_sockets(Instance *instance);
 
 #endif

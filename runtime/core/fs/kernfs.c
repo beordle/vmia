@@ -4,8 +4,8 @@
 #include "kernfs.h"
 #include "../abi_wire.h"
 #include "../errno_map.h"
-#include "../fd_events.h"
-#include "../snapshot.h"
+#include "core/fd/fd_events.h"
+#include "core/snapshot/snapshot.h"
 
 #include <stdio.h>
 #include <stdlib.h>

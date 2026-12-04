@@ -4,11 +4,11 @@
 #include <pthread.h>
 #include <stdatomic.h>
 #include "../../core/guest.h"
-#include "../../core/program.h"
-#include "../../core/task.h"
+#include "core/task/program.h"
+#include "core/task/task.h"
 
 extern const GuestHost darwin_guest_host;
-// Replaces the running program with `program`, prepared (core/program.h); returns 0, or a negative
+// Replaces the running program with `program`, prepared (core/task/program.h); returns 0, or a negative
 // Linux errno while the old program is still there. The caller keeps `program`.
 typedef int (*DarwinGuestExec)(KernelProgram *program);
 
@@ -34,13 +34,13 @@ typedef struct {
     void (*interrupt)(void *context);
 } DarwinSignalEngine;
 
-// The guest process this worker runs (core/task.h), set up by darwin_guest_init: its descriptors
+// The guest process this worker runs (core/task/task.h), set up by darwin_guest_init: its descriptors
 // start with the worker's standard streams, and its files are on the mount table (darwin_file.h,
 // proxy_fs.h), whose host directories the launcher on `broker` holds (-1: the guest has none).
 KernelProcess *darwin_guest_process(void);
 int darwin_guest_init(GuestMemory *memory, int broker, int in_instance, DarwinGuestExec exec,
                       pthread_mutex_t *process_lock);
-// The process's first program, prepared (core/program.h): argv[0] through the mount table, or the
+// The process's first program, prepared (core/task/program.h): argv[0] through the mount table, or the
 // host file `elf` the worker was handed open when it is not -1, which this takes. Returns 0 or a
 // negative Linux errno; the caller releases `program` either way.
 int darwin_guest_first_program(int elf, size_t argc, char *const argv[], size_t envc, char *const envp[],
@@ -70,6 +70,7 @@ void darwin_guest_kick(DarwinGuestThread *thread);
 
 void darwin_guest_image(uint64_t base, size_t size, uint64_t brk);
 void darwin_guest_on_exec(void);
+void darwin_guest_on_exit(int status);
 // A signal's number on the other system, or 0 where it has none.
 int darwin_linux_to_darwin_sig(int lsig);
 int darwin_darwin_to_linux_sig(int dsig);

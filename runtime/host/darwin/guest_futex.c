@@ -1,6 +1,6 @@
 #include "guest_futex.h"
-#include "../../core/exec_hooks.h"
-#include "../../core/futex.h"
+#include "core/task/exec_hooks.h"
+#include "core/event/futex.h"
 
 static KernelFutexTable darwin_futex_table;
 static pthread_once_t darwin_futex_once = PTHREAD_ONCE_INIT;
@@ -29,9 +29,9 @@ static void lock_process_lock(void *ctx) {
     exec_host_unblock();
 }
 
-int darwin_futex_wake(uint64_t address, int count, uint32_t mask) {
+int darwin_futex_wake_word(const GuestMemory *memory, uint64_t address, int count) {
     ensure_initialized();
-    return kernel_futex_wake(&darwin_futex_table, address, count, mask);
+    return kernel_futex_wake_word(&darwin_futex_table, memory, address, count);
 }
 
 void darwin_futex_interrupt_all(void) {

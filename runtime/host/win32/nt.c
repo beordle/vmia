@@ -2,11 +2,11 @@
 
 #include "nt.h"
 #include "../../core/abi_wire.h"
-#include "../../core/cred.h"
+#include "core/task/cred.h"
 #include "../../core/errno_map.h"
-#include "../../core/fs.h"
-#include "../../core/namecodec.h"
-#include "../../core/owner.h"
+#include "core/fs/fs.h"
+#include "core/fs/namecodec.h"
+#include "core/fd/owner.h"
 
 #include <string.h>
 
@@ -96,7 +96,7 @@ NtStatus nt_open(HANDLE root, const wchar_t *name, size_t length, ACCESS_MASK ac
                  ULONG disposition, ULONG options, HANDLE *out) {
     if (!resolved()) return STATUS_UNAVAILABLE_;
     NtUnicodeString string = {(USHORT)(length * sizeof(wchar_t)), (USHORT)(length * sizeof(wchar_t)), (PWSTR)name};
-    // No OBJ_CASE_INSENSITIVE: encoded names (core/namecodec.h) match exactly.
+    // No OBJ_CASE_INSENSITIVE: encoded names (core/fs/namecodec.h) match exactly.
     NtObjectAttributes object = {.Length = sizeof(object), .RootDirectory = root, .ObjectName = &string};
     NtIoStatusBlock status;
     return ntdll.create(out, access | SYNCHRONIZE, &object, &status, NULL, attributes,
@@ -205,7 +205,7 @@ static LARGE_INTEGER host_time(KernelTimespec time) {
 
 // ---- Owners -------------------------------------------------------------------------------------
 //
-// A file's guest owner, group and mode are its VMIA.OWNER extended attribute (core/owner.h), with
+// A file's guest owner, group and mode are its VMIA.OWNER extended attribute (core/fd/owner.h), with
 // the full mode, since the host keeps none. FILE_FULL_EA_INFORMATION and FILE_GET_EA_INFORMATION:
 enum { EA_NAME_LENGTH = sizeof(KERNEL_OWNER_EA) - 1, EA_HEADER = 8 };
 
@@ -348,7 +348,7 @@ int nt_stat(HANDLE handle, DWORD type, KernelStat *out) {
     out->ctime = unix_time(stat.changed.QuadPart ? stat.changed : stat.written);
     out->btime = unix_time(stat.created);
     out->has_btime = 1;
-    // The owner record through core's cache (core/owner.h), by the file's identity and ChangeTime,
+    // The owner record through core's cache (core/fd/owner.h), by the file's identity and ChangeTime,
     // which NtSetEaFile moves; a file system without a change time (FAT) is read every time.
     kernel_owner_resolve(out, stat.changed.QuadPart != 0, read_owner, handle);
     return 0;

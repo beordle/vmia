@@ -1,18 +1,18 @@
 #ifndef ELF_RUNTIME_HOST_POSIX_HOST_FILE_H
 #define ELF_RUNTIME_HOST_POSIX_HOST_FILE_H
 
-// An open file, directory or stream of a POSIX host as a guest open file (core/fd_table.h): a
+// An open file, directory or stream of a POSIX host as a guest open file (core/fd/fd_table.h): a
 // GuestFdResource of kind GUEST_FILE_NATIVE whose handle is the host descriptor, which is what a
 // host maps or polls, and whose KernelFileOps do everything else core/ asks of it.
 //
 // Calls that can wait in the host (read and write of streams, fsync) drop the process locks
 // through the KernelBlockHooks the file was opened with.
 
-#include "../../core/fd_events.h"
-#include "../../core/fd_table.h"
-#include "../../core/fs.h"
-#include "../../core/snapshot.h"
-#include "../../core/waiter.h"
+#include "core/fd/fd_events.h"
+#include "core/fd/fd_table.h"
+#include "core/fs/fs.h"
+#include "core/snapshot/snapshot.h"
+#include "core/event/waiter.h"
 
 #include <sys/stat.h>
 #include <sys/statvfs.h>
@@ -20,7 +20,7 @@
 
 extern const KernelFileOps host_file_ops;
 
-// How a restore makes the host files no mount names again (core/snapshot.h): the worker's standard
+// How a restore makes the host files no mount names again (core/snapshot/snapshot.h): the worker's standard
 // streams (KERNEL_SNAPSHOT_FILE_HOST_STREAM: the restoring worker's) and pipes, with what they held
 // (KERNEL_SNAPSHOT_FILE_HOST_PIPE; Linux hosts only take snapshots of a pipe that holds bytes).
 // For KernelSnapshotRestore.host_kinds; they open files with KernelSnapshotRestore.block.
@@ -35,7 +35,7 @@ int host_file_open(int fd, const void *owner, const KernelBlockHooks *block, Gue
 const void *host_file_owner(const GuestFdResource *resource);
 int host_file_fd(const GuestFdResource *resource);
 
-// What an exec record's descriptors (core/exec_record.h) need of host files: the descriptor, which
+// What an exec record's descriptors (core/task/exec_record.h) need of host files: the descriptor, which
 // travels in SCM_RIGHTS (as many as one message takes beside a reply socket: host/posix/ipc.h),
 // and the owner, by the prefix of the mount that is its file system (the
 // new worker has the same mounts). A file whose file system is no mount of the process's stays.
@@ -47,7 +47,7 @@ extern const struct KernelHandoffFiles host_file_handoff;
 // guest gave the file.
 void host_stat_to_kernel(const struct stat *host, KernelStat *out);
 
-// Owners the guest gave host files (core/owner.h), which a file records in an extended attribute:
+// Owners the guest gave host files (core/fd/owner.h), which a file records in an extended attribute:
 // for the file `name` in directory `dir` (not following a symbolic link with `nofollow`), or for
 // the open file `dir` itself with name ".".
 //   host_owner_apply_at: what *status, the host's stat of the file, says once its record applies.

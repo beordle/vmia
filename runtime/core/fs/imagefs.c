@@ -13,10 +13,10 @@
 #include "imagefs.h"
 #include "kernfs.h"
 #include "../abi_wire.h"
-#include "../dcache.h"
+#include "core/fs/dcache.h"
 #include "../errno_map.h"
-#include "../fd_events.h"
-#include "../sha256.h"
+#include "core/fd/fd_events.h"
+#include "core/util/sha256.h"
 
 #include <stdio.h>
 #include <stdlib.h>

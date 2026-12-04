@@ -2,7 +2,7 @@
 #define ELF_RUNTIME_WINDOWS_IMAGE_H
 
 // A Windows worker's process image, whatever its guest architecture: the ELF files of its program
-// and their interpreter (core/program.h), the libraries its dynamic loader maps whole, its vDSO
+// and their interpreter (core/task/program.h), the libraries its dynamic loader maps whole, its vDSO
 // and its anonymous and shared memory (host/win32/memory.h), all of it described by one GuestMemory;
 // and the file mappings the guest asks for. What differs between workers is a WindowsLoader.
 //
@@ -15,10 +15,10 @@
 #include "worker.h"
 #include "../../abi/guest_abi.h"
 #include "../../abi/cpu_model.h"
-#include "../../core/fs.h"
+#include "core/fd/files.h"
 #include "../../core/guest.h"
-#include "../../core/program.h"
-#include "../../core/task.h"
+#include "core/task/program.h"
+#include "core/task/task.h"
 #include "../../core/fs/builtin.h"
 
 #include <stddef.h>
@@ -27,14 +27,14 @@
 typedef struct WindowsAllocation WindowsAllocation;
 
 // How a worker loads ELF files and builds the vDSO. Its engine translates all guest code
-// (core/exec_hooks.h): guest pages are host data, writable or read-only, never host-executable.
+// (core/task/exec_hooks.h): guest pages are host data, writable or read-only, never host-executable.
 // The hooks may be NULL.
 typedef struct {
     GuestMachine machine;
     // What the guest is shown of its CPU (abi/cpu_model.h), in its auxiliary vector. NULL: its
     // architecture's default baseline.
     const GuestCpuModel *cpu;
-    // The instruction the vDSO enters the kernel with (core/vdso.h).
+    // The instruction the vDSO enters the kernel with (core/task/vdso.h).
     uint32_t vdso_trap;
     // Reserves (MEM_RESERVE) `size` bytes for a fixed-address image (ET_EXEC) whose first page is
     // guest address `low`: returns where that page is on the host, or NULL when the image cannot
@@ -42,7 +42,7 @@ typedef struct {
     // GuestMemory.fixed_backing maps and which the image only decommits when it goes. Without the
     // hook a fixed image is reserved at its own address.
     unsigned char *(*place_fixed)(uint64_t low, size_t size);
-    // Fills in a new vDSO page (core/vdso.h), such as its clock, before it gets its protection.
+    // Fills in a new vDSO page (core/task/vdso.h), such as its clock, before it gets its protection.
     void (*prepare_vdso)(void *page, size_t size);
 } WindowsLoader;
 

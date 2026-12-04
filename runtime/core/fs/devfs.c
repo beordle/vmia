@@ -4,9 +4,9 @@
 #include "kernfs.h"
 #include "../abi_wire.h"
 #include "../errno_map.h"
-#include "../fd_events.h"
-#include "../sys_process.h"
-#include "../task.h"
+#include "core/fd/fd_events.h"
+#include "core/task/sys_process.h"
+#include "core/task/task.h"
 #include "fuse/dev.h"
 
 #include <stdlib.h>

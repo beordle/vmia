@@ -1,0 +1,181 @@
+#include "instance_shared.h"
+#include "darwin_guest.h"
+#include "instance_jobs.h"
+#include "../posix/ipc.h"
+#include "core/errno_map.h"
+#include "core/host_memory.h"
+
+#include <errno.h>
+#include <os/os_sync_wait_on_address.h>
+#include <sched.h>
+#include <signal.h>
+#include <stdlib.h>
+#include <time.h>
+#include <unistd.h>
+
+// The broker channel is inherited by fork, and each call has its own reply socket.
+static int broker_channel;
+static uint32_t death_epoch;
+
+static int member_job(unsigned operation, pid_t target, JobReply *reply) {
+    int file = -1;
+    int error = instance_job_call(broker_channel, (JobRequest){.operation = operation, .target = target},
+                                  -1, reply, &file);
+    if (file >= 0) close(file);
+    return error;
+}
+
+static int handle_call(unsigned operation, int64_t handle, int flag, int argument,
+                       KernelBrokerReply *reply, int *file) {
+    KernelBrokerRequest request = kernel_broker_request(operation, getpid(), handle);
+    request.reserved = flag;
+    if (ipc_call(broker_channel, &request, sizeof(request), argument, reply, sizeof(*reply), file))
+        return -linux_errno_from_posix(errno);
+    return reply->error;
+}
+
+static int hold_handle(Instance *instance, int64_t handle, int64_t *id) {
+    (void)instance;
+    KernelBrokerReply reply;
+    int file = -1;
+    int error = handle_call(KERNEL_BROKER_HOLD, handle, 0, (int)handle, &reply, &file);
+    if (file >= 0) close(file);
+    if (!error) *id = reply.handle;
+    return error;
+}
+
+static int fetch_handle(Instance *instance, int64_t id, int release, int64_t *out) {
+    (void)instance;
+    KernelBrokerReply reply;
+    int file = -1;
+    int error = handle_call(KERNEL_BROKER_FETCH, id, release ? KERNEL_BROKER_FETCH_RELEASE : 0, -1, &reply, &file);
+    if (error && file >= 0) close(file);
+    if (error) return error;
+    if (file < 0) return -LINUX_EIO;
+    *out = file;
+    return 0;
+}
+
+static int release_handle(Instance *instance, int64_t id) {
+    (void)instance;
+    KernelBrokerReply reply;
+    int file = -1;
+    int error = handle_call(KERNEL_BROKER_RELEASE, id, 0, -1, &reply, &file);
+    if (file >= 0) close(file);
+    return error;
+}
+
+static void yield(void) { sched_yield(); }
+
+static int alive(void *context, int64_t host) {
+    (void)context;
+    if (host == getpid()) return 1;
+    JobReply reply;
+    int error = member_job(JOB_INSTANCE_MEMBER, (pid_t)host, &reply);
+    if (!error || error == ESRCH) return !error;
+    return !kill((pid_t)host, 0) || errno != ESRCH;
+}
+
+// Deaths are attested by the supervisor's private kqueue. The sandboxed relay
+// applies them to shared state; the supervisor never follows data from that mapping.
+static int collect_dead_members(void *context) {
+    KernelLocalInstance *local = context;
+    JobReply reply;
+    if (!member_job(JOB_INSTANCE_DEATH_EPOCH, 0, &reply) && (uint32_t)reply.value != death_epoch) {
+        int32_t ids[32], after = 0;
+        int count;
+        int retry = 0;
+        while ((count = kernel_ptable_list(&local->processes, after, 0, ids, 32)) > 0) {
+            for (int i = 0; i < count; ++i) {
+                if (ids[i] == local->processes.self) continue;
+                JobReply member;
+                int error = member_job(JOB_INSTANCE_MEMBER, ids[i], &member);
+                if (error == ESRCH) darwin_instance_shared_reaped(local, ids[i], 0);
+                else if (error) retry = 1;
+            }
+            after = ids[count - 1];
+        }
+        if (!retry) death_epoch = (uint32_t)reply.value;
+    }
+    return 250;
+}
+
+static void wait_word(void *context, _Atomic uint32_t *word, uint32_t seen, int timeout_ms) {
+    (void)context;
+    if (!timeout_ms || atomic_load(word) != seen) return;
+    if (__builtin_available(macOS 14.4, *)) {
+        if (timeout_ms < 0)
+            os_sync_wait_on_address(word, seen, sizeof(*word), OS_SYNC_WAIT_ON_ADDRESS_SHARED);
+        else
+            os_sync_wait_on_address_with_timeout(word, seen, sizeof(*word), OS_SYNC_WAIT_ON_ADDRESS_SHARED,
+                                                OS_CLOCK_MACH_ABSOLUTE_TIME, (uint64_t)timeout_ms * 1000000);
+    } else {
+        nanosleep(&(struct timespec){.tv_nsec = 1000000}, NULL);
+    }
+}
+
+static void wake_word(void *context, int64_t host, _Atomic uint32_t *word) {
+    (void)context;
+    (void)host;
+    if (__builtin_available(macOS 14.4, *))
+        os_sync_wake_by_address_all(word, sizeof(*word), OS_SYNC_WAKE_BY_ADDRESS_SHARED);
+}
+
+typedef struct { void (*run)(void *); void *argument; } Relay;
+
+static void *run_relay(void *argument) {
+    Relay relay = *(Relay *)argument;
+    free(argument);
+    relay.run(relay.argument);
+    return NULL;
+}
+
+static int relay_thread(void *context, void (*run)(void *), void *argument) {
+    (void)context;
+    Relay *relay = malloc(sizeof(*relay));
+    if (!relay) return -LINUX_ENOMEM;
+    *relay = (Relay){run, argument};
+    pthread_t thread;
+    int error = darwin_guest_create_host_thread(&thread, run_relay, relay);
+    if (error) free(relay);
+    else pthread_detach(thread);
+    return -linux_errno_from_posix(error);
+}
+
+static const KernelWakeHost wake_host = {.wait = wait_word, .wake = wake_word, .thread = relay_thread};
+static const KernelProcessTableHost process_host = {.yield = yield, .alive = alive};
+
+int darwin_instance_shared_attach(KernelLocalInstance *local, int broker) {
+    JobReply reply;
+    int file = -1;
+    int error = instance_job_call(broker, (JobRequest){.operation = JOB_INSTANCE_SHARE}, -1, &reply, &file);
+    if (error || file < 0) return error ? -linux_errno_from_posix(error) : -LINUX_EIO;
+    KernelInstanceShared *shared = host_memory_map(file, sizeof(*shared));
+    close(file);
+    if (!shared) return -LINUX_ENOMEM;
+    broker_channel = broker;
+    error = kernel_local_instance_init(local, shared, 0, &process_host, &wake_host, NULL);
+    if (error) {
+        host_memory_unmap(shared, sizeof(*shared));
+        return error;
+    }
+    pid_t pid = getpid();
+    error = kernel_ptable_add_process(&local->processes, pid, 0, 17, pid, 0, NULL);
+    if (error < 0) {
+        kernel_local_instance_destroy(local);
+        host_memory_unmap(shared, sizeof(*shared));
+        return error;
+    }
+    local->processes.self = pid;
+    local->instance.hold_handle = hold_handle;
+    local->instance.fetch_handle = fetch_handle;
+    local->instance.release_handle = release_handle;
+    kernel_wake_set_service(&local->wake, &shared->events.changed, collect_dead_members, local);
+    return 0;
+}
+
+void darwin_instance_shared_reaped(KernelLocalInstance *local, int32_t pid, int status) {
+    if (!local->shared) return;
+    int32_t reaped = kernel_instance_process_gone(&local->instance, pid, status, 0, 0);
+    if (reaped > 0) kernel_ptable_discard(&local->processes, reaped);
+}

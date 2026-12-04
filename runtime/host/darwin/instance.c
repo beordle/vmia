@@ -240,7 +240,7 @@ int instance_serve(const char *worker, const char *rootfs, const char *home, con
     if (rootfs_init(&root, rootfs, home, 1)) return failure("open instance mounts", errno);
     LocalNamespace local;
     int broker[2] = {-1, -1}, control = -1, stop = -1;
-    InstanceJobs jobs = {.events = -1};
+    InstanceJobs jobs = {.events = -1, .shared_fd = -1};
     int local_ready = !local_namespace_init(&local);
     int error = local_ready ? 0 : errno;
     if (!error) {

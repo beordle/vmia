@@ -1,0 +1,230 @@
+#ifndef ELF_RUNTIME_MM_H
+#define ELF_RUNTIME_MM_H
+
+#include "core/guest.h"
+#include "core/instance/object.h"
+
+enum {
+    LINUX_MAP_ANONYMOUS     = 0x20u,
+    LINUX_MREMAP_MAYMOVE   = 1u,
+    LINUX_MREMAP_FIXED     = 2u,
+    LINUX_MREMAP_DONTUNMAP = 4u,
+};
+
+// Locate the region covering `addr`. Returns 1 and writes *out_index if found.
+int mm_find_region(const GuestMemory *memory, uint64_t addr, size_t *out_index);
+
+// Returns 1 iff [start, start + size) does not overlap any tracked region or guest stack.
+int mm_range_free(const GuestMemory *memory, uint64_t start, uint64_t size);
+
+// Convert GUEST_READ|GUEST_WRITE|GUEST_EXEC to Linux PROT_READ|PROT_WRITE|PROT_EXEC.
+unsigned mm_linux_prot_from_perms(unsigned perms);
+
+// Validate mremap(2) arguments against GuestMemory and compute page-aligned sizes
+// and base permissions. Returns 0 on success or a negative Linux errno. For hosts that move
+// memory themselves (macOS); hosts on MmSpace use mm_remap, which checks the same arguments.
+int mm_validate_mremap(const GuestMemory *memory,
+                       uint64_t old_addr, uint64_t old_size, uint64_t new_size,
+                       uint64_t flags, uint64_t new_addr,
+                       uint64_t *aligned_old, uint64_t *aligned_new,
+                       unsigned *out_perms);
+
+// Copy up to `bytes` from readable pages of [src_guest, src_guest+bytes) into `dst_host`.
+// Unreadable (PROT_NONE) sub-ranges are left zeroed.
+void mm_copy_readable(const GuestMemory *memory, void *dst_host, uint64_t src_guest, uint64_t bytes);
+
+// Region bookkeeping for hosts that map guest memory at guest addresses. The host changes its
+// own mappings first and then records the result. Ranges are page aligned. Each call returns 0,
+// or a negative Linux errno with the region list unchanged: -LINUX_EINVAL for an empty or
+// wrapping range, -LINUX_ENOMEM when the list cannot grow. The guest stack
+// (GuestMemory.stack) is not part of the list and is never changed.
+//
+// After each call the list is sorted by address and adjacent regions with the same permissions
+// are one region, as Linux merges adjacent compatible mappings: a range lies in one region
+// exactly when Linux would see one mapping there.
+//
+// mm_record_map: [start, start + size) now holds one mapping with `permissions`; whatever the
+// list had there is replaced.
+int mm_record_map(GuestMemory *memory, uint64_t start, uint64_t size, unsigned permissions);
+// The same for a shared mapping of object `object` (GuestRegion.object) from `offset` on, which
+// this process holds (kernel_object_get): the list keeps the hold.
+int mm_record_map_object(GuestMemory *memory, uint64_t start, uint64_t size, unsigned permissions,
+                         KernelObjectId object, uint64_t offset);
+// mm_record_unmap: nothing is mapped in [start, start + size) any more.
+// Each call lets go of the objects (core/instance/object.h) that no region names any more.
+int mm_record_unmap(GuestMemory *memory, uint64_t start, uint64_t size);
+// mm_record_protect: the tracked bytes of [start, start + size) now have the access bits
+// `access` (GUEST_READ | GUEST_WRITE | GUEST_EXEC); each region keeps its other flags.
+int mm_record_protect(GuestMemory *memory, uint64_t start, uint64_t size, unsigned access);
+
+// The highest address A in [low, high - size] such that [A, A + size) is free and A is a
+// multiple of the page size, or 0 when there is none. low (nonzero), high and size are page
+// aligned. Free is as the layout below sees it: a shared mapping takes the whole granules it
+// touches.
+uint64_t mm_find_free(const GuestMemory *memory, uint64_t low, uint64_t high, uint64_t size);
+
+// ---- The guest address layout --------------------------------------------------------------------
+//
+// Guest addresses are host addresses on every host: a guest mapping is a host mapping at the same
+// address. A snapshot of a process can then be restored, on this host or on another, only where
+// every mapping can go back to its own address, so where guest memory goes is core's rule, the
+// same for workers that exchange snapshots. A host with a reserved guest window can instead
+// place anonymous mappings inside it (MmSpace.use_window_arena).
+//
+// - The arena [MM_ARENA, MM_ARENA_END), 16 TiB to 80 TiB, holds guest memory only, in every
+//   worker. Windows leaves this part of the address space to programs that ask for it; the Linux
+//   worker is a PIE, which Linux loads at two thirds of the 47-bit space (0x555555554000, plus up
+//   to 1 TiB of randomization) with its brk heap right after it, and its libraries, thread stacks
+//   and other mappings lie higher still (worker/linux_x86_64.c); macOS keeps its own memory low and its
+//   nano malloc zone at 96 TiB.
+// - What the guest leaves to the kernel goes in the arena, top-down from its end, in the order it
+//   is asked for: the stack, then whatever the loader places without an address of its own (the
+//   interpreter, the vDSO), then mmap without MAP_FIXED, and mremap's moves. A hint is taken
+//   when its range is free and in the arena. MAP_32BIT memory goes below 2 GiB instead, where the
+//   worker's window has room for it (Linux; none on Windows).
+// - A position-independent program goes at MM_ARENA_PROGRAMS, when that is free; its heap (brk)
+//   grows from its end.
+// - What has an address of its own keeps it: a fixed-address program (ET_EXEC) and MAP_FIXED,
+//   inside the worker's window (MmSpace), which may reach below the arena.
+// - The loader's mappings start on a granule (MM_GRANULE, Windows' allocation granularity), where
+//   Windows can reserve memory. A shared mapping takes the whole granules it touches: Windows maps
+//   shared memory as section views, which start on a granule at a file offset that is a multiple
+//   of one, and own every granule they touch. One the kernel places starts as far into its first
+//   granule as its file offset is into one (0 for anonymous memory), so that the view can begin
+//   at the granule with the file's granule; one that mremap moves keeps its place in its granule.
+//   No other mapping is placed in the granules a shared one touches.
+//
+// A loader therefore maps the stack (MM_STACK_BYTES) first, then the program, its interpreter and
+// the vDSO, all through mm_place or mm_place_with.
+#define MM_ARENA UINT64_C(0x100000000000)
+#define MM_ARENA_PROGRAMS UINT64_C(0x400000000000)
+#define MM_ARENA_END UINT64_C(0x500000000000)
+#define MM_GRANULE UINT64_C(0x10000)
+#define MM_STACK_BYTES (UINT64_C(8) << 20) // the main thread's stack, as Linux's default RLIMIT_STACK
+
+// For loaders that map without an MmSpace (Windows): finds where the layout puts a mapping of
+// `size` bytes that the loader places (`hint`: MM_ARENA_PROGRAMS for the program, 0 for the
+// rest), given what `memory` already holds, and calls `take` there. Where `take` returns
+// -LINUX_EEXIST, the host has memory of its own there, and the next place down is tried. Returns
+// the address, or `take`'s other error, or -LINUX_ENOMEM when the arena has no room.
+typedef int (*MmTake)(void *context, uint64_t start, uint64_t size);
+int64_t mm_place_with(const GuestMemory *memory, uint64_t hint, uint64_t size, MmTake take, void *context);
+
+// ---- The memory system calls ---------------------------------------------------------------------
+//
+// An MmSpace is a guest address space whose mappings the host keeps at the guest's own addresses
+// (through GuestMemory.fixed_backing where it has one), inside the window [low, high), which holds
+// guest memory only and covers the arena. The mm_* functions below implement mmap, munmap,
+// mprotect, mremap, madvise, mincore and brk with Linux's semantics: they check the arguments,
+// choose addresses by the layout above, keep the region list (with the mm_record_* functions
+// above) and tell the execution engine which guest memory changed (exec_hooks.h). The host only
+// changes its own mappings, through MmHost.
+//
+// Callers serialize every change to one space, and keep code that reads GuestMemory without
+// that serialization (another thread translating guest code) out while a change runs.
+
+typedef struct MmSpace MmSpace;
+
+// A file to map. A host maps the handle of a host file (a file descriptor on Linux, a HANDLE on
+// Windows), and copies the bytes of a file it has no handle for (an image file): a private
+// mapping, or a shared one of a file that never changes. The whole file, not the mapped part.
+typedef struct MmSource {
+    int64_t host_file;    // the host's handle, or -1
+    const void *contents; // the file's bytes, or NULL
+    uint64_t length;      // the number of bytes at `contents`
+    // Whether the guest's open file may write the file, for a host whose handle does not say
+    // (Windows): a shared mapping may only ever be writable when it may (else -LINUX_EACCES).
+    int writable;
+    int shared_no_write; // a shared view may never gain write access (e.g. a sealed memfd)
+    // What the file is (core/instance/object.h), for a shared mapping: a tmpfs file, whose bytes are a
+    // memory object (KernelFileOps.memory_object), whose handle is `host_file` and whose size is
+    // `length` (a section on Windows, which a host maps as itself rather than as a file's), or a
+    // host file. A shared mapping's GuestRegion.object is the object of that key. Kind
+    // KERNEL_OBJECT_NONE for a file no other process can share (a copy of its bytes).
+    KernelObjectKey object;
+} MmSource;
+
+enum {
+    MM_REPLACE = 1, // map: guest mappings in the range are replaced, as MAP_FIXED does
+    MM_SHARED = 2,  // map: a shared mapping (MAP_SHARED)
+    MM_KEEP_OLD = 4, // move: the old range stays mapped, with new zero-filled memory (MREMAP_DONTUNMAP)
+};
+
+// The host's side. Ranges are page aligned (GuestMemory.page_size), nonempty and inside the
+// window. `access` is GUEST_READ | GUEST_WRITE | GUEST_EXEC, what the host mapping must allow; a
+// host may allow more where it cannot express exactly that. Each call returns 0 or a negative
+// Linux errno. The region list still describes the memory as it was before the call.
+typedef struct {
+    // Makes [start, start + size) new memory: zero-filled when `source` is NULL, else what the
+    // file holds from `offset` on (zero past its end). Without MM_REPLACE the region list shows
+    // the range free, and the host returns -LINUX_EEXIST when it has memory of its own there that
+    // it must not replace; the caller then tries elsewhere. With MM_REPLACE whatever is mapped
+    // in the range is replaced.
+    int (*map)(const MmSpace *space, uint64_t start, uint64_t size, unsigned access, unsigned flags,
+               const MmSource *source, uint64_t offset);
+    // Nothing is mapped in [start, start + size) afterwards. The range may hold holes.
+    int (*unmap)(const MmSpace *space, uint64_t start, uint64_t size);
+    // The mapped range [start, start + size) allows `access` afterwards; contents stay.
+    int (*protect)(const MmSpace *space, uint64_t start, uint64_t size, unsigned access);
+    // madvise(2) on the mapped range [start, start + size): `advice` is one Linux knows. After
+    // MADV_DONTNEED, MADV_DONTNEED_LOCKED and MADV_FREE private anonymous memory reads as zero.
+    int (*advise)(const MmSpace *space, uint64_t start, uint64_t size, uint64_t advice);
+    // Optional (NULL: the caller maps, copies and unmaps instead, and a shared mapping, which a
+    // copy would not share, cannot grow or move: -LINUX_ENOMEM). Moves the mapping
+    // [old, old + old_size), which is one region, to [to, to + new_size), keeping its contents
+    // and its kind (anonymous, file, shared). `to` == `old` grows it in place, where the region
+    // list shows the tail free. Otherwise [to, to + new_size) does not overlap the old range,
+    // and whatever is mapped there is replaced. With MM_KEEP_OLD the old range stays mapped,
+    // zero-filled.
+    int (*move)(const MmSpace *space, uint64_t old, uint64_t old_size, uint64_t to, uint64_t new_size,
+                unsigned flags);
+    // Optional (NULL: nothing to do). msync(2) on [start, start + size), part of one shared file
+    // mapping: what was written there reaches the file, and with MS_SYNC in `flags` (Linux's
+    // MS_* values) the file's storage, before it returns.
+    int (*sync)(const MmSpace *space, uint64_t start, uint64_t size, uint64_t flags);
+} MmHost;
+
+// What the host mapping must allow for a region's `permissions`. The engine runs guest code only
+// from its translations, so guest code is data to the host and is never host-executable
+// (exec_hooks.h).
+unsigned mm_host_access(unsigned permissions);
+
+struct MmSpace {
+    GuestMemory *memory;
+    uint64_t low, high;       // the window
+    uint64_t map_32bit_limit; // where MAP_32BIT mappings must end, or 0 when the ABI has no MAP_32BIT
+    // The whole window is a host reservation for the guest, including automatic placements.
+    int use_window_arena;
+    const MmHost *host;
+    void *context;            // the host's
+};
+
+// mmap(2) with Linux's x86-64 argument order. `source` is the file for a mapping without
+// MAP_ANONYMOUS (NULL: -LINUX_EBADF); it is ignored for anonymous ones. Returns the address or a
+// negative Linux errno.
+int64_t mm_map(const MmSpace *space, const uint64_t args[6], const MmSource *source);
+int mm_unmap(const MmSpace *space, uint64_t start, uint64_t length);
+int mm_protect(const MmSpace *space, uint64_t start, uint64_t length, uint64_t protection);
+// mremap(2) with Linux's argument order. Returns the address or a negative Linux errno.
+int64_t mm_remap(const MmSpace *space, const uint64_t args[6]);
+int mm_advise(const MmSpace *space, uint64_t start, uint64_t length, uint64_t advice);
+// msync(2): the arguments as Linux checks them, then MmHost.sync on each shared file mapping in
+// the range.
+int mm_sync(const MmSpace *space, uint64_t start, uint64_t length, uint64_t flags);
+// mincore(2): every mapped page counts as resident.
+int mm_mincore(const MmSpace *space, uint64_t start, uint64_t length, uint64_t vector);
+
+// brk(2): the heap is [start, *brk), anonymous read-write memory that grows and shrinks at its
+// end; `start` is where the program's last segment ends, page aligned, and 0 when the process
+// has no heap. Returns the new break, or the old one when `request` is below `start` or the heap
+// cannot grow there, as Linux does.
+uint64_t mm_brk(const MmSpace *space, uint64_t start, uint64_t *brk, uint64_t request);
+
+// For loaders: maps `size` bytes (page aligned) with `permissions` (GUEST_READ | GUEST_WRITE |
+// GUEST_EXEC, and GUEST_ANONYMOUS for anonymous memory) without replacing anything, and records
+// the region. With `fixed`, exactly at `start`, which must be free and in the window; otherwise
+// where the layout puts what a loader places (mm_place_with, with `start` for the hint). Returns
+// the address or a negative Linux errno.
+int64_t mm_place(const MmSpace *space, uint64_t start, uint64_t size, unsigned permissions, int fixed);
+
+#endif

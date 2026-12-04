@@ -61,7 +61,7 @@ chmod +x "$tmp/zigpkg/ziglang/zig"
 | --- | --- |
 | `core/futex.c:167`、`core/waiter.c:22` | `CLOCK_UPTIME_RAW` 是 macOS 专有 |
 | `core/futex.c:245`、`core/waiter.c:133` | `pthread_cond_timedwait_relative_np` 是 macOS 专有 |
-| `core/socket.c:704` | `getpeereid` 是 BSD 专有 |
+| `core/net/socket.c:704` | `getpeereid` 是 BSD 专有 |
 
 前 4 处在 0.7 修复。`socket.c` 那一处原计划等阶段 6.1 把宿主 socket 调用拆出去，期间脚本把它列为唯一的"已知失败"。Linux x86-64 原地引擎（见 06-hosts.md 6.3）要链接完整的 `core/`，所以提前在 `socket.c` 里加了 `peer_ids`：Linux 用 `SO_PEERCRED`，其他系统用 `getpeereid`。检查 A 不再有已知失败，`tests/core/` 也把 `socket.c` 编进了库；6.1 把 `peer_ids` 移到 `host/posix/host_net.c` 的 `peer_credentials`。
 
@@ -172,8 +172,8 @@ zig 自带的 macOS 头文件不含上面三个 SDK 头文件。**实际做法�
 
 **顺带做的两件事。**
 
-- `guest_memory_prefix`、`guest_copy_string`、`guest_copy_string_vector` 从 `core/linux.c` 移到新文件 `core/guest_memory.c`，只移动不改动。原因：futex、vfs 等模块都要访问 guest 内存，留在 `linux.c` 里会让任何单元测试都把整个 syscall 分发器链接进来。
-- 在 Linux 上用 gcc 编译时暴露了两处被 `(void)` 掩盖的返回值忽略（glibc 的 `warn_unused_result` 不认 `(void)`），都按语义修正而不是压制：`core/sysvipc.c` 新建共享内存段时清零失败，现在回收槽位并返回 `ENOMEM`，不再把含有旧内容的段交出去；`core/wayland.c` 写非阻塞的唤醒管道时，`EAGAIN` 表示已有未读的唤醒，显式处理并加注释。
+- `guest_memory_prefix`、`guest_copy_string`、`guest_copy_string_vector` 从 `core/linux.c` 移到新文件 `core/mm/guest_memory.c`，只移动不改动。原因：futex、vfs 等模块都要访问 guest 内存，留在 `linux.c` 里会让任何单元测试都把整个 syscall 分发器链接进来。
+- 在 Linux 上用 gcc 编译时暴露了两处被 `(void)` 掩盖的返回值忽略（glibc 的 `warn_unused_result` 不认 `(void)`），都按语义修正而不是压制：`core/ipc/sysvipc.c` 新建共享内存段时清零失败，现在回收槽位并返回 `ENOMEM`，不再把含有旧内容的段交出去；`core/wayland.c` 写非阻塞的唤醒管道时，`EAGAIN` 表示已有未读的唤醒，显式处理并加注释。
 
 **完成标准。** 检查 A 在 gcc 和 clang 下只剩 `socket.c` 一个已知失败；`core/waiter.*`、`core/futex.*` 没有 `_WIN32`；`core/signal.*` 剩下的 `_WIN32` 只和 signalfd 通知管道有关；`core/epoll.*` 剩下的只和 WSAPoll 有关。
 
@@ -181,7 +181,7 @@ zig 自带的 macOS 头文件不含上面三个 SDK 头文件。**实际做法�
 
 **状态：已完成。** `tests/core/` 有六组测试：`test_fd_table`（从 `tests/elf-runtime/fixtures/fd_table.c` 迁来，回归套件的 `core.fd-table` 用例改为指向新位置）、`test_pipe`、`test_epoll`（eventfd、边沿和水平触发、超时、`poll`）、`test_futex`、`test_path`（`kernel_vfs_normalize`）、`test_waiter`（直接覆盖 0.7 的宿主同步层）。它们在 gcc、clang、AddressSanitizer 加 UndefinedBehaviorSanitizer、ThreadSanitizer 下都通过。`CFLAGS` 环境变量可以给 `run.sh` 加编译选项。
 
-`core/socket.c`（阶段 6.1 之前编译不过）和 `core/wayland.c`（不是内核代码）不进测试库。
+`core/net/socket.c`（阶段 6.1 之前编译不过）和 `core/wayland.c`（不是内核代码）不进测试库。
 
 **原来的现状描述。** `tests/elf-runtime/fixtures/` 里只有 `fd_table.c` 是直接编译 `core/` 的宿主侧测试；`fd_events.c` 是在 guest 里运行的 ELF，不属于单元测试。
 

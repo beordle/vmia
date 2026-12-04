@@ -1,4 +1,4 @@
-// Guest sockets and the instance's egress handler (core/socket.c, core/net/egress.h): the handler
+// Guest sockets and the instance's egress handler (core/net/socket.c, core/net/egress.h): the handler
 // is asked for destinations that are not local, its refusals are the calls' errors, and the DNS
 // hook's answers are received as datagrams from the name server, or as framed replies on a TCP
 // connection to it (the stream answer path).
@@ -7,10 +7,10 @@
 
 #include "errno_map.h"
 #include "host_events.h"
-#include "instance.h"
+#include "core/instance/instance.h"
 #include "net/egress.h"
-#include "socket.h"
-#include "task.h"
+#include "core/net/socket.h"
+#include "core/task/task.h"
 
 #include <arpa/inet.h>
 #include <string.h>

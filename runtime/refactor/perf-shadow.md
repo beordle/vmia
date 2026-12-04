@@ -179,7 +179,7 @@ aarch64 引擎（macOS 的 `fixed_native.c`、Windows ARM64 的 `aarch64_worker.
 
 一路上找到并去掉的开销（python 热启动，当时的数字）：
 
-- **SHA-256**：缓存键要哈希镜像全部代码，软件实现 117 MB/s；改用 SHA-NI（`core/sha256.c` 按 CPUID 选择）后 16 MB 从 136 ms 降到 11 ms。
+- **SHA-256**：缓存键要哈希镜像全部代码，软件实现 117 MB/s；改用 SHA-NI（`core/util/sha256.c` 按 CPUID 选择）后 16 MB 从 136 ms 降到 11 ms。
 - **条目摘要**：原来每次载入都哈希整个条目（记录加代码）。改为只哈希记录（镜像格式第 4 版），代码由条目只整体写入、按新名替换保证。
 - **失效扫描**：每次 `munmap` 都遍历全部块找要失效的。`invalidate_range_locked` 先看范围里有没有可执行区域（`holds_code`），没有就跳过。python 热启动 425 → 136 ms，shadow 也受益（131 → 90 ms）。
 - **安装开销**：逐块建 `X86Block` 和链接记录，libpython 15.5 万块约 25 ms。改为镜像表按需登记（上文第 3 步剩下的问题 1），安装与镜像大小无关，`metadata_bytes` 4.8 MB → 0.6 MB。

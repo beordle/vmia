@@ -1,10 +1,10 @@
-// The snapshot stream (core/snapshot.h): what a writer puts reads back the same, little-endian
+// The snapshot stream (core/snapshot/snapshot.h): what a writer puts reads back the same, little-endian
 // whatever the host; a reader skips sections it does not know unless they are required, ignores
 // the end of a record or nested record that grew, keeps a section's version, and refuses a stream that is not one, is newer, or is cut short.
 
 #include "check.h"
 #include "errno_map.h"
-#include "snapshot.h"
+#include "core/snapshot/snapshot.h"
 
 #include <stdlib.h>
 #include <string.h>

@@ -3,10 +3,10 @@
 
 // What host/win32/host_file.c and host/win32/dir_fs.c share: the few NT native calls the Win32 API does
 // not offer (opening and renaming relative to a directory handle), resolved once from ntdll; the
-// translation of NTSTATUS to Linux errnos; guest names as host names (core/namecodec.h in UTF-16);
+// translation of NTSTATUS to Linux errnos; guest names as host names (core/fs/namecodec.h in UTF-16);
 // and the attributes of an open handle as Linux reports them.
 
-#include "../../core/owner.h"
+#include "core/fd/owner.h"
 #include "../../core/types.h"
 
 #define WIN32_LEAN_AND_MEAN

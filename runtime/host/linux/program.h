@@ -5,14 +5,14 @@
 // image, its interpreter (PT_INTERP), the vDSO, the main thread's stack with argv, envp and auxv.
 //
 // Two steps, so that execve can fail without changing the process: core prepares the program
-// (core/program.h), install replaces the guest's memory with it.
+// (core/task/program.h), install replaces the guest's memory with it.
 
 #include "engine.h"
 #include "memory.h"
-#include "../../core/program.h"
+#include "core/task/program.h"
 
 typedef struct {
-    KernelProgram program; // prepared by kernel_program_prepare (core/program.h)
+    KernelProgram program; // prepared by kernel_program_prepare (core/task/program.h)
 } LinuxPreparedProgram;
 
 // Maps the prepared program into `space`, which holds no guest mappings, and builds the initial

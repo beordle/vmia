@@ -23,6 +23,7 @@ def main():
     parser.add_argument('--lld', default='ld.lld', help='ELF linker, either ld.lld or rust-lld')
     parser.add_argument('--engine-test', action='store_true',
                         help='also build a separate fixture-only executable for compatibility testing')
+    parser.add_argument('--go-preempt', action='store_true', help='build the Go async-preemption static PIE')
     parser.add_argument('--alpine-rootfs', type=Path,
                         help='an Alpine 3.21.3 x86-64 rootfs: link the musl fixture against its loader')
     parser.add_argument('--nodejs', action='store_true', help='pack the rootfs\'s Node libraries as node-rootfs.bin')
@@ -47,6 +48,11 @@ def main():
                         '-o', str(obj)], check=True)
         subprocess.run([*elf_linker, '-pie', '--no-dynamic-linker', '-z', 'max-page-size=4096',
                         str(obj), '-o', str(elf)], check=True)
+    subprocess.run([args.zig, 'cc', '-target', 'x86_64-linux-musl', '-O2', '-static', '-fPIE', '-pie', '-pthread',
+                    str(fixtures / 'signal_thread.c'), '-o', str(directory / 'signal_thread_x86_64.elf')], check=True)
+    if args.go_preempt:
+        subprocess.run([sys.executable, str(fixtures.parent / 'go_fixtures.py'), str(directory),
+                        '--arch', 'x86_64', '--case', 'app.go-preempt', '--zig', args.zig], check=True)
     if args.alpine_rootfs:
         crt = directory / 'musl_start_x86_64.o'
         obj = directory / 'pthread_tls_musl_x86_64.o'

@@ -1,12 +1,12 @@
-// Instance message channels (core/channel.h): one-way messages and their priorities, calls and
+// Instance message channels (core/instance/channel.h): one-way messages and their priorities, calls and
 // replies between threads, posted messages, the size limit, withdrawal on a signal and INTERRUPT
 // on a received call, abort, the last holder going, slot exhaustion, the payload pool kept apart
 // from the records, and a dead process's holds and calls, with real processes over shared memory.
 
 #include "check.h"
-#include "channel.h"
+#include "core/instance/channel.h"
 #include "errno_map.h"
-#include "process_table.h"
+#include "core/instance/process_table.h"
 
 #include <linux/futex.h>
 #include <pthread.h>
@@ -22,7 +22,7 @@
 
 enum { SIGCHLD_ = 17, SIGKILL_ = 9 };
 
-// <signal.h> is core/signal.h here.
+// <signal.h> is core/task/signal.h here.
 static int host_kill(int64_t pid, int signal) { return (int)syscall(SYS_kill, (pid_t)pid, signal); }
 
 // The host: futex waits that look at `interrupt` every few milliseconds when a task waits (a

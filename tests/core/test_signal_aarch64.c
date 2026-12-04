@@ -3,7 +3,7 @@
 
 #include "check.h"
 #include "errno_map.h"
-#include "sys_signal.h"
+#include "core/task/sys_signal.h"
 #include "abi/guest_abi.h"
 #include "abi/aarch64/context.h"
 

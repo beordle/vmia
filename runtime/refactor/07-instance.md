@@ -16,7 +16,7 @@
 | Unix 域 socket 的路径名字空间 | 实例内全局 | macOS：`macos/local_namespace.c`，同样由代理进程提供（`rootfs_serve` 的参数里带着它） |
 | pid 的分配和可见性 | 实例内全局 | macOS：直接用宿主 pid |
 | 信号的跨进程投递 | 实例内全局 | macOS：宿主 `kill`，外加经 supervisor 的进程组投递 |
-| SysV 消息队列、信号量、共享内存 | 系统级全局 | `core/sysvipc.c`，跨进程是否真的共享待确认（它直接调用 POSIX `mmap` 和 `shm` 接口，Windows 不构建这个文件） |
+| SysV 消息队列、信号量、共享内存 | 系统级全局 | `core/ipc/sysvipc.c`，跨进程是否真的共享待确认（它直接调用 POSIX `mmap` 和 `shm` 接口，Windows 不构建这个文件） |
 | tmpfs 的内容（`/tmp`、`/dev/shm`） | 系统级全局 | 实例级：记录在 `KernelInstanceShared.tmpfs`，字节在 broker 保管的宿主内存对象里（03-files.md"tmpfs"）；每个 worker 都有 `/dev/shm`；macOS 和 Windows ARM64 没有实例共享内存，用进程自己的 |
 | `eventfd`、`timerfd`、`epoll` 实例 | `fork` 后父子共享同一个对象 | 进程内对象，`fork` 后变成两份。`eventfd` 在父子间用作通知时会出错（待确认现在是否有用例覆盖） |
 | `flock` 和 `fcntl` 记录锁 | 系统级全局 | 交给宿主文件锁 |
@@ -92,13 +92,13 @@ typedef enum {
 | `timerfd` | 进程内 | `DESCRIPTION` | 同上。优先级低，`fork` 之后共享 `timerfd` 的程序很少，先在 7.1 的豁免名单里写明 |
 | 内存管道 | `PROCESS` | 保持，但只在 `can_fork` 为假时使用 | `sys_pipe2` 调用 `HostIpc.pipe_create`；Windows 的实现返回内存管道，其他宿主返回宿主管道。这就是决策 D2 的落点 |
 | tmpfs | `PROCESS` | `INSTANCE`（已完成） | 记录在实例共享内存里（`KernelInstanceShared.tmpfs`，`core/fs/tmpfs.h`），文件的字节在宿主内存对象里，由 broker 按 key 保管（13-broker.md"Memory objects"）；`MAP_SHARED` 映射对象本身（03-files.md"tmpfs"） |
-| SysV IPC | 待确认 | `INSTANCE` | 先确认 `core/sysvipc.c` 现在的跨进程行为。段和队列的登记经 `Instance.shared_object`，共享内存的承载用 `HostIpc` |
+| SysV IPC | 待确认 | `INSTANCE` | 先确认 `core/ipc/sysvipc.c` 现在的跨进程行为。段和队列的登记经 `Instance.shared_object`，共享内存的承载用 `HostIpc` |
 
 **完成标准。** 7.1 的测试里豁免名单只剩 `timerfd`（如果决定暂缓）和有明确理由的条目。
 
 ### 7.4 Windows 多进程
 
-Windows x64 的 `fork` 已经实现（影子引擎），不走 `HostProc.fork`，而是快照：父进程把自己写进一个匿名 section（`windows/fork.c`），以 `elfrun --fork SECTION` 启动新的 worker，子进程在同样的地址上重建 guest 内存、寄存器、fd、信号处置和 worker 的记账。guest 内存全部分配在 `windows_guest_alloc` 的专用地址区间里，所以父进程用过的地址在子进程里一定空着。`vfork` 是延后的 `fork`：子进程在父进程的线程上运行，到 `execve` 或退出时才生成真正的进程，系统调用经 `GuestAbi.syscall_restart` 在新进程里重做（`core/vfork.c` 与 Linux 共用）。
+Windows x64 的 `fork` 已经实现（影子引擎），不走 `HostProc.fork`，而是快照：父进程把自己写进一个匿名 section（`windows/fork.c`），以 `elfrun --fork SECTION` 启动新的 worker，子进程在同样的地址上重建 guest 内存、寄存器、fd、信号处置和 worker 的记账。guest 内存全部分配在 `windows_guest_alloc` 的专用地址区间里，所以父进程用过的地址在子进程里一定空着。`vfork` 是延后的 `fork`：子进程在父进程的线程上运行，到 `execve` 或退出时才生成真正的进程，系统调用经 `GuestAbi.syscall_restart` 在新进程里重做（`core/task/vfork.c` 与 Linux 共用）。
 
 还缺的东西：
 
@@ -112,7 +112,7 @@ Windows x64 的 `fork` 已经实现（影子引擎），不走 `HostProc.fork`�
 ### 7.5 The process table
 
 **What.** One table per instance holds every process and thread the guest can name
-(`core/process_table.h`, `core/process_table.c`); `core/sys_process.c` answers the system calls
+(`core/process_table.h`, `core/process_table.c`); `core/task/sys_process.c` answers the system calls
 from it. It replaces the instance's pid counter, `core/job_control.c` (setpgid, setsid and
 terminal job control are operations on the same records now) and `host/posix/host_instance.c`.
 
@@ -176,7 +176,7 @@ non-main thread, the serialized table, taking the lock over from a dead holder, 
 processes over `MAP_SHARED` memory with futex waits.
 
 Futex words that hold tids (PI futexes, robust lists) and terminal job control are the table's
-too, in guest ids (core/sys_process.h, "Futexes whose words hold tids" and "Terminals"): the
+too, in guest ids (core/task/sys_process.h, "Futexes whose words hold tids" and "Terminals"): the
 Linux worker no longer hands them to the host kernel, which would read them as host ids.
 
 A process that SIGKILL or a crash of its worker ends has its robust lists walked by its keeper

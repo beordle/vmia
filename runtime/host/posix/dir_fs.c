@@ -56,7 +56,7 @@ typedef struct {
     // fds[1] is the directory of the last component, which openat2 reached in one call
     // (walk_beneath): the directories between are not on the stack.
     int beneath;
-    KernelWalk steps; // the components and the links followed (core/fs.h)
+    KernelWalk steps; // the components and the links followed (core/fs/fs.h)
 } Walk;
 
 static int walk_top(const Walk *walk) { return walk->fds[walk->depth]; }
@@ -167,7 +167,7 @@ static int walk_lazily(const DirFs *fs, KernelFsNode dir, const char *path, int 
 // ".." stops there) and RESOLVE_BENEATH from a directory below it (an absolute link or a ".."
 // above the start fails with EXDEV, and the walk below takes over); no magic links. The rule that
 // makes one call enough: a path a file system is given never crosses a guest mount (core/ finds
-// the mounts on the way first, core/fs.h), so everything below `dir` is this file system's.
+// the mounts on the way first, core/fd/files.h), so everything below `dir` is this file system's.
 static _Atomic int no_openat2; // this host has none
 
 // openat2 of `path` below `dir`, kept inside the root as the walk below keeps it.
@@ -618,7 +618,7 @@ static void fs_node_release(void *opaque, KernelFsNode node) {
     if ((int)node.handle != ((DirFs *)opaque)->root) close((int)node.handle);
 }
 
-// What core/ may keep of this directory's names (core/dcache.h): what the worker set.
+// What core/ may keep of this directory's names (core/fs/dcache.h): what the worker set.
 static int fs_cache_policy(void *opaque) { return ((const DirFs *)opaque)->cache; }
 
 static int fs_revalidate(void *opaque, KernelFsNode dir, const char *name, const KernelStat *cached) {

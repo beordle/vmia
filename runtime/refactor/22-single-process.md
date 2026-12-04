@@ -28,7 +28,7 @@
 
 ## 1. 今天的模型
 
-一个 guest 进程对应一个 worker 宿主进程；guest 线程对应 worker 里的宿主线程。fork 在 Linux 和 macOS 上是宿主 fork（写时复制）；在 Windows 上是 `spawn_child`：把内存拷进一个 section，`CreateProcessW` 启动新 worker，新 worker 从 section 恢复（20-speculative-fork 第 1 节）。vfork 子进程在父进程的线程上运行（`core/vfork.c`）。
+一个 guest 进程对应一个 worker 宿主进程；guest 线程对应 worker 里的宿主线程。fork 在 Linux 和 macOS 上是宿主 fork（写时复制）；在 Windows 上是 `spawn_child`：把内存拷进一个 section，`CreateProcessW` 启动新 worker，新 worker 从 section 恢复（20-speculative-fork 第 1 节）。vfork 子进程在父进程的线程上运行（`core/task/vfork.c`）。
 
 翻译后的代码用 guest 自己的地址访问 guest 内存，地址空间就是 worker 的地址空间。16-isolation 第 6 节记下了结果：guest 能读写 worker 的数据。今天这个缺口的影响范围是一个 guest 进程和它自己的 worker。到了单进程模型，范围就成了整个实例。
 
@@ -65,11 +65,11 @@
 | `HostThread`（`core/host.h`）：`wait_signal`、`signal_posted`、`interrupt`、`host_call` | 执行上下文 | 睡眠就是宿主线程睡眠 | `host_call` 和 `wait_signal` 正好是 M:N 的让出点、vCPU 的 exit 点；接口不用改，只是实现换掉 |
 | `HostProc`：`route_signal`、`send_signal`、`default_action`、`job_stopped` | 地址空间（进程） | 一个宿主进程就是一个 guest 进程：`default_action` "结束本进程"，`route_signal` 改的是宿主进程的信号处理方式 | `default_action` 要能只结束一个 guest 进程（停它的线程、释放它的窗口）；`route_signal` 要按地址空间分开记录；`send_signal` 的目标要能是"同一宿主进程里的另一个地址空间" |
 | fork 和推测的能力（20-speculative-fork：宿主在 `HostProc` 里声明） | 地址空间 | fork 由 worker 决定怎么做 | 变成地址空间提供者的能力：`cow_fork`（宿主 fork，或 (c) 的页表）、`copy_fork`、`spec_fork`、`in_process_exec`、`confined`、`max_window` |
-| `MmHost`、`MmSpace`（`core/mm.h`） | 地址空间 | 一个宿主进程一个 `MmSpace`；`MM_ARENA` 布局是全局常量 | `MmSpace` 带上基址和上限；`MmHost` 的 map/protect 加上窗口基址（(b)），或改写我们自己的页表（(c)） |
+| `MmHost`、`MmSpace`（`core/mm/mm.h`） | 地址空间 | 一个宿主进程一个 `MmSpace`；`MM_ARENA` 布局是全局常量 | `MmSpace` 带上基址和上限；`MmHost` 的 map/protect 加上窗口基址（(b)），或改写我们自己的页表（(c)） |
 | `GuestMemory.fixed_backing`、`guest_memory_data()`（`core/guest.h`） | 地址空间 | 只有固定地址的 ELF 段经偏移访问 | 已经是一个偏移翻译点。推广成"每个地址空间一个基址"，worker 的 C 代码访问 guest 内存就全部经过它了 |
 | engine 的全局状态（`engine/shadow/x86_64.c` 里的 `static struct {...} engine`：查找表、bank、监视的页） | 两者之间 | 每个宿主进程一份 | 改成每个地址空间一份，线程状态里放指向它的指针。这是 (b) 的主要工作量；(c) 同 ISA 时不需要翻译，自然没有这个问题 |
 | `X86ShadowHost`、线程块（Linux 上 `ARCH_SET_GS`，Windows 上 TEB） | 执行上下文 | GS 基址是线程块 | (b) 的 `prefix` 要把 GS 让出来，线程块改经 FS TLS 找（原型已做，第 5 节） |
-| `KernelTask`、`KernelProcess`（`core/task.h`） | 都不是 | 系统调用逻辑只经 `Host` 表和 `GuestMemory` 碰宿主 | **不用改**。这正是要守住的边界 |
+| `KernelTask`、`KernelProcess`（`core/task/task.h`） | 都不是 | 系统调用逻辑只经 `Host` 表和 `GuestMemory` 碰宿主 | **不用改**。这正是要守住的边界 |
 
 原则：系统调用逻辑（`core/sys_*.c`）只看见 `KernelProcess.host` 和 `GuestMemory`，不知道 guest 进程是不是独占一个宿主进程。宿主适配层保持薄，不复制逻辑：同一个窗口提供者的 C 代码在 Linux 和 Windows 上共用，宿主各自只提供"预留一大片地址""在其中映射"这两个原语（`MmHost` 已经有）。
 
@@ -121,7 +121,7 @@
 ### 5.1 开关
 
 - `ELFRUN_EXPERIMENT_WINDOW=off|prefix|prefix32|reg|regmask`：在 `host/linux/shadow_x86_64.c` 的 `window_setup()` 里解析。
-- `ELFRUN_EXPERIMENT_LOWARENA=1`：把布局改成 `MM_ARENA` 0x10000000、程序区 0x40000000、上限 0x80000000（`core/mm.c`），使 guest 地址全在 4 GiB 以下。32 位截断的变体（`prefix32`、`regmask`）在标准布局下会崩溃，这是预期的。
+- `ELFRUN_EXPERIMENT_LOWARENA=1`：把布局改成 `MM_ARENA` 0x10000000、程序区 0x40000000、上限 0x80000000（`core/mm/mm.c`），使 guest 地址全在 4 GiB 以下。32 位截断的变体（`prefix32`、`regmask`）在标准布局下会崩溃，这是预期的。
 - `ELFRUN_EXPERIMENT_COUNT=1`：打印下面第 6.3 节的静态改写计数。
 
 ### 5.2 实现

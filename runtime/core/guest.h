@@ -4,25 +4,28 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "types.h"
-#include "fd_table.h"
-#include "fd_events.h"
+#include "core/fd/fd_table.h"
+#include "core/fd/fd_events.h"
 
-// A region's permissions. Recorded in snapshots (core/snapshot.h, SNAPSHOT_REGION): never renumber them.
+// A region's permissions. Recorded in snapshots (core/snapshot/snapshot.h, SNAPSHOT_REGION): never renumber them.
 enum { GUEST_EXEC = 1, GUEST_WRITE = 2, GUEST_READ = 4 };
-// GUEST_SHARED: a shared mapping (MAP_SHARED), which takes the whole granules it touches (core/mm.h).
+// GUEST_SHARED: a shared mapping (MAP_SHARED), which takes the whole granules it touches (core/mm/mm.h).
 // GUEST_LOCKED: a locked mapping (MAP_LOCKED, Linux's VM_LOCKED), which msync(MS_INVALIDATE) and
 // madvise(MADV_DONTNEED) refuse.
 // GUEST_WIPEONFORK, GUEST_DONTFORK: madvise(MADV_WIPEONFORK) memory, which a fork child has zeroed,
-// and madvise(MADV_DONTFORK) memory, which it does not have (core/mm.h, mm_advise).
-enum { GUEST_ANONYMOUS = 8, GUEST_DONTFORK = 16, GUEST_WIPEONFORK = 32, GUEST_SHARED = 64, GUEST_LOCKED = 128 };
+// and madvise(MADV_DONTFORK) memory, which it does not have (core/mm/mm.h, mm_advise).
+enum {
+    GUEST_ANONYMOUS = 8, GUEST_DONTFORK = 16, GUEST_WIPEONFORK = 32, GUEST_SHARED = 64, GUEST_LOCKED = 128,
+    GUEST_SHARED_NO_WRITE = 256, // a shared view that cannot be upgraded to writable
+};
 
 typedef struct {
     GuestAddress start;
     uint64_t size;
     unsigned permissions;
-    // A shared mapping (GUEST_SHARED) of an object of the instance (core/object.h): shared
+    // A shared mapping (GUEST_SHARED) of an object of the instance (core/instance/object.h): shared
     // anonymous memory, a tmpfs file, a host file; and the offset in it of `start`. What a shared
-    // futex's key is (core/futex.h), and what a snapshot records of a tmpfs file's mapping. None,
+    // futex's key is (core/event/futex.h), and what a snapshot records of a tmpfs file's mapping. None,
     // and 0, for every other mapping, and where the memory has no objects (GuestMemory.objects).
     KernelObjectId object;
     uint64_t offset;
@@ -30,8 +33,8 @@ typedef struct {
 
 struct KernelObjects;
 
-typedef struct {
-    // The instance's objects (core/object.h), which the shared mappings of this memory hold; NULL
+typedef struct GuestMemory {
+    // The instance's objects (core/instance/object.h), which the shared mappings of this memory hold; NULL
     // where the instance keeps none: its mappings then name no object.
     struct KernelObjects *objects;
     GuestRegion *regions;
@@ -47,6 +50,7 @@ typedef struct {
 typedef struct {
     GuestAddress entry;
     GuestAddress phdr;
+    uint64_t load_alignment;
     char *interpreter;
     uint16_t phnum;
     int fixed;
@@ -136,7 +140,7 @@ enum { GUEST_XATTR_PATH, GUEST_XATTR_LINK, GUEST_XATTR_FD };
 
 // The ioctl requests that reach GUEST_TEST_HANDLE, on any descriptor, where the worker enables it
 // (the Linux worker with ELFRUN_TEST_HOOKS=1, the Windows engine-test build): what lets the guest
-// tests reach the instance broker (core/broker.h) before a system call uses it.
+// tests reach the instance broker (core/instance/broker.h) before a system call uses it.
 //   ioctl(fd, GUEST_TEST_IOCTL_HOST_HANDLE): fd's host handle (a file descriptor, a HANDLE value)
 //   ioctl(any, GUEST_TEST_IOCTL_IMPORT, &request): a new descriptor, close-on-exec
 enum {
@@ -168,14 +172,15 @@ struct KernelTask;
 typedef struct {
     GuestFdTable *files;
     // When set, the process's files are on the mount table: core/ answers every file operation
-    // itself (core/sys_file.h), and rw, readv and writev are not used.
+    // itself (core/fd/sys_file.h), and rw, readv and writev are not used.
     struct KernelFiles *kernel_files;
     int64_t (*rw)(GuestFdResource resource, GuestAddress start, size_t size, int writing);
     int64_t (*writev)(GuestFdResource resource, const GuestIOVec *vectors, size_t count);
     int64_t (*readv)(GuestFdResource resource, const GuestIOVec *vectors, size_t count);
-    // For the calls core/ does not answer itself, on behalf of `task` (core/task.h).
+    // For the calls core/ does not answer itself, on behalf of `task` (core/task/task.h).
     int64_t (*operation)(struct KernelTask *task, GuestOperation operation, const uint64_t args[6]);
     const GuestFdEventOps *events; // each member optional: a NULL one makes its calls ENOSYS
+    int native_memfd; // the host still supplies this syscall even with a shared instance
 } GuestHost;
 
 // Callers validate the guest span and permissions before accessing the backing.
@@ -200,7 +205,7 @@ unsigned linux_trace_mask(void);
 // The process's name (prctl PR_SET_NAME, /proc/self/comm), NUL-terminated in 16 bytes.
 void kernel_comm_get(char out[16]);
 void kernel_comm_set(const char *name);
-// The effective uid and gid of the thread whose system call runs now (core/sys_cred.h).
+// The effective uid and gid of the thread whose system call runs now (core/task/sys_cred.h).
 uint32_t guest_effective_uid(void);
 uint32_t guest_effective_gid(void);
 const char *linux_syscall_name(GuestMachine machine, uint64_t number, unsigned *category);
@@ -208,7 +213,7 @@ const char *linux_syscall_name(GuestMachine machine, uint64_t number, unsigned *
 // returns `res`.
 GuestSyscallResult linux_trace_syscall(GuestMachine machine, const GuestSyscall *call, GuestSyscallResult res);
 // A system call of `task`, in its process's memory. It returns holding the locks of the call's
-// class (core/kernel_lock.h, core/syscall_table.h); the host ends the call (kernel_syscall_exit)
+// class (core/event/kernel_lock.h, core/syscall_table.h); the host ends the call (kernel_syscall_exit)
 // and lets go of them with kernel_lock_release, also when the call ended the thread or process.
 GuestSyscallResult linux_aarch64_syscall(struct KernelTask *task, const GuestHost *host, const GuestSyscall *call);
 GuestSyscallResult linux_x86_64_syscall(struct KernelTask *task, const GuestHost *host, const GuestSyscall *call);

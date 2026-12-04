@@ -1,9 +1,10 @@
 #include "fd_events.h"
 #include "host_file.h"
 #include "win_hal.h"
-#include "../../core/epoll.h"
-#include "../../core/pipe.h"
-#include "../../core/socket.h"
+#include "core/event/epoll.h"
+#include "core/event/host_ready.h"
+#include "core/event/pipe.h"
+#include "core/net/socket.h"
 
 // The locks windows_events_init releases around a wait: the ARM64 worker's own process lock, until
 // it takes the dispatcher's KernelLocks (refactor/02-context.md, 2.8).
@@ -16,6 +17,25 @@ static LegacyLocks legacy_locks;
 static KernelEpollRegistry win_epoll;
 
 struct KernelEpollRegistry *windows_events_registry(void) { return &win_epoll; }
+
+uint32_t windows_events_poll_ready(uintptr_t handle, unsigned kind) {
+    if (kind == KERNEL_HOST_READY_FILE || kind == KERNEL_HOST_READY_PIPE_WRITER)
+        return windows_pipe_ready((HANDLE)handle, kind == KERNEL_HOST_READY_PIPE_WRITER);
+    WSAPOLLFD entry = {.fd = (SOCKET)handle, .events = POLLIN | POLLOUT};
+    int result = WSAPoll(&entry, 1, 0);
+    if (result <= 0) return result < 0 ? GUEST_EVENT_ERR : 0;
+    uint32_t ready = 0;
+    if (entry.revents & POLLIN) ready |= GUEST_EVENT_IN;
+    if (entry.revents & POLLOUT) ready |= GUEST_EVENT_OUT;
+    if (entry.revents & POLLPRI) ready |= 0x002u;
+    if (entry.revents & (POLLERR | POLLNVAL)) ready |= GUEST_EVENT_ERR;
+    if (entry.revents & POLLHUP) ready |= GUEST_EVENT_HUP | GUEST_EVENT_IN | GUEST_EVENT_RDHUP;
+    if (kind == KERNEL_HOST_READY_STREAM && (ready & GUEST_EVENT_IN) && !(ready & GUEST_EVENT_ERR)) {
+        char byte;
+        if (recv(entry.fd, &byte, 1, MSG_PEEK) == 0) ready |= GUEST_EVENT_RDHUP;
+    }
+    return ready;
+}
 
 static void legacy_unlock(void *ctx) {
     LegacyLocks *l = ctx;

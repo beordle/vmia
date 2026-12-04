@@ -1,11 +1,11 @@
-// The PROCESS_TABLE section (core/snapshot_process_table.h): version 1 reads back as the table it
+// The PROCESS_TABLE section (core/snapshot/snapshot_process_table.h): version 1 reads back as the table it
 // was written from, less what belonged to the old host; version 0 in both layouts it had (table
 // versions 2 and 3) reads into this build's table, a table version 2 record taking the identity a
 // fresh process gets on the restoring worker; and damaged payloads are refused.
 
 #include "check.h"
 #include "errno_map.h"
-#include "snapshot_process_table.h"
+#include "core/snapshot/snapshot_process_table.h"
 
 #include <stdlib.h>
 #include <string.h>

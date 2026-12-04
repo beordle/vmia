@@ -1,7 +1,7 @@
 #ifndef ELF_RUNTIME_LINUX_ZYGOTE_H
 #define ELF_RUNTIME_LINUX_ZYGOTE_H
 
-// The Linux worker's clean workers (HostProc.start_exec, core/exec_record.h): the zygote, a worker
+// The Linux worker's clean workers (HostProc.start_exec, core/task/exec_record.h): the zygote, a worker
 // that the instance's first worker forks once its setup is done (the instance joined, the mounts
 // made, the engine configured) and before it loads any guest program. It runs no guest code and
 // holds nothing of a guest's: on request it forks a child, which goes on from where the zygote was
@@ -16,7 +16,7 @@
 // does an orphan's, the zygote being its host parent. The zygote blocks every signal; the watch of
 // the broker ends it with the instance (host/linux/broker.h).
 
-#include "../../core/exec_record.h"
+#include "core/task/exec_record.h"
 #include "../posix/ipc.h"
 
 #include <stddef.h>

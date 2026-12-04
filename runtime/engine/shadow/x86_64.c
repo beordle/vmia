@@ -4,8 +4,8 @@
 
 #include "x86_64_internal.h"
 #include "../../abi/guest_abi.h"
-#include "../../core/clock.h"
-#include "../../core/exec_hooks.h"
+#include "core/task/clock.h"
+#include "core/task/exec_hooks.h"
 #include "../../core/host_sync.h"
 
 #include <stdio.h>
@@ -59,6 +59,7 @@ static struct {
     X86ShadowHost host;
     KernelMutex lock;
     uint64_t xsave_mask; // the guest vector state threads keep (guest_vector_state)
+    uint32_t use_xsaveopt;
 
     unsigned char *table; // the lookup table's address: its empty header
     uintptr_t *table_entries;
@@ -448,14 +449,12 @@ static void make_writable(uint64_t page) {
 static void no_op(void) {}
 
 // The XSAVE components the engine keeps for guest code while its own C code runs: x87, SSE, AVX
-// and AVX-512, as far as the host's OS has enabled them (XCR0). 0 without XSAVEOPT (which skips
-// what the guest left alone since it was restored), or when they do not fit in X86ThreadState.
-static uint64_t guest_vector_state(void) {
-    enum { X87_SSE_AVX = 0x7, AVX512 = 0xe0, XSAVEOPT = 1 };
-    const GuestHostCpu *cpu = guest_host_cpu();
-    const GuestX86Xstate *area = &cpu->xstate; // no components without OSXSAVE
-    if (!(cpu->model.words[GUEST_CPU_X86_XSAVE] & XSAVEOPT)) return 0;
-    uint64_t mask = area->features & (X87_SSE_AVX | AVX512);
+// and AVX-512, as far as the host OS enabled them (XCR0). Requires at least the legacy
+// x87 and SSE state and a layout that fits in X86ThreadState.
+static uint64_t guest_vector_state(const GuestX86Xstate *area) {
+    enum { X87_SSE = 0x3, AVX = 0x4, AVX512 = 0xe0 };
+    if ((area->features & X87_SSE) != X87_SSE) return 0;
+    uint64_t mask = area->features & (X87_SSE | AVX | AVX512);
     size_t end = 512 + 64; // the legacy area and the XSAVE header
     for (unsigned component = 2; component < 8; ++component)
         if (mask >> component & 1 && (size_t)area->offset[component] + area->bytes[component] > end)
@@ -463,7 +462,7 @@ static uint64_t guest_vector_state(void) {
     return end <= X86_XSAVE_BYTES ? mask : 0;
 }
 
-// Emulated RDTSC and RDTSCP read nanoseconds of the guest's monotonic clock (core/clock.h), which
+// Emulated RDTSC and RDTSCP read nanoseconds of the guest's monotonic clock (core/task/clock.h), which
 // a restored process finds where it left it, unless the host has a counter of its own.
 static uint64_t guest_clock_counter(void) { return (uint64_t)kernel_clock_monotonic_ns(); }
 
@@ -488,14 +487,17 @@ GuestVdsoCounter x86_shadow_vdso_counter(const X86InsnPolicy *policy, uint64_t (
 }
 
 int x86_shadow_init(const X86ShadowHost *host) {
+    enum { XSAVEOPT = 1 }; // CPUID leaf 0xd, subleaf 1, EAX bit 0
     X86ShadowHost with = *host;
     if (!with.insn.read_tsc) with.insn.read_tsc = guest_clock_counter;
     if (!x86_insn_policy_supported(&with.policy, &with.insn)) return -1;
-    uint64_t xsave_mask = guest_vector_state();
+    const GuestHostCpu *cpu = guest_host_cpu();
+    uint64_t xsave_mask = guest_vector_state(&cpu->xstate);
     if (!xsave_mask) return -1;
     // The engine's state is static, zero as the process starts: what is not set here stays so,
     // untouched until used.
     engine.xsave_mask = xsave_mask;
+    engine.use_xsaveopt = !with.plain_xsave && (cpu->model.words[GUEST_CPU_X86_XSAVE] & XSAVEOPT) != 0;
     engine.bank_limit = X86_MAX_BANKS;
     engine.bank_code_limit = X86_BANK_BYTES;
     engine.epoch = 1;
@@ -537,6 +539,7 @@ void x86_shadow_thread_init(X86ThreadState *state, void *dispatch_sp, uint64_t r
     // Vector state starts in its initial state (XSTATE_BV 0), except MXCSR, which XRSTOR loads
     // from the legacy area regardless.
     state->xsave_mask = engine.xsave_mask;
+    state->use_xsaveopt = engine.use_xsaveopt;
     uint32_t mxcsr = 0x1f80;
     memcpy(x86_xsave_area(state) + 24, &mxcsr, sizeof(mxcsr));
     state->saved_rip = rip;
@@ -680,8 +683,9 @@ static X86TranslateRequest block_request(size_t bank_idx, uintptr_t shadow_base,
         .cell_top = (uintptr_t)bank + X86_BANK_BYTES - engine.bank_cells[bank_idx],
         .insn_actions = engine.host.policy.actions,
         .isa = &engine.host.policy.isa,
-        .immutable = immutable,
+        .immutable = immutable && !engine.host.refresh_code,
         .frames_on_stack = engine.host.frames_on_stack,
+        .poll_safe_points = engine.host.poll_safe_points,
     };
 }
 
@@ -919,6 +923,7 @@ static size_t reuse_retired_locked(void) {
     size_t freed = 0;
     for (size_t i = 0; i < engine.bank_count; ++i) {
         if (!engine.bank_retired[i]) continue;
+        if (engine.host.refresh_code) engine.host.refresh_code(engine.banks[i], engine.bank_committed_low[i]);
         freed += engine.bank_used[i] - X86_BANK_HEADER_BYTES + engine.bank_cells[i];
         engine.bank_used[i] = X86_BANK_HEADER_BYTES;
         engine.bank_cells[i] = 0;
@@ -1441,7 +1446,7 @@ static void invalidate_range_locked(uint64_t start, uint64_t size) {
     page_remove_range(engine.watch, &engine.watched_count, start, end, make_writable);
 }
 
-// Whether [start, start + size) holds executable guest memory. The callers of the hook (core/mm.c)
+// Whether [start, start + size) holds executable guest memory. The callers of the hook (core/mm/mm.c)
 // hold the memory locked for writing, with the region list as it was before the change.
 static int holds_code(uint64_t start, size_t size) {
     const GuestMemory *memory = engine.host.memory;

@@ -2,15 +2,16 @@
 
 #include "host_file.h"
 #include "../../core/errno_map.h"
-#include "../../core/exec_record.h"
-#include "../../core/file_lock.h"
+#include "core/task/exec_record.h"
+#include "core/fd/file_lock.h"
 #include "../../core/fs/kernfs.h"
 #include "../../core/fs/listing.h"
 #include "../../core/guest.h"
-#include "../../core/owner.h"
-#include "../../core/snapshot.h"
-#include "../../core/sys_signal.h"
-#include "../../core/task.h"
+#include "core/fd/owner.h"
+#include "core/instance/instance.h"
+#include "core/snapshot/snapshot.h"
+#include "core/task/sys_signal.h"
+#include "core/task/task.h"
 #include "ipc.h"
 
 #include <dirent.h>
@@ -35,6 +36,9 @@ typedef struct {
     int fd;
     const void *owner;
     const KernelBlockHooks *block;
+    KernelObjects *objects;
+    KernelObjectId poll_id;
+    KernelHostReadySource readiness;
     // A directory's listing (core/fs/listing.h), from the first getdents on. Its positions are
     // the host's: getdents64's d_off on Linux, telldir cookies elsewhere.
     KernelListing listing;
@@ -100,6 +104,7 @@ static int64_t file_read(void *object, void *buffer, size_t length, unsigned ope
     ssize_t count = waiting_call(WAIT_READ, (uint64_t)file->fd, (uint64_t)(uintptr_t)buffer, length);
     int64_t result = result_of(count);
     block_end(file);
+    if (result > 0) kernel_host_ready_refresh(&file->readiness);
     return result;
 }
 
@@ -110,6 +115,7 @@ static int64_t file_write(void *object, const void *buffer, size_t length, unsig
     ssize_t count = waiting_call(WAIT_WRITE, (uint64_t)file->fd, (uint64_t)(uintptr_t)buffer, length);
     int64_t result = result_of(count);
     block_end(file);
+    if (result > 0) kernel_host_ready_refresh(&file->readiness);
     return result;
 }
 
@@ -245,7 +251,7 @@ static int64_t file_ioctl(void *object, uint32_t request, void *argument) {
 }
 
 // A Linux host's terminals: the process table keeps their job control by the guest's groups and
-// sessions (core/sys_process.h), the host's never change. A terminal's id is its device number as
+// sessions (core/task/sys_process.h), the host's never change. A terminal's id is its device number as
 // Linux encodes it (new_encode_dev), a pseudo-terminal master's its replica's, /dev/pts/N.
 static uint32_t file_terminal(void *object, int *master) {
     HostFile *file = object;
@@ -338,7 +344,7 @@ void host_stat_to_kernel(const struct stat *host, KernelStat *out) {
     };
 }
 
-// ---- Owners (core/owner.h) ------------------------------------------------------------------------
+// ---- Owners (core/fd/owner.h) ------------------------------------------------------------------------
 //
 // The owner of a host file that the guest gave it is in the file's KERNEL_OWNER_XATTR attribute;
 // a file without one is the standard user's. Linux and macOS keep user attributes on regular
@@ -484,7 +490,7 @@ static ssize_t getxattr_at(int dir, const char *name, int nofollow, void *value,
 #endif
 
 // The owner record of the file named by `dir` and `name` (KernelOwnerReader): what the cache
-// in core/owner.h reads when it cannot answer from the change time.
+// in core/fd/owner.h reads when it cannot answer from the change time.
 typedef struct {
     int dir;
     const char *name;
@@ -669,13 +675,41 @@ static int file_lock(void *object, int command, void *argument) {
     return result;
 }
 
+static int file_poll_description(void *object, int create, KernelObjectId *id) {
+    HostFile *file = object;
+    if (create && !kernel_object_valid(file->poll_id) && !file->owner) {
+        Instance *instance = kernel_current && kernel_current->process ? kernel_current->process->instance : NULL;
+        struct stat status;
+        if (instance && instance->objects && !fstat(file->fd, &status) && S_ISFIFO(status.st_mode)) {
+            KernelDescriptionStatus *state;
+            int error = kernel_description_status_create(instance->objects, 0, &file->poll_id, &state);
+            if (error) return error;
+            file->objects = instance->objects;
+            kernel_host_ready_register(instance, &file->readiness, file->poll_id, (uintptr_t)file->fd,
+                                       KERNEL_HOST_READY_FILE);
+        }
+    }
+    *id = file->poll_id;
+    return kernel_object_valid(*id);
+}
+
+static int file_fork_prepare(void *object, int32_t child, int undo) {
+    HostFile *file = object;
+    KernelObjectId id;
+    int result = file_poll_description(file, !undo, &id);
+    return result <= 0 ? result : kernel_object_hold(file->objects, id, child, undo);
+}
+
 static void file_close(void *object) {
     HostFile *file = object;
+    Instance *instance = kernel_host_ready_unregister(&file->readiness);
     kernel_listing_release(&file->listing);
 #ifndef __linux__
     if (file->entries) closedir(file->entries);
 #endif
     close(file->fd);
+    kernel_object_put(file->objects, file->poll_id);
+    kernel_shared_epoll_host_closed(instance, file->poll_id);
     free(file);
 }
 
@@ -683,7 +717,7 @@ static int file_describe(void *obj, char *out, size_t cap) {
     return kernel_file_inode_name(file_stat, obj, out, cap);
 }
 
-// ---- Snapshots (core/snapshot.h) ----------------------------------------------------------------
+// ---- Snapshots (core/snapshot/snapshot.h) ----------------------------------------------------------------
 //
 // A host file a mount opened is recorded by its path (KernelFsOps.describe_file). The others are
 // the worker's standard streams and the guest's pipes. A standard stream is recorded as which one
@@ -844,6 +878,8 @@ const KernelFileOps host_file_ops = {
     .utimens = file_utimens,
     .flock = file_flock,
     .lock = file_lock,
+    .poll_description = file_poll_description,
+    .fork_prepare = file_fork_prepare,
     .describe = file_describe,
     .view = file_view,
     .unview = file_unview,
@@ -877,7 +913,8 @@ int host_file_fd(const GuestFdResource *resource) {
     return resource->ops == &host_file_ops ? ((const HostFile *)resource->metadata)->fd : -1;
 }
 
-static int handoff_put(const KernelFiles *files, const GuestFdResource *resource, int64_t *handle, SnapshotWriter *out) {
+static int handoff_put(const KernelFiles *files, const GuestFdResource *resource, int share_description,
+                       int64_t *handle, SnapshotWriter *out) {
     if (resource->ops != &host_file_ops) return 0;
     const HostFile *file = resource->metadata;
     const char *mount = "";
@@ -886,12 +923,23 @@ static int handoff_put(const KernelFiles *files, const GuestFdResource *resource
     if (file->owner && !*mount) return 0;
     *handle = file->fd;
     snapshot_put_string(out, mount);
+    KernelObjectId id = {0};
+    if (share_description) {
+        int result = file_poll_description(resource->metadata, 1, &id);
+        if (result < 0) return result;
+    }
+    snapshot_put_u32(out, id.index);
+    snapshot_put_u32(out, id.generation);
     return 1;
 }
 
-static int handoff_get(KernelFiles *files, int64_t handle, SnapshotReader *in, GuestFdResource *out) {
+static int handoff_get(KernelFiles *files, struct Instance *instance, int64_t handle, SnapshotReader *in,
+                       GuestFdResource *out) {
     char prefix[sizeof(files->mounts[0].prefix)];
     snapshot_get_string(in, prefix, sizeof(prefix));
+    KernelObjectId id;
+    id.index = snapshot_get_u32(in);
+    id.generation = snapshot_get_u32(in);
     const void *owner = NULL;
     for (unsigned index = 0; *prefix && !owner && index < files->mount_count; ++index)
         if (!strcmp(files->mounts[index].prefix, prefix)) owner = files->mounts[index].fs;
@@ -899,7 +947,19 @@ static int handoff_get(KernelFiles *files, int64_t handle, SnapshotReader *in, G
         close((int)handle);
         return in->error ? in->error : -LINUX_ENOENT;
     }
-    return host_file_open((int)handle, owner, files->block, out);
+    if (kernel_object_valid(id) && (!instance || !instance->objects ||
+        !kernel_object_held(instance->objects, id, instance->processes->self))) {
+        close((int)handle);
+        return -LINUX_ESTALE;
+    }
+    int error = host_file_open((int)handle, owner, files->block, out);
+    if (!error && kernel_object_valid(id)) {
+        HostFile *file = out->metadata;
+        file->objects = instance->objects;
+        file->poll_id = id;
+        kernel_host_ready_register(instance, &file->readiness, id, (uintptr_t)file->fd, KERNEL_HOST_READY_FILE);
+    }
+    return error;
 }
 
 const KernelHandoffFiles host_file_handoff = {.put = handoff_put, .get = handoff_get, .handle_limit = IPC_FD_LIMIT - 1};
@@ -912,7 +972,7 @@ int host_open_flags(uint64_t kflags) {
     if (kflags & KOPEN_EXCL) flags |= O_EXCL;
     if (kflags & KOPEN_NOCTTY) flags |= O_NOCTTY;
 #ifdef __linux__
-    // Which session a terminal controls is the process table's (core/sys_process.h, "Terminals"):
+    // Which session a terminal controls is the process table's (core/task/sys_process.h, "Terminals"):
     // the host's sessions never get one from the guest.
     flags |= O_NOCTTY;
 #endif

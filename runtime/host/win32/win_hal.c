@@ -1,8 +1,8 @@
 #include "win_hal.h"
 #include "threads.h"
-#include "../../core/epoll.h"
+#include "core/event/epoll.h"
 #include "../../core/errno_map.h"
-#include "../../core/pipe.h"
+#include "core/event/pipe.h"
 
 #include <bcrypt.h>
 #include <string.h>
@@ -35,7 +35,7 @@ int windows_sample_clock(uint32_t clock, int resolution, int64_t value[2]) {
         value[1] = (int64_t)((ticks % 10000000ULL) * 100ULL);
     } else {
         // The host's clock: linux_clock_operation and guest_vdso_set_clock add the guest's offset
-        // (core/clock.h).
+        // (core/task/clock.h).
         int64_t mono_ns = host_clock_monotonic_ns();
         value[0] = mono_ns / 1000000000LL;
         value[1] = mono_ns % 1000000000LL;
@@ -110,7 +110,7 @@ int64_t windows_clock_nanosleep_guest(const GuestMemory *memory, const uint64_t 
     if (clock != KERNEL_CLOCK_REALTIME && !kernel_clock_is_monotonic(clock)) return -LINUX_EINVAL;
     if (args[1] & ~(uint64_t)TIMER_ABSTIME) return -LINUX_EINVAL;
     if (!(args[1] & TIMER_ABSTIME)) return windows_nanosleep_guest(memory, args[2], args[3], hooks);
-    // Until a time of the guest's clock (core/clock.h): what is left of it now, again after a wake
+    // Until a time of the guest's clock (core/task/clock.h): what is left of it now, again after a wake
     // that came early. A signal ends it with EINTR and nothing in rem, as on Linux.
     int64_t until, left;
     int result = read_timespec(memory, args[2], &until);

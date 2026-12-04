@@ -1,0 +1,175 @@
+#include "core/task/sys_exec.h"
+#include "core/errno_map.h"
+#include "core/fd/sys_file.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+enum {
+    // Linux's limits: how many "#!" interpreters may follow one another (BINPRM_MAX_RECURSION),
+    // and the bytes of the "#!" line it reads (BINPRM_BUF_SIZE).
+    SCRIPT_DEPTH = 4,
+    SCRIPT_LINE = 256,
+    // What execve copies from the guest: Linux allows a quarter of the stack limit, 2 MiB with the
+    // usual 8 MiB.
+    ARGUMENT_BYTES = 2 << 20,
+    ARGUMENT_SLOTS = ARGUMENT_BYTES / 8,
+};
+
+int kernel_exec_shebang(const char *head, size_t size, char interpreter[256], char argument[256], int *has_argument) {
+    if (size < 3 || head[0] != '#' || head[1] != '!') return 0;
+    char line[SCRIPT_LINE];
+    size_t length = size < sizeof(line) - 1 ? size : sizeof(line) - 1;
+    memcpy(line, head, length);
+    line[length] = 0;
+    char *end = memchr(line, '\n', length);
+    if (end) *end = 0;
+    length = strlen(line);
+    while (length > 2 && (line[length - 1] == '\r' || line[length - 1] == ' ' || line[length - 1] == '\t'))
+        line[--length] = 0;
+    char *start = line + 2;
+    while (*start == ' ' || *start == '\t') ++start;
+    char *stop = start;
+    while (*stop && *stop != ' ' && *stop != '\t') ++stop;
+    size_t name = (size_t)(stop - start);
+    if (!name || name >= 256) return 0;
+    memcpy(interpreter, start, name);
+    interpreter[name] = 0;
+    while (*stop == ' ' || *stop == '\t') ++stop;
+    // The rest of the line is one argument, spaces and all, as on Linux.
+    *has_argument = *stop != 0;
+    if (*has_argument) {
+        size_t rest = strlen(stop);
+        if (rest > 255) rest = 255;
+        memcpy(argument, stop, rest);
+        argument[rest] = 0;
+    }
+    return 1;
+}
+
+static void free_vector(char **vector) {
+    if (!vector) return;
+    for (char **item = vector; *item; ++item) free(*item);
+    free(vector);
+}
+
+void kernel_exec_release(KernelExec *exec) {
+    kernel_file_bytes_release(&exec->contents);
+    if (exec->file) guest_file_release(exec->file);
+    free_vector(exec->argv);
+    free_vector(exec->envp);
+    *exec = (KernelExec){0};
+}
+
+// A NULL-terminated copy of `count` strings, the first `skip` of them left out.
+static char **copy_vector(size_t count, char *const strings[], size_t skip) {
+    if (skip > count) skip = count;
+    char **vector = calloc(count - skip + 1, sizeof(*vector));
+    if (!vector) return NULL;
+    for (size_t i = skip; i < count; ++i) {
+        if (!(vector[i - skip] = strdup(strings[i]))) {
+            free_vector(vector);
+            return NULL;
+        }
+    }
+    return vector;
+}
+
+// Puts `front` before the arguments, dropping the first `drop` of them.
+static int prepend(KernelExec *exec, size_t count, char *const front[], size_t drop) {
+    if (drop > exec->argc) drop = exec->argc;
+    char **vector = calloc(count + exec->argc - drop + 1, sizeof(*vector));
+    if (!vector) return -LINUX_ENOMEM;
+    for (size_t i = 0; i < count; ++i) {
+        if (!(vector[i] = strdup(front[i]))) {
+            free_vector(vector);
+            return -LINUX_ENOMEM;
+        }
+    }
+    for (size_t i = drop; i < exec->argc; ++i) vector[count + i - drop] = exec->argv[i];
+    for (size_t i = 0; i < drop; ++i) free(exec->argv[i]);
+    free(exec->argv);
+    exec->argv = vector;
+    exec->argc = count + exec->argc - drop;
+    return 0;
+}
+
+// Reads the file at exec->path, or exec->file when it is already open, then each "#!"
+// interpreter in turn, until an ELF file.
+static int load(KernelFiles *files, KernelExec *exec) {
+    char current[KERNEL_PATH_MAX];
+    strcpy(current, exec->path);
+    for (int depth = 0;; ++depth) {
+        int opened = !exec->file;
+        int error = exec->file ? kernel_file_load(exec->file, &exec->contents)
+                               : kernel_files_load(files, current, &exec->contents, &exec->file);
+        if (error) return error;
+        if (kernel_path_normalize(files->cwd.path, current, exec->program, sizeof(exec->program), NULL))
+            return -LINUX_ENAMETOOLONG;
+        char interpreter[256], argument[256];
+        int has_argument;
+        if (!kernel_exec_shebang((const char *)exec->contents.data, exec->contents.size, interpreter, argument,
+                                 &has_argument)) {
+            // A file opened here is named as Linux names it, by the path its links lead to: that of
+            // /bin/busybox for /bin/sh, of the program itself for /proc/self/exe.
+            char named[KERNEL_PATH_MAX];
+            if (opened && !kernel_files_describe_file(files, guest_file_resource(exec->file), named, sizeof(named)))
+                strcpy(exec->program, named);
+            return 0;
+        }
+        if (depth == SCRIPT_DEPTH) return -LINUX_ELOOP;
+        // argv[0] gives way to the interpreter, its argument and the script's path.
+        char *front[3] = {interpreter};
+        size_t count = 1;
+        if (has_argument) front[count++] = argument;
+        front[count++] = current;
+        if ((error = prepend(exec, count, front, 1))) return error;
+        kernel_file_bytes_release(&exec->contents);
+        guest_file_release(exec->file);
+        exec->file = NULL;
+        strcpy(current, interpreter);
+    }
+}
+
+int kernel_exec_open(KernelFiles *files, const char *path, size_t argc, char *const argv[], size_t envc,
+                     char *const envp[], KernelExec *out) {
+    return kernel_exec_file(files, NULL, path, argc, argv, envc, envp, out);
+}
+
+int kernel_exec_file(KernelFiles *files, GuestFileDescription *file, const char *path, size_t argc,
+                     char *const argv[], size_t envc, char *const envp[], KernelExec *out) {
+    *out = (KernelExec){.file = file};
+    if (strlen(path) >= sizeof(out->path)) {
+        kernel_exec_release(out);
+        return -LINUX_ENAMETOOLONG;
+    }
+    strcpy(out->path, path);
+    out->argc = argc;
+    out->envc = envc;
+    int error = (out->argv = copy_vector(argc, argv, 0)) && (out->envp = copy_vector(envc, envp, 0)) ?
+        load(files, out) : -LINUX_ENOMEM;
+    if (error) kernel_exec_release(out);
+    return error;
+}
+
+int kernel_exec_copy(KernelFiles *files, const GuestMemory *memory, uint64_t path, uint64_t argv, uint64_t envp,
+                     KernelExec *out) {
+    char name[KERNEL_PATH_MAX];
+    int error = guest_copy_string(memory, path, name, sizeof(name));
+    if (error) return error;
+    if (!*name) return -LINUX_ENOENT;
+    char *buffer = malloc(ARGUMENT_BYTES);
+    char **arguments = malloc(ARGUMENT_SLOTS * sizeof(*arguments));
+    char **environment = malloc(ARGUMENT_SLOTS * sizeof(*environment));
+    size_t argc = 0, envc = 0, remaining = ARGUMENT_BYTES;
+    char *cursor = buffer;
+    error = buffer && arguments && environment ? 0 : -LINUX_ENOMEM;
+    if (!error) error = guest_copy_string_vector(memory, argv, arguments, ARGUMENT_SLOTS, &cursor, &remaining, &argc);
+    if (!error)
+        error = guest_copy_string_vector(memory, envp, environment, ARGUMENT_SLOTS, &cursor, &remaining, &envc);
+    if (!error) error = kernel_exec_open(files, name, argc, arguments, envc, environment, out);
+    free(environment);
+    free(arguments);
+    free(buffer);
+    return error;
+}

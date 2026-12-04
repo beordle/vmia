@@ -4,6 +4,8 @@
 // servers.
 //
 //   net tcp            blocking connect, an HTTP exchange, getpeername
+//   net tcp-fork       the child uses an established SOCKS connection after the parent closes it
+//   net udp-scm        a receiver takes over a UDP association and a queued synthetic DNS reply
 //   net tcp6           the same over IPv6
 //   net nonblock       nonblocking connect: EINPROGRESS, not writable while the server holds its
 //                      reply back, then writable with SO_ERROR 0; select sees the same
@@ -32,12 +34,14 @@
 #include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/epoll.h>
 #include <sys/select.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static void fail(const char *what) {
@@ -90,6 +94,25 @@ static void tcp(void) {
     check(connect(fd, (struct sockaddr *)&to, sizeof(to)) == -1 && errno == EISCONN, "tcp-connect-again");
     check(http_exchange(fd), "tcp-http");
     close(fd);
+}
+
+static void tcp_fork(void) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in to = inet("192.0.2.10", 80), peer;
+    check(fd >= 0 && connect(fd, (struct sockaddr *)&to, sizeof(to)) == 0, "tcp-fork-connect");
+    pid_t child = fork();
+    check(child >= 0, "tcp-fork-spawn");
+    if (child == 0) {
+        socklen_t size = sizeof(peer);
+        check(getpeername(fd, (struct sockaddr *)&peer, &size) == 0 && size == sizeof(peer) &&
+                  peer.sin_addr.s_addr == to.sin_addr.s_addr && peer.sin_port == to.sin_port,
+              "tcp-fork-getpeername");
+        check(http_exchange(fd), "tcp-fork-http");
+        _exit(0);
+    }
+    close(fd);
+    int status;
+    check(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0, "tcp-fork-child");
 }
 
 static void tcp6(void) {
@@ -204,6 +227,190 @@ static void udp(void) {
     check(count == 10 && !memcmp(buffer, "echo:three", 10), "udp-recv");
     check(write(fd, "four", 4) == 4 && read(fd, buffer, sizeof(buffer)) == 9, "udp-write-read");
     close(fd);
+}
+
+static struct sockaddr_in udp_echo_address(void) { return inet("192.0.2.10", 7); }
+
+static int udp_echo_write(int fd, const char *message) {
+    struct sockaddr_in to = udp_echo_address();
+    return sendto(fd, message, strlen(message), 0, (struct sockaddr *)&to, sizeof(to)) == (ssize_t)strlen(message);
+}
+
+static int udp_echo_read(int fd, const char *expected) {
+    struct pollfd readable = {.fd = fd, .events = POLLIN};
+    struct sockaddr_in source, to = udp_echo_address();
+    socklen_t length = sizeof(source);
+    char reply[32];
+    return poll(&readable, 1, 4000) == 1 &&
+           recvfrom(fd, reply, sizeof(reply), MSG_DONTWAIT, (struct sockaddr *)&source, &length) ==
+               (ssize_t)strlen(expected) &&
+           !memcmp(reply, expected, strlen(expected)) && length == sizeof(source) &&
+           source.sin_addr.s_addr == to.sin_addr.s_addr && source.sin_port == to.sin_port;
+}
+
+static void child_exited(pid_t child, const char *test) {
+    int status;
+    check(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0, test);
+}
+
+// Exercise both creation before fork and creation by one of the existing holders.
+static void udp_fork(int late) {
+    int fd = socket(AF_INET, SOCK_DGRAM, 0), gate[2];
+    check(fd >= 0 && pipe(gate) == 0, "udp-fork-open");
+    check(late || udp_echo_write(fd, "queued"), "udp-fork-initial");
+    pid_t child = fork();
+    if (child == 0) {
+        close(gate[1]);
+        char go;
+        int ready = read(gate[0], &go, 1) == 1;
+        _exit(!(ready && (late ? udp_echo_write(fd, "queued")
+                               : udp_echo_read(fd, "echo:queued") && udp_echo_write(fd, "child") &&
+                                 udp_echo_read(fd, "echo:child"))));
+    }
+    check(child > 0, "udp-fork-spawn");
+    close(gate[0]);
+    if (!late) close(fd);
+    check(write(gate[1], "g", 1) == 1, "udp-fork-release");
+    close(gate[1]);
+    child_exited(child, "udp-fork-child");
+    if (late) {
+        check(udp_echo_read(fd, "echo:queued") && udp_echo_write(fd, "parent") && udp_echo_read(fd, "echo:parent"),
+              "udp-fork-late-parent");
+        close(fd);
+    }
+}
+
+static int send_blocked_dns(int fd, unsigned char id) {
+    const unsigned char query[] = {0x42, id, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0,
+                                  7, 'b', 'l', 'o', 'c', 'k', 'e', 'd', 4, 't', 'e', 's', 't', 0, 0, 1, 0, 1};
+    struct sockaddr_in endpoint = inet("8.8.8.8", 53);
+    return sendto(fd, query, sizeof(query), 0, (struct sockaddr *)&endpoint, sizeof(endpoint)) == sizeof(query);
+}
+
+static int read_blocked_dns(int fd, unsigned char id, int peek) {
+    struct sockaddr_in source, endpoint = inet("8.8.8.8", 53);
+    socklen_t length = sizeof(source);
+    unsigned char reply[64];
+    ssize_t count = recvfrom(fd, reply, peek ? 4 : sizeof(reply), MSG_DONTWAIT | (peek ? MSG_PEEK | MSG_TRUNC : 0),
+                             (struct sockaddr *)&source, &length);
+    return count >= 12 && reply[0] == 0x42 && reply[1] == id && (reply[2] & 0x80) && (reply[3] & 15) == 3 &&
+           length == sizeof(source) && source.sin_addr.s_addr == endpoint.sin_addr.s_addr &&
+           source.sin_port == endpoint.sin_port;
+}
+
+static void dns_fork(void) {
+    int fd = socket(AF_INET, SOCK_DGRAM, 0), sync[2];
+    int epoll = epoll_create1(0);
+    struct epoll_event event = {.events = EPOLLIN | EPOLLET, .data.u64 = 17};
+    check(fd >= 0 && epoll >= 0 && socketpair(AF_UNIX, SOCK_STREAM, 0, sync) == 0 &&
+          epoll_ctl(epoll, EPOLL_CTL_ADD, fd, &event) == 0 && send_blocked_dns(fd, 1) && send_blocked_dns(fd, 2),
+          "dns-fork-queue");
+    pid_t child = fork();
+    char signal;
+    if (child == 0) {
+        close(sync[0]);
+        int ok = epoll_wait(epoll, &event, 1, 4000) == 1 && event.data.u64 == 17 && (event.events & EPOLLIN) &&
+                 read_blocked_dns(fd, 1, 1) && read_blocked_dns(fd, 1, 0) && write(sync[1], "r", 1) == 1 &&
+                 read(sync[1], &signal, 1) == 1;
+        struct pollfd ready = {.fd = fd, .events = POLLIN};
+        ok = ok && poll(&ready, 1, 4000) == 1 && read_blocked_dns(fd, 3, 0) && write(sync[1], "p", 1) == 1;
+        ok = ok && epoll_wait(epoll, &event, 1, 4000) == 1 && event.data.u64 == 17 &&
+             (event.events & EPOLLIN) && read_blocked_dns(fd, 4, 0);
+        _exit(!ok);
+    }
+    close(sync[1]);
+    struct pollfd ready = {.fd = sync[0], .events = POLLIN};
+    check(child > 0 && poll(&ready, 1, 4000) == 1 && read(sync[0], &signal, 1) == 1 &&
+          read_blocked_dns(fd, 2, 0) && write(sync[0], "g", 1) == 1, "dns-fork-shared-fifo");
+    usleep(30000);
+    check(send_blocked_dns(fd, 3) && poll(&ready, 1, 4000) == 1 && read(sync[0], &signal, 1) == 1,
+          "dns-fork-poll-wake");
+    usleep(30000);
+    check(send_blocked_dns(fd, 4), "dns-fork-epoll-wake");
+    close(sync[0]);
+    child_exited(child, "dns-fork-child");
+    close(epoll);
+    close(fd);
+}
+
+// An association and a synthetic DNS reply are already live when the descriptor is sent.
+static int pass_udp_right(int channel, int fd, int send_right) {
+    char byte = 'u';
+    struct iovec data = {&byte, 1};
+    union {
+        struct cmsghdr align;
+        unsigned char bytes[CMSG_SPACE(sizeof(fd))];
+    } control = {0};
+    struct msghdr message = {.msg_iov = &data, .msg_iovlen = 1, .msg_control = control.bytes,
+                             .msg_controllen = sizeof(control.bytes)};
+    struct cmsghdr *right = CMSG_FIRSTHDR(&message);
+    if (send_right) {
+        right->cmsg_level = SOL_SOCKET;
+        right->cmsg_type = SCM_RIGHTS;
+        right->cmsg_len = CMSG_LEN(sizeof(fd));
+        memcpy(CMSG_DATA(right), &fd, sizeof(fd));
+        return sendmsg(channel, &message, MSG_NOSIGNAL) == 1;
+    }
+    struct pollfd ready = {channel, POLLIN, 0};
+    if (poll(&ready, 1, 4000) != 1 || recvmsg(channel, &message, 0) != 1 || byte != 'u' ||
+        (message.msg_flags & MSG_CTRUNC)) return -1;
+    right = CMSG_FIRSTHDR(&message);
+    if (!right || right->cmsg_level != SOL_SOCKET || right->cmsg_type != SCM_RIGHTS ||
+        right->cmsg_len != CMSG_LEN(sizeof(fd))) return -1;
+    memcpy(&fd, CMSG_DATA(right), sizeof(fd));
+    return fd;
+}
+
+static void udp_scm(void) {
+    int channel[2], gate[2];
+    check(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, channel) == 0 && pipe(gate) == 0, "udp-scm-channel");
+    pid_t child = fork();
+    if (child == 0) {
+        close(channel[0]);
+        close(gate[1]);
+        struct pollfd ready = {gate[0], POLLIN, 0};
+        char go;
+        int fd = poll(&ready, 1, 4000) == 1 && read(gate[0], &go, 1) == 1
+                     ? pass_udp_right(channel[1], -1, 0) : -1;
+        _exit(!(fd >= 0 && read_blocked_dns(fd, 9, 1) && read_blocked_dns(fd, 9, 0) &&
+                udp_echo_read(fd, "echo:queued") && udp_echo_write(fd, "receiver") &&
+                udp_echo_read(fd, "echo:receiver")));
+    }
+    close(channel[1]);
+    close(gate[0]);
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    check(child > 0 && fd >= 0 && udp_echo_write(fd, "queued") && send_blocked_dns(fd, 9) &&
+          pass_udp_right(channel[0], fd, 1), "udp-scm-send");
+    close(fd);
+    check(write(gate[1], "g", 1) == 1, "udp-scm-release");
+    close(gate[1]);
+    close(channel[0]);
+    child_exited(child, "udp-scm-queues-and-association");
+}
+
+static void udp_exec_receiver(int fd, int gate) {
+    char go;
+    check(read(gate, &go, 1) == 1 && read_blocked_dns(fd, 7, 0) && udp_echo_read(fd, "echo:queued") &&
+          udp_echo_write(fd, "exec") && udp_echo_read(fd, "echo:exec"), "udp-exec-inherited-queues");
+}
+
+static void udp_exec(void) {
+    int fd = socket(AF_INET, SOCK_DGRAM, 0), gate[2];
+    check(fd >= 0 && pipe(gate) == 0 && fcntl(gate[1], F_SETFD, FD_CLOEXEC) == 0 &&
+          udp_echo_write(fd, "queued") && send_blocked_dns(fd, 7), "udp-exec-queue");
+    char number[16], reader[16];
+    snprintf(number, sizeof(number), "%d", fd);
+    snprintf(reader, sizeof(reader), "%d", gate[0]);
+    pid_t child = vfork();
+    if (child == 0) {
+        execl("/proc/self/exe", "net", "udp-exec-receiver", number, reader, (char *)NULL);
+        _exit(127);
+    }
+    close(gate[0]);
+    close(fd);
+    check(child > 0 && write(gate[1], "g", 1) == 1, "udp-exec-release");
+    close(gate[1]);
+    child_exited(child, "udp-exec-child");
 }
 
 static void loopback(int port) {
@@ -346,10 +553,17 @@ int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     const char *test = argc > 1 ? argv[1] : "";
     if (!strcmp(test, "tcp")) tcp();
+    else if (!strcmp(test, "tcp-fork")) tcp_fork();
     else if (!strcmp(test, "tcp6")) tcp6();
     else if (!strcmp(test, "nonblock")) nonblock();
     else if (!strcmp(test, "refused")) refused();
     else if (!strcmp(test, "udp")) udp();
+    else if (!strcmp(test, "udp-fork")) udp_fork(0);
+    else if (!strcmp(test, "udp-fork-late")) udp_fork(1);
+    else if (!strcmp(test, "udp-exec")) udp_exec();
+    else if (!strcmp(test, "udp-scm")) udp_scm();
+    else if (!strcmp(test, "udp-exec-receiver") && argc == 4) udp_exec_receiver(atoi(argv[2]), atoi(argv[3]));
+    else if (!strcmp(test, "dns-fork")) dns_fork();
     else if (!strcmp(test, "loopback") && argc > 2) loopback(atoi(argv[2]));
     else if (!strcmp(test, "denied")) denied();
     else if (!strcmp(test, "auth-denied")) auth_denied();
@@ -357,8 +571,8 @@ int main(int argc, char **argv) {
     else if (!strcmp(test, "fake-ip")) fake_ip();
     else if (!strcmp(test, "resolved")) resolved();
     else {
-        fprintf(stderr, "usage: net tcp|tcp6|nonblock|refused|udp|loopback PORT|denied|auth-denied|environment|"
-                        "fake-ip|resolved\n");
+        fprintf(stderr, "usage: net tcp|tcp-fork|tcp6|nonblock|refused|udp|udp-fork|udp-fork-late|udp-exec|udp-scm|dns-fork|"
+                        "loopback PORT|denied|auth-denied|environment|fake-ip|resolved\n");
         return 2;
     }
     printf("PASSED\n");

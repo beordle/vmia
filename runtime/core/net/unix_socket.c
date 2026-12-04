@@ -2,19 +2,22 @@
 //
 // An open file is a UnixFile: the endpoint's reference and the description's status flags. The
 // process keeps one KernelUnixLocal per endpoint it has open files of, with the wake watch its
-// waiters sleep on (core/wake.h). Every call that may wait tries, and on -EAGAIN subscribes, arms
+// waiters sleep on (core/event/wake.h). Every call that may wait tries, and on -EAGAIN subscribes, arms
 // and tries again before it sleeps with the process's locks released; guest memory is checked
 // again on every try, since another thread may have unmapped it meanwhile.
 
 #include "unix_socket.h"
 #include "../errno_map.h"
-#include "../fd_events.h"
-#include "../fs.h"
-#include "../instance.h"
-#include "../kernel_lock.h"
-#include "../socket.h"
-#include "../sys_signal.h"
-#include "../task.h"
+#include "core/fd/fd_events.h"
+#include "core/fd/files.h"
+#include "core/fs/tmpfs.h"
+#include "core/instance/instance.h"
+#include "core/event/epoll.h"
+#include "core/event/kernel_lock.h"
+#include "core/event/shared_pipe.h"
+#include "core/net/socket.h"
+#include "core/task/sys_signal.h"
+#include "core/task/task.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -176,9 +179,10 @@ static int64_t wait_for(UnixFile *file, int nonblock, int64_t timeout_ns, uint32
         int sleep = result == -LINUX_EAGAIN && again == wait;
         int woken = 0;
         if (sleep) {
-            kernel_block_begin_current();
+            const KernelBlockHooks *block = view->block ? view->block : &kernel_block_hooks;
+            block->unlock_before_sleep(block->ctx);
             woken = kernel_blocker_wait_interruptible(&blocker, deadline);
-            kernel_block_end_current();
+            block->lock_after_sleep(block->ctx);
         }
         kernel_wq_remove(queue, &waiter);
         if (borrowed) kernel_wake_unwatch(view->wake, &other);
@@ -554,10 +558,24 @@ static Instance *instance_of(void) {
     return task && task->process ? task->process->instance : NULL;
 }
 
-// The files of SCM_RIGHTS `fds` as rights: sockets by reference, host files held by the broker.
+static int collect_description(const GuestFdResource *resource, KernelUnixRight *right) {
+    KernelObjectId id;
+    unsigned kind;
+    if (kernel_event_file_id(resource, &id)) kind = KERNEL_UNIX_RIGHT_EVENT;
+    else if (kernel_shared_fifo_file_id(resource, &id)) kind = KERNEL_UNIX_RIGHT_FIFO;
+    else {
+        int shared = kernel_tmpfs_share_file(resource, NULL, 0, &id);
+        if (shared <= 0) return shared ? shared : -LINUX_EOPNOTSUPP;
+        kind = KERNEL_UNIX_RIGHT_TMPFS;
+    }
+    *right = (KernelUnixRight){.kind = (uint8_t)kind, .description = id};
+    return 0;
+}
+
+// Instance descriptions travel by ID, UNIX endpoints by reference and host files by broker hold.
 // On failure nothing is left held.
 static int collect_rights(UnixFile *self, const GuestSockets *sockets, const int32_t *fds, unsigned count,
-                          KernelUnixRight *rights) {
+                          KernelUnixRight *rights, GuestFileDescription **source_files) {
     Instance *instance = instance_of();
     int error = 0;
     unsigned index = 0;
@@ -568,33 +586,44 @@ static int collect_rights(UnixFile *self, const GuestSockets *sockets, const int
             break;
         }
         const GuestFdResource *resource = guest_file_resource(description);
+        int64_t native = instance && instance->unix_host_handle ? instance->unix_host_handle(resource)
+                       : resource->kind == GUEST_FILE_NATIVE ? (int64_t)resource->handle : -1;
         uint32_t ref;
         unsigned flags;
         if (kernel_unix_file(resource, &ref, &flags)) {
             UnixFile *other = resource->metadata;
             if (other->view != self->view) error = -LINUX_EOPNOTSUPP;
             else rights[index] = (KernelUnixRight){.kind = KERNEL_UNIX_RIGHT_ENDPOINT, .open_flags = flags, .endpoint = ref};
-        } else if (resource->kind == GUEST_FILE_NATIVE && instance && instance->hold_handle && instance->open_handle) {
+        } else if (native >= 0 && instance && instance->hold_handle && instance->open_handle) {
             int64_t hold;
             int open_flags = resource->ops && resource->ops->get_flags ? resource->ops->get_flags(resource->metadata)
                                                                        : KOPEN_RDWR;
-            error = instance->hold_handle(instance, (int64_t)resource->handle, &hold);
+            error = instance->hold_handle(instance, native, &hold);
             if (!error)
                 rights[index] = (KernelUnixRight){.kind = KERNEL_UNIX_RIGHT_HANDLE,
                                                   .open_flags = open_flags < 0 ? KOPEN_RDWR : (unsigned)open_flags,
                                                   .hold = hold};
+        } else if (resource->kind == GUEST_FILE_SOCKET) {
+            KernelObjectId id;
+            error = guest_socket_right_export(resource, &id);
+            if (!error) {
+                rights[index] = (KernelUnixRight){.kind = KERNEL_UNIX_RIGHT_SOCKET, .description = id};
+                source_files[index] = description;
+            }
         } else {
-            // Process-scoped objects (epoll, eventfd, timerfd, signalfd, in-memory pipes and files,
-            // /dev/fuse, internet sockets) do not travel (refactor/14-unix-sockets.md, section 6).
-            error = -LINUX_EOPNOTSUPP;
+            error = instance && instance->description_files && self->view == instance->unix_sockets
+                        ? collect_description(resource, &rights[index]) : -LINUX_EOPNOTSUPP;
+            if (!error) source_files[index] = description;
         }
-        guest_file_release(description);
+        if (!source_files[index]) guest_file_release(description);
         if (error) break;
     }
     if (error) {
-        for (unsigned taken = 0; taken < index; ++taken)
-            if (rights[taken].kind == KERNEL_UNIX_RIGHT_HANDLE && instance && instance->release_handle)
+        for (unsigned taken = 0; taken < index; ++taken) {
+            if (source_files[taken]) guest_file_release(source_files[taken]);
+            else if (rights[taken].kind == KERNEL_UNIX_RIGHT_HANDLE && instance && instance->release_handle)
                 instance->release_handle(instance, rights[taken].hold);
+        }
     }
     return error;
 }
@@ -606,6 +635,32 @@ static void release_rights(const KernelUnixRight *rights, unsigned count) {
             instance->release_handle(instance, rights[index].hold);
 }
 
+// The receipt keeps the record live while a fresh process hold is installed. A local
+// alias shares the existing wrapper, which already owns the process's single hold.
+static int install_event_or_fifo(Instance *instance, GuestFdTable *files, const KernelUnixRight *right,
+                                 unsigned flags) {
+    KernelObjectId id = right->description;
+    GuestFileDescription *wrapper = instance->description_files[id.index];
+    if (wrapper) {
+        int fd = guest_fd_add_file(files, guest_file_retain(wrapper), flags);
+        if (fd >= 0) kernel_object_right_installed(instance->objects, id);
+        return fd;
+    }
+    KernelObjects *objects = instance->objects;
+    int error = kernel_object_hold(objects, id, objects->processes->self, 0);
+    if (error) return error;
+    GuestFdResource resource;
+    error = right->kind == KERNEL_UNIX_RIGHT_EVENT ? kernel_event_file_adopt(instance, files->epolls, id, &resource)
+                                                    : kernel_shared_fifo_adopt(instance, id, &resource);
+    if (error) {
+        kernel_object_put(objects, id);
+        return error;
+    }
+    int fd = guest_fd_add(files, resource, flags);
+    if (fd >= 0) kernel_object_right_installed(objects, id);
+    return fd;
+}
+
 // A received file as a descriptor of this process: 0 or the descriptor, or an error with the
 // right let go of.
 static int install_right(UnixFile *self, const GuestSockets *sockets, const KernelUnixRight *right, int peek,
@@ -614,6 +669,24 @@ static int install_right(UnixFile *self, const GuestSockets *sockets, const Kern
     if (right->kind == KERNEL_UNIX_RIGHT_ENDPOINT)
         return install(view, sockets->files, right->endpoint, right->open_flags, cloexec);
     Instance *instance = instance_of();
+    if (right->kind != KERNEL_UNIX_RIGHT_HANDLE) {
+        unsigned flags = cloexec ? GUEST_FD_CLOEXEC : 0;
+        int fd;
+        switch (right->kind) {
+        case KERNEL_UNIX_RIGHT_SOCKET:
+            fd = guest_socket_right_install(sockets, instance, right->description, flags);
+            break;
+        case KERNEL_UNIX_RIGHT_TMPFS:
+            fd = kernel_tmpfs_install_right(instance, sockets->files, right->description, flags);
+            break;
+        default:
+            fd = instance && instance->description_files
+                     ? install_event_or_fifo(instance, sockets->files, right, flags) : -LINUX_EOPNOTSUPP;
+            break;
+        }
+        kernel_unix_right_drop(view, right, peek);
+        return fd;
+    }
     if (!instance || !instance->fetch_handle || !instance->open_handle) {
         kernel_unix_right_drop(view, right, peek);
         return -LINUX_EOPNOTSUPP;
@@ -718,12 +791,16 @@ static int64_t send_message(UnixFile *file, const GuestSockets *sockets, const G
     int given_set;
     if ((error = read_control(sockets, control, control_length, fds, &right_count, &given, &given_set))) return error;
     KernelUnixRight rights[KERNEL_UNIX_SCM_MAX];
-    if (right_count && (error = collect_rights(file, sockets, fds, right_count, rights))) return error;
+    // Keep local source descriptions live while a blocking send releases the FD lock.
+    GuestFileDescription *source_files[KERNEL_UNIX_SCM_MAX] = {0};
+    if (right_count && (error = collect_rights(file, sockets, fds, right_count, rights, source_files))) return error;
     Transfer transfer = {.memory = sockets->memory, .vectors = vectors, .count = count, .total = total,
                          .flags = flags, .to = has_name ? &address.name : NULL, .rights = rights,
                          .right_count = right_count, .given = given_set ? &given : NULL};
     int64_t result = send_transfer(file, &transfer, nonblocking(file, flags & LINUX_MSG_DONTWAIT ? KOPEN_NONBLOCK : 0));
     if (!transfer.rights_sent) release_rights(rights, right_count);
+    for (unsigned index = 0; index < right_count; ++index)
+        if (source_files[index]) guest_file_release(source_files[index]);
     return result;
 }
 
@@ -758,7 +835,8 @@ static int64_t write_control(UnixFile *file, const GuestSockets *sockets, uint64
     int peek = (transfer->flags & LINUX_MSG_PEEK) != 0, cloexec = (transfer->flags & LINUX_MSG_CMSG_CLOEXEC) != 0;
     int32_t fds[KERNEL_UNIX_SCM_MAX];
     for (unsigned index = 0; index < given; ++index) {
-        int fd = error ? -LINUX_EFAULT : install_right(file, sockets, &transfer->received[index], peek, cloexec);
+        if (error) kernel_unix_right_drop(file->view, &transfer->received[index], peek);
+        int fd = error ? error : install_right(file, sockets, &transfer->received[index], peek, cloexec);
         if (fd < 0) {
             if (!error) error = fd;
             *flags |= LINUX_MSG_CTRUNC;
@@ -776,8 +854,12 @@ static int64_t write_control(UnixFile *file, const GuestSockets *sockets, uint64
         memcpy(buffer + 8, &level, 4);
         memcpy(buffer + 12, &type, 4);
         memcpy(buffer + CMSG_HEADER, fds, 4 * (size_t)installed);
-        if (guest_copy_out(sockets->memory, control + used, buffer, (size_t)size)) error = -LINUX_EFAULT;
-        used += cmsg_align((size_t)size) < length - used ? cmsg_align((size_t)size) : (size_t)(length - used);
+        if (guest_copy_out(sockets->memory, control + used, buffer, (size_t)size)) {
+            for (unsigned index = 0; index < installed; ++index) guest_fd_close(sockets->files, fds[index]);
+            *flags |= LINUX_MSG_CTRUNC;
+        } else {
+            used += cmsg_align((size_t)size) < length - used ? cmsg_align((size_t)size) : (size_t)(length - used);
+        }
     }
     if (transfer->info.flags & KERNEL_UNIX_MSG_CTRUNC) *flags |= LINUX_MSG_CTRUNC;
     (void)error; // the bytes were received: as Linux, a failed install shows only as MSG_CTRUNC

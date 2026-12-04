@@ -1,0 +1,63 @@
+#ifndef ELF_RUNTIME_CORE_SYS_FILE_H
+#define ELF_RUNTIME_CORE_SYS_FILE_H
+
+// The file system calls of a process whose files are on the mount table (refactor/03-files.md,
+// 3b and 3c): every operation by path or on an open file, answered from KernelFiles, the file
+// systems mounted in it and the KernelFileOps of its open files.
+//
+// A host sets GuestHost.kernel_files to have core/syscall.c route these calls here instead of to
+// GuestHost.operation. Arguments are as core/syscall.c normalizes them (guest.h, GuestOperation).
+
+#include "core/fd/files.h"
+#include "core/guest.h"
+
+// Whether `op` is one kernel_files_operation answers.
+int kernel_files_handles(GuestOperation op);
+
+// Where the arguments differ from the system call's own:
+//   GUEST_UTIMENSAT  args[4] is how `times` is laid out: utimensat's timespecs, utimes's timevals
+//                    or utime's utimbuf (KERNEL_TIMES_*); utimes and utime come with AT_FDCWD
+//                    and flags 0
+//   GUEST_GETDENTS   args[3] nonzero asks for the old getdents's linux_dirent records
+//   GUEST_FCHMODAT   args[3] is fchmodat2's flags, 0 for fchmodat and chmod
+enum { KERNEL_TIMES_TIMESPEC = 0, KERNEL_TIMES_TIMEVAL = 1, KERNEL_TIMES_UTIMBUF = 2 };
+
+int64_t kernel_files_operation(KernelFiles *files, const GuestMemory *memory, GuestOperation op,
+                               const uint64_t args[6]);
+
+// read, write, readv and writev of an open file: guest memory `vectors` (already checked) through
+// a staging buffer. The process locks are dropped while the file waits (KernelFiles.block).
+int64_t kernel_files_transfer(KernelFiles *files, const GuestMemory *memory, GuestFdResource resource,
+                              const GuestIOVec *vectors, size_t count, int writing, int scalar);
+// pread, pwrite, preadv, pwritev and their v2 forms at an offset: the same, at file offset
+// `offset` (not negative), the file's own offset untouched. -ESPIPE for a file without one.
+int64_t kernel_files_transfer_at(const GuestMemory *memory, GuestFdResource resource, const GuestIOVec *vectors,
+                                 size_t count, int writing, int64_t offset);
+
+// chdir to `path`, a host string: for setting a process's first working directory.
+int kernel_files_chdir(KernelFiles *files, const char *path);
+
+// Opens guest path `path` (a host string) for the host itself, with open flags `kflags`: the open
+// file, with a reference, in *file. Returns 0 or a negative errno.
+int kernel_files_open(KernelFiles *files, const char *path, uint64_t kflags, GuestFileDescription **file);
+
+// The whole contents of a file that execve loads: a view the host mapped (KernelFileOps.view),
+// or a copy. Read-only either way.
+typedef struct {
+    const unsigned char *data;
+    size_t size;
+    void (*unview)(const unsigned char *view, size_t size); // NULL for a copy (malloc'ed)
+} KernelFileBytes;
+
+// The whole contents of the regular file at guest path `path`, which the guest may execute, for
+// loading programs and their interpreters; with `file`, *file is the open file it was read from,
+// with a reference (for /proc/self/exe). Returns 0 or a negative errno. Release the bytes with
+// kernel_file_bytes_release.
+int kernel_files_load(KernelFiles *files, const char *path, KernelFileBytes *bytes, GuestFileDescription **file);
+// The same of an open file: a program a host was handed open rather than by path.
+int kernel_file_load(GuestFileDescription *file, KernelFileBytes *bytes);
+void kernel_file_bytes_release(KernelFileBytes *bytes);
+// The stat of an open file, as fstat reports it.
+int kernel_file_stat(GuestFileDescription *file, KernelStat *out);
+
+#endif

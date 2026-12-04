@@ -1,11 +1,11 @@
-// Credentials (core/cred.c): the id transitions, capabilities, prctl, execve of set-ID files, the
-// permission rules, the owner record (core/owner.c) and --user's parsing. The expected values are
+// Credentials (core/task/cred.c): the id transitions, capabilities, prctl, execve of set-ID files, the
+// permission rules, the owner record (core/fd/owner.c) and --user's parsing. The expected values are
 // Linux's (kernel/sys.c, security/commoncap.c, fs/namei.c, fs/attr.c).
 
 #include "check.h"
-#include "cred.h"
+#include "core/task/cred.h"
 #include "errno_map.h"
-#include "owner.h"
+#include "core/fd/owner.h"
 
 #include <string.h>
 

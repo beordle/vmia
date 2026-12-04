@@ -31,17 +31,29 @@ _start:
     b unexpected
 
 probe_fd:
-    // Raw Darwin read from the descriptor assigned by the test.
+    // Read the descriptor assigned by the test using each binary's own ABI.
     sub sp, sp, #16
-    mov x16, #3
     mov x0, #9
     mov x1, sp
     mov x2, #1
+#ifdef __APPLE__
+    mov x16, #3
     svc #0x80
     add sp, sp, #16
-    b.cc allowed
+    b.cc native_read
     cmp x0, #9
     b.eq denied
+    b unexpected
+native_read:
+    cmp x0, #1
+    b.eq allowed
+#else
+    mov x8, #63
+    svc #0
+    add sp, sp, #16
+    cmn x0, #9  // -EBADF
+    b.eq denied
+#endif
     b unexpected
 
 allowed:

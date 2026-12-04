@@ -1,10 +1,10 @@
 // Region bookkeeping, free-range search, the memory system calls and the guest address layout
-// (core/mm.c), with x86-64's 4 KiB pages and with aarch64's 16 KiB guest pages on a host with
+// (core/mm/mm.c), with x86-64's 4 KiB pages and with aarch64's 16 KiB guest pages on a host with
 // smaller ones.
 
 #include "check.h"
 #include "errno_map.h"
-#include "mm.h"
+#include "core/mm/mm.h"
 #include "abi/guest_abi.h"
 
 #include <stdlib.h>
@@ -28,7 +28,7 @@ static uint64_t tracked_bytes(const GuestMemory *memory) {
 
 // A host whose mappings exist only in the region list: it records what it was asked to do and
 // refuses, as taken by something else, the range starting at `taken`. It counts the ranges it is
-// given that are not whole guest pages: core/mm.h promises none.
+// given that are not whole guest pages: core/mm/mm.h promises none.
 static uint64_t taken, maps, moves, unaligned;
 
 static void check_pages(const MmSpace *space, uint64_t start, uint64_t size) {

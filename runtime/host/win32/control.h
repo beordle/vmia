@@ -24,7 +24,7 @@
 
 // What the worker does for the channel.
 typedef struct {
-    // Freezes the process and writes its whole snapshot through `emit` (core/snapshot.h's
+    // Freezes the process and writes its whole snapshot through `emit` (core/snapshot/snapshot.h's
     // SnapshotWriter.emit). Returns 0, or a negative Linux errno with why in `message`. The
     // process stays frozen until `resume`.
     int (*take)(int (*emit)(void *context, const void *data, size_t size), void *context, char *message,

@@ -3,12 +3,12 @@
 
 // A guest's file system calls for tests/core: guest memory in an arena, a descriptor table and a
 // mount table (`files`), and one helper per call, which goes through kernel_files_operation
-// (core/sys_file.h) as a guest's would. A test mounts what it needs on `files`.
+// (core/fd/sys_file.h) as a guest's would. A test mounts what it needs on `files`.
 
 #include "abi_wire.h"
 #include "check.h"
 #include "errno_map.h"
-#include "sys_file.h"
+#include "core/fd/sys_file.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -68,7 +68,7 @@ static inline int64_t transfer(int64_t fd, uint64_t address, size_t size, int wr
     const GuestFdResource *resource = guest_fd_get(&table, (int)fd);
     if (!resource) return -LINUX_EBADF;
     GuestIOVec vector = {{address}, size};
-    return kernel_files_transfer(&files, &memory, *resource, &vector, 1, writing);
+    return kernel_files_transfer(&files, &memory, *resource, &vector, 1, writing, 1);
 }
 
 static inline int64_t write_text(int64_t fd, const char *text) {

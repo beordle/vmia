@@ -64,12 +64,12 @@
 
 两个特例：
 
-- **vDSO**：字节来自运行时本身（`core/vdso.c`），身份就是翻译器的构建标识，按内置镜像缓存。
+- **vDSO**：字节来自运行时本身（`core/task/vdso.c`），身份就是翻译器的构建标识，按内置镜像缓存。
 - **Linux worker 自己装入的程序**：它把程序的段读进私有匿名内存（perf-shadow.md 第 3 步剩下的问题 4），区域没有文件。装载器知道它从哪个文件、哪个偏移读的，所以由装载器给区域记下来源（第 1.2 节），效果与文件映射相同。改用文件映射装入只读段是另一件事，两者不冲突。Windows 的 rootfs pack 同理：pack 是宿主文件，成员在 pack 里的偏移进入来源。
 
 ### 1.2 区域的来源
 
-`core/mm.h` 的区域记录（`GuestRegion` 旁，mm 内部的表）增加：
+`core/mm/mm.h` 的区域记录（`GuestRegion` 旁，mm 内部的表）增加：
 
 ```c
 typedef struct {
@@ -291,7 +291,7 @@ worker 写不了缓存目录：Linux 上它拿到的目录句柄是只读打开�
 | 删除 | 位置 |
 | --- | --- |
 | 整镜像翻译：从入口点递归下降、`Build`、`build_image`、`build_block` 的递归部分、`link_built` 的全镜像链接 | `engine/shadow/x86_64_image.c` |
-| 入口点：`GuestCodeImage.entries`，`elf_function_addresses` 和 `.eh_frame_hdr` 的 FDE 枚举（vDSO 的 `core/vdso.c` 也用它，一并去掉） | `core/elf.c`、`core/program.c`、`core/vdso.c` |
+| 入口点：`GuestCodeImage.entries`，`elf_function_addresses` 和 `.eh_frame_hdr` 的 FDE 枚举（vDSO 的 `core/task/vdso.c` 也用它，一并去掉） | `core/task/elf.c`、`core/task/program.c`、`core/task/vdso.c` |
 | 后台翻译：作业队列、`run_jobs`、`X86ShadowHost.start_thread`、`run_apart`、`x86_shadow_finish_images`、`x86_shadow_fork_child` 里作业的部分、Linux 的 `start_thread`/`run_apart`、broker `end_instance` 里为副本写的注释和 `waitpid(0)` 的理由 | `x86_64_image.c`、`linux/shadow.c`、`linux/broker.c`、`windows/worker.c` |
 | 模式：`X86ShadowMode`（`aot`、`aot-wait`、`shadow`），`ELFRUN_ENGINE`，`--engine`，`x86_shadow_configure` 的 `engine` 参数，Windows worker 选项 `OPTION_ENGINE` | `engine/shadow/x86_64.h`、`x86_64_config.c`、`linux/worker.c`、`windows/worker_options.c` |
 | 按内容作键和整镜像校验：`copy_code`、`copy_current`、`image_key` 对代码的哈希、`validate` 里的记录 SHA-256 | `x86_64_image.c` |

@@ -92,4 +92,4 @@
 
 - aarch64 的 `aarch64_page_same_source` 机制更好，x86 应采用（第 3 步）。
 - aarch64 引擎核心在 `macos/fixed_native.c` 和 `windows/aarch64_worker.c` 里各有一份（第 2 步）。
-- macOS 的快照：guest 内存还不在 `core/mm.h` 的 `MmSpace` 上（`mmap(NULL)` 由宿主选地址），控制通道和 `--restore` 要动 `macos/worker.c`（11-snapshot.md“aarch64”）。
+- macOS 的快照：guest 内存还不在 `core/mm/mm.h` 的 `MmSpace` 上（`mmap(NULL)` 由宿主选地址），控制通道和 `--restore` 要动 `macos/worker.c`（11-snapshot.md“aarch64”）。

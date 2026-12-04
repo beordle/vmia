@@ -12,6 +12,7 @@
 
 static int parent_tid;
 static _Atomic int child_tid;
+static atomic_int rendezvous;
 static atomic_int observed_child_tid;
 static atomic_int allow_exit;
 
@@ -61,8 +62,16 @@ static int child(void *unused) {
 
 static void *release_child(void *unused) {
     (void)unused;
-    struct timespec delay = { .tv_nsec = 20000000 };
-    while (nanosleep(&delay, &delay) && errno == EINTR) {}
+    // Confirm the parent is queued on child_tid before letting the raw thread exit.
+    long moved;
+    do {
+        moved = syscall(SYS_futex, &rendezvous, FUTEX_CMP_REQUEUE, 0, 1, &child_tid, 0);
+        if (!moved) sched_yield();
+    } while (!moved);
+    if (moved != 1) {
+        perror("requeue waiter onto child TID");
+        _exit(1);
+    }
     atomic_store(&allow_exit, 1);
     return NULL;
 }
@@ -85,13 +94,14 @@ int main(void) {
 
     pthread_t releaser;
     if (pthread_create(&releaser, NULL, release_child, NULL)) return 1;
-    const struct timespec timeout = { .tv_sec = 1 };
-    while (atomic_load(&child_tid) != 0) {
-        if (syscall(SYS_futex, &child_tid, FUTEX_WAIT, tid, &timeout, NULL, 0) < 0 &&
-            errno != EAGAIN && errno != EINTR) {
-            perror("wait for clear_child_tid");
-            return 1;
-        }
+    const struct timespec timeout = { .tv_sec = 2 };
+    long waited = syscall(SYS_futex, &rendezvous, FUTEX_WAIT, 0, &timeout, NULL, 0);
+    int error = waited < 0 ? errno : 0;
+    int cleared_tid = atomic_load(&child_tid);
+    if (waited != 0 || cleared_tid != 0) {
+        fprintf(stderr, "wait for clear_child_tid: result=%ld errno=%d TID word=%d\n",
+                waited, error, cleared_tid);
+        return 1;
     }
     if (pthread_join(releaser, NULL) || munmap(stack, stack_size)) return 1;
     puts("clone set and clear TID OK");

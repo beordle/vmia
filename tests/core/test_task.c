@@ -2,8 +2,8 @@
 
 #include "check.h"
 #include "errno_map.h"
-#include "sys_exec.h"
-#include "sys_task.h"
+#include "core/task/sys_exec.h"
+#include "core/task/sys_task.h"
 
 #include <string.h>
 

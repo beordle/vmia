@@ -8,7 +8,7 @@
 // Each open opens the file anew through the host (`open`), so every open has an open file
 // description of its own. Below the file there is nothing: any longer path is ENOTDIR.
 
-#include "../fs.h"
+#include "core/fs/fs.h"
 
 typedef struct {
     // A new open file of the file, with open flags `kflags` (KOPEN_*). 0 or a negative Linux errno.

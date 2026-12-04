@@ -10,12 +10,12 @@
 // for its architecture; a worker runs guests of one architecture only.
 
 #include "../core/guest.h"
-#include "../core/signal.h"
+#include "core/task/signal.h"
 #include "signal_layout.h"
 
 typedef struct GuestContext GuestContext;
 
-// A signal on its way into a handler (core/sys_signal.c, kernel_signal_deliver).
+// A signal on its way into a handler (core/task/sys_signal.c, kernel_signal_deliver).
 typedef struct {
     int signal;
     LinuxSigAction action;
@@ -73,7 +73,7 @@ typedef struct GuestAbi {
     // -EFAULT (also for state a CPU of the model would refuse to load).
     int (*signal_frame_pop)(const GuestMemory *memory, const GuestSignalLayout *layout, GuestContext *regs,
                             uint64_t *mask, LinuxStackT *altstack);
-    // Snapshots (core/snapshot.h): the registers as a record that does not depend on the host,
+    // Snapshots (core/snapshot/snapshot.h): the registers as a record that does not depend on the host,
     // little-endian, with the vector state in the architecture's own layout rather than the host
     // CPU's (refactor/11-snapshot.md). encode returns the record's size, and writes it only when
     // that is at most `capacity` (GUEST_CONTEXT_RECORD_MAX always is). decode fills `regs`, whose

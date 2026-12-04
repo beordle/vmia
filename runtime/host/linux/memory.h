@@ -3,8 +3,8 @@
 
 // Guest memory on a Linux host. Guest addresses are host addresses: every guest mapping is a
 // host mapping at the same address, inside the guest window [low, high) below every host
-// mapping (host/linux/engine.h). The window covers core/mm.h's arena, where everything the guest does
-// not place itself goes, and reaches below it for fixed-address programs and MAP_FIXED. The memory system calls are core/mm.h's on this window; this file
+// mapping (host/linux/engine.h). The window covers core/mm/mm.h's arena, where everything the guest does
+// not place itself goes, and reaches below it for fixed-address programs and MAP_FIXED. The memory system calls are core/mm/mm.h's on this window; this file
 // gives them the host's mmap, munmap, mprotect, madvise and mremap.
 //
 // Callers of the functions that change it hold the process lock (worker.c, KernelLocks.big in
@@ -15,7 +15,7 @@
 
 #include "../../core/guest.h"
 #include "../../core/host_sync.h"
-#include "../../core/mm.h"
+#include "core/mm/mm.h"
 
 typedef struct {
     GuestMemory memory;
@@ -53,16 +53,16 @@ void linux_memory_reset(LinuxAddressSpace *space);
 int linux_memory_shared(const LinuxAddressSpace *space);
 
 // Maps the main thread's stack, `size` bytes read-write, where the layout puts what the loader
-// maps first (core/mm.h: at the top of the arena), and records it as GuestMemory.stack. Returns
+// maps first (core/mm/mm.h: at the top of the arena), and records it as GuestMemory.stack. Returns
 // the lowest address or a negative Linux errno.
 int64_t linux_memory_map_stack(LinuxAddressSpace *space, uint64_t size);
 
-// Maps [start, start + size) read-write for the loader (core/mm.h's mm_place): at exactly `start`
+// Maps [start, start + size) read-write for the loader (core/mm/mm.h's mm_place): at exactly `start`
 // when `fixed`, else where the layout puts it, at `start` if that is free (0: no preference).
 // Returns the address or a negative Linux errno.
 int64_t linux_memory_reserve(LinuxAddressSpace *space, uint64_t start, uint64_t size, int fixed);
 
-// core/mm.h's view of the space, for core/ code that maps or protects in it itself (a snapshot's
+// core/mm/mm.h's view of the space, for core/ code that maps or protects in it itself (a snapshot's
 // restore). The caller holds the process lock, and no other thread runs.
 MmSpace linux_memory_view(LinuxAddressSpace *space);
 

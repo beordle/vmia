@@ -2,7 +2,7 @@
 #define ELF_RUNTIME_CORE_OVERLAYFS_H
 
 // overlayfs: file systems stacked into one, as Linux's overlay file system stacks them
-// (Documentation/filesystems/overlayfs.rst), as a KernelFsOps (core/fs.h).
+// (Documentation/filesystems/overlayfs.rst), as a KernelFsOps (core/fs/fs.h).
 //
 // The layers are any file systems: one writable upper layer, tmpfs or a host directory, and one
 // or more lower layers that are only read, such as a rootfs image (core/fs/imagefs.h). Every layer
@@ -55,7 +55,7 @@
 // directory found above a lower layer is asked whether it is opaque: a name only a lower layer has,
 // in a directory the upper layer has too, costs the upper layer two lookups.
 //
-// What the directory entry cache keeps of it (KernelFsOps.cache_policy, core/dcache.h) is what every
+// What the directory entry cache keeps of it (KernelFsOps.cache_policy, core/fs/dcache.h) is what every
 // layer allows: an image (IMMUTABLE) under a tmpfs or a host directory the instance owns (TRUST) is
 // TRUST; a layer that someone outside may change (REVALIDATE) makes it REVALIDATE, and the overlay
 // then looks the name up again to revalidate it; a layer whose names are not kept makes it NONE.
@@ -68,11 +68,11 @@
 // looks for one, a node with one asks the upper layer where the directory is now.
 //
 // Every call is serialized by the caller (core/'s file system calls hold the process's FD lock,
-// core/kernel_lock.h); the overlay keeps no lock of its own across the layers' calls, as a layer
+// core/event/kernel_lock.h); the overlay keeps no lock of its own across the layers' calls, as a layer
 // that blocks drops that lock. Nodes, which the cache shares between threads, change only by
 // atomic steps.
 
-#include "../fs.h"
+#include "core/fs/fs.h"
 
 enum { KERNEL_OVERLAY_LAYERS_MAX = 8 }; // the upper layer and the lower ones
 

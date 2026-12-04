@@ -456,7 +456,7 @@ static pid_t start_daemon(void) {
     return pid;
 }
 
-// The ways a path comes to the mount (core/fs.c finds a mount by its path's length first): through
+// The ways a path comes to the mount (core/fd/files.c finds a mount by its path's length first): through
 // "..", through a symlink to the mount point, and from a working directory above it; a sibling
 // whose path is as long as the mount point's is not in the mount.
 static void check_mount_paths(void) {

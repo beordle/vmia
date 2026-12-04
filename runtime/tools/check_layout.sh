@@ -77,7 +77,7 @@ if ! awk -v rules=tools/layout_rules.txt -v known=tools/layout_known.txt -v file
     function breaks(file, target) {
         key = file " " target
         if (key in listed) { seen[key] = 1; return }
-        printf "check_layout: %s:%d includes %s, which %s may not (tools/layout_rules.txt)\n", file, FNR, target, rule(dirname(file)) == "" ? "it" : rule(dirname(file)) "/" > "/dev/stderr"
+        printf "check_layout: %s:%d includes %s, which %s may not (tools/layout_rules.txt)\n", file, FNR, target, (rule(dirname(file)) == "" ? "it" : rule(dirname(file)) "/") > "/dev/stderr"
         bad = 1
     }
     BEGIN {

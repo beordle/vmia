@@ -1,4 +1,4 @@
-// Path resolution across mounts (core/fs.c, kernel_path_resolve) through the file system calls:
+// Path resolution across mounts (core/fd/files.c, kernel_path_resolve) through the file system calls:
 // symbolic links whose targets lead into another mount, ".." across mount boundaries, loops,
 // O_NOFOLLOW, AT_SYMLINK_NOFOLLOW, trailing slashes and magic links. The root and /data are two
 // tmpfs instances; /proc is procfs.

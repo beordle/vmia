@@ -10,7 +10,7 @@ Code: `core/net/identity.h` (the identity, and `kernel_net_classify`: where an a
 `core/net/loopback.h` (the instance's loopback table), `core/net/egress.h` (the egress interface,
 the configured handler and its setting), `core/net/socks5.h` (the SOCKS5 client, pure),
 `core/net/dns.h` (the DNS strategies and their rules), `core/net/dns_wire.h` (DNS messages),
-`core/net/dns_map.h` (fake-ip's table of names), `core/socket.c` (where they meet the host socket).
+`core/net/dns_map.h` (fake-ip's table of names), `core/net/socket.c` (where they meet the host socket).
 Tests: `tests/core/test_loopback.c`, `tests/core/test_net_identity.c`, `tests/core/test_egress.c`,
 `tests/core/test_dns.c`, `tests/core/test_socket_egress.c`, `tests/core/test_instance.c`,
 `tests/linux/loopback.c`, `tests/net/`.
@@ -101,7 +101,7 @@ socks5://[USER[:PASSWORD]@]HOST:PORT    every non-local destination through this
 
 `HOST` is a numeric IPv4 address or a bracketed IPv6 one; `USER` and `PASSWORD` may use `%XX`
 escapes. A richer handler (per-destination rules) implements `KernelEgress` itself; nothing in
-`core/socket.c` assumes the configured one.
+`core/net/socket.c` assumes the configured one.
 
 - Linux worker: `ELFRUN_EGRESS`. The worker reads it, overwrites the value in its own memory and
   removes it from the environment before the guest starts, so the guest's `environ` and
@@ -179,7 +179,11 @@ is the server's reply, or the server's own address when the reply has the unspec
   and `getpeername` returns it: Linux's semantics. (`connect` to `AF_UNSPEC`, which dissolves the
   peer on Linux, fails with `EAFNOSUPPORT` for every socket, as it did before.)
 - Datagrams the handler sends directly use the host socket as usual, so one socket may mix both.
-- Closing the socket closes the control connection, which ends the association on the server.
+- The Linux x86-64 and Windows x64 workers share the relay address in the open description
+  (`core/net/socket_state.h`). The first holder to use the proxy negotiates the association.
+  The broker keeps its native TCP control socket until the last holder closes or exits.
+  Every holder sends on the inherited UDP data socket. Windows gives the control socket to
+  the broker with Winsock duplication and Linux passes its FD over the broker channel.
 - The association is made synchronously, also on a nonblocking socket: the first `sendto` waits for
   the handshake (with the locks dropped). A UDP send that returned `EAGAIN` until the association
   was made would surprise programs that expect UDP sends never to block.
@@ -340,7 +344,7 @@ A guest TCP or UDP socket on one of these addresses is a host socket on the host
 (`127.0.0.1`, or `::1` for an IPv6 name the host can carry), bound to a port the host picks. The
 instance's table (`core/net/loopback.h`, `KernelLoopbackTable`) holds, for each such socket, its
 guest name (address and port, the protocol, `SO_REUSEADDR`, `SO_REUSEPORT`, `IPV6_V6ONLY`, whether
-it listens) and the host address that carries it. `core/socket.c` turns guest names into host
+it listens) and the host address that carries it. `core/net/socket.c` turns guest names into host
 addresses on the way in and back on the way out:
 
 | Call | What the table does |
@@ -438,7 +442,7 @@ shows through.
 
 Every way the kernel tells the guest about its network answers from that one table:
 
-- netlink `RTM_GETLINK`, `RTM_GETADDR`, `RTM_GETROUTE` (`core/netlink.c`): what `ip`, `getifaddrs`
+- netlink `RTM_GETLINK`, `RTM_GETADDR`, `RTM_GETROUTE` (`core/net/netlink.c`): what `ip`, `getifaddrs`
   and `if_nameindex` read;
 - the interface ioctls on any socket (`SIOCGIFNAME`, `SIOCGIFCONF`, `SIOCGIFFLAGS`, `SIOCGIFADDR`,
   `SIOCGIFDSTADDR`, `SIOCGIFBRDADDR`, `SIOCGIFNETMASK`, `SIOCGIFMETRIC`, `SIOCGIFMTU`,
@@ -451,7 +455,7 @@ Every way the kernel tells the guest about its network answers from that one tab
 - `/etc/hosts` (`localhost`, and `elfrun` at `10.0.2.15`), `/etc/hostname` and `/etc/resolv.conf`,
   mounted read-only over the root file system's as a container runtime does
   (`KERNEL_VFS_MOUNT_IDENTITY`: the Linux and Windows workers; macOS keeps its root's);
-- the names `core/socket.c` reports for sockets.
+- the names `core/net/socket.c` reports for sockets.
 
 Socket addresses follow it. A socket bound to `10.0.2.15` is in the instance's loopback network
 (above): its host socket is on the host's loopback, and only the instance and published ports
@@ -470,9 +474,9 @@ socket on that port, or is dropped when there is none.
 A proxied connection is host socket state plus a handshake on it; neither survives a snapshot
 restore. The rule for when sockets are carried across a restore: a proxied TCP socket reports
 `ECONNRESET` on its next use (what a peer that went away gives), and a UDP socket with an
-association makes a new one on its next proxied datagram. Today no worker carries sockets across a
-restore: a Windows fork child's sockets are closed (`90-known-defects.md`, threads and processes),
-and a Linux fork child shares the parent's host sockets, so a proxied connection simply continues.
+association makes a new one on its next proxied datagram. A process handoff within a live instance
+preserves the UDP association and the DNS answer FIFO. The FIFO holds up to 64 datagrams across
+the instance. Its nonempty state contributes read readiness to poll and shared epoll.
 The handler itself comes back from the worker's settings. fake-ip's table is in the snapshot
 (`SNAPSHOT_DNS_MAP`): a guest that holds fake addresses connects to them after a restore as before,
 and the restoring worker must have the same fake-ip pools.

@@ -5,9 +5,9 @@
 
 #include "abi/x86_64/context.h"
 #include "abi/guest_abi.h"
-#include "kernel_lock.h"
-#include "sys_signal.h"
-#include "task.h"
+#include "core/event/kernel_lock.h"
+#include "core/task/sys_signal.h"
+#include "core/task/task.h"
 
 #include <stdint.h>
 #include <string.h>

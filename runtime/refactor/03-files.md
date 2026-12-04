@@ -132,8 +132,8 @@ int64_t windows_host_mount_unlink(WindowsHostMount *m, const char *abs, int rmdi
 | `blob_ops`、`listing_ops`、`device_ops`、tmpfs 的 `file_ops` | `core/fs/kernfs.c`、`devfs.c`、`tmpfs.c` |
 | `eventfd_ops`、`timerfd_ops`、`epoll_ops` | `core/epoll.c:100`、`222`、`353` |
 | `pipe_ops`、`pair_ops` | `core/pipe.c:245`、`384` |
-| `signalfd_ops` | `core/signal.c:284` |
-| `netlink_ops` | `core/netlink.c:423` |
+| `signalfd_ops` | `core/task/signal.c:284` |
+| `netlink_ops` | `core/net/netlink.c:423` |
 | `host_dir_file_ops` | `windows/host_dir.c:311`，没有 `getdents` |
 
 **没有 `ops` 表、靠 `kind` 分支处理的对象：** `GUEST_FILE_NATIVE`、`STREAM`、`DIRECTORY`、`PTY_MASTER`、`PTY_SLAVE`、`EVENT`、`ROOTFS`、`SOCKET`。
@@ -176,7 +176,7 @@ int (*host_mapping)(void *obj, HostMapSource *out);         // 阶段 4e 的 mem
 | win 继承的标准流（`NativeStream`） | `windows/worker.c` 或新文件 | `native_stream_io`、`staged_stream_io` 385-416、`stream_set_flags` 1013-1026 |
 | win rootfs 镜像文件（`ROOTFS`） | `windows/rootfs.c` | 该文件的 `read`、`pread`、`seek`、`getdents` |
 | win 宿主挂载的目录 | `windows/host_dir.c` | 给 `host_dir_file_ops` 补 `getdents` |
-| socket | `core/socket.c` | 现有函数，包装成 `KernelFileOps` 加 `KernelSocketOps` |
+| socket | `core/net/socket.c` | 现有函数，包装成 `KernelFileOps` 加 `KernelSocketOps` |
 
 4. 每张表里读写函数的缓冲区是**宿主内存**。guest 内存的校验和分块拷贝由 `core/` 负责（`core/file_io.c:8-69` 已有分块，上限 64 KiB）。
 
@@ -495,9 +495,9 @@ macOS 的实现返回两个宿主管道 fd 包成的流对象（取自 `pipe_gue
 
 ## 收尾：删除 `GuestOperation`（阶段 4 之后）
 
-3a 到 3d 完成后，文件类的枚举项全部删除；阶段 4 完成后，枚举里只剩 socket 类（`GUEST_SOCKET` 到 `GUEST_RECVMSG`）。它们在两个平台上已经统一交给 `core/socket.c` 的 `guest_socket_operation`（mac 2482，win 1119）。
+3a 到 3d 完成后，文件类的枚举项全部删除；阶段 4 完成后，枚举里只剩 socket 类（`GUEST_SOCKET` 到 `GUEST_RECVMSG`）。它们在两个平台上已经统一交给 `core/net/socket.c` 的 `guest_socket_operation`（mac 2482，win 1119）。
 
-1. `linux.c` 的分发表直接调用 `core/socket.c` 里按操作拆开的函数。
+1. `linux.c` 的分发表直接调用 `core/net/socket.c` 里按操作拆开的函数。
 2. 删除 `GuestOperation` 枚举、`GuestHost.operation`、三个平台的 `operation()`。
 3. `GuestHost` 此时只剩 `files` 和 `events`。`files` 已在 `KernelProcess` 里；`events`（`GuestFdEventOps`）改为 `Host.events`。删除 `GuestHost`。
 

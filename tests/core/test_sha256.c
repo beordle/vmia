@@ -1,7 +1,7 @@
-// core/sha256.c against the FIPS 180-4 example vectors, and incremental hashing in odd pieces.
+// core/util/sha256.c against the FIPS 180-4 example vectors, and incremental hashing in odd pieces.
 
 #include "check.h"
-#include "sha256.h"
+#include "core/util/sha256.h"
 
 #include <stdio.h>
 #include <string.h>

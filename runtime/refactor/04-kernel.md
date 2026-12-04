@@ -121,7 +121,7 @@ typedef struct HostProc {                                     // 4f
 
 | 层 | 负责 |
 | --- | --- |
-| `core/signal.c` | 处置表、掩码、备用栈的读写和校验；线程级和进程级待决队列、实时信号队列；选出下一个要投递的信号，应用 `SA_RESETHAND`、`SA_NODEFER`，算出处理函数运行期间的掩码；默认动作的分类；`SA_RESTART` 的判定；是否切换到备用栈；`execve` 时重置处置表；`sigsuspend`、`sigtimedwait`、`rt_sigqueueinfo`、`kill` 的参数处理和路由；`ppoll` 等调用期间的临时掩码；**投递的编排**（`kernel_signal_deliver`） |
+| `core/task/signal.c` | 处置表、掩码、备用栈的读写和校验；线程级和进程级待决队列、实时信号队列；选出下一个要投递的信号，应用 `SA_RESETHAND`、`SA_NODEFER`，算出处理函数运行期间的掩码；默认动作的分类；`SA_RESTART` 的判定；是否切换到备用栈；`execve` 时重置处置表；`sigsuspend`、`sigtimedwait`、`rt_sigqueueinfo`、`kill` 的参数处理和路由；`ppoll` 等调用期间的临时掩码；**投递的编排**（`kernel_signal_deliver`） |
 | `abi/<arch>/signal_frame.c` | Linux 信号帧在 guest 栈上的布局：写入、读回 |
 | 引擎 | 在安全点调用 `kernel_signal_deliver`；提供 `context_get`、`context_set`；实现 `kick` |
 | 宿主 | 宿主信号的接收和号码映射（只有 Darwin 需要）；`HostThread.interrupt`；`HostProc.terminate_by_signal` |
@@ -130,7 +130,7 @@ typedef struct HostProc {                                     // 4f
 
 **做什么。**
 
-1. 在 `core/signal.h` 增加以 `KernelTask *` 为参数的接口：
+1. 在 `core/task/signal.h` 增加以 `KernelTask *` 为参数的接口：
 
 ```c
 int64_t sys_rt_sigaction(KernelTask *task, const uint64_t args[6]);
@@ -176,20 +176,20 @@ void kernel_signal_swap_mask(KernelTask *task, uint64_t new_mask, uint64_t *old_
 **完成标准。**
 
 - 上述 9 个枚举项和 `exchange_signal_mask` 删除。
-- `fixed_native.c` 里没有直接读写处置表、掩码、待决队列的代码，只通过 `core/signal.h` 的接口。
+- `fixed_native.c` 里没有直接读写处置表、掩码、待决队列的代码，只通过 `core/task/signal.h` 的接口。
 - `grep -n 'rt_queue\|thread_pending' macos/` 无结果。
 - `abi/aarch64/signal_frame.c` 不包含任何宿主头文件，在 Linux 上有单元测试：写入一个帧再读回，寄存器一致；帧内各字段的偏移与 Linux 的 `struct rt_sigframe` 一致。
 - `tests/core/test_signal.c`：`kernel_signal_take` 的选择顺序（线程级先于进程级，标准信号先于实时信号，实时信号按号码从小到大）、`SA_RESETHAND`、`SA_NODEFER`、`SIGKILL` 和 `SIGSTOP` 不可屏蔽、`SA_RESTART` 对可重启和不可重启 syscall 的区别。
 
 **验证用例。** `signal.*`、`thread.*`；gVisor 的 `sigaction`、`sigprocmask`、`sigaltstack`、`sigtimedwait`、`kill`、`signalfd`、`ppoll`、`pselect`、`epoll`。按 `PERFORMANCE_HANDOFF.md` 复测，确认异步投递路径没有变慢。
 
-**进展。** 第一次提交（处置表、掩码）已完成：`core/sys_signal.c` 实现 `rt_sigaction`、`rt_sigprocmask`、`kernel_signal_swap_mask`（`ppoll`、`pselect6`、`epoll_pwait` 的临时掩码）和 `kernel_signal_on_exec`；处置表是 `KernelProcess.actions`，掩码是 `KernelTask.signal_mask`，新线程经 `kernel_task_clone` 继承。`GUEST_SIGACTION`、`GUEST_SIGMASK` 和 `GuestHost.exchange_signal_mask` 已删除，四个 worker 的副本随之删除；macOS 只剩一份掩码（2.3 的修正一并完成：`darwin_guest.c` 的线程局部掩码和 `DarwinThread.signal_mask` 都换成当前线程的 `KernelTask`，经 `darwin_guest_attach_task` 指定）。单元测试是 `tests/core/test_signal.c`。备用栈随第三次提交（信号帧）一起进 core，因为 `SS_ONSTACK` 要看 guest 的栈指针。
+**进展。** 第一次提交（处置表、掩码）已完成：`core/task/sys_signal.c` 实现 `rt_sigaction`、`rt_sigprocmask`、`kernel_signal_swap_mask`（`ppoll`、`pselect6`、`epoll_pwait` 的临时掩码）和 `kernel_signal_on_exec`；处置表是 `KernelProcess.actions`，掩码是 `KernelTask.signal_mask`，新线程经 `kernel_task_clone` 继承。`GUEST_SIGACTION`、`GUEST_SIGMASK` 和 `GuestHost.exchange_signal_mask` 已删除，四个 worker 的副本随之删除；macOS 只剩一份掩码（2.3 的修正一并完成：`darwin_guest.c` 的线程局部掩码和 `DarwinThread.signal_mask` 都换成当前线程的 `KernelTask`，经 `darwin_guest_attach_task` 指定）。单元测试是 `tests/core/test_signal.c`。备用栈随第三次提交（信号帧）一起进 core，因为 `SS_ONSTACK` 要看 guest 的栈指针。
 
 第二、三次提交（队列、选择、投递编排、x86-64 信号帧）已在 Linux x86-64 上完成，macOS 和 Windows 的迁移还没做。落地后的接口与上面的草案有几处不同，以代码为准：
 
-- **待决队列。** `KernelSignalQueue`（`core/signal.h`）是无锁的"每个号码一个槽位"队列，宿主信号处理函数可以直接排队：`claimed` 位先占槽、写 info、再置 `set` 位，取的一方用 `fetch_and` 抢位。线程级队列是 `KernelTask.pending`，进程级是 `KernelProcess.shared_pending`。原来带锁的 `KernelSignalState`（signalfd 和 macOS、Windows 用）改为建在它之上，不再有第二份位图和 info 数组。实时信号另有先进先出的链表，同号多次排队都保留。
+- **待决队列。** `KernelSignalQueue`（`core/task/signal.h`）是无锁的"每个号码一个槽位"队列，宿主信号处理函数可以直接排队：`claimed` 位先占槽、写 info、再置 `set` 位，取的一方用 `fetch_and` 抢位。线程级队列是 `KernelTask.pending`，进程级是 `KernelProcess.shared_pending`。原来带锁的 `KernelSignalState`（signalfd 和 macOS、Windows 用）改为建在它之上，不再有第二份位图和 info 数组。实时信号另有先进先出的链表，同号多次排队都保留。
 - **排队与唤醒。** `kernel_signal_post(process, task, info)` 可在信号处理函数里调用；`task` 为 NULL 表示发给进程。每次排队把 `KernelProcess.signal_events` 加一并调 `HostThread.signal_posted`；等信号的线程（`sigsuspend`、`pause`）在 `HostThread.wait_signal(process, seen, timeout)` 上睡，Linux 上是这个计数器上的 futex。Linux 宿主上，阻塞中的宿主调用被宿主信号本身打断（`EINTR`），运行中的线程到下一个 syscall 才投递（见 90）。core 自己的睡眠（管道、`poll`、`epoll_wait`、`FUTEX_WAIT`、文件锁的等待）经 `kernel_blocker_wait_interruptible` 可被打断（`FUTEX_LOCK_PI` 除外，见 90）：`KernelTask.sleeping` 记着线程睡在哪个 `KernelThreadBlocker` 上，`kernel_task_interrupt(task)` 把它叫醒；没有宿主信号可用的 Windows 在排队时对收件线程调 `windows_thread_interrupt`，它另外置位线程的中断事件，打断宿主等待（`windows_wait_interruptible`）。
-- **宿主路由。** `HostProc.route_signal(signal, DEFAULT/IGNORE/CATCH)` 在处置变化时由 core 调用（`sigaction`、`SA_RESETHAND`、`execve`、`kernel_signal_route_all`）：默认动作和忽略由宿主自己执行，guest 捕获的信号由宿主处理函数排进队列。`HostProc.default_action(signal)` 代替 `terminate_by_signal`：停止类信号的默认动作会返回。默认什么都不做的信号（`SIGCHLD`、`SIGCONT`、`SIGURG`、`SIGWINCH`）core 自己丢弃。被忽略的信号只在没有线程阻塞它时由宿主丢弃：阻塞了的，Linux 留着它（`sigtimedwait`、signalfd 能取），所以线程的掩码一加上被忽略的信号，core 就让宿主改为捕获（`KernelProcess.ignored_caught`，core/sys_signal.c"What the host catches"），处置再变时按所有线程的掩码重算。
+- **宿主路由。** `HostProc.route_signal(signal, DEFAULT/IGNORE/CATCH)` 在处置变化时由 core 调用（`sigaction`、`SA_RESETHAND`、`execve`、`kernel_signal_route_all`）：默认动作和忽略由宿主自己执行，guest 捕获的信号由宿主处理函数排进队列。`HostProc.default_action(signal)` 代替 `terminate_by_signal`：停止类信号的默认动作会返回。默认什么都不做的信号（`SIGCHLD`、`SIGCONT`、`SIGURG`、`SIGWINCH`）core 自己丢弃。被忽略的信号只在没有线程阻塞它时由宿主丢弃：阻塞了的，Linux 留着它（`sigtimedwait`、signalfd 能取），所以线程的掩码一加上被忽略的信号，core 就让宿主改为捕获（`KernelProcess.ignored_caught`，core/task/sys_signal.c"What the host catches"），处置再变时按所有线程的掩码重算。
 - **投递点。** 引擎在 syscall 处把寄存器交给 core（`GuestSyscall.regs`，调用期间也在 `KernelTask.regs`），宿主做完自己的部分后调 `kernel_syscall_exit(task, number, result)`：写返回值；被打断的调用按 `GuestAbi.restart_kind`（`NEVER`、`NO_HANDLER`、`SA_RESTART`，对应 Linux 的 `-EINTR`、`-ERESTARTNOHAND`、`-ERESTARTSYS`）重启或返回 `EINTR`；然后逐个取出可投递的信号（线程级先于进程级，号码小的先），忽略、交给宿主的默认动作、或压一个处理函数帧。多个处理函数的帧叠在一起，最后压的先运行，与 Linux 相同。帧写不下时按 `force_sigsegv` 处理。草案里的 `kernel_signal_deliver` 和 `kernel_signal_take` 是它的内部步骤，没有单独导出。
 - **`GuestAbi`（`abi/guest_abi.h`）。** 目前的成员：`min_signal_stack`、`stack_pointer`、`set_stack_pointer`、`syscall_value`、`syscall_return`、`syscall_restart`、`restart_kind`、`signal_frame_push`、`signal_frame_pop`、`context_save`、`context_load`（深拷贝，含向量状态，`vfork` 和 Windows `fork` 用）。`GuestContext` 由 `abi/x86_64/context.h`、`abi/aarch64/context.h` 定义，core 只看到不透明类型；XSAVE 区指向引擎自己的线程状态，不复制。x86-64 的帧（`abi/x86_64/signal_frame.c`）与 Linux 的 `struct rt_sigframe` 逐字节一致（静态断言），浮点状态按 guest 的 CPU 模型（`abi/signal_layout.h`，`KernelProcess.signal_layout`，见 05-engine.md"信号帧随 CPU 模型"）：没有 XSAVE 时是 FXSAVE 映像，有时是带 `FP_XSTATE_MAGIC` 的 XSAVE 映像，只含模型的分量；处理函数以初始浮点状态开始；`rt_sigreturn` 像 Linux 一样检查帧，XSAVE 头或 MXCSR 不合法时得到 SIGSEGV。
 - **备用栈和临时掩码。** `KernelTask.altstack`（`ss_size` 为 0 即没有备用栈，支持 `SS_AUTODISARM`）；`sigsuspend` 把原掩码放在 `KernelTask.saved_mask`，处理函数的帧保存它，没有处理函数运行时在出口恢复。`ppoll`、`pselect6`、`epoll_pwait` 的临时掩码也这样（`kernel_signal_wait_mask_begin`/`_end`，即 Linux 的 `set_user_sigmask` 和 `restore_saved_sigmask_unless`）：调用以 `EINTR` 结束时临时掩码保留到出口投递之后，否则立即恢复。以前一律立即恢复，于是临时掩码放进来的信号在出口又被挡住，一直待决，下一次等待一开始就又 `EINTR`：GNU make 的 jobserver（`pselect6` 只在等待期间放开 `SIGCHLD`）因此空转，`make -j4` 不结束（`tests/linux/jobserver.c`）。
@@ -213,7 +213,7 @@ void kernel_signal_swap_mask(KernelTask *task, uint64_t new_mask, uint64_t *old_
 | `CAPGET`、`CAPSET` | 只有 macOS（2495、2496） | 移到 `core/`，状态在 `KernelProcess.cap_*` |
 | `GETRUSAGE` | 只有 macOS（2494 → 2396） | 结构体编码移到 `core/`，新增宿主原语取 CPU 时间和最大驻留集；Windows 实现可以只填时间 |
 | `TIMERFD_*` | macOS 用 kqueue（`macos/fd_events.c:580`、`647`、`637`）；Windows 用 `core/epoll.c` 的 `kernel_timerfd_*`，另有 `windows_timerfd_settime_guest` 等做 guest 内存拷贝（`win_hal.c:93`、`108`） | guest 内存拷贝和参数校验移到 `core/`。两种后端按决策 D2 保留：`core/` 通过 `GuestFdEventOps` 之类的接口调用 |
-| `SYSV_IPC` | 只有 macOS（2748），`core/sysvipc.c` 直接调用 POSIX `mmap`（158、642、649、675） | 登记到描述表，实现不动。宿主依赖在阶段 6.2 处理，跨进程的作用域在阶段 7.3 处理 |
+| `SYSV_IPC` | 只有 macOS（2748），`core/ipc/sysvipc.c` 直接调用 POSIX `mmap`（158、642、649、675） | 登记到描述表，实现不动。宿主依赖在阶段 6.2 处理，跨进程的作用域在阶段 7.3 处理 |
 
 **完成标准。** `RLIMIT`、`CAPGET`、`CAPSET`、`GETRUSAGE`、`TIMERFD_*` 的枚举项删除；x86-64 的 `setrlimit` 可用。
 
@@ -231,7 +231,7 @@ void kernel_signal_swap_mask(KernelTask *task, uint64_t new_mask, uint64_t *old_
 
 **做什么。**
 
-1. 新增 `core/sys_task.c`。`sys_clone` 经 `abi->clone_args` 取得参数（两个架构的顺序不同：aarch64 是 `flags, stack, ptid, tls, ctid`；x86-64 是 `flags, stack, ptid, ctid, tls`），得到：
+1. 新增 `core/task/sys_task.c`。`sys_clone` 经 `abi->clone_args` 取得参数（两个架构的顺序不同：aarch64 是 `flags, stack, ptid, tls, ctid`；x86-64 是 `flags, stack, ptid, ctid, tls`），得到：
 
 ```c
 typedef struct KernelCloneArgs {
@@ -253,7 +253,7 @@ typedef struct KernelCloneArgs {
 
 **验证用例。** `thread.*`、`fixtures/clone_tid.c`、`fixtures/pthread_tls.c`、`fixtures/futex_private.c`；gVisor 的 `clone`、`futex`、`exit`。
 
-**进展。** `core/sys_task.c` 已有：`kernel_clone_decode` 统一两个架构的参数顺序和标志校验（Linux 拒绝的组合报 `EINVAL`，本内核不支持的报 `ENOSYS`），`kernel_clone_fork` 把 `fork`、`vfork` 表示成同样的请求；x86-64 的 56、57、58 和 aarch64 的 220 都经它路由，`*_SETTID` 在 `core/linux.c` 写入。Linux 和 Windows worker 用它，单元测试是 `tests/core/test_task.c`。tid 分配、robust list 和 `exit` 的收口还在后端。
+**进展。** `core/task/sys_task.c` 已有：`kernel_clone_decode` 统一两个架构的参数顺序和标志校验（Linux 拒绝的组合报 `EINVAL`，本内核不支持的报 `ENOSYS`），`kernel_clone_fork` 把 `fork`、`vfork` 表示成同样的请求；x86-64 的 56、57、58 和 aarch64 的 220 都经它路由，`*_SETTID` 在 `core/linux.c` 写入。Linux 和 Windows worker 用它，单元测试是 `tests/core/test_task.c`。tid 分配、robust list 和 `exit` 的收口还在后端。
 
 ## 4e 内存映射
 
@@ -263,7 +263,7 @@ typedef struct KernelCloneArgs {
 
 - 区域表 `GuestMemory.regions` 由平台维护，没有合并相邻区域：macOS 在 `darwin_guest.c:1882-1890`、`1920-1972`、`2006-2087`、`2312`、`2321` 和 `fixed_native.c:206`、`287`、`309`、`375`；Windows 在 `memory.c:32`、`97-116`、`120-199`、`253-296`、`351-364` 和 `worker.c:188`、`809`；ARM64 在 `aarch64_worker.c:639-708`。Windows 另有一张 `WindowsAllocation` 表（`memory.c:10`）记录保留的地址范围。
 - 策略和校验重复：`darwin_guest.c` 的 `map_guest`（1822）、`change_guest_memory`（1894）、`mremap_guest`（1976）、`guest_madvise`（2092）对应 `windows/memory.c` 的 `windows_mmap`（76）、`windows_mprotect`、`windows_munmap`、`windows_mremap`（299）、`windows_madvise`（206）。支持的标志和 advice 不同。
-- `core/mm.c` 已有：`mm_find_region`、`mm_range_free`、`mm_linux_prot_from_perms`、`mm_validate_mremap`、`mm_copy_readable`。
+- `core/mm/mm.c` 已有：`mm_find_region`、`mm_range_free`、`mm_linux_prot_from_perms`、`mm_validate_mremap`、`mm_copy_readable`。
 - 差异：
 
 | 项目 | macOS | Windows x64 | Windows ARM64 |
@@ -282,7 +282,7 @@ typedef struct KernelCloneArgs {
 
 **做什么。**
 
-1. `core/mm.c` 接管区域表：`mm_insert`、`mm_remove`、`mm_split`、`mm_set_perms`、相邻同权限区域的合并。所有修改在 Level 2 的内存锁下进行。
+1. `core/mm/mm.c` 接管区域表：`mm_insert`、`mm_remove`、`mm_split`、`mm_set_perms`、相邻同权限区域的合并。所有修改在 Level 2 的内存锁下进行。
 2. `core/sys_mm.c` 实现 8 个 syscall：
    - 参数校验（对齐、长度溢出、标志组合），errno 按 Linux。
    - 地址选择：`MAP_FIXED`、`MAP_FIXED_NOREPLACE`、提示地址的处理写在 `core/`；没有提示时由 `host->mem_reserve` 返回地址。不实现 Linux 的自顶向下布局。
@@ -301,9 +301,9 @@ typedef struct KernelCloneArgs {
 - Windows 上 `munmap`、`mremap` 不再因 futex 等待者返回 `EBUSY`。
 - Windows 上"写隐含读"的行为在 `mem_protect` 的实现里保留（宿主限制），但区域表里记录的是 guest 请求的权限。
 
-**进展。** `core/mm.c` 已有 `MmSpace` 和七个系统调用（`mm_map`、`mm_unmap`、`mm_protect`、`mm_remap`、`mm_advise`、`mm_mincore`、`mm_brk`），加上给加载器的 `mm_place`：参数校验、地址选择（提示地址、`MAP_FIXED`、`MAP_FIXED_NOREPLACE`、`MAP_32BIT`、自顶向下）、区域表（合并相邻同权限区域）、失效通知都在 core；宿主只实现 `MmHost` 的 `map`、`unmap`、`protect`、`advise`，可选的 `move`（Linux 用 `mremap`，没有时 core 映射新区、拷贝、解除旧区）。`mremap` 按 Linux：原地缩小只解除尾部，其余要求旧范围在一个映射内（否则 `EFAULT`），支持 `MREMAP_DONTUNMAP`。Linux worker（`linux/memory.c`）和 Windows 两个 worker（`windows/memory.c`）用它；Windows 的保留粒度（64K）在 `windows/memory.c` 内处理：一个区域可以跨多个保留，`windows/fork.c` 的快照按区域覆盖的每个保留记录。guest 放在哪里由 core 的布局规则决定（见下一段），Windows 和 Linux worker 共用。macOS 和 Windows ARM64 的 `brk` 还没接入。`msync` 是 core 的 `mm_sync`：校验参数（未知标志、未对齐、`MS_ASYNC|MS_SYNC` 为 `EINVAL`，范围里有未映射的页为 `ENOMEM`），再对每个共享文件映射的区域调用可选的 `MmHost.sync`。共享文件映射见下面的“Windows 的共享文件映射”。单元测试在 `tests/core/test_mm.c`。
+**进展。** `core/mm/mm.c` 已有 `MmSpace` 和七个系统调用（`mm_map`、`mm_unmap`、`mm_protect`、`mm_remap`、`mm_advise`、`mm_mincore`、`mm_brk`），加上给加载器的 `mm_place`：参数校验、地址选择（提示地址、`MAP_FIXED`、`MAP_FIXED_NOREPLACE`、`MAP_32BIT`、自顶向下）、区域表（合并相邻同权限区域）、失效通知都在 core；宿主只实现 `MmHost` 的 `map`、`unmap`、`protect`、`advise`，可选的 `move`（Linux 用 `mremap`，没有时 core 映射新区、拷贝、解除旧区）。`mremap` 按 Linux：原地缩小只解除尾部，其余要求旧范围在一个映射内（否则 `EFAULT`），支持 `MREMAP_DONTUNMAP`。Linux worker（`linux/memory.c`）和 Windows 两个 worker（`windows/memory.c`）用它；Windows 的保留粒度（64K）在 `windows/memory.c` 内处理：一个区域可以跨多个保留，`windows/fork.c` 的快照按区域覆盖的每个保留记录。guest 放在哪里由 core 的布局规则决定（见下一段），Windows 和 Linux worker 共用。macOS 和 Windows ARM64 的 `brk` 还没接入。`msync` 是 core 的 `mm_sync`：校验参数（未知标志、未对齐、`MS_ASYNC|MS_SYNC` 为 `EINVAL`，范围里有未映射的页为 `ENOMEM`），再对每个共享文件映射的区域调用可选的 `MmHost.sync`。共享文件映射见下面的“Windows 的共享文件映射”。单元测试在 `tests/core/test_mm.c`。
 
-**guest 地址布局（`core/mm.h`）。** guest 地址就是宿主地址，没有翻译，所以一个进程的快照只有在每个映射都能回到原地址时才能恢复，换一个宿主也一样。因此 guest 内存放在哪里是 core 的规则，不是各宿主自己的选择：
+**guest 地址布局（`core/mm/mm.h`）。** guest 地址就是宿主地址，没有翻译，所以一个进程的快照只有在每个映射都能回到原地址时才能恢复，换一个宿主也一样。因此 guest 内存放在哪里是 core 的规则，不是各宿主自己的选择：
 
 - 区间（arena）`[MM_ARENA, MM_ARENA_END)` = `[0x100000000000, 0x500000000000)`，16 TiB 到 80 TiB，在每个 worker 里只放 guest 内存。Windows 把这段留给主动要它的程序；Linux worker 是 PIE，Linux 把它装在 47 位空间的三分之二处（`0x555555554000` 起，ASLR 再加至多 1 TiB），`brk` 堆紧跟其后，库、线程栈和其他映射更高，所以区间止于 80 TiB；macOS 自己的内存在低处，nano malloc 区在 96 TiB。Linux worker 的窗口是 `[0x10000, MM_ARENA_END)`，启动时检查自己的映射都在其上（Linux 的 legacy 布局，即栈 rlimit 无限时，库从三分之一处向上排，会被拒绝）。
 - guest 不指定地址的东西都放进区间，从顶部向下，按请求的先后：栈（`MM_STACK_BYTES`，8 MiB）、加载器不指定地址的映射（解释器、vDSO）、不带 `MAP_FIXED` 的 `mmap`、`mremap` 的搬移。提示地址只在区间内且空闲时采用。`MAP_32BIT` 放在 2 GiB 以下（只有 Linux worker 的窗口有这段，Windows 上是 `ENOMEM`）。
@@ -327,11 +327,11 @@ typedef struct KernelCloneArgs {
 
 加载顺序因此固定为：栈、程序、解释器、vDSO。Linux worker 用 `mm_place`（`linux/program.c`），Windows x64 的加载器不经 `MmSpace`，用同一套查找的 `mm_place_with`（`windows_guest_alloc`），宿主占用的地址跳过、往下找。同一个程序在两个 worker 上全新启动后布局相同，`tests/core/test_mm.c` 的 `layout` 用两种窗口逐项比对。尚不相同的部分见 90-known-defects.md 的“快照”一行。
 
-**guest 页大小。** 页大小属于 guest 架构的 ABI，不随宿主变化：`GuestAbi.page_size`（`abi/<arch>/signal_frame.c`）是唯一出处，x86-64 是 4K，aarch64 是 16K。每个 worker 把 `GuestMemory.page_size` 设成它（Windows 的两个 worker 经 `windows_image_set_page_size`），并在 guest 启动前用 `guest_abi_check_host_page` 检查宿主页能整除它（宿主页不大于 guest 页），否则拒绝运行。此后 `mmap`、`munmap`、`mprotect`、`mremap`、`madvise`、`mincore`、`brk` 的对齐检查和长度取整（`core/mm.c`）、ELF 段的布局（`linux/program.c` 的 `load_elf`，Windows 共用的 `windows/image.c`，macOS 的加载器）、vDSO 和栈保护页、`AT_PAGESZ`（`guest_initial_stack`，`/proc/self/auxv`）都按 guest 页：宿主只会收到整 guest 页的范围，例如 aarch64 guest 在 4K 页的 Windows 上，只按 4K 对齐的地址是 `EINVAL`，长度取整到 16K。aarch64 取 16K 是因为 macOS 宿主只能是 16K，这样 macOS、Linux、Windows 上同一个 aarch64 进程的内存布局相同，跨系统的快照和恢复才可能；x86-64 在所有宿主上都是 4K。
+**guest 页大小。** 页大小属于 guest 架构的 ABI，不随宿主变化：`GuestAbi.page_size`（`abi/<arch>/signal_frame.c`）是唯一出处，x86-64 是 4K，aarch64 是 16K。每个 worker 把 `GuestMemory.page_size` 设成它（Windows 的两个 worker 经 `windows_image_set_page_size`），并在 guest 启动前用 `guest_abi_check_host_page` 检查宿主页能整除它（宿主页不大于 guest 页），否则拒绝运行。此后 `mmap`、`munmap`、`mprotect`、`mremap`、`madvise`、`mincore`、`brk` 的对齐检查和长度取整（`core/mm/mm.c`）、ELF 段的布局（`linux/program.c` 的 `load_elf`，Windows 共用的 `windows/image.c`，macOS 的加载器）、vDSO 和栈保护页、`AT_PAGESZ`（`guest_initial_stack`，`/proc/self/auxv`）都按 guest 页：宿主只会收到整 guest 页的范围，例如 aarch64 guest 在 4K 页的 Windows 上，只按 4K 对齐的地址是 `EINVAL`，长度取整到 16K。aarch64 取 16K 是因为 macOS 宿主只能是 16K，这样 macOS、Linux、Windows 上同一个 aarch64 进程的内存布局相同，跨系统的快照和恢复才可能；x86-64 在所有宿主上都是 4K。
 
 兼容性：在 aarch64 上写死 4K 页的软件可能出错，例如按 `max-page-size=4096` 链接、两个 `PT_LOAD` 段落在同一个 16K 页里的 ELF（各 worker 的加载器都以 `ENOEXEC` 或错误拒绝装入），或者自己假设 4K 对齐的 `mmap` 调用方和分配器。这与 Linux 自己的情况一致：RHEL 的 aarch64 内核用 64K 页，Asahi Linux 用 16K 页，主流发行版的 aarch64 软件已为此调整。引擎的翻译和代码页监视单位（`FN_PAGE_SIZE`，Windows ARM64 上 4K）是引擎内部的事，只要整除 guest 页，与这里无关。
 
-**完成标准。** 8 个枚举项删除；`grep -n 'regions\[' macos/darwin_guest.c windows/memory.c windows/worker.c` 无结果（区域表只由 `core/mm.c` 修改）；平台代码里没有 `process->engine->invalidate` 以外的失效调用，且这些调用也都在 `core/`。
+**完成标准。** 8 个枚举项删除；`grep -n 'regions\[' macos/darwin_guest.c windows/memory.c windows/worker.c` 无结果（区域表只由 `core/mm/mm.c` 修改）；平台代码里没有 `process->engine->invalidate` 以外的失效调用，且这些调用也都在 `core/`。
 
 **验证用例。** `fixtures/memory_permissions.c`、`fixtures/mmap_alias.c`；`rewrite.elf-jit-*` 中保留下来的用例；`node.*`（V8 大量使用 `mprotect`）；gVisor 的 `mmap`、`mprotect`、`mremap`、`munmap`、`brk`、`madvise`、`mincore`、`msync`。**必须**按 `PERFORMANCE_HANDOFF.md` 复测 Bun 和 Claude Code 的启动指标。
 
@@ -352,7 +352,7 @@ typedef struct KernelCloneArgs {
 
 **做什么。**
 
-1. `core/sys_exec.c` 的 `sys_execve`：
+1. `core/task/sys_exec.c` 的 `sys_execve`：
    - 拷贝路径、`argv`、`envp`（用现有的 `guest_copy_string_vector`）。
    - 经 `kernel_path_resolve` 和挂载表打开目标，与 `sys_openat` 走同一条路径。
    - 检查可执行位，解析 shebang（取自 `parse_shebang`），最多递归一层。
@@ -379,7 +379,7 @@ typedef struct KernelExecImage {
 
 **验证用例。** `fixtures/fixed_exec_aarch64.S`、`exec_target_x86_64.S`、`fork_x86_64.S`；`instance.*`；`cli.*`（shell 管道大量使用 `fork` 加 `execve`）；gVisor 的 `exec`、`fork`、`wait`、`setpgid`、`setsid`。
 
-**进展。** `core/sys_exec.c` 已有第 1 条的前半：`kernel_exec_copy` 拷贝路径、`argv`、`envp`，经挂载表打开（`kernel_files_load` 检查执行权限并交回打开描述，给 `/proc/self/exe`），按 Linux 规则解析 `#!`（最多 4 层，与 Linux 的 `BINPRM_MAX_RECURSION` 相同），结果是 `KernelExec`。macOS 的 `parse_shebang` 已改用 `kernel_exec_shebang`。装入镜像目前是 Linux worker 自己的 `linux/program.c`（准备、安装两步），`engine->reset`/`load` 的统一接口待 macOS、Windows 跟进。
+**进展。** `core/task/sys_exec.c` 已有第 1 条的前半：`kernel_exec_copy` 拷贝路径、`argv`、`envp`，经挂载表打开（`kernel_files_load` 检查执行权限并交回打开描述，给 `/proc/self/exe`），按 Linux 规则解析 `#!`（最多 4 层，与 Linux 的 `BINPRM_MAX_RECURSION` 相同），结果是 `KernelExec`。macOS 的 `parse_shebang` 已改用 `kernel_exec_shebang`。装入镜像目前是 Linux worker 自己的 `linux/program.c`（准备、安装两步），`engine->reset`/`load` 的统一接口待 macOS、Windows 跟进。
 
 ## 本阶段完成后的状态
 

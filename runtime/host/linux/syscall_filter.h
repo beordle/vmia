@@ -9,11 +9,12 @@
 // ELFRUN_UNSAFE_NO_SECCOMP=1 leaves the filter out, for debugging the worker under tools that
 // need what it refuses. It is unsafe: nothing then stops a guest that escapes translation from
 // using the host kernel's 32-bit system calls.
+// Rosetta also runs without the filter when the translation layer rejects seccomp itself.
 #pragma once
 
 // Installs the filter on every thread of the process. The instance's broker installs it once,
 // before it forks the instance's first process (host/linux/broker.h): every process of the
 // instance, the broker, the workers and their keepers, is forked from there and has it from its
-// start, before any guest code runs. Returns 0, or -1 when the host refuses it (errno set); an
-// instance that cannot filter does not start.
+// start, before any guest code runs. Returns 0 when installed or skipped as above, or -1 on
+// other errors (errno set).
 int linux_syscall_filter_install(void);

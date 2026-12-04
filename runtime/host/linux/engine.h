@@ -111,7 +111,7 @@ typedef struct {
     // Continues `thread` (attached on this host thread) from the state clone or restore gave it.
     // Does not return.
     void (*resume)(LinuxGuestThread *thread);
-    // A snapshot's restore (core/snapshot.h): gives `thread`, attached on this host thread, the
+    // A snapshot's restore (core/snapshot/snapshot.h): gives `thread`, attached on this host thread, the
     // registers of the record GuestAbi.context_encode made, and its guest_fs. Returns 0 or a
     // negative Linux errno (-LINUX_ENOTSUP: the record has vector state this host does not keep).
     int (*restore)(LinuxGuestThread *thread, const unsigned char *record, size_t size);

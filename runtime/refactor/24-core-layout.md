@@ -1,36 +1,53 @@
 # 下一阶段的目录：core 分组和新目录
 
-[19-layout.md](19-layout.md) 解决了层与层之间的目录（`core/`、`abi/`、`arch/`、`engine/`、`host/<os>/`、`worker/`），这一部分已经定型。本文只讲**以后还会动的目录**：`core/` 内部的分组、[23-roadmap.md](23-roadmap.md) 各条线要新增的目录、worker 瘦身后的样子。都是设计，还没有执行。
+[19-layout.md](19-layout.md) 确立了层与层之间的目录（`core/`、`abi/`、`arch/`、`engine/`、`host/<os>/`、`worker/`）。本轮计划中的 `core/` 文件已全部归位。后续新增目录和 worker 的精简见 [23-roadmap.md](23-roadmap.md)。
 
-状态对应提交 `ca20059`。
+表格中的原始布局对应提交 `ca20059`。
 
 ## 0. 结论
 
-- `core/` 顶层今天有 100 多个文件，按领域分成子目录：`task/`、`mm/`、`fd/`、`event/`、`ipc/`、`instance/`、`snapshot/`，加上已有的 `fs/`、`net/`。syscall 分发器和描述表（`syscall.c`、`syscall_table.*`）、少数公共头留在顶层。
+- `core/` 已按领域分组。syscall 分发器、描述表（`syscall.c`、`syscall_table.*`）和公共接口留在顶层。
 - 分组和对应的建模改动**一起做**：哪条线先动到某个领域，就在那条线的第一个提交里先把这个领域的文件搬进子目录（只搬不改），再改逻辑。不为分组单独做一次大搬家。
 - 新目录只有两个：`host/hv/`（hypervisor 提供者，等 KVM 原型），`worker/common.c`（worker 共用的编排，19-layout 第 20 步）。
 - 不新增的：不为单进程窗口、M:N 预留目录（22 的结论是现在不做）。
 
 ## 1. core 的分组
 
+```mermaid
+flowchart LR
+    Worker["worker：启动并装配 guest"] --> Dispatch["core：syscall 分发与公共接口"]
+    Worker --> Host["host：宿主服务"]
+    Worker --> Shadow["engine/shadow：执行引擎"]
+    Worker --> Snapshot
+    subgraph Core["core 的目录"]
+        Dispatch --> Context["task / mm / ipc"]
+        Dispatch --> IO["fd / fs / net / event"]
+        Snapshot["snapshot：保存和恢复"]
+        Instance["instance：共享对象、进程表和通信"]
+        Util["util：通用工具"]
+        Context --> Instance
+        IO --> Instance
+    end
+```
+
 | 子目录 | 放什么 | 今天的文件 | 对应的线（23） |
 | --- | --- | --- | --- |
 | `core/`（顶层） | 分发器、描述表、公共类型和宿主接口 | `syscall.c`、`syscall_table.*`、`types.h`、`guest.h`、`host.h`、`host_memory.h`、`host_sync.h`、`errno_map.h`、`abi_wire.h`、`scope.h`、`trace.c`、`sys_misc.*` | — |
-| `core/task/` | 进程和线程：生命周期、信号、凭据、exec | `task.h`、`sys_task.*`、`sys_process.*`、`signal.*`、`sys_signal.*`、`signalfd.*`、`vfork.*`、`sys_exec.*`、`exec_hooks.*`、`exec_record.*`、`program.*`、`elf.c`、`elf_format.h`、`vdso.*`、`cred.*`、`sys_cred.*`、`clock.*` | 1.3、1.4 |
-| `core/mm/` | 地址空间 | `mm.*`、`guest_memory.c` | 1.4 |
+| `core/task/` | 进程和线程：生命周期、信号、凭据、exec | `task.h`、`sys_task.*`、`sys_process.*`、`signal.*`、`sys_signal.*`、`signalfd.*`、`vfork.*`、`sys_exec.*`、`exec_hooks.*`、`exec_record.*`、`program.*`、`elf.c`、`elf_format.h`、`vdso.*`、`cred.*`、`sys_cred.*`、`clock.*` 已归入 | 1.3、1.4 |
+| `core/mm/` | 地址空间 | `mm.*`、`guest_memory.c` 已归入 | 1.4 |
 | `core/fd/` | fd 表、打开文件描述、文件 I/O、锁 | `fd_table.*`、`fs.*`（`KernelFiles` 部分）、`file_io.*`、`sys_file.*`、`file_lock.*`、`fasync.*`、`owner.*`、`fd_events.*` | 1.1-2、1.1-5、1.2 |
 | `core/event/` | 等待和事件对象 | `epoll.*`、`waiter.*`、`kernel_lock.*`、`wake.*`、`futex.*`、`pipe.*`；以后的 eventfd、timerfd | 1.1-4 |
-| `core/ipc/` | SysV、POSIX 消息队列 | `sysvipc.*` | 1.1-7 |
+| `core/ipc/` | SysV、POSIX 消息队列 | 现有 `sysvipc.*` 已归入 | 1.1-7 |
 | `core/instance/` | 实例共享内存和它的表 | `instance.h`、`instance_local.c`、`instance_limits.h`、`object.*`、`process_table.*`、`channel.*`、`lease.*`、`broker.*` | 1.1 全部 |
-| `core/snapshot/` | 快照格式和各对象的记录 | `snapshot.*`、`snapshot_process_table.*` | 1.5 |
-| `core/fs/` | 文件系统（已有） | 加上 `mount_space.*`、`sys_mount.*`、`dcache.*`、`namecodec.*` | — |
-| `core/net/` | 网络（已有） | 加上 `socket.*`、`netlink.*` | 1.1-6 |
-| `core/util/` | 与内核语义无关的小工具 | `sha256.*` | — |
+| `core/snapshot/` | 快照格式和各对象的记录 | `snapshot.*`、`snapshot_process_table.*` 已归入 | 1.5 |
+| `core/fs/` | 文件系统（已有） | `mount_space.*`、`sys_mount.*`、`dcache.*`、`namecodec.*` 已归入 | — |
+| `core/net/` | 网络（已有） | `socket.*`、`netlink.*` 已归入 | 1.1-6 |
+| `core/util/` | 与内核语义无关的小工具 | `sha256.*` 已归入 | — |
 
 说明：
 
-- **`fs.h` 要拆。** 今天它同时定义文件系统接口（`KernelFsOps`）和进程的文件状态（`KernelFiles`：fd 表、cwd、umask、挂载视图）。前者进 `core/fs/`，后者进 `core/fd/`。拆开是 1.2 拆大锁的前提：两者的锁不同。
-- **`kernel_lock.*` 放 `event/`**：它和 `waiter.*` 是同一套锁级别（`core/waiter.h` 的级别表）。如果 1.2 之后锁变成各对象自带，这两个文件可能并进 `waiter.*`。
+- **文件系统接口和进程文件状态已拆分。** `core/fs/fs.h` 定义 `KernelFsOps` 及提供者使用的通用类型。 `core/fd/files.h` 定义 `KernelFiles`，负责 fd 表、cwd、umask、挂载视图和依赖该视图的路径解析。锁的改动见 1.2。
+- **`kernel_lock.*` 放 `event/`**：它和 `waiter.*` 是同一套锁级别（`core/event/waiter.h` 的级别表）。如果 1.2 之后锁变成各对象自带，这两个文件可能并进 `waiter.*`。
 - **`futex.*` 放 `event/` 而不是 `instance/`**：共享表在实例里，但 futex 的语义（键、等待、requeue）和 epoll、等待同一层。`instance/` 只放"实例共享内存本身和通用的表"。
 - **`clock.*` 放 `task/`**：guest 时钟的偏移是实例级的，但调用者全是进程和线程的 syscall。如果以后 timerfd 进 `event/` 需要它，再看。
 - **头文件的引用路径**：`core/` 内部用相对于 `runtime/` 的路径（`#include "core/fd/fd_table.h"`），和今天 `core/fs/`、`core/net/` 的写法一致。
@@ -52,10 +69,10 @@ from core/task:     core core/task core/mm core/fd core/event core/instance abi/
 
 | 子目录 | 第一次动它的线 | 搬家提交 |
 | --- | --- | --- |
-| `core/instance/`、`core/fd/`、`core/event/` | 1.1-2 打开文件描述进实例（和 1.2 拆大锁一起） | 一个只搬不改的提交，之后才改结构 |
-| `core/snapshot/` | 1.5 快照格式 1 | 同上 |
-| `core/mm/`、`core/task/` | 1.4 地址空间接口，或 1.3 删 `GuestHost` | 同上 |
-| `core/ipc/` | 1.1-7 SysV 进实例 | 同上 |
+| `core/instance/`、`core/fd/`、`core/event/` | 1.1-2 打开文件描述进实例（和 1.2 拆大锁一起） | 文件归位完成。原 `core/fs.*` 已拆到 `core/fs/fs.*` 和 `core/fd/files.*` |
+| `core/snapshot/` | 1.5 快照格式 1 | 文件归位完成，格式相关工作见 1.5 |
+| `core/mm/`、`core/task/` | 1.4 地址空间接口，或 1.3 删 `GuestHost` | 文件归位完成 |
+| `core/ipc/` | 1.1-7 SysV 进实例 | 现有文件归位完成 |
 | `core/util/`、`fs/`、`net/` 的补充 | 随上面任何一次 | 并进那次搬家 |
 
 每次搬家提交加进 `.git-blame-ignore-revs`，`runtime/sources.txt` 和 `tools/layout_rules.txt` 在同一个提交里改。
@@ -76,7 +93,7 @@ from core/task:     core core/task core/mm core/fd core/event core/instance abi/
 
 | 目录 | 变化 | 时机 |
 | --- | --- | --- |
-| `host/linux/` | 加 `process_table.c`（进程表的宿主部分：`table_host`、reaper、`fork_host`，19-layout 第 17 步） | 1.3 |
+| `host/linux/` | 已加入 `process_table.c`（等待进程、派发通知、宿主 fork 和 reaper，19-layout 第 17 步） | 1.3 |
 | `host/win32/` | 加 `shadow_x86_64.c`（引擎胶水约 320 行）、`shadow_aarch64.c`；`threads.c` 收 `kick_thread`；`file_locks.c` 删掉（并进 core 的锁表） | 1.3、1.1-5 |
 | `host/darwin/` | 加 `instance.c` 的共享内存部分、`signals.c`、`memory.c`、`shadow_aarch64.c`；删 `instance_jobs.*`、`local_namespace.*`、`unix_message.*`、`guest_futex.*`；`darwin_guest.c` 和 `fixed_native.c` 拆完后不再存在 | 1.1-8、1.3，**真机** |
 | `host/posix/` | 不变 | — |

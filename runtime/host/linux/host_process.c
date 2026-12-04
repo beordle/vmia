@@ -1,7 +1,7 @@
 // The host processes of a Linux instance (host_process.h): liveness, parents, reaping, keepers.
 
 #include "host_process.h"
-#include "../../core/sys_process.h"
+#include "core/task/sys_process.h"
 
 #include <errno.h>
 #include <linux/futex.h>

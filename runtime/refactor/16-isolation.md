@@ -11,7 +11,7 @@ breaks it could use to run host code of its choosing.
 
 ## 1. Only translated code runs
 
-No guest byte ever runs as host code. Guest memory is never host-executable: core/mm.c maps it
+No guest byte ever runs as host code. Guest memory is never host-executable: core/mm/mm.c maps it
 without execute permission whenever the engine translates everything (`ExecHooks.translates_all`,
 `host_access`), the Linux worker's mapping primitive never asks for it (`linux/memory.c`,
 `host_protection`: the program, its interpreter and the vDSO are mapped before the engine's hooks

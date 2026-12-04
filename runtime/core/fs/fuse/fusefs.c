@@ -19,11 +19,11 @@
 #include "dev.h"
 #include "../kernfs.h"
 #include "../../errno_map.h"
-#include "../../fd_events.h"
+#include "core/fd/fd_events.h"
 #include "../../host_sync.h"
-#include "../../instance.h"
-#include "../../sys_cred.h"
-#include "../../task.h"
+#include "core/instance/instance.h"
+#include "core/task/sys_cred.h"
+#include "core/task/task.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -919,7 +919,7 @@ static int open_found(FuseFs *fs, const Found *found, const char *path, uint64_t
     return 0;
 }
 
-// With default_permissions core/ checks every mode from the attributes (core/sys_file.c,
+// With default_permissions core/ checks every mode from the attributes (core/fd/sys_file.c,
 // "Permissions"); without, the daemon decides, and core/ checks nothing (fuse_decides).
 static int fuse_decides(void *instance) { return !((FuseFs *)instance)->options.default_permissions; }
 
@@ -1287,7 +1287,7 @@ static int fuse_access(void *instance, KernelFsNode dir, const char *path, int n
 }
 
 // A FUSE file system's files are its daemon's, served over a connection that a snapshot does not
-// record (core/snapshot.c refuses while the instance has a runtime mount at all; this answers for
+// record (core/snapshot/snapshot.c refuses while the instance has a runtime mount at all; this answers for
 // one lazily unmounted that a working directory still holds).
 static int fuse_snapshot(void *instance, KernelFsSnapshot *out) {
     (void)instance;
@@ -1396,7 +1396,7 @@ static int fuse_type_mount(struct Instance *instance, GuestFdTable *files, const
     int fd = -1;
     int error = kernel_fuse_mount_options(data, &options, &fd);
     if (error) return error;
-    // fusermount3's rule, which the kernel applies itself (core/sys_mount.h): a user mounts only
+    // fusermount3's rule, which the kernel applies itself (core/fs/sys_mount.h): a user mounts only
     // as itself.
     const KernelCredentials *cred = kernel_cred_current();
     if (!kernel_cred_capable(cred, KERNEL_CAP_SYS_ADMIN) && options.user_id != cred->euid) return -LINUX_EPERM;

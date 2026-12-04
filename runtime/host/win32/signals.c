@@ -2,8 +2,8 @@
 #include "threads.h"
 #include "../../core/errno_map.h"
 #include "../../core/host_sync.h"
-#include "../../core/sys_signal.h"
-#include "../../core/waiter.h"
+#include "core/task/sys_signal.h"
+#include "core/event/waiter.h"
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -190,7 +190,7 @@ static void post_to_thread(KernelTask *task, void *context) {
 // A process-directed signal goes to a thread that does not block it, the poster when it can take
 // it, as Linux's complete_signal chooses: one that comes from another process has no poster, and
 // with no receiver the kernel would carry out its default action even while every thread blocks
-// it. A thread that runs a vfork child (core/vfork.h) is none of the process's meanwhile. The
+// it. A thread that runs a vfork child (core/task/vfork.h) is none of the process's meanwhile. The
 // choice and the posting are made with the registry locked, so the receiver stays.
 static void choose_receiver(KernelTask *task, void *context) {
     Posting *posting = context;
@@ -275,7 +275,7 @@ int64_t windows_signal_post_to(int64_t host, const LinuxSignalfdSiginfo *info) {
 }
 
 // The kernel interrupts threads of the process list (KernelProcess.tasks) for the signals it
-// passes on to them and for execve, which ends them (core/sys_process.h).
+// passes on to them and for execve, which ends them (core/task/sys_process.h).
 static const HostThread host_thread = {
     .wait_signal = wait_signal, .signal_posted = signal_posted, .interrupt = windows_thread_interrupt};
 static HostProc host_proc = {.default_action = default_action, .send_signal = send_signal}; // and start_exec

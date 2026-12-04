@@ -17,7 +17,7 @@ macOS keeps its host sockets (`macos/unix_message.c`, `macos/local_namespace.c`)
 ## 1. Modules
 
 ```
- socket(2) ... recvmsg(2), read/write, poll, epoll, fstat     (core/socket.c dispatches AF_UNIX,
+ socket(2) ... recvmsg(2), read/write, poll, epoll, fstat     (core/net/socket.c dispatches AF_UNIX,
         |                                                      core/sys_file.c, core/epoll.c)
         v
  core/net/unix_socket.c   the guest's side: KernelFileOps of an AF_UNIX open file, the socket
@@ -47,7 +47,7 @@ macOS keeps its host sockets (`macos/unix_message.c`, `macos/local_namespace.c`)
 | `core/net/unix_socket.c` | the open file (`UnixFile`), the socket calls, control messages, the kinds of files that travel | how queues are stored |
 | `core/broker.c`, workers | the broker's hold table and its three operations | sockets |
 
-`core/socket.c` keeps internet and netlink sockets. For `AF_UNIX` it calls
+`core/net/socket.c` keeps internet and netlink sockets. For `AF_UNIX` it calls
 `kernel_unix_socket`/`kernel_unix_socketpair` when the process has a `KernelUnix`
 (`GuestSockets.unix`), the macOS host path when it has `GuestSockets.local_path`, and answers
 `EAFNOSUPPORT` otherwise. A socket call on an open file whose `KernelFileOps` has the new slot
@@ -175,7 +175,11 @@ at receive.
 | --- | --- |
 | an `AF_UNIX` socket | by reference: the endpoint's in-flight count rises at send; at receive it becomes a hold of the receiving process, under the lock, so it never drops to zero in between |
 | a host file (`GUEST_FILE_NATIVE`: host files, host pipes, host directories) | through the broker: at send the broker takes a copy (`HOLD`) and the right records the hold; at receive the receiver takes its own copy (`FETCH`, with release unless `MSG_PEEK`) and wraps it as an open file (`Instance.open_handle`). The sender may have exited meanwhile |
-| process-scoped kernel objects: epoll, eventfd, timerfd, signalfd, inotify, `core/pipe.c` pipes, procfs and sysfs files, tmpfs files on Windows, `/dev/fuse`, FUSE files, internet and netlink sockets | refused with `EOPNOTSUPP` (the whole message is refused, nothing is sent) |
+| regular files on the instance tmpfs, including memfd | the right names the same open description used by fork. It keeps the inode and its original name alive and shares offset and status flags across all holders |
+| TCP listeners, established TCP and UDP on Windows x64 | the right names the instance's socket description. The broker pins a Winsock data socket under that ID and duplicates it for an authenticated receiving worker. UDP control socket pins are separate |
+| eventfd, timerfd and tmpfs FIFO ends | the right owns an instance open description reference. The receiver sees the existing counter, timer or pipe end and its readiness |
+| epoll with instance-backed watches | the right owns the epoll description. The interest list and edge or one-shot state stay in the instance, so the receiver can wait using the epoll FD alone. An epoll with process-local watches returns `EOPNOTSUPP` |
+| signalfd, inotify, `core/pipe.c` pipes, procfs and sysfs files, `/dev/fuse`, FUSE files and netlink sockets | refused with `EOPNOTSUPP` (the whole message is refused, nothing is sent) |
 
 Receive installs the files in order while `msg_controllen` has room for their descriptors
 (after `SCM_CREDENTIALS` when that is delivered); the rest are released and `MSG_CTRUNC` is set.
@@ -186,7 +190,12 @@ the descriptors close-on-exec.
 holds it (its socket closed, its process gone, a collection). Releasing an endpoint right lowers
 its in-flight count, which may close the endpoint; releasing a host right sends `RELEASE` to
 the broker. The broker's copy lives from `HOLD` until `FETCH` with release or `RELEASE`; it dies
-with the broker, which is the instance.
+with the broker, which is the instance. An instance-backed right owns an object reference
+while queued. During receive, core takes a temporary reference under the receiver's
+PID before releasing the queue reference. The receiver installs an alias of its existing local
+description or opens a local wrapper by ID. After the last open, queued or temporary reference
+goes, the broker releases a socket's pins, epoll frees the description's interest slots, or
+tmpfs reaps a regular description's inode and directory entry references on its next operation.
 
 **Limits.** Per user, as Linux: rights in flight beyond the sender's `RLIMIT_NOFILE` are
 `ETOOMANYREFS`.
@@ -217,7 +226,7 @@ typedef struct {
 } KernelWakeDoorbell;           // KERNEL_WAKE_DOORBELLS = 1024 (one per process, as pid slots)
 ```
 
-- A process's view (`KernelWake`) owns a doorbell, taken at its first wait, and **local
+- A process's view (`KernelWake`) owns a doorbell, taken at its first arm, and **local
   watches**: a `KernelWakeWatch` per shared object the process has open, with the
   `KernelWaiterQueue` that its blocking calls, `poll` and `epoll` sleep on as on any kernel
   object (`KernelFileOps.wait_queue`).
@@ -238,8 +247,10 @@ typedef struct {
   consistent), so a notification between the relay's look and its sleep is never lost, and a
   busy relay costs the notifier no host call.
 
-Host primitives (`KernelWakeHost`): `wait(word, seen)` for the relay alone, `wake(host, word)`,
-and `thread(run, argument)` (a host thread that takes no guest signals).
+`KernelWakeHost` provides `wait(word, seen, timeout_ms)` for the relay, `wake(host, word)`, and
+`thread(run, argument)` (a host thread that takes no guest signals). The host readiness publisher
+uses the relay's timeout while it has subscribed host descriptions to check. [Object scope](21-object-scope.md)
+describes how those results reach epoll waiters.
 
 | | Linux | Windows | macOS |
 | --- | --- | --- | --- |
@@ -333,7 +344,7 @@ restore, and a refusal while a host file is in flight (its broker copy does not 
 | Host | What works |
 | --- | --- |
 | Linux worker (both engines) | everything in sections 2 to 9: stream, seqpacket and dgram; pathname names on tmpfs, overlay and host directory mounts (the host's `mknod(S_IFSOCK)`), abstract names and autobind; connect and accept across fork; `SCM_RIGHTS` of host files, host pipes and sockets, the sender gone before the receive; `MSG_CTRUNC`, `MSG_PEEK`, `MSG_CMSG_CLOEXEC`; `SO_PEERCRED`, `SO_PASSCRED`/`SCM_CREDENTIALS`; cycles collected; `poll`, `select` and `epoll` woken from another process (`tests/linux/unix.c`; python3's `socket`, `send_fds`/`recv_fds` and `socketserver` with `tests/linux/unix_demo.py`) |
-| Windows x64 worker (wine) | the same, but pathname sockets only in a file system that can hold a socket node: the process's own tmpfs (`/tmp`), not a host directory mount (`windows/dir_fs.c` has no `mknod`; `bind` there is `EPERM`). Abstract names work across processes. `wine_smoke.sh` runs `tests/linux/unix.c` with its pathname sockets in `/tmp` |
+| Windows x64 worker (wine) | the same, but pathname sockets only in a file system that can hold a socket node: the process's own tmpfs (`/tmp`), not a host directory mount (`windows/dir_fs.c` has no `mknod`; `bind` there is `EPERM`). Abstract names work across processes. `wine_smoke.sh` runs `tests/linux/unix.c` with its pathname sockets in `/tmp` and `tests/linux/scope.c --inet-rights` for TCP and UDP socket transfer |
 | Windows ARM64 worker | `socketpair` over a private area of the process (`kernel_unix_private`); no fork, so nothing crosses a process |
 | macOS | unchanged: host sockets (`macos/unix_message.c`, `macos/local_namespace.c`), until it has `KernelInstanceShared` |
 

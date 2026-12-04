@@ -1,7 +1,7 @@
 #ifndef ELF_RUNTIME_WINDOWS_CHILDREN_H
 #define ELF_RUNTIME_WINDOWS_CHILDREN_H
 
-// The instance's process table on Windows (core/process_table.h).
+// The instance's process table on Windows (core/instance/process_table.h).
 //
 // The table lives in an unnamed section that the instance's broker makes (host/win32/broker.h) and
 // every worker of the instance inherits (the first in its options, a fork child in its snapshot,
@@ -16,8 +16,8 @@
 // worker of the instance, reports it (kernel_instance_process_gone) with the exit code's wait
 // status.
 
-#include "../../core/instance.h"
-#include "../../core/waiter.h"
+#include "core/instance/instance.h"
+#include "core/event/waiter.h"
 
 #include <stdint.h>
 

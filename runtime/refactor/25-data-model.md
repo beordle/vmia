@@ -25,7 +25,7 @@
 | `events` | `KernelEventRecord`：eventfd 的计数；timerfd 的（时钟、下次到期、间隔、已读次数）；各带一个门铃点 | `KernelObjectId` | 描述记录的底层对象号 | 1.1-4 |
 | `epoll` | 关注项：（被关注描述号、fd 号、事件、data）；宿主对象的就绪位 | epoll 实例的对象号 | epoll 的描述 | 1.1-4 |
 | `fifos` | tmpfs FIFO 的环形缓冲：读写两端计数、门铃；缓冲本身是 broker 保管的内存对象 | 节点的对象号 | 描述记录 | 1.1-4 |
-| `sysv` | 今天 `core/sysvipc.c` 的定长区搬进来；共享段的内存是 `KOBJ_ANON_SHARED` 对象 | SysV 的 id | — | 1.1-7 |
+| `sysv` | 今天 `core/ipc/sysvipc.c` 的定长区搬进来；共享段的内存是 `KOBJ_ANON_SHARED` 对象 | SysV 的 id | — | 1.1-7 |
 
 进程表记录要加的字段：rlimit（今天只有 `RLIMIT_CORE`）、`setpriority`、`SEM_UNDO` 记录（进程死时回放）、间隔定时器（1.1-7，G9）。
 
@@ -43,7 +43,7 @@
 
 ## 3. 进程：`KernelProcess`
 
-今天（`core/task.h`）：机器、pid、abi、`host`、`instance`、`memory`、`futex_words`、信号处置表和信号队列、signalfd、vfork、`tasks`、作业控制的原子字段、`locks`（`KernelLocks`）。进程的文件状态（fd 表、cwd、umask、挂载视图）在 `KernelFiles`（`core/fs.h`），由 worker 持有。
+今天（`core/task/task.h`）：机器、pid、abi、`host`、`instance`、`memory`、`futex_words`、信号处置表和信号队列、signalfd、vfork、`tasks`、作业控制的原子字段、`locks`（`KernelLocks`）。进程的文件状态（fd 表、cwd、umask、挂载视图）在 `KernelFiles`（`core/fs.h`），由 worker 持有。
 
 | 改动 | 结构 | 线 |
 | --- | --- | --- |
