@@ -66,9 +66,16 @@ python3 tests/legacy/elf-runtime/linux_session_checkpoint.py "$LINUX_TEMPLATE" -
 
 x86-64 可用 QEMU 全系统虚拟机运行同一套断言。启用 MPX 的 CPU（如 QEMU 的 `-cpu max`）也应通过。保存时会省略处于初始值的 MPX 寄存器。若有格式无法保存的寄存器状态，保存会报错并让原会话继续。
 
-在内核启用 MPX 的 x86-64 环境中，给上面的 glibc 和 musl 命令都加上 `--mpx`。用例用 `XRSTOR` 设置四个边界寄存器和两个控制、状态寄存器，恢复后用 `XSAVE` 逐字节核对。会话快照只在需要 MPX 的 worker 上追加寄存器记录。原有版本的无扩展记录仍可读。
+在内核启用 MPX 的 x86-64 环境中，给上面的 glibc 和 musl 命令都加上 `--mpx`。用例用 `XRSTOR` 设置四个边界寄存器和两个控制、状态寄存器，恢复后用 `XSAVE` 逐字节核对。新版快照按组件编号和字节长度存放 XSAVE 状态，恢复时根据目标 CPU 的布局写入信号帧。旧版快照会收到明确的版本错误。
 
 跨 CPU 或内核的验证可以给每种 libc 指定单独的 `--state-dir "$state"` 和预编译的 `--fixture`。重启同一个虚拟磁盘后，运行 `python3 tests/legacy/elf-runtime/linux_session_checkpoint.py "$state/vmia" --state-dir "$state" --mpx-unavailable cpu`。QEMU 可以用 `-cpu max,mpx=off` 验证 CPU 缺少支持，保留 `-cpu max` 并向 Linux 传入 `noxsave` 可以用 `--mpx-unavailable kernel` 验证内核禁用 XSAVE。保持 bundle 的文件身份和状态目录路径一致。
+
+在相应能力已启用的 x86-64 Linux 上，用下列命令逐字节验证 AVX-512 的三个 XSAVE 组件和 AMX 的 tile 配置、数据。AMX 用例会通过 Linux 请求 tile 数据权限。
+
+```sh
+python3 tests/legacy/elf-runtime/linux_checkpoint.py "$LINUX_TEMPLATE" --xsave avx512
+python3 tests/legacy/elf-runtime/linux_checkpoint.py "$LINUX_TEMPLATE" --xsave amx
+```
 
 ### 本地 S3 会话快照
 

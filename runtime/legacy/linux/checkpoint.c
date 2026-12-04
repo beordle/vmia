@@ -13,11 +13,9 @@
 #include <unistd.h>
 
 /* Local little-endian format tied to an ISA, page size and bundle.
- * V2 puts the descriptors before a page-aligned run of region contents.
- * V1 interleaved descriptors and contents and can still be read eagerly.
- * V3 extends the V2 header with an MPX register record. */
+ * The fixed header is followed by a variable XSAVE stream and region records. */
 static const char checkpoint_magic[8] = {'V', 'M', 'I', 'A', 'C', 'K', 'P', 'T'};
-enum { CHECKPOINT_V1 = 1, CHECKPOINT_ALIGNED = 2, CHECKPOINT_MPX = 3 };
+enum { CHECKPOINT_VERSION = 4 };
 
 typedef struct {
     char magic[8];
@@ -32,12 +30,10 @@ typedef struct {
     uint32_t permissions, reserved;
 } CheckpointRegion;
 
-static size_t header_size(uint32_t version) {
-    return version == CHECKPOINT_MPX ? sizeof(CheckpointHeader) : offsetof(CheckpointHeader, state.mpx);
-}
+#define DISK_HEADER_SIZE offsetof(CheckpointHeader, state.xsave.data)
 
-static uint64_t payload_start(uint32_t version, uint32_t count, size_t page) {
-    uint64_t end = header_size(version) + (uint64_t)count * sizeof(CheckpointRegion);
+static uint64_t payload_start(uint32_t xsave_size, uint32_t count, size_t page) {
+    uint64_t end = DISK_HEADER_SIZE + (uint64_t)xsave_size + (uint64_t)count * sizeof(CheckpointRegion);
     return (end + page - 1) & ~(uint64_t)(page - 1);
 }
 
@@ -96,8 +92,7 @@ int linux_checkpoint_save(const char *path, GuestMachine machine, const LinuxBun
     for (size_t i = 0; i < guest->region_count; ++i) {
         if (guest->regions[i].flags != GUEST_MAP_ANONYMOUS) return -ENOTSUP;
     }
-    uint32_t version = linux_registers_has_mpx(&state->registers) ? CHECKPOINT_MPX : CHECKPOINT_ALIGNED;
-    CheckpointHeader header = {.version = version, .machine = machine,
+    CheckpointHeader header = {.version = CHECKPOINT_VERSION, .machine = machine,
         .page_size = (uint32_t)guest->page_size, .region_count = (uint32_t)guest->region_count,
         .bundle = *bundle, .arena = arena, .image_base = memory->base, .brk = memory->brk, .state = *state};
     memcpy(header.magic, checkpoint_magic, sizeof(header.magic));
@@ -112,9 +107,10 @@ int linux_checkpoint_save(const char *path, GuestMachine machine, const LinuxBun
     int fd = mkstemp(temporary);
     if (fd < 0) return -errno;
     int error = fchmod(fd, S_IRUSR | S_IWUSR) ? -errno : 0;
-    if (!error) error = write_all(fd, &header, header_size(version));
+    if (!error) error = write_all(fd, &header, DISK_HEADER_SIZE);
+    if (!error) error = write_all(fd, state->xsave.data, state->xsave.size);
     for (size_t i = 0; !error && i < guest->region_count; ++i) error = write_region_record(fd, &guest->regions[i]);
-    if (!error && lseek(fd, (off_t)payload_start(version, header.region_count, guest->page_size), SEEK_SET) < 0)
+    if (!error && lseek(fd, (off_t)payload_start(state->xsave.size, header.region_count, guest->page_size), SEEK_SET) < 0)
         error = -errno;
     for (size_t i = 0; !error && i < guest->region_count; ++i) error = save_region(fd, &guest->regions[i]);
     if (!error && fsync(fd)) error = -errno;
@@ -127,7 +123,7 @@ int linux_checkpoint_save(const char *path, GuestMachine machine, const LinuxBun
 static int validate_header(const CheckpointHeader *h, GuestMachine machine,
                            const LinuxBundleIdentity *bundle, size_t page) {
     if (memcmp(h->magic, checkpoint_magic, sizeof(h->magic)) ||
-        h->version < CHECKPOINT_V1 || h->version > CHECKPOINT_MPX ||
+        h->version != CHECKPOINT_VERSION ||
         h->machine != (uint32_t)machine || h->page_size != page ||
         memcmp(&h->bundle, bundle, sizeof(*bundle))) return -EINVAL;
     if (!h->arena || (h->arena & (LINUX_GUEST_ARENA_SIZE - 1)) || h->arena > UINTPTR_MAX - LINUX_GUEST_ARENA_SIZE ||
@@ -165,10 +161,8 @@ static int load_regions(int fd, const CheckpointHeader *header, uint64_t length,
     uint64_t end = memory->base + LINUX_GUEST_IMAGE_SIZE;
     uint64_t previous_end = memory->base + memory->guest.page_size;
     uint64_t alignment = memory->guest.page_size - 1;
-    bool legacy = header->version == CHECKPOINT_V1;
-    uint64_t descriptor = header_size(header->version);
-    uint64_t data = legacy ? descriptor :
-        payload_start(header->version, header->region_count, memory->guest.page_size);
+    uint64_t descriptor = DISK_HEADER_SIZE + (uint64_t)header->state.xsave.size;
+    uint64_t data = payload_start(header->state.xsave.size, header->region_count, memory->guest.page_size);
     if (data > length) return -EINVAL;
     for (uint32_t i = 0; i < header->region_count; ++i) {
         CheckpointRegion r;
@@ -176,7 +170,6 @@ static int load_regions(int fd, const CheckpointHeader *header, uint64_t length,
         int error = read_at(fd, &r, sizeof(r), descriptor);
         if (error) return error;
         descriptor += sizeof(r);
-        if (legacy) data = descriptor;
         if (!r.size || r.size > length - data || r.start < previous_end ||
             r.start >= end || r.size > end - r.start || ((r.start | r.size) & alignment) || r.reserved ||
             r.permissions & ~(GUEST_READ | GUEST_WRITE | GUEST_EXEC)) return -EINVAL;
@@ -186,7 +179,6 @@ static int load_regions(int fd, const CheckpointHeader *header, uint64_t length,
         error = linux_checkpoint_restore_region(fd, data, region, lazy, memory);
         if (error) return error;
         data += r.size;
-        if (legacy) descriptor = data;
     }
     return data == length ? 0 : -EINVAL;
 }
@@ -199,26 +191,27 @@ int linux_checkpoint_load(const char *path, GuestMachine machine, const LinuxBun
     struct stat file;
     CheckpointHeader h = {0};
     int error = fstat(fd, &file) ? -errno : 0;
-    size_t legacy_header = header_size(CHECKPOINT_V1);
-    if (!error && (!S_ISREG(file.st_mode) || file.st_size < (off_t)legacy_header ||
-        (uint64_t)file.st_size > payload_start(CHECKPOINT_MPX, LINUX_GUEST_IMAGE_SIZE / page, page) +
-            LINUX_GUEST_IMAGE_SIZE))
+    if (!error && (!S_ISREG(file.st_mode) || file.st_size < (off_t)DISK_HEADER_SIZE ||
+        (uint64_t)file.st_size > payload_start(LINUX_XSAVE_LIMIT, LINUX_GUEST_IMAGE_SIZE / page, page) +
+            LINUX_GUEST_IMAGE_SIZE)) error = -EINVAL;
+    if (!error) error = read_at(fd, &h, DISK_HEADER_SIZE, 0);
+    if (!error && h.version != CHECKPOINT_VERSION) {
+        fprintf(stderr, "vmia: unsupported Linux checkpoint format version %u\n", h.version);
         error = -EINVAL;
-    if (!error) error = read_at(fd, &h, legacy_header, 0);
+    }
     if (!error) error = validate_header(&h, machine, bundle, page);
-    if (!error && linux_registers_has_mpx(&h.state.registers)) {
-        if (h.version != CHECKPOINT_MPX) error = -EINVAL;
-        else {
-            error = linux_registers_require_mpx();
-            if (!error) error = read_at(fd, &h.state.mpx, sizeof(h.state.mpx), legacy_header);
-        }
-    } else if (!error && h.version == CHECKPOINT_MPX) error = -EINVAL;
+    if (!error && h.state.xsave.size > LINUX_XSAVE_LIMIT) error = -EINVAL;
+    if (!error && h.state.xsave.size) {
+        h.state.xsave.data = malloc(h.state.xsave.size);
+        error = h.state.xsave.data ? read_at(fd, h.state.xsave.data, h.state.xsave.size, DISK_HEADER_SIZE) : -ENOMEM;
+    }
+    if (!error) error = linux_xsave_prepare(&h.state.registers, &h.state.xsave);
     if (!error) error = linux_memory_reserve_at(h.arena);
     if (!error) {
         LinuxMemory candidate;
         linux_memory_init(&candidate, h.image_base, page);
         candidate.brk = h.brk;
-        bool lazy = !eager && h.version >= CHECKPOINT_ALIGNED && linux_checkpoint_can_map(fd);
+        bool lazy = !eager && linux_checkpoint_can_map(fd);
         error = load_regions(fd, &h, (uint64_t)file.st_size, lazy, &candidate);
         if (!error && !valid_register_addresses(&candidate.guest, &h.state.registers)) error = -EINVAL;
         if (error) {
@@ -230,6 +223,7 @@ int linux_checkpoint_load(const char *path, GuestMachine machine, const LinuxBun
             *state = h.state;
         }
     }
+    if (error) linux_xsave_clear(&h.state.xsave);
     close(fd);
     return error;
 }

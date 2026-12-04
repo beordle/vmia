@@ -25,7 +25,7 @@ typedef struct {
     uint32_t tid;
     uint32_t reserved;
     LinuxSessionWait wait;
-    LinuxMpxState mpx;
+    LinuxXsaveState xsave;
 } LinuxSessionThread;
 
 typedef struct {
