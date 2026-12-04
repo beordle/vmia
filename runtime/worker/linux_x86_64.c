@@ -294,15 +294,21 @@ static int64_t map_file(GuestFdTable *table, const uint64_t args[6]) {
     const GuestFdResource *file = guest_fd_get(table, (int)(uint32_t)args[4]);
     if (!file) return -LINUX_EBADF;
     // The host file holds the pages (a FUSE passthrough open's is its backing file).
-    MmSource source = {.host_file = host_file_fd(guest_resource_host_file(file))};
+    const GuestFdResource *host = guest_resource_host_file(file);
+    MmSource source = {.host_file = host_file_fd(host)};
+    int shared = (args[3] & MAP_TYPE) != MAP_PRIVATE;
+    KernelStat status;
     // A file whose bytes are a memory object (a tmpfs file) maps the object: a memfd.
     if (source.host_file < 0 && file->ops && file->ops->memory_object) {
         int64_t handle;
         uint64_t end = args[5] > UINT64_MAX - args[1] ? UINT64_MAX : args[5] + args[1];
-        uint64_t capacity;
-        int error = file->ops->memory_object(file->metadata, end, &handle, &capacity, &source.object);
+        uint64_t capacity, identity;
+        int error = file->ops->memory_object(file->metadata, end, &handle, &capacity, &identity);
         if (error) return error;
         source.host_file = handle;
+        source.object = kernel_object_tmpfs_key(identity);
+    } else if (source.host_file >= 0 && shared && host->ops->stat && !host->ops->stat(host->metadata, &status)) {
+        source.object = kernel_object_host_file_key(&status);
     }
     if (source.host_file < 0) return -LINUX_ENODEV;
     return linux_memory_map(&worker.space, args, &source);
@@ -412,8 +418,9 @@ static int host_word_wait(KernelFutexWords *words, KernelTask *task, const Guest
 // Wakes waiters on either key: libc waits on a robust mutex with the shared one (glibc) or, for
 // one that is not process-shared, the private one (musl). A plain system call: the robust lists
 // of a process that a signal ends are walked in its signal handler.
-static int host_word_wake(KernelFutexWords *words, uint64_t address, int count) {
+static int host_word_wake(KernelFutexWords *words, const GuestMemory *memory, uint64_t address, int count) {
     (void)words;
+    (void)memory;
     long shared = syscall(SYS_futex, (uint32_t *)(uintptr_t)address, FUTEX_WAKE, count, NULL, NULL, 0);
     long private = syscall(SYS_futex, (uint32_t *)(uintptr_t)address, FUTEX_WAKE_PRIVATE, count, NULL, NULL, 0);
     return (int)((shared > 0 ? shared : 0) + (private > 0 ? private : 0));
@@ -561,9 +568,12 @@ static pid_t fork_watched(KernelFiles *files, KernelTask *task, int32_t pid) {
 // fork_watched for guest process `pid`, which `task` forks.
 static pid_t fork_child(KernelTask *task, int32_t pid) {
     // The instance's holders of the files the child inherits (AF_UNIX sockets) count it first:
-    // those of the process the task runs for, which is a vfork child's when one becomes a process.
+    // those of the process the task runs for, which is a vfork child's when one becomes a process;
+    // and the holders of the objects its memory maps (core/object.h).
     KernelFiles *files = kernel_files_of(task);
+    const GuestMemory *memory = task->process->memory;
     int prepared = kernel_files_fork_prepare(files, pid, 0);
+    if (!prepared && (prepared = kernel_objects_fork(memory, pid, 0))) kernel_files_fork_prepare(files, pid, 1);
     if (prepared < 0) {
         errno = -prepared == LINUX_ENFILE ? ENFILE : ENOMEM;
         return -1;
@@ -572,6 +582,7 @@ static pid_t fork_child(KernelTask *task, int32_t pid) {
     if (host < 0) {
         int error = errno;
         kernel_files_fork_prepare(files, pid, 1);
+        kernel_objects_fork(memory, pid, 1);
         errno = error;
     }
     return host;
@@ -617,6 +628,8 @@ static void open_instance(void) {
     worker.instance.instance.open_handle = open_handle;
     worker.process.instance = &worker.instance.instance;
     worker.process.futex_words = &host_words;
+    // Shared mappings are of the instance's objects (core/object.h); their futexes are the host's.
+    worker.space.memory.objects = worker.instance.instance.objects;
 }
 
 // ---- Threads and processes ----------------------------------------------------------------------

@@ -40,6 +40,7 @@ core/wake.c
 core/pipe.c
 core/epoll.c
 core/mm.c
+core/object.c
 core/signal.c
 core/signalfd.c
 core/vfork.c

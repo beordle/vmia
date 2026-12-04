@@ -7,11 +7,6 @@ proc-child-stopped
 # The program a Windows worker runs is a host file that no guest mount names: a program exec'd
 # through /proc/self/exe is shown by that path, not by the file it leads to.
 proc-child-exe
-# The Windows workers' futex waits do not cross processes (each has its own table): the waker of a
-# robust mutex whose owner another process killed wakes nobody here, and the waiter sleeps until
-# its timeout (90-known-defects.md, "PI and robust futex owner tids"). The mutex itself does read
-# EOWNERDEAD once its owner is killed (robust-mutex-process).
-robust-mutex-process-waiter
 # Signal-driven I/O (core/fasync.h): the Windows workers have no HostAsync yet, so fcntl keeps the
 # owner, the signal and O_ASYNC (async-owner passes), but no file sends SIGIO or SIGURG.
 async-pipe

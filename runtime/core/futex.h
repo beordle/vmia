@@ -1,9 +1,40 @@
 #ifndef ELF_RUNTIME_CORE_FUTEX_H
 #define ELF_RUNTIME_CORE_FUTEX_H
 
+// futex(2) (refactor/04-kernel.md, "futex"; refactor/21-object-scope.md, sections 4 and 5.1).
+//
+// Keys. A futex is known by its key, as Linux's get_futex_key and gVisor's futex.Key: an operation
+// with FUTEX_PRIVATE_FLAG, and one on a word of private memory, has a private key, the word's
+// address in the process; one without the flag on a word of a shared mapping (MAP_SHARED of
+// anonymous memory, of a tmpfs file, of a host file) has a shared key, the mapping's object
+// (core/object.h) and the word's offset in it, the same in every process that maps it, wherever
+// it does.
+//
+// Tables. A process's private keys wait in its own table (KernelFutexTable), which takes no lock
+// but its buckets' and makes no host call. Shared keys wait in the instance's shared table
+// (KernelSharedFutexTable), in the memory every process of the instance maps: a bounded array of
+// waiter records queued in buckets, each bucket under a lock word, each record with a wake point
+// that the waking process notifies through the waiting process's doorbell (core/wake.h), whose
+// relay wakes the waiting thread. Where the instance has no shared memory (macOS until it has a
+// KernelInstanceShared, Windows ARM64), a table has no shared one (KernelFutexTable.shared) and
+// every key is private: futexes do not reach another process there. The Linux worker leaves all
+// of this to the host's futexes, whose keys are its kernel's, the same ones.
+//
+// Across the two tables: FUTEX_WAKE_OP wakes each key in its own table; FUTEX_REQUEUE and
+// FUTEX_CMP_REQUEUE from a private key to a shared one or back wake the waiters they would have
+// moved (a spurious wake-up, which every caller of FUTEX_WAIT handles), since a waiter cannot
+// change tables while it sleeps.
+//
+// Waiters are transient: a snapshot saves neither table. Freezing interrupts every wait, and the
+// call starts again on restore (core/signal.h), so a restored instance starts with both tables
+// empty and the waits come back as the calls start again.
+
 #include "guest.h"
+#include "instance_limits.h"
+#include "object.h"
 #include "types.h"
 #include "waiter.h"
+#include "wake.h"
 
 #include <stdatomic.h>
 #include <stddef.h>
@@ -31,6 +62,65 @@ enum {
     KERNEL_FUTEX_TID_MASK       = 0x3fffffffu,
 };
 
+// A futex's key (above): a shared one names an object and the word's offset in it; a private one
+// names no object, and its offset is the word's address in the process.
+typedef struct {
+    KernelObjectId object;
+    uint64_t offset;
+} KernelFutexKey;
+
+static inline int kernel_futex_key_shared(KernelFutexKey key) { return kernel_object_valid(key.object); }
+
+// The key of the word at `address` of `memory` for an operation with FUTEX_PRIVATE_FLAG
+// (`private_op`) or without: a private one with the flag, when no shared mapping holds the word,
+// or when `memory` has no objects (GuestMemory.objects).
+KernelFutexKey kernel_futex_key(const GuestMemory *memory, uint64_t address, int private_op);
+
+// ---- The instance's table of shared keys --------------------------------------------------------
+
+enum { KERNEL_SHARED_FUTEX_BUCKETS = 64 };
+
+// One waiting thread. Free while `pid` is 0; its process claims it, fills it and queues it under
+// its bucket's lock, and frees it once it took it off the queue, or the process is gone.
+typedef struct {
+    _Atomic int32_t pid; // the host process it waits in (KernelProcessTable.self); 0: free
+    uint32_t tid;        // the waiting thread
+    // Under the lock of the bucket it is queued in.
+    KernelFutexKey key;
+    uint32_t mask;            // FUTEX_WAIT_BITSET's
+    uint32_t next, prev;      // its bucket's queue (index + 1)
+    _Atomic uint32_t state;   // queued, or woken (a waker took it off the queue)
+    _Atomic uint32_t bucket;  // the bucket it is queued in: a requeue moves it, under both locks
+    KernelWakePoint wake;     // what its waker notifies (core/wake.h)
+} KernelSharedFutexWaiter;
+
+typedef struct {
+    _Atomic uint32_t lock; // kernel_ptable_lock_word
+    uint32_t head, tail;   // index + 1
+} KernelSharedFutexBucket;
+
+// In the instance's shared memory (core/instance.h). Zeroed is formatted.
+typedef struct {
+    KernelSharedFutexBucket buckets[KERNEL_SHARED_FUTEX_BUCKETS];
+    KernelSharedFutexWaiter waiters[KERNEL_SHARED_FUTEX_WAITERS];
+} KernelSharedFutexTable;
+
+// A process's view of it: whose lock words it takes, and how it wakes another process.
+typedef struct KernelFutexShared {
+    KernelSharedFutexTable *table;
+    KernelProcessTable *processes;
+    KernelWake *wake;
+} KernelFutexShared;
+
+void kernel_futex_shared_attach(KernelFutexShared *view, KernelSharedFutexTable *table, KernelProcessTable *processes,
+                                KernelWake *wake);
+// Process `pid` (the host process of that guest pid) is gone: its waiters leave their queues, and
+// their records are free. Until then a wake may still go to a waiter of a process that is ending,
+// as on Linux, where a thread that is being killed may take a wake as it leaves its wait.
+void kernel_futex_shared_process_gone(KernelFutexShared *view, int32_t pid);
+
+// ---- A process's table ----------------------------------------------------------------------------
+
 typedef struct KernelFutexWaiter KernelFutexWaiter;
 
 typedef struct {
@@ -43,6 +133,8 @@ typedef struct {
     KernelFutexBucket buckets[KERNEL_FUTEX_BUCKETS];
     _Atomic uint64_t interrupt_gen;
     int initialized;
+    // Where its shared keys wait (kernel_futex_share); NULL: every key is private.
+    KernelFutexShared *shared;
 } KernelFutexTable;
 
 // Optional hooks for callers that hold an outer lock (e.g. process/memory lock)
@@ -66,10 +158,10 @@ typedef struct KernelFutexWords {
     // spuriously: the caller looks again), -ETIMEDOUT or -EINTR.
     int (*wait)(struct KernelFutexWords *words, struct KernelTask *task, const GuestMemory *memory,
                 uint64_t address, uint32_t expected, const KernelTimespec *deadline, int realtime);
-    // Wakes up to `count` waiters of the word at `address`; returns how many woke. Callable from a
-    // host signal handler where the host's own futexes carry the words (a fatal signal walks the
-    // robust lists).
-    int (*wake)(struct KernelFutexWords *words, uint64_t address, int count);
+    // Wakes up to `count` waiters of the word at `address` of `memory`; returns how many woke.
+    // Callable from a host signal handler where the host's own futexes carry the words (a fatal
+    // signal walks the robust lists).
+    int (*wake)(struct KernelFutexWords *words, const GuestMemory *memory, uint64_t address, int count);
     // Whether a signal ends a wait: FUTEX_LOCK_PI then returns -LINUX_ERESTARTNOINTR, which the
     // dispatcher starts again after the handler (kernel_syscall_exit), as Linux does.
     int interruptible;
@@ -79,9 +171,13 @@ typedef struct KernelFutexWords {
 } KernelFutexWords;
 
 void kernel_futex_init(KernelFutexTable *table);
+// In a fork child whose memory the host's fork copied: empty again, its shared table kept.
 void kernel_futex_reset_after_fork(KernelFutexTable *table);
+// The shared keys of `table` wait in the instance's table `shared` views (NULL: none).
+void kernel_futex_share(KernelFutexTable *table, KernelFutexShared *shared);
 
-// Words whose waiters sleep in `table`, letting go of `hooks` while they do.
+// Words whose waiters sleep in `table` (or its shared table: their keys are those of operations
+// without FUTEX_PRIVATE_FLAG, as Linux's), letting go of `hooks` while they do.
 void kernel_futex_table_words(KernelFutexWords *words, KernelFutexTable *table, const KernelFutexHooks *hooks,
                               int interruptible);
 
@@ -111,13 +207,17 @@ int kernel_futex_is_pi(uint64_t op);
 int64_t kernel_futex_pi(KernelFutexWords *words, struct KernelTask *task, const GuestMemory *memory,
                         const uint64_t args[6], uint32_t tid, struct KernelProcessTable *processes);
 
-int kernel_futex_wake(KernelFutexTable *table, uint64_t address, int count,
-                      unsigned private_key, uint32_t mask);
+// Wakes up to `count` waiters of the private key `address` whose bitset meets `mask`.
+int kernel_futex_wake(KernelFutexTable *table, uint64_t address, int count, uint32_t mask);
+// Wakes up to `count` waiters of the word at `address` of `memory`, by its key without
+// FUTEX_PRIVATE_FLAG: the kernel's own wakes, as Linux's (CLONE_CHILD_CLEARTID's word).
+int kernel_futex_wake_word(KernelFutexTable *table, const GuestMemory *memory, uint64_t address, int count);
 
 // Returns 1 if any thread is currently waiting on a futex word in [start, start + size).
 int kernel_futex_has_waiter_in_range(KernelFutexTable *table, uint64_t start, uint64_t size);
 
-// Bumps interrupt_gen and wakes all waiting threads with -EINTR (for signals / STW).
+// Bumps interrupt_gen and wakes all waiting threads with -EINTR (for signals / STW). Both reach
+// the waiters of private keys: what a table without a shared one has (macOS).
 void kernel_futex_interrupt_all(KernelFutexTable *table);
 
 // Interrupts only waiters belonging to `tid` with -EINTR (targeted tkill/tgkill).

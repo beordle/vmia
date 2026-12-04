@@ -10,6 +10,7 @@
 //                    when every check held
 //   scope waiter P   (internal) the unrelated process of the futex-exec check: map the POSIX shared
 //                    memory object P and wait on its futex word
+//   scope sem-waiter P  (internal) the same for the sem-exec check: wait on the semaphore in P
 //
 // Files: a tmpfs (/dev/shm, the instance's on every worker) and a host directory (SCOPE_HOST_DIR,
 // default /tmp: the Linux worker's /tmp is the host's; the wine run mounts a host directory).
@@ -197,6 +198,91 @@ static int run_waiter(const char *name) {
     return pair != MAP_FAILED && futex_waiter(pair) ? 0 : 1;
 }
 
+// A process-shared semaphore at the start of a POSIX shared memory object, and the word its waiter
+// says it is ready in.
+typedef struct {
+    sem_t sem;
+    volatile uint32_t ready;
+} SemPage;
+
+static int sem_page_waiter(SemPage *page) {
+    struct timespec limit;
+    clock_gettime(CLOCK_REALTIME, &limit);
+    limit.tv_sec += 3;
+    __atomic_store_n(&page->ready, 1, __ATOMIC_SEQ_CST);
+    return sem_timedwait(&page->sem, &limit) == 0;
+}
+
+// The unrelated process of the sem-exec check.
+static int run_sem_waiter(const char *name) {
+    int fd = shm_open(name, O_RDWR, 0);
+    SemPage *page = fd < 0 ? MAP_FAILED : mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    return page != MAP_FAILED && sem_page_waiter(page) ? 0 : 1;
+}
+
+// Starts this program as `mode` NAME in a fork child: a process that shares no memory with this
+// one but what it maps by name.
+static pid_t start_program(const char *mode, const char *name) {
+    pid_t pid = fork();
+    if (pid == 0) {
+        execl("/proc/self/exe", "scope", mode, name, (char *)NULL);
+        _exit(127);
+    }
+    return pid;
+}
+
+// FUTEX_CMP_REQUEUE across processes: two children wait on words[0] of shared memory; the requeue
+// wakes one and moves the other to words[1], where the next wake finds it. words[2] counts the
+// waiters that are ready.
+static int requeue_waiter(void *argument) {
+    volatile uint32_t *words = argument;
+    __atomic_add_fetch(&words[2], 1, __ATOMIC_SEQ_CST);
+    struct timespec limit = {3, 0};
+    return futex(&words[0], FUTEX_WAIT, 0, &limit) == 0;
+}
+
+static int requeue_over(volatile uint32_t *words) {
+    words[0] = words[1] = words[2] = 0;
+    pid_t first = start(requeue_waiter, (void *)words);
+    pid_t second = start(requeue_waiter, (void *)words);
+    for (int i = 0; i < 2000 && __atomic_load_n(&words[2], __ATOMIC_SEQ_CST) < 2; ++i) sleep_ms(1);
+    sleep_ms(100); // into their waits
+    long moved = syscall(SYS_futex, &words[0], FUTEX_CMP_REQUEUE, 1, (unsigned long)INT_MAX, &words[1], 0);
+    long woken = futex(&words[1], FUTEX_WAKE, INT_MAX, NULL);
+    long started = now_ms();
+    int ok = reap(first) == 0;
+    ok = reap(second) == 0 && ok;
+    return moved == 2 && woken == 1 && ok && now_ms() - started < 2500;
+}
+
+// A robust process-shared mutex whose owner, a child, exits holding it while this process waits
+// for it: the waiter is woken with EOWNERDEAD, and the mutex is usable once consistent.
+static int robust_owner(void *argument) {
+    pthread_mutex_t *mutex = argument;
+    if (pthread_mutex_lock(mutex)) return 0;
+    __atomic_store_n((volatile int *)(mutex + 1), 1, __ATOMIC_SEQ_CST);
+    sleep_ms(300); // while the parent waits
+    return 1;
+}
+
+static int robust_over(pthread_mutex_t *mutex) {
+    pthread_mutexattr_t attributes;
+    pthread_mutexattr_init(&attributes);
+    pthread_mutexattr_setpshared(&attributes, PTHREAD_PROCESS_SHARED);
+    pthread_mutexattr_setrobust(&attributes, PTHREAD_MUTEX_ROBUST);
+    volatile int *locked = (volatile int *)(mutex + 1);
+    *locked = 0;
+    if (pthread_mutex_init(mutex, &attributes)) return 0;
+    pid_t pid = start(robust_owner, mutex);
+    for (int i = 0; i < 2000 && !__atomic_load_n(locked, __ATOMIC_SEQ_CST); ++i) sleep_ms(1);
+    struct timespec limit;
+    clock_gettime(CLOCK_REALTIME, &limit);
+    limit.tv_sec += 3;
+    int taken = pthread_mutex_timedlock(mutex, &limit);
+    int ok = taken == EOWNERDEAD && !pthread_mutex_consistent(mutex) && !pthread_mutex_unlock(mutex);
+    return reap(pid) == 0 && ok;
+}
+
 static pthread_mutex_t *shared_mutex;
 static pthread_cond_t *shared_cond;
 static sem_t *shared_sem;
@@ -267,12 +353,7 @@ static void check_futexes(void) {
     int ok = 0;
     if (pair != MAP_FAILED) {
         pair->word = pair->ready = 0;
-        pid_t pid = fork();
-        if (pid == 0) {
-            execl("/proc/self/exe", "scope", "waiter", name, (char *)NULL);
-            _exit(127);
-        }
-        ok = futex_wake_child(pair, pid);
+        ok = futex_wake_child(pair, start_program("waiter", name));
     }
     report("futex-shared-exec", ok, "the waiter in an exec'd process was not woken");
     if (fd >= 0) close(fd);
@@ -316,7 +397,31 @@ static void check_futexes(void) {
     long started = now_ms();
     ok = ok && sem_post(shared_sem) == 0 && reap(pid) == 0 && now_ms() - started < 2500;
     report("sem-pshared", ok, "the child's sem_wait did not see the post");
+
+    report("futex-requeue-pshared", requeue_over((volatile uint32_t *)(page + 2048)),
+           "the requeue did not wake one waiter and move the other");
+    report("robust-mutex-pshared-exit", robust_over(shared_mutex),
+           "the waiter was not woken with EOWNERDEAD when the owner exited");
     munmap(page, 4096);
+
+    // A semaphore in a tmpfs file that an unrelated process maps by name.
+    name = "/scope-sem-exec";
+    shm_unlink(name);
+    fd = shm_open(name, O_RDWR | O_CREAT | O_EXCL, 0600);
+    SemPage *sem_page = fd < 0 || ftruncate(fd, 4096) ? MAP_FAILED
+                                                      : mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    ok = sem_page != MAP_FAILED && sem_init(&sem_page->sem, 1, 0) == 0;
+    if (ok) {
+        sem_page->ready = 0;
+        pid = start_program("sem-waiter", name);
+        for (int i = 0; i < 5000 && !__atomic_load_n(&sem_page->ready, __ATOMIC_SEQ_CST); ++i) sleep_ms(1);
+        sleep_ms(100); // into its wait
+        started = now_ms();
+        ok = sem_post(&sem_page->sem) == 0 && reap(pid) == 0 && now_ms() - started < 2500;
+    }
+    report("sem-pshared-exec", ok, "the exec'd process's sem_wait did not see the post");
+    if (fd >= 0) close(fd);
+    shm_unlink(name);
 }
 
 // ---- Open file descriptions ---------------------------------------------------------------------
@@ -932,6 +1037,7 @@ static void check_names(const char *kind, const char *dir) {
 
 int main(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[1], "waiter")) return run_waiter(argv[2]);
+    if (argc == 3 && !strcmp(argv[1], "sem-waiter")) return run_sem_waiter(argv[2]);
     const char *host = getenv("SCOPE_HOST_DIR");
     snprintf(host_dir, sizeof(host_dir), "%s/scope.%d", host && *host ? host : "/tmp", (int)getpid());
     snprintf(tmpfs_dir, sizeof(tmpfs_dir), "/dev/shm/scope.%d", (int)getpid());

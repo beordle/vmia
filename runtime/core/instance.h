@@ -17,12 +17,14 @@
 #include "fd_table.h"
 #include "fs/fuse/conn.h"
 #include "fs/tmpfs.h"
+#include "futex.h"
 #include "host_sync.h"
 #include "lease.h"
 #include "mount_space.h"
 #include "net/dns_map.h"
 #include "net/loopback.h"
 #include "net/unix.h"
+#include "object.h"
 #include "process_table.h"
 #include "wake.h"
 
@@ -123,6 +125,11 @@ struct Instance {
     // which a process hears of what the others changed. NULL where the instance has no shared
     // memory: core/ then trusts no file system's names but an immutable one's.
     KernelDcacheJournal *dcache;
+    // The instance's objects (core/object.h), which its processes' shared mappings hold, and the
+    // table where the futexes of those mappings wait (core/futex.h). NULL where the instance has
+    // no shared memory: no mapping then names an object, and every futex is its process's.
+    KernelObjects *objects;
+    KernelFutexShared *futexes;
     // signal_send and shared_object (ARCHITECTURE.md) join when their callers move here: the
     // macOS worker's signals with its remote implementation, SysV IPC with 7.3.
 };
@@ -158,6 +165,8 @@ typedef struct {
     KernelLeaseTable leases;
     KernelTmpStore tmpfs;
     KernelDcacheJournal dcache; // host state too: what the directory entry caches forget
+    KernelObjectTable objects;      // host state too: a snapshot records what a mapping maps
+    KernelSharedFutexTable futexes; // transient: waiters (core/futex.h)
     // Transient, and last: see above.
     KernelChannelPayloads payloads;
 } KernelInstanceShared;
@@ -173,6 +182,8 @@ typedef struct {
     KernelChannels channels;
     KernelWake wake;
     KernelUnix unix_sockets;
+    KernelObjects objects;
+    KernelFutexShared futexes;
 } KernelLocalInstance;
 
 // Sets up `local` over the shared state at `shared`: formatted first when `format` (a new
@@ -191,8 +202,8 @@ void kernel_local_instance_forked(KernelLocalInstance *local);
 // The one place a dead process is reported. The process table learns it first
 // (kernel_ptable_host_exited), then the instance's channels let go of what the process held (its
 // holds and messages, core/channel.h), then the channels' users (the FUSE open files it held,
-// core/fs/fuse/conn.h), then its AF_UNIX sockets (core/net/unix.h) and its doorbell
-// (core/wake.h). Workers call this, never the table alone. A host process that was not one
+// core/fs/fuse/conn.h), then its AF_UNIX sockets (core/net/unix.h), its futex waiters
+// (core/futex.h), its holds on objects (core/object.h) and its doorbell (core/wake.h). Workers call this, never the table alone. A host process that was not one
 // of the instance's is ignored, but for its part as a keeper: a keeper that is gone keeps nothing.
 void kernel_instance_process_gone(Instance *instance, int64_t host, int status, uint64_t user_ns,
                                   uint64_t system_ns);
