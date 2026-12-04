@@ -29,8 +29,8 @@
 //
 // Every operation returns a value, or a negative Linux errno.
 
-#include "abi_wire.h"
-#include "cred.h"
+#include "../abi_wire.h"
+#include "../cred.h"
 
 #include <stdatomic.h>
 #include <stdint.h>
@@ -175,7 +175,7 @@ typedef struct KernelProcessTableHost {
     // Sleeps until *events is no longer `seen`, or a signal `task` can take arrives (-EINTR).
     // Releases what the worker holds during a system call meanwhile. 0 or -EINTR. With a NULL
     // `task` signals do not end the sleep (it may still return 0 early; the caller looks again).
-    // Besides wait4, the instance's channels sleep through it (core/channel.h): it is the host's
+    // Besides wait4, the instance's channels sleep through it (core/instance/channel.h): it is the host's
     // "sleep on a word in shared memory", and notify its "wake the process sleeping on it".
     int (*wait)(void *context, struct KernelTask *task, _Atomic uint32_t *events, uint32_t seen);
     // Tells the table what the host knows of its child processes and has not told it yet (one
@@ -210,7 +210,7 @@ typedef struct KernelProcessTable {
 
 // ---- Setting up ---------------------------------------------------------------------------------
 
-// Formats zeroed memory as an empty table: writes the header only (core/instance.h, "Zeroed is
+// Formats zeroed memory as an empty table: writes the header only (core/instance/instance.h, "Zeroed is
 // empty"). Memory that held a table is zeroed first.
 void kernel_ptable_format(KernelPidTable *records);
 // Whether `records` (another process's of the instance) is a table this code reads. 0 or -EINVAL.
@@ -223,7 +223,7 @@ void kernel_ptable_attach(KernelProcessTable *table, KernelPidTable *records, co
                           void *context);
 // Takes and releases `word` as the table takes its own lock: held under this process's pid, taken
 // over from a holder whose host process is gone. For other instance state kept beside the table
-// in the memory its processes share (core/instance.h, KernelInstanceShared); held only while that
+// in the memory its processes share (core/instance/instance.h, KernelInstanceShared); held only while that
 // state changes, never across a host call.
 void kernel_ptable_lock_word(KernelProcessTable *table, _Atomic uint32_t *word);
 void kernel_ptable_unlock_word(_Atomic uint32_t *word);

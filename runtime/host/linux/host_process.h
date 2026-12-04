@@ -5,7 +5,7 @@
 // whether one is still there, its parent, reaping one, and the keeper of a worker with shared
 // memory.
 //
-// The keeper (core/instance.h, "Keepers") is a host process that shares the worker's address space
+// The keeper (core/instance/instance.h, "Keepers") is a host process that shares the worker's address space
 // (clone with CLONE_VM, but not a thread of it), so the worker's memory outlives the worker. It
 // sleeps until the worker is gone, however it went (exit, SIGKILL, a crash of the engine), walks
 // the robust futex lists that the worker's guest processes left in that memory
@@ -24,7 +24,7 @@
 // child: when the worker is gone, the instance's broker, the host subreaper, adopts and reaps it.
 // It shows itself as "elfrun-keeper" (comm), and counts as a host process (RLIMIT_NPROC).
 
-#include "../../core/instance.h"
+#include "../../core/instance/instance.h"
 #include "../../core/task.h"
 
 #include <sys/resource.h>

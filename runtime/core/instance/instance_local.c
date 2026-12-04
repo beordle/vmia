@@ -1,11 +1,11 @@
-// The instance in memory its processes map (core/instance.h): the process table, the loopback
+// The instance in memory its processes map (core/instance/instance.h): the process table, the loopback
 // network's table, the DNS name table, the channels, the wake-ups and the AF_UNIX sockets over
 // the host's memory.
 
 #include "instance.h"
-#include "dcache.h"
-#include "errno_map.h"
-#include "net/unix_socket.h"
+#include "../dcache.h"
+#include "../errno_map.h"
+#include "../net/unix_socket.h"
 
 #include <stddef.h>
 
@@ -85,7 +85,7 @@ void kernel_local_instance_forked(KernelLocalInstance *local) {
     kernel_dcache_forked();
 }
 
-// ---- Keepers (core/instance.h) ------------------------------------------------------------------
+// ---- Keepers (core/instance/instance.h) ------------------------------------------------------------------
 //
 // Lock-free: a keeper runs once the process it keeps is gone, and that process may have died
 // holding any lock. Each entry belongs to one member host process, which fills it as it starts;

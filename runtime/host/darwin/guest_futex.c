@@ -1,6 +1,6 @@
 #include "guest_futex.h"
 #include "../../core/exec_hooks.h"
-#include "../../core/futex.h"
+#include "../../core/event/futex.h"
 
 static KernelFutexTable darwin_futex_table;
 static pthread_once_t darwin_futex_once = PTHREAD_ONCE_INIT;

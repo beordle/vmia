@@ -144,7 +144,7 @@ typedef struct {
 
 enum { KERNEL_CHANNEL_AREA_MAGIC = 0x4e48434b, KERNEL_CHANNEL_AREA_VERSION = 1 }; // "KCHN"
 
-// Formats zeroed memory as an empty area: writes the header only (core/instance.h, "Zeroed is
+// Formats zeroed memory as an empty area: writes the header only (core/instance/instance.h, "Zeroed is
 // empty").
 void kernel_channel_format(KernelChannelArea *area);
 int kernel_channel_check(const KernelChannelArea *area);

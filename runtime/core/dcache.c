@@ -2,7 +2,7 @@
 
 #include "dcache.h"
 #include "errno_map.h"
-#include "owner.h"
+#include "fd/owner.h"
 
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -351,7 +351,7 @@ static void apply(Graveyard *graves, uint64_t kind, KernelNodeId id, uint64_t ha
             bury(graves, entry);
         }
     }
-    // The owner cache (core/owner.h) rests on change times; this only makes a reported change
+    // The owner cache (core/fd/owner.h) rests on change times; this only makes a reported change
     // show without waiting for one.
     if (kind == EVENT_FLUSH) kernel_owner_forget_all();
     else kernel_owner_forget(id.dev, id.ino);

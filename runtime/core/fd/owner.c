@@ -1,9 +1,9 @@
 // The owner attribute of host files (owner.h).
 
 #include "owner.h"
-#include "clock.h"
-#include "cred.h"
-#include "errno_map.h"
+#include "../clock.h"
+#include "../cred.h"
+#include "../errno_map.h"
 
 #include <stdatomic.h>
 #include <stdlib.h>

@@ -23,10 +23,10 @@
 // One lock word guards every record of a store (kernel_ptable_lock_word, so that a process that
 // died holding it does not wedge the instance); the store of a process of its own has a mutex.
 
-#include "../fs.h"
+#include "../fd/files.h"
 #include "../host_sync.h"
 #include "../types.h"
-#include "../waiter.h"
+#include "../event/waiter.h"
 
 #include <stdint.h>
 
@@ -133,7 +133,7 @@ typedef struct KernelTmpFs {
     uint32_t restored_count;
 } KernelTmpFs;
 
-// core/ follows the symbolic links of paths it resolves (core/fs.h). A link tmpfs follows itself
+// core/ follows the symbolic links of paths it resolves (core/fs/fs.h). A link tmpfs follows itself
 // (the last component of a path given straight to it) stays inside it: an absolute target starts
 // from its root, and ".." stops there.
 extern const KernelFsOps kernel_tmpfs_ops;

@@ -1,8 +1,8 @@
-// The in-memory pipe used by hosts that cannot fork (core/pipe.c).
+// The in-memory pipe used by hosts that cannot fork (core/event/pipe.c).
 
 #include "check.h"
 #include "errno_map.h"
-#include "pipe.h"
+#include "event/pipe.h"
 
 #include <string.h>
 

@@ -1,6 +1,6 @@
 #include "pipe.h"
-#include "errno_map.h"
-#include "fd_events.h"
+#include "../errno_map.h"
+#include "../fd/fd_events.h"
 
 #include <stdlib.h>
 #include <string.h>

@@ -5,7 +5,7 @@
 // section 4): the object table, in the memory every process of the instance maps
 // (KernelInstanceShared), which gives each object a number, KernelObjectId (core/types.h), the same
 // in every process. Two processes that hold the same number hold the same object: what a shared
-// futex is keyed by (core/futex.h), and what open file descriptions, locks and a multi-process
+// futex is keyed by (core/event/futex.h), and what open file descriptions, locks and a multi-process
 // snapshot's OBJECTS section (21-object-scope.md, section 7.3) are to be keyed by next.
 //
 // Kinds. An object either has a key of its own, by which every process that meets it finds the
@@ -27,10 +27,10 @@
 // none of it: numbers are this run's, and what a snapshot records of a mapping is the object's key
 // (core/snapshot.c).
 
-#include "guest.h"
+#include "../guest.h"
 #include "instance_limits.h"
 #include "process_table.h"
-#include "types.h"
+#include "../types.h"
 
 #include <stdatomic.h>
 #include <stdint.h>
@@ -66,7 +66,7 @@ typedef struct {
     uint32_t reserved;
 } KernelObjectHold;
 
-// In the instance's shared memory (core/instance.h). Formatted by kernel_object_table_format.
+// In the instance's shared memory (core/instance/instance.h). Formatted by kernel_object_table_format.
 typedef struct {
     _Atomic uint32_t lock;
     uint32_t records_used, holds_used; // never used beyond

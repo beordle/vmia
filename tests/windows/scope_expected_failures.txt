@@ -24,7 +24,7 @@ tcp-listener-fork
 # G6: process objects and internet sockets do not travel in SCM_RIGHTS (EOPNOTSUPP).
 eventfd-scm
 tcp-listener-scm
-# G4: locks of files without host locks (tmpfs) are kept per process (core/file_lock.c).
+# G4: locks of files without host locks (tmpfs) are kept per process (core/fd/file_lock.c).
 flock-fork-tmpfs
 flock-inherited-tmpfs
 fcntl-lock-fork-tmpfs

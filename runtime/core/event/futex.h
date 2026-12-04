@@ -7,14 +7,14 @@
 // with FUTEX_PRIVATE_FLAG, and one on a word of private memory, has a private key, the word's
 // address in the process; one without the flag on a word of a shared mapping (MAP_SHARED of
 // anonymous memory, of a tmpfs file, of a host file) has a shared key, the mapping's object
-// (core/object.h) and the word's offset in it, the same in every process that maps it, wherever
+// (core/instance/object.h) and the word's offset in it, the same in every process that maps it, wherever
 // it does.
 //
 // Tables. A process's private keys wait in its own table (KernelFutexTable), which takes no lock
 // but its buckets' and makes no host call. Shared keys wait in the instance's shared table
 // (KernelSharedFutexTable), in the memory every process of the instance maps: a bounded array of
 // waiter records queued in buckets, each bucket under a lock word, each record with a wake point
-// that the waking process notifies through the waiting process's doorbell (core/wake.h), whose
+// that the waking process notifies through the waiting process's doorbell (core/event/wake.h), whose
 // relay wakes the waiting thread. Where the instance has no shared memory (macOS until it has a
 // KernelInstanceShared, Windows ARM64), a table has no shared one (KernelFutexTable.shared) and
 // every key is private: futexes do not reach another process there. The Linux worker leaves all
@@ -29,10 +29,10 @@
 // call starts again on restore (core/signal.h), so a restored instance starts with both tables
 // empty and the waits come back as the calls start again.
 
-#include "guest.h"
-#include "instance_limits.h"
-#include "object.h"
-#include "types.h"
+#include "../guest.h"
+#include "../instance/instance_limits.h"
+#include "../instance/object.h"
+#include "../types.h"
 #include "waiter.h"
 #include "wake.h"
 
@@ -91,7 +91,7 @@ typedef struct {
     uint32_t next, prev;      // its bucket's queue (index + 1)
     _Atomic uint32_t state;   // queued, or woken (a waker took it off the queue)
     _Atomic uint32_t bucket;  // the bucket it is queued in: a requeue moves it, under both locks
-    KernelWakePoint wake;     // what its waker notifies (core/wake.h)
+    KernelWakePoint wake;     // what its waker notifies (core/event/wake.h)
 } KernelSharedFutexWaiter;
 
 typedef struct {
@@ -99,7 +99,7 @@ typedef struct {
     uint32_t head, tail;   // index + 1
 } KernelSharedFutexBucket;
 
-// In the instance's shared memory (core/instance.h). Zeroed is formatted.
+// In the instance's shared memory (core/instance/instance.h). Zeroed is formatted.
 typedef struct {
     KernelSharedFutexBucket buckets[KERNEL_SHARED_FUTEX_BUCKETS];
     KernelSharedFutexWaiter waiters[KERNEL_SHARED_FUTEX_WAITERS];

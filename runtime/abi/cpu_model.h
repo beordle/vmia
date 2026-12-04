@@ -339,7 +339,7 @@ int guest_cpu_x86_host_xstate(GuestX86Xstate *out);
 // virtual machine, where the cloud runs (a VM exit each: about 7 us measured, against 0.1 us on
 // bare metal), and an instance's start would otherwise read the same leaves again in each process
 // and for each signal layout. The instance's first process reads it (guest_host_cpu_probe) into
-// the memory every process of the instance maps (core/instance.h), and each process takes it from
+// the memory every process of the instance maps (core/instance/instance.h), and each process takes it from
 // there (guest_host_cpu_adopt): a Windows fork child, a new process, reads no CPUID at all. A
 // process without an instance reads it at its first use. Only the guest's own CPUID instructions
 // still reach the host's (arch/x86_64/insn_policy.h): they ask for leaves this does not keep.

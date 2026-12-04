@@ -1,0 +1,226 @@
+#ifndef ELF_RUNTIME_CORE_FS_FS_H
+#define ELF_RUNTIME_CORE_FS_FS_H
+
+// File systems, the mount table and path resolution (refactor/ARCHITECTURE.md, "文件系统和设备";
+// refactor/03-files.md, 3c).
+//
+// Every file system, virtual or host-backed, implements KernelFsOps and is entered in a
+// process's mount table. core/ owns everything Linux defines about paths: copying them from
+// guest memory, AT_FDCWD and dirfd, AT_EMPTY_PATH, trailing slashes, "." and "..", choosing a
+// mount, umask, flag checks and stat encoding.
+//
+// core/ also follows symbolic links (kernel_path_resolve): it walks a path one component at a
+// time, asking the file system of the mount it is in what each component is and what a link
+// holds (readlink). A file system with a lookup operation is asked by node, as Linux's
+// inode_operations.lookup: "this name in this directory", one call per component, from the
+// directory node the previous component produced; its answers are kept in the directory entry
+// cache (core/dcache.h, refactor/18-path-resolution.md) as far as its cache policy allows, and
+// search permission is checked against the attributes the lookup returned. Without one it is
+// asked by path (KernelFsOps.stat without following). A link's target goes on from the directory
+// that holds it, or from the guest's root when it is absolute, through whatever mounts it
+// crosses; ".." at a mount's root goes to the directory the mount covers. A file system therefore
+// sees paths without "." or "..", whose components before the last are directories, never links.
+// It follows a link itself only in the last component, and only where core/ leaves that to it: a
+// magic link (KERNEL_FS_STAT_OPENED). A host-backed file system must still keep every path it is
+// given inside its root.
+
+#include "../event/waiter.h"
+#include "../fd/fd_table.h"
+#include "../guest.h"
+#include "../types.h"
+
+// Mounts in one process's table: the worker's start-up mounts and the instance's run-time ones
+// (core/mount_space.h, KERNEL_RUNTIME_MOUNTS).
+enum { KERNEL_MOUNT_MAX = 24, KERNEL_PATH_MAX = 4096 };
+
+// A directory inside one file system. The file system decides what the fields mean (a host
+// directory descriptor, an in-memory node). Nodes the mount table holds are borrowed; a node a
+// file system returns from node_of is owned and given back with node_release.
+typedef struct {
+    uintptr_t handle;
+    uint32_t aux;
+} KernelFsNode;
+
+// Who a directory is in its file system: its st_dev and st_ino, what the directory entry cache
+// (core/dcache.h) knows its entries by.
+typedef struct {
+    uint64_t dev, ino;
+} KernelNodeId;
+
+// What opening a path produced: a new open file, or an open file that already exists. The second
+// is how Linux's magic links behave (/proc/self/fd/N, /dev/stdin): opening one yields the open
+// file it names, not a new one. Exactly one of the two is set; `existing` carries a reference.
+typedef struct {
+    GuestFdResource resource;
+    GuestFileDescription *existing;
+} KernelOpened;
+
+// The open file that open produced, and giving it back without installing it.
+const GuestFdResource *kernel_opened_resource(const KernelOpened *opened);
+void kernel_opened_release(KernelOpened *opened);
+
+// What a mounted file system is, for a restore to check that the process it continues finds the
+// same one there (KernelFsOps.snapshot, core/snapshot.h).
+typedef struct {
+    char kind[32];                  // "dir", "procfs", "tmpfs", ...
+    char identity[KERNEL_PATH_MAX]; // what tells two of its kind apart, or ""
+    // The identity is where it came from, not what it must be: the restore may bind any file
+    // system of the same kind there (a host directory, which the restoring worker is given).
+    int rebind;
+} KernelFsSnapshot;
+
+// `fs` is the file system instance given at mount time. `path` is relative to `dir`, has no
+// "." or ".." components, no repeated or trailing slash, and is "" for `dir` itself; the
+// components before its last are directories (see above). Returns 0 or a negative Linux errno;
+// readlink returns the length of the target. A NULL member means the file system does not support
+// the operation, which then fails with EPERM (readlink: EINVAL). A file system without stat is
+// resolved lexically: core/ cannot see its links, and takes every component as a directory.
+typedef struct KernelFsOps {
+    int (*open)(void *fs, KernelFsNode dir, const char *path, uint64_t kflags, uint32_t mode,
+                KernelOpened *out);
+    int (*stat)(void *fs, KernelFsNode dir, const char *path, int nofollow, KernelStat *out);
+    // One step of a walk, as Linux's inode_operations.lookup: what entry `name` of directory `dir`
+    // is, without following it (stat with nofollow), and, when `child` is not NULL and the entry
+    // is a directory, an owned node of it in *child (given back with node_release). `name` is one
+    // component, never "." or "..". Returns 0 or a negative errno (-ENOENT for a missing name).
+    // A file system with lookup is walked node by node: each component costs core/ at most this
+    // one call, and every other operation is given the last component's name in the directory
+    // that holds it, never a path to walk again. It has no magic links (KERNEL_FS_STAT_OPENED).
+    // NULL: core/ asks stat of each prefix below the node it started from.
+    int (*lookup)(void *fs, KernelFsNode dir, const char *name, KernelStat *out, KernelFsNode *child);
+    // What core/ may keep of what lookup answers (KernelFsCachePolicy, core/dcache.h). NULL: nothing.
+    int (*cache_policy)(void *fs);
+    // For KERNEL_FS_CACHE_REVALIDATE: whether entry `name` of `dir` is still the file `cached`
+    // describes, unchanged (the same st_dev, st_ino and st_ctime, to the nanosecond): 1 when it
+    // is, 0 when it is not or cannot be told.
+    int (*revalidate)(void *fs, KernelFsNode dir, const char *name, const KernelStat *cached);
+    int (*statfs)(void *fs, KernelFsNode dir, const char *path, KernelStatfs *out);
+    int64_t (*readlink)(void *fs, KernelFsNode dir, const char *path, char *out, size_t cap);
+    int (*mkdir)(void *fs, KernelFsNode dir, const char *path, uint32_t mode);
+    int (*mknod)(void *fs, KernelFsNode dir, const char *path, uint32_t mode, uint64_t device);
+    int (*unlink)(void *fs, KernelFsNode dir, const char *path, int remove_directory);
+    int (*rename)(void *fs, KernelFsNode from, const char *from_path, KernelFsNode to, const char *to_path,
+                  unsigned flags);
+    int (*link)(void *fs, KernelFsNode from, const char *from_path, KernelFsNode to, const char *to_path,
+                int follow);
+    int (*symlink)(void *fs, const char *target, KernelFsNode dir, const char *path);
+    int (*chmod)(void *fs, KernelFsNode dir, const char *path, uint32_t mode, int nofollow);
+    // The owner, group and mode bits (07777) of the file: what chown leaves it with, and a new
+    // file's owner (refactor/15-credentials.md, section 4). core/ has checked that the caller may.
+    // -LINUX_EPERM when the file system cannot record an owner it is given; a symbolic link that
+    // cannot hold one keeps the standard user's, without an error. NULL: -EPERM.
+    int (*chown)(void *fs, KernelFsNode dir, const char *path, uint32_t uid, uint32_t gid, uint32_t mode,
+                 int nofollow);
+    // core/ has applied umask to mkdir's and open's mode, and replaced UTIME_NOW in `times` by
+    // the current time; a time whose nsec is KERNEL_UTIME_OMIT stays as it is.
+    int (*utimens)(void *fs, KernelFsNode dir, const char *path, const KernelTimespec times[2], int nofollow);
+    // The path of `node` inside this file system: "/" for its root, else "/a/b".
+    int (*describe)(void *fs, KernelFsNode node, char *out, size_t cap);
+    // The directory that `file`, an open file of this file system, is; for openat(dirfd) and
+    // fchdir. Returns 0 with an owned node, or -LINUX_ENOTDIR.
+    int (*node_of)(void *fs, const GuestFdResource *file, KernelFsNode *out);
+    void (*node_release)(void *fs, KernelFsNode node);
+    // The path inside this file system of `file`, any open file, for readlink("/proc/self/fd/N"):
+    // "/" for its root, else "/a/b", the name it was opened by (or renamed to since). A file
+    // whose name was removed answers its last path followed by " (deleted)", as Linux does.
+    // Returns -LINUX_ENOENT for a file this file system did not open.
+    int (*describe_file)(void *fs, const GuestFdResource *file, char *out, size_t cap);
+    // open(O_TMPFILE): a new regular file with no name in directory `path`, which open then
+    // treats as open would a file it created (kflags without KOPEN_TMPFILE_BIT; mode has umask
+    // applied). NULL when the file system has no unnamed files: EOPNOTSUPP, as Linux.
+    int (*tmpfile)(void *fs, KernelFsNode dir, const char *path, uint64_t kflags, uint32_t mode,
+                   KernelOpened *out);
+    // Extended attributes of the file at `path` (its symbolic link itself with `nofollow`), as
+    // getxattr(2) and its kin define them: getxattr and listxattr return the value's or list's
+    // length (with `cap` 0, the length it would have; -ERANGE when it does not fit), setxattr and
+    // removexattr 0. NULL: -EOPNOTSUPP, as Linux answers on a file system without them.
+    int64_t (*getxattr)(void *fs, KernelFsNode dir, const char *path, int nofollow, const char *name, void *out,
+                        size_t cap);
+    int (*setxattr)(void *fs, KernelFsNode dir, const char *path, int nofollow, const char *name, const void *value,
+                    size_t size, int flags);
+    int64_t (*listxattr)(void *fs, KernelFsNode dir, const char *path, int nofollow, char *out, size_t cap);
+    int (*removexattr)(void *fs, KernelFsNode dir, const char *path, int nofollow, const char *name);
+    // access(2) of the file at `path` for `mode` (KERNEL_ACCESS_*, not 0), for a file system that
+    // decides it itself (FUSE without default_permissions asks its daemon): 0 or a negative errno,
+    // or KERNEL_FS_ACCESS_BY_MODE to leave it to core/, which decides from what stat says, as it
+    // does for every file system without this slot. A read-only mount was checked already.
+    int (*access)(void *fs, KernelFsNode dir, const char *path, int nofollow, unsigned mode);
+    // Whether this mount decides every permission itself (FUSE without default_permissions):
+    // core/ then checks none of open, create, remove, chmod, chown and utimes for it. NULL: no.
+    int (*decides_permissions)(void *fs);
+    // Snapshots: what this file system is (KernelFsSnapshot). Returns 0, or a negative Linux errno
+    // when its state cannot be recorded (-LINUX_ENOTSUP), with the reason in out->identity when it
+    // has one to give. NULL: no snapshot of a process that mounts it.
+    int (*snapshot)(void *fs, KernelFsSnapshot *out);
+} KernelFsOps;
+
+// A file system with the node of the directory that stands for its root: a layer of an overlay
+// (core/fs/overlayfs.h), what an index keeps the names of (core/fs/indexfs.h).
+typedef struct {
+    const KernelFsOps *ops;
+    void *fs;
+    KernelFsNode root;
+} KernelFsLayer;
+
+enum { KERNEL_FS_ACCESS_BY_MODE = 1 };
+
+// What stat returns, instead of 0 or an errno, for a magic link that it is asked to follow: the
+// file system cannot know what the open file the link names is, so the caller stats the result
+// of opening the path (KernelOpened.existing) instead.
+enum { KERNEL_FS_STAT_OPENED = 1 };
+
+enum { KERNEL_UTIME_OMIT = (1 << 30) - 2 }; // Linux UTIME_OMIT
+enum { KERNEL_RENAME_NOREPLACE = 1, KERNEL_RENAME_EXCHANGE = 2 }; // rename's flags, as Linux's
+
+enum { KERNEL_MOUNT_READ_ONLY = 1, KERNEL_MOUNT_NOSUID = 2, KERNEL_MOUNT_NODEV = 4, KERNEL_MOUNT_NOEXEC = 8 };
+
+// ---- Helpers for file systems -----------------------------------------------------------------
+
+// Whether a file whose st_mode, owner and group are `mode`, `uid` and `gid` grants the calling
+// thread every access in `access` (KERNEL_ACCESS_*), as Linux's generic_permission decides with
+// the thread's file-system ids, groups and capabilities (core/cred.h). Returns 0 or -LINUX_EACCES.
+enum { KERNEL_ACCESS_EXECUTE = 1, KERNEL_ACCESS_WRITE = 2, KERNEL_ACCESS_READ = 4 };
+int kernel_fs_permitted(uint32_t mode, uint32_t uid, uint32_t gid, unsigned access);
+
+// Walking a path inside a file system, the part every file system that follows symbolic links
+// shares (KernelFsOps: links are the file system's to follow). The walk hands out the
+// components of the path one at a time; when one names a symbolic link that is to be followed,
+// kernel_walk_follow puts the link's target in front of what is left. The file system keeps
+// track of the directory it is in.
+enum { KERNEL_NAME_MAX = 255, KERNEL_LINKS_MAX = 40 }; // Linux's NAME_MAX and MAXSYMLINKS
+
+typedef enum {
+    KERNEL_WALK_END,    // no component is left
+    KERNEL_WALK_NAME,   // `name` is the next component
+    KERNEL_WALK_DOT,    // "." (only a link's target has one: core removes them from paths)
+    KERNEL_WALK_DOTDOT, // ".." (likewise)
+} KernelWalkStep;
+
+typedef struct {
+    char name[KERNEL_NAME_MAX + 1]; // the component kernel_walk_next returned, NUL-terminated
+    size_t length;
+    // Set with each step: no component follows the one returned. A file system follows a
+    // symbolic link in the last component only when the operation asks to.
+    int last;
+    // Set at KERNEL_WALK_END: the path ended in a slash (a link's target did), so what it names
+    // must be a directory.
+    int trailing_slash;
+    unsigned links; // symbolic links followed so far
+    const char *cursor;
+    char pending[KERNEL_PATH_MAX];
+} KernelWalk;
+
+// Starts walking `path`, a path relative to where the file system starts. Returns 0 or
+// -LINUX_ENAMETOOLONG.
+int kernel_walk_init(KernelWalk *walk, const char *path);
+// The next component (KernelWalkStep), or -LINUX_ENAMETOOLONG for a name longer than NAME_MAX.
+// Every step but KERNEL_WALK_END needs the walk to be in a directory: ENOTDIR otherwise.
+int kernel_walk_next(KernelWalk *walk);
+// Continues the walk with `target` (`length` bytes, the target of the symbolic link the last
+// step named) in front of what is left of the path. Returns 1 when the target is absolute (the
+// walk goes on from the root), 0 when it is relative (from the directory that holds the link),
+// -LINUX_ELOOP past KERNEL_LINKS_MAX links, -LINUX_ENOENT for an empty target, or
+// -LINUX_ENAMETOOLONG.
+int kernel_walk_follow(KernelWalk *walk, const char *target, size_t length);
+
+#endif

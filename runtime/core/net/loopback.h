@@ -16,7 +16,7 @@
 // Two instances have two tables, and each can bind any guest port.
 //
 // The table is plain memory without pointers: an instance whose processes are host processes puts
-// it in memory they all share, beside the process table (core/instance.h, KernelInstanceShared).
+// it in memory they all share, beside the process table (core/instance/instance.h, KernelInstanceShared).
 // Its operations are not locked here;
 // the instance serializes them.
 
@@ -81,7 +81,7 @@ typedef struct {
 // Linux's default ip_local_port_range.
 enum { KERNEL_LOOPBACK_EPHEMERAL_LOW = 32768, KERNEL_LOOPBACK_EPHEMERAL_HIGH = 60999 };
 
-// Makes zeroed memory an empty table: writes its counters only (core/instance.h, "Zeroed is empty").
+// Makes zeroed memory an empty table: writes its counters only (core/instance/instance.h, "Zeroed is empty").
 void kernel_loopback_init(KernelLoopbackTable *table);
 // One operation on the table; the caller holds the instance's lock. 0 or a negative Linux errno.
 int64_t kernel_loopback_apply(KernelLoopbackTable *table, KernelLoopbackOperation operation, KernelLoopbackName *name,

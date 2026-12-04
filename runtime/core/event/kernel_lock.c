@@ -3,9 +3,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-#include "exec_hooks.h"
-#include "sys_process.h"
-#include "task.h"
+#include "../exec_hooks.h"
+#include "../sys_process.h"
+#include "../task.h"
 
 void kernel_locks_init(KernelLocks *locks, KernelLocksMode mode) {
     locks->mode = mode;

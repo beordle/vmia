@@ -2,16 +2,16 @@
 //
 // An open file is a UnixFile: the endpoint's reference and the description's status flags. The
 // process keeps one KernelUnixLocal per endpoint it has open files of, with the wake watch its
-// waiters sleep on (core/wake.h). Every call that may wait tries, and on -EAGAIN subscribes, arms
+// waiters sleep on (core/event/wake.h). Every call that may wait tries, and on -EAGAIN subscribes, arms
 // and tries again before it sleeps with the process's locks released; guest memory is checked
 // again on every try, since another thread may have unmapped it meanwhile.
 
 #include "unix_socket.h"
 #include "../errno_map.h"
-#include "../fd_events.h"
-#include "../fs.h"
-#include "../instance.h"
-#include "../kernel_lock.h"
+#include "../fd/fd_events.h"
+#include "../fd/files.h"
+#include "../instance/instance.h"
+#include "../event/kernel_lock.h"
 #include "../socket.h"
 #include "../sys_signal.h"
 #include "../task.h"

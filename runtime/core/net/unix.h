@@ -10,14 +10,14 @@
 // that a reused slot does not answer to, and every other record by its index plus one (0 is
 // none). One lock word guards it all (kernel_ptable_lock_word), held while records change and
 // while bytes move between a queue and the caller's memory, never across a sleep or a host call;
-// waking the waiters of a change (core/wake.h) comes after it is released.
+// waking the waiters of a change (core/event/wake.h) comes after it is released.
 //
 // Every operation returns 0, a count, or a negative Linux errno. -EAGAIN asks the caller to wait
 // (or to fail, when it does not block) for the wake point the operation names.
 
-#include "../instance_limits.h"
-#include "../process_table.h"
-#include "../wake.h"
+#include "../instance/instance_limits.h"
+#include "../instance/process_table.h"
+#include "../event/wake.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -68,7 +68,7 @@ typedef struct {
     uint32_t open_flags; // the open file's status flags (O_ACCMODE, O_APPEND, O_NONBLOCK)
     uint32_t endpoint;   // ENDPOINT: the socket
     uint32_t reserved2;
-    int64_t hold;        // HANDLE: the broker's hold (core/broker.h)
+    int64_t hold;        // HANDLE: the broker's hold (core/instance/broker.h)
 } KernelUnixRight;
 
 // ---- The shared records -----------------------------------------------------------------------
@@ -182,7 +182,7 @@ typedef struct {
     size_t length;
 } KernelUnixIovec;
 
-// Formats zeroed memory (zeroed is already empty but for its magic; core/instance.h, "Zeroed is
+// Formats zeroed memory (zeroed is already empty but for its magic; core/instance/instance.h, "Zeroed is
 // empty"), and checks another's.
 void kernel_unix_format(KernelUnixArea *area);
 int kernel_unix_check(const KernelUnixArea *area);

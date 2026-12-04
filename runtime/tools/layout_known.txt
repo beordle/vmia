@@ -6,8 +6,8 @@
 abi/cpu_model.c <sys/auxv.h>
 abi/cpu_model.c <sys/sysctl.h>
 abi/cpu_model.c <windows.h>
-core/epoll.c <ws2tcpip.h>
-core/epoll.h <winsock2.h>
+core/event/epoll.c <ws2tcpip.h>
+core/event/epoll.h <winsock2.h>
 core/errno_map.h <winerror.h>
 core/errno_map.h <winsock2.h>
 core/fs/procfs.c <unistd.h>
@@ -27,3 +27,25 @@ core/sysvipc.c <sched.h>
 core/sysvipc.c <sys/file.h>
 core/sysvipc.c <sys/mman.h>
 core/sysvipc.c <unistd.h>
+
+# core/ groups (refactor/24-core-layout.md, section 1.1) as they were first drawn: instance.h holds
+# every table of the instance, whatever group the table is of; the rest wait for the next moves.
+core/event/epoll.h core/fd/fd_events.h
+core/event/epoll.h core/fd/fd_table.h
+core/event/pipe.c core/fd/fd_events.h
+core/event/pipe.h core/fd/fd_table.h
+core/event/wake.c core/fd/fd_events.h
+core/instance/instance.h core/event/futex.h
+core/instance/instance.h core/event/wake.h
+core/instance/instance.h core/fd/fd_table.h
+core/instance/instance.h core/fs/fuse/conn.h
+core/instance/instance.h core/fs/tmpfs.h
+core/instance/instance.h core/net/dns_map.h
+core/instance/instance.h core/net/loopback.h
+core/instance/instance.h core/net/unix.h
+core/instance/instance_local.c core/net/unix_socket.h
+core/instance/lease.c core/event/kernel_lock.h
+core/instance/lease.c core/event/waiter.h
+core/instance/lease.c core/fd/fasync.h
+core/instance/lease.c core/fd/file_lock.h
+core/instance/lease.h core/fd/fd_table.h

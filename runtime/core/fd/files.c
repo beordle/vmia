@@ -1,13 +1,13 @@
-// The mount table and path resolution (core/fs.h).
+// The mount table and path resolution (core/fd/files.h).
 
-#include "fs.h"
-#include "dcache.h"
-#include "errno_map.h"
-#include "instance.h"
-#include "mount_space.h"
-#include "sys_cred.h"
+#include "files.h"
+#include "../dcache.h"
+#include "../errno_map.h"
+#include "../instance/instance.h"
+#include "../mount_space.h"
+#include "../sys_cred.h"
 #include "sys_file.h"
-#include "task.h"
+#include "../task.h"
 
 #include <stdatomic.h>
 #include <stdio.h>

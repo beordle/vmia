@@ -5,7 +5,7 @@
 // (refactor/15-credentials.md, sections 2 and 3). The rules are core/cred.h's; this file reads and
 // writes guest memory and stores the results.
 //
-// A thread's credentials are its process table record's (core/process_table.h); the thread works
+// A thread's credentials are its process table record's (core/instance/process_table.h); the thread works
 // from its own copy, KernelTask.cred, which kernel_cred_commit keeps equal to the record. A host
 // without a table keeps only the copy.
 

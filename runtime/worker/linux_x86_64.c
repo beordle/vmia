@@ -44,13 +44,13 @@
 //
 // The Linux host is for development and verification, not a product: there is no launcher and
 // no sandbox beyond the root directory (refactor/06-hosts.md). Open files are host files
-// (host/posix/host_file.h); core/ answers every file system call (core/sys_file.h).
+// (host/posix/host_file.h); core/ answers every file system call (core/fd/sys_file.h).
 //
 // Each guest thread is a host thread, and fork is the host's fork: a child process is a copy of
 // this worker. A vfork child runs in its parent's worker until it calls execve or exits
 // (start_vfork). execve replaces the guest program in this worker (host/linux/program.h).
 //
-// Guest pids and tids are the instance's own, from its process table (core/process_table.h),
+// Guest pids and tids are the instance's own, from its process table (core/instance/process_table.h),
 // which lives in memory the first worker maps shared before any fork: the first process is pid 1,
 // whatever the host numbers it. The table knows each one's host pid and tid; core/ routes kill and
 // tgkill through it, and the senders' host pids in signals the host delivers are translated back
@@ -88,22 +88,22 @@
 #include "../abi/x86_64/context.h"
 #include "../core/abi_wire.h"
 #include "../core/clock.h"
-#include "../core/epoll.h"
+#include "../core/event/epoll.h"
 #include "../core/errno_map.h"
 #include "../core/exec_record.h"
-#include "../core/fasync.h"
+#include "../core/fd/fasync.h"
 #include "../core/fs/indexfs.h"
 #include "../core/fs/overlayfs.h"
-#include "../core/futex.h"
+#include "../core/event/futex.h"
 #include "../core/guest.h"
 #include "../core/host.h"
-#include "../core/instance.h"
+#include "../core/instance/instance.h"
 #include "../core/mm.h"
 #include "../core/net/dns.h"
 #include "../core/net/egress.h"
 #include "../core/snapshot.h"
 #include "../core/socket.h"
-#include "../core/sys_file.h"
+#include "../core/fd/sys_file.h"
 #include "../core/sys_process.h"
 #include "../core/sys_task.h"
 #include "../core/sys_signal.h"
@@ -212,7 +212,7 @@ static _Noreturn void fail(const char *message) {
     _exit(EXIT_WORKER_FAILURE);
 }
 
-// The process's locks are core's, in coarse mode (core/kernel_lock.h): the process lock
+// The process's locks are core's, in coarse mode (core/event/kernel_lock.h): the process lock
 // (KernelLocks.big) is held while a system call runs, at a safe point and while a thread ends,
 // and dropped while it blocks in the host (kernel_block_hooks, kernel_block_begin). The address
 // space's lock (KernelLocks.mm) is host/linux/memory.h's.
@@ -415,7 +415,7 @@ static int64_t futex(KernelTask *task, const uint64_t args[6]) {
     return blocking_until(task, SYS_futex, args, 3, KERNEL_CLOCK_MONOTONIC);
 }
 
-// The words of PI futexes and robust lists (core/futex.h, KernelFutexWords) are host futexes:
+// The words of PI futexes and robust lists (core/event/futex.h, KernelFutexWords) are host futexes:
 // core/ reads and writes them as guest tids, and its waiters sleep in the host kernel on the
 // shared key, which every process that maps the word reaches (a process-shared mutex). A wait
 // ends for a signal or a kick as any blocking call does.
@@ -453,7 +453,7 @@ static int64_t sleep_until(KernelTask *task, const uint64_t args[6]) {
     return blocking_until(task, SYS_clock_nanosleep, args, 2, (uint32_t)args[0]);
 }
 
-// ---- The process table (core/process_table.h) ---------------------------------------------------
+// ---- The process table (core/instance/process_table.h) ---------------------------------------------------
 
 static void yield_host(void) { sched_yield(); }
 
@@ -589,7 +589,7 @@ static pid_t fork_watched(KernelFiles *files, KernelTask *task, int32_t pid) {
 static pid_t fork_child(KernelTask *task, int32_t pid) {
     // The instance's holders of the files the child inherits (AF_UNIX sockets) count it first:
     // those of the process the task runs for, which is a vfork child's when one becomes a process;
-    // and the holders of the objects its memory maps (core/object.h).
+    // and the holders of the objects its memory maps (core/instance/object.h).
     KernelFiles *files = kernel_files_of(task);
     const GuestMemory *memory = task->process->memory;
     int prepared = kernel_files_fork_prepare(files, pid, 0);
@@ -648,7 +648,7 @@ static void open_instance(void) {
     worker.instance.instance.open_handle = open_handle;
     worker.process.instance = &worker.instance.instance;
     worker.process.futex_words = &host_words;
-    // Shared mappings are of the instance's objects (core/object.h); their futexes are the host's.
+    // Shared mappings are of the instance's objects (core/instance/object.h); their futexes are the host's.
     worker.space.memory.objects = worker.instance.instance.objects;
 }
 

@@ -6,7 +6,7 @@
 // posted: the host calls kernel_signalfd_wake when it can (not in a signal handler: it takes
 // locks), usually from HostThread.signal_posted.
 
-#include "fd_table.h"
+#include "fd/fd_table.h"
 #include "task.h"
 
 // signalfd4(old_fd, mask, flags): a new signalfd of `process`, or new settings for old_fd.

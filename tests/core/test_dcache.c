@@ -1,4 +1,4 @@
-// The directory entry cache (core/dcache.h) under path resolution (core/fs.c) of a host
+// The directory entry cache (core/dcache.h) under path resolution (core/fd/files.c) of a host
 // directory (host/posix/dir_fs.c): a walk the cache knows asks the host nothing; what the guest
 // changes (rename, unlink, create, chmod) shows at once, in this process and, through the
 // instance's journal, in a forked one; negative entries; ".." stays in the root; symbolic link
@@ -9,7 +9,7 @@
 #include "dir_fs.h"
 #include "fs/kernfs.h"
 #include "guest_calls.h"
-#include "instance.h"
+#include "instance/instance.h"
 #include "sys_cred.h"
 #include "task.h"
 

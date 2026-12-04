@@ -12,11 +12,11 @@
 // sleep can never release a lock that was not taken, nor keep one that was.
 //
 // Hosts provide only the primitives (core/host_sync.h). The order in which the locks are taken
-// is the hierarchy of core/waiter.h: big (level 1), then mm (level 2), then files (level 4).
+// is the hierarchy of core/event/waiter.h: big (level 1), then mm (level 2), then files (level 4).
 
 #include <stdint.h>
 
-#include "host_sync.h"
+#include "../host_sync.h"
 #include "waiter.h"
 
 struct KernelTask;
@@ -51,7 +51,7 @@ typedef enum {
 
 typedef struct KernelLocks {
     KernelLocksMode mode;
-    KernelMutex big;   // level 1 of core/waiter.h
+    KernelMutex big;   // level 1 of core/event/waiter.h
     KernelRwLock mm;   // level 2: the address space
     KernelMutex files; // level 4: the descriptor and mount tables, cwd, umask, dispositions
     // KERNEL_LOCKS_HOST: the host's own process lock, which its threads hold around every system

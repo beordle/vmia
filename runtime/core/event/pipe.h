@@ -1,7 +1,7 @@
 #ifndef ELF_RUNTIME_CORE_PIPE_H
 #define ELF_RUNTIME_CORE_PIPE_H
 
-#include "fd_table.h"
+#include "../fd/fd_table.h"
 #include "waiter.h"
 
 enum {

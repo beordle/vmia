@@ -5,8 +5,8 @@
 #include "signals.h"
 #include "zygote.h"
 #include "../../core/errno_map.h"
-#include "../../core/fasync.h"
-#include "../../core/process_table.h"
+#include "../../core/fd/fasync.h"
+#include "../../core/instance/process_table.h"
 #include "../../core/socket.h"
 #include "../../core/sys_process.h"
 #include "../../core/sys_signal.h"
@@ -224,7 +224,7 @@ static void route_signal(int signal, HostSignalRoute route) {
 
 // The host's default action, which is Linux's: the signal is raised on this thread with it. Never
 // a stop: the kernel parks a stopped process itself (job_stopped). The guest's core dump is the
-// kernel's to report (core/process_table.h, kernel_ptable_exit): the host dumps none of the worker.
+// kernel's to report (core/instance/process_table.h, kernel_ptable_exit): the host dumps none of the worker.
 static void default_action(int signal) {
     static const struct rlimit no_core = {0, 0};
     syscall(SYS_prlimit64, 0, RLIMIT_CORE, &no_core, NULL);
@@ -328,7 +328,7 @@ static const HostProc host_proc = {.route_signal = route_signal,
                                    .job_stopped = job_stopped,
                                    .start_exec = linux_zygote_exec};
 
-// ---- Signal-driven I/O (core/fasync.h) ---------------------------------------------------------
+// ---- Signal-driven I/O (core/fd/fasync.h) ---------------------------------------------------------
 //
 // The host kernel watches the files: a file with an owner or O_ASYNC is owned in the host by the
 // worker's watch thread (F_SETOWN_EX, F_OWNER_TID), which gets ASYNC_SIGNAL with the host

@@ -18,7 +18,7 @@
 // little-endian. A file without the attribute, or with one this code does not read, belongs to
 // the instance's standard user (core/cred.h, kernel_identity).
 
-#include "types.h"
+#include "../types.h"
 
 #include <stddef.h>
 #include <stdint.h>

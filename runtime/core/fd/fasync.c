@@ -1,9 +1,9 @@
 #include "fasync.h"
-#include "errno_map.h"
-#include "kernel_lock.h"
-#include "lease.h"
-#include "process_table.h"
-#include "sys_process.h"
+#include "../errno_map.h"
+#include "../event/kernel_lock.h"
+#include "../instance/lease.h"
+#include "../instance/process_table.h"
+#include "../sys_process.h"
 
 #include <limits.h>
 #include <stdlib.h>

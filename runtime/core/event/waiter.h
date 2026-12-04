@@ -1,13 +1,13 @@
 #ifndef ELF_RUNTIME_CORE_WAITER_H
 #define ELF_RUNTIME_CORE_WAITER_H
 
-#include "types.h"
+#include "../types.h"
 
 #include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
 
-#include "host_sync.h"
+#include "../host_sync.h"
 
 // ============================================================================
 // Global 8-Level Monotonic Lock Hierarchy (strictly Level i -> Level j, i < j)

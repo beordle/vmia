@@ -1,8 +1,8 @@
 #include "epoll.h"
-#include "errno_map.h"
-#include "snapshot.h"
-#include "socket.h"
-#include "sys_signal.h"
+#include "../errno_map.h"
+#include "../snapshot.h"
+#include "../socket.h"
+#include "../sys_signal.h"
 
 #include <limits.h>
 #include <stdlib.h>

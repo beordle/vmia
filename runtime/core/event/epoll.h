@@ -1,9 +1,9 @@
 #ifndef ELF_RUNTIME_CORE_EPOLL_H
 #define ELF_RUNTIME_CORE_EPOLL_H
 
-#include "fd_events.h"
-#include "guest.h"
-#include "fd_table.h"
+#include "../fd/fd_events.h"
+#include "../guest.h"
+#include "../fd/fd_table.h"
 #include "waiter.h"
 
 #ifdef _WIN32
