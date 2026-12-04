@@ -13,7 +13,9 @@
 #      path sources.txt lists exists, and so does every section a target names; no script under
 #      runtime/ or tests/ writes a compilation unit's path out by hand;
 #   5. runtime/ has only the directories layout_rules.txt names ("top"), and the repository holds
-#      no ELF, Mach-O or PE executable (nor would `git add -A` add one).
+#      no ELF, Mach-O or PE executable (nor would `git add -A` add one);
+#   6. worker/ holds no table of the host's interfaces for core/ (Host, HostThread, HostProc,
+#      HostAsync, KernelFsOps, KernelFileOps, KernelBrokerHost): those are host/<os>/'s.
 #
 #   sh runtime/tools/check_layout.sh
 #
@@ -159,6 +161,15 @@ while read -r line; do
     printf 'check_layout: %s: a compilation unit written out by hand; use a target of sources.txt\n' "$line" >&2
     status=1
 done <"$tmp/listed-by-hand"
+
+# 6: worker/ assembles a guest process; what implements the host's interfaces for core/ (Host and
+# its tables, KernelFsOps, KernelFileOps, KernelBrokerHost) is in host/<os>/.
+grep -nE '^[[:space:]]*(static[[:space:]]+)?const[[:space:]]+(Host|HostThread|HostProc|HostAsync|KernelFsOps|KernelFileOps|KernelBrokerHost)[[:space:]]+[A-Za-z_0-9]+[[:space:]]*=' \
+        worker/*.c >"$tmp/worker-tables" 2>/dev/null || :
+while read -r line; do
+    printf 'check_layout: %s: a table of the host'"'"'s interfaces belongs in host/<os>/\n' "$line" >&2
+    status=1
+done <"$tmp/worker-tables"
 
 # 5: the directories of runtime/, and no executables.
 top=$(sed -n 's/^top[[:space:]]//p' tools/layout_rules.txt | tr '\n' ' ')
