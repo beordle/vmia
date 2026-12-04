@@ -100,7 +100,7 @@ static void setup(void) {
     CHECK_EQ(kernel_tmpfs_attach(&upper_fs, &local.instance, "/"), 0);
     CHECK_EQ(kernel_tmpfs_attach(&tmp_fs, &local.instance, "/tmp"), 0);
     KernelFsLayer upper = {&kernel_tmpfs_ops, &upper_fs, {0, 0}};
-    KernelFsLayer lower = {&kernel_imagefs_ops, &image_fs, kernel_imagefs_root(&image_fs)};
+    KernelFsLayer lower = {&kernel_indexfs_ops, &image_fs.index, kernel_imagefs_root(&image_fs)};
     CHECK_EQ(kernel_overlayfs_init(&overlay, upper, &lower, 1), 0);
     const KernelMount *root =
         kernel_files_mount(&files, "/", &kernel_overlayfs_ops, &overlay, kernel_overlayfs_root(&overlay), 0);

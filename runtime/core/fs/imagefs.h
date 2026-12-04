@@ -5,9 +5,11 @@
 //
 // The host maps the image file and gives imagefs its bytes; imagefs reads them in place, never
 // copies or changes them and does no I/O of its own. The bytes must stay mapped, unchanged,
-// while the file system is mounted or any file of it is open. Everything imagefs keeps about an
-// open file is that file's position, so any number of threads may use the file system and its
-// open files at once.
+// while the file system is mounted or any file of it is open. The file system is an index of the
+// image (core/fs/indexfs.h, kernel_indexfs_ops): its names, stats and link targets are kept in
+// memory once a directory is looked into, and a regular file opened is read from the image's
+// bytes. Everything imagefs keeps about an open file is that file's position, so any number of
+// threads may use the file system and its open files at once.
 //
 // ---- Image format -----------------------------------------------------------------------------
 //
@@ -59,25 +61,28 @@
 // Opening for writing, truncating and creating fail with EROFS. Files are owned as their records
 // say, have no times (0), and inode numbers that stay the same for the life of the image.
 
-#include "../fs.h"
+#include "indexfs.h"
 
 #include <stddef.h>
 
+// Starts with its index: a pointer to a KernelImageFs is the file system that kernel_indexfs_ops
+// mounts (KernelIndexFs).
 typedef struct {
+    KernelIndexFs index;
     const unsigned char *bytes;
     size_t size;
     size_t count;       // records
     size_t record_size; // 24 (ELFROOT1), 32 (ELFROOT2) or 40 (ELFROOT3)
 } KernelImageFs;
 
-extern const KernelFsOps kernel_imagefs_ops;
-
 // Checks the whole image (the format above, every offset and length in bounds) and makes `fs` the
 // file system it holds. Returns 0, -LINUX_ENOEXEC when `bytes` is not an image, or -LINUX_EINVAL
 // when it is a malformed one.
 int kernel_imagefs_init(KernelImageFs *fs, const void *bytes, size_t size);
+// Lets go of what the index holds; the bytes stay the host's.
+void kernel_imagefs_destroy(KernelImageFs *fs);
 
-// The root directory, for kernel_files_mount.
+// The root directory, for kernel_files_mount with kernel_indexfs_ops.
 KernelFsNode kernel_imagefs_root(const KernelImageFs *fs);
 
 // The contents of `file` when it is an open regular file of an imagefs: a range of the image, so

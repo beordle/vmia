@@ -80,7 +80,7 @@ static KernelMount *mount_root(WindowsMounts *mounts, KernelFiles *files) {
     if (section) CloseHandle(section);
     if (!mounts->rootfs_view || kernel_imagefs_init(&mounts->image, mounts->rootfs_view, (size_t)size.QuadPart))
         return NULL;
-    KernelFsLayer image = {&kernel_imagefs_ops, &mounts->image, kernel_imagefs_root(&mounts->image)};
+    KernelFsLayer image = {&kernel_indexfs_ops, &mounts->image.index, kernel_imagefs_root(&mounts->image)};
     if (!mounts->rootfs_writable)
         return kernel_files_mount(files, "/", image.ops, image.fs, image.root, KERNEL_MOUNT_READ_ONLY);
     KernelFsLayer upper = {&kernel_tmpfs_ops, &mounts->empty_root, {0, 0}};
