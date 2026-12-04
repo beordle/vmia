@@ -8,6 +8,7 @@
 #include "../core/errno_map.h"
 #include "../core/fd_events.h"
 #include "../core/fs/kernfs.h"
+#include "../core/fs/listing.h"
 #include "../core/snapshot.h"
 
 #include <stdlib.h>
@@ -38,10 +39,11 @@ typedef struct {
     volatile LONG flags; // the open flags, KOPEN_*
     unsigned properties; // WINDOWS_FILE_*
     DWORD type;          // FILE_TYPE_DISK, FILE_TYPE_PIPE or FILE_TYPE_CHAR
-    // A directory's listing, read from the host a batch at a time. `position` counts the entries
-    // given out, which is what d_off and lseek name: "." and ".." first, then the host's entries
-    // whose names are guest names. An entry read but not yet given out (it did not fit) waits in
-    // `pending`.
+    // A directory's listing (core/fs/listing.h), whose source reads the host a batch at a time.
+    // `position` counts the entries the source made records of, which is what d_off and a seek
+    // name: "." and ".." first, then the host's entries whose names are guest names. An entry
+    // read but not yet made a record of (it did not fit) waits in `pending`.
+    KernelListing listing;
     unsigned char *batch;
     DWORD cursor;   // where the next entry of `batch` is
     int batch_left; // `batch` has entries at `cursor`
@@ -250,11 +252,9 @@ static void listing_consume(WindowsFile *file) {
     ++file->position;
 }
 
-static int64_t file_getdents(void *object, void *buffer, size_t capacity) {
+// The source of core/fs/listing.h: records of the host's entries, numbered from 1 (d_off).
+static int64_t listing_read(void *object, void *buffer, size_t capacity) {
     WindowsFile *file = object;
-    int flags = flags_of(file);
-    if (!(flags & KOPEN_DIRECTORY)) return -LINUX_ENOTDIR;
-    if (flags & KOPEN_PATH) return -LINUX_EBADF;
     size_t used = 0;
     for (;;) {
         int found = listing_peek(file);
@@ -272,24 +272,34 @@ static int64_t file_getdents(void *object, void *buffer, size_t capacity) {
     return (int64_t)used;
 }
 
-// A directory's positions are those getdents gave out: the listing starts again and skips as many.
-static int64_t listing_seek(WindowsFile *file, int64_t offset, int whence) {
-    if (whence != 0 || offset < 0) return -LINUX_EINVAL;
+// To position `cookie`: the host's enumeration starts again and skips as many entries.
+static int listing_seek(void *object, int64_t cookie) {
+    WindowsFile *file = object;
     file->restart = 1;
     file->exhausted = file->batch_left = file->has_pending = 0;
     file->position = 0;
-    while (file->position < offset) {
+    while (file->position < cookie) {
         int found = listing_peek(file);
         if (found < 0) return found;
         if (!found) break;
         listing_consume(file);
     }
-    return offset;
+    return 0;
+}
+
+static const KernelListingSource listing_source = {.read = listing_read, .seek = listing_seek};
+
+static int64_t file_getdents(void *object, void *buffer, size_t capacity) {
+    WindowsFile *file = object;
+    int flags = flags_of(file);
+    if (!(flags & KOPEN_DIRECTORY)) return -LINUX_ENOTDIR;
+    if (flags & KOPEN_PATH) return -LINUX_EBADF;
+    return kernel_listing_read(&file->listing, &listing_source, file, buffer, capacity);
 }
 
 static int64_t file_lseek(void *object, int64_t offset, int whence) {
     WindowsFile *file = object;
-    if (flags_of(file) & KOPEN_DIRECTORY) return listing_seek(file, offset, whence);
+    if (flags_of(file) & KOPEN_DIRECTORY) return kernel_listing_seek(&file->listing, &listing_source, file, offset, whence);
     if (file->type != FILE_TYPE_DISK) return -LINUX_ESPIPE;
     if (whence > 2) return -LINUX_EINVAL; // SEEK_DATA and SEEK_HOLE
     LARGE_INTEGER position;
@@ -447,6 +457,7 @@ static void file_close(void *object) {
     WindowsFile *file = object;
     windows_file_locks_close(&file->locks);
     CloseHandle(file->handle);
+    kernel_listing_release(&file->listing);
     free(file->batch);
     free(file);
 }
