@@ -212,6 +212,21 @@ static void check_code(void) {
     if (rw != MAP_FAILED) munmap(rw, page);
     if (rx != MAP_FAILED) munmap(rx, page);
     if (fd >= 0) close(fd);
+
+    // HotSpot's test for a 486: RFLAGS.AC toggled with POPF reads back with PUSHF, then the old
+    // flags come back. With AC set the CPU checks alignment, for the engine's code as well.
+    uint64_t toggled = 0;
+    for (int round = 0; round < 100; ++round) {
+        uint64_t before, after;
+        __asm__ volatile("pushfq\n\tpop %%rcx\n\tmov %%rcx, %%rax\n\txor $0x40000, %%rax\n\t"
+                         "push %%rax\n\tpopfq\n\tpushfq\n\tpop %%rax\n\tcmp %%rax, %%rcx\n\tjne 1f\n\tnop\n"
+                         "1:\n\tmov %%rcx, %0\n\tmov %%rax, %1\n\tpush %%rcx\n\tpopfq"
+                         : "=r"(before), "=r"(after)
+                         :
+                         : "rax", "rcx", "cc", "memory");
+        toggled |= before ^ after;
+    }
+    report("code-alignment-flag", (toggled & 0x40000) != 0, "RFLAGS.AC did not toggle");
 }
 
 // A transaction (RTM) that aborts goes on at XBEGIN's fallback, relative to XBEGIN as a branch is,
