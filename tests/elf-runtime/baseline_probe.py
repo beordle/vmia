@@ -204,6 +204,8 @@ def run_probes(args):
     if crossover_prefix and (args.platform != 'windows-crossover' or crossover_prefix.name != args.crossover_bottle or
                              not (crossover_prefix / 'dosdevices').is_dir()):
         raise ValueError('--crossover-serial-prefix must name the selected CrossOver test bottle')
+    if crossover_prefix:
+        os.environ['CX_BOTTLE_PATH'] = str(crossover_prefix.parent)
     if args.serial_pair and args.platform not in ('windows-x64', 'windows-arm64'):
         raise ValueError('--serial-pair expects a native Windows virtual COM pair')
     crossover = CrossOver(args.crossover_wine, args.crossover_bottle, args.worker) if crossover_prefix else None

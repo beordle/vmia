@@ -135,7 +135,7 @@ def check_serial_pair(binary, environment, expected, worker=None, ports=None, cr
         if crossover:
             ports = map_bottle_ports(prefix, paths, cleanup)
             command = crossover.command(windows_pair_arguments(binary, ports))
-            environment |= {'CX_BOTTLE_PATH': str(prefix.parent), 'WINEDEBUG': '-all'}
+            environment |= {'WINEDEBUG': '-all'}
         else:
             command = [binary, paths[0], 'pair', paths[1]]
         with subprocess.Popen(command, env=environment, start_new_session=True,
@@ -150,7 +150,10 @@ def check_serial_pair(binary, environment, expected, worker=None, ports=None, cr
                         moved[index] += os.write(masters[1 - index], chunk)
             finally:
                 if guest.poll() is None:
-                    os.killpg(guest.pid, signal.SIGKILL)
+                    try:
+                        os.killpg(guest.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
                 stdout, stderr = guest.communicate(timeout=5)
             if guest.returncode or stdout != expected or moved != [10, 9]:
                 raise AssertionError(f'serial pair exit={guest.returncode}, bytes={moved}, '
