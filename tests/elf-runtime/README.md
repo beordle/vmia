@@ -44,12 +44,16 @@ VMIA Linux standalone 在 ARM64 和 x86-64 的普通执行都通过。将夹具�
 同一夹具也可以在 Linux 运行时跑磁盘快照。测试先从 `/proc` 确认子进程主线程阻塞在管道读、两个后台线程阻塞在 futex，再向 `vmia checkpoint --session` 的宿主监督进程发送 `SIGUSR2`。保存命令成功返回后，测试确认旧 worker 和线程均已退出，并检查新 worker 仍在等待。随后释放父进程，通过另一处共享内存映射唤醒 futex，并验证错误的位掩码无法唤醒、正确的位掩码只唤醒一次。恢复后原 guest PID、TID、父进程身份和 TLS 继续有效，测试还核对共享文件偏移、FD 标志、共享内存以及快照前排队的管道消息只被读一次。
 
 ```sh
+# glibc on the Linux test host
+python3 tests/elf-runtime/linux_session_checkpoint.py "$LINUX_TEMPLATE"
+
+# musl fixture for the same Linux architecture
 "$zig" cc -target "$arch-linux-musl" -O2 -Wall -Wextra -Werror -fPIE -pie -pthread \
   tests/elf-runtime/fixtures/session_process_tree.c -o "$fixture"
 python3 tests/elf-runtime/linux_session_checkpoint.py "$LINUX_TEMPLATE" --fixture "$fixture"
 ```
 
-`arch` 要与运行模板的 Linux 宿主一致。也可以用宿主上的 musl 编译器，设置 `CC` 后让脚本构建夹具。
+`arch` 要与运行模板的 Linux 宿主一致。两种 libc 使用同一份夹具和断言，包括进程式 `clone` 的子进程 TID 写入、父进程私有地址保持原值，以及空指针时仍能创建子进程。也可以设置 `CC`，用宿主上的 musl 编译器构建夹具。
 
 测试还让 futex 的原始截止时间在旧 worker 退出后到期，并验证新 worker 继续处理超时结果。测试用占用目标路径和不支持的 FD 验证保存失败后原会话能回到原等待并继续，再破坏第二个 worker 的记录来验证恢复失败发生在统一放行之前。当前支持内部管道的单缓冲区 `read` 和 futex 的 `WAIT`、`WAIT_BITSET`、`WAKE`、`WAKE_BITSET`。其他阻塞调用需要在冻结期限内返回。会话装页当前是全量读取，旧单进程入口仍支持按需和全量模式。
 

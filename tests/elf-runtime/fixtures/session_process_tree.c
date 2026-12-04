@@ -3,6 +3,8 @@
 #include <fcntl.h>
 #include <linux/futex.h>
 #include <pthread.h>
+#include <sched.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
@@ -157,7 +159,33 @@ static void expect_host_release(void) {
     }
 }
 
+static void check_fork_tid(void) {
+    const unsigned long flags = SIGCHLD | CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID;
+    for (int null_tid = 0; null_tid <= 1; ++null_tid) {
+        volatile pid_t tid = -1;
+        volatile pid_t *child_tid = null_tid ? NULL : &tid;
+#if defined(__aarch64__)
+        long child = syscall(SYS_clone, flags, 0, 0, 0, child_tid);
+#else
+        long child = syscall(SYS_clone, flags, 0, 0, child_tid, 0);
+#endif
+        check(child >= 0, "fork using child TID flags");
+        if (!child) {
+            check(null_tid || tid == syscall(SYS_gettid), "child sees its TID before returning from clone");
+            _exit(0);
+        }
+        int status;
+        check(waitpid((pid_t)child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+              "reap child using child TID flags");
+        check(tid == -1, "clone leaves the parent's private TID slot unchanged");
+    }
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--fork-tid")) {
+        check_fork_tid();
+        return 0;
+    }
     check(argc == 2 || argc == 3, "expected path to five-byte ABCDE input");
     int checkpoint = 0;
     if (argc == 3) {
