@@ -196,6 +196,9 @@ void kernel_comm_set(const char *name);
 uint32_t guest_effective_uid(void);
 uint32_t guest_effective_gid(void);
 const char *linux_syscall_name(GuestMachine machine, uint64_t number, unsigned *category);
+// Traces `call` and its result `res` when ELFRUN_TRACE asks for its category (core/trace.c), and
+// returns `res`.
+GuestSyscallResult linux_trace_syscall(GuestMachine machine, const GuestSyscall *call, GuestSyscallResult res);
 // A system call of `task`, in its process's memory. It returns holding the locks of the call's
 // class (core/kernel_lock.h, core/syscall_table.h); the host ends the call (kernel_syscall_exit)
 // and lets go of them with kernel_lock_release, also when the call ended the thread or process.
