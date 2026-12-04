@@ -257,7 +257,12 @@ wine elfrun-engine-test.exe run --rootfs 'Z:\...\alpine.bin' --rootfs-upper 'Z:\
    - `/proc` 的格式：guest 可能已经解析过并缓存。
    - 信号帧：布局由记录的 CPU 模型决定（见"线程"）；寄存器记录自带格式号（x86-64 和 aarch64 都是格式 1）。
    改变这些接口中的任何一个，都要带版本，并让恢复的构建按快照记录的版本提供旧的。尚未冻结的部分列在 90-known-defects.md 的"快照：guest 看得到的接口"。
-4. **测试。** 黄金快照（下一节）由 check_build 的 R 检查。
+4. **记录只在末尾增长。** 节和嵌套记录加字段时只能加在末尾（见"流格式"），这种增长不升版本：旧读者读完自己认识的字段就停，新读者用 `snapshot_more` 判断后面的字段在不在，不在时取恢复它的 worker 上新进程会得到的值。字段的含义、单位或顺序变了，或者中间插了字段，都不是增长，要升该节（或该文件种类）的版本。
+5. **页大小是 guest ABI 的常量，随 guest 的指令集，不随宿主。** x86-64 guest 是 4 KiB（Linux x86-64 只有这一种，程序普遍写死 4096），aarch64 guest 是 16 KiB（Linux arm64 允许 4K、16K、64K；选 16K 是因为每个宿主都给得出）。值在 `GuestAbi.page_size`（`abi/*/signal_frame.c`），每个 worker 照抄给 `GuestMemory.page_size`，HEADER 记下它，恢复时不同就拒绝。
+   - 宿主能不能运行某种 guest，只看它的页能否拼成 guest 的页（`guest_abi_check_host_page`：宿主页整除 guest 页，每个 guest 页由整数个宿主页组成，一起映射、取消和改权限）。所以快照能去的地方由 guest 决定：aarch64 guest（16K）在 4K 和 16K 的宿主上都能恢复；x86-64 guest（4K）在 16K 宿主（Apple Silicon）上不行。
+   - 将来跨指令集翻译要在 16K 宿主上运行 x86-64 guest，必须在软件里给出 4 KiB 的语义（一个宿主页里权限不同的几个 guest 页由翻译器处理），而不是改 guest 的页大小。
+   - 将来某个后端（例如虚拟化后端）能给同一指令集另一种页大小时，那是另一种 guest ABI：页大小照样写进 HEADER，恢复它的宿主给不出就拒绝。任何构建都不许在恢复时悄悄换页大小。
+6. **测试。** 黄金快照（下一节）由 check_build 的 R 检查。
 
 改一节的格式时：在 `core/snapshot.c` 的 `sections[]` 里升它的版本，读者保留旧版本的分支，`tests/core` 里加旧形式的读取测试，并用 `tests/snapshot-compat/add.sh` 加一个新构建写的黄金快照。改一种文件记录时同样升 `KernelSnapshotFileKind.version`。
 
