@@ -65,7 +65,7 @@ static int64_t transfer(int fd, uint64_t address, size_t size, int writing) {
     const GuestFdResource *resource = guest_fd_get(&table, fd);
     if (!resource) return -LINUX_EBADF;
     GuestIOVec vector = {{address}, size};
-    return kernel_files_transfer(&files, &memory, *resource, &vector, 1, writing);
+    return kernel_files_transfer(&files, &memory, *resource, &vector, 1, writing, 1);
 }
 
 static int64_t write_text(int fd, const char *text) { return transfer(fd, guest_string(text), strlen(text), 1); }

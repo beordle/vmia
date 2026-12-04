@@ -159,6 +159,9 @@ host/win32/children.c
 host/win32/wake.c
 host/win32/broker.c
 host/win32/worker_options.c
+host/win32/fork.c
+host/win32/memory.c
+host/win32/socket_handoff.c
 
 [arch-aarch64]
 arch/aarch64/shadow_emit.c
@@ -244,9 +247,6 @@ host/win32/launcher.c
 host/win32/mounts.c
 host/win32/image.c
 host/win32/win_hal.c
-host/win32/fork.c
-host/win32/socket_handoff.c
-host/win32/memory.c
 host/win32/fd_events.c
 host/win32/control.c
 host/win32/snapshot.c
