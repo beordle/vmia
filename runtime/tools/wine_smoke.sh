@@ -15,7 +15,8 @@
 # it, the FUSE test (tests/linux/fuse.c): a daemon and its clients in separate guest processes,
 # the AF_UNIX test (tests/linux/unix.c), the POSIX shared memory test (tests/linux/shm.c), the
 # process creation test (tests/linux/spawn.c, vfork among it), and the credential checks
-# (tests/linux/cred.c) that need no fork.
+# (tests/linux/cred.c) that need no fork, and the object scope checks (tests/linux/scope.c), with
+# their own list of known failures.
 # The signal frame checks (smoke xstate) run on x86-64-v2, x86-64-v3 when the host has AVX, and the
 # host's own CPU, which must give what the host kernel gives.
 #
@@ -266,6 +267,22 @@ if ! grep -qx PASSED "$out/shm.out"; then
     grep -v '^ok ' "$out/shm.out" | tail -n 20 | sed 's/^/    /'
     problems=1
 fi
+
+# Objects that Linux shares between processes (tests/linux/scope.c, runtime/refactor/21-object-scope.md):
+# the checks that fail must be the known gaps (tests/windows/scope_expected_failures.txt), which stay
+# visible there. Its host directory is a host directory mounted at /scope.
+. "$repository/tests/linux/known_failures.sh"
+"$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$repository/tests/linux/scope.c" -o "$out/scope"
+rm -rf "$out/scope-host"
+mkdir -p "$out/scope-host"
+scope_command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='$prefix' WINEDEBUG=-all SCOPE_HOST_DIR=/scope"
+scope_command="$scope_command '$wine' '$worker' run --mount '/scope=$(windows_path "$out/scope-host")'"
+scope_command="$scope_command '$(windows_path "$out/scope")'"
+status=0
+(cd "$out" && timeout "${TIMEOUT:-300}" sh -c "$scope_command") >"$out/scope.raw" 2>&1 </dev/null || status=$?
+tr -d '\r' <"$out/scope.raw" >"$out/scope.out"
+known_failures "$out/scope.out" "$repository/tests/windows/scope_expected_failures.txt" "wine smoke: scope" ||
+    problems=1
 
 # Process creation (tests/linux/spawn.c): fork, fork+exec, vfork+exec and posix_spawn, from a
 # process with threads too, and a vfork child that is a process of its own on its parent's thread

@@ -73,6 +73,8 @@ sh "$runtime/tools/build_linux.sh" "$out"
 "${CC:-cc}" -O1 -pthread "$here/snapshot.c" -o "$out/snapshot_dynamic"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/fuse.c" -o "$out/fuse"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/unix.c" -o "$out/unix"
+# Objects that Linux shares between processes (runtime/refactor/21-object-scope.md).
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/scope.c" -o "$out/scope"
 # Code that changes as it runs, as a JIT compiler's.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/jit.c" -o "$out/jit"
 # The instance broker and the worker's system call filter (host/linux/syscall_filter.h) in real host
@@ -188,6 +190,22 @@ expect_line "shadow-spawn" stdout PASSED
 expect shm-host 0 "$out/shm"
 expect "shadow-shm" 0 "$worker" "$out/shm"
 expect_line "shadow-shm" stdout PASSED
+
+# Objects that Linux shares between processes (runtime/refactor/21-object-scope.md): each check
+# holds on the host kernel; with the worker, the checks that fail must be the known gaps
+# (scope_expected_failures.txt), which stay visible there.
+expect scope-host 0 "$out/scope"
+if selected shadow-scope; then
+    . "$here/known_failures.sh"
+    status=0
+    timeout 300 "$worker" "$out/scope" >"$out/shadow-scope.out" 2>"$out/shadow-scope.err" </dev/null || status=$?
+    if known_failures "$out/shadow-scope.out" "$here/scope_expected_failures.txt" shadow-scope; then
+        passed=$((passed + 1))
+        printf 'shadow-scope: ok (status %s, the known gaps)\n' "$status"
+    else
+        failed="$failed shadow-scope"
+    fi
+fi
 
 # A library the program loads with dlopen.
 expect shadow-dlopen 0 "$worker" "$out/dlopen" "$out/libdlopen.so"

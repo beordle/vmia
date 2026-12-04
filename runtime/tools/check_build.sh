@@ -115,6 +115,8 @@ tests/arch/*                        X
 tests/windows/*                     WS
 tests/linux/net.c                   LN
 tests/linux/loopback.c              LN
+tests/linux/scope*                  LS
+tests/linux/known_failures.sh       LS
 tests/linux/*                       L
 tests/net/*                         LN
 tests/migrate/*                     M
