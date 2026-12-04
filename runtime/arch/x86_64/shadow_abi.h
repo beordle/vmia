@@ -90,6 +90,7 @@ extern uint32_t x86_darwin_state_offset;
 #define X86_STAGE 3344
 // Whether to save vector state with XSAVEOPT instead of XSAVE.
 #define X86_USE_XSAVEOPT 3428
+#define X86_GS_BASE 3432
 
 #define X86_TABLE_EMPTY_KEY 1
 

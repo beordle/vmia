@@ -1,0 +1,123 @@
+#!/usr/bin/env python3
+"""Check VMIA's native Darwin x86-64 worker with Alpine and Wine."""
+
+import argparse
+import os
+from pathlib import Path
+import signal
+import struct
+import subprocess
+import tempfile
+
+
+CMD = '/usr/lib/wine/x86_64-windows/cmd.exe'
+EXEC = """exec /usr/bin/env VMIA_EXEC_TEST=passed /bin/sh -c '
+    test "$$" = "$1" &&
+    test "$VMIA_EXEC_TEST" = passed &&
+    test "$2" = "argument with spaces" &&
+    exec /usr/bin/readlink /proc/self/exe
+' sh "$$" "argument with spaces" """
+
+
+def check_dynamic_busybox(rootfs):
+    with (rootfs / 'bin/busybox').open('rb') as executable:
+        header = executable.read(64)
+        if (len(header) == 64 and header.startswith(b'\x7fELF\x02\x01')
+                and struct.unpack_from('<H', header, 18)[0] == 62):
+            offset = struct.unpack_from('<Q', header, 32)[0]
+            size, count = struct.unpack_from('<HH', header, 54)
+            if size == 56:
+                for index in range(count):
+                    executable.seek(offset + index * size)
+                    if executable.read(4) == b'\x03\x00\x00\x00':  # PT_INTERP
+                        return
+    raise AssertionError('/bin/busybox must be a dynamically linked x86-64 ELF')
+
+
+def check_cmd_architecture(rootfs):
+    with (rootfs / CMD.lstrip('/')).open('rb') as executable:
+        header = executable.read(64)
+        if len(header) == 64 and header.startswith(b'MZ'):
+            executable.seek(struct.unpack_from('<I', header, 0x3c)[0])
+            pe = executable.read(26)
+            if pe[:6] == b'PE\0\0\x64\x86' and pe[24:26] == b'\x0b\x02':
+                return
+    raise AssertionError(f'{CMD} must be an x86-64 PE32+ executable')
+
+
+def run_guest(base_command, environment, *arguments, timeout=30):
+    # Wine's background processes can keep output descriptors open after cmd exits.
+    with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
+        process = subprocess.Popen([*base_command, *arguments], stdin=subprocess.DEVNULL,
+                                   stdout=stdout, stderr=stderr, env=environment,
+                                   start_new_session=True)
+        try:
+            status = process.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            status = f'timeout after {timeout}s'
+        finally:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            process.wait()
+        stdout.seek(0)
+        stderr.seek(0)
+        output = stdout.read().decode(errors='replace').strip()
+        errors = stderr.read().decode(errors='replace').strip()
+    if status:
+        raise AssertionError(f'{arguments!r} failed ({status})\n{output}\n{errors}')
+    return output
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('elfrun', type=Path, help='VMIA universal Mach-O from build_rosetta_macos.sh')
+    parser.add_argument('rootfs', type=Path, help='Alpine x86-64 rootfs with Wine installed')
+    parser.add_argument('--check', choices=('elf', 'proc', 'exec', 'wine', 'cmd', 'all'), default='all')
+    args = parser.parse_args()
+    rootfs = args.rootfs.resolve(strict=True)
+    if args.check in ('cmd', 'all'):
+        check_cmd_architecture(rootfs)
+    runner = str(args.elfrun.resolve(strict=True))
+    command = [runner, 'run', '--rootfs', str(rootfs)]
+    environment = {'HOME': '/root', 'PATH': '/usr/bin:/bin', 'TMPDIR': '/tmp'}
+    if args.check in ('elf', 'all'):
+        check_dynamic_busybox(rootfs)
+        machine = run_guest(command, environment, '/bin/busybox', 'uname', '-m')
+        if machine != 'x86_64':
+            raise AssertionError(f'unexpected guest architecture {machine!r}')
+        print('Rosetta 2 ran Alpine’s dynamic x86-64 BusyBox', flush=True)
+    if args.check in ('proc', 'all'):
+        for applet in ('readlink', 'realpath'):
+            output = run_guest(command, environment, f'/usr/bin/{applet}', '/proc/self/exe')
+            if output.splitlines()[-1:] != ['/bin/busybox']:
+                raise AssertionError(f'{applet} /proc/self/exe returned {output!r}')
+        run_guest(command, environment, '/bin/busybox', 'test', '-f', '/proc/self/exe')
+        print('Rosetta 2 resolved /proc/self/exe', flush=True)
+    if args.check in ('exec', 'all'):
+        output = run_guest(command, environment, '/bin/sh', '-c', EXEC)
+        if output.splitlines()[-1:] != ['/bin/busybox']:
+            raise AssertionError(f'execve chain returned {output!r}')
+        print('Rosetta 2 execve preserved PID, arguments and environment', flush=True)
+    if args.check in ('wine', 'all'):
+        version = run_guest(command, environment, '/usr/bin/wine64', '--version')
+        if not version.startswith('wine-'):
+            raise AssertionError(f'unexpected Wine version {version!r}')
+        print(f'Rosetta 2 loaded Alpine Wine ({version})', flush=True)
+    if args.check in ('cmd', 'all'):
+        with tempfile.TemporaryDirectory(dir='/private/tmp', prefix='vmia-r2-') as state:
+            layer = Path(state) / 'root'
+            subprocess.run(['/bin/cp', '-cR', str(rootfs), str(layer)], check=True)
+            prefix_parent = Path(tempfile.mkdtemp(dir=layer / 'tmp', prefix='vmia-wine-'))
+            prefix = '/' + (prefix_parent / 'prefix').relative_to(layer).as_posix()
+            writable_command = [runner, 'run', '--rootfs-rw', str(layer)]
+            version = run_guest(writable_command, {**environment, 'WINEPREFIX': prefix}, '/usr/bin/wine64', 'cmd.exe',
+                                '/c', 'ver', timeout=240)
+            if 'Microsoft Windows' not in version:
+                raise AssertionError(f'cmd.exe /c ver returned {version!r}')
+            print(f'Rosetta 2 Wine ran cmd.exe ({version})')
+
+
+if __name__ == '__main__':
+    main()

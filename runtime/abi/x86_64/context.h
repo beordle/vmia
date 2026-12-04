@@ -18,6 +18,7 @@ struct GuestContext {
     unsigned char *xsave;
     size_t xsave_size;
     uint64_t xsave_features; // the components the engine saves and restores (XCR0's, at most)
+    uint64_t trapno, error, cr2; // synchronous fault details for Linux's sigcontext
 };
 
 // Copies `from` into `to`, which keeps its own XSAVE area, as large as `from`'s.

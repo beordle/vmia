@@ -297,6 +297,52 @@ static int user_is_valid(const char *text) {
     return 0;
 }
 
+static int run_macos_x64(const char *rootfs, int cmdc, char **cmdv, int envc, char **envv,
+                         const char *workdir, const char *vol, int interactive, int tty) {
+    if (cmdc > MAX_ARGS - 18) die("too many arguments for native x86-64");
+    char runner[PATH_MAX], host_dir[PATH_MAX], guest_dir[PATH_MAX];
+    int read_only = 0;
+    if (vol) parse_volume(vol, host_dir, guest_dir, &read_only);
+    ensure_macos_rosetta(runner);
+
+    char stage[] = "/private/tmp/vmia-r2.XXXXXX";
+    if (!mkdtemp(stage)) die("cannot create a writable x86-64 layer: %s", strerror(errno));
+    char layer[PATH_MAX];
+    snprintf(layer, sizeof(layer), "%s/root", stage);
+    clone_container_rootfs(rootfs, layer);
+
+    char *guest[MAX_ARGS], script[16384], program[PATH_MAX];
+    build_guest_argv(rootfs, cmdc, cmdv, workdir, envc, envv, interactive, DISPLAY_NONE, guest, script, program);
+
+    char *args[MAX_ARGS] = {"/usr/bin/env", "-i", "HOME=/root", "PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+                           "TMPDIR=/tmp", "TERM=xterm"};
+    size_t count = 6;
+    char user[64], setuid[32];
+    const char *identity = getenv("ELFRUN_USER");
+    if (identity && *identity) {
+        snprintf(user, sizeof(user), "ELFRUN_USER=%s", identity);
+        args[count++] = user;
+    }
+    if (getenv("ELFRUN_ALLOW_SETUID")) {
+        strcpy(setuid, "ELFRUN_ALLOW_SETUID=1");
+        args[count++] = setuid;
+    }
+    args[count++] = runner;
+    args[count++] = "run";
+    if (vol) {
+        args[count++] = read_only ? "--bind-ro" : "--bind-rw";
+        args[count++] = host_dir;
+        args[count++] = guest_dir;
+    }
+    args[count++] = "--rootfs-rw";
+    args[count++] = layer;
+    for (size_t i = 0; guest[i]; ++i) args[count++] = guest[i];
+    args[count] = NULL;
+    int status = tty && isatty(STDIN_FILENO) ? run_wait_pty(args) : run_wait(args, 0);
+    removefile(stage, NULL, REMOVEFILE_RECURSIVE);
+    return status;
+}
+
 int cmd_run(int argc, char **argv) {
     int interactive = 0, tty = 0, detach = 0, display_mode = DISPLAY_NONE;
     const char *user = "", *name = NULL, *workdir = NULL, *platform = "linux/arm64", *vol = NULL;
@@ -341,8 +387,11 @@ int cmd_run(int argc, char **argv) {
     if (resolve_image(image, platform, rootfs, plat) != 0)
         die("unknown image or rootfs '%s'. Run './vmia images' or './vmia pull alpine'.", image);
 
-    if (strcmp(plat, "linux/amd64") == 0)
-        return run_x64_crossover(rootfs, cmdc, cmdv, envc, envs, workdir, vol);
+    if (strcmp(plat, "linux/amd64") == 0) {
+        if (detach || display_mode != DISPLAY_NONE)
+            die("native linux/amd64 on macOS supports foreground console runs");
+        return run_macos_x64(rootfs, cmdc, cmdv, envc, envs, workdir, vol, interactive, tty);
+    }
 
     char elfrun[PATH_MAX];
     ensure_macos_elfrun(elfrun);

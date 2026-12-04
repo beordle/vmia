@@ -536,6 +536,8 @@ void x86_shadow_thread_init(X86ThreadState *state, void *dispatch_sp, uint64_t r
     state->listed = listed;
     state->dispatch_sp = dispatch_sp;
     state->saved_rflags = 0x202;
+    state->segment_selectors[1] = 0x33;
+    state->segment_selectors[2] = 0x2b;
     // Vector state starts in its initial state (XSTATE_BV 0), except MXCSR, which XRSTOR loads
     // from the legacy area regardless.
     state->xsave_mask = engine.xsave_mask;

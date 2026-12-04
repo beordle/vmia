@@ -1,6 +1,8 @@
 #include "shadow_x86_64.h"
+#include "guest_services.h"
 
 #include <cpuid.h>
+#include <errno.h>
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
 #include <pthread.h>
@@ -10,11 +12,15 @@
 #include <stdlib.h>
 #include <sys/mman.h>
 #include <sys/sysctl.h>
+#include <sys/ucontext.h>
 #include <unistd.h>
 
 #include "abi/guest_abi.h"
 #include "arch/x86_64/shadow_abi.h"
 #include "core/errno_map.h"
+#include "core/event/kernel_lock.h"
+#include "core/host.h"
+#include "core/task/task.h"
 #include "engine/shadow/x86_64_internal.h"
 
 typedef struct {
@@ -26,6 +32,8 @@ typedef struct {
 static CodeBank banks[X86_MAX_BANKS];
 static pthread_key_t state_key;
 static X86ThreadState state;
+static _Thread_local uint16_t fault_trap;
+static _Thread_local uint32_t fault_error;
 static sigjmp_buf xsave_probe_return;
 static GuestHostCpu darwin_cpu;
 
@@ -162,9 +170,94 @@ static _Noreturn void fault(uint64_t rip, X86ShadowFault kind) {
     _exit(kind == X86_SHADOW_FAULT_INTERNAL ? 126 : 128 + signal);
 }
 
+static _Noreturn void unsupported_compat_mode(uint64_t rip) {
+    fprintf(stderr, "elfrun: 32-bit x86 compatibility mode is unavailable (guest RIP %#llx)\n",
+            (unsigned long long)rip);
+    _exit(126);
+}
+
 static int random_bytes(void *buffer, size_t size) {
     arc4random_buf(buffer, size);
     return 0;
+}
+
+_Noreturn void darwin_x86_default_signal(int signal_number) {
+    int native = darwin_linux_to_darwin_sig(signal_number);
+    if (native) {
+        signal(native, SIG_DFL);
+        raise(native);
+    }
+    _exit(128 + signal_number);
+}
+
+enum { UL_COMPARE_AND_WAIT = 1, ULF_WAKE_ALL = 0x100 };
+
+extern int __ulock_wait2(uint32_t operation, void *address, uint64_t value, uint64_t timeout_ns, uint64_t value2);
+extern int __ulock_wake(uint32_t operation, void *address, uint64_t value);
+
+static int wait_signal(KernelProcess *waiting, uint32_t seen, int64_t *timeout_ns) {
+    if (timeout_ns && *timeout_ns <= 0) return -LINUX_ETIMEDOUT;
+    int64_t start = timeout_ns ? kernel_clock_monotonic_ns() : 0;
+    kernel_block_begin_current();
+    int result = __ulock_wait2(UL_COMPARE_AND_WAIT, &waiting->signal_events, seen,
+                               timeout_ns ? (uint64_t)*timeout_ns : 0, 0);
+    int error = errno;
+    kernel_block_end_current();
+    if (timeout_ns) *timeout_ns -= kernel_clock_monotonic_ns() - start;
+    return result < 0 && error == ETIMEDOUT ? -LINUX_ETIMEDOUT : 0;
+}
+
+static void signal_posted(KernelProcess *posted) {
+    __ulock_wake(UL_COMPARE_AND_WAIT | ULF_WAKE_ALL, &posted->signal_events, 0);
+}
+
+static const HostProc process_signals = {.default_action = darwin_x86_default_signal};
+static const HostThread thread_signals = {.wait_signal = wait_signal, .signal_posted = signal_posted};
+const Host darwin_x86_signal_host = {.proc = &process_signals, .thread = &thread_signals};
+
+static void on_fault(int signal_number, siginfo_t *info, void *context) {
+    ucontext_t *uc = context;
+    _STRUCT_X86_THREAD_STATE64 *ts = &uc->uc_mcontext->__ss;
+    X86ThreadState *current = pthread_getspecific(state_key);
+    if (!current) goto fatal;
+    if (signal_number == SIGSEGV && info->si_code == SEGV_ACCERR && x86_shadow_write_fault((uintptr_t)info->si_addr))
+        return;
+    GuestContext regs = {.r8 = ts->__r8, .r9 = ts->__r9, .r10 = ts->__r10, .r11 = ts->__r11,
+        .r12 = ts->__r12, .r13 = ts->__r13, .r14 = ts->__r14, .r15 = ts->__r15,
+        .rdi = ts->__rdi, .rsi = ts->__rsi, .rbp = ts->__rbp, .rbx = ts->__rbx, .rdx = ts->__rdx,
+        .rax = ts->__rax, .rcx = ts->__rcx, .rsp = ts->__rsp, .rip = ts->__rip, .rflags = ts->__rflags};
+    X86ShadowSignal event = {.signal = darwin_darwin_to_linux_sig(signal_number), .code = info->si_code,
+        .address = (uintptr_t)info->si_addr, .after = signal_number == SIGTRAP};
+    if (x86_shadow_catch_fault(current, &regs, &event)) {
+        fault_trap = uc->uc_mcontext->__es.__trapno;
+        fault_error = uc->uc_mcontext->__es.__err;
+        ts->__r8 = regs.r8; ts->__r9 = regs.r9; ts->__r10 = regs.r10; ts->__r11 = regs.r11;
+        ts->__r12 = regs.r12; ts->__r13 = regs.r13; ts->__r14 = regs.r14; ts->__r15 = regs.r15;
+        ts->__rdi = regs.rdi; ts->__rsi = regs.rsi; ts->__rbp = regs.rbp; ts->__rbx = regs.rbx;
+        ts->__rdx = regs.rdx; ts->__rax = regs.rax; ts->__rcx = regs.rcx; ts->__rsp = regs.rsp;
+        ts->__rip = regs.rip; ts->__rflags = regs.rflags;
+        return;
+    }
+fatal:;
+    struct sigaction action = {.sa_handler = SIG_DFL};
+    sigemptyset(&action.sa_mask);
+    sigaction(signal_number, &action, NULL);
+    raise(signal_number);
+}
+
+void darwin_x86_fault_context(GuestContext *regs, const X86ShadowSignal *event) {
+    if (event->signal == 11 && event->code == 0x80) {
+        regs->trapno = 13; // #GP, including privileged instructions emulated by the engine
+    } else if (event->signal == 11 || event->signal == 7) {
+        regs->trapno = 14; // #PF; Rosetta may omit the x86 exception record
+        int protection = event->signal == 11 && event->code == 2;
+        regs->error = fault_trap == 14 ? fault_error : (4u | (unsigned)protection);
+        regs->cr2 = event->address;
+    } else if (event->signal == 4) regs->trapno = 6;
+    else if (event->signal == 5) regs->trapno = fault_trap == 1 ? 1 : 3;
+    else if (event->signal == 8) regs->trapno = fault_trap == 16 || fault_trap == 19 ? fault_trap : 0;
+    fault_trap = 0;
+    fault_error = 0;
 }
 
 const char *darwin_x86_shadow_init(const GuestMemory *memory, const X86InsnPolicy *policy) {
@@ -189,31 +282,75 @@ const char *darwin_x86_shadow_init(const GuestMemory *memory, const X86InsnPolic
         .clear_tables = clear_tables,
         .protect_page = protect_page,
         .fault = fault,
+        .unsupported_compat_mode = unsupported_compat_mode,
+        .safe_point = darwin_x86_deliver_signal,
+        .lock_memory = darwin_x86_lock_memory,
+        .unlock_memory = darwin_x86_unlock_memory,
         .plain_xsave = plain_xsave,
         .policy = *policy,
         .insn = {.random = random_bytes},
         .trace = getenv("ELFRUN_SHADOW_TRACE") != NULL,
     };
-    return x86_shadow_init(&host) ? "cannot start the x86_64 shadow engine" : NULL;
+    if (x86_shadow_init(&host)) return "cannot start the x86_64 shadow engine";
+    const int signals[] = {SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGFPE};
+    struct sigaction action = {.sa_sigaction = on_fault, .sa_flags = SA_SIGINFO | SA_ONSTACK};
+    sigemptyset(&action.sa_mask);
+    for (size_t i = 0; i < sizeof(signals) / sizeof(signals[0]); ++i)
+        if (sigaction(signals[i], &action, NULL)) return "cannot install the x86-64 fault handler";
+    return NULL;
+}
+
+enum { DISPATCH_BYTES = 1 << 20, SIGNAL_BYTES = 64 << 10 };
+
+void darwin_x86_shadow_release_stacks(DarwinX86ThreadStacks *stacks) {
+    if (stacks->signals) {
+        stack_t disabled = {.ss_flags = SS_DISABLE};
+        sigaltstack(&disabled, NULL);
+        munmap(stacks->signals, SIGNAL_BYTES);
+    }
+    if (stacks->dispatch) munmap(stacks->dispatch, DISPATCH_BYTES);
+}
+
+int darwin_x86_shadow_thread_stacks(X86ThreadState *current, DarwinX86ThreadStacks *stacks) {
+    *stacks = (DarwinX86ThreadStacks){.dispatch = allocate_tables(DISPATCH_BYTES),
+                                      .signals = allocate_tables(SIGNAL_BYTES)};
+    stack_t altstack = {.ss_sp = stacks->signals, .ss_size = SIGNAL_BYTES};
+    if (!stacks->dispatch || !stacks->signals ||
+        mprotect(stacks->dispatch, guest_abi_x86_64.page_size, PROT_NONE) ||
+        sigaltstack(&altstack, NULL) || pthread_setspecific(state_key, current)) {
+        darwin_x86_shadow_release_stacks(stacks);
+        return -LINUX_ENOMEM;
+    }
+    current->dispatch_sp = (unsigned char *)stacks->dispatch + DISPATCH_BYTES;
+    return 0;
+}
+
+_Noreturn void darwin_x86_shadow_run_thread(X86ThreadState *current) {
+    x86_64_shadow_enter_asm(current, x86_shadow_continue(current));
 }
 
 const char *darwin_x86_shadow_enter(uint64_t rip, uint64_t rsp) {
-    const size_t size = 1 << 20;
-    unsigned char *stack = allocate_tables(size);
-    if (!stack || mprotect(stack, guest_abi_x86_64.page_size, PROT_NONE))
-        return "cannot allocate the x86_64 dispatch stack";
-    x86_shadow_thread_init(&state, stack + size, rip, rsp);
-    x86_64_shadow_enter_asm(&state, x86_shadow_continue(&state));
+    DarwinX86ThreadStacks stacks;
+    x86_shadow_thread_init(&state, NULL, rip, rsp);
+    if (darwin_x86_shadow_thread_stacks(&state, &stacks)) return "cannot allocate the x86-64 thread stacks";
+    darwin_x86_shadow_run_thread(&state);
 }
 
 int64_t darwin_x86_arch_prctl(const GuestMemory *memory, uint64_t request, uint64_t argument) {
+    X86ThreadState *current = pthread_getspecific(state_key);
     switch (request) {
+    case 0x1001: // ARCH_SET_GS
+        if (argument >= (UINT64_C(1) << 47)) return -LINUX_EPERM;
+        current->gs_base = argument;
+        return 0;
     case 0x1002: // ARCH_SET_FS
         if (argument >= (UINT64_C(1) << 47)) return -LINUX_EPERM;
-        state.fs_base = argument;
+        current->fs_base = argument;
         return 0;
     case 0x1003: // ARCH_GET_FS
-        return guest_copy_out(memory, argument, &state.fs_base, sizeof(state.fs_base));
+        return guest_copy_out(memory, argument, &current->fs_base, sizeof(current->fs_base));
+    case 0x1004: // ARCH_GET_GS
+        return guest_copy_out(memory, argument, &current->gs_base, sizeof(current->gs_base));
     default:
         return -LINUX_EINVAL;
     }

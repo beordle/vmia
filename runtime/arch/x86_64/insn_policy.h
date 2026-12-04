@@ -81,11 +81,12 @@ typedef enum {
     X86_SYSTEM_FAR_JMP,  // JMP m16:16/32/64 (FF /5)
     X86_SYSTEM_RETF,     // RETF, RETF imm16 (CB, CA)
     X86_SYSTEM_IRET,     // IRET, IRETD, IRETQ (CF)
-    X86_SYSTEM_SEGMENT,  // a load of FS or GS: MOV Sreg (8E /4, /5), POP FS, POP GS, LFS, LGS
+    X86_SYSTEM_SEGMENT,  // MOV Sreg (8C/8E), POP FS, POP GS, LFS, LGS
     X86_SYSTEM_FSGSBASE, // RDFSBASE, RDGSBASE, WRFSBASE, WRGSBASE (F3 0F AE /0 to /3)
     X86_SYSTEM_RDPKRU,   // 0F 01 EE
     X86_SYSTEM_WRPKRU,   // 0F 01 EF
     X86_SYSTEM_XRSTOR,   // XRSTOR (0F AE /5): may load PKRU
+    X86_SYSTEM_SEGMENT_BRANCH, // near indirect CALL/JMP through an FS or GS memory operand
 } X86SystemOp;
 
 // The system instruction the translator decoded, or X86_SYSTEM_NONE.

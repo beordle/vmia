@@ -8,9 +8,10 @@
 
 #include "core/task/vdso.h"
 
-static const char *load_image(DarwinX86Memory *address_space, ElfImage *image, const unsigned char *bytes) {
+static const char *load_image(DarwinX86Memory *address_space, ElfImage *image, const unsigned char *bytes,
+                              GuestAddress *interpreter_base) {
     const MmSpace *space = &address_space->space;
-    const GuestMemory *memory = space->memory;
+    GuestMemory *memory = space->memory;
     const size_t mask = memory->page_size - 1;
     uint64_t low = image->regions[0].start.value & ~mask;
     uint64_t high = low;
@@ -26,15 +27,23 @@ static const char *load_image(DarwinX86Memory *address_space, ElfImage *image, c
     if (image->fixed) {
         mach_vm_address_t start = low;
         if (mach_vm_allocate(mach_task_self(), &start, size, VM_FLAGS_FIXED))
-            return "Darwin cannot map this ELF at its linked address. Build it as a static PIE";
+            return "Darwin cannot map this ELF at its linked address";
+        address_space->fixed_start = start;
+        address_space->fixed_size = size;
         base = start;
         if (mprotect((void *)base, size, PROT_NONE)) return "cannot protect the fixed ELF reservation";
     } else {
         uint64_t alignment = image->load_alignment > memory->page_size ? image->load_alignment : memory->page_size;
-        uint64_t skip = (low - space->low) & (alignment - 1);
-        if (skip > space->high - space->low || size > space->high - space->low - skip)
+        if (size > space->high - space->low)
             return "ELF image does not fit in the Darwin guest address space";
-        base = space->low + skip;
+        if (interpreter_base) {
+            uint64_t top = space->high - size;
+            base = top - ((top - low) & (alignment - 1));
+        } else {
+            base = space->low + ((low - space->low) & (alignment - 1));
+        }
+        if (base < space->low || base > space->high - size || !mm_range_free(memory, base, size))
+            return "ELF image does not fit in the Darwin guest address space";
     }
 
     uint64_t bias = base - low;
@@ -51,12 +60,13 @@ static const char *load_image(DarwinX86Memory *address_space, ElfImage *image, c
         int protection = (region->permissions & GUEST_READ ? PROT_READ : 0) |
                          (region->permissions & GUEST_WRITE ? PROT_WRITE : 0);
         if (mprotect((void *)start, end - start, protection)) return "cannot protect an ELF load segment";
-        region->start.value = start;
-        region->size = end - start;
+        if (mm_record_map(memory, start, end - start, region->permissions))
+            return "cannot record an ELF load segment";
     }
     image->entry.value += bias;
     image->phdr.value += bias;
-    address_space->heap_start = address_space->brk = base + size;
+    if (interpreter_base) interpreter_base->value = bias;
+    else address_space->heap_start = address_space->brk = base + size;
     return NULL;
 }
 
@@ -75,45 +85,43 @@ static const char *load_vdso(const MmSpace *space, GuestAddress *vdso) {
     return NULL;
 }
 
-static const char *build_stack(GuestMemory *memory, const ElfImage *image, GuestAddress vdso,
-                               const GuestCpuModel *model,
-                               int argc, char **argv, char **envp, GuestAddress *sp) {
+static const char *build_stack(GuestMemory *memory, const KernelProgram *program,
+                               GuestAddress interpreter_base, GuestAddress vdso,
+                               const GuestCpuModel *model, GuestAddress *sp) {
     size_t size = 8 << 20;
     size_t page = memory->page_size;
     unsigned char *mapping = mmap(NULL, size + page, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (mapping == MAP_FAILED) return "cannot reserve the Linux guest stack";
     unsigned char *stack = mapping + page;
-    if (mprotect(stack, size, PROT_READ | PROT_WRITE)) return "cannot map the Linux guest stack";
+    if (mprotect(stack, size, PROT_READ | PROT_WRITE)) {
+        munmap(mapping, size + page);
+        return "cannot map the Linux guest stack";
+    }
     memory->stack = (GuestRegion){.start = {(uintptr_t)stack}, .size = size, .permissions = GUEST_READ | GUEST_WRITE};
     GuestCpuAux cpu;
     guest_cpu_auxv(model, &cpu);
     unsigned char random[16];
     arc4random_buf(random, sizeof(random));
-    size_t envc = 0;
-    while (envp[envc]) ++envc;
-    if (guest_initial_stack(image, memory->stack, stack, page, (GuestAddress){0}, vdso,
-                            &cpu, random, argv[0], (size_t)argc, argv, envc, envp, sp))
+    const KernelExec *exec = &program->exec;
+    if (guest_initial_stack(&program->image, memory->stack, stack, page, interpreter_base, vdso,
+                            &cpu, random, exec->path, exec->argc, exec->argv, exec->envc, exec->envp, sp))
         return "cannot construct the Linux initial stack";
     return NULL;
 }
 
-const char *darwin_x86_program_load(DarwinX86Memory *address_space, const unsigned char *bytes, size_t size,
-                                    const GuestCpuModel *model, int argc, char **argv, char **envp,
+const char *darwin_x86_program_load(DarwinX86Memory *address_space, KernelProgram *program,
+                                    const GuestCpuModel *model,
                                     GuestAddress *entry, GuestAddress *sp) {
-    GuestMemory *memory = address_space->space.memory;
-    ElfImage image;
-    const char *error = elf_plan_executable(bytes, size, GUEST_X86_64, &image);
+    const char *error = load_image(address_space, &program->image, program->exec.contents.data, NULL);
     if (error) return error;
-    if (image.interpreter) error = "this worker supports static Linux x86_64 ELF only";
-    else if (!(error = load_image(address_space, &image, bytes))) {
-        memory->regions = image.regions;
-        memory->region_count = image.region_count;
-        image.regions = NULL; // The process's GuestMemory owns the mapped regions.
-        GuestAddress vdso;
-        error = load_vdso(&address_space->space, &vdso);
-        if (!error) error = build_stack(memory, &image, vdso, model, argc, argv, envp, sp);
-        if (!error) *entry = image.entry;
+    *entry = program->image.entry;
+    GuestAddress interpreter_base = {0}, vdso;
+    if (program->image.interpreter) {
+        error = load_image(address_space, &program->interpreter, program->interpreter_contents.data,
+                           &interpreter_base);
+        if (error) return error;
+        *entry = program->interpreter.entry;
     }
-    elf_plan_destroy(&image);
-    return error;
+    error = load_vdso(&address_space->space, &vdso);
+    return error ? error : build_stack(address_space->space.memory, program, interpreter_base, vdso, model, sp);
 }

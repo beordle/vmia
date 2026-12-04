@@ -31,11 +31,19 @@ dist/my-program embedded arg
 
 The build produces one ad-hoc-signed universal Mach-O. Its arm64 launcher replaces itself with the x86-64 slice of the same file. With `--embed`, the linker stores the uncompressed ELF bytes in `__DATA_CONST,__guest_elf`. The worker reads that mapped section and populates the guest's `PT_LOAD` mappings in memory. Execution requires Rosetta and uses no VM, Docker, or runtime extraction.
 
-The worker starts x86-64 static PIEs with musl or glibc. It shares the Linux heap and memory syscall implementation through a 512 MiB Darwin guest reservation, and supports standard streams, x86 FS/TLS, clocks and entropy. `ELFRUN_ROOT` mounts an existing host directory at guest `/` as read-only through the shared directory filesystem. The code cache uses the shared engine's indirect dispatch and refreshes executable mappings when banks are recycled.
+The worker starts static x86-64 ELFs and dynamically linked ELFs with a loader from the Linux rootfs. It mounts Linux `/proc`, `/dev` and `/sys`. A successful single-threaded `execve` replaces the program, updates `/proc/self/exe` and keeps the process ID.
 
-Static PIE avoids Darwin's fixed-address restrictions. ELF interpreters, guest process creation, guest thread creation and signal delivery are outside this worker's current coverage. Run trusted guests with the invoking user's permissions.
+Run Alpine's 64-bit Wine from the `alpine-x64` image:
+
+```sh
+vmia run --platform linux/amd64 alpine-x64 wine64 cmd.exe /c ver
+```
+
+The CLI gives each run a writable copy of the rootfs. With `elfrun run`, use `--rootfs ROOT /path/in/guest` for a read-only root or `--rootfs-rw ROOT /path/in/guest` for a writable one. The x86-64 worker runs trusted guests with the invoking user's permissions. Its Wine coverage is for x86-64 console programs. A process that switches to 32-bit x86 compatibility mode exits with a diagnostic.
 
 Run the native smoke test with `sh tests/elf-runtime/rosetta_smoke.sh`. Set `ELFRUN_ELF_LD` to the path of an ELF-capable LLD if `ld.lld` is outside `PATH`. Pass an x86-64 static PIE build of `tests/elf-runtime/fixtures/rosetta_libc.c` as an argument to also test libc startup, file-backed mmap and the read-only root.
+
+Run `python3 tests/elf-runtime/macos_x64_wine.py /path/to/elfrun ~/.vmia/images/alpine-x64` to check dynamic ELF startup, `/proc/self/exe`, `execve` and 64-bit Wine on a writable rootfs copy.
 
 Run `sh tests/elf-runtime/macos_arch_smoke.sh` to test both Linux guest architectures on Apple Silicon in one run.
 

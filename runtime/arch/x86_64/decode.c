@@ -345,7 +345,7 @@ int x86_decode(const unsigned char *buf, size_t max_len, X86Decoded *d) {
     if (pos + d->imm_size > max_len) return -1;
     pos += d->imm_size;
     if (pos > 15) return -1;
-    if (d->has_fs && has_implicit_memory_operand(d)) return -1;
+    if ((d->has_fs || d->has_gs) && has_implicit_memory_operand(d)) return -1;
     d->len = pos;
     return 0;
 }

@@ -240,7 +240,8 @@ static int frame_push(const GuestMemory *memory, GuestContext *regs, const Kerne
         .uc = {
             .flags = UC_SIGCONTEXT_SS | UC_STRICT_RESTORE_SS | (layout->xstate.features ? UC_FP_XSTATE : 0),
             .stack = delivery->altstack,
-            .mcontext = {.cs = USER_CS, .ss = USER_SS, .oldmask = delivery->saved_mask, .fpstate = fpstate},
+            .mcontext = {.cs = USER_CS, .ss = USER_SS, .oldmask = delivery->saved_mask, .fpstate = fpstate,
+                         .trapno = regs->trapno, .error = regs->error, .cr2 = regs->cr2},
             .sigmask = delivery->saved_mask,
         },
     };

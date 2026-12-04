@@ -101,23 +101,6 @@ static int open_held_handle(Instance *instance, int64_t handle, uint64_t flags, 
     return -LINUX_EOPNOTSUPP;
 }
 
-// Darwin's signal of each Linux signal below the real-time ones; SIGSTKFLT and SIGPWR have none.
-static const int darwin_signals[32] = {
-    0, SIGHUP, SIGINT, SIGQUIT, SIGILL, SIGTRAP, SIGABRT, SIGBUS, SIGFPE, SIGKILL, SIGUSR1, SIGSEGV,
-    SIGUSR2, SIGPIPE, SIGALRM, SIGTERM, 0, SIGCHLD, SIGCONT, SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU, SIGURG,
-    SIGXCPU, SIGXFSZ, SIGVTALRM, SIGPROF, SIGWINCH, SIGIO, 0, SIGSYS,
-};
-
-int darwin_linux_to_darwin_sig(int lsig) {
-    return lsig > 0 && lsig < 32 ? darwin_signals[lsig] : 0;
-}
-
-int darwin_darwin_to_linux_sig(int dsig) {
-    for (int lsig = 1; dsig > 0 && lsig < 32; ++lsig)
-        if (darwin_signals[lsig] == dsig) return lsig;
-    return 0; // SIGEMT and SIGINFO
-}
-
 static int darwin_vfs_random(void *buf, size_t len) {
     arc4random_buf(buf, len);
     return 0;
@@ -1338,10 +1321,18 @@ static int64_t futex_guest(KernelTask *caller, const uint64_t args[6]) {
     return darwin_futex_tid(task.memory, task.lock, args, thread ? (uint32_t)thread->tid : 0);
 }
 
+static int import_unix_file(int fd, mode_t mode, GuestFdResource *resource) {
+    if (S_ISCHR(mode)) return darwin_character_file(fd, resource);
+    if (S_ISREG(mode)) return darwin_native_file(fd, resource);
+    if (S_ISFIFO(mode)) return darwin_stream_file(fd, resource);
+    close(fd);
+    return -LINUX_EOPNOTSUPP;
+}
+
 static int64_t operation(KernelTask *kernel_task, GuestOperation op, const uint64_t args[6]) {
     if (op == GUEST_SENDMSG || op == GUEST_RECVMSG) {
         const GuestFdResource *resource = guest_fd_get(&task.files, (int)(uint32_t)args[0]);
-        if (resource && guest_socket_is_local(*resource)) return darwin_unix_message(&sockets, op, args);
+        if (resource && guest_socket_is_local(*resource)) return darwin_unix_message(&sockets, op, args, import_unix_file);
     }
     if (op >= GUEST_SOCKET && op <= GUEST_RECVMSG) return guest_socket_operation(&sockets, op, args);
     int fd = (int)(uint32_t)args[0];

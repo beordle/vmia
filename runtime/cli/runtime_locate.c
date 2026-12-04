@@ -193,132 +193,27 @@ void ensure_macos_elfrun(char out[PATH_MAX]) {
 #endif
 }
 
-static void to_win_path(const char *posix, char out[PATH_MAX]) {
-    size_t j = 0;
-    out[j++] = 'Z';
-    out[j++] = ':';
-    for (size_t i = 0; posix[i] && j + 1 < PATH_MAX; ++i)
-        out[j++] = (posix[i] == '/') ? '\\' : posix[i];
-    out[j] = '\0';
-}
-
-static void append_win_quoted(char *dst, size_t cap, const char *s) {
-    int needs_q = (*s == '\0');
-    for (const char *p = s; *p; ++p)
-        if (*p == ' ' || *p == '\t' || *p == '"') { needs_q = 1; break; }
-    if (!needs_q) {
-        append_str(dst, cap, s);
+void ensure_macos_rosetta(char out[PATH_MAX]) {
+    const char *override = getenv("VMIA_ROSETTA_WORKER");
+    if (override && *override) {
+        if (!realpath(override, out) || access(out, X_OK))
+            die("VMIA_ROSETTA_WORKER is not executable: %s", override);
         return;
     }
-    size_t len = strlen(dst);
-    if (len + 2 < cap) dst[len++] = '"';
-    for (const char *p = s; *p && len + 3 < cap; ++p) {
-        if (*p == '"') { dst[len++] = '\\'; dst[len++] = '"'; }
-        else dst[len++] = *p;
-    }
-    if (len + 2 < cap) dst[len++] = '"';
-    dst[len] = '\0';
-}
 
-int run_x64_crossover(const char *rootfs, int cmdc, char **cmdv, int envc, char **envv,
-                             const char *workdir, const char *vol) {
-    const char *wine = "/Applications/CrossOver.app/Contents/SharedSupport/CrossOver/bin/wine";
-    char bottle_dir[PATH_MAX], bottle_check[PATH_MAX];
-    snprintf(bottle_dir, sizeof(bottle_dir), "%s/work/windows-runtime-bottles", g_repo_root);
-    snprintf(bottle_check, sizeof(bottle_check), "%s/elfrun-x64", bottle_dir);
-    if (!path_is_file(wine) || !path_is_dir(bottle_check))
-        die("CrossOver bottle 'elfrun-x64' not found for --platform linux/amd64");
-
-    char out_dir[PATH_MAX], exe[PATH_MAX];
-    snprintf(out_dir, sizeof(out_dir), "%s/win-x64", g_runtimes_dir);
-    snprintf(exe, sizeof(exe), "%s/elfrun-engine-test.exe", out_dir);
-    if (!path_is_file(exe)) {
-        char zig[PATH_MAX], build_sh[PATH_MAX];
-        snprintf(zig, sizeof(zig), "%s/work/windows-runtime-tools/zig-aarch64-macos-0.15.2/zig", g_repo_root);
-        if (!path_is_file(zig)) snprintf(zig, sizeof(zig), "zig");
-        snprintf(build_sh, sizeof(build_sh), "%s/runtime/tools/build_windows.sh", g_repo_root);
-        fprintf(stderr, "[vmia] Building the x86-64 Windows worker...\n");
-        char *bargv[] = {"sh", build_sh, out_dir, "--zig", zig, "--engine-test", NULL};
-        if (run_wait(bargv, 0) != 0) die("failed to build the x86-64 Windows worker");
-    }
-
-    // Simple FNV-1a hash of rootfs path for cached pack name
-    uint64_t h = 1469598103934665603ULL;
-    for (const char *p = rootfs; *p; ++p) h = (h ^ (unsigned char)*p) * 1099511628211ULL;
-    char pack[PATH_MAX];
-    snprintf(pack, sizeof(pack), "%s/rootfs-%016llx.bin", out_dir, (unsigned long long)h);
-    if (!path_is_file(pack)) {
-        fprintf(stderr, "[vmia] Packing x86-64 rootfs (pure C)...\n");
-        if (pack_rootfs_c(rootfs, pack) != 0) die("failed to pack x86-64 rootfs");
-    }
-
-    char *def_sh = "/bin/sh";
-    if (cmdc == 0) { cmdc = 1; cmdv = &def_sh; }
-
-    char prog[PATH_MAX];
-    resolve_guest_prog(rootfs, cmdv[0], prog);
-    char cur[PATH_MAX];
-    snprintf(cur, sizeof(cur), "%s%s", rootfs, prog);
-    if (!path_exists_or_symlink(cur)) die("binary '%s' not found inside x86-64 rootfs %s", prog, rootfs);
-    for (int depth = 0; depth < 8; ++depth) {
-        struct stat lst;
-        if (lstat(cur, &lst) != 0 || !S_ISLNK(lst.st_mode)) break;
-        char lb[PATH_MAX];
-        ssize_t n = readlink(cur, lb, sizeof(lb) - 1);
-        if (n <= 0) break;
-        lb[n] = '\0';
-        char next[PATH_MAX];
-        if (lb[0] == '/') snprintf(next, sizeof(next), "%s%s", rootfs, lb);
-        else {
-            char *sl = strrchr(cur, '/');
-            if (sl) *sl = '\0';
-            snprintf(next, sizeof(next), "%s/%s", cur, lb);
-        }
-        snprintf(cur, sizeof(cur), "%s", next);
-    }
-    char real_bin[PATH_MAX], interp[PATH_MAX], w_pack[PATH_MAX], w_interp[PATH_MAX], w_bin[PATH_MAX];
-    if (!realpath(cur, real_bin) || !path_is_file(real_bin))
-        die("binary '%s' target '%s' not found", prog, cur);
-    snprintf(interp, sizeof(interp), "%s/lib/ld-musl-x86_64.so.1", rootfs);
-    to_win_path(pack, w_pack);
-    to_win_path(interp, w_interp);
-    to_win_path(real_bin, w_bin);
-
-    // The guest's environment is the container's, as with the other platforms: PATH, HOME and the
-    // -e variables, not this process's own environment, which wine passes on to the launcher. The
-    // launcher takes "-e NAME" without a value from that environment, as the other platforms do.
-    char cmdline[16384] = "run --env-clear --env PATH=/usr/bin:/bin --env HOME=/root";
-    for (int i = 0; i < envc; ++i) {
-        append_str(cmdline, sizeof(cmdline), " --env ");
-        append_win_quoted(cmdline, sizeof(cmdline), envv[i]);
-    }
-    if (vol) {
-        char host_dir[PATH_MAX], guest_dir[PATH_MAX], w_host[PATH_MAX], mspec[PATH_MAX * 2 + 16];
-        int ro = 0;
-        parse_volume(vol, host_dir, guest_dir, &ro);
-        to_win_path(host_dir, w_host);
-        snprintf(mspec, sizeof(mspec), "%s=%s%s", guest_dir, w_host, ro ? ":ro" : "");
-        append_str(cmdline, sizeof(cmdline), " --mount ");
-        append_win_quoted(cmdline, sizeof(cmdline), mspec);
-    }
-    append_str(cmdline, sizeof(cmdline), " --rootfs ");
-    append_win_quoted(cmdline, sizeof(cmdline), w_pack);
-    append_str(cmdline, sizeof(cmdline), " --interp /lib/ld-musl-x86_64.so.1 ");
-    append_win_quoted(cmdline, sizeof(cmdline), w_interp);
-    append_str(cmdline, sizeof(cmdline), " --argv0 ");
-    append_win_quoted(cmdline, sizeof(cmdline), prog);
-    append_str(cmdline, sizeof(cmdline), " ");
-    append_win_quoted(cmdline, sizeof(cmdline), w_bin);
-    for (int i = 1; i < cmdc; ++i) {
-        append_str(cmdline, sizeof(cmdline), " ");
-        append_win_quoted(cmdline, sizeof(cmdline), cmdv[i]);
-    }
-
-    setenv("CX_BOTTLE_PATH", bottle_dir, 1);
-    setenv("WINEDEBUG", "-all", 1);
-    if (workdir)
-        fprintf(stderr, "[vmia] note: --workdir '%s' is advisory in x86-64 single-process mode\n", workdir);
-
-    char *wargv[] = {(char *)wine, "--bottle", "elfrun-x64", "--no-quotes", exe, cmdline, NULL};
-    return run_wait(wargv, 0);
+    snprintf(out, PATH_MAX, "%s/macos-rosetta/elfrun", g_runtimes_dir);
+    char build[PATH_MAX];
+    snprintf(build, sizeof(build), "%s/runtime/build_rosetta_macos.sh", g_repo_root);
+    int stale = access(out, X_OK) != 0;
+#ifndef VMIA_EMBED_RUNTIME
+    static const char *const targets[] = {"darwin-x86_64-worker", "darwin-rosetta-launcher"};
+    stale = stale || file_newer_than(build, out) ||
+            targets_newer_than(targets, sizeof(targets) / sizeof(targets[0]), out);
+#endif
+    if (!stale) return;
+    if (!path_is_file(build))
+        die("set VMIA_ROSETTA_WORKER to a VMIA elfrun built with runtime/build_rosetta_macos.sh");
+    char *argv[] = {"/bin/sh", build, out, NULL};
+    if (run_wait(argv, 0) != 0 || access(out, X_OK))
+        die("failed to build the native Rosetta runtime via %s", build);
 }

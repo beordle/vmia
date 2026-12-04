@@ -117,6 +117,16 @@ core/util/sha256.c
 [core-macos]
 core/ipc/sysvipc.c
 
+# The ELF suite's native FD table unit, linked with the host section's synchronization code.
+[fd-table-test]
+core/fd/fd_table.c
+core/fd/file_lock.c
+core/instance/lease.c
+core/instance/process_table.c
+core/event/waiter.c
+core/event/wake.c
+core/task/sys_task.c
+
 # Exactly one host section goes into every build that compiles core/: the host's primitives for
 # core/.
 [host-darwin]
@@ -187,8 +197,11 @@ worker/darwin_x86_64.c
 host/darwin/program_x86_64.c
 host/darwin/memory_x86_64.c
 host/darwin/shadow_x86_64.c
+host/darwin/unix_message.c
 host/posix/host_file.c
+host/posix/host_events.c
 host/posix/dir_fs.c
+host/posix/ipc.c
 
 [arch-x86_64]
 arch/x86_64/shadow_emit.c

@@ -69,11 +69,12 @@ static void emit_move_rsp(X86Emit *e, int32_t by) {
     if (by) emit_rsp_mem(e, 0x8du, 4, by);
 }
 
-// Emit: <op> reg, [base + disp32] (64-bit; base is never RSP or r12).
+// Emit: <op> reg, [base + disp32] (64-bit).
 static void emit_mem_disp32(X86Emit *e, uint8_t opcode, unsigned reg, unsigned base, int32_t disp) {
     eb(e, 0x48u | ((reg >> 3) << 2) | (base >> 3));
     eb(e, opcode);
     eb(e, 0x80u | ((reg & 7u) << 3) | (base & 7u));
+    if ((base & 7u) == 4) eb(e, 0x24u); // SIB, no index
     eu32(e, (uint32_t)disp);
 }
 
@@ -494,7 +495,7 @@ static void emit_lea_add(X86Emit *e, unsigned dst, unsigned reg) {
 // right before the opcode it would count.
 static void emit_insn_with_base(X86Emit *e, const unsigned char *raw, const X86Decoded *d, unsigned base) {
     for (size_t i = 0; i < d->prefix_end; ++i)
-        if (raw[i] != 0x64u && x86_is_legacy_prefix(raw[i])) eb(e, raw[i]);
+        if (raw[i] != 0x64u && raw[i] != 0x65u && x86_is_legacy_prefix(raw[i])) eb(e, raw[i]);
     const unsigned char *lead = raw + d->prefix_end;
     if (d->has_vex == 2) {
         ebytes(e, lead, 2);
@@ -599,13 +600,19 @@ static void emit_scratch_restore(X86Emit *e, const Scratch *s, int32_t rsp_moved
     }
 }
 
-// Rewrites an instruction whose memory operand has an fs prefix to address the guest's fs base,
+// Rewrites an instruction whose operand has an FS or GS prefix to use the guest's base,
 // from the thread state, without touching RFLAGS or the
 // guest's red zone: a scratch register (emit_scratch_save) takes fs base + base (or + the
 // RIP-relative address), and the instruction runs with it as its base. This works the same for
 // every encoding, EVEX's compressed displacement and VSIB's vector index included, since only the
 // base changes.
-static void emit_fs_rewritten(X86Emit *e, const unsigned char *raw, const X86Decoded *d, uint64_t guest_next_rip) {
+static void emit_segment_base(X86Emit *e, const X86Decoded *d, unsigned reg) {
+    if (d->has_gs) emit_mem_disp32(e, 0x8bu, reg, reg, X86_GS_BASE);
+    else emit_load_mem_disp8(e, reg, reg, X86_FS_BASE);
+}
+
+static void emit_segment_rewritten(X86Emit *e, const unsigned char *raw, const X86Decoded *d,
+                                   uint64_t guest_next_rip) {
     // Fast path: mov r64, fs:[disp32]  (64 48/4C 8B [mod=0,rm=4] 25 [disp32])
     if (d->map == 0 && d->opcode == 0x8bu && d->has_rex && (d->ext & 8u) &&
         d->has_modrm && (d->modrm >> 6) == 0 && (d->modrm & 7u) == 4 &&
@@ -614,7 +621,7 @@ static void emit_fs_rewritten(X86Emit *e, const unsigned char *raw, const X86Dec
         int32_t disp32;
         memcpy(&disp32, raw + d->disp_pos, 4);
         emit_load_thread_state(e, dst);
-        emit_load_mem_disp8(e, dst, dst, X86_FS_BASE);
+        emit_segment_base(e, d, dst);
         // mov dst, [dst + disp32]
         eb(e, 0x48u | ((dst >> 3) << 2) | (dst >> 3));
         eb(e, 0x8bu);
@@ -633,7 +640,7 @@ static void emit_fs_rewritten(X86Emit *e, const unsigned char *raw, const X86Dec
     // fs:[rip + disp32]: the guest address it names goes through a second scratch register.
     int tmp2 = d->is_rip_rel ? (int)pick_free_tmp(avoid | 1u << tmp, 1) : -1;
     Scratch s = emit_scratch_save(e, d, tmp, tmp2, 1);
-    emit_load_mem_disp8(e, tmp, tmp, X86_FS_BASE);
+    emit_segment_base(e, d, tmp);
     int base = mem_base(d);
     if (d->is_rip_rel) {
         int32_t disp32;
@@ -736,8 +743,9 @@ static void emit_indirect_rm(X86Emit *e, const unsigned char *raw, const X86Deco
 static void emit_plain(X86Emit *e, const unsigned char *raw, const X86Decoded *d, uint64_t guest_next_rip) {
     // An fs: memory operand. On an instruction without one, the prefix does nothing
     // (has_implicit_memory_operand rejects the ones it would apply to).
-    if (d->has_fs && d->has_modrm && (d->modrm >> 6) != 3) {
-        emit_fs_rewritten(e, raw, d, guest_next_rip);
+    if ((d->has_fs || d->has_gs) && d->has_modrm && (d->modrm >> 6) != 3 &&
+        !(d->map == 0 && d->opcode == 0x8d)) {
+        emit_segment_rewritten(e, raw, d, guest_next_rip);
         return;
     }
     // A RIP-relative operand: the disp32 adjusted to the translation's address, or a far
@@ -796,18 +804,14 @@ static int has_fs_gs_prefix(const unsigned char *raw, const X86Decoded *d) {
     return 0;
 }
 
-// The instruction with only the segment override the guest's Linux gives a meaning to: an fs: that
-// applies stays (emit_plain rewrites it to the guest's fs base), every other override goes. The
-// guest's gs base is 0, as Linux starts a process with it, and nothing can change it
-// (x86_insn_system: WRGSBASE, loads of GS; the kernel refuses ARCH_SET_GS), so a gs: operand is the
-// address itself. The host's GS base is the engine's thread block, which a guest gs: must never
-// reach. Returns 0 with the instruction in `bytes` and `d`, or -1.
+// Keep only an effective FS or GS override. emit_plain rewrites those operands to the guest
+// segment bases, so guest GS accesses never reach the engine's host thread block.
 static int drop_segment_overrides(const unsigned char *raw, X86Decoded *d, unsigned char bytes[16]) {
     size_t n = 0;
     for (size_t i = 0; i < d->len; ++i) {
         unsigned char b = raw[i];
         int segment = b == 0x26u || b == 0x2eu || b == 0x36u || b == 0x3eu || b == 0x64u || b == 0x65u;
-        if (i < d->prefix_end && segment && !(b == 0x64u && d->has_fs)) continue;
+        if (i < d->prefix_end && segment && !(b == 0x64u && d->has_fs) && !(b == 0x65u && d->has_gs)) continue;
         bytes[n++] = b;
     }
     return x86_decode(bytes, n, d);

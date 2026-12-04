@@ -125,10 +125,12 @@ X86SystemOp x86_insn_system(const X86Decoded *d) {
         case 0xca: case 0xcb: return X86_SYSTEM_RETF;
         case 0xcf: return X86_SYSTEM_IRET;
         case 0xff: // the register forms raise #UD on the CPU
+            if (memory && (d->has_fs || d->has_gs) && (group == 2 || group == 4))
+                return X86_SYSTEM_SEGMENT_BRANCH;
             if (memory && group == 3) return X86_SYSTEM_FAR_CALL;
             if (memory && group == 5) return X86_SYSTEM_FAR_JMP;
             return X86_SYSTEM_NONE;
-        case 0x8e: return group == 4 || group == 5 ? X86_SYSTEM_SEGMENT : X86_SYSTEM_NONE;
+        case 0x8c: case 0x8e: return X86_SYSTEM_SEGMENT;
         default: return X86_SYSTEM_NONE;
         }
     }
@@ -176,6 +178,7 @@ uint64_t x86_insn_operand_address(const X86Decoded *d, const unsigned char *raw,
     }
     if (d->has_67) address = (uint32_t)address;
     if (d->has_fs) address += state->fs_base;
+    if (d->has_gs) address += state->gs_base;
     return address;
 }
 

@@ -28,12 +28,10 @@ extern char g_runtimes_dir[PATH_MAX];
 extern char g_containers_dir[PATH_MAX];
 void init_paths(void);
 void ensure_macos_elfrun(char out[PATH_MAX]);
-int run_x64_crossover(const char *rootfs, int cmdc, char **cmdv, int envc, char **envv,
-                      const char *workdir, const char *vol);
+void ensure_macos_rosetta(char out[PATH_MAX]);
 
 // images.c
 int resolve_image(const char *spec, const char *req_platform, char rootfs_out[PATH_MAX], char plat_out[32]);
-int pack_rootfs_c(const char *root_dir, const char *archive_path);
 int cmd_images(void);
 int cmd_import(int argc, char **argv);
 int cmd_pull(int argc, char **argv);

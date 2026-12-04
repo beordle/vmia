@@ -278,7 +278,7 @@ static int32_t leading_id(const char *text, const char **rest) {
     int64_t value = 0;
     const char *p = text;
     for (; *p >= '0' && *p <= '9'; ++p)
-        if ((value = value * 10 + (*p - '0')) >= KERNEL_PID_MAX) return 0;
+        if ((value = value * 10 + (*p - '0')) > INT32_MAX) return 0;
     if (p == text || (*p && *p != '/') || *text == '0') return 0;
     *rest = p;
     return (int32_t)value;
@@ -814,7 +814,12 @@ static int64_t procfs_readlink(void *instance, KernelFsNode dir, const char *rel
     }
     Target target;
     int in_process = process_target(fs, path, &target);
-    if (in_process <= 0) return in_process < 0 ? in_process : -LINUX_ENOENT;
+    if (in_process < 0) return in_process;
+    if (!in_process) {
+        KernelStat status;
+        error = procfs_stat(instance, dir, relative, 1, &status);
+        return error ? error : -LINUX_EINVAL;
+    }
     const char *sub = target.sub;
     const char *slash = strchr(sub, '/');
     char name[64];
