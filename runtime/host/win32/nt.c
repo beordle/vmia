@@ -293,8 +293,11 @@ static int query_stat(HANDLE handle, NtFileStat *out) {
             status == STATUS_INVALID_PARAMETER_ || status == STATUS_NOT_SUPPORTED_) {
             InterlockedExchange(&missing, 1);
         } else {
-            if (status >= 0) status = ntdll.query_volume(handle, &io, &volume, sizeof(volume), FILE_FS_VOLUME_INFORMATION);
             if (status < 0) return -nt_errno(status);
+            // A file without a volume to ask is on serial number 0 (what wine's standard streams
+            // redirected to a host file are: the volume query fails on them).
+            if (ntdll.query_volume(handle, &io, &volume, sizeof(volume), FILE_FS_VOLUME_INFORMATION) < 0)
+                volume.serial = 0;
             *out = (NtFileStat){.id = stat.id, .created = stat.created, .accessed = stat.accessed,
                                 .written = stat.written, .changed = stat.changed, .allocated = stat.allocated,
                                 .end = stat.end, .attributes = stat.attributes, .links = stat.links,
@@ -306,9 +309,11 @@ static int query_stat(HANDLE handle, NtFileStat *out) {
     FILE_STANDARD_INFO standard;
     BY_HANDLE_FILE_INFORMATION identity;
     if (!GetFileInformationByHandleEx(handle, FileBasicInfo, &basic, sizeof(basic)) ||
-        !GetFileInformationByHandleEx(handle, FileStandardInfo, &standard, sizeof(standard)) ||
-        !GetFileInformationByHandle(handle, &identity))
+        !GetFileInformationByHandleEx(handle, FileStandardInfo, &standard, sizeof(standard)))
         return last_error();
+    // GetFileInformationByHandle asks the volume too: a file without one (as above) has the file
+    // index and serial number 0.
+    if (!GetFileInformationByHandle(handle, &identity)) identity = (BY_HANDLE_FILE_INFORMATION){0};
     *out = (NtFileStat){
         .id.QuadPart = (LONGLONG)((uint64_t)identity.nFileIndexHigh << 32 | identity.nFileIndexLow),
         .created = basic.CreationTime, .accessed = basic.LastAccessTime, .written = basic.LastWriteTime,

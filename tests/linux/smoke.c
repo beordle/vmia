@@ -5,6 +5,7 @@
 //
 //   smoke            run every check, print "ok NAME" or "FAIL NAME: ...", exit 0 if all pass
 //   smoke exit N     exit with status N
+//   smoke stdio      fstat the standard streams (a host file's under wine), print "stdio ok"
 //   smoke fault      dereference a null pointer
 //   smoke isa        run one instruction of each of AVX2, BMI2, MOVBE, AVX-512 and AVX512-FP16,
 //                    and LZCNT, and print what came of each, for tests/linux/run.sh to compare;
@@ -3590,8 +3591,26 @@ static void check_core_dumps(void) {
     rmdir(core_directory);
 }
 
+// smoke stdio: fstat of the three standard streams, whatever the worker was given (a host file,
+// a pipe, a terminal), as Python's start checks them. Prints "stdio ok" or what failed, to stderr
+// too when stdout cannot be looked at.
+static int run_stdio(void) {
+    char message[256] = "";
+    size_t used = 0;
+    for (int fd = 0; fd < 3; ++fd) {
+        struct stat status;
+        if (fstat(fd, &status) == 0) continue;
+        int length = snprintf(message + used, sizeof(message) - used, "stdio: fstat %d: errno %d\n", fd, errno);
+        if (length > 0 && (size_t)length < sizeof(message) - used) used += (size_t)length;
+    }
+    if (!used) strcpy(message, "stdio ok\n");
+    if (write(1, message, strlen(message)) < 0 || used) (void)!write(2, message, strlen(message));
+    return used != 0;
+}
+
 int main(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[1], "exit")) return atoi(argv[2]);
+    if (argc == 2 && !strcmp(argv[1], "stdio")) return run_stdio();
     if (argc == 3 && !strcmp(argv[1], "sigchld")) return run_sigchld_race(atoi(argv[2]));
     if (argc == 2 && !strcmp(argv[1], "isa")) return run_isa_instructions();
     if (argc == 2 && !strcmp(argv[1], "xstate")) return run_xstate();

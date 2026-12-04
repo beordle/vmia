@@ -124,6 +124,17 @@ if [ "$status" -ne 0 ] || ! grep -qx 'elfrun: --engine aot: the AOT engine is re
     problems=1
 fi
 
+# The worker's standard output and error host files, as when its output is redirected (tests/apps
+# logs): the guest can fstat them (Python's start does), though wine's volume query fails on them.
+status=0
+(cd "$out" && timeout "${TIMEOUT:-300}" env -i HOME="$HOME" PATH=/usr/bin:/bin WINEPREFIX="$prefix" WINEDEBUG=-all \
+    "$wine" "$worker" run "$guest" stdio) >"$out/stdio.out" 2>"$out/stdio.err" </dev/null || status=$?
+if [ "$status" -ne 0 ] || ! grep -qx 'stdio ok' "$out/stdio.out"; then
+    printf 'wine smoke: fstat of the standard streams failed (status %s):\n' "$status"
+    tail -n 5 "$out/stdio.err" | sed 's/^/    /'
+    problems=1
+fi
+
 # A library a glibc program loads with dlopen (tests/linux/dlopen.c), in its own process and in a
 # fork child, which is a new worker. The guest's root is a directory with the program, the library,
 # and the host's dynamic linker and libc at their own paths.
