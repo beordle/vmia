@@ -12,8 +12,8 @@
 #   4. every *.c, *.S and *.m in the shared runtime is in a section of sources.txt, and every
 #      path sources.txt lists exists, and so does every section a target names; no script under
 #      runtime/ or tests/ writes a compilation unit's path out by hand;
-#   5. runtime/ has only the directories layout_rules.txt names ("top"), and the repository holds
-#      no ELF, Mach-O or PE executable (nor would `git add -A` add one);
+#   5. the directories of tracked and addable runtime files are listed in layout_rules.txt ("top"),
+#      and no tracked or addable file is an ELF, Mach-O or PE executable;
 #   6. worker/ holds no table of the host's interfaces for core/ (Host, HostThread, HostProc,
 #      HostAsync, KernelFsOps, KernelFileOps, KernelBrokerHost): those are host/<os>/'s.
 #
@@ -173,11 +173,18 @@ while read -r line; do
     status=1
 done <"$tmp/worker-tables"
 
-# 5: the directories of runtime/, and no executables.
+# 5: the directories of runtime/, and no executables. Empty directories and
+# those containing only ignored files aren't part of the source layout.
+in_git=0
+if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then in_git=1; fi
 top=$(sed -n 's/^top[[:space:]]//p' tools/layout_rules.txt | tr '\n' ' ')
 for dir in */; do
     dir=${dir%/}
     case " $top " in *" $dir "*) ;; *)
+        if [ "$in_git" -eq 1 ]; then
+            visible=$(git --literal-pathspecs ls-files --cached --others --exclude-standard -- "$dir/")
+            [ -n "$visible" ] || continue
+        fi
         printf 'check_layout: runtime/%s is not a directory of the layout (tools/layout_rules.txt, "top")\n' "$dir" >&2
         status=1 ;;
     esac
@@ -186,7 +193,7 @@ cd ..
 # The files git keeps or would add (not ignored), or outside a git checkout every file; of them
 # those that start as an executable does: ELF, Mach-O (both byte orders, 32 and 64 bits, universal)
 # or PE ("MZ").
-if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+if [ "$in_git" -eq 1 ]; then
     git ls-files -z --cached --others --exclude-standard | xargs -0 sh -c 'for f; do [ -f "$f" ] && [ ! -L "$f" ] && printf "%s\n" "$f"; done' sh >"$tmp/repo"
 else
     find . -name .git -prune -o -type f -print | sed 's|^\./||' >"$tmp/repo"
