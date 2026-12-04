@@ -21,17 +21,36 @@ typedef struct {
 } S3Stats;
 
 typedef struct {
+    _Atomic uint64_t page_submitted, page_received, worker_peak;
+} S3LiveStats;
+
+typedef struct {
     long status;
     size_t used, size;
     unsigned char *body;
+    bool page;
     char etag[S3_ETAG_MAX], content_range[96];
     char expected_range[96];
 } Transfer;
+
+typedef struct {
+    CURL *connection;
+    Transfer transfer;
+    char range[64], failure[CURL_ERROR_SIZE];
+    bool active;
+} PageTransfer;
+
+struct LinuxS3Ranges {
+    CURLM *pool;
+    unsigned active;
+    PageTransfer slot[LINUX_S3_PAGE_RANGES];
+};
 
 static struct {
     CURL *connection;
     struct curl_slist *headers;
     S3Stats *stats;
+    S3LiveStats *live;
     uint64_t size;
     char url[S3_URL_MAX], etag[S3_ETAG_MAX], signature[96];
     const char *access_key, *secret_key;
@@ -45,10 +64,16 @@ static int setup_stats(void) {
     struct stat file;
     if (fd < 3 || fd > INT_MAX || *end || fstat((int)fd, &file) ||
         !S_ISREG(file.st_mode) || file.st_size < (off_t)sizeof(S3Stats)) return -EINVAL;
-    void *mapping = mmap(NULL, sizeof(S3Stats), PROT_READ | PROT_WRITE, MAP_SHARED, (int)fd, 0);
+    size_t length = sizeof(S3Stats);
+    if (file.st_size >= (off_t)(length + sizeof(S3LiveStats))) length += sizeof(S3LiveStats);
+    void *mapping = mmap(NULL, length, PROT_READ | PROT_WRITE, MAP_SHARED, (int)fd, 0);
     if (mapping == MAP_FAILED) return -errno;
     object.stats = mapping;
     *object.stats = (S3Stats){0};
+    if (length > sizeof(S3Stats)) {
+        object.live = (S3LiveStats *)((char *)mapping + sizeof(S3Stats));
+        *object.live = (S3LiveStats){0};
+    }
     return 0;
 }
 
@@ -131,6 +156,7 @@ static size_t receive_data(char *data, size_t width, size_t count, void *opaque)
         strcmp(t->content_range, t->expected_range) || size > t->size - t->used) return 0;
     memcpy(t->body + t->used, data, size);
     t->used += size;
+    if (t->page && object.live) atomic_fetch_add_explicit(&object.live->page_received, size, memory_order_relaxed);
     return size;
 }
 
@@ -145,8 +171,8 @@ static int add_header(const char *header, const char *value) {
     return 0;
 }
 
-static int connect_s3(void) {
-    if (object.connection) return 0;
+static int connect_s3(CURL **connection) {
+    if (*connection) return 0;
     CURL *c = curl_easy_init();
     if (!c) return -ENOMEM;
     if (curl_easy_setopt(c, CURLOPT_URL, object.url) ||
@@ -163,15 +189,11 @@ static int connect_s3(void) {
         curl_easy_cleanup(c);
         return -EIO;
     }
-    object.connection = c;
+    *connection = c;
     return 0;
 }
 
-static int perform(Transfer *transfer, const char *range) {
-    int error = connect_s3();
-    if (error) return error;
-    CURL *c = object.connection;
-    char failure[CURL_ERROR_SIZE] = {0};
+static int prepare_transfer(CURL *c, Transfer *transfer, const char *range, char *failure) {
     if (curl_easy_setopt(c, CURLOPT_ERRORBUFFER, failure) ||
         curl_easy_setopt(c, CURLOPT_HEADERDATA, transfer) ||
         curl_easy_setopt(c, CURLOPT_WRITEDATA, transfer) ||
@@ -179,8 +201,10 @@ static int perform(Transfer *transfer, const char *range) {
         curl_easy_setopt(c, CURLOPT_HTTPGET, range ? 1L : 0L) ||
         curl_easy_setopt(c, CURLOPT_HTTPHEADER, object.headers) ||
         curl_easy_setopt(c, CURLOPT_RANGE, range)) return -EIO;
-    CURLcode result = curl_easy_perform(c);
-    (void)curl_easy_setopt(c, CURLOPT_ERRORBUFFER, NULL);
+    return 0;
+}
+
+static int verify_transfer(const Transfer *transfer, CURLcode result, bool range, const char *failure) {
     if (transfer->status == 412) return -ESTALE;
     if (transfer->status == 403) return -EACCES;
     if (transfer->status == 404) return -ENOENT;
@@ -194,6 +218,17 @@ static int perform(Transfer *transfer, const char *range) {
                   strcmp(transfer->content_range, transfer->expected_range) ||
                   transfer->used != transfer->size)) return -EPROTO;
     return result == CURLE_OK ? 0 : -EIO;
+}
+
+static int perform(Transfer *transfer, const char *range) {
+    int error = connect_s3(&object.connection);
+    if (error) return error;
+    CURL *c = object.connection;
+    char failure[CURL_ERROR_SIZE] = {0};
+    error = prepare_transfer(c, transfer, range, failure);
+    if (!error) error = verify_transfer(transfer, curl_easy_perform(c), range != NULL, failure);
+    (void)curl_easy_setopt(c, CURLOPT_ERRORBUFFER, NULL);
+    return error;
 }
 
 int linux_s3_open(const char *name, uint64_t *size) {
@@ -227,22 +262,103 @@ int linux_s3_open(const char *name, uint64_t *size) {
     return 0;
 }
 
-int linux_s3_read(void *buffer, size_t size, uint64_t offset, bool page) {
-    if (offset > object.size || size > object.size - offset) return -EINVAL;
-    if (!size) return 0;
-    char range[64];
-    Transfer get = {.body = buffer, .size = size};
+static void init_range(Transfer *get, char range[64], void *buffer, size_t size, uint64_t offset) {
+    *get = (Transfer){.body = buffer, .size = size};
     uint64_t end = offset + size - 1;
-    snprintf(range, sizeof(range), "%" PRIu64 "-%" PRIu64, offset, end);
-    snprintf(get.expected_range, sizeof(get.expected_range), "bytes %s/%" PRIu64, range, object.size);
-    int error = perform(&get, range);
-    if (!error && object.stats) {
+    snprintf(range, 64, "%" PRIu64 "-%" PRIu64, offset, end);
+    snprintf(get->expected_range, sizeof(get->expected_range), "bytes %s/%" PRIu64, range, object.size);
+}
+
+static void count_range(size_t size, bool page) {
+    if (object.stats) {
         atomic_fetch_add_explicit(page ? &object.stats->page_requests : &object.stats->metadata_requests,
                                   1, memory_order_relaxed);
         atomic_fetch_add_explicit(page ? &object.stats->page_bytes : &object.stats->metadata_bytes,
                                   size, memory_order_relaxed);
     }
+}
+
+int linux_s3_read(void *buffer, size_t size, uint64_t offset, bool page) {
+    if (offset > object.size || size > object.size - offset) return -EINVAL;
+    if (!size) return 0;
+    char range[64];
+    Transfer get;
+    init_range(&get, range, buffer, size, offset);
+    int error = perform(&get, range);
+    if (!error) count_range(size, page);
     return error;
+}
+
+LinuxS3Ranges *linux_s3_ranges_open(void) {
+    LinuxS3Ranges *ranges = calloc(1, sizeof(*ranges));
+    if (!ranges) return NULL;
+    ranges->pool = curl_multi_init();
+    if (!ranges->pool ||
+        curl_multi_setopt(ranges->pool, CURLMOPT_MAX_TOTAL_CONNECTIONS, (long)LINUX_S3_PAGE_RANGES)) {
+        linux_s3_ranges_close(ranges);
+        return NULL;
+    }
+    return ranges;
+}
+
+void linux_s3_ranges_close(LinuxS3Ranges *ranges) {
+    for (unsigned i = 0; i < LINUX_S3_PAGE_RANGES; ++i) {
+        PageTransfer *slot = &ranges->slot[i];
+        if (slot->active) (void)curl_multi_remove_handle(ranges->pool, slot->connection);
+        if (slot->connection) curl_easy_cleanup(slot->connection);
+    }
+    if (ranges->pool) curl_multi_cleanup(ranges->pool);
+    free(ranges);
+}
+
+int linux_s3_ranges_start(LinuxS3Ranges *ranges, unsigned index, void *buffer, size_t size, uint64_t offset) {
+    PageTransfer *slot = &ranges->slot[index];
+    if (slot->active || !size || offset > object.size || size > object.size - offset) return -EINVAL;
+    int error = connect_s3(&slot->connection);
+    if (error) return error;
+    init_range(&slot->transfer, slot->range, buffer, size, offset);
+    slot->transfer.page = true;
+    slot->failure[0] = 0;
+    error = prepare_transfer(slot->connection, &slot->transfer, slot->range, slot->failure);
+    if (error) return error;
+    if (curl_easy_setopt(slot->connection, CURLOPT_PRIVATE, slot) ||
+        curl_multi_add_handle(ranges->pool, slot->connection)) return -EIO;
+    slot->active = true;
+    ++ranges->active;
+    if (object.live) {
+        atomic_fetch_add_explicit(&object.live->page_submitted, 1, memory_order_relaxed);
+        uint64_t peak = atomic_load_explicit(&object.live->worker_peak, memory_order_relaxed);
+        while (peak < ranges->active &&
+               !atomic_compare_exchange_weak_explicit(&object.live->worker_peak, &peak, ranges->active,
+                                                      memory_order_relaxed, memory_order_relaxed)) {}
+    }
+    return 0;
+}
+
+int linux_s3_ranges_progress(LinuxS3Ranges *ranges, unsigned *completed) {
+    *completed = 0;
+    int running, remaining;
+    if (curl_multi_perform(ranges->pool, &running)) return -EIO;
+    CURLMsg *message;
+    while ((message = curl_multi_info_read(ranges->pool, &remaining))) {
+        if (message->msg != CURLMSG_DONE) continue;
+        char *private_data;
+        if (curl_easy_getinfo(message->easy_handle, CURLINFO_PRIVATE, &private_data)) return -EIO;
+        PageTransfer *slot = (PageTransfer *)private_data;
+        int error = verify_transfer(&slot->transfer, message->data.result, true, slot->failure);
+        if (curl_multi_remove_handle(ranges->pool, slot->connection)) return -EIO;
+        slot->active = false;
+        --ranges->active;
+        if (error) return error;
+        count_range(slot->transfer.size, true);
+        *completed |= 1u << (slot - ranges->slot);
+    }
+    return 0;
+}
+
+int linux_s3_ranges_wait(LinuxS3Ranges *ranges, int fd) {
+    struct curl_waitfd fault = {.fd = fd, .events = CURL_WAIT_POLLIN};
+    return curl_multi_poll(ranges->pool, &fault, 1, 1000, NULL) ? -EIO : 0;
 }
 
 void linux_s3_disconnect(void) {

@@ -748,6 +748,14 @@ int linux_session_load_worker(unsigned index, uintptr_t *arena, LinuxMemory *mem
     }
     *detail = "guest private and shared mappings";
     uint64_t previous_end = 0;
+    if (image_remote) {
+        // Capture writes each worker's private payload before its records,
+        // after all bytes of the preceding worker. The workers may finish in
+        // an order different from the process directory.
+        for (unsigned i = 0; i < h->workers; ++i)
+            if (h->worker[i].end <= worker->first && h->worker[i].end > previous_end)
+                previous_end = h->worker[i].end;
+    }
     for (uint32_t i = 0; i < process.regions; ++i) {
         DiskRegion region;
         error = read_worker_metadata(index, &region, sizeof(region), cursor);

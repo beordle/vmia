@@ -2,32 +2,50 @@
 #include "checkpoint_s3.h"
 
 #ifdef VMIA_S3
+#include "session.h"
 #include "../core/mm.h"
 
 #include <fcntl.h>
 #include <linux/userfaultfd.h>
-#include <poll.h>
 #include <pthread.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
 enum { S3_PAGE_WINDOW = 128 * 1024 };
+enum { PAGE_EMPTY, PAGE_FETCHING, PAGE_READY };
 
 typedef struct {
     uint64_t start, length, offset, last_fault;
+    size_t first_page;
+    int direction;
+    unsigned run;
 } RemoteRegion;
+
+typedef struct {
+    RemoteRegion *region;
+    uint64_t address;
+    size_t index;
+    int direction;
+    bool lookahead;
+} PageFault;
+
+typedef struct { size_t first, count; } PageRange;
 
 static struct {
     int fd;
     size_t page;
     unsigned count, capacity;
     RemoteRegion *regions;
-    unsigned char *buffer;
-    size_t window_capacity, window_length;
-    uint64_t window_start;
+    size_t pages;
+    unsigned char *cache, *state;
+    LinuxS3Ranges *ranges;
+    PageFault pending[LINUX_SESSION_THREADS];
+    unsigned pending_count;
+    PageRange active[LINUX_S3_PAGE_RANGES];
     void (*fail)(int);
 } pager = {.fd = -1};
 
@@ -83,7 +101,14 @@ int linux_s3_pager_map(LinuxMemory *memory, GuestRegion region, uint64_t offset)
     };
     if (ioctl(pager.fd, UFFDIO_REGISTER, &registration)) return -errno;
     if (!(registration.ioctls & (UINT64_C(1) << _UFFDIO_COPY))) return -ENOTSUP;
-    pager.regions[pager.count++] = (RemoteRegion){.start = start, .length = region.size, .offset = offset};
+    RemoteRegion *last = pager.count ? &pager.regions[pager.count - 1] : NULL;
+    // Adjacent private mappings with adjacent snapshot data can share a read.
+    if (last && start == last->start + last->length && offset == last->offset + last->length)
+        last->length += region.size;
+    else
+        pager.regions[pager.count++] = (RemoteRegion){.start = start, .length = region.size,
+                                                     .offset = offset, .first_page = pager.pages};
+    pager.pages += region.size / pager.page;
     return 0;
 }
 
@@ -99,48 +124,33 @@ static RemoteRegion *find_region(uint64_t address) {
     return NULL;
 }
 
-static int read_page(RemoteRegion *region, uint64_t address, uintptr_t *source) {
-    size_t page = pager.page;
-    uint64_t prior = region->last_fault;
+static int enqueue_fault(uint64_t address) {
+    address &= ~((uint64_t)pager.page - 1);
+    for (unsigned i = 0; i < pager.pending_count; ++i)
+        if (pager.pending[i].address == address) return 0;
+    if (pager.pending_count == LINUX_SESSION_THREADS) return -ENOSPC;
+    RemoteRegion *region = find_region(address);
+    if (!region) return -EFAULT;
+    int direction = 0;
+    if (region->last_fault) {
+        if (address == region->last_fault + pager.page) direction = 1;
+        else if (address + pager.page == region->last_fault) direction = -1;
+    }
+    if (direction != region->direction || !direction) region->run = direction ? 2 : 1;
+    else if (region->run < 4) ++region->run;
+    region->direction = direction;
     region->last_fault = address;
-    if (address >= pager.window_start && address - pager.window_start < pager.window_length) {
-        *source = (uintptr_t)(pager.buffer + (address - pager.window_start));
-        return 0;
-    }
-
-    uint64_t start = address;
-    size_t length = page;
-    if (prior && address == prior + page) {
-        uint64_t available = region->length - (address - region->start);
-        length = available < pager.window_capacity ? (size_t)available : pager.window_capacity;
-    } else if (prior && address + page == prior) {
-        uint64_t available = (address - region->start) + page;
-        length = available < pager.window_capacity ? (size_t)available : pager.window_capacity;
-        start = address - (length - page);
-    }
-
-    // Keep the window across unrelated single-page faults. Pages in the window
-    // are copied into guest memory only when the guest actually faults on them.
-    unsigned char *buffer = length > page ? pager.buffer : pager.buffer + pager.window_capacity;
-    int error = linux_s3_read(buffer, length, region->offset + (start - region->start), true);
-    if (error) return error;
-    if (length > page) {
-        pager.window_start = start;
-        pager.window_length = length;
-    }
-    *source = (uintptr_t)(buffer + (address - start));
+    pager.pending[pager.pending_count++] = (PageFault){
+        region, address, region->first_page + (address - region->start) / pager.page,
+        direction, region->run >= 4,
+    };
     return 0;
 }
 
-static int resolve_page(uint64_t address) {
-    address &= ~((uint64_t)pager.page - 1);
-    RemoteRegion *region = find_region(address);
-    if (!region) return -EFAULT;
-    uintptr_t source;
-    int error = read_page(region, address, &source);
-    if (error) return error;
+static int resolve_page(const PageFault *fault) {
     struct uffdio_copy copy = {
-        .src = source, .dst = address, .len = pager.page,
+        .src = (uintptr_t)(pager.cache + fault->index * pager.page),
+        .dst = fault->address, .len = pager.page,
     };
     for (;;) {
         if (!ioctl(pager.fd, UFFDIO_COPY, &copy)) return 0;
@@ -151,22 +161,109 @@ static int resolve_page(uint64_t address) {
     }
 }
 
+static int receive_faults(void) {
+    for (;;) {
+        struct uffd_msg event;
+        ssize_t size = read(pager.fd, &event, sizeof(event));
+        if (size < 0 && errno == EINTR) continue;
+        if (size < 0 && errno == EAGAIN) return 0;
+        if (size != sizeof(event) || event.event != UFFD_EVENT_PAGEFAULT) return -EIO;
+        int error = enqueue_fault(event.arg.pagefault.address);
+        if (error) return error;
+    }
+}
+
+static PageRange plan_range(const RemoteRegion *region, size_t page, int direction) {
+    size_t start = region->first_page, end = start + region->length / pager.page;
+    if (page < start || page >= end || pager.state[page] != PAGE_EMPTY) return (PageRange){0};
+    PageRange range = {page, 1};
+    size_t limit = S3_PAGE_WINDOW / pager.page;
+    while (direction > 0 && range.count < limit && page + range.count < end &&
+           pager.state[page + range.count] == PAGE_EMPTY) ++range.count;
+    while (direction < 0 && range.count < limit && range.first > start &&
+           pager.state[range.first - 1] == PAGE_EMPTY) {
+        --range.first;
+        ++range.count;
+    }
+    return range;
+}
+
+static int start_range(unsigned slot, const RemoteRegion *region, PageRange range) {
+    size_t length = range.count * pager.page;
+    uint64_t offset = region->offset + (range.first - region->first_page) * pager.page;
+    int error = linux_s3_ranges_start(pager.ranges, slot, pager.cache + range.first * pager.page, length, offset);
+    if (error) return error;
+    // The cache is indexed by each private payload's unique snapshot offset.
+    // Both in-flight and completed pages stay out of later overlapping ranges.
+    memset(pager.state + range.first, PAGE_FETCHING, range.count);
+    pager.active[slot] = range;
+    return 0;
+}
+
+static unsigned available_slots(void) {
+    unsigned slots = 0;
+    for (unsigned i = 0; i < LINUX_S3_PAGE_RANGES; ++i)
+        if (!pager.active[i].count) slots |= 1u << i;
+    return slots;
+}
+
+static int schedule_faults(bool *started) {
+    unsigned slots = available_slots();
+    PageFault ahead = {0};
+    PageRange last = {0};
+    for (unsigned i = 0; i < pager.pending_count;) {
+        const PageFault *fault = &pager.pending[i];
+        if (pager.state[fault->index] == PAGE_READY) {
+            int error = resolve_page(fault);
+            if (error) return error;
+            pager.pending[i] = pager.pending[--pager.pending_count];
+            continue;
+        }
+        if (pager.state[fault->index] == PAGE_EMPTY && slots) {
+            unsigned slot = (unsigned)__builtin_ctz(slots);
+            PageRange range = plan_range(fault->region, fault->index, fault->direction);
+            int error = start_range(slot, fault->region, range);
+            if (error) return error;
+            slots &= ~(1u << slot);
+            *started = true;
+            if (fault->lookahead) {
+                ahead = *fault;
+                last = range;
+            }
+        }
+        ++i;
+    }
+    // Leave one slot for a new demand fault while the read-ahead runs.
+    while (ahead.lookahead && (slots & (slots - 1))) {
+        size_t next = ahead.direction > 0 ? last.first + last.count : last.first - 1;
+        last = plan_range(ahead.region, next, ahead.direction);
+        if (!last.count) break;
+        unsigned slot = (unsigned)__builtin_ctz(slots);
+        int error = start_range(slot, ahead.region, last);
+        if (error) return error;
+        slots &= ~(1u << slot);
+    }
+    return 0;
+}
+
 static void *serve_pages(void *unused) {
     (void)unused;
     (void)pthread_setname_np(pthread_self(), "vmia-s3-pager");
-    struct pollfd ready = {.fd = pager.fd, .events = POLLIN};
     for (;;) {
-        int available = poll(&ready, 1, -1);
-        if (available < 0 && errno == EINTR) continue;
-        if (available < 0 || !(ready.revents & POLLIN)) {
-            pager.fail(available < 0 ? -errno : -EIO);
-            return NULL;
+        unsigned completed;
+        int error = linux_s3_ranges_progress(pager.ranges, &completed);
+        if (!error) {
+            for (unsigned i = 0; i < LINUX_S3_PAGE_RANGES; ++i) {
+                if (!(completed & (1u << i))) continue;
+                PageRange range = pager.active[i];
+                memset(pager.state + range.first, PAGE_READY, range.count);
+                pager.active[i] = (PageRange){0};
+            }
+            error = receive_faults();
         }
-        struct uffd_msg event;
-        ssize_t size = read(pager.fd, &event, sizeof(event));
-        if (size < 0 && (errno == EINTR || errno == EAGAIN)) continue;
-        int error = size == sizeof(event) && event.event == UFFD_EVENT_PAGEFAULT ?
-            resolve_page(event.arg.pagefault.address) : -EIO;
+        bool started = false;
+        if (!error) error = schedule_faults(&started);
+        if (!error && !started) error = linux_s3_ranges_wait(pager.ranges, pager.fd);
         if (error) {
             pager.fail(error);
             return NULL;
@@ -176,18 +273,22 @@ static void *serve_pages(void *unused) {
 
 int linux_s3_pager_start(void (*on_error)(int)) {
     if (!pager.count) return 0;
-    pager.window_capacity = pager.page < S3_PAGE_WINDOW ? S3_PAGE_WINDOW : pager.page;
-    size_t buffer_size = pager.window_capacity + pager.page;
-    pager.buffer = mmap(NULL, buffer_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (pager.buffer == MAP_FAILED) return -errno;
+    size_t size = pager.pages * pager.page;
+    pager.cache = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (pager.cache == MAP_FAILED) return -errno;
+    pager.state = calloc(pager.pages, 1);
+    pager.ranges = pager.state ? linux_s3_ranges_open() : NULL;
+    int error = ENOMEM;
     pager.fail = on_error;
     pthread_t thread;
-    int error = pthread_create(&thread, NULL, serve_pages, NULL);
-    if (error) {
-        munmap(pager.buffer, buffer_size);
-        return -error;
+    if (pager.ranges) error = pthread_create(&thread, NULL, serve_pages, NULL);
+    if (!error) {
+        (void)pthread_detach(thread);
+        return 0;
     }
-    (void)pthread_detach(thread);
-    return 0;
+    if (pager.ranges) linux_s3_ranges_close(pager.ranges);
+    free(pager.state);
+    munmap(pager.cache, size);
+    return -error;
 }
 #endif
