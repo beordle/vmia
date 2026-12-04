@@ -14,9 +14,10 @@
 
 /* Local little-endian format tied to an ISA, page size and bundle.
  * V2 puts the descriptors before a page-aligned run of region contents.
- * V1 interleaved descriptors and contents and can still be read eagerly. */
+ * V1 interleaved descriptors and contents and can still be read eagerly.
+ * V3 extends the V2 header with an MPX register record. */
 static const char checkpoint_magic[8] = {'V', 'M', 'I', 'A', 'C', 'K', 'P', 'T'};
-enum { CHECKPOINT_V1 = 1, CHECKPOINT_VERSION = 2 };
+enum { CHECKPOINT_V1 = 1, CHECKPOINT_ALIGNED = 2, CHECKPOINT_MPX = 3 };
 
 typedef struct {
     char magic[8];
@@ -31,8 +32,12 @@ typedef struct {
     uint32_t permissions, reserved;
 } CheckpointRegion;
 
-static uint64_t payload_start(uint32_t count, size_t page) {
-    uint64_t end = sizeof(CheckpointHeader) + (uint64_t)count * sizeof(CheckpointRegion);
+static size_t header_size(uint32_t version) {
+    return version == CHECKPOINT_MPX ? sizeof(CheckpointHeader) : offsetof(CheckpointHeader, state.mpx);
+}
+
+static uint64_t payload_start(uint32_t version, uint32_t count, size_t page) {
+    uint64_t end = header_size(version) + (uint64_t)count * sizeof(CheckpointRegion);
     return (end + page - 1) & ~(uint64_t)(page - 1);
 }
 
@@ -91,7 +96,8 @@ int linux_checkpoint_save(const char *path, GuestMachine machine, const LinuxBun
     for (size_t i = 0; i < guest->region_count; ++i) {
         if (guest->regions[i].flags != GUEST_MAP_ANONYMOUS) return -ENOTSUP;
     }
-    CheckpointHeader header = {.version = CHECKPOINT_VERSION, .machine = machine,
+    uint32_t version = linux_registers_has_mpx(&state->registers) ? CHECKPOINT_MPX : CHECKPOINT_ALIGNED;
+    CheckpointHeader header = {.version = version, .machine = machine,
         .page_size = (uint32_t)guest->page_size, .region_count = (uint32_t)guest->region_count,
         .bundle = *bundle, .arena = arena, .image_base = memory->base, .brk = memory->brk, .state = *state};
     memcpy(header.magic, checkpoint_magic, sizeof(header.magic));
@@ -106,9 +112,10 @@ int linux_checkpoint_save(const char *path, GuestMachine machine, const LinuxBun
     int fd = mkstemp(temporary);
     if (fd < 0) return -errno;
     int error = fchmod(fd, S_IRUSR | S_IWUSR) ? -errno : 0;
-    if (!error) error = write_all(fd, &header, sizeof(header));
+    if (!error) error = write_all(fd, &header, header_size(version));
     for (size_t i = 0; !error && i < guest->region_count; ++i) error = write_region_record(fd, &guest->regions[i]);
-    if (!error && lseek(fd, (off_t)payload_start(header.region_count, guest->page_size), SEEK_SET) < 0) error = -errno;
+    if (!error && lseek(fd, (off_t)payload_start(version, header.region_count, guest->page_size), SEEK_SET) < 0)
+        error = -errno;
     for (size_t i = 0; !error && i < guest->region_count; ++i) error = save_region(fd, &guest->regions[i]);
     if (!error && fsync(fd)) error = -errno;
     if (close(fd) && !error) error = -errno;
@@ -120,7 +127,7 @@ int linux_checkpoint_save(const char *path, GuestMachine machine, const LinuxBun
 static int validate_header(const CheckpointHeader *h, GuestMachine machine,
                            const LinuxBundleIdentity *bundle, size_t page) {
     if (memcmp(h->magic, checkpoint_magic, sizeof(h->magic)) ||
-        (h->version != CHECKPOINT_V1 && h->version != CHECKPOINT_VERSION) ||
+        h->version < CHECKPOINT_V1 || h->version > CHECKPOINT_MPX ||
         h->machine != (uint32_t)machine || h->page_size != page ||
         memcmp(&h->bundle, bundle, sizeof(*bundle))) return -EINVAL;
     if (!h->arena || (h->arena & (LINUX_GUEST_ARENA_SIZE - 1)) || h->arena > UINTPTR_MAX - LINUX_GUEST_ARENA_SIZE ||
@@ -151,8 +158,9 @@ static int load_regions(int fd, const CheckpointHeader *header, uint64_t length,
     uint64_t previous_end = memory->base + memory->guest.page_size;
     uint64_t alignment = memory->guest.page_size - 1;
     bool legacy = header->version == CHECKPOINT_V1;
-    uint64_t descriptor = sizeof(*header);
-    uint64_t data = legacy ? descriptor : payload_start(header->region_count, memory->guest.page_size);
+    uint64_t descriptor = header_size(header->version);
+    uint64_t data = legacy ? descriptor :
+        payload_start(header->version, header->region_count, memory->guest.page_size);
     if (data > length) return -EINVAL;
     for (uint32_t i = 0; i < header->region_count; ++i) {
         CheckpointRegion r;
@@ -185,13 +193,22 @@ int linux_checkpoint_load(const char *path, GuestMachine machine, const LinuxBun
     int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0) return -errno;
     struct stat file;
-    CheckpointHeader h;
+    CheckpointHeader h = {0};
     int error = fstat(fd, &file) ? -errno : 0;
-    if (!error && (!S_ISREG(file.st_mode) || file.st_size < (off_t)sizeof(h) ||
-        (uint64_t)file.st_size > payload_start(LINUX_GUEST_IMAGE_SIZE / page, page) + LINUX_GUEST_IMAGE_SIZE))
+    size_t legacy_header = header_size(CHECKPOINT_V1);
+    if (!error && (!S_ISREG(file.st_mode) || file.st_size < (off_t)legacy_header ||
+        (uint64_t)file.st_size > payload_start(CHECKPOINT_MPX, LINUX_GUEST_IMAGE_SIZE / page, page) +
+            LINUX_GUEST_IMAGE_SIZE))
         error = -EINVAL;
-    if (!error) error = read_at(fd, &h, sizeof(h), 0);
+    if (!error) error = read_at(fd, &h, legacy_header, 0);
     if (!error) error = validate_header(&h, machine, bundle, page);
+    if (!error && linux_registers_has_mpx(&h.state.registers)) {
+        if (h.version != CHECKPOINT_MPX) error = -EINVAL;
+        else {
+            error = linux_registers_require_mpx();
+            if (!error) error = read_at(fd, &h.state.mpx, sizeof(h.state.mpx), legacy_header);
+        }
+    } else if (!error && h.version == CHECKPOINT_MPX) error = -EINVAL;
     if (!error) error = linux_memory_reserve_at(h.arena);
     if (!error) {
         LinuxMemory candidate;
@@ -200,7 +217,7 @@ int linux_checkpoint_load(const char *path, GuestMachine machine, const LinuxBun
         // A noexec snapshot mount cannot supply executable VMAs, including
         // regions which the guest will make executable later with mprotect.
         struct statvfs fs;
-        bool lazy = !eager && h.version == CHECKPOINT_VERSION && !fstatvfs(fd, &fs) && !(fs.f_flag & ST_NOEXEC);
+        bool lazy = !eager && h.version >= CHECKPOINT_ALIGNED && !fstatvfs(fd, &fs) && !(fs.f_flag & ST_NOEXEC);
         error = load_regions(fd, &h, (uint64_t)file.st_size, lazy, &candidate);
         if (!error && !valid_register_addresses(&candidate.guest, &h.state.registers)) error = -EINVAL;
         if (error) {

@@ -157,12 +157,13 @@ def check(template, fixture, directory, mpx=False):
     assert not list(directory.glob('*.tmp.*'))
 
     if mpx:
-        rejected = directory / 'mpx'
-        errors = checkpoint(vmia, rejected, env, 'mpx', b'register state:')
-        assert b'not supported' in errors.lower() and not rejected.exists(), errors
-        assert not list(directory.glob('*.tmp.*'))
-        print(errors.decode().strip())
-        print('Linux session checkpoint: non-default MPX rejected, original workers resumed, temporary image removed')
+        mpx_snapshot = directory / 'mpx'
+        mpx_workers = checkpoint(vmia, mpx_snapshot, env, 'mpx')
+        data = mpx_snapshot.read_bytes()
+        assert [WORKER.unpack_from(data, DIRECTORY.size + i * WORKER.size)[-1] for i in range(2)] == [0, 1]
+        check_restore(vmia, mpx_snapshot, env, mpx_workers)
+        check_restore(vmia, mpx_snapshot, env, mpx_workers)
+        print('Linux session checkpoint: all non-default BNDREGS and BNDCSR values restored exactly')
 
     damaged = directory / 'bad-worker'
     data = bytearray(snapshot.read_bytes())
@@ -180,8 +181,28 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('template', type=Path)
     parser.add_argument('--fixture', type=Path)
-    parser.add_argument('--mpx', action='store_true', help='also test rollback of non-default MPX on x86-64')
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument('--mpx', action='store_true', help='also save and restore non-default MPX on x86-64')
+    modes.add_argument('--mpx-unavailable', choices=('cpu', 'kernel'), help='check a saved MPX session on an unsupported host')
+    parser.add_argument('--state-dir', type=Path, help='keep the test bundle and snapshots for a second boot')
     args = parser.parse_args()
+    if args.mpx_unavailable:
+        if not args.state_dir:
+            parser.error('--mpx-unavailable requires --state-dir from an earlier --mpx run')
+        directory = args.state_dir.resolve()
+        reason = (b'target CPU lacks MPX support' if args.mpx_unavailable == 'cpu' else
+                  b'target kernel has not enabled MPX XSAVE state')
+        env = dict(os.environ, VMIA_HOME=str(directory / 'state'), ELFRUN_TRACE='all')
+        output, errors = run([args.template.resolve(), 'restore', '--session', directory / 'mpx'], env, code=125)
+        assert not output and b'[trace:' not in errors and reason in errors, (output, errors)
+        print(errors.decode().strip())
+        return
+    if args.state_dir:
+        if not args.fixture:
+            parser.error('--state-dir requires --fixture')
+        args.state_dir.mkdir(parents=True, exist_ok=True)
+        check(args.template.resolve(), args.fixture.resolve(), args.state_dir.resolve(), args.mpx)
+        return
     with tempfile.TemporaryDirectory(prefix='vmia-session-') as root:
         directory = Path(root)
         fixture = args.fixture or directory / 'session-guest'

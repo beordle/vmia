@@ -25,6 +25,7 @@ typedef struct {
     uint32_t tid;
     uint32_t reserved;
     LinuxSessionWait wait;
+    LinuxMpxState mpx;
 } LinuxSessionThread;
 
 typedef struct {
@@ -36,7 +37,7 @@ typedef struct {
 
 typedef struct {
     uint64_t first, end;
-    uint32_t pid, parent, threads, reserved;
+    uint32_t pid, parent, threads, flags;
 } LinuxSessionWorker;
 
 typedef struct {

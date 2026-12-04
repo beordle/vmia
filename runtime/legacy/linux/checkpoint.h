@@ -14,6 +14,7 @@ typedef struct {
     char state_path[KERNEL_VFS_PATH_MAX];
     char exe_path[KERNEL_VFS_PATH_MAX];
     char cmdline[sizeof(((KernelVfs *)0)->cmdline)];
+    LinuxMpxState mpx;
 } LinuxCheckpointState;
 
 int linux_checkpoint_save(const char *path, GuestMachine machine, const LinuxBundleIdentity *bundle,

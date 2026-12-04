@@ -2,6 +2,7 @@
 #include "registers.h"
 
 #include <errno.h>
+#include <stdio.h>
 #include <string.h>
 
 #if defined(__aarch64__)
@@ -45,7 +46,11 @@ static size_t fpsimd_offset(const mcontext_t *frame) {
     return sizeof(frame->__reserved);
 }
 
-int linux_registers_capture(LinuxGuestRegisters *guest, const ucontext_t *frame, uint64_t tls) {
+bool linux_registers_has_mpx(const LinuxGuestRegisters *guest) { (void)guest; return false; }
+int linux_registers_require_mpx(void) { return -ENOTSUP; }
+
+int linux_registers_capture(LinuxGuestRegisters *guest, LinuxMpxState *mpx, const ucontext_t *frame, uint64_t tls) {
+    (void)mpx;
     const mcontext_t *regs = &frame->uc_mcontext;
     size_t offset = fpsimd_offset(regs);
     if (offset == sizeof(regs->__reserved)) return -ENOTSUP;
@@ -62,7 +67,8 @@ int linux_registers_capture(LinuxGuestRegisters *guest, const ucontext_t *frame,
     return 0;
 }
 
-int linux_registers_resume(const LinuxGuestRegisters *guest, ucontext_t *frame) {
+int linux_registers_resume(const LinuxGuestRegisters *guest, const LinuxMpxState *mpx, ucontext_t *frame) {
+    (void)mpx;
     mcontext_t *regs = &frame->uc_mcontext;
     size_t offset = fpsimd_offset(regs);
     if (offset == sizeof(regs->__reserved)) return -ENOTSUP;
@@ -82,11 +88,11 @@ uint64_t linux_registers_sp(const LinuxGuestRegisters *guest) { return guest->sp
 
 int linux_registers_clone(ucontext_t *child, const ucontext_t *parent, uint64_t stack) {
     LinuxGuestRegisters registers;
-    int error = linux_registers_capture(&registers, parent, 0);
+    int error = linux_registers_capture(&registers, NULL, parent, 0);
     if (error) return error;
     registers.x[0] = 0;
     registers.sp = stack;
-    return linux_registers_resume(&registers, child);
+    return linux_registers_resume(&registers, NULL, child);
 }
 
 #elif defined(__x86_64__)
@@ -134,29 +140,51 @@ static unsigned xsave_offset(const unsigned char *fp, uint32_t frame_size, unsig
     return offset;
 }
 
-static int xsave_initial_mpx(const unsigned char *fp, uint32_t frame_size, unsigned index) {
-    // Four 128-bit bounds registers, or the two 64-bit config/status registers.
-    // MPX initializes these to zero. The rest of the BNDCSR area is reserved.
-    const unsigned char initial[64] = {0};
-    size_t size = index == XSAVE_BNDREGS_INDEX ? sizeof(initial) : 16;
-    unsigned offset = xsave_offset(fp, frame_size, index, size);
-    return offset && !memcmp(fp + offset, initial, size);
+bool linux_registers_has_mpx(const LinuxGuestRegisters *guest) {
+    return (guest->fp_features & (bndregs_feature | bndcsr_feature)) != 0;
 }
 
-int linux_registers_capture(LinuxGuestRegisters *guest, const ucontext_t *frame, uint64_t tls) {
+int linux_registers_require_mpx(void) {
+    unsigned a, b, c, d;
+    if (!__get_cpuid_count(7, 0, &a, &b, &c, &d) || !(b & (1u << 14))) {
+        fputs("vmia: restore MPX registers: target CPU lacks MPX support\n", stderr);
+        return -ENOTSUP;
+    }
+    if (__get_cpuid(1, &a, &b, &c, &d) && (c & bit_OSXSAVE)) {
+        __asm__ volatile("xgetbv" : "=a"(a), "=d"(d) : "c"(0));
+        if ((a & (bndregs_feature | bndcsr_feature)) == (bndregs_feature | bndcsr_feature)) return 0;
+    }
+    fputs("vmia: restore MPX registers: target kernel has not enabled MPX XSAVE state\n", stderr);
+    return -ENOTSUP;
+}
+
+static int capture_mpx(uint64_t *features, const unsigned char *fp, uint32_t frame_size,
+                       unsigned index, void *state, size_t size) {
+    uint64_t flag = UINT64_C(1) << index;
+    if (!(*features & flag)) return 0;
+    unsigned offset = xsave_offset(fp, frame_size, index, size);
+    if (!offset) return -ENOTSUP;
+    const unsigned char initial[sizeof(((LinuxMpxState *)0)->bounds)] = {0};
+    if (!memcmp(fp + offset, initial, size)) *features &= ~flag;
+    else memcpy(state, fp + offset, size);
+    return 0;
+}
+
+int linux_registers_capture(LinuxGuestRegisters *guest, LinuxMpxState *mpx, const ucontext_t *frame, uint64_t tls) {
     const mcontext_t *regs = &frame->uc_mcontext;
     const unsigned char *fp = (const unsigned char *)regs->fpregs;
     if (!fp) return -ENOTSUP;
     uint32_t frame_size = xsave_size(fp);
     guest->fp_features = fp_sse;
     if (frame_size) memcpy(&guest->fp_features, fp + XSAVE_HEADER, sizeof(guest->fp_features));
-    // Some hosts mark initialized MPX components present. Restoring with
-    // those bits clear reinitializes the components without changing the ABI.
-    if ((guest->fp_features & bndregs_feature) && xsave_initial_mpx(fp, frame_size, XSAVE_BNDREGS_INDEX))
-        guest->fp_features &= ~bndregs_feature;
-    if ((guest->fp_features & bndcsr_feature) && xsave_initial_mpx(fp, frame_size, XSAVE_BNDCSR_INDEX))
-        guest->fp_features &= ~bndcsr_feature;
-    if (guest->fp_features & ~(fp_sse | ymm_feature | pkru_feature)) return -ENOTSUP;
+    if (guest->fp_features & ~(fp_sse | ymm_feature | bndregs_feature | bndcsr_feature | pkru_feature))
+        return -ENOTSUP;
+    *mpx = (LinuxMpxState){0};
+    // Hosts may mark initial components present. Zero components need no disk record.
+    if (capture_mpx(&guest->fp_features, fp, frame_size, XSAVE_BNDREGS_INDEX,
+                    mpx->bounds, sizeof(mpx->bounds)) ||
+        capture_mpx(&guest->fp_features, fp, frame_size, XSAVE_BNDCSR_INDEX,
+                    mpx->csr, sizeof(mpx->csr))) return -ENOTSUP;
     if (guest->fp_features & ymm_feature) {
         unsigned offset = xsave_offset(fp, frame_size, XSAVE_YMM_INDEX, sizeof(guest->ymm_high));
         if (!offset) return -ENOTSUP;
@@ -175,10 +203,11 @@ int linux_registers_capture(LinuxGuestRegisters *guest, const ucontext_t *frame,
     return 0;
 }
 
-int linux_registers_resume(const LinuxGuestRegisters *guest, ucontext_t *frame) {
+int linux_registers_resume(const LinuxGuestRegisters *guest, const LinuxMpxState *mpx, ucontext_t *frame) {
     mcontext_t *regs = &frame->uc_mcontext;
     unsigned char *fp = (unsigned char *)regs->fpregs;
-    if (!fp || guest->fp_features & ~(fp_sse | ymm_feature | pkru_feature)) return -ENOTSUP;
+    if (!fp || guest->fp_features & ~(fp_sse | ymm_feature | bndregs_feature | bndcsr_feature | pkru_feature))
+        return -ENOTSUP;
     uint32_t frame_size = xsave_size(fp);
     if (frame_size) {
         if (guest->fp_features & ymm_feature) {
@@ -190,6 +219,16 @@ int linux_registers_resume(const LinuxGuestRegisters *guest, ucontext_t *frame) 
             unsigned offset = xsave_offset(fp, frame_size, XSAVE_PKRU_INDEX, sizeof(guest->pkru));
             if (!offset) return -ENOTSUP;
             memcpy(fp + offset, &guest->pkru, sizeof(guest->pkru));
+        }
+        if (guest->fp_features & bndregs_feature) {
+            unsigned offset = xsave_offset(fp, frame_size, XSAVE_BNDREGS_INDEX, sizeof(mpx->bounds));
+            if (!offset) return -ENOTSUP;
+            memcpy(fp + offset, mpx->bounds, sizeof(mpx->bounds));
+        }
+        if (guest->fp_features & bndcsr_feature) {
+            unsigned offset = xsave_offset(fp, frame_size, XSAVE_BNDCSR_INDEX, sizeof(mpx->csr));
+            if (!offset) return -ENOTSUP;
+            memcpy(fp + offset, mpx->csr, sizeof(mpx->csr));
         }
         memcpy(fp + XSAVE_HEADER, &guest->fp_features, sizeof(guest->fp_features));
     } else if (guest->fp_features != fp_sse) return -ENOTSUP;

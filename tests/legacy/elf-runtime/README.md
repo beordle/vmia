@@ -59,7 +59,9 @@ python3 tests/legacy/elf-runtime/linux_session_checkpoint.py "$LINUX_TEMPLATE" -
 
 x86-64 可用 QEMU 全系统虚拟机运行同一套断言。启用 MPX 的 CPU（如 QEMU 的 `-cpu max`）也应通过。保存时会省略处于初始值的 MPX 寄存器。若有格式无法保存的寄存器状态，保存会报错并让原会话继续。
 
-在内核启用 MPX 的 x86-64 环境中，给上面的 glibc 和 musl 命令都加上 `--mpx`。这个用例用 `XRSTOR` 设置非默认 BNDCSR，检查保存时报出寄存器错误、原 worker 恢复原有等待，并在释放原会话前确认目标和临时快照文件均不存在。原 worker 继续执行后会用 `XSAVE` 确认寄存器值仍然有效。
+在内核启用 MPX 的 x86-64 环境中，给上面的 glibc 和 musl 命令都加上 `--mpx`。用例用 `XRSTOR` 设置四个边界寄存器和两个控制、状态寄存器，恢复后用 `XSAVE` 逐字节核对。会话快照只在需要 MPX 的 worker 上追加寄存器记录。原有版本的无扩展记录仍可读。
+
+跨 CPU 或内核的验证可以给每种 libc 指定单独的 `--state-dir "$state"` 和预编译的 `--fixture`。重启同一个虚拟磁盘后，运行 `python3 tests/legacy/elf-runtime/linux_session_checkpoint.py "$state/vmia" --state-dir "$state" --mpx-unavailable cpu`。QEMU 可以用 `-cpu max,mpx=off` 验证 CPU 缺少支持，保留 `-cpu max` 并向 Linux 传入 `noxsave` 可以用 `--mpx-unavailable kernel` 验证内核禁用 XSAVE。保持 bundle 的文件身份和状态目录路径一致。
 
 ## 文件删除和重命名回归
 
