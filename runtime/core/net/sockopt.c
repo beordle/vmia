@@ -36,6 +36,11 @@ void kernel_inet_options_init(KernelInetOptions *options) {
                                    .multicast_loop = 1, .ttl = -1, .multicast_ttl = 1};
 }
 
+void kernel_inet_options_clone(KernelInetOptions *connection, const KernelInetOptions *listener) {
+    *connection = *listener;
+    connection->group_count = 0;
+}
+
 int64_t kernel_sockopt_deadline(int64_t timeout, int nonblocking) {
     if (nonblocking || timeout == KERNEL_SOCKOPT_NO_WAIT) return 0;
     if (timeout <= 0) return INT64_MAX;
@@ -293,6 +298,45 @@ static int read_request(const GuestMemory *memory, uint64_t value, uint64_t leng
     return 0;
 }
 
+// Joining (`join`) or leaving `group` on the interface of `address` or `ifindex` (any: the host
+// routes): 0 with what the host is to do in *apply, or EINVAL for a group that is not a multicast
+// address, ENODEV for an interface the guest does not have (ip_mc_join_group).
+static int membership(int join, const uint8_t group[4], const uint8_t address[4], int32_t ifindex,
+                      KernelSockApply *apply) {
+    static const uint8_t any[4];
+    if ((group[0] & 0xf0) != 0xe0) return -LINUX_EINVAL;
+    int32_t interface = !ifindex && !memcmp(address, any, 4) ? -1 : interface_of(address, ifindex);
+    if (!interface) return -LINUX_ENODEV;
+    *apply = (KernelSockApply){.what = join ? KERNEL_SOCKOPT_APPLY_IP_ADD_MEMBERSHIP
+                                            : KERNEL_SOCKOPT_APPLY_IP_DROP_MEMBERSHIP,
+                               .ifindex = interface < 0 ? 0 : interface, .strict = 1};
+    memcpy(apply->group, group, 4);
+    memcpy(apply->local, address, 4);
+    return 0;
+}
+
+// A TCP socket's membership, which only core keeps (its host socket refuses one, and it never
+// receives a datagram): EADDRINUSE for one it has, EADDRNOTAVAIL for leaving one it has not
+// (any interface, ifindex 0, matches every one), ENOBUFS past the limit (ip_mc_join_group,
+// ip_mc_leave_group).
+static int stream_group(KernelInetOptions *options, int join, KernelSockApply *apply) {
+    int32_t ifindex = apply->ifindex;
+    apply->what = KERNEL_SOCKOPT_APPLY_NONE;
+    for (unsigned index = 0; index < options->group_count; ++index) {
+        if (memcmp(options->groups[index].group, apply->group, 4)) continue;
+        if (join && options->groups[index].ifindex != ifindex) continue;
+        if (!join && ifindex && options->groups[index].ifindex != ifindex) continue;
+        if (join) return -LINUX_EADDRINUSE;
+        options->groups[index] = options->groups[--options->group_count];
+        return 0;
+    }
+    if (!join) return -LINUX_EADDRNOTAVAIL;
+    if (options->group_count == KERNEL_SOCKOPT_MAX_GROUPS) return -LINUX_ENOBUFS;
+    memcpy(options->groups[options->group_count].group, apply->group, 4);
+    options->groups[options->group_count++].ifindex = ifindex;
+    return 0;
+}
+
 static int ip_level(KernelInetOptions *options, const GuestMemory *memory, unsigned type, int reading, int option,
                     uint64_t value, uint64_t length, int64_t *result, KernelSockApply *apply) {
     int32_t number = 0;
@@ -394,21 +438,29 @@ static int ip_level(KernelInetOptions *options, const GuestMemory *memory, unsig
         int32_t ifindex = 0;
         if ((*result = read_request(memory, value, length, 8, group, address, &ifindex))) return 1;
         if ((uint32_t)length < 12) ifindex = 0;
-        if ((group[0] & 0xf0) != 0xe0) {
-            *result = -LINUX_EINVAL;
+        *result = membership(option == LINUX_IP_ADD_MEMBERSHIP, group, address, ifindex, apply);
+        return 1;
+    }
+    case LINUX_MCAST_JOIN_GROUP: case LINUX_MCAST_LEAVE_GROUP: {
+        // struct group_req: the interface's index, then the group as a struct sockaddr_storage
+        // (ip_mcast_join_leave). A TCP socket may join too: only the ip_mreqn ones refuse it.
+        if (reading) {
+            *result = -LINUX_ENOPROTOOPT;
             return 1;
         }
+        enum { GROUP_REQ = 136, GROUP = 8 };
+        uint8_t request[GROUP + 8];
         static const uint8_t any[4];
-        int32_t interface = !ifindex && !memcmp(address, any, 4) ? -1 : interface_of(address, ifindex);
-        if (!interface) {
-            *result = -LINUX_ENODEV;
-            return 1;
+        uint16_t family;
+        int32_t ifindex;
+        if ((uint32_t)length < GROUP_REQ) *result = -LINUX_EINVAL;
+        else if (guest_copy_in(memory, value, request, sizeof(request))) *result = -LINUX_EFAULT;
+        else if (memcpy(&family, request + GROUP, 2), family != LINUX_AF_INET) *result = -LINUX_EINVAL;
+        else {
+            memcpy(&ifindex, request, 4);
+            *result = membership(option == LINUX_MCAST_JOIN_GROUP, request + GROUP + 4, any, ifindex, apply);
+            if (!*result && stream) *result = stream_group(options, option == LINUX_MCAST_JOIN_GROUP, apply);
         }
-        *apply = (KernelSockApply){.what = option == LINUX_IP_ADD_MEMBERSHIP ? KERNEL_SOCKOPT_APPLY_IP_ADD_MEMBERSHIP
-                                                                             : KERNEL_SOCKOPT_APPLY_IP_DROP_MEMBERSHIP,
-                                   .ifindex = interface < 0 ? 0 : interface, .strict = 1};
-        memcpy(apply->group, group, 4);
-        memcpy(apply->local, address, 4);
         return 1;
     }
     default: return 0;

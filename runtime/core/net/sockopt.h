@@ -32,6 +32,7 @@ enum {
     // SOL_IP
     LINUX_IP_TOS = 1, LINUX_IP_TTL = 2, LINUX_IP_MULTICAST_IF = 32, LINUX_IP_MULTICAST_TTL = 33,
     LINUX_IP_MULTICAST_LOOP = 34, LINUX_IP_ADD_MEMBERSHIP = 35, LINUX_IP_DROP_MEMBERSHIP = 36,
+    LINUX_MCAST_JOIN_GROUP = 42, LINUX_MCAST_LEAVE_GROUP = 45,
     // SOL_IPV6
     LINUX_IPV6_V6ONLY = 26, LINUX_IPV6_TCLASS = 67,
 };
@@ -40,6 +41,9 @@ enum {
 // back as 0), a positive value is nanoseconds, and KERNEL_SOCKOPT_NO_WAIT is what a negative time
 // sets: a blocking call that would wait fails at once with EAGAIN.
 enum { KERNEL_SOCKOPT_NO_WAIT = -1 };
+
+// net.ipv4.igmp_max_memberships: a socket's groups at most (ENOBUFS).
+enum { KERNEL_SOCKOPT_MAX_GROUPS = 20 };
 
 // What the host socket must follow (core/socket.c, host_apply): the option, and its value as Linux
 // has it (`value`, or for the memberships and IP_MULTICAST_IF the addresses, network order).
@@ -88,10 +92,18 @@ typedef struct {
     int16_t tclass;
     uint8_t multicast_if[4];  // IP_MULTICAST_IF's address
     int32_t multicast_ifindex;
+    // The groups a TCP socket joined (MCAST_JOIN_GROUP): kept here, the host's TCP socket
+    // having none. A UDP socket's are its host socket's.
+    uint8_t group_count;
+    struct { uint8_t group[4]; int32_t ifindex; } groups[KERNEL_SOCKOPT_MAX_GROUPS];
 } KernelInetOptions;
 
 // Linux's defaults for a new internet socket.
 void kernel_inet_options_init(KernelInetOptions *options);
+
+// The options of a connection `listener` accepts (sk_clone_lock): the same, but for the groups
+// (inet_csk_clone_lock leaves them behind).
+void kernel_inet_options_clone(KernelInetOptions *connection, const KernelInetOptions *listener);
 
 // setsockopt (reading 0) or getsockopt of an internet socket, `args` the call's (fd, level,
 // option, value, length). Returns 1 when this is an option kept here, with the call's result in
