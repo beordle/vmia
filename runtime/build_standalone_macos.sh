@@ -30,9 +30,10 @@ header="$stage/embedded_runtime.h"
     printf '#endif\n'
 } >"$header"
 
-xcrun clang -std=c11 -O2 -Wall -Wextra -Werror -DVMIA_EMBED_RUNTIME -I "$stage" \
-    "$source_dir/cli/vmia.c" "$source_dir/cli/images.c" "$source_dir/cli/instances.c" \
-    "$source_dir/cli/runtime_locate.c" "$source_dir/cli/gui.c" "$source_dir/display/wayland.c" "$source_dir/display/display_cocoa.m" \
+. "$source_dir/tools/sources.sh"
+cli_sources=$(runtime_target_sources "$source_dir" darwin-cli)
+# shellcheck disable=SC2086 # one path per word; paths contain no spaces
+xcrun clang -std=c11 -O2 -Wall -Wextra -Werror -DVMIA_EMBED_RUNTIME -I "$stage" $cli_sources \
     -fobjc-arc -framework Cocoa -framework QuartzCore -framework IOSurface -o "$out_path"
 strip -x "$out_path"
 codesign --force --sign - "$out_path"

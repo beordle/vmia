@@ -23,9 +23,8 @@ platform=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 runtime=$(CDPATH= cd -- "$platform/.." && pwd)
 
 . "$runtime/tools/sources.sh"
-sections="core host-win32 abi-aarch64 arch-aarch64 windows-common windows-arm64"
-sources=$(runtime_sources "$runtime" $sections)
-cflags=$(runtime_cflags "$runtime" $sections)
+sources=$(runtime_target_sources "$runtime" win32-aarch64-worker)
+cflags=$(runtime_target_cflags "$runtime" win32-aarch64-worker)
 
 # shellcheck disable=SC2086 # one path per word; paths contain no spaces
 "$zig_bin" cc -target aarch64-windows-gnu -municode \

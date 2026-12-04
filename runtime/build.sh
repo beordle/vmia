@@ -17,17 +17,19 @@ bundle="$build_dir/ELFRuntimeWorker.app"
 mkdir -p "$bundle/Contents/MacOS"
 cp "$source_dir/macos/Info.plist" "$bundle/Contents/Info.plist"
 . "$source_dir/tools/sources.sh"
-launcher_sources=$(runtime_sources "$source_dir" core host-darwin macos-launcher)
-cli_sources=$(runtime_sources "$source_dir" host-darwin macos-cli)
-worker_sources=$(runtime_sources "$source_dir" core core-macos host-darwin abi-aarch64 arch-aarch64 macos-worker)
-host_cflags=$(runtime_cflags "$source_dir" host-darwin)
-# shellcheck disable=SC2086 # one path per word; paths contain no spaces
-xcrun clang -O2 -Wall -Wextra -Werror $host_cflags $launcher_sources -o "$build_dir/elfrun"
+# Variables first, so that a missing target stops the build (tools/sources.sh).
+launcher_sources=$(runtime_target_sources "$source_dir" darwin-launcher)
+launcher_cflags=$(runtime_target_cflags "$source_dir" darwin-launcher)
+cli_sources=$(runtime_target_sources "$source_dir" darwin-cli)
+worker_sources=$(runtime_target_sources "$source_dir" darwin-worker)
+worker_cflags=$(runtime_target_cflags "$source_dir" darwin-worker)
+# shellcheck disable=SC2086 # one path or flag per word; paths contain no spaces
+xcrun clang -O2 -Wall -Wextra -Werror $launcher_cflags $launcher_sources -o "$build_dir/elfrun"
 # shellcheck disable=SC2086
-xcrun clang -std=c11 -O2 -Wall -Wextra -Werror $host_cflags $cli_sources \
+xcrun clang -std=c11 -O2 -Wall -Wextra -Werror $cli_sources \
     -fobjc-arc -framework Cocoa -framework QuartzCore -framework IOSurface -o "$build_dir/vmia"
 # shellcheck disable=SC2086
-xcrun clang -O2 -Wall -Wextra -Werror $host_cflags $worker_sources -o "$bundle/Contents/MacOS/ELFRuntimeWorker"
+xcrun clang -O2 -Wall -Wextra -Werror $worker_cflags $worker_sources -o "$bundle/Contents/MacOS/ELFRuntimeWorker"
 entitlements="$source_dir/macos/sandbox.plist"
 if [ "${ELFRUN_BUILD_NETWORK:-0}" = 1 ]; then
     entitlements="$build_dir/network-sandbox.plist"
