@@ -11,17 +11,20 @@
 
 #include "rootfs.h"
 #include "../../core/fs.h"
+#include "../../core/fs/indexfs.h"
 
 typedef struct {
     int channel; // the broker channel; -1 for a worker without a root directory: everything is ENOENT
     int mount;   // the launcher's mount (rootfs.h, ROOT_MOUNT ...)
     char prefix[64];
+    KernelIndexFs index; // what the guest sees of an immutable mount (core/fs/indexfs.h)
 } ProxyFs;
 
 extern const KernelFsOps proxy_fs_ops;
 
 // Mounts the launcher's mounts that exist into `files`, each at its place, read-only where the
-// launcher says so. Without a channel, mounts an empty root. Returns 0 or a negative Linux errno.
+// launcher says so, through an index of it where the launcher says nothing changes it. Without a
+// channel, mounts an empty root. Returns 0 or a negative Linux errno.
 int proxy_fs_mount(ProxyFs fs[ROOTFS_MOUNT_COUNT], int channel, KernelFiles *files);
 
 // What the sandbox leaves to the launcher on an open file `fd` of `fs`: its path inside the guest,
