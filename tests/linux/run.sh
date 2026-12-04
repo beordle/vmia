@@ -226,6 +226,13 @@ expect "shadow-jit-kicks" 0 "$worker" "$out/jit" kicks
 expect_line "shadow-jit-kicks" stdout 'ok kicks 20000'
 expect "shadow-jit-smc" 0 "$worker" "$out/jit" smc
 expect_line "shadow-jit-smc" stdout 'ok smc 20000'
+# Jumps the engine links and unlinks while other threads run them (each rel32 changes whole),
+# and writes into a page the engine watches only while it translates the code before it (a write
+# that faulted meanwhile is retried). Each failed within a second on several CPUs before.
+expect "shadow-jit-relink" 0 timeout 120 "$worker" "$out/jit" relink
+expect_line "shadow-jit-relink" stdout 'ok relink 20000'
+expect "shadow-jit-neighbour" 0 timeout 120 "$worker" "$out/jit" neighbour
+expect_line "shadow-jit-neighbour" stdout 'ok neighbour 20000'
 
 # The host's own programs, through its dynamic linker.
 expect "shadow-host-echo" 0 "$worker" /bin/echo dynamic echo
