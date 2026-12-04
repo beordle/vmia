@@ -1,0 +1,82 @@
+// clone requests (kernel_clone_decode, kernel_clone_fork) and "#!" lines (kernel_exec_shebang).
+
+#include "check.h"
+#include "errno_map.h"
+#include "core/task/sys_exec.h"
+#include "core/task/sys_task.h"
+
+#include <string.h>
+
+enum {
+    SIGCHLD_ = 17,
+    // What glibc's and musl's pthread_create pass.
+    PTHREAD = KERNEL_CLONE_VM | KERNEL_CLONE_FS | KERNEL_CLONE_FILES | KERNEL_CLONE_SIGHAND | KERNEL_CLONE_THREAD |
+              KERNEL_CLONE_SYSVSEM | KERNEL_CLONE_SETTLS | KERNEL_CLONE_PARENT_SETTID |
+              KERNEL_CLONE_CHILD_CLEARTID,
+};
+
+static int decode(GuestMachine machine, uint64_t flags, KernelCloneArgs *out) {
+    const uint64_t raw[6] = {flags, 0x1000, 0x2000, 0x3000, 0x4000, 0};
+    return kernel_clone_decode(machine, raw, out);
+}
+
+static void check_clone(void) {
+    KernelCloneArgs args;
+    CHECK_EQ(decode(GUEST_X86_64, PTHREAD, &args), KERNEL_TASK_THREAD);
+    CHECK_EQ(args.flags, PTHREAD);
+    CHECK_EQ(args.stack, 0x1000);
+    CHECK_EQ(args.parent_tid, 0x2000);
+    // x86-64 passes the child's tid pointer before the TLS, AArch64 after it.
+    CHECK_EQ(args.child_tid, 0x3000);
+    CHECK_EQ(args.tls, 0x4000);
+    CHECK_EQ(decode(GUEST_AARCH64, PTHREAD, &args), KERNEL_TASK_THREAD);
+    CHECK_EQ(args.tls, 0x3000);
+    CHECK_EQ(args.child_tid, 0x4000);
+
+    // fork as glibc spells it with clone, and as fork and vfork are.
+    CHECK_EQ(decode(GUEST_X86_64, SIGCHLD_ | KERNEL_CLONE_CHILD_SETTID | KERNEL_CLONE_CHILD_CLEARTID, &args),
+             KERNEL_TASK_PROCESS);
+    CHECK_EQ(decode(GUEST_X86_64, SIGCHLD_ | KERNEL_CLONE_VM | KERNEL_CLONE_VFORK, &args), KERNEL_TASK_PROCESS);
+    KernelCloneArgs fork = kernel_clone_fork(0), vfork = kernel_clone_fork(1);
+    CHECK_EQ(fork.flags, SIGCHLD_);
+    CHECK_EQ(vfork.flags, SIGCHLD_ | KERNEL_CLONE_VM | KERNEL_CLONE_VFORK);
+
+    // What Linux refuses.
+    CHECK_EQ(decode(GUEST_X86_64, PTHREAD & ~(uint64_t)KERNEL_CLONE_SIGHAND, &args), -LINUX_EINVAL);
+    CHECK_EQ(decode(GUEST_X86_64, KERNEL_CLONE_SIGHAND, &args), -LINUX_EINVAL);
+    // What this kernel does not do (a thread with its own files, memory shared without vfork, a
+    // namespace) is EINVAL, as from a Linux kernel built without it; never ENOSYS (LTP clone02).
+    CHECK_EQ(decode(GUEST_X86_64, PTHREAD & ~(uint64_t)KERNEL_CLONE_FILES, &args), -LINUX_EINVAL);
+    CHECK_EQ(decode(GUEST_X86_64, SIGCHLD_ | KERNEL_CLONE_VM, &args), -LINUX_EINVAL);
+    CHECK_EQ(decode(GUEST_X86_64, SIGCHLD_ | KERNEL_CLONE_VM | KERNEL_CLONE_FS | KERNEL_CLONE_FILES |
+                                      KERNEL_CLONE_SIGHAND, &args), -LINUX_EINVAL);
+    CHECK_EQ(decode(GUEST_X86_64, SIGCHLD_ | 0x20000000 /* CLONE_NEWUTS */, &args), -LINUX_EINVAL);
+}
+
+static int shebang(const char *head, const char *interpreter, const char *argument) {
+    char name[256], arg[256];
+    int has_argument = -1;
+    if (!kernel_exec_shebang(head, strlen(head), name, arg, &has_argument)) return interpreter == NULL;
+    if (!interpreter || strcmp(name, interpreter)) return 0;
+    if (!argument) return has_argument == 0;
+    return has_argument == 1 && !strcmp(arg, argument);
+}
+
+static void check_shebang(void) {
+    CHECK(shebang("#!/bin/sh\necho hi\n", "/bin/sh", NULL));
+    CHECK(shebang("#! /bin/sh  \r\n", "/bin/sh", NULL));
+    CHECK(shebang("#!/usr/bin/env python3\n", "/usr/bin/env", "python3"));
+    // The rest of the line is one argument, spaces included.
+    CHECK(shebang("#!/usr/bin/awk -f -v x=1\n", "/usr/bin/awk", "-f -v x=1"));
+    CHECK(shebang("#!/bin/sh", "/bin/sh", NULL)); // no newline in what was read
+    CHECK(shebang("#!\n", NULL, NULL));
+    CHECK(shebang("#!   \n", NULL, NULL));
+    CHECK(shebang("\x7f" "ELF", NULL, NULL));
+    CHECK(shebang("# comment\n", NULL, NULL));
+}
+
+int main(void) {
+    check_clone();
+    check_shebang();
+    return check_result();
+}

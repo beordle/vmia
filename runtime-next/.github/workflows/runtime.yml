@@ -1,0 +1,119 @@
+name: runtime
+
+# Not on every push: development branches are checked locally (runtime/tools/check_build.sh), and
+# hosted minutes are billed. CI runs for the main branch, pull requests and on demand.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    # Cross-compile checks for macOS and Windows, runtime/core unit tests on Linux, and guest
+    # programs run by the Linux x86-64 worker (check L), with the host's dynamically linked programs
+    # and an Alpine root file system.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install zig
+        run: |
+          python -m pip install --target "$RUNNER_TEMP/zigpkg" ziglang==0.15.2
+          echo "ZIG=$RUNNER_TEMP/zigpkg/ziglang/zig" >> "$GITHUB_ENV"
+      - name: Alpine x86-64 root file system for the Linux worker
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/alpine.tar.gz" \
+            https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/x86_64/alpine-minirootfs-3.21.3-x86_64.tar.gz
+          echo "1a694899e406ce55d32334c47ac0b2efb6c06d7e878102d1840892ad44cd5239  $RUNNER_TEMP/alpine.tar.gz" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/alpine"
+          tar -xzf "$RUNNER_TEMP/alpine.tar.gz" -C "$RUNNER_TEMP/alpine"
+          echo "ELFRUN_TEST_ROOTFS=$RUNNER_TEMP/alpine" >> "$GITHUB_ENV"
+      # Every letter of --full but the ones that run guests under wine (S N M): the wine job runs those.
+      - name: Build checks and unit tests
+        run: sh runtime/tools/check_build.sh --all-quick "$RUNNER_TEMP/check"
+      - name: Unit tests with clang
+        run: CC=clang sh tests/core/run.sh "$RUNNER_TEMP/unit-clang"
+      - name: Unit tests with AddressSanitizer and UndefinedBehaviorSanitizer
+        run: CC=gcc CFLAGS='-fsanitize=address,undefined -fno-sanitize-recover=all' sh tests/core/run.sh "$RUNNER_TEMP/unit-asan"
+      - name: Unit tests with ThreadSanitizer
+        run: CC=gcc CFLAGS=-fsanitize=thread sh tests/core/run.sh "$RUNNER_TEMP/unit-tsan"
+
+  wine-smoke:
+    # The Windows x64 shadow worker (its engine-test build, without the AppContainer) runs the guest
+    # smoke test (check S), the SOCKS5 socket cases (N) and the cross-host snapshots (M) under wine. Checks that fail must be listed in
+    # tests/windows/smoke_expected_failures.txt; listed checks that pass are reported.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install zig
+        run: |
+          python -m pip install --target "$RUNNER_TEMP/zigpkg" ziglang==0.15.2
+          echo "ZIG=$RUNNER_TEMP/zigpkg/ziglang/zig" >> "$GITHUB_ENV"
+      - name: Install wine
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends wine wine64
+      - name: Wine prefix
+        run: |
+          echo "WINEPREFIX=$RUNNER_TEMP/wineprefix" >> "$GITHUB_ENV"
+          WINEPREFIX="$RUNNER_TEMP/wineprefix" WINEDEBUG=-all wineboot --init
+          # Debian and Ubuntu name it per release channel (wineserver-stable) or keep it outside PATH
+          # (/usr/lib/wine, /usr/lib/x86_64-linux-gnu/wine): take the first one installed.
+          wineserver=$(command -v wineserver wineserver-stable wineserver-development 2>/dev/null | head -n 1)
+          test -n "$wineserver" || wineserver=$(find /usr/lib /usr/libexec -name 'wineserver*' -type f -perm -u+x 2>/dev/null | head -n 1)
+          test -n "$wineserver" || { echo "wineserver not found" >&2; exit 1; }
+          WINEPREFIX="$RUNNER_TEMP/wineprefix" "$wineserver" --wait
+      - name: Guests under wine (smoke, sockets, cross-host snapshots)
+        run: sh runtime/tools/check_build.sh --only S,N,M "$RUNNER_TEMP/wine"
+
+  go-regression:
+    strategy:
+      fail-fast: false
+      matrix:
+        host: [ubuntu-latest, macos-15]
+    runs-on: ${{ matrix.host }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25.0'
+          cache: false
+      - name: Install zig
+        run: |
+          python -m pip install --target "$RUNNER_TEMP/zigpkg" ziglang==0.15.2
+          echo "ZIG=$RUNNER_TEMP/zigpkg/ziglang/zig" >> "$GITHUB_ENV"
+      - name: Go preemption and stress
+        run: sh runtime/tools/check_build.sh --only U "$RUNNER_TEMP/go-regression"
+
+  go-crossover:
+    if: github.event_name == 'workflow_dispatch' && vars.VMIA_CROSSOVER_BOTTLE != ''
+    runs-on: [self-hosted, macOS, ARM64, vmia-crossover]
+    env:
+      VMIA_CROSSOVER_BOTTLE: ${{ vars.VMIA_CROSSOVER_BOTTLE }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25.0'
+          cache: false
+      - name: Install zig
+        run: |
+          python -m pip install --target "$RUNNER_TEMP/zigpkg" ziglang==0.15.2
+          echo "ZIG=$RUNNER_TEMP/zigpkg/ziglang/zig" >> "$GITHUB_ENV"
+      - name: Go preemption and stress in macOS and CrossOver
+        run: sh runtime/tools/check_build.sh --only U "$RUNNER_TEMP/go-crossover"

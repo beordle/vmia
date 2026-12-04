@@ -1,0 +1,80 @@
+#include "process.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <spawn.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+unsigned worker_options(void) {
+    const char *watch = getenv("ELFRUN_CODE_WRITE_WATCH");
+    return (getenv("ELFRUN_TRACE") ? WORKER_TRACE : 0) |
+           (getenv("ELFRUN_SYSCALL_STATS") ? WORKER_SYSCALL_STATS : 0) |
+           (watch && !strcmp(watch, "0") ? WORKER_NO_WRITE_WATCH : 0);
+}
+
+int worker_exit_status(int status) {
+    if (WIFEXITED(status)) return WEXITSTATUS(status);
+    return WIFSIGNALED(status) ? 128 + WTERMSIG(status) : 125;
+}
+
+int worker_spawn(pid_t *pid, const char *worker, char *const argv[], int elf, int broker, int lifetime,
+                 const int streams[3], unsigned options) {
+    posix_spawnattr_t attributes;
+    posix_spawn_file_actions_t actions;
+    int error = posix_spawnattr_init(&attributes);
+    if (error) return error;
+    error = posix_spawn_file_actions_init(&actions);
+    if (error) {
+        posix_spawnattr_destroy(&attributes);
+        return error;
+    }
+    sigset_t mask, defaults;
+    sigemptyset(&mask);
+    sigfillset(&defaults);
+    short flags = POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF;
+    if (lifetime >= 0) flags |= POSIX_SPAWN_SETPGROUP;
+    if (!(error = posix_spawnattr_setsigmask(&attributes, &mask)))
+        error = posix_spawnattr_setsigdefault(&attributes, &defaults);
+    if (!error && lifetime >= 0) error = posix_spawnattr_setpgroup(&attributes, 0);
+    if (!error) error = posix_spawnattr_setflags(&attributes, flags);
+    const int sources[WORKER_FIRST_FREE_FD] = {streams[0], streams[1], streams[2], elf, broker, lifetime};
+    int copies[WORKER_FIRST_FREE_FD] = {-1, -1, -1, -1, -1, -1};
+    for (int target = 0; !error && target < WORKER_FIRST_FREE_FD; ++target) {
+        if (sources[target] < 0) continue;
+        int copy = fcntl(sources[target], F_DUPFD_CLOEXEC, WORKER_FIRST_FREE_FD);
+        if (copy < 0) error = errno;
+        else {
+            copies[target] = copy;
+            error = posix_spawn_file_actions_adddup2(&actions, copy, target);
+        }
+    }
+    char *environment[14], trace_environment[128], user_environment[64];
+    size_t envc = 0;
+    // The guest's identity (refactor/15-credentials.md), as the worker's start-up reads it.
+    const char *user = getenv("ELFRUN_USER");
+    if (user && *user && strlen(user) < sizeof(user_environment) - sizeof("ELFRUN_USER=")) {
+        snprintf(user_environment, sizeof(user_environment), "ELFRUN_USER=%s", user);
+        environment[envc++] = user_environment;
+    }
+    const char *allow_setuid = getenv("ELFRUN_ALLOW_SETUID");
+    if (allow_setuid && !strcmp(allow_setuid, "1")) environment[envc++] = "ELFRUN_ALLOW_SETUID=1";
+    if (options & WORKER_TRACE) {
+        const char *tv = getenv("ELFRUN_TRACE");
+        snprintf(trace_environment, sizeof(trace_environment), "ELFRUN_TRACE=%s", (tv && *tv) ? tv : "1");
+        environment[envc++] = trace_environment;
+    }
+    if (options & WORKER_SYSCALL_STATS) environment[envc++] = "ELFRUN_SYSCALL_STATS=1";
+    if (options & WORKER_NO_WRITE_WATCH) environment[envc++] = "ELFRUN_CODE_WRITE_WATCH=0";
+    environment[envc] = NULL;
+    if (!error) error = posix_spawn(pid, worker, &actions, &attributes, argv, environment);
+    for (int i = 0; i < WORKER_FIRST_FREE_FD; ++i)
+        if (copies[i] >= 0) close(copies[i]);
+    posix_spawn_file_actions_destroy(&actions);
+    posix_spawnattr_destroy(&attributes);
+    return error;
+}

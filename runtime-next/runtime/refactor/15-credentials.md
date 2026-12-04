@@ -1,0 +1,306 @@
+# Credentials, ownership and permissions
+
+Status: built. Section 9 says what each host has, section 10 how it is tested, and section 11 what
+is left (also in 90-known-defects.md, "Credentials").
+
+The guest gets Linux's model of users: every thread has credentials, every file an owner, a group
+and a mode, and the kernel decides every access from them, as Linux's `fs/namei.c`,
+`kernel/sys.c`, `kernel/capability.c` and `security/commoncap.c` do. gVisor's `pkg/sentry/kernel/auth`
+(`credentials.go`, `task_identity.go`) is the reference for the transition rules.
+
+Two things never change:
+
+- **The host process is always the one unprivileged host user.** No guest identity becomes a host
+  identity: the worker never calls the host's `setuid`, `chown` or `capset`. Every check is made in
+  core/, before the host is asked to do anything, and every owner the guest sees comes from core/'s
+  records.
+- **The instance is the trust boundary** (13-broker.md, section 1). Credentials live in memory that
+  every worker of the instance maps writable. The model separates guest programs from each other, as
+  Linux separates users; it does not defend a worker whose translated code has escaped the engine.
+
+## 1. Credentials
+
+`KernelCredentials` (`core/task/cred.h`) is Linux's `struct cred` without user namespaces:
+
+| Field | Meaning |
+| --- | --- |
+| `uid`, `euid`, `suid`, `fsuid` | real, effective, saved and file-system user id |
+| `gid`, `egid`, `sgid`, `fsgid` | the same for the group |
+| `ngroups`, `groups[32]` | supplementary groups, sorted; `setgroups` with more than 32 is `EINVAL` (`NGROUPS_MAX` of this kernel) |
+| `cap_inheritable`, `cap_permitted`, `cap_effective`, `cap_bounding`, `cap_ambient` | the five capability sets, bit N = capability N; capabilities 0 to 40 (`CAP_LAST_CAP` = `CAP_CHECKPOINT_RESTORE`) exist |
+| `securebits` | `SECBIT_KEEP_CAPS` (keepcaps) and the other `SECBIT_*`, as `prctl(PR_SET_SECUREBITS)` sets them |
+| `no_new_privs` | `PR_SET_NO_NEW_PRIVS`: once set, never cleared, inherited by children and across `execve` |
+
+**Credentials are values.** No code changes a field in place. Every call that changes them
+(`setuid`, `setresgid`, `capset`, `prctl`, `execve`, ...) copies the thread's credentials, computes
+the new value with the pure functions of `core/task/cred.c`, and stores the whole value
+(`kernel_cred_commit`). The pure functions take the old value and the arguments and return the new
+value or an errno, so the unit tests (`tests/core/test_cred.c`) run every rule without a process.
+
+**Per thread.** Linux keeps credentials per thread; the C library's `setxid` broadcast (glibc's
+`__nptl_setxid`, musl's `__synccall`) makes every thread of a process call the system call itself,
+so per-thread storage gives the process-wide result the program expects. `clone` (a thread),
+`fork`, `vfork` and the Windows fork snapshot inherit the creating thread's credentials. A vfork
+child that changes its credentials (before `execve`) does not change its parent's: `core/task/vfork.c`
+keeps the parent's and puts them back.
+
+**The default identity.** Root: every id 0, `groups` empty, permitted, effective and bounding sets
+full, inheritable and ambient empty. `--user UID[:GID]` on every launcher (`ELFRUN_USER=UID[:GID]`
+for the Linux worker) starts the instance's first process with every uid UID and every gid GID
+(GID defaults to UID), no supplementary groups, and no capabilities but the full bounding set, as
+Linux gives a non-root login. This replaces `ELFRUN_FAKEROOT`, which is gone: before, the guest was
+uid 1000 unless `ELFRUN_FAKEROOT=1` made it root; now it is root unless `--user` says otherwise.
+The identity given at launch is also the instance's **standard user** (section 4).
+
+## 2. Where credentials live
+
+**The process table.** Each `KernelPidRecord` (`core/process_table.h`) holds its thread's
+credentials (`cred`). The process record holds those of the process's first thread. Version 3 of
+the table: the record grows from 104 to 320 bytes, `KernelCredentials` (216 bytes) at its end; the
+old `uid` field, which nothing set, becomes padding. `KernelPidProgram` is unchanged. Both arrays
+are kept in the one table; `kernel_ptable_check` accepts only version 3, so a snapshot of an older
+worker is refused rather than read wrong.
+
+```
+KernelPidRecord (320 bytes, 8-byte aligned)
+  0  id, tgid, parent, pgid, sid, terminal          6 x int32
+ 24  state, kind, exit_signal, flags                4 x uint8
+ 28  status (int32), events (atomic uint32)
+ 36  reserved (uint32; was uid)
+ 40  host, host_thread                              2 x int64
+ 56  user_ns, system_ns, start_ns                   3 x uint64
+ 80  comm[16]
+ 96  robust_list                                    uint64
+104  cred                                           KernelCredentials
+       104 uid euid suid fsuid  120 gid egid sgid fsgid   (uint32 each)
+       136 cap_inheritable cap_permitted cap_effective cap_bounding cap_ambient (uint64 each)
+       176 securebits (uint32)  180 no_new_privs (uint8) + 3 reserved  184 ngroups (uint32)
+       188 reserved (uint32)    192 groups[32] (uint32 each)
+320
+```
+
+The table header's `reserved2` holds the instance's standard user (uid in the low 32 bits, gid in the
+high ones) and `reserved` its flags (`KERNEL_PID_TABLE_SETUID`: `--allow-setuid`), so a snapshot
+restores them with the table.
+
+**The thread's own copy.** A thread reads its credentials on every check, so `KernelTask.cred` is
+its working copy: `kernel_cred_commit` writes it and, under the table lock, the thread's record.
+Only the thread itself changes its credentials, so the copy and the record never disagree; other
+threads and processes read the record (`kill`, `/proc/PID/status`, `capget` of another thread,
+`SO_PEERCRED`). A host without a table (macOS, Windows ARM64) keeps only the copy. A restore copies
+each thread's record into its task.
+
+**Accessors.** `kernel_cred_current()` is the calling thread's credentials (`kernel_current`), or the
+instance's initial ones when no system call runs (start-up). `guest_effective_uid()` and
+`guest_effective_gid()` stay, as thin accessors of the current thread's `euid` and `egid`, for the
+code that only wants "who is asking" (and for the in-kernel `AF_UNIX` work, whichever merges first).
+
+## 3. The system calls
+
+All in `core/task/sys_cred.c`, the same handler for x86-64 and aarch64, registered in both dispatch
+tables of `core/linux.c`:
+
+| Call | x86-64 | aarch64 | Rule (Linux, capabilities(7)) |
+| --- | --- | --- | --- |
+| `getuid` `geteuid` `getgid` `getegid` | 102 107 104 108 | 174 175 176 177 | the thread's |
+| `setuid` | 105 | 146 | with `CAP_SETUID` all three uids, else only `euid`, to `uid` or `suid` |
+| `setgid` | 106 | 144 | the same with `CAP_SETGID` |
+| `setreuid` `setregid` | 113 114 | 145 143 | `-1` keeps; real may become real or effective, effective any of the three; `suid` follows the new `euid` when the real id is set or the effective one changes to other than the old real one |
+| `setresuid` `setresgid` | 117 119 | 147 149 | `-1` keeps; each new id must be one of the current three, unless capable |
+| `getresuid` `getresgid` | 118 120 | 148 150 | three words |
+| `setfsuid` `setfsgid` | 122 123 | 151 152 | returns the old value always; changes it when it is one of the four ids or the caller is capable |
+| `getgroups` `setgroups` | 115 116 | 158 159 | `setgroups` needs `CAP_SETGID`, at most 32 |
+| `capget` `capset` | 125 126 | 90 91 | versions 1, 2 and 3; `capset` only on the caller (`pid` 0 or its tid) |
+| `prctl` | 157 | 167 | `PR_GET/SET_KEEPCAPS`, `PR_CAPBSET_READ/DROP`, `PR_GET/SET_NO_NEW_PRIVS`, `PR_GET/SET_SECUREBITS`, `PR_CAP_AMBIENT` |
+
+Every change of an id also sets the file-system id to the new effective one. The capability
+fix-ups of `cap_emulate_setxuid` follow every uid change (not under `SECBIT_NO_SETUID_FIXUP`):
+
+- when one of the old real, effective and saved uids was 0 and none of the new ones is, the
+  permitted, effective and ambient sets are cleared, unless keepcaps (`SECBIT_KEEP_CAPS`), which
+  then keeps permitted;
+- when the effective uid goes from 0 to another, the effective set is cleared;
+- when it goes from another to 0, the effective set becomes the permitted set;
+- `setfsuid` from 0 to another clears the file-system capabilities (`CAP_CHOWN`,
+  `CAP_DAC_OVERRIDE`, `CAP_DAC_READ_SEARCH`, `CAP_FOWNER`, `CAP_FSETID`, `CAP_LINUX_IMMUTABLE`,
+  `CAP_MAC_OVERRIDE`, `CAP_MKNOD`) from the effective set; back to 0 raises those of them that are
+  permitted.
+
+`execve` (`kernel_cred_exec`) clears keepcaps, takes the file's set-user-ID and set-group-ID bits
+when they apply (section 6), sets saved and file-system ids to the new effective ones, and computes
+the capability sets as `cap_bprm_creds_from_file` does for a file without file capabilities: a
+process whose real or effective uid becomes 0 gets permitted = bounding | inheritable and, with
+effective uid 0, effective = permitted; any other gets permitted = effective = ambient. A set-ID
+transition clears ambient.
+
+## 4. File ownership
+
+Every file has a guest owner, group and mode. Where they are kept depends on the file system:
+
+| File system | Owner and group | Mode |
+| --- | --- | --- |
+| Host directory, Linux and macOS (`host/posix/dir_fs.c`) | the `user.vmia.owner` extended attribute of the host file; without it, the standard user | permission bits (0777) on the host file; set-user-ID, set-group-ID and sticky (07000) in the attribute |
+| Host directory, Windows (`windows/`) | the NTFS extended attribute `VMIA.OWNER` (`NtQueryEaFile`, `NtSetEaFile`); without it, the standard user | the whole mode (07777) in the attribute, the host keeps none; without it, what the worker reports today |
+| tmpfs | its inodes | its inodes |
+| imagefs (rootfs packs) | the records of an `ELFROOT3` image, which the packer takes from the tar headers; root for older images | the records |
+| overlayfs | the layer the file is in; copy-up copies owner, group and mode to the upper layer, which stores them as its own kind does | the same |
+| FUSE | what the daemon reports; `chown` is a `SETATTR` | the same |
+| procfs, sysfs, devfs, `/etc` identity files | root, as Linux shows them (`/proc/PID` the process's effective ids) | fixed |
+
+**Why the host keeps the permission bits.** On Linux and macOS the host can hold 0777, and keeping
+them there means the host's own tools see sensible modes on a shared directory. The bits the host
+should not hold are the special ones: a host set-user-ID bit on a file the host user owns would be a
+host privilege matter, and the guest's meaning of them is the guest kernel's. Windows has no mode,
+so the attribute holds all of it.
+
+**The attribute** (`core/owner.h`, one codec for every host). 16 bytes, little-endian:
+
+```
+0  uint8   version (1)
+1  uint8   flags: 1 = `mode` holds every permission bit (07777); 0 = only 07000, the host has 0777
+2  uint16  0
+4  uint32  uid
+8  uint32  gid
+12 uint32  mode bits
+```
+
+A value that is shorter, or of another version, is ignored (the file shows the standard user). The
+hosts only read, write and remove the attribute's bytes: `host_owner_apply_at`,
+`host_owner_chown_at` and `host_owner_chmod_at` in `host/posix/host_file.c` (by the
+`/proc/self/fd/N/name` path on Linux, `F_GETPATH` on macOS, `lgetxattr` or Darwin's
+`XATTR_NOFOLLOW` for a name not to follow), and `nt_owner_read`, `nt_set_owner` and `nt_chmod` in
+`windows/nt.c` (`NtQueryEaFile`, `NtSetEaFile`; Wine has neither, so under Wine every file is the
+standard user's and a chown to another owner is `EPERM`). Everything else is core's: `kernel_owner_apply` turns a host's stat and the
+attribute into the guest's `KernelStat`, `kernel_owner_record` builds the attribute for a new owner
+and mode (or says to remove it, when the file is back to the standard user without special bits).
+
+**The standard user.** A file without the attribute belongs to the instance's standard user, the
+`--user` identity at launch (root by default). So a host directory mounted into a fresh instance
+looks owned by the guest's default user, and the instance's first process can use it as before.
+Files that the guest creates as another user, or `chown`s, get the attribute.
+
+**File systems without extended attributes** (FAT, some network file systems; `ENOTSUP` from the
+host): every file belongs to the standard user, and a `chown` that would change the owner or the
+group fails with `EPERM`, as Linux answers on vfat. `chmod` of the bits the host holds still goes to
+the host; setting a special bit there is `EPERM` as well. The user extended attributes of Linux
+cannot be set on symbolic links or on FIFOs, sockets and devices: those also belong to the standard
+user; an `lchown` of a symbolic link succeeds without storing anything (Linux ignores a link's owner
+for every access but `protected_symlinks`), and of a special file fails with `EPERM`.
+
+The host attribute of Linux's `user.` namespace needs write permission on the host file to be set:
+the primitive adds the owner's write bit for the moment of the change when the host mode lacks it.
+For the same reason an `open` that core/ allows but the host refuses (root opening a 0400 file for
+writing, or a 0000 file) is retried once with the host owner's bits added and then restored.
+
+**New files** get the creating thread's `fsuid`, and its `fsgid` unless the directory is
+set-group-ID, when they get the directory's group (and a new directory the bit too):
+`kernel_cred_new_owner`. Each file system that creates files calls it.
+
+## 5. Permission checks
+
+All decisions are core's: `core/task/cred.c` holds Linux's rules as pure functions of credentials and
+the file's `KernelStat`; `core/sys_file.c`, `core/fs.c` and `core/task/sys_exec.c` call them before they
+ask a file system to do anything; and the file systems no longer check (tmpfs, overlayfs and FUSE
+lose their own checks). `kernel_fs_permitted(mode, uid, gid, access)` stays, as the current thread's
+`kernel_cred_permission`.
+
+| Check | Where | Rule |
+| --- | --- | --- |
+| `generic_permission` | `kernel_cred_permission` | owner bits when `fsuid` is the owner, group bits when `fsgid` or a supplementary group is the group, else other bits; then `CAP_DAC_OVERRIDE` grants read and write, and execute when the file is a directory or has an execute bit; `CAP_DAC_READ_SEARCH` grants read of anything and search of directories |
+| path lookup | `kernel_path_resolve` | search (execute) permission on each directory a path passes through |
+| `open` | `sys_openat` | read and/or write on the file by its access mode (and write for `O_TRUNC`); creating needs write and search on the directory. A file system that decides for itself (FUSE without `default_permissions`, `KernelFsOps.access`) is asked instead |
+| `access`, `faccessat2` | `sys_accessat` | the same with real ids, or effective ones with `AT_EACCESS`, as Linux's `access_override_creds` (real uid 0 keeps all capabilities) |
+| `execve` | `kernel_file_load` | execute permission and a regular file; a mount with `noexec` is `EACCES` |
+| create, `mkdir`, `mknod`, `symlink`, `link`, `rename` target | `may_create` | write and search on the directory |
+| `unlink`, `rmdir`, `rename` source and target | `may_delete` | write and search on the directory; in a sticky directory, only the file's owner, the directory's owner, or `CAP_FOWNER` |
+| `chmod` | `kernel_cred_may_chmod` | the owner or `CAP_FOWNER`; set-group-ID is dropped when the caller is not in the file's group and lacks `CAP_FSETID` |
+| `chown` | `kernel_cred_may_chown` | changing the owner needs `CAP_CHOWN`; the group, the owner who is a member of the new group, or `CAP_CHOWN`; a non-directory loses set-user-ID, and set-group-ID when group-executable |
+| `utimensat` | `kernel_cred_may_utimes` | setting explicit times: the owner or `CAP_FOWNER` (`EPERM`); setting both to now: also anyone who may write (`EACCES`) |
+| `kill`, `tkill`, `tgkill`, `rt_sigqueueinfo` | `kernel_process_signal` | the sender's real or effective uid is the target's real or saved uid, or `CAP_KILL`; `SIGCONT` within the session always |
+| `setpgid`, `getpriority` ... | unchanged | — |
+
+What the checks look at for a thread is always its current credentials. Fast path: a thread whose
+effective set holds `CAP_DAC_OVERRIDE` and `CAP_DAC_READ_SEARCH` skips the stat that a check would
+need (the default root does), except where the rule still applies to root (execute needs an
+execute bit, sticky directories, chmod and chown of others' files need `CAP_FOWNER`, which root
+has).
+
+## 6. Set-user-ID and set-group-ID programs
+
+Off by default: the bits are kept and shown, and `execve` ignores them, as on a `nosuid` mount.
+`--allow-setuid` (`ELFRUN_ALLOW_SETUID=1` for the Linux worker) turns them on for the instance:
+`execve` of a file with `S_ISUID` makes the new effective uid the file's owner, with `S_ISGID` and
+group execute the new effective gid the file's group, and `AT_SECURE` is 1 when the effective ids
+differ from the real ones afterwards or the program gained capabilities. A thread with
+`no_new_privs` ignores the bits. The setting is a flag of the process table's header, so every
+process of the instance sees it and a snapshot keeps it.
+
+## 7. Identities shown elsewhere
+
+| Where | What |
+| --- | --- |
+| `/proc/PID/status` `Uid:`/`Gid:`/`Groups:`, `CapInh` ... `CapAmb`, `NoNewPrivs` | the thread's record (real, effective, saved, file-system) |
+| `/proc/PID` directories' owner | the process's effective ids |
+| `SO_PEERCRED` | the effective ids of the peer when it connected (`socketpair`: the creator) |
+| `SCM_CREDENTIALS` | the sender's; a sender may claim other ids only with `CAP_SETUID`/`CAP_SETGID` |
+| `wait`'s `si_uid`, `SIGCHLD`'s `ssi_uid` | the child's real uid, from the table |
+| `kill`'s `si_uid` | the sender's real uid |
+| auxv `AT_UID` `AT_EUID` `AT_GID` `AT_EGID` `AT_SECURE` | the credentials `execve` computed |
+| `/etc/passwd`, `/etc/group` (the `etc-identity` files when the root has none) | a `root` entry, and with `--user` an entry for that uid and gid (`user`), so `id`, `whoami` and shells name the launch identity |
+
+## 8. Snapshots
+
+The credentials are part of the process table's bytes, which a snapshot saves and restores
+whole (11-snapshot.md, PROCESS_TABLE). The restoring worker copies each thread's record into its
+`KernelTask` as it starts the thread. The standard user and `--allow-setuid` come back with the
+table's header, whatever the restoring worker's `--user` says.
+
+## 9. Per host
+
+| | Linux worker | Windows x64 | Windows ARM64 | macOS |
+| --- | --- | --- | --- | --- |
+| credentials, set*id, capabilities, prctl | table | table | task only (no table) | task only (no table) |
+| `--user`, `--allow-setuid` | `ELFRUN_USER`, `ELFRUN_ALLOW_SETUID` | launcher options, worker flags | launcher options, worker flags | launcher options, environment of the worker |
+| ownership of host files | `user.vmia.owner` | `VMIA.OWNER` EA | `VMIA.OWNER` EA | `user.vmia.owner` (compiled, not run here) |
+| kill permission | table | table | — (signals stay in the process) | host pids |
+
+## 10. Tests
+
+- `tests/core/test_cred.c`: the transition rules (the set*id family, `setfsuid`, keepcaps,
+  `capset`, the bounding set, `no_new_privs`, `execve` of set-ID files), the permission predicates
+  (DAC, sticky, chmod, chown, utimes, kill, new files' owner), `--user`'s parsing, the owner codec
+  and `kernel_owner_apply`. `test_imagefs.c` reads `ELFROOT3` owners; `test_tmpfs.c` and
+  `test_overlayfs.c` run as uid 1000 (`kernel_identity_configure`), the checks being core's.
+- `tests/linux/cred.c` (`run.sh`, both engines): default root and `--user`; the transitions as a
+  program sees them; `capget`/`capset`; `EACCES` as non-root; a `chown` that persists across runs on
+  a host directory, whatever the later run's identity; `EPERM` when the attribute cannot be set
+  (`ELFRUN_TEST_HOOKS=owner-unsupported` makes the primitive fail as on vfat); kill permission; the
+  sticky bit; set-user-ID `execve` off, on, and under `no_new_privs`. As root on Linux, `run.sh`
+  first runs the root checks on the host kernel.
+- The wine smoke (`tools/wine_smoke.sh`) runs the checks that need no fork: `whoami` as root and
+  with `--user`, the user checks on the guest's tmpfs, and a chown refused on a host directory
+  (Wine keeps no EAs). Its overlay checks run on an `ELFROOT3` pack.
+- The Alpine rootfs scenario (`run.sh`, with `ELFRUN_TEST_ROOTFS`): `adduser`, then `su` (busybox)
+  to the new user, who cannot read a root-only file nor write in `/etc` and owns what it makes;
+  `setpriv --nnp`; a later run sees the owners the upper layer keeps.
+
+## 11. What is left
+
+- The `nosuid` mount flag does not reach `execve` (`kernel_cred_on_exec` passes 0): a set-ID file
+  on a `nosuid` mount counts, with `--allow-setuid`.
+- A file the standard user owns without special bits has no record, so after the instance's
+  standard user changes (another `--user`), those files change owner with it. That is the design
+  (section 4), but a host directory shared by instances with different `--user` sees it.
+- A descriptor that an overlay opened read-only on a lower-layer file is the lower file system's
+  own: `fchown` (and `fchmod`, as before) through it changes the lower layer's file, or fails where
+  that layer is read-only (an image), where Linux copies the file up. `chown` and `chmod` of the
+  path copy up.
+- The starting working directory and the root are not search-checked: only directories a path
+  passes through are.
+- `vmia import` and `vmia pull` extract a tar archive with the host's tar, as the host user: the
+  archive's owners are lost (the files show the standard user). `windows/build.py pack_rootfs_tar`
+  keeps them in an `ELFROOT3` image; the macOS CLI has no such path yet.
+- The Windows EA primitives are compiled and linked but not run here: Wine has no EAs, so only
+  their fallback (standard user, `EPERM` for another owner) is tested.
+- System V IPC objects check permissions (ipcperms) and `IPC_SET`/`IPC_RMID` ownership, but the
+  arena of the macOS and Windows workers is the process's own.

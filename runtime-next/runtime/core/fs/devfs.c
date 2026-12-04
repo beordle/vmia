@@ -1,0 +1,324 @@
+// devfs (core/kernfs.h): the devices the kernel provides itself, and the magic links to the
+// process's open files.
+
+#include "kernfs.h"
+#include "../abi_wire.h"
+#include "../errno_map.h"
+#include "core/fd/fd_events.h"
+#include "core/task/sys_process.h"
+#include "core/task/task.h"
+#include "fuse/dev.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+typedef enum { DEVICE_NULL, DEVICE_ZERO, DEVICE_FULL, DEVICE_RANDOM } DeviceKind;
+
+static const struct {
+    const char *name;
+    DeviceKind kind;
+    uint32_t minor; // major 1, the memory devices
+    uint64_t ino;
+} devices[] = {
+    {"null", DEVICE_NULL, 3, 100},   {"zero", DEVICE_ZERO, 5, 101},     {"full", DEVICE_FULL, 7, 102},
+    {"urandom", DEVICE_RANDOM, 9, 103}, {"random", DEVICE_RANDOM, 8, 104},
+};
+enum { DEVICE_COUNT = sizeof(devices) / sizeof(devices[0]) };
+
+static int device_index(const char *name) {
+    for (int i = 0; i < DEVICE_COUNT; ++i)
+        if (!strcmp(name, devices[i].name)) return i;
+    return -1;
+}
+
+// The descriptor a magic link names: stdin, stdout, stderr or fd/N. Returns -1 for other names,
+// -2 for a name below fd/ that is not a descriptor number.
+static int magic_link(const char *name) {
+    static const char *standard[] = {"stdin", "stdout", "stderr"};
+    for (int fd = 0; fd < 3; ++fd)
+        if (!strcmp(name, standard[fd])) return fd;
+    if (strncmp(name, "fd/", 3)) return -1;
+    if (!name[3]) return -2;
+    long value = 0;
+    for (const char *p = name + 3; *p; ++p) {
+        if (*p < '0' || *p > '9') return -2;
+        value = value * 10 + (*p - '0');
+        if (value >= GUEST_FD_LIMIT) return -2;
+    }
+    return (int)value;
+}
+
+// /dev/net/tun is there, as the misc device 10:200, and opening it fails with ENODEV: the guest's
+// network is its sockets (refactor/10-network.md), with no device that hands it packets. The host's
+// own /dev/net/tun, below this file system on some hosts, is never reached.
+enum { TUN_DIRECTORY_INO = 106, TUN_INO = 107 };
+
+static int tun_path(const char *name) { return !strcmp(name, "net") ? 1 : !strcmp(name, "net/tun") ? 2 : 0; }
+
+// /dev/fuse, the misc device 10:229 (core/fs/fuse/dev.h), of the calling process's instance.
+enum { FUSE_INO = 108 };
+
+static int fuse_path(const char *name) { return !strcmp(name, "fuse"); }
+
+// /dev/tty is the caller's controlling terminal in the process table, where the host can open it
+// (KernelDevFs.open_terminal); otherwise the host's own.
+static int tty_path(const KernelDevFs *fs, const char *name) {
+    return fs->open_terminal && !strcmp(name, "tty") && kernel_terminal_controlling(kernel_current) != -LINUX_ENOSYS;
+}
+
+// Whether devfs defines `name` (a path below /dev) itself. The rest of /dev, terminals among
+// them, are the host's devices.
+static int defines(const char *name) {
+    return !*name || device_index(name) >= 0 || magic_link(name) != -1 || tun_path(name) || fuse_path(name);
+}
+
+// ---- Device files -----------------------------------------------------------------------------
+
+typedef struct {
+    int index;
+    int (*get_random)(void *buffer, size_t length);
+    unsigned open_flags;
+} Device;
+
+static int64_t device_read(void *object, void *buffer, size_t length, unsigned open_flags) {
+    (void)open_flags;
+    Device *device = object;
+    if ((device->open_flags & KOPEN_ACCMODE) == KOPEN_WRONLY) return -LINUX_EBADF;
+    if (!length) return 0;
+    switch (devices[device->index].kind) {
+    case DEVICE_NULL:
+        return 0;
+    case DEVICE_ZERO:
+    case DEVICE_FULL:
+        memset(buffer, 0, length);
+        return (int64_t)length;
+    case DEVICE_RANDOM: {
+        if (!device->get_random) return -LINUX_EIO;
+        size_t chunk = length > 256 * 1024 ? 256 * 1024 : length;
+        int error = device->get_random(buffer, chunk);
+        return error ? error : (int64_t)chunk;
+    }
+    }
+    return -LINUX_EIO;
+}
+
+static int64_t device_write(void *object, const void *buffer, size_t length, unsigned open_flags) {
+    (void)buffer; (void)open_flags;
+    Device *device = object;
+    if ((device->open_flags & KOPEN_ACCMODE) == KOPEN_RDONLY) return -LINUX_EBADF;
+    return devices[device->index].kind == DEVICE_FULL ? -LINUX_ENOSPC : (int64_t)length;
+}
+
+static int64_t device_lseek(void *object, int64_t offset, int whence) {
+    (void)object; (void)offset; (void)whence;
+    return 0;
+}
+
+static uint32_t device_poll_mask(void *object) {
+    (void)object;
+    return GUEST_EVENT_IN | GUEST_EVENT_OUT;
+}
+
+static int device_get_flags(void *object) { return (int)((Device *)object)->open_flags; }
+
+static int device_set_flags(void *object, unsigned flags) {
+    Device *device = object;
+    device->open_flags = (device->open_flags & KOPEN_ACCMODE) | (flags & KOPEN_NONBLOCK);
+    return 0;
+}
+
+static void device_stat_of(int index, KernelStat *out) {
+    memset(out, 0, sizeof(*out));
+    out->ino = devices[index].ino;
+    out->mode = 0020666u;
+    out->nlink = 1;
+    out->rdev_major = 1;
+    out->rdev_minor = devices[index].minor;
+    out->rdev = ((uint64_t)out->rdev_major << 8) | out->rdev_minor;
+    out->blksize = 4096;
+}
+
+static int device_stat(void *object, KernelStat *out) {
+    device_stat_of(((Device *)object)->index, out);
+    return 0;
+}
+
+static void device_close(void *object) { free(object); }
+
+static const KernelFileOps device_ops = {
+    .scope = KSCOPE_PROCESS,
+    .read = device_read,
+    .write = device_write,
+    .lseek = device_lseek,
+    .poll_mask = device_poll_mask,
+    .get_flags = device_get_flags,
+    .set_flags = device_set_flags,
+    .stat = device_stat,
+    .close = device_close,
+};
+
+// ---- KernelFsOps ------------------------------------------------------------------------------
+
+static int devfs_open(void *instance, KernelFsNode dir, const char *relative, uint64_t kflags, uint32_t mode,
+                      KernelOpened *out) {
+    (void)mode;
+    KernelDevFs *fs = instance;
+    char name[KERNEL_PATH_MAX];
+    int error = kernel_generated_path(dir, relative, name, sizeof(name));
+    if (error) return error;
+    if (!*name) {
+        static const KernelDirEntry fixed[] = {
+            {".", 10, KERNEL_DT_DIR},       {"..", 1, KERNEL_DT_DIR},        {"null", 100, KERNEL_DT_CHR},
+            {"zero", 101, KERNEL_DT_CHR},   {"full", 102, KERNEL_DT_CHR},    {"urandom", 103, KERNEL_DT_CHR},
+            {"random", 104, KERNEL_DT_CHR}, {"shm", 105, KERNEL_DT_DIR},     {"net", TUN_DIRECTORY_INO, KERNEL_DT_DIR},
+            {"fuse", FUSE_INO, KERNEL_DT_CHR},
+        };
+        KernelDirEntry *entries = malloc(sizeof(fixed));
+        if (!entries) return -LINUX_ENOMEM;
+        memcpy(entries, fixed, sizeof(fixed));
+        return kernel_listing_open(fs, "", entries, sizeof(fixed) / sizeof(fixed[0]), 10, LINUX_TMPFS_MAGIC, kflags,
+                                   out);
+    }
+    int fd = magic_link(name);
+    if (fd != -1) {
+        GuestFileDescription *file = fd < 0 ? NULL : guest_fd_acquire(fs->files, fd);
+        if (!file) return -LINUX_ENOENT;
+        *out = (KernelOpened){.existing = file};
+        return 0;
+    }
+    if (tun_path(name) == 1) {
+        KernelDirEntry *entries = malloc(3 * sizeof(*entries));
+        if (!entries) return -LINUX_ENOMEM;
+        entries[0] = (KernelDirEntry){".", TUN_DIRECTORY_INO, KERNEL_DT_DIR};
+        entries[1] = (KernelDirEntry){"..", 10, KERNEL_DT_DIR};
+        entries[2] = (KernelDirEntry){"tun", TUN_INO, KERNEL_DT_CHR};
+        return kernel_listing_open(fs, name, entries, 3, TUN_DIRECTORY_INO, LINUX_TMPFS_MAGIC, kflags, out);
+    }
+    if (tun_path(name) == 2) return -LINUX_ENODEV;
+    if (tty_path(fs, name)) {
+        if (kflags & KOPEN_DIRECTORY) return -LINUX_ENOTDIR;
+        int64_t terminal = kernel_terminal_controlling(kernel_current);
+        if (terminal < 0) return (int)terminal;
+        if (kflags & KOPEN_PATH) return -LINUX_ENOENT; // the host's /dev/tty itself
+        return fs->open_terminal((uint32_t)terminal, kflags | KOPEN_NOCTTY, out);
+    }
+    if (fuse_path(name)) {
+        if (kflags & KOPEN_DIRECTORY) return -LINUX_ENOTDIR;
+        KernelTask *task = kernel_current;
+        return kernel_fuse_device_open(task && task->process ? task->process->instance : NULL, fs->files, kflags, out);
+    }
+    int index = device_index(name);
+    if (index < 0) return -LINUX_ENOENT;
+    if (kflags & KOPEN_DIRECTORY) return -LINUX_ENOTDIR;
+    Device *device = calloc(1, sizeof(*device));
+    if (!device) return -LINUX_ENOMEM;
+    *device = (Device){
+        .index = index,
+        .get_random = fs->get_random,
+        .open_flags = (unsigned)(kflags & (KOPEN_ACCMODE | KOPEN_NONBLOCK)),
+    };
+    *out = (KernelOpened){.resource = {.metadata = device, .kind = GUEST_FILE_KERNEL, .ops = &device_ops}};
+    return 0;
+}
+
+static int devfs_stat(void *instance, KernelFsNode dir, const char *relative, int nofollow, KernelStat *out) {
+    KernelDevFs *fs = instance;
+    char name[KERNEL_PATH_MAX];
+    int error = kernel_generated_path(dir, relative, name, sizeof(name));
+    if (error) return error;
+    memset(out, 0, sizeof(*out));
+    out->nlink = 1;
+    out->blksize = 4096;
+    if (!*name) {
+        out->ino = 10;
+        out->mode = 0040755u;
+        out->nlink = 2;
+        return 0;
+    }
+    int index = device_index(name);
+    if (index >= 0) {
+        device_stat_of(index, out);
+        return 0;
+    }
+    if (tun_path(name) == 1) {
+        out->ino = TUN_DIRECTORY_INO;
+        out->mode = 0040755u;
+        out->nlink = 2;
+        return 0;
+    }
+    if (tun_path(name) == 2) {
+        out->ino = TUN_INO;
+        out->mode = 0020666u;
+        out->rdev_major = 10;
+        out->rdev_minor = 200;
+        out->rdev = ((uint64_t)out->rdev_major << 8) | out->rdev_minor;
+        return 0;
+    }
+    if (fuse_path(name)) {
+        out->ino = FUSE_INO;
+        out->mode = 0020666u;
+        out->rdev_major = KERNEL_FUSE_DEVICE_MAJOR;
+        out->rdev_minor = KERNEL_FUSE_DEVICE_MINOR;
+        out->rdev = ((uint64_t)out->rdev_major << 8) | out->rdev_minor;
+        return 0;
+    }
+    int fd = magic_link(name);
+    if (fd < 0 || !guest_fd_get(fs->files, fd)) return -LINUX_ENOENT;
+    if (!nofollow) return KERNEL_FS_STAT_OPENED;
+    out->ino = 200u + (uint64_t)fd;
+    out->mode = 0120777u;
+    return 0;
+}
+
+static int64_t devfs_readlink(void *instance, KernelFsNode dir, const char *relative, char *out, size_t cap) {
+    (void)instance;
+    char name[KERNEL_PATH_MAX];
+    int error = kernel_generated_path(dir, relative, name, sizeof(name));
+    if (error) return error;
+    int fd = magic_link(name);
+    if (fd < 0 || fd > 2) return defines(name) ? -LINUX_EINVAL : -LINUX_ENOENT;
+    char target[] = "/proc/self/fd/0";
+    target[sizeof(target) - 2] = (char)('0' + fd);
+    size_t length = sizeof(target) - 1 < cap ? sizeof(target) - 1 : cap;
+    memcpy(out, target, length);
+    return (int64_t)length;
+}
+
+// A device file's path inside the file system, for /proc/self/fd and snapshots.
+static int devfs_describe_file(void *instance, const GuestFdResource *file, char *out, size_t cap) {
+    (void)instance;
+    if (file->ops != &device_ops) return -LINUX_ENOENT;
+    const char *name = devices[((const Device *)file->metadata)->index].name;
+    if (strlen(name) + 2 > cap) return -LINUX_ENAMETOOLONG;
+    out[0] = '/';
+    strcpy(out + 1, name);
+    return 0;
+}
+
+static int devfs_snapshot(void *instance, KernelFsSnapshot *out) {
+    (void)instance;
+    strcpy(out->kind, "devfs");
+    return 0;
+}
+
+static int devfs_statfs(void *instance, KernelFsNode dir, const char *path, KernelStatfs *out) {
+    (void)instance; (void)dir; (void)path;
+    memset(out, 0, sizeof(*out));
+    out->f_type = LINUX_TMPFS_MAGIC;
+    out->f_bsize = 4096;
+    out->f_frsize = 4096;
+    out->f_namelen = 255;
+    return 0;
+}
+
+const KernelFsOps kernel_devfs_ops = {
+    .open = devfs_open,
+    .stat = devfs_stat,
+    .statfs = devfs_statfs,
+    .readlink = devfs_readlink,
+    .describe = kernel_generated_describe,
+    .describe_file = devfs_describe_file,
+    .node_of = kernel_generated_node_of,
+    .node_release = kernel_generated_node_release,
+    .snapshot = devfs_snapshot,
+};

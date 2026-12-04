@@ -1,0 +1,41 @@
+#ifndef ELF_RUNTIME_CORE_HOST_MEMORY_H
+#define ELF_RUNTIME_CORE_HOST_MEMORY_H
+
+// Host memory objects: memory that is not any process's own, which every process holding a handle
+// of it maps and sees the same, as Linux's shmem inodes are (refactor/03-files.md, "tmpfs").
+// tmpfs keeps each file's bytes in one (core/fs/tmpfs.c): its reads and writes copy through a view
+// of it, and a guest's MAP_SHARED mapping of the file maps it, so both see one copy of the bytes,
+// in every process of the instance.
+//
+// Every host section of sources.txt provides these functions, as it provides host_sync.c:
+//   Linux    a memfd (memfd_create): it grows and shrinks with ftruncate.
+//   macOS    an unlinked temporary file, as the worker's memfds are (host/darwin/darwin_file.c).
+//   Windows  a section of the paging file made with SEC_RESERVE, of a fixed capacity: its pages
+//            are committed as the object grows, through any view, and every view of every process
+//            sees them (host/win32/memory.h maps such a section as a guest's shared mapping).
+//
+// A handle is the host's: a file descriptor (close-on-exec) or a HANDLE (not inheritable). The
+// object holds `capacity` bytes at most; a caller that needs more makes a new object and copies.
+// Bytes the object never held read as zero. Each call returns 0 or a negative Linux errno.
+
+#include <stddef.h>
+#include <stdint.h>
+
+// The capacity an object made for `requested` bytes has: UINT64_MAX where an object grows as far
+// as it is asked to (POSIX hosts), else `requested` rounded up to the host's allocation granularity.
+uint64_t host_memory_capacity(uint64_t requested);
+// A new object, holding nothing yet, of host_memory_capacity(capacity) bytes.
+int host_memory_create(uint64_t capacity, int64_t *handle);
+// Makes [from, to) of the object usable, `view` being a view of it in this process
+// (host_memory_map) that covers `to`. What was there before keeps its contents.
+int host_memory_grow(int64_t handle, void *view, uint64_t from, uint64_t to);
+// Gives the host back what the object holds past `size`, which then reads as zero:
+// -LINUX_ENOTSUP where the host cannot (Windows keeps a section's committed pages).
+int host_memory_trim(int64_t handle, uint64_t size);
+// A view of the object's first `length` bytes in this process, readable and writable, or NULL. The
+// bytes the object does not hold must not be touched through it.
+void *host_memory_map(int64_t handle, uint64_t length);
+void host_memory_unmap(void *view, uint64_t length);
+void host_memory_close(int64_t handle);
+
+#endif

@@ -1,0 +1,201 @@
+#ifndef ELF_RUNTIME_CORE_NET_EGRESS_H
+#define ELF_RUNTIME_CORE_NET_EGRESS_H
+
+// Where the guest's network traffic goes (refactor/10-network.md). There is no network stack of
+// the guest's own: a guest AF_INET or AF_INET6 socket is a host socket (core/net/socket.c), and the
+// instance's egress handler is asked at the system calls that pick a destination: connect of a
+// TCP socket, and sendto, sendmsg and connect of a UDP socket. For each destination it answers
+// direct (the plain host socket, as without a handler), through a proxy (a SOCKS5 server,
+// core/net/socks5.h), or refused. Loopback destinations and AF_UNIX sockets never reach it. It
+// also sees every DNS query on its way to a name server first (dns_query), which the configured
+// handler gives its DNS strategies (core/net/dns.h).
+//
+// The handler belongs to the instance (core/instance/instance.h, Instance.egress): every process of an
+// instance sees the same one, and the launcher configures it. What it holds (a proxy's
+// credentials) never reaches the guest: it is not in the guest's environment, files or memory.
+//
+// Pure: no host calls. The host socket calls stay in core/net/socket.c.
+
+#include "identity.h"
+
+#include <stddef.h>
+#include <stdint.h>
+
+// A destination: an IPv4 or IPv6 address, or a domain name (however the handler learned it), and
+// a port.
+typedef enum {
+    KERNEL_NET_INET = 1,  // address[0..3]
+    KERNEL_NET_INET6,     // address[0..15]
+    KERNEL_NET_NAME,      // name, 1..255 bytes
+} KernelNetFamily;
+
+typedef struct {
+    uint16_t family; // KernelNetFamily
+    uint16_t port;   // host byte order
+    uint8_t address[16];
+    char name[256];  // NUL-terminated
+} KernelNetEndpoint;
+
+// True for the destinations that stay in the guest and never go through a handler: those
+// kernel_net_classify (core/net/identity.h) does not call outside. 127.0.0.0/8, ::1,
+// ::ffff:127.0.0.0/104, the unspecified addresses (which Linux connects to loopback), the guest's
+// own eth0 address, and the gateway, which is the host.
+int kernel_net_is_local(const KernelNetEndpoint *endpoint);
+
+// The address of an IPv4 or IPv6 endpoint (all zero for a name), and an endpoint at an address.
+KernelNetAddress kernel_net_endpoint_address(const KernelNetEndpoint *endpoint);
+KernelNetEndpoint kernel_net_endpoint_at(const KernelNetAddress *address, uint16_t port);
+
+// Writes `endpoint` as text ("1.2.3.4:80", "[::1]:53", "example.com:443"). Returns its length.
+size_t kernel_net_format(const KernelNetEndpoint *endpoint, char *out, size_t capacity);
+
+typedef enum {
+    KERNEL_EGRESS_STREAM,   // a TCP connection (connect)
+    KERNEL_EGRESS_DATAGRAM, // UDP datagrams (sendto, sendmsg, connect of a UDP socket)
+} KernelEgressTransport;
+
+typedef enum {
+    KERNEL_EGRESS_DIRECT, // the plain host socket
+    KERNEL_EGRESS_PROXY,  // through route.proxy
+    KERNEL_EGRESS_REFUSE, // the call fails with route.error
+} KernelEgressAction;
+
+// A SOCKS5 server (RFC 1928): its address (an IPv4 or IPv6 address, never a name), and the
+// username and password of RFC 1929; an empty username offers no authentication.
+typedef struct {
+    KernelNetEndpoint server;
+    char username[256];
+    char password[256];
+} KernelSocksProxy;
+
+typedef struct {
+    KernelEgressAction action;
+    int error;                     // REFUSE: a positive Linux errno
+    const KernelSocksProxy *proxy; // PROXY; lives as long as the handler
+} KernelEgressRoute;
+
+// What the DNS hook makes of one query (KernelEgress.dns_query).
+typedef enum {
+    // Not the handler's: a UDP query is routed as any datagram (route); a query over TCP goes to
+    // the name server the guest connected to, as route says for a connection there.
+    KERNEL_EGRESS_DNS_PASS,
+    KERNEL_EGRESS_DNS_ANSWER,  // the reply is answer[0..size)
+    KERNEL_EGRESS_DNS_FORWARD, // the query goes to `server`, along `route`, over `transport`
+    KERNEL_EGRESS_DNS_DROP,    // nothing is sent and nothing comes back
+} KernelEgressDnsVerdict;
+
+typedef struct {
+    // In: how the guest sent the query (DATAGRAM: a UDP datagram; STREAM: one message of a TCP
+    // connection, without its length prefix). FORWARD: how it goes on.
+    KernelEgressTransport transport;
+    // In: the name server the guest sent it to (the resolv.conf one, or any other). FORWARD: where
+    // it goes; the guest still receives the reply from its own server.
+    KernelNetEndpoint server;
+    KernelEgressRoute route; // FORWARD
+    uint8_t *answer;         // in: room for a reply, `capacity` bytes
+    size_t capacity;
+    size_t size; // ANSWER: the reply's length
+} KernelEgressDns;
+
+// The handler. Both functions are called from system calls, with the process locks held, and must
+// not block.
+typedef struct KernelEgress KernelEgress;
+struct KernelEgress {
+    // Decides where traffic to `destination` goes. The handler may rewrite *destination: a proxied
+    // connection then asks the proxy for the rewritten one (an address mapped back to the name it
+    // stands for, say), while the guest goes on seeing its own (getpeername, recvfrom).
+    void (*route)(const KernelEgress *egress, KernelEgressTransport transport, KernelNetEndpoint *destination,
+                  KernelEgressRoute *route);
+    // The DNS hook: every query the guest sends to port 53 comes here first, before it is routed:
+    // each UDP datagram (also one to a loopback name server), and each message of a TCP connection
+    // to a name server outside, which the socket frames (core/net/socket.c). Returns a
+    // KernelEgressDnsVerdict, or a negative Linux errno that the send fails with. NULL: no DNS
+    // interception, and port 53 is routed like any other.
+    int (*dns_query)(const KernelEgress *egress, const uint8_t *query, size_t size, KernelEgressDns *dns);
+};
+
+// ---- Audit --------------------------------------------------------------------------------------
+
+typedef enum {
+    KERNEL_EGRESS_AUDIT_DNS,   // a query, and what the DNS strategies made of it
+    KERNEL_EGRESS_AUDIT_ROUTE, // a destination, and where it goes
+} KernelEgressAuditKind;
+
+// One decision of the configured handler. The pointers live as long as the call.
+typedef struct {
+    KernelEgressAuditKind kind;
+    KernelEgressTransport transport;
+    // DNS: the name asked. ROUTE: the name the destination's address stands for (fake-ip), or NULL.
+    const char *name;
+    uint16_t type; // DNS: the query type
+    // DNS: the keyword of the strategy that decided ("fake-ip", "nxdomain", ...), "" when no rule
+    // matched. ROUTE: "direct", "proxy" or "refuse".
+    const char *decision;
+    const KernelNetEndpoint *destination; // DNS: the guest's name server. ROUTE: as the guest gave it
+    // DNS: the name server the query is sent to; NULL when it was answered or passed on as it is.
+    // ROUTE: the destination as the proxy is asked for it.
+    const KernelNetEndpoint *mapped;
+    const KernelNetAddress *addresses; // DNS: the addresses answered
+    size_t address_count;
+} KernelEgressAuditEvent;
+
+typedef struct {
+    void (*record)(void *context, const KernelEgressAuditEvent *event); // NULL: no audit
+    void *context;
+} KernelEgressAudit;
+
+// ---- The configured handler -----------------------------------------------------------------------
+
+struct KernelDnsRules;
+struct KernelDnsMapAccess;
+
+// The handler a launcher configures: one action for every destination that is not local
+// (kernel_egress_parse), and the DNS strategies (kernel_egress_set_dns, core/net/dns.h).
+typedef struct {
+    KernelEgress egress;       // route and dns_query of this handler
+    KernelEgressAction action;
+    int error;                 // REFUSE
+    KernelSocksProxy proxy;    // PROXY
+    // The DNS rules (owned); NULL: none, and every query is routed as any datagram. They are
+    // replaced as a whole; what they gave out is in the instance's table, `dns_map`.
+    struct KernelDnsRules *dns;
+    const struct KernelDnsMapAccess *dns_map; // kernel_egress_attach
+    KernelEgressAudit audit;   // optional
+} KernelEgressConfig;
+
+// Reads `spec`:
+//   direct                                  every destination directly (no handler)
+//   deny                                    every destination refused with ENETUNREACH, as a
+//                                           host with no route outside (Docker's --network none)
+//   socks5://[USER[:PASSWORD]@]HOST:PORT    every destination through this SOCKS5 server; HOST
+//                                           is an IPv4 address or a bracketed IPv6 address; USER
+//                                           and PASSWORD may use %XX escapes
+// Returns NULL, or a message saying what is wrong with it. It starts `config` afresh, without DNS
+// rules: set those after it.
+const char *kernel_egress_parse(const char *spec, KernelEgressConfig *config);
+
+// Reads the DNS setting: the rules of kernel_dns_rules_parse (NULL or "": none, as before there
+// were rules). Checks them against the egress action: remote and fake-ip need a SOCKS5 server,
+// which resolves fake-ip's names. Returns NULL, or what is wrong, with *line its statement's line.
+const char *kernel_egress_set_dns(KernelEgressConfig *config, const char *rules, unsigned *line);
+
+// Gives the handler the instance's name table (Instance.dns_map; NULL where there is none), set to
+// the pools of the rules' fake-ip. Returns NULL, or what is wrong: fake-ip without a table, or a
+// table another setting set up.
+const char *kernel_egress_attach(KernelEgressConfig *config, const struct KernelDnsMapAccess *map);
+
+// The handler of `config` for Instance.egress: NULL when it sends every destination directly and
+// has no DNS rules.
+const KernelEgress *kernel_egress_of(const KernelEgressConfig *config);
+
+// Frees what the configuration owns (its DNS rules).
+void kernel_egress_release(KernelEgressConfig *config);
+
+// Reads an IPv4 address, or an IPv6 one in RFC 4291 text without an embedded IPv4 part, from
+// text[0..length). 0 or -1.
+int kernel_net_parse_address(const char *text, size_t length, KernelNetAddress *address);
+// Reads "IPV4[:PORT]" or "[IPV6][:PORT]" from text[0..length); without a port, the port is
+// `default_port`, which 0 makes required. The port is 1..65535. 0 or -1.
+int kernel_net_parse_endpoint(const char *text, size_t length, uint16_t default_port, KernelNetEndpoint *endpoint);
+
+#endif

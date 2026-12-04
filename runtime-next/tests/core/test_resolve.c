@@ -1,0 +1,195 @@
+// Path resolution across mounts (core/fd/files.c, kernel_path_resolve) through the file system calls:
+// symbolic links whose targets lead into another mount, ".." across mount boundaries, loops,
+// O_NOFOLLOW, AT_SYMLINK_NOFOLLOW, trailing slashes and magic links. The root and /data are two
+// tmpfs instances; /proc is procfs.
+
+#include "guest_calls.h"
+#include "fs/builtin.h"
+
+#include <stdio.h>
+
+static KernelTmpFs root_fs, data_fs;
+static KernelBuiltinMounts vfs;
+
+static void setup(void) {
+    guest_calls_init();
+    CHECK_EQ(kernel_tmpfs_init(&root_fs), 0);
+    CHECK_EQ(kernel_tmpfs_init(&data_fs), 0);
+    CHECK(kernel_files_mount(&files, "/", &kernel_tmpfs_ops, &root_fs, (KernelFsNode){0}, 0) != NULL);
+    // The root has no "data" directory: the mount covers the name all the same.
+    CHECK(kernel_files_mount(&files, "/data", &kernel_tmpfs_ops, &data_fs, (KernelFsNode){0}, 0) != NULL);
+    kernel_builtin_init(&vfs, GUEST_X86_64, KERNEL_BUILTIN_PROC, &memory, &table, fill_random, pid, ppid);
+    CHECK_EQ(kernel_builtin_mount(&vfs, &files), 0);
+}
+
+// Creates `path` with `text` in it, executable.
+static void make_file(const char *path, const char *text) {
+    int64_t fd = open_path(path, KOPEN_WRONLY | KOPEN_CREAT | KOPEN_EXCL, 0755);
+    CHECK(fd >= 0);
+    CHECK_EQ(write_text(fd, text), (int64_t)strlen(text));
+    close_fd(fd);
+}
+
+// What the file at `path` holds ("" when it does not open).
+static const char *contents(const char *path) {
+    static char text[256];
+    int64_t fd = open_path(path, KOPEN_RDONLY, 0);
+    text[0] = 0;
+    if (fd >= 0) strcpy(text, read_text(fd, sizeof(text) - 1));
+    close_fd(fd);
+    return text;
+}
+
+static void test_links_across_mounts(void) {
+    CHECK_EQ(make_dir("/etc", 0755), 0);
+    CHECK_EQ(make_dir("/data/dir", 0755), 0);
+    make_file("/data/file", "data");
+    make_file("/etc/conf", "conf");
+    make_file("/data/dir/f", "inner");
+
+    // An absolute target in another mount, and one from that mount back into the root.
+    CHECK_EQ(symlink_at("/data/file", "/etc/link"), 0);
+    CHECK(!strcmp(contents("/etc/link"), "data"));
+    CHECK_EQ(symlink_at("/etc/conf", "/data/up"), 0);
+    CHECK(!strcmp(contents("/data/up"), "conf"));
+    // A relative target whose ".." leaves the mount at its root.
+    CHECK_EQ(symlink_at("../etc/conf", "/data/rel"), 0);
+    CHECK(!strcmp(contents("/data/rel"), "conf"));
+    // A link to a directory of another mount, in the middle of a path.
+    CHECK_EQ(symlink_at("/data/dir", "/lnkdir"), 0);
+    CHECK(!strcmp(contents("/lnkdir/f"), "inner"));
+    CHECK(!strcmp(contents("/etc/../lnkdir/./f"), "inner"));
+    // ".." after a link goes up from where the link led, as Linux.
+    CHECK(!strcmp(contents("/lnkdir/../file"), "data"));
+    // A chain of links that crosses mounts twice.
+    CHECK_EQ(symlink_at("/lnkdir", "/data/back"), 0);
+    CHECK(!strcmp(contents("/data/back/f"), "inner"));
+
+    LinuxStatX86_64 status, target;
+    CHECK_EQ(stat_path("/etc/link", &status), 0);
+    CHECK_EQ(stat_path("/data/file", &target), 0);
+    CHECK(status.st_ino == target.st_ino && status.st_dev == target.st_dev);
+    CHECK_EQ(lstat_path("/etc/link", &status), 0);
+    CHECK_EQ(status.st_mode & 0170000, 0120000);
+    int64_t result;
+    CHECK(!strcmp(read_link("/etc/link", &result), "/data/file"));
+    CHECK_EQ(access_path("/etc/link", 4), 0);
+
+    // execve's loading follows links too.
+    KernelFileBytes bytes;
+    CHECK_EQ(symlink_at("/data/file", "/prog"), 0);
+    CHECK_EQ(kernel_files_load(&files, "/prog", &bytes, NULL), 0);
+    CHECK(bytes.size == 4 && !memcmp(bytes.data, "data", 4));
+    kernel_file_bytes_release(&bytes);
+}
+
+static void test_last_component(void) {
+    // O_NOFOLLOW stops at the link; O_PATH with it opens the link itself.
+    CHECK_EQ(open_path("/etc/link", KOPEN_RDONLY | KOPEN_NOFOLLOW, 0), -LINUX_ELOOP);
+    int64_t fd = open_path("/etc/link", KOPEN_PATH | KOPEN_NOFOLLOW, 0);
+    CHECK(fd >= 0);
+    LinuxStatX86_64 status;
+    CHECK_EQ(stat_fd(fd, &status), 0);
+    CHECK_EQ(status.st_mode & 0170000, 0120000);
+    close_fd(fd);
+    // A link to a directory with a trailing slash is the directory, whether or not stat follows.
+    CHECK_EQ(stat_at(CWD, "/lnkdir/", KERNEL_AT_SYMLINK_NOFOLLOW, &status), 0);
+    CHECK_EQ(status.st_mode & 0170000, 0040000);
+    // A link to a file with one is not a directory.
+    CHECK_EQ(open_path("/etc/link/", KOPEN_RDONLY, 0), -LINUX_ENOTDIR);
+    CHECK_EQ(stat_path("/etc/link/", &status), -LINUX_ENOTDIR);
+    // Calls on the name itself never follow it, slash or not.
+    CHECK_EQ(unlink_at("/lnkdir/", 0), -LINUX_ENOTDIR);
+    CHECK_EQ(remove_dir("/lnkdir/"), -LINUX_ENOTDIR);
+    CHECK_EQ(make_dir("/lnkdir", 0755), -LINUX_EEXIST);
+    // A dangling link: mkdir does not follow it, open(O_CREAT) creates its target, O_EXCL does not.
+    CHECK_EQ(symlink_at("/data/made", "/dangle"), 0);
+    CHECK_EQ(make_dir("/dangle", 0755), -LINUX_EEXIST);
+    CHECK_EQ(open_path("/dangle", KOPEN_WRONLY | KOPEN_CREAT | KOPEN_EXCL, 0644), -LINUX_EEXIST);
+    fd = open_path("/dangle", KOPEN_WRONLY | KOPEN_CREAT, 0644);
+    CHECK(fd >= 0);
+    close_fd(fd);
+    CHECK_EQ(stat_path("/data/made", &status), 0);
+    // Renaming through a link whose target is in another mount crosses mounts.
+    CHECK_EQ(rename_at("/lnkdir/f", "/g", 0), -LINUX_EXDEV);
+    CHECK_EQ(rename_at("/lnkdir/f", "/data/g", 0), 0);
+    CHECK_EQ(rename_at("/data/g", "/lnkdir/f", 0), 0);
+    // A hard link of what a link names, with AT_SYMLINK_FOLLOW.
+    CHECK_EQ(link_at("/etc/link", "/data/hard", KERNEL_AT_SYMLINK_FOLLOW), 0);
+    CHECK(!strcmp(contents("/data/hard"), "data"));
+    CHECK_EQ(link_at("/etc/link", "/data/hard2", 0), -LINUX_EXDEV);
+}
+
+static void test_directories(void) {
+    // The working directory through a link is where the link leads; ".." from it crosses mounts.
+    CHECK_EQ(change_dir("/lnkdir"), 0);
+    CHECK(!strcmp(cwd(), "/data/dir"));
+    CHECK(!strcmp(contents("f"), "inner"));
+    CHECK(!strcmp(contents("../file"), "data"));
+    CHECK(!strcmp(contents("../../etc/conf"), "conf"));
+    CHECK(!strcmp(contents("../../../../etc/conf"), "conf"));
+    CHECK_EQ(change_dir(".."), 0);
+    CHECK(!strcmp(cwd(), "/data"));
+    CHECK_EQ(change_dir(".."), 0);
+    CHECK(!strcmp(cwd(), "/"));
+    // A directory descriptor in /data: relative paths and links from it.
+    int64_t dir = open_path("/data/dir", KOPEN_RDONLY | KOPEN_DIRECTORY, 0);
+    CHECK(dir >= 0);
+    int64_t fd = open_at(dir, "../up", KOPEN_RDONLY, 0);
+    CHECK(fd >= 0 && !strcmp(read_text(fd, 16), "conf"));
+    close_fd(fd);
+    fd = open_at(dir, "../../etc/link", KOPEN_RDONLY, 0);
+    CHECK(fd >= 0 && !strcmp(read_text(fd, 16), "data"));
+    close_fd(fd);
+    close_fd(dir);
+    CHECK_EQ(change_dir("/etc/link"), -LINUX_ENOTDIR);
+}
+
+static void test_loops(void) {
+    CHECK_EQ(symlink_at("/data/loop2", "/loop1"), 0);
+    CHECK_EQ(symlink_at("/loop1", "/data/loop2"), 0);
+    CHECK_EQ(open_path("/loop1", KOPEN_RDONLY, 0), -LINUX_ELOOP);
+    LinuxStatX86_64 status;
+    CHECK_EQ(stat_path("/loop1/x", &status), -LINUX_ELOOP);
+    CHECK_EQ(lstat_path("/loop1", &status), 0);
+    CHECK_EQ(symlink_at("self", "/data/self"), 0);
+    CHECK_EQ(stat_path("/data/self", &status), -LINUX_ELOOP);
+    // 40 links in a row resolve; 41 do not (Linux's MAXSYMLINKS).
+    char name[32], target[32];
+    for (int i = 1; i <= 41; ++i) {
+        snprintf(name, sizeof(name), "/chain%d", i);
+        snprintf(target, sizeof(target), (i - 1) % 2 ? "/data/chain%d" : "/chain%d", i - 1);
+        if (i % 2) memmove(name + 5, name, strlen(name) + 1), memcpy(name, "/data", 5);
+        CHECK_EQ(symlink_at(i == 1 ? "/etc/conf" : target, name), 0);
+    }
+    CHECK(!strcmp(contents("/chain40"), "conf"));
+    CHECK_EQ(open_path("/data/chain41", KOPEN_RDONLY, 0), -LINUX_ELOOP);
+}
+
+static void test_magic_links(void) {
+    // A link to a magic link opens the open file it names, as the magic link does.
+    int64_t fd = open_path("/etc/conf", KOPEN_RDONLY, 0);
+    CHECK(fd >= 0);
+    char target[32];
+    snprintf(target, sizeof(target), "/proc/self/fd/%d", (int)fd);
+    CHECK_EQ(symlink_at(target, "/data/magic"), 0);
+    int64_t again = open_path("/data/magic", KOPEN_RDONLY, 0);
+    CHECK(again >= 0 && guest_fd_file(&table, (int)again) == guest_fd_file(&table, (int)fd));
+    close_fd(again);
+    // /proc/self is an ordinary link: its target is a directory of procfs.
+    LinuxStatX86_64 status;
+    CHECK_EQ(stat_path("/proc/self/fd", &status), 0);
+    CHECK_EQ(status.st_mode & 0170000, 0040000);
+    close_fd(fd);
+}
+
+int main(void) {
+    setup();
+    test_links_across_mounts();
+    test_last_component();
+    test_directories();
+    test_loops();
+    test_magic_links();
+    guest_fd_table_close_all(&table);
+    return check_result();
+}

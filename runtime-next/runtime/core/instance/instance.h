@@ -1,0 +1,273 @@
+#ifndef ELF_RUNTIME_CORE_INSTANCE_H
+#define ELF_RUNTIME_CORE_INSTANCE_H
+
+// The kernel state every process of one instance shares (refactor/07-instance.md, 7.2;
+// refactor/ARCHITECTURE.md, "Instance"): the process table, which holds pids and tids, parents,
+// process groups, sessions and controlling terminals (core/instance/process_table.h), its AF_UNIX sockets
+// (core/net/unix.h, refactor/14-unix-sockets.md), the names of TCP and UDP sockets on the guest's own addresses (its loopback
+// network, core/net/loopback.h), and where other network traffic goes (refactor/10-network.md). A process reaches it only through
+// KernelProcess.instance, whatever holds it: memory every process of the instance maps
+// (core/instance/instance_local.c, with the table in memory the host shares between its processes), or a
+// supervisor over IPC (macOS).
+//
+// Operations return what the system call returns: a value, or a negative Linux errno.
+
+#include "abi/cpu_model.h"
+#include "core/instance/channel.h"
+#include "core/fs/dcache.h"
+#include "core/fd/fd_table.h"
+#include "core/fd/file_lock.h"
+#include "core/fs/fuse/conn.h"
+#include "core/fs/tmpfs.h"
+#include "core/event/futex.h"
+#include "core/event/shared_events.h"
+#include "core/event/shared_pipe.h"
+#include "core/host_sync.h"
+#include "core/instance/lease.h"
+#include "core/fs/mount_space.h"
+#include "core/net/dns_map.h"
+#include "core/net/loopback.h"
+#include "core/net/socket_state.h"
+#include "core/net/unix.h"
+#include "core/instance/object.h"
+#include "core/instance/process_table.h"
+#include "core/event/wake.h"
+
+#include <stddef.h>
+#include <stdint.h>
+
+struct KernelEgress;
+
+// ---- Keepers ------------------------------------------------------------------------------------
+//
+// A keeper is a host process that keeps the memory of a member host process after that process
+// ends (the Linux worker's, which shares its address space: host/linux/host_process.h), so that what the
+// process left in its memory can still be done: its robust futex lists walked when SIGKILL or a
+// crash ended it (core/task/sys_process.h, "Who walks a robust list"). The process registers its keeper
+// here once it has memory another process can see, before it runs guest code that could put a
+// robust futex there (kernel_instance_keep); the keeper says when its walk is done
+// (kernel_instance_kept); whoever reaps the process waits for that before it reaps
+// (kernel_instance_process_ending), so the walk ends before the parent's wait returns, and before
+// the process's tids and its host process's id can be handed out again. Keepers are host state:
+// a snapshot saves none, and a restored process registers a new one.
+typedef struct {
+    _Atomic int64_t host;   // the member's host process; 0 for a free entry
+    // Its keeper's host process; negated while the keeper walks (kernel_instance_keeping); 0 once
+    // the keeper is done, or gone.
+    _Atomic int64_t keeper;
+} KernelKeeper;
+
+typedef struct {
+    KernelKeeper entries[KERNEL_PID_SLOTS]; // at most one per process, as the table holds them
+} KernelKeepers;
+
+typedef struct Instance Instance;
+struct Instance {
+    // Instance membership and the owners of shared objects (core/instance/process_table.h).
+    // On Darwin these records use host pids, with guest-visible process control still served by
+    // the supervisor's private table (host/darwin/instance_jobs.c).
+    KernelProcessTable *processes;
+    // One operation on the instance's loopback network (core/net/loopback.h), which the
+    // implementation applies to its table (kernel_loopback_apply) under its lock. NULL where the
+    // instance has none: internet sockets are then the host's as they are, on its loopback.
+    int64_t (*loopback)(Instance *instance, KernelLoopbackOperation operation, KernelLoopbackName *name,
+                        KernelLoopbackName *other);
+    // Where guest AF_INET and AF_INET6 traffic goes (core/net/egress.h), as the launcher
+    // configured it; NULL sends every destination directly.
+    const struct KernelEgress *egress;
+    // The instance's table of names and the addresses its DNS strategies gave them
+    // (core/net/dns_map.h), one operation at a time under its lock; NULL where the instance has
+    // none. The egress handler reaches it through what it was given (kernel_egress_attach), and a
+    // snapshot saves it.
+    const KernelDnsMapAccess *dns_map;
+    // The instance's message channels (core/instance/channel.h), its mount namespace (core/fs/mount_space.h)
+    // and the open files of its FUSE mounts (core/fs/fuse/conn.h): state its processes share, in
+    // memory they all map. NULL where the instance has no such memory (Windows ARM64):
+    // /dev/fuse then answers ENODEV and mount(2) adds nothing.
+    KernelChannels *channels;
+    KernelMountSpace *mounts;
+    KernelFuseShared *fuse;
+    // The keepers of the instance's host processes (above). NULL where the instance has no shared
+    // memory: nothing keeps a process's memory then.
+    KernelKeepers *keepers;
+    // The instance's file leases (core/instance/lease.h), under the lock word in the table. NULL where the
+    // instance has no shared memory: each process then keeps its own.
+    KernelLeaseTable *leases;
+    // Served by the instance broker (refactor/13-broker.md): makes the host handle `handle`, open
+    // in the host process of guest process `from_guest_pid`, a handle of this process (*out):
+    // close-on-exec, not inheritable, the same open file (shared offset and status flags), but
+    // for the Linux broker's /proc fallback (13-broker.md, section 6), which opens the same file
+    // anew. 0, or -ESRCH (not a live process of the instance), -EBADF (no such handle in it),
+    // -EPERM (the broker refused), -EIO (no broker answered). NULL where there is no broker: what needs it (FUSE passthrough,
+    // refactor/12-fuse.md, section 9) is then not offered, and FUSE_DEV_IOC_BACKING_OPEN fails
+    // with EOPNOTSUPP.
+    int (*import_handle)(Instance *instance, int32_t from_guest_pid, int64_t handle, int64_t *out);
+    // Served by the broker too (13-broker.md, "Holding a handle"): the broker keeps a copy of this
+    // process's host handle `handle` (the same open file) under the id *id, until a fetch that
+    // releases it or a release; any process of the instance fetches a copy of it for itself (*out,
+    // as import_handle's). What a host file in flight in an AF_UNIX socket and a FUSE passthrough
+    // backing file are. 0, or -ENOBUFS (the broker holds too many), -EBADF (no such hold), -EIO.
+    // NULL where there is no broker: host files do not travel in SCM_RIGHTS (EOPNOTSUPP).
+    int (*hold_handle)(Instance *instance, int64_t handle, int64_t *id);
+    int (*fetch_handle)(Instance *instance, int64_t id, int release, int64_t *out);
+    int (*release_handle)(Instance *instance, int64_t id);
+    // Makes `handle`, a host handle this process owns (what import_handle and fetch_handle give),
+    // an open file of the host's own kind (GUEST_FILE_NATIVE) with open flags `kflags` (KOPEN_*:
+    // the access mode and status flags): what FUSE passthrough does its I/O with
+    // (refactor/12-fuse.md, section 9) and what a host file received in SCM_RIGHTS becomes. Takes
+    // `handle` in every case. 0 or a negative Linux errno. Set with import_handle.
+    int (*open_handle)(Instance *instance, int64_t handle, uint64_t kflags, GuestFdResource *out);
+    // Host-backed files eligible for the native fallback on this instance's Unix queues.
+    // A negative result means the file must use the core description transport.
+    int64_t (*unix_host_handle)(const GuestFdResource *resource);
+    // This process's view of the instance's AF_UNIX sockets (core/net/unix.h) and of its wake-ups
+    // (core/event/wake.h). NULL where the instance has no shared memory.
+    KernelUnix *unix_sockets;
+    KernelWake *wake;
+    // The tmpfs records every process of the instance shares (core/fs/tmpfs.h): every tmpfs the
+    // workers mount is one of its mounts, by name. NULL where the instance has no shared memory:
+    // each process then keeps its tmpfs to itself.
+    KernelTmpStore *tmpfs;
+    KernelTmpFs *tmpfs_rights_views; // local views by store mount index, for descriptors received by ID
+    // The journal of changes to names the directory entry cache keeps (core/fs/dcache.h), through
+    // which a process hears of what the others changed. NULL where the instance has no shared
+    // memory: core/ then trusts no file system's names but an immutable one's.
+    KernelDcacheJournal *dcache;
+    // The instance's objects (core/instance/object.h), which its processes' shared mappings hold, and the
+    // table where the futexes of those mappings wait (core/event/futex.h). NULL where the instance has
+    // no shared memory: no mapping then names an object, and every futex is its process's.
+    KernelObjects *objects;
+    KernelFutexShared *futexes;
+    KernelInstanceLocks *file_locks;
+    KernelSharedEvents *events;
+    KernelHostReadyLocal *host_ready;
+    KernelSharedSockets *inet_sockets;
+    GuestFileDescription **description_files; // weak wrappers by instance ID, under the guest FD lock
+    int (*export_socket)(Instance *instance, KernelObjectId description, uintptr_t socket);
+    int (*fetch_socket)(Instance *instance, KernelObjectId description, uintptr_t *socket);
+    // Native transports retained by the broker for an open socket description's lifetime.
+    int (*pin_socket)(Instance *instance, KernelObjectId description, uintptr_t socket);
+    void (*reap_sockets)(Instance *instance);
+    KernelSharedFifos *fifos;
+    // signal_send and shared_object (ARCHITECTURE.md) join when their callers move here: the
+    // macOS worker's signals with its remote implementation, SysV IPC with 7.3.
+};
+
+// ---- The instance in memory its processes map (core/instance/instance_local.c) ---------------------------
+
+// What every process of the instance maps: its process table, and its loopback network's table and
+// DNS name table, each with the lock word that guards it (kernel_ptable_lock_word). Fixed-size
+// and without pointers,
+// as the process table is: Linux maps it MAP_SHARED before the first fork, Windows puts it in the
+// section each fork child inherits.
+//
+// Layout: every record first, then, last and in a type of its own (KernelChannelPayloads), the
+// channels' message bytes, which a process attaches separately (kernel_channels_attach). Those
+// are transient: no snapshot ever saves them. Today a snapshot saves `processes`, `dns` and the
+// files of the tmpfs mounts of `tmpfs` (not the records' bytes), and refuses while a runtime mount
+// exists (core/snapshot/snapshot.c); one that saves more records stops
+// before `payloads`, because freezing drains or requeues every message first
+// (refactor/12-fuse.md, section 10), and a restored instance starts with them zeroed.
+//
+// Zeroed is empty. The host gives a new instance's memory zeroed, as fresh shared memory is (an
+// anonymous MAP_SHARED mapping on Linux, a new section on Windows), and every table here reads
+// all zeroes as empty but for a few header words: formatting writes those only
+// (kernel_local_instance_init), and a page of a table is first touched when something is put in
+// it. The tables are sized for the most an instance may hold (instance_limits.h), tens of
+// megabytes, of which a process that starts and ends touches a few pages; memset would fault in
+// every one of them. A format function that is given memory that held something (a snapshot's
+// table, a test's) is given it zeroed again by its caller.
+typedef struct {
+    KernelPidTable processes;
+    _Atomic uint32_t loopback_lock;
+    _Atomic uint32_t dns_lock;
+    KernelLoopbackTable loopback;
+    KernelDnsMap dns;
+    KernelChannelArea channels;
+    KernelMountSpace mounts;
+    KernelFuseShared fuse;
+    KernelWakeArea wake;
+    KernelUnixArea unix_sockets;
+    KernelUnixData unix_data;
+    KernelKeepers keepers; // host state, which no snapshot saves
+    KernelLeaseTable leases;
+    KernelTmpStore tmpfs;
+    KernelDcacheJournal dcache; // host state too: what the directory entry caches forget
+    GuestHostCpu host_cpu;      // host state too: the host's CPU, read once (abi/cpu_model.h)
+    KernelObjectTable objects;      // host state too: a snapshot records what a mapping maps
+    KernelSharedFutexTable futexes; // transient: waiters (core/event/futex.h)
+    KernelInstanceLocks file_locks;
+    KernelSharedEvents events;
+    KernelSharedFifos fifos;
+    KernelSharedSockets inet_sockets;
+    // Transient, and last: see above.
+    KernelChannelPayloads payloads;
+} KernelInstanceShared;
+
+// An instance whose state this process reaches directly: what is in `shared`, which the host maps
+// in every process of the instance (or which is this process's own, when it is the instance's
+// only one), and this process's views of it.
+typedef struct {
+    Instance instance;
+    KernelInstanceShared *shared;
+    KernelDnsMapAccess dns_map; // Instance.dns_map: shared->dns under shared->dns_lock
+    KernelProcessTable processes;
+    KernelChannels channels;
+    KernelWake wake;
+    KernelUnix unix_sockets;
+    KernelObjects objects;
+    KernelFutexShared futexes;
+    KernelHostReadyLocal host_ready;
+    GuestFileDescription *description_files[KERNEL_OBJECTS];
+    KernelTmpFs tmpfs_rights_views[KERNEL_TMPFS_MOUNTS];
+} KernelLocalInstance;
+
+// Sets up `local` over the shared state at `shared`: formatted first when `format` (a new
+// instance, whose memory the host gives zeroed: see "Zeroed is empty" above, and whose host CPU it
+// reads), else the one another process of the instance formatted (a fork child's). Either way the
+// process takes the instance's host CPU as its own (guest_host_cpu_adopt). `host` and `context`
+// are the host's part of the process table, `wake` its wake-ups (core/event/wake.h; NULL: none but
+// within a process). 0 or a negative Linux errno.
+int kernel_local_instance_init(KernelLocalInstance *local, KernelInstanceShared *shared, int format,
+                               const KernelProcessTableHost *host, const KernelWakeHost *wake, void *context);
+void kernel_local_instance_destroy(KernelLocalInstance *local);
+// In a fork child whose memory the host's fork copied (Linux): what of this process's views a
+// thread of the parent may have held at the fork (kernel_wake_forked).
+void kernel_local_instance_forked(KernelLocalInstance *local);
+
+// The host process `host` of the instance ended with wait status `status`, as whoever the host told
+// saw it: the worker that reaped it, or the instance's broker (refactor/13-broker.md, section 7).
+// The one place a dead process is reported. The process table learns it first
+// (kernel_ptable_host_exited), then the instance's channels let go of what the process held (its
+// holds and messages, core/instance/channel.h), then the channels' users (the FUSE open files it held,
+// core/fs/fuse/conn.h), then its AF_UNIX sockets (core/net/unix.h), its futex waiters
+// (core/event/futex.h), its holds on objects (core/instance/object.h) and its doorbell (core/event/wake.h). Workers call this, never the table alone. A host process that was not one
+// of the instance's is ignored, but for its part as a keeper: a keeper that is gone keeps nothing.
+// Returns the guest pid when this caller performed reaping, or 0 when already reported.
+int32_t kernel_instance_process_gone(Instance *instance, int64_t host, int status, uint64_t user_ns,
+                                     uint64_t system_ns);
+
+// Host process `keeper` keeps the memory of host process `host`, which calls this once it has
+// memory another process can see, before it runs guest code on it. 0, or -ENOSPC (no entry
+// left: the process goes without a keeper).
+int kernel_instance_keep(Instance *instance, int64_t host, int64_t keeper);
+
+// The keeper `keeper` of host process `host`, which is gone, starts on what its memory still holds
+// (kernel_instance_keeping), and is done with it (kernel_instance_kept): the process's reaper may
+// go on. kernel_process_robust_gone calls both. kernel_instance_keeping answers whether the keeper
+// may walk: not once the reaper went on without it (the process left nothing to walk, and its host
+// id may be another's by now), nor when another keeper keeps that host id.
+int kernel_instance_keeping(Instance *instance, int64_t host, int64_t keeper);
+void kernel_instance_kept(Instance *instance, int64_t host, int64_t keeper);
+
+// Host process `host` ended, and its reaper is about to reap it: returns once its keeper has done
+// its walk, is gone, or has nothing to walk. A host whose reaping frees its host process's id
+// calls it first, then reaps, then reports the death (kernel_instance_process_gone): until then
+// the id stays the dead process's, so nothing the keeper reads is another's.
+void kernel_instance_process_ending(Instance *instance, int64_t host);
+
+// The host process of live guest process `pid` (not a zombie, its host process not gone), as a
+// broker request names it: 0 with *host, or -ESRCH. What every import_handle starts with.
+int kernel_instance_process_host(Instance *instance, int32_t pid, int64_t *host);
+
+#endif

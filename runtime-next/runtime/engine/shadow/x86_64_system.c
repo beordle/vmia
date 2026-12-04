@@ -1,0 +1,411 @@
+// The system instructions (arch/x86_64/insn_policy.h, x86_insn_system): the ways out of
+// translated code other than SYSCALL, into the host's kernel or the host's thread state, which the
+// translator never copies. Each does here what Linux does for a 64-bit process, on the guest's
+// registers and through the guest's memory map, so that the same instruction gives the same result
+// on every host and never reaches the host's kernel or the engine's own state
+// (refactor/05-engine.md, "Isolation"):
+//
+//   INT n        n = 3: SIGTRAP; n = 4: SIGSEGV, both reported after the instruction (their IDT gates
+//                are open to user mode); n = 0x80: the 32-bit system call, which this kernel does
+//                not have: -ENOSYS in RAX, as a kernel without IA32 emulation; any other n: SIGSEGV
+//                (#GP), at the instruction. INT1 (ICEBP): SIGTRAP after it.
+//   SYSENTER     SIGSEGV at the instruction, as on a kernel without IA32 emulation (Intel), and
+//                SYSEXIT, SYSRET (privileged): the same.
+//   far CALL, far JMP, RETF, IRET
+//                to Linux's 64-bit user code segment (__USER_CS): a branch, through the lookup; to
+//                any other selector, the 32-bit one included (compatibility mode is not
+//                emulated), SIGSEGV at the instruction, as #GP.
+//   MOV, POP, LFS and LGS loading FS or GS
+//                one of Linux's user segments, which have base 0: the guest's FS base becomes 0
+//                (its GS base is 0 already, and stays); a null selector leaves the base alone; any
+//                other: SIGSEGV. The host's FS and GS are the worker's TLS and the engine's thread
+//                block.
+//   RDFSBASE, WRFSBASE, RDGSBASE, WRGSBASE
+//                SIGILL, as on a Linux that has not enabled FSGSBASE for user space: the guest's
+//                AT_HWCAP2 says so (guest_cpu_auxv).
+//   RDPKRU, WRPKRU
+//                on the guest's own PKRU (X86ThreadState.pkru) when its CPU model has PKU, SIGILL
+//                (#UD) otherwise. The host's PKRU is never the guest's.
+//   XRSTOR       done here without PKRU in the components it loads, with the faults the CPU checks
+//                for first raised as the guest's.
+//
+// Faults on guest memory are SIGSEGV at the instruction, with Linux's si_code and si_addr.
+
+#include "x86_64_internal.h"
+#include "../../core/guest.h"
+
+#include <string.h>
+
+enum {
+    LINUX_SIGILL = 4,
+    LINUX_SIGTRAP = 5,
+    LINUX_SIGSEGV = 11,
+    LINUX_SI_KERNEL = 0x80,
+    LINUX_ILL_ILLOPN = 2,
+    LINUX_TRAP_BRKPT = 1,
+    LINUX_SEGV_MAPERR = 1,
+    LINUX_SEGV_ACCERR = 2,
+    LINUX_ENOSYS = 38,
+    // Linux's GDT for user space (arch/x86/include/asm/segment.h): selectors with RPL 3.
+    USER32_CS = 0x23,
+    USER_DS = 0x2b,
+    USER_CS = 0x33,
+    CPUNODE = 0x7b, // the per-CPU segment vgetcpu reads with LSL; a data segment
+    // RFLAGS bits a 64-bit process changes with IRET or POPF: CF PF AF ZF SF DF OF NT AC ID. TF is
+    // the engine's (it drops the guest's), the rest the kernel's.
+    USER_FLAGS = 0x244dd5,
+    XSTATE_PKRU = 1 << 9,
+};
+
+typedef struct {
+    X86ThreadState *state;
+    uint64_t rip, next;
+    X86Decoded d;
+    unsigned char raw[16];
+} Insn;
+
+static void raise_at(Insn *insn, int signal, int32_t code, uint64_t address, int after) {
+    insn->state->saved_rip = after ? insn->next : insn->rip;
+    x86_shadow_raise(insn->state, (X86ShadowSignal){.signal = signal, .code = code, .address = address});
+}
+
+// #GP, and #UD: what Linux sends for them.
+static void general_protection(Insn *insn) { raise_at(insn, LINUX_SIGSEGV, LINUX_SI_KERNEL, 0, 0); }
+static void invalid_opcode(Insn *insn) { raise_at(insn, LINUX_SIGILL, LINUX_ILL_ILLOPN, insn->rip, 0); }
+
+static void lock_memory(void) {
+    if (x86_shadow_host()->lock_memory) x86_shadow_host()->lock_memory();
+}
+static void unlock_memory(void) {
+    if (x86_shadow_host()->unlock_memory) x86_shadow_host()->unlock_memory();
+}
+
+// Copies `size` bytes of guest memory at `address` from (to, `writing`) `buffer`, as the CPU
+// accesses them for the instruction. On a fault, raises SIGSEGV for it and returns -1.
+static int access_guest(Insn *insn, uint64_t address, void *buffer, size_t size, int writing) {
+    const GuestMemory *memory = x86_shadow_host()->memory;
+    lock_memory();
+    size_t done = guest_memory_prefix(memory, (GuestAddress){address}, size, writing ? GUEST_WRITE : GUEST_READ);
+    if (done == size) {
+        if (writing) memcpy(guest_memory_data(memory, address), buffer, size);
+        else memcpy(buffer, guest_memory_data(memory, address), size);
+    }
+    int mapped = done < size && guest_memory_prefix(memory, (GuestAddress){address + done}, 1, 0) == 1;
+    unlock_memory();
+    if (done == size) return 0;
+    raise_at(insn, LINUX_SIGSEGV, mapped ? LINUX_SEGV_ACCERR : LINUX_SEGV_MAPERR, address + done, 0);
+    return -1;
+}
+
+static int read_guest(Insn *insn, uint64_t address, void *out, size_t size) {
+    return access_guest(insn, address, out, size, 0);
+}
+
+// A value of `width` bytes (2, 4 or 8) at `address`, zero-extended.
+static int read_value(Insn *insn, uint64_t address, unsigned width, uint64_t *value) {
+    *value = 0;
+    return read_guest(insn, address, value, width);
+}
+
+// The instruction at `rip`, of `length` bytes, from executable guest memory: 0 when it is the
+// system instruction `op` still. The guest may have changed its code since it was translated.
+static int decode_at(Insn *insn, uint64_t rip, size_t length, X86SystemOp op) {
+    const GuestMemory *memory = x86_shadow_host()->memory;
+    if (length > sizeof(insn->raw)) return -1;
+    lock_memory();
+    int readable = guest_memory_prefix(memory, (GuestAddress){rip}, length, GUEST_EXEC) == length;
+    if (readable) memcpy(insn->raw, guest_memory_data(memory, rip), length);
+    unlock_memory();
+    if (!readable || x86_decode(insn->raw, length, &insn->d) || insn->d.len != length) return -1;
+    insn->rip = rip;
+    insn->next = rip + length;
+    return x86_insn_system(&insn->d) == op ? 0 : -1;
+}
+
+// The operand size of a far branch, IRET, POP or LFS in 64-bit mode: 32 bits by default, 64 with
+// REX.W, 16 with 66.
+static unsigned operand_width(const X86Decoded *d) { return d->ext & 8u ? 8 : d->has_66 ? 2 : 4; }
+
+static uint64_t *gpr(X86ThreadState *state, unsigned index) { return &state->saved_rax + index; }
+
+// A far CALL or JMP: only to Linux's 64-bit user code segment, at any RPL its DPL 3 allows.
+static void far_call_or_jump(Insn *insn, int call) {
+    X86ThreadState *state = insn->state;
+    unsigned width = operand_width(&insn->d);
+    uint64_t address = x86_insn_operand_address(&insn->d, insn->raw, state, insn->next);
+    uint64_t offset, selector;
+    if (read_value(insn, address, width, &offset) || read_value(insn, address + width, 2, &selector)) return;
+    if ((selector & 0xfffcu) != (USER_CS & 0xfffcu)) {
+        general_protection(insn);
+        return;
+    }
+    if (call) {
+        // Pushes CS, then the return address, each `width` bytes.
+        unsigned char frame[16];
+        uint64_t cs = USER_CS, rsp = state->saved_rsp - 2 * width;
+        memcpy(frame, &insn->next, width);
+        memcpy(frame + width, &cs, width);
+        if (access_guest(insn, rsp, frame, 2 * width, 1)) return;
+        state->saved_rsp = rsp;
+    }
+    state->saved_rip = offset;
+}
+
+static void far_return(Insn *insn) {
+    X86ThreadState *state = insn->state;
+    unsigned width = operand_width(&insn->d);
+    uint64_t rsp = state->saved_rsp, rip, cs;
+    if (read_value(insn, rsp, width, &rip) || read_value(insn, rsp + width, width, &cs)) return;
+    // A return goes to the same or an outer privilege level: RPL 3.
+    if ((cs & 0xffffu) != USER_CS) {
+        general_protection(insn);
+        return;
+    }
+    uint16_t release = 0;
+    if (insn->d.opcode == 0xca) memcpy(&release, insn->raw + insn->d.imm_pos, 2);
+    state->saved_rsp = rsp + 2 * width + release;
+    state->saved_rip = rip;
+}
+
+static void interrupt_return(Insn *insn) {
+    X86ThreadState *state = insn->state;
+    unsigned width = operand_width(&insn->d);
+    uint64_t frame[5]; // RIP, CS, RFLAGS, RSP, SS
+    for (unsigned i = 0; i < 5; ++i)
+        if (read_value(insn, state->saved_rsp + i * width, width, &frame[i])) return;
+    if ((frame[1] & 0xffffu) != USER_CS || (frame[4] & 0xffffu) != USER_DS) {
+        general_protection(insn);
+        return;
+    }
+    state->saved_rip = frame[0];
+    state->saved_rflags = (state->saved_rflags & ~(uint64_t)USER_FLAGS) | (frame[2] & USER_FLAGS);
+    state->saved_rsp = frame[3];
+}
+
+// Loads `selector` into FS (`gs` 0) or GS: Linux's user segments have base 0, a null selector
+// changes no base. 0, or -1 after a #GP.
+static int load_segment(Insn *insn, uint64_t selector, int gs) {
+    selector &= 0xffffu;
+    if ((selector & 0xfffcu) == 0) return 0;
+    switch (selector | 3u) { // any RPL: the segments' DPL is 3
+    case USER32_CS: case USER_DS: case USER_CS: case CPUNODE: break;
+    default: general_protection(insn); return -1;
+    }
+    if (!gs) insn->state->fs_base = 0;
+    return 0;
+}
+
+static void segment(Insn *insn) {
+    X86ThreadState *state = insn->state;
+    const X86Decoded *d = &insn->d;
+    uint64_t selector;
+    if (d->map == 0) { // MOV FS or GS, r/m16
+        int gs = ((d->modrm >> 3) & 7u) == 5;
+        if (d->modrm >> 6 == 3) selector = *gpr(state, (d->modrm & 7u) | ((d->ext & 1u) << 3));
+        else if (read_value(insn, x86_insn_operand_address(d, insn->raw, state, insn->next), 2, &selector)) return;
+        if (!load_segment(insn, selector, gs)) state->saved_rip = insn->next;
+        return;
+    }
+    if (d->opcode == 0xa1 || d->opcode == 0xa9) { // POP FS, POP GS: 64 bits, or 16 with 66
+        unsigned width = d->has_66 ? 2 : 8;
+        if (read_value(insn, state->saved_rsp, 2, &selector) || load_segment(insn, selector, d->opcode == 0xa9)) return;
+        state->saved_rsp += width;
+        state->saved_rip = insn->next;
+        return;
+    }
+    // LFS, LGS r, m16:16/32/64: the offset into the register, the selector into the segment.
+    unsigned width = operand_width(d);
+    uint64_t address = x86_insn_operand_address(d, insn->raw, state, insn->next), offset;
+    if (read_value(insn, address, width, &offset) || read_value(insn, address + width, 2, &selector) ||
+        load_segment(insn, selector, d->opcode == 0xb5))
+        return;
+    uint64_t *reg = gpr(state, ((d->modrm >> 3) & 7u) | ((d->ext & 4u) << 1));
+    *reg = width == 2 ? (*reg & ~UINT64_C(0xffff)) | offset : offset; // a 32-bit one zero-extends
+    state->saved_rip = insn->next;
+}
+
+static int guest_has_pku(void) {
+    const GuestCpuModel *cpu = &x86_shadow_host()->policy.cpu;
+    return cpu->machine == GUEST_X86_64 && guest_cpu_words_have(cpu->words, GUEST_X86_PKU);
+}
+
+static void protection_keys(Insn *insn, int write) {
+    X86ThreadState *state = insn->state;
+    if (!guest_has_pku()) {
+        invalid_opcode(insn);
+        return;
+    }
+    // RDPKRU wants ECX 0, WRPKRU ECX and EDX 0.
+    if ((uint32_t)state->saved_rcx || (write && (uint32_t)state->saved_rdx)) {
+        general_protection(insn);
+        return;
+    }
+    if (write) {
+        state->pkru = (uint32_t)state->saved_rax;
+    } else {
+        state->saved_rax = state->pkru;
+        state->saved_rdx = 0;
+    }
+    state->saved_rip = insn->next;
+}
+
+enum { XSAVE_LEGACY_AND_HEADER = 512 + 64 };
+
+// Where component c (2 to 62) of an XSAVE area is, on this host's layout (CPUID 0xd): in the
+// standard form, or with bit 63 of the header's XCOMP_BV in the compacted form of the components
+// XCOMP_BV names (*size 0 when it does not).
+// The host's (guest_host_cpu) components are those of its XCR0, of which XCOMP_BV names some only.
+static void xstate_place(unsigned c, uint64_t xcomp_bv, uint64_t *offset, uint64_t *size) {
+    const GuestHostCpu *cpu = guest_host_cpu();
+    const GuestX86Xstate *area = &cpu->xstate;
+    *offset = *size = 0;
+    if (c >= GUEST_X86_XSTATE_COMPONENTS) return;
+    if (!(xcomp_bv >> 63)) {
+        *offset = area->offset[c];
+        *size = area->bytes[c];
+        return;
+    }
+    uint64_t at = XSAVE_LEGACY_AND_HEADER;
+    for (unsigned i = 2; i <= c; ++i) {
+        if (!(xcomp_bv >> i & 1)) continue;
+        if (cpu->xstate_aligned >> i & 1) at = (at + 63) & ~(uint64_t)63; // aligned in the compacted form
+        if (i == c) *size = area->bytes[i];
+        else at += area->bytes[i];
+    }
+    *offset = at;
+}
+
+// The bytes from the start of an XSAVE area that XRSTOR reads to load `components` from it.
+static uint64_t xrstor_extent(uint64_t components, uint64_t xcomp_bv) {
+    uint64_t end = XSAVE_LEGACY_AND_HEADER;
+    for (unsigned c = 2; c < 63; ++c) {
+        if (!(components >> c & 1)) continue;
+        uint64_t offset, size;
+        xstate_place(c, xcomp_bv, &offset, &size);
+        if (size && offset + size > end) end = offset + size;
+    }
+    return end;
+}
+
+static uint32_t mxcsr_mask(void) {
+    _Alignas(16) unsigned char area[512];
+    memset(area, 0, sizeof(area));
+    __asm__ volatile("fxsave64 %0" : "=m"(area));
+    uint32_t mask;
+    memcpy(&mask, area + 28, sizeof(mask));
+    return mask ? mask : 0xffbf; // 0: the default mask
+}
+
+static void restore_extended_state(Insn *insn) {
+    X86ThreadState *state = insn->state;
+    const X86Decoded *d = &insn->d;
+    if (d->pp != X86_PP_NONE) { // XRSTOR takes no mandatory prefix
+        invalid_opcode(insn);
+        return;
+    }
+    uint64_t address = x86_insn_operand_address(d, insn->raw, state, insn->next);
+    if (address & 63) {
+        general_protection(insn);
+        return;
+    }
+    uint32_t low, high;
+    __asm__ volatile("xgetbv" : "=a"(low), "=d"(high) : "c"(0));
+    uint64_t xcr0 = (uint64_t)high << 32 | low;
+    uint64_t requested = (uint64_t)(uint32_t)state->saved_rdx << 32 | (uint32_t)state->saved_rax;
+    uint64_t header[8];
+    uint32_t mxcsr;
+    if (read_guest(insn, address + 512, header, sizeof(header)) || read_guest(insn, address + 24, &mxcsr, 4)) return;
+    uint64_t xstate_bv = header[0], xcomp_bv = header[1];
+    // The header checks of XRSTOR (Intel SDM 13.8): #GP when they fail.
+    int bad;
+    if (xcomp_bv >> 63) {
+        uint64_t components = xcomp_bv & ~(UINT64_C(1) << 63);
+        bad = (components & ~xcr0) || (xstate_bv & ~components) || header[2] || header[3] || header[4] ||
+              header[5] || header[6] || header[7];
+    } else {
+        bad = (xstate_bv & ~xcr0) || xcomp_bv || header[2];
+    }
+    uint64_t rfbm = requested & xcr0;
+    if (!bad && (rfbm & 6) && (mxcsr & ~mxcsr_mask())) bad = 1;
+    if (bad) {
+        general_protection(insn);
+        return;
+    }
+    // PKRU is the guest's own (protection_keys): its initial value, 0, or the area's.
+    uint32_t pkru = state->pkru;
+    if (rfbm & XSTATE_PKRU && guest_has_pku()) {
+        pkru = 0;
+        uint64_t offset, size;
+        xstate_place(9, xcomp_bv, &offset, &size);
+        if (xstate_bv & XSTATE_PKRU && size && read_guest(insn, address + offset, &pkru, sizeof(pkru))) return;
+    }
+    // Of the rest, only what the thread state keeps. The components go straight from the guest's
+    // area into the thread state's, under the memory lock so the area stays; the live registers in
+    // between are the engine's to clobber (the dispatcher loads the state's).
+    uint64_t load = rfbm & state->xsave_mask & ~(uint64_t)XSTATE_PKRU;
+    size_t extent = (size_t)xrstor_extent(load & xstate_bv, xcomp_bv);
+    const GuestMemory *memory = x86_shadow_host()->memory;
+    lock_memory();
+    size_t readable = guest_memory_prefix(memory, (GuestAddress){address}, extent, GUEST_READ);
+    if (readable == extent) {
+        const void *area = guest_memory_data(memory, address);
+        unsigned char *saved = x86_xsave_area(state);
+        uint32_t load_low = (uint32_t)load, load_high = (uint32_t)(load >> 32);
+#define VECTOR_CLOBBERS                                                                                         \
+    "memory", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", \
+        "xmm12", "xmm13", "xmm14", "xmm15", "st", "st(1)", "st(2)", "st(3)", "st(4)", "st(5)", "st(6)", "st(7)"
+        if (d->ext & 8u)
+            __asm__ volatile("xrstor64 (%0)\n\txsave64 (%1)"
+                             : : "r"(area), "r"(saved), "a"(load_low), "d"(load_high) : VECTOR_CLOBBERS);
+        else
+            __asm__ volatile("xrstor (%0)\n\txsave64 (%1)"
+                             : : "r"(area), "r"(saved), "a"(load_low), "d"(load_high) : VECTOR_CLOBBERS);
+#undef VECTOR_CLOBBERS
+    }
+    unlock_memory();
+    if (readable < extent) {
+        unsigned char byte;
+        read_guest(insn, address + readable, &byte, 1); // raises the fault there
+        return;
+    }
+    state->pkru = pkru;
+    state->saved_rip = insn->next;
+}
+
+static void interrupt(Insn *insn) {
+    uint8_t vector = insn->raw[insn->d.imm_pos];
+    switch (vector) {
+    case 3: raise_at(insn, LINUX_SIGTRAP, LINUX_SI_KERNEL, 0, 1); return;
+    case 4: raise_at(insn, LINUX_SIGSEGV, LINUX_SI_KERNEL, 0, 1); return;
+    case 0x80:
+        insn->state->saved_rax = (uint64_t)-LINUX_ENOSYS;
+        insn->state->saved_rip = insn->next;
+        return;
+    default: general_protection(insn); return;
+    }
+}
+
+void x86_shadow_system(X86ThreadState *state, uint64_t guest_rip, uint64_t info) {
+    Insn insn = {.state = state};
+    X86SystemOp op = (X86SystemOp)x86_trap_op(info);
+    if (decode_at(&insn, guest_rip, x86_trap_length(info), op)) {
+        // The code changed since it was translated (or went away): start over at the instruction.
+        state->saved_rip = guest_rip;
+        return;
+    }
+    switch (op) {
+    case X86_SYSTEM_INT: interrupt(&insn); return;
+    case X86_SYSTEM_INT1: raise_at(&insn, LINUX_SIGTRAP, LINUX_TRAP_BRKPT, 0, 1); return;
+    case X86_SYSTEM_SYSENTER: general_protection(&insn); return;
+    case X86_SYSTEM_FAR_CALL: far_call_or_jump(&insn, 1); return;
+    case X86_SYSTEM_FAR_JMP: far_call_or_jump(&insn, 0); return;
+    case X86_SYSTEM_RETF: far_return(&insn); return;
+    case X86_SYSTEM_IRET: interrupt_return(&insn); return;
+    case X86_SYSTEM_SEGMENT: segment(&insn); return;
+    case X86_SYSTEM_FSGSBASE: invalid_opcode(&insn); return;
+    case X86_SYSTEM_RDPKRU: protection_keys(&insn, 0); return;
+    case X86_SYSTEM_WRPKRU: protection_keys(&insn, 1); return;
+    case X86_SYSTEM_XRSTOR: restore_extended_state(&insn); return;
+    default: invalid_opcode(&insn); return;
+    }
+}

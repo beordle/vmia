@@ -1,0 +1,494 @@
+#!/bin/sh
+# Runs the guest smoke test (tests/linux/smoke.c) with the Windows x64 worker under wine, and
+# compares the checks that fail with the list of known failures.
+#
+#   sh runtime/tools/wine_smoke.sh [OUT_DIR]
+#
+# The worker is the engine-test build (tools/build_windows.sh --engine-test), which runs
+# the guest without an AppContainer, since wine has none. The run fails when a check fails that
+# is not in tests/windows/smoke_expected_failures.txt, or when the guest does not finish, and it
+# names the listed checks that pass now so that they can be taken off the list. A glibc program
+# then loads a library with dlopen, in its own process and in a fork child, from a root mounted as is
+# and declared immutable; every entry of an immutable root must look as without it (smoke
+# statwalk); and --engine aot, the
+# retired engine's name, must still run the guest, with a warning. It then runs the smoke test's
+# instruction set checks (smoke isa) on an x86-64-v2 guest CPU, as tests/linux/run.sh does with the Linux worker, and its overlay checks
+# with the root an overlay over a rootfs pack (--rootfs-writable, then --rootfs-upper, a host
+# directory), when python3 is there to pack
+# it, the FUSE test (tests/linux/fuse.c): a daemon and its clients in separate guest processes,
+# the AF_UNIX test (tests/linux/unix.c), the POSIX shared memory test (tests/linux/shm.c), the
+# process creation test (tests/linux/spawn.c, vfork among it), and the credential checks
+# (tests/linux/cred.c) that need no fork, and the object scope checks (tests/linux/scope.c), with
+# their own list of known failures.
+# The signal frame checks (smoke xstate) run on x86-64-v2, x86-64-v3 when the host has AVX, and the
+# host's own CPU, which must give what the host kernel gives.
+#
+# Environment:
+#   ZIG         zig executable (default: zig on PATH)
+#   WINE        wine executable (default: wine on PATH)
+#   WINEPREFIX  wine prefix to run in (default: OUT_DIR/wineprefix, created on the first run)
+#   TIMEOUT     seconds the guest may run (default: 300)
+#   CC          host C compiler for the dlopen checks (default: cc; skipped without one)
+set -eu
+
+runtime=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+repository=$(CDPATH= cd -- "$runtime/.." && pwd)
+expected_list=$repository/tests/windows/smoke_expected_failures.txt
+zig=${ZIG:-zig}
+wine=${WINE:-wine}
+if [ "$#" -gt 0 ]; then
+    out=$1
+    mkdir -p "$out"
+else
+    out=$(mktemp -d)
+    trap 'rm -rf "$out"' EXIT
+fi
+out=$(CDPATH= cd -- "$out" && pwd)
+prefix=${WINEPREFIX:-$out/wineprefix}
+wine=$(command -v "$wine") || { printf 'wine_smoke: wine not found; set WINE\n' >&2; exit 2; }
+
+sh "$runtime/tools/build_windows.sh" "$out/build" --zig "$zig" --engine-test >"$out/build.log" 2>&1 || {
+    tail -n 30 "$out/build.log" >&2
+    exit 1
+}
+"$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$repository/tests/linux/smoke.c" -o "$out/smoke_pie"
+
+# Wine sees the Linux file system as drive Z:.
+windows_path() { printf 'Z:%s' "$1" | tr / '\\'; }
+worker=$(windows_path "$out/build/elfrun-engine-test.exe")
+guest=$(windows_path "$out/smoke_pie")
+
+# The guest's standard streams are a terminal (script(1)), as when a person runs it, and its
+# environment holds only what the run needs: the launcher passes its own environment on to the
+# guest, and the smoke test checks that SMOKE_ENV arrives. The worker's /tmp is the instance's
+# tmpfs; the checks of files that several processes open (file locks) use a host directory
+# mounted at /shared (SMOKE_SHARED_DIR).
+# ELFRUN_TEST_HOOKS=1 tells the guest that the worker's test-only ioctls must answer (the
+# engine-test build has them), so that the broker checks run rather than skip.
+sed -e 's/#.*//' -e 's/[[:space:]]//g' -e '/^$/d' "$expected_list" | sort -u >"$out/expected"
+problems=0
+rm -rf "$out/shared"
+mkdir -p "$out/shared"
+shared=$(windows_path "$out/shared")
+command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='$prefix' WINEDEBUG=-all SMOKE_ENV=yes"
+command="$command ELFRUN_TEST_HOOKS=1 SMOKE_SHARED_DIR=/shared"
+command="$command '$wine' '$worker' run --mount '/shared=$shared' '$guest'"
+status=0
+(cd "$out" && timeout "${TIMEOUT:-300}" script -qfc "$command" /dev/null) >"$out/smoke.raw" 2>&1 </dev/null ||
+    status=$?
+# The terminal's output has carriage returns and wine's cursor escapes; the checks print a line each.
+escape=$(printf '\033')
+tr -d '\r' <"$out/smoke.raw" | sed "s/$escape\\[[0-9;?]*[A-Za-z]//g" >"$out/smoke.out"
+
+# A check prints "ok NAME" or "FAIL NAME: DETAIL". Output of the guest's child processes can land
+# inside a FAIL line before its colon (the worker does not keep a guest write in one piece yet);
+# such a line names the longest listed check it starts with.
+awk -v list="$out/expected" '
+    BEGIN { while ((getline name < list) > 0) known[name] = 1 }
+    /^ok / { print "ok", $2; next }
+    /^FAIL / {
+        name = substr($0, 6)
+        if (index(name, ":")) name = substr(name, 1, index(name, ":") - 1)
+        else for (k in known) if (index(name, k) == 1 && length(k) > length(best)) best = k
+        if (best != "") name = best
+        best = ""
+        print "FAIL", name
+    }' "$out/smoke.out" >"$out/results"
+sed -n 's/^FAIL //p' "$out/results" | sort -u >"$out/failed"
+sed -n 's/^ok //p' "$out/results" | sort -u >"$out/passed"
+
+if ! grep -qx 'PASSED\|FAILED' "$out/smoke.out"; then
+    printf 'wine smoke: the guest did not finish (status %s); last output:\n' "$status"
+    tail -n 20 "$out/smoke.out" | sed 's/^/    /'
+    problems=1
+fi
+for name in $(comm -23 "$out/failed" "$out/expected"); do
+    printf 'wine smoke: %s fails and is not a known failure:\n' "$name"
+    grep "^FAIL $name:" "$out/smoke.out" | sed 's/^/    /'
+    problems=1
+done
+for name in $(comm -12 "$out/passed" "$out/expected"); do
+    printf 'wine smoke: %s passes now; remove it from %s\n' "$name" "${expected_list#"$repository"/}"
+done
+for name in $(comm -23 "$out/expected" "$out/failed" | comm -23 - "$out/passed"); do
+    printf 'wine smoke: %s is a known failure but did not run\n' "$name"
+done
+
+# The retired AOT engine's name still runs the guest, with the shadow engine and a warning.
+aot_command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='$prefix' WINEDEBUG=-all"
+aot_command="$aot_command '$wine' '$worker' run --engine aot '$guest' isa"
+status=0
+(cd "$out" && timeout "${TIMEOUT:-300}" sh -c "$aot_command") >"$out/engine-aot.raw" 2>&1 </dev/null || status=$?
+tr -d '\r' <"$out/engine-aot.raw" >"$out/engine-aot.out"
+if [ "$status" -ne 0 ] || ! grep -qx 'elfrun: --engine aot: the AOT engine is retired; the shadow engine runs' \
+        "$out/engine-aot.out"; then
+    printf 'wine smoke: --engine aot did not warn and run the guest (status %s):\n' "$status"
+    tail -n 20 "$out/engine-aot.out" | sed 's/^/    /'
+    problems=1
+fi
+
+# The worker's standard output and error host files, as when its output is redirected (tests/apps
+# logs): the guest can fstat them (Python's start does), though wine's volume query fails on them.
+status=0
+(cd "$out" && timeout "${TIMEOUT:-300}" env -i HOME="$HOME" PATH=/usr/bin:/bin WINEPREFIX="$prefix" WINEDEBUG=-all \
+    "$wine" "$worker" run "$guest" stdio) >"$out/stdio.out" 2>"$out/stdio.err" </dev/null || status=$?
+if [ "$status" -ne 0 ] || ! grep -qx 'stdio ok' "$out/stdio.out"; then
+    printf 'wine smoke: fstat of the standard streams failed (status %s):\n' "$status"
+    tail -n 5 "$out/stdio.err" | sed 's/^/    /'
+    problems=1
+fi
+
+# A library a glibc program loads with dlopen (tests/linux/dlopen.c), in its own process and in a
+# fork child, which is a new worker. The guest's root is a directory with the program, the library,
+# and the host's dynamic linker and libc at their own paths.
+if command -v "${CC:-cc}" >/dev/null 2>&1 && command -v ldd >/dev/null 2>&1; then
+    root=$out/dlopen-root
+    rm -rf "$root"
+    mkdir -p "$root/t"
+    "${CC:-cc}" -O1 "$repository/tests/linux/dlopen.c" -o "$root/t/dlopen" -ldl
+    "${CC:-cc}" -O1 -shared -fPIC -DLIBRARY_VALUE=1 "$repository/tests/linux/dlopen.c" -o "$root/t/libdlopen.so"
+    for file in $(ldd "$root/t/dlopen" | sed -n 's/^[^/]*\(\/[^ ]*\) (0x[0-9a-f]*)$/\1/p'); do
+        mkdir -p "$root$(dirname "$file")"
+        cp -L "$file" "$root$file"
+    done
+    # Again with the root declared immutable (--mount /=DIR:immutable, core/fs/indexfs.h): the
+    # fork child, a new worker, indexes it anew.
+    for suffix in '' :immutable; do
+        dlopen_command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='$prefix' WINEDEBUG=-all"
+        dlopen_command="$dlopen_command '$wine' '$worker' run --mount '/=$(windows_path "$root")$suffix'"
+        dlopen_command="$dlopen_command '$(windows_path "$root/t/dlopen")' /t/libdlopen.so"
+        for mode in '' fork; do
+            status=0
+            (cd "$out" && timeout "${TIMEOUT:-300}" sh -c "$dlopen_command $mode") >"$out/dlopen.raw" 2>&1 </dev/null ||
+                status=$?
+            tr -d '\r' <"$out/dlopen.raw" >"$out/dlopen.out"
+            expected="${mode:+child }value 1"
+            if [ "$status" -ne 0 ] || ! grep -qx "$expected" "$out/dlopen.out"; then
+                printf 'wine smoke: dlopen %s%s did not print "%s" (status %s):\n' "${mode:-library}" "$suffix" \
+                    "$expected" "$status"
+                tail -n 20 "$out/dlopen.out" | sed 's/^/    /'
+                problems=1
+            fi
+        done
+    done
+else
+    printf 'wine smoke: dlopen checks skipped (no host C compiler)\n'
+fi
+
+# An immutable root (--mount /=DIR:immutable, core/fs/indexfs.h) shows every entry as the same
+# directory mounted without the promise does (smoke statwalk: lstat, listings, files that open).
+root=$out/immutable-root
+rm -rf "$root"
+"$out/smoke_pie" overlay-lower "$root"
+cp "$out/smoke_pie" "$root/bin/smoke"
+for suffix in '' :immutable; do
+    walk_command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='$prefix' WINEDEBUG=-all"
+    walk_command="$walk_command '$wine' '$worker' run --mount '/=$(windows_path "$root")$suffix'"
+    walk_command="$walk_command '$(windows_path "$root/bin/smoke")' statwalk /"
+    status=0
+    (cd "$out" && timeout "${TIMEOUT:-300}" sh -c "$walk_command") >"$out/statwalk$suffix.raw" 2>&1 </dev/null ||
+        status=$?
+    tr -d '\r' <"$out/statwalk$suffix.raw" >"$out/statwalk$suffix.out"
+    if [ "$status" -ne 0 ] || ! grep -q '^/etc/issue ' "$out/statwalk$suffix.out"; then
+        printf 'wine smoke: statwalk%s did not walk the root (status %s):\n' "$suffix" "$status"
+        tail -n 20 "$out/statwalk$suffix.out" | sed 's/^/    /'
+        problems=1
+    fi
+done
+# Except "..": a listing of the host directory gives it the directory's own inode number (Windows
+# does not list it); the index gives it its parent's, as Linux does.
+grep -v '^  entry \.\. ' "$out/statwalk.out" >"$out/statwalk.compared"
+grep -v '^  entry \.\. ' "$out/statwalk:immutable.out" >"$out/statwalk:immutable.compared"
+if ! cmp -s "$out/statwalk.compared" "$out/statwalk:immutable.compared"; then
+    printf 'wine smoke: the immutable root does not look as the directory does:\n'
+    diff "$out/statwalk.compared" "$out/statwalk:immutable.compared" | head -n 20 | sed 's/^/    /'
+    problems=1
+fi
+
+# The instruction set (arch/x86_64/insn_isa.h): what x86-64-v2 lacks raises SIGILL at the
+# instruction, with the registers before it, whose handler leaves by siglongjmp or returns past it
+# with the red zone below RSP kept.
+isa_command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='$prefix' WINEDEBUG=-all"
+isa_command="$isa_command '$wine' '$worker' run --cpu=x86-64-v2 '$guest' isa"
+status=0
+(cd "$out" && timeout "${TIMEOUT:-300}" sh -c "$isa_command") >"$out/isa.raw" 2>&1 </dev/null || status=$?
+tr -d '\r' <"$out/isa.raw" >"$out/isa.out"
+for line in 'isa avx2 sigill' 'isa bmi2 sigill' 'isa movbe sigill' 'isa avx512 sigill' 'isa avx512-fp16 sigill' \
+        'isa lzcnt 7' 'isa skip red zone 16'; do
+    grep -qx "$line" "$out/isa.out" && continue
+    printf 'wine smoke: smoke isa on x86-64-v2 did not print "%s" (status %s):\n' "$line" "$status"
+    sed 's/^/    /' "$out/isa.out"
+    problems=1
+done
+
+# The signal frame follows the guest's CPU (abi/signal_layout.h), as tests/linux/run.sh checks
+# with the Linux worker: the fpstate's components, sizes and AT_MINSIGSTKSZ of x86-64-v2 and
+# x86-64-v3, and with --cpu=host what the host kernel gives the same program.
+"$out/smoke_pie" xstate >"$out/xstate-native.out"
+xstate_cpus=x86-64-v2
+grep -q '^xstate xfeatures' "$out/xstate-native.out" && xstate_cpus="$xstate_cpus x86-64-v3"
+for cpu in $xstate_cpus host; do
+    case $cpu in
+    x86-64-v2) lines='xstate minsigstksz 1440|xstate fxsave 512|xstate restored xmm|xstate altstack 2048 ran' ;;
+    x86-64-v3) lines='xstate minsigstksz 1776|xstate xfeatures 0x7 size 832|xstate restored ymm|xstate altstack 2048 ran' ;;
+    host) lines=$(paste -sd '|' "$out/xstate-native.out") ;;
+    esac
+    xstate_command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='$prefix' WINEDEBUG=-all"
+    xstate_command="$xstate_command '$wine' '$worker' run --cpu=$cpu '$guest' xstate"
+    status=0
+    (cd "$out" && timeout "${TIMEOUT:-300}" sh -c "$xstate_command") >"$out/xstate-$cpu.raw" 2>&1 </dev/null ||
+        status=$?
+    tr -d '\r' <"$out/xstate-$cpu.raw" >"$out/xstate-$cpu.out"
+    printf '%s\n' "$lines" | tr '|' '\n' >"$out/xstate-$cpu.expected"
+    if [ "$status" -ne 0 ] || ! grep -vx -f "$out/xstate-$cpu.out" "$out/xstate-$cpu.expected" |
+            { ! grep -q .; }; then
+        printf 'wine smoke: smoke xstate on %s did not print what Linux does (status %s):\n' "$cpu" \
+            "$status"
+        sed 's/^/    /' "$out/xstate-$cpu.out"
+        printf '  expected:\n'
+        sed 's/^/    /' "$out/xstate-$cpu.expected"
+        problems=1
+    fi
+done
+
+# Instructions that would leave translated code, enter a kernel or change the host's thread state
+# (tests/linux/escape.c, refactor/05-engine.md "Isolation"): each does what it does on 64-bit
+# Linux, through the shared engine.
+"$zig" cc -target x86_64-linux-musl -O1 -static "$repository/tests/linux/escape.c" -o "$out/escape"
+escape_command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='$prefix' WINEDEBUG=-all"
+escape_command="$escape_command '$wine' '$worker' run '$(windows_path "$out/escape")'"
+status=0
+(cd "$out" && timeout "${TIMEOUT:-300}" sh -c "$escape_command") >"$out/escape.raw" 2>&1 </dev/null ||
+    status=$?
+tr -d '\r' <"$out/escape.raw" >"$out/escape.out"
+if [ "$status" -ne 0 ] || ! grep -qx PASSED "$out/escape.out"; then
+    printf 'wine smoke: escape failed (status %s):\n' "$status"
+    tail -n 20 "$out/escape.out" | sed 's/^/    /'
+    problems=1
+fi
+
+# FUSE inside the guest (refactor/12-fuse.md): a daemon on /dev/fuse and its clients, all guest
+# processes; the mount point is in the host directory every process sees (/shared).
+"$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$repository/tests/linux/fuse.c" -o "$out/fuse"
+fuse_command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='$prefix' WINEDEBUG=-all"
+fuse_command="$fuse_command '$wine' '$worker' run --mount '/shared=$shared' '$(windows_path "$out/fuse")' all /shared"
+status=0
+(cd "$out" && timeout "${TIMEOUT:-300}" sh -c "$fuse_command") >"$out/fuse.raw" 2>&1 </dev/null || status=$?
+tr -d '\r' <"$out/fuse.raw" >"$out/fuse.out"
+for line in 'client files checked' 'client daemon death checked' 'client umount checked' \
+        'daemon passthrough checked' 'client passthrough checked' 'daemon read ends: ENODEV' PASSED; do
+    grep -qx "$line" "$out/fuse.out" && continue
+    printf 'wine smoke: fuse did not print "%s" (status %s):\n' "$line" "$status"
+    tail -n 20 "$out/fuse.out" | sed 's/^/    /'
+    problems=1
+    break
+done
+
+# AF_UNIX sockets (refactor/14-unix-sockets.md): the instance's own, across guest processes; the
+# host file sent in SCM_RIGHTS is in the host directory every process sees (/shared). A host
+# directory cannot hold a socket node on Windows (90-known-defects.md, AF_UNIX), so the pathname
+# sockets are in the process's own /tmp, and the connection across fork uses an abstract name.
+"$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$repository/tests/linux/unix.c" -o "$out/unix"
+unix_command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='$prefix' WINEDEBUG=-all"
+unix_command="$unix_command '$wine' '$worker' run --mount '/shared=$shared' '$(windows_path "$out/unix")' all /shared /tmp"
+status=0
+(cd "$out" && timeout "${TIMEOUT:-300}" sh -c "$unix_command") >"$out/unix.raw" 2>&1 </dev/null || status=$?
+tr -d '\r' <"$out/unix.raw" >"$out/unix.out"
+for line in 'check stream' 'check seqpacket' 'check dgram' 'check names' 'check fork' 'check rights' 'check cycle' \
+        'check credentials' 'check blocking' PASSED; do
+    grep -qx "$line" "$out/unix.out" && continue
+    printf 'wine smoke: unix did not print "%s" (status %s):\n' "$line" "$status"
+    tail -n 20 "$out/unix.out" | sed 's/^/    /'
+    problems=1
+    break
+done
+
+# POSIX shared memory on /dev/shm (tests/linux/shm.c): the instance's tmpfs, whose files are
+# sections every process of the instance maps, fork children and exec'd programs included.
+"$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$repository/tests/linux/shm.c" -o "$out/shm"
+shm_command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='$prefix' WINEDEBUG=-all"
+shm_command="$shm_command '$wine' '$worker' run '$(windows_path "$out/shm")'"
+status=0
+(cd "$out" && timeout "${TIMEOUT:-300}" sh -c "$shm_command") >"$out/shm.raw" 2>&1 </dev/null || status=$?
+tr -d '\r' <"$out/shm.raw" >"$out/shm.out"
+if ! grep -qx PASSED "$out/shm.out"; then
+    printf 'wine smoke: shm did not print "PASSED" (status %s):\n' "$status"
+    grep -v '^ok ' "$out/shm.out" | tail -n 20 | sed 's/^/    /'
+    problems=1
+fi
+
+# Objects that Linux shares between processes (tests/linux/scope.c, runtime/refactor/21-object-scope.md):
+# the checks that fail must be the known gaps (tests/windows/scope_expected_failures.txt), which stay
+# visible there. Its host directory is a host directory mounted at /scope.
+. "$repository/tests/linux/known_failures.sh"
+"$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$repository/tests/linux/scope.c" -o "$out/scope"
+rm -rf "$out/scope-host"
+mkdir -p "$out/scope-host"
+scope_command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='$prefix' WINEDEBUG=-all SCOPE_HOST_DIR=/scope"
+scope_command="$scope_command '$wine' '$worker' run --mount '/scope=$(windows_path "$out/scope-host")'"
+scope_command="$scope_command '$(windows_path "$out/scope")'"
+status=0
+(cd "$out" && timeout "${TIMEOUT:-300}" sh -c "$scope_command") >"$out/scope.raw" 2>&1 </dev/null || status=$?
+tr -d '\r' <"$out/scope.raw" >"$out/scope.out"
+known_failures "$out/scope.out" "$repository/tests/windows/scope_expected_failures.txt" "wine smoke: scope" ||
+    problems=1
+
+# TCP/UDP sockets transferred to a process that did not inherit the description.
+status=0
+(cd "$out" && timeout "${TIMEOUT:-300}" sh -c "$scope_command --inet-rights") >"$out/inet-rights.raw" 2>&1 </dev/null ||
+    status=$?
+tr -d '\r' <"$out/inet-rights.raw" >"$out/inet-rights.out"
+if [ "$status" -ne 0 ] || ! grep -qx DONE "$out/inet-rights.out"; then
+    printf 'wine smoke: internet socket rights failed (status %s)\n' "$status"
+    tail -n 20 "$out/inet-rights.out"
+    problems=1
+fi
+
+# Process creation (tests/linux/spawn.c): fork, fork+exec, vfork+exec and posix_spawn, from a
+# process with threads too, and a vfork child that is a process of its own on its parent's thread
+# (core/task/vfork.h): beside a sibling thread, killed by a signal alone, and with nothing pending.
+# Fewer rounds than tests/linux/run.sh: each child is a new worker. The program execs itself by its
+# guest path, /t/spawn. It runs twice: position-independent (8 rounds), and with a fixed address
+# (2 rounds), as tests/linux/run.sh builds it, where each execve needs the very addresses the
+# program that calls it holds (windows_image_exec_overlaps).
+for spawn_build in pie:8 fixed:2; do
+    spawn_kind=${spawn_build%%:*}
+    spawn_rounds=${spawn_build#*:}
+    spawn_name=spawn-$spawn_kind
+    rm -rf "$out/$spawn_name-root"
+    mkdir -p "$out/$spawn_name-root"
+    if [ "$spawn_kind" = pie ]; then spawn_flags="-fPIE -pie"; else spawn_flags="-fno-PIE -no-pie"; fi
+    "$zig" cc -target x86_64-linux-musl -O1 -static $spawn_flags "$repository/tests/linux/spawn.c" \
+        -o "$out/$spawn_name-root/spawn"
+    spawn_command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='$prefix' WINEDEBUG=-all"
+    spawn_command="$spawn_command '$wine' '$worker' run --mount '/t=$(windows_path "$out/$spawn_name-root")'"
+    spawn_command="$spawn_command --argv0 /t/spawn '$(windows_path "$out/$spawn_name-root/spawn")' $spawn_rounds"
+    status=0
+    (cd "$out" && timeout "${TIMEOUT:-300}" sh -c "$spawn_command") >"$out/$spawn_name.raw" 2>&1 </dev/null ||
+        status=$?
+    tr -d '\r' <"$out/$spawn_name.raw" >"$out/$spawn_name.out"
+    if [ "$status" -ne 0 ] || ! grep -qx PASSED "$out/$spawn_name.out"; then
+        printf 'wine smoke: %s failed (status %s):\n' "$spawn_name" "$status"
+        tail -n 20 "$out/$spawn_name.out" | sed 's/^/    /'
+        problems=1
+    fi
+done
+
+# Credentials (tests/linux/cred.c, refactor/15-credentials.md): root by default, --user's ids and
+# a plain user's limits, and a chown to another owner refused on a host directory, where Wine keeps
+# no extended attribute to record it in. The checks that fork need a file system their children
+# share and that records owners, which Wine has not: tests/linux/run.sh runs those.
+"$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$repository/tests/linux/cred.c" -o "$out/cred"
+rm -rf "$out/cred-shared"
+mkdir -p "$out/cred-shared"
+cred() { # NAME LAUNCHER-OPTION... -- GUEST-ARGUMENT...: runs the guest into OUT_DIR/cred-NAME.out
+    name=$1
+    shift
+    options=
+    while [ "$1" != -- ]; do
+        options="$options '$1'"
+        shift
+    done
+    shift
+    command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='$prefix' WINEDEBUG=-all"
+    command="$command '$wine' '$worker' run --mount '/shared=$(windows_path "$out/cred-shared")' $options"
+    command="$command '$(windows_path "$out/cred")'"
+    for argument in "$@"; do command="$command '$argument'"; done
+    status=0
+    (cd "$out" && timeout "${TIMEOUT:-300}" sh -c "$command") >"$out/cred-$name.raw" 2>&1 </dev/null || status=$?
+    tr -d '\r' <"$out/cred-$name.raw" >"$out/cred-$name.out"
+}
+cred_expect() { # NAME LINE: the run printed LINE
+    grep -qx -- "$2" "$out/cred-$1.out" && return 0
+    printf 'wine smoke: cred %s did not print "%s" (status %s):\n' "$1" "$2" "$status"
+    tail -n 20 "$out/cred-$1.out" | sed 's/^/    /'
+    problems=1
+}
+cred whoami -- whoami
+cred_expect whoami 'uid=0 euid=0 suid=0 gid=0 egid=0 secure=0'
+cred user-whoami --user 1000:100 -- whoami
+cred_expect user-whoami 'uid=1000 euid=1000 suid=1000 gid=100 egid=100 secure=0'
+cred user --user 1000 -- user 1000 1000 /tmp/cred-user
+cred_expect user PASSED
+cred chown-refused -- chown-refused /shared/refused
+cred_expect chown-refused PASSED
+
+# Code space is reused once full (engine/shadow/x86_64.c, recycle_locked), as tests/linux/run.sh
+# checks with the Linux worker: here the thread that never makes a system call is kicked with
+# SuspendThread and SetThreadContext.
+"$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$repository/tests/linux/jit.c" -o "$out/jit"
+jit_command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='$prefix' WINEDEBUG=-all"
+jit_command="$jit_command ELFRUN_SHADOW_BANKS=6:65536"
+jit_command="$jit_command '$wine' '$worker' run --stats '$(windows_path "$out/jit")' churn"
+status=0
+(cd "$out" && timeout "${TIMEOUT:-300}" sh -c "$jit_command") >"$out/jit.raw" 2>&1 </dev/null || status=$?
+tr -d '\r' <"$out/jit.raw" >"$out/jit.out"
+if [ "$status" -ne 0 ] || ! grep -qx 'ok churn 20000' "$out/jit.out" ||
+        ! grep -q 'recycles=[1-9]' "$out/jit.out"; then
+    printf 'wine smoke: jit churn did not reuse code space (status %s):\n' "$status"
+    tail -n 20 "$out/jit.out" | sed 's/^/    /'
+    problems=1
+fi
+# A storm of guest signals, each a kick of the thread (SuspendThread, SetThreadContext) anywhere
+# in its translations, code another thread rewrites while three run it, jumps the engine links
+# and unlinks while three threads run them, and writes into a page the engine watches only while
+# it translates the code before it. Fewer kicks and relinks than tests/linux/run.sh: each takes
+# wine milliseconds.
+for mode in 'kicks 1000' 'smc 20000' 'relink 5000' 'neighbour 20000'; do
+    jit_command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='$prefix' WINEDEBUG=-all"
+    jit_command="$jit_command '$wine' '$worker' run '$(windows_path "$out/jit")' $mode"
+    status=0
+    (cd "$out" && timeout "${TIMEOUT:-300}" sh -c "$jit_command") >"$out/jit-${mode% *}.raw" 2>&1 </dev/null || status=$?
+    tr -d '\r' <"$out/jit-${mode% *}.raw" >"$out/jit-${mode% *}.out"
+    if [ "$status" -ne 0 ] || ! grep -qx "ok $mode" "$out/jit-${mode% *}.out"; then
+        printf 'wine smoke: jit %s failed (status %s):\n' "$mode" "$status"
+        tail -n 20 "$out/jit-${mode% *}.out" | sed 's/^/    /'
+        problems=1
+    fi
+done
+
+# The root as an overlay of a tmpfs on a pack of the lower layer "smoke overlay" expects, which
+# runtime/tools/pack_rootfs.py packs. The checks run in one process: a fork child would start from an
+# empty tmpfs. The pack's files belong to root (ELFROOT3 records), as the guest is by default.
+if command -v python3 >/dev/null 2>&1; then
+    rm -rf "$out/lower" "$out/rootfs.bin"
+    "$out/smoke_pie" overlay-lower "$out/lower"
+    python3 -c 'import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); from pack_rootfs import pack_rootfs
+pack_rootfs(Path(sys.argv[2]), Path(sys.argv[3]).resolve(), (".",))' "$runtime/tools" "$out/lower" "$out/rootfs.bin"
+    rootfs=$(windows_path "$out/rootfs.bin")
+    status=0
+    (cd "$out" && timeout "${TIMEOUT:-300}" env -i HOME="$HOME" PATH=/usr/bin:/bin WINEPREFIX="$prefix" WINEDEBUG=-all \
+        "$wine" "$worker" run --rootfs "$rootfs" --rootfs-writable "$guest" overlay) \
+        >"$out/overlay.raw" 2>&1 </dev/null || status=$?
+    tr -d '\r' <"$out/overlay.raw" >"$out/overlay.out"
+    if [ "$status" -ne 0 ] || ! grep -qx PASSED "$out/overlay.out"; then
+        printf 'wine smoke: the overlay checks failed (status %s):\n' "$status"
+        grep -v '^ok ' "$out/overlay.out" | tail -n 20 | sed 's/^/    /'
+        problems=1
+    else
+        printf 'wine smoke: %d overlay checks passed\n' "$(grep -c '^ok ' "$out/overlay.out")"
+    fi
+    # Again with the upper layer a host directory (--rootfs-upper), as tests/apps runs. Wine keeps
+    # no extended attributes, so a Windows directory keeps no guest mode: overlay-chmod fails
+    # there, and only there.
+    rm -rf "$out/overlay-upper"
+    mkdir -p "$out/overlay-upper"
+    status=0
+    (cd "$out" && timeout "${TIMEOUT:-300}" env -i HOME="$HOME" PATH=/usr/bin:/bin WINEPREFIX="$prefix" WINEDEBUG=-all \
+        "$wine" "$worker" run --rootfs "$rootfs" --rootfs-upper "$(windows_path "$out/overlay-upper")" "$guest" \
+        overlay) >"$out/overlay-upper.raw" 2>&1 </dev/null || status=$?
+    tr -d '\r' <"$out/overlay-upper.raw" >"$out/overlay-upper.out"
+    unexpected=$(grep -E '^FAIL ' "$out/overlay-upper.out" | grep -v '^FAIL overlay-chmod:' || true)
+    if ! grep -qE '^(PASSED|FAILED)$' "$out/overlay-upper.out" || [ -n "$unexpected" ]; then
+        printf 'wine smoke: the overlay checks on a host directory failed (status %s):\n' "$status"
+        grep -v '^ok ' "$out/overlay-upper.out" | tail -n 20 | sed 's/^/    /'
+        problems=1
+    else
+        printf 'wine smoke: %d overlay checks on a host directory passed\n' "$(grep -c '^ok ' "$out/overlay-upper.out")"
+    fi
+else
+    printf 'wine smoke: overlay checks skipped (no python3 to pack a rootfs)\n'
+fi
+printf 'wine smoke: %d checks passed, %d failed (%d known)\n' "$(wc -l <"$out/passed")" "$(wc -l <"$out/failed")" \
+    "$(comm -12 "$out/failed" "$out/expected" | wc -l)"
+exit "$problems"

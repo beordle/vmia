@@ -1,0 +1,43 @@
+# The source layout's rules (runtime/refactor/19-layout.md, section 1), which tools/check_layout.sh
+# checks. Paths are relative to runtime/.
+#
+# "from DIR: TARGET..."  a file under DIR may #include "..." what the TARGETs name. The longest DIR
+#                        that holds the file decides. A TARGET is a directory (and what is under
+#                        it), a file, or a pattern with * (that matches within one directory).
+#                        A file always may include files of its own directory.
+# "standard-only DIR..." files under these directories #include <...> only the headers "standard"
+#                        lists: no host system headers there.
+# "standard HEADER..."   the C standard's headers and the compiler's own.
+# "top NAME..."          the directories runtime/ may have.
+#
+# What breaks a rule today is listed in tools/layout_known.txt, which only shrinks.
+
+from core: core abi/guest_abi.h abi/signal_layout.h abi/isa_policy.h abi/cpu_model.h
+# Keep dependencies on today's shared tables and open-file interfaces explicit while their state is split.
+from core/instance: core/instance abi/cpu_model.h core/abi_wire.h core/task/clock.h core/task/cred.h core/fs/dcache.h core/errno_map.h core/guest.h core/host_sync.h core/fs/mount_space.h core/task/sys_cred.h core/task/task.h core/types.h core/event/futex.h core/event/shared_events.h core/event/shared_pipe.h core/event/kernel_lock.h core/event/waiter.h core/event/wake.h core/fd/fasync.h core/fd/fd_table.h core/fd/file_lock.h core/fs/fuse/conn.h core/fs/tmpfs.h core/net/dns_map.h core/net/loopback.h core/net/socket_state.h core/net/unix.h core/net/unix_socket.h
+from core/event: core/event core/instance core/errno_map.h core/task/exec_hooks.h core/fd/fd_events.h core/fd/fd_table.h core/guest.h core/host_sync.h core/mm/mm.h core/snapshot/snapshot.h core/net/socket.h core/net/unix_socket.h core/task/sys_process.h core/task/sys_signal.h core/task/task.h core/types.h
+from core/fd: core/fd core/event core/fs core/instance core/abi_wire.h core/task/clock.h core/task/cred.h core/errno_map.h core/guest.h core/net/identity.h core/scope.h core/task/sys_cred.h core/task/sys_process.h core/task/task.h core/types.h
+from core/mm: core/mm core/errno_map.h core/guest.h core/instance/object.h core/task/exec_hooks.h
+from core/task: core/task core/event core/fd core/fs core/instance core/mm core/net core/snapshot core/abi_wire.h core/errno_map.h core/guest.h core/host.h core/host_sync.h core/types.h abi/guest_abi.h abi/signal_layout.h
+from core/ipc: core/ipc core/errno_map.h core/guest.h core/task/sys_cred.h core/task/sys_process.h
+from core/util: core/util
+from abi: abi core/guest.h core/task/signal.h core/errno_map.h core/types.h
+from arch: arch/*.h abi
+from arch/x86_64: arch/x86_64 arch/*.h abi
+from arch/aarch64: arch/aarch64 arch/*.h abi
+from engine: engine arch abi core/task/task.h core/task/sys_signal.h core/event/kernel_lock.h core/guest.h core/task/clock.h core/host_sync.h core/task/exec_hooks.h core/util/sha256.h
+from host/posix: host/posix core abi
+from host/linux: host/linux host/posix core abi arch engine
+from host/darwin: host/darwin host/posix core abi arch engine
+from host/win32: host/win32 core abi arch engine
+from worker: worker host core abi arch engine
+from cli: cli display
+from display: display
+
+standard-only core abi arch engine
+standard assert.h ctype.h errno.h float.h inttypes.h iso646.h limits.h locale.h math.h setjmp.h
+standard signal.h stdalign.h stdarg.h stdatomic.h stdbool.h stddef.h stdint.h stdio.h stdlib.h
+standard stdnoreturn.h string.h threads.h time.h uchar.h wchar.h wctype.h
+standard cpuid.h immintrin.h
+
+top abi arch cli core display engine host refactor tools worker

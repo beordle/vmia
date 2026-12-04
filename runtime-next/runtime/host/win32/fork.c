@@ -1,0 +1,363 @@
+#include "fork.h"
+#include "memory.h"
+#include "../../core/errno_map.h"
+
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <wchar.h>
+
+// The memory's parts: the reservations ({base, size} pairs), the regions (the stack first), and
+// one part per readable private region, in the regions' order, with what it holds. A shared
+// region is a view the child maps again (host/win32/memory.h), not a copy. A region the guest
+// keeps from its children (MADV_DONTFORK) is not in the child, and one it has them get zeroed
+// (MADV_WIPEONFORK) is new memory there, with no contents part.
+enum { RESERVATIONS = 0x10001, REGIONS = 0x10002, CONTENTS = 0x10003 };
+
+// A private region of the child: memory it reserves and commits itself.
+static int private(GuestRegion region) { return region.size && !(region.permissions & GUEST_SHARED); }
+
+// A region of the child whose contents are the parent's.
+static int copied(GuestRegion region) {
+    return private(region) && (region.permissions & (GUEST_READ | GUEST_WIPEONFORK)) == GUEST_READ;
+}
+
+static const char MAGIC[8] = "ELFFORK1";
+
+typedef struct {
+    char magic[8];
+    uint64_t count; // parts
+} Header;
+
+typedef struct {
+    uint32_t tag;
+    uint32_t reserved;
+    uint64_t size;
+} PartHeader;
+
+typedef struct {
+    uint32_t tag;
+    const void *data;
+    size_t size;
+    void *owned; // freed with the snapshot
+    int (*prepare)(void *out, const void *context, size_t size, uint32_t pid);
+} Part;
+
+struct WindowsSnapshot {
+    Part *parts;
+    size_t count, capacity;
+    HANDLE *handles;
+    size_t handle_count, handle_capacity;
+};
+
+static size_t padded(size_t size) { return (size + 15) & ~(size_t)15; }
+
+// ---- In the parent ------------------------------------------------------------------------------
+
+WindowsSnapshot *windows_snapshot_new(void) { return calloc(1, sizeof(WindowsSnapshot)); }
+
+void windows_snapshot_free(WindowsSnapshot *snapshot) {
+    if (!snapshot) return;
+    for (size_t index = 0; index < snapshot->count; ++index) free(snapshot->parts[index].owned);
+    free(snapshot->parts);
+    free(snapshot->handles);
+    free(snapshot);
+}
+
+static int add_part(WindowsSnapshot *snapshot, uint32_t tag, const void *data, size_t size, void *owned) {
+    if (snapshot->count == snapshot->capacity) {
+        size_t capacity = snapshot->capacity ? snapshot->capacity * 2 : 32;
+        Part *parts = realloc(snapshot->parts, capacity * sizeof(*parts));
+        if (!parts) {
+            free(owned);
+            return -LINUX_ENOMEM;
+        }
+        snapshot->parts = parts;
+        snapshot->capacity = capacity;
+    }
+    snapshot->parts[snapshot->count++] = (Part){.tag = tag, .data = data, .size = size, .owned = owned};
+    return 0;
+}
+
+int windows_snapshot_add(WindowsSnapshot *snapshot, uint32_t tag, const void *data, size_t size) {
+    if (tag >= 0x10000) return -LINUX_EINVAL;
+    return add_part(snapshot, tag, data, size, NULL);
+}
+
+int windows_snapshot_add_prepared(WindowsSnapshot *snapshot, uint32_t tag, const void *context, size_t size,
+                                  int (*prepare)(void *out, const void *context, size_t size, uint32_t pid)) {
+    int error = windows_snapshot_add(snapshot, tag, context, size);
+    if (!error) snapshot->parts[snapshot->count - 1].prepare = prepare;
+    return error;
+}
+
+int windows_snapshot_inherit(WindowsSnapshot *snapshot, void *handle) {
+    for (size_t index = 0; index < snapshot->handle_count; ++index)
+        if (snapshot->handles[index] == handle) return 0;
+    if (snapshot->handle_count == snapshot->handle_capacity) {
+        size_t capacity = snapshot->handle_capacity ? snapshot->handle_capacity * 2 : 16;
+        HANDLE *handles = realloc(snapshot->handles, capacity * sizeof(*handles));
+        if (!handles) return -LINUX_ENOMEM;
+        snapshot->handles = handles;
+        snapshot->handle_capacity = capacity;
+    }
+    snapshot->handles[snapshot->handle_count++] = handle;
+    return 0;
+}
+
+// Adds to `list` each reservation that [start, end) lies in and the list does not have yet.
+static int add_reservations(uint64_t (**list)[2], size_t *count, size_t *capacity, uint64_t start, uint64_t end) {
+    for (uint64_t at = start; at < end;) {
+        uint64_t reservation[2];
+        if (!windows_reservation_of(at, reservation)) return -LINUX_EFAULT; // a guest page with no memory
+        size_t known = 0;
+        while (known < *count && (*list)[known][0] != reservation[0]) ++known;
+        if (known == *count) {
+            if (*count == *capacity) {
+                size_t grown = *capacity ? *capacity * 2 : 16;
+                uint64_t (*larger)[2] = realloc(*list, grown * sizeof(**list));
+                if (!larger) return -LINUX_ENOMEM;
+                *list = larger;
+                *capacity = grown;
+            }
+            (*list)[(*count)++][0] = reservation[0];
+            (*list)[*count - 1][1] = reservation[1];
+        }
+        at = reservation[0] + reservation[1];
+    }
+    return 0;
+}
+
+int windows_snapshot_add_memory(WindowsSnapshot *snapshot, const GuestMemory *memory) {
+    size_t count = memory->region_count + 1;
+    GuestRegion *regions = malloc(count * sizeof(*regions));
+    if (!regions) return -LINUX_ENOMEM;
+    regions[0] = memory->stack;
+    if (regions[0].permissions & GUEST_DONTFORK) regions[0].size = 0; // a child without a stack
+    count = 1;
+    for (size_t index = 0; index < memory->region_count; ++index)
+        if (!(memory->regions[index].permissions & GUEST_DONTFORK)) regions[count++] = memory->regions[index];
+    // A region may span several reservations (host/win32/memory.h).
+    uint64_t (*reservations)[2] = NULL;
+    size_t reserved = 0, capacity = 0;
+    for (size_t index = 0; index < count; ++index) {
+        if (!private(regions[index])) continue;
+        int error = add_reservations(&reservations, &reserved, &capacity, regions[index].start.value,
+                                     regions[index].start.value + regions[index].size);
+        if (error) {
+            free(regions);
+            free(reservations);
+            return error;
+        }
+    }
+    int error = add_part(snapshot, RESERVATIONS, reservations, reserved * sizeof(*reservations), reservations);
+    if (!error) error = add_part(snapshot, REGIONS, regions, count * sizeof(*regions), regions);
+    else free(regions);
+    for (size_t index = 0; !error && index < count; ++index)
+        if (copied(regions[index]))
+            error = add_part(snapshot, CONTENTS, (const void *)(uintptr_t)regions[index].start.value,
+                             (size_t)regions[index].size, NULL);
+    return error;
+}
+
+static int64_t linux_error(DWORD error) {
+    return error == ERROR_NOT_ENOUGH_MEMORY || error == ERROR_COMMITMENT_LIMIT ? -LINUX_ENOMEM : -LINUX_EAGAIN;
+}
+
+// Writes the parts into a new inheritable section. NULL on failure, with the error in *error.
+static HANDLE write_section(const WindowsSnapshot *snapshot, unsigned char **mapped, int *error) {
+    uint64_t total = sizeof(Header);
+    for (size_t index = 0; index < snapshot->count; ++index)
+        total += sizeof(PartHeader) + padded(snapshot->parts[index].size);
+    SECURITY_ATTRIBUTES security = {.nLength = sizeof(security), .bInheritHandle = TRUE};
+    HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, &security, PAGE_READWRITE,
+                                        (DWORD)(total >> 32), (DWORD)total, NULL);
+    if (!section) {
+        *error = (int)linux_error(GetLastError());
+        return NULL;
+    }
+    unsigned char *view = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, 0);
+    if (!view) {
+        *error = (int)linux_error(GetLastError());
+        CloseHandle(section);
+        return NULL;
+    }
+    Header header = {.count = snapshot->count};
+    memcpy(header.magic, MAGIC, sizeof(MAGIC));
+    memcpy(view, &header, sizeof(header));
+    unsigned char *cursor = view + sizeof(header);
+    for (size_t index = 0; index < snapshot->count; ++index) {
+        const Part *part = &snapshot->parts[index];
+        PartHeader written = {.tag = part->tag, .size = part->size};
+        memcpy(cursor, &written, sizeof(written));
+        if (part->size && !part->prepare) memcpy(cursor + sizeof(written), part->data, part->size);
+        cursor += sizeof(written) + padded(part->size);
+    }
+    *mapped = view;
+    return section;
+}
+
+static int prepare_parts(const WindowsSnapshot *snapshot, unsigned char *view, uint32_t pid) {
+    unsigned char *cursor = view + sizeof(Header);
+    for (size_t index = 0; index < snapshot->count; ++index) {
+        const Part *part = &snapshot->parts[index];
+        cursor += sizeof(PartHeader);
+        if (part->prepare) {
+            int error = part->prepare(cursor, part->data, part->size, pid);
+            if (error) return error;
+        }
+        cursor += padded(part->size);
+    }
+    return 0;
+}
+
+int windows_snapshot_spawn(WindowsSnapshot *snapshot, void **process, void **thread, int32_t *pid) {
+    int error = 0;
+    unsigned char *mapped;
+    HANDLE section = write_section(snapshot, &mapped, &error);
+    if (!section) return error;
+    error = windows_snapshot_inherit(snapshot, section);
+    static wchar_t program[MAX_PATH * 4];
+    static wchar_t command[MAX_PATH * 4 + 64];
+    DWORD length = GetModuleFileNameW(NULL, program, MAX_PATH * 4);
+    if (!error && (!length || length == MAX_PATH * 4)) error = -LINUX_ENOENT;
+    if (!error) swprintf(command, MAX_PATH * 4 + 64, L"\"%ls\" --fork %llx", program,
+                         (unsigned long long)(uintptr_t)section);
+    SIZE_T attributes_size = 0;
+    InitializeProcThreadAttributeList(NULL, 1, 0, &attributes_size);
+    LPPROC_THREAD_ATTRIBUTE_LIST attributes = error ? NULL : malloc(attributes_size);
+    if (!error && !attributes) error = -LINUX_ENOMEM;
+    if (!error && (!InitializeProcThreadAttributeList(attributes, 1, 0, &attributes_size) ||
+                   !UpdateProcThreadAttribute(attributes, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, snapshot->handles,
+                                              snapshot->handle_count * sizeof(HANDLE), NULL, NULL)))
+        error = -LINUX_EAGAIN;
+    PROCESS_INFORMATION started = {0};
+    if (!error) {
+        STARTUPINFOEXW startup = {.StartupInfo = {.cb = sizeof(startup)}, .lpAttributeList = attributes};
+        fflush(NULL); // the worker's own output, not written twice
+        if (!CreateProcessW(program, command, NULL, NULL, TRUE, EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED, NULL,
+                            NULL, &startup.StartupInfo, &started))
+            error = (int)linux_error(GetLastError());
+        DeleteProcThreadAttributeList(attributes);
+    }
+    free(attributes);
+    if (!error) error = prepare_parts(snapshot, mapped, started.dwProcessId);
+    UnmapViewOfFile(mapped);
+    CloseHandle(section);
+    if (error) {
+        if (started.hProcess) {
+            TerminateProcess(started.hProcess, 125);
+            CloseHandle(started.hThread);
+            CloseHandle(started.hProcess);
+        }
+        return error;
+    }
+    *thread = started.hThread;
+    *process = started.hProcess;
+    *pid = (int32_t)started.dwProcessId;
+    return 0;
+}
+
+// ---- In the child -------------------------------------------------------------------------------
+
+int windows_snapshot_open(void *section, WindowsSnapshotView *view) {
+    *view = (WindowsSnapshotView){0};
+    const unsigned char *base = MapViewOfFile(section, FILE_MAP_READ, 0, 0, 0);
+    CloseHandle(section);
+    if (!base) return -1;
+    MEMORY_BASIC_INFORMATION info;
+    Header header;
+    memcpy(&header, base, sizeof(header));
+    if (!VirtualQuery(base, &info, sizeof(info)) || memcmp(header.magic, MAGIC, sizeof(MAGIC))) {
+        UnmapViewOfFile(base);
+        return -1;
+    }
+    *view = (WindowsSnapshotView){base, info.RegionSize};
+    return 0;
+}
+
+void windows_snapshot_close(WindowsSnapshotView *view) {
+    if (view->base) UnmapViewOfFile(view->base);
+    *view = (WindowsSnapshotView){0};
+}
+
+// The part after `cursor` (NULL: the first) with `tag`, or NULL.
+static const unsigned char *next_part(const WindowsSnapshotView *view, const unsigned char *cursor, uint32_t tag,
+                                      size_t *size) {
+    Header header;
+    memcpy(&header, view->base, sizeof(header));
+    const unsigned char *part = view->base + sizeof(header);
+    const unsigned char *end = view->base + view->size;
+    for (uint64_t index = 0; index < header.count && part + sizeof(PartHeader) <= end; ++index) {
+        PartHeader written;
+        memcpy(&written, part, sizeof(written));
+        const unsigned char *data = part + sizeof(written);
+        if (written.size > (size_t)(end - data)) return NULL;
+        part = data + padded((size_t)written.size);
+        if (written.tag != tag || (cursor && data <= cursor)) continue;
+        *size = (size_t)written.size;
+        return data;
+    }
+    return NULL;
+}
+
+const void *windows_snapshot_find(const WindowsSnapshotView *view, uint32_t tag, size_t *size) {
+    return next_part(view, NULL, tag, size);
+}
+
+int windows_snapshot_restore_memory(const WindowsSnapshotView *view, GuestMemory *memory,
+                                    unsigned long (*protection)(unsigned permissions)) {
+    size_t reservations_size, regions_size;
+    const unsigned char *reservations = next_part(view, NULL, RESERVATIONS, &reservations_size);
+    const unsigned char *regions = next_part(view, NULL, REGIONS, &regions_size);
+    if (!reservations || !regions || regions_size < sizeof(GuestRegion)) return -1;
+    for (size_t index = 0; index < reservations_size / (2 * sizeof(uint64_t)); ++index) {
+        uint64_t reservation[2];
+        memcpy(reservation, reservations + index * sizeof(reservation), sizeof(reservation));
+        void *base = (void *)(uintptr_t)reservation[0];
+        if (VirtualAlloc(base, (size_t)reservation[1], MEM_RESERVE, PAGE_NOACCESS) != base) return -1;
+    }
+    size_t count = regions_size / sizeof(GuestRegion);
+    GuestRegion *copy = malloc(count * sizeof(*copy));
+    if (!copy) return -1;
+    memcpy(copy, regions, count * sizeof(*copy));
+    const unsigned char *contents = NULL;
+    for (size_t index = 0; index < count; ++index) {
+        GuestRegion region = copy[index];
+        if (!private(region) || !(region.permissions & GUEST_READ)) continue;
+        if (!copied(region)) { // MADV_WIPEONFORK: new memory, which reads as zero
+            if (windows_commit(region.start.value, (size_t)region.size, protection(region.permissions))) {
+                free(copy);
+                return -1;
+            }
+            continue;
+        }
+        size_t size;
+        contents = next_part(view, contents, CONTENTS, &size);
+        void *start = (void *)(uintptr_t)region.start.value;
+        if (!contents || size != region.size || windows_commit(region.start.value, size, PAGE_READWRITE)) {
+            free(copy);
+            return -1;
+        }
+        memcpy(start, contents, size);
+        DWORD native = protection(region.permissions);
+        if ((native != PAGE_READWRITE && windows_commit(region.start.value, size, native)) ||
+            ((region.permissions & GUEST_EXEC) && !FlushInstructionCache(GetCurrentProcess(), start, size))) {
+            free(copy);
+            return -1;
+        }
+    }
+    memory->stack = copy[0];
+    memory->region_count = count - 1;
+    memory->regions = malloc((count - 1 ? count - 1 : 1) * sizeof(GuestRegion));
+    if (!memory->regions) {
+        free(copy);
+        return -1;
+    }
+    memcpy(memory->regions, copy + 1, (count - 1) * sizeof(GuestRegion));
+    free(copy);
+    return 0;
+}

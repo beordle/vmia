@@ -1,0 +1,1827 @@
+diff --git a/include/elfrun_trace.h b/include/elfrun_trace.h
+new file mode 100644
+index 0000000..42b97c6
+--- /dev/null
++++ b/include/elfrun_trace.h
+@@ -0,0 +1,58 @@
++#ifndef UC_ELFRUN_TRACE_H
++#define UC_ELFRUN_TRACE_H
++
++#include <stdint.h>
++
++enum {
++    ELFRUN_TRACE_SETS = 256,
++    ELFRUN_TRACE_WAYS = 4,
++    ELFRUN_TRACE_UNANIMOUS = 8,
++    ELFRUN_TRACE_SAMPLES = 16,
++    ELFRUN_TRACE_MAX_DISAGREE = 2,
++    ELFRUN_TRACE_EXIT_LIMIT = 16,
++    ELFRUN_TRACE_MAX_EXIT_LIMIT = 128,
++};
++
++typedef enum {
++    ELFRUN_TRACE_TRAIN,
++    ELFRUN_TRACE_GENERIC,
++    ELFRUN_TRACE_FALLTHROUGH,
++    ELFRUN_TRACE_TAKEN,
++} ElfrunTraceState;
++
++typedef struct {
++    uint64_t entry_pc, branch_pc;
++    uint32_t instruction, flags;
++} ElfrunTraceKey;
++
++typedef struct {
++    ElfrunTraceKey key;
++    uint64_t last_use, version;
++    ElfrunTraceState state, previous_direction;
++    uint8_t outcomes[2], side_exits, exit_limit;
++} ElfrunTraceProfile;
++
++typedef struct ElfrunTraceTable {
++    uint64_t clock;
++    ElfrunTraceProfile sets[ELFRUN_TRACE_SETS][ELFRUN_TRACE_WAYS];
++} ElfrunTraceTable;
++
++static inline ElfrunTraceState elfrun_trace_record_edge(ElfrunTraceProfile *p,
++                                                        unsigned edge)
++{
++    ++p->outcomes[edge];
++    unsigned count = p->outcomes[0] + p->outcomes[1];
++    unsigned minority = p->outcomes[0] < p->outcomes[1] ?
++                        p->outcomes[0] : p->outcomes[1];
++    if (minority > ELFRUN_TRACE_MAX_DISAGREE) {
++        return ELFRUN_TRACE_GENERIC;
++    }
++    if (count == ELFRUN_TRACE_SAMPLES ||
++        (!minority && count == ELFRUN_TRACE_UNANIMOUS)) {
++        return p->outcomes[1] > p->outcomes[0] ?
++               ELFRUN_TRACE_TAKEN : ELFRUN_TRACE_FALLTHROUGH;
++    }
++    return ELFRUN_TRACE_TRAIN;
++}
++
++#endif
+diff --git a/include/uc_priv.h b/include/uc_priv.h
+index c3132dc..45f9f7f 100644
+--- a/include/uc_priv.h
++++ b/include/uc_priv.h
+@@ -372,6 +372,15 @@ struct uc_struct {
+     int size_recur_mem; // size for mem access when in a recursive call
+ 
+     bool init_tcg;       // already initialized local TCGv variables?
++    uint64_t rwx_write_checks, rwx_invalidated_blocks;
++    uint32_t *block_budget;
++    uc_elfrun_block_filter block_filter;
++    void *block_filter_data;
++    bool elfrun_forward_regions;
++    uc_elfrun_pair_stats elfrun_pair_stats;
++    uint64_t elfrun_folded_branches;
++    struct ElfrunTraceTable *elfrun_traces;
++    uc_elfrun_trace_stats elfrun_trace_stats;
+     bool stop_request;   // request to immediately stop emulation - for
+                          // uc_emu_stop()
+     bool quit_request;   // request to quit the current TB, but continue to
+diff --git a/include/unicorn/unicorn.h b/include/unicorn/unicorn.h
+index b4ffc6b..6a95e11 100644
+--- a/include/unicorn/unicorn.h
++++ b/include/unicorn/unicorn.h
+@@ -1047,6 +1047,57 @@ UNICORN_EXPORT
+ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
+                     uint64_t timeout, size_t count);
+ 
++#define UC_ELFRUN_BLOCK_BUDGET 1
++/* Run AArch64 to a block boundary. budget is the number of remaining blocks.
++ * Callbacks may deduct work from it on the engine thread. The caller
++ * serializes access to the engine and keeps budget live until this returns. */
++UNICORN_EXPORT
++uc_err uc_emu_start_blocks(uc_engine *uc, uint64_t begin, uint64_t until, uint32_t *budget);
++
++/* Limit block callbacks to selected AArch64 addresses at translation time.
++ * The predicate must be stable until the next call and must not call Unicorn. */
++typedef bool (*uc_elfrun_block_filter)(uint64_t address, void *user_data);
++UNICORN_EXPORT
++uc_err uc_elfrun_set_block_filter(uc_engine *uc, uc_elfrun_block_filter filter, void *user_data);
++
++#define UC_ELFRUN_FORWARD_REGIONS 1
++/* Allow a serialized ARM64 engine to translate bounded forward branches
++ * as one region. A block-budget unit then covers the translated region. */
++UNICORN_EXPORT
++uc_err uc_elfrun_enable_forward_regions(uc_engine *uc);
++UNICORN_EXPORT
++uint64_t uc_elfrun_folded_branch_count(uc_engine *uc);
++
++#define UC_ELFRUN_HOT_TRACES 1
++typedef struct uc_elfrun_trace_stats {
++    uint64_t samples, promotions, compilations, side_exits, demotions;
++} uc_elfrun_trace_stats;
++UNICORN_EXPORT
++uc_err uc_elfrun_enable_hot_traces(uc_engine *uc);
++UNICORN_EXPORT
++void uc_elfrun_read_trace_stats(uc_engine *uc, uc_elfrun_trace_stats *stats);
++
++#define UC_ELFRUN_PAIR_STATS 1
++typedef struct uc_elfrun_pair_stats {
++    uint64_t emitted_loads, emitted_stores, slow_loads, slow_stores;
++} uc_elfrun_pair_stats;
++UNICORN_EXPORT
++void uc_elfrun_read_pair_stats(uc_engine *uc, uc_elfrun_pair_stats *stats);
++
++#define UC_ELFRUN_CODE_STATS 1
++/* Counts writes through the executable-page slow path and blocks invalidated
++ * by those writes on writable executable guest mappings. */
++UNICORN_EXPORT
++void uc_elfrun_code_stats(uc_engine *uc, uint64_t *writes, uint64_t *blocks);
++
++#define UC_ELFRUN_DATA_STORES 1
++/* Map caller-owned private RAM with read and write access. Its backing must
++ * remain writable and must not alias executable memory while so mapped.
++ * Serialize host backing changes and engine access, as for uc_mem_map_ptr. */
++UNICORN_EXPORT
++uc_err uc_elfrun_mem_map_data(uc_engine *uc, uint64_t address, uint64_t size,
++                              void *ptr);
++
+ /*
+  Stop emulation (which was started by uc_emu_start() API.
+  This is typically called from callback functions registered via tracing APIs.
+diff --git a/qemu/accel/tcg/cpu-exec.c b/qemu/accel/tcg/cpu-exec.c
+index 77168f3..2e3e53a 100644
+--- a/qemu/accel/tcg/cpu-exec.c
++++ b/qemu/accel/tcg/cpu-exec.c
+@@ -28,6 +28,9 @@
+ #include "exec/tb-lookup.h"
+ #include "sysemu/cpus.h"
+ #include "uc_priv.h"
++#ifdef TCG_TARGET_ELFRUN_INLINE_EXIT
++#include "exec/elfrun-trace.h"
++#endif
+ 
+ /* -icount align implementation. */
+ 
+@@ -217,8 +220,8 @@ static inline void tb_add_jump(TranslationBlock *tb, int n,
+ 
+     assert(n < ARRAY_SIZE(tb->jmp_list_next));
+ 
+-    /* make sure the destination TB is valid */
+-    if (tb_next->cflags & CF_INVALID) {
++    /* A temporary TB has no page registration to undo an incoming jump. */
++    if (tb_next->cflags & (CF_INVALID | CF_NOCACHE)) {
+         goto out_unlock_next;
+     }
+     /* Atomically claim the jump destination slot only if it was NULL */
+@@ -261,8 +264,10 @@ static inline TranslationBlock *tb_find(CPUState *cpu,
+         mmap_lock();
+         tb = tb_gen_code(cpu, pc, cs_base, flags, cf_mask);
+         mmap_unlock();
+-        /* We add the TB in the virtual pc hash table for the fast lookup */
+-        cpu->tb_jmp_cache[tb_jmp_cache_hash_func(cpu->uc, pc)] = tb;
++        /* A lazy fetch can produce a temporary TB before RAM is mapped. */
++        if (!(tb_cflags(tb) & CF_NOCACHE)) {
++            cpu->tb_jmp_cache[tb_jmp_cache_hash_func(cpu->uc, pc)] = tb;
++        }
+ 
+         if (uc->last_tb) {
+             UC_TB_COPY(&cur_tb, tb);
+@@ -289,7 +294,16 @@ static inline TranslationBlock *tb_find(CPUState *cpu,
+     /* See if we can patch the calling TB. */
+     if (last_tb) {
+         tb_exec_unlock(cpu->uc);
++#ifdef TCG_TARGET_ELFRUN_INLINE_EXIT
++        ElfrunTraceLink action = elfrun_trace_observe(uc, last_tb, tb_exit);
++        if (action == ELFRUN_RETIRE) {
++            tb_phys_invalidate(uc->tcg_ctx, last_tb, -1);
++        } else if (action == ELFRUN_LINK) {
++            tb_add_jump(last_tb, tb_exit, tb);
++        }
++#else
+         tb_add_jump(last_tb, tb_exit, tb);
++#endif
+         tb_exec_lock(cpu->uc);
+     }
+ 
+diff --git a/qemu/accel/tcg/cputlb.c b/qemu/accel/tcg/cputlb.c
+index 3d0bebd..937ab5f 100644
+--- a/qemu/accel/tcg/cputlb.c
++++ b/qemu/accel/tcg/cputlb.c
+@@ -652,6 +652,9 @@ static void tlb_reset_dirty_range_locked(struct uc_struct *uc, CPUTLBEntry *tlb_
+         addr &= TARGET_PAGE_MASK;
+         addr += tlb_entry->addend;
+         if ((addr - start) < length) {
++#ifdef TCG_TARGET_ELFRUN_INLINE_EXIT
++            tlb_entry->elfrun_pair_write = -1;
++#endif
+ #if TCG_OVERSIZED_GUEST
+             tlb_entry->addr_write |= TLB_NOTDIRTY;
+ #else
+@@ -670,6 +673,9 @@ static void tlb_reset_dirty_range_by_vaddr_locked(struct uc_struct *uc, CPUTLBEn
+                  TLB_DISCARD_WRITE | TLB_NOTDIRTY)) == 0) {
+         addr &= TARGET_PAGE_MASK;
+         if ((addr - start) < length) {
++#ifdef TCG_TARGET_ELFRUN_INLINE_EXIT
++            tlb_entry->elfrun_pair_write = -1;
++#endif
+ #if TCG_OVERSIZED_GUEST
+             tlb_entry->addr_write |= TLB_NOTDIRTY;
+ #else
+@@ -875,7 +881,14 @@ void tlb_set_page_with_attrs(CPUState *cpu, target_ulong vaddr,
+             if (section->readonly) {
+                 write_address |= TLB_DISCARD_WRITE;
+             } else if (cpu_physical_memory_is_clean(iotlb)) {
+-                write_address |= TLB_NOTDIRTY;
++                /* Private data needs no code invalidation. Leave the normal
++                 * TLB checks for permissions, page crossings and watchpoints
++                 * in place, as well as the emitter's memory-hook checks. */
++                if (!section->mr->elfrun_direct_data ||
++                    section->mr->perms != (UC_PROT_READ | UC_PROT_WRITE) ||
++                    cpu->uc->snapshot_level) {
++                    write_address |= TLB_NOTDIRTY;
++                }
+             }
+         }
+     } else {
+@@ -963,6 +976,15 @@ void tlb_set_page_with_attrs(CPUState *cpu, target_ulong vaddr,
+         }
+     }
+ 
++#ifdef TCG_TARGET_ELFRUN_INLINE_EXIT
++    /* Use the ordinary tags so byte swapping, watchpoints, and invalidation
++     * still force a miss. Paired stores require worker-owned private data. */
++    bool pair_ram = is_ram && cpu->uc->elfrun_forward_regions &&
++                    !(section->mr->perms & UC_PROT_EXEC) && !cpu->uc->snapshot_level;
++    tn.elfrun_pair_read = pair_ram ? tn.addr_read : -1;
++    tn.elfrun_pair_write = pair_ram && section->mr->elfrun_direct_data
++                         ? tn.addr_write : -1;
++#endif
+     copy_tlb_helper_locked(te, &tn);
+     tlb_n_used_entries_inc(env, mmu_idx);
+ }
+@@ -1199,7 +1221,12 @@ static void notdirty_write(CPUState *cpu, vaddr mem_vaddr, unsigned size,
+     if (mr && (mr->perms & UC_PROT_EXEC) != 0) {
+         struct page_collection *pages
+             = page_collection_lock(cpu->uc, ram_addr, ram_addr + size);
++        bool rwx = (mr->perms & UC_PROT_ALL) == UC_PROT_ALL;
++        TCGContext *tcg = cpu->uc->tcg_ctx;
++        size_t before = tcg->tb_phys_invalidate_count;
++        if (rwx) ++cpu->uc->rwx_write_checks;
+         tb_invalidate_phys_page_fast(cpu->uc, pages, ram_addr, size, retaddr);
++        if (rwx) cpu->uc->rwx_invalidated_blocks += tcg->tb_phys_invalidate_count - before;
+         page_collection_unlock(pages);
+     }
+ 
+diff --git a/qemu/accel/tcg/tcg-runtime.c b/qemu/accel/tcg/tcg-runtime.c
+index 777287a..818780f 100644
+--- a/qemu/accel/tcg/tcg-runtime.c
++++ b/qemu/accel/tcg/tcg-runtime.c
+@@ -31,6 +31,10 @@
+ #include "tcg/tcg.h"
+ 
+ #include <uc_priv.h>
++#ifdef TCG_TARGET_ELFRUN_INLINE_EXIT
++#include "exec/elfrun-trace.h"
++#include "exec/elfrun-pair.h"
++#endif
+ 
+ /* 32-bit helpers */
+ 
+@@ -160,29 +164,112 @@ void *HELPER(lookup_tb_ptr)(CPUArchState *env)
+     return tb->tc.ptr;
+ }
+ 
++#ifdef TCG_TARGET_ELFRUN_INLINE_EXIT
++/* The generated probe already read the complete AArch64 key and checked
++ * this cache slot. Resolve the physical mapping directly on a miss. */
++void *HELPER(elfrun_lookup_miss)(CPUArchState *env, uint64_t pc, uint32_t flags)
++{
++    CPUState *cpu = env_cpu(env);
++    struct uc_struct *uc = cpu->uc;
++    uint32_t hash = tb_jmp_cache_hash_func(uc, pc);
++    uint32_t cflags = (curr_cflags() & ~CF_CLUSTER_MASK) |
++                      ((uint32_t)cpu->cluster_index << CF_CLUSTER_SHIFT);
++    TranslationBlock *tb = tb_lookup_and_cache(cpu, pc, 0, flags, cflags, hash);
++    return tb ? tb->tc.ptr : uc->tcg_ctx->code_gen_epilogue;
++}
++
++void HELPER(elfrun_trace_side_exit)(CPUArchState *env, void *block)
++{
++    TranslationBlock *tb = block;
++    struct uc_struct *uc = env->uc;
++    if (!(tb_cflags(tb) & CF_INVALID) && elfrun_trace_side_exit(uc, tb)) {
++        tb_phys_invalidate(uc->tcg_ctx, tb, -1);
++    }
++}
++#endif
++
+ void HELPER(exit_atomic)(CPUArchState *env)
+ {
+     cpu_loop_exit_atomic(env_cpu(env), GETPC());
+ }
+ 
+-void HELPER(check_exit_request)(void *p, uint32_t in_delay_slot) {
+-    uc_engine *uc = p;
++static void QEMU_NORETURN leave_translated_code(uc_engine *uc, uintptr_t host_pc)
++{
++    if (uc->nested_level == 1) {
++        tb_exec_unlock(uc);
++    }
++    uc->cpu->tcg_exit_req = 0;
+ 
++    if (uc->skip_sync_pc_on_exit) {
++        uc->skip_sync_pc_on_exit = false;
++        cpu_loop_exit(uc->cpu);
++    }
++    cpu_loop_exit_restore(uc->cpu, host_pc);
++}
++
++static inline void check_requested_exit(uc_engine *uc, uint32_t in_delay_slot, uintptr_t host_pc) {
+     if (cpu_loop_exit_requested(uc->cpu) && !in_delay_slot) {
+-        // There are stil something we have to before exiting to be compatible with previous behaviors
++        leave_translated_code(uc, host_pc);
++    }
++}
+ 
+-        // from cpu_tb_exec
+-        if (uc->nested_level == 1) {
+-            // Only unlock (allow writing to JIT area) if we are the outmost uc_emu_start
+-            tb_exec_unlock(uc);
+-        }
+-        uc->cpu->tcg_exit_req = 0;
++#ifdef TCG_TARGET_ELFRUN_INLINE_EXIT
++/* Generated code branches here for an exit request or an empty budget.
++ * This helper never returns, so the generated fast path keeps live registers. */
++void HELPER(elfrun_leave)(void *p, uint32_t block_entry)
++{
++    uc_engine *uc = p;
++    if (block_entry && !cpu_loop_exit_requested(uc->cpu)) {
++        uc->stop_request = true;
++        cpu_exit(uc->cpu);
++    }
++    leave_translated_code(uc, GETPC());
++}
++
++void HELPER(elfrun_leave_memory)(void *p, uint64_t host_pc)
++{
++    leave_translated_code(p, host_pc);
++}
++
++ElfrunLoadPair HELPER(elfrun_ldp)(CPUArchState *env, target_ulong address,
++                                 TCGMemOpIdx oi, uintptr_t host_pc)
++{
++    ++env->uc->elfrun_pair_stats.slow_loads;
++    ElfrunLoadPair value;
++    value.first = helper_le_ldq_mmu(env, address, oi, host_pc);
++    check_requested_exit(env->uc, 0, host_pc);
++    value.second = helper_le_ldq_mmu(env, address + sizeof(uint64_t), oi, host_pc);
++    check_requested_exit(env->uc, 0, host_pc);
++    return value;
++}
+ 
+-        if (uc->skip_sync_pc_on_exit) {
+-            uc->skip_sync_pc_on_exit = false;
+-            cpu_loop_exit(uc->cpu);
++void HELPER(elfrun_stp)(CPUArchState *env, target_ulong address,
++                        uint64_t first, uint64_t second, TCGMemOpIdx oi,
++                        uintptr_t host_pc)
++{
++    ++env->uc->elfrun_pair_stats.slow_stores;
++    helper_le_stq_mmu(env, address, first, oi, host_pc);
++    check_requested_exit(env->uc, 0, host_pc);
++    helper_le_stq_mmu(env, address + sizeof(uint64_t), second, oi, host_pc);
++    check_requested_exit(env->uc, 0, host_pc);
++}
++#endif
++
++void HELPER(check_exit_request)(void *p, uint32_t in_delay_slot) {
++    check_requested_exit(p, in_delay_slot, GETPC());
++}
++
++void HELPER(elfrun_block_entry)(void *p, uint32_t in_delay_slot) {
++    uc_engine *uc = p;
++    uint32_t *budget = uc->block_budget;
++    if (budget && !cpu_loop_exit_requested(uc->cpu)) {
++        if (*budget) {
++            --*budget;
+         } else {
+-            cpu_loop_exit_restore(uc->cpu, GETPC());
++            // Preserve the guest PC through the ordinary translated-block exit.
++            uc->stop_request = true;
++            cpu_exit(uc->cpu);
+         }
+     }
+-}
+\ No newline at end of file
++    check_requested_exit(uc, in_delay_slot, GETPC());
++}
+diff --git a/qemu/accel/tcg/tcg-runtime.h b/qemu/accel/tcg/tcg-runtime.h
+index 8ba10e1..8e0571d 100644
+--- a/qemu/accel/tcg/tcg-runtime.h
++++ b/qemu/accel/tcg/tcg-runtime.h
+@@ -25,6 +25,10 @@ DEF_HELPER_FLAGS_1(ctpop_i32, TCG_CALL_NO_RWG_SE, i32, i32)
+ DEF_HELPER_FLAGS_1(ctpop_i64, TCG_CALL_NO_RWG_SE, i64, i64)
+ 
+ DEF_HELPER_FLAGS_1(lookup_tb_ptr, TCG_CALL_NO_WG_SE, ptr, env)
++#ifdef TCG_TARGET_ELFRUN_INLINE_EXIT
++DEF_HELPER_FLAGS_3(elfrun_lookup_miss, TCG_CALL_NO_WG_SE, ptr, env, i64, i32)
++DEF_HELPER_2(elfrun_trace_side_exit, void, env, ptr)
++#endif
+ 
+ DEF_HELPER_FLAGS_1(exit_atomic, TCG_CALL_NO_WG, noreturn, env)
+ 
+@@ -260,4 +264,9 @@ DEF_HELPER_FLAGS_4(gvec_leu64, TCG_CALL_NO_RWG, void, ptr, ptr, ptr, i32)
+ 
+ DEF_HELPER_FLAGS_5(gvec_bitsel, TCG_CALL_NO_RWG, void, ptr, ptr, ptr, ptr, i32)
+ 
+-DEF_HELPER_2(check_exit_request, void, ptr, i32)
+\ No newline at end of file
++DEF_HELPER_2(check_exit_request, void, ptr, i32)
++DEF_HELPER_2(elfrun_block_entry, void, ptr, i32)
++#ifdef TCG_TARGET_ELFRUN_INLINE_EXIT
++DEF_HELPER_2(elfrun_leave, noreturn, ptr, i32)
++DEF_HELPER_2(elfrun_leave_memory, noreturn, ptr, i64)
++#endif
+diff --git a/qemu/accel/tcg/translate-all.c b/qemu/accel/tcg/translate-all.c
+index 71b6b2b..b8a8e98 100644
+--- a/qemu/accel/tcg/translate-all.c
++++ b/qemu/accel/tcg/translate-all.c
+@@ -1186,8 +1186,9 @@ static uc_err uc_gen_tb(struct uc_struct *uc, uint64_t addr, uc_tb *out_tb)
+             mmap_lock();
+             tb = tb_gen_code(cpu, pc, cs_base, flags, cflags);
+             mmap_unlock();
+-            /* We add the TB in the virtual pc hash table for the fast lookup */
+-            cpu->tb_jmp_cache[hash] = tb;
++            if (tb && !(tb_cflags(tb) & CF_NOCACHE)) {
++                cpu->tb_jmp_cache[hash] = tb;
++            }
+         }
+     }
+ 
+@@ -1750,8 +1751,18 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
+     tb->orig_tb = NULL;
+     tb->trace_vcpu_dstate = *cpu->trace_dstate;
+     tcg_ctx->tb_cflags = cflags;
++#ifdef TCG_TARGET_ELFRUN_INLINE_EXIT
++    tcg_ctx->elfrun_memory_exit_on_slow_path =
++        uc->elfrun_forward_regions && FIELD_EX32(flags, TBFLAG_ANY, AARCH64_STATE) &&
++        !FIELD_EX32(flags, TBFLAG_ANY, SS_ACTIVE) && !cpu->singlestep_enabled &&
++        !(cflags & (CF_COUNT_MASK | CF_LAST_IO));
++#endif
+  tb_overflow:
+ 
++#ifdef TCG_TARGET_ELFRUN_INLINE_EXIT
++    tb->elfrun_branch_insn = 0;
++    tb->elfrun_trace_version = 0;
++#endif
+     tcg_func_start(tcg_ctx);
+ 
+     tcg_ctx->cpu = env_cpu(env);
+diff --git a/qemu/accel/tcg/translator.c b/qemu/accel/tcg/translator.c
+index 72f21c4..b056ac7 100644
+--- a/qemu/accel/tcg/translator.c
++++ b/qemu/accel/tcg/translator.c
+@@ -73,7 +73,8 @@ void translator_loop(const TranslatorOps *ops, DisasContextBase *db,
+      * Only hook this block if it is not broken from previous translation due to
+      * full translation cache
+      */
+-    if (HOOK_EXISTS_BOUNDED(uc, UC_HOOK_BLOCK, tb->pc)) {
++    if (HOOK_EXISTS_BOUNDED(uc, UC_HOOK_BLOCK, tb->pc) &&
++        (!uc->block_filter || uc->block_filter(tb->pc, uc->block_filter_data))) {
+         ops->pc_sync(db, cpu);
+         prev_op = tcg_last_op(tcg_ctx);
+         block_hook = true;
+diff --git a/qemu/include/exec/cpu-defs.h b/qemu/include/exec/cpu-defs.h
+index 5c11015..2aeb51c 100644
+--- a/qemu/include/exec/cpu-defs.h
++++ b/qemu/include/exec/cpu-defs.h
+@@ -116,6 +116,10 @@ typedef struct CPUTLBEntry {
+             /* Addend to virtual address to get host address.  IO accesses
+                use the corresponding iotlb value.  */
+             uintptr_t addend;
++#ifdef TCG_TARGET_ELFRUN_INLINE_EXIT
++            target_ulong elfrun_pair_read;
++            target_ulong elfrun_pair_write;
++#endif
+         };
+         /* padding to get a power of two size */
+         uint8_t dummy[1 << CPU_TLB_ENTRY_BITS];
+diff --git a/qemu/include/exec/elfrun-pair.h b/qemu/include/exec/elfrun-pair.h
+new file mode 100644
+index 0000000..3647c6d
+--- /dev/null
++++ b/qemu/include/exec/elfrun-pair.h
+@@ -0,0 +1,18 @@
++#ifndef EXEC_ELFRUN_PAIR_H
++#define EXEC_ELFRUN_PAIR_H
++
++#include "exec/helper-head.h"
++
++typedef struct {
++    uint64_t first;
++    uint64_t second;
++} ElfrunLoadPair;
++
++/* The AArch64 host ABI returns the pair in x0 and x1. */
++ElfrunLoadPair HELPER(elfrun_ldp)(CPUArchState *env, target_ulong address,
++                                 TCGMemOpIdx oi, uintptr_t host_pc);
++void HELPER(elfrun_stp)(CPUArchState *env, target_ulong address,
++                        uint64_t first, uint64_t second, TCGMemOpIdx oi,
++                        uintptr_t host_pc);
++
++#endif
+diff --git a/qemu/include/exec/elfrun-trace.h b/qemu/include/exec/elfrun-trace.h
+new file mode 100644
+index 0000000..8326d69
+--- /dev/null
++++ b/qemu/include/exec/elfrun-trace.h
+@@ -0,0 +1,103 @@
++#ifndef QEMU_ELFRUN_TRACE_H
++#define QEMU_ELFRUN_TRACE_H
++
++#include "exec/exec-all.h"
++#include "elfrun_trace.h"
++#include "uc_priv.h"
++
++typedef enum {
++    ELFRUN_LINK,
++    ELFRUN_KEEP_UNLINKED,
++    ELFRUN_RETIRE,
++} ElfrunTraceLink;
++
++static inline ElfrunTraceKey elfrun_trace_key(const TranslationBlock *tb)
++{
++    return (ElfrunTraceKey){
++        .entry_pc = tb->pc, .branch_pc = tb->elfrun_branch_pc,
++        .instruction = tb->elfrun_branch_insn, .flags = tb->flags,
++    };
++}
++
++static inline ElfrunTraceProfile *elfrun_trace_profile(ElfrunTraceTable *table,
++                                                       ElfrunTraceKey key,
++                                                       bool create)
++{
++    uint64_t hash = key.entry_pc ^ (key.branch_pc << 7) ^ key.instruction ^ key.flags;
++    hash ^= hash >> 19;
++    hash ^= hash >> 9;
++    ElfrunTraceProfile *set = table->sets[hash & (ELFRUN_TRACE_SETS - 1)];
++    ElfrunTraceProfile *oldest = &set[0];
++    for (unsigned i = 0; i < ELFRUN_TRACE_WAYS; ++i) {
++        ElfrunTraceProfile *p = &set[i];
++        if (p->last_use && p->key.entry_pc == key.entry_pc &&
++            p->key.branch_pc == key.branch_pc && p->key.instruction == key.instruction &&
++            p->key.flags == key.flags) {
++            return p;
++        }
++        if (p->last_use < oldest->last_use) {
++            oldest = p;
++        }
++    }
++    if (!create) {
++        return NULL;
++    }
++    *oldest = (ElfrunTraceProfile){.key = key, .last_use = ++table->clock};
++    return oldest;
++}
++
++/* Only unlinked exits reach this observer. A cold site pays no extra
++ * dispatch on its first exit, and training ends after a bounded sample. */
++static inline ElfrunTraceLink elfrun_trace_observe(struct uc_struct *uc,
++                                                   TranslationBlock *tb,
++                                                   unsigned edge)
++{
++    if (!tb->elfrun_branch_insn || tb->elfrun_trace_version || edge > 1 ||
++        (tb_cflags(tb) & (CF_INVALID | CF_NOCACHE))) {
++        return ELFRUN_LINK;
++    }
++
++    ElfrunTraceTable *table = uc->elfrun_traces;
++    ElfrunTraceProfile *p = elfrun_trace_profile(table, elfrun_trace_key(tb), true);
++    if (p->state != ELFRUN_TRACE_TRAIN) {
++        return ELFRUN_LINK;
++    }
++    ++uc->elfrun_trace_stats.samples;
++    p->last_use = ++table->clock;
++    p->state = elfrun_trace_record_edge(p, edge);
++    if (p->state == ELFRUN_TRACE_TRAIN) {
++        return ELFRUN_KEEP_UNLINKED;
++    }
++    if (p->state == ELFRUN_TRACE_GENERIC) {
++        return ELFRUN_LINK;
++    }
++    /* A recheck that confirms the same bias amortizes sparse side exits.
++     * A direction change restores prompt detection for the new phase. */
++    p->exit_limit = p->state == p->previous_direction ?
++                    MIN(2 * p->exit_limit, ELFRUN_TRACE_MAX_EXIT_LIMIT) :
++                    ELFRUN_TRACE_EXIT_LIMIT;
++    p->version = p->last_use;
++    ++uc->elfrun_trace_stats.promotions;
++    return ELFRUN_RETIRE;
++}
++
++/* A stale profile can never authorize execution. Retire its trace at the
++ * next side exit and let ordinary page invalidation own the code lifetime. */
++static inline bool elfrun_trace_side_exit(struct uc_struct *uc, TranslationBlock *tb)
++{
++    ++uc->elfrun_trace_stats.side_exits;
++    ElfrunTraceTable *table = uc->elfrun_traces;
++    ElfrunTraceProfile *p = elfrun_trace_profile(table, elfrun_trace_key(tb), false);
++    if (p && p->version == tb->elfrun_trace_version) {
++        p->last_use = ++table->clock;
++        if (++p->side_exits < p->exit_limit) {
++            return false;
++        }
++        *p = (ElfrunTraceProfile){.key = p->key, .last_use = p->last_use,
++                                 .previous_direction = p->state, .exit_limit = p->exit_limit};
++    }
++    ++uc->elfrun_trace_stats.demotions;
++    return true;
++}
++
++#endif
+diff --git a/qemu/include/exec/exec-all.h b/qemu/include/exec/exec-all.h
+index 68c6567..fc390a5 100644
+--- a/qemu/include/exec/exec-all.h
++++ b/qemu/include/exec/exec-all.h
+@@ -364,6 +364,11 @@ struct TranslationBlock {
+     uintptr_t jmp_list_next[2];
+     uintptr_t jmp_dest[2];
+     uint32_t hash;  // unicorn needs this hash to remove this TB from QHT cache
++#ifdef TCG_TARGET_ELFRUN_INLINE_EXIT
++    target_ulong elfrun_branch_pc;
++    uint32_t elfrun_branch_insn;
++    uint64_t elfrun_trace_version;
++#endif
+ };
+ 
+ // extern bool parallel_cpus;
+diff --git a/qemu/include/exec/gen-icount.h b/qemu/include/exec/gen-icount.h
+index 8b484cb..9e3540e 100644
+--- a/qemu/include/exec/gen-icount.h
++++ b/qemu/include/exec/gen-icount.h
+@@ -32,6 +32,9 @@ static inline void gen_io_end(TCGContext *tcg_ctx)
+ 
+ static inline void gen_tb_start(TCGContext *tcg_ctx, TranslationBlock *tb)
+ {
++#ifdef TCG_TARGET_ELFRUN_INLINE_EXIT
++    tcg_gen_elfrun_exit_check(tcg_ctx, true);
++#else
+     TCGv_ptr puc = tcg_const_ptr(tcg_ctx, tcg_ctx->uc);
+     TCGv_i32 tmp = tcg_const_i32(tcg_ctx, 0);
+     // Unicorn:
+@@ -40,9 +43,10 @@ static inline void gen_tb_start(TCGContext *tcg_ctx, TranslationBlock *tb)
+     if (tcg_ctx->delay_slot_flag != NULL) {
+         tcg_gen_mov_i32(tcg_ctx, tmp, tcg_ctx->delay_slot_flag);
+     }
+-    gen_helper_check_exit_request(tcg_ctx, puc, tmp);
++    gen_helper_elfrun_block_entry(tcg_ctx, puc, tmp);
+     tcg_temp_free_i32(tcg_ctx, tmp);
+     tcg_temp_free_ptr(tcg_ctx, puc);
++#endif
+ }
+ 
+ static inline void gen_tb_end(TCGContext *tcg_ctx, TranslationBlock *tb, int num_insns)
+diff --git a/qemu/include/exec/memory.h b/qemu/include/exec/memory.h
+index eafc1a5..77a1c0c 100644
+--- a/qemu/include/exec/memory.h
++++ b/qemu/include/exec/memory.h
+@@ -322,6 +322,7 @@ struct MemoryRegion {
+ 
+     struct uc_struct *uc;
+     uint32_t perms;
++    bool elfrun_direct_data;
+     hwaddr end;
+ };
+ 
+diff --git a/qemu/include/exec/tb-hash.h b/qemu/include/exec/tb-hash.h
+index 27dd041..df39e7f 100644
+--- a/qemu/include/exec/tb-hash.h
++++ b/qemu/include/exec/tb-hash.h
+@@ -39,12 +39,29 @@ static inline unsigned int tb_jmp_cache_hash_page(struct uc_struct *uc, target_u
+     return (tmp >> (TARGET_PAGE_BITS - TB_JMP_PAGE_BITS)) & TB_JMP_PAGE_MASK;
+ }
+ 
++#ifdef TARGET_AARCH64
++#define TB_JMP_A64_INSN_SHIFT 2
++
++static inline bool tb_jmp_cache_mix_aligned_pc(struct uc_struct *uc)
++{
++    /* With 1 KiB pages, the ordinary hash uses only 16 of 64 slots for
++     * an aligned 256-byte range of A64 code. Keep the page group intact. */
++    return TARGET_PAGE_BITS == 10;
++}
++#endif
++
+ static inline unsigned int tb_jmp_cache_hash_func(struct uc_struct *uc, target_ulong pc)
+ {
+     target_ulong tmp;
+     tmp = pc ^ (pc >> (TARGET_PAGE_BITS - TB_JMP_PAGE_BITS));
++    target_ulong offset = tmp;
++#ifdef TARGET_AARCH64
++    if (tb_jmp_cache_mix_aligned_pc(uc)) {
++        offset ^= pc >> TB_JMP_A64_INSN_SHIFT;
++    }
++#endif
+     return (((tmp >> (TARGET_PAGE_BITS - TB_JMP_PAGE_BITS)) & TB_JMP_PAGE_MASK)
+-           | (tmp & TB_JMP_ADDR_MASK));
++           | (offset & TB_JMP_ADDR_MASK));
+ }
+ 
+ static inline
+diff --git a/qemu/include/exec/tb-lookup.h b/qemu/include/exec/tb-lookup.h
+index 685217d..4b3e237 100644
+--- a/qemu/include/exec/tb-lookup.h
++++ b/qemu/include/exec/tb-lookup.h
+@@ -16,6 +16,17 @@
+ #include "exec/exec-all.h"
+ #include "exec/tb-hash.h"
+ 
++static inline TranslationBlock *
++tb_lookup_and_cache(CPUState *cpu, target_ulong pc, target_ulong cs_base,
++                    uint32_t flags, uint32_t cf_mask, uint32_t hash)
++{
++    TranslationBlock *tb = tb_htable_lookup(cpu, pc, cs_base, flags, cf_mask);
++    if (tb) {
++        cpu->tb_jmp_cache[hash] = tb;
++    }
++    return tb;
++}
++
+ /* Might cause an exception, so have a longjmp destination ready */
+ static inline TranslationBlock *
+ tb_lookup__cpu_state(CPUState *cpu, target_ulong *pc, target_ulong *cs_base,
+@@ -40,12 +51,7 @@ tb_lookup__cpu_state(CPUState *cpu, target_ulong *pc, target_ulong *cs_base,
+                (tb_cflags(tb) & (CF_HASH_MASK | CF_INVALID)) == cf_mask)) {
+         return tb;
+     }
+-    tb = tb_htable_lookup(cpu, *pc, *cs_base, *flags, cf_mask);
+-    if (tb == NULL) {
+-        return NULL;
+-    }
+-    cpu->tb_jmp_cache[hash] = tb;
+-    return tb;
++    return tb_lookup_and_cache(cpu, *pc, *cs_base, *flags, cf_mask, hash);
+ }
+ 
+ #endif /* EXEC_TB_LOOKUP_H */
+diff --git a/qemu/include/tcg/tcg-opc.h b/qemu/include/tcg/tcg-opc.h
+index 2203387..0789d04 100644
+--- a/qemu/include/tcg/tcg-opc.h
++++ b/qemu/include/tcg/tcg-opc.h
+@@ -48,6 +48,13 @@ DEF(br, 0, 0, 1, TCG_OPF_BB_END)
+ 
+ DEF(mb, 0, 0, 1, 0)
+ 
++#ifdef TCG_TARGET_ELFRUN_INLINE_EXIT
++DEF(elfrun_exit_check, 0, 0, 1, TCG_OPF_SIDE_EFFECTS)
++DEF(elfrun_lookup_jump, 0, 0, 0, TCG_OPF_BB_EXIT | TCG_OPF_BB_END)
++DEF(elfrun_ldp_i64, 2, 1, 1, TCG_OPF_CALL_CLOBBER | TCG_OPF_SIDE_EFFECTS | TCG_OPF_64BIT)
++DEF(elfrun_stp_i64, 0, 3, 1, TCG_OPF_CALL_CLOBBER | TCG_OPF_SIDE_EFFECTS | TCG_OPF_64BIT)
++#endif
++
+ DEF(mov_i32, 1, 1, 0, TCG_OPF_NOT_PRESENT)
+ DEF(movi_i32, 1, 0, 1, TCG_OPF_NOT_PRESENT)
+ DEF(setcond_i32, 1, 2, 1, 0)
+diff --git a/qemu/include/tcg/tcg.h b/qemu/include/tcg/tcg.h
+index bbeb4b9..fdaa6a8 100644
+--- a/qemu/include/tcg/tcg.h
++++ b/qemu/include/tcg/tcg.h
+@@ -629,6 +629,9 @@ struct TCGContext {
+ 
+     TCGRegSet reserved_regs;
+     uint32_t tb_cflags; /* cflags of the current TB */
++#ifdef TCG_TARGET_ELFRUN_INLINE_EXIT
++    bool elfrun_memory_exit_on_slow_path; /* current TB */
++#endif
+     intptr_t current_frame_offset;
+     intptr_t frame_start;
+     intptr_t frame_end;
+@@ -648,6 +651,9 @@ struct TCGContext {
+        extension that allows arithmetic on void*.  */
+     void *code_gen_prologue;
+     void *code_gen_epilogue;
++#ifdef TCG_TARGET_ELFRUN_INLINE_EXIT
++    void *code_gen_elfrun_dispatch;
++#endif
+     void *code_gen_buffer;
+     void *initial_buffer;
+     size_t initial_buffer_size;
+@@ -1575,6 +1581,12 @@ static inline const TCGOpcode *tcg_swap_vecop_list(const TCGOpcode *n)
+ bool tcg_can_emit_vecop_list(TCGContext *tcg_ctx, const TCGOpcode *, TCGType, unsigned);
+ 
+ void check_exit_request(TCGContext *tcg_ctx);
++#ifdef TCG_TARGET_ELFRUN_INLINE_EXIT
++void tcg_gen_elfrun_exit_check(TCGContext *tcg_ctx, bool block_entry);
++void tcg_gen_elfrun_ldst_pair_i64(TCGContext *tcg_ctx, bool is_load,
++                                 TCGv_i64 first, TCGv_i64 second,
++                                 TCGv_i64 address, unsigned memidx);
++#endif
+ 
+ void tcg_dump_ops(TCGContext *s, bool have_prefs, const char *headline);
+ 
+diff --git a/qemu/target/arm/translate-a64.c b/qemu/target/arm/translate-a64.c
+index 9229765..5a4b5cf 100644
+--- a/qemu/target/arm/translate-a64.c
++++ b/qemu/target/arm/translate-a64.c
+@@ -29,6 +29,9 @@
+ #include "qemu/host-utils.h"
+ 
+ #include "exec/gen-icount.h"
++#ifdef TCG_TARGET_ELFRUN_INLINE_EXIT
++#include "exec/elfrun-trace.h"
++#endif
+ 
+ #include "exec/helper-proto.h"
+ #include "exec/helper-gen.h"
+@@ -334,6 +337,19 @@ static inline bool use_goto_tb(DisasContext *s, int n, uint64_t dest)
+     return true;
+ }
+ 
++static void gen_a64_lookup_and_jump(DisasContext *s)
++{
++    TCGContext *tcg_ctx = s->uc->tcg_ctx;
++#if defined(TCG_TARGET_ELFRUN_INLINE_EXIT) && !defined(CONFIG_DEBUG_TCG)
++    /* BTYPE participates in the normal lookup on BTI-capable CPUs. */
++    if (!dc_isar_feature(aa64_bti, s)) {
++        tcg_emit_op(tcg_ctx, INDEX_op_elfrun_lookup_jump);
++        return;
++    }
++#endif
++    tcg_gen_lookup_and_goto_ptr(tcg_ctx);
++}
++
+ static inline void gen_goto_tb(DisasContext *s, int n, uint64_t dest)
+ {
+     TCGContext *tcg_ctx = s->uc->tcg_ctx;
+@@ -352,7 +368,7 @@ static inline void gen_goto_tb(DisasContext *s, int n, uint64_t dest)
+         } else if (s->base.singlestep_enabled) {
+             gen_exception_internal(tcg_ctx, EXCP_DEBUG);
+         } else {
+-            tcg_gen_lookup_and_goto_ptr(tcg_ctx);
++            gen_a64_lookup_and_jump(s);
+             s->base.is_jmp = DISAS_NORETURN;
+         }
+     }
+@@ -1281,6 +1297,69 @@ static inline AArch64DecodeFn *lookup_disas_fn(const AArch64DecodeTable *table,
+  * | op | 0 0 1 0 1 |                 imm26               |
+  * +----+-----------+-------------------------------------+
+  */
++static bool elfrun_can_fold(DisasContext *s, uint64_t target)
++{
++    struct uc_struct *uc = s->uc;
++    const uint64_t window = 256;
++    return uc->elfrun_forward_regions && target > s->pc_curr &&
++           !((target ^ s->base.pc_first) & ~(window - 1)) &&
++           !((target ^ s->base.pc_first) & TARGET_PAGE_MASK) &&
++           s->base.num_insns < s->base.max_insns &&
++           !s->base.singlestep_enabled && !s->ss_active &&
++           !dc_isar_feature(aa64_bti, s) &&
++           !(tb_cflags(s->base.tb) & ((CF_HASH_MASK & ~CF_CLUSTER_MASK) | CF_NOCACHE)) &&
++           !HOOK_EXISTS(uc, UC_HOOK_BLOCK) && !HOOK_EXISTS(uc, UC_HOOK_CODE) &&
++           QTAILQ_EMPTY(&uc->cpu->breakpoints) && !uc_addr_is_exit(uc, target);
++}
++
++static void elfrun_fold_branch(DisasContext *s, uint64_t target)
++{
++    /* Fetch the target normally and record its actual PC. The TB covers
++     * the whole byte span, including skipped bytes, for invalidation. */
++    const uint64_t window = 256;
++    int limit = s->base.num_insns + (window - (target & (window - 1))) / 4;
++    s->base.max_insns = MIN(s->base.max_insns, limit);
++    s->base.pc_next = target;
++    ++s->uc->elfrun_folded_branches;
++}
++
++#ifdef TCG_TARGET_ELFRUN_INLINE_EXIT
++static bool elfrun_select_trace(DisasContext *s, uint32_t instruction,
++                                unsigned cond, uint64_t taken)
++{
++    struct uc_struct *uc = s->uc;
++    TranslationBlock *tb = s->base.tb;
++    uint64_t fallthrough = s->base.pc_next;
++    if (!uc->elfrun_traces || tb->elfrun_branch_insn || taken == fallthrough ||
++        !elfrun_can_fold(s, taken) || !elfrun_can_fold(s, fallthrough) ||
++        HOOK_EXISTS(uc, UC_HOOK_EDGE_GENERATED)) {
++        return false;
++    }
++
++    tb->elfrun_branch_pc = s->pc_curr;
++    tb->elfrun_branch_insn = instruction;
++    ElfrunTraceProfile *p = elfrun_trace_profile(uc->elfrun_traces, elfrun_trace_key(tb), false);
++    if (!p || p->state == ELFRUN_TRACE_TRAIN) {
++        return false; /* Leave both normal exits available for training. */
++    }
++    if (p->state == ELFRUN_TRACE_GENERIC) {
++        tb->elfrun_branch_insn = 0;
++        return false;
++    }
++
++    TCGContext *tcg_ctx = uc->tcg_ctx;
++    bool prefer_taken = p->state == ELFRUN_TRACE_TAKEN;
++    tb->elfrun_trace_version = p->version;
++    p->last_use = ++uc->elfrun_traces->clock;
++    s->elfrun_side_exit = gen_new_label(tcg_ctx);
++    s->elfrun_side_pc = prefer_taken ? fallthrough : taken;
++    arm_gen_test_cc(tcg_ctx, prefer_taken ? cond ^ 1 : cond, s->elfrun_side_exit);
++    elfrun_fold_branch(s, prefer_taken ? taken : fallthrough);
++    ++uc->elfrun_trace_stats.compilations;
++    return true;
++}
++#endif
++
+ static void disas_uncond_b_imm(DisasContext *s, uint32_t insn)
+ {
+     TCGContext *tcg_ctx = s->uc->tcg_ctx;
+@@ -1289,6 +1368,9 @@ static void disas_uncond_b_imm(DisasContext *s, uint32_t insn)
+     if (insn & (1U << 31)) {
+         /* BL Branch with link */
+         tcg_gen_movi_i64(tcg_ctx, cpu_reg(s, 30), s->base.pc_next);
++    } else if (elfrun_can_fold(s, addr)) {
++        elfrun_fold_branch(s, addr);
++        return;
+     }
+ 
+     /* B Branch / BL Branch with link */
+@@ -1380,6 +1462,11 @@ static void disas_cond_b_imm(DisasContext *s, uint32_t insn)
+ 
+     reset_btype(s);
+     if (cond < 0x0e) {
++#ifdef TCG_TARGET_ELFRUN_INLINE_EXIT
++        if (elfrun_select_trace(s, insn, cond, addr)) {
++            return;
++        }
++#endif
+         /* genuinely conditional branches */
+         TCGLabel *label_match = gen_new_label(tcg_ctx);
+         arm_gen_test_cc(tcg_ctx, cond, label_match);
+@@ -2927,6 +3014,12 @@ static void disas_ldst_pair(DisasContext *s, uint32_t insn)
+         } else {
+             do_fp_st(s, rt2, clean_addr, size);
+         }
++#ifdef TCG_TARGET_ELFRUN_INLINE_EXIT
++    } else if (tcg_ctx->elfrun_memory_exit_on_slow_path && size == MO_64 &&
++               s->be_data == MO_LE && (!is_load || rt != rt2)) {
++        tcg_gen_elfrun_ldst_pair_i64(tcg_ctx, is_load, cpu_reg(s, rt), cpu_reg(s, rt2),
++                                    clean_addr, get_mem_index(s));
++#endif
+     } else {
+         TCGv_i64 tcg_rt = cpu_reg(s, rt);
+         TCGv_i64 tcg_rt2 = cpu_reg(s, rt2);
+@@ -14625,6 +14718,9 @@ static void aarch64_tr_init_disas_context(DisasContextBase *dcbase,
+     dc->uc = uc;
+     dc->isar = &arm_cpu->isar;
+     dc->condjmp = 0;
++#ifdef TCG_TARGET_ELFRUN_INLINE_EXIT
++    dc->elfrun_side_exit = NULL;
++#endif
+ 
+     dc->aarch64 = 1;
+     /* If we are coming from secure EL0 in a system with a 32-bit EL3, then
+@@ -14801,7 +14897,7 @@ static void aarch64_tr_tb_stop(DisasContextBase *dcbase, CPUState *cpu)
+             tcg_gen_exit_tb(tcg_ctx, NULL, 0);
+             break;
+         case DISAS_JUMP:
+-            tcg_gen_lookup_and_goto_ptr(tcg_ctx);
++            gen_a64_lookup_and_jump(dc);
+             break;
+         case DISAS_NORETURN:
+         case DISAS_SWI:
+@@ -14832,6 +14928,19 @@ static void aarch64_tr_tb_stop(DisasContextBase *dcbase, CPUState *cpu)
+         }
+         }
+     }
++#ifdef TCG_TARGET_ELFRUN_INLINE_EXIT
++    if (dc->elfrun_side_exit) {
++        /* The cold stub has its own explicit PC and never falls through
++         * into the hot path. Keep the normal epilogue before the label. */
++        tcg_gen_exit_tb(tcg_ctx, dc->base.tb, TB_EXIT_REQUESTED);
++        gen_set_label(tcg_ctx, dc->elfrun_side_exit);
++        gen_a64_set_pc_im(tcg_ctx, dc->elfrun_side_pc);
++        TCGv_ptr block = tcg_const_ptr(tcg_ctx, dc->base.tb);
++        gen_helper_elfrun_trace_side_exit(tcg_ctx, tcg_ctx->cpu_env, block);
++        tcg_temp_free_ptr(tcg_ctx, block);
++        tcg_gen_exit_tb(tcg_ctx, NULL, 0);
++    }
++#endif
+ }
+ 
+ static void aarch64_sync_pc(DisasContextBase *db, CPUState *cpu)
+diff --git a/qemu/target/arm/translate.h b/qemu/target/arm/translate.h
+index 62ea7a5..8cb48ae 100644
+--- a/qemu/target/arm/translate.h
++++ b/qemu/target/arm/translate.h
+@@ -9,6 +9,10 @@ struct uc_struct;
+ /* internal defines */
+ typedef struct DisasContext {
+     DisasContextBase base;
++#ifdef TCG_TARGET_ELFRUN_INLINE_EXIT
++    TCGLabel *elfrun_side_exit;
++    target_ulong elfrun_side_pc;
++#endif
+     const ARMISARegisters *isar;
+ 
+     /* The address of the current instruction being translated. */
+diff --git a/qemu/tcg/aarch64/tcg-target.h b/qemu/tcg/aarch64/tcg-target.h
+index 13993a7..16a8e0a 100644
+--- a/qemu/tcg/aarch64/tcg-target.h
++++ b/qemu/tcg/aarch64/tcg-target.h
+@@ -19,6 +19,9 @@
+ 
+ #define TCG_TARGET_INSN_UNIT_SIZE  4
+ #define TCG_TARGET_TLB_DISPLACEMENT_BITS 24
++#ifdef TARGET_AARCH64
++#define TCG_TARGET_ELFRUN_INLINE_EXIT
++#endif
+ #undef TCG_TARGET_STACK_GROWSUP
+ 
+ typedef enum {
+diff --git a/qemu/tcg/aarch64/tcg-target.inc.c b/qemu/tcg/aarch64/tcg-target.inc.c
+index 50c9e59..eb31c02 100644
+--- a/qemu/tcg/aarch64/tcg-target.inc.c
++++ b/qemu/tcg/aarch64/tcg-target.inc.c
+@@ -12,6 +12,10 @@
+ 
+ #include "../tcg-pool.inc.c"
+ #include "qemu/bitops.h"
++#ifdef TCG_TARGET_ELFRUN_INLINE_EXIT
++#include "exec/tb-hash.h"
++#include "exec/elfrun-pair.h"
++#endif
+ 
+ /* We're going to re-use TCGType in setting of the SF bit, which controls
+    the size of the operation performed.  If we know the values match, it
+@@ -68,6 +72,9 @@ static const int tcg_target_call_oarg_regs[1] = {
+ 
+ #define TCG_REG_TMP TCG_REG_X30
+ #define TCG_VEC_TMP TCG_REG_V31
++#ifdef TCG_TARGET_ELFRUN_INLINE_EXIT
++#define TCG_REG_ELFRUN_BUDGET TCG_REG_X28
++#endif
+ 
+ #ifndef CONFIG_SOFTMMU
+ /* Note that XZR cannot be encoded in the address base register slot,
+@@ -410,6 +417,10 @@ typedef enum {
+     /* Conditional branch (immediate).  */
+     I3202_B_C       = 0x54000000,
+ 
++    /* Test bit and branch (immediate). */
++    I3203_TBZ       = 0x36000000,
++    I3203_TBNZ      = 0x37000000,
++
+     /* Unconditional branch (immediate).  */
+     I3206_B         = 0x14000000,
+     I3206_BL        = 0x94000000,
+@@ -541,6 +552,7 @@ typedef enum {
+ 
+     /* Logical shifted register instructions (with a shift).  */
+     I3502S_AND_LSR  = I3510_AND | (1 << 22),
++    I3502S_EOR_LSR  = I3510_EOR | (1 << 22),
+ 
+     /* AdvSIMD copy */
+     I3605_DUP      = 0x0e000400,
+@@ -640,6 +652,22 @@ static void tcg_out_insn_3202(TCGContext *s, AArch64Insn insn,
+     tcg_out32(s, insn | tcg_cond_to_aarch64[c] | (imm19 & 0x7ffff) << 5);
+ }
+ 
++#ifdef TCG_TARGET_ELFRUN_INLINE_EXIT
++static void tcg_out_insn_3203(TCGContext *s, AArch64Insn insn, TCGReg rt,
++                            unsigned bit)
++{
++    tcg_out32(s, insn | (bit & 32) << 26 | (bit & 31) << 19 | rt);
++}
++
++/* Inline-check branches always target the nearby cold call or its end. */
++static void patch_test_bit_branch(tcg_insn_unit *from, tcg_insn_unit *to)
++{
++    ptrdiff_t offset = to - from;
++    tcg_debug_assert(offset == sextract64(offset, 0, 14));
++    *from = deposit32(*from, 5, 14, offset);
++}
++#endif
++
+ static void tcg_out_insn_3206(TCGContext *s, AArch64Insn insn, int imm26)
+ {
+     tcg_out32(s, insn | (imm26 & 0x03ffffff));
+@@ -1346,6 +1374,54 @@ static inline void tcg_out_call(TCGContext *s, tcg_insn_unit *target)
+     }
+ }
+ 
++#ifdef TCG_TARGET_ELFRUN_INLINE_EXIT
++static void tcg_out_elfrun_exit_check(TCGContext *s, bool block_entry)
++{
++    const intptr_t icount = offsetof(ArchCPU, neg.icount_decr.u32) -
++                            offsetof(ArchCPU, env);
++    tcg_insn_unit *pending = NULL, *unlimited = NULL, *exhausted = NULL;
++
++    tcg_out_ld(s, TCG_TYPE_I32, TCG_REG_TMP, TCG_AREG0, icount);
++    if (block_entry) {
++        const TCGReg budget = TCG_REG_ELFRUN_BUDGET;
++        pending = s->code_ptr;
++        tcg_out_insn(s, 3203, TBNZ, TCG_REG_TMP, 31);
++        unlimited = s->code_ptr;
++        tcg_out_insn(s, 3201, CBZ, TCG_TYPE_PTR, budget, 0);
++        tcg_out_ld(s, TCG_TYPE_I32, TCG_REG_TMP, budget, 0);
++        exhausted = s->code_ptr;
++        tcg_out_insn(s, 3201, CBZ, TCG_TYPE_I32, TCG_REG_TMP, 0);
++        tcg_out_insn(s, 3401, SUBI, TCG_TYPE_I32, TCG_REG_TMP, TCG_REG_TMP, 1);
++        tcg_out_st(s, TCG_TYPE_I32, TCG_REG_TMP, budget, 0);
++    }
++
++    tcg_insn_unit *resume = s->code_ptr;
++    if (block_entry) {
++        tcg_out_insn(s, 3206, B, 0);
++        patch_test_bit_branch(pending, s->code_ptr);
++        if (!reloc_pc19(exhausted, s->code_ptr)) {
++            tcg_abort();
++        }
++    } else {
++        tcg_out_insn(s, 3203, TBZ, TCG_REG_TMP, 31);
++    }
++
++    /* Keep the call in the guest instruction's host PC range. Its return
++     * address locates the instruction when the exit helper restores state. */
++    tcg_out_ld(s, TCG_TYPE_PTR, TCG_REG_X0, TCG_AREG0,
++               offsetof(CPUArchState, uc));
++    tcg_out_movi(s, TCG_TYPE_I32, TCG_REG_X1, block_entry);
++    tcg_out_call(s, (tcg_insn_unit *)HELPER(elfrun_leave));
++    if (block_entry) {
++        if (!reloc_pc26(resume, s->code_ptr) || !reloc_pc19(unlimited, s->code_ptr)) {
++            tcg_abort();
++        }
++    } else {
++        patch_test_bit_branch(resume, s->code_ptr);
++    }
++}
++#endif
++
+ void tb_target_set_jmp_target(uintptr_t tc_ptr, uintptr_t jmp_addr,
+                               uintptr_t addr)
+ {
+@@ -1412,6 +1488,110 @@ static void tcg_out_brcond(TCGContext *s, TCGType ext, TCGCond c, TCGArg a,
+     }
+ }
+ 
++#ifdef TCG_TARGET_ELFRUN_INLINE_EXIT
++static void tcg_out_elfrun_jump(TCGContext *s)
++{
++    tcg_insn_unit *dispatch = s->code_gen_elfrun_dispatch;
++    ptrdiff_t offset = dispatch - s->code_ptr;
++    if (offset == sextract64(offset, 0, 26)) {
++        tcg_out_goto(s, dispatch);
++    } else {
++        tcg_out_movi(s, TCG_TYPE_PTR, TCG_REG_TMP, (intptr_t)dispatch);
++        tcg_out_insn(s, 3207, BR, TCG_REG_TMP);
++    }
++}
++
++static tcg_insn_unit *tcg_out_elfrun_branch_ne(TCGContext *s, TCGType type,
++                                              TCGReg lhs, TCGArg rhs,
++                                              bool immediate)
++{
++    tcg_out_cmp(s, type, lhs, rhs, immediate);
++    tcg_insn_unit *branch = s->code_ptr;
++    tcg_out_insn(s, 3202, B_C, TCG_COND_NE, 0);
++    return branch;
++}
++
++static void tcg_out_elfrun_jump_dispatch(TCGContext *s)
++{
++    /* The TCG block exit has committed the guest PC and registers to env.
++     * Reuse the cache and invalidation rules in tb_lookup__cpu_state(). */
++    struct uc_struct *uc = s->uc;
++    unsigned hash_shift = TARGET_PAGE_BITS - TB_JMP_PAGE_BITS;
++    const TCGReg pc = TCG_REG_X0, index = TCG_REG_X1, target = TCG_REG_X2;
++    const TCGReg cpu = TCG_REG_X3, flags = TCG_REG_X4, value = TCG_REG_TMP;
++    tcg_insn_unit *miss[5];
++
++    /* In 64-bit mode without BTI or software stepping, hflags is the
++     * complete guest flags key. Check the mode before using that shortcut. */
++    tcg_out_ld(s, TCG_TYPE_I32, flags, TCG_AREG0, offsetof(CPUArchState, hflags));
++    tcg_out_shr(s, TCG_TYPE_I32, value, flags, R_TBFLAG_ANY_SS_ACTIVE_SHIFT);
++    tcg_insn_unit *unsupported = tcg_out_elfrun_branch_ne(
++        s, TCG_TYPE_I32, value,
++        R_TBFLAG_ANY_AARCH64_STATE_MASK >> R_TBFLAG_ANY_SS_ACTIVE_SHIFT, true);
++    tcg_out_ld(s, TCG_TYPE_I64, pc, TCG_AREG0, offsetof(CPUArchState, pc));
++
++    /* Calculate the same slot as tb_jmp_cache_hash_func(). */
++    tcg_out_insn(s, 3502S, EOR_LSR, TCG_TYPE_I64, index, pc, pc, hash_shift);
++    tcg_out_shr(s, TCG_TYPE_I64, value, index, hash_shift);
++    tcg_out_logicali(s, I3404_ANDI, TCG_TYPE_I64, value, value, TB_JMP_PAGE_MASK);
++    if (tb_jmp_cache_mix_aligned_pc(uc)) {
++        tcg_out_insn(s, 3502S, EOR_LSR, TCG_TYPE_I64, index, index, pc,
++                     TB_JMP_A64_INSN_SHIFT);
++    }
++    tcg_out_dep(s, TCG_TYPE_I64, value, index, 0, TB_JMP_PAGE_BITS);
++    tcg_out_movi(s, TCG_TYPE_PTR, cpu,
++                 (intptr_t)offsetof(ArchCPU, parent_obj) - offsetof(ArchCPU, env));
++    tcg_out_insn(s, 3502, ADD, TCG_TYPE_PTR, cpu, TCG_AREG0, cpu);
++    tcg_out_insn(s, 3502S, ADD_LSL, TCG_TYPE_PTR, target, cpu, value, 3);
++    tcg_out_ld(s, TCG_TYPE_PTR, target, target, offsetof(CPUState, tb_jmp_cache));
++    miss[0] = s->code_ptr;
++    tcg_out_insn(s, 3201, CBZ, TCG_TYPE_PTR, target, 0);
++
++    tcg_out_ld(s, TCG_TYPE_I64, value, target, offsetof(TranslationBlock, pc));
++    miss[1] = tcg_out_elfrun_branch_ne(s, TCG_TYPE_I64, value, pc, false);
++    tcg_out_ld(s, TCG_TYPE_I32, value, target, offsetof(TranslationBlock, flags));
++    miss[2] = tcg_out_elfrun_branch_ne(s, TCG_TYPE_I32, value, flags, false);
++
++    /* ARM always uses a zero cs_base. The other cache keys match the
++     * normal lookup, and temporary or invalidated blocks must miss. */
++    /* The CPU fields sit beyond the jump cache. A load with that large
++     * an offset can use the emitter's scratch register too. */
++    tcg_out_ld(s, TCG_TYPE_I32, index, cpu, offsetof(CPUState, cluster_index));
++    tcg_out_shl(s, TCG_TYPE_I32, index, index, CF_CLUSTER_SHIFT);
++    if (curr_cflags()) {
++        tcg_out_logicali(s, I3404_ORRI, TCG_TYPE_I32, index, index, curr_cflags());
++    }
++    tcg_out_ld(s, TCG_TYPE_I32, value, target, offsetof(TranslationBlock, cflags));
++    /* The logical-immediate encoder expects a sign-extended W mask
++     * when the run of one bits wraps from bit 31 to bit 0. */
++    const int64_t cflags_mask = (int32_t)(CF_HASH_MASK | CF_INVALID | CF_NOCACHE);
++    tcg_out_logicali(s, I3404_ANDI, TCG_TYPE_I32, value, value, cflags_mask);
++    miss[3] = tcg_out_elfrun_branch_ne(s, TCG_TYPE_I32, value, index, false);
++    tcg_out_ld(s, TCG_TYPE_PTR, index, cpu, offsetof(CPUState, trace_dstate));
++    tcg_out_ld(s, TCG_TYPE_I32, value, target, offsetof(TranslationBlock, trace_vcpu_dstate));
++    miss[4] = tcg_out_elfrun_branch_ne(s, TCG_TYPE_PTR, value, index, false);
++
++    tcg_out_ld(s, TCG_TYPE_PTR, target, target, offsetof(TranslationBlock, tc.ptr));
++    tcg_out_insn(s, 3207, BR, target);
++    for (size_t i = 0; i < ARRAY_SIZE(miss); ++i) {
++        if (!reloc_pc19(miss[i], s->code_ptr)) {
++            tcg_abort();
++        }
++    }
++    tcg_out_mov(s, TCG_TYPE_I64, TCG_REG_X1, pc);
++    tcg_out_mov(s, TCG_TYPE_I32, TCG_REG_X2, flags);
++    tcg_out_mov(s, TCG_TYPE_PTR, TCG_REG_X0, TCG_AREG0);
++    tcg_out_call(s, (tcg_insn_unit *)HELPER(elfrun_lookup_miss));
++    tcg_out_insn(s, 3207, BR, TCG_REG_X0);
++    if (!reloc_pc19(unsupported, s->code_ptr)) {
++        tcg_abort();
++    }
++    tcg_out_mov(s, TCG_TYPE_PTR, TCG_REG_X0, TCG_AREG0);
++    tcg_out_call(s, (tcg_insn_unit *)HELPER(lookup_tb_ptr));
++    tcg_out_insn(s, 3207, BR, TCG_REG_X0);
++}
++#endif
++
+ static inline void tcg_out_rev64(TCGContext *s, TCGReg rd, TCGReg rn)
+ {
+     tcg_out_insn(s, 3507, REV64, TCG_TYPE_I64, rd, rn);
+@@ -1581,6 +1761,26 @@ static inline void tcg_out_adr(TCGContext *s, TCGReg rd, void *target)
+     tcg_out_insn(s, 3406, ADR, rd, offset);
+ }
+ 
++#ifdef TCG_TARGET_ELFRUN_INLINE_EXIT
++static void tcg_out_elfrun_memory_exit(TCGContext *s, tcg_insn_unit *return_pc)
++{
++    const intptr_t icount = offsetof(ArchCPU, neg.icount_decr.u32) -
++                            offsetof(ArchCPU, env);
++
++    if (!s->elfrun_memory_exit_on_slow_path) {
++        return;
++    }
++    tcg_out_ld(s, TCG_TYPE_I32, TCG_REG_TMP, TCG_AREG0, icount);
++    tcg_insn_unit *resume = s->code_ptr;
++    tcg_out_insn(s, 3203, TBZ, TCG_REG_TMP, 31);
++    tcg_out_ld(s, TCG_TYPE_PTR, TCG_REG_X0, TCG_AREG0, offsetof(CPUArchState, uc));
++    /* Fault recovery uses the original inline access site. */
++    tcg_out_adr(s, TCG_REG_X1, return_pc);
++    tcg_out_call(s, (tcg_insn_unit *)HELPER(elfrun_leave_memory));
++    patch_test_bit_branch(resume, s->code_ptr);
++}
++#endif
++
+ static bool tcg_out_qemu_ld_slow_path(TCGContext *s, TCGLabelQemuLdst *lb)
+ {
+     TCGMemOpIdx oi = lb->oi;
+@@ -1595,8 +1795,23 @@ static bool tcg_out_qemu_ld_slow_path(TCGContext *s, TCGLabelQemuLdst *lb)
+     tcg_out_mov(s, TCG_TYPE_PTR, TCG_REG_X0, TCG_AREG0);
+     tcg_out_mov(s, TARGET_LONG_BITS == 64, TCG_REG_X1, lb->addrlo_reg);
+     tcg_out_movi(s, TCG_TYPE_I32, TCG_REG_X2, oi);
++#ifdef TCG_TARGET_ELFRUN_INLINE_EXIT
++    if (lb->elfrun_pair) {
++        tcg_out_adr(s, TCG_REG_X3, lb->raddr);
++        tcg_out_call(s, (tcg_insn_unit *)HELPER(elfrun_ldp));
++        /* Move both return registers even when an output overlaps them. */
++        tcg_out_mov(s, TCG_TYPE_I64, TCG_REG_TMP, TCG_REG_X0);
++        tcg_out_mov(s, TCG_TYPE_I64, lb->datahi_reg, TCG_REG_X1);
++        tcg_out_mov(s, TCG_TYPE_I64, lb->datalo_reg, TCG_REG_TMP);
++        tcg_out_goto(s, lb->raddr);
++        return true;
++    }
++#endif
+     tcg_out_adr(s, TCG_REG_X3, lb->raddr);
+     tcg_out_call(s, qemu_ld_helpers[opc & (MO_BSWAP | MO_SIZE)]);
++#ifdef TCG_TARGET_ELFRUN_INLINE_EXIT
++    tcg_out_elfrun_memory_exit(s, lb->raddr);
++#endif
+     if (opc & MO_SIGN) {
+         tcg_out_sxt(s, lb->type, size, lb->datalo_reg, TCG_REG_X0);
+     } else {
+@@ -1621,9 +1836,22 @@ static bool tcg_out_qemu_st_slow_path(TCGContext *s, TCGLabelQemuLdst *lb)
+     tcg_out_mov(s, TCG_TYPE_PTR, TCG_REG_X0, TCG_AREG0);
+     tcg_out_mov(s, TARGET_LONG_BITS == 64, TCG_REG_X1, lb->addrlo_reg);
+     tcg_out_mov(s, size == MO_64, TCG_REG_X2, lb->datalo_reg);
++#ifdef TCG_TARGET_ELFRUN_INLINE_EXIT
++    if (lb->elfrun_pair) {
++        tcg_out_mov(s, TCG_TYPE_I64, TCG_REG_X3, lb->datahi_reg);
++        tcg_out_movi(s, TCG_TYPE_I32, TCG_REG_X4, oi);
++        tcg_out_adr(s, TCG_REG_X5, lb->raddr);
++        tcg_out_call(s, (tcg_insn_unit *)HELPER(elfrun_stp));
++        tcg_out_goto(s, lb->raddr);
++        return true;
++    }
++#endif
+     tcg_out_movi(s, TCG_TYPE_I32, TCG_REG_X3, oi);
+     tcg_out_adr(s, TCG_REG_X4, lb->raddr);
+     tcg_out_call(s, qemu_st_helpers[opc & (MO_BSWAP | MO_SIZE)]);
++#ifdef TCG_TARGET_ELFRUN_INLINE_EXIT
++    tcg_out_elfrun_memory_exit(s, lb->raddr);
++#endif
+     tcg_out_goto(s, lb->raddr);
+     return true;
+ }
+@@ -1635,6 +1863,9 @@ static void add_qemu_ldst_label(TCGContext *s, bool is_ld, TCGMemOpIdx oi,
+     TCGLabelQemuLdst *label = new_ldst_label(s);
+ 
+     label->is_ld = is_ld;
++#ifdef TCG_TARGET_ELFRUN_INLINE_EXIT
++    label->elfrun_pair = false;
++#endif
+     label->oi = oi;
+     label->type = ext;
+     label->datalo_reg = data_reg;
+@@ -1657,13 +1888,13 @@ QEMU_BUILD_BUG_ON(offsetof(CPUTLBDescFast, table) != 8);
+    clobbers X0,X2,X3,TMP. */
+ static void tcg_out_tlb_read(TCGContext *s, TCGReg addr_reg, MemOp opc,
+                              tcg_insn_unit **label_ptr, int mem_index,
+-                             bool is_read)
++                             unsigned span_bits, intptr_t tag_offset)
+ {
+ #ifdef TARGET_ARM
+     struct uc_struct *uc = s->uc;
+ #endif
+     unsigned a_bits = get_alignment_bits(opc);
+-    unsigned s_bits = opc & MO_SIZE;
++    unsigned s_bits = span_bits;
+     unsigned a_mask = (1u << a_bits) - 1;
+     unsigned s_mask = (1u << s_bits) - 1;
+     TCGReg x3;
+@@ -1686,9 +1917,7 @@ static void tcg_out_tlb_read(TCGContext *s, TCGReg addr_reg, MemOp opc,
+     tcg_out_insn(s, 3502, ADD, 1, TCG_REG_X1, TCG_REG_X1, TCG_REG_X0);
+ 
+     /* Load the tlb comparator into X0, and the fast path addend into X1.  */
+-    tcg_out_ld(s, TCG_TYPE_TL, TCG_REG_X0, TCG_REG_X1, is_read
+-               ? offsetof(CPUTLBEntry, addr_read)
+-               : offsetof(CPUTLBEntry, addr_write));
++    tcg_out_ld(s, TCG_TYPE_TL, TCG_REG_X0, TCG_REG_X1, tag_offset);
+     tcg_out_ld(s, TCG_TYPE_PTR, TCG_REG_X1, TCG_REG_X1,
+                offsetof(CPUTLBEntry, addend));
+ 
+@@ -1823,7 +2052,8 @@ static void tcg_out_qemu_ld(TCGContext *s, TCGReg data_reg, TCGReg addr_reg,
+     unsigned mem_index = get_mmuidx(oi);
+     tcg_insn_unit *label_ptr;
+ 
+-    tcg_out_tlb_read(s, addr_reg, memop, &label_ptr, mem_index, 1);
++    tcg_out_tlb_read(s, addr_reg, memop, &label_ptr, mem_index,
++                     memop & MO_SIZE, offsetof(CPUTLBEntry, addr_read));
+     tcg_out_qemu_ld_direct(s, memop, ext, data_reg,
+                            TCG_REG_X1, otype, addr_reg);
+     add_qemu_ldst_label(s, true, oi, ext, data_reg, addr_reg,
+@@ -1848,7 +2078,8 @@ static void tcg_out_qemu_st(TCGContext *s, TCGReg data_reg, TCGReg addr_reg,
+     unsigned mem_index = get_mmuidx(oi);
+     tcg_insn_unit *label_ptr;
+ 
+-    tcg_out_tlb_read(s, addr_reg, memop, &label_ptr, mem_index, 0);
++    tcg_out_tlb_read(s, addr_reg, memop, &label_ptr, mem_index,
++                     memop & MO_SIZE, offsetof(CPUTLBEntry, addr_write));
+     tcg_out_qemu_st_direct(s, memop, data_reg,
+                            TCG_REG_X1, otype, addr_reg);
+     add_qemu_ldst_label(s, false, oi, (memop & MO_SIZE)== MO_64,
+@@ -1864,6 +2095,40 @@ static void tcg_out_qemu_st(TCGContext *s, TCGReg data_reg, TCGReg addr_reg,
+ #endif /* CONFIG_SOFTMMU */
+ }
+ 
++#ifdef TCG_TARGET_ELFRUN_INLINE_EXIT
++static void tcg_out_elfrun_pair(TCGContext *s, bool is_load, TCGReg first,
++                                 TCGReg second, TCGReg address, TCGMemOpIdx oi)
++{
++    tcg_insn_unit *miss;
++    intptr_t tag = is_load ? offsetof(CPUTLBEntry, elfrun_pair_read)
++                           : offsetof(CPUTLBEntry, elfrun_pair_write);
++
++    /* Check the full 16-byte span while requiring only 8-byte alignment.
++     * The TLB index comes from the first address and the tag from its end.
++     * Adjacent pages occupy different slots, so a crossing always misses. */
++    tcg_out_tlb_read(s, address, MO_LEQ | MO_ALIGN_8, &miss, get_mmuidx(oi),
++                     MO_64 + 1, tag);
++    tcg_out_insn(s, 3502, ADD, TCG_TYPE_PTR, TCG_REG_X2, TCG_REG_X1, address);
++    tcg_out_insn_3314(s, is_load ? I3314_LDP : I3314_STP,
++                 first, second, TCG_REG_X2, 0, 1, 0);
++
++    TCGLabelQemuLdst *label = new_ldst_label(s);
++    label->is_ld = is_load;
++    label->elfrun_pair = true;
++    if (is_load) {
++        ++s->uc->elfrun_pair_stats.emitted_loads;
++    } else {
++        ++s->uc->elfrun_pair_stats.emitted_stores;
++    }
++    label->oi = oi;
++    label->datalo_reg = first;
++    label->datahi_reg = second;
++    label->addrlo_reg = address;
++    label->raddr = s->code_ptr;
++    label->label_ptr[0] = miss;
++}
++#endif
++
+ static void tcg_out_op(TCGContext *s, TCGOpcode opc,
+                        const TCGArg args[TCG_MAX_OP_ARGS],
+                        const int const_args[TCG_MAX_OP_ARGS])
+@@ -2270,6 +2535,21 @@ static void tcg_out_op(TCGContext *s, TCGOpcode opc,
+         tcg_out_mb(s, a0);
+         break;
+ 
++#ifdef TCG_TARGET_ELFRUN_INLINE_EXIT
++    case INDEX_op_elfrun_ldp_i64:
++        tcg_out_elfrun_pair(s, true, a0, a1, a2, args[3]);
++        break;
++    case INDEX_op_elfrun_stp_i64:
++        tcg_out_elfrun_pair(s, false, REG0(0), REG0(1), a2, args[3]);
++        break;
++    case INDEX_op_elfrun_exit_check:
++        tcg_out_elfrun_exit_check(s, a0);
++        break;
++    case INDEX_op_elfrun_lookup_jump:
++        tcg_out_elfrun_jump(s);
++        break;
++#endif
++
+     case INDEX_op_mov_i32:  /* Always emitted via tcg_out_mov.  */
+     case INDEX_op_mov_i64:
+     case INDEX_op_movi_i32: /* Always emitted via tcg_out_movi.  */
+@@ -2563,6 +2843,10 @@ static const TCGTargetOpDef *tcg_target_op_def(TCGOpcode op)
+     static const TCGTargetOpDef w_r = { .args_ct_str = { "w", "r" } };
+     static const TCGTargetOpDef w_wr = { .args_ct_str = { "w", "wr" } };
+     static const TCGTargetOpDef r_l = { .args_ct_str = { "r", "l" } };
++#ifdef TCG_TARGET_ELFRUN_INLINE_EXIT
++    static const TCGTargetOpDef pair_load = { .args_ct_str = { "r", "r", "l" } };
++    static const TCGTargetOpDef pair_store = { .args_ct_str = { "lZ", "lZ", "l" } };
++#endif
+     static const TCGTargetOpDef r_rA = { .args_ct_str = { "r", "rA" } };
+     static const TCGTargetOpDef rZ_r = { .args_ct_str = { "rZ", "r" } };
+     static const TCGTargetOpDef lZ_l = { .args_ct_str = { "lZ", "l" } };
+@@ -2701,6 +2985,12 @@ static const TCGTargetOpDef *tcg_target_op_def(TCGOpcode op)
+     case INDEX_op_movcond_i64:
+         return &movc;
+ 
++#ifdef TCG_TARGET_ELFRUN_INLINE_EXIT
++    case INDEX_op_elfrun_ldp_i64:
++        return &pair_load;
++    case INDEX_op_elfrun_stp_i64:
++        return &pair_store;
++#endif
+     case INDEX_op_qemu_ld_i32:
+     case INDEX_op_qemu_ld_i64:
+         return &r_l;
+@@ -2853,6 +3143,15 @@ static void tcg_target_qemu_prologue(TCGContext *s)
+ #endif
+ 
+     tcg_out_mov(s, TCG_TYPE_PTR, TCG_AREG0, tcg_target_call_iarg_regs[0]);
++#ifdef TCG_TARGET_ELFRUN_INLINE_EXIT
++    /* uc_emu_start_blocks binds this pointer for the entire emulation run.
++     * Keep the value in memory so helper exits, including longjmp, commit it. */
++    tcg_regset_set_reg(s->reserved_regs, TCG_REG_ELFRUN_BUDGET);
++    tcg_out_ld(s, TCG_TYPE_PTR, TCG_REG_ELFRUN_BUDGET, TCG_AREG0,
++               offsetof(CPUArchState, uc));
++    tcg_out_ld(s, TCG_TYPE_PTR, TCG_REG_ELFRUN_BUDGET, TCG_REG_ELFRUN_BUDGET,
++               offsetof(struct uc_struct, block_budget));
++#endif
+     tcg_out_insn(s, 3207, BR, tcg_target_call_iarg_regs[1]);
+ 
+     /*
+@@ -2879,6 +3178,10 @@ static void tcg_target_qemu_prologue(TCGContext *s)
+     tcg_out_insn(s, 3314, LDP, TCG_REG_FP, TCG_REG_LR,
+                  TCG_REG_SP, PUSH_SIZE, 0, 1);
+     tcg_out_insn(s, 3207, RET, TCG_REG_LR);
++#ifdef TCG_TARGET_ELFRUN_INLINE_EXIT
++    s->code_gen_elfrun_dispatch = s->code_ptr;
++    tcg_out_elfrun_jump_dispatch(s);
++#endif
+ }
+ 
+ static void tcg_out_nop_fill(tcg_insn_unit *p, int count)
+diff --git a/qemu/tcg/tcg-ldst.inc.c b/qemu/tcg/tcg-ldst.inc.c
+index 3b4f86a..6aac082 100644
+--- a/qemu/tcg/tcg-ldst.inc.c
++++ b/qemu/tcg/tcg-ldst.inc.c
+@@ -22,6 +22,9 @@
+ 
+ typedef struct TCGLabelQemuLdst {
+     bool is_ld;             /* qemu_ld: true, qemu_st: false */
++#ifdef TCG_TARGET_ELFRUN_INLINE_EXIT
++    bool elfrun_pair;
++#endif
+     TCGMemOpIdx oi;
+     TCGType type;           /* result type of a load */
+     TCGReg addrlo_reg;      /* reg index for low word of guest virtual addr */
+diff --git a/qemu/tcg/tcg-op.c b/qemu/tcg/tcg-op.c
+index d0223ea..3e1dae7 100644
+--- a/qemu/tcg/tcg-op.c
++++ b/qemu/tcg/tcg-op.c
+@@ -2847,6 +2847,13 @@ static void gen_ldst_i64(TCGContext *tcg_ctx, TCGOpcode opc, TCGv_i64 val, TCGv
+ #endif
+ }
+ 
++#ifdef TCG_TARGET_ELFRUN_INLINE_EXIT
++void tcg_gen_elfrun_exit_check(TCGContext *tcg_ctx, bool block_entry)
++{
++    tcg_gen_op1(tcg_ctx, INDEX_op_elfrun_exit_check, block_entry);
++}
++#endif
++
+ // Unicorn engine
+ // check if the last memory access was invalid
+ // if so, we jump to the block epilogue to quit immediately.
+@@ -2859,6 +2866,9 @@ void check_exit_request(TCGContext *tcg_ctx)
+         return;
+     }
+ 
++#ifdef TCG_TARGET_ELFRUN_INLINE_EXIT
++    tcg_gen_elfrun_exit_check(tcg_ctx, false);
++#else
+     TCGv_ptr puc = tcg_const_ptr(tcg_ctx, tcg_ctx->uc);
+     TCGv_i32 tmp = tcg_const_i32(tcg_ctx, 0);
+     // Unicorn:
+@@ -2870,6 +2880,19 @@ void check_exit_request(TCGContext *tcg_ctx)
+     gen_helper_check_exit_request(tcg_ctx, puc, tmp);
+     tcg_temp_free_i32(tcg_ctx, tmp);
+     tcg_temp_free_ptr(tcg_ctx, puc);
++#endif
++}
++
++static void tcg_gen_memory_exit_check(TCGContext *tcg_ctx)
++{
++#ifdef TCG_TARGET_ELFRUN_INLINE_EXIT
++    /* The fixed worker checks direct accesses at block boundaries. The
++     * host backend still checks synchronously after each slow access. */
++    if (tcg_ctx->elfrun_memory_exit_on_slow_path) {
++        return;
++    }
++#endif
++    check_exit_request(tcg_ctx);
+ }
+ 
+ static void tcg_gen_req_mo(TCGContext *tcg_ctx, TCGBar type)
+@@ -2883,6 +2906,19 @@ static void tcg_gen_req_mo(TCGContext *tcg_ctx, TCGBar type)
+     }
+ }
+ 
++#ifdef TCG_TARGET_ELFRUN_INLINE_EXIT
++void tcg_gen_elfrun_ldst_pair_i64(TCGContext *tcg_ctx, bool is_load,
++                                 TCGv_i64 first, TCGv_i64 second,
++                                 TCGv_i64 address, unsigned memidx)
++{
++    tcg_gen_req_mo(tcg_ctx, is_load ? TCG_MO_LD_LD | TCG_MO_ST_LD
++                                   : TCG_MO_LD_ST | TCG_MO_ST_ST);
++    tcg_gen_op4(tcg_ctx, is_load ? INDEX_op_elfrun_ldp_i64 : INDEX_op_elfrun_stp_i64,
++                tcgv_i64_arg(tcg_ctx, first), tcgv_i64_arg(tcg_ctx, second),
++                tcgv_i64_arg(tcg_ctx, address), make_memop_idx(MO_LEQ, memidx));
++}
++#endif
++
+ void tcg_gen_qemu_ld_i32(TCGContext *tcg_ctx, TCGv_i32 val, TCGv addr, TCGArg idx, MemOp memop)
+ {
+     MemOp orig_memop;
+@@ -2917,7 +2953,7 @@ void tcg_gen_qemu_ld_i32(TCGContext *tcg_ctx, TCGv_i32 val, TCGv addr, TCGArg id
+         }
+     }
+ 
+-    check_exit_request(tcg_ctx);
++    tcg_gen_memory_exit_check(tcg_ctx);
+ }
+ 
+ void tcg_gen_qemu_st_i32(TCGContext *tcg_ctx, TCGv_i32 val, TCGv addr, TCGArg idx, MemOp memop)
+@@ -2952,7 +2988,7 @@ void tcg_gen_qemu_st_i32(TCGContext *tcg_ctx, TCGv_i32 val, TCGv addr, TCGArg id
+         tcg_temp_free_i32(tcg_ctx, swap);
+     }
+ 
+-    check_exit_request(tcg_ctx);
++    tcg_gen_memory_exit_check(tcg_ctx);
+ }
+ 
+ void tcg_gen_qemu_ld_i64(TCGContext *tcg_ctx, TCGv_i64 val, TCGv addr, TCGArg idx, MemOp memop)
+@@ -3009,7 +3045,7 @@ void tcg_gen_qemu_ld_i64(TCGContext *tcg_ctx, TCGv_i64 val, TCGv addr, TCGArg id
+             g_assert_not_reached();
+         }
+     }
+-    check_exit_request(tcg_ctx);
++    tcg_gen_memory_exit_check(tcg_ctx);
+ }
+ 
+ void tcg_gen_qemu_st_i64(TCGContext *tcg_ctx, TCGv_i64 val, TCGv addr, TCGArg idx, MemOp memop)
+@@ -3055,7 +3091,7 @@ void tcg_gen_qemu_st_i64(TCGContext *tcg_ctx, TCGv_i64 val, TCGv addr, TCGArg id
+     if (swap) {
+         tcg_temp_free_i64(tcg_ctx, swap);
+     }
+-    check_exit_request(tcg_ctx);
++    tcg_gen_memory_exit_check(tcg_ctx);
+ }
+ 
+ static void tcg_gen_ext_i32(TCGContext *tcg_ctx, TCGv_i32 ret, TCGv_i32 val, MemOp opc)
+diff --git a/qemu/tcg/tcg.c b/qemu/tcg/tcg.c
+index bc62051..a478bbc 100644
+--- a/qemu/tcg/tcg.c
++++ b/qemu/tcg/tcg.c
+@@ -291,6 +291,7 @@ static void set_jmp_reset_offset(TCGContext *s, int which)
+     assert(s->tb_jmp_reset_offset[which] == off);
+ }
+ 
++#include "exec/helper-proto.h"
+ #include "tcg-target.inc.c"
+ 
+ /* compare a pointer @ptr and a tb_tc @s */
+@@ -654,8 +655,6 @@ typedef struct TCGHelperInfo {
+     unsigned sizemask;
+ } TCGHelperInfo;
+ 
+-#include "exec/helper-proto.h"
+-
+ static const TCGHelperInfo all_helpers[] = {
+ #include "exec/helper-tcg.h"
+ };
+@@ -1161,6 +1160,12 @@ bool tcg_op_supported(TCGOpcode op)
+     case INDEX_op_call:
+     case INDEX_op_br:
+     case INDEX_op_mb:
++#ifdef TCG_TARGET_ELFRUN_INLINE_EXIT
++    case INDEX_op_elfrun_exit_check:
++    case INDEX_op_elfrun_lookup_jump:
++    case INDEX_op_elfrun_ldp_i64:
++    case INDEX_op_elfrun_stp_i64:
++#endif
+     case INDEX_op_insn_start:
+     case INDEX_op_exit_tb:
+     case INDEX_op_goto_tb:
+diff --git a/uc.c b/uc.c
+index 75b89a0..c68d7ae 100644
+--- a/uc.c
++++ b/uc.c
+@@ -15,6 +15,7 @@
+ #include <string.h>
+ 
+ #include "uc_priv.h"
++#include "elfrun_trace.h"
+ 
+ // target specific headers
+ #include "qemu/target/m68k/unicorn.h"
+@@ -564,6 +565,7 @@ uc_err uc_close(uc_engine *uc)
+     }
+ 
+     free(uc->mapped_blocks);
++    free(uc->elfrun_traces);
+ 
+     g_tree_destroy(uc->ctl_exits);
+ 
+@@ -1253,6 +1255,84 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
+     return err;
+ }
+ 
++UNICORN_EXPORT
++uc_err uc_emu_start_blocks(uc_engine *uc, uint64_t begin, uint64_t until, uint32_t *budget)
++{
++    if (uc->arch != UC_ARCH_ARM64 || uc->nested_level || !budget || !*budget)
++        return UC_ERR_ARG;
++    uc->block_budget = budget;
++    uc_err error = uc_emu_start(uc, begin, until, 0, 0);
++    uc->block_budget = NULL;
++    return error;
++}
++
++UNICORN_EXPORT
++uc_err uc_elfrun_enable_forward_regions(uc_engine *uc)
++{
++    if (uc->arch != UC_ARCH_ARM64 || uc->nested_level)
++        return UC_ERR_ARG;
++    uc_err error = uc_ctl_flush_tb(uc);
++    if (!error)
++        uc->elfrun_forward_regions = true;
++    return error;
++}
++
++UNICORN_EXPORT
++uint64_t uc_elfrun_folded_branch_count(uc_engine *uc)
++{
++    return uc->elfrun_folded_branches;
++}
++
++UNICORN_EXPORT
++uc_err uc_elfrun_enable_hot_traces(uc_engine *uc)
++{
++    if (!uc->elfrun_forward_regions || uc->nested_level)
++        return UC_ERR_ARG;
++    if (uc->elfrun_traces)
++        return UC_ERR_OK;
++    ElfrunTraceTable *table = calloc(1, sizeof(*table));
++    if (!table)
++        return UC_ERR_NOMEM;
++    uc_err error = uc_ctl_flush_tb(uc);
++    if (error) {
++        free(table);
++        return error;
++    }
++    uc->elfrun_traces = table;
++    return UC_ERR_OK;
++}
++
++UNICORN_EXPORT
++void uc_elfrun_read_trace_stats(uc_engine *uc, uc_elfrun_trace_stats *stats)
++{
++    *stats = uc->elfrun_trace_stats;
++}
++
++UNICORN_EXPORT
++void uc_elfrun_read_pair_stats(uc_engine *uc, uc_elfrun_pair_stats *stats)
++{
++    *stats = uc->elfrun_pair_stats;
++}
++
++UNICORN_EXPORT
++void uc_elfrun_code_stats(uc_engine *uc, uint64_t *writes, uint64_t *blocks)
++{
++    *writes = uc->rwx_write_checks;
++    *blocks = uc->rwx_invalidated_blocks;
++}
++
++uc_err uc_elfrun_set_block_filter(uc_engine *uc, uc_elfrun_block_filter filter, void *user_data)
++{
++    if (uc->arch != UC_ARCH_ARM64 || uc->nested_level)
++        return UC_ERR_ARG;
++    uc_err error = uc_ctl_flush_tb(uc);
++    if (error)
++        return error;
++    uc->block_filter = filter;
++    uc->block_filter_data = user_data;
++    return UC_ERR_OK;
++}
++
+ UNICORN_EXPORT
+ uc_err uc_emu_stop(uc_engine *uc)
+ {
+@@ -1405,9 +1485,8 @@ uc_err uc_mem_map(uc_engine *uc, uint64_t address, uint64_t size,
+     return res;
+ }
+ 
+-UNICORN_EXPORT
+-uc_err uc_mem_map_ptr(uc_engine *uc, uint64_t address, uint64_t size,
+-                      uint32_t perms, void *ptr)
++static uc_err map_host_pointer(uc_engine *uc, uint64_t address, uint64_t size,
++                               uint32_t perms, void *ptr, bool direct_data)
+ {
+     uc_err res;
+ 
+@@ -1424,11 +1503,33 @@ uc_err uc_mem_map_ptr(uc_engine *uc, uint64_t address, uint64_t size,
+         return res;
+     }
+ 
+-    res = mem_map(uc, uc->memory_map_ptr(uc, address, size, perms, ptr));
++    MemoryRegion *region = uc->memory_map_ptr(uc, address, size, perms, ptr);
++    if (region) {
++        region->elfrun_direct_data = direct_data;
++    }
++    res = mem_map(uc, region);
+     restore_jit_state(uc);
+     return res;
+ }
+ 
++UNICORN_EXPORT
++uc_err uc_mem_map_ptr(uc_engine *uc, uint64_t address, uint64_t size,
++                     uint32_t perms, void *ptr)
++{
++    return map_host_pointer(uc, address, size, perms, ptr, false);
++}
++
++UNICORN_EXPORT
++uc_err uc_elfrun_mem_map_data(uc_engine *uc, uint64_t address, uint64_t size,
++                              void *ptr)
++{
++    if (uc->arch != UC_ARCH_ARM64) {
++        return UC_ERR_ARCH;
++    }
++    return map_host_pointer(uc, address, size, UC_PROT_READ | UC_PROT_WRITE,
++                            ptr, true);
++}
++
+ UNICORN_EXPORT
+ uc_err uc_mmio_map(uc_engine *uc, uint64_t address, uint64_t size,
+                    uc_cb_mmio_read_t read_cb, void *user_data_read,
+@@ -1778,6 +1879,11 @@ uc_err uc_mem_protect(struct uc_struct *uc, uint64_t address, uint64_t size,
+                 ((perms & UC_PROT_EXEC) == 0)) {
+                 remove_exec = true;
+             }
++            if (mr->elfrun_direct_data && mr->perms != perms) {
++                /* Adding execute permission need not change readonly. */
++                mr->elfrun_direct_data = false;
++                uc->tcg_flush_tlb(uc);
++            }
+             mr->perms = perms;
+             uc->readonly_mem(mr, (perms & UC_PROT_WRITE) == 0);
+ 

@@ -1,0 +1,48 @@
+#ifndef ELF_RUNTIME_INSTANCE_JOBS_H
+#define ELF_RUNTIME_INSTANCE_JOBS_H
+
+#include "core/instance/process_table.h"
+#include "core/instance/broker.h"
+#include "tty_mode.h"
+#include <sys/types.h>
+
+enum {
+    INSTANCE_JOB_MAGIC = 0x32464c45, JOB_TTY_SET_STREAM_MODE = JOB_TTY_IDENTIFY + 1,
+    JOB_INSTANCE_SHARE, JOB_INSTANCE_MEMBER, JOB_INSTANCE_DEATH_EPOCH,
+};
+
+typedef struct {
+    uint32_t magic, operation, terminal;
+    int32_t target, argument;
+    union {
+        uint16_t window[4];
+        LinuxTermios mode;
+    };
+} JobRequest;
+
+typedef struct { int error; int32_t value; LinuxTermios mode; } JobReply;
+
+typedef struct InstancePty InstancePty;
+// The supervisor's part of an instance: its processes' groups, sessions and controlling terminals
+// in a process table of its own (core/instance/process_table.h), which only it reads and writes. The
+// worker's guest pids are host pids, and the table's ids are those.
+typedef struct InstanceJobs {
+    KernelPidTable *records;
+    KernelProcessTable table;
+    InstancePty *terminals;
+    uint32_t next_terminal;
+    int events;
+    int shared_fd; // the supervisor holds the backing, with no writable mapping after formatting
+    KernelBrokerHolds *holds;
+    uint32_t death_epoch;
+} InstanceJobs;
+
+int instance_jobs_init(InstanceJobs *instance);
+void instance_jobs_destroy(InstanceJobs *instance);
+void instance_jobs_reap(InstanceJobs *instance);
+int instance_jobs_start(InstanceJobs *instance, pid_t pid);
+void instance_jobs_serve(InstanceJobs *instance, const JobRequest *request, int reply, int argument);
+void instance_jobs_broker(InstanceJobs *instance, const KernelBrokerRequest *request, int reply, int argument);
+int instance_job_call(int broker, JobRequest request, int argument, JobReply *reply, int *file);
+
+#endif

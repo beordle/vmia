@@ -1,0 +1,100 @@
+#ifndef ELF_RUNTIME_ABI_GUEST_ABI_H
+#define ELF_RUNTIME_ABI_GUEST_ABI_H
+
+// One guest architecture's Linux ABI, as core/ sees it (refactor/ARCHITECTURE.md, "abi"): how a
+// system call returns and restarts, and the signal frame on the guest's stack. core/ reaches it
+// through KernelProcess.abi and never looks inside a GuestContext.
+//
+// GuestContext is the guest's registers at a safe point (a system call): the engine fills one
+// from its own thread state and takes it back afterwards. Each abi/<arch>/context.h defines it
+// for its architecture; a worker runs guests of one architecture only.
+
+#include "../core/guest.h"
+#include "core/task/signal.h"
+#include "signal_layout.h"
+
+typedef struct GuestContext GuestContext;
+
+// A signal on its way into a handler (core/task/sys_signal.c, kernel_signal_deliver).
+typedef struct {
+    int signal;
+    LinuxSigAction action;
+    LinuxSignalfdSiginfo info;
+    uint64_t restorer;     // where the handler returns to: SA_RESTORER's, or the vDSO's; 0 for none
+    uint64_t saved_mask;   // the mask sigreturn restores
+    uint64_t stack;        // where the frame goes: the top of the alternate stack, or 0 for below sp
+    LinuxStackT altstack;  // the thread's, for uc_stack
+    // The bottom of the alternate stack when the frame goes on it (entering it, or on it already),
+    // else 0: Linux's x86 kernel lets no frame overflow it (the push fails, and the thread ends
+    // with SIGSEGV); its arm64 kernel checks nothing.
+    uint64_t stack_base;
+    const GuestSignalLayout *layout; // the frame's contents, from the guest's CPU model
+    uint64_t fault_esr;              // aarch64: the thread's KernelTask.fault_esr
+} KernelSignalDelivery;
+
+// How a system call that a signal interrupted (it returned EINTR) continues, after Linux's
+// -ERESTART* codes. Either way it starts again when no handler runs.
+typedef enum {
+    GUEST_RESTART_NEVER,      // it returns EINTR (rt_sigreturn's result is never an interruption)
+    GUEST_RESTART_NO_HANDLER, // a handler makes it return EINTR (ERESTARTNOHAND)
+    GUEST_RESTART_SA_RESTART, // so does a handler without SA_RESTART (ERESTARTSYS)
+    GUEST_RESTART_ALWAYS,     // it starts again after any handler (ERESTARTNOINTR): what a call that
+                              // returns -LINUX_ERESTARTNOINTR asks for, whatever its number
+} GuestRestart;
+
+typedef struct GuestAbi {
+    GuestMachine machine;
+    // The guest's page size (AT_PAGESZ), the unit of its mappings: 4 KiB on x86-64, 16 KiB on
+    // aarch64. It belongs to the guest architecture, not to the host, so that a process lays out
+    // its memory the same way on every host and a snapshot taken on one host restores on another
+    // (refactor/04-kernel.md, 4e). Each worker sets GuestMemory.page_size to it.
+    size_t page_size;
+    // MINSIGSTKSZ: the smallest alternate stack sigaltstack takes, Linux's constant for the
+    // architecture (2048, 5120), whatever the CPU. A frame larger than the stack is caught when it
+    // is pushed (KernelSignalDelivery.stack_base); AT_MINSIGSTKSZ tells the guest what it takes.
+    size_t min_signal_stack;
+    uint64_t (*stack_pointer)(const GuestContext *regs);
+    void (*set_stack_pointer)(GuestContext *regs, uint64_t sp);
+    // The system call's result register.
+    int64_t (*syscall_value)(const GuestContext *regs);
+    void (*syscall_return)(GuestContext *regs, int64_t value);
+    // Makes `regs` execute system call `number` again: back to the instruction, the number restored.
+    void (*syscall_restart)(GuestContext *regs, uint64_t number);
+    GuestRestart (*restart_kind)(uint64_t number);
+    // A copy of `regs` that keeps their vector state too, in one allocation the caller frees; or
+    // NULL. And back, into registers that have their own vector storage.
+    GuestContext *(*context_save)(const GuestContext *regs);
+    void (*context_load)(GuestContext *regs, const GuestContext *saved);
+    // Writes the frame on the guest's stack, laid out as delivery->layout says, and points `regs` at
+    // the handler. 0 or -EFAULT.
+    int (*signal_frame_push)(const GuestMemory *memory, GuestContext *regs, const KernelSignalDelivery *delivery);
+    // rt_sigreturn: `regs` as the frame at its stack pointer saved them, with the mask and the
+    // alternate stack it saved; of the vector state only what `layout` lets a frame hold. 0 or
+    // -EFAULT (also for state a CPU of the model would refuse to load).
+    int (*signal_frame_pop)(const GuestMemory *memory, const GuestSignalLayout *layout, GuestContext *regs,
+                            uint64_t *mask, LinuxStackT *altstack);
+    // Snapshots (core/snapshot/snapshot.h): the registers as a record that does not depend on the host,
+    // little-endian, with the vector state in the architecture's own layout rather than the host
+    // CPU's (refactor/11-snapshot.md). encode returns the record's size, and writes it only when
+    // that is at most `capacity` (GUEST_CONTEXT_RECORD_MAX always is). decode fills `regs`, whose
+    // vector storage is the engine's, and returns 0 or a negative Linux errno: -LINUX_EINVAL for a
+    // record it cannot read, -LINUX_ENOTSUP for state this host cannot hold.
+    size_t (*context_encode)(const GuestContext *regs, unsigned char *out, size_t capacity);
+    int (*context_decode)(GuestContext *regs, const unsigned char *in, size_t size);
+} GuestAbi;
+
+enum { GUEST_CONTEXT_RECORD_MAX = 4096 };
+
+// Whether a host whose pages are `host_page` bytes can run guests of `abi`: its pages must divide
+// the guest's, so that each guest page is whole host pages that map, unmap and change protection
+// together. NULL when it can; otherwise why not, for the worker to report before the guest starts.
+static inline const char *guest_abi_check_host_page(const GuestAbi *abi, size_t host_page) {
+    if (host_page && host_page <= abi->page_size && !(abi->page_size % host_page)) return NULL;
+    return abi->machine == GUEST_AARCH64 ? "the host's page size does not divide the aarch64 guest's 16 KiB pages"
+                                         : "the host's page size does not divide the x86-64 guest's 4 KiB pages";
+}
+
+extern const GuestAbi guest_abi_x86_64;
+extern const GuestAbi guest_abi_aarch64;
+
+#endif

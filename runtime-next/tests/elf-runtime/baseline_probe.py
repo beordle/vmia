@@ -1,0 +1,303 @@
+#!/usr/bin/env python3
+"""Run shared ELF probes on one execution path and update the platform statistics."""
+
+import argparse
+from dataclasses import dataclass
+import json
+import os
+from pathlib import Path
+import platform as host
+import shutil
+import subprocess
+import tempfile
+
+from baseline import PLATFORMS, atomic_write, record_report, render
+from go_fixtures import GO_ENV, GO_STRESS, GO_WORKLOADS, fixture_path as go_fixture_path
+from provenance import REPOSITORY, clean_revision, finished_run
+from suite import CrossOver, check_windows_isolation, check_x86_generated_code, check_x86_red_zone
+from suite import check_x86_static, clean_environment, clean_instances, expect, file_sha256, run, start_instance
+
+
+FIXTURES = Path(__file__).resolve().parent / 'fixtures'
+TARGETS = {
+    'linux-native-x86_64': ('Linux', 'x86_64', 'x86_64'),
+    'linux-native-aarch64': ('Linux', 'aarch64', 'aarch64'),
+    'linux-worker-x86_64': ('Linux', 'x86_64', 'x86_64'),
+    'macos-arm64': ('Darwin', 'aarch64', 'aarch64'),
+    'macos-rosetta': ('Darwin', 'aarch64', 'x86_64'),
+    'windows-crossover': ('Darwin', 'aarch64', 'x86_64'),
+    'windows-x64': ('Windows', 'x86_64', 'x86_64'),
+    'windows-arm64': ('Windows', 'aarch64', 'aarch64'),
+}
+NATIVE = ('linux-native-x86_64', 'linux-native-aarch64')
+SCOPE = REPOSITORY / 'tests/linux/scope.c'
+
+
+@dataclass(frozen=True)
+class Case:
+    source: Path
+    arguments: tuple = ()
+    code: int = 0
+    stdout: bytes | None = None
+    suffix: bytes | None = None
+    freestanding: bool = True
+    network: bool = False
+    timeout: int = 60
+
+
+COMMON = {
+    'loader.vdso': Case(FIXTURES / 'vdso.c', stdout=b'vDSO versioned clocks and syscall parity OK\n'),
+    'fd.epoll-eventfd': Case(FIXTURES / 'fd_events.c', stdout=b'epoll/eventfd: wake, timeout, pipes and FD reuse OK\n'),
+    'net.tcp-http': Case(FIXTURES / 'tcp_http.c', network=True,
+                         stdout=b'TCP HTTP over IPv4 and IPv6, epoll and half-close OK\n'),
+    'thread.pthread-tls-join': Case(FIXTURES / 'pthread_tls.c', freestanding=False,
+                                   stdout=b'pthread TLS and join OK\n'),
+    'signal.targeted-handler': Case(FIXTURES / 'signal_thread.c', ('cpu',), freestanding=False,
+                                    stdout=b'directed handler rescued busy thread OK\n'),
+    'process.fork-exec': Case(REPOSITORY / 'tests/linux/spawn.c', ('--baseline',), suffix=b'PASSED\n',
+                             freestanding=False),
+    'objects.scm-tmpfs': Case(SCOPE, ('--tmpfs-rights',), freestanding=False,
+                              stdout=(b'ok ofd-state-scm-tmpfs\n'
+                                      b'ok ofd-exit-scm-tmpfs\n'
+                                      b'ok ofd-truncated-scm-tmpfs\n'
+                                      b'ok ofd-queue-close-scm-tmpfs\nDONE\n')),
+    'objects.scm-event': Case(SCOPE, ('--event-rights',), suffix=b'DONE\n', freestanding=False),
+    'objects.scm-epoll': Case(SCOPE, ('--epoll-rights',), suffix=b'DONE\n', freestanding=False),
+}
+
+
+def cases_for(architecture):
+    cases = {'loader.static-pie': Case(FIXTURES / f'static_entry_{architecture}.S', ('ok',), 23, b'static entry ok\n')}
+    if architecture == 'x86_64':
+        cases.update({
+            'memory.red-zone-x86-64': Case(FIXTURES / 'red_zone_x86_64.S'),
+            'rewrite.generated-code': Case(FIXTURES / 'generated_code_x86_64.S'),
+        })
+    else:
+        cases.update({
+            'net.udp': Case(FIXTURES / 'udp_aarch64.c', network=True, stdout=b'UDP IPv4/IPv6 datagrams OK\n'),
+            'thread.clone-set-clear-tid': Case(FIXTURES / 'clone_tid.c', freestanding=False,
+                                              stdout=b'clone set and clear TID OK\n'),
+        })
+    cases.update(COMMON)
+    return cases
+
+
+def elf_path(directory, architecture, case):
+    return directory / architecture / (case.source.stem + '.elf')
+
+
+def build_fixtures(directory, architecture, zig):
+    cases = {case.source: case for case in cases_for(architecture).values()}
+    for source, case in cases.items():
+        output = elf_path(directory, architecture, case)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        page_size = 4096 if architecture == 'x86_64' else 16384
+        command = [zig, 'cc', '-target', f'{architecture}-linux-musl', '-fPIE']
+        if architecture == 'aarch64':
+            command.append('-ffixed-x18')
+        if case.freestanding:
+            machine = 'elf_x86_64' if architecture == 'x86_64' else 'aarch64elf'
+            with tempfile.TemporaryDirectory(prefix='baseline-object-') as temporary:
+                obj = Path(temporary) / 'fixture.o'
+                subprocess.run([*command, '-O2', '-ffreestanding', '-fno-stack-protector', '-c', source,
+                                '-o', obj], check=True, timeout=240)
+                subprocess.run([zig, 'ld.lld', '-m', machine, '-pie', '--no-dynamic-linker', '-z',
+                                f'max-page-size={page_size}', obj, '-o', output], check=True, timeout=90)
+        else:
+            subprocess.run([*command, '-O1', '-static', '-pie', f'-Wl,-z,max-page-size={page_size}',
+                            '-pthread', source, '-o', output], check=True, timeout=240)
+        print(f'Built {output}', flush=True)
+
+
+def command_for(args, binary, case):
+    platform = args.platform
+    if platform in NATIVE:
+        return [binary]
+    if platform == 'linux-worker-x86_64':
+        return [args.worker, binary]
+    worker = (CrossOver(args.crossover_wine, args.crossover_bottle, args.worker)
+              if platform == 'windows-crossover' else args.worker)
+    flags = ['--network'] if platform.startswith('windows-') and case.network else []
+    return [worker, 'run', *flags, binary]
+
+
+def run_macos_tmpfs_rights(launcher, binary, case, environment):
+    # The scope probe creates scratch directories in both /tmp and the guest's /dev/shm.
+    with tempfile.TemporaryDirectory(prefix='baseline-rights-', dir='/private/tmp') as temporary:
+        base = Path(temporary)
+        root = base / 'root'
+        root.mkdir()
+        shutil.copy2(binary, root / binary.name)
+        control = base / 'control.sock'
+        supervisors = []
+        try:
+            start_instance(launcher, root, control, supervisors)
+            return run([launcher, 'run', '--instance', control, '/' + binary.name, *case.arguments],
+                       environment=environment, timeout=case.timeout, start_new_session=True)
+        finally:
+            clean_instances(supervisors)
+
+
+def check_case(args, name, case, binary):
+    command = command_for(args, binary, case)
+    if name == 'loader.static-pie' and TARGETS[args.platform][2] == 'x86_64':
+        check_x86_static(command)
+    elif name == 'memory.red-zone-x86-64':
+        check_x86_red_zone(command)
+    elif name == 'rewrite.generated-code':
+        check_x86_generated_code(command)
+    else:
+        environment = clean_environment(**(GO_ENV if name in GO_WORKLOADS else {}))
+        if name in GO_WORKLOADS and args.platform.startswith('windows-'):
+            for key, value in GO_ENV.items():
+                command[-1:-1] = ['--env', f'{key}={value}']
+        if args.platform.startswith('windows-') and name == 'process.fork-exec':
+            directory = str(binary.parent)
+            if args.platform == 'windows-crossover':
+                directory = 'Z:' + directory.replace('/', '\\')
+            command[-1:-1] = ['--mount', f'/baseline={directory}', '--argv0', f'/baseline/{binary.name}']
+        if args.platform == 'macos-arm64' and name == 'objects.scm-tmpfs':
+            result = run_macos_tmpfs_rights(args.worker, binary, case, environment)
+        elif args.platform == 'macos-arm64' and name == 'process.fork-exec':
+            with tempfile.TemporaryDirectory(prefix='baseline-exec-') as temporary:
+                shutil.copy2(binary, Path(temporary) / binary.name)
+                command = [args.worker, 'run', '--rootfs', temporary, '/' + binary.name]
+                result = run([*command, *case.arguments], environment=environment, timeout=case.timeout,
+                             start_new_session=True)
+        else:
+            result = run([*command, *case.arguments], environment=environment, timeout=case.timeout,
+                         start_new_session=os.name == 'posix')
+        expect(result, case.code, case.stdout)
+        if case.suffix and not result.stdout.endswith(case.suffix):
+            raise AssertionError(f'missing completion marker, stdout={result.stdout[-400:]!r}')
+
+
+def run_probes(args):
+    system, machine, architecture = TARGETS[args.platform]
+    actual = host.machine().lower()
+    actual = {'arm64': 'aarch64', 'amd64': 'x86_64'}.get(actual, actual)
+    if (host.system(), actual) != (system, machine):
+        raise ValueError(f'{args.platform} requires {system} {machine}')
+    if args.platform not in NATIVE and (not args.worker or not args.worker.is_file()):
+        raise ValueError(f'{args.platform} requires --worker pointing to its built launcher')
+    if args.platform == 'windows-crossover' and not (args.crossover_wine and args.crossover_bottle):
+        raise ValueError('windows-crossover requires --crossover-wine and --crossover-bottle')
+
+    starting_revision = clean_revision()
+    cases = cases_for(architecture)
+    if args.go_fixtures:
+        cases.update((name, Case(workload.source, stdout=workload.stdout, timeout=workload.timeout,
+                                 network=name == GO_STRESS)) for name, workload in GO_WORKLOADS.items())
+
+    def binary_for(name):
+        if name in GO_WORKLOADS:
+            return go_fixture_path(args.go_fixtures, name, architecture)
+        return elf_path(args.fixtures, architecture, cases[name])
+
+    isolated = args.platform in ('windows-x64', 'windows-arm64')
+    # The Rosetta worker has its own, smaller syscall surface. Report the unprobed cases as unknown.
+    selected = ('loader.static-pie', 'loader.vdso', 'memory.red-zone-x86-64', 'rewrite.generated-code') \
+        if args.platform == 'macos-rosetta' else tuple(cases)
+    if isolated:
+        selected += ('isolation.host-boundary',)
+    selected = tuple(dict.fromkeys(args.case or selected))
+    unsupported = set(selected) - (cases.keys() | ({'isolation.host-boundary'} if isolated else set()))
+    if unsupported:
+        raise ValueError(f'{args.platform}: no probe for {", ".join(sorted(unsupported))}')
+    missing = {binary_for(name) for name in selected if name in cases and not binary_for(name).is_file()}
+    if missing:
+        raise ValueError(f'missing built ELF fixtures: {", ".join(map(str, sorted(missing)))}')
+
+    results = []
+    for name in selected:
+        row = {'case': name, 'result': 'PASS'}
+        try:
+            if name == 'isolation.host-boundary':
+                with tempfile.TemporaryDirectory() as temporary:
+                    check_windows_isolation(args.worker, temporary)
+            elif args.platform == 'macos-arm64' and name in ('objects.scm-event', 'objects.scm-epoll'):
+                row.update(result='SKIP', detail='macOS instance coverage is pending for this descriptor kind')
+            else:
+                case = cases[name]
+                binary = binary_for(name)
+                row['fixture_sha256'] = file_sha256(binary)
+                check_case(args, name, case, binary)
+        except (OSError, AssertionError, subprocess.TimeoutExpired) as error:
+            row.update(result='FAIL', detail=str(error))
+        results.append(row)
+        print(f"{row['result']} {name} {row.get('detail', '')}".rstrip(), flush=True)
+    save_report(args, args.platform, args.platform, results, starting_revision)
+
+
+def save_report(args, platform, report_name, results, starting_revision):
+    report = {'platform': platform, 'results': results, **finished_run(starting_revision)}
+    atomic_write(args.out / 'raw' / f'{report_name}.json', json.dumps(report, indent=2) + '\n')
+    record_report(args.out, platform, report)
+    markdown = args.markdown or args.out / 'BASELINE.md'
+    atomic_write(markdown, render(args.out))
+    print(markdown)
+
+
+def run_linux_snapshots(args):
+    if host.system() != 'Linux' or host.machine() != 'x86_64':
+        raise ValueError('golden Linux snapshots require an x86-64 Linux host')
+    starting_revision = clean_revision()
+    directory = REPOSITORY / 'tests/snapshot-compat'
+    with tempfile.TemporaryDirectory(prefix='baseline-snapshots-') as temporary:
+        raw = Path(temporary)
+        row = {'case': 'snapshot.restore', 'result': 'FAIL'}
+        try:
+            result = run(['sh', directory / 'run.sh', '--linux', args.worker, raw], timeout=240)
+            corpus = [manifest.parent.name for manifest in directory.glob('*/manifest')
+                      if any(line.startswith('restore ') and 'linux' in line.split()[1:]
+                             for line in manifest.read_text().splitlines())]
+            passed = sum((raw / f'{entry}-linux.verdict').is_file() and
+                         (raw / f'{entry}-linux.verdict').read_text().startswith(f'{entry}-linux: ok\n')
+                         for entry in corpus)
+            row['detail'] = f'{passed}/{len(corpus)} restored'
+            if result.returncode == 0 and corpus and passed == len(corpus):
+                row['result'] = 'PASS'
+            print(result.stdout.decode(errors='replace'), end='')
+        except (OSError, subprocess.TimeoutExpired) as error:
+            row['detail'] = str(error)
+    save_report(args, 'linux-worker-x86_64', 'linux-worker-x86_64-snapshots', [row], starting_revision)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    actions = parser.add_subparsers(dest='action', required=True)
+    build = actions.add_parser('build', help='build shared Linux ELF probes')
+    build.add_argument('directory', type=Path)
+    build.add_argument('--arch', action='append', required=True, choices=('x86_64', 'aarch64'))
+    build.add_argument('--zig', default=os.environ.get('ZIG', 'zig'))
+    probe = actions.add_parser('run', help='run probes and refresh Markdown, including failed results')
+    probe.add_argument('--platform', required=True, choices=PLATFORMS)
+    probe.add_argument('--fixtures', type=lambda p: Path(p).resolve(), required=True)
+    probe.add_argument('--go-fixtures', type=lambda p: Path(p).resolve(), help='also run the shared Go workloads')
+    probe.add_argument('--out', type=Path, required=True)
+    probe.add_argument('--markdown', type=Path)
+    probe.add_argument('--worker', type=lambda p: Path(p).resolve())
+    probe.add_argument('--crossover-wine', type=lambda p: Path(p).resolve())
+    probe.add_argument('--crossover-bottle')
+    probe.add_argument('--case', action='append')
+    snapshots = actions.add_parser('linux-snapshots', help='collect Linux results from the golden snapshot suite')
+    snapshots.add_argument('--worker', type=lambda p: Path(p).resolve(), required=True)
+    snapshots.add_argument('--out', type=Path, required=True)
+    snapshots.add_argument('--markdown', type=Path)
+    args = parser.parse_args()
+    if args.action == 'build':
+        for architecture in dict.fromkeys(args.arch):
+            build_fixtures(args.directory.resolve(), architecture, args.zig)
+    else:
+        try:
+            if args.action == 'linux-snapshots':
+                run_linux_snapshots(args)
+            else:
+                run_probes(args)
+        except ValueError as error:
+            parser.error(str(error))
+
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,18 @@
+# Commits that only move code or rename it (runtime/refactor/19-layout.md), for
+#   git blame --ignore-revs-file .git-blame-ignore-revs
+# or once per clone: git config blame.ignoreRevsFile .git-blame-ignore-revs
+
+# core: split trace.c, sys_misc.c and guest_initial_stack out of linux.c
+2e31d280cd3c2eb568f5ff5f7dd113bbdaea58b6
+# core: rename linux.c to syscall.c
+f147a5f7e73e9b972880c510882707ce18fba302
+# core: move vfs.{c,h} to fs/builtin.{c,h}
+073a3fb28c82f0fd6d2e4ed4ec0caccadd193c89
+# core: name the built-in mounts KernelBuiltinMounts, kernel_builtin_*
+d935a47aba14d6e8498dfbb1233404810baf210c
+# layout: linux/ moves to host/linux/ and worker/linux_x86_64.c
+2c712f7e79c05b878949bac79ad41c2cf6a6c25e
+# layout: windows/ moves to host/win32/ and worker/win32_*.c
+65f08850421952ca57c2287cabc16d125edb6f75
+# layout: macos/ moves to host/darwin/ and worker/darwin_aarch64.c
+d01a8689a9c0e38cf6041d5b8d785ae24a615fb2

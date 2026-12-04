@@ -1,0 +1,129 @@
+// Waking another process's thread (core/event/wake.h): the notifier's own waiters, a real second
+// process woken through its doorbell and relay over MAP_SHARED memory, and a dead process's
+// doorbell going free.
+
+#include "check.h"
+#include "errno_map.h"
+#include "core/fd/fd_events.h"
+#include "host_sync.h"
+#include "core/instance/process_table.h"
+#include "core/event/wake.h"
+
+#include <sched.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+enum { MS = 1000000 };
+
+typedef struct {
+    KernelPidTable records;
+    KernelWakeArea area;
+    KernelWakePoint point;
+    _Atomic uint32_t ready, value;
+} Shared;
+
+static Shared *shared;
+
+// A waiter on a watch of `point`: subscribe, arm, look, sleep.
+typedef struct {
+    KernelWakeWatch watch;
+    KernelThreadBlocker blocker;
+    KernelWaiter waiter;
+} Waiter;
+
+static void waiter_start(KernelWake *wake, Waiter *waiter, KernelWakePoint *point, uint32_t interest) {
+    kernel_wake_watch(wake, &waiter->watch, point);
+    kernel_blocker_init(&waiter->blocker);
+    waiter->waiter = (KernelWaiter){.blocker = &waiter->blocker, .interest_mask = interest};
+    kernel_wq_add(&waiter->watch.queue, &waiter->waiter);
+    kernel_wake_arm(wake, point);
+}
+
+static void waiter_end(KernelWake *wake, Waiter *waiter) {
+    kernel_wq_remove(&waiter->watch.queue, &waiter->waiter);
+    kernel_wake_unwatch(wake, &waiter->watch);
+    kernel_blocker_destroy(&waiter->blocker);
+}
+
+// One process, no shared area: a notification wakes the watches that wait for its side only.
+static void check_local(void) {
+    KernelWakePoint point;
+    memset(&point, 0, sizeof(point));
+    KernelWake wake;
+    kernel_wake_init(&wake, NULL, NULL, NULL, NULL);
+    Waiter reader, writer;
+    waiter_start(&wake, &reader, &point, GUEST_EVENT_IN);
+    waiter_start(&wake, &writer, &point, GUEST_EVENT_OUT);
+    kernel_wake_notify(&wake, &point, GUEST_EVENT_IN);
+    CHECK_EQ(kernel_blocker_wait_until(&reader.blocker, kernel_clock_monotonic_ns()), 0);
+    CHECK_EQ(kernel_blocker_wait_until(&writer.blocker, kernel_clock_monotonic_ns()), -LINUX_ETIMEDOUT);
+    kernel_wake_notify(&wake, &point, GUEST_EVENT_OUT);
+    CHECK_EQ(kernel_blocker_wait_until(&writer.blocker, kernel_clock_monotonic_ns()), 0);
+    // A hang-up is both sides'.
+    kernel_blocker_reset(&reader.blocker);
+    kernel_blocker_reset(&writer.blocker);
+    kernel_wake_notify(&wake, &point, GUEST_EVENT_HUP);
+    CHECK_EQ(kernel_blocker_wait_until(&reader.blocker, kernel_clock_monotonic_ns()), 0);
+    CHECK_EQ(kernel_blocker_wait_until(&writer.blocker, kernel_clock_monotonic_ns()), 0);
+    waiter_end(&wake, &reader);
+    waiter_end(&wake, &writer);
+    kernel_wake_destroy(&wake);
+}
+
+// Two real processes: the child waits for a value the parent sets, woken by its relay. Then the
+// child is gone and its doorbell is free.
+static void check_processes(void) {
+    memset(shared, 0, sizeof(*shared));
+    kernel_ptable_format(&shared->records);
+    KernelProcessTable table;
+    kernel_ptable_attach(&table, &shared->records, NULL, NULL);
+    CHECK_EQ(kernel_ptable_add_process(&table, 0, 0, 17, getpid(), 0, "parent"), 1);
+    CHECK_EQ(kernel_ptable_add_process(&table, 0, 1, 17, 0, 0, "child"), 2);
+    table.self = 1;
+    pid_t child = fork();
+    if (!child) {
+        table.self = 2;
+        kernel_ptable_set_host(&table, 2, getpid(), 0);
+        KernelWake wake;
+        kernel_wake_init(&wake, &shared->area, &table, kernel_wake_host(), NULL);
+        Waiter waiter;
+        waiter_start(&wake, &waiter, &shared->point, GUEST_EVENT_IN);
+        atomic_store(&shared->ready, 1);
+        int woken = atomic_load(&shared->value) ||
+                    !kernel_blocker_wait_until(&waiter.blocker, kernel_clock_monotonic_ns() + 5000 * (int64_t)MS);
+        _exit(woken && atomic_load(&shared->value) == 42 ? 0 : 1);
+    }
+    KernelWake wake;
+    kernel_wake_init(&wake, &shared->area, &table, kernel_wake_host(), NULL);
+    for (int tries = 0; !atomic_load(&shared->ready) && tries < 5000; ++tries) usleep(1000);
+    CHECK(atomic_load(&shared->ready));
+    // The child's doorbell is taken and its bit is on the point.
+    int slot = -1;
+    for (int index = 0; index < KERNEL_WAKE_DOORBELLS; ++index)
+        if (atomic_load(&shared->area.doorbells[index].pid) == 2) slot = index;
+    CHECK(slot >= 0);
+    if (slot < 0) return;
+    CHECK(atomic_load(&shared->point.watchers[slot / 64]) & ((uint64_t)1 << (slot % 64)));
+    usleep(20000); // let the child go to sleep: the wake must cross processes
+    atomic_store(&shared->value, 42);
+    kernel_wake_notify(&wake, &shared->point, GUEST_EVENT_IN);
+    int status;
+    CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status));
+    // Its doorbell goes free; a later notification rings no one.
+    kernel_wake_process_gone(&shared->area, 2);
+    CHECK_EQ(atomic_load(&shared->area.doorbells[slot].pid), 0);
+    uint32_t ring = atomic_load(&shared->area.doorbells[slot].ring);
+    kernel_wake_notify(&wake, &shared->point, GUEST_EVENT_IN);
+    CHECK_EQ(atomic_load(&shared->area.doorbells[slot].ring), ring);
+    kernel_wake_destroy(&wake);
+}
+
+int main(void) {
+    shared = mmap(NULL, sizeof(*shared), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (shared == MAP_FAILED) return 1;
+    check_local();
+    check_processes();
+    return check_result();
+}

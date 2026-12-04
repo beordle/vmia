@@ -1,0 +1,40 @@
+// core/host_sync.h for Darwin.
+
+#include "../posix/host_sync_posix.h"
+
+void kernel_mutex_init_fair(KernelMutex *m) {
+    pthread_mutexattr_t attributes;
+    pthread_mutexattr_init(&attributes);
+    pthread_mutexattr_setpolicy_np(&attributes, PTHREAD_MUTEX_POLICY_FAIRSHARE_NP);
+    pthread_mutex_init(m, &attributes);
+    pthread_mutexattr_destroy(&attributes);
+}
+
+void kernel_cond_init(KernelCond *c) { pthread_cond_init(c, NULL); }
+void kernel_cond_destroy(KernelCond *c) { pthread_cond_destroy(c); }
+int kernel_cond_wait(KernelCond *c, KernelMutex *m) { return host_sync_cond_wait(c, m); }
+
+int kernel_cond_wait_ns(KernelCond *c, KernelMutex *m, int64_t timeout_ns) {
+    if (timeout_ns <= 0) return -LINUX_ETIMEDOUT;
+    // Darwin has no monotonic pthread_condattr_setclock; the relative wait is measured on the
+    // same clock as host_clock_monotonic_ns.
+    struct timespec rel = host_sync_ns_timespec(timeout_ns);
+    int rc = pthread_cond_timedwait_relative_np(c, m, &rel);
+    if (rc == 0) return 0;
+    if (rc == ETIMEDOUT) return -LINUX_ETIMEDOUT;
+    return -linux_errno_from_posix(rc);
+}
+
+int64_t host_clock_monotonic_ns(void) {
+    int64_t ns;
+    host_sync_clock_ns(CLOCK_UPTIME_RAW, &ns);
+    return ns;
+}
+
+int64_t host_clock_coarse_ns(void) { return (int64_t)clock_gettime_nsec_np(CLOCK_UPTIME_RAW_APPROX); }
+
+int64_t host_clock_realtime_ns(void) {
+    int64_t ns;
+    host_sync_clock_ns(CLOCK_REALTIME, &ns);
+    return ns;
+}

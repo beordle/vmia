@@ -1,0 +1,310 @@
+// tmpfs files whose bytes are host memory objects (core/fs/tmpfs.h, core/host_memory.h): a
+// MAP_SHARED mapping of the object and the file's read and write see one copy, growth reads as
+// zero, and a snapshot of the tree (SNAPSHOT_TMPFS) restores into an empty tmpfs of the same name,
+// unlinked files that are still open included.
+
+#include "check.h"
+#include "errno_map.h"
+#include "core/task/exec_record.h"
+#include "fs/tmpfs.h"
+#include "core/instance/instance.h"
+#include "core/snapshot/snapshot.h"
+
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+typedef struct {
+    unsigned char *data;
+    size_t size;
+} Stream;
+
+static int collect(void *context, const void *data, size_t size) {
+    Stream *stream = context;
+    unsigned char *grown = realloc(stream->data, stream->size + size);
+    if (!grown) return -LINUX_ENOMEM;
+    memcpy(grown + stream->size, data, size);
+    stream->data = grown;
+    stream->size += size;
+    return 0;
+}
+
+static GuestFdResource open_file(KernelTmpFs *fs, const char *path, uint64_t flags, uint32_t mode) {
+    KernelOpened opened = {0};
+    CHECK_EQ(kernel_tmpfs_ops.open(fs, (KernelFsNode){0}, path, flags, mode, &opened), 0);
+    return opened.resource;
+}
+
+static int64_t put(const GuestFdResource *file, const char *text, int64_t offset) {
+    return file->ops->pwrite(file->metadata, text, strlen(text), offset);
+}
+
+static int same(const GuestFdResource *file, const char *text, int64_t offset) {
+    char buffer[64] = {0};
+    size_t length = strlen(text);
+    return file->ops->pread(file->metadata, buffer, length, offset) == (int64_t)length && !memcmp(buffer, text, length);
+}
+
+// read, write and ftruncate go through the object a mapping maps.
+static void test_mapping(KernelTmpFs *fs) {
+    GuestFdResource file = open_file(fs, "segment", KOPEN_RDWR | KOPEN_CREAT | KOPEN_EXCL, 0600);
+    KernelOpened again;
+    CHECK_EQ(kernel_tmpfs_ops.open(fs, (KernelFsNode){0}, "segment", KOPEN_RDWR | KOPEN_CREAT | KOPEN_EXCL, 0600, &again),
+             -LINUX_EEXIST);
+    CHECK_EQ(file.ops->ftruncate(file.metadata, 8192), 0);
+    int64_t handle;
+    uint64_t capacity, inode;
+    CHECK_EQ(file.ops->memory_object(file.metadata, 8192, &handle, &capacity, &inode), 0);
+    CHECK(inode != 0 && capacity >= 8192);
+    unsigned char *view = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, (int)handle, 0);
+    CHECK(view != MAP_FAILED);
+    CHECK(view[0] == 0 && view[8191] == 0);
+    CHECK_EQ(put(&file, "hello", 0), 5);
+    CHECK(!memcmp(view, "hello", 5));
+    memcpy(view + 4096, "mapped", 6);
+    CHECK(same(&file, "mapped", 4096));
+    // Growing by a large write keeps what was there, and the mapping still sees the file.
+    char *large = malloc(3 << 20);
+    memset(large, 'x', 3 << 20);
+    CHECK_EQ(file.ops->pwrite(file.metadata, large, 3 << 20, 8192), 3 << 20);
+    free(large);
+    CHECK(same(&file, "hello", 0) && same(&file, "xxxx", (3 << 20) + 8188));
+    memcpy(view, "J", 1);
+    CHECK(same(&file, "Jello", 0));
+    // Shrinking and growing again reads as zero past the old end.
+    CHECK_EQ(file.ops->ftruncate(file.metadata, 2), 0);
+    CHECK_EQ(file.ops->ftruncate(file.metadata, 16), 0);
+    CHECK(same(&file, "Je", 0));
+    char zero[14] = {0}, got[14];
+    CHECK_EQ(file.ops->pread(file.metadata, got, sizeof(got), 2), 14);
+    CHECK(!memcmp(got, zero, sizeof(zero)));
+    munmap(view, 8192);
+    guest_resource_close(file);
+}
+
+static void test_snapshot(KernelTmpFs *fs, KernelTmpFs *restored) {
+    CHECK_EQ(kernel_tmpfs_ops.mkdir(fs, (KernelFsNode){0}, "dir", 0750), 0);
+    GuestFdResource file = open_file(fs, "dir/file", KOPEN_RDWR | KOPEN_CREAT, 0640);
+    CHECK_EQ(put(&file, "contents", 0), 8);
+    CHECK_EQ(put(&file, "far", 3 * 4096), 3);
+    CHECK_EQ(kernel_tmpfs_ops.symlink(fs, "dir/file", (KernelFsNode){0}, "link"), 0);
+    CHECK_EQ(kernel_tmpfs_ops.link(fs, (KernelFsNode){0}, "dir/file", (KernelFsNode){0}, "hard", 0), 0);
+    GuestFdResource gone = open_file(fs, "gone", KOPEN_RDWR | KOPEN_CREAT, 0600);
+    CHECK_EQ(put(&gone, "unlinked", 0), 8);
+    CHECK_EQ(kernel_tmpfs_ops.unlink(fs, (KernelFsNode){0}, "gone", 0), 0);
+    char mount[KERNEL_TMPFS_MOUNT_NAME];
+    uint64_t gone_ino;
+    int64_t offset;
+    unsigned flags;
+    CHECK_EQ(kernel_tmpfs_file_identity(&gone, mount, sizeof(mount), &gone_ino, &offset, &flags), 0);
+    CHECK(!strcmp(mount, "/dev/shm"));
+
+    Stream stream = {0};
+    SnapshotWriter writer;
+    snapshot_writer_init(&writer, collect, &stream);
+    snapshot_begin(&writer, SNAPSHOT_TMPFS, SNAPSHOT_REQUIRED);
+    CHECK_EQ(kernel_tmpfs_snapshot_save(fs, &writer), 0);
+    snapshot_end(&writer);
+    CHECK_EQ(snapshot_writer_finish(&writer), 0);
+    snapshot_writer_release(&writer);
+
+    SnapshotReader reader, payload;
+    CHECK_EQ(snapshot_reader_init(&reader, stream.data, stream.size), 0);
+    uint32_t type, section_flags;
+    CHECK(snapshot_next(&reader, &type, &section_flags, &payload) > 0);
+    CHECK_EQ(type, SNAPSHOT_TMPFS);
+    char name[KERNEL_TMPFS_MOUNT_NAME];
+    kernel_tmpfs_snapshot_name(&payload, name, sizeof(name));
+    CHECK(!strcmp(name, "/dev/shm"));
+    CHECK_EQ(kernel_tmpfs_snapshot_restore(restored, &payload), 0);
+    GuestFdResource reopened;
+    CHECK_EQ(kernel_tmpfs_open_node(restored, gone_ino, KOPEN_RDWR, 0, &reopened), 0);
+    kernel_tmpfs_snapshot_finish(restored);
+    free(stream.data);
+
+    KernelStat before, after;
+    CHECK_EQ(kernel_tmpfs_ops.stat(fs, (KernelFsNode){0}, "dir/file", 0, &before), 0);
+    CHECK_EQ(kernel_tmpfs_ops.stat(restored, (KernelFsNode){0}, "dir/file", 0, &after), 0);
+    CHECK(before.ino == after.ino && before.mode == after.mode && before.size == after.size &&
+          after.nlink == 2 && before.mtime.sec == after.mtime.sec && before.mtime.nsec == after.mtime.nsec);
+    CHECK_EQ(kernel_tmpfs_ops.stat(restored, (KernelFsNode){0}, "dir", 0, &after), 0);
+    CHECK_EQ(after.mode, 040750);
+    char target[32] = {0};
+    CHECK_EQ(kernel_tmpfs_ops.readlink(restored, (KernelFsNode){0}, "link", target, sizeof(target)), 8);
+    CHECK(!strcmp(target, "dir/file"));
+    GuestFdResource copy = open_file(restored, "hard", KOPEN_RDONLY, 0);
+    CHECK(same(&copy, "contents", 0) && same(&copy, "far", 3 * 4096));
+    char hole[8], zero[8] = {0};
+    CHECK_EQ(copy.ops->pread(copy.metadata, hole, sizeof(hole), 4096), 8);
+    CHECK(!memcmp(hole, zero, sizeof(zero)));
+    // The unlinked file lasts while the restored process holds it open, and has no name.
+    CHECK(same(&reopened, "unlinked", 0));
+    CHECK_EQ(reopened.ops->stat(reopened.metadata, &after), 0);
+    CHECK_EQ(after.nlink, 0);
+    guest_resource_close(copy);
+    guest_resource_close(reopened);
+    guest_resource_close(gone);
+    guest_resource_close(file);
+}
+
+static int hold_memory(Instance *instance, int64_t handle, int64_t *hold) {
+    (void)instance;
+    int copy = dup((int)handle);
+    if (copy < 0) return -LINUX_EIO;
+    *hold = copy;
+    return 0;
+}
+
+static int fetch_memory(Instance *instance, int64_t hold, int release, int64_t *handle) {
+    if (!release) return hold_memory(instance, hold, handle);
+    *handle = hold;
+    return 0;
+}
+
+static int release_memory(Instance *instance, int64_t hold) {
+    (void)instance;
+    return close((int)hold) ? -LINUX_EIO : 0;
+}
+
+static void test_memfd_snapshot(void) {
+    enum { ADD_SEALS = 1033, GET_SEALS = 1034, SEAL_GROW = 4, ALLOW_SEALING = 2 };
+    static KernelInstanceShared shared;
+    static KernelLocalInstance local;
+    static GuestFdTable table;
+    KernelTmpFs view = {0}, restored = {0};
+    CHECK_EQ(kernel_local_instance_init(&local, &shared, 1, NULL, NULL, NULL), 0);
+    local.processes.self = 1;
+    local.instance.hold_handle = hold_memory;
+    local.instance.fetch_handle = fetch_memory;
+    local.instance.release_handle = release_memory;
+    guest_fd_table_init(&table);
+    CHECK_EQ(kernel_tmpfs_attach(&view, &local.instance, "/dev/shm"), 0);
+    CHECK_EQ(kernel_tmpfs_attach(&restored, NULL, "/dev/shm"), 0);
+
+    char name[] = "snapshot-memfd";
+    GuestRegion region = {.start = {(uintptr_t)name}, .size = sizeof(name), .permissions = GUEST_READ};
+    GuestMemory memory = {.regions = &region, .region_count = 1};
+    int fd = kernel_tmpfs_memfd_create(&local.instance, &table, &memory, (uintptr_t)name, ALLOW_SEALING);
+    CHECK(fd >= 0);
+    const GuestFdResource *file = guest_fd_get(&table, fd);
+    if (!file) return;
+    CHECK_EQ(put(file, "anon", 0), 4);
+    CHECK_EQ(file->ops->fcntl(file->metadata, ADD_SEALS, SEAL_GROW), 0);
+    KernelStat before;
+    CHECK_EQ(file->ops->stat(file->metadata, &before), 0);
+
+    Stream stream = {0};
+    SnapshotWriter writer;
+    snapshot_writer_init(&writer, collect, &stream);
+    snapshot_begin(&writer, SNAPSHOT_TMPFS, SNAPSHOT_REQUIRED);
+    CHECK_EQ(kernel_tmpfs_snapshot_save(&view, &writer), 0);
+    snapshot_end(&writer);
+    CHECK_EQ(snapshot_writer_finish(&writer), 0);
+    snapshot_writer_release(&writer);
+
+    SnapshotReader reader, payload;
+    CHECK_EQ(snapshot_reader_init(&reader, stream.data, stream.size), 0);
+    uint32_t type, section_flags;
+    CHECK(snapshot_next(&reader, &type, &section_flags, &payload) > 0);
+    char mount[KERNEL_TMPFS_MOUNT_NAME];
+    kernel_tmpfs_snapshot_name(&payload, mount, sizeof(mount));
+    CHECK_EQ(kernel_tmpfs_snapshot_restore(&restored, &payload), 0);
+    GuestFdResource reopened = {0};
+    int error = kernel_tmpfs_open_node(&restored, before.ino, KOPEN_RDWR, 0, &reopened);
+    CHECK_EQ(error, 0);
+    kernel_tmpfs_snapshot_finish(&restored);
+    if (!error) {
+        char label[64];
+        KernelStat after;
+        CHECK_EQ(reopened.ops->stat(reopened.metadata, &after), 0);
+        CHECK_EQ(after.nlink, 0);
+        CHECK_EQ(reopened.ops->describe(reopened.metadata, label, sizeof(label)), 0);
+        CHECK(!strcmp(label, "/memfd:snapshot-memfd (deleted)"));
+        CHECK(same(&reopened, "anon", 0));
+        CHECK_EQ(reopened.ops->fcntl(reopened.metadata, GET_SEALS, 0), SEAL_GROW);
+        CHECK_EQ(reopened.ops->ftruncate(reopened.metadata, 5), -LINUX_EPERM);
+        guest_resource_close(reopened);
+    }
+    free(stream.data);
+    guest_fd_table_close_all(&table);
+    kernel_local_instance_destroy(&local);
+}
+
+// The clean worker path: an fd table is sent ahead of the child, which adopts its reserved holds.
+static void test_description_handoff(void) {
+    static KernelInstanceShared shared;
+    static KernelLocalInstance parent, child;
+    static KernelTmpFs parent_fs, child_fs;
+    static GuestFdTable parent_table, child_table;
+    static KernelFiles parent_files, child_files;
+    CHECK_EQ(kernel_local_instance_init(&parent, &shared, 1, NULL, NULL, NULL), 0);
+    CHECK_EQ(kernel_local_instance_init(&child, &shared, 0, NULL, NULL, NULL), 0);
+    parent.processes.self = 1;
+    child.processes.self = 2;
+    CHECK_EQ(kernel_tmpfs_attach(&parent_fs, &parent.instance, "/dev/shm"), 0);
+    CHECK_EQ(kernel_tmpfs_attach(&child_fs, &child.instance, "/dev/shm"), 0);
+    guest_fd_table_init(&parent_table);
+    guest_fd_table_init(&child_table);
+    kernel_files_init(&parent_files, &parent_table, GUEST_X86_64, NULL);
+    kernel_files_init(&child_files, &child_table, GUEST_X86_64, NULL);
+    CHECK(kernel_files_mount(&parent_files, "/dev/shm", &kernel_tmpfs_ops, &parent_fs, (KernelFsNode){0}, 0));
+    CHECK(kernel_files_mount(&child_files, "/dev/shm", &kernel_tmpfs_ops, &child_fs, (KernelFsNode){0}, 0));
+
+    GuestFdResource file = open_file(&parent_fs, "description", KOPEN_CREAT | KOPEN_RDWR, 0600);
+    GuestFdResource independent = open_file(&parent_fs, "description", KOPEN_RDONLY, 0);
+    CHECK_EQ(guest_fd_install(&parent_table, 0, file, 0), 0);
+    CHECK_EQ(guest_fd_dup_exact(&parent_table, 0, 1, GUEST_FD_CLOEXEC), 1);
+    CHECK_EQ(file.ops->lseek(file.metadata, 7, SEEK_SET), 7);
+    KernelHandoff handoff;
+    kernel_handoff_init(&handoff, NULL);
+    CHECK_EQ(kernel_handoff_put_files(&handoff, &parent_files, 0), 0);
+    CHECK_EQ(kernel_handoff_finish(&handoff), 0);
+    KernelProcess child_process = {.instance = &child.instance};
+    CHECK_EQ(kernel_files_fork_prepare(&parent_files, 2, 0), 0);
+    CHECK_EQ(kernel_files_fork_prepare(&parent_files, 2, 1), 0);
+    CHECK_EQ(kernel_handoff_get_files(handoff.data, handoff.size, &child_files, &child_process, NULL, NULL, 0),
+             -LINUX_ESTALE);
+    CHECK_EQ(kernel_files_fork_prepare(&parent_files, 2, 0), 0);
+    CHECK_EQ(kernel_handoff_get_files(handoff.data, handoff.size, &child_files, &child_process, NULL, NULL, 0), 0);
+    kernel_handoff_release(&handoff);
+    const GuestFdResource *inherited = guest_fd_get(&child_table, 1);
+    CHECK(inherited && guest_fd_file(&child_table, 0) == guest_fd_file(&child_table, 1));
+    if (!inherited) return;
+    CHECK_EQ(guest_fd_get_flags(&child_table, 0), 0);
+    CHECK_EQ(guest_fd_get_flags(&child_table, 1), GUEST_FD_CLOEXEC);
+    CHECK_EQ(inherited->ops->lseek(inherited->metadata, 0, SEEK_CUR), 7);
+    CHECK_EQ(inherited->ops->lseek(inherited->metadata, 3, SEEK_CUR), 10);
+    CHECK_EQ(inherited->ops->set_flags(inherited->metadata, KOPEN_APPEND | KOPEN_NONBLOCK), 0);
+    CHECK_EQ(file.ops->lseek(file.metadata, 0, SEEK_CUR), 10);
+    CHECK_EQ(file.ops->get_flags(file.metadata), KOPEN_RDWR | KOPEN_APPEND | KOPEN_NONBLOCK);
+    CHECK_EQ(independent.ops->lseek(independent.metadata, 0, SEEK_CUR), 0);
+    CHECK_EQ(independent.ops->get_flags(independent.metadata), KOPEN_RDONLY);
+
+    CHECK_EQ(kernel_tmpfs_ops.unlink(&parent_fs, (KernelFsNode){0}, "description", 0), 0);
+    guest_fd_table_close_all(&parent_table);
+    guest_resource_close(independent);
+    CHECK_EQ(guest_fd_close(&child_table, 0), 0);
+    KernelStat status;
+    CHECK_EQ(inherited->ops->stat(inherited->metadata, &status), 0);
+    CHECK_EQ(status.nlink, 0);
+    CHECK_EQ(inherited->ops->lseek(inherited->metadata, 0, SEEK_CUR), 10);
+
+    // The last worker dies without closing. The next tmpfs operation drops the inode.
+    kernel_objects_process_gone(parent.instance.objects, 2);
+    KernelStatfs usage;
+    CHECK_EQ(kernel_tmpfs_ops.statfs(&parent_fs, (KernelFsNode){0}, ".", &usage), 0);
+    CHECK_EQ(usage.f_ffree, KERNEL_TMPFS_NODES - 1);
+    guest_fd_table_close_all(&child_table);
+}
+
+int main(void) {
+    static KernelTmpFs fs, restored;
+    CHECK_EQ(kernel_tmpfs_attach(&fs, NULL, "/dev/shm"), 0);
+    CHECK_EQ(kernel_tmpfs_attach(&restored, NULL, "/dev/shm"), 0);
+    test_mapping(&fs);
+    test_snapshot(&fs, &restored);
+    test_description_handoff();
+    test_memfd_snapshot();
+    return check_result();
+}

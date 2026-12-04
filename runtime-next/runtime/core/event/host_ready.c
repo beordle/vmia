@@ -1,0 +1,140 @@
+#include "core/event/host_ready.h"
+#include "core/instance/instance.h"
+
+enum { HOST_READY_RECHECK_MS = 5 };
+
+void kernel_host_ready_init(KernelHostReadyLocal *local, Instance *instance) {
+    local->instance = instance;
+    kernel_mutex_init(&local->lock);
+    kernel_wake_set_service(instance->wake, &instance->events->host_requests, kernel_host_ready_sample, local);
+}
+
+void kernel_host_ready_set_poll(KernelHostReadyLocal *local, KernelHostReadyPoll poll) {
+    kernel_mutex_lock(&local->lock);
+    local->poll = poll;
+    kernel_mutex_unlock(&local->lock);
+}
+
+void kernel_host_ready_forked(KernelHostReadyLocal *local) { kernel_mutex_init(&local->lock); }
+
+void kernel_host_ready_resume(KernelHostReadyLocal *local) {
+    kernel_mutex_lock(&local->lock);
+    if (local->sources) kernel_wake_service_arm(local->instance->wake, 1);
+    kernel_mutex_unlock(&local->lock);
+}
+
+void kernel_host_ready_register(Instance *instance, KernelHostReadySource *source, KernelObjectId id,
+                                uintptr_t native, unsigned kind) {
+    KernelHostReadyLocal *local = instance ? instance->host_ready : NULL;
+    if (!local || source->local) return;
+    kernel_mutex_lock(&local->lock);
+    *source = (KernelHostReadySource){.local = local, .next = local->sources, .id = id, .native = native, .kind = kind};
+    if (local->sources) local->sources->previous = source;
+    local->sources = source;
+    kernel_wake_service_arm(instance->wake, 1);
+    kernel_mutex_unlock(&local->lock);
+}
+
+Instance *kernel_host_ready_unregister(KernelHostReadySource *source) {
+    KernelHostReadyLocal *local = source->local;
+    if (!local) return NULL;
+    kernel_mutex_lock(&local->lock);
+    if (source->previous) source->previous->next = source->next;
+    else local->sources = source->next;
+    if (source->next) source->next->previous = source->previous;
+    source->local = NULL;
+    if (!local->sources) kernel_wake_service_arm(local->instance->wake, 0);
+    kernel_mutex_unlock(&local->lock);
+    return local->instance;
+}
+
+void kernel_host_ready_replace(KernelHostReadySource *source, uintptr_t native) {
+    KernelHostReadyLocal *local = source->local;
+    if (!local) return;
+    kernel_mutex_lock(&local->lock);
+    source->native = native;
+    kernel_mutex_unlock(&local->lock);
+}
+
+// Called with the local lock held so a wrapper cannot close or replace the handle during a query.
+static int sample_source(KernelHostReadyLocal *local, const KernelHostReadySource *source, int *changed) {
+    Instance *instance = local->instance;
+    KernelSharedEvents *events = instance->events;
+    uint64_t sample = 0;
+    kernel_ptable_lock_word(instance->processes, &events->lock);
+    KernelHostReady *ready = &events->host_ready[source->id.index];
+    if (ready->generation == source->id.generation && ready->watchers &&
+        kernel_object_held(instance->objects, source->id, instance->processes->self))
+        sample = ++events->host_poll_epoch;
+    kernel_ptable_unlock_word(&events->lock);
+    if (!sample) return 0;
+
+    uint32_t mask = local->poll(source->native, source->kind);
+    kernel_ptable_lock_word(instance->processes, &events->lock);
+    // A newer sample or a drain may have arrived while the host was being queried.
+    if (ready->generation == source->id.generation && ready->watchers && sample > ready->sampled) {
+        uint32_t rising = mask & ~(ready->mask | ready->synthetic);
+        if (rising & (GUEST_EVENT_IN | GUEST_EVENT_RDHUP | GUEST_EVENT_HUP | GUEST_EVENT_ERR | 0x002u))
+            ++ready->read_generation;
+        if (rising & (GUEST_EVENT_OUT | GUEST_EVENT_HUP | GUEST_EVENT_ERR)) ++ready->write_generation;
+        *changed |= (mask | ready->synthetic) != (ready->mask | ready->synthetic);
+        ready->mask = mask;
+        ready->sampled = sample;
+    }
+    kernel_ptable_unlock_word(&events->lock);
+    return 1;
+}
+
+static void notify_ready(Instance *instance) {
+    kernel_wake_notify(instance->wake, &instance->events->changed, GUEST_EVENT_IN);
+}
+
+void kernel_host_ready_refresh(const KernelHostReadySource *source) {
+    KernelHostReadyLocal *local = source->local;
+    if (!local) return;
+    int changed = 0;
+    kernel_mutex_lock(&local->lock);
+    if (local->poll) sample_source(local, source, &changed);
+    kernel_mutex_unlock(&local->lock);
+    if (changed) notify_ready(local->instance);
+}
+
+int kernel_host_ready_sample(void *context) {
+    KernelHostReadyLocal *local = context;
+    int active = 0, changed = 0;
+    kernel_mutex_lock(&local->lock);
+    if (local->poll) {
+        for (const KernelHostReadySource *source = local->sources; source; source = source->next)
+            active |= sample_source(local, source, &changed);
+    }
+    kernel_mutex_unlock(&local->lock);
+    if (changed) notify_ready(local->instance);
+    return active ? HOST_READY_RECHECK_MS : -1;
+}
+
+void kernel_host_ready_drained(Instance *instance, KernelObjectId id, int writing) {
+    if (!instance || !instance->events || !kernel_object_valid(id)) return;
+    KernelSharedEvents *events = instance->events;
+    kernel_ptable_lock_word(instance->processes, &events->lock);
+    KernelHostReady *ready = &events->host_ready[id.index];
+    if (ready->generation == id.generation && ready->watchers) {
+        uint32_t drained = writing ? GUEST_EVENT_OUT : GUEST_EVENT_IN | 0x002u;
+        ready->mask &= ~drained;
+        ready->sampled = ++events->host_poll_epoch;
+    }
+    kernel_ptable_unlock_word(&events->lock);
+}
+
+void kernel_host_ready_input(Instance *instance, KernelObjectId id, int readable) {
+    KernelSharedEvents *events = instance->events;
+    kernel_ptable_lock_word(instance->processes, &events->lock);
+    KernelHostReady *ready = &events->host_ready[id.index];
+    if (ready->generation != id.generation) *ready = (KernelHostReady){.generation = id.generation};
+    uint32_t old = ready->mask | ready->synthetic;
+    ready->synthetic = readable ? GUEST_EVENT_IN : 0;
+    uint32_t current = ready->mask | ready->synthetic;
+    if ((current & ~old) & GUEST_EVENT_IN) ++ready->read_generation;
+    int notify = current != old && ready->watchers;
+    kernel_ptable_unlock_word(&events->lock);
+    if (notify) notify_ready(instance);
+}

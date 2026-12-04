@@ -1,0 +1,9 @@
+# A golden snapshot: tests/snapshot-compat/add.sh wrote it, run.sh restores it.
+commit 0969e8632010bf9ab7f23df0457bbb68be919004
+written 2026-12-03
+writer linux
+cpu x86-64-v2
+guest names 30
+egress socks5://127.0.0.1:9
+dns .test fake-ip:198.18.0.0/16
+restore linux windows

@@ -1,0 +1,408 @@
+// The x86-64 Linux ABI for core/ (abi/guest_abi.h): system call return and restart, and the
+// signal frame, laid out as Linux's struct rt_sigframe (arch/x86/include/asm/sigframe.h) with the
+// fpstate of the guest's CPU model (abi/signal_layout.h).
+
+#include "context.h"
+#include "../guest_abi.h"
+#include "../../core/errno_map.h"
+
+#include <stddef.h>
+#include <stdlib.h>
+#include <string.h>
+
+enum {
+    SYSCALL_BYTES = 2, // the syscall instruction, 0f 05
+    LINUX_MINSIGSTKSZ = 2048,
+    PAGE_SIZE = 4096, // as on every x86-64 Linux
+    MXCSR = 24, MXCSR_DEFAULT = 0x1f80,
+    RED_ZONE = 128,
+    UC_FP_XSTATE = 1, UC_SIGCONTEXT_SS = 2, UC_STRICT_RESTORE_SS = 4,
+    USER_CS = 0x33, USER_SS = 0x2b,
+    FP_XSTATE_MAGIC1 = 0x46505853, FP_XSTATE_MAGIC2 = 0x46505845,
+    FXSAVE_SW_BYTES = 464, // where struct _fpx_sw_bytes is in the legacy area
+    XSAVE_HEADER = GUEST_X86_XSTATE_LEGACY, XSAVE_HEADER_BYTES = GUEST_X86_XSTATE_HEADER, XSTATE_BV = XSAVE_HEADER,
+    X87_SSE = 3, FCW_DEFAULT = 0x37f,
+};
+// The flags a handler starts without (TF, DF, RF), and the ones sigreturn takes from the frame
+// (FIX_EFLAGS: CF, PF, AF, ZF, SF, TF, DF, OF, RF, AC).
+static const uint64_t HANDLER_CLEARS = 0x100 | 0x400 | 0x10000;
+static const uint64_t FIX_EFLAGS = 0x1 | 0x4 | 0x10 | 0x40 | 0x80 | 0x100 | 0x400 | 0x800 | 0x10000 | 0x40000;
+
+typedef struct {
+    uint64_t general[18]; // GuestContext's r8 .. rflags
+    uint16_t cs, gs, fs, ss;
+    uint64_t error, trapno, oldmask, cr2;
+    uint64_t fpstate;
+    uint64_t reserved[8];
+} SigContext;
+
+typedef struct {
+    uint64_t flags, link;
+    LinuxStackT stack;
+    SigContext mcontext;
+    uint64_t sigmask;
+} UContext;
+
+typedef struct {
+    uint64_t pretcode; // the restorer: the handler returns into rt_sigreturn
+    UContext uc;
+    LinuxSigInfo info;
+} RtSigFrame;
+
+typedef struct {
+    uint32_t magic1, extended_size;
+    uint64_t xfeatures;
+    uint32_t xstate_size, padding[7];
+} FpxSwBytes;
+
+_Static_assert(offsetof(SigContext, fpstate) == 184 && sizeof(SigContext) == 256, "struct sigcontext");
+_Static_assert(offsetof(RtSigFrame, uc.mcontext) == 48 && offsetof(RtSigFrame, uc.sigmask) == 304 &&
+               offsetof(RtSigFrame, info) == 312 && sizeof(RtSigFrame) == GUEST_X86_RT_SIGFRAME_BYTES,
+               "struct rt_sigframe");
+_Static_assert(FXSAVE_SW_BYTES + sizeof(FpxSwBytes) == XSAVE_HEADER, "struct _fpx_sw_bytes");
+_Static_assert(offsetof(struct GuestContext, rflags) == 17 * sizeof(uint64_t), "sigcontext order");
+
+static uint64_t stack_pointer(const GuestContext *regs) { return regs->rsp; }
+
+static void set_stack_pointer(GuestContext *regs, uint64_t sp) { regs->rsp = sp; }
+
+static int64_t syscall_value(const GuestContext *regs) { return (int64_t)regs->rax; }
+
+static void syscall_return(GuestContext *regs, int64_t value) { regs->rax = (uint64_t)value; }
+
+static void syscall_restart(GuestContext *regs, uint64_t number) {
+    regs->rip -= SYSCALL_BYTES;
+    regs->rax = number;
+}
+
+static GuestContext *context_save(const GuestContext *regs) {
+    GuestContext *saved = malloc(sizeof(*saved) + 63 + regs->xsave_size);
+    if (!saved) return NULL;
+    saved->xsave = regs->xsave ? (unsigned char *)(((uintptr_t)(saved + 1) + 63) & ~(uintptr_t)63) : NULL;
+    guest_context_copy(saved, regs);
+    return saved;
+}
+
+static void context_load(GuestContext *regs, const GuestContext *saved) { guest_context_copy(regs, saved); }
+
+static GuestRestart restart_kind(uint64_t number) {
+    switch (number) {
+    case 15: case 128: // rt_sigreturn, rt_sigtimedwait
+        return GUEST_RESTART_NEVER;
+    // read, write, ioctl, pread64, pwrite64, readv, writev, sendto, recvfrom, sendmsg, recvmsg,
+    // accept, connect, wait4, fcntl, flock, accept4, preadv, pwritev, futex, waitid, openat, open
+    case 0: case 1: case 16: case 17: case 18: case 19: case 20: case 44: case 45: case 46: case 47:
+    case 43: case 42: case 61: case 72: case 73: case 288: case 295: case 296: case 202: case 247:
+    case 257: case 2:
+        return GUEST_RESTART_SA_RESTART;
+    default:
+        return GUEST_RESTART_NO_HANDLER; // pause, poll, select, nanosleep, epoll_wait, sigsuspend, ...
+    }
+}
+
+// ---- The fpstate --------------------------------------------------------------------------------
+//
+// The engine keeps the guest's vector registers in an XSAVE area of the host's standard format
+// (GuestContext.xsave: the components in xsave_features, where the host's CPUID puts them). A
+// frame holds them as Linux's XSAVE does on a CPU of the guest's model (GuestSignalLayout): an
+// FXSAVE image without XSAVE; else an XSAVE image of the model's components at the model's
+// offsets, with sw_reserved and FP_XSTATE_MAGIC2. Each component is copied between the two on its
+// own, so a component that sits elsewhere on the host lands where the guest's CPUID says.
+
+// What the engine's area holds (XSTATE_BV), or x87 and SSE for an area without a header.
+static uint64_t engine_in_use(const GuestContext *regs) {
+    uint64_t in_use = X87_SSE;
+    if (regs->xsave_size >= XSAVE_HEADER + XSAVE_HEADER_BYTES) memcpy(&in_use, regs->xsave + XSTATE_BV, sizeof(in_use));
+    return in_use & (regs->xsave_features | X87_SSE);
+}
+
+// Where the engine's area keeps component `c` of `bytes` bytes, or 0 when it does not keep it.
+static uint32_t engine_offset(const GuestContext *regs, const GuestX86Xstate *host, unsigned c, uint32_t bytes) {
+    if (!(regs->xsave_features >> c & 1) || !(host->features >> c & 1) || host->bytes[c] != bytes) return 0;
+    return host->offset[c] + bytes <= regs->xsave_size ? host->offset[c] : 0;
+}
+
+// The fpstate of `regs` as `layout` has it, into `image` (the layout's fpstate bytes, zeroed). x87
+// and SSE state are always there, in their initial state when the engine's area says so (FXSAVE
+// and Linux's XSAVE always write them); the other components of the model when they are in use.
+static void fpstate_image(const GuestSignalLayout *layout, const GuestContext *regs, unsigned char *image) {
+    const GuestX86Xstate *guest = &layout->xstate;
+    uint64_t in_use = engine_in_use(regs);
+    memcpy(image, regs->xsave, FXSAVE_SW_BYTES); // the legacy area, without the engine's software bytes
+    if (!(in_use & 1)) {
+        uint16_t fcw = FCW_DEFAULT;
+        memset(image, 0, MXCSR);
+        memcpy(image, &fcw, sizeof(fcw));
+        memset(image + 32, 0, 128); // ST0..ST7
+    }
+    if (!(in_use & 2)) memset(image + 160, 0, 256); // XMM0..XMM15
+    if (!guest->features) return;                   // FXSAVE: nothing in the software bytes
+    FpxSwBytes sw = {.magic1 = FP_XSTATE_MAGIC1, .extended_size = guest_signal_x86_fpstate_bytes(layout),
+                     .xfeatures = guest->features, .xstate_size = guest->size};
+    memcpy(image + FXSAVE_SW_BYTES, &sw, sizeof(sw));
+    GuestX86Xstate host;
+    guest_cpu_x86_host_xstate(&host);
+    uint64_t present = X87_SSE; // always, as Linux sets them for programs that change only the legacy area
+    for (unsigned c = 2; c < GUEST_X86_XSTATE_COMPONENTS; ++c) {
+        if (!((guest->features & in_use) >> c & 1)) continue;
+        uint32_t from = engine_offset(regs, &host, c, guest->bytes[c]);
+        if (!from) continue; // a component the engine does not keep is in its initial state
+        memcpy(image + guest->offset[c], regs->xsave + from, guest->bytes[c]);
+        present |= UINT64_C(1) << c;
+    }
+    memcpy(image + XSTATE_BV, &present, sizeof(present));
+    uint32_t magic2 = FP_XSTATE_MAGIC2;
+    memcpy(image + guest->size, &magic2, sizeof(magic2));
+}
+
+// Every component in its initial state, but MXCSR, which XRSTOR loads whatever XSTATE_BV says.
+static void fpstate_init(GuestContext *regs) {
+    uint64_t none = 0;
+    uint32_t mxcsr = MXCSR_DEFAULT;
+    if (regs->xsave_size >= XSAVE_HEADER + XSAVE_HEADER_BYTES) {
+        memcpy(regs->xsave + XSTATE_BV, &none, sizeof(none));
+        memset(regs->xsave + XSTATE_BV + sizeof(none), 0, XSAVE_HEADER_BYTES - sizeof(none));
+    }
+    memcpy(regs->xsave + MXCSR, &mxcsr, sizeof(mxcsr));
+}
+
+// sigreturn's half (Linux's __fpu_restore_sig): the fpstate at `fpstate` back into the engine's
+// area. With valid software bytes and FP_XSTATE_MAGIC2, the components they name that the model
+// has, as XSTATE_BV says; otherwise, and without XSAVE, the legacy area alone (FXRSTOR). Every
+// other component starts over in its initial state, the ones the model lacks among them: a frame
+// cannot give the guest state its CPU does not have. What a CPU of the model refuses to load (a
+// reserved MXCSR bit; a component its XCR0 lacks, a compacted or dirty header) fails: -EFAULT,
+// for which sigreturn ends the thread with SIGSEGV, as Linux does.
+static int fpstate_restore(const GuestMemory *memory, const GuestSignalLayout *layout, GuestContext *regs,
+                           uint64_t fpstate) {
+    const GuestX86Xstate *guest = &layout->xstate;
+    unsigned char legacy[XSAVE_HEADER];
+    if (guest_copy_in(memory, fpstate, legacy, sizeof(legacy))) return -LINUX_EFAULT;
+    uint32_t mxcsr;
+    memcpy(&mxcsr, legacy + MXCSR, sizeof(mxcsr));
+    if (mxcsr & ~UINT32_C(0xffff)) return -LINUX_EFAULT; // every x86-64 CPU has DAZ; the rest is reserved
+    uint64_t restore = X87_SSE, present = X87_SSE;
+    if (guest->features) {
+        FpxSwBytes sw;
+        memcpy(&sw, legacy + FXSAVE_SW_BYTES, sizeof(sw));
+        uint32_t magic2 = 0;
+        int extended = sw.magic1 == FP_XSTATE_MAGIC1 && sw.xstate_size >= XSAVE_HEADER + XSAVE_HEADER_BYTES &&
+                       sw.xstate_size <= guest->size && sw.xstate_size <= sw.extended_size;
+        if (extended && guest_copy_in(memory, fpstate + sw.xstate_size, &magic2, sizeof(magic2)))
+            return -LINUX_EFAULT;
+        if (extended && magic2 == FP_XSTATE_MAGIC2) {
+            unsigned char header[XSAVE_HEADER_BYTES];
+            if (guest_copy_in(memory, fpstate + XSAVE_HEADER, header, sizeof(header))) return -LINUX_EFAULT;
+            memcpy(&present, header, sizeof(present));
+            for (size_t i = sizeof(present); i < sizeof(header); ++i)
+                if (header[i]) return -LINUX_EFAULT;
+            if (present & ~guest->features) return -LINUX_EFAULT;
+            restore = sw.xfeatures & guest->features;
+            present &= restore;
+        }
+    }
+    if (!(restore & 6)) mxcsr = MXCSR_DEFAULT; // neither SSE nor AVX restored: MXCSR starts over too
+    GuestX86Xstate host;
+    guest_cpu_x86_host_xstate(&host);
+    unsigned char *area = regs->xsave;
+    uint64_t loaded = present & X87_SSE;
+    for (unsigned c = 2; c < GUEST_X86_XSTATE_COMPONENTS; ++c) {
+        if (!(present >> c & 1)) continue;
+        uint32_t to = engine_offset(regs, &host, c, guest->bytes[c]);
+        if (!to) continue; // one the engine does not keep starts over
+        if (guest_copy_in(memory, fpstate + guest->offset[c], area + to, guest->bytes[c])) return -LINUX_EFAULT;
+        loaded |= UINT64_C(1) << c;
+    }
+    memcpy(area, legacy, FXSAVE_SW_BYTES);
+    memcpy(area + MXCSR, &mxcsr, sizeof(mxcsr));
+    if (regs->xsave_size >= XSAVE_HEADER + XSAVE_HEADER_BYTES) {
+        memcpy(area + XSTATE_BV, &loaded, sizeof(loaded));
+        memset(area + XSTATE_BV + sizeof(loaded), 0, XSAVE_HEADER_BYTES - sizeof(loaded));
+    }
+    return 0;
+}
+
+static int frame_push(const GuestMemory *memory, GuestContext *regs, const KernelSignalDelivery *delivery) {
+    if (!delivery->restorer) return -LINUX_EFAULT; // x86-64 handlers need SA_RESTORER
+    const GuestSignalLayout *layout = delivery->layout;
+    uint64_t sp = delivery->stack ? delivery->stack : regs->rsp - RED_ZONE;
+    uint64_t fpstate = 0;
+    size_t fpstate_size = regs->xsave ? guest_signal_x86_fpstate_bytes(layout) : 0;
+    if (fpstate_size) {
+        sp = (sp - fpstate_size) & ~(uint64_t)(GUEST_X86_FPSTATE_ALIGN - 1);
+        fpstate = sp;
+    }
+    sp = ((sp - sizeof(RtSigFrame)) & ~(uint64_t)15) - 8; // as after a call
+    // Linux's x86 kernel lets no frame overflow the alternate stack: the thread ends with SIGSEGV.
+    if (delivery->stack_base && sp <= delivery->stack_base) return -LINUX_EFAULT;
+    RtSigFrame frame = {
+        .pretcode = delivery->restorer,
+        .uc = {
+            .flags = UC_SIGCONTEXT_SS | UC_STRICT_RESTORE_SS | (layout->xstate.features ? UC_FP_XSTATE : 0),
+            .stack = delivery->altstack,
+            .mcontext = {.cs = USER_CS, .ss = USER_SS, .oldmask = delivery->saved_mask, .fpstate = fpstate},
+            .sigmask = delivery->saved_mask,
+        },
+    };
+    memcpy(frame.uc.mcontext.general, &regs->r8, sizeof(frame.uc.mcontext.general));
+    kernel_siginfo_encode(&delivery->info, &frame.info);
+    if (fpstate) {
+        unsigned char small[4096];
+        unsigned char *image = fpstate_size <= sizeof(small) ? small : malloc(fpstate_size);
+        if (!image) return -LINUX_EFAULT;
+        memset(image, 0, fpstate_size);
+        fpstate_image(layout, regs, image);
+        int error = guest_copy_out(memory, fpstate, image, fpstate_size);
+        if (image != small) free(image);
+        if (error) return -LINUX_EFAULT;
+    }
+    if (guest_copy_out(memory, sp, &frame, sizeof(frame))) return -LINUX_EFAULT;
+    regs->rdi = (uint64_t)delivery->signal;
+    regs->rsi = sp + offsetof(RtSigFrame, info);
+    regs->rdx = sp + offsetof(RtSigFrame, uc);
+    regs->rax = 0;
+    regs->rsp = sp;
+    regs->rip = delivery->action.handler;
+    regs->rflags &= ~HANDLER_CLEARS;
+    // The handler starts with the processor's initial floating-point state.
+    if (regs->xsave) fpstate_init(regs);
+    return 0;
+}
+
+static int frame_pop(const GuestMemory *memory, const GuestSignalLayout *layout, GuestContext *regs, uint64_t *mask,
+                     LinuxStackT *altstack) {
+    uint64_t sp = regs->rsp - 8; // the handler's return popped pretcode
+    RtSigFrame frame;
+    if (guest_copy_in(memory, sp, &frame, sizeof(frame))) return -LINUX_EFAULT;
+    uint64_t flags = regs->rflags;
+    memcpy(&regs->r8, frame.uc.mcontext.general, sizeof(frame.uc.mcontext.general));
+    regs->rflags = (flags & ~FIX_EFLAGS) | (regs->rflags & FIX_EFLAGS);
+    uint64_t fpstate = frame.uc.mcontext.fpstate;
+    if (regs->xsave) {
+        // Without an fpstate the registers start over (Linux's fpu__clear_user_states).
+        if (!fpstate) fpstate_init(regs);
+        else if (fpstate_restore(memory, layout, regs, fpstate)) return -LINUX_EFAULT;
+    }
+    *mask = frame.uc.sigmask;
+    *altstack = frame.uc.stack;
+    return 0;
+}
+
+// ---- The registers in a snapshot (GuestAbi.context_encode) --------------------------------------
+//
+// Record format 1, little-endian: u32 format; the 18 general registers in GuestContext's order;
+// u64 the XSAVE components that follow; the legacy area (x87 and SSE, 512 bytes, FXSAVE's layout,
+// which every x86-64 CPU shares); then each further component in the set, in number order, in
+// its architectural size. Where a component sits in an XSAVE area is the host CPU's business
+// (CPUID 0xd, guest_cpu_x86_host_xstate), so the record leaves it out: a snapshot restores on any
+// CPU that has the components, whatever its layout.
+
+enum { CONTEXT_RECORD_FORMAT = 1, LEGACY_BYTES = GUEST_X86_XSTATE_LEGACY };
+
+// The components the record carries beyond the legacy area, with their architectural sizes:
+// AVX's upper halves, and AVX-512's opmask, upper ZMM halves and ZMM16..31.
+static const struct {
+    unsigned component;
+    uint32_t size;
+} components[] = {{2, 256}, {5, 64}, {6, 512}, {7, 1024}};
+
+// Where the engine's area keeps components[index], or 0 when it cannot.
+static uint32_t component_offset(const GuestContext *regs, unsigned index) {
+    GuestX86Xstate host;
+    guest_cpu_x86_host_xstate(&host);
+    GuestContext all = *regs;
+    all.xsave_features = ~UINT64_C(0); // whether the engine keeps it is the caller's to check
+    return engine_offset(&all, &host, components[index].component, components[index].size);
+}
+
+static void put64(unsigned char *out, uint64_t value) {
+    for (int i = 0; i < 8; ++i) out[i] = (unsigned char)(value >> (8 * i));
+}
+
+static uint64_t get64(const unsigned char *in) {
+    uint64_t value = 0;
+    for (int i = 0; i < 8; ++i) value |= (uint64_t)in[i] << (8 * i);
+    return value;
+}
+
+static size_t context_encode(const GuestContext *regs, unsigned char *out, size_t capacity) {
+    uint64_t features = 0;
+    if (regs->xsave && regs->xsave_size >= XSAVE_HEADER + XSAVE_HEADER_BYTES) {
+        memcpy(&features, regs->xsave + XSTATE_BV, sizeof(features));
+        features &= regs->xsave_features;
+    }
+    size_t size = 4 + 18 * 8 + 8 + LEGACY_BYTES;
+    for (size_t i = 0; i < sizeof(components) / sizeof(components[0]); ++i)
+        if (features & (UINT64_C(1) << components[i].component)) size += components[i].size;
+    if (size > capacity) return size;
+    unsigned char *cursor = out;
+    uint32_t format = CONTEXT_RECORD_FORMAT;
+    for (int i = 0; i < 4; ++i) *cursor++ = (unsigned char)(format >> (8 * i));
+    const uint64_t *general = &regs->r8;
+    for (int i = 0; i < 18; ++i, cursor += 8) put64(cursor, general[i]);
+    put64(cursor, features & ~(uint64_t)X87_SSE); // x87 and SSE are in the legacy area, always
+    cursor += 8;
+    if (regs->xsave) memcpy(cursor, regs->xsave, LEGACY_BYTES);
+    else memset(cursor, 0, LEGACY_BYTES);
+    cursor += LEGACY_BYTES;
+    for (size_t i = 0; i < sizeof(components) / sizeof(components[0]); ++i) {
+        if (!(features & (UINT64_C(1) << components[i].component))) continue;
+        uint32_t offset = component_offset(regs, (unsigned)i);
+        if (offset) memcpy(cursor, regs->xsave + offset, components[i].size);
+        else memset(cursor, 0, components[i].size);
+        cursor += components[i].size;
+    }
+    return size;
+}
+
+static int context_decode(GuestContext *regs, const unsigned char *in, size_t size) {
+    if (size < 4 + 18 * 8 + 8 + LEGACY_BYTES) return -LINUX_EINVAL;
+    uint32_t format = (uint32_t)in[0] | (uint32_t)in[1] << 8 | (uint32_t)in[2] << 16 | (uint32_t)in[3] << 24;
+    if (format != CONTEXT_RECORD_FORMAT) return -LINUX_EINVAL;
+    const unsigned char *cursor = in + 4;
+    uint64_t *general = &regs->r8;
+    for (int i = 0; i < 18; ++i, cursor += 8) general[i] = get64(cursor);
+    uint64_t features = get64(cursor);
+    cursor += 8;
+    if (!regs->xsave || regs->xsave_size < XSAVE_HEADER + XSAVE_HEADER_BYTES) return features ? -LINUX_ENOTSUP : 0;
+    // Components the host does not save cannot be restored: the CPU model check keeps such a
+    // snapshot from getting here.
+    if (features & ~regs->xsave_features) return -LINUX_ENOTSUP;
+    memset(regs->xsave, 0, regs->xsave_size);
+    memcpy(regs->xsave, cursor, LEGACY_BYTES);
+    cursor += LEGACY_BYTES;
+    uint64_t present = features | X87_SSE;
+    memcpy(regs->xsave + XSTATE_BV, &present, sizeof(present));
+    for (size_t i = 0; i < sizeof(components) / sizeof(components[0]); ++i) {
+        if (!(features & (UINT64_C(1) << components[i].component))) continue;
+        if ((size_t)(cursor - in) + components[i].size > size) return -LINUX_EINVAL;
+        uint32_t offset = component_offset(regs, (unsigned)i);
+        if (!offset) return -LINUX_ENOTSUP;
+        memcpy(regs->xsave + offset, cursor, components[i].size);
+        cursor += components[i].size;
+    }
+    // What XRSTOR would refuse: reserved MXCSR bits (the header is clean, it was zeroed).
+    uint32_t mxcsr;
+    memcpy(&mxcsr, regs->xsave + MXCSR, sizeof(mxcsr));
+    mxcsr &= 0xffff;
+    memcpy(regs->xsave + MXCSR, &mxcsr, sizeof(mxcsr));
+    return 0;
+}
+
+const GuestAbi guest_abi_x86_64 = {
+    .machine = GUEST_X86_64,
+    .page_size = PAGE_SIZE,
+    .min_signal_stack = LINUX_MINSIGSTKSZ,
+    .stack_pointer = stack_pointer,
+    .set_stack_pointer = set_stack_pointer,
+    .syscall_value = syscall_value,
+    .syscall_return = syscall_return,
+    .syscall_restart = syscall_restart,
+    .restart_kind = restart_kind,
+    .context_save = context_save,
+    .context_load = context_load,
+    .signal_frame_push = frame_push,
+    .signal_frame_pop = frame_pop,
+    .context_encode = context_encode,
+    .context_decode = context_decode,
+};
