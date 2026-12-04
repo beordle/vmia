@@ -1226,6 +1226,18 @@ static int64_t sys_ioctl(KernelFiles *files, const GuestMemory *memory, const ui
         unsigned flags = enable ? (unsigned)current | KOPEN_NONBLOCK : (unsigned)current & ~KOPEN_NONBLOCK;
         return set_open_flags(resource, flags);
     }
+    case KERNEL_FIOASYNC: { // O_ASYNC, as fcntl's F_SETFL sets it (nginx's channels to its workers)
+        int32_t enable;
+        if (get(memory, args[2], &enable, sizeof(enable))) return -LINUX_EFAULT;
+        int current = get_open_flags(resource);
+        if (current < 0) return current;
+        if (kernel_current && (enable != 0) != kernel_fasync_on(files->table, fd)) {
+            int error = kernel_fasync_set(kernel_current, files->table, fd, enable != 0);
+            if (error) return error;
+        }
+        unsigned flags = enable ? (unsigned)current | KOPEN_FASYNC : (unsigned)current & ~KOPEN_FASYNC;
+        return set_open_flags(resource, flags);
+    }
     }
     // The interface ioctls, which any socket answers, from the guest's network identity.
     if (kernel_net_ioctl_request(request)) {

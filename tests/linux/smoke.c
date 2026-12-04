@@ -2107,6 +2107,20 @@ static void check_async_io(void) {
     report("async-owner", fresh && owned && group && thread && missing && bad_signal,
            "F_SETOWN, F_GETOWN, F_SETOWN_EX, F_GETOWN_EX or F_SETSIG");
 
+    // ioctl FIOASYNC sets and clears O_ASYNC as F_SETFL does (nginx, on its channel socketpair).
+    int channel[2];
+    int one = 1, zero = 0;
+    int paired = socketpair(AF_UNIX, SOCK_STREAM, 0, channel) == 0;
+    report("async-fioasync",
+           paired && fcntl(channel[0], F_SETOWN, getpid()) == 0 && ioctl(channel[0], FIOASYNC, &one) == 0 &&
+               (fcntl(channel[0], F_GETFL) & O_ASYNC) && ioctl(channel[0], FIOASYNC, &zero) == 0 &&
+               !(fcntl(channel[0], F_GETFL) & O_ASYNC),
+           "ioctl FIOASYNC on a socketpair");
+    if (paired) {
+        close(channel[0]);
+        close(channel[1]);
+    }
+
     // A pipe a child writes to: its reader gets F_SETSIG's signal with the reader's descriptor.
     int on = fcntl(ends[0], F_SETOWN, getpid()) == 0 && fcntl(ends[0], F_SETSIG, SIGIO) == 0 &&
              fcntl(ends[0], F_SETFL, fcntl(ends[0], F_GETFL) | O_ASYNC) == 0 &&
