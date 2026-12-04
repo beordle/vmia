@@ -65,7 +65,7 @@
 #                pip download ziglang==0.15.2 -d "$tmp/whl" --no-deps
 #                pip install --target "$tmp/zigpkg" "$tmp"/whl/*.whl
 #   CC         host C compiler for checks A, E, X and L (default: cc)
-#   MACOS_SDK  path to a macOS SDK; when unset, check B uses the declaration stubs in
+#   MACOS_SDK  path to a macOS SDK; when unset, checks B and G use the declaration stubs in
 #              tools/macos-sdk-stubs for the few SDK headers zig does not ship
 #   WINE       wine executable for checks S, N, M and R (default: wine on PATH); WINEPREFIX as for wine
 #   VMIA_CROSSOVER_BOTTLE  CrossOver bottle name or absolute path for check U on macOS
@@ -285,7 +285,7 @@ check_B() {
     set -- "$zig" cc -target aarch64-macos -std=c11 -O2 -Wall -Wextra -Werror -I "$runtime" \
         $(runtime_cflags "$runtime" host-darwin)
     if [ -n "${MACOS_SDK:-}" ]; then
-        set -- "$@" -isysroot "$MACOS_SDK"
+        set -- "$@" -isysroot "$MACOS_SDK" -isystem "$MACOS_SDK/usr/include"
     else
         set -- "$@" -isystem "$runtime/tools/macos-sdk-stubs"
     fi
@@ -295,13 +295,18 @@ check_B() {
 check_G() {
     need_zig G || return 0
     mkdir -p "$out/G"
-    if [ -n "${MACOS_SDK:-}" ]; then sdk="-isysroot $MACOS_SDK"; else sdk="-isystem $runtime/tools/macos-sdk-stubs"; fi
+    set -- "$zig" cc -target aarch64-macos -O2 -Wall -Wextra -Werror -I "$runtime"
+    if [ -n "${MACOS_SDK:-}" ]; then
+        set -- "$@" -isysroot "$MACOS_SDK" -isystem "$MACOS_SDK/usr/include"
+    else
+        set -- "$@" -isystem "$runtime/tools/macos-sdk-stubs"
+    fi
     g_failed=
     for name in worker launcher; do
         files=$(runtime_target_sources "$runtime" "darwin-$name")
         cflags=$(runtime_target_cflags "$runtime" "darwin-$name")
         # shellcheck disable=SC2086 # word lists; paths contain no spaces
-        if ! "$zig" cc -target aarch64-macos -O2 -Wall -Wextra -Werror -I "$runtime" $cflags $sdk \
+        if ! "$@" $cflags \
                 $files -o "$out/G/$name" >"$out/G/$name.log" 2>&1; then
             sed 's/^/    /' "$out/G/$name.log" | tail -n 30
             g_failed="$g_failed $name"
