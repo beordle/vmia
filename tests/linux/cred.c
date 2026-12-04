@@ -22,6 +22,15 @@
 //                        as euid 2000
 //   cred whoami          print "uid=U euid=E suid=S gid=G egid=EG secure=A"
 //   cred unreadable FILE as a plain user, opening FILE (root's, mode 0600) fails with EACCES
+//   cred owner-cache FILE UID GID
+//                        the owner cache (runtime/core/owner.h): FILE (made) is seen with the owner
+//                        another process of the instance gives it, at once, in a record old
+//                        enough to be trusted and in one just written; then, once FILE.ready
+//                        exists, the owner UID:GID that a writer outside the instance puts in
+//                        its attribute (cred set-owner-attribute, run natively) is seen
+//   cred set-owner-attribute FILE UID GID
+//                        run natively: waits for FILE.ready, then writes the owner attribute
+//                        user.vmia.owner of FILE as UID:GID itself
 
 #define _GNU_SOURCE
 #include <errno.h>
@@ -38,6 +47,8 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
+#include <sys/xattr.h>
+#include <time.h>
 #include <unistd.h>
 
 static int failures;
@@ -261,6 +272,10 @@ static int child_eacces(const char *unused) {
     if (chmod(dir, 0755) != -1 || errno != EPERM) return 9; // not its directory
     if (chown(open_file, 1000, 1000) != -1 || errno != EPERM) return 10;
     if (unlink(open_file) != -1 || errno != EACCES) return 11;
+    // An entry that is there already: EEXIST before the directory's write permission (mkdir -p
+    // of a path through directories it cannot write, as initdb does).
+    if (mkdir(subdir, 0755) != -1 || errno != EEXIST) return 12;
+    if (mkdir(made, 0755) != -1 || errno != EACCES) return 13;
     return 0;
 }
 
@@ -457,6 +472,66 @@ static int run_chown_refused(const char *file) {
     return finish();
 }
 
+static int owner_is(const char *file, uid_t uid, gid_t gid) {
+    struct stat status;
+    return !lstat(file, &status) && status.st_uid == uid && status.st_gid == gid;
+}
+
+static void pause_ms(long ms) {
+    struct timespec delay = {ms / 1000, (ms % 1000) * 1000000};
+    nanosleep(&delay, NULL);
+}
+
+// A child process chowns `file`; the parent, whose cache knows the old owner, must see the new.
+static int chown_in_child(const char *file, uid_t uid, gid_t gid) {
+    pid_t child = fork();
+    if (!child) _exit(chown(file, uid, gid) ? 1 : 0);
+    int status = 0;
+    return child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status);
+}
+
+static int run_owner_cache(const char *file, uid_t uid, gid_t gid) {
+    int fd = open(file, O_CREAT | O_WRONLY, 0644);
+    if (fd >= 0) close(fd);
+    report("owner-cache-made", fd >= 0 && !chown(file, 100, 100), "open or chown");
+    // Older than the racy window: the next stats answer from the cache.
+    pause_ms(200);
+    report("owner-cache-old", owner_is(file, 100, 100) && owner_is(file, 100, 100), "stat");
+    report("owner-cache-child", chown_in_child(file, 200, 200) && owner_is(file, 200, 200), "child's chown not seen");
+    // A record just written (racy), changed again at once by another process.
+    report("owner-cache-racy", owner_is(file, 200, 200) && chown_in_child(file, 300, 300) && owner_is(file, 300, 300),
+           "second chown not seen");
+    pause_ms(200);
+    report("owner-cache-old-again", owner_is(file, 300, 300) && owner_is(file, 300, 300), "stat");
+    // A writer outside the instance.
+    char ready[4096];
+    snprintf(ready, sizeof(ready), "%s.ready", file);
+    fd = open(ready, O_CREAT | O_WRONLY, 0644);
+    if (fd >= 0) close(fd);
+    int seen = 0;
+    for (int tries = 0; tries < 1000 && !seen; ++tries) {
+        seen = owner_is(file, uid, gid);
+        if (!seen) pause_ms(10);
+    }
+    report("owner-cache-outside", seen, "the outside writer's owner not seen");
+    return finish();
+}
+
+// Natively: the owner attribute as core/owner.h encodes it (version 1, the host's permission bits).
+static int run_set_owner_attribute(const char *file, uint32_t uid, uint32_t gid) {
+    char ready[4096];
+    snprintf(ready, sizeof(ready), "%s.ready", file);
+    struct stat status;
+    for (int tries = 0; tries < 3000 && stat(ready, &status); ++tries) pause_ms(10);
+    unsigned char record[16] = {1};
+    for (int i = 0; i < 4; ++i) {
+        record[4 + i] = (unsigned char)(uid >> (8 * i));
+        record[8 + i] = (unsigned char)(gid >> (8 * i));
+    }
+    report("set-owner-attribute", !setxattr(file, "user.vmia.owner", record, sizeof(record), 0), "setxattr");
+    return finish();
+}
+
 static int run_whoami(void) {
     uid_t r, e, s;
     gid_t g, eg, sg;
@@ -547,6 +622,10 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "setuid-exec") && argc == 4) return run_setuid_exec(argv[2], atoi(argv[3]));
     if (!strcmp(mode, "whoami")) return run_whoami();
     if (!strcmp(mode, "unreadable") && argc == 3) return run_unreadable(argv[2]);
+    if (!strcmp(mode, "owner-cache") && argc == 5)
+        return run_owner_cache(argv[2], (uid_t)strtoul(argv[3], NULL, 10), (gid_t)strtoul(argv[4], NULL, 10));
+    if (!strcmp(mode, "set-owner-attribute") && argc == 5)
+        return run_set_owner_attribute(argv[2], (uint32_t)strtoul(argv[3], NULL, 10), (uint32_t)strtoul(argv[4], NULL, 10));
     fprintf(stderr, "usage: see tests/linux/cred.c\n");
     return 2;
 }

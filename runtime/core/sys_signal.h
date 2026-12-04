@@ -25,6 +25,7 @@ enum {
     KERNEL_SIG_DFL = 0,
     KERNEL_SIG_IGN = 1,
     KERNEL_SIGKILL = 9,
+    KERNEL_SIGSEGV = 11,
     KERNEL_SIGSTOP = 19,
 };
 

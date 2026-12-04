@@ -30,7 +30,6 @@ const KernelFsType *kernel_fs_type_at(uint32_t index) { return index < TYPE_COUN
 // ---- The table ----------------------------------------------------------------------------------
 
 void kernel_mount_space_format(KernelMountSpace *space) {
-    memset(space, 0, sizeof(*space));
     // Generation 0 is what a process that never looked has seen.
     atomic_store(&space->generation, 1);
 }

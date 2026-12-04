@@ -48,7 +48,7 @@ void kernel_procfs_set_process(KernelProcFs *fs, const char *exe_path, size_t ar
 static int64_t pid_of(const KernelProcFs *fs) { return fs->get_pid ? fs->get_pid() : 1; }
 static int64_t ppid_of(const KernelProcFs *fs) { return fs->get_ppid ? fs->get_ppid() : 0; }
 
-static int online_cpus(void) {
+int kernel_online_cpus(void) {
 #if defined(_WIN32)
     return 4;
 #else
@@ -140,7 +140,7 @@ static char *cpuinfo(const KernelProcFs *fs, size_t *length) {
     const char *features = fs->cpu_features ? fs->cpu_features
                            : aarch64        ? "fp asimd aes pmull sha1 sha2 crc32"
                                             : "fpu sse sse2 ssse3 sse4_1 sse4_2 popcnt avx";
-    for (int cpu = 0; cpu < online_cpus() && !failed; ++cpu)
+    for (int cpu = 0; cpu < kernel_online_cpus() && !failed; ++cpu)
         failed = aarch64
             ? text_append(&text, "processor\t: %d\nBogoMIPS\t: 48.00\nFeatures\t: %s\n"
                                  "CPU implementer\t: 0x41\nCPU architecture: 8\n\n", cpu, features)

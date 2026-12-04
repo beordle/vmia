@@ -1,13 +1,16 @@
 """The comparators of tests/perf/bench.py: each turns "run this guest command in this root" into a
 host command.
 
-A guest command is written with guest paths. There are four roots (workloads.py):
+A guest command is written with guest paths. There are five roots (workloads.py):
 
   bench    a minimal root of the run's own (OUT/root) holding the static programs, under /bench/run
   alpine   the benchmark rootfs (rootfs.py), with the same /bench/run copied in
   host     the host's own file system, for programs linked against the host's C library
   overlay  the bench root as the read-only lower layer of an overlay, over an upper layer made
            empty for each run (vmia's ELFRUN_ROOT_UPPER); native runs it as the bench root
+  image    the bench root, read-only and declared immutable for the run (vmia's
+           ELFRUN_ROOT_CACHE=immutable: its names and stats kept in core); native runs it as the
+           bench root
 
 Every runner gets the same small environment (ENVIRONMENT), so that what the host's shell happens
 to export does not reach one comparator and not another.
@@ -93,7 +96,7 @@ class Native(Runner):
         self.root_dirs = roots
 
     def roots(self):
-        return ('bench', 'alpine', 'host', 'overlay')
+        return ('bench', 'alpine', 'host', 'overlay', 'image')
 
     def launch(self, argv, root, cwd, env=None):
         environment = {**ENVIRONMENT, **(env or {})}
@@ -107,7 +110,7 @@ class Native(Runner):
 
 
 class Vmia(Runner):
-    """The Linux x86-64 worker (runtime/linux)."""
+    """The Linux x86-64 worker (runtime/tools/build_linux.sh)."""
     family = 'vmia'
 
     def __init__(self, worker, roots, cpu):
@@ -117,7 +120,7 @@ class Vmia(Runner):
         self.root_dirs = roots
 
     def roots(self):
-        return ('bench', 'alpine', 'host', 'overlay')
+        return ('bench', 'alpine', 'host', 'overlay', 'image')
 
     def stats_env(self):
         return {'ELFRUN_SHADOW_STATS': '1'}
@@ -129,6 +132,8 @@ class Vmia(Runner):
             upper = tempfile.mkdtemp(prefix='vmia-perf-upper-')
             environment['ELFRUN_ROOT_UPPER'] = upper
             cleanup.append(lambda: shutil.rmtree(upper, ignore_errors=True))
+        if root == 'image':
+            environment['ELFRUN_ROOT_CACHE'] = 'immutable'
         if root != 'host':
             environment['ELFRUN_ROOT'] = self.root_dirs[root]
             # The worker opens the program in the root; the guest's cwd is set by the host cwd only

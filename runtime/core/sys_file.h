@@ -5,8 +5,8 @@
 // 3b and 3c): every operation by path or on an open file, answered from KernelFiles, the file
 // systems mounted in it and the KernelFileOps of its open files.
 //
-// A host sets GuestHost.kernel_files to have core/linux.c route these calls here instead of to
-// GuestHost.operation. Arguments are as core/linux.c normalizes them (guest.h, GuestOperation).
+// A host sets GuestHost.kernel_files to have core/syscall.c route these calls here instead of to
+// GuestHost.operation. Arguments are as core/syscall.c normalizes them (guest.h, GuestOperation).
 
 #include "fs.h"
 #include "guest.h"

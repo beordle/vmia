@@ -28,6 +28,8 @@ enum {
     SIGNAL_BATCH = 64,
     // Spins before the lock's holder is checked: each yields once spinning has not been enough.
     SPINS_BEFORE_YIELD = 64,
+    // Looks a WNOHANG wait takes, yielding between them, for a zombie whose notice is going out.
+    WNOHANG_LOOKS = 100000,
     YIELDS_BEFORE_CHECK = 1024,
 };
 
@@ -50,6 +52,19 @@ typedef struct {
 static uint32_t holder_token(int32_t self) { return self > 0 ? (uint32_t)self : (uint32_t)KERNEL_PID_MAX; }
 
 static KernelPidRecord *find(KernelPidTable *records, int32_t id);
+
+// The slots that ever held a record are those below `used`, which only grows: the ones above it
+// are free, and a scan does not touch them, so that the pages of a table in fresh shared memory
+// are faulted in as records fill them (core/instance.h, "Zeroed is empty").
+static unsigned used_slots(const KernelPidTable *records) { return __atomic_load_n(&records->used, __ATOMIC_ACQUIRE); }
+
+// The slot the `index`th look for `id` reads, of `used`: from the id's own slot on, wrapping, as
+// a record is put in the first free slot from there (free_slot).
+static unsigned probe(int32_t id, unsigned index, unsigned used) {
+    unsigned home = (unsigned)id & SLOT_MASK;
+    unsigned slot = (home < used ? home : 0) + index;
+    return slot < used ? slot : slot - used;
+}
 
 // Whether the process that holds the lock is gone, as far as the host can tell.
 static int holder_gone(KernelProcessTable *table, uint32_t holder) {
@@ -100,8 +115,9 @@ static void add_hangup(Notices *notices, int32_t pgid, int cont) {
 // A record is looked for from the slot its id hashes to, so most are found at once.
 static KernelPidRecord *find(KernelPidTable *records, int32_t id) {
     if (id <= 0) return NULL;
-    for (unsigned index = 0; index < KERNEL_PID_SLOTS; ++index) {
-        KernelPidRecord *record = &records->records[((unsigned)id + index) & SLOT_MASK];
+    unsigned used = used_slots(records);
+    for (unsigned index = 0; index < used; ++index) {
+        KernelPidRecord *record = &records->records[probe(id, index, used)];
         if (record->state != KERNEL_PID_FREE && record->id == id) return record;
     }
     return NULL;
@@ -118,13 +134,14 @@ static KernelPidRecord *live_process(KernelPidTable *records, int32_t pid) {
 }
 
 #define FOR_EACH_PROCESS(table_records, record)                                                     \
-    for (KernelPidRecord *record = (table_records)->records; record < (table_records)->records + KERNEL_PID_SLOTS; \
-         ++record)                                                                                     \
+    for (KernelPidRecord *record = (table_records)->records,                                        \
+                         *record##_after_used = record + used_slots(table_records);                 \
+         record < record##_after_used; ++record)                                                    \
         if (record->state != KERNEL_PID_FREE && record->kind == KERNEL_PID_PROCESS)
 
 // Linux does not hand out an id that is still some group's or session's.
 static int in_use(KernelPidTable *records, int32_t id) {
-    for (unsigned index = 0; index < KERNEL_PID_SLOTS; ++index) {
+    for (unsigned index = 0; index < used_slots(records); ++index) {
         const KernelPidRecord *record = &records->records[index];
         if (record->state == KERNEL_PID_FREE) continue;
         if (record->id == id || (record->kind == KERNEL_PID_PROCESS && (record->pgid == id || record->sid == id)))
@@ -134,9 +151,12 @@ static int in_use(KernelPidTable *records, int32_t id) {
 }
 
 static KernelPidRecord *free_slot(KernelPidTable *records, int32_t id) {
+    unsigned used = used_slots(records);
     for (unsigned index = 0; index < KERNEL_PID_SLOTS; ++index) {
-        KernelPidRecord *record = &records->records[((unsigned)id + index) & SLOT_MASK];
-        if (record->state == KERNEL_PID_FREE) return record;
+        unsigned slot = ((unsigned)id + index) & SLOT_MASK;
+        if (slot < used && records->records[slot].state != KERNEL_PID_FREE) continue;
+        if (slot >= used) __atomic_store_n(&records->used, slot + 1, __ATOMIC_RELEASE);
+        return &records->records[slot];
     }
     return NULL;
 }
@@ -173,7 +193,6 @@ static void copy_comm(char out[KERNEL_PID_COMM], const char *name) {
 // ---- Setting up ---------------------------------------------------------------------------------
 
 void kernel_ptable_format(KernelPidTable *records) {
-    memset(records, 0, sizeof(*records));
     records->magic = KERNEL_PID_TABLE_MAGIC;
     records->version = KERNEL_PID_TABLE_VERSION;
     records->size = sizeof(*records);
@@ -356,7 +375,7 @@ int kernel_ptable_set_host(KernelProcessTable *table, int32_t id, int64_t host, 
         record->flags &= (uint8_t)~KERNEL_PID_HOST_GONE;
         // The process's other threads live in the same host process.
         if (record->kind == KERNEL_PID_PROCESS)
-            for (unsigned index = 0; index < KERNEL_PID_SLOTS; ++index) {
+            for (unsigned index = 0; index < used_slots(records); ++index) {
                 KernelPidRecord *thread = &records->records[index];
                 if (thread->state != KERNEL_PID_FREE && thread->kind == KERNEL_PID_THREAD && thread->tgid == id)
                     thread->host = host;
@@ -382,7 +401,7 @@ void kernel_ptable_remove_thread(KernelProcessTable *table, int32_t tid) {
 
 // The threads of process `pid` other than the first.
 static void remove_threads(KernelPidTable *records, int32_t pid) {
-    for (unsigned index = 0; index < KERNEL_PID_SLOTS; ++index) {
+    for (unsigned index = 0; index < used_slots(records); ++index) {
         KernelPidRecord *record = &records->records[index];
         if (record->state != KERNEL_PID_FREE && record->kind == KERNEL_PID_THREAD && record->tgid == pid)
             release(records, record);
@@ -479,14 +498,14 @@ void kernel_ptable_set_sleeping(KernelProcessTable *table, int32_t tid, uint32_t
     // thread without one (KERNEL_PID_SLOTS) looks once.
     if (*slot == KERNEL_PID_SLOTS) return;
     if (*slot > KERNEL_PID_SLOTS || __atomic_load_n(&records[*slot].id, __ATOMIC_RELAXED) != tid) {
-        unsigned index = 0;
-        for (; index < KERNEL_PID_SLOTS; ++index) {
-            const KernelPidRecord *record = &records[((unsigned)tid + index) & SLOT_MASK];
+        unsigned index = 0, used = used_slots(table->records);
+        for (; index < used; ++index) {
+            const KernelPidRecord *record = &records[probe((int32_t)tid, index, used)];
             if (__atomic_load_n(&record->id, __ATOMIC_RELAXED) == tid &&
                 __atomic_load_n(&record->state, __ATOMIC_RELAXED) != KERNEL_PID_FREE)
                 break;
         }
-        *slot = index == KERNEL_PID_SLOTS ? KERNEL_PID_SLOTS : ((unsigned)tid + index) & SLOT_MASK;
+        *slot = index == used ? KERNEL_PID_SLOTS : probe((int32_t)tid, index, used);
         if (*slot == KERNEL_PID_SLOTS) return;
     }
     atomic_store_explicit(&records[*slot].sleeping, (uint32_t)sleeping, memory_order_release);
@@ -580,12 +599,12 @@ void kernel_ptable_hangup(KernelProcessTable *table, uint32_t terminal) {
 // takes the host processes of a batch of records under it, and sends once it is released.
 static void signal_group(KernelProcessTable *table, int32_t pgid, int signal) {
     if (!table->host || !table->host->signal || pgid <= 0) return;
-    for (unsigned next = 0; next < KERNEL_PID_SLOTS;) {
+    for (unsigned next = 0; next < used_slots(table->records);) {
         // Each member's host process, and for a vfork child the host thread it runs on there.
         int64_t hosts[SIGNAL_BATCH], threads[SIGNAL_BATCH];
         unsigned count = 0;
         lock(table);
-        for (; next < KERNEL_PID_SLOTS && count < SIGNAL_BATCH; ++next) {
+        for (; next < used_slots(table->records) && count < SIGNAL_BATCH; ++next) {
             const KernelPidRecord *record = &table->records->records[next];
             if (record->state == KERNEL_PID_FREE || record->state == KERNEL_PID_ZOMBIE ||
                 record->kind != KERNEL_PID_PROCESS || record->pgid != pgid || !record->host ||
@@ -624,8 +643,9 @@ int kernel_ptable_terminal_background(KernelProcessTable *table, int32_t pid, ui
 
 // The record of process `pid`, found without the lock (a signal handler's): NULL for none.
 static KernelPidRecord *peek_process(KernelPidTable *records, int32_t pid) {
-    for (unsigned index = 0; pid > 0 && index < KERNEL_PID_SLOTS; ++index) {
-        KernelPidRecord *record = &records->records[((unsigned)pid + index) & SLOT_MASK];
+    unsigned used = used_slots(records);
+    for (unsigned index = 0; pid > 0 && index < used; ++index) {
+        KernelPidRecord *record = &records->records[probe(pid, index, used)];
         if (__atomic_load_n(&record->state, __ATOMIC_RELAXED) != KERNEL_PID_FREE &&
             __atomic_load_n(&record->id, __ATOMIC_RELAXED) == pid &&
             __atomic_load_n(&record->kind, __ATOMIC_RELAXED) == KERNEL_PID_PROCESS)
@@ -651,7 +671,7 @@ int kernel_ptable_in_foreground(const KernelProcessTable *table, int32_t pid, ui
 int kernel_ptable_foreground_vfork(const KernelProcessTable *table, int64_t host, uint32_t terminal, int64_t *threads,
                                    int max) {
     int count = 0;
-    for (unsigned index = 0; table && terminal && host && index < KERNEL_PID_SLOTS && count < max; ++index) {
+    for (unsigned index = 0; table && terminal && host && index < used_slots(table->records) && count < max; ++index) {
         const KernelPidRecord *record = &table->records->records[index];
         if (__atomic_load_n(&record->state, __ATOMIC_RELAXED) != KERNEL_PID_RUNNING ||
             __atomic_load_n(&record->kind, __ATOMIC_RELAXED) != KERNEL_PID_PROCESS ||
@@ -840,7 +860,7 @@ int kernel_ptable_list(KernelProcessTable *table, int32_t after, int threads, in
     // Ascending order: each round takes the smallest id above the last one taken.
     for (int32_t last = after; count < max;) {
         int32_t next = INT32_MAX;
-        for (unsigned index = 0; index < KERNEL_PID_SLOTS; ++index) {
+        for (unsigned index = 0; index < used_slots(table->records); ++index) {
             const KernelPidRecord *record = &table->records->records[index];
             if (record->state == KERNEL_PID_FREE || (!threads && record->kind != KERNEL_PID_PROCESS)) continue;
             if (record->id > last && record->id < next) next = record->id;
@@ -858,7 +878,7 @@ int kernel_ptable_threads(KernelProcessTable *table, int32_t pid, int32_t *ids, 
     KernelPidTable *records = table->records;
     KernelPidRecord *process = find_process(records, pid);
     if (process && max > 0) ids[count++] = pid;
-    for (unsigned index = 0; process && index < KERNEL_PID_SLOTS && count < max; ++index) {
+    for (unsigned index = 0; process && index < used_slots(records) && count < max; ++index) {
         const KernelPidRecord *record = &records->records[index];
         if (record->state == KERNEL_PID_FREE || record->kind != KERNEL_PID_THREAD || record->tgid != pid) continue;
         // In order of tid, after the first.
@@ -878,7 +898,7 @@ int kernel_ptable_view(KernelProcessTable *table, int32_t id, KernelPidView *out
     if (process) {
         *out = (KernelPidView){.task = *task, .process = *process, .program = *program_of(records, process),
                                .threads = 1, .foreground = -1};
-        for (unsigned index = 0; index < KERNEL_PID_SLOTS; ++index) {
+        for (unsigned index = 0; index < used_slots(records); ++index) {
             const KernelPidRecord *record = &records->records[index];
             if (record->state != KERNEL_PID_FREE && record->kind == KERNEL_PID_THREAD && record->tgid == process->id)
                 ++out->threads;
@@ -893,7 +913,7 @@ int kernel_ptable_view(KernelProcessTable *table, int32_t id, KernelPidView *out
 int32_t kernel_ptable_pid_of_host(const KernelProcessTable *table, int64_t host) {
     if (!table || !host) return 0;
     int32_t found = 0;
-    for (unsigned index = 0; index < KERNEL_PID_SLOTS; ++index) {
+    for (unsigned index = 0; index < used_slots(table->records); ++index) {
         const KernelPidRecord *record = &table->records->records[index];
         if (__atomic_load_n(&record->kind, __ATOMIC_RELAXED) != KERNEL_PID_PROCESS ||
             __atomic_load_n(&record->state, __ATOMIC_RELAXED) == KERNEL_PID_FREE ||
@@ -928,7 +948,7 @@ static int robust_selected(const KernelPidRecord *record, int32_t pid, int64_t h
 void kernel_ptable_take_robust_lists(KernelProcessTable *table, int32_t pid, int64_t host,
                                      void (*each)(void *context, int32_t tid, uint64_t head), void *context) {
     if (!table || (pid <= 0 && !host)) return;
-    for (unsigned index = 0; index < KERNEL_PID_SLOTS; ++index) {
+    for (unsigned index = 0; index < used_slots(table->records); ++index) {
         KernelPidRecord *record = &table->records->records[index];
         if (!robust_selected(record, pid, host)) continue;
         int32_t tid = __atomic_load_n(&record->id, __ATOMIC_RELAXED);
@@ -939,7 +959,7 @@ void kernel_ptable_take_robust_lists(KernelProcessTable *table, int32_t pid, int
 
 int kernel_ptable_host_has_robust_lists(const KernelProcessTable *table, int64_t host) {
     if (!table || !host) return 0;
-    for (unsigned index = 0; index < KERNEL_PID_SLOTS; ++index) {
+    for (unsigned index = 0; index < used_slots(table->records); ++index) {
         const KernelPidRecord *record = &table->records->records[index];
         if (robust_selected(record, 0, host) && __atomic_load_n(&record->robust_list, __ATOMIC_ACQUIRE)) return 1;
     }
@@ -1046,11 +1066,13 @@ static void report(const KernelPidRecord *child, int32_t status, KernelWaitResul
                               .system_ns = child->system_ns};
 }
 
-// One look; also hands out the caller's event counter and its value before the look.
+// One look; also hands out the caller's event counter and its value before the look, and whether
+// a zombie it selects is not ready only because its notice is still going out (`*in_flight`).
 static int32_t look(KernelProcessTable *table, int32_t caller_id, int32_t pid, int options, KernelWaitResult *out,
-                    _Atomic uint32_t **events, uint32_t *seen) {
+                    _Atomic uint32_t **events, uint32_t *seen, int *in_flight) {
     KernelPidTable *records = table->records;
     int32_t result = -LINUX_ECHILD;
+    if (in_flight) *in_flight = 0;
     lock(table);
     KernelPidRecord *caller = find_process(records, caller_id);
     if (caller) {
@@ -1061,6 +1083,9 @@ static int32_t look(KernelProcessTable *table, int32_t caller_id, int32_t pid, i
     FOR_EACH_PROCESS(records, child) {
         if (!caller || child->parent != caller_id || !selected(caller, child, pid, options)) continue;
         result = 0;
+        if (child->state == KERNEL_PID_ZOMBIE && (options & KERNEL_WEXITED) &&
+            (child->flags & KERNEL_PID_NOTICE_PENDING) && in_flight)
+            *in_flight = 1;
         if (child->state == KERNEL_PID_ZOMBIE && (options & KERNEL_WEXITED) &&
             !(child->flags & KERNEL_PID_NOTICE_PENDING)) {
             report(child, child->status, out);
@@ -1084,19 +1109,29 @@ static int32_t look(KernelProcessTable *table, int32_t caller_id, int32_t pid, i
 
 int32_t kernel_ptable_wait_once(KernelProcessTable *table, int32_t caller, int32_t pid, int options,
                                 KernelWaitResult *out, uint32_t *events) {
-    return look(table, caller, pid, options, out, NULL, events);
+    return look(table, caller, pid, options, out, NULL, events, NULL);
 }
 
 int32_t kernel_ptable_wait(KernelProcessTable *table, struct KernelTask *task, int32_t caller, int32_t pid,
                            int options, KernelWaitResult *out) {
-    for (;;) {
+    for (unsigned looks = 0;; ++looks) {
         _Atomic uint32_t *events = NULL;
         uint32_t seen = 0;
+        int in_flight;
         if (table->host && table->host->collect) table->host->collect(table->context);
-        int32_t result = look(table, caller, pid, options, out, &events, &seen);
+        int32_t result = look(table, caller, pid, options, out, &events, &seen, &in_flight);
         // What the child's change sent this process is out of the host's hands before the wait
         // returns: it went out before the child could be found (deliver).
         if (result > 0 && table->host && table->host->receive) table->host->receive(table->context);
+        // A zombie whose SIGCHLD may already have reached this process is waitable as soon as its
+        // ender finishes delivering: a WNOHANG wait waits for that rather than answer 0, which a
+        // shell that reaps from its SIGCHLD handler (busybox ash) takes as "none ended" and then
+        // sleeps in sigsuspend for a signal that has already come. Its ender being gone is
+        // handled by collect (kernel_ptable_host_exited).
+        if (!result && in_flight && (options & KERNEL_WNOHANG) && looks < WNOHANG_LOOKS) {
+            if (table->host && table->host->yield) table->host->yield();
+            continue;
+        }
         if (result || (options & KERNEL_WNOHANG)) return result;
         if (!table->host || !table->host->wait) return -LINUX_ECHILD; // nothing to sleep on
         int error = table->host->wait(table->context, task, events, seen);

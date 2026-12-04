@@ -9,7 +9,6 @@
 #include "sys_cred.h"
 #include "waiter.h"
 
-#include <string.h>
 
 enum {
     SIGIO_ = 29,
@@ -62,7 +61,6 @@ static struct {
 } mine;
 
 void kernel_lease_format(KernelLeaseTable *table) {
-    memset(table, 0, sizeof(*table));
     table->break_time = KERNEL_LEASE_BREAK_TIME;
 }
 

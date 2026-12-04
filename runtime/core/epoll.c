@@ -435,7 +435,13 @@ typedef struct EpollWatch {
     int initial_edge;
     uint64_t seen_gen_rd;
     uint64_t seen_gen_wr;
+    // Edge-triggered: the events last reported that have stayed ready since (a bit leaves when
+    // its event is no longer ready, so that its next readiness is an edge again).
     uint32_t last_delivered_mask;
+    // Edge-triggered: the events that were ready but not reported (no edge) when the wait last
+    // looked. A host wait for them would return at once, since the host's readiness is level.
+    uint32_t suppressed_mask;
+    int exclusive; // added with EPOLLEXCLUSIVE, which no EPOLL_CTL_MOD may change
 } EpollWatch;
 
 struct KernelEpoll {
@@ -560,10 +566,17 @@ static int can_watch_resource(KernelEpollRegistry *reg, GuestFdResource res) {
     return -LINUX_EPERM;
 }
 
-static void snapshot_edge_gens(GuestFdResource res, uint64_t *gen_rd, uint64_t *gen_wr) {
+// The generations an edge-triggered watch compares: a kernel object's wait queues count its
+// changes; a host file counts the reads and writes that found it not ready
+// (guest_file_note_drained), after which its next readiness is an edge.
+static void snapshot_edge_gens(const GuestFileDescription *file, uint64_t *gen_rd, uint64_t *gen_wr) {
+    GuestFdResource res = *guest_file_resource(file);
     *gen_rd = 0;
     *gen_wr = 0;
-    if (res.kind == GUEST_FILE_KERNEL && res.ops && res.ops->wait_queue) {
+    if (res.kind != GUEST_FILE_KERNEL) {
+        *gen_rd = guest_file_drained(file, 0);
+        *gen_wr = guest_file_drained(file, 1);
+    } else if (res.ops && res.ops->wait_queue) {
         KernelWaiterQueue *rd = res.ops->wait_queue(res.metadata, 0);
         KernelWaiterQueue *wr = res.ops->wait_queue(res.metadata, 1);
         if (rd) *gen_rd = kernel_wq_gen(rd, 0);
@@ -599,9 +612,28 @@ int64_t kernel_epoll_ctl(KernelEpollRegistry *reg, int epfd, int op, int fd, Gue
     if (op == GUEST_EVENT_ADD && *link) return -LINUX_EEXIST;
     if (op == GUEST_EVENT_MOD && !*link) return -LINUX_ENOENT;
 
+    // EPOLLPRI, the RDNORM/RDBAND/WRNORM/WRBAND/MSG bits, EPOLLWAKEUP and EPOLLEXCLUSIVE are
+    // accepted as Linux accepts them. EPOLLEXCLUSIVE (nginx's listening sockets) only keeps a
+    // wakeup from reaching every waiter, so every waiter is woken here; EPOLLWAKEUP needs no
+    // suspend to hold off.
+    enum {
+        PRI = 0x002, NORM_BAND_MSG = 0x040 | 0x080 | 0x100 | 0x200 | 0x400,
+        WAKEUP = 1u << 29, EXCLUSIVE = 1u << 28,
+    };
     uint32_t allowed = GUEST_EVENT_IN | GUEST_EVENT_OUT | GUEST_EVENT_ERR | GUEST_EVENT_HUP |
-                       GUEST_EVENT_RDHUP | GUEST_EVENT_EDGE | GUEST_EVENT_ONESHOT;
+                       GUEST_EVENT_RDHUP | GUEST_EVENT_EDGE | GUEST_EVENT_ONESHOT | PRI | NORM_BAND_MSG |
+                       WAKEUP | EXCLUSIVE;
     if (event.flags & ~allowed) return -LINUX_EINVAL;
+    if (event.flags & EXCLUSIVE) {
+        uint32_t exclusive_ok = GUEST_EVENT_IN | GUEST_EVENT_OUT | 0x040 | 0x080 | 0x100 | 0x200 |
+                                GUEST_EVENT_ERR | GUEST_EVENT_HUP | WAKEUP | GUEST_EVENT_EDGE | EXCLUSIVE;
+        if (op == GUEST_EVENT_MOD || (event.flags & ~exclusive_ok) ||
+            (target_res.kind == GUEST_FILE_KERNEL && target_res.ops == &epoll_ops))
+            return -LINUX_EINVAL;
+    }
+    if (op == GUEST_EVENT_MOD && (*link)->exclusive) return -LINUX_EINVAL;
+    int exclusive = (event.flags & EXCLUSIVE) != 0;
+    event.flags &= ~(uint32_t)(WAKEUP | EXCLUSIVE);
 
     int ok = can_watch_resource(reg, target_res);
     if (ok < 0) return ok;
@@ -612,6 +644,7 @@ int64_t kernel_epoll_ctl(KernelEpollRegistry *reg, int epfd, int op, int fd, Gue
         if (!w) return -LINUX_ENOMEM;
         w->file = target_file;
         w->fd = fd;
+        w->exclusive = exclusive;
         w->next = ep->watches;
         ep->watches = w;
         ++ep->watch_count;
@@ -622,7 +655,7 @@ int64_t kernel_epoll_ctl(KernelEpollRegistry *reg, int epfd, int op, int fd, Gue
     w->armed = 1;
     w->initial_edge = 1;
     w->last_delivered_mask = 0;
-    snapshot_edge_gens(target_res, &w->seen_gen_rd, &w->seen_gen_wr);
+    snapshot_edge_gens(target_file, &w->seen_gen_rd, &w->seen_gen_wr);
     kernel_wq_notify(&ep->ctrl_wq, GUEST_EVENT_IN);
     return 0;
 }
@@ -754,11 +787,37 @@ static void hold_native(KernelEpollRegistry *reg, int fd, GuestFdResource res, u
 }
 
 #ifndef _WIN32
+// The references a sleeping epoll_wait or poll holds (its descriptions in `subs`, and the epoll's
+// own), listed while its thread sleeps without the process's locks: a host fork in that time
+// copies them into the child, where the thread that would give them back does not run
+// (kernel_epoll_forked). The list changes only under the process's locks, which the fork holds.
+typedef struct SleepHolds {
+    struct SleepHolds *next;
+    SubscribedWaiter *subs;
+    size_t count;
+    GuestFileDescription *ep;
+} SleepHolds;
+
+static SleepHolds *sleeping_holds;
+
+void kernel_epoll_forked(void) {
+    for (SleepHolds *holds = sleeping_holds; holds; holds = holds->next) {
+        for (size_t i = 0; i < holds->count; ++i)
+            if (holds->subs[i].ref) guest_file_release(holds->subs[i].ref);
+        if (holds->ep) guest_file_release(holds->ep);
+    }
+    sleeping_holds = NULL;
+}
+
 // The sleep of epoll_wait and poll, with the process locks dropped: on `blocker` until
 // `deadline_ns`, and on the host resources in `natives` through KernelHostPollOps.wait_native.
-// Without it, `has_native` (host resources are watched) caps the sleep at 5 ms.
+// Without it, `has_native` (host resources are watched) caps the sleep at 5 ms. `subs` and `ep`
+// are the references the sleep holds (SleepHolds).
 static void sleep_on(KernelEpollRegistry *reg, KernelThreadBlocker *blocker, const KernelHostWait *natives,
-                     size_t nnatives, int has_native, int64_t deadline_ns) {
+                     size_t nnatives, int has_native, int64_t deadline_ns, SubscribedWaiter *subs, size_t nsubs,
+                     GuestFileDescription *ep) {
+    SleepHolds holds = {sleeping_holds, subs, nsubs, ep};
+    sleeping_holds = &holds;
     if (reg->hooks.unlock_before_sleep) reg->hooks.unlock_before_sleep(reg->hooks.ctx);
     if (nnatives) {
         reg->host_poll.wait_native(natives, nnatives, blocker, deadline_ns);
@@ -770,8 +829,31 @@ static void sleep_on(KernelEpollRegistry *reg, KernelThreadBlocker *blocker, con
         kernel_blocker_wait_interruptible(blocker, deadline_ns);
     }
     if (reg->hooks.lock_after_sleep) reg->hooks.lock_after_sleep(reg->hooks.ctx);
+    for (SleepHolds **link = &sleeping_holds; *link; link = &(*link)->next)
+        if (*link == &holds) {
+            *link = holds.next;
+            break;
+        }
 }
 #endif
+
+// How long an epoll wait sleeps on host resources whose ready events it left out (edge_wait_events)
+// before it looks at them again.
+#define EDGE_RECHECK_NS 5000000LL
+
+// The events a wait asks the host for on watch `w`: its interest, without the edge-triggered
+// events that are ready but already reported (EpollWatch.suppressed_mask), which the host's level
+// readiness would return at once for. Sets *suppressed_host when it leaves any out of a host
+// resource's wait; kernel objects wake their waiters on every change and need nothing left out.
+static uint32_t edge_wait_events(const EpollWatch *w, GuestFdResource res, int *suppressed_host) {
+    uint32_t events = w->event.flags;
+    if (!w->suppressed_mask || res.kind == GUEST_FILE_KERNEL) return events;
+    *suppressed_host = 1;
+    // The host reports a hang-up or an error whatever it is asked for.
+    if (w->suppressed_mask & (GUEST_EVENT_HUP | GUEST_EVENT_ERR)) return 0;
+    events &= ~w->suppressed_mask;
+    return (events & (GUEST_EVENT_IN | GUEST_EVENT_OUT | GUEST_EVENT_RDHUP)) ? events : 0;
+}
 
 int64_t kernel_epoll_wait(KernelEpollRegistry *reg, int epfd, GuestFdEvent *events,
                           size_t capacity, int timeout_ms) {
@@ -804,11 +886,15 @@ int64_t kernel_epoll_wait(KernelEpollRegistry *reg, int epfd, GuestFdEvent *even
             uint32_t raw_mask = poll_resource_now(reg, res, w->event.flags);
             uint32_t matched = raw_mask & (w->event.flags | GUEST_EVENT_ERR | GUEST_EVENT_HUP);
 
+            w->suppressed_mask = 0;
             if (w->event.flags & GUEST_EVENT_EDGE) {
                 uint64_t g_rd = 0, g_wr = 0;
-                snapshot_edge_gens(res, &g_rd, &g_wr);
+                snapshot_edge_gens(w->file, &g_rd, &g_wr);
+                // An event reported before that is not ready now has ended: when it is ready
+                // again, that is an edge (a socket that was drained to EAGAIN and is readable
+                // again), also while another event of the file stayed ready (writable).
+                w->last_delivered_mask &= matched;
                 if (!matched) {
-                    w->last_delivered_mask = 0;
                     w->seen_gen_rd = g_rd;
                     w->seen_gen_wr = g_wr;
                 } else {
@@ -818,8 +904,10 @@ int64_t kernel_epoll_wait(KernelEpollRegistry *reg, int epfd, GuestFdEvent *even
                                (want_rd && g_rd != w->seen_gen_rd) ||
                                (want_wr && g_wr != w->seen_gen_wr) ||
                                (matched & ~w->last_delivered_mask) != 0;
-                    if (!edge) matched = 0;
-                    else if (count < capacity) {
+                    if (!edge) {
+                        w->suppressed_mask = matched;
+                        matched = 0;
+                    } else if (count < capacity) {
                         w->initial_edge = 0;
                         w->seen_gen_rd = g_rd;
                         w->seen_gen_wr = g_wr;
@@ -886,10 +974,12 @@ int64_t kernel_epoll_wait(KernelEpollRegistry *reg, int epfd, GuestFdEvent *even
         ++nsubs;
 
         int any_ready_after_sub = 0;
+        int suppressed_host = 0;
         for (EpollWatch *w = ep->watches; w; w = w->next) {
             if (!w->armed) continue;
             GuestFdResource res = *guest_file_resource(w->file);
-            hold_native(reg, w->fd, res, w->event.flags, subs, &nsubs, natives, &nnatives);
+            uint32_t wait_events = edge_wait_events(w, res, &suppressed_host);
+            if (wait_events) hold_native(reg, w->fd, res, wait_events, subs, &nsubs, natives, &nnatives);
             if (res.kind == GUEST_FILE_KERNEL && res.ops && res.ops->wait_queue) {
                 KernelWaiterQueue *q_rd = res.ops->wait_queue(res.metadata, 0);
                 KernelWaiterQueue *q_wr = res.ops->wait_queue(res.metadata, 1);
@@ -912,8 +1002,27 @@ int64_t kernel_epoll_wait(KernelEpollRegistry *reg, int epfd, GuestFdEvent *even
                     uint32_t m = res.ops->poll_mask(res.metadata) &
                                  (w->event.flags | GUEST_EVENT_ERR | GUEST_EVENT_HUP);
                     if (m && !(w->event.flags & GUEST_EVENT_EDGE)) any_ready_after_sub = 1;
+                    // Edge-triggered: an edge that came between the look above and the
+                    // subscription woke nobody, and would be lost until the next one.
+                    if (m && (w->event.flags & GUEST_EVENT_EDGE)) {
+                        uint64_t g_rd = 0, g_wr = 0;
+                        snapshot_edge_gens(w->file, &g_rd, &g_wr);
+                        int want_rd = (m & (GUEST_EVENT_IN | GUEST_EVENT_HUP | GUEST_EVENT_RDHUP | GUEST_EVENT_ERR)) != 0;
+                        int want_wr = (m & (GUEST_EVENT_OUT | GUEST_EVENT_ERR)) != 0;
+                        if ((want_rd && g_rd != w->seen_gen_rd) || (want_wr && g_wr != w->seen_gen_wr) ||
+                            (m & ~w->last_delivered_mask))
+                            any_ready_after_sub = 1;
+                    }
                 }
             }
+        }
+
+        // A host resource whose ready events were left out of the wait: the end of their readiness
+        // (the guest drains a socket to EAGAIN) is not seen by the host wait, and their next
+        // readiness is an edge, so the wait looks again after a short sleep.
+        if (suppressed_host) {
+            int64_t cap = kernel_clock_monotonic_ns() + EDGE_RECHECK_NS;
+            if (effective_deadline_ns < 0 || cap < effective_deadline_ns) effective_deadline_ns = cap;
         }
 
         if (any_ready_after_sub) {
@@ -934,11 +1043,12 @@ int64_t kernel_epoll_wait(KernelEpollRegistry *reg, int epfd, GuestFdEvent *even
                 for (EpollWatch *w = ep->watches; w && k < total_pfds; w = w->next) {
                     if (!w->armed) continue;
                     uintptr_t sock = 0;
-                    if (reg->host_poll.is_host_socket(*guest_file_resource(w->file), &sock)) {
+                    GuestFdResource res = *guest_file_resource(w->file);
+                    uint32_t wait_events = edge_wait_events(w, res, &suppressed_host);
+                    if (wait_events && reg->host_poll.is_host_socket(res, &sock)) {
                         pfds[k++] = (WSAPOLLFD){
                             .fd = (SOCKET)sock,
-                            .events = linux_to_wsapoll_events(
-                                guest_socket_wait_events(*guest_file_resource(w->file), w->event.flags)),
+                            .events = linux_to_wsapoll_events(guest_socket_wait_events(res, wait_events)),
                             .revents = 0,
                         };
                     }
@@ -973,7 +1083,8 @@ int64_t kernel_epoll_wait(KernelEpollRegistry *reg, int epfd, GuestFdEvent *even
             if (reg->hooks.lock_after_sleep) reg->hooks.lock_after_sleep(reg->hooks.ctx);
         }
 #else
-        sleep_on(reg, &blocker, natives, nnatives, has_other_native || host_sock_count > 0, effective_deadline_ns);
+        sleep_on(reg, &blocker, natives, nnatives, has_other_native || host_sock_count > 0, effective_deadline_ns,
+                 subs, nsubs, ep_ref);
 #endif
 
         unsubscribe_all(subs, nsubs);
@@ -1141,7 +1252,8 @@ int64_t kernel_poll_fds(KernelEpollRegistry *reg, GuestPollFd *fds, size_t count
             if (reg->hooks.lock_after_sleep) reg->hooks.lock_after_sleep(reg->hooks.ctx);
         }
 #else
-        sleep_on(reg, &blocker, natives, nnatives, has_other_native || host_sock_count > 0, effective_deadline_ns);
+        sleep_on(reg, &blocker, natives, nnatives, has_other_native || host_sock_count > 0, effective_deadline_ns,
+                 subs, nsubs, NULL);
 #endif
 
         unsubscribe_all(subs, nsubs);

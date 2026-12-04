@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds the Linux x86-64 worker (runtime/linux/) and runs guest programs with it.
+# Builds the Linux x86-64 worker (runtime/tools/build_linux.sh) and runs guest programs with it.
 #
 #   sh tests/linux/run.sh [OUT_DIR]
 #
@@ -38,7 +38,7 @@ if [ -n "$part" ]; then
         if [ -f "$file" ]; then ln -sf "$file" "$out/${file##*/}"; fi
     done
 else
-sh "$runtime/linux/build.sh" "$out"
+sh "$runtime/tools/build_linux.sh" "$out"
 # Two link forms of the same program: a fixed-address executable and a static PIE.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/smoke.c" -o "$out/smoke"
 "$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$here/smoke.c" -o "$out/smoke_pie"
@@ -73,25 +73,28 @@ sh "$runtime/linux/build.sh" "$out"
 "${CC:-cc}" -O1 -pthread "$here/snapshot.c" -o "$out/snapshot_dynamic"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/fuse.c" -o "$out/fuse"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/unix.c" -o "$out/unix"
+# Objects that Linux shares between processes (runtime/refactor/21-object-scope.md).
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/scope.c" -o "$out/scope"
 # Code that changes as it runs, as a JIT compiler's.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/jit.c" -o "$out/jit"
-# The instance broker in real host processes, against core/ and the broker alone.
+# The instance broker and the worker's system call filter (host/linux/syscall_filter.h) in real host
+# processes, against core/ and the Linux host layer (sources.txt, linux-host-tests).
 . "$runtime/tools/sources.sh"
 . "$runtime/tools/objects.sh"
 objects_init "$runtime"
-broker_sources="$(runtime_sources "$runtime" core host-linux abi-x86_64) $runtime/linux/broker.c $runtime/linux/host_process.c $runtime/linux/syscall_filter.c $here/broker.c"
+host_sources=$(runtime_target_sources "$runtime" linux-host-tests)
 # shellcheck disable=SC2046,SC2086 # one path or flag per word; paths contain no spaces
-if ! objects=$(objects_compile "$out/broker-obj" "${CC:-cc}" -std=c11 -D_GNU_SOURCE -O1 -Wall -Wextra -Werror -I "$runtime" \
-        $(runtime_cflags "$runtime" core host-linux abi-x86_64) -- $broker_sources); then
+if ! objects_compile "$out/broker-obj" "${CC:-cc}" -std=c11 -D_GNU_SOURCE -O1 -Wall -Wextra -Werror -I "$runtime" \
+        $(runtime_target_cflags "$runtime" linux-host-tests) -- $host_sources "$here/broker.c" "$here/syscall_filter.c" >/dev/null; then
     # shellcheck disable=SC2086
-    objects_failed "$out/broker-obj" $broker_sources
+    objects_failed "$out/broker-obj" $host_sources "$here/broker.c" "$here/syscall_filter.c"
     exit 1
 fi
-# shellcheck disable=SC2086
-"${CC:-cc}" $objects -lpthread -o "$out/broker"
-# The worker's system call filter (linux/syscall_filter.h) in a host process.
-"${CC:-cc}" -std=c11 -D_GNU_SOURCE -O1 -Wall -Wextra -Werror -I "$runtime" "$runtime/linux/syscall_filter.c" \
-    "$here/syscall_filter.c" -lpthread -o "$out/syscall_filter"
+objects=$(for source in $host_sources; do objects_name "$out/broker-obj" "$source"; done)
+for test in broker syscall_filter; do
+    # shellcheck disable=SC2086
+    "${CC:-cc}" "$(objects_name "$out/broker-obj" "$here/$test.c")" $objects -lpthread -o "$out/$test"
+done
 fi
 worker=$built/elfrun-linux
 
@@ -165,7 +168,7 @@ for program in smoke smoke_pie smoke_dynamic; do
 done
 expect spawn-host 0 "$out/spawn"
 
-# The engine (runtime/linux/engine.h) runs the programs.
+# The engine (runtime/host/linux/engine.h) runs the programs.
 for program in smoke smoke_pie smoke_dynamic; do
     test_name=shadow-$program
     # The broker checks import a sibling's descriptor through the worker's test-only ioctls.
@@ -188,6 +191,22 @@ expect shm-host 0 "$out/shm"
 expect "shadow-shm" 0 "$worker" "$out/shm"
 expect_line "shadow-shm" stdout PASSED
 
+# Objects that Linux shares between processes (runtime/refactor/21-object-scope.md): each check
+# holds on the host kernel; with the worker, the checks that fail must be the known gaps
+# (scope_expected_failures.txt), which stay visible there.
+expect scope-host 0 "$out/scope"
+if selected shadow-scope; then
+    . "$here/known_failures.sh"
+    status=0
+    timeout 300 "$worker" "$out/scope" >"$out/shadow-scope.out" 2>"$out/shadow-scope.err" </dev/null || status=$?
+    if known_failures "$out/shadow-scope.out" "$here/scope_expected_failures.txt" shadow-scope; then
+        passed=$((passed + 1))
+        printf 'shadow-scope: ok (status %s, the known gaps)\n' "$status"
+    else
+        failed="$failed shadow-scope"
+    fi
+fi
+
 # A library the program loads with dlopen.
 expect shadow-dlopen 0 "$worker" "$out/dlopen" "$out/libdlopen.so"
 expect_line shadow-dlopen stdout 'value 2'
@@ -207,6 +226,13 @@ expect "shadow-jit-kicks" 0 "$worker" "$out/jit" kicks
 expect_line "shadow-jit-kicks" stdout 'ok kicks 20000'
 expect "shadow-jit-smc" 0 "$worker" "$out/jit" smc
 expect_line "shadow-jit-smc" stdout 'ok smc 20000'
+# Jumps the engine links and unlinks while other threads run them (each rel32 changes whole),
+# and writes into a page the engine watches only while it translates the code before it (a write
+# that faulted meanwhile is retried). Each failed within a second on several CPUs before.
+expect "shadow-jit-relink" 0 timeout 120 "$worker" "$out/jit" relink
+expect_line "shadow-jit-relink" stdout 'ok relink 20000'
+expect "shadow-jit-neighbour" 0 timeout 120 "$worker" "$out/jit" neighbour
+expect_line "shadow-jit-neighbour" stdout 'ok neighbour 20000'
 
 # The host's own programs, through its dynamic linker.
 expect "shadow-host-echo" 0 "$worker" /bin/echo dynamic echo
@@ -274,7 +300,7 @@ expect_line stop-stress-host stdout PASSED
 expect "shadow-stop-stress" 0 timeout 120 "$worker" "$out/stop_stress"
 expect_line "shadow-stop-stress" stdout PASSED
 
-# The worker's system call filter (linux/syscall_filter.h): 32-bit and x32 system calls end the
+# The worker's system call filter (host/linux/syscall_filter.h): 32-bit and x32 system calls end the
 # process. Every process of the instance has it, the broker too, unless ELFRUN_UNSAFE_NO_SECCOMP=1.
 expect syscall-filter 0 "$out/syscall_filter"
 expect_line syscall-filter stdout PASSED
@@ -361,6 +387,63 @@ expect "shadow-overlay-layers" 0 sh -c 'cd "$1" && test "$(cat lower/etc/issue)"
     test -f lower/opt/deep/f && test -f upper/usr/lib/f && test -f upper/opt/deep/new && test -e upper/opt/.wh.g' \
     sh "$layers"
 
+# An immutable root (ELFRUN_ROOT_CACHE=immutable, core/fs/indexfs.h): the same lower layer with
+# links and a FIFO, read-only, its names and stats from memory. Every entry looks as it does without
+# the index; below an overlay the overlay's checks pass; and a file the host changes all the same
+# no longer opens (ESTALE).
+immutable=$out/immutable-shadow
+rm -rf "$immutable"
+mkdir -p "$immutable/upper"
+"$out/smoke" overlay-lower "$immutable/lower"
+cp "$out/smoke" "$immutable/lower/bin/smoke"
+ln -s ls "$immutable/lower/bin/sh"
+ln -s /usr/lib "$immutable/lower/etc/lib"
+ln -s missing "$immutable/lower/etc/dangling"
+mkfifo "$immutable/lower/etc/fifo"
+expect "shadow-immutable" 0 env ELFRUN_ROOT=$immutable/lower ELFRUN_ROOT_CACHE=immutable "$worker" /bin/smoke immutable
+expect_line "shadow-immutable" stdout PASSED
+# The walk compares every entry's lstat, link target, stat through it and listing (smoke statwalk)
+# with the index and without it (trust), on this tree and on a copy of the test rootfs.
+roots=layer
+if [ -n "${ELFRUN_TEST_ROOTFS:-}" ] && selected shadow-immutable-walk-rootfs; then
+    rm -rf "$immutable/rootfs"
+    cp -a "$ELFRUN_TEST_ROOTFS" "$immutable/rootfs"
+    cp "$out/smoke" "$immutable/rootfs/bin/smoke"
+    roots="layer rootfs"
+fi
+for tag in $roots; do
+    root=$immutable/lower
+    [ "$tag" = rootfs ] && root=$immutable/rootfs
+    for cache in immutable trust; do
+        expect "shadow-immutable-walk-$tag-$cache" 0 env ELFRUN_ROOT=$root ELFRUN_ROOT_CACHE=$cache "$worker" \
+            /bin/smoke statwalk /
+    done
+    expect "shadow-immutable-walk-$tag" 0 cmp "$out/shadow-immutable-walk-$tag-immutable.out" \
+        "$out/shadow-immutable-walk-$tag-trust.out"
+done
+rm -rf "$immutable/rootfs"
+rm -rf "$immutable/overlay-lower"
+"$out/smoke" overlay-lower "$immutable/overlay-lower"
+cp "$out/smoke" "$immutable/overlay-lower/bin/smoke"
+expect "shadow-immutable-overlay" 0 env ELFRUN_ROOT=$immutable/overlay-lower ELFRUN_ROOT_CACHE=immutable \
+    ELFRUN_ROOT_UPPER=$immutable/upper "$worker" /bin/smoke overlay
+expect_line "shadow-immutable-overlay" stdout PASSED
+if selected "shadow-immutable-changed"; then
+    rm -rf "$immutable/upper"
+    mkdir -p "$immutable/upper"
+    (for _ in $(seq 1000); do
+        if [ -e "$immutable/upper/ready" ]; then echo changed >>"$immutable/lower/etc/issue"; break; fi
+        sleep 0.01
+    done) &
+    changer=$!
+    expect "shadow-immutable-changed" 0 env ELFRUN_ROOT=$immutable/lower ELFRUN_ROOT_CACHE=immutable \
+        ELFRUN_ROOT_UPPER=$immutable/upper "$worker" /bin/smoke immutable-changed
+    expect_line "shadow-immutable-changed" stdout PASSED
+    expect_line "shadow-immutable-changed" stderr \
+        'vmia: /etc/issue changed in a layer declared immutable; refusing it (ESTALE)'
+    wait "$changer" || true
+fi
+
 # Credentials (runtime/refactor/15-credentials.md). The expectations are Linux's: as root, the host
 # kernel checks them first.
 # The checks switch to other users, who must be able to reach their directories: where a directory
@@ -413,6 +496,13 @@ if selected shadow-cred-root; then
     chmod 600 "$dir/secret"
     expect "shadow-cred-unreadable" 0 cred unreadable "$dir/secret"
     expect "shadow-cred-unreadable-user" 0 cred ELFRUN_USER=1000 unreadable "$dir/secret"
+    # The owner cache (runtime/core/owner.h): another process's chown and an outside writer's
+    # attribute are seen at once.
+    "$out/cred" set-owner-attribute "$dir/cached" 4321 8765 >"$dir/attribute.log" 2>&1 &
+    writer=$!
+    expect "shadow-cred-owner-cache" 0 cred owner-cache "$dir/cached" 4321 8765
+    expect_line "shadow-cred-owner-cache" stdout PASSED
+    wait "$writer" || expect "shadow-cred-owner-attribute" 0 cat "$dir/attribute.log" /nonexistent
     # A host file system that cannot record owners refuses a chown that would change one.
     expect "shadow-cred-chown-refused" 0 cred ELFRUN_TEST_HOOKS=owner-unsupported chown-refused "$dir/refused"
     # Set-ID bits count only with ELFRUN_ALLOW_SETUID, and then not under no_new_privs.

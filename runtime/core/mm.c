@@ -1,6 +1,7 @@
 #include "mm.h"
 #include "errno_map.h"
 #include "exec_hooks.h"
+#include "object.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -10,7 +11,8 @@ enum {
     PROT_MASK = 7,
     MAP_SHARED = 0x01, MAP_PRIVATE = 0x02, MAP_SHARED_VALIDATE = 0x03, MAP_TYPE = 0x0f,
     MAP_FIXED = 0x10, MAP_ANONYMOUS = 0x20, MAP_32BIT = 0x40, MAP_LOCKED = 0x2000, MAP_FIXED_NOREPLACE = 0x100000,
-    MADV_DONTNEED = 4, MADV_FREE = 8, MADV_REMOVE = 9, MADV_COLLAPSE = 25, MADV_DONTNEED_LOCKED = 24,
+    MADV_DONTNEED = 4, MADV_FREE = 8, MADV_REMOVE = 9, MADV_DONTFORK = 10, MADV_DOFORK = 11,
+    MADV_WIPEONFORK = 18, MADV_KEEPONFORK = 19, MADV_DONTNEED_LOCKED = 24, MADV_COLLAPSE = 25,
 };
 
 int mm_find_region(const GuestMemory *memory, uint64_t addr, size_t *out_index) {
@@ -109,7 +111,7 @@ void mm_copy_readable(const GuestMemory *memory, void *dst_host, uint64_t src_gu
     }
 }
 
-enum { RECORD_MAP, RECORD_UNMAP, RECORD_PROTECT };
+enum { RECORD_MAP, RECORD_UNMAP, RECORD_FLAGS };
 
 static int by_start(const void *left, const void *right) {
     uint64_t a = ((const GuestRegion *)left)->start.value, b = ((const GuestRegion *)right)->start.value;
@@ -124,8 +126,8 @@ static size_t coalesce(GuestRegion *regions, size_t count) {
     for (size_t i = 0; i < count; ++i) {
         GuestRegion *last = used ? &regions[used - 1] : NULL;
         if (last && last->start.value + last->size == regions[i].start.value &&
-            last->permissions == regions[i].permissions && last->object == regions[i].object &&
-            (!last->object || last->offset + last->size == regions[i].offset))
+            last->permissions == regions[i].permissions && kernel_object_same(last->object, regions[i].object) &&
+            (!kernel_object_valid(last->object) || last->offset + last->size == regions[i].offset))
             last->size += regions[i].size;
         else
             regions[used++] = regions[i];
@@ -137,20 +139,22 @@ static size_t coalesce(GuestRegion *regions, size_t count) {
 // its place in the object.
 static GuestRegion piece(GuestRegion r, uint64_t at, uint64_t size, unsigned permissions) {
     return (GuestRegion){.start = {at}, .size = size, .permissions = permissions, .object = r.object,
-                         .offset = r.object ? r.offset + (at - r.start.value) : 0};
+                         .offset = kernel_object_valid(r.object) ? r.offset + (at - r.start.value) : 0};
 }
 
-// Rebuilds the region list with [start, end) changed by `mode`. A region that straddles a bound
-// splits in two, so the new list has at most two more entries than the old one.
-static int record(GuestMemory *memory, uint64_t start, uint64_t size, int mode, unsigned bits, uint64_t object,
-                  uint64_t offset) {
+// Rebuilds the region list with [start, end) changed by `mode`: mapped with permissions `bits`,
+// unmapped, or with the bits in `mask` of each region there replaced by those of `bits`
+// (RECORD_FLAGS). A region that straddles a bound splits in two, so the new list has at most two
+// more entries than the old one. An object that no region names any more is let go of
+// (core/object.h).
+static int record(GuestMemory *memory, uint64_t start, uint64_t size, int mode, unsigned bits, unsigned mask,
+                  KernelObjectId object, uint64_t offset) {
     if (!size || size > UINT64_MAX - start) return -LINUX_EINVAL;
     uint64_t end = start + size;
     size_t count = memory->region_count;
     if (count > SIZE_MAX / sizeof(GuestRegion) - 3) return -LINUX_ENOMEM;
     GuestRegion *updated = malloc((count + 3) * sizeof(*updated));
     if (!updated) return -LINUX_ENOMEM;
-    const unsigned access = GUEST_READ | GUEST_WRITE | GUEST_EXEC;
     size_t used = 0;
     for (size_t i = 0; i < count; ++i) {
         GuestRegion r = memory->regions[i];
@@ -161,34 +165,42 @@ static int record(GuestMemory *memory, uint64_t start, uint64_t size, int mode, 
         }
         uint64_t from = low > start ? low : start, to = high < end ? high : end;
         if (low < from) updated[used++] = piece(r, low, from - low, r.permissions);
-        if (mode == RECORD_PROTECT)
-            updated[used++] = piece(r, from, to - from, (r.permissions & ~access) | (bits & access));
+        if (mode == RECORD_FLAGS)
+            updated[used++] = piece(r, from, to - from, (r.permissions & ~mask) | (bits & mask));
         if (high > to) updated[used++] = piece(r, to, high - to, r.permissions);
     }
     if (mode == RECORD_MAP)
-        updated[used++] =
-            (GuestRegion){.start = {start}, .size = size, .permissions = bits, .object = object, .offset = object ? offset : 0};
-    free(memory->regions);
+        updated[used++] = (GuestRegion){.start = {start}, .size = size, .permissions = bits, .object = object,
+                                        .offset = kernel_object_valid(object) ? offset : 0};
+    GuestRegion *old = memory->regions;
     memory->regions = updated;
     memory->region_count = coalesce(updated, used);
+    // The objects of what was replaced or unmapped.
+    for (size_t i = 0; mode != RECORD_FLAGS && memory->objects && i < count; ++i) {
+        uint64_t low = old[i].start.value, high = low + old[i].size;
+        if (low < end && high > start) kernel_objects_unlisted(memory, old[i].object);
+    }
+    free(old);
     return 0;
 }
 
+static const KernelObjectId no_object;
+
 int mm_record_map(GuestMemory *memory, uint64_t start, uint64_t size, unsigned permissions) {
-    return record(memory, start, size, RECORD_MAP, permissions, 0, 0);
+    return record(memory, start, size, RECORD_MAP, permissions, 0, no_object, 0);
 }
 
-int mm_record_map_object(GuestMemory *memory, uint64_t start, uint64_t size, unsigned permissions, uint64_t object,
-                         uint64_t offset) {
-    return record(memory, start, size, RECORD_MAP, permissions, object, offset);
+int mm_record_map_object(GuestMemory *memory, uint64_t start, uint64_t size, unsigned permissions,
+                         KernelObjectId object, uint64_t offset) {
+    return record(memory, start, size, RECORD_MAP, permissions, 0, object, offset);
 }
 
 int mm_record_unmap(GuestMemory *memory, uint64_t start, uint64_t size) {
-    return record(memory, start, size, RECORD_UNMAP, 0, 0, 0);
+    return record(memory, start, size, RECORD_UNMAP, 0, 0, no_object, 0);
 }
 
 int mm_record_protect(GuestMemory *memory, uint64_t start, uint64_t size, unsigned access) {
-    return record(memory, start, size, RECORD_PROTECT, access, 0, 0);
+    return record(memory, start, size, RECORD_FLAGS, access, GUEST_READ | GUEST_WRITE | GUEST_EXEC, no_object, 0);
 }
 
 // What `region` takes from the layout: a shared mapping takes the whole granules it touches (mm.h).
@@ -342,7 +354,7 @@ static int64_t place(const MmSpace *space, uint64_t hint, uint64_t low, uint64_t
 // Records the new mapping [start, start + size) the host made. When the list cannot take it, the
 // mapping goes again, so that the host and the list still agree.
 static int64_t record_object(const MmSpace *space, uint64_t start, uint64_t size, unsigned permissions,
-                             uint64_t object, uint64_t offset) {
+                             KernelObjectId object, uint64_t offset) {
     int error = mm_record_map_object(space->memory, start, size, permissions, object, offset);
     if (!error) return (int64_t)start;
     space->host->unmap(space, start, size);
@@ -351,7 +363,7 @@ static int64_t record_object(const MmSpace *space, uint64_t start, uint64_t size
 }
 
 static int64_t record_new(const MmSpace *space, uint64_t start, uint64_t size, unsigned permissions) {
-    return record_object(space, start, size, permissions, 0, 0);
+    return record_object(space, start, size, permissions, no_object, 0);
 }
 
 int64_t mm_place(const MmSpace *space, uint64_t start, uint64_t size, unsigned permissions, int fixed) {
@@ -366,6 +378,36 @@ int64_t mm_place(const MmSpace *space, uint64_t start, uint64_t size, unsigned p
     }
     int64_t address = place(space, start, low, high, size, alignment, 0, mm_host_access(permissions), 0, NULL, 0);
     return address < 0 ? address : record_new(space, (uint64_t)address, size, permissions);
+}
+
+// mm_map's mapping of `object` (none for a mapping of no object), its arguments checked: at
+// `start` (MAP_FIXED, MAP_FIXED_NOREPLACE in `flags`) or where the layout puts it.
+static int64_t map_new(const MmSpace *space, uint64_t start, uint64_t size, uint64_t offset, unsigned permissions,
+                       uint64_t flags, const MmSource *source, KernelObjectId object) {
+    unsigned access = mm_host_access(permissions);
+    unsigned host_flags = permissions & GUEST_SHARED ? MM_SHARED : 0;
+    if (flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) {
+        // MAP_FIXED_NOREPLACE wins over MAP_FIXED, as on Linux.
+        if (!(flags & MAP_FIXED_NOREPLACE)) {
+            host_flags |= MM_REPLACE;
+            exec_invalidate(start, (size_t)size);
+        }
+        int error = space->host->map(space, start, size, access, host_flags, source, offset);
+        return error ? error : record_object(space, start, size, permissions, object, offset);
+    }
+    uint64_t low, high;
+    if ((flags & MAP_32BIT) && space->map_32bit_limit) {
+        low = space->low;
+        high = space->high < space->map_32bit_limit ? space->high : space->map_32bit_limit;
+    } else {
+        arena_of(space, &low, &high);
+    }
+    int64_t address = place(space, start, low, high, size, alignment_of(space, permissions),
+                            lead_of(permissions, offset), access, host_flags, source, offset);
+    if (address < 0) return address;
+    // A new view of a shared object can write code the engine translated from another view.
+    if (permissions & GUEST_SHARED) exec_invalidate((uint64_t)address, (size_t)size);
+    return record_object(space, (uint64_t)address, size, permissions, object, offset);
 }
 
 int64_t mm_map(const MmSpace *space, const uint64_t args[6], const MmSource *source) {
@@ -389,36 +431,23 @@ int64_t mm_map(const MmSpace *space, const uint64_t args[6], const MmSource *sou
     }
     unsigned permissions = guest_permissions(protection) | (anonymous ? GUEST_ANONYMOUS : 0) |
                            (type == MAP_PRIVATE ? 0 : GUEST_SHARED) | (flags & MAP_LOCKED ? GUEST_LOCKED : 0);
-    unsigned access = mm_host_access(permissions);
-    unsigned host_flags = type == MAP_PRIVATE ? 0 : MM_SHARED;
-    // A shared mapping of a memory object is recorded with it, for a snapshot to map it again.
-    uint64_t object = type != MAP_PRIVATE && source ? source->object : 0;
     if (flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) {
         if (start & mask) return -LINUX_EINVAL;
         if (!in_window(space, start, size) || stack_overlap(memory, start, size)) return -LINUX_ENOMEM;
-        // MAP_FIXED_NOREPLACE wins over MAP_FIXED, as on Linux.
-        if (flags & MAP_FIXED_NOREPLACE) {
-            if (!mm_range_free(memory, start, size)) return -LINUX_EEXIST;
-        } else {
-            host_flags |= MM_REPLACE;
-            exec_invalidate(start, (size_t)size);
-        }
-        int error = space->host->map(space, start, size, access, host_flags, source, offset);
-        return error ? error : record_object(space, start, size, permissions, object, offset);
+        if ((flags & MAP_FIXED_NOREPLACE) && !mm_range_free(memory, start, size)) return -LINUX_EEXIST;
     }
-    uint64_t low, high;
-    if ((flags & MAP_32BIT) && space->map_32bit_limit) {
-        low = space->low;
-        high = space->high < space->map_32bit_limit ? space->high : space->map_32bit_limit;
-    } else {
-        arena_of(space, &low, &high);
+    // A shared mapping is of an object of the instance (core/object.h), which this process holds
+    // while a region names it: a futex in it is one futex in every process that maps it
+    // (core/futex.h), and a snapshot finds the tmpfs file it maps.
+    KernelObjectId object = no_object;
+    KernelObjectKey key = anonymous ? (KernelObjectKey){.kind = KERNEL_OBJECT_ANONYMOUS} : source->object;
+    if (type != MAP_PRIVATE && memory->objects && key.kind != KERNEL_OBJECT_NONE) {
+        int error = kernel_object_get(memory->objects, &key, &object);
+        if (error) return error;
     }
-    int64_t address = place(space, start, low, high, size, alignment_of(space, permissions),
-                            lead_of(permissions, offset), access, host_flags, source, offset);
-    if (address < 0) return address;
-    // A new view of a shared object can write code the engine translated from another view.
-    if (permissions & GUEST_SHARED) exec_invalidate((uint64_t)address, (size_t)size);
-    return record_object(space, (uint64_t)address, size, permissions, object, offset);
+    int64_t result = map_new(space, start, size, offset, permissions, flags, source, object);
+    if (result < 0) kernel_objects_unlisted(memory, object);
+    return result;
 }
 
 // Unmaps the checked range [start, start + size), which covers the stack wholly or not at all.
@@ -464,7 +493,7 @@ int mm_protect(const MmSpace *space, uint64_t start, uint64_t length, uint64_t p
 // replacing what is there) or else to a free range, and records the move. Returns the new address
 // or a negative Linux errno.
 static int64_t relocate(const MmSpace *space, uint64_t old, uint64_t old_size, uint64_t new_size,
-                        unsigned permissions, uint64_t object, uint64_t offset, uint64_t flags, uint64_t target) {
+                        unsigned permissions, KernelObjectId object, uint64_t offset, uint64_t flags, uint64_t target) {
     GuestMemory *memory = space->memory;
     const MmHost *host = space->host;
     int fixed = (flags & LINUX_MREMAP_FIXED) != 0, keep = (flags & LINUX_MREMAP_DONTUNMAP) != 0;
@@ -544,7 +573,7 @@ int64_t mm_remap(const MmSpace *space, const uint64_t args[6]) {
                                       : space->host->map(space, tail, grow, mm_host_access(permissions), 0, NULL, 0);
             if (!error) {
                 error = mm_record_map_object(memory, tail, grow, permissions, region.object,
-                                             region.object ? region.offset + (tail - region.start.value) : 0);
+                                             region.offset + (tail - region.start.value));
                 if (!error) return (int64_t)old;
                 space->host->unmap(space, tail, grow);
                 return error;
@@ -553,7 +582,7 @@ int64_t mm_remap(const MmSpace *space, const uint64_t args[6]) {
         if (!(flags & LINUX_MREMAP_MAYMOVE)) return -LINUX_ENOMEM;
     }
     return relocate(space, old, old_size, new_size, permissions, region.object,
-                    region.object ? region.offset + (old - region.start.value) : 0, flags, target);
+                    region.offset + (old - region.start.value), flags, target);
 }
 
 // Whether a region with `flag` overlaps [start, start + size).
@@ -564,6 +593,29 @@ static int touches(const GuestMemory *memory, uint64_t start, uint64_t size, uns
             return 1;
     }
     return 0;
+}
+
+// What a fork does with [start, start + size): `flag` (GUEST_DONTFORK, GUEST_WIPEONFORK) becomes
+// `set` in its regions, which a host that forks by copying honors (host/win32/fork.c); the host
+// is told too, for one that forks itself (Linux). As Linux, MADV_WIPEONFORK takes only private
+// anonymous memory. The stack is one region here: advice on part of it is refused.
+static int fork_advice(const MmSpace *space, uint64_t start, uint64_t size, uint64_t advice, unsigned flag,
+                       unsigned set) {
+    GuestMemory *memory = space->memory;
+    int stack = stack_overlap(memory, start, size);
+    if (stack < 0) return -LINUX_EINVAL;
+    if (advice == MADV_WIPEONFORK) {
+        for (size_t i = 0; i < memory->region_count; ++i) {
+            GuestRegion region = memory->regions[i];
+            if (region.start.value < start + size && start < region.start.value + region.size &&
+                (region.permissions & (GUEST_ANONYMOUS | GUEST_SHARED)) != GUEST_ANONYMOUS)
+                return -LINUX_EINVAL;
+        }
+    }
+    int error = space->host->advise(space, start, size, advice);
+    if (!error) error = record(memory, start, size, RECORD_FLAGS, set, flag, no_object, 0);
+    if (!error && stack) memory->stack.permissions = (memory->stack.permissions & ~flag) | set;
+    return error;
 }
 
 // Advice that changes what memory holds: the engine drops what it derived from it.
@@ -585,7 +637,11 @@ int mm_advise(const MmSpace *space, uint64_t start, uint64_t length, uint64_t ad
     if ((advice == MADV_DONTNEED || advice == MADV_FREE) && touches(space->memory, start, size, GUEST_LOCKED))
         return -LINUX_EINVAL;
     if (discards(advice)) exec_invalidate(start, (size_t)size);
-    return space->host->advise(space, start, size, advice);
+    unsigned flag = advice == MADV_DONTFORK || advice == MADV_DOFORK ? GUEST_DONTFORK :
+                    advice == MADV_WIPEONFORK || advice == MADV_KEEPONFORK ? GUEST_WIPEONFORK : 0;
+    if (!flag) return space->host->advise(space, start, size, advice);
+    return fork_advice(space, start, size, advice, flag,
+                       advice == MADV_DONTFORK || advice == MADV_WIPEONFORK ? flag : 0);
 }
 
 int mm_sync(const MmSpace *space, uint64_t start, uint64_t length, uint64_t flags) {

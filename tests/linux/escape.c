@@ -265,7 +265,7 @@ static void test_pkru(const char *name) {
 }
 
 // Code translated after a fork is each process's own (the engine's code memory, which a fork does
-// not copy as it copies private memory, linux/shadow.c): the child translates a function, then the
+// not copy as it copies private memory, host/linux/shadow_x86_64.c): the child translates a function, then the
 // parent another one, where the child's went in its own code memory; each then runs its own.
 __attribute__((noinline)) static long parent_code(long x) { return x * 3 + 1; }
 __attribute__((noinline)) static long child_code(long x) { return x * 5 + 2; }

@@ -8,7 +8,6 @@
 #include "net/unix_socket.h"
 
 #include <stddef.h>
-#include <string.h>
 
 static KernelLocalInstance *local_of(Instance *instance) { return (KernelLocalInstance *)instance; }
 
@@ -42,30 +41,29 @@ static int64_t local_dns_map(const KernelDnsMapAccess *access, KernelDnsMapOpera
 int kernel_local_instance_init(KernelLocalInstance *local, KernelInstanceShared *shared, int format,
                                const KernelProcessTableHost *host, const KernelWakeHost *wake, void *context) {
     if (format) {
+        // Zeroed is empty (instance.h): only the headers and counters that are not zero.
         kernel_ptable_format(&shared->processes);
-        atomic_store(&shared->loopback_lock, 0);
         kernel_loopback_init(&shared->loopback);
-        atomic_store(&shared->dns_lock, 0);
         kernel_dns_map_init(&shared->dns);
         kernel_channel_format(&shared->channels);
         kernel_mount_space_format(&shared->mounts);
-        memset(&shared->fuse, 0, sizeof(shared->fuse));
-        memset(&shared->wake, 0, sizeof(shared->wake));
-        memset(&shared->keepers, 0, sizeof(shared->keepers));
-        memset(&shared->dcache, 0, sizeof(shared->dcache));
         kernel_unix_format(&shared->unix_sockets);
         kernel_lease_format(&shared->leases);
         kernel_tmpfs_store_format(&shared->tmpfs);
+        guest_host_cpu_probe(&shared->host_cpu);
+        kernel_object_table_format(&shared->objects);
+        memset(&shared->futexes, 0, sizeof(shared->futexes));
     } else if (kernel_ptable_check(&shared->processes) || kernel_channel_check(&shared->channels) ||
                kernel_unix_check(&shared->unix_sockets) || kernel_tmpfs_store_check(&shared->tmpfs)) {
         return -LINUX_EINVAL;
     }
+    guest_host_cpu_adopt(&shared->host_cpu);
     *local = (KernelLocalInstance){
         .instance = {.processes = &local->processes, .loopback = local_loopback, .dns_map = &local->dns_map,
                      .channels = &local->channels, .mounts = &shared->mounts, .fuse = &shared->fuse,
                      .unix_sockets = &local->unix_sockets, .wake = &local->wake, .keepers = &shared->keepers,
                      .leases = &shared->leases, .dcache = &shared->dcache,
-                     .tmpfs = &shared->tmpfs},
+                     .tmpfs = &shared->tmpfs, .objects = &local->objects, .futexes = &local->futexes},
         .shared = shared,
         .dns_map = {.apply = local_dns_map}};
     kernel_ptable_attach(&local->processes, &shared->processes, host, context);
@@ -74,6 +72,8 @@ int kernel_local_instance_init(KernelLocalInstance *local, KernelInstanceShared 
     kernel_unix_attach(&local->unix_sockets, &shared->unix_sockets, &shared->unix_data, &local->processes, &local->wake);
     local->unix_sockets.release_hold = release_hold;
     local->unix_sockets.context = &local->instance;
+    kernel_objects_attach(&local->objects, &shared->objects, &local->processes);
+    kernel_futex_shared_attach(&local->futexes, &shared->futexes, &local->processes, &local->wake);
     return 0;
 }
 
@@ -167,6 +167,8 @@ void kernel_instance_process_gone(Instance *instance, int64_t host, int status, 
     kernel_lease_process_gone(instance->leases, instance->processes, pid);
     kernel_fuse_process_gone(instance, pid);
     if (instance->unix_sockets) kernel_unix_process_gone(instance->unix_sockets, pid);
+    kernel_futex_shared_process_gone(instance->futexes, pid);
+    kernel_objects_process_gone(instance->objects, pid);
     if (instance->wake) kernel_wake_process_gone(instance->wake->area, pid);
 }
 

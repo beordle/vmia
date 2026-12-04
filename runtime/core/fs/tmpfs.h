@@ -116,7 +116,7 @@ typedef struct TmpFile TmpFile;
 
 // One process's tmpfs mount: a mount of the store's, with this process's handles and views of the
 // memory objects of its files.
-typedef struct {
+typedef struct KernelTmpFs {
     KernelTmpStore *store;
     struct KernelProcessTable *table; // whose pids the lock word holds; NULL for a store of its own
     struct Instance *instance;        // where the objects come from; NULL: this process makes them

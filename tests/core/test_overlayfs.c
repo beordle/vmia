@@ -81,7 +81,7 @@ static void setup(void) {
     CHECK_EQ(kernel_tmpfs_init(&middle_fs), 0);
     KernelFsLayer upper = {&kernel_tmpfs_ops, &upper_fs, {0, 0}};
     KernelFsLayer lowers[] = {{&kernel_tmpfs_ops, &middle_fs, {0, 0}},
-                              {&kernel_imagefs_ops, &image_fs, kernel_imagefs_root(&image_fs)}};
+                              {&kernel_indexfs_ops, &image_fs.index, kernel_imagefs_root(&image_fs)}};
     CHECK_EQ(kernel_overlayfs_init(&overlay, upper, lowers, 0), -LINUX_EINVAL);
     CHECK_EQ(kernel_overlayfs_init(&overlay, upper, lowers, 2), 0);
     CHECK(kernel_files_mount(&files, "/", &kernel_overlayfs_ops, &overlay, kernel_overlayfs_root(&overlay), 0));
@@ -382,7 +382,7 @@ static void test_snapshot(void) {
     CHECK(!strcmp(what.kind, "overlay"));
     CHECK(!strncmp(what.identity, "tmpfs:tmpfs,", 12));
     KernelOverlayFs images;
-    KernelFsLayer image = {&kernel_imagefs_ops, &image_fs, kernel_imagefs_root(&image_fs)};
+    KernelFsLayer image = {&kernel_indexfs_ops, &image_fs.index, kernel_imagefs_root(&image_fs)};
     CHECK_EQ(kernel_overlayfs_init(&images, image, &image, 1), 0);
     CHECK_EQ(kernel_overlayfs_ops.snapshot(&images, &what), 0);
     CHECK(!strncmp(what.identity, "imagefs:", 8) && strstr(what.identity, ",imagefs:") && !what.rebind);

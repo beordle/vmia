@@ -330,6 +330,25 @@ typedef struct {
     uint64_t target_rip;
 } DirectExit;
 
+// Emit: the `jmp rel32` of a direct exit, which goes to its stub for now. The engine rewrites the
+// rel32 of an immutable block's exit while other threads may be running it (link_block, and
+// invalidation undoing the link): a CPU fetching it at that moment must see the old or the new
+// rel32, never half of each, or it jumps anywhere. x86 promises nothing for a store across a
+// 4-byte boundary (a cache line may split it), so NOPs come first and the rel32 is aligned, which
+// the engine's one 4-byte store then changes whole (engine/shadow/x86_64.c, set_rel32). The exits
+// of a mutable block are never rewritten and take no padding.
+static DirectExit emit_exit_jmp(X86Emit *e, uint64_t target_rip) {
+    if (e->immutable) {
+        static const unsigned char nops[3][3] = {{0x90}, {0x66, 0x90}, {0x0f, 0x1f, 0x00}};
+        size_t pad = (size_t)(3 - (e->shadow_base + e->len) % 4);
+        if (pad) ebytes(e, nops[pad - 1], pad);
+    }
+    DirectExit exit = {.jmp_pos = e->len, .target_rip = target_rip};
+    eb(e, 0xe9u);
+    eu32(e, 0);
+    return exit;
+}
+
 static void emit_indirect_exit_const(X86Emit *e, uint64_t target_rip) {
     emit_move_rsp(e, -stage_lowering(e));
     emit_store_rsp(e, 0, stage_slot(e, STAGE_RAX));
@@ -890,9 +909,7 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
             int64_t rel = d.opcode == 0xebu ? (int8_t)raw[d.imm_pos]
                                             : (int32_t)(raw[d.imm_pos] | ((uint32_t)raw[d.imm_pos + 1] << 8) |
                                                         ((uint32_t)raw[d.imm_pos + 2] << 16) | ((uint32_t)raw[d.imm_pos + 3] << 24));
-            uint64_t target = g_next + (uint64_t)rel;
-            exits[exit_count++] = (DirectExit){.jmp_pos = e.len, .target_rip = target};
-            eb(&e, 0xe9u); eu32(&e, 0);
+            exits[exit_count++] = emit_exit_jmp(&e, g_next + (uint64_t)rel);
             terminated = 1;
             break;
         }
@@ -904,8 +921,7 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
             uint64_t target = g_next + (uint64_t)(int64_t)rel32;
             emit_push_guest_ret(&e, g_next);
             return_rip = g_next;
-            exits[exit_count++] = (DirectExit){.jmp_pos = e.len, .target_rip = target};
-            eb(&e, 0xe9u); eu32(&e, 0);
+            exits[exit_count++] = emit_exit_jmp(&e, target);
             terminated = 1;
             break;
         }
@@ -918,14 +934,13 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
             if (d.map == 0) rel = (int8_t)raw[d.imm_pos];
             else { int32_t r32; memcpy(&r32, raw + d.imm_pos, 4); rel = r32; }
             uint64_t taken = g_next + (uint64_t)rel;
-            // Invert Jcc to skip 5-byte taken `jmp rel32` (+5 bytes):
+            // The inverted Jcc skips the taken exit's `jmp rel32` to the fallthrough exit:
             eb(&e, (uint8_t)(0x70u | (cc ^ 1u)));
-            eb(&e, 5u);
-            exits[exit_count++] = (DirectExit){.jmp_pos = e.len, .target_rip = taken};
-            eb(&e, 0xe9u); eu32(&e, 0);
-            // Fallthrough exit:
-            exits[exit_count++] = (DirectExit){.jmp_pos = e.len, .target_rip = g_next};
-            eb(&e, 0xe9u); eu32(&e, 0);
+            size_t skip = e.len;
+            eb(&e, 0);
+            exits[exit_count++] = emit_exit_jmp(&e, taken);
+            patch_rel8(&e, skip);
+            exits[exit_count++] = emit_exit_jmp(&e, g_next);
             terminated = 1;
             break;
         }
@@ -934,14 +949,14 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
         if (!d.has_vex && d.map == 0 && d.opcode >= 0xe0u && d.opcode <= 0xe3u) {
             int64_t rel = (int8_t)raw[d.imm_pos];
             uint64_t taken = g_next + (uint64_t)rel;
-            // Emit original opcode with rel8 = +5 (skip fallthrough 5-byte jmp):
+            // The original opcode, whose rel8 skips the fallthrough exit's `jmp rel32`:
             if (d.has_67) eb(&e, 0x67u);
             eb(&e, d.opcode);
-            eb(&e, 5u);
-            exits[exit_count++] = (DirectExit){.jmp_pos = e.len, .target_rip = g_next};
-            eb(&e, 0xe9u); eu32(&e, 0);
-            exits[exit_count++] = (DirectExit){.jmp_pos = e.len, .target_rip = taken};
-            eb(&e, 0xe9u); eu32(&e, 0);
+            size_t skip = e.len;
+            eb(&e, 0);
+            exits[exit_count++] = emit_exit_jmp(&e, g_next);
+            patch_rel8(&e, skip);
+            exits[exit_count++] = emit_exit_jmp(&e, taken);
             terminated = 1;
             break;
         }
@@ -957,8 +972,7 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
             eb(&e, 0xc7u); eb(&e, 0xf8u);
             exits[exit_count++] = (DirectExit){.jmp_pos = e.len - 1, .target_rip = g_next + (uint64_t)rel};
             eu32(&e, 0);
-            exits[exit_count++] = (DirectExit){.jmp_pos = e.len, .target_rip = g_next};
-            eb(&e, 0xe9u); eu32(&e, 0);
+            exits[exit_count++] = emit_exit_jmp(&e, g_next);
             terminated = 1;
             break;
         }
@@ -1002,8 +1016,7 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
 
     if (req->boundaries) req->boundaries[boundary_count++] = (X86InsnBoundary){(uint16_t)pos, (uint16_t)e.len};
     if (!terminated) {
-        exits[exit_count++] = (DirectExit){.jmp_pos = e.len, .target_rip = req->guest_rip + pos};
-        eb(&e, 0xe9u); eu32(&e, 0);
+        exits[exit_count++] = emit_exit_jmp(&e, req->guest_rip + pos);
     }
 
     for (size_t i = 0; i < exit_count; ++i)

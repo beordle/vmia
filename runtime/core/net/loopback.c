@@ -9,7 +9,6 @@
 #include <string.h>
 
 void kernel_loopback_init(KernelLoopbackTable *table) {
-    memset(table, 0, sizeof(*table));
     table->next_id = 1;
     table->next_ephemeral = KERNEL_LOOPBACK_EPHEMERAL_LOW;
 }

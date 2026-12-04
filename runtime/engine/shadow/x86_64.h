@@ -150,9 +150,11 @@ typedef struct {
     int trace;
 } X86ShadowHost;
 
-// Also registers this engine's ExecHooks (core/exec_hooks.h); invalidation goes through them.
+// Once per process, before any other call. Also registers this engine's ExecHooks
+// (core/exec_hooks.h); invalidation goes through them.
 // Fails when the host lacks what the instruction policy needs, or XSAVE (the guest's vector
-// state is kept with it).
+// state is kept with it). Once per process, which the engine's state starts in as static storage
+// does: zero, and untouched until used (a new worker's pages are faulted in as it runs).
 int x86_shadow_init(const X86ShadowHost *host);
 // What the guest's RDTSC reads in translated code under `policy`, as the counter of the vDSO's
 // fast clocks (core/vdso.h), which read it with RDTSC: the host's TSC (`lfence; rdtsc`, its rate
@@ -248,8 +250,9 @@ typedef struct {
     // Heap memory of the engine's records: blocks, links and watched pages. The lookup table and
     // the block buckets (X86ShadowHost.allocate_tables) are a fixed X86_TABLE_SIZE * 16 bytes on top.
     uint64_t metadata_bytes;
-    // Calls of the engine's lookup from its own code (system calls, traps, misses), and of those
-    // the misses of translated code's inline probes (x86_64_shadow_dispatch_indirect).
+    // Calls of the engine's locked lookup from its own code (traps, misses, and system calls whose
+    // way back the lookup table did not have: continue_unlocked counts nothing), and of those the
+    // misses of translated code's inline probes (x86_64_shadow_dispatch_indirect).
     uint64_t lookups;
     uint64_t indirect_misses;
     // How often the banks were full, and emptied for reuse.

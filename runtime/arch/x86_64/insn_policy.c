@@ -207,12 +207,8 @@ static int emulate_cpuid(const X86InsnPolicy *policy, X86ThreadState *state) {
 // XGETBV 0 (XCR0) and 1 (XINUSE, when the host has it); the host's would fault on any other.
 static int emulate_xgetbv(const X86InsnPolicy *policy, X86ThreadState *state) {
     uint32_t index = (uint32_t)state->saved_rcx;
-    unsigned eax, ebx, ecx, edx;
     if (index > 1) return -1;
-    if (index == 1) {
-        __cpuid_count(0xd, 1, eax, ebx, ecx, edx);
-        if (!(eax & 4u)) return -1;
-    }
+    if (index == 1 && !(guest_host_cpu()->model.words[GUEST_CPU_X86_XSAVE] & 4u)) return -1; // XGETBV1
     uint32_t low, high;
     __asm__ volatile("xgetbv" : "=a"(low), "=d"(high) : "c"(index));
     uint64_t value;

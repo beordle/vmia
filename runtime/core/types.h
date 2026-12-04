@@ -13,6 +13,10 @@ typedef struct { uint32_t value; } GuestGid;
 
 typedef enum { GUEST_X86_64 = 62, GUEST_AARCH64 = 183 } GuestMachine;
 
+// A kernel object's number in its instance's object table (core/object.h), the same in every
+// process: `index` names a record, `generation` the use of it. {0, 0}: no object.
+typedef struct { uint32_t index, generation; } KernelObjectId;
+
 // Linux ioctl requests that core/ answers itself or passes to an open file's KernelFileOps.ioctl,
 // which takes them by these numbers. They are the same on x86-64 and AArch64.
 enum {
@@ -32,6 +36,7 @@ enum {
     KERNEL_TIOCGPTPEER = 0x5441u,
     KERNEL_FIONCLEX = 0x5450u,
     KERNEL_FIOCLEX = 0x5451u,
+    KERNEL_FIOASYNC = 0x5452u,
     KERNEL_TIOCGPTN = 0x80045430u,
     KERNEL_TIOCSPTLCK = 0x40045431u,
     // /dev/fuse (core/fs/fuse/dev.c). CLONE's argument, a descriptor, is read although _IOR says

@@ -14,11 +14,18 @@
 
 static KernelInstanceShared shared;
 
+// A new instance over `shared`, zeroed first as the host gives fresh memory (core/instance.h,
+// "Zeroed is empty").
+static int new_instance(KernelLocalInstance *local) {
+    memset(&shared, 0, sizeof(shared));
+    return kernel_local_instance_init(local, &shared, 1, NULL, NULL, NULL);
+}
+
 // The instance's table is the memory it was given, formatted for a new instance, adopted as it is
 // for a fork child, refused when it is not a table.
 static void check_table(void) {
     KernelLocalInstance first, child;
-    CHECK_EQ(kernel_local_instance_init(&first, &shared, 1, NULL, NULL, NULL), 0);
+    CHECK_EQ(new_instance(&first), 0);
     KernelProcessTable *table = first.instance.processes;
     CHECK(table == &first.processes);
     CHECK_EQ(kernel_ptable_add_process(table, 0, 0, 17, 100, 100, "init"), 1);
@@ -35,7 +42,7 @@ static void check_table(void) {
 // dead process's sockets close (core/net/unix.h; tests/core/test_unix.c has their rules).
 static void check_unix_sockets(void) {
     KernelLocalInstance first, child;
-    CHECK_EQ(kernel_local_instance_init(&first, &shared, 1, NULL, NULL, NULL), 0);
+    CHECK_EQ(new_instance(&first), 0);
     KernelProcessTable *table = first.instance.processes;
     CHECK_EQ(kernel_ptable_add_process(table, 0, 0, 17, 100, 100, "init"), 1);
     first.processes.self = 1;
@@ -56,7 +63,7 @@ static void check_unix_sockets(void) {
 // its parent bound.
 static void check_loopback(void) {
     KernelLocalInstance first, child;
-    CHECK_EQ(kernel_local_instance_init(&first, &shared, 1, NULL, NULL, NULL), 0);
+    CHECK_EQ(new_instance(&first), 0);
     const uint8_t loopback[4] = {127, 0, 0, 1};
     KernelLoopbackName name = {.protocol = KERNEL_LOOPBACK_TCP, .guest = {kernel_net_ipv4(loopback), 80}}, other;
     CHECK_EQ(first.instance.loopback(&first.instance, KERNEL_LOOPBACK_BIND, &name, &other), 0);

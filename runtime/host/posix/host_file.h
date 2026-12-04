@@ -35,6 +35,13 @@ int host_file_open(int fd, const void *owner, const KernelBlockHooks *block, Gue
 const void *host_file_owner(const GuestFdResource *resource);
 int host_file_fd(const GuestFdResource *resource);
 
+// What an exec record's descriptors (core/exec_record.h) need of host files: the descriptor, which
+// travels in SCM_RIGHTS (as many as one message takes beside a reply socket: host/posix/ipc.h),
+// and the owner, by the prefix of the mount that is its file system (the
+// new worker has the same mounts). A file whose file system is no mount of the process's stays.
+struct KernelHandoffFiles;
+extern const struct KernelHandoffFiles host_file_handoff;
+
 // A host `struct stat` as Linux reports it. Files the host user owns belong to the standard user
 // (refactor/15-credentials.md, section 4), others to root; host_owner_apply_at adds the owner the
 // guest gave the file.

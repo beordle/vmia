@@ -17,8 +17,10 @@
 # keyed on the compiler, its arguments and the preprocessed source), and every zig through zig's
 # own cache (ZIG_GLOBAL_CACHE_DIR): a second run recompiles only what changed.
 #
-# A  core/ compiles with the host C compiler (Linux)
-# B  core/, display/, arch/aarch64/ and macos/ compile for aarch64-macos (zig)
+# A  the source layout holds (tools/check_layout.sh: include directions, no host system headers in
+#    core/, abi/, arch/ and engine/, every compilation unit in sources.txt, no committed
+#    executables), and core/ compiles with the host C compiler (Linux)
+# B  core/, display/, arch/aarch64/, the aarch64 engine and macos/ compile for aarch64-macos (zig)
 # C  Windows x64 worker links (zig)
 # D  Windows ARM64 worker links (zig)
 # G  macOS worker and launcher link (zig; unsigned, catches missing symbols)
@@ -55,6 +57,13 @@
 #    tests/perf/baseline/linux-x86_64.json; fails above 1.75x the baseline ratio after a retry,
 #    warns above 1.25x. Skipped where L is, and when not root (native cases run in a chroot).
 #    Not in the default set: run it with --only P (tests/perf/README.md says why).
+# T  application matrix (tests/apps/apps.py run): real applications from Alpine packages (Go,
+#    Java, sqlite, redis, nginx, pip, apk, PostgreSQL, npm, gcc) each run a workload natively in a
+#    chroot and under the Linux worker; fails when one that passes natively fails under the worker
+#    or answers differently. Needs an x86-64 Linux host, root and the network (Alpine's mirror,
+#    PyPI, npm), and takes about half an hour: in no level, not even --full, and never chosen by
+#    the changes; run it with --only T. APPS_CACHE keeps its rootfs (default ~/.cache/vmia-apps).
+#    tests/apps/README.md says what each workload does.
 #
 # Environment:
 #   ZIG        zig executable (default: zig on PATH). Version 0.15.2 is known to work:
@@ -91,9 +100,12 @@ tests/elf-runtime/backends.py       U
 tests/elf-runtime/suite.py          U
 tests/elf-runtime/*                 -
 tests/perf/*                        -
+tests/apps/*                        -
 runtime/cli/*                       -
 runtime/tools/macos-sdk-stubs/*     BG
 runtime/tools/wine_smoke.sh         S
+runtime/tools/check_layout.sh       A
+runtime/tools/layout_*              A
 runtime/core/snapshot*              *M
 runtime/core/*                      *
 runtime/abi/*                       *
@@ -101,22 +113,28 @@ runtime/arch/*.h                    *
 runtime/arch/x86_64/*               CLRX
 runtime/arch/aarch64/*              BDGX
 runtime/engine/*.h                  *
+runtime/engine/shadow/aarch64*      BDGX
 runtime/engine/*                    CLR
 runtime/host/posix/*                ABEGLR
 runtime/host/linux/*                AELR
 runtime/host/darwin/*               BG
+runtime/host/win32/snapshot*        CDWSRM
 runtime/host/win32/*                CDWS
-runtime/linux/*                     LR
-runtime/windows/build.py            CS
-runtime/windows/snapshot*           CDWSRM
-runtime/windows/*                   CDWS
-runtime/macos/*                     BG
+runtime/worker/linux_*              LR
+runtime/tools/build_linux.sh        LR
+runtime/tools/pack_rootfs.py        SM
+runtime/tools/build_windows.sh      CDNSRM
+runtime/worker/win32_*              CDWS
+runtime/worker/darwin_*             BG
+runtime/build.sh                    BG
 runtime/display/*                   B
 tests/core/*                        EX
 tests/arch/*                        X
 tests/windows/*                     WS
 tests/linux/net.c                   LN
 tests/linux/loopback.c              LN
+tests/linux/scope*                  LS
+tests/linux/known_failures.sh       LS
 tests/linux/*                       L
 tests/net/*                         LN
 tests/migrate/*                     M
@@ -241,6 +259,12 @@ compile_each() {
 }
 
 check_A() {
+    # The layout first: it needs no compiler.
+    if ! sh "$runtime/tools/check_layout.sh" >"$out/A.layout.log" 2>&1; then
+        sed 's/^/  /' "$out/A.layout.log"
+        fail A "source layout (tools/check_layout.sh)"
+        return
+    fi
     files="$(ls "$runtime"/core/*.c "$runtime"/core/fs/*.c "$runtime"/core/fs/fuse/*.c "$runtime"/core/net/*.c) $(runtime_sources "$runtime" host-linux)"
     # shellcheck disable=SC2046 # "-I DIR" pairs; paths contain no spaces
     if compile_each A "$out/A" "$cc" -std=c11 -D_GNU_SOURCE -O1 -Wall -Wextra -Werror -I "$runtime" \
@@ -253,8 +277,8 @@ check_A() {
 
 check_B() {
     need_zig B || return 0
-    files=$(ls "$runtime"/core/*.c "$runtime"/core/fs/*.c "$runtime"/core/fs/fuse/*.c "$runtime"/core/net/*.c "$runtime"/display/*.c "$runtime"/host/darwin/*.c "$runtime"/arch/aarch64/*.c "$runtime"/abi/aarch64/*.c "$runtime"/abi/*.c \
-               "$runtime"/arch/aarch64/*.S "$runtime"/macos/*.c)
+    files=$(ls "$runtime"/core/*.c "$runtime"/core/fs/*.c "$runtime"/core/fs/fuse/*.c "$runtime"/core/net/*.c "$runtime"/display/*.c "$runtime"/host/darwin/*.c "$runtime"/arch/aarch64/*.c "$runtime"/engine/shadow/aarch64.c "$runtime"/abi/aarch64/*.c "$runtime"/abi/*.c \
+               "$runtime"/arch/aarch64/*.S "$runtime"/worker/darwin_*.c)
     # shellcheck disable=SC2046
     set -- "$zig" cc -target aarch64-macos -std=c11 -O2 -Wall -Wextra -Werror -I "$runtime" \
         $(runtime_cflags "$runtime" host-darwin)
@@ -271,11 +295,9 @@ check_G() {
     mkdir -p "$out/G"
     if [ -n "${MACOS_SDK:-}" ]; then sdk="-isysroot $MACOS_SDK"; else sdk="-isystem $runtime/tools/macos-sdk-stubs"; fi
     g_failed=
-    for target in worker:"core core-macos host-darwin abi-aarch64 arch-aarch64 macos-worker" launcher:"core host-darwin macos-launcher"; do
-        name=${target%%:*}
-        sections=${target#*:}
-        files=$(runtime_sources "$runtime" $sections)
-        cflags=$(runtime_cflags "$runtime" $sections)
+    for name in worker launcher; do
+        files=$(runtime_target_sources "$runtime" "darwin-$name")
+        cflags=$(runtime_target_cflags "$runtime" "darwin-$name")
         # shellcheck disable=SC2086 # word lists; paths contain no spaces
         if ! "$zig" cc -target aarch64-macos -O2 -Wall -Wextra -Werror -I "$runtime" $cflags $sdk \
                 $files -o "$out/G/$name" >"$out/G/$name.log" 2>&1; then
@@ -288,7 +310,7 @@ check_G() {
 
 check_C() {
     need_zig C || return 0
-    if sh "$runtime/windows/build_x86_64.sh" "$out/C" --zig "$zig" >"$out/C.log" 2>&1; then
+    if sh "$runtime/tools/build_windows.sh" "$out/C" --zig "$zig" >"$out/C.log" 2>&1; then
         pass C
     else
         sed 's/^/    /' "$out/C.log" | tail -n 30
@@ -298,7 +320,7 @@ check_C() {
 
 check_D() {
     need_zig D || return 0
-    if sh "$runtime/windows/build_aarch64.sh" "$out/D" --zig "$zig" >"$out/D.log" 2>&1; then
+    if sh "$runtime/tools/build_windows.sh" "$out/D" --arch aarch64 --zig "$zig" >"$out/D.log" 2>&1; then
         pass D
     else
         sed 's/^/    /' "$out/D.log" | tail -n 30
@@ -373,7 +395,7 @@ check_N() {
     elif ! command -v python3 >/dev/null 2>&1; then
         skip N "python3 not found"
     elif need_zig N; then
-        if sh "$runtime/windows/build_x86_64.sh" "$out/N/build" --zig "$zig" --engine-test >"$out/N.log" 2>&1 &&
+        if sh "$runtime/tools/build_windows.sh" "$out/N/build" --zig "$zig" --engine-test >"$out/N.log" 2>&1 &&
                 ZIG="$zig" sh "$runtime/../tests/net/run.sh" wine "$out/N/build/elfrun-engine-test.exe" \
                     "$out/N" >>"$out/N.log" 2>&1; then
             pass N
@@ -456,7 +478,7 @@ check_R() {
     linux=$out/M/linux/elfrun-linux windows=$out/M/windows/elfrun-engine-test.exe
     if [ ! -x "$linux" ]; then
         linux=$out/R/linux/elfrun-linux
-        if ! sh "$runtime/linux/build.sh" "$out/R/linux" >"$out/R.log" 2>&1; then
+        if ! sh "$runtime/tools/build_linux.sh" "$out/R/linux" >"$out/R.log" 2>&1; then
             sed 's/^/    /' "$out/R.log" | tail -n 40
             fail R "Linux worker build"
             return
@@ -467,7 +489,7 @@ check_R() {
     elif [ ! -f "$windows" ]; then
         windows=$out/R/windows/elfrun-engine-test.exe
         need_zig R || return 0
-        if ! sh "$runtime/windows/build_x86_64.sh" "$out/R/windows" --zig "$zig" --engine-test >>"$out/R.log" 2>&1; then
+        if ! sh "$runtime/tools/build_windows.sh" "$out/R/windows" --zig "$zig" --engine-test >>"$out/R.log" 2>&1; then
             sed 's/^/    /' "$out/R.log" | tail -n 40
             fail R "Windows worker build"
             return
@@ -501,12 +523,28 @@ check_P() {
     fi
 }
 
+check_T() {
+    if [ "$(uname -s)" != Linux ] || [ "$(uname -m)" != x86_64 ]; then
+        skip T "needs an x86-64 Linux host"
+    elif [ "$(id -u)" != 0 ]; then
+        skip T "needs root"
+    elif ! command -v python3 >/dev/null 2>&1; then
+        skip T "python3 not found"
+    elif CC="$cc" python3 "$runtime/../tests/apps/apps.py" run --out "$out/T" \
+            --cache "${APPS_CACHE:-$HOME/.cache/vmia-apps}" >"$out/T.log" 2>&1; then
+        pass T
+    else
+        grep '^apps: ' "$out/T.log" | grep -v ' ok$' | sed 's/^/    /' | tail -n 40
+        fail T "application matrix ($out/T/matrix.md)"
+    fi
+}
+
 # The checks run in stages, each check of a stage in parallel: first those that only build or
 # run unit tests, then those that run guest programs (L, S, N, M, U), so that the guests' timeouts do
-# not compete with the builds for the CPU, then R, which restores with M's workers, and last the
-# performance gate (P) on its own, since it measures. JOBS bounds how many run at once (default:
-# the CPU count; JOBS=1 runs them one after another). Each check writes its report to
-# $out/<check>.report; the
+# not compete with the builds for the CPU, then R, which restores with M's workers, then the
+# performance gate (P) on its own, since it measures, and last the application matrix (T). JOBS
+# bounds how many run at once (default: the CPU count; JOBS=1 runs them one after another). Each
+# check writes its report to $out/<check>.report; the
 # reports are printed in the order below as their stage ends, with how long each check took.
 jobs=${JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)}
 now() { date +%s; }
@@ -559,6 +597,8 @@ run_stage R
 report_stage R
 run_stage P
 report_stage P
+run_stage T
+report_stage T
 if [ -n "$failed" ]; then
     printf 'failed checks:%s [%ss]\n' "$failed" "$(( $(now) - started ))"
     exit 1

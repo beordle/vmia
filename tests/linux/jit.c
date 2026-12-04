@@ -5,8 +5,9 @@
 //   jit churn [N]   writes a function into a read-write-execute page and runs it, N times (default
 //                   20000), each time with other code: every version is a translation of its own,
 //                   which an engine that never reuses its code space runs out of. Meanwhile one
-//                   thread spins in a loop that makes no system call and another runs generated
-//                   code of its own, so that space is only reused once neither runs in it.
+//                   thread spins in a loop that makes no system call, another runs generated
+//                   code of its own, and a third makes system calls between calls of its own
+//                   generated code, so that space is only reused once none runs in it.
 //   jit kicks [N]   sends a thread N signals (default 20000), each soon after the one before, while
 //                   it runs indirect jumps, calls and returns with known values in the registers
 //                   they leave alone, and stores through fs: into a page of code it runs, which
@@ -15,6 +16,17 @@
 //   jit smc [N]     one thread rewrites a function N times (default 20000) while three others call
 //                   it: a caller that saw a version published must run that version or a later
 //                   one, never an older one, and a write must never fault.
+//   jit relink [N]  three threads run a loop of read-execute code made of many blocks, each ending
+//                   in a direct jump, while the main thread changes the code's protection N times
+//                   (default 20000), each change undoing the engine's links of those jumps, which
+//                   the threads then link again: the engine rewrites jumps other threads are
+//                   running all the time, and each must go where it went before or where it goes
+//                   now, never anywhere else.
+//   jit neighbour [N] one thread rewrites a function at the end of a read-write-execute page N
+//                   times (default 20000) while another calls it, and two more write data into
+//                   the next page all the time: the engine watches that page too while it
+//                   translates the function (a block may run into it), and a write that faulted
+//                   meanwhile must be retried, never reach the guest as SIGSEGV.
 
 #define _GNU_SOURCE
 #include <pthread.h>
@@ -74,11 +86,24 @@ static void *steady(void *code) {
     return NULL;
 }
 
+// System calls one after another, each going back into generated code: the engine finds where to
+// go on without its locks (engine/shadow/x86_64.c, continue_unlocked), while code space is reused.
+static atomic_long calls;
+static void *calling(void *code) {
+    emit_return(code, 4321);
+    while (!atomic_load_explicit(&stop, memory_order_relaxed)) {
+        if (getpid() <= 0 || call_site((Generated)code) != 4321) atomic_fetch_add(&steady_wrong, 1);
+        atomic_fetch_add_explicit(&calls, 1, memory_order_relaxed);
+    }
+    return NULL;
+}
+
 static int run_churn(long rounds) {
-    unsigned char *code = map_code(PAGE), *other = map_code(PAGE);
-    if (!code || !other) return failed("churn", "mmap", 0);
-    pthread_t spinner, runner;
-    if (pthread_create(&spinner, NULL, spin, NULL) || pthread_create(&runner, NULL, steady, other))
+    unsigned char *code = map_code(PAGE), *other = map_code(PAGE), *third = map_code(PAGE);
+    if (!code || !other || !third) return failed("churn", "mmap", 0);
+    pthread_t spinner, runner, caller;
+    if (pthread_create(&spinner, NULL, spin, NULL) || pthread_create(&runner, NULL, steady, other) ||
+        pthread_create(&caller, NULL, calling, third))
         return failed("churn", "pthread_create", 0);
     long wrong = 0;
     for (long i = 0; i < rounds; ++i) {
@@ -91,7 +116,9 @@ static int run_churn(long rounds) {
     atomic_store(&stop, 1);
     pthread_join(spinner, NULL);
     pthread_join(runner, NULL);
+    pthread_join(caller, NULL);
     if (wrong) return failed("churn", "stale code ran", wrong);
+    if (!atomic_load(&calls)) return failed("churn", "the calling thread made no system call", 0);
     if (atomic_load(&steady_wrong)) return failed("churn", "the steady thread ran wrong code", atomic_load(&steady_wrong));
     printf("ok churn %ld\n", rounds);
     return 0;
@@ -261,12 +288,124 @@ static int run_smc(long rounds) {
     return 0;
 }
 
+// ---- relink -----------------------------------------------------------------------------------
+
+enum { RELINK_CALLERS = 3, RELINK_BLOCKS = 64, RELINK_PASSES = 2000 };
+
+static unsigned char *relink_code;
+static atomic_long relink_wrong, relink_calls;
+
+// Writes `int loop(int n)`: RELINK_BLOCKS blocks of `add eax, 1`, a few NOPs and a `jmp` to the
+// next, run n times over; it returns RELINK_BLOCKS * n. The NOPs differ from block to block, so
+// that the translations' jumps fall everywhere in a cache line, also across two of them.
+static void write_relink(unsigned char *code) {
+    unsigned char *p = code;
+    *p++ = 0x89; *p++ = 0xf9; // mov ecx, edi
+    *p++ = 0x31; *p++ = 0xc0; // xor eax, eax
+    unsigned char *first = p;
+    for (int block = 0; block < RELINK_BLOCKS; ++block) {
+        *p++ = 0x83; *p++ = 0xc0; *p++ = 0x01; // add eax, 1
+        for (int nop = 0; nop < block * 7 % 13; ++nop) *p++ = 0x90;
+        *p++ = 0xe9; memset(p, 0, 4); p += 4; // jmp to what follows: a block of its own
+    }
+    *p++ = 0xff; *p++ = 0xc9; // dec ecx
+    int32_t back = (int32_t)(first - (p + 6));
+    *p++ = 0x0f; *p++ = 0x85; memcpy(p, &back, 4); p += 4; // jnz first
+    *p++ = 0xc3; // ret
+}
+
+static void *relink_caller(void *unused) {
+    (void)unused;
+    int (*loop)(int) = (int (*)(int))(void *)relink_code;
+    while (!atomic_load_explicit(&stop, memory_order_relaxed)) {
+        int got = loop(RELINK_PASSES);
+        if (got != RELINK_BLOCKS * RELINK_PASSES && !atomic_fetch_add(&relink_wrong, 1))
+            printf("relink: the loop returned %d, not %d\n", got, RELINK_BLOCKS * RELINK_PASSES);
+        atomic_fetch_add_explicit(&relink_calls, 1, memory_order_relaxed);
+    }
+    return NULL;
+}
+
+static int run_relink(long rounds) {
+    if (!(relink_code = map_code(PAGE))) return failed("relink", "mmap", 0);
+    write_relink(relink_code);
+    // Code that cannot change is what the engine links its jumps in.
+    if (mprotect(relink_code, PAGE, PROT_READ | PROT_EXEC)) return failed("relink", "mprotect", 0);
+    pthread_t callers[RELINK_CALLERS];
+    for (long i = 0; i < RELINK_CALLERS; ++i)
+        if (pthread_create(&callers[i], NULL, relink_caller, NULL)) return failed("relink", "pthread_create", i);
+    for (long i = 0; i < rounds; ++i) {
+        // The same protection again: still a change of the mapping, which drops the translations
+        // of its code and undoes the links into it.
+        if (mprotect(relink_code, PAGE, PROT_READ | PROT_EXEC)) return failed("relink", "mprotect", i);
+        pause_us(20);
+    }
+    atomic_store(&stop, 1);
+    for (int i = 0; i < RELINK_CALLERS; ++i) pthread_join(callers[i], NULL);
+    if (atomic_load(&relink_wrong)) return failed("relink", "a loop went wrong", atomic_load(&relink_wrong));
+    if (!atomic_load(&relink_calls)) return failed("relink", "no loop finished", 0);
+    printf("ok relink %ld\n", rounds);
+    return 0;
+}
+
+// ---- neighbour --------------------------------------------------------------------------------
+
+enum { NEIGHBOUR_WRITERS = 2 };
+
+static unsigned char *neighbour_code; // two pages: the function 16 bytes before the second
+static atomic_long neighbour_version, neighbour_done, neighbour_stale, neighbour_writes;
+
+static void *neighbour_caller(void *unused) {
+    (void)unused;
+    Generated run = (Generated)(void *)(neighbour_code + PAGE - 16);
+    while (!atomic_load_explicit(&stop, memory_order_relaxed)) {
+        long version = atomic_load_explicit(&neighbour_version, memory_order_acquire);
+        if (call_site(run) < version) atomic_fetch_add(&neighbour_stale, 1);
+        atomic_store_explicit(&neighbour_done, version, memory_order_release);
+    }
+    return NULL;
+}
+
+static void *neighbour_writer(void *argument) {
+    volatile long *data = (volatile long *)(void *)(neighbour_code + PAGE) + (intptr_t)argument * 64;
+    long writes = 0;
+    for (; !atomic_load_explicit(&stop, memory_order_relaxed); ++writes) data[writes % 64] = writes;
+    atomic_fetch_add(&neighbour_writes, writes);
+    return NULL;
+}
+
+static int run_neighbour(long rounds) {
+    if (!(neighbour_code = map_code(2 * PAGE))) return failed("neighbour", "mmap", 0);
+    emit_return(neighbour_code + PAGE - 16, 0);
+    pthread_t caller, writers[NEIGHBOUR_WRITERS];
+    if (pthread_create(&caller, NULL, neighbour_caller, NULL)) return failed("neighbour", "pthread_create", 0);
+    for (long i = 0; i < NEIGHBOUR_WRITERS; ++i)
+        if (pthread_create(&writers[i], NULL, neighbour_writer, (void *)(intptr_t)i))
+            return failed("neighbour", "pthread_create", i + 1);
+    for (long v = 1; v <= rounds; ++v) {
+        // The write drops the function's translation; the caller's next call translates it again,
+        // watching both pages meanwhile.
+        __atomic_store_n((int *)(void *)(neighbour_code + PAGE - 15), (int)v, __ATOMIC_RELAXED);
+        atomic_store_explicit(&neighbour_version, v, memory_order_release);
+        while (atomic_load_explicit(&neighbour_done, memory_order_acquire) < v) sched_yield();
+    }
+    atomic_store(&stop, 1);
+    pthread_join(caller, NULL);
+    for (int i = 0; i < NEIGHBOUR_WRITERS; ++i) pthread_join(writers[i], NULL);
+    if (atomic_load(&neighbour_stale)) return failed("neighbour", "the caller ran an older version", atomic_load(&neighbour_stale));
+    if (!atomic_load(&neighbour_writes)) return failed("neighbour", "no data was written", 0);
+    printf("ok neighbour %ld\n", rounds);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     long count = argc > 2 ? atol(argv[2]) : 20000;
     if (argc >= 2 && !strcmp(argv[1], "churn")) return run_churn(count);
     if (argc >= 2 && !strcmp(argv[1], "kicks")) return run_kicks(count);
     if (argc >= 2 && !strcmp(argv[1], "smc")) return run_smc(count);
-    fprintf(stderr, "usage: jit churn|kicks|smc [N]\n");
+    if (argc >= 2 && !strcmp(argv[1], "relink")) return run_relink(count);
+    if (argc >= 2 && !strcmp(argv[1], "neighbour")) return run_neighbour(count);
+    fprintf(stderr, "usage: jit churn|kicks|smc|relink|neighbour [N]\n");
     return 2;
 }

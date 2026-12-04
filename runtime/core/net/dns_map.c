@@ -7,7 +7,6 @@
 #include <string.h>
 
 void kernel_dns_map_init(KernelDnsMap *map) {
-    memset(map, 0, sizeof(*map));
     map->next = 1;
 }
 
@@ -186,6 +185,7 @@ static int64_t private_apply(const KernelDnsMapAccess *access, KernelDnsMapOpera
 
 const KernelDnsMapAccess *kernel_dns_map_private(KernelDnsPrivateMap *map) {
     map->access.apply = private_apply;
+    memset(&map->map, 0, sizeof(map->map));
     kernel_dns_map_init(&map->map);
     return &map->access;
 }

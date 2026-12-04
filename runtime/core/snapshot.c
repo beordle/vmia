@@ -534,8 +534,8 @@ static KernelTmpFs *tmpfs_of(const KernelFiles *files, unsigned index) {
     return NULL;
 }
 
-// The process's tmpfs attached by `name`, or NULL.
-static KernelTmpFs *tmpfs_named(const KernelFiles *files, const char *name) {
+// (core/snapshot.h)
+struct KernelTmpFs *kernel_snapshot_tmpfs_named(const KernelFiles *files, const char *name) {
     for (unsigned index = 0; index < files->mount_count; ++index) {
         KernelTmpFs *fs = tmpfs_of(files, index);
         if (fs && !strcmp(kernel_tmpfs_name(fs), name)) return fs;
@@ -543,11 +543,17 @@ static KernelTmpFs *tmpfs_named(const KernelFiles *files, const char *name) {
     return NULL;
 }
 
-// The tmpfs a shared mapping's identity (GuestRegion.object) names a file of, with its inode.
-static KernelTmpFs *tmpfs_of_object(const KernelFiles *files, uint64_t object, uint64_t *ino) {
+// The tmpfs a shared mapping's object (GuestRegion.object, core/object.h) is a file of, with its
+// inode; NULL for an object of another kind.
+static KernelTmpFs *tmpfs_of_object(const KernelFiles *files, const GuestMemory *memory, KernelObjectId object,
+                                    uint64_t *ino) {
+    KernelObjectKey key;
+    if (!kernel_object_valid(object) || !memory->objects || kernel_object_key(memory->objects, object, &key) ||
+        key.kind != KERNEL_OBJECT_TMPFS_NODE)
+        return NULL;
     for (unsigned index = 0; index < files->mount_count; ++index) {
         KernelTmpFs *fs = tmpfs_of(files, index);
-        if (fs && !kernel_tmpfs_identity_ino(fs, object, ino)) return fs;
+        if (fs && !kernel_tmpfs_identity_ino(fs, key.key[0], ino)) return fs;
     }
     return NULL;
 }
@@ -639,7 +645,7 @@ static int put_memory(KernelSnapshotSave *save, SnapshotWriter *out) {
         if (!region.size) continue;
         // A shared mapping of a tmpfs file is the file's, whose bytes its SNAPSHOT_TMPFS holds.
         uint64_t ino = 0;
-        KernelTmpFs *tmpfs = region.object ? tmpfs_of_object(save->files, region.object, &ino) : NULL;
+        KernelTmpFs *tmpfs = tmpfs_of_object(save->files, memory, region.object, &ino);
         if ((region.permissions & GUEST_SHARED) && !(region.permissions & GUEST_ANONYMOUS) && !tmpfs)
             return FAIL(save, -LINUX_ENOTSUP,
                         "a shared file mapping at 0x%llx: only shared mappings of tmpfs files are saved",
@@ -1030,8 +1036,10 @@ typedef struct {
     size_t region_count, region_capacity;
     // The run of shared mappings that one host mapping holds (restore_region): it is mapped up to
     // `shared_end`, and its next region may start at `shared_next`. Within it, the gaps between
-    // its regions, which go once every region is in (finish_memory).
-    uint64_t shared_end, shared_next;
+    // its regions, which go once every region is in (finish_memory). The run is one object of
+    // shared anonymous memory (core/object.h), from `shared_start` on.
+    uint64_t shared_start, shared_end, shared_next;
+    KernelObjectId shared_object;
     uint64_t (*gaps)[2];
     size_t gap_count, gap_capacity;
     const SnapshotReader *stream; // the stream, read ahead to find a run's end
@@ -1091,7 +1099,7 @@ static uint64_t granule_up(uint64_t address) { return (address + MM_GRANULE - 1)
 // follow it in the stream (with their pages between them) while each is shared and starts in a
 // granule the run touches. One shared mapping that the guest split (mprotect, munmap of a page in
 // its middle) is several regions in the same granules, which a host that maps shared memory a
-// granule at a time (windows/memory.h) can only map again as one; for a single process, that the
+// granule at a time (host/win32/memory.h) can only map again as one; for a single process, that the
 // pieces share one object or not makes no difference.
 static uint64_t shared_run_end(const SnapshotReader *stream, uint64_t end) {
     SnapshotReader ahead = *stream, in;
@@ -1119,20 +1127,25 @@ static int restore_object_region(KernelSnapshotRestore *restore, RestoreState *s
     uint64_t ino = snapshot_get_u64(in), offset = snapshot_get_u64(in);
     if (in->error || kind != REGION_TMPFS_FILE || !(region.permissions & GUEST_SHARED) || offset > UINT64_MAX - region.size)
         return FAIL(restore, -LINUX_EINVAL, "a mapping of the snapshot is damaged");
-    KernelTmpFs *fs = tmpfs_named(restore->files, name);
+    KernelTmpFs *fs = kernel_snapshot_tmpfs_named(restore->files, name);
     if (!fs) return FAIL(restore, -LINUX_ENODEV, "the snapshot maps a file of the tmpfs %s, which is not mounted here", name);
     MmSource source = {.writable = 1};
-    int error = kernel_tmpfs_node_object(fs, ino, offset + region.size, &source.host_file, &source.length, &source.object);
+    uint64_t identity;
+    int error = kernel_tmpfs_node_object(fs, ino, offset + region.size, &source.host_file, &source.length, &identity);
     if (error) return FAIL(restore, error, "the snapshot maps a file of the tmpfs %s that it does not hold", name);
+    source.object = kernel_object_tmpfs_key(identity);
     const MmSpace *space = restore->memory;
-    region.object = source.object;
+    GuestMemory *memory = space->memory;
     region.offset = offset;
+    if (memory->objects && (error = kernel_object_get(memory->objects, &source.object, &region.object)))
+        return FAIL(restore, error, "cannot keep the tmpfs file the snapshot maps");
     error = space->host->map(space, region.start.value, region.size, GUEST_READ | GUEST_WRITE, MM_SHARED, &source, offset);
-    if (error)
+    if (!error) error = mm_record_map_object(memory, region.start.value, region.size, region.permissions, region.object,
+                                             region.offset);
+    if (error) {
+        kernel_objects_unlisted(memory, region.object);
         return FAIL(restore, error, "cannot map the tmpfs file at 0x%llx on this host", (unsigned long long)region.start.value);
-    if ((error = mm_record_map_object(space->memory, region.start.value, region.size, region.permissions, region.object,
-                                      region.offset)))
-        return FAIL(restore, error, "cannot record a mapping");
+    }
     if ((error = grow((void **)&state->regions, &state->region_capacity, state->region_count, sizeof(GuestRegion))))
         return FAIL(restore, error, "out of memory");
     state->regions[state->region_count++] = region;
@@ -1159,6 +1172,7 @@ static int restore_region(KernelSnapshotRestore *restore, RestoreState *state, u
     // shared mapping is mapped with the regions that share its granules (shared_run_end).
     uint64_t start = region.start.value, end = start + region.size;
     int shared = !stack && (region.permissions & GUEST_SHARED), error = 0;
+    GuestMemory *memory = space->memory;
     if (shared && start >= state->shared_next && start < state->shared_end && end <= state->shared_end) {
         if (start > state->shared_next) {
             if ((error = grow((void **)&state->gaps, &state->gap_capacity, state->gap_count, sizeof(*state->gaps))))
@@ -1174,12 +1188,24 @@ static int restore_region(KernelSnapshotRestore *restore, RestoreState *state, u
                         (unsigned long long)start, (unsigned long long)(end - start),
                         error == -LINUX_EEXIST || error == -LINUX_EINVAL
                             ? "its address is taken, or this host cannot place it there" : "out of memory");
-        if (shared) state->shared_end = end;
+        if (shared) {
+            state->shared_start = start;
+            state->shared_end = end;
+            state->shared_object = (KernelObjectId){0, 0};
+            KernelObjectKey anonymous = {.kind = KERNEL_OBJECT_ANONYMOUS};
+            if (memory->objects && (error = kernel_object_get(memory->objects, &anonymous, &state->shared_object)))
+                return FAIL(restore, error, "cannot keep the shared memory at 0x%llx", (unsigned long long)start);
+        }
     }
     if (shared) state->shared_next = region.start.value + region.size;
-    if (stack) space->memory->stack = region;
-    else if ((error = mm_record_map(space->memory, region.start.value, region.size, region.permissions)))
+    if (stack) {
+        memory->stack = region;
+    } else if ((error = shared ? mm_record_map_object(memory, start, region.size, region.permissions, state->shared_object,
+                                                      start - state->shared_start)
+                               : mm_record_map(memory, start, region.size, region.permissions))) {
+        if (shared) kernel_objects_unlisted(memory, state->shared_object);
         return FAIL(restore, error, "cannot record a mapping");
+    }
     if ((error = grow((void **)&state->regions, &state->region_capacity, state->region_count, sizeof(GuestRegion))))
         return FAIL(restore, error, "out of memory");
     state->regions[state->region_count++] = region;
@@ -1286,7 +1312,7 @@ static int restore_process_table(KernelSnapshotRestore *restore, RestoreState *s
     KernelProcess *process = restore->process;
     KernelProcessTable *table = kernel_process_table(process);
     if (!table) return 0; // a host without one goes on with the pid it gave the process
-    KernelPidTable *saved = malloc(sizeof(*saved));
+    KernelPidTable *saved = calloc(1, sizeof(*saved));
     if (!saved) return FAIL(restore, -LINUX_ENOMEM, "out of memory");
     kernel_ptable_format(saved);
     const char *why = "";
@@ -1380,7 +1406,7 @@ static int restore_tmpfs(KernelSnapshotRestore *restore, RestoreState *state, ui
     char name[KERNEL_TMPFS_MOUNT_NAME];
     kernel_tmpfs_snapshot_name(in, name, sizeof(name));
     if (in->error) return FAIL(restore, in->error, "the snapshot's tmpfs is damaged");
-    KernelTmpFs *fs = tmpfs_named(restore->files, name);
+    KernelTmpFs *fs = kernel_snapshot_tmpfs_named(restore->files, name);
     if (!fs) return FAIL(restore, -LINUX_ENODEV, "the snapshot has files of the tmpfs %s, which is not mounted here", name);
     int error = grow((void **)&state->tmpfs, &state->tmpfs_capacity, state->tmpfs_count, sizeof(*state->tmpfs));
     if (error) return FAIL(restore, error, "out of memory");
@@ -1398,7 +1424,7 @@ static int tmpfs_file_restore(KernelSnapshotRestore *restore, uint32_t version, 
     uint64_t ino = snapshot_get_u64(in), offset = snapshot_get_u64(in);
     unsigned open_flags = snapshot_get_u32(in);
     if (in->error || offset > INT64_MAX) return FAIL(restore, -LINUX_EINVAL, "the snapshot's files are damaged");
-    KernelTmpFs *fs = tmpfs_named(restore->files, name);
+    KernelTmpFs *fs = kernel_snapshot_tmpfs_named(restore->files, name);
     if (!fs) return FAIL(restore, -LINUX_ENODEV, "the snapshot has a file of the tmpfs %s, which is not mounted here", name);
     int error = kernel_tmpfs_open_node(fs, ino, open_flags, (int64_t)offset, out);
     return error ? FAIL(restore, error, "the snapshot has a file of the tmpfs %s that it does not hold", name) : 0;

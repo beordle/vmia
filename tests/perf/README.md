@@ -115,6 +115,8 @@ indirect branches, code layout, block linking. Self-timed in the guest.
 | `io.write`, `io.read` | 1 MiB sequential writes, then reads, of a 64 MiB file (MB/s): bulk data through the fd layer |
 | `io.small-files` | create, `stat`, `open`, `close`, `unlink` of 1,000 files (ns per file): path resolution and fd table |
 | `io.walk` | `nftw` over a tree of 2,000 files in 200 directories (ns per entry): `getdents64` and `stat` |
+| `io.walk-mt` | four threads of one process each run `io.walk`'s `nftw` over the same tree at once (ns per entry of all walks together, pinned to all CPUs): whether the path calls of one process run in parallel; a runtime that does not serialize them reports about a quarter of `io.walk` |
+| `io.walk-image` | `io.walk` of a tree made when the bench root is built (`micro -m`), with the root declared immutable for the run (`ELFRUN_ROOT_CACHE=immutable`: read-only, names and stats from memory, `runtime/core/fs/indexfs.h`; native runs it in the bench root, other comparators are n/a): what a walk costs when no host call is needed |
 | `io.walk-overlay` | `io.walk` with the root an overlay: the bench root as its lower layer over an empty upper layer for each run (`ELFRUN_ROOT_UPPER`; native runs it in the bench root, other comparators are n/a): the overlay's lookups and their caching (`runtime/core/fs/overlayfs.h`) |
 
 Under vmia with `ELFRUN_ROOT`, under gVisor (through its gofer) and in Firecracker (a virtio block
@@ -182,8 +184,8 @@ because it makes the gate portable between machines.
 | Comparator | How it runs a case | Available here |
 | --- | --- | --- |
 | `native` | the program directly; rootfs cases with `chroot` (the harness runs as root here; elsewhere `unshare -r` with a bind mount) | yes |
-| `vmia` (`linux` backend) | `runtime/linux` worker built by `runtime/linux/build.sh`; `ELFRUN_CPU`, `ELFRUN_ROOT` for rootfs cases | yes |
-| `vmia` (`windows-wine` backend) | the Windows x64 worker's engine-test build (`windows/build_x86_64.sh --engine-test`) under wine, `--rootfs`, `--cpu=` | yes, **indicative only** (below) |
+| `vmia` (`linux` backend) | `runtime/worker/linux_x86_64.c` worker built by `runtime/tools/build_linux.sh`; `ELFRUN_CPU`, `ELFRUN_ROOT` for rootfs cases | yes |
+| `vmia` (`windows-wine` backend) | the Windows x64 worker's engine-test build (`tools/build_windows.sh --engine-test`) under wine, `--rootfs`, `--cpu=` | yes, **indicative only** (below) |
 | `runsc-systrap`, `runsc-ptrace` | gVisor `runsc run` on a generated OCI bundle whose root is the benchmark rootfs (or a minimal one holding the static programs); `--network=none` (its netstack still has loopback), `--ignore-cgroups`; the I/O work directory bind-mounted | yes: release `20241118.0` downloaded from `storage.googleapis.com/gvisor/releases` works with both platforms here. Ubuntu's `runsc` package (20230807) hangs at sandbox start and is not used. The KVM platform needs `/dev/kvm` |
 | `qemu` | `qemu-x86_64 -cpu max` (TCG: a real emulator on the same architecture); rootfs cases run with `-L ROOT` (QEMU loads the interpreter and libraries from the root; it does not confine the program, so the run's guest-path arguments, `/bench/...`, are passed as host paths) | yes: Ubuntu's `qemu-user` 8.2.2 installs and runs |
 | `firecracker` | a microVM booting the same rootfs as an ext4 image, whose init runs the case and prints its result line on the serial console | **no**: there is no `/dev/kvm` here (this machine is itself a Firecracker guest, kernel `6.18.44-fc`). The runner is written so the suite runs it unchanged on a KVM host (`--firecracker BIN --kernel VMLINUX`) |

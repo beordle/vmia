@@ -5,6 +5,7 @@
 //
 //   smoke            run every check, print "ok NAME" or "FAIL NAME: ...", exit 0 if all pass
 //   smoke exit N     exit with status N
+//   smoke stdio      fstat the standard streams (a host file's under wine), print "stdio ok"
 //   smoke fault      dereference a null pointer
 //   smoke isa        run one instruction of each of AVX2, BMI2, MOVBE, AVX-512 and AVX512-FP16,
 //                    and LZCNT, and print what came of each, for tests/linux/run.sh to compare;
@@ -23,6 +24,16 @@
 //                    over the lower layer "smoke overlay-lower" makes; they change the overlay
 //   smoke overlay-lower DIR
 //                    make that lower layer in DIR, which must not exist (run on the host)
+//   smoke statwalk DIR
+//                    print every entry below DIR (DIR's mount only) in name order: what lstat
+//                    says of it but its access time, a link's target and what stat says through
+//                    it, whether a regular file opens, a directory's listing; for comparing a
+//                    root with and without the index of an immutable root (core/fs/indexfs.h)
+//   smoke immutable  run the checks of an immutable root that is the overlay lower layer
+//                    ("smoke overlay-lower") with nothing above it: read-only, names from memory
+//   smoke immutable-changed
+//                    with that layer below an overlay: write /ready, then expect /etc/issue,
+//                    which the host changes once /ready appears, to fail to open with ESTALE
 
 #define _GNU_SOURCE
 #include <dirent.h>
@@ -32,6 +43,7 @@
 #include <linux/futex.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sched.h>
 #include <setjmp.h>
 #include <signal.h>
 #include <spawn.h>
@@ -54,6 +66,7 @@
 #include <arpa/inet.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
+#include <sys/sysinfo.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <sys/utsname.h>
@@ -210,6 +223,21 @@ static void check_code(void) {
     if (rw != MAP_FAILED) munmap(rw, page);
     if (rx != MAP_FAILED) munmap(rx, page);
     if (fd >= 0) close(fd);
+
+    // HotSpot's test for a 486: RFLAGS.AC toggled with POPF reads back with PUSHF, then the old
+    // flags come back. With AC set the CPU checks alignment, for the engine's code as well.
+    uint64_t toggled = 0;
+    for (int round = 0; round < 100; ++round) {
+        uint64_t before, after;
+        __asm__ volatile("pushfq\n\tpop %%rcx\n\tmov %%rcx, %%rax\n\txor $0x40000, %%rax\n\t"
+                         "push %%rax\n\tpopfq\n\tpushfq\n\tpop %%rax\n\tcmp %%rax, %%rcx\n\tjne 1f\n\tnop\n"
+                         "1:\n\tmov %%rcx, %0\n\tmov %%rax, %1\n\tpush %%rcx\n\tpopfq"
+                         : "=r"(before), "=r"(after)
+                         :
+                         : "rax", "rcx", "cc", "memory");
+        toggled |= before ^ after;
+    }
+    report("code-alignment-flag", (toggled & 0x40000) != 0, "RFLAGS.AC did not toggle");
 }
 
 // A transaction (RTM) that aborts goes on at XBEGIN's fallback, relative to XBEGIN as a branch is,
@@ -311,7 +339,7 @@ static int write_file(const char *path, int flags, const char *text) {
 // The lower layer check_overlay expects.
 static int make_overlay_lower(const char *top) {
     static const char *const directories[] = {"", "/bin", "/etc", "/etc/dir", "/tmp", "/usr", "/usr/lib",
-                                             "/opt", "/opt/deep"};
+                                             "/opt", "/opt/deep", "/var", "/var/tmp"};
     static const char *const files[][2] = {{"/etc/issue", "lower\n"}, {"/etc/dir/x", "x"}, {"/bin/ls", "ls"},
                                            {"/usr/lib/a", "a"},         {"/opt/deep/f", "f"}, {"/opt/g", "g"}};
     char path[4096];
@@ -319,11 +347,156 @@ static int make_overlay_lower(const char *top) {
         snprintf(path, sizeof(path), "%s%s", top, directories[i]);
         if (mkdir(path, 0755)) return 1;
     }
+    // Sticky and writable by all, as Alpine's.
+    snprintf(path, sizeof(path), "%s/var/tmp", top);
+    if (chmod(path, 01777)) return 1;
     for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); ++i) {
         snprintf(path, sizeof(path), "%s%s", top, files[i][0]);
         if (!write_file(path, O_CREAT | O_EXCL, files[i][1])) return 1;
     }
     return 0;
+}
+
+// statwalk: entry `name` of directory `dir`, at `path`, and everything below it in mount `device`.
+// The ".." of the top is not shown: of a root it is the host's directory above it, except where the
+// root's names come from an index, which shows the root itself, as Linux does for its own "/".
+static int by_name(const void *left, const void *right) {
+    return strcmp(*(char *const *)left, *(char *const *)right);
+}
+
+static void walk_entry(int dir, const char *name, const char *path, dev_t device, int top) {
+    struct stat status;
+    if (fstatat(dir, name, &status, AT_SYMLINK_NOFOLLOW)) {
+        printf("%s lstat errno %d\n", path, errno);
+        return;
+    }
+    if (status.st_dev != device) {
+        printf("%s another mount\n", path);
+        return;
+    }
+    printf("%s dev=%llx ino=%llu mode=%o nlink=%llu uid=%u gid=%u rdev=%llx size=%lld blksize=%lld blocks=%lld "
+           "mtime=%lld.%09ld ctime=%lld.%09ld\n",
+           path, (unsigned long long)status.st_dev, (unsigned long long)status.st_ino, (unsigned)status.st_mode,
+           (unsigned long long)status.st_nlink, (unsigned)status.st_uid, (unsigned)status.st_gid,
+           (unsigned long long)status.st_rdev, (long long)status.st_size, (long long)status.st_blksize,
+           (long long)status.st_blocks, (long long)status.st_mtim.tv_sec, status.st_mtim.tv_nsec,
+           (long long)status.st_ctim.tv_sec, status.st_ctim.tv_nsec);
+    if (S_ISLNK(status.st_mode)) {
+        char target[4096];
+        ssize_t length = readlinkat(dir, name, target, sizeof(target) - 1);
+        target[length > 0 ? length : 0] = 0;
+        struct stat through;
+        int error = fstatat(dir, name, &through, 0) ? errno : 0;
+        printf("  -> %s (%zd) => %s mode=%o ino=%llu\n", target, length, error ? strerror(error) : "ok",
+               error ? 0 : (unsigned)through.st_mode, error ? 0 : (unsigned long long)through.st_ino);
+    } else if (S_ISREG(status.st_mode)) {
+        int fd = openat(dir, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        struct stat opened;
+        int same = fd >= 0 && !fstat(fd, &opened) && opened.st_ino == status.st_ino && opened.st_size == status.st_size;
+        printf("  open %s\n", fd < 0 ? strerror(errno) : same ? "same" : "different");
+        if (fd >= 0) close(fd);
+    } else if (S_ISDIR(status.st_mode)) {
+        int fd = openat(dir, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        DIR *listing = fd >= 0 ? fdopendir(fd) : NULL;
+        if (!listing) {
+            printf("  opendir errno %d\n", errno);
+            if (fd >= 0) close(fd);
+            return;
+        }
+        char **names = NULL;
+        size_t count = 0;
+        struct dirent *entry;
+        while ((entry = readdir(listing))) {
+            char line[600];
+            if (top && !strcmp(entry->d_name, "..")) continue;
+            snprintf(line, sizeof(line), "%s ino=%llu type=%u", entry->d_name, (unsigned long long)entry->d_ino,
+                     (unsigned)entry->d_type);
+            names = realloc(names, (count + 1) * sizeof(*names));
+            names[count++] = strdup(line);
+        }
+        qsort(names, count, sizeof(*names), by_name);
+        for (size_t i = 0; i < count; ++i) printf("  entry %s\n", names[i]);
+        for (size_t i = 0; i < count; ++i) {
+            char *child = names[i];
+            *strchr(child, ' ') = 0;
+            if (strcmp(child, ".") && strcmp(child, "..")) {
+                char below[4096];
+                snprintf(below, sizeof(below), "%s/%s", strcmp(path, "/") ? path : "", child);
+                walk_entry(dirfd(listing), child, below, device, 0);
+            }
+            free(child);
+        }
+        free(names);
+        closedir(listing);
+    }
+}
+
+static int statwalk(const char *top) {
+    struct stat status;
+    if (lstat(top, &status)) return 1;
+    walk_entry(AT_FDCWD, top, top, status.st_dev, 1);
+    return 0;
+}
+
+static int exists(const char *path);
+
+// An immutable root with nothing above it (core/fs/indexfs.h): it cannot change, names that do not
+// exist are known not to, and directories open, list and serve as working directories.
+static void check_immutable(void) {
+    report("immutable-write", open("/etc/issue", O_WRONLY) < 0 && errno == EROFS, "open /etc/issue for writing");
+    report("immutable-create", open("/etc/new", O_WRONLY | O_CREAT, 0644) < 0 && errno == EROFS, "creating /etc/new");
+    report("immutable-mkdir", mkdir("/new", 0755) && errno == EROFS, "mkdir /new");
+    report("immutable-unlink", unlink("/etc/issue") && errno == EROFS, "unlink /etc/issue");
+    report("immutable-missing", open("/etc/nope", O_RDONLY) < 0 && errno == ENOENT, "open of a missing name");
+    report("immutable-missing-dir", !exists("/nope/x") && errno == ENOENT, "stat below a missing directory");
+    report("immutable-notdir", !exists("/etc/issue/x") && errno == ENOTDIR, "stat below a file");
+    report("immutable-read", !strcmp(contents("/etc/issue"), "lower\n"), "cat /etc/issue");
+    report("immutable-link", !strcmp(contents("/etc/lib/a"), "a"), "cat through a link to a directory");
+    char target[64];
+    ssize_t length = readlink("/bin/sh", target, sizeof(target));
+    report("immutable-readlink", length == 2 && !memcmp(target, "ls", 2), "readlink /bin/sh");
+    report("immutable-dangling", !exists("/etc/dangling") && errno == ENOENT, "stat of a dangling link");
+    report("immutable-access", !access("/bin/ls", R_OK) && access("/bin/ls", W_OK) && errno == EROFS,
+           "access(R_OK) and access(W_OK) of /bin/ls");
+    struct statfs info;
+    report("immutable-statfs", !statfs("/", &info) && (info.f_flags & 1 /* ST_RDONLY */), "statfs / says read-only");
+    report("immutable-listing", lists("/etc/dir", "x") == 1 && lists("/etc", "issue") == 1 && lists("/", "opt") == 1,
+           "listing /etc/dir, /etc and /");
+    int etc = open("/etc", O_RDONLY | O_DIRECTORY);
+    int fd = etc >= 0 ? openat(etc, "dir/x", O_RDONLY) : -1;
+    report("immutable-openat", fd >= 0, "openat(/etc, dir/x)");
+    if (fd >= 0) close(fd);
+    char link[64], where[256];
+    snprintf(link, sizeof(link), "/proc/self/fd/%d", etc);
+    length = etc >= 0 ? readlink(link, where, sizeof(where) - 1) : -1;
+    where[length > 0 ? length : 0] = 0;
+    report("immutable-describe", !strcmp(where, "/etc"), "readlink /proc/self/fd of /etc");
+    report("immutable-fchdir", etc >= 0 && !fchdir(etc) && !strcmp(contents("dir/x"), "x") &&
+                                   getcwd(where, sizeof(where)) && !strcmp(where, "/etc"),
+           "fchdir to /etc, then a relative path and getcwd");
+    report("immutable-dotdot", !chdir("dir/../../opt") && exists("deep/f") && exists("../etc/issue"),
+           "chdir through .. and relative paths");
+    if (etc >= 0) close(etc);
+    // A child sees the same, and a program of the layer runs (its pages mapped from the host file).
+    pid_t child = fork();
+    if (child == 0) _exit(!exists("/opt/deep/f") || exists("/opt/nope"));
+    int status = 0;
+    report("immutable-child", child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) &&
+                                  WEXITSTATUS(status) == 0, "the same names in a child");
+}
+
+// The contract broken: a file of the immutable layer changes on the host after the index has it.
+static void check_immutable_changed(void) {
+    report("changed-before", !strcmp(contents("/etc/issue"), "lower\n"), "cat /etc/issue");
+    report("changed-ready", write_file("/ready", O_CREAT, "1"), "echo 1 > /ready (the upper layer)");
+    int refused = 0;
+    for (int i = 0; i < 2000 && !refused; ++i) {
+        int fd = open("/etc/issue", O_RDONLY);
+        refused = fd < 0 && errno == ESTALE;
+        if (fd >= 0) close(fd);
+        if (!refused) usleep(5000);
+    }
+    report("changed-refused", refused, "open of /etc/issue after the host changed it: ESTALE");
 }
 
 // Path resolution through the directory entry cache (runtime/refactor/18-path-resolution.md): what
@@ -448,6 +621,12 @@ static void check_overlay(void) {
     report("overlay-mmap-new", map != MAP_FAILED && !memcmp(map, "mapped", 6), "mmap of a new file");
     if (map != MAP_FAILED) munmap(map, 4096);
     if (fd >= 0) close(fd);
+    // The first file made in a sticky directory of the lower layer copies the directory up, without
+    // the sticky bit where the upper layer cannot keep it (a Windows directory under wine): sqlite
+    // makes its temporary files in /var/tmp.
+    report("overlay-sticky-copy-up",
+           write_file("/var/tmp/f", O_CREAT | O_EXCL, "f") && !strcmp(contents("/var/tmp/f"), "f"),
+           "the first file in /var/tmp (01777)");
     check_overlay_children();
     // The network identity's /etc/hostname is mounted over the overlay, read-only.
     errno = 0;
@@ -471,6 +650,22 @@ static void check_filesystem(void) {
     struct stat status;
     report("ftruncate", ftruncate(fd, 5) == 0 && fstat(fd, &status) == 0 && status.st_size == 5, "ftruncate");
     report("create-mode", (status.st_mode & 0777) == 0640 && S_ISREG(status.st_mode), "mode of a new file");
+    // A regular file takes and gives a whole large transfer in one call, which callers count on
+    // (Python's importlib writes a resource it extracts with one os.write).
+    enum { LARGE = 300000 };
+    unsigned char *large = malloc(LARGE), *back = calloc(1, LARGE);
+    for (size_t i = 0; large && i < LARGE; ++i) large[i] = (unsigned char)(i * 7);
+    int large_fd = open("large", O_RDWR | O_CREAT | O_TRUNC, 0600);
+    struct iovec halves[2] = {{back, LARGE / 3}, {back + LARGE / 3, LARGE - LARGE / 3}};
+    report("file-large-transfer",
+           large && back && large_fd >= 0 && write(large_fd, large, LARGE) == LARGE && lseek(large_fd, 0, SEEK_SET) == 0 &&
+               read(large_fd, back, LARGE) == LARGE && !memcmp(large, back, LARGE) && lseek(large_fd, 0, SEEK_SET) == 0 &&
+               memset(back, 0, LARGE) && readv(large_fd, halves, 2) == LARGE && !memcmp(large, back, LARGE),
+           "a write or read of 300000 bytes came short");
+    if (large_fd >= 0) close(large_fd);
+    unlink("large");
+    free(large);
+    free(back);
     report("fchmod", fchmod(fd, 0600) == 0 && stat("file", &status) == 0 && (status.st_mode & 0777) == 0600,
            "fchmod");
     snprintf(fd_path, sizeof(fd_path), "/proc/self/fd/%d", fd);
@@ -518,6 +713,121 @@ static void check_filesystem(void) {
     report("dev-null", null >= 0 && write(null, "x", 1) == 1, "/dev/null");
     if (null >= 0) close(null);
     report("dotdot-root", chdir("/../..") == 0 && getcwd(cwd, sizeof(cwd)) && !strcmp(cwd, "/"), ".. above /");
+}
+
+// A directory's listing (runtime/core/fs/listing.h): getdents64 into a buffer that holds two
+// records, d_off and lseek(SEEK_CUR) agreeing, telldir and seekdir, rewinddir, and a directory
+// that changes while it is read (POSIX: every name neither made nor removed meanwhile comes
+// exactly once).
+enum { LISTED = 300 };
+
+// Names "eNNN" seen in getdents64 records: counts per number in seen[], the others in *other.
+static int count_records(const char *buffer, long length, int seen[LISTED + 100], int *other, int64_t *last_off) {
+    for (long at = 0; at < length;) {
+        struct linux_dirent64 {
+            uint64_t ino;
+            int64_t off;
+            unsigned short reclen;
+            unsigned char type;
+            char name[];
+        } const *record = (const void *)(buffer + at);
+        if (record->reclen < 20 || at + record->reclen > length) return 0;
+        int number;
+        if (sscanf(record->name, "e%d", &number) == 1 && number >= 0 && number < LISTED + 100) ++seen[number];
+        else ++*other;
+        *last_off = record->off;
+        at += record->reclen;
+    }
+    return 1;
+}
+
+static void check_listing(void) {
+    char base[] = "/tmp/smoke-list.XXXXXX", path[64];
+    report("list-mkdtemp", mkdtemp(base) != NULL, "mkdtemp below /tmp");
+    int made = 1;
+    for (int number = 0; number < LISTED && made; ++number) {
+        snprintf(path, sizeof(path), "%s/e%03d", base, number);
+        int fd = open(path, O_WRONLY | O_CREAT, 0600);
+        made = fd >= 0 && close(fd) == 0;
+    }
+    report("list-make", made, "making the files");
+
+    // getdents64 two records at a time; d_off of the last record is where lseek says it is.
+    int directory = open(base, O_RDONLY | O_DIRECTORY);
+    int seen[LISTED + 100] = {0}, other = 0, calls = 0, positions = 1;
+    char small[64];
+    long length;
+    int64_t last = 0;
+    while ((length = syscall(SYS_getdents64, directory, small, sizeof(small))) > 0 && calls < 10000) {
+        ++calls;
+        if (!count_records(small, length, seen, &other, &last)) break;
+        positions &= lseek(directory, 0, SEEK_CUR) == last;
+    }
+    int once = 1;
+    for (int number = 0; number < LISTED; ++number) once &= seen[number] == 1;
+    report("list-small-buffer", length == 0 && once && other == 2, "every name once, with . and ..");
+    report("list-position", positions && calls > LISTED / 3, "lseek(SEEK_CUR) is the last record's d_off");
+    errno = 0;
+    report("list-too-small", lseek(directory, 0, SEEK_SET) == 0 &&
+                                 syscall(SYS_getdents64, directory, small, 8) == -1 && errno == EINVAL,
+           "expected EINVAL for a buffer without room for a record");
+    close(directory);
+
+    // telldir and seekdir: the entry after a position comes again after seeking back to it.
+    DIR *stream = opendir(base);
+    struct dirent *entry = NULL;
+    for (int index = 0; stream && index < 150 && (entry = readdir(stream)); ++index) {
+    }
+    long middle = stream ? telldir(stream) : -1;
+    char after[256] = "";
+    if (stream && (entry = readdir(stream))) snprintf(after, sizeof(after), "%s", entry->d_name);
+    int rest = 0;
+    while (stream && readdir(stream)) ++rest;
+    if (stream) seekdir(stream, middle);
+    entry = stream ? readdir(stream) : NULL;
+    report("list-seekdir", *after && entry && !strcmp(entry->d_name, after) && rest == LISTED + 2 - 151,
+           "the entry after telldir's position");
+    int again = 0;
+    if (stream) rewinddir(stream);
+    while (stream && readdir(stream)) ++again;
+    report("list-rewinddir", again == LISTED + 2, "everything again after rewinddir");
+
+    // Changes while the listing is read: 20 names made, the 10 last-numbered removed (which may
+    // or may not come), and every other name exactly once.
+    if (stream) rewinddir(stream);
+    memset(seen, 0, sizeof(seen));
+    for (int index = 0; stream && index < 50 && (entry = readdir(stream)); ++index) {
+        int number;
+        if (sscanf(entry->d_name, "e%d", &number) == 1 && number >= 0 && number < LISTED + 100) ++seen[number];
+    }
+    for (int number = LISTED; number < LISTED + 20; ++number) {
+        snprintf(path, sizeof(path), "%s/e%03d", base, number);
+        int fd = open(path, O_WRONLY | O_CREAT, 0600);
+        if (fd >= 0) close(fd);
+    }
+    for (int number = LISTED - 10; number < LISTED; ++number) {
+        snprintf(path, sizeof(path), "%s/e%03d", base, number);
+        unlink(path);
+    }
+    while (stream && (entry = readdir(stream))) {
+        int number;
+        if (sscanf(entry->d_name, "e%d", &number) == 1 && number >= 0 && number < LISTED + 100) ++seen[number];
+    }
+    once = 1;
+    for (int number = 0; number < LISTED + 20; ++number)
+        once &= number < LISTED - 10 ? seen[number] == 1 : seen[number] <= 1;
+    report("list-changing", once, "a name neither made nor removed came twice or not at all");
+    again = 0;
+    if (stream) rewinddir(stream);
+    while (stream && readdir(stream)) ++again;
+    report("list-rewind-new", again == LISTED + 2 + 20 - 10, "rewinddir shows the names made since");
+    if (stream) closedir(stream);
+
+    for (int number = 0; number < LISTED + 20; ++number) {
+        snprintf(path, sizeof(path), "%s/e%03d", base, number);
+        unlink(path);
+    }
+    report("list-cleanup", rmdir(base) == 0, "removing the directory");
 }
 
 // The older and vectored file calls, made directly: utime, utimes, futimesat, the old getdents, preadv,
@@ -662,6 +972,21 @@ static void check_time(void) {
     int64_t elapsed = (end.tv_sec - start.tv_sec) * 1000000000LL + (end.tv_nsec - start.tv_nsec);
     report("clock-advances", elapsed >= 10 * 1000 * 1000, "monotonic clock did not advance across the sleep");
     report("time", time(NULL) > 1600000000, "wall clock");
+    // getrusage (x86-64's 98): the process's CPU time grows with its work, in normalized timevals.
+    struct rusage before, after;
+    int got = getrusage(RUSAGE_SELF, &before) == 0;
+    volatile uint64_t spin = 0;
+    for (uint64_t i = 0; i < 50 * 1000 * 1000; ++i) spin += i;
+    got = got && getrusage(RUSAGE_SELF, &after) == 0;
+    int64_t used_us = (after.ru_utime.tv_sec + after.ru_stime.tv_sec) * 1000000LL + after.ru_utime.tv_usec +
+                      after.ru_stime.tv_usec;
+    int64_t before_us = (before.ru_utime.tv_sec + before.ru_stime.tv_sec) * 1000000LL + before.ru_utime.tv_usec +
+                        before.ru_stime.tv_usec;
+    struct rusage thread, children;
+    report("getrusage", got && after.ru_utime.tv_usec < 1000000 && before_us >= 0 && used_us > before_us &&
+                        used_us < 3600LL * 1000000 && getrusage(RUSAGE_THREAD, &thread) == 0 &&
+                        getrusage(RUSAGE_CHILDREN, &children) == 0 && getrusage(7, &thread) == -1 && errno == EINVAL,
+           "getrusage");
 }
 
 static void check_process(void) {
@@ -681,6 +1006,30 @@ static void check_process(void) {
                         previous.sa_handler == SIG_IGN, "disposition did not round-trip");
     char cwd[4096];
     report("getcwd", getcwd(cwd, sizeof(cwd)) && cwd[0] == '/', "getcwd");
+    // chdir(".") keeps the working directory (Go's exec.Cmd with Dir "." does it in the child).
+    struct stat here;
+    char again[4096];
+    report("chdir-dot", chdir(".") == 0 && stat(".", &here) == 0 && S_ISDIR(here.st_mode) && chdir("/tmp") == 0 &&
+                        chdir(".") == 0 && stat(".", &here) == 0 && S_ISDIR(here.st_mode) &&
+                        getcwd(again, sizeof(again)) && !strcmp(again, "/tmp") && chdir(cwd) == 0,
+           "the working directory after chdir(\".\")");
+    // What runtimes size themselves by (Go's GOMAXPROCS, HotSpot's threads and heap): the CPUs the
+    // process may run on, the one it runs on, its nice value and the machine's memory.
+    cpu_set_t cpus;
+    CPU_ZERO(&cpus);
+    unsigned cpu = ~0u, node = ~0u;
+    errno = 0;
+    int nice_value = getpriority(PRIO_PROCESS, 0);
+    int nice_errno = errno;
+    struct sched_param param = {.sched_priority = -1};
+    report("sched", sched_getaffinity(0, sizeof(cpus), &cpus) == 0 && CPU_COUNT(&cpus) >= 1 &&
+                    syscall(SYS_getcpu, &cpu, &node, NULL) == 0 && CPU_ISSET(cpu, &cpus) && sched_getcpu() == (int)cpu &&
+                    nice_value >= -20 && nice_value <= 19 && nice_errno == 0 && syscall(SYS_sched_getparam, 0, &param) == 0 &&
+                    param.sched_priority == 0 && syscall(SYS_sched_getscheduler, 0) == SCHED_OTHER,
+           "affinity, getcpu, getpriority or the scheduling policy");
+    struct sysinfo info = {0};
+    report("sysinfo", sysinfo(&info) == 0 && info.totalram > 0 && info.mem_unit > 0 && info.freeram <= info.totalram,
+           "sysinfo");
 }
 
 // ---- Threads and processes ------------------------------------------------------------------------
@@ -700,6 +1049,38 @@ static void *count_up(void *argument) {
     }
     long own_tid = syscall(SYS_gettid) != getpid();
     return (void *)(intptr_t)(thread_local_value * 2 + own_tid);
+}
+
+// Detached threads end through musl's __unmapself: munmap of their own stack, then exit, with
+// nothing on the stack in between. Signals to the process meanwhile stop threads at safe points,
+// also between the two (HotSpot's threads ending at JVM exit).
+static int detached_done;
+static void count_signal(int signal) { (void)signal; }
+static void *end_detached(void *argument) {
+    (void)argument;
+    __atomic_fetch_add(&detached_done, 1, __ATOMIC_RELAXED);
+    return NULL;
+}
+
+static void check_detached_threads(void) {
+    enum { DETACHED = 500 };
+    struct sigaction action = {.sa_handler = count_signal}, previous;
+    sigaction(SIGUSR1, &action, &previous);
+    pthread_attr_t detached;
+    pthread_attr_init(&detached);
+    pthread_attr_setdetachstate(&detached, PTHREAD_CREATE_DETACHED);
+    int created = 0;
+    for (; created < DETACHED; ++created) {
+        pthread_t thread;
+        if (pthread_create(&thread, &detached, end_detached, NULL)) break;
+        for (int k = 0; k < 3; ++k) kill(getpid(), SIGUSR1);
+    }
+    pthread_attr_destroy(&detached);
+    for (int wait = 0; wait < 5000 && __atomic_load_n(&detached_done, __ATOMIC_RELAXED) < created; ++wait)
+        usleep(1000);
+    sigaction(SIGUSR1, &previous, NULL);
+    report("thread-detached-exit", created == DETACHED && __atomic_load_n(&detached_done, __ATOMIC_RELAXED) == DETACHED,
+           "detached threads did not all end");
 }
 
 static void check_threads(void) {
@@ -1009,6 +1390,109 @@ static void check_terminal(void) {
     close(controller);
 }
 
+// Go's forkExec (os/exec, its TestConcurrentExec): threads vfork and execve at once, each waiting
+// for the end of an O_CLOEXEC pipe that the exec closes. A child that execs and stays ("smoke
+// pause") must not keep another thread's pipe open. Returns how many pipes stayed open.
+enum { VFORK_EXEC_ROUNDS = 20, VFORK_EXEC_THREADS = 8 };
+
+static void *vfork_exec_rounds(void *argument) {
+    int stays = (int)(intptr_t)argument;
+    pid_t children[VFORK_EXEC_ROUNDS];
+    intptr_t open_pipes = 0;
+    for (int round = 0; round < VFORK_EXEC_ROUNDS; ++round) {
+        children[round] = -1;
+        int status[2];
+        if (pipe2(status, O_CLOEXEC)) return (void *)(intptr_t)VFORK_EXEC_ROUNDS;
+        char *pause_argv[] = {"smoke", "pause", NULL};
+        char *exit_argv[] = {"smoke", "exit", "0", NULL};
+        pid_t pid = vfork();
+        if (pid == 0) {
+            execve("/proc/self/exe", stays ? pause_argv : exit_argv, environ);
+            _exit(127);
+        }
+        close(status[1]);
+        struct pollfd end = {.fd = status[0], .events = POLLIN};
+        char byte;
+        if (poll(&end, 1, 2000) != 1 || read(status[0], &byte, 1) != 0) ++open_pipes;
+        close(status[0]);
+        children[round] = pid;
+        if (!stays && pid > 0) waitpid(pid, NULL, 0);
+    }
+    for (int round = 0; stays && round < VFORK_EXEC_ROUNDS; ++round) {
+        if (children[round] <= 0) continue;
+        kill(children[round], SIGKILL);
+        waitpid(children[round], NULL, 0);
+    }
+    return (void *)open_pipes;
+}
+
+static void check_concurrent_vfork_exec(void) {
+    pthread_t threads[VFORK_EXEC_THREADS];
+    int started = 0;
+    for (; started < VFORK_EXEC_THREADS; ++started)
+        if (pthread_create(&threads[started], NULL, vfork_exec_rounds, (void *)(intptr_t)(started & 1))) break;
+    intptr_t open_pipes = 0;
+    for (int i = 0; i < started; ++i) {
+        void *result;
+        pthread_join(threads[i], &result);
+        open_pipes += (intptr_t)result;
+    }
+    report("vfork-exec-cloexec", started == VFORK_EXEC_THREADS && open_pipes == 0,
+           "a child kept another thread's close-on-exec pipe open");
+}
+
+// A thread asleep in epoll_wait on a pipe's write end while another starts children: they must
+// not keep the write end open once the parent closes its own, or the reader sees no EOF. (The
+// vmia worker's sleeping wait held the end's description, which the host fork copied.)
+static int sleeping_epoll;
+
+static void *epoll_sleeper(void *argument) {
+    (void)argument;
+    struct epoll_event event;
+    return (void *)(intptr_t)epoll_wait(sleeping_epoll, &event, 1, 1500);
+}
+
+static void check_epoll_sleep_fork(void) {
+    int ends[2];
+    int ok = 0;
+    sleeping_epoll = epoll_create1(EPOLL_CLOEXEC);
+    if (sleeping_epoll >= 0 && !pipe2(ends, O_CLOEXEC)) {
+        // A write end never becomes readable: the wait sleeps with it.
+        struct epoll_event event = {.events = EPOLLIN, .data.fd = ends[1]};
+        epoll_ctl(sleeping_epoll, EPOLL_CTL_ADD, ends[1], &event);
+        pthread_t sleeper;
+        int started = !pthread_create(&sleeper, NULL, epoll_sleeper, NULL);
+        usleep(200000);
+        char *pause_argv[] = {"smoke", "pause", NULL};
+        pid_t exec_child = vfork();
+        if (exec_child == 0) {
+            execve("/proc/self/exe", pause_argv, environ);
+            _exit(127);
+        }
+        pid_t fork_child = fork();
+        if (fork_child == 0) {
+            close(ends[1]);
+            pause();
+            _exit(0);
+        }
+        epoll_ctl(sleeping_epoll, EPOLL_CTL_DEL, ends[1], NULL);
+        close(ends[1]);
+        if (started) pthread_join(sleeper, NULL);
+        struct pollfd end = {.fd = ends[0], .events = POLLIN};
+        char byte;
+        ok = started && exec_child > 0 && fork_child > 0 && poll(&end, 1, 2000) == 1 && read(ends[0], &byte, 1) == 0;
+        close(ends[0]);
+        for (int i = 0; i < 2; ++i) {
+            pid_t child = i ? fork_child : exec_child;
+            if (child <= 0) continue;
+            kill(child, SIGKILL);
+            waitpid(child, NULL, 0);
+        }
+    }
+    if (sleeping_epoll >= 0) close(sleeping_epoll);
+    report("epoll-sleep-fork", ok, "a child kept a pipe end that a sleeping epoll_wait watched");
+}
+
 static void check_processes(void) {
     int ends[2];
     char text[8] = {0};
@@ -1069,6 +1553,8 @@ static void check_processes(void) {
     spawned = posix_spawn(&pid, "/does/not/exist", NULL, NULL, missing, environ);
     if (!spawned) exit_status(pid);
     report("posix-spawn-missing", spawned == ENOENT, "posix_spawn did not report ENOENT");
+    check_concurrent_vfork_exec();
+    check_epoll_sleep_fork();
 
     // sigqueue names its sender by the pid the receiver knows it by. (SIGUSR2 is ignored here.)
     // The child says when it waits, so that the signal does not race its start.
@@ -1260,6 +1746,101 @@ static void *write_later(void *fd) {
     return (void *)(intptr_t)write(*(int *)fd, &one, sizeof(one));
 }
 
+static int64_t cpu_time_ns(void) {
+    struct timespec time;
+    clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &time);
+    return time.tv_sec * 1000000000LL + time.tv_nsec;
+}
+
+// Edge-triggered epoll on a TCP connection, as Go's and nginx's event loops use it: a writable
+// socket reports EPOLLOUT once, then an idle wait sleeps (it does not spin on the readiness that
+// was reported); data reports EPOLLIN; once drained to EAGAIN, data from another thread is a new
+// edge, also while the socket stayed writable throughout.
+static void check_edge_triggered_tcp(void) {
+    int listener = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in address = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    socklen_t length = sizeof(address);
+    int bound = bind(listener, (struct sockaddr *)&address, sizeof(address)) == 0 && listen(listener, 1) == 0 &&
+                getsockname(listener, (struct sockaddr *)&address, &length) == 0;
+    int client = socket(AF_INET, SOCK_STREAM, 0);
+    int connected = bound && connect(client, (struct sockaddr *)&address, sizeof(address)) == 0;
+    int server = connected ? accept(listener, NULL, NULL) : -1;
+    fcntl(server, F_SETFL, O_NONBLOCK);
+    int epoll = epoll_create1(EPOLL_CLOEXEC);
+    struct epoll_event event = {.events = EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLET, .data.u64 = 9}, got[2];
+    int added = server >= 0 && epoll_ctl(epoll, EPOLL_CTL_ADD, server, &event) == 0;
+    int writable = epoll_wait(epoll, got, 2, 0) == 1 && got[0].events == EPOLLOUT;
+    int64_t cpu = cpu_time_ns();
+    int idle = epoll_wait(epoll, got, 2, 200) == 0;
+    cpu = cpu_time_ns() - cpu;
+    int readable = write(client, "x", 1) == 1 && epoll_wait(epoll, got, 2, 2000) == 1 &&
+                   (got[0].events & EPOLLIN);
+    char bytes[8];
+    errno = 0;
+    int drained = read(server, bytes, sizeof(bytes)) == 1 && read(server, bytes, sizeof(bytes)) == -1 &&
+                  errno == EAGAIN;
+    pthread_t thread;
+    pthread_create(&thread, NULL, write_later, &client);
+    int woken = epoll_wait(epoll, got, 2, 2000) == 1 && (got[0].events & EPOLLIN);
+    pthread_join(thread, NULL);
+    // Drained and readable again between two waits: no wait saw it not ready, the EAGAIN did.
+    errno = 0;
+    int again = read(server, bytes, sizeof(bytes)) >= 1 && read(server, bytes, sizeof(bytes)) == -1 &&
+                errno == EAGAIN && write(client, "z", 1) == 1 && epoll_wait(epoll, got, 2, 2000) == 1 &&
+                (got[0].events & EPOLLIN);
+    report("epoll-edge-tcp", added && writable && idle && readable && drained && woken && again,
+           "edge-triggered epoll on a TCP connection");
+    report("epoll-edge-idle", cpu < 100 * 1000000LL, "an idle edge-triggered wait used the CPU");
+    close(epoll);
+    close(server);
+    close(client);
+    close(listener);
+}
+
+// splice either moves the bytes or says EINVAL, Linux's answer for descriptors it cannot splice,
+// on which callers copy by read and write (Go's io.Copy between sockets). ENOSYS is neither.
+static void check_splice_answer(void) {
+    int pipe_ends[2], sockets[2];
+    int ok = 0;
+    if (!pipe(pipe_ends) && !socketpair(AF_UNIX, SOCK_STREAM, 0, sockets)) {
+        int bad = splice(-1, NULL, sockets[0], NULL, 1, 0) == -1 && errno == EBADF;
+        ssize_t moved = write(pipe_ends[1], "s", 1) == 1 ? splice(pipe_ends[0], NULL, sockets[0], NULL, 1, 0) : -2;
+        int answered = moved == 1 || (moved == -1 && errno == EINVAL);
+        char byte = 0;
+        int copied = moved == 1 ? read(sockets[1], &byte, 1) == 1 && byte == 's'
+                                : read(pipe_ends[0], &byte, 1) == 1 && byte == 's';
+        ok = bad && answered && copied;
+        close(pipe_ends[0]);
+        close(pipe_ends[1]);
+        close(sockets[0]);
+        close(sockets[1]);
+    }
+    report("splice-answer", ok, "splice neither moved the bytes nor said EINVAL");
+}
+
+// The epoll_ctl flags Linux takes besides IN, OUT, RDHUP, ET and ONESHOT: EPOLLPRI, EPOLLWAKEUP
+// and EPOLLEXCLUSIVE (nginx's workers on their listening sockets), which only ADD takes.
+static void check_epoll_flags(void) {
+    int ends[2];
+    if (pipe(ends)) ends[0] = ends[1] = -1;
+    int epoll = epoll_create1(EPOLL_CLOEXEC);
+    struct epoll_event event = {.events = EPOLLIN | EPOLLEXCLUSIVE, .data.u64 = 3}, got;
+    int exclusive = epoll_ctl(epoll, EPOLL_CTL_ADD, ends[0], &event) == 0;
+    int no_mod = epoll_ctl(epoll, EPOLL_CTL_MOD, ends[0], &event) == -1 && errno == EINVAL;
+    int woken = write(ends[1], "x", 1) == 1 && epoll_wait(epoll, &got, 1, 1000) == 1 && got.data.u64 == 3 &&
+                (got.events & EPOLLIN);
+    int no_change = epoll_ctl(epoll, EPOLL_CTL_MOD, ends[0], &(struct epoll_event){.events = EPOLLIN}) == -1 &&
+                    errno == EINVAL;
+    event.events = EPOLLIN | EPOLLPRI | EPOLLWAKEUP;
+    int other = epoll_ctl(epoll, EPOLL_CTL_ADD, ends[1], &event) == 0 &&
+                epoll_ctl(epoll, EPOLL_CTL_MOD, ends[1], &(struct epoll_event){.events = EPOLLOUT}) == 0;
+    report("epoll-flags", exclusive && no_mod && woken && no_change && other,
+           "EPOLLEXCLUSIVE, EPOLLPRI or EPOLLWAKEUP");
+    close(epoll);
+    close(ends[0]);
+    close(ends[1]);
+}
+
 static void check_events(void) {
     int ends[2];
     if (pipe(ends)) ends[0] = ends[1] = -1;
@@ -1317,6 +1898,9 @@ static void check_events(void) {
                           got[0].data.u64 == 5 && read(counter, &value, 8) == 8 && value == 1 &&
                           epoll_wait(epoll, got, 2, 0) == 0;
     report("eventfd-wait", polled && watched_counter, "poll and epoll on an eventfd");
+    check_edge_triggered_tcp();
+    check_epoll_flags();
+    check_splice_answer();
     close(counter);
     close(nonblocking);
     close(epoll);
@@ -1683,6 +2267,42 @@ static void *read_forever(void *fd) {
     return (void *)(intptr_t)read(*(int *)fd, &byte, 1);
 }
 
+// Children that end together, reaped as busybox ash reaps: once SIGCHLD has come, waitpid WNOHANG
+// until it answers 0, then wait for the next SIGCHLD. Linux makes a child waitable before its
+// signal is pending, so the loop never waits for a signal that has already come (with the waits of
+// the Windows worker answering 0 for a child whose notice was still going out, ash slept for good).
+static void check_sigchld_wnohang(void) {
+    enum { ROUNDS = 20, CHILDREN = 4 };
+    sigset_t chld, old;
+    sigemptyset(&chld);
+    sigaddset(&chld, SIGCHLD);
+    sigprocmask(SIG_BLOCK, &chld, &old);
+    int reaped_all = 1, stuck = 0;
+    for (int round = 0; round < ROUNDS && reaped_all && !stuck; ++round) {
+        int started = 0, reaped = 0;
+        for (int i = 0; i < CHILDREN; ++i) {
+            pid_t pid = fork();
+            if (pid == 0) _exit(0);
+            if (pid > 0) ++started;
+        }
+        while (reaped < started) {
+            struct timespec limit = {5, 0};
+            if (sigtimedwait(&chld, NULL, &limit) != SIGCHLD) {
+                stuck = 1;
+                break;
+            }
+            for (pid_t pid; (pid = waitpid(-1, NULL, WNOHANG)) > 0;) ++reaped;
+        }
+        if (stuck) while (waitpid(-1, NULL, 0) > 0) ++reaped;
+        reaped_all = reaped == started && started == CHILDREN;
+    }
+    struct timespec none = {0};
+    while (sigtimedwait(&chld, NULL, &none) == SIGCHLD) continue;
+    sigprocmask(SIG_SETMASK, &old, NULL);
+    report("sigchld-wnohang", reaped_all && !stuck,
+           stuck ? "no SIGCHLD came for a child WNOHANG did not find" : "children lost");
+}
+
 static void check_signals(void) {
     catch_with(SIGUSR1, on_signal, 0);
     volatile double kept = 1.5;
@@ -1914,6 +2534,20 @@ static void check_async_io(void) {
     int bad_signal = fcntl(ends[0], F_SETSIG, 65) == -1 && errno == EINVAL;
     report("async-owner", fresh && owned && group && thread && missing && bad_signal,
            "F_SETOWN, F_GETOWN, F_SETOWN_EX, F_GETOWN_EX or F_SETSIG");
+
+    // ioctl FIOASYNC sets and clears O_ASYNC as F_SETFL does (nginx, on its channel socketpair).
+    int channel[2];
+    int one = 1, zero = 0;
+    int paired = socketpair(AF_UNIX, SOCK_STREAM, 0, channel) == 0;
+    report("async-fioasync",
+           paired && fcntl(channel[0], F_SETOWN, getpid()) == 0 && ioctl(channel[0], FIOASYNC, &one) == 0 &&
+               (fcntl(channel[0], F_GETFL) & O_ASYNC) && ioctl(channel[0], FIOASYNC, &zero) == 0 &&
+               !(fcntl(channel[0], F_GETFL) & O_ASYNC),
+           "ioctl FIOASYNC on a socketpair");
+    if (paired) {
+        close(channel[0]);
+        close(channel[1]);
+    }
 
     // A pipe a child writes to: its reader gets F_SETSIG's signal with the reader's descriptor.
     int on = fcntl(ends[0], F_SETOWN, getpid()) == 0 && fcntl(ends[0], F_SETSIG, SIGIO) == 0 &&
@@ -3109,8 +3743,26 @@ static void check_core_dumps(void) {
     rmdir(core_directory);
 }
 
+// smoke stdio: fstat of the three standard streams, whatever the worker was given (a host file,
+// a pipe, a terminal), as Python's start checks them. Prints "stdio ok" or what failed, to stderr
+// too when stdout cannot be looked at.
+static int run_stdio(void) {
+    char message[256] = "";
+    size_t used = 0;
+    for (int fd = 0; fd < 3; ++fd) {
+        struct stat status;
+        if (fstat(fd, &status) == 0) continue;
+        int length = snprintf(message + used, sizeof(message) - used, "stdio: fstat %d: errno %d\n", fd, errno);
+        if (length > 0 && (size_t)length < sizeof(message) - used) used += (size_t)length;
+    }
+    if (!used) strcpy(message, "stdio ok\n");
+    if (write(1, message, strlen(message)) < 0 || used) (void)!write(2, message, strlen(message));
+    return used != 0;
+}
+
 int main(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[1], "exit")) return atoi(argv[2]);
+    if (argc == 2 && !strcmp(argv[1], "stdio")) return run_stdio();
     if (argc == 3 && !strcmp(argv[1], "sigchld")) return run_sigchld_race(atoi(argv[2]));
     if (argc == 2 && !strcmp(argv[1], "isa")) return run_isa_instructions();
     if (argc == 2 && !strcmp(argv[1], "xstate")) return run_xstate();
@@ -3120,6 +3772,17 @@ int main(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[1], "overlay-lower")) return make_overlay_lower(argv[2]);
     if (argc == 2 && !strcmp(argv[1], "overlay")) {
         check_overlay();
+        return failures != 0;
+    }
+    if (argc == 3 && !strcmp(argv[1], "statwalk")) return statwalk(argv[2]);
+    if (argc == 2 && !strcmp(argv[1], "immutable")) {
+        check_immutable();
+        printf("%s\n", failures ? "FAILED" : "PASSED");
+        return failures != 0;
+    }
+    if (argc == 2 && !strcmp(argv[1], "immutable-changed")) {
+        check_immutable_changed();
+        printf("%s\n", failures ? "FAILED" : "PASSED");
         return failures != 0;
     }
     if (argc == 2 && !strcmp(argv[1], "paths")) {
@@ -3143,9 +3806,11 @@ int main(int argc, char **argv) {
     check_files();
     check_filesystem();
     check_old_file_calls();
+    check_listing();
     check_time();
     check_process();
     check_threads();
+    check_detached_threads();
     check_processes();
     check_proc_processes();
     check_proc_wait_states();
@@ -3155,6 +3820,7 @@ int main(int argc, char **argv) {
     check_leases();
     check_shared_mappings();
     check_signals();
+    check_sigchld_wnohang();
     check_async_io();
     check_errors();
     check_futexes();

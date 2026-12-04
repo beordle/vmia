@@ -10,7 +10,7 @@
 #   sh tests/migrate/run.sh OUT_DIR
 #
 # Needs an x86-64 Linux host, wine, and zig (ZIG, default: zig on PATH) for the workers and the
-# guest program. The Windows worker is the engine-test build (windows/build_x86_64.sh
+# guest program. The Windows worker is the engine-test build (tools/build_windows.sh
 # --engine-test), which runs the guest without an AppContainer: wine has none.
 #
 # Environment:
@@ -36,8 +36,8 @@ out=$(CDPATH= cd -- "$1" && pwd)
 wine=$(command -v "${WINE:-wine}") || { printf 'migrate: wine not found; set WINE\n' >&2; exit 2; }
 prefix=${WINEPREFIX:-$out/wineprefix}
 
-sh "$runtime/linux/build.sh" "$out/linux" >"$out/build-linux.log" 2>&1 || { tail -n 30 "$out/build-linux.log" >&2; exit 1; }
-sh "$runtime/windows/build_x86_64.sh" "$out/windows" --zig "$zig" --engine-test >"$out/build-windows.log" 2>&1 ||
+sh "$runtime/tools/build_linux.sh" "$out/linux" >"$out/build-linux.log" 2>&1 || { tail -n 30 "$out/build-linux.log" >&2; exit 1; }
+sh "$runtime/tools/build_windows.sh" "$out/windows" --zig "$zig" --engine-test >"$out/build-windows.log" 2>&1 ||
     { tail -n 30 "$out/build-windows.log" >&2; exit 1; }
 # Position-independent: the Windows worker's guest addresses are all in its arena, which a
 # fixed-address program's are not.
@@ -338,8 +338,8 @@ if [ -n "${MIGRATE_ROOTFS:-}" ] && command -v python3 >/dev/null 2>&1; then
     name=linux-to-windows-alpine
     rm -rf "$out/upper" "$out/rootfs.bin"
     mkdir -p "$out/upper"
-    python3 -c 'import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); from build import pack_rootfs
-pack_rootfs(Path(sys.argv[2]), Path(sys.argv[3]).resolve(), (".",))' "$runtime/windows" "$MIGRATE_ROOTFS" "$out/rootfs.bin"
+    python3 -c 'import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); from pack_rootfs import pack_rootfs
+pack_rootfs(Path(sys.argv[2]), Path(sys.argv[3]).resolve(), (".",))' "$runtime/tools" "$MIGRATE_ROOTFS" "$out/rootfs.bin"
     script='echo before >/written-on-linux; i=0
 while [ $i -lt 300000 ]; do [ $((i % 2000)) = 0 ] && echo "n $((i / 2000)) $$"; i=$((i + 1)); done
 /bin/busybox cat /written-on-linux; echo after >/written-later; echo "end $$"'
