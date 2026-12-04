@@ -33,11 +33,6 @@ static const int characters[19] = {
     VSUSP, VEOL, VREPRINT, VDISCARD, VWERASE, VLNEXT, VEOL2, -1, -1,
 };
 static const tcflag_t widths[] = {CS5, CS6, CS7, CS8};
-static const speed_t speeds[] = {
-    0, 50, 75, 110, 134, 150, 200, 300, 600, 1200, 1800, 2400, 4800, 9600, 19200, 38400,
-    0, 57600, 115200, 230400, 460800, 500000, 576000, 921600, 1000000,
-    1152000, 1500000, 2000000, 2500000, 3000000, 3500000, 4000000,
-};
 
 static uint32_t export_flags(const TTYFlag *map, tcflag_t native) {
     uint32_t result = 0;
@@ -54,16 +49,6 @@ static tcflag_t import_flags(const TTYFlag *map, uint32_t guest, tcflag_t native
     return native;
 }
 
-static uint32_t export_speed(speed_t speed) {
-    for (size_t index = 0; index < sizeof(speeds) / sizeof(speeds[0]); ++index)
-        if (speeds[index] == speed) return index < 16 ? (uint32_t)index : 0x1000 | ((uint32_t)index - 16);
-    return 15; // Unrepresented native baud rates use the conventional B38400 code.
-}
-
-static speed_t import_speed(uint32_t code) {
-    return speeds[(code & 0x1000 ? 16 : 0) + (code & 15)];
-}
-
 int darwin_tty_get_mode(int fd, LinuxTermios *mode) {
     struct termios native;
     if (tcgetattr(fd, &native)) return errno;
@@ -73,10 +58,10 @@ int darwin_tty_get_mode(int fd, LinuxTermios *mode) {
     speed_t in_speed = cfgetispeed(&native);
     *mode = (LinuxTermios){
         .input = export_flags(input, native.c_iflag), .output = export_flags(output, native.c_oflag),
-        .control = export_flags(control, native.c_cflag) | (size << 4) | export_speed(out_speed),
+        .control = export_flags(control, native.c_cflag) | (size << 4) | kernel_serial_baud_code((uint32_t)out_speed),
         .local = export_flags(local, native.c_lflag),
     };
-    if (in_speed && in_speed != out_speed) mode->control |= export_speed(in_speed) << 16;
+    if (in_speed && in_speed != out_speed) mode->control |= kernel_serial_baud_code((uint32_t)in_speed) << 16;
     for (size_t index = 0; index < sizeof(mode->characters); ++index) {
         if (characters[index] < 0) continue;
         cc_t value = native.c_cc[characters[index]];
@@ -99,8 +84,8 @@ int darwin_tty_set_mode(int fd, const LinuxTermios *mode, int action) {
         uint8_t value = mode->characters[index];
         native.c_cc[characters[index]] = !value && index != 5 && index != 6 ? _POSIX_VDISABLE : value;
     }
-    speed_t out_speed = import_speed(mode->control);
-    speed_t in_speed = import_speed(mode->control >> 16);
+    speed_t out_speed = kernel_serial_baud_rate(mode->control);
+    speed_t in_speed = kernel_serial_baud_rate(mode->control >> 16);
     if (cfsetospeed(&native, out_speed) || cfsetispeed(&native, in_speed ? in_speed : out_speed) ||
         tcsetattr(fd, action, &native)) return errno;
     return 0;

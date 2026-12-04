@@ -3,12 +3,14 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/epoll.h>
 #include <sys/stat.h>
 #include <termios.h>
+#include <time.h>
 #include <unistd.h>
 
 static int fail(const char *what) {
@@ -58,9 +60,59 @@ done:
     return seen == size && !memcmp(bytes, expected, size);
 }
 
+typedef struct { int fd, passed; } Peer;
+
+static int reply(int fd, const char *request, const char *response) {
+    if (!read_message(fd, request)) return 0;
+    struct timespec delay = {.tv_nsec = 25000000};
+    nanosleep(&delay, NULL);
+    size_t length = strlen(response);
+    return write(fd, response, length) == (ssize_t)length;
+}
+
+static void *reply_on_peer(void *argument) {
+    Peer *peer = argument;
+    peer->passed = reply(peer->fd, "hello", "world") && reply(peer->fd, "again", "done");
+    return NULL;
+}
+
+static int blocking_round_trip(int fd) {
+    if (fcntl(fd, F_SETFL, 0) || write(fd, "again", 5) != 5) return 0;
+    char answer[4];
+    size_t seen = 0;
+    while (seen < sizeof(answer)) {
+        ssize_t count = read(fd, answer + seen, sizeof(answer) - seen);
+        if (count <= 0) return 0;
+        seen += (size_t)count;
+    }
+    return !memcmp(answer, "done", sizeof(answer));
+}
+
+static int pair_round_trip(int fd, const char *path, const struct termios *mode) {
+    Peer peer = {.fd = open(path, O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC)};
+    if (peer.fd < 0) return 0;
+    struct termios original;
+    int passed = 0;
+    if (!tcgetattr(peer.fd, &original)) {
+        pthread_t thread;
+        if (!tcsetattr(peer.fd, TCSANOW, mode) && !tcflush(peer.fd, TCIOFLUSH) &&
+            !pthread_create(&thread, NULL, reply_on_peer, &peer)) {
+            passed = write(fd, "hello", 5) == 5 && read_message(fd, "world") && blocking_round_trip(fd);
+            pthread_join(thread, NULL);
+            passed &= peer.passed;
+        }
+        if (tcsetattr(peer.fd, TCSANOW, &original)) passed = 0;
+    }
+    close(peer.fd);
+    return passed;
+}
+
 int main(int argc, char **argv) {
-    if (argc != 3 || (strcmp(argv[2], "pty") && strcmp(argv[2], "loopback"))) return 2;
+    if (argc < 3) return 2;
+    int pair = !strcmp(argv[2], "pair");
+    int pty = !strcmp(argv[2], "pty");
     int loopback = !strcmp(argv[2], "loopback");
+    if (pair ? argc != 4 : argc != 3 || (!pty && !loopback)) return 2;
     struct stat by_name, by_fd;
     int fd = open(argv[1], O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0 || stat(argv[1], &by_name) || fstat(fd, &by_fd) || !S_ISCHR(by_fd.st_mode) ||
@@ -89,11 +141,13 @@ int main(int argc, char **argv) {
     check = "empty nonblocking read";
     if (read(fd, &byte, 1) != -1 || errno != EAGAIN) goto restore;
     check = "serial round trip and epoll readiness";
-    if (write(fd, "hello", 5) != 5 || !read_message(fd, loopback ? "hello" : "world")) goto restore;
+    if (pair) {
+        if (!pair_round_trip(fd, argv[3], &mode)) goto restore;
+    } else if (write(fd, "hello", 5) != 5 || !read_message(fd, loopback ? "hello" : "world")) goto restore;
     if (tcsetattr(fd, TCSANOW, &original) || close(fd)) return fail("restore settings and close");
     fd = open(argv[1], O_RDWR | O_NOCTTY | O_NONBLOCK);
     if (fd < 0) return fail("reopen serial port");
-    if (!loopback) {
+    if (pty) {
         if (tcsetattr(fd, TCSANOW, &mode)) return fail("set reopened port raw");
         if (write(fd, "hangup", 6) != 6) return fail("request disconnect");
         struct pollfd ready = {fd, POLLIN, 0};
@@ -103,7 +157,8 @@ int main(int argc, char **argv) {
         if (result > 0 || (result < 0 && errno != EIO && errno != ENXIO)) return fail("disconnected read");
     }
     if (close(fd)) return fail("release reopened port");
-    puts(loopback ? "host serial hardware loopback OK" : "host serial PTY round trip and hangup OK");
+    puts(pair ? "host serial virtual pair round trip OK" :
+         loopback ? "host serial hardware loopback OK" : "host serial PTY round trip and hangup OK");
     return 0;
 
 restore:

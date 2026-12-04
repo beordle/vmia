@@ -43,6 +43,7 @@ static struct {
     size_t count, capacity;
     KernelBrokerHolds holds;           // HOLD's handles, the broker's own copies
     KernelBrokerSockets sockets;
+    WindowsSerialConfig serial;
 } broker = {.lock = SRWLOCK_INIT};
 
 // One member's connection: the process at its other end.
@@ -265,6 +266,34 @@ static void reap_sockets(Instance *instance) {
     kernel_broker_socket_reap(&broker.sockets, instance->objects, drop_socket);
 }
 
+static int serve_serial(const Connection *connection, DWORD pid, const void *message, DWORD size,
+                        KernelBrokerReply *reply, HANDLE *remote) {
+    KernelBrokerRequest request;
+    if (size < sizeof(request)) return 0;
+    memcpy(&request, message, sizeof(request));
+    if (request.operation != KERNEL_BROKER_SERIAL_LIST && request.operation != KERNEL_BROKER_SERIAL_OPEN) return 0;
+    *reply = (KernelBrokerReply){.error = -LINUX_EINVAL, .handle = -1};
+    if (size != sizeof(request) || request.magic != KERNEL_BROKER_MAGIC || request.version != KERNEL_BROKER_VERSION ||
+        request.reserved) return 1;
+    if (!connection->requester || !pid || request.process != pid) {
+        reply->error = -LINUX_EPERM;
+    } else if (request.operation == KERNEL_BROKER_SERIAL_LIST) {
+        if (request.handle) return 1;
+        memcpy(&reply->handle, &broker.serial.ports, sizeof(reply->handle));
+        reply->error = 0;
+    } else if (request.handle > 0 && request.handle <= KERNEL_SERIAL_PORTS) {
+        HANDLE handle;
+        reply->error = windows_serial_open(&broker.serial, (unsigned)request.handle, &handle);
+        if (!reply->error) {
+            if (DuplicateHandle(GetCurrentProcess(), handle, connection->requester, remote, 0, FALSE,
+                                DUPLICATE_SAME_ACCESS)) reply->handle = (int64_t)(uintptr_t)*remote;
+            else reply->error = (int)linux_error(GetLastError());
+            CloseHandle(handle);
+        }
+    }
+    return 1;
+}
+
 // Serves one connection until its member closes it.
 static DWORD WINAPI serve_connection(void *argument) {
     Connection connection = {.pipe = argument};
@@ -287,6 +316,7 @@ static DWORD WINAPI serve_connection(void *argument) {
         DWORD response_size = sizeof(response.reply);
         KernelBrokerRequest request;
         int sockets = kernel_broker_socket_request(message, size, pid, &request);
+        HANDLE serial_copy = NULL;
         if (sockets) {
             int error = sockets < 0 ? sockets : member(&connection, pid);
             if (request.operation == KERNEL_BROKER_FETCH_SOCKET) {
@@ -315,12 +345,16 @@ static DWORD WINAPI serve_connection(void *argument) {
                 }
             }
             response.reply = (KernelBrokerReply){.error = error, .handle = -1};
-        } else {
+        } else if (!serve_serial(&connection, pid, message, size, &response.reply, &serial_copy)) {
             int64_t handle;
             kernel_broker_serve(&host, &connection, &broker.holds, pid, message, size, -1, &response.reply, &handle);
         }
         DWORD written;
-        if (!WriteFile(connection.pipe, &response, response_size, &written, NULL)) break;
+        if (!WriteFile(connection.pipe, &response, response_size, &written, NULL) || written != response_size) {
+            if (serial_copy)
+                DuplicateHandle(connection.requester, serial_copy, NULL, NULL, 0, FALSE, DUPLICATE_CLOSE_SOURCE);
+            break;
+        }
     }
     if (connection.requester) CloseHandle(connection.requester);
     CloseHandle(connection.pipe);
@@ -397,7 +431,8 @@ static DWORD objects_namespace(PSID sandbox) {
     return ERROR_SUCCESS;
 }
 
-DWORD windows_broker_open(PSID sandbox) {
+DWORD windows_broker_open_with_serial(PSID sandbox, const WindowsSerialConfig *serial) {
+    if (serial) broker.serial = *serial;
     DWORD error = objects_namespace(sandbox);
     if (error) return error;
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits = {
@@ -434,6 +469,8 @@ DWORD windows_broker_open(PSID sandbox) {
     broker.listening = new_pipe(FILE_FLAG_FIRST_PIPE_INSTANCE);
     return broker.listening == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
 }
+
+DWORD windows_broker_open(PSID sandbox) { return windows_broker_open_with_serial(sandbox, NULL); }
 
 HANDLE windows_broker_section(void) { return broker.section; }
 const char *windows_broker_name(void) { return broker.name; }
@@ -501,6 +538,24 @@ static int call(const KernelBrokerRequest *request, KernelBrokerReply *reply) {
     if (!member_state.connection) member_state.connection = connect_broker();
     int error = call_locked(request, sizeof(*request), reply, sizeof(*reply));
     ReleaseSRWLockExclusive(&member_state.lock);
+    return error;
+}
+
+int windows_broker_serial_list(uint64_t *out) {
+    KernelBrokerRequest request = kernel_broker_request(KERNEL_BROKER_SERIAL_LIST, GetCurrentProcessId(), 0);
+    KernelBrokerReply reply;
+    int error = call(&request, &reply);
+    if (!error) error = reply.error;
+    if (!error) memcpy(out, &reply.handle, sizeof(*out));
+    return error;
+}
+
+int windows_broker_serial_open(unsigned port, HANDLE *out) {
+    KernelBrokerRequest request = kernel_broker_request(KERNEL_BROKER_SERIAL_OPEN, GetCurrentProcessId(), port);
+    KernelBrokerReply reply;
+    int error = call(&request, &reply);
+    if (!error) error = reply.error;
+    if (!error) *out = (HANDLE)(uintptr_t)reply.handle;
     return error;
 }
 

@@ -43,6 +43,9 @@ enum {
     // The description's data socket, held and fetched separately from its UDP control socket.
     KERNEL_BROKER_EXPORT_SOCKET = 7,
     KERNEL_BROKER_FETCH_SOCKET = 8,
+    // Enumerate the instance's authorized guest serial slots, or open one slot in the requester.
+    KERNEL_BROKER_SERIAL_LIST = 9,
+    KERNEL_BROKER_SERIAL_OPEN = 10,
 };
 
 enum { KERNEL_BROKER_FETCH_RELEASE = 1 };

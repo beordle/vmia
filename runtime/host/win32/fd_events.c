@@ -1,5 +1,6 @@
 #include "fd_events.h"
 #include "host_file.h"
+#include "serial.h"
 #include "win_hal.h"
 #include "core/event/epoll.h"
 #include "core/event/host_ready.h"
@@ -19,6 +20,7 @@ static KernelEpollRegistry win_epoll;
 struct KernelEpollRegistry *windows_events_registry(void) { return &win_epoll; }
 
 uint32_t windows_events_poll_ready(uintptr_t handle, unsigned kind) {
+    if (kind == KERNEL_HOST_READY_SERIAL) return windows_serial_ready((HANDLE)handle);
     if (kind == KERNEL_HOST_READY_FILE || kind == KERNEL_HOST_READY_PIPE_WRITER)
         return windows_pipe_ready((HANDLE)handle, kind == KERNEL_HOST_READY_PIPE_WRITER);
     WSAPOLLFD entry = {.fd = (SOCKET)handle, .events = POLLIN | POLLOUT};
@@ -67,7 +69,7 @@ static int win_poll_other(GuestFdResource resource, uint32_t requested, uint32_t
 }
 
 static int win_can_epoll(GuestFdResource resource) {
-    if (guest_socket_resource(resource)) return 1;
+    if (guest_socket_resource(resource) || windows_file_is_serial(&resource)) return 1;
     HANDLE handle = windows_file_handle(&resource);
     return handle && GetFileType(handle) == FILE_TYPE_PIPE;
 }

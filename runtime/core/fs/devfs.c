@@ -223,7 +223,7 @@ static int devfs_open(void *instance, KernelFsNode dir, const char *relative, ui
         if (kflags & KOPEN_PATH) return -LINUX_EOPNOTSUPP;
         if ((kflags & (KOPEN_CREAT | KOPEN_EXCL)) == (KOPEN_CREAT | KOPEN_EXCL)) return -LINUX_EEXIST;
         *out = (KernelOpened){0};
-        return fs->serial.open ? fs->serial.open(serial, kflags, &out->resource) : -LINUX_ENODEV;
+        return fs->serial.open ? fs->serial.open(fs->serial.context, serial, kflags, &out->resource) : -LINUX_ENODEV;
     }
     int index = device_index(name);
     if (index < 0) return -LINUX_ENOENT;
