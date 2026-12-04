@@ -46,6 +46,7 @@ static struct {
     NtCreateFileCall create;
     NtSetInformationFileCall set_information;
     NtQueryVolumeInformationFileCall query_volume;
+    NtSetInformationFileCall query_information; // NtQueryInformationFile, the same arguments
     RtlNtStatusToDosErrorCall to_win32;
     NtQueryEaFileCall query_ea; // NULL on a host without them: no file records an owner
     NtSetEaFileCall set_ea;
@@ -59,6 +60,7 @@ static BOOL CALLBACK resolve(INIT_ONCE *once, void *parameter, void **context) {
     ntdll.set_information = (NtSetInformationFileCall)(void *)GetProcAddress(module, "NtSetInformationFile");
     ntdll.query_volume =
         (NtQueryVolumeInformationFileCall)(void *)GetProcAddress(module, "NtQueryVolumeInformationFile");
+    ntdll.query_information = (NtSetInformationFileCall)(void *)GetProcAddress(module, "NtQueryInformationFile");
     ntdll.to_win32 = (RtlNtStatusToDosErrorCall)(void *)GetProcAddress(module, "RtlNtStatusToDosError");
     ntdll.query_ea = (NtQueryEaFileCall)(void *)GetProcAddress(module, "NtQueryEaFile");
     ntdll.set_ea = (NtSetEaFileCall)(void *)GetProcAddress(module, "NtSetEaFile");
@@ -261,12 +263,44 @@ int nt_chmod(HANDLE handle, uint32_t mode) {
 
 static int read_owner(void *handle, KernelOwner *out) { return nt_owner_read(handle, out); }
 
-int nt_stat(HANDLE handle, DWORD type, KernelStat *out) {
-    const KernelIdentity *standard_user = kernel_identity();
-    *out = (KernelStat){.nlink = 1, .uid = standard_user->uid, .gid = standard_user->gid, .blksize = 4096};
-    if (type != FILE_TYPE_DISK) {
-        out->mode = type == FILE_TYPE_PIPE ? 0010600 : type == FILE_TYPE_CHAR ? 0020620 : 0600;
-        return 0;
+// What nt_stat needs of a disk file.
+typedef struct {
+    LARGE_INTEGER id, created, accessed, written, changed, allocated, end;
+    ULONG attributes, links, serial;
+} NtFileStat;
+
+// In two native calls where the host has FileStatInformation (Windows 10 1709 and later): the
+// file's, and its volume's serial number; otherwise as Win32 tells them (FileBasicInfo,
+// FileStandardInfo and GetFileInformationByHandle: four native calls).
+static int query_stat(HANDLE handle, NtFileStat *out) {
+    enum { FILE_STAT_INFORMATION = 68, FILE_FS_VOLUME_INFORMATION = 1 };
+    static volatile LONG missing; // no FileStatInformation here
+    if (!missing && resolved() && ntdll.query_information) {
+        struct {
+            LARGE_INTEGER id, created, accessed, written, changed, allocated, end;
+            ULONG attributes, reparse_tag, links;
+            ACCESS_MASK access;
+        } stat;
+        struct {
+            LARGE_INTEGER created;
+            ULONG serial, label_length;
+            BOOLEAN objects;
+            WCHAR label[MAX_PATH + 1];
+        } volume;
+        NtIoStatusBlock io;
+        NtStatus status = ntdll.query_information(handle, &io, &stat, sizeof(stat), FILE_STAT_INFORMATION);
+        if (status == STATUS_INVALID_INFO_CLASS_ || status == STATUS_NOT_IMPLEMENTED_ ||
+            status == STATUS_INVALID_PARAMETER_ || status == STATUS_NOT_SUPPORTED_) {
+            InterlockedExchange(&missing, 1);
+        } else {
+            if (status >= 0) status = ntdll.query_volume(handle, &io, &volume, sizeof(volume), FILE_FS_VOLUME_INFORMATION);
+            if (status < 0) return -nt_errno(status);
+            *out = (NtFileStat){.id = stat.id, .created = stat.created, .accessed = stat.accessed,
+                                .written = stat.written, .changed = stat.changed, .allocated = stat.allocated,
+                                .end = stat.end, .attributes = stat.attributes, .links = stat.links,
+                                .serial = volume.serial};
+            return 0;
+        }
     }
     FILE_BASIC_INFO basic;
     FILE_STANDARD_INFO standard;
@@ -275,38 +309,55 @@ int nt_stat(HANDLE handle, DWORD type, KernelStat *out) {
         !GetFileInformationByHandleEx(handle, FileStandardInfo, &standard, sizeof(standard)) ||
         !GetFileInformationByHandle(handle, &identity))
         return last_error();
-    int directory = (basic.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-    out->mode = directory ? 0040755 : basic.FileAttributes & FILE_ATTRIBUTE_READONLY ? 0100555 : 0100755;
-    out->dev = identity.dwVolumeSerialNumber;
+    *out = (NtFileStat){
+        .id.QuadPart = (LONGLONG)((uint64_t)identity.nFileIndexHigh << 32 | identity.nFileIndexLow),
+        .created = basic.CreationTime, .accessed = basic.LastAccessTime, .written = basic.LastWriteTime,
+        .changed = basic.ChangeTime, .allocated = standard.AllocationSize, .end = standard.EndOfFile,
+        .attributes = basic.FileAttributes, .links = standard.NumberOfLinks, .serial = identity.dwVolumeSerialNumber,
+    };
+    return 0;
+}
+
+int nt_stat(HANDLE handle, DWORD type, KernelStat *out) {
+    const KernelIdentity *standard_user = kernel_identity();
+    *out = (KernelStat){.nlink = 1, .uid = standard_user->uid, .gid = standard_user->gid, .blksize = 4096};
+    if (type != FILE_TYPE_DISK) {
+        out->mode = type == FILE_TYPE_PIPE ? 0010600 : type == FILE_TYPE_CHAR ? 0020620 : 0600;
+        return 0;
+    }
+    NtFileStat stat;
+    int error = query_stat(handle, &stat);
+    if (error) return error;
+    int directory = (stat.attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    out->mode = directory ? 0040755 : stat.attributes & FILE_ATTRIBUTE_READONLY ? 0100555 : 0100755;
+    out->dev = stat.serial;
     // The serial number as a Linux device number: makedev's split into major and minor.
-    out->dev_major = identity.dwVolumeSerialNumber >> 8 & 0xfff;
-    out->dev_minor = (identity.dwVolumeSerialNumber & 0xff) | (identity.dwVolumeSerialNumber >> 12 & ~0xffu);
-    out->ino = (uint64_t)identity.nFileIndexHigh << 32 | identity.nFileIndexLow;
-    out->nlink = standard.NumberOfLinks ? standard.NumberOfLinks : 1;
-    out->size = directory ? 4096 : standard.EndOfFile.QuadPart;
-    out->blocks = (directory ? 4096 : standard.AllocationSize.QuadPart) / 512;
-    out->atime = unix_time(basic.LastAccessTime);
-    out->mtime = unix_time(basic.LastWriteTime);
-    out->ctime = unix_time(basic.ChangeTime.QuadPart ? basic.ChangeTime : basic.LastWriteTime);
-    out->btime = unix_time(basic.CreationTime);
+    out->dev_major = stat.serial >> 8 & 0xfff;
+    out->dev_minor = (stat.serial & 0xff) | (stat.serial >> 12 & ~0xffu);
+    out->ino = (uint64_t)stat.id.QuadPart;
+    out->nlink = stat.links ? stat.links : 1;
+    out->size = directory ? 4096 : stat.end.QuadPart;
+    out->blocks = (directory ? 4096 : stat.allocated.QuadPart) / 512;
+    out->atime = unix_time(stat.accessed);
+    out->mtime = unix_time(stat.written);
+    out->ctime = unix_time(stat.changed.QuadPart ? stat.changed : stat.written);
+    out->btime = unix_time(stat.created);
     out->has_btime = 1;
     // The owner record through core's cache (core/owner.h), by the file's identity and ChangeTime,
     // which NtSetEaFile moves; a file system without a change time (FAT) is read every time.
-    kernel_owner_resolve(out, basic.ChangeTime.QuadPart != 0, read_owner, handle);
+    kernel_owner_resolve(out, stat.changed.QuadPart != 0, read_owner, handle);
     return 0;
 }
 
 int nt_stat_identity(HANDLE handle, KernelStat *out) {
-    FILE_BASIC_INFO basic;
-    BY_HANDLE_FILE_INFORMATION identity;
-    if (!GetFileInformationByHandleEx(handle, FileBasicInfo, &basic, sizeof(basic)) ||
-        !GetFileInformationByHandle(handle, &identity))
-        return last_error();
+    NtFileStat stat;
+    int error = query_stat(handle, &stat);
+    if (error) return error;
     *out = (KernelStat){
-        .mode = basic.FileAttributes & FILE_ATTRIBUTE_DIRECTORY ? 0040000 : 0100000,
-        .dev = identity.dwVolumeSerialNumber,
-        .ino = (uint64_t)identity.nFileIndexHigh << 32 | identity.nFileIndexLow,
-        .ctime = unix_time(basic.ChangeTime.QuadPart ? basic.ChangeTime : basic.LastWriteTime),
+        .mode = stat.attributes & FILE_ATTRIBUTE_DIRECTORY ? 0040000 : 0100000,
+        .dev = stat.serial,
+        .ino = (uint64_t)stat.id.QuadPart,
+        .ctime = unix_time(stat.changed.QuadPart ? stat.changed : stat.written),
     };
     return 0;
 }
