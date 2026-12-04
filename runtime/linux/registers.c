@@ -107,10 +107,13 @@ static const int gpr_index[X86_GUEST_GPR_COUNT] = {
 /* Linux's software bytes describe the XSAVE extension to the FXSAVE frame. */
 enum {
     XSAVE_MAGIC = 0x46505853, XSAVE_SW_BYTES = 464, XSAVE_AVAILABLE = 472, XSAVE_SIZE = 480,
-    XSAVE_HEADER = 512, XSAVE_EXTENDED = 576, XSAVE_YMM_INDEX = 2, XSAVE_PKRU_INDEX = 9,
+    XSAVE_HEADER = 512, XSAVE_EXTENDED = 576,
+    XSAVE_YMM_INDEX = 2, XSAVE_BNDREGS_INDEX = 3, XSAVE_BNDCSR_INDEX = 4, XSAVE_PKRU_INDEX = 9,
 };
 static const uint64_t fp_sse = 3;
 static const uint64_t ymm_feature = UINT64_C(1) << XSAVE_YMM_INDEX;
+static const uint64_t bndregs_feature = UINT64_C(1) << XSAVE_BNDREGS_INDEX;
+static const uint64_t bndcsr_feature = UINT64_C(1) << XSAVE_BNDCSR_INDEX;
 static const uint64_t pkru_feature = UINT64_C(1) << XSAVE_PKRU_INDEX;
 
 static uint32_t xsave_size(const unsigned char *fp) {
@@ -131,6 +134,15 @@ static unsigned xsave_offset(const unsigned char *fp, uint32_t frame_size, unsig
     return offset;
 }
 
+static int xsave_initial_mpx(const unsigned char *fp, uint32_t frame_size, unsigned index) {
+    // Four 128-bit bounds registers, or the two 64-bit config/status registers.
+    // MPX initializes these to zero. The rest of the BNDCSR area is reserved.
+    const unsigned char initial[64] = {0};
+    size_t size = index == XSAVE_BNDREGS_INDEX ? sizeof(initial) : 16;
+    unsigned offset = xsave_offset(fp, frame_size, index, size);
+    return offset && !memcmp(fp + offset, initial, size);
+}
+
 int linux_registers_capture(LinuxGuestRegisters *guest, const ucontext_t *frame, uint64_t tls) {
     const mcontext_t *regs = &frame->uc_mcontext;
     const unsigned char *fp = (const unsigned char *)regs->fpregs;
@@ -138,6 +150,12 @@ int linux_registers_capture(LinuxGuestRegisters *guest, const ucontext_t *frame,
     uint32_t frame_size = xsave_size(fp);
     guest->fp_features = fp_sse;
     if (frame_size) memcpy(&guest->fp_features, fp + XSAVE_HEADER, sizeof(guest->fp_features));
+    // Some hosts mark initialized MPX components present. Restoring with
+    // those bits clear reinitializes the components without changing the ABI.
+    if ((guest->fp_features & bndregs_feature) && xsave_initial_mpx(fp, frame_size, XSAVE_BNDREGS_INDEX))
+        guest->fp_features &= ~bndregs_feature;
+    if ((guest->fp_features & bndcsr_feature) && xsave_initial_mpx(fp, frame_size, XSAVE_BNDCSR_INDEX))
+        guest->fp_features &= ~bndcsr_feature;
     if (guest->fp_features & ~(fp_sse | ymm_feature | pkru_feature)) return -ENOTSUP;
     if (guest->fp_features & ymm_feature) {
         unsigned offset = xsave_offset(fp, frame_size, XSAVE_YMM_INDEX, sizeof(guest->ymm_high));
