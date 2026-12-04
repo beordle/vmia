@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import select
 import signal
+import struct
 from statistics import median
 import subprocess
 import tempfile
@@ -15,11 +16,12 @@ import time
 
 from linux_checkpoint import bundle_fixture, run
 from linux_checkpoint_bench import PAGE, cached_file_pages, prepare_cache
-from linux_session_checkpoint import DIRECTORY, S3_STATS, WORKER, child_pids, live_session, restore_command, wait_until
+from linux_session_checkpoint import DIRECTORY, WORKER, child_pids, live_session, restore_command, wait_until
 from linux_session_s3 import s3_snapshot
 
 
 PAYLOAD = 768
+S3_STATS = struct.Struct('<7Q')
 
 
 def build_sqlite(source, output, session=False):
@@ -100,8 +102,8 @@ def session_response(vmia, env, target, snapshot, mode, original_pid, request, e
                 raise AssertionError((answer, expected, worker.stderr.read()))
             sample = {'first_reply_ms': elapsed_ms}
             if stats is not None:
-                meta_requests, meta_bytes, page_requests, page_bytes = S3_STATS.unpack(
-                    os.pread(stats.fileno(), S3_STATS.size, 0))
+                (meta_requests, meta_bytes, page_requests, page_bytes, submitted, received, peak) = (
+                    S3_STATS.unpack(os.pread(stats.fileno(), S3_STATS.size, 0)))
                 size = os.fstat(snapshot.fileno()).st_size
                 assert meta_requests > 0 and page_requests > 0 and page_bytes >= page_requests * PAGE
                 assert page_bytes % PAGE == 0
@@ -109,6 +111,10 @@ def session_response(vmia, env, target, snapshot, mode, original_pid, request, e
                 sample.update(range_requests=meta_requests + page_requests, range_bytes=meta_bytes + page_bytes,
                               metadata_requests=meta_requests, metadata_bytes=meta_bytes,
                               page_requests=page_requests, page_bytes=page_bytes, pages_transferred=page_bytes // PAGE)
+                if submitted:
+                    assert submitted >= page_requests and received >= page_bytes and 0 < peak <= 4
+                    sample.update(range_requests_submitted=meta_requests + submitted, range_body_bytes_received=meta_bytes + received,
+                                  worker_peak_page_ranges=peak)
             else:
                 sample['snapshot_cache_pages'] = cached_file_pages(snapshot)
             pid, = child_pids(worker.pid)
@@ -142,7 +148,7 @@ def benchmark_session(template, source, directory, args):
         'guest_processes': 1, 'guest_threads': 1, 'trials_per_query_mode': args.trials,
         'clock': 'before restore launch to receipt of the first verified SQL result row',
         'cache': 'local Linux file cache emptied each round; fresh S3 client, MinIO server cache left as-is',
-        'range_accounting': 'successful HTTP 206 requests and response body bytes, excluding HEAD and headers',
+        'range_accounting': 'completed HTTP 206 ranges and their bytes; live fields include outstanding ranges and body bytes received',
         'samples': [],
     }
     print(f'SQLite {version} on {host.machine} {host.release}, {args.rows} rows, '
