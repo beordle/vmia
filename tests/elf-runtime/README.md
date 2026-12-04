@@ -40,7 +40,9 @@ python3 tests/elf-runtime/baseline.py work/platform-results \
 
 `sh tests/elf-runtime/macos_arch_smoke.sh` 在同一台 Mac 上运行 Linux arm64 和 amd64 ELF 用例。arm64 使用原生 Darwin worker，amd64 通过 Rosetta 执行 Darwin x86-64 worker。两组测试分别报告结果。需要 Xcode、Rosetta 和 ELF LLD。脚本会尝试使用 Rust 工具链里的 LLD，也可通过 `ELFRUN_ELF_LD` 指定。
 
-`signal.cross-process-thread` 检查同进程和跨进程的线程定向信号、无效目标以及回收后的线程 ID。Rosetta 的基线可用 `--wine-rootfs ~/.vmia/images/alpine-x64 --vmia ./vmia` 加跑 `wine.eventlog`。该用例用空 Wine 前缀启动，校验 EventLog 的服务启动应答和 `RUNNING` 状态。
+`signal.cross-process-thread` 检查同进程和跨进程的线程定向信号、无效目标以及回收后的线程 ID。`fs.directory-cookies` 在多批目录项之间前后定位，检查小缓冲区读取、`dup` 共享偏移、目录末尾和回绕。
+
+Rosetta 的基线可用 `--wine-rootfs ~/.vmia/images/alpine-x64 --vmia ./vmia` 加跑 `wine.cmd` 和 `wine.eventlog`。两项各自从空 Wine 前缀启动。`wine.cmd` 校验 `wine64 cmd.exe /c ver` 的版本输出并记录耗时。`wine.eventlog` 校验服务启动应答和 `RUNNING` 状态。
 
 ## 共享 Go 回归
 
