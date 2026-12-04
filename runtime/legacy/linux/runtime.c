@@ -981,7 +981,7 @@ static int checkpoint_guest(const char **unsupported) {
     *unsupported = checkpoint_unsupported_resources(fs);
     if (*unsupported) return -ENOTSUP;
     LinuxCheckpointState state = {0};
-    int error = linux_registers_capture(&state.registers, thread->interrupted, thread->guest_tls);
+    int error = linux_registers_capture(&state.registers, &state.mpx, thread->interrupted, thread->guest_tls);
     if (error) {
         if (error == -ENOTSUP) *unsupported = "guest register state";
         return error;
@@ -1028,7 +1028,7 @@ static void stop_session(ucontext_t *frame) {
         return;
     }
     const char *capture_detail = "register state";
-    int error = linux_registers_capture(&thread->saved.registers, frame, thread->guest_tls);
+    int error = linux_registers_capture(&thread->saved.registers, &thread->saved.mpx, frame, thread->guest_tls);
     if (!error) {
         capture_detail = "pending signals";
         sigset_t pending;
@@ -1095,7 +1095,7 @@ static void set_frame_result(ucontext_t *frame, int64_t result) {
 static void resume_guest_frame(ucontext_t *frame) {
     if (thread->restore_record) {
         const LinuxSessionThread *saved = thread->restore_record;
-        thread->resume_error = linux_registers_resume(&saved->registers, frame);
+        thread->resume_error = linux_registers_resume(&saved->registers, &saved->mpx, frame);
         if (thread->resume_error) return;
         thread->guest_tls = saved->registers.tls;
         thread->guest_tid = saved->tid;
@@ -1144,7 +1144,7 @@ static void resume_guest_frame(ucontext_t *frame) {
         post_thread_gate(&thread->ready, gettid());
         (void)wait_thread_gate(&thread->release);
     } else {
-        thread->resume_error = linux_registers_resume(&restored.registers, frame);
+        thread->resume_error = linux_registers_resume(&restored.registers, &restored.mpx, frame);
         if (thread->resume_error) return;
         thread->guest_tls = restored.registers.tls;
     }

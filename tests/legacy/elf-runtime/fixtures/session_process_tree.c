@@ -82,34 +82,43 @@ static void check_identity(pid_t pid, pid_t tid, pid_t parent, unsigned cookie) 
 }
 
 #if defined(__x86_64__)
+static unsigned mpx_offset(unsigned component, size_t length, size_t area_size) {
+    unsigned size, offset, ecx, edx;
+    check(__get_cpuid_count(0xd, component, &size, &offset, &ecx, &edx) &&
+              size >= length && offset >= 576 && offset <= area_size && size <= area_size - offset,
+          "locate MPX component in the standard XSAVE area");
+    return offset;
+}
+
 static void check_mpx_register(int initialize) {
-    enum { BNDCSR = 4, XSTATE_BV = 512, XSAVE_EXTENDED = 576 };
-    const uint32_t mask = UINT32_C(1) << BNDCSR;
-    // Set BNDPRESERVE with bounds checking disabled.
-    const uint64_t config = 2;
+    enum { BNDREGS = 3, BNDCSR = 4, XSTATE_BV = 512 };
+    const uint32_t mask = (UINT32_C(1) << BNDREGS) | (UINT32_C(1) << BNDCSR);
+    const uint64_t bounds[4][2] = {{4, ~UINT64_C(63)}, {16, ~UINT64_C(127)},
+                                   {128, ~UINT64_C(511)}, {4096, ~UINT64_C(65535)}};
+    // Set BNDPRESERVE with bounds checking disabled, and a non-default BNDSTATUS.
+    const uint64_t csr[2] = {2, 0x1001};
     _Alignas(64) unsigned char area[4096] = {0};
     unsigned eax, ebx, ecx, edx;
     check(__get_cpuid(1, &eax, &ebx, &ecx, &edx) && (ecx & bit_OSXSAVE),
           "MPX test requires OSXSAVE");
     __asm__ volatile("xgetbv" : "=a"(eax), "=d"(edx) : "c"(0));
-    check(eax & mask, "MPX test requires BNDCSR enabled by the kernel");
-    unsigned size, offset;
-    check(__get_cpuid_count(0xd, BNDCSR, &size, &offset, &ecx, &edx) &&
-              size >= 2 * sizeof(config) && offset >= XSAVE_EXTENDED &&
-              offset <= sizeof(area) && size <= sizeof(area) - offset,
-          "locate BNDCSR in the standard XSAVE area");
+    check((eax & mask) == mask, "MPX test requires both register components enabled by the kernel");
+    unsigned bounds_offset = mpx_offset(BNDREGS, sizeof(bounds), sizeof(area));
+    unsigned csr_offset = mpx_offset(BNDCSR, sizeof(csr), sizeof(area));
     if (initialize) {
         uint64_t features = mask;
         memcpy(area + XSTATE_BV, &features, sizeof(features));
-        memcpy(area + offset, &config, sizeof(config));
+        memcpy(area + bounds_offset, bounds, sizeof(bounds));
+        memcpy(area + csr_offset, csr, sizeof(csr));
         __asm__ volatile("xrstor64 (%0)" : : "r"(area), "a"(mask), "d"(0) : "memory");
         memset(area, 0, sizeof(area));
     }
     __asm__ volatile("xsave64 (%0)" : : "r"(area), "a"(mask), "d"(0) : "memory");
-    uint64_t features, actual;
+    uint64_t features;
     memcpy(&features, area + XSTATE_BV, sizeof(features));
-    memcpy(&actual, area + offset, sizeof(actual));
-    check((features & mask) && actual == config, "child worker retains non-default BNDCSR");
+    check((features & mask) == mask, "child worker retains both MPX components");
+    check(!memcmp(area + bounds_offset, bounds, sizeof(bounds)), "child worker retains all four bounds registers");
+    check(!memcmp(area + csr_offset, csr, sizeof(csr)), "child worker retains BNDCFGU and BNDSTATUS");
 }
 #endif
 

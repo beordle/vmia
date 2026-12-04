@@ -76,8 +76,11 @@ static int read_data(void *bytes, size_t size, uint64_t offset) {
     return io_at(bytes, size, offset, 0);
 }
 
-static size_t thread_record_size(void) {
-    return linux_session->header.version == 1 ? offsetof(LinuxSessionThread, wait) : sizeof(LinuxSessionThread);
+enum { SESSION_WORKER_MPX = 1 };
+
+static size_t thread_record_size(const LinuxSessionWorker *worker) {
+    if (linux_session->header.version == 1) return offsetof(LinuxSessionThread, wait);
+    return worker->flags & SESSION_WORKER_MPX ? sizeof(LinuxSessionThread) : offsetof(LinuxSessionThread, mpx);
 }
 
 static int append_bytes(const void *bytes, size_t size, uint64_t *offset) {
@@ -149,20 +152,25 @@ static int check_header(const LinuxLaunch *launch, GuestMachine machine, size_t 
         h->machine != machine || h->page != page || h->reserved ||
         !h->workers || h->workers > LINUX_SESSION_WORKERS || h->objects > LINUX_SESSION_OBJECTS ||
         memcmp(&h->bundle, &launch->bundle, sizeof(h->bundle))) return -EINVAL;
-    if ((h->hwcap & ~getauxval(AT_HWCAP)) || (h->hwcap2 & ~getauxval(AT_HWCAP2))) return -ENOTSUP;
     if (h->worker[0].parent != 1) return -EINVAL;
     unsigned threads = 0;
     uint32_t tids[LINUX_SESSION_WORKERS * LINUX_SESSION_THREADS];
     for (unsigned i = 0; i < h->workers; ++i) {
         LinuxSessionWorker w = h->worker[i];
-        if (w.pid <= 1 || w.pid > INT32_MAX || !w.threads || w.threads > LINUX_SESSION_THREADS || w.reserved ||
+        if (w.pid <= 1 || w.pid > INT32_MAX || !w.threads || w.threads > LINUX_SESSION_THREADS ||
+            w.flags & ~(unsigned)SESSION_WORKER_MPX || (h->version == 1 && w.flags) ||
             (i && (w.parent <= 1 || w.parent > INT32_MAX)) ||
             w.first < sizeof(*h) || w.first >= w.end || w.end > length) return -EINVAL;
         for (unsigned j = 0; j < i; ++j) {
             if (h->worker[j].first < w.end && w.first < h->worker[j].end) return -EINVAL;
         }
         uint64_t cursor = w.first + sizeof(DiskProcess);
-        if (cursor > w.end || w.threads * thread_record_size() > w.end - cursor) return -EINVAL;
+        size_t record_size = thread_record_size(&w);
+        if (cursor > w.end || w.threads * record_size > w.end - cursor) return -EINVAL;
+        if (w.flags & SESSION_WORKER_MPX) {
+            int error = linux_registers_require_mpx();
+            if (error) return error;
+        }
         for (unsigned j = 0; j < w.threads; ++j) {
             uint32_t tid;
             int error = read_data(&tid, sizeof(tid), cursor + offsetof(LinuxSessionThread, tid));
@@ -171,9 +179,10 @@ static int check_header(const LinuxLaunch *launch, GuestMachine machine, size_t 
             for (unsigned previous = 0; previous < threads; ++previous)
                 if (tids[previous] == tid) return -EINVAL;
             tids[threads++] = tid;
-            cursor += thread_record_size();
+            cursor += record_size;
         }
     }
+    if ((h->hwcap & ~getauxval(AT_HWCAP)) || (h->hwcap2 & ~getauxval(AT_HWCAP2))) return -ENOTSUP;
     GuestJobs jobs = {0};
     int error = 0;
     for (unsigned i = 0; i < h->workers && !error; ++i)
@@ -436,9 +445,13 @@ int linux_session_save_worker(unsigned index, uintptr_t arena, const LinuxMemory
         *detail = "worker state";
         LinuxSessionWorker *worker = &linux_session->header.worker[index];
         worker->threads = count;
+        for (unsigned i = 0; i < count; ++i)
+            if (linux_registers_has_mpx(&threads[i].registers)) worker->flags |= SESSION_WORKER_MPX;
+        size_t record_size = thread_record_size(worker);
         uint64_t cursor;
         error = append_bytes(&process, sizeof(process), &worker->first);
-        if (!error) error = append_bytes(threads, count * sizeof(*threads), &cursor);
+        for (unsigned i = 0; !error && i < count; ++i)
+            error = append_bytes(&threads[i], record_size, &cursor);
         if (!error) error = append_bytes(regions, process.regions * sizeof(*regions), &cursor);
         if (!error) error = append_bytes(fds, process.fds * sizeof(*fds), &cursor);
         worker->end = linux_session->cursor;
@@ -630,13 +643,15 @@ int linux_session_load_worker(unsigned index, uintptr_t *arena, LinuxMemory *mem
         (process.base != process.arena && process.base != process.arena + LINUX_GUEST_IMAGE_SIZE) ||
         process.brk < process.base || process.brk > process.base + LINUX_GUEST_HEAP_SIZE) return -EINVAL;
     uint64_t cursor = worker->first + sizeof(process);
-    size_t record_size = thread_record_size();
+    size_t record_size = thread_record_size(worker);
     uint64_t thread_bytes = worker->threads * record_size;
     uint64_t region_bytes = process.regions * sizeof(DiskRegion);
     uint64_t fd_bytes = process.fds * sizeof(DiskFd);
     if (cursor > worker->end || thread_bytes + region_bytes + fd_bytes != worker->end - cursor) return -EINVAL;
-    for (unsigned i = 0; i < worker->threads; ++i, cursor += record_size)
+    for (unsigned i = 0; i < worker->threads; ++i, cursor += record_size) {
         if ((error = read_data(&threads[i], record_size, cursor))) return error;
+        if (!(worker->flags & SESSION_WORKER_MPX) && linux_registers_has_mpx(&threads[i].registers)) return -EINVAL;
+    }
     *detail = "guest address space";
     error = linux_memory_reserve_at(process.arena);
     if (error) return error;
