@@ -1164,6 +1164,58 @@ static void check_concurrent_vfork_exec(void) {
            "a child kept another thread's close-on-exec pipe open");
 }
 
+// A thread asleep in epoll_wait on a pipe's write end while another starts children: they must
+// not keep the write end open once the parent closes its own, or the reader sees no EOF. (The
+// vmia worker's sleeping wait held the end's description, which the host fork copied.)
+static int sleeping_epoll;
+
+static void *epoll_sleeper(void *argument) {
+    (void)argument;
+    struct epoll_event event;
+    return (void *)(intptr_t)epoll_wait(sleeping_epoll, &event, 1, 1500);
+}
+
+static void check_epoll_sleep_fork(void) {
+    int ends[2];
+    int ok = 0;
+    sleeping_epoll = epoll_create1(EPOLL_CLOEXEC);
+    if (sleeping_epoll >= 0 && !pipe2(ends, O_CLOEXEC)) {
+        // A write end never becomes readable: the wait sleeps with it.
+        struct epoll_event event = {.events = EPOLLIN, .data.fd = ends[1]};
+        epoll_ctl(sleeping_epoll, EPOLL_CTL_ADD, ends[1], &event);
+        pthread_t sleeper;
+        int started = !pthread_create(&sleeper, NULL, epoll_sleeper, NULL);
+        usleep(200000);
+        char *pause_argv[] = {"smoke", "pause", NULL};
+        pid_t exec_child = vfork();
+        if (exec_child == 0) {
+            execve("/proc/self/exe", pause_argv, environ);
+            _exit(127);
+        }
+        pid_t fork_child = fork();
+        if (fork_child == 0) {
+            close(ends[1]);
+            pause();
+            _exit(0);
+        }
+        epoll_ctl(sleeping_epoll, EPOLL_CTL_DEL, ends[1], NULL);
+        close(ends[1]);
+        if (started) pthread_join(sleeper, NULL);
+        struct pollfd end = {.fd = ends[0], .events = POLLIN};
+        char byte;
+        ok = started && exec_child > 0 && fork_child > 0 && poll(&end, 1, 2000) == 1 && read(ends[0], &byte, 1) == 0;
+        close(ends[0]);
+        for (int i = 0; i < 2; ++i) {
+            pid_t child = i ? fork_child : exec_child;
+            if (child <= 0) continue;
+            kill(child, SIGKILL);
+            waitpid(child, NULL, 0);
+        }
+    }
+    if (sleeping_epoll >= 0) close(sleeping_epoll);
+    report("epoll-sleep-fork", ok, "a child kept a pipe end that a sleeping epoll_wait watched");
+}
+
 static void check_processes(void) {
     int ends[2];
     char text[8] = {0};
@@ -1225,6 +1277,7 @@ static void check_processes(void) {
     if (!spawned) exit_status(pid);
     report("posix-spawn-missing", spawned == ENOENT, "posix_spawn did not report ENOENT");
     check_concurrent_vfork_exec();
+    check_epoll_sleep_fork();
 
     // sigqueue names its sender by the pid the receiver knows it by. (SIGUSR2 is ignored here.)
     // The child says when it waits, so that the signal does not race its start.

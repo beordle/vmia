@@ -787,11 +787,37 @@ static void hold_native(KernelEpollRegistry *reg, int fd, GuestFdResource res, u
 }
 
 #ifndef _WIN32
+// The references a sleeping epoll_wait or poll holds (its descriptions in `subs`, and the epoll's
+// own), listed while its thread sleeps without the process's locks: a host fork in that time
+// copies them into the child, where the thread that would give them back does not run
+// (kernel_epoll_forked). The list changes only under the process's locks, which the fork holds.
+typedef struct SleepHolds {
+    struct SleepHolds *next;
+    SubscribedWaiter *subs;
+    size_t count;
+    GuestFileDescription *ep;
+} SleepHolds;
+
+static SleepHolds *sleeping_holds;
+
+void kernel_epoll_forked(void) {
+    for (SleepHolds *holds = sleeping_holds; holds; holds = holds->next) {
+        for (size_t i = 0; i < holds->count; ++i)
+            if (holds->subs[i].ref) guest_file_release(holds->subs[i].ref);
+        if (holds->ep) guest_file_release(holds->ep);
+    }
+    sleeping_holds = NULL;
+}
+
 // The sleep of epoll_wait and poll, with the process locks dropped: on `blocker` until
 // `deadline_ns`, and on the host resources in `natives` through KernelHostPollOps.wait_native.
-// Without it, `has_native` (host resources are watched) caps the sleep at 5 ms.
+// Without it, `has_native` (host resources are watched) caps the sleep at 5 ms. `subs` and `ep`
+// are the references the sleep holds (SleepHolds).
 static void sleep_on(KernelEpollRegistry *reg, KernelThreadBlocker *blocker, const KernelHostWait *natives,
-                     size_t nnatives, int has_native, int64_t deadline_ns) {
+                     size_t nnatives, int has_native, int64_t deadline_ns, SubscribedWaiter *subs, size_t nsubs,
+                     GuestFileDescription *ep) {
+    SleepHolds holds = {sleeping_holds, subs, nsubs, ep};
+    sleeping_holds = &holds;
     if (reg->hooks.unlock_before_sleep) reg->hooks.unlock_before_sleep(reg->hooks.ctx);
     if (nnatives) {
         reg->host_poll.wait_native(natives, nnatives, blocker, deadline_ns);
@@ -803,6 +829,11 @@ static void sleep_on(KernelEpollRegistry *reg, KernelThreadBlocker *blocker, con
         kernel_blocker_wait_interruptible(blocker, deadline_ns);
     }
     if (reg->hooks.lock_after_sleep) reg->hooks.lock_after_sleep(reg->hooks.ctx);
+    for (SleepHolds **link = &sleeping_holds; *link; link = &(*link)->next)
+        if (*link == &holds) {
+            *link = holds.next;
+            break;
+        }
 }
 #endif
 
@@ -1052,7 +1083,8 @@ int64_t kernel_epoll_wait(KernelEpollRegistry *reg, int epfd, GuestFdEvent *even
             if (reg->hooks.lock_after_sleep) reg->hooks.lock_after_sleep(reg->hooks.ctx);
         }
 #else
-        sleep_on(reg, &blocker, natives, nnatives, has_other_native || host_sock_count > 0, effective_deadline_ns);
+        sleep_on(reg, &blocker, natives, nnatives, has_other_native || host_sock_count > 0, effective_deadline_ns,
+                 subs, nsubs, ep_ref);
 #endif
 
         unsubscribe_all(subs, nsubs);
@@ -1220,7 +1252,8 @@ int64_t kernel_poll_fds(KernelEpollRegistry *reg, GuestPollFd *fds, size_t count
             if (reg->hooks.lock_after_sleep) reg->hooks.lock_after_sleep(reg->hooks.ctx);
         }
 #else
-        sleep_on(reg, &blocker, natives, nnatives, has_other_native || host_sock_count > 0, effective_deadline_ns);
+        sleep_on(reg, &blocker, natives, nnatives, has_other_native || host_sock_count > 0, effective_deadline_ns,
+                 subs, nsubs, NULL);
 #endif
 
         unsubscribe_all(subs, nsubs);
