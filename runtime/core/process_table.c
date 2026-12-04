@@ -28,6 +28,8 @@ enum {
     SIGNAL_BATCH = 64,
     // Spins before the lock's holder is checked: each yields once spinning has not been enough.
     SPINS_BEFORE_YIELD = 64,
+    // Looks a WNOHANG wait takes, yielding between them, for a zombie whose notice is going out.
+    WNOHANG_LOOKS = 100000,
     YIELDS_BEFORE_CHECK = 1024,
 };
 
@@ -1046,11 +1048,13 @@ static void report(const KernelPidRecord *child, int32_t status, KernelWaitResul
                               .system_ns = child->system_ns};
 }
 
-// One look; also hands out the caller's event counter and its value before the look.
+// One look; also hands out the caller's event counter and its value before the look, and whether
+// a zombie it selects is not ready only because its notice is still going out (`*in_flight`).
 static int32_t look(KernelProcessTable *table, int32_t caller_id, int32_t pid, int options, KernelWaitResult *out,
-                    _Atomic uint32_t **events, uint32_t *seen) {
+                    _Atomic uint32_t **events, uint32_t *seen, int *in_flight) {
     KernelPidTable *records = table->records;
     int32_t result = -LINUX_ECHILD;
+    if (in_flight) *in_flight = 0;
     lock(table);
     KernelPidRecord *caller = find_process(records, caller_id);
     if (caller) {
@@ -1061,6 +1065,9 @@ static int32_t look(KernelProcessTable *table, int32_t caller_id, int32_t pid, i
     FOR_EACH_PROCESS(records, child) {
         if (!caller || child->parent != caller_id || !selected(caller, child, pid, options)) continue;
         result = 0;
+        if (child->state == KERNEL_PID_ZOMBIE && (options & KERNEL_WEXITED) &&
+            (child->flags & KERNEL_PID_NOTICE_PENDING) && in_flight)
+            *in_flight = 1;
         if (child->state == KERNEL_PID_ZOMBIE && (options & KERNEL_WEXITED) &&
             !(child->flags & KERNEL_PID_NOTICE_PENDING)) {
             report(child, child->status, out);
@@ -1084,19 +1091,29 @@ static int32_t look(KernelProcessTable *table, int32_t caller_id, int32_t pid, i
 
 int32_t kernel_ptable_wait_once(KernelProcessTable *table, int32_t caller, int32_t pid, int options,
                                 KernelWaitResult *out, uint32_t *events) {
-    return look(table, caller, pid, options, out, NULL, events);
+    return look(table, caller, pid, options, out, NULL, events, NULL);
 }
 
 int32_t kernel_ptable_wait(KernelProcessTable *table, struct KernelTask *task, int32_t caller, int32_t pid,
                            int options, KernelWaitResult *out) {
-    for (;;) {
+    for (unsigned looks = 0;; ++looks) {
         _Atomic uint32_t *events = NULL;
         uint32_t seen = 0;
+        int in_flight;
         if (table->host && table->host->collect) table->host->collect(table->context);
-        int32_t result = look(table, caller, pid, options, out, &events, &seen);
+        int32_t result = look(table, caller, pid, options, out, &events, &seen, &in_flight);
         // What the child's change sent this process is out of the host's hands before the wait
         // returns: it went out before the child could be found (deliver).
         if (result > 0 && table->host && table->host->receive) table->host->receive(table->context);
+        // A zombie whose SIGCHLD may already have reached this process is waitable as soon as its
+        // ender finishes delivering: a WNOHANG wait waits for that rather than answer 0, which a
+        // shell that reaps from its SIGCHLD handler (busybox ash) takes as "none ended" and then
+        // sleeps in sigsuspend for a signal that has already come. Its ender being gone is
+        // handled by collect (kernel_ptable_host_exited).
+        if (!result && in_flight && (options & KERNEL_WNOHANG) && looks < WNOHANG_LOOKS) {
+            if (table->host && table->host->yield) table->host->yield();
+            continue;
+        }
         if (result || (options & KERNEL_WNOHANG)) return result;
         if (!table->host || !table->host->wait) return -LINUX_ECHILD; // nothing to sleep on
         int error = table->host->wait(table->context, task, events, seen);

@@ -2105,6 +2105,42 @@ static void *read_forever(void *fd) {
     return (void *)(intptr_t)read(*(int *)fd, &byte, 1);
 }
 
+// Children that end together, reaped as busybox ash reaps: once SIGCHLD has come, waitpid WNOHANG
+// until it answers 0, then wait for the next SIGCHLD. Linux makes a child waitable before its
+// signal is pending, so the loop never waits for a signal that has already come (with the waits of
+// the Windows worker answering 0 for a child whose notice was still going out, ash slept for good).
+static void check_sigchld_wnohang(void) {
+    enum { ROUNDS = 20, CHILDREN = 4 };
+    sigset_t chld, old;
+    sigemptyset(&chld);
+    sigaddset(&chld, SIGCHLD);
+    sigprocmask(SIG_BLOCK, &chld, &old);
+    int reaped_all = 1, stuck = 0;
+    for (int round = 0; round < ROUNDS && reaped_all && !stuck; ++round) {
+        int started = 0, reaped = 0;
+        for (int i = 0; i < CHILDREN; ++i) {
+            pid_t pid = fork();
+            if (pid == 0) _exit(0);
+            if (pid > 0) ++started;
+        }
+        while (reaped < started) {
+            struct timespec limit = {5, 0};
+            if (sigtimedwait(&chld, NULL, &limit) != SIGCHLD) {
+                stuck = 1;
+                break;
+            }
+            for (pid_t pid; (pid = waitpid(-1, NULL, WNOHANG)) > 0;) ++reaped;
+        }
+        if (stuck) while (waitpid(-1, NULL, 0) > 0) ++reaped;
+        reaped_all = reaped == started && started == CHILDREN;
+    }
+    struct timespec none = {0};
+    while (sigtimedwait(&chld, NULL, &none) == SIGCHLD) continue;
+    sigprocmask(SIG_SETMASK, &old, NULL);
+    report("sigchld-wnohang", reaped_all && !stuck,
+           stuck ? "no SIGCHLD came for a child WNOHANG did not find" : "children lost");
+}
+
 static void check_signals(void) {
     catch_with(SIGUSR1, on_signal, 0);
     volatile double kept = 1.5;
@@ -3593,6 +3629,7 @@ int main(int argc, char **argv) {
     check_leases();
     check_shared_mappings();
     check_signals();
+    check_sigchld_wnohang();
     check_async_io();
     check_errors();
     check_futexes();
