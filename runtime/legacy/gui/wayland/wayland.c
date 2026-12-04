@@ -130,6 +130,7 @@ enum {
     GLOBAL_XDG_OUTPUT    = 13,
     GLOBAL_VMIA_IOSURFACE = 14,
     GLOBAL_VMIA_GPU_LIFECYCLE = 15,
+    GLOBAL_POINTER_GESTURES = 16,
     FIRST_OUTPUT_GLOBAL  = 256,
 };
 
@@ -155,6 +156,9 @@ typedef enum {
     OBJ_XDG_DIALOG,
     OBJ_SEAT,
     OBJ_POINTER,
+    OBJ_POINTER_GESTURES,
+    OBJ_POINTER_SWIPE,
+    OBJ_POINTER_PINCH,
     OBJ_KEYBOARD,
     OBJ_TOUCH,
     OBJ_OUTPUT,
@@ -524,6 +528,7 @@ typedef enum {
     EV_POINTER_MOTION,
     EV_POINTER_BUTTON,
     EV_POINTER_AXIS,
+    EV_POINTER_PINCH,
     EV_POINTER_LEAVE,
     EV_KEY,
     EV_IME_EDIT,
@@ -928,6 +933,23 @@ static void cancel_file_drag(WaylandCompositor *comp);
 static void finish_file_export(WaylandCompositor *comp, int copied, int cancel_native);
 static void release_file_export_resource(WlClient *c, WlObjKind kind, uint32_t id);
 
+static void end_pointer_pinch(WlClient *c, uint32_t pointer, uint32_t time, int cancelled) {
+    uint32_t serial = c->comp->next_serial + 1;
+    for (size_t i = 0; i < c->object_count; ++i) {
+        WlObject *gesture = &c->objects[i];
+        if (gesture->kind != OBJ_POINTER_PINCH || !gesture->aux_id ||
+            (pointer && gesture->related_id != pointer)) continue;
+        gesture->aux_id = 0;
+        c->comp->next_serial = serial;
+        WlMsg m;
+        msg_begin(&m, gesture->id, 2); // zwp_pointer_gesture_pinch_v1.end
+        msg_u32(&m, serial);
+        msg_u32(&m, time);
+        msg_i32(&m, cancelled);
+        client_send(c, &m);
+    }
+}
+
 static void obj_destroy_data(WlClient *c, WlObject *o) {
     if (!o) return;
     if (o->kind == OBJ_SHM_POOL) {
@@ -979,6 +1001,12 @@ static void obj_destroy_data(WlClient *c, WlObject *o) {
     } else if (o->kind == OBJ_REGION) {
         region_destroy(o->data);
     } else if (o->kind == OBJ_POINTER) {
+        end_pointer_pinch(c, o->id, now_ms(), 1);
+        for (size_t i = 0; i < c->object_count; ++i) {
+            WlObject *gesture = &c->objects[i];
+            if ((gesture->kind == OBJ_POINTER_PINCH || gesture->kind == OBJ_POINTER_SWIPE) &&
+                gesture->related_id == o->id) gesture->related_id = 0;
+        }
         for (size_t i = 0; i < c->pointer_count; ++i)
             if (c->pointer_ids[i] == o->id) {
                 c->pointer_ids[i] = c->pointer_ids[--c->pointer_count];
@@ -1344,6 +1372,7 @@ static void send_registry_globals(WlClient *c, uint32_t reg_id) {
         {GLOBAL_SHM,           "wl_shm",                        1},
         {GLOBAL_XDG_WM_BASE,   "xdg_wm_base",                   3},
         {GLOBAL_SEAT,          "wl_seat",                       5},
+        {GLOBAL_POINTER_GESTURES, "zwp_pointer_gestures_v1",    1},
         {GLOBAL_SUBCOMP,       "wl_subcompositor",              1},
         {GLOBAL_DATA_MGR,      "wl_data_device_manager",        3},
         {GLOBAL_DECORATION,    "zxdg_decoration_manager_v1",    1},
@@ -3379,6 +3408,9 @@ static void handle_request(WlClient *c, uint32_t obj_id, uint16_t opcode, const 
                 if (ver >= 2) {
                     msg_begin(&m, new_id, 1); msg_str(&m, "seat0"); client_send(c, &m);
                 }
+            } else if (name == GLOBAL_POINTER_GESTURES && ver == 1 &&
+                       !strcmp(iface, "zwp_pointer_gestures_v1")) {
+                obj_add(c, new_id, OBJ_POINTER_GESTURES, ver, NULL);
             } else if (!strcmp(iface, "wl_output") && ver >= 1 && ver <= 4) {
                 WlObject *resource = obj_add(c, new_id, OBJ_OUTPUT, ver, NULL);
                 const WlOutput *output = output_by_name(c->comp, name);
@@ -3953,6 +3985,27 @@ static void handle_request(WlClient *c, uint32_t obj_id, uint16_t opcode, const 
         }
         break;
 
+    case OBJ_POINTER_GESTURES:
+        if (opcode <= 1) { // get_swipe_gesture / get_pinch_gesture
+            uint32_t id, pointer_id;
+            if (rd_u32(&r, &id) || rd_u32(&r, &pointer_id)) break;
+            WlObject *pointer = obj_find(c, pointer_id);
+            if (!pointer || pointer->kind != OBJ_POINTER || !id || obj_find(c, id)) {
+                xdg_error(c, obj_id, 0, "invalid pointer gesture object");
+                break;
+            }
+            // Clients may subscribe to swipe too. The host only produces pinch.
+            WlObject *gesture = obj_add(c, id, opcode == 1 ? OBJ_POINTER_PINCH : OBJ_POINTER_SWIPE, 1, NULL);
+            if (gesture) gesture->related_id = pointer_id;
+            else xdg_error(c, obj_id, 2, "cannot allocate pointer gesture object");
+        }
+        break;
+
+    case OBJ_POINTER_SWIPE:
+    case OBJ_POINTER_PINCH:
+        if (opcode == 0) obj_remove(c, obj_id, 1);
+        break;
+
     case OBJ_KEYBOARD:
     case OBJ_TOUCH:
         if (opcode == 0) obj_remove(c, obj_id, 1);
@@ -4446,6 +4499,7 @@ static void send_pointer_frame(WlClient *c, uint32_t pid) {
 
 static void pointer_leave(WlClient *c) {
     if (!c->pointer_focus_surface && c->comp->pointer_client != c) return;
+    end_pointer_pinch(c, 0, now_ms(), 1);
     uint32_t serial = ++c->comp->next_serial;
     for (size_t i = 0; c->pointer_focus_surface && i < c->pointer_count; ++i) {
         uint32_t id = c->pointer_ids[i];
@@ -4464,6 +4518,46 @@ static void pointer_leave(WlClient *c) {
             comp->hal.win_set_cursor(comp->hal.ctx, comp->pointer_window, (HostPointerCursor){0});
         comp->pointer_client = NULL;
         comp->pointer_window = 0;
+    }
+}
+
+static void dispatch_pointer_pinch(WlClient *c, const HostEvent *ev) {
+    HostPinchPhase phase = ev->u1;
+    if (phase == HOST_PINCH_END || phase == HOST_PINCH_CANCEL) {
+        end_pointer_pinch(c, 0, ev->time_ms, phase == HOST_PINCH_CANCEL);
+        return;
+    }
+    int32_t scale = 0;
+    uint32_t serial = 0;
+    if (phase == HOST_PINCH_BEGIN) {
+        end_pointer_pinch(c, 0, ev->time_ms, 1);
+        serial = ++c->comp->next_serial;
+    } else if (phase == HOST_PINCH_UPDATE && ev->x >= 1.0 / 256.0 && ev->x <= INT32_MAX / 256.0) {
+        scale = wl_fixed(ev->x);
+    } else {
+        return;
+    }
+    for (size_t i = 0; i < c->object_count; ++i) {
+        WlObject *gesture = &c->objects[i];
+        if (gesture->kind != OBJ_POINTER_PINCH || !gesture->related_id) continue;
+        WlMsg m;
+        if (phase == HOST_PINCH_BEGIN) {
+            gesture->aux_id = 1; // This resource received begin.
+            msg_begin(&m, gesture->id, 0); // begin
+            msg_u32(&m, serial);
+            msg_u32(&m, ev->time_ms);
+            msg_u32(&m, c->pointer_focus_surface);
+            msg_u32(&m, 2);
+        } else {
+            if (!gesture->aux_id) continue;
+            msg_begin(&m, gesture->id, 1); // update
+            msg_u32(&m, ev->time_ms);
+            msg_i32(&m, 0); // No center displacement or rotation in host magnify events.
+            msg_i32(&m, 0);
+            msg_i32(&m, scale);
+            msg_i32(&m, 0);
+        }
+        client_send(c, &m);
     }
 }
 
@@ -4836,6 +4930,11 @@ static void dispatch_host_event(WaylandCompositor *comp, const HostEvent *ev) {
         }
         break;
 
+    case EV_POINTER_PINCH:
+        if (comp->pointer_client == c && comp->pointer_window == ev->win_id && c->pointer_focus_surface)
+            dispatch_pointer_pinch(c, ev);
+        break;
+
     case EV_FOCUS:
         surface_keyboard_focus(c, s, (int)ev->u1);
         break;
@@ -4979,7 +5078,9 @@ static int push_event(WaylandCompositor *comp, const HostEvent *ev) {
             int merge_resize = ev->kind == EV_CONFIGURE && (comp->ev_queue[last].u2 || !ev->u2);
             int merge_drag = ev->kind == EV_FILE_DRAG && ev->u1 == HOST_FILE_DRAG_MOTION &&
                 comp->ev_queue[last].u1 == HOST_FILE_DRAG_MOTION && comp->ev_queue[last].drag.id == ev->drag.id;
-            if (ev->kind == EV_POINTER_MOTION || merge_resize || merge_drag || ev->kind == EV_CLIPBOARD_CHANGED ||
+            int merge_pinch = ev->kind == EV_POINTER_PINCH && ev->u1 == HOST_PINCH_UPDATE &&
+                comp->ev_queue[last].u1 == HOST_PINCH_UPDATE;
+            if (ev->kind == EV_POINTER_MOTION || merge_resize || merge_drag || merge_pinch || ev->kind == EV_CLIPBOARD_CHANGED ||
                 ev->kind == EV_WINDOW_LOCATION || ev->kind == EV_OUTPUTS_CHANGED) {
                 comp->ev_queue[last] = *ev;
                 need_wake = 0;
@@ -5021,6 +5122,11 @@ static void cb_pointer_button(void *ctx, uint32_t win_id, uint32_t btn, uint32_t
 
 static void cb_pointer_axis(void *ctx, uint32_t win_id, uint32_t axis, double value, uint32_t time_ms) {
     HostEvent ev = {.kind = EV_POINTER_AXIS, .win_id = win_id, .u1 = axis, .x = value, .time_ms = time_ms};
+    push_event(ctx, &ev);
+}
+
+static void cb_pointer_pinch(void *ctx, uint32_t win_id, HostPinchPhase phase, double scale, uint32_t time_ms) {
+    HostEvent ev = {.kind = EV_POINTER_PINCH, .win_id = win_id, .u1 = phase, .x = scale, .time_ms = time_ms};
     push_event(ctx, &ev);
 }
 
@@ -5214,6 +5320,7 @@ void wayland_compositor_callbacks(WaylandCompositor *comp, HostDisplayCallbacks 
         .on_pointer_motion = cb_pointer_motion,
         .on_pointer_button = cb_pointer_button,
         .on_pointer_axis   = cb_pointer_axis,
+        .on_pointer_pinch  = cb_pointer_pinch,
         .on_pointer_leave  = cb_pointer_leave,
         .on_key            = cb_key,
         .on_ime_edit           = cb_ime_edit,

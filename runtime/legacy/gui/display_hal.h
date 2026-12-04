@@ -21,6 +21,13 @@ enum {
     DISPLAY_AXIS_HORIZONTAL = 1,
 };
 
+typedef enum {
+    HOST_PINCH_BEGIN,
+    HOST_PINCH_UPDATE,
+    HOST_PINCH_END,
+    HOST_PINCH_CANCEL,
+} HostPinchPhase;
+
 // XKB modifier mask bits (standard US-QWERTY keymap)
 enum {
     DISPLAY_MOD_SHIFT = 1u << 0,
@@ -116,6 +123,8 @@ typedef struct {
     void (*on_pointer_motion)(void *ctx, uint32_t win_id, double x, double y, uint32_t time_ms);
     void (*on_pointer_button)(void *ctx, uint32_t win_id, uint32_t linux_button, uint32_t pressed, uint32_t time_ms);
     void (*on_pointer_axis)(void *ctx, uint32_t win_id, uint32_t axis, double value, uint32_t time_ms);
+    // Scale is relative to the start of the two-finger gesture.
+    void (*on_pointer_pinch)(void *ctx, uint32_t win_id, HostPinchPhase phase, double scale, uint32_t time_ms);
     void (*on_pointer_leave)(void *ctx, uint32_t win_id);
     void (*on_key)(void *ctx, uint32_t win_id, uint32_t linux_keycode, uint32_t pressed,
                    uint32_t mods_depressed, uint32_t mods_latched, uint32_t mods_locked, uint32_t time_ms);

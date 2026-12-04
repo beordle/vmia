@@ -542,6 +542,7 @@ static NSRect frame_for_window_geometry(NSWindow *window, NSRect geometry, NSEdg
     NSCursor *_edgeCursor;
     NSCursor *_appliedCursor;
     BOOL _pointerInside;
+    double _pinchScale;
     VmiaFrameView *_frameView;
     NSMutableDictionary<NSNumber *, VmiaFrameView *> *_subsurfaceViews;
     NSArray<NSNumber *> *_subsurfaceOrder;
@@ -1076,6 +1077,42 @@ static NSRect frame_for_window_geometry(NSWindow *window, NSRect geometry, NSEdg
         _display->cb.on_pointer_axis(_display->cb.ctx, _winId, DISPLAY_AXIS_VERTICAL, -e.scrollingDeltaY * mul, t);
     if (e.scrollingDeltaX != 0.0)
         _display->cb.on_pointer_axis(_display->cb.ctx, _winId, DISPLAY_AXIS_HORIZONTAL, -e.scrollingDeltaX * mul, t);
+}
+
+- (void)finishPinch:(HostPinchPhase)phase time:(uint32_t)time {
+    if (!_pinchScale) return;
+    _pinchScale = 0;
+    if (_display && _display->cb.on_pointer_pinch)
+        _display->cb.on_pointer_pinch(_display->cb.ctx, _winId, phase, 1.0, time);
+}
+
+- (void)endGestureWithEvent:(NSEvent *)e {
+    [self finishPinch:e.phase & NSEventPhaseCancelled ? HOST_PINCH_CANCEL : HOST_PINCH_END time:cocoa_now_ms()];
+    [super endGestureWithEvent:e];
+}
+
+- (void)magnifyWithEvent:(NSEvent *)e {
+    if (!_display || !_display->cb.on_pointer_pinch) return;
+    uint32_t time = cocoa_now_ms();
+    NSEventPhase phase = e.phase;
+    if ((phase & NSEventPhaseCancelled) || _resizeEdges || self.window.inLiveResize) {
+        [self finishPinch:HOST_PINCH_CANCEL time:time];
+        return;
+    }
+    if (phase & NSEventPhaseBegan) [self finishPinch:HOST_PINCH_CANCEL time:time];
+    double delta = e.magnification;
+    if (!_pinchScale && !(phase & (NSEventPhaseMayBegin | NSEventPhaseEnded)) &&
+        ((phase & NSEventPhaseBegan) || (isfinite(delta) && delta != 0))) {
+        [self mouseMoved:e];
+        _pinchScale = 1.0;
+        _display->cb.on_pointer_pinch(_display->cb.ctx, _winId, HOST_PINCH_BEGIN, _pinchScale, time);
+    }
+    double scale = _pinchScale + delta;
+    if (_pinchScale && delta != 0 && isfinite(scale) && scale > 0) {
+        _pinchScale = scale;
+        _display->cb.on_pointer_pinch(_display->cb.ctx, _winId, HOST_PINCH_UPDATE, scale, time);
+    }
+    if (phase & NSEventPhaseEnded) [self finishPinch:HOST_PINCH_END time:time];
 }
 
 - (void)sendRawKey:(NSEvent *)e pressed:(uint32_t)pressed {
