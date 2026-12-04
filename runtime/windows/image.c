@@ -182,6 +182,44 @@ int windows_image_exec_build(const WindowsLoader *loader, KernelProgram *program
     return error;
 }
 
+// Whether the fixed-address `plan` has a page in a granule that [start, start + size) touches.
+static int plan_overlaps(const ElfImage *plan, uint64_t start, uint64_t size) {
+    enum { GRANULE = 64 * 1024 };
+    if (!plan->fixed || !size) return 0;
+    uint64_t low = start & ~(uint64_t)(GRANULE - 1);
+    uint64_t high = (start + size + GRANULE - 1) & ~(uint64_t)(GRANULE - 1);
+    for (size_t i = 0; i < plan->region_count; ++i) {
+        uint64_t begin = plan->regions[i].start.value, end = begin + plan->regions[i].size;
+        if (begin < high && end > low) return 1;
+    }
+    return 0;
+}
+
+int windows_image_exec_overlaps(const KernelProgram *program, const WindowsImage *current) {
+    const GuestMemory *memory = &current->memory;
+    const ElfImage *plans[2] = {&program->image, program->image.interpreter ? &program->interpreter : NULL};
+    for (size_t p = 0; p < 2 && plans[p]; ++p) {
+        // The stack stays (windows_image_exec_clear): a program that needs its addresses cannot be
+        // built either way, and its execve fails as it did.
+        if (plan_overlaps(plans[p], memory->stack.start.value, memory->stack.size)) return 0;
+    }
+    for (size_t p = 0; p < 2 && plans[p]; ++p) {
+        for (size_t index = 0; index < memory->region_count; ++index)
+            if (plan_overlaps(plans[p], memory->regions[index].start.value, memory->regions[index].size)) return 1;
+    }
+    return 0;
+}
+
+void windows_image_exec_clear(WindowsImage *image) {
+    const GuestMemory *memory = &image->memory;
+    WindowsImage cleared = {.memory = {
+        .page_size = memory->page_size, .stack = memory->stack, .fixed_start = memory->fixed_start,
+        .fixed_end = memory->fixed_end, .fixed_backing = memory->fixed_backing,
+    }};
+    windows_image_release(image);
+    *image = cleared;
+}
+
 void windows_image_exec_commit(WindowsImage *image, WindowsImage *candidate, KernelProgram *program,
                                KernelProgram *next, KernelVfs *vfs, GuestFdTable *files, KernelTask *task) {
     windows_image_release(image);
