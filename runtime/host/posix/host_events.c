@@ -84,6 +84,36 @@ static int poll_other(GuestFdResource resource, uint32_t requested, uint32_t *ou
     return 1;
 }
 
+static void poll_batch(KernelHostPollSample *samples, size_t count) {
+    struct pollfd local[64];
+    struct pollfd *entries = count <= sizeof(local) / sizeof(*local) ? local : calloc(count, sizeof(*entries));
+    if (!entries) return;
+    size_t native = 0;
+    for (size_t i = 0; i < count; ++i) {
+        GuestFdResource *resource = &samples[i].resource;
+        int fd = -1;
+        short events = (short)(samples[i].events & POLL_SHARED);
+        if (guest_socket_is_local(*resource)) {
+            fd = (int)guest_socket_handle(*resource);
+            events = (events & (POLLIN | POLLOUT)) | (samples[i].events & GUEST_EVENT_RDHUP ? POLLIN : 0);
+        } else if (resource->kind != GUEST_FILE_KERNEL && !guest_socket_resource(*resource)) {
+            fd = file_fd(resource);
+        }
+        entries[i] = (struct pollfd){.fd = fd, .events = events};
+        if (fd >= 0) ++native;
+    }
+    if (native && poll(entries, (nfds_t)count, 0) >= 0) {
+        for (size_t i = 0; i < count; ++i) {
+            if (entries[i].fd < 0) continue;
+            if (guest_socket_is_local(samples[i].resource))
+                samples[i].ready = guest_socket_poll_local_result(samples[i].resource, samples[i].events,
+                                                                  entries[i].revents);
+            else samples[i].ready = poll_mask(entries[i].fd, entries[i].revents);
+        }
+    }
+    if (entries != local) free(entries);
+}
+
 // Linux's epoll refuses regular files and directories (EPERM): they are always ready.
 static int can_epoll(GuestFdResource resource) {
     if (guest_socket_resource(resource)) return 1;
@@ -226,7 +256,8 @@ const GuestFdEventOps host_events = {
 void host_events_init_with_fd(GuestFdTable *files, const KernelBlockHooks *block,
                               int (*lookup)(const GuestFdResource *)) {
     file_fd = lookup;
-    KernelHostPollOps host = {.poll_other = poll_other, .can_epoll = can_epoll, .wait_native = wait_native};
+    KernelHostPollOps host = {.poll_other = poll_other, .poll_batch = poll_batch,
+                              .can_epoll = can_epoll, .wait_native = wait_native};
     kernel_epoll_registry_init(&registry, files, *block, host);
     files->on_file_destroy = on_file_destroy;
 }

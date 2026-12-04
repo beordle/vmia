@@ -1649,19 +1649,8 @@ uint32_t guest_socket_wait_events(GuestFdResource resource, uint32_t requested) 
     return handshake_events(egress) == POLLOUT ? GUEST_EVENT_OUT : GUEST_EVENT_IN;
 }
 
-static uint32_t socket_poll(SocketObject *object, uint32_t events) {
+static uint32_t socket_poll_result(SocketObject *object, uint32_t events, short returned) {
     SocketEgress *egress = object->egress;
-    if (egress && object->type == LINUX_STREAM && egress->state != EGRESS_READY) {
-        // A proxied connection: nothing until the server has answered; then as a failed connect.
-        handshake_step(egress, object->handle);
-        if (egress->state == EGRESS_PENDING) return 0;
-        if (egress->state == EGRESS_FAILED)
-            return GUEST_EVENT_OUT | GUEST_EVENT_HUP | (egress->error ? GUEST_EVENT_ERR : 0);
-    }
-    short returned;
-    short requested = ((events & (GUEST_EVENT_IN | GUEST_EVENT_RDHUP)) ? POLLIN : 0) |
-                      ((events & GUEST_EVENT_OUT) ? POLLOUT : 0);
-    if (poll_handle(object->handle, requested, 0, &returned)) return GUEST_EVENT_ERR;
     int dns_ready = object->dns_watch.point ? kernel_udp_dns_pending(object->instance, object->description)
                                             : egress && egress->answers;
     uint32_t flags = dns_ready ? GUEST_EVENT_IN : 0;
@@ -1692,6 +1681,30 @@ static uint32_t socket_poll(SocketObject *object, uint32_t events) {
             recv(object->handle, &byte, 1, MSG_PEEK) == 0) flags |= GUEST_EVENT_RDHUP;
     }
     return flags;
+}
+
+static uint32_t socket_poll(SocketObject *object, uint32_t events) {
+    SocketEgress *egress = object->egress;
+    if (egress && object->type == LINUX_STREAM && egress->state != EGRESS_READY) {
+        // A proxied connection: nothing until the server has answered; then as a failed connect.
+        handshake_step(egress, object->handle);
+        if (egress->state == EGRESS_PENDING) return 0;
+        if (egress->state == EGRESS_FAILED)
+            return GUEST_EVENT_OUT | GUEST_EVENT_HUP | (egress->error ? GUEST_EVENT_ERR : 0);
+    }
+    short returned;
+    short requested = ((events & (GUEST_EVENT_IN | GUEST_EVENT_RDHUP)) ? POLLIN : 0) |
+                      ((events & GUEST_EVENT_OUT) ? POLLOUT : 0);
+    if (poll_handle(object->handle, requested, 0, &returned)) return GUEST_EVENT_ERR;
+    return socket_poll_result(object, events, returned);
+}
+
+uint32_t guest_socket_poll_local_result(GuestFdResource resource, uint32_t events, short returned) {
+    SocketObject *object = resource.metadata;
+    socket_state_lock(object);
+    uint32_t ready = socket_poll_result(object, events, returned);
+    socket_state_unlock(object);
+    return ready;
 }
 
 uint32_t guest_socket_poll(GuestFdResource resource, uint32_t events) {

@@ -1133,6 +1133,22 @@ static uint32_t poll_resource_now(KernelEpollRegistry *reg, GuestFdResource res,
     return GUEST_EVENT_IN | GUEST_EVENT_OUT;
 }
 
+static KernelHostPollSample *sample_watches(KernelEpollRegistry *reg, const KernelEpoll *ep,
+                                           KernelHostPollSample *local, size_t capacity) {
+    if (!reg->host_poll.poll_batch || ep->watch_count < 2) return NULL;
+    KernelHostPollSample *samples = ep->watch_count <= capacity ? local : calloc(ep->watch_count, sizeof(*samples));
+    if (!samples) return NULL;
+    size_t count = 0;
+    for (EpollWatch *w = ep->watches; w; w = w->next) {
+        if (!w->armed) continue;
+        samples[count++] = (KernelHostPollSample){
+            .resource = *guest_file_resource(w->file), .events = w->event.flags, .ready = UINT32_MAX,
+        };
+    }
+    reg->host_poll.poll_batch(samples, count);
+    return samples;
+}
+
 #ifdef _WIN32
 static int ensure_self_wake_socket(KernelEpollRegistry *reg) {
     if (reg->self_wake_ready) return 0;
@@ -1467,10 +1483,15 @@ int64_t kernel_epoll_wait(KernelEpollRegistry *reg, int epfd, GuestFdEvent *even
         size_t host_sock_count = 0;
         int has_other_native = 0;
 
+        KernelHostPollSample local_samples[64];
+        KernelHostPollSample *samples = sample_watches(reg, ep, local_samples,
+                                                       sizeof(local_samples) / sizeof(*local_samples));
+        size_t sample_index = 0;
         for (EpollWatch *w = ep->watches; w; w = w->next) {
             if (!w->armed) continue;
             GuestFdResource res = *guest_file_resource(w->file);
-            uint32_t raw_mask = poll_resource_now(reg, res, w->event.flags);
+            uint32_t raw_mask = samples ? samples[sample_index++].ready : UINT32_MAX;
+            if (raw_mask == UINT32_MAX) raw_mask = poll_resource_now(reg, res, w->event.flags);
             uint32_t matched = raw_mask & (w->event.flags | GUEST_EVENT_ERR | GUEST_EVENT_HUP);
 
             w->suppressed_mask = 0;
@@ -1521,6 +1542,7 @@ int64_t kernel_epoll_wait(KernelEpollRegistry *reg, int epfd, GuestFdEvent *even
             else if (res.kind != GUEST_FILE_KERNEL)
                 has_other_native = 1;
         }
+        if (samples && samples != local_samples) free(samples);
 
         if (count > 0 || timeout_ms == 0) {
             result = (int64_t)count;
