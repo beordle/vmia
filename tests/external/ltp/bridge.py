@@ -36,6 +36,11 @@ TFAIL, TBROK, TWARN, TCONF = 1, 2, 4, 32
 SIGNALLED = 128              # init's status for a case killed by a signal it could not raise itself
 # A failure line of the new API ('file.c:12: TFAIL: message') or the legacy one
 # ('tag  1  TFAIL  :  file.c:12: message').
+# A name made from a mkstemp()-style template, 'udsockXXXXXX' or tst_tmpdir()'s 'LTP_xxxXXXXXX': the
+# six random characters mix cases (or letters and digits) where the fixed prefix is lower case, so
+# put the Xs back. Not in common.normalise: gVisor's CamelCase names (PosixError) look the same.
+TEMPLATE_NAME = re.compile(r'\b([A-Za-z_]*[a-z_]{3})(?=[A-Za-z0-9]{6}\b)'
+                           r'(?=[A-Za-z0-9]*(?:[A-Z][a-z0-9]|[a-z0-9][A-Z]))[A-Za-z0-9]{6}\b')
 RESULT_LINE = re.compile(r'^(?:\S+:\d+: |\S+\s+\d+\s+)?(TFAIL|TBROK)\b\s*:?\s*(?:\S+:\d+: )?(.*)$', re.M)
 SETTING = re.compile(r'\.(timeout|runtime|min_runtime)\s*=\s*(\w+)')
 
@@ -199,6 +204,7 @@ class Ltp(common.Bridge):
         first = RESULT_LINE.search(text)
         # The test's own name (in its IPC file, say) would keep apart failures that are the same.
         message = first.group(2).replace(case.id, 'TEST').replace(case.argv[0], 'TEST') if first else ''
+        message = TEMPLATE_NAME.sub(r'\1XXXXXX', message)
         signature = common.normalise(f'{first.group(1)}: {message}') if first else ''
         errnos = common.errno_names(first.group(2)) if first else ()
         call = common.failing_call(first.group(2)) if first else ''
