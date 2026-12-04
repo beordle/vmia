@@ -44,6 +44,10 @@ python3 tests/elf-runtime/baseline.py work/platform-results \
 
 Rosetta 的基线可用 `--wine-rootfs ~/.vmia/images/alpine-x64 --vmia ./vmia` 加跑 `wine.cmd` 和 `wine.eventlog`。两项各自从空 Wine 前缀启动。`wine.cmd` 校验 `wine64 cmd.exe /c ver` 的版本输出并记录耗时。`wine.eventlog` 校验服务启动应答和 `RUNNING` 状态。
 
+Wine 9.17 的冷启动采样可给 `./vmia run` 加 `-e WINEDEBUG=+timestamp,+wineboot,+setupapi,+service,+process`。用 `DefaultInstall` 入口到下一次 `Wow64Install` 启动的间隔计量安装阶段，用首尾 `install_fake_dll` 日志计量 DLL 子阶段。一次优化前采样中，两段分别为 16.84 秒和 7.17 秒。安装进程在对应窗口内累计花了 9.14 秒和 3.26 秒读取 wineserver 管道，普通文件的慢读取分别约 0.41 秒和 0.32 秒。
+
+按批保存目录位置后，两轮采样中 `DefaultInstall` 的 `getdents64` 累计耗时为 0.44–0.51 秒，优化前为 0.77–0.81 秒。同机重复枚举镜像的 Wine DLL 目录，三轮中位耗时从 2.11 秒降到 1.12 秒。完整冷启动仍有明显波动，两轮优化后跟踪耗时为 23.42 秒和 48.74 秒，其中安装进程累计读取 wineserver 管道 6.77 秒和 14.69 秒。
+
 ## 共享 Go 回归
 
 `app.go-preempt` 检查默认异步抢占和 GC 回溯。`app.go-stress` 直接构建应用矩阵里的 `tests/apps/guest/stress.go`，保留对线程、定时器、GC 和 1,600 次 HTTP 回环请求的验证。两个用例共用静态 PIE 构建、`GOMAXPROCS=2` 和预期输出。结果记录 ELF 的 SHA-256，方便用同一份产物做 Linux 对照。
