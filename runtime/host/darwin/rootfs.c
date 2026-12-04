@@ -16,9 +16,11 @@
 static int failure(void) { return -linux_errno_from_posix(errno); }
 
 int rootfs_init(Rootfs *fs, const char *root, const char *home, int instance) {
-    const char *writable_root = getenv("ELFRUN_WRITABLE_ROOT");
+    const char *writable_root = getenv("ELFRUN_WRITABLE_ROOT"), *root_cache = getenv("ELFRUN_ROOT_CACHE");
+    int writable = writable_root && !strcmp(writable_root, "1");
     *fs = (Rootfs){.mounts = {
-        [ROOT_MOUNT] = {.prefix = "/", .writable = writable_root && !strcmp(writable_root, "1")},
+        [ROOT_MOUNT] = {.prefix = "/", .writable = writable,
+                        .immutable = !writable && root_cache && !strcmp(root_cache, "immutable")},
         [HOME_MOUNT] = {.prefix = "/root", .writable = 1},
         [TMP_MOUNT] = {.prefix = "/tmp", .writable = 1},
     }};

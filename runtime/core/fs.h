@@ -150,6 +150,14 @@ typedef struct KernelFsOps {
     int (*snapshot)(void *fs, KernelFsSnapshot *out);
 } KernelFsOps;
 
+// A file system with the node of the directory that stands for its root: a layer of an overlay
+// (core/fs/overlayfs.h), what an index keeps the names of (core/fs/indexfs.h).
+typedef struct {
+    const KernelFsOps *ops;
+    void *fs;
+    KernelFsNode root;
+} KernelFsLayer;
+
 enum { KERNEL_FS_ACCESS_BY_MODE = 1 };
 
 // What stat returns, instead of 0 or an errno, for a magic link that it is asked to follow: the

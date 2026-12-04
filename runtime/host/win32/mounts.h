@@ -22,6 +22,7 @@
 #include "../../core/fs.h"
 #include "../../core/fs/filemount.h"
 #include "../../core/fs/imagefs.h"
+#include "../../core/fs/indexfs.h"
 #include "../../core/fs/overlayfs.h"
 #include "../../core/fs/builtin.h"
 
@@ -47,6 +48,7 @@ typedef struct {
     void *host_root;
     char host_path[WINDOWS_MOUNTS_PATH];
     int host_read_only;
+    int host_immutable; // nothing changes it while the instance runs: mounted through host_index
     // Mounted from them (windows_mounts_mount).
     const KernelBlockHooks *block;
     const unsigned char *rootfs_view;
@@ -55,13 +57,16 @@ typedef struct {
     KernelOverlayFs overlay;
     WindowsDirFs upper; // rootfs_upper's
     WindowsDirFs host;
+    KernelIndexFs host_index; // host's, with host_immutable
     KernelBuiltinMounts vfs;
 } WindowsMounts;
 
 // Sources. Each takes `handle`; `path` is UTF-8 and, when relative, taken from "/". NULL, or what
 // is wrong.
 const char *windows_mounts_bind_file(WindowsMounts *mounts, void *handle, const char *path);
-const char *windows_mounts_host_directory(WindowsMounts *mounts, void *root, const char *path, int read_only);
+// `immutable` (read-only too): nothing changes the directory while the instance runs.
+const char *windows_mounts_host_directory(WindowsMounts *mounts, void *root, const char *path, int read_only,
+                                          int immutable);
 // Every source the launcher hands a worker in `options`: the rootfs pack, the interpreter and the
 // replacement program at their guest paths, and the host directory.
 const char *windows_mounts_from_options(WindowsMounts *mounts, const WindowsWorkerOptions *options);
@@ -86,7 +91,7 @@ typedef struct {
     uint64_t bound_count;
     struct { uint64_t handle; char path[WINDOWS_MOUNTS_PATH]; } bound[WINDOWS_MOUNTS_BOUND];
     char host_path[WINDOWS_MOUNTS_PATH];
-    uint32_t host_read_only, rootfs_writable;
+    uint32_t host_read_only, rootfs_writable, host_immutable;
 } WindowsMountsRecord;
 
 // Fills `record` and lists the sources' handles in `snapshot` for a fork child. 0 or a negative

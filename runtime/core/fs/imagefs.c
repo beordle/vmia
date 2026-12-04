@@ -3,8 +3,12 @@
 // Every file and directory is named by an Entry: a record index and the length of a path. A file,
 // a symbolic link or a directory with a record of its own is that record and its whole path; a
 // directory without one is the first record below it and the length of its path, a prefix of
-// that record's. The root is length 0. A directory node (KernelFsNode) is its Entry's index and
-// length, so nodes need no memory of their own.
+// that record's. The root is length 0.
+//
+// The file system is an index (core/fs/indexfs.h) whose source is the image: the index asks for a
+// directory's entries once, the first time it is looked into (the records below it, found by
+// binary search), and answers names, stats, link targets and listings from then on. The image
+// gives the bytes of the files the index opens.
 
 #include "imagefs.h"
 #include "kernfs.h"
@@ -46,7 +50,7 @@ typedef struct {
     const KernelImageFs *fs;
     Entry entry;
     KernelMutex lock;
-    int64_t position; // a byte offset, or for a directory a getdents position (file_getdents)
+    int64_t position; // a byte offset
     unsigned open_flags;
 } ImageFile;
 
@@ -127,71 +131,13 @@ static int has_record(const KernelImageFs *fs, Entry entry) {
     return entry.length && !path_at(fs, entry.index)[entry.length];
 }
 
-static Entry node_entry(const KernelImageFs *fs, KernelFsNode node) {
-    Entry entry = {node.handle, node.aux, IMPLICIT_DIRECTORY};
-    if (has_record(fs, entry)) entry.mode = record_at(fs, entry.index).mode;
-    return entry;
-}
-
 static uint64_t inode(const KernelImageFs *fs, Entry entry) {
     if (!entry.length) return 1;
     if (has_record(fs, entry)) return (uint64_t)entry.index + 2;
     return (uint64_t)fs->count + 2 + (uint64_t)entry.index * KERNEL_PATH_MAX + entry.length;
 }
 
-// ---- Lookup -----------------------------------------------------------------------------------
-
-// Resolves `path` below directory `start`, following symbolic links, the last component's too
-// unless `nofollow`. When the last component is what is missing, sets *last_missing.
-static int walk(const KernelImageFs *fs, Entry start, const char *path, int nofollow, Entry *out,
-                int *last_missing) {
-    char current[KERNEL_PATH_MAX]; // the image path walked to, without its NUL
-    size_t length = start.length;
-    memcpy(current, entry_path(fs, start), length);
-    KernelWalk steps;
-    int error = kernel_walk_init(&steps, path);
-    if (error) return error;
-    Entry entry = start;
-    for (;;) {
-        int step = kernel_walk_next(&steps);
-        if (step < 0) return step;
-        if (step == KERNEL_WALK_END) {
-            // A link's target that ends in "/" must name a directory.
-            if (steps.trailing_slash && !is_type(entry.mode, MODE_DIRECTORY)) return -LINUX_ENOTDIR;
-            break;
-        }
-        if (!is_type(entry.mode, MODE_DIRECTORY)) return -LINUX_ENOTDIR;
-        if (step == KERNEL_WALK_DOT) continue;
-        if (step == KERNEL_WALK_DOTDOT) {
-            while (length && current[--length] != '/') {}
-            find(fs, current, length, &entry); // a directory the walk went through
-            continue;
-        }
-        size_t parent = length;
-        if (length + 1 + steps.length >= sizeof(current)) return -LINUX_ENAMETOOLONG;
-        current[length++] = '/';
-        memcpy(current + length, steps.name, steps.length);
-        length += steps.length;
-        error = find(fs, current, length, &entry);
-        if (error) {
-            if (last_missing) *last_missing = steps.last;
-            return error;
-        }
-        if (!is_type(entry.mode, MODE_LINK) || (steps.last && nofollow)) continue;
-        // Walk the target, then what followed the link.
-        Record link = record_at(fs, entry.index);
-        int absolute = kernel_walk_follow(&steps, (const char *)fs->bytes + link.offset, (size_t)link.length);
-        if (absolute < 0) return absolute;
-        length = absolute ? 0 : parent;
-        find(fs, current, length, &entry);
-    }
-    *out = entry;
-    return 0;
-}
-
-static int lookup(const KernelImageFs *fs, KernelFsNode dir, const char *path, int nofollow, Entry *out) {
-    return walk(fs, node_entry(fs, dir), path, nofollow, out, NULL);
-}
+// ---- The image's directories ------------------------------------------------------------------
 
 typedef struct {
     Entry entry;
@@ -259,11 +205,18 @@ static void fill_statfs(const KernelImageFs *fs, KernelStatfs *out) {
     out->f_flags = STATFS_READ_ONLY;
 }
 
+// An entry as the index knows it (KernelIndexSource's cookie): its record and the length of its
+// path, which is below KERNEL_PATH_MAX.
+static uint64_t cookie_of(Entry entry) { return (uint64_t)entry.index << 16 | entry.length; }
+
+static Entry entry_of(uint64_t cookie, uint32_t mode) {
+    return (Entry){(size_t)(cookie >> 16), (size_t)(cookie & 0xffff), mode};
+}
+
 // ---- Open files -------------------------------------------------------------------------------
 
 static int64_t file_pread(void *object, void *buffer, size_t length, int64_t offset) {
     ImageFile *file = object;
-    if (is_type(file->entry.mode, MODE_DIRECTORY)) return -LINUX_EISDIR;
     if (offset < 0) return -LINUX_EINVAL;
     Record record = record_at(file->fs, file->entry.index);
     if ((uint64_t)offset >= record.length) return 0;
@@ -284,8 +237,7 @@ static int64_t file_read(void *object, void *buffer, size_t length, unsigned ope
 
 static int64_t file_lseek(void *object, int64_t offset, int whence) {
     ImageFile *file = object;
-    int directory = is_type(file->entry.mode, MODE_DIRECTORY);
-    if (whence < 0 || whence > 2 || (directory && whence == 2)) return -LINUX_EINVAL;
+    if (whence < 0 || whence > 2) return -LINUX_EINVAL;
     kernel_mutex_lock(&file->lock);
     int64_t base = whence == 0 ? 0 : whence == 1 ? file->position
                                                  : (int64_t)record_at(file->fs, file->entry.index).length;
@@ -294,46 +246,6 @@ static int64_t file_lseek(void *object, int64_t offset, int whence) {
     if (valid) file->position = next;
     kernel_mutex_unlock(&file->lock);
     return valid ? next : -LINUX_EINVAL;
-}
-
-// Positions: 0 is ".", 1 is "..", and 2 + i lists the directory from record i on.
-static int64_t file_getdents(void *object, void *buffer, size_t capacity) {
-    ImageFile *file = object;
-    const KernelImageFs *fs = file->fs;
-    Entry dir = file->entry;
-    if (!is_type(dir.mode, MODE_DIRECTORY)) return -LINUX_ENOTDIR;
-    const char *path = entry_path(fs, dir);
-    size_t first = bound(fs, path, dir.length, 1, 0);
-    size_t written = 0, record = 1;
-    kernel_mutex_lock(&file->lock);
-    while (record) {
-        int64_t position = file->position, next;
-        Child child;
-        char name[KERNEL_PATH_MAX];
-        if (position < 2) {
-            next = position + 1;
-            size_t length = dir.length;
-            if (position == 1)
-                while (length && path[--length] != '/') {}
-            find(fs, path, length, &child.entry);
-            strcpy(name, position ? ".." : ".");
-        } else {
-            uint64_t from = (uint64_t)position - 2;
-            if (from > fs->count) break;
-            size_t cursor = from > first ? (size_t)from : first;
-            if (!next_child(fs, dir, &cursor, &child)) break;
-            next = (int64_t)cursor + 2;
-            memcpy(name, child.name, child.name_length);
-            name[child.name_length] = 0;
-        }
-        record = kernel_dirent64((uint8_t *)buffer + written, capacity - written, inode(fs, child.entry), next,
-                                 kernel_dirent_type(child.entry.mode), name);
-        if (record) file->position = next;
-        written += record;
-    }
-    kernel_mutex_unlock(&file->lock);
-    // A buffer too small for even one entry is EINVAL; the end of the directory is 0.
-    return !record && !written ? -LINUX_EINVAL : (int64_t)written;
 }
 
 static uint32_t file_poll_mask(void *object) {
@@ -371,7 +283,6 @@ static const KernelFileOps file_ops = {
     .read = file_read,
     .pread = file_pread,
     .lseek = file_lseek,
-    .getdents = file_getdents,
     .poll_mask = file_poll_mask,
     .get_flags = file_get_flags,
     .set_flags = file_set_flags,
@@ -380,129 +291,72 @@ static const KernelFileOps file_ops = {
     .close = file_close,
 };
 
-// ---- KernelFsOps ------------------------------------------------------------------------------
+// ---- The index's source (core/fs/indexfs.h) -----------------------------------------------------
 
-static int imagefs_open(void *instance, KernelFsNode dir, const char *path, uint64_t kflags, uint32_t mode,
-                        KernelOpened *out) {
-    (void)mode;
+static int source_root(void *instance, KernelStat *out) {
+    fill_stat(instance, (Entry){0, 0, IMPLICIT_DIRECTORY}, out);
+    return 0;
+}
+
+static int source_fill(void *instance, const char *path, uint64_t cookie, KernelIndexFill *fill) {
+    (void)path;
     const KernelImageFs *fs = instance;
-    int create = (kflags & KOPEN_CREAT) != 0, exclusive = create && (kflags & KOPEN_EXCL);
-    int writes = (kflags & KOPEN_ACCMODE) != KOPEN_RDONLY && !(kflags & KOPEN_PATH);
-    Entry entry;
-    int last_missing = 0;
-    int error = walk(fs, node_entry(fs, dir), path, (kflags & KOPEN_NOFOLLOW) || exclusive, &entry, &last_missing);
-    // Creating a file is the only thing a missing last component allows, and it needs writing.
-    if (error) return error == -LINUX_ENOENT && create && last_missing ? -LINUX_EROFS : error;
-    if (exclusive) return -LINUX_EEXIST;
-    int directory = is_type(entry.mode, MODE_DIRECTORY);
-    if (is_type(entry.mode, MODE_LINK) && !(kflags & KOPEN_PATH)) return -LINUX_ELOOP;
-    if ((kflags & KOPEN_DIRECTORY) && !directory) return -LINUX_ENOTDIR;
-    if (directory && (writes || create)) return -LINUX_EISDIR;
-    int truncates = (kflags & KOPEN_TRUNC) && is_type(entry.mode, MODE_REGULAR) && !(kflags & KOPEN_PATH);
-    if (writes || truncates) return -LINUX_EROFS;
+    Entry dir = entry_of(cookie, IMPLICIT_DIRECTORY);
+    size_t cursor = bound(fs, entry_path(fs, dir), dir.length, 1, 0);
+    Child child;
+    while (next_child(fs, dir, &cursor, &child)) {
+        char name[KERNEL_NAME_MAX + 1];
+        if (child.name_length > KERNEL_NAME_MAX) return -LINUX_ENAMETOOLONG;
+        memcpy(name, child.name, child.name_length);
+        name[child.name_length] = 0;
+        KernelStat status;
+        fill_stat(fs, child.entry, &status);
+        const char *target = NULL;
+        size_t length = 0;
+        if (is_type(child.entry.mode, MODE_LINK)) {
+            Record link = record_at(fs, child.entry.index);
+            target = (const char *)fs->bytes + link.offset;
+            length = (size_t)link.length;
+        }
+        int error = kernel_index_add(fill, name, &status, target, length, cookie_of(child.entry));
+        if (error) return error;
+    }
+    return 0;
+}
+
+// A regular file, or a symbolic link opened with O_PATH: its bytes are the image's.
+static int source_open(void *instance, const char *path, uint64_t cookie, const KernelStat *status, uint64_t kflags,
+                       KernelOpened *out) {
+    (void)path;
     ImageFile *file = malloc(sizeof(*file));
     if (!file) return -LINUX_ENOMEM;
     *file = (ImageFile){
-        .fs = fs,
-        .entry = entry,
-        .open_flags = (unsigned)(kflags & (KOPEN_NONBLOCK | KOPEN_PATH)) | (directory ? KOPEN_DIRECTORY : 0),
+        .fs = instance,
+        .entry = entry_of(cookie, status->mode),
+        .open_flags = (unsigned)(kflags & (KOPEN_NONBLOCK | KOPEN_PATH)),
     };
     kernel_mutex_init(&file->lock);
     *out = (KernelOpened){.resource = {.metadata = file, .kind = GUEST_FILE_KERNEL, .ops = &file_ops}};
     return 0;
 }
 
-static int imagefs_stat(void *instance, KernelFsNode dir, const char *path, int nofollow, KernelStat *out) {
-    const KernelImageFs *fs = instance;
-    Entry entry;
-    int error = lookup(fs, dir, path, nofollow, &entry);
-    if (!error) fill_stat(fs, entry, out);
-    return error;
-}
-
-// One step of a walk (KernelFsOps.lookup): the image's entries are found by their whole path,
-// so the step is one search, and a directory's node is its entry.
-static int imagefs_lookup(void *instance, KernelFsNode dir, const char *name, KernelStat *out, KernelFsNode *child) {
-    const KernelImageFs *fs = instance;
-    Entry parent = node_entry(fs, dir);
-    char key[KERNEL_PATH_MAX];
-    size_t length = parent.length, name_length = strlen(name);
-    if (length + 1 + name_length >= sizeof(key)) return -LINUX_ENAMETOOLONG;
-    memcpy(key, entry_path(fs, parent), length);
-    key[length++] = '/';
-    memcpy(key + length, name, name_length);
-    length += name_length;
-    Entry entry;
-    int error = find(fs, key, length, &entry);
-    if (error) return error;
-    fill_stat(fs, entry, out);
-    if (child && is_type(entry.mode, MODE_DIRECTORY))
-        *child = (KernelFsNode){.handle = entry.index, .aux = (uint32_t)entry.length};
+static int source_statfs(void *instance, KernelStatfs *out) {
+    fill_statfs(instance, out);
     return 0;
 }
 
-// Nothing in an image ever changes: what a walk learns of it holds for good.
-static int imagefs_cache_policy(void *instance) {
-    (void)instance;
-    return KERNEL_FS_CACHE_IMMUTABLE;
-}
-
-static int imagefs_statfs(void *instance, KernelFsNode dir, const char *path, KernelStatfs *out) {
-    const KernelImageFs *fs = instance;
-    Entry entry;
-    int error = lookup(fs, dir, path, 0, &entry);
-    if (!error) fill_statfs(fs, out);
-    return error;
-}
-
-static int64_t imagefs_readlink(void *instance, KernelFsNode dir, const char *path, char *out, size_t cap) {
-    const KernelImageFs *fs = instance;
-    Entry entry;
-    int error = lookup(fs, dir, path, 1, &entry);
-    if (error) return error;
-    if (!is_type(entry.mode, MODE_LINK)) return -LINUX_EINVAL;
-    Record link = record_at(fs, entry.index);
-    size_t length = link.length < cap ? (size_t)link.length : cap;
-    memcpy(out, fs->bytes + link.offset, length);
-    return (int64_t)length;
-}
-
-static int imagefs_describe(void *instance, KernelFsNode node, char *out, size_t cap) {
-    const KernelImageFs *fs = instance;
-    if (!node.aux) {
-        if (cap < 2) return -LINUX_ENAMETOOLONG;
-        strcpy(out, "/");
-        return 0;
-    }
-    if (node.aux >= cap) return -LINUX_ENAMETOOLONG;
-    memcpy(out, path_at(fs, node.handle), node.aux);
-    out[node.aux] = 0;
-    return 0;
-}
-
-static int imagefs_describe_file(void *instance, const GuestFdResource *resource, char *out, size_t cap) {
+static int source_describe_file(void *instance, const GuestFdResource *resource, char *out, size_t cap) {
     if (resource->ops != &file_ops) return -LINUX_ENOENT;
     const ImageFile *file = resource->metadata;
     if (file->fs != instance) return -LINUX_ENOENT;
-    return imagefs_describe(instance, (KernelFsNode){.handle = file->entry.index, .aux = (uint32_t)file->entry.length},
-                            out, cap);
-}
-
-static int imagefs_node_of(void *instance, const GuestFdResource *resource, KernelFsNode *out) {
-    if (resource->ops != &file_ops) return -LINUX_ENOTDIR;
-    const ImageFile *file = resource->metadata;
-    if (file->fs != instance || !is_type(file->entry.mode, MODE_DIRECTORY)) return -LINUX_ENOTDIR;
-    *out = (KernelFsNode){.handle = file->entry.index, .aux = (uint32_t)file->entry.length};
+    if (file->entry.length >= cap) return -LINUX_ENAMETOOLONG;
+    memcpy(out, path_at(file->fs, file->entry.index), file->entry.length);
+    out[file->entry.length] = 0;
     return 0;
 }
 
-static void imagefs_node_release(void *instance, KernelFsNode node) {
-    (void)instance;
-    (void)node;
-}
-
 // An image is read-only: its digest says which one it is, and a restore needs the same one there.
-static int imagefs_snapshot(void *instance, KernelFsSnapshot *out) {
+static int source_snapshot(void *instance, KernelFsSnapshot *out) {
     const KernelImageFs *fs = instance;
     unsigned char digest[SHA256_DIGEST_BYTES];
     sha256(fs->bytes, fs->size, digest);
@@ -511,24 +365,16 @@ static int imagefs_snapshot(void *instance, KernelFsSnapshot *out) {
     return 0;
 }
 
-const KernelFsOps kernel_imagefs_ops = {
-    .open = imagefs_open,
-    .stat = imagefs_stat,
-    .lookup = imagefs_lookup,
-    .cache_policy = imagefs_cache_policy,
-    .statfs = imagefs_statfs,
-    .readlink = imagefs_readlink,
-    .describe = imagefs_describe,
-    .node_of = imagefs_node_of,
-    .node_release = imagefs_node_release,
-    .describe_file = imagefs_describe_file,
-    .snapshot = imagefs_snapshot,
+static const KernelIndexSource image_source = {
+    .root = source_root,
+    .fill = source_fill,
+    .open = source_open,
+    .statfs = source_statfs,
+    .describe_file = source_describe_file,
+    .snapshot = source_snapshot,
 };
 
-KernelFsNode kernel_imagefs_root(const KernelImageFs *fs) {
-    (void)fs;
-    return (KernelFsNode){0};
-}
+KernelFsNode kernel_imagefs_root(const KernelImageFs *fs) { return kernel_indexfs_root(&fs->index); }
 
 int kernel_imagefs_contents(const GuestFdResource *resource, const void **bytes, size_t *size) {
     if (resource->ops != &file_ops) return -LINUX_EINVAL;
@@ -601,5 +447,7 @@ int kernel_imagefs_init(KernelImageFs *fs, const void *bytes, size_t size) {
             !compare(path_at(fs, below), path, length, 1))
             return -LINUX_EINVAL;
     }
-    return 0;
+    return kernel_indexfs_init(&fs->index, &image_source, fs);
 }
+
+void kernel_imagefs_destroy(KernelImageFs *fs) { kernel_indexfs_destroy(&fs->index); }

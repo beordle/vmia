@@ -8,7 +8,9 @@
 # the guest without an AppContainer, since wine has none. The run fails when a check fails that
 # is not in tests/windows/smoke_expected_failures.txt, or when the guest does not finish, and it
 # names the listed checks that pass now so that they can be taken off the list. A glibc program
-# then loads a library with dlopen, in its own process and in a fork child, and --engine aot, the
+# then loads a library with dlopen, in its own process and in a fork child, from a root mounted as is
+# and declared immutable; every entry of an immutable root must look as without it (smoke
+# statwalk); and --engine aot, the
 # retired engine's name, must still run the guest, with a warning. It then runs the smoke test's
 # instruction set checks (smoke isa) on an x86-64-v2 guest CPU, as tests/linux/run.sh does with the Linux worker, and its overlay checks
 # with the root an overlay over a rootfs pack (--rootfs-writable), when python3 is there to pack
@@ -137,23 +139,58 @@ if command -v "${CC:-cc}" >/dev/null 2>&1 && command -v ldd >/dev/null 2>&1; the
         mkdir -p "$root$(dirname "$file")"
         cp -L "$file" "$root$file"
     done
-    dlopen_command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='$prefix' WINEDEBUG=-all"
-    dlopen_command="$dlopen_command '$wine' '$worker' run --mount '/=$(windows_path "$root")'"
-    dlopen_command="$dlopen_command '$(windows_path "$root/t/dlopen")' /t/libdlopen.so"
-    for mode in '' fork; do
-        status=0
-        (cd "$out" && timeout "${TIMEOUT:-300}" sh -c "$dlopen_command $mode") >"$out/dlopen.raw" 2>&1 </dev/null ||
-            status=$?
-        tr -d '\r' <"$out/dlopen.raw" >"$out/dlopen.out"
-        expected="${mode:+child }value 1"
-        if [ "$status" -ne 0 ] || ! grep -qx "$expected" "$out/dlopen.out"; then
-            printf 'wine smoke: dlopen %s did not print "%s" (status %s):\n' "${mode:-library}" "$expected" "$status"
-            tail -n 20 "$out/dlopen.out" | sed 's/^/    /'
-            problems=1
-        fi
+    # Again with the root declared immutable (--mount /=DIR:immutable, core/fs/indexfs.h): the
+    # fork child, a new worker, indexes it anew.
+    for suffix in '' :immutable; do
+        dlopen_command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='$prefix' WINEDEBUG=-all"
+        dlopen_command="$dlopen_command '$wine' '$worker' run --mount '/=$(windows_path "$root")$suffix'"
+        dlopen_command="$dlopen_command '$(windows_path "$root/t/dlopen")' /t/libdlopen.so"
+        for mode in '' fork; do
+            status=0
+            (cd "$out" && timeout "${TIMEOUT:-300}" sh -c "$dlopen_command $mode") >"$out/dlopen.raw" 2>&1 </dev/null ||
+                status=$?
+            tr -d '\r' <"$out/dlopen.raw" >"$out/dlopen.out"
+            expected="${mode:+child }value 1"
+            if [ "$status" -ne 0 ] || ! grep -qx "$expected" "$out/dlopen.out"; then
+                printf 'wine smoke: dlopen %s%s did not print "%s" (status %s):\n' "${mode:-library}" "$suffix" \
+                    "$expected" "$status"
+                tail -n 20 "$out/dlopen.out" | sed 's/^/    /'
+                problems=1
+            fi
+        done
     done
 else
     printf 'wine smoke: dlopen checks skipped (no host C compiler)\n'
+fi
+
+# An immutable root (--mount /=DIR:immutable, core/fs/indexfs.h) shows every entry as the same
+# directory mounted without the promise does (smoke statwalk: lstat, listings, files that open).
+root=$out/immutable-root
+rm -rf "$root"
+"$out/smoke_pie" overlay-lower "$root"
+cp "$out/smoke_pie" "$root/bin/smoke"
+for suffix in '' :immutable; do
+    walk_command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='$prefix' WINEDEBUG=-all"
+    walk_command="$walk_command '$wine' '$worker' run --mount '/=$(windows_path "$root")$suffix'"
+    walk_command="$walk_command '$(windows_path "$root/bin/smoke")' statwalk /"
+    status=0
+    (cd "$out" && timeout "${TIMEOUT:-300}" sh -c "$walk_command") >"$out/statwalk$suffix.raw" 2>&1 </dev/null ||
+        status=$?
+    tr -d '\r' <"$out/statwalk$suffix.raw" >"$out/statwalk$suffix.out"
+    if [ "$status" -ne 0 ] || ! grep -q '^/etc/issue ' "$out/statwalk$suffix.out"; then
+        printf 'wine smoke: statwalk%s did not walk the root (status %s):\n' "$suffix" "$status"
+        tail -n 20 "$out/statwalk$suffix.out" | sed 's/^/    /'
+        problems=1
+    fi
+done
+# Except "..": a listing of the host directory gives it the directory's own inode number (Windows
+# does not list it); the index gives it its parent's, as Linux does.
+grep -v '^  entry \.\. ' "$out/statwalk.out" >"$out/statwalk.compared"
+grep -v '^  entry \.\. ' "$out/statwalk:immutable.out" >"$out/statwalk:immutable.compared"
+if ! cmp -s "$out/statwalk.compared" "$out/statwalk:immutable.compared"; then
+    printf 'wine smoke: the immutable root does not look as the directory does:\n'
+    diff "$out/statwalk.compared" "$out/statwalk:immutable.compared" | head -n 20 | sed 's/^/    /'
+    problems=1
 fi
 
 # The instruction set (arch/x86_64/insn_isa.h): what x86-64-v2 lacks raises SIGILL at the

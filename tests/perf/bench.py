@@ -150,6 +150,10 @@ def build(out, zig, cc, rootfs, wine):
     for name, source, flags in static:
         subprocess.run([zig, 'cc', '-target', 'x86_64-linux-musl', '-O2', '-static', *flags, str(HERE / source),
                         '-o', str(run_dir / name)], check=True)
+    # The tree io.walk-image walks, made once (micro -m).
+    tree = root / 'bench/tree'
+    shutil.rmtree(tree, ignore_errors=True)
+    subprocess.run([str(run_dir / 'micro'), '-m', str(tree)], check=True)
     host = out / 'host'
     host.mkdir(exist_ok=True)
     for name, source in (('hello-glibc', 'hello.c'), ('forks-dynamic', 'forks.c')):
@@ -595,7 +599,8 @@ class Session:
         self.built = build(out, self.zig, self.cc, self.rootfs, want_wine)
         # The tree as it was built, whatever changes while the cases run.
         self.build_info = describe_build(self.built['worker'], self.zig, self.cc)
-        self.roots = {'bench': str(self.built['root']), 'host': '/', 'overlay': str(self.built['root'])}
+        self.roots = {'bench': str(self.built['root']), 'host': '/', 'overlay': str(self.built['root']),
+                      'image': str(self.built['root'])}
         if self.rootfs:
             self.roots['alpine'] = str(self.rootfs)
         state = out / 'state'
