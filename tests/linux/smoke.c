@@ -143,12 +143,12 @@ static void emit_return(unsigned char *code, int value) { // mov eax, value; ret
 // Every call to generated code goes through this one call site, and each version of the code is
 // called a few times, so that a translator that remembers where a site last went has done so
 // before the code changes. Returns what the code returned, or -1 when the calls disagree.
-__attribute__((noinline)) static int call_once(Generated run) { return run(); }
+__attribute__((noinline)) static int call_generated(Generated run) { return run(); }
 
 static int call_generated(Generated run) {
-    int first = call_once(run);
+    int first = call_generated(run);
     for (int i = 0; i < 3; ++i)
-        if (call_once(run) != first) return -1;
+        if (call_generated(run) != first) return -1;
     return first;
 }
 
