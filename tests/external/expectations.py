@@ -14,6 +14,7 @@ case id (fnmatch) wins, include inserting a sibling file's entries in place (REA
 from dataclasses import dataclass
 import datetime
 import fnmatch
+import re
 from pathlib import Path
 
 STATUSES = ('pass', 'fail', 'skip', 'flaky')
@@ -103,6 +104,20 @@ def default_reason(signature, today=None):
     return f'baseline {day}: {signature or "no message"}'
 
 
+GENERATED = re.compile(r'baseline \d{4}-\d{2}-\d{2}: (.*)')
+
+
+def refreshed(text, parsed, signatures, today=None):
+    """An entry line whose reason update generated, with the reason its cases fail for now: the
+    first of signatures, the failing cases' own. A reason someone wrote stays as it is, and so does
+    a generated one that still says why."""
+    generated = GENERATED.fullmatch(parsed[3])
+    if not generated or not signatures or generated.group(1) in signatures:
+        return text
+    bug = f'  {parsed[2]}' if parsed[2] else ''
+    return f'{parsed[0]}  {parsed[1]}{bug}  -- {default_reason(signatures[0], today)}'
+
+
 def collapse(failing, passing_or_unknown):
     """Patterns for the failing case ids: a whole binary 'name:*' when every case of it fails (ids
     of the form binary:case), each id otherwise."""
@@ -122,7 +137,8 @@ def collapse(failing, passing_or_unknown):
 
 def update(path, verdicts, signatures, run_cases, today=None, every_case=None):
     """Rewrites the cell's own file from a run: entries whose cases all pass now go, entries that
-    still apply stay with their reasons, bugs and comments, and each regression gets a fail line
+    still apply stay with their bugs, comments and the reasons someone wrote (a generated reason
+    is refreshed when its cases fail for another one now), and each regression gets a fail line
     with a generated reason. verdicts maps every case id the run decided to its verdict; signatures
     maps failing ids to their signatures; run_cases are the ids the run covered. every_case, given
     for a run of the whole suite, is every case id there is: entries that match none of them are
@@ -150,6 +166,8 @@ def update(path, verdicts, signatures, run_cases, today=None, every_case=None):
                 kept += [f'fail  {case}{bug}  -- {parsed[3]}' for case in matching
                          if verdicts.get(case) == 'expected-fail']
                 continue
+            text = refreshed(text, parsed, [signatures[case] for case in matching
+                                            if verdicts.get(case) == 'expected-fail' and case in signatures], today)
         kept.append(text)
     regressions = sorted(case for case, verdict in verdicts.items() if verdict == 'regression')
     passing = [case for case in run_cases if verdicts.get(case) not in ('regression',)]
