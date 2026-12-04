@@ -77,6 +77,7 @@ core/fd/files.c
 core/fs/fs.c
 core/fs/dcache.c
 core/fd/sys_file.c
+core/fd/serial.c
 core/task/sys_task.c
 core/task/sys_exec.c
 core/task/sys_signal.c
@@ -227,6 +228,7 @@ host/darwin/local_namespace.c
 host/posix/ipc.c
 host/darwin/instance_jobs.c
 host/darwin/tty_mode.c
+host/darwin/serial_broker.c
 host/posix/host_file.c
 host/posix/dir_fs.c
 
@@ -241,6 +243,8 @@ host/darwin/rootfs_ipc.c
 host/darwin/local_namespace.c
 host/darwin/instance_jobs.c
 host/darwin/tty_mode.c
+host/darwin/serial_broker.c
+host/darwin/serial_discovery.c
 host/posix/ipc.c
 host/posix/host_file.c
 host/posix/dir_fs.c

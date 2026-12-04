@@ -22,6 +22,8 @@ python3 tests/elf-runtime/baseline_probe.py run --platform macos-arm64 \
 
 `objects.scm-event` 和 `objects.scm-epoll` 使用同一份 `scope.elf` 的 `--event-rights` 和 `--epoll-rights` 模式。事件对象用例检查 eventfd、tmpfs FIFO 和 timerfd 在发送方退出后的状态和操作，以及关闭未读队列后的回收。epoll 用例让接收方在目标 eventfd 或管道创建前启动，发送方登记关注项后退出。接收方通过 `MSG_PEEK` 和普通接收获得同一 epoll 的两个别名，验证阻塞等待可被其他进程唤醒、两个别名共享一次性通知状态，以及关闭未读队列后可回收 epoll 描述。
 
+`devices.serial-pty` 在 Linux 直接打开宿主 PTY，在 macOS ARM64 通过实例 broker 映射成 `/dev/ttyUSB0`。同一份 `serial_port.elf` 检查设备节点、115200 波特率和 raw mode、`dup` 共享状态标志、非阻塞读、收发和 `epoll` 就绪，以及重新打开和对端断开后的 `poll` 通知。`devices.serial-usb` 使用同一份 ELF 的实物回环模式。连接 TX/RX 回环后，在对应平台的 `baseline_probe.py run` 命令加 `--case devices.serial-usb --serial-loopback <宿主串口路径>`。该用例按显式传入的端口采集。Windows COM 接入后复用该 ELF 和预期输出。
+
 ## Apple Silicon 双架构回归
 
 `sh tests/elf-runtime/macos_arch_smoke.sh` 在同一台 Mac 上运行 Linux arm64 和 amd64 ELF 用例。arm64 使用原生 Darwin worker，amd64 通过 Rosetta 执行 Darwin x86-64 worker。两组测试分别报告结果。需要 Xcode、Rosetta 和 ELF LLD。脚本会尝试使用 Rust 工具链里的 LLD，也可通过 `ELFRUN_ELF_LD` 指定。

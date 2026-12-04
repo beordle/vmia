@@ -262,6 +262,22 @@ static int operate(InstanceJobs *instance, pid_t sender, const JobRequest *reque
         reply->value = (int32_t)instance->death_epoch;
         return 0;
     }
+    switch (request->operation) {
+    case JOB_SERIAL_LIST:
+        reply->serial_ports = instance->serial ? instance->serial->ports : 0;
+        return 0;
+    case JOB_SERIAL_OPEN:
+        return darwin_serial_open(instance->serial, request->serial_port, (unsigned)request->argument, file);
+    case JOB_SERIAL_IDENTIFY:
+        reply->value = (int32_t)darwin_serial_identify(instance->serial, argument);
+        return 0;
+    case JOB_SERIAL_CONTROL: {
+        unsigned port = darwin_serial_identify(instance->serial, argument);
+        if (!port || port != request->serial_port) return ENOTTY;
+        if ((uint32_t)request->argument == KERNEL_TCGETS) return darwin_tty_get_mode(argument, &reply->mode);
+        return darwin_serial_control(argument, (uint32_t)request->argument, request->target, &reply->value);
+    }
+    }
     if (operation == JOB_TTY_OPEN) return open_master(instance, argument, &reply->value, file);
     if (operation < JOB_TTY_OPEN || operation == JOB_TTY_CURRENT)
         return jobs_apply(instance, sender, operation, request->target, 0, request->argument, &reply->value);
@@ -306,7 +322,7 @@ void instance_jobs_serve(InstanceJobs *instance, const JobRequest *request, int 
         static const int actions[] = {TCSANOW, TCSADRAIN, TCSAFLUSH};
         if (argument >= 0 && request->argument >= 0 && request->argument < 3)
             response.error = darwin_tty_set_mode(argument, &request->mode, actions[request->argument]);
-    } else if (instance && request->operation <= JOB_INSTANCE_DEATH_EPOCH) {
+    } else if (instance && request->operation <= JOB_SERIAL_CONTROL) {
         pid_t sender;
         socklen_t size = sizeof(sender);
         if (getsockopt(reply, SOL_LOCAL, LOCAL_PEERPID, &sender, &size)) response.error = errno;

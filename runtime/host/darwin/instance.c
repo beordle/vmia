@@ -235,7 +235,8 @@ static void terminate_members(Member *members) {
     }
 }
 
-int instance_serve(const char *worker, const char *rootfs, const char *home, const char *path) {
+int instance_serve(const char *worker, const char *rootfs, const char *home, const char *path,
+                   const DarwinSerialConfig *serial) {
     Rootfs root;
     if (rootfs_init(&root, rootfs, home, 1)) return failure("open instance mounts", errno);
     LocalNamespace local;
@@ -252,6 +253,7 @@ int instance_serve(const char *worker, const char *rootfs, const char *home, con
         }
     }
     if (!error) error = instance_jobs_init(&jobs);
+    jobs.serial = serial;
     if (!error && socketpair(AF_UNIX, SOCK_DGRAM, 0, broker)) error = errno;
     struct sigaction stop_signal = {.sa_handler = interrupt}, child_signal = {.sa_handler = SIG_DFL};
     if (!error && (sigaction(SIGINT, &stop_signal, NULL) || sigaction(SIGTERM, &stop_signal, NULL) ||

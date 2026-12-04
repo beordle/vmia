@@ -3,16 +3,19 @@
 
 #include "core/instance/process_table.h"
 #include "core/instance/broker.h"
+#include "serial.h"
 #include "tty_mode.h"
 #include <sys/types.h>
 
 enum {
     INSTANCE_JOB_MAGIC = 0x32464c45, JOB_TTY_SET_STREAM_MODE = JOB_TTY_IDENTIFY + 1,
     JOB_INSTANCE_SHARE, JOB_INSTANCE_MEMBER, JOB_INSTANCE_DEATH_EPOCH,
+    JOB_SERIAL_LIST, JOB_SERIAL_OPEN, JOB_SERIAL_IDENTIFY, JOB_SERIAL_CONTROL,
 };
 
 typedef struct {
-    uint32_t magic, operation, terminal;
+    uint32_t magic, operation;
+    union { uint32_t terminal, serial_port; };
     int32_t target, argument;
     union {
         uint16_t window[4];
@@ -20,7 +23,14 @@ typedef struct {
     };
 } JobRequest;
 
-typedef struct { int error; int32_t value; LinuxTermios mode; } JobReply;
+typedef struct {
+    int error;
+    int32_t value;
+    union {
+        LinuxTermios mode;
+        uint64_t serial_ports;
+    };
+} JobReply;
 
 typedef struct InstancePty InstancePty;
 // The supervisor's part of an instance: its processes' groups, sessions and controlling terminals
@@ -35,6 +45,7 @@ typedef struct InstanceJobs {
     int shared_fd; // the supervisor holds the backing, with no writable mapping after formatting
     KernelBrokerHolds *holds;
     uint32_t death_epoch;
+    const DarwinSerialConfig *serial;
 } InstanceJobs;
 
 int instance_jobs_init(InstanceJobs *instance);

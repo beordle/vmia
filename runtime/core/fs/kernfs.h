@@ -13,6 +13,7 @@
 #include "core/fs/fs.h"
 #include "../guest.h"
 #include "core/event/waiter.h"
+#include "core/fd/serial.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -97,6 +98,7 @@ void kernel_procfs_set_executable(KernelProcFs *fs, GuestFileDescription *file);
 typedef struct {
     GuestFdTable *files;
     int (*get_random)(void *buffer, size_t length);
+    KernelSerialDevices serial;
     // /dev/tty: opens terminal `terminal` (a device number, KernelFileOps.terminal), the caller's
     // controlling terminal in the process table, with `kflags` (O_NOCTTY added): 0, or -ENXIO when
     // the host cannot reach it. NULL leaves /dev/tty to the file system below (the host's).

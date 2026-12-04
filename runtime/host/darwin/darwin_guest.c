@@ -564,6 +564,7 @@ static int mount_file_systems(void) {
                         task.memory, &task.files, darwin_vfs_random, darwin_vfs_pid, darwin_vfs_ppid);
     if (process.instance) {
         if (kernel_builtin_join(&vfs, process.instance)) return -1;
+        if (darwin_serial_devices(&vfs.dev.serial)) return -1;
         // Fork inherits these wrappers before the host assigns a child pid. Keeping the
         // description from open also lets the instance reap it after an abrupt exit.
         vfs.shm.track_regular_opens = 1;

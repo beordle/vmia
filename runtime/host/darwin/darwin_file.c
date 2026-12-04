@@ -31,6 +31,7 @@ typedef struct {
     uint32_t terminal;    // the instance's number of a terminal
     int lifetime;         // a terminal master's end of the socket that keeps the terminal, -1
     unsigned path_flags;  // the open flags of an O_PATH file, which Darwin lacks; 0 for others
+    unsigned serial;      // guest serial port, 0 for other files
 } DarwinFile;
 
 static int failure(void) { return -linux_errno_from_posix(errno); }
@@ -282,6 +283,43 @@ static int64_t terminal_ioctl(DarwinFile *file, uint32_t request, void *argument
 // stream.
 static int64_t stream_ioctl(DarwinFile *file, uint32_t request, void *argument) {
     int fd = host_fd(file);
+    if (file->serial) {
+        JobRequest control = {.operation = JOB_SERIAL_CONTROL, .serial_port = file->serial,
+                              .argument = (int32_t)request};
+        JobReply reply;
+        switch (request) {
+        case KERNEL_TCGETS: {
+            int64_t error = job_call(control, fd, &reply, NULL);
+            if (error < 0) return error;
+            memcpy(argument, &reply.mode, sizeof(reply.mode));
+            return 0;
+        }
+        case KERNEL_TIOCMGET: case KERNEL_TIOCOUTQ: {
+            int64_t error = job_call(control, fd, &reply, NULL);
+            if (error < 0) return error;
+            memcpy(argument, &reply.value, sizeof(reply.value));
+            return 0;
+        }
+        case KERNEL_TIOCMSET: case KERNEL_TIOCMBIS: case KERNEL_TIOCMBIC:
+            memcpy(&control.target, argument, sizeof(control.target));
+            break;
+        case KERNEL_TCFLSH: {
+            uint64_t value;
+            memcpy(&value, argument, sizeof(value));
+            control.target = (int32_t)value;
+            break;
+        }
+        case KERNEL_TIOCEXCL: case KERNEL_TIOCNXCL: case KERNEL_TIOCSBRK: case KERNEL_TIOCCBRK:
+            break;
+        default:
+            control.operation = 0;
+            break;
+        }
+        if (control.operation) {
+            int64_t error = job_call(control, fd, NULL, NULL);
+            return error < 0 ? error : 0;
+        }
+    }
     switch (request) {
     case KERNEL_TCGETS: {
         LinuxTermios mode;
@@ -293,7 +331,7 @@ static int64_t stream_ioctl(DarwinFile *file, uint32_t request, void *argument) 
     case KERNEL_TCSETS:
     case KERNEL_TCSETSW:
     case KERNEL_TCSETSF: {
-        if (!isatty(fd)) return -LINUX_ENOTTY;
+        if (!file->serial && !isatty(fd)) return -LINUX_ENOTTY;
         LinuxTermios mode;
         memcpy(&mode, argument, sizeof(mode));
         static const int actions[] = {TCSANOW, TCSADRAIN, TCSAFLUSH};
@@ -450,7 +488,12 @@ static int file_set_flags(void *object, unsigned flags) {
     return host_file_ops.set_flags(inner(object), flags);
 }
 
-static int file_stat(void *object, KernelStat *out) { return host_file_ops.stat(inner(object), out); }
+static int file_stat(void *object, KernelStat *out) {
+    const DarwinFile *file = object;
+    if (!file->serial) return host_file_ops.stat(inner(object), out);
+    kernel_serial_stat(file->serial, out);
+    return 0;
+}
 
 static int file_statfs(void *object, KernelStatfs *out) { return host_file_ops.statfs(inner(object), out); }
 
@@ -564,10 +607,35 @@ int darwin_proxy_file(int fd, const void *owner, uint64_t kflags, GuestFdResourc
     return error;
 }
 
+static int serial_file(int fd, unsigned port, GuestFdResource *out) {
+    int error = darwin_stream_file(fd, out);
+    if (!error) ((DarwinFile *)out->metadata)->serial = port;
+    return error;
+}
+
+static int open_serial_file(unsigned port, uint64_t flags, GuestFdResource *out) {
+    int fd = -1;
+    int64_t error = job_call((JobRequest){.operation = JOB_SERIAL_OPEN, .serial_port = port,
+                                          .argument = (int32_t)(flags & (KOPEN_ACCMODE | KOPEN_NONBLOCK))},
+                             -1, NULL, &fd);
+    if (error < 0) return (int)error;
+    return fd < 0 ? -LINUX_EIO : serial_file(fd, port, out);
+}
+
+int darwin_serial_devices(KernelSerialDevices *out) {
+    JobReply reply;
+    int64_t error = job_call((JobRequest){.operation = JOB_SERIAL_LIST}, -1, &reply, NULL);
+    if (error < 0) return (int)error;
+    *out = (KernelSerialDevices){.ports = reply.serial_ports, .open = open_serial_file};
+    return 0;
+}
+
 int darwin_character_file(int fd, GuestFdResource *out) {
     if (host.in_instance) {
         int64_t number = job_call((JobRequest){.operation = JOB_TTY_IDENTIFY}, fd, NULL, NULL);
         if (number > 0) return terminal_file(fd, (uint32_t)number, -1, out);
+        int64_t port = job_call((JobRequest){.operation = JOB_SERIAL_IDENTIFY}, fd, NULL, NULL);
+        if (port > 0) return serial_file(fd, (unsigned)port, out);
     }
     return darwin_stream_file(fd, out);
 }
@@ -601,6 +669,12 @@ int darwin_file_mappable(const GuestFdResource *file) {
 int darwin_file_describe(GuestFdResource resource, char *out, size_t cap) {
     if (resource.ops != &darwin_file_ops) return -LINUX_ENOENT;
     const DarwinFile *file = resource.metadata;
+    if (file->serial) {
+        char name[KERNEL_SERIAL_NAME];
+        kernel_serial_name(file->serial, name);
+        int length = snprintf(out, cap, "/dev/%s", name);
+        return length < 0 || (size_t)length >= cap ? -LINUX_ENAMETOOLONG : 0;
+    }
     const ProxyFs *fs = proxy_of(file);
     if (fs) return proxy_fs_file_path(fs, host_fd(file), out, cap);
     const SealEntry *memfd = file->kind == GUEST_FILE_NATIVE ? memfd_of(host_fd(file)) : NULL;

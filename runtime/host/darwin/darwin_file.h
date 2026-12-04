@@ -14,6 +14,7 @@
 // worker's polling, mapping and descriptor passing.
 
 #include "core/fd/fd_table.h"
+#include "core/fd/serial.h"
 #include "core/fs/fs.h"
 #include "core/event/waiter.h"
 
@@ -28,6 +29,7 @@ typedef struct {
 void darwin_files_init(const DarwinFileHost *host);
 
 extern const KernelFileOps darwin_file_ops;
+int darwin_serial_devices(KernelSerialDevices *out);
 
 // Each takes `fd` in every case and returns 0 or a negative Linux errno.
 // A file or directory that proxy file system `owner` opened (proxy_fs.h) with open flags
