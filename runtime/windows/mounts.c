@@ -94,7 +94,7 @@ static KernelMount *mount_root(WindowsMounts *mounts, KernelFiles *files) {
 }
 
 int windows_mounts_join(WindowsMounts *mounts, struct Instance *instance) {
-    int error = kernel_vfs_join(&mounts->vfs, instance);
+    int error = kernel_builtin_join(&mounts->vfs, instance);
     if (!error && mounts->empty_root.store) error = kernel_tmpfs_attach(&mounts->empty_root, instance, "/");
     return error;
 }
@@ -118,11 +118,11 @@ const char *windows_mounts_mount(WindowsMounts *mounts, KernelFiles *files, Gues
                                  : "cannot mount the root file system";
     // /tmp is a tmpfs where the root cannot hold it: a pack, or the root's own tmpfs. A host
     // directory at "/" holds it, as the Linux worker's root does.
-    kernel_vfs_init(&mounts->vfs, machine,
-                    KERNEL_VFS_MOUNT_PROC | KERNEL_VFS_MOUNT_DEV | KERNEL_VFS_MOUNT_SYS |
-                        (host_root(mounts) ? 0 : KERNEL_VFS_MOUNT_TMP) | KERNEL_VFS_MOUNT_IDENTITY,
-                    memory, table, windows_get_random, get_pid, get_ppid);
-    if (kernel_vfs_mount(&mounts->vfs, files)) return "cannot mount the kernel's file systems";
+    kernel_builtin_init(&mounts->vfs, machine,
+                        KERNEL_BUILTIN_PROC | KERNEL_BUILTIN_DEV | KERNEL_BUILTIN_SYS |
+                        (host_root(mounts) ? 0 : KERNEL_BUILTIN_TMP) | KERNEL_BUILTIN_IDENTITY,
+                        memory, table, windows_get_random, get_pid, get_ppid);
+    if (kernel_builtin_mount(&mounts->vfs, files)) return "cannot mount the kernel's file systems";
     // kernel_files_mount keeps the table sorted: find the root again.
     for (unsigned index = 0; index < files->mount_count; ++index)
         if (!strcmp(files->mounts[index].prefix, "/")) files->mounts[index].fallback = &mounts->vfs.etc;

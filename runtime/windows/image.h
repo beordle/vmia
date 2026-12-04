@@ -97,7 +97,7 @@ int windows_image_exec_build(const WindowsLoader *loader, KernelProgram *program
 // `image`, `next` replaces `program` (/proc/self shows it in `vfs`), the descriptors marked
 // close-on-exec close, and the signal dispositions of `task`'s process reset.
 void windows_image_exec_commit(WindowsImage *image, WindowsImage *candidate, KernelProgram *program,
-                               KernelProgram *next, KernelVfs *vfs, GuestFdTable *files, KernelTask *task);
+                               KernelProgram *next, KernelBuiltinMounts *vfs, GuestFdTable *files, KernelTask *task);
 
 // Frees everything `image` maps and its region table.
 void windows_image_release(WindowsImage *image);
@@ -116,6 +116,6 @@ int64_t windows_image_mmap(const WindowsLoader *loader, WindowsImage *image, Gue
 // `loader->machine` through `files`, and shown in /proc/self. Takes the handle. 0 or a negative
 // Linux errno; the caller releases `program` either way.
 int windows_image_open_program(const WindowsLoader *loader, const WindowsWorkerOptions *options, KernelFiles *files,
-                               KernelVfs *vfs, KernelProgram *program);
+                               KernelBuiltinMounts *vfs, KernelProgram *program);
 
 #endif

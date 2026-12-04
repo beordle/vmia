@@ -68,7 +68,7 @@ static struct {
     pid_t initial_pid;
 } task;
 static GuestSockets sockets;
-static KernelVfs vfs;
+static KernelBuiltinMounts vfs;
 
 // Darwin's signal of each Linux signal below the real-time ones; SIGSTKFLT and SIGPWR have none.
 static const int darwin_signals[32] = {
@@ -546,10 +546,10 @@ static int mount_file_systems(void) {
     KernelFiles *files = &task.kernel_files;
     kernel_files_init(files, &task.files, GUEST_AARCH64, &darwin_io_hooks);
     if (proxy_fs_mount(task.mounts, task.broker, files)) return -1;
-    kernel_vfs_init(&vfs, GUEST_AARCH64, KERNEL_VFS_MOUNT_PROC | KERNEL_VFS_MOUNT_DEV | KERNEL_VFS_MOUNT_SYS,
-                    task.memory, &task.files, darwin_vfs_random, darwin_vfs_pid, darwin_vfs_ppid);
+    kernel_builtin_init(&vfs, GUEST_AARCH64, KERNEL_BUILTIN_PROC | KERNEL_BUILTIN_DEV | KERNEL_BUILTIN_SYS,
+                        task.memory, &task.files, darwin_vfs_random, darwin_vfs_pid, darwin_vfs_ppid);
     vfs.proc.describe_host_fd = darwin_file_describe;
-    if (kernel_vfs_mount(&vfs, files)) return -1;
+    if (kernel_builtin_mount(&vfs, files)) return -1;
     // The table is complete, so its entries stay where they are.
     const char *rest;
     KernelMount *root = (KernelMount *)kernel_files_find_mount(files, "/", &rest);
