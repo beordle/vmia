@@ -17,3 +17,6 @@ __pycache__/
 /vmia
 /dist/
 a.out
+
+# Outputs of working sessions; what is worth keeping goes to archive/ or runtime/refactor/.
+/outputs/
