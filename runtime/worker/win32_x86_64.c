@@ -820,14 +820,16 @@ static int64_t spawn_child(KernelTask *task, int32_t pid, const GuestContext *re
 
     size_t allocation_count = windows_allocations_list(worker.image.allocations, &worker.image.memory, NULL, 0);
     WindowsAllocationRecord *allocations = malloc((allocation_count ? allocation_count : 1) * sizeof(*allocations));
-    // The instance counts the child among the holders of the sockets it inherits from now on.
+    // The instance counts the child among the holders of the sockets it inherits from now on, and
+    // of the objects its memory maps.
     int prepared = error ? error : kernel_files_fork_prepare(kernel_files, pid, 0);
+    int held = prepared ? prepared : kernel_objects_fork(&worker.image.memory, pid, 0);
     KernelHandoff handoff;
     kernel_handoff_init(&handoff, &windows_file_handoff);
     size_t argv_size = 0;
     for (size_t index = 0; index < exec->argc; ++index) argv_size += strlen(exec->argv[index]) + 1;
     char *argv = malloc(argv_size ? argv_size : 1);
-    if (!error) error = prepared ? prepared : !allocations || !argv ? -LINUX_ENOMEM : 0;
+    if (!error) error = prepared ? prepared : held ? held : !allocations || !argv ? -LINUX_ENOMEM : 0;
     for (size_t index = 0, at = 0; argv && index < exec->argc; ++index) {
         size_t length = strlen(exec->argv[index]) + 1;
         memcpy(argv + at, exec->argv[index], length);
@@ -861,6 +863,7 @@ static int64_t spawn_child(KernelTask *task, int32_t pid, const GuestContext *re
     int64_t host = error ? error : spawn_worker(snapshot, pid);
     if (host > 0) kernel_files_after_fork(kernel_files, 0);
     else if (!prepared) kernel_files_fork_prepare(kernel_files, pid, 1);
+    if (host <= 0 && !held) kernel_objects_fork(&worker.image.memory, pid, 1);
     kernel_handoff_release(&handoff);
     if (process.executable_inherited) CloseHandle((HANDLE)(uintptr_t)process.executable.handle);
     windows_snapshot_free(snapshot);
@@ -981,6 +984,9 @@ static int open_instance(void *section, const char *broker) {
     if (!error) error = windows_broker_join(broker);
     if (error) return error;
     worker.process.instance = &worker.instance.instance;
+    // Shared mappings are of the instance's objects, and their futexes wait in its table.
+    worker.image.memory.objects = worker.instance.instance.objects;
+    kernel_futex_share(&worker.futex, worker.instance.instance.futexes);
     kernel_futex_table_words(&worker.futex_words, &worker.futex, &kernel_block_hooks, 1);
     worker.process.futex_words = &worker.futex_words;
     if (kernel_egress_attach(&worker.egress, worker.instance.instance.dns_map)) return -LINUX_EINVAL;

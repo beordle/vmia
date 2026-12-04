@@ -3,16 +3,6 @@
 # runtime/refactor/21-object-scope.md (section 3 names them G1, G2, ...); take a check off the list
 # in the commit that closes it: wine_smoke.sh names the listed checks that pass.
 #
-# G1: futex waits are in each worker's own table (worker/win32_x86_64.c worker.futex): a wake in one
-# process reaches no waiter in another, whatever the memory (anonymous, tmpfs, host file).
-futex-shared-anon-fork
-futex-shared-tmpfs
-futex-shared-host-file
-futex-shared-exec
-pthread-mutex-pshared
-pthread-mutex-pi-pshared
-pthread-cond-pshared
-sem-pshared
 # G5: a host file's or host pipe's status flags are a copy in each process (host/win32/host_file.c flags).
 ofd-flags-fork-host
 ofd-flags-fork-pipe

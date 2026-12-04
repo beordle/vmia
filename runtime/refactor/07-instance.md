@@ -20,7 +20,7 @@
 | tmpfs 的内容（`/tmp`、`/dev/shm`） | 系统级全局 | 实例级：记录在 `KernelInstanceShared.tmpfs`，字节在 broker 保管的宿主内存对象里（03-files.md"tmpfs"）；每个 worker 都有 `/dev/shm`；macOS 和 Windows ARM64 没有实例共享内存，用进程自己的 |
 | `eventfd`、`timerfd`、`epoll` 实例 | `fork` 后父子共享同一个对象 | 进程内对象，`fork` 后变成两份。`eventfd` 在父子间用作通知时会出错（待确认现在是否有用例覆盖） |
 | `flock` 和 `fcntl` 记录锁 | 系统级全局 | 交给宿主文件锁 |
-| futex（`MAP_SHARED` 上的） | 映射同一页的进程共享 | Linux worker 交给宿主 futex，正确；Windows 和 macOS 不跨进程（[21-object-scope.md](21-object-scope.md) G1） |
+| futex（`MAP_SHARED` 上的） | 映射同一页的进程共享 | Linux worker 交给宿主 futex，正确；Windows x64 按对象号和偏移在实例的共享 futex 表里配对，正确；macOS 不跨进程（[21-object-scope.md](21-object-scope.md) G1，等 G11） |
 
 这些机制各自是对的或者暂时够用，问题在于**没有一个地方写着"这个对象是什么作用域"**。于是每加一个对象，都要重新想一遍 `fork` 之后会怎样；Windows 将来支持多进程时，没有清单可以对照。
 
