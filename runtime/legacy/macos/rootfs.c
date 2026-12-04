@@ -17,7 +17,7 @@ static int open_directory(int fd, const char *path) {
     return openat(fd, path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
 }
 
-int rootfs_init(Rootfs *fs, const char *root, const char *home, int instance) {
+int rootfs_init(Rootfs *fs, const char *root, const char *home, int instance, const char *scratch_directory) {
     const char *rw_root = getenv("ELFRUN_WRITABLE_ROOT");
     *fs = (Rootfs){.mounts = {
         [ROOT_MOUNT] = {.name = "", .fd = -1, .writable = rw_root && strcmp(rw_root, "1") == 0},
@@ -35,9 +35,12 @@ int rootfs_init(Rootfs *fs, const char *root, const char *home, int instance) {
     }
     if (instance) {
         char scratch[] = "/private/tmp/elfrun-tmp.XXXXXX";
-        if (!mkdtemp(scratch)) goto fail;
-        strcpy(fs->scratch, scratch);
-        fs->mounts[TMP_MOUNT].fd = open_directory(AT_FDCWD, scratch);
+        if (!scratch_directory) {
+            if (!mkdtemp(scratch)) goto fail;
+            strcpy(fs->scratch, scratch);
+            scratch_directory = scratch;
+        }
+        fs->mounts[TMP_MOUNT].fd = open_directory(AT_FDCWD, scratch_directory);
         if (fs->mounts[TMP_MOUNT].fd < 0) goto fail;
     }
     char memfd_path[] = "/private/tmp/elfrun-memfd.XXXXXX";

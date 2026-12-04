@@ -38,7 +38,7 @@ static int run_standalone(const char *worker, const char *rootfs, char *argv[], 
         else if (errno != EBADF) return failed("check standard descriptor", errno);
     }
     Rootfs root;
-    if (rootfs_init(&root, rootfs, NULL, 0)) return failed("open guest backing storage", errno);
+    if (rootfs_init(&root, rootfs, NULL, 0, NULL)) return failed("open guest backing storage", errno);
     int mount = -1;
     int input = rootfs ? rootfs_open(&root, argv[1], &mount) : open(argv[1], O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     if (input < 0) {

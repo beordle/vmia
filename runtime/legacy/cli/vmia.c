@@ -29,6 +29,7 @@
 #include "../gui/wayland/wayland.h"
 #include "../gui/cocoa/display_cocoa.h"
 #include "../gui/cocoa/tray_cocoa.h"
+#include "../macos/audio.h"
 #include "../perf/darwin/perf.h"
 #include "../perf/darwin/record.h"
 #include "../bundle/payload.h"
@@ -880,7 +881,7 @@ static void prepare_desktop_environment(char rootfs[PATH_MAX], char home[PATH_MA
 
 static pid_t start_instance_daemon(const char *elfrun, const char *rootfs, const char *home, const char *sock,
                                    int detach, int writable_root, int fakeroot, const char *wayland_sock,
-                                   const char *gpu_sock, const char *tray_sock) {
+                                   const char *gpu_sock, const char *tray_sock, const char *scratch_directory) {
     // Check directory readability upfront so macOS TCC errors (e.g. ~/Documents) give a clear message.
     int probe = open(rootfs, O_RDONLY | O_DIRECTORY);
     if (probe < 0) {
@@ -905,6 +906,8 @@ static pid_t start_instance_daemon(const char *elfrun, const char *rootfs, const
         else unsetenv("ELFRUN_VIRGL_SOCK");
         if (tray_sock && *tray_sock) setenv("ELFRUN_TRAY_SOCK", tray_sock, 1);
         else unsetenv("ELFRUN_TRAY_SOCK");
+        if (scratch_directory) setenv("ELFRUN_INSTANCE_TMP", scratch_directory, 1);
+        else unsetenv("ELFRUN_INSTANCE_TMP");
         int dn = open("/dev/null", O_RDWR);
         if (dn >= 0) {
             dup2(dn, STDIN_FILENO);
@@ -928,6 +931,31 @@ static pid_t start_instance_daemon(const char *elfrun, const char *rootfs, const
     }
     kill(pid, SIGTERM);
     die("timed out waiting for container instance socket");
+}
+
+static pid_t start_guest_audio(const char *elfrun, const char *socket, const char *directory) {
+    pid_t child = fork();
+    if (child < 0) return -1;
+    if (!child) {
+        int null = open("/dev/null", O_RDONLY);
+        if (null >= 0) {
+            dup2(null, STDIN_FILENO);
+            if (null != STDIN_FILENO) close(null);
+        }
+        execl(elfrun, elfrun, "run", "--instance", socket, "/bin/sh", "/usr/libexec/vmia-audio-service", (char *)NULL);
+        _exit(127);
+    }
+    char ready[PATH_MAX];
+    snprintf(ready, sizeof(ready), "%s/ready", directory);
+    for (unsigned attempt = 0; attempt < 200; ++attempt) {
+        if (!access(ready, F_OK)) return child;
+        pid_t exited = waitpid(child, NULL, WNOHANG);
+        if (exited > 0 || (exited < 0 && errno != EINTR)) return -1;
+        usleep(10000);
+    }
+    // The instance still owns the member and will reap it at shutdown.
+    fprintf(stderr, "vmia: guest audio is still starting\n");
+    return child;
 }
 
 static void parse_volume(const char *vol, char host_out[PATH_MAX], char guest_out[PATH_MAX], int *ro_out) {
@@ -1294,7 +1322,7 @@ static int cmd_run(int argc, char **argv, bool desktop) {
         char layer_dir[PATH_MAX];
         snprintf(layer_dir, sizeof(layer_dir), "%s/%s.rootfs", g_containers_dir, cname);
         if (!path_is_dir(layer_dir)) clone_container_rootfs(rootfs, layer_dir);
-        pid_t pid = start_instance_daemon(elfrun, layer_dir, home_dir, sock, 1, 1, fakeroot, NULL, NULL, NULL);
+        pid_t pid = start_instance_daemon(elfrun, layer_dir, home_dir, sock, 1, 1, fakeroot, NULL, NULL, NULL, NULL);
         FILE *f = fopen(mp, "w");
         if (!f) die("cannot write container metadata");
         fprintf(f, "name=%s\nimage=%s\nrootfs=%s\nplatform=%s\nelfrun=%s\nhome=%s\nsock=%s\nsock_dir=%s\npid=%d\nfakeroot=%d\n",
@@ -1327,6 +1355,16 @@ static int cmd_run(int argc, char **argv, bool desktop) {
     build_guest_argv(session_rootfs, cmdc, cmdv, workdir, envc, envs, is_tty, display_mode, guest_argv, script_buf, prog_buf);
 
     char wl_sock[PATH_MAX] = "", gpu_sock[PATH_MAX] = "", frameworks[PATH_MAX];
+    char audio_service[PATH_MAX], scratch_directory[PATH_MAX], audio_directory[PATH_MAX], audio_control[PATH_MAX];
+    snprintf(audio_service, sizeof(audio_service), "%s/usr/libexec/vmia-audio-service", session_rootfs);
+    bool have_audio = bundled_desktop && !access(audio_service, X_OK);
+    if (have_audio) {
+        snprintf(scratch_directory, sizeof(scratch_directory), "%s/tmp", sock_dir);
+        snprintf(audio_directory, sizeof(audio_directory), "%s/tmp/.vmia-audio", sock_dir);
+        snprintf(audio_control, sizeof(audio_control), "%s/" MAC_AUDIO_CONTROL_DIRECTORY, sock_dir);
+        if (mkdir(scratch_directory, 0700) || mkdir(audio_directory, 0700) || mkdir(audio_control, 0700))
+            die("cannot create instance audio directory: %s", strerror(errno));
+    }
     if (use_gpu) {
         snprintf(gpu_sock, sizeof(gpu_sock), "%s/gpu.sock", sock_dir);
         snprintf(frameworks, sizeof(frameworks), "%s/Frameworks", g_app_contents);
@@ -1380,7 +1418,11 @@ static int cmd_run(int argc, char **argv, bool desktop) {
 
     pid_t srv = start_instance_daemon(elfrun, session_rootfs, home_dir, sock, 0, !bundled_desktop, fakeroot,
                                       display_mode == DISPLAY_GUI ? wl_sock : NULL, use_gpu ? gpu_sock : NULL,
-                                      tray ? tray_sock : NULL);
+                                      tray ? tray_sock : NULL, have_audio ? scratch_directory : NULL);
+    MacAudio *audio = have_audio ? mac_audio_start(audio_directory, audio_control) : NULL;
+    pid_t audio_process = audio ? start_guest_audio(elfrun, sock, audio_directory) : -1;
+    if (have_audio && audio_process < 0)
+        fputs("vmia: could not start guest audio\n", stderr);
     if (control_fd >= 0 || recover_gpu_crashes) {
         int error = mac_virgl_start_control(active_gpu, control_fd);
         if (error) die("cannot start GPU controller: %s", strerror(error));
@@ -1419,10 +1461,13 @@ static int cmd_run(int argc, char **argv, bool desktop) {
         rc = (is_tty && isatty(STDIN_FILENO)) ? run_wait_pty(run_argv, desktop) : run_wait(run_argv, 0);
     }
 
+    mac_audio_stop(audio);
     char *stop_argv[] = {elfrun, "instance-stop", sock, NULL};
     run_wait(stop_argv, 1);
     int st;
     waitpid(srv, &st, 0);
+    if (audio_process > 0)
+        while (waitpid(audio_process, NULL, 0) < 0 && errno == EINTR) {}
     if (use_gpu) stop_gpu();
     if (wl_started) {
         wayland_compositor_stop(wl_comp);
@@ -1749,6 +1794,10 @@ static void usage(void) {
             "Usage:\n"
             "  vmia\n"
             "  vmia shell [--gui|--gpu|--gpu-direct] [--gpu-control-fd FD] [--] [COMMAND [ARG...]]\n"
+            "  vmia audio devices\n"
+            "  vmia audio --instance SOCKET status\n"
+            "  vmia audio --instance SOCKET {attach|detach} {input|output|all}\n"
+            "  vmia audio --instance SOCKET select {input|output} {default|ID}\n"
             "  vmia compile --template VMIA_ELF_OR_EXE --rootfs PAYLOAD -o NEW_FILE\n"
             "  vmia images\n"
             "  vmia run [-it] [--rm] [-d] [--fakeroot] [--gui|--xvfb] [--name NAME] [-v HOST:GUEST[:ro|rw]] [-w DIR] [-e K=V] [--platform linux/arm64|linux/amd64] IMAGE [CMD...]\n"
@@ -1764,6 +1813,8 @@ static void usage(void) {
 }
 
 int main(int argc, char **argv) {
+    if (argc >= 2 && !strcmp(argv[1], "audio"))
+        return mac_audio_command(argc - 2, argv + 2);
     if (argc >= 2 && !strcmp(argv[1], "compile")) {
         char path[PATH_MAX];
         uint32_t length = sizeof(path);

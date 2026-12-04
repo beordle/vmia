@@ -294,7 +294,7 @@ int instance_serve(const char *worker, const char *rootfs, const char *home, con
     int error = vmia_network_start(&dns);
     if (error) return failure("start instance networking", error);
     Rootfs root;
-    if (rootfs_init(&root, rootfs, home, 1)) {
+    if (rootfs_init(&root, rootfs, home, 1, getenv("ELFRUN_INSTANCE_TMP"))) {
         error = errno;
         vmia_dns_stop(dns);
         return failure("open instance mounts", error);

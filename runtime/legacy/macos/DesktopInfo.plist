@@ -9,6 +9,7 @@
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
     <key>CFBundleVersion</key><string>1</string>
+    <key>NSMicrophoneUsageDescription</key><string>VMIA gives Linux applications access to your Mac microphone when they start recording.</string>
     <key>NSHighResolutionCapable</key><true/>
 </dict>
 </plist>

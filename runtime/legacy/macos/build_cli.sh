@@ -12,4 +12,6 @@ exec xcrun clang -std=c11 -O2 -Wall -Wextra -Werror "$@" \
     "$source_dir/gui/cocoa/display_cocoa.m" "$source_dir/gui/cocoa/file_drop.m" "$source_dir/gui/cocoa/tray_cocoa.m" \
     "$source_dir/gui/cocoa/file_export.m" "$source_dir/gui/cocoa/file_copy.c" \
     "$source_dir/perf/darwin/record.c" "$source_dir/macos/instance_control.c" "$source_dir/macos/ipc.c" \
-    -fobjc-arc -framework Cocoa -framework QuartzCore -framework IOSurface -framework ImageIO -o "$out_path"
+    "$source_dir/macos/audio.m" \
+    -fobjc-arc -framework Cocoa -framework QuartzCore -framework IOSurface -framework ImageIO \
+    -framework CoreAudio -framework AudioToolbox -framework AVFoundation -o "$out_path"
