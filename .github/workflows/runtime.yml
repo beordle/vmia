@@ -1,8 +1,12 @@
 name: runtime
 
+# Not on every push: development branches are checked locally (runtime/tools/check_build.sh), and
+# hosted minutes are billed. CI runs for the main branch, pull requests and on demand.
 on:
   push:
+    branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -32,8 +36,9 @@ jobs:
           mkdir "$RUNNER_TEMP/alpine"
           tar -xzf "$RUNNER_TEMP/alpine.tar.gz" -C "$RUNNER_TEMP/alpine"
           echo "ELFRUN_TEST_ROOTFS=$RUNNER_TEMP/alpine" >> "$GITHUB_ENV"
+      # Every letter of --full but the ones that run guests under wine (S N M): the wine job runs those.
       - name: Build checks and unit tests
-        run: sh runtime/tools/check_build.sh --full "$RUNNER_TEMP/check"
+        run: sh runtime/tools/check_build.sh --all-quick "$RUNNER_TEMP/check"
       - name: Unit tests with clang
         run: CC=clang sh tests/core/run.sh "$RUNNER_TEMP/unit-clang"
       - name: Unit tests with AddressSanitizer and UndefinedBehaviorSanitizer
@@ -43,7 +48,7 @@ jobs:
 
   wine-smoke:
     # The Windows x64 shadow worker (its engine-test build, without the AppContainer) runs the guest
-    # smoke test under wine (check S). Checks that fail must be listed in
+    # smoke test (check S), the SOCKS5 socket cases (N) and the cross-host snapshots (M) under wine. Checks that fail must be listed in
     # tests/windows/smoke_expected_failures.txt; listed checks that pass are reported.
     runs-on: ubuntu-latest
     steps:
@@ -63,6 +68,11 @@ jobs:
         run: |
           echo "WINEPREFIX=$RUNNER_TEMP/wineprefix" >> "$GITHUB_ENV"
           WINEPREFIX="$RUNNER_TEMP/wineprefix" WINEDEBUG=-all wineboot --init
-          WINEPREFIX="$RUNNER_TEMP/wineprefix" wineserver --wait
-      - name: Smoke test under wine
-        run: sh runtime/tools/check_build.sh --only S "$RUNNER_TEMP/wine"
+          # Debian and Ubuntu name it per release channel (wineserver-stable) or keep it outside PATH
+          # (/usr/lib/wine, /usr/lib/x86_64-linux-gnu/wine): take the first one installed.
+          wineserver=$(command -v wineserver wineserver-stable wineserver-development 2>/dev/null | head -n 1)
+          test -n "$wineserver" || wineserver=$(find /usr/lib /usr/libexec -name 'wineserver*' -type f -perm -u+x 2>/dev/null | head -n 1)
+          test -n "$wineserver" || { echo "wineserver not found" >&2; exit 1; }
+          WINEPREFIX="$RUNNER_TEMP/wineprefix" "$wineserver" --wait
+      - name: Guests under wine (smoke, sockets, cross-host snapshots)
+        run: sh runtime/tools/check_build.sh --only S,N,M "$RUNNER_TEMP/wine"

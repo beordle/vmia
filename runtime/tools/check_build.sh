@@ -9,8 +9,8 @@
 # know checks the development level. --all-quick is the development level: everything builds on
 # every host (A B C D G W), the unit tests pass (E X), the Linux worker runs its guests (L), and
 # the golden snapshots restore (R). --full adds the slow checks that run guests under wine (S N M)
-# and the external conformance suites (U);
-# CI runs it, and it is the level for merging into the main branch.
+# and the external conformance suites (U), and it is the level for merging into the main branch;
+# CI runs one job --all-quick and one job S N M with wine.
 # --only picks letters.
 #
 # Every C compilation goes through a cache of objects that all runs share (tools/objects.sh:

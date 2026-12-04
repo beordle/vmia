@@ -47,6 +47,7 @@
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/random.h>
+#include <sys/resource.h>
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -143,12 +144,12 @@ static void emit_return(unsigned char *code, int value) { // mov eax, value; ret
 // Every call to generated code goes through this one call site, and each version of the code is
 // called a few times, so that a translator that remembers where a site last went has done so
 // before the code changes. Returns what the code returned, or -1 when the calls disagree.
-__attribute__((noinline)) static int call_once(Generated run) { return run(); }
+__attribute__((noinline)) static int call_site(Generated run) { return run(); }
 
 static int call_generated(Generated run) {
-    int first = call_once(run);
+    int first = call_site(run);
     for (int i = 0; i < 3; ++i)
-        if (call_once(run) != first) return -1;
+        if (call_site(run) != first) return -1;
     return first;
 }
 
@@ -2846,6 +2847,268 @@ static int run_sigchld_race(int rounds) {
     return late || failed;
 }
 
+// ---- What /proc shows of a thread that runs or waits ---------------------------------------------
+//
+// Linux shows a thread R while it runs and S only while it sleeps in an interruptible wait, so a
+// signal sent once /proc shows S interrupts the wait (LTP's TST_PROCESS_STATE_WAIT; futex_wait07).
+
+static void ignore_signal(int signal) { (void)signal; }
+
+// Whether /proc/`pid`[/task/`tid`]/stat shows `state` at each look for a while.
+static int proc_state_stays(pid_t pid, pid_t tid, char state) {
+    ProcStat stat;
+    for (int tries = 0; tries < 20; ++tries) {
+        if (!proc_stat(pid, tid, &stat) || stat.state != state) return 0;
+        sleep_ms(1);
+    }
+    return 1;
+}
+
+// Waits a while for /proc/`pid`[/task/`tid`]/stat to show `state`.
+static int proc_task_state_becomes(pid_t pid, pid_t tid, char state) {
+    ProcStat stat;
+    for (int tries = 0; tries < 2000; ++tries) {
+        if (proc_stat(pid, tid, &stat) && stat.state == state) return 1;
+        sleep_ms(1);
+    }
+    return 0;
+}
+
+enum { WAIT_FUTEX, WAIT_READ, WAIT_NANOSLEEP };
+
+// A child that spins until it is told to wait (`shared[0]`), then waits as `kind` says: it shows
+// R while it spins, and S once it waits, and a SIGUSR1 sent then ends its wait with EINTR. A child
+// shown S before it waits takes the signal first, then waits two seconds in vain.
+static int interrupted_when_sleeping(int kind) {
+    int *shared = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    int ends[2];
+    if (shared == MAP_FAILED) return 0;
+    if (pipe(ends)) {
+        munmap(shared, 4096);
+        return 0;
+    }
+    pid_t pid = fork();
+    if (pid == 0) {
+        struct sigaction action = {.sa_handler = ignore_signal}; // no SA_RESTART
+        sigemptyset(&action.sa_mask);
+        sigaction(SIGUSR1, &action, NULL);
+        sigset_t usr1;
+        sigemptyset(&usr1);
+        sigaddset(&usr1, SIGUSR1);
+        sigprocmask(SIG_UNBLOCK, &usr1, NULL);
+        while (!__atomic_load_n(&shared[0], __ATOMIC_ACQUIRE)) {}
+        struct timespec two = {2, 0};
+        char byte;
+        long result = kind == WAIT_FUTEX ? syscall(SYS_futex, &shared[1], FUTEX_WAIT, 0, &two, NULL, 0)
+                      : kind == WAIT_READ ? read(ends[0], &byte, 1)
+                                          : nanosleep(&two, NULL);
+        _exit(result == -1 && errno == EINTR ? 0 : 1);
+    }
+    int running = pid > 0 && proc_state_stays(pid, 0, 'R');
+    __atomic_store_n(&shared[0], 1, __ATOMIC_RELEASE);
+    int sleeping = pid > 0 && proc_task_state_becomes(pid, 0, 'S');
+    if (pid > 0) kill(pid, SIGUSR1);
+    int interrupted = exit_status_within(pid, 5) == 0;
+    close(ends[0]);
+    close(ends[1]);
+    munmap(shared, 4096);
+    if (!running || !sleeping || !interrupted)
+        printf("    wait %d: running %d, sleeping %d, interrupted %d\n", kind, running, sleeping, interrupted);
+    return running && sleeping && interrupted;
+}
+
+static void *spin_until_told(void *argument) {
+    int *shared = argument;
+    __atomic_store_n(&shared[1], (int)syscall(SYS_gettid), __ATOMIC_RELEASE);
+    while (!__atomic_load_n(&shared[0], __ATOMIC_ACQUIRE)) {}
+    return NULL;
+}
+
+static void check_proc_wait_states(void) {
+    static const struct {
+        int kind;
+        const char *name;
+    } waits[] = {{WAIT_FUTEX, "proc-state-futex"}, {WAIT_READ, "proc-state-read"}, {WAIT_NANOSLEEP, "proc-state-nanosleep"}};
+    for (size_t index = 0; index < sizeof(waits) / sizeof(waits[0]); ++index) {
+        int ok = 1;
+        for (int round = 0; round < 10 && ok; ++round) ok = interrupted_when_sleeping(waits[index].kind);
+        report(waits[index].name, ok, "R while spinning, S once waiting, and a signal then interrupts the wait");
+    }
+
+    // A process shows its first thread's state: here it waits, while another thread spins.
+    int *shared = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    int ends[2];
+    if (shared == MAP_FAILED || pipe(ends)) {
+        report("proc-state-threads", 0, "no shared memory or pipe");
+        return;
+    }
+    pid_t pid = fork();
+    if (pid == 0) {
+        pthread_t spinner;
+        char byte;
+        if (pthread_create(&spinner, NULL, spin_until_told, shared)) _exit(1);
+        int got = read(ends[0], &byte, 1) == 1;
+        __atomic_store_n(&shared[0], 1, __ATOMIC_RELEASE);
+        pthread_join(spinner, NULL);
+        _exit(got ? 0 : 1);
+    }
+    pid_t spinner = 0;
+    for (int tries = 0; tries < 2000 && !(spinner = __atomic_load_n(&shared[1], __ATOMIC_ACQUIRE)); ++tries) sleep_ms(1);
+    int ok = pid > 0 && spinner > 0 && proc_task_state_becomes(pid, 0, 'S') && proc_task_state_becomes(pid, pid, 'S') &&
+             proc_state_stays(pid, spinner, 'R') && proc_state_stays(pid, 0, 'S');
+    char status[1024], path[64];
+    snprintf(path, sizeof(path), "/proc/%d/status", pid);
+    ssize_t length = read_all(path, status, sizeof(status) - 1);
+    status[length > 0 ? length : 0] = 0;
+    report("proc-state-threads", ok && strstr(status, "\nState:\tS (sleeping)\n"),
+           "the process shows its waiting first thread, the spinning thread R");
+    int written = write(ends[1], "x", 1) == 1;
+    report("proc-state-threads-exit", written && exit_status_within(pid, 5) == 0, "the child did not end");
+    close(ends[0]);
+    close(ends[1]);
+    munmap(shared, 4096);
+}
+
+// ---- Core dumps ----------------------------------------------------------------------------------
+//
+// A signal whose default action dumps core sets the core dump bit of the wait status when the
+// process may dump (RLIMIT_CORE of a page at least, PR_SET_DUMPABLE 1): LTP's kill11. On the host
+// the core files go to a directory of the test's own, which it removes.
+
+static char core_directory[64];
+
+static void remove_cores(void) {
+    DIR *directory = opendir(core_directory);
+    struct dirent *entry;
+    while (directory && (entry = readdir(directory))) {
+        if (strncmp(entry->d_name, "core", 4)) continue;
+        char path[PATH_MAX];
+        snprintf(path, sizeof(path), "%s/%s", core_directory, entry->d_name);
+        unlink(path);
+    }
+    if (directory) closedir(directory);
+}
+
+// A child with RLIMIT_CORE `limit` and dumpability `dumpable` ends of `signal`: its parent sends
+// it, or (`itself`) the child takes a fault (SIGSEGV) or aborts. Its wait status, or -1.
+static int core_status(int signal, rlim_t limit, int dumpable, int itself) {
+    int ready[2];
+    if (pipe(ready)) return -1;
+    pid_t pid = fork();
+    if (pid == 0) {
+        close(ready[0]);
+        sigset_t one;
+        sigemptyset(&one);
+        sigaddset(&one, signal);
+        sigprocmask(SIG_UNBLOCK, &one, NULL);
+        struct sigaction action = {.sa_handler = SIG_DFL};
+        sigaction(signal, &action, NULL);
+        struct rlimit core;
+        if (getrlimit(RLIMIT_CORE, &core) || limit > core.rlim_max) _exit(1);
+        core.rlim_cur = limit;
+        if (chdir(core_directory) || setrlimit(RLIMIT_CORE, &core) || prctl(PR_SET_DUMPABLE, dumpable, 0, 0, 0)) _exit(1);
+        if (itself && signal == SIGSEGV) *(volatile int *)8 = 1;
+        if (itself) abort();
+        if (write(ready[1], "r", 1) != 1) _exit(1);
+        for (;;) pause();
+    }
+    close(ready[1]);
+    char byte;
+    int ready_to_die = pid > 0 && (itself || read(ready[0], &byte, 1) == 1);
+    close(ready[0]);
+    if (pid > 0 && !itself) kill(pid, ready_to_die ? signal : SIGKILL);
+    int status = -1;
+    if (pid > 0 && waitpid(pid, &status, 0) != pid) status = -1;
+    remove_cores();
+    return ready_to_die ? status : -1;
+}
+
+static int killed_with_core(int status, int signal, int core) {
+    int ok = status != -1 && WIFSIGNALED(status) && WTERMSIG(status) == signal && !WCOREDUMP(status) == !core;
+    if (!ok) printf("    signal %d, core %d: wait status %#x\n", signal, core, (unsigned)status);
+    return ok;
+}
+
+static void check_core_dumps(void) {
+    // A pipe as the host's core_pattern decides on its own whether a core is dumped.
+    char pattern[256] = {0};
+    if (read_all("/proc/sys/kernel/core_pattern", pattern, sizeof(pattern) - 1) > 0 && pattern[0] == '|') {
+        report("core-dump", 1, "skipped: the host's core_pattern is a pipe");
+        return;
+    }
+    snprintf(core_directory, sizeof(core_directory), "/tmp/smoke-core-XXXXXX");
+    if (!mkdtemp(core_directory)) {
+        report("core-dump", 0, "no directory for core files");
+        return;
+    }
+    static const int dumping[] = {SIGQUIT, SIGILL, SIGTRAP, SIGABRT, SIGBUS, SIGFPE, SIGSEGV, SIGXCPU, SIGXFSZ, SIGSYS};
+    static const int ending[] = {SIGHUP, SIGINT, SIGKILL, SIGUSR1, SIGTERM, SIGALRM};
+    enum { LIMIT = 1024 * 1024 };
+    int ok = 1;
+    for (size_t index = 0; index < sizeof(dumping) / sizeof(dumping[0]); ++index)
+        ok = killed_with_core(core_status(dumping[index], LIMIT, 1, 0), dumping[index], 1) && ok;
+    report("core-dump-signals", ok, "a signal that dumps core reports no core dump");
+    ok = 1;
+    for (size_t index = 0; index < sizeof(ending) / sizeof(ending[0]); ++index)
+        ok = killed_with_core(core_status(ending[index], LIMIT, 1, 0), ending[index], 0) && ok;
+    report("core-dump-other-signals", ok, "a signal that dumps no core reports a core dump");
+    report("core-dump-fault", killed_with_core(core_status(SIGSEGV, LIMIT, 1, 1), SIGSEGV, 1), "a fault dumps no core");
+    report("core-dump-abort", killed_with_core(core_status(SIGABRT, LIMIT, 1, 1), SIGABRT, 1), "abort dumps no core");
+    report("core-dump-no-limit", killed_with_core(core_status(SIGQUIT, 0, 1, 0), SIGQUIT, 0), "RLIMIT_CORE 0 dumps");
+    report("core-dump-small-limit", killed_with_core(core_status(SIGQUIT, 1000, 1, 0), SIGQUIT, 0),
+           "an RLIMIT_CORE below a page dumps");
+    report("core-dump-not-dumpable", killed_with_core(core_status(SIGQUIT, LIMIT, 0, 0), SIGQUIT, 0),
+           "a process that is not dumpable dumps");
+
+    // The limit and the dumpability, as the process reads them back; a fork child keeps both, and
+    // execve keeps the limit and makes the process dumpable again.
+    pid_t pid = fork();
+    if (pid == 0) {
+        struct rlimit core, read_back;
+        if (getrlimit(RLIMIT_CORE, &core) || core.rlim_max < LIMIT) _exit(2);
+        struct rlimit inverted = {2, 1};
+        if (setrlimit(RLIMIT_CORE, &inverted) == 0 || errno != EINVAL) _exit(3);
+        core.rlim_cur = LIMIT;
+        if (setrlimit(RLIMIT_CORE, &core) || getrlimit(RLIMIT_CORE, &read_back) || read_back.rlim_cur != LIMIT ||
+            read_back.rlim_max != core.rlim_max)
+            _exit(4);
+        if (prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) || prctl(PR_GET_DUMPABLE, 0, 0, 0, 0) != 0) _exit(5);
+        if (prctl(PR_SET_DUMPABLE, 2, 0, 0, 0) == 0 || errno != EINVAL) _exit(6);
+        pid_t grandchild = fork();
+        if (grandchild == 0)
+            _exit(prctl(PR_GET_DUMPABLE, 0, 0, 0, 0) == 0 && !getrlimit(RLIMIT_CORE, &read_back) &&
+                          read_back.rlim_cur == LIMIT
+                      ? 0
+                      : 1);
+        if (exit_status(grandchild) != 0) _exit(7);
+        if (chdir(core_directory)) _exit(8);
+        sigset_t quit;
+        sigemptyset(&quit);
+        sigaddset(&quit, SIGQUIT);
+        sigprocmask(SIG_UNBLOCK, &quit, NULL);
+        signal(SIGQUIT, SIG_DFL);
+        char *pause_argv[] = {"smoke", "pause", NULL};
+        execve("/proc/self/exe", pause_argv, environ);
+        _exit(9);
+    }
+    int execed = 0;
+    for (int tries = 0; pid > 0 && tries < 200 && !execed; ++tries) {
+        char cmdline[64], path[64];
+        snprintf(path, sizeof(path), "/proc/%d/cmdline", pid);
+        execed = read_all(path, cmdline, sizeof(cmdline)) == 12 && !memcmp(cmdline, "smoke\0pause\0", 12);
+        if (!execed) sleep_ms(10);
+    }
+    int paused = execed && proc_task_state_becomes(pid, 0, 'S');
+    if (pid > 0) kill(pid, paused ? SIGQUIT : SIGKILL);
+    int status = -1;
+    if (pid > 0 && waitpid(pid, &status, 0) != pid) status = -1;
+    remove_cores();
+    if (!paused && status != -1 && WIFEXITED(status)) printf("    the child exited with %d\n", WEXITSTATUS(status));
+    report("core-dump-limits", paused && killed_with_core(status, SIGQUIT, 1),
+           "the limit and dumpability, across fork and execve");
+    rmdir(core_directory);
+}
+
 int main(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[1], "exit")) return atoi(argv[2]);
     if (argc == 3 && !strcmp(argv[1], "sigchld")) return run_sigchld_race(atoi(argv[2]));
@@ -2885,6 +3148,8 @@ int main(int argc, char **argv) {
     check_threads();
     check_processes();
     check_proc_processes();
+    check_proc_wait_states();
+    check_core_dumps();
     check_events();
     check_locks();
     check_leases();
