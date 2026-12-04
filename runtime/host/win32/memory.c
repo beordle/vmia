@@ -516,7 +516,7 @@ static int open_section(WindowsAllocation *view, const MmSource *source, uint64_
                                            (DWORD)(view->mapped >> 32), (DWORD)view->mapped, NULL);
         return view->section ? 0 : -LINUX_ENOMEM;
     }
-    if (source->object) {
+    if (source->object.kind == KERNEL_OBJECT_TMPFS_NODE) {
         // A memory object's section (a tmpfs file's): a copy of the handle, which fork children
         // inherit; its pages are committed as far as the file reaches (core/host_memory.h).
         HANDLE process = GetCurrentProcess();

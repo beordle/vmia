@@ -245,6 +245,7 @@ typedef struct KernelCloneArgs {
 4. `sys_exit`：处理 robust list（取自 `fixed_native.c:1503-1522`）、写 `clear_child_tid` 并唤醒 futex，然后调用 `host->exit_task`。`sys_exit_group` 调用进程退出。`GuestSyscallResult.exited` 和 `GUEST_EXIT_PROCESS`、`GUEST_EXIT_THREAD` 随之删除。
 5. `sys_set_tid_address`、`sys_set_robust_list`、`sys_get_robust_list` 直接读写 `KernelTask`。
 6. `FUTEX`：`core/futex.c` 已有实现。把平台的包装（`guest_futex.c:62`、`windows/worker.c:622`、`aarch64_worker.c:381`）改为 `core/` 直接调用，平台只提供锁的释放和重取（已有 `KernelBlockHooks`）。
+   **键和两张表（已建，[21-object-scope.md](21-object-scope.md) 4.3）。** futex 按键配对，照 Linux 的 `get_futex_key`：带 `FUTEX_PRIVATE_FLAG`、或字在私有映射上，键是进程内的地址，等待者在进程自己的 `KernelFutexTable` 里（快路径，不查区域表）；不带这个标志且字在共享映射上，键是映射的对象号加偏移（`kernel_futex_key`，对象见 `core/object.h`），等待者在实例共享内存的 `KernelSharedFutexTable` 里，经进程门铃（`core/wake.h`）跨进程唤醒。`KernelFutexTable.shared` 为 NULL 的进程（macOS、Windows ARM64：没有实例共享内存）所有键都是私有的。内核自己的唤醒（`CLONE_CHILD_CLEARTID`、robust 链、PI 的 `KernelFutexWords`）按不带标志的键（`kernel_futex_wake_word`）。Linux worker 的 futex 仍是宿主的。
 7. `ARCH_PRCTL`（x86-64，`windows/worker.c:575`）：`ARCH_SET_FS`、`ARCH_GET_FS` 的参数处理移到 `core/`，新增宿主原语设置和读取线程的 FS 基址。
 8. 删除后端里对 `clone`、`exit`、`set_tid_address`、`gettid`、robust list 的拦截。
 

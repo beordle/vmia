@@ -51,6 +51,8 @@ int kernel_local_instance_init(KernelLocalInstance *local, KernelInstanceShared 
         kernel_lease_format(&shared->leases);
         kernel_tmpfs_store_format(&shared->tmpfs);
         guest_host_cpu_probe(&shared->host_cpu);
+        kernel_object_table_format(&shared->objects);
+        memset(&shared->futexes, 0, sizeof(shared->futexes));
     } else if (kernel_ptable_check(&shared->processes) || kernel_channel_check(&shared->channels) ||
                kernel_unix_check(&shared->unix_sockets) || kernel_tmpfs_store_check(&shared->tmpfs)) {
         return -LINUX_EINVAL;
@@ -61,7 +63,7 @@ int kernel_local_instance_init(KernelLocalInstance *local, KernelInstanceShared 
                      .channels = &local->channels, .mounts = &shared->mounts, .fuse = &shared->fuse,
                      .unix_sockets = &local->unix_sockets, .wake = &local->wake, .keepers = &shared->keepers,
                      .leases = &shared->leases, .dcache = &shared->dcache,
-                     .tmpfs = &shared->tmpfs},
+                     .tmpfs = &shared->tmpfs, .objects = &local->objects, .futexes = &local->futexes},
         .shared = shared,
         .dns_map = {.apply = local_dns_map}};
     kernel_ptable_attach(&local->processes, &shared->processes, host, context);
@@ -70,6 +72,8 @@ int kernel_local_instance_init(KernelLocalInstance *local, KernelInstanceShared 
     kernel_unix_attach(&local->unix_sockets, &shared->unix_sockets, &shared->unix_data, &local->processes, &local->wake);
     local->unix_sockets.release_hold = release_hold;
     local->unix_sockets.context = &local->instance;
+    kernel_objects_attach(&local->objects, &shared->objects, &local->processes);
+    kernel_futex_shared_attach(&local->futexes, &shared->futexes, &local->processes, &local->wake);
     return 0;
 }
 
@@ -163,6 +167,8 @@ void kernel_instance_process_gone(Instance *instance, int64_t host, int status, 
     kernel_lease_process_gone(instance->leases, instance->processes, pid);
     kernel_fuse_process_gone(instance, pid);
     if (instance->unix_sockets) kernel_unix_process_gone(instance->unix_sockets, pid);
+    kernel_futex_shared_process_gone(instance->futexes, pid);
+    kernel_objects_process_gone(instance->objects, pid);
     if (instance->wake) kernel_wake_process_gone(instance->wake->area, pid);
 }
 

@@ -171,8 +171,8 @@ int windows_image_exec_build(const WindowsLoader *loader, KernelProgram *program
                              WindowsImage *candidate, GuestAddress *entry, GuestAddress *sp) {
     const GuestMemory *memory = &current->memory;
     *candidate = (WindowsImage){.memory = {
-        .page_size = memory->page_size, .stack = memory->stack, .fixed_start = memory->fixed_start,
-        .fixed_end = memory->fixed_end, .fixed_backing = memory->fixed_backing,
+        .objects = memory->objects, .page_size = memory->page_size, .stack = memory->stack,
+        .fixed_start = memory->fixed_start, .fixed_end = memory->fixed_end, .fixed_backing = memory->fixed_backing,
     }};
     unsigned char *stack = calloc(1, (size_t)memory->stack.size);
     int error = stack ? windows_image_build(loader, program, candidate, stack, entry, sp) : -LINUX_ENOMEM;
@@ -213,8 +213,8 @@ int windows_image_exec_overlaps(const KernelProgram *program, const WindowsImage
 void windows_image_exec_clear(WindowsImage *image) {
     const GuestMemory *memory = &image->memory;
     WindowsImage cleared = {.memory = {
-        .page_size = memory->page_size, .stack = memory->stack, .fixed_start = memory->fixed_start,
-        .fixed_end = memory->fixed_end, .fixed_backing = memory->fixed_backing,
+        .objects = memory->objects, .page_size = memory->page_size, .stack = memory->stack,
+        .fixed_start = memory->fixed_start, .fixed_end = memory->fixed_end, .fixed_backing = memory->fixed_backing,
     }};
     windows_image_release(image);
     *image = cleared;
@@ -239,6 +239,7 @@ void windows_image_release(WindowsImage *image) {
         free_image_pages(elf->placed ? elf->placed : elf->base, elf->size, elf->placed != NULL);
         elf_plan_destroy(&elf->segments);
     }
+    kernel_objects_forget(&image->memory);
     free(image->memory.regions);
 }
 
@@ -385,8 +386,10 @@ static int64_t map_shared_file(WindowsImage *image, GuestFdTable *files, int fd,
         if ((open_flags & KOPEN_ACCMODE) == KOPEN_WRONLY) return -LINUX_EACCES;
         uint64_t end = args[5] > UINT64_MAX - args[1] ? UINT64_MAX : args[5] + args[1];
         MmSource object = {.writable = (open_flags & KOPEN_ACCMODE) == KOPEN_RDWR};
-        int error = file->ops->memory_object(file->metadata, end, &object.host_file, &object.length, &object.object);
+        uint64_t identity;
+        int error = file->ops->memory_object(file->metadata, end, &object.host_file, &object.length, &identity);
         if (error) return error;
+        object.object = kernel_object_tmpfs_key(identity);
         return windows_mmap_file(&image->memory, &image->allocations, args, &object);
     }
     // The host file behind the open file: itself, or a FUSE passthrough open's backing file.
@@ -399,8 +402,8 @@ static int64_t map_shared_file(WindowsImage *image, GuestFdTable *files, int fd,
         return -LINUX_ENODEV;
     // As Linux: the file must be open for reading, and for writing too to be written through.
     if ((flags & KOPEN_ACCMODE) == KOPEN_WRONLY) return -LINUX_EACCES;
-    MmSource source = {.host_file = (int64_t)(uintptr_t)handle,
-                       .writable = (flags & KOPEN_ACCMODE) == KOPEN_RDWR};
+    MmSource source = {.host_file = (int64_t)(uintptr_t)handle, .writable = (flags & KOPEN_ACCMODE) == KOPEN_RDWR,
+                       .object = kernel_object_host_file_key(&status)};
     return windows_mmap_file(&image->memory, &image->allocations, args, &source);
 }
 

@@ -89,7 +89,7 @@ void windows_thread_clear_tid(WindowsGuestThread *thread, KernelFutexTable *fute
         guest_memory_prefix(memory, (GuestAddress){address}, sizeof(uint32_t), GUEST_WRITE) != sizeof(uint32_t))
         return;
     __atomic_store_n((uint32_t *)guest_memory_data(memory, address), 0, __ATOMIC_RELEASE);
-    kernel_futex_wake(futex, address, 1, 0, UINT32_MAX);
+    kernel_futex_wake_word(futex, memory, address, 1);
 }
 
 void windows_threads_set_kick(void (*kick)(WindowsGuestThread *thread)) { registry.kick = kick; }
