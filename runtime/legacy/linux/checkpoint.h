@@ -22,5 +22,7 @@ int linux_checkpoint_save(const char *path, GuestMachine machine, const LinuxBun
 int linux_checkpoint_load(const char *path, GuestMachine machine, const LinuxBundleIdentity *bundle,
                           size_t page, bool eager, uintptr_t *arena, LinuxMemory *memory,
                           LinuxCheckpointState *state);
+bool linux_checkpoint_can_map(int fd);
+int linux_checkpoint_restore_region(int fd, uint64_t offset, GuestRegion region, bool lazy, LinuxMemory *memory);
 
 #endif

@@ -81,7 +81,8 @@ int main(int argc, char **argv) {
              "       vmia checkpoint OUTPUT -- COMMAND [ARG...]\n"
              "       vmia checkpoint --session OUTPUT -- COMMAND [ARG...]\n"
              "         Send SIGUSR2 to the checkpoint supervisor to save the running session.\n"
-             "       vmia restore [--eager|--session] CHECKPOINT");
+             "       vmia restore [--session] [--eager] CHECKPOINT\n"
+             "       vmia restore --session s3://BUCKET/KEY  (VMIA_S3_ENDPOINT)");
         return 0;
     }
     char *shell[] = {"/bin/sh", isatty(STDIN_FILENO) ? "-i" : NULL, NULL};
@@ -95,12 +96,22 @@ int main(int argc, char **argv) {
         return 2;
     }
     if (!strcmp(argv[1], "restore")) {
-        if (argc == 4 && !strcmp(argv[2], "--session"))
-            return launch(NULL, (LinuxLaunch){.restore_input = argv[3], .session = true});
-        if (argc == 3) return launch(NULL, (LinuxLaunch){.restore_input = argv[2]});
-        if (argc == 4 && !strcmp(argv[2], "--eager"))
-            return launch(NULL, (LinuxLaunch){.restore_input = argv[3], .eager_restore = true});
-        fputs("Usage: vmia restore [--eager|--session] CHECKPOINT\n", stderr);
+        LinuxLaunch mode = {0};
+        int index = 2;
+        for (; index < argc - 1; ++index) {
+            if (!strcmp(argv[index], "--session") && !mode.session) mode.session = true;
+            else if (!strcmp(argv[index], "--eager") && !mode.eager_restore) mode.eager_restore = true;
+            else break;
+        }
+        if (index == argc - 1) {
+            mode.restore_input = argv[index];
+            if (!strncmp(mode.restore_input, "s3://", 5) && (!mode.session || mode.eager_restore)) {
+                fputs("vmia: S3 restore requires --session and uses on-demand paging\n", stderr);
+                return 2;
+            }
+            return launch(NULL, mode);
+        }
+        fputs("Usage: vmia restore [--session] [--eager] CHECKPOINT\n", stderr);
         return 2;
     }
     if (strcmp(argv[1], "shell")) {

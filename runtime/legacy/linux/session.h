@@ -59,6 +59,7 @@ typedef struct {
     pthread_cond_t changed;
     SessionCheckpoint core;
     _Atomic uint64_t next_description;
+    _Atomic int page_error;
     LinuxSessionHeader header;
     int32_t host_pid[LINUX_SESSION_WORKERS];
     LinuxSessionWaitSlot slots[LINUX_SESSION_WORKERS][LINUX_SESSION_THREADS];

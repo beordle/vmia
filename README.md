@@ -124,9 +124,21 @@ supervisor=$!
 kill -USR2 "$supervisor"
 wait "$supervisor"
 ./vmia restore --session session.snapshot
+./vmia restore --session --eager session.snapshot
 ```
 
-The session format supports private anonymous memory, shared memfd mappings, internal pipes, verified read-only files in the persistent layer and explicitly rebound standard streams. Pending internal pipe reads and futex waits are rebuilt before guest execution, including futex bitsets and absolute deadlines within the same host boot. Other blocking syscalls need to finish before the freeze deadline. Session restore loads memory eagerly and also reads version 1 snapshots. [Linux session checkpoint regression](tests/legacy/elf-runtime/README.md#linux-本地会话快照)
+The session format supports private anonymous memory, shared memfd mappings, internal pipes, verified read-only files in the persistent layer and explicitly rebound standard streams. Version 3 faults private pages in from the local snapshot by default. Keep the snapshot contents unchanged while workers use its mappings. Each shared memfd is copied once into a backing object before guest execution. Pending internal pipe reads and futex waits are rebuilt before guest execution, including futex bitsets and absolute deadlines within the same host boot. Other blocking syscalls need to finish before the freeze deadline. Version 1 and 2 snapshots, snapshots on noexec mounts, and restores with the eager option copy all private pages before resuming. [Linux session checkpoint regression and benchmark](tests/legacy/elf-runtime/README.md#linux-本地会话快照)
+
+### Restore a session from a local S3 server
+
+Build the Linux template with `VMIA_S3=1` and static libcurl with SigV4 support. Save a version 3 session snapshot with the bundled executable and upload the file to a local S3-compatible server. Set `VMIA_S3_ENDPOINT`, `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` for the host process. The signing region defaults to `us-east-1`; `AWS_REGION`, `AWS_DEFAULT_REGION` and `AWS_SESSION_TOKEN` are supported.
+
+```sh
+VMIA_S3=1 sh runtime/legacy/linux/build.sh work/vmia-template
+VMIA_S3_ENDPOINT=http://127.0.0.1:9000 ./vmia restore --session s3://bucket/session.snapshot
+```
+
+Use the original bundled executable and `VMIA_HOME` on the same Linux host. The host pager needs a userfaultfd that handles kernel-originated faults, such as access to `/dev/userfaultfd`. Restore reads the object metadata and recreates shared resources before releasing workers. Private pages come from Range requests as they fault. Each Range is conditional on the object's original ETag. A failed page fetch stops the restored worker group.
 
 ### Local single-thread checkpoint
 
