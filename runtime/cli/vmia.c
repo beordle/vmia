@@ -2,6 +2,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <signal.h>
+#include <spawn.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -11,6 +13,8 @@
 #include <unistd.h>
 
 #include "cli.h"
+
+extern char **environ;
 
 void die(const char *fmt, ...) {
     va_list ap;
@@ -71,6 +75,69 @@ int run_wait(char *const argv[], int quiet) {
     while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
     if (WIFEXITED(status)) return WEXITSTATUS(status);
     if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
+    return 125;
+}
+
+static volatile sig_atomic_t worker_group;
+
+static void relay_worker_signal(int signo) {
+    int saved_errno = errno;
+    if (worker_group > 1) kill(-worker_group, signo);
+    errno = saved_errno;
+}
+
+int run_wait_scoped(char *const argv[]) {
+    static const int relayed[] = {SIGHUP, SIGINT, SIGTERM};
+    sigset_t signals, old_mask;
+    sigemptyset(&signals);
+    for (size_t i = 0; i < sizeof(relayed) / sizeof(*relayed); ++i) sigaddset(&signals, relayed[i]);
+    if (sigprocmask(SIG_BLOCK, &signals, &old_mask)) return 125;
+
+    pid_t child;
+    posix_spawnattr_t attributes;
+    int error = posix_spawnattr_init(&attributes);
+    if (!error) {
+        error = posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETSID | POSIX_SPAWN_SETSIGMASK);
+        if (!error) error = posix_spawnattr_setsigmask(&attributes, &old_mask);
+        if (!error) error = posix_spawnp(&child, argv[0], NULL, &attributes, argv, environ);
+        posix_spawnattr_destroy(&attributes);
+    }
+    if (error) {
+        sigprocmask(SIG_SETMASK, &old_mask, NULL);
+        fprintf(stderr, "vmia: cannot start %s: %s\n", argv[0], strerror(error));
+        return error == ENOENT ? 127 : 125;
+    }
+
+    struct sigaction action = {.sa_handler = relay_worker_signal};
+    sigemptyset(&action.sa_mask);
+    struct sigaction previous[sizeof(relayed) / sizeof(*relayed)];
+    worker_group = child;
+    for (size_t i = 0; i < sizeof(relayed) / sizeof(*relayed); ++i)
+        sigaction(relayed[i], &action, &previous[i]);
+    sigprocmask(SIG_SETMASK, &old_mask, NULL);
+
+    // Keep the leader's PID reserved until we've stopped its remaining workers.
+    siginfo_t status;
+    int waited;
+    do {
+        waited = waitid(P_PID, child, &status, WEXITED | WNOWAIT);
+    } while (waited < 0 && errno == EINTR);
+
+    sigprocmask(SIG_BLOCK, &signals, NULL);
+    if (!waited) kill(-child, SIGKILL);
+    worker_group = 0;
+    for (size_t i = 0; i < sizeof(relayed) / sizeof(*relayed); ++i)
+        sigaction(relayed[i], &previous[i], NULL);
+    sigprocmask(SIG_SETMASK, &old_mask, NULL);
+
+    int native_status;
+    pid_t reaped;
+    do {
+        reaped = waitpid(child, &native_status, 0);
+    } while (reaped < 0 && errno == EINTR);
+    if (reaped != child) return 125;
+    if (WIFEXITED(native_status)) return WEXITSTATUS(native_status);
+    if (WIFSIGNALED(native_status)) return 128 + WTERMSIG(native_status);
     return 125;
 }
 

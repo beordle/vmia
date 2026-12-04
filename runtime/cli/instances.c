@@ -338,7 +338,10 @@ static int run_macos_x64(const char *rootfs, int cmdc, char **cmdv, int envc, ch
     args[count++] = layer;
     for (size_t i = 0; guest[i]; ++i) args[count++] = guest[i];
     args[count] = NULL;
-    int status = tty && isatty(STDIN_FILENO) ? run_wait_pty(args) : run_wait(args, 0);
+    int status;
+    if (tty && isatty(STDIN_FILENO)) status = run_wait_pty(args);
+    else if (interactive) status = run_wait(args, 0);
+    else status = run_wait_scoped(args);
     removefile(stage, NULL, REMOVEFILE_RECURSIVE);
     return status;
 }
