@@ -291,6 +291,10 @@ uintptr_t vmia_egress_open(const struct sockaddr *destination, size_t size, unsi
                 !SetHandleInformation((HANDLE)handle, HANDLE_FLAG_INHERIT, 0);
 #else
     int error = fcntl(handle, F_SETFD, FD_CLOEXEC) || fcntl(handle, F_SETFL, O_NONBLOCK);
+#ifdef SO_NOSIGPIPE
+    int enabled = 1;
+    if (!error) error = setsockopt(handle, SOL_SOCKET, SO_NOSIGPIPE, &enabled, sizeof(enabled));
+#endif
 #endif
     if (!error) {
         VmiaEgressDial dial = {0};
