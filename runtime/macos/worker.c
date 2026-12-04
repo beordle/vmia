@@ -1,6 +1,6 @@
 // The macOS worker: one guest process in the App Sandbox. Every guest instruction runs through the
-// shadow engine (fixed_native.c, with the translator in arch/aarch64/); the kernel layer is
-// darwin_guest.c over core/.
+// shadow engine (engine/shadow/aarch64.c, hosted by fixed_native.c, with the translator in
+// arch/aarch64/); the kernel layer is darwin_guest.c over core/.
 #include "darwin_guest.h"
 #include "fixed_native.h"
 #include "process.h"

@@ -678,7 +678,7 @@ static void protect_pages(GuestRegion region, int writable) {
 // Shared code is about to be translated: write-protects every writable shared mapping, unless
 // that is done already. 0, or -1 without memory for the list.
 //
-// Mirror: macos/fixed_native.c arm_shared_locked; the same scheme on the aarch64 engine.
+// Mirror: engine/shadow/aarch64.c arm_shared_locked; the same scheme on the aarch64 engine.
 static int arm_shared_locked(void) {
     if (engine.shared_state == SHARED_ARMED) return 0;
     const GuestMemory *memory = engine.host.memory;
