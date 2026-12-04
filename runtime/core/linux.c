@@ -1722,6 +1722,24 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task, const GuestHost *hos
 
 typedef GuestSyscallResult (*Dispatch)(KernelTask *task, const GuestHost *host, const GuestSyscall *call);
 
+// A transfer on a descriptor that found it not ready (EAGAIN, or a connect under way): the file's
+// readiness ended, which epoll's edge-triggered watches of host files count on
+// (guest_file_note_drained).
+static void note_drained(const GuestHost *host, GuestMachine machine, const GuestSyscall *call) {
+    static const char *const reading[] = {"read", "readv", "recvfrom", "recvmsg", "recvmmsg", "accept", "accept4"};
+    static const char *const writing[] = {"write", "writev", "sendto", "sendmsg", "sendmmsg", "connect"};
+    if (!host->files) return;
+    const char *name = linux_syscall_name(machine, call->number, NULL);
+    int direction = -1;
+    for (size_t i = 0; direction < 0 && i < sizeof(reading) / sizeof(reading[0]); ++i)
+        if (!strcmp(name, reading[i])) direction = 0;
+    for (size_t i = 0; direction < 0 && i < sizeof(writing) / sizeof(writing[0]); ++i)
+        if (!strcmp(name, writing[i])) direction = 1;
+    if (direction < 0) return;
+    GuestFileDescription *file = guest_fd_file(host->files, (int)(uint32_t)call->args[0]);
+    if (file) guest_file_note_drained(file, direction);
+}
+
 // Runs a system call under the locks its entry in core/syscall_table.c names, and returns with
 // them held: the host ends the call (kernel_syscall_exit) and then lets go of them
 // (kernel_lock_release). A number the table does not list fails with ENOSYS under no lock. A
@@ -1740,6 +1758,7 @@ static GuestSyscallResult run_syscall(KernelTask *task, const GuestHost *host, c
     GuestSyscallResult result = task->exiting ? (GuestSyscallResult){0} : dispatch(task, host, call);
     if (task->exiting && result.exited != GUEST_EXIT_PROCESS)
         result = (GuestSyscallResult){.value = 0, .exited = GUEST_EXIT_THREAD};
+    if (result.value == -LINUX_EAGAIN || result.value == -LINUX_EINPROGRESS) note_drained(host, machine, call);
     // exit_group: the robust futexes of all its threads go before the host ends them together.
     if (result.exited == GUEST_EXIT_PROCESS) kernel_process_robust_exit(process);
     return result;

@@ -12,6 +12,7 @@ struct GuestFileDescription {
     void (*on_destroy)(const GuestFileDescription *file);
     unsigned references;
     GuestFileAsync async;
+    uint32_t drained[2]; // guest_file_note_drained, for reading and for writing
 };
 
 static inline int in_range(int fd) {
@@ -75,6 +76,14 @@ const GuestFdResource *guest_file_resource(const GuestFileDescription *file) {
 }
 
 GuestFileAsync *guest_file_async(GuestFileDescription *file) { return &file->async; }
+
+void guest_file_note_drained(GuestFileDescription *file, int writing) {
+    __atomic_fetch_add(&file->drained[writing != 0], 1, __ATOMIC_RELEASE);
+}
+
+uint32_t guest_file_drained(const GuestFileDescription *file, int writing) {
+    return __atomic_load_n(&file->drained[writing != 0], __ATOMIC_ACQUIRE);
+}
 
 const GuestFdResource *guest_fd_get(const GuestFdTable *table, int fd) {
     return guest_file_resource(guest_fd_file(table, fd));

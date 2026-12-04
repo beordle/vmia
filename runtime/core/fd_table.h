@@ -170,6 +170,11 @@ GuestFileDescription *guest_fd_acquire(const GuestFdTable *table, int fd);
 const GuestFdResource *guest_file_resource(const GuestFileDescription *file);
 // Its signal-driven I/O state, zero at first. Under the process's FD lock.
 GuestFileAsync *guest_file_async(GuestFileDescription *file);
+// A read (`writing` 0) or write of the file that found it not ready (EAGAIN): the end of a
+// readiness that epoll's edge-triggered watches of a host file cannot see in the host's level
+// readiness (core/epoll.c). guest_file_drained counts them. Atomic: under no lock.
+void guest_file_note_drained(GuestFileDescription *file, int writing);
+uint32_t guest_file_drained(const GuestFileDescription *file, int writing);
 // An open file that is in no descriptor yet, with one reference; takes over `resource` even on
 // failure (NULL).
 GuestFileDescription *guest_file_create(GuestFdTable *table, GuestFdResource resource);
