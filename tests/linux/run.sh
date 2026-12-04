@@ -380,6 +380,63 @@ expect "shadow-overlay-layers" 0 sh -c 'cd "$1" && test "$(cat lower/etc/issue)"
     test -f lower/opt/deep/f && test -f upper/usr/lib/f && test -f upper/opt/deep/new && test -e upper/opt/.wh.g' \
     sh "$layers"
 
+# An immutable root (ELFRUN_ROOT_CACHE=immutable, core/fs/indexfs.h): the same lower layer with
+# links and a FIFO, read-only, its names and stats from memory. Every entry looks as it does without
+# the index; below an overlay the overlay's checks pass; and a file the host changes all the same
+# no longer opens (ESTALE).
+immutable=$out/immutable-shadow
+rm -rf "$immutable"
+mkdir -p "$immutable/upper"
+"$out/smoke" overlay-lower "$immutable/lower"
+cp "$out/smoke" "$immutable/lower/bin/smoke"
+ln -s ls "$immutable/lower/bin/sh"
+ln -s /usr/lib "$immutable/lower/etc/lib"
+ln -s missing "$immutable/lower/etc/dangling"
+mkfifo "$immutable/lower/etc/fifo"
+expect "shadow-immutable" 0 env ELFRUN_ROOT=$immutable/lower ELFRUN_ROOT_CACHE=immutable "$worker" /bin/smoke immutable
+expect_line "shadow-immutable" stdout PASSED
+# The walk compares every entry's lstat, link target, stat through it and listing (smoke statwalk)
+# with the index and without it (trust), on this tree and on a copy of the test rootfs.
+roots=layer
+if [ -n "${ELFRUN_TEST_ROOTFS:-}" ] && selected shadow-immutable-walk-rootfs; then
+    rm -rf "$immutable/rootfs"
+    cp -a "$ELFRUN_TEST_ROOTFS" "$immutable/rootfs"
+    cp "$out/smoke" "$immutable/rootfs/bin/smoke"
+    roots="layer rootfs"
+fi
+for tag in $roots; do
+    root=$immutable/lower
+    [ "$tag" = rootfs ] && root=$immutable/rootfs
+    for cache in immutable trust; do
+        expect "shadow-immutable-walk-$tag-$cache" 0 env ELFRUN_ROOT=$root ELFRUN_ROOT_CACHE=$cache "$worker" \
+            /bin/smoke statwalk /
+    done
+    expect "shadow-immutable-walk-$tag" 0 cmp "$out/shadow-immutable-walk-$tag-immutable.out" \
+        "$out/shadow-immutable-walk-$tag-trust.out"
+done
+rm -rf "$immutable/rootfs"
+rm -rf "$immutable/overlay-lower"
+"$out/smoke" overlay-lower "$immutable/overlay-lower"
+cp "$out/smoke" "$immutable/overlay-lower/bin/smoke"
+expect "shadow-immutable-overlay" 0 env ELFRUN_ROOT=$immutable/overlay-lower ELFRUN_ROOT_CACHE=immutable \
+    ELFRUN_ROOT_UPPER=$immutable/upper "$worker" /bin/smoke overlay
+expect_line "shadow-immutable-overlay" stdout PASSED
+if selected "shadow-immutable-changed"; then
+    rm -rf "$immutable/upper"
+    mkdir -p "$immutable/upper"
+    (for _ in $(seq 1000); do
+        if [ -e "$immutable/upper/ready" ]; then echo changed >>"$immutable/lower/etc/issue"; break; fi
+        sleep 0.01
+    done) &
+    changer=$!
+    expect "shadow-immutable-changed" 0 env ELFRUN_ROOT=$immutable/lower ELFRUN_ROOT_CACHE=immutable \
+        ELFRUN_ROOT_UPPER=$immutable/upper "$worker" /bin/smoke immutable-changed
+    expect_line "shadow-immutable-changed" stdout PASSED
+    expect_line "shadow-immutable-changed" stderr \
+        'vmia: /etc/issue changed in a layer declared immutable; refusing it (ESTALE)'
+    wait "$changer" || true
+fi
+
 # Credentials (runtime/refactor/15-credentials.md). The expectations are Linux's: as root, the host
 # kernel checks them first.
 # The checks switch to other users, who must be able to reach their directories: where a directory

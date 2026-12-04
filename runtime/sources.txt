@@ -55,6 +55,7 @@ core/fs/devfs.c
 core/fs/sysfs.c
 core/fs/tmpfs.c
 core/fs/imagefs.c
+core/fs/indexfs.c
 core/fs/fuse/conn.c
 core/fs/fuse/dev.c
 core/fs/fuse/fusefs.c

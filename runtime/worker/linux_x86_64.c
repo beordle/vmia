@@ -37,7 +37,10 @@
 // `trust` (the default for ELFRUN_ROOT and ELFRUN_ROOT_UPPER: the instance owns them, and nothing
 // outside it changes them while it runs), `revalidate` (each name the cache knows is checked
 // against the host, by device, inode and change time; the default for the host's own root and
-// /dev), or `none`.
+// /dev), `none`, or `immutable`: nothing changes ELFRUN_ROOT while the instance runs, the instance
+// included, so its names, stats and link targets are kept in core (core/fs/indexfs.h) and asked
+// of the host once per directory. The root is then read-only, or the lower layer of the
+// ELFRUN_ROOT_UPPER overlay, whose upper layer stays `trust`.
 //
 // The Linux host is for development and verification, not a product: there is no launcher and
 // no sandbox beyond the root directory (refactor/06-hosts.md). Open files are host files
@@ -88,6 +91,7 @@
 #include "../core/epoll.h"
 #include "../core/errno_map.h"
 #include "../core/fasync.h"
+#include "../core/fs/indexfs.h"
 #include "../core/fs/overlayfs.h"
 #include "../core/futex.h"
 #include "../core/guest.h"
@@ -183,6 +187,7 @@ static struct {
     KernelLocalInstance instance; // its process table is in memory every worker of the instance maps
     KernelEgressConfig egress; // where guest network traffic goes (instance.instance.egress)
     DirFs root;    // the guest's root file system; with ELFRUN_ROOT_UPPER, its lower layer
+    KernelIndexFs root_index; // ELFRUN_ROOT_CACHE=immutable: what the guest sees of `root`
     DirFs upper;   // ELFRUN_ROOT_UPPER, the overlay's upper layer
     KernelOverlayFs overlay;
     DirFs devices; // the host's /dev, below the kernel's devices
@@ -1099,7 +1104,8 @@ static int root_cache_policy(int confined) {
     if (!strcmp(value, "trust")) return KERNEL_FS_CACHE_TRUST;
     if (!strcmp(value, "revalidate")) return KERNEL_FS_CACHE_REVALIDATE;
     if (!strcmp(value, "none")) return KERNEL_FS_CACHE_NONE;
-    fail("ELFRUN_ROOT_CACHE must be trust, revalidate or none");
+    if (!strcmp(value, "immutable")) return KERNEL_FS_CACHE_IMMUTABLE;
+    fail("ELFRUN_ROOT_CACHE must be trust, revalidate, none or immutable");
     return KERNEL_FS_CACHE_NONE;
 }
 
@@ -1110,18 +1116,26 @@ static void mount_file_systems(void) {
     if (!root || !*root) root = "/";
     if (dir_fs_init(&worker.root, root, &kernel_block_hooks)) fail("cannot open the root directory (ELFRUN_ROOT)");
     worker.root.cache = root_cache_policy(worker.root.confined);
+    KernelFsLayer lower = {&dir_fs_ops, &worker.root, dir_fs_root(&worker.root)};
+    unsigned flags = 0;
+    if (worker.root.cache == KERNEL_FS_CACHE_IMMUTABLE) {
+        if (kernel_indexfs_init_layer(&worker.root_index, lower)) fail("cannot index the root directory (ELFRUN_ROOT)");
+        lower = (KernelFsLayer){&kernel_indexfs_ops, &worker.root_index, kernel_indexfs_root(&worker.root_index)};
+        flags = KERNEL_MOUNT_READ_ONLY;
+    }
     const char *upper = getenv("ELFRUN_ROOT_UPPER");
     if (upper && *upper) {
         if (dir_fs_init(&worker.upper, upper, &kernel_block_hooks))
             fail("cannot open the upper directory (ELFRUN_ROOT_UPPER)");
+        // The instance changes its upper layer: an immutable root's is the instance's own.
         worker.upper.cache = root_cache_policy(worker.upper.confined);
-        KernelFsLayer lower = {&dir_fs_ops, &worker.root, dir_fs_root(&worker.root)};
+        if (worker.upper.cache == KERNEL_FS_CACHE_IMMUTABLE) worker.upper.cache = KERNEL_FS_CACHE_TRUST;
         KernelFsLayer changes = {&dir_fs_ops, &worker.upper, dir_fs_root(&worker.upper)};
         if (kernel_overlayfs_init(&worker.overlay, changes, &lower, 1) ||
             !kernel_files_mount(files, "/", &kernel_overlayfs_ops, &worker.overlay,
                                 kernel_overlayfs_root(&worker.overlay), 0))
             fail("cannot mount the root overlay (ELFRUN_ROOT_UPPER)");
-    } else if (!kernel_files_mount(files, "/", &dir_fs_ops, &worker.root, dir_fs_root(&worker.root), 0)) {
+    } else if (!kernel_files_mount(files, "/", lower.ops, lower.fs, lower.root, flags)) {
         fail("cannot mount the root directory (ELFRUN_ROOT)");
     }
     kernel_builtin_init(&worker.vfs, GUEST_X86_64,

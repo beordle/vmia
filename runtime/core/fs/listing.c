@@ -67,3 +67,40 @@ void kernel_listing_release(KernelListing *listing) {
     free(listing->batch);
     *listing = (KernelListing){0};
 }
+
+int kernel_fs_list_open(const GuestFdResource *directory,
+                        int (*each)(void *context, const char *name, uint64_t ino, uint8_t type), void *context) {
+    if (!directory->ops || !directory->ops->getdents) return -LINUX_ENOTDIR;
+    unsigned char *buffer = malloc(KERNEL_LISTING_BATCH);
+    if (!buffer) return -LINUX_ENOMEM;
+    int error = 0;
+    while (!error) {
+        int64_t length = directory->ops->getdents(directory->metadata, buffer, KERNEL_LISTING_BATCH);
+        if (length <= 0) {
+            error = (int)length;
+            break;
+        }
+        for (int64_t offset = 0; !error && offset < length;) {
+            const unsigned char *record = buffer + offset;
+            uint64_t ino;
+            uint16_t size = record_length(record);
+            memcpy(&ino, record, sizeof(ino));
+            const char *name = (const char *)record + RECORD_HEADER;
+            offset += size;
+            if (size <= RECORD_HEADER || offset > length) error = -LINUX_EIO;
+            else if (strcmp(name, ".") && strcmp(name, "..")) error = each(context, name, ino, record[18]);
+        }
+    }
+    free(buffer);
+    return error;
+}
+
+int kernel_fs_list(const KernelFsOps *ops, void *fs, KernelFsNode dir,
+                   int (*each)(void *context, const char *name, uint64_t ino, uint8_t type), void *context) {
+    KernelOpened opened = {0};
+    int error = ops->open(fs, dir, "", KOPEN_RDONLY | KOPEN_DIRECTORY, 0, &opened);
+    if (error) return error;
+    error = kernel_fs_list_open(kernel_opened_resource(&opened), each, context);
+    kernel_opened_release(&opened);
+    return error;
+}

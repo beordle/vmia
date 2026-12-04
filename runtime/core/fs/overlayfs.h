@@ -74,12 +74,6 @@
 
 #include "../fs.h"
 
-typedef struct {
-    const KernelFsOps *ops;
-    void *fs;
-    KernelFsNode root;
-} KernelFsLayer;
-
 enum { KERNEL_OVERLAY_LAYERS_MAX = 8 }; // the upper layer and the lower ones
 
 typedef struct OverlayNode OverlayNode; // a directory: its node in each layer (overlayfs.c)

@@ -168,27 +168,49 @@ static int walk_lazily(const DirFs *fs, KernelFsNode dir, const char *path, int 
 // above the start fails with EXDEV, and the walk below takes over); no magic links. The rule that
 // makes one call enough: a path a file system is given never crosses a guest mount (core/ finds
 // the mounts on the way first, core/fs.h), so everything below `dir` is this file system's.
+static _Atomic int no_openat2; // this host has none
+
+// openat2 of `path` below `dir`, kept inside the root as the walk below keeps it.
+static int open_beneath(const DirFs *fs, int dir, const char *path, uint64_t flags, uint64_t mode) {
+    if (no_openat2) return -1;
+    struct {
+        uint64_t flags, mode, resolve;
+    } how = {.flags = flags, .mode = mode,
+             .resolve = (dir == fs->root ? 0x10 /* RESOLVE_IN_ROOT */ : 0x08 /* RESOLVE_BENEATH */) |
+                        0x02 /* RESOLVE_NO_MAGICLINKS */};
+    int fd = (int)syscall(SYS_openat2, dir, path, &how, sizeof(how));
+    if (fd < 0 && errno == ENOSYS) no_openat2 = 1;
+    return fd;
+}
+
 // Returns the directory's descriptor, or -1 when the walk below must do it (any failure: the
 // walk then reports it as it would have).
 static int walk_beneath(const DirFs *fs, int dir, const char *path) {
-    static _Atomic int missing; // no openat2 on this host
     const char *last = strrchr(path, '/');
-    if (missing || !last || last == path) return -1;
+    if (!last || last == path) return -1;
     char prefix[KERNEL_PATH_MAX];
     size_t length = (size_t)(last - path);
     memcpy(prefix, path, length);
     prefix[length] = 0;
-    struct {
-        uint64_t flags, mode, resolve;
-    } how = {.flags = DIRECTORY_FLAGS, .resolve = (dir == fs->root ? 0x10 /* RESOLVE_IN_ROOT */ : 0x08 /* RESOLVE_BENEATH */) |
-                                                  0x02 /* RESOLVE_NO_MAGICLINKS */};
-    int fd = (int)syscall(SYS_openat2, dir, prefix, &how, sizeof(how));
-    if (fd < 0 && errno == ENOSYS) missing = 1;
-    return fd;
+    return open_beneath(fs, dir, prefix, DIRECTORY_FLAGS, 0);
+}
+
+// Opening a path of several components whose last is not followed, in one call: an index of an
+// immutable layer (core/fs/indexfs.h) opens its files by their path from the root. The rule of
+// walk_beneath makes it right; any failure (a link on the way, a missing name) is left to the walk,
+// which reports it as it always does. For a confined root and an existing file only (no O_CREAT).
+// Returns the descriptor or -1.
+static int open_whole(const DirFs *fs, int dir, const char *path, int flags) {
+    return open_beneath(fs, dir, path, (uint64_t)(unsigned)(flags | O_NOFOLLOW), 0);
 }
 #else
 static int walk_beneath(const DirFs *fs, int dir, const char *path) {
     (void)fs, (void)dir, (void)path;
+    return -1;
+}
+
+static int open_whole(const DirFs *fs, int dir, const char *path, int flags) {
+    (void)fs, (void)dir, (void)path, (void)flags;
     return -1;
 }
 #endif
@@ -323,6 +345,13 @@ static int fs_open(void *opaque, KernelFsNode dir, const char *path, uint64_t kf
     int exclusive = (kflags & (KOPEN_CREAT | KOPEN_EXCL)) == (KOPEN_CREAT | KOPEN_EXCL);
     Walk walk;
     int follow = !(kflags & KOPEN_NOFOLLOW) && !exclusive;
+    if (!follow && !(kflags & KOPEN_CREAT) && fs->confined && strchr(path, '/')) {
+        // Opening a FIFO waits for the other end.
+        block_begin(fs);
+        int fd = open_whole(fs, (int)dir.handle, path, flags);
+        block_end(fs);
+        if (fd >= 0) return host_file_open(fd, fs, fs->block, &out->resource);
+    }
     // O_PATH with O_NOFOLLOW opens a link itself instead of failing: that one walks at once.
     int error = walk_lazily(fs, dir, path, follow, !(kflags & KOPEN_PATH), &walk);
     for (int again = 0; !error; again = 1) {

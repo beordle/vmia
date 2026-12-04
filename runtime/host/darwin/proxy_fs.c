@@ -187,7 +187,14 @@ int proxy_fs_mount(ProxyFs fs[ROOTFS_MOUNT_COUNT], int channel, KernelFiles *fil
         fs[mount] = (ProxyFs){.channel = channel, .mount = mount};
         strcpy(fs[mount].prefix, prefixes[mount]);
         unsigned flags = reply.mounts.writable & (1u << mount) ? 0 : KERNEL_MOUNT_READ_ONLY;
-        if (!kernel_files_mount(files, prefixes[mount], &proxy_fs_ops, &fs[mount], ROOT_NODE, flags))
+        KernelFsLayer layer = {&proxy_fs_ops, &fs[mount], ROOT_NODE};
+        if (reply.mounts.immutable & (1u << mount)) {
+            int error = kernel_indexfs_init_layer(&fs[mount].index, layer);
+            if (error) return error;
+            layer = (KernelFsLayer){&kernel_indexfs_ops, &fs[mount].index, kernel_indexfs_root(&fs[mount].index)};
+            flags = KERNEL_MOUNT_READ_ONLY;
+        }
+        if (!kernel_files_mount(files, prefixes[mount], layer.ops, layer.fs, layer.root, flags))
             return -LINUX_ENOMEM;
     }
     return 0;

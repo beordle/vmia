@@ -4,13 +4,16 @@
 //
 //   CASE NS_PER_OP OPS
 //
-//   micro [-b BUDGET_MS] [-d WORK_DIR] [-x HELLO] CASE...
+//   micro [-b BUDGET_MS] [-d WORK_DIR] [-x HELLO] [-t TREE] CASE...
+//   micro -m TREE
 //
 // BUDGET_MS (default 200) is how long the measured loop runs. The count is found by doubling a
 // batch until it takes a tenth of the budget (the doubling is the warmup); the measured loop then
 // runs as many operations as fit the budget at that rate. WORK_DIR (default .) is where the I/O
 // cases make their files; HELLO is the program the exec cases start (hello.c), which they run as
-// "hello -q" so that it prints nothing.
+// "hello -q" so that it prints nothing. TREE (default /bench/tree) is the tree io.walk-image walks,
+// which `micro -m TREE` makes beforehand: the tree io.walk makes for itself, in a root that does
+// not change while the case runs.
 //
 // An "operation" is what the case's table entry says: one system call round trip, one fork and
 // wait, one 1 MiB chunk of a file, one directory entry. The harness reports ns per operation.
@@ -43,6 +46,7 @@ extern char **environ;
 
 static const char *work_dir = ".";
 static const char *hello_path = "hello";
+static const char *tree_path = "/bench/tree";
 
 static uint64_t now_ns(void) {
     struct timespec t;
@@ -371,20 +375,28 @@ static void teardown_small(void) { rmdir(dir_path); }
 enum { WALK_DIRS = 200, WALK_FILES = 10, WALK_ENTRIES = 1 + WALK_DIRS * (1 + WALK_FILES) };
 static uint64_t visited;
 
-static void setup_walk(void) {
-    make_dir("tree");
+// The tree's directories and files below `root`, which exists.
+static void make_tree(const char *root) {
     char name[4300];
     for (int d = 0; d < WALK_DIRS; ++d) {
-        snprintf(name, sizeof(name), "%s/d%d", dir_path, d);
+        snprintf(name, sizeof(name), "%s/d%d", root, d);
         CHECK(mkdir(name, 0700));
         for (int f = 0; f < WALK_FILES; ++f) {
-            snprintf(name, sizeof(name), "%s/d%d/f%d", dir_path, d, f);
+            snprintf(name, sizeof(name), "%s/d%d/f%d", root, d, f);
             int fd = open(name, O_WRONLY | O_CREAT, 0600);
             if (fd < 0) die("open");
             close(fd);
         }
     }
 }
+
+static void setup_walk(void) {
+    make_dir("tree");
+    make_tree(dir_path);
+}
+
+// io.walk-image: the same walk of a tree made beforehand (micro -m), which stays.
+static void setup_walk_image(void) { snprintf(dir_path, sizeof(dir_path), "%s", tree_path); }
 
 static int visit(const char *path, const struct stat *st, int type, struct FTW *ftw) {
     (void)path, (void)st, (void)type, (void)ftw;
@@ -535,6 +547,7 @@ static const Case cases[] = {
     {"io.read", setup_read, run_read, teardown_file, 1},
     {"io.small-files", setup_small, run_small, teardown_small, 1},
     {"io.walk", setup_walk, run_walk, teardown_walk, WALK_ENTRIES},
+    {"io.walk-image", setup_walk_image, run_walk, NULL, WALK_ENTRIES},
     {"net.tcp-connect", setup_connect, run_connect, teardown_connect, 1},
     {"net.tcp-latency", setup_latency, run_latency, teardown_stream_or_latency, 1},
     {"net.tcp-throughput", setup_stream, run_stream, teardown_stream_or_latency, 1},
@@ -565,11 +578,16 @@ static void measure(const Case *c, uint64_t budget_ns) {
 int main(int argc, char **argv) {
     uint64_t budget_ms = 200;
     int option;
-    while ((option = getopt(argc, argv, "b:d:x:")) != -1) {
+    while ((option = getopt(argc, argv, "b:d:x:t:m:")) != -1) {
         switch (option) {
         case 'b': budget_ms = strtoull(optarg, NULL, 10); break;
         case 'd': work_dir = optarg; break;
         case 'x': hello_path = optarg; break;
+        case 't': tree_path = optarg; break;
+        case 'm':
+            if (mkdir(optarg, 0755)) die("mkdir");
+            make_tree(optarg);
+            return 0;
         default: return 2;
         }
     }
