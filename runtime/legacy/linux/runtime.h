@@ -9,9 +9,12 @@ typedef struct {
     uint64_t device, inode, size, mtime_sec, mtime_nsec, ctime_sec, ctime_nsec;
 } LinuxBundleIdentity;
 
+typedef enum { LINUX_PAGER_DEFAULT, LINUX_PAGER_USERFAULTFD } LinuxPager;
+
 typedef struct {
     const char *checkpoint_output, *restore_input;
     LinuxBundleIdentity bundle;
+    LinuxPager pager;
     bool eager_restore;
     bool session;
 } LinuxLaunch;

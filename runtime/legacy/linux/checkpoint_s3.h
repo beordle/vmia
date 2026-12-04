@@ -18,7 +18,7 @@ LinuxS3Ranges *linux_s3_ranges_open(void);
 void linux_s3_ranges_close(LinuxS3Ranges *ranges);
 int linux_s3_ranges_start(LinuxS3Ranges *ranges, unsigned slot, void *buffer, size_t size, uint64_t offset);
 int linux_s3_ranges_progress(LinuxS3Ranges *ranges, unsigned *completed);
-int linux_s3_ranges_wait(LinuxS3Ranges *ranges, int fd);
+int linux_s3_ranges_wait(LinuxS3Ranges *ranges, int fd, int timeout);
 
 int linux_s3_pager_prepare(size_t page, unsigned regions);
 int linux_s3_pager_map(LinuxMemory *memory, GuestRegion region, uint64_t offset);

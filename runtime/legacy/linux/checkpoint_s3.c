@@ -356,9 +356,9 @@ int linux_s3_ranges_progress(LinuxS3Ranges *ranges, unsigned *completed) {
     return 0;
 }
 
-int linux_s3_ranges_wait(LinuxS3Ranges *ranges, int fd) {
+int linux_s3_ranges_wait(LinuxS3Ranges *ranges, int fd, int timeout) {
     struct curl_waitfd fault = {.fd = fd, .events = CURL_WAIT_POLLIN};
-    return curl_multi_poll(ranges->pool, &fault, 1, 1000, NULL) ? -EIO : 0;
+    return curl_multi_poll(ranges->pool, &fault, 1, timeout, NULL) ? -EIO : 0;
 }
 
 void linux_s3_disconnect(void) {
