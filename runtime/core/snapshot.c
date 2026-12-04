@@ -551,9 +551,14 @@ static KernelTmpFs *tmpfs_of_object(const KernelFiles *files, const GuestMemory 
     if (!kernel_object_valid(object) || !memory->objects || kernel_object_key(memory->objects, object, &key) ||
         key.kind != KERNEL_OBJECT_TMPFS_NODE)
         return NULL;
+    return kernel_snapshot_tmpfs_identity(files, key.key[0], ino);
+}
+
+// (core/snapshot.h)
+struct KernelTmpFs *kernel_snapshot_tmpfs_identity(const KernelFiles *files, uint64_t identity, uint64_t *ino) {
     for (unsigned index = 0; index < files->mount_count; ++index) {
         KernelTmpFs *fs = tmpfs_of(files, index);
-        if (fs && !kernel_tmpfs_identity_ino(fs, key.key[0], ino)) return fs;
+        if (fs && !kernel_tmpfs_identity_ino(fs, identity, ino)) return fs;
     }
     return NULL;
 }

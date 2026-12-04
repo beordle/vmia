@@ -21,11 +21,13 @@ static int64_t local_loopback(Instance *instance, KernelLoopbackOperation operat
     return result;
 }
 
-// A broker hold whose file in flight was dropped: the instance's release_handle, as it is when the
-// worker set it.
-static int release_hold(void *context, int64_t hold) {
+// A file in flight that was dropped: a broker hold goes through the instance's release_handle, as
+// it is when the worker set it; an open file description's pin goes.
+static int release_hold(void *context, const KernelUnixRight *right) {
     Instance *instance = context;
-    return instance->release_handle ? instance->release_handle(instance, hold) : -LINUX_EOPNOTSUPP;
+    if (right->kind == KERNEL_UNIX_RIGHT_DESCRIPTION)
+        return instance->objects ? kernel_object_pin(instance->objects, right->description, -1) : 0;
+    return instance->release_handle ? instance->release_handle(instance, right->hold) : -LINUX_EOPNOTSUPP;
 }
 
 // The DNS name table likewise, under a lock word of its own.
@@ -63,7 +65,8 @@ int kernel_local_instance_init(KernelLocalInstance *local, KernelInstanceShared 
                      .channels = &local->channels, .mounts = &shared->mounts, .fuse = &shared->fuse,
                      .unix_sockets = &local->unix_sockets, .wake = &local->wake, .keepers = &shared->keepers,
                      .leases = &shared->leases, .dcache = &shared->dcache,
-                     .tmpfs = &shared->tmpfs, .objects = &local->objects, .futexes = &local->futexes},
+                     .tmpfs = &shared->tmpfs, .objects = &local->objects, .futexes = &local->futexes,
+                     .descriptions = &local->descriptions},
         .shared = shared,
         .dns_map = {.apply = local_dns_map}};
     kernel_ptable_attach(&local->processes, &shared->processes, host, context);
@@ -73,6 +76,7 @@ int kernel_local_instance_init(KernelLocalInstance *local, KernelInstanceShared 
     local->unix_sockets.release_hold = release_hold;
     local->unix_sockets.context = &local->instance;
     kernel_objects_attach(&local->objects, &shared->objects, &local->processes);
+    kernel_descriptions_attach(&local->descriptions, &shared->descriptions, &local->objects);
     kernel_futex_shared_attach(&local->futexes, &shared->futexes, &local->processes, &local->wake);
     return 0;
 }
@@ -82,6 +86,7 @@ void kernel_local_instance_destroy(KernelLocalInstance *local) { kernel_wake_des
 void kernel_local_instance_forked(KernelLocalInstance *local) {
     kernel_wake_forked(&local->wake);
     kernel_unix_forked(&local->unix_sockets);
+    kernel_descriptions_forked(&local->descriptions);
     kernel_dcache_forked();
 }
 

@@ -701,6 +701,7 @@ static const char *mount_file_systems(void) {
 // child adopts its parent's.
 static void open_descriptor_table(void) {
     guest_fd_table_init(&worker.files);
+    worker.files.descriptions = worker.instance.instance.descriptions; // when open_instance came first
     windows_events_init_hooks(&worker.files, kernel_block_hooks);
 }
 
@@ -1011,6 +1012,8 @@ static int open_instance(void *section, const char *broker) {
     worker.process.instance = &worker.instance.instance;
     // Shared mappings are of the instance's objects, and their futexes wait in its table.
     worker.image.memory.objects = worker.instance.instance.objects;
+    // Open file descriptions that fork and SCM_RIGHTS share (core/fd/description.h).
+    worker.files.descriptions = worker.instance.instance.descriptions;
     kernel_futex_share(&worker.futex, worker.instance.instance.futexes);
     kernel_futex_table_words(&worker.futex_words, &worker.futex, &kernel_block_hooks, 1);
     worker.process.futex_words = &worker.futex_words;

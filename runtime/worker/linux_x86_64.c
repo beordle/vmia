@@ -1648,6 +1648,8 @@ int main(int argc, char **argv) {
     // Setting up the process takes no lock: no other thread runs yet, and without a current task
     // (kernel_current) the block hooks have nothing to let go of.
     guest_fd_table_init(&worker.files);
+    // Open file descriptions that fork and SCM_RIGHTS share (core/fd/description.h).
+    worker.files.descriptions = worker.instance.instance.descriptions;
     host_events_init(&worker.files, &kernel_block_hooks);
     configure_egress();
     mount_file_systems();

@@ -140,6 +140,11 @@ int kernel_handoff_put_files(KernelHandoff *handoff, const KernelFiles *files, u
             else error = put;
             continue;
         }
+        // Its record in the instance, which the new worker's file then keeps its state in
+        // (core/fd/description.h): u32 index, u32 generation, 0 for none.
+        KernelObjectId id = kernel_description_id((GuestFileDescription *)file);
+        snapshot_put_u32(out, id.index);
+        snapshot_put_u32(out, id.generation);
         snapshot_end(out);
         if (count == capacity) {
             capacity = capacity ? 2 * capacity : 8;
@@ -197,7 +202,21 @@ static int get_descriptor(SnapshotReader *in, KernelFiles *files, Instance *inst
     int error = in->error ? in->error : get_file(in, files, instance, host, handles, count, &resource, &shared);
     if (error) return error;
     if (shared >= 0) return guest_fd_dup_exact(files->table, shared, fd, flags) < 0 ? -LINUX_EMFILE : 0;
-    return guest_fd_install(files->table, fd, resource, flags) < 0 ? -LINUX_EMFILE : 0;
+    KernelObjectId id;
+    id.index = snapshot_get_u32(in);
+    id.generation = snapshot_get_u32(in);
+    GuestFileDescription *file = guest_file_create(files->table, resource);
+    if (!file) return -LINUX_ENOMEM;
+    // The parent held the record for this process already (kernel_files_fork_prepare). One that is
+    // gone leaves the file its own, at the offset the stream gave.
+    if (!in->error && kernel_object_valid(id)) {
+        error = kernel_description_adopt(files->table->descriptions, file, id);
+        if (error && error != -LINUX_ESTALE && error != -LINUX_EOPNOTSUPP) {
+            guest_file_release(file);
+            return error;
+        }
+    }
+    return guest_fd_install_file(files->table, fd, file, flags) < 0 ? -LINUX_EMFILE : 0;
 }
 
 int kernel_handoff_get_files(const void *data, size_t size, KernelFiles *files, Instance *instance,
@@ -286,6 +305,9 @@ int64_t kernel_exec_record_start(KernelTask *task, const KernelProgram *program,
     if (!child || !proc || !proc->start_exec) return -LINUX_ENOTSUP;
     KernelHandoff record;
     kernel_handoff_init(&record, host);
+    // The open file descriptions the new worker shares have their records before the stream names
+    // them (core/fd/description.h).
+    kernel_descriptions_share_all(child->files.descriptions, &child->files);
     // What can fail without the host comes first: until the point of no return, the host may still
     // carry out the execve its own way.
     int error = kernel_handoff_put_files(&record, &child->kernel_files, how | KERNEL_HANDOFF_EXEC);

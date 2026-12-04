@@ -841,10 +841,15 @@ static GuestFileDescription **descriptions_with(GuestFdTable *table, int prepare
 }
 
 int kernel_files_fork_prepare(KernelFiles *files, int32_t child, int undo) {
+    // The open file descriptions the child shares (core/fd/description.h) first.
+    int error = kernel_descriptions_fork(files->table->descriptions, files->table, child, undo);
+    if (error) return error;
     size_t count;
     GuestFileDescription **found = descriptions_with(files->table, 1, &count);
-    if (!found) return -LINUX_ENOMEM;
-    int error = 0;
+    if (!found) {
+        if (!undo) kernel_descriptions_fork(files->table->descriptions, files->table, child, 1);
+        return -LINUX_ENOMEM;
+    }
     size_t index = 0;
     for (; index < count; ++index) {
         const GuestFdResource *resource = guest_file_resource(found[index]);
@@ -859,6 +864,7 @@ int kernel_files_fork_prepare(KernelFiles *files, int32_t child, int undo) {
         const GuestFdResource *resource = guest_file_resource(found[index]);
         resource->ops->fork_prepare(resource->metadata, child, 1);
     }
+    if (error) kernel_descriptions_fork(files->table->descriptions, files->table, child, 1);
     free(found);
     return error;
 }

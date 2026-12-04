@@ -37,6 +37,7 @@ core/event/pipe.h core/fd/fd_table.h
 core/event/wake.c core/fd/fd_events.h
 core/instance/instance.h core/event/futex.h
 core/instance/instance.h core/event/wake.h
+core/instance/instance.h core/fd/description.h
 core/instance/instance.h core/fd/fd_table.h
 core/instance/instance.h core/fs/fuse/conn.h
 core/instance/instance.h core/fs/tmpfs.h

@@ -22,7 +22,20 @@ struct KernelWaiter;
 struct KernelWaiterQueue;
 struct SnapshotWriter;
 struct GuestSockets;
+struct KernelDescriptions;
+struct KernelObjectKey;
 typedef struct GuestFdTable GuestFdTable;
+typedef struct GuestFileDescription GuestFileDescription;
+
+// What an open file description keeps that fork and SCM_RIGHTS share (core/fd/description.h): its
+// offset and its open flags (KOPEN_*: the access mode and the status flags). A file that keeps
+// them reads and writes them where KernelFileOps.share last said: in the file itself at first,
+// in the instance's record of the description once a second process holds it.
+typedef struct KernelFileState {
+    int64_t offset;
+    uint32_t flags;
+    uint32_t reserved;
+} KernelFileState;
 
 typedef struct KernelFileOps {
     // Who shares the object (core/scope.h). Every table sets it.
@@ -39,6 +52,17 @@ typedef struct KernelFileOps {
     // instance counts the holders of (an AF_UNIX socket), so that the child's references exist
     // before it can run. With `undo`, the fork failed: the references go again. Optional.
     int (*fork_prepare)(void *obj, int32_t child, int undo);
+    // The open file description's offset and status flags are at `state` from now on: a record
+    // in memory every process of the instance maps (core/fd/description.h), as a second process
+    // comes to hold the description. `adopt` 0: the file's own state moves there first, and
+    // *underlying says what another process opens to have the description again
+    // (KERNEL_OBJECT_NONE, as it comes zeroed, when only fork passes the file on: a host file);
+    // `adopt` 1 (underlying NULL): a process that has the description again takes what the
+    // record says. A host file whose offset the host shares keeps only its status flags there.
+    // The file reads `state` until it closes; the record outlives it. 0, or a negative errno with
+    // the file's state where it was (-LINUX_EOPNOTSUPP: this file stays its process's). Optional:
+    // a file without it has its state, if any, in each process (21-object-scope.md, section 5.2).
+    int (*share)(void *obj, KernelFileState *state, int adopt, struct KernelObjectKey *underlying);
     // The most one read(2) or write(2) of the file moves (core/fd/file_io.h); 0 is GUEST_STREAM_CHUNK.
     // A file whose messages must arrive whole and may be larger, such as /dev/fuse's, sets it.
     uint32_t transfer_limit;
@@ -136,7 +160,14 @@ struct GuestFdResource {
     const KernelFileOps *ops;
 };
 
-typedef struct GuestFileDescription GuestFileDescription;
+// An open file description's record in the instance (core/fd/description.h), once it has one: its
+// number there, and its place in the list of this process's descriptions that have one. Under
+// the KernelDescriptions' lock.
+typedef struct {
+    KernelObjectId id;
+    struct KernelDescriptions *view; // NULL: the description is its process's alone
+    GuestFileDescription *previous, *next;
+} GuestFileShare;
 
 // What fcntl's signal-driven I/O commands keep with an open file description (core/fd/fasync.h).
 typedef struct {
@@ -158,6 +189,9 @@ struct GuestFdTable {
     int soft_limit; // RLIMIT_NOFILE soft cap (0 or > GUEST_FD_LIMIT means GUEST_FD_LIMIT)
     // Set by the event subsystem before installing the first descriptor.
     void (*on_file_destroy)(const GuestFileDescription *file);
+    // The instance's open file descriptions (core/fd/description.h): what fork and SCM_RIGHTS
+    // share an open file description through. NULL where the instance has no shared memory.
+    struct KernelDescriptions *descriptions;
 };
 
 // Serialize table access and file reference changes with the process's FD lock (Level 4).
@@ -179,7 +213,11 @@ uint32_t guest_file_drained(const GuestFileDescription *file, int writing);
 // failure (NULL).
 GuestFileDescription *guest_file_create(GuestFdTable *table, GuestFdResource resource);
 GuestFileDescription *guest_file_retain(GuestFileDescription *file);
+// A new reference to `file` unless its last one is already gone (it is being closed): NULL then.
+GuestFileDescription *guest_file_retain_live(GuestFileDescription *file);
 void guest_file_release(GuestFileDescription *file);
+// Its record in the instance, if any (core/fd/description.h).
+GuestFileShare *guest_file_share(GuestFileDescription *file);
 // Linux's name for an open file that no path names, from what `stat` (its KernelFileOps.stat)
 // says of `obj`: "pipe:[ino]" for a FIFO, "socket:[ino]" for a socket. -LINUX_ENOENT for any
 // other type, -LINUX_ENAMETOOLONG when the name does not fit in `cap` bytes.

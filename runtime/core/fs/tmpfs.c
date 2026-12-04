@@ -74,8 +74,11 @@ struct TmpFile {
     KernelTmpFs *fs;
     uint32_t node;
     uint32_t entry;  // the name it was opened by; 0 for the root
-    int64_t offset;  // a byte offset, or a directory's getdents position
-    unsigned open_flags;
+    // Its offset (a byte offset, or a directory's getdents position) and open flags: `own`, or the
+    // record of its open file description once another process holds it too
+    // (core/fd/description.h). The offset is under the lock; the flags are atomic.
+    KernelFileState *state;
+    KernelFileState own;
     int released;    // its references went with the process (kernel_tmpfs_process_exit)
     TmpFile *previous, *next; // fs->files
 };
@@ -685,7 +688,9 @@ static void set_owner(Node *node, uint32_t uid, uint32_t gid, uint32_t mode) {
 
 static const KernelFileOps file_ops;
 
-static int is_path_only(const TmpFile *file) { return (file->open_flags & KOPEN_PATH) != 0; }
+static unsigned flags_of(const TmpFile *file) { return __atomic_load_n(&file->state->flags, __ATOMIC_ACQUIRE); }
+
+static int is_path_only(const TmpFile *file) { return (flags_of(file) & KOPEN_PATH) != 0; }
 
 static int64_t file_pread_locked(TmpFile *file, void *buffer, size_t length, int64_t offset) {
     KernelTmpFs *fs = file->fs;
@@ -725,11 +730,11 @@ static int64_t file_pwrite_locked(TmpFile *file, const void *buffer, size_t leng
 }
 
 static int readable(const TmpFile *file) {
-    return !is_path_only(file) && (file->open_flags & KOPEN_ACCMODE) != KOPEN_WRONLY;
+    return !is_path_only(file) && (flags_of(file) & KOPEN_ACCMODE) != KOPEN_WRONLY;
 }
 
 static int writable(const TmpFile *file) {
-    return !is_path_only(file) && (file->open_flags & KOPEN_ACCMODE) != KOPEN_RDONLY;
+    return !is_path_only(file) && (flags_of(file) & KOPEN_ACCMODE) != KOPEN_RDONLY;
 }
 
 static int64_t file_pread(void *object, void *buffer, size_t length, int64_t offset) {
@@ -757,8 +762,8 @@ static int64_t file_read(void *object, void *buffer, size_t length, unsigned ope
     TmpFile *file = object;
     if (!readable(file)) return -LINUX_EBADF;
     lock(file->fs);
-    int64_t count = file_pread_locked(file, buffer, length, file->offset);
-    if (count > 0) file->offset += count;
+    int64_t count = file_pread_locked(file, buffer, length, file->state->offset);
+    if (count > 0) file->state->offset += count;
     unlock(file->fs);
     return count;
 }
@@ -769,9 +774,10 @@ static int64_t file_write(void *object, const void *buffer, size_t length, unsig
     if (!writable(file)) return -LINUX_EBADF;
     // Appending takes the size and writes under one lock, so concurrent appends do not overlap.
     lock(file->fs);
-    int64_t position = (file->open_flags & KOPEN_APPEND) ? (int64_t)node_at(file->fs, file->node)->size : file->offset;
+    int64_t position = (flags_of(file) & KOPEN_APPEND) ? (int64_t)node_at(file->fs, file->node)->size
+                                                         : file->state->offset;
     int64_t count = file_pwrite_locked(file, buffer, length, position);
-    if (count > 0) file->offset = position + count;
+    if (count > 0) file->state->offset = position + count;
     unlock(file->fs);
     return count;
 }
@@ -792,10 +798,10 @@ static int64_t file_lseek(void *object, int64_t offset, int whence) {
         else if (offset >= size) result = -LINUX_ENXIO;
         else result = next = whence == DATA ? offset : size;
     } else if (whence >= SET && whence <= END) {
-        int64_t base = whence == SET ? 0 : whence == CURRENT ? file->offset : size;
+        int64_t base = whence == SET ? 0 : whence == CURRENT ? file->state->offset : size;
         if (!__builtin_add_overflow(base, offset, &next) && next >= 0) result = next;
     }
-    if (result >= 0) file->offset = result;
+    if (result >= 0) file->state->offset = result;
     unlock(file->fs);
     return result;
 }
@@ -817,23 +823,23 @@ static int64_t file_getdents(void *object, void *buffer, size_t capacity) {
         return -LINUX_ENOENT;
     }
     size_t written = 0, record = 1;
-    if (file->offset == 0) {
+    if (file->state->offset == 0) {
         record = kernel_dirent64(buffer, capacity, node->ino, 1, KERNEL_DT_DIR, ".");
-        if (record) written += record, file->offset = 1;
+        if (record) written += record, file->state->offset = 1;
     }
-    if (record && file->offset == 1) {
+    if (record && file->state->offset == 1) {
         uint32_t parent = dir == root_of(fs) ? dir : entry_at(fs, node->entry)->dir;
         record = kernel_dirent64((uint8_t *)buffer + written, capacity - written, node_at(fs, parent)->ino, 2,
                                  KERNEL_DT_DIR, "..");
-        if (record) written += record, file->offset = 2;
+        if (record) written += record, file->state->offset = 2;
     }
     for (uint32_t at = node->first; record && at; at = entry_at(fs, at)->next) {
         const Entry *entry = entry_at(fs, at);
-        if (entry->cookie < file->offset) continue;
+        if (entry->cookie < file->state->offset) continue;
         const Node *named = node_at(fs, entry->node);
         record = kernel_dirent64((uint8_t *)buffer + written, capacity - written, named->ino, entry->cookie + 1,
                                  kernel_dirent_type(named->mode), entry->name);
-        if (record) written += record, file->offset = entry->cookie + 1;
+        if (record) written += record, file->state->offset = entry->cookie + 1;
     }
     touch_atime(node);
     unlock(fs);
@@ -906,12 +912,14 @@ static int file_utimens(void *object, const KernelTimespec times[2]) {
     return 0;
 }
 
-static int file_get_flags(void *object) { return (int)((TmpFile *)object)->open_flags; }
+static int file_get_flags(void *object) { return (int)flags_of(object); }
 
 static int file_set_flags(void *object, unsigned flags) {
     TmpFile *file = object;
-    file->open_flags = (file->open_flags & (KOPEN_ACCMODE | KOPEN_DIRECTORY | KOPEN_PATH)) |
-                       (flags & (KOPEN_NONBLOCK | KOPEN_APPEND));
+    unsigned before = flags_of(file), after;
+    do {
+        after = (before & (KOPEN_ACCMODE | KOPEN_DIRECTORY | KOPEN_PATH)) | (flags & (KOPEN_NONBLOCK | KOPEN_APPEND));
+    } while (!__atomic_compare_exchange_n(&file->state->flags, &before, after, 1, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
     return 0;
 }
 
@@ -974,8 +982,25 @@ static int file_snapshot(void *object, SnapshotWriter *out) {
     snapshot_put_u32(out, KERNEL_SNAPSHOT_FILE_TMPFS);
     snapshot_put_string(out, mount_of(fs)->name);
     snapshot_put_u64(out, node_at(fs, file->node)->ino);
-    snapshot_put_u64(out, (uint64_t)file->offset);
-    snapshot_put_u32(out, file->open_flags);
+    snapshot_put_u64(out, (uint64_t)file->state->offset);
+    snapshot_put_u32(out, flags_of(file));
+    unlock(fs);
+    return 0;
+}
+
+// (KernelFileOps.share) Only a tmpfs of the instance, which every process has (fs->table), shares
+// its files: the record moves under the same lock the offset is under.
+static int file_share(void *object, KernelFileState *state, int adopt, KernelObjectKey *underlying) {
+    TmpFile *file = object;
+    KernelTmpFs *fs = file->fs;
+    if (!fs->table || !fs->store) return -LINUX_EOPNOTSUPP;
+    lock(fs);
+    if (!adopt) {
+        state->offset = file->state->offset;
+        __atomic_store_n(&state->flags, flags_of(file), __ATOMIC_RELEASE);
+        if (underlying) *underlying = kernel_object_tmpfs_key(identity_of(fs, node_at(fs, file->node)));
+    }
+    __atomic_store_n(&file->state, state, __ATOMIC_RELEASE);
     unlock(fs);
     return 0;
 }
@@ -1002,6 +1027,7 @@ static void file_close(void *object) {
 static const KernelFileOps file_ops = {
     .scope = KSCOPE_INSTANCE,
     .after_fork = file_after_fork,
+    .share = file_share,
     .snapshot = file_snapshot,
     .read = file_read,
     .write = file_write,
@@ -1031,10 +1057,11 @@ static int file_new(KernelTmpFs *fs, uint32_t node, uint32_t entry, uint64_t kfl
         .fs = fs,
         .node = node,
         .entry = entry,
-        .open_flags = (unsigned)(kflags & (KOPEN_ACCMODE | KOPEN_NONBLOCK | KOPEN_APPEND | KOPEN_PATH)) |
-                      (is_directory(node_at(fs, node)) ? KOPEN_DIRECTORY : 0),
+        .own = {.flags = (unsigned)(kflags & (KOPEN_ACCMODE | KOPEN_NONBLOCK | KOPEN_APPEND | KOPEN_PATH)) |
+                         (is_directory(node_at(fs, node)) ? KOPEN_DIRECTORY : 0)},
         .next = fs->files,
     };
+    file->state = &file->own;
     // The references of the process's files are its own (a fork child takes them in file_after_fork).
     if (!fs->files && fs->table) fs->holder = fs->table->self;
     if (fs->files) fs->files->previous = file;
@@ -1802,8 +1829,8 @@ int kernel_tmpfs_file_identity(const GuestFdResource *resource, char *mount, siz
     lock(fs);
     snprintf(mount, capacity, "%s", mount_of(fs)->name);
     *ino = node_at(fs, file->node)->ino;
-    *offset = file->offset;
-    *open_flags = file->open_flags;
+    *offset = file->state->offset;
+    *open_flags = flags_of(file);
     unlock(fs);
     return 0;
 }
@@ -1830,8 +1857,7 @@ int kernel_tmpfs_open_node(KernelTmpFs *fs, uint64_t ino, unsigned open_flags, i
     if (entry) entry_unref(fs, entry);
     if (!error) {
         TmpFile *file = opened.resource.metadata;
-        file->open_flags = open_flags;
-        file->offset = offset;
+        file->own = (KernelFileState){.offset = offset, .flags = open_flags};
         *out = opened.resource;
     }
     unlock(fs);
