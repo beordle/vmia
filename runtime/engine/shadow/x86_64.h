@@ -196,6 +196,9 @@ void x86_shadow_thread_alone(X86ThreadState *state);
 // Drops every translation and gives back the banks (execve), without writing to what it drops.
 // No other thread may run translated code meanwhile.
 void x86_shadow_reset_all(void);
+// With only one host thread running the engine, drop old translations and set whether new blocks
+// poll for cross-thread safe points.
+void x86_shadow_reset_with_polling(int enabled);
 // A write to a watched page faulted: drops the translations from that page and makes it
 // writable again. Returns 1 when the fault was the engine's (retry the write), 0 otherwise.
 int x86_shadow_write_fault(uint64_t address);

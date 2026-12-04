@@ -20,6 +20,7 @@
 #include "abi/guest_abi.h"
 #include "core/errno_map.h"
 #include "core/event/futex.h"
+#include "core/event/waiter.h"
 #include "core/fd/files.h"
 #include "core/host.h"
 #include "core/task/sys_task.h"
@@ -51,12 +52,15 @@ static _Thread_local uint64_t clear_child_tid;
 static _Thread_local X86ThreadState *active_state;
 static KernelFutexTable futexes;
 static int32_t next_tid = 1 << 20;
+static int thread_polling;
 static pid_t guest_session, guest_group;
 static KernelProcess process = {.machine = GUEST_X86_64, .abi = &guest_abi_x86_64, .memory = &memory};
 static KernelTask task = {.process = &process};
+static pthread_t main_thread;
 
 typedef struct {
     KernelTask task;
+    pthread_t native;
     X86ThreadState state;
     DarwinX86ThreadStacks stacks;
     sigjmp_buf exit;
@@ -64,6 +68,45 @@ typedef struct {
 } DarwinGuestThread;
 
 static _Thread_local sigjmp_buf *guest_exit;
+
+static void reset_shadow(int polling) {
+    x86_shadow_reset_with_polling(polling);
+    thread_polling = polling;
+}
+
+static pthread_t *native_thread(KernelTask *thread) {
+    return thread == &task ? &main_thread : &((DarwinGuestThread *)thread)->native;
+}
+
+void darwin_x86_interrupt_thread(KernelTask *thread) {
+    if (thread != kernel_current) pthread_kill(*native_thread(thread), SIGURG);
+}
+
+int64_t darwin_x86_send_signal(KernelTask *sender, HostSignalTarget kind, int32_t target, int32_t group,
+                              const LinuxSignalfdSiginfo *info) {
+    if ((kind == HOST_SIGNAL_PROCESS && target != process.pid) ||
+        (kind != HOST_SIGNAL_PROCESS && kind != HOST_SIGNAL_THREAD)) return -LINUX_ENOSYS;
+    if (kind == HOST_SIGNAL_THREAD && group && group != process.pid) return -LINUX_ESRCH;
+
+    kernel_lock_acquire(sender, KSYS_LOCK_SIGNAL);
+    KernelTask *receiver = sender;
+    if (kind == HOST_SIGNAL_THREAD) {
+        receiver = process.tasks;
+        while (receiver && receiver->tid != target) receiver = receiver->next_task;
+        if (!receiver) return -LINUX_ESRCH;
+    } else if (info->ssi_signo) {
+        uint64_t bit = UINT64_C(1) << (info->ssi_signo - 1);
+        for (KernelTask *thread = process.tasks; thread; thread = thread->next_task) {
+            if (thread->signal_mask & bit) continue;
+            receiver = thread;
+            break;
+        }
+    }
+    if (!info->ssi_signo) return 0;
+    int error = kernel_signal_post(&process, receiver, kind, info);
+    if (!error && kernel_signal_deliverable(receiver)) kernel_task_interrupt(receiver);
+    return error;
+}
 
 void darwin_x86_lock_memory(void) {
     if (!kernel_current || !(kernel_current->locks_held & (KERNEL_HELD_MM_READ | KERNEL_HELD_MM_WRITE)))
@@ -127,6 +170,8 @@ static void *start_thread(void *argument) {
     if (darwin_x86_shadow_thread_stacks(&thread->state, &thread->stacks)) _exit(126);
     // The parent's clone syscall writes the tid words while holding these same locks.
     kernel_lock_acquire(&thread->task, KSYS_LOCK_ALL);
+    // A signal can already be queued while the host thread is installing its stacks.
+    if (kernel_signal_deliverable(&thread->task)) x86_shadow_request_safe_point(&thread->state);
     kernel_lock_release(&thread->task);
     if (!sigsetjmp(thread->exit, 0))
         darwin_x86_shadow_run_thread(&thread->state);
@@ -146,15 +191,17 @@ static int64_t clone_thread(KernelTask *current, const uint64_t args[6]) {
     thread->clear_tid = args[0] & KERNEL_CLONE_CHILD_CLEARTID ? args[3] : 0;
     x86_shadow_thread_clone(&thread->state, active_state, NULL, args[1]);
     if (args[0] & KERNEL_CLONE_SETTLS) thread->state.fs_base = args[4];
-    pthread_t native;
     kernel_task_link(&thread->task);
-    int error = pthread_create(&native, NULL, start_thread, thread);
+    int error = pthread_create(&thread->native, NULL, start_thread, thread);
     if (error) {
         kernel_task_unlink(&thread->task);
         free(thread);
         return -linux_errno_from_posix(error);
     }
-    pthread_detach(native);
+    pthread_detach(thread->native);
+    // The new thread must acquire the clone syscall's locks before it can enter translated code.
+    // Until the first clone, self-signals take effect on syscall return.
+    if (!thread_polling) reset_shadow(1);
     return tid;
 }
 
@@ -254,7 +301,7 @@ static int64_t exec_program(KernelTask *current, const uint64_t args[6]) {
     kernel_signal_on_exec(current);
     kernel_program_show(&builtin, &next);
     kernel_program_release(&next);
-    x86_shadow_reset_all();
+    reset_shadow(0);
     darwin_x86_memory_destroy(&address_space);
     memory = next_memory;
     address_space = next_space;
@@ -292,6 +339,7 @@ static int64_t fork_guest(KernelTask *current, const uint64_t args[6]) {
         if (wait_exec) close(ready[0]);
         vfork_done = ready[1];
         process.pid = current->tid = getpid();
+        *native_thread(current) = pthread_self();
         process.tasks = current;
         current->next_task = NULL;
         process.locks = (KernelLocks){.mode = KERNEL_LOCKS_FINE};
@@ -299,7 +347,7 @@ static int64_t fork_guest(KernelTask *current, const uint64_t args[6]) {
         kernel_futex_reset_after_fork(&futexes);
         kernel_signal_on_fork(current);
         kernel_files_after_fork(&files, 1);
-        x86_shadow_reset_all();
+        reset_shadow(0);
         clear_child_tid = args[0] & KERNEL_CLONE_CHILD_CLEARTID ? args[3] : 0;
         if (args[1]) process.abi->set_stack_pointer(current->regs, args[1]);
         if (args[0] & KERNEL_CLONE_SETTLS) darwin_x86_arch_prctl(&memory, 0x1002, args[4]);
@@ -456,6 +504,7 @@ uintptr_t x86_64_shadow_handle_syscall(X86ThreadState *state, uint64_t next_rip)
 
 static const char *init_files(const char *root_path, int writable) {
     process.pid = task.tid = getpid();
+    main_thread = pthread_self();
     guest_group = getpgrp();
     guest_session = getsid(0);
     process.host = &darwin_x86_signal_host;

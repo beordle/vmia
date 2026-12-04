@@ -211,9 +211,21 @@ static void signal_posted(KernelProcess *posted) {
     __ulock_wake(UL_COMPARE_AND_WAIT | ULF_WAKE_ALL, &posted->signal_events, 0);
 }
 
-static const HostProc process_signals = {.default_action = darwin_x86_default_signal};
-static const HostThread thread_signals = {.wait_signal = wait_signal, .signal_posted = signal_posted};
+static const HostProc process_signals = {
+    .default_action = darwin_x86_default_signal, .send_signal = darwin_x86_send_signal,
+};
+static const HostThread thread_signals = {
+    .wait_signal = wait_signal, .signal_posted = signal_posted, .interrupt = darwin_x86_interrupt_thread,
+};
 const Host darwin_x86_signal_host = {.proc = &process_signals, .thread = &thread_signals};
+
+static void on_thread_interrupt(int signal_number) {
+    (void)signal_number;
+    int saved_errno = errno;
+    X86ThreadState *current = pthread_getspecific(state_key);
+    if (current) x86_shadow_request_safe_point(current);
+    errno = saved_errno;
+}
 
 static void on_fault(int signal_number, siginfo_t *info, void *context) {
     ucontext_t *uc = context;
@@ -297,6 +309,14 @@ const char *darwin_x86_shadow_init(const GuestMemory *memory, const X86InsnPolic
     sigemptyset(&action.sa_mask);
     for (size_t i = 0; i < sizeof(signals) / sizeof(signals[0]); ++i)
         if (sigaction(signals[i], &action, NULL)) return "cannot install the x86-64 fault handler";
+    // The host signal wakes a pthread, while the Linux signal and its siginfo stay in the guest queue.
+    struct sigaction kick = {.sa_handler = on_thread_interrupt, .sa_flags = SA_ONSTACK};
+    sigset_t unblock;
+    sigemptyset(&kick.sa_mask);
+    sigemptyset(&unblock);
+    sigaddset(&unblock, SIGURG);
+    if (sigaction(SIGURG, &kick, NULL) || pthread_sigmask(SIG_UNBLOCK, &unblock, NULL))
+        return "cannot install the x86-64 thread interrupt";
     return NULL;
 }
 
