@@ -452,7 +452,10 @@ static void keeper_lock(void) {
 
 static void keeper_unlock(void) { atomic_store_explicit(&keeper.busy, 0, memory_order_release); }
 
-void guest_vdso_clock_setup(const GuestVdsoCounter *counter) { keeper.counter = *counter; }
+void guest_vdso_clock_setup(const GuestVdsoCounter *counter) {
+    keeper.counter = *counter;
+    if (!keeper.counter.peek) keeper.counter.peek = keeper.counter.read;
+}
 
 // The counter and the host's monotonic clock at about the same moment: of three reads, the one
 // whose two counter reads are closest.
@@ -608,7 +611,7 @@ void guest_vdso_clock_attach(const MmSpace *space, KernelRwLock *lock, GuestAddr
 
 void guest_vdso_clock_tick(void) {
     if (!__atomic_load_n(&keeper.base, __ATOMIC_RELAXED)) return;
-    if (keeper.counter.read() < atomic_load_explicit(&keeper.due, memory_order_relaxed)) return;
+    if (keeper.counter.peek() < atomic_load_explicit(&keeper.due, memory_order_relaxed)) return;
     refresh();
 }
 

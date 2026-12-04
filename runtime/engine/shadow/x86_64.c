@@ -455,6 +455,12 @@ static uint64_t host_tsc(void) {
     return (uint64_t)high << 32 | low;
 }
 
+static uint64_t host_tsc_unordered(void) {
+    uint32_t low, high;
+    __asm__ volatile("rdtsc" : "=a"(low), "=d"(high));
+    return (uint64_t)high << 32 | low;
+}
+
 GuestVdsoCounter x86_shadow_vdso_counter(const X86InsnPolicy *policy, uint64_t (*read_tsc)(void),
                                          int host_tsc_trusted) {
     GuestVdsoCounter none = {0};
@@ -462,7 +468,7 @@ GuestVdsoCounter x86_shadow_vdso_counter(const X86InsnPolicy *policy, uint64_t (
     case X86_INSN_RUN: {
         unsigned eax, ebx, ecx, edx;
         int invariant = __get_cpuid(0x80000007, &eax, &ebx, &ecx, &edx) && (edx & (1u << 8));
-        return invariant && host_tsc_trusted ? (GuestVdsoCounter){.read = host_tsc} : none;
+        return invariant && host_tsc_trusted ? (GuestVdsoCounter){.read = host_tsc, .peek = host_tsc_unordered} : none;
     }
     case X86_INSN_EMULATE:
         if (read_tsc) return (GuestVdsoCounter){.read = read_tsc};
