@@ -1061,11 +1061,15 @@ static int wait_on_epoll_right(int channel, int gate) {
     if (!read_socket_byte(gate, 'g') || receive_fds(channel, &preview, 1, MSG_PEEK | MSG_CMSG_CLOEXEC)) return 0;
     int ep = receive_fd(channel);
     int independent = fcntl(preview, F_GETFD) == FD_CLOEXEC && ep >= 0 && fcntl(ep, F_GETFD) == 0;
-    close(preview);
     struct epoll_event got;
-    return independent && send(channel, "r", 1, MSG_NOSIGNAL) == 1 &&
-           epoll_wait(ep, &got, 1, 4000) == 1 && (got.events & EPOLLIN) && got.data.u64 == 79 &&
-           epoll_wait(ep, &got, 1, 0) == 0;
+    int ready = independent && epoll_wait(preview, &got, 1, 0) == 0 &&
+                send(channel, "r", 1, MSG_NOSIGNAL) == 1 &&
+                epoll_wait(preview, &got, 1, 4000) == 1 && (got.events & EPOLLIN) && got.data.u64 == 79;
+    close(preview);
+    // A peek and a receive share the one-shot interest as well as the epoll description.
+    int ok = ready && epoll_wait(ep, &got, 1, 0) == 0;
+    if (ep >= 0) close(ep);
+    return ok;
 }
 
 static void check_epoll_remote_right(int counter) {
@@ -1097,8 +1101,11 @@ static void check_epoll_remote_right(int counter) {
     EpollRightSender sender = {.channel = channel[0], .target = ends[0]};
     pid_t owner = setup ? start(send_epoll_right, &sender) : -1;
     int sent = owner > 0 && reap(owner) == 0;
-    int ok = sent && send(gate[0], "g", 1, MSG_NOSIGNAL) == 1 && read_socket_byte(channel[0], 'r') &&
-             (counter ? eventfd_write(ends[1], 1) == 0 : write(ends[1], "x", 1) == 1);
+    int ok = sent && send(gate[0], "g", 1, MSG_NOSIGNAL) == 1 && read_socket_byte(channel[0], 'r');
+    if (ok) {
+        sleep_ms(30); // let the receiver enter its blocking wait before publishing readiness
+        ok = counter ? eventfd_write(ends[1], 1) == 0 : write(ends[1], "x", 1) == 1;
+    }
     if (gate[0] >= 0) close(gate[0]);
     if (channel[0] >= 0) close(channel[0]);
     if (receiver > 0) ok = reap(receiver) == 0 && ok;

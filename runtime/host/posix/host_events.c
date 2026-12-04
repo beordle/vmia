@@ -12,6 +12,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <stdlib.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -24,6 +25,28 @@ _Static_assert(POLLIN == GUEST_EVENT_IN && POLLPRI == 0x002 && POLLOUT == GUEST_
                "poll bits");
 
 static KernelEpollRegistry registry;
+static int (*file_fd)(const GuestFdResource *);
+
+static uint32_t poll_mask(int fd, short revents) {
+    uint32_t ready = (uint32_t)revents & POLL_SHARED;
+#ifdef __APPLE__
+    // Darwin reports a pipe's EOF as readable with a priority event, even when it is empty.
+    if (revents & POLLHUP) {
+        struct stat status;
+        if (!fstat(fd, &status) && S_ISFIFO(status.st_mode)) {
+            int flags = fcntl(fd, F_GETFL);
+            if (flags >= 0 && (flags & O_ACCMODE) == O_WRONLY)
+                return GUEST_EVENT_OUT | GUEST_EVENT_ERR;
+            int bytes = 0;
+            if (!ioctl(fd, FIONREAD, &bytes))
+                return GUEST_EVENT_HUP | (bytes > 0 ? GUEST_EVENT_IN : 0);
+        }
+    }
+#else
+    (void)fd;
+#endif
+    return ready;
+}
 
 uint32_t host_events_poll_ready(uintptr_t handle, unsigned kind) {
     (void)kind;
@@ -32,7 +55,7 @@ uint32_t host_events_poll_ready(uintptr_t handle, unsigned kind) {
     entry.events |= POLLRDHUP;
 #endif
     if (poll(&entry, 1, 0) <= 0) return 0;
-    uint32_t ready = (uint32_t)entry.revents & POLL_SHARED;
+    uint32_t ready = poll_mask(entry.fd, entry.revents);
     if (entry.revents & POLLNVAL) ready |= GUEST_EVENT_ERR;
 #ifdef POLLRDHUP
     if (entry.revents & POLLRDHUP) ready |= GUEST_EVENT_RDHUP;
@@ -45,7 +68,7 @@ uint32_t host_events_poll_ready(uintptr_t handle, unsigned kind) {
 // The host descriptor behind a host file or a guest socket (core/net/socket.h); -1 for anything else.
 static int host_fd(const GuestFdResource *resource) {
     if (guest_socket_resource(*resource)) return (int)guest_socket_handle(*resource);
-    return host_file_fd(resource);
+    return file_fd(resource);
 }
 
 static int poll_other(GuestFdResource resource, uint32_t requested, uint32_t *out) {
@@ -54,17 +77,17 @@ static int poll_other(GuestFdResource resource, uint32_t requested, uint32_t *ou
         *out = guest_socket_poll(resource, requested);
         return 1;
     }
-    int fd = host_file_fd(&resource);
+    int fd = file_fd(&resource);
     if (fd < 0) return 0; // not a host file: core/ takes it as always ready
     struct pollfd entry = {.fd = fd, .events = (short)(requested & POLL_SHARED)};
-    *out = poll(&entry, 1, 0) > 0 ? (uint32_t)entry.revents & POLL_SHARED : 0;
+    *out = poll(&entry, 1, 0) > 0 ? poll_mask(fd, entry.revents) : 0;
     return 1;
 }
 
 // Linux's epoll refuses regular files and directories (EPERM): they are always ready.
 static int can_epoll(GuestFdResource resource) {
     if (guest_socket_resource(resource)) return 1;
-    int fd = host_file_fd(&resource);
+    int fd = file_fd(&resource);
     struct stat status;
     return fd >= 0 && !fstat(fd, &status) && !S_ISREG(status.st_mode) && !S_ISDIR(status.st_mode);
 }
@@ -189,7 +212,7 @@ static int64_t control(int epfd, int operation, int fd, GuestFdEvent event) {
     return kernel_epoll_ctl(&registry, epfd, operation, fd, event);
 }
 
-static int64_t wait(int epfd, GuestFdEvent *events, size_t capacity, int milliseconds) {
+static int64_t wait_events(int epfd, GuestFdEvent *events, size_t capacity, int milliseconds) {
     return kernel_epoll_wait(&registry, epfd, events, capacity, milliseconds);
 }
 
@@ -198,12 +221,18 @@ static int64_t poll_files(GuestPollFd *fds, size_t count, int64_t *remaining_ns)
 }
 
 const GuestFdEventOps host_events = {
-    .create = create, .counter = counter, .control = control, .wait = wait, .poll = poll_files};
+    .create = create, .counter = counter, .control = control, .wait = wait_events, .poll = poll_files};
 
-void host_events_init(GuestFdTable *files, const KernelBlockHooks *block) {
+void host_events_init_with_fd(GuestFdTable *files, const KernelBlockHooks *block,
+                              int (*lookup)(const GuestFdResource *)) {
+    file_fd = lookup;
     KernelHostPollOps host = {.poll_other = poll_other, .can_epoll = can_epoll, .wait_native = wait_native};
     kernel_epoll_registry_init(&registry, files, *block, host);
     files->on_file_destroy = on_file_destroy;
+}
+
+void host_events_init(GuestFdTable *files, const KernelBlockHooks *block) {
+    host_events_init_with_fd(files, block, host_file_fd);
 }
 
 KernelEpollRegistry *host_events_registry(void) { return &registry; }
