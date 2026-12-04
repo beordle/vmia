@@ -1,6 +1,10 @@
 #include "program.h"
 #include "errno_map.h"
 #include "sys_file.h"
+#include "sys_cred.h"
+#include "task.h"
+
+#include <string.h>
 
 int kernel_program_prepare(KernelFiles *files, GuestMachine machine, KernelProgram *program) {
     KernelExec *exec = &program->exec;
@@ -27,8 +31,96 @@ void kernel_program_loaded(KernelProgram *program) {
     kernel_file_bytes_release(&program->interpreter_contents);
 }
 
-void kernel_program_show(KernelVfs *vfs, const KernelProgram *program) {
+void kernel_program_show(KernelBuiltinMounts *vfs, const KernelProgram *program) {
     const KernelExec *exec = &program->exec;
-    kernel_vfs_set_process_info(vfs, exec->program, exec->argc, exec->argv);
-    kernel_vfs_set_executable(vfs, exec->file);
+    kernel_builtin_set_process_info(vfs, exec->program, exec->argc, exec->argv);
+    kernel_builtin_set_executable(vfs, exec->file);
+}
+
+static int measure_strings(size_t *remaining, size_t count, char *const strings[]) {
+    for (size_t index = 0; index < count; ++index) {
+        size_t length = strlen(strings[index]) + 1;
+        if (length > *remaining) return -1;
+        *remaining -= length;
+    }
+    return 0;
+}
+
+static void put_strings(GuestRegion stack, unsigned char *storage, size_t *cursor,
+                        uint64_t **words, size_t count, char *const strings[]) {
+    for (size_t index = 0; index < count; ++index) {
+        size_t length = strlen(strings[index]) + 1;
+        memcpy(storage + *cursor, strings[index], length);
+        *(*words)++ = stack.start.value + *cursor;
+        *cursor += length;
+    }
+    *(*words)++ = 0;
+}
+
+int guest_initial_stack(const ElfImage *image, GuestRegion stack, unsigned char *storage,
+                        size_t page_size, GuestAddress interpreter_base, GuestAddress vdso, const GuestCpuAux *cpu,
+                        const unsigned char random[16],
+                        const char *execfn, size_t argc, char *const argv[],
+                        size_t envc, char *const envp[], GuestAddress *sp) {
+    // argc, argv, envp, and Linux auxv. Strings live above the aligned table.
+    enum { AUX_WORDS = 26, AT_PLATFORM = 15, AT_HWCAP = 16, AT_HWCAP2 = 26, AT_SYSINFO_EHDR = 33, AT_MINSIGSTKSZ = 51 };
+    const char *platform = cpu && cpu->platform ? cpu->platform : NULL;
+    size_t fixed_words = 3 + AUX_WORDS + 2 + (vdso.value ? 2 : 0) + (cpu ? 4 : 0) + (platform ? 2 : 0) +
+                         (cpu && cpu->minsigstksz ? 2 : 0);
+    size_t max_words = stack.size / sizeof(uint64_t);
+    if (!argc || stack.size < 16 || argc > max_words || envc > max_words - argc ||
+        max_words - argc - envc < fixed_words)
+        return -1;
+    size_t words_size = (argc + envc + fixed_words) * sizeof(uint64_t);
+    size_t random_start = (size_t)stack.size - 16;
+    size_t execfn_size = strlen(execfn) + 1;
+    size_t platform_size = platform ? strlen(platform) + 1 : 0;
+    if (execfn_size + platform_size > random_start) return -1;
+    size_t execfn_start = random_start - execfn_size;
+    size_t platform_start = execfn_start - platform_size;
+    size_t args_start = platform_start;
+    if (measure_strings(&args_start, argc, argv) || measure_strings(&args_start, envc, envp) ||
+        words_size > args_start)
+        return -1;
+    size_t table_start = (args_start - words_size) & ~(size_t)15;
+    uint64_t *words = (uint64_t *)(storage + table_start);
+    *words++ = argc;
+    size_t cursor = args_start;
+    put_strings(stack, storage, &cursor, &words, argc, argv);
+    put_strings(stack, storage, &cursor, &words, envc, envp);
+    memcpy(storage + execfn_start, execfn, execfn_size);
+    if (platform) memcpy(storage + platform_start, platform, platform_size);
+    memcpy(storage + random_start, random, 16);
+    const KernelCredentials *cred = kernel_cred_current();
+    const uint64_t auxv[] = {
+        3, image->phdr.value, 4, image->phentsize, 5, image->phnum, 6, page_size,
+        7, interpreter_base.value, 9, image->entry.value,
+        11, cred->uid, 12, cred->euid, 13, cred->gid, 14, cred->egid, 23, kernel_current ? kernel_current->secure_exec : 0,
+        25, stack.start.value + random_start, 31, stack.start.value + execfn_start,
+    };
+    _Static_assert(sizeof(auxv) / sizeof(auxv[0]) == AUX_WORDS, "initial auxv size");
+    memcpy(words, auxv, sizeof(auxv));
+    words += AUX_WORDS;
+    if (cpu) {
+        *words++ = AT_HWCAP;
+        *words++ = cpu->hwcap;
+        *words++ = AT_HWCAP2;
+        *words++ = cpu->hwcap2;
+        if (cpu->minsigstksz) {
+            *words++ = AT_MINSIGSTKSZ;
+            *words++ = cpu->minsigstksz;
+        }
+    }
+    if (platform) {
+        *words++ = AT_PLATFORM;
+        *words++ = stack.start.value + platform_start;
+    }
+    if (vdso.value) {
+        *words++ = AT_SYSINFO_EHDR;
+        *words++ = vdso.value;
+    }
+    *words++ = 0;
+    *words = 0;
+    sp->value = stack.start.value + table_start;
+    return 0;
 }

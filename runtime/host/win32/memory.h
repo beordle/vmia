@@ -1,0 +1,116 @@
+#ifndef ELF_RUNTIME_WINDOWS_MEMORY_H
+#define ELF_RUNTIME_WINDOWS_MEMORY_H
+
+// Guest memory on Windows. Guest addresses are host addresses, all in the guest's own part of the
+// address space (the arena), which holds guest memory only: a fork child (host/win32/fork.h), whose
+// own start allocates as its parent's did, finds the guest's addresses free there.
+//
+// The memory system calls are core/mm.h's, with the arena as the window; this file gives them
+// the host's primitives. Windows reserves address space in units of its allocation granularity
+// (64 KiB), coarser than a guest page: a range the guest maps privately may lie in reservations
+// that already exist, which it commits, and in free address space, which it reserves first. Those
+// reservations are `allocations`; one is released when no guest mapping is left in it.
+// Reservations of others in the arena (windows_guest_alloc's, a fork child's) are only committed
+// and decommitted. Pages the guest maps without access stay reserved but uncommitted until it
+// gives them access, and then read as zero, as fresh pages must.
+//
+// A shared mapping (MAP_SHARED) is a view of a section, which `allocations` lists too: of a host
+// file's section, so that what one process writes through it is what read() returns in every
+// process and what the file holds; of a paging-file section for anonymous memory and for an image
+// file, which never changes. The section's handle is inheritable, and a fork child maps it again
+// at the same address (windows_allocations_list). A view starts on a granule at a file offset that
+// is a multiple of one and owns every granule it touches, which core/mm.h's layout leaves to it:
+// - The kernel places a shared file mapping as far into a granule as its offset is into one, so
+//   any page-aligned offset works. MAP_FIXED at an address that is not (offset - address a
+//   multiple of 64 KiB) is EINVAL, as is a shared MAP_FIXED whose granules hold other guest
+//   memory, or a private MAP_FIXED into a granule that keeps pages of a shared mapping.
+// - Pages past the end of the file have no view (the section ends with the file): touching them
+//   is SIGSEGV where Linux sends SIGBUS, and a file that grows later does not grow the view.
+// - munmap of part of a view takes the guest's pages out of it: they lose all access, and the
+//   granules left without guest pages are given back, which splits the view (on placeholders,
+//   VirtualAlloc2 and MapViewOfFile3, the address space stays reserved meanwhile; without them,
+//   or with ELFRUN_WINDOWS_PLACEHOLDERS=0, the pieces are mapped into free address space again).
+// - mprotect gives what the section allows (PROT_WRITE needs a file opened for writing: EACCES);
+//   mremap cannot grow or move a shared mapping (ENOMEM; it shrinks); MADV_DONTNEED keeps the
+//   shared contents; msync with MS_SYNC flushes the view and the file (FlushViewOfFile,
+//   FlushFileBuffers).
+// - The host refuses to shorten a file while a section of it is open (ftruncate: EBUSY).
+//
+// Callers serialize the calls that change the memory and keep readers of GuestMemory out meanwhile.
+
+#include "../../core/guest.h"
+#include "../../core/mm.h"
+
+typedef struct WindowsAllocation WindowsAllocation;
+
+// The guest's address space as core/mm.h's memory system calls see it, with the arena as its
+// window, for what maps memory at addresses it chooses itself (a snapshot's restore).
+MmSpace windows_memory_space(GuestMemory *memory, WindowsAllocation **allocations);
+// Marks in `map`, one byte per 4 KiB page, the pages of [start, start + size) that were never
+// touched: not committed, so they read as zero (KernelSnapshotSave.untouched). 0 or a negative
+// Linux errno.
+int windows_memory_untouched(uint64_t start, uint64_t size, unsigned char *map);
+
+// New guest memory for the loader, where core/mm.h's layout puts it given what `memory` holds
+// (mm_place_with; `hint`: MM_ARENA_PROGRAMS for the program, 0 for the rest), skipping address
+// space that is not free. VirtualAlloc's `type` and `protection`, and its result; the
+// reservation spans whole units of the allocation granularity.
+void *windows_guest_alloc(const GuestMemory *memory, uint64_t hint, size_t size, unsigned long type,
+                          unsigned long protection);
+
+// mmap(2) of anonymous memory with Linux's x86-64 argument order; -LINUX_ENODEV for a file, which
+// the caller maps with windows_mmap_file. Returns the address or a negative Linux errno.
+int64_t windows_mmap(GuestMemory *memory, WindowsAllocation **allocations, const uint64_t args[6]);
+// mmap(2) of a file (args[3] without MAP_ANONYMOUS): a shared mapping of a host file maps its
+// handle (source->host_file, a HANDLE, with source->writable); any other mapping copies the
+// file's bytes (source->contents), and a shared one of those must be of a file that never changes.
+int64_t windows_mmap_file(GuestMemory *memory, WindowsAllocation **allocations, const uint64_t args[6],
+                          const MmSource *source);
+int64_t windows_mremap(GuestMemory *memory, WindowsAllocation **allocations, const uint64_t args[6]);
+int windows_mprotect(GuestMemory *memory, WindowsAllocation **allocations, uint64_t start, uint64_t size,
+                     uint64_t protection);
+int windows_madvise(GuestMemory *memory, WindowsAllocation **allocations, uint64_t start, uint64_t size,
+                    uint64_t advice);
+int windows_msync(GuestMemory *memory, WindowsAllocation **allocations, uint64_t start, uint64_t size,
+                  uint64_t flags);
+int windows_munmap(GuestMemory *memory, WindowsAllocation **allocations, uint64_t start, uint64_t size);
+int windows_mincore(GuestMemory *memory, uint64_t start, uint64_t size, uint64_t vector);
+// brk(2) (core/mm.h's mm_brk): the heap is [start, *brk).
+uint64_t windows_brk(GuestMemory *memory, WindowsAllocation **allocations, uint64_t start, uint64_t *brk,
+                     uint64_t request);
+void windows_release_allocations(WindowsAllocation *allocations);
+
+// An allocation as a fork child receives it (host/win32/fork.h): a reservation, or a shared mapping's
+// granules (`shared`) with the handles of its section and file, which are inheritable and which
+// the parent lists for the child to inherit (0: none).
+typedef struct {
+    uint64_t base, size;
+    uint64_t offset, mapped; // the view: `mapped` bytes of the section from `offset`, at `base`
+    uint64_t section_size;   // the section's size, to the byte
+    uint64_t section, file;
+    uint32_t shared, access;
+} WindowsAllocationRecord;
+
+// The allocations for a fork child: up to `capacity` of them in `out`; returns how many there are.
+size_t windows_allocations_list(const WindowsAllocation *allocations, WindowsAllocationRecord *out, size_t capacity);
+// In the child, once the private memory is back (windows_snapshot_restore_memory): the list of
+// them again in *out, and each shared mapping's view mapped where it was, its pages with the host
+// protection `protection` gives the permissions of `memory`'s regions. 0, or a negative Linux
+// errno when an address is taken; *out holds what was adopted either way.
+int windows_allocations_adopt(const WindowsAllocationRecord *list, size_t count, const GuestMemory *memory,
+                              unsigned long (*protection)(unsigned permissions), WindowsAllocation **out);
+// Takes the reservations that hold part of [start, start + size) off the list: they stay as long
+// as the process does, as the loader's own do (windows_guest_alloc), and an execve does not
+// release them. For the stack of a restored process (refactor/11-snapshot.md), which the new
+// program takes over.
+void windows_allocations_keep(WindowsAllocation **allocations, uint64_t start, uint64_t size);
+
+// The host reservation (VirtualAlloc's allocation) that holds `address`, as {base, size}.
+// Returns 0 when the address is free.
+int windows_reservation_of(uint64_t address, uint64_t reservation[2]);
+
+// Commits [start, start + size) with `protection` (PAGE_*) and sets that protection on pages
+// already committed, across as many reservations as the range spans. 0 or a negative Linux errno.
+int windows_commit(uint64_t start, uint64_t size, unsigned long protection);
+
+#endif

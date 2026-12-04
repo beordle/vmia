@@ -90,7 +90,7 @@ Each run is limited by a time budget and a cgroup:
 | --- | --- |
 | native | `unshare --mount`. It mounts `/proc`, `/dev` and a tmpfs on `/dev/shm`, then runs `chroot ROOT /bin/sh /apps/run.sh W`. |
 | vmia | `ELFRUN_ROOT=ROOT elfrun-linux /bin/sh /apps/run.sh W`. |
-| wine | `wine elfrun-engine-test.exe run --rootfs PACK --rootfs-upper DIR ...`. The rootfs is packed once (`runtime/windows/build.py pack_rootfs`), because wine resolves the rootfs's absolute symlinks against the host when it is mounted as a directory. Each workload gets an upper directory of its own. Expect wine's own overhead on top of vmia's. |
+| wine | `wine elfrun-engine-test.exe run --rootfs PACK --rootfs-upper DIR ...`. The rootfs is packed once (`runtime/tools/pack_rootfs.py`), because wine resolves the rootfs's absolute symlinks against the host when it is mounted as a directory. Each workload gets an upper directory of its own. Expect wine's own overhead on top of vmia's. |
 
 With `--resume`, the results already in `OUT/results.json` are kept, and only the selected
 comparators run again for the selected workloads. For example, `--resume --skip native` runs vmia

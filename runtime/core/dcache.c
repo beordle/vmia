@@ -2,6 +2,7 @@
 
 #include "dcache.h"
 #include "errno_map.h"
+#include "owner.h"
 
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -350,6 +351,10 @@ static void apply(Graveyard *graves, uint64_t kind, KernelNodeId id, uint64_t ha
             bury(graves, entry);
         }
     }
+    // The owner cache (core/owner.h) rests on change times; this only makes a reported change
+    // show without waiting for one.
+    if (kind == EVENT_FLUSH) kernel_owner_forget_all();
+    else kernel_owner_forget(id.dev, id.ino);
     if (kind == EVENT_FLUSH) ++cache.stats.flushes;
     if (kind == EVENT_FLUSH || kind == EVENT_NODE) atomic_fetch_add_explicit(&generation, 1, memory_order_acq_rel);
 }
@@ -458,7 +463,10 @@ void kernel_dcache_forget_fs(const void *fs) {
     bury_all(&graves);
 }
 
-void kernel_dcache_forked(void) { atomic_flag_clear_explicit(&cache.lock, memory_order_release); }
+void kernel_dcache_forked(void) {
+    atomic_flag_clear_explicit(&cache.lock, memory_order_release);
+    kernel_owner_forked();
+}
 
 void kernel_dcache_stats(KernelDcacheStats *out) {
     lock();

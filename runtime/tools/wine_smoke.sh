@@ -4,7 +4,7 @@
 #
 #   sh runtime/tools/wine_smoke.sh [OUT_DIR]
 #
-# The worker is the engine-test build (windows/build_x86_64.sh --engine-test), which runs
+# The worker is the engine-test build (tools/build_windows.sh --engine-test), which runs
 # the guest without an AppContainer, since wine has none. The run fails when a check fails that
 # is not in tests/windows/smoke_expected_failures.txt, or when the guest does not finish, and it
 # names the listed checks that pass now so that they can be taken off the list. A glibc program
@@ -43,7 +43,7 @@ out=$(CDPATH= cd -- "$out" && pwd)
 prefix=${WINEPREFIX:-$out/wineprefix}
 wine=$(command -v "$wine") || { printf 'wine_smoke: wine not found; set WINE\n' >&2; exit 2; }
 
-sh "$runtime/windows/build_x86_64.sh" "$out/build" --zig "$zig" --engine-test >"$out/build.log" 2>&1 || {
+sh "$runtime/tools/build_windows.sh" "$out/build" --zig "$zig" --engine-test >"$out/build.log" 2>&1 || {
     tail -n 30 "$out/build.log" >&2
     exit 1
 }
@@ -271,21 +271,31 @@ fi
 # process with threads too, and a vfork child that is a process of its own on its parent's thread
 # (core/vfork.h): beside a sibling thread, killed by a signal alone, and with nothing pending.
 # Fewer rounds than tests/linux/run.sh: each child is a new worker. The program execs itself by its
-# guest path, /t/spawn.
-rm -rf "$out/spawn-root"
-mkdir -p "$out/spawn-root"
-"$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$repository/tests/linux/spawn.c" -o "$out/spawn-root/spawn"
-spawn_command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='$prefix' WINEDEBUG=-all"
-spawn_command="$spawn_command '$wine' '$worker' run --mount '/t=$(windows_path "$out/spawn-root")' --argv0 /t/spawn"
-spawn_command="$spawn_command '$(windows_path "$out/spawn-root/spawn")' 8"
-status=0
-(cd "$out" && timeout "${TIMEOUT:-300}" sh -c "$spawn_command") >"$out/spawn.raw" 2>&1 </dev/null || status=$?
-tr -d '\r' <"$out/spawn.raw" >"$out/spawn.out"
-if [ "$status" -ne 0 ] || ! grep -qx PASSED "$out/spawn.out"; then
-    printf 'wine smoke: spawn failed (status %s):\n' "$status"
-    tail -n 20 "$out/spawn.out" | sed 's/^/    /'
-    problems=1
-fi
+# guest path, /t/spawn. It runs twice: position-independent (8 rounds), and with a fixed address
+# (2 rounds), as tests/linux/run.sh builds it, where each execve needs the very addresses the
+# program that calls it holds (windows_image_exec_overlaps).
+for spawn_build in pie:8 fixed:2; do
+    spawn_kind=${spawn_build%%:*}
+    spawn_rounds=${spawn_build#*:}
+    spawn_name=spawn-$spawn_kind
+    rm -rf "$out/$spawn_name-root"
+    mkdir -p "$out/$spawn_name-root"
+    if [ "$spawn_kind" = pie ]; then spawn_flags="-fPIE -pie"; else spawn_flags="-fno-PIE -no-pie"; fi
+    "$zig" cc -target x86_64-linux-musl -O1 -static $spawn_flags "$repository/tests/linux/spawn.c" \
+        -o "$out/$spawn_name-root/spawn"
+    spawn_command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='$prefix' WINEDEBUG=-all"
+    spawn_command="$spawn_command '$wine' '$worker' run --mount '/t=$(windows_path "$out/$spawn_name-root")'"
+    spawn_command="$spawn_command --argv0 /t/spawn '$(windows_path "$out/$spawn_name-root/spawn")' $spawn_rounds"
+    status=0
+    (cd "$out" && timeout "${TIMEOUT:-300}" sh -c "$spawn_command") >"$out/$spawn_name.raw" 2>&1 </dev/null ||
+        status=$?
+    tr -d '\r' <"$out/$spawn_name.raw" >"$out/$spawn_name.out"
+    if [ "$status" -ne 0 ] || ! grep -qx PASSED "$out/$spawn_name.out"; then
+        printf 'wine smoke: %s failed (status %s):\n' "$spawn_name" "$status"
+        tail -n 20 "$out/$spawn_name.out" | sed 's/^/    /'
+        problems=1
+    fi
+done
 
 # Credentials (tests/linux/cred.c, refactor/15-credentials.md): root by default, --user's ids and
 # a plain user's limits, and a chown to another owner refused on a host directory, where Wine keeps
@@ -359,13 +369,13 @@ for mode in 'kicks 1000' 'smc 20000'; do
 done
 
 # The root as an overlay of a tmpfs on a pack of the lower layer "smoke overlay" expects, which
-# runtime/windows/build.py packs. The checks run in one process: a fork child would start from an
+# runtime/tools/pack_rootfs.py packs. The checks run in one process: a fork child would start from an
 # empty tmpfs. The pack's files belong to root (ELFROOT3 records), as the guest is by default.
 if command -v python3 >/dev/null 2>&1; then
     rm -rf "$out/lower" "$out/rootfs.bin"
     "$out/smoke_pie" overlay-lower "$out/lower"
-    python3 -c 'import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); from build import pack_rootfs
-pack_rootfs(Path(sys.argv[2]), Path(sys.argv[3]).resolve(), (".",))' "$runtime/windows" "$out/lower" "$out/rootfs.bin"
+    python3 -c 'import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); from pack_rootfs import pack_rootfs
+pack_rootfs(Path(sys.argv[2]), Path(sys.argv[3]).resolve(), (".",))' "$runtime/tools" "$out/lower" "$out/rootfs.bin"
     rootfs=$(windows_path "$out/rootfs.bin")
     status=0
     (cd "$out" && timeout "${TIMEOUT:-300}" env -i HOME="$HOME" PATH=/usr/bin:/bin WINEPREFIX="$prefix" WINEDEBUG=-all \

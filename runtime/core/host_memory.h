@@ -9,10 +9,10 @@
 //
 // Every host section of sources.txt provides these functions, as it provides host_sync.c:
 //   Linux    a memfd (memfd_create): it grows and shrinks with ftruncate.
-//   macOS    an unlinked temporary file, as the worker's memfds are (macos/darwin_file.c).
+//   macOS    an unlinked temporary file, as the worker's memfds are (host/darwin/darwin_file.c).
 //   Windows  a section of the paging file made with SEC_RESERVE, of a fixed capacity: its pages
 //            are committed as the object grows, through any view, and every view of every process
-//            sees them (windows/memory.h maps such a section as a guest's shared mapping).
+//            sees them (host/win32/memory.h maps such a section as a guest's shared mapping).
 //
 // A handle is the host's: a file descriptor (close-on-exec) or a HANDLE (not inheritable). The
 // object holds `capacity` bytes at most; a caller that needs more makes a new object and copies.

@@ -10,7 +10,7 @@
 // old program only once the new one is prepared.
 
 #include "sys_exec.h"
-#include "vfs.h"
+#include "fs/builtin.h"
 
 typedef struct {
     KernelExec exec;  // the program file, argv and envp (sys_exec.h)
@@ -32,6 +32,6 @@ void kernel_program_release(KernelProgram *program);
 void kernel_program_loaded(KernelProgram *program);
 
 // Makes `program` what /proc/self shows: its path, arguments and executable.
-void kernel_program_show(KernelVfs *vfs, const KernelProgram *program);
+void kernel_program_show(KernelBuiltinMounts *vfs, const KernelProgram *program);
 
 #endif

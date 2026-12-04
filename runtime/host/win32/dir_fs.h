@@ -1,0 +1,50 @@
+#ifndef ELF_RUNTIME_WINDOWS_DIR_FS_H
+#define ELF_RUNTIME_WINDOWS_DIR_FS_H
+
+// A Windows directory as a guest file system (KernelFsOps, core/fs.h): a host directory mounted
+// into the guest (ELFRUN_MOUNT), or its root file system. What host/posix/dir_fs.h is on a POSIX
+// host.
+//
+// Paths are walked one component at a time with NtCreateFile relative to a directory handle, so
+// neither MAX_PATH nor the host's current directory matters, and every component is opened
+// without following reparse points (FILE_OPEN_REPARSE_POINT): the guest cannot leave the
+// directory through a host link. core/ resolves "." and ".." before a path gets here. Names are
+// stored with core/namecodec.h, so case-sensitive Linux names, and names Windows forbids, survive
+// on NTFS.
+//
+// Files opened here are Windows files (host/win32/host_file.h) owned by the DirFs. A directory node
+// is a directory handle; the root's belongs to the DirFs.
+//
+// Not yet: symbolic links (symlink is EPERM, readlink EINVAL), mknod, and ownership: every file
+// belongs to the guest's default user.
+
+#include "../../core/fs.h"
+#include "../../core/waiter.h"
+
+typedef struct {
+    void *root; // HANDLE of the directory
+    const KernelBlockHooks *block;
+    // What the directory entry cache keeps of its names (KernelFsCachePolicy, core/dcache.h).
+    // KERNEL_FS_CACHE_NONE unless the worker chooses KERNEL_FS_CACHE_REVALIDATE (an entry is checked
+    // by its file id and change time, fs_revalidate): the cache keeps up to 256 directory handles
+    // open, and a directory below which a handle is open may refuse to be renamed on NTFS, which
+    // has not been tried on Windows itself yet.
+    int cache;
+} WindowsDirFs;
+
+extern const KernelFsOps windows_dir_fs_ops;
+
+// The access a directory handle needs to be a DirFs root (FILE_LIST_DIRECTORY | FILE_TRAVERSE |
+// FILE_READ_ATTRIBUTES | SYNCHRONIZE): what a launcher opens a directory it hands to a worker with.
+#define WINDOWS_DIR_FS_ROOT_ACCESS (0x0001u | 0x0020u | 0x0080u | 0x00100000u)
+
+// Opens host directory `host_path` (UTF-16, any form CreateFileW takes). Returns 0 or a negative
+// Linux errno.
+int windows_dir_fs_init(WindowsDirFs *fs, const wchar_t *host_path, const KernelBlockHooks *block);
+// A directory handle opened with WINDOWS_DIR_FS_ROOT_ACCESS as the root. Takes `root` in every
+// case. Returns 0, or -ENOTDIR when it is not a directory.
+int windows_dir_fs_adopt(WindowsDirFs *fs, void *root, const KernelBlockHooks *block);
+void windows_dir_fs_destroy(WindowsDirFs *fs);
+KernelFsNode windows_dir_fs_root(const WindowsDirFs *fs);
+
+#endif

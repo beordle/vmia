@@ -139,7 +139,7 @@ def build(out, zig, cc, rootfs, wine):
     """Builds into OUT and returns the paths the runners need. OUT/root is the bench root (static
     programs at /bench/run); OUT/host the programs linked against the host's C library."""
     out.mkdir(parents=True, exist_ok=True)
-    subprocess.run(['sh', str(REPOSITORY / 'runtime/linux/build.sh'), str(out / 'build')], check=True,
+    subprocess.run(['sh', str(REPOSITORY / 'runtime/tools/build_linux.sh'), str(out / 'build')], check=True,
                    env={**os.environ, 'CC': cc})
     root = out / 'root'
     run_dir = root / 'bench/run'
@@ -164,7 +164,7 @@ def build(out, zig, cc, rootfs, wine):
             shutil.copy(HERE / script, rootfs / 'bench' / script)
     built = {'worker': out / 'build/elfrun-linux', 'root': root, 'host': host}
     if wine:
-        subprocess.run(['sh', str(REPOSITORY / 'runtime/windows/build_x86_64.sh'), str(out / 'win'),
+        subprocess.run(['sh', str(REPOSITORY / 'runtime/tools/build_windows.sh'), str(out / 'win'),
                         '--zig', zig, '--engine-test'], check=True, stdout=subprocess.DEVNULL)
         built['wine_worker'] = out / 'win/elfrun-engine-test.exe'
     return built

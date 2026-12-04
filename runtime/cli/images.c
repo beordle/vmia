@@ -80,7 +80,7 @@ int resolve_image(const char *spec, const char *req_platform, char rootfs_out[PA
 }
 
 // The guest's libraries and configuration as an ELFROOT3 image (core/fs/imagefs.h), as
-// windows/build.py pack_rootfs makes it: directories, regular files and symbolic links keep their
+// tools/pack_rootfs.py makes it: directories, regular files and symbolic links keep their
 // modes, links stay links wherever they point, and hard links share one copy of their data. A file
 // is root's unless the guest gave it an owner (its user.vmia.owner attribute, core/owner.h).
 typedef struct {

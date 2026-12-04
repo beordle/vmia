@@ -64,7 +64,7 @@ typedef struct KernelProcFs {
     int64_t (*get_pid)(void);
     int64_t (*get_ppid)(void);
     // The mount table the process's files are opened from: readlink("/proc/self/fd/N") of a file
-    // a mount's file system describes (KernelFsOps.describe_file). kernel_vfs_mount sets it.
+    // a mount's file system describes (KernelFsOps.describe_file). kernel_builtin_mount sets it.
     const KernelFiles *mounts;
     // The path an open host file has, for readlink("/proc/self/fd/N") of the files that neither
     // a mount (KernelFsOps.describe_file) nor the file itself (KernelFileOps.describe) names.

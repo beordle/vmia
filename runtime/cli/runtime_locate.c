@@ -69,6 +69,46 @@ static int file_newer_than(const char *a, const char *b) {
     if (stat(b, &sb) != 0) return 1;
     return sa.st_mtime > sb.st_mtime;
 }
+
+// Whether a file the targets of runtime/sources.txt build (a "target NAME: SECTION..." line names
+// a target's sections, a "[SECTION]" line starts one, its other lines are paths under runtime/), or
+// the manifest itself, is newer than `out`. A manifest that cannot be read counts as newer: build.
+static int targets_newer_than(const char *const targets[], size_t count, const char *out) {
+    char manifest[PATH_MAX];
+    snprintf(manifest, sizeof(manifest), "%s/runtime/sources.txt", g_repo_root);
+    FILE *f = fopen(manifest, "r");
+    if (!f) return 1;
+    char sections[2048] = " ", line[1024], section[256] = "";
+    int newer = file_newer_than(manifest, out);
+    // First the targets' sections, then the paths of those sections.
+    for (int pass = 0; pass < 2 && !newer; ++pass) {
+        rewind(f);
+        while (!newer && fgets(line, sizeof(line), f)) {
+            char word[256], name[256];
+            if (sscanf(line, "%255s", word) != 1 || word[0] == '#') continue;
+            if (pass == 0) {
+                if (sscanf(line, " target %255[^: \t]", name) != 1) continue;
+                for (size_t i = 0; i < count; ++i) {
+                    if (strcmp(name, targets[i]) != 0) continue;
+                    const char *rest = strchr(line, ':');
+                    for (int n = 0; rest && sscanf(rest + 1, "%255s%n", word, &n) == 1; rest += n) {
+                        size_t used = strlen(sections);
+                        snprintf(sections + used, sizeof(sections) - used, "%s ", word);
+                    }
+                }
+            } else if (word[0] == '[') {
+                snprintf(section, sizeof(section), " %.*s ", (int)strcspn(word + 1, "]"), word + 1);
+            } else if (section[0] && strcmp(word, "include") != 0 && strcmp(word, "target") != 0 &&
+                       strstr(sections, section)) {
+                char source[PATH_MAX];
+                snprintf(source, sizeof(source), "%s/runtime/%s", g_repo_root, word);
+                newer = file_newer_than(source, out);
+            }
+        }
+    }
+    fclose(f);
+    return newer;
+}
 #endif
 
 #ifdef VMIA_EMBED_RUNTIME
@@ -139,20 +179,10 @@ void ensure_macos_elfrun(char out[PATH_MAX]) {
 
     char build_sh[PATH_MAX];
     snprintf(build_sh, sizeof(build_sh), "%s/runtime/build.sh", g_repo_root);
-    static const char *const sources[] = {
-        "runtime/build.sh",
-        "runtime/core/linux.c",
-        "runtime/macos/worker.c",
-        "runtime/macos/fixed_native.c",
-        "runtime/macos/darwin_guest.c",
-        "runtime/arch/aarch64/shadow_emit.c",
-    };
-    int needs_build = !path_is_file(out) || access(out, X_OK) != 0;
-    for (size_t i = 0; !needs_build && i < sizeof(sources) / sizeof(sources[0]); ++i) {
-        char src[PATH_MAX];
-        snprintf(src, sizeof(src), "%s/%s", g_repo_root, sources[i]);
-        if (file_newer_than(src, out)) needs_build = 1;
-    }
+    // Out of date when build.sh, or a source of the programs it builds, changed since.
+    static const char *const targets[] = {"darwin-worker", "darwin-launcher"};
+    int needs_build = !path_is_file(out) || access(out, X_OK) != 0 || file_newer_than(build_sh, out) ||
+                      targets_newer_than(targets, sizeof(targets) / sizeof(targets[0]), out);
     if (!needs_build) return;
 
     fprintf(stderr, "[vmia] Building universal zero-Python ARM64 runtime...\n");
@@ -206,7 +236,7 @@ int run_x64_crossover(const char *rootfs, int cmdc, char **cmdv, int envc, char 
         char zig[PATH_MAX], build_sh[PATH_MAX];
         snprintf(zig, sizeof(zig), "%s/work/windows-runtime-tools/zig-aarch64-macos-0.15.2/zig", g_repo_root);
         if (!path_is_file(zig)) snprintf(zig, sizeof(zig), "zig");
-        snprintf(build_sh, sizeof(build_sh), "%s/runtime/windows/build_x86_64.sh", g_repo_root);
+        snprintf(build_sh, sizeof(build_sh), "%s/runtime/tools/build_windows.sh", g_repo_root);
         fprintf(stderr, "[vmia] Building the x86-64 Windows worker...\n");
         char *bargv[] = {"sh", build_sh, out_dir, "--zig", zig, "--engine-test", NULL};
         if (run_wait(bargv, 0) != 0) die("failed to build the x86-64 Windows worker");

@@ -209,6 +209,16 @@ static int walk_steps(const DirFs *fs, KernelFsNode dir, const char *path, int f
         return 0;
     }
 
+    // One name in `dir`, as core/ gives every call on a file system it walks node by node: nothing
+    // to walk, unless a link there is to be followed now.
+    size_t single = strcspn(path, "/");
+    if (single && !path[single] && single <= KERNEL_NAME_MAX && strcmp(path, ".") && strcmp(path, "..")) {
+        walk->name = path;
+        walk->nofollow = 1;
+        walk->unresolved = follow && lazy;
+        if (!follow || lazy) return 0;
+    }
+
     KernelWalk *steps = &walk->steps;
     const char *rest = path;
     int beneath = fast ? walk_beneath(fs, walk->fds[0], path) : -1;

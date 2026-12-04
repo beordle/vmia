@@ -287,9 +287,9 @@ def command_for(comparator, workload, root, args):
 
 
 def pack_for_wine(root, out):
-    """The rootfs as a pack for the Windows worker (runtime/windows/build.py), without /tmp."""
-    sys.path.insert(0, str(REPOSITORY / 'runtime/windows'))
-    from build import pack_rootfs
+    """The rootfs as a pack for the Windows worker (runtime/tools/pack_rootfs.py), without /tmp."""
+    sys.path.insert(0, str(REPOSITORY / 'runtime/tools'))
+    from pack_rootfs import pack_rootfs
     pack = (out / 'wine' / 'rootfs.bin').resolve()
     pack.parent.mkdir(parents=True, exist_ok=True)
     folders = sorted(entry.name for entry in root.iterdir() if entry.name not in ('tmp', 'proc', 'sys', 'dev'))
@@ -378,7 +378,7 @@ def run(args):
     out.mkdir(parents=True, exist_ok=True)
     root = build_rootfs(args.cache.resolve())
     if not args.worker:
-        subprocess.run(['sh', str(REPOSITORY / 'runtime/linux/build.sh'), str(out / 'build')], check=True)
+        subprocess.run(['sh', str(REPOSITORY / 'runtime/tools/build_linux.sh'), str(out / 'build')], check=True)
         args.worker = out / 'build/elfrun-linux'
     args.worker = Path(args.worker).resolve()
     (root / 'apps/run.sh').write_bytes((HERE / 'guest/run.sh').read_bytes())

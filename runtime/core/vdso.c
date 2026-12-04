@@ -433,8 +433,11 @@ static struct {
     int published;
     uint64_t base_count, mult;
     int64_t base_ns;
-    // The counter value from which the next refresh is due.
-    _Atomic uint64_t due;
+    // The time of the host's coarse clock from which the next refresh is due (0: at once). The
+    // check at each system call costs a read of that clock, a few nanoseconds where the counter
+    // (RDTSC) costs a dozen, and finds the refresh late by at most the clock's tick (1-4 ms on
+    // Linux, 15.6 ms on Windows), against intervals of 1-64 ms.
+    _Atomic int64_t due;
 } keeper;
 
 static uint64_t scale(uint64_t counts, uint64_t mult) {
@@ -452,7 +455,9 @@ static void keeper_lock(void) {
 
 static void keeper_unlock(void) { atomic_store_explicit(&keeper.busy, 0, memory_order_release); }
 
-void guest_vdso_clock_setup(const GuestVdsoCounter *counter) { keeper.counter = *counter; }
+void guest_vdso_clock_setup(const GuestVdsoCounter *counter) {
+    keeper.counter = *counter;
+}
 
 // The counter and the host's monotonic clock at about the same moment: of three reads, the one
 // whose two counter reads are closest.
@@ -564,8 +569,7 @@ static void refresh(void) {
     publish(vvar, count, host_ns + kernel_clock_offset_ns(), realtime_ns, keeper.rate);
     close_page(1, access);
     int64_t interval = span / 4 < MIN_INTERVAL_NS ? MIN_INTERVAL_NS : span / 4 > MAX_INTERVAL_NS ? MAX_INTERVAL_NS : span / 4;
-    // The interval in counts is the interval in nanoseconds at the rate turned over.
-    atomic_store_explicit(&keeper.due, keeper.base_count + rate_of((uint64_t)interval, keeper.rate), memory_order_relaxed);
+    atomic_store_explicit(&keeper.due, host_clock_coarse_ns() + interval, memory_order_relaxed);
 done:
     keeper_unlock();
 }
@@ -608,7 +612,7 @@ void guest_vdso_clock_attach(const MmSpace *space, KernelRwLock *lock, GuestAddr
 
 void guest_vdso_clock_tick(void) {
     if (!__atomic_load_n(&keeper.base, __ATOMIC_RELAXED)) return;
-    if (keeper.counter.read() < atomic_load_explicit(&keeper.due, memory_order_relaxed)) return;
+    if (host_clock_coarse_ns() < atomic_load_explicit(&keeper.due, memory_order_relaxed)) return;
     refresh();
 }
 

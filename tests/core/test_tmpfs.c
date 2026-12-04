@@ -6,7 +6,7 @@
 #include "guest_calls.h"
 #include "pipe.h"
 #include "sys_file.h"
-#include "vfs.h"
+#include "fs/builtin.h"
 
 #include <pthread.h>
 #include <stdio.h>
@@ -14,7 +14,7 @@
 #include <string.h>
 
 static KernelTmpFs root_fs;
-static KernelVfs vfs;
+static KernelBuiltinMounts vfs;
 
 // ---- Setup ------------------------------------------------------------------------------------
 
@@ -22,11 +22,11 @@ static void setup(void) {
     guest_calls_init();
     CHECK_EQ(kernel_tmpfs_init(&root_fs), 0);
     CHECK(kernel_files_mount(&files, "/", &kernel_tmpfs_ops, &root_fs, (KernelFsNode){0}, 0) != NULL);
-    kernel_vfs_init(&vfs, GUEST_X86_64, KERNEL_VFS_MOUNT_PROC | KERNEL_VFS_MOUNT_DEV | KERNEL_VFS_MOUNT_TMP, &memory,
-                    &table, fill_random, pid, ppid);
+    kernel_builtin_init(&vfs, GUEST_X86_64, KERNEL_BUILTIN_PROC | KERNEL_BUILTIN_DEV | KERNEL_BUILTIN_TMP, &memory,
+                        &table, fill_random, pid, ppid);
     char *argv[] = {"/bin/app", NULL};
-    kernel_vfs_set_process_info(&vfs, "/bin/app", 1, argv);
-    CHECK_EQ(kernel_vfs_mount(&vfs, &files), 0);
+    kernel_builtin_set_process_info(&vfs, "/bin/app", 1, argv);
+    CHECK_EQ(kernel_builtin_mount(&vfs, &files), 0);
 }
 
 // ---- Cases ------------------------------------------------------------------------------------

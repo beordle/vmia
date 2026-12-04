@@ -1,4 +1,4 @@
-// The Windows instance broker (runtime/windows/broker.h, refactor/13-broker.md) in real processes:
+// The Windows instance broker (runtime/host/win32/broker.h, refactor/13-broker.md) in real processes:
 // two instances, each a broker with one member, as the launcher makes them, without a sandbox.
 //
 // - A member imports a handle that a member of its own instance holds, and reads through it.
@@ -17,8 +17,8 @@
 //                                                the intruder's child, which asks the first broker
 // Exit status 0 means it passed.
 
-#include "windows/broker.h"
-#include "windows/children.h"
+#include "host/win32/broker.h"
+#include "host/win32/children.h"
 #include "core/errno_map.h"
 
 #include <stdio.h>

@@ -41,16 +41,4 @@
 
 ## 8.5 目录归位
 
-前面各阶段在现有目录里按目标接口重组代码，新文件直接放在目标位置，旧文件原地不动。这一步把剩下的文件搬到 [ARCHITECTURE.md](ARCHITECTURE.md) 规定的目录。**只移动和改名，不改任何一行逻辑**，这样 `git log --follow` 和 `git blame` 仍然可用。
-
-| 现在 | 目标 |
-| --- | --- |
-| `macos/` 里的宿主原语和代理文件系统 | `host/darwin/` |
-| `macos/` 里的 launcher、沙箱设置、supervisor、rootfs 代理进程 | `launcher/darwin/` |
-| `windows/` 里的宿主原语、镜像文件系统、目录文件系统 | `host/win32/` |
-| `windows/` 里的 AppContainer 启动代码 | `launcher/win32/` |
-| `core/linux.c` 拆分后剩下的分发器 | `core/syscall.c` |
-
-`sources.txt`、三个构建脚本、CI 配置、`cli/runtime_locate.c` 里的路径同步更新。
-
-**完成标准。** `runtime/` 顶层目录为：`abi/`、`arch/`、`cli/`、`core/`、`display/`、`engine/`、`host/`、`launcher/`、`tools/`、`worker/`。`macos/` 和 `windows/` 不再存在。交叉编译检查和单元测试通过。
+由 [19-layout.md](19-layout.md) 取代并完成：`runtime/` 顶层是 `abi/`、`arch/`、`cli/`、`core/`、`display/`、`engine/`、`host/`、`tools/`、`worker/`（另有文档目录 `refactor/`），`linux/`、`macos/`、`windows/` 不再存在。与本节原来的设想不同，没有 `launcher/<os>/`：launcher、broker、supervisor 这些宿主进程和宿主原语一起在 `host/<os>/`，免得出现第二条按宿主分的目录轴（19-layout.md 第 1 节）。`core/linux.c` 拆成 `core/trace.c`、`core/sys_misc.c`、`core/syscall.c`，`guest_initial_stack` 进了 `core/program.c`。
