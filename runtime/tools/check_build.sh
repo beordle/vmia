@@ -47,6 +47,13 @@
 #    tests/perf/baseline/linux-x86_64.json; fails above 1.75x the baseline ratio after a retry,
 #    warns above 1.25x. Skipped where L is, and when not root (native cases run in a chroot).
 #    Not in the default set: run it with --only P (tests/perf/README.md says why).
+# T  application matrix (tests/apps/apps.py run): real applications from Alpine packages (Go,
+#    Java, sqlite, redis, nginx, pip, apk, PostgreSQL, npm, gcc) each run a workload natively in a
+#    chroot and under the Linux worker; fails when one that passes natively fails under the worker
+#    or answers differently. Needs an x86-64 Linux host, root and the network (Alpine's mirror,
+#    PyPI, npm), and takes about half an hour: in no level, not even --full, and never chosen by
+#    the changes; run it with --only T. APPS_CACHE keeps its rootfs (default ~/.cache/vmia-apps).
+#    tests/apps/README.md says what each workload does.
 #
 # Environment:
 #   ZIG        zig executable (default: zig on PATH). Version 0.15.2 is known to work:
@@ -81,6 +88,7 @@ runtime/refactor/*                  -
 .github/*                           -
 tests/elf-runtime/*                 -
 tests/perf/*                        -
+tests/apps/*                        -
 runtime/cli/*                       -
 runtime/tools/macos-sdk-stubs/*     BG
 runtime/tools/wine_smoke.sh         S
@@ -443,12 +451,28 @@ check_P() {
     fi
 }
 
+check_T() {
+    if [ "$(uname -s)" != Linux ] || [ "$(uname -m)" != x86_64 ]; then
+        skip T "needs an x86-64 Linux host"
+    elif [ "$(id -u)" != 0 ]; then
+        skip T "needs root"
+    elif ! command -v python3 >/dev/null 2>&1; then
+        skip T "python3 not found"
+    elif CC="$cc" python3 "$runtime/../tests/apps/apps.py" run --out "$out/T" \
+            --cache "${APPS_CACHE:-$HOME/.cache/vmia-apps}" >"$out/T.log" 2>&1; then
+        pass T
+    else
+        grep '^apps: ' "$out/T.log" | grep -v ' ok$' | sed 's/^/    /' | tail -n 40
+        fail T "application matrix ($out/T/matrix.md)"
+    fi
+}
+
 # The checks run in stages, each check of a stage in parallel: first those that only build or
 # run unit tests, then those that run guest programs (L, S, N, M), so that the guests' timeouts do
-# not compete with the builds for the CPU, then R, which restores with M's workers, and last the
-# performance gate (P) on its own, since it measures. JOBS bounds how many run at once (default:
-# the CPU count; JOBS=1 runs them one after another). Each check writes its report to
-# $out/<check>.report; the
+# not compete with the builds for the CPU, then R, which restores with M's workers, then the
+# performance gate (P) on its own, since it measures, and last the application matrix (T). JOBS
+# bounds how many run at once (default: the CPU count; JOBS=1 runs them one after another). Each
+# check writes its report to $out/<check>.report; the
 # reports are printed in the order below as their stage ends, with how long each check took.
 jobs=${JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)}
 now() { date +%s; }
@@ -501,6 +525,8 @@ run_stage R
 report_stage R
 run_stage P
 report_stage P
+run_stage T
+report_stage T
 if [ -n "$failed" ]; then
     printf 'failed checks:%s [%ss]\n' "$failed" "$(( $(now) - started ))"
     exit 1
