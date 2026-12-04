@@ -818,7 +818,7 @@ static int64_t spawn_child(KernelTask *task, int32_t pid, const GuestContext *re
     if (regs->xsave) memcpy(thread.xsave, regs->xsave, regs->xsave_size);
     thread.regs.xsave = NULL;
 
-    size_t allocation_count = windows_allocations_list(worker.image.allocations, NULL, 0);
+    size_t allocation_count = windows_allocations_list(worker.image.allocations, &worker.image.memory, NULL, 0);
     WindowsAllocationRecord *allocations = malloc((allocation_count ? allocation_count : 1) * sizeof(*allocations));
     // The instance counts the child among the holders of the sockets it inherits from now on.
     int prepared = error ? error : kernel_files_fork_prepare(kernel_files, pid, 0);
@@ -834,7 +834,7 @@ static int64_t spawn_child(KernelTask *task, int32_t pid, const GuestContext *re
         at += length;
     }
     if (!error) {
-        windows_allocations_list(worker.image.allocations, allocations, allocation_count);
+        windows_allocations_list(worker.image.allocations, &worker.image.memory, allocations, allocation_count);
         error = kernel_handoff_put_files(&handoff, kernel_files, 0);
         if (!error) error = kernel_handoff_finish(&handoff);
     }

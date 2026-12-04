@@ -91,8 +91,10 @@ typedef struct {
     uint32_t shared, access;
 } WindowsAllocationRecord;
 
-// The allocations for a fork child: up to `capacity` of them in `out`; returns how many there are.
-size_t windows_allocations_list(const WindowsAllocation *allocations, WindowsAllocationRecord *out, size_t capacity);
+// The allocations for a fork child of the guest with `memory`, those its regions have some of but for
+// MADV_DONTFORK ones: up to `capacity` of them in `out`; returns how many there are.
+size_t windows_allocations_list(const WindowsAllocation *allocations, const GuestMemory *memory,
+                                WindowsAllocationRecord *out, size_t capacity);
 // In the child, once the private memory is back (windows_snapshot_restore_memory): the list of
 // them again in *out, and each shared mapping's view mapped where it was, its pages with the host
 // protection `protection` gives the permissions of `memory`'s regions. 0, or a negative Linux

@@ -12,7 +12,9 @@ enum { GUEST_EXEC = 1, GUEST_WRITE = 2, GUEST_READ = 4 };
 // GUEST_SHARED: a shared mapping (MAP_SHARED), which takes the whole granules it touches (core/mm.h).
 // GUEST_LOCKED: a locked mapping (MAP_LOCKED, Linux's VM_LOCKED), which msync(MS_INVALIDATE) and
 // madvise(MADV_DONTNEED) refuse.
-enum { GUEST_ANONYMOUS = 8, GUEST_WIPEONFORK = 32, GUEST_SHARED = 64, GUEST_LOCKED = 128 };
+// GUEST_WIPEONFORK, GUEST_DONTFORK: madvise(MADV_WIPEONFORK) memory, which a fork child has zeroed,
+// and madvise(MADV_DONTFORK) memory, which it does not have (core/mm.h, mm_advise).
+enum { GUEST_ANONYMOUS = 8, GUEST_DONTFORK = 16, GUEST_WIPEONFORK = 32, GUEST_SHARED = 64, GUEST_LOCKED = 128 };
 
 typedef struct {
     GuestAddress start;

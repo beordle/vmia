@@ -1,6 +1,6 @@
 # 推测式 fork：没有写时复制的宿主上的 fork
 
-本文是设计。第 11 节的第 1 步已经实施，第 13 节是它的记录（设计改动、测量、与本文原先说法的出入）；第 3、4 步暂停（第 13.2 节）。其余各节的行号和函数名对应提交 `870b55c`（`integ`）。第 12 节列出代码和最初的模型对不上的地方，以及本文怎样处理。
+本文是设计。第 11 节的第 1、2 步已经实施，第 13 节是它们的记录（设计改动、测量、与本文原先说法的出入）；第 3、4 步暂停（第 13.3 节）。其余各节的行号和函数名对应提交 `870b55c`（`integ`）。第 12 节列出代码和最初的模型对不上的地方，以及本文怎样处理。
 
 ## 0. 结论
 
@@ -291,8 +291,8 @@ fork 子进程做的事高度重复：同一个 shell 每次 `fork` 都写同一
 | 信号处理方式、掩码、备用栈、待决信号 | 处理方式是副本；掩码和备用栈随线程，join 时还原；子进程开始时没有待决信号（`kernel_signal_on_fork` 的语义） | 无 |
 | 凭据 | `setuid` 等改子进程自己的（`KernelVfork.cred` 保存父线程的） | 无 |
 | `MAP_SHARED` | 不保护，不记录：写入对父进程可见，与 Linux 一致 | 无 |
-| `MADV_WIPEONFORK` | 进入时把区域存档并清零，回滚时写回；物化时子进程带着它当前的内容（就是推测里的内容，开头是零） | 无。前提：今天 Windows 不记录这个建议（`mm_advise` 只检查参数，`GUEST_WIPEONFORK` 定义了但没人用），今天的拷贝路径也不清零，要先修（第 11 节第 2 步） |
-| `MADV_DONTFORK` | 有这种区域就不推测，走今天的路 | 无。同上，今天的拷贝路径也要先学会不拷贝它 |
+| `MADV_WIPEONFORK` | 进入时把区域存档并清零，回滚时写回；物化时子进程带着它当前的内容（就是推测里的内容，开头是零） | 无。前提（`mm_advise` 把建议记进区域、拷贝路径把它清零）已由第 2 步做到（第 13.2 节） |
+| `MADV_DONTFORK` | 有这种区域就不推测，走今天的路 | 无。拷贝路径已经不拷贝它（第 13.2 节） |
 | 不继承的东西 | POSIX 记录锁（会触发物化）、定时器（会触发物化；今天 Windows 没有）、待决信号（清空）、`PR_SET_PDEATHSIG`（子进程在表里的新一行，清零） | 无 |
 | CPU 时间 | 读进程 CPU 时间的调用触发物化 | 无 |
 | robust futex | 子进程 `set_robust_list` 记在它自己的一行；`_exit` 出口在 `kernel_vfork_exit` 之前走它的 robust list（今天的 `kernel_vfork_exit` 不走，vfork 子进程不注册，推测子进程会注册：glibc 的 `fork` 在子进程里重新注册，musl 在子进程第一次锁 robust 互斥量时注册）。私有内存里的标记随回滚消失，共享内存里的留下，正是 Linux 的结果 | 无 |
@@ -455,6 +455,16 @@ wine 下的 Windows worker（engine-test 构建，`micro -b 3000`，旧、新交
 
 测试：`tests/linux/spawn.c`（fork、fork+exec、vfork+exec、`posix_spawn`、嵌套的 fork+exec、多线程进程里的这些、vfork 子进程的三个语义检查、robust 互斥量，新加的 `many-descriptors`：40 个描述符经 fork 和 `posix_spawn` 都到子进程，超过一条 `SCM_RIGHTS` 消息，Linux 走退回路径）在 native、Linux worker 和 wine smoke（PIE 8 轮、固定地址 2 轮）都通过；fork 快照的描述符换成共用代码后，wine smoke 的 `unix.c`、tmpfs、dlopen 的 fork 模式照常通过。
 
-### 13.2 暂停的部分
+### 13.2 第 2 步：`MADV_WIPEONFORK`、`MADV_DONTFORK`
 
-第 3 步（第一级推测式 fork）和第 4 步（池）暂停：正在评估另一条路，一个实例的所有 guest 进程放在同一个宿主进程里（每个进程一个地址窗口，翻译器给内存操作数加上窗口的基址），那样 Windows 上的 `fork` 是进程内的写时复制映射，推测可能就不需要了。第二级（2a、2b）本来就不在这次的范围内，保持第 5.2 节的样子。第 1 步与那条路不冲突：exec 记录是"从一份记录起一个干净的进程"。
+这是安全问题：OpenSSL 的随机数生成器靠一页 `MADV_WIPEONFORK` 内存发现自己在 fork 出的子进程里（页里的非零字在子进程里读成零，于是重新播种）。以前 Windows worker 的 fork 把这页原样拷给子进程，父子进程会产出同样的随机数；`MADV_DONTFORK` 的内存子进程也照样拿到。
+
+- **core 记录建议**：`mm_advise` 把 `MADV_DONTFORK`/`MADV_DOFORK` 记成区域的 `GUEST_DONTFORK`（新加，16），`MADV_WIPEONFORK`/`MADV_KEEPONFORK` 记成 `GUEST_WIPEONFORK`（原来就定义了，没人用），区域在建议的边界上分开，`mprotect` 保留它们，`mmap` 覆盖时清掉。与 Linux 一样，`MADV_WIPEONFORK` 只接受私有匿名内存，其余返回 `EINVAL`。宿主照样收到这条建议：自己 fork 的宿主（Linux）由宿主内核执行它。区域记录里的"替换一组位"（`record` 的 `RECORD_FLAGS`）也给 `mm_record_protect` 用，不是另一份代码。栈在这里是一个区域，只对栈的一部分给的这两种建议返回 `EINVAL`（Linux 会把栈的 VMA 分开）。
+- **Windows 的 fork 快照执行它**（`host/win32/fork.c`）：`GUEST_DONTFORK` 的区域不进快照的区域表、不保留地址、不拷内容，子进程里没有它（栈是 `DONTFORK` 时子进程没有栈区域）；`windows_allocations_list` 只列出子进程还有区域在其中的分配，所以只属于 `DONTFORK` 区域的共享视图和保留也不交给子进程。`GUEST_WIPEONFORK` 的私有区域照样保留地址，但不写内容部分，子进程里提交成新内存（读出来是零）。
+- 第 2 节"进程有 `MADV_DONTFORK` 的区域就不推测"和第 7 节表里这两行的前提现在成立了。
+
+测试：`tests/linux/spawn.c` 的 `fork-advice` 按 OpenSSL 的做法检查（`MADV_WIPEONFORK` 的页在子进程里是零，下一页不是；`MADV_DONTFORK` 的页在子进程里 `mprotect` 返回 `ENOMEM`；`MADV_KEEPONFORK`、`MADV_DOFORK` 之后子进程又都有；共享内存上的 `MADV_WIPEONFORK` 是 `EINVAL`；父进程的页不变），在 native、Linux worker、wine smoke 上通过；旧的 Windows worker 上失败。`tests/core/test_mm.c` 检查区域的记录（分开、经过 `mprotect`、撤销、共享内存的 `EINVAL`）。
+
+### 13.3 暂停的部分
+
+第 3 步（第一级推测式 fork）和第 4 步（池）暂停：正在评估另一条路，一个实例的所有 guest 进程放在同一个宿主进程里（每个进程一个地址窗口，翻译器给内存操作数加上窗口的基址），那样 Windows 上的 `fork` 是进程内的写时复制映射，推测可能就不需要了。第二级（2a、2b）本来就不在这次的范围内，保持第 5.2 节的样子。第 1、2 步与那条路不冲突：exec 记录是"从一份记录起一个干净的进程"，`MADV_WIPEONFORK`、`MADV_DONTFORK` 的区域记录在 core，任何靠拷贝做 `fork` 的宿主都要用。
