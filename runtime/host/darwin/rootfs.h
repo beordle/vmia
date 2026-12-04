@@ -22,7 +22,7 @@
 // an open file that the sandbox keeps from the worker; the socket queries serve the guest's Unix
 // socket names (local_namespace.h).
 enum RootfsQuery {
-    ROOTFS_MOUNTS,   // which mounts exist, and which of them are writable
+    ROOTFS_MOUNTS,   // which mounts exist, which of them are writable, which immutable
     ROOTFS_OPEN,     // node, path, flags (KOPEN_*), mode: the open file in the reply's descriptor
     ROOTFS_STAT,     // node, path, flags (nonzero: do not follow)
     ROOTFS_STATFS,   // node, path
@@ -73,7 +73,7 @@ typedef struct {
         KernelStatfs statfs;
         char path[ROOTFS_PATH_MAX]; // READLINK, DESCRIBE and SOCKET_NAME, NUL-terminated
         struct {
-            unsigned present, writable; // one bit per mount
+            unsigned present, writable, immutable; // one bit per mount
         } mounts;
     };
 } RootfsReply;
@@ -98,6 +98,7 @@ typedef struct {
     const char *prefix; // where the guest sees it
     DirFs dir;
     int present, writable;
+    int immutable; // nothing changes it while the guest runs: the worker indexes it (core/fs/indexfs.h)
 } RootfsMount;
 
 typedef struct {
@@ -106,7 +107,8 @@ typedef struct {
 } Rootfs;
 
 // The guest's root directory `root`; with `home`, that directory as /root; in an instance, a new
-// scratch directory as /tmp. The root is writable only with ELFRUN_WRITABLE_ROOT=1. Returns 0, or
+// scratch directory as /tmp. The root is writable only with ELFRUN_WRITABLE_ROOT=1; with
+// ELFRUN_ROOT_CACHE=immutable instead, nothing changes it while the guest runs. Returns 0, or
 // -1 with errno set.
 int rootfs_init(Rootfs *fs, const char *root, const char *home, int instance);
 void rootfs_destroy(Rootfs *fs);

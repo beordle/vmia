@@ -218,6 +218,7 @@ static int received(const Rootfs *fs, const RootfsMessage *message, size_t bytes
         for (int mount = 0; mount < ROOTFS_MOUNT_COUNT; ++mount) {
             reply->mounts.present |= (unsigned)fs->mounts[mount].present << mount;
             reply->mounts.writable |= (unsigned)(fs->mounts[mount].present && fs->mounts[mount].writable) << mount;
+            reply->mounts.immutable |= (unsigned)(fs->mounts[mount].present && fs->mounts[mount].immutable) << mount;
         }
         return 0;
     }
