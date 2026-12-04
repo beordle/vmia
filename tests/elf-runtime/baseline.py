@@ -38,6 +38,8 @@ CAPABILITIES = {
     'objects.scm-tmpfs': 'SCM_RIGHTS · tmpfs',
     'objects.scm-event': 'SCM_RIGHTS · 事件对象',
     'objects.scm-epoll': 'SCM_RIGHTS · epoll',
+    'devices.serial-pty': '宿主串口 · PTY 对照',
+    'devices.serial-usb': '宿主串口 · USB 实物',
     'snapshot.restore': '快照恢复',
     'isolation.host-boundary': '宿主隔离',
     'app.go-preempt': 'Go 抢占与 GC',

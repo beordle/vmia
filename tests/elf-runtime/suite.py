@@ -480,10 +480,12 @@ def check_tmux_session(command, timeout):
         time.sleep(0.05)
 
 
-def start_instance(launcher, root, control, supervisors, home=None):
+def start_instance(launcher, root, control, supervisors, home=None, serial=()):
     command = [launcher, 'instance', '--rootfs', root]
     if home is not None:
         command += ['--home', home]
+    for host_path, guest_path in serial:
+        command += ['--serial', host_path, guest_path]
     process = subprocess.Popen([*command, control],
                                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     supervisors.append((control, process))

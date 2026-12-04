@@ -173,11 +173,21 @@ static int devfs_open(void *instance, KernelFsNode dir, const char *relative, ui
             {"random", 104, KERNEL_DT_CHR}, {"shm", 105, KERNEL_DT_DIR},     {"net", TUN_DIRECTORY_INO, KERNEL_DT_DIR},
             {"fuse", FUSE_INO, KERNEL_DT_CHR},
         };
-        KernelDirEntry *entries = malloc(sizeof(fixed));
+        size_t count = sizeof(fixed) / sizeof(fixed[0]);
+        unsigned serial_count = 0;
+        for (unsigned port = 1; port <= KERNEL_SERIAL_PORTS; ++port)
+            serial_count += kernel_serial_has(fs->serial.ports, port);
+        KernelDirEntry *entries = malloc((count + serial_count) * sizeof(*entries));
         if (!entries) return -LINUX_ENOMEM;
         memcpy(entries, fixed, sizeof(fixed));
-        return kernel_listing_open(fs, "", entries, sizeof(fixed) / sizeof(fixed[0]), 10, LINUX_TMPFS_MAGIC, kflags,
-                                   out);
+        for (unsigned port = 1; port <= KERNEL_SERIAL_PORTS; ++port) {
+            if (!kernel_serial_has(fs->serial.ports, port)) continue;
+            KernelStat info;
+            kernel_serial_stat(port, &info);
+            entries[count] = (KernelDirEntry){.ino = info.ino, .type = KERNEL_DT_CHR};
+            kernel_serial_name(port, entries[count++].name);
+        }
+        return kernel_listing_open(fs, "", entries, count, 10, LINUX_TMPFS_MAGIC, kflags, out);
     }
     int fd = magic_link(name);
     if (fd != -1) {
@@ -206,6 +216,14 @@ static int devfs_open(void *instance, KernelFsNode dir, const char *relative, ui
         if (kflags & KOPEN_DIRECTORY) return -LINUX_ENOTDIR;
         KernelTask *task = kernel_current;
         return kernel_fuse_device_open(task && task->process ? task->process->instance : NULL, fs->files, kflags, out);
+    }
+    unsigned serial = kernel_serial_port(name);
+    if (kernel_serial_has(fs->serial.ports, serial)) {
+        if (kflags & KOPEN_DIRECTORY) return -LINUX_ENOTDIR;
+        if (kflags & KOPEN_PATH) return -LINUX_EOPNOTSUPP;
+        if ((kflags & (KOPEN_CREAT | KOPEN_EXCL)) == (KOPEN_CREAT | KOPEN_EXCL)) return -LINUX_EEXIST;
+        *out = (KernelOpened){0};
+        return fs->serial.open ? fs->serial.open(serial, kflags, &out->resource) : -LINUX_ENODEV;
     }
     int index = device_index(name);
     if (index < 0) return -LINUX_ENOENT;
@@ -262,6 +280,11 @@ static int devfs_stat(void *instance, KernelFsNode dir, const char *relative, in
         out->rdev = ((uint64_t)out->rdev_major << 8) | out->rdev_minor;
         return 0;
     }
+    unsigned serial = kernel_serial_port(name);
+    if (kernel_serial_has(fs->serial.ports, serial)) {
+        kernel_serial_stat(serial, out);
+        return 0;
+    }
     int fd = magic_link(name);
     if (fd < 0 || !guest_fd_get(fs->files, fd)) return -LINUX_ENOENT;
     if (!nofollow) return KERNEL_FS_STAT_OPENED;
@@ -271,12 +294,15 @@ static int devfs_stat(void *instance, KernelFsNode dir, const char *relative, in
 }
 
 static int64_t devfs_readlink(void *instance, KernelFsNode dir, const char *relative, char *out, size_t cap) {
-    (void)instance;
+    KernelDevFs *fs = instance;
     char name[KERNEL_PATH_MAX];
     int error = kernel_generated_path(dir, relative, name, sizeof(name));
     if (error) return error;
     int fd = magic_link(name);
-    if (fd < 0 || fd > 2) return defines(name) ? -LINUX_EINVAL : -LINUX_ENOENT;
+    if (fd < 0 || fd > 2) {
+        int defined = defines(name) || kernel_serial_has(fs->serial.ports, kernel_serial_port(name));
+        return defined ? -LINUX_EINVAL : -LINUX_ENOENT;
+    }
     char target[] = "/proc/self/fd/0";
     target[sizeof(target) - 2] = (char)('0' + fd);
     size_t length = sizeof(target) - 1 < cap ? sizeof(target) - 1 : cap;

@@ -14,6 +14,7 @@ import tempfile
 from baseline import atomic_write, record_report, render
 from go_fixtures import GO_ENV, GO_STRESS, GO_WORKLOADS, fixture_path as go_fixture_path
 from provenance import REPOSITORY, clean_revision, finished_run
+from serial_probe import check_serial_hardware, check_serial_pty
 from suite import CrossOver, check_windows_isolation, check_x86_generated_code, check_x86_red_zone
 from suite import check_x86_static, clean_environment, clean_instances, expect, file_sha256, run, start_instance
 
@@ -64,6 +65,12 @@ COMMON = {
     'objects.scm-event': Case(SCOPE, ('--event-rights',), suffix=b'DONE\n', freestanding=False),
     'objects.scm-epoll': Case(SCOPE, ('--epoll-rights',), suffix=b'DONE\n', freestanding=False),
 }
+SERIAL = {
+    'devices.serial-pty': Case(FIXTURES / 'serial_port.c', freestanding=False,
+                               stdout=b'host serial PTY round trip and hangup OK\n'),
+    'devices.serial-usb': Case(FIXTURES / 'serial_port.c', freestanding=False,
+                               stdout=b'host serial hardware loopback OK\n'),
+}
 
 
 def cases_for(architecture):
@@ -88,7 +95,7 @@ def elf_path(directory, architecture, case):
 
 
 def build_fixtures(directory, architecture, zig):
-    cases = {case.source: case for case in cases_for(architecture).values()}
+    cases = {case.source: case for case in (*cases_for(architecture).values(), *SERIAL.values())}
     for source, case in cases.items():
         output = elf_path(directory, architecture, case)
         output.parent.mkdir(parents=True, exist_ok=True)
@@ -187,6 +194,12 @@ def run_probes(args):
 
     starting_revision = clean_revision()
     cases = cases_for(architecture)
+    if args.platform in (*NATIVE, 'macos-arm64'):
+        cases['devices.serial-pty'] = SERIAL['devices.serial-pty']
+        if args.serial_loopback:
+            cases['devices.serial-usb'] = SERIAL['devices.serial-usb']
+    if args.serial_loopback and 'devices.serial-usb' not in cases:
+        raise ValueError(f'{args.platform}: serial loopback probe is not connected to this backend')
     if args.go_fixtures:
         cases.update((name, Case(workload.source, stdout=workload.stdout, timeout=workload.timeout,
                                  network=name == GO_STRESS)) for name, workload in GO_WORKLOADS.items())
@@ -221,7 +234,14 @@ def run_probes(args):
                 case = cases[name]
                 binary = binary_for(name)
                 row['fixture_sha256'] = file_sha256(binary)
-                check_case(args, name, case, binary)
+                if name == 'devices.serial-pty':
+                    check_serial_pty(args.worker if args.platform == 'macos-arm64' else None,
+                                     binary, clean_environment(), case.stdout)
+                elif name == 'devices.serial-usb':
+                    check_serial_hardware(args.worker if args.platform == 'macos-arm64' else None,
+                                          binary, args.serial_loopback, clean_environment(), case.stdout)
+                else:
+                    check_case(args, name, case, binary)
         except (OSError, AssertionError, subprocess.TimeoutExpired) as error:
             row.update(result='FAIL', detail=str(error))
         results.append(row)
@@ -279,6 +299,7 @@ def main():
     probe.add_argument('--worker', type=lambda p: Path(p).resolve())
     probe.add_argument('--crossover-wine', type=lambda p: Path(p).resolve())
     probe.add_argument('--crossover-bottle')
+    probe.add_argument('--serial-loopback', type=Path, help='USB serial device with a physical TX/RX loopback')
     probe.add_argument('--case', action='append')
     snapshots = actions.add_parser('linux-snapshots', help='collect Linux results from the golden snapshot suite')
     snapshots.add_argument('--worker', type=lambda p: Path(p).resolve(), required=True)

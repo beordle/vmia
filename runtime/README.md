@@ -125,6 +125,21 @@ The instance provides `/dev/null`, `/dev/ptmx`, `/dev/pts/N` and `/dev/tty`. The
 
 The event layer supplies `poll` and `ppoll` readiness for native FDs and eventfd, including bounded and indefinite waits. A wait retains the open file descriptions across the blocking host call. The optional Linux signal-mask swap is pending. Windows currently has its own execution worker and FD event provider. [Linux poll implementation](https://github.com/torvalds/linux/blob/master/fs/select.c) · [Instance regression](../tests/elf-runtime/README.md#运行时实例)
 
+### Host serial ports on macOS ARM64
+
+`elfrun serial-list` enumerates IOKit callout ports. For USB-backed ports it reports the vendor and product IDs and the serial number when available. The host driver exposes the serial stream and the instance supervisor authorizes individual ports. The `--serial` option can be repeated.
+
+```sh
+"$build/elfrun" serial-list
+"$build/elfrun" instance --rootfs "$rootfs" --serial /dev/cu.usbmodem123 /dev/ttyACM0 "$control"
+# In another terminal, open the mapped port from a Linux ELF.
+"$build/elfrun" run --instance "$control" /usr/bin/my-serial-app /dev/ttyACM0
+```
+
+The common devfs publishes the selected `/dev/ttyUSB0`–`ttyUSB31` and `/dev/ttyACM0`–`ttyACM31` nodes. Each open asks the instance broker for a host handle and enters the standard open-file-description lifecycle. The worker uses that handle for stream I/O and readiness. The broker opens the port without waiting for carrier and applies the requested blocking mode to subsequent I/O. It applies Linux termios and serial controls supported by the host driver. Authorization binds to the current IOKit device instance. Restart the runtime instance with an explicit mapping after unplugging and reconnecting a USB serial adapter.
+
+Linux uses the same guest ABI and test ELF against the native tty driver as a reference. The Windows COM adapter can publish the same devfs nodes through `KernelSerialDevices`. Its broker will resolve authorized COM ports, own the Win32 handles and implement serial I/O and readiness for the shared FD layer.
+
 ### Linux vDSO
 
 The common ELF builder publishes a versioned RX image through `AT_SYSINFO_EHDR` on each launch and `execve`. The ARM64 image exports `__kernel_clock_gettime`, `__kernel_clock_getres`, `__kernel_gettimeofday` and `__kernel_rt_sigreturn` under `LINUX_2.6.39`. The x86-64 image exports the corresponding clock functions and `__vdso_time` under `LINUX_2.6`. The clock exports enter the same Linux clock adapter as the raw syscalls. A fast clock can use a host-specific entry or a read-only calibration page, with the syscall route available for unsupported clocks. gVisor maps such a parameter page and publishes calibrated clock values using a sequence counter. [Linux vDSO ABI](https://www.kernel.org/doc/html/latest/admin-guide/abi-stable.html#vdso) · [Linux ARM64 exports](https://github.com/torvalds/linux/blob/master/arch/arm64/kernel/vdso/vdso.lds.S) · [gVisor parameter page](https://github.com/google/gvisor/blob/5b3efba64e90f2845228f40020347220c527f9e8/pkg/sentry/kernel/vdso.go)

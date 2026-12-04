@@ -66,16 +66,32 @@ static int run_standalone(const char *worker, const char *rootfs, char *argv[], 
 }
 
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "serial-list")) {
+        int error = darwin_serial_list();
+        return error ? failed("list host serial ports", error) : 0;
+    }
     if (argc == 3 && !strcmp(argv[1], "instance-stop")) return instance_stop(argv[2]);
     if (argc >= 5 && !strcmp(argv[1], "run") && !strcmp(argv[2], "--instance"))
         return instance_run(argv[3], argv + 4);
     char worker[PATH_MAX];
     int error = worker_path(worker);
     if (error) return failed("resolve worker path", error);
-    if (argc == 5 && !strcmp(argv[1], "instance") && !strcmp(argv[2], "--rootfs"))
-        return instance_serve(worker, argv[3], NULL, argv[4]);
-    if (argc == 7 && !strcmp(argv[1], "instance") && !strcmp(argv[2], "--rootfs") && !strcmp(argv[4], "--home"))
-        return instance_serve(worker, argv[3], argv[5], argv[6]);
+    if (argc >= 5 && !strcmp(argv[1], "instance") && !strcmp(argv[2], "--rootfs")) {
+        DarwinSerialConfig serial = {0};
+        const char *home = NULL;
+        int index = 4;
+        for (; index < argc - 1; ) {
+            if (!strcmp(argv[index], "--home") && !home && index + 1 < argc - 1) {
+                home = argv[index + 1];
+                index += 2;
+            } else if (!strcmp(argv[index], "--serial") && index + 2 < argc - 1) {
+                int error = darwin_serial_authorize(&serial, argv[index + 1], argv[index + 2]);
+                if (error) return failed("authorize instance serial port", error);
+                index += 3;
+            } else break;
+        }
+        if (index == argc - 1) return instance_serve(worker, argv[3], home, argv[index], &serial);
+    }
     if (argc >= 3 && !strcmp(argv[1], "run")) {
         unsigned options = worker_options();
         if (argc >= 5 && !strcmp(argv[2], "--rootfs"))
@@ -84,7 +100,8 @@ int main(int argc, char **argv) {
             return run_standalone(worker, NULL, argv + 1, options);
     }
     fputs("usage: elfrun run [--rootfs DIRECTORY | --instance CONTROL] ELF [ARG...]\n"
-          "       elfrun instance --rootfs DIRECTORY [--home DIRECTORY] CONTROL\n"
+          "       elfrun instance --rootfs DIRECTORY [--home DIRECTORY] [--serial HOST GUEST]... CONTROL\n"
+          "       elfrun serial-list\n"
           "       elfrun instance-stop CONTROL\n", stderr);
     return 2;
 }

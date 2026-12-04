@@ -24,7 +24,8 @@ cli_sources=$(runtime_target_sources "$source_dir" darwin-cli)
 worker_sources=$(runtime_target_sources "$source_dir" darwin-worker)
 worker_cflags=$(runtime_target_cflags "$source_dir" darwin-worker)
 # shellcheck disable=SC2086 # one path or flag per word; paths contain no spaces
-xcrun clang -O2 -Wall -Wextra -Werror -I "$source_dir" $launcher_cflags $launcher_sources -o "$build_dir/elfrun"
+xcrun clang -O2 -Wall -Wextra -Werror -I "$source_dir" $launcher_cflags $launcher_sources \
+    -framework IOKit -framework CoreFoundation -o "$build_dir/elfrun"
 # shellcheck disable=SC2086
 xcrun clang -std=c11 -O2 -Wall -Wextra -Werror $cli_sources \
     -fobjc-arc -framework Cocoa -framework QuartzCore -framework IOSurface -o "$build_dir/vmia"
