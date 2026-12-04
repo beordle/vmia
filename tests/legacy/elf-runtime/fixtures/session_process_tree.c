@@ -6,6 +6,7 @@
 #include <sched.h>
 #include <signal.h>
 #include <stdatomic.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -14,6 +15,11 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#if defined(__x86_64__)
+#include <cpuid.h>
+#endif
+
+enum { CHECKPOINT_MPX = 6 };
 
 static _Thread_local volatile unsigned tls_cookie;
 
@@ -75,6 +81,38 @@ static void check_identity(pid_t pid, pid_t tid, pid_t parent, unsigned cookie) 
           "session preserves guest PID, TID, parent and TLS");
 }
 
+#if defined(__x86_64__)
+static void check_mpx_register(int initialize) {
+    enum { BNDCSR = 4, XSTATE_BV = 512, XSAVE_EXTENDED = 576 };
+    const uint32_t mask = UINT32_C(1) << BNDCSR;
+    // Set BNDPRESERVE with bounds checking disabled.
+    const uint64_t config = 2;
+    _Alignas(64) unsigned char area[4096] = {0};
+    unsigned eax, ebx, ecx, edx;
+    check(__get_cpuid(1, &eax, &ebx, &ecx, &edx) && (ecx & bit_OSXSAVE),
+          "MPX test requires OSXSAVE");
+    __asm__ volatile("xgetbv" : "=a"(eax), "=d"(edx) : "c"(0));
+    check(eax & mask, "MPX test requires BNDCSR enabled by the kernel");
+    unsigned size, offset;
+    check(__get_cpuid_count(0xd, BNDCSR, &size, &offset, &ecx, &edx) &&
+              size >= 2 * sizeof(config) && offset >= XSAVE_EXTENDED &&
+              offset <= sizeof(area) && size <= sizeof(area) - offset,
+          "locate BNDCSR in the standard XSAVE area");
+    if (initialize) {
+        uint64_t features = mask;
+        memcpy(area + XSTATE_BV, &features, sizeof(features));
+        memcpy(area + offset, &config, sizeof(config));
+        __asm__ volatile("xrstor64 (%0)" : : "r"(area), "a"(mask), "d"(0) : "memory");
+        memset(area, 0, sizeof(area));
+    }
+    __asm__ volatile("xsave64 (%0)" : : "r"(area), "a"(mask), "d"(0) : "memory");
+    uint64_t features, actual;
+    memcpy(&features, area + XSTATE_BV, sizeof(features));
+    memcpy(&actual, area + offset, sizeof(actual));
+    check((features & mask) && actual == config, "child worker retains non-default BNDCSR");
+}
+#endif
+
 static void *advance_worker(void *argument) {
     struct Worker *worker = argument;
     tls_cookie = worker->cookie;
@@ -82,6 +120,10 @@ static void *advance_worker(void *argument) {
     worker->cookie_address = &tls_cookie;
     worker->tid = gettid();
     pid_t pid = getpid(), parent = getppid();
+#if defined(__x86_64__)
+    int mpx = worker->checkpoint == CHECKPOINT_MPX && worker->payload >= 0;
+    if (mpx) check_mpx_register(1);
+#endif
     worker->progress = 1;
     check_pthread(pthread_cond_signal(&worker->condition), "announce worker");
     if (worker->checkpoint && worker->payload >= 0) {
@@ -97,6 +139,9 @@ static void *advance_worker(void *argument) {
         } else {
             check(result == 0, "shared futex waiter resumes on its matching bit");
         }
+#if defined(__x86_64__)
+        if (mpx) check_mpx_register(0);
+#endif
     }
     if (!worker->checkpoint || worker->checkpoint == 4 || worker->payload < 0) {
         while (!worker->go)
@@ -193,6 +238,9 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[2], "save-fails")) checkpoint = 2;
         else if (!strcmp(argv[2], "unsupported")) checkpoint = 3;
         else if (!strcmp(argv[2], "timeout")) checkpoint = 4;
+#if defined(__x86_64__)
+        else if (!strcmp(argv[2], "mpx")) checkpoint = CHECKPOINT_MPX;
+#endif
         else check(0, "unknown session fixture mode");
     }
     if (checkpoint == 3) check(socket(AF_INET, SOCK_STREAM, 0) >= 0, "create an unsupported open descriptor");

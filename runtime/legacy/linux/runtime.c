@@ -1474,7 +1474,6 @@ static int source_supervisor(uint64_t entry, uint64_t sp) {
             error = core->error ? core->error : linux_session_publish();
             session_checkpoint_finish(core, error);
             if (error) {
-                linux_session_discard();
                 fprintf(stderr, "vmia: save session checkpoint: %s\n", strerror(-error));
                 pthread_cond_broadcast(&linux_session->changed);
             } else {
@@ -1488,6 +1487,8 @@ static int source_supervisor(uint64_t entry, uint64_t sp) {
                 return 0;
             }
         }
+        // Workers can abort during freezing, before the publish path runs.
+        if (core->phase == SESSION_ABORTED) linux_session_discard();
         saving = core->phase == SESSION_FREEZING || core->phase == SESSION_CAPTURING;
         pthread_mutex_unlock(&linux_session->gate);
     }

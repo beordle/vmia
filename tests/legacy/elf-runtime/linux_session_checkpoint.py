@@ -91,6 +91,7 @@ def check_restore(vmia, snap, env, old, timeout=15):
 
 
 def checkpoint(vmia, snap, env, mode, failure=None):
+    destination_exists = snap.exists()
     with live_session([vmia, 'checkpoint', '--session', snap, '--', '/bin/probe', '/root/sequence', mode], env) as process:
         with selectors.DefaultSelector() as ready:
             ready.register(process.stdout, selectors.EVENT_READ)
@@ -107,6 +108,9 @@ def checkpoint(vmia, snap, env, mode, failure=None):
                 assert ready.select(10), 'host freeze did not report the expected save error'
             line = process.stderr.readline()
             assert wait_until(lambda: blocked_workers(process.pid), 'original waits did not thaw') == old
+            wait_until(lambda: not list(snap.parent.glob(f'{snap.name}.tmp.*')),
+                       'failed save left a temporary image while the original workers were live')
+            assert snap.exists() == destination_exists, 'failed save changed the destination'
             stdout, stderr = process.communicate(b'X', timeout=15)
             assert process.returncode == 0 and stdout == RESULT and failure in line + stderr, (stdout, line, stderr)
             return line + stderr
@@ -121,7 +125,7 @@ def checkpoint(vmia, snap, env, mode, failure=None):
         return old
 
 
-def check(template, fixture, directory):
+def check(template, fixture, directory, mpx=False):
     home = directory / 'state' / 'home'
     home.mkdir(parents=True)
     (home / 'sequence').write_bytes(b'ABCDE')
@@ -152,6 +156,14 @@ def check(template, fixture, directory):
     assert b' fd ' in errors and not unsupported.exists(), errors
     assert not list(directory.glob('*.tmp.*'))
 
+    if mpx:
+        rejected = directory / 'mpx'
+        errors = checkpoint(vmia, rejected, env, 'mpx', b'register state:')
+        assert b'not supported' in errors.lower() and not rejected.exists(), errors
+        assert not list(directory.glob('*.tmp.*'))
+        print(errors.decode().strip())
+        print('Linux session checkpoint: non-default MPX rejected, original workers resumed, temporary image removed')
+
     damaged = directory / 'bad-worker'
     data = bytearray(snapshot.read_bytes())
     assert DIRECTORY.unpack_from(data)[:2] == (b'VMIASES1', 2)
@@ -168,6 +180,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('template', type=Path)
     parser.add_argument('--fixture', type=Path)
+    parser.add_argument('--mpx', action='store_true', help='also test rollback of non-default MPX on x86-64')
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix='vmia-session-') as root:
         directory = Path(root)
@@ -176,7 +189,7 @@ def main():
             source = Path(__file__).parent / 'fixtures' / 'session_process_tree.c'
             subprocess.run([os.environ.get('CC', 'cc'), '-O2', '-static-pie', '-pthread',
                             '-Wall', '-Wextra', '-Werror', source, '-o', fixture], check=True)
-        check(args.template.resolve(), fixture.resolve(), directory)
+        check(args.template.resolve(), fixture.resolve(), directory, args.mpx)
 
 
 if __name__ == '__main__':
