@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "session.h"
+#include "checkpoint_s3.h"
 #include "../core/job_control.h"
 #include "../core/mm.h"
 
@@ -17,6 +18,7 @@
 
 enum { OBJECT_STDIO = 1, OBJECT_FILE, OBJECT_PIPE, OBJECT_MEMORY };
 enum { PIPE_READ = 0, PIPE_WRITE = 1 };
+enum { SESSION_VERSION = 3 }; // Page-aligned private payloads, with the V2 thread record.
 
 typedef struct {
     uint64_t address, length, offset, data;
@@ -46,6 +48,8 @@ _Static_assert(sizeof(LinuxSessionWait) == 56, "session wait record width");
 
 static const char magic[8] = {'V','M','I','A','S','E','S','1'};
 static int image = -1;
+static bool image_lazy;
+static bool image_remote;
 static const char *destination;
 static char temporary[KERNEL_VFS_PATH_MAX];
 static TrackedBacking backing[LINUX_SESSION_OBJECTS];
@@ -57,6 +61,7 @@ LinuxSession *linux_session;
 unsigned linux_session_worker;
 
 static int io_at(void *bytes, size_t size, uint64_t offset, int writing) {
+    if (image_remote) return writing ? -EROFS : linux_s3_read(bytes, size, offset, false);
     unsigned char *buffer = bytes;
     while (size) {
         ssize_t count = writing ? pwrite(image, buffer, size, (off_t)offset) :
@@ -70,10 +75,12 @@ static int io_at(void *bytes, size_t size, uint64_t offset, int writing) {
     return 0;
 }
 
+static bool valid_data(uint64_t offset, uint64_t size, uint64_t end) {
+    return offset >= sizeof(LinuxSessionHeader) && offset <= end && size <= end - offset;
+}
+
 static int read_data(void *bytes, size_t size, uint64_t offset) {
-    if (offset < sizeof(LinuxSessionHeader) || offset > linux_session->header.length ||
-        size > linux_session->header.length - offset) return -EINVAL;
-    return io_at(bytes, size, offset, 0);
+    return valid_data(offset, size, linux_session->header.length) ? io_at(bytes, size, offset, 0) : -EINVAL;
 }
 
 enum { SESSION_WORKER_MPX = 1 };
@@ -148,7 +155,7 @@ static int setup_gate(void) {
 
 static int check_header(const LinuxLaunch *launch, GuestMachine machine, size_t page, uint64_t length) {
     LinuxSessionHeader *h = &linux_session->header;
-    if (memcmp(h->magic, magic, sizeof(magic)) || (h->version != 1 && h->version != 2) || h->length != length ||
+    if (memcmp(h->magic, magic, sizeof(magic)) || !h->version || h->version > SESSION_VERSION || h->length != length ||
         h->machine != machine || h->page != page || h->reserved ||
         !h->workers || h->workers > LINUX_SESSION_WORKERS || h->objects > LINUX_SESSION_OBJECTS ||
         memcmp(&h->bundle, &launch->bundle, sizeof(h->bundle))) return -EINVAL;
@@ -198,13 +205,28 @@ int linux_session_open(const LinuxLaunch *launch, GuestMachine machine, size_t p
     if (error) return error;
     LinuxSessionHeader *h = &linux_session->header;
     if (launch->restore_input) {
+        if (!strncmp(launch->restore_input, "s3://", 5)) {
+            uint64_t length;
+            if (launch->eager_restore) return -EINVAL;
+            error = linux_s3_open(launch->restore_input + 5, &length);
+            if (error) return error;
+            if (length < sizeof(*h)) return -EINVAL;
+            image_remote = true;
+            error = io_at(h, sizeof(*h), 0, 0);
+            if (error) return error;
+            if (h->version != SESSION_VERSION) return -ENOTSUP;
+            return check_header(launch, machine, page, length);
+        }
         image = open(launch->restore_input, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
         if (image < 0) return -errno;
         struct stat st;
         if (fstat(image, &st)) return -errno;
         if (!S_ISREG(st.st_mode) || st.st_size < (off_t)sizeof(*h)) return -EINVAL;
         error = io_at(h, sizeof(*h), 0, 0);
-        return error ? error : check_header(launch, machine, page, (uint64_t)st.st_size);
+        if (error) return error;
+        image_lazy = !launch->eager_restore && h->version == SESSION_VERSION && linux_checkpoint_can_map(image);
+        if (image_lazy) (void)posix_fadvise(image, 0, 0, POSIX_FADV_RANDOM);
+        return check_header(launch, machine, page, (uint64_t)st.st_size);
     }
     destination = launch->checkpoint_output;
     int count = snprintf(temporary, sizeof(temporary), "%s.tmp.XXXXXX", destination);
@@ -216,7 +238,7 @@ int linux_session_open(const LinuxLaunch *launch, GuestMachine machine, size_t p
     }
     if (fcntl(image, F_SETFD, FD_CLOEXEC)) return -errno;
     memcpy(h->magic, magic, sizeof(magic));
-    h->version = 2;
+    h->version = SESSION_VERSION;
     h->machine = machine;
     h->page = (uint32_t)page;
     h->bundle = launch->bundle;
@@ -400,6 +422,9 @@ static int capture_region(const GuestRegion *region, DiskRegion *out) {
     }
     // Private file mappings need to preserve their bytes and mapping identity.
     if (region->flags & GUEST_MAP_FILE) return -ENOTSUP;
+    uint64_t mask = linux_session->header.page - 1;
+    if (linux_session->cursor > INT64_MAX - mask) return -EFBIG;
+    linux_session->cursor = (linux_session->cursor + mask) & ~mask;
     void *base = (void *)(uintptr_t)region->start.value;
     int prot = (int)mm_linux_prot_from_perms(region->permissions);
     if (!(prot & PROT_READ) && mprotect(base, region->size, prot | PROT_READ)) return -errno;
@@ -558,6 +583,8 @@ int linux_session_open_objects(void) {
         }
         if (error) return error;
     }
+    // Start each worker with its own connection pool, opened after fork.
+    if (image_remote) linux_s3_disconnect();
     return 0;
 }
 
@@ -571,7 +598,7 @@ void linux_session_close_objects(void) {
     targets_opened = 0;
 }
 
-static int load_region(LinuxMemory *memory, const DiskRegion *r) {
+static int load_region(LinuxMemory *memory, const DiskRegion *r, uint64_t payload_end, uint64_t *previous_end) {
     const uint64_t mask = memory->guest.page_size - 1;
     if (!r->length || ((r->address | r->length) & mask) || r->reserved ||
         r->permissions & ~(GUEST_READ | GUEST_WRITE | GUEST_EXEC) ||
@@ -587,14 +614,24 @@ static int load_region(LinuxMemory *memory, const DiskRegion *r) {
         return result < 0 ? (int)result : 0;
     }
     if (r->flags != GUEST_MAP_ANONYMOUS && r->flags != 0) return -EINVAL;
-    int64_t result = linux_memory_map(memory, (uint64_t[6]){r->address, r->length, PROT_READ | PROT_WRITE,
-        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE}, -1, NULL, 0, 0);
-    if (result < 0) return (int)result;
-    void *bytes = (void *)(uintptr_t)r->address;
-    int error = read_data(bytes, (size_t)r->length, r->data);
-    if (error) return error;
-    if (prot & PROT_EXEC) __builtin___clear_cache(bytes, (char *)bytes + r->length);
-    return (int)linux_memory_protect(memory, r->address, r->length, prot);
+    if (!valid_data(r->data, r->length, payload_end)) return -EINVAL;
+    if (linux_session->header.version == SESSION_VERSION) {
+        if ((r->data & mask) || r->data < *previous_end) return -EINVAL;
+        *previous_end = r->data + r->length;
+    }
+    GuestRegion region = {.start = {r->address}, .size = r->length, .permissions = r->permissions,
+                          .flags = GUEST_MAP_ANONYMOUS};
+    if (image_remote) return linux_s3_pager_map(memory, region, r->data);
+    return linux_checkpoint_restore_region(image, r->data, region, image_lazy, memory);
+}
+
+static void page_read_failed(int error) {
+    if (!atomic_exchange(&linux_session->page_error, error)) {
+        fprintf(stderr, "vmia: S3 page restore for guest %u: %s\n",
+                linux_session->header.worker[linux_session_worker].pid, strerror(-error));
+        (void)kill(0, SIGKILL);
+    }
+    _exit(125);
 }
 
 static int load_fds(const DiskFd *fds, uint32_t count) {
@@ -658,10 +695,16 @@ int linux_session_load_worker(unsigned index, uintptr_t *arena, LinuxMemory *mem
     *arena = process.arena;
     linux_memory_init(memory, process.base, h->page);
     memory->brk = process.brk;
+    if (image_remote) {
+        *detail = "S3 userfaultfd";
+        if ((error = linux_s3_pager_prepare(h->page, process.regions))) return error;
+    }
+    *detail = "guest private and shared mappings";
+    uint64_t previous_end = 0;
     for (uint32_t i = 0; i < process.regions; ++i) {
         DiskRegion region;
         error = read_data(&region, sizeof(region), cursor);
-        if (!error) error = load_region(memory, &region);
+        if (!error) error = load_region(memory, &region, worker->first, &previous_end);
         if (error) return error;
         cursor += sizeof(region);
     }
@@ -697,5 +740,9 @@ int linux_session_load_worker(unsigned index, uintptr_t *arena, LinuxMemory *mem
     memcpy(vmia_linux_files.vfs.cmdline, process.command, process.command_size);
     vmia_linux_files.vfs.cmdline_len = process.command_size;
     umask((mode_t)process.mask);
+    if (image_remote) {
+        *detail = "start S3 pager";
+        return linux_s3_pager_start(page_read_failed);
+    }
     return 0;
 }

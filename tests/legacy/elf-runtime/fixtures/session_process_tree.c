@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <inttypes.h>
 #include <linux/futex.h>
 #include <pthread.h>
 #include <sched.h>
@@ -8,6 +9,7 @@
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
@@ -28,6 +30,15 @@ struct Shared {
     atomic_uint child_progress;
     atomic_uint child_wake;
     atomic_uint timed_out;
+    atomic_uint request;
+    uintptr_t child_heap;
+    uint64_t child_sum;
+};
+
+struct Heap {
+    volatile unsigned char *base;
+    size_t pages, hot, page;
+    unsigned tag;
 };
 
 struct Worker {
@@ -35,6 +46,7 @@ struct Worker {
     pthread_cond_t condition;
     volatile unsigned *cookie_address;
     volatile struct Shared *shared;
+    struct Heap heap;
     unsigned progress;
     unsigned cookie;
     int go;
@@ -79,6 +91,43 @@ static void expect_eof(int fd, const char *operation) {
 static void check_identity(pid_t pid, pid_t tid, pid_t parent, unsigned cookie) {
     check(getpid() == pid && gettid() == tid && getppid() == parent && tls_cookie == cookie,
           "session preserves guest PID, TID, parent and TLS");
+}
+
+static size_t positive_size(const char *text, size_t limit) {
+    char *end;
+    unsigned long value = strtoul(text, &end, 10);
+    check(value && value <= limit && !*end, "parse benchmark heap or working set size");
+    return value;
+}
+
+static uint64_t heap_value(size_t index, unsigned tag) {
+    return (index + 1) * UINT64_C(257) + tag;
+}
+
+static struct Heap allocate_heap(size_t page, size_t mib, size_t hot, unsigned tag) {
+    size_t length = mib * 1024 * 1024;
+    struct Heap heap = {.pages = length / page, .hot = hot, .page = page, .tag = tag};
+    heap.base = mmap(NULL, length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    check(heap.base != MAP_FAILED, "allocate private heap");
+    for (size_t i = 0; i < heap.pages; ++i)
+        *(volatile uint64_t *)(heap.base + i * page) = heap_value(i, tag);
+    return heap;
+}
+
+static uint64_t query_heap(struct Heap heap, unsigned request) {
+    size_t stride = heap.pages / heap.hot, first = request % stride;
+    uint64_t sum = 0;
+    for (size_t i = 0; i < heap.hot; ++i) {
+        size_t index = first + i * stride;
+        uint64_t value = *(volatile uint64_t *)(heap.base + index * heap.page);
+        check(value == heap_value(index, heap.tag), "read the original heap page");
+        sum += value;
+    }
+    // Exercise a private write on a page already counted in the working set.
+    volatile uint64_t *word = (volatile uint64_t *)(heap.base + first * heap.page);
+    *word = heap_value(first, heap.tag) + request;
+    check(*word == heap_value(first, heap.tag) + request, "write the restored private heap");
+    return sum;
 }
 
 #if defined(__x86_64__)
@@ -140,7 +189,8 @@ static void *advance_worker(void *argument) {
         struct timespec deadline;
         check(clock_gettime(CLOCK_MONOTONIC, &deadline) == 0, "read futex deadline");
         deadline.tv_sec += worker->checkpoint == 4 ? 3 : 60;
-        long result = syscall(SYS_futex, &worker->shared->child_wake, FUTEX_WAIT_BITSET, 0, &deadline, NULL, 0x2);
+        const struct timespec *timeout = worker->checkpoint == 5 ? NULL : &deadline;
+        long result = syscall(SYS_futex, &worker->shared->child_wake, FUTEX_WAIT_BITSET, 0, timeout, NULL, 0x2);
         if (worker->checkpoint == 4) {
             check(result == -1 && errno == ETIMEDOUT, "saved futex deadline expires while session is stopped");
             worker->shared->timed_out = 1;
@@ -165,6 +215,7 @@ static void *advance_worker(void *argument) {
         check(worker->shared->parent_progress == 1, "child worker sees parent's shared page");
         expect_byte(worker->payload, 'M', "child worker consumes seeded pipe message");
         expect_eof(worker->payload, "child worker sees pipe EOF");
+        if (worker->heap.base) worker->shared->child_sum = query_heap(worker->heap, worker->shared->request);
         worker->shared->child_progress = 2;
     } else {
         check(worker->shared->child_progress == 2, "parent worker sees child's shared page");
@@ -197,16 +248,13 @@ static void finish_worker(struct Worker *worker, pthread_t thread, unsigned main
     check_pthread(pthread_mutex_destroy(&worker->mutex), "destroy worker mutex");
 }
 
-static void expect_host_release(void) {
+static unsigned char read_host_input(void) {
     int flags = fcntl(STDIN_FILENO, F_GETFL);
     check(flags >= 0 && fcntl(STDIN_FILENO, F_SETFL, flags | O_NONBLOCK) == 0, "set control input nonblocking");
     for (;;) {
-        char byte;
+        unsigned char byte;
         ssize_t count = read(STDIN_FILENO, &byte, 1);
-        if (count == 1) {
-            check(byte == 'X', "receive host release");
-            return;
-        }
+        if (count == 1) return byte;
         check(count < 0 && (errno == EAGAIN || errno == EINTR), "wait for host release");
         // Spend time in guest code as well as in the nonblocking read.
         for (volatile unsigned i = 0; i < 100000; ++i) {}
@@ -240,9 +288,12 @@ int main(int argc, char **argv) {
         check_fork_tid();
         return 0;
     }
-    check(argc == 2 || argc == 3, "expected path to five-byte ABCDE input");
+    check(argc == 2 || argc == 3 || (argc == 5 && !strcmp(argv[2], "benchmark")),
+          "expected path to five-byte ABCDE input and optional checkpoint mode");
     int checkpoint = 0;
-    if (argc == 3) {
+    if (argc == 5) {
+        checkpoint = 5;
+    } else if (argc == 3) {
         if (!strcmp(argv[2], "checkpoint")) checkpoint = 1;
         else if (!strcmp(argv[2], "save-fails")) checkpoint = 2;
         else if (!strcmp(argv[2], "unsupported")) checkpoint = 3;
@@ -283,6 +334,13 @@ int main(int argc, char **argv) {
     check(close(backing) == 0, "close shared backing FD");
     check(fcntl(sequence, F_GETFD) == 0 && fcntl(alias, F_GETFD) == FD_CLOEXEC, "preserve per-slot CLOEXEC");
 
+    struct Heap heap = {0};
+    if (checkpoint == 5) {
+        size_t mib = positive_size(argv[3], 1500);
+        size_t hot = positive_size(argv[4], mib * 1024 * 1024 / page / 2);
+        heap = allocate_heap(page, mib, hot, child == 0 ? 0xc1 : 0xa1);
+        if (child == 0) shared->child_heap = (uintptr_t)heap.base;
+    }
     const unsigned main_cookie = child == 0 ? 0x100 : 0x200;
     tls_cookie = main_cookie;
     pid_t main_pid = getpid(), main_tid = gettid(), main_parent = getppid();
@@ -290,6 +348,7 @@ int main(int argc, char **argv) {
         .mutex = PTHREAD_MUTEX_INITIALIZER,
         .condition = PTHREAD_COND_INITIALIZER,
         .shared = shared,
+        .heap = heap,
         .cookie = main_cookie | 1,
         .sequence = alias,
         .payload = child == 0 ? payload[0] : -1,
@@ -326,8 +385,17 @@ int main(int argc, char **argv) {
     if (checkpoint) {
         printf("session checkpoint before parent=%ld child=%ld ptid=%ld ctid=%ld\n",
                (long)parent, (long)child, (long)worker.tid, (long)child_tid);
+        if (heap.base)
+            printf("session heaps parent=%" PRIxPTR " child=%" PRIxPTR " pages=%zu hot=%zu\n",
+                   (uintptr_t)heap.base, shared->child_heap, heap.pages, heap.hot);
         check(fflush(stdout) == 0, "publish checkpoint identities");
-        expect_host_release();
+        unsigned char request = read_host_input();
+        if (heap.base) {
+            check(request >= 'a' && request <= 'z', "receive benchmark request");
+            shared->request = request;
+        } else {
+            check(request == 'X', "receive host release");
+        }
         check_identity(main_pid, main_tid, main_parent, main_cookie);
         check(fcntl(alias, F_GETFD) == FD_CLOEXEC, "parent keeps FD slot flags");
     }
@@ -349,6 +417,15 @@ int main(int argc, char **argv) {
     check(pread(alias, &reread, 1, 0) == 1 && reread == 'A' && lseek(alias, 0, SEEK_CUR) == 2,
           "positioned read leaves the shared file position intact");
     expect_eof(payload[0], "parent cannot consume pipe message again");
+    if (heap.base) {
+        uint64_t sum = query_heap(heap, shared->request) + shared->child_sum;
+        printf("session reply %c %" PRIu64 "\n", shared->request, sum);
+        check(fflush(stdout) == 0, "send first interactive response");
+        check(read_host_input() == 'Z', "wait for the host to sample page residency");
+        volatile unsigned char *untouched = heap.base + (heap.pages - 1) * heap.page + sizeof(uint64_t);
+        check(pread(alias, (void *)untouched, 1, 0) == 1 && *untouched == 'A',
+              "native I/O can fill a cold restored guest page");
+    }
     finish_worker(&worker, thread, main_cookie);
     send_byte(to_child[1], 'C');
     expect_byte(to_parent[0], 'D', "parent waits for child main");

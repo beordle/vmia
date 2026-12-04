@@ -55,13 +55,31 @@ python3 tests/legacy/elf-runtime/linux_session_checkpoint.py "$LINUX_TEMPLATE" -
 
 `arch` 要与运行模板的 Linux 宿主一致。两种 libc 使用同一份夹具和断言，包括进程式 `clone` 的子进程 TID 写入、父进程私有地址保持原值，以及空指针时仍能创建子进程。也可以设置 `CC`，用宿主上的 musl 编译器构建夹具。
 
-测试还让 futex 的原始截止时间在旧 worker 退出后到期，并验证新 worker 继续处理超时结果。测试用占用目标路径和不支持的 FD 验证保存失败后原会话能回到原等待并继续，再破坏第二个 worker 的记录来验证恢复失败发生在统一放行之前。当前支持内部管道的单缓冲区 `read` 和 futex 的 `WAIT`、`WAIT_BITSET`、`WAKE`、`WAKE_BITSET`。其他阻塞调用需要在冻结期限内返回。会话装页当前是全量读取，旧单进程入口仍支持按需和全量模式。
+按需和全量恢复都覆盖上述断言。测试还让 futex 的原始截止时间在旧 worker 退出后到期，并验证新 worker 继续处理超时结果。测试用占用目标路径和不支持的 FD 验证保存失败后原会话能回到原等待并继续，再破坏第二个 worker 的记录和私有页偏移，验证恢复失败发生在统一放行之前。当前支持内部管道的单缓冲区 `read` 和 futex 的 `WAIT`、`WAIT_BITSET`、`WAKE`、`WAKE_BITSET`。其他阻塞调用需要在冻结期限内返回。
+
+性能测试在同一夹具的父子进程分别初始化一个大堆。恢复命令一启动就从 stdin 发请求，父子进程各读取少量分散的堆页，回包包含输入字节和两份堆内容的校验和。冷缓存每轮先用 `posix_fadvise` 驱逐快照缓存，并用 `mincore` 确认起始驻留页为零。收到回包后，分别采集快照文件缓存页和两份堆的页表驻留量。文件缓存页包含 Linux 预读。热缓存用例开始时整个快照都在 Linux 文件缓存中。
+
+```sh
+python3 tests/legacy/elf-runtime/linux_session_checkpoint.py "$LINUX_TEMPLATE" --benchmark \
+  --heap-mib 256 --hot-pages 32 --trials 5 --cache both --json /tmp/vmia-session-pages.json
+```
 
 x86-64 可用 QEMU 全系统虚拟机运行同一套断言。启用 MPX 的 CPU（如 QEMU 的 `-cpu max`）也应通过。保存时会省略处于初始值的 MPX 寄存器。若有格式无法保存的寄存器状态，保存会报错并让原会话继续。
 
 在内核启用 MPX 的 x86-64 环境中，给上面的 glibc 和 musl 命令都加上 `--mpx`。用例用 `XRSTOR` 设置四个边界寄存器和两个控制、状态寄存器，恢复后用 `XSAVE` 逐字节核对。会话快照只在需要 MPX 的 worker 上追加寄存器记录。原有版本的无扩展记录仍可读。
 
 跨 CPU 或内核的验证可以给每种 libc 指定单独的 `--state-dir "$state"` 和预编译的 `--fixture`。重启同一个虚拟磁盘后，运行 `python3 tests/legacy/elf-runtime/linux_session_checkpoint.py "$state/vmia" --state-dir "$state" --mpx-unavailable cpu`。QEMU 可以用 `-cpu max,mpx=off` 验证 CPU 缺少支持，保留 `-cpu max` 并向 Linux 传入 `noxsave` 可以用 `--mpx-unavailable kernel` 验证内核禁用 XSAVE。保持 bundle 的文件身份和状态目录路径一致。
+
+### 本地 S3 会话快照
+
+给同一 Linux 宿主上的 MinIO 等 S3 兼容服务准备测试 bucket，并设置 `VMIA_S3_ENDPOINT` 和 AWS 凭据。编译模板时启用 `VMIA_S3=1`，向 Linux 恢复进程提供能处理内核缺页的 userfaultfd。测试通过 `curl` 将本次生成的对象写到独立 key，运行后清理该对象。
+
+```sh
+python3 tests/legacy/elf-runtime/linux_session_s3.py "$LINUX_TEMPLATE" vmia-checkpoints \
+  --heap-mib 512 --hot-pages 32 --trials 7 --json /tmp/vmia-session-s3.json
+```
+
+脚本先回归管道消息和 futex 的唤醒、绝对超时，再交替比较本地按需恢复和 S3 Range 恢复。两种模式都从恢复命令启动计时，到已核对的输入回包为止。本地每轮验证快照文件缓存起始为零，S3 每轮使用全新客户端，服务端缓存按正常运行保留。S3 记录成功 Range 的响应体字节，区分缺页和元数据、共享对象。最后替换快照对象，确认下一次缺页无法继续读取已变更的对象。
 
 ## 文件删除和重命名回归
 

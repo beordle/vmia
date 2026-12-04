@@ -2,7 +2,7 @@
 set -eu
 
 if [ "$#" -lt 1 ] || [ "$#" -gt 2 ]; then
-    printf '%s\n' 'usage: sh runtime/linux/build.sh OUTPUT_TEMPLATE [linux architecture: aarch64 or x86_64]' >&2
+    printf '%s\n' 'usage: sh runtime/legacy/linux/build.sh OUTPUT_TEMPLATE [linux architecture: aarch64 or x86_64]' >&2
     exit 2
 fi
 out=$1
@@ -24,15 +24,18 @@ else
 fi
 core_dir="$source_dir/../core"
 curl_libs=
-if [ "${VMIA_DOH:-0}" = 1 ]; then
+if [ "${VMIA_DOH:-0}" = 1 ] || [ "${VMIA_S3:-0}" = 1 ]; then
     curl_flags=$(pkg-config --static --cflags libcurl)
     curl_libs=$(pkg-config --static --libs libcurl)
-    set -- "$@" -DVMIA_DOH $curl_flags
+    set -- "$@" $curl_flags
 fi
+if [ "${VMIA_DOH:-0}" = 1 ]; then set -- "$@" -DVMIA_DOH; fi
+if [ "${VMIA_S3:-0}" = 1 ]; then set -- "$@" -DVMIA_S3; fi
 "$@" -std=c11 -D_POSIX_C_SOURCE=200809L -O2 -Wall -Wextra -Werror -static -pthread \
     "$source_dir/launcher.c" "$source_dir/runtime.c" "$source_dir/filesystem.c" \
     "$source_dir/memory.c" "$source_dir/state.c" "$source_dir/network.c" "$source_dir/entry.S" \
     "$source_dir/checkpoint.c" "$source_dir/registers.c" "$source_dir/session.c" \
+    "$source_dir/checkpoint_s3.c" "$source_dir/checkpoint_pager.c" \
     "$source_dir/../bundle/payload.c" "$source_dir/../bundle/tar.c" \
     "$core_dir/elf.c" "$core_dir/linux.c" "$core_dir/mm.c" "$core_dir/vfs.c" \
     "$core_dir/fd_table.c" "$core_dir/file_io.c" "$core_dir/waiter.c" "$core_dir/dns.c" \

@@ -142,15 +142,23 @@ static int validate_header(const CheckpointHeader *h, GuestMachine machine,
     return 0;
 }
 
-static int copy_region(int fd, uint64_t offset, const CheckpointRegion *r, LinuxMemory *memory) {
-    int64_t mapped = linux_memory_map(memory, (uint64_t[6]){r->start, r->size, PROT_READ | PROT_WRITE,
+bool linux_checkpoint_can_map(int fd) {
+    // Include mappings which the guest may make executable later with mprotect.
+    struct statvfs fs;
+    return !fstatvfs(fd, &fs) && !(fs.f_flag & ST_NOEXEC);
+}
+
+int linux_checkpoint_restore_region(int fd, uint64_t offset, GuestRegion region, bool lazy, LinuxMemory *memory) {
+    if (lazy) return linux_memory_map_snapshot(memory, region, fd, offset);
+    uint64_t start = region.start.value, size = region.size;
+    int64_t mapped = linux_memory_map(memory, (uint64_t[6]){start, size, PROT_READ | PROT_WRITE,
         MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE}, -1, NULL, 0, 0);
     if (mapped < 0) return (int)mapped;
-    char *address = (char *)(uintptr_t)r->start;
-    int error = read_at(fd, address, r->size, offset);
+    char *address = (char *)(uintptr_t)start;
+    int error = read_at(fd, address, size, offset);
     if (error) return error;
-    if (r->permissions & GUEST_EXEC) __builtin___clear_cache(address, address + r->size);
-    return (int)linux_memory_protect(memory, r->start, r->size, mm_linux_prot_from_perms(r->permissions));
+    if (region.permissions & GUEST_EXEC) __builtin___clear_cache(address, address + size);
+    return (int)linux_memory_protect(memory, start, size, mm_linux_prot_from_perms(region.permissions));
 }
 
 static int load_regions(int fd, const CheckpointHeader *header, uint64_t length, bool lazy, LinuxMemory *memory) {
@@ -173,13 +181,9 @@ static int load_regions(int fd, const CheckpointHeader *header, uint64_t length,
             r.start >= end || r.size > end - r.start || ((r.start | r.size) & alignment) || r.reserved ||
             r.permissions & ~(GUEST_READ | GUEST_WRITE | GUEST_EXEC)) return -EINVAL;
         previous_end = r.start + r.size;
-        if (lazy) {
-            GuestRegion region = {.start = {r.start}, .size = r.size, .permissions = r.permissions,
-                                  .flags = GUEST_MAP_ANONYMOUS};
-            error = linux_memory_map_snapshot(memory, region, fd, data);
-        } else {
-            error = copy_region(fd, data, &r, memory);
-        }
+        GuestRegion region = {.start = {r.start}, .size = r.size, .permissions = r.permissions,
+                              .flags = GUEST_MAP_ANONYMOUS};
+        error = linux_checkpoint_restore_region(fd, data, region, lazy, memory);
         if (error) return error;
         data += r.size;
         if (legacy) descriptor = data;
@@ -214,10 +218,7 @@ int linux_checkpoint_load(const char *path, GuestMachine machine, const LinuxBun
         LinuxMemory candidate;
         linux_memory_init(&candidate, h.image_base, page);
         candidate.brk = h.brk;
-        // A noexec snapshot mount cannot supply executable VMAs, including
-        // regions which the guest will make executable later with mprotect.
-        struct statvfs fs;
-        bool lazy = !eager && h.version >= CHECKPOINT_ALIGNED && !fstatvfs(fd, &fs) && !(fs.f_flag & ST_NOEXEC);
+        bool lazy = !eager && h.version >= CHECKPOINT_ALIGNED && linux_checkpoint_can_map(fd);
         error = load_regions(fd, &h, (uint64_t)file.st_size, lazy, &candidate);
         if (!error && !valid_register_addresses(&candidate.guest, &h.state.registers)) error = -EINVAL;
         if (error) {

@@ -1410,6 +1410,11 @@ static int restore_session(void) {
     int status;
     pid_t exited;
     do exited = waitpid(worker, &status, 0); while (exited < 0 && errno == EINTR);
+    if (atomic_load(&linux_session->page_error)) {
+        (void)kill(-worker, SIGKILL);
+        while (waitpid(-worker, NULL, 0) >= 0 || errno == EINTR) {}
+        return 125;
+    }
     return exited < 0 ? 125 : WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
 }
 
