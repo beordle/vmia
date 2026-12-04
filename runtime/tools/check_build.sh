@@ -17,7 +17,9 @@
 # keyed on the compiler, its arguments and the preprocessed source), and every zig through zig's
 # own cache (ZIG_GLOBAL_CACHE_DIR): a second run recompiles only what changed.
 #
-# A  core/ compiles with the host C compiler (Linux)
+# A  the source layout holds (tools/check_layout.sh: include directions, no host system headers in
+#    core/, abi/, arch/ and engine/, every compilation unit in sources.txt, no committed
+#    executables), and core/ compiles with the host C compiler (Linux)
 # B  core/, display/, arch/aarch64/ and macos/ compile for aarch64-macos (zig)
 # C  Windows x64 worker links (zig)
 # D  Windows ARM64 worker links (zig)
@@ -84,6 +86,8 @@ tests/perf/*                        -
 runtime/cli/*                       -
 runtime/tools/macos-sdk-stubs/*     BG
 runtime/tools/wine_smoke.sh         S
+runtime/tools/check_layout.sh       A
+runtime/tools/layout_*              A
 runtime/core/snapshot*              *M
 runtime/core/*                      *
 runtime/abi/*                       *
@@ -230,6 +234,12 @@ compile_each() {
 }
 
 check_A() {
+    # The layout first: it needs no compiler.
+    if ! sh "$runtime/tools/check_layout.sh" >"$out/A.layout.log" 2>&1; then
+        sed 's/^/  /' "$out/A.layout.log"
+        fail A "source layout (tools/check_layout.sh)"
+        return
+    fi
     files="$(ls "$runtime"/core/*.c "$runtime"/core/fs/*.c "$runtime"/core/fs/fuse/*.c "$runtime"/core/net/*.c) $(runtime_sources "$runtime" host-linux)"
     # shellcheck disable=SC2046 # "-I DIR" pairs; paths contain no spaces
     if compile_each A "$out/A" "$cc" -std=c11 -D_GNU_SOURCE -O1 -Wall -Wextra -Werror -I "$runtime" \
