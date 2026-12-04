@@ -1,0 +1,14 @@
+# Written by tests/external/import.py. Change the pins or the rules here and re-run it;
+# never edit upstream/ by hand.
+component  benchmark
+license    Apache-2.0 LICENSE
+repository https://github.com/google/benchmark
+tag        v{version}
+sha256     -
+version    1.10.0
+commit     a6b4a9f00b36c19af9997d68a1cf6e0b5b3d032c
+imported   2026-12-03
+include    LICENSE
+include    include/**
+include    src/**
+tree       45909888546bb2eacda805d7eed524659a4d1bd78ada2b5d2b7f9beeaaec9bda

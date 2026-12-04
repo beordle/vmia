@@ -1,0 +1,19 @@
+# Written by tests/external/import.py. Change the pins or the rules here and re-run it;
+# never edit upstream/ by hand. All of absl/ but its tests, benchmarks and test data.
+component  abseil-cpp
+license    Apache-2.0 LICENSE
+repository https://github.com/abseil/abseil-cpp
+tag        {version}
+sha256     -
+version    20260817.0
+commit     2065f4ded0558c6f89fee67c8e5228feb4eb960e
+imported   2026-12-03
+include    LICENSE
+include    absl/**/*.h
+include    absl/**/*.cc
+include    absl/**/*.inc
+exclude    absl/**/*_test.cc
+exclude    absl/**/*_benchmark.cc
+exclude    absl/**/*_test_*
+exclude    absl/**/testdata/**
+tree       fe81c344563717e8b7d6d9990659beb8f1c874e2af1443497154d2c5daf89890

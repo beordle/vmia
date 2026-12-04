@@ -2,7 +2,6 @@
 """Regression tests for the Linux ELF runtime and its host process boundary."""
 
 import argparse
-from contextlib import contextmanager
 from dataclasses import dataclass
 import errno
 import hashlib
@@ -24,13 +23,13 @@ import tempfile
 import time
 import uuid
 
+from backends import MACHINE_ALIASES, CrossOver, clean_environment, run, runtime_launcher
 from desktop_dns import run_dns_cache
 from go_fixtures import GO_ENV, GO_PREEMPT, GO_STRESS, GO_WORKLOADS, fixture_path as go_fixture_path
 from provenance import clean_revision, finished_run
 
 
 ARCHITECTURES = {62: 'x86_64', 183: 'aarch64'}
-MACHINE_ALIASES = {'arm64': 'aarch64', 'amd64': 'x86_64'}
 ABI_CASES = ('loader.musl', 'io.wc', 'io.sha256', 'io.sha256-large')
 ELF_JIT_ALIAS = 'rewrite.elf-jit-alias-aarch64'
 ELF_JIT_THREADS = 'rewrite.elf-jit-inflight-aarch64'
@@ -111,21 +110,6 @@ class Fixture:
     guest_interpreter: PurePosixPath
 
 
-@dataclass(frozen=True)
-class CrossOver:
-    wine: Path
-    bottle: str
-    executable: Path
-
-    def command(self, arguments):
-        # Wine's default argument quoting loses trailing backslashes. Let Python
-        # encode the Windows command line and leave guest POSIX paths untouched.
-        windows_arguments = ['Z:' + str(arg).replace('/', '\\') if isinstance(arg, Path) else arg
-                             for arg in arguments]
-        return [self.wine, '--bottle', self.bottle, '--no-quotes', self.executable,
-                subprocess.list2cmdline(windows_arguments)]
-
-
 def require(condition, message):
     if not condition:
         raise AssertionError(message)
@@ -160,36 +144,9 @@ def find_fixture(rootfs):
     return Fixture(binary, interpreter, ARCHITECTURES[machine], PurePosixPath(guest_path))
 
 
-def clean_environment(**overrides):
-    environment = os.environ.copy()
-    for name in ('KEEP_PHYSICAL_X18', 'TRACE_GUEST', 'ELFRUN_TRACE', 'ELFRUN_SYSCALL_STATS', 'ELFRUN_CODE_WRITE_WATCH',
-                 'LD_PRELOAD', 'LD_LIBRARY_PATH', 'NODE_OPTIONS', 'PYTHONHOME', 'PYTHONPATH', 'PYTHONOPTIMIZE'):
-        environment.pop(name, None)
-    return environment | overrides
-
-
-def run(command, payload=b'', environment=None, cwd=None, timeout=30, start_new_session=False):
-    if isinstance(command[0], CrossOver):
-        command = command[0].command(command[1:])
-        environment = (environment if environment is not None else clean_environment()) | {'WINEDEBUG': '-all'}
-        timeout = max(timeout, 90)
-    return subprocess.run(command, capture_output=True, input=payload, timeout=timeout,
-                          start_new_session=start_new_session,
-                          cwd=cwd, env=environment if environment is not None else clean_environment())
-
-
 def expect(result, code, stdout=None):
     require(result.returncode == code and (stdout is None or result.stdout == stdout),
             f'exit={result.returncode}, stdout={result.stdout[:400]!r}, stderr={result.stderr[:700]!r}')
-
-
-@contextmanager
-def runtime_launcher(runtime, network=False):
-    with tempfile.TemporaryDirectory(prefix='elf-runtime-build-', dir='/private/tmp') as temporary:
-        command = ['/bin/sh', runtime / 'build.sh', temporary]
-        environment = clean_environment(ELFRUN_BUILD_NETWORK='1' if network else '0')
-        expect(run(command, environment=environment, timeout=120), 0)
-        yield Path(temporary) / 'elfrun'
 
 
 def check_abi(case, guest, arch):
@@ -1363,6 +1320,10 @@ def execute_desktop(args, crossover):
 
 
 def main():
+    if '--suite' in sys.argv[1:] or any(arg.startswith('--suite=') for arg in sys.argv[1:]):
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'external'))
+        import matrix
+        return matrix.main(sys.argv[1:])
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--backend', choices=('macos-runtime', 'windows-runtime', 'linux-native', 'desktop-runtime'))
     parser.add_argument('--rootfs', type=lambda path: Path(path).resolve())

@@ -78,6 +78,19 @@ python3 tests/elf-runtime/suite.py --backend windows-runtime --case gvisor.commo
 
 Windows 构建命令需要 Zig 和 `ld.lld`。在同架构 Linux 上用 `--backend linux-native --case gvisor.common --gvisor-elf …` 执行同一个 ELF。`loader.vdso`、`fd.epoll-eventfd-*`、线程和生成代码的用例同时覆盖现有后端里的路径。
 
+## 外部一致性测试：LTP 和 gVisor
+
+上游的 LTP `testcases/kernel/syscalls` 和 gVisor `test/syscalls` 原样放在 `tests/external/` 下，由各自的 bridge 用 zig 编译成静态 PIE，再经由 `suite.py --suite` 在兼容矩阵上运行。原生 Linux 是基准：原生不通过的用例在本次运行中无效。每个套件、每个单元格有一份预期文件，列出允许失败的用例。各后端怎样启动客机在 `backends.py` 里，手写用例和外部套件共用。设计见 [tests/external/README.md](../external/README.md)。
+
+```sh
+python3 tests/elf-runtime/suite.py --suite gvisor --subset smoke \
+  --cell x86_64-linux-native --cell x86_64-linux-worker-shadow --cell x86_64-windows-wine-shadow \
+  --work work/external --zig "$zig"
+sh tests/external/nightly.sh work/nightly
+```
+
+`check_build.sh` 的 U 项运行两个套件的冒烟子集。
+
 ## 官方安装脚本端到端回归
 
 `net.udp-arm64` 在 IPv4 和 IPv6 回环上检查连接和无连接 UDP、来源地址、截断、窥视、零长度报文和非阻塞返回。 `app.claude-install-arm64` 另走真实公网。它让客机解析下载域名，用带 CA 校验的原版 Alpine curl 获取官方脚本，再让原版 Bash 执行安装。在宿主侧核对已安装 ELF 的大小和 SHA-256，最后重启实例并通过客机启动器运行 `--version`。测试使用临时的可写 `$HOME`。

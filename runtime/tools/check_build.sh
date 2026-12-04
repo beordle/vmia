@@ -8,9 +8,9 @@
 # files), with one line that says which letters and for which paths; a path the table does not
 # know checks the development level. --all-quick is the development level: everything builds on
 # every host (A B C D G W), the unit tests pass (E X), the Linux worker runs its guests (L), and
-# the golden snapshots restore (R). --full adds the slow checks that run guests under wine (S N M);
-# CI runs it (one job --all-quick, one job S N M with wine), and it is the level for merging into
-# the main branch.
+# the golden snapshots restore (R). --full adds the slow checks that run guests under wine (S N M)
+# and the external conformance suites (U), and it is the level for merging into the main branch;
+# CI runs one job --all-quick and one job S N M with wine.
 # --only picks letters.
 #
 # Every C compilation goes through a cache of objects that all runs share (tools/objects.sh:
@@ -44,6 +44,14 @@
 #    is restored by this build's Linux x86-64 worker and, under wine, its Windows x64 shadow worker,
 #    and goes on as it did (runtime/refactor/11-snapshot.md, "黄金快照"). Runs after M, with M's
 #    workers. Needs an x86-64 Linux host; without wine, the Linux worker alone.
+# U  External conformance suites (tests/external): the vendored trees match their UPSTREAM.txt digests,
+#    and the smoke subsets of LTP and gVisor, built with zig, run on x86-64 linux-native (the
+#    oracle), the Linux worker and, where wine is present, the Windows x64 worker
+#    under wine, against the expectation files; the smoke subsets also build for aarch64. Needs an
+#    x86-64 Linux host and python3; skipped on other machines. Builds and the native results are
+#    kept in OUT_DIR/U, so a rerun with the same OUT_DIR is faster. In --full, not the development
+#    level: a cold run builds both suites (minutes). The full matrix (every case of both suites) is
+#    sh tests/external/nightly.sh OUT.
 # P  performance gate (tests/perf/bench.py gate): a fixed subset of the benchmark suite, native
 #    and the Linux worker, each case's ratio to native compared with
 #    tests/perf/baseline/linux-x86_64.json; fails above 1.75x the baseline ratio after a retry,
@@ -75,13 +83,13 @@
 #   VMIA_OBJECT_CACHE  the cache of objects (default: ~/.cache/vmia/objects; off turns it off)
 #   BUILD_JOBS how many compilations one build runs at once (default: the CPU count)
 #   JOBS       how many checks run at once (default: the CPU count; 1 runs them one by one). The
-#              build checks run first, then L, S, N and M, then R, then P alone; each verdict
+#              build checks run first, then L, S, N, M and U, then R, then P alone; each verdict
 #              line ends with its time
 set -eu
 
 runtime=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 quick=ABCDEGWXLR
-full=ABCDEGWXLSNMR
+full=ABCDEGWXLSNMRU
 
 # What a changed path makes the default level check: the first pattern that matches it decides,
 # "*" being the development level (--all-quick) and "-" none. Patterns are the shell's, on paths
@@ -93,6 +101,8 @@ scenarios='
 *.md                                -
 runtime/refactor/*                  -
 .github/*                           -
+tests/elf-runtime/backends.py       U
+tests/elf-runtime/suite.py          U
 tests/elf-runtime/*                 -
 tests/perf/*                        -
 tests/apps/*                        -
@@ -134,6 +144,7 @@ tests/linux/*                       L
 tests/net/*                         LN
 tests/migrate/*                     M
 tests/snapshot-compat/*             R
+tests/external/*                    U
 '
 
 # The default level: the letters that the changes since the merge base with CHECK_BASE (default:
@@ -429,6 +440,46 @@ check_M() {
     fi
 }
 
+check_external_suites() {
+    if [ "$(uname -s)" != Linux ] || [ "$(uname -m)" != x86_64 ]; then
+        return 0
+    fi
+    set -- --cell x86_64-linux-native --cell x86_64-linux-worker-shadow
+    if command -v "${WINE:-wine}" >/dev/null 2>&1; then
+        set -- "$@" --cell x86_64-windows-wine-shadow
+    else
+        printf '  U: wine not found; the windows-wine cell is skipped\n'
+    fi
+    # The two suites run side by side, each with a quarter of the CPUs: the build phase can use the other CPUs. Each builds for aarch64 after its x86-64 run.
+    u_jobs=$(( ($(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4) + 3) / 4 ))
+    suite=$runtime/../tests/elf-runtime/suite.py
+    u_failed=
+    python3 "$runtime/../tests/external/import.py" --check >"$out/U.log" 2>&1 || u_failed="$u_failed vendored-trees"
+    for name in ltp gvisor; do
+        (
+            python3 "$suite" --suite "$name" --subset smoke "$@" --work "$out/U" --zig "$zig" --jobs "$u_jobs" \
+                >"$out/U-$name.log" 2>&1 || echo "$name" >>"$out/U-$name.failed"
+            python3 "$suite" --suite "$name" --subset smoke --cell aarch64-linux-native --build-only \
+                --work "$out/U" --zig "$zig" --jobs "$u_jobs" >>"$out/U-$name.log" 2>&1 ||
+                echo "$name-aarch64" >>"$out/U-$name.failed"
+        ) &
+    done
+    wait
+    for name in ltp gvisor; do
+        cat "$out/U-$name.log" >>"$out/U.log"
+        if [ -f "$out/U-$name.failed" ]; then
+            u_failed="$u_failed $(tr '\n' ' ' <"$out/U-$name.failed")"
+            rm -f "$out/U-$name.failed"
+        fi
+    done
+    grep -E '^x86_64-[a-z0-9@-]+: [0-9]+/[0-9]+ valid' "$out/U.log" | sed 's/^/  /' || true
+    if [ -n "$u_failed" ]; then
+        sed 's/^/    /' "$out/U.log" | tail -n 40
+        printf '  external suites:%s\n' "$u_failed"
+        return 1
+    fi
+}
+
 check_R() {
     if [ "$(uname -s)" != Linux ] || [ "$(uname -m)" != x86_64 ]; then
         skip R "needs an x86-64 Linux host"
@@ -543,11 +594,19 @@ check_U() {
             printf '  Windows CrossOver skipped (VMIA_CROSSOVER_BOTTLE is unset)\n'
         fi
     fi
-    if [ "$go_failed" -eq 0 ]; then pass U; else fail U 'shared Go workloads'; fi
+    external_failed=0
+    check_external_suites || external_failed=1
+    if [ "$go_failed" -ne 0 ]; then
+        fail U 'shared Go workloads'
+    elif [ "$external_failed" -ne 0 ]; then
+        fail U 'external conformance suites'
+    else
+        pass U
+    fi
 }
 
 # The checks run in stages, each check of a stage in parallel: first those that only build or
-# run unit tests, then those that run guest programs (L, S, N, M), so that the guests' timeouts do
+# run unit tests, then those that run guest programs (L, S, N, M, U), so that the guests' timeouts do
 # not compete with the builds for the CPU, then R, which restores with M's workers, then the
 # performance gate (P) on its own, since it measures, and last the application matrix (T). JOBS
 # bounds how many run at once (default: the CPU count; JOBS=1 runs them one after another). Each
