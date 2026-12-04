@@ -262,6 +262,24 @@ Guest sockets are host sockets. Those on the guest's own addresses (loopback, th
 | `sethostname` and a per-instance identity | the identity is a build-time constant | an identity per instance, set by the launcher |
 | IPv6 on eth0, and the gateway over IPv6 | eth0 has no IPv6 address; an outside IPv6 socket reports `::` as its address | give eth0 an IPv6 address |
 
+### Socket options
+
+What an internet socket's options read back, their defaults, ranges and errors are Linux's, on every host (`core/net/sockopt.c`, kept per socket in `core/socket.c`; an accepted connection takes its listener's). `SO_RCVTIMEO` and `SO_SNDTIMEO` act in core's own waits (send, receive, `accept`, `connect`, and the `AF_UNIX` sockets of `core/net/unix_socket.c`). The others are handed to the host socket in one place (`host_apply` in `core/socket.c`); where the host has no such option, or refuses the value, the value is kept and reads back but does not act:
+
+| Option | Linux host | Windows | macOS |
+| --- | --- | --- | --- |
+| `SO_LINGER` | `SO_LINGER` | `SO_LINGER`, seconds cut to 65535 | `SO_LINGER_SEC` |
+| `SO_RCVLOWAT` | yes | kept only | yes |
+| `SO_PRIORITY` | yes | kept only | kept only |
+| `TCP_CORK` | yes | kept only | `TCP_NOPUSH` |
+| `TCP_KEEPIDLE`, `TCP_KEEPINTVL`, `TCP_KEEPCNT` | yes | yes | `TCP_KEEPALIVE` for the idle time |
+| `TCP_SYNCNT`, `TCP_LINGER2`, `TCP_QUICKACK` | yes | kept only | kept only |
+| `TCP_USER_TIMEOUT` | yes | `TCP_MAXRT`, whole seconds; 0 leaves the host's as it was | `TCP_RXT_CONNDROPTIME`, the same |
+| `IP_TOS`, `IP_TTL`, `IP_MULTICAST_*`, `IP_ADD_MEMBERSHIP`, `IP_DROP_MEMBERSHIP`, `IPV6_TCLASS` | yes | yes | yes |
+| `TCP_INFO` | the host's | made up: the state (only `ESTABLISHED`, `SYN_SENT`, `LISTEN`, `CLOSE`), the host's segment size, Linux's initial window of 10; the rest 0 | the same as Windows |
+
+Also: an interface of the guest's other than `lo` (`IP_MULTICAST_IF`, a membership's) is the host's default interface (`INADDR_ANY`), `lo` the host's loopback; a membership the host refuses fails with its error. The timeouts read back to the microsecond where Linux rounds to its clock tick. Options set on a socket whose host socket is replaced (`renew_handle`, above) are not replayed.
+
 ## AF_UNIX (14-unix-sockets.md)
 
 `AF_UNIX` sockets are kernel state in the instance's shared memory (`core/net/unix.c`,
