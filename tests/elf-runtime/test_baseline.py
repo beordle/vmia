@@ -56,6 +56,13 @@ class BaselineHistory(unittest.TestCase):
         self.assertEqual(lane['checks']['isolation.host-boundary']['result'], 'PASS')
         self.assertEqual(lane['last_pass']['checks'], 1)
 
+    def test_desktop_dns_results_keep_worker_and_crossover_lanes_separate(self):
+        for platform in ('linux-worker-aarch64', 'macos-arm64', 'windows-crossover'):
+            record_report(self.directory, platform, {'platform': platform, 'results': [
+                {'case': 'net.dns-cache', 'result': 'PASS'},
+            ]})
+        self.assertIn('| 实例 DNS 缓存 | - | - | - | 通过 | 通过 | - | 通过 | - | - |', render(self.directory))
+
 
 if __name__ == '__main__':
     unittest.main()

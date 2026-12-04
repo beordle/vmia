@@ -24,6 +24,7 @@ import tempfile
 import time
 import uuid
 
+from desktop_dns import run_dns_cache
 from go_fixtures import GO_ENV, GO_PREEMPT, GO_STRESS, GO_WORKLOADS, fixture_path as go_fixture_path
 from provenance import clean_revision, finished_run
 
@@ -41,6 +42,7 @@ X86_FD_EVENTS_CASE = 'fd.epoll-eventfd-x86-64'
 VDSO_CASE = 'loader.vdso'
 GVISOR_COMMON_CASE = 'gvisor.common'
 TCP_HTTP_CASE = 'net.tcp-http'
+DNS_CACHE_CASE = 'net.dns-cache'
 UDP_CASE = 'net.udp-arm64'
 CLAUDE_INSTALL_CASE = 'app.claude-install-arm64'
 INSTANCE_CASE = 'instance.unix'
@@ -1328,9 +1330,29 @@ def execute(args, cases, fixture, host_arch, worker=None):
     return results
 
 
+def execute_desktop(args, crossover):
+    launcher = CrossOver(args.crossover_wine, args.crossover_bottle, args.desktop_vmia) if crossover else None
+    environment = clean_environment(**({'WINEDEBUG': '-all'} if crossover else {}))
+    results = []
+    for trial in range(1, args.repeat + 1):
+        record = {'case': DNS_CACHE_CASE, 'trial': trial, 'result': 'PASS'}
+        try:
+            record.update(run_dns_cache(args.desktop_vmia, args.desktop_rootfs, launcher, environment))
+        except subprocess.CalledProcessError as error:
+            output = error.stderr or error.stdout or ''
+            if isinstance(output, bytes):
+                output = output.decode(errors='replace')
+            record.update(result='FAIL', detail=f'{error}: {output[-800:]}')
+        except (AssertionError, OSError, ValueError, subprocess.TimeoutExpired) as error:
+            record.update(result='FAIL', detail=str(error))
+        print(f"{record['result']} {DNS_CACHE_CASE} [{trial}/{args.repeat}] {record.get('detail', '')}".rstrip(), flush=True)
+        results.append(record)
+    return results
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--backend', choices=('macos-runtime', 'windows-runtime', 'linux-native'))
+    parser.add_argument('--backend', choices=('macos-runtime', 'windows-runtime', 'linux-native', 'desktop-runtime'))
     parser.add_argument('--rootfs', type=lambda path: Path(path).resolve())
     parser.add_argument('--control-dir', type=lambda path: Path(path).resolve())
     parser.add_argument('--thread-fixtures', type=lambda path: Path(path).resolve(),
@@ -1363,6 +1385,10 @@ def main():
                         help='prebuilt gVisor common-suite ELF for the selected backend')
     parser.add_argument('--windows-dir', type=lambda path: Path(path).resolve(),
                         help='directory with elfrun.exe and its matching x86-64 smoke ELF')
+    parser.add_argument('--desktop-vmia', type=lambda path: Path(path).resolve(),
+                        help='standalone desktop VMIA built with DoH support')
+    parser.add_argument('--desktop-rootfs', type=lambda path: Path(path).resolve(),
+                        help='ARM64 Alpine rootfs tar for the macOS standalone desktop VMIA')
     parser.add_argument('--go-fixtures', type=lambda path: Path(path).resolve(),
                         help='static PIE Go ELFs from go_fixtures.py, shared by all backends')
     parser.add_argument('--crossover-wine', type=lambda path: Path(path).resolve(),
@@ -1376,7 +1402,7 @@ def main():
                                  + X86_LINUX_CASES + ELF_JIT_CASES
                                  + (ELF_JIT_SHADOW, ELF_JIT_BATCH, FIXED_ELF_CASE, CLAUDE_VERSION_CASE)
                                  + NODE_CASES + WINDOWS_NODE_CASES + PYTHON_CASES + CLI_CASES
-                                 + (FD_EVENTS_CASE, TCP_HTTP_CASE, UDP_CASE, INSTANCE_CASE, VFS_INSTALL_CASE, GVISOR_COMMON_CASE, WINDOWS_ISOLATION_CASE,
+                                 + (FD_EVENTS_CASE, TCP_HTTP_CASE, DNS_CACHE_CASE, UDP_CASE, INSTANCE_CASE, VFS_INSTALL_CASE, GVISOR_COMMON_CASE, WINDOWS_ISOLATION_CASE,
                                     *GO_WORKLOADS, WINDOWS_GO_PREEMPT_CASE,
                                     CLAUDE_INSTALL_CASE,
                                     'loader.interpreter-handle-x86-64')))
@@ -1387,6 +1413,7 @@ def main():
     args = parser.parse_args()
     if args.list:
         print(f'{TCP_HTTP_CASE}\tlinux-native, macos-runtime, windows-runtime')
+        print(f'{DNS_CACHE_CASE}\tdesktop-runtime (macOS, Linux VMIA worker, Windows x64 via CrossOver)')
         print(f'{UDP_CASE}\tlinux-native, macos-runtime (AArch64)')
         print(f'{CLAUDE_INSTALL_CASE}\tmacos-runtime (live HTTPS, Alpine install-tools rootfs)')
         print(f'{INSTANCE_CASE}\tmacos-runtime, linux-native (with chroot permission)')
@@ -1443,6 +1470,9 @@ def main():
         return 0
     if not args.backend:
         parser.error('select --backend or --list')
+    desktop = args.backend == 'desktop-runtime'
+    if DNS_CACHE_CASE in (args.case or ()) and not desktop:
+        parser.error('net.dns-cache requires --backend desktop-runtime')
     if VFS_INSTALL_CASE in (args.case or ()) and (
             args.backend != 'macos-runtime' or not args.rootfs or not args.vfs_elf):
         parser.error('vfs.install requires macos-runtime with --rootfs and --vfs-elf')
@@ -1476,8 +1506,8 @@ def main():
     cli_selected = any(case in CLI_CASES for case in (args.case or ()))
     crossover = bool(args.crossover_wine)
     if (crossover != bool(args.crossover_bottle) or
-            (crossover and (args.backend != 'windows-runtime' or sys.platform != 'darwin'))):
-        parser.error('supply both CrossOver options with windows-runtime on macOS')
+            (crossover and (args.backend not in ('windows-runtime', 'desktop-runtime') or sys.platform != 'darwin'))):
+        parser.error('supply both CrossOver options with windows-runtime or desktop-runtime on macOS')
     if set(args.case or ()) & set(WINDOWS_NODE_CASES) and (args.backend != 'windows-runtime' or not args.rootfs):
         parser.error('Windows Node cases require windows-runtime and an x86-64 --rootfs with Node')
     if GVISOR_COMMON_CASE in (args.case or ()) and not args.gvisor_elf:
@@ -1489,7 +1519,19 @@ def main():
         parser.error('Python cases require an Alpine --rootfs with python3 and --linux-chroot on Linux')
     if cli_selected and (not args.rootfs or (args.backend == 'linux-native' and not args.linux_chroot)):
         parser.error('CLI cases require an Alpine --rootfs with ripgrep, Vim and tmux and --linux-chroot on Linux')
-    if args.backend == 'macos-runtime':
+    if desktop:
+        if set(args.case or ()) - {DNS_CACHE_CASE} or not args.desktop_vmia or not args.desktop_vmia.is_file():
+            parser.error('desktop-runtime supports net.dns-cache and requires --desktop-vmia')
+        if sys.platform == 'darwin' and not crossover and (not args.desktop_rootfs or not args.desktop_rootfs.is_file()):
+            parser.error('the macOS desktop test requires an ARM64 Alpine tar passed as --desktop-rootfs')
+        if sys.platform == 'darwin' and host_arch == 'aarch64':
+            desktop_platform = 'windows-crossover' if crossover else 'macos-arm64'
+        elif sys.platform.startswith('linux') and host_arch in ('aarch64', 'x86_64'):
+            desktop_platform = f'linux-worker-{host_arch}'
+        else:
+            parser.error('desktop-runtime requires Linux, Apple Silicon macOS, or Windows x64 via CrossOver')
+        cases = (DNS_CACHE_CASE,)
+    elif args.backend == 'macos-runtime':
         alpine = ABI_CASES + ALPINE_CASES + ALPINE_MAC_ONLY if args.rootfs else ()
         available = RUNTIME_MAC_CASES + alpine + (MUSL_THREAD_CASES if args.thread_fixtures else ())
         cases = args.case or available
@@ -1526,18 +1568,20 @@ def main():
         if not args.rootfs and set(cases) & set(ABI_CASES):
             parser.error('selected BusyBox cases require --rootfs')
     try:
-        if args.backend.startswith('macos-'):
+        if not desktop and args.backend.startswith('macos-'):
             require(sys.platform == 'darwin' and host_arch == 'aarch64', 'the macOS backend requires Apple Silicon')
         elif args.backend == 'windows-runtime':
             require(crossover or (sys.platform == 'win32' and host_arch in ('x86_64', 'aarch64')),
                     'windows-runtime requires 64-bit Windows')
-        else:
+        elif not desktop:
             require(sys.platform.startswith('linux'), 'linux-native requires a Linux host')
             if args.linux_chroot or INSTANCE_CASE in cases:
                 require(os.geteuid() == 0, '--linux-chroot requires root in the Linux test environment')
         starting_revision = clean_revision() if args.json else '-'
-        fixture = find_fixture(args.rootfs) if args.rootfs else None
-        if args.backend == 'macos-runtime':
+        fixture = find_fixture(args.rootfs) if args.rootfs and not desktop else None
+        if desktop:
+            results = execute_desktop(args, crossover)
+        elif args.backend == 'macos-runtime':
             with runtime_launcher(args.runtime_dir,
                                   network=bool(set(cases) & {TCP_HTTP_CASE, NODE_HTTP_CASE, UDP_CASE,
                                                              CLAUDE_INSTALL_CASE, GO_STRESS})) as launcher:
@@ -1553,10 +1597,13 @@ def main():
                 require(fixture.architecture == host_arch, 'linux-native requires matching ISA')
             results = execute(args, cases, fixture, host_arch)
         report = {'backend': args.backend, 'host': platform.platform(), 'host_page_size': mmap.PAGESIZE,
-                  'guest_arch': ('x86_64' if args.backend == 'windows-runtime' else
+                  'guest_arch': ('x86_64' if crossover or args.backend == 'windows-runtime' else
                                  fixture.architecture if fixture else host_arch), 'results': results}
+        if desktop:
+            report['platform'] = desktop_platform
+            report['launcher_sha256'] = file_sha256(args.desktop_vmia)
         if crossover:
-            report['windows_runner'] = 'CrossOver engine test'
+            report['windows_runner'] = 'CrossOver desktop' if desktop else 'CrossOver engine test'
         if args.json:
             report.update(finished_run(starting_revision))
             args.json.write_text(json.dumps(report, indent=2) + '\n')
