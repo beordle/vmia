@@ -259,6 +259,8 @@ int nt_chmod(HANDLE handle, uint32_t mode) {
     return nt_set_owner(handle, owner.uid, owner.gid, mode & 07777);
 }
 
+static int read_owner(void *handle, KernelOwner *out) { return nt_owner_read(handle, out); }
+
 int nt_stat(HANDLE handle, DWORD type, KernelStat *out) {
     const KernelIdentity *standard_user = kernel_identity();
     *out = (KernelStat){.nlink = 1, .uid = standard_user->uid, .gid = standard_user->gid, .blksize = 4096};
@@ -288,8 +290,9 @@ int nt_stat(HANDLE handle, DWORD type, KernelStat *out) {
     out->ctime = unix_time(basic.ChangeTime.QuadPart ? basic.ChangeTime : basic.LastWriteTime);
     out->btime = unix_time(basic.CreationTime);
     out->has_btime = 1;
-    KernelOwner owner;
-    if (nt_owner_read(handle, &owner)) kernel_owner_apply(out, &owner);
+    // The owner record through core's cache (core/owner.h), by the file's identity and ChangeTime,
+    // which NtSetEaFile moves; a file system without a change time (FAT) is read every time.
+    kernel_owner_resolve(out, basic.ChangeTime.QuadPart != 0, read_owner, handle);
     return 0;
 }
 
