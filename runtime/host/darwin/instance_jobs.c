@@ -49,7 +49,7 @@ int instance_job_call(int broker, JobRequest request, int argument, JobReply *re
 }
 
 int instance_jobs_init(InstanceJobs *instance) {
-    *instance = (InstanceJobs){.events = kqueue(), .next_terminal = 1, .records = malloc(sizeof(KernelPidTable))};
+    *instance = (InstanceJobs){.events = kqueue(), .next_terminal = 1, .records = calloc(1, sizeof(KernelPidTable))};
     if (!instance->records) {
         if (instance->events >= 0) close(instance->events);
         instance->events = -1;

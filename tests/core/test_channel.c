@@ -73,6 +73,7 @@ static void setup(void) {
 }
 
 static void fresh_area(void) {
+    memset(&shared->area, 0, sizeof(shared->area));
     kernel_channel_format(&shared->area);
     atomic_store(&interrupt, 0);
 }

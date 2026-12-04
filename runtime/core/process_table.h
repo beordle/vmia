@@ -209,7 +209,8 @@ typedef struct KernelProcessTable {
 
 // ---- Setting up ---------------------------------------------------------------------------------
 
-// Formats fresh memory as an empty table.
+// Formats zeroed memory as an empty table: writes the header only (core/instance.h, "Zeroed is
+// empty"). Memory that held a table is zeroed first.
 void kernel_ptable_format(KernelPidTable *records);
 // Whether `records` (another process's of the instance) is a table this code reads. 0 or -EINVAL.
 int kernel_ptable_check(const KernelPidTable *records);

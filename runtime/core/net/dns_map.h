@@ -78,6 +78,7 @@ typedef enum {
     KERNEL_DNS_MAP_INSERT,
 } KernelDnsMapOperation;
 
+// Makes zeroed memory an empty table: writes its counter only (core/instance.h, "Zeroed is empty").
 void kernel_dns_map_init(KernelDnsMap *map);
 // One operation; the caller serializes them. 0 or a negative Linux errno.
 int64_t kernel_dns_map_apply(KernelDnsMap *map, KernelDnsMapOperation operation, KernelDnsMapping *mapping);

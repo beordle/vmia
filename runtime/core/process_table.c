@@ -173,7 +173,6 @@ static void copy_comm(char out[KERNEL_PID_COMM], const char *name) {
 // ---- Setting up ---------------------------------------------------------------------------------
 
 void kernel_ptable_format(KernelPidTable *records) {
-    memset(records, 0, sizeof(*records));
     records->magic = KERNEL_PID_TABLE_MAGIC;
     records->version = KERNEL_PID_TABLE_VERSION;
     records->size = sizeof(*records);
