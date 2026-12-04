@@ -419,9 +419,11 @@ if [ "$status" -ne 0 ] || ! grep -qx 'ok churn 20000' "$out/jit.out" ||
     problems=1
 fi
 # A storm of guest signals, each a kick of the thread (SuspendThread, SetThreadContext) anywhere
-# in its translations, and code another thread rewrites while three run it. Fewer kicks than
-# tests/linux/run.sh: each takes wine milliseconds.
-for mode in 'kicks 1000' 'smc 20000'; do
+# in its translations, code another thread rewrites while three run it, jumps the engine links
+# and unlinks while three threads run them, and writes into a page the engine watches only while
+# it translates the code before it. Fewer kicks and relinks than tests/linux/run.sh: each takes
+# wine milliseconds.
+for mode in 'kicks 1000' 'smc 20000' 'relink 5000' 'neighbour 20000'; do
     jit_command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='$prefix' WINEDEBUG=-all"
     jit_command="$jit_command '$wine' '$worker' run '$(windows_path "$out/jit")' $mode"
     status=0

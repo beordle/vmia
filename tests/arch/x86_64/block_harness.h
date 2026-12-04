@@ -110,13 +110,15 @@ static inline void reset(void) {
 static const uint8_t *test_insn_actions;
 static const GuestIsaPolicy *test_isa;
 
-// Translates the guest instructions at `guest_rip` into `code`; returns the block's entry.
-static inline unsigned char *translate(const unsigned char *insns, size_t len, uint64_t guest_rip, X86TranslateResult *result) {
+// Translates the guest instructions at `guest_rip` into `code`, `offset` bytes from its start;
+// returns the block's entry.
+static inline unsigned char *translate_at(const unsigned char *insns, size_t len, uint64_t guest_rip, size_t offset,
+                                          X86TranslateResult *result) {
     X86TranslateRequest req = {
         .bytes = insns,
         .max_bytes = len,
         .guest_rip = guest_rip,
-        .shadow_base = (uintptr_t)code,
+        .shadow_base = (uintptr_t)code + offset,
         .indirect_tramp = (uintptr_t)test_exit,
         .direct_tramp = (uintptr_t)test_exit,
         .syscall_tramp = (uintptr_t)test_exit,
@@ -129,8 +131,12 @@ static inline unsigned char *translate(const unsigned char *insns, size_t len, u
     };
     memset(result, 0, sizeof *result);
     if (x86_64_translate_block(&req, result)) return NULL;
-    memcpy(code, result->code, result->code_bytes);
-    return code + X86_BLOCK_HEADER_BYTES;
+    memcpy(code + offset, result->code, result->code_bytes);
+    return code + offset + X86_BLOCK_HEADER_BYTES;
+}
+
+static inline unsigned char *translate(const unsigned char *insns, size_t len, uint64_t guest_rip, X86TranslateResult *result) {
+    return translate_at(insns, len, guest_rip, 0, result);
 }
 
 // A fault in translated code (a wrong address, or a ud2) fails the case and goes on with the next.
