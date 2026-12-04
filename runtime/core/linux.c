@@ -282,6 +282,8 @@ const char *linux_syscall_name(GuestMachine machine, uint64_t number, unsigned *
         case 97:  name = "getrlimit"; cat = TRACE_CAT_PROC; break;
         case 98:  name = "getrusage"; cat = TRACE_CAT_PROC; break;
         case 99:  name = "sysinfo"; cat = TRACE_CAT_SYS; break;
+        case 275: name = "splice"; cat = TRACE_CAT_FS; break;
+        case 276: name = "tee"; cat = TRACE_CAT_FS; break;
         case 102: name = "getuid"; cat = TRACE_CAT_PROC; break;
         case 104: name = "getgid"; cat = TRACE_CAT_PROC; break;
         case 105: name = "setuid"; cat = TRACE_CAT_PROC; break;
@@ -870,6 +872,15 @@ typedef struct {
     uint32_t pad3;
 } LinuxSysinfo64;
 
+// splice and tee: Linux's answer for descriptors it cannot splice (EINVAL), for every pair, after
+// EBADF. Callers then copy by read and write: Go's io.Copy between sockets tries splice first and
+// takes any error but EINVAL as the copy's own (ENOSYS broke every TCP proxy written in Go).
+static int64_t splice_guest(const GuestHost *host, uint64_t fd_in, uint64_t fd_out) {
+    if (!guest_fd_get(host->files, (int)(uint32_t)fd_in) || !guest_fd_get(host->files, (int)(uint32_t)fd_out))
+        return -LINUX_EBADF;
+    return -LINUX_EINVAL;
+}
+
 static int64_t sysinfo_guest(const GuestMemory *memory, uint64_t address) {
     LinuxSysinfo64 info = {0};
     info.uptime = 3600;
@@ -1433,6 +1444,8 @@ static GuestSyscallResult dispatch_aarch64(KernelTask *task, const GuestHost *ho
     case 177: return (GuestSyscallResult){.value = kernel_sys_getid(task, KERNEL_GETEGID)};
     case 178: return (GuestSyscallResult){.value = identity(task, host, GUEST_GETTID, args)};
     case 179: return (GuestSyscallResult){.value = sysinfo_guest(memory, args[0])};
+    case 76: return (GuestSyscallResult){.value = splice_guest(host, args[0], args[2])}; // splice
+    case 77: return (GuestSyscallResult){.value = splice_guest(host, args[0], args[1])}; // tee
     case 186: case 187: case 188: case 189: // msgget, msgctl, msgrcv, msgsnd
     case 190: case 191: case 192: case 193: // semget, semctl, semtimedop, semop
     case 194: case 195: case 196: case 197: // shmget, shmctl, shmat, shmdt
@@ -1660,6 +1673,8 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task, const GuestHost *hos
     case 204: return (GuestSyscallResult){.value = sched_getaffinity_guest(memory, args)};
     case 309: return (GuestSyscallResult){.value = getcpu_guest(memory, args)};
     case 99: return (GuestSyscallResult){.value = sysinfo_guest(memory, args[0])};
+    case 275: return (GuestSyscallResult){.value = splice_guest(host, args[0], args[2])}; // splice
+    case 276: return (GuestSyscallResult){.value = splice_guest(host, args[0], args[1])}; // tee
     case 158: return (GuestSyscallResult){.value = operate(task, host, GUEST_ARCH_PRCTL, args)};
     case 165: return (GuestSyscallResult){.value = operate(task, host, GUEST_MOUNT, args)};
     case 166: return (GuestSyscallResult){.value = operate(task, host, GUEST_UMOUNT, args)};

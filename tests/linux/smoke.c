@@ -1520,6 +1520,27 @@ static void check_edge_triggered_tcp(void) {
     close(listener);
 }
 
+// splice either moves the bytes or says EINVAL, Linux's answer for descriptors it cannot splice,
+// on which callers copy by read and write (Go's io.Copy between sockets). ENOSYS is neither.
+static void check_splice_answer(void) {
+    int pipe_ends[2], sockets[2];
+    int ok = 0;
+    if (!pipe(pipe_ends) && !socketpair(AF_UNIX, SOCK_STREAM, 0, sockets)) {
+        int bad = splice(-1, NULL, sockets[0], NULL, 1, 0) == -1 && errno == EBADF;
+        ssize_t moved = write(pipe_ends[1], "s", 1) == 1 ? splice(pipe_ends[0], NULL, sockets[0], NULL, 1, 0) : -2;
+        int answered = moved == 1 || (moved == -1 && errno == EINVAL);
+        char byte = 0;
+        int copied = moved == 1 ? read(sockets[1], &byte, 1) == 1 && byte == 's'
+                                : read(pipe_ends[0], &byte, 1) == 1 && byte == 's';
+        ok = bad && answered && copied;
+        close(pipe_ends[0]);
+        close(pipe_ends[1]);
+        close(sockets[0]);
+        close(sockets[1]);
+    }
+    report("splice-answer", ok, "splice neither moved the bytes nor said EINVAL");
+}
+
 // The epoll_ctl flags Linux takes besides IN, OUT, RDHUP, ET and ONESHOT: EPOLLPRI, EPOLLWAKEUP
 // and EPOLLEXCLUSIVE (nginx's workers on their listening sockets), which only ADD takes.
 static void check_epoll_flags(void) {
@@ -1602,6 +1623,7 @@ static void check_events(void) {
     report("eventfd-wait", polled && watched_counter, "poll and epoll on an eventfd");
     check_edge_triggered_tcp();
     check_epoll_flags();
+    check_splice_answer();
     close(counter);
     close(nonblocking);
     close(epoll);
