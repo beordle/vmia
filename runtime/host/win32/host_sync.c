@@ -38,6 +38,8 @@ int64_t host_clock_monotonic_ns(void) {
     return sec * HOST_SYNC_NSEC_PER_SEC + (int64_t)(((__int128)rem * HOST_SYNC_NSEC_PER_SEC) / freq.QuadPart);
 }
 
+int64_t host_clock_coarse_ns(void) { return (int64_t)GetTickCount64() * 1000000; }
+
 int64_t host_clock_realtime_ns(void) {
     FILETIME ft;
     GetSystemTimePreciseAsFileTime(&ft);

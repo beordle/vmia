@@ -36,6 +36,12 @@ int64_t host_clock_monotonic_ns(void) {
     return ns;
 }
 
+int64_t host_clock_coarse_ns(void) {
+    int64_t ns;
+    host_sync_clock_ns(CLOCK_MONOTONIC_COARSE, &ns);
+    return ns;
+}
+
 int64_t host_clock_realtime_ns(void) {
     int64_t ns;
     host_sync_clock_ns(CLOCK_REALTIME, &ns);

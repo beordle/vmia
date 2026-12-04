@@ -38,6 +38,10 @@ int64_t kernel_clock_realtime_ns(void);
 // monotonic clock does not advance while the host is asleep.
 int64_t host_clock_monotonic_ns(void);
 int64_t host_clock_realtime_ns(void);
+// The host's cheapest monotonic clock, as of its last tick (Linux CLOCK_MONOTONIC_COARSE, macOS
+// CLOCK_UPTIME_RAW_APPROX, Windows' tick count): for deadlines checked often that may be late by
+// a tick, such as whether the vDSO's page is due for a refresh at every system call.
+int64_t host_clock_coarse_ns(void);
 
 // The offset of the guest's monotonic clocks from the host's, and setting it (a restore does).
 int64_t kernel_clock_offset_ns(void);
@@ -55,9 +59,6 @@ int kernel_clock_is_monotonic(uint32_t clock);
 typedef struct {
     // The counter the guest's RDTSC reads in translated code; NULL keeps the vDSO page off.
     uint64_t (*read)(void);
-    // The same counter read without waiting for the instructions before it (RDTSC without
-    // LFENCE), for the check at every system call whether a refresh is due; NULL: `read`.
-    uint64_t (*peek)(void);
     // Its rate in counts per second when exactly known, or 0 for the keeper to measure it against
     // the host's monotonic clock.
     uint64_t hz;
