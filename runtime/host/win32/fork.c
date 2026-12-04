@@ -12,10 +12,18 @@
 
 // The memory's parts: the reservations ({base, size} pairs), the regions (the stack first), and
 // one part per readable private region, in the regions' order, with what it holds. A shared
-// region is a view the child maps again (host/win32/memory.h), not a copy.
+// region is a view the child maps again (host/win32/memory.h), not a copy. A region the guest
+// keeps from its children (MADV_DONTFORK) is not in the child, and one it has them get zeroed
+// (MADV_WIPEONFORK) is new memory there, with no contents part.
 enum { RESERVATIONS = 0x10001, REGIONS = 0x10002, CONTENTS = 0x10003 };
 
-static int copied(GuestRegion region) { return region.size && !(region.permissions & GUEST_SHARED); }
+// A private region of the child: memory it reserves and commits itself.
+static int private(GuestRegion region) { return region.size && !(region.permissions & GUEST_SHARED); }
+
+// A region of the child whose contents are the parent's.
+static int copied(GuestRegion region) {
+    return private(region) && (region.permissions & (GUEST_READ | GUEST_WIPEONFORK)) == GUEST_READ;
+}
 
 static const char MAGIC[8] = "ELFFORK1";
 
@@ -120,12 +128,15 @@ int windows_snapshot_add_memory(WindowsSnapshot *snapshot, const GuestMemory *me
     GuestRegion *regions = malloc(count * sizeof(*regions));
     if (!regions) return -LINUX_ENOMEM;
     regions[0] = memory->stack;
-    memcpy(regions + 1, memory->regions, memory->region_count * sizeof(*regions));
+    if (regions[0].permissions & GUEST_DONTFORK) regions[0].size = 0; // a child without a stack
+    count = 1;
+    for (size_t index = 0; index < memory->region_count; ++index)
+        if (!(memory->regions[index].permissions & GUEST_DONTFORK)) regions[count++] = memory->regions[index];
     // A region may span several reservations (host/win32/memory.h).
     uint64_t (*reservations)[2] = NULL;
     size_t reserved = 0, capacity = 0;
     for (size_t index = 0; index < count; ++index) {
-        if (!copied(regions[index])) continue;
+        if (!private(regions[index])) continue;
         int error = add_reservations(&reservations, &reserved, &capacity, regions[index].start.value,
                                      regions[index].start.value + regions[index].size);
         if (error) {
@@ -138,7 +149,7 @@ int windows_snapshot_add_memory(WindowsSnapshot *snapshot, const GuestMemory *me
     if (!error) error = add_part(snapshot, REGIONS, regions, count * sizeof(*regions), regions);
     else free(regions);
     for (size_t index = 0; !error && index < count; ++index)
-        if (copied(regions[index]) && (regions[index].permissions & GUEST_READ))
+        if (copied(regions[index]))
             error = add_part(snapshot, CONTENTS, (const void *)(uintptr_t)regions[index].start.value,
                              (size_t)regions[index].size, NULL);
     return error;
@@ -284,7 +295,14 @@ int windows_snapshot_restore_memory(const WindowsSnapshotView *view, GuestMemory
     const unsigned char *contents = NULL;
     for (size_t index = 0; index < count; ++index) {
         GuestRegion region = copy[index];
-        if (!copied(region) || !(region.permissions & GUEST_READ)) continue;
+        if (!private(region) || !(region.permissions & GUEST_READ)) continue;
+        if (!copied(region)) { // MADV_WIPEONFORK: new memory, which reads as zero
+            if (windows_commit(region.start.value, (size_t)region.size, protection(region.permissions))) {
+                free(copy);
+                return -1;
+            }
+            continue;
+        }
         size_t size;
         contents = next_part(view, contents, CONTENTS, &size);
         void *start = (void *)(uintptr_t)region.start.value;

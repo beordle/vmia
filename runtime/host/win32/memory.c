@@ -805,17 +805,32 @@ void windows_release_allocations(WindowsAllocation *allocations) {
     }
 }
 
-size_t windows_allocations_list(const WindowsAllocation *allocations, WindowsAllocationRecord *out, size_t capacity) {
+// Whether a fork child has some of [base, base + size): a region of `memory` there that the guest
+// does not keep from its children (MADV_DONTFORK).
+static int forked(const GuestMemory *memory, uint64_t base, uint64_t size) {
+    for (size_t index = 0; index <= memory->region_count; ++index) {
+        GuestRegion region = index ? memory->regions[index - 1] : memory->stack;
+        if (region.size && !(region.permissions & GUEST_DONTFORK) && region.start.value < base + size &&
+            base < region.start.value + region.size)
+            return 1;
+    }
+    return 0;
+}
+
+size_t windows_allocations_list(const WindowsAllocation *allocations, const GuestMemory *memory,
+                                WindowsAllocationRecord *out, size_t capacity) {
     size_t count = 0;
-    for (; allocations; allocations = allocations->next, ++count)
-        if (count < capacity)
-            out[count] = (WindowsAllocationRecord){
+    for (; allocations; allocations = allocations->next) {
+        if (!forked(memory, allocations->base, allocations->size)) continue;
+        if (count++ < capacity)
+            out[count - 1] = (WindowsAllocationRecord){
                 .base = allocations->base, .size = allocations->size, .offset = allocations->offset,
                 .mapped = allocations->mapped, .section_size = allocations->section_size,
                 .section = (uintptr_t)allocations->section,
                 .file = (uintptr_t)allocations->file, .shared = (uint32_t)allocations->shared,
                 .access = allocations->access,
             };
+    }
     return count;
 }
 
