@@ -20,7 +20,7 @@
 # A  the source layout holds (tools/check_layout.sh: include directions, no host system headers in
 #    core/, abi/, arch/ and engine/, every compilation unit in sources.txt, no committed
 #    executables), and core/ compiles with the host C compiler (Linux)
-# B  core/, display/, arch/aarch64/ and macos/ compile for aarch64-macos (zig)
+# B  core/, display/, arch/aarch64/, the aarch64 engine and macos/ compile for aarch64-macos (zig)
 # C  Windows x64 worker links (zig)
 # D  Windows ARM64 worker links (zig)
 # G  macOS worker and launcher link (zig; unsigned, catches missing symbols)
@@ -95,6 +95,7 @@ runtime/arch/*.h                    *
 runtime/arch/x86_64/*               CLRX
 runtime/arch/aarch64/*              BDGX
 runtime/engine/*.h                  *
+runtime/engine/shadow/aarch64*      BDGX
 runtime/engine/*                    CLR
 runtime/host/posix/*                ABEGLR
 runtime/host/linux/*                AELR
@@ -252,7 +253,7 @@ check_A() {
 
 check_B() {
     need_zig B || return 0
-    files=$(ls "$runtime"/core/*.c "$runtime"/core/fs/*.c "$runtime"/core/fs/fuse/*.c "$runtime"/core/net/*.c "$runtime"/display/*.c "$runtime"/host/darwin/*.c "$runtime"/arch/aarch64/*.c "$runtime"/abi/aarch64/*.c "$runtime"/abi/*.c \
+    files=$(ls "$runtime"/core/*.c "$runtime"/core/fs/*.c "$runtime"/core/fs/fuse/*.c "$runtime"/core/net/*.c "$runtime"/display/*.c "$runtime"/host/darwin/*.c "$runtime"/arch/aarch64/*.c "$runtime"/engine/shadow/aarch64.c "$runtime"/abi/aarch64/*.c "$runtime"/abi/*.c \
                "$runtime"/arch/aarch64/*.S "$runtime"/macos/*.c)
     # shellcheck disable=SC2046
     set -- "$zig" cc -target aarch64-macos -std=c11 -O2 -Wall -Wextra -Werror -I "$runtime" \
