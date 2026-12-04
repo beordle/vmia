@@ -175,8 +175,9 @@ static void check_dispatch(void) {
     KernelTask task = {.process = &process};
     CHECK_EQ(dispatched(39, &task), 0);                                         // getpid
     CHECK_EQ(dispatched(61, &task), KERNEL_HELD_MM_READ);                       // wait4
-    CHECK_EQ(dispatched(10, &task), KERNEL_HELD_MM_WRITE);                      // mprotect
-    CHECK_EQ(dispatched(22, &task), KERNEL_HELD_MM_READ | KERNEL_HELD_FILES);   // pipe
+    // What changes the address space holds `files` too, which then stands in for `mm` read.
+    CHECK_EQ(dispatched(10, &task), KERNEL_HELD_MM_WRITE | KERNEL_HELD_FILES);  // mprotect
+    CHECK_EQ(dispatched(22, &task), KERNEL_HELD_FILES);                         // pipe
     CHECK_EQ(dispatched(9, &task), KERNEL_HELD_MM_WRITE | KERNEL_HELD_FILES | KERNEL_HELD_SIGNALS); // mmap
     // A number the table does not list fails before anything is locked.
     GuestSyscall unknown = {.number = 500};
@@ -184,7 +185,7 @@ static void check_dispatch(void) {
     CHECK_EQ(task.locks_held, 0);
 
     // A PATH call of a host that keeps no mount table of core/'s runs holding the tables alone.
-    CHECK_EQ(dispatched(4, &task), KERNEL_HELD_MM_READ | KERNEL_HELD_FILES); // stat
+    CHECK_EQ(dispatched(4, &task), KERNEL_HELD_FILES); // stat
 
     // A zeroed process leaves the locking to its host.
     process.locks.mode = KERNEL_LOCKS_HOST;
@@ -223,9 +224,10 @@ static void check_sleep(void) {
     kernel_locks_init(&process.locks, KERNEL_LOCKS_FINE);
     KernelTask task = {.process = &process};
     kernel_lock_acquire(&task, KSYS_LOCK_FD);
-    // Delivering a signal adds the SIGNAL class's locks: the dispositions' lock.
+    // Delivering a signal adds the SIGNAL class's locks: the dispositions' lock (`files` stands
+    // in for `mm` read).
     kernel_lock_acquire(&task, KSYS_LOCK_SIGNAL);
-    CHECK_EQ(task.locks_held, KERNEL_HELD_MM_READ | KERNEL_HELD_FILES | KERNEL_HELD_SIGNALS);
+    CHECK_EQ(task.locks_held, KERNEL_HELD_FILES | KERNEL_HELD_SIGNALS);
     kernel_block_begin(&task);
     kernel_block_begin(&task); // nested: only the outer pair counts
     CHECK_EQ(task.locks_held, 0);
@@ -235,7 +237,7 @@ static void check_sleep(void) {
     kernel_block_end(&task);
     CHECK_EQ(task.locks_held, 0);
     kernel_block_end(&task);
-    CHECK_EQ(task.locks_held, KERNEL_HELD_MM_READ | KERNEL_HELD_FILES | KERNEL_HELD_SIGNALS);
+    CHECK_EQ(task.locks_held, KERNEL_HELD_FILES | KERNEL_HELD_SIGNALS);
     CHECK(!kernel_lock_files_shared(&task));
     kernel_lock_release(&task);
 
@@ -247,19 +249,19 @@ static void check_sleep(void) {
     // A write lock of mm covers the read side.
     kernel_lock_acquire(&task, KSYS_LOCK_MM_WRITE);
     kernel_lock_acquire(&task, KSYS_LOCK_SIGNAL);
-    CHECK_EQ(task.locks_held, KERNEL_HELD_MM_WRITE | KERNEL_HELD_SIGNALS);
+    CHECK_EQ(task.locks_held, KERNEL_HELD_MM_WRITE | KERNEL_HELD_FILES | KERNEL_HELD_SIGNALS);
     kernel_lock_release(&task);
 
     // PATH holds the tables for reading: two threads hold it at once, and a signal delivered
     // meanwhile adds the dispositions' lock.
     kernel_lock_acquire(&task, KSYS_LOCK_PATH);
-    CHECK_EQ(task.locks_held, KERNEL_HELD_MM_READ | KERNEL_HELD_FILES_READ);
+    CHECK_EQ(task.locks_held, KERNEL_HELD_FILES_READ);
     CHECK(kernel_lock_files_shared(&task));
     pthread_t reader;
     CHECK_EQ(pthread_create(&reader, NULL, take_path, &process), 0);
     pthread_join(reader, NULL);
     kernel_lock_acquire(&task, KSYS_LOCK_SIGNAL);
-    CHECK_EQ(task.locks_held, KERNEL_HELD_MM_READ | KERNEL_HELD_FILES_READ | KERNEL_HELD_SIGNALS);
+    CHECK_EQ(task.locks_held, KERNEL_HELD_FILES_READ | KERNEL_HELD_SIGNALS);
     kernel_lock_release(&task);
     CHECK(!kernel_lock_files_shared(&task));
 

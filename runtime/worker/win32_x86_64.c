@@ -262,9 +262,22 @@ static int shadow_protect_page(uint64_t page, int writable) {
 }
 
 // The engine translates guest code under the address space's lock, read side: the lock the
-// dispatcher holds for writing while a system call changes the address space.
-static void shadow_lock_memory(void) { kernel_rwlock_read_lock(&worker.process.locks.mm); }
-static void shadow_unlock_memory(void) { kernel_rwlock_read_unlock(&worker.process.locks.mm); }
+// dispatcher holds for writing while a system call changes the address space. A thread inside a
+// system call whose class keeps the address space as it is (KERNEL_HELD_MEMORY, which `files`
+// stands in for) takes nothing: a read lock of `mm` after `files` would be out of order. Whether
+// it holds one does not change between a lock and its unlock.
+static int shadow_holds_memory(void) {
+    const KernelTask *task = kernel_current;
+    return task && (task->locks_held & KERNEL_HELD_MEMORY);
+}
+
+static void shadow_lock_memory(void) {
+    if (!shadow_holds_memory()) kernel_rwlock_read_lock(&worker.process.locks.mm);
+}
+
+static void shadow_unlock_memory(void) {
+    if (!shadow_holds_memory()) kernel_rwlock_read_unlock(&worker.process.locks.mm);
+}
 
 static _Noreturn void shadow_fault(uint64_t guest_rip, X86ShadowFault fault) {
     (void)guest_rip;
