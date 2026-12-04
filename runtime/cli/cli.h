@@ -17,6 +17,7 @@ int path_is_file(const char *p);
 int path_exists_or_symlink(const char *p);
 int mkdir_p(const char *dir);
 int run_wait(char *const argv[], int quiet);
+int run_wait_scoped(char *const argv[]);
 void append_sh_quoted(char *dst, size_t cap, const char *s);
 void append_str(char *dst, size_t cap, const char *s);
 

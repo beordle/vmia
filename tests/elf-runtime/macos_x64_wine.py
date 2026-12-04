@@ -112,8 +112,10 @@ def main():
             prefix_parent = Path(tempfile.mkdtemp(dir=layer / 'tmp', prefix='vmia-wine-'))
             prefix = '/' + (prefix_parent / 'prefix').relative_to(layer).as_posix()
             writable_command = [runner, 'run', '--rootfs-rw', str(layer)]
-            version = run_guest(writable_command, {**environment, 'WINEPREFIX': prefix}, '/usr/bin/wine64', 'cmd.exe',
-                                '/c', 'ver', timeout=240)
+            wine_environment = {**environment, 'WINEPREFIX': prefix}
+            # The first launch installs Wine's built-in services and may wait on their startup.
+            version = run_guest(writable_command, wine_environment, '/usr/bin/wine64', 'cmd.exe',
+                                '/c', 'ver', timeout=360)
             if 'Microsoft Windows' not in version:
                 raise AssertionError(f'cmd.exe /c ver returned {version!r}')
             print(f'Rosetta 2 Wine ran cmd.exe ({version})')
