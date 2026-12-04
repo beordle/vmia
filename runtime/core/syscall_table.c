@@ -137,6 +137,8 @@
     BOTH(setsockopt, 54, 208, FD, 0)                                               \
     BOTH(getsockopt, 55, 209, FD, 0)                                               \
     BOTH(accept4, 288, 242, FD, BLOCK)                                             \
+    BOTH(recvmmsg, 299, 243, FD, BLOCK)                                            \
+    BOTH(sendmmsg, 307, 269, FD, BLOCK)                                            \
     /* Memory */                                                                   \
     BOTH(mmap, 9, 222, ALL, 0) /* a file mapping reads the descriptor table */     \
     BOTH(mprotect, 10, 226, MMW, 0)                                                \
