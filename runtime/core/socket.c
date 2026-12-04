@@ -2186,7 +2186,9 @@ static int accept_guest(const GuestSockets *sockets, GuestFdResource resource, c
     if (error) { close_socket(handle); return error; }
     int fd = install_socket(sockets, handle, (unsigned)args[3], object->family, LINUX_STREAM);
     // A connection takes its listener's options (sk_clone_lock).
-    if (fd >= 0) ((SocketObject *)guest_fd_get(sockets->files, fd)->metadata)->options = object->options;
+    if (fd >= 0)
+        kernel_inet_options_clone(&((SocketObject *)guest_fd_get(sockets->files, fd)->metadata)->options,
+                                  &object->options);
     if (fd >= 0 && instance) {
         SocketObject *socket = guest_fd_get(sockets->files, fd)->metadata;
         accepted.bound = accepted.connected = 1;
