@@ -166,7 +166,7 @@
     A64(getrlimit, 163, MMR, 0)                                                    \
     A64(setrlimit, 164, MMR, 0)                                                    \
     BOTH(prlimit64, 302, 261, MMR, 0)                                              \
-    A64(getrusage, 165, MMR, 0)                                                    \
+    BOTH(getrusage, 98, 165, MMR, 0)                                               \
     X86(prctl, 157, MMR, 0)                                                        \
     A64(prctl, 167, MMR, 0)                                                        \
     A64(sysinfo, 179, MMR, 0)                                                      \

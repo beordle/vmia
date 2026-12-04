@@ -268,6 +268,18 @@ static int writable(uint64_t address, size_t size) {
     return guest_memory_prefix(memory(), (GuestAddress){address}, size, GUEST_WRITE) == size;
 }
 
+// getrusage: the host's numbers for this worker, which is the guest process (its translation
+// included), its reaped children, which are its guest children's workers, or the calling thread.
+// The host is x86-64 Linux, so its struct rusage is the guest's.
+static int64_t resource_usage(int32_t who, uint64_t output) {
+    if (who != RUSAGE_SELF && who != RUSAGE_CHILDREN && who != RUSAGE_THREAD) return -LINUX_EINVAL;
+    struct rusage usage;
+    if (getrusage(who, &usage)) return -errno;
+    if (!writable(output, sizeof(usage))) return -LINUX_EFAULT;
+    memcpy(guest_memory_data(memory(), output), &usage, sizeof(usage));
+    return 0;
+}
+
 static int64_t make_pipe(GuestFdTable *table, uint64_t output, uint64_t flags) {
     if (flags & ~(uint64_t)(KOPEN_NONBLOCK | KOPEN_CLOEXEC)) return -LINUX_EINVAL;
     if (!writable(output, 2 * sizeof(int32_t))) return -LINUX_EFAULT;
@@ -1368,6 +1380,7 @@ static int64_t operation(KernelTask *task, GuestOperation op, const uint64_t arg
     case GUEST_FUTEX: return futex(task, args);
     case GUEST_GETRANDOM: return blocking_syscall(task, SYS_getrandom, args);
     case GUEST_YIELD: return host_result(sched_yield());
+    case GUEST_GETRUSAGE: return resource_usage((int32_t)args[0], args[1]);
     case GUEST_TEST_HANDLE: return test_handle(files_of(task), args);
     default:
         if (op >= GUEST_SOCKET && op <= GUEST_RECVMSG) return guest_socket_operation(sockets_of(task), op, args);

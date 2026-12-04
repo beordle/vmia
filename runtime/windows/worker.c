@@ -628,6 +628,31 @@ static int64_t guest_random(const uint64_t args[6]) {
     return size;
 }
 
+// getrusage (who, usage): the CPU times of this worker, which is the guest process, or of the
+// calling thread. The other fields are not kept, nor are the children's times: they read 0.
+static int64_t guest_rusage(const uint64_t args[6]) {
+    int32_t who = (int32_t)args[0];
+    FILETIME creation, exit, kernel = {0}, user = {0};
+    if (who == 0) {
+        if (!GetProcessTimes(GetCurrentProcess(), &creation, &exit, &kernel, &user)) return -LINUX_EINVAL;
+    } else if (who == 1) {
+        if (!GetThreadTimes(GetCurrentThread(), &creation, &exit, &kernel, &user)) return -LINUX_EINVAL;
+    } else if (who != -1) {
+        return -LINUX_EINVAL;
+    }
+    // x86-64 Linux's struct rusage: ru_utime and ru_stime (timevals), then 14 longs.
+    int64_t usage[18] = {0};
+    const FILETIME *times[2] = {&user, &kernel};
+    for (int i = 0; i < 2; ++i) {
+        uint64_t ticks = ((uint64_t)times[i]->dwHighDateTime << 32) | times[i]->dwLowDateTime; // 100 ns
+        usage[2 * i] = (int64_t)(ticks / 10000000);
+        usage[2 * i + 1] = (int64_t)(ticks % 10000000 / 10);
+    }
+    if (!mapped(args[1], sizeof(usage), GUEST_WRITE)) return -LINUX_EFAULT;
+    memcpy((void *)(uintptr_t)args[1], usage, sizeof(usage));
+    return 0;
+}
+
 static int64_t guest_pipe(GuestFdTable *files, const uint64_t args[6]) {
     int fds[2];
     if (!mapped(args[0], sizeof(fds), GUEST_WRITE)) return -LINUX_EFAULT;
@@ -1300,6 +1325,7 @@ static int64_t operation(KernelTask *task, GuestOperation op, const uint64_t arg
     case GUEST_NANOSLEEP: return guest_nanosleep(args[0], args[1]);
     case GUEST_CLOCK_NANOSLEEP: return windows_clock_nanosleep_guest(&worker.image.memory, args, &kernel_block_hooks);
     case GUEST_YIELD: SwitchToThread(); return 0;
+    case GUEST_GETRUSAGE: return guest_rusage(args);
     case GUEST_TEST_HANDLE: return test_handle(files, args);
     case GUEST_SET_TID_ADDRESS:
         if (args[0] && ((args[0] & 3) || !mapped(args[0], sizeof(uint32_t), GUEST_WRITE))) return -14;
