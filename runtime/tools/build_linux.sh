@@ -5,7 +5,12 @@
 #   sh runtime/tools/build_linux.sh BUILD_DIR
 #
 # CC selects the compiler (default: cc). The worker must be a position-independent executable:
-# every host mapping stays above the guest's address range.
+# every host mapping stays above the guest's address range. It is linked static-pie against the
+# C library: a process's start then maps one file and runs no dynamic linker (its loading and
+# relocations were about a twentieth of a start, refactor/08-periphery.md "启动预算"), and a fork
+# copies fewer dirty pages. Linking against musl instead would also drop glibc's CPU feature
+# probing, which costs dozens of CPUID instructions in a virtual machine, but it costs more than
+# it saves: threads, mmap and pipes were 5-40% slower measured.
 set -eu
 
 if [ "$#" -ne 1 ]; then
@@ -33,4 +38,4 @@ if ! objects=$(objects_compile "$build_dir/obj" "$cc" -std=c11 -D_GNU_SOURCE -O2
     exit 1
 fi
 # shellcheck disable=SC2086
-"$cc" -pie $objects -lpthread -o "$build_dir/elfrun-linux"
+"$cc" -static-pie $objects -lpthread -o "$build_dir/elfrun-linux"
