@@ -868,8 +868,9 @@ static int socket_option(const GuestSockets *sockets, SocketObject *socket, cons
         } else if (!getpeereid(handle, &uid, &gid)) {
             // Pathname connections use the broker on the host, so the native
             // peer PID is not a stable guest identity. PID 0 denotes unmapped.
-            credentials.uid = uid == geteuid() ? GUEST_DEFAULT_UID : 65534;
-            credentials.gid = gid == getegid() ? GUEST_DEFAULT_GID : 65534;
+            // The instance has a fixed guest identity, including in fakeroot mode.
+            credentials.uid = uid == geteuid() ? guest_effective_uid() : 65534;
+            credentials.gid = gid == getegid() ? guest_effective_gid() : 65534;
         } else if (errno != ENOTCONN) {
             return -linux_error(errno);
 #endif

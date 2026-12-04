@@ -58,6 +58,20 @@ if [ ! -x "$alpine/usr/bin/thunar" ] || [ ! -d "$alpine/run" ] || [ ! -d "$alpin
     printf '%s\n' 'Use a complete Alpine ARM64 rootfs containing /usr/bin/thunar' >&2
     exit 2
 fi
+if [ -n "${VMIA_TRAY_HELPER:-}" ]; then
+    mkdir -p "$alpine/usr/libexec"
+    install -m 755 "$VMIA_TRAY_HELPER" "$alpine/usr/libexec/vmia-tray"
+fi
+if [ -x "$alpine/usr/libexec/vmia-tray" ]; then
+    if [ ! -x "$alpine/usr/bin/dbus-run-session" ] || [ ! -x "$alpine/usr/bin/dbus-daemon" ] ||
+       [ ! -f "$alpine/usr/lib/libgio-2.0.so.0" ]; then
+        printf '%s\n' 'Tray support requires the Alpine dbus and glib packages in the build rootfs' >&2
+        exit 2
+    fi
+    if [ ! -s "$alpine/etc/machine-id" ] && [ ! -s "$alpine/var/lib/dbus/machine-id" ]; then
+        /usr/bin/uuidgen | tr -d '-' | tr '[:upper:]' '[:lower:]' > "$alpine/etc/machine-id"
+    fi
+fi
 if [ -n "$mesa" ]; then
     if [ -z "$gpu" ] || [ ! -f "$mesa/lib/libEGL.so.1" ]; then
         printf '%s\n' 'IOSurface mode requires GPU support and a built IOSURFACE_MESA_DIRECTORY' >&2
