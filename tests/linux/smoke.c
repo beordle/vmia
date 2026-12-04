@@ -32,6 +32,7 @@
 #include <linux/futex.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sched.h>
 #include <setjmp.h>
 #include <signal.h>
 #include <spawn.h>
@@ -54,6 +55,7 @@
 #include <arpa/inet.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
+#include <sys/sysinfo.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <sys/utsname.h>
@@ -703,6 +705,23 @@ static void check_process(void) {
                         chdir(".") == 0 && stat(".", &here) == 0 && S_ISDIR(here.st_mode) &&
                         getcwd(again, sizeof(again)) && !strcmp(again, "/tmp") && chdir(cwd) == 0,
            "the working directory after chdir(\".\")");
+    // What runtimes size themselves by (Go's GOMAXPROCS, HotSpot's threads and heap): the CPUs the
+    // process may run on, the one it runs on, its nice value and the machine's memory.
+    cpu_set_t cpus;
+    CPU_ZERO(&cpus);
+    unsigned cpu = ~0u, node = ~0u;
+    errno = 0;
+    int nice_value = getpriority(PRIO_PROCESS, 0);
+    int nice_errno = errno;
+    struct sched_param param = {.sched_priority = -1};
+    report("sched", sched_getaffinity(0, sizeof(cpus), &cpus) == 0 && CPU_COUNT(&cpus) >= 1 &&
+                    syscall(SYS_getcpu, &cpu, &node, NULL) == 0 && CPU_ISSET(cpu, &cpus) && sched_getcpu() == (int)cpu &&
+                    nice_value >= -20 && nice_value <= 19 && nice_errno == 0 && syscall(SYS_sched_getparam, 0, &param) == 0 &&
+                    param.sched_priority == 0 && syscall(SYS_sched_getscheduler, 0) == SCHED_OTHER,
+           "affinity, getcpu, getpriority or the scheduling policy");
+    struct sysinfo info = {0};
+    report("sysinfo", sysinfo(&info) == 0 && info.totalram > 0 && info.mem_unit > 0 && info.freeram <= info.totalram,
+           "sysinfo");
 }
 
 // ---- Threads and processes ------------------------------------------------------------------------
