@@ -16,8 +16,8 @@
 #include "sys_signal.h"
 #include "sys_task.h"
 #include "waiter.h"
-#include "windows/signals.h"
-#include "windows/threads.h"
+#include "host/win32/signals.h"
+#include "host/win32/threads.h"
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>

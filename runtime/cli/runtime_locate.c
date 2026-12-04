@@ -236,7 +236,7 @@ int run_x64_crossover(const char *rootfs, int cmdc, char **cmdv, int envc, char 
         char zig[PATH_MAX], build_sh[PATH_MAX];
         snprintf(zig, sizeof(zig), "%s/work/windows-runtime-tools/zig-aarch64-macos-0.15.2/zig", g_repo_root);
         if (!path_is_file(zig)) snprintf(zig, sizeof(zig), "zig");
-        snprintf(build_sh, sizeof(build_sh), "%s/runtime/windows/build_x86_64.sh", g_repo_root);
+        snprintf(build_sh, sizeof(build_sh), "%s/runtime/tools/build_windows.sh", g_repo_root);
         fprintf(stderr, "[vmia] Building the x86-64 Windows worker...\n");
         char *bargv[] = {"sh", build_sh, out_dir, "--zig", zig, "--engine-test", NULL};
         if (run_wait(bargv, 0) != 0) die("failed to build the x86-64 Windows worker");

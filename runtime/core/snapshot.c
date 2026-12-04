@@ -1091,7 +1091,7 @@ static uint64_t granule_up(uint64_t address) { return (address + MM_GRANULE - 1)
 // follow it in the stream (with their pages between them) while each is shared and starts in a
 // granule the run touches. One shared mapping that the guest split (mprotect, munmap of a page in
 // its middle) is several regions in the same granules, which a host that maps shared memory a
-// granule at a time (windows/memory.h) can only map again as one; for a single process, that the
+// granule at a time (host/win32/memory.h) can only map again as one; for a single process, that the
 // pieces share one object or not makes no difference.
 static uint64_t shared_run_end(const SnapshotReader *stream, uint64_t end) {
     SnapshotReader ahead = *stream, in;

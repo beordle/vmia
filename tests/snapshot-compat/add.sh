@@ -14,7 +14,7 @@
 #   --writer linux|windows  the worker that freezes the guest (default linux); windows needs wine
 #   --expected-by linux|windows  the worker of the same build whose restore gives expected.out
 #                           (default: the writer); for an old Windows build that cannot restore its
-#                           own snapshot (one with cwd /, before the fix in windows/dir_fs.c)
+#                           own snapshot (one with cwd /, before the fix in host/win32/dir_fs.c)
 #   --linux WORKER          that build's elfrun-linux (default: build this tree's)
 #   --windows WORKER        that build's elfrun-engine-test.exe (default: build this tree's)
 #   --commit SHA            the commit those workers were built from (default: this tree's HEAD,
@@ -74,7 +74,7 @@ if [ -z "$linux_worker" ]; then
     linux_worker=$work/linux/elfrun-linux
 fi
 if [ -z "$windows_worker" ] && { [ "$writer" = windows ] || case " $restorers " in *" windows "*) true ;; *) false ;; esac; }; then
-    sh "$runtime/windows/build_x86_64.sh" "$work/windows" --zig "$zig" --engine-test >"$work/build-windows.log" 2>&1 ||
+    sh "$runtime/tools/build_windows.sh" "$work/windows" --zig "$zig" --engine-test >"$work/build-windows.log" 2>&1 ||
         { tail -n 20 "$work/build-windows.log" >&2; exit 1; }
     windows_worker=$work/windows/elfrun-engine-test.exe
 fi

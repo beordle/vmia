@@ -20,7 +20,7 @@ python3 tests/elf-runtime/gvisor/build.py work/gvisor-common \
 python3 tests/elf-runtime/suite.py --backend macos-runtime --case gvisor.common \
   --gvisor-elf work/gvisor-common/gvisor-common-aarch64.elf
 
-python3 runtime/windows/build.py work/gvisor-common/windows --zig "$zig" --engine-test
+python3 tests/windows/fixtures.py work/gvisor-common/windows --zig "$zig" --engine-test
 python3 tests/elf-runtime/suite.py --backend windows-runtime --case gvisor.common \
   --windows-dir work/gvisor-common/windows --gvisor-elf work/gvisor-common/gvisor-common-x86_64.elf \
   --crossover-wine "$wine" --crossover-bottle "$bottle"
@@ -142,7 +142,7 @@ python3 tests/elf-runtime/suite.py --backend macos-runtime --rootfs "$rootfs" \
 Windows 入口需要预先构建。原生 Linux 可通过 `--static-x86-elf` 传入同一个 ELF，测试结果记录 SHA-256。
 
 ```powershell
-python runtime/windows/build.py work/windows-runtime
+python tests/windows/fixtures.py work/windows-runtime
 python tests/elf-runtime/suite.py --backend windows-runtime --windows-dir work/windows-runtime
 ```
 
@@ -242,7 +242,7 @@ sudo python3 tests/elf-runtime/suite.py --backend linux-native --linux-chroot --
 ```sh
 python3 tests/elf-runtime/suite.py --backend macos-runtime --rootfs "$arm64_rootfs" \
   --case python.eval --case python.script --case python.stdlib
-python3 runtime/windows/build.py "$windows_dir" --alpine-rootfs "$x86_rootfs" --python3 --engine-test
+python3 tests/windows/fixtures.py "$windows_dir" --alpine-rootfs "$x86_rootfs" --python3 --engine-test
 python3 tests/elf-runtime/suite.py --backend windows-runtime --windows-dir "$windows_dir" \
   --rootfs "$x86_rootfs" --crossover-wine "$wine" --crossover-bottle "$bottle" \
   --case python.eval --case python.script --case python.stdlib
@@ -259,7 +259,7 @@ sudo python3 tests/elf-runtime/suite.py --backend linux-native --linux-chroot --
 ```sh
 python3 tests/elf-runtime/suite.py --backend macos-runtime --rootfs "$arm64_rootfs" \
   --case cli.rg --case cli.vim --case cli.tmux-version
-python3 runtime/windows/build.py "$windows_dir" --alpine-rootfs "$x86_rootfs" --cli-tools --engine-test
+python3 tests/windows/fixtures.py "$windows_dir" --alpine-rootfs "$x86_rootfs" --cli-tools --engine-test
 python3 tests/elf-runtime/suite.py --backend windows-runtime --windows-dir "$windows_dir" \
   --rootfs "$x86_rootfs" --crossover-wine "$wine" --crossover-bottle "$bottle" \
   --case cli.rg --case cli.vim --case cli.tmux-version

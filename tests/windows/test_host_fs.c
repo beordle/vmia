@@ -1,5 +1,5 @@
-// A Windows directory mounted as the guest's root file system (windows/dir_fs.c) and the open
-// files it makes (windows/host_file.c), driven through core's file system calls
+// A Windows directory mounted as the guest's root file system (host/win32/dir_fs.c) and the open
+// files it makes (host/win32/host_file.c), driven through core's file system calls
 // (core/sys_file.h) as a guest would. Runs on Windows, or under Wine (tests/windows/run.sh).
 
 #include "../core/check.h"
@@ -8,10 +8,10 @@
 #include "file_lock.h"
 #include "sys_file.h"
 #include "sys_signal.h"
-#include "windows/dir_fs.h"
-#include "windows/host_file.h"
-#include "windows/host_pipe.h"
-#include "windows/threads.h"
+#include "host/win32/dir_fs.h"
+#include "host/win32/host_file.h"
+#include "host/win32/host_pipe.h"
+#include "host/win32/threads.h"
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>

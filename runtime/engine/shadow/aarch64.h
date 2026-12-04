@@ -175,7 +175,7 @@ static inline int aarch64_shadow_thread_restore(AArch64ThreadState *state, const
 // trampoline), with the worker's lock held: its signals are delivered as Linux delivers them
 // between two instructions (kernel_signal_deliver), and it stays here while the process is frozen
 // (kernel_signal_park). Returns the pc to go on at.
-// Mirror: windows/worker.c:shadow_safe_point
+// Mirror: worker/win32_x86_64.c:shadow_safe_point
 static inline uint64_t aarch64_shadow_safe_point(KernelTask *task, AArch64ThreadState *state, uint64_t pc) {
     GuestContext regs;
     aarch64_shadow_save_context(&regs, state, pc);

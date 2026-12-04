@@ -4,7 +4,7 @@
 #
 #   sh runtime/tools/wine_smoke.sh [OUT_DIR]
 #
-# The worker is the engine-test build (windows/build_x86_64.sh --engine-test), which runs
+# The worker is the engine-test build (tools/build_windows.sh --engine-test), which runs
 # the guest without an AppContainer, since wine has none. The run fails when a check fails that
 # is not in tests/windows/smoke_expected_failures.txt, or when the guest does not finish, and it
 # names the listed checks that pass now so that they can be taken off the list. A glibc program
@@ -43,7 +43,7 @@ out=$(CDPATH= cd -- "$out" && pwd)
 prefix=${WINEPREFIX:-$out/wineprefix}
 wine=$(command -v "$wine") || { printf 'wine_smoke: wine not found; set WINE\n' >&2; exit 2; }
 
-sh "$runtime/windows/build_x86_64.sh" "$out/build" --zig "$zig" --engine-test >"$out/build.log" 2>&1 || {
+sh "$runtime/tools/build_windows.sh" "$out/build" --zig "$zig" --engine-test >"$out/build.log" 2>&1 || {
     tail -n 30 "$out/build.log" >&2
     exit 1
 }
@@ -359,13 +359,13 @@ for mode in 'kicks 1000' 'smc 20000'; do
 done
 
 # The root as an overlay of a tmpfs on a pack of the lower layer "smoke overlay" expects, which
-# runtime/windows/build.py packs. The checks run in one process: a fork child would start from an
+# runtime/tools/pack_rootfs.py packs. The checks run in one process: a fork child would start from an
 # empty tmpfs. The pack's files belong to root (ELFROOT3 records), as the guest is by default.
 if command -v python3 >/dev/null 2>&1; then
     rm -rf "$out/lower" "$out/rootfs.bin"
     "$out/smoke_pie" overlay-lower "$out/lower"
-    python3 -c 'import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); from build import pack_rootfs
-pack_rootfs(Path(sys.argv[2]), Path(sys.argv[3]).resolve(), (".",))' "$runtime/windows" "$out/lower" "$out/rootfs.bin"
+    python3 -c 'import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); from pack_rootfs import pack_rootfs
+pack_rootfs(Path(sys.argv[2]), Path(sys.argv[3]).resolve(), (".",))' "$runtime/tools" "$out/lower" "$out/rootfs.bin"
     rootfs=$(windows_path "$out/rootfs.bin")
     status=0
     (cd "$out" && timeout "${TIMEOUT:-300}" env -i HOME="$HOME" PATH=/usr/bin:/bin WINEPREFIX="$prefix" WINEDEBUG=-all \

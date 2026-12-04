@@ -53,10 +53,10 @@
 1. **执行路径太多。** macOS 的 `worker.c` 里并存五条执行路径，Windows x64 里并存两条。
 2. **进程和线程状态是全局变量。** 没有可以传递的上下文对象，信号掩码在 macOS 上存了两份。
 3. **约 200 个 syscall 分支的语义在平台层。** `core/syscall.c` 把它们以 `GuestOperation` 加原始参数的形式转给平台，三个 worker 各实现一遍，行为各不相同。
-4. **"哪个 syscall 加哪把锁"写在平台代码的 syscall 号列表里**（`windows/worker.c:1454-1492`）。
+4. **"哪个 syscall 加哪把锁"写在平台代码的 syscall 号列表里**（`worker/win32_x86_64.c:1454-1492`）。
 5. **两个 guest 架构各有一个大 `switch`。** 同一个 syscall 要接两次，x86-64 一侧漏接了不少。
 6. **文件系统没有统一接口。** 虚拟文件系统和宿主文件系统靠"先问这个，返回 `PASSTHROUGH` 再问那个"的调用顺序拼在一起，漏问就是缺陷。
-7. **同一个引擎有三份适配代码。** `macos/fixed_native.c` 和 `windows/aarch64_worker.c` 针对同一个翻译器各写了一遍缓存、回填、失效，连函数名都相同。
+7. **同一个引擎有三份适配代码。** `macos/fixed_native.c` 和 `worker/win32_aarch64.c` 针对同一个翻译器各写了一遍缓存、回填、失效，连函数名都相同。
 8. **信号投递绑在 macOS 上。** Linux 信号帧的构造以 Darwin 的寄存器结构为容器，Windows 的两个 worker 完全没有信号投递。
 9. **跨进程共享的状态没有明确的归属。** 哪些对象在 `fork` 之后必须共享，靠的是各平台各自的配置。
 10. **`core/` 自身依赖宿主。** 约 70 处 `_WIN32` 分支，非 Windows 分支还直接用了 macOS 专有接口，所以 `core/` 在 Linux 上编译不过，也就没有办法做单元测试。
@@ -67,7 +67,7 @@
 
 | 引擎 | macOS | Windows x64 | Windows ARM64 |
 | --- | --- | --- | --- |
-| shadow（影子翻译） | `fixed_native.c` | `engine/shadow/x86_64*.c`（`windows/worker.c`） | `aarch64_worker.c` |
+| shadow（影子翻译） | `fixed_native.c` | `engine/shadow/x86_64*.c`（`worker/win32_x86_64.c`） | `aarch64_worker.c` |
 | native（原地执行） | 已删除（含静态 PIE 和双映射 JIT 路径；双映射代码的失效已移植到影子引擎） | 已删除 | 无 |
 
 Unicorn 加 AOT（macOS 路径 2，`fixed_elf.c`、`fixed_aot.c`）移到仓库根目录的 `archive/exec-legacy/`，冻结在归档时的状态，不参与构建。

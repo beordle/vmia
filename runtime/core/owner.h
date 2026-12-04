@@ -5,7 +5,7 @@
 // and the mode bits its host cannot hold, kept in an extended attribute of the host file. This is
 // the one codec every host uses; a host only reads, writes and removes the attribute's bytes:
 // user.vmia.owner on Linux and macOS (host/posix/host_file.h, host_owner_*), the NTFS extended
-// attribute VMIA.OWNER on Windows (windows/nt.h).
+// attribute VMIA.OWNER on Windows (host/win32/nt.h).
 //
 //   0  uint8   version (1)
 //   1  uint8   flags: KERNEL_OWNER_FULL_MODE when `mode` holds every permission bit (07777);
