@@ -289,7 +289,10 @@ static int64_t exec_guest(WinThread *thread, const uint64_t args[6]) {
     if (!error) error = kernel_program_prepare(&win_engine.kernel_files, GUEST_AARCH64, &program);
     WindowsImage candidate;
     GuestAddress entry, sp;
-    if (!error) error = windows_image_exec_build(&win_loader, &program, image, &candidate, &entry, &sp);
+    // A program that needs the old one's addresses (a static program linked where this one is) is
+    // built once the old one is gone, past the point of no return (windows_image_exec_overlaps).
+    int replace = !error && windows_image_exec_overlaps(&program, image);
+    if (!error && !replace) error = windows_image_exec_build(&win_loader, &program, image, &candidate, &entry, &sp);
     if (error) {
         kernel_program_release(&program);
         return error;
@@ -297,6 +300,11 @@ static int64_t exec_guest(WinThread *thread, const uint64_t args[6]) {
     for (size_t index = 0; index < image->memory.region_count; ++index)
         aarch64_shadow_invalidate(image->memory.regions[index].start.value, (size_t)image->memory.regions[index].size);
     aarch64_shadow_invalidate(image->memory.stack.start.value, (size_t)image->memory.stack.size);
+    if (replace) {
+        windows_image_exec_clear(image);
+        // As Linux, a failure from here on ends the process with SIGSEGV.
+        if (windows_image_exec_build(&win_loader, &program, image, &candidate, &entry, &sp)) ExitProcess(139);
+    }
     windows_image_exec_commit(image, &candidate, &win_engine.program, &program, &win_engine.mounts.vfs,
                               &win_engine.files, &thread->guest.task);
     win_engine.process.vdso_sigreturn = guest_vdso_arm64_sigreturn(image->vdso).value;

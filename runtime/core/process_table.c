@@ -301,12 +301,16 @@ int32_t kernel_ptable_add_process(KernelProcessTable *table, int32_t pid, int32_
             .id = result, .tgid = result, .parent = parent_id, .pgid = result, .sid = result,
             .state = KERNEL_PID_RUNNING, .kind = KERNEL_PID_PROCESS, .exit_signal = (uint8_t)exit_signal,
             .host = host, .host_thread = host_thread, .start_ns = (uint64_t)kernel_clock_monotonic_ns(),
+            .core_limit = KERNEL_PID_CORE_LIMIT_DEFAULT, .dumpable = KERNEL_PID_DUMPABLE_DEFAULT,
         };
         if (parent) {
             record->pgid = parent->pgid;
             record->sid = parent->sid;
             record->terminal = parent->terminal;
             record->cred = parent->cred;
+            record->core_limit[0] = parent->core_limit[0];
+            record->core_limit[1] = parent->core_limit[1];
+            record->dumpable = parent->dumpable;
             memcpy(record->comm, parent->comm, sizeof(record->comm));
             *program_of(records, record) = *program_of(records, parent);
         }
@@ -433,10 +437,59 @@ int32_t kernel_ptable_exec(KernelProcessTable *table, int32_t pid, int32_t tid, 
         remove_threads(records, pid);
         process->flags |= KERNEL_PID_EXECED;
         __atomic_store_n(&process->robust_list, 0, __ATOMIC_RELAXED); // the old program's
+        // Linux's begin_new_exec: dumpable again, unless the program runs with another identity
+        // than its caller's (kernel_ptable_set_cred clears it as the credentials change after).
+        process->dumpable = process->cred.euid == process->cred.uid && process->cred.egid == process->cred.gid;
+        // The first thread's record is the caller's now, which runs (an ended first thread may
+        // have gone while it slept).
+        atomic_store_explicit(&process->sleeping, 0, memory_order_release);
         copy_comm(process->comm, comm);
     }
     unlock(table);
     return process ? pid : -LINUX_ESRCH;
+}
+
+int kernel_ptable_core_limit(KernelProcessTable *table, int32_t pid, const uint64_t limit[2], uint64_t old[2],
+                             int may_raise) {
+    lock(table);
+    KernelPidRecord *process = live_process(table->records, pid);
+    int result = process ? 0 : -LINUX_ESRCH;
+    if (process && old) memcpy(old, process->core_limit, sizeof(process->core_limit));
+    if (process && limit) {
+        if (limit[0] > limit[1]) result = -LINUX_EINVAL;
+        else if (limit[1] > process->core_limit[1] && !may_raise) result = -LINUX_EPERM;
+        else memcpy(process->core_limit, limit, sizeof(process->core_limit));
+    }
+    unlock(table);
+    return result;
+}
+
+int kernel_ptable_dumpable(KernelProcessTable *table, int32_t pid, int set) {
+    lock(table);
+    KernelPidRecord *process = live_process(table->records, pid);
+    if (process && set >= 0) process->dumpable = (uint32_t)set;
+    int result = process ? (int)process->dumpable : -LINUX_ESRCH;
+    unlock(table);
+    return result;
+}
+
+void kernel_ptable_set_sleeping(KernelProcessTable *table, int32_t tid, uint32_t *slot, int sleeping) {
+    KernelPidRecord *records = table->records->records;
+    // The record stays in its slot while its thread lives: only the first look searches, and a
+    // thread without one (KERNEL_PID_SLOTS) looks once.
+    if (*slot == KERNEL_PID_SLOTS) return;
+    if (*slot > KERNEL_PID_SLOTS || __atomic_load_n(&records[*slot].id, __ATOMIC_RELAXED) != tid) {
+        unsigned index = 0;
+        for (; index < KERNEL_PID_SLOTS; ++index) {
+            const KernelPidRecord *record = &records[((unsigned)tid + index) & SLOT_MASK];
+            if (__atomic_load_n(&record->id, __ATOMIC_RELAXED) == tid &&
+                __atomic_load_n(&record->state, __ATOMIC_RELAXED) != KERNEL_PID_FREE)
+                break;
+        }
+        *slot = index == KERNEL_PID_SLOTS ? KERNEL_PID_SLOTS : ((unsigned)tid + index) & SLOT_MASK;
+        if (*slot == KERNEL_PID_SLOTS) return;
+    }
+    atomic_store_explicit(&records[*slot].sleeping, (uint32_t)sleeping, memory_order_release);
 }
 
 // ---- Terminals ----------------------------------------------------------------------------------
@@ -632,10 +685,32 @@ static int reaped_at_once(KernelPidTable *records, int32_t parent_id) {
     return !parent || (parent->flags & KERNEL_PID_NOCLDWAIT);
 }
 
+// Whether `signal`'s default action dumps core (Linux's SIG_KERNEL_COREDUMP_MASK).
+static int dumps_core(int signal) {
+    enum { SIGQUIT = 3, SIGILL, SIGTRAP, SIGABRT, SIGBUS, SIGFPE, SIGSEGV = 11, SIGXCPU = 24, SIGXFSZ, SIGSYS = 31 };
+    switch (signal) {
+    case SIGQUIT: case SIGILL: case SIGTRAP: case SIGABRT: case SIGBUS: case SIGFPE: case SIGSEGV:
+    case SIGXCPU: case SIGXFSZ: case SIGSYS: return 1;
+    default: return 0;
+    }
+}
+
+// The wait status of `process` ending with `status`, with the core dump bit as the kernel
+// decides it (refactor/90-known-defects.md, "Core dumps"): Linux's do_coredump dumps for a
+// signal that dumps core, a dumpable process (a dumpable of 2 only to an absolute core_pattern,
+// which "core" is not) and a soft RLIMIT_CORE of a page at least (binfmt's min_coredump).
+static int32_t with_core_bit(const KernelPidRecord *process, int32_t status) {
+    int signal = status & 0x7f;
+    if (!signal || signal == 0x7f) return status; // an exit, a stop
+    int dumped = dumps_core(signal) && process->dumpable == 1 && process->core_limit[0] >= 4096;
+    return (status & ~0x80) | (dumped ? 0x80 : 0);
+}
+
 static void end_process(KernelPidTable *records, KernelPidRecord *process, int32_t status, Notices *notices) {
     remove_threads(records, process->id);
     process->state = KERNEL_PID_ZOMBIE;
-    process->status = status;
+    process->status = with_core_bit(process, status);
+    status = process->status;
     process->flags &= (uint8_t)~(KERNEL_PID_REPORT_STOP | KERNEL_PID_REPORT_CONT);
     if (process->sid == process->id && process->terminal) leader_hangup(records, process->terminal, 1, notices);
     int32_t reaper = reaper_of(records, process);
@@ -876,7 +951,16 @@ int kernel_ptable_host_has_robust_lists(const KernelProcessTable *table, int64_t
 int kernel_ptable_set_cred(KernelProcessTable *table, int32_t id, const KernelCredentials *cred) {
     lock(table);
     KernelPidRecord *record = find(table->records, id);
-    if (record) record->cred = *cred;
+    if (record) {
+        // Linux's commit_creds: a process whose identity changes, or that gains capabilities, is
+        // no longer dumpable (suid_dumpable, 0).
+        const KernelCredentials *old = &record->cred;
+        KernelPidRecord *process = live_process(table->records, record->tgid);
+        if (process && (old->euid != cred->euid || old->egid != cred->egid || old->fsuid != cred->fsuid ||
+                        old->fsgid != cred->fsgid || (cred->cap_permitted & ~old->cap_permitted)))
+            process->dumpable = 0;
+        record->cred = *cred;
+    }
     unlock(table);
     return record ? 0 : -LINUX_ESRCH;
 }

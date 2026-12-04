@@ -93,6 +93,18 @@ int windows_image_build(const WindowsLoader *loader, KernelProgram *program, Win
 int windows_image_exec_build(const WindowsLoader *loader, KernelProgram *program, const WindowsImage *current,
                              WindowsImage *candidate, GuestAddress *entry, GuestAddress *sp);
 
+// Whether prepared `program` needs addresses that `current` holds: a fixed-address ELF file whose
+// pages share an allocation granule (64 KiB) with current's memory, such as a static program
+// linked at the address of the one that runs now. Linux's execve drops the old memory before it
+// maps the new program; here such a program cannot be built beside `current`, only once current
+// is gone (windows_image_exec_clear), past the point of no return. 0 for one that needs the
+// stack's addresses, which stay.
+int windows_image_exec_overlaps(const KernelProgram *program, const WindowsImage *current);
+
+// Lets go of everything `image` maps but its stack, which stays its memory.stack: what is left is
+// an image that windows_image_exec_build builds beside and windows_image_exec_commit replaces.
+void windows_image_exec_clear(WindowsImage *image);
+
 // execve's end, after the engine dropped what it derived from `image`: `candidate` replaces
 // `image`, `next` replaces `program` (/proc/self shows it in `vfs`), the descriptors marked
 // close-on-exec close, and the signal dispositions of `task`'s process reset.

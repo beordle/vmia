@@ -66,7 +66,9 @@ GuestAddress guest_vdso_arm64_sigreturn(GuestAddress base);
 // host's time when it lags, and runs slower until the host catches up when it is ahead.
 //
 // Refreshes happen at the guest's system calls (guest_vdso_clock_tick), once the last one is
-// older than its interval: 1 ms at first, up to 64 ms as the measured span grows. A guest that
+// older than its interval: 1 ms at first, up to 64 ms as the measured span grows, as the host's
+// coarse clock tells it (host_clock_coarse_ns: one cheap read per system call, late by at most
+// its tick). A guest that
 // makes no system call for long keeps the last rate, which is the host's average rate over the
 // span measured: its clocks stay monotonic, and drift from the host's at most by that rate's error
 // (the measurement's jitter of tens of nanoseconds over the span: about 10 parts per million when

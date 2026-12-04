@@ -316,7 +316,8 @@ static void test_names_and_listing(void) {
     CHECK_EQ(seek((int)fd, offsets[2], SEEK_SET_), offsets[2]);
     CHECK_EQ(list((int)fd, 64, again, offsets_again), count - 3);
     CHECK(!strcmp(again[0], names[3]));
-    CHECK_EQ(seek((int)fd, 0, SEEK_CUR_), -LINUX_EINVAL);
+    // SEEK_CUR tells the position, as on Linux: the d_off of the last record given out.
+    CHECK_EQ(seek((int)fd, 0, SEEK_CUR_), offsets[count - 1]);
     close_fd(fd);
     CHECK_EQ(open_path("/sub/Makefile", KOPEN_RDONLY | KOPEN_DIRECTORY), -LINUX_ENOTDIR);
 }

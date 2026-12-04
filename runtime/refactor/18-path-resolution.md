@@ -117,6 +117,51 @@ overlay 根（`ELFRUN_ROOT` 为 lower，`ELFRUN_ROOT_UPPER` 为空的 upper）�
 
 `io.walk` 的时间（shadow 引擎）：受限根约 2.2 µs/条目（不变），overlay 根从约 58 µs/条目降到约 2.8 µs/条目（原生 0.7）。`start.python`（benchmark rootfs 加 upper）的 host 系统调用从 5667 降到 1421（不加 upper 时 1364），启动时间在噪声之内（约 60 到 68 ms，两者都是）。`tests/perf` 新增 `io.walk-overlay`。
 
+## 7a. 每个系统调用的开销（io.walk 走向原生）
+
+受限根下的 `io.walk`（musl 的 `nftw`，2201 个条目）每个条目约 1.6 次 guest 系统调用（`fstatat`、`openat`、`getdents64`、`close`）。原生每个条目约 700 ns，其中大部分是 host 内核本身（路径查找、ext4 读目录）；vmia 的每次调用在这之上的开销按下面的预算衡量：
+
+| 部分 | 预算 | 现在（这台 VM 上量的） |
+| --- | --- | --- |
+| 进出（trampoline 的 XSAVEOPT/XRSTOR、`popfq`、上下文复制、回到翻译代码） | 约 20 ns | `sys.getpid`（不进 host）120 ns，原生 71 ns；其中 XSAVE/XRSTOR 和 `popfq` 约 55 ns |
+| 信号检查（没有待处理的信号时） | 一次标志测试 | 两个队列各两次普通读（`kernel_signal_queue_take` 的轮次计数），`forward` 一次读 |
+| vDSO 时钟页是否该刷新 | 不读计数器 | 读一次 host 的粗时钟（Linux 约 3.4 ns） |
+| 4 个分量的 dcache 命中 | 50 到 80 ns | 每个分量一次 `kernel_dcache_find`（自旋锁、哈希），挂载检查一次位测试 |
+| 权限检查和 stat 转换、属主 | 约 25 ns | 属主命中缓存时零次 host 调用 |
+| seccomp 过滤器 | 20 到 40 ns | 约 6 ns（每次 host 调用；8 条指令，结果只取决于架构和号码，内核的动作缓存直接放行） |
+
+这一轮的改动（每项一个提交）：
+
+1. **属主缓存**（`core/owner.c`）：属主记录（xattr `user.vmia.owner`，Windows 上的 EA `VMIA.OWNER`）按文件身份和改变时间缓存（Linux/macOS 的 dev、ino、ctime 纳秒；Windows 的卷序列号、FileId、ChangeTime），2048 组 × 4 路。读之前记下时间，改变时间离那时不到 50 ms 的（“racy”，像 git 的 racy-clean）不当作干净；本实例的 chown 和 dcache 日志的 INODE/NODE/FLUSH 事件让条目失效；fork 之后锁重置。外部（实例之外）改 xattr 必然改 ctime，下一次 stat 就重新读。host 只提供“读一条记录”。
+2. **目录列表**（`core/fs/listing.c`）：core 持有缓冲区、位置（最后给出的记录的 `d_off`，`telldir` 和 `lseek(SEEK_CUR)` 的值）、seek 和 rewind、把整条记录交给任意大小的 guest 缓冲区；host 只提供“读下一批”和“移到一个 cookie”。Linux 直接用 `getdents64` 和 `lseek`（不再 `fstat`、`dup`、`fdopendir`、`rewinddir`、第二次 `close`），macOS 用 `readdir`/`telldir`/`seekdir`，Windows 用已有的 `FileIdBothDirectoryInfo` 批次。
+3. **解析的快速路径**（`core/fs.c`）：解析时的 guest 路径就地追加、截回，长度随身带；某个分量处只有当某个挂载前缀恰好这么长（`KernelFiles.prefix_lengths` 的一位）时才找挂载，再按长度和 `memcmp` 比；解析的状态（几十 KiB）从几个无锁的备用槽取，不再每次 `malloc`/`free`。挂载仍按 guest 路径做键：`mount(2)` 记下的就是词法规范化的路径，每个进程从实例的表接上挂载；按节点身份做键需要路上每个目录的身份，没有缓存策略的 host 文件系统拿不到。长度过滤让常见情况同样便宜。`host/posix/dir_fs.c` 收到的一个名字（core 按节点走时给的都是）不再走一遍步进。
+4. **系统调用出口**：没有待处理信号时不再取队列的锁（`taking` 改成轮次计数：读到两个相同的偶数之间的位为空就返回），`forward` 先读再交换；vDSO 页的刷新按 host 粗时钟判断（`host_clock_coarse_ns`，晚到至多一个时钟节拍）；回到翻译代码时先查查找表（`continue_unlocked`，和翻译代码自己的间接跳转一样），只有没找到、正在回收代码空间或要链接时才拿引擎的锁。回收（`recycle_locked`）和它的配合见那里的注释和 `tests/linux/jit.c` 的 churn。
+5. **seccomp**：量过，不在预算之上，没有改。
+6. **Windows 的 stat**：`FileStatInformation` 加卷信息两次 native 调用（以前四次）；没有这个信息类的 host（Windows 10 1709 之前，wine 9）退回原来的调用。
+
+7. **O_DIRECTORY 打开的不问是否终端**（每个 `opendir` 少一次 fstat；musl 的 `nftw` 不带 O_DIRECTORY，io.walk 不受影响）。
+
+这台 VM 没有硬件性能计数器（`perf stat -e instructions` 不支持），所以主要依据是确定的 host 系统调用数，CPU 时间（`perf stat` 的 task-clock，减去一次遍历的启动，交错运行的中位数，机器有负载）只作参考：
+
+| 提交 | io.walk host 调用/遍历 | io.walk-overlay host 调用/遍历 | io.walk CPU ns/条目 | sys.getpid ns |
+| --- | --- | --- | --- | --- |
+| 之前 | 7621 | 9451 | 2108 | 158 |
+| 属主缓存 | 5223 | | 1910 | |
+| 目录列表 | 3610 | | 1804 | |
+| 解析快速路径 | 3617 | | 1644 | |
+| 系统调用出口（信号） | 3617 | | 1486 | 133 |
+| vDSO 粗时钟、无锁回到翻译代码 | 3617 | 4224 | 1435 | 120 |
+| 原生 | 3616 | | 743 到 791 | 71 |
+
+（前五行来自同一次交错运行，原生 791；最后一行来自另一次，那次“之前”是 2091、原生 743。overlay 的 CPU 时间 2699 → 1948 ns/条目，原生 826。）io.walk 从约 2.7 倍原生到约 1.9 倍。
+
+剩下的差距（约 700 ns/条目，按 perf 的采样分摊；host 内核部分两边相同）：
+
+- 进出约 120 ns/次、约 200 ns/条目：主要是 XSAVEOPT/XRSTOR（worker 的 C 代码和它链接的 glibc 会用任何向量寄存器，包括 AVX-512，所以要存全部状态）和 `popfq`，其次是进程锁、上下文复制。要到预算的 20 ns 只能让 C 代码不碰向量寄存器（单独编译、不用 glibc 的字符串函数）再只存通用寄存器，这超出本轮。
+- core 的路径解析约 17% 的样本、约 250 ns/条目：每个分量一次 `kernel_dcache_find`（自旋锁、哈希、字符串比较、LRU 链表的移动）和 `kernel_dentry_node`、`kernel_dcache_put`，以及 `kernel_walk_next` 的 `strspn`/`strcspn`。可以做的：命中时不移动 LRU（用引用位），一次加锁取到条目和节点，最后一个分量之前的目录按（目录身份，名字）做 per-thread 的小缓存。
+- stat 转换和属主缓存的查找约 5%：属主缓存每次查找碰 4 个槽（cache miss），可以改成先比较紧凑的标签。
+- Windows 的进出还有两次 `InterlockedExchange(in_host)`：它和发信号的线程之间是 Dekker 式的配合（先置标志再读 safe_point），不能换成普通写。
+
 ## 8. 尚未完成
 
 - Windows 的 host 目录（`windows/dir_fs.c`）有 `revalidate`（FileId 和 ChangeTime），但默认仍是 NONE：缓存最多保持 256 个目录句柄打开，NTFS 上一个目录下面有打开的句柄时它可能不能改名，这还没有在真正的 Windows 上试过。
