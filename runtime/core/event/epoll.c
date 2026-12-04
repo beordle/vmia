@@ -811,18 +811,22 @@ int kernel_event_file_adopt(Instance *instance, KernelEpollRegistry *reg, Kernel
     if (record->kind == KERNEL_EVENT_EPOLL && !reg) return -LINUX_EINVAL;
     KernelEvent *event = calloc(1, sizeof(*event));
     if (!event) return -LINUX_ENOMEM;
+    KernelEpoll *ep = NULL;
+    if (record->kind == KERNEL_EVENT_EPOLL) {
+        ep = epoll_new(reg, event);
+        if (!ep) {
+            free(event);
+            return -LINUX_ENOMEM;
+        }
+    }
     event_bind(event, instance, id, record);
     const KernelFileOps *ops = record->kind == KERNEL_EVENT_TIMER ? &timerfd_ops : &eventfd_ops;
     void *object = event;
-    if (record->kind == KERNEL_EVENT_EPOLL) {
-        object = epoll_new(reg, event);
-        if (!object) {
-            event_close(event);
-            return -LINUX_ENOMEM;
-        }
+    if (ep) {
         // A new worker adopts the instance watch list. Native fork keeps
         // the existing wrapper and its process-local list instead.
-        epoll_local_queue_empty(object);
+        epoll_local_queue_empty(ep);
+        object = ep;
         ops = &epoll_ops;
     }
     *out = (GuestFdResource){.metadata = object, .kind = GUEST_FILE_KERNEL, .ops = ops};

@@ -7,7 +7,7 @@
 #include "core/task/program.h"
 #include "core/task/task.h"
 
-extern const GuestHost darwin_guest_host;
+extern GuestHost darwin_guest_host;
 // Replaces the running program with `program`, prepared (core/task/program.h); returns 0, or a negative
 // Linux errno while the old program is still there. The caller keeps `program`.
 typedef int (*DarwinGuestExec)(KernelProgram *program);
