@@ -4,9 +4,9 @@
 
 ## 平台基线统计
 
-[平台基线表](BASELINE.md)由实际运行结果生成。首两列是最近一次全部通过的采集批次时间和提交号，批次大小单独列出。统计列使用各用例最近一次结果。有失败时仍保留上次通过记录，工作区不干净时提交号为 `-`。能力表中的 `-` 表示尚无结果，`跳过` 表示运行时记录了缺少的前提。
+[平台基线表](BASELINE.md)由实际运行结果生成。首两列是最近一次全部通过的采集批次时间和提交号，批次大小单独列出。统计列使用各用例最近一次结果。有失败时仍保留上次通过记录，工作区不干净时提交号为 `-`。能力表中的 ✅ 表示通过，`-` 表示尚无结果，`跳过` 表示运行时记录了缺少的前提。
 
-`platform baseline report` 工作流在 `main` 更新和手动触发时刷新统计，把表格写进运行摘要并发布 Markdown。Linux、macOS 和原生 Windows 各走自己的入口，配置了 `VMIA_CROSSOVER_BOTTLE` 的自托管 Mac 可以在手动运行里补 CrossOver 结果。测试失败仍会进入报告。
+`runtime` 回归结束后自动汇总结构化报告，把基线表写到运行摘要和 `platform-baseline-markdown` 制品。推送到 `main` 或手动触发时也运行完整的平台探针。测试失败会写入对应平台，缺少报告、未选中或跳过的用例保留上次实测结果。CI 优先继承历史缓存，并用版本库里的基线快照补齐缺失记录。原生 Windows x64、原生 Windows ARM64 和 CrossOver 分别记录。配置了 `VMIA_CROSSOVER_BOTTLE` 的自托管 Mac 会在手动运行时补 CrossOver 报告。
 
 ```sh
 python3 tests/elf-runtime/baseline_probe.py build work/platform-fixtures --arch aarch64 --arch x86_64
@@ -16,7 +16,15 @@ python3 tests/elf-runtime/baseline_probe.py run --platform macos-arm64 \
   --markdown tests/elf-runtime/BASELINE.md
 ```
 
-用 `baseline_probe.py run --help` 查看其它路径和可选的 `--go-fixtures`。已有 `suite.py --json` 的结果可用 `python3 tests/elf-runtime/baseline.py work/platform-results --record 平台 结果.json --markdown tests/elf-runtime/BASELINE.md` 合并；同一个命令可传多个 `--record`。动态链接使用已有的 Alpine `loader.musl` 用例报告。`baseline_probe.py linux-snapshots` 把现有的黄金快照套件结果收进 Linux worker 的同一张表。
+用 `baseline_probe.py run --help` 查看其它路径和可选的 `--go-fixtures`。本地也可以用与 CI 相同的入口批量导入 `suite.py --json` 报告并更新仓库里的 Markdown。
+
+```sh
+python3 tests/elf-runtime/baseline.py work/platform-results \
+  --seed tests/elf-runtime/baseline-history.json --reports work/regression-reports \
+  --markdown tests/elf-runtime/BASELINE.md
+```
+
+旧报告可以用 `--record 平台 结果.json` 显式导入。动态链接使用 Alpine `loader.musl` 报告。`baseline_probe.py linux-snapshots` 把黄金快照套件结果收进 Linux worker 的同一张表。
 
 `objects.scm-tmpfs` 在 Linux ARM64 和 macOS ARM64 上执行同一份 `scope.elf --tmpfs-rights`。macOS 的临时实例提供可写的 `/tmp`，AF_UNIX socketpair 通过 core 传递 `/dev/shm` 普通文件的打开描述。用例检查共享偏移和状态标志、发送方退出后的文件寿命，以及控制消息截断或关闭未读队列后的回收。
 
@@ -179,7 +187,7 @@ python3 tests/elf-runtime/suite.py --backend macos-runtime --rootfs "$rootfs" \
 | `rewrite.elf-jit-inflight-aarch64` | ELF 的 `clone` 子线程卡在版本 41，父线程先改写并执行 42，子线程随后仍返回 41。继续交替改写 600 个版本 | macOS worker（影子引擎） |
 | `thread.tls-x86-64` | 通过 `ARCH_SET_FS` 切换 TLS 块，检查 `ARCH_GET_FS`、正负偏移和 `fs:` 读写 | Windows worker 和 Linux x86-64 对照 |
 | `thread.clone-tls-x86-64` | 两个线程分别保存 TLS，检查 `CLONE_SETTLS` 和父子 TID 写入。私有 futex 只接受对应模式的唤醒，线程退出清 TID 后唤醒非私有等待 | Windows worker 和 Linux x86-64 对照 |
-| `core.fd-table` | 验证同一打开文件描述的多个 FD、独立的 `CLOEXEC`、保留引用时复用 FD 编号，以及最后一份引用释放后关闭资源 | macOS 和 Linux |
+| `core.fd-table` | 验证同一打开文件描述的多个 FD、独立的 `CLOEXEC`、保留引用时复用 FD 编号，以及最后一份引用释放后关闭资源 | macOS ARM64、Linux ARM64 原生对照（容器），均通过 |
 | `loader.musl` | 原版 Alpine PIE BusyBox 经过 musl 启动，`uname -m` 输出客机架构 | Linux 对照、macOS App Sandbox、Windows worker |
 | `loader.interpreter-handle-x86-64` | 缺解释器句柄、客机路径不匹配、错误的已知 ELF 当作解释器，均在执行客机代码前拒绝 | Windows worker |
 | `io.wc` | 从标准输入读取两行，输出字节精确为 `2\n` | 同上 |

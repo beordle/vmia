@@ -872,9 +872,19 @@ def execute(args, cases, fixture, host_arch, worker=None):
                 record = {'case': case, 'trial': trial, 'result': 'PASS'}
                 try:
                     if case == 'core.fd-table':
-                        core = args.runtime_dir / 'core'
+                        runtime = args.runtime_dir
+                        darwin = sys.platform == 'darwin'
+                        host = 'host-darwin' if darwin else 'host-linux'
+                        define = '-D_DARWIN_C_SOURCE' if darwin else '-D_GNU_SOURCE'
+                        strip = '-Wl,-dead_strip' if darwin else '-Wl,--gc-sections'
+                        manifest = run(['sh', '-ec', '. "$1/tools/sources.sh"; runtime_sources "$1" fd-table-test "$2"',
+                                        'fd-table-sources', runtime, host])
+                        expect(manifest, 0)
                         unit = Path(__file__).resolve().parents[1] / 'core/test_fd_table.c'
-                        binary = compile_fixture(unit, '-I', core, core / 'fd_table.c')
+                        binary = compile_fixture(unit, '-I', runtime, '-I', runtime / 'core',
+                                                 '-I', runtime / 'host/posix', define, '-pthread',
+                                                 '-ffunction-sections', '-fdata-sections', strip,
+                                                 *os.fsdecode(manifest.stdout).splitlines())
                         expect(run([binary]), 0, b'')
                     elif case == FD_EVENTS_CASE:
                         source = 'fd_events.c'
@@ -1604,6 +1614,14 @@ def main():
         if desktop:
             report['platform'] = desktop_platform
             report['launcher_sha256'] = file_sha256(args.desktop_vmia)
+        elif args.backend == 'linux-native':
+            report['platform'] = f'linux-native-{host_arch}'
+        elif args.backend == 'macos-runtime':
+            report['platform'] = 'macos-arm64'
+        elif crossover:
+            report['platform'] = 'windows-crossover'
+        elif host_arch == 'x86_64':
+            report['platform'] = 'windows-x64'
         if crossover:
             report['windows_runner'] = 'CrossOver desktop' if desktop else 'CrossOver engine test'
         if args.json:

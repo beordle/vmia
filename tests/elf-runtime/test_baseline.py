@@ -4,7 +4,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from baseline import read_lane, record_report, render
+from baseline import read_lane, record_report, render, seed_history
 
 
 class BaselineHistory(unittest.TestCase):
@@ -50,6 +50,7 @@ class BaselineHistory(unittest.TestCase):
         self.assertEqual(lane['checks']['isolation.host-boundary']['result'], 'FAIL')
         self.assertIsNone(lane['last_pass'])
 
+        report['finished_at'] = '2026-01-01T09:00:01+00:00'
         results[1]['result'] = 'PASS'
         record_report(self.directory, platform, report)
         lane = read_lane(self.directory, platform)
@@ -61,7 +62,52 @@ class BaselineHistory(unittest.TestCase):
             record_report(self.directory, platform, {'platform': platform, 'results': [
                 {'case': 'net.dns-cache', 'result': 'PASS'},
             ]})
-        self.assertIn('| 实例 DNS 缓存 | - | - | - | 通过 | 通过 | - | 通过 | - | - |', render(self.directory))
+        self.assertIn('| 实例 DNS 缓存 | - | - | - | ✅ | ✅ | - | ✅ | - | - |', render(self.directory))
+
+    def test_partial_run_preserves_missing_and_skipped_results(self):
+        self.record('2026-01-01T09:00:00+00:00', self.clean, 'PASS')
+        record_report(self.directory, self.platform, {'finished_at': '2026-01-02T09:00:00+00:00', 'results': [
+            {'case': 'net.tcp-http', 'result': 'FAIL'},
+        ]})
+        record_report(self.directory, self.platform, {'finished_at': '2026-01-03T09:00:00+00:00', 'results': [
+            {'case': 'net.tcp-http', 'result': 'SKIP'},
+            {'case': 'core.fd-table', 'result': 'SKIP'},
+        ]})
+        checks = read_lane(self.directory, self.platform)['checks']
+        self.assertEqual({case: status['result'] for case, status in checks.items()},
+                         {'loader.static-pie': 'PASS', 'net.tcp-http': 'FAIL', 'core.fd-table': 'SKIP'})
+
+    def test_seed_fills_gaps_and_keeps_newer_cached_results(self):
+        self.record('2026-01-02T09:00:00+00:00', '-', 'FAIL')
+        report_time = 1767258000
+        seed_history(self.directory, {self.platform: {'last_pass': None, 'checks': {
+            'loader.static-pie': {'result': 'PASS', 'time': report_time},
+            'core.fd-table': {'result': 'PASS', 'time': report_time},
+        }}})
+        checks = read_lane(self.directory, self.platform)['checks']
+        self.assertEqual(checks['loader.static-pie']['result'], 'FAIL')
+        self.assertEqual(checks['core.fd-table']['result'], 'PASS')
+
+    def test_native_windows_cannot_import_a_crossover_report(self):
+        native = 'windows-x64'
+        report = {'platform': 'windows-crossover', 'windows_runner': 'CrossOver desktop', 'results': [
+            {'case': 'net.tcp-http', 'result': 'PASS'},
+        ]}
+        record_report(self.directory, 'windows-crossover', report)
+        with self.assertRaisesRegex(ValueError, 'CrossOver reports belong to windows-crossover'):
+            record_report(self.directory, native, report)
+        report.pop('platform')
+        with self.assertRaisesRegex(ValueError, 'CrossOver reports belong to windows-crossover'):
+            record_report(self.directory, native, report)
+        self.assertEqual(read_lane(self.directory, native)['checks'], {})
+
+    def test_legacy_linux_suite_report_is_validated_against_the_lane(self):
+        report = {'backend': 'linux-native', 'guest_arch': 'aarch64', 'results': [
+            {'case': 'core.fd-table', 'result': 'PASS'},
+        ]}
+        record_report(self.directory, 'linux-native-aarch64', report)
+        with self.assertRaisesRegex(ValueError, 'report belongs to linux-native-aarch64'):
+            record_report(self.directory, 'linux-worker-aarch64', report)
 
 
 if __name__ == '__main__':

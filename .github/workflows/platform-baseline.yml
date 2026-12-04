@@ -1,15 +1,10 @@
-name: platform baseline report
+name: platform regression probes
 
 on:
-  push:
-    branches: [main]
-  workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
-
-concurrency:
-  group: platform-baseline-${{ github.ref }}
 
 jobs:
   fixtures:
@@ -110,11 +105,24 @@ jobs:
               probe --platform "$LANE" --worker "$binaries/windows-arm64/elfrun-arm64.exe"
               ;;
           esac
+      - name: Run the native FD table regression
+        if: ${{ !cancelled() && (startsWith(matrix.lane, 'linux-native-') || matrix.lane == 'macos-arm64') }}
+        shell: bash
+        env:
+          LANE: ${{ matrix.lane }}
+        run: |
+          out="$RUNNER_TEMP/platform-results/raw"
+          mkdir -p "$out"
+          backend=linux-native
+          if [ "$LANE" = macos-arm64 ]; then backend=macos-runtime; fi
+          python tests/elf-runtime/suite.py --backend "$backend" --case core.fd-table \
+            --json "$out/$LANE-fd-table.json"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: platform-results-${{ matrix.lane }}
           path: ${{ runner.temp }}/platform-results/raw/*.json
+          overwrite: true
 
   crossover:
     if: github.event_name == 'workflow_dispatch' && vars.VMIA_CROSSOVER_BOTTLE != ''
@@ -144,47 +152,4 @@ jobs:
         with:
           name: platform-results-windows-crossover
           path: ${{ runner.temp }}/platform-results/raw/*.json
-
-  markdown:
-    if: always()
-    needs: [probes, crossover]
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - uses: actions/cache/restore@v4
-        with:
-          path: ${{ runner.temp }}/platform-history
-          key: platform-baseline-v1-${{ github.ref_name }}-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: platform-baseline-v1-${{ github.ref_name }}-
-      - uses: actions/download-artifact@v4
-        continue-on-error: true
-        with:
-          pattern: platform-results-*
-          path: ${{ runner.temp }}/platform-inputs
-          merge-multiple: true
-      - name: Update Markdown
-        shell: bash
-        run: |
-          history="$RUNNER_TEMP/platform-history"
-          set --
-          for lane in linux-native-x86_64 linux-native-aarch64 linux-worker-x86_64 macos-arm64 macos-rosetta windows-crossover windows-x64 windows-arm64; do
-            report="$RUNNER_TEMP/platform-inputs/$lane.json"
-            if [ -f "$report" ]; then set -- "$@" --record "$lane" "$report"; fi
-          done
-          report="$RUNNER_TEMP/platform-inputs/macos-arm64-isolation.json"
-          if [ -f "$report" ]; then set -- "$@" --record macos-arm64 "$report"; fi
-          report="$RUNNER_TEMP/platform-inputs/linux-worker-x86_64-snapshots.json"
-          if [ -f "$report" ]; then set -- "$@" --record linux-worker-x86_64 "$report"; fi
-          python tests/elf-runtime/baseline.py "$history" "$@"
-          cat "$history/BASELINE.md" >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/cache/save@v4
-        with:
-          path: ${{ runner.temp }}/platform-history
-          key: platform-baseline-v1-${{ github.ref_name }}-${{ github.run_id }}-${{ github.run_attempt }}
-      - uses: actions/upload-artifact@v4
-        with:
-          name: platform-baseline-markdown
-          path: ${{ runner.temp }}/platform-history/BASELINE.md
+          overwrite: true
