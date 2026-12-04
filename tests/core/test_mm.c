@@ -139,6 +139,32 @@ static void system_calls(void) {
     CHECK_EQ(mm_advise(&space, LOW, PAGE, 4), 0);
     CHECK_EQ(mm_protect(&space, LOW, 2 * PAGE, 1), -LINUX_ENOMEM);
 
+    // Fork advice is kept in the regions (a host that forks by copying honors it), split where it
+    // starts and ends, through mprotect, and undone by its opposite. MADV_WIPEONFORK takes private
+    // anonymous memory only.
+    enum { DONTFORK = 10, DOFORK = 11, WIPEONFORK = 18, KEEPONFORK = 19 };
+    uint64_t advised = HIGH - 12 * PAGE;
+    CHECK_EQ(mm_advise(&space, advised + PAGE, PAGE, WIPEONFORK), 0);
+    CHECK_EQ(permissions_at(&memory, advised), RW | GUEST_ANONYMOUS);
+    CHECK_EQ(permissions_at(&memory, advised + PAGE), RW | GUEST_ANONYMOUS | GUEST_WIPEONFORK);
+    CHECK_EQ(permissions_at(&memory, advised + 2 * PAGE), RW | GUEST_ANONYMOUS);
+    CHECK_EQ(mm_advise(&space, advised, 2 * PAGE, DONTFORK), 0);
+    CHECK_EQ(permissions_at(&memory, advised), RW | GUEST_ANONYMOUS | GUEST_DONTFORK);
+    CHECK_EQ(mm_protect(&space, advised + PAGE, PAGE, 1), 0);
+    CHECK_EQ(permissions_at(&memory, advised + PAGE), GUEST_READ | GUEST_ANONYMOUS | GUEST_WIPEONFORK | GUEST_DONTFORK);
+    CHECK_EQ(mm_protect(&space, advised + PAGE, PAGE, PROT_RW), 0);
+    CHECK_EQ(mm_advise(&space, advised, 2 * PAGE, DOFORK), 0);
+    CHECK_EQ(mm_advise(&space, advised, 2 * PAGE, KEEPONFORK), 0);
+    CHECK_EQ(permissions_at(&memory, advised + PAGE), RW | GUEST_ANONYMOUS);
+    size_t whole = 0;
+    CHECK(mm_find_region(&memory, advised, &whole) && memory.regions[whole].size >= 4 * PAGE);
+    uint64_t shared_args[6] = {0, PAGE, PROT_RW, ANONYMOUS_SHARED, 0, 0};
+    int64_t shared_anonymous = mm_map(&space, shared_args, NULL);
+    CHECK(shared_anonymous > 0);
+    CHECK_EQ(mm_advise(&space, (uint64_t)shared_anonymous, PAGE, WIPEONFORK), -LINUX_EINVAL);
+    CHECK_EQ(mm_advise(&space, (uint64_t)shared_anonymous, PAGE, DONTFORK), 0);
+    CHECK_EQ(mm_unmap(&space, (uint64_t)shared_anonymous, PAGE), 0);
+
     // brk grows after `start`, shrinks back, and ignores requests below `start`.
     uint64_t start = LOW + 0x100000, brk = start;
     CHECK_EQ(mm_brk(&space, start, &brk, start + PAGE + 1), start + PAGE + 1);

@@ -84,12 +84,14 @@
 #include "../host/linux/program.h"
 #include "../host/linux/signals.h"
 #include "../host/linux/syscall_filter.h"
+#include "../host/linux/zygote.h"
 #include "../abi/guest_abi.h"
 #include "../abi/x86_64/context.h"
 #include "../core/abi_wire.h"
 #include "../core/clock.h"
 #include "../core/epoll.h"
 #include "../core/errno_map.h"
+#include "../core/exec_record.h"
 #include "../core/fasync.h"
 #include "../core/fs/indexfs.h"
 #include "../core/fs/overlayfs.h"
@@ -514,32 +516,24 @@ static void *reaper_main(void *argument) {
 static pid_t fork_host(KernelFiles *files) {
     fflush(NULL);
     pid_t pid = fork();
-    if (pid > 0) kernel_files_after_fork(files, 0);
+    if (pid > 0 && files) kernel_files_after_fork(files, 0);
     return pid;
 }
 
-// fork_host for guest process `pid`, which `task` forks: in the parent, the table learns the
-// child's host pid before the reaper can see it end, and the reaper watches it, started at the
-// first child; it takes no signals. The child has no reaper until it forks in turn. The child
-// starts with no signals pending, as on Linux, and keeps one sent to it as soon as the parent has
-// its pid: the host's signals stay blocked until the child's queues are cleared
-// (kernel_signal_on_fork), so such a signal reaches the child's after that.
-static pid_t fork_child(KernelTask *task, int32_t pid) {
-    // The instance's holders of the files the child inherits (AF_UNIX sockets) count it first:
-    // those of the process the task runs for, which is a vfork child's when one becomes a process.
-    KernelFiles *files = kernel_files_of(task);
-    int prepared = kernel_files_fork_prepare(files, pid, 0);
-    if (prepared < 0) {
-        errno = -prepared == LINUX_ENFILE ? ENFILE : ENOMEM;
-        return -1;
-    }
+// fork_host for guest process `pid`, with the reaper: in the parent, the table learns the child's
+// host pid before the reaper can see it end, and the reaper watches it, started at the first
+// child; it takes no signals. The child has no reaper until it forks in turn. The child starts
+// with no signals pending for `task` (the zygote's: its first thread's), as on Linux, and keeps
+// one sent to it as soon as the parent has its pid: the host's signals stay blocked until the
+// child's queues are cleared (kernel_signal_on_fork), so such a signal reaches the child's after
+// that. `files` are the open files the child inherits, which hear of the fork, or NULL.
+static pid_t fork_watched(KernelFiles *files, KernelTask *task, int32_t pid) {
     sigset_t all, previous;
     sigfillset(&all);
     pthread_sigmask(SIG_SETMASK, &all, &previous);
     pthread_mutex_lock(&reaper.lock);
     pid_t host = fork_host(files);
     int error = errno;
-    if (host < 0) kernel_files_fork_prepare(files, pid, 1);
     if (!host) {
         pthread_mutex_init(&reaper.lock, NULL);
         pthread_cond_init(&reaper.forked, NULL);
@@ -563,6 +557,29 @@ static pid_t fork_child(KernelTask *task, int32_t pid) {
     errno = error;
     return host;
 }
+
+// fork_watched for guest process `pid`, which `task` forks.
+static pid_t fork_child(KernelTask *task, int32_t pid) {
+    // The instance's holders of the files the child inherits (AF_UNIX sockets) count it first:
+    // those of the process the task runs for, which is a vfork child's when one becomes a process.
+    KernelFiles *files = kernel_files_of(task);
+    int prepared = kernel_files_fork_prepare(files, pid, 0);
+    if (prepared < 0) {
+        errno = -prepared == LINUX_ENFILE ? ENFILE : ENOMEM;
+        return -1;
+    }
+    pid_t host = fork_watched(files, task, pid);
+    if (host < 0) {
+        int error = errno;
+        kernel_files_fork_prepare(files, pid, 1);
+        errno = error;
+    }
+    return host;
+}
+
+// The zygote's fork (host/linux/zygote.h): a worker for guest process `pid`, whose files the
+// requester prepared (kernel_exec_record_start).
+static pid_t zygote_fork(int32_t pid) { return fork_watched(NULL, &worker.main_thread.task, pid); }
 
 // The table's own signals (a terminal's, a hangup's), as the kernel sends them: SI_KERNEL, from
 // nobody. Called by the workers and the broker alike.
@@ -847,7 +864,13 @@ static int64_t exec_program(KernelTask *task, const uint64_t args[6]) {
     int error = kernel_exec_copy(files, memory(), args[0], args[1], args[2], &prepared.program.exec);
     if (!error) error = kernel_program_prepare(files, GUEST_X86_64, &prepared.program);
     if (!error && kernel_vfork_active(task->process)) {
-        // The vfork child becomes a process of its own, which runs the new program.
+        // The vfork child becomes a clean worker of the zygote's, which runs the new program; or,
+        // with a descriptor that cannot travel to one, a host fork of this worker that runs it.
+        int64_t started = kernel_exec_record_start(task, &prepared.program, &host_file_handoff, KERNEL_HANDOFF_EVERY);
+        if (started >= 0) {
+            linux_program_release(&prepared);
+            return finish_vfork(task, started);
+        }
         int32_t child = task->process->pid;
         pid_t pid = fork_child(task, child);
         if (pid < 0) error = -errno;
@@ -1004,6 +1027,12 @@ static void safe_point(LinuxGuestThread *thread, GuestContext *regs, const Linux
 // The host thread's part in running a guest thread, on a dispatch stack inside its own stack, so
 // that exit_thread's longjmp goes back up the same stack. `program` starts a process; without one
 // the thread continues where clone left it, once its creator's clone call is done.
+// The dispatch stack is not probed page by page (GCC's -fstack-clash-protection, which some
+// distributions turn on): that writes all of it, a megabyte of faults in every worker a zygote
+// starts (host/linux/zygote.h), and the pages below the frame are this thread's own stack anyway.
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((optimize("no-stack-clash-protection")))
+#endif
 static __attribute__((noinline)) _Noreturn void run_on_dispatch_stack(WorkerThread *thread,
                                                                       const LinuxProgram *program,
                                                                       ThreadStart *start) {
@@ -1474,8 +1503,30 @@ static void start_restored_threads(void) {
     restoring.threads = NULL;
 }
 
-// The worker's system call filter (host/linux/syscall_filter.h), once its setup is done and before the
-// runs.
+// A worker the zygote started (host/linux/zygote.h): guest process start->pid, the vfork child of an
+// exec record (core/exec_record.h), which runs the record's program as its first, into `program`.
+// Past the point of no return, a failure ends it with SIGSEGV, as Linux's execve.
+static void start_record(const LinuxZygoteStart *start, LinuxProgram *program) {
+    KernelTask *task = &worker.main_thread.task;
+    linux_broker_watch(); // the watch it inherited names the zygote
+    linux_signals_forked();
+    guest_vdso_clock_forked();
+    kernel_local_instance_forked(&worker.instance);
+    kernel_process_forked(task, start->pid, getpid(), gettid());
+    for (int fd = 0; fd < 3; ++fd) guest_fd_close(&worker.files, fd); // the first process's
+    int error = kernel_exec_record_adopt(start->record, start->size, task, &worker.kernel_files, &host_file_handoff,
+                                         start->handles, start->handle_count, &current_program.program.exec);
+    kernel_files_after_fork(&worker.kernel_files, 1);
+    if (!error) error = kernel_program_prepare(&worker.kernel_files, GUEST_X86_64, &current_program.program);
+    kernel_current = task; // the credentials and AT_SECURE the auxiliary vector shows
+    if (!error) error = linux_program_install(&worker.space, &current_program, &worker.cpu_aux, program);
+    kernel_current = NULL;
+    if (error) linux_signals_die(SIGSEGV);
+    free((void *)start->record);
+}
+
+// The worker's system call filter (host/linux/syscall_filter.h), before the zygote starts: every
+// worker it forks has it, and no guest code runs before it.
 static void install_filter(void) {
     if (linux_syscall_filter_install()) fail("cannot install the system call filter (ELFRUN_UNSAFE_NO_SECCOMP=1 runs without it)");
 }
@@ -1540,6 +1591,13 @@ int main(int argc, char **argv) {
     configure_engine(&config, restore);
     GuestVdsoCounter counter = x86_shadow_vdso_counter(&config.insn_policy, NULL, host_keeps_time_on_tsc());
     guest_vdso_clock_setup(&counter);
+    // Here a worker is clean, but for the first process's standard streams (and the terminal they
+    // give it), which the zygote's workers close: the zygote is forked, and a worker it starts goes
+    // on from here.
+    if (!restore) install_standard_streams();
+    install_filter();
+    const LinuxZygoteStart *started = linux_zygote_start(zygote_fork);
+    if (started) restore = 0;
     if (restore) {
         restore_snapshot(argv[2], &config.insn_policy);
         keep_shared_memory();
@@ -1547,34 +1605,36 @@ int main(int argc, char **argv) {
         worker.engine = start_engine(&config);
         start_restored_threads();
         start_control();
-        install_filter();
         run_thread(&worker.main_thread, NULL, NULL);
         pthread_exit(NULL);
     }
-    install_standard_streams();
     guest_isa = config.insn_policy.isa;
-    size_t envc = 0;
-    while (environ[envc]) ++envc;
-    int error = kernel_exec_open(&worker.kernel_files, argv[1], (size_t)argc - 1, argv + 1, envc, environ,
-                                 &current_program.program.exec);
-    if (!error) error = kernel_program_prepare(&worker.kernel_files, GUEST_X86_64, &current_program.program);
-    if (error) {
-        fprintf(stderr, "elfrun-linux: cannot run %s: %s\n", argv[1], strerror(-error));
-        _exit(EXIT_WORKER_FAILURE);
-    }
-    kernel_process_show(&worker.process, &current_program.program.exec);
     LinuxProgram program;
-    if ((error = linux_program_install(&worker.space, &current_program, &worker.cpu_aux, &program))) {
-        fprintf(stderr, "elfrun-linux: cannot load %s: %s\n", argv[1], strerror(-error));
-        _exit(EXIT_WORKER_FAILURE);
+    if (started) {
+        start_record(started, &program);
+    } else {
+        size_t envc = 0;
+        while (environ[envc]) ++envc;
+        int error = kernel_exec_open(&worker.kernel_files, argv[1], (size_t)argc - 1, argv + 1, envc, environ,
+                                     &current_program.program.exec);
+        if (!error) error = kernel_program_prepare(&worker.kernel_files, GUEST_X86_64, &current_program.program);
+        if (error) {
+            fprintf(stderr, "elfrun-linux: cannot run %s: %s\n", argv[1], strerror(-error));
+            _exit(EXIT_WORKER_FAILURE);
+        }
+        kernel_process_show(&worker.process, &current_program.program.exec);
+        if ((error = linux_program_install(&worker.space, &current_program, &worker.cpu_aux, &program))) {
+            fprintf(stderr, "elfrun-linux: cannot load %s: %s\n", argv[1], strerror(-error));
+            _exit(EXIT_WORKER_FAILURE);
+        }
     }
     set_process_info();
     worker.engine = start_engine(&config);
     worker.main_thread.guest.tid = (uint32_t)gettid();
     worker.live_threads = 1;
     kernel_task_link(&worker.main_thread.task);
-    start_control();
-    install_filter();
+    // The control FIFO is the first worker's alone, as a host fork's child has no control thread.
+    if (!started) start_control();
 
     run_thread(&worker.main_thread, &program, NULL);
     // The main thread ended and others go on: the process ends with the last of them.

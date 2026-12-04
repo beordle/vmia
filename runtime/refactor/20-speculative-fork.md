@@ -1,10 +1,10 @@
 # 推测式 fork：没有写时复制的宿主上的 fork
 
-本文是设计，不是执行记录：这里的提交一个都还没有做。行号和函数名对应提交 `870b55c`（`integ`）。第 12 节列出代码和最初的模型对不上的地方，以及本文怎样处理。
+本文是设计。第 11 节的第 1、2 步已经实施，第 13 节是它们的记录（设计改动、测量、与本文原先说法的出入）；第 3、4 步暂停（第 13.3 节）。其余各节的行号和函数名对应提交 `870b55c`（`integ`）。第 12 节列出代码和最初的模型对不上的地方，以及本文怎样处理。
 
 ## 0. 结论
 
-- **只用于没有写时复制 fork 的宿主**，即 Windows（x64 和 ARM64 两个 worker）。宿主在 `HostProc` 里声明这项能力；Linux 和 macOS 的 worker 不声明，永远不进这条路。机制在 core：`core/spec_fork.{h,c}`，建在 `core/vfork.c` 的模型上（子进程有自己的 `KernelProcess`、pid、描述符表副本、信号处理方式，在 fork 的那个线程上运行）。
+- **只用于没有写时复制 fork 的宿主**，即 Windows 的 x64 worker（ARM64 worker 今天根本没有 `fork`：`GUEST_FORK` 返回 `ENOSYS`，`windows_run_fork` 拒绝启动；它只需要能编译、共用 core）。宿主在 `HostProc` 里声明这项能力；Linux 和 macOS 的 worker 不声明，永远不进这条路。机制在 core：`core/spec_fork.{h,c}`，建在 `core/vfork.c` 的模型上（子进程有自己的 `KernelProcess`、pid、描述符表副本、信号处理方式，在 fork 的那个线程上运行）。
 - **fork 不立刻造宿主进程。** 子进程先在父进程的线程上、在父进程的内存里运行（"推测"），父进程的其他线程停在安全点。推测以四种方式之一结束：子进程 `execve`（新程序放进一个宿主进程，不拷贝内存）、子进程退出（不需要宿主进程）、子进程被信号杀死（同今天的 vfork 子进程）、**物化**（用今天的拷贝路径从子进程当前的内存造一个真正的 fork 子进程，它从推测停下的地方继续）。四种结束之后父进程都**回滚**：记下的页写回原样，页保护还原，线程放行，`fork` 返回子进程的 pid。
 - **最坏情况等于今天的代价加一点开销。** 物化不丢掉子进程已经做的事，它只是"晚一点的 fork"；多出来的是保护和回滚的开销，以及父进程晚返回的那段时间（有时间预算封顶）。
 - **写记录分两级。** 第一级（正确性的基础）：推测开始时把所有可写的私有区域按区域设成只读，第一次写某页时异常处理把原页存进撤销日志，再把这页设回可写；guest 指令、原子操作、串操作、向量存储、XSAVE，以及 worker 自己的 C 代码写 guest 内存（`guest_copy_out` 之类）都由它覆盖。宿主内核直接写 guest 缓冲区（`ReadFile`、`recv` 等）不产生异常，所以第一级还要在 `guest_memory_prefix(..., GUEST_WRITE)` 上预先记录（第 5.2 节，这是与最初模型不同的一处）。第二级是优化，只在测量证明值得时才做：先做按"上次写了哪些页"的预记录（2a），翻译器的存储检查（2b，单独的翻译模式）排在最后，并有明确的放弃条件。
@@ -291,8 +291,8 @@ fork 子进程做的事高度重复：同一个 shell 每次 `fork` 都写同一
 | 信号处理方式、掩码、备用栈、待决信号 | 处理方式是副本；掩码和备用栈随线程，join 时还原；子进程开始时没有待决信号（`kernel_signal_on_fork` 的语义） | 无 |
 | 凭据 | `setuid` 等改子进程自己的（`KernelVfork.cred` 保存父线程的） | 无 |
 | `MAP_SHARED` | 不保护，不记录：写入对父进程可见，与 Linux 一致 | 无 |
-| `MADV_WIPEONFORK` | 进入时把区域存档并清零，回滚时写回；物化时子进程带着它当前的内容（就是推测里的内容，开头是零） | 无。前提：今天 Windows 不记录这个建议（`mm_advise` 只检查参数，`GUEST_WIPEONFORK` 定义了但没人用），今天的拷贝路径也不清零，要先修（第 11 节第 2 步） |
-| `MADV_DONTFORK` | 有这种区域就不推测，走今天的路 | 无。同上，今天的拷贝路径也要先学会不拷贝它 |
+| `MADV_WIPEONFORK` | 进入时把区域存档并清零，回滚时写回；物化时子进程带着它当前的内容（就是推测里的内容，开头是零） | 无。前提（`mm_advise` 把建议记进区域、拷贝路径把它清零）已由第 2 步做到（第 13.2 节） |
+| `MADV_DONTFORK` | 有这种区域就不推测，走今天的路 | 无。拷贝路径已经不拷贝它（第 13.2 节） |
 | 不继承的东西 | POSIX 记录锁（会触发物化）、定时器（会触发物化；今天 Windows 没有）、待决信号（清空）、`PR_SET_PDEATHSIG`（子进程在表里的新一行，清零） | 无 |
 | CPU 时间 | 读进程 CPU 时间的调用触发物化 | 无 |
 | robust futex | 子进程 `set_robust_list` 记在它自己的一行；`_exit` 出口在 `kernel_vfork_exit` 之前走它的 robust list（今天的 `kernel_vfork_exit` 不走，vfork 子进程不注册，推测子进程会注册：glibc 的 `fork` 在子进程里重新注册，musl 在子进程第一次锁 robust 互斥量时注册）。私有内存里的标记随回滚消失，共享内存里的留下，正是 Linux 的结果 | 无 |
@@ -412,3 +412,59 @@ exec 记录不依赖池：没有池时，`spawn_exec` 用今天的 `CreateProces
 | 推测子进程的 `_exit` 和 vfork 子进程一样结束 | `kernel_vfork_exit` 不走 robust list（vfork 子进程不注册）；推测子进程可能注册 | `_exit` 出口先走 robust list |
 | POSIX 记录锁按进程 | Windows 的锁表以宿主进程为所有者（`host/win32/file_locks.h`），推测子进程会被当成父进程 | `F_SETLK`、`F_SETLKW`、`F_GETLK` 触发物化 |
 | 测试 `proc.fork-exec`、`proc.posix-spawn` 的 wine 数字 | `870b55c` 的 Windows x64 worker 上，`execve` 一个固定地址的静态程序、而当前程序正占着那个地址时返回 `ENOMEM`（`windows_image_exec_build` 在旧映像还在时构建新映像）；`micro` 和 `hello` 都链接在 `0x1000000` | 已修正（提交 `44199ac`：`windows_image_exec_overlaps`、`windows_image_exec_clear`：这种程序过了不可返回点之后先放掉旧映像再构建，如 Linux），wine smoke 的 `spawn.c` 加了固定地址的构建。手工运行时看到的 `free(): invalid pointer` 是 wine 自己的：Ubuntu 的 wine 9.0 在设置了 `TMPDIR`、前缀里又记着服务器目录时一启动就中止，与 worker 无关；`bench.py` 和 `wine_smoke.sh` 都用清空的环境运行 wine |
+| 第 0 节："Windows（x64 和 ARM64 两个 worker）" | ARM64 worker 没有 `fork`（`GUEST_FORK` 返回 `ENOSYS`） | 第 0 节已改；ARM64 只需编译、共用 core（第 13.1 节） |
+
+## 13. 已实施的部分
+
+### 13.1 第 1 步：exec 记录（两个宿主共用）
+
+协调后的范围比第 11 节第 1 步大：exec 记录不是 Windows 的私有格式，而是 core 里宿主无关的东西，Linux 和 Windows 经同一个 `HostProc` 能力消费它。普通的 `fork`（不带 `execve`）不在这一步里。
+
+- **格式在 core**（`core/exec_record.{h,c}`）。记录是 `core/snapshot.h` 的 TLV 流，有三种段：描述符（`HANDOFF_DESCRIPTOR`）、进程（`HANDOFF_PROCESS`：pid、`secure_exec`、信号掩码、umask、工作目录、64 个处理方式）、程序（`HANDOFF_PROGRAM`：`execve` 拿到的路径、ELF 文件的路径、argv、envp、文件本身）。凭据、rlimit、进程组、会话、ppid 不进记录：它们在实例共享的进程表里按 pid 存，父 worker 在不可返回点（`kernel_process_exec`）已经把 `execve` 给的凭据写进表，新 worker 用 `kernel_process_forked` 按 pid 认领（`kernel_cred_adopt`）。robust list 和 `clear_child_tid` 随旧程序结束（`kernel_process_exec` 走 robust list），与 Linux 相同，不必交接。待决信号在新 worker 成为 pid 的宿主之后经 `HostProc.send_signal` 转过去。`execve` 对处理方式的改动由新 worker 做（`kernel_signal_on_exec`）。
+- **描述符的交接也在 core**（`kernel_handoff_put_files`、`kernel_handoff_get_files`；`KernelHandoffFiles` 是宿主的那一份）：宿主文件（句柄在流旁边走：Linux 用 `SCM_RIGHTS`，Windows 的新进程继承）、实例的 tmpfs 文件（挂载名、inode、偏移）、实例的 `AF_UNIX` 套接字（端点；父进程先替子进程持有，`kernel_files_fork_prepare`）。共享同一个打开文件描述的描述符在新 worker 里仍然共享。Windows 的 fork 快照改用同一套代码，原来 `worker/win32_x86_64.c` 里的 `ForkFile`、`ForkTmpFile`、`ForkSocket` 删掉了。宿主可以限制一个流带多少句柄（`handle_limit`：Linux 是一条 `SCM_RIGHTS` 消息能带的 31 个，Windows 不限）。
+- **一个宿主能力**：`HostProc.start_exec(task, pid, record)`，"用这份 exec 记录起一个干净的 worker"，返回新 worker 的宿主身份。core 的 `kernel_exec_record_start` 是唯一的调用者：先写描述符和程序（这里失败返回负 errno，宿主可以走自己的老路），过不可返回点，关掉 close-on-exec 的描述符，写进程段，调 `start_exec`；之后的失败按 Linux 的 `execve` 处理，子进程以 `SIGSEGV` 结束。新 worker 一侧是 `kernel_exec_record_adopt`。
+- **程序文件和描述符一样以打开的文件交过去**（`PROGRAM_OPEN`），所以没有路径能指到它的文件也行（`/proc/self/exe`、已经删掉的文件）。交不过去的（例如不是宿主文件的镜像文件，或 Linux 上句柄已满）按路径重新打开并核对身份（设备、inode、大小、mtime、ctime，`PROGRAM_NAMED`），不一致返回 `ETXTBSY`，保证新 worker 运行的就是父 worker 按它给出凭据的那个文件。不传内容。解释器照 `execve` 的做法按路径读。
+- **Linux：zygote**（`host/linux/zygote.{h,c}`）。实例的第一个 worker 做完准备（实例、挂载、引擎配置、标准流、系统调用过滤器）、加载任何 guest 程序之前 fork 出 zygote；zygote 不运行 guest 代码，阻塞所有信号，按请求 fork 子进程，子进程从 zygote 被 fork 的那一点作为新 worker 继续，读 exec 记录运行程序。请求经所有 worker 继承的 `SOCK_SEQPACKET` 套接字送达（pid、记录大小，应答套接字和描述符在 `SCM_RIGHTS` 里），记录本身写在应答套接字上，应答是新 worker 的宿主 pid。zygote 用 worker 自己的 `fork_child` 来 fork（进程表拿到宿主 pid，reaper 回收它，`SIGCHLD` 照孤儿的办法发给 guest 父进程）。zygote 是必需的：起不来就是 worker 起不来，因为过了不可返回点就没有退路。描述符里有不能跨 worker 的（不是宿主文件、tmpfs 文件或 `AF_UNIX` 套接字的，例如 epoll；或句柄超过 31 个）时，Linux 在不可返回点之前退回原来的宿主 fork（`KERNEL_HANDOFF_EVERY`）。
+- **Windows：同一份记录**，放进 fork section 的 `PART_HANDOFF`，没有内存和线程部分；新 worker 看到没有 `PART_THREAD` 就走 `start_record`。第 4 步的池以后消费的也是它。ARM64 worker 没有 fork，把 `start_exec` 设为 NULL（`windows_signals_init` 的参数）。
+
+为了让 zygote 的子进程起得便宜，顺带改了三处，否则 Linux 上的 `posix_spawn` 反而变慢（第一版是 1.29 ms，旧路径约 0.6–0.9 ms）：
+
+- `run_on_dispatch_stack` 不再逐页探测 1 MiB 的分发栈。Ubuntu 的 GCC 默认 `-fstack-clash-protection`，它在每个新 worker 里写遍这 1 MiB（256 次缺页，`perf` 里占缺页的 56%）；原来的路径里子进程是已运行 worker 的拷贝，从不重新进入这个函数，所以看不出来。只对 GCC 关掉这一个函数的探测（clang 默认不探测）；下面的页本来就是这个线程自己的栈。
+- `x86_shadow_init` 不再 `memset` 引擎的静态状态：每进程只初始化一次，静态存储本来就是零（`perf` 里占 5%）。
+- 系统调用过滤器在 fork zygote 之前装一次，所有 worker 继承，不再每个 worker 装一次。
+
+测量。Linux worker，4 核机器、其他任务共用，持有 `check.lock`。`micro -b 1000`，旧（`5cc73cc`）、新 worker 交替各 7 次的中位数（测量时负载较高，绝对值比 `bench.py` 的高）：
+
+| case | 旧 | 新 |
+| --- | ---: | ---: |
+| `proc.posix-spawn` | 996 µs | 943 µs |
+| `proc.fork-exec`（不走 exec 记录） | 946 µs | 910 µs |
+| `proc.fork-exit-wait`（不走 exec 记录） | 631 µs | 569 µs |
+
+`bench.py run --matrix main`（新）：`proc.posix-spawn` 801 µs、`proc.fork-exec` 684 µs、`proc.fork-exit-wait` 333 µs、`proc.thread` 103 µs、`sys.getpid` 113 ns；同一台机器早些时候负载较轻时旧 worker 是 600 µs、707 µs、328 µs、326 µs、120 ns，负载不同，只能看量级。宿主 `fork` 本身（`strace -T`，`posix_spawn` 循环里的 `clone`，中位数）：旧路径 fork 正在运行的 worker 233 µs，zygote fork 157 µs。`perf stat` 看每次 `posix_spawn` 的缺页：旧 258 次、新 220 次。结论：Linux 上 zygote 和原来持平略好，它的价值在于两个宿主共用一条路径、子进程不带父进程的任何内存，而不在 Linux 的速度。
+
+wine 下的 Windows worker（engine-test 构建，`micro -b 3000`，旧、新交替各 3 次的中位数；测量时负载很高）：
+
+| case | 旧 | 新 |
+| --- | ---: | ---: |
+| `proc.posix-spawn` | 95.5 ms | 77.5 ms |
+| `proc.fork-exec`（不走 exec 记录） | 68.3 ms | 70.0 ms |
+| `proc.fork-exit-wait`（不走 exec 记录） | 56.8 ms | 57.8 ms |
+
+负载较轻时另测的一次：`proc.posix-spawn` 61.6 ms → 54.3 ms。wine 下时间几乎全是 `CreateProcessW` 和 worker 启动（第 1.1 节），省下的是内存拷贝和第二次 `execve`；`micro` 本身小，大进程省得更多。`tests/perf/workloads.py` 把 `proc.fork-exec` 和 `proc.posix-spawn` 标为 wine 可跑（`44199ac` 之后它们在 Windows worker 上能运行）。
+
+测试：`tests/linux/spawn.c`（fork、fork+exec、vfork+exec、`posix_spawn`、嵌套的 fork+exec、多线程进程里的这些、vfork 子进程的三个语义检查、robust 互斥量，新加的 `many-descriptors`：40 个描述符经 fork 和 `posix_spawn` 都到子进程，超过一条 `SCM_RIGHTS` 消息，Linux 走退回路径）在 native、Linux worker 和 wine smoke（PIE 8 轮、固定地址 2 轮）都通过；fork 快照的描述符换成共用代码后，wine smoke 的 `unix.c`、tmpfs、dlopen 的 fork 模式照常通过。
+
+### 13.2 第 2 步：`MADV_WIPEONFORK`、`MADV_DONTFORK`
+
+这是安全问题：OpenSSL 的随机数生成器靠一页 `MADV_WIPEONFORK` 内存发现自己在 fork 出的子进程里（页里的非零字在子进程里读成零，于是重新播种）。以前 Windows worker 的 fork 把这页原样拷给子进程，父子进程会产出同样的随机数；`MADV_DONTFORK` 的内存子进程也照样拿到。
+
+- **core 记录建议**：`mm_advise` 把 `MADV_DONTFORK`/`MADV_DOFORK` 记成区域的 `GUEST_DONTFORK`（新加，16），`MADV_WIPEONFORK`/`MADV_KEEPONFORK` 记成 `GUEST_WIPEONFORK`（原来就定义了，没人用），区域在建议的边界上分开，`mprotect` 保留它们，`mmap` 覆盖时清掉。与 Linux 一样，`MADV_WIPEONFORK` 只接受私有匿名内存，其余返回 `EINVAL`。宿主照样收到这条建议：自己 fork 的宿主（Linux）由宿主内核执行它。区域记录里的"替换一组位"（`record` 的 `RECORD_FLAGS`）也给 `mm_record_protect` 用，不是另一份代码。栈在这里是一个区域，只对栈的一部分给的这两种建议返回 `EINVAL`（Linux 会把栈的 VMA 分开）。
+- **Windows 的 fork 快照执行它**（`host/win32/fork.c`）：`GUEST_DONTFORK` 的区域不进快照的区域表、不保留地址、不拷内容，子进程里没有它（栈是 `DONTFORK` 时子进程没有栈区域）；`windows_allocations_list` 只列出子进程还有区域在其中的分配，所以只属于 `DONTFORK` 区域的共享视图和保留也不交给子进程。`GUEST_WIPEONFORK` 的私有区域照样保留地址，但不写内容部分，子进程里提交成新内存（读出来是零）。
+- 第 2 节"进程有 `MADV_DONTFORK` 的区域就不推测"和第 7 节表里这两行的前提现在成立了。
+
+测试：`tests/linux/spawn.c` 的 `fork-advice` 按 OpenSSL 的做法检查（`MADV_WIPEONFORK` 的页在子进程里是零，下一页不是；`MADV_DONTFORK` 的页在子进程里 `mprotect` 返回 `ENOMEM`；`MADV_KEEPONFORK`、`MADV_DOFORK` 之后子进程又都有；共享内存上的 `MADV_WIPEONFORK` 是 `EINVAL`；父进程的页不变），在 native、Linux worker、wine smoke 上通过；旧的 Windows worker 上失败。`tests/core/test_mm.c` 检查区域的记录（分开、经过 `mprotect`、撤销、共享内存的 `EINVAL`）。
+
+### 13.3 暂停的部分
+
+第 3 步（第一级推测式 fork）和第 4 步（池）暂停：正在评估另一条路，一个实例的所有 guest 进程放在同一个宿主进程里（每个进程一个地址窗口，翻译器给内存操作数加上窗口的基址），那样 Windows 上的 `fork` 是进程内的写时复制映射，推测可能就不需要了。第二级（2a、2b）本来就不在这次的范围内，保持第 5.2 节的样子。第 1、2 步与那条路不冲突：exec 记录是"从一份记录起一个干净的进程"，`MADV_WIPEONFORK`、`MADV_DONTFORK` 的区域记录在 core，任何靠拷贝做 `fork` 的宿主都要用。

@@ -3,6 +3,7 @@
 // the kernel, the guest's dispositions route the host's, and signals between workers carry the
 // guest's siginfo (linux_signals_queue). See signals.h.
 #include "signals.h"
+#include "zygote.h"
 #include "../../core/errno_map.h"
 #include "../../core/fasync.h"
 #include "../../core/process_table.h"
@@ -324,7 +325,8 @@ static void job_stopped(int signal) {
 static const HostProc host_proc = {.route_signal = route_signal,
                                    .default_action = default_action,
                                    .send_signal = send_signal,
-                                   .job_stopped = job_stopped};
+                                   .job_stopped = job_stopped,
+                                   .start_exec = linux_zygote_exec};
 
 // ---- Signal-driven I/O (core/fasync.h) ---------------------------------------------------------
 //

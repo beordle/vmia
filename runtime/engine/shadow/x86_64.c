@@ -478,7 +478,6 @@ int x86_shadow_init(const X86ShadowHost *host) {
     if (!x86_insn_policy_supported(&with.policy, &with.insn)) return -1;
     uint64_t xsave_mask = guest_vector_state();
     if (!xsave_mask) return -1;
-    memset(&engine, 0, sizeof(engine));
     engine.xsave_mask = xsave_mask;
     engine.bank_limit = X86_MAX_BANKS;
     engine.bank_code_limit = X86_BANK_BYTES;
