@@ -296,13 +296,21 @@
       "devices.serial-pty": {
         "result": "PASS",
         "time": 1796416979.247462
+      },
+      "devices.audio-duplex": {
+        "result": "PASS",
+        "time": 1796418003.0
+      },
+      "devices.audio-hotplug": {
+        "result": "PASS",
+        "time": 1796418003.0
       }
     },
     "last_pass": {
-      "time": 1796416979.247462,
-      "finished_at": "2026-12-04T20:42:59+00:00",
-      "commit": "1dda7806fd4fe8ef09548384bdbcfa341c86c592",
-      "checks": 12
+      "time": 1796418003.0,
+      "finished_at": "2026-12-04T21:00:03+00:00",
+      "commit": "-",
+      "checks": 2
     }
   },
   "macos-rosetta": {
