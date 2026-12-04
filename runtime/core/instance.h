@@ -12,6 +12,7 @@
 //
 // Operations return what the system call returns: a value, or a negative Linux errno.
 
+#include "../abi/cpu_model.h"
 #include "channel.h"
 #include "dcache.h"
 #include "fd_table.h"
@@ -167,6 +168,7 @@ typedef struct {
     KernelLeaseTable leases;
     KernelTmpStore tmpfs;
     KernelDcacheJournal dcache; // host state too: what the directory entry caches forget
+    GuestHostCpu host_cpu;      // host state too: the host's CPU, read once (abi/cpu_model.h)
     // Transient, and last: see above.
     KernelChannelPayloads payloads;
 } KernelInstanceShared;
@@ -185,9 +187,11 @@ typedef struct {
 } KernelLocalInstance;
 
 // Sets up `local` over the shared state at `shared`: formatted first when `format` (a new
-// instance, whose memory the host gives zeroed: see "Zeroed is empty" above), else the one another process of the instance formatted (a fork child's). `host` and
-// `context` are the host's part of the process table, `wake` its wake-ups (core/wake.h; NULL:
-// none but within a process). 0 or a negative Linux errno.
+// instance, whose memory the host gives zeroed: see "Zeroed is empty" above, and whose host CPU it
+// reads), else the one another process of the instance formatted (a fork child's). Either way the
+// process takes the instance's host CPU as its own (guest_host_cpu_adopt). `host` and `context`
+// are the host's part of the process table, `wake` its wake-ups (core/wake.h; NULL: none but
+// within a process). 0 or a negative Linux errno.
 int kernel_local_instance_init(KernelLocalInstance *local, KernelInstanceShared *shared, int format,
                                const KernelProcessTableHost *host, const KernelWakeHost *wake, void *context);
 void kernel_local_instance_destroy(KernelLocalInstance *local);

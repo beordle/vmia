@@ -50,10 +50,12 @@ int kernel_local_instance_init(KernelLocalInstance *local, KernelInstanceShared 
         kernel_unix_format(&shared->unix_sockets);
         kernel_lease_format(&shared->leases);
         kernel_tmpfs_store_format(&shared->tmpfs);
+        guest_host_cpu_probe(&shared->host_cpu);
     } else if (kernel_ptable_check(&shared->processes) || kernel_channel_check(&shared->channels) ||
                kernel_unix_check(&shared->unix_sockets) || kernel_tmpfs_store_check(&shared->tmpfs)) {
         return -LINUX_EINVAL;
     }
+    guest_host_cpu_adopt(&shared->host_cpu);
     *local = (KernelLocalInstance){
         .instance = {.processes = &local->processes, .loopback = local_loopback, .dns_map = &local->dns_map,
                      .channels = &local->channels, .mounts = &shared->mounts, .fuse = &shared->fuse,
