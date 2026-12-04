@@ -9,7 +9,8 @@
 # know checks the development level. --all-quick is the development level: everything builds on
 # every host (A B C D G W), the unit tests pass (E X), the Linux worker runs its guests (L), and
 # the golden snapshots restore (R). --full adds the slow checks that run guests under wine (S N M);
-# CI runs it, and it is the level for merging into the main branch.
+# CI runs it (one job --all-quick, one job S N M with wine), and it is the level for merging into
+# the main branch.
 # --only picks letters.
 #
 # Every C compilation goes through a cache of objects that all runs share (tools/objects.sh:
@@ -338,7 +339,7 @@ check_L() {
 
 check_S() {
     if ! command -v "${WINE:-wine}" >/dev/null 2>&1; then
-        skip S "wine not found; set SINE"
+        skip S "wine not found; set WINE"
     elif need_zig S; then
         # The Windows host layer tests too (W builds them), among them the instance broker's
         # refusal across instances (tests/windows/test_broker.c).
