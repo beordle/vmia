@@ -1260,6 +1260,57 @@ static void *write_later(void *fd) {
     return (void *)(intptr_t)write(*(int *)fd, &one, sizeof(one));
 }
 
+static int64_t cpu_time_ns(void) {
+    struct timespec time;
+    clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &time);
+    return time.tv_sec * 1000000000LL + time.tv_nsec;
+}
+
+// Edge-triggered epoll on a TCP connection, as Go's and nginx's event loops use it: a writable
+// socket reports EPOLLOUT once, then an idle wait sleeps (it does not spin on the readiness that
+// was reported); data reports EPOLLIN; once drained to EAGAIN, data from another thread is a new
+// edge, also while the socket stayed writable throughout.
+static void check_edge_triggered_tcp(void) {
+    int listener = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in address = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    socklen_t length = sizeof(address);
+    int bound = bind(listener, (struct sockaddr *)&address, sizeof(address)) == 0 && listen(listener, 1) == 0 &&
+                getsockname(listener, (struct sockaddr *)&address, &length) == 0;
+    int client = socket(AF_INET, SOCK_STREAM, 0);
+    int connected = bound && connect(client, (struct sockaddr *)&address, sizeof(address)) == 0;
+    int server = connected ? accept(listener, NULL, NULL) : -1;
+    fcntl(server, F_SETFL, O_NONBLOCK);
+    int epoll = epoll_create1(EPOLL_CLOEXEC);
+    struct epoll_event event = {.events = EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLET, .data.u64 = 9}, got[2];
+    int added = server >= 0 && epoll_ctl(epoll, EPOLL_CTL_ADD, server, &event) == 0;
+    int writable = epoll_wait(epoll, got, 2, 0) == 1 && got[0].events == EPOLLOUT;
+    int64_t cpu = cpu_time_ns();
+    int idle = epoll_wait(epoll, got, 2, 200) == 0;
+    cpu = cpu_time_ns() - cpu;
+    int readable = write(client, "x", 1) == 1 && epoll_wait(epoll, got, 2, 2000) == 1 &&
+                   (got[0].events & EPOLLIN);
+    char bytes[8];
+    errno = 0;
+    int drained = read(server, bytes, sizeof(bytes)) == 1 && read(server, bytes, sizeof(bytes)) == -1 &&
+                  errno == EAGAIN;
+    pthread_t thread;
+    pthread_create(&thread, NULL, write_later, &client);
+    int woken = epoll_wait(epoll, got, 2, 2000) == 1 && (got[0].events & EPOLLIN);
+    pthread_join(thread, NULL);
+    // Drained and readable again between two waits: no wait saw it not ready, the EAGAIN did.
+    errno = 0;
+    int again = read(server, bytes, sizeof(bytes)) >= 1 && read(server, bytes, sizeof(bytes)) == -1 &&
+                errno == EAGAIN && write(client, "z", 1) == 1 && epoll_wait(epoll, got, 2, 2000) == 1 &&
+                (got[0].events & EPOLLIN);
+    report("epoll-edge-tcp", added && writable && idle && readable && drained && woken && again,
+           "edge-triggered epoll on a TCP connection");
+    report("epoll-edge-idle", cpu < 100 * 1000000LL, "an idle edge-triggered wait used the CPU");
+    close(epoll);
+    close(server);
+    close(client);
+    close(listener);
+}
+
 static void check_events(void) {
     int ends[2];
     if (pipe(ends)) ends[0] = ends[1] = -1;
@@ -1317,6 +1368,7 @@ static void check_events(void) {
                           got[0].data.u64 == 5 && read(counter, &value, 8) == 8 && value == 1 &&
                           epoll_wait(epoll, got, 2, 0) == 0;
     report("eventfd-wait", polled && watched_counter, "poll and epoll on an eventfd");
+    check_edge_triggered_tcp();
     close(counter);
     close(nonblocking);
     close(epoll);
