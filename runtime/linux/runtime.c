@@ -570,14 +570,28 @@ static int64_t clone_thread(const uint64_t args[6]) {
     return tid;
 }
 
+static void initialize_fork_child(const uint64_t args[6]) {
+#if defined(__aarch64__)
+    uint64_t child_tid = args[4];
+#else
+    uint64_t child_tid = args[3];
+#endif
+    thread->guest_tid = (uint32_t)gettid();
+    thread->clear_tid = (args[0] & CLONE_CHILD_CLEARTID) ? child_tid : 0;
+    // Linux writes the TID in the child and ignores an invalid child TID address.
+    if ((args[0] & CLONE_CHILD_SETTID) && valid_memory(child_tid, sizeof(uint32_t), GUEST_WRITE))
+        memcpy((void *)(uintptr_t)child_tid, &thread->guest_tid, sizeof(uint32_t));
+}
+
 static int64_t fork_guest(const uint64_t args[6]) {
+    const uint64_t child_tid_flags = CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID;
     if (args[0] & CLONE_THREAD) return clone_thread(args);
     if ((launch_mode->checkpoint_output && !linux_session) || (linux_session && launch_mode->restore_input) ||
-        args[0] != SIGCHLD || args[1]) return -ENOSYS;
+        (args[0] & ~child_tid_flags) != SIGCHLD || args[1]) return -ENOSYS;
     if (live_threads != 1) return -EAGAIN;
     if (!linux_session) {
         int64_t child = native_result(fork());
-        if (!child) thread->guest_tid = (uint32_t)gettid();
+        if (!child) initialize_fork_child(args);
         return child;
     }
     pthread_mutex_lock(&linux_session->gate);
@@ -593,7 +607,7 @@ static int64_t fork_guest(const uint64_t args[6]) {
         pthread_mutex_lock(&linux_session->gate);
         linux_session_worker = (unsigned)index;
         pthread_mutex_unlock(&linux_session->gate);
-        thread->guest_tid = (uint32_t)gettid();
+        initialize_fork_child(args);
         return 0;
     }
     if (child < 0) {

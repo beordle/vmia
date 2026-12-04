@@ -127,6 +127,8 @@ def check(template, fixture, directory):
     (home / 'sequence').write_bytes(b'ABCDE')
     env = dict(os.environ, VMIA_HOME=str(home.parent))
     vmia = bundle_fixture(template, fixture, directory, env)
+    output, errors = run([vmia, 'shell', '/bin/probe', '--fork-tid'], env)
+    assert not output and not errors, (output, errors)
     output, errors = run([vmia, 'shell', '/bin/probe', '/root/sequence'], env)
     assert output.endswith(RESULT) and not errors, (output, errors)
     snapshot = directory / 'session'
