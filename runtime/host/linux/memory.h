@@ -7,11 +7,11 @@
 // not place itself goes, and reaches below it for fixed-address programs and MAP_FIXED. The memory system calls are core/mm.h's on this window; this file
 // gives them the host's mmap, munmap, mprotect, madvise and mremap.
 //
-// Callers of the functions that change it hold the process lock (worker.c, KernelLocks.big in
-// coarse mode), so changes never overlap. They also take `lock`, the process's KernelLocks.mm,
-// for writing while they change the host's mappings and GuestMemory, so that code that reads
-// guest memory without the process lock, the engine translating guest code on another thread,
-// holds it for reading and sees both agree.
+// Callers of the functions that change it hold `lock`, the process's KernelLocks.mm, for writing
+// (the dispatcher takes it for the calls that change the address space, core/event/kernel_lock.h),
+// so changes never overlap, and code that reads guest memory outside a system call, the engine
+// translating guest code on another thread, holds it for reading and sees the host's mappings and
+// GuestMemory agree. mincore and msync are called with it held for reading.
 
 #include "../../core/guest.h"
 #include "../../core/host_sync.h"

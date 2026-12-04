@@ -16,6 +16,7 @@ static inline void kernel_mutex_init(KernelMutex *m) { InitializeSRWLock(m); }
 static inline void kernel_mutex_destroy(KernelMutex *m) { (void)m; }
 static inline void kernel_mutex_lock(KernelMutex *m) { AcquireSRWLockExclusive(m); }
 static inline void kernel_mutex_unlock(KernelMutex *m) { ReleaseSRWLockExclusive(m); }
+static inline int kernel_mutex_trylock(KernelMutex *m) { return TryAcquireSRWLockExclusive(m) != 0; }
 static inline void kernel_rwlock_init(KernelRwLock *l) { InitializeSRWLock(l); }
 static inline void kernel_rwlock_destroy(KernelRwLock *l) { (void)l; }
 static inline void kernel_rwlock_read_lock(KernelRwLock *l) { AcquireSRWLockShared(l); }

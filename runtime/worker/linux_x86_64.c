@@ -212,10 +212,10 @@ static _Noreturn void fail(const char *message) {
     _exit(EXIT_WORKER_FAILURE);
 }
 
-// The process's locks are core's, in coarse mode (core/event/kernel_lock.h): the process lock
-// (KernelLocks.big) is held while a system call runs, at a safe point and while a thread ends,
-// and dropped while it blocks in the host (kernel_block_hooks, kernel_block_begin). The address
-// space's lock (KernelLocks.mm) is host/linux/memory.h's.
+// The process's locks are core's, in fine mode as the Windows x64 worker's (core/event/kernel_lock.h):
+// each system call takes those of its class, a safe point and the end of a thread theirs, and a
+// call lets go of them while it blocks in the host (kernel_block_hooks, kernel_block_begin). The
+// address space's lock (KernelLocks.mm) is what host/linux/memory.h's changes are made under.
 
 // Guest sockets are host sockets (core/socket.h); those on the guest's own addresses are the
 // instance's loopback network (core/net/loopback.h). AF_UNIX sockets are the instance's own, in
@@ -1630,7 +1630,7 @@ int main(int argc, char **argv) {
     if (page_error) fail(page_error);
     worker.process = (KernelProcess){
         .machine = GUEST_X86_64, .abi = &guest_abi_x86_64, .host = &linux_host_system, .memory = &worker.space.memory};
-    kernel_locks_init(&worker.process.locks, KERNEL_LOCKS_COARSE);
+    kernel_locks_init(&worker.process.locks, KERNEL_LOCKS_FINE);
     linux_memory_init(&worker.space, guest_abi_x86_64.page_size, GUEST_BASE, MM_ARENA_END,
                       &worker.process.locks.mm);
     open_instance();

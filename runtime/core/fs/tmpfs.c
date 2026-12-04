@@ -1025,6 +1025,7 @@ static void file_close(void *object) {
 }
 
 static const KernelFileOps file_ops = {
+    .concurrent = 1,
     .scope = KSCOPE_INSTANCE,
     .after_fork = file_after_fork,
     .share = file_share,
@@ -1461,6 +1462,7 @@ static int tmpfs_snapshot(void *instance, KernelFsSnapshot *out) {
 }
 
 const KernelFsOps kernel_tmpfs_ops = {
+    .concurrent = 1,
     .open = tmpfs_open,
     .stat = tmpfs_stat,
     .statfs = tmpfs_statfs,

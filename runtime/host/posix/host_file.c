@@ -823,6 +823,7 @@ const KernelSnapshotFileKind host_file_snapshot_kinds[2] = {
 };
 
 const KernelFileOps host_file_ops = {
+    .concurrent = 1,
     .scope = KSCOPE_DESCRIPTION,
     .snapshot = file_snapshot,
     .read = file_read,
