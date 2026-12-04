@@ -64,7 +64,7 @@ fail  fdatasync02  -- baseline 2026-12-03: TFAIL: Unexpected results for file de
 fail  fgetxattr03  -- baseline 2026-12-03: TBROK: open(ltp_TEST_1): ENOENT (N)
 fail  file_attr04  -- baseline 2026-12-03: TBROK: open(ltp_TEST_1): ENOENT (N)
 fail  fsync03  -- baseline 2026-12-03: TBROK: open(ltp_TEST_1): ENOENT (N)
-fail  futex_cmp_requeue01  -- baseline 2026-12-03: TBROK: open(ltp_TEST_1): ENOENT (N)
+fail  futex_cmp_requeue01  -- TFAIL: a waiter is not woken after FUTEX_CMP_REQUEUE: ETIMEDOUT
 fail  futex_wait03  -- baseline 2026-12-03: TBROK: open(ltp_TEST_1): ENOENT (N)
 flaky  futex_wait07  -- passes 1-2 times in 10: the parent sees the child in state S (TST_PROCESS_STATE_WAIT) before it is in futex_wait, so SIGUSR1 may come first and no EINTR follows
 fail  futex_waitv01  -- baseline 2026-12-03: TBROK: open(ltp_TEST_1): ENOENT (N)

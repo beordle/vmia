@@ -102,7 +102,7 @@ fail  fork14  -- baseline 2026-12-03: TBROK: mmap(N,N,PROT_READ | PROT_WRITE(N),
 fail  fstat02  -- baseline 2026-12-03: TBROK: mmap(N,N,PROT_READ | PROT_WRITE(N),N,N,N) failed: ENODEV (N)
 fail  fstat02_64  -- baseline 2026-12-03: TBROK: mmap(N,N,PROT_READ | PROT_WRITE(N),N,N,N) failed: ENODEV (N)
 fail  fsync03  -- baseline 2026-12-03: TBROK: mmap(N,N,PROT_READ | PROT_WRITE(N),N,N,N) failed: ENODEV (N)
-fail  futex_cmp_requeue01  -- baseline 2026-12-03: TBROK: mmap(N,N,PROT_READ | PROT_WRITE(N),N,N,N) failed: ENODEV (N)
+fail  futex_cmp_requeue01  -- forks 1000 waiters, each a wine process of about 14 MB: stopped at a quarter of the memory
 fail  futex_wait02  -- baseline 2026-12-03: TBROK: mmap(N,N,PROT_READ | PROT_WRITE(N),N,N,N) failed: ENODEV (N)
 fail  futex_wait03  -- baseline 2026-12-03: TBROK: mmap(N,N,PROT_READ | PROT_WRITE(N),N,N,N) failed: ENODEV (N)
 fail  futex_wait07  -- baseline 2026-12-03: TBROK: mmap(N,N,PROT_READ | PROT_WRITE(N),N,N,N) failed: ENODEV (N)

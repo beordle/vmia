@@ -691,11 +691,14 @@ What the implementation settled:
   is known, at most ten times that plus 30 s if that is less (`matrix.time_limit`), times the
   cell's multiplier, plus 30 s: a guest that hangs costs seconds, not the five or fifteen minutes
   a gVisor `medium` or `large` test may need.
-- **Process limit.** A case may have at most 256 processes at once (`backends.PROCESS_LIMIT`); the
-  runner stops one with more and records `crash` with the signature `runner: more than 256
-  processes`, and a batch it stops runs again case by case. Under wine every guest process is a
-  wine process of about 20 MB, so a guest that forks without bound took the machine's memory
-  before its timeout, and the kernel killed every run on it.
+- **Memory limit.** A case's processes may use at most a quarter of the host's memory, counted as
+  the sum of their `Pss` (`backends.MEMORY_SHARE`, checked once a second); the runner stops one
+  that uses more and records `crash` with the signature `runner: more than 1/4 of the memory (…)`,
+  and a batch it stops runs again case by case. LTP's `futex_cmp_requeue01` forks 1000 waiters:
+  natively that costs little, but under wine each is a wine process of about 20 MB, and before
+  this limit it took the machine's memory and the kernel killed every run on it. A limit on the
+  number of processes stopped that case on every backend; memory stops it only where it is a
+  danger.
 - **Batches.** gVisor's cases of one binary run as one gtest process (up to 64 cases and 6000 bytes
   of names, for the Windows command line), as a Bazel shard runs them; the output is cut at the
   `[ RUN ]` and end markers into each case's own `Completed`, and every case a batch leaves

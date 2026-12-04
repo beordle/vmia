@@ -314,11 +314,35 @@ def kill_session(session):
         time.sleep(0.05)
 
 
+def _session_memory(members):
+    """Bytes the processes use: the sum of their proportional set sizes (Pss), which counts a page
+    that n processes share as 1/n in each, so the wine or worker binary they all map counts once."""
+    total = 0
+    for pid in members:
+        try:
+            for line in Path(f'/proc/{pid}/smaps_rollup').read_text().splitlines():
+                if line.startswith('Pss:'):
+                    total += int(line.split()[1]) * 1024
+                    break
+        except (OSError, ValueError):
+            continue
+    return total
+
+
+def _memory_total():
+    for line in Path('/proc/meminfo').read_text().splitlines():
+        if line.startswith('MemTotal:'):
+            return int(line.split()[1]) * 1024
+    raise OSError('/proc/meminfo has no MemTotal')
+
+
 RUNNING = set()            # sessions of the launches running now
-# A case may have at most this many processes at once. A guest that forks without bound would take
-# the host's memory before its timeout: under wine every guest process is a wine process of about
-# 20 MB, and a few hundred of them, beside the other cases, exhaust the machine.
-PROCESS_LIMIT = 256
+# A case may use at most this share of the host's memory. A guest that forks or allocates without
+# bound would take the host's memory before its timeout, and the kernel would then kill the runner
+# with every other case: LTP's futex_cmp_requeue01 forks 1000 waiters, which natively costs little
+# but under wine is 1000 wine processes of about 20 MB. A count of processes would stop that case
+# on every backend, where memory stops it only where it is a danger.
+MEMORY_SHARE = 4
 
 
 def kill_running():
@@ -329,10 +353,12 @@ def kill_running():
 
 def execute(launch, cwd, timeout, limit=1 << 20):
     """Runs a launch in a session of its own, with no standard input, and kills the session at the
-    timeout, or when it has more than PROCESS_LIMIT processes (Completed.stopped says so). Standard
+    timeout, or when its processes use more than 1/MEMORY_SHARE of the host's memory
+    (Completed.stopped says so). Standard
     streams are kept up to limit bytes each. Returns the fields of tests/external/bridge.py's
     Completed."""
     started = time.monotonic()
+    memory_limit = _memory_total() // MEMORY_SHARE
     extra = {}
     if launch.user is not None:
         extra = {'user': launch.user, 'group': launch.user, 'extra_groups': []}
@@ -349,8 +375,9 @@ def execute(launch, cwd, timeout, limit=1 << 20):
                 if time.monotonic() >= started + timeout:
                     # A process left behind can hold the streams open after the case itself ended.
                     timed_out = process.poll() is None
-                elif len(_session_members(process.pid)) > PROCESS_LIMIT:
-                    stopped = f'more than {PROCESS_LIMIT} processes'
+                elif (used := _session_memory(members := _session_members(process.pid))) > memory_limit:
+                    stopped = (f'more than 1/{MEMORY_SHARE} of the memory ({used >> 20} MiB in '
+                               f'{len(members)} processes)')
                 else:
                     continue
                 kill_session(process.pid)
