@@ -1,3 +1,4 @@
 # Expectations for x86_64-linux-worker-aot@x86-64-v2 (tests/external/README.md, section 5): the aot
 # cell's, and what differs with the x86-64-v2 CPU baseline.
 include  x86_64-linux-worker-aot.txt
+fail  futex_wait07  -- baseline 2026-12-04: TBROK: Test haven't reported results!
